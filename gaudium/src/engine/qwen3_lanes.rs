@@ -2024,8 +2024,8 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
     if live_alone(eng) {
         eng.live.begin_request(prompt.len() as u64, &label, "");
         // a lane step is no single-stream step: a byte model a single-stream request left armed
-        // would charge it the wrong traffic (lane steps have no byte model yet: the dashboard
-        // shows that no profile is recorded)
+        // would charge it the wrong traffic (every batched launch reports its own: `step`,
+        // `apply_spec`)
         eng.live.set_launch_model(None);
         eng.live.prefill_progress(0);
     }
@@ -2620,6 +2620,9 @@ fn step(
         .map_err(|e| format!("write batched step inputs H2D: {e}"))?;
     let lk = launch_key(&key, lanes, &parities);
     lane_launch_hook(eng)?;
+    // the live record's mark of this launch, with its byte model (report-only)
+    eng.live
+        .launch_begin_with(lane_traffic_key(&key, false), || lane_traffic(eng, &key, false));
     {
         let rt = eng.lanes.as_ref().expect("lanes");
         let (_, recipes, launches) = rt.step_tables(false);
@@ -2627,6 +2630,7 @@ fn step(
             .launch_prepared(&eng.dev, &launches[&lk])
             .map_err(|e| format!("launch {}: {e}", batched_step_name(b, nch, sampled)))?;
     }
+    eng.live.launch_submitted();
     let launched = Instant::now();
     // SAFETY: the compute stream belongs to `eng.dev`.
     unsafe { eng.dev.sync_stream(eng.dev.compute_stream()) }
@@ -2828,6 +2832,31 @@ struct LaneLaunch {
     launched: Instant,
 }
 
+impl LaneLaunch {
+    /// The batched step recipe this launch ran.
+    fn key(&self) -> StepKey {
+        (self.lanes.iter().map(|&(_, t)| t).collect(), self.nch, self.sampled)
+    }
+}
+
+/// The live record's traffic-cache key of batched step `key` (`use_spec`: of the speculative
+/// family's tables, else of the `K = 0` ones).
+fn lane_traffic_key(key: &StepKey, use_spec: bool) -> u64 {
+    crate::live_report::lane_key(&("qwen3", use_spec, key))
+}
+
+/// The byte model of one launch of batched step `key`, from the graph description its recipe is
+/// compiled from (`ensure_recipe`; no compile, no device). Report-only: it feeds the live
+/// record's HBM flow and step split, and is built once per key.
+fn lane_traffic(eng: &Qwen3Engine, key: &StepKey, use_spec: bool) -> crate::live_profile::Traffic {
+    let Some(rt) = eng.lanes.as_ref() else {
+        return crate::live_profile::Traffic::default();
+    };
+    let (family, _, _) = rt.step_tables(use_spec);
+    let gb = family.graph(&eng.spec, eng.max_ctx, key);
+    crate::engine::qwen3_traffic::lane_step(&eng.spec, &gb, &key.0, key.1)
+}
+
 /// Launches a batched speculative step of `lanes` (`(lane, rows)`, widest first; all of one
 /// readout kind) whose slots read state parity `parities[j]` at a cursor of at most
 /// `cursors[j]` (the slot table is checked for those rows).
@@ -2985,7 +3014,12 @@ fn spec_group_step(
             None
         };
         let em = spec_collect(eng, &a)?;
-        apply_spec(eng, runs, a.lanes.iter().zip(em).map(|(&(l, t), e)| (l, t, e)).collect())?;
+        apply_spec(
+            eng,
+            runs,
+            a.lanes.iter().zip(em).map(|(&(l, t), e)| (l, t, e)).collect(),
+            Some(&a.key()),
+        )?;
         if let Some(b) = next {
             let ended = b.lanes.iter().any(|&(l, _)| runs[l].as_ref().is_none_or(|r| r.done()));
             if crate::core::lanes::ahead_lands(ended) {
@@ -2998,7 +3032,7 @@ fn spec_group_step(
                     .filter(|((l, _), _)| runs[*l].as_ref().is_some_and(|r| !r.done()))
                     .map(|(&(l, t), e)| (l, t, e))
                     .collect();
-                apply_spec(eng, runs, live)?;
+                apply_spec(eng, runs, live, Some(&b.key()))?;
             } else {
                 *ahead = Some(b);
             }
@@ -3010,6 +3044,7 @@ fn spec_group_step(
         spec_batched(run.cursor, narrow, max_ctx)
     });
     let mut emitted: Vec<(usize, u64, Vec<i32>)> = Vec::with_capacity(group.len());
+    let mut launched_key = None;
     if !stepping.is_empty() {
         let with_rows = lane_rows_of(eng, &stepping, runs, sampled, &|l| {
             runs[l].as_ref().expect("a decoding lane runs").cursor
@@ -3028,18 +3063,22 @@ fn spec_group_step(
         }
         let em = spec_collect(eng, &a)?;
         emitted.extend(with_rows.iter().zip(em).map(|(&(l, t), e)| (l, t, e)));
+        launched_key = Some(a.key());
     }
     for &lane in &single {
         emitted.push((lane, 1, single_row_step(eng, lane, runs)?));
     }
-    apply_spec(eng, runs, emitted)
+    apply_spec(eng, runs, emitted, launched_key.as_ref())
 }
 
-/// A speculative step's results: per lane `(lane, rows it verified, emitted tokens)`.
+/// A speculative step's results: per lane `(lane, rows it verified, emitted tokens)`. `launched`:
+/// the batched step recipe that ran (the live record's byte model of the launch; `None` for
+/// single-row steps alone, which have none).
 fn apply_spec(
     eng: &mut Qwen3Engine,
     runs: &mut [Option<Run>],
     emitted: Vec<(usize, u64, Vec<i32>)>,
+    launched: Option<&StepKey>,
 ) -> Result<(), String> {
     // the launch's totals over its lanes, for the live record (report-only)
     let (mut live_emitted, mut live_drafted, mut live_kept, mut landed) = (0u64, 0u64, 0u64, false);
@@ -3086,7 +3125,16 @@ fn apply_spec(
         }
     }
     if landed {
-        eng.live.step(live_emitted, live_drafted, live_kept);
+        match launched {
+            Some(key) => eng.live.step_with(
+                live_emitted,
+                live_drafted,
+                live_kept,
+                lane_traffic_key(key, true),
+                || lane_traffic(eng, key, true),
+            ),
+            None => eng.live.step(live_emitted, live_drafted, live_kept),
+        }
     }
     Ok(())
 }
@@ -3361,7 +3409,7 @@ fn serve_loop(
                     .filter(|((l, _), _)| runs[*l].as_ref().is_some_and(|r| !r.done()))
                     .map(|(&(l, t), e)| (l, t, e))
                     .collect();
-                apply_spec(eng, runs, live)?;
+                apply_spec(eng, runs, live, Some(&a.key()))?;
             }
         }
         if eng.dev.is_undrained() || eng.stage_io.is_empty() {

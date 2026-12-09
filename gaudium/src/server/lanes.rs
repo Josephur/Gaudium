@@ -28,6 +28,9 @@ struct ModelLanes {
     queue: VecDeque<(Instant, LaneJob)>,
     /// The lanes as the running session last reported them (empty: no session ran yet).
     view: Vec<LaneView>,
+    /// The running session's engine's reader of the live record's `profile` block (the whole
+    /// card's launches: every busy lane's); `None` while no session serves.
+    profile: Option<crate::live_report::ProfileHandle>,
 }
 
 /// The lane queues of every served model, by model index.
@@ -95,6 +98,17 @@ impl LaneHub {
         }
         m.active = false;
         true
+    }
+
+    /// Sets (or clears, `None`) the profile reader of model `idx`'s running session.
+    pub fn set_profile(&self, idx: usize, profile: Option<crate::live_report::ProfileHandle>) {
+        self.mu.lock().unwrap()[idx].profile = profile;
+    }
+
+    /// The profile reader of model `idx`'s running session, if one serves (report-only: the
+    /// live records of its requests carry the block it reads).
+    pub fn profile(&self, idx: usize) -> Option<crate::live_report::ProfileHandle> {
+        self.mu.lock().unwrap()[idx].profile.clone()
     }
 
     /// The lanes of model `idx` as its session last reported them.

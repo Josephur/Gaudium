@@ -1572,6 +1572,9 @@ fn k0_step(
         .map_err(|e| format!("write batched step inputs H2D: {e}"))?;
 
     let lk = (key, lanes.to_vec(), parities);
+    // the live record's mark of this launch, with its byte model (report-only)
+    eng.live
+        .launch_begin_with(lane_traffic_key(&key), || lane_traffic(eng, &key));
     {
         let rt = eng.lanes.as_mut().expect("lanes");
         rt.launched += 1;
@@ -1579,6 +1582,7 @@ fn k0_step(
             .launch_prepared(&eng.dev, &rt.launches[&lk])
             .map_err(|e| format!("launch {}: {e}", batched_step_name(b, nch, sampled)))?;
     }
+    eng.live.launch_submitted();
     eng.sync_compute("gemma4 batched K=0 step")?;
     eng.dev
         .copy_d2h_pinned_sync(io_tokens, &mut eng.stage_io, 4 * lanes.len())
@@ -1613,7 +1617,26 @@ struct G4LaneLaunch {
     lanes: Vec<usize>,
     parities: Vec<usize>,
     t: u64,
+    /// The batched step recipe it runs.
+    key: G4StepKey,
     event: usize,
+}
+
+/// The live record's traffic-cache key of batched step `key`.
+fn lane_traffic_key(key: &G4StepKey) -> u64 {
+    crate::live_report::lane_key(&("gemma4", key.b, key.t, key.kd, key.nch, key.sampled))
+}
+
+/// The byte model of one launch of batched step `key`, from the graph description its recipe is
+/// compiled from (`ensure_recipe`; no compile, no device). Report-only: it feeds the live
+/// record's HBM flow and step split, and is built once per key.
+fn lane_traffic(eng: &Gemma4Engine, key: &G4StepKey) -> crate::live_profile::Traffic {
+    let sc_opt = eng.specrt.as_ref().map(|rt| rt.cfg());
+    eng.lanes
+        .as_ref()
+        .and_then(|rt| rt.family.graph(&eng.dims, sc_opt, eng.max_ctx, key).ok())
+        .map(|gb| super::readout::lane_step(&gb, &vec![key.t; key.b as usize], key.nch))
+        .unwrap_or_default()
 }
 
 fn spec_launch(
@@ -1680,6 +1703,7 @@ fn spec_launch(
         lanes: lanes.to_vec(),
         parities: parities.to_vec(),
         t,
+        key,
         event,
     })
 }
@@ -1710,11 +1734,17 @@ fn spec_collect(eng: &mut Gemma4Engine, l: &G4LaneLaunch) -> Result<Vec<Vec<i32>
     Ok(out)
 }
 
+/// A batched speculative launch's results (`launched`: its step recipe), applied to its lanes
+/// and reported to the live record.
 fn apply_spec(
     eng: &mut Gemma4Engine,
     runs: &mut [Option<Run>],
     emitted: Vec<(usize, u64, Vec<i32>)>,
+    launched: &G4StepKey,
 ) -> Result<(), String> {
+    // the launch's totals over its lanes, for the live record (report-only)
+    let (mut live_emitted, mut live_drafted, mut live_kept) = (0u64, 0u64, 0u64);
+    let landed = !emitted.is_empty();
     for (lane, rows, em) in emitted {
         let run = runs[lane].as_mut().expect("decoding lane");
         let n_emit = em.iter().take_while(|&&v| v >= 0).count();
@@ -1726,14 +1756,21 @@ fn apply_spec(
         }
         run.advance(n_emit as u64, rows);
         let n_out = n_emit as u64;
-        run.drafted += crate::verified::ln_step_drafted(rows);
-        run.accepted += crate::verified::ln_step_kept(rows, n_out);
+        let (drafted, kept) = (
+            crate::verified::ln_step_drafted(rows),
+            crate::verified::ln_step_kept(rows, n_out),
+        );
+        run.drafted += drafted;
+        run.accepted += kept;
+        live_drafted += drafted;
+        live_kept += kept;
         run.observe_cancel();
         for &tok in &em[..n_emit] {
             if run.done() {
                 break;
             }
             run.emit(tok);
+            live_emitted += 1;
         }
         if run.done() {
             eng.lanes
@@ -1743,6 +1780,15 @@ fn apply_spec(
                 .finish(lane)
                 .map_err(|e| format!("lanes: {e}"))?;
         }
+    }
+    if landed {
+        eng.live.step_with(
+            live_emitted,
+            live_drafted,
+            live_kept,
+            lane_traffic_key(launched),
+            || lane_traffic(eng, launched),
+        );
     }
     Ok(())
 }
@@ -1808,6 +1854,7 @@ fn spec_group_step(
             eng,
             runs,
             a.lanes.iter().zip(em).map(|(&l, e)| (l, a.t, e)).collect(),
+            &a.key,
         )?;
         if let Some(b) = next {
             let ended = b
@@ -1823,7 +1870,7 @@ fn spec_group_step(
                     .filter(|(&l, _)| runs[l].as_ref().is_some_and(|r| !r.done()))
                     .map(|(&l, e)| (l, b.t, e))
                     .collect();
-                apply_spec(eng, runs, live)?;
+                apply_spec(eng, runs, live, &b.key)?;
             } else {
                 *ahead = Some(b);
             }
@@ -1857,10 +1904,12 @@ fn spec_group_step(
         }
         let em = spec_collect(eng, &launch)?;
         let res = stepping.into_iter().zip(em).map(|(l, e)| (l, t, e)).collect();
-        apply_spec(eng, runs, res)?;
+        apply_spec(eng, runs, res, &launch.key)?;
     }
     if !single.is_empty() {
         let toks = k0_step(eng, &single, runs, sampled)?;
+        // (its launch, marked by `k0_step`, reported to the live record)
+        eng.live.step(single.len() as u64, 0, 0);
         for (&lane, tok) in single.iter().zip(toks) {
             let run = runs[lane].as_mut().expect("decoding lane");
             run.advance(1, 1);
@@ -1946,7 +1995,7 @@ fn serve_loop(
                     .filter(|(&l, _)| runs[l].as_ref().is_some_and(|r| !r.done()))
                     .map(|(&l, e)| (l, a.t, e))
                     .collect();
-                apply_spec(eng, runs, live)?;
+                apply_spec(eng, runs, live, &a.key)?;
                 if !eng
                     .lanes
                     .as_ref()
@@ -2022,7 +2071,7 @@ fn serve_loop(
                     .filter(|(&l, _)| runs[l].as_ref().is_some_and(|r| !r.done()))
                     .map(|(&l, e)| (l, a.t, e))
                     .collect();
-                apply_spec(eng, runs, live)?;
+                apply_spec(eng, runs, live, &a.key)?;
             }
         }
 
@@ -2042,8 +2091,9 @@ fn serve_loop(
             }
             if spec_active {
                 let one_group = batch.len() == group.len();
+                // (each launch that lands reports its own tokens to the live record:
+                // `apply_spec`)
                 spec_group_step(eng, runs, &group, sampled, waiting, one_group, &mut ahead)?;
-                eng.live.step(group.len() as u64, 0, 0);
                 report_steps(runs);
                 continue;
             }

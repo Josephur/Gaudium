@@ -463,6 +463,57 @@ mod tests {
     }
 
     #[test]
+    fn lane_step_byte_model_reads_the_weights_once_and_every_slots_caches_and_state() {
+        use crate::engine::qwen3_traffic::{decode_step, lane_step, spec_graph};
+        use crate::live_profile::{Kind, Phase, Traffic};
+        let w = |t: &Traffic| t.by_kind(Kind::Weight as usize);
+        let kv = |t: &Traffic| t.by_kind(Kind::Kv as usize);
+        let st = |t: &Traffic| t.by_kind(Kind::State as usize);
+        let near = |a: f64, b: f64, tol: f64| (a - b).abs() <= tol * b.abs().max(1.0);
+        let mut spec = target_27b();
+        spec.fp8_weights = true;
+        let dc = dspine::DSpineCfg::from_json(dspine::tests::CFG_27B).unwrap();
+        let draft = LaneDraft::DSpine(dc.clone());
+        let lmax = 16384;
+        for nch in [1u64, 4] {
+            // K = 0: one slot is the single stream's step; a second slot adds its own cache
+            // reads and state, not a second pass over the weights
+            let solo = decode_step(&spec, lmax, nch);
+            let k0 = |b: u64| {
+                let gb = crate::engine::qwen3::lanes_rt::build_batched_step_graph(
+                    &spec, lmax, nch, b, &[], false,
+                );
+                lane_step(&spec, &gb, &vec![1; b as usize], nch)
+            };
+            let (one, two) = (k0(1), k0(2));
+            assert!(near(one.total(), solo.total(), 0.001), "{} vs {}", one.total(), solo.total());
+            assert!(near(w(&two), w(&one), 0.001), "weights once per launch");
+            assert!(near(kv(&two), 2.0 * kv(&one), 0.001) && near(st(&two), 2.0 * st(&one), 0.001));
+            // every node of a slot is charged to its phase: nothing lands in `other`
+            assert!(two.by_phase(Phase::Other as usize) < 0.001 * two.total());
+            assert!(two.by_phase(Phase::Readout as usize) > 0.0);
+
+            // speculative: likewise, and the drafter section stays in `drafts`
+            let gb_solo = build_spec_step_graph(&spec, lmax, nch, 8, 16, Some(&dc), &[]);
+            let solo = spec_graph(&spec, &gb_solo, 8, nch);
+            let sp = |ts: &[u64]| {
+                let gb = build_batched_spec_step_graph(&spec, lmax, nch, ts, 16, &draft, &[], false);
+                lane_step(&spec, &gb, ts, nch)
+            };
+            let (one, two) = (sp(&[8]), sp(&[8, 8]));
+            assert!(near(w(&one), w(&solo), 0.001) && near(kv(&one), kv(&solo), 0.001));
+            assert!(near(st(&one), st(&solo), 0.001));
+            assert!(w(&two) < 1.01 * w(&one), "weights once per launch");
+            assert!(near(kv(&two), 2.0 * kv(&one), 0.01) && near(st(&two), 2.0 * st(&one), 0.01));
+            assert!(two.by_phase(Phase::Draft as usize) >= one.by_phase(Phase::Draft as usize));
+            assert!(one.by_phase(Phase::Draft as usize) > 0.0);
+            assert!(two.by_phase(Phase::Other as usize) < 0.001 * two.total());
+            // a wider slot writes more checkpoint state than a narrow one
+            assert!(st(&sp(&[16, 8])) > st(&two));
+        }
+    }
+
+    #[test]
     fn batched_spec_step_gives_each_slot_its_verify_accept_and_drafter() {
         let spec = target_27b();
         let dc = dspine::DSpineCfg::from_json(dspine::tests::CFG_27B).unwrap();

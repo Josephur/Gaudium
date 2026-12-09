@@ -232,6 +232,20 @@ pub trait LaunchModel: Send {
 /// Keeps a [`LaunchModel`]'s keys apart from the keys of marked launches and prefill tiles.
 const MODEL_KEY_BIT: u64 = 1 << 62;
 
+/// Keeps the keys of batched lane steps apart from an engine's single-stream keys (small
+/// numbers: chunk counts, row counts), from [`LaunchModel`] keys and from prefill tile keys.
+const LANE_KEY_BIT: u64 = 1 << 61;
+
+/// The traffic-cache key of a batched lane step described by `desc` (any hashable description of
+/// the step recipe: its family, slot rows, chunk count, readout kind), for
+/// [`LiveReporter::step_with`] and [`LiveReporter::launch_begin_with`]. Stable for the process.
+pub fn lane_key(desc: &impl std::hash::Hash) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    desc.hash(&mut h);
+    (h.finish() & (LANE_KEY_BIT - 1)) | LANE_KEY_BIT
+}
+
 /// One consumed decode launch of the current request.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LaunchRec {
@@ -785,10 +799,49 @@ impl LiveReporter {
     }
 
     pub fn step(&self, emitted: u64, drafted: u64, accepted: u64) {
+        self.step_traffic(emitted, drafted, accepted, None);
+    }
+
+    /// `step` for a launch the decode loop did not mark (it keeps launches in flight, as the
+    /// batched lane steps do), with its byte model: `build` returns the traffic of the launch
+    /// this call consumes (built once per `key`, see [`lane_key`], then reused). Used in place of
+    /// a [`LaunchModel`], whose key (drafts and position of one stream) cannot name a batched
+    /// launch. A launch mark left pending is dropped: this launch was not marked.
+    pub fn step_with(
+        &self,
+        emitted: u64,
+        drafted: u64,
+        accepted: u64,
+        key: u64,
+        build: impl FnOnce() -> Traffic,
+    ) {
+        let Some(s) = &self.shared else {
+            note_progress();
+            return;
+        };
+        let tr = cached_traffic(s, key, build);
+        {
+            let mut st = s.state.lock().unwrap();
+            st.t_launch_begin = None;
+            st.t_launch_submitted = None;
+        }
+        self.step_traffic(emitted, drafted, accepted, Some((key, tr)));
+    }
+
+    fn step_traffic(
+        &self,
+        emitted: u64,
+        drafted: u64,
+        accepted: u64,
+        explicit: Option<(u64, Arc<Traffic>)>,
+    ) {
         note_progress(); // every decode launch is progress, also between record writes
         let Some(s) = &self.shared else { return };
-        // An unmarked launch takes its byte model from the engine's `LaunchModel`, if it set one.
-        let modelled = {
+        // An unmarked launch takes its byte model from the caller (`step_with`), else from the
+        // engine's `LaunchModel`, if it set one.
+        let modelled = if explicit.is_some() {
+            explicit
+        } else {
             let (unmarked, pos) = {
                 let st = s.state.lock().unwrap();
                 (
@@ -2432,6 +2485,42 @@ mod tests {
             .and_then(|x| x.as_f64())
             .unwrap();
         assert!((gb - 5.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn lane_steps_carry_their_own_byte_model_and_override_a_stale_mark() {
+        let rep = LiveReporter::in_memory("gaudium-rust", "v0.1", "engine");
+        let h = rep.profile_handle();
+        // a model left armed by a single-stream request must not charge the lane launches
+        rep.set_launch_model(Some(Box::new(FixedModel(1e12))));
+        rep.begin_request(10, "lanes", "");
+        rep.first_token(Some(20.0), 1);
+        let (two, one) = (lane_key(&("k0", vec![1u64, 1], 1u64)), lane_key(&("k0", vec![1u64], 1u64)));
+        assert_ne!(two, one);
+        assert!(two & LANE_KEY_BIT != 0 && two & (MODEL_KEY_BIT | PREFILL_KEY_BIT) == 0);
+        // a launch mark nobody consumed (an errored launch) is not this launch's
+        rep.launch_begin_with(7, || tiny_traffic(1e12));
+        thread::sleep(Duration::from_millis(2));
+        // two lanes' launches: 3 GB each, then one lane alone at 2 GB
+        for _ in 0..2 {
+            thread::sleep(Duration::from_millis(2));
+            rep.step_with(2, 0, 0, two, || tiny_traffic(3e9));
+        }
+        thread::sleep(Duration::from_millis(2));
+        rep.step_with(1, 0, 0, one, || tiny_traffic(2e9));
+        // the cached model is reused for the key, whatever the second builder says
+        thread::sleep(Duration::from_millis(2));
+        rep.step_with(2, 0, 0, two, || tiny_traffic(9e12));
+        let prof = json::parse_json(&h.final_snapshot().unwrap()).unwrap();
+        assert_eq!(prof.get("window_steps").and_then(|x| x.as_u64()), Some(4));
+        assert!(prof.get("dev_ms").is_none(), "lane launches are not marked");
+        let gb = prof
+            .get("hbm")
+            .and_then(|x| x.get("gb_per_step"))
+            .and_then(|x| x.as_f64())
+            .unwrap();
+        assert!((gb - 11.0 / 4.0).abs() < 1e-6, "gb_per_step {gb}");
+        assert_eq!(h.request_summary().unwrap().gen_tokens, 8);
     }
 
     #[test]

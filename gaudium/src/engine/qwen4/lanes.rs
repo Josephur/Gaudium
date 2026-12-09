@@ -1312,9 +1312,31 @@ struct LaneLaunch {
     lanes: Vec<(usize, u64)>,
     parities: Vec<usize>,
     nch: u64,
+    /// The batched step recipe it runs.
+    key: Q4StepKey,
     event: usize,
     t0: Instant,
     launched: Instant,
+}
+
+/// The live record's traffic-cache key of batched step `key`.
+fn lane_traffic_key(key: &Q4StepKey) -> u64 {
+    crate::live_report::lane_key(&("qwen4", key))
+}
+
+/// The byte model of one launch of batched step `key`, from the graph description its recipe is
+/// compiled from (`ensure_recipe`; no compile, no device). Report-only: it feeds the live
+/// record's HBM flow and step split, and is built once per key.
+fn lane_traffic(eng: &Qwen4Engine, key: &Q4StepKey) -> crate::live_profile::Traffic {
+    let Some(rt) = eng.lanes.as_ref() else {
+        return crate::live_profile::Traffic::default();
+    };
+    let gb = rt.family.graph(&eng.spec, eng.lmax, key, &eng.elf_hashes);
+    let rows: Vec<u64> = match &key.0 {
+        Q4StepKind::K0 { b, .. } => vec![1; *b as usize],
+        Q4StepKind::Spec { widths, .. } => widths.clone(),
+    };
+    super::readout::lane_step(&eng.spec, &gb, &rows, key.1)
 }
 
 /// Every lane's decode launches handed over since the last report (`Run::report_steps`).
@@ -2379,6 +2401,9 @@ fn step_k0(
     }
 
     let lk = launch_key(&key, lanes, &parities);
+    // the live record's mark of this launch, with its byte model (report-only)
+    eng.live
+        .launch_begin_with(lane_traffic_key(&key), || lane_traffic(eng, &key));
     let launched = Instant::now();
     {
         let rt = eng.lanes.as_ref().expect("lanes");
@@ -2386,6 +2411,7 @@ fn step_k0(
             .launch_prepared(&eng.dev, &rt.launches[&lk])
             .map_err(|e| format!("launch {}: {e}", rt.family.name(&key)))?;
     }
+    eng.live.launch_submitted();
     eng.dev
         .enqueue_d2h_compute(io_tokens, lanes.len() * 4, &mut eng.stage_io, 0)
         .map_err(|e| format!("qwen4 batched K=0: enqueue tokens D2H: {e}"))?;
@@ -2553,6 +2579,7 @@ fn spec_launch(
         lanes: lanes.to_vec(),
         parities: parities.to_vec(),
         nch,
+        key,
         event,
         t0,
         launched: Instant::now(),
@@ -2658,12 +2685,18 @@ fn step_parities(runs: &mut [Option<Run>], stepped: &[usize]) {
     }
 }
 
+/// A batched speculative launch's results (`launched`: its step recipe), applied to its lanes
+/// and reported to the live record.
 fn apply_spec(
     eng: &mut Qwen4Engine,
     runs: &mut [Option<Run>],
     collected: Vec<CollectedSlot>,
+    launched: &Q4StepKey,
 ) -> Result<(), String> {
     let stepped: Vec<usize> = collected.iter().map(|s| s.lane).collect();
+    // the launch's totals over its lanes, for the live record (report-only)
+    let (mut live_emitted, mut live_drafted, mut live_kept) = (0u64, 0u64, 0u64);
+    let landed = !collected.is_empty();
     for slot in collected {
         let lane = slot.lane;
         let rows = slot.rows;
@@ -2692,6 +2725,8 @@ fn apply_spec(
         let kept = crate::verified::ln_step_kept(rows, n_emit as u64);
         run.drafted += drafted;
         run.accepted += kept;
+        live_drafted += drafted;
+        live_kept += kept;
         if drafted > 0 {
             if let Some(p) = run.policy.as_mut() {
                 p.observe(drafted, kept as usize, 0.0);
@@ -2708,6 +2743,7 @@ fn apply_spec(
                 break;
             }
             run.emit(tok);
+            live_emitted += 1;
         }
         if run.done() {
             eng.lanes
@@ -2719,6 +2755,15 @@ fn apply_spec(
         }
     }
     step_parities(runs, &stepped);
+    if landed {
+        eng.live.step_with(
+            live_emitted,
+            live_drafted,
+            live_kept,
+            lane_traffic_key(launched),
+            || lane_traffic(eng, launched),
+        );
+    }
     Ok(())
 }
 
@@ -2817,7 +2862,7 @@ fn spec_group_step(
             None
         };
         let em = spec_collect(eng, &a)?;
-        apply_spec(eng, runs, em)?;
+        apply_spec(eng, runs, em, &a.key)?;
         if let Some(b) = next {
             let ended = b
                 .lanes
@@ -2829,7 +2874,7 @@ fn spec_group_step(
                     .into_iter()
                     .filter(|s| runs[s.lane].as_ref().is_some_and(|r| !r.done()))
                     .collect();
-                apply_spec(eng, runs, live)?;
+                apply_spec(eng, runs, live, &b.key)?;
             } else {
                 *ahead = Some(b);
             }
@@ -2861,11 +2906,13 @@ fn spec_group_step(
             return Ok(());
         }
         let em = spec_collect(eng, &a)?;
-        apply_spec(eng, runs, em)?;
+        apply_spec(eng, runs, em, &a.key)?;
     }
     if !tail.is_empty() {
         // Fallback single-row step via batched K=0 for any lane within `narrow - 1` of `lmax`.
         let toks = step_k0(eng, &tail, runs, false)?;
+        // (its launch, marked by `step_k0`, reported to the live record)
+        eng.live.step(tail.len() as u64, 0, 0);
         for (&lane, tok) in tail.iter().zip(toks) {
             let run = runs[lane].as_mut().expect("decoding lane");
             run.advance(1, 1);
@@ -3077,7 +3124,7 @@ fn serve_loop(
                     .into_iter()
                     .filter(|s| runs[s.lane].as_ref().is_some_and(|r| !r.done()))
                     .collect();
-                apply_spec(eng, runs, live)?;
+                apply_spec(eng, runs, live, &a.key)?;
             }
         }
 
@@ -3126,8 +3173,9 @@ fn serve_loop(
                     }
                     if use_spec {
                         let one_group = batch.len() == group.len();
+                        // (each launch that lands reports its own tokens to the live record:
+                        // `apply_spec`)
                         spec_group_step(eng, runs, &group, hold, one_group, &mut ahead)?;
-                        eng.live.step(group.len() as u64, 0, 0);
                         report_steps(runs);
                     } else {
                         let toks = step_k0(eng, &group, runs, sampled)?;

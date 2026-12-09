@@ -46,6 +46,17 @@ pub(crate) fn spec_graph(spec: &ModelSpec, gb: &GraphBuilder, rows: u64, nch: u6
     Traffic::from_graph(gb, rules(spec, rows, nch), &is_step_weight)
 }
 
+/// One launch of a batched lane step (`gb`: its graph description, `K = 0` or speculative)
+/// whose slots run `slot_rows` rows each over `nch` cache chunks of their own lanes: the weights
+/// once for every slot, each slot's caches and states for its lane
+/// ([`Traffic::from_batched_graph`]).
+pub(crate) fn lane_step(spec: &ModelSpec, gb: &GraphBuilder, slot_rows: &[u64], nch: u64) -> Traffic {
+    let r = rules(spec, 1, nch);
+    Traffic::from_batched_graph(gb, slot_rows, r.kv_positions, r.experts_per_row, &|name| {
+        crate::live_profile::kind_of(name, is_step_weight(name))
+    })
+}
+
 /// Device data types and sizes the decode step graph of a model declares, by role: what a
 /// description of the loaded model reports as its precision. Read off the graph description the
 /// recipes are compiled from (no compile, no device).

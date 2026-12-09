@@ -4493,7 +4493,13 @@ fn drive_lanes(state: Arc<AppState>, idx: usize) {
         let lim = limits();
         feed.blocks = Some(Box::new(move |since| st.turns.blocks(since, lim)));
         feed.on_admit = Some(Box::new(move |since| st.turns.passed_over(since)));
+        // the session's requests read the engine's profile block (HBM flow, step split) here:
+        // the engine is on this thread, not theirs
+        state
+            .lanes
+            .set_profile(idx, engine.live_profile().filter(|h| h.is_live()));
         let res = engine.serve_lanes(&mut feed);
+        state.lanes.set_profile(idx, None);
         let (ended, yielded) = (feed.ended, feed.yielded);
         drop(feed);
         let poisoned = engine.is_poisoned();
@@ -6436,6 +6442,13 @@ fn run_prompt(
         .as_ref()
         .and_then(|e| e.live_profile())
         .filter(|h| h.is_live());
+    // In a lane the engine runs on the lane session's thread: its profile block (HBM flow, step
+    // split) is read through the lane hub once the session serves (`drive_lanes`), and covers
+    // the whole card's launches (every busy lane's). It is taken at this reply's first token and
+    // kept to its end. Only the block: the reporter's request rates mix the lanes, so a lane's
+    // records carry the rates of its own lane events (`lane_launches`).
+    let lane_mode = engine.is_none();
+    let lane_profile: RefCell<Option<crate::live_report::ProfileHandle>> = RefCell::new(None);
     // Ghost drafts (`ghost.rs`): on a server that offers them, for a request that asks, when the
     // reply is one streamed chat choice the engine reports its launches for.
     let ghost_on = crate::verified::ghost_on(
@@ -6680,17 +6693,34 @@ fn run_prompt(
                         ),
                     );
                 }
+                if lane_mode && lane_profile.borrow().is_none() {
+                    *lane_profile.borrow_mut() = state.lanes.profile(idx);
+                }
                 let now = Instant::now();
                 if seen >= 3 && now.duration_since(last_live_pub).as_millis() >= 400 {
                     last_live_pub = now;
-                    if let Some(h) = &live {
-                        let rec = readout::live_record_json(
+                    let rec = if let Some(h) = &live {
+                        Some(readout::live_record_json(
                             "decode",
                             &method,
                             h.request_rates().as_ref(),
                             hbm_bytes,
                             h.snapshot().as_deref(),
-                        );
+                        ))
+                    } else if lane_mode {
+                        let prof = lane_profile.borrow().as_ref().and_then(|h| h.snapshot());
+                        let sum = lane_launches.borrow()[r].summary();
+                        Some(readout::live_record_json(
+                            "decode",
+                            &method,
+                            sum.as_ref(),
+                            hbm_bytes,
+                            prof.as_deref(),
+                        ))
+                    } else {
+                        None
+                    };
+                    if let Some(rec) = rec {
                         state.hub.publish(format!(
                         "{{\"type\":\"live\",\"job\":{req_num},\"source\":\"engine\",\"record\":{rec}}}"
                     ));
@@ -7086,7 +7116,14 @@ fn run_prompt(
     };
     let timings_json = timings.json();
 
-    let profile = live.as_ref().and_then(|h| h.final_snapshot());
+    let profile = live.as_ref().and_then(|h| h.final_snapshot()).or_else(|| {
+        // a lane: the card's block as of this reply's end (the reader taken at its first token)
+        lane_profile
+            .borrow_mut()
+            .take()
+            .or_else(|| lane_mode.then(|| state.lanes.profile(idx)).flatten())
+            .and_then(|h| h.final_snapshot())
+    });
     let final_live = format!(
         "{{\"type\":\"live\",\"job\":{req_num},\"source\":\"engine\",\"record\":{}}}",
         readout::live_record_json(
