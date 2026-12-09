@@ -7,7 +7,7 @@ import { Readout, WarmUp } from './readout.js';
 import { useFollow } from './follow.js';
 import { methodInfo, familyAt, liveStats, finalStats, stepsFromSamples, fmtInt, fmt1, fmt2, fmtMs, fmtPct, fmtBytes, reuseSource } from '../lib/stats.js';
 import { requestSections } from '../lib/model.js';
-import { parseArgs } from '../lib/stream.js';
+import { parseArgs, endNotice } from '../lib/stream.js';
 import { splitContent, hasA2ui, readUserTurn, actionLabel } from '../lib/a2ui.js';
 import { A2uiBlock, A2Icon } from './a2ui.js';
 import { ghostTail, injectGhost, sumGhostStats } from '../lib/ghost.js';
@@ -250,8 +250,7 @@ export const AssistantMessage = memo(function AssistantMessage({ m, sib, act, li
         ${sum ? null : (g.toolCalls || []).map((c) => html`<${ToolCard} c=${c} act=${act} live=${liveSeg} />`)}
         ${g.error ? html`<div class="err"><b>${g.error.code ? `Error ${g.error.code}` : 'Error'}</b>: ${sum ? 'the summary failed: ' : ''}${g.error.message}${g.error.hint && !sum ? html`<div class="notice">${g.error.hint}</div>` : null}
           ${overflow && !isNode && g.error.canCompact !== false && act.compactRetry ? html`<div class="err-actions"><button class="btn primary" disabled=${busy} onClick=${() => act.compactRetry(m.id)}><${Icon} name="compact" />Compact and retry</button></div>` : null}</div>` : null}
-        ${!liveSeg && g.finish === 'cancelled' ? html`<div class="notice">${sum ? 'Stopped: this summary is not used; the requests send the whole conversation.' : 'Stopped.'}</div>` : null}
-        ${!liveSeg && g.finish === 'length' ? html`<div class="notice">${sum ? 'The summary reached its token budget and is used as it is.' : 'Stopped at the token limit.'}</div>` : null}`;
+        ${!liveSeg && endNotice(g, sum) ? html`<div class="notice">${endNotice(g, sum)}</div>` : null}`;
     })}
     ${waiting && !view.settings.telemetry ? (view.engineReady ? html`<div class="notice"><span class="dot warn pulse" style="display:inline-block;margin-right:8px"></span>Prefilling ${live.progressText || ''}</div>` : html`<${WarmUp} engine=${view.engine} receivedAt=${view.engineAt} now=${view.now} />`) : null}
     ${isNode ? null : html`<${GhostLine} segs=${all} />`}

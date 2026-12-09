@@ -147,6 +147,22 @@ export function applyChunk(seg, data, now = 0) {
   return { seg, changed, insight, ghost };
 }
 
+// The line under a finished reply that did not end by itself ('' when it did, or has no ending yet): stopped by the user, stopped at
+// the token limit, or cut by the server's repetition guard. A cut reply ends with the finish reason 'length' as well; its details
+// (gaudium.loop_guard) say that the guard ended it and how long the repeated passage was.
+export function endNotice(g, summary = false) {
+  if (!g) return '';
+  if (g.finish === 'cancelled') return summary ? 'Stopped: this summary is not used; the requests send the whole conversation.' : 'Stopped.';
+  if (g.finish !== 'length') return '';
+  const lg = g.gaudium && g.gaudium.loop_guard;
+  if (lg && lg.cut) {
+    const what = lg.period === 1 ? 'the same token' : `the same ${lg.period}-token passage`;
+    return `Stopped by the repetition guard: the ${summary ? 'summary' : 'reply'} kept repeating ${what} (${lg.repeated_tokens} tokens of repeats).`
+      + (summary ? ' It is used as it is.' : ' Ask again, or regenerate, for a fresh attempt.');
+  }
+  return summary ? 'The summary reached its token budget and is used as it is.' : 'Stopped at the token limit.';
+}
+
 export function sampleOf(t, now) {
   return {
     // launches: null when the chunk carries no launch count (no bar is drawn from it)

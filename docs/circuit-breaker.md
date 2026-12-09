@@ -45,6 +45,11 @@ A reply that is asked to repeat something many times (a list of 200 identical li
 character) looks like a loop and is ended. Raise `--circuit-breaker-span` or set `--circuit-breaker-repeat 0`
 for such work.
 
+The server has a second, default-on protection that needs no flag: its repetition guard (`--loop-guard`,
+`server.md` 7.9) watches every reply of every engine, method and lane for an exact loop of up to 2048 tokens
+and ends the reply as one that reached its token limit. The breaker's loop detector trips much earlier (128
+tokens against 2048) and can nudge the sampler; a request the breaker ends is an error.
+
 ## NaN and infinity
 
 - **Logits the host reads.** A step whose token the host picks (sampled on the host, a penalised request) has

@@ -53,6 +53,7 @@ const APPLIED: &[&str] = &[
     "draft_trunc",
     "gaudium_method",
     "gaudium_return_tokens",
+    "gaudium_loop_guard",
     // sampler penalties and the logit bias (the shared run parses them: `penalty_fields`)
     "presence_penalty",
     "frequency_penalty",

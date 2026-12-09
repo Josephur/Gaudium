@@ -96,6 +96,7 @@ const FIELDS: &[Field] = &[
     applied("gaudium_ghost"),
     applied("gaudium_hidden_tools"),
     applied("gaudium_return_tokens"),
+    applied("gaudium_loop_guard"),
     // sampler penalties and the logit bias (`server/penalty_fields.rs` parses them)
     applied("presence_penalty"),
     applied("frequency_penalty"),

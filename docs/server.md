@@ -101,6 +101,7 @@ Extensions:
 | `gaudium_method` | the speculative method label the request expects (section 7.4); a 400 when the loaded engine runs another one for this request. `"0"` runs the request without speculation (the plain K = 0 decode) on a model with a drafter, where `selectable` lists it. `"default"` or empty: whatever it runs |
 | `coupled`, `draft_trunc` | sampled speculative decoding: drafts follow the verify's noise (default `true`); drafts truncated to the sampler's support (default `true`) |
 | `gaudium_return_tokens` | the reply's `gaudium.tokens` lists the generated token ids (exactness checks between runs) |
+| `gaudium_loop_guard` | the repetition guard of this request (section 7.9): `false` turns it off, `true` turns it on, `{"repeats": R, "tokens": T}` sets its thresholds |
 | `gaudium_ghost` | streamed chunks carry the drafts of each speculative step (`ghost-drafts.md`) |
 | `gaudium_insight` | streamed chunks carry the NIC-core readouts (`context-radar.md`, `mind-reader.md`) |
 | `gaudium_a2ui` | the client's A2UI renderer (`--a2ui`): the model may answer with an interactive interface |
@@ -181,7 +182,7 @@ at most `v` for 32; the first token is the prefill's and has no digit, so the di
 `predicted_n - 1` when no launch committed more than 32; absent without a launch feed; in a lane, `steps`
 counts the same launches as the digits),
 `tool_calls`, `ignored` (section 1) and `sampling` (`greedy`, `temperature`, `top_k`, `top_p`, `min_p`,
-`seed`; `seed` is `null` for a greedy request). Further sections appear when they apply: 7.5 to 7.8.
+`seed`; `seed` is `null` for a greedy request). Further sections appear when they apply: 7.5 to 7.9.
 
 ### 7.3 Greedy and sampled requests
 
@@ -249,6 +250,41 @@ mixture-of-experts model `moe` (`experts`, `top_k`, `expert_width`, `form`, and 
 keep their experts as FP8 codes), and for a hybrid load `layers` (`[layer, slots]`) and the slot
 `cache`). The Web UI's readout shows a panel only for what the description or
 the request's sections carry.
+
+### 7.9 The repetition guard (`--loop-guard`)
+
+A model can fall into a loop: it writes the same lines again and again until the token limit or the
+context ends it. The server watches every reply for this and cuts it. The guard is on by default.
+
+- **What is cut.** A reply whose newest tokens repeat, token for token, a passage of up to 2048 tokens:
+  once the passage has been repeated `repeats` whole times and the repeats cover at least `tokens`
+  tokens (defaults: 4 and 2048). With the defaults, a 40-token passage is cut after about 51 repeats
+  (2048 tokens), a 1000-token passage after 4 repeats (4000 tokens). The reasoning counts like the
+  answer. The reply keeps everything up to the token that reached the threshold.
+- **What is not.** A reply that repeats something a few times (a table rule, similar lines of code, a
+  passage quoted once) is far below the thresholds and is the reply the engine wrote: the guard only
+  reads the tokens. Passages that differ in one token (a counter, a line number) are not a repeat.
+- **How it ends.** As a reply that ran out of tokens: `finish_reason` `length` (Messages API:
+  `stop_reason` `max_tokens`; Responses API: `incomplete`, reason `max_output_tokens`), with what was
+  written so far. The details say that the guard ended it: `gaudium.loop_guard` =
+  `{"cut": true, "period": P, "repeated_tokens": N, "at_token": T}` (the passage's length in tokens,
+  how many tokens repeated it, and the reply token it was cut at; per choice as well). The object is
+  absent from a reply that was not cut. The server's log has one line per cut, and the Web UI says
+  under the reply that the guard stopped it.
+- **The same for every method.** The guard reads the reply's tokens in order, so the cut does not
+  depend on the speculative method, on `K`, on the lane or on how many tokens a launch commits: a
+  launch that commits tokens past the cut has them dropped, and `usage.completion_tokens` and
+  `gaudium.tokens` are the same as without speculation.
+- **Settings.** `--loop-guard <repeats>,<tokens>` sets the server's thresholds, `--loop-guard off`
+  watches no reply. A request sets its own with `gaudium_loop_guard`: `false` (off: for work that asks
+  for the same text many times), `true`, or `{"repeats": R, "tokens": T}` (each optional; 1 to 1024 and
+  1 to 1048576). `GET /props` reports the server's setting as `loop_guard` (`enabled`, `repeats`,
+  `tokens`, `max_period`).
+
+The rules are verified (`gaudium/verified/loop_guard.bend`: when a run of repeats counts and trips, and
+that a cut is final; `gen_end_guarded` in `tool_calls.bend`: how a cut reply ends). The thresholds use
+the same rule as the circuit breaker's loop detector (`cb_loop_need`, `circuit-breaker.md`), which is a
+separate, opt-in engine feature: it ends a request with an error, and can nudge the sampler first.
 
 ## 8. Models and the engine
 

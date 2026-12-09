@@ -6,7 +6,7 @@
 
 use crate::verified::{
     block_close, block_close_events, block_must_open, call_accepts, call_after_finish,
-    call_is_streaming, call_step, finish_reason, gen_end_closed, hold_max, hold_release,
+    call_is_streaming, call_step, finish_reason, gen_end_guarded, hold_max, hold_release,
     slice_bound, stop_reason, tool_choice_forces, tool_choice_offers, tool_choice_valid,
     tool_force_applies, tool_force_place, tool_thinking_allowed,
 };
@@ -109,18 +109,20 @@ impl CallStream {
     }
 }
 
-/// How a generation ended, from what the engine and the parser report. `stopped`: the parser
-/// stopped the generation (a stop string, or the call limit); `repaired`: the parser closed the
-/// last call itself when the generation ended (the model never finished it), so that call does
-/// not count for the call limit.
+/// How a generation ended, from what the engine, the parser and the repetition guard report.
+/// `loop_cut`: the guard cut the reply (`server/loop_guard.rs`); `stopped`: the parser stopped
+/// the generation (a stop string, or the call limit); `repaired`: the parser closed the last call
+/// itself when the generation ended (the model never finished it), so that call does not count
+/// for the call limit.
 pub fn generation_end(
+    loop_cut: bool,
     stop_string: bool,
     stopped: bool,
     repaired: bool,
     eos: bool,
     cancelled: bool,
 ) -> GenEnd {
-    gen_end_closed(stop_string, stopped, repaired, eos, cancelled)
+    gen_end_guarded(loop_cut, stop_string, stopped, repaired, eos, cancelled)
 }
 
 /// `finish_reason` of a chat completion.
@@ -240,34 +242,44 @@ mod tests {
         assert!(!free.stopped() && free.index() == 3);
 
         // reasons
-        let end = generation_end(false, true, false, false, true);
+        let end = generation_end(false, false, true, false, false, true);
         assert_eq!(finish_reason_name(end, true), "tool_calls");
         assert_eq!(
-            stop_reason_name(generation_end(true, true, false, false, true), false),
+            stop_reason_name(generation_end(false, true, true, false, false, true), false),
             "stop_sequence"
         );
         assert_eq!(
-            finish_reason_name(generation_end(false, false, false, false, true), true),
+            finish_reason_name(generation_end(false, false, false, false, false, true), true),
             "cancelled"
         );
         assert_eq!(
-            stop_reason_name(generation_end(false, false, false, false, false), true),
+            stop_reason_name(generation_end(false, false, false, false, false, false), true),
             "max_tokens"
         );
         // a call the parser closed at the end does not reach the call limit: the generation ends
         // as the engine ended it
         assert_eq!(
-            generation_end(false, true, true, false, false),
+            generation_end(false, false, true, true, false, false),
             GenEnd::GeLength
         );
         assert_eq!(
-            generation_end(false, true, true, false, true),
+            generation_end(false, false, true, true, false, true),
             GenEnd::GeCancelled
         );
         assert_eq!(
-            generation_end(false, true, true, true, false),
+            generation_end(false, false, true, true, true, false),
             GenEnd::GeEos
         );
+
+        // a reply the repetition guard cut ends as one that ran out of tokens, whatever the
+        // launch that carried the cut token still read (an end-of-sequence token, the cancel
+        // that stopped the engine)
+        for (eos, cancelled) in [(false, true), (true, true), (true, false)] {
+            let end = generation_end(true, false, false, false, eos, cancelled);
+            assert_eq!(end, GenEnd::GeLength);
+            assert_eq!(finish_reason_name(end, false), "length");
+            assert_eq!(stop_reason_name(end, false), "max_tokens");
+        }
 
         // arithmetic
         assert_eq!(

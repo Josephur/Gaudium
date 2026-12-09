@@ -81,6 +81,7 @@ mod ghost;
 mod jinja;
 mod lane_launches;
 mod lanes;
+pub mod loop_guard;
 mod mcp_client;
 mod multipart;
 mod outparse;
@@ -255,6 +256,9 @@ pub struct ServerConfig {
     /// Hardware/CPU media decoder & split buffer pool configuration (`--vdec`, `--vdec-pool`,
     /// `--vdec-split`).
     pub vdec: crate::media::VdecConfig,
+    /// The repetition guard (`--loop-guard`, `loop_guard.rs`): a reply that repeats a passage
+    /// over and over is cut. On by default; a request may set its own (`gaudium_loop_guard`).
+    pub loop_guard: loop_guard::Config,
 }
 
 /// Token ids an own-MTP drafter reads out per draft (the old engine's measured default: the same
@@ -1215,6 +1219,8 @@ impl AppState {
             a2ui::capabilities_json(self.cfg.a2ui, false),
             self.cfg.xray,
         );
+        // the repetition guard as the server runs it (a request may set its own)
+        out.push_str(&format!(",\"loop_guard\":{}", self.cfg.loop_guard.props_json()));
         // (only a server with a feature on the NIC cores says so: nothing is added without one)
         out.push_str(&insight::props_member(self.insight_off(idx).as_deref()));
         // (only a server started with --ghost-drafts says so: nothing is added without it)
@@ -3002,6 +3008,11 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
             "[server] MOCK ENGINE (--mock-engine): no model runs and the card is never opened; every request gets a fixed reply at {tok_s} tokens a second"
         );
     }
+    eprintln!(
+        "[server] repetition guard ({}): {}",
+        loop_guard::FLAG,
+        cfg.loop_guard.describe()
+    );
     eprintln!(
         "[server] listening on http://{0}/{1} (models: {2}, lazy={3}, idle_park={4}s, ui={5})",
         addr,
@@ -5723,6 +5734,15 @@ fn run_prompt(
             return;
         }
     };
+    // The repetition guard of this request (`loop_guard.rs`): the server's, unless the request
+    // sets its own.
+    let loop_cfg = match loop_guard::Config::of_request(state.cfg.loop_guard, val) {
+        Ok(c) => c,
+        Err(e) => {
+            refuse(api, stream, begun.as_ref(), 400, "invalid_request_error", &e);
+            return;
+        }
+    };
     // Structured output (`response_format`, strict tools): the reply's grammar, applied per
     // position on the same host-picked path.
     let structured_req = match structured::request(val, &prompt) {
@@ -6589,6 +6609,11 @@ fn run_prompt(
     let think_cut: Cell<Option<ThinkStep>> = Cell::new(None);
     let client_cancelled = Cell::new(false);
     let kept: RefCell<Vec<Vec<i32>>> = RefCell::new(vec![Vec::new(); runs]);
+    // The repetition guard of each generation (`loop_guard.rs`; `None`: not watched). It reads
+    // the tokens as they are kept, so every decode method and lane is cut at the same token.
+    let guards: RefCell<Vec<Option<loop_guard::Guard>>> =
+        RefCell::new((0..runs).map(|_| loop_guard::Guard::begin(loop_cfg)).collect());
+    let loop_cut = |r: usize| guards.borrow()[r].as_ref().and_then(loop_guard::Guard::cut);
     // each generation's characters of output text before its next token (a text completion's
     // `text_offset`)
     let mut lp_chars: Vec<u64> = vec![0; runs];
@@ -6601,6 +6626,11 @@ fn run_prompt(
             // tap before the token. It is taken for every token handed over, kept or dropped, so
             // the tap stays in step.
             let mut lp_read = taps[r].as_ref().map(|tap| tap.pop());
+            // the rest of a launch after the repetition guard's cut is dropped
+            // (`lg_cut_absorbing`): the cut token was the reply's last
+            if guards.borrow()[r].as_ref().is_some_and(loop_guard::Guard::is_cut) {
+                return;
+            }
             let mut forced = false;
             let mut toks: &[i32] = std::slice::from_ref(&tok_id);
             if let Some(tb) = think.borrow_mut().as_mut().filter(|_| !g.parser.stopped()) {
@@ -6632,7 +6662,17 @@ fn run_prompt(
                 }
             }
             for &tok_id in toks {
+                let mut guard = guards.borrow_mut();
+                if guard[r].as_ref().is_some_and(loop_guard::Guard::is_cut) {
+                    break;
+                }
                 kept.borrow_mut()[r].push(tok_id);
+                // the repetition guard reads the kept token; the one that trips a run is kept
+                // and ends the generation here, as a stop string does
+                if guard[r].as_mut().is_some_and(|x| x.token(tok_id)) {
+                    group.flag(r).store(true, Ordering::Relaxed);
+                }
+                drop(guard);
                 let piece = if tok_ref.is_special(tok_id) {
                     // a special token is text only when it is part of the family's tags
                     let text = String::from_utf8_lossy(tok_ref.token_bytes(tok_id)).into_owned();
@@ -6864,7 +6904,8 @@ fn run_prompt(
         if think.borrow().is_some() {
             let first = std::mem::replace(&mut reports[0], Err(String::new()));
             let resume = match (&first, think_cut.get()) {
-                (Ok(_), Some(ThinkStep::Close)) if !client_cancelled.get() => think
+                // (a reply the repetition guard cut does not go on)
+                (Ok(_), Some(ThinkStep::Close)) if !client_cancelled.get() && loop_cut(0).is_none() => think
                     .borrow()
                     .as_ref()
                     .map(ThinkBudget::remaining)
@@ -6915,8 +6956,28 @@ fn run_prompt(
                 rep
             });
         }
+        // A reply the repetition guard cut reports the tokens it kept: the rest of the cut
+        // launch was dropped, so every decode method reports the same reply.
+        for (r, report) in reports.iter_mut().enumerate() {
+            if let (Ok(rep), Some(_)) = (report, loop_cut(r)) {
+                rep.generated_tokens = kept.borrow()[r].clone();
+                set_token_rates(rep);
+            }
+        }
         reports
     };
+    for r in 0..runs {
+        if let Some(cut) = loop_cut(r) {
+            eprintln!(
+                "[server] request {req_num} ({req_id}): the repetition guard cut generation {r} at reply token {}: its last {} tokens repeated a {}-token passage ({}; {})",
+                cut.at,
+                cut.run + cut.period,
+                cut.period,
+                loop_guard::FLAG,
+                loop_cfg.describe()
+            );
+        }
+    }
     if state.cfg.verbose {
         // a lane's tokens reach the callback through the lane's channel, on this thread
         let thread = if engine.is_some() {
@@ -7038,12 +7099,14 @@ fn run_prompt(
     let ends: Vec<(GenEnd, bool, bool)> = gens
         .iter()
         .zip(&reports)
-        .map(|(g, rep)| {
+        .enumerate()
+        .map(|(r, (g, rep))| {
             let has_calls = !g.parser.tool_calls().is_empty();
             let stop_string = !g.parser.matched_stop().is_empty();
             // a call the parser closed at the end (cut by the length limit or a cancel) never
             // counts as the call limit
             let end = generation_end(
+                loop_cut(r).is_some(),
                 stop_string,
                 g.parser.stopped(),
                 g.parser.repaired(),
@@ -7241,6 +7304,10 @@ fn run_prompt(
             )
         ));
     }
+    // the repetition guard cut the reply: where, and at which period
+    if let Some(cut) = loop_cut(0) {
+        details.push_str(&format!(",\"loop_guard\":{}", cut.json()));
+    }
     // `gaudium_return_tokens`: the generated token ids (exactness checks between runs)
     if return_tokens {
         details.push_str(&format!(",\"tokens\":{}", ids_json(&rep.generated_tokens)));
@@ -7269,6 +7336,9 @@ fn run_prompt(
                         ",\"draft_n\":{},\"draft_n_accepted\":{}",
                         g.drafted, g.draft_accepted
                     ));
+                }
+                if let Some(cut) = loop_cut(r) {
+                    s.push_str(&format!(",\"loop_guard\":{}", cut.json()));
                 }
                 if return_tokens {
                     s.push_str(&format!(",\"tokens\":{}", ids_json(&g.generated_tokens)));

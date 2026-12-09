@@ -1165,6 +1165,8 @@ pub fn translate_with(body: &JsonValue, known: &[JsonValue]) -> R<Translated> {
         "gaudium_a2ui",
         // the generated token ids in the reply's details (exactness checks between runs)
         "gaudium_return_tokens",
+        // the repetition guard of this request (`loop_guard.rs`)
+        "gaudium_loop_guard",
         "reasoning_effort",
         "coupled",
         "draft_trunc",

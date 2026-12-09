@@ -737,6 +737,16 @@ Serve options:
   --pdf-max-docs <N>    Most documents (PDFs and text files, Messages document blocks,
                         chat file parts and Responses input_file parts) one request may
                         carry (default: 100)
+  --loop-guard <off|R,T>  The repetition guard (default: 4,2048). A reply that repeats a
+                        passage over and over is cut: once its last tokens have
+                        repeated the same passage (up to 2048 tokens long) R whole
+                        times and for at least T tokens. The cut reply ends as one
+                        that ran out of tokens (finish_reason "length"), and its
+                        details say so (gaudium.loop_guard). A reply that is not cut
+                        is not changed, and every decode method and lane is cut at
+                        the same token. off: no reply is watched. A request sets its
+                        own with gaudium_loop_guard (false, true, or
+                        {"repeats": R, "tokens": T}); docs/server.md 7.9
   --verbose             Print server, HBM, and recipe diagnostics
   --debug-endpoints     Serve the debug endpoints: GET /gaudium/requests lists the
                         last 64 chat requests (job, reply id, endpoint, model,

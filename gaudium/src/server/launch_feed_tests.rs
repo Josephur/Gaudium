@@ -216,7 +216,7 @@ impl GenEngine for StepEngine {
 
 /// How a request is served.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Mode {
+pub(super) enum Mode {
     /// The engine alone (no lanes).
     Single,
     /// A lane of an engine that runs its lanes' requests one at a time.
@@ -248,7 +248,7 @@ fn families() -> Vec<ModelFamily> {
 }
 
 /// A harness whose one model, of `family`, is served by a [`StepEngine`] in `mode`.
-fn step_harness(family: ModelFamily, mode: Mode, k: u64) -> Harness {
+pub(super) fn step_harness(family: ModelFamily, mode: Mode, k: u64) -> Harness {
     let h = lane_harness_family(if mode == Mode::Single { 1 } else { 2 }, family);
     let m = &h.state.models[0];
     let engine = StepEngine {

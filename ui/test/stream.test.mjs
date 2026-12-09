@@ -1,7 +1,7 @@
 // Unit tests of the SSE parser and the chat-completion chunk reducer (no DOM, no server): node --test ui/test/
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createSSEParser, newSegment, applyChunk, parseArgs, readSSE, sampleOf } from '../js/lib/stream.js';
+import { createSSEParser, newSegment, applyChunk, parseArgs, readSSE, sampleOf, endNotice } from '../js/lib/stream.js';
 
 const collect = (pieces, end = true) => {
   const out = [];
@@ -94,4 +94,29 @@ test('readSSE reads a response body split inside a multi-byte character', async 
   const got = [];
   await readSSE({ body }, (d) => got.push(d));
   assert.deepEqual(got, ['{"c":"é😀"}', '[DONE]']);
+});
+
+test('a reply the repetition guard cut says so, not that it reached the token limit', () => {
+  // the server ends a cut reply with finish_reason "length" and puts the cut in the last chunk's details
+  const seg = newSegment();
+  applyChunk(seg, JSON.stringify({ choices: [{ index: 0, delta: { content: 'a;\na;\na;\n' } }] }));
+  applyChunk(seg, JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'length' }],
+    gaudium: { method: 'ds-ap', loop_guard: { cut: true, period: 43, repeated_tokens: 2048, at_token: 46026 } } }));
+  assert.equal(seg.finish, 'length');
+  const said = endNotice(seg);
+  assert.match(said, /repetition guard/);
+  assert.match(said, /43-token passage/);
+  assert.match(said, /2048 tokens/);
+  assert.doesNotMatch(said, /token limit/);
+  // a one-token loop reads naturally
+  assert.match(endNotice({ finish: 'length', gaudium: { loop_guard: { cut: true, period: 1, repeated_tokens: 2048 } } }), /the same token \(/);
+  // a compaction summary that was cut is still used, and says so
+  assert.match(endNotice(seg, true), /summary kept repeating.*used as it is/);
+  // the endings without a cut keep their lines; a reply that ended by itself has none
+  assert.equal(endNotice({ finish: 'length', gaudium: { method: 'ds-ap' } }), 'Stopped at the token limit.');
+  assert.equal(endNotice({ finish: 'length' }, true), 'The summary reached its token budget and is used as it is.');
+  assert.equal(endNotice({ finish: 'cancelled' }), 'Stopped.');
+  assert.equal(endNotice({ finish: 'stop', gaudium: {} }), '');
+  assert.equal(endNotice({ finish: 'tool_calls' }), '');
+  assert.equal(endNotice(null), '');
 });
