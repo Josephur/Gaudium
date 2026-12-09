@@ -41,6 +41,12 @@ Usage:
   gaudium --tokenize <model_dir> <text>     Encode & round-trip decode via tokenizer.json
                                             (or a GGUF model's tokenizer metadata)
   gaudium --hpu-smoke                       Run live Gaudi 2 BF16 add smoke test
+  gaudium --doctor                          Check Gaudi 2 host readiness without opening the
+                                            card (kernel >= 6.8 iommu=pt, wedged D-state
+                                            /dev/accel/accel* holders, /dev/infiniband/uverbs*
+                                            accessibility, NIC pcs_link_toggles, and host
+                                            sysctl/THP summary; respects --no-comm-layer).
+                                            Exit 0 clean, 2 warnings, 1 blocked
   gaudium --no-comm-layer --nic-firmware <image> --nic-selftest
                                             Check the engine's firmware on the card's NIC
                                             cores against the engine's own model of it, at
