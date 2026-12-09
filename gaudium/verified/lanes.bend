@@ -4187,6 +4187,46 @@ def spec_kept_follows_engine(drafter_on):
     case True{}: {==}
     case False{}: {==}
 
+# Whether a request's opt-out of speculation (`spec_off`) is admitted: with a drafter loaded
+# (`drafter_on`), only by an engine that can leave the drafter out of one request while the
+# requests beside it keep it (`per_request_ok`); without one, the request runs the plain decode
+# anyway. A request that does not opt out is never refused by this rule.
+def spec_off_admitted(drafter_on: Bool, per_request_ok: Bool, spec_off: Bool) -> Bool:
+  Bool.not(Bool.and(spec_off, Bool.and(drafter_on, Bool.not(per_request_ok))))
+
+# promise: an opt-out of speculation on a model with a drafter is admitted only by an engine that can leave the drafter out of that request
+# harm: a request labelled as plain decoding runs speculatively in a batched step that can not leave its drafter out
+# catches: Bool.not(per_request_ok) dropped in spec_off_admitted (every opt-out on a model with a drafter refused)
+law spec_off_admitted_needs_per_request:
+  for per_request_ok: Bool
+  {spec_off_admitted(True{}, per_request_ok, True{}) == per_request_ok : Bool}
+
+def spec_off_admitted_needs_per_request(per_request_ok):
+  match per_request_ok:
+    case True{}: {==}
+    case False{}: {==}
+
+# promise: a request that does not opt out of speculation is never refused by the opt-out rule
+# harm: ordinary requests are refused with a 400 on an engine that can not leave its drafter out of one request
+# catches: spec_off_admitted ignores spec_off (Bool.and(drafter_on, Bool.not(per_request_ok)) refused alone)
+law spec_off_admitted_when_kept:
+  for drafter_on: Bool
+  for per_request_ok: Bool
+  {spec_off_admitted(drafter_on, per_request_ok, False{}) == True{} : Bool}
+
+def spec_off_admitted_when_kept(drafter_on, per_request_ok):
+  {==}
+
+# promise: an opt-out of speculation on a model without a drafter is never refused (it runs the plain decode anyway)
+# harm: a plain-decode request on a model without a drafter is refused with a 400
+# catches: drafter_on dropped in spec_off_admitted (every opt-out refused on an engine without per-request opt-out)
+law spec_off_admitted_without_drafter:
+  for per_request_ok: Bool
+  {spec_off_admitted(False{}, per_request_ok, True{}) == True{} : Bool}
+
+def spec_off_admitted_without_drafter(per_request_ok):
+  {==}
+
 # Whether a lane slot runs a speculative verify step, for a request that may have opted out of
 # speculation (`spec_off`): `ln_slot_uses_spec` with the drafter counted only when the request
 # runs it (`spec_request_runs_drafter`).

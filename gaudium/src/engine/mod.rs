@@ -904,10 +904,17 @@ pub fn has_logprob_readout(family: ModelFamily, lanes: usize) -> bool {
 /// served one request at a time, and the lanes of the Qwen3 / Qwen3.5 / Qwen3.8, Qwen4-MoE and
 /// Inkling 2 engines (a per-slot choice). Gemma 4 in lanes runs every slot of a batched step with
 /// the drafter or none, so it has no such request.
+/// Every family is listed, so a new one states its answer. The verified rule that admits a
+/// request's opt-out from this fact is `spec_off_admitted`.
 pub fn spec_off_per_request(family: ModelFamily, lanes: usize) -> bool {
     match family {
+        ModelFamily::Qwen3
+        | ModelFamily::Qwen3Moe
+        | ModelFamily::Qwen35Dense
+        | ModelFamily::Qwen35Moe
+        | ModelFamily::Qwen4Moe
+        | ModelFamily::Inkling2 => true,
         ModelFamily::Gemma4 | ModelFamily::Gemma4Assistant => lanes <= 1,
-        _ => true,
     }
 }
 
@@ -1021,6 +1028,12 @@ mod tests {
         }
         assert!(spec_off_per_request(ModelFamily::Gemma4, 1));
         assert!(!spec_off_per_request(ModelFamily::Gemma4, 2));
+        // the admission rule over that fact (verified `spec_off_admitted`)
+        let admitted = crate::verified::spec_off_admitted;
+        assert!(admitted(true, true, true));
+        assert!(!admitted(true, false, true), "Gemma 4 lanes with a drafter refuse the opt-out");
+        assert!(admitted(false, false, true), "no drafter: the plain decode anyway");
+        assert!(admitted(true, false, false), "no opt-out: never refused");
     }
 
     #[test]

@@ -1191,10 +1191,14 @@ fn start_lane(eng: &mut Gemma4Engine, lane: usize, job: LaneJob) -> Result<Optio
         ));
         return Ok(None);
     }
-    // A batched step runs every slot with the engine's drafter or none, so a request that opted
-    // out of speculation (`gaudium_method: "0"`) can not be served in a lane of a speculative
-    // engine (the server refuses it first: `engine::spec_off_per_request`).
-    if params.non_speculative && eng.specrt.is_some() && eng.spec_on {
+    // A batched step runs every slot with the engine's drafter or none (no per-request opt-out),
+    // so a request that opted out of speculation (`gaudium_method: "0"`) can not be served in a
+    // lane of a speculative engine (the server refuses it first: `engine::spec_off_per_request`).
+    if !crate::verified::spec_off_admitted(
+        eng.specrt.is_some() && eng.spec_on,
+        false,
+        params.non_speculative,
+    ) {
         out(done_event(
             Err("a request without speculation can not run in a lane of a Gemma 4 engine loaded with a drafter: serve the model without --parallel to use it".into()),
             eng,

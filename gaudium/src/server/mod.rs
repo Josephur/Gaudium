@@ -5811,7 +5811,7 @@ fn run_prompt(
         .and_then(|v| v.as_str())
         .filter(|w| !w.is_empty() && *w != "default");
     let spec_off = want_method == Some(readout::METHOD_OFF);
-    if spec_off && drafter.is_some() && !crate::engine::spec_off_per_request(m.spec.family, m.lanes) {
+    if !crate::verified::spec_off_admitted(drafter.is_some(), spec_off_ok(m), spec_off) {
         refuse(
             api,
             stream,
