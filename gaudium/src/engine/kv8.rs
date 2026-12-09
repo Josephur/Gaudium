@@ -165,11 +165,11 @@ pub fn decode_form(sc: Option<&spec::SpecConfig>) -> (KvDecode, &'static str) {
     match sc.map(|s| &s.method) {
         None => (KvDecode::KdPlain, "K=0"),
         Some(spec::SpecMethod::DSpine { .. }) => (KvDecode::KdChain, "the DSpine drafter"),
+        Some(spec::SpecMethod::DFlash2 { .. }) => (KvDecode::KdChain, "the DFlash2 drafter"),
         Some(spec::SpecMethod::Oracle { .. }) => (KvDecode::KdChain, "oracle drafts"),
         Some(spec::SpecMethod::OracleTree { .. }) => (KvDecode::KdTree, "a draft tree"),
         Some(spec::SpecMethod::Mtp { tree: Some(_), .. }) => (KvDecode::KdTree, "the MTP tree"),
         Some(spec::SpecMethod::Mtp { .. }) => (KvDecode::KdOther, "the MTP drafter"),
-        Some(spec::SpecMethod::DFlash2 { .. }) => (KvDecode::KdOther, "the DFlash2 drafter"),
         Some(spec::SpecMethod::Assistant { .. }) => (KvDecode::KdOther, "an assistant drafter"),
     }
 }
@@ -929,5 +929,68 @@ mod tests {
         cfg.kv_scales = Some(PathBuf::from("/tmp/explicit_kv_scales.txt"));
         let err = resolve(&cfg, &mut s).unwrap_err();
         assert!(err.contains("--kv-scales"), "{err}");
+    }
+
+    #[test]
+    fn dflash2_chain_verify_uses_k8v4_trunk_and_bf16_drafter_caches() {
+        let dc = spec::dflash2::DFlash2Cfg::from_json(spec::dflash2::tests::CFG_27B).unwrap();
+        let k4 = spec_27b(KvDtype::KvK8v4);
+        let gb =
+            spec::dflash2::build_step_graph_as(&k4, &dc, 8192, 2, dc.block, dc.block, &[], false);
+        assert_eq!(tensor(&gb, "L3_kcache").unwrap().0, SynDataType::Fp8_143);
+        assert_eq!(tensor(&gb, "L3_vcache").unwrap().0, SynDataType::Uint8);
+        assert_eq!(tensor(&gb, "L3_vscale").unwrap().0, SynDataType::Bf16);
+        assert!(tensor(&gb, "L3_kv8").is_some());
+        // Drafter context caches stay BF16 (non-trunk D<l>_ prefix).
+        assert_eq!(tensor(&gb, "D0_kcache").unwrap().0, SynDataType::Bf16);
+        assert_eq!(tensor(&gb, "D0_vcache").unwrap().0, SynDataType::Bf16);
+        assert!(tensor(&gb, "D0_vscale").is_none());
+        let views = gb.node_io_views();
+        assert!(views.iter().any(|n| n.guid == "gaudium_attn_v4dq"));
+        assert!(views.iter().any(|n| n.guid == "gaudium_attn_combine_k8v4"));
+
+        // Batched speculative step with DFlash2 across 2 lanes.
+        let draft = spec::lanes::LaneDraft::DFlash2(dc.clone());
+        let gbl = spec::lanes::build_batched_spec_step_graph(
+            &k4,
+            8192,
+            2,
+            &[dc.block, dc.block],
+            dc.block,
+            &draft,
+            &[],
+            false,
+        );
+        for j in 0..2 {
+            assert_eq!(
+                tensor(&gbl, &format!("s{j}_L3_kcache")).unwrap().0,
+                SynDataType::Fp8_143
+            );
+            assert_eq!(
+                tensor(&gbl, &format!("s{j}_L3_vcache")).unwrap().0,
+                SynDataType::Uint8
+            );
+            assert_eq!(
+                tensor(&gbl, &format!("s{j}_L3_vscale")).unwrap().0,
+                SynDataType::Bf16
+            );
+            assert_eq!(
+                tensor(&gbl, &format!("s{j}_D0_kcache")).unwrap().0,
+                SynDataType::Bf16
+            );
+            assert_eq!(
+                spec::lanes::spec_slot_bound(&format!("s{j}_L3_vscale")),
+                Some((j, "L3_vscale"))
+            );
+        }
+
+        // Policy pin: DFlash2 maps to KdChain and passes k8v4 / fp8 load checks.
+        let sc = spec::SpecConfig {
+            method: spec::SpecMethod::DFlash2 {
+                draft_model: PathBuf::from("dflash2"),
+            },
+            draft_k: vec![7],
+        };
+        assert_eq!(decode_form(Some(&sc)).0, KvDecode::KdChain);
     }
 }
