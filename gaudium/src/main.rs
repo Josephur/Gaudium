@@ -770,7 +770,8 @@ fn print_usage() {
          \x20                       passage over and over is cut: once its last tokens have\n\
          \x20                       repeated the same passage (up to 2048 tokens long) R whole\n\
          \x20                       times and for at least T tokens. The cut reply ends as one\n\
-         \x20                       that ran out of tokens (finish_reason \"length\"), and its\n\
+         \x20                       that ran out of tokens (finish_reason \"length\"; with tool\n\
+         \x20                       calls already in it, \"tool_calls\"), and its\n\
          \x20                       details say so (gaudium.loop_guard). A reply that is not cut\n\
          \x20                       is not changed, and every decode method and lane is cut at\n\
          \x20                       the same token. off: no reply is watched. A request sets its\n\

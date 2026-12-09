@@ -110,6 +110,8 @@ test('a reply the repetition guard cut says so, not that it reached the token li
   assert.doesNotMatch(said, /token limit/);
   // a one-token loop reads naturally
   assert.match(endNotice({ finish: 'length', gaudium: { loop_guard: { cut: true, period: 1, repeated_tokens: 2048 } } }), /the same token \(/);
+  // a cut reply that already holds tool calls ends with 'tool_calls': the notice is shown all the same
+  assert.match(endNotice({ finish: 'tool_calls', gaudium: { loop_guard: { cut: true, period: 60, repeated_tokens: 2048 } } }), /repetition guard.*60-token passage/);
   // a compaction summary that was cut is still used, and says so
   assert.match(endNotice(seg, true), /summary kept repeating.*used as it is/);
   // the endings without a cut keep their lines; a reply that ended by itself has none

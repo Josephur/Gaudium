@@ -6626,14 +6626,16 @@ fn run_prompt(
             // tap before the token. It is taken for every token handed over, kept or dropped, so
             // the tap stays in step.
             let mut lp_read = taps[r].as_ref().map(|tap| tap.pop());
-            // the rest of a launch after the repetition guard's cut is dropped
-            // (`lg_cut_absorbing`): the cut token was the reply's last
-            if guards.borrow()[r].as_ref().is_some_and(loop_guard::Guard::is_cut) {
-                return;
-            }
+            // a token that arrives after the repetition guard's cut is not part of the reply:
+            // the thinking budget does not count it, and the guard drops it below
+            let loop_cut_before = guards.borrow()[r].as_ref().is_some_and(loop_guard::Guard::is_cut);
             let mut forced = false;
             let mut toks: &[i32] = std::slice::from_ref(&tok_id);
-            if let Some(tb) = think.borrow_mut().as_mut().filter(|_| !g.parser.stopped()) {
+            if let Some(tb) = think
+                .borrow_mut()
+                .as_mut()
+                .filter(|_| !g.parser.stopped() && !loop_cut_before)
+            {
                 // the rest of the launch after a cut is dropped
                 if think_cut.get().is_some() {
                     return;
@@ -6662,17 +6664,28 @@ fn run_prompt(
                 }
             }
             for &tok_id in toks {
-                let mut guard = guards.borrow_mut();
-                if guard[r].as_ref().is_some_and(loop_guard::Guard::is_cut) {
+                // The repetition guard takes every token on its way into the reply. After its
+                // cut it keeps none: the rest of the launch is dropped (`lg_cut_absorbing`). A
+                // token that arrives after the generation ended (a stop string, the call limit)
+                // goes on as before, but the guard does not read it (`lg_reads`): a launch of one
+                // token never delivers it.
+                let take = guards.borrow_mut()[r]
+                    .as_mut()
+                    .map(|x| x.token(tok_id, g.parser.stopped()));
+                if take == Some(loop_guard::Take::Dropped) {
                     break;
                 }
                 kept.borrow_mut()[r].push(tok_id);
-                // the repetition guard reads the kept token; the one that trips a run is kept
-                // and ends the generation here, as a stop string does
-                if guard[r].as_mut().is_some_and(|x| x.token(tok_id)) {
+                // the token that trips a run is the reply's last: the generation ends here, as
+                // it does at a stop string
+                if take == Some(loop_guard::Take::Last) {
                     group.flag(r).store(true, Ordering::Relaxed);
+                    // the readouts of this run end with it: the rest of the step's rows are of
+                    // tokens that are dropped
+                    if let Some(t) = insight_tap.as_ref().filter(|_| r == 0) {
+                        t.cut_run(kept.borrow()[r].len() as u64);
+                    }
                 }
-                drop(guard);
                 let piece = if tok_ref.is_special(tok_id) {
                     // a special token is text only when it is part of the family's tags
                     let text = String::from_utf8_lossy(tok_ref.token_bytes(tok_id)).into_owned();

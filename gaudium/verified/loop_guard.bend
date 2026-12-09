@@ -7,9 +7,12 @@
 #     `r + p` tokens of the reply repeat every `p` tokens
 #   - Whether a run has reached its threshold. The threshold of a period is `cb_loop_need` of
 #     `circuit_breaker.bend` (whole repeats of the period and a span of tokens; 0 = never)
-#   - What the guard does with the answer: a watched reply goes on until a run trips, then it is
-#     cut, and a cut reply stays cut (no later token is kept, whatever the launch that carried
-#     the tripping token still delivers)
+#   - Which tokens the guard reads: none after its cut, and none that a launch still delivers
+#     after the generation ended (a stop string, the call limit). A launch of one token never
+#     delivers such a token, so reading it would make the cut depend on the decode method
+#   - What the guard does with the answer: a reply goes on until a run trips, then it is cut, and
+#     a cut reply stays cut (no later token is kept, whatever the launch that carried the
+#     tripping token still delivers)
 # How the cut ends the generation for the client is `gen_end_guarded` of `tool_calls.bend`.
 #
 # The guard reads only the reply's own tokens, in order. Two runs that generate the same tokens
@@ -60,6 +63,10 @@ type LgState is Data:
   LgWatch{}  # every token so far was kept
   LgCut{}    # a run tripped: the reply ends with the token that tripped it
 
+# The guard of a generation that begins: it has read no token.
+def lg_begin() -> LgState:
+  LgWatch{}
+
 def lg_is_cut(st: LgState) -> Bool:
   match st:
     case LgWatch{}:
@@ -74,7 +81,19 @@ def lg_step_watch(trips: Bool) -> LgState:
     case False{}:
       LgWatch{}
 
-# The guard after a kept token. `trips`: a run tripped with it.
+# Does the guard read the token it is handed (does the token count for the runs)? `stopped`: the
+# generation had ended before this token (its parser met a stop string or the call limit), and
+# the launch that carried the end still delivers the token. (After the cut nothing is read
+# either: that only saves work, the token is dropped whatever the runs say.)
+def lg_reads(st: LgState, stopped: Bool) -> Bool:
+  match st:
+    case LgCut{}:
+      False{}
+    case LgWatch{}:
+      Bool.not(stopped)
+
+# The guard after a token it was handed. `trips`: the guard read the token and a run tripped
+# with it.
 def lg_step(st: LgState, trips: Bool) -> LgState:
   match st:
     case LgCut{}:
@@ -85,6 +104,38 @@ def lg_step(st: LgState, trips: Bool) -> LgState:
 # ============================================================================
 # 4. Laws
 # ============================================================================
+
+# promise: a guard that has been handed no token has not cut its reply.
+# harm: every token of every watched reply would be dropped: the server would answer nothing.
+# catches: lg_begin returns LgCut{} (a generation begins cut)
+law lg_begin_not_cut:
+  {lg_is_cut(lg_begin()) == False{} : Bool}
+
+def lg_begin_not_cut():
+  {==}
+
+# promise: the guard reads the tokens of a reply that began and has not ended.
+# harm: no token would count for a run, so no loop would ever be cut: the guard would do nothing.
+# catches: lg_reads answers False{} for LgWatch{} (no token is read)
+law lg_running_reply_is_read:
+  {lg_reads(lg_begin(), False{}) == True{} : Bool}
+
+def lg_running_reply_is_read():
+  {==}
+
+# promise: the guard reads no token that arrives after the generation ended, whatever its state.
+# harm: a launch of several tokens that carried a stop string would trip the guard with tokens a one-token launch never delivers: the same reply would end at its stop string under K = 0 and as a cut under speculation.
+# catches: lg_reads answers True{} for LgWatch{} whatever stopped is (the tokens after a stop string count for the runs)
+law lg_ended_reply_not_read:
+  for st: LgState
+  {lg_reads(st, True{}) == False{} : Bool}
+
+def lg_ended_reply_not_read(st):
+  match st:
+    case LgWatch{}:
+      {==}
+    case LgCut{}:
+      {==}
 
 # promise: a reply the guard cut stays cut, whatever tokens arrive after the cut.
 # harm: the rest of the launch that carried the tripping token would be written to the client again, and a wider draft would write more of it: the cut would depend on the decode method.

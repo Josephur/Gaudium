@@ -741,7 +741,8 @@ Serve options:
                         passage over and over is cut: once its last tokens have
                         repeated the same passage (up to 2048 tokens long) R whole
                         times and for at least T tokens. The cut reply ends as one
-                        that ran out of tokens (finish_reason "length"), and its
+                        that ran out of tokens (finish_reason "length"; with tool
+                        calls already in it, "tool_calls"), and its
                         details say so (gaudium.loop_guard). A reply that is not cut
                         is not changed, and every decode method and lane is cut at
                         the same token. off: no reply is watched. A request sets its

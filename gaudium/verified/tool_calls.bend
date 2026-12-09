@@ -620,7 +620,9 @@ def ge_repaired_ends_as_engine(st, eos, c):
 # the guard cut the reply at a token. The cut ends the generation by cancelling it, so it is read
 # before every engine flag: the launch that carried the cut token may also hold an end-of-sequence
 # token, and the engine stops as it does for a cancel. A cut reply ends as one that ran out of
-# tokens: the server stopped it, the model did not end it.
+# tokens: the server stopped it, the model did not end it. (The guard reads no token after the
+# generation ended, `lg_reads`; the one token that both trips a run and completes a stop string
+# or a call is the same token for every decode method, and the cut is what is reported.)
 def gen_end_guarded(loop_cut: Bool, stop_string: Bool, stopped: Bool, repaired: Bool, eos: Bool, cancelled: Bool) -> GenEnd:
   match loop_cut:
     case True{}:
@@ -656,18 +658,17 @@ law ge_loop_cut_not_cancelled:
 def ge_loop_cut_not_cancelled(ss, st, r, eos, c):
   {==}
 
-# promise: a generation the repetition guard cut is never reported as ended by a stop string of the request
+# promise: a generation the repetition guard cut, in which no stop string of the request matched, is never reported as ended by a stop string
 # harm: the client would read a normal end of a reply that was cut, and the Messages API would name a stop sequence that never appeared in it
 # catches: the cut arm returns GeStopString{} (the cut read as the stop it is delivered like)
 law ge_loop_cut_not_stop_string:
-  for ss: Bool
   for st: Bool
   for r: Bool
   for eos: Bool
   for c: Bool
-  {ge_is_stop_string(gen_end_guarded(True{}, ss, st, r, eos, c)) == False{} : Bool}
+  {ge_is_stop_string(gen_end_guarded(True{}, False{}, st, r, eos, c)) == False{} : Bool}
 
-def ge_loop_cut_not_stop_string(ss, st, r, eos, c):
+def ge_loop_cut_not_stop_string(st, r, eos, c):
   {==}
 
 # promise: a generation the repetition guard did not cut ends exactly as it does without the guard

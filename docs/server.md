@@ -266,7 +266,9 @@ context ends it. The server watches every reply for this and cuts it. The guard 
   reads the tokens. Passages that differ in one token (a counter, a line number) are not a repeat.
 - **How it ends.** As a reply that ran out of tokens: `finish_reason` `length` (Messages API:
   `stop_reason` `max_tokens`; Responses API: `incomplete`, reason `max_output_tokens`), with what was
-  written so far. The details say that the guard ended it: `gaudium.loop_guard` =
+  written so far. As with any reply that ran out of tokens, one that already holds tool calls reports
+  them (`finish_reason` `tool_calls`); the server's own tool loop does not run the calls of a cut
+  reply. The details say that the guard ended it: `gaudium.loop_guard` =
   `{"cut": true, "period": P, "repeated_tokens": N, "at_token": T}` (the passage's length in tokens,
   how many tokens repeated it, and the reply token it was cut at; per choice as well). The object is
   absent from a reply that was not cut. The server's log has one line per cut, and the Web UI says
@@ -274,7 +276,8 @@ context ends it. The server watches every reply for this and cuts it. The guard 
 - **The same for every method.** The guard reads the reply's tokens in order, so the cut does not
   depend on the speculative method, on `K`, on the lane or on how many tokens a launch commits: a
   launch that commits tokens past the cut has them dropped, and `usage.completion_tokens` and
-  `gaudium.tokens` are the same as without speculation.
+  `gaudium.tokens` are the same as without speculation. The tokens a launch still delivers after the
+  reply ended at a stop string or at a tool call are not read: they never cut a reply.
 - **Settings.** `--loop-guard <repeats>,<tokens>` sets the server's thresholds, `--loop-guard off`
   watches no reply. A request sets its own with `gaudium_loop_guard`: `false` (off: for work that asks
   for the same text many times), `true`, or `{"repeats": R, "tokens": T}` (each optional; 1 to 1024 and

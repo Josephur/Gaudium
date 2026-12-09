@@ -268,3 +268,64 @@ fn a_looping_text_completion_is_cut() {
     assert_eq!(s(&r, &["content"]), cut_answer());
     assert_eq!(s(&r, &["stop_type"]), "limit");
 }
+
+/// A launch of several tokens still delivers its rest after the reply ended at a stop string or
+/// at the call limit; a launch of one token never does. Those tokens never trip the guard: the
+/// reply ends as it does without the guard, whatever the launch size.
+#[test]
+fn tokens_a_launch_delivers_after_the_reply_ended_never_trip_the_guard() {
+    // any passage of four tokens that repeats once would be cut
+    let tight = r#""gaudium_loop_guard":{"repeats":1,"tokens":4}"#;
+    for mode in [Mode::Single, Mode::LanesSerial, Mode::LanesBatched] {
+        for k in [1, 16] {
+            for guard in [tight, r#""gaudium_loop_guard":false"#] {
+                let label = format!("{mode:?} k={k} {guard}");
+                let h = step_harness(ModelFamily::Qwen35Dense, mode, k);
+                // a stop string, then the same token twelve times in the same launch
+                h.script("hm</think>\n\nab!!!!!!!!!!!!");
+                let (status, r) = h.chat(&format!(r#","stop":["!"],{guard}"#));
+                assert_eq!(status, 200, "{label}: {}", r.dump());
+                assert_eq!(s(&r, &["choices", "0", "message", "content"]), "ab", "{label}");
+                assert_eq!(s(&r, &["choices", "0", "finish_reason"]), "stop", "{label}");
+                assert!(at(&r, &["gaudium"]).get("loop_guard").is_none(), "{label}");
+                // the call limit, then the same
+                h.script("</think>\n\n<tool_call>\n<function=now>\n</function>\n</tool_call>!!!!!!!!!!!!");
+                let (status, r) = h.chat(&format!(r#",{TOOLS},"parallel_tool_calls":false,{guard}"#));
+                assert_eq!(status, 200, "{label}: {}", r.dump());
+                assert_eq!(s(&r, &["choices", "0", "finish_reason"]), "tool_calls", "{label}");
+                let calls = at(&r, &["choices", "0", "message", "tool_calls"]).as_array().unwrap();
+                assert_eq!(calls.len(), 1, "{label}");
+                assert!(at(&r, &["gaudium"]).get("loop_guard").is_none(), "{label}");
+            }
+        }
+    }
+    // the same run of tokens inside a reply that has not ended is cut
+    let h = step_harness(ModelFamily::Qwen35Dense, Mode::Single, 16);
+    h.script("hm</think>\n\nab!!!!!!!!!!!!");
+    let (status, r) = h.chat(&format!(",{tight}"));
+    assert_eq!(status, 200, "{}", r.dump());
+    assert_eq!(s(&r, &["choices", "0", "message", "content"]), "ab!!!!!");
+    assert_eq!(s(&r, &["choices", "0", "finish_reason"]), "length");
+    assert_eq!(at(&r, &["gaudium", "loop_guard", "period"]).as_u64(), Some(1));
+}
+
+/// A reply that loops on the same tool call is cut like any other. As with every reply that ran
+/// out of tokens, the calls it already holds are reported, and the details say that the guard
+/// ended it.
+#[test]
+fn a_reply_that_repeats_a_tool_call_is_cut_and_reports_its_calls() {
+    let h = harness();
+    let call = "<tool_call>\n<function=now>\n</function>\n</tool_call>\n";
+    h.script(&format!("</think>\n\n{}", call.repeat(40)));
+    let (status, r) = h.chat(&format!(r#",{TOOLS},"max_tokens":4000,{LOW}"#));
+    assert_eq!(status, 200, "{}", r.dump());
+    assert_eq!(s(&r, &["choices", "0", "finish_reason"]), "tool_calls");
+    let calls = at(&r, &["choices", "0", "message", "tool_calls"]).as_array().unwrap();
+    assert!((4..40).contains(&calls.len()), "{} calls", calls.len());
+    let g = at(&r, &["gaudium", "loop_guard"]);
+    assert_eq!(at(g, &["cut"]), &JsonValue::Bool(true));
+    assert_eq!(
+        at(&r, &["usage", "completion_tokens"]).as_u64(),
+        at(g, &["at_token"]).as_u64()
+    );
+}

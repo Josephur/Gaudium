@@ -16,12 +16,15 @@
 //! differ (a counter that goes up) is not exact and is not cut; `max_tokens` stays the limit for
 //! it.
 //!
-//! **The same cut for every decode method.** The guard is fed in the server's one token path
-//! (`handle_chat`), after the thinking budget and before the text decoder, with the tokens of one
-//! generation in order. It reads nothing else: no timing, no launch boundary, no draft. Two runs
-//! that generate the same tokens (`K = 0`, any speculative method, one stream or lanes) are cut
-//! at the same token, and a reply that is not cut is not changed at all. The tokens a speculative
-//! launch delivers after the cut are dropped (`lg_cut_absorbing`).
+//! **The same cut for every decode method.** The guard is handed every token on its way into the
+//! reply in the server's one token path (`run_prompt`), after the thinking budget and before the
+//! text decoder, in order. It reads nothing else: no timing, no launch boundary, no draft. A
+//! launch of several tokens can deliver tokens a launch of one token never does: those after the
+//! guard's own cut, and those after the generation ended at a stop string or at the call limit.
+//! The guard reads neither (`lg_reads`), and the tokens after its cut are dropped
+//! (`lg_cut_absorbing`). So two runs that generate the same tokens (`K = 0`, any speculative
+//! method, one stream or lanes) are cut at the same token, and a reply that is not cut is not
+//! changed at all.
 //!
 //! The decisions are verified (`verified/loop_guard.bend`, `cb_loop_need` of
 //! `verified/circuit_breaker.bend`, `gen_end_guarded` of `verified/tool_calls.bend`). The search
@@ -184,6 +187,17 @@ impl Cut {
     }
 }
 
+/// What the reply does with a token the guard was handed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Take {
+    /// It is part of the reply.
+    Kept,
+    /// It is part of the reply, and it cut the reply: it is the reply's last token.
+    Last,
+    /// It arrived after the cut: it is not part of the reply.
+    Dropped,
+}
+
 /// The guard of one generation.
 #[derive(Debug, Clone)]
 pub struct Guard {
@@ -213,7 +227,7 @@ impl Guard {
             .map(|p| v::cb_loop_need(p, cfg.repeats, cfg.tokens))
             .collect();
         Some(Self {
-            state: v::LgState::LgWatch,
+            state: v::lg_begin(),
             runs: vec![0; needs.len()],
             hist: VecDeque::with_capacity(needs.len()),
             needs,
@@ -232,12 +246,37 @@ impl Guard {
         self.cut
     }
 
-    /// The next kept token of the generation. `true`: this token cut the reply (it is the
-    /// reply's last one).
-    pub fn token(&mut self, tok: i32) -> bool {
-        if self.is_cut() {
-            return false;
+    /// The next token on its way into the reply. `stopped`: the generation had ended before
+    /// this token (its parser met a stop string or the call limit), and the launch that carried
+    /// the end still delivers it. Every token goes through here, also after the cut: the guard's
+    /// state changes only by `lg_step`.
+    pub fn token(&mut self, tok: i32, stopped: bool) -> Take {
+        let was_cut = self.is_cut();
+        let tripped = if v::lg_reads(self.state, stopped) {
+            self.read(tok)
+        } else {
+            None
+        };
+        self.state = v::lg_step(self.state, tripped.is_some());
+        if was_cut {
+            return Take::Dropped;
         }
+        if !self.is_cut() {
+            return Take::Kept;
+        }
+        if let Some((period, run)) = tripped {
+            self.cut = Some(Cut {
+                period,
+                run,
+                at: self.seen,
+            });
+        }
+        Take::Last
+    }
+
+    /// Counts `tok` for the run of every period. `Some((period, run))`: a run reached its
+    /// threshold with it (the shortest such period).
+    fn read(&mut self, tok: i32) -> Option<(u64, u64)> {
         self.seen += 1;
         // The token `p` places back is the `p`-th newest of the history. A period longer than the
         // history has no such token yet: its run stays 0.
@@ -254,15 +293,7 @@ impl Guard {
             self.hist.pop_front();
         }
         self.hist.push_back(tok);
-        self.state = v::lg_step(self.state, tripped.is_some());
-        if let Some((period, run)) = tripped.filter(|_| self.is_cut()) {
-            self.cut = Some(Cut {
-                period,
-                run,
-                at: self.seen,
-            });
-        }
-        self.is_cut()
+        tripped
     }
 }
 
@@ -278,7 +309,7 @@ mod tests {
     /// Feeds `toks`; the index of the token that cut the reply, and the cut.
     fn run(g: &mut Guard, toks: impl IntoIterator<Item = i32>) -> Option<(usize, Cut)> {
         for (i, t) in toks.into_iter().enumerate() {
-            if g.token(t) {
+            if g.token(t, false) == Take::Last {
                 return Some((i, g.cut().unwrap()));
             }
         }
@@ -395,8 +426,10 @@ mod tests {
         assert_eq!(cut.json(), r#"{"cut":true,"period":90,"repeated_tokens":2048,"at_token":2438}"#);
         // nothing after the cut is taken, and the cut does not move
         assert!(g.is_cut());
-        assert!(!g.token(5));
-        assert!(!g.token(6));
+        assert_eq!(g.token(5, false), Take::Dropped);
+        assert_eq!(g.token(6, true), Take::Dropped);
+        assert_eq!(g.token(7, false), Take::Dropped);
+        assert!(g.is_cut());
         assert_eq!(g.cut(), Some(cut));
         // a long period needs its repeats, not only the span: 4 * 700 tokens after the first copy
         let mut g = Guard::begin(Config::default()).unwrap();
@@ -478,12 +511,11 @@ mod tests {
             let mut g = Guard::begin(cfg(4, 256)).unwrap();
             let mut out = Vec::new();
             for launch in toks.chunks(step) {
+                // the engine hands over its whole launch; the guard drops what follows the cut
                 for &t in launch {
-                    if g.is_cut() {
-                        continue; // the rest of the launch is dropped
+                    if g.token(t, false) != Take::Dropped {
+                        out.push(t);
                     }
-                    out.push(t);
-                    g.token(t);
                 }
                 if g.is_cut() {
                     break; // the engine saw the cancel
@@ -497,6 +529,28 @@ mod tests {
         for step in [2, 7, 16, 17, 64] {
             assert_eq!(kept(step), (one.clone(), cut), "step {step}");
         }
+    }
+
+    #[test]
+    fn tokens_after_the_end_of_the_generation_are_not_read() {
+        // The reply ends at a stop string with its third token. A launch of one token delivers
+        // nothing more; a launch of sixteen still delivers its rest, a run of one token that
+        // would trip the guard. Those tokens are kept as before, and none of them is read.
+        let c = cfg(1, 4);
+        let toks: Vec<i32> = [1, 2, 9].into_iter().chain(std::iter::repeat_n(9, 13)).collect();
+        let mut g = Guard::begin(c).unwrap();
+        for (i, &t) in toks.iter().enumerate() {
+            assert_eq!(g.token(t, i > 2), Take::Kept, "token {i}");
+        }
+        assert!(!g.is_cut());
+        assert_eq!(g.cut(), None);
+        // the same tokens in a reply that has not ended are a loop
+        let mut g = Guard::begin(c).unwrap();
+        assert_eq!(run(&mut g, toks.iter().copied()).map(|(i, cut)| (i, cut.period)), Some((6, 1)));
+        // the token that ends the generation is read like any other: it can still cut
+        let mut g = Guard::begin(c).unwrap();
+        let takes: Vec<Take> = [9, 9, 9, 9, 9].iter().map(|&t| g.token(t, false)).collect();
+        assert_eq!(takes, [Take::Kept, Take::Kept, Take::Kept, Take::Kept, Take::Last]);
     }
 
     #[test]
