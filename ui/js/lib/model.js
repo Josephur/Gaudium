@@ -175,3 +175,27 @@ export function effortLevels(props) {
 // The effort a request is built with: a saved level this model does not offer is the template's default (the saved setting stays,
 // for a model that has it).
 export function effortFor(effort, levels) { return effort && effort !== 'default' && levels.includes(effort) ? effort : 'default'; }
+
+// What the composer says about the engine while it is not simply ready (a model switch, a load, a park), from the last
+// `engine` event (else the `hello`): null when ready. `name` is the model a message goes to; `elapsed` the seconds in the
+// current state. Text the composer shows as its placeholder and in its status chip, so an open page follows a switch made
+// anywhere (another tab, another client, the card dialog) as it happens.
+export function engineStatus(engine, hello, name, elapsed) {
+  const e = engine || {};
+  const st = e.state || (hello && hello.state) || '';
+  if (!st || st === 'ready') return null;
+  const target = e.switching_to || '';
+  const model = target || name || 'the model';
+  const secs = elapsed > 0 ? ` ${Math.round(elapsed)} s` : '';
+  switch (st) {
+    case 'stopping': case 'parked':
+      if (target) return { phase: 'switch', chip: `switching to ${target}: releasing the card${secs}`, placeholder: `Switching to ${target}…` };
+      return st === 'stopping' ? { phase: 'stopping', chip: 'releasing the card', placeholder: `Message ${model} on the Gaudi 2` }
+        : { phase: 'parked', chip: 'card parked: loads on send', placeholder: `Message ${model} on the Gaudi 2 (it loads when you send)` };
+    case 'loading':
+      return { phase: target ? 'switch' : 'loading', chip: `${target ? 'switching to' : 'loading'} ${model}${secs}`, placeholder: `Loading ${model} on the Gaudi 2…` };
+    case 'queued': return { phase: 'queued', chip: 'waiting for the card', placeholder: `Message ${model} on the Gaudi 2 (it loads when the card is free)` };
+    case 'failed': return { phase: 'failed', chip: `${model} failed to load`, placeholder: `${model} failed to load: see Engine & Model` };
+    default: return { phase: st, chip: st, placeholder: `Message ${model} on the Gaudi 2` };
+  }
+}

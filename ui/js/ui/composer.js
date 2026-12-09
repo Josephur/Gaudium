@@ -108,7 +108,7 @@ function CtxPanel({ ring, used, draft, onCompact, onSettings, onClose }) {
   </div>`;
 }
 
-export function Composer({ settings, defaultMethodName, setSetting, busy, onSend, onStop, methods, efforts, vision, audio, video, limits, toolCount, notify, focusKey, draftKey, ring, countDraft, onCompact, openContextSettings, greedyOnlyList, methodPlan, docked, modelName }) {
+export function Composer({ settings, defaultMethodName, setSetting, busy, onSend, onStop, methods, efforts, vision, audio, video, limits, toolCount, notify, focusKey, draftKey, ring, countDraft, onCompact, openContextSettings, greedyOnlyList, methodPlan, docked, modelName, engineStatus }) {
   const [text, setText] = useState(() => { try { return sessionStorage.getItem('gaudium-ui.draft.' + draftKey) || ''; } catch { return ''; } });
   const [atts, setAtts] = useState([]);
   const [drag, setDrag] = useState(false);
@@ -180,7 +180,7 @@ export function Composer({ settings, defaultMethodName, setSetting, busy, onSend
       onDragOver=${(e) => { e.preventDefault(); setDrag(true); }} onDragLeave=${() => setDrag(false)}
       onDrop=${(e) => { e.preventDefault(); setDrag(false); add([...e.dataTransfer.files]); }}>
       ${atts.length || reading ? html`<div class="atts">${atts.map((a, i) => html`<${Attachment} a=${a} onRemove=${() => setAtts(atts.filter((_, j) => j !== i))} />`)}${reading ? html`<span class="notice" role="status">${progress ? `reading ${progress.name}: frame ${progress.done} of ${progress.total}…` : `reading ${reading} file${reading > 1 ? 's' : ''}…`}</span>` : null}</div>` : null}
-      <textarea ref=${ta} id="composer-input" rows="1" placeholder=${`Message ${modelName || 'the model'} on the Gaudi 2`} aria-label="Message" value=${text}
+      <textarea ref=${ta} id="composer-input" rows="1" placeholder=${engineStatus ? engineStatus.placeholder : `Message ${modelName || 'the model'} on the Gaudi 2`} aria-label="Message" value=${text}
         onInput=${(e) => { setText(e.target.value); saveDraft(e.target.value); }} onKeyDown=${onKey} onPaste=${onPaste}></textarea>
       <div class="composer-row">
         <input ref=${file} type="file" multiple hidden id="file-input" accept=${[vision && 'image/*', vision && video && VIDEO_TYPES, audio && AUDIO_TYPES, FILE_TYPES].filter(Boolean).join(',')}
@@ -201,6 +201,7 @@ export function Composer({ settings, defaultMethodName, setSetting, busy, onSend
         ${methodPlan ? html`<span class="greedy-chip" title=${methodPlan.kind === 'greedy'
           ? `${methodInfo(methodPlan.method).label} is greedy-only: these requests run it at temperature 0 (greedy). Set a positive temperature to use the engine’s sampled method.`
           : `${methodInfo(methodPlan.method).label} is greedy-only and the temperature is set to ${settings.temperature}: these requests sample with ${methodInfo(methodPlan.used).label} instead. Clear the temperature (or set 0) to run ${methodInfo(methodPlan.method).label}.`}>${methodPlan.kind === 'greedy' ? 'greedy' : `sampled: ${methodInfo(methodPlan.used).label}`}</span>` : null}
+        ${engineStatus ? html`<span class=${cx('engine-chip', engineStatus.phase === 'failed' && 'bad')} role="status" title="The engine's state (Engine & Model has the details)">${engineStatus.phase !== 'failed' && engineStatus.phase !== 'parked' ? html`<span class="dot warn pulse"></span>` : null}${engineStatus.chip}</span>` : null}
         ${toolCount ? html`<span class="badge" title="Tools offered to the model"><${Icon} name="tool" />${toolCount}</span>` : null}
         <span class="grow"></span>
         <span class="send-slot">

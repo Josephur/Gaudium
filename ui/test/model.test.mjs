@@ -1,7 +1,7 @@
 // Unit tests of the model description helpers the readout's model panel reads (no DOM): node --test ui/test/
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { modelDesc, placementOf, expertsSplit } from '../js/lib/model.js';
+import { modelDesc, placementOf, expertsSplit, engineStatus } from '../js/lib/model.js';
 
 const moe = (placement) => modelDesc({ model_desc: { name: 'm', moe: { experts: 128, top_k: 8, placement } } });
 
@@ -39,4 +39,21 @@ test('packed experts are named', () => {
   assert.match(packed.headline, /on the card \(23 layers as FP8 codes\)/);
   const slots = placementOf(moe({ mode: 'hybrid', card_gb: 18, host_gb: 30, packed_layers: 40, cache: { on: true, policy: 'lru' }, layers: [[0, 155]] }));
   assert.match(slots.headline, /card slots \(as FP8 codes\)/);
+});
+
+test('engineStatus follows a model switch from the release of the old model to the new one ready', () => {
+  assert.equal(engineStatus({ state: 'ready' }, null, 'A', 0), null);
+  assert.equal(engineStatus(null, { state: 'ready' }, 'A', 0), null);
+  // the old model releases the card: the hello still names it, the engine names the target
+  const rel = engineStatus({ state: 'parked', switching_to: 'B' }, { state: 'parked', model: 'A' }, 'A', 3.4);
+  assert.equal(rel.phase, 'switch');
+  assert.equal(rel.placeholder, 'Switching to B…');
+  assert.match(rel.chip, /switching to B: releasing the card 3 s/);
+  const load = engineStatus({ state: 'loading', switching_to: 'B' }, null, 'B', 12);
+  assert.equal(load.placeholder, 'Loading B on the Gaudi 2…');
+  assert.equal(load.chip, 'switching to B 12 s');
+  // a first load (no switch), a park, a failure
+  assert.equal(engineStatus({ state: 'loading' }, null, 'A', 0).chip, 'loading A');
+  assert.equal(engineStatus({ state: 'parked' }, null, 'A', 0).phase, 'parked');
+  assert.match(engineStatus({ state: 'failed' }, null, 'A', 0).placeholder, /A failed to load/);
 });

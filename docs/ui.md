@@ -21,7 +21,12 @@ stores stays in the browser.
 On load the UI reads `/props` and `/gaudium/ui`, and opens `/gaudium/events`. The `hello` event names the
 resident model, its context, its methods and what the server offers; `engine` events drive the card chip
 in the header (`card ready`, `card parked`, `waiting for the card`, `warming up`, `engine failed`). A
-closed event stream is reopened after 3 s. **Engine & Model** shows the engine state and its actions
+closed event stream is reopened after 3 s, and a stream that has heard nothing (not even the server's
+10 s `ping`) for 25 s is taken for dead and reopened, as it is when the browser comes back online or a page
+returns from the back/forward cache; a new stream starts with the current `hello` and `engine`. While the
+engine is not ready the composer says so: its placeholder and a status chip follow a model switch (releasing
+the card, then loading the new model, with the seconds), a load, a park, the card queue or a failed load, and
+the new model's name replaces the old one as soon as its load starts. **Engine & Model** shows the engine state and its actions
 (start the engine, release the card, hold the card while idle) and the model's description.
 
 After a reload, the UI asks `POST /v1/streams/lookup` which of its replies are still running; such a reply
