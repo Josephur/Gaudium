@@ -431,6 +431,69 @@ fn every_model_family_has_an_itemised_mem_report() {
                 assert!(report.part_bytes("target-moe") > 0);
                 assert!(report.part_bytes("rings") > 0);
                 assert!(report.part_bytes("arena") > 0);
+
+                // Mixed-precision AutoRound sub-4-bit (2/3/4-bit) routed experts, including
+                // packed codes (`AQ12`/`AQ3`), group scales (`AS12`/`AS3`), zero points
+                // (`AZ12`/`AZ3`), BF16 prefill staging (`MS_EW12`/`MS_EW3`), and hot BF16 slots.
+                let mut ar_spec = ModelSpec::from_config_json(
+                    r#"{
+                        "model_type": "qwen3_5_moe",
+                        "quantization_config": {
+                            "quant_method": "auto-round",
+                            "bits": 3,
+                            "group_size": 64,
+                            "sym": true,
+                            "extra_config": {
+                                "layers.0": {"bits": 4, "group_size": 64},
+                                "layers.1.mlp.experts.gate_proj": {"bits": 2, "group_size": 32},
+                                "layers.1.mlp.experts.up_proj": {"bits": 2, "group_size": 32},
+                                "layers.2": {"bits": 2, "group_size": 32},
+                                "layers.3": {"bits": 4, "group_size": 64}
+                            }
+                        },
+                        "text_config": {
+                            "model_type": "qwen3_5_moe_text",
+                            "hidden_size": 2048,
+                            "moe_intermediate_size": 512,
+                            "shared_expert_intermediate_size": 512,
+                            "num_experts": 256,
+                            "num_experts_per_tok": 8,
+                            "num_hidden_layers": 4,
+                            "num_attention_heads": 16,
+                            "num_key_value_heads": 2,
+                            "head_dim": 256,
+                            "vocab_size": 248320,
+                            "rms_norm_eps": 1e-6,
+                            "linear_num_key_heads": 16,
+                            "linear_num_value_heads": 32,
+                            "linear_key_head_dim": 128,
+                            "linear_value_head_dim": 128,
+                            "linear_conv_kernel_dim": 4,
+                            "full_attention_interval": 4,
+                            "rope_parameters": { "rope_theta": 10000000.0, "partial_rotary_factor": 0.25 }
+                        }
+                    }"#,
+                )
+                .unwrap();
+                ar_spec.moe_routed = true;
+                let ar_plan = gaudium::engine::moe_autoround::ArPlan::build(
+                    &ar_spec,
+                    4u64 << 30,
+                    1,
+                    true,
+                )
+                .unwrap()
+                .expect("AutoRound plan expected");
+                assert!(ar_plan.hot > 0, "expected hot slots under 4 GiB budget for 4 layers");
+                ar_spec.autoround_plan = Some(ar_plan);
+                let (ar_report, ar_total) = qwen3::hbm_plan_report(&ar_spec, 4096, 64).unwrap();
+                assert_complete_report("Qwen35Moe AutoRound", &ar_report, ar_total);
+                assert!(ar_report.part_bytes("target-moe") > 0);
+                assert!(ar_report.part_bytes("target-scales") > 0);
+                assert!(
+                    ar_report.part_bytes("target-moe") < report.part_bytes("target-moe"),
+                    "mixed-bit AutoRound should shrink target-moe HBM vs BF16"
+                );
             }
             ModelFamily::Qwen4Moe => {
                 let mut spec = qwen4_moe_spec();

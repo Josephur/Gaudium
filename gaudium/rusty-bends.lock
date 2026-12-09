@@ -53,6 +53,84 @@ a8322446b70a526d  af_tokens_cover  law af_tokens_cover : for + f : Nat { Nat.is_
 c6111b53d5eba234  align_up_tight  law align_up_tight : for + x : Nat for + ap : Nat { Nat.is_lt ( align_up ( x , 1n + ap ) , Nat.add ( x , 1n + ap ) ) == True { } : Bool }
 # promise align_up_tight: align_up(x, 1+ap) is always strictly less than x + (1+ap)
 bafa9500c7a2bc5f  align_up_zero_align_safe  law align_up_zero_align_safe : for + x : Nat { align_up ( x , 0n ) == x : Nat }
+55c25aa72d7cc3e5  ar_acc_layer_conserved  law ar_acc_layer_conserved : for + acc : Nat for + lb : Nat { ar_acc_layer ( acc , lb ) == Nat.add ( lb , acc ) : Nat }
+# promise ar_acc_layer_conserved: accumulating a layer's expert bytes conserves the exact running sum
+508cc25b4f1f0ba3  ar_bf16_layer_exact  law ar_bf16_layer_exact : for + ne : Nat for + eb : Nat { ar_bf16_layer_bytes ( ne , eb ) == Nat.mul ( eb , ne ) : Nat }
+# promise ar_bf16_layer_exact: one BF16 expert layer or staging tensor equals expert count times per-expert BF16 bytes
+c5e541e8dc8fad40  ar_bits_admits_4bit  law ar_bits_admits_4bit : { ar_bits_ok ( 4n ) == True { } : Bool }
+# promise ar_bits_admits_4bit: 4-bit AutoRound expert quantization is admitted
+84b87b0a5aa959c0  ar_bits_in_sub4_range  law ar_bits_in_sub4_range : for + bits : Nat { Bool.and ( ar_bits_ok ( bits ) , Bool.or ( Nat.is_lt ( bits , 2n ) , Nat.is_lt ( 4n , bits ) ) ) == False { } : Bool }
+# promise ar_bits_in_sub4_range: every admitted AutoRound expert bitwidth is between 2 and 4 inclusive
+af8414f16983e7a6  ar_cols_admits_2048_g64  law ar_cols_admits_2048_g64 : { ar_cols_ok ( 2048n , 64n , 4096n ) == True { } : Bool }
+# promise ar_cols_admits_2048_g64: a 2048-column matrix at group size 64 within cap 4096 is admitted by ar_cols_ok
+4ec403039036ea7a  ar_cols_aligned_512  law ar_cols_aligned_512 : for + d0 : Nat for + g : Nat for + cap : Nat { Bool.and ( ar_cols_ok ( d0 , g , cap ) , Nat.is_ne ( Nat.mul ( Nat.div ( d0 , 512n ) , 512n ) , d0 ) ) == False { } : Bool }
+# promise ar_cols_aligned_512: every column width admitted by ar_cols_ok is an exact multiple of the 512-weight superblock
+6f47ddaa4e01da35  ar_cols_over_cap_refused  law ar_cols_over_cap_refused : for + d0 : Nat for + g : Nat for + cap : Nat { Bool.and ( Nat.is_lt ( cap , d0 ) , ar_cols_ok ( d0 , g , cap ) ) == False { } : Bool }
+# promise ar_cols_over_cap_refused: an expert matrix wider than the kernel column cap is never admitted by ar_cols_ok
+718adb45aecd53d8  ar_cols_zero_refused  law ar_cols_zero_refused : for + g : Nat for + cap : Nat { ar_cols_ok ( 0n , g , cap ) == False { } : Bool }
+# promise ar_cols_zero_refused: a zero-column expert matrix is never admitted by ar_cols_ok
+50753660dfd4c5b9  ar_gptq_qweight_exact  law ar_gptq_qweight_exact : for + q : Nat for + bits : Nat { Nat.mul ( ar_gptq_qweight_rows ( Nat.mul ( q , 32n ) , bits ) , 32n ) == Nat.mul ( Nat.mul ( q , 32n ) , bits ) : Nat }
+# promise ar_gptq_qweight_exact: GPTQ/AutoRound qweight int32 row count holds every bit of a 32-aligned input width
+07939f76f8689b21  ar_gptq_qzeros_exact  law ar_gptq_qzeros_exact : for + q : Nat for + bits : Nat { Nat.mul ( ar_gptq_qzeros_cols ( Nat.mul ( q , 32n ) , bits ) , 32n ) == Nat.mul ( Nat.mul ( q , 32n ) , bits ) : Nat }
+# promise ar_gptq_qzeros_exact: GPTQ/AutoRound qzeros int32 column count holds every bit of a 32-aligned output width
+48996308a0a665c4  ar_gptq_shape_aligned_32  law ar_gptq_shape_aligned_32 : for + in_f : Nat for + out_f : Nat { Bool.and ( ar_gptq_shape_ok ( in_f , out_f ) , Bool.or ( Bool.or ( Nat.is_eq ( in_f , 0n ) , Nat.is_ne ( Nat.mul ( Nat.div ( in_f , 32n ) , 32n ) , in_f ) ) , Bool.or ( Nat.is_eq ( out_f , 0n ) , Nat.is_ne ( Nat.mul ( Nat.div ( out_f , 32n ) , 32n ) , out_f ) ) ) ) == False { } : Bool }
+# promise ar_gptq_shape_aligned_32: every GPTQ matrix shape admitted by ar_gptq_shape_ok has nonzero 32-aligned input and output widths
+ff3d7c7d540a53d1  ar_group_admits_128  law ar_group_admits_128 : { ar_group_ok ( 128n ) == True { } : Bool }
+# promise ar_group_admits_128: group size 128 is admitted by ar_group_ok
+65cfeb1ffda966da  ar_group_divides_vec  law ar_group_divides_vec : for + g : Nat { Bool.and ( ar_group_ok ( g ) , Bool.not ( Bool.and ( Nat.is_le ( 32n , g ) , Bool.and ( Nat.is_le ( g , 128n ) , Nat.is_eq ( Nat.mod ( 128n , g ) , 0n ) ) ) ) ) == False { } : Bool }
+# promise ar_group_divides_vec: every admitted quantization group size is in [32, 128] and divides the 128-lane vector evenly
+408a8201054af35d  ar_groups_cover_row  law ar_groups_cover_row : for + d0 : Nat for + g : Nat for + cap : Nat { Bool.and ( ar_cols_ok ( d0 , g , cap ) , Nat.is_ne ( Nat.mul ( ar_groups_per_row ( d0 , g ) , g ) , d0 ) ) == False { } : Bool }
+# promise ar_groups_cover_row: every admitted column width partitions into an exact integer number of complete groups
+0fbb96a2ad8dd51c  ar_hot_slots_admits_room  law ar_hot_slots_admits_room : for + lp : Nat for + ebp : Nat for + base : Nat for + np : Nat for + ex_e : Nat for + ex_c : Nat { Nat.is_le ( 1n + np , ar_hot_slots ( 1n + lp , Nat.add ( 1n + np , ex_e ) , 1n + ebp , base , Nat.add ( base , Nat.mul ( Nat.mul ( 1n + lp , 1n + np ) , 1n + ebp ) ) , 1n + np , Nat.add ( Nat.add ( 1n + np , ex_e ) , ex_c ) ) ) == True { } : Bool }
+# promise ar_hot_slots_admits_room: when budget leaves room for at least one pass of hot BF16 slots within cap, ar_hot_slots grants at least that many
+e6f646e7031be91f  ar_hot_slots_experts_in_table  law ar_hot_slots_experts_in_table : for + l : Nat for + ne : Nat for + eb : Nat for + base : Nat for + budget : Nat for + need : Nat for + cap : Nat { Bool.and ( Nat.is_gt ( ar_hot_slots ( l , ne , eb , base , budget , need , cap ) , 0n ) , Nat.is_lt ( cap , ne ) ) == False { } : Bool }
+# promise ar_hot_slots_experts_in_table: when ar_hot_slots grants nonzero hot BF16 slots, every expert id fits within the kernel's table capacity
+e5ed475d5f5c623c  ar_hot_slots_holds_pass  law ar_hot_slots_holds_pass : for + l : Nat for + ne : Nat for + eb : Nat for + base : Nat for + budget : Nat for + need : Nat for + cap : Nat { Bool.and ( Nat.is_gt ( ar_hot_slots ( l , ne , eb , base , budget , need , cap ) , 0n ) , Nat.is_lt ( ar_hot_slots ( l , ne , eb , base , budget , need , cap ) , need ) ) == False { } : Bool }
+# promise ar_hot_slots_holds_pass: when ar_hot_slots grants nonzero hot BF16 slots, they hold at least one full pass's experts
+09c1bae099b6cbfe  ar_hot_slots_within_budget  law ar_hot_slots_within_budget : for + l : Nat for + ne : Nat for + eb : Nat for + base : Nat for + budget : Nat for + need : Nat for + cap : Nat { Bool.and ( Nat.is_gt ( ar_hot_slots ( l , ne , eb , base , budget , need , cap ) , 0n ) , Bool.not ( ar_plan_fits ( base , 0n , Nat.mul ( Nat.mul ( l , ar_hot_slots ( l , ne , eb , base , budget , need , cap ) ) , eb ) , budget ) ) ) == False { } : Bool }
+# promise ar_hot_slots_within_budget: when ar_hot_slots grants nonzero hot BF16 slots, base bytes plus hot slots stay within budget
+ad46e2eef849115f  ar_hot_slots_within_cap  law ar_hot_slots_within_cap : for + l : Nat for + ne : Nat for + eb : Nat for + base : Nat for + budget : Nat for + need : Nat for + cap : Nat { Bool.and ( Nat.is_le ( ar_hot_slots ( l , ne , eb , base , budget , need , cap ) , ne ) , Nat.is_le ( ar_hot_slots ( l , ne , eb , base , budget , need , cap ) , cap ) ) == True { } : Bool }
+# promise ar_hot_slots_within_cap: granted hot BF16 slots never exceed either the expert count or the kernel table capacity
+df639b8d2a5f9203  ar_layer_bytes_conserved  law ar_layer_bytes_conserved : for + ne : Nat for + h : Nat for + f : Nat for + b12 : Nat for + g12 : Nat for + b3 : Nat for + g3 : Nat { ar_layer_bytes ( ne , h , f , b12 , g12 , b3 , g3 ) == Nat.add ( Nat.mul ( ne , ar_mat_bytes ( h , Nat.mul ( 2n , f ) , b12 , g12 ) ) , Nat.mul ( ne , ar_mat_bytes ( f , h , b3 , g3 ) ) ) : Nat }
+# promise ar_layer_bytes_conserved: one mixed-bit layer's HBM budget equals the exact sum of all experts' gate+up and down matrices
+fac9be631fcc6b90  ar_layer_bytes_monotone  law ar_layer_bytes_monotone : for + ne : Nat for + h : Nat for + f : Nat for + b12a : Nat for + b12b : Nat for + g12 : Nat for + b3a : Nat for + b3b : Nat for + g3 : Nat { Bool.and ( Bool.and ( Nat.is_le ( b12a , b12b ) , Nat.is_le ( b3a , b3b ) ) , Nat.is_lt ( ar_layer_bytes ( ne , h , f , b12b , g12 , b3b , g3 ) , ar_layer_bytes ( ne , h , f , b12a , g12 , b3a , g3 ) ) ) == False { } : Bool }
+# promise ar_layer_bytes_monotone: lowering either gate+up or down bitwidth in a mixed-bit layer never increases its HBM bytes
+03855cf8926a4066  ar_layer_kind_bf16_admitted  law ar_layer_kind_bf16_admitted : { ar_layer_kind ( 16n , 16n ) == ArLayerBf16 { } : ArLayerKind }
+# promise ar_layer_kind_bf16_admitted: a 16-bit unquantized layer is classified as BF16 fallback
+7d2644d5bdcb5489  ar_layer_kind_bf16_no_packed_bits  law ar_layer_kind_bf16_no_packed_bits : for + b12 : Nat for + b3 : Nat { Bool.and ( ar_layer_kind_is_bf16 ( ar_layer_kind ( b12 , b3 ) ) , Bool.or ( ar_bits_ok ( b12 ) , ar_bits_ok ( b3 ) ) ) == False { } : Bool }
+# promise ar_layer_kind_bf16_no_packed_bits: a layer classified as BF16 fallback never has either matrix at an admitted packed bitwidth
+688ae37053629de1  ar_layer_kind_packed_valid_bits  law ar_layer_kind_packed_valid_bits : for + b12 : Nat for + b3 : Nat { Bool.and ( ar_layer_kind_is_packed ( ar_layer_kind ( b12 , b3 ) ) , Bool.not ( Bool.and ( ar_bits_ok ( b12 ) , ar_bits_ok ( b3 ) ) ) ) == False { } : Bool }
+# promise ar_layer_kind_packed_valid_bits: a layer is classified as packed AutoRound only when both EW12 and EW3 have admitted bitwidths
+424075164333e9fc  ar_mat_bytes_below_bf16  law ar_mat_bytes_below_bf16 : for + q : Nat for + r : Nat for + bits : Nat for + g : Nat { Bool.and ( Bool.and ( ar_bits_ok ( bits ) , ar_group_ok ( g ) ) , Nat.is_le ( Nat.mul ( 2n , Nat.mul ( Nat.mul ( 1n + q , 512n ) , 1n + r ) ) , ar_mat_bytes ( Nat.mul ( 1n + q , 512n ) , 1n + r , bits , g ) ) ) == False { } : Bool }
+# promise ar_mat_bytes_below_bf16: a valid sub-4-bit or 4-bit AutoRound matrix is strictly smaller than its BF16 form
+4a40f1a3185ef25c  ar_mat_bytes_conserved  law ar_mat_bytes_conserved : for + d0 : Nat for + d1 : Nat for + bits : Nat for + g : Nat { ar_mat_bytes ( d0 , d1 , bits , g ) == Nat.add ( Nat.add ( ar_mat_codes_bytes ( d0 , d1 , bits ) , ar_mat_scales_bytes ( d0 , d1 , g ) ) , ar_mat_zeros_bytes ( d0 , d1 , g ) ) : Nat }
+# promise ar_mat_bytes_conserved: planned matrix bytes conserve the exact sum of packed codes, BF16 scales, and U8 zero-points
+42f210028aab5252  ar_mat_bytes_monotone_bits  law ar_mat_bytes_monotone_bits : for + d0 : Nat for + d1 : Nat for + b1 : Nat for + b2 : Nat for + g : Nat { Bool.and ( Nat.is_le ( b1 , b2 ) , Nat.is_lt ( ar_mat_bytes ( d0 , d1 , b2 , g ) , ar_mat_bytes ( d0 , d1 , b1 , g ) ) ) == False { } : Bool }
+# promise ar_mat_bytes_monotone_bits: lowering a matrix's bitwidth never increases its total planned HBM bytes
+5ce35e5ceb4b490f  ar_mat_codes_exact  law ar_mat_codes_exact : for + d0 : Nat for + d1 : Nat for + bits : Nat { ar_mat_codes_bytes ( d0 , d1 , bits ) == Nat.mul ( d1 , ar_packed_row_bytes ( d0 , bits ) ) : Nat }
+# promise ar_mat_codes_exact: packed matrix code bytes equal packed row byte width times output rows (U8 tensor shape)
+3cb8435af01cf78a  ar_mat_scales_exact  law ar_mat_scales_exact : for + d0 : Nat for + d1 : Nat for + g : Nat { ar_mat_scales_bytes ( d0 , d1 , g ) == Nat.mul ( Nat.mul ( ar_groups_per_row ( d0 , g ) , d1 ) , 2n ) : Nat }
+# promise ar_mat_scales_exact: matrix BF16 scale bytes equal 2 bytes per group times groups per row times output rows
+57d2d351a65c655c  ar_mat_zeros_exact  law ar_mat_zeros_exact : for + d0 : Nat for + d1 : Nat for + g : Nat { ar_mat_zeros_bytes ( d0 , d1 , g ) == Nat.mul ( d1 , ar_groups_per_row ( d0 , g ) ) : Nat }
+# promise ar_mat_zeros_exact: matrix U8 zero-point bytes equal groups per row times output rows
+355136fcfaeb9603  ar_packed_row_exact_bits  law ar_packed_row_exact_bits : for + q : Nat for + bits : Nat { Nat.mul ( ar_packed_row_bytes ( Nat.mul ( q , 8n ) , bits ) , 8n ) == Nat.mul ( Nat.mul ( q , 8n ) , bits ) : Nat }
+# promise ar_packed_row_exact_bits: packed row byte width holds every bit of an 8-aligned row with zero truncation
+361313c5c5ef6fc5  ar_packed_row_monotone_bits  law ar_packed_row_monotone_bits : for + d0 : Nat for + b1 : Nat for + b2 : Nat { Bool.and ( Nat.is_le ( b1 , b2 ) , Nat.is_lt ( ar_packed_row_bytes ( d0 , b2 ) , ar_packed_row_bytes ( d0 , b1 ) ) ) == False { } : Bool }
+# promise ar_packed_row_monotone_bits: lowering a matrix's bitwidth never increases its packed row byte width
+2cb0adc922cbbbce  ar_plan_fits_within_budget  law ar_plan_fits_within_budget : for + p : Nat for + s : Nat for + h : Nat for + budget : Nat { ar_plan_fits ( p , s , h , budget ) == Nat.is_le ( Nat.add ( Nat.add ( p , s ) , h ) , budget ) : Bool }
+# promise ar_plan_fits_within_budget: ar_plan_fits admits a plan if and only if packed experts plus staging plus hot slots stay within budget
+1d64d02b8e24a16f  ar_plan_total_conserved  law ar_plan_total_conserved : for + p : Nat for + s : Nat for + h : Nat { ar_plan_total ( p , s , h ) == Nat.add ( Nat.add ( p , s ) , h ) : Nat }
+# promise ar_plan_total_conserved: total AutoRound HBM plan conserves the sum of packed experts, prefill staging, and hot slots
+85f0c90809e86995  ar_promote_bits_closed  law ar_promote_bits_closed : for + b1 : Nat for + b2 : Nat { Bool.and ( Bool.and ( ar_bits_ok ( b1 ) , ar_bits_ok ( b2 ) ) , Bool.not ( ar_bits_ok ( ar_promote_bits ( b1 , b2 ) ) ) ) == False { } : Bool }
+# promise ar_promote_bits_closed: promoting two admitted bitwidths always yields an admitted bitwidth
+c3d0d53b99b4369b  ar_promote_bits_covers_both  law ar_promote_bits_covers_both : for + b1 : Nat for + b2 : Nat { Bool.and ( Nat.is_le ( b1 , ar_promote_bits ( b1 , b2 ) ) , Nat.is_le ( b2 , ar_promote_bits ( b1 , b2 ) ) ) == True { } : Bool }
+# promise ar_promote_bits_covers_both: promoting two bitwidths into a shared stacked tensor never lowers either operand's precision
+d394f4a93dd98993  ar_promote_group_divides_both  law ar_promote_group_divides_both : for + g1 : Nat for + g2 : Nat { Bool.and ( Bool.and ( ar_group_ok ( g1 ) , ar_group_ok ( g2 ) ) , Bool.not ( Bool.and ( ar_group_ok ( ar_promote_group ( g1 , g2 ) ) , Bool.and ( Nat.is_eq ( Nat.mod ( g1 , ar_promote_group ( g1 , g2 ) ) , 0n ) , Nat.is_eq ( Nat.mod ( g2 , ar_promote_group ( g1 , g2 ) ) , 0n ) ) ) ) ) == False { } : Bool }
+# promise ar_promote_group_divides_both: promoting two admitted group sizes yields an admitted group size that evenly divides both inputs
+abccb9da0d835aa5  ar_promote_ok_preserves_precision  law ar_promote_ok_preserves_precision : for + sb : Nat for + sg : Nat for + db : Nat for + dg : Nat { Bool.and ( ar_promote_ok ( sb , sg , db , dg ) , Bool.or ( Nat.is_lt ( db , sb ) , Nat.is_ne ( Nat.mul ( Nat.div ( sg , dg ) , dg ) , sg ) ) ) == False { } : Bool }
+# promise ar_promote_ok_preserves_precision: every admitted source-to-destination promotion preserves bitwidth and subdivides groups exactly
+d95fba79255a116d  ar_rows_aligned  law ar_rows_aligned : for + d1 : Nat { Bool.and ( ar_rows_ok ( d1 ) , Bool.or ( Nat.is_eq ( d1 , 0n ) , Nat.is_ne ( Nat.mul ( Nat.div ( d1 , 8n ) , 8n ) , d1 ) ) ) == False { } : Bool }
+# promise ar_rows_aligned: every admitted row count is nonzero and an exact multiple of the 8-row kernel tile
 e22f2bd7c2900302  attn_group_count_bounds  law attn_group_count_bounds : for + np : Nat for + max_groups : Nat { Bool.and ( Nat.is_le ( 1n , attn_group_count ( 1n + np , max_groups ) ) , Nat.is_le ( attn_group_count ( 1n + np , max_groups ) , 1n + np ) ) == True { } : Bool }
 # promise attn_group_count_bounds: every non-empty chunk count produces at least one group and at most as many groups as chunks
 77ed67dbc40f31d5  attn_group_count_respects_cap  law attn_group_count_respects_cap : for + np : Nat for + mgp : Nat { Nat.is_le ( attn_group_count ( 1n + np , 1n + mgp ) , 1n + mgp ) == True { } : Bool }

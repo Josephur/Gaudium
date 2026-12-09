@@ -734,3 +734,18 @@ KERNEL_OBJS += $(KDIR)/attn_v4dq_gaudi2.o $(KDIR)/attn_prep_k8v4_gaudi2.o \
   $(KDIR)/attn_prep_k8v4_g2q8_gaudi2.o $(KDIR)/attn_prep_k8v4_g2q12_gaudi2.o \
   $(KDIR)/attn_softmax_chunk_k8v4_gaudi2.o $(KDIR)/attn_softmax_chunkx_k8v4_gaudi2.o \
   $(KDIR)/attn_combine_k8v4_gaudi2.o $(KDIR)/attn_combinex_k8v4_gaudi2.o $(KDIR)/attn_combine_pair_k8v4_gaudi2.o
+# ---- Mixed-precision AutoRound sub-4-bit (2/3/4-bit) routed MoE expert expansion (issue #295, libgaudium_st.so)
+$(KDIR)/moe_ar2_expand_gaudi2.o: $(TPC_SRC)/moe_ar_expand_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DBITS=2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/moe_ar3_expand_gaudi2.o: $(TPC_SRC)/moe_ar_expand_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DBITS=3 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/moe_ar4_expand_gaudi2.o: $(TPC_SRC)/moe_ar_expand_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DBITS=4 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/moe_ar2_expandd_gaudi2.o: $(TPC_SRC)/moe_ar_expand_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DBITS=2 -DDST -x c++ -c $(notdir $<) -o $@
+$(KDIR)/moe_ar3_expandd_gaudi2.o: $(TPC_SRC)/moe_ar_expand_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DBITS=3 -DDST -x c++ -c $(notdir $<) -o $@
+$(KDIR)/moe_ar4_expandd_gaudi2.o: $(TPC_SRC)/moe_ar_expand_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DBITS=4 -DDST -x c++ -c $(notdir $<) -o $@
+KERNEL_OBJS += $(KDIR)/moe_ar2_expand_gaudi2.o $(KDIR)/moe_ar3_expand_gaudi2.o $(KDIR)/moe_ar4_expand_gaudi2.o \
+  $(KDIR)/moe_ar2_expandd_gaudi2.o $(KDIR)/moe_ar3_expandd_gaudi2.o $(KDIR)/moe_ar4_expandd_gaudi2.o

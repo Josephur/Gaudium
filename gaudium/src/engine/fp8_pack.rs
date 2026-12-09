@@ -1210,6 +1210,18 @@ impl<'a> ExtPacker<'a> {
             return Some(res);
         }
 
+        // mixed-precision AutoRound sub-4-bit routed expert tensors (`AQ12`/`AS12`/`AZ12`, `AQ3`/`AS3`/`AZ3`)
+        if m.is_moe() && m.autoround_plan.is_some() {
+            if let Some((is_ew12, part)) = crate::engine::moe_autoround::classify_ar_suffix(suffix) {
+                let res = crate::engine::moe_autoround::pack_ar_layer_tensor(
+                    self.store, m, layer, is_ew12, part,
+                )
+                .map(Cow::Owned);
+                self.stats.borrow_mut().pack_seconds += t0.elapsed().as_secs_f64();
+                return Some(res);
+            }
+        }
+
         // packed expert tier: the block scales of a stacked expert matrix, in the codes' order
         if m.is_moe() {
             if let Some((key, ..)) = crate::engine::moe_pack::PACKED_KEYS.into_iter().find(|k| k.2 == suffix) {
@@ -1338,12 +1350,16 @@ pub(crate) fn resolve_precision(
     if cfg.moe_routed && !spec.is_moe() {
         return Err("the routed MoE form needs a mixture-of-experts model".into());
     }
-    // a calibration pass always measures the dense-masked graphs: its table serves both forms
-    spec.moe_routed = cfg.moe_routed && !cfg.fp8_calibrate;
+    // a calibration pass always measures the dense-masked graphs: its table serves both forms;
+    // mixed-precision AutoRound MoE checkpoints always run routed so experts stay sub-4-bit in HBM
+    spec.moe_routed =
+        (cfg.moe_routed || (spec.is_moe() && spec.autoround.is_some())) && !cfg.fp8_calibrate;
     if cfg.verbose && spec.is_moe() {
         eprintln!(
             "[gaudium] MoE form: {}",
-            if spec.moe_routed {
+            if spec.autoround.is_some() && spec.moe_routed {
+                "routed (mixed-precision AutoRound sub-4-bit experts expanded on-card; shared expert dense)"
+            } else if spec.moe_routed {
                 "routed (stacked BF16 experts through the vendor expert-select node; shared expert dense)"
             } else {
                 "dense-masked (one wide MLP per layer: every expert block computed, router mask applied)"

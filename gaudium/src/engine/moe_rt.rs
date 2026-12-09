@@ -36,6 +36,12 @@ pub(super) struct RoutedPrefill {
     expand_all: Option<CompiledRecipe>,
     /// The whole-layer expansion of a layer of packed slots: its slots and the staged codes.
     expand_slots: Option<CompiledRecipe>,
+    /// Whole-layer expansion recipes for mixed-precision AutoRound layers, keyed by `(ew12, ew3)`
+    /// `(bits, group_size, sym)` pair (`engine/moe_autoround.rs`).
+    expand_ar: HashMap<
+        (crate::engine::moe_autoround::ArMatSpec, crate::engine::moe_autoround::ArMatSpec),
+        CompiledRecipe,
+    >,
     /// Buffers of the super-tile prefill (`None`: the load does not spill).
     sup: Option<SuperBufs>,
     max_ws: u64,
@@ -70,7 +76,10 @@ struct SuperBufs {
 /// Names and bytes of the super-tile prefill buffers of a load that spills or packs experts, for
 /// tiles of at most `tile` rows (`n_spilled` spilled layers); empty otherwise.
 pub(super) fn super_specs(spec: &ModelSpec, tile: u64, n_spilled: u64) -> Result<Vec<(String, u64)>, String> {
-    if !(spec.is_moe() && spec.moe_routed) || !(spills(spec) || packs(spec)) || tile == 0 {
+    if !(spec.is_moe() && spec.moe_routed)
+        || !(spills(spec) || packs(spec) || spec.autoround_plan.is_some())
+        || tile == 0
+    {
         return Ok(Vec::new());
     }
     let buf = |name: &str, parts: u64, rows: u64, width: u64| {
@@ -207,6 +216,25 @@ impl RoutedPrefill {
                 }
             }
         }
+        if let Some(ar) = &spec.autoround_plan {
+            for pair in crate::engine::moe_autoround::unique_layer_pairs(ar) {
+                let t0 = Instant::now();
+                let r = moe::build_expand_all_ar_graph(spec, pair, elf_hashes)
+                    .compile(Arc::clone(api), cache, driver_version)
+                    .map_err(|e| format!("compile AutoRound whole-layer expansion: {e}"))?;
+                if verbose {
+                    eprintln!(
+                        "[gaudium] recipe {} cache_hit={} ws={:.2} MiB ({:.2}s)",
+                        r.name,
+                        r.from_cache,
+                        r.ws_size as f64 / (1024.0 * 1024.0),
+                        t0.elapsed().as_secs_f64()
+                    );
+                }
+                rt.max_ws = rt.max_ws.max(r.ws_size);
+                rt.expand_ar.insert(pair, r);
+            }
+        }
         Ok(rt)
     }
 
@@ -229,7 +257,12 @@ impl RoutedPrefill {
                 tile,
             })
         })()
-        .filter(|_| self.staged_all.is_some() || self.expand_all.is_some() || self.expand_slots.is_some());
+        .filter(|_| {
+            self.staged_all.is_some()
+                || self.expand_all.is_some()
+                || self.expand_slots.is_some()
+                || !self.expand_ar.is_empty()
+        });
     }
 
     /// After the allocation seal: binds the workspace and zeroes the layer scratch rows the
@@ -252,6 +285,7 @@ impl RoutedPrefill {
             .chain(self.staged_all.iter_mut().map(|(_, r)| r))
             .chain(self.expand_all.iter_mut())
             .chain(self.expand_slots.iter_mut())
+            .chain(self.expand_ar.values_mut())
         {
             r.bind_shared_workspace(dev)
                 .map_err(|e| format!("bind {} ws: {e}", r.name))?;
@@ -375,10 +409,56 @@ impl RoutedPrefill {
             .map_err(|e| format!("launch the expansion of packed layer {l}: {e}"))
     }
 
+    /// Expands mixed-precision AutoRound layer `l` whole into the BF16 staging tensors
+    /// (`MS_EW12`, `MS_EW3`).
+    fn expand_ar_layer(
+        &self,
+        dev: &HpuDevice,
+        spec: &ModelSpec,
+        weights_addr: &BTreeMap<String, u64>,
+        l: usize,
+    ) -> Result<(), String> {
+        let pair = spec
+            .autoround_plan
+            .as_ref()
+            .and_then(|p| p.layer(l))
+            .ok_or_else(|| format!("routed prefill: layer {l} is not an AutoRound layer"))?;
+        let r = self
+            .expand_ar
+            .get(&pair)
+            .ok_or_else(|| format!("routed prefill: no AutoRound expansion recipe for layer {l}"))?;
+        let mut pool = BTreeMap::new();
+        let mut put = |name: String, real: &str| -> Result<(), String> {
+            let &addr = weights_addr
+                .get(real)
+                .ok_or_else(|| format!("routed prefill: no AutoRound expert tensor '{real}'"))?;
+            pool.insert(name, addr);
+            Ok(())
+        };
+        for (key, codes, scales, zeros) in crate::engine::moe_autoround::AR_KEYS {
+            let stage = format!("{}{key}", moe::STAGE_PFX);
+            put(stage.clone(), &stage)?;
+            for k in [codes, scales, zeros] {
+                put(format!("L_{k}"), &format!("L{l}_{k}"))?;
+            }
+        }
+        put(
+            crate::engine::moe_pack::SRC_ALL.to_string(),
+            crate::engine::moe_pack::SRC_ALL,
+        )?;
+        let bind = select_exact_bindings(r, &pool)?;
+        r.launch_checked(dev, &bind)
+            .map_err(|e| format!("launch the AutoRound expansion of layer {l}: {e}"))
+    }
+
     /// Address of layer `l`'s stacked expert tensor `key` as the layer's routed-experts recipe
-    /// reads it: its own, or the staging tensor of a packed layer.
+    /// reads it: its own, or the staging tensor of a packed or AutoRound layer.
     fn stacked_addr(spec: &ModelSpec, weights_addr: &BTreeMap<String, u64>, l: usize, key: &str) -> Result<u64, String> {
-        let real = if is_packed(spec, l as u64) {
+        let is_ar = spec
+            .autoround_plan
+            .as_ref()
+            .is_some_and(|p| p.layer(l).is_some());
+        let real = if is_packed(spec, l as u64) || is_ar {
             format!("{}{key}", moe::STAGE_PFX)
         } else {
             format!("L{l}_{key}")
@@ -424,6 +504,10 @@ impl RoutedPrefill {
             .moe_slots
             .layer_slots(l as u64, spec.n_layers, spec.n_experts)
             < spec.n_experts;
+        let is_ar = spec
+            .autoround_plan
+            .as_ref()
+            .is_some_and(|p| p.layer(l).is_some());
         let packed = is_packed(spec, l as u64);
         let mut table = None;
         if spilled {
@@ -439,10 +523,12 @@ impl RoutedPrefill {
                 rt.stage_tile(dev, l, rid, spec.experts_per_tok, tile_len)?;
             }
         }
-        if packed {
+        if is_ar {
+            self.expand_ar_layer(dev, spec, weights_addr, l)?;
+        } else if packed {
             self.expand_layer(dev, weights_addr, l, table)?;
         }
-        let staged = spilled && !packed;
+        let staged = spilled && !packed && !is_ar;
         let recipe = if staged { &self.staged } else { &self.recipes }
             .get(&rows)
             .ok_or_else(|| format!("routed-experts prefill recipe T={rows} was not prepared"))?;
@@ -532,8 +618,10 @@ pub(super) fn run_super(
     let taps = eng.specdec.as_ref().is_some_and(|sd| {
         (0..n_layers).any(|l| sd.prefill_io(l, 1, 2) != (1, 2))
     });
-    let ready = (eng.moe_slots.is_some() && (eng.moe_rx.staged_all.is_some() || eng.moe_rx.expand_slots.is_some())
-        || eng.moe_rx.expand_all.is_some())
+    let ready = (eng.moe_slots.is_some()
+        && (eng.moe_rx.staged_all.is_some() || eng.moe_rx.expand_slots.is_some())
+        || eng.moe_rx.expand_all.is_some()
+        || !eng.moe_rx.expand_ar.is_empty())
         && eng.calib.is_none()
         && !eng.pf.opts.profile
         && eng.lanes.is_none()
@@ -702,8 +790,13 @@ pub(super) fn run_super(
                 rt.stage_all(&eng.dev, l, sb.ptab)?;
                 table = Some(table_part(rt, sb.ptab, l, ne)?);
             }
+            let is_ar = eng
+                .spec
+                .autoround_plan
+                .as_ref()
+                .is_some_and(|p| p.layer(l).is_some());
             let packed = is_packed(&eng.spec, l as u64);
-            let rx = if spilled && !packed {
+            let rx = if spilled && !packed && !is_ar {
                 eng.moe_rx
                     .staged_all
                     .as_ref()
@@ -716,7 +809,10 @@ pub(super) fn run_super(
                     .get(&tile)
                     .ok_or_else(|| format!("routed-experts prefill recipe T={tile} was not prepared"))?
             };
-            if packed {
+            if is_ar {
+                eng.moe_rx
+                    .expand_ar_layer(&eng.dev, &eng.spec, &eng.weights_addr, l)?;
+            } else if packed {
                 eng.moe_rx.expand_layer(&eng.dev, &eng.weights_addr, l, table)?;
             }
             // the staged codes have their one reader: the next layer's may be copied when it is done

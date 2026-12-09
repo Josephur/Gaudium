@@ -487,12 +487,12 @@ pub fn qwen3_weight_part(name: &str) -> Option<&'static str> {
             Some("W_o") => Some("target-out-proj"),
             Some("W_gate" | "W_up" | "W_down") => Some("target-mlp"),
             Some(
-                "W_router" | "W_sgate" | "EW12" | "EW3" | "EQ12" | "EQ3" | "HW12" | "HW3"
-                | "ESLOT" | "EGATE" | "HSTATE",
+                "W_router" | "W_sgate" | "EW12" | "EW3" | "EQ12" | "EQ3" | "AQ12" | "AQ3" | "HW12"
+                | "HW3" | "ESLOT" | "EGATE" | "HSTATE",
             ) => Some("target-moe"),
             Some("w_in" | "w_post") => Some("target-norms"),
             Some(s)
-                if matches!(s, "ES12" | "ES3")
+                if matches!(s, "ES12" | "ES3" | "AS12" | "AS3" | "AZ12" | "AZ3")
                     || crate::engine::fp8_graph::is_fp8_aux_suffix(s)
                     || crate::engine::qwen3::kv8::is_kv8_suffix(s) =>
             {

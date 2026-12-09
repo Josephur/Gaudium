@@ -33,8 +33,18 @@ pub fn build_cache(cfg: &Qwen3Config, spec_chunks: &[u64]) -> Result<(), String>
     }
     let n_lanes = served_lanes(cfg, &spec) as usize;
     let mut required_elfs = crate::engine::moe::QWEN35_MOE_ELFS.to_vec();
-    // [moe] the slot cache's graphs (`--moe-cache-mb`), as a load of this configuration makes them
+    // [moe] the slot cache's graphs (`--moe-cache-mb`) or mixed-precision AutoRound plan, as a
+    // load of this configuration makes them
     moe_cache_plan(cfg, &spec, n_lanes)?.apply(&mut spec, &mut required_elfs);
+    if let Some(ar) = moe_autoround_plan(cfg, &spec, n_lanes)? {
+        for elf in ar.required_elfs() {
+            if !required_elfs.contains(&elf) {
+                required_elfs.push(elf);
+            }
+        }
+        eprintln!("[gaudium] {}", ar.describe(&spec));
+        spec.autoround_plan = Some(ar);
+    }
     let has_gdn = spec.n_linear_layers() > 0;
     let max_ctx = align_up(cfg.max_ctx.max(KV_CHUNK), KV_CHUNK);
     let max_chunks = max_ctx / KV_CHUNK;

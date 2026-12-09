@@ -78,9 +78,12 @@ pub fn step_dtypes(spec: &ModelSpec) -> Option<StepDtypes> {
     let lm = crate::engine::lm_head::weight_name(spec);
     let is_mlp = |n: &str| {
         n.starts_with('L')
-            && ["_W_gate", "_W_up", "_W_down", "_EW12", "_EW3", "_EQ12", "_EQ3", "_ES12", "_ES3", "_HW12", "_HW3"]
-                .iter()
-                .any(|s| n.ends_with(s))
+            && [
+                "_W_gate", "_W_up", "_W_down", "_EW12", "_EW3", "_EQ12", "_EQ3", "_ES12", "_ES3",
+                "_AQ12", "_AQ3", "_AS12", "_AS3", "_AZ12", "_AZ3", "_HW12", "_HW3",
+            ]
+            .iter()
+            .any(|s| n.ends_with(s))
     };
     Some(StepDtypes {
         matrix: find(&|n| n == "L0_W_gate"),

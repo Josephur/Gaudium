@@ -119,22 +119,39 @@ unsafe extern "C" {
     fn munmap(addr: *mut c_void, length: usize) -> i32;
     fn madvise(addr: *mut c_void, length: usize, advice: i32) -> i32;
 }
+const MADV_SEQUENTIAL: i32 = 2;
 const MADV_WILLNEED: i32 = 3;
+const MADV_DONTNEED: i32 = 4;
+
+fn madvise_range(bytes: &[u8], advice: i32) {
+    const PAGE: usize = 4096;
+    let start = (bytes.as_ptr() as usize) & !(PAGE - 1);
+    let end = (bytes.as_ptr() as usize + bytes.len()).next_multiple_of(PAGE);
+    if end > start {
+        // SAFETY: `madvise` with read-only private mappings only hints page-cache residency and
+        // never mutates mapping contents or protection.
+        unsafe {
+            madvise(start as *mut c_void, end - start, advice);
+        }
+    }
+}
 
 /// Read-ahead hint for a slice of a mapped file about to be read from start to end: the kernel
 /// queues the whole (page-rounded) range instead of faulting it in page by page, which is what
 /// decides the read rate when the file is not in the page cache. A no-op for other memory.
 pub fn advise_willneed(bytes: &[u8]) {
-    const PAGE: usize = 4096;
-    let start = (bytes.as_ptr() as usize) & !(PAGE - 1);
-    let end = (bytes.as_ptr() as usize + bytes.len()).next_multiple_of(PAGE);
-    if end > start {
-        // SAFETY: `madvise(MADV_WILLNEED)` does not change the mapping's contents or
-        // protection; a range it cannot act on only makes the call fail.
-        unsafe {
-            madvise(start as *mut c_void, end - start, MADV_WILLNEED);
-        }
-    }
+    madvise_range(bytes, MADV_WILLNEED);
+}
+
+/// Sequential access hint for streaming a mapped safetensors shard without random-access stalls.
+pub fn advise_sequential(bytes: &[u8]) {
+    madvise_range(bytes, MADV_SEQUENTIAL);
+}
+
+/// Evicts the page-cache pages backing a read-only mapped slice once its bytes have been consumed,
+/// keeping host RSS bounded while streaming multi-shard checkpoints (e.g. mixed-bit AutoRound).
+pub fn advise_dontneed(bytes: &[u8]) {
+    madvise_range(bytes, MADV_DONTNEED);
 }
 
 const PROT_READ: i32 = 1;
@@ -451,6 +468,35 @@ impl SafetensorsStore {
         Ok(Some(
             &shard.as_bytes()[meta.byte_offset..meta.byte_offset + meta.nbytes],
         ))
+    }
+
+    /// Streams a mapped tensor's bytes with sequential read-ahead and drops its pages from the
+    /// host page cache as soon as `f` finishes, bounding RSS during multi-shard weight packing.
+    pub fn stream_tensor_bytes<T>(
+        &self,
+        name: &str,
+        f: impl FnOnce(&[u8]) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let bytes = self
+            .tensor_bytes(name)
+            .map_err(|e| format!("read '{name}': {e}"))?
+            .ok_or_else(|| format!("tensor '{name}' is not backed by a mapped safetensors shard"))?;
+        advise_sequential(bytes);
+        let res = f(bytes);
+        advise_dontneed(bytes);
+        res
+    }
+
+    /// Hints the kernel that all pages of mapped shard `shard_idx` may be released from host RAM.
+    pub fn drop_shard_cache(&self, shard_idx: usize) {
+        if let Some(shard) = self.shards.get(shard_idx) {
+            advise_dontneed(shard.as_bytes());
+        }
+    }
+
+    /// Number of mapped safetensors shards opened in this store.
+    pub fn shard_count(&self) -> usize {
+        self.shards.len()
     }
 }
 

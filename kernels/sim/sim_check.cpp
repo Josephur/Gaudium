@@ -728,10 +728,128 @@ static std::string case_qsa_select(Glue& g, bool wide) {
 }
 
 
+static std::string g_kdir;
+
+// Mixed-precision AutoRound sub-4-bit (2/3/4-bit) routed expert expansion: bit-for-bit against
+// bf16_rne((q - z) * scale) across bits in {2, 3, 4}, group_size in {32, 64, 128}, D0 in {512, 2048},
+// and both scratch (`gaudium_moe_ar_expand`) and hot-slot (`gaudium_moe_ar_expandd`) forms.
+static std::string case_moe_ar_expand(Glue& /*tpc_glue*/, bool dst) {
+    Glue st;
+    if (!st.open(g_kdir + "/libgaudium_st.so")) return "cannot load libgaudium_st.so";
+    std::mt19937 rng(dst ? 296 : 295);
+    std::string note;
+    for (uint32_t bits : {2u, 3u, 4u}) {
+        const uint8_t qmask = static_cast<uint8_t>((1u << bits) - 1u);
+        for (uint32_t G : {32u, 64u, 128u}) {
+            for (const auto [D0, D1] : {std::pair<uint64_t, uint64_t>{512, 16}, {2048, 16}}) {
+                const uint64_t E = 5, U = 5, S = dst ? E : 4, O = dst ? 4 : U;
+                const uint64_t row_bytes = (D0 * bits) / 8;
+                const uint64_t ng = D0 / G;
+                const int32_t src_v[U] = {3, -1, 0, 2, 1};
+                const int32_t who_v[U] = {dst ? 2 : 4, -1, dst ? 0 : 1, dst ? 3 : 2, dst ? 1 : 99}; // dst: slots 2,0,3,1; scratch: entry 4 out-of-range E=5
+                Buf codes(DATA_U8, {row_bytes, D1, S}), scales(DATA_BF16, {ng, D1, E}), zeros(DATA_U8, {ng, D1, E});
+                Buf src(DATA_I32, {U}), who(DATA_I32, {U}), w(DATA_BF16, {D0, D1, O});
+                // Generate random integer codes q in [0, 2^bits - 1] and pack into our TPC superblock layout
+                std::vector<uint8_t> raw_q(S * D1 * D0);
+                for (auto& q : raw_q) q = static_cast<uint8_t>(rng() & qmask);
+                std::fill(codes.bytes.begin(), codes.bytes.end(), 0);
+                const uint64_t M = D0 / 512;
+                for (uint64_t s = 0; s < S; ++s) {
+                    for (uint64_t r = 0; r < D1; ++r) {
+                        uint8_t* dst_row = codes.bytes.data() + (s * D1 + r) * row_bytes;
+                        const uint8_t* q_row = raw_q.data() + (s * D1 + r) * D0;
+                        for (uint64_t m = 0; m < M; ++m) {
+                            const uint8_t* blk = q_row + 512 * m;
+                            if (bits == 4) {
+                                uint8_t* out = dst_row + 256 * m;
+                                for (uint64_t i = 0; i < 128; ++i) {
+                                    out[i]       = static_cast<uint8_t>((blk[i] & 0xF) | ((blk[128 + i] & 0xF) << 4));
+                                    out[128 + i] = static_cast<uint8_t>((blk[256 + i] & 0xF) | ((blk[384 + i] & 0xF) << 4));
+                                }
+                            } else if (bits == 2) {
+                                uint8_t* out = dst_row + 128 * m;
+                                for (uint64_t i = 0; i < 128; ++i) {
+                                    out[i] = static_cast<uint8_t>((blk[i] & 3) | ((blk[128 + i] & 3) << 2)
+                                                                | ((blk[256 + i] & 3) << 4) | ((blk[384 + i] & 3) << 6));
+                                }
+                            } else {
+                                // bits == 3: 128 B low-2-bit plane + 64 B high-1-bit plane (2 lanes per byte for SW_UNPCK_4_TO_8)
+                                uint8_t* out_lo = dst_row + 192 * m;
+                                uint8_t* out_hi = out_lo + 128;
+                                for (uint64_t i = 0; i < 128; ++i) {
+                                    out_lo[i] = static_cast<uint8_t>((blk[i] & 3) | ((blk[128 + i] & 3) << 2)
+                                                                   | ((blk[256 + i] & 3) << 4) | ((blk[384 + i] & 3) << 6));
+                                }
+                                for (uint64_t j = 0; j < 64; ++j) {
+                                    const uint64_t i0 = 2 * j, i1 = 2 * j + 1;
+                                    const uint8_t h0 = static_cast<uint8_t>(((blk[i0] >> 2) & 1) | (((blk[128 + i0] >> 2) & 1) << 1)
+                                                                          | (((blk[256 + i0] >> 2) & 1) << 2) | (((blk[384 + i0] >> 2) & 1) << 3));
+                                    const uint8_t h1 = static_cast<uint8_t>(((blk[i1] >> 2) & 1) | (((blk[128 + i1] >> 2) & 1) << 1)
+                                                                          | (((blk[256 + i1] >> 2) & 1) << 2) | (((blk[384 + i1] >> 2) & 1) << 3));
+                                    out_hi[j] = static_cast<uint8_t>(h0 | (h1 << 4));
+                                }
+                            }
+                        }
+                    }
+                }
+                for (size_t i = 0; i < scales.count(); ++i)
+                    scales.bf16()[i] = static_cast<uint16_t>(((115 + rng() % 12) << 7) | (rng() & 127)); // positive BF16 scales
+                for (size_t i = 0; i < zeros.count(); ++i)
+                    zeros.bytes[i] = static_cast<uint8_t>(rng() & qmask);
+                memcpy(src.bytes.data(), src_v, sizeof(src_v));
+                memcpy(who.bytes.data(), who_v, sizeof(who_v));
+                for (size_t i = 0; i < w.count(); ++i) w.bf16()[i] = 0x7abc;
+                const char* guid = dst ? "gaudium_moe_ar_expandd" : "gaudium_moe_ar_expand";
+                std::string err = simulate(st, guid, {&codes, &scales, &zeros, &src, &who}, {&w}, {bits, G});
+                if (!err.empty()) return err;
+                if (D0 == 2048 && G == 64) {
+                    if (!note.empty()) note += ", ";
+                    note += "b" + std::to_string(bits) + "=" + std::to_string(g_cycles);
+                }
+                for (uint64_t o = 0; o < O; ++o) {
+                    int32_t e = -1, x = -1;
+                    if (dst) {
+                        for (uint64_t u = 0; u < U; ++u)
+                            if (src_v[u] >= 0 && src_v[u] < static_cast<int32_t>(S) && who_v[u] == static_cast<int32_t>(o)) {
+                                e = src_v[u]; x = e;
+                            }
+                    } else if (src_v[o] >= 0 && src_v[o] < static_cast<int32_t>(S) && who_v[o] >= 0 && who_v[o] < static_cast<int32_t>(E)) {
+                        e = src_v[o]; x = who_v[o];
+                    }
+                    for (uint64_t r = 0; r < D1; ++r) {
+                        for (uint64_t c = 0; c < D0; ++c) {
+                            const uint16_t got = w.bf16()[(o * D1 + r) * D0 + c];
+                            uint16_t want = 0x7abc;
+                            if (e >= 0) {
+                                const uint8_t q = raw_q[(static_cast<uint64_t>(e) * D1 + r) * D0 + c];
+                                const uint64_t g = c / G;
+                                const float sc = bf16_to_f32(scales.bf16()[(static_cast<uint64_t>(x) * D1 + r) * ng + g]);
+                                const uint8_t z = zeros.bytes[(static_cast<uint64_t>(x) * D1 + r) * ng + g];
+                                want = f32_to_bf16(static_cast<float>(static_cast<int>(q) - static_cast<int>(z)) * sc);
+                                if (want == 0x8000) want = 0;
+                            }
+                            if (got != want) {
+                                char msg[240];
+                                snprintf(msg, sizeof(msg), "%s b%u g%u D0=%u: o=%u r=%u c=%u got %04x want %04x",
+                                         guid, bits, G, unsigned(D0), unsigned(o), unsigned(r), unsigned(c), got, want);
+                                return msg;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    g_note = note;
+    return "";
+}
+
 static const Case CASES[] = {
     {"moe_expand", case_moe_expand},
     {"moe_pack_ids", case_moe_pack_ids},
     {"moe_expandd", case_moe_expandd},
+    {"moe_ar_expand", [](Glue& g) { return case_moe_ar_expand(g, false); }},
+    {"moe_ar_expandd", [](Glue& g) { return case_moe_ar_expand(g, true); }},
     {"moe_hot", case_moe_hot},
     {"attn_vnat8", case_attn_vnat8},
     {"attn_softmax16_fp8", case_attn_softmax16_fp8},
@@ -1277,8 +1395,15 @@ int main(int argc, char** argv) {
                              {"GAUDIUM_ASOFTCX_K8V4_ELF", "attn_softmax_chunkx_k8v4_gaudi2.o"},
                              {"GAUDIUM_ACOMB_K8V4_ELF", "attn_combine_k8v4_gaudi2.o"},
                              {"GAUDIUM_ACOMBX_K8V4_ELF", "attn_combinex_k8v4_gaudi2.o"},
-                             {"GAUDIUM_ACOMB_PAIR_K8V4_ELF", "attn_combine_pair_k8v4_gaudi2.o"}};
+                             {"GAUDIUM_ACOMB_PAIR_K8V4_ELF", "attn_combine_pair_k8v4_gaudi2.o"},
+                             {"GAUDIUM_MOEAR2EXP_ELF", "moe_ar2_expand_gaudi2.o"},
+                             {"GAUDIUM_MOEAR3EXP_ELF", "moe_ar3_expand_gaudi2.o"},
+                             {"GAUDIUM_MOEAR4EXP_ELF", "moe_ar4_expand_gaudi2.o"},
+                             {"GAUDIUM_MOEAR2EXPD_ELF", "moe_ar2_expandd_gaudi2.o"},
+                             {"GAUDIUM_MOEAR3EXPD_ELF", "moe_ar3_expandd_gaudi2.o"},
+                             {"GAUDIUM_MOEAR4EXPD_ELF", "moe_ar4_expandd_gaudi2.o"}};
     for (auto& e : elfs) setenv(e[0], (kdir + "/" + e[1]).c_str(), 1);
+    gsim::g_kdir = kdir;
     gsim::Glue glue;
     if (!glue.open(kdir + "/libgaudium_tpc.so")) return 2;
     int failed = 0, ran = 0;

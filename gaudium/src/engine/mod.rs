@@ -15,6 +15,7 @@ pub mod lm_head;
 pub mod mem_report;
 pub mod mock;
 pub mod moe;
+pub mod moe_autoround;
 pub mod moe_pack;
 pub mod moe_slots;
 pub mod packer;

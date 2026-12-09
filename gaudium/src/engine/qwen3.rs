@@ -472,7 +472,7 @@ fn served_lanes(cfg: &Qwen3Config, spec: &ModelSpec) -> u64 {
             spec,
             crate::engine::MoeLanes {
                 asked: cfg.moe_lanes,
-                routed: cfg.moe_routed,
+                routed: cfg.moe_routed || spec.moe_routed,
                 cached: cfg.moe_cache_mb > 0,
                 cache_batches: crate::engine::moe_pack::tier_batches(
                     spec,
@@ -532,7 +532,7 @@ fn moe_cache_plan(
     spec: &ModelSpec,
     n_lanes: usize,
 ) -> Result<crate::engine::moe_pack::CachePlan, String> {
-    if cfg.moe_cache_mb == 0 {
+    if cfg.moe_cache_mb == 0 || spec.autoround.is_some() {
         return Ok(Default::default());
     }
     if !(spec.is_moe() && spec.moe_routed) {
@@ -544,6 +544,32 @@ fn moe_cache_plan(
         .as_ref()
         .map_or(1, |sc| sc.draft_k.iter().copied().max().unwrap_or(0) + 1);
     crate::engine::moe_pack::CachePlan::new(cfg, spec, rows, n_lanes)
+}
+
+/// [moe] Verified mixed-precision AutoRound plan (`engine/moe_autoround.rs`) when the checkpoint
+/// declares AutoRound/GPTQ sub-4-bit routed experts. Respects `--moe-cache-mb` as the HBM budget
+/// cap (using leftover room for hot BF16 expert slots when `--moe-cache-tier` is `auto` or `hot`).
+fn moe_autoround_plan(
+    cfg: &Qwen3Config,
+    spec: &ModelSpec,
+    n_lanes: usize,
+) -> Result<Option<crate::engine::moe_autoround::ArPlan>, String> {
+    if spec.autoround.is_none() || !spec.is_moe() {
+        return Ok(None);
+    }
+    if !spec.moe_routed {
+        return Err("AutoRound mixed-precision MoE experts require routed form".into());
+    }
+    let rows = cfg
+        .spec
+        .as_ref()
+        .map_or(1, |sc| sc.draft_k.iter().copied().max().unwrap_or(0) + 1);
+    let pass_rows = crate::verified::mp_batched_pass(n_lanes as u64, rows)
+        .ok_or_else(|| "moe autoround: batched pass rows overflow".to_string())?;
+    let budget = cfg.moe_cache_mb.saturating_mul(1 << 20);
+    let allow_hot = cfg.moe_cache_mb > 0
+        && matches!(cfg.moe_cache_tier, MoeCacheTier::Auto | MoeCacheTier::Hot);
+    crate::engine::moe_autoround::ArPlan::build(spec, budget, pass_rows, allow_hot)
 }
 
 // [moe hook] recipe pre-compilation without the card
@@ -2287,7 +2313,8 @@ impl Qwen3Engine {
         let max_ctx = align_up(cfg.max_ctx.max(KV_CHUNK), KV_CHUNK);
         let max_chunks = max_ctx / KV_CHUNK;
         let pf_opts = prefill::PrefillOpts::from_config(cfg)?;
-        // [moe] the routed-expert slot cache (`--moe-cache-mb`), before any graph is built
+        // [moe] the routed-expert slot cache (`--moe-cache-mb`) or mixed-precision AutoRound plan,
+        // before any graph is built
         let moe_cache = moe_cache_plan(cfg, &spec, n_lanes)?;
         let mut required_elfs: Vec<&'static str> = required_elfs.to_vec();
         moe_cache.apply(&mut spec, &mut required_elfs);
@@ -2296,6 +2323,17 @@ impl Qwen3Engine {
             if let Some(line) = moe_cache.describe(&spec) {
                 eprintln!("[gaudium] {line}");
             }
+        }
+        if let Some(ar) = moe_autoround_plan(cfg, &spec, n_lanes)? {
+            for elf in ar.required_elfs() {
+                if !required_elfs.contains(&elf) {
+                    required_elfs.push(elf);
+                }
+            }
+            if cfg.verbose || plan_only {
+                eprintln!("[gaudium] {}", ar.describe(&spec));
+            }
+            spec.autoround_plan = Some(ar);
         }
 
         // 2. Configure TPC-C kernel ELFs & Synapse GC glue BEFORE opening SynapseAI
@@ -3540,9 +3578,9 @@ impl Qwen3Engine {
                     }
                 }
             }
-            // [moe] packed tier: the staging tensors are written before every use; the identity
-            // table of the whole-layer expansion
-            if moe_cache.pack.is_some() {
+            // [moe] packed / AutoRound tier: the staging tensors are written before every use;
+            // the identity table of the whole-layer expansion
+            if moe_cache.pack.is_some() || spec.autoround_plan.is_some() {
                 if name.starts_with(crate::engine::moe::STAGE_PFX) {
                     continue;
                 }
@@ -5813,8 +5851,8 @@ impl Qwen3BaseSpecs {
             weight_specs.insert(format!("{}{k12}", crate::engine::moe::STAGE_PFX), x * p.e12);
             weight_specs.insert(format!("{}{k3}", crate::engine::moe::STAGE_PFX), x * p.e3);
         }
-        // [moe] the packed tier: one layer's experts in BF16 for the prefill, and the identity
-        // table its whole-layer expansion reads
+        // [moe] the packed or AutoRound tier: one layer's experts in BF16 for the prefill, and
+        // the identity table its whole-layer expansion reads
         if let Some(p) = moe_pack {
             let x = crate::engine::moe_pack::stage_count(spec);
             let (e12, e3) = crate::engine::moe_slots::expert_bytes(spec);
@@ -5822,6 +5860,12 @@ impl Qwen3BaseSpecs {
             weight_specs.insert(format!("{}EW3", crate::engine::moe::STAGE_PFX), x * e3);
             weight_specs.insert(crate::engine::moe_pack::SRC_ALL.to_string(), spec.n_experts * 4);
             debug_assert!(p.layers() > 0);
+        } else if spec.autoround_plan.is_some() {
+            let (e12, e3) = crate::engine::moe_slots::expert_bytes(spec);
+            let ne = spec.n_experts;
+            weight_specs.insert(format!("{}EW12", crate::engine::moe::STAGE_PFX), ne * e12);
+            weight_specs.insert(format!("{}EW3", crate::engine::moe::STAGE_PFX), ne * e3);
+            weight_specs.insert(crate::engine::moe_pack::SRC_ALL.to_string(), ne * 4);
         }
         // [moe] the super-tile prefill's buffers (tile parts of the widest tile candidate)
         let n_spilled = moe_plan.map_or(0, |p| p.spilled_layers().len()) as u64;
