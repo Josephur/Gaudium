@@ -32,7 +32,7 @@
 
 use super::*;
 use crate::core::lanes::{
-    batch_chunks, logits_col_span, slot_fits, slot_needs_host_pick, slot_uses_spec,
+    batch_chunks, logits_col_span, slot_fits, slot_needs_host_pick, slot_uses_spec_req,
     spec_batched, step_chunk_counts, step_chunks, LaneTable, Offer,
 };
 use crate::engine::{FeedHead, LaneDone, LaneFeed, LaneJob, LaneOut, LaneView};
@@ -1953,7 +1953,9 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
         return Ok(None);
     }
     let spec_sampled_ok = eng.specdec.as_ref().is_some_and(|sd| sd.handles_sampled());
-    let uses_spec = slot_uses_spec(
+    // a request that opted out of speculation (`gaudium_method: "0"`) runs batched K=0
+    let uses_spec = slot_uses_spec_req(
+        params.non_speculative,
         eng.specdec.is_some(),
         host_picked,
         spec_sampled_ok,
@@ -3991,14 +3993,24 @@ mod tests {
         assert!(slot_needs_host_pick(false, true));
         assert!(slot_needs_host_pick(true, true));
 
-        assert!(!slot_uses_spec(false, false, true, false, false, false));
-        assert!(!slot_uses_spec(true, true, true, false, false, false));
-        assert!(!slot_uses_spec(true, true, true, true, false, false));
-        assert!(!slot_uses_spec(true, false, false, true, false, false));
-        assert!(!slot_uses_spec(true, false, true, true, true, false));
-        assert!(slot_uses_spec(true, false, false, false, false, false));
-        assert!(slot_uses_spec(true, false, true, true, false, false));
-        assert!(slot_uses_spec(true, false, true, true, true, true));
+        assert!(!crate::core::lanes::slot_uses_spec(false, false, true, false, false, false));
+        assert!(!crate::core::lanes::slot_uses_spec(true, true, true, false, false, false));
+        assert!(!crate::core::lanes::slot_uses_spec(true, true, true, true, false, false));
+        assert!(!crate::core::lanes::slot_uses_spec(true, false, false, true, false, false));
+        assert!(!crate::core::lanes::slot_uses_spec(true, false, true, true, true, false));
+        assert!(crate::core::lanes::slot_uses_spec(true, false, false, false, false, false));
+        assert!(crate::core::lanes::slot_uses_spec(true, false, true, true, false, false));
+        assert!(crate::core::lanes::slot_uses_spec(true, false, true, true, true, true));
+
+        // the request's opt-out: never speculative; kept, the per-slot rule decides
+        for bits in 0u8..64 {
+            let b = |i: u8| bits & (1 << i) != 0;
+            assert!(!slot_uses_spec_req(true, b(0), b(1), b(2), b(3), b(4), b(5)));
+            assert_eq!(
+                slot_uses_spec_req(false, b(0), b(1), b(2), b(3), b(4), b(5)),
+                crate::core::lanes::slot_uses_spec(b(0), b(1), b(2), b(3), b(4), b(5))
+            );
+        }
 
         assert_eq!(crate::core::lanes::shared_buf_bytes(0, 512), 512);
         assert_eq!(crate::core::lanes::shared_buf_bytes(1024, 512), 1024);

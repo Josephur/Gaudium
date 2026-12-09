@@ -605,6 +605,28 @@ pub fn slot_uses_spec(
     )
 }
 
+/// [`slot_uses_spec`] for a request that may have opted out of speculation (`spec_off`, the
+/// request's `gaudium_method: "0"`): an opted-out slot always runs batched `K = 0`.
+pub fn slot_uses_spec_req(
+    spec_off: bool,
+    drafter_loaded: bool,
+    host_picked: bool,
+    spec_sampled_ok: bool,
+    sampled: bool,
+    want_logprobs: bool,
+    spec_logprobs_ok: bool,
+) -> bool {
+    crate::verified::ln_slot_uses_spec_req(
+        spec_off,
+        drafter_loaded,
+        host_picked,
+        spec_sampled_ok,
+        sampled,
+        want_logprobs,
+        spec_logprobs_ok,
+    )
+}
+
 /// Shared activation buffer or workspace size covering two competing buffer or recipe sizes.
 pub fn shared_buf_bytes(a: u64, b: u64) -> u64 {
     crate::verified::ln_shared_buf_bytes(a, b)

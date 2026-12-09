@@ -4211,7 +4211,12 @@ impl Gemma4Engine {
         let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
 
         let prec = self.precision_label();
-        let method_label = if let Some(rt) = self.specrt.as_ref().filter(|_| self.spec_on) {
+        // the drafter runs unless the request opted out of speculation (`gaudium_method: "0"`)
+        let drafts = crate::verified::spec_request_runs_drafter(
+            self.specrt.is_some() && self.spec_on,
+            params.non_speculative,
+        );
+        let method_label = if let Some(rt) = self.specrt.as_ref().filter(|_| drafts) {
             rt.method_label(self.dims.fp8, params.temperature)
         } else if params.temperature > 0.0 {
             format!("K=0 {prec} T={:.2}", params.temperature)
@@ -4513,9 +4518,10 @@ impl Gemma4Engine {
         }
 
         // ---- DECODE, speculative: an engine loaded with a drafter ----
-        if self.specrt.is_some()
-            && self.spec_on
-            && !stopped_by_eos
+        if crate::verified::spec_request_runs_drafter(
+            self.specrt.is_some() && self.spec_on,
+            params.non_speculative,
+        ) && !stopped_by_eos
             && !stopped_by_cancel
             && !generated.is_empty()
             && budget.remaining() > 0

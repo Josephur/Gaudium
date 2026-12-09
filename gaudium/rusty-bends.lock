@@ -3247,6 +3247,12 @@ f6359c44f5f5b85b  ln_skips_count_pass  law ln_skips_count_pass : for + s : Nat {
 # promise ln_slot_fits_within_lane: a slot the batch check accepts never writes a row past the chunks its lane owns.
 bfa338a9ab5398d1  ln_spec_batched_fits  law ln_spec_batched_fits : for + c : Nat for + r : Nat for + m : Nat { Bool.or ( Bool.not ( ln_spec_batched ( c , r , m ) ) , Nat.is_le ( Nat.add ( c , r ) , m ) ) == True { } : Bool }
 # promise ln_spec_batched_fits: a speculative lane takes a batched step only when all the step's rows fit in its context.
+44aef7c6372d0b61  ln_spec_kept_slot_follows_rule  law ln_spec_kept_slot_follows_rule : for drafter_loaded : Bool for host_picked : Bool for spec_sampled_ok : Bool for sampled : Bool for want_logprobs : Bool for spec_logprobs_ok : Bool { ln_slot_uses_spec_req ( False { } , drafter_loaded , host_picked , spec_sampled_ok , sampled , want_logprobs , spec_logprobs_ok ) == ln_slot_uses_spec ( drafter_loaded , host_picked , spec_sampled_ok , sampled , want_logprobs , spec_logprobs_ok ) : Bool }
+# promise ln_spec_kept_slot_follows_rule: a lane slot whose request did not opt out takes exactly the per-slot rule ln_slot_uses_spec, with every exclusion that rule seals
+# harm ln_spec_kept_slot_follows_rule: the opt-out disables speculation for every request, or bypasses the host-pick, sampling or logprob exclusions
+b2590790142d8d1a  ln_spec_off_slot_never_spec  law ln_spec_off_slot_never_spec : for drafter_loaded : Bool for host_picked : Bool for spec_sampled_ok : Bool for sampled : Bool for want_logprobs : Bool for spec_logprobs_ok : Bool { ln_slot_uses_spec_req ( True { } , drafter_loaded , host_picked , spec_sampled_ok , sampled , want_logprobs , spec_logprobs_ok ) == False { } : Bool }
+# promise ln_spec_off_slot_never_spec: a lane slot whose request opted out of speculation never enters a speculative verify step
+# harm ln_spec_off_slot_never_spec: a request that asked for plain decoding is batched into speculative verify steps
 85f34955c36750a4  ln_stage_cursor_after_ids  law ln_stage_cursor_after_ids : for + b : Nat for + j : Nat { Nat.is_le ( Nat.mul ( b , 4n ) , ln_stage_cursor ( b , j ) ) == True { } : Bool }
 # promise ln_stage_cursor_after_ids: a slot's cursor in the host staging buffer never lies inside the step's token ids.
 2050e2a578376618  ln_stage_cursors_apart  law ln_stage_cursors_apart : for + b : Nat for + j : Nat { Nat.is_le ( Nat.add ( ln_stage_cursor ( b , j ) , 4n ) , ln_stage_cursor ( b , 1n + j ) ) == True { } : Bool }
@@ -6005,6 +6011,21 @@ a7ddf0cb7323bd51  slot_unbound_never_quiesces  law slot_unbound_never_quiesces :
 # promise spec_disabled_allows_pipeline: Disabling deferral leaves the caller's normal scheduling permission intact.
 2aa900ad92ea7249  spec_empty_can_submit  law spec_empty_can_submit : for defer : Bool { spec_submit_ready ( defer , False { } ) == True { } : Bool }
 # promise spec_empty_can_submit: An empty flight queue can make progress under either submission mode.
+332fc44153e87145  spec_kept_follows_engine  law spec_kept_follows_engine : for drafter_on : Bool { spec_request_runs_drafter ( drafter_on , False { } ) == drafter_on : Bool }
+# promise spec_kept_follows_engine: a request that did not opt out runs the drafter exactly when its engine has one switched on
+# harm spec_kept_follows_engine: the opt-out turns speculation off for every request, or a request runs a drafter the engine does not have
+a8be819f63162ff7  spec_off_admitted_needs_per_request  law spec_off_admitted_needs_per_request : for per_request_ok : Bool { spec_off_admitted ( True { } , per_request_ok , True { } ) == per_request_ok : Bool }
+# promise spec_off_admitted_needs_per_request: an opt-out of speculation on a model with a drafter is admitted only by an engine that can leave the drafter out of that request
+# harm spec_off_admitted_needs_per_request: a request labelled as plain decoding runs speculatively in a batched step that can not leave its drafter out
+09ccae92b6488fe9  spec_off_admitted_when_kept  law spec_off_admitted_when_kept : for drafter_on : Bool for per_request_ok : Bool { spec_off_admitted ( drafter_on , per_request_ok , False { } ) == True { } : Bool }
+# promise spec_off_admitted_when_kept: a request that does not opt out of speculation is never refused by the opt-out rule
+# harm spec_off_admitted_when_kept: ordinary requests are refused with a 400 on an engine that can not leave its drafter out of one request
+a16db5ecbab6aba6  spec_off_admitted_without_drafter  law spec_off_admitted_without_drafter : for per_request_ok : Bool { spec_off_admitted ( False { } , per_request_ok , True { } ) == True { } : Bool }
+# promise spec_off_admitted_without_drafter: an opt-out of speculation on a model without a drafter is never refused (it runs the plain decode anyway)
+# harm spec_off_admitted_without_drafter: a plain-decode request on a model without a drafter is refused with a 400
+fbb7b13a96ec3ff3  spec_off_never_runs_drafter  law spec_off_never_runs_drafter : for drafter_on : Bool { spec_request_runs_drafter ( drafter_on , True { } ) == False { } : Bool }
+# promise spec_off_never_runs_drafter: a request that opted out of speculation never runs the drafter
+# harm spec_off_never_runs_drafter: a request that asked for plain decoding is drafted and verified anyway
 1eaef954bdfba7c2  step_ahead_free_request_runs  law step_ahead_free_request_runs : for enabled : Bool { step_ahead_allowed ( enabled , True { } , False { } ) == enabled : Bool }
 # promise step_ahead_free_request_runs: For a card-fed request without a host turn the switch alone decides.
 15a306b0ba0ea605  step_ahead_hold_single  law step_ahead_hold_single : for + in_flight : Nat for + remaining : Nat for + collected : Nat for + short : Nat for + buffers : Nat { step_ahead_may_launch ( 1n + in_flight , remaining , collected , Nat.add ( collected , 1n + short ) , buffers ) == False { } : Bool }

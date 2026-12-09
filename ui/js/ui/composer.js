@@ -6,6 +6,7 @@ import { Icon } from './icons.js';
 import { Attachment } from './message.js';
 import { readAttachment, textAttachment, VIDEO_TYPES } from '../lib/attachments.js';
 import { methodInfo, greedyOnly, fmtInt } from '../lib/stats.js';
+import { methodPickLabel } from '../lib/methods.js';
 import { userContent } from '../lib/tree.js';
 import { ringLevel, ringFrac, ringLabel, estimateText, estimateImage, estimateVideo } from '../lib/context.js';
 import { estimateAudio, fmtDuration, recordUnavailable, startRecording, recordingToClip, audioMaxS, SILENT_DB } from '../lib/audio.js';
@@ -195,7 +196,7 @@ export function Composer({ settings, defaultMethodName, setSetting, busy, onSend
         ${methods.length > 1 ? html`<label class="select-chip" title="Speculative method (gaudium_method)"><span class="sr">Speculative method</span>
           <select class="method-pick" value=${settings.method} onChange=${(e) => setSetting('method', e.target.value)}>
             <option value="default">${defaultMethodName ? `method: ${methodInfo(defaultMethodName).label} (default)` : 'method: engine default'}</option>
-            ${methods.map((m) => html`<option value=${m}>${methodInfo(m).label}${greedyOnly(m, greedyOnlyList) ? ' · greedy' : ''}</option>`)}
+            ${methods.map((m) => html`<option value=${m}>${methodPickLabel(m)}${greedyOnly(m, greedyOnlyList) ? ' · greedy' : ''}</option>`)}
           </select></label>`
           : methods.length === 1 || defaultMethodName ? html`<span class="badge" title="The only speculative method this model's engine runs">${methodInfo(methods[0] || defaultMethodName).label}</span>` : null}
         ${methodPlan ? html`<span class="greedy-chip" title=${methodPlan.kind === 'greedy'

@@ -1580,7 +1580,8 @@ fn begin_lane(
 
     let use_spec = eng.spec_rt.as_ref().is_some_and(|sr| {
         crate::verified::q4_spec_path(
-            sr.on && !params.non_speculative && crate::circuit_breaker::fast_paths_kept(),
+            crate::verified::spec_request_runs_drafter(sr.on, params.non_speculative)
+                && crate::circuit_breaker::fast_paths_kept(),
             !sampled,
             params.logprobs.is_some(),
             params.force_tokens.is_some(),

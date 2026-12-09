@@ -770,13 +770,14 @@ impl AppState {
         let facts = self.run_facts(idx);
         let desc = self.model_desc_with(idx, &facts);
         let (greedy, sampled, loaded, greedy_only) = readout::method_set(facts.drafter.as_ref());
+        let selectable = readout::selectable_methods(facts.drafter.as_ref(), spec_off_ok(m));
         let startup_str = startup_s
             .filter(|_| facts.from_engine)
             .map(|v| format!(",\"startup_s\":{v:.1}"))
             .unwrap_or_default();
         format!(
             "{{\"model\":{},\"precision\":{},\"n_ctx\":{},\"greedy\":{},\"sampled\":{},\
-             \"methods\":{},\"greedy_only\":[{}],\"speculative\":{},\"build\":{}{startup_str},\
+             \"methods\":{},\"greedy_only\":[{}],\"selectable\":{},\"speculative\":{},\"build\":{}{startup_str},\
              \"model_desc\":{desc}}}",
             jq(&m.id),
             jq(readout::precision_word(&facts)),
@@ -789,6 +790,7 @@ impl AppState {
                 .map(|g| jq(g))
                 .collect::<Vec<_>>()
                 .join(","),
+            jq_list(&selectable),
             facts.drafter.is_some(),
             jq(&format!("gaudium-rust {}", env!("CARGO_PKG_VERSION"))),
         )
@@ -808,10 +810,11 @@ impl AppState {
         let info = self.engine_info_json(res_idx, warmup_s);
         let desc = self.model_desc_with(res_idx, &facts);
         let (greedy, sampled, loaded, greedy_only) = readout::method_set(facts.drafter.as_ref());
+        let selectable = readout::selectable_methods(facts.drafter.as_ref(), spec_off_ok(m));
         format!(
             "{{\"type\":\"hello\",\"backend\":\"engine\",\"model\":{},\"n_ctx\":{},\"vision\":{},\
              \"speculative\":{},\"logprobs\":{},\"precision\":{},\
-             \"methods\":{{\"greedy\":{},\"sampled\":{},\"loaded\":{},\"greedy_only\":[{}]}},\
+             \"methods\":{{\"greedy\":{},\"sampled\":{},\"loaded\":{},\"greedy_only\":[{}],\"selectable\":{}}},\
              \"engine_info\":{info},\"model_desc\":{desc},\
              \"build\":{},\"supports_inject\":false,\"mock_card\":false,\
              \"state\":{},\"ui\":{{\"root\":\"gaudium\",\"gaudium\":\"/\",\"llama\":null}},\
@@ -827,6 +830,7 @@ impl AppState {
             jq(&sampled),
             jq(&loaded),
             greedy_only.iter().map(|g| jq(g)).collect::<Vec<_>>().join(","),
+            jq_list(&selectable),
             jq(&format!("gaudium-rust {}", env!("CARGO_PKG_VERSION"))),
             jq(state_str),
         )
@@ -834,11 +838,12 @@ impl AppState {
 
     fn engine_status_json(&self, include_type: bool) -> String {
         // per-model facts first: `run_facts` takes the slot lock itself
-        let per_model: Vec<(bool, &'static str, String, String)> = (0..self.models.len())
+        let per_model: Vec<(bool, &'static str, String, String, Vec<String>)> = (0..self.models.len())
             .map(|i| {
                 let f = self.run_facts(i);
                 let (g, smp, _, _) = readout::method_set(f.drafter.as_ref());
-                (f.drafter.is_some(), readout::precision_word(&f), g, smp)
+                let sel = readout::selectable_methods(f.drafter.as_ref(), spec_off_ok(&self.models[i]));
+                (f.drafter.is_some(), readout::precision_word(&f), g, smp, sel)
             })
             .collect();
         let s = self.slot.lock().unwrap();
@@ -881,7 +886,7 @@ impl AppState {
             };
             let is_res = s.resident_idx == Some(i) && matches!(s.lifecycle, Lifecycle::Ready(_));
             models_arr.push_str(&format!(
-                "{{\"id\":{},\"state\":{},\"resident\":{},\"running\":{},\"waiting\":{},\"n_ctx\":{},\"vision\":{},\"speculative\":{},\"precision\":{},\"greedy\":{},\"sampled\":{}}}",
+                "{{\"id\":{},\"state\":{},\"resident\":{},\"running\":{},\"waiting\":{},\"n_ctx\":{},\"vision\":{},\"speculative\":{},\"precision\":{},\"greedy\":{},\"sampled\":{},\"selectable\":{}}}",
                 jq(&m.id),
                 jq(mstate),
                 is_res,
@@ -893,6 +898,7 @@ impl AppState {
                 jq(per_model[i].1),
                 jq(&per_model[i].2),
                 jq(&per_model[i].3),
+                jq_list(&per_model[i].4),
             ));
         }
         models_arr.push(']');
@@ -2066,6 +2072,16 @@ fn effort_override(
 /// The `architecture.input_modalities` of a model list entry: text and documents (a PDF's text
 /// layer and text files, read for any model) always, images and videos when the model is served
 /// with its vision tower, audio when it is served with its audio encoder.
+/// Whether model `m`'s engine can run one request without its drafter (`gaudium_method: "0"`).
+fn spec_off_ok(m: &RegisteredModel) -> bool {
+    crate::engine::spec_off_per_request(m.spec.family, m.lanes)
+}
+
+/// A JSON array of strings.
+fn jq_list(items: &[String]) -> String {
+    format!("[{}]", items.iter().map(|s| jq(s)).collect::<Vec<_>>().join(","))
+}
+
 fn input_modalities_json(m: &RegisteredModel) -> String {
     let mut out = String::from("[\"text\",\"file\"");
     if let Some(v) = &m.vision {
@@ -5784,12 +5800,35 @@ fn run_prompt(
     };
 
     // The method this request takes follows from the model's drafter, sampling mode, and
-    // per-slot fallback rules (`ln_slot_uses_spec`): a request may name it (`gaudium_method`)
-    // but can not pick another one.
+    // per-slot fallback rules (`ln_slot_uses_spec_req`): a request may name it (`gaudium_method`)
+    // but can not pick another one, except `0`: no speculation (the plain K=0 decode), on an
+    // engine that can run one request without its drafter (`engine::spec_off_per_request`).
     let run_facts = state.run_facts(idx);
     let drafter = run_facts.drafter.as_ref();
     let (m_greedy, m_sampled, m_loaded, _) = readout::method_set(drafter);
-    let uses_spec = crate::core::lanes::slot_uses_spec(
+    let want_method = val
+        .get("gaudium_method")
+        .and_then(|v| v.as_str())
+        .filter(|w| !w.is_empty() && *w != "default");
+    let spec_off = want_method == Some(readout::METHOD_OFF);
+    if !crate::verified::spec_off_admitted(drafter.is_some(), spec_off_ok(m), spec_off) {
+        refuse(
+            api,
+            stream,
+            begun.as_ref(),
+            400,
+            "invalid_request_error",
+            &format!(
+                "method '0' (no speculation) is not available for model '{}': its engine runs every \
+                 request in its lanes with the drafter (serve it without --parallel to turn the \
+                 drafter off per request)",
+                m.id
+            ),
+        );
+        return;
+    }
+    let uses_spec = crate::core::lanes::slot_uses_spec_req(
+        spec_off,
         drafter.is_some(),
         penalised,
         drafter.is_some_and(|d| d.samples),
@@ -5806,11 +5845,7 @@ fn run_prompt(
     } else {
         m_sampled
     };
-    if let Some(want) = val
-        .get("gaudium_method")
-        .and_then(|v| v.as_str())
-        .filter(|w| !w.is_empty() && *w != "default")
-    {
+    if let Some(want) = want_method {
         if want != method {
             refuse(
                 api,
@@ -5820,8 +5855,9 @@ fn run_prompt(
                 "invalid_request_error",
                 &format!(
                     "method '{want}' is not available for this request: this engine runs {m_loaded} \
-                     ({} requests: {method})",
-                    if is_greedy { "greedy" } else { "sampled" }
+                     ({} requests: {method}; selectable: {})",
+                    if is_greedy { "greedy" } else { "sampled" },
+                    readout::selectable_methods(drafter, spec_off_ok(m)).join(" "),
                 ),
             );
             return;
@@ -6214,6 +6250,8 @@ fn run_prompt(
             .unwrap_or(true),
         penalties,
         grammar,
+        // `gaudium_method: "0"`: the plain K=0 decode, the drafter left out of this request
+        non_speculative: spec_off,
         ..Qwen3GenParams::default()
     };
     // Each generation's own log-probability tap (the engine pushes one entry per token it

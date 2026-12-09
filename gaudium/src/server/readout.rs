@@ -152,6 +152,28 @@ pub(super) fn method_label(drafter: Option<&DrafterFacts>, sampled: bool) -> Str
     }
 }
 
+/// The method id of a request that runs without speculation (the plain `K = 0` decode).
+pub(super) const METHOD_OFF: &str = "0";
+
+/// The method ids a request may name in `gaudium_method`, each one whole (an id may hold commas):
+/// the greedy label, the sampled label when it differs, and [`METHOD_OFF`] when the model has a
+/// drafter that its engine can leave out of one request (`off_ok`:
+/// `engine::spec_off_per_request`). The first is the greedy requests' default.
+pub(super) fn selectable_methods(drafter: Option<&DrafterFacts>, off_ok: bool) -> Vec<String> {
+    let mut out = vec![method_label(drafter, false)];
+    let sampled = method_label(drafter, true);
+    if !out.contains(&sampled) {
+        out.push(sampled);
+    }
+    // listed exactly where the server admits it (verified `spec_off_admitted`)
+    if crate::verified::spec_off_admitted(drafter.is_some(), off_ok, true)
+        && !out.iter().any(|m| m == METHOD_OFF)
+    {
+        out.push(METHOD_OFF.to_string());
+    }
+    out
+}
+
 /// `(greedy, sampled, loaded, greedy_only)` labels of a model's requests.
 pub(super) fn method_set(drafter: Option<&DrafterFacts>) -> (String, String, String, Vec<String>) {
     let g = method_label(drafter, false);
@@ -717,6 +739,26 @@ mod tests {
             )
         );
         assert_eq!(method_set(None).2, "0");
+    }
+
+    #[test]
+    fn selectable_methods_add_off_for_a_drafter_the_engine_can_leave_out() {
+        let ids = |d: Option<&DrafterFacts>, ok: bool| selectable_methods(d, ok);
+        // DSpine samples too: one method, and off beside it
+        assert_eq!(ids(Some(&dspine(&[15, 7])), true), ["ds-ap", "0"]);
+        // an engine that can not leave the drafter out of one request (Gemma 4 in lanes)
+        assert_eq!(ids(Some(&dspine(&[15, 7])), false), ["ds-ap"]);
+        // a greedy-only drafter: its sampled label is already `0`, listed once
+        let mut mtp = dspine(&[4]);
+        mtp.kind = "mtp".into();
+        mtp.samples = false;
+        assert_eq!(ids(Some(&mtp), true), ["4", "0"]);
+        // an id with commas stays whole
+        let mut other = dspine(&[1, 3, 7]);
+        other.kind = "dflash2+mtpgate".into();
+        assert_eq!(ids(Some(&other), true), ["dflash2+mtpgate:1,3,7", "0"]);
+        // no drafter: only the plain decode
+        assert_eq!(ids(None, true), ["0"]);
     }
 
     #[test]
