@@ -981,13 +981,20 @@ Generate options:
                         block, pass --draft-k 7 for all of them). A GGUF model reads
                         it from a drafter GGUF beside the model file or in a dspark/
                         directory there (BF16 before Q8_0 when several match).
-                        Chain modes are token-identical to K=0 (sampled: same seed)
+                        Chain modes are token-identical to K=0 (sampled: same seed).
+                        layerskip: training-free layer-skip self-drafting (Qwen3 /
+                        Qwen3.5 / Qwen3.8 dense and MoE; zero extra weight HBM)
+  --layer-skip <sched>  Active-layer schedule for --spec layerskip (default: MoE
+                        keep=0.40,first=2,last=2,nomlp; deep dense >=48L
+                        keep=0.62,first=4,last=4; dense <48L keep=0.67,first=4,last=4;
+                        also supports stride=<n>, fullattn, nomlp, noattn,
+                        layers=<list>, or attn=<list>;mlp=<list>)
   --draft-model <dir>   Drafter checkpoint directory (with --spec dspine / dflash2;
                         assistant: default <model_dir>-assistant); dflash2 also takes
                         the drafter's GGUF file (architecture dflash, any type)
   --draft-k <N[,N..]>   Drafts verified per launch, 1..31 (default: 15; dflash2: 1..7,
                         default 7, on a Qwen4-MoE model 1,3,7; mtp: at most 15,
-                        default 4; assistant: default 4);
+                        default 4; assistant: default 4; layerskip: 2 on MoE, 1 dense);
                         several values let the engine pick a width per step from
                         acceptance (mtp: every step then drafts the widest listed block;
                         --parallel lanes: each lane at the narrowest or the widest

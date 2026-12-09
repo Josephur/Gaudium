@@ -1010,13 +1010,20 @@ fn print_usage() {
          \x20                       block, pass --draft-k 7 for all of them). A GGUF model reads\n\
          \x20                       it from a drafter GGUF beside the model file or in a dspark/\n\
          \x20                       directory there (BF16 before Q8_0 when several match).\n\
-         \x20                       Chain modes are token-identical to K=0 (sampled: same seed)\n\
+         \x20                       Chain modes are token-identical to K=0 (sampled: same seed).\n\
+         \x20                       layerskip: training-free layer-skip self-drafting (Qwen3 /\n\
+         \x20                       Qwen3.5 / Qwen3.8 dense and MoE; zero extra weight HBM)\n\
+         \x20 --layer-skip <sched>  Active-layer schedule for --spec layerskip (default: MoE\n\
+         \x20                       keep=0.40,first=2,last=2,nomlp; deep dense >=48L\n\
+         \x20                       keep=0.62,first=4,last=4; dense <48L keep=0.67,first=4,last=4;\n\
+         \x20                       also supports stride=<n>, fullattn, nomlp, noattn,\n\
+         \x20                       layers=<list>, or attn=<list>;mlp=<list>)\n\
          \x20 --draft-model <dir>   Drafter checkpoint directory (with --spec dspine / dflash2;\n\
          \x20                       assistant: default <model_dir>-assistant); dflash2 also takes\n\
          \x20                       the drafter's GGUF file (architecture dflash, any type)\n\
          \x20 --draft-k <N[,N..]>   Drafts verified per launch, 1..31 (default: 15; dflash2: 1..7,\n\
          \x20                       default 7, on a Qwen4-MoE model 1,3,7; mtp: at most 15,\n\
-         \x20                       default 4; assistant: default 4);\n\
+         \x20                       default 4; assistant: default 4; layerskip: 2 on MoE, 1 dense);\n\
          \x20                       several values let the engine pick a width per step from\n\
          \x20                       acceptance (mtp: every step then drafts the widest listed block;\n\
          \x20                       --parallel lanes: each lane at the narrowest or the widest\n\
@@ -1669,6 +1676,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let mut draft_gate_fresh: Option<bool> = None;
     let mut draft_lookup_check = false;
     let mut width_sweep = false;
+    let mut layer_skip_sched: Option<String> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -1828,6 +1836,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
                 );
             }
             "--spec" => spec_method = Some(next_val(&mut i, "--spec")?),
+            "--layer-skip" => layer_skip_sched = Some(next_val(&mut i, "--layer-skip")?),
             "--k0-first" => compare_k0 = true,
             "--tree" => tree_spec = Some(next_val(&mut i, "--tree")?),
             "--draft-fp8" => {
@@ -2447,6 +2456,14 @@ fn run_generate(args: &[String]) -> Result<(), String> {
             draft_k.push(match method.as_str() {
                 "dflash2" => 7,
                 "mtp" | "assistant" => 4,
+                "layerskip" => {
+                    let is_moe = gaudium::model_spec::ModelSpec::from_config_file(
+                        cfg.model_dir.join("config.json"),
+                    )
+                    .ok()
+                    .is_some_and(|s| s.is_moe());
+                    if is_moe { 2 } else { 1 }
+                }
                 _ => 15,
             });
         }
@@ -2508,6 +2525,9 @@ fn run_generate(args: &[String]) -> Result<(), String> {
                     PathBuf::from(name)
                 }),
             },
+            "layerskip" => SpecMethod::LayerSkip {
+                schedule: layer_skip_sched.clone().unwrap_or_default(),
+            },
             "oracle" => {
                 let mut requests = Vec::new();
                 for (csv, corrupt) in &oracle_streams {
@@ -2520,19 +2540,23 @@ fn run_generate(args: &[String]) -> Result<(), String> {
             }
             other => {
                 return Err(format!(
-                    "unknown --spec method '{other}' (dspine, dflash2, mtp, assistant, oracle)"
+                    "unknown --spec method '{other}' (dspine, dflash2, mtp, assistant, layerskip, oracle)"
                 ))
             }
         };
+        if layer_skip_sched.is_some() && !matches!(method, SpecMethod::LayerSkip { .. }) {
+            return Err("--layer-skip needs --spec layerskip".into());
+        }
         cfg.spec = Some(SpecConfig { method, draft_k });
     } else if draft_model.is_some()
         || !draft_k.is_empty()
         || !oracle_streams.is_empty()
         || tree_spec.is_some()
         || draft_vocab > 0
+        || layer_skip_sched.is_some()
     {
         return Err(
-            "--draft-model / --draft-k / --oracle-file / --tree / --draft-vocab need --spec <method>"
+            "--draft-model / --draft-k / --oracle-file / --tree / --draft-vocab / --layer-skip need --spec <method>"
                 .into(),
         );
     }

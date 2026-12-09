@@ -871,7 +871,6 @@ pub(crate) fn append_post_and_mlp(
     wnext_norm: Option<(&str, &str)>,
 ) -> (TensorId, Option<TensorId>) {
     let hid = spec.hidden;
-    let inter = spec.intermediate;
     let keep_moe = spec.is_moe();
     let keep_cal = !gb.fp8_weights();
     let h2_consumer_fp8 = super::fp8_graph::is_fp8_matrix(&format!("{lpfx}W_gate"))
@@ -922,6 +921,92 @@ pub(crate) fn append_post_and_mlp(
         (x2, h2)
     };
 
+    append_mlp_body(gb, spec, x2, h2, lpfx, t, fused_anorm, wnext_norm)
+}
+
+/// Residual add `x + delta` fused with the next layer's (or final) RMSNorm, skipping the MLP/MoE
+/// sub-block (used by `LayerSkipMode::LsAttnOnly` in layer-skip self-drafting).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn append_residual_next_norm(
+    gb: &mut GraphBuilder,
+    spec: &ModelSpec,
+    x: TensorId,
+    delta: TensorId,
+    lpfx: &str,
+    t: u64,
+    wnext_norm: Option<(&str, &str)>,
+) -> (TensorId, Option<TensorId>) {
+    let keep_cal = !gb.fp8_weights();
+    if let Some((next_w, next_h)) = wnext_norm {
+        let (next_consumer_fp8, next_needs_bf16_y) =
+            match super::fp8_graph::split_layer_name(next_h) {
+                Some((Some(l), "h")) => {
+                    if spec.is_full_attention_layer(l) {
+                        (
+                            super::fp8_graph::is_fp8_matrix(&format!("L{l}_W_qg"))
+                                && super::fp8_graph::is_fp8_matrix(&format!("L{l}_W_k"))
+                                && super::fp8_graph::is_fp8_matrix(&format!("L{l}_W_v")),
+                            false,
+                        )
+                    } else {
+                        (
+                            super::fp8_graph::is_fp8_matrix(&format!("L{l}_W_qkvz")),
+                            true,
+                        )
+                    }
+                }
+                _ => (false, true),
+            };
+        let next_plan = plan_fp8_add_norm(gb, spec, true, next_consumer_fp8, next_needs_bf16_y);
+        if crate::verified::fp8_anorm_is_fused(next_plan) {
+            let (out, h_next) = add_fused_add_norm_fp8(
+                gb,
+                spec,
+                x,
+                delta,
+                next_w,
+                &format!("{lpfx}out"),
+                next_h,
+                t,
+                true,
+                crate::verified::fp8_anorm_writes_y(next_plan),
+            );
+            return (out, Some(h_next));
+        }
+        let (out, h_next) = add_fused_add_norm_as(
+            gb,
+            spec,
+            x,
+            delta,
+            next_w,
+            &format!("{lpfx}out"),
+            next_h,
+            t,
+            true,
+            keep_cal || next_h == "h_final",
+        );
+        return (out, Some(h_next));
+    }
+    let out = gb.add_persistent_tensor(format!("{lpfx}out"), SynDataType::Bf16, &[spec.hidden, t]);
+    gb.op_add_bf16(format!("{lpfx}out_add"), x, delta, out);
+    (out, None)
+}
+
+/// SwiGLU MLP (dense or MoE) + tail residual (+ optional fused next norm), starting from `(x2, h2)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn append_mlp_body(
+    gb: &mut GraphBuilder,
+    spec: &ModelSpec,
+    x2: TensorId,
+    h2: TensorId,
+    lpfx: &str,
+    t: u64,
+    fused_anorm: bool,
+    wnext_norm: Option<(&str, &str)>,
+) -> (TensorId, Option<TensorId>) {
+    let hid = spec.hidden;
+    let inter = spec.intermediate;
+    let keep_cal = !gb.fp8_weights();
     // [moe hook] router + dense-masked wide MLP + layer tail replace the dense SwiGLU MLP
     if spec.is_moe() {
         return crate::engine::moe::append_moe_mlp(
