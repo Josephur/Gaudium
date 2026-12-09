@@ -13,7 +13,7 @@ export function familyName(fam) { return fam === 'df' ? DF_NAME : fam === 'ds' ?
 // "ds0p") is plain decoding, whatever drafter its process holds.
 // maxTok: the most tokens one step of that method can commit (its widest verify chain + the bonus token); the step chart's scale.
 // DSpine drafts a block of 15 (16 per step), DFlash/DFlash2 7 (8), the MTP adaptive set tops out at K = 8 (9); null = not known from the label.
-export const PLAIN_DECODE = 'plain decode (no drafter)';
+export const PLAIN_DECODE = 'plain decode (no speculation)';
 export function methodInfo(label) {
   const m = String(label || '').replace(/\s*\(mock.*\)$/, '');
   const base = m.split('@')[0];

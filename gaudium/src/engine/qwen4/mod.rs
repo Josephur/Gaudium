@@ -4703,9 +4703,10 @@ impl Qwen4Engine {
         lanes::activate(self, 0);
         // the speculative step for this request (`verified::q4_spec_path`)
         let use_spec = crate::verified::q4_spec_path(
-            self.spec_rt.as_ref().is_some_and(|s| s.on)
-                && !params.non_speculative
-                && crate::circuit_breaker::fast_paths_kept(),
+            crate::verified::spec_request_runs_drafter(
+                self.spec_rt.as_ref().is_some_and(|s| s.on),
+                params.non_speculative,
+            ) && crate::circuit_breaker::fast_paths_kept(),
             params.temperature <= 0.0,
             params.logprobs.is_some(),
             params.force_tokens.is_some(),

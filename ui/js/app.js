@@ -173,7 +173,7 @@ function predictedGreedy(snap) {
 // the engine's methods and precision: from its live state (they exist once it has started), else from the hello
 function engineInfo() {
   const s = S(); const i = (s.engine && s.engine.info) || {}; const h = s.hello || {}; const hm = h.methods || {};
-  return { greedy: i.greedy || hm.greedy || '', sampled: i.sampled || hm.sampled || '', greedyOnly: i.greedy_only ?? hm.greedy_only, precision: i.precision || h.precision || '' };
+  return { greedy: i.greedy || hm.greedy || '', sampled: i.sampled || hm.sampled || '', selectable: i.selectable ?? hm.selectable, greedyOnly: i.greedy_only ?? hm.greedy_only, precision: i.precision || h.precision || '' };
 }
 // The methods the loaded engine runs, or null while it has not said. A saved method the engine does not run (picked on
 // another model: DSpine on the 27B, then Flash-Next loaded) is treated as unset, so it is never listed or sent; the saved

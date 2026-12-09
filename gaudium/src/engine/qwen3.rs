@@ -4671,7 +4671,10 @@ impl Qwen3Engine {
         let wprec = if self.spec.fp8_weights { "FP8" } else { "BF16" }; // [fp8 hook]
         let method_label = if penalised {
             k0_method_label(wprec, params)
-        } else if let Some(sd) = &self.specdec {
+        } else if let Some(sd) = self.specdec.as_ref().filter(|_| {
+            // a request that opted out of speculation (`gaudium_method: "0"`) runs K=0
+            crate::verified::spec_request_runs_drafter(true, params.non_speculative)
+        }) {
             sd.method_label(params.temperature).replace(
                 " BF16 ",
                 if self.spec.fp8_weights {
@@ -5445,11 +5448,12 @@ impl Qwen3Engine {
         }
 
         // ---- SPECULATIVE DECODE PHASE (requests of an engine loaded with `--spec`) ----
-        if self
-            .specdec
-            .as_ref()
-            .is_some_and(|sd| params.temperature <= 0.0 || sd.handles_sampled())
-            && !params.non_speculative
+        if crate::verified::spec_request_runs_drafter(
+            self.specdec
+                .as_ref()
+                .is_some_and(|sd| params.temperature <= 0.0 || sd.handles_sampled()),
+            params.non_speculative,
+        )
             // a circuit breaker with nudges keeps its requests in the plain loop
             && crate::circuit_breaker::fast_paths_kept()
             // the verify picks its tokens on the card, without the penalties

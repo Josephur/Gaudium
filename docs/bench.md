@@ -57,13 +57,15 @@ another host (a local server addressed as `localhost`). Untimed warm-up requests
 per method and prompt, at most 16 tokens) run first, so no timed prefill loads or compiles a
 recipe.
 
-A server runs one method per model and sampling kind, and a model loaded with a drafter runs
-only its drafter's method: it refuses `gaudium_method: "0"`. Before the first request the
+A server runs one method per model and sampling kind, plus `gaudium_method: "0"` (no
+speculation) for a model whose drafter its engine can leave out of a request: the model's
+`selectable` list in `/gaudium/engine` names `0` then (`server.md` 7.4), and `--methods 0,<served>`
+measures the K=0 reference and the drafter in one server. Before the first request the
 harness reads the methods the server runs (`/gaudium/engine`) and stops when a method it was
-given is not among them. Against such a server the K=0 reference comes from `generate` mode
-with `--compare-k0` (below), or from a server whose model has no drafter;
-`--ref-method <the served method>` compares every repeat with the first one, which shows
-that the server repeats itself, not that it is exact.
+given is not among them. Against a server that does not list `0` (an older one, or Gemma 4 in
+lanes) the K=0 reference comes from `generate` mode with `--compare-k0` (below), or from a
+server whose model has no drafter; `--ref-method <the served method>` compares every repeat with
+the first one, which shows that the server repeats itself, not that it is exact.
 
 ## Driving the engine without a server
 

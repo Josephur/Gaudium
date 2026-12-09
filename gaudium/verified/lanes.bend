@@ -4156,6 +4156,92 @@ law ln_eligible_greedy_slot_uses_spec:
 def ln_eligible_greedy_slot_uses_spec(spec_sampled_ok, spec_logprobs_ok):
   {==}
 
+# Whether a request runs its engine's drafter: the engine has one loaded and switched on
+# (`drafter_on`), and the request did not ask to run without speculation (`spec_off`, the
+# `gaudium_method: "0"` opt-out). An opted-out request decodes on the plain `K = 0` path, the
+# exactness reference of every speculative one.
+def spec_request_runs_drafter(drafter_on: Bool, spec_off: Bool) -> Bool:
+  Bool.and(drafter_on, Bool.not(spec_off))
+
+# promise: a request that opted out of speculation never runs the drafter
+# harm: a request that asked for plain decoding is drafted and verified anyway
+# catches: Bool.not(spec_off) dropped in spec_request_runs_drafter (the opt-out ignored)
+law spec_off_never_runs_drafter:
+  for drafter_on: Bool
+  {spec_request_runs_drafter(drafter_on, True{}) == False{} : Bool}
+
+def spec_off_never_runs_drafter(drafter_on):
+  match drafter_on:
+    case True{}: {==}
+    case False{}: {==}
+
+# promise: a request that did not opt out runs the drafter exactly when its engine has one switched on
+# harm: the opt-out turns speculation off for every request, or a request runs a drafter the engine does not have
+# catches: spec_request_runs_drafter returns Bool.not(spec_off) without drafter_on
+law spec_kept_follows_engine:
+  for drafter_on: Bool
+  {spec_request_runs_drafter(drafter_on, False{}) == drafter_on : Bool}
+
+def spec_kept_follows_engine(drafter_on):
+  match drafter_on:
+    case True{}: {==}
+    case False{}: {==}
+
+# Whether a lane slot runs a speculative verify step, for a request that may have opted out of
+# speculation (`spec_off`): `ln_slot_uses_spec` with the drafter counted only when the request
+# runs it (`spec_request_runs_drafter`).
+def ln_slot_uses_spec_req(
+  spec_off: Bool,
+  drafter_loaded: Bool,
+  host_picked: Bool,
+  spec_sampled_ok: Bool,
+  sampled: Bool,
+  want_logprobs: Bool,
+  spec_logprobs_ok: Bool
+) -> Bool:
+  ln_slot_uses_spec(
+    spec_request_runs_drafter(drafter_loaded, spec_off),
+    host_picked,
+    spec_sampled_ok,
+    sampled,
+    want_logprobs,
+    spec_logprobs_ok
+  )
+
+# promise: a lane slot whose request opted out of speculation never enters a speculative verify step
+# harm: a request that asked for plain decoding is batched into speculative verify steps
+# catches: ln_slot_uses_spec_req passes drafter_loaded to ln_slot_uses_spec without the request's opt-out
+law ln_spec_off_slot_never_spec:
+  for drafter_loaded: Bool
+  for host_picked: Bool
+  for spec_sampled_ok: Bool
+  for sampled: Bool
+  for want_logprobs: Bool
+  for spec_logprobs_ok: Bool
+  {ln_slot_uses_spec_req(True{}, drafter_loaded, host_picked, spec_sampled_ok, sampled, want_logprobs, spec_logprobs_ok) == False{} : Bool}
+
+def ln_spec_off_slot_never_spec(drafter_loaded, host_picked, spec_sampled_ok, sampled, want_logprobs, spec_logprobs_ok):
+  match drafter_loaded:
+    case True{}: {==}
+    case False{}: {==}
+
+# promise: a lane slot whose request did not opt out takes exactly the per-slot rule ln_slot_uses_spec, with every exclusion that rule seals
+# harm: the opt-out disables speculation for every request, or bypasses the host-pick, sampling or logprob exclusions
+# catches: ln_slot_uses_spec_req passes spec_request_runs_drafter(drafter_loaded, Bool.not(spec_off)) (the opt-out inverted)
+law ln_spec_kept_slot_follows_rule:
+  for drafter_loaded: Bool
+  for host_picked: Bool
+  for spec_sampled_ok: Bool
+  for sampled: Bool
+  for want_logprobs: Bool
+  for spec_logprobs_ok: Bool
+  {ln_slot_uses_spec_req(False{}, drafter_loaded, host_picked, spec_sampled_ok, sampled, want_logprobs, spec_logprobs_ok) == ln_slot_uses_spec(drafter_loaded, host_picked, spec_sampled_ok, sampled, want_logprobs, spec_logprobs_ok) : Bool}
+
+def ln_spec_kept_slot_follows_rule(drafter_loaded, host_picked, spec_sampled_ok, sampled, want_logprobs, spec_logprobs_ok):
+  match drafter_loaded:
+    case True{}: {==}
+    case False{}: {==}
+
 # Shared activation buffer or workspace size covering two competing buffer or recipe sizes.
 def ln_shared_buf_bytes(+a: Nat, +b: Nat) -> Nat:
   Nat.max(a, b)

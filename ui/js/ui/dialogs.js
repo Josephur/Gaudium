@@ -3,6 +3,7 @@ import { html, cx } from './h.js';
 import { useState, useEffect, useRef } from 'preact/hooks';
 import { Icon } from './icons.js';
 import { methodInfo, greedyOnly, fmtInt, fmt1, fmtGBs } from '../lib/stats.js';
+import { methodPickLabel } from '../lib/methods.js';
 import { placementOf, drafterNames } from '../lib/model.js';
 import { WaterfallPanel } from './readout.js';
 import { uid } from '../lib/tree.js';
@@ -84,8 +85,8 @@ export function SettingsDialog({ settings, vision = true, video = false, set, on
         ${num('seed', 'Seed', 'Empty = a new random seed per message. The same seed gives the same reply, with or without speculation.', '1')}
         ${num('max_tokens', 'Max tokens', 'Empty = until the context is full.', '1')}
       </div>
-      <${Field} id="s-method" label="Speculative method" help="Which of the engine's loaded runs serves the request (gaudium_method). The default picks the greedy or the sampled default. Greedy-only runs (external drafters, trees, auto) run greedy (temperature 0) when picked, shown by a “greedy” chip next to the method.">
-        ${methods.length > 1 ? html`<select id="s-method" value=${s.method} onChange=${(e) => set('method', e.target.value)}><option value="default">engine default</option>${methods.map((m) => html`<option value=${m}>${methodInfo(m).label} (${m})${greedyOnly(m, greedyOnlyList) ? ' · greedy only' : ''}</option>`)}</select>` : html`<div class="notice">This model's engine runs one method: ${methodInfo(methods[0] || greedyMethod || sampledMethod || '').label}.</div>`}</${Field}>` : null}
+      <${Field} id="s-method" label="Speculative method" help="Which of the engine's loaded runs serves the request (gaudium_method). The default picks the greedy or the sampled default. Off runs the request without speculation (plain decoding, the reference every speculative run is exact to). Greedy-only runs (external drafters, trees, auto) run greedy (temperature 0) when picked, shown by a “greedy” chip next to the method.">
+        ${methods.length > 1 ? html`<select id="s-method" value=${s.method} onChange=${(e) => set('method', e.target.value)}><option value="default">engine default</option>${methods.map((m) => html`<option value=${m}>${methodPickLabel(m)} (${m})${greedyOnly(m, greedyOnlyList) ? ' · greedy only' : ''}</option>`)}</select>` : html`<div class="notice">This model's engine runs one method: ${methodInfo(methods[0] || greedyMethod || sampledMethod || '').label}.</div>`}</${Field}>` : null}
     ${tab === 'reasoning' ? html`
       <div class="field"><span class="lbl">Thinking</span><${Seg} label="Thinking" value=${s.thinking} onChange=${(v) => set('thinking', v)} options=${[['on', 'On'], ['off', 'Off']]} /><div class="help">Off renders the template with enable_thinking: false.</div></div>
       ${efforts.length ? html`<div class="field"><span class="lbl">Effort</span><${Seg} label="Effort" value=${s.effort} onChange=${(v) => set('effort', v)} options=${[['default', 'Default'], ...efforts.map((l) => [l, l[0].toUpperCase() + l.slice(1)])]} /></div>` : null}

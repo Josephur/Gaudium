@@ -209,7 +209,8 @@ impl GenEngine for ScriptedEngine {
         // (a reply may show the seed and the presence penalty its generation ran with)
         let reply = reply
             .replace("{seed}", &params.seed.to_string())
-            .replace("{presence}", &params.penalties.presence.to_string());
+            .replace("{presence}", &params.penalties.presence.to_string())
+            .replace("{plain}", &params.non_speculative.to_string());
         let ids = self.tok.encode(&reply, true);
         let common = prompt_ids
             .iter()
@@ -2617,6 +2618,41 @@ fn chat_image_reaches_the_engine_with_its_pad_run() {
     let (status, _) = h.chat("");
     assert_eq!(status, 200);
     assert!(h.images.lock().unwrap().last().unwrap().is_empty());
+}
+
+/// `gaudium_method: "0"` runs a request of a model with a drafter without speculation: the server
+/// lists it among the selectable methods, accepts it, and hands the engine the opt-out; a method
+/// the engine does not run is still refused.
+#[test]
+fn method_off_runs_a_request_without_its_drafter() {
+    let h = model_harness_with("tags", chat::TEST_TEMPLATE, None, None, |c| {
+        let mut o = ModelRunOptions::default();
+        o.draft_model = Some(PathBuf::from("/models/Target-DSpine-b16"));
+        c.per_model = vec![("tags".into(), o)];
+    });
+    let hello = json::parse_json(&h.state.hello_json()).unwrap();
+    let greedy = s(&hello, &["methods", "greedy"]).to_string();
+    assert_ne!(greedy, "0", "a drafter is planned: {}", hello.dump());
+    let list = |v: &JsonValue| -> Vec<String> {
+        v.as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect()
+    };
+    let sel = list(at(&hello, &["methods", "selectable"]));
+    assert_eq!(sel.first(), Some(&greedy));
+    assert_eq!(sel.last().map(String::as_str), Some("0"));
+    assert_eq!(list(at(&hello, &["engine_info", "selectable"])), sel);
+    let eng = json::parse_json(&h.state.engine_status_json(false)).unwrap();
+    assert_eq!(list(at(&eng, &["models", "0", "selectable"])), sel);
+
+    h.script("t\n</think>\n\nplain={plain}");
+    let (status, v) = h.chat(r#","temperature":0,"gaudium_method":"0""#);
+    assert_eq!(status, 200, "{}", v.dump());
+    assert_eq!(s(&v, &["choices", "0", "message", "content"]), "plain=true");
+    h.script("t\n</think>\n\nplain={plain}");
+    let (status, v) = h.chat(&format!(r#","temperature":0,"gaudium_method":"{greedy}""#));
+    assert_eq!(status, 200, "{}", v.dump());
+    assert_eq!(s(&v, &["choices", "0", "message", "content"]), "plain=false");
+    let (status, v) = h.chat(r#","temperature":0,"gaudium_method":"df7p""#);
+    assert_eq!(status, 400, "{}", v.dump());
 }
 
 /// Every generation of an image request with `n` choices runs with the request's tower inputs.

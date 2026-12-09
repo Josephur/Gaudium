@@ -899,6 +899,18 @@ pub fn has_logprob_readout(family: ModelFamily, lanes: usize) -> bool {
     }
 }
 
+/// Engines that can run one request without their drafter (`GenParams::non_speculative`, a
+/// request's `gaudium_method: "0"`) while the requests beside it keep speculating: every engine
+/// served one request at a time, and the lanes of the Qwen3 / Qwen3.5 / Qwen3.8, Qwen4-MoE and
+/// Inkling 2 engines (a per-slot choice). Gemma 4 in lanes runs every slot of a batched step with
+/// the drafter or none, so it has no such request.
+pub fn spec_off_per_request(family: ModelFamily, lanes: usize) -> bool {
+    match family {
+        ModelFamily::Gemma4 | ModelFamily::Gemma4Assistant => lanes <= 1,
+        _ => true,
+    }
+}
+
 /// Whether `family` has an off-card build (`build_cache`).
 pub fn has_offcard_build(family: ModelFamily) -> bool {
     matches!(
@@ -992,6 +1004,24 @@ pub fn clamp_ctx_to_model(requested: u64, model_dir: &std::path::Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spec_off_per_request_is_refused_only_by_gemma4_lanes() {
+        for fam in [
+            ModelFamily::Qwen3,
+            ModelFamily::Qwen3Moe,
+            ModelFamily::Qwen35Dense,
+            ModelFamily::Qwen35Moe,
+            ModelFamily::Qwen4Moe,
+            ModelFamily::Inkling2,
+        ] {
+            for lanes in [1, 2, 4] {
+                assert!(spec_off_per_request(fam, lanes), "{fam:?} lanes={lanes}");
+            }
+        }
+        assert!(spec_off_per_request(ModelFamily::Gemma4, 1));
+        assert!(!spec_off_per_request(ModelFamily::Gemma4, 2));
+    }
 
     #[test]
     fn clamp_ctx_respects_model_limit_in_whole_chunks() {

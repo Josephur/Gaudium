@@ -198,6 +198,15 @@ class ServerMode(unittest.TestCase):
         self.assertTrue(recs[0]["agreement"]["is_reference"])
         self.assertEqual(recs[1]["agreement"]["identical"], True)
 
+    def test_a_server_that_lists_off_gives_the_k0_reference(self):
+        # `0` among the selectable methods: the drafter can be left out of a request
+        Handler.engine = {"models": [{"id": "m27", "greedy": "ds-ap", "sampled": "ds-ap", "selectable": ["ds-ap", "0"]}]}
+        with FakeServer() as base:
+            rc, _, err = run(["server", "--base", base, "--methods", "0,ds-ap", "--only", "code", "--repeats", "1",
+                              "--warmup", "0", "--out", self.out])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual([b.get("gaudium_method") for b in Handler.seen], ["0", "ds-ap"])
+
     def test_think_off_and_sampling_parsing(self):
         self.assertEqual(bench.parse_sampling("greedy"), "greedy")
         self.assertEqual(bench.parse_sampling("0"), "greedy")

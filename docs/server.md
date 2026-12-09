@@ -98,7 +98,7 @@ Extensions:
 | `cache_prompt` | `false`: do not reuse the previous request's prompt rows (prefix reuse is on by default) |
 | `timings_per_token` | streamed chunks carry `timings` (default: on when streaming) |
 | `return_progress` | a streamed request gets `prompt_progress` chunks during a long prefill |
-| `gaudium_method` | the speculative method label the request expects (section 7.4); a 400 when the loaded engine runs another one for this request. `"default"` or empty: whatever it runs |
+| `gaudium_method` | the speculative method label the request expects (section 7.4); a 400 when the loaded engine runs another one for this request. `"0"` runs the request without speculation (the plain K = 0 decode) on a model with a drafter, where `selectable` lists it. `"default"` or empty: whatever it runs |
 | `coupled`, `draft_trunc` | sampled speculative decoding: drafts follow the verify's noise (default `true`); drafts truncated to the sampler's support (default `true`) |
 | `gaudium_return_tokens` | the reply's `gaudium.tokens` lists the generated token ids (exactness checks between runs) |
 | `gaudium_ghost` | streamed chunks carry the drafts of each speculative step (`ghost-drafts.md`) |
@@ -197,7 +197,7 @@ whether the request samples:
 
 | Label | Method |
 |---|---|
-| `0` | no drafter (K = 0), or a greedy-only drafter on a sampled request |
+| `0` | no drafter (K = 0), a greedy-only drafter on a sampled request, or a request that asked for no speculation |
 | `ds<K>p`, `ds-ap` | DSpine block drafts of width K, or adaptive widths |
 | `df<K>p`, `df-ap` | DFlash2 block drafts |
 | `<K>`, `adaptive` | the model's own MTP head, chain of K drafts or adaptive K |
@@ -208,6 +208,16 @@ The `hello` event names the labels the resident model runs (`methods.greedy`, `m
 `methods.loaded`) and those that only run greedy (`methods.greedy_only`); each model entry's `meta`
 names its greedy and sampled labels. A request may ask for one with
 `gaudium_method`; the Web UI's method picker uses this (`ui.md` 3.1).
+
+`methods.selectable` (in the `hello` event; `selectable` in `engine_info` and in each model of
+`/gaudium/engine`) is a JSON array of every method id a request may name, each id whole (an id
+may hold commas): the greedy label first, the sampled label when it differs, and `0` when the
+model has a drafter that its engine can leave out of one request. A request with
+`gaudium_method: "0"` then decodes without speculation, the K = 0 stream every speculative run
+is exact to, and its readout and stats report the method `0`. Every engine can do this when it
+serves one request at a time, and in lanes the Qwen3 / Qwen3.5 / Qwen3.8, Qwen4-MoE and Inkling 2
+engines can (each lane chooses for itself). Gemma 4 in lanes runs every lane of a step with its
+drafter or none: it does not list `0` and refuses it with a 400.
 
 ### 7.5 `spec`, `thinking`, `prefix`
 

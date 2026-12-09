@@ -39,9 +39,15 @@ Enter sends, Shift+Enter starts a new line, Esc stops a streaming reply, Ctrl+/ 
 
 ### 3.1 The speculative method
 
-The method picker uses the greedy and sampled method IDs from `hello.methods` (see `server.md` 7.4).
+The method picker lists the method IDs the server says a request may name (`hello.methods.selectable`,
+see `server.md` 7.4): the engine's default, its other method if it has one, and **Off (no speculation)**
+whenever the model has a drafter its engine can leave out of a request (every engine served one request
+at a time; in lanes, all but Gemma 4). Off sends `gaudium_method: "0"`: the request decodes without the
+drafter, at its own temperature, and its readout shows plain decoding. A model without a drafter, or with
+one method and no Off, shows its method as a badge instead of a picker. An older server without the list
+offers the greedy and sampled IDs from `hello.methods`.
 Each ID is sent intact as `gaudium_method`, including any commas in its draft-width list.
-At temperature 0 only the greedy method is available. Picking a greedy-only method while the request would sample:
+At temperature 0 the sampled-only method is not offered. Picking a greedy-only method while the request would sample:
 
 - with the temperature left empty (the server's default is to sample): the request is sent at
   temperature 0 and a `greedy` chip says so;
@@ -154,7 +160,7 @@ ring's panel. A reply that failed because the conversation no longer fits offers
 | `thinking`, `effort` | `on`, `default` | reasoning, and its effort level (3.2) |
 | `showReasoning` | `stream` | open while it streams then fold, `always` or `never` |
 | `temperature`, `top_k`, `top_p`, `min_p`, `seed`, `max_tokens` | empty | sampling; empty = the model's defaults |
-| `method` | `default` | `gaudium_method` (3.1) |
+| `method` | `default` | `gaudium_method` (3.1); `0` = Off (no speculation) |
 | `sendReasoning` | on | send earlier turns' reasoning back |
 | `pdfMode` | `text` | PDFs as text or page images (3.3) |
 | `videoFps`, `videoMaxFrames`, `videoMaxSide` | 2, 64, 768 | how video files are drawn into frames |

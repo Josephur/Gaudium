@@ -337,32 +337,36 @@ def response_problem(resp):
 
 
 def served_methods(srv, model):
-    """{"greedy": method, "sampled": method} the server runs for `model` (from /gaudium/engine), or None if it does not say."""
+    """{"greedy": method, "sampled": method, "selectable": [method, ...]} the server runs for `model` (from
+    /gaudium/engine), or None if it does not say. `selectable` lists every method a request may name, `0` (no
+    speculation) among them when the model's drafter can be left out of a request; an older server does not say."""
     try:
         eng = srv.get("/gaudium/engine")
     except REQUEST_ERRORS:
         return None
     for m in eng.get("models") or []:
         if str(m.get("id", "")).lower() == str(model or "").lower() and m.get("greedy") and m.get("sampled"):
-            return {"greedy": m["greedy"], "sampled": m["sampled"]}
+            return {"greedy": m["greedy"], "sampled": m["sampled"], "selectable": list(m.get("selectable") or [])}
     return None
 
 
 def check_methods(served, methods, samplings, ref_method):
-    """A server runs one method per model and sampling kind (a model with a drafter never runs K=0 for a request):
-    stop before the first request when a named method is not the one served."""
+    """A server runs one method per model and sampling kind, and `0` (no speculation) where it lists `0` among the
+    selectable methods: stop before the first request when a named method is not one of those."""
     if served is None:
         return
+    off_ok = "0" in served.get("selectable", [])
     bad = sorted({(m, "greedy" if s == "greedy" else "sampled") for m in methods if m for s in samplings
-                  if m != served["greedy" if s == "greedy" else "sampled"]})
+                  if m != served["greedy" if s == "greedy" else "sampled"] and not (m == "0" and off_ok)})
     if not bad:
         return
     lines = [f"method {m!r} ({kind} requests): this server runs {served[kind]!r}" for m, kind in bad]
     hint = ""
     if ref_method is not None and any(m == ref_method for m, _ in bad):
-        hint = ("\n  The reference method is not served: a model with a drafter runs only its drafter's method. For the "
-                "K=0 reference use `generate` with --compare-k0, or a server whose model has no drafter; "
-                "--ref-method <served method> checks that repeats agree, not exactness.")
+        hint = ("\n  The reference method is not served: this server can not leave the model's drafter out of a "
+                "request (an older server, or Gemma 4 in lanes). For the K=0 reference use `generate` with "
+                "--compare-k0, or a server whose model has no drafter; --ref-method <served method> checks that "
+                "repeats agree, not exactness.")
     raise SystemExit("bench: " + "\n  ".join(lines) + hint)
 
 

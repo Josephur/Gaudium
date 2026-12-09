@@ -1191,6 +1191,17 @@ fn start_lane(eng: &mut Gemma4Engine, lane: usize, job: LaneJob) -> Result<Optio
         ));
         return Ok(None);
     }
+    // A batched step runs every slot with the engine's drafter or none, so a request that opted
+    // out of speculation (`gaudium_method: "0"`) can not be served in a lane of a speculative
+    // engine (the server refuses it first: `engine::spec_off_per_request`).
+    if params.non_speculative && eng.specrt.is_some() && eng.spec_on {
+        out(done_event(
+            Err("a request without speculation can not run in a lane of a Gemma 4 engine loaded with a drafter: serve the model without --parallel to use it".into()),
+            eng,
+            false,
+        ));
+        return Ok(None);
+    }
     if let Some(&bad) = prompt.iter().find(|&&id| id < 0 || (id as u64) >= eng.spec.vocab) {
         out(done_event(
             Err(format!("prompt token id {bad} is outside the vocabulary (0..{})", eng.spec.vocab)),
