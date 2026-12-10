@@ -122,6 +122,9 @@ impl IndirectConfig {
                 self.sync_sob_lbu_addr
             ));
         }
+        if (self.flags & fw::FLAG_WAIT_VIRT_TPC_SOB) != 0 && self.mode != fw::MODE_ROUTED {
+            return Err("FLAG_WAIT_VIRT_TPC_SOB requires MODE_ROUTED".into());
+        }
         Ok(())
     }
 }
@@ -360,8 +363,9 @@ impl MmeCoreLink {
         Ok(())
     }
 
-    /// Transitions this core back to `MODE_PASSTHROUGH` and waits for firmware acknowledgement.
-    pub fn set_passthrough(&mut self, timeout: Duration) -> Result<(), String> {
+    /// Transitions this core back to `MODE_PASSTHROUGH` with optional `flags` (e.g. `0` or
+    /// `FLAG_RESET_ON_DISPATCH_ECB`) and waits for firmware acknowledgement.
+    fn set_passthrough_with_flags(&mut self, flags: u32, timeout: Duration) -> Result<(), String> {
         if !v::mme_admits(self.state, v::MmeAsk::MmeAskRestore) {
             return Err(self
                 .trouble
@@ -369,7 +373,7 @@ impl MmeCoreLink {
                 .unwrap_or_else(|| "MME core is not in an admitted state for passthrough".into()));
         }
         self.set_ctl(ctrl::MODE, fw::MODE_PASSTHROUGH);
-        self.set_ctl(ctrl::FLAGS, 0);
+        self.set_ctl(ctrl::FLAGS, flags);
         self.set_ctl(ctrl::TABLE_LO, 0);
         self.set_ctl(ctrl::TABLE_HI, 0);
         self.set_ctl(ctrl::TABLE_ENTRIES, 0);
@@ -379,6 +383,11 @@ impl MmeCoreLink {
         self.set_ctl(ctrl::WD_SEQ_END, 0);
         self.set_ctl(ctrl::SYNC_SOB_LBU_ADDR, 0);
         self.publish_and_wait(false, timeout)
+    }
+
+    /// Transitions this core back to `MODE_PASSTHROUGH` and waits for firmware acknowledgement.
+    pub fn set_passthrough(&mut self, timeout: Duration) -> Result<(), String> {
+        self.set_passthrough_with_flags(0, timeout)
     }
 
     /// Configures this core for `MODE_INDEXED` or `MODE_ROUTED` after verified bounds checks.
@@ -408,6 +417,14 @@ impl MmeCoreLink {
         if (cfg.flags & fw::FLAG_ROUTER_SYNC_SOB) != 0 && (self.caps & fw::CAP_ROUTER_SYNC) == 0 {
             return Err(format!(
                 "ARC {} firmware caps {:#x} lack CAP_ROUTER_SYNC",
+                self.arc, self.caps
+            ));
+        }
+        if (cfg.flags & fw::FLAG_WAIT_VIRT_TPC_SOB) != 0
+            && (self.caps & fw::CAP_WAIT_VIRT_TPC_SOB) == 0
+        {
+            return Err(format!(
+                "ARC {} firmware caps {:#x} lack CAP_WAIT_VIRT_TPC_SOB",
                 self.arc, self.caps
             ));
         }
@@ -493,6 +510,20 @@ impl MmeCores {
         ok0 && ok2
     }
 
+    /// Returns whether both MME cores are usable and advertise `CAP_WAIT_VIRT_TPC_SOB`
+    /// (required for autonomous on-card Wave MME planners).
+    pub fn supports_wait_virt_tpc_sob(&self) -> bool {
+        let ok0 = self
+            .dcore0
+            .lock()
+            .is_ok_and(|c| c.usable() && (c.caps & fw::CAP_WAIT_VIRT_TPC_SOB) != 0);
+        let ok2 = self
+            .dcore2
+            .lock()
+            .is_ok_and(|c| c.usable() && (c.caps & fw::CAP_WAIT_VIRT_TPC_SOB) != 0);
+        ok0 && ok2
+    }
+
     /// Reads `(arc31_wd_seq, arc32_wd_seq)` from both DCCMs under fixed lock order.
     pub fn wd_seqs(&self) -> Result<(u32, u32), String> {
         let c0 = self
@@ -534,15 +565,93 @@ impl MmeCores {
         r0.and(r2)
     }
 
-    /// Configures both MME Engine ARCs with per-core `wd_seq_start` / `wd_seq_end` derived from
-    /// each core's live `WD_SEQ` counter (plus optional fixed window length `window_len`: `0` =
-    /// unbounded). Rolls back any admitted core to `MODE_PASSTHROUGH` if configuration fails and
-    /// surfaces rollback failures rather than hiding them.
+    /// Transitions both MME Engine ARCs to `MODE_PASSTHROUGH` with `FLAG_RESET_ON_DISPATCH_ECB`
+    /// so the next `DISPATCH_ECB_V3` launch resets both firmware `wd_seq` counters to `0`.
+    pub fn set_passthrough_reset_on_dispatch(&self) -> Result<(), String> {
+        let mut c0 = self
+            .dcore0
+            .lock()
+            .map_err(|_| "ARC31 lock poisoned".to_string())?;
+        let mut c2 = self
+            .dcore2
+            .lock()
+            .map_err(|_| "ARC32 lock poisoned".to_string())?;
+        let r0 = c0.set_passthrough_with_flags(fw::FLAG_RESET_ON_DISPATCH_ECB, DEFAULT_CFG_TIMEOUT);
+        let r2 = c2.set_passthrough_with_flags(fw::FLAG_RESET_ON_DISPATCH_ECB, DEFAULT_CFG_TIMEOUT);
+        r0.and(r2)
+    }
+
+    /// Configures both MME Engine ARCs for per-launch monolithic execution with
+    /// `FLAG_RESET_ON_DISPATCH_ECB` and `[wd_seq_start=0, wd_seq_end=0)`. Every `DISPATCH_ECB_V3`
+    /// resets the firmware `u32` `wd_seq` counter to `0`, preventing counter wraparound across
+    /// arbitrarily long server lifetimes. Rolls back both usable cores on failure.
+    pub fn configure_reset_per_launch(&self, base_cfg: &IndirectConfig) -> Result<(), String> {
+        let mut c0 = self
+            .dcore0
+            .lock()
+            .map_err(|_| "ARC31 lock poisoned".to_string())?;
+        let mut c2 = self
+            .dcore2
+            .lock()
+            .map_err(|_| "ARC32 lock poisoned".to_string())?;
+        let mut cfg = *base_cfg;
+        cfg.flags |= fw::FLAG_RESET_ON_DISPATCH_ECB;
+        cfg.wd_seq_start = 0;
+        cfg.wd_seq_end = 0;
+        c0.preflight_configure(&cfg)
+            .map_err(|e| format!("ARC31 preflight failed: {e}"))?;
+        c2.preflight_configure(&cfg)
+            .map_err(|e| format!("ARC32 preflight failed: {e}"))?;
+
+        let rollback_both = |c0: &mut MmeCoreLink, c2: &mut MmeCoreLink| -> Result<(), String> {
+            let mut errs = Vec::new();
+            if c0.usable() {
+                if let Err(re) = c0.set_passthrough(DEFAULT_CFG_TIMEOUT) {
+                    errs.push(format!("ARC31 rollback failed ({re})"));
+                }
+            }
+            if c2.usable() {
+                if let Err(re) = c2.set_passthrough(DEFAULT_CFG_TIMEOUT) {
+                    errs.push(format!("ARC32 rollback failed ({re})"));
+                }
+            }
+            if errs.is_empty() {
+                Ok(())
+            } else {
+                Err(errs.join("; "))
+            }
+        };
+
+        if let Err(e) = c0.configure(&cfg, DEFAULT_CFG_TIMEOUT) {
+            return match rollback_both(&mut c0, &mut c2) {
+                Ok(()) => Err(format!("ARC31 configure failed: {e}")),
+                Err(re) => Err(format!("ARC31 configure failed: {e}; {re}")),
+            };
+        }
+        if let Err(e) = c2.configure(&cfg, DEFAULT_CFG_TIMEOUT) {
+            return match rollback_both(&mut c0, &mut c2) {
+                Ok(()) => Err(format!("ARC32 configure failed (ARC31 rolled back): {e}")),
+                Err(re) => Err(format!("ARC32 configure failed: {e}; {re}")),
+            };
+        }
+        Ok(())
+    }
+
+    /// Configures both MME Engine ARCs with a strictly bounded per-core window
+    /// `[cur_seq, cur_seq + window_len)` (`window_len > 0` required to prevent unbounded `u32`
+    /// `wd_seq` wraparound). Rolls back any admitted core to `MODE_PASSTHROUGH` if configuration
+    /// fails and surfaces rollback failures rather than hiding them.
     pub fn configure_relative(
         &self,
         base_cfg: &IndirectConfig,
         window_len: u32,
     ) -> Result<(u32, u32), String> {
+        if window_len == 0 {
+            return Err(
+                "configure_relative requires nonzero window_len (use configure_reset_per_launch for per-launch reset)"
+                    .to_string(),
+            );
+        }
         let mut c0 = self
             .dcore0
             .lock()
@@ -555,20 +664,14 @@ impl MmeCores {
         let seq2 = c2.wd_seq();
         let mut cfg0 = *base_cfg;
         cfg0.wd_seq_start = seq0;
-        cfg0.wd_seq_end = if window_len == 0 {
-            0
-        } else {
-            seq0.checked_add(window_len)
-                .ok_or_else(|| "ARC31 wd_seq window overflow".to_string())?
-        };
+        cfg0.wd_seq_end = seq0
+            .checked_add(window_len)
+            .ok_or_else(|| "ARC31 wd_seq window overflow".to_string())?;
         let mut cfg2 = *base_cfg;
         cfg2.wd_seq_start = seq2;
-        cfg2.wd_seq_end = if window_len == 0 {
-            0
-        } else {
-            seq2.checked_add(window_len)
-                .ok_or_else(|| "ARC32 wd_seq window overflow".to_string())?
-        };
+        cfg2.wd_seq_end = seq2
+            .checked_add(window_len)
+            .ok_or_else(|| "ARC32 wd_seq window overflow".to_string())?;
         // Validate BOTH cores and configs BEFORE writing either DCCM so host-side validation or
         // capability failures leave both cores untouched (never asymmetric active/passthrough).
         c0.preflight_configure(&cfg0)
@@ -885,6 +988,26 @@ mod tests {
             .configure(&sample_routed_cfg(), Duration::from_millis(5))
             .unwrap_err();
         assert!(err.contains("CAP_ROUTER_SYNC"), "{err}");
+    }
+
+    #[test]
+    fn wait_virt_tpc_sob_requires_routed_mode_and_capability() {
+        let mut cfg = sample_routed_cfg();
+        cfg.flags = fw::FLAG_WAIT_VIRT_TPC_SOB;
+        cfg.sync_sob_lbu_addr = 0;
+        assert!(cfg.validate().is_ok());
+
+        let mut indexed = cfg;
+        indexed.mode = fw::MODE_INDEXED;
+        indexed.router_hbm_off = 0;
+        indexed.router_entries = 0;
+        assert!(indexed.validate().unwrap_err().contains("MODE_ROUTED"));
+
+        let mut mem = vec![0u32; (fw::DCCM_BYTES / 4) as usize];
+        let mut link = fake_link(&mut mem, 31, 0);
+        link.caps = fw::CAP_REQUIRED | fw::CAP_ROUTER_SYNC; // omits CAP_WAIT_VIRT_TPC_SOB
+        let err = link.configure(&cfg, Duration::from_millis(5)).unwrap_err();
+        assert!(err.contains("CAP_WAIT_VIRT_TPC_SOB"), "{err}");
     }
 
     #[test]

@@ -68,13 +68,16 @@ mod vision;
 pub(crate) use mtp::Q4_MTP_DEFAULT_WIDTHS;
 
 use graphs::{
-    build_q4_decode_step_graph_with, build_q4_embed_graph, build_q4_hc_expand_graph,
-    build_q4_hc_mean_graph, build_q4_head_t1_graph, build_q4_prefill_gdn_layer_graph_with,
-    build_q4_prefill_ple_graph, build_q4_prefill_qsa_layer_graph_planned,
-    build_q4_prefill_qsa_layer_graph_with, hc_stream_width, q4_active_ctx,
-    qwen4_required_elfs_for, validated_ple_layers, HC_NORM_EPS, PLE_CONV_DILATION, PLE_CONV_TAPS,
-    Q4_QSA_CHUNKED_MAX_CHUNKS, QSA_KERNEL_GROUP, QSA_SELECT_MAX_BLOCKS,
+    build_q4_decode_step_graph_mode, build_q4_embed_graph, build_q4_hc_expand_graph,
+    build_q4_hc_mean_graph, build_q4_head_t1_graph, build_q4_prefill_gdn_layer_graph_mode,
+    build_q4_prefill_ple_graph, build_q4_prefill_qsa_layer_graph_mode, hc_stream_width,
+    q4_active_ctx, qwen4_required_elfs_for_mode, validated_ple_layers, HC_NORM_EPS,
+    PLE_CONV_DILATION, PLE_CONV_TAPS, Q4_QSA_CHUNKED_MAX_CHUNKS, QSA_KERNEL_GROUP,
+    QSA_SELECT_MAX_BLOCKS,
 };
+#[cfg(test)]
+use graphs::build_q4_decode_step_graph_with;
+use crate::engine::mme_moe;
 use crate::engine::qwen3::spec::replay as spec_replay;
 use crate::engine::step_opts::GdnVerify;
 use packer::{is_q4_weight_or_table, Qwen4Packer};
@@ -334,6 +337,8 @@ pub(super) struct Q4Plan {
     pub pairs: BTreeMap<String, u64>,
     pub ckpts: BTreeMap<String, u64>,
     pub scratch: BTreeMap<String, u64>,
+    /// Number of routed experts (used to scale Wave MME 2-D weight sentinels back to full 3-D).
+    n_experts: u64,
 }
 
 fn grow(m: &mut BTreeMap<String, u64>, name: &str, bytes: u64) {
@@ -368,7 +373,11 @@ impl Q4Plan {
     /// Every persistent tensor of a whole-model recipe (per-layer names `L<l>_...`).
     fn add_model_graph(&mut self, gb: &GraphBuilder) {
         for (name, _, _, bytes) in gb.persistent_tensor_specs() {
-            if name == "R_last" {
+            if name == "R_last" || mme_moe::is_mme_wave_ctrl_tensor(&name) {
+                continue;
+            }
+            if let Some(base) = mme_moe::mme_wave_sentinel_base(&name) {
+                self.add(base, bytes * self.n_experts.max(1));
                 continue;
             }
             self.add(&name, bytes);
@@ -378,6 +387,13 @@ impl Q4Plan {
     /// Every persistent tensor of the speculative step ([`classify_step`]).
     fn add_step_graph(&mut self, gb: &GraphBuilder) {
         for (name, _, _, bytes) in gb.persistent_tensor_specs() {
+            if mme_moe::is_mme_wave_ctrl_tensor(&name) {
+                continue;
+            }
+            if let Some(base) = mme_moe::mme_wave_sentinel_base(&name) {
+                self.add(base, bytes * self.n_experts.max(1));
+                continue;
+            }
             match classify_step(&name) {
                 (BufKind::Pair { pair, .. }, _) => grow(&mut self.pairs, &pair, bytes),
                 (BufKind::Ckpt, planned) => grow(&mut self.ckpts, &planned, bytes),
@@ -391,7 +407,18 @@ impl Q4Plan {
     /// when a whole-model recipe already has it; otherwise one shared `L_<x>` activation.
     fn add_layer_graph(&mut self, gb: &GraphBuilder, layers: &[usize]) {
         for (name, _, _, bytes) in gb.persistent_tensor_specs() {
-            if LAUNCH_BOUND.contains(&name.as_str()) {
+            if LAUNCH_BOUND.contains(&name.as_str()) || mme_moe::is_mme_wave_ctrl_tensor(&name) {
+                continue;
+            }
+            if let Some(base) = mme_moe::mme_wave_sentinel_base(&name) {
+                let full_bytes = bytes * self.n_experts.max(1);
+                if let Some(sfx) = base.strip_prefix("L_") {
+                    for &l in layers {
+                        self.add(&format!("L{l}_{sfx}"), full_bytes);
+                    }
+                } else {
+                    self.add(base, full_bytes);
+                }
                 continue;
             }
             let Some(sfx) = name.strip_prefix("L_") else {
@@ -413,6 +440,13 @@ impl Q4Plan {
         }
     }
 
+    /// Reserves the single 256 MiB-window-aligned Wave MME control block (`table + rtr + meta`).
+    fn reserve_mme_wave_ctrl(&mut self, spec: &ModelSpec) -> Result<(), String> {
+        let ctrl = mme_moe::ctrl_window_plan(spec.n_layers, spec.n_experts)?;
+        grow(&mut self.scratch, mme_moe::MME_WAVE_CTRL_BUF, ctrl.alloc_bytes);
+        Ok(())
+    }
+
     /// The plan of a model: its whole-model recipes `model` (decode step, readout), the prefill
     /// tile graphs `tile`, the prefill residual pair, and one row block of `prefill_tile` rows per
     /// PLE layer in `ple` (`(layers, row width)`): a tile's rows of every PLE layer are copied in
@@ -425,7 +459,10 @@ impl Q4Plan {
         model: [&GraphBuilder; 2],
         tile: &TileGraphs,
     ) -> Self {
-        let mut plan = Self::default();
+        let mut plan = Self {
+            n_experts: spec.n_experts,
+            ..Self::default()
+        };
         for gb in model {
             plan.add_model_graph(gb);
         }
@@ -647,6 +684,12 @@ impl Q4Plan {
                 format!("prefill layer scratch of a {prefill_tile}-row tile at {max_ctx} tokens"),
             );
         }
+        if r.part_bytes("mme-wave") > 0 {
+            r.set_source(
+                "mme-wave",
+                "Wave MME ARC indirection table, dynamic router, and per-layer metadata (256 MiB window)",
+            );
+        }
         if has_spec {
             r.set_source(
                 "verify",
@@ -841,6 +884,7 @@ impl Q4LoadGraphs {
         replay: bool,
         has_vision: bool,
         keep_cal: bool,
+        mme_wave: bool,
         mode: Q4LoadMode<'_>,
         elf_hashes: &[(String, String)],
     ) -> Result<Self, String> {
@@ -850,9 +894,10 @@ impl Q4LoadGraphs {
             Q4LoadMode::DFlash2 { mtp_gate, .. } => (true, mtp_gate),
         };
         let head_g = build_q4_head_t1_graph(spec, elf_hashes);
-        let step_g = build_q4_decode_step_graph_with(spec, lmax, nch, gdn_fast, elf_hashes);
+        let step_g =
+            build_q4_decode_step_graph_mode(spec, lmax, nch, gdn_fast, mme_wave, elf_hashes);
         let qsa_nch_init = nch.min(Q4_QSA_CHUNKED_MAX_CHUNKS);
-        let tile_g = TileGraphs::build(
+        let tile_g = TileGraphs::build_mode(
             spec,
             tile,
             lmax,
@@ -863,6 +908,7 @@ impl Q4LoadGraphs {
             has_mtp_ctx,
             has_vision,
             keep_cal,
+            mme_wave,
             elf_hashes,
         );
         let spec_g: Vec<(u64, GraphBuilder)> = match mode {
@@ -871,7 +917,7 @@ impl Q4LoadGraphs {
                 .widths
                 .iter()
                 .map(|&k| {
-                    let g = mtp::build_q4_spec_mtp_step_graph_slots(
+                    let g = mtp::build_q4_spec_mtp_step_graph_slots_mode(
                         spec,
                         lmax,
                         nch,
@@ -881,6 +927,7 @@ impl Q4LoadGraphs {
                         m.nvd,
                         gdn_fast,
                         replay,
+                        mme_wave,
                         elf_hashes,
                     );
                     (k, g)
@@ -890,7 +937,7 @@ impl Q4LoadGraphs {
                 .iter()
                 .map(|&k| {
                     let g = if mtp_gate {
-                        graphs::build_q4_spec_dflash2_mtp_gate_step_graph_slots(
+                        graphs::build_q4_spec_dflash2_mtp_gate_step_graph_slots_mode(
                             spec,
                             dc,
                             lmax,
@@ -899,10 +946,11 @@ impl Q4LoadGraphs {
                             dc.block,
                             gdn_fast,
                             replay,
+                            mme_wave,
                             elf_hashes,
                         )
                     } else {
-                        graphs::build_q4_spec_dflash2_step_graph_slots(
+                        graphs::build_q4_spec_dflash2_step_graph_slots_mode(
                             spec,
                             dc,
                             lmax,
@@ -911,6 +959,7 @@ impl Q4LoadGraphs {
                             dc.block,
                             gdn_fast,
                             replay,
+                            mme_wave,
                             elf_hashes,
                         )
                     };
@@ -942,6 +991,9 @@ impl Q4LoadGraphs {
             } => None,
         };
         let mut plan = Q4Plan::build(spec, ple_layers, ple_rows, tile, [&step_g, &head_g], &tile_g);
+        if mme_wave {
+            plan.reserve_mme_wave_ctrl(spec)?;
+        }
         for (_, g) in &spec_g {
             plan.add_step_graph(g);
         }
@@ -997,6 +1049,28 @@ pub fn hbm_plan_report_with(
     mode: Q4PlanReportMode<'_>,
     vision: Option<&crate::vision::vit::VisionTower>,
 ) -> Result<(crate::engine::mem_report::MemReport, u64), String> {
+    hbm_plan_report_mode(spec, max_ctx, prefill_tile, mode, vision, false)
+}
+
+/// [`hbm_plan_report_with`] with Wave MME BF16 routed-MoE lowering active (`--mme-firmware`).
+pub fn hbm_plan_report_mme_wave(
+    spec: &ModelSpec,
+    max_ctx: u64,
+    prefill_tile: u64,
+    mode: Q4PlanReportMode<'_>,
+    vision: Option<&crate::vision::vit::VisionTower>,
+) -> Result<(crate::engine::mem_report::MemReport, u64), String> {
+    hbm_plan_report_mode(spec, max_ctx, prefill_tile, mode, vision, true)
+}
+
+fn hbm_plan_report_mode(
+    spec: &ModelSpec,
+    max_ctx: u64,
+    prefill_tile: u64,
+    mode: Q4PlanReportMode<'_>,
+    vision: Option<&crate::vision::vit::VisionTower>,
+    mme_wave: bool,
+) -> Result<(crate::engine::mem_report::MemReport, u64), String> {
     let ple_layers = validated_ple_layers(spec)?;
     let max_ctx = crate::verified::align_up(max_ctx.max(KV_CHUNK), KV_CHUNK);
     let tile = ladder_tile(prefill_tile);
@@ -1041,6 +1115,11 @@ pub fn hbm_plan_report_with(
         },
         _ => unreachable!(),
     };
+    let max_decode_t = match &load_mode {
+        Q4LoadMode::Plain => 1,
+        Q4LoadMode::Mtp(m) => m.widths.last().map_or(1, |&k| k + 1),
+        Q4LoadMode::DFlash2 { ks, .. } => ks.last().map_or(1, |&k| k + 1),
+    };
     let built = Q4LoadGraphs::build(
         spec,
         &ple_layers,
@@ -1052,6 +1131,7 @@ pub fn hbm_plan_report_with(
         false,
         vision.is_some(),
         false,
+        mme_wave && mme_moe::mme_wave_bf16_model_eligible(spec, true, false, max_decode_t),
         load_mode,
         &[],
     )?;
@@ -1093,6 +1173,7 @@ pub(super) struct TileGraphs {
 }
 
 impl TileGraphs {
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn build(
         spec: &ModelSpec,
@@ -1107,20 +1188,52 @@ impl TileGraphs {
         keep_cal: bool,
         elf_hashes: &[(String, String)],
     ) -> Self {
+        Self::build_mode(
+            spec,
+            t,
+            lmax,
+            nch,
+            qsa_nch,
+            has_ple,
+            taps,
+            mtp_ctx,
+            with_vision,
+            keep_cal,
+            false,
+            elf_hashes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn build_mode(
+        spec: &ModelSpec,
+        t: u64,
+        lmax: u64,
+        nch: u64,
+        qsa_nch: u64,
+        has_ple: bool,
+        taps: bool,
+        mtp_ctx: bool,
+        with_vision: bool,
+        keep_cal: bool,
+        mme_wave: bool,
+        elf_hashes: &[(String, String)],
+    ) -> Self {
         let qsa_lmax = qsa_nch * KV_CHUNK;
         Self {
             embed: build_q4_embed_graph(spec, t),
             hc_expand: build_q4_hc_expand_graph(spec, t),
             ple: has_ple.then(|| build_q4_prefill_ple_graph(spec, t, elf_hashes)),
-            gdn: build_q4_prefill_gdn_layer_graph_with(spec, t, keep_cal, elf_hashes),
+            gdn: build_q4_prefill_gdn_layer_graph_mode(spec, t, keep_cal, mme_wave, elf_hashes),
             qsa_nch,
-            qsa: build_q4_prefill_qsa_layer_graph_planned(
+            qsa: build_q4_prefill_qsa_layer_graph_mode(
                 spec,
                 t,
                 qsa_lmax,
                 qsa_nch,
                 q4_active_ctx(nch, lmax),
                 keep_cal,
+                mme_wave,
                 elf_hashes,
             ),
             tap: taps.then(|| build_q4_hc_mean_graph(spec, t)),
@@ -1446,6 +1559,10 @@ pub(super) struct Addrs {
     pub pair_bytes: BTreeMap<String, u64>,
     pub ckpts: BTreeMap<String, u64>,
     pub scratch: BTreeMap<String, u64>,
+    /// 256 MiB-window-placed HBM address of the Wave MME dynamic router (`L<l>_mme_rtr`).
+    pub mme_wave_rtr: Option<u64>,
+    /// 256 MiB-window-placed HBM base address of per-layer Wave MME metadata (`L<l>_mme_meta`).
+    pub mme_wave_meta: Option<u64>,
 }
 
 impl Addrs {
@@ -1480,6 +1597,17 @@ impl Addrs {
     /// The address of `name` in a pass at state parity `parity`
     /// (`verified::q4_pair_slot` picks the buffer of a state pair).
     fn get(&self, name: &str, parity: bool) -> Option<u64> {
+        if let Some(base) = mme_moe::mme_wave_sentinel_base(name) {
+            return self.weights.get(base).copied();
+        }
+        if mme_moe::is_mme_wave_rtr_tensor(name) {
+            return self.mme_wave_rtr;
+        }
+        if let Some(l) = mme_moe::parse_mme_wave_meta_layer(name) {
+            return self
+                .mme_wave_meta
+                .map(|base| base + (l as u64) * mme_moe::WAVE_META_STRIDE_BYTES);
+        }
         match classify(name) {
             BufKind::Weight => self.weights.get(name).copied(),
             BufKind::Kv => self.kv.get(name).copied(),
@@ -1790,6 +1918,8 @@ pub struct Qwen4Engine {
     pub(super) live: LiveReporter,
     pub(super) drain_failed: bool,
     lanes: Option<lanes::Q4LaneRt>,
+    mme_wave_enabled: bool,
+    pub(super) mme_wave: Option<mme_moe::MmeWaveRuntime>,
 
     _arenas: Vec<HbmArena>,
     pub(super) dev: HpuDevice,
@@ -1800,6 +1930,9 @@ impl Drop for Qwen4Engine {
     fn drop(&mut self) {
         let drain_ok = self.dev.sync_all().is_ok() && !self.dev.is_undrained();
         self.drain_failed = crate::core::qwen4::drain_poison_next(self.drain_failed, drain_ok);
+        if !self.drain_failed {
+            let _ = self.disarm_mme_wave();
+        }
         if self.drain_failed {
             self.preserve_resources_for_teardown();
         }
@@ -2442,12 +2575,43 @@ impl Qwen4Engine {
                 .all(|e| kenv.present_elfs.contains_key(*e))
             && kenv.step_glue_hash().is_some();
         let batched_sampled = n_lanes > 1 && have_samp;
-        let mut req_elfs = qwen4_required_elfs_for(
+        let ks = match (&df2, &mtp_cfg) {
+            (Some(_), _) => spec_widths(cfg.spec.as_ref().map_or(&[][..], |s| &s.draft_k), block)?,
+            (_, Some(m)) => m.widths.clone(),
+            (None, None) => Vec::new(),
+        };
+        let have_mme_wave_kernels = kenv.kernels_dir.join(crate::kernels::MME_GLUE).is_file()
+            && mme_moe::MME_WAVE_BF16_ELFS
+                .iter()
+                .all(|e| kenv.present_elfs.contains_key(*e));
+        let max_verify_rows = ks.last().map_or(1, |&k| k + 1);
+        let max_decode_t = (n_lanes as u64).saturating_mul(max_verify_rows);
+        let mme_wave = crate::mme::start::started().is_some()
+            && have_mme_wave_kernels
+            && mme_moe::mme_wave_bf16_model_eligible(&spec, true, keep_cal, max_decode_t);
+        if crate::mme::start::started().is_some() && !mme_wave {
+            if !have_mme_wave_kernels {
+                eprintln!(
+                    "[gaudium] qwen4: --mme-firmware is active but {} or Wave MME ELFs are missing in {}; using standard MoE path",
+                    crate::kernels::MME_GLUE,
+                    kenv.kernels_dir.display()
+                );
+            } else if cfg.verbose {
+                eprintln!(
+                    "[gaudium] qwen4: --mme-firmware is active (BF16 Wave MME not enabled for this model configuration; fp8={}, cal={}, max_decode_t={})",
+                    spec.fp8_weights, keep_cal, max_decode_t
+                );
+            }
+        } else if mme_wave && (cfg.verbose || plan_only) {
+            eprintln!("[gaudium] qwen4: Wave MME BF16 routed-MoE enabled (--mme-firmware)");
+        }
+        let mut req_elfs = qwen4_required_elfs_for_mode(
             &spec,
             df2.as_ref().map(|d| &d.cfg),
             gdn_fast,
             replay,
             n_lanes > 1,
+            mme_wave,
         );
         if n_lanes > 1 && !batched_sampled {
             req_elfs.retain(|e| !crate::engine::sampler::SAMPLER_ELFS.contains(e));
@@ -2474,15 +2638,13 @@ impl Qwen4Engine {
                 eprintln!("[gaudium] qwen4 dflash2: MTP verify-width gate enabled (--mtp-gate)");
             }
         }
-        let elf_hashes = kenv.fingerprint_hashes(&req_elfs)?;
+        let mut elf_hashes = kenv.fingerprint_hashes(&req_elfs)?;
+        if mme_wave {
+            elf_hashes.push(kenv.glue_hash(crate::kernels::MME_GLUE)?);
+        }
 
         // ---- graphs and the memory plan ----
         // one speculative step per verify width, every one with the block's checkpoint slots
-        let ks = match (&df2, &mtp_cfg) {
-            (Some(_), _) => spec_widths(cfg.spec.as_ref().map_or(&[][..], |s| &s.draft_k), block)?,
-            (_, Some(m)) => m.widths.clone(),
-            (None, None) => Vec::new(),
-        };
         let ple_rows = ple
             .as_ref()
             .map(|p| (p.tables.iter().map(|(l, _)| *l).collect::<Vec<_>>(), p.dim as u64));
@@ -2515,17 +2677,20 @@ impl Qwen4Engine {
             replay,
             vision.is_some(),
             keep_cal,
+            mme_wave,
             load_mode,
             &elf_hashes,
         )?;
         if let Some(Some(card_bytes)) = launch {
             let g_qsa_max = (nch > Q4_QSA_CHUNKED_MAX_CHUNKS).then(|| {
-                build_q4_prefill_qsa_layer_graph_with(
+                build_q4_prefill_qsa_layer_graph_mode(
                     &spec,
                     prefill_tile,
                     lmax,
                     nch,
+                    q4_active_ctx(nch, lmax),
                     keep_cal,
+                    mme_wave,
                     &elf_hashes,
                 )
             });
@@ -2566,6 +2731,18 @@ impl Qwen4Engine {
                 HpuDevice::open_gaudi2_with_teardown(Arc::clone(&api), cfg.teardown_err.clone())
                     .map_err(|e| format!("open Gaudi 2 device: {e}"))?,
             );
+            if mme_wave {
+                let ok = dev_slot
+                    .as_ref()
+                    .and_then(|d| d.mme_cores())
+                    .is_some_and(|m| m.supports_wait_virt_tpc_sob());
+                if !ok {
+                    return Err(
+                        "Qwen4Engine: --mme-firmware image lacks CAP_WAIT_VIRT_TPC_SOB (bit 6) required for Wave MME; update the firmware image or omit --mme-firmware"
+                            .into(),
+                    );
+                }
+            }
         }
         let prof_obj = match &dev_slot {
             Some(d) if !cfg.step.profile.is_empty() => Some(
@@ -2611,13 +2788,14 @@ impl Qwen4Engine {
         let mut full_tile = tile_g.compile(&api, &cache, &driver_version, cfg.verbose || plan_only)?;
         drop(tile_g);
         if !full_tile.qsa.contains_key(&1) {
-            let g_c1 = build_q4_prefill_qsa_layer_graph_planned(
+            let g_c1 = build_q4_prefill_qsa_layer_graph_mode(
                 &spec,
                 prefill_tile,
                 KV_CHUNK,
                 1,
                 q4_active_ctx(nch, lmax),
                 keep_cal,
+                mme_wave,
                 &elf_hashes,
             );
             let r_c1 = compile(&g_c1, "full-attention layer C1")?;
@@ -2626,12 +2804,14 @@ impl Qwen4Engine {
         if !full_tile.qsa.contains_key(&nch) {
             // Compile the widest gathered-QSA bucket eagerly so `max_ws` sizes the sealed shared
             // workspace for long prompts (> Q4_QSA_CHUNKED_MAX_CHUNKS * KV_CHUNK) up front.
-            let g_cmax = build_q4_prefill_qsa_layer_graph_with(
+            let g_cmax = build_q4_prefill_qsa_layer_graph_mode(
                 &spec,
                 prefill_tile,
                 lmax,
                 nch,
+                q4_active_ctx(nch, lmax),
                 keep_cal,
+                mme_wave,
                 &elf_hashes,
             );
             let r_cmax = compile(&g_cmax, &format!("full-attention layer C{nch}"))?;
@@ -2697,13 +2877,14 @@ impl Qwen4Engine {
             for bkt in [2u64, 8u64] {
                 if bkt <= nch && !full_tile.qsa.contains_key(&bkt) {
                     // sub-tiles sized from the planned C = nch graph, as `ensure_qsa_bucket` builds it
-                    let gb = build_q4_prefill_qsa_layer_graph_planned(
+                    let gb = build_q4_prefill_qsa_layer_graph_mode(
                         &spec,
                         prefill_tile,
                         bkt * KV_CHUNK,
                         bkt,
                         q4_active_ctx(nch, lmax),
                         keep_cal,
+                        mme_wave,
                         &elf_hashes,
                     );
                     let r = compile(&gb, &format!("full-attention layer C{bkt}"))?;
@@ -2713,7 +2894,7 @@ impl Qwen4Engine {
             // the narrower tiles a prompt tail runs, so a later load finds every recipe cached
             let qsa_nch_init = nch.min(Q4_QSA_CHUNKED_MAX_CHUNKS);
             for &t in Q4_TILE_LADDER.iter().filter(|&&t| t < prefill_tile) {
-                let r = TileGraphs::build(
+                let r = TileGraphs::build_mode(
                     &spec,
                     t,
                     lmax,
@@ -2724,6 +2905,7 @@ impl Qwen4Engine {
                     mtp_cfg.is_some() || mtp_gate,
                     vision.is_some(),
                     keep_cal,
+                    mme_wave,
                     &elf_hashes,
                 )
                 .compile(&api, &cache, &driver_version, cfg.verbose || plan_only)?;
@@ -2751,6 +2933,7 @@ impl Qwen4Engine {
                 fp8: spec.fp8_weights,
                 gdn_fast,
                 replay,
+                mme_wave,
                 ks: ks.clone(),
                 draft: lane_draft,
             };
@@ -2969,7 +3152,8 @@ impl Qwen4Engine {
                     .map_err(|e| format!("alloc batched lanes arena: {e}"))?,
             );
         }
-        let addrs = Addrs::assign(&plan, &mut |arena, bytes| suballoc(&mut arenas[arena], bytes))?;
+        let mut addrs =
+            Addrs::assign(&plan, &mut |arena, bytes| suballoc(&mut arenas[arena], bytes))?;
         if let Some(p) = &prof_obj {
             if prof_bytes > 0 {
                 let paddr = addrs.scratch("profiler_trace_buffer")?;
@@ -3012,6 +3196,7 @@ impl Qwen4Engine {
         let mut stage: Option<PinnedBuf> = None;
         let mut spec_rt: Option<Q4Spec> = None;
         let mut lanes: Option<lanes::Q4LaneRt> = None;
+        let mut mme_wave_rt: Option<mme_moe::MmeWaveRuntime> = None;
         let init_res: Result<([PreparedLaunch; 2], PinnedBuf), String> = (|| {
             stage = Some(
                 dev.alloc_pinned(STAGE_BUF_BYTES)
@@ -3088,6 +3273,42 @@ impl Qwen4Engine {
             // SAFETY: the compute stream belongs to `dev`.
             unsafe { dev.sync_stream(dev.compute_stream()) }
                 .map_err(|e| format!("sync after zero fill: {e}"))?;
+            if mme_wave {
+                let raw_ctrl = addrs.scratch(mme_moe::MME_WAVE_CTRL_BUF)?;
+                let mut ew12 = Vec::with_capacity(spec.n_layers as usize);
+                let mut ew3 = Vec::with_capacity(spec.n_layers as usize);
+                for l in 0..spec.n_layers as usize {
+                    ew12.push(
+                        *addrs
+                            .weights
+                            .get(&format!("L{l}_EW12"))
+                            .ok_or_else(|| format!("Wave MME: missing weight L{l}_EW12"))?,
+                    );
+                    ew3.push(
+                        *addrs
+                            .weights
+                            .get(&format!("L{l}_EW3"))
+                            .ok_or_else(|| format!("Wave MME: missing weight L{l}_EW3"))?,
+                    );
+                }
+                let wave_kernels = crate::mme::recipe_map::WaveKernelDigests {
+                    plan: kenv.elf_text_hash("GAUDIUM_MWPLAN_ELF")?,
+                    gather: kenv.elf_text_hash("GAUDIUM_MGATHER_ELF")?,
+                    swiglu: kenv.elf_text_hash("GAUDIUM_MWSWIGLU_ELF")?,
+                    comb: kenv.elf_text_hash("GAUDIUM_MCOMB_ELF")?,
+                };
+                let rt = mme_moe::MmeWaveRuntime::init_bf16(
+                    dev,
+                    raw_ctrl,
+                    &spec,
+                    &ew12,
+                    &ew3,
+                    wave_kernels,
+                )?;
+                addrs.mme_wave_rtr = Some(rt.rtr_addr);
+                addrs.mme_wave_meta = Some(rt.meta_addr);
+                mme_wave_rt = Some(rt);
+            }
             let prepare_step_launches =
                 |steps: &[(u64, CompiledRecipe)]| -> Result<Vec<[PreparedLaunch; 2]>, String> {
                     let mut all = Vec::with_capacity(steps.len());
@@ -3359,6 +3580,8 @@ impl Qwen4Engine {
             live,
             drain_failed: false,
             lanes,
+            mme_wave_enabled: mme_wave,
+            mme_wave: mme_wave_rt,
             _arenas: arenas,
             dev: dev_slot.take().expect("device opened"),
             api,
@@ -3490,7 +3713,7 @@ impl Qwen4Engine {
             return self.ensure_qsa_bucket(t, qsa_nch);
         }
         let t0 = Instant::now();
-        let mut r = TileGraphs::build(
+        let mut r = TileGraphs::build_mode(
             &self.spec,
             t,
             self.lmax,
@@ -3501,6 +3724,7 @@ impl Qwen4Engine {
             self.spec_rt.as_ref().is_some_and(Q4Spec::has_mtp_ctx),
             self.vision.is_some(),
             self.calib.is_some(),
+            self.mme_wave_enabled,
             &self.elf_hashes,
         )
         .compile(&self.api, &self.cache, &self.driver_version, self.verbose)?;
@@ -3524,13 +3748,14 @@ impl Qwen4Engine {
             let qsa_lmax = nch_run * KV_CHUNK;
             // Gathered-QSA sub-tiles are sized from the C = nch graph the sealed workspace was
             // planned with, so this lazily compiled bucket never needs wider sub-tiles.
-            let gb = build_q4_prefill_qsa_layer_graph_planned(
+            let gb = build_q4_prefill_qsa_layer_graph_mode(
                 &self.spec,
                 t,
                 qsa_lmax,
                 nch_run,
                 q4_active_ctx(self.nch, self.lmax),
                 self.calib.is_some(),
+                self.mme_wave_enabled,
                 &self.elf_hashes,
             );
             let mut r = gb
@@ -3566,6 +3791,13 @@ impl Qwen4Engine {
         // SAFETY: the compute stream belongs to `self.dev`.
         unsafe { self.dev.sync_stream(self.dev.compute_stream()) }
             .map_err(|e| format!("qwen4: sync compute stream: {e}"))
+    }
+
+    pub(super) fn disarm_mme_wave(&mut self) -> Result<(), String> {
+        if let Some(mme_rt) = self.mme_wave.as_mut() {
+            mme_rt.disarm(&self.dev)?;
+        }
+        Ok(())
     }
 
     /// Zeroes the buffer of every state pair that a request's first pass (parity `false`) reads.
@@ -4020,6 +4252,44 @@ impl Qwen4Engine {
         st.h2d_ms += self.upload_step_inputs_prefetched(slice, st.pos as u64, &extra, &st.ple_bufs)?;
         let t_l = Instant::now();
 
+        if let Some(mme_rt) = self.mme_wave.as_mut() {
+            if mme_moe::mme_wave_bf16_eligible(&self.spec, true, false, t) {
+                let tr = &self.tiles[&t];
+                let mut aux_zero: Vec<&CompiledRecipe> = vec![&tr.embed, &tr.hc_expand];
+                if let Some(tap) = tr.tap.as_ref() {
+                    aux_zero.push(tap);
+                }
+                let is_full: Vec<bool> = (0..n_layers)
+                    .map(|l| self.spec.is_full_attention_layer(l))
+                    .collect();
+                let reset_bindings = self.addrs.layer_bindings(
+                    &self.head_t1,
+                    0,
+                    st.parity,
+                    &[("R_last", st.last.0)],
+                )?;
+                let head_t1 = &self.head_t1;
+                mme_rt.arm_prefill_tile(
+                    &self.dev,
+                    &self.ple_layers,
+                    tr.ple.as_ref(),
+                    &tr.gdn,
+                    &tr.qsa[&nch_run],
+                    &aux_zero,
+                    &is_full,
+                    t,
+                    self.spec.experts_per_tok,
+                    |dev| {
+                        head_t1
+                            .launch_checked(dev, &reset_bindings)
+                            .map_err(|e| format!("launch {} for wd_seq reset: {e}", head_t1.name))
+                    },
+                )?;
+            } else {
+                mme_rt.disarm(&self.dev)?;
+            }
+        }
+
         let pi = usize::from(st.parity);
         let active_lane = self.lanes.as_ref().map_or(0, |rt| rt.active);
         let mut cur = 0usize;
@@ -4248,6 +4518,7 @@ impl Qwen4Engine {
         let t_sync_end = Instant::now();
         self.sync()?;
         st.sync_ms += t_sync_end.elapsed().as_secs_f64() * 1000.0;
+        self.disarm_mme_wave()?;
         st.launches += 1;
         if self.verbose {
             eprintln!(
@@ -4535,6 +4806,14 @@ impl Qwen4Engine {
             let off_next = off_emitted + (rows * 4).div_ceil(IO_ALIGN) * IO_ALIGN;
             let off_gate = off_next + (block * 4).div_ceil(IO_ALIGN) * IO_ALIGN;
             let t_step = Instant::now();
+            if let Some(mme_rt) = self.mme_wave.as_mut() {
+                mme_rt.arm_monolithic(
+                    &self.dev,
+                    &width.step,
+                    rows as u64,
+                    self.spec.experts_per_tok,
+                )?;
+            }
             width
                 .step
                 .launch_prepared(&self.dev, &width.launches[usize::from(parity)])
@@ -4966,6 +5245,14 @@ impl Qwen4Engine {
             self.live.launch_begin_with(readout::step_key(1, false), || {
                 readout::step(&self.spec, self.lmax, self.nch)
             });
+            if let Some(mme_rt) = self.mme_wave.as_mut() {
+                mme_rt.arm_monolithic(
+                    &self.dev,
+                    &self.decode_step,
+                    1,
+                    self.spec.experts_per_tok,
+                )?;
+            }
             self.decode_step
                 .launch_prepared(&self.dev, &self.decode_launches[usize::from(parity)])
                 .map_err(|e| format!("launch {}: {e}", self.decode_step.name))?;

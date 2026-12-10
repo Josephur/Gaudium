@@ -191,6 +191,93 @@ pub fn hash_tpc_elf_normalized(elf: &[u8]) -> String {
     normalized_elf_digest(elf).unwrap_or_else(|| sha256_hex(elf))
 }
 
+/// Extracts the `.text` section from a little-endian ELF32/ELF64 TPC kernel object and returns
+/// its lowercase SHA-256 hex digest. Used to bind `KERNEL_BASE_ADDRESS` program-data blobs inside
+/// compiled Synapse `.recipe` files directly to the trusted on-disk kernel binaries.
+pub fn elf_text_sha256_hex(elf: &[u8]) -> Result<String, String> {
+    if elf.len() < 16 || &elf[0..4] != b"\x7fELF" || elf[5] != 1 {
+        return Err("not a little-endian ELF file".into());
+    }
+    let wide = match elf[4] {
+        1 => false,
+        2 => true,
+        other => return Err(format!("unsupported ELF class {other}")),
+    };
+    let rd = |off: usize, n: usize| -> Result<u64, String> {
+        let end = off
+            .checked_add(n)
+            .ok_or_else(|| "ELF offset overflow".to_string())?;
+        let b = elf
+            .get(off..end)
+            .ok_or_else(|| "ELF truncated".to_string())?;
+        let mut v = [0u8; 8];
+        v[..n].copy_from_slice(b);
+        Ok(u64::from_le_bytes(v))
+    };
+    let w = if wide { 8 } else { 4 };
+    let shoff_off = 24 + 2 * w;
+    let half_off = shoff_off + w + 4;
+    let e_shoff = usize::try_from(rd(shoff_off, w)?).map_err(|_| "ELF e_shoff overflow")?;
+    let e_shentsize = rd(half_off + 6, 2)? as usize;
+    let e_shnum = rd(half_off + 8, 2)? as usize;
+    let e_shstrndx = rd(half_off + 10, 2)? as usize;
+    let min_shentsize = if wide { 64 } else { 40 };
+    if e_shentsize < min_shentsize || e_shnum == 0 || e_shstrndx >= e_shnum {
+        return Err("invalid ELF section table".into());
+    }
+    let sec_fields = |i: usize| -> Result<(u64, u64, usize, usize), String> {
+        let h = e_shoff
+            .checked_add(
+                i.checked_mul(e_shentsize)
+                    .ok_or_else(|| "ELF section offset overflow".to_string())?,
+            )
+            .ok_or_else(|| "ELF section offset overflow".to_string())?;
+        let name = rd(h, 4)?;
+        let ty = rd(h + 4, 4)?;
+        let off = usize::try_from(rd(h + 8 + 2 * w, w)?).map_err(|_| "ELF sh_offset overflow")?;
+        let size = usize::try_from(rd(h + 8 + 3 * w, w)?).map_err(|_| "ELF sh_size overflow")?;
+        Ok((name, ty, off, size))
+    };
+    let (_, str_ty, str_off, str_size) = sec_fields(e_shstrndx)?;
+    if str_ty == 8 {
+        return Err("ELF .shstrtab is SHT_NOBITS".into());
+    }
+    let str_end = str_off
+        .checked_add(str_size)
+        .ok_or_else(|| "ELF .shstrtab overflow".to_string())?;
+    let shstrtab = elf
+        .get(str_off..str_end)
+        .ok_or_else(|| "ELF .shstrtab out of bounds".to_string())?;
+    let mut found: Option<String> = None;
+    for i in 0..e_shnum {
+        let (name_off, ty, off, size) = sec_fields(i)?;
+        let noff = usize::try_from(name_off).map_err(|_| "ELF section name offset overflow")?;
+        let rest = shstrtab
+            .get(noff..)
+            .ok_or_else(|| "ELF section name out of bounds".to_string())?;
+        let nul = rest
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or_else(|| "ELF section name missing NUL".to_string())?;
+        if &rest[..nul] == b".text" {
+            if ty == 8 || size == 0 {
+                return Err("ELF .text section is empty or SHT_NOBITS".into());
+            }
+            if found.is_some() {
+                return Err("ELF contains multiple .text sections".into());
+            }
+            let end = off
+                .checked_add(size)
+                .ok_or_else(|| "ELF .text range overflow".to_string())?;
+            let text = elf
+                .get(off..end)
+                .ok_or_else(|| "ELF .text out of bounds".to_string())?;
+            found = Some(sha256_hex(text));
+        }
+    }
+    found.ok_or_else(|| "ELF missing .text section".into())
+}
+
 fn normalized_elf_digest(elf: &[u8]) -> Option<String> {
     if elf.len() < 16 || &elf[0..4] != b"\x7fELF" || elf[5] != 1 {
         return None; // not ELF, or not little-endian
@@ -1033,5 +1120,44 @@ mod tests {
         assert!(in_use_registry().lock().unwrap().contains(&rw_stem));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn elf_text_sha256_extracts_exact_text_section() {
+        // Minimal little-endian ELF32 with null, .text, and .shstrtab sections.
+        let text = b"\x01\x02\x03\x04\xde\xad\xbe\xef";
+        let shstrtab = b"\0.text\0.shstrtab\0";
+        let text_off = 52usize;
+        let str_off = text_off + text.len();
+        let shoff = str_off + shstrtab.len();
+        let mut elf = vec![0u8; shoff + 3 * 40];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 1; // ELF32
+        elf[5] = 1; // little-endian
+        elf[32..36].copy_from_slice(&(shoff as u32).to_le_bytes()); // e_shoff
+        elf[46..48].copy_from_slice(&40u16.to_le_bytes()); // e_shentsize
+        elf[48..50].copy_from_slice(&3u16.to_le_bytes()); // e_shnum
+        elf[50..52].copy_from_slice(&2u16.to_le_bytes()); // e_shstrndx
+        elf[text_off..text_off + text.len()].copy_from_slice(text);
+        elf[str_off..str_off + shstrtab.len()].copy_from_slice(shstrtab);
+        // Section 1: .text (SHT_PROGBITS = 1)
+        let s1 = shoff + 40;
+        elf[s1..s1 + 4].copy_from_slice(&1u32.to_le_bytes());
+        elf[s1 + 4..s1 + 8].copy_from_slice(&1u32.to_le_bytes());
+        elf[s1 + 16..s1 + 20].copy_from_slice(&(text_off as u32).to_le_bytes());
+        elf[s1 + 20..s1 + 24].copy_from_slice(&(text.len() as u32).to_le_bytes());
+        // Section 2: .shstrtab (SHT_STRTAB = 3)
+        let s2 = shoff + 80;
+        elf[s2..s2 + 4].copy_from_slice(&7u32.to_le_bytes());
+        elf[s2 + 4..s2 + 8].copy_from_slice(&3u32.to_le_bytes());
+        elf[s2 + 16..s2 + 20].copy_from_slice(&(str_off as u32).to_le_bytes());
+        elf[s2 + 20..s2 + 24].copy_from_slice(&(shstrtab.len() as u32).to_le_bytes());
+
+        assert_eq!(elf_text_sha256_hex(&elf).unwrap(), sha256_hex(text));
+        assert!(elf_text_sha256_hex(b"not an elf").is_err());
+        // Changing .text type to SHT_NOBITS (8) must fail.
+        let mut nobits = elf.clone();
+        nobits[s1 + 4..s1 + 8].copy_from_slice(&8u32.to_le_bytes());
+        assert!(elf_text_sha256_hex(&nobits).is_err());
     }
 }

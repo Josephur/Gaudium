@@ -9,5 +9,6 @@
 
 pub mod cores;
 pub mod layout;
+pub mod recipe_map;
 pub mod selftest;
 pub mod start;

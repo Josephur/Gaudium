@@ -749,3 +749,11 @@ $(KDIR)/moe_ar4_expandd_gaudi2.o: $(TPC_SRC)/moe_ar_expand_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DBITS=4 -DDST -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/moe_ar2_expand_gaudi2.o $(KDIR)/moe_ar3_expand_gaudi2.o $(KDIR)/moe_ar4_expand_gaudi2.o \
   $(KDIR)/moe_ar2_expandd_gaudi2.o $(KDIR)/moe_ar3_expandd_gaudi2.o $(KDIR)/moe_ar4_expandd_gaudi2.o
+# ---- Wave MME routed-MoE planner & fused SwiGLU (G2CF_MME_INDIRECT_V1, libgaudium_mme.so)
+$(KDIR)/moe_wave_plan_gaudi2.o: $(TPC_SRC)/moe_wave_gaudi2.c $(TPC_SRC)/moe_w4_common.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DWAVE_PLAN -x c++ -c $(notdir $<) -o $@
+$(KDIR)/moe_wave_swiglu_gaudi2.o: $(TPC_SRC)/moe_wave_gaudi2.c $(TPC_SRC)/moe_w4_common.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DWAVE_SWIGLU -x c++ -c $(notdir $<) -o $@
+KERNEL_OBJS += $(KDIR)/moe_wave_plan_gaudi2.o $(KDIR)/moe_wave_swiglu_gaudi2.o
+$(KDIR)/libgaudium_mme.so: $(GLUE_SRC)/mme_glue.cpp $(GLUE_SRC)/elf_record.inc | $(KDIR)
+	$(CXX) -O2 -std=c++17 -fPIC -shared -I$(HABANA_INC) $< -o $@

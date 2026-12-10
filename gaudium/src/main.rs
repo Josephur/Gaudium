@@ -235,7 +235,12 @@ fn print_usage() {
          \x20                       SCAL_CFG_OVERRIDE_PATH (composes cleanly with --nic-firmware and\n\
          \x20                       existing pool patches; conflicting edits on that cluster are\n\
          \x20                       refused). Starts in MODE_PASSTHROUGH and restores MODE_PASSTHROUGH\n\
-         \x20                       on device teardown\n\
+         \x20                       on device teardown. On eligible BF16 Qwen4-MoE models (when\n\
+         \x20                       libgaudium_mme.so is present and max decode batch <= 64),\n\
+         \x20                       requires CAP_WAIT_VIRT_TPC_SOB (refusing older images lacking\n\
+         \x20                       it) and enables Wave MME routed-MoE scheduling for decode (K=0,\n\
+         \x20                       batched, and speculative steps) and small prefill tiles\n\
+         \x20                       (T <= 64); wider BF16 prefill tiles stay on native moe_bf16\n\
          \x20 --context-radar       Opt-in (default: off; needs --nic-firmware). One NIC core keeps\n\
          \x20                       a summary of every chunk of the context (the summed keys of one\n\
          \x20                       attention layer) and, for each decode step, scores the step's\n\

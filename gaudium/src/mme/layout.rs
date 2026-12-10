@@ -44,6 +44,7 @@ pub const CAP_COND_SKIP: u32 = 1 << 2;
 pub const CAP_FP8_BIAS: u32 = 1 << 3;
 pub const CAP_ROUTER_IDX: u32 = 1 << 4;
 pub const CAP_ROUTER_SYNC: u32 = 1 << 5;
+pub const CAP_WAIT_VIRT_TPC_SOB: u32 = 1 << 6;
 pub const CAP_REQUIRED: u32 = CAP_PASSTHROUGH | CAP_INDIRECT_V1 | CAP_COND_SKIP | CAP_ROUTER_IDX;
 
 /// Operating modes (`ctrl.mode`).
@@ -56,10 +57,12 @@ pub const FLAG_RESET_ON_ALLOC_BARRIER: u32 = 1 << 0;
 pub const FLAG_RESET_ON_DISPATCH_ECB: u32 = 1 << 1;
 pub const FLAG_INV_DCACHE_PER_ENTRY: u32 = 1 << 2;
 pub const FLAG_ROUTER_SYNC_SOB: u32 = 1 << 3;
+pub const FLAG_WAIT_VIRT_TPC_SOB: u32 = 1 << 4;
 pub const FLAG_ALL_KNOWN: u32 = FLAG_RESET_ON_ALLOC_BARRIER
     | FLAG_RESET_ON_DISPATCH_ECB
     | FLAG_INV_DCACHE_PER_ENTRY
-    | FLAG_ROUTER_SYNC_SOB;
+    | FLAG_ROUTER_SYNC_SOB
+    | FLAG_WAIT_VIRT_TPC_SOB;
 
 /// Firmware lifecycle states (`ctrl.state`).
 pub const STATE_BOOT: u32 = 0;

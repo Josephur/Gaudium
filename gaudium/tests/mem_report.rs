@@ -584,6 +584,27 @@ fn every_model_family_has_an_itemised_mem_report() {
                 assert!(report_gate.part_bytes("vision") > 0);
                 assert!(report_gate.part_bytes("verify") > 0);
 
+                // Wave MME BF16 routed-MoE (`--mme-firmware`) + DFlash2 + vision tower
+                let (report_mmew, total_mmew) = qwen4::hbm_plan_report_mme_wave(
+                    &spec,
+                    4096,
+                    64,
+                    Q4PlanReportMode::DFlash2 {
+                        dc: &dc,
+                        widths: &[1, 3],
+                        mtp_gate: false,
+                    },
+                    Some(&tower),
+                )
+                .unwrap();
+                assert_complete_report(
+                    "Qwen4Moe mme-wave+dflash2+vision",
+                    &report_mmew,
+                    total_mmew,
+                );
+                assert!(report_mmew.part_bytes("mme-wave") > 0);
+                assert!(report_mmew.part_bytes("target-moe") > 0);
+
                 spec.moe_routed = false;
                 let (report_dense, total_dense) = qwen4::hbm_plan_report(&spec, 4096, 64).unwrap();
                 assert_complete_report("Qwen4Moe dense", &report_dense, total_dense);

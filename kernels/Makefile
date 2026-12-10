@@ -23,9 +23,9 @@ HABANA_INC ?= /usr/include/habanalabs
 
 include $(TPC_SRC)/kernels.mk
 
-all: $(KERNEL_OBJS) $(KDIR)/libgaudium_tpc.so $(KDIR)/libgaudium_ga.so $(KDIR)/libgaudium_st.so $(KDIR)/libgaudium_ik.so $(KDIR)/libgaudium_sp.so
+all: $(KERNEL_OBJS) $(KDIR)/libgaudium_tpc.so $(KDIR)/libgaudium_ga.so $(KDIR)/libgaudium_st.so $(KDIR)/libgaudium_ik.so $(KDIR)/libgaudium_sp.so $(KDIR)/libgaudium_mme.so
 
-glue: $(KDIR)/libgaudium_tpc.so $(KDIR)/libgaudium_ga.so $(KDIR)/libgaudium_st.so $(KDIR)/libgaudium_ik.so $(KDIR)/libgaudium_sp.so
+glue: $(KDIR)/libgaudium_tpc.so $(KDIR)/libgaudium_ga.so $(KDIR)/libgaudium_st.so $(KDIR)/libgaudium_ik.so $(KDIR)/libgaudium_sp.so $(KDIR)/libgaudium_mme.so
 
 QWEN3_OBJS := \
   $(KDIR)/attn128_prep_g8q4_gaudi2.o \

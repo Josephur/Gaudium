@@ -14,6 +14,7 @@ pub mod inkling2;
 pub mod insight;
 pub mod lm_head;
 pub mod mem_report;
+pub mod mme_moe;
 pub mod mock;
 pub mod moe;
 pub mod moe_autoround;

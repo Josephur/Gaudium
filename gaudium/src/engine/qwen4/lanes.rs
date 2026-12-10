@@ -36,10 +36,18 @@ use crate::synapse::graph::{CompiledRecipe, GraphBuilder, PreparedLaunch};
 use crate::synapse::recipe_cache::RecipeCache;
 
 use super::graphs::{
-    build_q4_batched_decode_step_graph_with, build_q4_spec_dflash2_mtp_gate_step_graph_slots,
-    build_q4_spec_dflash2_step_graph_slots, q4_batched_step_name, q4_spec_df2_step_name,
+    build_q4_batched_decode_step_graph_mode, build_q4_spec_dflash2_mtp_gate_step_graph_slots_mode,
+    build_q4_spec_dflash2_step_graph_slots_mode, q4_batched_step_name_mode,
+    q4_spec_df2_step_name_mode,
 };
-use super::mtp::{self, build_q4_spec_mtp_step_graph_slots, q4_spec_mtp_step_name};
+#[cfg(test)]
+use super::graphs::{
+    build_q4_batched_decode_step_graph_with, build_q4_spec_dflash2_mtp_gate_step_graph_slots,
+    build_q4_spec_dflash2_step_graph_slots,
+};
+use super::mtp::{self, build_q4_spec_mtp_step_graph_slots_mode, q4_spec_mtp_step_name_mode};
+#[cfg(test)]
+use super::mtp::build_q4_spec_mtp_step_graph_slots;
 use super::{classify_step, mib, planned_bytes, BufKind, Q4Drafter, Qwen4Engine};
 
 /// Maximum prepared batched launches kept per engine before clearing.
@@ -137,6 +145,7 @@ pub(super) struct Q4LaneFamily {
     pub fp8: bool,
     pub gdn_fast: bool,
     pub replay: bool,
+    pub mme_wave: bool,
     pub ks: Vec<u64>,
     pub draft: Option<Q4LaneDraftCfg>,
 }
@@ -198,14 +207,28 @@ impl Q4LaneFamily {
 
     pub fn name(&self, key: &Q4StepKey) -> String {
         match &key.0 {
-            Q4StepKind::K0 { b, sampled } => q4_batched_step_name(*b, key.1, *sampled, self.fp8),
+            Q4StepKind::K0 { b, sampled } => {
+                q4_batched_step_name_mode(*b, key.1, *sampled, self.fp8, self.mme_wave)
+            }
             Q4StepKind::Spec { widths, replay } => match &self.draft {
-                Some(Q4LaneDraftCfg::DFlash2 { cfg, mtp_gate }) => {
-                    q4_spec_df2_step_name(widths, key.1, *mtp_gate, cfg.nvd, *replay, self.fp8)
-                }
-                Some(Q4LaneDraftCfg::Mtp { cfg }) => {
-                    q4_spec_mtp_step_name(widths, key.1, cfg.kd, cfg.nvd, *replay, self.fp8)
-                }
+                Some(Q4LaneDraftCfg::DFlash2 { cfg, mtp_gate }) => q4_spec_df2_step_name_mode(
+                    widths,
+                    key.1,
+                    *mtp_gate,
+                    cfg.nvd,
+                    *replay,
+                    self.fp8,
+                    self.mme_wave,
+                ),
+                Some(Q4LaneDraftCfg::Mtp { cfg }) => q4_spec_mtp_step_name_mode(
+                    widths,
+                    key.1,
+                    cfg.kd,
+                    cfg.nvd,
+                    *replay,
+                    self.fp8,
+                    self.mme_wave,
+                ),
                 None => unreachable!("spec key requires drafter"),
             },
         }
@@ -220,19 +243,20 @@ impl Q4LaneFamily {
     ) -> GraphBuilder {
         let nch = key.1;
         match &key.0 {
-            Q4StepKind::K0 { b, sampled } => build_q4_batched_decode_step_graph_with(
+            Q4StepKind::K0 { b, sampled } => build_q4_batched_decode_step_graph_mode(
                 spec,
                 lmax,
                 nch,
                 *b,
                 self.gdn_fast,
                 *sampled,
+                self.mme_wave,
                 elf_hashes,
             ),
             Q4StepKind::Spec { widths, replay } => match &self.draft {
                 Some(Q4LaneDraftCfg::DFlash2 { cfg, mtp_gate }) => {
                     if *mtp_gate {
-                        build_q4_spec_dflash2_mtp_gate_step_graph_slots(
+                        build_q4_spec_dflash2_mtp_gate_step_graph_slots_mode(
                             spec,
                             cfg,
                             lmax,
@@ -241,10 +265,11 @@ impl Q4LaneFamily {
                             cfg.block,
                             self.gdn_fast,
                             *replay,
+                            self.mme_wave,
                             elf_hashes,
                         )
                     } else {
-                        build_q4_spec_dflash2_step_graph_slots(
+                        build_q4_spec_dflash2_step_graph_slots_mode(
                             spec,
                             cfg,
                             lmax,
@@ -253,11 +278,12 @@ impl Q4LaneFamily {
                             cfg.block,
                             self.gdn_fast,
                             *replay,
+                            self.mme_wave,
                             elf_hashes,
                         )
                     }
                 }
-                Some(Q4LaneDraftCfg::Mtp { cfg }) => build_q4_spec_mtp_step_graph_slots(
+                Some(Q4LaneDraftCfg::Mtp { cfg }) => build_q4_spec_mtp_step_graph_slots_mode(
                     spec,
                     lmax,
                     nch,
@@ -267,6 +293,7 @@ impl Q4LaneFamily {
                     cfg.nvd,
                     self.gdn_fast,
                     *replay,
+                    self.mme_wave,
                     elf_hashes,
                 ),
                 None => unreachable!("spec key requires drafter"),
@@ -699,6 +726,8 @@ fn collect_step_act_specs(
         let gb = family.graph(spec, lmax, &key, elf_hashes);
         for (name, _dt, _dims, bytes) in gb.persistent_tensor_specs() {
             if (weights(&name) && name != "df_nofix")
+                || crate::engine::mme_moe::mme_wave_sentinel_base(&name).is_some()
+                || crate::engine::mme_moe::is_mme_wave_ctrl_tensor(&name)
                 || crate::engine::sampler::is_sampler_param(&name)
                 || is_q4_slot_bound(&name)
                 || is_batched_io_global(&name)
@@ -1049,6 +1078,23 @@ pub(super) fn allocate_and_init(
     for (name, &addr) in &addrs.weights {
         if name != "df_nofix" {
             base.insert(name.clone(), addr);
+        }
+    }
+    if let (Some(rtr), Some(meta)) = (addrs.mme_wave_rtr, addrs.mme_wave_meta) {
+        base.insert("mme_rtr_in".to_string(), rtr);
+        let mut l = 0usize;
+        while let (Some(&w12), Some(&w3)) = (
+            addrs.weights.get(&format!("L{l}_EW12")),
+            addrs.weights.get(&format!("L{l}_EW3")),
+        ) {
+            base.insert(format!("L{l}_EW12_s0"), w12);
+            base.insert(format!("L{l}_EW3_s0"), w3);
+            base.insert(format!("L{l}_mme_rtr"), rtr);
+            base.insert(
+                format!("L{l}_mme_meta"),
+                meta + (l as u64) * crate::engine::mme_moe::WAVE_META_STRIDE_BYTES,
+            );
+            l += 1;
         }
     }
     base.insert("ids".to_string(), io_ids);
@@ -1846,6 +1892,7 @@ fn finish_prefill(
         run.observe_cancel();
 
         if !run.done() && run.use_spec {
+            eng.disarm_mme_wave()?;
             let first = run.cur_tok;
             let prompt_len = run.prompt_len;
             let mut sr = eng.spec_rt.take().expect("drafter");
@@ -2407,6 +2454,14 @@ fn step_k0(
     let launched = Instant::now();
     {
         let rt = eng.lanes.as_ref().expect("lanes");
+        if let Some(mme_rt) = eng.mme_wave.as_mut() {
+            mme_rt.arm_monolithic(
+                &eng.dev,
+                &rt.recipes[&key],
+                b,
+                eng.spec.experts_per_tok,
+            )?;
+        }
         rt.recipes[&key]
             .launch_prepared(&eng.dev, &rt.launches[&lk])
             .map_err(|e| format!("launch {}: {e}", rt.family.name(&key)))?;
@@ -2561,7 +2616,16 @@ fn spec_launch(
     }
 
     let lk = launch_key(&key, &ids, parities);
+    let total_rows: u64 = lanes.iter().map(|&(_, w)| w).sum();
     let rt = eng.lanes.as_mut().expect("lanes");
+    if let Some(mme_rt) = eng.mme_wave.as_mut() {
+        mme_rt.arm_monolithic(
+            &eng.dev,
+            &rt.recipes[&key],
+            total_rows,
+            eng.spec.experts_per_tok,
+        )?;
+    }
     let event = rt.next_event;
     if let Some((ev, _)) = rt.events.get(event) {
         ev.record_compute(&eng.dev)
@@ -3367,6 +3431,7 @@ mod tests {
             fp8,
             gdn_fast: true,
             replay,
+            mme_wave: false,
             ks,
             draft,
         }
@@ -4665,6 +4730,7 @@ mod tests {
             fp8: false,
             gdn_fast: true,
             replay: false,
+            mme_wave: false,
             ks: vec![1, 3, 7],
             draft: None,
         };
@@ -4736,6 +4802,7 @@ mod tests {
                 fp8: true,
                 gdn_fast: true,
                 replay,
+                mme_wave: false,
                 ks: vec![7],
                 draft: Some(draft.clone()),
             };

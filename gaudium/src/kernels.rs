@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::synapse::recipe_cache::{hash_tpc_elf_normalized, sha256_hex};
+use crate::synapse::recipe_cache::{elf_text_sha256_hex, hash_tpc_elf_normalized, sha256_hex};
 
 /// Default Intel Gaudi SDK built-in TPC kernel library path.
 pub const DEFAULT_SDK_TPC_LIB: &str = "/usr/lib/habanalabs/libtpc_kernels.so";
@@ -204,6 +204,8 @@ const STATIC_ELF_VARS: &[(&str, &str)] = &[
     ("GAUDIUM_MSWIGLU_ELF", "moe_mswiglu_gaudi2.o"),
     ("GAUDIUM_MGATHER_ELF", "moe_mgather_gaudi2.o"),
     ("GAUDIUM_MCOMB_ELF", "moe_mcomb_gaudi2.o"),
+    ("GAUDIUM_MWPLAN_ELF", "moe_wave_plan_gaudi2.o"),
+    ("GAUDIUM_MWSWIGLU_ELF", "moe_wave_swiglu_gaudi2.o"),
     // QSA & hyper-connection / PLE
     ("GAUDIUM_HCNORM_ELF", "hc_norm_gaudi2.o"),
     ("GAUDIUM_HCMIX_ELF", "hc_mix_gaudi2.o"),
@@ -403,6 +405,9 @@ pub const INKLING2_GLUE: &str = "libgaudium_ik.so";
 /// Glue plugin of the speculation kernels added after the step glue (`kernels/glue/sp_glue.cpp`).
 pub const SPEC_GLUE: &str = "libgaudium_sp.so";
 
+/// Glue plugin of the Wave MME routed-MoE kernels (`kernels/glue/mme_glue.cpp`).
+pub const MME_GLUE: &str = "libgaudium_mme.so";
+
 /// Resolved kernel & glue environment for a Gaudium run.
 #[derive(Debug, Clone)]
 pub struct KernelEnv {
@@ -450,6 +455,10 @@ impl KernelEnv {
         let sp_glue = kernels_dir.join(SPEC_GLUE);
         if sp_glue.is_file() {
             gc_parts.push(sp_glue.to_string_lossy().into_owned());
+        }
+        let mme_glue = kernels_dir.join(MME_GLUE);
+        if mme_glue.is_file() {
+            gc_parts.push(mme_glue.to_string_lossy().into_owned());
         }
         if let Ok(existing) = std::env::var("GC_KERNEL_PATH") {
             for part in existing.split(':').filter(|s| !s.is_empty()) {
@@ -522,6 +531,21 @@ impl KernelEnv {
         std::fs::read(&p)
             .map(|raw| (name.to_string(), sha256_hex(&raw)))
             .map_err(|e| format!("read {}: {e}", p.display()))
+    }
+
+    /// Returns the SHA-256 hex digest of the `.text` section of one required `GAUDIUM_*_ELF`
+    /// kernel object (used to verify TPC `KERNEL_BASE_ADDRESS` program-data blobs inside compiled
+    /// Synapse `.recipe` files).
+    pub fn elf_text_hash(&self, env_var: &str) -> Result<String, String> {
+        let p = self.present_elfs.get(env_var).ok_or_else(|| {
+            format!(
+                "required kernel ELF {env_var} not found in {}",
+                self.kernels_dir.display()
+            )
+        })?;
+        let raw = std::fs::read(p).map_err(|e| format!("read {}: {e}", p.display()))?;
+        elf_text_sha256_hex(&raw)
+            .map_err(|e| format!("extract .text digest from {}: {e}", p.display()))
     }
 
     /// Computes normalized SHA-256 hashes for the glue `.so`(s) and every requested `GAUDIUM_*_ELF`
