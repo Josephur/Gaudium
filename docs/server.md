@@ -58,7 +58,7 @@ API, the live event stream the Web UI draws from, and the Web UI itself (`ui.md`
 | `GET /gaudium/requests` | yes | the recent requests, with `--debug-endpoints` only (404 otherwise) |
 | `GET /gaudium/ui` | yes | what the Web UI needs to know: `{"root","gaudium":"/","events":true,"files":0|1}` |
 | `GET /gaudium/a2ui` | yes | the interactive-interface (A2UI) capability (`--a2ui`) |
-| `GET /gaudium/insight/passage?from&to[&job]` | yes | the text of a span of the last NIC-core readout request's context (`context-radar.md`) |
+| `GET /gaudium/insight/passage?from&to[&job]` | yes | the text of a span of a NIC-core readout request's context, by its `job` (the last 8 are kept; `context-radar.md`) |
 | `POST /v1/files`; `GET /v1/files`; `GET`, `DELETE /v1/files/{id}`[`/content`] | yes | the Files API (`--files-dir`, `files-api.md`) |
 | `/cors-proxy` (any method), `GET /gaudium/proxy` | yes | the MCP proxy and its status (`--mcp-proxy`, `mcp-proxy-https.md`) |
 | any other `GET` / `HEAD` | never | a Web UI file (`--ui-dir`, default `./ui`) |
@@ -103,7 +103,7 @@ Extensions:
 | `gaudium_return_tokens` | the reply's `gaudium.tokens` lists the generated token ids (exactness checks between runs) |
 | `gaudium_loop_guard` | the repetition guard of this request (section 7.9): `false` turns it off, `true` turns it on, `{"repeats": R, "tokens": T}` sets its thresholds |
 | `gaudium_ghost` | streamed chunks carry the drafts of each speculative step (`ghost-drafts.md`) |
-| `gaudium_insight` | streamed chunks carry the NIC-core readouts (`context-radar.md`, `mind-reader.md`) |
+| `gaudium_insight` | streamed chunks carry the NIC-core readouts of this request only, or the reason a step gives none (`unavailable`; `context-radar.md`, `mind-reader.md`) |
 | `gaudium_a2ui` | the client's A2UI renderer (`--a2ui`): the model may answer with an interactive interface |
 | `gaudium_hidden_tools` | tools the template renders but the reply does not report as calls (used by the Messages translation) |
 

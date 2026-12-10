@@ -222,8 +222,13 @@ fn print_usage() {
          \x20                       (\"gaudium_insight\": true, as the Web UI does) gets the scores on\n\
          \x20                       its stream; the Web UI draws them as a minimap of the context.\n\
          \x20                       The scores are a similarity of the queries to each chunk as a\n\
-         \x20                       whole, not the model's attention. Qwen3 engine, one lane, the\n\
-         \x20                       non-speculative loops and the DSpine verify loop; BF16 and FP8\n\
+         \x20                       whole, not the model's attention. Engines whose step taps are\n\
+         \x20                       described (Qwen3 and Qwen3.5 dense and MoE; Qwen4-MoE, Gemma 4\n\
+         \x20                       and Inkling 2 are pending, #353): every decode loop of one\n\
+         \x20                       stream (greedy, sampled, on-card sampler, pipelined, every\n\
+         \x20                       drafter's verify, trees, prompt lookup); with --parallel above\n\
+         \x20                       1 the summaries are split between the lanes and a lane's steps\n\
+         \x20                       say on the stream that they give no readout yet. BF16 and FP8\n\
          \x20                       K/V. A model that cannot take it is refused, or, on a server of\n\
          \x20                       several models, loaded with the radar off (/props and the Web\n\
          \x20                       UI say why). No compiled graph changes: the\n\
@@ -233,7 +238,7 @@ fn print_usage() {
          \x20 --context-radar-layer <l>\n\
          \x20                       The full-attention layer whose keys and queries the radar reads\n\
          \x20                       (default: the one nearest to four fifths of the depth)\n\
-         \x20 --mind-reader <probes file>\n\
+         \x20 --mind-reader <probes file> | <model id>=<probes file>\n\
          \x20                       Opt-in (default: off; needs --nic-firmware). One NIC core runs\n\
          \x20                       the file's linear probes on the hidden state of every generated\n\
          \x20                       token (the output rows of the layer the file names). A request\n\
@@ -244,8 +249,10 @@ fn print_usage() {
          \x20                       the model's state, not a view into it. Same loads as\n\
          \x20                       --context-radar (a model that cannot take it, or one the probes\n\
          \x20                       are not for, is handled the same way); no compiled graph\n\
-         \x20                       changes, tokens and speed\n\
-         \x20                       stay as they are (docs/mind-reader.md)\n\
+         \x20                       changes, tokens and speed stay as they are. A plain file is\n\
+         \x20                       for every model; <model id>=<file> (repeatable, one per id)\n\
+         \x20                       gives a model probes of its own, and a model with neither has\n\
+         \x20                       the mind reader off (/props says why) (docs/mind-reader.md)\n\
          \x20 --tap-capture <dir>   A tool for choosing layers and training probes (default: off;\n\
          \x20                       needs no firmware): the host reads the tensors named by\n\
          \x20                       --tap-capture-tensors back after every decode step and writes\n\
@@ -254,7 +261,8 @@ fn print_usage() {
          \x20                       (tools/nic_insight/taps.py reads the file). A process that\n\
          \x20                       loads an engine again (a server after an idle release or with\n\
          \x20                       another model) writes taps-2.bin, taps-3.bin, ... and leaves\n\
-         \x20                       the earlier files as they are. Slows decode\n\
+         \x20                       the earlier files as they are. One lane (--parallel 1). Slows\n\
+         \x20                       decode\n\
          \x20 --tap-capture-tensors <a,b,..>\n\
          \x20                       The step tensors to capture: L<l>_out (the output rows of layer\n\
          \x20                       l) and L<l>_qb (the query block of attention layer l)\n\

@@ -193,8 +193,13 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         ("gaudium_insight": true, as the Web UI does) gets the scores on
                         its stream; the Web UI draws them as a minimap of the context.
                         The scores are a similarity of the queries to each chunk as a
-                        whole, not the model's attention. Qwen3 engine, one lane, the
-                        non-speculative loops and the DSpine verify loop; BF16 and FP8
+                        whole, not the model's attention. Engines whose step taps are
+                        described (Qwen3 and Qwen3.5 dense and MoE; Qwen4-MoE, Gemma 4
+                        and Inkling 2 are pending, #353): every decode loop of one
+                        stream (greedy, sampled, on-card sampler, pipelined, every
+                        drafter's verify, trees, prompt lookup); with --parallel above
+                        1 the summaries are split between the lanes and a lane's steps
+                        say on the stream that they give no readout yet. BF16 and FP8
                         K/V. A model that cannot take it is refused, or, on a server of
                         several models, loaded with the radar off (/props and the Web
                         UI say why). No compiled graph changes: the
@@ -204,7 +209,7 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
   --context-radar-layer <l>
                         The full-attention layer whose keys and queries the radar reads
                         (default: the one nearest to four fifths of the depth)
-  --mind-reader <probes file>
+  --mind-reader <probes file> | <model id>=<probes file>
                         Opt-in (default: off; needs --nic-firmware). One NIC core runs
                         the file's linear probes on the hidden state of every generated
                         token (the output rows of the layer the file names). A request
@@ -215,8 +220,10 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         the model's state, not a view into it. Same loads as
                         --context-radar (a model that cannot take it, or one the probes
                         are not for, is handled the same way); no compiled graph
-                        changes, tokens and speed
-                        stay as they are (docs/mind-reader.md)
+                        changes, tokens and speed stay as they are. A plain file is
+                        for every model; <model id>=<file> (repeatable, one per id)
+                        gives a model probes of its own, and a model with neither has
+                        the mind reader off (/props says why) (docs/mind-reader.md)
   --tap-capture <dir>   A tool for choosing layers and training probes (default: off;
                         needs no firmware): the host reads the tensors named by
                         --tap-capture-tensors back after every decode step and writes
@@ -225,7 +232,8 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         (tools/nic_insight/taps.py reads the file). A process that
                         loads an engine again (a server after an idle release or with
                         another model) writes taps-2.bin, taps-3.bin, ... and leaves
-                        the earlier files as they are. Slows decode
+                        the earlier files as they are. One lane (--parallel 1). Slows
+                        decode
   --tap-capture-tensors <a,b,..>
                         The step tensors to capture: L<l>_out (the output rows of layer
                         l) and L<l>_qb (the query block of attention layer l)

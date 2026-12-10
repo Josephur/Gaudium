@@ -14,7 +14,13 @@ gaudium --no-comm-layer --nic-firmware eng_gaudium_nic.bin --mind-reader probes.
 
 | Option | Meaning |
 |---|---|
-| `--mind-reader <probes file>` | turn the mind reader on with this file's probes (needs `--nic-firmware`); taken before the mode |
+| `--mind-reader <probes file>` | turn the mind reader on with this file's probes for every model (needs `--nic-firmware`); taken before the mode |
+| `--mind-reader <model id>=<probes file>` | give the model `<model id>` probes of its own (repeatable, once per id); a model with no file of its own takes the plain file, and with neither it has the mind reader off and `/props` says why |
+
+A server of several models needs a probes file per model shape: probes are rows as long as one model's hidden
+state, so one file cannot serve two shapes. For example
+`--mind-reader qwen-27b=probes-27b.json --mind-reader qwen-35b=probes-35b.json`. Every file named is read at
+start, so a file that cannot be read fails the start, not the first request.
 
 ## What a probe is, and what it is not
 
@@ -105,14 +111,15 @@ after the weights were rounded to bytes.
   each hidden state into fixed point and multiplies it with every probe's row. The engine never waits: the
   report is a channel send, and a step's values are dropped and counted when the launch that writes its
   buffer again had been made before the core finished reading (`docs/context-radar.md`, "Scores").
-- **Where it runs.** As the context radar: the Qwen3 engine, one lane, the non-speculative loops of a greedy
-  request and the DSpine verify loop (greedy and sampled). A model that cannot take it (another engine, more
-  than one lane, another drafter, probes made for another model) is handled as for the radar: on a server of
-  several models it loads with the mind reader off and `/props` says why
+- **Where it runs.** As the context radar (`docs/context-radar.md`, "Where it runs" and "Lanes"): every
+  engine whose step taps are described (the Qwen3 engine today; Qwen4-MoE, Gemma 4 and Inkling 2 pending,
+  #353) and every decode loop of one stream, drafters, trees and prompt lookup included. A request served in
+  a lane (`--parallel` above 1) is told on its stream that the batched steps do not report yet. A model that
+  cannot take it (a pending engine, probes made for another shape, no probes file for it) is handled as for
+  the radar: on a server of several models it loads with the mind reader off and `/props` says why
   (`"mind_reader": {"enabled": false, "unavailable": "<why>"}`), while a process that serves that model alone
-  refuses the load with the message. A probes file that cannot be read fails the load. A sampled
-  request without a drafter runs on steps that are not reported: it gets no readouts. The readouts cover the
-  generated tokens, not the prompt.
+  refuses the load with the message. A probes file that cannot be read fails the start. The readouts cover
+  the generated tokens, not the prompt.
 
 ## On the wire
 

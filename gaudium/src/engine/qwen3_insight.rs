@@ -139,13 +139,6 @@ pub(super) fn first_rows(n: usize) -> Vec<u32> {
     (0..n as u32).collect()
 }
 
-/// A collected step of the single stream gives no readout, for `why`.
-pub(super) fn no_readout(eng: &mut Qwen3Engine, why: &str) {
-    if let Some(t) = eng.insight.as_mut() {
-        t.no_readout(0, why);
-    }
-}
-
 /// The single stream's request ends (`prompt_len` positions of prompt).
 pub(super) fn end_request_of(eng: &mut Qwen3Engine, _prompt_len: usize) -> Result<(), String> {
     let Some(t) = eng.insight.as_mut() else {

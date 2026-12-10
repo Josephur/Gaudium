@@ -400,7 +400,7 @@ def rd_lane_chunk_below_next(a, p, c):
 
 # promise: a lane's summary index never reaches the next lane's first one.
 # harm: two lanes would write the same summary of the table, and each minimap would show the other's context.
-# catches: a lane's range one summary longer than its share (rd_lane_chunk gives Nat.add(Nat.mul(lane, per), Nat.add(c, 1n)))
+# catches: lanes laid out one summary short of their share (rd_lane_chunk gives Nat.add(Nat.mul(lane, Nat.sub(per, 1n)), c))
 law rd_lane_chunk_apart:
   for +a: Nat
   for +p: Nat

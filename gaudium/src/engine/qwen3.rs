@@ -430,6 +430,12 @@ mod lp_rt;
 // step taps: what the features on the NIC cores and the capture read of a decode step
 #[path = "qwen3_insight.rs"]
 mod ins_rt;
+
+/// The step-tap description of a model this engine serves (`engine::insight::TapModel`): what
+/// the features on the NIC cores and the capture read of its decode steps.
+pub fn tap_model(spec: &ModelSpec, kv_dtype: crate::core::kv_cache::KvDtype) -> crate::engine::insight::TapModel {
+    ins_rt::tap_model(spec, kv_dtype)
+}
 #[path = "spec.rs"]
 pub mod spec;
 // [moe hook] routed-form prefill: the routed-experts recipe of a tile

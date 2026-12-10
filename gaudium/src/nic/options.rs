@@ -276,14 +276,17 @@ fn decide_with(several: bool, flag: &'static str, fit: v::NcFeature, shape_ok: b
 /// feature asked for is off for its models on a server of
 /// several models (and says so), and fails the load otherwise (`decide`); the capture, a tool,
 /// always fails it.
-pub fn untapped_engine(engine: &str) -> Result<(), String> {
+pub fn untapped_engine(family: crate::model_spec::ModelFamily) -> Result<(), String> {
+    let Some((engine, issue)) = crate::engine::insight::pending(family) else {
+        return Ok(());
+    };
     let o = get();
     if o.radar {
         decide(
             RADAR_FLAG,
             v::NcFeature::NfEngine,
             true,
-            format!("{RADAR_FLAG} is not supported by the {engine} engine yet: its step taps are not described (#353)"),
+            format!("{RADAR_FLAG} is not supported by the {engine} engine yet: its step taps are not described (#{issue})"),
         )?;
     }
     if o.asks_probes() {
@@ -291,7 +294,7 @@ pub fn untapped_engine(engine: &str) -> Result<(), String> {
             PROBES_FLAG,
             v::NcFeature::NfEngine,
             true,
-            format!("{PROBES_FLAG} is not supported by the {engine} engine yet: its step taps are not described (#353)"),
+            format!("{PROBES_FLAG} is not supported by the {engine} engine yet: its step taps are not described (#{issue})"),
         )?;
     }
     if o.watchdog {
@@ -300,7 +303,7 @@ pub fn untapped_engine(engine: &str) -> Result<(), String> {
             flag,
             v::NcFeature::NfEngine,
             true,
-            format!("{flag} is not supported by the {engine} engine yet: its step taps are not described (#353)"),
+            format!("{flag} is not supported by the {engine} engine yet: its step taps are not described (#{issue})"),
         )?;
     }
     if o.capture_dir.is_some() {
