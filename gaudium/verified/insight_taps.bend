@@ -554,3 +554,124 @@ law it_wd_fit_some:
 
 def it_wd_fit_some():
   {==}
+
+# promise: beside other models, a model whose shape does not fit a feature is served without it, never refused.
+# harm: one model the probes are not for would stop a whole server of several models from starting.
+# catches: it_use passes False{} for several (every unfit model fails the load)
+law it_use_several_unfit_off:
+  {N.nc_use_off(it_use(True{}, False{}, True{})) == True{} : Bool}
+
+def it_use_several_unfit_off():
+  {==}
+
+# promise: a feature whose core does not answer is never left off quietly: the load fails, also beside other models.
+# harm: a server would start with the readouts silently missing while the firmware is broken.
+# catches: it_feature's False{} case returns NfEngine{} (an unanswering core treated as a pending engine)
+law it_use_no_cores_refused:
+  for +s: Bool
+  for +v: Bool
+  {N.nc_use_off(it_use(False{}, s, v)) == False{} : Bool}
+
+def it_use_no_cores_refused(s, v):
+  match s v:
+    case True{} True{}:
+      {==}
+    case True{} False{}:
+      {==}
+    case False{} True{}:
+      {==}
+    case False{} False{}:
+      {==}
+
+# promise: two rows of a lane given to a core are two different rows of the step tensor, in the lane's order.
+# harm: a readout would be computed from one row read twice instead of the rows the step accepted.
+# catches: it_row gives Nat.max(row0, i) (every row below the lane's start read as its first)
+law it_lane_rows_apart:
+  for +r0: Nat
+  for +i: Nat
+  for +j: Nat
+  {Bool.and(Nat.is_lt(i, j), Nat.is_le(it_row(r0, j), it_row(r0, i))) == False{} : Bool}
+
+def it_lane_rows_apart(r0, i, j):
+  it_shift_excl(r0, j, i)
+
+# promise: the next lane's rows start no later than right after this lane's rows (slots lie one after the other).
+# harm: a lane's rows would be looked for past where the batched step put them, in the next lane's rows.
+# catches: a gap of one row between slots (it_next_row0 gives Nat.add(Nat.add(row0, width), 1n))
+law it_next_row0_no_gap:
+  for +r0: Nat
+  for +w: Nat
+  {Nat.is_lt(Nat.add(r0, w), it_next_row0(r0, w)) == False{} : Bool}
+
+def it_next_row0_no_gap(r0, w):
+  G.g_nat_lt_irrefl(Nat.add(r0, w))
+
+# promise: a step of exactly as many rows per query head as the core reads is given to the core.
+# catches: the limit compared with < (Nat.is_lt(trows, limit))
+law it_step_fits_at_limit:
+  for +m: Nat
+  {it_step_fits(m, m) == True{} : Bool}
+
+def it_step_fits_at_limit(m):
+  L.nat_le_refl(m)
+
+# promise: the watchdog is given rows only of a model with a hidden state and with layers.
+# harm: the core would be pointed at empty rows and report a scan of nothing as a clean step.
+# catches: an empty hidden state accepted (Nat.is_ge(hidden, 0n) in it_wd_fit)
+law it_wd_fit_needs_rows:
+  for +h: Nat
+  for +u: Nat
+  for +m: Nat
+  {Bool.and(it_wd_fit(h, u, m), Bool.or(Nat.is_eq(h, 0n), Nat.is_eq(u, 0n))) == False{} : Bool}
+
+def it_wd_fit_needs_rows(h, u, m):
+  match h u:
+    case 0n _:
+      {==}
+    case 1n+hp 0n:
+      N.nc_and_l(Nat.is_le(1n+hp, m), False{}, True{}, {==})
+    case 1n+hp 1n+up:
+      G.g_bool_and_false_r(it_wd_fit(1n+hp, 1n+up, m))
+
+# promise: a radar layer the firmware takes has kv heads, channels and query heads.
+# harm: the core would be configured for an empty head and every score would be zero or a division by zero.
+# catches: an empty head accepted (Nat.is_ge(dh, 0n) in rd_shape_ok)
+law rd_shape_ok_not_empty:
+  for +k: Nat
+  for +d: Nat
+  for +g: Nat
+  for +mk: Nat
+  for +mr: Nat
+  for +mg: Nat
+  {Bool.and(rd_shape_ok(k, d, g, mk, mr, mg), Bool.or(Nat.is_eq(k, 0n), Bool.or(Nat.is_eq(d, 0n), Nat.is_eq(g, 0n)))) == False{} : Bool}
+
+def rd_shape_ok_not_empty(k, d, g, mk, mr, mg):
+  match k d g:
+    case 0n _ _:
+      {==}
+    case 1n+kp 0n _:
+      +ab = Bool.and(True{}, Nat.is_le(1n+kp, mk))
+      +rest = Bool.and(Nat.is_eq(Nat.mod(0n, 4n), 0n), Bool.and(Nat.is_gt(g, 0n), Nat.is_le(g, mg)))
+      +h1 = N.nc_and_l(ab, Bool.and(False{}, Nat.is_le(0n, Nat.div(mr, 1n+kp))), True{}, {==})
+      N.nc_and_r(Bool.and(ab, Bool.and(False{}, Nat.is_le(0n, Nat.div(mr, 1n+kp)))), rest, True{}, h1)
+    case 1n+kp 1n+dp 0n:
+      +ab = Bool.and(True{}, Nat.is_le(1n+kp, mk))
+      +cd = Bool.and(True{}, Nat.is_le(1n+dp, Nat.div(mr, 1n+kp)))
+      +e = Nat.is_eq(Nat.mod(1n+dp, 4n), 0n)
+      +h1 = N.nc_and_l(e, Bool.and(False{}, Nat.is_le(0n, mg)), True{}, {==})
+      N.nc_and_l(Bool.and(ab, cd), Bool.and(e, Bool.and(False{}, Nat.is_le(0n, mg))), True{}, h1)
+    case 1n+kp 1n+dp 1n+gp:
+      G.g_bool_and_false_r(rd_shape_ok(1n+kp, 1n+dp, 1n+gp, mk, mr, mg))
+
+# promise: two summaries of one lane lie at two different places of the table, in the lane's order.
+# harm: two chunks of a lane's context would share one summary, and the minimap would show one in place of the other.
+# catches: rd_lane_chunk gives Nat.max(Nat.mul(lane, per), c) (a lane's first summaries collapse onto one)
+law rd_lane_chunks_apart:
+  for +a: Nat
+  for +p: Nat
+  for +c: Nat
+  for +e: Nat
+  {Bool.and(Nat.is_lt(c, e), Nat.is_le(rd_lane_chunk(a, p, e), rd_lane_chunk(a, p, c))) == False{} : Bool}
+
+def rd_lane_chunks_apart(a, p, c, e):
+  it_shift_excl(Nat.mul(a, p), e, c)
