@@ -161,7 +161,7 @@ pub(super) fn tree_path(shape: &crate::tree::TreeShape, a: usize) -> Vec<usize> 
 }
 
 // (the rows a chain accepted and the ones with final keys: the shared layer's)
-pub(super) use crate::engine::insight::{chain_out, final_rows, first_rows};
+pub(super) use crate::engine::insight::{final_rows, first_rows, Handing};
 
 /// The single stream's request ends (`prompt_len` positions of prompt).
 pub(super) fn end_request_of(eng: &mut Qwen3Engine, _prompt_len: usize) -> Result<(), String> {

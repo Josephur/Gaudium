@@ -105,7 +105,8 @@ the hottest in one step, and fell behind the first chunks of the context as the 
   memory plan. Summaries are kept from one request to the next for the chunks whose tokens are unchanged and
   lie before the first image; every request, also one that asks for no readout, tells the core where the new
   prompt departs from the old, and the core reads nothing of the key cache until the request has written it.
-- **Scores.** After a step is collected the engine sends the core the step's accepted rows; the core sums
+- **Scores.** After a step is collected and its tokens are handed over, the engine sends the core the rows of
+  the tokens it handed over (none past the request's token limit or its end-of-text token); the core sums
   their queries and writes one score per chunk. The engine never waits: the report is a channel send, and a
   score set is dropped and counted when the launch that writes the step's buffer again had been made before
   the core finished reading it: the engine numbers every launch before it submits it, and a launch cannot run

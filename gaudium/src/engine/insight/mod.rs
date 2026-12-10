@@ -651,16 +651,40 @@ pub fn final_rows(rows: &[u32]) -> u64 {
 
 /// What a chain step (a verify of drafts, or a single row) gave one lane, for a report: the step
 /// read `tok` at `cursor` and emitted `em` (its accepted drafts, then the bonus token; a negative
-/// value ends the list). Its accepted rows are its first `n`: row 0 read `tok`, row `i` the draft
-/// the step accepted as its token `i - 1`.
-pub fn chain_out(cursor: u64, tok: i32, em: &[i32]) -> SlotOut {
-    let n = em.iter().take_while(|&&t| t >= 0).count();
+/// value ends the list), of which the loop handed the first `handed` to the client. Its reported
+/// rows are its first `n`, one per token handed over: row 0 read `tok`, row `i` the draft the step
+/// accepted as its token `i - 1`. A token the client never receives (past the request's budget,
+/// after its end-of-text token, or one the circuit breaker stopped at) gives no readout: `handed`
+/// is the loop's own count of the tokens it handed over, so the cut is the hand-out's, not a
+/// second rule.
+pub fn chain_out(cursor: u64, tok: i32, em: &[i32], handed: usize) -> SlotOut {
+    let n = em.iter().take(handed).take_while(|&&t| t >= 0).count();
     let toks_out = em[..n].to_vec();
     let mut toks_in = vec![tok];
     toks_in.extend_from_slice(&toks_out[..n.saturating_sub(1)]);
     let rows = first_rows(n);
     let valid = cursor + final_rows(&rows);
     SlotOut { rows, cursor, valid, toks_in, toks_out }
+}
+
+/// What a lane had before the loop handed a chain step's tokens over: the context position of
+/// the step's first row, the token that row read, and how many tokens the request had handed over
+/// (`had`). A batched loop takes it before its lanes take a launch's tokens and reports the step
+/// after ([`Handing::out`]), so a lane's readouts are those of the tokens it handed over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Handing {
+    pub cursor: u64,
+    pub tok: i32,
+    pub had: usize,
+}
+
+impl Handing {
+    /// What the step that emitted `em` gave the lane, now that its request has handed `now`
+    /// tokens over in all ([`chain_out`]); `None` when the step handed none over.
+    pub fn out(&self, now: usize, em: &[i32]) -> Option<SlotOut> {
+        let handed = now.saturating_sub(self.had);
+        (handed > 0).then(|| chain_out(self.cursor, self.tok, em, handed))
+    }
 }
 
 struct Tap {

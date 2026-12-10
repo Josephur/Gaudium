@@ -4069,7 +4069,7 @@ impl Gemma4Engine {
                     .map_err(|e| format!("wait decode step {steps}: {e}"))?;
                 let tok = self.read_i32_scalar(tok_out[fp])?;
                 let at = (prompt_len + steps) as u64;
-                ins_rt::step(self, ins_rt::Path::K0, tl, 1, at, tok_in, &[tok])?;
+                ins_rt::step(self, ins_rt::Path::K0, tl, 1, at, tok_in, &[tok], 1)?;
                 tok_in = tok;
                 steps += 1;
                 budget.record_emitted(1);
@@ -4909,7 +4909,7 @@ impl Gemma4Engine {
                 }
                 tok
             };
-            ins_rt::step(self, ins_rt::Path::K0, tl, 1, cursor_val, cur_tok, &[next_tok])?;
+            ins_rt::step(self, ins_rt::Path::K0, tl, 1, cursor_val, cur_tok, &[next_tok], 1)?;
 
             decode_steps += 1;
             budget.record_emitted(1);

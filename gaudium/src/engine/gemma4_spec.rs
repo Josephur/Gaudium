@@ -2448,9 +2448,9 @@ pub(super) fn decode(
             ));
         }
         let a = n_emit - 1;
-        // step taps: the step read the last token handed over, at the cursor
+        // step taps: the step read the last token handed over, at the cursor (reported below,
+        // once the loop has handed its tokens over)
         let tok_in = *generated.last().expect("the prefill's token");
-        tryd!(ins_rt::step(eng, ins_rt::Path::Verify, f.tl, t, cursor, tok_in, &emitted));
         stats.host_ms[2] += t_read.elapsed().as_secs_f64() * 1000.0;
         // steady state: one step per completion interval; the first step counts from its launch
         let now = Instant::now();
@@ -2479,6 +2479,8 @@ pub(super) fn decode(
                 break;
             }
         }
+        // step taps: a readout for each token handed over, none past the budget or an end
+        tryd!(ins_rt::step(eng, ins_rt::Path::Verify, f.tl, t, cursor, tok_in, &emitted, step_emitted as usize));
         stats.emitted += step_emitted;
         eng.live.step(step_emitted, f.k, a as u64);
         if stopped_by_eos || budget.remaining() == 0 {
@@ -2626,7 +2628,6 @@ pub(super) fn decode_sampled(
         }
         let n_emit = toks.len();
         let a = n_emit - 1;
-        ins_rt::step(eng, ins_rt::Path::Verify, tl, t, cursor, anchor, &toks)?;
         let step_ms = t_step.elapsed().as_secs_f64() * 1000.0;
         stats.host_ms[0] += t_launched;
         stats.host_ms[1] += t_synced - t_launched;
@@ -2653,6 +2654,8 @@ pub(super) fn decode_sampled(
                 break;
             }
         }
+        // step taps: a readout for each token handed over, none past the budget or an end
+        ins_rt::step(eng, ins_rt::Path::Verify, tl, t, cursor, anchor, &toks, step_emitted as usize)?;
         stats.emitted += step_emitted;
         eng.live.step(step_emitted, kd, a as u64);
         cursor += n_emit as u64;

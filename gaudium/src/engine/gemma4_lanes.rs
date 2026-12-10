@@ -1626,7 +1626,7 @@ fn k0_step(
     lanes: &[usize],
     runs: &[Option<Run>],
     sampled: bool,
-) -> Result<Vec<i32>, String> {
+) -> Result<(Vec<i32>, ins_rt::Launch), String> {
     let b = lanes.len() as u64;
     let slots: Vec<(u64, u64)> = lanes
         .iter()
@@ -1707,22 +1707,56 @@ fn k0_step(
         .iter()
         .map(|c| i32::from_le_bytes(*c))
         .collect();
-    // step taps: what the step gave each lane whose request goes on, before the lanes take it
-    if eng.insight.is_some() {
-        let slots: Vec<ins_rt::SlotStep> = lanes
-            .iter()
-            .zip(&toks)
-            .map(|(&lane, &tok)| {
-                let out = runs[lane]
-                    .as_ref()
-                    .filter(|r| !r.done() && ins_rt::reads(eng, lane))
-                    .map(|r| ins_rt::chain_out(r.cursor, r.cur_tok, &[tok]));
-                ins_rt::SlotStep { lane, trows: 1, out }
-            })
-            .collect();
-        ins_rt::step_slots(eng, ins_rt::Path::Batched, tl, &slots)?;
+    // (step taps: reported once the lanes have taken the tokens, `taps_after`)
+    Ok((toks, tl))
+}
+
+/// Step taps: what each lane of a launch had before the lanes take the launch's tokens
+/// (`ins_rt::Handing`), for the report after (`taps_after`); `None` for a lane whose request has
+/// ended or that reads nothing.
+type TapsBefore = Vec<Option<ins_rt::Handing>>;
+
+fn taps_before(eng: &Gemma4Engine, runs: &[Option<Run>], lanes: &[usize]) -> TapsBefore {
+    if eng.insight.is_none() {
+        return Vec::new();
     }
-    Ok(toks)
+    lanes
+        .iter()
+        .map(|&lane| {
+            runs[lane]
+                .as_ref()
+                .filter(|r| !r.done() && ins_rt::reads(eng, lane))
+                .map(|r| ins_rt::Handing { cursor: r.cursor, tok: r.cur_tok, had: r.generated.len() })
+        })
+        .collect()
+}
+
+/// Step taps: reports launch `tl` of `lanes` (slots of `trows` rows; slot `j` emitted `em[j]`)
+/// once the lanes have taken its tokens. A lane's readouts are those of the tokens it handed
+/// over (`chain_out` with the lane's own count): none past its budget, after its end-of-text
+/// token, or where its circuit breaker stopped it.
+fn taps_after(
+    eng: &mut Gemma4Engine,
+    runs: &[Option<Run>],
+    lanes: &[usize],
+    trows: u64,
+    tl: ins_rt::Launch,
+    before: &TapsBefore,
+    em: &[Vec<i32>],
+) -> Result<(), String> {
+    if eng.insight.is_none() {
+        return Ok(());
+    }
+    let slots: Vec<ins_rt::SlotStep> = lanes
+        .iter()
+        .zip(before)
+        .zip(em)
+        .map(|((&lane, b), e)| {
+            let out = b.and_then(|h| h.out(runs[lane].as_ref().map_or(h.had, |r| r.generated.len()), e));
+            ins_rt::SlotStep { lane, trows, out }
+        })
+        .collect();
+    ins_rt::step_slots(eng, ins_rt::Path::Batched, tl, &slots)
 }
 
 fn draft_rope_len_for(
@@ -1867,28 +1901,23 @@ fn spec_collect(eng: &mut Gemma4Engine, l: &G4LaneLaunch) -> Result<Vec<Vec<i32>
     Ok(out)
 }
 
-/// Waits for launch `l`, reads every slot's emitted tokens (`spec_collect`) and reports what it
-/// gave each lane whose request goes on to the step taps, before the lanes take its tokens. A
-/// slot's accepted rows are its first `n` (the chain's): row 0 read the lane's token at its
-/// cursor, row `i` the draft the step accepted as its token `i - 1`.
-fn spec_collect_reported(eng: &mut Gemma4Engine, runs: &[Option<Run>], l: &G4LaneLaunch) -> Result<Vec<Vec<i32>>, String> {
+/// Waits for launch `l`, reads every slot's emitted tokens (`spec_collect`), applies them to its
+/// lanes (`apply_spec`; with `live_only`, only to the lanes whose requests go on) and then reports
+/// to the step taps what each lane handed over (`taps_after`). A slot's accepted rows are its
+/// first `n` (the chain's): row 0 read the lane's token at its cursor, row `i` the draft the step
+/// accepted as its token `i - 1`.
+fn land_spec(eng: &mut Gemma4Engine, runs: &mut [Option<Run>], l: &G4LaneLaunch, live_only: bool) -> Result<(), String> {
     let em = spec_collect(eng, l)?;
-    if eng.insight.is_some() {
-        let slots: Vec<ins_rt::SlotStep> = l
-            .lanes
-            .iter()
-            .zip(&em)
-            .map(|(&lane, e)| {
-                let out = runs[lane]
-                    .as_ref()
-                    .filter(|r| !r.done() && ins_rt::reads(eng, lane))
-                    .map(|r| ins_rt::chain_out(r.cursor, r.cur_tok, e));
-                ins_rt::SlotStep { lane, trows: l.t, out }
-            })
-            .collect();
-        ins_rt::step_slots(eng, ins_rt::Path::Batched, l.tl, &slots)?;
-    }
-    Ok(em)
+    let before = taps_before(eng, runs, &l.lanes);
+    let landing = l
+        .lanes
+        .iter()
+        .zip(&em)
+        .filter(|(&lane, _)| !live_only || runs[lane].as_ref().is_some_and(|r| !r.done()))
+        .map(|(&lane, e)| (lane, l.t, e.clone()))
+        .collect();
+    apply_spec(eng, runs, landing, &l.key)?;
+    taps_after(eng, runs, &l.lanes, l.t, l.tl, &before, &em)
 }
 
 /// A batched speculative launch's results (`launched`: its step recipe), applied to its lanes
@@ -2006,28 +2035,14 @@ fn spec_group_step(
         } else {
             None
         };
-        let em = spec_collect_reported(eng, runs, &a)?;
-        apply_spec(
-            eng,
-            runs,
-            a.lanes.iter().zip(em).map(|(&l, e)| (l, a.t, e)).collect(),
-            &a.key,
-        )?;
+        land_spec(eng, runs, &a, false)?;
         if let Some(b) = next {
             let ended = b
                 .lanes
                 .iter()
                 .any(|&l| runs[l].as_ref().is_none_or(|r| r.done()));
             if crate::core::lanes::ahead_lands(ended) {
-                let em = spec_collect_reported(eng, runs, &b)?;
-                let live = b
-                    .lanes
-                    .iter()
-                    .zip(em)
-                    .filter(|(&l, _)| runs[l].as_ref().is_some_and(|r| !r.done()))
-                    .map(|(&l, e)| (l, b.t, e))
-                    .collect();
-                apply_spec(eng, runs, live, &b.key)?;
+                land_spec(eng, runs, &b, true)?;
             } else {
                 *ahead = Some(b);
             }
@@ -2059,15 +2074,14 @@ fn spec_group_step(
             *ahead = Some(launch);
             return Ok(());
         }
-        let em = spec_collect_reported(eng, runs, &launch)?;
-        let res = stepping.into_iter().zip(em).map(|(l, e)| (l, t, e)).collect();
-        apply_spec(eng, runs, res, &launch.key)?;
+        land_spec(eng, runs, &launch, false)?;
     }
     if !single.is_empty() {
-        let toks = k0_step(eng, &single, runs, sampled)?;
+        let (toks, tl) = k0_step(eng, &single, runs, sampled)?;
+        let before = taps_before(eng, runs, &single);
         // (its launch, marked by `k0_step`, reported to the live record)
         eng.live.step(single.len() as u64, 0, 0);
-        for (&lane, tok) in single.iter().zip(toks) {
+        for (&lane, &tok) in single.iter().zip(&toks) {
             let run = runs[lane].as_mut().expect("decoding lane");
             run.advance(1, 1);
             run.observe_cancel();
@@ -2083,6 +2097,8 @@ fn spec_group_step(
                     .map_err(|e| format!("lanes: {e}"))?;
             }
         }
+        let em: Vec<Vec<i32>> = toks.iter().map(|&t| vec![t]).collect();
+        taps_after(eng, runs, &single, 1, tl, &before, &em)?;
     }
     Ok(())
 }
@@ -2148,15 +2164,7 @@ fn serve_loop(
                 break;
             }
             if let Some(a) = ahead.take() {
-                let em = spec_collect_reported(eng, runs, &a)?;
-                let live = a
-                    .lanes
-                    .iter()
-                    .zip(em)
-                    .filter(|(&l, _)| runs[l].as_ref().is_some_and(|r| !r.done()))
-                    .map(|(&l, e)| (l, a.t, e))
-                    .collect();
-                apply_spec(eng, runs, live, &a.key)?;
+                land_spec(eng, runs, &a, true)?;
                 if !eng
                     .lanes
                     .as_ref()
@@ -2224,15 +2232,7 @@ fn serve_loop(
             if queued == now {
                 ahead = Some(a);
             } else {
-                let em = spec_collect_reported(eng, runs, &a)?;
-                let live = a
-                    .lanes
-                    .iter()
-                    .zip(em)
-                    .filter(|(&l, _)| runs[l].as_ref().is_some_and(|r| !r.done()))
-                    .map(|(&l, e)| (l, a.t, e))
-                    .collect();
-                apply_spec(eng, runs, live, &a.key)?;
+                land_spec(eng, runs, &a, true)?;
             }
         }
 
@@ -2258,8 +2258,9 @@ fn serve_loop(
                 report_steps(runs);
                 continue;
             }
-            let toks = k0_step(eng, &group, runs, sampled)?;
-            for (&lane, tok) in group.iter().zip(toks) {
+            let (toks, tl) = k0_step(eng, &group, runs, sampled)?;
+            let before = taps_before(eng, runs, &group);
+            for (&lane, &tok) in group.iter().zip(&toks) {
                 let run = runs[lane].as_mut().expect("decoding lane");
                 run.advance(1, 1);
                 run.observe_cancel();
@@ -2275,6 +2276,8 @@ fn serve_loop(
                         .map_err(|e| format!("lanes: {e}"))?;
                 }
             }
+            let em: Vec<Vec<i32>> = toks.iter().map(|&t| vec![t]).collect();
+            taps_after(eng, runs, &group, 1, tl, &before, &em)?;
             eng.live.step(group.len() as u64, 0, 0);
             report_steps(runs);
         }

@@ -290,3 +290,35 @@ fn the_radar_context_keeps_every_token_at_its_own_position() {
     ctx_step(&mut ctx, 6, &[26, 27]);
     assert_eq!(ctx, [10, 11, 12, 13, 14, 15, 26, 27]);
 }
+
+#[test]
+fn a_chain_step_gives_a_readout_only_for_the_tokens_handed_over() {
+    // a verify at position 10 read token 7 and emitted two drafts and the bonus (-1 ends them)
+    let em = [21, 22, 23, -1];
+    let all = chain_out(10, 7, &em, 4);
+    assert_eq!(all.rows, [0, 1, 2]);
+    assert_eq!(all.toks_in, [7, 21, 22]);
+    assert_eq!(all.toks_out, [21, 22, 23]);
+    assert_eq!((all.cursor, all.valid), (10, 13));
+    // the budget (or an end-of-text token at 22) ended the reply after two tokens: the third
+    // row gives no readout, and its keys are not counted
+    let cut = chain_out(10, 7, &em, 2);
+    assert_eq!(cut.rows, [0, 1]);
+    assert_eq!(cut.toks_in, [7, 21]);
+    assert_eq!(cut.toks_out, [21, 22]);
+    assert_eq!(cut.valid, 12);
+    // nothing handed over: no row
+    assert!(chain_out(10, 7, &em, 0).rows.is_empty());
+}
+
+#[test]
+fn a_lane_reports_what_it_handed_over_since_the_step() {
+    let h = Handing { cursor: 40, tok: 5, had: 12 };
+    // the lane took two of the step's three tokens (then its request ended)
+    let out = h.out(14, &[8, 9, 10]).expect("two tokens handed over");
+    assert_eq!(out.rows, [0, 1]);
+    assert_eq!(out.toks_in, [5, 8]);
+    assert_eq!(out.toks_out, [8, 9]);
+    // a lane that handed nothing over (its breaker stopped it, or it had ended) gives no report
+    assert_eq!(h.out(12, &[8, 9, 10]).map(|o| o.rows), None);
+}

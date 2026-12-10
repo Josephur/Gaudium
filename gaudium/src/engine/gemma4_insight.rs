@@ -12,7 +12,7 @@
 
 use super::*;
 use crate::engine::insight::{self as tapl, TapModel, Unit};
-pub(super) use crate::engine::insight::{chain_out, Launch, Path, SlotStep, Want};
+pub(super) use crate::engine::insight::{chain_out, Handing, Launch, Path, SlotStep, Want};
 use crate::verified as v;
 
 /// The description of this engine's step tensors for a model.
@@ -121,12 +121,14 @@ pub(super) fn prefill_rows(eng: &Gemma4Engine, rows: u64) {
 }
 
 /// One collected chain step of the single stream (on `active_lane`), launched as `tl`: `trows`
-/// rows at `cursor`, which read `tok` and emitted `em` (`chain_out`).
-pub(super) fn step(eng: &mut Gemma4Engine, path: Path, tl: Launch, trows: u64, cursor: u64, tok: i32, em: &[i32]) -> Result<(), String> {
+/// rows at `cursor`, which read `tok` and emitted `em`, of which the loop handed the first
+/// `handed` over (`chain_out`: only those give readouts).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn step(eng: &mut Gemma4Engine, path: Path, tl: Launch, trows: u64, cursor: u64, tok: i32, em: &[i32], handed: usize) -> Result<(), String> {
     if eng.insight.is_none() {
         return Ok(());
     }
-    let slot = SlotStep { lane: active_lane(eng), trows, out: Some(chain_out(cursor, tok, em)) };
+    let slot = SlotStep { lane: active_lane(eng), trows, out: (handed > 0).then(|| chain_out(cursor, tok, em, handed)) };
     step_slots(eng, path, tl, &[slot])
 }
 
@@ -231,6 +233,28 @@ mod tests {
                 (Err(e), Some(why)) => assert!(e.ends_with(why), "{name}: {e}"),
                 (got, want) => panic!("{name}: the radar's verdict is {got:?}, expected refusal {want:?}"),
             }
+        }
+    }
+
+    /// The capture takes a tensor by the model's own name (`--tap-capture-tensors`): Gemma 4's
+    /// names parse back to their layer and kind, and another family's do not name its tensors.
+    #[test]
+    fn the_capture_names_of_gemma_4_are_its_own() {
+        use crate::nic::options::{parse_tensor, TapKind};
+        for spec in [super::super::tests::e2b(), super::super::tests::b12()] {
+            let m = super::super::tap_model(&spec).expect("described");
+            for u in 0..m.units {
+                let name = m.tensor_name(u, TapKind::Hidden);
+                assert_eq!(parse_tensor(&name), Some((u, TapKind::Hidden)), "{name}");
+            }
+            for &u in &m.attention_units {
+                let name = m.tensor_name(u, TapKind::Query);
+                assert_eq!(parse_tensor(&name), Some((u, TapKind::Query)), "{name}");
+            }
+            // a looped block's name parses to the same unit, but is not this model's
+            let u = m.attention_units[0];
+            let (pu, kind) = parse_tensor(&format!("A{u}_qb")).expect("parses");
+            assert_ne!(m.tensor_name(pu, kind), format!("A{u}_qb"));
         }
     }
 
