@@ -831,8 +831,6 @@ pub fn load_engine(cfg: &EngineConfig) -> Result<Box<dyn GenEngine>, String> {
         if inkling2::gguf_source::is_family(&g) {
             drop(g);
             check_engine_setting_taken(true, false, cfg.kv_dtype, "Inkling 2")?;
-            crate::nic::options::untapped_engine(ModelFamily::Inkling2)?;
-            crate::circuit_breaker::not_watched("the Inkling 2 engine");
             return Ok(Box::new(inkling2::Inkling2Engine::load(cfg)?));
         }
         if crate::gguf::qwen35::is_family(&g) {
@@ -870,8 +868,6 @@ pub fn load_engine(cfg: &EngineConfig) -> Result<Box<dyn GenEngine>, String> {
         }
         ModelFamily::Inkling2 => {
             check_engine_setting_taken(true, false, cfg.kv_dtype, "Inkling 2")?;
-            crate::nic::options::untapped_engine(ModelFamily::Inkling2)?;
-            crate::circuit_breaker::not_watched("the Inkling 2 engine");
             Ok(Box::new(inkling2::Inkling2Engine::load(cfg)?))
         }
         other => Err(format!(

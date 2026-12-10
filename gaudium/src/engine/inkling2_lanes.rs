@@ -47,11 +47,12 @@ pub fn batched_step_name(
     let prefix = if sampled { "sbstep" } else { "bstep" };
     let taps = if keep_taps { "_MTP" } else { "" };
     format!(
-        "g_ik_{prefix}{}{}_B{}_C{nch}_A{}{taps}",
+        "g_ik_{prefix}{}{}_B{}_C{nch}_A{}{taps}{}",
         d.step_tag(),
         ts_tag(ts),
         ts.len(),
-        d.n_apps
+        d.n_apps,
+        d.tap_tag()
     )
 }
 
@@ -540,7 +541,12 @@ fn append_ik_app_batched(
         gb.add_node("gaudium_ik_save", format!("{sa}save_k"), &[kx_s[j], cursors[j]], &[kraw], &u32_params(&[0]));
         gb.add_node("gaudium_ik_save", format!("{sa}save_v"), &[vx_s[j], cursors[j]], &[vraw], &u32_params(&[0]));
 
-        let qb = gb.add_intermediate(format!("{sa}qb"), kv_dt, &[128, d.gq * t_j, kv_b]);
+        // step taps: a tapped query block stays in a buffer of its own (a NIC core reads it)
+        let qb = if d.tapped(&format!("{apfx}qb")) {
+            gb.add_persistent_tensor(format!("{sa}qb"), kv_dt, &[128, d.gq * t_j, kv_b])
+        } else {
+            gb.add_intermediate(format!("{sa}qb"), kv_dt, &[128, d.gq * t_j, kv_b])
+        };
         let rs = gb.add_intermediate(format!("{sa}rs"), bf, &[128, ng * t_j]);
         gb.add_node(
             "gaudium_ik_qprep",
@@ -894,7 +900,9 @@ pub fn try_build_batched_step_graph_with_cap(
             msgs: app.msgs,
             expert_fmt: d.routed.then(|| d.layer_fmt[app.layer]),
         };
-        let keep_out = keep_taps && d.keep_srcs.contains(&(app.index + 1));
+        // the drafter's taps, and the step taps' output rows, stay in buffers of their own
+        let keep_out = (keep_taps && d.keep_srcs.contains(&(app.index + 1)))
+            || d.tapped(&format!("{apfx}out"));
         let (out, out_s) = append_ik_app_batched(
             &mut gb,
             d,
@@ -1381,6 +1389,9 @@ pub(super) struct IkLanePlan {
     pub mt_c3_bytes: u64,
     /// Names & sizes of per-lane I/O buffers allocated in `io_arena`.
     pub io_items: Vec<(String, u64)>,
+    /// The step taps' buffers among `batched_shared_acts` that a NIC core reads, with their
+    /// bytes (empty without taps).
+    pub tap_lens: crate::engine::insight::CoreRead,
 }
 
 const MTP_LANE_ACT_NAMES: &[&str] = &["mt_c3", "mt_anchor", "mt_fidx", "mt_ctl", "mt_drafts"];
@@ -1533,6 +1544,19 @@ impl IkLanePlan {
             let e = batched_shared_acts.entry(name).or_insert(0);
             *e = (*e).max(bytes);
         }
+        // step taps: the slot buffers of the batched step's tapped tensors (the output rows the
+        // slots share, each slot's own query block)
+        let tap_lens = match &d.insight {
+            Some(w) => {
+                let names = crate::engine::insight::path_tensors(
+                    &w.tensors,
+                    &super::insight_rt::batched_prefixes(lanes),
+                    &batched_shared_acts,
+                );
+                crate::engine::insight::plan_alternates(&names, &mut batched_shared_acts)?
+            }
+            None => crate::engine::insight::CoreRead::new(),
+        };
 
         // Shared footprint: trunk weights, vision, MTP weights + shared acts, single-lane step/pf acts,
         // batched shared I/O/taps, and shared workspace.
@@ -1577,6 +1601,7 @@ impl IkLanePlan {
             mtp_shared_acts,
             mt_c3_bytes,
             io_items,
+            tap_lens,
         })
     }
 
@@ -2007,6 +2032,9 @@ struct Run {
     used_mtp: bool,
     /// The decode launches reported to the request so far (`LaneOut::Step`).
     lane_steps: crate::engine::LaneSteps,
+    /// `--circuit-breaker`: the request's watcher (its loop detector and the NIC scan of the
+    /// lane's rows; a lane's batched steps pick their tokens on the card).
+    breaker: Option<Arc<crate::circuit_breaker::Breaker>>,
 }
 
 impl Run {
@@ -2024,11 +2052,25 @@ impl Run {
         );
     }
 
+    /// Notes a cancellation of the request (or its circuit breaker's end).
     fn observe_cancel(&mut self) {
-        self.stopped_by_cancel |= self.cancel.load(Ordering::Relaxed);
+        self.stopped_by_cancel |= self.cancel.load(Ordering::Relaxed) || self.broken();
     }
 
+    /// Has the request's circuit breaker ended it?
+    fn broken(&self) -> bool {
+        self.breaker.as_ref().is_some_and(|b| b.ended())
+    }
+
+    /// Takes one generated token (through the circuit breaker's loop detector first: a token it
+    /// ends the request at is not handed over).
     fn emit(&mut self, tok: i32) {
+        if let Some(b) = &self.breaker {
+            if b.ended() || matches!(b.token(tok), crate::circuit_breaker::Verdict::End(_)) {
+                self.stopped_by_cancel = true;
+                return;
+            }
+        }
         self.budget.record_emitted(1);
         self.generated.push(tok);
         (self.out)(LaneOut::Token(tok));
@@ -2156,6 +2198,12 @@ fn fail_lane_start_with_drain(
     if sync_res.is_err() {
         eng.dev.mark_undrained();
     }
+    // step taps: the lane's request ends with its start
+    let active = eng.lanes.as_ref().map_or(0, |rt| rt.active);
+    let err = match super::insight_rt::end_request_on(eng, active) {
+        Ok(()) => err,
+        Err(te) => format!("{err}; {te}"),
+    };
     let dev_undrained = eng.dev.is_undrained() || eng.stage_io.is_empty();
     if dev_undrained || sync_res.is_err() {
         eng.preserve_resources_for_teardown();
@@ -2309,6 +2357,13 @@ fn start_lane(eng: &mut Inkling2Engine, lane: usize, job: LaneJob) -> Result<Opt
     }
 
     let t_start = Instant::now();
+    // `--circuit-breaker`: the request's watcher; step taps: the lane's prompt, before its
+    // prefill writes the lane's caches (also a request that asks for no readout)
+    let breaker = crate::circuit_breaker::Breaker::begin();
+    if let Err(e) = super::insight_rt::begin_request_on(eng, lane, &prompt, params.insight.clone(), breaker.clone()) {
+        fail_lane_start(eng, live_alone(eng), exclusive, e, &mut out)?;
+        return Ok(None);
+    }
     let (start, prefix_common) = match eng.reuse_begin(&prompt, params.cache_prompt) {
         Ok(v) => v,
         Err(e) => {
@@ -2316,7 +2371,7 @@ fn start_lane(eng: &mut Inkling2Engine, lane: usize, job: LaneJob) -> Result<Opt
             return Ok(None);
         }
     };
-    let is_cancelled = || cancel.load(Ordering::Relaxed);
+    let is_cancelled = || cancel.load(Ordering::Relaxed) || breaker.as_ref().is_some_and(|b| b.ended());
     let pre = eng.prefill_tiles(&prompt, start, &params, &is_cancelled);
     let mut run = Run {
         id,
@@ -2345,6 +2400,7 @@ fn start_lane(eng: &mut Inkling2Engine, lane: usize, job: LaneJob) -> Result<Opt
         accepted: 0,
         used_mtp: false,
         lane_steps: crate::engine::LaneSteps::default(),
+        breaker,
     };
     match pre {
         Err(e) => {
@@ -2396,6 +2452,32 @@ fn lane_report_method(
 
 fn end_lane(eng: &mut Inkling2Engine, lane: usize, mut run: Run) {
     activate(eng, lane);
+    // step taps: the lane's request ends (with a capture, its key rows are read back)
+    let tap_end = super::insight_rt::end_request_on(eng, lane);
+    // a request its circuit breaker ended fails with the breaker's reason; a failure of the
+    // taps is recorded as the guard's fault event
+    let failed = match (&run.breaker, tap_end) {
+        (Some(b), _) if b.ended() => Some(b.why().unwrap_or_else(|| "circuit breaker".into())),
+        (b, Err(e)) => {
+            if let Some(b) = b {
+                b.fault(&e);
+            }
+            Some(e)
+        }
+        (_, Ok(())) => None,
+    };
+    if let Some(e) = failed {
+        let generated = std::mem::take(&mut run.generated);
+        eng.reuse_request_done(run.prompt_len as usize, &generated);
+        eng.requests += 1;
+        if live_alone(eng) {
+            eng.live.end_request();
+        }
+        run.report_steps();
+        let ev = done_event(Err(e), eng, run.exclusive);
+        (run.out)(ev);
+        return;
+    }
     let decode_ms = run
         .t_decode
         .map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
@@ -2569,7 +2651,9 @@ fn step_k0_group(
         .copy_h2d_pinned_batch_sync(&eng.stage_io, &batch_h2d)
         .map_err(|e| format!("write batched step H2D: {e}"))?;
 
-    let pool = batched_step_pool(eng, group, sampled);
+    let mut pool = batched_step_pool(eng, group, sampled);
+    // step taps: the launch is counted before it is submitted, and writes its slot's buffers
+    let tl = super::insight_rt::launch_lanes(eng, &mut pool);
     let recipe = &eng.lanes.as_ref().expect("lanes").step_recipes[&key];
     let exact = select_exact_bindings(recipe, &pool)?;
     recipe
@@ -2588,8 +2672,15 @@ fn step_k0_group(
         .map(|c| i32::from_le_bytes(*c))
         .collect();
 
+    let mut tap_slots = Vec::with_capacity(b);
     for (&lane, tok) in group.iter().zip(got) {
         let run = runs[lane].as_mut().expect("decoding lane");
+        // step taps: the lane's row read its last token at its cursor and gave `tok`
+        tap_slots.push(super::insight_rt::SlotStep {
+            lane,
+            trows: 1,
+            out: Some(super::insight_rt::slot_out(run.cursor, &[run.cur_tok], &[tok])),
+        });
         run.cursor = ln_lane_cursor_next(run.cursor, 1, 1);
         run.steps += 1;
         run.observe_cancel();
@@ -2606,6 +2697,7 @@ fn step_k0_group(
         }
     }
     eng.live.step(b as u64, 0, 0);
+    super::insight_rt::step_slots(eng, super::insight_rt::Path::Batched, tl, &tap_slots)?;
     // one launch per lane: each lane's share of it
     report_steps(runs);
     Ok(())
@@ -2869,11 +2961,13 @@ fn step_mtp_group(
         .copy_h2d_pinned_batch_sync(&eng.stage_io, &batch_v)
         .map_err(|e| format!("write batched MTP verify inputs H2D: {e}"))?;
 
-    let v_pool = batched_step_pool(eng, group, sampled);
+    let mut v_pool = batched_step_pool(eng, group, sampled);
+    // step taps: the verify launch is counted before it is submitted and writes its slot's
+    // buffers; the drafter's context pass reads the ones it wrote
+    let tl = super::insight_rt::launch_lanes(eng, &mut v_pool);
     let mut ctx_pool = blk_pool;
     for (j, tap) in taps.iter().enumerate() {
-        let rt = eng.lanes.as_ref().expect("lanes");
-        ctx_pool.insert(format!("mti_tap{j}"), rt.shared_acts[&tap.step_name()].0);
+        ctx_pool.insert(format!("mti_tap{j}"), super::insight_rt::batched_written(eng, tl, &tap.step_name()));
     }
     for (slot, &lane) in group.iter().enumerate() {
         let rt = eng.lanes.as_ref().expect("lanes");
@@ -2909,10 +3003,12 @@ fn step_mtp_group(
     let mut total_emitted = 0u64;
     let mut total_drafted = 0u64;
     let mut total_accepted = 0u64;
+    let mut tap_slots = Vec::with_capacity(b);
     for (slot, (&lane, t_slot)) in group.iter().zip(&slot_toks).enumerate() {
         let got_slot = &all_got[slot * rows..(slot + 1) * rows];
         let accepted = super::chain_accept(&t_slot[..=draft_cnt], &got_slot[..=draft_cnt]);
         let run = runs[lane].as_mut().expect("decoding lane");
+        let cursor0 = run.cursor;
         run.used_mtp = true;
         run.fidx = mtp_frnn_row(accepted as u64, eng.spec_rows);
         run.drafted += draft_cnt as u64;
@@ -2921,6 +3017,13 @@ fn step_mtp_group(
         total_accepted += accepted as u64;
         let emitted = emit_mtp_verified_block(run, &got_slot[..=accepted]);
         total_emitted += emitted;
+        // step taps: the slot's emitted rows (each read the token before it)
+        let e = emitted as usize;
+        tap_slots.push(super::insight_rt::SlotStep {
+            lane,
+            trows: rows as u64,
+            out: Some(super::insight_rt::slot_out(cursor0, &t_slot[..e], &got_slot[..e])),
+        });
         run.cursor = ln_lane_cursor_next(run.cursor, emitted, (accepted + 1) as u64);
         run.steps += 1;
         let rt = eng.lanes.as_ref().expect("lanes");
@@ -2937,6 +3040,7 @@ fn step_mtp_group(
         }
     }
     eng.live.step(total_emitted, total_drafted, total_accepted);
+    super::insight_rt::step_slots(eng, super::insight_rt::Path::Batched, tl, &tap_slots)?;
     // one launch per lane: each lane's share of it
     report_steps(runs);
     Ok(())
@@ -3974,6 +4078,7 @@ mod tests {
             accepted: 0,
             used_mtp: true,
             lane_steps: crate::engine::LaneSteps::default(),
+            breaker: None,
         };
 
         // Case 1: Cancelled before emission -> 0 tokens emitted, stream empty, done=true.

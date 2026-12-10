@@ -18,6 +18,10 @@
 //! `it_turn_slot`). Recipes, their fingerprints and their cache entries are those of an engine
 //! without taps; only prepared launches are added. With every feature off, nothing here runs:
 //! no buffer is planned, no launch is prepared, and the decode loops make the same launches.
+//! One engine needs a graph change: Inkling 2's batched lane step holds its query blocks inside
+//! the compiled graph, so with a feature on it keeps the tapped tensors (persistent, in buffers
+//! of their own) and is a recipe of its own, named for them (`IkDims::tap_tag`); with every
+//! feature off it is the recipe of an engine without taps.
 //!
 //! Whether a buffer is still the launch's that a reader took it for is decided by launch numbers
 //! ([`Taps::launch`], `nc_fresh`): the launch that writes a buffer again cannot run before the
@@ -52,10 +56,9 @@ use crate::verified as v;
 /// and fails the load of a process that serves one alone (`options::untapped_engine`). The one
 /// place this list is kept: `tests/tap_contract.rs` fails when a family is neither described nor
 /// listed here.
-pub const PENDING: [(ModelFamily, &str, u32); 3] = [
+pub const PENDING: [(ModelFamily, &str, u32); 2] = [
     (ModelFamily::Qwen4Moe, "Qwen4-MoE", 353),
     (ModelFamily::Gemma4, "Gemma 4", 353),
-    (ModelFamily::Inkling2, "Inkling 2", 353),
 ];
 
 /// The pending entry of `family`, if its taps are not described yet.
@@ -323,8 +326,15 @@ pub fn want(m: &TapModel, max_ctx: u64, lanes: u64, cores: Cores, probes_file: O
         let mut names = Vec::new();
         for t in &o.capture_tensors {
             let (unit, kind) = options::parse_tensor(t).ok_or_else(|| format!("{}: '{t}'", options::CAPTURE_TENSORS_FLAG))?;
-            if unit >= m.units || (kind == TapKind::Query && !m.attention_units.contains(&unit)) {
-                return Err(format!("{}: '{t}' is not a step tensor of this model", options::CAPTURE_TENSORS_FLAG));
+            // the name is the model's own (`L<l>_..` for the layers of a plain stack, `A<a>_..` for
+            // the applications of a looped block)
+            if unit >= m.units || (kind == TapKind::Query && !m.attention_units.contains(&unit)) || m.tensor_name(unit, kind) != *t {
+                return Err(format!(
+                    "{}: '{t}' is not a step tensor of this model (its {}s are named like {})",
+                    options::CAPTURE_TENSORS_FLAG,
+                    m.unit.word(),
+                    m.tensor_name(m.watchdog_unit, TapKind::Hidden)
+                ));
             }
             // the capture copies each hidden row's BF16 values out of its stride
             if kind == TapKind::Hidden && m.hidden_stride < v::nc_bf16_row(m.hidden) {
@@ -943,8 +953,14 @@ impl Taps {
                 // the query block is the lane's own: its rows are numbered from 0
                 let rows = core_rows(0, p.trows, p.rows);
                 if let (Some(qb_addr), true) = (qb, give(&rows)) {
-                    st.ctx.truncate(p.cursor as usize);
-                    st.ctx.extend_from_slice(&p.toks_in[..n_acc.min(p.toks_in.len())]);
+                    // the tokens of the summarised context: a step extends them only where it
+                    // continues them (after a step that gave no readout they end before its
+                    // cursor, and stay there: a token at a wrong position would let `rd_keep`
+                    // keep a summary of text that is not in the next prompt)
+                    if v::it_ctx_continues(st.ctx.len() as u64, p.cursor) {
+                        st.ctx.truncate(p.cursor as usize);
+                        st.ctx.extend_from_slice(&p.toks_in[..n_acc.min(p.toks_in.len())]);
+                    }
                     r.step(radar::StepJob {
                         lane: p.lane,
                         tap: tap.clone(),

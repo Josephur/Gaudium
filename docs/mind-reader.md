@@ -104,7 +104,10 @@ after the weights were rounded to bytes.
 - **No compiled graph changes.** A layer's output rows (`L<l>_out`) are a tensor every decode step already
   writes into its own buffer. The engine gives that tensor three more buffers and has the steps write the
   four in turn, so a step's rows stay readable while the next steps run. Recipes and their cache entries are
-  those of an engine without the flag.
+  those of an engine without the flag, except Inkling 2's batched lane step, which keeps its tapped tensors
+  in buffers of its own and is a recipe of its own (`docs/context-radar.md`, "How it works"). On Inkling 2
+  the probes read the output rows of an application of the looped trunk (`A<a>_out`; the probes file's
+  `layer` is the application's number).
 - **The probes' rows** are written once at load to a small device buffer (one byte per weight; 40 KiB for
   eight probes of the 27B) that is in the memory plan.
 - **Per step.** After a step is collected the engine sends the core the step's accepted rows; the core turns
@@ -112,14 +115,15 @@ after the weights were rounded to bytes.
   report is a channel send, and a step's values are dropped and counted when the launch that writes its
   buffer again had been made before the core finished reading (`docs/context-radar.md`, "Scores").
 - **Where it runs.** As the context radar (`docs/context-radar.md`, "Where it runs" and "Lanes"): every
-  engine whose step taps are described (the Qwen3 engine today; Qwen4-MoE, Gemma 4 and Inkling 2 pending,
+  engine whose step taps are described (the Qwen3 and Inkling 2 engines; Qwen4-MoE and Gemma 4 pending,
   #353): every decode loop of one stream, drafters, trees and prompt lookup included, and the lanes' batched
   steps (`--parallel` above 1), where each lane's request gets the values of its own rows. A model that
   cannot take it (a pending engine, probes made for another shape, no probes file for it) is handled as for
   the radar: on a server of several models it loads with the mind reader off and `/props` says why
   (`"mind_reader": {"enabled": false, "unavailable": "<why>"}`), while a process that serves that model alone
   refuses the load with the message. A probes file that cannot be read fails the start. The readouts cover
-  the generated tokens, not the prompt.
+  the generated tokens, not the prompt. There are no trained probes for Inkling 2 yet:
+  `tools/nic_insight/train_probes.py` reads captures of layer outputs (`L<l>_out`) only.
 
 ## On the wire
 

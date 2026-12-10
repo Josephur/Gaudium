@@ -76,7 +76,11 @@ the hottest in one step, and fell behind the first chunks of the context as the 
   attention layer's query block (`L<l>_qb`), a tensor every decode step already writes into its own buffer.
   The engine gives that tensor three more buffers and has the steps write the four in turn, so a step's
   queries stay readable while the next steps run (the fast decode loops launch a step two ahead of the one
-  they collect). Recipes and their cache entries are those of an engine without the flag.
+  they collect). Recipes and their cache entries are those of an engine without the flag. One exception:
+  Inkling 2's batched lane step (`--parallel` above 1) keeps its query blocks inside the compiled graph, so
+  with a NIC-core feature on that step keeps the tapped tensors in buffers of their own and is compiled as
+  a recipe of its own (its name ends in `_NC` and the tapped tensors, e.g. `_NCq35o47`); with every feature
+  off it is main's recipe, and `--build-cache` builds the tapped one.
 - **Every buffer a core reads in one go lies in one address window.** A core reads a summary buffer and a
   step's query block through one window setting, and its firmware refuses a range that crosses a window's
   end (256 MiB apart). The allocator decides where a buffer lands, so the plan gives each of these buffers
@@ -109,19 +113,21 @@ the hottest in one step, and fell behind the first chunks of the context as the 
   tokens), the speculative groups of every drafter (a step queued ahead included) and a lane's single-row
   steps near the end of its context. A batched step holds every slot's hidden rows one slot after the other
   (`it_next_row0`, proved equal to the step's packing `ln_pack_end`) and each slot's own query block
-  (`s<j>_L<l>_qb`); a lane's report names only its slot's rows. Every launch of the lanes takes the next of
+  (`s<j>_L<l>_qb`; on Inkling 2 `s<j>_A<a>_qb`); a lane's report names only its slot's rows. Every launch of the lanes takes the next of
   the four buffers in turn (`it_turn_slot`), so no four launches in a row write one, whichever lanes they
   serve.
   The firmware is unchanged: a score request names how many chunks to score from the table's start, so a
   lane's request scores the lanes before it too and the host keeps its own slice (a first-chunk argument
   for the score request would save that work; not built).
 - **Where it runs.** Every engine whose step taps are described for the shared tap layer
-  (`src/engine/insight/`): the Qwen3 engine (Qwen3 and Qwen3.5, dense and MoE). Qwen4-MoE, Gemma 4 and
-  Inkling 2 are pending (#353; `engine::insight::PENDING`, and `tests/tap_contract.rs` fails for a family
-  that is neither described nor listed there). Every decode loop of one stream reports: greedy, host-sampled
-  and on-card-sampled single steps, the pipelined greedy loop, the chain verify of every drafter (DSpine,
-  oracle, DFlash2, MTP, layer-skip), tree verify, prompt-lookup rows and the single-row step near the end of
-  a reply. A model that cannot take it (a pending engine, a layer, head shape, K/V type or context the
+  (`src/engine/insight/`): the Qwen3 engine (Qwen3 and Qwen3.5, dense and MoE) and the Inkling 2 engine
+  (below). Qwen4-MoE and Gemma 4 are pending (#353; `engine::insight::PENDING`, and
+  `tests/tap_contract.rs` fails for a family that is neither described nor listed there). Every decode loop
+  of one stream reports: greedy, host-sampled and on-card-sampled single steps, the pipelined greedy loop,
+  the chain verify of every drafter (DSpine, oracle, DFlash2, MTP, layer-skip), tree verify, prompt-lookup
+  rows and the single-row step near the end of a reply. On Inkling 2: the plain step, the enqueue-ahead
+  loop, the MTP chain verify (and the host-oracle drafter's), the single steps a speculative reply falls
+  back to near the end of its context, and the batched `K = 0` and MTP steps of the lanes. A model that cannot take it (a pending engine, a layer, head shape, K/V type or context the
   firmware does not take) is never served with it silently missing (`it_use` in
   `verified/insight_taps.bend`):
   - on a server of several models it loads with the radar off, and `/props` for that model says why
@@ -129,6 +135,26 @@ the hottest in one step, and fell behind the first chunks of the context as the 
   - a process that serves that model alone (`--generate`, or a server of one model) refuses the load with
     the message;
   - cores that do not answer fail the load either way.
+
+### On Inkling 2
+
+Inkling 2 has no rotary positions. A score of its attention is the content term (the query, scaled per row
+by the model's positive length factor tau, times the key after the short convolution), plus a learned bias
+of the relative position for the last 1024 positions (zero further back), and a softmax sink: one common
+logit that every row's softmax also weighs. The radar on Inkling 2 reads the query block of a global
+(full-context) application, `A<a>_qb` (default: application 35 of Inkling-2-Mini's 48, the global
+application nearest four fifths of the depth; `--context-radar-layer` takes the number of another global
+one, never a sliding-window one), and that application's key cache. Its score is the sum of the content
+terms. It leaves out:
+
+- the relative-position bias, which is the same for every chunk more than 1024 positions back and so does
+  not change their order. Within the last 1024 positions it favours what is near; the radar does not see
+  that;
+- the sink, which is one logit for every chunk of a row and so changes no chunk's rank.
+
+With FP8 K/V the engine's multipliers for an application's queries and keys are powers of two common to
+every head, so the radar's value table of the FP8 codes is the same as on Qwen3, and ranks are unchanged.
+Measured on the card: see "On the card (Inkling 2)" below.
 
 ## On the wire
 
@@ -216,7 +242,7 @@ in the firmware's scenario files and on the card (`--nic-selftest`).
 
 ## Tools
 
-- `gaudium --tap-capture <dir> --tap-capture-tensors L<l>_qb,...` writes the queries of every decode step and
+- `gaudium --tap-capture <dir> --tap-capture-tensors L<l>_qb,...` (Inkling 2: `A<a>_qb,...`) writes the queries of every decode step and
   the layers' keys to `<dir>/taps.bin` (the host reads them back; no firmware needed). A server that loads its
   engine again writes `taps-2.bin` and so on, and leaves the earlier files alone.
 - `tools/nic_insight/radar_check.py` computes the table above from such a capture (of the BF16 K/V cache: with
