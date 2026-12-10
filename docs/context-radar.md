@@ -154,7 +154,28 @@ terms. It leaves out:
 
 With FP8 K/V the engine's multipliers for an application's queries and keys are powers of two common to
 every head, so the radar's value table of the FP8 codes is the same as on Qwen3, and ranks are unchanged.
-Measured on the card: see "On the card (Inkling 2)" below.
+
+Measured with `tools/nic_insight/radar_check.py` on Inkling-2-Mini (BF16 K/V, greedy): two of the needle
+documents of `make_prompts.py` (6.8K tokens, about 213 chunks of 32 positions, the needle in chunks 16-18 and
+108-110), 63 answer tokens each, 126 decode steps. The attention the tool computes is the softmax of the
+content terms only (the bias and the sink left out, as above), so it is the radar's own measure of what the
+model reads, not the model's exact attention:
+
+| application | needle rank by attention (median) | by radar score (median) | radar top-1 | top-3 | rank corr. |
+|---:|---:|---:|---:|---:|---:|
+| 5  | 12 | 33 | 0 % | 0 % | 0.65 |
+| 11 | 6 | 16 | 4 % | 16 % | 0.71 |
+| 17 | 8 | 16 | 1 % | 6 % | 0.70 |
+| 23 | 12 | 13 | 4 % | 23 % | 0.60 |
+| 29 | 4 | 11 | 2 % | 11 % | 0.66 |
+| 35 | 6 | 9 | 6 % | 31 % | 0.57 |
+| 41 | 3 | 8 | 13 % | 29 % | 0.64 |
+| 47 | 4 | 10 | 8 % | 17 % | 0.54 |
+
+The readout means on Inkling 2 what it means on Qwen3, less sharply: the passage being read ranks near the
+top (a random order would put it near rank 107), but it is the hottest chunk in few steps. The default
+(application 35; 41 is as near four fifths of the depth and the lower one is taken) is among the best two.
+Two prompts are a small sample; the replies spent their first tokens in the model's reasoning.
 
 ## On the wire
 
