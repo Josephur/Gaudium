@@ -35,6 +35,7 @@ Never rely on memory or GPU analogies for MME geometry, TPC VLIW/SIMD instructio
   include!(concat!(env!("OUT_DIR"), "/verified.rs"));
   ```
 - **Device kernels (`tpc-clang` / Synapse GC plugin).** The TPC-C kernels (`*.c`, compiled into VLIW ELFs) and the Graph Compiler glue plugin are device-side artifacts built with the Intel Gaudi SDK. The Rust engine binds and fingerprints them, and validates their shapes through the Verified Core. Respect deinterleaved lane-order conventions on the hot path.
+- **Shared code first.** A feature is written once, outside the engines, and each engine family describes what it has; per-model code needs an architectural or measured reason. Section 3b says how.
 - **Zero Bend runtime in the final binary.** `rusty-bends-build` appears ONLY under `[build-dependencies]`, NEVER under `[dependencies]`. Proofs and `q=0` terms are verified at `cargo build` time and erased before Rust emission.
 
 ---
@@ -69,6 +70,27 @@ Never rely on memory or GPU analogies for MME geometry, TPC VLIW/SIMD instructio
   - the laws added, each with its `# catches:` body and the Rust call sites of the function it constrains;
   - what was left in the shell, and why;
   - **law findings:** the proof failures that forced a code fix (the law, what was wrong in the code, the commit), and the weak laws found in review (the law, the wrong body that still passed, the fix). Write "none" when there were none. These lines are how the project measures what its laws catch.
+
+---
+
+## 3b. Shared-First Rule (applies to every change)
+
+- **Write a feature once.** Logic that does not depend on a model's architecture lives in shared code, outside every engine. An engine family supplies a small description of what it has (tensor names, buffer addresses, layouts, limits) and calls the shared code's hooks. Before writing a feature, check whether another engine already has it: if so, extract the common part and move both onto it; never copy it into a second engine.
+- **Per-model code is allowed where the model or a measurement requires it.** An engine keeps its own version of something when:
+  - the architecture makes it different (graphs and kernels, cache and state layout, how many launches a step is, what a drafter needs); or
+  - the shared version is measurably slower on the card for that model.
+
+  The reason is written in a comment at the per-model code: the architectural fact, or the measurement with its configuration. "It was quicker to write" is not a reason.
+- **Share the part that is the same.** When only part of a feature differs per model, the shared code owns the common part and the engine supplies the rest through a hook. A hot loop may stay in the engine while its bookkeeping, its statistics and its verified rules are shared.
+- **Every family answers for every feature.** A capability is a method of the engine trait or an exhaustive match on the family, never a list with a default, so a new family cannot compile without stating its answer. A feature has a `cargo test` that fails when a family has neither a description nor a stated reason it cannot take the feature (`gaudium/tests/mem_report.rs` is the model).
+- **A new flag works on every engine family.** A command-line flag, environment variable, config field or request field is added for all families in the same change. It may be limited to some families only when:
+  - it names something only those models have (a drafter kind, an audio input, a recurrent-state option); or
+  - the other families need new graph or kernel work to honour it, in which case the pull request says so and opens an issue for each family left out.
+
+  A limited flag says which families take it in its `--help` line, and the engines outside that list refuse it with a message (the next rule). A flag is never added for one engine "for now" without that issue.
+- **Nothing is silently ignored.** An engine that cannot honour a flag, a config field or a request field refuses it with a message, or reports it as off for that model where a server serves several. It never accepts the option and drops it.
+- **One rule, one place.** A decision of the kinds in section 3a is verified once and called by every engine. The same rule written again under another name is a defect.
+- **Report it.** Every hand-off says which families the change works on, what was left per-model and why, and what was found duplicated but left alone (with an issue number).
 
 ---
 
@@ -215,6 +237,7 @@ Before ending the session, confirm that the server is up and answers a request f
 - **Name the issue.** The PR description says which issue the change belongs to: `Closes #N` when it meets everything the issue asks for, `Refs #N` when it is a part. Work without an issue gets one first, or one line in the PR on why none is needed.
 - **Green before it is opened for review.** `BEND_VERDICT=require cargo check`, `cargo test` and the Web UI tests (`node --test test/` in `ui/`) pass on the branch. The description carries:
   - the hand-off of section 3a (laws added with their `# catches:` bodies, the Rust call sites that use them, what stayed in the shell and why, and the law findings);
+  - the hand-off of section 3b (which families the change works on, what stayed per-model and why, what was found duplicated and left alone);
   - whether `rusty-bends.lock` changed, with the review verdict for every law it seals (section 5);
   - card measurements with their configuration, when the change claims any (section 7).
 - **Squash merge, then clean up.** A PR merges as one commit once its checks pass and the user has approved it; the merge is given its message explicitly (section 9, commit identity). At merge its branch is deleted and its worktree removed (`git worktree remove`).
