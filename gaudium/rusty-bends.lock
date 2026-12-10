@@ -2704,6 +2704,8 @@ c03f9cd205e7afaf  it_lane_row_inside  law it_lane_row_inside : for + r0 : Nat fo
 853a093204f88a2b  it_probes_ok_fits  law it_probes_ok_fits : for + b : Bool for + fh : Nat for + fl : Nat for + h : Nat for + u : Nat for + s : Nat for + m : Nat { Bool.and ( it_probes_ok ( b , fh , fl , h , u , s , m ) , Bool.not ( nc_probes_fit ( fh , fl , h , u ) ) ) == False { } : Bool }
 # promise it_probes_ok_fits: the mind reader takes only probes made for the model (nc_probes_fit).
 # harm it_probes_ok_fits: probes of another model would be shown as this model's state.
+432dd4df92549a40  it_probes_ok_inside  law it_probes_ok_inside : { it_probes_ok ( True { } , 3n , 1n , 3n , 3n , 16n , 4n ) == True { } : Bool }
+# promise it_probes_ok_inside: probes made for a model of several layers whose rows are padded to the widest stride the mind reader's firmware takes are read.
 511250ee310306ca  it_probes_ok_needs_bf16  law it_probes_ok_needs_bf16 : for + fh : Nat for + fl : Nat for + h : Nat for + u : Nat for + s : Nat for + m : Nat { it_probes_ok ( False { } , fh , fl , h , u , s , m ) == False { } : Bool }
 # promise it_probes_ok_needs_bf16: the mind reader never reads the hidden rows of a model whose rows are not BF16.
 # harm it_probes_ok_needs_bf16: the probes would be computed from values that are not there and shown as the model's state.
@@ -2712,6 +2714,14 @@ c03f9cd205e7afaf  it_lane_row_inside  law it_lane_row_inside : for + r0 : Nat fo
 2d52d9e06f83f093  it_probes_ok_stride  law it_probes_ok_stride : for + b : Bool for + fh : Nat for + fl : Nat for + h : Nat for + u : Nat for + s : Nat for + m : Nat { Bool.and ( it_probes_ok ( b , fh , fl , h , u , s , m ) , Bool.not ( Bool.and ( Nat.is_eq ( Nat.mod ( s , 2n ) , 0n ) , Bool.and ( Nat.is_le ( h , Nat.div ( s , 2n ) ) , Nat.is_le ( s , Nat.mul ( 4n , m ) ) ) ) ) ) == False { } : Bool }
 # promise it_probes_ok_stride: the mind reader takes only rows whose stride its firmware takes: whole BF16 elements, no row running into the next, within four bytes per element of its limit.
 # harm it_probes_ok_stride: the firmware would refuse every step and the mind reader would be on with no values.
+775abd509b0cc6c1  it_probes_take_hidden  law it_probes_take_hidden : for + b : Bool for + fh : Nat for + fl : Nat for + h : Nat for + u : Nat for + s : Nat for + m : Nat { Bool.and ( it_probes_take ( b , fh , fl , h , u , s , m ) , Bool.not ( Bool.and ( Nat.is_gt ( h , 0n ) , Nat.is_le ( h , m ) ) ) ) == False { } : Bool }
+# promise it_probes_take_hidden: the mind reader takes only a hidden state its firmware holds: one element or more, and no more than its limit.
+# harm it_probes_take_hidden: the firmware would refuse the configuration and the load would fail instead of serving the model without the readout.
+2bef4449c1ca57fc  it_probes_take_inside  law it_probes_take_inside : { it_probes_take ( True { } , 3n , 1n , 3n , 3n , 16n , 4n ) == True { } : Bool }
+# promise it_probes_take_inside: probes for a model whose hidden state is under the firmware's limit, with rows it reads, are taken.
+deca763512c79752  it_probes_take_ok  law it_probes_take_ok : for + b : Bool for + fh : Nat for + fl : Nat for + h : Nat for + u : Nat for + s : Nat for + m : Nat { Bool.and ( it_probes_take ( b , fh , fl , h , u , s , m ) , Bool.not ( it_probes_ok ( b , fh , fl , h , u , s , m ) ) ) == False { } : Bool }
+# promise it_probes_take_ok: the mind reader takes only probes it_probes_ok takes.
+# harm it_probes_take_ok: probes of another model, or rows the firmware refuses, would be read.
 a64627cf9ea0a23b  it_rows_taken_some  law it_rows_taken_some : for + n : Nat for + m : Nat { Nat.is_gt ( it_rows_taken ( 1n + n , 1n + m ) , 0n ) == True { } : Bool }
 # promise it_rows_taken_some: a step with accepted rows names at least one row to a core that takes rows.
 330fc53be4270199  it_rows_taken_within  law it_rows_taken_within : for + n : Nat for + m : Nat { Bool.or ( Nat.is_lt ( n , it_rows_taken ( n , m ) ) , Nat.is_lt ( m , it_rows_taken ( n , m ) ) ) == False { } : Bool }
@@ -2724,6 +2734,14 @@ cc851ba51ddda207  it_step_fits_below  law it_step_fits_below : for + t : Nat for
 2feabe7503315b59  it_step_fits_within  law it_step_fits_within : for + t : Nat for + m : Nat { Bool.and ( it_step_fits ( t , m ) , Nat.is_lt ( m , t ) ) == False { } : Bool }
 # promise it_step_fits_within: a step is given to a core only when its rows per query head are no more than the core reads.
 # harm it_step_fits_within: the core would read the step's query block with a stride it refuses or past the block.
+d90b11168fa495a2  it_step_give_fits  law it_step_give_fits : for + t : Nat for + n : Nat for + m : Nat { Bool.and ( it_step_give ( t , n , m ) , Bool.not ( it_step_ok ( t , m ) ) ) == False { } : Bool }
+# promise it_step_give_fits: a step is given to a core only when it fits the core (it_step_ok).
+# harm it_step_give_fits: the firmware would refuse the request and the core would be taken out of use.
+9c81c93e8405cc6f  it_step_give_needs_rows  law it_step_give_needs_rows : for + t : Nat for + m : Nat { it_step_give ( t , 0n , m ) == False { } : Bool }
+# promise it_step_give_needs_rows: a request that names no row is never sent to a core.
+# harm it_step_give_needs_rows: the firmware would refuse the request and the core would be taken out of use.
+d9ccd2dba7f50e43  it_step_give_some  law it_step_give_some : for + t : Nat for + n : Nat for + m : Nat { it_step_give ( 1n + t , 1n + n , Nat.add ( 1n + t , m ) ) == True { } : Bool }
+# promise it_step_give_some: a step that fits a core and names one row or more is given to the core.
 ddeaec7f26714531  it_step_ok_fits  law it_step_ok_fits : for + t : Nat for + m : Nat { Bool.and ( it_step_ok ( t , m ) , Bool.not ( it_step_fits ( t , m ) ) ) == False { } : Bool }
 # promise it_step_ok_fits: a step given to a core fits what the core reads.
 # harm it_step_ok_fits: the firmware would refuse the request and the core would be taken out of use.
@@ -2757,6 +2775,8 @@ e768faf9677f9fc4  it_wd_fit_inside  law it_wd_fit_inside : { it_wd_fit ( 2n , 1n
 da32ce1e9337f7d8  it_wd_ok_fits  law it_wd_ok_fits : for + b : Bool for + h : Nat for + u : Nat for + s : Nat for + m : Nat { Bool.and ( it_wd_ok ( b , h , u , s , m ) , Bool.not ( it_wd_fit ( h , u , m ) ) ) == False { } : Bool }
 # promise it_wd_ok_fits: the watchdog takes only rows it scans (it_wd_fit).
 # harm it_wd_ok_fits: the firmware would refuse the configuration and the watchdog would be on without scanning.
+438da365d1a26b85  it_wd_ok_inside  law it_wd_ok_inside : { it_wd_ok ( True { } , 4n , 3n , 16n , 8n ) == True { } : Bool }
+# promise it_wd_ok_inside: BF16 rows of several layers, shorter than the watchdog's limit and padded to the widest stride its firmware takes, are scanned.
 6af983b27ae35e3c  it_wd_ok_needs_bf16  law it_wd_ok_needs_bf16 : for + h : Nat for + u : Nat for + s : Nat for + m : Nat { it_wd_ok ( False { } , h , u , s , m ) == False { } : Bool }
 # promise it_wd_ok_needs_bf16: the watchdog never scans the hidden rows of a model whose rows are not BF16.
 # harm it_wd_ok_needs_bf16: the firmware would read other elements as BF16 and end requests on values that are not there.
@@ -5854,6 +5874,8 @@ f6dea183ce268bd4  rd_take_needs_order_and_kv  law rd_take_needs_order_and_kv : f
 04819180cba41e10  rd_take_shape  law rd_take_shape : for + o : Bool for + kv : Bool for + k : Nat for + d : Nat for + g : Nat for + mk : Nat for + mr : Nat for + mg : Nat { Bool.and ( rd_take ( o , kv , k , d , g , mk , mr , mg ) , Bool.not ( rd_shape_ok ( k , d , g , mk , mr , mg ) ) ) == False { } : Bool }
 # promise rd_take_shape: the radar takes a model only when the firmware takes its attention shape.
 # harm rd_take_shape: the firmware would refuse the configuration and the radar would be on with no scores.
+c066de7eb16ca8c1  rd_take_some  law rd_take_some : { rd_take ( True { } , True { } , 2n , 8n , 2n , 4n , 64n , 4n ) == True { } : Bool }
+# promise rd_take_some: a model whose query blocks, key elements and attention shape the firmware takes is given the radar.
 f1cbe1206fb49073  recipe_destroy_idempotent  law recipe_destroy_idempotent : for s : RecipeState { recipe_step ( recipe_step ( s , EvRecDestroy { } ) , EvRecDestroy { } ) == recipe_step ( s , EvRecDestroy { } ) : RecipeState }
 836167e72b5b07af  recipe_destroyed_absorbing  law recipe_destroyed_absorbing : for ev : RecipeEvent { recipe_step ( RecDestroyed { } , ev ) == RecDestroyed { } : RecipeState }
 92be5dbfd21a2829  recipe_dwell_reaches_delay  law recipe_dwell_reaches_delay : for + delay : Nat for + extra : Nat { recipe_dwell_elapsed ( Nat.add ( delay , extra ) , delay ) == True { } : Bool }
