@@ -1544,6 +1544,9 @@ fn print_insight(tap: &gaudium::nic::insight::InsightTap) {
         })
         .collect();
     let busy = if idle { "" } else { "; a core was still busy at the end" };
+    if let Some(why) = tap.no_readout_reason() {
+        eprintln!("[gaudium] NIC-core readouts: some steps gave none: {why}");
+    }
     if let Some(set) = gaudium::nic::options::get().probes_for(None).and_then(|p| gaudium::nic::probes::loaded(&p)) {
         let rows: usize = pframes.iter().map(|f| f.values.len()).sum();
         let us: f64 = pframes.iter().map(|f| f64::from(f.core_us)).sum();

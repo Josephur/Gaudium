@@ -103,16 +103,17 @@ export function MindPanel({ mind, info, live, picked, onProbe }) {
 }
 
 // A feature the server runs for other models that this model was loaded without, and why.
-export function UnavailableCard({ feature, why }) {
+export function UnavailableCard({ feature, why, lead = 'Not available for this model' }) {
   return html`<section class="insight-card insight-off">
     <h3>${feature}</h3>
-    <div class="insight-note">Not available for this model: ${why}</div>
+    <div class="insight-note">${lead}: ${why}</div>
   </section>`;
 }
 
 // The column beside the chat that holds the panels.
-export function InsightPanel({ offered, radar, mind, mindInfo, live, passage, onPick, probe, onProbe, themeKey }) {
+export function InsightPanel({ offered, radar, mind, mindInfo, live, none, passage, onPick, probe, onProbe, themeKey }) {
   return html`<aside class=${cx('insight', live && 'is-live')} aria-label="Model insights">
+    ${none ? html`<${UnavailableCard} feature="This reply" lead="Some steps gave no readout" why=${none} />` : null}
     ${offered.radar ? html`<${RadarPanel} radar=${radar} live=${live} passage=${passage} onPick=${onPick} themeKey=${themeKey} />` : null}
     ${offered.mind || mindInfo ? html`<${MindPanel} mind=${mind} info=${mindInfo || offered.mind} live=${live} picked=${probe} onProbe=${onProbe} />` : null}
     ${(offered.unavailable || []).map((u) => html`<${UnavailableCard} key=${u.feature} feature=${u.feature} why=${u.why} />`)}

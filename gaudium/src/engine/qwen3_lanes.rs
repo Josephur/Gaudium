@@ -37,6 +37,9 @@ use crate::core::lanes::{
 };
 use crate::engine::{FeedHead, LaneDone, LaneFeed, LaneJob, LaneOut, LaneView};
 
+/// Why a request served in a lane gets no readout of the features on the NIC cores.
+pub(super) const LANES_NO_READOUT: &str = "the batched steps of several lanes do not report to the NIC cores yet (#353); load with --parallel 1 for readouts";
+
 /// Name prefix of slot `j`'s own tensors in a batched step.
 pub fn slot_pfx(j: u64) -> String {
     format!("s{j}_")
@@ -1920,6 +1923,10 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
     } = job;
     activate(eng, lane);
     out(LaneOut::Started { lane, steps: true });
+    // [taps] the batched steps do not report to the step taps yet (#353): the request says so
+    if let Some(t) = &params.insight {
+        t.no_readout(LANES_NO_READOUT);
+    }
     let fail = |eng: &mut Qwen3Engine,
                 out: &mut Box<dyn FnMut(LaneOut) + Send>,
                 e: String,

@@ -415,7 +415,7 @@ impl StreamOut {
         let toks = std::mem::take(&mut self.ins_tokens);
         let from = self.ins_from;
         self.ins_from += toks.len() as u64;
-        super::insight::chunk_member(&t.drain(), Some((from, &toks)), self.ins_job)
+        super::insight::chunk_member(&t.drain(), Some((from, &toks)), self.ins_job, t.take_no_readout().as_deref())
     }
 
     /// A writer whose choices carry `logprobs` (the request asks for them).

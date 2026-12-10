@@ -195,7 +195,9 @@ fn radar_json(f: &RadarFrame) -> String {
 /// chunk, or nothing. Of several radar score sets only the newest goes out: each replaces the
 /// one before on the minimap. `tokens`: the texts of the reply tokens generated since the last
 /// chunk and the index of the first (the mind reader's panel shows its values token by token).
-pub fn chunk_member(items: &[Item], tokens: Option<(u64, &[String])>, job: u64) -> String {
+/// `none`: why some of the request's steps give no readout (sent once, with the first chunk
+/// after it is known).
+pub fn chunk_member(items: &[Item], tokens: Option<(u64, &[String])>, job: u64, none: Option<&str>) -> String {
     let radar = items.iter().rev().find_map(|i| match i {
         Item::Radar(f) => Some(f),
         Item::Probes(_) => None,
@@ -216,6 +218,9 @@ pub fn chunk_member(items: &[Item], tokens: Option<(u64, &[String])>, job: u64) 
     if !probes.is_empty() {
         parts.push(format!("\"probes\":[{}]", probes.join(",")));
     }
+    if let Some(why) = none {
+        parts.push(format!("\"unavailable\":{}", crate::json::quote_json(why)));
+    }
     if let Some((from, t)) = tokens.filter(|(_, t)| !t.is_empty()) {
         let texts: Vec<String> = t.iter().map(|x| crate::json::quote_json(x)).collect();
         parts.push(format!("\"tokens\":{{\"from\":{from},\"t\":[{}]}}", texts.join(",")));
@@ -227,12 +232,50 @@ pub fn chunk_member(items: &[Item], tokens: Option<(u64, &[String])>, job: u64) 
     }
 }
 
-/// The context of the last request that asked for readouts: what a click on the minimap shows.
+/// The context of a request that asked for readouts: what a click on its minimap shows.
 #[derive(Debug, Clone, Default)]
 pub struct Context {
     pub job: u64,
     pub model: usize,
     pub ids: Vec<i32>,
+}
+
+/// Contexts kept for passages: the requests that may still be on a screen (several run at once
+/// in lanes, and a reply's minimap stays clickable after it ends).
+const HELD: usize = 8;
+
+/// The contexts of the last requests that asked for readouts, each under its own job: a passage
+/// is answered from the context of the request whose readouts were clicked, never another's.
+#[derive(Debug, Default)]
+pub struct Contexts {
+    held: std::collections::VecDeque<Context>,
+}
+
+impl Contexts {
+    /// A request that asked for readouts begins: its context is kept (the oldest kept one goes
+    /// when more than [`HELD`] are).
+    pub fn begin(&mut self, ctx: Context) {
+        self.held.retain(|c| c.job != ctx.job);
+        self.held.push_back(ctx);
+        while self.held.len() > HELD {
+            self.held.pop_front();
+        }
+    }
+
+    /// The reply's tokens join the context of request `job` (if it is still kept).
+    pub fn extend(&mut self, job: u64, tokens: &[i32]) {
+        if let Some(c) = self.held.iter_mut().find(|c| c.job == job) {
+            c.ids.extend_from_slice(tokens);
+        }
+    }
+
+    /// The context of request `job`, or of the newest request when no job is named.
+    pub fn get(&self, job: Option<u64>) -> Option<&Context> {
+        match job {
+            Some(j) => self.held.iter().find(|c| c.job == j),
+            None => self.held.back(),
+        }
+    }
 }
 
 /// The positions `[from, to)` of `ctx` a passage request may show: inside the context, at most
@@ -245,6 +288,33 @@ pub fn passage_range(ctx: &Context, from: u64, to: u64, limit: u64) -> Option<(u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_request_keeps_its_own_context() {
+        let mut c = Contexts::default();
+        assert!(c.get(None).is_none());
+        c.begin(Context { job: 1, model: 0, ids: vec![1, 2] });
+        c.begin(Context { job: 2, model: 1, ids: vec![7] });
+        c.extend(1, &[3]);
+        c.extend(2, &[8, 9]);
+        assert_eq!(c.get(Some(1)).unwrap().ids, vec![1, 2, 3]);
+        assert_eq!((c.get(Some(2)).unwrap().model, c.get(Some(2)).unwrap().ids.clone()), (1, vec![7, 8, 9]));
+        assert_eq!(c.get(None).unwrap().job, 2);
+        assert!(c.get(Some(3)).is_none());
+        // only the newest are kept
+        for j in 3..3 + HELD as u64 {
+            c.begin(Context { job: j, model: 0, ids: vec![] });
+        }
+        assert!(c.get(Some(1)).is_none() && c.get(Some(2)).is_none());
+        assert!(c.get(Some(3)).is_some());
+        c.extend(1, &[5]);
+    }
+
+    #[test]
+    fn a_model_without_probes_of_its_own_says_so() {
+        // (the options are the process's: none here, so the mind reader is not asked for)
+        assert_eq!(mind_reader_json(None, "m"), "{\"enabled\":false}");
+    }
 
     #[test]
     fn a_feature_left_off_for_a_model_says_why() {
@@ -300,8 +370,8 @@ mod tests {
             scores[hot] = 900;
             Item::Radar(RadarFrame { step, gen_from: step * 4, gen_to: step * 4 + 4, chunk_tokens: 32, scores, exp: -3, core_us: 271.6 })
         };
-        assert_eq!(chunk_member(&[], None, 7), "");
-        let m = chunk_member(&[frame(0, 1), frame(1, 6)], None, 7);
+        assert_eq!(chunk_member(&[], None, 7, None), "");
+        let m = chunk_member(&[frame(0, 1), frame(1, 6)], None, 7, None);
         let v = crate::json::parse_json(&format!("{{{}}}", &m[1..])).unwrap();
         assert_eq!(v.get(REQUEST_FIELD).unwrap().get("job").and_then(JsonValue::as_i64), Some(7));
         let r = v.get(REQUEST_FIELD).unwrap().get("radar").unwrap();
@@ -321,7 +391,7 @@ mod tests {
     fn every_probe_frame_goes_out_beside_the_newest_scores() {
         let pf = |step: u64, from: u64| Item::Probes(ProbeFrame { step, base: 0, gen_from: from, values: vec![vec![0.5, -1.25], vec![f32::NAN, 2.0]], core_us: 160.0 });
         let rf = Item::Radar(RadarFrame { step: 1, gen_from: 2, gen_to: 4, chunk_tokens: 32, scores: vec![1, 5, 2, 1], exp: 0, core_us: 300.0 });
-        let m = chunk_member(&[pf(0, 0), rf, pf(1, 2)], None, 1);
+        let m = chunk_member(&[pf(0, 0), rf, pf(1, 2)], None, 1, None);
         let v = crate::json::parse_json(&format!("{{{}}}", &m[1..])).unwrap();
         let i = v.get(REQUEST_FIELD).unwrap();
         assert!(i.get("radar").is_some());
@@ -333,16 +403,19 @@ mod tests {
         // a value that is not a number goes out as 0, never as invalid JSON
         assert_eq!(rows[1].as_array().unwrap()[0].as_f64(), Some(0.0));
         // probes alone
-        let m = chunk_member(&[pf(3, 9)], None, 1);
+        let m = chunk_member(&[pf(3, 9)], None, 1, None);
         assert!(m.contains("\"probes\"") && !m.contains("\"radar\""));
         // token texts ride along, quoted as JSON
         let toks = vec!["He".to_string(), "\"llo\n".to_string()];
-        let m = chunk_member(&[], Some((7, &toks)), 1);
+        let m = chunk_member(&[], Some((7, &toks)), 1, None);
         let v = crate::json::parse_json(&format!("{{{}}}", &m[1..])).unwrap();
         let t = v.get(REQUEST_FIELD).unwrap().get("tokens").unwrap();
         assert_eq!(t.get("from").and_then(JsonValue::as_i64), Some(7));
         assert_eq!(t.get("t").and_then(JsonValue::as_array).unwrap()[1].as_str(), Some("\"llo\n"));
-        assert_eq!(chunk_member(&[], Some((7, &[])), 1), "");
+        assert_eq!(chunk_member(&[], Some((7, &[])), 1, None), "");
+        // a request some of whose steps give no readout is told why
+        let m = chunk_member(&[], None, 4, Some("why"));
+        assert_eq!(m, ",\"gaudium_insight\":{\"job\":4,\"unavailable\":\"why\"}");
     }
 
     #[test]

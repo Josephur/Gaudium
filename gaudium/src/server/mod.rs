@@ -576,7 +576,7 @@ struct AppState {
     recent: requests::RecentRequests,
     /// The context of the last request that asked for the NIC-core readouts
     /// (`/gaudium/insight/passage`); shown only.
-    insight_ctx: Mutex<insight::Context>,
+    insight_ctx: Mutex<insight::Contexts>,
     /// How long a streamed chat reply goes without a write before a keep-alive goes out (ms):
     /// [`SSE_HEARTBEAT`] in service, shorter in tests.
     stream_heartbeat_ms: AtomicU64,
@@ -2876,7 +2876,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
         turn: turn_prefill::TurnPrefill::default(),
         lanes: lanes::LaneHub::new(n_models),
         recent: requests::RecentRequests::new(requests::RECENT_REQUESTS),
-        insight_ctx: Mutex::new(insight::Context::default()),
+        insight_ctx: Mutex::new(insight::Contexts::default()),
         stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
         responses: response_store::ResponseStore::new(cfg.response_store),
         media: Mutex::new(media_rt),
@@ -4019,10 +4019,10 @@ fn handle_tokenize(state: &AppState, req: &HttpRequest, stream: &mut Conn) {
 }
 
 /// `GET /gaudium/insight/passage?from=<position>&to=<position>[&job=<n>]`: the text of a run of
-/// positions of the context of the last request that asked for the NIC-core readouts. `job`: the
-/// request the caller's readouts are of (the `job` of their `gaudium_insight` member); when
-/// another request has asked since, the positions are no longer that request's and the answer
-/// is 409 instead of another context's text.
+/// positions of the context of request `job` (the `job` of the caller's `gaudium_insight`
+/// member; without one, the newest request that asked for the NIC-core readouts). Each request
+/// keeps its own context (`insight::Contexts`), so two requests served at once each answer for
+/// themselves; a context no longer kept answers 409, never another request's text.
 fn handle_insight_passage(state: &AppState, req: &HttpRequest, stream: &mut Conn) {
     if !insight::offered() {
         write_error(stream, 404, "not_found_error", "no feature on the NIC cores is on");
@@ -4033,16 +4033,24 @@ fn handle_insight_passage(state: &AppState, req: &HttpRequest, stream: &mut Conn
         write_error(stream, 400, "invalid_request_error", "'from' and 'to' must be positions");
         return;
     };
-    let ctx = state.insight_ctx.lock().unwrap().clone();
-    if req.query.get("job").is_some_and(|j| j.parse::<u64>().ok() != Some(ctx.job)) {
+    let job = req.query.get("job").map(|j| j.parse::<u64>().ok());
+    let ctx = match job {
+        Some(None) => {
+            write_error(stream, 400, "invalid_request_error", "'job' must be a number");
+            return;
+        }
+        Some(Some(j)) => state.insight_ctx.lock().unwrap().get(Some(j)).cloned(),
+        None => state.insight_ctx.lock().unwrap().get(None).cloned(),
+    };
+    let Some(ctx) = ctx else {
         write_error(
             stream,
             409,
             "invalid_request_error",
-            "this context is no longer held: another request has asked for readouts since",
+            "this context is no longer held: newer requests have asked for readouts since",
         );
         return;
-    }
+    };
     let Some((a, b)) = insight::passage_range(&ctx, from, to, 4096) else {
         write_error(stream, 404, "not_found_error", "no such positions in the last context");
         return;
@@ -6296,7 +6304,7 @@ fn run_prompt(
     let insight_tap = (stream_mode && insight::asked(val, insight_off.as_deref(), &state.models[idx].id)).then(crate::nic::insight::InsightTap::new);
     let insight_tokens = insight::wants_tokens(insight_off.as_deref(), &state.models[idx].id);
     if insight_tap.is_some() {
-        *state.insight_ctx.lock().unwrap() = insight::Context { job: req_num, model: idx, ids: prompt_ids.clone() };
+        state.insight_ctx.lock().unwrap().begin(insight::Context { job: req_num, model: idx, ids: prompt_ids.clone() });
     }
     let run_params = |r: usize| Qwen3GenParams {
         seed: choices::choice_seed(seed, r as u64),
@@ -7158,10 +7166,7 @@ fn run_prompt(
     };
     let n_gen = rep.generated_tokens.len() as u64;
     if insight_tap.is_some() {
-        let mut c = state.insight_ctx.lock().unwrap();
-        if c.job == req_num {
-            c.ids.extend_from_slice(&rep.generated_tokens);
-        }
+        state.insight_ctx.lock().unwrap().extend(req_num, &rep.generated_tokens);
     }
     // The reply's launches as its feed reported them: the engine's reporter, or (a lane) the
     // lane's launch events of the first generation.
