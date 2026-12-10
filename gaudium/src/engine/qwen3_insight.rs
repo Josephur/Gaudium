@@ -10,7 +10,7 @@
 
 use super::*;
 use crate::engine::insight::{self as tapl, TapModel, Unit};
-pub(super) use crate::engine::insight::{bind, place, CoreRead, Launch, Path, Want};
+pub(super) use crate::engine::insight::{bind, bind_slot, place, CoreRead, Launch, Path, SlotOut, SlotStep, Want};
 use crate::verified as v;
 
 /// The description of this engine's step tensors for a model.
@@ -46,6 +46,40 @@ pub(super) fn launch(eng: &mut Qwen3Engine, ahead: bool, parity: usize) -> Launc
         Some(t) => t.launch(ahead, parity),
         None => Launch { n: 0, slot: parity as u64 & 1, second: false, ahead },
     }
+}
+
+/// Counts a launch of the lanes (a batched step, or a lane's single-row step), before it is
+/// submitted. A lane's launches interleave with the other lanes' and a speculative group may
+/// queue its next launch ahead at any step, so every lane launch takes its buffer from the ring
+/// of four in turn (`Taps::launch_turn`, `it_turn_slot`): no four launches in a row write one.
+/// Without taps: the tensors' own buffers, nothing counted.
+pub(super) fn launch_lanes(eng: &mut Qwen3Engine) -> Launch {
+    match eng.insight.as_mut() {
+        Some(t) => t.launch_turn(true),
+        None => Launch { n: 0, slot: 0, second: false, ahead: true },
+    }
+}
+
+/// One collected launch of the lanes on `path` (`Taps::step_slots`): `slots` in the launch's
+/// slot order, slot `j`'s own tensors named with `prefix(j)`.
+pub(super) fn step_slots(eng: &mut Qwen3Engine, path: Path, tl: Launch, slots: &[tapl::SlotStep], prefix: &dyn Fn(u64) -> String) -> Result<(), String> {
+    let Some(t) = eng.insight.as_mut() else {
+        return Ok(());
+    };
+    t.step_slots(&eng.dev, path, tl, slots, prefix)
+}
+
+/// Whether the taps want lane `lane`'s steps (a readout or the watchdog asked for them).
+pub(super) fn reads(eng: &Qwen3Engine, lane: usize) -> bool {
+    eng.insight.as_ref().is_some_and(|t| t.reads(lane))
+}
+
+/// The request of lane `lane` ends (the lane is active: its caches are the engine's).
+pub(super) fn end_request_on(eng: &mut Qwen3Engine, lane: usize) -> Result<(), String> {
+    let Some(t) = eng.insight.as_mut() else {
+        return Ok(());
+    };
+    t.end_request(lane, &eng.dev, &eng.kv_addr)
 }
 
 /// A launch that writes tapped tensors without being reported (`Taps::stray`).

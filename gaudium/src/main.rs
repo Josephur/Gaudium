@@ -226,9 +226,10 @@ fn print_usage() {
          \x20                       described (Qwen3 and Qwen3.5 dense and MoE; Qwen4-MoE, Gemma 4\n\
          \x20                       and Inkling 2 are pending, #353): every decode loop of one\n\
          \x20                       stream (greedy, sampled, on-card sampler, pipelined, every\n\
-         \x20                       drafter's verify, trees, prompt lookup); with --parallel above\n\
-         \x20                       1 the summaries are split between the lanes and a lane's steps\n\
-         \x20                       say on the stream that they give no readout yet. BF16 and FP8\n\
+         \x20                       drafter's verify, trees, prompt lookup) and, with --parallel\n\
+         \x20                       above 1, the lanes' batched steps (K=0, every drafter, the\n\
+         \x20                       single-row steps near a lane's end), each lane with its own\n\
+         \x20                       share of the summaries and its own readouts. BF16 and FP8\n\
          \x20                       K/V. A model that cannot take it is refused, or, on a server of\n\
          \x20                       several models, loaded with the radar off (/props and the Web\n\
          \x20                       UI say why). No compiled graph changes: the\n\

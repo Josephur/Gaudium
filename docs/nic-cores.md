@@ -63,7 +63,9 @@ else, and the engine only ever names its own planned buffers to it. The flight r
 reads, 48 counters of the compute sync manager (three per signal set, at fixed addresses), the one
 uncached load of the image. The firmware checks every address and
 length again (the device address range, the window's end) and refuses anything else. A refusal, a fault or a
-missed answer takes a core out of use until the device is closed; the model goes on unaffected.
+missed answer takes a core out of use until the device is closed; the model goes on unaffected. Every model
+load opens the device again (a switch, a reload after a park, a load after a failed one), and the cores are
+checked afresh then: a core that went out of use costs the rest of that load only.
 
 ## What it costs
 
@@ -100,8 +102,12 @@ The words of a core's data memory the engine touches are bounded by `fr_obj_read
 `verified/insight_taps.bend` holds what the shared tap layer (`src/engine/insight/`) decides for every engine
 family: whether a feature runs for a model (`it_use`: exactly when its core answers and the model fits, and
 never silently off for a process that serves one model), which rows of a step a core reads (`it_lane_row_ok`,
-`it_row`, `it_rows_taken`: only inside the reporting lane's own rows, never past the core's limit), which
-buffer of a tapped tensor a launch writes (`it_turn_slot`: never the one a launch still in flight was given),
+`it_row`, `it_rows_taken`: only inside the reporting lane's own rows, never past the core's limit), where a
+lane's rows start in a batched step (`it_next_row0`: where the step packs the slot, `ln_pack_end`), which
+buffer of a tapped tensor a launch writes (`it_turn_slot`: never the one a launch still in flight was given; `it_kind_gap`: a launch that picks its buffer another way first makes every earlier readout stale),
+and the launch clock all lanes share moves by a whole ring when a lane starts a request (or a one-row prompt
+launches a stray step): the other lanes then lose the readouts of up to four steps still being read (shown data
+only, never tokens),
 a bound on the rows of a verify step counted final (`it_final_rows`: the count of a tree step's rows that lie in
 place is a scan in the shell, and the chain verify passes its accepted count), whether the firmware takes the
 radar's shape and the model's query blocks and key elements (`rd_take`, `rd_shape_ok`, `rd_kv_known`: whole groups of
@@ -109,8 +115,11 @@ four key channels, BF16 or FP8 keys), the share of the radar's summary table eac
 chunks never overlap another's), whether the watchdog and the mind reader can read a model's hidden rows
 (`it_wd_ok`, `it_probes_ok`, `it_probes_take`: BF16 rows, a hidden size and a row stride the firmware takes) and
 whether a step is given to a core (`it_step_ok`, `it_step_give`: it fits, and names rows). A core that a refused
-request took out of use counts as not answering at the next load; a configuration the firmware still refuses
-fails the load with its answer.
+request took out of use stays out (`nc_failed_stays_out`) until the device closes, and counts as not answering
+for a feature that starts later in the same load; a configuration the firmware refuses at the start fails that
+load with its answer, and the next load checks and configures the core again. A refusal stays a fault of the
+core, not an answer: the firmware forgets its old configuration before it checks a new one, so a core whose
+configuration was refused does no work for any feature.
 
 Not verified, tested instead: the firmware itself (C, checked by the scenario files under two emulators and by
 `--nic-selftest` on the card), the runtime settings and the JSON patch, the mapping of device blocks, threads.

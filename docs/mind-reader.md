@@ -113,8 +113,8 @@ after the weights were rounded to bytes.
   buffer again had been made before the core finished reading (`docs/context-radar.md`, "Scores").
 - **Where it runs.** As the context radar (`docs/context-radar.md`, "Where it runs" and "Lanes"): every
   engine whose step taps are described (the Qwen3 engine today; Qwen4-MoE, Gemma 4 and Inkling 2 pending,
-  #353) and every decode loop of one stream, drafters, trees and prompt lookup included. A request served in
-  a lane (`--parallel` above 1) is told on its stream that the batched steps do not report yet. A model that
+  #353): every decode loop of one stream, drafters, trees and prompt lookup included, and the lanes' batched
+  steps (`--parallel` above 1), where each lane's request gets the values of its own rows. A model that
   cannot take it (a pending engine, probes made for another shape, no probes file for it) is handled as for
   the radar: on a server of several models it loads with the mind reader off and `/props` says why
   (`"mind_reader": {"enabled": false, "unavailable": "<why>"}`), while a process that serves that model alone

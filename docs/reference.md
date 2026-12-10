@@ -197,9 +197,10 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         described (Qwen3 and Qwen3.5 dense and MoE; Qwen4-MoE, Gemma 4
                         and Inkling 2 are pending, #353): every decode loop of one
                         stream (greedy, sampled, on-card sampler, pipelined, every
-                        drafter's verify, trees, prompt lookup); with --parallel above
-                        1 the summaries are split between the lanes and a lane's steps
-                        say on the stream that they give no readout yet. BF16 and FP8
+                        drafter's verify, trees, prompt lookup) and, with --parallel
+                        above 1, the lanes' batched steps (K=0, every drafter, the
+                        single-row steps near a lane's end), each lane with its own
+                        share of the summaries and its own readouts. BF16 and FP8
                         K/V. A model that cannot take it is refused, or, on a server of
                         several models, loaded with the radar off (/props and the Web
                         UI say why). No compiled graph changes: the

@@ -2303,9 +2303,6 @@ impl Qwen3Engine {
         let reset_mode = request_reset::ResetMode::from_config(cfg.request_reset.as_deref())?;
         // [lanes] several requests at once
         let n_lanes = served_lanes(cfg, &spec) as usize;
-        if n_lanes > 1 {
-            crate::circuit_breaker::not_watched("this load's lane sessions (--parallel above 1)");
-        }
         // [lanes] the verify form of the speculative steps (several lanes: the replay form unless
         // a form was named)
         let step_opts = {
@@ -2647,7 +2644,7 @@ impl Qwen3Engine {
             );
         }
         let lane_head = std::cell::Cell::new(crate::engine::lm_head::BoundHead::default());
-        let lane_plan = if n_lanes > 1 {
+        let mut lane_plan = if n_lanes > 1 {
             let (family, sampler, k0) = match specdec.as_ref() {
                 Some(sd) => (
                     lanes_rt::LaneFamily::Spec(sd.lane_graph(per_lane_rope)),
@@ -2690,6 +2687,11 @@ impl Qwen3Engine {
             Some(p)
         } else {
             None
+        };
+        // step taps: the batched steps' tapped tensors get their further buffers too
+        let lane_tap_lens = match (lane_plan.as_mut(), &tap_want) {
+            (Some(lp), Some(w)) => lp.add_tap_buffers(w)?,
+            _ => ins_rt::CoreRead::new(),
         };
         // one readout matrix per load: a recipe that binds another one than the K=0 readout
         // would not produce K=0's tokens (the verified `lm_head_set_ok`)
@@ -3354,6 +3356,8 @@ impl Qwen3Engine {
                     let b = crate::verified::ln_lane_buf_bytes(bytes);
                     act.insert(name.clone(), suballoc(&mut act_arena, b)?);
                 }
+                // step taps: each buffer a core reads is placed in its room, in one window
+                ins_rt::place(&lane_tap_lens, &mut act).map_err(|e| format!("lanes: {e}"))?;
                 let mut io = BTreeMap::new();
                 let io_b = crate::verified::ln_lane_buf_bytes(lanes_rt::IO_SCALAR);
                 for name in lanes_rt::io_names(lp.n) {
@@ -3902,6 +3906,9 @@ impl Qwen3Engine {
                 let mut t = crate::engine::insight::Taps::build(w, &tap_model, &step_act_addr, kcaches, &dev, cfg.verbose)?;
                 if let Some(sd) = specdec.as_ref() {
                     t.add_path(ins_rt::Path::Verify, sd.tap_addr(), &[String::new()]);
+                }
+                if let Some(rt) = lane_rt.as_ref() {
+                    t.add_path(ins_rt::Path::Batched, rt.base(), &lanes_rt::tap_prefixes(rt.lanes()));
                 }
                 Some(t)
             }

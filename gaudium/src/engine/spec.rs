@@ -3407,19 +3407,22 @@ pub(super) fn write_i32s(eng: &mut Qwen3Engine, writes: &[(u64, &[i32])]) -> Res
 
 /// [lanes] One single-row step of the active lane over `nch` chunks with its step buffers of
 /// parity `p` (the narrowest step, which drafts nothing), as a single stream steps near the end
-/// of its context. `samp` = the lane's sampler parameters `(samp_f, samp_i)`. Returns the emitted
-/// tokens (a negative value ends the list).
+/// of its context. `samp` = the lane's sampler parameters `(samp_f, samp_i)`; `tap_slot`: the
+/// buffer of the tapped tensors the step writes (the lanes' turn, `ins_rt::launch_lanes`).
+/// Returns the emitted tokens (a negative value ends the list).
 pub(super) fn lane_single_row_step(
     eng: &mut Qwen3Engine,
     sampled: bool,
     p: usize,
     nch: u64,
     samp: (u64, u64),
+    tap_slot: u64,
 ) -> Result<Vec<i32>, String> {
     ensure_step_as(eng, sampled, 1, nch)?;
     {
         let rt = eng.specdec.as_ref().expect("spec runtime");
         let mut pool = rt.step_pool(p, &eng.weights_addr, &eng.kv_addr, &eng.gdn_state);
+        ins_rt::bind_slot(&rt.tap_names, &rt.addr, tap_slot, &mut pool);
         pool.insert(crate::engine::sampler::SAMP_F.into(), samp.0);
         pool.insert(crate::engine::sampler::SAMP_I.into(), samp.1);
         let step = if sampled {
