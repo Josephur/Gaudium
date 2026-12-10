@@ -18,8 +18,8 @@ import nic_core.bend as N
 #     flight never share one, and every slot is one the plan holds;
 #   - where a lane's radar summaries lie in the core's one summary table (`rd_lane_cap`,
 #     `rd_lane_chunk`): every lane has its own range, inside the table;
-#   - which key rows of a step are final for the radar (`it_final_rows`): a tree step's last
-#     accepted row may still be moved by the next step;
+#   - which key rows of a step are final for the radar (`it_final_rows`): a tree step's accepted
+#     rows off the spine are still moved by the next step;
 #   - whether a model's shape fits the firmware (`rd_shape_ok`, `it_wd_fit`, `it_step_fits`).
 # Which request a readout is pushed to is the shell's: every report carries the tap of the
 # request whose lane's rows and caches it names, built from one slot index.
@@ -43,14 +43,6 @@ def it_shift_excl_le(+r: Nat, +w: Nat, +i: Nat) -> {Bool.and(Nat.is_le(i, w), Na
       N.nc_le_lt_excl(i, w)
     case 1n+rp:
       it_shift_excl_le(rp, w, i)
-
-# `1 + n <= n` never holds.
-def it_le_succ_false(+n: Nat) -> {Nat.is_le(1n+n, n) == False{} : Bool}:
-  match n:
-    case 0n:
-      {==}
-    case 1n+np:
-      it_le_succ_false(np)
 
 # `(1 + a) * q <= (1 + l) * q` when `a < 1 + l`.
 def it_mul_succ_le(+a: Nat, +lp: Nat, +q: Nat, h: {Nat.is_lt(a, 1n+lp) == True{} : Bool}) -> {Nat.is_le(Nat.mul(1n+a, q), Nat.mul(1n+lp, q)) == True{} : Bool}:
@@ -110,13 +102,11 @@ def it_step_fits(+trows: Nat, +limit: Nat) -> Bool:
   Nat.is_le(trows, limit)
 
 # Key rows of a step's `n` accepted rows that hold final keys once the step is collected:
-# `moved` = the last of them still lies at a tree slot that the next step moves to its position.
-def it_final_rows(+n: Nat, +moved: Bool) -> Nat:
-  match moved:
-    case True{}:
-      Nat.sub(n, 1n)
-    case False{}:
-      n
+# `in_place` = how many of them, from the first, already lie at their own position (a tree
+# step's accepted rows after the first one off the spine lie at tree slots, which the next step
+# moves to their positions).
+def it_final_rows(+n: Nat, +in_place: Nat) -> Nat:
+  Nat.min(n, in_place)
 
 # ============================================================================
 # 4. Which buffer a batched launch writes
@@ -293,33 +283,34 @@ def it_step_fits_within(t, m):
 
 # promise: the key rows counted final after a step are never more than it accepted.
 # harm: the radar would summarise key rows the step did not keep.
-# catches: one row too many counted (the False{} case gives Nat.add(n, 1n))
+# catches: the larger count taken (it_final_rows gives Nat.max(n, in_place))
 law it_final_rows_within:
   for +n: Nat
-  for +m: Bool
-  {Nat.is_lt(n, it_final_rows(n, m)) == False{} : Bool}
+  for +k: Nat
+  {Nat.is_lt(n, it_final_rows(n, k)) == False{} : Bool}
 
-def it_final_rows_within(n, m):
-  match m:
-    case True{}:
-      G.g_le_lt_excl.dec(Nat.sub(n, 1n), n, True{}, Equal.sym(Bool, Nat.is_le(Nat.sub(n, 1n), n), True{}, G.g_nat_sub_le_self(n, 1n)))
-    case False{}:
-      G.g_nat_lt_irrefl(n)
+def it_final_rows_within(n, k):
+  G.g_le_lt_excl.dec(Nat.min(n, k), n, True{}, Equal.sym(Bool, Nat.is_le(Nat.min(n, k), n), True{}, L.nat_min_le_l(n, k)))
 
-# promise: a key row the next step still moves is never counted final.
-# harm: the radar would summarise a tree leaf's keys from the slot they leave, which a later step writes.
-# catches: the moved row counted (the True{} case gives n)
+# promise: a key row the next step still moves to its position is never counted final.
+# harm: the radar would summarise a tree row's keys from the slot they leave, which a later step writes.
+# catches: the rows in place ignored (it_final_rows gives n)
 law it_final_rows_skip_moved:
   for +n: Nat
-  {Bool.and(Nat.is_gt(n, 0n), Nat.is_le(n, it_final_rows(n, True{}))) == False{} : Bool}
+  for +k: Nat
+  {Nat.is_lt(k, it_final_rows(n, k)) == False{} : Bool}
 
-def it_final_rows_skip_moved(n):
-  match n:
-    case 0n:
-      {==}
-    case 1n+np:
-      %Equal.sym(Nat, Nat.sub(np, 0n), np, L.nat_sub_zero_r(np)) : {Bool.and(Nat.is_gt(1n+np, 0n), Nat.is_le(1n+np, _)) == False{} : Bool}
-      it_le_succ_false(np)
+def it_final_rows_skip_moved(n, k):
+  G.g_le_lt_excl.dec(Nat.min(n, k), k, True{}, Equal.sym(Bool, Nat.is_le(Nat.min(n, k), k), True{}, L.nat_min_le_r(n, k)))
+
+# promise: a step whose accepted rows all lie in place counts every one of them final.
+# catches: it_final_rows counts nothing (constant 0n)
+law it_final_rows_all_in_place:
+  for +n: Nat
+  {Nat.is_le(n, it_final_rows(n, n)) == True{} : Bool}
+
+def it_final_rows_all_in_place(n):
+  G.g_nat_le_min(n, n, n, L.nat_le_refl(n), L.nat_le_refl(n))
 
 # promise: a batched launch writes a buffer of its loop's ring.
 # harm: a launch would be bound to a buffer the plan does not hold, or the freshness rule would be given a ring the launches do not follow.

@@ -450,9 +450,24 @@ fn strip_index(name: &str, max_letters: usize) -> Option<&str> {
     }
 }
 
+/// The part of a buffer of the step taps (`engine/insight/`): a tapped tensor's further
+/// buffers, a drafter's scratch of one, the radar's summaries and the probes' weights.
+pub fn tap_part(name: &str) -> Option<&'static str> {
+    name.starts_with("nc_").then_some("step-taps")
+}
+
+/// The part of a buffer of the single-stream step's activations: the step taps' own, or the
+/// step's activations.
+pub fn step_act_part(name: &str) -> &'static str {
+    tap_part(name).unwrap_or("activations")
+}
+
 /// The part of a buffer of the speculative step's plan: the drafter's own buffers, or the
 /// verify rows' activations (trunk layer buffers at the verify width).
 pub fn spec_act_part(name: &str) -> &'static str {
+    if let Some(p) = tap_part(name) {
+        return p;
+    }
     let drafter = name.starts_with("ds")
         || name.starts_with("df")
         || name.starts_with("mtp")

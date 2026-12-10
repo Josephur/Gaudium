@@ -35,6 +35,15 @@ use crate::verified::{
     LayerSkipMode,
 };
 
+/// Name prefix of the drafter's scratch for a tapped step tensor (`engine/insight/`): the
+/// drafter's passes write their rows of that tensor there.
+pub(super) const DRAFT_TAP_PREFIX: &str = "nc_draft_";
+
+/// The drafter's scratch of tapped tensor `name`.
+pub(super) fn draft_tap_name(name: &str) -> String {
+    format!("{DRAFT_TAP_PREFIX}{name}")
+}
+
 /// Default layer-skip schedule for dense models with `< 48` layers (e.g. Qwen3-8B, 36L).
 pub const DEFAULT_SCHEDULE: &str = "keep=0.67,first=4,last=4";
 /// Default layer-skip schedule for deep dense models (`>= 48` layers, e.g. Qwen3.8-27B, 64L).
@@ -1075,6 +1084,12 @@ impl LayerSkipRt {
         }
         for (k, &v) in spec_addr {
             pool.insert(k.clone(), v);
+        }
+        // [taps] a tapped tensor of the trunk is written to the drafter's own scratch
+        for (k, &v) in spec_addr {
+            if let Some(t) = k.strip_prefix(DRAFT_TAP_PREFIX) {
+                pool.insert(t.to_string(), v);
+            }
         }
         let vp_bool = vp != 0;
         if d == 0 {

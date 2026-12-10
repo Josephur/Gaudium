@@ -213,11 +213,11 @@ pub(super) fn decode(
                     qwen3_traffic::decode_step(&eng.spec, eng.max_ctx, nch)
                 });
                 let tl = if samp_on {
-                    // the on-card sampler's steps write the tapped tensors and are not reported
-                    ins_rt::stray(eng);
-                    tryd!(samp_rt::launch_step_ahead(eng, nch, p)
+                    // [taps] counted before it is submitted, as the host-picked steps below
+                    let tl = ins_rt::launch(eng, true, p);
+                    tryd!(samp_rt::launch_step_ahead(eng, nch, p, tl.second)
                         .map_err(|e| format!("decode step {launched} (cursor={cursor_val}): {e}")));
-                    ins_rt::Launch::default()
+                    tl
                 } else {
                     // [taps] counted before it is submitted; the second pair of four writes the
                     // tapped tensors' other two buffers
@@ -253,8 +253,8 @@ pub(super) fn decode(
                 .map_err(|e| format!("wait decode step {}: {e}", out.steps)));
             let tok = tryd!(eng.read_i32_scalar(tok_addr[1 - fp]));
             let lp = tryd!(lp_rt::slot_entries(eng, fp, 1, &[tok], params)).pop();
-            // step taps: this step's row (the on-card sampler's steps are not reported)
-            if !samp_on {
+            // step taps: this step's row
+            {
                 let (cursor, tok_in) = ((prompt_len + out.steps) as u64, *generated.last().unwrap_or(&first_tok));
                 let top1 = lp.as_ref().map_or(f32::NAN, |e| e.logprob as f32);
                 tryd!(ins_rt::step(eng, ins_rt::Path::K0, tl, 1, &[0], cursor, 1, &[tok_in], &[tok], &[top1]));

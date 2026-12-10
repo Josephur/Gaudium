@@ -3820,7 +3820,7 @@ impl Qwen3Engine {
         }
 
         if let Some(s) = samp.as_mut() {
-            s.finish(&dev, &base_step_addrs, &gdn_state, cfg.step.k0_pipeline)?;
+            s.finish(&dev, &base_step_addrs, &gdn_state, cfg.step.k0_pipeline, &tap_names)?;
         }
 
         let step_ids = *step_act_addr.get("ids").ok_or("missing step 'ids'")?;
@@ -4947,6 +4947,8 @@ impl Qwen3Engine {
         }
         let first_tok: i32 = if prompt_ids.len() == 1 {
             self.write_step_inputs(prompt_ids[0], 0)?;
+            // a one-row prompt's step writes the tapped tensors and is no decode step
+            ins_rt::stray(self);
             if self.lanes.is_some() {
                 // [lanes] the active lane's caches and states, bound at the launch
                 ttft_recipe_ms += lanes_rt::launch_one_row(self, gdn_parity, samp_on)?;
@@ -4954,7 +4956,6 @@ impl Qwen3Engine {
                 ttft_recipe_ms += samp_rt::ensure_step(self, 1)?;
                 samp_rt::launch_step(self, 1, gdn_parity)?;
             } else {
-                ins_rt::stray(self);
                 self.step_recipes[&1]
                     .launch_prepared(&self.dev, &self.step_launches[&1][gdn_parity])
                     .map_err(|e| format!("launch step (prompt len 1): {e}"))?;
@@ -5606,10 +5607,10 @@ impl Qwen3Engine {
             self.live.launch_begin_with(nch as u64, || {
                 qwen3_traffic::decode_step(&self.spec, self.max_ctx, nch as u64)
             });
-            let mut tap_launch = ins_rt::Launch::default();
+            // [taps] counted before it is submitted
+            let tap_launch;
             if samp_on {
-                // the on-card sampler's steps write the tapped tensors and are not reported
-                ins_rt::stray(self);
+                tap_launch = ins_rt::launch(self, false, gdn_parity);
                 samp_rt::launch_step(self, nch as u64, gdn_parity).map_err(|e| {
                     format!("decode step {decode_steps} (cursor={cursor_val}): {e}")
                 })?;
@@ -5660,8 +5661,8 @@ impl Qwen3Engine {
 
             let step_logits = self.step_logits;
             let lp = lp_rt::row_now(self, step_logits, next_tok, params)?;
-            // step taps: this step's row (the on-card sampler's steps are not reported)
-            if !samp_on {
+            // step taps: this step's row
+            {
                 let top1 = lp.as_ref().map_or(f32::NAN, |e| e.logprob as f32);
                 ins_rt::step(self, ins_rt::Path::K0, tap_launch, 1, &[0], cursor_val, 1, &[cur_tok], &[next_tok], &[top1])?;
             }
@@ -6205,7 +6206,7 @@ impl Qwen3HbmPlan {
             }
         }
         if let Some(lp) = lane_plan {
-            r.add_map(HbmCat::CatOther, &lp.act_specs, |_| "lanes");
+            r.add_map(HbmCat::CatOther, &lp.act_specs, |n| crate::engine::mem_report::tap_part(n).unwrap_or("lanes"));
             r.add(HbmCat::CatOther, "lanes", "step inputs and outputs", lp.io_bytes);
             r.set_source(
                 "lanes",
@@ -6326,7 +6327,7 @@ impl Qwen3HbmPlan {
             fixed.pf_wave_bytes,
         );
         r.add_map(HbmCat::CatOther, head_act_specs, |_| "activations");
-        r.add_map(HbmCat::CatOther, step_act_specs, |_| "activations");
+        r.add_map(HbmCat::CatOther, step_act_specs, crate::engine::mem_report::step_act_part);
         r.add(
             HbmCat::CatOther,
             "workspace",

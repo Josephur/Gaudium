@@ -111,6 +111,29 @@ pub(super) fn step(
     t.step(&eng.dev, path, tl, &[part])
 }
 
+/// The rows of a tree step from its root to row `a`, root first.
+pub(super) fn tree_path(shape: &crate::tree::TreeShape, a: usize) -> Vec<usize> {
+    let mut path = vec![a];
+    let mut n = a;
+    while let Some(p) = shape.nodes.get(n).map(|x| x.parent).filter(|&p| p >= 0) {
+        n = p as usize;
+        path.push(n);
+        if path.len() > shape.nodes.len() {
+            break;
+        }
+    }
+    path.reverse();
+    path
+}
+
+/// Of a step's accepted rows (`rows[i]` = the row of the token at position `cursor + i`), how
+/// many hold final keys once the step is collected (`it_final_rows`): the ones up to the first
+/// row that does not lie at its own position (a tree slot, which the next step moves).
+pub(super) fn final_rows(rows: &[u32]) -> u64 {
+    let in_place = rows.iter().enumerate().take_while(|&(i, &r)| r as usize == i).count() as u64;
+    v::it_final_rows(rows.len() as u64, in_place)
+}
+
 /// The rows `0..n` (a chain's accepted rows).
 pub(super) fn first_rows(n: usize) -> Vec<u32> {
     (0..n as u32).collect()

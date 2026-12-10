@@ -2702,6 +2702,14 @@ impl SpecRuntime {
         self.tap_lens = crate::engine::insight::plan_alternates(&w.tensors, &mut self.act_specs)
             .map_err(|e| format!("verify steps: {e}"))?;
         self.tap_names = w.tensors.clone();
+        if self.layer_skip.is_some() {
+            // the drafter's passes run the trunk's layers too: their rows of a tapped tensor go to
+            // scratch of their own, never to a buffer a core may be reading
+            for t in &w.tensors {
+                let bytes = self.act_specs[t];
+                self.act_specs.insert(layer_skip::draft_tap_name(t), bytes);
+            }
+        }
         Ok(())
     }
 
