@@ -244,8 +244,8 @@ fn print_usage() {
          \x20                       its stream; the Web UI draws them as a minimap of the context.\n\
          \x20                       The scores are a similarity of the queries to each chunk as a\n\
          \x20                       whole, not the model's attention. Engines whose step taps are\n\
-         \x20                       described (Qwen3 and Qwen3.5 dense and MoE, Inkling 2;\n\
-         \x20                       Qwen4-MoE and Gemma 4 are pending, #353): every decode loop of one\n\
+         \x20                       described (Qwen3 and Qwen3.5 dense and MoE, Gemma 4, Inkling 2;\n\
+         \x20                       Qwen4-MoE is pending, #353): every decode loop of one\n\
          \x20                       stream (greedy, sampled, on-card sampler, pipelined, every\n\
          \x20                       drafter's verify, trees, prompt lookup) and, with --parallel\n\
          \x20                       above 1, the lanes' batched steps (K=0, every drafter, the\n\
@@ -253,11 +253,11 @@ fn print_usage() {
          \x20                       share of the summaries and its own readouts. BF16 and FP8\n\
          \x20                       K/V. A model that cannot take it is refused, or, on a server of\n\
          \x20                       several models, loaded with the radar off (/props and the Web\n\
-         \x20                       UI say why). No compiled graph changes: the\n\
-         \x20                       attention layer's query block gets three more buffers that\n\
-         \x20                       the steps write in turn (Inkling 2's batched lane step keeps\n\
-         \x20                       a tapped tensor in a buffer of its own, a recipe of its own);\n\
-         \x20                       tokens and speed stay as they are (docs/context-radar.md)\n\
+         \x20                       UI say why). The attention layer's query block gets three more\n\
+         \x20                       buffers that the steps write in turn; tokens and speed stay as\n\
+         \x20                       they are. No single-stream graph changes; the batched lane steps\n\
+         \x20                       of Gemma 4 and Inkling 2 keep a tapped tensor in a buffer of its\n\
+         \x20                       own (other recipes, same tokens) (docs/context-radar.md)\n\
          \x20 --context-radar-layer <l>\n\
          \x20                       The full-attention layer whose keys and queries the radar reads\n\
          \x20                       (on Inkling 2: a global application of the looped trunk;\n\
@@ -272,8 +272,8 @@ fn print_usage() {
          \x20                       each probe's held-out accuracy: a probe is a trained guess about\n\
          \x20                       the model's state, not a view into it. Same loads as\n\
          \x20                       --context-radar (a model that cannot take it, or one the probes\n\
-         \x20                       are not for, is handled the same way); no compiled graph\n\
-         \x20                       changes, tokens and speed stay as they are. A plain file is\n\
+         \x20                       are not for, is handled the same way; graphs as for\n\
+         \x20                       --context-radar), tokens and speed stay as they are. A plain file is\n\
          \x20                       for every model; <model id>=<file> (repeatable, one per id)\n\
          \x20                       gives a model probes of its own, and a model with neither has\n\
          \x20                       the mind reader off (/props says why) (docs/mind-reader.md)\n\
@@ -298,9 +298,9 @@ fn print_usage() {
          \x20                       only watches: tokens and every decode loop stay as they are. The\n\
          \x20                       loop detector runs on the host on every reply token; the logits\n\
          \x20                       the host reads (sampled on the host, penalised) are checked\n\
-         \x20                       before their token is taken. Qwen3 and Inkling 2 engines, one\n\
-         \x20                       request at a time and in lanes; other engines say at load that\n\
-         \x20                       they are not watched (docs/circuit-breaker.md)\n\
+         \x20                       before their token is taken. Qwen3, Gemma 4 and Inkling 2\n\
+         \x20                       engines, one request at a time and in lanes; other engines say at\n\
+         \x20                       load that they are not watched (docs/circuit-breaker.md)\n\
          \x20 --circuit-breaker-nic Also scan the hidden state the head reads (the last layer's\n\
          \x20                       output) of every decode step for NaNs and infinities on NIC core\n\
          \x20                       ARC 68 (needs --nic-firmware; same loads as --mind-reader). The\n\
@@ -318,8 +318,9 @@ fn print_usage() {
          \x20                       at most 2; a penalised request also gets +0.15 repetition\n\
          \x20                       penalty). Changes tokens. With nudges, requests decode in the\n\
          \x20                       plain loop (no pipelined greedy loop, no speculative decoding),\n\
-         \x20                       which the start log says; with the on-card sampler a nudge cannot\n\
-         \x20                       change the sampling and only delays the end\n\
+         \x20                       which the start log says; with the on-card sampler, and in a\n\
+         \x20                       lane (--parallel above 1), a nudge cannot change the sampling\n\
+         \x20                       and only delays the end\n\
          \x20 --circuit-breaker-snapshot <file>\n\
          \x20                       Append one JSON line per trip or nudge to <file>\n\
          \x20 --prefix-park-gb <GiB>\n\

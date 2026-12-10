@@ -3058,24 +3058,11 @@ fn report_spec(eng: &mut Qwen3Engine, runs: &[Option<Run>], l: &LaneLaunch, em: 
             let out = runs[lane]
                 .as_ref()
                 .filter(|r| !r.done() && ins_rt::reads(eng, lane))
-                .map(|r| spec_slot_out(r.cursor, r.cur_tok, e));
+                .map(|r| ins_rt::chain_out(r.cursor, r.cur_tok, e));
             ins_rt::SlotStep { lane, trows: t, out }
         })
         .collect();
     ins_rt::step_slots(eng, ins_rt::Path::Batched, l.tl, &slots, &slot_pfx)
-}
-
-/// A speculative slot's outcome for the step taps: the step read `tok` at `cursor` and emitted
-/// `em` (a negative value ends the list).
-fn spec_slot_out(cursor: u64, tok: i32, em: &[i32]) -> ins_rt::SlotOut {
-    let n = em.iter().take_while(|&&v| v >= 0).count();
-    let toks_out = em[..n].to_vec();
-    let mut toks_in = vec![tok];
-    toks_in.extend_from_slice(&toks_out[..n.saturating_sub(1)]);
-    // (a chain's accepted rows lie at their own positions: every one holds final keys)
-    let rows: Vec<u32> = (0..n as u32).collect();
-    let valid = cursor + ins_rt::final_rows(&rows);
-    ins_rt::SlotOut { rows, cursor, valid, toks_in, toks_out }
 }
 
 /// Waits for launch `l` and reads every slot's emitted tokens (its accepted drafts, then the
@@ -3391,7 +3378,7 @@ fn single_row_step(
     let tl = ins_rt::launch_lanes(eng);
     let em = spec::lane_single_row_step(eng, sampled, parity, nch, samp, tl.slot)?;
     if ins_rt::reads(eng, lane) && runs[lane].as_ref().is_some_and(|r| !r.done()) {
-        let slot = ins_rt::SlotStep { lane, trows: 1, out: Some(spec_slot_out(cursor, tok, &em)) };
+        let slot = ins_rt::SlotStep { lane, trows: 1, out: Some(ins_rt::chain_out(cursor, tok, &em)) };
         ins_rt::step_slots(eng, ins_rt::Path::Verify, tl, &[slot], &|_| String::new())?;
     }
     Ok(em)

@@ -104,6 +104,15 @@ const G4_MIN_PREFILL_TILE: u64 = 16;
 // --- readout: the decode step's byte model (host-only) ---
 #[path = "gemma4_readout.rs"]
 mod readout;
+// step taps: what the features on the NIC cores and the capture read of a decode step
+#[path = "gemma4_insight.rs"]
+mod ins_rt;
+
+/// The step-tap description of a model this engine serves (`engine::insight::TapModel`): what
+/// the features on the NIC cores and the capture read of its decode steps.
+pub fn tap_model(spec: &ModelSpec) -> Result<crate::engine::insight::TapModel, String> {
+    Ok(ins_rt::tap_model(&G4Dims::from_spec(spec, 1, G4NormMode::Row)?))
+}
 
 /// Largest ring the ring softmax kernel stages.
 const G4_MAX_RING: u64 = 4096;
@@ -234,6 +243,10 @@ pub struct G4Dims {
     pub norm: G4NormMode,
     /// Projection and MLP matrices run as per-output-channel FP8 GEMMs (`engine/fp8_graph.rs`).
     pub fp8: bool,
+    /// Step taps (`engine/insight/`): the tensors of the batched lane steps that a feature reads
+    /// (`L<l>_out`, `L<l>_qb`; empty without one). A batched step keeps them in device memory of
+    /// their own instead of the workspace (each slot's own `s<j>_L<l>_qb`).
+    pub tap_keep: Vec<String>,
     global: Vec<bool>,
 }
 
@@ -419,6 +432,7 @@ impl G4Dims {
             g_theta: g4.g_theta,
             norm,
             fp8: spec.fp8_weights,
+            tap_keep: Vec::new(),
             global,
         })
     }
@@ -1038,7 +1052,12 @@ fn append_g4_layer_batched(
         let st = ts[j];
         let r = gq * st;
         let sp = format!("s{j}_{lpfx}");
-        let qb = gb.add_intermediate(format!("{sp}qb"), bf, &[dh, r, b_kv]);
+        // (a tapped query block is the slot's own persistent tensor: `G4Dims::tap_keep`)
+        let qb = if d.tap_keep.iter().any(|n| *n == format!("{lpfx}qb")) {
+            gb.add_persistent_tensor(format!("{sp}qb"), bf, &[dh, r, b_kv])
+        } else {
+            gb.add_intermediate(format!("{sp}qb"), bf, &[dh, r, b_kv])
+        };
         let kcache = gb.get_or_add_persistent_tensor(
             format!("{}{kk}", slot.kv_pfx),
             bf,
@@ -1139,7 +1158,11 @@ fn append_g4_layer_batched(
     }
 
     let ls = gb.get_or_add_persistent_tensor(format!("{lpfx}ls"), bf, &[1, 1]);
-    let out = gb.add_intermediate(format!("{lpfx}out"), bf, &[hid, rows]);
+    let out = if d.tap_keep.iter().any(|n| *n == format!("{lpfx}out")) {
+        gb.add_persistent_tensor(format!("{lpfx}out"), bf, &[hid, rows])
+    } else {
+        gb.add_intermediate(format!("{lpfx}out"), bf, &[hid, rows])
+    };
     gb.op_mult_bf16(format!("{lpfx}lscale"), xs, ls, out);
     out
 }
@@ -1760,6 +1783,8 @@ struct G4Plan {
     /// Image input: the tiles of a prefill unit beyond the first (two layer buffers, ids, cursor
     /// and extension table each).
     unit_extra: u64,
+    /// Step taps: the buffers a NIC core reads, each with its room in `step_acts`.
+    tap_lens: crate::engine::insight::CoreRead,
 }
 
 impl G4Plan {
@@ -2057,7 +2082,8 @@ impl G4Plan {
         }
         if let Some(lp) = lane_plan {
             for (name, &bytes) in &lp.specs.act_specs {
-                r.add(HbmCat::CatOther, "lanes", name, g4v_part_bytes(bytes));
+                let part = crate::engine::mem_report::tap_part(name).unwrap_or("lanes");
+                r.add(HbmCat::CatOther, part, name, g4v_part_bytes(bytes));
             }
             for (name, bytes) in &lp.specs.io_specs {
                 r.add(HbmCat::CatOther, "lanes", name, g4v_part_bytes(*bytes));
@@ -2222,12 +2248,21 @@ pub struct Gemma4Engine {
     // Recipes (must drop before `dev`)
     head: CompiledRecipe,
     head_samp: Option<CompiledRecipe>,
-    step_recipes: BTreeMap<u64, (CompiledRecipe, PreparedLaunch)>, // bucket (chunks)
-    step_samp_recipes: BTreeMap<u64, (CompiledRecipe, PreparedLaunch)>, // bucket (chunks)
+    step_recipes: BTreeMap<u64, CompiledRecipe>,      // bucket (chunks)
+    step_samp_recipes: BTreeMap<u64, CompiledRecipe>, // bucket (chunks)
     /// Enqueue-ahead bindings per bucket: parity 1 reads the token parity 0 wrote (and the
     /// second cursor), so a step can be queued before its predecessor's token is read back.
     step_fb: BTreeMap<u64, [PreparedLaunch; 2]>,
     step_samp_fb: BTreeMap<u64, [PreparedLaunch; 2]>,
+    /// Step taps: the single stream's tapped step tensors (empty without taps), and the step
+    /// launches bound to their further buffers: `(sampled, bucket)` -> buffer `1..` -> parity.
+    step_tap_names: Vec<String>,
+    step_tap_fb: BTreeMap<(bool, u64), Vec<[PreparedLaunch; 2]>>,
+    /// Step taps (`engine/insight/`): the readouts of the NIC-core features and the capture
+    /// (must drop before `dev`).
+    insight: Option<crate::engine::insight::Taps>,
+    /// `--circuit-breaker`: the watcher of the single stream's request now running.
+    breaker: Option<Arc<crate::circuit_breaker::Breaker>>,
     /// The engine's enqueue-ahead switch (`--k0-pipeline`), from load.
     step_k0_pipeline: bool,
     /// Tokens a sampled request produces before a step is queued behind another (`--k0-hold`).
@@ -2527,6 +2562,20 @@ impl Gemma4Engine {
             norm.is_fp8_safe(),
         ));
 
+        // step taps: what the NIC-core features and the capture ask of this load (a plan without
+        // a device plans the buffers as if the cores answered)
+        let tap_model = ins_rt::tap_model(&G4Dims::from_spec(&spec, 1, norm)?);
+        let tap_want = crate::engine::insight::want(
+            &tap_model,
+            max_ctx,
+            n_lanes as u64,
+            dev_opt.as_ref().map_or(
+                crate::engine::insight::Cores { radar: true, probes: true, watchdog: true },
+                crate::engine::insight::Cores::of,
+            ),
+            cfg.probes_file.as_deref(),
+        )?;
+
         // ---- Plan + compile: find the largest prefill tile whose exact post-compile plan fits ----
         let mut tile = cfg.prefill_tile.clamp(1, G4_MAX_PREFILL_TILE);
         let mut fixed_ws_floor = MIN_SHARED_WORKSPACE_BYTES;
@@ -2553,7 +2602,12 @@ impl Gemma4Engine {
             let (dims, plan, vis_load, lane_specs) = loop {
                 // a sliding layer's ring holds its window beside the widest pass (tile or verify)
                 let pass_rows = tile.max(spec_cfg.as_ref().map_or(1, |s| s.max_rows()));
-                let d = G4Dims::from_spec(&spec, pass_rows, norm)?;
+                let mut d = G4Dims::from_spec(&spec, pass_rows, norm)?;
+                // step taps: the batched steps keep the tensors a feature reads in buffers of
+                // their own (without taps their graphs are unchanged)
+                if n_lanes > 1 {
+                    d.tap_keep = tap_want.as_ref().map_or_else(Vec::new, |w| w.tensors.clone());
+                }
                 if let Some(sc) = spec_cfg.as_mut() {
                     sc.tile = tile;
                     sc.check_target(&d)?;
@@ -2562,7 +2616,7 @@ impl Gemma4Engine {
                     Some(g) => Some(units::VisLoad::new(g.clone(), &spec, &d, tile)?),
                     None => None,
                 };
-                let p = G4Plan::build(
+                let mut p = G4Plan::build(
                     &d,
                     max_ctx,
                     max_chunks,
@@ -2571,8 +2625,13 @@ impl Gemma4Engine {
                     vl.as_ref(),
                     aud_geo.as_ref(),
                 );
+                // step taps: the tapped tensors' further buffers and the radar's summaries, each
+                // with the room to lie in one address window of the NIC cores
+                if let Some(w) = &tap_want {
+                    p.tap_lens = crate::engine::insight::plan(w, &tap_model, &mut p.step_acts, true)?;
+                }
                 let ls = if n_lanes > 1 {
-                    Some(lanes_rt::G4LaneSpecs::build(
+                    let mut ls = lanes_rt::G4LaneSpecs::build(
                         n_lanes,
                         &d,
                         spec_cfg.as_ref(),
@@ -2580,7 +2639,11 @@ impl Gemma4Engine {
                         &elf_hashes,
                         max_ctx,
                         max_chunks,
-                    )?)
+                    )?;
+                    if let Some(w) = &tap_want {
+                        ls.add_tap_buffers(w)?;
+                    }
+                    Some(ls)
                 } else {
                     None
                 };
@@ -3057,6 +3120,8 @@ impl Gemma4Engine {
         for (name, &bytes) in &plan.step_acts {
             step_act_addr.insert(name.clone(), arena_take(&mut act_arena, bytes)?);
         }
+        // step taps: each buffer a core reads is placed in its room, in one window
+        crate::engine::insight::place(&plan.tap_lens, &mut step_act_addr)?;
         let mut pf_scratch = BTreeMap::new();
         for (name, &bytes) in &plan.pf_scratch {
             pf_scratch.insert(name.clone(), arena_take(&mut act_arena, bytes)?);
@@ -3339,6 +3404,10 @@ impl Gemma4Engine {
             step_samp_recipes: BTreeMap::new(),
             step_fb: BTreeMap::new(),
             step_samp_fb: BTreeMap::new(),
+            step_tap_names: tap_want.as_ref().map_or_else(Vec::new, |w| w.tensors.clone()),
+            step_tap_fb: BTreeMap::new(),
+            insight: None,
+            breaker: None,
             step_k0_pipeline: cfg.step.k0_pipeline,
             step_k0_hold: cfg.step.k0_hold,
             samp_check_rows: 0,
@@ -3370,7 +3439,6 @@ impl Gemma4Engine {
             lanes: None,
             dev,
         };
-        let prepared = engine.prepare_step(&step1)?;
         engine.step_fb.insert(
             1,
             [
@@ -3378,7 +3446,11 @@ impl Gemma4Engine {
                 engine.prepare_step_parity(&step1, 1)?,
             ],
         );
-        engine.step_recipes.insert(1, (step1, prepared));
+        let taps = engine.prepare_step_taps(&step1)?;
+        if !taps.is_empty() {
+            engine.step_tap_fb.insert((false, 1), taps);
+        }
+        engine.step_recipes.insert(1, step1);
         if engine.samp_ready {
             let rsel = *engine
                 .step_act_addr
@@ -3390,6 +3462,18 @@ impl Gemma4Engine {
         if let Some(mut rt) = lane_rt {
             rt.finish(&engine.dev, &engine.weights_addr, &engine.step_act_addr)?;
             engine.lanes = Some(rt);
+        }
+        if let Some(w) = &tap_want {
+            // the radar reads each lane's key cache of its layer (a layer without keys of its own:
+            // its source layer's)
+            let kcaches = ins_rt::radar_kcaches(&engine.dims, w, &engine.kv_addr, engine.lanes.as_ref())?;
+            let mut t = crate::engine::insight::Taps::build(w, &tap_model, &engine.step_act_addr, kcaches, &engine.dev, engine.verbose)?;
+            // (the verify steps of a drafter write the one-row step's tensors, at more rows)
+            t.add_path(ins_rt::Path::Verify, &engine.step_act_addr, &[String::new()]);
+            if let Some(rt) = engine.lanes.as_ref() {
+                t.add_path(ins_rt::Path::Batched, &rt.base, &lanes_rt::tap_prefixes(rt.n));
+            }
+            engine.insight = Some(t);
         }
         engine.live.set_phase("idle", "ready");
         crate::hostmem::trim_allocator_heap();
@@ -3621,16 +3705,43 @@ impl Gemma4Engine {
     }
 
     /// Pre-validates the one binding list of a decode-step recipe.
-    fn prepare_step(&self, r: &CompiledRecipe) -> Result<PreparedLaunch, String> {
-        self.prepare_step_parity(r, 0)
+    fn prepare_step_parity(&self, r: &CompiledRecipe, parity: usize) -> Result<PreparedLaunch, String> {
+        self.prepare_step_at(r, parity, 0)
+    }
+
+    /// Step taps: the launches of step recipe `r` bound to the tapped tensors' further buffers
+    /// (buffer `1..`, each in both parities); none without taps.
+    fn prepare_step_taps(&self, r: &CompiledRecipe) -> Result<Vec<[PreparedLaunch; 2]>, String> {
+        if self.step_tap_names.is_empty() {
+            return Ok(Vec::new());
+        }
+        (1..crate::engine::insight::tap_slots())
+            .map(|slot| Ok([self.prepare_step_at(r, 0, slot)?, self.prepare_step_at(r, 1, slot)?]))
+            .collect()
+    }
+
+    /// The step recipe of `bucket` and its launch of `parity`, writing buffer `slot` of the
+    /// tapped tensors (0: their own; only a load with taps has the others).
+    fn step_launch(&self, sampled: bool, bucket: u64, parity: usize, slot: u64) -> (&CompiledRecipe, &PreparedLaunch) {
+        let (r, fb) = if sampled {
+            (&self.step_samp_recipes[&bucket], &self.step_samp_fb[&bucket])
+        } else {
+            (&self.step_recipes[&bucket], &self.step_fb[&bucket])
+        };
+        match slot {
+            0 => (r, &fb[parity]),
+            s => (r, &self.step_tap_fb[&(sampled, bucket)][s as usize - 1][parity]),
+        }
     }
 
     /// Parity `p` of a step recipe: parity 1 reads its token from the buffer parity 0 wrote
     /// its token to (and the second cursor), so it can be enqueued before that token is read.
-    fn prepare_step_parity(
+    /// It writes buffer `slot` of the tapped tensors (step taps; 0: their own).
+    fn prepare_step_at(
         &self,
         r: &CompiledRecipe,
         parity: usize,
+        slot: u64,
     ) -> Result<PreparedLaunch, String> {
         let mut pool = BTreeMap::new();
         for (k, &v) in &self.weights_addr {
@@ -3656,6 +3767,7 @@ impl Gemma4Engine {
             pool.insert("tokens".into(), ids);
             pool.insert("cursor".into(), cursor_b);
         }
+        crate::engine::insight::bind_slot(&self.step_tap_names, &self.step_act_addr, slot, &mut pool);
         let exact = select_exact_bindings(r, &pool)?;
         r.prepare_launch(&exact)
             .map_err(|e| format!("prepare decode step launch: {e}"))
@@ -3803,12 +3915,15 @@ impl Gemma4Engine {
             }
             let gb = self.describe_decode_recipe(&super::DecodeRecipe::Sampled(bucket))?;
             let r = self.compile(&gb, &format!("sampled decode step ({bucket} chunks)"))?;
-            let prepared = self.prepare_step(&r)?;
             let ahead = [
                 self.prepare_step_parity(&r, 0)?,
                 self.prepare_step_parity(&r, 1)?,
             ];
-            self.step_samp_recipes.insert(bucket, (r, prepared));
+            let taps = self.prepare_step_taps(&r)?;
+            if !taps.is_empty() {
+                self.step_tap_fb.insert((true, bucket), taps);
+            }
+            self.step_samp_recipes.insert(bucket, r);
             self.step_samp_fb.insert(bucket, ahead);
             return Ok(());
         }
@@ -3817,12 +3932,15 @@ impl Gemma4Engine {
         }
         let gb = self.describe_decode_recipe(&super::DecodeRecipe::Plain(bucket))?;
         let r = self.compile(&gb, &format!("decode step ({bucket} chunks)"))?;
-        let prepared = self.prepare_step(&r)?;
         let ahead = [
             self.prepare_step_parity(&r, 0)?,
             self.prepare_step_parity(&r, 1)?,
         ];
-        self.step_recipes.insert(bucket, (r, prepared));
+        let taps = self.prepare_step_taps(&r)?;
+        if !taps.is_empty() {
+            self.step_tap_fb.insert((false, bucket), taps);
+        }
+        self.step_recipes.insert(bucket, r);
         self.step_fb.insert(bucket, ahead);
         Ok(())
     }
@@ -3892,9 +4010,11 @@ impl Gemma4Engine {
         let mut p = 0usize;
         let mut eos = false;
         let mut cancel = false;
-        // (parity, bucket) of each queued step, oldest first
-        let mut flights: std::collections::VecDeque<(usize, u64)> =
+        // (parity, bucket, step-tap launch) of each queued step, oldest first
+        let mut flights: std::collections::VecDeque<(usize, u64, ins_rt::Launch)> =
             std::collections::VecDeque::new();
+        // the token the oldest queued step reads
+        let mut tok_in = first_tok;
         let res = (|| -> Result<(), String> {
             loop {
                 while crate::verified::step_ahead_may_launch(
@@ -3918,11 +4038,9 @@ impl Gemma4Engine {
                         // the last step that read this cursor (two launches back) is collected
                         self.write_i32_scalar(cur[p], cursor_val as i32)?;
                     }
-                    let (recipe, prep) = if sampled {
-                        (&self.step_samp_recipes[&bucket].0, &self.step_samp_fb[&bucket][p])
-                    } else {
-                        (&self.step_recipes[&bucket].0, &self.step_fb[&bucket][p])
-                    };
+                    // step taps: the launch's buffer of the tapped tensors (ring of four)
+                    let tl = ins_rt::launch(self, true, p);
+                    let (recipe, prep) = self.step_launch(sampled, bucket, p, tl.slot);
                     self.live.launch_begin_with(bucket, || {
                         readout::decode_step(&self.dims, self.max_ctx, bucket)
                     });
@@ -3935,21 +4053,24 @@ impl Gemma4Engine {
                     events[p]
                         .record_compute(&self.dev)
                         .map_err(|e| format!("record step event: {e}"))?;
-                    flights.push_back((p, bucket));
+                    flights.push_back((p, bucket, tl));
                     p ^= 1;
                     launched += 1;
                 }
-                let Some((fp, _bucket)) = flights.pop_front() else {
+                let Some((fp, _bucket, tl)) = flights.pop_front() else {
                     break;
                 };
                 if cancel {
-                    flights.push_front((fp, _bucket));
+                    flights.push_front((fp, _bucket, tl));
                     break;
                 }
                 events[fp]
                     .synchronize()
                     .map_err(|e| format!("wait decode step {steps}: {e}"))?;
                 let tok = self.read_i32_scalar(tok_out[fp])?;
+                let at = (prompt_len + steps) as u64;
+                ins_rt::step(self, ins_rt::Path::K0, tl, 1, at, tok_in, &[tok])?;
+                tok_in = tok;
                 steps += 1;
                 budget.record_emitted(1);
                 generated.push(tok);
@@ -4162,6 +4283,10 @@ impl Gemma4Engine {
         for &ch in raw.as_chunks::<2>().0 {
             bf16.push(u16::from_le_bytes(ch));
         }
+        // `--circuit-breaker`: a NaN or an infinity in a row the host read ends the request
+        if let Some(crate::circuit_breaker::Verdict::End(msg)) = self.breaker.as_ref().map(|b| b.logits(&bf16, u64::from(seq_pos))) {
+            return Err(msg);
+        }
         let dev_sp = self.dev_sample_params(params);
         Ok(sample_row(&bf16, &dev_sp, 0, seq_pos, true).token as i32)
     }
@@ -4208,14 +4333,37 @@ impl Gemma4Engine {
             }
         }
         let is_eos = |tok: i32| eos_ids.contains(&tok);
-        let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+        // `--circuit-breaker`: the request's watcher; a request it ends stops as a cancelled one
+        // does (after its last synced launch), and its tokens go through the loop detector
+        self.breaker = crate::circuit_breaker::Breaker::begin();
+        let breaker = self.breaker.clone();
+        let is_cancelled = || {
+            cancel.is_some_and(|c| c.load(Ordering::Relaxed)) || breaker.as_ref().is_some_and(|b| b.ended())
+        };
+        let mut watched = |tok: i32| match &breaker {
+            Some(b) if b.ended() => {}
+            Some(b) if matches!(b.token(tok), crate::circuit_breaker::Verdict::End(_)) => {}
+            _ => on_token(tok),
+        };
+        // step taps: the request tells them its prompt before the prefill writes the caches (of
+        // the active lane, whose caches the engine's buffers hold); a request that fails here is
+        // the breaker's fault event and ends the taps' request, as every later failure does
+        let tap_lane = ins_rt::active_lane(self);
+        if let Err(e) = ins_rt::begin_request_on(self, tap_lane, prompt_ids, params.insight.clone(), breaker.clone()) {
+            if let Some(b) = &breaker {
+                b.fault(&e);
+            }
+            self.breaker = None;
+            let _ = ins_rt::end_request_on(self, tap_lane);
+            return Err(e);
+        }
 
         let prec = self.precision_label();
         // the drafter runs unless the request opted out of speculation (`gaudium_method: "0"`)
         let drafts = crate::verified::spec_request_runs_drafter(
             self.specrt.is_some() && self.spec_on,
             params.non_speculative,
-        );
+        ) && crate::circuit_breaker::fast_paths_kept();
         let method_label = if let Some(rt) = self.specrt.as_ref().filter(|_| drafts) {
             rt.method_label(self.dims.fp8, params.temperature)
         } else if params.temperature > 0.0 {
@@ -4233,8 +4381,23 @@ impl Gemma4Engine {
             &mut budget,
             &is_eos,
             &is_cancelled,
-            &mut on_token,
+            &mut watched,
         );
+        let res = match (res, ins_rt::end_request_on(self, tap_lane)) {
+            (Ok(r), Err(e)) => Err(e).map(|()| r),
+            (r, _) => r,
+        };
+        // a request the breaker ended fails with its reason; a failure it did not cause is
+        // recorded as the guard's fault event
+        let res = match (&breaker, res) {
+            (Some(b), Ok(_)) if b.ended() => Err(b.why().unwrap_or_else(|| "circuit breaker".into())),
+            (Some(b), Err(e)) if !b.ended() => {
+                b.fault(&e);
+                Err(e)
+            }
+            (_, r) => r,
+        };
+        self.breaker = None;
         self.live.end_request();
         if let Some(v) = self.vision.as_mut() {
             v.req = None;
@@ -4373,6 +4536,7 @@ impl Gemma4Engine {
             spec::prefill_tile_hook(self, pos as u64, t)?;
             self.sync_compute("prefill tile")?;
             pos += t as usize;
+            ins_rt::prefill_rows(self, pos as u64);
             let (d, lmax) = (&self.dims, self.max_ctx);
             self.live.prefill_tile(
                 pos as u64,
@@ -4424,6 +4588,7 @@ impl Gemma4Engine {
             }
         }
         self.sync_compute("prefill readout")?;
+        ins_rt::prefill_rows(self, prompt_ids.len() as u64);
         let first_tok = if params.temperature > 0.0 && !sampled_card {
             self.sample_from_logits(
                 self.pf_scratch["logits"],
@@ -4521,7 +4686,9 @@ impl Gemma4Engine {
         if crate::verified::spec_request_runs_drafter(
             self.specrt.is_some() && self.spec_on,
             params.non_speculative,
-        ) && !stopped_by_eos
+        ) && crate::circuit_breaker::fast_paths_kept()
+            // (a circuit breaker with nudges keeps its requests in the plain loop)
+            && !stopped_by_eos
             && !stopped_by_cancel
             && !generated.is_empty()
             && budget.remaining() > 0
@@ -4600,6 +4767,8 @@ impl Gemma4Engine {
         let sampled = params.temperature > 0.0;
         let sampled_card = sampled && self.samp_ready;
         let ahead = self.calib.is_none()
+            // (a circuit breaker with nudges keeps its requests in the plain loop)
+            && crate::circuit_breaker::fast_paths_kept()
             && !stopped_by_eos
             && !stopped_by_cancel
             && !generated.is_empty()
@@ -4707,11 +4876,9 @@ impl Gemma4Engine {
                 )
                 .map_err(|e| format!("write step inputs H2D: {e}"))?;
 
-            let (recipe, prepared) = if sampled_card {
-                &self.step_samp_recipes[&bucket]
-            } else {
-                &self.step_recipes[&bucket]
-            };
+            // step taps: one launch at a time, the first pair of buffers in turn
+            let tl = ins_rt::launch(self, false, decode_steps & 1);
+            let (recipe, prepared) = self.step_launch(sampled_card, bucket, 0, tl.slot);
             // [readout hook] the launch mark, with the step's byte model
             self.live.launch_begin_with(bucket, || {
                 readout::decode_step(&self.dims, self.max_ctx, bucket)
@@ -4722,7 +4889,14 @@ impl Gemma4Engine {
             self.live.launch_submitted();
             self.sync_compute("decode step")?;
 
-            let next_tok = if sampled && !sampled_card {
+            // after a circuit breaker's nudge the host samples the row, hotter (not with the
+            // on-card sampler, whose parameters are on the card)
+            let nudges = self.breaker.as_ref().map_or(0, |b| b.nudges());
+            let next_tok = if nudges > 0 && !sampled_card {
+                let mut p = params.clone();
+                p.temperature = crate::circuit_breaker::nudged(p.temperature, p.penalties.repetition, nudges).0;
+                self.sample_from_logits(step_logits, &p, cursor_val as u32)?
+            } else if sampled && !sampled_card {
                 self.sample_from_logits(step_logits, params, cursor_val as u32)?
             } else {
                 let tok = self.read_i32_scalar(step_tokens)?;
@@ -4735,6 +4909,7 @@ impl Gemma4Engine {
                 }
                 tok
             };
+            ins_rt::step(self, ins_rt::Path::K0, tl, 1, cursor_val, cur_tok, &[next_tok])?;
 
             decode_steps += 1;
             budget.record_emitted(1);
@@ -4825,6 +5000,24 @@ pub(crate) mod tests {
             "vocab_size_per_layer_input": 262144, "num_kv_shared_layers": 20,
             "use_double_wide_mlp": true"#;
         ModelSpec::from_config_json(&spec_json(tc, 35, 5)).unwrap()
+    }
+
+    pub(crate) fn e4b() -> ModelSpec {
+        let tc = r#""hidden_size": 2560, "intermediate_size": 10240, "num_attention_heads": 8,
+            "num_key_value_heads": 2, "num_global_key_value_heads": null, "sliding_window": 512,
+            "attention_k_eq_v": false, "hidden_size_per_layer_input": 256,
+            "vocab_size_per_layer_input": 262144, "num_kv_shared_layers": 18,
+            "use_double_wide_mlp": false"#;
+        ModelSpec::from_config_json(&spec_json(tc, 42, 6)).unwrap()
+    }
+
+    pub(crate) fn b12() -> ModelSpec {
+        let tc = r#""hidden_size": 3840, "intermediate_size": 15360, "num_attention_heads": 16,
+            "num_key_value_heads": 8, "num_global_key_value_heads": 1, "sliding_window": 1024,
+            "attention_k_eq_v": true, "hidden_size_per_layer_input": 0,
+            "vocab_size_per_layer_input": 262144, "num_kv_shared_layers": 0,
+            "use_double_wide_mlp": false"#;
+        ModelSpec::from_config_json(&spec_json(tc, 48, 6)).unwrap()
     }
 
     pub(crate) fn b31() -> ModelSpec {

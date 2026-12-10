@@ -862,8 +862,6 @@ pub fn load_engine(cfg: &EngineConfig) -> Result<Box<dyn GenEngine>, String> {
         // several models, and says so; otherwise the load is refused, never served silently without it)
         ModelFamily::Gemma4 => {
             check_engine_setting_taken(false, false, cfg.kv_dtype, "Gemma 4")?;
-            crate::nic::options::untapped_engine(ModelFamily::Gemma4)?;
-            crate::circuit_breaker::not_watched("the Gemma 4 engine");
             Ok(Box::new(gemma4::Gemma4Engine::load(cfg)?))
         }
         ModelFamily::Inkling2 => {
