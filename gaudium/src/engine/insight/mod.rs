@@ -470,15 +470,29 @@ pub fn plan_alternates(tensors: &[String], acts: &mut BTreeMap<String, u64>) -> 
 }
 
 /// Binds the tapped tensors `names` in the pool of a launch that writes buffer `slot` of each
-/// (`nc_tap_slot`, `it_turn_slot`).
+/// (`nc_tap_slot`, `it_turn_slot`); slot 0 is the tensor's own buffer.
 pub fn bind_slot(names: &[String], addr: &BTreeMap<String, u64>, slot: u64, pool: &mut BTreeMap<String, u64>) {
-    if slot > 0 {
-        for t in names {
-            if let Some(&a) = addr.get(&alt_name(t, slot)) {
-                pool.insert(t.clone(), a);
+    for t in names {
+        let name = if slot > 0 { alt_name(t, slot) } else { t.clone() };
+        if let Some(&a) = addr.get(&name) {
+            pool.insert(t.clone(), a);
+        }
+    }
+}
+
+/// The tapped tensors of a path whose step tensors carry name prefixes (a batched step's slots):
+/// every `prefix + tensor` that `acts` holds, in the order of `tensors`, then of `prefixes`.
+pub fn path_tensors(tensors: &[String], prefixes: &[String], acts: &BTreeMap<String, u64>) -> Vec<String> {
+    let mut out = Vec::new();
+    for t in tensors {
+        for p in prefixes {
+            let name = format!("{p}{t}");
+            if acts.contains_key(&name) && !out.contains(&name) {
+                out.push(name);
             }
         }
     }
+    out
 }
 
 /// Binds the tapped tensors in the pool of a launch of step parity `parity`, in the first or the
@@ -548,6 +562,43 @@ pub struct LaneStep<'a> {
     pub top1: &'a [f32],
 }
 
+/// One slot of a batched launch, in the launch's slot order: its lane, its rows per query head,
+/// and what the step gave the lane when its step is reported (`None`: a slot whose request ended
+/// or failed in the step; its rows still come before the next slot's).
+#[derive(Debug, Clone)]
+pub struct SlotStep {
+    pub lane: usize,
+    pub trows: u64,
+    pub out: Option<SlotOut>,
+}
+
+/// What a batched step gave one lane: its accepted rows (indices in the slot), the context
+/// position of the first, the positions whose keys are final after it, and the tokens each
+/// accepted row read and gave.
+#[derive(Debug, Clone, Default)]
+pub struct SlotOut {
+    pub rows: Vec<u32>,
+    pub cursor: u64,
+    pub valid: u64,
+    pub toks_in: Vec<i32>,
+    pub toks_out: Vec<i32>,
+}
+
+/// The first row of each slot of a batched step whose slots hold `trows` rows each, in slot
+/// order: the slots lie one after the other from row 0, where the step packs them
+/// (`it_next_row0`, equal to the packing's `ln_pack_end`).
+pub fn slot_row0s(trows: impl IntoIterator<Item = u64>) -> Vec<u64> {
+    let mut row0 = 0;
+    trows
+        .into_iter()
+        .map(|t| {
+            let at = row0;
+            row0 = v::it_next_row0(row0, t);
+            at
+        })
+        .collect()
+}
+
 /// The rows of a lane a core is given, as indices of the step tensor: `it_row` of each accepted
 /// row that `it_lane_row_ok` keeps, at most `it_rows_taken` of them.
 pub fn core_rows(row0: u64, width: u64, rows: &[u32]) -> Vec<u32> {
@@ -606,7 +657,9 @@ pub struct Taps {
     /// Where the launches of a loop that launches ahead are in their cycle of four.
     turn: v::NcTurn,
     /// The kind of loop the last counted launch was made by.
-    last_ahead: Option<bool>,
+    /// The kind of the last launch (`it_same_kind`): its buffer picked by turn, and launched
+    /// ahead. `None` after a launch the taps were not told about (the clock already moved).
+    last_kind: Option<(bool, bool)>,
     lanes: Vec<LaneState>,
 }
 
@@ -737,7 +790,7 @@ impl Taps {
             capture,
             launched,
             turn: v::NcTurn::NcTurn0,
-            last_ahead: None,
+            last_kind: None,
             lanes: (0..w.lanes.max(1)).map(|_| LaneState { ctx_first_image: u64::MAX, ..LaneState::default() }).collect(),
         })
     }
@@ -767,7 +820,7 @@ impl Taps {
     /// Counts a decode-step launch, before it is submitted. `ahead`: the loop keeps two launches
     /// in flight; `parity`: the launch's step parity.
     pub fn launch(&mut self, ahead: bool, parity: usize) -> Launch {
-        self.switch_kind(ahead);
+        self.switch_kind(false, ahead);
         let second = v::nc_launch_second(ahead, self.turn);
         if ahead {
             self.turn = v::nc_turn_next(self.turn);
@@ -779,17 +832,18 @@ impl Taps {
     /// Counts a batched launch, before it is submitted: its lanes have state parities of their
     /// own, so the launch's turn picks the buffer it writes (`it_turn_slot`).
     pub fn launch_turn(&mut self, ahead: bool) -> Launch {
-        self.switch_kind(ahead);
+        self.switch_kind(true, ahead);
         let t = self.turn;
         self.turn = v::nc_turn_next(t);
         let n = self.launched.fetch_add(1, Ordering::AcqRel);
         Launch { n, slot: v::it_turn_slot(ahead, t), second: v::nc_launch_second(ahead, t), ahead }
     }
 
-    fn switch_kind(&mut self, ahead: bool) {
-        if self.last_ahead.replace(ahead).is_some_and(|was| was != ahead) {
-            // the other kind of loop wrote the buffers in another order: nothing outstanding counts
-            self.launched.fetch_add(tap_slots(), Ordering::AcqRel);
+    /// A launch of `turn` / `ahead` (`it_same_kind`): after a launch of another kind, which wrote
+    /// the buffers in another order, nothing outstanding counts (`it_kind_gap`).
+    fn switch_kind(&mut self, turn: bool, ahead: bool) {
+        if let Some((was_turn, was_ahead)) = self.last_kind.replace((turn, ahead)) {
+            self.launched.fetch_add(v::it_kind_gap(was_turn, was_ahead, turn, ahead), Ordering::AcqRel);
         }
     }
 
@@ -798,7 +852,7 @@ impl Taps {
     /// counts.
     pub fn stray(&mut self) {
         self.launched.fetch_add(tap_slots(), Ordering::AcqRel);
-        self.last_ahead = None;
+        self.last_kind = None;
     }
 
     /// A request begins on `lane`: the radar keeps the lane's summaries that are still good for
@@ -811,7 +865,7 @@ impl Taps {
         if self.lanes.len() == 1 {
             // one stream: its loops start their cycle afresh
             self.turn = v::NcTurn::NcTurn0;
-            self.last_ahead = None;
+            self.last_kind = None;
         }
         let Some(st) = self.lanes.get_mut(lane) else {
             return Err(format!("the taps have no lane {lane}"));
@@ -949,6 +1003,34 @@ impl Taps {
             }
         }
         Ok(())
+    }
+
+    /// One collected batched launch `tl` on path `path` with its slots in slot order: slot `j`'s
+    /// query block is `prefix(j)` + the unit's name, and its hidden rows start at its
+    /// [`slot_row0s`] row. Only the slots with an outcome are reported.
+    pub fn step_slots(&mut self, dev: &HpuDevice, path: Path, tl: Launch, slots: &[SlotStep], prefix: &dyn Fn(u64) -> String) -> Result<(), String> {
+        let row0s = slot_row0s(slots.iter().map(|s| s.trows));
+        let prefixes: Vec<String> = (0..slots.len() as u64).map(prefix).collect();
+        let parts: Vec<LaneStep> = slots
+            .iter()
+            .zip(&row0s)
+            .zip(&prefixes)
+            .filter_map(|((s, &row0), pfx)| {
+                s.out.as_ref().map(|o| LaneStep {
+                    lane: s.lane,
+                    prefix: pfx,
+                    row0,
+                    trows: s.trows,
+                    rows: &o.rows,
+                    cursor: o.cursor,
+                    valid: o.valid,
+                    toks_in: &o.toks_in,
+                    toks_out: &o.toks_out,
+                    top1: &[],
+                })
+            })
+            .collect();
+        self.step(dev, path, tl, &parts)
     }
 
     /// The capture's record of one step: the accepted rows of every captured tensor.

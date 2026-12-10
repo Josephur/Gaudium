@@ -100,8 +100,9 @@ The words of a core's data memory the engine touches are bounded by `fr_obj_read
 `verified/insight_taps.bend` holds what the shared tap layer (`src/engine/insight/`) decides for every engine
 family: whether a feature runs for a model (`it_use`: exactly when its core answers and the model fits, and
 never silently off for a process that serves one model), which rows of a step a core reads (`it_lane_row_ok`,
-`it_row`, `it_rows_taken`: only inside the reporting lane's own rows, never past the core's limit), which
-buffer of a tapped tensor a launch writes (`it_turn_slot`: never the one a launch still in flight was given),
+`it_row`, `it_rows_taken`: only inside the reporting lane's own rows, never past the core's limit), where a
+lane's rows start in a batched step (`it_next_row0`: where the step packs the slot, `ln_pack_end`), which
+buffer of a tapped tensor a launch writes (`it_turn_slot`: never the one a launch still in flight was given; `it_kind_gap`: a launch that picks its buffer another way first makes every earlier readout stale),
 a bound on the rows of a verify step counted final (`it_final_rows`: the count of a tree step's rows that lie in
 place is a scan in the shell, and the chain verify passes its accepted count), whether the firmware takes the
 radar's shape and the model's query blocks and key elements (`rd_take`, `rd_shape_ok`, `rd_kv_known`: whole groups of

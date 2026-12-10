@@ -3,6 +3,7 @@ import nat_lemmas.bend as L
 import lemmas.bend as G
 import nic_core.bend as N
 import kv_cache.bend as KV
+import lanes.bend as LN
 
 # The step taps shared by every engine family (`engine/insight/`): the context radar, the mind
 # reader, the circuit breaker's scan on the NIC cores and the tap capture, for any model, any
@@ -17,6 +18,8 @@ import kv_cache.bend as KV
 #     the readout, and at rows under the firmware's index limit;
 #   - which buffer of a tapped tensor a batched launch writes (`it_turn_slot`): launches in
 #     flight never share one, and every slot is one the plan holds;
+#   - how far the launch clock moves when launches of another kind follow (`it_kind_gap`): buffers
+#     picked by parity and by turn, or rings of two and of four, never mix within a ring;
 #   - where a lane's radar summaries lie in the core's one summary table (`rd_lane_cap`,
 #     `rd_lane_chunk`): every lane has its own range, inside the table;
 #   - which key rows of a step are final for the radar (`it_final_rows`): never more than the step
@@ -139,6 +142,34 @@ def it_rows_taken(+n: Nat, +max_rows: Nat) -> Nat:
 # Whether a step of `trows` rows per query head fits a core that reads at most `limit`.
 def it_step_fits(+trows: Nat, +limit: Nat) -> Bool:
   Nat.is_le(trows, limit)
+
+# Whether two flags agree.
+def it_bool_same(+a: Bool, +b: Bool) -> Bool:
+  match a:
+    case True{}:
+      b
+    case False{}:
+      Bool.not(b)
+
+# Whether a launch is of the same kind as the one before it: its buffer picked the same way (by
+# the step parity, or by the launch's turn: `turn`) for a loop with as many launches in flight
+# (`ahead`). Launches of one kind write the buffers in their own order.
+def it_same_kind(+was_turn: Bool, +was_ahead: Bool, +turn: Bool, +ahead: Bool) -> Bool:
+  Bool.and(it_bool_same(was_turn, turn), it_bool_same(was_ahead, ahead))
+
+def it_gap_of(+same: Bool) -> Nat:
+  match same:
+    case True{}:
+      0n
+    case False{}:
+      N.nc_tap_ring(True{})
+
+# How far the launch clock moves before a launch is counted, after a launch of the kind
+# (`was_turn`, `was_ahead`): a launch of another kind may write any buffer next, so it moves the
+# clock past the ring of every launch before it, and a reader holding one finds it stale
+# (`nc_fresh`).
+def it_kind_gap(+was_turn: Bool, +was_ahead: Bool, +turn: Bool, +ahead: Bool) -> Nat:
+  it_gap_of(it_same_kind(was_turn, was_ahead, turn, ahead))
 
 # Whether a step of `trows` rows per query head can be given to a core that reads at most `limit`:
 # it has rows (the firmware refuses a step of none), and it fits.
@@ -1084,3 +1115,89 @@ law it_step_give_some:
 
 def it_step_give_some(t, n, m):
   N.nc_and_true(it_step_ok(1n+t, Nat.add(1n+t, m)), Nat.is_gt(1n+n, 0n), N.nc_and_true(Nat.is_gt(1n+t, 0n), Nat.is_le(1n+t, Nat.add(1n+t, m)), {==}, L.nat_add_le_r(1n+t, m)), {==})
+
+# promise: the rows the cores are pointed at for the slot after a slot start where the batched step packs that slot's rows.
+# harm: a lane's readout would be computed from rows of the lane beside it, or from no lane's rows.
+# catches: the taps given a layout of their own with one row of padding per slot (it_next_row0 gives Nat.add(row0, 1n+width))
+law it_next_row0_packs:
+  for +r0: Nat
+  for +w: Nat
+  {it_next_row0(r0, w) == LN.ln_pack_end(r0, w) : Nat}
+
+def it_next_row0_packs(r0, w):
+  {==}
+
+# promise: a launch whose buffer is picked by its turn, after one picked by the step parity, moves the launch clock past the earlier launch's ring.
+# harm: a reader would take the rows of a buffer the turn-picked launch already rewrote as the parity-picked launch's, and push another step's readout.
+# catches: the kinds compared by the ring alone (it_same_kind gives it_bool_same(was_ahead, ahead))
+law it_kind_turn_after_parity:
+  for +wa: Bool
+  for +a: Bool
+  {Nat.is_le(N.nc_tap_ring(wa), it_kind_gap(False{}, wa, True{}, a)) == True{} : Bool}
+
+def it_kind_turn_after_parity(wa, a):
+  match wa:
+    case True{}:
+      {==}
+    case False{}:
+      {==}
+
+# promise: a launch whose buffer is picked by the step parity, after one picked by its turn, moves the launch clock past the earlier launch's ring.
+# harm: a reader would take the rows of a buffer the parity-picked launch already rewrote as the turn-picked launch's, and push another step's readout.
+# catches: the kinds compared by the ring alone (it_same_kind gives it_bool_same(was_ahead, ahead))
+law it_kind_parity_after_turn:
+  for +wa: Bool
+  for +a: Bool
+  {Nat.is_le(N.nc_tap_ring(wa), it_kind_gap(True{}, wa, False{}, a)) == True{} : Bool}
+
+def it_kind_parity_after_turn(wa, a):
+  match wa:
+    case True{}:
+      {==}
+    case False{}:
+      {==}
+
+# promise: a launch of a loop with another number of launches in flight than the launch before it moves the launch clock past the earlier launch's ring.
+# harm: a reader would take the rows of a buffer the new loop already rewrote as the earlier launch's, and push another step's readout.
+# catches: the kinds compared by the picker alone (it_same_kind gives it_bool_same(was_turn, turn))
+law it_kind_ring_switch:
+  for +t: Bool
+  for +wt: Bool
+  {Nat.is_le(N.nc_tap_ring(True{}), it_kind_gap(wt, True{}, t, False{})) == True{} : Bool}
+
+def it_kind_ring_switch(t, wt):
+  match t:
+    case True{}:
+      match wt:
+        case True{}:
+          {==}
+        case False{}:
+          {==}
+    case False{}:
+      match wt:
+        case True{}:
+          {==}
+        case False{}:
+          {==}
+
+# promise: a launch of the same kind as the one before it leaves the launch clock where it is, so readouts of launches still in their ring are kept.
+# catches: every launch moves the clock (it_kind_gap gives N.nc_tap_ring(True{}))
+law it_kind_same_keeps:
+  for +t: Bool
+  for +a: Bool
+  {it_kind_gap(t, a, t, a) == 0n : Nat}
+
+def it_kind_same_keeps(t, a):
+  match t:
+    case True{}:
+      match a:
+        case True{}:
+          {==}
+        case False{}:
+          {==}
+    case False{}:
+      match a:
+        case True{}:
+          {==}
+        case False{}:
+          {==}

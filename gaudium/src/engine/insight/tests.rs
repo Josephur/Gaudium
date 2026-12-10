@@ -59,6 +59,24 @@ fn batched_launches_take_turns_over_the_buffers() {
 }
 
 #[test]
+fn a_launch_of_another_kind_moves_the_clock_past_every_ring() {
+    // (picked by turn, launched ahead) of the launch before and of this one; today's gaps
+    let kinds = [(false, false), (false, true), (true, false), (true, true)];
+    for &(wt, wa) in &kinds {
+        for &(t, a) in &kinds {
+            let gap = v::it_kind_gap(wt, wa, t, a);
+            if (wt, wa) == (t, a) {
+                assert_eq!(gap, 0, "{wt} {wa}");
+            } else {
+                // a reader of the earlier launch finds it stale once this launch is counted
+                assert_eq!(gap, tap_slots(), "{wt} {wa} -> {t} {a}");
+                assert!(!v::nc_fresh(10, 10 + 1 + gap, v::nc_tap_ring(wa)));
+            }
+        }
+    }
+}
+
+#[test]
 fn the_plan_gives_every_core_read_buffer_the_room_for_one_window() {
     let m = model();
     let pick = RadarPick { unit: 35, chunk_tokens: 256, per_lane: 1024, lanes: 1 };
@@ -189,4 +207,59 @@ fn a_core_is_given_only_the_rows_of_its_lane_under_the_limit() {
     let many: Vec<u32> = (0..48).collect();
     assert_eq!(core_rows(0, 64, &many).len(), fw::MAX_ROWS as usize);
     assert!(core_rows(0, 4, &[]).is_empty());
+}
+
+#[test]
+fn a_batched_launch_binds_one_buffer_of_every_slots_tensor() {
+    let names = vec!["L47_out".to_string(), "s0_L35_qb".to_string(), "s1_L35_qb".to_string()];
+    let mut addr = BTreeMap::new();
+    for (i, n) in names.iter().enumerate() {
+        let base = 1000 * (i as u64 + 1);
+        addr.insert(n.clone(), base);
+        for slot in 1..tap_slots() {
+            addr.insert(alt_name(n, slot), base + slot);
+        }
+    }
+    for slot in 0..tap_slots() {
+        // a pool that holds another launch's buffers is bound to this launch's, slot 0 included
+        let mut pool = addr.clone();
+        bind_slot(&names, &addr, (slot + 1) % tap_slots(), &mut pool);
+        bind_slot(&names, &addr, slot, &mut pool);
+        assert_eq!(pool["L47_out"], 1000 + slot);
+        assert_eq!(pool["s0_L35_qb"], 2000 + slot);
+        assert_eq!(pool["s1_L35_qb"], 3000 + slot);
+    }
+}
+
+#[test]
+fn a_batched_steps_tapped_tensors_are_its_shared_rows_and_each_slots_block() {
+    let mut acts = BTreeMap::new();
+    for n in ["L47_out", "s0_L35_qb", "s1_L35_qb", "s0_L47_out", "x0"] {
+        acts.insert(n.to_string(), 64u64);
+    }
+    let prefixes: Vec<String> = ["", "s0_", "s1_"].iter().map(|s| s.to_string()).collect();
+    let t = path_tensors(&["L47_out".to_string(), "L35_qb".to_string()], &prefixes, &acts);
+    // (a name the step has under a slot prefix is that slot's own; one it lacks is left out)
+    assert_eq!(t, vec!["L47_out", "s0_L47_out", "s0_L35_qb", "s1_L35_qb"]);
+}
+
+#[test]
+fn slots_lie_one_after_the_other_where_the_step_packs_them() {
+    assert_eq!(slot_row0s([16, 16, 8, 1]), vec![0, 16, 32, 40]);
+    assert_eq!(slot_row0s([1, 1, 1]), vec![0, 1, 2]);
+    assert!(slot_row0s([]).is_empty());
+    // the packing of the batched steps ends where the last slot's rows end
+    let ts = [9u64, 9, 5];
+    let end = ts.iter().fold(0, |e, &t| v::ln_pack_end(e, t));
+    let r0 = slot_row0s(ts);
+    assert_eq!(r0[2] + ts[2], end);
+}
+
+#[test]
+fn a_batched_step_reports_each_lane_its_own_rows() {
+    // the rows a core is given for slot 1 of a step of slots of 8 and 4 rows
+    let r0 = slot_row0s([8, 4]);
+    assert_eq!(core_rows(r0[1], 4, &[0, 1, 2]), vec![8, 9, 10]);
+    // a row past the slot's own is never given
+    assert_eq!(core_rows(r0[1], 4, &[0, 4]), vec![8]);
 }

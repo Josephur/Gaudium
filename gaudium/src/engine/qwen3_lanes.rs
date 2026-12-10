@@ -37,9 +37,6 @@ use crate::core::lanes::{
 };
 use crate::engine::{FeedHead, LaneDone, LaneFeed, LaneJob, LaneOut, LaneView};
 
-/// Why a request served in a lane gets no readout of the features on the NIC cores.
-pub(super) const LANES_NO_READOUT: &str = "the batched steps of several lanes do not report to the NIC cores yet (#353); load with --parallel 1 for readouts";
-
 /// Name prefix of slot `j`'s own tensors in a batched step.
 pub fn slot_pfx(j: u64) -> String {
     format!("s{j}_")
@@ -473,6 +470,14 @@ pub(super) struct LanePlan {
     pub k0_family: Option<LaneFamily>,
     /// The batched recipes bypass the recipe cache (`--profile-steps`).
     pub fresh: bool,
+    /// Step taps: the batched steps' tapped tensors (`add_tap_buffers`).
+    pub tap_tensors: Vec<String>,
+}
+
+/// The name prefixes of a batched step's tensors with `n` slots: none (the tensors every slot's
+/// rows share), then each slot's own.
+pub fn tap_prefixes(n: usize) -> Vec<String> {
+    std::iter::once(String::new()).chain((0..n as u64).map(slot_pfx)).collect()
 }
 
 /// Bytes of one scalar buffer of the step io (each one its own 256-aligned buffer).
@@ -671,6 +676,7 @@ impl LanePlan {
             family,
             k0_family: None,
             fresh: false,
+            tap_tensors: Vec::new(),
         }
     }
 
@@ -769,7 +775,24 @@ impl LanePlan {
             family,
             k0_family,
             fresh,
+            tap_tensors: Vec::new(),
         })
+    }
+
+    /// Step taps: adds the further buffers of the batched steps' tapped tensors (`w.tensors` as
+    /// the steps name them: the rows every slot shares, and each slot's query block) to the step
+    /// buffers. A tapped tensor no batched step has is refused.
+    pub(super) fn add_tap_buffers(&mut self, w: &crate::engine::insight::Want) -> Result<ins_rt::CoreRead, String> {
+        let names = crate::engine::insight::path_tensors(&w.tensors, &tap_prefixes(self.n), &self.act_specs);
+        for t in &w.tensors {
+            if !names.iter().any(|n| n.ends_with(t.as_str())) {
+                return Err(format!("the batched steps of the lanes have no tensor {t} to tap"));
+            }
+        }
+        let lens = crate::engine::insight::plan_alternates(&names, &mut self.act_specs)
+            .map_err(|e| format!("lanes: {e}"))?;
+        self.tap_tensors = names;
+        Ok(lens)
     }
 
     /// Bytes of the step buffers and the io, as the act arena allocates them.
@@ -922,8 +945,9 @@ impl LaneRt {
     }
 }
 
-/// Key of a prepared batched launch: the recipe, and the lane and state parity of every slot.
-type LaunchKey = (StepKey, Vec<u8>, Vec<u8>);
+/// Key of a prepared batched launch: the recipe, the lane and state parity of every slot, and the
+/// buffer of the tapped tensors it writes (step taps; 0 without).
+type LaunchKey = (StepKey, Vec<u8>, Vec<u8>, u8);
 
 /// Lanes of a loaded engine.
 pub(super) struct LaneRt {
@@ -938,6 +962,8 @@ pub(super) struct LaneRt {
     io_cursor: Vec<u64>,
     /// Weights, step buffers and the io: what every batched launch binds the same way.
     base: BTreeMap<String, u64>,
+    /// Step taps: the batched steps' tapped tensors, whose buffer a launch picks by its turn.
+    tap_tensors: Vec<String>,
     pub family: LaneFamily,
     pub k0_family: Option<LaneFamily>,
     sampled: bool,
@@ -1226,6 +1252,7 @@ impl LaneRt {
             io_tokens,
             io_cursor,
             base,
+            tap_tensors: plan.tap_tensors,
             family: plan.family,
             k0_family: plan.k0_family,
             sampled: plan.sampled,
@@ -1246,6 +1273,11 @@ impl LaneRt {
 
     pub fn lanes(&self) -> usize {
         self.n
+    }
+
+    /// What every batched launch binds the same way (the step taps' buffers among them).
+    pub fn base(&self) -> &BTreeMap<String, u64> {
+        &self.base
     }
 
     pub fn per_lane_rope(&self) -> bool {
@@ -1755,6 +1787,10 @@ struct Run {
     policy: Option<spec::WidthPolicy>,
     /// The decode launches reported to the request so far (`LaneOut::Step`).
     lane_steps: crate::engine::LaneSteps,
+    /// `--circuit-breaker`: the request's watcher (its loop detector, the host's logits rows and
+    /// the NIC watchdog's scans of the lane's rows). A request it ends stops as a cancelled one
+    /// does and fails with its reason.
+    breaker: Option<Arc<crate::circuit_breaker::Breaker>>,
 }
 
 impl Run {
@@ -1788,13 +1824,26 @@ impl Run {
         );
     }
 
-    /// Notes a cancellation of the request; whether it ends is then [`Run::done`]'s decision.
+    /// Notes a cancellation of the request (or its circuit breaker's end); whether it ends is
+    /// then [`Run::done`]'s decision.
     fn observe_cancel(&mut self) {
-        self.stopped_by_cancel |= self.cancel.load(Ordering::Relaxed);
+        self.stopped_by_cancel |= self.cancel.load(Ordering::Relaxed) || self.broken();
     }
 
-    /// Takes one generated token as the single-stream decode loop does.
+    /// Has the request's circuit breaker ended it?
+    fn broken(&self) -> bool {
+        self.breaker.as_ref().is_some_and(|b| b.ended())
+    }
+
+    /// Takes one generated token as the single-stream decode loop does (through the circuit
+    /// breaker's loop detector first: a token it ends the request at is not handed over).
     fn emit(&mut self, tok: i32) {
+        if let Some(b) = &self.breaker {
+            if b.ended() || matches!(b.token(tok), crate::circuit_breaker::Verdict::End(_)) {
+                self.stopped_by_cancel = true;
+                return;
+            }
+        }
         if self.first_pending {
             self.first_pending = false;
             self.ttft_ms = self.t_start.elapsed().as_secs_f64() * 1000.0;
@@ -1923,14 +1972,12 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
     } = job;
     activate(eng, lane);
     out(LaneOut::Started { lane, steps: true });
-    // [taps] the batched steps do not report to the step taps yet (#353): the request says so
-    if let Some(t) = &params.insight {
-        t.no_readout(LANES_NO_READOUT);
-    }
     let fail = |eng: &mut Qwen3Engine,
                 out: &mut Box<dyn FnMut(LaneOut) + Send>,
                 e: String,
                 vision: Option<crate::vision::VisionReport>| {
+        eng.breaker = None;
+        let _ = ins_rt::end_request_on(eng, lane);
         let res: Result<Qwen3GenReport, String> = Err(e);
         request_reset::end_request(eng, prompt.len() as u64, &res);
         eng.prefix.request_end(false, 0);
@@ -2051,7 +2098,17 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
         eng.live.prefill_progress(0);
     }
     let t_start = Instant::now();
-    let is_cancelled = || cancel.load(Ordering::Relaxed);
+    // `--circuit-breaker`: the request's watcher, also the engine's during its prefill (the host's
+    // read of its first logits row)
+    let breaker = crate::circuit_breaker::Breaker::begin();
+    eng.breaker = breaker.clone();
+    // step taps: every request tells them its lane's prompt before the prefill writes the lane's
+    // caches, also one that asks for no readout
+    if let Err(e) = ins_rt::begin_request_on(eng, lane, &prompt, params.insight.clone(), breaker.clone()) {
+        fail(eng, &mut out, e, None);
+        return Ok(None);
+    }
+    let is_cancelled = || cancel.load(Ordering::Relaxed) || breaker.as_ref().is_some_and(|b| b.ended());
     eng.pen = crate::sampler_penalty::PenaltyState::begin(prompt.len());
     eng.gram = params
         .grammar
@@ -2060,6 +2117,7 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
     eng.lp_pen_row = None;
     // (a one-row prompt runs as the single-stream step, bound to this lane)
     let pre = eng.run_prefill(&prompt, &params, &mut budget, &is_cancelled, false);
+    eng.breaker = None;
     eng.release_vision_embeddings();
     let vision_report = has_images
         .then(|| eng.last_vision_report().cloned())
@@ -2097,6 +2155,7 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
         reused: eng.prefix_plan.resume,
         drafted: 0,
         accepted: 0,
+        breaker,
         policy: if uses_spec {
             match eng.lanes.as_ref().map(|rt| rt.family.rows()) {
                 Some((narrow, wide)) if wide > narrow => {
@@ -2269,6 +2328,14 @@ fn live_alone(eng: &Qwen3Engine) -> bool {
 /// Ends a lane whose request errored during a batched decode step without disturbing other lanes.
 fn fail_active_lane(eng: &mut Qwen3Engine, lane: usize, mut run: Run, e: String) {
     activate(eng, lane);
+    // a failure the circuit breaker did not cause is recorded as its fault event
+    if let Some(b) = run.breaker.as_ref().filter(|b| !b.ended()) {
+        b.fault(&e);
+    }
+    let e = match ins_rt::end_request_on(eng, lane) {
+        Ok(()) => e,
+        Err(te) => format!("{e}; {te}"),
+    };
     let r: Result<Qwen3GenReport, String> = Err(e);
     request_reset::end_request(eng, run.prompt_len, &r);
     eng.prefix.request_end(false, 0);
@@ -2281,9 +2348,21 @@ fn fail_active_lane(eng: &mut Qwen3Engine, lane: usize, mut run: Run, e: String)
     (run.out)(ev);
 }
 
-/// Ends lane `lane`'s request: its report goes out and the lane keeps what it wrote.
+/// Ends lane `lane`'s request: its report goes out and the lane keeps what it wrote. A request
+/// its circuit breaker ended fails with the breaker's reason.
 fn end_lane(eng: &mut Qwen3Engine, lane: usize, mut run: Run) {
+    if run.broken() {
+        let why = run.breaker.as_ref().and_then(|b| b.why()).unwrap_or_else(|| "circuit breaker".into());
+        run.report_steps();
+        fail_active_lane(eng, lane, run, why);
+        return;
+    }
     activate(eng, lane);
+    if let Err(e) = ins_rt::end_request_on(eng, lane) {
+        run.report_steps();
+        fail_active_lane(eng, lane, run, e);
+        return;
+    }
     let decode_ms = run
         .t_decode
         .map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
@@ -2433,25 +2512,28 @@ fn ensure_recipe(eng: &mut Qwen3Engine, key: &StepKey, use_spec: bool) -> Result
 }
 
 /// The key of the prepared launch of batched step `key` with `lanes[j]` (state parity
-/// `parities[j]`) in slot `j`.
-fn launch_key(key: &StepKey, lanes: &[usize], parities: &[usize]) -> LaunchKey {
+/// `parities[j]`) in slot `j`, writing buffer `tap_slot` of the tapped tensors.
+fn launch_key(key: &StepKey, lanes: &[usize], parities: &[usize], tap_slot: u64) -> LaunchKey {
     (
         key.clone(),
         lanes.iter().map(|&l| l as u8).collect(),
         parities.iter().map(|&p| p as u8).collect(),
+        tap_slot as u8,
     )
 }
 
 /// The prepared launch of batched step `key` with `lanes[j]` (state parity `parities[j]`) in
-/// slot `j` (`use_spec`: `Spec` or batched `K = 0`).
+/// slot `j` (`use_spec`: `Spec` or batched `K = 0`), writing buffer `tap_slot` of the tapped
+/// tensors.
 fn prepare(
     eng: &mut Qwen3Engine,
     key: &StepKey,
     lanes: &[usize],
     parities: &[usize],
     use_spec: bool,
+    tap_slot: u64,
 ) -> Result<(), String> {
-    let lk = launch_key(key, lanes, parities);
+    let lk = launch_key(key, lanes, parities, tap_slot);
     if eng
         .lanes
         .as_ref()
@@ -2461,6 +2543,7 @@ fn prepare(
     }
     let rt = eng.lanes.as_ref().expect("lanes");
     let mut pool = rt.base.clone();
+    ins_rt::bind_slot(&rt.tap_tensors, &rt.base, tap_slot, &mut pool);
     let per_lane_rope = rt.per_lane_rope();
     let (family, recipes, _) = rt.step_tables(use_spec);
     let spec_family = matches!(family, LaneFamily::Spec(_));
@@ -2571,8 +2654,10 @@ fn prepare(
         .prepare_launch(&exact)
         .map_err(|e| format!("prepare {}: {e}", recipe.name))?;
     let rt = eng.lanes.as_mut().expect("lanes");
+    // (with step taps every key comes in one launch per buffer of the ring)
+    let cap = LAUNCH_CACHE * if rt.tap_tensors.is_empty() { 1 } else { crate::engine::insight::tap_slots() as usize };
     let (_, _, launches) = rt.step_tables_mut(use_spec);
-    if launches.len() >= LAUNCH_CACHE {
+    if launches.len() >= cap {
         launches.clear();
     }
     launches.insert(lk, prepared);
@@ -2580,13 +2665,13 @@ fn prepare(
 }
 
 /// One batched `K = 0` step of `lanes` (all of one readout kind): every lane's next token from
-/// the card (`argmax` or on-card sampler).
+/// the card (`argmax` or on-card sampler), and the launch as the step taps counted it.
 fn step(
     eng: &mut Qwen3Engine,
     lanes: &[usize],
     runs: &[Option<Run>],
     sampled: bool,
-) -> Result<Vec<i32>, String> {
+) -> Result<(Vec<i32>, ins_rt::Launch), String> {
     let t0 = eng.lanes.as_mut().expect("lanes").timing.begin();
     let b = lanes.len() as u64;
     let slots: Vec<(u64, u64)> = lanes
@@ -2610,7 +2695,8 @@ fn step(
         .iter()
         .map(|&l| runs[l].as_ref().expect("a decoding lane runs").parity)
         .collect();
-    prepare(eng, &key, lanes, &parities, false)?;
+    let tl = ins_rt::launch_lanes(eng);
+    prepare(eng, &key, lanes, &parities, false, tl.slot)?;
     // ids and cursors in one synchronised upload
     let (io_ids, io_tokens, io_cursor) = {
         let rt = eng.lanes.as_ref().expect("lanes");
@@ -2639,7 +2725,7 @@ fn step(
     eng.dev
         .copy_h2d_pinned_batch_sync(&eng.stage_io, &copies)
         .map_err(|e| format!("write batched step inputs H2D: {e}"))?;
-    let lk = launch_key(&key, lanes, &parities);
+    let lk = launch_key(&key, lanes, &parities, tl.slot);
     lane_launch_hook(eng)?;
     // the live record's mark of this launch, with its byte model (report-only)
     eng.live
@@ -2668,7 +2754,7 @@ fn step(
         .map(|c| i32::from_le_bytes(*c))
         .collect();
     eng.lanes.as_mut().expect("lanes").timing.end(t0, launched, synced);
-    Ok(toks)
+    Ok((toks, tl))
 }
 
 /// Applies penalties, `logit_bias`, and grammar constraints on the host for one `K = 0` slot,
@@ -2686,6 +2772,9 @@ fn run_k0_host_pick(
         .iter()
         .map(|&c| u16::from_le_bytes(c))
         .collect();
+    if let Some(crate::circuit_breaker::Verdict::End(msg)) = run.breaker.as_ref().map(|b| b.logits(&bf16, u64::from(seq_pos))) {
+        return Err(msg);
+    }
     let dev_sp = samp_rt::dev_params(&run.params, vocab);
     let mask = run.gram.as_mut().map(|g| g.mask()).transpose()?;
     let tok = crate::sampler_penalty::pick_masked(
@@ -2713,14 +2802,20 @@ fn k0_group_step(
     group: &[usize],
     k0_sampled: bool,
 ) -> Result<(), String> {
-    let toks = step(eng, group, runs, k0_sampled)?;
+    let (toks, tl) = step(eng, group, runs, k0_sampled)?;
     let b = group.len() as u64;
     let vocab = eng.spec.vocab;
     let mut logits_base: Option<u64> = None;
+    // step taps: each slot's one row, reported once every slot's token is known
+    let mut taps: Vec<ins_rt::SlotStep> = group
+        .iter()
+        .map(|&lane| ins_rt::SlotStep { lane, trows: 1, out: None })
+        .collect();
     for (j, (&lane, raw_tok)) in group.iter().zip(toks).enumerate() {
         let Some(run_ref) = runs[lane].as_ref() else {
             continue;
         };
+        let (cursor, tok_in) = (run_ref.cursor, run_ref.cur_tok);
         let seq_pos = u32::try_from(crate::verified::ln_lane_cursor_next(run_ref.cursor, 1, 1))
             .map_err(|_| format!("batched step: cursor {} exceeds u32 RNG index", run_ref.cursor))?;
         let host_picked = run_ref.host_picked;
@@ -2785,6 +2880,15 @@ fn k0_group_step(
         };
         match picked {
             Ok((tok, lp)) => {
+                if ins_rt::reads(eng, lane) {
+                    taps[j].out = Some(ins_rt::SlotOut {
+                        rows: vec![0],
+                        cursor,
+                        valid: cursor + 1,
+                        toks_in: vec![tok_in],
+                        toks_out: vec![tok],
+                    });
+                }
                 let run = runs[lane].as_mut().expect("a decoding lane runs");
                 run.advance(1, 1);
                 run.observe_cancel();
@@ -2825,7 +2929,7 @@ fn k0_group_step(
             }
         }
     }
-    Ok(())
+    ins_rt::step_slots(eng, ins_rt::Path::Batched, tl, &taps, &slot_pfx)
 }
 
 /// Before every batched launch: the device-trace windows of `--profile-steps` (by the count of
@@ -2849,6 +2953,8 @@ struct LaneLaunch {
     sampled: bool,
     /// Its completion event (`LaneRt::events`).
     event: usize,
+    /// The launch as the step taps counted it.
+    tl: ins_rt::Launch,
     t0: Instant,
     launched: Instant,
 }
@@ -2904,8 +3010,9 @@ fn spec_launch(
     let key: StepKey = (lanes.iter().map(|&(_, t)| t).collect(), nch, sampled);
     ensure_recipe(eng, &key, true)?;
     let ids: Vec<usize> = lanes.iter().map(|&(l, _)| l).collect();
-    prepare(eng, &key, &ids, parities, true)?;
-    let lk = launch_key(&key, &ids, parities);
+    let tl = ins_rt::launch_lanes(eng);
+    prepare(eng, &key, &ids, parities, true, tl.slot)?;
+    let lk = launch_key(&key, &ids, parities, tl.slot);
     lane_launch_hook(eng)?;
     let rt = eng.lanes.as_mut().expect("lanes");
     let event = rt.next_event;
@@ -2929,9 +3036,46 @@ fn spec_launch(
         nch,
         sampled,
         event,
+        tl,
         t0,
         launched: Instant::now(),
     })
+}
+
+/// Step taps: what a collected speculative launch `l` gave each lane whose request goes on
+/// (`em[j]`: slot `j`'s emitted tokens), before the lanes take its tokens. A slot's accepted rows
+/// are its first `n` (the chain's): row 0 read the lane's token at its cursor, row `i` the
+/// draft the step accepted as its token `i - 1`.
+fn report_spec(eng: &mut Qwen3Engine, runs: &[Option<Run>], l: &LaneLaunch, em: &[Vec<i32>]) -> Result<(), String> {
+    if eng.insight.is_none() {
+        return Ok(());
+    }
+    let slots: Vec<ins_rt::SlotStep> = l
+        .lanes
+        .iter()
+        .zip(em)
+        .map(|(&(lane, t), e)| {
+            let out = runs[lane]
+                .as_ref()
+                .filter(|r| !r.done() && ins_rt::reads(eng, lane))
+                .map(|r| spec_slot_out(r.cursor, r.cur_tok, e));
+            ins_rt::SlotStep { lane, trows: t, out }
+        })
+        .collect();
+    ins_rt::step_slots(eng, ins_rt::Path::Batched, l.tl, &slots, &slot_pfx)
+}
+
+/// A speculative slot's outcome for the step taps: the step read `tok` at `cursor` and emitted
+/// `em` (a negative value ends the list).
+fn spec_slot_out(cursor: u64, tok: i32, em: &[i32]) -> ins_rt::SlotOut {
+    let n = em.iter().take_while(|&&v| v >= 0).count();
+    let toks_out = em[..n].to_vec();
+    let mut toks_in = vec![tok];
+    toks_in.extend_from_slice(&toks_out[..n.saturating_sub(1)]);
+    // (a chain's accepted rows lie at their own positions: every one holds final keys)
+    let rows: Vec<u32> = (0..n as u32).collect();
+    let valid = cursor + ins_rt::final_rows(&rows);
+    ins_rt::SlotOut { rows, cursor, valid, toks_in, toks_out }
 }
 
 /// Waits for launch `l` and reads every slot's emitted tokens (its accepted drafts, then the
@@ -3035,6 +3179,7 @@ fn spec_group_step(
             None
         };
         let em = spec_collect(eng, &a)?;
+        report_spec(eng, runs, &a, &em)?;
         apply_spec(
             eng,
             runs,
@@ -3046,6 +3191,7 @@ fn spec_group_step(
             if crate::core::lanes::ahead_lands(ended) {
                 // a request ended: the step behind it lands before the lane is released
                 let em = spec_collect(eng, &b)?;
+                report_spec(eng, runs, &b, &em)?;
                 let live = b
                     .lanes
                     .iter()
@@ -3083,6 +3229,7 @@ fn spec_group_step(
             return Ok(());
         }
         let em = spec_collect(eng, &a)?;
+        report_spec(eng, runs, &a, &em)?;
         emitted.extend(with_rows.iter().zip(em).map(|(&(l, t), e)| (l, t, e)));
         launched_key = Some(a.key());
     }
@@ -3239,7 +3386,15 @@ fn single_row_step(
     }
     activate(eng, lane);
     let samp = eng.lanes.as_ref().expect("lanes").samp_bufs[lane];
-    spec::lane_single_row_step(eng, run.sampled, run.parity, nch, samp)
+    let (cursor, tok, sampled, parity) = (run.cursor, run.cur_tok, run.sampled, run.parity);
+    // (the single-stream verify step's buffers, which every lane's single-row steps share)
+    let tl = ins_rt::launch_lanes(eng);
+    let em = spec::lane_single_row_step(eng, sampled, parity, nch, samp, tl.slot)?;
+    if ins_rt::reads(eng, lane) && runs[lane].as_ref().is_some_and(|r| !r.done()) {
+        let slot = ins_rt::SlotStep { lane, trows: 1, out: Some(spec_slot_out(cursor, tok, &em)) };
+        ins_rt::step_slots(eng, ins_rt::Path::Verify, tl, &[slot], &|_| String::new())?;
+    }
+    Ok(em)
 }
 
 /// Serves the requests of `feed` in the engine's lanes until the feed ends the session.
@@ -3298,6 +3453,7 @@ pub(super) fn serve(eng: &mut Qwen3Engine, feed: &mut dyn LaneFeed) -> Result<()
         for (lane, slot) in runs.iter_mut().enumerate() {
             if let Some(mut run) = slot.take() {
                 activate(eng, lane);
+                let _ = ins_rt::end_request_on(eng, lane);
                 let r: Result<Qwen3GenReport, String> = Err(e.clone());
                 request_reset::end_request(eng, run.prompt_len, &r);
                 eng.prefix.request_end(false, 0);
@@ -3423,6 +3579,7 @@ fn serve_loop(
                 ahead = Some(a);
             } else {
                 let em = spec_collect(eng, &a)?;
+                report_spec(eng, runs, &a, &em)?;
                 let live = a
                     .lanes
                     .iter()
@@ -4033,6 +4190,25 @@ mod tests {
     }
 
     #[test]
+    fn the_batched_steps_have_every_tensor_the_step_taps_read() {
+        let spec = qwen38_27b_spec();
+        let m = crate::engine::qwen3::tap_model(&spec, crate::core::kv_cache::KvDtype::KvFp8);
+        let u = m.default_radar_unit.expect("an attention layer");
+        let wanted = [(m.hidden_name)(u), (m.query_name)(u), (m.hidden_name)(m.watchdog_unit)];
+        for sampled in [false, true] {
+            let g = build_batched_step_graph(&spec, 16384, 2, 2, &[], sampled);
+            let acts: BTreeMap<String, u64> =
+                g.persistent_tensor_specs().into_iter().map(|(n, _, _, b)| (n, b)).collect();
+            let t = crate::engine::insight::path_tensors(&wanted, &tap_prefixes(2), &acts);
+            // the rows every slot shares, and each slot's own query block
+            assert_eq!(
+                t,
+                vec![format!("L{u}_out"), format!("s0_L{u}_qb"), format!("s1_L{u}_qb"), format!("L{}_out", m.watchdog_unit)]
+            );
+        }
+    }
+
+    #[test]
     fn batched_step_with_per_lane_rope_binds_slot_rope_tables() {
         let spec = qwen38_27b_spec();
         let g = build_batched_step_graph_with_rope(&spec, 16384, 2, 3, &[], false, true);
@@ -4201,6 +4377,7 @@ mod tests {
             accepted: 0,
             policy: None,
             lane_steps: crate::engine::LaneSteps::default(),
+            breaker: None,
         };
         let (tok_lane, lp_lane) =
             run_k0_host_pick(&mut run, &stage, stage.len(), vocab, seq_pos).unwrap();
@@ -4363,6 +4540,7 @@ mod tests {
             accepted: 0,
             policy: None,
             lane_steps: crate::engine::LaneSteps::default(),
+            breaker: None,
         };
         run0.commit_host_picked(ref_toks[0]).unwrap();
         let mut got_toks = vec![ref_toks[0]];
@@ -4529,6 +4707,7 @@ mod tests {
             accepted: 0,
             policy: None,
             lane_steps: crate::engine::LaneSteps::default(),
+            breaker: None,
         };
         let commit_err = bad_run.commit_host_picked(1).unwrap_err();
         assert_eq!(

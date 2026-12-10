@@ -105,8 +105,13 @@ the hottest in one step, and fell behind the first chunks of the context as the 
   chunks `j*per .. (j+1)*per` (`rd_lane_chunk` in `verified/insight_taps.bend`), the chunk size is chosen so
   that one lane's context fits in its share, and a lane's scores are read only from its own chunks. A lane's
   summaries are never mixed with another's, and a readout reaches only the request of the lane whose buffers
-  the core read. The batched steps of several lanes do not report yet (#353): a request served in a lane
-  gets, on its stream, the reason it has no readout (below), and the Web UI shows it in place of the panel.
+  the core read. Every batched step of the lanes reports: the `K = 0` groups (on-card and host-picked
+  tokens), the speculative groups of every drafter (a step queued ahead included) and a lane's single-row
+  steps near the end of its context. A batched step holds every slot's hidden rows one slot after the other
+  (`it_next_row0`, proved equal to the step's packing `ln_pack_end`) and each slot's own query block
+  (`s<j>_L<l>_qb`); a lane's report names only its slot's rows. Every launch of the lanes takes the next of
+  the four buffers in turn (`it_turn_slot`), so no four launches in a row write one, whichever lanes they
+  serve.
   The firmware is unchanged: a score request names how many chunks to score from the table's start, so a
   lane's request scores the lanes before it too and the host keeps its own slice (a first-chunk argument
   for the score request would save that work; not built).

@@ -85,11 +85,14 @@ nudge cannot change the sampling and only delays the end.
 
 ## Where it watches
 
-The Qwen3 engine, one request at a time (the `--generate` modes and a server with one lane). Other engines
-(Gemma 4, Inkling 2, Qwen4-MoE) and lane sessions (`--parallel` above 1) say at load that their requests are not watched.
-The NIC scan follows the loops the NIC-core features follow: the non-speculative loops of a greedy request and
-the DSpine verify loop (`docs/mind-reader.md`); a model it cannot follow is refused, or, on a server of several
-models, loaded without it (`/props` says why).
+The Qwen3 engine: one request at a time (the `--generate` modes and a server with one lane) and the requests of
+its lanes (`--parallel` above 1), each with a breaker of its own. Other engines (Gemma 4, Inkling 2, Qwen4-MoE)
+say at load that their requests are not watched. In a lane the loop detector sees every token handed over, the
+host checks the logits rows it reads (a host-picked lane), and the NIC scan reads the lane's own rows of each
+batched step. A lane's batched steps keep their sampling as the request set it: a nudge does not change it
+there and only delays the end, as with the on-card sampler. The NIC scan follows the loops the NIC-core features follow
+(`docs/context-radar.md`, "Where it runs" and "Lanes"); a model it cannot follow is refused, or, on a server
+of several models, loaded without it (`/props` says why).
 
 ## Snapshots
 
