@@ -3045,6 +3045,31 @@ dfc8fd62158d9f98  lg_unwatched_has_no_need  law lg_unwatched_has_no_need : for +
 c900ea091f898b90  lg_zero_need_never_trips  law lg_zero_need_never_trips : for run : Nat { lg_run_trips ( run , 0n ) == False { } : Bool }
 # promise lg_zero_need_never_trips: a threshold of zero (the guard is off for that period) never trips, whatever the run.
 # harm lg_zero_need_never_trips: a request that turned the guard off would be cut at its first token.
+132ac9ef97381449  live_holder_mine_when_named  law live_holder_mine_when_named : for owner_matches : Bool { live_holder_mine ( True { } , True { } , owner_matches ) == owner_matches : Bool }
+# promise live_holder_mine_when_named: A record read cleanly is the engine's own exactly when it names the owner the process was given.
+e8c17ca97401d948  live_holder_never_creates  law live_holder_never_creates : for owner_is_me : Bool for stuck : Bool { live_holder_may_note ( False { } , owner_is_me , stuck ) == False { } : Bool }
+# promise live_holder_never_creates: An engine never writes a holder record when there is none, so it never takes the card lock.
+# harm live_holder_never_creates: an engine that exits after another job's grant, or one run outside any job, re-creates a record the tool released.
+e00440657c781c51  live_holder_never_foreign  law live_holder_never_foreign : for exists : Bool for stuck : Bool { live_holder_may_note ( exists , False { } , stuck ) == False { } : Bool }
+# promise live_holder_never_foreign: An engine never writes a holder record that names another owner.
+# harm live_holder_never_foreign: the engine's note and progress replace another job's, and the dashboard shows the card held by the wrong job.
+57605096140681ba  live_holder_never_stuck  law live_holder_never_stuck : for exists : Bool for owner_is_me : Bool { live_holder_may_note ( exists , owner_is_me , True { } ) == False { } : Bool }
+# promise live_holder_never_stuck: An engine never writes a holder record the card-lock tool marked STUCK.
+# harm live_holder_never_stuck: the STUCK progress line a person must read is overwritten by the engine's phase.
+5845bfaaf2879c5b  live_holder_no_owner_never_mine  law live_holder_no_owner_never_mine : for readable : Bool for owner_matches : Bool { live_holder_mine ( readable , False { } , owner_matches ) == False { } : Bool }
+# promise live_holder_no_owner_never_mine: A process that was not given an owner name never owns a holder record.
+# harm live_holder_no_owner_never_mine: an engine started without GAUDI_CARD_OWNER matches a holder under the default name, opens beside it and notes in its record.
+bbd0d53257daa02e  live_holder_notes_its_own  law live_holder_notes_its_own : for owner_is_me : Bool { live_holder_may_note ( True { } , owner_is_me , False { } ) == owner_is_me : Bool }
+# promise live_holder_notes_its_own: An existing record that is not STUCK is noted exactly when it names the engine's own owner.
+dd583f1f8644551d  live_holder_unreadable_never_mine  law live_holder_unreadable_never_mine : for owner_given : Bool for owner_matches : Bool { live_holder_mine ( False { } , owner_given , owner_matches ) == False { } : Bool }
+# promise live_holder_unreadable_never_mine: A holder record that could not be read cleanly is never the engine's own.
+# harm live_holder_unreadable_never_mine: a record naming another owner, damaged in an unrelated line, lets the engine open and note.
+25a018d1ee9be065  live_lock_never_opens_on_stuck  law live_lock_never_opens_on_stuck : for owner_is_me : Bool { live_lock_may_open ( True { } , owner_is_me , True { } ) == False { } : Bool }
+# promise live_lock_never_opens_on_stuck: An engine never opens the device while the holder record is marked STUCK, its own or not.
+# harm live_lock_never_opens_on_stuck: the leftover process the tool found on the device and the new engine hold the card at once.
+797f6b512620923f  live_lock_opens_only_its_own  law live_lock_opens_only_its_own : for owner_is_me : Bool { live_lock_may_open ( True { } , owner_is_me , False { } ) == owner_is_me : Bool }
+# promise live_lock_opens_only_its_own: While a holder record that is not STUCK exists, an engine opens the device exactly when the record is its own.
+# harm live_lock_opens_only_its_own: two processes open the card at once, and both crash.
 72939e08483e2782  live_write_forced_not_deferred  law live_write_forced_not_deferred : for has_writer : Bool { lw_is_defer ( live_write_route ( has_writer , True { } ) ) == False { } : Bool }
 2e68cb9c0d45b0de  live_write_no_writer_no_defer  law live_write_no_writer_no_defer : for force : Bool { lw_is_defer ( live_write_route ( False { } , force ) ) == False { } : Bool }
 37c4cba4beb87a11  live_write_off_the_caller  law live_write_off_the_caller : for force : Bool { lw_is_inline ( live_write_route ( True { } , force ) ) == False { } : Bool }

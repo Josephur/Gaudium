@@ -145,6 +145,10 @@ impl HpuDevice {
         api: Arc<SynapseApi>,
         teardown_err: Option<Arc<std::sync::Mutex<Option<String>>>>,
     ) -> Result<Self, SynapseError> {
+        // an engine inside a card job opens the card only while the lock names its job
+        if let Some(why) = crate::live_report::card_lock_refusal() {
+            return Err(SynapseError::Guard(why));
+        }
         let preflight = super::preflight::run_startup_preflight();
         if preflight.blocks_open() {
             return Err(SynapseError::Guard(preflight.blocking_message()));

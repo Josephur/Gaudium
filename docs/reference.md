@@ -803,13 +803,17 @@ Serve options:
 
 Live status environment variables:
   GAUDI_LIVE_DIR        Directory for live dashboard JSON records (GAUDI_LIVE=0 disables).
-                        A directory that does not exist turns the records off
+                        A directory that does not exist turns the records off; neither
+                        turns off the card-lock check (see GAUDI_CARDLOCK_DIR)
   GAUDIUM_LIVE_ROOT     Used when GAUDI_LIVE_DIR is unset: the records go to
                         <root>/.cardlock/live
   GAUDI_LIVE_TAG        First part of the record's file name, <tag>.<pid>.json (default:
                         the host name)
-  GAUDI_CARD_OWNER      Owner name written in the record and in the card lock's holder
-                        file (default: server/<engine>)
+  GAUDI_CARD_OWNER      Owner name written in the record (default: server/<engine>). The
+                        engine opens the card only while there is no card-lock holder
+                        record, or the record names this owner and is not STUCK; it
+                        notes its phase only in such a record of its own (never creates
+                        one); without this variable no record is the engine's own
   GAUDIUM_CARD_CONTROL  With --card-queue: the card's control node asked whether a
                         compute context exists (default /dev/accel/accel_controlD0), or
                         scan:<file> to look for processes holding <file> (tests)
@@ -819,8 +823,10 @@ Live status environment variables:
   GAUDIUM_MOCK_DEVICE   With --mock-engine: <file>[,<seconds>]: hold <file> open as a fake
                         device while the mock engine is loaded, and take that many
                         seconds to load (card-sharing tests)
-  GAUDI_CARDLOCK_DIR    Card-lock directory that gets the holder file and the lock log
-                        (default: the parent of a records directory named `live`)
+  GAUDI_CARDLOCK_DIR    Card-lock directory whose holder record the engine reads before
+                        it opens the card and notes its phase in (never creates or
+                        removes; default: the parent of a records directory named `live`,
+                        even when the records are off or that directory does not exist)
   GAUDI_CARD_NO_HBM_REPORT  1 = do not publish the device memory in use to
                         /dev/shm/mem_usage_accel<N>
   GAUDI_CARD_ACCEL_INDEX  The <N> of that file (default: 0)

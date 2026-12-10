@@ -60,6 +60,18 @@ child process that the kernel stops when the server dies (parent-death signal) a
 server stops with TERM when no request needs the card any more. The server never writes the
 holder record or the queue log itself; the queue does, at the grant.
 
+An engine started inside a card job (`gaudi-card run`, which exports `GAUDI_CARD_OWNER` and the
+live directory) never creates, removes or takes the holder record either, and writes no lock log
+line. A record is the engine's own only when it was read cleanly and names the owner the
+process was given in `GAUDI_CARD_OWNER` (`live_holder_mine`: a record that cannot be read, or a
+process given no owner, owns none). The live reporter rewrites only the record's `note` and
+`progress` lines (what the dashboard shows), under the tool's meta lock, and only while the record
+is its own and not STUCK (`live_holder_may_note`). The engine opens the device only while there is
+no record, or the record is its own and not STUCK (`live_lock_may_open`). It finds the lock
+directory from `GAUDI_CARDLOCK_DIR`, else from the live directory it is given, even when the live
+records are off (`GAUDI_LIVE=0`, or a live directory that does not exist): turning the records off
+never turns this check off.
+
 **P6. The server yields, the queue never takes.** Nothing is ever taken from a holder. The
 server gives the card back by its own rules, which are a verified state machine
 (`gaudium/verified/card_share.bend`):
@@ -139,6 +151,7 @@ started to load on goes back at once.
 | T19 | The device is in reset or not operational | | No grant while the control node cannot be asked or shows a context (P1); the reason is shown. | queue tests |
 | T20 | Someone opens the device without the lock | Nothing noticed it. | P9: an unlocked open is logged. | queue tests |
 | T21 | The queue's lock file is held by a hung command | Every decision waits on it (60 s limit, then the command fails with a message). | Unchanged; heartbeats are written before the lock is taken, so a long wait does not make live waiters look stale. | queue tests |
+| T22 | A job runs several engines one after another | Each engine wrote the holder record as its own and removed it when it ended: the lock was released between two engines of one job, the next waiter was granted, and the job's next engine wrote itself in again over that holder (two processes on the card, kept apart only by the device open failing). | P5: an engine notes only its own record, never creates or removes one, and refuses to open the device while the record is not its own or is STUCK. | live reporter tests |
 
 ## 6. What is verified and what is not
 
