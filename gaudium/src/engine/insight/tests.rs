@@ -134,9 +134,11 @@ fn a_description_outside_its_trunk_is_refused() {
     let mut m = model();
     m.attention_units.push(64);
     assert!(m.check().is_err());
+    // a stride too short for the hidden rows is the features' decision, not the description's
     let mut m = model();
     m.hidden_stride = 100;
-    assert!(m.check().is_err());
+    assert!(m.check().is_ok());
+    assert!(!v::it_wd_ok(m.hidden_bf16, m.hidden, m.units, m.hidden_stride, fw::MAX_WD_ELEMS));
     let mut m = model();
     m.watchdog_unit = 64;
     assert!(m.check().is_err());

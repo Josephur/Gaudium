@@ -2,6 +2,7 @@ import Base
 import nat_lemmas.bend as L
 import lemmas.bend as G
 import nic_core.bend as N
+import kv_cache.bend as KV
 
 # The step taps shared by every engine family (`engine/insight/`): the context radar, the mind
 # reader, the circuit breaker's scan on the NIC cores and the tap capture, for any model, any
@@ -20,9 +21,10 @@ import nic_core.bend as N
 #     `rd_lane_chunk`): every lane has its own range, inside the table;
 #   - which key rows of a step are final for the radar (`it_final_rows`): never more than the step
 #     accepted, nor than lie in place;
-#   - whether a model and a step fit the firmware (`rd_take` and `rd_shape_ok`, `it_wd_ok` and
-#     `it_wd_fit`, `it_probes_ok`, `it_step_ok` and `it_step_fits`): every configuration and request
-#     the shell sends is one the firmware takes.
+#   - whether a model and a step fit the firmware (`rd_take`, `rd_shape_ok` and `rd_kv_known`,
+#     `it_wd_ok` and `it_wd_fit`, `it_probes_take` and `it_probes_ok`, `it_step_give`,
+#     `it_step_ok` and `it_step_fits`): every configuration and request the shell sends is one the
+#     firmware takes.
 # Which request a readout is pushed to is the shell's: every report carries the tap of the
 # request whose lane's rows and caches it names, built from one slot index. So is the scan that
 # counts a tree step's accepted rows lying in place (`in_place` of `it_final_rows`): its count
@@ -143,6 +145,11 @@ def it_step_fits(+trows: Nat, +limit: Nat) -> Bool:
 def it_step_ok(+trows: Nat, +limit: Nat) -> Bool:
   Bool.and(Nat.is_gt(trows, 0n), it_step_fits(trows, limit))
 
+# Whether a step is given to a core with `n` of its rows named: the step fits the core
+# (`it_step_ok`) and names a row (the firmware refuses a request that names none).
+def it_step_give(+trows: Nat, +n: Nat, +limit: Nat) -> Bool:
+  Bool.and(it_step_ok(trows, limit), Nat.is_gt(n, 0n))
+
 # Key rows of a step's `n` accepted rows that hold final keys once the step is collected:
 # `in_place` = how many of them, from the first, already lie at their own position (a tree
 # step's accepted rows after the first one off the spine lie at tree slots, which the next step
@@ -211,6 +218,22 @@ def it_wd_ok(+bf16: Bool, +hidden: Nat, +units: Nat, +stride: Nat, +max: Nat) ->
 # limit `max_hidden`.
 def it_probes_ok(+bf16: Bool, +file_hidden: Nat, +file_layer: Nat, +hidden: Nat, +units: Nat, +stride: Nat, +max_hidden: Nat) -> Bool:
   Bool.and(Bool.and(bf16, N.nc_probes_fit(file_hidden, file_layer, hidden, units)), Bool.and(Nat.is_eq(Nat.mod(stride, 2n), 0n), Bool.and(Nat.is_le(hidden, Nat.div(stride, 2n)), Nat.is_le(stride, Nat.mul(4n, max_hidden)))))
+
+# Whether the radar's firmware decodes the key elements of a K/V cache of type `d`: BF16, and
+# FP8 E4M3 through its table; the packed K8V4 cache it does not.
+def rd_kv_known(d: KV.KvDtype) -> Bool:
+  match d:
+    case KV.KvBf16{}:
+      True{}
+    case KV.KvFp8{}:
+      True{}
+    case KV.KvK8v4{}:
+      False{}
+
+# Whether the mind reader takes probes for a model: `it_probes_ok`, and a hidden state its
+# firmware holds (one element or more, at most `max_hidden`).
+def it_probes_take(+bf16: Bool, +file_hidden: Nat, +file_layer: Nat, +hidden: Nat, +units: Nat, +stride: Nat, +max_hidden: Nat) -> Bool:
+  Bool.and(it_probes_ok(bf16, file_hidden, file_layer, hidden, units, stride, max_hidden), Bool.and(Nat.is_gt(hidden, 0n), Nat.is_le(hidden, max_hidden)))
 
 # Whether the radar takes a model: its query blocks are in the order the firmware reads
 # (`rows_in_order`), the engine gives the firmware the values of its key elements (`kv_known`),
@@ -946,3 +969,118 @@ law rd_take_shape:
 
 def rd_take_shape(o, kv, k, d, g, mk, mr, mg):
   it_and_not_excl(Bool.and(o, kv), rd_shape_ok(k, d, g, mk, mr, mg))
+
+# promise: a model whose query blocks, key elements and attention shape the firmware takes is given the radar.
+# catches: rd_take refuses every model (constant False{})
+law rd_take_some:
+  {rd_take(True{}, True{}, 2n, 8n, 2n, 4n, 64n, 4n) == True{} : Bool}
+
+def rd_take_some():
+  {==}
+
+# promise: BF16 rows of several layers, shorter than the watchdog's limit and padded to the widest stride its firmware takes, are scanned.
+# catches: the stride limit taken as twice the limit exclusive (Nat.is_lt(stride, Nat.mul(2n, max)))
+law it_wd_ok_inside:
+  {it_wd_ok(True{}, 4n, 3n, 16n, 8n) == True{} : Bool}
+
+def it_wd_ok_inside():
+  {==}
+
+# promise: probes made for a model of several layers whose rows are padded to the widest stride the mind reader's firmware takes are read.
+# catches: the stride limit taken as four elements over the limit (Nat.add(4n, max_hidden))
+law it_probes_ok_inside:
+  {it_probes_ok(True{}, 3n, 1n, 3n, 3n, 16n, 4n) == True{} : Bool}
+
+def it_probes_ok_inside():
+  {==}
+
+# promise: the mind reader takes only probes it_probes_ok takes.
+# harm: probes of another model, or rows the firmware refuses, would be read.
+# catches: it_probes_ok dropped (it_probes_take checks the hidden size alone)
+law it_probes_take_ok:
+  for +b: Bool
+  for +fh: Nat
+  for +fl: Nat
+  for +h: Nat
+  for +u: Nat
+  for +s: Nat
+  for +m: Nat
+  {Bool.and(it_probes_take(b, fh, fl, h, u, s, m), Bool.not(it_probes_ok(b, fh, fl, h, u, s, m))) == False{} : Bool}
+
+def it_probes_take_ok(b, fh, fl, h, u, s, m):
+  it_first_excl(it_probes_ok(b, fh, fl, h, u, s, m), Bool.and(Nat.is_gt(h, 0n), Nat.is_le(h, m)))
+
+# promise: the mind reader takes only a hidden state its firmware holds: one element or more, and no more than its limit.
+# harm: the firmware would refuse the configuration and the load would fail instead of serving the model without the readout.
+# catches: the firmware's hidden limit dropped (it_probes_take gives it_probes_ok(...))
+law it_probes_take_hidden:
+  for +b: Bool
+  for +fh: Nat
+  for +fl: Nat
+  for +h: Nat
+  for +u: Nat
+  for +s: Nat
+  for +m: Nat
+  {Bool.and(it_probes_take(b, fh, fl, h, u, s, m), Bool.not(Bool.and(Nat.is_gt(h, 0n), Nat.is_le(h, m)))) == False{} : Bool}
+
+def it_probes_take_hidden(b, fh, fl, h, u, s, m):
+  it_and_not_excl(it_probes_ok(b, fh, fl, h, u, s, m), Bool.and(Nat.is_gt(h, 0n), Nat.is_le(h, m)))
+
+# promise: probes for a model whose hidden state is under the firmware's limit, with rows it reads, are taken.
+# catches: the hidden limit compared with Nat.is_eq (Nat.is_eq(hidden, max_hidden))
+law it_probes_take_inside:
+  {it_probes_take(True{}, 3n, 1n, 3n, 3n, 16n, 4n) == True{} : Bool}
+
+def it_probes_take_inside():
+  {==}
+
+# promise: the radar takes the BF16 and FP8 key elements its firmware decodes.
+# catches: FP8 refused (rd_kv_known's KvFp8 case gives False{})
+law rd_kv_known_fp8:
+  {rd_kv_known(KV.KvFp8{}) == True{} : Bool}
+
+def rd_kv_known_fp8():
+  {==}
+
+# promise: the radar never takes the packed K8V4 cache, whose key elements its firmware does not decode.
+# harm: the core would score bytes it reads as other elements, and the minimap would show noise.
+# catches: every element type taken (rd_kv_known constant True{})
+law rd_kv_known_no_k8v4:
+  {rd_kv_known(KV.KvK8v4{}) == False{} : Bool}
+
+def rd_kv_known_no_k8v4():
+  {==}
+
+# promise: a step is given to a core only when it fits the core (it_step_ok).
+# harm: the firmware would refuse the request and the core would be taken out of use.
+# catches: the step's fit dropped (it_step_give gives Nat.is_gt(n, 0n))
+law it_step_give_fits:
+  for +t: Nat
+  for +n: Nat
+  for +m: Nat
+  {Bool.and(it_step_give(t, n, m), Bool.not(it_step_ok(t, m))) == False{} : Bool}
+
+def it_step_give_fits(t, n, m):
+  it_first_excl(it_step_ok(t, m), Nat.is_gt(n, 0n))
+
+# promise: a request that names no row is never sent to a core.
+# harm: the firmware would refuse the request and the core would be taken out of use.
+# catches: the count of rows named dropped (it_step_give gives it_step_ok(trows, limit))
+law it_step_give_needs_rows:
+  for +t: Nat
+  for +m: Nat
+  {it_step_give(t, 0n, m) == False{} : Bool}
+
+def it_step_give_needs_rows(t, m):
+  G.g_bool_and_false_r(it_step_ok(t, m))
+
+# promise: a step that fits a core and names one row or more is given to the core.
+# catches: a single named row refused (Nat.is_gt(n, 1n))
+law it_step_give_some:
+  for +t: Nat
+  for +n: Nat
+  for +m: Nat
+  {it_step_give(1n+t, 1n+n, Nat.add(1n+t, m)) == True{} : Bool}
+
+def it_step_give_some(t, n, m):
+  N.nc_and_true(it_step_ok(1n+t, Nat.add(1n+t, m)), Nat.is_gt(1n+n, 0n), N.nc_and_true(Nat.is_gt(1n+t, 0n), Nat.is_le(1n+t, Nat.add(1n+t, m)), {==}, L.nat_add_le_r(1n+t, m)), {==})

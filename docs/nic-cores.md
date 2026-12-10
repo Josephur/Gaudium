@@ -104,11 +104,13 @@ never silently off for a process that serves one model), which rows of a step a 
 buffer of a tapped tensor a launch writes (`it_turn_slot`: never the one a launch still in flight was given),
 a bound on the rows of a verify step counted final (`it_final_rows`: the count of a tree step's rows that lie in
 place is a scan in the shell, and the chain verify passes its accepted count), whether the firmware takes the
-radar's shape and the model's query blocks and key elements (`rd_take`, `rd_shape_ok`: whole groups of four key
-channels), the share of the radar's summary table each lane owns (`rd_lane_cap`, `rd_lane_chunk`: one lane's
+radar's shape and the model's query blocks and key elements (`rd_take`, `rd_shape_ok`, `rd_kv_known`: whole groups of
+four key channels, BF16 or FP8 keys), the share of the radar's summary table each lane owns (`rd_lane_cap`, `rd_lane_chunk`: one lane's
 chunks never overlap another's), whether the watchdog and the mind reader can read a model's hidden rows
-(`it_wd_ok`, `it_probes_ok`: BF16 rows, and a row stride the firmware takes) and whether a step fits a core
-(`it_step_ok`). A configuration the firmware still refuses fails the load with its answer.
+(`it_wd_ok`, `it_probes_ok`, `it_probes_take`: BF16 rows, a hidden size and a row stride the firmware takes) and
+whether a step is given to a core (`it_step_ok`, `it_step_give`: it fits, and names rows). A core that a refused
+request took out of use counts as not answering at the next load; a configuration the firmware still refuses
+fails the load with its answer.
 
 Not verified, tested instead: the firmware itself (C, checked by the scenario files under two emulators and by
 `--nic-selftest` on the card), the runtime settings and the JSON patch, the mapping of device blocks, threads.

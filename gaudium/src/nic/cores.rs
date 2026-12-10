@@ -531,14 +531,17 @@ mod tests {
 }
 
 /// Gives a feature's configuration to its core when the feature starts (a core may be configured
-/// when it is verified and not out of use). A configuration the firmware refuses fails the load
+/// when it is verified and not out of use; one out of use fails the start, as the load's decision
+/// counted it as answering). A configuration the firmware refuses fails the load
 /// with the firmware's answer, so a feature is never on with a core that does no work for it.
 /// `what`: the feature, for the message.
 pub fn configure_at_start(core: &Mutex<CoreLink>, what: &str, configure: impl FnOnce(&mut CoreLink) -> Result<Ack, String>) -> Result<(), String> {
     let mut c = core.lock().map_err(|_| format!("{what}: its NIC core's link is poisoned"))?;
-    if c.usable() {
-        configure(&mut c).map_err(|e| format!("{what}: the NIC core refused its configuration: {e}"))?;
+    if !c.usable() {
+        // the load's decision saw the core in use (`Cores::of`): it was taken out of use since
+        return Err(format!("{what}: its NIC core is out of use"));
     }
+    configure(&mut c).map_err(|e| format!("{what}: the NIC core refused its configuration: {e}"))?;
     Ok(())
 }
 

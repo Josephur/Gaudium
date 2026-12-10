@@ -31,7 +31,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path as FsPath;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::circuit_breaker::Breaker;
 use crate::core::kv_cache::{self, KvDtype};
@@ -137,15 +137,10 @@ impl TapModel {
         }
     }
 
-    /// Whether the description can be used: a trunk, hidden rows the stride holds, and the
-    /// attention units inside the trunk.
+    /// Whether the description is consistent: the units it names lie inside the trunk. (Whether
+    /// the model's trunk, hidden state and row stride fit a feature is the feature's verified
+    /// decision in [`want`], which leaves the feature off beside other models.)
     pub fn check(&self) -> Result<(), String> {
-        if self.units == 0 || self.hidden == 0 {
-            return Err(format!("{}: no units or no hidden state", self.family));
-        }
-        if self.hidden_bf16 && self.hidden_stride < v::nc_bf16_row(self.hidden) {
-            return Err(format!("{}: a row stride of {} bytes does not hold {} BF16 values", self.family, self.hidden_stride, self.hidden));
-        }
         if let Some(u) = self.attention_units.iter().find(|&&u| u >= self.units) {
             return Err(format!("{}: attention {} {u} past the trunk", self.family, self.unit.word()));
         }
@@ -232,19 +227,22 @@ pub struct Cores {
 }
 
 impl Cores {
+    /// A feature's core answers when it is there and may be configured: a core a refused
+    /// request took out of use is no core, so the load decides as for one that never answered.
     pub fn of(dev: &HpuDevice) -> Self {
         let c = dev.nic_cores();
+        let up = |l: Option<&Arc<Mutex<crate::nic::cores::CoreLink>>>| l.is_some_and(|l| l.lock().is_ok_and(|c| c.usable()));
         Self {
-            radar: c.is_some_and(|c| c.radar.is_some()),
-            probes: c.is_some_and(|c| c.probes.is_some()),
-            watchdog: c.is_some_and(|c| c.watchdog.is_some()),
+            radar: up(c.and_then(|c| c.radar.as_ref())),
+            probes: up(c.and_then(|c| c.probes.as_ref())),
+            watchdog: up(c.and_then(|c| c.watchdog.as_ref())),
         }
     }
 }
 
 fn no_cores(flag: &str) -> String {
     format!(
-        "{flag} needs the engine's firmware on the NIC cores: add {} <image> (and {})",
+        "{flag} needs the engine's firmware on the NIC cores, its core answering and in use (a core that refused a request stays out of use until the server restarts): add {} <image> (and {})",
         crate::nic::start::FLAG,
         crate::synapse::comm_layer::FLAG
     )
@@ -328,6 +326,10 @@ pub fn want(m: &TapModel, max_ctx: u64, lanes: u64, cores: Cores, probes_file: O
             if unit >= m.units || (kind == TapKind::Query && !m.attention_units.contains(&unit)) {
                 return Err(format!("{}: '{t}' is not a step tensor of this model", options::CAPTURE_TENSORS_FLAG));
             }
+            // the capture copies each hidden row's BF16 values out of its stride
+            if kind == TapKind::Hidden && m.hidden_stride < v::nc_bf16_row(m.hidden) {
+                return Err(format!("{}: '{t}': a row stride of {} bytes does not hold {} BF16 values", options::CAPTURE_TENSORS_FLAG, m.hidden_stride, m.hidden));
+            }
             let name = m.tensor_name(unit, kind);
             add(&mut tensors, name.clone());
             names.push(name);
@@ -343,13 +345,14 @@ pub fn want(m: &TapModel, max_ctx: u64, lanes: u64, cores: Cores, probes_file: O
 
 /// The probes if they are for this model (its hidden size and a unit it has), or why not.
 fn probes_shape(m: &TapModel, set: Arc<ProbeSet>) -> Result<Arc<ProbeSet>, String> {
-    if !v::it_probes_ok(m.hidden_bf16, set.hidden, set.layer, m.hidden, m.units, m.hidden_stride, fw::MAX_HIDDEN) {
+    if !v::it_probes_take(m.hidden_bf16, set.hidden, set.layer, m.hidden, m.units, m.hidden_stride, fw::MAX_HIDDEN) {
         return Err(format!(
-            "{}: the probes are for {} {} of a model with BF16 hidden states of {} values; this model has {} {}s and {} (rows {} bytes apart)",
+            "{}: the probes are for {} {} of a model with BF16 hidden states of {} values (the firmware holds up to {}); this model has {} {}s and {} (rows {} bytes apart)",
             options::PROBES_FLAG,
             m.unit.word(),
             set.layer,
             set.hidden,
+            fw::MAX_HIDDEN,
             m.units,
             m.unit.word(),
             m.hidden,
@@ -372,7 +375,7 @@ fn radar_shape(m: &TapModel, max_ctx: u64, lanes: u64) -> Result<RadarPick, Stri
         return Err(format!("{} {unit}: not an attention {} of this model", options::RADAR_LAYER_FLAG, m.unit.word()));
     }
     let in_order = m.query_order == QueryOrder::HeadGroupRows;
-    let kv_known = matches!(m.kv_dtype, KvDtype::KvBf16 | KvDtype::KvFp8);
+    let kv_known = v::rd_kv_known(m.kv_dtype);
     if !v::rd_take(in_order, kv_known, m.nkv, m.dh, m.gq, fw::MAX_KV_HEADS, fw::MAX_ROW_ELEMS, fw::MAX_GQ) {
         // the decision is rd_take's; the message names what of it the model misses
         if !in_order {
@@ -875,19 +878,17 @@ impl Taps {
             let Some(st) = self.lanes.get_mut(p.lane) else { continue };
             let shown = st.step;
             st.step += 1;
-            if p.rows.is_empty() {
-                continue;
-            }
             st.valid = p.valid;
             let gen_from = |tap: &InsightTap| tap.base() + p.cursor.saturating_sub(st.prompt_len);
             let n_acc = p.rows.len();
-            let fits = v::it_step_ok(p.trows, fw::MAX_STEP_ROWS);
+            // a core is given the step when it fits and names rows (`it_step_give`)
+            let give = |rows: &[u32]| v::it_step_give(p.trows, rows.len() as u64, fw::MAX_STEP_ROWS);
             if let (Some(r), Some(tap)) = (&self.radar, &st.tap) {
                 let name = format!("{}{}", p.prefix, (self.model.query_name)(r.geo.layer));
                 let qb = self.addrs.get(&(path, name)).and_then(|a| a.get(tl.slot as usize).copied());
                 // the query block is the lane's own: its rows are numbered from 0
                 let rows = core_rows(0, p.trows, p.rows);
-                if let (Some(qb_addr), true, false) = (qb, fits, rows.is_empty()) {
+                if let (Some(qb_addr), true) = (qb, give(&rows)) {
                     st.ctx.truncate(p.cursor as usize);
                     st.ctx.extend_from_slice(&p.toks_in[..n_acc.min(p.toks_in.len())]);
                     r.step(radar::StepJob {
@@ -910,7 +911,7 @@ impl Taps {
                 let name = (self.model.hidden_name)(m.set.layer);
                 let hid = self.addrs.get(&(path, name)).and_then(|a| a.get(tl.slot as usize).copied());
                 let rows = core_rows(p.row0, p.trows, p.rows);
-                if let (Some(tap_addr), true, false) = (hid, fits, rows.is_empty()) {
+                if let (Some(tap_addr), true) = (hid, give(&rows)) {
                     m.step(probes::StepJob {
                         tap: tap.clone(),
                         launch: tl.n,
@@ -930,7 +931,7 @@ impl Taps {
                 let name = (self.model.hidden_name)(*unit);
                 let hid = self.addrs.get(&(path, name)).and_then(|a| a.get(tl.slot as usize).copied());
                 let rows = core_rows(p.row0, p.trows, p.rows);
-                if let (Some(addr), true, false) = (hid, fits, rows.is_empty()) {
+                if let (Some(addr), true) = (hid, give(&rows)) {
                     if crate::circuit_breaker::test_nan_step() == Some(shown) {
                         // the test hook: a NaN in this step's first scanned row, which nothing reads after the step
                         let at = addr + u64::from(rows[0]) * self.model.hidden_stride + 2 * crate::circuit_breaker::TEST_NAN_ELEM;
