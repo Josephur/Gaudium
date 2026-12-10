@@ -2698,10 +2698,18 @@ impl SpecRuntime {
 
     /// Step taps: plans the further buffers of every tapped tensor of the verify steps (before the
     /// plan is summed).
-    pub(super) fn add_tap_buffers(&mut self, w: &ins_rt::Want) -> Result<(), String> {
-        self.tap_lens = ins_rt::plan_alternates(w, &mut self.act_specs)
+    pub(super) fn add_tap_buffers(&mut self, w: &crate::engine::insight::Want) -> Result<(), String> {
+        self.tap_lens = crate::engine::insight::plan_alternates(&w.tensors, &mut self.act_specs)
             .map_err(|e| format!("verify steps: {e}"))?;
         self.tap_names = w.tensors.clone();
+        if self.layer_skip.is_some() {
+            // the drafter's passes run the trunk's layers too: their rows of a tapped tensor go to
+            // scratch of their own, never to a buffer a core may be reading
+            for t in &w.tensors {
+                let bytes = self.act_specs[t];
+                self.act_specs.insert(layer_skip::draft_tap_name(t), bytes);
+            }
+        }
         Ok(())
     }
 
@@ -4237,7 +4245,9 @@ pub(super) fn decode(
                     n_out = i + 1;
                 }
             }
-            tryd!(ins_rt::step(eng, ins_rt::Path::Spec, f.tl, t, n_out, cursor, &toks_in, &emitted[..n_out], &top1));
+            // (a chain's accepted rows are its first rows; every one holds final keys)
+            let rows = ins_rt::first_rows(n_out);
+            tryd!(ins_rt::step(eng, ins_rt::Path::Verify, f.tl, t, &rows, cursor, n_out as u64, &toks_in, &emitted[..n_out], &top1));
         }
         let mut lps = lps.into_iter();
         let mut step_emitted = 0u64;

@@ -1,0 +1,237 @@
+//! Every engine family describes its step taps for the shared layer (`engine/insight`), so that
+//! `--context-radar`, `--mind-reader`, `--circuit-breaker-nic` and `--tap-capture` work for every
+//! model, or the family is listed as pending in `engine::insight::PENDING` (one place, with the
+//! issue that tracks it).
+//!
+//! This test fails `cargo test` when:
+//! 1. A `ModelFamily` variant is added without a tap description or a pending entry (an exhaustive
+//!    `match` with no wildcard arm fails compilation).
+//! 2. A described family's `TapModel` is refused by `TapModel::check` (tensor names, head shape,
+//!    hidden rows), or a family is both described and listed as pending.
+//! 3. A live engine (`impl GenEngine for ...` under `src/engine/`, excluding `mock.rs` and test
+//!    modules) neither runs the shared taps (`insight::Taps`) nor is listed as pending, or a
+//!    pending engine does not refuse a feature through `options::untapped_engine`.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use gaudium::core::kv_cache::KvDtype;
+use gaudium::engine::insight::{self, Unit, PENDING};
+use gaudium::engine::qwen3;
+use gaudium::model_spec::{ModelFamily, ModelSpec};
+
+const ALL: [ModelFamily; 8] = [
+    ModelFamily::Qwen3,
+    ModelFamily::Qwen3Moe,
+    ModelFamily::Qwen35Dense,
+    ModelFamily::Qwen35Moe,
+    ModelFamily::Qwen4Moe,
+    ModelFamily::Gemma4,
+    ModelFamily::Gemma4Assistant,
+    ModelFamily::Inkling2,
+];
+
+fn spec(json: &str) -> ModelSpec {
+    ModelSpec::from_config_json(json).unwrap()
+}
+
+fn qwen3_dense_spec() -> ModelSpec {
+    spec(
+        r#"{
+            "model_type": "qwen3", "architectures": ["Qwen3ForCausalLM"],
+            "hidden_size": 4096, "intermediate_size": 12288, "num_hidden_layers": 2,
+            "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128,
+            "vocab_size": 151936, "rms_norm_eps": 1e-6, "rope_theta": 1000000.0,
+            "tie_word_embeddings": false
+        }"#,
+    )
+}
+
+fn qwen3_moe_spec() -> ModelSpec {
+    spec(
+        r#"{
+            "model_type": "qwen3_moe", "architectures": ["Qwen3MoeForCausalLM"],
+            "hidden_size": 2048, "intermediate_size": 6144, "moe_intermediate_size": 768,
+            "num_experts": 128, "num_experts_per_tok": 8, "num_hidden_layers": 2,
+            "num_attention_heads": 32, "num_key_value_heads": 4, "head_dim": 128,
+            "vocab_size": 151936, "rms_norm_eps": 1e-6, "rope_theta": 1000000.0,
+            "tie_word_embeddings": false
+        }"#,
+    )
+}
+
+fn qwen35_dense_spec() -> ModelSpec {
+    spec(
+        r#"{
+            "model_type": "qwen3_5",
+            "text_config": {
+                "model_type": "qwen3_5_text", "hidden_size": 5120, "intermediate_size": 17408,
+                "num_hidden_layers": 4, "num_attention_heads": 24, "num_key_value_heads": 4,
+                "head_dim": 256, "vocab_size": 248320, "rms_norm_eps": 1e-6,
+                "linear_num_key_heads": 16, "linear_num_value_heads": 48,
+                "linear_key_head_dim": 128, "linear_value_head_dim": 128,
+                "linear_conv_kernel_dim": 4, "full_attention_interval": 4,
+                "rope_parameters": { "rope_theta": 10000000.0, "partial_rotary_factor": 0.25 }
+            }
+        }"#,
+    )
+}
+
+fn qwen35_moe_spec() -> ModelSpec {
+    spec(
+        r#"{
+            "model_type": "qwen3_5_moe",
+            "text_config": {
+                "model_type": "qwen3_5_moe_text", "hidden_size": 2048,
+                "moe_intermediate_size": 512, "shared_expert_intermediate_size": 512,
+                "num_experts": 256, "num_experts_per_tok": 8, "num_hidden_layers": 4,
+                "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 256,
+                "vocab_size": 248320, "rms_norm_eps": 1e-6,
+                "linear_num_key_heads": 16, "linear_num_value_heads": 32,
+                "linear_key_head_dim": 128, "linear_value_head_dim": 128,
+                "linear_conv_kernel_dim": 4, "full_attention_interval": 4,
+                "rope_parameters": { "rope_theta": 10000000.0, "partial_rotary_factor": 0.25 }
+            }
+        }"#,
+    )
+}
+
+fn assert_described(label: &str, family: ModelFamily, spec: &ModelSpec) {
+    assert_eq!(spec.family, family, "{label}: spec family");
+    assert!(
+        insight::pending(family).is_none(),
+        "{label}: described and also listed as pending in engine::insight::PENDING"
+    );
+    for kv in [KvDtype::KvBf16, KvDtype::KvFp8] {
+        let m = qwen3::tap_model(spec, kv);
+        assert!(!m.family.is_empty(), "{label}: tap description without a name");
+        m.check().unwrap_or_else(|e| panic!("{label} ({kv:?}): tap description refused: {e}"));
+        assert!(m.units > 0 && !m.attention_units.is_empty(), "{label}: no units");
+        let radar = m.default_radar_unit.unwrap_or_else(|| panic!("{label}: no radar unit"));
+        assert!(m.attention_units.contains(&radar), "{label}: radar unit {radar} is not an attention unit");
+        assert!(m.watchdog_unit < m.units, "{label}: watchdog unit outside the trunk");
+        assert_eq!(m.unit, Unit::Layer, "{label}: a Qwen trunk step is a layer");
+    }
+}
+
+fn assert_pending(label: &str, family: ModelFamily) {
+    let (name, issue) = insight::pending(family)
+        .unwrap_or_else(|| panic!("{label}: neither described nor listed in engine::insight::PENDING"));
+    assert!(!name.is_empty() && issue > 0, "{label}: pending entry without a name or an issue");
+}
+
+/// Every `ModelFamily` is described or pending; adding a variant fails compilation here.
+#[test]
+fn every_model_family_describes_its_step_taps_or_is_pending() {
+    for family in ALL {
+        match family {
+            ModelFamily::Qwen3 => assert_described("Qwen3", family, &qwen3_dense_spec()),
+            ModelFamily::Qwen3Moe => assert_described("Qwen3Moe", family, &qwen3_moe_spec()),
+            ModelFamily::Qwen35Dense => assert_described("Qwen35Dense", family, &qwen35_dense_spec()),
+            ModelFamily::Qwen35Moe => assert_described("Qwen35Moe", family, &qwen35_moe_spec()),
+            ModelFamily::Qwen4Moe => assert_pending("Qwen4Moe", family),
+            ModelFamily::Gemma4 => assert_pending("Gemma4", family),
+            ModelFamily::Gemma4Assistant => {
+                // Drafter-only checkpoint, loaded inside `Gemma4Engine`: it serves no request of
+                // its own, so it has no step taps.
+                assert!(insight::pending(family).is_none());
+            }
+            ModelFamily::Inkling2 => assert_pending("Inkling2", family),
+        }
+    }
+    // the pending list names each family once and nothing that is described
+    let listed: BTreeSet<String> = PENDING.iter().map(|(f, _, _)| format!("{f:?}")).collect();
+    assert_eq!(listed.len(), PENDING.len(), "a family listed twice in PENDING");
+}
+
+/// The module a live engine (`impl GenEngine for <Type>`) is defined in, for every non-mock
+/// engine under `src/engine/`.
+fn live_engines(engine_dir: &Path) -> BTreeSet<String> {
+    let mut rs_files = Vec::new();
+    collect_rs_files(engine_dir, &mut rs_files);
+    rs_files.sort();
+    let mut out = BTreeSet::new();
+    for path in &rs_files {
+        let rel = path.strip_prefix(engine_dir).unwrap().to_string_lossy();
+        if rel == "mock.rs" || rel.ends_with("_tests.rs") {
+            continue;
+        }
+        let text = fs::read_to_string(path).expect("read engine source");
+        for line in text.lines() {
+            if let Some(rest) = line.trim().strip_prefix("impl GenEngine for ") {
+                let ty = rest.split(|c: char| c.is_whitespace() || c == '{').next().unwrap();
+                let module = match ty.split_once("::") {
+                    Some((m, _)) => m.to_string(),
+                    None => path
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .and_then(|s| s.to_str())
+                        .unwrap()
+                        .to_string(),
+                };
+                out.insert(module);
+            }
+        }
+    }
+    out
+}
+
+/// The engine modules a pending family's models load into.
+fn pending_module(family: ModelFamily) -> &'static str {
+    match family {
+        ModelFamily::Qwen4Moe => "qwen4",
+        ModelFamily::Gemma4 | ModelFamily::Gemma4Assistant => "gemma4",
+        ModelFamily::Inkling2 => "inkling2",
+        ModelFamily::Qwen3 | ModelFamily::Qwen3Moe | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe => {
+            "qwen3"
+        }
+    }
+}
+
+/// A live engine runs the shared taps, or every family it loads is pending and refuses a feature
+/// at load (`options::untapped_engine` in `load_engine`).
+#[test]
+fn every_live_engine_runs_the_shared_taps_or_is_pending() {
+    let engine_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/engine");
+    let live = live_engines(&engine_dir);
+    assert!(live.len() >= 4, "expected at least 4 live engines, found {live:?}");
+    let pending: BTreeSet<&str> = PENDING.iter().map(|(f, _, _)| pending_module(*f)).collect();
+    let loader = fs::read_to_string(engine_dir.join("mod.rs")).expect("read engine/mod.rs");
+
+    for module in &live {
+        let file = engine_dir.join(format!("{module}.rs"));
+        let dir = engine_dir.join(module).join("mod.rs");
+        let src_path = if file.is_file() { file } else { dir };
+        let src = fs::read_to_string(&src_path)
+            .unwrap_or_else(|e| panic!("live engine `{module}`: read {}: {e}", src_path.display()));
+        let tapped = src.contains("insight::Taps");
+        if pending.contains(module.as_str()) {
+            assert!(!tapped, "live engine `{module}` runs the shared taps: take it off engine::insight::PENDING");
+        } else {
+            assert!(
+                tapped,
+                "live engine `{module}` ({}) neither runs the shared step taps (engine::insight::Taps) nor is \
+                 listed in engine::insight::PENDING",
+                src_path.display()
+            );
+        }
+    }
+    for (family, _, _) in PENDING {
+        assert!(
+            loader.contains(&format!("untapped_engine(ModelFamily::{family:?})")),
+            "load_engine does not refuse a feature for pending family {family:?} (options::untapped_engine)"
+        );
+    }
+}
+
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).expect("read dir") {
+        let p = entry.expect("dir entry").path();
+        if p.is_dir() {
+            collect_rs_files(&p, out);
+        } else if p.extension().is_some_and(|e| e == "rs") {
+            out.push(p);
+        }
+    }
+}

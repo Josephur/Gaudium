@@ -101,17 +101,29 @@ the hottest in one step, and fell behind the first chunks of the context as the 
   when that one ends on the card.)
 - **K/V element types.** BF16 keys and queries, and FP8 (`--kv-cache fp8`): the engine hands the core the value
   of each FP8 code. Another type is refused at load.
-- **Where it runs.** The Qwen3 engine, one lane, the non-speculative loops of a greedy request and the DSpine
-  verify loop (greedy and sampled). A model that cannot take it (another engine, more than one lane, another
-  drafter, a layer, head shape, K/V type or context the firmware does not take) is never served with it
-  silently missing (`nc_feature_use` in `verified/nic_core.bend`):
+- **Lanes.** With `--parallel` above 1 the summary table is split evenly between the lanes: lane `j` owns
+  chunks `j*per .. (j+1)*per` (`rd_lane_chunk` in `verified/insight_taps.bend`), the chunk size is chosen so
+  that one lane's context fits in its share, and a lane's scores are read only from its own chunks. A lane's
+  summaries are never mixed with another's, and a readout reaches only the request of the lane whose buffers
+  the core read. The batched steps of several lanes do not report yet (#353): a request served in a lane
+  gets, on its stream, the reason it has no readout (below), and the Web UI shows it in place of the panel.
+  The firmware is unchanged: a score request names how many chunks to score from the table's start, so a
+  lane's request scores the lanes before it too and the host keeps its own slice (a first-chunk argument
+  for the score request would save that work; not built).
+- **Where it runs.** Every engine whose step taps are described for the shared tap layer
+  (`src/engine/insight/`): the Qwen3 engine (Qwen3 and Qwen3.5, dense and MoE). Qwen4-MoE, Gemma 4 and
+  Inkling 2 are pending (#353; `engine::insight::PENDING`, and `tests/tap_contract.rs` fails for a family
+  that is neither described nor listed there). Every decode loop of one stream reports: greedy, host-sampled
+  and on-card-sampled single steps, the pipelined greedy loop, the chain verify of every drafter (DSpine,
+  oracle, DFlash2, MTP, layer-skip), tree verify, prompt-lookup rows and the single-row step near the end of
+  a reply. A model that cannot take it (a pending engine, a layer, head shape, K/V type or context the
+  firmware does not take) is never served with it silently missing (`it_use` in
+  `verified/insight_taps.bend`):
   - on a server of several models it loads with the radar off, and `/props` for that model says why
     (below); the Web UI shows the reason in place of the panel;
   - a process that serves that model alone (`--generate`, or a server of one model) refuses the load with
     the message;
   - cores that do not answer fail the load either way.
-
-  A sampled request without a drafter runs on steps that are not reported: it gets no scores.
 
 ## On the wire
 
@@ -131,12 +143,14 @@ Nothing changes for a client that does not ask, also on a server with the radar 
   ```
 
   `job`: the server's number of the request; `from`/`to`: the reply tokens the step accepted; `n`: chunks
-  with a summary; `top`: the hottest chunks.
+  with a summary; `top`: the hottest chunks. A step that gives no readout puts
+  `"unavailable": "<why>"` in the member instead (once per reason), for example a request served in a lane.
 - `GET /gaudium/insight/passage?from=<position>&to=<position>&job=<job>` returns the text of those context
-  positions (at most 4096) for a click on the minimap. The server holds the context of the last request that
-  asked for readouts; with `job` it answers 409 once another request has asked since, instead of that
-  request's text. The Web UI always sends it: a minimap of an older reply, or of another chat, says that its
-  text can no longer be looked up.
+  positions (at most 4096) of request `job`, for a click on the minimap. The server keeps the contexts of the
+  last 8 requests that asked for readouts, each under its own job, so two requests served at once each look
+  up their own text. A context no longer kept answers 409, never another request's text; a `job` that is not
+  a number answers 400. Without `job` it answers from the newest request. The Web UI always sends it: a
+  minimap of an older reply says that its text can no longer be looked up.
 
 The Web UI asks for the readouts when `/props` offers them (Settings: "Enable model insights") and shows the panel
 beside the chat in a full-height, scrollable sidebar. Use **Hide model insights** at the top of the sidebar to tuck it away. **Show model insights** stays on the right edge on desktop

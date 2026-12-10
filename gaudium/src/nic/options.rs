@@ -6,7 +6,8 @@
 //! |---|---|
 //! | `--context-radar` | a NIC core keeps a summary of every chunk of the context and scores each decode step's queries against them |
 //! | `--context-radar-layer <l>` | the full-attention layer whose keys and queries the radar reads |
-//! | `--mind-reader <probes file>` | a NIC core runs the file's linear probes on the hidden state of every generated token |
+//! | `--mind-reader <probes file>` | a NIC core runs the file's linear probes on the hidden state of every generated token, for every model the file fits |
+//! | `--mind-reader <model id>=<probes file>` | the probes of one model (repeatable; before or beside the file for every model) |
 //! | `--tap-capture <dir>` | write the tapped step tensors of every decode step to `<dir>/taps.bin` (a tool for choosing layers and training probes; needs no firmware) |
 //! | `--tap-capture-tensors <a,b,..>` | the step tensors to capture (`L<l>_out`: a layer's output rows; `L<l>_qb`: an attention layer's query block) |
 
@@ -38,8 +39,10 @@ pub fn capture_file_name(load: u64) -> String {
 pub struct Options {
     pub radar: bool,
     pub radar_layer: Option<u64>,
-    /// The probes file of the mind reader.
+    /// The probes file of the mind reader for every model no file of its own is named for.
     pub probes_file: Option<PathBuf>,
+    /// The probes files named for one model each (`<model id>=<file>`).
+    pub probes_by_model: Vec<(String, PathBuf)>,
     pub capture_dir: Option<PathBuf>,
     pub capture_tensors: Vec<String>,
     /// The circuit breaker's scan on a NIC core (`--circuit-breaker-nic`; set by `main` from the
@@ -53,7 +56,19 @@ pub struct Options {
 impl Options {
     /// Does any option ask an engine to tap its decode steps?
     pub fn any(&self) -> bool {
-        self.radar || self.probes_file.is_some() || self.capture_dir.is_some() || self.watchdog
+        self.radar || self.asks_probes() || self.capture_dir.is_some() || self.watchdog
+    }
+
+    /// Whether the mind reader was asked for, for some model.
+    pub fn asks_probes(&self) -> bool {
+        self.probes_file.is_some() || !self.probes_by_model.is_empty()
+    }
+
+    /// The probes file of model `id` (`None`: a model loaded without a server id, as by
+    /// `--generate`): the one named for it, else the one for every model.
+    pub fn probes_for(&self, id: Option<&str>) -> Option<PathBuf> {
+        id.and_then(|id| self.probes_by_model.iter().find(|(m, _)| m == id).map(|(_, p)| p.clone()))
+            .or_else(|| self.probes_file.clone())
     }
 }
 
@@ -78,6 +93,13 @@ pub fn parse_tensor(name: &str) -> Option<(u64, TapKind)> {
 }
 
 /// The front options as they are taken (any order, before the mode).
+/// `<model id>=<file>`: the id and the file; `None` for a plain file (a path, which may hold
+/// `=` after a `/`).
+fn split_model(value: &str) -> Option<(&str, &str)> {
+    let (id, file) = value.split_once('=')?;
+    (!id.is_empty() && !id.contains('/') && !file.is_empty()).then_some((id, file))
+}
+
 #[derive(Default, Debug)]
 pub struct FrontOptions {
     o: Options,
@@ -118,7 +140,18 @@ impl FrontOptions {
                 );
                 self.layer_given = true;
             }
-            PROBES_FLAG => self.o.probes_file = Some(PathBuf::from(value)),
+            PROBES_FLAG => match split_model(&value) {
+                Some((id, file)) => {
+                    if self.o.probes_by_model.iter().any(|(m, _)| m == id) {
+                        return Err(format!("{PROBES_FLAG}: probes for model '{id}' named twice"));
+                    }
+                    self.o.probes_by_model.push((id.to_string(), PathBuf::from(file)));
+                }
+                None if self.o.probes_file.is_some() => {
+                    return Err(format!("{PROBES_FLAG}: one probes file for every model; name the others <model id>=<file>"))
+                }
+                None => self.o.probes_file = Some(PathBuf::from(value)),
+            },
             CAPTURE_FLAG => self.o.capture_dir = Some(PathBuf::from(value)),
             _ => {
                 for t in value.split(',') {
@@ -197,7 +230,22 @@ pub fn load_notes() -> Vec<Unavailable> {
 /// load. `fit`: the answer of `nc_feature`; `shape_ok`: the model fits the feature; `why`: the
 /// reason it cannot run, used when it does not.
 pub fn decide(flag: &'static str, fit: v::NcFeature, shape_ok: bool, why: String) -> Result<bool, String> {
-    match decide_with(SEVERAL_MODELS.load(Ordering::Relaxed), flag, fit, shape_ok, why) {
+    note(decide_with(SEVERAL_MODELS.load(Ordering::Relaxed), flag, fit, shape_ok, why))
+}
+
+/// The load's decision for one feature an engine with step taps was asked for
+/// (`verified::it_use`): it runs where its core answers and the model's shape fits; otherwise
+/// [`decide`]'s rule. `cores`: the feature's core answers; `shape_ok`: the model fits it.
+pub fn decide_tapped(flag: &'static str, cores: bool, shape_ok: bool, why: String) -> Result<bool, String> {
+    note(decide_tapped_with(SEVERAL_MODELS.load(Ordering::Relaxed), flag, cores, shape_ok, why))
+}
+
+fn decide_tapped_with(several: bool, flag: &'static str, cores: bool, shape_ok: bool, why: String) -> Result<Option<Unavailable>, String> {
+    use_of(v::it_use(cores, shape_ok, several), flag, why)
+}
+
+fn note(d: Result<Option<Unavailable>, String>) -> Result<bool, String> {
+    match d {
         Ok(Some(u)) => {
             eprintln!("[nic] {} is off for this model: {}", u.flag, u.why);
             LOAD_NOTES.lock().unwrap().push(u);
@@ -208,10 +256,7 @@ pub fn decide(flag: &'static str, fit: v::NcFeature, shape_ok: bool, why: String
     }
 }
 
-/// [`decide`] for a process that serves several models or one: `Ok(None)` runs the feature,
-/// `Ok(Some(..))` leaves it off, `Err` fails the load.
-fn decide_with(several: bool, flag: &'static str, fit: v::NcFeature, shape_ok: bool, why: String) -> Result<Option<Unavailable>, String> {
-    let u = v::nc_feature_use(fit, shape_ok, several);
+fn use_of(u: v::NcFeatureUse, flag: &'static str, why: String) -> Result<Option<Unavailable>, String> {
     if v::nc_use_runs(u) {
         Ok(None)
     } else if v::nc_use_off(u) {
@@ -221,25 +266,35 @@ fn decide_with(several: bool, flag: &'static str, fit: v::NcFeature, shape_ok: b
     }
 }
 
-/// For an engine that has no step taps: a feature asked for is off for its models on a server of
+/// [`decide`] for a process that serves several models or one: `Ok(None)` runs the feature,
+/// `Ok(Some(..))` leaves it off, `Err` fails the load.
+fn decide_with(several: bool, flag: &'static str, fit: v::NcFeature, shape_ok: bool, why: String) -> Result<Option<Unavailable>, String> {
+    use_of(v::nc_feature_use(fit, shape_ok, several), flag, why)
+}
+
+/// For an engine family whose tap description is still pending (`engine::insight::PENDING`): a
+/// feature asked for is off for its models on a server of
 /// several models (and says so), and fails the load otherwise (`decide`); the capture, a tool,
 /// always fails it.
-pub fn untapped_engine(engine: &str) -> Result<(), String> {
+pub fn untapped_engine(family: crate::model_spec::ModelFamily) -> Result<(), String> {
+    let Some((engine, issue)) = crate::engine::insight::pending(family) else {
+        return Ok(());
+    };
     let o = get();
     if o.radar {
         decide(
             RADAR_FLAG,
             v::NcFeature::NfEngine,
             true,
-            format!("{RADAR_FLAG} is not supported by the {engine} engine (it reads the Qwen3 engine's attention layers)"),
+            format!("{RADAR_FLAG} is not supported by the {engine} engine yet: its step taps are not described (#{issue})"),
         )?;
     }
-    if o.probes_file.is_some() {
+    if o.asks_probes() {
         decide(
             PROBES_FLAG,
             v::NcFeature::NfEngine,
             true,
-            format!("{PROBES_FLAG} is not supported by the {engine} engine (it reads the Qwen3 engine's decode steps)"),
+            format!("{PROBES_FLAG} is not supported by the {engine} engine yet: its step taps are not described (#{issue})"),
         )?;
     }
     if o.watchdog {
@@ -248,7 +303,7 @@ pub fn untapped_engine(engine: &str) -> Result<(), String> {
             flag,
             v::NcFeature::NfEngine,
             true,
-            format!("{flag} is not supported by the {engine} engine (it reads the Qwen3 engine's decode steps)"),
+            format!("{flag} is not supported by the {engine} engine yet: its step taps are not described (#{issue})"),
         )?;
     }
     if o.capture_dir.is_some() {
@@ -327,6 +382,37 @@ mod tests {
         assert_eq!(rest, v(&["gaudium", "--serve"]));
         assert!(take_all(v(&["gaudium", PROBES_FLAG])).is_err());
         assert!(take_all(v(&["gaudium", PROBES_FLAG, "--serve"])).is_err());
+    }
+
+    #[test]
+    fn every_model_may_have_probes_of_its_own() {
+        let (o, _) = take_all(v(&["gaudium", PROBES_FLAG, "a=/m/a.json", PROBES_FLAG, "/m/all.json", PROBES_FLAG, "b=/m/b.json", "--serve"])).unwrap();
+        assert!(o.asks_probes());
+        assert_eq!(o.probes_for(Some("a")), Some(PathBuf::from("/m/a.json")));
+        assert_eq!(o.probes_for(Some("b")), Some(PathBuf::from("/m/b.json")));
+        assert_eq!(o.probes_for(Some("c")), Some(PathBuf::from("/m/all.json")));
+        assert_eq!(o.probes_for(None), Some(PathBuf::from("/m/all.json")));
+        // without a file for every model, another model has none
+        let (o, _) = take_all(v(&["gaudium", PROBES_FLAG, "a=/m/a.json"])).unwrap();
+        assert!(o.asks_probes() && o.any() && o.probes_file.is_none());
+        assert_eq!(o.probes_for(Some("c")), None);
+        // a path with '=' after a '/' is a path
+        let (o, _) = take_all(v(&["gaudium", PROBES_FLAG, "/m/x=1.json"])).unwrap();
+        assert_eq!(o.probes_file, Some(PathBuf::from("/m/x=1.json")));
+        assert!(take_all(v(&["gaudium", PROBES_FLAG, "a=/x", PROBES_FLAG, "a=/y"])).is_err());
+        assert!(take_all(v(&["gaudium", PROBES_FLAG, "/x", PROBES_FLAG, "/y"])).is_err());
+    }
+
+    #[test]
+    fn a_tapped_engine_runs_a_feature_where_its_core_answers_and_the_model_fits() {
+        let d = |several, cores, shape_ok| decide_tapped_with(several, RADAR_FLAG, cores, shape_ok, "why".to_string());
+        let off = Ok(Some(Unavailable { flag: RADAR_FLAG, why: "why".to_string() }));
+        assert_eq!(d(false, true, true), Ok(None));
+        assert_eq!(d(true, true, true), Ok(None));
+        assert_eq!(d(true, true, false), off);
+        assert_eq!(d(false, true, false), Err("why".to_string()));
+        assert_eq!(d(true, false, true), Err("why".to_string()));
+        assert_eq!(d(false, false, true), Err("why".to_string()));
     }
 
     #[test]

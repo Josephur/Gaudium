@@ -686,6 +686,7 @@ pub(super) fn decode(
         k: u64,
         p: usize,
         launched: Instant,
+        tl: ins_rt::Launch,
     }
     let mut flights: std::collections::VecDeque<Flight> = std::collections::VecDeque::new();
     let mut last_done = Instant::now();
@@ -732,11 +733,18 @@ pub(super) fn decode(
             }
             tryd!(ensure_step(eng, rows, nch));
             let t_launch = Instant::now();
+            // [taps] counted before it is submitted; the second pair of four writes the tapped
+            // tensors' other two buffers
+            let tl = ins_rt::launch(eng, depth > 1, p);
             {
                 let step = &eng.specdec.as_ref().unwrap().steps[&(rows, nch)];
+                let launches = match (&step.launches_b, tl.second) {
+                    (Some(b), true) => b,
+                    _ => &step.launches,
+                };
                 tryd!(step
                     .recipe
-                    .launch_prepared(&eng.dev, &step.launches[p])
+                    .launch_prepared(&eng.dev, &launches[p])
                     .map_err(|e| format!("launch tree step (cursor<={cur_hi}, rows={rows}): {e}")));
             }
             if let Some(ev) = &events {
@@ -750,6 +758,7 @@ pub(super) fn decode(
                 k: if rows == n_main { spine as u64 } else { 0 },
                 p,
                 launched: t_launch,
+                tl,
             });
             p ^= 1;
         }
@@ -868,6 +877,23 @@ pub(super) fn decode(
             leaf_by_depth[d] += 1;
         }
 
+        // step taps: the accepted rows are the path from the root to row `a` (emitted token `i`
+        // is the argmax of path row `i`, which read the token emitted before it); the rows off the
+        // spine lie at tree slots until the next step moves them
+        {
+            let path = ins_rt::tree_path(step_shape, a);
+            let mut toks_in = vec![*generated.last().unwrap_or(&first_tok)];
+            toks_in.extend_from_slice(&em[..d]);
+            let mut n_out = n_emit.min(usize::try_from(budget.remaining()).unwrap_or(usize::MAX));
+            if params.stop_on_eos {
+                if let Some(i) = em[..n_out].iter().position(|&tok| is_eos(tok)) {
+                    n_out = i + 1;
+                }
+            }
+            let rows: Vec<u32> = path.iter().take(n_out).map(|&r| r as u32).collect();
+            let fin = ins_rt::final_rows(&rows);
+            tryd!(ins_rt::step(eng, ins_rt::Path::Verify, f.tl, f.rows, &rows, cursor, fin, &toks_in, &em[..n_out], &[]));
+        }
         let mut step_emitted = 0u64;
         for &tok in &em[..n_emit] {
             if budget.remaining() == 0 {

@@ -526,7 +526,7 @@ fn harness_with(
         host_cache,
         lanes: lanes::LaneHub::new(1),
         recent: requests::RecentRequests::new(requests::RECENT_REQUESTS),
-        insight_ctx: Mutex::new(insight::Context::default()),
+        insight_ctx: Mutex::new(insight::Contexts::default()),
         responses: response_store::ResponseStore::new(ResponseStoreLimits::default()),
         media: Mutex::new(
             crate::media::MediaRuntime::init(&crate::media::VdecConfig::default(), Some(0), 32)
@@ -1058,7 +1058,7 @@ fn model_harness_edit(
                 .unwrap(),
         ),
         recent: requests::RecentRequests::new(requests::RECENT_REQUESTS),
-        insight_ctx: Mutex::new(insight::Context::default()),
+        insight_ctx: Mutex::new(insight::Contexts::default()),
         stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
         turn: super::turn_prefill::TurnPrefill::default(),
         files: None,
@@ -1200,7 +1200,7 @@ fn media_harness(max_patches: u64, max_tokens: u64, audio: Option<audio_in::Audi
         ),
         lanes: lanes::LaneHub::new(1),
         recent: requests::RecentRequests::new(requests::RECENT_REQUESTS),
-        insight_ctx: Mutex::new(insight::Context::default()),
+        insight_ctx: Mutex::new(insight::Contexts::default()),
         stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
         turn: super::turn_prefill::TurnPrefill::default(),
         files: None,
@@ -3748,7 +3748,7 @@ fn lane_harness_family(n: usize, family: ModelFamily) -> Harness {
         host_cache: None,
         lanes: lanes::LaneHub::new(1),
         recent: requests::RecentRequests::new(requests::RECENT_REQUESTS),
-        insight_ctx: Mutex::new(insight::Context::default()),
+        insight_ctx: Mutex::new(insight::Contexts::default()),
         responses: response_store::ResponseStore::new(ResponseStoreLimits::default()),
         media: Mutex::new(
             crate::media::MediaRuntime::init(&crate::media::VdecConfig::default(), Some(0), 32)
@@ -4091,7 +4091,7 @@ fn failed_eager_prepare_teardown_blocks_subsequent_opens() {
         host_cache: None,
         lanes: lanes::LaneHub::new(1),
         recent: requests::RecentRequests::new(requests::RECENT_REQUESTS),
-        insight_ctx: Mutex::new(insight::Context::default()),
+        insight_ctx: Mutex::new(insight::Contexts::default()),
         responses: response_store::ResponseStore::new(ResponseStoreLimits::default()),
         media: Mutex::new(
             crate::media::MediaRuntime::init(&crate::media::VdecConfig::default(), Some(0), 32)
@@ -4207,7 +4207,7 @@ fn failed_engine_drop_with_card_queue_keeps_lock_stuck_without_unlocking() {
         host_cache: None,
         lanes: lanes::LaneHub::new(1),
         recent: requests::RecentRequests::new(requests::RECENT_REQUESTS),
-        insight_ctx: Mutex::new(insight::Context::default()),
+        insight_ctx: Mutex::new(insight::Contexts::default()),
         responses: response_store::ResponseStore::new(ResponseStoreLimits::default()),
         media: Mutex::new(
             crate::media::MediaRuntime::init(&crate::media::VdecConfig::default(), Some(0), 32)

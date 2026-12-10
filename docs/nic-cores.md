@@ -87,7 +87,7 @@ row.
 ## What is verified
 
 `verified/nic_core.bend`: when the firmware is started (`nc_start`: never with the communication layer on,
-never an image without the engine's tag), when a feature runs (`nc_feature`), a core's session
+never an image without the engine's tag), when a feature runs for a model (`nc_feature_use`), a core's session
 (`nc_core_step`, `nc_admits`: a core that failed or missed an answer is sent nothing more, and work goes
 only to a core that accepted its configuration; `nc_quiet`, `nc_settle`: device memory is not freed under a
 core that is in use or has a request unanswered, and only its answer or its halt ends that), how a run of
@@ -96,6 +96,21 @@ device memory is cut at window ends
 how large the buffer is (`nc_row_off`, `nc_rows_bytes`), whether results fit the core's result area
 (`nc_count_fits`), and whether a step's buffer is still that step's when a core has read it (`nc_fresh`).
 The words of a core's data memory the engine touches are bounded by `fr_obj_readable`.
+
+`verified/insight_taps.bend` holds what the shared tap layer (`src/engine/insight/`) decides for every engine
+family: whether a feature runs for a model (`it_use`: exactly when its core answers and the model fits, and
+never silently off for a process that serves one model), which rows of a step a core reads (`it_lane_row_ok`,
+`it_row`, `it_rows_taken`: only inside the reporting lane's own rows, never past the core's limit), which
+buffer of a tapped tensor a launch writes (`it_turn_slot`: never the one a launch still in flight was given),
+a bound on the rows of a verify step counted final (`it_final_rows`: the count of a tree step's rows that lie in
+place is a scan in the shell, and the chain verify passes its accepted count), whether the firmware takes the
+radar's shape and the model's query blocks and key elements (`rd_take`, `rd_shape_ok`, `rd_kv_known`: whole groups of
+four key channels, BF16 or FP8 keys), the share of the radar's summary table each lane owns (`rd_lane_cap`, `rd_lane_chunk`: one lane's
+chunks never overlap another's), whether the watchdog and the mind reader can read a model's hidden rows
+(`it_wd_ok`, `it_probes_ok`, `it_probes_take`: BF16 rows, a hidden size and a row stride the firmware takes) and
+whether a step is given to a core (`it_step_ok`, `it_step_give`: it fits, and names rows). A core that a refused
+request took out of use counts as not answering at the next load; a configuration the firmware still refuses
+fails the load with its answer.
 
 Not verified, tested instead: the firmware itself (C, checked by the scenario files under two emulators and by
 `--nic-selftest` on the card), the runtime settings and the JSON patch, the mapping of device blocks, threads.

@@ -62,6 +62,12 @@ export function newMind() {
 export function applyInsight(seg, member) {
   if (!member || typeof member !== 'object') return false;
   let changed = false;
+  // why some of the reply's steps give no readout (the server says it once)
+  if (typeof member.unavailable === 'string' && member.unavailable) {
+    if (!seg.insight) seg.insight = {};
+    seg.insight.none = member.unavailable;
+    changed = true;
+  }
   const t = member.tokens;
   if (t && typeof t === 'object' && Array.isArray(t.t) && t.from >= 0) {
     if (!seg.insight) seg.insight = {};

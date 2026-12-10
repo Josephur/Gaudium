@@ -11,6 +11,7 @@ pub mod gemma4;
 pub mod gemma4_fp8;
 pub mod gemma4_packer;
 pub mod inkling2;
+pub mod insight;
 pub mod lm_head;
 pub mod mem_report;
 pub mod mock;
@@ -830,7 +831,7 @@ pub fn load_engine(cfg: &EngineConfig) -> Result<Box<dyn GenEngine>, String> {
         if inkling2::gguf_source::is_family(&g) {
             drop(g);
             check_engine_setting_taken(true, false, cfg.kv_dtype, "Inkling 2")?;
-            crate::nic::options::untapped_engine("Inkling 2")?;
+            crate::nic::options::untapped_engine(ModelFamily::Inkling2)?;
             crate::circuit_breaker::not_watched("the Inkling 2 engine");
             return Ok(Box::new(inkling2::Inkling2Engine::load(cfg)?));
         }
@@ -854,7 +855,7 @@ pub fn load_engine(cfg: &EngineConfig) -> Result<Box<dyn GenEngine>, String> {
         | ModelFamily::Qwen35Moe => Ok(Box::new(qwen3::Qwen3Engine::load(cfg)?)),
         ModelFamily::Qwen4Moe => {
             check_engine_setting_taken(false, false, cfg.kv_dtype, "Qwen4-MoE")?;
-            crate::nic::options::untapped_engine("Qwen4-MoE")?;
+            crate::nic::options::untapped_engine(ModelFamily::Qwen4Moe)?;
             crate::circuit_breaker::not_watched("the Qwen4-MoE engine");
             Ok(Box::new(qwen4::Qwen4Engine::load(cfg)?))
         }
@@ -863,13 +864,13 @@ pub fn load_engine(cfg: &EngineConfig) -> Result<Box<dyn GenEngine>, String> {
         // several models, and says so; otherwise the load is refused, never served silently without it)
         ModelFamily::Gemma4 => {
             check_engine_setting_taken(false, false, cfg.kv_dtype, "Gemma 4")?;
-            crate::nic::options::untapped_engine("Gemma 4")?;
+            crate::nic::options::untapped_engine(ModelFamily::Gemma4)?;
             crate::circuit_breaker::not_watched("the Gemma 4 engine");
             Ok(Box::new(gemma4::Gemma4Engine::load(cfg)?))
         }
         ModelFamily::Inkling2 => {
             check_engine_setting_taken(true, false, cfg.kv_dtype, "Inkling 2")?;
-            crate::nic::options::untapped_engine("Inkling 2")?;
+            crate::nic::options::untapped_engine(ModelFamily::Inkling2)?;
             crate::circuit_breaker::not_watched("the Inkling 2 engine");
             Ok(Box::new(inkling2::Inkling2Engine::load(cfg)?))
         }

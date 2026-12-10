@@ -69,6 +69,10 @@ test('a radar member replaces the heat and leaves a fading trail', () => {
 test('a member that does not add up is ignored', () => {
   const seg = {};
   assert.equal(applyInsight(seg, null), false);
+  // a reply some of whose steps give no readout keeps the server's reason
+  const s2 = {};
+  assert.equal(applyInsight(s2, { job: 3, unavailable: 'why' }), true);
+  assert.equal(s2.insight.none, 'why');
   assert.equal(applyInsight(seg, {}), false);
   assert.equal(applyInsight(seg, { radar: { n: 3, heat: b64([1, 2]) } }), false);
   assert.equal(seg.insight === undefined || seg.insight.radar === undefined || seg.insight.radar.frames === 0, true);
