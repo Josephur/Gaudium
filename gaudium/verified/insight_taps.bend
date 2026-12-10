@@ -1065,21 +1065,12 @@ law it_probes_take_inside:
 def it_probes_take_inside():
   {==}
 
-# promise: the radar takes the BF16 and FP8 key elements its firmware decodes.
-# catches: FP8 refused (rd_kv_known's KvFp8 case gives False{})
-law rd_kv_known_fp8:
-  {rd_kv_known(KV.KvFp8{}) == True{} : Bool}
+# promise: the radar takes the BF16 and the FP8 E4M3 key elements its firmware decodes.
+# catches: BF16 refused (rd_kv_known's KvBf16 case gives False{})
+law rd_kv_known_bf16_fp8:
+  {Bool.and(rd_kv_known(KV.KvBf16{}), rd_kv_known(KV.KvFp8{})) == True{} : Bool}
 
-def rd_kv_known_fp8():
-  {==}
-
-# promise: the radar never takes the packed K8V4 cache, whose key elements its firmware does not decode.
-# harm: the core would score bytes it reads as other elements, and the minimap would show noise.
-# catches: every element type taken (rd_kv_known constant True{})
-law rd_kv_known_no_k8v4:
-  {rd_kv_known(KV.KvK8v4{}) == False{} : Bool}
-
-def rd_kv_known_no_k8v4():
+def rd_kv_known_bf16_fp8():
   {==}
 
 # promise: a step is given to a core only when it fits the core (it_step_ok).
@@ -1201,3 +1192,11 @@ def it_kind_same_keeps(t, a):
           {==}
         case False{}:
           {==}
+
+# promise: the mind reader takes probes for a model whose hidden state is exactly as large as its firmware holds.
+# catches: the hidden limit compared with Nat.is_lt (Nat.is_lt(hidden, max_hidden))
+law it_probes_take_at_limit:
+  {it_probes_take(True{}, 4n, 1n, 4n, 3n, 16n, 4n) == True{} : Bool}
+
+def it_probes_take_at_limit():
+  {==}

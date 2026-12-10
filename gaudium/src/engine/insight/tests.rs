@@ -59,6 +59,15 @@ fn batched_launches_take_turns_over_the_buffers() {
 }
 
 #[test]
+fn the_radar_reads_bf16_and_fp8_keys_and_not_yet_k8v4() {
+    // today's firmware decodes BF16 and FP8 E4M3 key elements; the packed K8V4 cache is refused
+    // (a later firmware may read its FP8 key rows: this pins today's answer, not a bound)
+    assert!(v::rd_kv_known(KvDtype::KvBf16));
+    assert!(v::rd_kv_known(KvDtype::KvFp8));
+    assert!(!v::rd_kv_known(KvDtype::KvK8v4));
+}
+
+#[test]
 fn a_launch_of_another_kind_moves_the_clock_past_every_ring() {
     // (picked by turn, launched ahead) of the launch before and of this one; today's gaps
     let kinds = [(false, false), (false, true), (true, false), (true, true)];
