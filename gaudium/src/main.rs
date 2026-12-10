@@ -817,9 +817,10 @@ fn print_usage() {
          \x20 GAUDI_LIVE_TAG        First part of the record's file name, <tag>.<pid>.json (default:\n\
          \x20                       the host name)\n\
          \x20 GAUDI_CARD_OWNER      Owner name written in the record (default: server/<engine>). The\n\
-         \x20                       engine opens the card only while the card lock's holder record\n\
-         \x20                       names this owner or there is none, and notes its phase in that\n\
-         \x20                       record only while it names this owner\n\
+         \x20                       engine opens the card only while there is no card-lock holder\n\
+         \x20                       record, or the record names this owner and is not STUCK, and\n\
+         \x20                       notes its phase in that record only then; without this variable\n\
+         \x20                       no record is the engine's own\n\
          \x20 GAUDIUM_CARD_CONTROL  With --card-queue: the card's control node asked whether a\n\
          \x20                       compute context exists (default /dev/accel/accel_controlD0), or\n\
          \x20                       scan:<file> to look for processes holding <file> (tests)\n\

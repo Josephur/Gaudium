@@ -951,10 +951,27 @@ def live_holder_may_note(exists: Bool, owner_is_me: Bool, stuck: Bool) -> Bool:
     case False{}:
       False{}
 
-def live_lock_may_open(exists: Bool, owner_is_me: Bool) -> Bool:
+# Whether a holder record is this engine's own. Only a record read cleanly can be (a record that
+# exists but cannot be read, or is not valid text, may hide another owner's name), and only a
+# process that was given an owner name (GAUDI_CARD_OWNER) can own one: a default name could equal
+# another holder's.
+#   readable       the record was read and is valid text
+#   owner_given    this process was given its owner name
+#   owner_matches  the record's owner is that name
+def live_holder_mine(readable: Bool, owner_given: Bool, owner_matches: Bool) -> Bool:
+  match readable:
+    case True{}:
+      Bool.and(owner_given, owner_matches)
+    case False{}:
+      False{}
+
+# The device opens while there is no record, or while the record is the engine's own and not
+# STUCK (the tool marks STUCK when a process still held the device after a job ended: nothing
+# opens until a person has looked).
+def live_lock_may_open(exists: Bool, owner_is_me: Bool, stuck: Bool) -> Bool:
   match exists:
     case True{}:
-      owner_is_me
+      live_holder_own_note(owner_is_me, stuck)
     case False{}:
       True{}
 
@@ -1016,15 +1033,68 @@ def live_holder_notes_its_own(owner_is_me):
     case False{}:
       {==}
 
-# promise: While a holder record exists, an engine opens the device exactly when the record names its own owner.
+# promise: While a holder record that is not STUCK exists, an engine opens the device exactly when the record is its own.
 # harm: two processes open the card at once, and both crash.
 # catches: the owner check dropped (any existing record lets the engine open)
 law live_lock_opens_only_its_own:
   for owner_is_me: Bool
-  {live_lock_may_open(True{}, owner_is_me) == owner_is_me : Bool}
+  {live_lock_may_open(True{}, owner_is_me, False{}) == owner_is_me : Bool}
 
 def live_lock_opens_only_its_own(owner_is_me):
   match owner_is_me:
+    case True{}:
+      {==}
+    case False{}:
+      {==}
+
+# promise: An engine never opens the device while the holder record is marked STUCK, its own or not.
+# harm: the leftover process the tool found on the device and the new engine hold the card at once.
+# catches: the STUCK check dropped (the engine's own STUCK record lets it open)
+law live_lock_never_opens_on_stuck:
+  for owner_is_me: Bool
+  {live_lock_may_open(True{}, owner_is_me, True{}) == False{} : Bool}
+
+def live_lock_never_opens_on_stuck(owner_is_me):
+  match owner_is_me:
+    case True{}:
+      {==}
+    case False{}:
+      {==}
+
+# promise: A holder record that could not be read cleanly is never the engine's own.
+# harm: a record naming another owner, damaged in an unrelated line, lets the engine open and note.
+# catches: the readable check dropped (an unreadable record counts as the engine's own when the owner matches)
+law live_holder_unreadable_never_mine:
+  for owner_given: Bool
+  for owner_matches: Bool
+  {live_holder_mine(False{}, owner_given, owner_matches) == False{} : Bool}
+
+def live_holder_unreadable_never_mine(owner_given, owner_matches):
+  {==}
+
+# promise: A process that was not given an owner name never owns a holder record.
+# harm: an engine started without GAUDI_CARD_OWNER matches a holder under the default name, opens beside it and notes in its record.
+# catches: the owner-given check dropped (the default name matches a record of that name)
+law live_holder_no_owner_never_mine:
+  for readable: Bool
+  for owner_matches: Bool
+  {live_holder_mine(readable, False{}, owner_matches) == False{} : Bool}
+
+def live_holder_no_owner_never_mine(readable, owner_matches):
+  match readable:
+    case True{}:
+      {==}
+    case False{}:
+      {==}
+
+# promise: A record read cleanly is the engine's own exactly when it names the owner the process was given.
+# catches: the record never counted as the engine's own (no job's engine could open the card it holds)
+law live_holder_mine_when_named:
+  for owner_matches: Bool
+  {live_holder_mine(True{}, True{}, owner_matches) == owner_matches : Bool}
+
+def live_holder_mine_when_named(owner_matches):
+  match owner_matches:
     case True{}:
       {==}
     case False{}:

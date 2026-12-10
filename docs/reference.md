@@ -788,9 +788,10 @@ Live status environment variables:
   GAUDI_LIVE_TAG        First part of the record's file name, <tag>.<pid>.json (default:
                         the host name)
   GAUDI_CARD_OWNER      Owner name written in the record (default: server/<engine>). The
-                        engine opens the card only while the card lock's holder record
-                        names this owner or there is none, and notes its phase in that
-                        record only while it names this owner
+                        engine opens the card only while there is no card-lock holder
+                        record, or the record names this owner and is not STUCK, and
+                        notes its phase in that record only then; without this variable
+                        no record is the engine's own
   GAUDIUM_CARD_CONTROL  With --card-queue: the card's control node asked whether a
                         compute context exists (default /dev/accel/accel_controlD0), or
                         scan:<file> to look for processes holding <file> (tests)
