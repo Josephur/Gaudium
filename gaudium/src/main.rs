@@ -811,16 +811,17 @@ fn print_usage() {
          \n\
          Live status environment variables:\n\
          \x20 GAUDI_LIVE_DIR        Directory for live dashboard JSON records (GAUDI_LIVE=0 disables).\n\
-         \x20                       A directory that does not exist turns the records off\n\
+         \x20                       A directory that does not exist turns the records off; neither\n\
+         \x20                       turns off the card-lock check (see GAUDI_CARDLOCK_DIR)\n\
          \x20 GAUDIUM_LIVE_ROOT     Used when GAUDI_LIVE_DIR is unset: the records go to\n\
          \x20                       <root>/.cardlock/live\n\
          \x20 GAUDI_LIVE_TAG        First part of the record's file name, <tag>.<pid>.json (default:\n\
          \x20                       the host name)\n\
          \x20 GAUDI_CARD_OWNER      Owner name written in the record (default: server/<engine>). The\n\
          \x20                       engine opens the card only while there is no card-lock holder\n\
-         \x20                       record, or the record names this owner and is not STUCK, and\n\
-         \x20                       notes its phase in that record only then; without this variable\n\
-         \x20                       no record is the engine's own\n\
+         \x20                       record, or the record names this owner and is not STUCK; it\n\
+         \x20                       notes its phase only in such a record of its own (never creates\n\
+         \x20                       one); without this variable no record is the engine's own\n\
          \x20 GAUDIUM_CARD_CONTROL  With --card-queue: the card's control node asked whether a\n\
          \x20                       compute context exists (default /dev/accel/accel_controlD0), or\n\
          \x20                       scan:<file> to look for processes holding <file> (tests)\n\
@@ -832,7 +833,8 @@ fn print_usage() {
          \x20                       seconds to load (card-sharing tests)\n\
          \x20 GAUDI_CARDLOCK_DIR    Card-lock directory whose holder record the engine reads before\n\
          \x20                       it opens the card and notes its phase in (never creates or\n\
-         \x20                       removes; default: the parent of a records directory named `live`)\n\
+         \x20                       removes; default: the parent of a records directory named `live`,\n\
+         \x20                       even when the records are off or that directory does not exist)\n\
          \x20 GAUDI_CARD_NO_HBM_REPORT  1 = do not publish the device memory in use to\n\
          \x20                       /dev/shm/mem_usage_accel<N>\n\
          \x20 GAUDI_CARD_ACCEL_INDEX  The <N> of that file (default: 0)\n\

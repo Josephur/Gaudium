@@ -26,7 +26,8 @@
 //! rewrites the record's `note` and `progress` lines, under the tool's meta lock, while the record
 //! is its own and not STUCK (`live_holder_may_note`). [`card_lock_refusal`] keeps an engine off the
 //! device while a record exists that is not its own or is STUCK (`live_lock_may_open`). Both use
-//! one lock directory ([`card_lock_dir`]). A card-queue member leaves the lock's files alone.
+//! one lock directory ([`card_lock_dir_in`]), found from the named live directory even when the
+//! records are off. A card-queue member leaves the lock's files alone.
 //!
 //! Every operation is infallible and becomes a zero-cost no-op when reporting is disabled or the
 //! target directory does not exist.
@@ -88,6 +89,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -411,7 +413,7 @@ impl LiveReporter {
     ) -> Self {
         match live_dir_from_env() {
             Some(dir) => {
-                let lock = card_lock_dir(Some(&dir)).map(|d| (d, given_owner()));
+                let lock = card_lock_dir_from_env().map(|d| (d, given_owner()));
                 Self::in_dir_with_shm(dir, engine, engine_version, source, heartbeat, true, lock)
             }
             None if IN_MEMORY.load(Ordering::Relaxed) => {
@@ -1547,41 +1549,59 @@ impl Drop for LiveReporter {
 }
 
 /// The live directory the environment names: `GAUDI_LIVE_DIR`, else
-/// `<GAUDIUM_LIVE_ROOT>/.cardlock/live`, if it exists; none with `GAUDI_LIVE=0`.
-fn live_dir_from_env() -> Option<PathBuf> {
-    if env::var("GAUDI_LIVE").as_deref() == Ok("0") {
+/// `<GAUDIUM_LIVE_ROOT>/.cardlock/live`, whether or not it exists and whatever `GAUDI_LIVE` says.
+/// The card lock is found from this name, so turning the records off never turns the device-open
+/// check off.
+fn named_live_dir(get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    get("GAUDI_LIVE_DIR")
+        .map(PathBuf::from)
+        .or_else(|| get("GAUDIUM_LIVE_ROOT").map(|r| PathBuf::from(r).join(".cardlock").join("live")))
+}
+
+/// The directory the live records go to: the named live directory, if it exists; none with
+/// `GAUDI_LIVE=0`. This decides the reporter alone, never the card lock.
+fn live_dir_in(get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    if get("GAUDI_LIVE").as_deref() == Some(std::ffi::OsStr::new("0")) {
         return None;
     }
-    env::var_os("GAUDI_LIVE_DIR")
-        .map(PathBuf::from)
-        .or_else(|| {
-            env::var_os("GAUDIUM_LIVE_ROOT").map(|r| PathBuf::from(r).join(".cardlock").join("live"))
-        })
-        .filter(|d| d.is_dir())
+    named_live_dir(get).filter(|d| d.is_dir())
+}
+
+fn live_dir_from_env() -> Option<PathBuf> {
+    live_dir_in(&|k| env::var_os(k))
 }
 
 /// The process's card-lock directory, the one rule both the reporter's note and the device-open
 /// check use: none for a card-queue member (the queue writes the holder record and the server
-/// waits for its own grant); otherwise `GAUDI_CARDLOCK_DIR`, else the parent of the live
-/// directory when that is named `live` (the lock tool's layout).
-fn card_lock_dir(live_dir: Option<&Path>) -> Option<PathBuf> {
+/// waits for its own grant); otherwise `GAUDI_CARDLOCK_DIR`, else the parent of the named live
+/// directory when that is named `live` (the lock tool's layout; the `live` directory itself need
+/// not exist, and `GAUDI_LIVE=0` does not change the answer).
+fn card_lock_dir_in(get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     if QUEUE_MEMBER.load(Ordering::Relaxed) {
         return None;
     }
-    env::var_os("GAUDI_CARDLOCK_DIR")
+    get("GAUDI_CARDLOCK_DIR")
         .map(PathBuf::from)
         .filter(|p| p.is_dir())
         .or_else(|| {
-            let dir = live_dir?;
+            let dir = named_live_dir(get)?;
             (dir.file_name().and_then(|s| s.to_str()) == Some("live"))
                 .then(|| dir.parent().filter(|p| p.is_dir()).map(Path::to_path_buf))
                 .flatten()
         })
 }
 
+fn card_lock_dir_from_env() -> Option<PathBuf> {
+    card_lock_dir_in(&|k| env::var_os(k))
+}
+
 /// The owner name this process was given (`GAUDI_CARD_OWNER`), if any.
 fn given_owner() -> Option<String> {
-    env::var("GAUDI_CARD_OWNER").ok().filter(|s| !s.is_empty())
+    owner_in(&|k| env::var_os(k))
+}
+
+fn owner_in(get: &dyn Fn(&str) -> Option<OsString>) -> Option<String> {
+    get("GAUDI_CARD_OWNER").and_then(|v| v.into_string().ok()).filter(|s| !s.is_empty())
 }
 
 /// The holder record as the lock directory holds it.
@@ -1679,8 +1699,12 @@ fn note_holder(dir: &Path, holder: &Path, tmp: &Path, owner: Option<&str>, note:
 /// that cannot be read), or it is STUCK. A card-queue member (the server waits for its own
 /// grant) and a process with no lock directory are never refused here.
 pub fn card_lock_refusal() -> Option<String> {
-    let dir = card_lock_dir(live_dir_from_env().as_deref())?;
-    lock_refusal_in(&dir, given_owner().as_deref())
+    card_lock_refusal_in(&|k| env::var_os(k))
+}
+
+fn card_lock_refusal_in(get: &dyn Fn(&str) -> Option<OsString>) -> Option<String> {
+    let dir = card_lock_dir_in(get)?;
+    lock_refusal_in(&dir, owner_in(get).as_deref())
 }
 
 fn lock_refusal_in(dir: &Path, owner: Option<&str>) -> Option<String> {
@@ -2286,6 +2310,45 @@ mod tests {
             rep.set_model("Qwen3.8-27B");
         }
         assert_eq!(fs::read_to_string(root.join("holder")).unwrap(), before);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // turning the live records off (GAUDI_LIVE=0, or a GAUDI_LIVE_DIR that does not exist) turns
+    // the reporter off, never the device-open check: the lock directory is still found from the
+    // named live directory, and another owner's record still refuses the open
+    #[test]
+    fn records_off_still_check_the_card_lock() {
+        let (root, dir) = lock_root("recoff");
+        hold(&root, "dev/first");
+        let live = dir.clone().into_os_string();
+        let env_of = |live_off: bool, owner: &'static str| {
+            let live = live.clone();
+            move |k: &str| match k {
+                "GAUDI_LIVE" if live_off => Some(OsString::from("0")),
+                "GAUDI_LIVE_DIR" => Some(live.clone()),
+                "GAUDI_CARD_OWNER" => Some(OsString::from(owner)),
+                _ => None,
+            }
+        };
+
+        // GAUDI_LIVE=0: no records, the lock still checked
+        let off = env_of(true, "dev/second");
+        assert_eq!(live_dir_in(&off), None, "GAUDI_LIVE=0 turns the records off");
+        assert_eq!(card_lock_dir_in(&off), Some(root.clone()));
+        let why = card_lock_refusal_in(&off).expect("another owner's record refuses the open");
+        assert!(why.contains("dev/first"), "{why}");
+        assert_eq!(card_lock_refusal_in(&env_of(true, "dev/first")), None, "the record's owner opens");
+
+        // a live directory that does not exist: no records, the lock still checked
+        fs::remove_dir_all(&dir).unwrap();
+        let gone = env_of(false, "dev/second");
+        assert_eq!(live_dir_in(&gone), None, "a missing live directory turns the records off");
+        assert_eq!(card_lock_dir_in(&gone), Some(root.clone()));
+        assert!(card_lock_refusal_in(&gone).is_some());
+        assert_eq!(card_lock_refusal_in(&env_of(false, "dev/first")), None);
+
+        // no lock directory named at all: nothing to check
+        assert_eq!(card_lock_refusal_in(&|_: &str| None), None);
         let _ = fs::remove_dir_all(&root);
     }
 

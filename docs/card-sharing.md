@@ -67,7 +67,10 @@ process was given in `GAUDI_CARD_OWNER` (`live_holder_mine`: a record that canno
 process given no owner, owns none). The live reporter rewrites only the record's `note` and
 `progress` lines (what the dashboard shows), under the tool's meta lock, and only while the record
 is its own and not STUCK (`live_holder_may_note`). The engine opens the device only while there is
-no record, or the record is its own and not STUCK (`live_lock_may_open`).
+no record, or the record is its own and not STUCK (`live_lock_may_open`). It finds the lock
+directory from `GAUDI_CARDLOCK_DIR`, else from the live directory it is given, even when the live
+records are off (`GAUDI_LIVE=0`, or a live directory that does not exist): turning the records off
+never turns this check off.
 
 **P6. The server yields, the queue never takes.** Nothing is ever taken from a holder. The
 server gives the card back by its own rules, which are a verified state machine
