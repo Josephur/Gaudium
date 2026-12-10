@@ -2690,6 +2690,9 @@ f42d899343546720  ikv_tokens_zero_cols_refused  law ikv_tokens_zero_cols_refused
 f545bdbcdaa2dc8e  it_kind_parity_after_turn  law it_kind_parity_after_turn : for + wa : Bool for + a : Bool { Nat.is_le ( nc_tap_ring ( wa ) , it_kind_gap ( True { } , wa , False { } , a ) ) == True { } : Bool }
 # promise it_kind_parity_after_turn: a launch whose buffer is picked by the step parity, after one picked by its turn, moves the launch clock past the earlier launch's ring.
 # harm it_kind_parity_after_turn: a reader would take the rows of a buffer the parity-picked launch already rewrote as the turn-picked launch's, and push another step's readout.
+89dabbe53b99b9d4  it_kind_ring_switch  law it_kind_ring_switch : for + t : Bool for + wt : Bool for + wa : Bool { Nat.is_le ( nc_tap_ring ( wa ) , it_kind_gap ( wt , wa , t , Bool.not ( wa ) ) ) == True { } : Bool }
+# promise it_kind_ring_switch: a launch of a loop with another number of launches in flight than the launch before it moves the launch clock past the earlier launch's ring.
+# harm it_kind_ring_switch: a reader would take the rows of a buffer the new loop already rewrote as the earlier launch's, and push another step's readout.
 b1efea8958b83aaf  it_kind_same_keeps  law it_kind_same_keeps : for + t : Bool for + a : Bool { it_kind_gap ( t , a , t , a ) == 0n : Nat }
 # promise it_kind_same_keeps: a launch of the same kind as the one before it leaves the launch clock where it is, so readouts of launches still in their ring are kept.
 df46b5985692e5de  it_kind_turn_after_parity  law it_kind_turn_after_parity : for + wa : Bool for + a : Bool { Nat.is_le ( nc_tap_ring ( wa ) , it_kind_gap ( False { } , wa , True { } , a ) ) == True { } : Bool }
