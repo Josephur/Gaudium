@@ -2687,6 +2687,14 @@ f42d899343546720  ikv_tokens_zero_cols_refused  law ikv_tokens_zero_cols_refused
 834cd15a89b61ba2  it_final_rows_within  law it_final_rows_within : for + n : Nat for + k : Nat { Nat.is_lt ( n , it_final_rows ( n , k ) ) == False { } : Bool }
 # promise it_final_rows_within: the key rows counted final after a step are never more than it accepted.
 # harm it_final_rows_within: the radar would summarise key rows the step did not keep.
+f545bdbcdaa2dc8e  it_kind_parity_after_turn  law it_kind_parity_after_turn : for + wa : Bool for + a : Bool { Nat.is_le ( nc_tap_ring ( wa ) , it_kind_gap ( True { } , wa , False { } , a ) ) == True { } : Bool }
+# promise it_kind_parity_after_turn: a launch whose buffer is picked by the step parity, after one picked by its turn, moves the launch clock past the earlier launch's ring.
+# harm it_kind_parity_after_turn: a reader would take the rows of a buffer the parity-picked launch already rewrote as the turn-picked launch's, and push another step's readout.
+b1efea8958b83aaf  it_kind_same_keeps  law it_kind_same_keeps : for + t : Bool for + a : Bool { it_kind_gap ( t , a , t , a ) == 0n : Nat }
+# promise it_kind_same_keeps: a launch of the same kind as the one before it leaves the launch clock where it is, so readouts of launches still in their ring are kept.
+df46b5985692e5de  it_kind_turn_after_parity  law it_kind_turn_after_parity : for + wa : Bool for + a : Bool { Nat.is_le ( nc_tap_ring ( wa ) , it_kind_gap ( False { } , wa , True { } , a ) ) == True { } : Bool }
+# promise it_kind_turn_after_parity: a launch whose buffer is picked by its turn, after one picked by the step parity, moves the launch clock past the earlier launch's ring.
+# harm it_kind_turn_after_parity: a reader would take the rows of a buffer the turn-picked launch already rewrote as the parity-picked launch's, and push another step's readout.
 3d01dfadad08aa70  it_lane_row_first  law it_lane_row_first : for + r0 : Nat for + w : Nat { it_lane_row_ok ( r0 , 1n + w , 0n , 1n + r0 ) == True { } : Bool }
 # promise it_lane_row_first: a lane's first row is given to a core when it lies under the limit.
 09320c75d6207d85  it_lane_row_from_start  law it_lane_row_from_start : for + r0 : Nat for + i : Nat { Nat.is_lt ( it_row ( r0 , i ) , r0 ) == False { } : Bool }
@@ -2701,6 +2709,12 @@ c03f9cd205e7afaf  it_lane_row_inside  law it_lane_row_inside : for + r0 : Nat fo
 8f85b4ee7a708fd6  it_lane_rows_apart  law it_lane_rows_apart : for + r0 : Nat for + i : Nat for + j : Nat { Bool.and ( Nat.is_lt ( i , j ) , Nat.is_le ( it_row ( r0 , j ) , it_row ( r0 , i ) ) ) == False { } : Bool }
 # promise it_lane_rows_apart: two rows of a lane given to a core are two different rows of the step tensor, in the lane's order.
 # harm it_lane_rows_apart: a readout would be computed from one row read twice instead of the rows the step accepted.
+c8088201d5eca3cf  it_next_row0_no_gap  law it_next_row0_no_gap : for + r0 : Nat for + w : Nat { Nat.is_lt ( Nat.add ( r0 , w ) , it_next_row0 ( r0 , w ) ) == False { } : Bool }
+# promise it_next_row0_no_gap: the next lane's rows start no later than right after this lane's rows (slots lie one after the other).
+# harm it_next_row0_no_gap: a lane's rows would be looked for past where the batched step put them, in the next lane's rows.
+a52f2fa411100160  it_next_row0_packs  law it_next_row0_packs : for + r0 : Nat for + w : Nat { it_next_row0 ( r0 , w ) == ln_pack_end ( r0 , w ) : Nat }
+# promise it_next_row0_packs: the rows the cores are pointed at for the slot after a slot start where the batched step packs that slot's rows.
+# harm it_next_row0_packs: a lane's readout would be computed from rows of the lane beside it, or from no lane's rows.
 853a093204f88a2b  it_probes_ok_fits  law it_probes_ok_fits : for + b : Bool for + fh : Nat for + fl : Nat for + h : Nat for + u : Nat for + s : Nat for + m : Nat { Bool.and ( it_probes_ok ( b , fh , fl , h , u , s , m ) , Bool.not ( nc_probes_fit ( fh , fl , h , u ) ) ) == False { } : Bool }
 # promise it_probes_ok_fits: the mind reader takes only probes made for the model (nc_probes_fit).
 # harm it_probes_ok_fits: probes of another model would be shown as this model's state.
@@ -2714,6 +2728,8 @@ c03f9cd205e7afaf  it_lane_row_inside  law it_lane_row_inside : for + r0 : Nat fo
 2d52d9e06f83f093  it_probes_ok_stride  law it_probes_ok_stride : for + b : Bool for + fh : Nat for + fl : Nat for + h : Nat for + u : Nat for + s : Nat for + m : Nat { Bool.and ( it_probes_ok ( b , fh , fl , h , u , s , m ) , Bool.not ( Bool.and ( Nat.is_eq ( Nat.mod ( s , 2n ) , 0n ) , Bool.and ( Nat.is_le ( h , Nat.div ( s , 2n ) ) , Nat.is_le ( s , Nat.mul ( 4n , m ) ) ) ) ) ) == False { } : Bool }
 # promise it_probes_ok_stride: the mind reader takes only rows whose stride its firmware takes: whole BF16 elements, no row running into the next, within four bytes per element of its limit.
 # harm it_probes_ok_stride: the firmware would refuse every step and the mind reader would be on with no values.
+26dca703f25f3e81  it_probes_take_at_limit  law it_probes_take_at_limit : { it_probes_take ( True { } , 4n , 1n , 4n , 3n , 16n , 4n ) == True { } : Bool }
+# promise it_probes_take_at_limit: the mind reader takes probes for a model whose hidden state is exactly as large as its firmware holds.
 775abd509b0cc6c1  it_probes_take_hidden  law it_probes_take_hidden : for + b : Bool for + fh : Nat for + fl : Nat for + h : Nat for + u : Nat for + s : Nat for + m : Nat { Bool.and ( it_probes_take ( b , fh , fl , h , u , s , m ) , Bool.not ( Bool.and ( Nat.is_gt ( h , 0n ) , Nat.is_le ( h , m ) ) ) ) == False { } : Bool }
 # promise it_probes_take_hidden: the mind reader takes only a hidden state its firmware holds: one element or more, and no more than its limit.
 # harm it_probes_take_hidden: the firmware would refuse the configuration and the load would fail instead of serving the model without the readout.
@@ -2750,6 +2766,15 @@ ddeaec7f26714531  it_step_ok_fits  law it_step_ok_fits : for + t : Nat for + m :
 # harm it_step_ok_needs_rows: the firmware would refuse the request and the core would be taken out of use.
 b8f90c1290f39e24  it_step_ok_some  law it_step_ok_some : for + t : Nat for + m : Nat { it_step_ok ( 1n + t , Nat.add ( 1n + t , m ) ) == True { } : Bool }
 # promise it_step_ok_some: a step of one row or more within the core's limit is given to the core.
+6e3f4c88f425dc61  it_turn_slot_ahead_apart  law it_turn_slot_ahead_apart : for + t : NcTurn { Bool.or ( Nat.is_eq ( it_turn_slot ( True { } , t ) , it_turn_slot ( True { } , nc_turn_next ( nc_turn_next ( t ) ) ) ) , Nat.is_eq ( it_turn_slot ( True { } , t ) , it_turn_slot ( True { } , nc_turn_next ( nc_turn_next ( nc_turn_next ( t ) ) ) ) ) ) == False { } : Bool }
+# promise it_turn_slot_ahead_apart: where two batched launches are in flight, the four launches of a cycle write four different buffers.
+# harm it_turn_slot_ahead_apart: the launch two after a collected one is made at once, and would write the buffer a core is still reading.
+fff4e89a557b9871  it_turn_slot_next_apart  law it_turn_slot_next_apart : for + a : Bool for + t : NcTurn { Nat.is_eq ( it_turn_slot ( a , t ) , it_turn_slot ( a , nc_turn_next ( t ) ) ) == False { } : Bool }
+# promise it_turn_slot_next_apart: two batched launches made one after the other never write the same buffer of a tapped tensor.
+# harm it_turn_slot_next_apart: a core reading one launch's rows would read the next launch's, shown as the first one's.
+776901e60ff3387d  it_turn_slot_within  law it_turn_slot_within : for + a : Bool for + t : NcTurn { Nat.is_lt ( it_turn_slot ( a , t ) , nc_tap_ring ( a ) ) == True { } : Bool }
+# promise it_turn_slot_within: a batched launch writes a buffer of its loop's ring.
+# harm it_turn_slot_within: a launch would be bound to a buffer the plan does not hold, or the freshness rule would be given a ring the launches do not follow.
 068084eaf1fdb5e6  it_use_no_cores_refused  law it_use_no_cores_refused : for + s : Bool for + v : Bool { nc_use_off ( it_use ( False { } , s , v ) ) == False { } : Bool }
 # promise it_use_no_cores_refused: a feature whose core does not answer is never left off quietly: the load fails, also beside other models.
 # harm it_use_no_cores_refused: a server would start with the readouts silently missing while the firmware is broken.
@@ -5818,6 +5843,8 @@ c7caa4325e8e56d9  rd_keep_within_done  law rd_keep_within_done : for + l : Nat f
 c78b24d389258447  rd_keep_within_prefix  law rd_keep_within_prefix : for + l : Nat for + f : Nat for + d : Nat for + tp : Nat { Nat.is_le ( Nat.mul ( rd_keep ( l , f , d , 1n + tp ) , 1n + tp ) , l ) == True { } : Bool }
 # promise rd_keep_within_prefix: every kept summary's positions hold the same tokens as when it was made.
 # harm rd_keep_within_prefix: the minimap would light up for text that is no longer in the context.
+9c361b792a135c03  rd_kv_known_bf16_fp8  law rd_kv_known_bf16_fp8 : { Bool.and ( rd_kv_known ( KvBf16 { } ) , rd_kv_known ( KvFp8 { } ) ) == True { } : Bool }
+# promise rd_kv_known_bf16_fp8: the radar takes the BF16 and the FP8 E4M3 key elements its firmware decodes.
 d54990e8e62cb7e3  rd_lane_cap_some  law rd_lane_cap_some : for + k : Nat for + lp : Nat { Nat.is_gt ( rd_lane_cap ( Nat.mul ( 1n + k , 1n + lp ) , 1n + lp ) , 0n ) == True { } : Bool }
 # promise rd_lane_cap_some: a table with a summary for every lane gives every lane at least one.
 fc4e00d9a0b71ce4  rd_lane_chunk_apart  law rd_lane_chunk_apart : for + a : Nat for + p : Nat for + c : Nat { Bool.and ( Nat.is_lt ( c , p ) , Nat.is_le ( rd_lane_chunk ( 1n + a , p , 0n ) , rd_lane_chunk ( a , p , c ) ) ) == False { } : Bool }
