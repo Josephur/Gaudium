@@ -670,7 +670,8 @@ fn run_child(exe: &Path, args: &[String], row_dir: &Path) -> Result<Option<i32>,
     std::fs::write(row_dir.join("command.txt"), args.join("\n") + "\n")
         .map_err(|e| format!("write command: {e}"))?;
     let mut cmd = Command::new(exe);
-    // a row runs without `--nic-firmware`: it gets the stock NIC firmware's settings back
+    // a row runs without `--mme-firmware` or `--nic-firmware`: restore in reverse prepare order
+    crate::mme::start::restore_for_child(&mut cmd);
     crate::nic::start::restore_for_child(&mut cmd);
     let mut child = cmd
         .args(args)

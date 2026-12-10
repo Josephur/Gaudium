@@ -121,6 +121,9 @@ pub struct HpuDevice {
     /// `--nic-firmware`: the NIC cores that run the engine's firmware, stopped in `Drop` after
     /// the drain and before any device memory is freed.
     nic: Option<crate::nic::cores::NicCores>,
+    /// `--mme-firmware`: the compute MME Engine ARCs running `G2CF_MME_INDIRECT_V1`, restored to
+    /// `MODE_PASSTHROUGH` in `Drop` after the drain and before any device memory is freed.
+    mme: Option<crate::mme::cores::MmeCores>,
     /// Set by upper layers when an operation fails to confirm stream drainage before teardown.
     undrained: Arc<AtomicBool>,
     /// Optional teardown failure reported to card-handoff callers if drain, release, or destroy
@@ -276,6 +279,7 @@ impl HpuDevice {
         let flight = super::flight_recorder::start_for_device();
         // the cores the runtime just started with the engine's firmware; off unless the flag was given
         let nic = crate::nic::cores::start_for_device();
+        let mme = crate::mme::cores::start_for_device();
 
         Ok(Self {
             api,
@@ -294,6 +298,7 @@ impl HpuDevice {
             net_edma: None,
             flight,
             nic,
+            mme,
             undrained: Arc::new(AtomicBool::new(false)),
             teardown_err: teardown_slot,
         })
@@ -324,6 +329,12 @@ impl HpuDevice {
     /// The NIC cores that run the engine's firmware (`--nic-firmware`), if any answered.
     pub fn nic_cores(&self) -> Option<&crate::nic::cores::NicCores> {
         self.nic.as_ref()
+    }
+
+    /// The MME compute Engine ARCs running `G2CF_MME_INDIRECT_V1` (`--mme-firmware`), if both
+    /// `ARC31` and `ARC32` answered verification.
+    pub fn mme_cores(&self) -> Option<&crate::mme::cores::MmeCores> {
+        self.mme.as_ref()
     }
 
     /// Whether this device is still open, for a holder of host memory that is mapped for it
@@ -1318,8 +1329,11 @@ impl Drop for HpuDevice {
         if let Some(f) = self.flight.take() {
             f.stop();
         }
-        // the cores put their windows back and read no more of the memory freed below
-        let cores_quiet = self.nic.take().is_none_or(|n| n.stop());
+        // the cores put their windows back / return to passthrough and read no more of the memory
+        // freed below
+        let nic_quiet = self.nic.take().is_none_or(|n| n.stop());
+        let mme_quiet = self.mme.take().is_none_or(|m| m.stop());
+        let cores_quiet = nic_quiet && mme_quiet;
         // from here on nothing is queued and the streams are about to go
         self.open.store(false, Ordering::Release);
         // The network-engine transport: its ring goes when nothing of it can still be running
@@ -1338,11 +1352,11 @@ impl Drop for HpuDevice {
             }
         } else {
             if !cores_quiet {
-                // a NIC core has a request unanswered and did not halt: the engine does not unmap
-                // memory the core may still be reading. The allocations go with the device
+                // a NIC or MME core has a request unanswered and did not halt: the engine does not
+                // unmap memory the core may still be reading. The allocations go with the device
                 // release below, where the driver takes the whole context down.
                 eprintln!(
-                    "[gaudium] a NIC core did not answer its last request: {} device allocations are left to the device release",
+                    "[gaudium] a NIC or MME core did not answer its last request: {} device allocations are left to the device release",
                     self.allocs.len()
                 );
             } else if !drained || undrained {
@@ -2067,6 +2081,7 @@ pub(crate) mod tests {
             net_edma: None,
             flight: None,
             nic: None,
+            mme: None,
             undrained: Arc::new(AtomicBool::new(false)),
             teardown_err: Arc::new(std::sync::Mutex::new(None)),
         }

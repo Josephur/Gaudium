@@ -81,6 +81,13 @@ fn print_usage() {
          \x20                                           cores against the engine's own model of it, at\n\
          \x20                                           the shapes of a real model (opens the card; no\n\
          \x20                                           model is loaded; docs/nic-cores.md)\n\
+         \x20 gaudium --mme-firmware <image> --mme-selftest\n\
+         \x20                                           Check external MME Engine ARC firmware\n\
+         \x20                                           (G2CF_MME_INDIRECT_V1) on ARC31 and ARC32:\n\
+         \x20                                           MODE_PASSTHROUGH, MODE_INDEXED weight address\n\
+         \x20                                           patching, MODE_ROUTED + 0xFFFF NULL_DESC skip,\n\
+         \x20                                           and clean restore (opens the card; no model is\n\
+         \x20                                           loaded)\n\
          \x20 gaudium --probe-copy [GiB]                Measure copies between the card and host memory\n\
          \x20                                           (both directions, through the pinned transfer ring\n\
          \x20                                           the host-RAM prefix cache uses; opens the card;\n\
@@ -215,6 +222,20 @@ fn print_usage() {
          \x20                       ENGINES_FW_RELEASE_BUILD, else /opt/habanalabs/engines_fw. The\n\
          \x20                       next process without the flag gets the stock firmware again.\n\
          \x20                       Tokens and speed stay as they are (docs/nic-cores.md)\n\
+         \x20 --mme-firmware <image>\n\
+         \x20                       Opt-in (default: the card's stock eng_mme_cmpt firmware). Loads\n\
+         \x20                       external MME Engine ARC firmware implementing G2CF_MME_INDIRECT_V1\n\
+         \x20                       on ARC31 (DCORE0_MME_0) and ARC32 (DCORE2_MME_0) for this process.\n\
+         \x20                       The image is checked (294,956-byte engine container, all-zero\n\
+         \x20                       DCCM, valid HBM reset vector, G2M1 magic) and refused otherwise.\n\
+         \x20                       Nothing installed is written: <image> is copied as eng_g2cf_mme.bin\n\
+         \x20                       beside links to stock images in a private directory prepended to\n\
+         \x20                       HABANA_SCAL_BIN_PATH, and three RFC 6902 operations for\n\
+         \x20                       /gaudi2/cores/engine_clusters/1 are appended to\n\
+         \x20                       SCAL_CFG_OVERRIDE_PATH (composes cleanly with --nic-firmware and\n\
+         \x20                       existing pool patches; conflicting edits on that cluster are\n\
+         \x20                       refused). Starts in MODE_PASSTHROUGH and restores MODE_PASSTHROUGH\n\
+         \x20                       on device teardown\n\
          \x20 --context-radar       Opt-in (default: off; needs --nic-firmware). One NIC core keeps\n\
          \x20                       a summary of every chunk of the context (the summed keys of one\n\
          \x20                       attention layer) and, for each decode step, scores the step's\n\
@@ -4553,6 +4574,7 @@ fn main() {
     let mut busy_wait = None;
     let mut flight = gaudium::synapse::flight_recorder::FrontOptions::default();
     let mut nic_firmware = None;
+    let mut mme_firmware = None;
     let mut nic_options = gaudium::nic::options::FrontOptions::default();
     let mut breaker = gaudium::circuit_breaker::FrontOptions::default();
     let mut park = gaudium::prefix_park::FrontOptions::default();
@@ -4591,6 +4613,17 @@ fn main() {
         match gaudium::nic::start::take_flag(&mut args) {
             Ok(Some(image)) => {
                 nic_firmware = Some(image);
+                continue;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("FAIL: {e}");
+                process::exit(2);
+            }
+        }
+        match gaudium::mme::start::take_flag(&mut args) {
+            Ok(Some(image)) => {
+                mme_firmware = Some(image);
                 continue;
             }
             Ok(None) => {}
@@ -4719,6 +4752,14 @@ fn main() {
             process::exit(2);
         }
     }
+    if let Some(image) = mme_firmware {
+        // SAFETY: called during single-threaded startup before any worker thread or
+        // `libSynapse.so` loads, and after `nic::start::prepare` so both SCAL patches compose.
+        if let Err(e) = unsafe { gaudium::mme::start::prepare(&image) } {
+            eprintln!("FAIL: {e}");
+            process::exit(2);
+        }
+    }
     if let Some(cfg) = park {
         gaudium::prefix_park::configure(cfg);
     }
@@ -4789,6 +4830,13 @@ fn main() {
     if args.len() == 2 && args[1] == gaudium::nic::selftest::FLAG {
         if let Err(e) = gaudium::nic::selftest::run() {
             eprintln!("NIC SELFTEST FAIL: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+    if args.len() == 2 && args[1] == gaudium::mme::selftest::FLAG {
+        if let Err(e) = gaudium::mme::selftest::run() {
+            eprintln!("MME SELFTEST FAIL: {e}");
             process::exit(1);
         }
         return;
