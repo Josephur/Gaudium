@@ -2884,7 +2884,7 @@ fn k0_group_step(
                     taps[j].out = Some(ins_rt::SlotOut {
                         rows: vec![0],
                         cursor,
-                        valid: cursor + 1,
+                        valid: cursor + ins_rt::final_rows(&[0]),
                         toks_in: vec![tok_in],
                         toks_out: vec![tok],
                     });

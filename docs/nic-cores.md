@@ -105,6 +105,9 @@ never silently off for a process that serves one model), which rows of a step a 
 `it_row`, `it_rows_taken`: only inside the reporting lane's own rows, never past the core's limit), where a
 lane's rows start in a batched step (`it_next_row0`: where the step packs the slot, `ln_pack_end`), which
 buffer of a tapped tensor a launch writes (`it_turn_slot`: never the one a launch still in flight was given; `it_kind_gap`: a launch that picks its buffer another way first makes every earlier readout stale),
+and the launch clock all lanes share moves by a whole ring when a lane starts a request (or a one-row prompt
+launches a stray step): the other lanes then lose the readouts of up to four steps still being read (shown data
+only, never tokens),
 a bound on the rows of a verify step counted final (`it_final_rows`: the count of a tree step's rows that lie in
 place is a scan in the shell, and the chain verify passes its accepted count), whether the firmware takes the
 radar's shape and the model's query blocks and key elements (`rd_take`, `rd_shape_ok`, `rd_kv_known`: whole groups of

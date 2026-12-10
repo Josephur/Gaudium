@@ -1150,26 +1150,43 @@ def it_kind_parity_after_turn(wa, a):
 
 # promise: a launch of a loop with another number of launches in flight than the launch before it moves the launch clock past the earlier launch's ring.
 # harm: a reader would take the rows of a buffer the new loop already rewrote as the earlier launch's, and push another step's readout.
-# catches: the kinds compared by the picker alone (it_same_kind gives it_bool_same(was_turn, turn))
+# catches: a switch to the ring of the launch queued ahead counted as the same kind (it_same_kind gives Bool.or(Bool.not(was_ahead), ahead) in place of it_bool_same(was_ahead, ahead))
 law it_kind_ring_switch:
   for +t: Bool
   for +wt: Bool
-  {Nat.is_le(N.nc_tap_ring(True{}), it_kind_gap(wt, True{}, t, False{})) == True{} : Bool}
+  for +wa: Bool
+  {Nat.is_le(N.nc_tap_ring(wa), it_kind_gap(wt, wa, t, Bool.not(wa))) == True{} : Bool}
 
-def it_kind_ring_switch(t, wt):
+def it_kind_ring_switch(t, wt, wa):
   match t:
     case True{}:
       match wt:
         case True{}:
-          {==}
+          match wa:
+            case True{}:
+              {==}
+            case False{}:
+              {==}
         case False{}:
-          {==}
+          match wa:
+            case True{}:
+              {==}
+            case False{}:
+              {==}
     case False{}:
       match wt:
         case True{}:
-          {==}
+          match wa:
+            case True{}:
+              {==}
+            case False{}:
+              {==}
         case False{}:
-          {==}
+          match wa:
+            case True{}:
+              {==}
+            case False{}:
+              {==}
 
 # promise: a launch of the same kind as the one before it leaves the launch clock where it is, so readouts of launches still in their ring are kept.
 # catches: every launch moves the clock (it_kind_gap gives N.nc_tap_ring(True{}))
