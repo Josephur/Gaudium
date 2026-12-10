@@ -107,6 +107,7 @@ const FIELDS: &[Field] = &[
     applied("gaudium_method"),
     applied("gaudium_a2ui"),
     applied("gaudium_return_tokens"),
+    applied("gaudium_loop_guard"),
     // refused: ignoring them changes the reply without a sign
     refused(
         "background",
@@ -642,6 +643,7 @@ pub fn translate(
         "gaudium_method",
         "gaudium_a2ui",
         "gaudium_return_tokens",
+        "gaudium_loop_guard",
     ] {
         if let Some(v) = present(body, k) {
             chat.push((k, v.clone()));

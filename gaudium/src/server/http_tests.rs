@@ -18,6 +18,10 @@ mod completion_http_tests;
 #[path = "launch_feed_tests.rs"]
 mod launch_feed_tests;
 
+/// The repetition guard through the server, on this file's harnesses.
+#[path = "loop_guard_http_tests.rs"]
+mod loop_guard_http_tests;
+
 const TOOLS: &str = r#""tools":[{"type":"function","function":{"name":"get_weather","description":"Weather.","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}}}}},{"type":"function","function":{"name":"now","parameters":{"type":"object","properties":{}}}}]"#;
 
 /// The tower inputs of each request a scripted engine ran: `(grid rows, grid columns, values)`.
@@ -474,6 +478,7 @@ fn harness_with(
             files: Default::default(),
             turn_prefill: false,
             vdec: crate::media::VdecConfig::default(),
+            loop_guard: super::loop_guard::Config::default(),
         },
         models: vec![model("tags", chat::TEST_TEMPLATE, None)],
         slot: Mutex::new(EngineSlot {
@@ -2353,6 +2358,7 @@ fn served_engine_configuration_follows_the_server_options() {
         files: Default::default(),
         turn_prefill: false,
         vdec: crate::media::VdecConfig::default(),
+        loop_guard: super::loop_guard::Config::default(),
     };
     // a DSpine drafter: the adaptive pair of widths, the model's precision and cache
     let (q, drafter) = engine_config_of(&cfg, "a", Path::new("/models/Target"), 131_072);
@@ -2997,6 +3003,7 @@ fn vision_tower_follows_the_checkpoint_the_drafter_and_the_options() {
         files: Default::default(),
         turn_prefill: false,
         vdec: crate::media::VdecConfig::default(),
+        loop_guard: super::loop_guard::Config::default(),
     };
     // plain decode and the drafters that passed the vision suite on this (dense) family: the
     // server-wide tower
@@ -5221,6 +5228,7 @@ fn inkling2_server_mtp_config_reflects_updated_block_and_defers_default_width_to
         files: Default::default(),
         turn_prefill: false,
         vdec: crate::media::VdecConfig::default(),
+        loop_guard: super::loop_guard::Config::default(),
     };
     let (q, drafter) = engine_config_of(&cfg, "ik", &dir.0, 8192);
     assert!(drafter.is_none());
@@ -5340,6 +5348,7 @@ fn qwen4_moe_server_planning_defaults_routed_and_skips_chain_lookup() {
         files: Default::default(),
         turn_prefill: false,
         vdec: crate::media::VdecConfig::default(),
+        loop_guard: super::loop_guard::Config::default(),
     };
     let (q, drafter) = engine_config_of(&cfg, "q4", &dir, 8192);
     assert_eq!(drafter.as_deref(), Some(draft_dir.as_path()));
@@ -7442,6 +7451,7 @@ fn served_lanes_for_gemma4_matches_engine_rules() {
         files: Default::default(),
         turn_prefill: false,
         vdec: crate::media::VdecConfig::default(),
+        loop_guard: super::loop_guard::Config::default(),
     };
     // K=0 Gemma 4 admits lanes.
     assert_eq!(served_lanes(&cfg, "g4", &g4_text), (4, None));
@@ -7977,6 +7987,7 @@ fn moe_parallel_lanes_defaults_vision_and_cache_tiers() {
         files: Default::default(),
         turn_prefill: false,
         vdec: crate::media::VdecConfig::default(),
+        loop_guard: super::loop_guard::Config::default(),
     };
     for id in [
         "moe-default",
@@ -8113,6 +8124,7 @@ fn inkling2_server_lanes_agree_with_engine_and_offcard_build() {
         files: Default::default(),
         turn_prefill: false,
         vdec: crate::media::VdecConfig::default(),
+        loop_guard: super::loop_guard::Config::default(),
     };
 
     // K=0 Inkling 2 takes requested lanes cleanly without needing --moe-lanes.

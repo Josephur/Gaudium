@@ -766,6 +766,17 @@ fn print_usage() {
          \x20 --pdf-max-docs <N>    Most documents (PDFs and text files, Messages document blocks,\n\
          \x20                       chat file parts and Responses input_file parts) one request may\n\
          \x20                       carry (default: 100)\n\
+         \x20 --loop-guard <off|R,T>  The repetition guard (default: 4,2048). A reply that repeats a\n\
+         \x20                       passage over and over is cut: once its last tokens have\n\
+         \x20                       repeated the same passage (up to 2048 tokens long) R whole\n\
+         \x20                       times and for at least T tokens. The cut reply ends as one\n\
+         \x20                       that ran out of tokens (finish_reason \"length\"; with tool\n\
+         \x20                       calls already in it, \"tool_calls\"), and its\n\
+         \x20                       details say so (gaudium.loop_guard). A reply that is not cut\n\
+         \x20                       is not changed, and every decode method and lane is cut at\n\
+         \x20                       the same token. off: no reply is watched. A request sets its\n\
+         \x20                       own with gaudium_loop_guard (false, true, or\n\
+         \x20                       {{\"repeats\": R, \"tokens\": T}}); docs/server.md 7.9\n\
          \x20 --verbose             Print server, HBM, and recipe diagnostics\n\
          \x20 --debug-endpoints     Serve the debug endpoints: GET /gaudium/requests lists the\n\
          \x20                       last 64 chat requests (job, reply id, endpoint, model,\n\
@@ -3781,6 +3792,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let mut vision_host_mb = 0u64;
     let mut audio_max_tokens = gaudium::server::DEFAULT_AUDIO_MAX_TOKENS;
     let mut vdec = gaudium::media::VdecConfig::default();
+    let mut loop_guard = gaudium::server::loop_guard::Config::default();
     let mut prefix_slots = gaudium::engine::qwen3::prefix_cache::DEFAULT_SLOTS;
     let mut draft_step = gaudium::engine::step_opts::StepOpts::from_env();
     let mut cache_ram_bytes: Option<u64> = None;
@@ -4083,6 +4095,10 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             }
             "--lazy" => lazy = true,
             "--turn-prefill" => turn_prefill = true,
+            "--loop-guard" => {
+                let s = next_val(&mut i, "--loop-guard")?;
+                loop_guard = gaudium::server::loop_guard::Config::parse_flag(&s)?;
+            }
             "--mock-engine" => mock_engine = true,
             "--mock-speed" => {
                 let s = next_val(&mut i, "--mock-speed")?;
@@ -4506,6 +4522,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         files,
         turn_prefill,
         vdec,
+        loop_guard,
     };
     // `--serve ... --build-cache`: compile the served models' recipes without the card, then exit
     if build_cache {
