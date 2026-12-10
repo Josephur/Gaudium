@@ -203,7 +203,8 @@ pub struct RadarPick {
 impl RadarPick {
     /// Summaries of the whole table (every lane's range).
     pub fn cap(&self) -> u64 {
-        self.per_lane * self.lanes
+        // the first summary past the last lane's range
+        v::rd_lane_chunk(self.lanes, self.per_lane, 0)
     }
 }
 
@@ -296,13 +297,15 @@ pub fn want(m: &TapModel, max_ctx: u64, lanes: u64, cores: Cores, probes_file: O
     let mut wd = None;
     if o.watchdog {
         let flag = crate::circuit_breaker::NIC_FLAG;
-        let fits = m.hidden_bf16 && v::it_wd_fit(m.hidden, m.units, fw::MAX_WD_ELEMS);
+        let fits = v::it_wd_ok(m.hidden_bf16, m.hidden, m.units, m.hidden_stride, fw::MAX_WD_ELEMS);
         let shape = match (cores.watchdog, fits) {
             (false, _) => Err(no_cores(flag)),
             (true, false) => Err(format!(
-                "{flag}: the firmware scans BF16 rows of up to {} elements; this model's hidden state has {}",
+                "{flag}: the firmware scans BF16 rows of up to {} elements, whole words apart; this model's hidden state has {} ({}), rows {} bytes apart",
                 fw::MAX_WD_ELEMS,
-                m.hidden
+                m.hidden,
+                if m.hidden_bf16 { "BF16" } else { "not BF16" },
+                m.hidden_stride
             )),
             (true, true) => Ok(()),
         };
@@ -316,7 +319,7 @@ pub fn want(m: &TapModel, max_ctx: u64, lanes: u64, cores: Cores, probes_file: O
     let mut capture = None;
     if o.capture_dir.is_some() {
         // the capture is a tool for one stream: its file holds one request's steps after another
-        if lanes > 1 {
+        if !v::nc_feature_on(v::nc_feature(true, lanes == 1, true)) {
             return Err(format!("{} follows one request at a time: load with one lane (--parallel 1)", options::CAPTURE_FLAG));
         }
         let mut names = Vec::new();
@@ -340,16 +343,17 @@ pub fn want(m: &TapModel, max_ctx: u64, lanes: u64, cores: Cores, probes_file: O
 
 /// The probes if they are for this model (its hidden size and a unit it has), or why not.
 fn probes_shape(m: &TapModel, set: Arc<ProbeSet>) -> Result<Arc<ProbeSet>, String> {
-    if !m.hidden_bf16 || !v::nc_probes_fit(set.hidden, set.layer, m.hidden, m.units) {
+    if !v::it_probes_ok(m.hidden_bf16, set.hidden, set.layer, m.hidden, m.units, m.hidden_stride, fw::MAX_HIDDEN) {
         return Err(format!(
-            "{}: the probes are for {} {} of a model with hidden states of {} values; this model has {} {}s and {}",
+            "{}: the probes are for {} {} of a model with BF16 hidden states of {} values; this model has {} {}s and {} (rows {} bytes apart)",
             options::PROBES_FLAG,
             m.unit.word(),
             set.layer,
             set.hidden,
             m.units,
             m.unit.word(),
-            m.hidden
+            m.hidden,
+            m.hidden_stride
         ));
     }
     Ok(set)
@@ -367,10 +371,16 @@ fn radar_shape(m: &TapModel, max_ctx: u64, lanes: u64) -> Result<RadarPick, Stri
     if !m.attention_units.contains(&unit) {
         return Err(format!("{} {unit}: not an attention {} of this model", options::RADAR_LAYER_FLAG, m.unit.word()));
     }
-    if m.query_order != QueryOrder::HeadGroupRows {
-        return Err(format!("{flag}: the firmware does not read this engine's query blocks (their rows are in another order)"));
-    }
-    if !v::rd_shape_ok(m.nkv, m.dh, m.gq, fw::MAX_KV_HEADS, fw::MAX_ROW_ELEMS, fw::MAX_GQ) {
+    let in_order = m.query_order == QueryOrder::HeadGroupRows;
+    let kv_known = matches!(m.kv_dtype, KvDtype::KvBf16 | KvDtype::KvFp8);
+    if !v::rd_take(in_order, kv_known, m.nkv, m.dh, m.gq, fw::MAX_KV_HEADS, fw::MAX_ROW_ELEMS, fw::MAX_GQ) {
+        // the decision is rd_take's; the message names what of it the model misses
+        if !in_order {
+            return Err(format!("{flag}: the firmware does not read this engine's query blocks (their rows are in another order)"));
+        }
+        if !kv_known {
+            return Err(format!("{flag}: this K/V cache element type is not supported (BF16 and FP8 E4M3 are)"));
+        }
         return Err(format!(
             "{flag}: the firmware takes at most {} kv heads, {} elements per position (in groups of four) and {} query heads per kv head; the model has {} x {} and {}",
             fw::MAX_KV_HEADS,
@@ -380,9 +390,6 @@ fn radar_shape(m: &TapModel, max_ctx: u64, lanes: u64) -> Result<RadarPick, Stri
             m.dh,
             m.gq
         ));
-    }
-    if !matches!(m.kv_dtype, KvDtype::KvBf16 | KvDtype::KvFp8) {
-        return Err(format!("{flag}: this K/V cache element type is not supported (BF16 and FP8 E4M3 are)"));
     }
     // every lane keeps its own range of the core's one table
     let per_cap = v::rd_lane_cap(fw::MAX_CHUNKS, lanes);
@@ -868,13 +875,13 @@ impl Taps {
             let Some(st) = self.lanes.get_mut(p.lane) else { continue };
             let shown = st.step;
             st.step += 1;
-            if p.rows.is_empty() || p.trows == 0 {
+            if p.rows.is_empty() {
                 continue;
             }
             st.valid = p.valid;
             let gen_from = |tap: &InsightTap| tap.base() + p.cursor.saturating_sub(st.prompt_len);
             let n_acc = p.rows.len();
-            let fits = v::it_step_fits(p.trows, fw::MAX_STEP_ROWS);
+            let fits = v::it_step_ok(p.trows, fw::MAX_STEP_ROWS);
             if let (Some(r), Some(tap)) = (&self.radar, &st.tap) {
                 let name = format!("{}{}", p.prefix, (self.model.query_name)(r.geo.layer));
                 let qb = self.addrs.get(&(path, name)).and_then(|a| a.get(tl.slot as usize).copied());

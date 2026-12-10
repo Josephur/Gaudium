@@ -102,9 +102,13 @@ family: whether a feature runs for a model (`it_use`: exactly when its core answ
 never silently off for a process that serves one model), which rows of a step a core reads (`it_lane_row_ok`,
 `it_row`, `it_rows_taken`: only inside the reporting lane's own rows, never past the core's limit), which
 buffer of a tapped tensor a launch writes (`it_turn_slot`: never the one a launch still in flight was given),
-the rows of a verify step whose values stay in place (`it_final_rows`), the radar's head shape and the share
-of its summary table each lane owns (`rd_shape_ok`, `rd_lane_cap`, `rd_lane_chunk`: one lane's chunks never
-overlap another's), and whether the watchdog can read a model's hidden rows (`it_wd_fit`).
+a bound on the rows of a verify step counted final (`it_final_rows`: the count of a tree step's rows that lie in
+place is a scan in the shell, and the chain verify passes its accepted count), whether the firmware takes the
+radar's shape and the model's query blocks and key elements (`rd_take`, `rd_shape_ok`: whole groups of four key
+channels), the share of the radar's summary table each lane owns (`rd_lane_cap`, `rd_lane_chunk`: one lane's
+chunks never overlap another's), whether the watchdog and the mind reader can read a model's hidden rows
+(`it_wd_ok`, `it_probes_ok`: BF16 rows, and a row stride the firmware takes) and whether a step fits a core
+(`it_step_ok`). A configuration the firmware still refuses fails the load with its answer.
 
 Not verified, tested instead: the firmware itself (C, checked by the scenario files under two emulators and by
 `--nic-selftest` on the card), the runtime settings and the JSON patch, the mapping of device blocks, threads.

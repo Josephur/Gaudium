@@ -18,11 +18,16 @@ import nic_core.bend as N
 #     flight never share one, and every slot is one the plan holds;
 #   - where a lane's radar summaries lie in the core's one summary table (`rd_lane_cap`,
 #     `rd_lane_chunk`): every lane has its own range, inside the table;
-#   - which key rows of a step are final for the radar (`it_final_rows`): a tree step's accepted
-#     rows off the spine are still moved by the next step;
-#   - whether a model's shape fits the firmware (`rd_shape_ok`, `it_wd_fit`, `it_step_fits`).
+#   - which key rows of a step are final for the radar (`it_final_rows`): never more than the step
+#     accepted, nor than lie in place;
+#   - whether a model and a step fit the firmware (`rd_take` and `rd_shape_ok`, `it_wd_ok` and
+#     `it_wd_fit`, `it_probes_ok`, `it_step_ok` and `it_step_fits`): every configuration and request
+#     the shell sends is one the firmware takes.
 # Which request a readout is pushed to is the shell's: every report carries the tap of the
-# request whose lane's rows and caches it names, built from one slot index.
+# request whose lane's rows and caches it names, built from one slot index. So is the scan that
+# counts a tree step's accepted rows lying in place (`in_place` of `it_final_rows`): its count
+# only sets how far the radar's shown context reaches (a display), and the chain verify, whose
+# rows always lie in place, passes its accepted count without it.
 
 # ============================================================================
 # 1. Helper lemmas (erased before Rust codegen)
@@ -43,6 +48,38 @@ def it_shift_excl_le(+r: Nat, +w: Nat, +i: Nat) -> {Bool.and(Nat.is_le(i, w), Na
       N.nc_le_lt_excl(i, w)
     case 1n+rp:
       it_shift_excl_le(rp, w, i)
+
+# A conjunct and its negation never hold together: `(a && f) && !f`.
+def it_and_not_excl(+a: Bool, +f: Bool) -> {Bool.and(Bool.and(a, f), Bool.not(f)) == False{} : Bool}:
+  match f:
+    case True{}:
+      G.g_bool_and_false_r(Bool.and(a, True{}))
+    case False{}:
+      N.nc_and_l(a, False{}, True{}, {==})
+
+# The same, for the middle conjunct: `((b && f) && s) && !f`.
+def it_mid_excl(+b: Bool, +f: Bool, +s: Bool) -> {Bool.and(Bool.and(Bool.and(b, f), s), Bool.not(f)) == False{} : Bool}:
+  match f:
+    case True{}:
+      G.g_bool_and_false_r(Bool.and(Bool.and(b, True{}), s))
+    case False{}:
+      N.nc_and_r(Bool.and(b, False{}), s, True{}, N.nc_and_l(b, False{}, True{}, {==}))
+
+# The same, for the first conjunct: `(x && r) && !x`.
+def it_first_excl(+x: Bool, +r: Bool) -> {Bool.and(Bool.and(x, r), Bool.not(x)) == False{} : Bool}:
+  match x:
+    case True{}:
+      G.g_bool_and_false_r(Bool.and(True{}, r))
+    case False{}:
+      {==}
+
+# A conjunct inside the right half and its negation never hold together: `(a && (e && r)) && !e`.
+def rd_groups_excl(+a: Bool, +e: Bool, +r: Bool) -> {Bool.and(Bool.and(a, Bool.and(e, r)), Bool.not(e)) == False{} : Bool}:
+  match e:
+    case True{}:
+      G.g_bool_and_false_r(Bool.and(a, Bool.and(True{}, r)))
+    case False{}:
+      N.nc_and_l(a, Bool.and(False{}, r), True{}, {==})
 
 # `(1 + a) * q <= (1 + l) * q` when `a < 1 + l`.
 def it_mul_succ_le(+a: Nat, +lp: Nat, +q: Nat, h: {Nat.is_lt(a, 1n+lp) == True{} : Bool}) -> {Nat.is_le(Nat.mul(1n+a, q), Nat.mul(1n+lp, q)) == True{} : Bool}:
@@ -101,6 +138,11 @@ def it_rows_taken(+n: Nat, +max_rows: Nat) -> Nat:
 def it_step_fits(+trows: Nat, +limit: Nat) -> Bool:
   Nat.is_le(trows, limit)
 
+# Whether a step of `trows` rows per query head can be given to a core that reads at most `limit`:
+# it has rows (the firmware refuses a step of none), and it fits.
+def it_step_ok(+trows: Nat, +limit: Nat) -> Bool:
+  Bool.and(Nat.is_gt(trows, 0n), it_step_fits(trows, limit))
+
 # Key rows of a step's `n` accepted rows that hold final keys once the step is collected:
 # `in_place` = how many of them, from the first, already lie at their own position (a tree
 # step's accepted rows after the first one off the spine lie at tree slots, which the next step
@@ -157,6 +199,25 @@ def rd_shape_ok(+nkv: Nat, +dh: Nat, +gq: Nat, +max_kv: Nat, +max_row: Nat, +max
 def it_wd_fit(+hidden: Nat, +units: Nat, +max: Nat) -> Bool:
   Bool.and(Bool.and(Nat.is_gt(hidden, 0n), Nat.is_le(hidden, max)), Nat.is_gt(units, 0n))
 
+# Whether the watchdog takes a model's hidden rows: BF16 elements (`bf16`), rows it scans
+# (`it_wd_fit`), and rows `stride` bytes apart as its firmware reads them: whole words of four
+# bytes, no row running into the next, and no stride above two bytes per element of its limit.
+def it_wd_ok(+bf16: Bool, +hidden: Nat, +units: Nat, +stride: Nat, +max: Nat) -> Bool:
+  Bool.and(Bool.and(bf16, it_wd_fit(hidden, units, max)), Bool.and(Nat.is_eq(Nat.mod(stride, 4n), 0n), Bool.and(Nat.is_le(hidden, Nat.div(stride, 2n)), Nat.is_le(stride, Nat.mul(2n, max)))))
+
+# Whether the mind reader takes probes for a model: BF16 hidden rows (`bf16`), probes made for
+# the model (`nc_probes_fit`), and rows `stride` bytes apart as its firmware reads them: whole
+# BF16 elements, no row running into the next, and no stride above four bytes per element of its
+# limit `max_hidden`.
+def it_probes_ok(+bf16: Bool, +file_hidden: Nat, +file_layer: Nat, +hidden: Nat, +units: Nat, +stride: Nat, +max_hidden: Nat) -> Bool:
+  Bool.and(Bool.and(bf16, N.nc_probes_fit(file_hidden, file_layer, hidden, units)), Bool.and(Nat.is_eq(Nat.mod(stride, 2n), 0n), Bool.and(Nat.is_le(hidden, Nat.div(stride, 2n)), Nat.is_le(stride, Nat.mul(4n, max_hidden)))))
+
+# Whether the radar takes a model: its query blocks are in the order the firmware reads
+# (`rows_in_order`), the engine gives the firmware the values of its key elements (`kv_known`),
+# and the firmware takes its attention shape (`rd_shape_ok`).
+def rd_take(+rows_in_order: Bool, +kv_known: Bool, +nkv: Nat, +dh: Nat, +gq: Nat, +max_kv: Nat, +max_row: Nat, +max_gq: Nat) -> Bool:
+  Bool.and(Bool.and(rows_in_order, kv_known), rd_shape_ok(nkv, dh, gq, max_kv, max_row, max_gq))
+
 # ============================================================================
 # 7. Laws
 # ============================================================================
@@ -206,7 +267,7 @@ law it_lane_row_inside:
   for +w: Nat
   for +i: Nat
   for +m: Nat
-  {Bool.and(it_lane_row_ok(r0, w, i, m), Nat.is_le(it_next_row0(r0, w), it_row(r0, i))) == False{} : Bool}
+  {Bool.and(it_lane_row_ok(r0, w, i, m), Nat.is_le(Nat.add(r0, w), it_row(r0, i))) == False{} : Bool}
 
 def it_lane_row_inside(r0, w, i, m):
   N.nc_and_r(Nat.is_lt(i, w), Nat.is_lt(Nat.add(r0, i), m), Nat.is_le(Nat.add(r0, w), Nat.add(r0, i)), it_shift_excl(r0, w, i))
@@ -675,3 +736,213 @@ law rd_lane_chunks_apart:
 
 def rd_lane_chunks_apart(a, p, c, e):
   it_shift_excl(Nat.mul(a, p), e, c)
+
+# promise: the radar takes only a key width of whole groups of four channels, as its firmware reads them.
+# harm: the firmware would refuse the configuration and the radar would be on with no scores.
+# catches: the groups-of-four check dropped from rd_shape_ok
+law rd_shape_whole_groups:
+  for +k: Nat
+  for +d: Nat
+  for +g: Nat
+  for +mk: Nat
+  for +mr: Nat
+  for +mg: Nat
+  {Bool.and(rd_shape_ok(k, d, g, mk, mr, mg), Bool.not(Nat.is_eq(Nat.mod(d, 4n), 0n))) == False{} : Bool}
+
+def rd_shape_whole_groups(k, d, g, mk, mr, mg):
+  rd_groups_excl(Bool.and(Bool.and(Nat.is_gt(k, 0n), Nat.is_le(k, mk)), Bool.and(Nat.is_gt(d, 0n), Nat.is_le(d, Nat.div(mr, k)))), Nat.is_eq(Nat.mod(d, 4n), 0n), Bool.and(Nat.is_gt(g, 0n), Nat.is_le(g, mg)))
+
+# promise: an attention shape well inside every firmware limit is taken.
+# catches: the kv-head limit compared with Nat.is_eq (only a model with exactly as many kv heads as the firmware's limit is taken)
+law rd_shape_ok_inside:
+  {rd_shape_ok(2n, 8n, 2n, 4n, 64n, 4n) == True{} : Bool}
+
+def rd_shape_ok_inside():
+  {==}
+
+# promise: a hidden state shorter than the watchdog's row limit is scanned.
+# catches: the row limit compared with Nat.is_eq (Nat.is_eq(hidden, max))
+law it_wd_fit_inside:
+  {it_wd_fit(2n, 1n, 4n) == True{} : Bool}
+
+def it_wd_fit_inside():
+  {==}
+
+# promise: a step of fewer rows per query head than the core reads is given to the core.
+# catches: the limit compared with Nat.is_eq (Nat.is_eq(trows, limit))
+law it_step_fits_below:
+  for +t: Nat
+  for +m: Nat
+  {it_step_fits(t, Nat.add(t, m)) == True{} : Bool}
+
+def it_step_fits_below(t, m):
+  L.nat_add_le_r(t, m)
+
+# promise: a step with no rows is never given to a core.
+# harm: the firmware would refuse the request and the core would be taken out of use.
+# catches: the rows check dropped (it_step_ok gives it_step_fits(trows, limit))
+law it_step_ok_needs_rows:
+  for +m: Nat
+  {it_step_ok(0n, m) == False{} : Bool}
+
+def it_step_ok_needs_rows(m):
+  {==}
+
+# promise: a step given to a core fits what the core reads.
+# harm: the firmware would refuse the request and the core would be taken out of use.
+# catches: the firmware's limit dropped (it_step_ok gives Nat.is_gt(trows, 0n))
+law it_step_ok_fits:
+  for +t: Nat
+  for +m: Nat
+  {Bool.and(it_step_ok(t, m), Bool.not(it_step_fits(t, m))) == False{} : Bool}
+
+def it_step_ok_fits(t, m):
+  it_and_not_excl(Nat.is_gt(t, 0n), it_step_fits(t, m))
+
+# promise: a step of one row or more within the core's limit is given to the core.
+# catches: a one-row step refused (it_step_ok checks Nat.is_gt(trows, 1n))
+law it_step_ok_some:
+  for +t: Nat
+  for +m: Nat
+  {it_step_ok(1n+t, Nat.add(1n+t, m)) == True{} : Bool}
+
+def it_step_ok_some(t, m):
+  N.nc_and_true(Nat.is_gt(1n+t, 0n), Nat.is_le(1n+t, Nat.add(1n+t, m)), {==}, L.nat_add_le_r(1n+t, m))
+
+# promise: the watchdog never scans the hidden rows of a model whose rows are not BF16.
+# harm: the firmware would read other elements as BF16 and end requests on values that are not there.
+# catches: the element type dropped (it_wd_ok gives True{} in its place)
+law it_wd_ok_needs_bf16:
+  for +h: Nat
+  for +u: Nat
+  for +s: Nat
+  for +m: Nat
+  {it_wd_ok(False{}, h, u, s, m) == False{} : Bool}
+
+def it_wd_ok_needs_bf16(h, u, s, m):
+  {==}
+
+# promise: the watchdog takes only rows it scans (it_wd_fit).
+# harm: the firmware would refuse the configuration and the watchdog would be on without scanning.
+# catches: it_wd_fit dropped (it_wd_ok checks the element type and the stride alone)
+law it_wd_ok_fits:
+  for +b: Bool
+  for +h: Nat
+  for +u: Nat
+  for +s: Nat
+  for +m: Nat
+  {Bool.and(it_wd_ok(b, h, u, s, m), Bool.not(it_wd_fit(h, u, m))) == False{} : Bool}
+
+def it_wd_ok_fits(b, h, u, s, m):
+  it_mid_excl(b, it_wd_fit(h, u, m), Bool.and(Nat.is_eq(Nat.mod(s, 4n), 0n), Bool.and(Nat.is_le(h, Nat.div(s, 2n)), Nat.is_le(s, Nat.mul(2n, m)))))
+
+# promise: the watchdog takes only rows whose stride its firmware takes: whole words, no row running into the next, within twice its element limit.
+# harm: the firmware would refuse the configuration and the watchdog would be on without scanning.
+# catches: the stride's whole words dropped (it_wd_ok does not check Nat.mod(stride, 4n))
+law it_wd_ok_stride:
+  for +b: Bool
+  for +h: Nat
+  for +u: Nat
+  for +s: Nat
+  for +m: Nat
+  {Bool.and(it_wd_ok(b, h, u, s, m), Bool.not(Bool.and(Nat.is_eq(Nat.mod(s, 4n), 0n), Bool.and(Nat.is_le(h, Nat.div(s, 2n)), Nat.is_le(s, Nat.mul(2n, m)))))) == False{} : Bool}
+
+def it_wd_ok_stride(b, h, u, s, m):
+  it_and_not_excl(Bool.and(b, it_wd_fit(h, u, m)), Bool.and(Nat.is_eq(Nat.mod(s, 4n), 0n), Bool.and(Nat.is_le(h, Nat.div(s, 2n)), Nat.is_le(s, Nat.mul(2n, m)))))
+
+# promise: BF16 rows packed one after the other inside the watchdog's limits are scanned.
+# catches: a stride of exactly two bytes per element refused (Nat.is_lt(hidden, Nat.div(stride, 2n)))
+law it_wd_ok_some:
+  {it_wd_ok(True{}, 2n, 1n, 4n, 4n) == True{} : Bool}
+
+def it_wd_ok_some():
+  {==}
+
+# promise: the mind reader never reads the hidden rows of a model whose rows are not BF16.
+# harm: the probes would be computed from values that are not there and shown as the model's state.
+# catches: the element type dropped (it_probes_ok gives True{} in its place)
+law it_probes_ok_needs_bf16:
+  for +fh: Nat
+  for +fl: Nat
+  for +h: Nat
+  for +u: Nat
+  for +s: Nat
+  for +m: Nat
+  {it_probes_ok(False{}, fh, fl, h, u, s, m) == False{} : Bool}
+
+def it_probes_ok_needs_bf16(fh, fl, h, u, s, m):
+  {==}
+
+# promise: the mind reader takes only probes made for the model (nc_probes_fit).
+# harm: probes of another model would be shown as this model's state.
+# catches: nc_probes_fit dropped (it_probes_ok checks the element type and the stride alone)
+law it_probes_ok_fits:
+  for +b: Bool
+  for +fh: Nat
+  for +fl: Nat
+  for +h: Nat
+  for +u: Nat
+  for +s: Nat
+  for +m: Nat
+  {Bool.and(it_probes_ok(b, fh, fl, h, u, s, m), Bool.not(N.nc_probes_fit(fh, fl, h, u))) == False{} : Bool}
+
+def it_probes_ok_fits(b, fh, fl, h, u, s, m):
+  it_mid_excl(b, N.nc_probes_fit(fh, fl, h, u), Bool.and(Nat.is_eq(Nat.mod(s, 2n), 0n), Bool.and(Nat.is_le(h, Nat.div(s, 2n)), Nat.is_le(s, Nat.mul(4n, m)))))
+
+# promise: the mind reader takes only rows whose stride its firmware takes: whole BF16 elements, no row running into the next, within four bytes per element of its limit.
+# harm: the firmware would refuse every step and the mind reader would be on with no values.
+# catches: the stride limit dropped (it_probes_ok does not check Nat.mul(4n, max_hidden))
+law it_probes_ok_stride:
+  for +b: Bool
+  for +fh: Nat
+  for +fl: Nat
+  for +h: Nat
+  for +u: Nat
+  for +s: Nat
+  for +m: Nat
+  {Bool.and(it_probes_ok(b, fh, fl, h, u, s, m), Bool.not(Bool.and(Nat.is_eq(Nat.mod(s, 2n), 0n), Bool.and(Nat.is_le(h, Nat.div(s, 2n)), Nat.is_le(s, Nat.mul(4n, m)))))) == False{} : Bool}
+
+def it_probes_ok_stride(b, fh, fl, h, u, s, m):
+  it_and_not_excl(Bool.and(b, N.nc_probes_fit(fh, fl, h, u)), Bool.and(Nat.is_eq(Nat.mod(s, 2n), 0n), Bool.and(Nat.is_le(h, Nat.div(s, 2n)), Nat.is_le(s, Nat.mul(4n, m)))))
+
+# promise: probes made for a model with BF16 rows packed one after the other are read.
+# catches: a stride of exactly two bytes per element refused (Nat.is_lt(hidden, Nat.div(stride, 2n)))
+law it_probes_ok_some:
+  {it_probes_ok(True{}, 2n, 0n, 2n, 1n, 4n, 2n) == True{} : Bool}
+
+def it_probes_ok_some():
+  {==}
+
+# promise: the radar takes a model only when the firmware reads its query blocks' order and the engine gives it the values of its key elements.
+# harm: the core would score rows of other heads, or bytes it cannot decode, and the minimap would show noise.
+# catches: the query order dropped (rd_take gives Bool.and(kv_known, rd_shape_ok(...)))
+law rd_take_needs_order_and_kv:
+  for +o: Bool
+  for +kv: Bool
+  for +k: Nat
+  for +d: Nat
+  for +g: Nat
+  for +mk: Nat
+  for +mr: Nat
+  for +mg: Nat
+  {Bool.and(rd_take(o, kv, k, d, g, mk, mr, mg), Bool.not(Bool.and(o, kv))) == False{} : Bool}
+
+def rd_take_needs_order_and_kv(o, kv, k, d, g, mk, mr, mg):
+  it_first_excl(Bool.and(o, kv), rd_shape_ok(k, d, g, mk, mr, mg))
+
+# promise: the radar takes a model only when the firmware takes its attention shape.
+# harm: the firmware would refuse the configuration and the radar would be on with no scores.
+# catches: the firmware's shape dropped (rd_take gives Bool.and(rows_in_order, kv_known))
+law rd_take_shape:
+  for +o: Bool
+  for +kv: Bool
+  for +k: Nat
+  for +d: Nat
+  for +g: Nat
+  for +mk: Nat
+  for +mr: Nat
+  for +mg: Nat
+  {Bool.and(rd_take(o, kv, k, d, g, mk, mr, mg), Bool.not(rd_shape_ok(k, d, g, mk, mr, mg))) == False{} : Bool}
+
+def rd_take_shape(o, kv, k, d, g, mk, mr, mg):
+  it_and_not_excl(Bool.and(o, kv), rd_shape_ok(k, d, g, mk, mr, mg))

@@ -140,6 +140,7 @@ impl Radar {
     /// Starts the radar's thread on `core`. `launched` counts the decode-step launches the
     /// engine has made (the clock of `nc_fresh`).
     pub fn start(geo: RadarGeometry, core: Arc<Mutex<CoreLink>>, launched: Arc<AtomicU64>) -> Result<Self, String> {
+        super::cores::configure_at_start(&core, "the context radar", |c| geo.setup.configure(c))?;
         let (tx, rx) = channel();
         let summarised: Arc<Vec<AtomicU64>> = Arc::new((0..geo.kcaches.len()).map(|_| AtomicU64::new(0)).collect());
         let (g2, s2) = (geo.clone(), Arc::clone(&summarised));
@@ -243,10 +244,8 @@ fn run(geo: RadarGeometry, core: Arc<Mutex<CoreLink>>, rx: Receiver<Job>, launch
             a.store(l.summarised, Ordering::Release);
         }
         let Ok(mut c) = core.lock() else { return };
-        // a verified core that has not accepted this radar's configuration yet is given it once
-        if c.usable() && !c.may_work() {
-            let _ = geo.setup.configure(&mut c);
-        }
+        // a core verified anew since the radar started is given its configuration again
+        super::cores::configure_again(&mut c, "the context radar", |c| geo.setup.configure(c));
         dead = !c.may_work();
         let n = lanes.len().max(1);
         // a step waiting to be scored goes first (the lanes in turn), then a summary of a lane behind

@@ -199,6 +199,7 @@ pub struct MindReader {
 
 impl MindReader {
     pub fn start(set: Arc<ProbeSet>, setup: ProbeSetup, core: Arc<Mutex<CoreLink>>, launched: Arc<AtomicU64>) -> Result<Self, String> {
+        super::cores::configure_at_start(&core, "the mind reader", |c| setup.configure(c))?;
         let (tx, rx) = channel();
         let s2 = Arc::clone(&set);
         let thread = std::thread::Builder::new()
@@ -244,10 +245,8 @@ fn run(set: Arc<ProbeSet>, setup: ProbeSetup, core: Arc<Mutex<CoreLink>>, rx: Re
             continue;
         }
         let Ok(mut c) = core.lock() else { return };
-        // a verified core that has not accepted the probes' configuration yet is given it once
-        if c.usable() && !c.may_work() {
-            let _ = setup.configure(&mut c);
-        }
+        // a core verified anew since the mind reader started is given its configuration again
+        super::cores::configure_again(&mut c, "the mind reader", |c| setup.configure(c));
         dead = !c.may_work();
         if !dead {
             match setup.step(&mut c, s.tap_addr, s.stride, &s.rows) {

@@ -64,6 +64,7 @@ pub struct Watchdog {
 
 impl Watchdog {
     pub fn start(setup: WatchdogSetup, core: Arc<Mutex<CoreLink>>, launched: Arc<AtomicU64>) -> Result<Self, String> {
+        super::cores::configure_at_start(&core, "the circuit breaker's NaN scan", |c| setup.configure(c))?;
         let (tx, rx) = channel();
         let thread = std::thread::Builder::new()
             .name("gdm-watchdog".into())
@@ -132,10 +133,8 @@ fn run(setup: WatchdogSetup, core: Arc<Mutex<CoreLink>>, rx: Receiver<Job>, laun
             continue;
         }
         let Ok(mut c) = core.lock() else { return };
-        // a verified core that has not accepted the configuration yet is given it once
-        if c.usable() && !c.may_work() {
-            let _ = setup.configure(&mut c);
-        }
+        // a core verified anew since the watchdog started is given its configuration again
+        super::cores::configure_again(&mut c, "the circuit breaker's NaN scan", |c| setup.configure(c));
         dead = !c.may_work();
         if dead {
             n.skipped += 1;
