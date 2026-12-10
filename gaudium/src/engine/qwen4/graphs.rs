@@ -148,6 +148,18 @@ pub fn qwen4_required_elfs_for(
     replay: bool,
     batched_lanes: bool,
 ) -> Vec<&'static str> {
+    qwen4_required_elfs_for_mode(spec, dflash2, gdn_fast, replay, batched_lanes, false)
+}
+
+/// [`qwen4_required_elfs_for`] with optional Wave MME routed-MoE kernels (`mme_wave`).
+pub fn qwen4_required_elfs_for_mode(
+    spec: &ModelSpec,
+    dflash2: Option<&DFlash2Cfg>,
+    gdn_fast: bool,
+    replay: bool,
+    batched_lanes: bool,
+    mme_wave: bool,
+) -> Vec<&'static str> {
     let mut elfs = QWEN4_BASE_ELFS.to_vec();
     if spec.qwen4.as_ref().is_some_and(|q| hc_comb_norm_ok(spec.hidden, q.hc_count)) {
         elfs.push("GAUDIUM_HCCOMBNORM_ELF");
@@ -180,6 +192,13 @@ pub fn qwen4_required_elfs_for(
         elfs.extend(dc.extra_elfs());
         if dc.ring > 0 {
             elfs.extend_from_slice(dflash2::DFLASH2_RING_ELFS);
+        }
+    }
+    if mme_wave {
+        for &e in crate::engine::mme_moe::MME_WAVE_BF16_ELFS {
+            if !elfs.contains(&e) {
+                elfs.push(e);
+            }
         }
     }
     elfs
@@ -2047,6 +2066,7 @@ fn append_q4_decoder_slots(
     let rw = hc_width(hc, hid);
     let t: u64 = slots.iter().map(|s| s.t).sum();
     let fuse_hc = hc_comb_norm_ok(hid, hc) && t <= 64;
+    let layer_node_start = gb.node_count();
 
     // 1. Attention / GDN Hyper-Connection read -> token mixer -> HC write (+ fused mhc norm)
     let h_name = format!("{spfx}h");
@@ -2176,6 +2196,7 @@ fn append_q4_decoder_slots(
         true,
         moe_mode,
         keep_cal,
+        Some(layer_node_start),
     );
     match (fuse_hc, next_norm) {
         (true, Some((nw, nxn))) => {
@@ -2305,6 +2326,17 @@ pub fn build_q4_prefill_gdn_layer_graph_with(
     keep_cal: bool,
     elf_hashes: &[(String, String)],
 ) -> GraphBuilder {
+    build_q4_prefill_gdn_layer_graph_mode(spec, t, keep_cal, false, elf_hashes)
+}
+
+/// [`build_q4_prefill_gdn_layer_graph_with`] with optional Wave MME routed-MoE lowering (`mme_wave`).
+pub fn build_q4_prefill_gdn_layer_graph_mode(
+    spec: &ModelSpec,
+    t: u64,
+    keep_cal: bool,
+    mme_wave: bool,
+    elf_hashes: &[(String, String)],
+) -> GraphBuilder {
     let rw = hc_stream_width(spec);
     let tag = if spec.fp8_weights {
         "_fp8"
@@ -2318,8 +2350,12 @@ pub fn build_q4_prefill_gdn_layer_graph_with(
     } else {
         ""
     };
-    let mut gb = GraphBuilder::new(format!("g_q4_pf_gdn{mme_tag}_T{t}{tag}"));
+    let mme_wave =
+        mme_wave && crate::engine::mme_moe::mme_wave_bf16_eligible(spec, true, keep_cal, t);
+    let wave_tag = if mme_wave { "_mmew" } else { "" };
+    let mut gb = GraphBuilder::new(format!("g_q4_pf_gdn{mme_tag}_T{t}{tag}{wave_tag}"));
     gb.set_fp8_weights(spec.fp8_weights);
+    gb.set_mme_wave(mme_wave);
     for (k, h) in elf_hashes {
         gb.record_kernel_elf_hash(k, h);
     }
@@ -2395,6 +2431,21 @@ pub fn build_q4_prefill_qsa_layer_graph_planned(
     keep_cal: bool,
     elf_hashes: &[(String, String)],
 ) -> GraphBuilder {
+    build_q4_prefill_qsa_layer_graph_mode(spec, t, lmax, nch, plan_ctx, keep_cal, false, elf_hashes)
+}
+
+/// [`build_q4_prefill_qsa_layer_graph_planned`] with optional Wave MME routed-MoE lowering (`mme_wave`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_q4_prefill_qsa_layer_graph_mode(
+    spec: &ModelSpec,
+    t: u64,
+    lmax: u64,
+    nch: u64,
+    plan_ctx: u64,
+    keep_cal: bool,
+    mme_wave: bool,
+    elf_hashes: &[(String, String)],
+) -> GraphBuilder {
     let rw = hc_stream_width(spec);
     let chunked_qsa = crate::verified::q4_qsa_use_chunked(nch, Q4_QSA_CHUNKED_MAX_CHUNKS);
     let qsa_tag = if chunked_qsa { "_qchk" } else { "" };
@@ -2405,8 +2456,12 @@ pub fn build_q4_prefill_qsa_layer_graph_planned(
     } else {
         ""
     };
-    let mut gb = GraphBuilder::new(format!("g_q4_pf_qsa{qsa_tag}_T{t}_C{nch}{tag}"));
+    let mme_wave =
+        mme_wave && crate::engine::mme_moe::mme_wave_bf16_eligible(spec, true, keep_cal, t);
+    let wave_tag = if mme_wave { "_mmew" } else { "" };
+    let mut gb = GraphBuilder::new(format!("g_q4_pf_qsa{qsa_tag}_T{t}_C{nch}{tag}{wave_tag}"));
     gb.set_fp8_weights(spec.fp8_weights);
+    gb.set_mme_wave(mme_wave);
     for (k, h) in elf_hashes {
         gb.record_kernel_elf_hash(k, h);
     }
@@ -2484,8 +2539,23 @@ pub fn build_q4_decode_step_graph(
 
 /// Returns the canonical graph name for a batched K=0 Qwen4 decode step.
 pub fn q4_batched_step_name(b: u64, nch: u64, sampled: bool, fp8: bool) -> String {
+    q4_batched_step_name_mode(b, nch, sampled, fp8, false)
+}
+
+/// [`q4_batched_step_name`] with optional Wave MME suffix (`_mmew`).
+pub fn q4_batched_step_name_mode(
+    b: u64,
+    nch: u64,
+    sampled: bool,
+    fp8: bool,
+    mme_wave: bool,
+) -> String {
     let fp8_tag = if fp8 { "_fp8" } else { "" };
-    format!("g_q4_{}bstep_B{b}_C{nch}{fp8_tag}", if sampled { "s" } else { "" })
+    let wave_tag = if mme_wave { "_mmew" } else { "" };
+    format!(
+        "g_q4_{}bstep_B{b}_C{nch}{fp8_tag}{wave_tag}",
+        if sampled { "s" } else { "" }
+    )
 }
 
 /// Shared trunk loop across `slots` (`total_rows = sum(s.t)`), returning `(layer_out, pending_xn)`.
@@ -2591,14 +2661,28 @@ pub fn build_q4_decode_step_graph_with(
     gdn_fast: bool,
     elf_hashes: &[(String, String)],
 ) -> GraphBuilder {
+    build_q4_decode_step_graph_mode(spec, lmax, nch, gdn_fast, false, elf_hashes)
+}
+
+/// [`build_q4_decode_step_graph_with`] with optional Wave MME routed-MoE lowering (`mme_wave`).
+pub fn build_q4_decode_step_graph_mode(
+    spec: &ModelSpec,
+    lmax: u64,
+    nch: u64,
+    gdn_fast: bool,
+    mme_wave: bool,
+    elf_hashes: &[(String, String)],
+) -> GraphBuilder {
     let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
     let hid = spec.hidden;
     let hc = q4.hc_count;
     let lr = q4.hc_lowrank;
 
     let fp8_tag = if spec.fp8_weights { "_fp8" } else { "" };
-    let mut gb = GraphBuilder::new(format!("g_q4_step_T1_C{nch}{fp8_tag}"));
+    let wave_tag = if mme_wave { "_mmew" } else { "" };
+    let mut gb = GraphBuilder::new(format!("g_q4_step_T1_C{nch}{fp8_tag}{wave_tag}"));
     gb.set_fp8_weights(spec.fp8_weights);
+    gb.set_mme_wave(mme_wave);
     for (k, h) in elf_hashes {
         gb.record_kernel_elf_hash(k, h);
     }
@@ -2626,6 +2710,7 @@ pub fn build_q4_decode_step_graph_with(
     let r = *layer_out.last().expect("at least one trunk layer");
 
     gb.set_fp8_weights(false);
+    gb.set_mme_wave(false);
     let (h_final, _) = match pending_xn {
         Some(xn) => append_hc_read_from_xn(&mut gb, xn, "F_hc_", "F_", hid, hc, lr, false, 1),
         None => append_hc_read(&mut gb, r, "F_hc_", "F_", hid, hc, lr, false, 1),
@@ -2653,14 +2738,36 @@ pub fn build_q4_batched_decode_step_graph_with(
     sampled: bool,
     elf_hashes: &[(String, String)],
 ) -> GraphBuilder {
+    build_q4_batched_decode_step_graph_mode(spec, lmax, nch, b, gdn_fast, sampled, false, elf_hashes)
+}
+
+/// [`build_q4_batched_decode_step_graph_with`] with optional Wave MME routed-MoE lowering (`mme_wave`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_q4_batched_decode_step_graph_mode(
+    spec: &ModelSpec,
+    lmax: u64,
+    nch: u64,
+    b: u64,
+    gdn_fast: bool,
+    sampled: bool,
+    mme_wave: bool,
+    elf_hashes: &[(String, String)],
+) -> GraphBuilder {
     assert!(b >= 1, "batched decode step requires b >= 1");
     let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
     let hid = spec.hidden;
     let hc = q4.hc_count;
     let lr = q4.hc_lowrank;
 
-    let mut gb = GraphBuilder::new(q4_batched_step_name(b, nch, sampled, spec.fp8_weights));
+    let mut gb = GraphBuilder::new(q4_batched_step_name_mode(
+        b,
+        nch,
+        sampled,
+        spec.fp8_weights,
+        mme_wave,
+    ));
     gb.set_fp8_weights(spec.fp8_weights);
+    gb.set_mme_wave(mme_wave);
     for (k, h) in elf_hashes {
         gb.record_kernel_elf_hash(k, h);
     }
@@ -2694,6 +2801,7 @@ pub fn build_q4_batched_decode_step_graph_with(
     );
     let r = *layer_out.last().expect("at least one trunk layer");
     gb.set_fp8_weights(false);
+    gb.set_mme_wave(false);
 
     let (h_final, _) = match pending_xn {
         Some(xn) => append_hc_read_from_xn(&mut gb, xn, "F_hc_", "F_", hid, hc, lr, false, b),
@@ -2797,6 +2905,7 @@ pub(super) fn append_q4_spec_trunk_verify_slots(
     ns: u64,
     gdn_fast: bool,
     replay: bool,
+    mme_wave: bool,
 ) -> Q4SpecTrunkVerifySlots {
     assert!(!widths.is_empty(), "spec trunk verify requires >= 1 slot");
     let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
@@ -2808,6 +2917,7 @@ pub(super) fn append_q4_spec_trunk_verify_slots(
     let multi = widths.len() > 1;
 
     gb.set_fp8_weights(spec.fp8_weights);
+    gb.set_mme_wave(mme_wave);
     let i32s = SynDataType::Int32;
     let table =
         gb.get_or_add_persistent_tensor("embed_table", SynDataType::Bf16, &[hid, spec.vocab]);
@@ -2865,6 +2975,7 @@ pub(super) fn append_q4_spec_trunk_verify_slots(
     let r = *layer_out.last().expect("at least one trunk layer");
     // Final HC/LM readout and appended drafter / MTP sections stay BF16.
     gb.set_fp8_weights(false);
+    gb.set_mme_wave(false);
     let (h_final, _) = match pending_xn {
         Some(xn) => append_hc_read_from_xn(gb, xn, "F_hc_", "F_", hid, hc, lr, false, total_rows),
         None => append_hc_read(gb, r, "F_hc_", "F_", hid, hc, lr, false, total_rows),
@@ -2942,13 +3053,27 @@ pub fn q4_spec_df2_step_name(
     replay: bool,
     fp8: bool,
 ) -> String {
+    q4_spec_df2_step_name_mode(widths, nch, mtp_gate, nvd, replay, fp8, false)
+}
+
+/// [`q4_spec_df2_step_name`] with optional Wave MME suffix (`_mmew`).
+pub fn q4_spec_df2_step_name_mode(
+    widths: &[u64],
+    nch: u64,
+    mtp_gate: bool,
+    nvd: u64,
+    replay: bool,
+    fp8: bool,
+    mme_wave: bool,
+) -> String {
     let rp = if replay { "r" } else { "" };
     let wtag = q4_widths_tag(widths);
     let fp8_tag = if fp8 { "_fp8" } else { "" };
+    let wave_tag = if mme_wave { "_mmew" } else { "" };
     if mtp_gate {
-        format!("g_q4_spec_df2_mtpg{rp}_{wtag}_V{nvd}_C{nch}{fp8_tag}")
+        format!("g_q4_spec_df2_mtpg{rp}_{wtag}_V{nvd}_C{nch}{fp8_tag}{wave_tag}")
     } else {
-        format!("g_q4_spec_df2{rp}_{wtag}_C{nch}{fp8_tag}")
+        format!("g_q4_spec_df2{rp}_{wtag}_C{nch}{fp8_tag}{wave_tag}")
     }
 }
 
@@ -3035,18 +3160,40 @@ pub fn build_q4_spec_dflash2_step_graph_slots(
     replay: bool,
     elf_hashes: &[(String, String)],
 ) -> GraphBuilder {
-    let mut gb = GraphBuilder::new(q4_spec_df2_step_name(
+    build_q4_spec_dflash2_step_graph_slots_mode(
+        spec, dc, lmax, nch, widths, ns, gdn_fast, replay, false, elf_hashes,
+    )
+}
+
+/// [`build_q4_spec_dflash2_step_graph_slots`] with optional Wave MME routed-MoE lowering (`mme_wave`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_q4_spec_dflash2_step_graph_slots_mode(
+    spec: &ModelSpec,
+    dc: &DFlash2Cfg,
+    lmax: u64,
+    nch: u64,
+    widths: &[u64],
+    ns: u64,
+    gdn_fast: bool,
+    replay: bool,
+    mme_wave: bool,
+    elf_hashes: &[(String, String)],
+) -> GraphBuilder {
+    let mut gb = GraphBuilder::new(q4_spec_df2_step_name_mode(
         widths,
         nch,
         false,
         dc.nvd,
         replay,
         spec.fp8_weights,
+        mme_wave,
     ));
     for (k, h) in elf_hashes {
         gb.record_kernel_elf_hash(k, h);
     }
-    let tr = append_q4_spec_trunk_verify_slots(&mut gb, spec, lmax, nch, widths, ns, gdn_fast, replay);
+    let tr = append_q4_spec_trunk_verify_slots(
+        &mut gb, spec, lmax, nch, widths, ns, gdn_fast, replay, mme_wave,
+    );
     append_q4_df2_drafter_slots(&mut gb, spec, dc, &tr, lmax);
     gb
 }
@@ -3090,13 +3237,42 @@ pub fn build_q4_spec_dflash2_mtp_gate_step_graph_slots(
     replay: bool,
     elf_hashes: &[(String, String)],
 ) -> GraphBuilder {
-    let name = q4_spec_df2_step_name(widths, nch, true, dc.nvd, replay, spec.fp8_weights);
+    build_q4_spec_dflash2_mtp_gate_step_graph_slots_mode(
+        spec, dc, lmax, nch, widths, ns, gdn_fast, replay, false, elf_hashes,
+    )
+}
+
+/// [`build_q4_spec_dflash2_mtp_gate_step_graph_slots`] with optional Wave MME routed-MoE lowering.
+#[allow(clippy::too_many_arguments)]
+pub fn build_q4_spec_dflash2_mtp_gate_step_graph_slots_mode(
+    spec: &ModelSpec,
+    dc: &DFlash2Cfg,
+    lmax: u64,
+    nch: u64,
+    widths: &[u64],
+    ns: u64,
+    gdn_fast: bool,
+    replay: bool,
+    mme_wave: bool,
+    elf_hashes: &[(String, String)],
+) -> GraphBuilder {
+    let name = q4_spec_df2_step_name_mode(
+        widths,
+        nch,
+        true,
+        dc.nvd,
+        replay,
+        spec.fp8_weights,
+        mme_wave,
+    );
     let mut gb = GraphBuilder::new(name);
     for (k, h) in elf_hashes {
         gb.record_kernel_elf_hash(k, h);
     }
 
-    let tr = append_q4_spec_trunk_verify_slots(&mut gb, spec, lmax, nch, widths, ns, gdn_fast, replay);
+    let tr = append_q4_spec_trunk_verify_slots(
+        &mut gb, spec, lmax, nch, widths, ns, gdn_fast, replay, mme_wave,
+    );
     let r_last = *tr.layer_out.last().expect("at least one trunk layer");
     append_q4_df2_drafter_slots(&mut gb, spec, dc, &tr, lmax);
 

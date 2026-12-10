@@ -1511,10 +1511,24 @@ pub fn q4_spec_mtp_step_name(
     replay: bool,
     fp8: bool,
 ) -> String {
+    q4_spec_mtp_step_name_mode(widths, nch, kd, nvd, replay, fp8, false)
+}
+
+/// [`q4_spec_mtp_step_name`] with optional Wave MME suffix (`_mmew`).
+pub fn q4_spec_mtp_step_name_mode(
+    widths: &[u64],
+    nch: u64,
+    kd: u64,
+    nvd: u64,
+    replay: bool,
+    fp8: bool,
+    mme_wave: bool,
+) -> String {
     let rp = if replay { "r" } else { "" };
     let wtag = q4_widths_tag(widths);
     let fp8_tag = if fp8 { "_fp8" } else { "" };
-    format!("g_q4_spec_mtp{rp}_{wtag}_D{kd}_V{nvd}_C{nch}{fp8_tag}")
+    let wave_tag = if mme_wave { "_mmew" } else { "" };
+    format!("g_q4_spec_mtp{rp}_{wtag}_D{kd}_V{nvd}_C{nch}{fp8_tag}{wave_tag}")
 }
 
 /// Monolithic speculative verify + native MTP catch-up + recursive draft step (`T = k + 1`
@@ -1560,20 +1574,41 @@ pub fn build_q4_spec_mtp_step_graph_slots(
     replay: bool,
     elf_hashes: &[(String, String)],
 ) -> GraphBuilder {
-    let mut gb = GraphBuilder::new(q4_spec_mtp_step_name(
+    build_q4_spec_mtp_step_graph_slots_mode(
+        spec, lmax, nch, widths, kd, ns, nvd, gdn_fast, replay, false, elf_hashes,
+    )
+}
+
+/// [`build_q4_spec_mtp_step_graph_slots`] with optional Wave MME routed-MoE lowering (`mme_wave`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_q4_spec_mtp_step_graph_slots_mode(
+    spec: &ModelSpec,
+    lmax: u64,
+    nch: u64,
+    widths: &[u64],
+    kd: u64,
+    ns: u64,
+    nvd: u64,
+    gdn_fast: bool,
+    replay: bool,
+    mme_wave: bool,
+    elf_hashes: &[(String, String)],
+) -> GraphBuilder {
+    let mut gb = GraphBuilder::new(q4_spec_mtp_step_name_mode(
         widths,
         nch,
         kd,
         nvd,
         replay,
         spec.fp8_weights,
+        mme_wave,
     ));
     for (k, h) in elf_hashes {
         gb.record_kernel_elf_hash(k, h);
     }
 
     let tr = append_q4_spec_trunk_verify_slots(
-        &mut gb, spec, lmax, nch, widths, ns, gdn_fast, replay,
+        &mut gb, spec, lmax, nch, widths, ns, gdn_fast, replay, mme_wave,
     );
     let r_last = *tr.layer_out.last().expect("at least one trunk layer");
     let rope_c = gb.get_or_add_persistent_tensor("rope_c", SynDataType::Float, &[128, lmax]);

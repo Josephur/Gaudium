@@ -1,0 +1,1211 @@
+//! Shared Wave MME routed-MoE graph builder and runtime (`G2CF_MME_INDIRECT_V1`, BF16).
+//!
+//! Replaces both TPC indexed MoE (`gaudium_moe_idx_*`) and vendor `moe_bf16` when `--mme-firmware`
+//! is active with `CAP_WAIT_VIRT_TPC_SOB`:
+//! - On-card `gaudium_moe_wave_plan` packs the layer's `K * T` assignments into `<= S` slots of
+//!   capacity `C` and writes the layer's dynamic `u16` router entries directly into HBM.
+//! - Each wave runs `B <= 64` independent `gemm` W12 ops back-to-back -> fused
+//!   `gaudium_moe_wave_swiglu` -> `B` independent `gemm` W3 ops back-to-back, eliminating
+//!   MME<->TPC ping-pong bubbles while letting the MME Engine ARC firmware patch each slot's
+//!   `ARCH_BASE_ADDR_B` (or skip unused slots with `NULL_DESC`) after waiting on the activation's
+//!   own virtual TPC SOB (`FLAG_WAIT_VIRT_TPC_SOB`).
+//! - Exact activation positions are extracted off-card from each compiled `.recipe` via
+//!   [`crate::mme::recipe_map`] so dense GEMMs, QSA chunk buckets, and multi-wave layers never
+//!   rely on heuristic activation counts.
+
+use std::collections::HashMap;
+
+use crate::mme::cores::IndirectConfig;
+use crate::mme::layout::{self as fw, MmeEntryV1};
+use crate::mme::recipe_map::{
+    parse_and_extract_wave_map, parse_recipe_mme_activations, RecipeWaveMap, WaveKernelDigests,
+    WaveLayerExpectation,
+};
+use crate::model_spec::{ModelFamily, ModelSpec};
+use crate::synapse::device::HpuDevice;
+use crate::synapse::ffi::SynDataType;
+use crate::synapse::graph::{CompiledRecipe, GraphBuilder, NodeId, TensorId};
+use crate::synapse::ops::u32_params;
+use crate::verified as v;
+
+/// Maximum batch width `T` lowered through BF16 Wave MME (`T <= 64`).
+///
+/// Covers all single-token, batched, and speculative decode steps plus small/medium prefill tiles
+/// (keeping `K=0`, batched, and speculative decode bit-identical on the same MME arithmetic),
+/// while wide BF16 prefill tiles (`T >= 128`, e.g. `T = 2048`) keep Habana's native `moe_bf16`.
+pub const WAVE_BF16_MAX_T: u64 = 64;
+/// Maximum slots per wave (Synapse `split(axis=2)` output limit = 64).
+pub const WAVE_MAX_SLOTS_PER_WAVE: u64 = 64;
+/// Maximum total slots supported by `moe_wave_gaudi2.c` (`__local__ int SLOT_EXP[512]`).
+pub const WAVE_MAX_TOTAL_SLOTS: u64 = 512;
+/// Fixed HBM router capacity in `u16` entries (`G2CF_MME_MAX_ROUTER_ENTRIES`).
+pub const WAVE_RTR_CAP_U16: u64 = fw::MAX_ROUTER_ENTRIES;
+/// Fixed HBM router tensor length in `i32` elements (`ceil(WAVE_RTR_CAP_U16 / 2) = 32768`).
+pub const WAVE_RTR_CAP_I32: u64 = 32768;
+/// Byte stride between consecutive layers' 8-word (`32 B`) `meta` descriptors (128-byte aligned).
+pub const WAVE_META_STRIDE_BYTES: u64 = 128;
+/// Planned scratch buffer name for the single 256 MiB-window-aligned Wave MME control block
+/// (`table + rtr + meta`).
+pub const MME_WAVE_CTRL_BUF: &str = "mme_wave_ctrl";
+
+/// Returns `true` when `name` is a Wave MME dynamic router tensor (`mme_rtr_in`, `L_mme_rtr`,
+/// or `L<l>_mme_rtr`).
+pub fn is_mme_wave_rtr_tensor(name: &str) -> bool {
+    if name == "mme_rtr_in" || name == "L_mme_rtr" {
+        return true;
+    }
+    let Some(rest) = name.strip_prefix('L').and_then(|s| s.strip_suffix("_mme_rtr")) else {
+        return false;
+    };
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Parses layer index `l` from a Wave MME per-layer metadata tensor (`L<l>_mme_meta`).
+pub fn parse_mme_wave_meta_layer(name: &str) -> Option<usize> {
+    let digits = name.strip_prefix('L')?.strip_suffix("_mme_meta")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// Returns `true` when `name` is a Wave MME control tensor (`*_mme_rtr` or `*_mme_meta`) backed
+/// by [`MME_WAVE_CTRL_BUF`] rather than an individual scratch allocation.
+pub fn is_mme_wave_ctrl_tensor(name: &str) -> bool {
+    name == "L_mme_meta" || is_mme_wave_rtr_tensor(name) || parse_mme_wave_meta_layer(name).is_some()
+}
+
+/// If `name` is a 2-D Wave MME weight sentinel (`L_EW12_s0`, `L_EW3_s0`, `L<l>_EW12_s0`,
+/// `L<l>_EW3_s0`), returns the underlying full 3-D stacked weight name (`L_EW12`, `L_EW3`,
+/// `L<l>_EW12`, `L<l>_EW3`).
+pub fn mme_wave_sentinel_base(name: &str) -> Option<&str> {
+    let base = name.strip_suffix("_s0")?;
+    let suffix = base.strip_prefix("L_").or_else(|| {
+        let rest = base.strip_prefix('L')?;
+        let sep = rest.find('_')?;
+        let digits = &rest[..sep];
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        Some(&rest[sep + 1..])
+    })?;
+    if matches!(suffix, "EW12" | "EW3") {
+        Some(base)
+    } else {
+        None
+    }
+}
+
+/// TPC kernel ELFs required whenever a graph lowers routed MoE through Wave MME BF16.
+pub const MME_WAVE_BF16_ELFS: &[&str] = &[
+    "GAUDIUM_MGATHER_ELF",
+    "GAUDIUM_MCOMB_ELF",
+    "GAUDIUM_MWPLAN_ELF",
+    "GAUDIUM_MWSWIGLU_ELF",
+];
+
+/// Synapse graph-compiler toggles required on Wave MME graphs so Synapse keeps each `W12`/`W3`
+/// slot reading its persistent HBM weight pointer directly (preventing shared-weight SRAM reuse
+/// slicing across slots that firmware redirects to distinct experts), while preserving on-chip
+/// SRAM and MME CD-concurrency for every GEMM in the graph.
+pub const MME_WAVE_GC_SETTINGS: &[(&str, &str)] = &[
+    ("SRAM_SLICER_SHARED_MME_INPUT_EXPANSION_ENABLED", "false"),
+    ("ENABLE_LB_CACHE_REUSED_SLICES", "false"),
+];
+
+/// Verified Wave MME geometry `(c, req_slots, wave_slots, n_waves, total_slots)` for one batch width `t`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaveGeometry {
+    pub c: u64,
+    pub req_slots: u64,
+    pub wave_slots: u64,
+    pub n_waves: u64,
+    pub total_slots: u64,
+}
+
+/// Selects the per-slot row capacity ceiling for batch width `t`: `64` for `t < 2048` and `128`
+/// for `t >= 2048` (keeping `total_slots <= 384 <= 512` up to `T = 2048, K = 8, NE = 256` while
+/// filling Gaudi 2's `128x128` MME systolic tiles cleanly on wide prefill tiles).
+pub fn wave_max_slot_cap(t: u64) -> u64 {
+    if t >= 2048 {
+        128
+    } else {
+        64
+    }
+}
+
+/// Computes the verified Wave MME slot geometry for `(k, t, ne)`, returning `None` if the
+/// requested batch exceeds the planner's verified slot cap (`WAVE_MAX_TOTAL_SLOTS = 512`).
+pub fn wave_geometry(k: u64, t: u64, ne: u64) -> Option<WaveGeometry> {
+    if k == 0 || t == 0 || ne == 0 || ne > 512 {
+        return None;
+    }
+    let c = v::mw_slot_cap(t, wave_max_slot_cap(t));
+    let req_slots = v::mw_min_slots(k, t, ne, c);
+    if !v::mw_slots_fit(req_slots, WAVE_MAX_SLOTS_PER_WAVE, WAVE_MAX_TOTAL_SLOTS) {
+        return None;
+    }
+    let wave_slots = v::mw_wave_width(req_slots, WAVE_MAX_SLOTS_PER_WAVE);
+    let n_waves = v::mw_waves(req_slots, WAVE_MAX_SLOTS_PER_WAVE);
+    let total_slots = v::mw_total_slots(req_slots, WAVE_MAX_SLOTS_PER_WAVE);
+    debug_assert_eq!(total_slots, n_waves * wave_slots);
+    debug_assert!(total_slots >= req_slots && total_slots <= WAVE_MAX_TOTAL_SLOTS);
+    Some(WaveGeometry {
+        c,
+        req_slots,
+        wave_slots,
+        n_waves,
+        total_slots,
+    })
+}
+
+/// Exhaustive model-family support table for BF16 Wave MME (`AGENTS.md` §3b).
+///
+/// Only `Qwen4Moe` is wired in this PR; `Qwen3Moe`, `Qwen35Moe`, and `Inkling2` are tracked in a
+/// follow-up issue so each family's runtime and exactness verification lands cleanly.
+pub fn mme_wave_bf16_supported_family(family: ModelFamily) -> bool {
+    match family {
+        ModelFamily::Qwen4Moe => true,
+        ModelFamily::Qwen3
+        | ModelFamily::Qwen35Dense
+        | ModelFamily::Qwen3Moe
+        | ModelFamily::Qwen35Moe
+        | ModelFamily::Gemma4
+        | ModelFamily::Gemma4Assistant
+        | ModelFamily::Inkling2 => false,
+    }
+}
+
+/// Verified BF16 Wave MME eligibility decision for a model and batch width `t`.
+pub fn mme_wave_bf16_eligible(
+    spec: &ModelSpec,
+    has_mme_fw: bool,
+    is_cal: bool,
+    t: u64,
+) -> bool {
+    if !mme_wave_bf16_supported_family(spec.family) || !spec.is_moe() {
+        return false;
+    }
+    if spec.hidden == 0
+        || !spec.hidden.is_multiple_of(128)
+        || spec.moe_intermediate == 0
+        || !spec.moe_intermediate.is_multiple_of(128)
+        || spec.experts_per_tok == 0
+        || spec.experts_per_tok > 16
+    {
+        return false;
+    }
+    let slots_ok = v::mw_bf16_t_eligible(t, WAVE_BF16_MAX_T)
+        && wave_geometry(spec.experts_per_tok, t, spec.n_experts).is_some();
+    let table_ok = table_fits_checked(spec.n_layers, spec.n_experts);
+    let is_spilled = spec.moe_slots.spill(spec.n_experts).is_some();
+    let is_packed = !matches!(spec.moe_slots.pack, v::MpPlan::MpPlain);
+    let is_ar = spec.autoround_plan.is_some();
+    v::mw_bf16_eligible(
+        has_mme_fw,
+        spec.moe_routed,
+        spec.fp8_weights,
+        is_cal,
+        is_spilled,
+        is_packed,
+        is_ar,
+        slots_ok,
+        table_ok,
+    )
+}
+
+/// Checked wrapper over `v::mw_table_fits` that stays total even on oversized `u64` inputs
+/// (avoiding overflow in `1 + 2 * n_layers * ne`) and excludes the `0xFFFF` skip sentinel.
+fn table_fits_checked(n_layers: u64, ne: u64) -> bool {
+    let Some(two_l) = n_layers.checked_mul(2) else {
+        return false;
+    };
+    let Some(total_exp) = two_l.checked_mul(ne) else {
+        return false;
+    };
+    if total_exp.checked_add(1).is_none() {
+        return false;
+    }
+    v::mw_table_fits(
+        n_layers,
+        ne,
+        fw::MAX_TABLE_ENTRIES,
+        u64::from(fw::ROUTER_SKIP_SENTINEL),
+    )
+}
+
+/// Model-level BF16 Wave MME eligibility: enables the shared control window iff every decode width
+/// `1..=max_decode_t` is eligible (guaranteeing zero fallback split between `K=0`, batched, and
+/// speculative decode; wider prefill tiles `T > WAVE_BF16_MAX_T` stay on native `moe_bf16`).
+pub fn mme_wave_bf16_model_eligible(
+    spec: &ModelSpec,
+    has_mme_fw: bool,
+    is_cal: bool,
+    max_decode_t: u64,
+) -> bool {
+    mme_wave_bf16_eligible(spec, has_mme_fw, is_cal, 1)
+        && mme_wave_bf16_eligible(spec, has_mme_fw, is_cal, max_decode_t.max(1))
+}
+
+/// Verified HBM control-window layout `(table_bytes, rtr_bytes, meta_bytes, span, alloc_bytes)`
+/// for a model with `(n_layers, ne)` routed layers/experts.
+///
+/// Uses `v::nc_window_room(span)` so `v::nc_window_place` always finds a contiguous subrange
+/// inside one 256 MiB `ARC_REGION6_HBM2` window with zero boundary crossings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CtrlWindowPlan {
+    pub table_entries: u32,
+    pub table_bytes: u64,
+    pub rtr_off: u64,
+    pub rtr_bytes: u64,
+    pub meta_off: u64,
+    pub meta_bytes: u64,
+    pub span: u64,
+    pub alloc_bytes: u64,
+}
+
+pub fn ctrl_window_plan(n_layers: u64, ne: u64) -> Result<CtrlWindowPlan, String> {
+    if !table_fits_checked(n_layers, ne) {
+        return Err(format!(
+            "Wave MME table ({n_layers} layers x {ne} experts) exceeds firmware/sentinel limit {}",
+            fw::MAX_TABLE_ENTRIES.min(u64::from(fw::ROUTER_SKIP_SENTINEL))
+        ));
+    }
+    let table_entries = v::mw_table_len(n_layers, ne);
+    let table_raw = table_entries
+        .checked_mul(fw::ENTRY_BYTES)
+        .ok_or_else(|| "Wave MME table byte size overflow".to_string())?;
+    let table_bytes = v::align_up(table_raw, 4096);
+    let rtr_i32 = v::mw_rtr_i32_len(WAVE_RTR_CAP_U16);
+    debug_assert_eq!(rtr_i32, WAVE_RTR_CAP_I32);
+    let rtr_bytes = v::align_up(rtr_i32 * 4, 4096);
+    let meta_raw = n_layers
+        .checked_mul(WAVE_META_STRIDE_BYTES)
+        .ok_or_else(|| "Wave MME metadata byte size overflow".to_string())?;
+    let meta_bytes = v::align_up(meta_raw, 4096);
+    let rtr_off = table_bytes;
+    let meta_off = v::mw_ctrl_meta_off(table_bytes, rtr_bytes);
+    let span = v::mw_ctrl_span(table_bytes, rtr_bytes, meta_bytes);
+    if span < meta_off || meta_off < rtr_off {
+        return Err("Wave MME control window layout overflow".to_string());
+    }
+    let alloc_bytes = v::nc_window_room(span);
+    if alloc_bytes == 0 || alloc_bytes > fw::HBM_WIN_SIZE {
+        return Err(format!(
+            "Wave MME control room {alloc_bytes} (2 * {span}) exceeds 256 MiB firmware window"
+        ));
+    }
+    Ok(CtrlWindowPlan {
+        table_entries: table_entries as u32,
+        table_bytes,
+        rtr_off,
+        rtr_bytes,
+        meta_off,
+        meta_bytes,
+        span,
+        alloc_bytes,
+    })
+}
+
+/// Appends the BF16 Wave MME routed-MoE subgraph (`gaudium_moe_wave_plan` -> `gaudium_moe_mgather`
+/// -> `W` waves of `[B × W12 gemm -> gaudium_moe_wave_swiglu -> B × W3 gemm]` ->
+/// `gaudium_moe_mcomb`) writing `sr = mo + sum_k w_k expert_k(h2)`.
+///
+/// `dense_mme_before` lists any preceding dense MME nodes of the same layer (such as `mhc_W_inj`)
+/// that are not data ancestors of `mo`/`rid`, guaranteeing zero dense MME ops interleave with
+/// Wave 0..W-1. `meta_layer_idx` is `l` for monolithic trunk graphs (`L<l>_meta` at offset
+/// `l * WAVE_META_STRIDE_BYTES` in shared `meta_sec`) or `0` for generic single-layer prefill
+/// recipes (`L_meta` at offset `0`).
+#[allow(clippy::too_many_arguments)]
+pub fn append_wave_moe_bf16(
+    gb: &mut GraphBuilder,
+    spec: &ModelSpec,
+    h2: TensorId,
+    rid: TensorId,
+    rw: TensorId,
+    mo: TensorId,
+    sr: TensorId,
+    wpfx: &str,
+    lpfx: &str,
+    t: u64,
+    meta_layer_idx: u64,
+    dense_mme_before: &[NodeId],
+) -> NodeId {
+    let hid = spec.hidden;
+    let ne = spec.n_experts;
+    let ek = spec.experts_per_tok;
+    let ef = spec.moe_intermediate;
+    let geom = wave_geometry(ek, t, ne).expect("append_wave_moe_bf16 requires eligible WaveGeometry");
+    let (c, b, w, s) = (geom.c, geom.wave_slots, geom.n_waves, geom.total_slots);
+
+    for &(k, val) in MME_WAVE_GC_SETTINGS {
+        gb.set_gc_setting(k, val);
+    }
+
+    let (_, meta_sec) = gb.mme_wave_sections();
+    let meta = gb.add_tensor_in_section(
+        format!("{lpfx}mme_meta"),
+        SynDataType::Int32,
+        &[8],
+        meta_sec,
+        meta_layer_idx * WAVE_META_STRIDE_BYTES,
+    );
+    // Chain `mme_rtr_in -> L0_mme_rtr -> ... -> L{n-1}_mme_rtr` in-place at offset 0 of `rtr_sec`
+    // (marked kept so Synapse neither reuses `rtr` as scratch nor demotes earlier layers' writes).
+    let (rtr_in, rtr) = gb.mme_wave_rtr_pair(format!("{lpfx}mme_rtr"), WAVE_RTR_CAP_I32);
+
+    // 2-D sentinel slices bound at launch to `L<l>_EW12` and `L<l>_EW3` (expert 0 in-place,
+    // zero extra HBM). Stacked tensors have shape `{H, 2*EF, NE}` and `{EF, H, NE}`, so each
+    // expert slice is `[2*EF][H]` (`{H, 2*EF}` FCD-first) and `[H][EF]` (`{EF, H}` FCD-first),
+    // multiplied with `transpose_b = true`.
+    let w12_s0 = gb.get_or_add_persistent_tensor(
+        format!("{wpfx}EW12_s0"),
+        SynDataType::Bf16,
+        &[hid, 2 * ef],
+    );
+    let w3_s0 = gb.get_or_add_persistent_tensor(
+        format!("{wpfx}EW3_s0"),
+        SynDataType::Bf16,
+        &[ef, hid],
+    );
+
+    let pos = gb.add_intermediate(format!("{lpfx}mw_pos"), SynDataType::Int32, &[ek, t]);
+    let scnt = gb.add_intermediate(format!("{lpfx}mw_scnt"), SynDataType::Int32, &[s]);
+    gb.add_node(
+        "gaudium_moe_wave_plan",
+        format!("{lpfx}mw_plan"),
+        &[rid, meta, rtr_in],
+        &[pos, rtr, scnt],
+        &u32_params(&[ne as u32, c as u32]),
+    );
+
+    let xg2 = gb.add_intermediate(format!("{lpfx}mw_xg2"), SynDataType::Bf16, &[hid, s * c]);
+    gb.add_node(
+        "gaudium_moe_mgather",
+        format!("{lpfx}mw_gather"),
+        &[h2, pos],
+        &[xg2],
+        &[],
+    );
+
+    // Block Wave 0's `W12` GEMMs behind every dense MME op of this layer (including `mo_gemm`
+    // and `mhc_inj_gemm`), letting `mw_plan` + `mw_gather` overlap with the shared-expert MLP
+    // on TPC while guaranteeing zero dense MME ops interleave with Wave 0..W-1.
+    let wave0_deps = (!dense_mme_before.is_empty()).then_some(dense_mme_before);
+    let yb2 = if w == 1 {
+        let xg3 = gb.add_intermediate(format!("{lpfx}mw_xg3"), SynDataType::Bf16, &[hid, c, b]);
+        gb.op_reshape(format!("{lpfx}mw_rxg"), xg2, xg3);
+        let (yb3, _) = append_single_wave_bf16(
+            gb,
+            xg3,
+            scnt,
+            w12_s0,
+            w3_s0,
+            &format!("{lpfx}mw_"),
+            hid,
+            ef,
+            c,
+            b,
+            wave0_deps,
+        );
+        let yb2 = gb.add_intermediate(format!("{lpfx}mw_yb2"), SynDataType::Bf16, &[hid, s * c]);
+        gb.op_reshape(format!("{lpfx}mw_ryb"), yb3, yb2);
+        yb2
+    } else {
+        let xg4 = gb.add_intermediate(format!("{lpfx}mw_xg4"), SynDataType::Bf16, &[hid, c, b, w]);
+        gb.op_reshape(format!("{lpfx}mw_rxg4"), xg2, xg4);
+        let xg_w4: Vec<TensorId> = (0..w)
+            .map(|wi| gb.add_intermediate(format!("{lpfx}mw_w{wi}_x4"), SynDataType::Bf16, &[hid, c, b, 1]))
+            .collect();
+        gb.op_split(format!("{lpfx}mw_spx4"), xg4, &xg_w4, 3);
+        let sc_parts: Vec<TensorId> = (0..w)
+            .map(|wi| gb.add_intermediate(format!("{lpfx}mw_w{wi}_sc"), SynDataType::Int32, &[b]))
+            .collect();
+        gb.op_split(format!("{lpfx}mw_spsc"), scnt, &sc_parts, 0);
+
+        let mut y_w4: Vec<TensorId> = Vec::with_capacity(w as usize);
+        let mut prev_w3: Vec<NodeId> = Vec::new();
+        for wi in 0..w as usize {
+            let wp = format!("{lpfx}mw_w{wi}_");
+            let xg3 = gb.add_intermediate(format!("{wp}xg3"), SynDataType::Bf16, &[hid, c, b]);
+            gb.op_reshape(format!("{wp}rxg3"), xg_w4[wi], xg3);
+            let wait_deps = if wi == 0 {
+                wave0_deps
+            } else {
+                (!prev_w3.is_empty()).then_some(prev_w3.as_slice())
+            };
+            let (yb3, w3_nodes) = append_single_wave_bf16(
+                gb,
+                xg3,
+                sc_parts[wi],
+                w12_s0,
+                w3_s0,
+                &wp,
+                hid,
+                ef,
+                c,
+                b,
+                wait_deps,
+            );
+            prev_w3 = w3_nodes;
+            let y4 = gb.add_intermediate(format!("{wp}y4"), SynDataType::Bf16, &[hid, c, b, 1]);
+            gb.op_reshape(format!("{wp}ry4"), yb3, y4);
+            y_w4.push(y4);
+        }
+        let yb4 = gb.add_intermediate(format!("{lpfx}mw_yb4"), SynDataType::Bf16, &[hid, c, b, w]);
+        gb.op_concat(format!("{lpfx}mw_cy4"), &y_w4, yb4, 3);
+        let yb2 = gb.add_intermediate(format!("{lpfx}mw_yb2"), SynDataType::Bf16, &[hid, s * c]);
+        gb.op_reshape(format!("{lpfx}mw_ryb"), yb4, yb2);
+        yb2
+    };
+
+    gb.add_node(
+        "gaudium_moe_mcomb",
+        format!("{lpfx}mw_comb"),
+        &[yb2, pos, rw, mo],
+        &[sr],
+        &[],
+    )
+}
+
+/// Emits one wave of `b <= 64` independent `W12` GEMMs -> `gaudium_moe_wave_swiglu` -> `b`
+/// independent `W3` GEMMs, returning `(yb3 {H, C, B}, w3_nodes)`.
+#[allow(clippy::too_many_arguments)]
+fn append_single_wave_bf16(
+    gb: &mut GraphBuilder,
+    xg3: TensorId,
+    scnt: TensorId,
+    w12_s0: TensorId,
+    w3_s0: TensorId,
+    pfx: &str,
+    hid: u64,
+    ef: u64,
+    c: u64,
+    b: u64,
+    wait_prev_w3: Option<&[NodeId]>,
+) -> (TensorId, Vec<NodeId>) {
+    let x3: Vec<TensorId> = (0..b)
+        .map(|s| gb.add_intermediate(format!("{pfx}x3_{s}"), SynDataType::Bf16, &[hid, c, 1]))
+        .collect();
+    gb.op_split(format!("{pfx}spx"), xg3, &x3, 2);
+
+    let mut gu3: Vec<TensorId> = Vec::with_capacity(b as usize);
+    let mut w12_nodes: Vec<NodeId> = Vec::with_capacity(b as usize);
+    for (s, &x3s) in x3.iter().enumerate() {
+        let x2s = gb.add_intermediate(format!("{pfx}x2_{s}"), SynDataType::Bf16, &[hid, c]);
+        gb.op_reshape(format!("{pfx}rx_{s}"), x3s, x2s);
+        let gus = gb.add_intermediate(format!("{pfx}gu_{s}"), SynDataType::Bf16, &[2 * ef, c]);
+        let g_node = gb.op_gemm(format!("{pfx}w12_{s}"), x2s, w12_s0, gus, false, true);
+        w12_nodes.push(g_node);
+        let gu3s = gb.add_intermediate(format!("{pfx}gu3_{s}"), SynDataType::Bf16, &[2 * ef, c, 1]);
+        gb.op_reshape(format!("{pfx}rgu_{s}"), gus, gu3s);
+        gu3.push(gu3s);
+    }
+    if let Some(prev) = wait_prev_w3 {
+        gb.add_dependencies(prev, &w12_nodes);
+    }
+    let gu_cat = gb.add_intermediate(format!("{pfx}GU"), SynDataType::Bf16, &[2 * ef, c, b]);
+    gb.op_concat(format!("{pfx}cgu"), &gu3, gu_cat, 2);
+
+    let act = gb.add_intermediate(format!("{pfx}ACT"), SynDataType::Bf16, &[ef, c, b]);
+    gb.add_node(
+        "gaudium_moe_wave_swiglu",
+        format!("{pfx}sw"),
+        &[gu_cat, scnt],
+        &[act],
+        &[],
+    );
+
+    let a3: Vec<TensorId> = (0..b)
+        .map(|s| gb.add_intermediate(format!("{pfx}a3_{s}"), SynDataType::Bf16, &[ef, c, 1]))
+        .collect();
+    gb.op_split(format!("{pfx}spa"), act, &a3, 2);
+
+    let mut y3: Vec<TensorId> = Vec::with_capacity(b as usize);
+    let mut w3_nodes: Vec<NodeId> = Vec::with_capacity(b as usize);
+    for (s, &a3s) in a3.iter().enumerate() {
+        let a2s = gb.add_intermediate(format!("{pfx}a2_{s}"), SynDataType::Bf16, &[ef, c]);
+        gb.op_reshape(format!("{pfx}ra_{s}"), a3s, a2s);
+        let y2s = gb.add_intermediate(format!("{pfx}y2_{s}"), SynDataType::Bf16, &[hid, c]);
+        let w3_n = gb.op_gemm(format!("{pfx}w3_{s}"), a2s, w3_s0, y2s, false, true);
+        w3_nodes.push(w3_n);
+        let y3s = gb.add_intermediate(format!("{pfx}y3_{s}"), SynDataType::Bf16, &[hid, c, 1]);
+        gb.op_reshape(format!("{pfx}ry_{s}"), y2s, y3s);
+        y3.push(y3s);
+    }
+    let yb3 = gb.add_intermediate(format!("{pfx}Yb3"), SynDataType::Bf16, &[hid, c, b]);
+    gb.op_concat(format!("{pfx}cy"), &y3, yb3, 2);
+    (yb3, w3_nodes)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ArmedKey {
+    Monolithic { fp: String },
+    Prefill { key: (String, String, String) },
+}
+
+/// Live device runtime owning the 256 MiB-window-safe Wave MME control block (`table + rtr + meta`),
+/// parsed per-recipe activation maps, and verified ARC arm/disarm state (`v::MwArmState`).
+pub struct MmeWaveRuntime {
+    pub plan: CtrlWindowPlan,
+    pub table_addr: u64,
+    pub rtr_addr: u64,
+    pub meta_addr: u64,
+    pub rtr_off_in_win: u32,
+    pub n_layers: usize,
+    pub ne: usize,
+    pub hidden: u64,
+    pub moe_intermediate: u64,
+    kernels: WaveKernelDigests,
+    wave_maps: HashMap<String, RecipeWaveMap>,
+    dense_counts: HashMap<String, u32>,
+    arm_state: v::MwArmState,
+    armed_key: Option<ArmedKey>,
+}
+
+impl MmeWaveRuntime {
+    /// Initializes the control window inside `raw_ctrl_addr` (of length `plan.alloc_bytes`, owned
+    /// by the engine's `DeviceArena` so HBM planning and teardown ordering stay unified), builds
+    /// and uploads the static multi-layer BF16 expert indirection table, and zeroes `rtr[]`.
+    pub fn init_bf16(
+        dev: &HpuDevice,
+        raw_ctrl_addr: u64,
+        spec: &ModelSpec,
+        ew12_addrs: &[u64],
+        ew3_addrs: &[u64],
+        kernels: WaveKernelDigests,
+    ) -> Result<Self, String> {
+        let n_layers = spec.n_layers as usize;
+        let ne = spec.n_experts as usize;
+        if ew12_addrs.len() != n_layers || ew3_addrs.len() != n_layers {
+            return Err(format!(
+                "MmeWaveRuntime: expected {n_layers} EW12/EW3 addresses, got {}/{}",
+                ew12_addrs.len(),
+                ew3_addrs.len()
+            ));
+        }
+        let plan = ctrl_window_plan(spec.n_layers, spec.n_experts)?;
+        let placed = v::nc_window_place(raw_ctrl_addr, plan.span, fw::HBM_WIN_SIZE);
+        if !v::nc_in_window(placed, plan.span, fw::HBM_WIN_SIZE) {
+            return Err(format!(
+                "Wave MME control window [{placed:#x}, {:#x}) crosses a 256 MiB boundary",
+                placed + plan.span
+            ));
+        }
+        let table_addr = placed;
+        let rtr_addr = placed + plan.rtr_off;
+        let meta_addr = placed + plan.meta_off;
+        let rtr_off_in_win = (rtr_addr % fw::HBM_WIN_SIZE) as u32;
+
+        let w12_one = spec.hidden * (2 * spec.moe_intermediate) * 2;
+        let w3_one = spec.moe_intermediate * spec.hidden * 2;
+        let mut table = vec![MmeEntryV1::passthrough(); plan.table_entries as usize];
+        for l in 0..n_layers {
+            for e in 0..ne {
+                let idx12 = v::mw_w12_entry(l as u64, spec.n_experts, e as u64) as usize;
+                let idx3 = v::mw_w3_entry(l as u64, spec.n_experts, e as u64) as usize;
+                table[idx12] = MmeEntryV1::patch_addr(
+                    fw::OPERAND_B,
+                    ew12_addrs[l] + (e as u64) * w12_one,
+                );
+                table[idx3] = MmeEntryV1::patch_addr(
+                    fw::OPERAND_B,
+                    ew3_addrs[l] + (e as u64) * w3_one,
+                );
+            }
+        }
+        let table_bytes_slice: &[u8] = unsafe {
+            std::slice::from_raw_parts(
+                table.as_ptr().cast::<u8>(),
+                table.len() * std::mem::size_of::<MmeEntryV1>(),
+            )
+        };
+        dev.copy_h2d_sync(table_bytes_slice, table_addr)
+            .map_err(|e| format!("Wave MME table upload: {e}"))?;
+        let zero_rtr = vec![0u8; plan.rtr_bytes as usize];
+        dev.copy_h2d_sync(&zero_rtr, rtr_addr)
+            .map_err(|e| format!("Wave MME router zero-init: {e}"))?;
+
+        Ok(Self {
+            plan,
+            table_addr,
+            rtr_addr,
+            meta_addr,
+            rtr_off_in_win,
+            n_layers,
+            ne,
+            hidden: spec.hidden,
+            moe_intermediate: spec.moe_intermediate,
+            kernels,
+            wave_maps: HashMap::new(),
+            dense_counts: HashMap::new(),
+            arm_state: v::MwArmState::MwDisarmed,
+            armed_key: None,
+        })
+    }
+
+    /// Address of layer `l`'s 8-word `meta` buffer (`meta_addr + l * 128`).
+    pub fn meta_addr_for_layer(&self, l: usize) -> u64 {
+        self.meta_addr + (l as u64) * WAVE_META_STRIDE_BYTES
+    }
+
+    fn get_or_parse_wave_map(
+        &mut self,
+        recipe: &CompiledRecipe,
+        expected: &[WaveLayerExpectation],
+    ) -> Result<RecipeWaveMap, String> {
+        if let Some(m) = self.wave_maps.get(&recipe.fingerprint) {
+            return Ok(m.clone());
+        }
+        let bytes = recipe
+            .serialized_bytes()
+            .map_err(|e| format!("serialize {} for MME activation map: {e}", recipe.name))?;
+        let map = parse_and_extract_wave_map(&bytes, expected, &self.kernels)
+            .map_err(|e| format!("recipe {} MME activation map: {e}", recipe.name))?;
+        self.wave_maps.insert(recipe.fingerprint.clone(), map.clone());
+        Ok(map)
+    }
+
+    fn get_or_parse_dense_count(&mut self, recipe: &CompiledRecipe) -> Result<u32, String> {
+        if let Some(&n) = self.dense_counts.get(&recipe.fingerprint) {
+            return Ok(n);
+        }
+        let bytes = recipe
+            .serialized_bytes()
+            .map_err(|e| format!("serialize {} for MME count: {e}", recipe.name))?;
+        let acts = parse_recipe_mme_activations(&bytes)
+            .map_err(|e| format!("recipe {} MME activation count: {e}", recipe.name))?;
+        self.dense_counts
+            .insert(recipe.fingerprint.clone(), acts.total_mme_acts);
+        Ok(acts.total_mme_acts)
+    }
+
+    fn upload_meta_rows(&self, dev: &HpuDevice, rows: &[[i32; 8]]) -> Result<(), String> {
+        let mut buf = vec![0u8; rows.len() * (WAVE_META_STRIDE_BYTES as usize)];
+        for (l, row) in rows.iter().enumerate() {
+            let base = l * (WAVE_META_STRIDE_BYTES as usize);
+            for (i, &w) in row.iter().enumerate() {
+                buf[base + i * 4..base + (i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+            }
+        }
+        dev.copy_h2d_sync(&buf, self.meta_addr)
+            .map_err(|e| format!("Wave MME meta upload: {e}"))
+    }
+
+    fn zero_router_prefix(&self, dev: &HpuDevice, total_acts: u32) -> Result<(), String> {
+        let bytes = (v::mw_rtr_i32_len(u64::from(total_acts)) * 4) as usize;
+        if bytes == 0 {
+            return Ok(());
+        }
+        let zeros = vec![0u8; bytes];
+        dev.copy_h2d_sync(&zeros, self.rtr_addr)
+            .map_err(|e| format!("Wave MME router zero: {e}"))
+    }
+
+    /// Arms both MME Engine ARCs for a monolithic `n_layers`-layer Wave MME decode / verify
+    /// recipe. Returns immediately with zero DCCM writes or H2D copies when confirmed armed for
+    /// the exact same recipe fingerprint.
+    pub fn arm_monolithic(
+        &mut self,
+        dev: &HpuDevice,
+        recipe: &CompiledRecipe,
+        t: u64,
+        k: u64,
+    ) -> Result<(), String> {
+        let want_key = ArmedKey::Monolithic {
+            fp: recipe.fingerprint.clone(),
+        };
+        let key_matches = self.armed_key.as_ref() == Some(&want_key);
+        if v::mw_fast_path_ok(self.arm_state, key_matches) {
+            return Ok(());
+        }
+        let mme = dev
+            .mme_cores()
+            .ok_or_else(|| "Wave MME requested without verified MME firmware".to_string())?;
+        let geom = wave_geometry(k, t, self.ne as u64)
+            .ok_or_else(|| format!("Wave MME geometry unsupported for k={k} t={t} ne={}", self.ne))?;
+        let w12_a_stride = self.hidden * geom.c * 2;
+        let w12_c_stride = (2 * self.moe_intermediate) * geom.c * 2;
+        let w3_a_stride = self.moe_intermediate * geom.c * 2;
+        let w3_c_stride = self.hidden * geom.c * 2;
+        let expected: Vec<WaveLayerExpectation> = (0..self.n_layers)
+            .map(|l| WaveLayerExpectation {
+                meta_tensor: format!("L{l}_mme_meta"),
+                w12_tensor: format!("L{l}_EW12_s0"),
+                w3_tensor: format!("L{l}_EW3_s0"),
+                n_waves: geom.n_waves as u32,
+                wave_slots: geom.wave_slots as u32,
+                w12_a_stride,
+                w12_c_stride,
+                w3_a_stride,
+                w3_c_stride,
+            })
+            .collect();
+        let map = self.get_or_parse_wave_map(recipe, &expected)?;
+        if u64::from(map.total_mme_acts) > WAVE_RTR_CAP_U16 {
+            return Err(format!(
+                "recipe {} has {} MME activations, exceeding router cap {WAVE_RTR_CAP_U16}",
+                recipe.name, map.total_mme_acts
+            ));
+        }
+
+        // Caller must have drained the compute stream when switching recipes.
+        // SAFETY: `dev.compute_stream()` belongs to `dev`.
+        unsafe { dev.sync_stream(dev.compute_stream()) }
+            .map_err(|e| format!("Wave MME drain before arm_monolithic: {e}"))?;
+        let mut meta_rows = Vec::with_capacity(self.n_layers);
+        for (l, pos) in map.layers.iter().enumerate() {
+            let w12_base = v::mw_w12_entry(l as u64, self.ne as u64, 0) as i32;
+            let w3_base = v::mw_w3_entry(l as u64, self.ne as u64, 0) as i32;
+            meta_rows.push([
+                w12_base,
+                w3_base,
+                pos.rtr_off as i32,
+                pos.wave_stride as i32,
+                pos.wave_slots as i32,
+                pos.n_waves as i32,
+                pos.a12 as i32,
+                pos.a3 as i32,
+            ]);
+        }
+
+        // Invalidate cached state BEFORE mutating HBM or firmware so any H2D/configure failure
+        // leaves the runtime `MwUncertain` (disabling fast-paths and forcing hardware disarm).
+        self.arm_state = v::mw_arm_begin(self.arm_state);
+        self.armed_key = None;
+
+        if let Err(e) = self.upload_meta_rows(dev, &meta_rows) {
+            self.arm_state = v::mw_arm_finish(self.arm_state, false);
+            return Err(e);
+        }
+        if let Err(e) = self.zero_router_prefix(dev, map.total_mme_acts) {
+            self.arm_state = v::mw_arm_finish(self.arm_state, false);
+            return Err(e);
+        }
+
+        let cfg = IndirectConfig {
+            mode: fw::MODE_ROUTED,
+            flags: fw::FLAG_WAIT_VIRT_TPC_SOB | fw::FLAG_RESET_ON_DISPATCH_ECB,
+            table_hbm_addr: self.table_addr,
+            table_entries: self.plan.table_entries,
+            router_hbm_off: self.rtr_off_in_win,
+            router_entries: map.total_mme_acts,
+            wd_seq_start: 0,
+            wd_seq_end: 0,
+            sync_sob_lbu_addr: 0,
+        };
+        match mme.configure_reset_per_launch(&cfg) {
+            Ok(()) => {
+                self.arm_state = v::mw_arm_finish(self.arm_state, true);
+                self.armed_key = Some(want_key);
+                Ok(())
+            }
+            Err(e) => {
+                self.arm_state = v::mw_arm_finish(self.arm_state, false);
+                Err(e)
+            }
+        }
+    }
+
+    /// Arms both MME Engine ARCs for one full `n_layers`-layer prefill tile (`ple` + `gdn`/`qsa`)
+    /// using an exact `wd_seq_end = cur + tile_total_acts` window so any trailing drafter/head
+    /// recipes run in automatic passthrough with zero host syncs. If either ARC's live `u32`
+    /// `wd_seq` counter is within `tile_total_acts` of wrapping `u32::MAX`, transitions both ARCs
+    /// to `MODE_PASSTHROUGH | FLAG_RESET_ON_DISPATCH_ECB` and runs `reset_wd_seq` (a harmless
+    /// single-launch MME recipe such as `head_t1`) to reset both counters before arming.
+    #[allow(clippy::too_many_arguments)]
+    pub fn arm_prefill_tile<F>(
+        &mut self,
+        dev: &HpuDevice,
+        ple_layers: &[usize],
+        ple_recipe: Option<&CompiledRecipe>,
+        gdn_recipe: &CompiledRecipe,
+        qsa_recipe: &CompiledRecipe,
+        aux_zero_recipes: &[&CompiledRecipe],
+        is_full_attn: &[bool],
+        t: u64,
+        k: u64,
+        reset_wd_seq: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce(&HpuDevice) -> Result<(), String>,
+    {
+        let mme = dev
+            .mme_cores()
+            .ok_or_else(|| "Wave MME prefill requested without verified MME firmware".to_string())?;
+        let geom = wave_geometry(k, t, self.ne as u64)
+            .ok_or_else(|| format!("Wave MME prefill geometry unsupported for k={k} t={t}"))?;
+        for aux in aux_zero_recipes {
+            let n = self.get_or_parse_dense_count(aux)?;
+            if n != 0 {
+                return Err(format!(
+                    "prefill aux recipe {} unexpectedly emitted {n} MME activations (expected 0)",
+                    aux.name
+                ));
+            }
+        }
+        let w12_a_stride = self.hidden * geom.c * 2;
+        let w12_c_stride = (2 * self.moe_intermediate) * geom.c * 2;
+        let w3_a_stride = self.moe_intermediate * geom.c * 2;
+        let w3_c_stride = self.hidden * geom.c * 2;
+        let single_exp = [WaveLayerExpectation {
+            meta_tensor: "L_mme_meta".into(),
+            w12_tensor: "L_EW12_s0".into(),
+            w3_tensor: "L_EW3_s0".into(),
+            n_waves: geom.n_waves as u32,
+            wave_slots: geom.wave_slots as u32,
+            w12_a_stride,
+            w12_c_stride,
+            w3_a_stride,
+            w3_c_stride,
+        }];
+        let gdn_map = self.get_or_parse_wave_map(gdn_recipe, &single_exp)?;
+        let qsa_map = self.get_or_parse_wave_map(qsa_recipe, &single_exp)?;
+        let ple_acts = match ple_recipe {
+            Some(r) => self.get_or_parse_dense_count(r)?,
+            None => 0,
+        };
+
+        let mut cursor = 0u32;
+        let mut meta_rows = Vec::with_capacity(self.n_layers);
+        for (l, &full) in is_full_attn.iter().enumerate() {
+            if ple_layers.contains(&l) {
+                cursor = cursor
+                    .checked_add(ple_acts)
+                    .ok_or_else(|| "prefill tile MME count overflow".to_string())?;
+            }
+            let lmap = if full { &qsa_map } else { &gdn_map };
+            let pos = lmap.layers[0];
+            let w12_base = v::mw_w12_entry(l as u64, self.ne as u64, 0) as i32;
+            let w3_base = v::mw_w3_entry(l as u64, self.ne as u64, 0) as i32;
+            meta_rows.push([
+                w12_base,
+                w3_base,
+                (cursor + pos.rtr_off) as i32,
+                pos.wave_stride as i32,
+                pos.wave_slots as i32,
+                pos.n_waves as i32,
+                pos.a12 as i32,
+                pos.a3 as i32,
+            ]);
+            cursor = cursor
+                .checked_add(lmap.total_mme_acts)
+                .ok_or_else(|| "prefill tile MME count overflow".to_string())?;
+        }
+        let tile_total_acts = cursor;
+        if u64::from(tile_total_acts) > WAVE_RTR_CAP_U16 {
+            return Err(format!(
+                "prefill tile T={t} has {tile_total_acts} MME activations, exceeding router cap {WAVE_RTR_CAP_U16}"
+            ));
+        }
+
+        // Drain compute before sampling live `wd_seq` for `configure_relative`.
+        // SAFETY: `dev.compute_stream()` belongs to `dev`.
+        unsafe { dev.sync_stream(dev.compute_stream()) }
+            .map_err(|e| format!("Wave MME drain before arm_prefill_tile: {e}"))?;
+        let want_key = ArmedKey::Prefill {
+            key: (
+                ple_recipe.map(|r| r.fingerprint.clone()).unwrap_or_default(),
+                gdn_recipe.fingerprint.clone(),
+                qsa_recipe.fingerprint.clone(),
+            ),
+        };
+        let key_matches = self.armed_key.as_ref() == Some(&want_key);
+        let need_upload = !v::mw_fast_path_ok(self.arm_state, key_matches);
+
+        // Invalidate cached state BEFORE mutating HBM or firmware.
+        self.arm_state = v::mw_arm_begin(self.arm_state);
+        self.armed_key = None;
+
+        // If either ARC's live u32 `wd_seq` counter would wrap across `[seq, seq + tile_total_acts)`,
+        // reset both counters to near-zero via one passthrough `DISPATCH_ECB_V3` launch first.
+        let (seq0, seq2) = match mme.wd_seqs() {
+            Ok(s) => s,
+            Err(e) => {
+                self.arm_state = v::mw_arm_finish(self.arm_state, false);
+                return Err(e);
+            }
+        };
+        if seq0.checked_add(tile_total_acts).is_none()
+            || seq2.checked_add(tile_total_acts).is_none()
+        {
+            if let Err(e) = mme.set_passthrough_reset_on_dispatch() {
+                self.arm_state = v::mw_arm_finish(self.arm_state, false);
+                return Err(format!("Wave MME prefill wd_seq wrap reset config: {e}"));
+            }
+            if let Err(e) = reset_wd_seq(dev) {
+                self.arm_state = v::mw_arm_finish(self.arm_state, false);
+                return Err(format!("Wave MME prefill wd_seq wrap reset launch: {e}"));
+            }
+            // SAFETY: `dev.compute_stream()` belongs to `dev`.
+            if let Err(e) = unsafe { dev.sync_stream(dev.compute_stream()) } {
+                self.arm_state = v::mw_arm_finish(self.arm_state, false);
+                return Err(format!("Wave MME prefill wd_seq wrap reset sync: {e}"));
+            }
+        }
+
+        if need_upload {
+            if let Err(e) = self.upload_meta_rows(dev, &meta_rows) {
+                self.arm_state = v::mw_arm_finish(self.arm_state, false);
+                return Err(e);
+            }
+            if let Err(e) = self.zero_router_prefix(dev, tile_total_acts) {
+                self.arm_state = v::mw_arm_finish(self.arm_state, false);
+                return Err(e);
+            }
+        }
+
+        let cfg = IndirectConfig {
+            mode: fw::MODE_ROUTED,
+            flags: fw::FLAG_WAIT_VIRT_TPC_SOB,
+            table_hbm_addr: self.table_addr,
+            table_entries: self.plan.table_entries,
+            router_hbm_off: self.rtr_off_in_win,
+            router_entries: tile_total_acts,
+            wd_seq_start: 0,
+            wd_seq_end: 0,
+            sync_sob_lbu_addr: 0,
+        };
+        match mme.configure_relative(&cfg, tile_total_acts) {
+            Ok(_) => {
+                self.arm_state = v::mw_arm_finish(self.arm_state, true);
+                self.armed_key = Some(want_key);
+                Ok(())
+            }
+            Err(e) => {
+                self.arm_state = v::mw_arm_finish(self.arm_state, false);
+                Err(e)
+            }
+        }
+    }
+
+    /// Restores both MME Engine ARCs to `MODE_PASSTHROUGH` whenever hardware state is not
+    /// confirmed `MwDisarmed`. Drains the compute stream first so no in-flight Wave MME launch
+    /// loses its routed configuration.
+    pub fn disarm(&mut self, dev: &HpuDevice) -> Result<(), String> {
+        if !v::mw_disarm_needs_hw(self.arm_state) {
+            return Ok(());
+        }
+        self.armed_key = None;
+        // SAFETY: `dev.compute_stream()` belongs to `dev`.
+        if let Err(e) = unsafe { dev.sync_stream(dev.compute_stream()) } {
+            self.arm_state = v::mw_disarm_finish(self.arm_state, false);
+            return Err(format!("Wave MME drain before disarm: {e}"));
+        }
+        let Some(mme) = dev.mme_cores() else {
+            self.arm_state = v::mw_disarm_finish(self.arm_state, false);
+            return Err("Wave MME disarm requested without MME firmware handle".to_string());
+        };
+        if let Err(e) = mme.set_passthrough() {
+            self.arm_state = v::mw_disarm_finish(self.arm_state, false);
+            return Err(e);
+        }
+        self.arm_state = v::mw_disarm_finish(self.arm_state, true);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn qwen4_35b_spec() -> ModelSpec {
+        ModelSpec::from_config_json(
+            r#"{
+                "model_type": "qwen4_moe",
+                "text_config": {
+                    "model_type": "qwen4_moe_text",
+                    "hidden_size": 2048,
+                    "intermediate_size": 512,
+                    "moe_intermediate_size": 512,
+                    "shared_expert_intermediate_size": 512,
+                    "num_experts": 256,
+                    "num_experts_per_tok": 8,
+                    "num_hidden_layers": 40,
+                    "num_attention_heads": 16,
+                    "num_key_value_heads": 2,
+                    "head_dim": 256,
+                    "vocab_size": 248320,
+                    "rms_norm_eps": 1e-6,
+                    "linear_num_key_heads": 16,
+                    "linear_num_value_heads": 32,
+                    "linear_key_head_dim": 128,
+                    "linear_value_head_dim": 128,
+                    "linear_conv_kernel_dim": 4,
+                    "full_attention_interval": 4,
+                    "hc_count": 4,
+                    "hc_lowrank": 64,
+                    "ple_layer_ids": [1, 5, 9, 13, 17, 21, 25, 29, 33, 37],
+                    "ple_embed_dim": 256,
+                    "ple_conv_kernel_size": 4,
+                    "ngram_size": 3,
+                    "heads_per_ngram": 8,
+                    "ngram_vocab_size_base": 524288,
+                    "make_ngram_vocab_size_divisible_by": 128,
+                    "split_ngram_parts": 1,
+                    "seed": 42,
+                    "indexer_n_heads": 8,
+                    "indexer_kv_heads": 1,
+                    "indexer_head_dim": 128,
+                    "indexer_budget": 1024,
+                    "indexer_compress_ratio": 4,
+                    "output_gate_type": "sigmoid",
+                    "rope_parameters": { "rope_theta": 10000000.0, "partial_rotary_factor": 0.25 }
+                }
+            }"#,
+        )
+        .expect("qwen4 spec")
+    }
+
+    #[test]
+    fn wave_geometry_covers_all_qwen4_decode_and_prefill_widths() {
+        for &(t, want_c, want_b, want_w, want_s) in &[
+            (1u64, 1, 8, 1, 8),
+            (2, 2, 16, 1, 16),
+            (4, 4, 32, 1, 32),
+            (8, 8, 64, 1, 64),
+            (16, 16, 64, 2, 128),
+            (32, 32, 64, 4, 256),
+            (64, 64, 64, 5, 320),
+            (256, 64, 64, 5, 320),
+            (512, 64, 64, 5, 320),
+            (1024, 64, 64, 6, 384),
+            (2048, 128, 64, 6, 384),
+        ] {
+            let g = wave_geometry(8, t, 256).expect("valid qwen4 width");
+            assert_eq!(
+                (g.c, g.wave_slots, g.n_waves, g.total_slots),
+                (want_c, want_b, want_w, want_s),
+                "T={t}"
+            );
+            assert!(g.total_slots >= g.req_slots);
+            assert!(g.total_slots <= WAVE_MAX_TOTAL_SLOTS);
+        }
+    }
+
+    #[test]
+    fn ctrl_window_plan_qwen4_fits_under_2mib() {
+        let p = ctrl_window_plan(40, 256).expect("qwen4 ctrl plan");
+        assert_eq!(p.table_entries, 20_481);
+        assert!(p.span < 1024 * 1024, "span={} bytes", p.span);
+        assert!(p.alloc_bytes <= 2 * 1024 * 1024, "alloc={}", p.alloc_bytes);
+        // 151 layers x 217 experts => 1 + 2*151*217 = 65535? Wait: 1 + 2*151*217 = 65535 (max valid),
+        // while 65536 (e.g. 151 x 217 = 65535 -> last index 65534 < 0xFFFF; 128 x 256 = 65537 -> rejected;
+        // 16384 x 2 = 65537 -> rejected; 151 x 217 vs 1 + 2*16384*2 = 65537; exact 65536 is impossible
+        // for 1 + 2*l*ne since it is always odd, and 65535 has max index 65534 < 0xFFFF!
+        // Verify 65537 (e.g. 128 x 256) and u64::MAX are rejected without overflow.
+        assert!(ctrl_window_plan(128, 256).is_err());
+        assert!(ctrl_window_plan(u64::MAX, 256).is_err());
+        assert!(ctrl_window_plan(0, 256).is_err());
+    }
+
+    #[test]
+    fn arm_state_machine_fail_closed_on_error() {
+        let s0 = v::MwArmState::MwDisarmed;
+        assert!(!v::mw_disarm_needs_hw(s0));
+        assert!(!v::mw_fast_path_ok(s0, true));
+        // Entering arm immediately invalidates cache and requires hardware disarm.
+        let s_mut = v::mw_arm_begin(s0);
+        assert!(!v::mw_fast_path_ok(s_mut, true));
+        assert!(v::mw_disarm_needs_hw(s_mut));
+        // Failed arm stays uncertain (no fast-path, disarm must run hardware passthrough).
+        let s_fail = v::mw_arm_finish(s_mut, false);
+        assert!(!v::mw_fast_path_ok(s_fail, true));
+        assert!(v::mw_disarm_needs_hw(s_fail));
+        // Confirmed arm admits matching key only and requires disarm.
+        let s_ok = v::mw_arm_finish(v::mw_arm_begin(s_fail), true);
+        assert!(v::mw_fast_path_ok(s_ok, true));
+        assert!(!v::mw_fast_path_ok(s_ok, false));
+        assert!(v::mw_disarm_needs_hw(s_ok));
+        // Failed disarm stays uncertain; confirmed disarm returns to clean Disarmed.
+        let s_dfail = v::mw_disarm_finish(s_ok, false);
+        assert!(v::mw_disarm_needs_hw(s_dfail));
+        assert!(!v::mw_fast_path_ok(s_dfail, true));
+        let s_dok = v::mw_disarm_finish(s_dfail, true);
+        assert!(!v::mw_disarm_needs_hw(s_dok));
+        assert!(!v::mw_fast_path_ok(s_dok, true));
+    }
+
+    /// Exhaustive `ModelFamily` coverage test (`AGENTS.md` §3b): adding a new `ModelFamily`
+    /// variant fails compilation until its Wave MME eligibility is explicitly decided.
+    #[test]
+    fn exhaustive_model_family_wave_mme_coverage() {
+        let all = [
+            ModelFamily::Qwen3,
+            ModelFamily::Qwen35Dense,
+            ModelFamily::Qwen3Moe,
+            ModelFamily::Qwen35Moe,
+            ModelFamily::Gemma4,
+            ModelFamily::Gemma4Assistant,
+            ModelFamily::Inkling2,
+            ModelFamily::Qwen4Moe,
+        ];
+        for fam in all {
+            let supported = mme_wave_bf16_supported_family(fam);
+            match fam {
+                ModelFamily::Qwen4Moe => assert!(supported),
+                ModelFamily::Qwen3
+                | ModelFamily::Qwen35Dense
+                | ModelFamily::Qwen3Moe
+                | ModelFamily::Qwen35Moe
+                | ModelFamily::Gemma4
+                | ModelFamily::Gemma4Assistant
+                | ModelFamily::Inkling2 => assert!(!supported),
+            }
+        }
+    }
+
+    #[test]
+    fn eligibility_respects_all_preconditions() {
+        let mut spec = qwen4_35b_spec();
+        spec.moe_routed = true;
+        assert!(mme_wave_bf16_model_eligible(&spec, true, false, 1));
+        assert!(mme_wave_bf16_model_eligible(&spec, true, false, WAVE_BF16_MAX_T));
+        assert!(!mme_wave_bf16_model_eligible(&spec, true, false, WAVE_BF16_MAX_T + 1));
+        assert!(mme_wave_bf16_eligible(&spec, true, false, 1));
+        assert!(mme_wave_bf16_eligible(&spec, true, false, WAVE_BF16_MAX_T));
+        assert!(!mme_wave_bf16_eligible(
+            &spec,
+            true,
+            false,
+            WAVE_BF16_MAX_T + 1
+        ));
+        assert!(!mme_wave_bf16_eligible(&spec, true, false, 2048));
+        assert!(!mme_wave_bf16_model_eligible(&spec, false, false, 1));
+        assert!(!mme_wave_bf16_model_eligible(&spec, true, true, 1));
+        spec.fp8_weights = true;
+        assert!(!mme_wave_bf16_model_eligible(&spec, true, false, 1));
+        spec.fp8_weights = false;
+        spec.moe_routed = false;
+        assert!(!mme_wave_bf16_model_eligible(&spec, true, false, 1));
+    }
+
+    #[test]
+    fn qwen4_wave_mme_graph_lowers_decode_and_small_prefill_only() {
+        let mut spec = qwen4_35b_spec();
+        spec.moe_routed = true;
+        let g_small = crate::engine::qwen4::graphs::build_q4_prefill_gdn_layer_graph_mode(
+            &spec,
+            8,
+            false,
+            true,
+            &[],
+        );
+        assert!(g_small.mme_wave(), "T=8 prefill should use Wave MME");
+        assert!(g_small.recipe_name().ends_with("_mmew"));
+        assert!(g_small.find_persistent_tensor("mme_rtr_in").is_some());
+        assert!(g_small.find_persistent_tensor("L_mme_rtr").is_some());
+        let g_wide = crate::engine::qwen4::graphs::build_q4_prefill_gdn_layer_graph_mode(
+            &spec,
+            2048,
+            false,
+            true,
+            &[],
+        );
+        assert!(
+            !g_wide.mme_wave(),
+            "T=2048 BF16 prefill should stay on native moe_bf16"
+        );
+        assert!(!g_wide.recipe_name().ends_with("_mmew"));
+    }
+}

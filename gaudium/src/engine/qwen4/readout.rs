@@ -21,8 +21,9 @@ use crate::synapse::graph::GraphBuilder;
 /// layer's tensors generically (`L_<suffix>`, bound to every layer): they are classed as layer
 /// 0's tensor of the same suffix.
 fn kind(name: &str) -> Kind {
-    let generic = name.strip_prefix("L_").map(|sfx| format!("L0_{sfx}"));
-    match classify(generic.as_deref().unwrap_or(name)) {
+    let base = crate::engine::mme_moe::mme_wave_sentinel_base(name).unwrap_or(name);
+    let generic = base.strip_prefix("L_").map(|sfx| format!("L0_{sfx}"));
+    match classify(generic.as_deref().unwrap_or(base)) {
         BufKind::Weight => Kind::Weight,
         BufKind::Kv => Kind::Kv,
         BufKind::Pair { .. } | BufKind::Ckpt => Kind::State,

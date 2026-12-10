@@ -1239,12 +1239,14 @@ pub(crate) fn append_moe_sublayer(
         intermediates,
         crate::verified::Q4MoeMode::Q4MoeBf16,
         false,
+        None,
     )
 }
 
 /// [`append_moe_sublayer`] with explicit verified routed-expert mode (`Q4MoeBf16`,
-/// `Q4MoeBf16Amax`, or `Q4MoeHf8Static`) and `keep_cal` (keeps `{lpfx}ms` / `{lpfx}m` persistent
-/// for FP8 activation calibration).
+/// `Q4MoeBf16Amax`, or `Q4MoeHf8Static`), `keep_cal` (keeps `{lpfx}ms` / `{lpfx}m` persistent
+/// for FP8 activation calibration), and optional `layer_node_start` (enabling Wave MME dense
+/// MME ordering barriers when `gb.mme_wave()` is active).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_moe_sublayer_with(
     gb: &mut GraphBuilder,
@@ -1258,6 +1260,7 @@ pub(crate) fn append_moe_sublayer_with(
     intermediates: bool,
     moe_mode: crate::verified::Q4MoeMode,
     keep_cal: bool,
+    layer_node_start: Option<usize>,
 ) -> TensorId {
     let hid = spec.hidden;
     let ne = spec.n_experts;
@@ -1354,7 +1357,33 @@ pub(crate) fn append_moe_sublayer_with(
                 align,
                 Q4_TPC_MOE_VLM_CAP,
             );
-        if use_tpc_idx {
+        let use_mme_wave = gb.mme_wave()
+            && !fp8_routed
+            && !keep_cal
+            && wpfx.starts_with('L')
+            && crate::engine::mme_moe::mme_wave_bf16_eligible(spec, true, keep_cal, t);
+        if use_mme_wave {
+            let sr = buf(gb, format!("{lpfx}mlp_sr"), SynDataType::Bf16, &[hid, t]);
+            let meta_idx = trunk_layer(wpfx).unwrap_or(0) as u64;
+            let dense_mme_before = layer_node_start
+                .map(|start| gb.mme_nodes_since(start))
+                .unwrap_or_default();
+            crate::engine::mme_moe::append_wave_moe_bf16(
+                gb,
+                spec,
+                h2,
+                rid,
+                rw,
+                mo,
+                sr,
+                wpfx,
+                lpfx,
+                t,
+                meta_idx,
+                &dense_mme_before,
+            );
+            mo = sr;
+        } else if use_tpc_idx {
             let sr = buf(gb, format!("{lpfx}mlp_sr"), SynDataType::Bf16, &[hid, t]);
             append_tpc_indexed_experts(gb, spec, h2, rid, rw, mo, sr, wpfx, lpfx, t, fp8_routed);
             mo = sr;

@@ -231,6 +231,12 @@ impl Qwen4Engine {
             tower.apply_request_rope(&self.dev, rope_c, rope_s, theta, rot, None, 0)?;
             return Ok((None, 0.0, false));
         };
+        if !tower.is_host() {
+            // Card vision recipes run dense MME ops: disarm Wave MME before launching them.
+            if let Some(mme_rt) = self.mme_wave.as_mut() {
+                mme_rt.disarm(&self.dev)?;
+            }
+        }
 
         let dev = &self.dev;
         let (cache, drv) = (&self.cache, self.driver_version.as_str());

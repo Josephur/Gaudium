@@ -106,6 +106,18 @@ pub struct GraphBuilder {
     /// [fp8] The quantisable weight matrices of this graph are `fp8_143` (`engine/fp8_graph.rs`).
     /// A build-time switch only: the tensors and nodes it leads to are what the fingerprint covers.
     fp8_weights: bool,
+    /// [mme-wave] Routed MoE layers of this graph use `G2CF_MME_INDIRECT_V1` Wave MME scheduling
+    /// (`engine/mme_moe.rs`). Build-time switch only; emitted tensors/nodes/GC settings enter the
+    /// fingerprint automatically.
+    mme_wave: bool,
+    /// Shared persistent sections for Wave MME dynamic router (`rtr`, offset 0) and per-layer
+    /// metadata (`meta`, offset `l * 128`), plus the latest `rtr` tensor in the RMW chain so
+    /// every layer's router write is live and kept in-place in `mme_rtr_sec`.
+    mme_rtr_sec: Option<SectionId>,
+    mme_meta_sec: Option<SectionId>,
+    mme_rtr_cur: Option<TensorId>,
+    /// Batched M-to-N control dependency groups lowered via one `synNodeDependencySet` each.
+    dep_groups: Vec<(Vec<NodeId>, Vec<NodeId>)>,
 }
 
 /// Measurement switch: graph-compiler settings for the graphs of this process.
@@ -156,6 +168,11 @@ impl GraphBuilder {
             user_exec_group: None,
             node_exec_orders: Vec::new(),
             fp8_weights: false,
+            mme_wave: false,
+            mme_rtr_sec: None,
+            mme_meta_sec: None,
+            mme_rtr_cur: None,
+            dep_groups: Vec::new(),
         }
     }
 
@@ -182,6 +199,91 @@ impl GraphBuilder {
     /// [fp8] Whether the quantisable weight matrices of this graph are built as `fp8_143`.
     pub fn fp8_weights(&self) -> bool {
         self.fp8_weights
+    }
+
+    /// [mme-wave] Selects Wave MME routed-MoE graph lowering (`engine/mme_moe.rs`).
+    pub fn set_mme_wave(&mut self, enabled: bool) {
+        self.mme_wave = enabled;
+    }
+
+    /// [mme-wave] Whether this graph lowers routed MoE layers through Wave MME.
+    pub fn mme_wave(&self) -> bool {
+        self.mme_wave
+    }
+
+    /// Returns (creating once per graph) the shared persistent `(rtr_section, meta_section)` used
+    /// by Wave MME layers so every layer's `rtr` aliases offset 0 and every layer's `meta` sits
+    /// at its disjoint offset inside one section.
+    pub fn mme_wave_sections(&mut self) -> (SectionId, SectionId) {
+        let rtr = match self.mme_rtr_sec {
+            Some(id) => id,
+            None => {
+                let id = self.add_persistent_section(false);
+                self.mme_rtr_sec = Some(id);
+                id
+            }
+        };
+        let meta = match self.mme_meta_sec {
+            Some(id) => id,
+            None => {
+                let id = self.add_persistent_section(false);
+                self.mme_meta_sec = Some(id);
+                id
+            }
+        };
+        (rtr, meta)
+    }
+
+    /// Returns `(rtr_in, rtr_out)` chained in-place inside `mme_rtr_sec` at offset 0. The first
+    /// Wave MME layer in a graph creates persistent input `"mme_rtr_in"`; each subsequent layer
+    /// consumes the previous layer's `rtr_out` so Synapse preserves every layer's router update
+    /// in-place instead of demoting earlier writes to workspace scratch.
+    pub fn mme_wave_rtr_pair(&mut self, out_name: String, cap_i32: u64) -> (TensorId, TensorId) {
+        let (rtr_sec, _) = self.mme_wave_sections();
+        let rtr_in = match self.mme_rtr_cur {
+            Some(prev) => prev,
+            None => {
+                let t = self.add_tensor_in_section(
+                    "mme_rtr_in",
+                    SynDataType::Int32,
+                    &[cap_i32],
+                    rtr_sec,
+                    0,
+                );
+                self.mark_kept(t);
+                t
+            }
+        };
+        let rtr_out = self.add_tensor_in_section(
+            out_name,
+            SynDataType::Int32,
+            &[cap_i32],
+            rtr_sec,
+            0,
+        );
+        self.mark_kept(rtr_out);
+        self.mme_rtr_cur = Some(rtr_out);
+        (rtr_in, rtr_out)
+    }
+
+    /// Adds a batched control dependency ensuring all `blocking` nodes complete before any
+    /// `blocked` node executes (lowered via one `synNodeDependencySet` call).
+    pub fn add_dependencies(&mut self, blocking: &[NodeId], blocked: &[NodeId]) {
+        if !blocking.is_empty() && !blocked.is_empty() {
+            self.dep_groups.push((blocking.to_vec(), blocked.to_vec()));
+        }
+    }
+
+    /// Returns all `NodeId`s created at or after `start_node` whose GUID runs on the MME
+    /// (`"gemm"` or `"batch_gemm"`), used to insert control barriers before Wave MME planners.
+    pub fn mme_nodes_since(&self, start_node: usize) -> Vec<NodeId> {
+        self.nodes
+            .iter()
+            .enumerate()
+            .skip(start_node)
+            .filter(|(_, n)| n.guid == "gemm" || n.guid == "batch_gemm")
+            .map(|(i, _)| NodeId(i))
+            .collect()
     }
 
     /// Name of a tensor declared in this graph.
@@ -241,6 +343,14 @@ impl GraphBuilder {
             .collect();
         for d in &mut self.deps {
             *d = (NodeId(new_index[d.0 .0]), NodeId(new_index[d.1 .0]));
+        }
+        for (blk, bld) in &mut self.dep_groups {
+            for n in blk.iter_mut() {
+                *n = NodeId(new_index[n.0]);
+            }
+            for n in bld.iter_mut() {
+                *n = NodeId(new_index[n.0]);
+            }
         }
         for o in &mut self.node_exec_orders {
             o.0 = NodeId(new_index[o.0 .0]);
@@ -305,9 +415,16 @@ impl GraphBuilder {
         crate::verified::gc_reuse_off(self.no_persistent_reuse, self.kept_tensors())
     }
 
-    /// Compiles this graph with the graph-compiler setting `key` = `value` (see `gc_settings`).
+    /// Compiles this graph with the graph-compiler setting `key` = `value` (see `gc_settings`),
+    /// replacing any earlier value for the same key so repeated layer builders stay deduplicated.
     pub fn set_gc_setting(&mut self, key: impl Into<String>, value: impl Into<String>) {
-        self.gc_settings.push((key.into(), value.into()));
+        let key = key.into();
+        let value = value.into();
+        if let Some(existing) = self.gc_settings.iter_mut().find(|(k, _)| *k == key) {
+            existing.1 = value;
+        } else {
+            self.gc_settings.push((key, value));
+        }
     }
 
     pub fn set_graph_attr(&mut self, attr: SynGraphAttribute, value: u64) {
@@ -610,6 +727,20 @@ impl GraphBuilder {
             for (k, v) in &self.gc_settings {
                 h.update_str(k);
                 h.update_str(v);
+            }
+        }
+        if !self.dep_groups.is_empty() {
+            h.update_str("dep-groups");
+            h.update_u64(self.dep_groups.len() as u64);
+            for (blk, bld) in &self.dep_groups {
+                h.update_u64(blk.len() as u64);
+                for &n in blk {
+                    h.update_u64(n.0 as u64);
+                }
+                h.update_u64(bld.len() as u64);
+                for &n in bld {
+                    h.update_u64(n.0 as u64);
+                }
             }
         }
         h.finalize_hex()
@@ -1049,6 +1180,19 @@ impl GraphBuilder {
                 (api.syn_node_dependency_set)(graph, &b0, &b1, 1, 1)
             })?;
         }
+        for (blk, bld) in &self.dep_groups {
+            let b0: Vec<SynNodeId> = blk.iter().map(|n| node_ids[n.0]).collect();
+            let b1: Vec<SynNodeId> = bld.iter().map(|n| node_ids[n.0]).collect();
+            syn_check("synNodeDependencySet", unsafe {
+                (api.syn_node_dependency_set)(
+                    graph,
+                    b0.as_ptr(),
+                    b1.as_ptr(),
+                    b0.len() as u32,
+                    b1.len() as u32,
+                )
+            })?;
+        }
 
         let cname = CString::new(self.recipe_name.as_str())
             .map_err(|e| SynapseError::InvalidArg(e.to_string()))?;
@@ -1257,6 +1401,58 @@ impl CompiledRecipe {
     ) -> Result<(), SynapseError> {
         let prepared = self.prepare_launch(bindings)?;
         self.launch_prepared(dev, &prepared)
+    }
+
+    /// Serializes this live `self.handle` directly into a newly created private (`0700`) temporary
+    /// directory and reads back the exact bytes corresponding to the compiled recipe being launched
+    /// (avoiding both cache-file TOCTOU and predictable shared-temp-file races).
+    pub fn serialized_bytes(&self) -> Result<Vec<u8>, SynapseError> {
+        use std::os::unix::fs::DirBuilderExt;
+
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let pid = std::process::id();
+        let base = std::env::temp_dir();
+        let mut dir_path = None;
+        for attempt in 0..64u32 {
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0u128, |d| d.as_nanos());
+            let cand = base.join(format!("gaudium-mme-rec-{pid}-{seq}-{nanos}-{attempt}"));
+            match std::fs::DirBuilder::new().mode(0o700).create(&cand) {
+                Ok(()) => {
+                    dir_path = Some(cand);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(SynapseError::InvalidArg(format!(
+                        "create private temp dir for recipe serialization: {e}"
+                    )));
+                }
+            }
+        }
+        let guard = TempDirGuard(dir_path.ok_or_else(|| {
+            SynapseError::InvalidArg(
+                "failed to create unique private temp dir for recipe serialization".into(),
+            )
+        })?);
+        let tmp = guard.0.join("recipe.bin");
+        let cpath = CString::new(tmp.to_string_lossy().as_bytes())
+            .map_err(|e| SynapseError::InvalidArg(e.to_string()))?;
+        let st = unsafe { (self.api.syn_recipe_serialize)(self.handle, cpath.as_ptr()) };
+        if st != 0 {
+            syn_check("synRecipeSerialize", st)?;
+        }
+        std::fs::read(&tmp)
+            .map_err(|e| SynapseError::InvalidArg(format!("read serialized recipe: {e}")))
     }
 }
 

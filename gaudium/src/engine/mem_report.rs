@@ -805,6 +805,9 @@ pub fn qwen4_scratch_cat_part(name: &str, has_spec: bool) -> Option<(HbmCat, &'s
     {
         return Some((HbmCat::CatOther, "drafter"));
     }
+    if name == crate::engine::mme_moe::MME_WAVE_CTRL_BUF {
+        return Some((HbmCat::CatOther, "mme-wave"));
+    }
     if matches!(
         name,
         "ids" | "cursor" | "tokens" | "logits" | "a_in" | "a_out" | "cursor_out" | "emitted"
