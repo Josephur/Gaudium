@@ -63,7 +63,9 @@ else, and the engine only ever names its own planned buffers to it. The flight r
 reads, 48 counters of the compute sync manager (three per signal set, at fixed addresses), the one
 uncached load of the image. The firmware checks every address and
 length again (the device address range, the window's end) and refuses anything else. A refusal, a fault or a
-missed answer takes a core out of use until the device is closed; the model goes on unaffected.
+missed answer takes a core out of use until the device is closed; the model goes on unaffected. Every model
+load opens the device again (a switch, a reload after a park, a load after a failed one), and the cores are
+checked afresh then: a core that went out of use costs the rest of that load only.
 
 ## What it costs
 
@@ -110,8 +112,11 @@ four key channels, BF16 or FP8 keys), the share of the radar's summary table eac
 chunks never overlap another's), whether the watchdog and the mind reader can read a model's hidden rows
 (`it_wd_ok`, `it_probes_ok`, `it_probes_take`: BF16 rows, a hidden size and a row stride the firmware takes) and
 whether a step is given to a core (`it_step_ok`, `it_step_give`: it fits, and names rows). A core that a refused
-request took out of use counts as not answering at the next load; a configuration the firmware still refuses
-fails the load with its answer.
+request took out of use stays out (`nc_failed_stays_out`) until the device closes, and counts as not answering
+for a feature that starts later in the same load; a configuration the firmware refuses at the start fails that
+load with its answer, and the next load checks and configures the core again. A refusal stays a fault of the
+core, not an answer: the firmware forgets its old configuration before it checks a new one, so a core whose
+configuration was refused does no work for any feature.
 
 Not verified, tested instead: the firmware itself (C, checked by the scenario files under two emulators and by
 `--nic-selftest` on the card), the runtime settings and the JSON patch, the mapping of device blocks, threads.
