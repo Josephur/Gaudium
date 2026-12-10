@@ -5,11 +5,11 @@
 //! | option | meaning |
 //! |---|---|
 //! | `--context-radar` | a NIC core keeps a summary of every chunk of the context and scores each decode step's queries against them |
-//! | `--context-radar-layer <l>` | the full-attention layer whose keys and queries the radar reads |
+//! | `--context-radar-layer <l>` | the full-attention layer (on a looped trunk: the application of a global layer) whose keys and queries the radar reads |
 //! | `--mind-reader <probes file>` | a NIC core runs the file's linear probes on the hidden state of every generated token, for every model the file fits |
 //! | `--mind-reader <model id>=<probes file>` | the probes of one model (repeatable; before or beside the file for every model) |
 //! | `--tap-capture <dir>` | write the tapped step tensors of every decode step to `<dir>/taps.bin` (a tool for choosing layers and training probes; needs no firmware) |
-//! | `--tap-capture-tensors <a,b,..>` | the step tensors to capture (`L<l>_out`: a layer's output rows; `L<l>_qb`: an attention layer's query block) |
+//! | `--tap-capture-tensors <a,b,..>` | the step tensors to capture (`L<l>_out`: a layer's output rows; `L<l>_qb`: an attention layer's query block; `A<a>_out` / `A<a>_qb`: the same of application `a` of a looped trunk) |
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -80,9 +80,11 @@ pub enum TapKind {
     Query,
 }
 
-/// The layer and kind of the step tensor `name` (`L<l>_out` or `L<l>_qb`).
+/// The unit and kind of the step tensor `name`: `L<l>_out` or `L<l>_qb` (a layer of a plain
+/// stack), `A<a>_out` or `A<a>_qb` (an application of a looped block). Which of the two a model
+/// has is its tap description's (`engine::insight::TapModel::tensor_name`).
 pub fn parse_tensor(name: &str) -> Option<(u64, TapKind)> {
-    let rest = name.strip_prefix('L')?;
+    let rest = name.strip_prefix('L').or_else(|| name.strip_prefix('A'))?;
     let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
     let layer: u64 = rest[..digits].parse().ok()?;
     match &rest[digits..] {
@@ -156,7 +158,7 @@ impl FrontOptions {
             _ => {
                 for t in value.split(',') {
                     if parse_tensor(t).is_none() {
-                        return Err(format!("{CAPTURE_TENSORS_FLAG}: '{t}' is not L<layer>_out or L<layer>_qb"));
+                        return Err(format!("{CAPTURE_TENSORS_FLAG}: '{t}' is not L<layer>_out, L<layer>_qb, A<application>_out or A<application>_qb"));
                     }
                     if !self.o.capture_tensors.iter().any(|x| x == t) {
                         self.o.capture_tensors.push(t.to_string());
@@ -429,5 +431,10 @@ mod tests {
         assert_eq!(parse_tensor("L_out"), None);
         assert_eq!(parse_tensor("s0_L3_qb"), None);
         assert_eq!(parse_tensor("L3_P"), None);
+        // the applications of a looped trunk
+        assert_eq!(parse_tensor("A35_qb"), Some((35, TapKind::Query)));
+        assert_eq!(parse_tensor("A47_out"), Some((47, TapKind::Hidden)));
+        assert_eq!(parse_tensor("s0_A3_qb"), None);
+        assert_eq!(parse_tensor("A_out"), None);
     }
 }

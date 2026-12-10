@@ -114,7 +114,9 @@ radar's shape and the model's query blocks and key elements (`rd_take`, `rd_shap
 four key channels, BF16 or FP8 keys), the share of the radar's summary table each lane owns (`rd_lane_cap`, `rd_lane_chunk`: one lane's
 chunks never overlap another's), whether the watchdog and the mind reader can read a model's hidden rows
 (`it_wd_ok`, `it_probes_ok`, `it_probes_take`: BF16 rows, a hidden size and a row stride the firmware takes) and
-whether a step is given to a core (`it_step_ok`, `it_step_give`: it fits, and names rows). A core that a refused
+whether a step is given to a core (`it_step_ok`, `it_step_give`: it fits, and names rows), and whether a step's
+tokens extend the context the radar's summaries are of (`it_ctx_continues`: a step that starts past its end
+never does, so `rd_keep` never keeps a summary of text at another position). A core that a refused
 request took out of use stays out (`nc_failed_stays_out`) until the device closes, and counts as not answering
 for a feature that starts later in the same load; a configuration the firmware refuses at the start fails that
 load with its answer, and the next load checks and configures the core again. A refusal stays a fault of the

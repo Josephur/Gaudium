@@ -188,6 +188,14 @@ def it_step_give(+trows: Nat, +n: Nat, +limit: Nat) -> Bool:
 def it_final_rows(+n: Nat, +in_place: Nat) -> Nat:
   Nat.min(n, in_place)
 
+# Whether a step whose first accepted row is at context position `cursor` continues the tokens
+# the radar's summaries of its lane were made from (`len` of them, from position 0): it starts
+# inside them or right behind them. A step past their end (after steps that gave no readout)
+# leaves them as they are: a token put at another position than its own would let `rd_keep`
+# keep a summary of text the next prompt does not hold there.
+def it_ctx_continues(+len: Nat, +cursor: Nat) -> Bool:
+  Nat.is_le(cursor, len)
+
 # ============================================================================
 # 4. Which buffer a batched launch writes
 # ============================================================================
@@ -426,6 +434,37 @@ law it_final_rows_all_in_place:
 
 def it_final_rows_all_in_place(n):
   G.g_nat_le_min(n, n, n, L.nat_le_refl(n), L.nat_le_refl(n))
+
+# promise: a step that starts past the end of the tokens the radar's summaries were made from never extends them.
+# harm: a token stored at a position before its own would make the next request keep summaries of text its prompt does not hold there.
+# catches: every step extends the tokens (it_ctx_continues constant True{})
+law it_ctx_gap_never_extends:
+  for +l: Nat
+  for +k: Nat
+  {it_ctx_continues(l, Nat.add(l, 1n+k)) == False{} : Bool}
+
+def it_ctx_gap_never_extends(l, k):
+  G.g_nat_le_add_succ_false(l, k)
+
+# promise: a step that starts right behind the tokens the radar's summaries were made from extends them.
+# catches: only a step inside the tokens continues them (it_ctx_continues gives Nat.is_lt(cursor, len))
+law it_ctx_next_extends:
+  for +l: Nat
+  {it_ctx_continues(l, l) == True{} : Bool}
+
+def it_ctx_next_extends(l):
+  L.nat_le_refl(l)
+
+# promise: a step that starts inside the tokens the radar's summaries were made from replaces them from its first row on.
+# harm: tokens behind the step's first row that the step rewrote would stay in the context, and the next request could keep summaries of text it does not hold there.
+# catches: only a step right behind the tokens continues them (it_ctx_continues gives Nat.is_eq(cursor, len))
+law it_ctx_inside_continues:
+  for +l: Nat
+  for +k: Nat
+  {it_ctx_continues(Nat.add(Nat.add(l, 1n), k), l) == True{} : Bool}
+
+def it_ctx_inside_continues(l, k):
+  L.nat_le_add_add(l, 1n, k)
 
 # promise: a batched launch writes a buffer of its loop's ring.
 # harm: a launch would be bound to a buffer the plan does not hold, or the freshness rule would be given a ring the launches do not follow.

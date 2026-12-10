@@ -272,3 +272,21 @@ fn a_batched_step_reports_each_lane_its_own_rows() {
     // a row past the slot's own is never given
     assert_eq!(core_rows(r0[1], 4, &[0, 4]), vec![8]);
 }
+
+#[test]
+fn the_radar_context_keeps_every_token_at_its_own_position() {
+    // a prompt of three tokens, then a step at its end: the token is appended
+    let mut ctx = vec![10, 11, 12];
+    ctx_step(&mut ctx, 3, &[13]);
+    assert_eq!(ctx, [10, 11, 12, 13]);
+    // the step at position 4 gave no readout; the one at 5 does not continue the tokens, which
+    // stay as they were (before the fix its token went to position 4)
+    ctx_step(&mut ctx, 5, &[15]);
+    assert_eq!(ctx, [10, 11, 12, 13]);
+    // a step right behind them continues them, its accepted rows in order
+    ctx_step(&mut ctx, 4, &[14, 15, 16]);
+    assert_eq!(ctx, [10, 11, 12, 13, 14, 15, 16]);
+    // a step inside them (a final token read again) replaces them from its first row on
+    ctx_step(&mut ctx, 6, &[26, 27]);
+    assert_eq!(ctx, [10, 11, 12, 13, 14, 15, 26, 27]);
+}

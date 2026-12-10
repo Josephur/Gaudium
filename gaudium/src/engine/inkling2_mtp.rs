@@ -1483,7 +1483,9 @@ pub(super) struct MtpState {
     ctx_recipes: HashMap<u64, CompiledRecipe>,
     /// Prepared context launches: `(lane, rows, decode)` (a decode launch reads the verify's taps,
     /// a prefill launch the tile's row buffers).
-    ctx_prepared: HashMap<(usize, u64, bool), PreparedLaunch>,
+    /// By `(lane, rows, decode, slot)`: a decode pass reads the step taps' slot buffer the
+    /// verify step wrote (`slot` 0 without taps, and for a prefill tile).
+    ctx_prepared: HashMap<(usize, u64, bool, u64), PreparedLaunch>,
     blk: BTreeMap<u64, (CompiledRecipe, PreparedLaunch)>,
     blk_samp: BTreeMap<u64, (CompiledRecipe, PreparedLaunch)>,
     /// Column of `mt_c3` that holds the Markov context of the next block (the last committed
@@ -1700,14 +1702,15 @@ impl Inkling2Engine {
             self.mtp_mut().ctx_recipes.insert(t, r);
         }
         let lane = self.mtp_ref().lane;
-        if self.mtp_ref().ctx_prepared.contains_key(&(lane, t, decode)) {
+        let slot = if decode { self.step_slot_written() } else { 0 };
+        if self.mtp_ref().ctx_prepared.contains_key(&(lane, t, decode, slot)) {
             return Ok(());
         }
         let mut pool = self.mtp_pool();
         let taps = self.mtp_ref().taps;
         for (j, tap) in taps.iter().enumerate() {
             let addr = if decode {
-                self.step_act_addr[&tap.step_name()].0
+                self.step_tensor_written(&tap.step_name())
             } else {
                 match *tap {
                     MtpTap::Source(s) => self.src_buf(s),
@@ -1729,7 +1732,7 @@ impl Inkling2Engine {
         let prepared = r
             .prepare_launch(&exact)
             .map_err(|e| format!("prepare drafter context T={t}: {e}"))?;
-        self.mtp_mut().ctx_prepared.insert((lane, t, decode), prepared);
+        self.mtp_mut().ctx_prepared.insert((lane, t, decode, slot), prepared);
         Ok(())
     }
 
@@ -1740,9 +1743,10 @@ impl Inkling2Engine {
         let tc = Instant::now();
         self.mtp_ensure_ctx(t, decode)?;
         let compile_ms = tc.elapsed().as_secs_f64() * 1000.0;
+        let slot = if decode { self.step_slot_written() } else { 0 };
         let st = self.mtp_ref();
         st.ctx_recipes[&t]
-            .launch_prepared(&self.dev, &st.ctx_prepared[&(st.lane, t, decode)])
+            .launch_prepared(&self.dev, &st.ctx_prepared[&(st.lane, t, decode, slot)])
             .map_err(|e| format!("launch drafter context T={t}: {e}"))?;
         Ok(compile_ms)
     }

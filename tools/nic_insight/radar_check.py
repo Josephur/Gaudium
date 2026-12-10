@@ -81,6 +81,8 @@ def main(cap_dir, model_dir, needle_dir, chunk_tokens=32):
                  "cache cannot be computed from it. Capture with the BF16 K/V cache.")
     tok = Tokens(model_dir)
     layers = sorted(l for _, kind, l in cap.tensors if kind == 1)
+    # the query block's name: `L<l>_qb` (a layer), `A<a>_qb` (an application of a looped trunk)
+    qname = {l: name for name, kind, l in cap.tensors if kind == 1}
     prompts = sorted(glob.glob(f"{needle_dir}/*.txt"))
     res = {l: {"att_rank": [], "rad_rank": [], "top1": [], "top3": [], "rho": [], "att_share": []} for l in layers}
     for ri, req in enumerate(cap.requests):
@@ -97,7 +99,7 @@ def main(cap_dir, model_dir, needle_dir, chunk_tokens=32):
         for l in layers:
             keys = req["keys"][l].astype(np.float32)                      # [pos][nkv][dh]
             for st in req["steps"]:
-                q = st["data"].get(f"L{l}_qb")                            # [rows][nkv][gq][dh]
+                q = st["data"].get(qname[l])                              # [rows][nkv][gq][dh]
                 if q is None:
                     continue
                 valid = int(st["cursor"])                                  # positions before this step's rows

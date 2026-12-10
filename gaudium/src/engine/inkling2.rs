@@ -93,6 +93,17 @@ mod readout;
 // Parallel lanes (`--parallel N`) batched step / MTP runtime and per-lane arenas.
 #[path = "inkling2_lanes.rs"]
 mod lanes;
+// The step taps of the NIC-core features and the capture (`engine/insight/`).
+#[path = "inkling2_insight.rs"]
+mod insight_rt;
+
+/// The description of an Inkling 2 model's step tensors for the shared step taps
+/// (`engine/insight/`), with BF16 or FP8 K / V: a unit is an application of the looped trunk.
+pub fn tap_model(spec: &ModelSpec, kv_fp8: bool) -> Result<crate::engine::insight::TapModel, String> {
+    let mut d = IkDims::from_spec(spec, 1)?;
+    d.kv_fp8 = kv_fp8;
+    Ok(insight_rt::tap_model(&d))
+}
 
 /// Largest expert count and top-K supported by the Inkling 2 routed MoE kernels.
 pub const IK_RO_MAX_NE: u64 = 512;
@@ -276,6 +287,9 @@ pub struct IkDims {
     pub n_apps: usize,
     /// Sources a prefill tile keeps in their buffers until it ends (the drafter's taps).
     pub keep_srcs: Vec<usize>,
+    /// The step taps this load asks for (`engine/insight/`): their tensors are given slot
+    /// buffers, and the batched step keeps them persistent. `None`: every feature is off.
+    pub insight: Option<crate::engine::insight::Want>,
 }
 
 impl IkDims {
@@ -338,7 +352,28 @@ impl IkDims {
             kv_p_mul: 1.0,
             n_apps,
             keep_srcs: Vec::new(),
+            insight: None,
         })
+    }
+
+    /// Whether the step taps read the step tensor `name` (`A<a>_out`, `A<a>_qb`).
+    pub fn tapped(&self, name: &str) -> bool {
+        self.insight.as_ref().is_some_and(|w| w.tensors.iter().any(|t| t == name))
+    }
+
+    /// The part of a batched step's recipe name that says which of its tensors the taps keep
+    /// (empty without taps: the recipes of a load without them are unchanged).
+    pub fn tap_tag(&self) -> String {
+        let Some(w) = &self.insight else { return String::new() };
+        let mut tag = String::from("_NC");
+        for t in &w.tensors {
+            match crate::nic::options::parse_tensor(t) {
+                Some((a, crate::nic::options::TapKind::Hidden)) => tag.push_str(&format!("o{a}")),
+                Some((a, crate::nic::options::TapKind::Query)) => tag.push_str(&format!("q{a}")),
+                None => {}
+            }
+        }
+        tag
     }
 
     pub fn with_routed(mut self, routed: bool, layer_fmt: Vec<packer::IkExpertFmt>) -> Self {
@@ -1716,7 +1751,9 @@ fn build_mem_report_with_lanes(
     r.add_map(HbmCat::CatScratch, &p.pf_scratch, |_| "prefill-scratch");
     let has_spec = drafter.is_some() || step_rows > 1;
     let step_part = if has_spec { "verify" } else { "activations" };
-    r.add_map(HbmCat::CatOther, &p.step_acts, |_| step_part);
+    r.add_map(HbmCat::CatOther, &p.step_acts, |n| {
+        crate::engine::mem_report::tap_part(n).unwrap_or(step_part)
+    });
     let pf_x = align256(p.pf_x_bytes);
     for _ in 0..p.pf_bufs {
         r.add(HbmCat::CatOther, "prefill", "prefill state buffer", pf_x);
@@ -1753,7 +1790,9 @@ fn build_mem_report_with_lanes(
         );
     }
     if let Some(lp) = lane_plan {
-        r.add_map(HbmCat::CatOther, &lp.batched_shared_acts, |_| "lanes");
+        r.add_map(HbmCat::CatOther, &lp.batched_shared_acts, |n| {
+            crate::engine::mem_report::tap_part(n).unwrap_or("lanes")
+        });
         r.set_source(
             "lanes",
             format!(
@@ -1768,6 +1807,16 @@ fn build_mem_report_with_lanes(
         );
     }
     r.add(HbmCat::CatOther, "workspace", "shared recipe workspace", ws);
+    if let Some(w) = &d.insight {
+        r.set_source(
+            "step-taps",
+            format!(
+                "NIC-core step taps: {} buffers of {} for the readers, the radar's summaries, the probes' weights",
+                crate::engine::insight::tap_slots(),
+                w.tensors.join(", ")
+            ),
+        );
+    }
     r.set_source(
         "target",
         format!(
@@ -1873,6 +1922,9 @@ struct IkPlan {
     pf_x_bytes: u64,
     pf_bufs: usize,
     pf_ids_bytes: u64,
+    /// The step taps' buffers among `step_acts` that a NIC core reads, with their bytes
+    /// (`insight::plan`; empty without taps).
+    tap_lens: crate::engine::insight::CoreRead,
 }
 
 /// Bytes of a dense tensor of `elem_bytes`-byte elements: its extent one dimension at a time
@@ -2011,6 +2063,11 @@ impl IkPlan {
         }
         // the enqueue-ahead step's second cursor (its first step reads `cursor`)
         p.step_acts.insert("cursor_b".to_string(), CURSOR_BYTES);
+        // step taps: the slot buffers of every tapped tensor, the radar's summaries and the
+        // probes' weights (the one-row and the verify step share their buffers by name)
+        if let Some(w) = &d.insight {
+            p.tap_lens = crate::engine::insight::plan(w, &insight_rt::tap_model(d), &mut p.step_acts, true)?;
+        }
         // Every buffer `record` puts in the ledger (and the rings once more, for the copy prefix
         // reuse keeps), counted as the plan allocates it: the verified core refuses a plan whose
         // total overflows u64, so recording it later cannot.
@@ -2240,6 +2297,11 @@ pub struct Inkling2Engine {
     cal: Option<crate::engine::fp8_graph::ActCalibrator>,
     /// Multi-lane batched decode runtime (`None` when `--parallel 1`).
     lanes: Option<lanes::IkLaneRt>,
+    /// The step taps (`--context-radar`, `--mind-reader`, `--circuit-breaker-nic`,
+    /// `--tap-capture`; `None`: all off). Its readers stop before `dev` drops.
+    insight: Option<insight_rt::IkTaps>,
+    /// `--circuit-breaker`: the watcher of the single stream's request now running.
+    breaker: Option<Arc<crate::circuit_breaker::Breaker>>,
 
     // Reusable pinned host staging buffer (must drop before `dev`)
     stage_io: PinnedBuf,
@@ -2308,6 +2370,7 @@ fn select_tile_for_ws(
     has_dev: bool,
     check_single_fit: &dyn Fn(u64) -> Result<(), String>,
     verbose: bool,
+    insight: Option<&crate::engine::insight::Want>,
 ) -> Result<
     (
         u64,
@@ -2331,6 +2394,7 @@ fn select_tile_for_ws(
         if let Some(n) = apps_cut {
             d.n_apps = n.clamp(1, d.apps.len());
         }
+        d.insight = insight.cloned();
         // the drafter: its taps stay in the prefill tile's buffers, its state is planned here
         let mtp_geo = match mtp_cfg {
             Some(c) => {
@@ -2899,6 +2963,15 @@ impl Inkling2Engine {
         if let Some(n) = apps_cut {
             head_dims.n_apps = n.clamp(1, head_dims.apps.len());
         }
+        // step taps: what the NIC-core features and the capture ask of this load (a plan without
+        // a device plans the buffers as if the cores answered)
+        let tap_want = insight_rt::want(
+            &head_dims,
+            max_ctx,
+            lanes_n,
+            dev_opt.as_ref(),
+            cfg.probes_file.as_deref(),
+        )?;
         let mut head = build_head_graph(&head_dims, &elf_hashes)
             .compile(Arc::clone(&api), &cache, &driver_version)
             .map_err(|e| format!("compile head: {e}"))?;
@@ -2969,6 +3042,7 @@ impl Inkling2Engine {
                     dev_opt.is_some(),
                     &check_single_fit,
                     cfg.verbose,
+                    tap_want.as_ref(),
                 )?;
             snap_on = next_snap_after_tile;
             let prefill_tile = tile;
@@ -3433,6 +3507,8 @@ impl Inkling2Engine {
         for (name, &bytes) in &plan.step_acts {
             step_act_addr.insert(name.clone(), (suballoc(&mut act_arena, bytes)?, bytes));
         }
+        // step taps: each buffer a NIC core reads lies in one of its address windows
+        insight_rt::place_pairs(&plan.tap_lens, &mut step_act_addr)?;
         let mut pf_scratch = BTreeMap::new();
         for (name, &bytes) in &plan.pf_scratch {
             pf_scratch.insert(name.clone(), suballoc(&mut act_arena, bytes)?);
@@ -3491,6 +3567,8 @@ impl Inkling2Engine {
                     shared_acts.insert(name.clone(), (suballoc(&mut bsa, bytes)?, bytes));
                 }
             }
+            insight_rt::place_pairs(&lp.tap_lens, &mut shared_acts)
+                .map_err(|e| format!("lanes: {e}"))?;
 
             let mut bufs = Vec::with_capacity(lanes_n);
             for lane in 0..lanes_n {
@@ -4044,6 +4122,8 @@ impl Inkling2Engine {
                 .fp8_calibrate
                 .then(crate::engine::fp8_graph::ActCalibrator::new),
             lanes: lanes_rt,
+            insight: None,
+            breaker: None,
             stage_io,
             vision,
             weights_addr,
@@ -4063,6 +4143,10 @@ impl Inkling2Engine {
         let post_init: Result<(), String> = (|| {
             let prepared = engine.prepare_step(&step1)?;
             engine.step_recipes.insert((1, 1), (step1, prepared));
+            // step taps: the features' threads start once the buffers are sealed
+            if let Some(w) = engine.dims.insight.clone() {
+                engine.insight = Some(insight_rt::build(&engine, &w, cfg.verbose)?);
+            }
             if engine.samp_ready {
                 engine.write_i32_scalar(
                     engine.step_act_addr[crate::engine::sampler::SAMP_RSEL].0,
@@ -4363,6 +4447,17 @@ impl Inkling2Engine {
         r: &CompiledRecipe,
         parity: usize,
     ) -> Result<PreparedLaunch, String> {
+        self.prepare_step_slot(r, parity, |_| {})
+    }
+
+    /// [`Self::prepare_step_parity`] with `bind` applied to the pool last (the step taps bind
+    /// their slot's buffers).
+    fn prepare_step_slot(
+        &self,
+        r: &CompiledRecipe,
+        parity: usize,
+        bind: impl FnOnce(&mut BTreeMap<String, u64>),
+    ) -> Result<PreparedLaunch, String> {
         let mut pool = BTreeMap::new();
         for (k, &v) in &self.weights_addr {
             pool.insert(k.clone(), v);
@@ -4389,6 +4484,7 @@ impl Inkling2Engine {
             pool.insert("tokens".into(), ids);
             pool.insert("cursor".into(), cursor_b);
         }
+        bind(&mut pool);
         let exact = select_exact_bindings(r, &pool)?;
         r.prepare_launch(&exact)
             .map_err(|e| format!("prepare decode step launch: {e}"))
@@ -4523,8 +4619,8 @@ impl Inkling2Engine {
         let mut p = 0usize;
         let mut eos = false;
         let mut cancel = false;
-        // (parity, bucket) of each queued step, oldest first
-        let mut flights: std::collections::VecDeque<(usize, u64)> =
+        // (parity, bucket, the taps' launch, cursor) of each queued step, oldest first
+        let mut flights: std::collections::VecDeque<(usize, u64, Option<insight_rt::Launch>, u64)> =
             std::collections::VecDeque::new();
         let res = (|| -> Result<(), String> {
             loop {
@@ -4551,17 +4647,10 @@ impl Inkling2Engine {
                     }
                     // reuse: every launched row is written, collected or not
                     self.reuse.will_write(cursor_val + 1);
-                    let (recipe, prep) = if sampled {
-                        (
-                            &self.step_samp_recipes[&(1, bucket)].0,
-                            &self.step_samp_fb[&(1, bucket)][p],
-                        )
-                    } else {
-                        (
-                            &self.step_recipes[&(1, bucket)].0,
-                            &self.step_fb[&(1, bucket)][p],
-                        )
-                    };
+                    // step taps: the launch is counted before it is submitted
+                    let pick = self.step_pick(1, bucket, sampled, Some(p))?;
+                    let tl = insight_rt::last(self);
+                    let (recipe, prep) = self.step_launch(pick);
                     let (d, lmax) = (&self.dims, self.max_ctx);
                     self.live
                         .launch_begin_with(readout::step_key(1, bucket, None), || {
@@ -4576,21 +4665,24 @@ impl Inkling2Engine {
                     events[p]
                         .record_compute(&self.dev)
                         .map_err(|e| format!("record step event: {e}"))?;
-                    flights.push_back((p, bucket));
+                    flights.push_back((p, bucket, tl, cursor_val));
                     p ^= 1;
                     launched += 1;
                 }
-                let Some((fp, _bucket)) = flights.pop_front() else {
+                let Some((fp, _bucket, tl, cursor_val)) = flights.pop_front() else {
                     break;
                 };
                 if cancel {
-                    flights.push_front((fp, _bucket));
+                    flights.push_front((fp, _bucket, tl, cursor_val));
                     break;
                 }
                 events[fp]
                     .synchronize()
                     .map_err(|e| format!("wait decode step {steps}: {e}"))?;
                 let tok = self.read_i32_scalar(tok_out[fp])?;
+                // the step read the token before it (the first one, or the last step's)
+                let tok_in = generated.last().copied().unwrap_or(first_tok);
+                insight_rt::step(self, insight_rt::Path::K0, tl, 1, cursor_val, &[tok_in], &[tok])?;
                 steps += 1;
                 budget.record_emitted(1);
                 generated.push(tok);
@@ -4830,14 +4922,18 @@ impl Inkling2Engine {
             .map_err(|e| format!("read logits D2H: {e}"))?;
         let raw = &self.stage_io.as_slice()[..bytes];
         let cap = self.dims.logit_softcap;
-        let mut bf16 = Vec::with_capacity(vocab);
-        for &ch in raw.as_chunks::<2>().0 {
-            let bits = u16::from_le_bytes(ch);
-            if cap > 0.0 {
-                let x = crate::fp8::bf16_to_f32(bits);
-                bf16.push(crate::fp8::f32_to_bf16_rne((x / cap).tanh() * cap));
-            } else {
-                bf16.push(bits);
+        let mut bf16: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|&ch| u16::from_le_bytes(ch)).collect();
+        // `--circuit-breaker`: a NaN or an infinity in a row the host read ends the request (the
+        // row as the card wrote it: the soft cap below would turn an infinity into the cap)
+        if let Some(crate::circuit_breaker::Verdict::End(msg)) =
+            self.breaker.as_ref().map(|b| b.logits(&bf16, u64::from(seq_pos)))
+        {
+            return Err(msg);
+        }
+        if cap > 0.0 {
+            for bits in &mut bf16 {
+                let x = crate::fp8::bf16_to_f32(*bits);
+                *bits = crate::fp8::f32_to_bf16_rne((x / cap).tanh() * cap);
             }
         }
         let dev_sp = self.dev_sample_params(params);
@@ -4904,6 +5000,8 @@ impl Inkling2Engine {
         self.dev
             .copy_h2d_pinned_batch_sync(&self.stage_io, &[(0, rows * 4, ids), (coff, 4, cur)])
             .map_err(|e| format!("write step inputs H2D: {e}"))?;
+        // step taps: the launch is counted before it is submitted (the caller reports the step)
+        let pick = self.step_pick(rows as u64, bucket, sampled, None)?;
         if mark {
             // readout: the byte model of this pass (built once per recipe shape)
             let (d, lmax, r) = (&self.dims, self.max_ctx, rows as u64);
@@ -4912,11 +5010,7 @@ impl Inkling2Engine {
                     readout::verify(d, lmax, r, bucket)
                 });
         }
-        let (recipe, prepared) = if sampled && self.samp_ready {
-            &self.step_samp_recipes[&(rows as u64, bucket)]
-        } else {
-            &self.step_recipes[&(rows as u64, bucket)]
-        };
+        let (recipe, prepared) = self.step_launch(pick);
         recipe
             .launch_prepared(&self.dev, prepared)
             .map_err(|e| format!("launch decode step (cursor={cursor}, {rows} rows): {e}"))?;
@@ -4945,6 +5039,15 @@ impl Inkling2Engine {
     ) -> Result<i32, String> {
         let sampled_card = params.temperature > 0.0 && self.samp_ready;
         let tok = self.run_rows(&[tok], cursor, bucket, true, sampled_card)?[0];
+        // after a circuit breaker's nudge the host samples the row, hotter (not with the card's
+        // sampler, whose parameters are on the card)
+        let nudges = self.breaker.as_ref().map_or(0, |b| b.nudges());
+        if nudges > 0 && !sampled_card {
+            let mut p = params.clone();
+            p.temperature = crate::circuit_breaker::nudged(p.temperature, 1.0, nudges).0;
+            let logits = self.step_act_addr["logits"].0;
+            return self.sample_from_logits(logits, &p, cursor as u32);
+        }
         if params.temperature > 0.0 && !self.samp_ready {
             let logits = self.step_act_addr["logits"].0;
             self.sample_from_logits(logits, params, cursor as u32)
@@ -4990,6 +5093,7 @@ impl Inkling2Engine {
             self.ensure_step(rows as u64, bucket)?;
             let t0 = Instant::now();
             let got = self.run_rows(&generated[b..b + rows], cursor, bucket, false, false)?;
+            insight_rt::stray(self);
             pass_ms += t0.elapsed().as_secs_f64() * 1000.0;
             let logits = self.read_step_logits(rows)?;
             for k in 0..rows {
@@ -5072,6 +5176,8 @@ impl Inkling2Engine {
                 let b1 = step_bucket((cursor + 1).div_ceil(IK_CHUNK), self.max_chunks);
                 self.ensure_step_mode(1, b1, sampled_card)?;
                 let tok = self.run_step(generated[gi], cursor, b1, params)?;
+                let tl = insight_rt::last(self);
+                insight_rt::step(self, insight_rt::Path::K0, tl, 1, cursor, &[generated[gi]], &[tok])?;
                 out.launches += 1;
                 budget.record_emitted(1);
                 generated.push(tok);
@@ -5137,6 +5243,7 @@ impl Inkling2Engine {
             }
             let t_v = Instant::now();
             let mut got = self.run_rows(&toks, cursor, bucket, !use_mtp, sampled_card)?;
+            let tl = insight_rt::last(self);
             if params.temperature > 0.0 && !sampled_card {
                 // host-sampler fallback when on-card sampler kernels are absent
                 for r in 0..=n_drafts {
@@ -5176,6 +5283,9 @@ impl Inkling2Engine {
                     break;
                 }
             }
+            // step taps: the verify step's emitted rows (each read the token before it)
+            let e = emitted as usize;
+            insight_rt::step(self, insight_rt::Path::Verify, tl, rows as u64, cursor, &toks[..e], &got[..e])?;
             // readout: the drafter's context pass was queued behind the verify; the step's tokens
             // are out, so it is synchronised before the step closes (its bytes are charged to this
             // step, and its time with them)
@@ -5252,7 +5362,27 @@ impl Inkling2Engine {
             }
         }
         let is_eos = |tok: i32| eos_ids.contains(&tok);
-        let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+        // `--circuit-breaker`: the request's watcher; a request it ends stops as a cancelled one
+        // does (after its last synced launch), and its tokens go through the loop detector
+        self.breaker = crate::circuit_breaker::Breaker::begin();
+        let breaker = self.breaker.clone();
+        let is_cancelled = || {
+            cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                || breaker.as_ref().is_some_and(|b| b.ended())
+        };
+        let mut watched = |tok: i32| match &breaker {
+            Some(b) if b.ended() => {}
+            Some(b) if matches!(b.token(tok), crate::circuit_breaker::Verdict::End(_)) => {}
+            _ => on_token(tok),
+        };
+        // step taps: the request's prompt, before its prefill writes the caches (also a request
+        // that asks for no readout)
+        if let Err(e) =
+            insight_rt::begin_request_on(self, 0, prompt_ids, params.insight.clone(), breaker.clone())
+        {
+            self.breaker = None;
+            return Err(e);
+        }
 
         let method_label = self.live_method_label(params);
         self.live
@@ -5264,10 +5394,27 @@ impl Inkling2Engine {
             &mut budget,
             &is_eos,
             &is_cancelled,
-            &mut on_token,
+            &mut watched,
             &method_label,
         );
         self.live.end_request();
+        let res = match (res, insight_rt::end_request_on(self, 0)) {
+            (Ok(r), Err(e)) => Err(e).map(|()| r),
+            (r, _) => r,
+        };
+        // a request the breaker ended fails with its reason; a failure it did not cause is
+        // recorded as the guard's fault event
+        let res = match (&breaker, res) {
+            (Some(b), Ok(_)) if b.ended() => {
+                Err(b.why().unwrap_or_else(|| "circuit breaker".into()))
+            }
+            (Some(b), Err(e)) if !b.ended() => {
+                b.fault(&e);
+                Err(e)
+            }
+            (_, r) => r,
+        };
+        self.breaker = None;
         // reuse: a drafter's last context launch may still be queued; its rows count as held
         // only once it is known to be in
         let res = res.and_then(|rep| self.sync_compute("end of request").map(|()| rep));
@@ -5318,6 +5465,10 @@ impl Inkling2Engine {
         let mut recipe_ms = 0.0f64;
         // vision: the tower runs first, its features land in the feature buffer
         self.ikv_run_tower()?;
+        // step taps: the rows taken over hold this prompt's keys
+        if start > 0 {
+            insight_rt::prefill_rows(self, start as u64);
+        }
         while pos < prompt_ids.len() {
             if is_cancelled() {
                 return Ok(None);
@@ -5395,6 +5546,8 @@ impl Inkling2Engine {
             }
             pos += tv as usize;
             self.reuse.rows_in(pos);
+            // step taps: the tile's key rows are in (synchronised above)
+            insight_rt::prefill_rows(self, pos as u64);
             // readout: the tile's launches (the last one also carries the prompt's readout)
             let (d, lmax, g) = (&self.dims, self.max_ctx, self.mtp.as_ref().map(|m| &m.g));
             let last = pos >= prompt_ids.len();
@@ -5569,6 +5722,9 @@ impl Inkling2Engine {
                 tok = self.run_step(id, i as u64, bucket, params)?;
                 self.live.prefill_progress(i as u64 + 1);
             }
+            // step taps: the prompt's rows went through the decode step unreported
+            insight_rt::stray(self);
+            insight_rt::prefill_rows(self, prompt_ids.len() as u64);
             (tok, 0.0)
         } else {
             match self.prefill_tiles(prompt_ids, start, params, is_cancelled)? {
@@ -5628,6 +5784,8 @@ impl Inkling2Engine {
         // for the plain loop (the K = 0 reference of `--compare-k0`, or teacher forcing) ----
         if crate::verified::ik_decode_runs_drafter(self.draft.is_some(), params.non_speculative)
             && params.force_tokens.is_none()
+            // a circuit breaker with nudges keeps its requests in the plain loop
+            && crate::circuit_breaker::fast_paths_kept()
             && !stopped_by_eos
             && !stopped_by_cancel
             && !generated.is_empty()
@@ -5681,6 +5839,7 @@ impl Inkling2Engine {
         // laws) ----
         let sampled = params.temperature > 0.0;
         let ahead = self.lanes.is_none()
+            && crate::circuit_breaker::fast_paths_kept()
             && !self.step_prefill
             && self.cal.is_none()
             && !stopped_by_eos
@@ -5763,6 +5922,7 @@ impl Inkling2Engine {
                 bucket = need;
             }
             let next_tok = self.run_step(cur_tok, cursor_val, bucket, params)?;
+            let tl = insight_rt::last(self);
             if keep_logits {
                 step_logits.push(self.read_step_logits(1)?);
             }
@@ -5780,6 +5940,9 @@ impl Inkling2Engine {
             } else {
                 next_tok
             };
+            // step taps: this step's row, with the token the next step reads (a forced one under
+            // teacher forcing)
+            insight_rt::step(self, insight_rt::Path::K0, tl, 1, cursor_val, &[cur_tok], &[next_tok])?;
             decode_steps += 1;
             budget.record_emitted(1);
             generated.push(next_tok);
@@ -6544,7 +6707,7 @@ mod tests {
 
         let (t_init, _, _, _, _, _, snap_init) = select_tile_for_ws(
             &spec, false, &layer_fmt, false, false, None, &None, false, false, None, 8192, 2, 8,
-            true, 2, 64, true, ws_min, free_hbm, true, &check_ok, false,
+            true, 2, 64, true, ws_min, free_hbm, true, &check_ok, false, None,
         )
         .unwrap();
         assert_eq!(t_init, 64);
@@ -6552,7 +6715,7 @@ mod tests {
 
         let (t_retry, _, _, _, _, lp_retry, snap_retry) = select_tile_for_ws(
             &spec, false, &layer_fmt, false, false, None, &None, false, false, None, 8192, 2, 8,
-            true, 2, 64, true, ws_compiled, free_hbm, true, &check_ok, false,
+            true, 2, 64, true, ws_compiled, free_hbm, true, &check_ok, false, None,
         )
         .unwrap();
         assert_eq!(t_retry, 32);

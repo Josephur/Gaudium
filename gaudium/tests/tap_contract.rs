@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 use gaudium::core::kv_cache::KvDtype;
 use gaudium::engine::insight::{self, Unit, PENDING};
-use gaudium::engine::qwen3;
+use gaudium::engine::{inkling2, qwen3};
 use gaudium::model_spec::{ModelFamily, ModelSpec};
 
 const ALL: [ModelFamily; 8] = [
@@ -115,6 +115,36 @@ fn assert_described(label: &str, family: ModelFamily, spec: &ModelSpec) {
     }
 }
 
+fn inkling2_mini_spec() -> ModelSpec {
+    let local: Vec<String> = (0..24u32).filter(|l| (l + 1) % 6 != 0).map(|l| l.to_string()).collect();
+    spec(&format!(
+        r#"{{"architectures":["Inkling2LoopForConditionalGeneration"],"model_type":"inkling2_loop","eos_token_id":200006,
+        "text_config":{{"model_type":"inkling2_loop_text","hidden_size":2304,"num_hidden_layers":24,"vocab_size":201024,
+        "num_attention_heads":24,"num_key_value_heads":8,"head_dim":128,"d_rel":16,"rel_extent":1024,"log_scaling_n_floor":8192,
+        "log_scaling_alpha":0.1,"rms_norm_eps":1e-06,"qk_l2_clip_threshold":22.627416997969522,"rel_l2_clip_threshold":8.0,
+        "local_layer_ids":[{}],"sconv_kernel_size":4,"unpadded_vocab_size":200058,"final_logit_softcapping":30.0,
+        "sliding_window_size":1024,"n_layers_per_attn_res_block":6,"n_routed_experts":128,"num_experts_per_tok":8,
+        "intermediate_size":1152,"mlp_gate_softcap":4.0,"mlp_up_softcap":25.0,"route_scale":8.0,
+        "loop_config":{{"core_start":6,"core_end":18,"num_passes":3,"gate_rank":64}}}}}}"#,
+        local.join(",")
+    ))
+}
+
+/// The Inkling 2 description: an application of the looped trunk is the unit.
+fn assert_described_inkling2(label: &str, spec: &ModelSpec) {
+    assert_eq!(spec.family, ModelFamily::Inkling2, "{label}: spec family");
+    assert!(insight::pending(spec.family).is_none(), "{label}: described and also listed as pending");
+    for kv_fp8 in [false, true] {
+        let m = inkling2::tap_model(spec, kv_fp8).unwrap();
+        m.check().unwrap_or_else(|e| panic!("{label} (FP8 K/V {kv_fp8}): tap description refused: {e}"));
+        assert_eq!(m.unit, Unit::Application, "{label}: a looped trunk's step is an application");
+        let radar = m.default_radar_unit.unwrap_or_else(|| panic!("{label}: no radar unit"));
+        assert!(m.attention_units.contains(&radar), "{label}: radar unit {radar} is not an attention unit");
+        assert!(m.watchdog_unit < m.units, "{label}: watchdog unit outside the trunk");
+        assert_eq!(m.kv_dtype, if kv_fp8 { KvDtype::KvFp8 } else { KvDtype::KvBf16 });
+    }
+}
+
 fn assert_pending(label: &str, family: ModelFamily) {
     let (name, issue) = insight::pending(family)
         .unwrap_or_else(|| panic!("{label}: neither described nor listed in engine::insight::PENDING"));
@@ -137,7 +167,7 @@ fn every_model_family_describes_its_step_taps_or_is_pending() {
                 // its own, so it has no step taps.
                 assert!(insight::pending(family).is_none());
             }
-            ModelFamily::Inkling2 => assert_pending("Inkling2", family),
+            ModelFamily::Inkling2 => assert_described_inkling2("Inkling2", &inkling2_mini_spec()),
         }
     }
     // the pending list names each family once and nothing that is described
@@ -203,8 +233,17 @@ fn every_live_engine_runs_the_shared_taps_or_is_pending() {
         let file = engine_dir.join(format!("{module}.rs"));
         let dir = engine_dir.join(module).join("mod.rs");
         let src_path = if file.is_file() { file } else { dir };
-        let src = fs::read_to_string(&src_path)
+        let mut src = fs::read_to_string(&src_path)
             .unwrap_or_else(|e| panic!("live engine `{module}`: read {}: {e}", src_path.display()));
+        // and the child modules the engine's file names by path (`#[path = "<module>_x.rs"]`):
+        // a path is relative to the directory of the file that names it
+        let src_dir = src_path.parent().expect("engine source directory").to_path_buf();
+        for child in path_children(&src) {
+            let child_path = src_dir.join(&child);
+            let text = fs::read_to_string(&child_path)
+                .unwrap_or_else(|e| panic!("live engine `{module}`: read {}: {e}", child_path.display()));
+            src.push_str(&text);
+        }
         let tapped = src.contains("insight::Taps");
         if pending.contains(module.as_str()) {
             assert!(!tapped, "live engine `{module}` runs the shared taps: take it off engine::insight::PENDING");
@@ -223,6 +262,15 @@ fn every_live_engine_runs_the_shared_taps_or_is_pending() {
             "load_engine does not refuse a feature for pending family {family:?} (options::untapped_engine)"
         );
     }
+}
+
+/// The files of the child modules a source names with `#[path = "..."]`.
+fn path_children(src: &str) -> Vec<String> {
+    src.lines()
+        .filter_map(|l| l.trim().strip_prefix("#[path = \""))
+        .filter_map(|rest| rest.split('"').next())
+        .map(str::to_string)
+        .collect()
 }
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
