@@ -16,6 +16,15 @@
 //! - `GAUDIUM_LIVE_ROOT`: fallback root (uses `<root>/.cardlock/live` if `GAUDI_LIVE_DIR` is unset).
 //! - `GAUDI_LIVE_TAG`: optional filename prefix (defaults to hostname or `"job"`).
 //! - `GAUDI_CARD_OWNER`: optional owner label shown in the dashboard.
+//! - `GAUDI_CARDLOCK_DIR`: the card lock's directory (default: the parent of a live directory
+//!   named `live`).
+//!
+//! The card lock's holder record belongs to the lock tool (`gaudi-card`): its grant writes it and
+//! its release removes it. A reporter never creates, removes or takes it and writes no lock log
+//! line; it only rewrites the record's `note` and `progress` lines, under the tool's meta lock,
+//! while the record names this process's owner and is not STUCK (the verified
+//! `live_holder_may_note`). [`card_lock_refusal`] keeps an engine off the device while the record
+//! names another owner (`live_lock_may_open`). A card-queue member leaves the lock's files alone.
 //!
 //! Every operation is infallible and becomes a zero-cost no-op when reporting is disabled or the
 //! target directory does not exist.
@@ -368,10 +377,6 @@ struct Shared {
     holder_path: Option<PathBuf>,
     holder_tmp_path: Option<PathBuf>,
     shm_path: Option<PathBuf>,
-    since_unix: u64,
-    where_tag: String,
-    load_at_lock: String,
-    lock_logged: Mutex<bool>,
 }
 
 /// What the writer thread is asked to do.
@@ -450,10 +455,6 @@ impl LiveReporter {
                 holder_path: None,
                 holder_tmp_path: None,
                 shm_path: None,
-                since_unix: 0,
-                where_tag: String::new(),
-                load_at_lock: String::new(),
-                lock_logged: Mutex::new(false),
             })),
             heartbeat: None,
         }
@@ -501,25 +502,9 @@ impl LiveReporter {
         let path = dir.join(format!("{tag}.{pid}.json"));
         let tmp_path = dir.join(format!(".{tag}.{pid}.json.tmp"));
         let engine_str: String = engine.into();
-        let owner = env::var("GAUDI_CARD_OWNER")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| format!("server/{engine_str}"));
+        let owner = card_owner(&engine_str);
 
-        let lock_dir = if QUEUE_MEMBER.load(Ordering::Relaxed) {
-            None
-        } else {
-            env::var_os("GAUDI_CARDLOCK_DIR")
-                .map(PathBuf::from)
-                .filter(|p| p.is_dir())
-                .or_else(|| {
-                    if dir.file_name().and_then(|s| s.to_str()) == Some("live") {
-                        dir.parent().filter(|p| p.is_dir()).map(Path::to_path_buf)
-                    } else {
-                        None
-                    }
-                })
-        };
+        let lock_dir = card_lock_dir(Some(dir));
         let holder_path = lock_dir.as_ref().map(|d| d.join("holder"));
         let holder_tmp_path = lock_dir
             .as_ref()
@@ -538,12 +523,6 @@ impl LiveReporter {
         } else {
             None
         };
-        let since_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let where_tag = detect_where_tag();
-        let load_at_lock = read_loadavg();
-
         let state = State::new(engine_str, engine_version.into(), source.into(), owner);
 
         let shared = Arc::new(Shared {
@@ -562,13 +541,9 @@ impl LiveReporter {
             holder_path,
             holder_tmp_path,
             shm_path,
-            since_unix,
-            where_tag,
-            load_at_lock,
-            lock_logged: Mutex::new(false),
         });
-        // The first record and the card-lock holder exist before this returns (the caller opens
-        // the device next); every later write is the writer thread's, when there is one.
+        // The first record exists before this returns (the caller opens the device next); every
+        // later write is the writer thread's, when there is one.
         note_progress();
         flush(&shared, true, false);
 
@@ -1553,31 +1528,128 @@ impl Drop for LiveReporter {
             if let Some(shm) = &s.shm_path {
                 let _ = fs::remove_file(shm);
             }
-            if let Some(hp) = &s.holder_path {
-                let _ = fs::remove_file(hp);
-            }
+            // the holder record is the card-lock tool's: its release removes it, never an engine
             if let Some(ht) = &s.holder_tmp_path {
                 let _ = fs::remove_file(ht);
             }
-            if let Some(lock_dir) = &s.lock_dir {
-                let now_unix = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs());
-                let lr_tmp = lock_dir.join(format!(".last_release.{}.tmp", std::process::id()));
-                let lr = lock_dir.join("last_release");
-                if let Ok(mut f) = fs::File::create(&lr_tmp) {
-                    let _ = writeln!(f, "{now_unix}");
-                    let _ = fs::set_permissions(&lr_tmp, fs::Permissions::from_mode(0o666));
-                    drop(f);
-                    let _ = fs::rename(&lr_tmp, &lr);
+        }
+    }
+}
+
+/// The card lock's directory this process's reporters note in, or `None`: a card-queue member
+/// (the queue writes the holder record) has none; otherwise `GAUDI_CARDLOCK_DIR`, else the
+/// parent of a live directory named `live` (the lock tool's layout).
+fn card_lock_dir(live_dir: Option<&Path>) -> Option<PathBuf> {
+    if QUEUE_MEMBER.load(Ordering::Relaxed) {
+        return None;
+    }
+    env::var_os("GAUDI_CARDLOCK_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .or_else(|| {
+            let dir = live_dir?;
+            (dir.file_name().and_then(|s| s.to_str()) == Some("live"))
+                .then(|| dir.parent().filter(|p| p.is_dir()).map(Path::to_path_buf))
+                .flatten()
+        })
+}
+
+/// This process's owner name in the card lock (`GAUDI_CARD_OWNER`, else the engine's own).
+fn card_owner(engine: &str) -> String {
+    env::var("GAUDI_CARD_OWNER")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("server/{engine}"))
+}
+
+/// The holder record's `key=value` lines, or `None` when there is no record.
+fn read_holder(path: &Path) -> Option<Vec<(String, String)>> {
+    let text = fs::read_to_string(path).ok()?;
+    Some(
+        text.lines()
+            .filter_map(|l| l.split_once('='))
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+    )
+}
+
+fn holder_get<'a>(rec: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    rec.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+}
+
+/// Rewrites the `note` and `progress` lines of the card lock's holder record (what the dashboard
+/// shows) when the verified rule lets this engine: the record exists, names `owner` and is not
+/// STUCK. Every other line (`since`, `lease_until`, the tool's own keys) stays as it is. It runs
+/// under the lock tool's meta lock (`<dir>/.meta`, `flock`), so it never lands between the
+/// tool's read and write of the record, and never re-creates a record the tool removed; when
+/// the meta lock is busy the next write tries again.
+fn note_holder(dir: &Path, holder: &Path, tmp: &Path, owner: &str, note: &str, progress: &str) {
+    let Ok(meta) = fs::OpenOptions::new().write(true).open(dir.join(".meta")) else {
+        return;
+    };
+    if meta.try_lock().is_err() {
+        return;
+    }
+    let rec = read_holder(holder);
+    let exists = rec.is_some();
+    let rec = rec.unwrap_or_default();
+    let mine = holder_get(&rec, "owner") == Some(owner);
+    let stuck = holder_get(&rec, "stuck").is_some_and(|v| !v.is_empty());
+    if crate::verified::live_holder_may_note(exists, mine, stuck) {
+        let mut body = String::new();
+        let (mut has_note, mut has_progress) = (false, false);
+        for (k, v) in &rec {
+            let v = match k.as_str() {
+                "note" => {
+                    has_note = true;
+                    note
                 }
-                let owner = s.state.lock().unwrap().owner.clone();
-                if !owner.is_empty() {
-                    append_lock_log(lock_dir, now_unix, &s.where_tag, &format!("UNLOCK {owner}"));
+                "progress" => {
+                    has_progress = true;
+                    progress
                 }
+                _ => v.as_str(),
+            };
+            body.push_str(&format!("{k}={v}\n"));
+        }
+        if !has_note {
+            body.push_str(&format!("note={note}\n"));
+        }
+        if !has_progress {
+            body.push_str(&format!("progress={progress}\n"));
+        }
+        if let Ok(mut f) = fs::File::create(tmp) {
+            let ok = f.write_all(body.as_bytes()).is_ok();
+            let _ = fs::set_permissions(tmp, fs::Permissions::from_mode(0o666));
+            drop(f);
+            if ok {
+                let _ = fs::rename(tmp, holder);
+            } else {
+                let _ = fs::remove_file(tmp);
             }
         }
     }
+    let _ = meta.unlock();
+}
+
+/// Why this engine must not open the card now, or `None`: the card lock's holder record names
+/// another owner (the verified `live_lock_may_open`). A card-queue member (the server waits for
+/// its own grant) and a process with no lock directory are never refused here.
+pub fn card_lock_refusal() -> Option<String> {
+    let live = env::var_os("GAUDI_LIVE_DIR").map(PathBuf::from);
+    lock_refusal_in(&card_lock_dir(live.as_deref())?, &card_owner("gaudium-rust"))
+}
+
+fn lock_refusal_in(dir: &Path, owner: &str) -> Option<String> {
+    let rec = read_holder(&dir.join("holder"));
+    let holder = rec.as_deref().and_then(|r| holder_get(r, "owner")).unwrap_or("");
+    if crate::verified::live_lock_may_open(rec.is_some(), holder == owner) {
+        return None;
+    }
+    let note = rec.as_deref().and_then(|r| holder_get(r, "note")).unwrap_or("");
+    Some(format!(
+        "card lock: the card is held by {holder} ({note}); this engine runs as {owner} and does not open the device (run it under `gaudi-card run`, or wait until the lock is free)"
+    ))
 }
 
 fn read_hostname() -> Option<String> {
@@ -1585,57 +1657,6 @@ fn read_hostname() -> Option<String> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-}
-
-fn detect_where_tag() -> String {
-    let in_container = Path::new("/run/systemd/container").exists()
-        || fs::read_to_string("/proc/1/environ").is_ok_and(|e| e.contains("container=lxc"));
-    if in_container {
-        read_hostname().unwrap_or_else(|| "container".to_string())
-    } else {
-        "host".to_string()
-    }
-}
-
-fn read_loadavg() -> String {
-    fs::read_to_string("/proc/loadavg")
-        .ok()
-        .and_then(|s| s.split_whitespace().next().map(str::to_string))
-        .unwrap_or_else(|| "0.00".to_string())
-}
-
-/// Converts Unix epoch seconds to `YYYY-MM-DD HH:MM:SSZ` (UTC) using Howard Hinnant's civil-from-days algorithm.
-fn format_utc_timestamp(unix_secs: u64) -> String {
-    let days = (unix_secs / 86_400) as i64;
-    let rem = unix_secs % 86_400;
-    let hour = rem / 3600;
-    let min = (rem % 3600) / 60;
-    let sec = rem % 60;
-
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02}:{sec:02}Z")
-}
-
-fn append_lock_log(lock_dir: &Path, unix_secs: u64, where_tag: &str, msg: &str) {
-    let log_path = lock_dir.join("log");
-    let ts = format_utc_timestamp(unix_secs);
-    if let Ok(mut f) = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-    {
-        let _ = writeln!(f, "{ts} [{where_tag}] {msg}");
-        let _ = fs::set_permissions(&log_path, fs::Permissions::from_mode(0o666));
-    }
 }
 
 fn read_proc_ram_gb() -> Option<[Option<f64>; 5]> {
@@ -1740,7 +1761,7 @@ fn flush(shared: &Shared, force: bool, heartbeat: bool) {
         .map_or(0.0, |d| d.as_secs_f64());
     let now_unix = wall_s as u64;
 
-    let (payload, holder_payload, hbm_used_bytes, log_lock_note) = {
+    let (payload, holder_note, hbm_used_bytes) = {
         let mut st = shared.state.lock().unwrap();
         let t = st.origin.elapsed().as_secs_f64();
         if !force && !heartbeat && (t - st.last_write_s) < 1.0 {
@@ -1879,34 +1900,15 @@ fn flush(shared: &Shared, force: bool, heartbeat: bool) {
             format!("{}: {}", st.phase, st.notes)
         };
         let progress_line = st.progress_text().unwrap_or(progress_line);
-        let holder = if shared.holder_path.is_some() {
-            Some(format!(
-                "owner={}\nwhere={}\npid={}\nsince={}\nlease_until={}\nnote={}\nload_at_lock={}\nlane=normal\nprogress={}\n",
-                st.owner,
-                shared.where_tag,
-                st.pid,
-                shared.since_unix,
-                now_unix + 1800,
+        let holder = shared.holder_path.is_some().then(|| {
+            (
+                st.owner.clone(),
                 note_line.replace('\n', " "),
-                shared.load_at_lock,
                 progress_line.replace('\n', " "),
-            ))
-        } else {
-            None
-        };
-        let log_lock = if shared.lock_dir.is_some() && !st.model.is_empty() {
-            let mut logged = shared.lock_logged.lock().unwrap();
-            if !*logged {
-                *logged = true;
-                Some((st.owner.clone(), note_line.replace('\n', " ")))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+            )
+        });
 
-        (j, holder, st.hbm_used_bytes, log_lock)
+        (j, holder, st.hbm_used_bytes)
     };
 
     if let Ok(mut f) = fs::File::create(&shared.tmp_path) {
@@ -1920,31 +1922,13 @@ fn flush(shared: &Shared, force: bool, heartbeat: bool) {
         }
     }
 
-    if let (Some(hp), Some(ht), Some(hbody)) =
-        (&shared.holder_path, &shared.holder_tmp_path, holder_payload)
-    {
-        if let Ok(mut f) = fs::File::create(ht) {
-            let ok = f.write_all(hbody.as_bytes()).is_ok();
-            let _ = fs::set_permissions(ht, fs::Permissions::from_mode(0o666));
-            drop(f);
-            if ok {
-                let _ = fs::rename(ht, hp);
-            } else {
-                let _ = fs::remove_file(ht);
-            }
-        }
-    }
-
-    if let (Some(lock_dir), Some((owner, note))) = (&shared.lock_dir, log_lock_note) {
-        append_lock_log(
-            lock_dir,
-            now_unix,
-            &shared.where_tag,
-            &format!(
-                "LOCK {owner} lease 30m load {} waited=0 note: {note}",
-                shared.load_at_lock
-            ),
-        );
+    if let (Some(dir), Some(hp), Some(ht), Some((owner, note, progress))) = (
+        &shared.lock_dir,
+        &shared.holder_path,
+        &shared.holder_tmp_path,
+        holder_note,
+    ) {
+        note_holder(dir, hp, ht, &owner, &note, &progress);
     }
 
     if let (Some(shm_path), Some(used_bytes)) = (&shared.shm_path, hbm_used_bytes) {
@@ -1978,6 +1962,7 @@ mod tests {
         let holder_path = root.join("holder");
         let log_path = root.join("log");
         let last_release_path = root.join("last_release");
+        hold(&root, OWNER);
 
         let record_path;
         {
@@ -1985,10 +1970,6 @@ mod tests {
             assert!(rep.is_enabled());
             record_path = rep.path().unwrap().to_path_buf();
             assert!(record_path.exists());
-            assert!(
-                holder_path.exists(),
-                "cardlock holder must be created while engine is active"
-            );
 
             rep.set_model("Qwen3.8-27B");
             rep.set_hbm_bytes(
@@ -2037,25 +2018,21 @@ mod tests {
             assert!((hbm.get("weights_gb").unwrap().as_f64().unwrap() - 50.0).abs() < 1e-3);
             assert!((hbm.get("kv_gb").unwrap().as_f64().unwrap() - 0.5).abs() < 1e-3);
 
+            // the job's own record gets the engine's note; the tool's keys stay as they were
             let holder_txt = fs::read_to_string(&holder_path).unwrap();
-            assert!(holder_txt.contains("owner="));
-            assert!(holder_txt.contains("Qwen3.8-27B"));
+            assert!(holder_txt.contains(&format!("owner={OWNER}\n")));
+            assert!(holder_txt.contains("note=Qwen3.8-27B"), "{holder_txt}");
+            assert!(holder_txt.contains("since=1\nlease_until=2\n"), "{holder_txt}");
         }
 
         assert!(
             !record_path.exists(),
             "live status file must be unlinked on drop"
         );
-        assert!(
-            !holder_path.exists(),
-            "cardlock holder must be unlinked on drop"
-        );
-        assert!(
-            last_release_path.exists(),
-            "last_release timestamp must be written on drop"
-        );
-        let log_txt = fs::read_to_string(&log_path).unwrap();
-        assert!(log_txt.contains(" LOCK ") && log_txt.contains(" UNLOCK "));
+        // the lock is the tool's: an engine that ends leaves the record, the stamp and the log alone
+        assert!(holder_path.exists(), "the holder record stays when the engine ends");
+        assert!(!last_release_path.exists());
+        assert!(!log_path.exists(), "an engine writes no lock log line");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -2121,6 +2098,119 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// The owner a reporter of this test process notes as (no GAUDI_CARD_OWNER in tests).
+    const OWNER: &str = "server/gaudium-rust";
+
+    /// The lock tool's files as its grant leaves them: the meta lock file and a holder record.
+    fn hold(root: &Path, owner: &str) {
+        fs::write(root.join(".meta"), "").unwrap();
+        fs::write(
+            root.join("holder"),
+            format!("owner={owner}\nwhere=host\npid=1\nsince=1\nlease_until=2\nnote=granted\nlane=normal\n"),
+        )
+        .unwrap();
+    }
+
+    fn lock_root(name: &str) -> (PathBuf, PathBuf) {
+        let root = env::temp_dir().join(format!("gaudium_live_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("live");
+        fs::create_dir_all(&dir).unwrap();
+        (root, dir)
+    }
+
+    // the card lock held by another job: a second engine's reporter (another owner) neither
+    // notes in its record nor removes it, writes no lock log line, and its engine may not open
+    // the device; the job's own engine may
+    #[test]
+    fn a_holder_record_of_another_owner_is_left_alone_and_refuses_the_device() {
+        let (root, dir) = lock_root("foreign");
+        hold(&root, "dev/first");
+        let before = fs::read_to_string(root.join("holder")).unwrap();
+        {
+            let rep = LiveReporter::in_dir(&dir, "gaudium-rust", "v0.1", "engine", true);
+            rep.set_model("Qwen3.8-27B");
+            rep.set_phase("loading", "opening device");
+            assert_eq!(fs::read_to_string(root.join("holder")).unwrap(), before);
+            let why = lock_refusal_in(&root, OWNER).expect("another owner holds the card");
+            assert!(why.contains("dev/first"), "{why}");
+            assert_eq!(lock_refusal_in(&root, "dev/first"), None);
+        }
+        assert_eq!(fs::read_to_string(root.join("holder")).unwrap(), before);
+        assert!(!root.join("log").exists() && !root.join("last_release").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // two reporters of one owner: the first to end leaves the record for the other
+    #[test]
+    fn an_engine_that_ends_leaves_the_record_to_the_lock() {
+        let (root, dir) = lock_root("two");
+        hold(&root, OWNER);
+        let a = LiveReporter::in_dir(&dir, "gaudium-rust", "v0.1", "engine", false);
+        {
+            let b = LiveReporter::in_dir(&dir, "gaudium-rust", "v0.1", "engine", false);
+            b.set_model("Qwen3-8B");
+        }
+        assert!(root.join("holder").exists());
+        a.set_model("Qwen3.8-27B");
+        assert!(fs::read_to_string(root.join("holder")).unwrap().contains("note=Qwen3.8-27B"));
+        drop(a);
+        assert!(root.join("holder").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // no record: the reporter never creates one, and the device may open (the tool logs an
+    // unlocked open); a STUCK record of its own owner is the tool's alone
+    #[test]
+    fn a_missing_or_stuck_record_is_never_written() {
+        let (root, dir) = lock_root("stuck");
+        fs::write(root.join(".meta"), "").unwrap();
+        {
+            let rep = LiveReporter::in_dir(&dir, "gaudium-rust", "v0.1", "engine", false);
+            rep.set_model("Qwen3.8-27B");
+        }
+        assert!(!root.join("holder").exists());
+        assert_eq!(lock_refusal_in(&root, OWNER), None);
+        hold(&root, OWNER);
+        let stuck = format!("{}stuck=1\nprogress=STUCK: a person decides\n", fs::read_to_string(root.join("holder")).unwrap());
+        fs::write(root.join("holder"), &stuck).unwrap();
+        {
+            let rep = LiveReporter::in_dir(&dir, "gaudium-rust", "v0.1", "engine", false);
+            rep.set_model("Qwen3.8-27B");
+        }
+        assert_eq!(fs::read_to_string(root.join("holder")).unwrap(), stuck);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // the note waits for the tool's meta lock and is never written without it (or without the
+    // tool's files: no meta lock file, no note)
+    #[test]
+    fn the_note_is_written_only_under_the_tools_meta_lock() {
+        let (root, dir) = lock_root("meta");
+        hold(&root, OWNER);
+        let before = fs::read_to_string(root.join("holder")).unwrap();
+        let meta = fs::OpenOptions::new().write(true).open(root.join(".meta")).unwrap();
+        meta.lock().unwrap();
+        {
+            let rep = LiveReporter::in_dir(&dir, "gaudium-rust", "v0.1", "engine", false);
+            rep.set_model("Qwen3.8-27B");
+            assert_eq!(fs::read_to_string(root.join("holder")).unwrap(), before);
+            meta.unlock().unwrap();
+            rep.set_model("Qwen3-8B");
+            assert!(fs::read_to_string(root.join("holder")).unwrap().contains("note=Qwen3-8B"));
+        }
+        fs::remove_file(root.join(".meta")).unwrap();
+        hold(&root, OWNER);
+        fs::remove_file(root.join(".meta")).unwrap();
+        let before = fs::read_to_string(root.join("holder")).unwrap();
+        {
+            let rep = LiveReporter::in_dir(&dir, "gaudium-rust", "v0.1", "engine", false);
+            rep.set_model("Qwen3.8-27B");
+        }
+        assert_eq!(fs::read_to_string(root.join("holder")).unwrap(), before);
+        let _ = fs::remove_dir_all(&root);
+    }
+
     fn holder_progress(root: &Path) -> String {
         fs::read_to_string(root.join("holder"))
             .unwrap()
@@ -2152,6 +2242,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         let dir = root.join("live");
         fs::create_dir_all(&dir).unwrap();
+        hold(&root, OWNER);
         let rep = LiveReporter::in_dir(&dir, "gaudium-rust", "v0.1", "engine", false);
         let path = rep.path().unwrap().to_path_buf();
         let u = |v: &json::JsonValue, k: &str| v.get(k).and_then(|x| x.as_u64());
@@ -2594,13 +2685,14 @@ mod tests {
         let dir = root.join("live");
         fs::create_dir_all(&dir).unwrap();
         let me = thread::current().id();
+        hold(&root, OWNER);
 
         let rep = LiveReporter::in_dir(&dir, "gaudium-rust", "v0.1", "engine", true);
         let path = rep.path().unwrap().to_path_buf();
         let shared = Arc::clone(rep.shared.as_ref().unwrap());
-        // the first record and the card-lock holder are written before the constructor returns
+        // the first record and the holder note are written before the constructor returns
         assert!(path.exists());
-        assert!(root.join("holder").exists());
+        assert!(fs::read_to_string(root.join("holder")).unwrap().contains("note=gaudium-rust"));
         assert_eq!(*shared.last_writer.lock().unwrap(), Some(me));
         assert!(shared.has_writer.load(Ordering::Acquire));
 
@@ -2665,16 +2757,14 @@ mod tests {
         let dir = root.join("live");
         fs::create_dir_all(&dir).unwrap();
         for _ in 0..20 {
-            let _ = fs::remove_file(root.join("log"));
+            hold(&root, OWNER);
             {
                 let rep = LiveReporter::in_dir(&dir, "gaudium-rust", "v0.1", "engine", true);
-                // the card-lock log gets its LOCK line with the first record that names a model
+                // a forced write: the holder note names the model once the reporter has ended
                 rep.set_model("Qwen3.8-27B");
             }
-            let log = fs::read_to_string(root.join("log")).expect("lock log");
-            let lock = log.find("] LOCK ").expect("LOCK line before the reporter ended");
-            let unlock = log.find("] UNLOCK ").expect("UNLOCK line");
-            assert!(lock < unlock, "{log}");
+            let h = fs::read_to_string(root.join("holder")).unwrap();
+            assert!(h.contains("note=Qwen3.8-27B"), "{h}");
         }
         let _ = fs::remove_dir_all(&root);
     }

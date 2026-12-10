@@ -816,8 +816,10 @@ fn print_usage() {
          \x20                       <root>/.cardlock/live\n\
          \x20 GAUDI_LIVE_TAG        First part of the record's file name, <tag>.<pid>.json (default:\n\
          \x20                       the host name)\n\
-         \x20 GAUDI_CARD_OWNER      Owner name written in the record and in the card lock's holder\n\
-         \x20                       file (default: server/<engine>)\n\
+         \x20 GAUDI_CARD_OWNER      Owner name written in the record (default: server/<engine>). The\n\
+         \x20                       engine opens the card only while the card lock's holder record\n\
+         \x20                       names this owner or there is none, and notes its phase in that\n\
+         \x20                       record only while it names this owner\n\
          \x20 GAUDIUM_CARD_CONTROL  With --card-queue: the card's control node asked whether a\n\
          \x20                       compute context exists (default /dev/accel/accel_controlD0), or\n\
          \x20                       scan:<file> to look for processes holding <file> (tests)\n\
@@ -827,8 +829,9 @@ fn print_usage() {
          \x20 GAUDIUM_MOCK_DEVICE   With --mock-engine: <file>[,<seconds>]: hold <file> open as a fake\n\
          \x20                       device while the mock engine is loaded, and take that many\n\
          \x20                       seconds to load (card-sharing tests)\n\
-         \x20 GAUDI_CARDLOCK_DIR    Card-lock directory that gets the holder file and the lock log\n\
-         \x20                       (default: the parent of a records directory named `live`)\n\
+         \x20 GAUDI_CARDLOCK_DIR    Card-lock directory whose holder record the engine reads before\n\
+         \x20                       it opens the card and notes its phase in (never creates or\n\
+         \x20                       removes; default: the parent of a records directory named `live`)\n\
          \x20 GAUDI_CARD_NO_HBM_REPORT  1 = do not publish the device memory in use to\n\
          \x20                       /dev/shm/mem_usage_accel<N>\n\
          \x20 GAUDI_CARD_ACCEL_INDEX  The <N> of that file (default: 0)\n\

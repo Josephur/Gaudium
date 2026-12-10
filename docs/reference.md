@@ -787,8 +787,10 @@ Live status environment variables:
                         <root>/.cardlock/live
   GAUDI_LIVE_TAG        First part of the record's file name, <tag>.<pid>.json (default:
                         the host name)
-  GAUDI_CARD_OWNER      Owner name written in the record and in the card lock's holder
-                        file (default: server/<engine>)
+  GAUDI_CARD_OWNER      Owner name written in the record (default: server/<engine>). The
+                        engine opens the card only while the card lock's holder record
+                        names this owner or there is none, and notes its phase in that
+                        record only while it names this owner
   GAUDIUM_CARD_CONTROL  With --card-queue: the card's control node asked whether a
                         compute context exists (default /dev/accel/accel_controlD0), or
                         scan:<file> to look for processes holding <file> (tests)
@@ -798,8 +800,9 @@ Live status environment variables:
   GAUDIUM_MOCK_DEVICE   With --mock-engine: <file>[,<seconds>]: hold <file> open as a fake
                         device while the mock engine is loaded, and take that many
                         seconds to load (card-sharing tests)
-  GAUDI_CARDLOCK_DIR    Card-lock directory that gets the holder file and the lock log
-                        (default: the parent of a records directory named `live`)
+  GAUDI_CARDLOCK_DIR    Card-lock directory whose holder record the engine reads before
+                        it opens the card and notes its phase in (never creates or
+                        removes; default: the parent of a records directory named `live`)
   GAUDI_CARD_NO_HBM_REPORT  1 = do not publish the device memory in use to
                         /dev/shm/mem_usage_accel<N>
   GAUDI_CARD_ACCEL_INDEX  The <N> of that file (default: 0)
