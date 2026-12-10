@@ -235,11 +235,14 @@ fn every_live_engine_runs_the_shared_taps_or_is_pending() {
         let src_path = if file.is_file() { file } else { dir };
         let mut src = fs::read_to_string(&src_path)
             .unwrap_or_else(|e| panic!("live engine `{module}`: read {}: {e}", src_path.display()));
-        // and the child modules the engine's file names by path (`#[path = "<module>_x.rs"]`)
+        // and the child modules the engine's file names by path (`#[path = "<module>_x.rs"]`):
+        // a path is relative to the directory of the file that names it
+        let src_dir = src_path.parent().expect("engine source directory").to_path_buf();
         for child in path_children(&src) {
-            if let Ok(text) = fs::read_to_string(engine_dir.join(&child)) {
-                src.push_str(&text);
-            }
+            let child_path = src_dir.join(&child);
+            let text = fs::read_to_string(&child_path)
+                .unwrap_or_else(|e| panic!("live engine `{module}`: read {}: {e}", child_path.display()));
+            src.push_str(&text);
         }
         let tapped = src.contains("insight::Taps");
         if pending.contains(module.as_str()) {

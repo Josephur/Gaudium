@@ -2189,6 +2189,7 @@ fn fail_lane_start_with_drain(
     exclusive: bool,
     err: String,
     out: &mut Box<dyn FnMut(LaneOut) + Send>,
+    breaker: Option<&crate::circuit_breaker::Breaker>,
     drain: impl FnOnce(&mut Inkling2Engine) -> Result<(), String>,
 ) -> Result<(), String> {
     if end_live {
@@ -2197,6 +2198,10 @@ fn fail_lane_start_with_drain(
     let sync_res = drain(eng);
     if sync_res.is_err() {
         eng.dev.mark_undrained();
+    }
+    // a failure the circuit breaker did not cause is recorded as its fault event
+    if let Some(b) = breaker.filter(|b| !b.ended()) {
+        b.fault(&err);
     }
     // step taps: the lane's request ends with its start
     let active = eng.lanes.as_ref().map_or(0, |rt| rt.active);
@@ -2218,8 +2223,9 @@ fn fail_lane_start(
     exclusive: bool,
     err: String,
     out: &mut Box<dyn FnMut(LaneOut) + Send>,
+    breaker: Option<&crate::circuit_breaker::Breaker>,
 ) -> Result<(), String> {
-    fail_lane_start_with_drain(eng, end_live, exclusive, err, out, |e| {
+    fail_lane_start_with_drain(eng, end_live, exclusive, err, out, breaker, |e| {
         e.dev.sync_all().map_err(|se| se.to_string())
     })
 }
@@ -2319,7 +2325,7 @@ fn start_lane(eng: &mut Inkling2Engine, lane: usize, job: LaneJob) -> Result<Opt
 
     if sampled {
         if let Err(e) = eng.begin_samp_request(&params, prompt.len()) {
-            fail_lane_start(eng, false, exclusive, e, &mut out)?;
+            fail_lane_start(eng, false, exclusive, e, &mut out, None)?;
             return Ok(None);
         }
         // Mirror per-lane sampler params into the active slot's `s{j}_samp_{f,i}` buffers.
@@ -2345,6 +2351,7 @@ fn start_lane(eng: &mut Inkling2Engine, lane: usize, job: LaneJob) -> Result<Opt
                 exclusive,
                 format!("write lane sampler parameters H2D: {e}"),
                 &mut out,
+                None,
             )?;
             return Ok(None);
         }
@@ -2361,13 +2368,13 @@ fn start_lane(eng: &mut Inkling2Engine, lane: usize, job: LaneJob) -> Result<Opt
     // prefill writes the lane's caches (also a request that asks for no readout)
     let breaker = crate::circuit_breaker::Breaker::begin();
     if let Err(e) = super::insight_rt::begin_request_on(eng, lane, &prompt, params.insight.clone(), breaker.clone()) {
-        fail_lane_start(eng, live_alone(eng), exclusive, e, &mut out)?;
+        fail_lane_start(eng, live_alone(eng), exclusive, e, &mut out, breaker.as_deref())?;
         return Ok(None);
     }
     let (start, prefix_common) = match eng.reuse_begin(&prompt, params.cache_prompt) {
         Ok(v) => v,
         Err(e) => {
-            fail_lane_start(eng, live_alone(eng), exclusive, e, &mut out)?;
+            fail_lane_start(eng, live_alone(eng), exclusive, e, &mut out, breaker.as_deref())?;
             return Ok(None);
         }
     };
@@ -2404,7 +2411,7 @@ fn start_lane(eng: &mut Inkling2Engine, lane: usize, job: LaneJob) -> Result<Opt
     };
     match pre {
         Err(e) => {
-            fail_lane_start(eng, live_alone(eng), exclusive, e, &mut run.out)?;
+            fail_lane_start(eng, live_alone(eng), exclusive, e, &mut run.out, run.breaker.as_deref())?;
             return Ok(None);
         }
         Ok(None) => {
@@ -2425,7 +2432,7 @@ fn start_lane(eng: &mut Inkling2Engine, lane: usize, job: LaneJob) -> Result<Opt
                 run.emit(first_tok);
             }
             if let Err(e) = eng.reuse_prompt_in() {
-                fail_lane_start(eng, live_alone(eng), exclusive, e, &mut run.out)?;
+                fail_lane_start(eng, live_alone(eng), exclusive, e, &mut run.out, run.breaker.as_deref())?;
                 return Ok(None);
             }
             run.t_decode = Some(Instant::now());
@@ -2672,15 +2679,19 @@ fn step_k0_group(
         .map(|c| i32::from_le_bytes(*c))
         .collect();
 
-    let mut tap_slots = Vec::with_capacity(b);
+    // step taps (only with a NIC-core feature on: without, no report is built)
+    let tapped = eng.insight.is_some();
+    let mut tap_slots = Vec::with_capacity(if tapped { b } else { 0 });
     for (&lane, tok) in group.iter().zip(got) {
         let run = runs[lane].as_mut().expect("decoding lane");
         // step taps: the lane's row read its last token at its cursor and gave `tok`
-        tap_slots.push(super::insight_rt::SlotStep {
-            lane,
-            trows: 1,
-            out: Some(super::insight_rt::slot_out(run.cursor, &[run.cur_tok], &[tok])),
-        });
+        if tapped {
+            tap_slots.push(super::insight_rt::SlotStep {
+                lane,
+                trows: 1,
+                out: Some(super::insight_rt::slot_out(run.cursor, &[run.cur_tok], &[tok])),
+            });
+        }
         run.cursor = ln_lane_cursor_next(run.cursor, 1, 1);
         run.steps += 1;
         run.observe_cancel();
@@ -2697,7 +2708,9 @@ fn step_k0_group(
         }
     }
     eng.live.step(b as u64, 0, 0);
-    super::insight_rt::step_slots(eng, super::insight_rt::Path::Batched, tl, &tap_slots)?;
+    if tapped {
+        super::insight_rt::step_slots(eng, super::insight_rt::Path::Batched, tl, &tap_slots)?;
+    }
     // one launch per lane: each lane's share of it
     report_steps(runs);
     Ok(())
@@ -3003,7 +3016,9 @@ fn step_mtp_group(
     let mut total_emitted = 0u64;
     let mut total_drafted = 0u64;
     let mut total_accepted = 0u64;
-    let mut tap_slots = Vec::with_capacity(b);
+    // step taps (only with a NIC-core feature on: without, no report is built)
+    let tapped = eng.insight.is_some();
+    let mut tap_slots = Vec::with_capacity(if tapped { b } else { 0 });
     for (slot, (&lane, t_slot)) in group.iter().zip(&slot_toks).enumerate() {
         let got_slot = &all_got[slot * rows..(slot + 1) * rows];
         let accepted = super::chain_accept(&t_slot[..=draft_cnt], &got_slot[..=draft_cnt]);
@@ -3018,12 +3033,14 @@ fn step_mtp_group(
         let emitted = emit_mtp_verified_block(run, &got_slot[..=accepted]);
         total_emitted += emitted;
         // step taps: the slot's emitted rows (each read the token before it)
-        let e = emitted as usize;
-        tap_slots.push(super::insight_rt::SlotStep {
-            lane,
-            trows: rows as u64,
-            out: Some(super::insight_rt::slot_out(cursor0, &t_slot[..e], &got_slot[..e])),
-        });
+        if tapped {
+            let e = emitted as usize;
+            tap_slots.push(super::insight_rt::SlotStep {
+                lane,
+                trows: rows as u64,
+                out: Some(super::insight_rt::slot_out(cursor0, &t_slot[..e], &got_slot[..e])),
+            });
+        }
         run.cursor = ln_lane_cursor_next(run.cursor, emitted, (accepted + 1) as u64);
         run.steps += 1;
         let rt = eng.lanes.as_ref().expect("lanes");
@@ -3040,7 +3057,9 @@ fn step_mtp_group(
         }
     }
     eng.live.step(total_emitted, total_drafted, total_accepted);
-    super::insight_rt::step_slots(eng, super::insight_rt::Path::Batched, tl, &tap_slots)?;
+    if tapped {
+        super::insight_rt::step_slots(eng, super::insight_rt::Path::Batched, tl, &tap_slots)?;
+    }
     // one launch per lane: each lane's share of it
     report_steps(runs);
     Ok(())
@@ -3163,7 +3182,16 @@ pub(super) fn serve(eng: &mut Inkling2Engine, feed: &mut dyn LaneFeed) -> Result
         for (lane, slot) in runs.iter_mut().enumerate() {
             if let Some(mut run) = slot.take() {
                 activate(eng, lane);
-                let ev = done_event(Err(e.clone()), eng, run.exclusive);
+                // a failure the circuit breaker did not cause is recorded as its fault event,
+                // and the lane's request ends in the step taps
+                if let Some(b) = run.breaker.as_ref().filter(|b| !b.ended()) {
+                    b.fault(&e);
+                }
+                let err = match super::insight_rt::end_request_on(eng, lane) {
+                    Ok(()) => e.clone(),
+                    Err(te) => format!("{e}; {te}"),
+                };
+                let ev = done_event(Err(err), eng, run.exclusive);
                 (run.out)(ev);
             }
         }

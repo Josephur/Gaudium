@@ -118,7 +118,6 @@ pub(super) struct IkTaps {
     prep: HashMap<(u64, u64, bool, usize, u64), PreparedLaunch>,
     /// The parity of the next launch of a loop that does not launch ahead (its buffers
     /// alternate, `nc_tap_slot`).
-    toggle: usize,
     /// The last one-stream step launch (what the drafter's context pass reads).
     pub last: Option<Launch>,
 }
@@ -152,7 +151,7 @@ pub(super) fn build(eng: &Inkling2Engine, w: &Want, verbose: bool) -> Result<IkT
         }
         None => (Vec::new(), BTreeMap::new()),
     };
-    Ok(IkTaps { taps, names, batched, step_addr, batched_addr, prep: HashMap::new(), toggle: 0, last: None })
+    Ok(IkTaps { taps, names, batched, step_addr, batched_addr, prep: HashMap::new(), last: None })
 }
 
 impl Inkling2Engine {
@@ -178,11 +177,8 @@ impl Inkling2Engine {
         let tapped = self.insight.as_mut().map(|t| {
             let (parity, tl) = match ahead {
                 Some(p) => (p, t.taps.launch(true, p)),
-                None => {
-                    let p = t.toggle;
-                    t.toggle ^= 1;
-                    (0, t.taps.launch(false, p))
-                }
+                // a launch that follows a collected one: two buffers in turn (`it_turn_slot`)
+                None => (0, t.taps.launch_turn(false)),
             };
             t.last = Some(tl);
             (parity, tl.slot)
@@ -213,13 +209,10 @@ impl Inkling2Engine {
     /// The buffer of the step tensor `name` that the last one-stream step wrote (the drafter's
     /// context pass reads it): a tapped tensor's slot buffer, or its own.
     pub(super) fn step_tensor_written(&self, name: &str) -> u64 {
-        let slot = self.insight.as_ref().and_then(|t| t.last).map_or(0, |l| l.slot);
-        if slot > 0 {
-            if let Some(&(a, _)) = self.step_act_addr.get(&tapl::alt_name(name, slot)) {
-                return a;
-            }
-        }
-        self.step_act_addr[name].0
+        self.insight
+            .as_ref()
+            .and_then(|t| tapl::slot_addr(&t.step_addr, name, t.last.map_or(0, |l| l.slot)))
+            .unwrap_or_else(|| self.step_act_addr[name].0)
     }
 
     /// The slot of the last one-stream step (0 without taps): a drafter launch that reads its
@@ -242,13 +235,11 @@ pub(super) fn launch_lanes(eng: &mut Inkling2Engine, pool: &mut BTreeMap<String,
 /// The buffer of the batched step's tensor `name` that launch `tl` wrote (the drafter's
 /// context pass of the lanes reads it).
 pub(super) fn batched_written(eng: &Inkling2Engine, tl: Option<Launch>, name: &str) -> u64 {
-    let rt = eng.lanes.as_ref().expect("lanes");
-    if let Some(slot) = tl.map(|l| l.slot).filter(|&s| s > 0) {
-        if let Some(&(a, _)) = rt.shared_acts.get(&tapl::alt_name(name, slot)) {
-            return a;
-        }
-    }
-    rt.shared_acts[name].0
+    eng.insight
+        .as_ref()
+        .zip(tl)
+        .and_then(|(t, tl)| tapl::slot_addr(&t.batched_addr, name, tl.slot))
+        .unwrap_or_else(|| eng.lanes.as_ref().expect("lanes").shared_acts[name].0)
 }
 
 /// One collected batched launch of the lanes (`Taps::step_slots`), slot `j`'s tensors named

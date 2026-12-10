@@ -4922,21 +4922,19 @@ impl Inkling2Engine {
             .map_err(|e| format!("read logits D2H: {e}"))?;
         let raw = &self.stage_io.as_slice()[..bytes];
         let cap = self.dims.logit_softcap;
-        let mut bf16 = Vec::with_capacity(vocab);
-        for &ch in raw.as_chunks::<2>().0 {
-            let bits = u16::from_le_bytes(ch);
-            if cap > 0.0 {
-                let x = crate::fp8::bf16_to_f32(bits);
-                bf16.push(crate::fp8::f32_to_bf16_rne((x / cap).tanh() * cap));
-            } else {
-                bf16.push(bits);
-            }
-        }
-        // `--circuit-breaker`: a NaN or an infinity in a row the host read ends the request
+        let mut bf16: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|&ch| u16::from_le_bytes(ch)).collect();
+        // `--circuit-breaker`: a NaN or an infinity in a row the host read ends the request (the
+        // row as the card wrote it: the soft cap below would turn an infinity into the cap)
         if let Some(crate::circuit_breaker::Verdict::End(msg)) =
             self.breaker.as_ref().map(|b| b.logits(&bf16, u64::from(seq_pos)))
         {
             return Err(msg);
+        }
+        if cap > 0.0 {
+            for bits in &mut bf16 {
+                let x = crate::fp8::bf16_to_f32(*bits);
+                *bits = crate::fp8::f32_to_bf16_rne((x / cap).tanh() * cap);
+            }
         }
         let dev_sp = self.dev_sample_params(params);
         Ok(sample_row(&bf16, &dev_sp, 0, seq_pos, true).token as i32)
@@ -5925,7 +5923,6 @@ impl Inkling2Engine {
             }
             let next_tok = self.run_step(cur_tok, cursor_val, bucket, params)?;
             let tl = insight_rt::last(self);
-            insight_rt::step(self, insight_rt::Path::K0, tl, 1, cursor_val, &[cur_tok], &[next_tok])?;
             if keep_logits {
                 step_logits.push(self.read_step_logits(1)?);
             }
@@ -5943,6 +5940,9 @@ impl Inkling2Engine {
             } else {
                 next_tok
             };
+            // step taps: this step's row, with the token the next step reads (a forced one under
+            // teacher forcing)
+            insight_rt::step(self, insight_rt::Path::K0, tl, 1, cursor_val, &[cur_tok], &[next_tok])?;
             decode_steps += 1;
             budget.record_emitted(1);
             generated.push(next_tok);

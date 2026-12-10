@@ -479,12 +479,21 @@ pub fn plan_alternates(tensors: &[String], acts: &mut BTreeMap<String, u64>) -> 
     Ok(lens)
 }
 
+/// The address of buffer `slot` of the step tensor `name` in `addr` (slot 0 is the tensor's own
+/// buffer, slot `s > 0` its alternate [`alt_name`]); `None` when `addr` holds no such buffer.
+pub fn slot_addr(addr: &BTreeMap<String, u64>, name: &str, slot: u64) -> Option<u64> {
+    if slot > 0 {
+        addr.get(&alt_name(name, slot)).copied()
+    } else {
+        addr.get(name).copied()
+    }
+}
+
 /// Binds the tapped tensors `names` in the pool of a launch that writes buffer `slot` of each
 /// (`nc_tap_slot`, `it_turn_slot`); slot 0 is the tensor's own buffer.
 pub fn bind_slot(names: &[String], addr: &BTreeMap<String, u64>, slot: u64, pool: &mut BTreeMap<String, u64>) {
     for t in names {
-        let name = if slot > 0 { alt_name(t, slot) } else { t.clone() };
-        if let Some(&a) = addr.get(&name) {
+        if let Some(a) = slot_addr(addr, t, slot) {
             pool.insert(t.clone(), a);
         }
     }
@@ -648,6 +657,17 @@ struct LaneState {
     /// position in them.
     ctx: Vec<i32>,
     ctx_first_image: u64,
+}
+
+/// The tokens of a lane's summarised context after a step whose first row is at `cursor` and
+/// whose accepted rows read `toks`: they are replaced from `cursor` on where the step continues
+/// them (`it_ctx_continues`), and stay as they are after a gap (steps that gave no readout), so
+/// every token stays at its own position.
+fn ctx_step(ctx: &mut Vec<i32>, cursor: u64, toks: &[i32]) {
+    if v::it_ctx_continues(ctx.len() as u64, cursor) {
+        ctx.truncate(cursor as usize);
+        ctx.extend_from_slice(toks);
+    }
 }
 
 /// The step taps of a load.
@@ -957,10 +977,7 @@ impl Taps {
                     // continues them (after a step that gave no readout they end before its
                     // cursor, and stay there: a token at a wrong position would let `rd_keep`
                     // keep a summary of text that is not in the next prompt)
-                    if v::it_ctx_continues(st.ctx.len() as u64, p.cursor) {
-                        st.ctx.truncate(p.cursor as usize);
-                        st.ctx.extend_from_slice(&p.toks_in[..n_acc.min(p.toks_in.len())]);
-                    }
+                    ctx_step(&mut st.ctx, p.cursor, &p.toks_in[..n_acc.min(p.toks_in.len())]);
                     r.step(radar::StepJob {
                         lane: p.lane,
                         tap: tap.clone(),
