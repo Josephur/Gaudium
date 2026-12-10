@@ -24,18 +24,19 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use super::layout as fw;
-use crate::json::{parse_json, JsonValue};
+use crate::json::JsonValue;
+use crate::synapse::scal_fw;
 use crate::verified as v;
 
 /// The command-line flag naming the firmware image.
 pub const FLAG: &str = "--nic-firmware";
 /// The runtime's variables the flag reads and sets.
-pub const OVERRIDE_ENV: &str = "SCAL_CFG_OVERRIDE_PATH";
-pub const BIN_PATH_ENV: &str = "HABANA_SCAL_BIN_PATH";
+pub const OVERRIDE_ENV: &str = scal_fw::OVERRIDE_ENV;
+pub const BIN_PATH_ENV: &str = scal_fw::BIN_PATH_ENV;
 /// The runtime's variable naming another directory of stock images.
-pub const STOCK_ENV: &str = "ENGINES_FW_RELEASE_BUILD";
+pub const STOCK_ENV: &str = scal_fw::STOCK_ENV;
 /// Where the runtime's package installs the stock images.
-pub const STOCK_DIR: &str = "/opt/habanalabs/engines_fw";
+pub const STOCK_DIR: &str = scal_fw::STOCK_DIR;
 
 /// The runtime's engine cluster of the NIC cores, and the stock image it names.
 pub const CLUSTER_PATH: &str = "/gaudi2/cores/engine_clusters/6";
@@ -124,47 +125,26 @@ pub fn check_image(bytes: &[u8]) -> Result<(), String> {
 
 /// The three operations that give the NIC cluster our image.
 pub fn firmware_ops() -> Vec<JsonValue> {
-    let op = |kind: &str, path: String, value: &str| {
-        JsonValue::Object(vec![
-            ("op".into(), JsonValue::Str(kind.into())),
-            ("path".into(), JsonValue::Str(path)),
-            ("value".into(), JsonValue::Str(value.into())),
-        ])
-    };
-    vec![
-        op("test", format!("{CLUSTER_PATH}/name"), CLUSTER_NAME),
-        op("test", format!("{CLUSTER_PATH}/binary_name"), STOCK_IMAGE),
-        op("replace", format!("{CLUSTER_PATH}/binary_name"), fw::IMAGE_NAME),
-    ]
+    scal_fw::cluster_firmware_ops(CLUSTER_PATH, CLUSTER_NAME, STOCK_IMAGE, fw::IMAGE_NAME)
 }
 
 /// The patch to hand the runtime: the operations of `existing` (the text of the patch the
 /// environment already names, if any), then ours. A patch that already touches the NIC
-/// cluster's image is refused: two sets of firmware operations cannot both hold.
+/// cluster's image (directly, via an ancestor, or via `from`) is refused.
 pub fn compose_patch(existing: Option<&str>) -> Result<String, String> {
-    let mut ops = match existing {
-        None => Vec::new(),
-        Some(text) => match parse_json(text).map_err(|e| format!("not JSON ({e})"))? {
-            JsonValue::Array(a) => a,
-            _ => return Err("not a JSON patch (an array of operations)".into()),
-        },
-    };
-    for o in &ops {
-        let path = o.get("path").and_then(JsonValue::as_str).unwrap_or("");
-        if path == CLUSTER_PATH || path.starts_with(&format!("{CLUSTER_PATH}/")) {
-            return Err(format!("it already changes {path}, the NIC cores' cluster"));
-        }
-    }
-    ops.extend(firmware_ops());
-    Ok(JsonValue::Array(ops).dump())
+    scal_fw::compose_cluster_patch(
+        existing,
+        CLUSTER_PATH,
+        CLUSTER_NAME,
+        STOCK_IMAGE,
+        fw::IMAGE_NAME,
+        "NIC cores'",
+    )
 }
 
 /// The directory value for [`BIN_PATH_ENV`]: ours first, then what was there.
 pub fn bin_path(dir: &Path, previous: Option<&str>) -> String {
-    match previous {
-        Some(p) if !p.is_empty() => format!("{};{p}", dir.display()),
-        _ => dir.display().to_string(),
-    }
+    scal_fw::bin_path(dir, previous)
 }
 
 fn communication_layer_off() -> bool {
@@ -173,64 +153,20 @@ fn communication_layer_off() -> bool {
         .all(|(k, want)| std::env::var(k).is_ok_and(|have| have == *want))
 }
 
-/// Removes the private directories of processes that are gone.
 fn sweep(root: &Path) {
-    let Ok(rd) = std::fs::read_dir(root) else {
-        return;
-    };
-    for e in rd.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        let pid = name.strip_prefix("gaudium-nic-").and_then(|p| p.split('-').next()).and_then(|p| p.parse::<u32>().ok());
-        if let Some(pid) = pid {
-            if pid != std::process::id() && !Path::new(&format!("/proc/{pid}")).exists() {
-                let _ = std::fs::remove_dir_all(e.path());
-            }
-        }
-    }
+    scal_fw::sweep(root, "gaudium-nic-");
 }
 
 fn link_stock_images(stock: &Path, dir: &Path) -> Result<usize, String> {
-    let rd = std::fs::read_dir(stock).map_err(|e| format!("read the stock images in {}: {e}", stock.display()))?;
-    let mut n = 0;
-    for e in rd.flatten() {
-        let name = e.file_name();
-        if Path::new(&name).extension().is_some_and(|x| x == "bin") {
-            std::os::unix::fs::symlink(e.path(), dir.join(&name))
-                .map_err(|e| format!("link {}: {e}", name.to_string_lossy()))?;
-            n += 1;
-        }
-    }
-    if n == 0 {
-        return Err(format!("no stock image (*.bin) in {}", stock.display()));
-    }
-    Ok(n)
+    scal_fw::link_stock_images(stock, dir, &format!("{}.bin", fw::IMAGE_NAME))
 }
 
-/// Makes this process's private directory under `root`: a new directory (never one that is
-/// already there, which someone else could have made and could still write to) with a name no
-/// other process can guess ahead of time, readable and writable by this user only.
 fn private_dir(root: &Path) -> Result<PathBuf, String> {
-    use std::os::unix::fs::DirBuilderExt;
-    let mut last = String::new();
-    for _ in 0..8 {
-        let mut nonce = [0u8; 8];
-        std::fs::File::open("/dev/urandom")
-            .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut nonce))
-            .map_err(|e| format!("{FLAG}: read /dev/urandom: {e}"))?;
-        let dir = root.join(format!("gaudium-nic-{}-{:016x}", std::process::id(), u64::from_le_bytes(nonce)));
-        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
-            Ok(()) => return Ok(dir),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = format!("{} exists", dir.display()),
-            Err(e) => return Err(format!("{FLAG}: create {}: {e}", dir.display())),
-        }
-    }
-    Err(format!("{FLAG}: no new private directory under {}: {last}", root.display()))
+    scal_fw::private_dir(root, "gaudium-nic-", FLAG)
 }
 
-/// Writes a file that must not exist yet (and is never a link someone left in its place).
 fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    std::fs::OpenOptions::new().write(true).create_new(true).open(path)?.write_all(bytes)
+    scal_fw::write_new(path, bytes)
 }
 
 /// Sets the process up to load `image` on the NIC cores, or says why not. Must run before the
@@ -300,6 +236,7 @@ pub fn prepare(image: &Path) -> Result<&'static Started, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::json::parse_json;
 
     fn image() -> Vec<u8> {
         let mut b = vec![0u8; fw::IMAGE_BYTES as usize];

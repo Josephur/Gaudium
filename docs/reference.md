@@ -52,6 +52,13 @@ Usage:
                                             cores against the engine's own model of it, at
                                             the shapes of a real model (opens the card; no
                                             model is loaded; docs/nic-cores.md)
+  gaudium --mme-firmware <image> --mme-selftest
+                                            Check external MME Engine ARC firmware
+                                            (G2CF_MME_INDIRECT_V1) on ARC31 and ARC32:
+                                            MODE_PASSTHROUGH, MODE_INDEXED weight address
+                                            patching, MODE_ROUTED + 0xFFFF NULL_DESC skip,
+                                            and clean restore (opens the card; no model is
+                                            loaded)
   gaudium --probe-copy [GiB]                Measure copies between the card and host memory
                                             (both directions, through the pinned transfer ring
                                             the host-RAM prefix cache uses; opens the card;
@@ -186,6 +193,20 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         ENGINES_FW_RELEASE_BUILD, else /opt/habanalabs/engines_fw. The
                         next process without the flag gets the stock firmware again.
                         Tokens and speed stay as they are (docs/nic-cores.md)
+  --mme-firmware <image>
+                        Opt-in (default: the card's stock eng_mme_cmpt firmware). Loads
+                        external MME Engine ARC firmware implementing G2CF_MME_INDIRECT_V1
+                        on ARC31 (DCORE0_MME_0) and ARC32 (DCORE2_MME_0) for this process.
+                        The image is checked (294,956-byte engine container, all-zero
+                        DCCM, valid HBM reset vector, G2M1 magic) and refused otherwise.
+                        Nothing installed is written: <image> is copied as eng_g2cf_mme.bin
+                        beside links to stock images in a private directory prepended to
+                        HABANA_SCAL_BIN_PATH, and three RFC 6902 operations for
+                        /gaudi2/cores/engine_clusters/1 are appended to
+                        SCAL_CFG_OVERRIDE_PATH (composes cleanly with --nic-firmware and
+                        existing pool patches; conflicting edits on that cluster are
+                        refused). Starts in MODE_PASSTHROUGH and restores MODE_PASSTHROUGH
+                        on device teardown
   --context-radar       Opt-in (default: off; needs --nic-firmware). One NIC core keeps
                         a summary of every chunk of the context (the summed keys of one
                         attention layer) and, for each decode step, scores the step's

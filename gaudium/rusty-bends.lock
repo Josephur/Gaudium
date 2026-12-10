@@ -3886,6 +3886,98 @@ b965cccd9d78d0e1  ml_page_forward_prefix  law ml_page_forward_prefix : for + lo 
 6782363c84f9831b  ml_page_in_list  law ml_page_in_list : for + i : Nat for + n : Nat for + lo : Nat for + hi : Nat for + limit : Nat for + back : Bool for ok : { ml_on_page ( i , n , lo , hi , limit , back ) == True { } : Bool } { Nat.is_lt ( i , n ) == True { } : Bool }
 # promise ml_page_in_list: every position on a page is a position of the model list
 # harm ml_page_in_list: the shell would index past the end of the list
+fac8386bca2b238f  mme_activate_from_active_stays_active  law mme_activate_from_active_stays_active : { mme_core_step ( MmeActive { } , MmeEvActive { } ) == MmeActive { } : MmeCore }
+# promise mme_activate_from_active_stays_active: an acknowledged reconfiguration from MmeActive keeps the core in MmeActive
+1a6d8d78dd2bb77a  mme_activate_from_passthrough_enters_active  law mme_activate_from_passthrough_enters_active : { mme_core_step ( MmePassthrough { } , MmeEvActive { } ) == MmeActive { } : MmeCore }
+# promise mme_activate_from_passthrough_enters_active: an acknowledged activation from MmePassthrough enters MmeActive
+d72b9e249fb80623  mme_active_admits_all_and_unquiet  law mme_active_admits_all_and_unquiet : for k : MmeAsk { Bool.and ( mme_admits ( MmeActive { } , k ) , Bool.not ( mme_quiet ( MmeActive { } ) ) ) == True { } : Bool }
+# promise mme_active_admits_all_and_unquiet: an active core admits both reconfiguration and passthrough restore while remaining unquiet
+a2b1480d97601acc  mme_active_restore_admitted_quiet_and_reusable  law mme_active_restore_admitted_quiet_and_reusable : { Bool.and ( mme_admits ( MmeActive { } , MmeAskRestore { } ) , Bool.and ( mme_quiet ( mme_core_step ( MmeActive { } , MmeEvPassthrough { } ) ) , mme_admits ( mme_core_step ( MmeActive { } , MmeEvPassthrough { } ) , MmeAskConfigure { } ) ) ) == True { } : Bool }
+# promise mme_active_restore_admitted_quiet_and_reusable: an active core admits restore, becomes quiet on passthrough ACK, and remains usable for subsequent configuration
+f825ee23d4ef98a9  mme_failed_refuses_and_quiet  law mme_failed_refuses_and_quiet : for k : MmeAsk { Bool.or ( mme_admits ( MmeFailed { } , k ) , Bool.not ( mme_quiet ( MmeFailed { } ) ) ) == False { } : Bool }
+# promise mme_failed_refuses_and_quiet: MmeFailed refuses every host command and is quiet for HBM teardown
+dd77c0cbe8105d3e  mme_failed_stays_failed  law mme_failed_stays_failed : for e : MmeEvent { mme_core_step ( MmeFailed { } , e ) == MmeFailed { } : MmeCore }
+# promise mme_failed_stays_failed: MmeFailed is absorbing under every mme_core_step event
+72df908acb44a751  mme_lost_refuses_and_unquiet  law mme_lost_refuses_and_unquiet : for k : MmeAsk { Bool.or ( mme_admits ( MmeLost { } , k ) , mme_quiet ( MmeLost { } ) ) == False { } : Bool }
+# promise mme_lost_refuses_and_unquiet: MmeLost refuses every host command and is never quiet for HBM teardown
+6274d09dcaf1e3a6  mme_lost_stays_lost  law mme_lost_stays_lost : for e : MmeEvent { mme_core_step ( MmeLost { } , e ) == MmeLost { } : MmeCore }
+# promise mme_lost_stays_lost: MmeLost is absorbing under every mme_core_step event
+a9b6e3cd53386ee8  mme_no_overlap_accepts_separated  law mme_no_overlap_accepts_separated : for + a_off : Nat for + a_len : Nat for + gap : Nat for + b_len : Nat { mme_no_overlap ( a_off , a_len , Nat.add ( a_off , Nat.add ( a_len , gap ) ) , b_len ) == True { } : Bool }
+# promise mme_no_overlap_accepts_separated: adjacent or separated regions (second starting at or after first ends) are accepted
+bd20e4a0cddd0f16  mme_no_overlap_excludes_interior  law mme_no_overlap_excludes_interior : for + a_off : Nat for + a_lp : Nat for + b_off : Nat for + b_lp : Nat { Bool.and ( mme_no_overlap ( a_off , 1n + a_lp , b_off , 1n + b_lp ) , Bool.and ( Nat.is_le ( a_off , b_off ) , Nat.is_lt ( b_off , Nat.add ( a_off , 1n + a_lp ) ) ) ) == False { } : Bool }
+# promise mme_no_overlap_excludes_interior: non-overlapping positive regions never let the second start inside the first
+446dafa73f170864  mme_no_overlap_symmetric  law mme_no_overlap_symmetric : for + a_off : Nat for + a_len : Nat for + b_off : Nat for + b_len : Nat { mme_no_overlap ( a_off , a_len , b_off , b_len ) == mme_no_overlap ( b_off , b_len , a_off , a_len ) : Bool }
+# promise mme_no_overlap_symmetric: mme_no_overlap is symmetric in its two intervals (preventing reverse-order overlaps as well)
+d4bb5db7cf0dd3cc  mme_passthrough_ack_stays_passthrough  law mme_passthrough_ack_stays_passthrough : { mme_core_step ( MmePassthrough { } , MmeEvPassthrough { } ) == MmePassthrough { } : MmeCore }
+# promise mme_passthrough_ack_stays_passthrough: an acknowledged passthrough restore from MmePassthrough keeps the core in MmePassthrough
+773f3b8da5fdb170  mme_passthrough_admits_all_and_quiet  law mme_passthrough_admits_all_and_quiet : for k : MmeAsk { Bool.and ( mme_admits ( MmePassthrough { } , k ) , mme_quiet ( MmePassthrough { } ) ) == True { } : Bool }
+# promise mme_passthrough_admits_all_and_quiet: a core in MmePassthrough admits both configuration and restore commands and is quiet
+ccc9db9206f2a0f2  mme_quiet_evidence_fault_suffices  law mme_quiet_evidence_fault_suffices : for + am : Bool for + ao : Bool for + pa : Bool for + wa : Bool { mme_quiet_evidence ( True { } , am , ao , pa , wa ) == True { } : Bool }
+# promise mme_quiet_evidence_fault_suffices: observed firmware halt (STATE_FAULT) always suffices as quiet evidence
+2a26c06963daa482  mme_quiet_evidence_late_active_ack_never_quiet  law mme_quiet_evidence_late_active_ack_never_quiet : for + wa : Bool { mme_quiet_evidence ( False { } , True { } , True { } , True { } , wa ) == False { } : Bool }
+# promise mme_quiet_evidence_late_active_ack_never_quiet: a late successful ACK for an indirect activation never counts as quiet evidence
+40d8dcf7ff6419c2  mme_quiet_evidence_no_fault_needs_ack  law mme_quiet_evidence_no_fault_needs_ack : for + ao : Bool for + pa : Bool for + wa : Bool { mme_quiet_evidence ( False { } , False { } , ao , pa , wa ) == False { } : Bool }
+# promise mme_quiet_evidence_no_fault_needs_ack: without firmware halt or a matching ACK sequence, quiet evidence is always False
+88f11c79cf09c72d  mme_quiet_evidence_passthrough_ack_is_quiet  law mme_quiet_evidence_passthrough_ack_is_quiet : for + wa : Bool { mme_quiet_evidence ( False { } , True { } , True { } , False { } , wa ) == True { } : Bool }
+# promise mme_quiet_evidence_passthrough_ack_is_quiet: a late successful ACK for a passthrough restore proves quiescence
+61daca70d884ee0a  mme_quiet_evidence_refused_from_active_never_quiet  law mme_quiet_evidence_refused_from_active_never_quiet : for + pa : Bool { mme_quiet_evidence ( False { } , True { } , False { } , pa , True { } ) == False { } : Bool }
+# promise mme_quiet_evidence_refused_from_active_never_quiet: a refused request (restore or reconfig) from an already-active core never counts as quiet evidence
+cfaf3e1ced0829e0  mme_quiet_evidence_refused_from_passthrough_is_quiet  law mme_quiet_evidence_refused_from_passthrough_is_quiet : for + pa : Bool { mme_quiet_evidence ( False { } , True { } , False { } , pa , False { } ) == True { } : Bool }
+# promise mme_quiet_evidence_refused_from_passthrough_is_quiet: a late refusal when the core was previously in passthrough proves quiescence
+2542a6ca678b2919  mme_region_accepts_valid  law mme_region_accepts_valid : for + q : Nat for + cp : Nat for + ep : Nat for + ap : Nat for + m_extra : Nat for + w_extra : Nat { mme_region_in_window ( Nat.mul ( q , 1n + ap ) , 1n + cp , 1n + ep , 1n + ap , Nat.add ( 1n + cp , m_extra ) , Nat.add ( Nat.mul ( q , 1n + ap ) , Nat.add ( Nat.mul ( 1n + cp , 1n + ep ) , w_extra ) ) ) == True { } : Bool }
+# promise mme_region_accepts_valid: any aligned non-empty region within max_count whose end fits inside win_size is accepted
+c32a194ba65f97ed  mme_region_end_within_window  law mme_region_end_within_window : for + off : Nat for + count : Nat for + ep : Nat for + al : Nat for + mc : Nat for + ws : Nat { Bool.and ( mme_region_in_window ( off , count , 1n + ep , al , mc , ws ) , Nat.is_gt ( Nat.add ( off , Nat.mul ( count , 1n + ep ) ) , ws ) ) == False { } : Bool }
+# promise mme_region_end_within_window: any region accepted by mme_region_in_window ends at or before win_size
+4351832f2141597e  mme_region_rejects_over_max  law mme_region_rejects_over_max : for + off : Nat for + count : Nat for + eb : Nat for + al : Nat for + mc : Nat for + ws : Nat { Bool.and ( mme_region_in_window ( off , count , eb , al , mc , ws ) , Nat.is_gt ( count , mc ) ) == False { } : Bool }
+# promise mme_region_rejects_over_max: mme_region_in_window never accepts a count exceeding max_count
+d17efe57ae5b8197  mme_region_rejects_zero_count  law mme_region_rejects_zero_count : for + off : Nat for + eb : Nat for + al : Nat for + mc : Nat for + ws : Nat { mme_region_in_window ( off , 0n , eb , al , mc , ws ) == False { } : Bool }
+# promise mme_region_rejects_zero_count: mme_region_in_window always rejects a zero entry count
+e252b5f7b6678829  mme_region_requires_alignment  law mme_region_requires_alignment : for + off : Nat for + count : Nat for + eb : Nat for + ap : Nat for + mc : Nat for + ws : Nat { Bool.and ( mme_region_in_window ( off , count , eb , 1n + ap , mc , ws ) , Nat.is_ne ( Nat.mod ( off , 1n + ap ) , 0n ) ) == False { } : Bool }
+# promise mme_region_requires_alignment: mme_region_in_window never accepts an unaligned offset
+334d63666adf0a81  mme_settle_active_stays_active  law mme_settle_active_stays_active : for + quiet_confirmed : Bool { mme_settle ( MmeActive { } , quiet_confirmed ) == MmeActive { } : MmeCore }
+# promise mme_settle_active_stays_active: mme_settle never changes MmeActive regardless of quiet_confirmed
+3bbe97d85b634e51  mme_settle_failed_stays_failed  law mme_settle_failed_stays_failed : for + quiet_confirmed : Bool { mme_settle ( MmeFailed { } , quiet_confirmed ) == MmeFailed { } : MmeCore }
+# promise mme_settle_failed_stays_failed: mme_settle never leaves MmeFailed regardless of quiet_confirmed
+085b75b18dccabc4  mme_settle_lost_confirmed_enters_failed  law mme_settle_lost_confirmed_enters_failed : { mme_settle ( MmeLost { } , True { } ) == MmeFailed { } : MmeCore }
+# promise mme_settle_lost_confirmed_enters_failed: settling a silent core with confirmed quiescence enters terminal MmeFailed
+e2d91b5e19646501  mme_settle_lost_unconfirmed_stays_lost  law mme_settle_lost_unconfirmed_stays_lost : { mme_settle ( MmeLost { } , False { } ) == MmeLost { } : MmeCore }
+# promise mme_settle_lost_unconfirmed_stays_lost: settling a silent core without confirmed quiescence keeps it in MmeLost
+9a2603d49579c875  mme_settle_stopped_stays_stopped  law mme_settle_stopped_stays_stopped : for + quiet_confirmed : Bool { mme_settle ( MmeStopped { } , quiet_confirmed ) == MmeStopped { } : MmeCore }
+# promise mme_settle_stopped_stays_stopped: mme_settle never leaves MmeStopped regardless of quiet_confirmed
+079f77769695d1d6  mme_silent_disables_and_unquiets  law mme_silent_disables_and_unquiets : for + s : MmeCore for + k : MmeAsk { Bool.and ( mme_admits ( s , k ) , Bool.or ( mme_admits ( mme_core_step ( s , MmeEvSilent { } ) , k ) , mme_quiet ( mme_core_step ( s , MmeEvSilent { } ) ) ) ) == False { } : Bool }
+# promise mme_silent_disables_and_unquiets: a timeout (MmeEvSilent) on any admitted core both revokes admission and marks it unquiet
+7981315aba180559  mme_sob_accepts_interior  law mme_sob_accepts_interior : for + base : Nat for + q : Nat for + extra : Nat { mme_sob_in_range ( Nat.mul ( Nat.add ( Nat.div ( Nat.add ( base , 3n ) , 4n ) , q ) , 4n ) , base , Nat.add ( Nat.sub ( Nat.mul ( Nat.add ( Nat.div ( Nat.add ( base , 3n ) , 4n ) , q ) , 4n ) , base ) , 1n + extra ) ) == True { } : Bool }
+# promise mme_sob_accepts_interior: any 4-byte-aligned SOB address inside [base, base + span) is accepted for both aligned and unaligned base
+2e26a1aa41c6f803  mme_sob_requires_lower_bound  law mme_sob_requires_lower_bound : for + addr : Nat for + base : Nat for + span : Nat { Bool.and ( mme_sob_in_range ( addr , base , span ) , Nat.is_lt ( addr , base ) ) == False { } : Bool }
+# promise mme_sob_requires_lower_bound: mme_sob_in_range never accepts an address below base
+62dcf6e553e021d5  mme_sob_requires_word_align  law mme_sob_requires_word_align : for + addr : Nat for + base : Nat for + span : Nat { Bool.and ( mme_sob_in_range ( addr , base , span ) , Nat.is_ne ( Nat.mod ( addr , 4n ) , 0n ) ) == False { } : Bool }
+# promise mme_sob_requires_word_align: mme_sob_in_range never accepts an address not 4-byte aligned
+015b884a6e3e60ce  mme_sob_within_span  law mme_sob_within_span : for + addr : Nat for + base : Nat for + span : Nat { Bool.and ( mme_sob_in_range ( addr , base , span ) , Nat.is_le ( Nat.add ( base , span ) , addr ) ) == False { } : Bool }
+# promise mme_sob_within_span: any accepted SOB LBU address lies strictly below base + span
+7c2b7f7b67ed7b66  mme_start_iff_image_ok  law mme_start_iff_image_ok : for image_ok : Bool { mme_started ( mme_start ( image_ok ) ) == image_ok : Bool }
+# promise mme_start_iff_image_ok: MME firmware starts if and only if the supplied image passes validation
+6ca0bfad2fbc8684  mme_stop_from_active_stays_unquiet  law mme_stop_from_active_stays_unquiet : for + quiet_confirmed : Bool { mme_quiet ( mme_settle ( mme_core_step ( MmeActive { } , MmeEvStop { } ) , quiet_confirmed ) ) == False { } : Bool }
+# promise mme_stop_from_active_stays_unquiet: stopping an active core without restoring passthrough first stays unquiet even after settlement
+a164c5bbc88dea6d  mme_stop_from_passthrough_enters_stopped  law mme_stop_from_passthrough_enters_stopped : { mme_core_step ( MmePassthrough { } , MmeEvStop { } ) == MmeStopped { } : MmeCore }
+# promise mme_stop_from_passthrough_enters_stopped: stopping a core in passthrough enters terminal quiet MmeStopped
+5f1899344c2c47b5  mme_stopped_refuses_and_quiet  law mme_stopped_refuses_and_quiet : for k : MmeAsk { Bool.or ( mme_admits ( MmeStopped { } , k ) , Bool.not ( mme_quiet ( MmeStopped { } ) ) ) == False { } : Bool }
+# promise mme_stopped_refuses_and_quiet: MmeStopped refuses every host command and is quiet for HBM teardown
+5346eb7733f0873c  mme_stopped_stays_stopped  law mme_stopped_stays_stopped : for e : MmeEvent { mme_core_step ( MmeStopped { } , e ) == MmeStopped { } : MmeCore }
+# promise mme_stopped_stays_stopped: MmeStopped is absorbing under every mme_core_step event
+4a54b4e9d8e96059  mme_trouble_from_active_enters_failed  law mme_trouble_from_active_enters_failed : { mme_core_step ( MmeActive { } , MmeEvTrouble { } ) == MmeFailed { } : MmeCore }
+# promise mme_trouble_from_active_enters_failed: trouble on an active core enters terminal MmeFailed
+b82c6bfaf00fa8d9  mme_trouble_from_passthrough_enters_failed  law mme_trouble_from_passthrough_enters_failed : { mme_core_step ( MmePassthrough { } , MmeEvTrouble { } ) == MmeFailed { } : MmeCore }
+# promise mme_trouble_from_passthrough_enters_failed: trouble on a core in passthrough enters terminal MmeFailed
+ac3d89e48010da79  mme_unverified_refuses_all  law mme_unverified_refuses_all : for k : MmeAsk { mme_admits ( MmeOff { } , k ) == False { } : Bool }
+# promise mme_unverified_refuses_all: an unverified MME core admits no host configuration or restore commands
+55d86c9858979376  mme_verified_enters_passthrough  law mme_verified_enters_passthrough : { mme_core_step ( MmeOff { } , MmeEvVerified { } ) == MmePassthrough { } : MmeCore }
+# promise mme_verified_enters_passthrough: verifying an unverified core enters MmePassthrough
+0d1238c012e115a9  mme_wd_window_accepts_bounded  law mme_wd_window_accepts_bounded : for + s : Nat for + d : Nat { mme_wd_window_ok ( s , Nat.add ( s , 1n + d ) ) == True { } : Bool }
+# promise mme_wd_window_accepts_bounded: every non-empty bounded activation window [s, s + 1 + d) is accepted
+968811b7c9c970dd  mme_wd_window_accepts_unbounded  law mme_wd_window_accepts_unbounded : for + s : Nat { mme_wd_window_ok ( s , 0n ) == True { } : Bool }
+# promise mme_wd_window_accepts_unbounded: an unbounded activation window (wd_end == 0) is always accepted
+2d943f945aec22db  mme_wd_window_rejects_empty_or_inverted  law mme_wd_window_rejects_empty_or_inverted : for + s : Nat for + e : Nat { Bool.and ( mme_wd_window_ok ( s , 1n + e ) , Nat.is_le ( 1n + e , s ) ) == False { } : Bool }
+# promise mme_wd_window_rejects_empty_or_inverted: a bounded activation window rejects wd_end <= wd_start
 0afeee2dd389f4cb  mmp_choice_is_candidate  law mmp_choice_is_candidate : for ok : Bool for best : MmpPick for + i : Nat for + rank : Nat { mmp_index_from ( mmp_step ( ok , best , i , rank ) , best , i ) == True { } : Bool }
 # promise mmp_choice_is_candidate: the chosen projector file is always the file just seen or the earlier choice, so it is always one of the candidates
 # harm mmp_choice_is_candidate: an index past the candidate list would name no file or another one

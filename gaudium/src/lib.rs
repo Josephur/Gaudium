@@ -31,6 +31,7 @@ pub mod live_profile;
 pub mod live_report;
 pub mod logprobs;
 pub mod media;
+pub mod mme;
 pub mod model_spec;
 pub mod model_text;
 pub mod moe_cache;
