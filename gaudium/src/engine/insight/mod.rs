@@ -1,0 +1,1101 @@
+//! Step taps shared by every engine family: what the features on the NIC cores
+//! (`--context-radar`, `--mind-reader`, `--circuit-breaker-nic`) and the capture
+//! (`--tap-capture`) read of a decode step, for any model, any lane count and any decode loop.
+//!
+//! An engine family supplies a description of its step tensors ([`TapModel`]: the tensor names,
+//! the hidden rows' width and stride, the head shape and the query block's row order, the key
+//! cache of each lane, and whether its unit is a layer or an application of a looped block), and
+//! calls the hooks of [`Taps`] from its decode loops. Everything else is here: what a load taps
+//! ([`want`]), the plan of the extra buffers ([`plan`], [`plan_alternates`]), their placement in
+//! the cores' address windows ([`place`]), which buffer a launch writes ([`bind`],
+//! [`Taps::launch`], [`Taps::launch_turn`]), each lane's request state, the step reports and the
+//! prefill's progress.
+//!
+//! Nothing is added to a compiled graph. The tensors a feature reads are already persistent
+//! tensors of every decode-step recipe, each with its own device buffer: a unit's output rows and
+//! an attention unit's query block. The engine only gives a tapped tensor more buffers and binds
+//! them in turn, so that a reader has time to read one before it is written again (`nc_tap_slot`,
+//! `it_turn_slot`). Recipes, their fingerprints and their cache entries are those of an engine
+//! without taps; only prepared launches are added. With every feature off, nothing here runs:
+//! no buffer is planned, no launch is prepared, and the decode loops make the same launches.
+//!
+//! Whether a buffer is still the launch's that a reader took it for is decided by launch numbers
+//! ([`Taps::launch`], `nc_fresh`): the launch that writes a buffer again cannot run before the
+//! engine has made it, and the engine counts every launch before it submits it.
+//!
+//! Every report names the lane whose rows it gives, and carries that lane's request tap and
+//! breaker: a readout reaches the request whose buffers the core read, and no other. A loop that
+//! cannot give a readout for a step says why on the request's tap ([`Taps::no_readout`]).
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::Path as FsPath;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use crate::circuit_breaker::Breaker;
+use crate::core::kv_cache::{self, KvDtype};
+use crate::model_spec::ModelFamily;
+use crate::nic::insight::InsightTap;
+use crate::nic::options::{self, TapKind};
+use crate::nic::probes::{self, MindReader, ProbeSet};
+use crate::nic::radar::{self, Radar, RadarGeometry};
+use crate::nic::twin::RadarShape;
+use crate::nic::watchdog::{self, Watchdog};
+use crate::nic::wire::{ProbeSetup, RadarSetup, WatchdogSetup};
+use crate::nic::{layout as fw, selftest};
+use crate::synapse::device::HpuDevice;
+use crate::verified as v;
+
+/// Engine families whose tap description is still to be written, with the issue that tracks
+/// it. A feature asked for is off for their models beside other models (and `/props` says so),
+/// and fails the load of a process that serves one alone (`options::untapped_engine`). The one
+/// place this list is kept: `tests/tap_contract.rs` fails when a family is neither described nor
+/// listed here.
+pub const PENDING: [(ModelFamily, &str, u32); 3] = [
+    (ModelFamily::Qwen4Moe, "Qwen4-MoE", 353),
+    (ModelFamily::Gemma4, "Gemma 4", 353),
+    (ModelFamily::Inkling2, "Inkling 2", 353),
+];
+
+/// The pending entry of `family`, if its taps are not described yet.
+pub fn pending(family: ModelFamily) -> Option<(&'static str, u32)> {
+    PENDING.iter().find(|(f, _, _)| *f == family).map(|&(_, name, issue)| (name, issue))
+}
+
+// ---------------------------------------------------------------------------------------------
+// The description an engine family supplies
+// ---------------------------------------------------------------------------------------------
+
+/// What one step of the engine's trunk is called in a readout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unit {
+    /// A layer of a plain stack.
+    Layer,
+    /// One application of a looped block (a block run several times per token).
+    Application,
+}
+
+impl Unit {
+    pub fn word(self) -> &'static str {
+        match self {
+            Unit::Layer => "layer",
+            Unit::Application => "application",
+        }
+    }
+}
+
+/// How the rows of a query block are laid out, as the radar's firmware reads them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueryOrder {
+    /// Row `(g * gq + hl) * trows + t` holds query head `hl` of kv head `g` for step row `t`
+    /// (`rd_q_row`): the only order the firmware reads.
+    HeadGroupRows,
+    /// Another order: the radar cannot read this family's query blocks.
+    Other,
+}
+
+/// The step tensors of an engine family, as the taps read them.
+#[derive(Debug, Clone)]
+pub struct TapModel {
+    /// The engine's name in messages.
+    pub family: &'static str,
+    pub unit: Unit,
+    /// Units of the trunk (layers, or applications of the looped block).
+    pub units: u64,
+    /// Elements of one hidden row, and bytes from one row of a unit's output to the next.
+    pub hidden: u64,
+    pub hidden_stride: u64,
+    /// Whether the output rows are BF16 (what the probes and the watchdog read).
+    pub hidden_bf16: bool,
+    /// Units whose query block and key cache the radar may read.
+    pub attention_units: Vec<u64>,
+    /// The attention head shape of those units: kv heads, query heads per kv head, channels.
+    pub nkv: u64,
+    pub gq: u64,
+    pub dh: u64,
+    pub query_order: QueryOrder,
+    /// The key cache's element type, and positions per cache chunk.
+    pub kv_dtype: KvDtype,
+    pub kv_chunk: u64,
+    /// The unit the radar reads when none is named.
+    pub default_radar_unit: Option<u64>,
+    /// The unit whose output rows the watchdog scans (the hidden state the head reads).
+    pub watchdog_unit: u64,
+    /// Names of a unit's output rows, query block and key cache in the engine's buffer maps.
+    pub hidden_name: fn(u64) -> String,
+    pub query_name: fn(u64) -> String,
+    pub kcache_name: fn(u64) -> String,
+}
+
+impl TapModel {
+    /// The name of the step tensor a capture or a feature means by `(unit, kind)`.
+    pub fn tensor_name(&self, unit: u64, kind: TapKind) -> String {
+        match kind {
+            TapKind::Hidden => (self.hidden_name)(unit),
+            TapKind::Query => (self.query_name)(unit),
+        }
+    }
+
+    /// Whether the description can be used: a trunk, hidden rows the stride holds, and the
+    /// attention units inside the trunk.
+    pub fn check(&self) -> Result<(), String> {
+        if self.units == 0 || self.hidden == 0 {
+            return Err(format!("{}: no units or no hidden state", self.family));
+        }
+        if self.hidden_bf16 && self.hidden_stride < v::nc_bf16_row(self.hidden) {
+            return Err(format!("{}: a row stride of {} bytes does not hold {} BF16 values", self.family, self.hidden_stride, self.hidden));
+        }
+        if let Some(u) = self.attention_units.iter().find(|&&u| u >= self.units) {
+            return Err(format!("{}: attention {} {u} past the trunk", self.family, self.unit.word()));
+        }
+        if self.watchdog_unit >= self.units {
+            return Err(format!("{}: the watchdog's {} past the trunk", self.family, self.unit.word()));
+        }
+        Ok(())
+    }
+}
+
+/// The unit nearest to four fifths of the depth among `attention` (the radar's default reading
+/// point; measured on the 27B with `tools/nic_insight/radar_check.py`: of its 16 attention
+/// layers, layers 51 and 55 of 64 give most of their attention to the passage a reply is
+/// reading, and the radar's score ranks that passage highest there; `docs/context-radar.md`).
+pub fn default_radar_unit(units: u64, attention: &[u64]) -> Option<u64> {
+    let want = units * 4 / 5;
+    attention.iter().copied().min_by_key(|&l| l.abs_diff(want))
+}
+
+// ---------------------------------------------------------------------------------------------
+// What a load taps
+// ---------------------------------------------------------------------------------------------
+
+/// Name of buffer `slot` of a tapped tensor (`slot` 0 is the tensor's own buffer).
+pub fn alt_name(name: &str, slot: u64) -> String {
+    format!("nc_alt{slot}_{name}")
+}
+
+/// Buffers of a tapped tensor: the ring of the loops that launch ahead (the others use the first
+/// two of them). No loop's ring is larger (`nc_tap_ring_ahead_is_largest`), so counting this
+/// many launches puts every outstanding readout out of date.
+pub fn tap_slots() -> u64 {
+    v::nc_tap_ring(true)
+}
+
+/// The radar's summary buffer.
+pub const RADAR_SUM: &str = "nc_radar_sum";
+/// The probes' weight rows.
+pub const PROBE_W: &str = "nc_probe_w";
+
+/// Chunk sizes the radar tries, smallest first: the finest minimap the core's summary count
+/// allows for the served context.
+const CHUNK_SIZES: [u64; 6] = [32, 64, 128, 256, 512, 1024];
+
+/// The radar of a load: its unit, chunk size and the summaries of the core's table each lane
+/// keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RadarPick {
+    pub unit: u64,
+    pub chunk_tokens: u64,
+    pub per_lane: u64,
+    pub lanes: u64,
+}
+
+impl RadarPick {
+    /// Summaries of the whole table (every lane's range).
+    pub fn cap(&self) -> u64 {
+        self.per_lane * self.lanes
+    }
+}
+
+/// What the options ask this load for, checked against the model before the plan.
+#[derive(Debug, Clone)]
+pub struct Want {
+    /// The tapped step tensors, by name.
+    pub tensors: Vec<String>,
+    pub radar: Option<RadarPick>,
+    pub probes: Option<Arc<ProbeSet>>,
+    /// The circuit breaker's watchdog scans this unit's output rows.
+    pub watchdog: Option<u64>,
+    /// The captured tensors (`--tap-capture`), by name.
+    pub capture: Option<Vec<String>>,
+    /// Lanes of the load.
+    pub lanes: u64,
+}
+
+/// Which of the features' cores answer on this load.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Cores {
+    pub radar: bool,
+    pub probes: bool,
+    pub watchdog: bool,
+}
+
+impl Cores {
+    pub fn of(dev: &HpuDevice) -> Self {
+        let c = dev.nic_cores();
+        Self {
+            radar: c.is_some_and(|c| c.radar.is_some()),
+            probes: c.is_some_and(|c| c.probes.is_some()),
+            watchdog: c.is_some_and(|c| c.watchdog.is_some()),
+        }
+    }
+}
+
+fn no_cores(flag: &str) -> String {
+    format!(
+        "{flag} needs the engine's firmware on the NIC cores: add {} <image> (and {})",
+        crate::nic::start::FLAG,
+        crate::synapse::comm_layer::FLAG
+    )
+}
+
+/// Decides what a load of `m` with `lanes` lanes taps, or why a requested feature cannot run on
+/// it (`it_use`: its core answers and the model's shape fits; the lane count, the decode loop and
+/// the family are no reason). `probes_file`: the model's probes (`options::probes_for`).
+pub fn want(m: &TapModel, max_ctx: u64, lanes: u64, cores: Cores, probes_file: Option<&FsPath>) -> Result<Option<Want>, String> {
+    let o = options::get();
+    if !o.any() {
+        return Ok(None);
+    }
+    m.check()?;
+    let lanes = lanes.max(1);
+    let mut tensors: Vec<String> = Vec::new();
+    let add = |tensors: &mut Vec<String>, t: String| {
+        if !tensors.contains(&t) {
+            tensors.push(t);
+        }
+    };
+    let mut radar = None;
+    if o.radar {
+        let shape = if cores.radar { radar_shape(m, max_ctx, lanes) } else { Err(no_cores(options::RADAR_FLAG)) };
+        let why = shape.as_ref().err().cloned().unwrap_or_default();
+        if options::decide_tapped(options::RADAR_FLAG, cores.radar, shape.is_ok(), why)? {
+            let pick = shape?;
+            add(&mut tensors, (m.query_name)(pick.unit));
+            radar = Some(pick);
+        }
+    }
+    let mut probe_set = None;
+    if o.asks_probes() {
+        // a probes file that cannot be read fails the load (no model could use it)
+        let shape = match (cores.probes, probes_file) {
+            (false, _) => Err(no_cores(options::PROBES_FLAG)),
+            (true, None) => Err(format!("{}: no probes file is named for this model", options::PROBES_FLAG)),
+            (true, Some(path)) => {
+                let set = probes::load(path).map_err(|e| format!("{}: {e}", options::PROBES_FLAG))?;
+                probes_shape(m, set)
+            }
+        };
+        let why = shape.as_ref().err().cloned().unwrap_or_default();
+        if options::decide_tapped(options::PROBES_FLAG, cores.probes, shape.is_ok(), why)? {
+            let set = shape?;
+            add(&mut tensors, (m.hidden_name)(set.layer));
+            probe_set = Some(set);
+        }
+    }
+    let mut wd = None;
+    if o.watchdog {
+        let flag = crate::circuit_breaker::NIC_FLAG;
+        let fits = m.hidden_bf16 && v::it_wd_fit(m.hidden, m.units, fw::MAX_WD_ELEMS);
+        let shape = match (cores.watchdog, fits) {
+            (false, _) => Err(no_cores(flag)),
+            (true, false) => Err(format!(
+                "{flag}: the firmware scans BF16 rows of up to {} elements; this model's hidden state has {}",
+                fw::MAX_WD_ELEMS,
+                m.hidden
+            )),
+            (true, true) => Ok(()),
+        };
+        let why = shape.as_ref().err().cloned().unwrap_or_default();
+        if options::decide_tapped(flag, cores.watchdog, shape.is_ok(), why)? {
+            shape?;
+            add(&mut tensors, (m.hidden_name)(m.watchdog_unit));
+            wd = Some(m.watchdog_unit);
+        }
+    }
+    let mut capture = None;
+    if o.capture_dir.is_some() {
+        // the capture is a tool for one stream: its file holds one request's steps after another
+        if lanes > 1 {
+            return Err(format!("{} follows one request at a time: load with one lane (--parallel 1)", options::CAPTURE_FLAG));
+        }
+        let mut names = Vec::new();
+        for t in &o.capture_tensors {
+            let (unit, kind) = options::parse_tensor(t).ok_or_else(|| format!("{}: '{t}'", options::CAPTURE_TENSORS_FLAG))?;
+            if unit >= m.units || (kind == TapKind::Query && !m.attention_units.contains(&unit)) {
+                return Err(format!("{}: '{t}' is not a step tensor of this model", options::CAPTURE_TENSORS_FLAG));
+            }
+            let name = m.tensor_name(unit, kind);
+            add(&mut tensors, name.clone());
+            names.push(name);
+        }
+        capture = Some(names);
+    }
+    if tensors.is_empty() && capture.is_none() {
+        // every feature asked for is off for this model
+        return Ok(None);
+    }
+    Ok(Some(Want { tensors, radar, probes: probe_set, watchdog: wd, capture, lanes }))
+}
+
+/// The probes if they are for this model (its hidden size and a unit it has), or why not.
+fn probes_shape(m: &TapModel, set: Arc<ProbeSet>) -> Result<Arc<ProbeSet>, String> {
+    if !m.hidden_bf16 || !v::nc_probes_fit(set.hidden, set.layer, m.hidden, m.units) {
+        return Err(format!(
+            "{}: the probes are for {} {} of a model with hidden states of {} values; this model has {} {}s and {}",
+            options::PROBES_FLAG,
+            m.unit.word(),
+            set.layer,
+            set.hidden,
+            m.units,
+            m.unit.word(),
+            m.hidden
+        ));
+    }
+    Ok(set)
+}
+
+/// The radar's unit, chunk size and summaries per lane on this model, or why its shape does not
+/// fit the radar (the unit, the firmware's limits, the key element type, the context, the lanes).
+fn radar_shape(m: &TapModel, max_ctx: u64, lanes: u64) -> Result<RadarPick, String> {
+    let flag = options::RADAR_FLAG;
+    let o = options::get();
+    let unit = match o.radar_layer {
+        Some(l) => l,
+        None => m.default_radar_unit.ok_or_else(|| format!("{flag}: the model has no attention {} the radar reads", m.unit.word()))?,
+    };
+    if !m.attention_units.contains(&unit) {
+        return Err(format!("{} {unit}: not an attention {} of this model", options::RADAR_LAYER_FLAG, m.unit.word()));
+    }
+    if m.query_order != QueryOrder::HeadGroupRows {
+        return Err(format!("{flag}: the firmware does not read this engine's query blocks (their rows are in another order)"));
+    }
+    if !v::rd_shape_ok(m.nkv, m.dh, m.gq, fw::MAX_KV_HEADS, fw::MAX_ROW_ELEMS, fw::MAX_GQ) {
+        return Err(format!(
+            "{flag}: the firmware takes at most {} kv heads, {} elements per position (in groups of four) and {} query heads per kv head; the model has {} x {} and {}",
+            fw::MAX_KV_HEADS,
+            fw::MAX_ROW_ELEMS,
+            fw::MAX_GQ,
+            m.nkv,
+            m.dh,
+            m.gq
+        ));
+    }
+    if !matches!(m.kv_dtype, KvDtype::KvBf16 | KvDtype::KvFp8) {
+        return Err(format!("{flag}: this K/V cache element type is not supported (BF16 and FP8 E4M3 are)"));
+    }
+    // every lane keeps its own range of the core's one table
+    let per_cap = v::rd_lane_cap(fw::MAX_CHUNKS, lanes);
+    let tokens = CHUNK_SIZES
+        .iter()
+        .copied()
+        .find(|&t| v::rd_chunk_ok(t, max_ctx, per_cap, m.kv_chunk, fw::MAX_CHUNK_POS))
+        .ok_or_else(|| {
+            format!("{flag}: no chunk size covers a context of {max_ctx} positions with {per_cap} summaries per lane ({} summaries, {lanes} lanes)", fw::MAX_CHUNKS)
+        })?;
+    Ok(RadarPick { unit, chunk_tokens: tokens, per_lane: v::rd_chunks_for(max_ctx, tokens), lanes })
+}
+
+// ---------------------------------------------------------------------------------------------
+// The plan of the extra buffers
+// ---------------------------------------------------------------------------------------------
+
+/// The buffers a core reads through one window setting, by name, with the bytes each holds. The
+/// plan gives each the room of `nc_window_room`; [`place`] puts it into that room once the
+/// allocator has said where the room starts.
+pub type CoreRead = BTreeMap<String, u64>;
+
+fn room(acts: &mut BTreeMap<String, u64>, lens: &mut CoreRead, name: String, bytes: u64) {
+    acts.insert(name.clone(), v::nc_window_room(bytes));
+    lens.insert(name, bytes);
+}
+
+/// Places every buffer of `lens` in its room (`nc_window_place`) and checks that it lies in one
+/// window there (`nc_in_window`): `addr` then holds the placed addresses. A buffer no place in its
+/// room serves (one longer than half a window can be) fails the load, before a core is ever
+/// given it.
+pub fn place(lens: &CoreRead, addr: &mut BTreeMap<String, u64>) -> Result<(), String> {
+    for (name, &len) in lens {
+        let Some(a) = addr.get_mut(name) else { continue };
+        let at = v::nc_window_place(*a, len, fw::WIN_SPAN);
+        if !v::nc_in_window(at, len, fw::WIN_SPAN) {
+            return Err(format!(
+                "the {len} bytes of {name} cannot be placed in one address window of the NIC cores ({} MiB)",
+                fw::WIN_SPAN >> 20
+            ));
+        }
+        *a = at;
+    }
+    Ok(())
+}
+
+/// Adds the further buffers of every tapped tensor (and the radar's summaries and the probes'
+/// weights) to a map of step activations. A tapped tensor the step graphs do not have is
+/// refused.
+pub fn plan(w: &Want, m: &TapModel, acts: &mut BTreeMap<String, u64>, with_summaries: bool) -> Result<CoreRead, String> {
+    let mut lens = plan_alternates(&w.tensors, acts)?;
+    if let (true, Some(r)) = (with_summaries, w.radar) {
+        // a summary holds one signed byte per key element, whatever the cache's element type
+        let row = v::rd_row_bytes(m.nkv, m.dh, fw::EXP_PAD);
+        room(acts, &mut lens, RADAR_SUM.to_string(), v::nc_rows_bytes(r.cap(), row));
+    }
+    if let (true, Some(set)) = (with_summaries, &w.probes) {
+        room(acts, &mut lens, PROBE_W.to_string(), v::nc_rows_bytes(set.probes.len() as u64, set.hidden));
+    }
+    Ok(lens)
+}
+
+/// The further buffers of `tensors` alone (the verify steps', a batched step's). Every buffer of
+/// a tapped tensor, its own included, gets the room to lie in one window.
+pub fn plan_alternates(tensors: &[String], acts: &mut BTreeMap<String, u64>) -> Result<CoreRead, String> {
+    let mut lens = CoreRead::new();
+    for t in tensors {
+        let bytes = *acts.get(t).ok_or_else(|| format!("the decode step has no tensor {t} to tap"))?;
+        room(acts, &mut lens, t.clone(), bytes);
+        for slot in 1..tap_slots() {
+            room(acts, &mut lens, alt_name(t, slot), bytes);
+        }
+    }
+    Ok(lens)
+}
+
+/// Binds the tapped tensors `names` in the pool of a launch that writes buffer `slot` of each
+/// (`nc_tap_slot`, `it_turn_slot`).
+pub fn bind_slot(names: &[String], addr: &BTreeMap<String, u64>, slot: u64, pool: &mut BTreeMap<String, u64>) {
+    if slot > 0 {
+        for t in names {
+            if let Some(&a) = addr.get(&alt_name(t, slot)) {
+                pool.insert(t.clone(), a);
+            }
+        }
+    }
+}
+
+/// Binds the tapped tensors in the pool of a launch of step parity `parity`, in the first or the
+/// second pair of four launches (`second`; always the first where nothing is launched ahead):
+/// buffer `nc_tap_slot` of each.
+pub fn bind(names: &[String], addr: &BTreeMap<String, u64>, parity: usize, second: bool, pool: &mut BTreeMap<String, u64>) {
+    bind_slot(names, addr, v::nc_tap_slot(parity == 1, second), pool);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The runtime
+// ---------------------------------------------------------------------------------------------
+
+/// What a decode-step launch is to the taps: its number among the engine's launches, the buffer
+/// of each tapped tensor it writes, and whether its prepared launch is the second pair's.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Launch {
+    pub n: u64,
+    pub slot: u64,
+    pub second: bool,
+    pub ahead: bool,
+}
+
+/// Which set of step buffers a step ran in (an engine's loops may have their own).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Path {
+    /// The non-speculative step.
+    K0,
+    /// The verify step of a speculative loop.
+    Verify,
+    /// A batched step of several lanes.
+    Batched,
+}
+
+impl Path {
+    fn code(self) -> u32 {
+        match self {
+            Path::K0 => 0,
+            Path::Verify => 1,
+            Path::Batched => 2,
+        }
+    }
+}
+
+/// One lane's part of a collected decode step.
+#[derive(Debug, Clone, Copy)]
+pub struct LaneStep<'a> {
+    pub lane: usize,
+    /// The name prefix of the lane's own step tensors on a batched path (its query block); empty
+    /// on a path of one stream.
+    pub prefix: &'a str,
+    /// The lane's first row in the step's hidden rows (a batched step holds every lane's rows,
+    /// slot after slot), and its rows per query head.
+    pub row0: u64,
+    pub trows: u64,
+    /// The lane's accepted rows, in the order of the tokens they read (a tree step's accepted
+    /// rows are not contiguous).
+    pub rows: &'a [u32],
+    /// The context position of the first accepted token.
+    pub cursor: u64,
+    /// Context positions whose keys are final after the step (`it_final_rows`).
+    pub valid: u64,
+    /// Row `i` read token `toks_in[i]` and gave `toks_out[i]`; `top1[i]`: the log-probability of
+    /// that token where the request asked for it.
+    pub toks_in: &'a [i32],
+    pub toks_out: &'a [i32],
+    pub top1: &'a [f32],
+}
+
+/// The rows of a lane a core is given, as indices of the step tensor: `it_row` of each accepted
+/// row that `it_lane_row_ok` keeps, at most `it_rows_taken` of them.
+pub fn core_rows(row0: u64, width: u64, rows: &[u32]) -> Vec<u32> {
+    let n = v::it_rows_taken(rows.len() as u64, fw::MAX_ROWS) as usize;
+    rows.iter()
+        .take(n)
+        .map(|&i| u64::from(i))
+        .take_while(|&i| v::it_lane_row_ok(row0, width, i, fw::MAX_STEP_ROWS))
+        .map(|i| v::it_row(row0, i) as u32)
+        .collect()
+}
+
+struct Tap {
+    name: String,
+    kind: TapKind,
+    unit: u64,
+}
+
+struct Capture {
+    file: std::io::BufWriter<std::fs::File>,
+    path: std::path::PathBuf,
+    names: Vec<String>,
+    steps: u64,
+}
+
+/// A lane's request, as the taps know it.
+#[derive(Default)]
+struct LaneState {
+    tap: Option<InsightTap>,
+    breaker: Option<Arc<Breaker>>,
+    prompt_len: u64,
+    /// Steps of the request so far (what a readout shows as its step).
+    step: u64,
+    /// Context positions whose rows are final (the prompt, then the accepted rows of each step).
+    valid: u64,
+    /// The tokens the radar's summaries of this lane were made from, and the first image
+    /// position in them.
+    ctx: Vec<i32>,
+    ctx_first_image: u64,
+}
+
+/// The step taps of a load.
+pub struct Taps {
+    model: TapModel,
+    taps: Vec<Tap>,
+    /// Each tapped tensor's buffers by slot, by path and tensor name.
+    addrs: BTreeMap<(Path, String), Vec<u64>>,
+    radar: Option<Radar>,
+    reader: Option<MindReader>,
+    /// The circuit breaker's watchdog and the unit whose output it scans.
+    watchdog: Option<(Watchdog, u64)>,
+    capture: Option<Capture>,
+    /// Decode-step launches the engine has made, counted before each is submitted (the clock of
+    /// `nc_fresh`). Never reset: a reader's launch number stays comparable across requests.
+    launched: Arc<AtomicU64>,
+    /// Where the launches of a loop that launches ahead are in their cycle of four.
+    turn: v::NcTurn,
+    /// The kind of loop the last counted launch was made by.
+    last_ahead: Option<bool>,
+    lanes: Vec<LaneState>,
+}
+
+fn slots(addr: &BTreeMap<String, u64>, name: &str) -> Option<Vec<u64>> {
+    let mut out = vec![*addr.get(name)?];
+    for slot in 1..tap_slots() {
+        out.push(*addr.get(&alt_name(name, slot))?);
+    }
+    Some(out)
+}
+
+impl Taps {
+    /// Builds the taps from the allocated step buffers, starts the features' threads and opens
+    /// the capture file. `k0`: the non-speculative step's buffers by name (the radar's summaries
+    /// and the probes' weights among them); `kcaches`: each lane's key cache of the radar's unit.
+    pub fn build(w: &Want, m: &TapModel, k0: &BTreeMap<String, u64>, kcaches: Vec<(u64, u64)>, dev: &HpuDevice, verbose: bool) -> Result<Self, String> {
+        let mut taps = Vec::new();
+        for t in &w.tensors {
+            let (unit, kind) = (0..m.units)
+                .find_map(|u| {
+                    if (m.hidden_name)(u) == *t {
+                        Some((u, TapKind::Hidden))
+                    } else if (m.query_name)(u) == *t {
+                        Some((u, TapKind::Query))
+                    } else {
+                        None
+                    }
+                })
+                .ok_or_else(|| format!("{t}: not a step tensor of the {} engine", m.family))?;
+            taps.push(Tap { name: t.clone(), kind, unit });
+        }
+        let launched = Arc::new(AtomicU64::new(0));
+        let mut radar = None;
+        if let Some(r) = w.radar {
+            let fp8 = v::kv_uses_fp8_qk(m.kv_dtype);
+            let elem = kv_cache::elem_bytes(m.kv_dtype) as usize;
+            if kcaches.len() as u64 != r.lanes {
+                return Err(format!("the radar reads {} lanes' key caches; {} were given", r.lanes, kcaches.len()));
+            }
+            let geo = RadarGeometry {
+                layer: r.unit,
+                setup: RadarSetup {
+                    shape: RadarShape {
+                        nkv: m.nkv as usize,
+                        dh: m.dh as usize,
+                        elem,
+                        gq: m.gq as usize,
+                        // one fixed-point unit = 2^-12 of a BF16 element; a one-byte code is its table value
+                        k_base: 122,
+                        // one q and one K multiplier per unit: every head's products share a scale
+                        hx: vec![0; m.nkv as usize],
+                        lut: if fp8 { selftest::fp8_lut() } else { vec![0; 256] },
+                    },
+                    cap: r.cap(),
+                    sum_addr: *k0.get(RADAR_SUM).ok_or("the radar's summary buffer was not planned")?,
+                },
+                chunk_tokens: r.chunk_tokens,
+                kv_chunk: m.kv_chunk,
+                kcaches,
+            };
+            let core = dev.nic_cores().and_then(|c| c.radar.clone()).ok_or("the radar's NIC core does not answer")?;
+            if verbose {
+                eprintln!(
+                    "[gaudium] context radar: {} {}, {} keys per position ({}), one summary per {} positions, up to {} summaries per lane x {} lanes ({:.2} MiB), on NIC core ARC {}",
+                    m.unit.word(),
+                    r.unit,
+                    m.nkv * m.dh,
+                    if fp8 { "FP8" } else { "BF16" },
+                    r.chunk_tokens,
+                    r.per_lane,
+                    r.lanes,
+                    geo.setup.sum_bytes() as f64 / (1 << 20) as f64,
+                    fw::ARC_RADAR
+                );
+            }
+            radar = Some(Radar::start(geo, core, Arc::clone(&launched))?);
+        }
+        let mut reader = None;
+        if let Some(set) = &w.probes {
+            let w_addr = *k0.get(PROBE_W).ok_or("the probes' weight buffer was not planned")?;
+            dev.copy_h2d_sync(&set.weight_bytes(), w_addr).map_err(|e| format!("upload the probe weights: {e}"))?;
+            let core = dev.nic_cores().and_then(|c| c.probes.clone()).ok_or("the mind reader's NIC core does not answer")?;
+            let setup = ProbeSetup { probes: set.probes.len() as u64, hidden: set.hidden, x_base: set.x_base, w_addr };
+            if verbose {
+                eprintln!(
+                    "[gaudium] mind reader: {} probes on the output of {} {} ({}), {:.1} KiB of weights, on NIC core ARC {}",
+                    set.probes.len(),
+                    m.unit.word(),
+                    set.layer,
+                    set.probes.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", "),
+                    setup.w_bytes() as f64 / 1024.0,
+                    fw::ARC_PROBES
+                );
+            }
+            reader = Some(MindReader::start(Arc::clone(set), setup, core, Arc::clone(&launched))?);
+        }
+        let mut wd = None;
+        if let Some(unit) = w.watchdog {
+            let core = dev.nic_cores().and_then(|c| c.watchdog.clone()).ok_or("the circuit breaker's NIC core does not answer")?;
+            let setup = WatchdogSetup { elems: m.hidden, stride: m.hidden_stride };
+            if verbose {
+                eprintln!(
+                    "[gaudium] circuit breaker: NaN / infinity scan of the output of {} {unit} ({} values per row) on NIC core ARC {}",
+                    m.unit.word(),
+                    m.hidden,
+                    fw::ARC_WATCHDOG
+                );
+            }
+            wd = Some((Watchdog::start(setup, core, Arc::clone(&launched))?, unit));
+        }
+        let mut capture = None;
+        if let Some(names) = &w.capture {
+            capture = Some(open_capture(m, &taps, names, verbose)?);
+        }
+        let mut addrs = BTreeMap::new();
+        for t in &taps {
+            if let Some(s) = slots(k0, &t.name) {
+                addrs.insert((Path::K0, t.name.clone()), s);
+            }
+        }
+        Ok(Self {
+            model: m.clone(),
+            taps,
+            addrs,
+            radar,
+            reader,
+            watchdog: wd,
+            capture,
+            launched,
+            turn: v::NcTurn::NcTurn0,
+            last_ahead: None,
+            lanes: (0..w.lanes.max(1)).map(|_| LaneState { ctx_first_image: u64::MAX, ..LaneState::default() }).collect(),
+        })
+    }
+
+    /// Registers the buffers of another path's step tensors (a verify step's, a batched step's):
+    /// every tapped tensor `prefix + name` that `addr` has with its further buffers.
+    pub fn add_path(&mut self, path: Path, addr: &BTreeMap<String, u64>, prefixes: &[String]) {
+        for t in &self.taps {
+            for p in prefixes {
+                let name = format!("{p}{}", t.name);
+                if let Some(s) = slots(addr, &name) {
+                    self.addrs.insert((path, name), s);
+                }
+            }
+        }
+    }
+
+    /// The tapped tensors' names (what a launch binds).
+    pub fn tensor_names(&self) -> Vec<String> {
+        self.taps.iter().map(|t| t.name.clone()).collect()
+    }
+
+    fn addr(&self, path: Path, name: &str, slot: u64) -> Option<u64> {
+        self.addrs.get(&(path, name.to_string())).and_then(|a| a.get(slot as usize).copied())
+    }
+
+    /// Counts a decode-step launch, before it is submitted. `ahead`: the loop keeps two launches
+    /// in flight; `parity`: the launch's step parity.
+    pub fn launch(&mut self, ahead: bool, parity: usize) -> Launch {
+        self.switch_kind(ahead);
+        let second = v::nc_launch_second(ahead, self.turn);
+        if ahead {
+            self.turn = v::nc_turn_next(self.turn);
+        }
+        let n = self.launched.fetch_add(1, Ordering::AcqRel);
+        Launch { n, slot: v::nc_tap_slot(parity == 1, second), second, ahead }
+    }
+
+    /// Counts a batched launch, before it is submitted: its lanes have state parities of their
+    /// own, so the launch's turn picks the buffer it writes (`it_turn_slot`).
+    pub fn launch_turn(&mut self, ahead: bool) -> Launch {
+        self.switch_kind(ahead);
+        let t = self.turn;
+        self.turn = v::nc_turn_next(t);
+        let n = self.launched.fetch_add(1, Ordering::AcqRel);
+        Launch { n, slot: v::it_turn_slot(ahead, t), second: v::nc_launch_second(ahead, t), ahead }
+    }
+
+    fn switch_kind(&mut self, ahead: bool) {
+        if self.last_ahead.replace(ahead).is_some_and(|was| was != ahead) {
+            // the other kind of loop wrote the buffers in another order: nothing outstanding counts
+            self.launched.fetch_add(tap_slots(), Ordering::AcqRel);
+        }
+    }
+
+    /// A launch that writes tapped tensors without being reported (a one-row prompt, a drafter's
+    /// pass over the trunk's buffers): whatever a reader holds of earlier launches no longer
+    /// counts.
+    pub fn stray(&mut self) {
+        self.launched.fetch_add(tap_slots(), Ordering::AcqRel);
+        self.last_ahead = None;
+    }
+
+    /// A request begins on `lane`: the radar keeps the lane's summaries that are still good for
+    /// this prompt, and stops reading the lane's key cache until this request says which rows are
+    /// written. Every request says so, also one that asks for no readout: its prefill writes the
+    /// same cache. `first_image`: the prompt's first image position (`u64::MAX`: none).
+    pub fn begin_request(&mut self, lane: usize, prompt_ids: &[i32], first_image: u64, tap: Option<InsightTap>, breaker: Option<Arc<Breaker>>) -> Result<(), String> {
+        // whatever a reader still holds of an earlier request's launches no longer counts
+        self.launched.fetch_add(tap_slots(), Ordering::AcqRel);
+        if self.lanes.len() == 1 {
+            // one stream: its loops start their cycle afresh
+            self.turn = v::NcTurn::NcTurn0;
+            self.last_ahead = None;
+        }
+        let Some(st) = self.lanes.get_mut(lane) else {
+            return Err(format!("the taps have no lane {lane}"));
+        };
+        st.step = 0;
+        st.prompt_len = prompt_ids.len() as u64;
+        st.valid = st.prompt_len;
+        st.tap = tap;
+        st.breaker = breaker;
+        if let Some(r) = &self.radar {
+            let lcp = st.ctx.iter().zip(prompt_ids).take_while(|(a, b)| a == b).count() as u64;
+            let keep = v::rd_keep(lcp, st.ctx_first_image.min(first_image), r.summarised(lane), r.geo.chunk_tokens);
+            st.ctx = prompt_ids.to_vec();
+            st.ctx_first_image = first_image;
+            r.begin(lane, keep, 0);
+        }
+        if let (Some((w, _)), Some(_)) = (&self.watchdog, &st.breaker) {
+            w.begin(lane);
+        }
+        if let Some(c) = self.capture.as_mut() {
+            let mut rec: Vec<u8> = Vec::with_capacity(8 + 4 * prompt_ids.len());
+            rec.extend(1u32.to_le_bytes());
+            rec.extend((prompt_ids.len() as u32).to_le_bytes());
+            for t in prompt_ids {
+                rec.extend(t.to_le_bytes());
+            }
+            c.file.write_all(&rec).map_err(|e| format!("{}: {e}", options::CAPTURE_FLAG))?;
+        }
+        Ok(())
+    }
+
+    /// The prefill of `lane` has written and synchronised the key rows `[0, rows)` of the prompt
+    /// (a tile's end, or the whole prompt): the radar may summarise them, beside the rest of the
+    /// prefill.
+    pub fn prefill_rows(&self, lane: usize, rows: u64) {
+        if let (Some(r), Some(st)) = (&self.radar, self.lanes.get(lane)) {
+            if st.tap.is_some() {
+                r.valid(lane, rows);
+            }
+        }
+    }
+
+    /// The request of `lane` asked for readouts.
+    pub fn reads(&self, lane: usize) -> bool {
+        self.lanes.get(lane).is_some_and(|st| st.tap.is_some() || st.breaker.is_some())
+    }
+
+    /// A collected step of `lane` gives no readout, for `why` (a loop that cannot report it): its
+    /// request's tap says so.
+    pub fn no_readout(&mut self, lane: usize, why: &str) {
+        if let Some(st) = self.lanes.get_mut(lane) {
+            st.step += 1;
+            if let Some(t) = &st.tap {
+                t.no_readout(why);
+            }
+        }
+    }
+
+    /// One collected decode step of path `path`, launched as `tl`, with the part of each lane it
+    /// served. `dev`: for the capture's read-back and the watchdog's test hook.
+    pub fn step(&mut self, dev: &HpuDevice, path: Path, tl: Launch, parts: &[LaneStep]) -> Result<(), String> {
+        let ring = v::nc_tap_ring(tl.ahead);
+        for p in parts {
+            let Some(st) = self.lanes.get_mut(p.lane) else { continue };
+            let shown = st.step;
+            st.step += 1;
+            if p.rows.is_empty() || p.trows == 0 {
+                continue;
+            }
+            st.valid = p.valid;
+            let gen_from = |tap: &InsightTap| tap.base() + p.cursor.saturating_sub(st.prompt_len);
+            let n_acc = p.rows.len();
+            let fits = v::it_step_fits(p.trows, fw::MAX_STEP_ROWS);
+            if let (Some(r), Some(tap)) = (&self.radar, &st.tap) {
+                let name = format!("{}{}", p.prefix, (self.model.query_name)(r.geo.layer));
+                let qb = self.addrs.get(&(path, name)).and_then(|a| a.get(tl.slot as usize).copied());
+                // the query block is the lane's own: its rows are numbered from 0
+                let rows = core_rows(0, p.trows, p.rows);
+                if let (Some(qb_addr), true, false) = (qb, fits, rows.is_empty()) {
+                    st.ctx.truncate(p.cursor as usize);
+                    st.ctx.extend_from_slice(&p.toks_in[..n_acc.min(p.toks_in.len())]);
+                    r.step(radar::StepJob {
+                        lane: p.lane,
+                        tap: tap.clone(),
+                        launch: tl.n,
+                        ring,
+                        step: shown,
+                        qb_addr,
+                        trows: p.trows,
+                        rows,
+                        gen_from: gen_from(tap),
+                        valid: p.valid,
+                    });
+                } else if let Some(t) = &st.tap {
+                    t.no_readout("a step's query rows are past what the radar's core reads");
+                }
+            }
+            if let (Some(m), Some(tap)) = (&self.reader, &st.tap) {
+                let name = (self.model.hidden_name)(m.set.layer);
+                let hid = self.addrs.get(&(path, name)).and_then(|a| a.get(tl.slot as usize).copied());
+                let rows = core_rows(p.row0, p.trows, p.rows);
+                if let (Some(tap_addr), true, false) = (hid, fits, rows.is_empty()) {
+                    m.step(probes::StepJob {
+                        tap: tap.clone(),
+                        launch: tl.n,
+                        ring,
+                        step: shown,
+                        tap_addr,
+                        stride: self.model.hidden_stride,
+                        rows,
+                        gen_from: gen_from(tap),
+                        base: tap.base(),
+                    });
+                } else {
+                    tap.no_readout("a step's hidden rows are past what the mind reader's core reads");
+                }
+            }
+            if let (Some((w, unit)), Some(b)) = (&self.watchdog, &st.breaker) {
+                let name = (self.model.hidden_name)(*unit);
+                let hid = self.addrs.get(&(path, name)).and_then(|a| a.get(tl.slot as usize).copied());
+                let rows = core_rows(p.row0, p.trows, p.rows);
+                if let (Some(addr), true, false) = (hid, fits, rows.is_empty()) {
+                    if crate::circuit_breaker::test_nan_step() == Some(shown) {
+                        // the test hook: a NaN in this step's first scanned row, which nothing reads after the step
+                        let at = addr + u64::from(rows[0]) * self.model.hidden_stride + 2 * crate::circuit_breaker::TEST_NAN_ELEM;
+                        dev.copy_h2d_sync(&crate::circuit_breaker::TEST_NAN_BITS.to_le_bytes(), at)
+                            .map_err(|e| format!("{}: {e}", crate::circuit_breaker::TEST_NAN_ENV))?;
+                        eprintln!("[gaudium] {}: a NaN planted in the row the NIC core scans for decode step {shown}", crate::circuit_breaker::TEST_NAN_ENV);
+                    }
+                    w.step(watchdog::StepJob { lane: p.lane, breaker: Arc::clone(b), launch: tl.n, ring, step: shown, addr, rows });
+                }
+            }
+        }
+        if self.capture.is_some() {
+            if let Some(p) = parts.first() {
+                self.capture_step(dev, path, tl, p)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The capture's record of one step: the accepted rows of every captured tensor.
+    fn capture_step(&mut self, dev: &HpuDevice, path: Path, tl: Launch, p: &LaneStep) -> Result<(), String> {
+        let m = &self.model;
+        let (hid, nkv, gq, dh) = (m.hidden as usize, m.nkv as usize, m.gq as usize, m.dh as usize);
+        let elem = kv_cache::elem_bytes(m.kv_dtype) as usize;
+        let n_acc = p.rows.len();
+        let mut rec: Vec<u8> = Vec::new();
+        rec.extend(2u32.to_le_bytes());
+        for x in [path.code(), tl.slot as u32, p.trows as u32, n_acc as u32] {
+            rec.extend(x.to_le_bytes());
+        }
+        rec.extend(p.cursor.to_le_bytes());
+        for i in 0..n_acc {
+            rec.extend(p.toks_in.get(i).copied().unwrap_or(-1).to_le_bytes());
+            rec.extend(p.toks_out.get(i).copied().unwrap_or(-1).to_le_bytes());
+            rec.extend(p.top1.get(i).copied().unwrap_or(f32::NAN).to_le_bytes());
+        }
+        let names = self.capture.as_ref().map(|c| c.names.clone()).unwrap_or_default();
+        for name in names {
+            let kind = self.taps.iter().find(|t| t.name == name).map_or(TapKind::Hidden, |t| t.kind);
+            let Some(addr) = self.addr(path, &format!("{}{name}", p.prefix), tl.slot).or_else(|| self.addr(path, &name, tl.slot)) else {
+                rec.extend(0u32.to_le_bytes());
+                continue;
+            };
+            let t = p.trows as usize;
+            let data = match kind {
+                TapKind::Hidden => {
+                    let stride = m.hidden_stride as usize;
+                    let rows_total = p.row0 as usize + t;
+                    let mut buf = vec![0u8; rows_total * stride];
+                    dev.copy_d2h_sync(addr, &mut buf).map_err(|e| format!("tap capture D2H: {e}"))?;
+                    let mut out = Vec::with_capacity(n_acc * hid * 2);
+                    for &r in p.rows {
+                        let at = (p.row0 as usize + r as usize) * stride;
+                        out.extend_from_slice(&buf[at..at + hid * 2]);
+                    }
+                    out
+                }
+                TapKind::Query => {
+                    // the block of kv head g: rows hl * t + row; written out as [row][g][hl]
+                    let mut buf = vec![0u8; nkv * gq * t * dh * elem];
+                    dev.copy_d2h_sync(addr, &mut buf).map_err(|e| format!("tap capture D2H: {e}"))?;
+                    let rb = dh * elem;
+                    let mut out = Vec::with_capacity(n_acc * nkv * gq * rb);
+                    for &row in p.rows {
+                        for g in 0..nkv {
+                            for hl in 0..gq {
+                                let q = v::rd_q_row(g as u64, hl as u64, u64::from(row), gq as u64, t as u64) as usize;
+                                out.extend_from_slice(&buf[q * rb..(q + 1) * rb]);
+                            }
+                        }
+                    }
+                    out
+                }
+            };
+            rec.extend((data.len() as u32).to_le_bytes());
+            rec.extend(data);
+        }
+        let c = self.capture.as_mut().expect("capture");
+        c.steps += 1;
+        c.file.write_all(&rec).map_err(|e| format!("{}: {e}", options::CAPTURE_FLAG))
+    }
+
+    /// Context positions of `lane` whose rows are final (at least `prompt_len`).
+    pub fn valid(&self, lane: usize, prompt_len: u64) -> u64 {
+        self.lanes.get(lane).map_or(prompt_len, |st| st.valid.max(prompt_len))
+    }
+
+    /// The request of `lane` ends. With a capture: the key rows of every captured query unit for
+    /// the request's context (the first 65,536 positions), read from `kv_addr` (the lane's
+    /// caches by name), then the file is flushed.
+    pub fn end_request(&mut self, lane: usize, dev: &HpuDevice, kv_addr: &BTreeMap<String, (u64, u64)>) -> Result<(), String> {
+        let Some(st) = self.lanes.get_mut(lane) else {
+            return Ok(());
+        };
+        let valid = st.valid.max(st.prompt_len);
+        if let (Some((w, _)), Some(_)) = (&self.watchdog, &st.breaker) {
+            w.end(lane);
+        }
+        st.tap = None;
+        st.breaker = None;
+        let Some(c) = self.capture.as_ref() else {
+            return Ok(());
+        };
+        let m = &self.model;
+        let units: Vec<u64> = self.taps.iter().filter(|t| t.kind == TapKind::Query && c.names.contains(&t.name)).map(|t| t.unit).collect();
+        let (nkv, elem) = (m.nkv, kv_cache::elem_bytes(m.kv_dtype));
+        let row1 = m.dh * elem;
+        let head_bytes = v::nc_rows_bytes(m.kv_chunk, row1);
+        let positions = valid.min(65_536);
+        let mut rec: Vec<u8> = Vec::new();
+        rec.extend(3u32.to_le_bytes());
+        rec.extend((units.len() as u32).to_le_bytes());
+        unsafe { dev.sync_stream(dev.compute_stream()) }.map_err(|e| format!("sync before the key read-back: {e}"))?;
+        for l in units {
+            let name = (m.kcache_name)(l);
+            let &(base, bytes) = kv_addr.get(&name).ok_or_else(|| format!("tap capture: no {name}"))?;
+            rec.extend((l as u32).to_le_bytes());
+            rec.extend((positions as u32).to_le_bytes());
+            rec.extend((elem as u32).to_le_bytes());
+            // [position][kv head][channel]
+            let mut out = vec![0u8; (positions * nkv * row1) as usize];
+            let mut buf = vec![0u8; head_bytes as usize];
+            for ch in 0..positions.div_ceil(m.kv_chunk) {
+                let rows = (positions - ch * m.kv_chunk).min(m.kv_chunk);
+                for g in 0..nkv {
+                    let off = v::kv_batch_off(ch, g, nkv, head_bytes);
+                    let len = v::nc_rows_bytes(rows, row1);
+                    if !v::kv_range_inside(off, len, bytes) {
+                        return Err(format!("tap capture: chunk {ch} of {name} lies past the cache"));
+                    }
+                    dev.copy_d2h_sync(base + off, &mut buf[..len as usize]).map_err(|e| format!("tap capture key D2H: {e}"))?;
+                    for r in 0..rows {
+                        let dst = (((ch * m.kv_chunk + r) * nkv + g) * row1) as usize;
+                        let src = (r * row1) as usize;
+                        out[dst..dst + row1 as usize].copy_from_slice(&buf[src..src + row1 as usize]);
+                    }
+                }
+            }
+            rec.extend(out);
+        }
+        let c = self.capture.as_mut().expect("capture");
+        c.file.write_all(&rec).and_then(|()| c.file.flush()).map_err(|e| format!("{}: {}: {e}", options::CAPTURE_FLAG, c.path.display()))
+    }
+}
+
+fn open_capture(m: &TapModel, taps: &[Tap], names: &[String], verbose: bool) -> Result<Capture, String> {
+    let dir = options::get().capture_dir.clone().ok_or("no capture directory")?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: create {}: {e}", options::CAPTURE_FLAG, dir.display()))?;
+    // one file per engine load of this process: a server that releases the card when idle, or
+    // changes its model, loads again, and the earlier requests stay in their file
+    static LOADS: AtomicU64 = AtomicU64::new(0);
+    let load = LOADS.fetch_add(1, Ordering::AcqRel);
+    let path = dir.join(options::capture_file_name(load));
+    let f = std::fs::File::create(&path).map_err(|e| format!("{}: create {}: {e}", options::CAPTURE_FLAG, path.display()))?;
+    let mut file = std::io::BufWriter::with_capacity(1 << 20, f);
+    let mut h: Vec<u8> = b"GDMTAPS1".to_vec();
+    let cap_taps: Vec<&Tap> = names.iter().filter_map(|n| taps.iter().find(|t| &t.name == n)).collect();
+    for x in [m.hidden as u32, m.nkv as u32, m.gq as u32, m.dh as u32, kv_cache::elem_bytes(m.kv_dtype) as u32, cap_taps.len() as u32] {
+        h.extend(x.to_le_bytes());
+    }
+    for t in &cap_taps {
+        h.extend((t.name.len() as u32).to_le_bytes());
+        h.extend(t.name.as_bytes());
+        h.extend((if t.kind == TapKind::Hidden { 0u32 } else { 1 }).to_le_bytes());
+        h.extend((t.unit as u32).to_le_bytes());
+    }
+    file.write_all(&h).map_err(|e| format!("{}: {e}", options::CAPTURE_FLAG))?;
+    if verbose {
+        eprintln!("[gaudium] tap capture: {} of every decode step to {}", names.join(", "), path.display());
+    }
+    Ok(Capture { file, path, names: names.to_vec(), steps: 0 })
+}
+
+#[cfg(test)]
+mod tests;

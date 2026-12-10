@@ -77,6 +77,8 @@ pub struct Qwen3Config {
     /// `GAUDIUM_PREFILL`, else the defaults.
     pub prefill: Option<String>,
     pub verbose: bool,
+    /// `--mind-reader`: the probes file of this model (`nic::options::probes_for`), if any.
+    pub probes_file: Option<PathBuf>,
     /// Largest image (in patches) the vision tower is planned for; 0 = no image input.
     pub vision_max_patches: u64,
     /// Image tokens one request may hold (0 = the tokens of one largest image).
@@ -169,6 +171,7 @@ impl Qwen3Config {
             prefill_tile: MAX_PREFILL_TILE,
             prefill: None,
             verbose: false,
+            probes_file: crate::nic::options::get().probes_for(None),
             vision_max_patches: 0,
             vision_max_tokens: 0,
             audio_max_tokens: 0,
@@ -2146,7 +2149,7 @@ pub struct Qwen3Engine {
     specdec: Option<spec::SpecRuntime>,
     /// Step taps (`--context-radar`, `--tap-capture`); its threads talk to NIC cores the device
     /// stops when it closes (must drop before `dev`).
-    insight: Option<ins_rt::Insight>,
+    insight: Option<crate::engine::insight::Taps>,
     /// The circuit breaker of the request now running (`--circuit-breaker`), shared with the
     /// NIC watchdog's thread.
     breaker: Option<std::sync::Arc<crate::circuit_breaker::Breaker>>,
@@ -2381,23 +2384,16 @@ impl Qwen3Engine {
         };
         // step taps: what the NIC-core features and the capture ask of this load (a plan without
         // a device plans the buffers as if the cores answered)
-        let tap_want = ins_rt::want(
-            &spec,
+        let tap_model = ins_rt::tap_model(&spec, kv8::trunk_dtype(&spec));
+        let tap_want = crate::engine::insight::want(
+            &tap_model,
             max_ctx,
-            n_lanes,
-            dev_opt
-                .as_ref()
-                .is_none_or(|d| d.nic_cores().is_some_and(|c| c.radar.is_some())),
-            dev_opt
-                .as_ref()
-                .is_none_or(|d| d.nic_cores().is_some_and(|c| c.probes.is_some())),
-            dev_opt
-                .as_ref()
-                .is_none_or(|d| d.nic_cores().is_some_and(|c| c.watchdog.is_some())),
-            cfg.spec.as_ref().is_none_or(|sc| {
-                matches!(sc.method, spec::SpecMethod::DSpine { .. } | spec::SpecMethod::Oracle { .. })
-            }),
-            kv8::trunk_dtype(&spec),
+            n_lanes as u64,
+            dev_opt.as_ref().map_or(
+                crate::engine::insight::Cores { radar: true, probes: true, watchdog: true },
+                crate::engine::insight::Cores::of,
+            ),
+            cfg.probes_file.as_deref(),
         )?;
         // [step] device traces: the profiler's own device buffer is planned with the rest
         let prof = match &dev_opt {
@@ -3882,16 +3878,27 @@ impl Qwen3Engine {
         }
 
         let insight = match &tap_want {
-            Some(w) => Some(ins_rt::Insight::build(
-                w,
-                &spec,
-                kv8::trunk_dtype(&spec),
-                &step_act_addr,
-                specdec.as_ref().map(|sd| sd.tap_addr()),
-                &kv_addr,
-                &dev,
-                cfg.verbose,
-            )?),
+            Some(w) => {
+                // the radar reads each lane's key cache of its layer: lane 0's are the engine's
+                // own, the others' are the lane sessions' (`rt.bufs`)
+                let kcaches = match w.radar {
+                    Some(r) => {
+                        let name = (tap_model.kcache_name)(r.unit);
+                        (0..r.lanes as usize)
+                            .map(|lane| {
+                                lanes_rt::lane_cache(&kv_addr, lane_rt.as_ref(), lane, &name)
+                                    .ok_or_else(|| format!("no key cache {name} of lane {lane}"))
+                            })
+                            .collect::<Result<Vec<_>, String>>()?
+                    }
+                    None => Vec::new(),
+                };
+                let mut t = crate::engine::insight::Taps::build(w, &tap_model, &step_act_addr, kcaches, &dev, cfg.verbose)?;
+                if let Some(sd) = specdec.as_ref() {
+                    t.add_path(ins_rt::Path::Verify, sd.tap_addr(), &[String::new()]);
+                }
+                Some(t)
+            }
             None => None,
         };
         let mut eng = Self {
@@ -5656,7 +5663,7 @@ impl Qwen3Engine {
             // step taps: this step's row (the on-card sampler's steps are not reported)
             if !samp_on {
                 let top1 = lp.as_ref().map_or(f32::NAN, |e| e.logprob as f32);
-                ins_rt::step(self, ins_rt::Path::K0, tap_launch, 1, 1, cursor_val, &[cur_tok], &[next_tok], &[top1])?;
+                ins_rt::step(self, ins_rt::Path::K0, tap_launch, 1, &[0], cursor_val, 1, &[cur_tok], &[next_tok], &[top1])?;
             }
             decode_steps += 1;
             if penalised {
@@ -5879,7 +5886,7 @@ impl Qwen3BaseSpecs {
         // step taps: the tapped tensors' further buffers and the radar's summaries, each with
         // the room to lie in one address window of the NIC cores
         let tap_lens = match tap_want {
-            Some(w) => ins_rt::plan(w, spec, &mut step_act_specs, true)?,
+            Some(w) => crate::engine::insight::plan(w, &ins_rt::tap_model(spec, kv8::trunk_dtype(spec)), &mut step_act_specs, true)?,
             None => ins_rt::CoreRead::new(),
         };
         if !spec.norm_plus1 {

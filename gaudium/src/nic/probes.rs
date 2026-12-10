@@ -18,6 +18,8 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
@@ -139,26 +141,35 @@ impl ProbeSet {
     }
 }
 
-static LOADED: OnceLock<Arc<ProbeSet>> = OnceLock::new();
+/// The probes files this process has read, by path (a model's probes are read once, however
+/// often its engine loads).
+static LOADED: OnceLock<Mutex<HashMap<PathBuf, Arc<ProbeSet>>>> = OnceLock::new();
 
-/// Reads the probes file of `--mind-reader` (once per process).
+fn loaded_files() -> std::sync::MutexGuard<'static, HashMap<PathBuf, Arc<ProbeSet>>> {
+    LOADED.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Reads a probes file of `--mind-reader` (once per path and process).
 pub fn load(path: &Path) -> Result<Arc<ProbeSet>, String> {
-    if let Some(s) = LOADED.get() {
+    if let Some(s) = loaded_files().get(path) {
         return Ok(Arc::clone(s));
     }
     let json = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let set = Arc::new(ProbeSet::parse(&json).map_err(|e| format!("{}: {e}", path.display()))?);
-    Ok(Arc::clone(LOADED.get_or_init(|| set)))
+    Ok(Arc::clone(loaded_files().entry(path.to_path_buf()).or_insert(set)))
 }
 
-/// The probes this process loaded, if any (for what the server says it offers).
-pub fn loaded() -> Option<Arc<ProbeSet>> {
-    LOADED.get().cloned()
+/// The probes of `path` if this process has read them (for what the server says a model has).
+pub fn loaded(path: &Path) -> Option<Arc<ProbeSet>> {
+    loaded_files().get(path).cloned()
 }
 
-/// One decode step's report.
+/// One decode step's report, for one lane.
 #[derive(Debug, Clone)]
 pub struct StepJob {
+    /// The tap of the request whose lane's rows these are: the readout goes to it, and to no
+    /// other.
+    pub tap: InsightTap,
     /// The step's launch number and the ring of buffers its loop writes in turn (`nc_fresh`).
     pub launch: u64,
     pub ring: u64,
@@ -175,7 +186,6 @@ pub struct StepJob {
 }
 
 enum Job {
-    Begin(Option<InsightTap>),
     Step(StepJob),
     Quit,
 }
@@ -198,11 +208,8 @@ impl MindReader {
         Ok(Self { set, tx, thread: Some(thread) })
     }
 
-    pub fn begin(&self, tap: Option<InsightTap>) {
-        let _ = self.tx.send(Job::Begin(tap));
-    }
-
-    pub fn step(&self, tap: &InsightTap, job: StepJob) {
+    pub fn step(&self, job: StepJob) {
+        let tap = job.tap.clone();
         tap.sent();
         if self.tx.send(Job::Step(job)).is_err() {
             tap.done();
@@ -220,19 +227,14 @@ impl Drop for MindReader {
 }
 
 fn run(set: Arc<ProbeSet>, setup: ProbeSetup, core: Arc<Mutex<CoreLink>>, rx: Receiver<Job>, launched: Arc<AtomicU64>) {
-    let mut tap: Option<InsightTap> = None;
     // whether the core takes work, as its link said when this thread last held it
     let mut dead = false;
     while let Ok(job) = rx.recv() {
         let s = match job {
-            Job::Begin(t) => {
-                tap = t;
-                continue;
-            }
             Job::Quit => return,
             Job::Step(s) => s,
         };
-        let Some(t) = tap.as_ref() else { continue };
+        let t = &s.tap;
         // a step whose buffer's next writer is already launched is not worth the core's time
         if dead || !v::nc_fresh(s.launch, launched.load(Ordering::Acquire), s.ring) {
             if !dead {

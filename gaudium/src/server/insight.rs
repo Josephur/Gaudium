@@ -30,19 +30,26 @@ const FULL_HEAT: f64 = 8.0;
 
 /// Does this server offer readouts at all (for some model)?
 pub fn offered() -> bool {
-    options::get().radar || options::get().probes_file.is_some()
+    options::get().radar || options::get().asks_probes()
 }
 
-/// What `/props` says of the mind reader for a model whose load left `off`: the layer and, for
-/// each probe, what it tells apart and what it was measured to be worth on held-out prompts; or
-/// why the model was loaded without it.
-fn mind_reader_json(off: Option<&[Unavailable]>) -> String {
-    let asked = options::get().probes_file.is_some();
-    if asked && off_reason(off, options::PROBES_FLAG).is_some() {
+/// Why model `id` has no probes on a server that asked for the mind reader (no file is named for
+/// it), before its load has said so.
+const NO_PROBES: &str = "no probes file is named for this model";
+
+/// What `/props` says of the mind reader for model `id`, whose load left `off`: the layer and,
+/// for each probe of the model's own file, what it tells apart and what it was measured to be
+/// worth on held-out prompts; or why the model was loaded without it.
+fn mind_reader_json(off: Option<&[Unavailable]>, id: &str) -> String {
+    let o = options::get();
+    if !o.asks_probes() {
+        return "{\"enabled\":false}".to_string();
+    }
+    if off_reason(off, options::PROBES_FLAG).is_some() {
         return feature_json(true, off, options::PROBES_FLAG);
     }
-    let Some(set) = crate::nic::probes::loaded().filter(|_| asked) else {
-        return "{\"enabled\":false}".to_string();
+    let Some(set) = o.probes_for(Some(id)).and_then(|p| crate::nic::probes::loaded(&p)) else {
+        return format!("{{\"enabled\":false,\"unavailable\":{}}}", crate::json::quote_json(NO_PROBES));
     };
     let probes: Vec<String> = set
         .probes
@@ -82,7 +89,7 @@ fn feature_json(asked: bool, off: Option<&[Unavailable]>, flag: &str) -> String 
 /// The `insight` member of `/props` for a model whose load left `off` (led by a comma), or
 /// nothing on a server without a feature. `decided`: false until the model has been loaded in
 /// this process (its load decides whether a feature asked for runs on it).
-pub fn props_member(off: Option<&[Unavailable]>) -> String {
+pub fn props_member(off: Option<&[Unavailable]>, id: &str) -> String {
     if !offered() {
         return String::new();
     }
@@ -90,20 +97,20 @@ pub fn props_member(off: Option<&[Unavailable]>) -> String {
         ",\"insight\":{{\"request_field\":\"{REQUEST_FIELD}\",\"decided\":{},\"radar\":{},\"mind_reader\":{}}}",
         off.is_some(),
         feature_json(options::get().radar, off, options::RADAR_FLAG),
-        mind_reader_json(off)
+        mind_reader_json(off, id)
     )
 }
 
-/// Does the mind reader run for this model (its panel needs the reply's token texts)?
-pub fn wants_tokens(off: Option<&[Unavailable]>) -> bool {
-    options::get().probes_file.is_some() && off_reason(off, options::PROBES_FLAG).is_none()
+/// Does the mind reader run for model `id` (its panel needs the reply's token texts)?
+pub fn wants_tokens(off: Option<&[Unavailable]>, id: &str) -> bool {
+    options::get().probes_for(Some(id)).is_some() && off_reason(off, options::PROBES_FLAG).is_none()
 }
 
 /// Does the request ask for the readouts, and does the server offer one for this model (whose
 /// load left `off`)?
-pub fn asked(val: &JsonValue, off: Option<&[Unavailable]>) -> bool {
+pub fn asked(val: &JsonValue, off: Option<&[Unavailable]>, id: &str) -> bool {
     let radar = options::get().radar && off_reason(off, options::RADAR_FLAG).is_none();
-    (radar || wants_tokens(off)) && val.get(REQUEST_FIELD).and_then(JsonValue::as_bool) == Some(true)
+    (radar || wants_tokens(off, id)) && val.get(REQUEST_FIELD).and_then(JsonValue::as_bool) == Some(true)
 }
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

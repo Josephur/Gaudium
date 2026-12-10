@@ -11,6 +11,7 @@ pub mod gemma4;
 pub mod gemma4_fp8;
 pub mod gemma4_packer;
 pub mod inkling2;
+pub mod insight;
 pub mod lm_head;
 pub mod mem_report;
 pub mod mock;

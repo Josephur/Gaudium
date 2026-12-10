@@ -1671,6 +1671,20 @@ fn swap_fields(eng: &mut Qwen3Engine, b: &mut LaneBufs, per_lane_rope: bool) {
     }
 }
 
+/// The lane whose buffers are the engine's own fields now (0 without lanes).
+pub(super) fn active_lane(eng: &Qwen3Engine) -> usize {
+    eng.lanes.as_ref().map_or(0, |rt| rt.active)
+}
+
+/// Buffer `name` of lane `lane`'s own caches (address, bytes), wherever the lane's buffers are
+/// now: a lane's buffers never move, only which entry holds them.
+pub(super) fn lane_cache(eng_kv: &BTreeMap<String, (u64, u64)>, rt: Option<&LaneRt>, lane: usize, name: &str) -> Option<(u64, u64)> {
+    match rt {
+        Some(rt) if rt.active != lane => rt.bufs.get(lane)?.kv_addr.get(name).copied(),
+        _ => eng_kv.get(name).copied(),
+    }
+}
+
 /// Makes `lane` the engine's active lane (its buffers become the engine's own fields).
 pub(super) fn activate(eng: &mut Qwen3Engine, lane: usize) {
     let Some(mut rt) = eng.lanes.take() else {

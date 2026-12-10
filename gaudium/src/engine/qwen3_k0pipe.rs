@@ -257,7 +257,7 @@ pub(super) fn decode(
             if !samp_on {
                 let (cursor, tok_in) = ((prompt_len + out.steps) as u64, *generated.last().unwrap_or(&first_tok));
                 let top1 = lp.as_ref().map_or(f32::NAN, |e| e.logprob as f32);
-                tryd!(ins_rt::step(eng, ins_rt::Path::K0, tl, 1, 1, cursor, &[tok_in], &[tok], &[top1]));
+                tryd!(ins_rt::step(eng, ins_rt::Path::K0, tl, 1, &[0], cursor, 1, &[tok_in], &[tok], &[top1]));
             }
             out.steps += 1;
             budget.record_emitted(1);

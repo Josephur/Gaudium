@@ -1222,7 +1222,7 @@ impl AppState {
         // the repetition guard as the server runs it (a request may set its own)
         out.push_str(&format!(",\"loop_guard\":{}", self.cfg.loop_guard.props_json()));
         // (only a server with a feature on the NIC cores says so: nothing is added without one)
-        out.push_str(&insight::props_member(self.insight_off(idx).as_deref()));
+        out.push_str(&insight::props_member(self.insight_off(idx).as_deref(), &self.models[idx].id));
         // (only a server started with --ghost-drafts says so: nothing is added without it)
         out.push_str(&ghost::props_member(self.cfg.ghost_drafts));
         // what this model is and how it runs (the same description the event stream carries)
@@ -2294,6 +2294,7 @@ fn engine_config_of(
     let mut qcfg = Qwen3Config::new(dir.to_path_buf(), cfg.kernels_dir.clone());
     let dir_of_model = dir;
     qcfg.max_ctx = max_ctx;
+    qcfg.probes_file = crate::nic::options::get().probes_for(Some(id));
     qcfg.cache_dir = cfg.cache_dir.clone();
     qcfg.no_cache = cfg.no_cache;
     qcfg.verbose = cfg.verbose;
@@ -6292,8 +6293,8 @@ fn run_prompt(
     // The readouts of the features on the NIC cores (`server/insight.rs`): for a streamed
     // request that asks, on a server that offers them. They follow the reply's first generation.
     let insight_off = state.insight_off(idx);
-    let insight_tap = (stream_mode && insight::asked(val, insight_off.as_deref())).then(crate::nic::insight::InsightTap::new);
-    let insight_tokens = insight::wants_tokens(insight_off.as_deref());
+    let insight_tap = (stream_mode && insight::asked(val, insight_off.as_deref(), &state.models[idx].id)).then(crate::nic::insight::InsightTap::new);
+    let insight_tokens = insight::wants_tokens(insight_off.as_deref(), &state.models[idx].id);
     if insight_tap.is_some() {
         *state.insight_ctx.lock().unwrap() = insight::Context { job: req_num, model: idx, ids: prompt_ids.clone() };
     }

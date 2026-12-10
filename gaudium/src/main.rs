@@ -1496,7 +1496,7 @@ fn tapped_params(
 ) {
     let o = gaudium::nic::options::get();
     let mut p = params.clone();
-    let tap = (o.radar || o.probes_file.is_some()).then(gaudium::nic::insight::InsightTap::new);
+    let tap = (o.radar || o.asks_probes()).then(gaudium::nic::insight::InsightTap::new);
     p.insight = tap.clone();
     if o.capture_dir.is_some() && p.logprobs.is_none() {
         p.logprobs = Some(gaudium::logprobs::LogprobTap::new(1));
@@ -1544,7 +1544,7 @@ fn print_insight(tap: &gaudium::nic::insight::InsightTap) {
         })
         .collect();
     let busy = if idle { "" } else { "; a core was still busy at the end" };
-    if let Some(set) = gaudium::nic::probes::loaded() {
+    if let Some(set) = gaudium::nic::options::get().probes_for(None).and_then(|p| gaudium::nic::probes::loaded(&p)) {
         let rows: usize = pframes.iter().map(|f| f.values.len()).sum();
         let us: f64 = pframes.iter().map(|f| f64::from(f.core_us)).sum();
         eprintln!(
@@ -4689,12 +4689,15 @@ fn main() {
     if let Some(cfg) = breaker {
         gaudium::circuit_breaker::configure(cfg);
     }
-    if let Some(file) = gaudium::nic::options::get().probes_file.as_deref() {
-        // read at the start: a file the firmware cannot take ends the start, not a model's load,
-        // and a server says which probes it offers before its first model is loaded
-        if let Err(e) = gaudium::nic::probes::load(file) {
-            eprintln!("FAIL: {}: {e}", gaudium::nic::options::PROBES_FLAG);
-            process::exit(2);
+    {
+        // every probes file is read at the start: a file the firmware cannot take ends the start,
+        // not a model's load, and a server says which probes each model has before it is loaded
+        let o = gaudium::nic::options::get();
+        for file in o.probes_file.iter().chain(o.probes_by_model.iter().map(|(_, f)| f)) {
+            if let Err(e) = gaudium::nic::probes::load(file) {
+                eprintln!("FAIL: {}: {e}", gaudium::nic::options::PROBES_FLAG);
+                process::exit(2);
+            }
         }
     }
     if let Some(image) = nic_firmware {

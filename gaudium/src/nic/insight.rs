@@ -66,6 +66,9 @@ struct Inner {
     /// Runs that were cut short, as (their base, the reply tokens kept of them): the rows a
     /// step computed for tokens past the cut are of tokens the reply does not have.
     cuts: Mutex<Vec<(u64, u64)>>,
+    /// Why some of the request's steps give no readout (a decode loop that cannot report them),
+    /// and whether the reason was handed out already.
+    no_readout: Mutex<(Option<String>, bool)>,
 }
 
 /// A request's tap: the queue the features push into, and counts of what they could not use.
@@ -127,6 +130,31 @@ impl InsightTap {
                 other => Some(other),
             })
             .collect()
+    }
+
+    /// Some steps of the request give no readout, for `why` (the first reason is kept).
+    pub fn no_readout(&self, why: &str) {
+        let mut n = self.inner.no_readout.lock().unwrap();
+        if n.0.is_none() {
+            n.0 = Some(why.to_string());
+        }
+    }
+
+    /// The reason some steps give no readout, once (`None` after the first call, or when every
+    /// step reported).
+    pub fn take_no_readout(&self) -> Option<String> {
+        let mut n = self.inner.no_readout.lock().unwrap();
+        if n.1 {
+            return None;
+        }
+        let r = n.0.clone();
+        n.1 = r.is_some();
+        r
+    }
+
+    /// The reason some steps give no readout, if any.
+    pub fn no_readout_reason(&self) -> Option<String> {
+        self.inner.no_readout.lock().unwrap().0.clone()
     }
 
     /// A report went to a feature thread.
