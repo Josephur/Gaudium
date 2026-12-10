@@ -2679,6 +2679,14 @@ e6d2c9266532af2c  ikv_token_cap_within_patches  law ikv_token_cap_within_patches
 # promise ikv_tokens_within_limit: an image whose tile grid the token check accepts never has more tokens than the limit.
 f42d899343546720  ikv_tokens_zero_cols_refused  law ikv_tokens_zero_cols_refused : for + rows : Nat for m : Nat { ikv_tokens_fit ( rows , 0n , m ) == False { } : Bool }
 # promise ikv_tokens_zero_cols_refused: an image with no tile column is refused.
+a5aaedf2863638ef  it_ctx_gap_never_extends  law it_ctx_gap_never_extends : for + l : Nat for + k : Nat { it_ctx_continues ( l , Nat.add ( l , 1n + k ) ) == False { } : Bool }
+# promise it_ctx_gap_never_extends: a step that starts past the end of the tokens the radar's summaries were made from never extends them.
+# harm it_ctx_gap_never_extends: a token stored at a position before its own would make the next request keep summaries of text its prompt does not hold there.
+0a1fc928b84f07a4  it_ctx_inside_continues  law it_ctx_inside_continues : for + l : Nat for + k : Nat { it_ctx_continues ( Nat.add ( Nat.add ( l , 1n ) , k ) , l ) == True { } : Bool }
+# promise it_ctx_inside_continues: a step that starts inside the tokens the radar's summaries were made from replaces them from its first row on.
+# harm it_ctx_inside_continues: tokens behind the step's first row that the step rewrote would stay in the context, and the next request could keep summaries of text it does not hold there.
+742011a100855aca  it_ctx_next_extends  law it_ctx_next_extends : for + l : Nat { it_ctx_continues ( l , l ) == True { } : Bool }
+# promise it_ctx_next_extends: a step that starts right behind the tokens the radar's summaries were made from extends them.
 303a901d4996fb09  it_final_rows_all_in_place  law it_final_rows_all_in_place : for + n : Nat { Nat.is_le ( n , it_final_rows ( n , n ) ) == True { } : Bool }
 # promise it_final_rows_all_in_place: a step whose accepted rows all lie in place counts every one of them final.
 56d5dbcac56876dd  it_final_rows_skip_moved  law it_final_rows_skip_moved : for + n : Nat for + k : Nat { Nat.is_lt ( k , it_final_rows ( n , k ) ) == False { } : Bool }
