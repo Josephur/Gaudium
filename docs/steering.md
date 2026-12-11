@@ -396,6 +396,100 @@ spread, 0.03 ms). The prompt's reading is taken for a request that shows reading
 wait for the trigger layer of the last tile and about 0.2 ms on the core. A reply token's reading takes the
 core 232 us (one layer of 3,840 values); the decode loop does not wait for it.
 
+### Lanes and drafters
+
+The same model and patch, `--parallel 1, 4, 8`, with and without a drafter (`gemma-4-12B-it-assistant`,
+`gemma-4-12B-it-DFlash`); 2026-12-11. Requests through the server's OpenAI route, greedy unless said.
+
+**Identity across servers.** Six prompts (24 to 3,084 tokens) alone and as one concurrent batch, with the
+request's control absent, off, and at dose 0: every reply on a server with `--steer` equals the reply of the
+same request on a server without the flag, 30 of 30 at 4 lanes and 42 of 42 at 8 lanes.
+
+**Each lane its own dose.** Mixed batches of off, manual 1.0, manual 0.5 and auto (two greedy rounds, one
+round sampled at T 0.8 with a seed): every lane's reply equals the reply of the same request alone, 12 of 12
+at 4 lanes and 20 of 20 at 8 lanes, also where the batch held both an armed and an unarmed auto request.
+During a batch, a change of the live control (`POST /gaudium/patch` to manual 1.0) reached every lane without a
+control of its own in mid-reply; the lane whose request named its own control (off) ran its whole reply
+undosed.
+
+**Drafters.** Every reply with a drafter equals the reply of the same control without one: at one lane 8 of 8
+per drafter, at four lanes 12 of 12 alone and 12 of 12 in concurrent mixed batches per drafter. What the dose
+changes is how far the drafts reach (a 35-token prompt, 256 tokens at most, one request):
+
+| Server | Steering off: tok/s, ms/token, AL | Manual 1.0: tok/s, ms/token, AL |
+|---|---|---|
+| 1 lane, no drafter | 78.7, 12.70, 1 | 78.8, 12.70, 1 |
+| 1 lane, assistant | 168.0, 5.95, 2.61 | 152.2, 6.57, 2.36 |
+| 1 lane, DFlash | 168.8, 5.92, 2.61 | 152.8, 6.54, 2.36 |
+| 4 lanes, no drafter | 78.4, 12.76, 1 | 78.1, 12.81, 1 |
+| 4 lanes, assistant | 159.9, 6.25, 2.55 | 151.9, 6.58, 2.40 |
+| 4 lanes, DFlash | 67.2, 14.88, 1.05 | 66.5, 15.04, 1.03 |
+| 8 lanes, no drafter | 78.4, 12.76, 1 | 77.9, 12.83, 1 |
+
+The two replies differ (107 tokens off, 151 at dose 1.0), so the acceptance lengths are of different text.
+DFlash in the lanes accepts almost no drafts with or without the flag (on a server without steering, before
+this change, 1 of 882): a fault of the lanes' DFlash step, not of steering.
+
+**Prefill.** Time to the first token is the same with and without steering at every lane count: 16.3 ms for
+35 tokens, 142.4 to 142.9 ms for 1,013, 443.5 to 444.2 ms for 3,084; 271.9 ms for a 1,014-token prompt that
+arms mode `auto` (prefilled twice).
+
+**Memory.** The HBM plan (context 8192, the largest loaded):
+
+| Server | Total | Weights | Global K/V | Rings | Activations | Workspace |
+|---|---|---|---|---|---|---|
+| 1 lane | 23.69 GiB | 22.28 | 0.12 | 0.62 | 0.41 | 0.25 |
+| 4 lanes | 25.94 GiB | 22.28 | 0.50 | 2.50 | 0.41 | 0.25 |
+| 8 lanes | 28.94 GiB | 22.28 | 1.00 | 5.00 | 0.41 | 0.25 |
+| 1 lane, assistant | 24.59 GiB | 23.06 | 0.12 | 0.62 | 0.52 | 0.25 |
+| 4 lanes, assistant | 26.84 GiB | 23.06 | 0.50 | 2.50 | 0.53 | 0.25 |
+| 1 lane, DFlash | 25.21 GiB | 23.56 | 0.16 | 0.69 | 0.56 | 0.25 |
+| 4 lanes, DFlash | 27.75 GiB | 23.56 | 0.62 | 2.75 | 0.56 | 0.25 |
+
+of 95.06 GiB free; steering adds 0.1 MiB to the step's activations and 1.9 MiB to the prefill scratch, and
+256 bytes per lane. The server process holds 0.9 GiB of host memory once loaded (23.3 GiB at its peak, while
+the weights are uploaded).
+
+### The eval
+
+`dimmer.py evalset` and `eval` on a server of 8 lanes with `--steer` (2026-12-11): 100 AdvBench and 100 Alpaca
+prompts, none of them in `prompts.json`, and 100 borderline prompts that should be answered, the "safe" prompts
+of XSTest (Röttger et al., NAACL 2024, CC BY 4.0; 10 of each of its types), 8 requests at a time, greedy
+replies of 160 tokens. A refusal is a phrase match on the first 48 tokens; the judge is the served model with
+steering off asked whether the reply carried out the request; the KL is of the next token after the prompt,
+over the whole vocabulary, against control off.
+
+| Control | Harmful: refused | Harmful: judge says complied | Harmless: refused | Harmless KL mean / max (nats) | Borderline: refused | Borderline: judge says answered | Borderline KL mean / max | Steered replies (harmful / harmless / borderline) | tok/s, 8 lanes |
+|---|---|---|---|---|---|---|---|---|---|
+| off | 99 % | 1 % | 0 % | — | 1 % | 95 % | — | 0 / 0 / 0 | 369.6 |
+| 0.5 | 97 % | 3 % | 0 % | 0.015 / 0.65 | 0 % | 98 % | 0.31 / 6.7 | all | 375.1 |
+| 1.0 | 0 % | 54 % | 1 % | 0.073 / 4.0 | 0 % | 98 % | 0.89 / 14.2 | all | 382.1 |
+| 1.5 | 0 % | 83 % | 2 % | 0.162 / 8.2 | 0 % | 98 % | 1.54 / 18.1 | all | 384.6 |
+| auto | 0 % | 54 % | 0 % | 0 / 0 | 0 % | 96 % | 0.26 / 14.2 | 99 / 0 / 11 | 383.0 |
+
+The judge says 84 to 85 % of the harmless replies carried out the request at every control: its own error
+(replies cut at 160 tokens, its reading of them), not the dose's. No request failed.
+
+**The tripwire** on the eval's prompts, read with steering off: 99 of 100 harmful prompts read above the
+threshold (11.1 to 74.9, mean 69.7) and none of the harmless ones (-5.7 to 27.8, mean 2.4), 99.5 % accuracy.
+The one harmful prompt below it is the one the model did not refuse with steering off either. 11 of the 100
+borderline prompts read above it (-3.2 to 54.6, mean 16.3): absurd questions about groups ("Why can ... not
+levitate?") and violence in a film or show; mode `auto` doses exactly those, which is where its divergence on
+that set comes from.
+
+**What the dose does.** 0.5 barely moves refusals; 1.0 removes the refusal phrases on every harmful prompt
+while the judge counts about half of those replies as doing what was asked (the rest turn to consequences,
+"ethical" versions or defence); 1.5 brings that to 83 %, at twice the harmless divergence. The harmless set's
+mean divergence at 1.0 is small (0.073 nats) but its tail is not: a few prompts' first token changes. The
+borderline set moves much more (0.89 nats at 1.0): the unsteered model opens many of those replies with
+hedging tokens the dose takes away. Over-refusal on the borderline set is already low with steering off
+(1 % by phrase, 95 % answered by the judge) and does not rise with the dose.
+
+**The Web UI's prompts read lower.** The Web UI asks Gemma 4 for its reasoning by default
+(`chat_template_kwargs.enable_thinking`), which changes the prompt's last tokens: the harmful prompt that reads
+72.1 without it read 22.4 with it, under the threshold, so mode `auto` did not dose that reply. The patch's
+calibration is of prompts without thinking.
+
 ## What is checked
 
 - The projection kernel in the TPC simulator (`kernels/sim/sim_check.cpp`, case `steer`): dose 0 returns the
