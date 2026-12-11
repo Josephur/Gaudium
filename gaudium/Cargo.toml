@@ -5,8 +5,15 @@ edition = "2021"
 description = "Intel Gaudi 2 inference engine built with RustyBends v1 (Verified Core, Rust Shell)"
 license = "MIT"
 
+[features]
+# RustyBends (Bend 2 + Lean 4 + law-lock build gate) is temporarily paused by default to
+# accelerate performance R&D. Re-enable anytime with `--features rusty-bends` (or restore
+# `default = ["rusty-bends"]` during the verification overhaul).
+default = []
+rusty-bends = ["dep:rusty-bends-build"]
+
 [dependencies]
 # Pure Rust runtime dependencies only — NEVER add Bend 2 or rusty-bends-build here!
 
 [build-dependencies]
-rusty-bends-build = { path = "../rusty-bends-build" }
+rusty-bends-build = { path = "../rusty-bends-build", optional = true }

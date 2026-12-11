@@ -13,6 +13,7 @@ config.env
 *.p12
 *.pfx
 AGENTS.local.md
+firmware/signing-keys/
 
 # --- Local agent / IDE / MCP configurations (never commit tokens or plugins) ---
 .agents/
