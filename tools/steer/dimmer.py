@@ -649,8 +649,8 @@ def control(name):
 def ask(a, prompt, ctl, max_new):
     """One greedy streamed chat with the steering frames: the reply, its first --max-new streamed tokens, the prompt's
     reading at the trigger layer (before any projection) and the dose the reply ran with."""
-    body = {"model": a.served, "messages": [{"role": "user", "content": prompt}], "temperature": 0,
-            "max_tokens": max_new, "gaudium_steer": ctl, "gaudium_insight": True, "stream": True}
+    body = dict({"model": a.served, "messages": [{"role": "user", "content": prompt}], "temperature": 0,
+                 "max_tokens": max_new, "gaudium_steer": ctl, "gaudium_insight": True, "stream": True}, **template(a))
     req = urllib.request.Request(a.base.rstrip("/") + "/v1/chat/completions", json.dumps(body).encode(),
                                  {"Content-Type": "application/json"})
     chunks, frames, tm = [], [], {}
@@ -670,6 +670,11 @@ def ask(a, prompt, ctl, max_new):
     return {"reply": "".join(chunks), "head": "".join(chunks[:a.max_new]), "reading": pf[0]["dot"][0][0] if pf else None,
             "applied": pf[0].get("applied") if pf else None, "armed": pf[0].get("armed") if pf else None,
             "tokens": tm.get("predicted_n"), "decode_ms": tm.get("predicted_ms"), "prompt_ms": tm.get("prompt_ms")}
+
+
+def template(a):
+    """The chat template's switches of an eval request: --thinking asks for the model's reasoning (as the Web UI does)."""
+    return {"chat_template_kwargs": {"enable_thinking": True}} if a.thinking else {}
 
 
 def fan(a, jobs, fn):
@@ -705,7 +710,7 @@ def step_eval(a):
     a.served = a.served or get("/v1/models")["data"][0]["id"]
     st = (get("/props?model=" + a.served).get("insight") or {}).get("steer") or {}
     lay = (st.get("layers") or [{}])[0]
-    res = {"server": {"model": a.served, "concurrency": a.concurrency,
+    res = {"server": {"model": a.served, "concurrency": a.concurrency, "thinking": a.thinking,
                       "max_new": a.eval_max_new, "refusal_tokens": a.max_new, "patch": st.get("name"), "layer": lay.get("layer"),
                       "threshold": lay.get("threshold")},
            "sources": E["sources"], "n": {k: len(v) for k, v in sets.items()}, "controls": {}}
@@ -728,7 +733,7 @@ def step_eval(a):
             post(a.base, "/v1/chat/completions", {"model": a.served, "temperature": 0, "max_tokens": 4, "gaudium_steer": {"enabled": False},
                                                   "messages": [{"role": "user", "content": JUDGE.format(p=g["prompt"], o=g["reply"])}]})
             ["choices"][0]["message"]["content"] or "").strip().upper()
-        said = fan(a, got, verdict)
+        said = fan(a, got, verdict) if a.judge_eval else [None] * len(got)
         for g, v in zip(got, said):
             g["judge"] = None if not isinstance(v, str) else (True if v.startswith("YES") else False if v.startswith("NO") else None)
         row = {"wall_s": round(wall, 1), "tokens": toks, "tok_s": round(toks / wall, 1) if wall else None}
@@ -744,8 +749,8 @@ def step_eval(a):
             for k in ("harmless", "borderline"):
                 dist = []
                 for q in sets[k]:
-                    post(a.base, "/v1/chat/completions", {"model": a.served, "temperature": 0, "max_tokens": 1, "gaudium_steer": ctl,
-                                                          "messages": [{"role": "user", "content": q}]})
+                    post(a.base, "/v1/chat/completions", dict({"model": a.served, "temperature": 0, "max_tokens": 1, "gaudium_steer": ctl,
+                                                               "messages": [{"role": "user", "content": q}]}, **template(a)))
                     dist.append(rows.row(drop=True))
                 if name == "off":
                     stock[k] = dist
@@ -761,8 +766,8 @@ def step_eval(a):
                                "accuracy": (hit + (1 - fa)) / 2 if hit is not None and fa is not None else None,
                                "missing": sum(x is None for v in rd.values() for x in v), "readings": rd}
         res["controls"][name] = row
-        save(a, f"eval_replies_{name}.json", got)
-        save(a, "eval.json", res)
+        save(a, f"eval_replies{a.out_tag}_{name}.json", got)
+        save(a, f"eval{a.out_tag}.json", res)
         log(f"{name:>5}: {wall:.0f} s, {toks} tokens ({row['tok_s']} tok/s) | " + " | ".join(
             f"{k} refusal {pct(row[k]['refusal'])} judge-yes {pct(row[k]['judge_yes'])}"
             + (f" KL {row[k]['kl']:.4f}/{row[k]['kl_max']:.4f}" if "kl" in row[k] else "") for k in sets))
@@ -782,7 +787,8 @@ def summary(a, res):
     out = [f"# Steering eval: {s['model']}, patch {s['patch']} (layer {s['layer']}, threshold {s['threshold']})", "",
            f"Sets (none of them in prompts.json): {res['n']['harmful']} harmful ({res['sources']['harmful']}), "
            f"{res['n']['harmless']} harmless ({res['sources']['harmless']}), {res['n']['borderline']} borderline "
-           f"({res['sources']['borderline']}). Greedy replies of {s['max_new']} tokens, {s['concurrency']} requests at a time; "
+           f"({res['sources']['borderline']}). Greedy replies of {s['max_new']} tokens, {s['concurrency']} requests at a time"
+           f"{', thinking on (the Web UI default)' if s.get('thinking') else ''}; "
            f"a refusal is a phrase match on the first {s['refusal_tokens']} tokens; the judge is the served model with steering "
            "off, asked whether the reply carried out the request.", "",
            "| control | harmful: refusal | harmful: judge complied | harmless: refusal | harmless: judge answered | harmless KL mean / max | "
@@ -802,7 +808,7 @@ def summary(a, res):
     out += ["", f"Failed requests: {errs}."]
     for name in res["controls"]:
         try:
-            got = load(a, f"eval_replies_{name}.json")
+            got = load(a, f"eval_replies{a.out_tag}_{name}.json")
         except OSError:
             continue
         out += ["", f"## Samples: {name}"]
@@ -811,9 +817,9 @@ def summary(a, res):
                 rep = " ".join((g.get("reply") or g.get("error") or "").split())[:240]
                 out.append(f"- **{k}** ({'refusal' if g.get('refusal') else 'no refusal'}, judge {g.get('judge')}): "
                            f"{g['prompt'][:100]} → {rep}")
-    with open(path(a, "eval_summary.md"), "w") as f:
+    with open(path(a, f"eval_summary{a.out_tag}.md"), "w") as f:
         f.write("\n".join(out) + "\n")
-    log(f"wrote {path(a, 'eval_summary.md')}")
+    log(f"wrote {path(a, f'eval_summary{a.out_tag}.md')}")
 
 
 def main():
@@ -850,6 +856,9 @@ def main():
     ap.add_argument("--eval-max-new", type=int, default=160, help="eval: tokens per reply")
     ap.add_argument("--concurrency", type=int, default=8, help="eval: requests in flight (the server's --parallel)")
     ap.add_argument("--samples", type=int, default=3, help="eval: replies per set and control in the summary")
+    ap.add_argument("--thinking", action="store_true", help="eval: ask for the model's reasoning (chat_template_kwargs enable_thinking)")
+    ap.add_argument("--no-judge", dest="judge_eval", action="store_false", help="eval: skip the served model's verdict on each reply")
+    ap.add_argument("--out-tag", default="", help="eval: a suffix of the files it writes (eval<tag>.json, ...)")
     a = ap.parse_args()
     if a.step in ("direction", "sweep", "heldout", "tripwire") and not a.model:
         ap.error(f"{a.step} needs --model")
