@@ -363,15 +363,31 @@ fn append_hc_read_from_xn_as(
     t: u64,
 ) -> (TensorId, Option<TensorId>) {
     let rw = hc_width(hc, hid);
-    let dn = add_linear_bf16_interm(
-        gb,
-        xn,
-        &format!("{wpfx}W_dn"),
-        rw,
-        lr,
-        t,
-        &format!("{apfx}dn"),
-    );
+    // Both projections reduce the same BF16 row. The aligned weights are adjacent
+    // in HBM, so one MME operation can produce both sets of output columns.
+    let packed = use_combine
+        && gb.mme_wave()
+        && (2..=8).contains(&t)
+        && wpfx.starts_with('L')
+        && wpfx.ends_with("_ahc_")
+        && crate::verified::q4_rows_bytes(rw, lr, 2)
+            .is_some_and(|bytes| bytes.is_multiple_of(crate::verified::ikh_buf_unit()));
+    let (dn, packed_inj) = if packed {
+        let ty = SynDataType::Bf16;
+        let weights =
+            gb.get_or_add_persistent_tensor(format!("{wpfx}W_dn_inj"), ty, &[rw, lr + hc]);
+        let both = gb.add_intermediate(format!("{apfx}joint_y"), ty, &[lr + hc, t]);
+        gb.op_gemm(format!("{apfx}dn_inj_gemm"), xn, weights, both, false, true);
+        let dn = gb.add_intermediate(format!("{apfx}dn"), ty, &[lr, t]);
+        let inj = gb.add_intermediate(format!("{apfx}inj"), ty, &[hc, t]);
+        gb.op_split(format!("{apfx}joint_split"), both, &[dn, inj], 0);
+        (dn, Some(inj))
+    } else {
+        let dn = add_linear_bf16_interm(
+            gb, xn, &format!("{wpfx}W_dn"), rw, lr, t, &format!("{apfx}dn"),
+        );
+        (dn, None)
+    };
     let dn_act = gb.add_intermediate(format!("{apfx}dn_act"), SynDataType::Bf16, &[lr, t]);
     gb.op_silu_bf16(format!("{apfx}silu"), dn, dn_act);
 
@@ -398,19 +414,13 @@ fn append_hc_read_from_xn_as(
         &[],
     );
 
-    let inj = if use_combine {
-        Some(add_linear_bf16_interm(
-            gb,
-            xn,
-            &format!("{wpfx}W_inj"),
-            rw,
-            hc,
-            t,
-            &format!("{apfx}inj"),
-        ))
-    } else {
-        None
-    };
+    let inj = packed_inj.or_else(|| {
+        use_combine.then(|| {
+            add_linear_bf16_interm(
+                gb, xn, &format!("{wpfx}W_inj"), rw, hc, t, &format!("{apfx}inj"),
+            )
+        })
+    });
 
     (mixed, inj)
 }

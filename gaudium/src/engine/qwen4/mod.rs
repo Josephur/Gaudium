@@ -223,7 +223,11 @@ pub(super) enum BufKind {
 }
 
 pub(super) fn classify(name: &str) -> BufKind {
-    if is_q4_weight_or_table(name) || is_drafter_table(name) || mtp::is_q4_mtp_weight(name) {
+    if name.ends_with("_ahc_W_dn_inj")
+        || is_q4_weight_or_table(name)
+        || is_drafter_table(name)
+        || mtp::is_q4_mtp_weight(name)
+    {
         return BufKind::Weight;
     }
     if dflash2::is_drafter_kv(name) || mtp::is_q4_mtp_kv(name) {
@@ -356,6 +360,10 @@ const LAUNCH_BOUND: [&str; 5] = ["R_last", "R_in", "R_out", "ple_emb", "tap_out"
 
 impl Q4Plan {
     fn add(&mut self, name: &str, bytes: u64) {
+        // The packed attention projection is a view of two checkpoint weights.
+        if name.ends_with("_ahc_W_dn_inj") {
+            return;
+        }
         match classify(name) {
             BufKind::Weight => grow(&mut self.weights, name, bytes),
             BufKind::Kv => grow(&mut self.kv, name, bytes),
@@ -1676,6 +1684,24 @@ impl Addrs {
     ) -> Result<Self, String> {
         let mut a = Self::default();
         for (name, &b) in &plan.weights {
+            if a.weights.contains_key(name) {
+                continue;
+            }
+            if let Some(layer) = name.strip_suffix("_ahc_W_dn") {
+                let inj = format!("{layer}_ahc_W_inj");
+                if let Some(&tail) = plan.weights.get(&inj) {
+                    if b.is_multiple_of(crate::verified::ikh_buf_unit()) {
+                        // TODO(rusty-bends-overhaul): the two aligned weights exactly partition the packed view.
+                        let bytes = b.checked_add(tail).ok_or("packed HC weight size overflow")?;
+                        let base = alloc(0, bytes)?;
+                        let tail_addr = base.checked_add(b).ok_or("packed HC weight address overflow")?;
+                        a.weights.insert(name.clone(), base);
+                        a.weights.insert(inj, tail_addr);
+                        a.weights.insert(format!("{layer}_ahc_W_dn_inj"), base);
+                        continue;
+                    }
+                }
+            }
             a.weights.insert(name.clone(), alloc(0, b)?);
         }
         for (name, &b) in &plan.kv {
@@ -3522,8 +3548,8 @@ impl Qwen4Engine {
             };
             let (rope_c, rope_s) = q4p.build_rope_tables(lmax as usize);
             let mut uploaded = 0u64;
-            for (name, &addr) in &addrs.weights {
-                let want = plan.weights[name];
+            for (name, &want) in &plan.weights {
+                let addr = addrs.weights[name];
                 let data: std::borrow::Cow<'_, [u8]> = match name.as_str() {
                     "rope_c" => std::borrow::Cow::Borrowed(&rope_c[..]),
                     "rope_s" => std::borrow::Cow::Borrowed(&rope_s[..]),
@@ -6565,6 +6591,61 @@ mod tests {
         assert!(HostPle::row_budget(&memory, 769).is_none());
         memory.unread = Some("unknown limit".into());
         assert!(HostPle::row_budget(&memory, 1).is_none());
+    }
+
+    #[test]
+    fn attention_projection_splits_down_then_injection_columns() {
+        use crate::synapse::ffi::SynDataType;
+
+        let spec = spec_35b();
+        let hc = spec.qwen4.as_ref().unwrap();
+        let rows = 8;
+        let mut gb = GraphBuilder::new("test_hc");
+        gb.set_mme_wave(true);
+        let rw = hc.hc_count * spec.hidden;
+        let r = gb.add_persistent_tensor("R", SynDataType::Bf16, &[rw, rows]);
+        let (_, inj) = graphs::append_hc_read(
+            &mut gb, r, "L0_ahc_", "ahc_", spec.hidden, hc.hc_count, hc.hc_lowrank, true, rows,
+        );
+        let nodes = gb.node_io_views();
+        let joint = nodes.iter().find(|n| n.name == "ahc_dn_inj_gemm").unwrap();
+        assert_eq!(joint.inputs[1].name, "L0_ahc_W_dn_inj");
+        assert_eq!(joint.inputs[1].dims, [rw, hc.hc_lowrank + hc.hc_count]);
+        let split = nodes.iter().find(|n| n.name == "ahc_joint_split").unwrap();
+        assert_eq!(split.inputs[0].id, joint.outputs[0].id);
+        assert_eq!(split.outputs[0].dims, [hc.hc_lowrank, rows]);
+        assert_eq!(split.outputs[1].dims, [hc.hc_count, rows]);
+        assert_eq!(split.outputs[1].name, gb.tensor_name(inj.unwrap()));
+        let silu = nodes.iter().find(|n| n.name == "ahc_silu").unwrap();
+        assert_eq!(silu.inputs[0].id, split.outputs[0].id);
+    }
+
+    #[test]
+    fn attention_down_and_injection_share_an_aligned_weight_view() {
+        let unit = crate::verified::ikh_buf_unit();
+        let mut plan = Q4Plan::default();
+        for (layer, down) in [(0, 2 * unit), (1, unit - 2)] {
+            plan.add(&format!("L{layer}_ahc_W_dn"), down);
+            plan.add(&format!("L{layer}_ahc_W_inj"), unit / 2);
+        }
+        plan.add("L0_ahc_W_dn_inj", 2 * unit + unit / 2);
+        let mut cursor = unit;
+        let mut allocations = Vec::new();
+        let addrs = Addrs::assign(&plan, &mut |arena, bytes| {
+            assert_eq!(arena, 0);
+            allocations.push(bytes);
+            let base = cursor;
+            cursor += planned_bytes(bytes)?;
+            Ok(base)
+        })
+        .unwrap();
+        assert_eq!(allocations, [2 * unit + unit / 2, unit - 2, unit / 2]);
+        assert_eq!(plan.weights_bytes().unwrap(), cursor - unit);
+        assert_eq!(addrs.get("L0_ahc_W_dn_inj", false), Some(unit));
+        assert_eq!(addrs.get("L0_ahc_W_dn", false), Some(unit));
+        assert_eq!(addrs.get("L0_ahc_W_inj", false), Some(3 * unit));
+        assert_eq!(addrs.get("L1_ahc_W_dn_inj", false), None);
+        assert_eq!(addrs.get("L1_ahc_W_inj", false), Some(5 * unit));
     }
 
     #[test]
