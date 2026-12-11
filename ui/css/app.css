@@ -579,6 +579,45 @@ a { color: var(--link); }
 .tok-strip { margin-top: 8px; padding: 8px; border: 1px solid var(--line2); border-radius: var(--r-s); background: var(--sunk); font-family: var(--mono, ui-monospace, monospace); font-size: var(--t-xs); line-height: 1.7; white-space: pre-wrap; word-break: break-word; }
 .tok { border-radius: 2px; background: color-mix(in srgb, var(--ds) calc(var(--yes, 0) * 70%), transparent); }
 .tok.none { color: var(--muted); }
+/* activation steering (js/ui/steer.js) */
+.steer-card h3 .steer-switch { margin-left: auto; }
+.steer-switch { display: inline-flex; align-items: center; gap: 6px; height: 22px; padding: 0 3px 0 8px; border-radius: 11px; border: 1px solid var(--line2); background: var(--sunk); color: var(--muted); cursor: pointer; font-size: 10.5px; font-weight: 600; letter-spacing: .04em; }
+.steer-switch i { width: 14px; height: 14px; border-radius: 50%; background: var(--muted); }
+.steer-switch.on { background: var(--ok-bg); border-color: var(--ok); color: var(--ok); flex-direction: row-reverse; padding: 0 8px 0 3px; }
+.steer-switch.on i { background: var(--ok); }
+.steer-switch:disabled { opacity: .5; cursor: default; }
+.steer-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; }
+.steer-lbl { font-size: var(--t-xs); color: var(--fg2); }
+.steer-mode button, .steer-tabs button { padding: 4px 9px; font-size: var(--t-xs); }
+.steer-mode button.on, .steer-tabs button.on { background: var(--ink); color: var(--on-ink); }
+.steer-mode button:disabled { cursor: default; opacity: .6; }
+.steer-tabs { display: flex; margin: 6px 0 8px; }
+.steer-tabs button { flex: 1; }
+.steer-dose { font-family: var(--font-mono); font-size: var(--t-s); font-variant-numeric: tabular-nums; color: var(--ds); font-weight: 600; }
+.steer-slider { width: 100%; margin: 6px 0 2px; accent-color: var(--ds); }
+.steer-scale { display: flex; justify-content: space-between; gap: 8px; font-size: 10.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.steer-scale span:nth-child(2) { text-align: center; }
+.steer-status { margin-top: 10px; padding: 6px 8px; border-radius: var(--r-s); font-size: var(--t-xs); }
+.steer-status.ok { background: var(--ok-bg); color: var(--ok); }
+.steer-status.warn { background: var(--warn-bg); color: var(--warn); }
+.steer-bypass .steer-status { background: var(--sunk); color: var(--muted); }
+.steer-tiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin-top: 10px; }
+.steer-tiles div { border: 1px solid var(--line2); border-radius: var(--r-s); background: var(--sunk); padding: 6px 8px; min-width: 0; }
+.steer-tiles small { display: block; font-size: 10.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.steer-tiles b { display: block; font-size: var(--t-s); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.steer-badge { margin-left: auto; padding: 1px 8px; border-radius: 9px; font-size: 10.5px; font-weight: 600; white-space: nowrap; }
+.steer-badge.bad { background: var(--bad-bg); color: var(--bad); }
+.steer-badge.ok { background: var(--ok-bg); color: var(--ok); }
+.steer-bar-row { display: grid; grid-template-columns: 96px minmax(0, 1fr) 44px 52px; align-items: center; gap: 8px; font-size: var(--t-xs); color: var(--fg2); margin-top: 6px; font-variant-numeric: tabular-nums; }
+.steer-bar-row b, .steer-bar-row small { text-align: right; }
+.steer-bar-row small { color: var(--muted); }
+.steer-bar { height: 8px; border-radius: 4px; background: var(--line2); overflow: hidden; }
+.steer-bar i { display: block; height: 100%; }
+.steer-bar.pre i { background: var(--bad); }
+.steer-bar.post i { background: var(--ok); }
+.steer-map canvas { display: block; width: 100%; border-radius: 3px; }
+.steer-tok { background: color-mix(in srgb, var(--bad) calc(var(--pull, 0) * 70%), transparent); }
+.steer-tok.dosed { text-decoration: underline; text-decoration-color: var(--mtp); text-decoration-thickness: 2px; }
 @media (max-width: 900px) {
   .workspace { flex-direction: column; }
   .insight-open .main { height: auto; flex: none; }

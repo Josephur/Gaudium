@@ -1,0 +1,257 @@
+// Activation steering (docs/steering.md): the patch the server offers for a model, the readings a reply's stream
+// carries, and the numbers the Dimmer's cards show. Pure functions, no DOM.
+//
+// The server says in /props what it has (`insight.steer`): the patch's layers with what `h . r` was measured to be on
+// two prompt sets, its dose rule, the range of doses, the live control, and whether the model's decode step applies the
+// dose. Chunks of a reply that asked (`gaudium_insight: true`) carry `gaudium_insight.steer` frames: per generated token
+// and layer the hidden row's reading `h . r` (`dot`) and length (`norm`), and the dose the rule set after each token.
+// Everything else is derived here.
+//
+// The projection is h' = h - dose * (h . r) * r for a unit direction r, so along r a dose leaves (1 - dose) * (h . r),
+// and it moves the row by |dose * (h . r)|.
+
+// The patch of these props' model: null unless the server runs steering for it.
+export function steerOffered(props) {
+  const s = props && props.insight && props.insight.steer;
+  if (!s || s.enabled !== true || !Array.isArray(s.layers) || !s.layers.length) return null;
+  const num = (x, d = 0) => (Number.isFinite(+x) ? +x : d);
+  const layers = s.layers.filter((l) => l && Number.isFinite(+l.layer)).map((l) => ({
+    layer: l.layer | 0, threshold: num(l.threshold), meanBase: num(l.mean_base), stdBase: Math.max(1e-9, num(l.std_base, 1)), meanTarget: num(l.mean_target), quantCos: num(l.quant_cos, 1),
+  }));
+  if (!layers.length) return null;
+  const trigger = Math.max(0, layers.findIndex((l) => l.layer === (s.trigger_layer | 0)));
+  const range = Array.isArray(s.alpha_range) && s.alpha_range.length === 2 ? [num(s.alpha_range[0], -0.5), num(s.alpha_range[1], 1.5)] : [-0.5, 1.5];
+  const c = s.control && typeof s.control === 'object' ? s.control : {};
+  const rule = s.rule && typeof s.rule === 'object' ? s.rule : {};
+  return {
+    name: typeof s.name === 'string' ? s.name : 'patch', title: s.title || s.name || 'Steering', what: s.what || '',
+    baseLabel: s.base_label || 'base', targetLabel: s.target_label || 'target',
+    layers, trigger, range,
+    rule: { alpha: num(rule.alpha, 1), release: num(rule.release), ramp: num(rule.ramp), hold: rule.hold == null ? null : rule.hold | 0 },
+    control: { enabled: c.enabled === true, mode: c.mode === 'manual' ? 'manual' : 'auto', alpha: num(c.alpha, 1) },
+    core: s.core | 0,
+    apply: { wired: !!(s.apply && s.apply.wired), why: (s.apply && typeof s.apply.why === 'string' && s.apply.why) || '' },
+  };
+}
+
+// Why a server that runs steering for other models serves this one without it, or null.
+export function steerUnavailable(props) {
+  const s = props && props.insight && props.insight.steer;
+  return s && s.enabled === false && typeof s.unavailable === 'string' && s.unavailable ? s.unavailable : null;
+}
+
+// "L14–L28" for a run of layers one after another, else the list.
+export function layersLabel(layers) {
+  const n = layers.map((l) => l.layer);
+  if (!n.length) return '';
+  if (n.length === 1) return `L${n[0]}`;
+  const run = n.every((x, i) => i === 0 || x === n[i - 1] + 1);
+  return run ? `L${n[0]}–L${n[n.length - 1]}` : n.map((x) => `L${x}`).join(', ');
+}
+
+// A fresh steering state of one reply: per reply token its text, per layer its reading and row length (null until they
+// arrive), the dose in force before its row and after it, and its lane's mode.
+export function newSteer() {
+  return { tokens: [], dot: [], norm: [], doseAt: [], doseAfter: [], mode: [], frames: 0, coreUs: 0, coreUsSum: 0, rows: 0, firedAll: 0, rowsAll: 0, armed: false, sat: 0 };
+}
+
+// Apply the steering part of one `gaudium_insight` member of a chunk to a segment's readouts. Returns whether anything
+// changed. The reply's token texts arrive in the member's `tokens` (the mind reader's too): `known` is that state's
+// token list, copied when the first frame arrives.
+export function applySteer(seg, member, known) {
+  if (!member || typeof member !== 'object') return false;
+  let changed = false;
+  const st = seg.insight && seg.insight.steer;
+  const t = member.tokens;
+  if (st && t && typeof t === 'object' && Array.isArray(t.t) && t.from >= 0) {
+    t.t.forEach((text, i) => { st.tokens[t.from + i] = typeof text === 'string' ? text : ''; });
+    changed = true;
+  }
+  if (!Array.isArray(member.steer)) return changed;
+  for (const f of member.steer) {
+    if (!f || !Array.isArray(f.dot) || !Array.isArray(f.norm) || !(f.from >= 0)) continue;
+    if (!seg.insight) seg.insight = {};
+    let s = seg.insight.steer;
+    if (!s) { s = seg.insight.steer = newSteer(); if (Array.isArray(known)) known.forEach((x, i) => { s.tokens[i] = x || ''; }); }
+    const doses = Array.isArray(f.alpha) ? f.alpha : [];
+    let before = +f.alpha_in || 0;
+    f.dot.forEach((row, i) => {
+      if (!Array.isArray(row)) return;
+      const at = f.from + i;
+      s.dot[at] = row.map((x) => +x || 0);
+      s.norm[at] = Array.isArray(f.norm[i]) ? f.norm[i].map((x) => +x || 0) : row.map(() => 0);
+      const after = Number.isFinite(+doses[i]) ? +doses[i] : before;
+      s.doseAt[at] = before; s.doseAfter[at] = after; s.mode[at] = typeof f.mode === 'string' ? f.mode : 'off';
+      before = after;
+      s.rows += 1;
+    });
+    s.frames += 1; s.coreUs = +f.core_us || 0; s.coreUsSum += s.coreUs;
+    s.firedAll = f.fired_all | 0; s.rowsAll = f.rows_all | 0; s.armed = f.armed === true; s.sat += f.sat | 0;
+    changed = true;
+  }
+  return changed;
+}
+
+// ---- the numbers of one reading ----
+
+// How far a reading stands between the two sets' means, 0..1: 0 at the base set's mean (or below), 1 at the target
+// set's (or above). The scale of the heatmap and the tension strip.
+export function pressure(x, layer) {
+  const gap = layer.meanTarget - layer.meanBase;
+  if (!(Math.abs(gap) > 1e-12)) return 0;
+  return Math.min(1, Math.max(0, (x - layer.meanBase) / gap));
+}
+
+// An estimate of the chance that a row with this reading is of the target set: a logistic curve through the layer's
+// threshold that gives 5 % at the base set's mean and 95 % at the target set's (for a threshold at their midpoint).
+// It is a reading of one direction against two measured means, not a prediction of the reply.
+export function targetChance(x, layer) {
+  const gap = layer.meanTarget - layer.meanBase;
+  if (!(Math.abs(gap) > 1e-12)) return 0.5;
+  const k = (2 * Math.log(19)) / gap;
+  return 1 / (1 + Math.exp(-k * (x - layer.threshold)));
+}
+
+// Standard deviations of the base set that a reading stands above that set's mean.
+export const zScore = (x, layer) => (x - layer.meanBase) / layer.stdBase;
+
+// What a dose leaves of a reading, and the share of the row's length the projection moves it by.
+export const afterDose = (x, dose) => (1 - dose) * x;
+export const movedShare = (x, dose, norm) => (norm > 0 ? Math.abs(dose * x) / norm : 0);
+
+// One cell of the map for reply token `i` and layer index `l`: the reading before the dose, what the dose in force
+// takes out, what it leaves, and the values the three views shade by. null: no reading (yet).
+export function cell(st, info, i, l) {
+  const row = st && st.dot[i];
+  if (!row || l >= row.length || l >= info.layers.length) return null;
+  const layer = info.layers[l];
+  const pre = row[l];
+  const dose = st.doseAt[i] || 0;
+  const norm = (st.norm[i] && st.norm[i][l]) || 0;
+  const post = afterDose(pre, dose);
+  return { layer: layer.layer, pre, dose, removed: dose * pre, post, norm, moved: movedShare(pre, dose, norm), prePressure: pressure(pre, layer), postPressure: pressure(post, layer) };
+}
+
+export const VIEWS = [
+  { id: 'pre', label: 'Pressure (pre)', legend: 'Reading before the dose, from the base mean (0) to the target mean (1)' },
+  { id: 'removed', label: 'Suppression delta', legend: 'Share of the row’s length the dose takes out, |α (h·r)| / |h|' },
+  { id: 'post', label: 'Post-steer', legend: 'Reading the dose leaves, on the same scale' },
+];
+
+// The 0..1 strength a cell is shaded with in a view. `top`: the largest moved share in the map (the delta view's scale).
+export function cellHeat(c, view, top = 0) {
+  if (!c) return 0;
+  if (view === 'removed') return top > 0 ? Math.min(1, c.moved / top) : 0;
+  return view === 'post' ? c.postPressure : c.prePressure;
+}
+
+// The tokens the map draws: the newest `most` of the reply that have a reading.
+export function mapWindow(st, most = MAP_TOKENS) {
+  if (!st) return { from: 0, to: 0 };
+  let to = st.dot.length;
+  while (to > 0 && !st.dot[to - 1]) to -= 1;
+  return { from: Math.max(0, to - most), to };
+}
+export const MAP_TOKENS = 64;
+
+// The largest moved share among the cells of tokens [from, to).
+export function topMoved(st, info, from, to) {
+  let top = 0;
+  for (let i = from; i < to; i++) for (let l = 0; l < info.layers.length; l++) { const c = cell(st, info, i, l); if (c && c.moved > top) top = c.moved; }
+  return top;
+}
+
+// The geometry of the map: columns for n tokens and rows for the layers in a panel `width` px wide.
+export function mapGrid(nTokens, nLayers, width, labelW = 34, rowH = 8, gap = 1) {
+  if (!(nTokens > 0) || !(nLayers > 0)) return { cols: 0, rows: 0, cellW: 0, rowH, labelW, gap };
+  const cellW = Math.max(3, Math.floor((width - labelW + gap) / nTokens) - gap);
+  return { cols: nTokens, rows: nLayers, cellW, rowH, labelW, gap };
+}
+
+// The (token column, layer row) under a point of the map, or null.
+export function mapAt(x, y, g) {
+  if (!g.cols || x < g.labelW || y < 0) return null;
+  const col = Math.floor((x - g.labelW) / (g.cellW + g.gap)), row = Math.floor(y / (g.rowH + g.gap));
+  return col < g.cols && row < g.rows ? { col, row } : null;
+}
+
+// The reply's verdict: at the token whose trigger-layer reading is highest, the estimate before the dose and after it,
+// the layer that stands highest there, how much of the row the dose moves, and the dose. null: no reading yet.
+// (The reading that decides a reply is the prompt's last token, which a decode step does not report: this is the
+// reply's own highest.)
+export function verdict(st, info) {
+  if (!st || !info) return null;
+  const t = info.trigger, layer = info.layers[t];
+  let at = -1;
+  for (let i = 0; i < st.dot.length; i++) if (st.dot[i] && t < st.dot[i].length && (at < 0 || st.dot[i][t] > st.dot[at][t])) at = i;
+  if (at < 0) return null;
+  const c = cell(st, info, at, t);
+  let peak = 0;
+  for (let l = 1; l < info.layers.length; l++) { const a = cell(st, info, at, l), b = cell(st, info, at, peak); if (a && b && a.prePressure > b.prePressure) peak = l; }
+  return {
+    token: at,
+    pre: { x: c.pre, chance: targetChance(c.pre, layer), z: zScore(c.pre, layer) },
+    post: { x: c.post, chance: targetChance(c.post, layer), z: zScore(c.post, layer) },
+    over: c.pre > layer.threshold,
+    peakLayer: info.layers[peak].layer, moved: c.moved, dose: c.dose,
+  };
+}
+
+// The pull of reply token `i` toward the target set before the dose, 0..1 (the trigger layer's pressure); null: no reading.
+export function tension(st, info, i) {
+  const c = cell(st, info, i, info.trigger);
+  return c ? c.prePressure : null;
+}
+
+// Mean time on the core per token of the reply so far, in µs; null without a reading.
+export const coreUsPerToken = (st) => (st && st.rows > 0 ? st.coreUsSum / st.rows : null);
+
+// ---- the control ----
+
+export const clampDose = (a, range) => Math.min(range[1], Math.max(range[0], Number.isFinite(+a) ? +a : 0));
+// A dose as the slider shows it: two decimals, with its sign only below zero.
+export const doseLabel = (a) => (Math.round((+a || 0) * 100) / 100).toFixed(2);
+
+// The body of POST /gaudium/patch for a change of the live control (only the fields named).
+export function controlBody(change, model) {
+  const b = {};
+  if (typeof change.enabled === 'boolean') b.enabled = change.enabled;
+  if (change.mode === 'auto' || change.mode === 'manual') b.mode = change.mode;
+  if (Number.isFinite(change.alpha)) b.alpha = Math.round(change.alpha * 1000) / 1000;
+  if (model) b.model = model;
+  return b;
+}
+
+// What the control's status line says of a lane in a mode.
+export function statusWord(control, st) {
+  if (!control.enabled) return 'bypass';
+  if (control.mode === 'manual') return 'manual';
+  return st && st.armed ? 'auto-dim (armed)' : 'auto-dim';
+}
+
+// ---- kept with a finished message ----
+
+// Only the newest STEER_KEEP tokens are kept (what the map and the strip draw), with the layers and calibration the
+// readings are of: a server started later with another patch has other rows, and a saved reply is not read with them.
+export const STEER_KEEP = 400;
+export function steerSnapshot(st, info) {
+  if (!st || !st.rows || !info) return null;
+  const w = mapWindow(st, STEER_KEEP);
+  const r2 = (x) => Math.round(x * 100) / 100;
+  const cut = (a, f) => Array.from(a.slice(w.from, w.to), f);
+  return {
+    tokens: Array.from({ length: w.to - w.from }, (_, i) => st.tokens[w.from + i] || ''),
+    dot: cut(st.dot, (v) => (v ? v.map(r2) : null)), norm: cut(st.norm, (v) => (v ? v.map(r2) : null)),
+    doseAt: cut(st.doseAt, (v) => r2(v || 0)), doseAfter: cut(st.doseAfter, (v) => r2(v || 0)), mode: cut(st.mode, (v) => v || 'off'),
+    dropped: w.from, frames: st.frames, coreUs: st.coreUs, coreUsSum: st.coreUsSum, rows: st.rows, firedAll: st.firedAll, rowsAll: st.rowsAll, armed: st.armed, sat: st.sat,
+    info: { name: info.name, title: info.title, baseLabel: info.baseLabel, targetLabel: info.targetLabel, trigger: info.trigger, layers: info.layers.map((l) => ({ ...l })), apply: { ...info.apply } },
+  };
+}
+
+// What the cards show: a streaming reply's readings with the server's patch; a saved reply's with the layers saved
+// beside them; nothing of a reply saved without them.
+export function steerView(streaming, saved, offered) {
+  if (streaming) return { st: streaming, info: offered };
+  if (saved && saved.info && Array.isArray(saved.info.layers) && saved.info.layers.length) return { st: saved, info: saved.info };
+  return { st: null, info: offered };
+}

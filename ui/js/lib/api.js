@@ -29,6 +29,8 @@ export const getLive = () => getJson('/gaudium/live');
 // the text of a run of positions of the last reply's context (the context radar's minimap; docs/context-radar.md)
 // `job`: the request the minimap's scores are of; the server refuses (409) when it holds another request's context by now
 export const getPassage = (from, to, job) => getJson(`/gaudium/insight/passage?from=${from}&to=${to}${job == null ? '' : `&job=${job}`}`);
+// the live steering control of the served model (docs/steering.md): an admin route, so a server with keys wants the admin key
+export const setSteer = (body) => getJson('/gaudium/patch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 export const engineAction = (action, model) => getJson('/gaudium/engine', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(model ? { action, model } : { action }) });
 // the prompt size of a chat body without running it (gaudium-server's /gaudium/count_tokens; docs/ui.md 10) and of a text
 export const countTokens = (body) => getJson('/gaudium/count_tokens', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
