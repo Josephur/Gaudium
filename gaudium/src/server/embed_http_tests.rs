@@ -172,6 +172,7 @@ fn build_embed_harness(
         embed_batch,
         pooling: None,
         embeddings: false,
+        switch_hold_secs: 0,
     };
 
     let mut reg = Vec::new();
@@ -182,6 +183,7 @@ fn build_embed_harness(
         let (is_embedding, eb, pool) = embed_settings_of(&cfg, &entry.id, &spec).unwrap();
         let mctx = served_max_ctx(&cfg, &entry.id, &entry.dir);
         let lanes = lanes_of(&cfg, &entry.id, &spec);
+        let switch_hold = switch_hold_of(&cfg, &entry.id);
         let n_ctx_train = text.max_positions();
         reg.push(RegisteredModel {
             id: entry.id.clone(),
@@ -203,6 +205,7 @@ fn build_embed_harness(
             is_embedding,
             embed_batch: eb,
             pooling: pool,
+            switch_hold,
         });
     }
 
@@ -596,4 +599,161 @@ fn mixed_server_isolates_chat_and_embedding_endpoints() {
     );
     assert_eq!(st, 400, "{err}");
     assert!(err.contains("embedding model"), "{err}");
+}
+
+#[test]
+fn switch_hold_keeps_embedding_model_resident_for_hold_window_then_swaps_cleanly() {
+    use std::io::Read;
+
+    let per_model = vec![(
+        "emb".to_string(),
+        ModelRunOptions {
+            switch_hold_secs: Some(1),
+            ..Default::default()
+        },
+    )];
+    let eh = build_embed_harness(
+        &[("chat", false, None), ("emb", true, Some("last"))],
+        4096,
+        512,
+        2,
+        per_model,
+        None,
+    );
+    eh.h.state.stream_heartbeat_ms.store(30, Ordering::Relaxed);
+    assert_eq!(eh.h.state.models[0].lanes, 2);
+
+    // 1. Load the embedding model and inspect /gaudium/engine status.
+    let (st, ok) = eh.h.post("/v1/embeddings", r#"{"model":"emb","input":"warm"}"#);
+    assert_eq!(st, 200, "{ok}");
+
+    let (st, eng_txt) = eh.h.get("/gaudium/engine");
+    assert_eq!(st, 200, "{eng_txt}");
+    let eng = parsed(&eng_txt);
+    assert_eq!(s(&eng, &["resident"]), "emb");
+    assert_eq!(at(&eng, &["models", "0", "switch_hold_s"]).as_u64(), Some(0));
+    assert_eq!(at(&eng, &["models", "1", "switch_hold_s"]).as_u64(), Some(1));
+    assert!(
+        at(&eng, &["switch_hold_left_s"]).as_u64().unwrap_or(0) >= 1,
+        "{eng_txt}"
+    );
+
+    // 2. Send a streamed chat request in lane mode while emb's 1s hold is active.
+    let chat_start = Instant::now();
+    let mut c = send_raw(
+        &eh.h.state,
+        "/v1/chat/completions",
+        r#"{"model":"chat","stream":true,"max_tokens":16,"messages":[{"role":"user","content":"Hello"}]}"#,
+    );
+    c.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+
+    // Wait for at least one SSE keep-alive comment while the chat request waits on the hold.
+    let mut raw = Vec::new();
+    read_until_count(&mut c, &mut raw, ": keep-alive\n\n", 1);
+    assert!(
+        sse_events(&raw).is_empty(),
+        "chat should not start generating during hold: {}",
+        String::from_utf8_lossy(&raw)
+    );
+
+    // 3. Fire 4 separate embedding requests (> group_max_skips = 3) during the active hold; all
+    //    must complete immediately on resident emb without swapping to chat yet.
+    for i in 0..4 {
+        let (st, body) = eh
+            .h
+            .post("/v1/embeddings", &format!(r#"{{"model":"emb","input":"burst-{i}"}}"#));
+        assert_eq!(st, 200, "burst-{i}: {body}");
+    }
+    let (_, eng_mid) = eh.h.get("/gaudium/engine");
+    assert_eq!(s(&parsed(&eng_mid), &["resident"]), "emb", "{eng_mid}");
+
+    // 4. Once the 1s hold expires, the waiting chat request swaps to chat and streams its reply.
+    c.read_to_end(&mut raw).unwrap();
+    let waited = chat_start.elapsed();
+    assert!(
+        waited >= Duration::from_millis(850),
+        "chat swapped before hold expired ({waited:?})"
+    );
+    let (status, _, body) = split_response(&raw);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(": keep-alive\n\n"), "{body}");
+    let stream_out = collect_chat_stream(&body);
+    assert!(stream_out.done, "{body}");
+    assert!(stream_out.content.contains("Mock reply"), "{body}");
+
+    let (_, eng_after) = eh.h.get("/gaudium/engine");
+    let eng_after_v = parsed(&eng_after);
+    assert_eq!(s(&eng_after_v, &["resident"]), "chat", "{eng_after}");
+    assert_eq!(at(&eng_after_v, &["switch_hold_left_s"]).as_u64(), Some(0));
+}
+
+#[test]
+fn switch_hold_honors_cancel_without_swapping_and_allows_explicit_admin_load() {
+    for parallel in [2u64, 1u64] {
+        let per_model = vec![(
+            "emb".to_string(),
+            ModelRunOptions {
+                switch_hold_secs: Some(30),
+                ..Default::default()
+            },
+        )];
+        let eh = build_embed_harness(
+            &[("chat", false, None), ("emb", true, Some("last"))],
+            4096,
+            512,
+            parallel,
+            per_model,
+            None,
+        );
+        let (st, ok) = eh.h.post("/v1/embeddings", r#"{"model":"emb","input":"warm"}"#);
+        assert_eq!(st, 200, "{ok}");
+
+        // Park a streamed chat request behind emb's 30s hold, then cancel it via /control.
+        let t0 = Instant::now();
+        let (cancel_st, chat_status, chat_body) = std::thread::scope(|sc| {
+            let chat_fut = sc.spawn(|| {
+                eh.h.post(
+                    "/v1/chat/completions",
+                    r#"{"model":"chat","stream":true,"max_tokens":16,"messages":[{"role":"user","content":"Cancel me"}]}"#,
+                )
+            });
+            let id = eh.h.queued_request("");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while eh.h.state.slot.lock().unwrap().waiting[0] == 0 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(eh.h.state.slot.lock().unwrap().waiting[0] > 0);
+            let (cst, cbody) = eh
+                .h
+                .post("/v1/chat/completions/control", &format!(r#"{{"id":"{id}"}}"#));
+            assert!(cbody.contains("true"), "{cbody}");
+            let (st, body) = chat_fut.join().unwrap();
+            (cst, st, body)
+        });
+        assert_eq!(cancel_st, 200);
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "parallel={parallel}: cancel waited for 30s switch hold ({:?})",
+            t0.elapsed()
+        );
+        assert_eq!(chat_status, 200, "{chat_body}");
+        assert!(
+            chat_body.contains("cancelled"),
+            "parallel={parallel}: expected cancelled stream error: {chat_body}"
+        );
+
+        // Resident model must remain emb with 0 switches.
+        let (_, eng_after_cancel) = eh.h.get("/gaudium/engine");
+        let v = parsed(&eng_after_cancel);
+        assert_eq!(s(&v, &["resident"]), "emb", "{eng_after_cancel}");
+        assert_eq!(at(&v, &["switches"]).as_u64(), Some(0), "{eng_after_cancel}");
+
+        // Explicit admin /models/load bypasses the 30s hold immediately.
+        let (lst, lbody) = eh.h.post("/models/load", r#"{"model":"chat"}"#);
+        assert_eq!(lst, 200, "{lbody}");
+        let (_, eng_after_load) = eh.h.get("/gaudium/engine");
+        let v2 = parsed(&eng_after_load);
+        assert_eq!(s(&v2, &["resident"]), "chat", "{eng_after_load}");
+        assert_eq!(at(&v2, &["switches"]).as_u64(), Some(1), "{eng_after_load}");
+    }
 }

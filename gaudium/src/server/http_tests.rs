@@ -416,6 +416,7 @@ fn harness_with(
             is_embedding: false,
             embed_batch: crate::engine::embed::DEFAULT_EMBED_BATCH,
             pooling: crate::model_spec::PoolingType::Last,
+            switch_hold: Duration::ZERO,
         }
     };
     let replies = Arc::new(Mutex::new(VecDeque::new()));
@@ -490,6 +491,7 @@ fn harness_with(
             embed_batch: crate::engine::embed::DEFAULT_EMBED_BATCH,
             pooling: None,
             embeddings: false,
+            switch_hold_secs: 0,
         },
         models: vec![model("tags", chat::TEST_TEMPLATE, None)],
         slot: Mutex::new(EngineSlot {
@@ -1024,6 +1026,7 @@ fn model_harness_edit(
         is_embedding: false,
         embed_batch: crate::engine::embed::DEFAULT_EMBED_BATCH,
         pooling: crate::model_spec::PoolingType::Last,
+        switch_hold: Duration::ZERO,
     };
     let mut model = model;
     edit(&mut model);
@@ -1173,6 +1176,7 @@ fn media_harness(max_patches: u64, max_tokens: u64, audio: Option<audio_in::Audi
         is_embedding: false,
         embed_batch: crate::engine::embed::DEFAULT_EMBED_BATCH,
         pooling: crate::model_spec::PoolingType::Last,
+        switch_hold: Duration::ZERO,
     };
     let engine = h.state.slot.lock().unwrap().engine.take();
     let state = Arc::new(AppState {
@@ -2384,6 +2388,7 @@ fn served_engine_configuration_follows_the_server_options() {
         embed_batch: crate::engine::embed::DEFAULT_EMBED_BATCH,
         pooling: None,
         embeddings: false,
+        switch_hold_secs: 0,
     };
     // a DSpine drafter: the adaptive pair of widths, the model's precision and cache
     let (q, drafter) = engine_config_of(&cfg, "a", Path::new("/models/Target"), 131_072);
@@ -3032,6 +3037,7 @@ fn vision_tower_follows_the_checkpoint_the_drafter_and_the_options() {
         embed_batch: crate::engine::embed::DEFAULT_EMBED_BATCH,
         pooling: None,
         embeddings: false,
+        switch_hold_secs: 0,
     };
     // plain decode and the drafters that passed the vision suite on this (dense) family: the
     // server-wide tower
@@ -3735,6 +3741,7 @@ fn lane_harness_family(n: usize, family: ModelFamily) -> Harness {
         is_embedding: false,
         embed_batch: crate::engine::embed::DEFAULT_EMBED_BATCH,
         pooling: crate::model_spec::PoolingType::Last,
+        switch_hold: Duration::ZERO,
     };
     let engine = h.state.slot.lock().unwrap().engine.take();
     let mut cfg = h.state.cfg.clone();
@@ -4086,6 +4093,7 @@ fn failed_eager_prepare_teardown_blocks_subsequent_opens() {
         is_embedding: false,
         embed_batch: crate::engine::embed::DEFAULT_EMBED_BATCH,
         pooling: crate::model_spec::PoolingType::Last,
+        switch_hold: Duration::ZERO,
     };
     let state = Arc::new(AppState {
         card: None,
@@ -4207,6 +4215,7 @@ fn failed_engine_drop_with_card_queue_keeps_lock_stuck_without_unlocking() {
         is_embedding: false,
         embed_batch: crate::engine::embed::DEFAULT_EMBED_BATCH,
         pooling: crate::model_spec::PoolingType::Last,
+        switch_hold: Duration::ZERO,
     };
     let state = Arc::new(AppState {
         card: Some(Arc::clone(&q)),
@@ -4867,6 +4876,7 @@ fn two_model_harness() -> Harness {
         is_embedding: false,
         embed_batch: crate::engine::embed::DEFAULT_EMBED_BATCH,
         pooling: crate::model_spec::PoolingType::Last,
+        switch_hold: Duration::ZERO,
     };
     st.models.push(other);
     st.slot.get_mut().unwrap().waiting = vec![0; 2];
@@ -5280,6 +5290,7 @@ fn inkling2_server_mtp_config_reflects_updated_block_and_defers_default_width_to
         embed_batch: crate::engine::embed::DEFAULT_EMBED_BATCH,
         pooling: None,
         embeddings: false,
+        switch_hold_secs: 0,
     };
     let (q, drafter) = engine_config_of(&cfg, "ik", &dir.0, 8192);
     assert!(drafter.is_none());
@@ -5403,6 +5414,7 @@ fn qwen4_moe_server_planning_defaults_routed_and_skips_chain_lookup() {
         embed_batch: crate::engine::embed::DEFAULT_EMBED_BATCH,
         pooling: None,
         embeddings: false,
+        switch_hold_secs: 0,
     };
     let (q, drafter) = engine_config_of(&cfg, "q4", &dir, 8192);
     assert_eq!(drafter.as_deref(), Some(draft_dir.as_path()));
@@ -5743,6 +5755,7 @@ fn three_model_harness() -> Harness {
         is_embedding: false,
         embed_batch: crate::engine::embed::DEFAULT_EMBED_BATCH,
         pooling: crate::model_spec::PoolingType::Last,
+        switch_hold: Duration::ZERO,
     };
     st.models.push(third);
     st.slot.get_mut().unwrap().waiting = vec![0; 3];
@@ -7514,6 +7527,7 @@ fn served_lanes_for_gemma4_matches_engine_rules() {
         embed_batch: crate::engine::embed::DEFAULT_EMBED_BATCH,
         pooling: None,
         embeddings: false,
+        switch_hold_secs: 0,
     };
     // K=0 Gemma 4 admits lanes.
     assert_eq!(served_lanes(&cfg, "g4", &g4_text), (4, None));
@@ -7699,6 +7713,7 @@ fn qwen4_model() -> RegisteredModel {
         is_embedding: false,
         embed_batch: crate::engine::embed::DEFAULT_EMBED_BATCH,
         pooling: crate::model_spec::PoolingType::Last,
+        switch_hold: Duration::ZERO,
     }
 }
 
@@ -8057,6 +8072,7 @@ fn moe_parallel_lanes_defaults_vision_and_cache_tiers() {
         embed_batch: crate::engine::embed::DEFAULT_EMBED_BATCH,
         pooling: None,
         embeddings: false,
+        switch_hold_secs: 0,
     };
     for id in [
         "moe-default",
@@ -8197,6 +8213,7 @@ fn inkling2_server_lanes_agree_with_engine_and_offcard_build() {
         embed_batch: crate::engine::embed::DEFAULT_EMBED_BATCH,
         pooling: None,
         embeddings: false,
+        switch_hold_secs: 0,
     };
 
     // K=0 Inkling 2 takes requested lanes cleanly without needing --moe-lanes.

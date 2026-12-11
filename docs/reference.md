@@ -380,6 +380,13 @@ Serve options:
                         If eager preparation stops early, missing recipes remain
                         on demand. See docs/reference.md.
   --idle-park <secs>    Auto-release Gaudi 2 after N seconds idle (0=off, default: 300)
+  --switch-hold <secs|id=secs>
+                        Minimum seconds a loaded model stays resident before a request for
+                        another model may swap it out (default: 0, off; up to 86400; or
+                        <id>=<secs> for one model). Incoming requests for the resident model
+                        keep running during the hold, waiting streamed requests receive
+                        keep-alives and honor cancellation, and explicit /models/load or
+                        /gaudium/engine actions bypass the hold
   --prefix-cache <N>    Prefix reuse across requests: a request whose prompt starts like
                         the one before it prefills only the rest, with the same output
                         as a whole prefill. N = positions of the previous prompt whose
