@@ -57,16 +57,7 @@ const LAUNCH_CACHE: usize = 128;
 /// Alignment unit for scalar IO buffers in device memory.
 pub(super) const IO_SCALAR: u64 = 256;
 
-/// Splits a slot-prefixed tensor name `s{j}_<rest>` into `(j, rest)`.
-pub fn slot_bound(name: &str) -> Option<(usize, &str)> {
-    let rest = name.strip_prefix('s')?;
-    let sep = rest.find('_')?;
-    if sep == 0 {
-        return None;
-    }
-    let j: usize = rest[..sep].parse().ok()?;
-    Some((j, &rest[sep + 1..]))
-}
+pub use crate::core::lanes::slot_bound;
 
 fn is_q4_slot_bound_rest(rest: &str) -> bool {
     matches!(
@@ -4457,6 +4448,34 @@ mod tests {
                     assert_eq!(sp.contains_key("sp_gate0"), has_gate);
                 }
                 assert_eq!(arena.used(), lay.fixed_io_bytes + lay.spec_step_io_bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn fp8_k0_lanes_bind_calibration_from_the_solo_weight_pool() {
+        let mut spec = spec_35b_mtp();
+        spec.fp8_weights = true;
+        spec.fp8_moe_experts = true;
+        let mut family = test_family(true, None, vec![], false);
+        for wave in [false, true] {
+            family.mme_wave = wave;
+            let (plan, _, _, _) = plan_family_specs(&spec, KV_CHUNK, 1, 2, &family, true);
+            for b in [1, 2] {
+                for sampled in [false, true] {
+                    let graph = family.graph(&spec, KV_CHUNK, &(Q4StepKind::K0 { b, sampled }, 1), &[]);
+                    let bound: BTreeSet<_> = graph.persistent_tensor_specs().into_iter()
+                        .map(|(name, _, _, _)| name)
+                        .filter(|name| crate::engine::fp8_graph::site_of_cast_scale(name).is_some())
+                        .collect();
+                    assert!(bound.contains("L3_core_cs"), "B={b}, sampled={sampled}, wave={wave}");
+                    for name in bound {
+                        assert!(
+                            plan.weights.contains_key(&name),
+                            "missing shared FP8 binding {name}, B={b}, sampled={sampled}, wave={wave}"
+                        );
+                    }
+                }
             }
         }
     }

@@ -233,17 +233,21 @@ pub fn add_linear_fp8_interm(
 /// FP8 tensor named `<site>_xq`.
 pub(crate) fn resolve_fp8_input(gb: &mut GraphBuilder, x: TensorId, k: u64, t: u64) -> (TensorId, TensorId) {
     let raw_name = gb.tensor_name(x).to_owned();
+    fn cast_site(name: &str) -> &str {
+        // Activations and their casts belong to a slot. Calibration belongs to the model.
+        crate::core::lanes::slot_bound(name).map_or(name, |(_, site)| site)
+    }
     if gb.tensor_dtype(x) == SynDataType::Fp8_143 {
-        if let Some(site) = raw_name.strip_suffix("_xq") {
-            let sa =
-                gb.get_or_add_persistent_tensor(format!("{site}_sa"), SynDataType::Float, &[1]);
+        if let Some(name) = raw_name.strip_suffix("_xq") {
+            let site = cast_site(name);
+            let sa = gb.get_or_add_persistent_tensor(format!("{site}_sa"), SynDataType::Float, &[1]);
             return (x, sa);
         }
     }
-    let site = raw_name;
+    let site = cast_site(&raw_name);
     let cs = gb.get_or_add_persistent_tensor(format!("{site}_cs"), SynDataType::Float, &[1]);
     let sa = gb.get_or_add_persistent_tensor(format!("{site}_sa"), SynDataType::Float, &[1]);
-    let xq = cast_to_fp8(gb, x, cs, &format!("{site}_xq"), &format!("{site}_cast"), k, t);
+    let xq = cast_to_fp8(gb, x, cs, &format!("{raw_name}_xq"), &format!("{raw_name}_cast"), k, t);
     (xq, sa)
 }
 
