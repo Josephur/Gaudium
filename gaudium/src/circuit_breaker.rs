@@ -181,7 +181,7 @@ pub fn config() -> Option<&'static Config> {
 /// its hooks, or the batched lane sessions): never silently absent.
 pub fn not_watched(what: &str) {
     if CONFIG.get().is_some() {
-        eprintln!("[gaudium] {FLAG}: the requests of {what} are not watched (the breaker follows the Qwen3 and Inkling 2 engines' decode loops)");
+        eprintln!("[gaudium] {FLAG}: the requests of {what} are not watched (the breaker follows the decode loops of the Qwen3, Gemma 4 and Inkling 2 engines)");
     }
 }
 

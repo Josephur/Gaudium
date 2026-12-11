@@ -880,20 +880,11 @@ pub(super) fn decode(
         // step taps: the accepted rows are the path from the root to row `a` (emitted token `i`
         // is the argmax of path row `i`, which read the token emitted before it); the rows off the
         // spine lie at tree slots until the next step moves them
-        {
-            let path = ins_rt::tree_path(step_shape, a);
-            let mut toks_in = vec![*generated.last().unwrap_or(&first_tok)];
-            toks_in.extend_from_slice(&em[..d]);
-            let mut n_out = n_emit.min(usize::try_from(budget.remaining()).unwrap_or(usize::MAX));
-            if params.stop_on_eos {
-                if let Some(i) = em[..n_out].iter().position(|&tok| is_eos(tok)) {
-                    n_out = i + 1;
-                }
-            }
-            let rows: Vec<u32> = path.iter().take(n_out).map(|&r| r as u32).collect();
-            let fin = ins_rt::final_rows(&rows);
-            tryd!(ins_rt::step(eng, ins_rt::Path::Verify, f.tl, f.rows, &rows, cursor, fin, &toks_in, &em[..n_out], &[]));
-        }
+        // (reported once the loop below has handed the tokens over: a readout for each token
+        // handed over, none past the budget or an end-of-text token)
+        let path = ins_rt::tree_path(step_shape, a);
+        let mut toks_in = vec![*generated.last().unwrap_or(&first_tok)];
+        toks_in.extend_from_slice(&em[..d]);
         let mut step_emitted = 0u64;
         for &tok in &em[..n_emit] {
             if budget.remaining() == 0 {
@@ -907,6 +898,12 @@ pub(super) fn decode(
                 stopped_by_eos = true;
                 break;
             }
+        }
+        {
+            let n_out = step_emitted as usize;
+            let rows: Vec<u32> = path.iter().take(n_out).map(|&r| r as u32).collect();
+            let fin = ins_rt::final_rows(&rows);
+            tryd!(ins_rt::step(eng, ins_rt::Path::Verify, f.tl, f.rows, &rows, cursor, fin, &toks_in, &em[..n_out], &[]));
         }
         stats.emitted += step_emitted;
         eng.live.step(step_emitted, f.k, d as u64);

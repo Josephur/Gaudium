@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 use gaudium::core::kv_cache::KvDtype;
 use gaudium::engine::insight::{self, Unit, PENDING};
-use gaudium::engine::{inkling2, qwen3};
+use gaudium::engine::{gemma4, inkling2, qwen3};
 use gaudium::model_spec::{ModelFamily, ModelSpec};
 
 const ALL: [ModelFamily; 8] = [
@@ -97,21 +97,55 @@ fn qwen35_moe_spec() -> ModelSpec {
     )
 }
 
+/// A Gemma 4 trunk with a global layer every fifth, layers without keys of their own at the top
+/// and one KV head (the shape of the smallest size).
+fn gemma4_spec() -> ModelSpec {
+    let types: Vec<&str> = (0..35)
+        .map(|l| if (l + 1) % 5 == 0 { "\"full_attention\"" } else { "\"sliding_attention\"" })
+        .collect();
+    spec(&format!(
+        r#"{{
+            "architectures": ["Gemma4ForConditionalGeneration"], "model_type": "gemma4",
+            "tie_word_embeddings": true, "eos_token_id": [1, 106],
+            "text_config": {{
+                "model_type": "gemma4_text", "vocab_size": 262144, "num_hidden_layers": 35,
+                "head_dim": 256, "global_head_dim": 512, "final_logit_softcapping": 30.0,
+                "rms_norm_eps": 1e-06, "layer_types": [{}],
+                "rope_parameters": {{
+                    "sliding_attention": {{"rope_theta": 10000.0, "rope_type": "default"}},
+                    "full_attention": {{"rope_theta": 1000000.0, "rope_type": "proportional", "partial_rotary_factor": 0.25}}
+                }},
+                "hidden_size": 1536, "intermediate_size": 6144, "num_attention_heads": 8,
+                "num_key_value_heads": 1, "num_global_key_value_heads": null, "sliding_window": 512,
+                "attention_k_eq_v": false, "hidden_size_per_layer_input": 256,
+                "vocab_size_per_layer_input": 262144, "num_kv_shared_layers": 20,
+                "use_double_wide_mlp": true
+            }}
+        }}"#,
+        types.join(", ")
+    ))
+}
+
 fn assert_described(label: &str, family: ModelFamily, spec: &ModelSpec) {
+    let models = [KvDtype::KvBf16, KvDtype::KvFp8].map(|kv| qwen3::tap_model(spec, kv));
+    assert_models(label, family, spec, &models);
+}
+
+fn assert_models(label: &str, family: ModelFamily, spec: &ModelSpec, models: &[insight::TapModel]) {
     assert_eq!(spec.family, family, "{label}: spec family");
     assert!(
         insight::pending(family).is_none(),
         "{label}: described and also listed as pending in engine::insight::PENDING"
     );
-    for kv in [KvDtype::KvBf16, KvDtype::KvFp8] {
-        let m = qwen3::tap_model(spec, kv);
+    for m in models {
+        let kv = m.kv_dtype;
         assert!(!m.family.is_empty(), "{label}: tap description without a name");
         m.check().unwrap_or_else(|e| panic!("{label} ({kv:?}): tap description refused: {e}"));
         assert!(m.units > 0 && !m.attention_units.is_empty(), "{label}: no units");
         let radar = m.default_radar_unit.unwrap_or_else(|| panic!("{label}: no radar unit"));
         assert!(m.attention_units.contains(&radar), "{label}: radar unit {radar} is not an attention unit");
         assert!(m.watchdog_unit < m.units, "{label}: watchdog unit outside the trunk");
-        assert_eq!(m.unit, Unit::Layer, "{label}: a Qwen trunk step is a layer");
+        assert_eq!(m.unit, Unit::Layer, "{label}: a trunk step is a layer");
     }
 }
 
@@ -161,7 +195,10 @@ fn every_model_family_describes_its_step_taps_or_is_pending() {
             ModelFamily::Qwen35Dense => assert_described("Qwen35Dense", family, &qwen35_dense_spec()),
             ModelFamily::Qwen35Moe => assert_described("Qwen35Moe", family, &qwen35_moe_spec()),
             ModelFamily::Qwen4Moe => assert_pending("Qwen4Moe", family),
-            ModelFamily::Gemma4 => assert_pending("Gemma4", family),
+            ModelFamily::Gemma4 => {
+                let s = gemma4_spec();
+                assert_models("Gemma4", family, &s, &[gemma4::tap_model(&s).expect("Gemma 4 dims")]);
+            }
             ModelFamily::Gemma4Assistant => {
                 // Drafter-only checkpoint, loaded inside `Gemma4Engine`: it serves no request of
                 // its own, so it has no step taps.

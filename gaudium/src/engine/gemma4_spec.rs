@@ -1691,6 +1691,19 @@ impl G4Widths {
 struct StepRecipe {
     recipe: CompiledRecipe,
     launches: [PreparedLaunch; 2],
+    /// Step taps: the launches that write the tapped tensors' further buffers (buffer `1..`,
+    /// each in both parities; empty without taps).
+    taps: Vec<[PreparedLaunch; 2]>,
+}
+
+impl StepRecipe {
+    /// The launch of parity `p` that writes buffer `slot` of the tapped tensors.
+    fn launch(&self, p: usize, slot: u64) -> &PreparedLaunch {
+        match slot {
+            0 => &self.launches[p],
+            s => &self.taps[s as usize - 1][p],
+        }
+    }
 }
 
 /// Speculative decoding state of a loaded Gemma 4 engine: the drafter and the step recipes.
@@ -1945,9 +1958,10 @@ fn install_step(
         .bind_shared_workspace(&eng.dev)
         .map_err(|e| format!("bind {} workspace: {e}", recipe.name))?;
     let base = base_pool(eng);
-    let prep = |p: usize| -> Result<PreparedLaunch, String> {
+    let prep = |p: usize, slot: u64| -> Result<PreparedLaunch, String> {
         let q = 1 - p;
         let mut pool = base.clone();
+        crate::engine::insight::bind_slot(&eng.step_tap_names, &eng.step_act_addr, slot, &mut pool);
         pool.insert("ids".into(), base[&format!("sp_ids{p}")]);
         pool.insert("next_ids".into(), base[&format!("sp_ids{q}")]);
         pool.insert("cursor".into(), base[&format!("sp_cur{p}")]);
@@ -1958,8 +1972,15 @@ fn install_step(
             .prepare_launch(&exact)
             .map_err(|e| format!("prepare {} (parity {p}): {e}", recipe.name))
     };
-    let launches = [prep(0)?, prep(1)?];
-    rt.steps.insert(key, StepRecipe { recipe, launches });
+    let launches = [prep(0, 0)?, prep(1, 0)?];
+    let taps = if eng.step_tap_names.is_empty() {
+        Vec::new()
+    } else {
+        (1..crate::engine::insight::tap_slots())
+            .map(|slot| Ok([prep(0, slot)?, prep(1, slot)?]))
+            .collect::<Result<Vec<_>, String>>()?
+    };
+    rt.steps.insert(key, StepRecipe { recipe, launches, taps });
     Ok(())
 }
 
@@ -2331,6 +2352,8 @@ pub(super) fn decode(
         kd: u64,
         p: usize,
         launched: Instant,
+        /// Step taps: the launch's buffer of the tapped tensors.
+        tl: ins_rt::Launch,
     }
     let mut flights: std::collections::VecDeque<Flight> = std::collections::VecDeque::new();
     let mut last_done = Instant::now();
@@ -2378,11 +2401,12 @@ pub(super) fn decode(
             tryd!(ensure_step(eng, t, kd, nch));
             let t_launch = Instant::now();
             compile_ms += t_launch.duration_since(t_rec).as_secs_f64() * 1000.0;
+            let tl = ins_rt::launch(eng, true, p);
             {
                 let step = &eng.specrt.as_ref().expect("spec runtime").steps[&(t, kd, nch)];
                 tryd!(step
                     .recipe
-                    .launch_prepared(&eng.dev, &step.launches[p])
+                    .launch_prepared(&eng.dev, step.launch(p, tl.slot))
                     .map_err(|e| format!("launch spec step (cursor<={cur_hi}, T={t}): {e}")));
             }
             tryd!(events[p]
@@ -2394,6 +2418,7 @@ pub(super) fn decode(
                 kd,
                 p,
                 launched: t_launch,
+                tl,
             });
             p ^= 1;
             avail = kd;
@@ -2423,6 +2448,9 @@ pub(super) fn decode(
             ));
         }
         let a = n_emit - 1;
+        // step taps: the step read the last token handed over, at the cursor (reported below,
+        // once the loop has handed its tokens over)
+        let tok_in = *generated.last().expect("the prefill's token");
         stats.host_ms[2] += t_read.elapsed().as_secs_f64() * 1000.0;
         // steady state: one step per completion interval; the first step counts from its launch
         let now = Instant::now();
@@ -2451,6 +2479,8 @@ pub(super) fn decode(
                 break;
             }
         }
+        // step taps: a readout for each token handed over, none past the budget or an end
+        tryd!(ins_rt::step(eng, ins_rt::Path::Verify, f.tl, t, cursor, tok_in, &emitted, step_emitted as usize));
         stats.emitted += step_emitted;
         eng.live.step(step_emitted, f.k, a as u64);
         if stopped_by_eos || budget.remaining() == 0 {
@@ -2570,10 +2600,12 @@ pub(super) fn decode_sampled(
 
         // drafts for this step, and the verify behind them
         stage_block(eng, anchor, cursor, kd, nch, h_addr)?;
+        // step taps: one launch at a time, the first pair of buffers in turn
+        let tl = ins_rt::launch(eng, false, (stats.launches & 1) as usize);
         {
             let step = &eng.specrt.as_ref().expect("spec runtime").steps[&(t, 0, nch)];
             step.recipe
-                .launch_prepared(&eng.dev, &step.launches[0])
+                .launch_prepared(&eng.dev, step.launch(0, tl.slot))
                 .map_err(|e| format!("launch spec step (cursor={cursor}, T={t}): {e}"))?;
         }
         let t_launched = t_step.elapsed().as_secs_f64() * 1000.0;
@@ -2622,6 +2654,8 @@ pub(super) fn decode_sampled(
                 break;
             }
         }
+        // step taps: a readout for each token handed over, none past the budget or an end
+        ins_rt::step(eng, ins_rt::Path::Verify, tl, t, cursor, anchor, &toks, step_emitted as usize)?;
         stats.emitted += step_emitted;
         eng.live.step(step_emitted, kd, a as u64);
         cursor += n_emit as u64;

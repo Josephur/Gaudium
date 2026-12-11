@@ -160,18 +160,8 @@ pub(super) fn tree_path(shape: &crate::tree::TreeShape, a: usize) -> Vec<usize> 
     path
 }
 
-/// Of a step's accepted rows (`rows[i]` = the row of the token at position `cursor + i`), how
-/// many hold final keys once the step is collected (`it_final_rows`): the ones up to the first
-/// row that does not lie at its own position (a tree slot, which the next step moves).
-pub(super) fn final_rows(rows: &[u32]) -> u64 {
-    let in_place = rows.iter().enumerate().take_while(|&(i, &r)| r as usize == i).count() as u64;
-    v::it_final_rows(rows.len() as u64, in_place)
-}
-
-/// The rows `0..n` (a chain's accepted rows).
-pub(super) fn first_rows(n: usize) -> Vec<u32> {
-    (0..n as u32).collect()
-}
+// (the rows a chain accepted and the ones with final keys: the shared layer's)
+pub(super) use crate::engine::insight::{final_rows, first_rows, Handing};
 
 /// The single stream's request ends (`prompt_len` positions of prompt).
 pub(super) fn end_request_of(eng: &mut Qwen3Engine, _prompt_len: usize) -> Result<(), String> {

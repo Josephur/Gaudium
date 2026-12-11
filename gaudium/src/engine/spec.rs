@@ -4235,23 +4235,10 @@ pub(super) fn decode(
         let lps = tryd!(lp_rt::slot_entries(eng, f.p, t, &emitted[..n_emit], params));
         // step taps: row 0 read the last token emitted before this step, row i the draft it
         // accepted as emitted token i - 1
-        {
-            let mut toks_in = vec![*generated.last().unwrap_or(&first_tok)];
-            toks_in.extend_from_slice(&emitted[..a]);
-            let top1: Vec<f32> = lps.iter().map(|e| e.logprob as f32).collect();
-            // only the rows whose tokens the loop below hands out: the budget or an end-of-text
-            // token can end the reply inside this step (`t` stays the step's row count: the
-            // stride of its buffers)
-            let mut n_out = n_emit.min(usize::try_from(budget.remaining()).unwrap_or(usize::MAX));
-            if params.stop_on_eos {
-                if let Some(i) = emitted[..n_out].iter().position(|&tok| is_eos(tok)) {
-                    n_out = i + 1;
-                }
-            }
-            // (a chain's accepted rows are its first rows; every one holds final keys)
-            let rows = ins_rt::first_rows(n_out);
-            tryd!(ins_rt::step(eng, ins_rt::Path::Verify, f.tl, t, &rows, cursor, n_out as u64, &toks_in, &emitted[..n_out], &top1));
-        }
+        // (reported once the loop below has handed the tokens over)
+        let mut toks_in = vec![*generated.last().unwrap_or(&first_tok)];
+        toks_in.extend_from_slice(&emitted[..a]);
+        let top1: Vec<f32> = lps.iter().map(|e| e.logprob as f32).collect();
         let mut lps = lps.into_iter();
         let mut step_emitted = 0u64;
         for &tok in &emitted[..n_emit] {
@@ -4270,6 +4257,15 @@ pub(super) fn decode(
                 stopped_by_eos = true;
                 break;
             }
+        }
+        // step taps: only the rows whose tokens the loop handed over (the budget, an end-of-text
+        // token or the circuit breaker can end the reply inside this step; `t` stays the step's
+        // row count: the stride of its buffers). A chain's accepted rows are its first rows, and
+        // every one holds final keys.
+        {
+            let n_out = step_emitted as usize;
+            let rows = ins_rt::first_rows(n_out);
+            tryd!(ins_rt::step(eng, ins_rt::Path::Verify, f.tl, t, &rows, cursor, n_out as u64, &toks_in, &emitted[..n_out], &top1));
         }
         stats.emitted += step_emitted;
         if let (Some(tap), Some(next), false) =

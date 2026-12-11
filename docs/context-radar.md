@@ -76,11 +76,19 @@ the hottest in one step, and fell behind the first chunks of the context as the 
   attention layer's query block (`L<l>_qb`), a tensor every decode step already writes into its own buffer.
   The engine gives that tensor three more buffers and has the steps write the four in turn, so a step's
   queries stay readable while the next steps run (the fast decode loops launch a step two ahead of the one
-  they collect). Recipes and their cache entries are those of an engine without the flag. One exception:
-  Inkling 2's batched lane step (`--parallel` above 1) keeps its query blocks inside the compiled graph, so
-  with a NIC-core feature on that step keeps the tapped tensors in buffers of their own and is compiled as
-  a recipe of its own (its name ends in `_NC` and the tapped tensors, e.g. `_NCq35o47`); with every feature
-  off it is main's recipe, and `--build-cache` builds the tapped one.
+  they collect). Recipes and their cache entries are those of an engine without the flag, with two
+  exceptions, both batched lane steps (`--parallel` above 1) that hold the tapped tensors inside the
+  compiled graph:
+  - Inkling 2's keeps its query blocks there, so with a NIC-core feature on that step keeps the tapped
+    tensors in buffers of their own and is compiled as a recipe of its own (its name ends in `_NC` and the
+    tapped tensors, e.g. `_NCq35o47`); with every feature off it is main's recipe, and `--build-cache`
+    builds the tapped one.
+  - Gemma 4's hold their layer rows and query blocks in workspace that the compiler reuses, so with a
+    feature on they keep the tapped ones (`L<l>_out`, `s<j>_L<l>_qb`) in device memory of their own, which
+    is planned and reported like every other lane buffer. Those steps are other recipes (`--build-cache`
+    with the same flags builds them); without a feature their graphs are unchanged.
+
+  The tokens stay those of the run without the flag.
 - **Every buffer a core reads in one go lies in one address window.** A core reads a summary buffer and a
   step's query block through one window setting, and its firmware refuses a range that crosses a window's
   end (256 MiB apart). The allocator decides where a buffer lands, so the plan gives each of these buffers
@@ -97,7 +105,8 @@ the hottest in one step, and fell behind the first chunks of the context as the 
   memory plan. Summaries are kept from one request to the next for the chunks whose tokens are unchanged and
   lie before the first image; every request, also one that asks for no readout, tells the core where the new
   prompt departs from the old, and the core reads nothing of the key cache until the request has written it.
-- **Scores.** After a step is collected the engine sends the core the step's accepted rows; the core sums
+- **Scores.** After a step is collected and its tokens are handed over, the engine sends the core the rows of
+  the tokens it handed over (none past the request's token limit or its end-of-text token); the core sums
   their queries and writes one score per chunk. The engine never waits: the report is a channel send, and a
   score set is dropped and counted when the launch that writes the step's buffer again had been made before
   the core finished reading it: the engine numbers every launch before it submits it, and a launch cannot run
@@ -120,14 +129,17 @@ the hottest in one step, and fell behind the first chunks of the context as the 
   lane's request scores the lanes before it too and the host keeps its own slice (a first-chunk argument
   for the score request would save that work; not built).
 - **Where it runs.** Every engine whose step taps are described for the shared tap layer
-  (`src/engine/insight/`): the Qwen3 engine (Qwen3 and Qwen3.5, dense and MoE) and the Inkling 2 engine
-  (below). Qwen4-MoE and Gemma 4 are pending (#353; `engine::insight::PENDING`, and
+  (`src/engine/insight/`): the Qwen3 engine (Qwen3 and Qwen3.5, dense and MoE), the Gemma 4 engine and
+  the Inkling 2 engine (below). Qwen4-MoE is pending (#353; `engine::insight::PENDING`, and
   `tests/tap_contract.rs` fails for a family that is neither described nor listed there). Every decode loop
   of one stream reports: greedy, host-sampled and on-card-sampled single steps, the pipelined greedy loop,
   the chain verify of every drafter (DSpine, oracle, DFlash2, MTP, layer-skip), tree verify, prompt-lookup
   rows and the single-row step near the end of a reply. On Inkling 2: the plain step, the enqueue-ahead
   loop, the MTP chain verify (and the host-oracle drafter's), the single steps a speculative reply falls
-  back to near the end of its context, and the batched `K = 0` and MTP steps of the lanes. A model that cannot take it (a pending engine, a layer, head shape, K/V type or context the
+  back to near the end of its context, and the batched `K = 0` and MTP steps of the lanes. On Gemma 4: the plain loop (greedy, host-sampled,
+  on-card sampled), the enqueue-ahead loop, the chain verify of both drafters (the size's `-assistant`
+  drafter and the block drafter) for greedy and sampled requests, and the lanes' batched steps (`K = 0` and
+  speculative, a step queued ahead included). A model that cannot take it (a pending engine, a layer, head shape, K/V type or context the
   firmware does not take) is never served with it silently missing (`it_use` in
   `verified/insight_taps.bend`):
   - on a server of several models it loads with the radar off, and `/props` for that model says why
@@ -176,6 +188,32 @@ The readout means on Inkling 2 what it means on Qwen3, less sharply: the passage
 top (a random order would put it near rank 107), but it is the hottest chunk in few steps. The default
 (application 35; 41 is as near four fifths of the depth and the lower one is taken) is among the best two.
 Two prompts are a small sample; the replies spent their first tokens in the model's reasoning.
+
+### On Gemma 4
+
+What the scores are on this architecture, and what the radar reads:
+
+- **Global layers only.** Gemma 4 interleaves sliding-window layers (keys of the last window only, in a
+  ring) with global layers that attend over the whole context. Only a global layer's keys cover the context,
+  so the radar reads a global layer: by default the one nearest to four fifths of the depth (layer 29 of 35
+  on E2B, 35 of 42 on E4B, 35 of 48 on 12B). `--context-radar-layer` takes any global layer; a sliding layer
+  is refused.
+- **Layers without keys of their own.** The upper layers of E2B and E4B reuse the keys of a lower layer of
+  their kind (`num_kv_shared_layers`). At such a layer the radar scores the layer's own queries against its
+  source layer's keys, which is what that layer's attention reads (the default layer on E2B and E4B is one
+  of them: 29 reads layer 14's keys, 35 reads layer 23's).
+- **Normalised queries and keys.** The engine normalises queries and keys per head before attention and
+  scales the scores by 1. The radar's scores are dot products of those normalised queries with each chunk's
+  summed keys: a long chunk does not score higher for being long, but a chunk whose keys point in many
+  directions scores lower than its best rows alone would. As everywhere, the scores rank chunks by
+  similarity to the queries; they are not the model's attention weights.
+- **Head shapes the firmware takes.** The radar's core takes at most 8 KV heads of at most 1024 / heads
+  channels each. E2B, E4B and 12B fit (global heads 512 wide, one or two KV heads). 31B's global layers have
+  4 KV heads of 512, more than the core reads in one row: the radar is refused for it (on a server of several
+  models it loads with the radar off and `/props` says why). The mind reader and the NIC scan of the
+  circuit breaker read the hidden rows and work on every size.
+- **Images and audio.** A prompt's image and audio placeholder rows hold the media's keys, not the
+  placeholder's, so the summaries a later request keeps stop at the first image or audio clip.
 
 ## On the wire
 

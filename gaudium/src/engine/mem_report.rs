@@ -586,6 +586,9 @@ pub fn gemma4_ring_part(name: &str) -> Option<&'static str> {
 
 /// The part of a Gemma 4 step activation buffer (`step_acts`).
 pub fn gemma4_step_act_part(name: &str, has_spec: bool) -> &'static str {
+    if let Some(p) = tap_part(name) {
+        return p;
+    }
     if !has_spec {
         return "activations";
     }

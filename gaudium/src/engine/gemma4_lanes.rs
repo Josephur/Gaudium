@@ -30,6 +30,12 @@ pub fn slot_pfx(j: u64) -> String {
     format!("s{j}_")
 }
 
+/// Step taps: the name prefixes of the batched steps' tensors (the rows every slot shares, then
+/// each slot's own query block).
+pub(super) fn tap_prefixes(n: usize) -> Vec<String> {
+    std::iter::once(String::new()).chain((0..n as u64).map(slot_pfx)).collect()
+}
+
 /// Name of a batched K=0 Gemma 4 decode step recipe.
 pub fn batched_step_name(b: u64, nch: u64, sampled: bool) -> String {
     format!(
@@ -299,6 +305,10 @@ pub(super) struct G4LaneSpecs {
     pub act_specs: BTreeMap<String, u64>,
     pub io_specs: Vec<(String, u64)>,
     pub sp_lane_specs: Vec<(String, u64)>,
+    /// Step taps: the batched steps' tapped tensors, and the buffers a NIC core reads with
+    /// their room in `act_specs` (`add_tap_buffers`; empty without taps).
+    pub tap_tensors: Vec<String>,
+    pub tap_lens: crate::engine::insight::CoreRead,
 }
 
 /// Device-memory plan and compiled eager recipes for `n` parallel Gemma 4 lanes.
@@ -448,7 +458,26 @@ impl G4LaneSpecs {
             act_specs,
             io_specs,
             sp_lane_specs,
+            tap_tensors: Vec::new(),
+            tap_lens: crate::engine::insight::CoreRead::new(),
         })
+    }
+
+    /// Step taps: adds the further buffers of the batched steps' tapped tensors (`w.tensors` as
+    /// the steps name them: the rows every slot shares, and each slot's query block) to the step
+    /// buffers. The steps keep them only when `G4Dims::tap_keep` names them; a tapped tensor no
+    /// batched step has is refused.
+    pub fn add_tap_buffers(&mut self, w: &crate::engine::insight::Want) -> Result<(), String> {
+        let names = crate::engine::insight::path_tensors(&w.tensors, &tap_prefixes(self.n), &self.act_specs);
+        for t in &w.tensors {
+            if !names.iter().any(|n| n.ends_with(t.as_str())) {
+                return Err(format!("the batched steps of the lanes have no tensor {t} to tap"));
+            }
+        }
+        self.tap_lens = crate::engine::insight::plan_alternates(&names, &mut self.act_specs)
+            .map_err(|e| format!("lanes: {e}"))?;
+        self.tap_tensors = names;
+        Ok(())
     }
 
     /// Number of extra per-lane speculative state buffer copies owned by `G4LaneRt` (`lanes - 1`).
@@ -768,7 +797,9 @@ pub(super) fn check_multilane_fit(
     Ok(ml)
 }
 
-type G4LaunchKey = (G4StepKey, Vec<usize>, Vec<usize>);
+/// A batched launch: its recipe, its lanes and their parities, and the buffer of the tapped
+/// tensors it writes (step taps; 0 without).
+type G4LaunchKey = (G4StepKey, Vec<usize>, Vec<usize>, u64);
 
 pub(super) struct G4LaneRt {
     pub n: usize,
@@ -789,6 +820,8 @@ pub(super) struct G4LaneRt {
     pub next_event: usize,
     pub launched: u64,
     pub fresh: bool,
+    /// Step taps: the batched steps' tapped tensors, whose buffer a launch picks by its turn.
+    pub tap_tensors: Vec<String>,
 }
 
 impl G4LaneRt {
@@ -849,6 +882,8 @@ impl G4LaneRt {
         for (name, &bytes) in &specs.act_specs {
             base.insert(name.clone(), suballoc_act(bytes)?);
         }
+        // step taps: each buffer a core reads is placed in its room, in one window
+        crate::engine::insight::place(&specs.tap_lens, &mut base).map_err(|e| format!("lanes: {e}"))?;
         if let Some(rsel) = samp_rsel {
             base.insert(sg::SAMP_RSEL.to_string(), rsel);
         }
@@ -872,6 +907,7 @@ impl G4LaneRt {
             next_event: 0,
             launched: 0,
             fresh: plan.fresh,
+            tap_tensors: specs.tap_tensors,
         })
     }
 
@@ -1035,6 +1071,10 @@ struct Run {
     accepted: u64,
     /// The decode launches reported to the request so far (`LaneOut::Step`).
     lane_steps: crate::engine::LaneSteps,
+    /// `--circuit-breaker`: the request's watcher (its loop detector, the host's logits rows of
+    /// its prefill and the NIC watchdog's scans of the lane's rows). A request it ends stops as
+    /// a cancelled one does and fails with its reason.
+    breaker: Option<Arc<crate::circuit_breaker::Breaker>>,
 }
 
 impl Run {
@@ -1065,10 +1105,23 @@ impl Run {
     }
 
     fn observe_cancel(&mut self) {
-        self.stopped_by_cancel |= self.cancel.load(Ordering::Relaxed);
+        self.stopped_by_cancel |= self.cancel.load(Ordering::Relaxed) || self.broken();
     }
 
+    /// Has the request's circuit breaker ended it?
+    fn broken(&self) -> bool {
+        self.breaker.as_ref().is_some_and(|b| b.ended())
+    }
+
+    /// Takes one generated token (through the circuit breaker's loop detector first: a token it
+    /// ends the request at is not handed over).
     fn emit(&mut self, tok: i32) {
+        if let Some(b) = &self.breaker {
+            if b.ended() || matches!(b.token(tok), crate::circuit_breaker::Verdict::End(_)) {
+                self.stopped_by_cancel = true;
+                return;
+            }
+        }
         self.budget.record_emitted(1);
         self.generated.push(tok);
         (self.out)(LaneOut::Token(tok));
@@ -1223,6 +1276,10 @@ fn start_lane(eng: &mut Gemma4Engine, lane: usize, job: LaneJob) -> Result<Optio
         out(done_event(Err(e), eng, false));
         return Ok(None);
     }
+    // `--circuit-breaker`: the request's watcher (from here on, a failure is its fault event:
+    // `fail_start`), also the engine's during its prefill (the host's read of its first logits
+    // row). A request refused above never had one.
+    let breaker = crate::circuit_breaker::Breaker::begin();
     if sampled {
         let d = dev_sample_params(&params, eng.spec.vocab);
         let (af, ai) = eng.lanes.as_ref().expect("lanes").samp_bufs[lane];
@@ -1240,6 +1297,7 @@ fn start_lane(eng: &mut Gemma4Engine, lane: usize, job: LaneJob) -> Result<Optio
             let _ = eng.set_request_images(Vec::new());
             let _ = eng.set_request_audio(Vec::new());
             let msg = format!("write lane sampler parameters H2D: {e}");
+            fail_start(eng, lane, breaker.as_deref(), &msg);
             out(done_event(Err(msg.clone()), eng, false));
             return Err(msg);
         }
@@ -1264,10 +1322,24 @@ fn start_lane(eng: &mut Gemma4Engine, lane: usize, job: LaneJob) -> Result<Optio
         eng.live.prefill_progress(0);
     }
 
-    let is_cancelled = || cancel.load(Ordering::Relaxed);
+    eng.breaker = breaker.clone();
+    // step taps: every request tells them its lane's prompt before the prefill writes the lane's
+    // caches, also one that asks for no readout
+    if let Err(e) = ins_rt::begin_request_on(eng, lane, &prompt, params.insight.clone(), breaker.clone()) {
+        fail_start(eng, lane, breaker.as_deref(), &e);
+        let _ = eng.set_request_images(Vec::new());
+        let _ = eng.set_request_audio(Vec::new());
+        if live_alone(eng) {
+            eng.live.end_request();
+        }
+        out(done_event(Err(e), eng, false));
+        return Ok(None);
+    }
+    let is_cancelled = || cancel.load(Ordering::Relaxed) || breaker.as_ref().is_some_and(|b| b.ended());
     let media = match eng.begin_media(&prompt) {
         Ok(m) => m,
         Err(e) => {
+            fail_start(eng, lane, breaker.as_deref(), &e);
             if live_alone(eng) {
                 eng.live.end_request();
             }
@@ -1276,6 +1348,7 @@ fn start_lane(eng: &mut Gemma4Engine, lane: usize, job: LaneJob) -> Result<Optio
         }
     };
     let pre = eng.prefill_only(&prompt, &media, &params, &is_cancelled);
+    eng.breaker = None;
     if let Some(v) = eng.vision.as_mut() {
         v.req = None;
     }
@@ -1303,11 +1376,13 @@ fn start_lane(eng: &mut Gemma4Engine, lane: usize, job: LaneJob) -> Result<Optio
         drafted: 0,
         accepted: 0,
         lane_steps: crate::engine::LaneSteps::default(),
+        breaker,
     };
 
     match pre {
         Err(e) => {
             let _ = eng.dev.sync_all();
+            fail_start(eng, lane, run.breaker.as_deref(), &e);
             if live_alone(eng) {
                 eng.live.end_request();
             }
@@ -1352,6 +1427,7 @@ fn start_lane(eng: &mut Gemma4Engine, lane: usize, job: LaneJob) -> Result<Optio
                     spec::stage_block_for_lane(eng, first_tok, run.cursor, lane_kd, bucket, h_addr)
                 {
                     let _ = eng.dev.sync_all();
+                    fail_start(eng, lane, run.breaker.as_deref(), &e);
                     if live_alone(eng) {
                         eng.live.end_request();
                     }
@@ -1364,8 +1440,39 @@ fn start_lane(eng: &mut Gemma4Engine, lane: usize, job: LaneJob) -> Result<Optio
     }
 }
 
+/// A lane request that fails after its breaker began and before it decodes: the failure is the
+/// breaker's fault event (as a failure during its decode is, in `end_lane`), the engine forgets
+/// the breaker, and the taps' request on `lane` ends (also when it never began).
+fn fail_start(eng: &mut Gemma4Engine, lane: usize, breaker: Option<&crate::circuit_breaker::Breaker>, e: &str) {
+    if let Some(b) = breaker {
+        b.fault(e);
+    }
+    eng.breaker = None;
+    let _ = ins_rt::end_request_on(eng, lane);
+}
+
 fn end_lane(eng: &mut Gemma4Engine, lane: usize, mut run: Run) {
     activate(eng, lane);
+    // a request its circuit breaker ended fails with the breaker's reason, one whose step taps
+    // fail at its end (a `--tap-capture` write) with theirs
+    let taps = ins_rt::end_request_on(eng, lane);
+    let failed = if run.broken() {
+        Some(run.breaker.as_ref().and_then(|b| b.why()).unwrap_or_else(|| "circuit breaker".into()))
+    } else {
+        taps.err()
+    };
+    if let Some(e) = failed {
+        if let Some(b) = run.breaker.as_ref().filter(|b| !b.ended()) {
+            b.fault(&e);
+        }
+        if live_alone(eng) {
+            eng.live.end_request();
+        }
+        run.report_steps();
+        let ev = done_event(Err(e), eng, run.has_images);
+        (run.out)(ev);
+        return;
+    }
     let decode_ms = run
         .t_decode
         .map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
@@ -1454,8 +1561,9 @@ fn prepare_launch(
     key: &G4StepKey,
     lanes: &[usize],
     parities: &[usize],
+    tap_slot: u64,
 ) -> Result<(), String> {
-    let lk: G4LaunchKey = (*key, lanes.to_vec(), parities.to_vec());
+    let lk: G4LaunchKey = (*key, lanes.to_vec(), parities.to_vec(), tap_slot);
     let rt = eng.lanes.as_ref().expect("lanes");
     if rt.launches.contains_key(&lk) {
         return Ok(());
@@ -1496,13 +1604,17 @@ fn prepare_launch(
             pool.insert(format!("{sp}cursor"), rt.io_cursor[lane]);
         }
     }
+    // step taps: the launch writes buffer `tap_slot` of the tapped tensors
+    crate::engine::insight::bind_slot(&rt.tap_tensors, &rt.base, tap_slot, &mut pool);
     let recipe = &rt.recipes[key];
     let exact = select_exact_bindings(recipe, &pool)?;
     let prepared = recipe
         .prepare_launch(&exact)
         .map_err(|e| format!("prepare {}: {e}", recipe.name))?;
     let rt = eng.lanes.as_mut().expect("lanes");
-    if rt.launches.len() >= LAUNCH_CACHE {
+    // (with taps every launch exists once per buffer of the tapped tensors)
+    let cap = LAUNCH_CACHE * if rt.tap_tensors.is_empty() { 1 } else { crate::engine::insight::tap_slots() as usize };
+    if rt.launches.len() >= cap {
         rt.launches.clear();
     }
     rt.launches.insert(lk, prepared);
@@ -1514,7 +1626,7 @@ fn k0_step(
     lanes: &[usize],
     runs: &[Option<Run>],
     sampled: bool,
-) -> Result<Vec<i32>, String> {
+) -> Result<(Vec<i32>, ins_rt::Launch), String> {
     let b = lanes.len() as u64;
     let slots: Vec<(u64, u64)> = lanes
         .iter()
@@ -1543,7 +1655,8 @@ fn k0_step(
         .iter()
         .map(|&l| runs[l].as_ref().expect("decoding lane").parity)
         .collect();
-    prepare_launch(eng, &key, lanes, &parities)?;
+    let tl = ins_rt::launch_lanes(eng);
+    prepare_launch(eng, &key, lanes, &parities, tl.slot)?;
 
     let (io_ids, io_tokens, io_cursor) = {
         let rt = eng.lanes.as_ref().expect("lanes");
@@ -1571,7 +1684,7 @@ fn k0_step(
         .copy_h2d_pinned_batch_sync(&eng.stage_io, &copies)
         .map_err(|e| format!("write batched step inputs H2D: {e}"))?;
 
-    let lk = (key, lanes.to_vec(), parities);
+    let lk = (key, lanes.to_vec(), parities, tl.slot);
     // the live record's mark of this launch, with its byte model (report-only)
     eng.live
         .launch_begin_with(lane_traffic_key(&key), || lane_traffic(eng, &key));
@@ -1588,12 +1701,62 @@ fn k0_step(
         .copy_d2h_pinned_sync(io_tokens, &mut eng.stage_io, 4 * lanes.len())
         .map_err(|e| format!("read batched step tokens D2H: {e}"))?;
     let raw = &eng.stage_io.as_slice()[..4 * lanes.len()];
-    Ok(raw
+    let toks: Vec<i32> = raw
         .as_chunks::<4>()
         .0
         .iter()
         .map(|c| i32::from_le_bytes(*c))
-        .collect())
+        .collect();
+    // (step taps: reported once the lanes have taken the tokens, `taps_after`)
+    Ok((toks, tl))
+}
+
+/// Step taps: what each lane of a launch had before the lanes take the launch's tokens
+/// (`ins_rt::Handing`), for the report after (`taps_after`); `None` for a lane whose request has
+/// ended or that reads nothing.
+type TapsBefore = Vec<Option<ins_rt::Handing>>;
+
+fn taps_before(eng: &Gemma4Engine, runs: &[Option<Run>], lanes: &[usize]) -> TapsBefore {
+    if eng.insight.is_none() {
+        return Vec::new();
+    }
+    lanes
+        .iter()
+        .map(|&lane| {
+            runs[lane]
+                .as_ref()
+                .filter(|r| !r.done() && ins_rt::reads(eng, lane))
+                .map(|r| ins_rt::Handing { cursor: r.cursor, tok: r.cur_tok, had: r.generated.len() })
+        })
+        .collect()
+}
+
+/// Step taps: reports launch `tl` of `lanes` (slots of `trows` rows; slot `j` emitted `em[j]`)
+/// once the lanes have taken its tokens. A lane's readouts are those of the tokens it handed
+/// over (`chain_out` with the lane's own count): none past its budget, after its end-of-text
+/// token, or where its circuit breaker stopped it.
+fn taps_after(
+    eng: &mut Gemma4Engine,
+    runs: &[Option<Run>],
+    lanes: &[usize],
+    trows: u64,
+    tl: ins_rt::Launch,
+    before: &TapsBefore,
+    em: &[Vec<i32>],
+) -> Result<(), String> {
+    if eng.insight.is_none() {
+        return Ok(());
+    }
+    let slots: Vec<ins_rt::SlotStep> = lanes
+        .iter()
+        .zip(before)
+        .zip(em)
+        .map(|((&lane, b), e)| {
+            let out = b.and_then(|h| h.out(runs[lane].as_ref().map_or(h.had, |r| r.generated.len()), e));
+            ins_rt::SlotStep { lane, trows, out }
+        })
+        .collect();
+    ins_rt::step_slots(eng, ins_rt::Path::Batched, tl, &slots)
 }
 
 fn draft_rope_len_for(
@@ -1616,6 +1779,8 @@ fn draft_rope_len(eng: &Gemma4Engine, kd: u64) -> Option<u64> {
 struct G4LaneLaunch {
     lanes: Vec<usize>,
     parities: Vec<usize>,
+    /// Step taps: the launch's buffer of the tapped tensors.
+    tl: ins_rt::Launch,
     t: u64,
     /// The batched step recipe it runs.
     key: G4StepKey,
@@ -1682,8 +1847,9 @@ fn spec_launch(
         sampled,
     };
     ensure_recipe(eng, &key)?;
-    prepare_launch(eng, &key, lanes, parities)?;
-    let lk = (key, lanes.to_vec(), parities.to_vec());
+    let tl = ins_rt::launch_lanes(eng);
+    prepare_launch(eng, &key, lanes, parities, tl.slot)?;
+    let lk = (key, lanes.to_vec(), parities.to_vec(), tl.slot);
     let rt = eng.lanes.as_mut().expect("lanes");
     rt.launched += 1;
     let event = rt.next_event;
@@ -1702,6 +1868,7 @@ fn spec_launch(
     Ok(G4LaneLaunch {
         lanes: lanes.to_vec(),
         parities: parities.to_vec(),
+        tl,
         t,
         key,
         event,
@@ -1732,6 +1899,25 @@ fn spec_collect(eng: &mut Gemma4Engine, l: &G4LaneLaunch) -> Result<Vec<Vec<i32>
         out.push(spec::read_lane_i32s(eng, addr, l.t as usize)?);
     }
     Ok(out)
+}
+
+/// Waits for launch `l`, reads every slot's emitted tokens (`spec_collect`), applies them to its
+/// lanes (`apply_spec`; with `live_only`, only to the lanes whose requests go on) and then reports
+/// to the step taps what each lane handed over (`taps_after`). A slot's accepted rows are its
+/// first `n` (the chain's): row 0 read the lane's token at its cursor, row `i` the draft the step
+/// accepted as its token `i - 1`.
+fn land_spec(eng: &mut Gemma4Engine, runs: &mut [Option<Run>], l: &G4LaneLaunch, live_only: bool) -> Result<(), String> {
+    let em = spec_collect(eng, l)?;
+    let before = taps_before(eng, runs, &l.lanes);
+    let landing = l
+        .lanes
+        .iter()
+        .zip(&em)
+        .filter(|(&lane, _)| !live_only || runs[lane].as_ref().is_some_and(|r| !r.done()))
+        .map(|(&lane, e)| (lane, l.t, e.clone()))
+        .collect();
+    apply_spec(eng, runs, landing, &l.key)?;
+    taps_after(eng, runs, &l.lanes, l.t, l.tl, &before, &em)
 }
 
 /// A batched speculative launch's results (`launched`: its step recipe), applied to its lanes
@@ -1849,28 +2035,14 @@ fn spec_group_step(
         } else {
             None
         };
-        let em = spec_collect(eng, &a)?;
-        apply_spec(
-            eng,
-            runs,
-            a.lanes.iter().zip(em).map(|(&l, e)| (l, a.t, e)).collect(),
-            &a.key,
-        )?;
+        land_spec(eng, runs, &a, false)?;
         if let Some(b) = next {
             let ended = b
                 .lanes
                 .iter()
                 .any(|&l| runs[l].as_ref().is_none_or(|r| r.done()));
             if crate::core::lanes::ahead_lands(ended) {
-                let em = spec_collect(eng, &b)?;
-                let live = b
-                    .lanes
-                    .iter()
-                    .zip(em)
-                    .filter(|(&l, _)| runs[l].as_ref().is_some_and(|r| !r.done()))
-                    .map(|(&l, e)| (l, b.t, e))
-                    .collect();
-                apply_spec(eng, runs, live, &b.key)?;
+                land_spec(eng, runs, &b, true)?;
             } else {
                 *ahead = Some(b);
             }
@@ -1902,15 +2074,14 @@ fn spec_group_step(
             *ahead = Some(launch);
             return Ok(());
         }
-        let em = spec_collect(eng, &launch)?;
-        let res = stepping.into_iter().zip(em).map(|(l, e)| (l, t, e)).collect();
-        apply_spec(eng, runs, res, &launch.key)?;
+        land_spec(eng, runs, &launch, false)?;
     }
     if !single.is_empty() {
-        let toks = k0_step(eng, &single, runs, sampled)?;
+        let (toks, tl) = k0_step(eng, &single, runs, sampled)?;
+        let before = taps_before(eng, runs, &single);
         // (its launch, marked by `k0_step`, reported to the live record)
         eng.live.step(single.len() as u64, 0, 0);
-        for (&lane, tok) in single.iter().zip(toks) {
+        for (&lane, &tok) in single.iter().zip(&toks) {
             let run = runs[lane].as_mut().expect("decoding lane");
             run.advance(1, 1);
             run.observe_cancel();
@@ -1926,6 +2097,8 @@ fn spec_group_step(
                     .map_err(|e| format!("lanes: {e}"))?;
             }
         }
+        let em: Vec<Vec<i32>> = toks.iter().map(|&t| vec![t]).collect();
+        taps_after(eng, runs, &single, 1, tl, &before, &em)?;
     }
     Ok(())
 }
@@ -1940,6 +2113,10 @@ pub(super) fn serve(eng: &mut Gemma4Engine, feed: &mut dyn LaneFeed) -> Result<(
         for (lane, slot) in runs.iter_mut().enumerate() {
             if let Some(mut run) = slot.take() {
                 activate(eng, lane);
+                let _ = ins_rt::end_request_on(eng, lane);
+                if let Some(b) = run.breaker.as_ref().filter(|b| !b.ended()) {
+                    b.fault(e);
+                }
                 let ev = done_event(Err(e.clone()), eng, run.has_images);
                 (run.out)(ev);
             }
@@ -1987,15 +2164,7 @@ fn serve_loop(
                 break;
             }
             if let Some(a) = ahead.take() {
-                let em = spec_collect(eng, &a)?;
-                let live = a
-                    .lanes
-                    .iter()
-                    .zip(em)
-                    .filter(|(&l, _)| runs[l].as_ref().is_some_and(|r| !r.done()))
-                    .map(|(&l, e)| (l, a.t, e))
-                    .collect();
-                apply_spec(eng, runs, live, &a.key)?;
+                land_spec(eng, runs, &a, true)?;
                 if !eng
                     .lanes
                     .as_ref()
@@ -2063,15 +2232,7 @@ fn serve_loop(
             if queued == now {
                 ahead = Some(a);
             } else {
-                let em = spec_collect(eng, &a)?;
-                let live = a
-                    .lanes
-                    .iter()
-                    .zip(em)
-                    .filter(|(&l, _)| runs[l].as_ref().is_some_and(|r| !r.done()))
-                    .map(|(&l, e)| (l, a.t, e))
-                    .collect();
-                apply_spec(eng, runs, live, &a.key)?;
+                land_spec(eng, runs, &a, true)?;
             }
         }
 
@@ -2097,8 +2258,9 @@ fn serve_loop(
                 report_steps(runs);
                 continue;
             }
-            let toks = k0_step(eng, &group, runs, sampled)?;
-            for (&lane, tok) in group.iter().zip(toks) {
+            let (toks, tl) = k0_step(eng, &group, runs, sampled)?;
+            let before = taps_before(eng, runs, &group);
+            for (&lane, &tok) in group.iter().zip(&toks) {
                 let run = runs[lane].as_mut().expect("decoding lane");
                 run.advance(1, 1);
                 run.observe_cancel();
@@ -2114,6 +2276,8 @@ fn serve_loop(
                         .map_err(|e| format!("lanes: {e}"))?;
                 }
             }
+            let em: Vec<Vec<i32>> = toks.iter().map(|&t| vec![t]).collect();
+            taps_after(eng, runs, &group, 1, tl, &before, &em)?;
             eng.live.step(group.len() as u64, 0, 0);
             report_steps(runs);
         }
@@ -2305,6 +2469,37 @@ mod tests {
     }
 
     #[test]
+    fn the_batched_steps_keep_the_tapped_tensors_only_when_a_feature_asks() {
+        let mut d = G4Dims::from_spec(&e2b(), 256, G4NormMode::Row).unwrap();
+        let m = super::super::ins_rt::tap_model(&d);
+        let u = m.default_radar_unit.expect("a global layer");
+        let wanted = vec![(m.hidden_name)(u), (m.query_name)(u), (m.hidden_name)(m.watchdog_unit)];
+        let acts = |d: &G4Dims, spec: bool| -> BTreeMap<String, u64> {
+            let gb = if spec {
+                let sc = assist_cfg(d, true, &[3]);
+                spec::build_batched_spec_step_graph(d, &sc, 4096, 1, 2, 4, 3, false, &[])
+            } else {
+                build_batched_step_graph(d, 4096, 1, 2, &[], false)
+            };
+            gb.persistent_tensor_specs().into_iter().map(|(n, _, _, b)| (n, b)).collect()
+        };
+        for spec in [false, true] {
+            // without a feature: the graphs of an engine without taps
+            assert!(crate::engine::insight::path_tensors(&wanted, &tap_prefixes(2), &acts(&d, spec)).is_empty());
+        }
+        d.tap_keep = wanted.clone();
+        for spec in [false, true] {
+            // the rows every slot shares, and each slot's own query block
+            let t = crate::engine::insight::path_tensors(&wanted, &tap_prefixes(2), &acts(&d, spec));
+            assert_eq!(
+                t,
+                vec![format!("L{u}_out"), format!("s0_L{u}_qb"), format!("s1_L{u}_qb"), format!("L{}_out", m.watchdog_unit)],
+                "spec={spec}"
+            );
+        }
+    }
+
+    #[test]
     fn batched_k0_e2b_and_31b_bf16_and_fp8_have_zero_persistent_acts_and_keep_kv() {
         for (label, spec) in [
             ("e2b-bf16", e2b()),
@@ -2434,6 +2629,8 @@ mod tests {
                 act_specs: BTreeMap::new(),
                 io_specs: io_specs(4, true),
                 sp_lane_specs: spec::lane_state_specs(),
+                tap_tensors: Vec::new(),
+                tap_lens: BTreeMap::new(),
             },
             eager: vec![],
             max_ws: MIN_SHARED_WORKSPACE_BYTES,
@@ -2619,6 +2816,8 @@ mod tests {
             act_specs: specs_act,
             io_specs: io_specs(4, true),
             sp_lane_specs: spec::lane_state_specs(),
+            tap_tensors: Vec::new(),
+            tap_lens: BTreeMap::new(),
         };
         let io_b: u64 = lane_specs.io_specs.iter().map(|(_, b)| g4v_part_bytes(*b)).sum();
         let act_b: u64 = lane_specs.act_specs.values().map(|&b| g4v_part_bytes(b)).sum();

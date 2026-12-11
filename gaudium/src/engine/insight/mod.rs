@@ -11,17 +11,18 @@
 //! [`Taps::launch`], [`Taps::launch_turn`]), each lane's request state, the step reports and the
 //! prefill's progress.
 //!
-//! Nothing is added to a compiled graph. The tensors a feature reads are already persistent
-//! tensors of every decode-step recipe, each with its own device buffer: a unit's output rows and
-//! an attention unit's query block. The engine only gives a tapped tensor more buffers and binds
-//! them in turn, so that a reader has time to read one before it is written again (`nc_tap_slot`,
-//! `it_turn_slot`). Recipes, their fingerprints and their cache entries are those of an engine
-//! without taps; only prepared launches are added. With every feature off, nothing here runs:
-//! no buffer is planned, no launch is prepared, and the decode loops make the same launches.
-//! One engine needs a graph change: Inkling 2's batched lane step holds its query blocks inside
-//! the compiled graph, so with a feature on it keeps the tapped tensors (persistent, in buffers
-//! of their own) and is a recipe of its own, named for them (`IkDims::tap_tag`); with every
-//! feature off it is the recipe of an engine without taps.
+//! The tensors a feature reads are persistent tensors of the decode-step recipes, each with its
+//! own device buffer: a unit's output rows and an attention unit's query block. The engine gives
+//! a tapped tensor more buffers and binds them in turn, so that a reader has time to read one
+//! before it is written again (`nc_tap_slot`, `it_turn_slot`). Where an engine's recipes already
+//! hold these tensors as persistent (Qwen3, the single-stream steps of Gemma 4 and Inkling 2),
+//! nothing is added to a compiled graph: recipes, fingerprints and cache entries are those of an
+//! engine without taps, and only prepared launches are added. Two engines' batched lane steps hold
+//! them inside the compiled graph, and with a feature on keep exactly the tapped tensors
+//! persistent, in buffers of their own: Inkling 2's is a recipe of its own, named for them
+//! (`IkDims::tap_tag`), and Gemma 4's (`G4Dims::tap_keep`) changes only the tapped steps; an
+//! untapped recipe stays byte-identical. With every feature off, nothing here runs: no buffer is
+//! planned, no launch is prepared, no graph changes, and the decode loops make the same launches.
 //!
 //! Whether a buffer is still the launch's that a reader took it for is decided by launch numbers
 //! ([`Taps::launch`], `nc_fresh`): the launch that writes a buffer again cannot run before the
@@ -56,10 +57,7 @@ use crate::verified as v;
 /// and fails the load of a process that serves one alone (`options::untapped_engine`). The one
 /// place this list is kept: `tests/tap_contract.rs` fails when a family is neither described nor
 /// listed here.
-pub const PENDING: [(ModelFamily, &str, u32); 2] = [
-    (ModelFamily::Qwen4Moe, "Qwen4-MoE", 353),
-    (ModelFamily::Gemma4, "Gemma 4", 353),
-];
+pub const PENDING: [(ModelFamily, &str, u32); 1] = [(ModelFamily::Qwen4Moe, "Qwen4-MoE", 353)];
 
 /// The pending entry of `family`, if its taps are not described yet.
 pub fn pending(family: ModelFamily) -> Option<(&'static str, u32)> {
@@ -374,16 +372,10 @@ fn probes_shape(m: &TapModel, set: Arc<ProbeSet>) -> Result<Arc<ProbeSet>, Strin
 
 /// The radar's unit, chunk size and summaries per lane on this model, or why its shape does not
 /// fit the radar (the unit, the firmware's limits, the key element type, the context, the lanes).
-fn radar_shape(m: &TapModel, max_ctx: u64, lanes: u64) -> Result<RadarPick, String> {
+/// Whether the radar's firmware reads this model's attention (`rd_take`), and if not, what of it
+/// the model misses.
+pub fn radar_reads(m: &TapModel) -> Result<(), String> {
     let flag = options::RADAR_FLAG;
-    let o = options::get();
-    let unit = match o.radar_layer {
-        Some(l) => l,
-        None => m.default_radar_unit.ok_or_else(|| format!("{flag}: the model has no attention {} the radar reads", m.unit.word()))?,
-    };
-    if !m.attention_units.contains(&unit) {
-        return Err(format!("{} {unit}: not an attention {} of this model", options::RADAR_LAYER_FLAG, m.unit.word()));
-    }
     let in_order = m.query_order == QueryOrder::HeadGroupRows;
     let kv_known = v::rd_kv_known(m.kv_dtype);
     if !v::rd_take(in_order, kv_known, m.nkv, m.dh, m.gq, fw::MAX_KV_HEADS, fw::MAX_ROW_ELEMS, fw::MAX_GQ) {
@@ -404,6 +396,20 @@ fn radar_shape(m: &TapModel, max_ctx: u64, lanes: u64) -> Result<RadarPick, Stri
             m.gq
         ));
     }
+    Ok(())
+}
+
+fn radar_shape(m: &TapModel, max_ctx: u64, lanes: u64) -> Result<RadarPick, String> {
+    let flag = options::RADAR_FLAG;
+    let o = options::get();
+    let unit = match o.radar_layer {
+        Some(l) => l,
+        None => m.default_radar_unit.ok_or_else(|| format!("{flag}: the model has no attention {} the radar reads", m.unit.word()))?,
+    };
+    if !m.attention_units.contains(&unit) {
+        return Err(format!("{} {unit}: not an attention {} of this model", options::RADAR_LAYER_FLAG, m.unit.word()));
+    }
+    radar_reads(m)?;
     // every lane keeps its own range of the core's one table
     let per_cap = v::rd_lane_cap(fw::MAX_CHUNKS, lanes);
     let tokens = CHUNK_SIZES
@@ -628,6 +634,57 @@ pub fn core_rows(row0: u64, width: u64, rows: &[u32]) -> Vec<u32> {
         .take_while(|&i| v::it_lane_row_ok(row0, width, i, fw::MAX_STEP_ROWS))
         .map(|i| v::it_row(row0, i) as u32)
         .collect()
+}
+
+/// The rows `0..n` (a chain's accepted rows, each at its own position).
+pub fn first_rows(n: usize) -> Vec<u32> {
+    (0..n as u32).collect()
+}
+
+/// Of a step's accepted rows (`rows[i]` = the row of the token at position `cursor + i`), how
+/// many hold final keys once the step is collected (`it_final_rows`): the ones up to the first
+/// row that does not lie at its own position (a tree slot, which the next step moves).
+pub fn final_rows(rows: &[u32]) -> u64 {
+    let in_place = rows.iter().enumerate().take_while(|&(i, &r)| r as usize == i).count() as u64;
+    v::it_final_rows(rows.len() as u64, in_place)
+}
+
+/// What a chain step (a verify of drafts, or a single row) gave one lane, for a report: the step
+/// read `tok` at `cursor` and emitted `em` (its accepted drafts, then the bonus token; a negative
+/// value ends the list), of which the loop handed the first `handed` to the client. Its reported
+/// rows are its first `n`, one per token handed over: row 0 read `tok`, row `i` the draft the step
+/// accepted as its token `i - 1`. A token the client never receives (past the request's budget,
+/// after its end-of-text token, or one the circuit breaker stopped at) gives no readout: `handed`
+/// is the loop's own count of the tokens it handed over, so the cut is the hand-out's, not a
+/// second rule.
+pub fn chain_out(cursor: u64, tok: i32, em: &[i32], handed: usize) -> SlotOut {
+    let n = em.iter().take(handed).take_while(|&&t| t >= 0).count();
+    let toks_out = em[..n].to_vec();
+    let mut toks_in = vec![tok];
+    toks_in.extend_from_slice(&toks_out[..n.saturating_sub(1)]);
+    let rows = first_rows(n);
+    let valid = cursor + final_rows(&rows);
+    SlotOut { rows, cursor, valid, toks_in, toks_out }
+}
+
+/// What a lane had before the loop handed a chain step's tokens over: the context position of
+/// the step's first row, the token that row read, and how many tokens the request had handed over
+/// (`had`). A batched loop takes it before its lanes take a launch's tokens and reports the step
+/// after ([`Handing::out`]), so a lane's readouts are those of the tokens it handed over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Handing {
+    pub cursor: u64,
+    pub tok: i32,
+    pub had: usize,
+}
+
+impl Handing {
+    /// What the step that emitted `em` gave the lane, now that its request has handed `now`
+    /// tokens over in all ([`chain_out`]); `None` when the step handed none over.
+    pub fn out(&self, now: usize, em: &[i32]) -> Option<SlotOut> {
+        let handed = now.saturating_sub(self.had);
+        (handed > 0).then(|| chain_out(self.cursor, self.tok, em, handed))
+    }
 }
 
 struct Tap {

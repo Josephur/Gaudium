@@ -104,18 +104,19 @@ after the weights were rounded to bytes.
 - **No compiled graph changes.** A layer's output rows (`L<l>_out`) are a tensor every decode step already
   writes into its own buffer. The engine gives that tensor three more buffers and has the steps write the
   four in turn, so a step's rows stay readable while the next steps run. Recipes and their cache entries are
-  those of an engine without the flag, except Inkling 2's batched lane step, which keeps its tapped tensors
-  in buffers of its own and is a recipe of its own (`docs/context-radar.md`, "How it works"). On Inkling 2
-  the probes read the output rows of an application of the looped trunk (`A<a>_out`; the probes file's
-  `layer` is the application's number).
+  those of an engine without the flag, except the batched lane steps of Inkling 2 and Gemma 4, which keep
+  their tapped tensors in buffers of their own (Inkling 2's is a recipe of its own; `docs/context-radar.md`,
+  "How it works"). On Inkling 2 the probes read the output rows of an application of the looped trunk
+  (`A<a>_out`; the probes file's `layer` is the application's number).
 - **The probes' rows** are written once at load to a small device buffer (one byte per weight; 40 KiB for
   eight probes of the 27B) that is in the memory plan.
-- **Per step.** After a step is collected the engine sends the core the step's accepted rows; the core turns
-  each hidden state into fixed point and multiplies it with every probe's row. The engine never waits: the
+- **Per step.** After a step is collected and its tokens are handed over, the engine sends the core the rows
+  of the tokens it handed over (a step's accepted rows past the request's token limit, after its end-of-text
+  token or where the circuit breaker stopped it give no readout); the core turns each hidden state into fixed point and multiplies it with every probe's row. The engine never waits: the
   report is a channel send, and a step's values are dropped and counted when the launch that writes its
   buffer again had been made before the core finished reading (`docs/context-radar.md`, "Scores").
 - **Where it runs.** As the context radar (`docs/context-radar.md`, "Where it runs" and "Lanes"): every
-  engine whose step taps are described (the Qwen3 and Inkling 2 engines; Qwen4-MoE and Gemma 4 pending,
+  engine whose step taps are described (the Qwen3, Gemma 4 and Inkling 2 engines; Qwen4-MoE pending,
   #353): every decode loop of one stream, drafters, trees and prompt lookup included, and the lanes' batched
   steps (`--parallel` above 1), where each lane's request gets the values of its own rows. A model that
   cannot take it (a pending engine, probes made for another shape, no probes file for it) is handled as for
