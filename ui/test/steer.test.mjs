@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { steerOffered, steerUnavailable, layersLabel, newSteer, applySteer, pressure, targetChance, zScore, afterDose, movedShare, cell, cellHeat, VIEWS,
-  mapWindow, topMoved, stand, mapGrid, mapAt, verdict, tension, coreUsPerToken, clampDose, doseLabel, doseOf, controlBody, statusWord, steerSnapshot, steerView, STEER_KEEP, MAP_TOKENS } from '../js/lib/steer.js';
+  mapWindow, topMoved, stand, mapGrid, mapAt, verdict, tension, coreUsPerToken, clampDose, doseLabel, doseOf, controlBody, statusWord, steerSnapshot, steerView, STEER_KEEP, MAP_TOKENS, mapRowH, doseMark } from '../js/lib/steer.js';
 import { insightOffered, insightWanted, anyInsight, applyInsight } from '../js/lib/insight.js';
 import { newSegment, applyChunk } from '../js/lib/stream.js';
 
@@ -194,6 +194,47 @@ test('the map draws the newest tokens that have a reading', () => {
   assert.equal(mapAt(3, 3, g), null);                      // on the layer labels
   assert.equal(mapAt(g.labelW + 1, 1000, g), null);        // below the last layer
   assert.equal(mapAt(5, 5, mapGrid(0, 0, 300)), null);
+});
+
+test('a patch of few layers gets taller map rows, and a pointer finds them', () => {
+  assert.equal(mapRowH(1), 16);
+  assert.equal(mapRowH(3), 16);
+  assert.equal(mapRowH(4), 12);
+  assert.equal(mapRowH(6), 8);
+  assert.equal(mapRowH(16), 8);
+  assert.equal(mapRowH(0), 16);
+  const g = mapGrid(64, 1, 403);
+  assert.equal(g.rowH, 16);
+  assert.deepEqual(mapAt(g.labelW + 1, 15, g), { col: 0, row: 0 });   // the bottom of the one row is still a cell
+  assert.equal(mapAt(g.labelW + 1, 17, g), null);
+  assert.equal(mapGrid(64, 15, 330).rowH, 8);
+  assert.equal(mapGrid(64, 1, 403, 34, 10).rowH, 10);   // a height asked for is kept
+});
+
+test('the strip marks a dosed token by the dose size', () => {
+  assert.equal(doseMark(0), 0);
+  assert.equal(doseMark(0.5), 0.5);
+  assert.equal(doseMark(1), 1);
+  assert.equal(doseMark(1.5), 1);
+  assert.equal(doseMark(-0.25), 0.25);
+  assert.equal(doseMark(undefined), 0);
+});
+
+test('a live change mid-reply shows in the tokens after it, the earlier ones keep theirs', () => {
+  // the frames of one reply: off, then the control switched on at token 3 (manual 1), then the slider to 0.5 at token 5
+  const seg = newSegment();
+  seg.insight = {};
+  const f = (from, applied, mode) => frame(from, [[1, 2, 3]], { applied, mode });
+  for (const [i, a, m] of [[0, 0, 'off'], [1, 0, 'off'], [2, 0, 'off'], [3, 1, 'manual'], [4, 1, 'manual'], [5, 0.5, 'manual'], [6, 0.5, 'manual']]) applySteer(seg, { steer: [f(i, a, m)] });
+  const st = seg.insight.steer;
+  assert.deepEqual([0, 1, 2, 3, 4, 5, 6].map((i) => doseOf(st, i).dose), [0, 0, 0, 1, 1, 0.5, 0.5]);
+  assert.ok([0, 1, 2, 3, 4, 5, 6].every((i) => doseOf(st, i).real));
+  assert.deepEqual(st.mode, ['off', 'off', 'off', 'manual', 'manual', 'manual', 'manual']);
+  // a finished reply keeps the same doses
+  const info = steerOffered(props({ apply: { wired: true, why: '' } }));
+  const snap = steerSnapshot(st, info);
+  assert.deepEqual(snap.applied, [0, 0, 0, 1, 1, 0.5, 0.5]);
+  assert.deepEqual([0, 1, 2, 3, 4, 5, 6].map((i) => doseOf(snap, i).dose), [0, 0, 0, 1, 1, 0.5, 0.5]);
 });
 
 test('the verdict reads the reply where the trigger layer stands highest', () => {

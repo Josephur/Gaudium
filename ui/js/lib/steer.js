@@ -138,6 +138,10 @@ export const movedShare = (x, dose, norm) => (norm > 0 ? Math.abs(dose * x) / no
 
 // The dose of reply token `i`, and whether it is the one its step's projection ran with (`real`) or, on a model that
 // applies none, the one the rule had set (what a projection would have taken).
+// How strongly the token strip marks a token computed under a dose, 0..1: the dose's size, full from 1 on (a negative
+// dose adds the direction and is marked by its size too).
+export const doseMark = (d) => Math.min(1, Math.abs(+d || 0));
+
 export function doseOf(st, i) {
   const a = st && st.applied ? st.applied[i] : null;
   return a != null ? { dose: a, real: true } : { dose: (st && st.doseAt[i]) || 0, real: false };
@@ -189,8 +193,12 @@ export function topMoved(st, info, from, to) {
   return top;
 }
 
+// The height of a layer's row: a patch of few layers gets taller rows (one layer is a strip a pointer can find and
+// its label fits in), down to 8 px from six layers on.
+export const mapRowH = (nLayers) => Math.max(8, Math.min(16, Math.floor(48 / Math.max(1, nLayers))));
+
 // The geometry of the map: columns for n tokens and rows for the layers in a panel `width` px wide.
-export function mapGrid(nTokens, nLayers, width, labelW = 34, rowH = 8, gap = 1) {
+export function mapGrid(nTokens, nLayers, width, labelW = 34, rowH = mapRowH(nLayers), gap = 1) {
   if (!(nTokens > 0) || !(nLayers > 0)) return { cols: 0, rows: 0, cellW: 0, rowH, labelW, gap };
   const cellW = Math.max(3, Math.floor((width - labelW + gap) / nTokens) - gap);
   return { cols: nTokens, rows: nLayers, cellW, rowH, labelW, gap };

@@ -2,7 +2,7 @@
 // verdict, the layer-by-token map and the token strip. The numbers come from lib/steer.js.
 import { html, cx } from './h.js';
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { layersLabel, cell, cellHeat, VIEWS, mapWindow, topMoved, mapGrid, mapAt, verdict, tension, coreUsPerToken, clampDose, doseLabel, doseOf, statusWord, MAP_TOKENS } from '../lib/steer.js';
+import { layersLabel, cell, cellHeat, VIEWS, mapWindow, topMoved, mapGrid, mapAt, verdict, tension, coreUsPerToken, clampDose, doseLabel, doseOf, doseMark, statusWord, MAP_TOKENS } from '../lib/steer.js';
 import { tokenLabel } from '../lib/insight.js';
 import { fmtInt } from '../lib/stats.js';
 
@@ -155,13 +155,14 @@ export function TensionCard({ info, st, live }) {
     const t = tension(st, info, i);
     const lab = tokenLabel(st.tokens[i]);
     const d = doseOf(st, i).dose, dosed = d !== 0;
-    spans.push(html`<span class=${cx('tok steer-tok', t == null && 'none', dosed && 'dosed')} style=${t == null ? '' : `--pull:${t.toFixed(2)}`}
+    const style = [t == null ? '' : `--pull:${t.toFixed(2)}`, dosed ? `--dose:${doseMark(d).toFixed(2)}` : ''].filter(Boolean).join(';');
+    spans.push(html`<span class=${cx('tok steer-tok', t == null && 'none', dosed && 'dosed')} style=${style}
       title=${t == null ? 'no reading' : `pull toward “${info.targetLabel}”: ${pct(t)}${dosed ? `, dose ${doseLabel(d)}` : ''}`}>${lab.text || '·'}</span>${lab.br ? html`<br />` : null}`);
   }
   return html`<section class="insight-card">
     <h3>Token tension</h3>
     ${spans.length ? html`<div class="tok-strip" aria-label="The reply's tokens shaded by their pull toward the target set">${w.from > 0 || (st && st.dropped) ? html`<span class="tok none">… </span>` : null}${spans}</div>
-      <div class="insight-note">A token is shaded by its trigger-layer reading, from the “${info.baseLabel}” mean (clear) to the “${info.targetLabel}” mean (full). An underline marks a token computed under a dose.</div>`
+      <div class="insight-note">A token is shaded by its trigger-layer reading, from the “${info.baseLabel}” mean (clear) to the “${info.targetLabel}” mean (full). An underline marks a token computed under a dose, stronger for a larger dose.</div>`
       : html`<div class="insight-note">${live ? 'Waiting for the first tokens.' : 'The next reply is shaded token by token.'}</div>`}
   </section>`;
 }
