@@ -2240,9 +2240,9 @@ fn resolve_q4_precision(
         let act = if cfg.fp8_act.is_some() || env_set || path.is_file() {
             load_hybrid_moe_act_table(&path, spec)?
         } else {
-            // Decode Wave MME / TPC-indexed FP8 and `--prefill tile=64` with Wave MME need no
-            // activation-scale table; wider `moe_hf8` prefill tiles fail closed right after graph
-            // planning when `act` is empty.
+            // Decode Wave MME / TPC-indexed FP8 and `--prefill tile<=2048` with Wave MME need no
+            // activation-scale table; wider `moe_hf8` prefill tiles (or runs without `--mme-firmware`)
+            // fail closed right after graph planning when `act` is empty.
             BTreeMap::new()
         };
         if cfg.verbose {
@@ -4620,7 +4620,7 @@ impl Qwen4Engine {
         let t_l = Instant::now();
 
         if let Some(mme_rt) = self.mme_wave.as_mut() {
-            if mme_moe::mme_wave_eligible(&self.spec, true, false, t) {
+            if mme_moe::mme_wave_eligible(&self.spec, true, self.calib.is_some(), t) {
                 let tr = &self.tiles[&t];
                 let mut aux_zero: Vec<&CompiledRecipe> = vec![&tr.embed, &tr.hc_expand];
                 if let Some(tap) = tr.tap.as_ref() {
@@ -7144,10 +7144,45 @@ mod tests {
     fn fp8_qwen4_wave_mme_graphs_and_hbm_plan() {
         let mut fp8_spec = spec_35b();
         fp8_spec.fp8_weights = true;
+        let ple_layers = validated_ple_layers(&fp8_spec).unwrap();
+        let ple_dim = fp8_spec.qwen4.as_ref().unwrap().ple_embed_dim;
 
-        // Small-tile plan (tile=64: all tiles use FP8 Wave MME, no moe_hf8 EW_int_sa) and
-        // wide-tile plan (tile=2048: wide prefill keeps moe_hf8 with EW_int_sa) must both succeed.
-        for tile in [64u64, 2048] {
+        // Full FP8 prefill ladder (T=64..2048) lowers through FP8 Wave MME with zero `moe_hf8`,
+        // zero `EW_int_sa` (`expect_int_sa == false`), and verified HBM plan conservation.
+        for tile in [64u64, 128, 256, 512, 1024, 2048] {
+            let built = Q4LoadGraphs::build(
+                &fp8_spec,
+                &ple_layers,
+                Some((&ple_layers, ple_dim)),
+                tile,
+                4096,
+                1,
+                true,
+                false,
+                false,
+                false,
+                true,
+                Q4LoadMode::Plain,
+                &[],
+                &[],
+            )
+            .unwrap();
+            assert!(built.tile_g.gdn.mme_wave(), "tile={tile}: gdn must use Wave MME");
+            assert!(built.tile_g.qsa.mme_wave(), "tile={tile}: qsa must use Wave MME");
+            assert_eq!(
+                built.tile_g.gdn.node_io_views().iter().filter(|n| n.guid == "moe_hf8").count(),
+                0,
+                "tile={tile}: gdn must emit zero moe_hf8"
+            );
+            assert_eq!(
+                built.tile_g.qsa.node_io_views().iter().filter(|n| n.guid == "moe_hf8").count(),
+                0,
+                "tile={tile}: qsa must emit zero moe_hf8"
+            );
+            assert!(
+                !built.plan.weights.keys().any(|k| k.ends_with("_EW_int_sa")),
+                "tile={tile}: FP8 Wave MME plan must omit EW_int_sa (expect_int_sa == false)"
+            );
             let (rep, tot) = hbm_plan_report_mme_wave(
                 &fp8_spec,
                 253_952,
@@ -7159,6 +7194,18 @@ mod tests {
             assert!(rep.unclassified().is_empty(), "tile={tile}: {:?}", rep.unclassified());
             assert_eq!(rep.total_bytes(), tot);
             assert!(rep.part_bytes("mme-wave") > 0, "tile={tile}: missing mme-wave ctrl");
+        }
+
+        // Calibration (`keep_cal = true`) on BF16 weights with `mme_wave = true` requested must
+        // refuse Wave MME and keep `L_eamax` + calibration sites persistent.
+        let bf16_spec = spec_35b();
+        let gdn_cal = graphs::build_q4_prefill_gdn_layer_graph_mode(&bf16_spec, 2048, true, true, &[]);
+        assert!(!gdn_cal.mme_wave(), "keep_cal must never enable Wave MME");
+        for name in ["L_h", "L_core", "L_h2", "L_ms", "L_eamax"] {
+            assert!(
+                gdn_cal.persistent_tensor_specs().iter().any(|s| s.0 == name),
+                "missing calibration buffer {name} under mme_wave=true"
+            );
         }
 
         let step = build_q4_decode_step_graph_mode(&fp8_spec, 4096, 1, false, true, &[]);
@@ -7330,7 +7377,7 @@ mod tests {
         let err = resolve_q4_precision(&cfg, &mut spec).unwrap_err();
         assert!(err.contains("routed MoE"), "{err}");
 
-        // Hybrid with no --fp8-act and absent default path -> succeeds with empty act (for Wave MME tile<=64)
+        // Hybrid with no --fp8-act and absent default path -> succeeds with empty act (for Wave MME tile<=2048)
         let mut cfg_no_act = EngineConfig::new(
             std::env::temp_dir().join(format!("gaudium_absent_model_{nanos}")),
             std::path::PathBuf::new(),
@@ -7466,9 +7513,46 @@ mod tests {
         }
         bh.check(&hybrid_lm8).unwrap();
 
-        // 4. HBM plan & MemReport conservation in Hybrid + --lm-head fp8 across tile=64, tile=2048, DFlash2, MTP
+        // 4. HBM plan & MemReport conservation in Hybrid + --lm-head fp8 across tile=64..2048, DFlash2, MTP.
+        //    With WAVE_FP8_MAX_T = 2048, every hybrid prefill tile up to 2048 lowers via FP8 Wave MME
+        //    with zero moe_hf8 and zero L*_EW_int_sa (so no --fp8-act table is required).
+        let ple_layers = validated_ple_layers(&hybrid_lm8).unwrap();
+        let ple_dim = hybrid_lm8.qwen4.as_ref().unwrap().ple_embed_dim;
         let (rep_bf16, tot_bf16) = hbm_plan_report_mme_wave(&bf16_spec, 253_952, 64, Q4PlanReportMode::Plain, None).unwrap();
-        for tile in [64u64, 2048] {
+        for tile in [64u64, 128, 256, 512, 1024, 2048] {
+            let built_hyb = Q4LoadGraphs::build(
+                &hybrid_lm8,
+                &ple_layers,
+                Some((&ple_layers, ple_dim)),
+                tile,
+                4096,
+                1,
+                true,
+                false,
+                false,
+                false,
+                true,
+                Q4LoadMode::Plain,
+                &[],
+                &[],
+            )
+            .unwrap();
+            assert!(built_hyb.tile_g.gdn.mme_wave(), "hybrid tile={tile}: gdn must use Wave MME");
+            assert!(built_hyb.tile_g.qsa.mme_wave(), "hybrid tile={tile}: qsa must use Wave MME");
+            assert_eq!(
+                built_hyb.tile_g.gdn.node_io_views().iter().filter(|n| n.guid == "moe_hf8").count(),
+                0,
+                "hybrid tile={tile}: gdn must emit zero moe_hf8"
+            );
+            assert_eq!(
+                built_hyb.tile_g.qsa.node_io_views().iter().filter(|n| n.guid == "moe_hf8").count(),
+                0,
+                "hybrid tile={tile}: qsa must emit zero moe_hf8"
+            );
+            assert!(
+                !built_hyb.plan.weights.keys().any(|k| k.ends_with("_EW_int_sa")),
+                "hybrid tile={tile}: Wave MME plan must omit EW_int_sa (zero --fp8-act needed)"
+            );
             let (rep, tot) = hbm_plan_report_mme_wave(
                 &hybrid_lm8,
                 253_952,
