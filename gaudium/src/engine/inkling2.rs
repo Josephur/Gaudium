@@ -2652,7 +2652,7 @@ impl Inkling2Engine {
         let act_path = crate::engine::fp8_pack::act_path_of(cfg);
         let has_trunk_table = act_path.is_file();
         let use_fp8 = match crate::verified::ikf_decide_weights(
-            fp8::trunk_prec_req(cfg.precision),
+            fp8::trunk_prec_req(cfg.precision)?,
             cfg.fp8_calibrate,
             has_trunk_table,
         ) {

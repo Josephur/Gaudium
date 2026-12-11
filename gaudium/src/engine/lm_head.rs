@@ -83,29 +83,34 @@ impl LmHeadPrecision {
 }
 
 /// Does this engine family build the FP8 readout? The Qwen3-family engine's dense and
-/// mixture-of-experts models: their readout input is a plain final RMSNorm, which is what the
-/// cast scale's bound is derived from.
+/// mixture-of-experts models (plain final RMSNorm) and Qwen4-MoE (per-stream final
+/// hyper-connection RMSNorm averaged across streams), both with analytical cast-scale bounds.
 pub fn family_builds_fp8(family: ModelFamily) -> bool {
     matches!(
         family,
-        ModelFamily::Qwen3 | ModelFamily::Qwen3Moe | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe
+        ModelFamily::Qwen3
+            | ModelFamily::Qwen3Moe
+            | ModelFamily::Qwen35Dense
+            | ModelFamily::Qwen35Moe
+            | ModelFamily::Qwen4Moe
     )
 }
 
 /// Settles the readout precision of a load into `spec.lm_head` (before any graph is built), or
 /// refuses the load with the reason. Runs after the trunk's precision is settled
-/// (`spec.fp8_weights`).
+/// (`spec.fp8_weights` / `spec.fp8_moe_experts`).
 pub fn resolve(
     req: LmHeadPrecision,
     spec: &mut ModelSpec,
     verbose: bool,
 ) -> Result<(), String> {
     spec.lm_head = LmHeadPrecision::Bf16;
+    // TODO(rusty-bends-overhaul): distinguish dense FP8 vs hybrid routed-MoE FP8 in lm_head_plan if needed
     let plan = lm_head_plan(
         req.is_fp8(),
         spec.tie_word_embeddings,
         family_builds_fp8(spec.family),
-        spec.fp8_weights,
+        spec.has_fp8_moe(),
     );
     if lm_head_refused(plan) {
         let why = match plan {
@@ -116,12 +121,12 @@ pub fn resolve(
             }
             LmHeadPlan::LmHeadRefuseTrunk => {
                 "the trunk runs BF16 weights; the FP8 readout goes with FP8 weights \
-                 (--precision fp8, or a block-FP8 checkpoint under auto)"
+                 (--precision fp8, --precision hybrid-moe-fp8 on Qwen4-MoE, or a block-FP8 checkpoint under auto)"
                     .to_owned()
             }
             _ => format!(
-                "the {:?} engine has no FP8 readout (it is built for the Qwen3-family dense and \
-                 mixture-of-experts models)",
+                "the {:?} engine has no FP8 readout (it is built for the Qwen3-family and \
+                 Qwen4-MoE models)",
                 spec.family
             ),
         };
@@ -282,17 +287,30 @@ fn gain(w: f32, norm_plus1: bool) -> f32 {
 /// `sqrt(H) * max_i |g_i|`. The scale is the largest `2^k` that keeps this bound on the FP8
 /// grid; the entry's `amax` is the bound.
 pub fn cast_scale(w_final: &[f32], norm_plus1: bool) -> Result<ActScale, String> {
+    cast_scale_for_hidden(w_final, w_final.len(), norm_plus1)
+}
+
+/// The readout's activation cast scale for a per-stream RMSNorm of width `hidden` whose
+/// concatenated gain vector is `w_final` (length `H` for Qwen3, or `S * H` for Qwen4-MoE's final
+/// hyper-connection mixer, which normalises each `H`-wide stream independently, gates by
+/// `sigmoid` in `(0, 1)`, and averages across `S` streams so `|h_final[c]| <= sqrt(H) * max_i |g_i|`).
+pub fn cast_scale_for_hidden(
+    w_final: &[f32],
+    hidden: usize,
+    norm_plus1: bool,
+) -> Result<ActScale, String> {
     let gmax = w_final
         .iter()
         .map(|&w| gain(w, norm_plus1).abs())
         .fold(0.0f32, f32::max);
     let finite = w_final.iter().all(|w| w.is_finite());
-    if w_final.is_empty() || !finite || gmax <= 0.0 {
+    if w_final.is_empty() || hidden == 0 || !finite || gmax <= 0.0 {
         return Err(format!(
-            "FP8 readout: the final norm's weight gives no usable bound (largest gain {gmax})"
+            "FP8 readout: the final norm's weight gives no usable bound (largest gain {gmax}, hidden {hidden})"
         ));
     }
-    let bound = (w_final.len() as f32).sqrt() * gmax;
+    // TODO(rusty-bends-overhaul): prove hidden > 0 and bound = sqrt(hidden) * gmax keeps every stream-averaged norm output <= FP8_MAX
+    let bound = (hidden as f32).sqrt() * gmax;
     let k = ActScale::compute_k(bound, 1.0);
     debug_assert!(bound * 2.0f32.powi(k) <= FP8_MAX);
     Ok(ActScale {
@@ -361,12 +379,13 @@ mod tests {
             assert_eq!(s.lm_head, LmHeadPrecision::Bf16);
             assert_eq!(weight_name(&s), BF16_NAME);
         }
-        // asked for on the dense and the MoE families with an FP8 trunk: it runs, as asked
+        // asked for on the Qwen3-family and Qwen4-MoE models with an FP8 trunk: it runs, as asked
         for family in [
             ModelFamily::Qwen3,
             ModelFamily::Qwen3Moe,
             ModelFamily::Qwen35Dense,
             ModelFamily::Qwen35Moe,
+            ModelFamily::Qwen4Moe,
         ] {
             for req in [LmHeadPrecision::Fp8, LmHeadPrecision::Fp8Amax] {
                 let mut s = spec_of(family, false, true);
@@ -376,11 +395,19 @@ mod tests {
                 assert_eq!(device_tensors(&s), [FP8_NAME, FP8_SCALE, CAST_CS, CAST_SA]);
             }
         }
+        // Qwen4-MoE hybrid precision (`fp8_weights = false, fp8_moe_experts = true`) also allows FP8 readout
+        for req in [LmHeadPrecision::Fp8, LmHeadPrecision::Fp8Amax] {
+            let mut s = spec_of(ModelFamily::Qwen4Moe, false, false);
+            s.fp8_moe_experts = true;
+            resolve(req, &mut s, false).unwrap();
+            assert_eq!(s.lm_head, req);
+            assert_eq!(weight_name(&s), FP8_NAME);
+        }
         // refusals name the flag and the reason, and leave the BF16 head
         let cases = [
             (spec_of(ModelFamily::Qwen35Dense, true, true), "tied embeddings"),
             (spec_of(ModelFamily::Qwen35Dense, false, false), "trunk runs BF16"),
-            (spec_of(ModelFamily::Qwen4Moe, false, true), "Qwen4Moe engine has no FP8 readout"),
+            (spec_of(ModelFamily::Qwen4Moe, false, false), "trunk runs BF16"),
             (spec_of(ModelFamily::Gemma4, false, true), "Gemma4 engine has no FP8 readout"),
             (spec_of(ModelFamily::Inkling2, false, true), "Inkling2 engine has no FP8 readout"),
         ];

@@ -654,7 +654,7 @@ impl AppState {
         let m = &self.models[idx];
         // the configured precision, else the engine's automatic one: FP8 graphs for a
         // block-FP8 checkpoint
-        let fp8_weights = {
+        let (fp8_weights, fp8_moe_experts) = {
             use crate::engine::fp8_graph::WeightPrecision as P;
             let configured = self
                 .cfg
@@ -663,9 +663,13 @@ impl AppState {
                 .find(|(id, _)| *id == m.id)
                 .and_then(|(_, o)| o.precision);
             match configured {
-                Some(P::Fp8) => true,
-                Some(P::Bf16) => false,
-                _ => m.spec.fp8_quantized,
+                Some(P::Fp8) => (true, m.spec.family == ModelFamily::Qwen4Moe),
+                Some(P::HybridMoeFp8) => (false, m.spec.family == ModelFamily::Qwen4Moe),
+                Some(P::Bf16) => (false, false),
+                Some(P::Auto) | None => (
+                    m.spec.fp8_quantized,
+                    m.spec.fp8_quantized && m.spec.family == ModelFamily::Qwen4Moe,
+                ),
             }
         };
         // the readout matrix the load will settle on (a request it refuses never loads)
@@ -679,6 +683,7 @@ impl AppState {
                 .unwrap_or_default();
             let mut s = m.spec.clone();
             s.fp8_weights = fp8_weights;
+            s.fp8_moe_experts = fp8_moe_experts;
             match crate::engine::lm_head::resolve(req, &mut s, false) {
                 Ok(()) => s.lm_head,
                 Err(_) => Default::default(),
@@ -687,6 +692,7 @@ impl AppState {
         RunFacts {
             from_engine: false,
             fp8_weights,
+            fp8_moe_experts,
             lm_head,
             moe_routed: planned_moe_routed(
                 &m.spec,
@@ -740,7 +746,7 @@ impl AppState {
             facts.fp8_weights,
             facts.moe_routed,
             crate::core::kv_cache::kv_dtype_name(facts.kv_dtype),
-            format!("{:?} {:?}", facts.moe_slots, facts.lm_head),
+            format!("{:?} {:?} {}", facts.moe_slots, facts.lm_head, facts.fp8_moe_experts),
         );
         if let Some(v) = self.dtypes.lock().unwrap().get(&key) {
             return v.clone();
@@ -1491,6 +1497,7 @@ impl AppState {
         let facts = RunFacts {
             from_engine: true,
             fp8_weights: eng.spec().fp8_weights,
+            fp8_moe_experts: eng.spec().fp8_moe_experts,
             lm_head: eng.spec().lm_head,
             moe_routed: eng.spec().moe_routed,
             moe_slots: eng.spec().moe_slots,

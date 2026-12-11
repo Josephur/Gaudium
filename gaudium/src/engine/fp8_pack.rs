@@ -101,12 +101,13 @@ fn decode_lut() -> [f32; 256] {
     t
 }
 
-/// One checkpoint matrix `[rows, cols]`: BF16 values, or FP8 codes with their BF16 block scales,
-/// or a tensor produced on read (a GGUF tensor: decoded row by row, in `f32`).
+/// One checkpoint matrix `[rows, cols]`: BF16 values, or FP8 codes with their BF16 / F32 block
+/// scales, or a tensor produced on read (a GGUF tensor: decoded row by row, in `f32`).
 #[derive(Clone, Copy)]
 struct Src<'a> {
     data: &'a [u8],
     scale: Option<&'a [u8]>,
+    scale_f32: bool,
     lazy: Option<&'a dyn crate::safetensors::LazyRows>,
     cols: usize,
     scale_cols: usize,
@@ -137,10 +138,20 @@ impl Src<'_> {
             }
             Some(sc) => {
                 let q = &self.data[r * self.cols..(r + 1) * self.cols];
-                let srow = &sc[(r / BLOCK) * self.scale_cols * 2..];
+                let elem_bytes = if self.scale_f32 { 4 } else { 2 };
+                let srow = &sc[(r / BLOCK) * self.scale_cols * elem_bytes..];
                 let mut nan = false;
                 for (kb, (qb, ob)) in q.chunks(BLOCK).zip(out.chunks_mut(BLOCK)).enumerate() {
-                    let s = bf16_to_f32(u16::from_le_bytes([srow[2 * kb], srow[2 * kb + 1]]));
+                    let s = if self.scale_f32 {
+                        f32::from_le_bytes([
+                            srow[4 * kb],
+                            srow[4 * kb + 1],
+                            srow[4 * kb + 2],
+                            srow[4 * kb + 3],
+                        ])
+                    } else {
+                        bf16_to_f32(u16::from_le_bytes([srow[2 * kb], srow[2 * kb + 1]]))
+                    };
                     for (o, &c) in ob.iter_mut().zip(qb) {
                         nan |= (c & 0x7F) == 0x7F;
                         *o = lut[c as usize] * s;
@@ -304,6 +315,46 @@ pub fn load_act_table(path: &Path, spec: &ModelSpec) -> Result<BTreeMap<String, 
     Ok(act)
 }
 
+/// Loads a Qwen4 hybrid-MoE calibration table and verifies that every layer's routed-MoE fallback
+/// sites (`L<l>_h2` and `L<l>_me`) are present and that no foreign layer `>= spec.n_layers` appears.
+/// Accepts both full `--fp8-calibrate` tables and minimal routed-MoE tables.
+pub fn load_hybrid_moe_act_table(
+    path: &Path,
+    spec: &ModelSpec,
+) -> Result<BTreeMap<String, ActScale>, String> {
+    let act = load_act_scales(path).map_err(|e| {
+        format!(
+            "Qwen4 hybrid-MoE FP8 activation-scale table: cannot read {} ({e}). \
+             Create it with `gaudium --fp8-calibrate`.",
+            path.display()
+        )
+    })?;
+    for l in 0..spec.n_layers {
+        for s in ["h2", "me"] {
+            let site = format!("L{l}_{s}");
+            if !act.contains_key(&site) {
+                return Err(format!(
+                    "{} is not a Qwen4 routed-FP8 activation-scale table: site {site} is missing ({} sites, {} layers)",
+                    path.display(),
+                    act.len(),
+                    spec.n_layers
+                ));
+            }
+        }
+    }
+    for s in ["h", "h2", "me"] {
+        let foreign = format!("L{}_{s}", spec.n_layers);
+        if act.contains_key(&foreign) {
+            return Err(format!(
+                "{} is not this model's activation-scale table: it has sites of more than {} layers",
+                path.display(),
+                spec.n_layers
+            ));
+        }
+    }
+    Ok(act)
+}
+
 impl<'a> ExtPacker<'a> {
     /// `act`: the calibration table (empty for BF16 graphs); `cache_dir`: optional directory of
     /// quantised matrices (`<tensor>.w8` + `<tensor>.scale`, device row layout).
@@ -410,6 +461,7 @@ impl<'a> ExtPacker<'a> {
             return Ok(Src {
                 data: &[],
                 scale: None,
+                scale_f32: false,
                 lazy: Some(l),
                 cols: cols as usize,
                 scale_cols: 0,
@@ -427,6 +479,7 @@ impl<'a> ExtPacker<'a> {
             "BF16" => Ok(Src {
                 data,
                 scale: None,
+                scale_f32: false,
                 lazy: None,
                 cols: cols as usize,
                 scale_cols: 0,
@@ -438,10 +491,20 @@ impl<'a> ExtPacker<'a> {
                     .get(&sname)
                     .map_err(|e| format!("block-FP8 weight '{full}' has no '{sname}': {e}"))?;
                 let want = [rows.div_ceil(BLOCK as u64), cols.div_ceil(BLOCK as u64)];
-                if st.dtype != "BF16" || st.shape != want {
+                let scale_f32 = match st.dtype.as_str() {
+                    "BF16" => false,
+                    "F32" => true,
+                    other => {
+                        return Err(format!(
+                            "'{sname}' is {other} {:?}, expected BF16 or F32 {want:?}",
+                            st.shape
+                        ));
+                    }
+                };
+                if st.shape != want {
                     return Err(format!(
-                        "'{sname}' is {} {:?}, expected BF16 {:?}",
-                        st.dtype, st.shape, want
+                        "'{sname}' is {} {:?}, expected BF16 or F32 {want:?}",
+                        st.dtype, st.shape
                     ));
                 }
                 let scale = self
@@ -449,9 +512,23 @@ impl<'a> ExtPacker<'a> {
                     .tensor_bytes(&sname)
                     .map_err(|e| format!("read '{sname}': {e}"))?
                     .ok_or_else(|| format!("'{sname}' is lazy/unmapped"))?;
+                // TODO(rusty-bends-overhaul): prove scale byte extent matches want[0] * want[1] * elem_bytes without overflow
+                let elem_bytes: u64 = if scale_f32 { 4 } else { 2 };
+                let need_bytes = want[0]
+                    .checked_mul(want[1])
+                    .and_then(|n| n.checked_mul(elem_bytes))
+                    .ok_or_else(|| format!("'{sname}' byte size overflows u64"))?;
+                if (scale.len() as u64) != need_bytes {
+                    return Err(format!(
+                        "'{sname}' holds {} bytes, expected {need_bytes} for {} {want:?}",
+                        scale.len(),
+                        st.dtype
+                    ));
+                }
                 Ok(Src {
                     data,
                     scale: Some(scale),
+                    scale_f32,
                     lazy: None,
                     cols: cols as usize,
                     scale_cols: want[1] as usize,
@@ -511,6 +588,7 @@ impl<'a> ExtPacker<'a> {
             "BF16" => Ok(Src {
                 data: slice(data, elems.saturating_mul(2), full)?,
                 scale: None,
+                scale_f32: false,
                 lazy: None,
                 cols: cols as usize,
                 scale_cols: 0,
@@ -522,9 +600,20 @@ impl<'a> ExtPacker<'a> {
                     .get(&sname)
                     .map_err(|e| format!("block-FP8 weight '{full}' has no '{sname}': {e}"))?;
                 let (rb, cb) = (rows.div_ceil(BLOCK as u64), cols.div_ceil(BLOCK as u64));
-                if st.dtype != "BF16" || st.shape != [ne, rb, cb] {
+                let scale_f32 = match st.dtype.as_str() {
+                    "BF16" => false,
+                    "F32" => true,
+                    other => {
+                        return Err(format!(
+                            "'{sname}' is {other} {:?}, expected BF16 or F32 {:?}",
+                            st.shape,
+                            [ne, rb, cb]
+                        ));
+                    }
+                };
+                if st.shape != [ne, rb, cb] {
                     return Err(format!(
-                        "'{sname}' is {} {:?}, expected BF16 {:?}",
+                        "'{sname}' is {} {:?}, expected BF16 or F32 {:?}",
                         st.dtype,
                         st.shape,
                         [ne, rb, cb]
@@ -535,9 +624,16 @@ impl<'a> ExtPacker<'a> {
                     .tensor_bytes(&sname)
                     .map_err(|e| format!("read '{sname}': {e}"))?
                     .ok_or_else(|| format!("'{sname}' is lazy/unmapped"))?;
+                // TODO(rusty-bends-overhaul): prove per-expert scale slice rb * cb * elem_bytes fits within scale tensor
+                let elem_bytes: u64 = if scale_f32 { 4 } else { 2 };
+                let per_scale = rb
+                    .checked_mul(cb)
+                    .and_then(|n| n.checked_mul(elem_bytes))
+                    .ok_or_else(|| format!("'{sname}' per-expert scale bytes overflow u64"))?;
                 Ok(Src {
                     data: slice(data, elems, full)?,
-                    scale: Some(slice(scale, rb * cb * 2, &sname)?),
+                    scale: Some(slice(scale, per_scale, &sname)?),
+                    scale_f32,
                     lazy: None,
                     cols: cols as usize,
                     scale_cols: cb as usize,
@@ -1034,15 +1130,45 @@ impl<'a> ExtPacker<'a> {
     /// The readout's activation cast scale, from the checkpoint's final norm weight
     /// (`engine/lm_head.rs`: the norm bounds its own output, so no table entry is read).
     fn lm_head_cast(&self) -> Result<ActScale, String> {
-        let full = format!("{}norm.weight", self.spec.text_prefix);
+        let (full, want_len, hidden, norm_plus1) =
+            if self.spec.family == crate::model_spec::ModelFamily::Qwen4Moe {
+                let q4 = self
+                    .spec
+                    .qwen4
+                    .as_ref()
+                    .ok_or_else(|| "FP8 readout: Qwen4Moe spec missing qwen4 metadata".to_owned())?;
+                let rw = crate::verified::q4_hc_stream_dim(q4.hc_count, self.spec.hidden)
+                    .ok_or_else(|| {
+                        format!(
+                            "FP8 readout: hyper-connection width overflow: {} * {}",
+                            q4.hc_count, self.spec.hidden
+                        )
+                    })?;
+                // Qwen4's final hyper-connection mixer normalises each H-wide stream independently
+                // with zero-centred RMSNorm (1 + w), gates each element by sigmoid in (0, 1), and
+                // averages across S streams (`qwen4/ref_twin.rs`), so |h_final[c]| <= sqrt(H) * max_i |1 + w_i|.
+                (
+                    format!("{}hyper_connection_mixer.hc_norm.weight", self.spec.text_prefix),
+                    rw,
+                    self.spec.hidden as usize,
+                    true,
+                )
+            } else {
+                (
+                    format!("{}norm.weight", self.spec.text_prefix),
+                    self.spec.hidden,
+                    self.spec.hidden as usize,
+                    self.spec.norm_plus1,
+                )
+            };
         let t = self
             .store
             .get(&full)
             .map_err(|e| format!("missing safetensors weight '{full}': {e}"))?;
-        if t.shape != [self.spec.hidden] {
+        if t.shape != [want_len] {
             return Err(format!(
-                "weight '{full}' has shape {:?}, expected [{}]",
-                t.shape, self.spec.hidden
+                "weight '{full}' has shape {:?}, expected [{want_len}]",
+                t.shape
             ));
         }
         let bytes = self
@@ -1061,7 +1187,7 @@ impl<'a> ExtPacker<'a> {
                 return Err(format!("weight '{full}' has dtype {other}, expected BF16 or F32"));
             }
         };
-        crate::engine::lm_head::cast_scale(&w, self.spec.norm_plus1)
+        crate::engine::lm_head::cast_scale_for_hidden(&w, hidden, norm_plus1)
     }
 
     /// The FP8 readout's device tensors (`engine/lm_head.rs`): the codes of the `lm_head`, their
@@ -1144,9 +1270,10 @@ impl<'a> ExtPacker<'a> {
         }
 
         // static activation cast scales of the FP8 graphs
+        // TODO(rusty-bends-overhaul): separate dense vs routed-expert FP8 in q4_routed_moe_mode
         let is_q4_fp8_routed = crate::verified::q4_moe_is_hf8(crate::verified::q4_routed_moe_mode(
             m.moe_routed,
-            m.fp8_weights,
+            m.has_fp8_moe(),
             false,
             m.family == crate::model_spec::ModelFamily::Qwen4Moe,
         ));
@@ -1175,7 +1302,7 @@ impl<'a> ExtPacker<'a> {
             }
             return Some(Ok(Cow::Owned(out)));
         }
-        if m.fp8_weights {
+        if m.fp8_weights || is_q4_fp8_routed {
             if let Some((site, is_cs)) = site_of_cast_scale(name) {
                 return Some(match self.act.get(site) {
                     Some(a) => {
@@ -1189,9 +1316,9 @@ impl<'a> ExtPacker<'a> {
 
         // per-output-channel scales: memoised by the matrix request that precedes them
         if let Some(base) = suffix.strip_suffix("_scale") {
-            let ok = FP8_MATRIX_SUFFIXES.contains(&base)
+            let ok = (m.fp8_weights && FP8_MATRIX_SUFFIXES.contains(&base))
                 || (is_q4_fp8_routed && matches!(base, "EW12" | "EW3"));
-            if !m.fp8_weights || !ok {
+            if !ok {
                 return None;
             }
             let wname = &name[..name.len() - "_scale".len()];
@@ -1223,10 +1350,31 @@ impl<'a> ExtPacker<'a> {
         }
 
         // packed expert tier: the block scales of a stacked expert matrix, in the codes' order
+        // (moe_pack expects BF16 block scales, so F32 checkpoint scales are rounded to BF16 here).
         if m.is_moe() {
             if let Some((key, ..)) = crate::engine::moe_pack::PACKED_KEYS.into_iter().find(|k| k.2 == suffix) {
-                return Some(self.packed_sources(layer, key).map(|v| {
-                    Cow::Owned(v.iter().flat_map(|s| s.scale.unwrap_or(&[]).iter().copied()).collect())
+                return Some(self.packed_sources(layer, key).and_then(|v| {
+                    let mut out = Vec::new();
+                    for s in &v {
+                        let sc = s.scale.unwrap_or(&[]);
+                        if s.scale_f32 {
+                            let (chunks, rem) = sc.as_chunks::<4>();
+                            if !rem.is_empty() {
+                                return Err(format!(
+                                    "{name}: F32 block scale slice holds {} bytes (not a multiple of 4)",
+                                    sc.len()
+                                ));
+                            }
+                            out.reserve(chunks.len() * 2);
+                            for &ch in chunks {
+                                let bf = f32_to_bf16_rne(f32::from_le_bytes(ch));
+                                out.extend_from_slice(&bf.to_le_bytes());
+                            }
+                        } else {
+                            out.extend_from_slice(sc);
+                        }
+                    }
+                    Ok(Cow::Owned(out))
                 }));
             }
         }
@@ -1333,10 +1481,17 @@ pub(crate) fn resolve_precision(
     cfg: &Qwen3Config,
     spec: &mut ModelSpec,
 ) -> Result<BTreeMap<String, ActScale>, String> {
+    // TODO(rusty-bends-overhaul): lift hybrid-moe-fp8 family admission into a verified precision policy
     let fp8 = match cfg.precision {
         WeightPrecision::Auto => spec.fp8_quantized && !cfg.fp8_calibrate,
         WeightPrecision::Bf16 => false,
         WeightPrecision::Fp8 => true,
+        WeightPrecision::HybridMoeFp8 => {
+            return Err(format!(
+                "--precision hybrid-moe-fp8 is currently only wired for Qwen4-MoE (not {:?}); use auto, bf16, or fp8",
+                spec.family
+            ));
+        }
     };
     if fp8 && cfg.fp8_calibrate {
         return Err(
@@ -2182,5 +2337,260 @@ mod tests {
         // a quotient that is not a normal number has no usable reciprocal
         assert_eq!(RowScale::Amax.of(1e-40), 1.0);
         assert_eq!(RowScale::Amax.of(f32::INFINITY), 1.0);
+    }
+
+    #[test]
+    fn resolve_precision_refuses_hybrid_moe_fp8_on_all_unwired_families() {
+        use crate::model_spec::ModelFamily;
+        let mut cfg = Qwen3Config::new(PathBuf::new(), PathBuf::new());
+        cfg.precision = WeightPrecision::HybridMoeFp8;
+        for family in [
+            ModelFamily::Qwen3,
+            ModelFamily::Qwen3Moe,
+            ModelFamily::Qwen35Dense,
+            ModelFamily::Qwen35Moe,
+            ModelFamily::Gemma4,
+            ModelFamily::Gemma4Assistant,
+        ] {
+            let mut spec = tiny_moe_spec();
+            spec.family = family;
+            let err = resolve_precision(&cfg, &mut spec).unwrap_err();
+            assert!(
+                err.contains("hybrid-moe-fp8") && err.contains(&format!("{family:?}")),
+                "{family:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn f32_weight_scale_inv_2d_dense_and_3d_fused_experts_and_packed_keys() {
+        let (hid, ef, sf, ne) = (256usize, 128usize, 128usize, 2usize);
+        let cfg = r#"{
+          "architectures": ["Qwen3_5MoeForConditionalGeneration"],
+          "model_type": "qwen3_5_moe",
+          "text_config": {
+            "model_type": "qwen3_5_moe_text",
+            "hidden_size": 256, "num_hidden_layers": 1, "num_attention_heads": 1,
+            "num_key_value_heads": 1, "head_dim": 256, "vocab_size": 1024,
+            "full_attention_interval": 1,
+            "num_experts": 2, "num_experts_per_tok": 1, "moe_intermediate_size": 128,
+            "shared_expert_intermediate_size": 128
+          }
+        }"#;
+        let mut spec = ModelSpec::from_config_json(cfg).unwrap();
+        spec.moe_routed = true;
+
+        let mut x = 29u32;
+        let mut codes = move |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let c = (x >> 24) as u8;
+                    if c & 0x7F == 0x7F {
+                        c & 0xF0
+                    } else {
+                        c
+                    }
+                })
+                .collect()
+        };
+        let f32_bytes = |vals: &[f32]| -> Vec<u8> {
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+        let lp = "model.language_model.layers.0.";
+
+        // 2-D dense o_proj [256, 256] with [2, 2] F32 weight_scale_inv (non-BF16-exact f32 scales!)
+        let o_q = codes(hid * hid);
+        let o_sc = [0.0031415927f32, 0.007319283f32, 0.011235813f32, 0.0054321098f32];
+        // Fused 3-D experts: gate_up_proj [2, 256, 256] with [2, 2, 2] F32 scales;
+        // down_proj [2, 256, 128] with [2, 2, 1] F32 scales.
+        let gu_q = codes(ne * 2 * ef * hid);
+        let gu_sc = [
+            0.004123456f32, 0.006234567f32, 0.008345678f32, 0.010456789f32,
+            0.005111111f32, 0.007222222f32, 0.009333333f32, 0.011444444f32,
+        ];
+        let dn_q = codes(ne * hid * ef);
+        let dn_sc = [0.003555555f32, 0.006666666f32, 0.008777777f32, 0.012888888f32];
+
+        let entries = vec![
+            (format!("{lp}self_attn.o_proj.weight"), "F8_E4M3", vec![256, 256], o_q.clone()),
+            (format!("{lp}self_attn.o_proj.weight_scale_inv"), "F32", vec![2, 2], f32_bytes(&o_sc)),
+            (format!("{lp}mlp.experts.gate_up_proj"), "F8_E4M3", vec![2, 256, 256], gu_q.clone()),
+            (format!("{lp}mlp.experts.gate_up_proj_scale_inv"), "F32", vec![2, 2, 2], f32_bytes(&gu_sc)),
+            (format!("{lp}mlp.experts.down_proj"), "F8_E4M3", vec![2, 256, 128], dn_q.clone()),
+            (format!("{lp}mlp.experts.down_proj_scale_inv"), "F32", vec![2, 2, 1], f32_bytes(&dn_sc)),
+            (format!("{lp}mlp.shared_expert.gate_proj.weight"), "BF16", vec![sf as u64, hid as u64], vec![0u8; sf * hid * 2]),
+        ];
+        let store = write_store("f32_scale_inv", &entries);
+        let p = ExtPacker::new(&store, &spec, BTreeMap::new(), None);
+        let bf = |b: &[u8], i: usize| bf16_to_f32(u16::from_le_bytes([b[2 * i], b[2 * i + 1]]));
+        let lut = decode_lut();
+
+        // 2-D dense Src::row_f32 exact f32 accuracy across all 4 (rb, cb) blocks
+        let src_o = p.src(&format!("{lp}self_attn.o_proj.weight"), 256, 256).unwrap();
+        assert!(src_o.scale_f32);
+        let mut row_buf = vec![0.0f32; hid];
+        for (r, rb) in [(5usize, 0usize), (133, 1)] {
+            assert!(src_o.row_f32(r, &lut, &mut row_buf));
+            for (c, cb) in [(7usize, 0usize), (199, 1)] {
+                let want = e4m3_to_f32(o_q[r * hid + c]) * o_sc[rb * 2 + cb];
+                assert_eq!(row_buf[c], want, "2D dense row_f32 ({r},{c})");
+            }
+        }
+        // 2-D dense dequantise to BF16
+        let o_bf16 = p.pack("L0_W_o", true).unwrap().unwrap();
+        assert_eq!(o_bf16.len(), hid * hid * 2);
+        assert_eq!(
+            bf(&o_bf16, 133 * hid + 199),
+            bf16_to_f32(f32_to_bf16_rne(e4m3_to_f32(o_q[133 * hid + 199]) * o_sc[3]))
+        );
+
+        // 3-D fused expert Src::row_f32 exact f32 accuracy for both experts
+        for e in 0..ne {
+            let src_gu = p
+                .src_expert(&format!("{lp}mlp.experts.gate_up_proj"), e as u64, 256, 256)
+                .unwrap();
+            assert!(src_gu.scale_f32);
+            assert!(src_gu.row_f32(130, &lut, &mut row_buf));
+            let code = gu_q[(e * 256 + 130) * hid + 140];
+            let want = e4m3_to_f32(code) * gu_sc[e * 4 + 1 * 2 + 1];
+            assert_eq!(row_buf[140], want, "3D fused expert {e} gate_up row_f32");
+        }
+        // Dequantised L0_EW12 / L0_EW3 verify expert 1 up-proj and down-proj
+        let ew12 = p.pack("L0_EW12", true).unwrap().unwrap();
+        assert_eq!(ew12.len(), ne * 2 * ef * hid * 2);
+        let idx12 = (1 * 2 * ef + ef + 2) * hid + 140;
+        assert_eq!(
+            bf(&ew12, idx12),
+            bf16_to_f32(f32_to_bf16_rne(e4m3_to_f32(gu_q[idx12]) * gu_sc[4 + 2 + 1]))
+        );
+        let ew3 = p.pack("L0_EW3", true).unwrap().unwrap();
+        assert_eq!(ew3.len(), ne * hid * ef * 2);
+        let idx3 = (1 * hid + 135) * ef + 11;
+        assert_eq!(
+            bf(&ew3, idx3),
+            bf16_to_f32(f32_to_bf16_rne(e4m3_to_f32(dn_q[idx3]) * dn_sc[3]))
+        );
+
+        // PACKED_KEYS (L0_ES12, L0_ES3) must convert F32 block scales to 2-byte BF16 (never raw F32)
+        let es12 = p.pack("L0_ES12", true).unwrap().unwrap();
+        assert_eq!(es12.len(), gu_sc.len() * 2);
+        for (i, &v) in gu_sc.iter().enumerate() {
+            assert_eq!(
+                u16::from_le_bytes([es12[2 * i], es12[2 * i + 1]]),
+                f32_to_bf16_rne(v),
+                "L0_ES12[{i}]"
+            );
+        }
+        let es3 = p.pack("L0_ES3", true).unwrap().unwrap();
+        assert_eq!(es3.len(), dn_sc.len() * 2);
+        for (i, &v) in dn_sc.iter().enumerate() {
+            assert_eq!(
+                u16::from_le_bytes([es3[2 * i], es3[2 * i + 1]]),
+                f32_to_bf16_rne(v),
+                "L0_ES3[{i}]"
+            );
+        }
+
+        // Unsupported scale dtype (e.g. F16) is rejected cleanly
+        let bad_store = write_store(
+            "f16_scale_inv_bad",
+            &[
+                (format!("{lp}self_attn.o_proj.weight"), "F8_E4M3", vec![256, 256], o_q),
+                (format!("{lp}self_attn.o_proj.weight_scale_inv"), "F16", vec![2, 2], vec![0u8; 8]),
+            ],
+        );
+        let p_bad = ExtPacker::new(&bad_store, &spec, BTreeMap::new(), None);
+        let err = p_bad.pack("L0_W_o", true).unwrap().unwrap_err();
+        assert!(err.contains("expected BF16 or F32"), "{err}");
+    }
+
+    #[test]
+    fn qwen4_hybrid_moe_fp8_packs_routed_fp8_and_lm_head_uses_hc_norm_sqrt_hidden() {
+        use crate::engine::lm_head::{LmHeadPrecision, CAST_CS, CAST_SA, FP8_NAME, FP8_SCALE};
+        let (hid, ef, sf, ne, hc, vocab) = (128usize, 128usize, 128usize, 2usize, 4usize, 256usize);
+        let rw = hc * hid; // 512
+        let cfg = r#"{
+          "architectures": ["Qwen4MoeForConditionalGeneration"],
+          "model_type": "qwen4_moe",
+          "text_config": {
+            "model_type": "qwen4_moe_text",
+            "hidden_size": 128, "num_hidden_layers": 1, "num_attention_heads": 1,
+            "num_key_value_heads": 1, "head_dim": 128, "vocab_size": 256,
+            "full_attention_interval": 1,
+            "num_experts": 2, "num_experts_per_tok": 1, "moe_intermediate_size": 128,
+            "shared_expert_intermediate_size": 128,
+            "hc_count": 4, "hc_lowrank": 64, "ple_embed_dim": 128, "ple_layer_ids": [],
+            "indexer_n_heads": 4, "indexer_kv_heads": 1, "indexer_head_dim": 128,
+            "indexer_compress_ratio": 4, "indexer_budget": 1024
+          }
+        }"#;
+        let mut spec = ModelSpec::from_config_json(cfg).unwrap();
+        spec.moe_routed = true;
+        spec.fp8_weights = false;
+        spec.fp8_moe_experts = true;
+        spec.lm_head = LmHeadPrecision::Fp8;
+
+        let bf16_rows = |n: usize, seed: usize| -> Vec<u8> {
+            (0..n)
+                .flat_map(|i| {
+                    f32_to_bf16_rne(((i + seed * 11) % 37) as f32 * 0.01 - 0.18).to_le_bytes()
+                })
+                .collect()
+        };
+        let lp = "model.language_model.layers.0.";
+        // Choose hc_norm weight so max_i |1 + w_i| = 1.5:
+        //   - Using sqrt(hidden = 128): bound = 11.3137 * 1.5 = 16.97 -> 240 / 16.97 = 14.14 -> k = 3 (cs = 8.0)
+        //   - Wrong sqrt(S * H = 512): bound = 22.6274 * 1.5 = 33.94 -> 240 / 33.94 = 7.07 -> k = 2 (cs = 4.0)
+        // Thus k == 3 (cs == 8.0) strictly proves sqrt(spec.hidden) is used, NOT sqrt(w.len())!
+        let mut hc_w = vec![0.0f32; rw];
+        hc_w[rw - 1] = 0.5; // |1 + 0.5| = 1.5 in the last stream
+        let hc_w_bytes: Vec<u8> = hc_w
+            .iter()
+            .flat_map(|&v| f32_to_bf16_rne(v).to_le_bytes())
+            .collect();
+        // Put F8_E4M3 + F32 scale on o_proj to also verify dense block-FP8 dequantizes to BF16 in hybrid mode
+        let o_q = vec![0x38u8; hid * hid]; // e4m3(0x38) = 1.0
+        let o_sc = 0.25f32.to_le_bytes().to_vec();
+        let entries = vec![
+            (format!("{lp}self_attn.o_proj.weight"), "F8_E4M3", vec![hid as u64, hid as u64], o_q),
+            (format!("{lp}self_attn.o_proj.weight_scale_inv"), "F32", vec![1, 1], o_sc),
+            (format!("{lp}mlp.experts.gate_up_proj"), "BF16", vec![ne as u64, (2 * ef) as u64, hid as u64], bf16_rows(ne * 2 * ef * hid, 1)),
+            (format!("{lp}mlp.experts.down_proj"), "BF16", vec![ne as u64, hid as u64, ef as u64], bf16_rows(ne * hid * ef, 2)),
+            (format!("{lp}mlp.shared_expert.gate_proj.weight"), "BF16", vec![sf as u64, hid as u64], bf16_rows(sf * hid, 3)),
+            ("lm_head.weight".to_string(), "BF16", vec![vocab as u64, hid as u64], bf16_rows(vocab * hid, 4)),
+            ("model.language_model.hyper_connection_mixer.hc_norm.weight".to_string(), "BF16", vec![rw as u64], hc_w_bytes),
+        ];
+        let store = write_store("q4_hybrid_lm8", &entries);
+        let mut act = BTreeMap::new();
+        act.insert("L0_h2".to_string(), ActScale { k: 2, amax: 20.0, rms: 1.0 });
+        act.insert("L0_me".to_string(), ActScale { k: 3, amax: 10.0, rms: 0.0 });
+        let p = ExtPacker::new(&store, &spec, act, None);
+
+        // Routed experts + their scales + fallback moe_hf8 cast scales pack cleanly
+        assert_eq!(p.pack("L0_EW12", true).unwrap().unwrap().len(), ne * 2 * ef * hid);
+        assert_eq!(p.pack("L0_EW12_scale", true).unwrap().unwrap().len(), ne * 2 * ef * 4);
+        assert_eq!(p.pack("L0_EW3", true).unwrap().unwrap().len(), ne * hid * ef);
+        assert_eq!(p.pack("L0_EW3_scale", true).unwrap().unwrap().len(), ne * hid * 4);
+        assert_eq!(p.pack("L0_EW_int_sa", true).unwrap().unwrap().len(), ne * 4);
+        assert_eq!(p.pack("L0_h2_cs", true).unwrap().unwrap().as_ref(), &4.0f32.to_le_bytes());
+        assert_eq!(p.pack("L0_h2_sa", true).unwrap().unwrap().as_ref(), &0.25f32.to_le_bytes());
+
+        // Dense projections stay BF16 (block-FP8 dense dequantizes to BF16; no dense _scale)
+        let o_bf16 = p.pack("L0_W_o", true).unwrap().unwrap();
+        assert_eq!(o_bf16.len(), hid * hid * 2);
+        assert_eq!(bf16_to_f32(u16::from_le_bytes([o_bf16[0], o_bf16[1]])), 0.25);
+        assert!(p.pack("L0_W_o_scale", true).is_none());
+        assert!(p.pack("L0_W_gate_scale", true).is_none());
+        // Shared expert packs as BF16 (`sf * hid * 2` bytes)
+        assert_eq!(p.pack("L0_W_gate", true).unwrap().unwrap().len(), sf * hid * 2);
+
+        // Qwen4 FP8 lm_head codes, row scales, and analytical sqrt(hidden) cast scale
+        assert_eq!(p.pack(FP8_NAME, true).unwrap().unwrap().len(), vocab * hid);
+        assert_eq!(p.pack(FP8_SCALE, true).unwrap().unwrap().len(), vocab * 4);
+        let cs = f32::from_le_bytes(p.pack(CAST_CS, true).unwrap().unwrap().as_ref().try_into().unwrap());
+        let sa = f32::from_le_bytes(p.pack(CAST_SA, true).unwrap().unwrap().as_ref().try_into().unwrap());
+        assert_eq!(cs, 8.0, "must use sqrt(hidden=128) -> k=3, NOT sqrt(S*H=512) -> k=2");
+        assert_eq!(sa, 0.125);
     }
 }

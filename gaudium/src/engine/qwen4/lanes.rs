@@ -38,15 +38,15 @@ use crate::synapse::recipe_cache::RecipeCache;
 
 use super::graphs::{
     build_q4_batched_decode_step_graph_mode, build_q4_spec_dflash2_mtp_gate_step_graph_slots_mode,
-    build_q4_spec_dflash2_step_graph_slots_mode, q4_batched_step_name_mode,
-    q4_spec_df2_step_name_mode,
+    build_q4_spec_dflash2_step_graph_slots_mode, q4_batched_step_name_prec,
+    q4_spec_df2_step_name_prec,
 };
 #[cfg(test)]
 use super::graphs::{
     build_q4_batched_decode_step_graph_with, build_q4_spec_dflash2_mtp_gate_step_graph_slots,
     build_q4_spec_dflash2_step_graph_slots,
 };
-use super::mtp::{self, build_q4_spec_mtp_step_graph_slots_mode, q4_spec_mtp_step_name_mode};
+use super::mtp::{self, build_q4_spec_mtp_step_graph_slots_mode, q4_spec_mtp_step_name_prec};
 #[cfg(test)]
 use super::mtp::build_q4_spec_mtp_step_graph_slots;
 use super::{classify_step, mib, planned_bytes, BufKind, Q4Drafter, Qwen4Engine};
@@ -146,6 +146,8 @@ impl Q4LaneDraftCfg {
 #[derive(Debug, Clone)]
 pub(super) struct Q4LaneFamily {
     pub fp8: bool,
+    pub fp8_moe: bool,
+    pub lm_head: crate::engine::lm_head::LmHeadPrecision,
     pub gdn_fast: bool,
     pub replay: bool,
     pub mme_wave: bool,
@@ -213,26 +215,36 @@ impl Q4LaneFamily {
 
     pub fn name(&self, key: &Q4StepKey) -> String {
         match &key.0 {
-            Q4StepKind::K0 { b, sampled } => {
-                q4_batched_step_name_mode(*b, key.1, *sampled, self.fp8, self.mme_wave)
-            }
+            Q4StepKind::K0 { b, sampled } => q4_batched_step_name_prec(
+                *b,
+                key.1,
+                *sampled,
+                self.fp8,
+                self.fp8_moe,
+                self.lm_head,
+                self.mme_wave,
+            ),
             Q4StepKind::Spec { widths, replay } => match &self.draft {
-                Some(Q4LaneDraftCfg::DFlash2 { cfg, mtp_gate }) => q4_spec_df2_step_name_mode(
+                Some(Q4LaneDraftCfg::DFlash2 { cfg, mtp_gate }) => q4_spec_df2_step_name_prec(
                     widths,
                     key.1,
                     *mtp_gate,
                     cfg.nvd,
                     *replay,
                     self.fp8,
+                    self.fp8_moe,
+                    self.lm_head,
                     self.mme_wave,
                 ),
-                Some(Q4LaneDraftCfg::Mtp { cfg }) => q4_spec_mtp_step_name_mode(
+                Some(Q4LaneDraftCfg::Mtp { cfg }) => q4_spec_mtp_step_name_prec(
                     widths,
                     key.1,
                     cfg.kd,
                     cfg.nvd,
                     *replay,
                     self.fp8,
+                    self.fp8_moe,
+                    self.lm_head,
                     self.mme_wave,
                 ),
                 None => unreachable!("spec key requires drafter"),
@@ -3652,6 +3664,8 @@ mod tests {
     ) -> Q4LaneFamily {
         Q4LaneFamily {
             fp8,
+            fp8_moe: fp8,
+            lm_head: crate::engine::lm_head::LmHeadPrecision::Bf16,
             gdn_fast: true,
             replay,
             mme_wave: false,
@@ -4997,6 +5011,8 @@ mod tests {
         // P2: `validate_pinned_k` delegates directly to `pin_k_admitted` over `slot_widths_for`.
         let fam_mid = Q4LaneFamily {
             fp8: false,
+            fp8_moe: false,
+            lm_head: crate::engine::lm_head::LmHeadPrecision::Bf16,
             gdn_fast: true,
             replay: false,
             mme_wave: false,
@@ -5070,6 +5086,8 @@ mod tests {
         for replay in [true, false] {
             let family = Q4LaneFamily {
                 fp8: true,
+                fp8_moe: true,
+                lm_head: crate::engine::lm_head::LmHeadPrecision::Bf16,
                 gdn_fast: true,
                 replay,
                 mme_wave: false,

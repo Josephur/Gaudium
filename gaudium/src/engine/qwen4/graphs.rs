@@ -25,7 +25,7 @@ use crate::core::qwen4::{
 use crate::engine::moe::{append_moe_sublayer_with, MOE_GROUP_ROWS};
 use crate::engine::qwen3::spec::dflash2::{self, DFlash2Cfg};
 use crate::engine::qwen3::spec::dspine::{cat_slot_cols, packed_rows, split_slot_cols, StepSlot};
-use crate::engine::qwen3::{add_linear_bf16, add_linear_bf16_interm, KV_CHUNK};
+use crate::engine::qwen3::{add_linear_bf16_interm, KV_CHUNK};
 use crate::engine::qwen3::lanes_rt::slot_pfx;
 use crate::engine::qwen3::spec::replay as spec_replay;
 use crate::engine::sampler::{append_sampler_as, SamplerAt, SAMPLER_ELFS};
@@ -2178,9 +2178,10 @@ fn append_q4_decoder_slots(
             t,
         ),
     };
+    // TODO(rusty-bends-overhaul): separate dense vs routed-expert FP8 in q4_routed_moe_mode
     let moe_mode = crate::verified::q4_routed_moe_mode(
         spec.moe_routed,
-        gb.fp8_weights(),
+        gb.fp8_weights() || spec.fp8_moe_experts,
         keep_cal,
         wpfx.starts_with('L'),
     );
@@ -2340,6 +2341,8 @@ pub fn build_q4_prefill_gdn_layer_graph_mode(
     let rw = hc_stream_width(spec);
     let tag = if spec.fp8_weights {
         "_fp8"
+    } else if spec.fp8_moe_experts {
+        "_hfp8"
     } else if keep_cal {
         "_cal"
     } else {
@@ -2451,6 +2454,8 @@ pub fn build_q4_prefill_qsa_layer_graph_mode(
     let qsa_tag = if chunked_qsa { "_qchk" } else { "" };
     let tag = if spec.fp8_weights {
         "_fp8"
+    } else if spec.fp8_moe_experts {
+        "_hfp8"
     } else if keep_cal {
         "_cal"
     } else {
@@ -2499,25 +2504,43 @@ pub fn build_q4_prefill_qsa_layer_graph_mode(
     gb
 }
 
-/// Final `T = 1` readout graph: `R_last {RW, 1}` -> `F_hc_mixer` -> `W_lm` -> `logits {V, 1}` + `tokens {1, 1}`.
+/// Recipe-name precision tag distinguishing full BF16 (`""`), hybrid BF16-dense + FP8-routed-MoE
+/// (`"_hfp8"`), and full FP8 (`"_fp8"`).
+pub(crate) fn q4_prec_tag(fp8_weights: bool, fp8_moe_experts: bool) -> &'static str {
+    if fp8_weights {
+        "_fp8"
+    } else if fp8_moe_experts {
+        "_hfp8"
+    } else {
+        ""
+    }
+}
+
+/// Recipe-name readout-precision tag (`""` for BF16, `"_lm8"` for `--lm-head fp8`, `"_lm8a"` for
+/// `--lm-head fp8-amax`) so readout-precision recipes never alias in the recipe cache.
+pub(crate) fn q4_lm_head_tag(lm_head: crate::engine::lm_head::LmHeadPrecision) -> &'static str {
+    match lm_head {
+        crate::engine::lm_head::LmHeadPrecision::Bf16 => "",
+        crate::engine::lm_head::LmHeadPrecision::Fp8 => "_lm8",
+        crate::engine::lm_head::LmHeadPrecision::Fp8Amax => "_lm8a",
+    }
+}
+
+/// Final `T = 1` readout graph: `R_last {RW, 1}` -> `F_hc_mixer` -> `lm_head` -> `logits {V, 1}` + `tokens {1, 1}`.
 pub fn build_q4_head_t1_graph(spec: &ModelSpec, elf_hashes: &[(String, String)]) -> GraphBuilder {
     let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
     let hid = spec.hidden;
     let hc = q4.hc_count;
     let lr = q4.hc_lowrank;
     let rw = hc_width(hc, hid);
-    let mut gb = GraphBuilder::new("g_q4_head_T1");
+    let lm_tag = q4_lm_head_tag(spec.lm_head);
+    let mut gb = GraphBuilder::new(format!("g_q4_head_T1{lm_tag}"));
     for (k, h) in elf_hashes {
         gb.record_kernel_elf_hash(k, h);
     }
     let r_last = gb.add_persistent_tensor("R_last", SynDataType::Bf16, &[rw, 1]);
     let (h_final, _) = append_hc_read(&mut gb, r_last, "F_hc_", "F_", hid, hc, lr, false, 1);
-    let lm_w = if spec.tie_word_embeddings {
-        "embed_table"
-    } else {
-        "W_lm"
-    };
-    let logits = add_linear_bf16(&mut gb, h_final, lm_w, hid, spec.vocab, 1, "logits");
+    let logits = crate::engine::lm_head::add_lm_head(&mut gb, spec, h_final, 1, "logits", true);
     let tokens = gb.add_persistent_tensor("tokens", SynDataType::Int32, &[1, 1]);
     gb.op_argmax_bf16("argmax", logits, tokens, 0);
     gb
@@ -2550,10 +2573,33 @@ pub fn q4_batched_step_name_mode(
     fp8: bool,
     mme_wave: bool,
 ) -> String {
-    let fp8_tag = if fp8 { "_fp8" } else { "" };
+    q4_batched_step_name_prec(
+        b,
+        nch,
+        sampled,
+        fp8,
+        fp8,
+        crate::engine::lm_head::LmHeadPrecision::Bf16,
+        mme_wave,
+    )
+}
+
+/// Canonical graph name for a batched K=0 Qwen4 decode step across full precision, hybrid
+/// routed-MoE precision, readout precision, and Wave MME lowering.
+pub fn q4_batched_step_name_prec(
+    b: u64,
+    nch: u64,
+    sampled: bool,
+    fp8_weights: bool,
+    fp8_moe_experts: bool,
+    lm_head: crate::engine::lm_head::LmHeadPrecision,
+    mme_wave: bool,
+) -> String {
+    let prec_tag = q4_prec_tag(fp8_weights, fp8_moe_experts);
+    let lm_tag = q4_lm_head_tag(lm_head);
     let wave_tag = if mme_wave { "_mmew" } else { "" };
     format!(
-        "g_q4_{}bstep_B{b}_C{nch}{fp8_tag}{wave_tag}",
+        "g_q4_{}bstep_B{b}_C{nch}{prec_tag}{lm_tag}{wave_tag}",
         if sampled { "s" } else { "" }
     )
 }
@@ -2678,9 +2724,10 @@ pub fn build_q4_decode_step_graph_mode(
     let hc = q4.hc_count;
     let lr = q4.hc_lowrank;
 
-    let fp8_tag = if spec.fp8_weights { "_fp8" } else { "" };
+    let prec_tag = q4_prec_tag(spec.fp8_weights, spec.fp8_moe_experts);
+    let lm_tag = q4_lm_head_tag(spec.lm_head);
     let wave_tag = if mme_wave { "_mmew" } else { "" };
-    let mut gb = GraphBuilder::new(format!("g_q4_step_T1_C{nch}{fp8_tag}{wave_tag}"));
+    let mut gb = GraphBuilder::new(format!("g_q4_step_T1_C{nch}{prec_tag}{lm_tag}{wave_tag}"));
     gb.set_fp8_weights(spec.fp8_weights);
     gb.set_mme_wave(mme_wave);
     for (k, h) in elf_hashes {
@@ -2715,12 +2762,7 @@ pub fn build_q4_decode_step_graph_mode(
         Some(xn) => append_hc_read_from_xn(&mut gb, xn, "F_hc_", "F_", hid, hc, lr, false, 1),
         None => append_hc_read(&mut gb, r, "F_hc_", "F_", hid, hc, lr, false, 1),
     };
-    let lm_w = if spec.tie_word_embeddings {
-        "embed_table"
-    } else {
-        "W_lm"
-    };
-    let logits = add_linear_bf16(&mut gb, h_final, lm_w, hid, spec.vocab, 1, "logits");
+    let logits = crate::engine::lm_head::add_lm_head(&mut gb, spec, h_final, 1, "logits", true);
     let tokens = gb.add_persistent_tensor("tokens", SynDataType::Int32, &[1, 1]);
     gb.op_argmax_bf16("argmax", logits, tokens, 0);
     gb
@@ -2759,11 +2801,13 @@ pub fn build_q4_batched_decode_step_graph_mode(
     let hc = q4.hc_count;
     let lr = q4.hc_lowrank;
 
-    let mut gb = GraphBuilder::new(q4_batched_step_name_mode(
+    let mut gb = GraphBuilder::new(q4_batched_step_name_prec(
         b,
         nch,
         sampled,
         spec.fp8_weights,
+        spec.fp8_moe_experts,
+        spec.lm_head,
         mme_wave,
     ));
     gb.set_fp8_weights(spec.fp8_weights);
@@ -2807,12 +2851,7 @@ pub fn build_q4_batched_decode_step_graph_mode(
         Some(xn) => append_hc_read_from_xn(&mut gb, xn, "F_hc_", "F_", hid, hc, lr, false, b),
         None => append_hc_read(&mut gb, r, "F_hc_", "F_", hid, hc, lr, false, b),
     };
-    let lm_w = if spec.tie_word_embeddings {
-        "embed_table"
-    } else {
-        "W_lm"
-    };
-    let logits = add_linear_bf16_interm(&mut gb, h_final, lm_w, hid, spec.vocab, b, "logits");
+    let logits = crate::engine::lm_head::add_lm_head(&mut gb, spec, h_final, b, "logits", false);
     let tokens = gb.add_persistent_tensor("tokens", SynDataType::Int32, &[1, b]);
     if sampled {
         let widths = vec![1u64; b as usize];
@@ -2973,19 +3012,14 @@ pub(super) fn append_q4_spec_trunk_verify_slots(
         gdn_fast,
     );
     let r = *layer_out.last().expect("at least one trunk layer");
-    // Final HC/LM readout and appended drafter / MTP sections stay BF16.
+    // Final HC mixer and appended drafter / MTP sections stay BF16 (readout uses `spec.lm_head`).
     gb.set_fp8_weights(false);
     gb.set_mme_wave(false);
     let (h_final, _) = match pending_xn {
         Some(xn) => append_hc_read_from_xn(gb, xn, "F_hc_", "F_", hid, hc, lr, false, total_rows),
         None => append_hc_read(gb, r, "F_hc_", "F_", hid, hc, lr, false, total_rows),
     };
-    let lm_w = if spec.tie_word_embeddings {
-        "embed_table"
-    } else {
-        "W_lm"
-    };
-    let logits = add_linear_bf16_interm(gb, h_final, lm_w, hid, spec.vocab, total_rows, "logits");
+    let logits = crate::engine::lm_head::add_lm_head(gb, spec, h_final, total_rows, "logits", false);
     let tokens_all = gb.add_intermediate("tokens", i32s, &[1, total_rows]);
     gb.op_argmax_bf16("argmax", logits, tokens_all, 0);
 
@@ -3066,14 +3100,42 @@ pub fn q4_spec_df2_step_name_mode(
     fp8: bool,
     mme_wave: bool,
 ) -> String {
+    q4_spec_df2_step_name_prec(
+        widths,
+        nch,
+        mtp_gate,
+        nvd,
+        replay,
+        fp8,
+        fp8,
+        crate::engine::lm_head::LmHeadPrecision::Bf16,
+        mme_wave,
+    )
+}
+
+/// Canonical recipe name for a DFlash2 (optional MTP-gate) speculative verify step across full
+/// precision, hybrid routed-MoE precision, readout precision, and Wave MME lowering.
+#[allow(clippy::too_many_arguments)]
+pub fn q4_spec_df2_step_name_prec(
+    widths: &[u64],
+    nch: u64,
+    mtp_gate: bool,
+    nvd: u64,
+    replay: bool,
+    fp8_weights: bool,
+    fp8_moe_experts: bool,
+    lm_head: crate::engine::lm_head::LmHeadPrecision,
+    mme_wave: bool,
+) -> String {
     let rp = if replay { "r" } else { "" };
     let wtag = q4_widths_tag(widths);
-    let fp8_tag = if fp8 { "_fp8" } else { "" };
+    let prec_tag = q4_prec_tag(fp8_weights, fp8_moe_experts);
+    let lm_tag = q4_lm_head_tag(lm_head);
     let wave_tag = if mme_wave { "_mmew" } else { "" };
     if mtp_gate {
-        format!("g_q4_spec_df2_mtpg{rp}_{wtag}_V{nvd}_C{nch}{fp8_tag}{wave_tag}")
+        format!("g_q4_spec_df2_mtpg{rp}_{wtag}_V{nvd}_C{nch}{prec_tag}{lm_tag}{wave_tag}")
     } else {
-        format!("g_q4_spec_df2{rp}_{wtag}_C{nch}{fp8_tag}{wave_tag}")
+        format!("g_q4_spec_df2{rp}_{wtag}_C{nch}{prec_tag}{lm_tag}{wave_tag}")
     }
 }
 
@@ -3179,13 +3241,15 @@ pub fn build_q4_spec_dflash2_step_graph_slots_mode(
     mme_wave: bool,
     elf_hashes: &[(String, String)],
 ) -> GraphBuilder {
-    let mut gb = GraphBuilder::new(q4_spec_df2_step_name_mode(
+    let mut gb = GraphBuilder::new(q4_spec_df2_step_name_prec(
         widths,
         nch,
         false,
         dc.nvd,
         replay,
         spec.fp8_weights,
+        spec.fp8_moe_experts,
+        spec.lm_head,
         mme_wave,
     ));
     for (k, h) in elf_hashes {
@@ -3256,13 +3320,15 @@ pub fn build_q4_spec_dflash2_mtp_gate_step_graph_slots_mode(
     mme_wave: bool,
     elf_hashes: &[(String, String)],
 ) -> GraphBuilder {
-    let name = q4_spec_df2_step_name_mode(
+    let name = q4_spec_df2_step_name_prec(
         widths,
         nch,
         true,
         dc.nvd,
         replay,
         spec.fp8_weights,
+        spec.fp8_moe_experts,
+        spec.lm_head,
         mme_wave,
     );
     let mut gb = GraphBuilder::new(name);
