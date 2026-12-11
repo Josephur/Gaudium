@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use super::cores::{Ack, CoreLink};
 use super::layout as fw;
-use super::twin::RadarShape;
+use super::twin::{RadarShape, SteerCell, SteerRule};
 use crate::verified as v;
 
 /// How long a core gets for one request before it counts as gone.
@@ -167,6 +167,144 @@ impl ProbeSetup {
             .map(|r| r.iter().map(|&w| w as i32).collect())
             .collect();
         Ok((out, ack))
+    }
+}
+
+/// The patcher's configuration: `layers` direction rows of `hidden` signed bytes after the
+/// control table in the buffer at `buf_addr`, the BF16 exponent base of the hidden states, which
+/// of the layers drives the dose rule, the rule, and the lanes with a dose of their own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SteerSetup {
+    pub layers: u64,
+    pub hidden: u64,
+    pub x_base: i32,
+    pub trigger: u64,
+    pub rule: SteerRule,
+    pub lanes: u64,
+    pub buf_addr: u64,
+}
+
+/// What one step request of the patcher gave: the lane's dose before and after the rows, the
+/// rule's state, the rows that fired it (of this request, and since the lane's request began, with
+/// the rows the rule saw), the control table's epoch, and the readings `cells[row][layer]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SteerStep {
+    pub alpha_in: i32,
+    pub alpha_out: i32,
+    pub armed: bool,
+    pub fired: u32,
+    pub fired_all: u32,
+    pub rows_all: u32,
+    pub epoch: u32,
+    pub cells: Vec<Vec<SteerCell>>,
+}
+
+/// Bytes of the patcher's buffer for `layers` directions of `hidden` values: the control table,
+/// then the direction rows.
+pub fn steer_buf_bytes(layers: u64, hidden: u64) -> u64 {
+    fw::CT_BYTES + v::nc_rows_bytes(layers, hidden)
+}
+
+/// Rows one step request may name for a patch of `layers` layers: the request's row limit, and
+/// what the result area holds after the head (two words per row and layer). 0: no row fits.
+// TODO(rusty-bends-overhaul): for every layer count, SR_HEAD + rows * layers * SR_CELL_WORDS
+// stays inside RESULT_WORDS, and rows never exceeds MAX_ROWS.
+pub fn steer_rows_per_request(layers: u64) -> usize {
+    let cell = layers.max(1) * fw::SR_CELL_WORDS as u64;
+    ((fw::RESULT_WORDS - fw::SR_HEAD as u64) / cell).min(fw::MAX_ROWS) as usize
+}
+
+impl SteerSetup {
+    pub fn buf_bytes(&self) -> u64 {
+        steer_buf_bytes(self.layers, self.hidden)
+    }
+
+    /// Does the firmware take this configuration (its own checks, made before anything is sent)?
+    pub fn valid(&self) -> bool {
+        (1..=fw::MAX_STEER_LAYERS).contains(&self.layers)
+            && (1..=fw::MAX_HIDDEN).contains(&self.hidden)
+            && (0..=255).contains(&self.x_base)
+            && self.trigger < self.layers
+            && (1..=fw::MAX_STEER_LANES).contains(&self.lanes)
+            && self.rule.valid()
+            && self.buf_addr % 4 == 0
+    }
+
+    pub fn config_words(&self) -> Vec<u32> {
+        let mut p = vec![0u32; fw::SC_LANES + 1];
+        let [lo, hi] = halves(self.buf_addr);
+        p[fw::SC_BUF_LO] = lo;
+        p[fw::SC_BUF_HI] = hi;
+        p[fw::SC_BUF_BYTES] = self.buf_bytes() as u32;
+        p[fw::SC_LAYERS] = self.layers as u32;
+        p[fw::SC_HIDDEN] = self.hidden as u32;
+        p[fw::SC_X_BASE] = self.x_base as u32;
+        p[fw::SC_TRIGGER] = self.trigger as u32;
+        p[fw::SC_THR_ON] = self.rule.on as u32;
+        p[fw::SC_THR_OFF] = self.rule.off as u32;
+        p[fw::SC_ALPHA] = self.rule.alpha as u32;
+        p[fw::SC_RAMP] = self.rule.ramp;
+        p[fw::SC_HOLD] = self.rule.hold;
+        p[fw::SC_LANES] = self.lanes as u32;
+        p
+    }
+
+    /// Gives the core its configuration: it clears the control table (every dose 0) and every
+    /// lane's state.
+    pub fn configure(&self, core: &mut CoreLink) -> Result<Ack, String> {
+        if !self.valid() {
+            return Err("the steering configuration is not one the firmware takes".into());
+        }
+        core.request(fw::REQ_STEER_CONFIG, [0; 4], &self.config_words(), TIMEOUT)
+    }
+
+    /// Sets the mode and dose of `lane` (`None`: of every lane); `begin`: a request begins on it.
+    /// The answer's `extra` is the control table's epoch after the update.
+    pub fn ctl(&self, core: &mut CoreLink, lane: Option<u32>, mode: u32, dose: i32, begin: bool) -> Result<Ack, String> {
+        let flags = if begin { fw::SF_BEGIN } else { 0 };
+        core.request(fw::REQ_STEER_CTL, [lane.unwrap_or(fw::LANE_ALL), mode, dose as u32, flags], &[], TIMEOUT)
+    }
+
+    /// The readings of the rows `rows` of each layer's output buffer (`taps`: one address per
+    /// layer, in the order of the direction rows; rows `stride` bytes apart) for `lane`;
+    /// `through_rule`: the rows drive the lane's dose rule.
+    pub fn step(&self, core: &mut CoreLink, taps: &[u64], stride: u64, rows: &[u32], lane: u32, through_rule: bool) -> Result<(SteerStep, Ack), String> {
+        let layers = self.layers as usize;
+        if taps.len() != layers {
+            return Err(format!("{} buffers for a patch of {layers} layers", taps.len()));
+        }
+        if rows.is_empty() || rows.len() > steer_rows_per_request(self.layers) {
+            return Err(format!("{} rows of {layers} readings do not fit one request", rows.len()));
+        }
+        let mut p = vec![0u32; fw::SS_ROWS];
+        for (l, &a) in taps.iter().enumerate() {
+            let [lo, hi] = halves(a);
+            p[fw::SS_TAPS + 2 * l] = lo;
+            p[fw::SS_TAPS + 2 * l + 1] = hi;
+        }
+        p.extend_from_slice(rows);
+        let flags = if through_rule { fw::SF_RULE } else { 0 };
+        let ack = core.request(fw::REQ_STEER_STEP, [rows.len() as u32, stride as u32, lane, flags], &p, TIMEOUT)?;
+        let n = fw::SR_HEAD + rows.len() * layers * fw::SR_CELL_WORDS;
+        let w = core.results(n);
+        if w.len() < n {
+            return Err("the patcher's answer does not fit the result area".into());
+        }
+        let cells = w[fw::SR_HEAD..]
+            .chunks(layers * fw::SR_CELL_WORDS)
+            .map(|row| row.chunks(fw::SR_CELL_WORDS).map(|c| SteerCell { dot: c[0] as i32, norm: c[1] }).collect())
+            .collect();
+        let step = SteerStep {
+            alpha_in: w[fw::SR_ALPHA_IN] as i32,
+            alpha_out: w[fw::SR_ALPHA_OUT] as i32,
+            armed: w[fw::SR_ARMED] != 0,
+            fired: w[fw::SR_FIRED],
+            fired_all: w[fw::SR_FIRED_ALL],
+            rows_all: w[fw::SR_ROWS_ALL],
+            epoch: w[fw::SR_EPOCH],
+            cells,
+        };
+        Ok((step, ack))
     }
 }
 
@@ -331,5 +469,52 @@ mod tests {
         assert_eq!(p[fw::RC_LUT] as i32, -128);
         assert_eq!(p.len(), fw::RC_LUT + 256);
         assert!(p.len() as u64 <= fw::PARAM_WORDS);
+    }
+    #[test]
+    fn a_steering_configuration_follows_the_layout() {
+        let s = SteerSetup {
+            layers: 3,
+            hidden: 3840,
+            x_base: 131,
+            trigger: 1,
+            rule: SteerRule { on: 5000, off: -40, alpha: 230, ramp: 16, hold: fw::HOLD_FOREVER },
+            lanes: 2,
+            buf_addr: 0x1001_6002_3000_0100,
+        };
+        assert!(s.valid());
+        assert_eq!(s.buf_bytes(), 256 + 3 * 3840);
+        let p = s.config_words();
+        assert_eq!((p[fw::SC_BUF_LO], p[fw::SC_BUF_HI], p[fw::SC_BUF_BYTES]), (0x3000_0100, 0x1001_6002, 256 + 3 * 3840));
+        assert_eq!((p[fw::SC_LAYERS], p[fw::SC_HIDDEN], p[fw::SC_X_BASE], p[fw::SC_TRIGGER], p[fw::SC_LANES]), (3, 3840, 131, 1, 2));
+        assert_eq!((p[fw::SC_THR_ON] as i32, p[fw::SC_THR_OFF] as i32, p[fw::SC_ALPHA] as i32, p[fw::SC_RAMP], p[fw::SC_HOLD]), (5000, -40, 230, 16, fw::HOLD_FOREVER));
+        assert!(p.len() as u64 <= fw::PARAM_WORDS);
+        // what the firmware would refuse is not sent
+        for bad in [
+            SteerSetup { layers: 0, ..s },
+            SteerSetup { layers: 17, ..s },
+            SteerSetup { hidden: 8193, ..s },
+            SteerSetup { x_base: 256, ..s },
+            SteerSetup { trigger: 3, ..s },
+            SteerSetup { lanes: 0, ..s },
+            SteerSetup { lanes: 17, ..s },
+            SteerSetup { buf_addr: s.buf_addr + 2, ..s },
+            SteerSetup { rule: SteerRule { off: 5001, ..s.rule }, ..s },
+            SteerSetup { rule: SteerRule { alpha: 1025, ..s.rule }, ..s },
+        ] {
+            assert!(!bad.valid(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_step_request_never_names_more_rows_than_the_result_area_holds() {
+        for layers in 1..=fw::MAX_STEER_LAYERS {
+            let rows = steer_rows_per_request(layers) as u64;
+            assert!(rows >= 1 && rows <= fw::MAX_ROWS, "{layers}");
+            assert!(fw::SR_HEAD as u64 + rows * layers * fw::SR_CELL_WORDS as u64 <= fw::RESULT_WORDS, "{layers}");
+            // and one row more would not fit, or is past the request's limit
+            assert!(rows == fw::MAX_ROWS || fw::SR_HEAD as u64 + (rows + 1) * layers * fw::SR_CELL_WORDS as u64 > fw::RESULT_WORDS, "{layers}");
+        }
+        assert_eq!(steer_rows_per_request(1), 32);
+        assert_eq!(steer_rows_per_request(16), 31);
     }
 }

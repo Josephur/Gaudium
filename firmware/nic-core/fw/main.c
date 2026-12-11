@@ -1,4 +1,4 @@
-/* Gaudium NIC-core firmware: boot, the runtime's start handshake, the mailbox and the three workers.
+/* Gaudium NIC-core firmware: boot, the runtime's start handshake, the mailbox and the workers.
  *
  * After boot a core loops forever: bump a heartbeat, copy the free-running TIMER0 beside it, note
  * the runtime's canary word, and answer at most one request from the mailbox in its own DCCM.
@@ -695,6 +695,214 @@ static u32 fr_read(u32 want, u32 *extra)
 }
 
 /* ---------------------------------------------------------------------------------------------
+ * patcher: how far hidden-state rows point along the steering directions, the dose rule on
+ * those readings, and the control table a projection kernel reads
+ * ------------------------------------------------------------------------------------------- */
+#define S_X12        ((i16 *)(WORK + 0x0000))            /* one hidden row, 12 bit */
+#define S_CFG        ((u32 *)(WORK + 0x4000))
+#define SC_LAYERS    0
+#define SC_HIDDEN    1
+#define SC_XBASE     2
+#define SC_TRIGGER   3
+#define SC_THR_ON    4
+#define SC_THR_OFF   5
+#define SC_ALPHA     6
+#define SC_RAMP      7
+#define SC_HOLD      8
+#define SC_LANES     9
+#define SC_LIVE      10                                  /* the control table's live slot and epoch */
+#define SC_EPOCH     11
+#define S_LANE       ((u32 *)(WORK + 0x4100))            /* SL_WORDS words per lane */
+#define SL_WORDS     8
+#define SL_MODE      0
+#define SL_MANUAL    1                                   /* the dose STEER_CTL gave */
+#define SL_ALPHA     2                                   /* the lane's dose now */
+#define SL_ARMED     3
+#define SL_LEFT      4                                   /* hold count of an armed rule */
+#define SL_FIRED     5                                   /* since the lane's request began */
+#define SL_ROWS      6
+
+/* Every lane's dose into the slot that is not live, then that slot made live: the slot's words
+ * reach device memory before the word that names it. */
+static void steer_table(void)
+{
+    u32 *t = (u32 *)win_core(1);
+    u32 other = S_CFG[SC_LIVE] ^ 1u, epoch = S_CFG[SC_EPOCH] + 1u, l;
+    u32 *slot = t + NICFW_CT_SLOT0 + MUL(other, NICFW_CT_SLOT_WORDS);
+
+    for (l = 0; l < NICFW_MAX_STEER_LANES; l++) slot[NICFW_CTS_ALPHA + l] = S_LANE[l * SL_WORDS + SL_ALPHA];
+    slot[NICFW_CTS_SEQ] = epoch;
+    dc_flush_inval();
+    t[NICFW_CT_EPOCH] = epoch;
+    t[NICFW_CT_LIVE] = other;
+    dc_flush_inval();
+    S_CFG[SC_LIVE] = other;
+    S_CFG[SC_EPOCH] = epoch;
+}
+
+static u32 steer_dose_ok(i32 a)
+{
+    i32 top = NICFW_ALPHA_LIMIT, low = -NICFW_ALPHA_LIMIT;
+
+    KEEP(top);
+    KEEP(low);
+    if (a > top) return 0;
+    if (a < low) return 0;
+    return 1;
+}
+
+static u32 steer_config(void)
+{
+    u32 layers = PARAM[NICFW_SC_LAYERS], hidden = PARAM[NICFW_SC_HIDDEN], bytes = PARAM[NICFW_SC_BUF_BYTES];
+    u32 lanes = PARAM[NICFW_SC_LANES], i, st;
+    i32 on = (i32)PARAM[NICFW_SC_THR_ON], off = (i32)PARAM[NICFW_SC_THR_OFF];
+    u32 *t;
+
+    PB->configured = 0;
+    if (layers == 0 || layers > NICFW_MAX_STEER_LAYERS || hidden == 0 || hidden > NICFW_MAX_HIDDEN) return NICFW_REFUSED_ARG;
+    if (PARAM[NICFW_SC_X_BASE] > 255u || PARAM[NICFW_SC_TRIGGER] >= layers) return NICFW_REFUSED_ARG;
+    if (lanes == 0 || lanes > NICFW_MAX_STEER_LANES) return NICFW_REFUSED_ARG;
+    if (off > on) return NICFW_REFUSED_ARG;
+    if (!steer_dose_ok((i32)PARAM[NICFW_SC_ALPHA]) || PARAM[NICFW_SC_RAMP] > 2u * NICFW_ALPHA_LIMIT) return NICFW_REFUSED_ARG;
+    /* the table and the direction rows must fit the buffer; the table starts on a word */
+    if (bytes < NICFW_CT_BYTES + MUL(layers, hidden)) return NICFW_REFUSED_ARG;
+    if (PARAM[NICFW_SC_BUF_LO] & 3u) return NICFW_REFUSED_ARG;
+    st = win_set(1, PARAM[NICFW_SC_BUF_LO], PARAM[NICFW_SC_BUF_HI], NICFW_CT_BYTES + MUL(layers, hidden));
+    if (st != NICFW_OK) return st;
+    S_CFG[SC_LAYERS] = layers; S_CFG[SC_HIDDEN] = hidden; S_CFG[SC_XBASE] = PARAM[NICFW_SC_X_BASE];
+    S_CFG[SC_TRIGGER] = PARAM[NICFW_SC_TRIGGER]; S_CFG[SC_THR_ON] = (u32)on; S_CFG[SC_THR_OFF] = (u32)off;
+    S_CFG[SC_ALPHA] = PARAM[NICFW_SC_ALPHA]; S_CFG[SC_RAMP] = PARAM[NICFW_SC_RAMP]; S_CFG[SC_HOLD] = PARAM[NICFW_SC_HOLD];
+    S_CFG[SC_LANES] = lanes;
+    for (i = 0; i < NICFW_MAX_STEER_LANES * SL_WORDS; i++) S_LANE[i] = 0;
+    /* a table of zero doses with slot 0 live, written whole before anything reads it */
+    t = (u32 *)win_core(1);
+    for (i = 0; i < NICFW_CT_BYTES / 4u; i++) t[i] = 0;
+    t[NICFW_CT_MAGIC] = NICFW_CT_MAGIC_WORD;
+    t[NICFW_CT_LANES] = lanes;
+    dc_flush_inval();
+    S_CFG[SC_LIVE] = 0;
+    S_CFG[SC_EPOCH] = 0;
+    PB->saturated = 0;
+    PB->configured = 1;
+    return NICFW_OK;
+}
+
+/* the mode and dose of one lane, or of every lane */
+static u32 steer_ctl(u32 lane, u32 mode, u32 dose, u32 flags, u32 *extra)
+{
+    u32 lanes = S_CFG[SC_LANES], l, first = lane, last = lane + 1u;
+
+    if (!PB->configured) return NICFW_REFUSED_STATE;
+    if (mode != NICFW_SM_OFF && mode != NICFW_SM_MANUAL && mode != NICFW_SM_AUTO) return NICFW_REFUSED_ARG;
+    if (!steer_dose_ok((i32)dose) || flags > NICFW_SF_BEGIN) return NICFW_REFUSED_ARG;
+    if (lane == NICFW_LANE_ALL) { first = 0; last = lanes; }
+    else if (lane >= lanes) return NICFW_REFUSED_ARG;
+    for (l = first; l < last; l++) {
+        u32 *s = S_LANE + l * SL_WORDS;
+        s[SL_MODE] = mode;
+        s[SL_MANUAL] = dose;
+        if (flags & NICFW_SF_BEGIN) { s[SL_ARMED] = 0; s[SL_LEFT] = 0; s[SL_FIRED] = 0; s[SL_ROWS] = 0; }
+        if (mode == NICFW_SM_MANUAL) s[SL_ALPHA] = dose;
+        else if (mode == NICFW_SM_OFF) { s[SL_ALPHA] = 0; s[SL_ARMED] = 0; s[SL_LEFT] = 0; }
+        else s[SL_ALPHA] = s[SL_ARMED] ? S_CFG[SC_ALPHA] : 0u;
+    }
+    steer_table();
+    *extra = S_CFG[SC_EPOCH];
+    return NICFW_OK;
+}
+
+/* one row's product through a lane's rule (mode AUTO) */
+static void steer_rule(u32 *s, i32 d, u32 *fired)
+{
+    i32 on = (i32)S_CFG[SC_THR_ON], off = (i32)S_CFG[SC_THR_OFF], ramp = (i32)S_CFG[SC_RAMP];
+    i32 alpha = (i32)s[SL_ALPHA], target = 0;
+
+    KEEP(on);
+    KEEP(off);
+    if (d > on) {
+        s[SL_ARMED] = 1;
+        s[SL_LEFT] = S_CFG[SC_HOLD];
+        s[SL_FIRED] = s[SL_FIRED] + 1u;
+        *fired = *fired + 1u;
+    } else if (s[SL_ARMED] && d < off) {
+        if (s[SL_LEFT] == NICFW_HOLD_FOREVER) { }
+        else if (s[SL_LEFT] != 0) s[SL_LEFT] = s[SL_LEFT] - 1u;
+        else s[SL_ARMED] = 0;
+    }
+    if (s[SL_ARMED]) target = (i32)S_CFG[SC_ALPHA];
+    KEEP(target);
+    if (ramp == 0) alpha = target;
+    else if (alpha < target) { alpha += ramp; if (alpha > target) { alpha = target; KEEP(alpha); } }
+    else if (alpha > target) { alpha -= ramp; if (alpha < target) { alpha = target; KEEP(alpha); } }
+    s[SL_ALPHA] = (u32)alpha;
+}
+
+static u32 steer_step(u32 rows, u32 stride, u32 lane, u32 flags, u32 *extra)
+{
+    u32 layers = S_CFG[SC_LAYERS], hidden = S_CFG[SC_HIDDEN], r, i, l, st, sat = 0, top = 0, fired = 0;
+    u32 *s;
+    i32 before;
+    const i8 *w;
+
+    if (!PB->configured) return NICFW_REFUSED_STATE;
+    if (rows == 0 || rows > NICFW_MAX_ROWS || lane >= S_CFG[SC_LANES] || flags > NICFW_SF_RULE) return NICFW_REFUSED_ARG;
+    if ((stride & 1u) || stride / 2u < hidden || stride > 4u * NICFW_MAX_HIDDEN) return NICFW_REFUSED_ARG;
+    /* the head and two words per row and layer must fit the result area */
+    if (MUL(MUL(rows, layers), NICFW_SR_CELL_WORDS) > NICFW_RESULT_WORDS - NICFW_SR_HEAD) return NICFW_REFUSED_ARG;
+    for (r = 0; r < rows; r++) {
+        u32 t = PARAM[NICFW_SS_ROWS + r];
+        if (t >= NICFW_MAX_STEP_ROWS) return NICFW_REFUSED_ARG;
+        if (t > top) { top = t; KEEP(top); }
+    }
+    w = (const i8 *)(win_core(1) + NICFW_CT_BYTES);
+    for (l = 0; l < layers; l++) {
+        const u8 *tap;
+        st = win_set(0, PARAM[NICFW_SS_TAPS + l + l], PARAM[NICFW_SS_TAPS + l + l + 1u], MUL(top, stride) + hidden * 2u);
+        if (st != NICFW_OK) return st;
+        tap = (const u8 *)win_core(0);
+        for (r = 0; r < rows; r++) {
+            const u16 *x = (const u16 *)(tap + MUL(PARAM[NICFW_SS_ROWS + r], stride));
+            volatile u32 *cell = RESULT + NICFW_SR_HEAD + MUL(MUL(r, layers) + l, NICFW_SR_CELL_WORDS);
+            u32 lo = 0, hi = 0, lo4, hi28;
+            for (i = 0; i < hidden; i++) {
+                i32 v = dec16(x[i], (i32)S_CFG[SC_XBASE], NICFW_X_MAX_SHIFT, &sat);
+                u32 sq = MUL(v, v), sum = lo + sq;
+                S_X12[i] = (i16)v;
+                /* the sum of squares in two words: a carry out of the low one is counted in the high one */
+                if (sum < lo) hi++;
+                lo = sum;
+            }
+            cell[0] = (u32)dot_s16_s8(S_X12, w + MUL(l, hidden), hidden);
+            /* the sum / 16 in one word (at most 8192 values of at most 2047: below 2^35) */
+            __asm__("lsr %0, %1, 4" : "=r"(lo4) : "r"(lo));
+            __asm__("asl %0, %1, 28" : "=r"(hi28) : "r"(hi));
+            cell[1] = hi28 + lo4;
+        }
+    }
+    s = S_LANE + lane * SL_WORDS;
+    before = (i32)s[SL_ALPHA];
+    if (flags & NICFW_SF_RULE) {
+        for (r = 0; r < rows; r++) {
+            s[SL_ROWS] = s[SL_ROWS] + 1u;
+            if (s[SL_MODE] == NICFW_SM_AUTO)
+                steer_rule(s, (i32)RESULT[NICFW_SR_HEAD + MUL(MUL(r, layers) + S_CFG[SC_TRIGGER], NICFW_SR_CELL_WORDS)], &fired);
+        }
+    }
+    if ((i32)s[SL_ALPHA] != before) steer_table();
+    RESULT[NICFW_SR_ALPHA_IN] = (u32)before;
+    RESULT[NICFW_SR_ALPHA_OUT] = s[SL_ALPHA];
+    RESULT[NICFW_SR_ARMED] = s[SL_ARMED];
+    RESULT[NICFW_SR_FIRED] = fired;
+    RESULT[NICFW_SR_FIRED_ALL] = s[SL_FIRED];
+    RESULT[NICFW_SR_ROWS_ALL] = s[SL_ROWS];
+    RESULT[NICFW_SR_EPOCH] = S_CFG[SC_EPOCH];
+    RESULT[7] = 0;
+    PB->saturated = PB->saturated + sat;
+    *extra = sat;
+    return NICFW_OK;
+}
+
+/* ---------------------------------------------------------------------------------------------
  * mailbox
  * ------------------------------------------------------------------------------------------- */
 static u32 stop(void)
@@ -735,6 +943,12 @@ static void serve(u32 seq)
         st = role != NICFW_ROLE_RECORDER ? NICFW_REFUSED_ROLE : fr_start(&extra);
     } else if (kind == NICFW_REQ_FR_READ) {
         st = role != NICFW_ROLE_RECORDER ? NICFW_REFUSED_ROLE : fr_read(a0, &extra);
+    } else if (kind == NICFW_REQ_STEER_CONFIG) {
+        st = role != NICFW_ROLE_PATCHER ? NICFW_REFUSED_ROLE : steer_config();
+    } else if (kind == NICFW_REQ_STEER_CTL) {
+        st = role != NICFW_ROLE_PATCHER ? NICFW_REFUSED_ROLE : steer_ctl(a0, a1, PB->req_a2, PB->req_a3, &extra);
+    } else if (kind == NICFW_REQ_STEER_STEP) {
+        st = role != NICFW_ROLE_PATCHER ? NICFW_REFUSED_ROLE : steer_step(a0, a1, PB->req_a2, PB->req_a3, &extra);
     } else {
         st = NICFW_REFUSED_KIND;
     }
@@ -762,6 +976,7 @@ int main(void)
              : arc == NICFW_ARC_PROBES ? NICFW_ROLE_PROBES
              : arc == NICFW_ARC_WATCHDOG ? NICFW_ROLE_WATCHDOG
              : arc == NICFW_ARC_RECORDER ? NICFW_ROLE_RECORDER
+             : arc == NICFW_ARC_PATCHER ? NICFW_ROLE_PATCHER
              : NICFW_ROLE_IDLE;
     PB->configured = 0;
     PB->saturated = 0;

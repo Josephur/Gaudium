@@ -15,11 +15,13 @@ pub const ARC_RADAR: u32 = 45;
 pub const ARC_PROBES: u32 = 46;
 pub const ARC_WATCHDOG: u32 = 68;
 pub const ARC_RECORDER: u32 = 47;
+pub const ARC_PATCHER: u32 = 48;
 pub const ROLE_IDLE: u32 = 0;
 pub const ROLE_RADAR: u32 = 1;
 pub const ROLE_PROBES: u32 = 2;
 pub const ROLE_WATCHDOG: u32 = 3;
 pub const ROLE_RECORDER: u32 = 4;
+pub const ROLE_PATCHER: u32 = 5;
 
 pub const HS_DONE: u32 = 1;
 
@@ -34,6 +36,9 @@ pub const REQ_WD_CONFIG: u32 = 48;
 pub const REQ_WD_SCAN: u32 = 49;
 pub const REQ_FR_START: u32 = 50;
 pub const REQ_FR_READ: u32 = 52;
+pub const REQ_STEER_CONFIG: u32 = 64;
+pub const REQ_STEER_CTL: u32 = 65;
+pub const REQ_STEER_STEP: u32 = 66;
 
 pub const OK: u32 = 0;
 pub const REFUSED_ARG: u32 = 1;
@@ -66,6 +71,8 @@ pub const MAX_PROBES: u64 = 16;
 pub const MAX_HIDDEN: u64 = 8192;
 pub const EXP_PAD: u64 = 8;
 pub const MAX_WD_ELEMS: u64 = 0x8_0000;
+pub const MAX_STEER_LAYERS: u64 = 16;
+pub const MAX_STEER_LANES: u64 = 16;
 
 pub const ACC_MAX_SHIFT: i32 = 12;
 pub const X_MAX_SHIFT: i32 = 3;
@@ -104,6 +111,53 @@ pub const WR_ROW: usize = 1;
 pub const WR_ELEM: usize = 2;
 pub const WR_BITS: usize = 3;
 pub const WR_NONE: u32 = 0xFFFF_FFFF;
+
+/// The patcher: a dose is a signed fixed-point number, `ALPHA_ONE` = 1.0, inside `+-ALPHA_LIMIT`.
+pub const ALPHA_ONE: i32 = 256;
+pub const ALPHA_LIMIT: i32 = 1024;
+pub const SM_OFF: u32 = 0;
+pub const SM_MANUAL: u32 = 1;
+pub const SM_AUTO: u32 = 2;
+pub const HOLD_FOREVER: u32 = 0xFFFF_FFFF;
+pub const LANE_ALL: u32 = 0xFFFF_FFFF;
+pub const SF_BEGIN: u32 = 1;
+pub const SF_RULE: u32 = 1;
+pub const SC_BUF_LO: usize = 0;
+pub const SC_BUF_HI: usize = 1;
+pub const SC_BUF_BYTES: usize = 2;
+pub const SC_LAYERS: usize = 3;
+pub const SC_HIDDEN: usize = 4;
+pub const SC_X_BASE: usize = 5;
+pub const SC_TRIGGER: usize = 6;
+pub const SC_THR_ON: usize = 7;
+pub const SC_THR_OFF: usize = 8;
+pub const SC_ALPHA: usize = 9;
+pub const SC_RAMP: usize = 10;
+pub const SC_HOLD: usize = 11;
+pub const SC_LANES: usize = 12;
+pub const SS_TAPS: usize = 0;
+pub const SS_ROWS: usize = 32;
+pub const SR_ALPHA_IN: usize = 0;
+pub const SR_ALPHA_OUT: usize = 1;
+pub const SR_ARMED: usize = 2;
+pub const SR_FIRED: usize = 3;
+pub const SR_FIRED_ALL: usize = 4;
+pub const SR_ROWS_ALL: usize = 5;
+pub const SR_EPOCH: usize = 6;
+pub const SR_HEAD: usize = 8;
+pub const SR_CELL_WORDS: usize = 2;
+pub const SR_NORM_SHIFT: u32 = 4;
+/// The control table at the start of the patcher's buffer: two slots of doses, one live.
+pub const CT_BYTES: u64 = 256;
+pub const CT_MAGIC_WORD: u32 = 0x5254_5347;
+pub const CT_LIVE: usize = 0;
+pub const CT_EPOCH: usize = 1;
+pub const CT_MAGIC: usize = 2;
+pub const CT_LANES: usize = 3;
+pub const CT_SLOT0: usize = 8;
+pub const CT_SLOT_WORDS: usize = 24;
+pub const CTS_SEQ: usize = 0;
+pub const CTS_ALPHA: usize = 1;
 
 /// The recorder: three counters of each of the 16 signal sets of sync manager 3, one record of
 /// 32 words per launch, the newest `FR_RING` kept on the core, `FR_READ_MAX` per read.
@@ -258,6 +312,57 @@ mod tests {
             ("NICFW_FRS_FIRST", FRS_FIRST as u64),
             ("NICFW_FRS_COUNT", FRS_COUNT as u64),
             ("NICFW_FRS_PASSES", FRS_PASSES as u64),
+            ("NICFW_ARC_PATCHER", ARC_PATCHER as u64),
+            ("NICFW_ROLE_PATCHER", ROLE_PATCHER as u64),
+            ("NICFW_REQ_STEER_CONFIG", REQ_STEER_CONFIG as u64),
+            ("NICFW_REQ_STEER_CTL", REQ_STEER_CTL as u64),
+            ("NICFW_REQ_STEER_STEP", REQ_STEER_STEP as u64),
+            ("NICFW_MAX_STEER_LAYERS", MAX_STEER_LAYERS),
+            ("NICFW_MAX_STEER_LANES", MAX_STEER_LANES),
+            ("NICFW_ALPHA_ONE", ALPHA_ONE as u64),
+            ("NICFW_ALPHA_LIMIT", ALPHA_LIMIT as u64),
+            ("NICFW_SM_OFF", SM_OFF as u64),
+            ("NICFW_SM_MANUAL", SM_MANUAL as u64),
+            ("NICFW_SM_AUTO", SM_AUTO as u64),
+            ("NICFW_HOLD_FOREVER", HOLD_FOREVER as u64),
+            ("NICFW_LANE_ALL", LANE_ALL as u64),
+            ("NICFW_SF_BEGIN", SF_BEGIN as u64),
+            ("NICFW_SF_RULE", SF_RULE as u64),
+            ("NICFW_SC_BUF_LO", SC_BUF_LO as u64),
+            ("NICFW_SC_BUF_HI", SC_BUF_HI as u64),
+            ("NICFW_SC_BUF_BYTES", SC_BUF_BYTES as u64),
+            ("NICFW_SC_LAYERS", SC_LAYERS as u64),
+            ("NICFW_SC_HIDDEN", SC_HIDDEN as u64),
+            ("NICFW_SC_X_BASE", SC_X_BASE as u64),
+            ("NICFW_SC_TRIGGER", SC_TRIGGER as u64),
+            ("NICFW_SC_THR_ON", SC_THR_ON as u64),
+            ("NICFW_SC_THR_OFF", SC_THR_OFF as u64),
+            ("NICFW_SC_ALPHA", SC_ALPHA as u64),
+            ("NICFW_SC_RAMP", SC_RAMP as u64),
+            ("NICFW_SC_HOLD", SC_HOLD as u64),
+            ("NICFW_SC_LANES", SC_LANES as u64),
+            ("NICFW_SS_TAPS", SS_TAPS as u64),
+            ("NICFW_SS_ROWS", SS_ROWS as u64),
+            ("NICFW_SR_ALPHA_IN", SR_ALPHA_IN as u64),
+            ("NICFW_SR_ALPHA_OUT", SR_ALPHA_OUT as u64),
+            ("NICFW_SR_ARMED", SR_ARMED as u64),
+            ("NICFW_SR_FIRED", SR_FIRED as u64),
+            ("NICFW_SR_FIRED_ALL", SR_FIRED_ALL as u64),
+            ("NICFW_SR_ROWS_ALL", SR_ROWS_ALL as u64),
+            ("NICFW_SR_EPOCH", SR_EPOCH as u64),
+            ("NICFW_SR_HEAD", SR_HEAD as u64),
+            ("NICFW_SR_CELL_WORDS", SR_CELL_WORDS as u64),
+            ("NICFW_SR_NORM_SHIFT", SR_NORM_SHIFT as u64),
+            ("NICFW_CT_BYTES", CT_BYTES),
+            ("NICFW_CT_MAGIC_WORD", CT_MAGIC_WORD as u64),
+            ("NICFW_CT_LIVE", CT_LIVE as u64),
+            ("NICFW_CT_EPOCH", CT_EPOCH as u64),
+            ("NICFW_CT_MAGIC", CT_MAGIC as u64),
+            ("NICFW_CT_LANES", CT_LANES as u64),
+            ("NICFW_CT_SLOT0", CT_SLOT0 as u64),
+            ("NICFW_CT_SLOT_WORDS", CT_SLOT_WORDS as u64),
+            ("NICFW_CTS_SEQ", CTS_SEQ as u64),
+            ("NICFW_CTS_ALPHA", CTS_ALPHA as u64),
             ("NICFW_ROLE_IDLE", ROLE_IDLE as u64),
             ("NICFW_ROLE_RADAR", ROLE_RADAR as u64),
             ("NICFW_ROLE_PROBES", ROLE_PROBES as u64),
@@ -390,5 +495,14 @@ mod tests {
         assert!(MAX_PIECES as usize * RP_WORDS <= PARAM_WORDS as usize);
         assert!(WS_ROWS + MAX_ROWS as usize <= PARAM_WORDS as usize);
         assert!(WR_BITS < RESULT_WORDS as usize);
+        // the patcher: a step's addresses end where its rows start, both fit the parameters; the
+        // two slots of the control table fit it, each holding every lane's dose
+        assert_eq!(SS_ROWS, SS_TAPS + 2 * MAX_STEER_LAYERS as usize);
+        assert!(SS_ROWS + MAX_ROWS as usize <= PARAM_WORDS as usize);
+        assert!(SC_LANES < PARAM_WORDS as usize);
+        assert!(SR_EPOCH < SR_HEAD && SR_HEAD + SR_CELL_WORDS <= RESULT_WORDS as usize);
+        assert!(CTS_ALPHA + MAX_STEER_LANES as usize <= CT_SLOT_WORDS);
+        assert!(4 * (CT_SLOT0 + 2 * CT_SLOT_WORDS) as u64 <= CT_BYTES);
+        assert!(CT_LANES < CT_SLOT0);
     }
 }
