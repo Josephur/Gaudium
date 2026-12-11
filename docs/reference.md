@@ -271,10 +271,15 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         model without steering). A request that asks
                         ("gaudium_insight": true) gets the readings and doses on its
                         stream; the Web UI shows them as a layer-by-token map with the
-                        control beside it. All engine families read and report (same
-                        loads and graphs as --mind-reader); none applies the dose in
-                        its decode step yet, so tokens stay as they are, and /props
-                        says so per model (insight.steer.apply). A plain file is for
+                        control beside it. Gemma 4 applies the dose (one lane, no
+                        drafter, text prompts): a device kernel projects the trigger
+                        layer's output rows, prompt and reply, with the dose read from
+                        device memory at every launch; mode auto decides at the
+                        prompt's last token. At dose 0 the tokens are those of a run
+                        without the flag. The other families read and report only
+                        (same loads and graphs as --mind-reader) and their tokens stay
+                        as they are; /props says which per model
+                        (insight.steer.apply). A plain file is for
                         every model; <model id>=<file> (repeatable, one per id) gives a
                         model a patch of its own, and a model with neither is served
                         without steering (docs/steering.md)
@@ -887,6 +892,11 @@ Engine environment variables:
                         every request (0 = the first) where --circuit-breaker reads it
                         (the host-read logits row; with --circuit-breaker-nic the row
                         the NIC core scans, which nothing reads after its step)
+  GAUDIUM_PREFILL_LOGITS_DUMP  A grading tool (Gemma 4): <dir> writes every request's
+                        logits row for the token after the prompt (BF16, one value per
+                        vocabulary entry) to <dir>/logits-<n>.bf16, n counting the
+                        process's requests from 0 (tools/steer/dimmer.py card reads
+                        them for the divergence a steering dose causes)
   GAUDIUM_RADAR_DUMP    1 = --generate prints every readout of the NIC-core features of a
                         request (default: a summary)
   GAUDIUM_SYNAPSE_LIB   The SynapseAI library to load, tried before

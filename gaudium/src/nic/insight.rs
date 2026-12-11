@@ -72,6 +72,13 @@ pub struct SteerFrame {
     pub saturated: u32,
     /// Time the core spent on the step's rows.
     pub core_us: f32,
+    /// The dose the projection ran with for these rows (`None`: this model's steps do not apply
+    /// one, `steer::apply_status`).
+    pub applied: Option<f32>,
+    /// The frame is the prompt boundary's: one row, the prompt's last token, read before the
+    /// first reply token (`gen_from` is 0 and names no reply token). In mode auto the rule's
+    /// verdict on this row sets the reply's dose.
+    pub prompt: bool,
 }
 
 /// What the features hand a request.
@@ -169,7 +176,8 @@ impl InsightTap {
                     (!f.values.is_empty()).then_some(Item::Probes(f))
                 }
                 Item::Steer(mut f) => {
-                    if let Some(&(_, kept)) = cuts.iter().find(|&&(base, _)| base == f.base) {
+                    // (the prompt boundary's row is of no reply token: no cut drops it)
+                    if let Some(&(_, kept)) = cuts.iter().filter(|_| !f.prompt).find(|&&(base, _)| base == f.base) {
                         let n = kept.saturating_sub(f.gen_from) as usize;
                         f.dot.truncate(n);
                         f.norm.truncate(n);
@@ -300,6 +308,8 @@ mod tests {
                 mode: "auto",
                 saturated: 0,
                 core_us: 1.0,
+                applied: None,
+                prompt: false,
             })
         };
         let tap = InsightTap::new();

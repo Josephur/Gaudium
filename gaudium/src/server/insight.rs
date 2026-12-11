@@ -303,12 +303,16 @@ fn rows_json(rows: &[Vec<f32>]) -> String {
 }
 
 /// One step's steering readings: per row (reply token `from` + row) and layer the hidden row's
-/// `h . r` (`dot`) and length (`norm`), the dose before the rows (`alpha_in`) and after each
-/// (`alpha`), and the rule's state and counts.
+/// `h . r` before the projection (`dot`) and length (`norm`), the rule's dose before the rows
+/// (`alpha_in`) and after each (`alpha`), the rule's state and counts, and the dose the
+/// projection ran with for these rows (`applied`; absent where no step applies one). A frame
+/// with `"prompt": true` is the prompt boundary's: one row, the prompt's last token.
 fn steer_frame_json(f: &SteerFrame) -> String {
     let fin = |x: f32| if x.is_finite() { x } else { 0.0 };
+    let applied = f.applied.map_or(String::new(), |a| format!(",\"applied\":{:.4}", fin(a)));
+    let prompt = if f.prompt { ",\"prompt\":true" } else { "" };
     format!(
-        "{{\"step\":{},\"from\":{},\"dot\":{},\"norm\":{},\"alpha_in\":{:.4},\"alpha\":[{}],\"armed\":{},\"fired\":{},\"fired_all\":{},\"rows_all\":{},\"mode\":\"{}\",\"sat\":{},\"core_us\":{:.0}}}",
+        "{{\"step\":{},\"from\":{},\"dot\":{},\"norm\":{},\"alpha_in\":{:.4},\"alpha\":[{}],\"armed\":{},\"fired\":{},\"fired_all\":{},\"rows_all\":{},\"mode\":\"{}\",\"sat\":{},\"core_us\":{:.0}{applied}{prompt}}}",
         f.step,
         f.gen_from,
         rows_json(&f.dot),
@@ -565,6 +569,8 @@ mod tests {
                 mode: "auto",
                 saturated: 2,
                 core_us: 38.4,
+                applied: None,
+                prompt: false,
             })
         };
         let rf = Item::Radar(RadarFrame { step: 1, gen_from: 2, gen_to: 4, chunk_tokens: 32, scores: vec![1, 5, 2, 1], exp: 0, core_us: 300.0 });
@@ -589,6 +595,44 @@ mod tests {
             (Some(1), Some(3), Some(14))
         );
         assert_eq!((f.get("mode").and_then(JsonValue::as_str), f.get("sat").and_then(JsonValue::as_i64), f.get("core_us").and_then(JsonValue::as_i64)), (Some("auto"), Some(2), Some(38)));
+        // a model whose steps apply no dose says nothing of one, and a step frame is no prompt frame
+        assert!(f.get("applied").is_none() && f.get("prompt").is_none());
+    }
+
+    #[test]
+    fn a_frame_says_the_dose_its_projection_ran_with_and_whether_it_is_the_prompts() {
+        use crate::nic::insight::SteerFrame;
+        let frame = |applied: Option<f32>, prompt: bool| {
+            Item::Steer(SteerFrame {
+                step: 0,
+                base: 0,
+                gen_from: 0,
+                dot: vec![vec![72.1]],
+                norm: vec![vec![140.0]],
+                alpha_in: 0.0,
+                alpha: vec![1.0],
+                armed: true,
+                fired: 1,
+                fired_all: 1,
+                rows_all: 1,
+                mode: "auto",
+                saturated: 0,
+                core_us: 204.0,
+                applied,
+                prompt,
+            })
+        };
+        let m = chunk_member(&[frame(Some(1.0), true), frame(Some(0.0), false), frame(Some(f32::NAN), false)], None, 9, None);
+        let v = crate::json::parse_json(&format!("{{\"x\":1{m}}}")).unwrap();
+        let frames = v.get(REQUEST_FIELD).and_then(|i| i.get("steer")).and_then(JsonValue::as_array).unwrap().clone();
+        assert_eq!(frames.len(), 3);
+        // the prompt boundary's frame: the dose the reply begins with
+        assert_eq!((frames[0].get("applied").and_then(JsonValue::as_f64), frames[0].get("prompt").and_then(JsonValue::as_bool)), (Some(1.0), Some(true)));
+        // a dose of 0 that ran is said (it is not "no dose applied"), and a step frame carries no "prompt"
+        assert_eq!(frames[1].get("applied").and_then(JsonValue::as_f64), Some(0.0));
+        assert!(frames[1].get("prompt").is_none());
+        // a value JSON cannot carry goes out as 0
+        assert_eq!(frames[2].get("applied").and_then(JsonValue::as_f64), Some(0.0));
     }
 
     #[test]

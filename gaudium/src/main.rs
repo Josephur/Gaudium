@@ -300,10 +300,15 @@ fn print_usage() {
          \x20                       model without steering). A request that asks\n\
          \x20                       (\"gaudium_insight\": true) gets the readings and doses on its\n\
          \x20                       stream; the Web UI shows them as a layer-by-token map with the\n\
-         \x20                       control beside it. All engine families read and report (same\n\
-         \x20                       loads and graphs as --mind-reader); none applies the dose in\n\
-         \x20                       its decode step yet, so tokens stay as they are, and /props\n\
-         \x20                       says so per model (insight.steer.apply). A plain file is for\n\
+         \x20                       control beside it. Gemma 4 applies the dose (one lane, no\n\
+         \x20                       drafter, text prompts): a device kernel projects the trigger\n\
+         \x20                       layer's output rows, prompt and reply, with the dose read from\n\
+         \x20                       device memory at every launch; mode auto decides at the\n\
+         \x20                       prompt's last token. At dose 0 the tokens are those of a run\n\
+         \x20                       without the flag. The other families read and report only\n\
+         \x20                       (same loads and graphs as --mind-reader) and their tokens stay\n\
+         \x20                       as they are; /props says which per model\n\
+         \x20                       (insight.steer.apply). A plain file is for\n\
          \x20                       every model; <model id>=<file> (repeatable, one per id) gives a\n\
          \x20                       model a patch of its own, and a model with neither is served\n\
          \x20                       without steering (docs/steering.md)\n\
@@ -916,6 +921,11 @@ fn print_usage() {
          \x20                       every request (0 = the first) where --circuit-breaker reads it\n\
          \x20                       (the host-read logits row; with --circuit-breaker-nic the row\n\
          \x20                       the NIC core scans, which nothing reads after its step)\n\
+         \x20 GAUDIUM_PREFILL_LOGITS_DUMP  A grading tool (Gemma 4): <dir> writes every request's\n\
+         \x20                       logits row for the token after the prompt (BF16, one value per\n\
+         \x20                       vocabulary entry) to <dir>/logits-<n>.bf16, n counting the\n\
+         \x20                       process's requests from 0 (tools/steer/dimmer.py card reads\n\
+         \x20                       them for the divergence a steering dose causes)\n\
          \x20 GAUDIUM_RADAR_DUMP    1 = --generate prints every readout of the NIC-core features of a\n\
          \x20                       request (default: a summary)\n\
          \x20 GAUDIUM_SYNAPSE_LIB   The SynapseAI library to load, tried before\n\
@@ -1666,6 +1676,19 @@ fn print_insight(tap: &gaudium::nic::insight::InsightTap) {
             .collect();
         let p = &st.patch;
         let trig = &p.layers[p.trigger];
+        // the prompt boundary's frame is of no reply token: it is reported on its own
+        let (pframe, sframes): (Vec<_>, Vec<_>) = sframes.into_iter().partition(|f| f.prompt);
+        if let Some(f) = pframe.first() {
+            let x = f.dot.first().and_then(|r| r.get(p.trigger)).copied().unwrap_or(0.0);
+            eprintln!(
+                "[gaudium] steering: the prompt's last token reads {x:.3} at layer {} (threshold {:.3}; mode {}{}); the reply begins with dose {:.3}",
+                trig.layer,
+                trig.threshold,
+                f.mode,
+                if f.mode == "auto" { if f.armed { ", armed" } else { ", not armed" } } else { "" },
+                f.applied.unwrap_or(0.0)
+            );
+        }
         let rows: usize = sframes.iter().map(|f| f.dot.len()).sum();
         let us: f64 = sframes.iter().map(|f| f64::from(f.core_us)).sum();
         let over = sframes.iter().flat_map(|f| f.dot.iter()).filter(|r| f64::from(r[p.trigger]) > trig.threshold).count();
@@ -1684,7 +1707,8 @@ fn print_insight(tap: &gaudium::nic::insight::InsightTap) {
             for f in &sframes {
                 for (i, row) in f.dot.iter().enumerate() {
                     let s: Vec<String> = row.iter().zip(&f.norm[i]).map(|(d, n)| format!("{d:.3}/{n:.3}")).collect();
-                    eprintln!("STEER-ROW {} {} {} dose {:.3} {}", f.step, f.gen_from + i as u64, f.mode, f.alpha[i], s.join(","));
+                    let applied = f.applied.map_or(String::new(), |a| format!(" applied {a:.3}"));
+                    eprintln!("STEER-ROW {} {} {} dose {:.3}{applied} {}", f.step, f.gen_from + i as u64, f.mode, f.alpha[i], s.join(","));
                 }
             }
         }

@@ -120,6 +120,15 @@ pub(super) fn prefill_rows(eng: &Gemma4Engine, rows: u64) {
     }
 }
 
+/// Steering armed at the boundary of a prompt of several tiles: the prefill of the active lane
+/// starts again from the prompt's first row (its key rows are written anew).
+pub(super) fn prefill_restart(eng: &Gemma4Engine) {
+    let lane = active_lane(eng);
+    if let Some(t) = eng.insight.as_ref() {
+        t.prefill_restart(lane);
+    }
+}
+
 /// One collected chain step of the single stream (on `active_lane`), launched as `tl`: `trows`
 /// rows at `cursor`, which read `tok` and emitted `em`, of which the loop handed the first
 /// `handed` over (`chain_out`: only those give readouts).

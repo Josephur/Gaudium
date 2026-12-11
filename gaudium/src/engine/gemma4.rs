@@ -76,6 +76,10 @@ mod units;
 // and `--build-cache`.
 #[path = "gemma4_recipes.rs"]
 pub(super) mod recipes;
+// Activation steering (`--steer`): the projection after one layer, its dose cell, the prompt
+// boundary's verdict.
+#[path = "gemma4_steer.rs"]
+pub(super) mod steer_rt;
 
 /// One image or audio clip of a request, in prompt order.
 pub(crate) enum MediaItem {
@@ -248,6 +252,9 @@ pub struct G4Dims {
     /// (`GraphBuilder::expose`): device memory of their own instead of the workspace (each
     /// slot's own `s<j>_L<l>_qb`).
     pub tap_keep: Vec<String>,
+    /// Activation steering (`--steer`, `engine/gemma4_steer.rs`): the layer whose output rows
+    /// the projection rewrites (`None`: the graphs are those of a load without it).
+    pub steer: Option<steer_rt::G4SteerAt>,
     global: Vec<bool>,
 }
 
@@ -434,6 +441,7 @@ impl G4Dims {
             norm,
             fp8: spec.fp8_weights,
             tap_keep: Vec::new(),
+            steer: None,
             global,
         })
     }
@@ -1579,6 +1587,11 @@ fn append_g4_trunk(
             nch,
             row,
         );
+        // steering: the layer's rows with the direction projected out feed the next layer
+        // (`L<l>_out` stays the row before the projection)
+        if let Some(at) = d.steer.as_ref().filter(|at| at.layer == l) {
+            x = steer_rt::append(gb, at, d.hid, x, t, &format!("L{l}_sto"));
+        }
     }
     let h_final = g4_norm(gb, x, "w_final", "h_final", d.hid, t, row);
     (
@@ -1604,6 +1617,8 @@ pub(super) fn append_g4_trunk_batched(
     nch: u64,
 ) -> (TensorId, Vec<TensorId>) {
     let rows: u64 = ts.iter().sum();
+    // (a load with steering serves one lane: `steer_rt::at_load`)
+    assert!(d.steer.is_none(), "the batched trunk has no projection");
     let row = d.norm.row_norm(false);
     let f32t = SynDataType::Float;
     let rope_c = gb.get_or_add_persistent_tensor("rope_c", f32t, &[d.rope_width(true), lmax]);
@@ -1720,6 +1735,7 @@ fn split_layer_name(name: &str) -> Option<(Option<usize>, &str)> {
 
 fn is_weight_name(name: &str) -> bool {
     GLOBAL_WEIGHTS.contains(&name)
+        || name == steer_rt::STEER_R
         || spec::is_spec_weight(name)
         || split_layer_name(name)
             .is_some_and(|(_, what)| LAYER_WEIGHTS.contains(&what) || is_fp8_aux_suffix(what))
@@ -1734,7 +1750,7 @@ fn is_prefill_special(name: &str) -> bool {
     matches!(
         name,
         "x_in" | "L_out" | "cursor" | "ids" | "x0" | "ple_out" | "L_pli" | "h_final" | "h_in"
-    )
+    ) || name == steer_rt::STEER_DOSE
 }
 
 /// One buffer of `bytes` out of a sealed arena: it starts on the arena's step (`g4v_arena_step`)
@@ -1825,6 +1841,8 @@ impl G4Plan {
         for kind in d.kinds() {
             graphs.push(build_layer_graph(d, kind, tile, max_ctx, max_chunks, &[]));
         }
+        // steering: a tile's rows before the projection (`steer_x`)
+        graphs.extend(steer_rt::build_tile_graph(d, tile));
         if let Some(v) = vis {
             // the embedding stage of image rows (its `vis_feat` is the request's feature buffer)
             // and the two-way block recipes
@@ -2257,6 +2275,9 @@ pub struct Gemma4Engine {
     /// Step taps (`engine/insight/`): the readouts of the NIC-core features and the capture
     /// (must drop before `dev`).
     insight: Option<crate::engine::insight::Taps>,
+    /// Activation steering (`--steer`): the projection's buffers, tile recipes and the running
+    /// request's dose (must drop before `dev`).
+    steer: Option<steer_rt::G4Steer>,
     /// `--circuit-breaker`: the watcher of the single stream's request now running.
     breaker: Option<Arc<crate::circuit_breaker::Breaker>>,
     /// The engine's enqueue-ahead switch (`--k0-pipeline`), from load.
@@ -2605,6 +2626,8 @@ impl Gemma4Engine {
                 if n_lanes > 1 {
                     d.tap_keep = tap_want.as_ref().map_or_else(Vec::new, |w| w.tensors.clone());
                 }
+                // steering: the projection after the patch's layer, or why this load has none
+                d.steer = steer_rt::at_load(tap_want.as_ref(), &d, &kenv, n_lanes, spec_cfg.is_some(), cfg.fp8_calibrate)?;
                 if let Some(sc) = spec_cfg.as_mut() {
                     sc.tile = tile;
                     sc.check_target(&d)?;
@@ -3279,6 +3302,9 @@ impl Gemma4Engine {
                     .as_ref()
                     .ok_or_else(|| format!("tensor '{name}' without a speculative runtime"))?;
                 std::borrow::Cow::Owned(rt.pack_weight(name, expected)?)
+            } else if name == steer_rt::STEER_R {
+                let st = tap_want.as_ref().and_then(|w| w.steer.as_ref()).ok_or("a steering direction without a patch")?;
+                std::borrow::Cow::Owned(steer_rt::direction_bytes(&st.patch.layers[st.patch.trigger].direction))
             } else {
                 fpacker.pack(name)?
             };
@@ -3404,6 +3430,7 @@ impl Gemma4Engine {
             step_tap_names: tap_want.as_ref().map_or_else(Vec::new, |w| w.tensors.clone()),
             step_tap_fb: BTreeMap::new(),
             insight: None,
+            steer: None,
             breaker: None,
             step_k0_pipeline: cfg.step.k0_pipeline,
             step_k0_hold: cfg.step.k0_hold,
@@ -3456,6 +3483,13 @@ impl Gemma4Engine {
             engine.write_i32_scalar(rsel, 0)?;
         }
         spec::finish(&mut engine)?;
+        if let (Some(at), Some(st)) = (engine.dims.steer.clone(), tap_want.as_ref().and_then(|w| w.steer.clone())) {
+            let addr = |m: &BTreeMap<String, u64>, n: &str| m.get(n).copied().ok_or_else(|| format!("the steering buffer '{n}' was not planned"));
+            let (dose, x, r) = (addr(&engine.step_act_addr, steer_rt::STEER_DOSE)?, addr(&engine.pf_scratch, steer_rt::STEER_X)?, addr(&engine.weights_addr, steer_rt::STEER_R)?);
+            engine.steer = Some(steer_rt::G4Steer::new(st, at.layer, dose, x, r));
+            // the cell holds dose 0 until a request sets its own
+            engine.steer_begin(false)?;
+        }
         if let Some(mut rt) = lane_rt {
             rt.finish(&engine.dev, &engine.weights_addr, &engine.step_act_addr)?;
             engine.lanes = Some(rt);
@@ -4012,9 +4046,18 @@ impl Gemma4Engine {
             std::collections::VecDeque::new();
         // the token the oldest queued step reads
         let mut tok_in = first_tok;
+        // steering: the live control changed the dose; nothing is launched until the queued
+        // steps are collected and the dose is written
+        let mut dose_due = false;
         let res = (|| -> Result<(), String> {
             loop {
-                while crate::verified::step_ahead_may_launch(
+                dose_due = dose_due || self.steer_changed();
+                if dose_due && flights.is_empty() {
+                    self.steer_apply_change()?;
+                    dose_due = false;
+                }
+                while !dose_due
+                    && crate::verified::step_ahead_may_launch(
                     flights.len() as u64,
                     budget.remaining(),
                     steps as u64,
@@ -4156,6 +4199,12 @@ impl Gemma4Engine {
 
     /// Launches layer `l` of a prefill tile of `t` rows (`nch`: chunks a global layer reads).
     fn launch_prefill_layer(&mut self, l: usize, t: u64, nch: u64) -> Result<(), String> {
+        self.launch_prefill_layer_steered(l, t, nch).map(|_| ())
+    }
+
+    /// [`Self::launch_prefill_layer`], and after the steered layer its projection; what the
+    /// prompt boundary's reading said (`steer_rt::Boundary`; `Go` without steering).
+    fn launch_prefill_layer_steered(&mut self, l: usize, t: u64, nch: u64) -> Result<steer_rt::Boundary, String> {
         let d = &self.dims;
         let kind = d.kind(l);
         let glob = kind.is_global();
@@ -4167,7 +4216,8 @@ impl Gemma4Engine {
             let mut pool = self.pf_scratch.clone();
             let (x_in, x_out) = self.prefill_io(l);
             pool.insert("x_in".into(), x_in);
-            pool.insert("L_out".into(), x_out);
+            // (the steered layer writes the buffer the projection reads)
+            pool.insert("L_out".into(), self.steer_layer_out(l, x_out));
             pool.insert("cursor".into(), self.pf_cursor);
             let (rc, rs) = rope_names(glob);
             pool.insert(rc.into(), self.weights_addr[rc]);
@@ -4198,7 +4248,12 @@ impl Gemma4Engine {
         let prepared = &self.pf_prepared[l].as_ref().expect("prepared above").2;
         recipe
             .launch_prepared(&self.dev, prepared)
-            .map_err(|e| format!("launch prefill layer {l} T={t} C={nch}: {e}"))
+            .map_err(|e| format!("launch prefill layer {l} T={t} C={nch}: {e}"))?;
+        if self.steer.is_none() {
+            return Ok(steer_rt::Boundary::Go);
+        }
+        let x_out = self.prefill_io(l).1;
+        self.steer_after_layer(l, t, x_out)
     }
 
     fn sync_compute(&self, what: &str) -> Result<(), String> {
@@ -4262,6 +4317,25 @@ impl Gemma4Engine {
         self.dev
             .copy_h2d_pinned_batch_sync(&self.stage_io, &[(0, 32, af), (64, 32, ai), (128, 4, ap)])
             .map_err(|e| format!("write sampler parameters H2D: {e}"))
+    }
+
+    /// `GAUDIUM_PREFILL_LOGITS_DUMP=<dir>` (a grading tool, `tools/steer/dimmer.py card`): writes
+    /// the logits row the prefill computed for the token after the prompt (BF16, little-endian,
+    /// one value per vocabulary entry) to `<dir>/logits-<n>.bf16`, `n` counting this process's
+    /// requests from 0. The readout is synchronised; nothing is launched while the row is read.
+    fn dump_prefill_logits(&mut self) -> Result<(), String> {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let Some(dir) = std::env::var_os("GAUDIUM_PREFILL_LOGITS_DUMP").filter(|d| !d.is_empty()) else {
+            return Ok(());
+        };
+        let bytes = self.spec.vocab as usize * 2;
+        let addr = *self.pf_scratch.get("logits").ok_or("GAUDIUM_PREFILL_LOGITS_DUMP: this load has no prefill logits row")?;
+        self.dev.copy_d2h_pinned_sync(addr, &mut self.stage_io, bytes).map_err(|e| format!("GAUDIUM_PREFILL_LOGITS_DUMP: read the logits row: {e}"))?;
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let file = std::path::Path::new(&dir).join(format!("logits-{n}.bf16"));
+        // (written under another name first: a reader that lists the directory sees whole files)
+        let part = file.with_extension("part");
+        std::fs::write(&part, &self.stage_io.as_slice()[..bytes]).and_then(|()| std::fs::rename(&part, &file)).map_err(|e| format!("GAUDIUM_PREFILL_LOGITS_DUMP: {}: {e}", file.display()))
     }
 
     fn sample_from_logits(
@@ -4346,7 +4420,9 @@ impl Gemma4Engine {
         // the active lane, whose caches the engine's buffers hold); a request that fails here is
         // the breaker's fault event and ends the taps' request, as every later failure does
         let tap_lane = ins_rt::active_lane(self);
-        if let Err(e) = ins_rt::begin_request_on(self, tap_lane, prompt_ids, params.insight.clone(), breaker.clone()) {
+        // (steering: the request's control and the dose its prefill starts with)
+        let began = ins_rt::begin_request_on(self, tap_lane, prompt_ids, params.insight.clone(), breaker.clone()).and_then(|()| self.steer_begin(!images.is_empty()));
+        if let Err(e) = began {
             if let Some(b) = &breaker {
                 b.fault(&e);
             }
@@ -4481,6 +4557,8 @@ impl Gemma4Engine {
             let end_pos = pos as u64 + t;
             let nch = recipes::tile_chunks(end_pos, self.max_chunks);
             last_tile = t;
+            // steering: the prompt's last tile holds the row the rule is run on
+            self.steer_tile((end_pos as usize == prompt_ids.len()).then_some(pos as u64));
 
             let t_rec = Instant::now();
             self.ensure_pf(recipes::embed_recipe(false, t))?;
@@ -4513,8 +4591,12 @@ impl Gemma4Engine {
                 r.launch_checked(&self.dev, &bind)
                     .map_err(|e| format!("launch embed T={t}: {e}"))?;
             }
+            let mut again = false;
             for l in 0..n_layers {
-                self.launch_prefill_layer(l, t, nch)?;
+                if self.launch_prefill_layer_steered(l, t, nch)? == steer_rt::Boundary::Again {
+                    again = true;
+                    break;
+                }
                 if self.calib.is_some() {
                     self.sync_compute("calibration layer")?;
                     let mut cal = self.calib.take().expect("checked");
@@ -4529,6 +4611,15 @@ impl Gemma4Engine {
                     self.calib = Some(cal);
                     res?;
                 }
+            }
+            if again {
+                // steering: the rule armed at the boundary of a prompt of several tiles. The
+                // prompt is prefilled again from its first row with the dose (the earlier tiles
+                // ran without it), so every position is projected.
+                self.sync_compute("prefill tile")?;
+                ins_rt::prefill_restart(self);
+                pos = 0;
+                continue;
             }
             spec::prefill_tile_hook(self, pos as u64, t)?;
             self.sync_compute("prefill tile")?;
@@ -4585,6 +4676,7 @@ impl Gemma4Engine {
             }
         }
         self.sync_compute("prefill readout")?;
+        self.dump_prefill_logits()?;
         ins_rt::prefill_rows(self, prompt_ids.len() as u64);
         let first_tok = if params.temperature > 0.0 && !sampled_card {
             self.sample_from_logits(
@@ -4853,6 +4945,10 @@ impl Gemma4Engine {
             if is_cancelled() {
                 stopped_by_cancel = true;
                 break;
+            }
+            // steering: a changed live control lands here, between two launches
+            if self.steer_changed() {
+                self.steer_apply_change()?;
             }
             let cursor_val = (prompt_ids.len() + decode_steps) as u64;
             let need = step_bucket((cursor_val + 1).div_ceil(G4_CHUNK), self.max_chunks);

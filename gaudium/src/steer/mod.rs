@@ -140,6 +140,18 @@ pub fn dose_real(fixed: i32) -> f32 {
     fixed as f32 / fw::ALPHA_ONE as f32
 }
 
+/// The dose a reply runs with under mode auto, from the rule's verdict on the prompt's last
+/// token: the rule's own dose once that reading armed it, else none.
+// TODO(rusty-bends-overhaul): an unarmed verdict is exactly 0.0 (the projection is then the
+// identity on every row), and the armed dose is the rule's, on the patcher's fixed-point grid.
+pub fn verdict_dose(rule: &RuleSpec, armed: bool) -> f32 {
+    if armed {
+        dose_real(dose_fixed(rule.alpha))
+    } else {
+        0.0
+    }
+}
+
 impl SteerPatch {
     /// Parses a patch file and checks it against what the patcher's firmware takes.
     pub fn parse(json: &str) -> Result<Self, String> {
@@ -487,7 +499,10 @@ pub struct ApplyStatus {
 pub fn apply_status(family: ModelFamily) -> ApplyStatus {
     const KERNEL: &str = "the projection kernel is not in this engine's decode step yet: steering reads and reports, the tokens are not changed (#369)";
     match family {
-        ModelFamily::Gemma4 | ModelFamily::Gemma4Assistant => ApplyStatus { wired: false, why: KERNEL },
+        // (a load of the family either applies the projection or refuses the patch: one lane,
+        // no drafter, `engine/gemma4_steer.rs`)
+        ModelFamily::Gemma4 => ApplyStatus { wired: true, why: "" },
+        ModelFamily::Gemma4Assistant => ApplyStatus { wired: false, why: KERNEL },
         ModelFamily::Qwen3 | ModelFamily::Qwen3Moe | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe => ApplyStatus { wired: false, why: KERNEL },
         ModelFamily::Qwen4Moe => ApplyStatus { wired: false, why: KERNEL },
         ModelFamily::Inkling2 => ApplyStatus { wired: false, why: KERNEL },

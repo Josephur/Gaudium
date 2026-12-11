@@ -834,6 +834,8 @@ struct LaneState {
     /// Steering was on for the lane when its request began: its steps are reported also when the
     /// request asked for no readout.
     steer_on: bool,
+    /// The dose the lane's projection runs with (`None`: the engine's steps apply none).
+    steer_applied: Option<f32>,
     /// The tokens the radar's summaries of this lane were made from, and the first image
     /// position in them.
     ctx: Vec<i32>,
@@ -1162,6 +1164,45 @@ impl Taps {
         }
     }
 
+    /// Steering: the dose the projection of `lane` runs with from the next launch on (an engine
+    /// that applies the dose says so at every write of the lane's dose cell, with no launch of
+    /// the lane queued: every step collected before the write ran with the dose before it).
+    pub fn steer_applied(&mut self, lane: usize, dose: f32) {
+        if let Some(st) = self.lanes.get_mut(lane) {
+            st.steer_applied = Some(dose);
+        }
+    }
+
+    /// Steering: the control the request of `lane` named for itself (`gaudium_steer`).
+    pub fn steer_ask(&self, lane: usize) -> Option<crate::steer::Ask> {
+        self.steer.as_ref()?;
+        self.lanes.get(lane)?.tap.as_ref().and_then(InsightTap::steer)
+    }
+
+    /// Steering: the request of `lane` shows its readings (it has a tap).
+    pub fn steer_reads(&self, lane: usize) -> bool {
+        self.steer.is_some() && self.lanes.get(lane).is_some_and(|st| st.tap.is_some())
+    }
+
+    /// Steering: the prompt boundary of `lane`'s request (`nic::steer::Steerer::prompt`): row
+    /// `row` of the trigger layer's rows at `addr`, before the projection.
+    pub fn steer_prompt(&self, lane: usize, addr: u64, row: u32) -> Option<nic_steer::PromptRead> {
+        let s = self.steer.as_ref()?;
+        let st = self.lanes.get(lane)?;
+        s.prompt(lane, st.tap.clone(), addr, self.model.hidden_stride, row, st.steer_applied.unwrap_or(0.0))
+    }
+
+    /// The prefill of `lane` starts again from the prompt's first row (steering armed at the
+    /// boundary of a prompt of several tiles): the radar's summaries of the lane are of key rows
+    /// that are written anew.
+    pub fn prefill_restart(&self, lane: usize) {
+        if let (Some(r), Some(st)) = (&self.radar, self.lanes.get(lane)) {
+            if st.tap.is_some() {
+                r.begin(lane, 0, 0);
+            }
+        }
+    }
+
     /// The request of `lane` asked for readouts, or steering is on for it.
     pub fn reads(&self, lane: usize) -> bool {
         self.lanes.get(lane).is_some_and(|st| st.tap.is_some() || st.breaker.is_some() || st.steer_on)
@@ -1260,6 +1301,7 @@ impl Taps {
                         rows,
                         gen_from: st.tap.as_ref().map_or(p.cursor.saturating_sub(st.prompt_len), &gen_from),
                         base: st.tap.as_ref().map_or(0, InsightTap::base),
+                        applied: st.steer_applied,
                     });
                 } else if let Some(t) = &st.tap {
                     t.no_readout("a step's hidden rows are past what the steering core reads");

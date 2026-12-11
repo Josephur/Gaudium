@@ -15,8 +15,12 @@
 //!
 //! Whether a step's buffers were still that step's when the core had read them is `nc_fresh`,
 //! as for the probes. A step that fails it gives no frame; its rows have then been through the
-//! rule all the same, which is why the dose in the control table is not yet applied by any
-//! decode step (`steer::apply_status`).
+//! rule all the same, which is why no decode step takes its dose from the per-token rule.
+//!
+//! The dose a model's steps apply (`steer::apply_status`) is decided where it is a fixed function
+//! of the request: mode manual's is the control's, and mode auto's is the rule's verdict on one
+//! row, the prompt's last token at the trigger layer before the projection ([`Steerer::prompt`],
+//! the one call here an engine waits for).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -31,6 +35,10 @@ use super::twin::{SteerCell, SteerLane, SteerRule};
 use super::wire::{steer_rows_per_request, SteerSetup, SteerStep};
 use crate::steer::{dose_real, Ask, Control, Steering};
 use crate::verified as v;
+
+/// How long a request's prefill waits for the prompt boundary's reading (a core answers in well
+/// under a millisecond; one that does not answer must not hold the request).
+const PROMPT_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// One decode step's report, for one lane.
 #[derive(Debug, Clone)]
@@ -51,10 +59,37 @@ pub struct StepJob {
     /// The reply token the first row is, and the reply tokens that came before this run.
     pub gen_from: u64,
     pub base: u64,
+    /// The dose the step's projection ran with (`None`: the engine's steps apply none).
+    pub applied: Option<f32>,
+}
+
+/// The prompt boundary's reading of a lane: the prompt's last row at the trigger layer, before
+/// the projection, and what the rule made of it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PromptRead {
+    pub dot: f32,
+    pub norm: f32,
+    /// The rule is armed after the row (always false outside mode auto).
+    pub armed: bool,
+    pub core_us: f32,
+}
+
+/// The prompt boundary's row of a lane: the trigger layer's rows of the prompt's last prefill
+/// tile, and the answer's way back.
+struct PromptJob {
+    lane: usize,
+    tap: Option<InsightTap>,
+    addr: u64,
+    stride: u64,
+    row: u32,
+    /// The dose the lane's projection ran with before the verdict.
+    applied: f32,
+    reply: Sender<Option<PromptRead>>,
 }
 
 enum Job {
     Begin { lane: usize, ask: Option<Ask> },
+    Prompt(PromptJob),
     Step(StepJob),
     End { lane: usize },
     Quit,
@@ -96,6 +131,17 @@ impl Steerer {
         }
     }
 
+    /// The prompt boundary of `lane`'s request: the core reads row `row` of the trigger layer's
+    /// rows at `addr` (rows `stride` bytes apart; the caller has synchronised the launch that
+    /// wrote them and launches nothing over them until this returns), runs the lane's rule on
+    /// it, and the reading goes to the request's tap as its prompt frame. `None`: the core gave
+    /// no answer in time (the caller then steers as if the rule had not armed).
+    pub fn prompt(&self, lane: usize, tap: Option<InsightTap>, addr: u64, stride: u64, row: u32, applied: f32) -> Option<PromptRead> {
+        let (reply, answer) = channel();
+        self.tx.send(Job::Prompt(PromptJob { lane, tap, addr, stride, row, applied, reply })).ok()?;
+        answer.recv_timeout(PROMPT_WAIT).ok().flatten()
+    }
+
     /// The request of `lane` ended: the lane's dose goes back to 0.
     pub fn end(&self, lane: usize) {
         let _ = self.tx.send(Job::End { lane });
@@ -119,6 +165,16 @@ struct LaneCtl {
     ask: Option<Ask>,
     lane: (u32, i32),
     model: SteerLane,
+}
+
+/// Where row `row` of a buffer of rows `stride` bytes apart begins: the address the core is given
+/// for the prompt boundary's row, which it then reads as row 0.
+// TODO(rusty-bends-overhaul): for a row below the buffer's row count the address and the
+// `hidden * 2` bytes the core reads from it lie inside the buffer (`row * stride + hidden * 2 <=
+// rows * stride`, with `stride >= hidden * 2`), and the address keeps the buffer's alignment for
+// an even stride.
+pub fn prompt_row_addr(addr: u64, stride: u64, row: u32) -> u64 {
+    addr + u64::from(row) * stride
 }
 
 /// The control in force for a lane: the live control with the request's own fields on top. A
@@ -177,6 +233,8 @@ pub fn frame(steering: &Steering, s: &StepJob, cells: &[Vec<SteerCell>], alpha_i
         mode: mode_word(mode),
         saturated,
         core_us,
+        applied: s.applied,
+        prompt: false,
     }
 }
 
@@ -242,6 +300,67 @@ fn run(steering: Arc<Steering>, setup: SteerSetup, core: Arc<Mutex<CoreLink>>, r
                 if !dead && l.lane.0 != fw::SM_OFF {
                     let off = Control { enabled: false, ..steering.control() };
                     dead = !tell(&mut c, l, lane, off, false);
+                }
+            }
+            Job::Prompt(pj) => {
+                let Some(l) = lanes.get_mut(pj.lane) else {
+                    let _ = pj.reply.send(None);
+                    continue;
+                };
+                if dead {
+                    let _ = pj.reply.send(None);
+                    continue;
+                }
+                // (one buffer: the trigger layer's rows. The other layers' cells of this answer
+                // are not readings of their layers and are not reported.) The row is named by its
+                // own address, as row 0: a prefill tile has more rows than a step's tensor, and
+                // the core takes row numbers of a step's tensor only.
+                let taps = vec![prompt_row_addr(pj.addr, pj.stride, pj.row); setup.layers as usize];
+                let alpha_in = l.model.alpha;
+                match setup.step(&mut c, &taps, pj.stride, &[0], pj.lane as u32, true) {
+                    Ok((step, ack)) => {
+                        let cell = step.cells.first().and_then(|r| r.get(trigger)).copied().unwrap_or_default();
+                        let (doses, fired) = replay(&mut l.model, &rule, &[cell.dot]);
+                        if !agrees(&l.model, &step) && !differed {
+                            differed = true;
+                            eprintln!("[nic] steering: the core's rule and the engine's model of it differ on lane {} at the prompt boundary", pj.lane);
+                        }
+                        let core_us = (f64::from(ack.value) / CORE_HZ * 1e6) as f32;
+                        let p = &steering.patch;
+                        let read = PromptRead { dot: p.reading(trigger, cell.dot), norm: p.norm(cell.norm), armed: step.armed, core_us };
+                        if let Some(t) = &pj.tap {
+                            // one row, the trigger layer's reading in its place among the layers
+                            let mut dot = vec![0.0; setup.layers as usize];
+                            let mut norm = vec![0.0; setup.layers as usize];
+                            dot[trigger] = read.dot;
+                            norm[trigger] = read.norm;
+                            t.push(Item::Steer(SteerFrame {
+                                step: 0,
+                                base: t.base(),
+                                gen_from: 0,
+                                dot: vec![dot],
+                                norm: vec![norm],
+                                alpha_in: dose_real(alpha_in),
+                                alpha: doses.iter().map(|&d| dose_real(d)).collect(),
+                                armed: step.armed,
+                                fired,
+                                fired_all: step.fired_all,
+                                rows_all: step.rows_all,
+                                mode: mode_word(l.lane.0),
+                                saturated: ack.extra,
+                                core_us,
+                                // the dose the reply begins with: mode auto's is this row's verdict
+                                applied: Some(if l.lane.0 == fw::SM_AUTO { crate::steer::verdict_dose(&steering.patch.rule, step.armed) } else { pj.applied }),
+                                prompt: true,
+                            }));
+                        }
+                        let _ = pj.reply.send(Some(read));
+                    }
+                    Err(e) => {
+                        eprintln!("[nic] steering: no reading of the prompt's last token on lane {} ({e}); the request runs as if the rule had not armed", pj.lane);
+                        dead = !c.may_work();
+                        let _ = pj.reply.send(None);
+                    }
                 }
             }
             Job::Step(s) => {
@@ -357,7 +476,7 @@ mod tests {
     #[test]
     fn a_frame_carries_real_numbers_for_every_row_and_layer() {
         let s = steering();
-        let job = StepJob { lane: 0, tap: None, launch: 0, ring: 2, step: 7, taps: vec![0, 0], stride: 48, rows: vec![0, 1], gen_from: 12, base: 0 };
+        let job = StepJob { lane: 0, tap: None, launch: 0, ring: 2, step: 7, taps: vec![0, 0], stride: 48, rows: vec![0, 1], gen_from: 12, base: 0, applied: Some(0.75) };
         let cells = vec![
             vec![SteerCell { dot: 1000, norm: 16 }, SteerCell { dot: -500, norm: 64 }],
             vec![SteerCell { dot: 0, norm: 0 }, SteerCell { dot: 250, norm: 4 }],
@@ -373,5 +492,21 @@ mod tests {
         assert_eq!((f.alpha_in, f.alpha.clone()), (0.0, vec![0.5, 1.0]));
         assert_eq!((f.armed, f.fired, f.fired_all, f.rows_all, f.mode, f.saturated, f.core_us), (true, 1, 3, 14, "auto", 2, 38.5));
         assert_eq!((mode_word(fw::SM_OFF), mode_word(fw::SM_MANUAL)), ("off", "manual"));
+        // the dose the step's projection ran with rides on the frame; a step frame is no prompt frame
+        assert_eq!((f.applied, f.prompt), (Some(0.75), false));
+    }
+
+    #[test]
+    fn the_prompt_row_is_named_by_its_own_address() {
+        // row 0 is the buffer's start; a later row lies whole rows further, inside a tile of
+        // more rows than a step's tensor has (the core takes no such row number)
+        assert_eq!(prompt_row_addr(0x1000, 7680, 0), 0x1000);
+        let rows = 256u64;
+        assert!(rows > fw::MAX_STEP_ROWS);
+        let last = prompt_row_addr(0x1000, 7680, (rows - 1) as u32);
+        assert_eq!(last, 0x1000 + 255 * 7680);
+        // the row the core reads (hidden * 2 bytes) ends at the buffer's end
+        assert_eq!(last + 3840 * 2, 0x1000 + rows * 7680);
+        assert_eq!(last % 4, 0);
     }
 }
