@@ -2,6 +2,8 @@
 
 Formal baseline of `Qwen4-35B-A3B` on one Intel Gaudi 2 HL-225 (`96 GiB` HBM2e, `2,450 GB/s` peak bandwidth, `48 MiB` SRAM, `4` MMEs, `24` TPCs, `8` eDMAs; vendor architecture specification, tier B) with BF16 and FP8 Wave MME routed-MoE lowering and DFlash2 speculative decoding on Gaudium `a4e4b431`.
 
+FP8 lane bindings, host PLE stalls, HC projection scheduling, and the small-width Wave planner after #377 are covered in the [decode follow-up](decode-follow-up.md).
+
 **Main findings:**
 
 1. **Why smoke checks reach ~251–262 tok/s while broad prompts average ~150–192 tok/s:** Real `T = 8` (`K = 7`) Wave MME cycle time on `a4e4b431` is **15.56–15.84 ms on device + 0.75–1.17 ms steady-state host gap = 16.31–17.01 ms/cycle** in BF16 (**15.68–15.91 ms + 0.94–1.19 ms = 16.62–17.37 ms/cycle** in FP8), not ~12.4 ms. The ~12.4 ms figure matches `K = 3` (`T = 4`: 11.72–11.80 ms device + 0.50–0.92 ms gap = **12.25–12.84 ms/cycle**). At 16.31 ms/cycle, reaching 251–262 tok/s requires `AL ≈ 4.1–4.3` (reproduced on `json_extract`: `AL = 4.11` → **251.0 tok/s** at `B = 1`, `AL = 4.35` → **231.1 tok/s** at `B = 2` including first-use wave-map parse, or 266.9 tok/s steady-state). Across `T = 8`, 2.01 ms (BF16) to 2.70 ms (FP8) per cycle is pure 0-engine intra-step Synapse ECB bubble idle, 0.93–0.97 ms is the `L#_mw_plan` Wave MME TPC planner, and MME‖TPC overlap is only 1.1–2.0%.
