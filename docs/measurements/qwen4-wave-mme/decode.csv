@@ -1,0 +1,175 @@
+harness,precision,parallel,method,category,prompt_tag,pair,prompt_tokens,completion_tokens,ttft_ms,compile_ms,ttft_clean_ms,decode_s,total_s,decode_tok_s,wall_e2e_tok_s,wall_clean_tok_s,cycles,ms_per_cycle,al,drafted,accepted,widths,pair_wall_s,pair_agg_wall_tok_s,status
+serve,bf16,1,dflash2_1_3_7,cat3_prose_reason,zh_explain,,41,512,71.4,0.0,71.4,3.5282,3.6003,144.83,142.21,142.21,345,10.23,1.480,427,166,"K=1 x306, K=3 x38, K=7 x1",,,ok
+serve,bf16,1,dflash2_1_3_7,cat3_prose_reason,zh_essay,,37,512,235.0,157.5,77.5,4.3094,4.5447,118.58,112.66,116.70,409,10.54,1.250,461,102,"K=1 x387, K=3 x20, K=7 x2",,,ok
+serve,bf16,1,dflash2_1_3_7,cat3_prose_reason,en_essay,,37,512,71.5,0.0,71.5,3.7696,3.8414,135.56,133.28,133.28,340,11.09,1.500,450,172,"K=1 x287, K=3 x52, K=7 x1",,,ok
+serve,bf16,1,dflash2_1_3_7,cat3_prose_reason,en_science,,42,512,79.1,0.0,79.1,3.5126,3.5920,145.48,142.54,142.54,316,11.12,1.620,440,195,"K=1 x256, K=3 x59, K=7 x1",,,ok
+serve,bf16,1,dflash2_1_3_7,cat2_code_math,py_code,,51,512,457.1,344.8,112.3,2.6938,3.1512,189.70,162.48,182.44,204,13.21,2.500,656,309,"K=1 x0, K=3 x193, K=7 x11",,,ok
+serve,bf16,1,dflash2_1_3_7,cat2_code_math,go_code,,56,512,86.2,0.0,86.2,2.6581,2.7446,192.24,186.55,186.55,201,13.22,2.540,641,311,"K=1 x1, K=3 x190, K=7 x10",,,ok
+serve,bf16,1,dflash2_1_3_7,cat1_structured,ts_react,,50,512,86.2,0.0,86.2,2.8075,2.8940,182.01,176.92,176.92,212,13.24,2.410,686,299,"K=1 x1, K=3 x198, K=7 x13",,,ok
+serve,bf16,1,dflash2_1_3_7,cat2_code_math,code_review,,105,512,942.7,798.4,144.3,2.9275,3.8704,174.55,132.29,166.67,222,13.19,2.300,708,289,"K=1 x1, K=3 x210, K=7 x11",,,ok
+serve,bf16,1,dflash2_1_3_7,cat2_code_math,math,,90,512,111.6,0.0,111.6,2.6730,2.7849,191.17,183.85,183.85,180,14.85,2.840,804,332,"K=1 x0, K=3 x114, K=7 x66",,,ok
+serve,bf16,1,dflash2_1_3_7,cat3_prose_reason,translate,,249,322,17981.3,17784.7,196.6,1.8598,19.8414,172.60,16.23,156.56,140,13.29,2.290,422,181,"K=1 x1, K=3 x138, K=7 x1",,,ok
+serve,bf16,1,dflash2_1_3_7,cat3_prose_reason,summarize,,661,386,11891.6,11706.4,185.2,3.0313,14.9232,127.01,25.87,120.00,266,11.40,1.450,374,119,"K=1 x214, K=3 x51, K=7 x1",,,ok
+serve,bf16,1,dflash2_1_3_7,cat1_structured,json_extract,,113,149,142.5,0.0,142.5,0.5897,0.7325,250.98,203.41,203.41,36,16.38,4.110,212,114,"K=1 x0, K=3 x10, K=7 x26",,,ok
+serve,bf16,1,dflash2_1_3_7,cat1_structured,md_table,,51,512,93.8,0.0,93.8,3.0455,3.1395,167.79,163.08,163.08,228,13.36,2.240,702,283,"K=1 x1, K=3 x222, K=7 x5",,,ok
+serve,bf16,1,dflash2_1_3_7,cat3_prose_reason,think_logic,,67,512,81.1,0.0,81.1,3.6236,3.7050,141.02,138.19,138.19,295,12.28,1.730,647,217,"K=1 x123, K=3 x170, K=7 x2",,,ok
+serve,bf16,1,dflash2_1_3_7,cat1_structured,repeat,,204,501,136.7,0.0,136.7,3.8622,4.0093,129.46,124.96,124.96,359,10.79,1.390,395,142,"K=1 x343, K=3 x15, K=7 x1",,,ok
+serve,bf16,1,k0_bare,cat3_prose_reason,zh_explain,,41,512,69.3,0.0,69.3,4.0161,4.0857,127.24,125.32,125.32,511,7.86,1.000,0,0,,,,ok
+serve,bf16,1,k0_bare,cat3_prose_reason,zh_essay,,37,512,65.2,0.0,65.2,4.0140,4.0794,127.30,125.51,125.51,511,7.86,1.000,0,0,,,,ok
+serve,bf16,1,k0_bare,cat3_prose_reason,en_essay,,37,512,65.4,0.0,65.4,4.0143,4.0801,127.29,125.49,125.49,511,7.86,1.000,0,0,,,,ok
+serve,bf16,1,k0_bare,cat3_prose_reason,en_science,,42,512,77.3,0.0,77.3,4.0154,4.0930,127.26,125.09,125.09,511,7.86,1.000,0,0,,,,ok
+serve,bf16,1,k0_bare,cat2_code_math,py_code,,51,512,90.8,0.0,90.8,4.0156,4.1067,127.25,124.67,124.67,511,7.86,1.000,0,0,,,,ok
+serve,bf16,1,k0_bare,cat2_code_math,go_code,,56,512,83.7,0.0,83.7,4.0155,4.0995,127.26,124.89,124.89,511,7.86,1.000,0,0,,,,ok
+serve,bf16,1,k0_bare,cat1_structured,ts_react,,50,512,83.4,0.0,83.4,4.0150,4.0987,127.27,124.92,124.92,511,7.86,1.000,0,0,,,,ok
+serve,bf16,1,k0_bare,cat2_code_math,code_review,,105,512,116.8,0.0,116.8,4.0191,4.1362,127.14,123.79,123.79,511,7.87,1.000,0,0,,,,ok
+serve,bf16,1,k0_bare,cat2_code_math,math,,90,512,107.6,0.0,107.6,4.0175,4.1254,127.19,124.11,124.11,511,7.86,1.000,0,0,,,,ok
+serve,bf16,1,k0_bare,cat3_prose_reason,translate,,249,322,190.9,0.0,190.9,2.5148,2.7138,127.64,118.65,118.65,321,7.86,1.000,0,0,,,,ok
+serve,bf16,1,k0_bare,cat3_prose_reason,summarize,,661,386,185.0,0.0,185.0,3.0186,3.2117,127.54,120.19,120.19,385,7.86,1.000,0,0,,,,ok
+serve,bf16,1,k0_bare,cat1_structured,json_extract,,113,149,124.7,0.0,124.7,1.1549,1.2877,128.15,115.71,115.71,148,7.86,1.000,0,0,,,,ok
+serve,bf16,1,k0_bare,cat1_structured,md_table,,51,512,90.7,0.0,90.7,4.0179,4.1088,127.18,124.61,124.61,511,7.86,1.000,0,0,,,,ok
+serve,bf16,1,k0_bare,cat3_prose_reason,think_logic,,67,512,78.7,0.0,78.7,4.0188,4.0977,127.15,124.95,124.95,511,7.86,1.000,0,0,,,,ok
+serve,bf16,1,k0_bare,cat1_structured,repeat,,204,501,135.0,0.0,135.0,3.9343,4.0774,127.09,122.87,122.87,500,7.88,1.000,0,0,,,,ok
+serve,bf16,2,dflash2_1_3_7,cat3_prose_reason,zh_explain,,41,512,68.3,0.0,68.3,3.5074,3.5759,145.69,143.18,143.18,350,10.02,1.460,356,161,,,,ok
+serve,bf16,2,dflash2_1_3_7,cat3_prose_reason,zh_essay,,37,512,118.2,0.0,118.2,4.1571,4.2755,122.92,119.75,119.75,411,10.11,1.243,423,100,,,,ok
+serve,bf16,2,dflash2_1_3_7,cat3_prose_reason,en_essay,,37,512,60.8,0.0,60.8,3.6120,3.6730,141.47,139.40,139.40,348,10.38,1.468,378,164,,,,ok
+serve,bf16,2,dflash2_1_3_7,cat3_prose_reason,en_science,,42,512,72.4,0.0,72.4,3.4621,3.5346,147.60,144.85,144.85,328,10.56,1.558,352,183,,,,ok
+serve,bf16,2,dflash2_1_3_7,cat2_code_math,py_code,,51,512,154.0,0.0,154.0,3.1700,3.3242,161.20,154.02,154.02,300,10.57,1.703,330,211,,,,ok
+serve,bf16,2,dflash2_1_3_7,cat2_code_math,go_code,,56,512,82.2,0.0,82.2,3.1250,3.2074,163.52,159.63,159.63,250,12.50,2.044,628,262,,,,ok
+serve,bf16,2,dflash2_1_3_7,cat1_structured,ts_react,,50,512,79.6,0.0,79.6,3.2565,3.3363,156.92,153.46,153.46,297,10.96,1.721,327,214,,,,ok
+serve,bf16,2,dflash2_1_3_7,cat2_code_math,code_review,,105,512,157.0,0.0,157.0,3.2670,3.4241,156.41,149.53,149.53,308,10.61,1.659,320,204,,,,ok
+serve,bf16,2,dflash2_1_3_7,cat2_code_math,math,,90,512,108.6,0.0,108.6,3.1251,3.2338,163.51,158.33,158.33,297,10.52,1.721,315,215,,,,ok
+serve,bf16,2,dflash2_1_3_7,cat3_prose_reason,translate,,249,322,207.2,0.0,207.2,2.1360,2.3472,150.28,137.18,137.18,190,11.24,1.689,202,131,,,,ok
+serve,bf16,2,dflash2_1_3_7,cat3_prose_reason,summarize,,661,386,278.4,0.0,278.4,2.8323,3.1155,135.93,123.90,123.90,272,10.41,1.415,290,113,,,,ok
+serve,bf16,2,dflash2_1_3_7,cat1_structured,json_extract,,113,149,124.5,0.0,124.5,0.6403,0.7652,231.14,194.72,194.72,34,18.83,4.353,238,116,,,,ok
+serve,bf16,2,dflash2_1_3_7,cat1_structured,md_table,,51,512,87.1,0.0,87.1,3.1774,3.2646,160.82,156.83,156.83,307,10.35,1.664,319,204,,,,ok
+serve,bf16,2,dflash2_1_3_7,cat3_prose_reason,think_logic,,67,512,74.6,0.0,74.6,3.5202,3.5950,145.16,142.42,142.42,335,10.51,1.525,353,177,,,,ok
+serve,bf16,2,dflash2_1_3_7,cat1_structured,repeat,,204,501,134.2,0.0,134.2,3.7508,3.8954,133.30,128.61,128.61,359,10.48,1.393,371,142,,,,ok
+serve,bf16,2,dflash2_1_3_7,pair,pair:py_code,py_code+zh_essay,51,512,213.1,0.0,213.1,4.3958,4.6091,116.25,111.08,111.08,301,14.60,1.698,307,210,,5.654,181.13,ok
+serve,bf16,2,dflash2_1_3_7,pair,pair:zh_essay,py_code+zh_essay,37,512,99.8,0.0,99.8,5.5528,5.6528,92.03,90.57,90.57,411,13.51,1.243,423,100,,5.654,181.13,ok
+serve,bf16,2,dflash2_1_3_7,pair,pair:en_essay,en_essay+summarize,37,512,62.6,0.0,62.6,4.5313,4.5941,112.77,111.45,111.45,349,12.98,1.464,361,163,,4.595,195.42,ok
+serve,bf16,2,dflash2_1_3_7,pair,pair:summarize,en_essay+summarize,661,386,465.0,0.0,465.0,3.5563,4.0214,108.26,95.99,95.99,273,13.03,1.410,273,112,,4.595,195.42,ok
+serve,bf16,2,dflash2_1_3_7,pair,pair:ts_react,ts_react+math,50,512,81.2,0.0,81.2,4.0288,4.1102,126.84,124.57,124.57,295,13.66,1.732,337,216,,4.260,240.37,ok
+serve,bf16,2,dflash2_1_3_7,pair,pair:math,ts_react+math,90,512,352.0,0.0,352.0,3.9075,4.2597,130.77,120.20,120.20,296,13.20,1.726,320,217,,4.260,240.37,ok
+serve,bf16,2,k0_bare,cat3_prose_reason,zh_explain,,41,512,62.4,0.0,62.4,3.9791,4.0417,128.42,126.68,126.68,511,7.79,1.000,0,0,,,,ok
+serve,bf16,2,k0_bare,cat3_prose_reason,zh_essay,,37,512,58.4,0.0,58.4,3.9722,4.0308,128.64,127.02,127.02,511,7.77,1.000,0,0,,,,ok
+serve,bf16,2,k0_bare,cat3_prose_reason,en_essay,,37,512,58.6,0.0,58.6,3.9747,4.0335,128.56,126.94,126.94,511,7.78,1.000,0,0,,,,ok
+serve,bf16,2,k0_bare,cat3_prose_reason,en_science,,42,512,69.6,0.0,69.6,3.9795,4.0492,128.41,126.44,126.44,511,7.79,1.000,0,0,,,,ok
+serve,bf16,2,k0_bare,cat2_code_math,py_code,,51,512,83.9,0.0,83.9,3.9750,4.0591,128.55,126.14,126.14,511,7.78,1.000,0,0,,,,ok
+serve,bf16,2,k0_bare,cat2_code_math,go_code,,56,512,77.1,0.0,77.1,3.9742,4.0515,128.58,126.37,126.37,511,7.78,1.000,0,0,,,,ok
+serve,bf16,2,k0_bare,cat1_structured,ts_react,,50,512,76.7,0.0,76.7,3.9747,4.0517,128.56,126.37,126.37,511,7.78,1.000,0,0,,,,ok
+serve,bf16,2,k0_bare,cat2_code_math,code_review,,105,512,110.6,0.0,110.6,3.9797,4.0905,128.40,125.17,125.17,511,7.79,1.000,0,0,,,,ok
+serve,bf16,2,k0_bare,cat2_code_math,math,,90,512,101.1,0.0,101.1,3.9765,4.0777,128.51,125.56,125.56,511,7.78,1.000,0,0,,,,ok
+serve,bf16,2,k0_bare,cat3_prose_reason,translate,,249,322,184.6,0.0,184.6,2.4940,2.6866,128.71,119.85,119.85,321,7.79,1.000,0,0,,,,ok
+serve,bf16,2,k0_bare,cat3_prose_reason,summarize,,661,386,180.7,0.0,180.7,2.9873,3.1760,128.88,121.54,121.54,385,7.78,1.000,0,0,,,,ok
+serve,bf16,2,k0_bare,cat1_structured,json_extract,,113,149,118.5,0.0,118.5,1.1442,1.2707,129.34,117.26,117.26,148,7.78,1.000,0,0,,,,ok
+serve,bf16,2,k0_bare,cat1_structured,md_table,,51,512,83.8,0.0,83.8,3.9761,4.0600,128.52,126.11,126.11,511,7.78,1.000,0,0,,,,ok
+serve,bf16,2,k0_bare,cat3_prose_reason,think_logic,,67,512,72.6,0.0,72.6,3.9739,4.0466,128.59,126.53,126.53,511,7.78,1.000,0,0,,,,ok
+serve,bf16,2,k0_bare,cat1_structured,repeat,,204,501,128.2,0.0,128.2,3.8838,4.0199,128.74,124.63,124.63,500,7.78,1.000,0,0,,,,ok
+serve,bf16,2,k0_bare,pair,pair:py_code,py_code+zh_essay,51,512,232.5,0.0,232.5,5.0548,5.2875,101.09,96.83,96.83,511,9.89,1.000,0,0,,5.288,193.65,ok
+serve,bf16,2,k0_bare,pair,pair:zh_essay,py_code+zh_essay,37,512,60.0,0.0,60.0,5.1408,5.2010,99.40,98.44,98.44,511,10.06,1.000,0,0,,5.288,193.65,ok
+serve,bf16,2,k0_bare,pair,pair:en_essay,en_essay+summarize,37,512,60.7,0.0,60.7,4.9152,4.9762,103.96,102.89,102.89,511,9.62,1.000,0,0,,4.976,180.45,ok
+serve,bf16,2,k0_bare,pair,pair:summarize,en_essay+summarize,661,386,432.2,0.0,432.2,3.7370,4.1791,103.02,92.36,92.36,385,9.73,1.000,0,0,,4.976,180.45,ok
+serve,bf16,2,k0_bare,pair,pair:ts_react,ts_react+math,50,512,78.4,0.0,78.4,5.0538,5.1324,101.11,99.76,99.76,511,9.89,1.000,0,0,,5.242,195.33,ok
+serve,bf16,2,k0_bare,pair,pair:math,ts_react+math,90,512,291.4,0.0,291.4,4.9504,5.2420,103.22,97.67,97.67,511,9.69,1.000,0,0,,5.242,195.33,ok
+serve,fp8,1,dflash2_1_3_7,cat3_prose_reason,zh_explain,,41,512,71.8,0.0,71.8,3.6080,3.6801,141.63,139.13,139.13,329,10.97,1.550,489,183,"K=1 x251, K=3 x77, K=7 x1",,,ok
+serve,fp8,1,dflash2_1_3_7,cat3_prose_reason,zh_essay,,37,512,274.2,194.7,79.5,4.5665,4.8410,111.90,105.76,110.20,400,11.42,1.280,470,111,"K=1 x369, K=3 x29, K=7 x2",,,ok
+serve,fp8,1,dflash2_1_3_7,cat3_prose_reason,en_essay,,37,512,81.5,0.0,81.5,3.8625,3.9443,132.30,129.81,129.81,336,11.50,1.520,398,176,"K=1 x307, K=3 x28, K=7 x1",,,ok
+serve,fp8,1,dflash2_1_3_7,cat3_prose_reason,en_science,,42,387,79.5,0.0,79.5,2.7582,2.8489,139.95,135.84,135.84,239,11.59,1.620,339,148,"K=1 x191, K=3 x47, K=7 x1",,,ok
+serve,fp8,1,dflash2_1_3_7,cat2_code_math,py_code,,51,512,509.6,395.9,113.7,2.8056,3.3155,182.13,154.43,175.37,202,13.89,2.530,646,309,"K=1 x0, K=3 x192, K=7 x10",,,ok
+serve,fp8,1,dflash2_1_3_7,cat2_code_math,go_code,,56,512,86.2,0.0,86.2,2.8095,2.8959,181.88,176.80,176.80,209,13.44,2.440,657,303,"K=1 x1, K=3 x200, K=7 x8",,,ok
+serve,fp8,1,dflash2_1_3_7,cat1_structured,ts_react,,50,512,86.9,0.0,86.9,2.8004,2.8875,182.47,177.32,177.32,206,13.59,2.480,644,305,"K=1 x1, K=3 x198, K=7 x7",,,ok
+serve,fp8,1,dflash2_1_3_7,cat2_code_math,code_review,,105,512,1060.9,913.2,147.7,3.2365,4.2978,157.89,119.13,151.27,235,13.77,2.170,707,276,"K=1 x1, K=3 x233, K=7 x1",,,ok
+serve,fp8,1,dflash2_1_3_7,cat2_code_math,math,,90,512,112.9,0.0,112.9,2.5810,2.6942,197.99,190.04,190.04,184,14.03,2.780,622,327,"K=1 x1, K=3 x165, K=7 x18",,,ok
+serve,fp8,1,dflash2_1_3_7,cat3_prose_reason,translate,,249,380,292500.7,292283.3,217.4,2.4687,294.9697,153.52,1.29,141.45,164,15.05,2.310,492,217,"K=1 x0, K=3 x164, K=7 x0",,,ok
+serve,fp8,1,dflash2_1_3_7,cat3_prose_reason,summarize,,661,417,239.9,25.8,214.1,3.9637,4.2150,104.95,98.93,99.54,303,13.12,1.370,391,114,"K=1 x261, K=3 x41, K=7 x1",,,ok
+serve,fp8,1,dflash2_1_3_7,cat1_structured,json_extract,,113,149,128.4,0.0,128.4,0.7614,0.9028,194.37,165.04,165.04,42,18.43,3.520,226,108,"K=1 x0, K=3 x17, K=7 x25",,,ok
+serve,fp8,1,dflash2_1_3_7,cat1_structured,md_table,,51,512,94.2,0.0,94.2,3.6344,3.7288,140.60,137.31,137.31,238,15.27,2.150,728,275,"K=1 x1, K=3 x233, K=7 x4",,,ok
+serve,fp8,1,dflash2_1_3_7,cat3_prose_reason,think_logic,,67,512,82.8,0.0,82.8,4.1153,4.1988,124.17,121.94,121.94,284,14.49,1.800,704,228,"K=1 x76, K=3 x207, K=7 x1",,,ok
+serve,fp8,1,dflash2_1_3_7,cat1_structured,repeat,,204,501,155.8,0.0,155.8,4.4926,4.6488,111.29,107.77,107.77,358,12.55,1.400,396,142,"K=1 x341, K=3 x16, K=7 x1",,,ok
+serve,fp8,1,k0_bare,cat3_prose_reason,zh_explain,,41,512,70.2,0.0,70.2,4.1214,4.1919,123.99,122.14,122.14,511,8.07,1.000,0,0,,,,ok
+serve,fp8,1,k0_bare,cat3_prose_reason,zh_essay,,37,512,66.0,0.0,66.0,4.1201,4.1864,124.03,122.30,122.30,511,8.06,1.000,0,0,,,,ok
+serve,fp8,1,k0_bare,cat3_prose_reason,en_essay,,37,512,66.4,0.0,66.4,4.1203,4.1870,124.02,122.28,122.28,511,8.06,1.000,0,0,,,,ok
+serve,fp8,1,k0_bare,cat3_prose_reason,en_science,,42,387,78.1,0.0,78.1,3.1041,3.1906,124.35,121.29,121.29,386,8.06,1.000,0,0,,,,ok
+serve,fp8,1,k0_bare,cat2_code_math,py_code,,51,512,91.5,0.0,91.5,4.1230,4.2149,123.94,121.47,121.47,511,8.07,1.000,0,0,,,,ok
+serve,fp8,1,k0_bare,cat2_code_math,go_code,,56,512,84.2,0.0,84.2,4.1297,4.2142,123.74,121.49,121.49,511,8.08,1.000,0,0,,,,ok
+serve,fp8,1,k0_bare,cat1_structured,ts_react,,50,512,84.3,0.0,84.3,4.1209,4.2055,124.00,121.75,121.75,511,8.06,1.000,0,0,,,,ok
+serve,fp8,1,k0_bare,cat2_code_math,code_review,,105,512,118.7,0.0,118.7,4.1214,4.2405,123.99,120.74,120.74,511,8.07,1.000,0,0,,,,ok
+serve,fp8,1,k0_bare,cat2_code_math,math,,90,512,109.1,0.0,109.1,4.1240,4.2334,123.91,120.94,120.94,511,8.07,1.000,0,0,,,,ok
+serve,fp8,1,k0_bare,cat3_prose_reason,translate,,249,380,210.5,0.0,210.5,3.0487,3.2676,124.31,116.29,116.29,379,8.07,1.000,0,0,,,,ok
+serve,fp8,1,k0_bare,cat3_prose_reason,summarize,,661,417,213.9,0.0,213.9,3.3533,3.5756,124.06,116.62,116.62,416,8.08,1.000,0,0,,,,ok
+serve,fp8,1,k0_bare,cat1_structured,json_extract,,113,149,126.7,0.0,126.7,1.1861,1.3212,124.78,112.78,112.78,148,8.07,1.000,0,0,,,,ok
+serve,fp8,1,k0_bare,cat1_structured,md_table,,51,512,91.2,0.0,91.2,4.1256,4.2171,123.86,121.41,121.41,511,8.07,1.000,0,0,,,,ok
+serve,fp8,1,k0_bare,cat3_prose_reason,think_logic,,67,512,80.6,0.0,80.6,4.1214,4.2023,123.99,121.84,121.84,511,8.07,1.000,0,0,,,,ok
+serve,fp8,1,k0_bare,cat1_structured,repeat,,204,501,153.4,0.0,153.4,4.0251,4.1869,124.22,119.66,119.66,500,8.07,1.000,0,0,,,,ok
+serve,fp8,2,dflash2_1_3_7,cat3_prose_reason,zh_explain,,41,512,71.5,0.0,71.5,3.6558,3.7275,139.78,137.36,137.36,350,10.45,1.460,362,162,,,,ok
+serve,fp8,2,dflash2_1_3_7,cat3_prose_reason,zh_essay,,37,512,142.7,0.0,142.7,4.2146,4.3576,121.25,117.50,117.50,400,10.54,1.278,412,111,,,,ok
+serve,fp8,2,dflash2_1_3_7,cat3_prose_reason,en_essay,,37,512,61.1,0.0,61.1,3.6334,3.6947,140.64,138.58,138.58,339,10.72,1.507,351,173,,,,ok
+serve,fp8,2,dflash2_1_3_7,cat3_prose_reason,en_science,,42,387,72.8,0.0,72.8,2.7862,2.8698,138.54,134.85,134.85,244,11.46,1.582,334,143,,,,ok
+serve,fp8,2,dflash2_1_3_7,cat2_code_math,py_code,,51,512,470.5,0.0,470.5,3.4154,3.8861,149.62,131.75,131.75,298,11.46,1.715,310,213,,,,ok
+serve,fp8,2,dflash2_1_3_7,cat2_code_math,go_code,,56,512,79.2,0.0,79.2,3.3219,3.4012,153.83,150.54,150.54,266,12.49,1.921,566,246,,,,ok
+serve,fp8,2,dflash2_1_3_7,cat1_structured,ts_react,,50,512,86.8,0.0,86.8,3.1039,3.1908,164.63,160.46,160.46,259,11.98,1.973,637,252,,,,ok
+serve,fp8,2,dflash2_1_3_7,cat2_code_math,code_review,,105,512,618.3,0.0,618.3,3.2661,3.8846,156.45,131.80,131.80,277,11.79,1.845,631,234,,,,ok
+serve,fp8,2,dflash2_1_3_7,cat2_code_math,math,,90,512,113.0,0.0,113.0,2.8143,2.9277,181.57,174.88,174.88,220,12.79,2.323,712,294,,,,ok
+serve,fp8,2,dflash2_1_3_7,cat3_prose_reason,translate,,249,380,145915.3,145665.3,250.0,2.3370,148.2525,162.18,2.56,146.88,221,10.58,1.715,233,158,,,,ok
+serve,fp8,2,dflash2_1_3_7,cat3_prose_reason,summarize,,661,417,211553.3,211303.3,250.0,3.2636,214.8276,127.47,1.94,118.32,308,10.63,1.351,326,109,,,,ok
+serve,fp8,2,dflash2_1_3_7,cat1_structured,json_extract,,113,149,129.5,0.0,129.5,0.6145,0.7442,240.83,200.21,200.21,37,16.61,4.000,259,113,,,,ok
+serve,fp8,2,dflash2_1_3_7,cat1_structured,md_table,,51,512,87.3,0.0,87.3,3.3604,3.4478,152.07,148.50,148.50,314,10.70,1.627,338,197,,,,ok
+serve,fp8,2,dflash2_1_3_7,cat3_prose_reason,think_logic,,67,512,77.2,0.0,77.2,3.6109,3.6883,141.51,138.82,138.82,335,10.78,1.525,347,177,,,,ok
+serve,fp8,2,dflash2_1_3_7,cat1_structured,repeat,,204,501,149.9,0.0,149.9,3.8275,3.9776,130.63,125.96,125.96,358,10.69,1.397,376,142,,,,ok
+serve,fp8,2,dflash2_1_3_7,pair,pair:py_code,py_code+zh_essay,51,512,267.3,0.0,267.3,4.3391,4.6066,117.77,111.14,111.14,297,14.61,1.721,303,214,,5.579,183.53,ok
+serve,fp8,2,dflash2_1_3_7,pair,pair:zh_essay,py_code+zh_essay,37,512,62.7,0.0,62.7,5.5162,5.5791,92.64,91.77,91.77,400,13.79,1.278,418,111,,5.579,183.53,ok
+serve,fp8,2,dflash2_1_3_7,pair,pair:en_essay,en_essay+summarize,37,512,63.2,0.0,63.2,4.5372,4.6006,112.62,111.29,111.29,339,13.38,1.507,351,173,,4.601,201.92,ok
+serve,fp8,2,dflash2_1_3_7,pair,pair:summarize,en_essay+summarize,661,417,524.9,0.0,524.9,3.9682,4.5063,104.83,92.54,92.54,308,12.93,1.351,308,109,,4.601,201.92,ok
+serve,fp8,2,dflash2_1_3_7,pair,pair:ts_react,ts_react+math,50,512,99.8,0.0,99.8,3.8392,3.9392,133.10,129.98,129.98,286,13.42,1.787,340,225,,4.039,253.52,ok
+serve,fp8,2,dflash2_1_3_7,pair,pair:math,ts_react+math,90,512,356.6,0.0,356.6,3.6821,4.0388,138.78,126.77,126.77,283,13.01,1.806,319,231,,4.039,253.52,ok
+serve,fp8,2,k0_bare,cat3_prose_reason,zh_explain,,18,0,,,,,,,,,,,,,,,,,error: recipe g_q4_bstep_B1_C1_fp8_mmew: no buffer for tensor 's0_L3_core_cs'
+serve,fp8,2,k0_bare,cat3_prose_reason,zh_essay,,14,0,,,,,,,,,,,,,,,,,error: recipe g_q4_bstep_B1_C1_fp8_mmew: no buffer for tensor 's0_L3_core_cs'
+serve,fp8,2,k0_bare,cat3_prose_reason,en_essay,,14,0,,,,,,,,,,,,,,,,,error: recipe g_q4_bstep_B1_C1_fp8_mmew: no buffer for tensor 's0_L3_core_cs'
+serve,fp8,2,k0_bare,cat3_prose_reason,en_science,,19,0,,,,,,,,,,,,,,,,,error: recipe g_q4_bstep_B1_C1_fp8_mmew: no buffer for tensor 's0_L3_core_cs'
+serve,fp8,2,k0_bare,cat2_code_math,py_code,,28,0,,,,,,,,,,,,,,,,,error: recipe g_q4_bstep_B1_C1_fp8_mmew: no buffer for tensor 's0_L3_core_cs'
+serve,fp8,2,k0_bare,cat2_code_math,go_code,,33,0,,,,,,,,,,,,,,,,,error: recipe g_q4_bstep_B1_C1_fp8_mmew: no buffer for tensor 's0_L3_core_cs'
+serve,fp8,2,k0_bare,cat1_structured,ts_react,,27,0,,,,,,,,,,,,,,,,,error: recipe g_q4_bstep_B1_C1_fp8_mmew: no buffer for tensor 's0_L3_core_cs'
+serve,fp8,2,k0_bare,cat2_code_math,code_review,,82,0,,,,,,,,,,,,,,,,,error: recipe g_q4_bstep_B1_C1_fp8_mmew: no buffer for tensor 's0_L3_core_cs'
+serve,fp8,2,k0_bare,cat2_code_math,math,,67,0,,,,,,,,,,,,,,,,,error: recipe g_q4_bstep_B1_C1_fp8_mmew: no buffer for tensor 's0_L3_core_cs'
+serve,fp8,2,k0_bare,cat3_prose_reason,translate,,226,0,,,,,,,,,,,,,,,,,error: recipe g_q4_bstep_B1_C1_fp8_mmew: no buffer for tensor 's0_L3_core_cs'
+serve,fp8,2,k0_bare,cat3_prose_reason,summarize,,638,0,,,,,,,,,,,,,,,,,error: recipe g_q4_bstep_B1_C1_fp8_mmew: no buffer for tensor 's0_L3_core_cs'
+serve,fp8,2,k0_bare,cat1_structured,json_extract,,90,0,,,,,,,,,,,,,,,,,error: recipe g_q4_bstep_B1_C1_fp8_mmew: no buffer for tensor 's0_L3_core_cs'
+serve,fp8,2,k0_bare,cat1_structured,md_table,,28,0,,,,,,,,,,,,,,,,,error: recipe g_q4_bstep_B1_C1_fp8_mmew: no buffer for tensor 's0_L3_core_cs'
+serve,fp8,2,k0_bare,cat3_prose_reason,think_logic,,45,0,,,,,,,,,,,,,,,,,error: recipe g_q4_bstep_B1_C1_fp8_mmew: no buffer for tensor 's0_L3_core_cs'
+serve,fp8,2,k0_bare,cat1_structured,repeat,,181,0,,,,,,,,,,,,,,,,,error: recipe g_q4_bstep_B1_C1_fp8_mmew: no buffer for tensor 's0_L3_core_cs'
+serve,fp8,2,k0_bare,pair,pair:py_code,py_code+zh_essay,,0,,,,,,,,,,,,,,,,,error: recipe g_q4_bstep_B1_C1_fp8_mmew: no buffer for tensor 's0_L3_core_cs'
+serve,fp8,2,k0_bare,pair,pair:zh_essay,py_code+zh_essay,,0,,,,,,,,,,,,,,,,,error: recipe g_q4_bstep_B1_C1_fp8_mmew: no buffer for tensor 's0_L3_core_cs'
+serve,fp8,2,k0_bare,pair,pair:en_essay,en_essay+summarize,,0,,,,,,,,,,,,,,,,,error: recipe g_q4_bstep_B1_C1_fp8_mmew: no buffer for tensor 's0_L3_core_cs'
+serve,fp8,2,k0_bare,pair,pair:summarize,en_essay+summarize,,0,,,,,,,,,,,,,,,,,error: recipe g_q4_bstep_B1_C1_fp8_mmew: no buffer for tensor 's0_L3_core_cs'
+serve,fp8,2,k0_bare,pair,pair:ts_react,ts_react+math,,0,,,,,,,,,,,,,,,,,error: recipe g_q4_bstep_B1_C1_fp8_mmew: no buffer for tensor 's0_L3_core_cs'
+serve,fp8,2,k0_bare,pair,pair:math,ts_react+math,,0,,,,,,,,,,,,,,,,,error: recipe g_q4_bstep_B1_C1_fp8_mmew: no buffer for tensor 's0_L3_core_cs'
+generate,bf16,1,k7_fixed,cat1_structured,cat1_json,,173,512,191.2,33.9,157.3,3.5281,3.7193,144.80,137.66,138.93,179,19.71,2.850,1253,333,K=7 x179,,,ok
+generate,bf16,1,k7_fixed,cat1_structured,cat1_table,,116,512,231.6,60.5,171.1,3.0191,3.2507,169.30,157.50,160.49,157,19.23,3.250,1099,356,K=7 x157,,,ok
+generate,bf16,1,k7_fixed,cat2_code_math,cat2_rust,,127,512,220.3,0.0,220.3,3.6072,3.8275,141.60,133.77,133.77,182,19.82,2.810,1274,331,K=7 x182,,,ok
+generate,bf16,1,k7_fixed,cat2_code_math,cat2_pymath,,97,512,104.0,0.0,104.0,3.2458,3.3498,157.40,152.85,152.85,161,20.16,3.170,1127,350,K=7 x161,,,ok
+generate,bf16,1,k7_fixed,cat3_prose_reason,cat3_prose,,80,512,79.6,0.0,79.6,5.6420,5.7216,90.60,89.49,89.49,280,20.15,1.820,1960,231,K=7 x280,,,ok
+generate,bf16,1,k7_fixed_r2,cat1_structured,cat1_json,,173,512,190.7,33.8,156.9,3.6033,3.7940,141.80,134.95,136.16,179,20.13,2.850,1253,333,K=7 x179,,,ok
+generate,bf16,1,k7_fixed_r2,cat1_structured,cat1_table,,116,512,196.6,25.6,171.0,3.0097,3.2063,169.80,159.69,160.97,157,19.17,3.250,1099,356,K=7 x157,,,ok
+generate,bf16,1,k7_fixed_r2,cat2_code_math,cat2_rust,,127,512,168.6,0.0,168.6,3.6200,3.7886,141.20,135.14,135.14,182,19.89,2.810,1274,331,K=7 x182,,,ok
+generate,bf16,1,k7_fixed_r2,cat2_code_math,cat2_pymath,,97,512,103.9,0.0,103.9,3.1894,3.2933,160.20,155.47,155.47,161,19.81,3.170,1127,350,K=7 x161,,,ok
+generate,bf16,1,k7_fixed_r2,cat3_prose_reason,cat3_prose,,80,512,79.6,0.0,79.6,5.5076,5.5872,92.80,91.64,91.64,280,19.67,1.820,1960,231,K=7 x280,,,ok
+generate,bf16,1,dflash2_1_3_7,cat1_structured,cat1_json,,173,512,180.8,27.7,153.1,2.6322,2.8130,194.20,182.01,183.82,205,12.84,2.490,639,307,"K=1 x0, K=3 x199, K=7 x6",,,ok
+generate,bf16,1,dflash2_1_3_7,cat1_structured,cat1_table,,116,512,192.7,23.4,169.3,2.4927,2.6854,205.00,190.66,192.34,187,13.33,2.730,595,325,"K=1 x1, K=3 x177, K=7 x9",,,ok
+generate,bf16,1,dflash2_1_3_7,cat2_code_math,cat2_rust,,127,512,168.1,0.0,168.1,2.6811,2.8492,190.50,179.70,179.70,208,12.89,2.460,638,304,"K=1 x1, K=3 x203, K=7 x4",,,ok
+generate,bf16,1,dflash2_1_3_7,cat2_code_math,cat2_pymath,,97,512,103.9,0.0,103.9,2.4310,2.5349,210.20,201.98,201.98,186,13.07,2.750,588,325,"K=1 x1, K=3 x177, K=7 x8",,,ok
+generate,bf16,1,dflash2_1_3_7,cat3_prose_reason,cat3_prose,,80,512,79.8,0.0,79.8,3.5963,3.6761,142.00,139.28,139.28,338,10.64,1.510,402,173,"K=1 x308, K=3 x29, K=7 x1",,,ok
+generate,bf16,1,k0_bare,cat1_structured,cat1_json,,173,512,510.0,362.2,147.8,4.0114,4.5213,127.40,113.24,123.10,511,7.85,1.000,0,0,,,,ok
+generate,bf16,1,k0_bare,cat1_structured,cat1_table,,116,512,1363.9,1188.4,175.5,4.0114,5.3753,127.40,95.25,122.29,511,7.85,1.000,0,0,,,,ok
+generate,bf16,1,k0_bare,cat2_code_math,cat2_rust,,127,512,157.7,0.0,157.7,4.0114,4.1691,127.30,122.81,122.81,511,7.85,1.000,0,0,,,,ok
+generate,bf16,1,k0_bare,cat2_code_math,cat2_pymath,,97,512,96.9,0.0,96.9,4.0114,4.1082,127.40,124.63,124.63,511,7.85,1.000,0,0,,,,ok
+generate,bf16,1,k0_bare,cat3_prose_reason,cat3_prose,,80,512,72.4,0.0,72.4,4.0114,4.0838,127.40,125.37,125.37,511,7.85,1.000,0,0,,,,ok
+generate,fp8,1,k7_fixed,cat1_structured,cat1_json,,173,512,217.1,41.7,175.4,3.1367,3.3538,162.90,152.66,154.58,181,17.33,2.820,1267,332,K=7 x181,,,ok
+generate,fp8,1,k7_fixed,cat1_structured,cat1_table,,116,512,203.1,28.7,174.4,2.5302,2.7333,202.00,187.32,189.31,146,17.33,3.500,1022,365,K=7 x146,,,ok
+generate,fp8,1,k7_fixed,cat2_code_math,cat2_rust,,127,512,169.5,0.0,169.5,3.3931,3.5626,150.60,143.72,143.72,194,17.49,2.630,1358,318,K=7 x194,,,ok
+generate,fp8,1,k7_fixed,cat2_code_math,cat2_pymath,,97,512,105.7,0.0,105.7,2.8487,2.9544,179.30,173.30,173.30,164,17.37,3.120,1148,348,K=7 x164,,,ok
+generate,fp8,1,k7_fixed,cat3_prose_reason,cat3_prose,,80,512,80.5,0.0,80.5,5.1655,5.2460,98.90,97.60,97.60,295,17.51,1.730,2065,216,K=7 x295,,,ok
+generate,fp8,1,dflash2_1_3_7,cat1_structured,cat1_json,,173,512,209.2,39.3,169.9,2.6038,2.8130,196.20,182.01,184.59,206,12.64,2.480,646,307,"K=1 x0, K=3 x199, K=7 x7",,,ok
+generate,fp8,1,dflash2_1_3_7,cat1_structured,cat1_table,,116,512,200.7,27.0,173.7,2.2237,2.4244,229.90,211.18,213.56,174,12.78,2.940,564,337,"K=1 x1, K=3 x162, K=7 x11",,,ok
+generate,fp8,1,dflash2_1_3_7,cat2_code_math,cat2_rust,,127,512,169.0,0.0,169.0,2.7750,2.9440,184.10,173.91,173.91,222,12.50,2.300,680,289,"K=1 x1, K=3 x217, K=7 x4",,,ok
+generate,fp8,1,dflash2_1_3_7,cat2_code_math,cat2_pymath,,97,512,106.7,0.0,106.7,2.4028,2.5095,212.60,204.03,204.03,191,12.58,2.680,615,321,"K=1 x1, K=3 x179, K=7 x11",,,ok
+generate,fp8,1,dflash2_1_3_7,cat3_prose_reason,cat3_prose,,80,512,80.4,0.0,80.4,3.6614,3.7418,139.50,136.83,136.83,317,11.55,1.610,697,194,"K=1 x129, K=3 x187, K=7 x1",,,ok
