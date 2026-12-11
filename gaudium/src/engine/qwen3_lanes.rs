@@ -1838,11 +1838,9 @@ impl Run {
     /// Takes one generated token as the single-stream decode loop does (through the circuit
     /// breaker's loop detector first: a token it ends the request at is not handed over).
     fn emit(&mut self, tok: i32) {
-        if let Some(b) = &self.breaker {
-            if b.ended() || matches!(b.token(tok), crate::circuit_breaker::Verdict::End(_)) {
-                self.stopped_by_cancel = true;
-                return;
-            }
+        if !crate::circuit_breaker::passes(self.breaker.as_deref(), tok) {
+            self.stopped_by_cancel = true;
+            return;
         }
         if self.first_pending {
             self.first_pending = false;
@@ -2772,9 +2770,7 @@ fn run_k0_host_pick(
         .iter()
         .map(|&c| u16::from_le_bytes(c))
         .collect();
-    if let Some(crate::circuit_breaker::Verdict::End(msg)) = run.breaker.as_ref().map(|b| b.logits(&bf16, u64::from(seq_pos))) {
-        return Err(msg);
-    }
+    crate::circuit_breaker::check_row(run.breaker.as_deref(), &bf16, u64::from(seq_pos))?;
     let dev_sp = samp_rt::dev_params(&run.params, vocab);
     let mask = run.gram.as_mut().map(|g| g.mask()).transpose()?;
     let tok = crate::sampler_penalty::pick_masked(

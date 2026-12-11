@@ -4473,10 +4473,7 @@ impl Qwen3Engine {
     /// `--circuit-breaker`: a logits row the host read, before its token is taken; a NaN or an
     /// infinity in it ends the request.
     fn breaker_logits(&self, row: &[u16], seq_pos: u32) -> Result<(), String> {
-        match self.breaker.as_ref().map(|b| b.logits(row, u64::from(seq_pos))) {
-            Some(crate::circuit_breaker::Verdict::End(msg)) => Err(msg),
-            _ => Ok(()),
-        }
+        crate::circuit_breaker::check_row(self.breaker.as_deref(), row, u64::from(seq_pos))
     }
 
     fn sample_from_logits(
@@ -4672,11 +4669,10 @@ impl Qwen3Engine {
                 || is_failed()
                 || breaker.as_ref().is_some_and(|b| b.ended())
         };
-        let mut watched = |tok: i32| match &breaker {
-            _ if is_failed() => {}
-            Some(b) if b.ended() => {}
-            Some(b) if matches!(b.token(tok), crate::circuit_breaker::Verdict::End(_)) => {}
-            _ => on_token(tok),
+        let mut watched = |tok: i32| {
+            if !is_failed() && crate::circuit_breaker::passes(breaker.as_deref(), tok) {
+                on_token(tok);
+            }
         };
         let penalised = params.host_picked();
         self.pen = crate::sampler_penalty::PenaltyState::begin(prompt_ids.len());
@@ -4758,14 +4754,7 @@ impl Qwen3Engine {
         };
         // a request the breaker ended fails with its reason; a failure it did not cause (a launch,
         // a grammar or a capture error, ...) is recorded as the guard's fault event
-        let mut res = match (&breaker, res) {
-            (Some(b), Ok(_)) if b.ended() => Err(b.why().unwrap_or_else(|| "circuit breaker".into())),
-            (Some(b), Err(e)) if !b.ended() => {
-                b.fault(&e);
-                Err(e)
-            }
-            (_, r) => r,
-        };
+        let mut res = crate::circuit_breaker::settle(breaker.as_deref(), res);
         if res.is_err() || self.dev.is_undrained() {
             let drain_res = self.dev.sync_all();
             if drain_res.is_err() || self.dev.is_undrained() {

@@ -104,10 +104,17 @@ after the weights were rounded to bytes.
 - **No compiled graph changes.** A layer's output rows (`L<l>_out`) are a tensor every decode step already
   writes into its own buffer. The engine gives that tensor three more buffers and has the steps write the
   four in turn, so a step's rows stay readable while the next steps run. Recipes and their cache entries are
-  those of an engine without the flag, except the batched lane steps of Inkling 2 and Gemma 4, which keep
-  their tapped tensors in buffers of their own (Inkling 2's is a recipe of its own; `docs/context-radar.md`,
-  "How it works"). On Inkling 2 the probes read the output rows of an application of the looped trunk
-  (`A<a>_out`; the probes file's `layer` is the application's number).
+  those of an engine without the flag, except on Qwen4-MoE (below) and in the batched lane steps of Inkling 2
+  and Gemma 4, which keep their tapped tensors in buffers of their own (Inkling 2's is a recipe of its own;
+  `docs/context-radar.md`, "How it works"). On Inkling 2 the probes read the output rows of an application
+  of the looped trunk (`A<a>_out`; the probes file's `layer` is the application's number).
+- **Qwen4-MoE.** Its row is a layer's whole hyper-connection residual (`L<l>_R_out`: four streams of the
+  hidden size, 8,192 BF16 values on the 35B-A3B, which is the firmware's limit), not one stream or the
+  streams' mean: a linear probe over the four streams can weigh them as it likes, so it separates at least as
+  well as either. That tensor is a compiler intermediate in the decode graphs; a load with the mind reader
+  makes it persistent (`docs/context-radar.md`, "Qwen4-MoE"). Probes for it are trained from a
+  `--tap-capture` of the layer's output as for any model, by the model's own name
+  (`--tap-capture-tensors L31_R_out`); `tools/nic_insight/train_probes.py` reads the name from the capture.
 - **The probes' rows** are written once at load to a small device buffer (one byte per weight; 40 KiB for
   eight probes of the 27B) that is in the memory plan.
 - **Per step.** After a step is collected and its tokens are handed over, the engine sends the core the rows
@@ -116,8 +123,8 @@ after the weights were rounded to bytes.
   report is a channel send, and a step's values are dropped and counted when the launch that writes its
   buffer again had been made before the core finished reading (`docs/context-radar.md`, "Scores").
 - **Where it runs.** As the context radar (`docs/context-radar.md`, "Where it runs" and "Lanes"): every
-  engine whose step taps are described (the Qwen3, Gemma 4 and Inkling 2 engines; Qwen4-MoE pending,
-  #353): every decode loop of one stream, drafters, trees and prompt lookup included, and the lanes' batched
+  engine whose step taps are described (the Qwen3, Qwen4-MoE, Gemma 4 and Inkling 2 engines;
+  no family is pending today): every decode loop of one stream, drafters, trees and prompt lookup included, and the lanes' batched
   steps (`--parallel` above 1), where each lane's request gets the values of its own rows. A model that
   cannot take it (a pending engine, probes made for another shape, no probes file for it) is handled as for
   the radar: on a server of several models it loads with the mind reader off and `/props` says why

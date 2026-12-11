@@ -88,7 +88,8 @@ pub fn parse_tensor(name: &str) -> Option<(u64, TapKind)> {
     let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
     let layer: u64 = rest[..digits].parse().ok()?;
     match &rest[digits..] {
-        "_out" => Some((layer, TapKind::Hidden)),
+        // (`_R_out`: the hyper-connection residual a Qwen4-MoE layer gives, its hidden row)
+        "_out" | "_R_out" => Some((layer, TapKind::Hidden)),
         "_qb" => Some((layer, TapKind::Query)),
         _ => None,
     }
@@ -158,7 +159,7 @@ impl FrontOptions {
             _ => {
                 for t in value.split(',') {
                     if parse_tensor(t).is_none() {
-                        return Err(format!("{CAPTURE_TENSORS_FLAG}: '{t}' is not L<layer>_out, L<layer>_qb, A<application>_out or A<application>_qb"));
+                        return Err(format!("{CAPTURE_TENSORS_FLAG}: '{t}' is not L<layer>_out, L<layer>_R_out, L<layer>_qb, A<application>_out or A<application>_qb"));
                     }
                     if !self.o.capture_tensors.iter().any(|x| x == t) {
                         self.o.capture_tensors.push(t.to_string());
@@ -431,6 +432,10 @@ mod tests {
         assert_eq!(parse_tensor("L_out"), None);
         assert_eq!(parse_tensor("s0_L3_qb"), None);
         assert_eq!(parse_tensor("L3_P"), None);
+        // a Qwen4-MoE layer's hidden row is its hyper-connection residual
+        assert_eq!(parse_tensor("L31_R_out"), Some((31, TapKind::Hidden)));
+        assert_eq!(parse_tensor("L31_R_qb"), None);
+        assert_eq!(parse_tensor("L_R_out"), None);
         // the applications of a looped trunk
         assert_eq!(parse_tensor("A35_qb"), Some((35, TapKind::Query)));
         assert_eq!(parse_tensor("A47_out"), Some((47, TapKind::Hidden)));

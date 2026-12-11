@@ -159,6 +159,12 @@ pub fn read_record(json: &JsonValue) -> Result<Vec<Placed>, String> {
         }
         let flag = |k: &str| t.get(k).and_then(JsonValue::as_bool).unwrap_or(false);
         let shape = u64_list(t, "max_shape", &name)?;
+        // A control edge the compiler adds between nodes (a memset ordered before another, say)
+        // is a data tensor of no element type and no shape: it holds no byte, and the record
+        // writes "no address" for its offset. It cannot share a byte with anything.
+        if shape.is_empty() && t.get("dtype_bit_size").and_then(JsonValue::as_u64) == Some(0) {
+            continue;
+        }
         let strides = t
             .get("strides")
             .map(|_| u64_list(t, "strides", &name))
@@ -209,8 +215,15 @@ pub fn violations(placed: &[Placed], kept: &[String]) -> Result<Vec<Violation>, 
     Ok(out)
 }
 
+/// How far a file's time may lag the clock it is compared with: Linux stamps files from its
+/// coarse clock (one scheduler tick behind at most), so a record a fast compile writes right
+/// after `since` was read can carry an earlier time. A record that passes is deleted, so no
+/// earlier record of the same recipe from this process is left to be mistaken for it.
+const STAMP_SLACK: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// The newest record of `recipe` in `dir` written at or after `since` (this process's).
 fn find_record(dir: &Path, recipe: &str, since: SystemTime) -> Option<PathBuf> {
+    let since = since.checked_sub(STAMP_SLACK).unwrap_or(since);
     let prefix = format!("{recipe}.{}.", std::process::id());
     std::fs::read_dir(dir)
         .ok()?
@@ -380,6 +393,34 @@ mod tests {
         let big = vec![tensor("x", false, false, 1 << 62, &[4], 8)];
         assert!(read_record(&record(&big)).is_err());
         assert!(read_record(&crate::json::parse_json(r#"{"graphs": []}"#).unwrap()).is_err());
+    }
+
+    // a record stamped a moment before the compile began (the file clock lags) is still found
+    #[test]
+    fn a_record_stamped_just_before_the_compile_is_found() {
+        let dir = std::env::temp_dir().join(format!("gaudium-placement-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("g_x.{}.0.post.json", std::process::id()));
+        std::fs::write(&path, "{}").unwrap();
+        let written = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let since = written + std::time::Duration::from_millis(4);
+        assert_eq!(find_record(&dir, "g_x", since), Some(path.clone()));
+        assert_eq!(find_record(&dir, "g_x", written + std::time::Duration::from_secs(5)), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // a control edge as the compiler writes it (seen in a Qwen4 head recipe): no type, no shape,
+    // offset "no address"; it is skipped, and a real tensor at that offset is still refused
+    #[test]
+    fn a_control_edge_holds_no_bytes_and_is_skipped() {
+        let edge = r#"{"alias": false, "allocation": "DRAM", "dtype": "invalid", "dtype_bit_size": 0, "max_shape": [], "min_shape": [], "name": "bf16-1_188_memset_zero_control_edge_210", "offset": 18446744073709551615, "persistent": false, "type": "DATA_TENSOR"}"#;
+        let mut tensors = issue_180();
+        tensors.push(edge.to_string());
+        let placed = read_record(&record(&tensors)).unwrap();
+        assert!(!placed.iter().any(|p| p.name.contains("control_edge")));
+        assert_eq!(violations(&placed, &v(&["L7_kcache"])).unwrap().len(), 1);
+        let real = vec![tensor("x", false, false, u64::MAX, &[4], 8)];
+        assert!(read_record(&record(&real)).is_err());
     }
 
     #[test]

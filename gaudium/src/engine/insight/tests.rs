@@ -322,3 +322,44 @@ fn a_lane_reports_what_it_handed_over_since_the_step() {
     // a lane that handed nothing over (its breaker stopped it, or it had ended) gives no report
     assert_eq!(h.out(12, &[8, 9, 10]).map(|o| o.rows), None);
 }
+
+#[test]
+fn rebind_moves_only_the_recipes_own_tensors() {
+    let names = vec!["L31_qb".to_string(), "L39_R_out".to_string()];
+    let mut addr = BTreeMap::new();
+    for (n, a) in [("L31_qb", 10u64), ("L39_R_out", 20)] {
+        addr.insert(n.to_string(), a);
+        for s in 1..tap_slots() {
+            addr.insert(alt_name(n, s), a + s);
+        }
+    }
+    let mut map: BTreeMap<String, u64> = [("L31_qb".to_string(), 10u64), ("x".to_string(), 1)].into();
+    rebind(&mut map, &names, &addr, 2);
+    assert_eq!(map.get("L31_qb"), Some(&12));
+    assert_eq!(map.get("x"), Some(&1));
+    assert!(!map.contains_key("L39_R_out"));
+    rebind(&mut map, &names, &addr, 0);
+    assert_eq!(map.get("L31_qb"), Some(&10));
+}
+
+#[test]
+fn first_media_is_the_first_image_or_video_token() {
+    assert_eq!(first_media(&[1, 2, 9, 7, 9], 9, 7), 2);
+    assert_eq!(first_media(&[1, 7, 9], 9, 7), 1);
+    assert_eq!(first_media(&[1, 2], 9, 7), u64::MAX);
+    assert_eq!(first_image(None, &[9]), u64::MAX);
+}
+
+// without taps a launch writes the tensors' own buffers, whatever its parity, in the first pair:
+// nothing indexes a tap launch that was never prepared
+#[test]
+fn an_untapped_launch_is_slot_zero() {
+    for parity in [0usize, 1] {
+        for ahead in [false, true] {
+            let l = launch_of(None, ahead, parity);
+            assert_eq!((l.n, l.slot, l.second, l.ahead), (0, 0, false, ahead));
+        }
+    }
+    let l = launch_turn_of(None, true);
+    assert_eq!((l.n, l.slot, l.second), (0, 0, false));
+}
