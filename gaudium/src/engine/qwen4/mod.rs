@@ -1601,7 +1601,8 @@ pub(super) struct Addrs {
     pub scratch: BTreeMap<String, u64>,
     /// 256 MiB-window-placed HBM address of the Wave MME dynamic router (`L<l>_mme_rtr`).
     pub mme_wave_rtr: Option<u64>,
-    /// 256 MiB-window-placed HBM base address of per-layer Wave MME metadata (`L<l>_mme_meta`).
+    /// 256 MiB-window-placed HBM base address of prefill metadata slot `0` (`L_mme_meta` only;
+    /// monolithic recipes bind their own disjoint slot via `MmeWaveRuntime::register_monolithic`).
     pub mme_wave_meta: Option<u64>,
 }
 
@@ -1643,11 +1644,6 @@ impl Addrs {
         if mme_moe::is_mme_wave_rtr_tensor(name) {
             return self.mme_wave_rtr;
         }
-        if let Some(l) = mme_moe::parse_mme_wave_meta_layer(name) {
-            return self
-                .mme_wave_meta
-                .map(|base| base + (l as u64) * mme_moe::WAVE_META_STRIDE_BYTES);
-        }
         match classify(name) {
             BufKind::Weight => self.weights.get(name).copied(),
             BufKind::Kv => self.kv.get(name).copied(),
@@ -1673,29 +1669,50 @@ impl Addrs {
         }
     }
 
-    /// Bindings of the speculative step's tensors `names` at state parity `parity`.
+    /// Bindings of the speculative step's tensors `names` at state parity `parity`, binding
+    /// per-layer `L<l>_mme_meta` tensors to the recipe's disjoint `meta_base` slice when present.
+    fn step_names_with_meta<'a>(
+        &self,
+        label: &str,
+        names: impl Iterator<Item = &'a str>,
+        parity: bool,
+        meta_base: Option<u64>,
+    ) -> Result<BTreeMap<String, u64>, String> {
+        let mut out = BTreeMap::new();
+        for n in names {
+            let a = if let Some(l) = mme_moe::parse_mme_wave_meta_layer(n) {
+                meta_base.map(|base| base + (l as u64) * mme_moe::WAVE_META_STRIDE_BYTES)
+            } else {
+                self.step_get(n, parity)
+            };
+            let a = a.ok_or_else(|| format!("recipe {label}: no buffer for tensor '{n}'"))?;
+            out.insert(n.to_owned(), a);
+        }
+        Ok(out)
+    }
+
+    #[cfg(test)]
     fn step_names<'a>(
         &self,
         label: &str,
         names: impl Iterator<Item = &'a str>,
         parity: bool,
     ) -> Result<BTreeMap<String, u64>, String> {
-        let mut out = BTreeMap::new();
-        for n in names {
-            let a = self
-                .step_get(n, parity)
-                .ok_or_else(|| format!("recipe {label}: no buffer for tensor '{n}'"))?;
-            out.insert(n.to_owned(), a);
-        }
-        Ok(out)
+        self.step_names_with_meta(label, names, parity, None)
     }
 
-    fn step_bindings(
+    fn step_bindings_with_meta(
         &self,
         recipe: &CompiledRecipe,
         parity: bool,
+        meta_base: Option<u64>,
     ) -> Result<BTreeMap<String, u64>, String> {
-        self.step_names(&recipe.name, recipe.tensors().iter().map(|t| t.name.as_str()), parity)
+        self.step_names_with_meta(
+            &recipe.name,
+            recipe.tensors().iter().map(|t| t.name.as_str()),
+            parity,
+            meta_base,
+        )
     }
 
     /// Every single buffer by name (the drafter's recipes bind from it; they bind no state pair).
@@ -1714,21 +1731,35 @@ impl Addrs {
             .ok_or_else(|| format!("qwen4: no buffer '{name}' in the plan"))
     }
 
-    /// Bindings of a whole-model recipe's tensors `names` at state parity `parity`.
+    /// Bindings of a whole-model recipe's tensors `names` at state parity `parity`, binding
+    /// per-layer `L<l>_mme_meta` tensors to the recipe's disjoint `meta_base` slice when present.
+    fn model_names_with_meta<'a>(
+        &self,
+        label: &str,
+        names: impl Iterator<Item = &'a str>,
+        parity: bool,
+        meta_base: Option<u64>,
+    ) -> Result<BTreeMap<String, u64>, String> {
+        let mut out = BTreeMap::new();
+        for n in names {
+            let a = if let Some(l) = mme_moe::parse_mme_wave_meta_layer(n) {
+                meta_base.map(|base| base + (l as u64) * mme_moe::WAVE_META_STRIDE_BYTES)
+            } else {
+                self.get(n, parity)
+            };
+            let a = a.ok_or_else(|| format!("recipe {label}: no buffer for tensor '{n}'"))?;
+            out.insert(n.to_owned(), a);
+        }
+        Ok(out)
+    }
+
     fn model_names<'a>(
         &self,
         label: &str,
         names: impl Iterator<Item = &'a str>,
         parity: bool,
     ) -> Result<BTreeMap<String, u64>, String> {
-        let mut out = BTreeMap::new();
-        for n in names {
-            let a = self
-                .get(n, parity)
-                .ok_or_else(|| format!("recipe {label}: no buffer for tensor '{n}'"))?;
-            out.insert(n.to_owned(), a);
-        }
-        Ok(out)
+        self.model_names_with_meta(label, names, parity, None)
     }
 
     /// Bindings of a generic per-layer prefill recipe's tensors `names` for layer `l` at state
@@ -1745,6 +1776,9 @@ impl Addrs {
         for n in names {
             let a = if let Some(&(_, a)) = fixed.iter().find(|(f, _)| *f == n) {
                 Some(a)
+            } else if n == "L_mme_meta" {
+                self.mme_wave_meta
+                    .map(|base| base + (l as u64) * mme_moe::WAVE_META_STRIDE_BYTES)
             } else if let Some(sfx) = n.strip_prefix("L_") {
                 self.get(&format!("L{l}_{sfx}"), parity)
                     .or_else(|| self.scratch.get(n).copied())
@@ -1765,6 +1799,20 @@ impl Addrs {
         parity: bool,
     ) -> Result<BTreeMap<String, u64>, String> {
         self.model_names(&recipe.name, recipe.tensors().iter().map(|t| t.name.as_str()), parity)
+    }
+
+    fn model_bindings_with_meta(
+        &self,
+        recipe: &CompiledRecipe,
+        parity: bool,
+        meta_base: Option<u64>,
+    ) -> Result<BTreeMap<String, u64>, String> {
+        self.model_names_with_meta(
+            &recipe.name,
+            recipe.tensors().iter().map(|t| t.name.as_str()),
+            parity,
+            meta_base,
+        )
     }
 
     pub(super) fn layer_bindings(
@@ -3439,23 +3487,33 @@ impl Qwen4Engine {
                 addrs.mme_wave_meta = Some(rt.meta_addr);
                 mme_wave_rt = Some(rt);
             }
-            let prepare_step_launches =
-                |steps: &[(u64, CompiledRecipe)]| -> Result<Vec<[PreparedLaunch; 2]>, String> {
-                    let mut all = Vec::with_capacity(steps.len());
-                    for (k, step) in steps {
-                        let prepare = |parity: bool| -> Result<PreparedLaunch, String> {
-                            step.prepare_launch(&tap_bound(addrs.step_bindings(step, parity)?, parity))
-                                .map_err(|e| {
-                                    format!(
-                                        "prepare speculative step K={k} (parity {}): {e}",
-                                        u8::from(parity)
-                                    )
-                                })
-                        };
-                        all.push([prepare(false)?, prepare(true)?]);
-                    }
-                    Ok(all)
-                };
+            let prepare_step_launches = |steps: &[(u64, CompiledRecipe)],
+                                         mut mme_rt: Option<&mut mme_moe::MmeWaveRuntime>|
+             -> Result<Vec<[PreparedLaunch; 2]>, String> {
+                let mut all = Vec::with_capacity(steps.len());
+                for (k, step) in steps {
+                    let meta_base = match mme_rt.as_deref_mut() {
+                        Some(rt) => {
+                            Some(rt.register_monolithic(dev, step, *k + 1, spec.experts_per_tok)?)
+                        }
+                        None => None,
+                    };
+                    let prepare = |parity: bool| -> Result<PreparedLaunch, String> {
+                        step.prepare_launch(&tap_bound(
+                            addrs.step_bindings_with_meta(step, parity, meta_base)?,
+                            parity,
+                        ))
+                        .map_err(|e| {
+                            format!(
+                                "prepare speculative step K={k} (parity {}): {e}",
+                                u8::from(parity)
+                            )
+                        })
+                    };
+                    all.push([prepare(false)?, prepare(true)?]);
+                }
+                Ok(all)
+            };
             if let Some(d) = df2.as_mut() {
                 let pool = addrs.pool();
                 d.finish(
@@ -3471,7 +3529,7 @@ impl Qwen4Engine {
             }
             spec_rt = match (df2.is_some(), mtp_cfg, mtp_first.is_some()) {
                 (true, _, _) => {
-                    let launches = prepare_step_launches(&spec_steps)?;
+                    let launches = prepare_step_launches(&spec_steps, mme_wave_rt.as_mut())?;
                     let d = df2.take().expect("dflash2 initialized");
                     let gate_first = mtp_first.take();
                     let widths = spec_steps
@@ -3492,7 +3550,7 @@ impl Qwen4Engine {
                     })
                 }
                 (false, Some(m), true) => {
-                    let launches = prepare_step_launches(&spec_steps)?;
+                    let launches = prepare_step_launches(&spec_steps, mme_wave_rt.as_mut())?;
                     let first = mtp_first.take().expect("mtp_first initialized");
                     let widths = spec_steps
                         .drain(..)
@@ -3541,12 +3599,24 @@ impl Qwen4Engine {
                 );
             }
 
+            let decode_meta_base = match mme_wave_rt.as_mut() {
+                Some(rt) => {
+                    Some(rt.register_monolithic(dev, &decode_step, 1, spec.experts_per_tok)?)
+                }
+                None => None,
+            };
             let decode_launches = [
                 decode_step
-                    .prepare_launch(&tap_bound(addrs.model_bindings(&decode_step, false)?, false))
+                    .prepare_launch(&tap_bound(
+                        addrs.model_bindings_with_meta(&decode_step, false, decode_meta_base)?,
+                        false,
+                    ))
                     .map_err(|e| format!("prepare decode step (parity 0): {e}"))?,
                 decode_step
-                    .prepare_launch(&tap_bound(addrs.model_bindings(&decode_step, true)?, true))
+                    .prepare_launch(&tap_bound(
+                        addrs.model_bindings_with_meta(&decode_step, true, decode_meta_base)?,
+                        true,
+                    ))
                     .map_err(|e| format!("prepare decode step (parity 1): {e}"))?,
             ];
             let max_ple_slots = (n_lanes as u64)
@@ -7470,5 +7540,41 @@ mod tests {
         assert_eq!(graphs::qsa_shift_coff(i32::MIN as u32, u64::from(u32::MAX)), Ok(i32::MAX as u32));
         assert!(graphs::qsa_shift_coff(i32::MIN as u32, 1 << 32).is_err());
         assert!(graphs::qsa_shift_coff(0, u64::MAX).is_err());
+    }
+
+    #[test]
+    fn addrs_isolates_prefill_and_monolithic_mme_wave_meta_slots() {
+        let mut addrs = Addrs::default();
+        addrs.mme_wave_rtr = Some(0x1001_6000_0020_0000);
+        addrs.mme_wave_meta = Some(0x1001_6000_0030_0000); // slot 0 (prefill)
+        let slot1 = 0x1001_6000_0030_2000u64;
+
+        // Prefill `L_mme_meta` resolves to slot 0 + l * WAVE_META_STRIDE_BYTES.
+        let pf = addrs
+            .layer_names("gdn", ["mme_rtr_in", "L_mme_meta"].into_iter(), 5, false, &[])
+            .expect("prefill layer meta");
+        assert_eq!(pf["mme_rtr_in"], 0x1001_6000_0020_0000);
+        assert_eq!(pf["L_mme_meta"], 0x1001_6000_0030_0000 + 5 * mme_moe::WAVE_META_STRIDE_BYTES);
+
+        // Monolithic `model_names` / `step_names` refuse to silently bind `L<l>_mme_meta` to slot 0.
+        assert!(addrs
+            .model_names_with_meta("dec", ["L0_mme_meta"].into_iter(), false, None)
+            .is_err());
+        assert!(addrs
+            .step_names_with_meta("spec", ["L3_mme_meta"].into_iter(), false, None)
+            .is_err());
+
+        // Passing the registered disjoint `meta_base` binds every layer into that slice.
+        let dec = addrs
+            .model_names_with_meta("dec", ["L0_mme_meta", "L7_mme_meta"].into_iter(), false, Some(slot1))
+            .expect("monolithic model meta");
+        assert_eq!(dec["L0_mme_meta"], slot1);
+        assert_eq!(dec["L7_mme_meta"], slot1 + 7 * mme_moe::WAVE_META_STRIDE_BYTES);
+
+        let sp = addrs
+            .step_names_with_meta("spec", ["L0_mme_meta", "L39_mme_meta"].into_iter(), true, Some(slot1))
+            .expect("monolithic spec meta");
+        assert_eq!(sp["L0_mme_meta"], slot1);
+        assert_eq!(sp["L39_mme_meta"], slot1 + 39 * mme_moe::WAVE_META_STRIDE_BYTES);
     }
 }

@@ -55,6 +55,15 @@ pub const WAVE_RTR_CAP_U16: u64 = fw::MAX_ROUTER_ENTRIES;
 pub const WAVE_RTR_CAP_I32: u64 = 32768;
 /// Byte stride between consecutive layers' 8-word (`32 B`) `meta` descriptors (128-byte aligned).
 pub const WAVE_META_STRIDE_BYTES: u64 = 128;
+/// 4 KiB alignment for every per-recipe metadata slice base inside [`MME_WAVE_CTRL_BUF`]
+/// (Synapse persistent section base alignment).
+pub const WAVE_META_SLICE_ALIGN: u64 = 4096;
+/// Metadata slot index reserved exclusively for `arm_prefill_tile()` (`L_mme_meta`).
+pub const WAVE_PREFILL_META_SLOT: usize = 0;
+/// Total disjoint metadata slots allocated inside [`MME_WAVE_CTRL_BUF`]: slot `0` is reserved for
+/// `arm_prefill_tile()`, and slots `1..WAVE_MAX_META_SLOTS` are assigned 1-to-1 to distinct
+/// monolithic recipe fingerprints (`255` monolithic recipes).
+pub const WAVE_MAX_META_SLOTS: usize = 256;
 /// Planned scratch buffer name for the single 256 MiB-window-aligned Wave MME control block
 /// (`table + rtr + meta`).
 pub const MME_WAVE_CTRL_BUF: &str = "mme_wave_ctrl";
@@ -381,6 +390,11 @@ pub fn mme_wave_model_eligible(
 /// Verified HBM control-window layout `(table_bytes, rtr_bytes, meta_bytes, span, alloc_bytes)`
 /// for a model with `(n_layers, ne)` routed layers/experts.
 ///
+/// Allocates [`WAVE_MAX_META_SLOTS`] disjoint 4 KiB-aligned metadata slices (`meta_slice_bytes`
+/// each): slot `0` (`meta_off`) is reserved for `arm_prefill_tile()` and slots `1..meta_slots`
+/// hold per-recipe monolithic `meta_rows` so switching monolithic recipes needs zero H2D copies
+/// and zero `compute_stream` drains.
+///
 /// Uses `v::nc_window_room(span)` so `v::nc_window_place` always finds a contiguous subrange
 /// inside one 256 MiB `ARC_REGION6_HBM2` window with zero boundary crossings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -390,6 +404,8 @@ pub struct CtrlWindowPlan {
     pub rtr_off: u64,
     pub rtr_bytes: u64,
     pub meta_off: u64,
+    pub meta_slice_bytes: u64,
+    pub meta_slots: u64,
     pub meta_bytes: u64,
     pub span: u64,
     pub alloc_bytes: u64,
@@ -413,7 +429,22 @@ pub fn ctrl_window_plan(n_layers: u64, ne: u64) -> Result<CtrlWindowPlan, String
     let meta_raw = n_layers
         .checked_mul(WAVE_META_STRIDE_BYTES)
         .ok_or_else(|| "Wave MME metadata byte size overflow".to_string())?;
-    let meta_bytes = v::align_up(meta_raw, 4096);
+    // TODO(rusty-bends-overhaul): prove `meta_slice_bytes` is 4 KiB-aligned (`WAVE_META_SLICE_ALIGN`),
+    // covers `n_layers * WAVE_META_STRIDE_BYTES`, and `meta_slots * meta_slice_bytes == meta_bytes`
+    // yields pairwise-disjoint slices strictly inside `[meta_off, span)`.
+    let meta_slice_bytes = v::align_up(meta_raw, WAVE_META_SLICE_ALIGN);
+    let meta_slots = WAVE_MAX_META_SLOTS as u64;
+    let meta_bytes = meta_slice_bytes
+        .checked_mul(meta_slots)
+        .ok_or_else(|| "Wave MME multi-slot metadata byte size overflow".to_string())?;
+    if table_bytes
+        .checked_add(rtr_bytes)
+        .and_then(|s| s.checked_add(meta_bytes))
+        .and_then(|s| s.checked_mul(2))
+        .is_none()
+    {
+        return Err("Wave MME control window layout overflow".to_string());
+    }
     let rtr_off = table_bytes;
     let meta_off = v::mw_ctrl_meta_off(table_bytes, rtr_bytes);
     let span = v::mw_ctrl_span(table_bytes, rtr_bytes, meta_bytes);
@@ -432,10 +463,67 @@ pub fn ctrl_window_plan(n_layers: u64, ne: u64) -> Result<CtrlWindowPlan, String
         rtr_off,
         rtr_bytes,
         meta_off,
+        meta_slice_bytes,
+        meta_slots,
         meta_bytes,
         span,
         alloc_bytes,
     })
+}
+
+/// Computes the 4 KiB-aligned HBM base address of metadata slot `slot_idx` inside the control
+/// window (`meta_addr + slot_idx * plan.meta_slice_bytes`), failing closed on slot exhaustion or
+/// out-of-bounds offsets.
+// TODO(rusty-bends-overhaul): prove `slot_idx < plan.meta_slots` implies
+// `[slot_base, slot_base + plan.meta_slice_bytes)` is 4 KiB-aligned relative to `meta_addr`,
+// pairwise-disjoint for distinct `slot_idx`, and strictly within `[meta_addr, meta_addr + plan.meta_bytes)`.
+pub fn meta_slot_base(meta_addr: u64, plan: &CtrlWindowPlan, slot_idx: usize) -> Result<u64, String> {
+    let idx = slot_idx as u64;
+    if idx >= plan.meta_slots {
+        return Err(format!(
+            "Wave MME metadata slot {slot_idx} exhausted (capacity {} slots, {} monolithic)",
+            plan.meta_slots,
+            plan.meta_slots.saturating_sub(1)
+        ));
+    }
+    let off = idx
+        .checked_mul(plan.meta_slice_bytes)
+        .ok_or_else(|| "Wave MME metadata slot offset overflow".to_string())?;
+    if off
+        .checked_add(plan.meta_slice_bytes)
+        .is_none_or(|end| end > plan.meta_bytes)
+    {
+        return Err("Wave MME metadata slot exceeds planned meta_bytes".to_string());
+    }
+    meta_addr
+        .checked_add(off)
+        .ok_or_else(|| "Wave MME metadata slot address overflow".to_string())
+}
+
+/// Computes the 4-byte-aligned router prefix byte count (`v::mw_rtr_i32_len(prev_total_mme_acts) * 4`)
+/// covering every `u16` entry `0..prev_total_mme_acts` (including the trailing high halfword on odd
+/// counts), checked `<= plan.rtr_bytes`.
+// TODO(rusty-bends-overhaul): prove for any `prev_total_mme_acts <= WAVE_RTR_CAP_U16`,
+// `dirty_bytes` is a multiple of 4, `dirty_bytes >= 2 * prev_total_mme_acts`, and
+// `dirty_bytes <= plan.rtr_bytes`.
+pub fn rtr_dirty_bytes(prev_total_mme_acts: u32, plan: &CtrlWindowPlan) -> Result<u64, String> {
+    let acts = u64::from(prev_total_mme_acts);
+    if acts > WAVE_RTR_CAP_U16 {
+        return Err(format!(
+            "Wave MME dirty router count {prev_total_mme_acts} exceeds cap {WAVE_RTR_CAP_U16}"
+        ));
+    }
+    let i32_len = v::mw_rtr_i32_len(acts);
+    let bytes = i32_len
+        .checked_mul(4)
+        .ok_or_else(|| "Wave MME dirty router byte size overflow".to_string())?;
+    if bytes > plan.rtr_bytes {
+        return Err(format!(
+            "Wave MME dirty router bytes {bytes} exceed planned rtr_bytes {}",
+            plan.rtr_bytes
+        ));
+    }
+    Ok(bytes)
 }
 
 /// Appends the BF16 Wave MME routed-MoE subgraph (`gaudium_moe_wave_plan` -> `gaudium_moe_mgather`
@@ -960,16 +1048,121 @@ fn append_single_wave_fp8(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ArmedKey {
-    Monolithic { fp: String },
+    /// ARC31/32 DCCM is configured identically for every monolithic recipe
+    /// (`MODE_ROUTED`, `FLAG_WAIT_VIRT_TPC_SOB | FLAG_RESET_ON_DISPATCH_ECB`,
+    /// `router_entries = WAVE_RTR_CAP_U16`, `wd_seq_start = 0`, `wd_seq_end = 0`),
+    /// so monolithic-to-monolithic recipe switches need zero DCCM writes.
+    Monolithic,
     Prefill { key: (String, String, String) },
 }
 
+/// Disjoint per-recipe metadata slice registered inside [`MME_WAVE_CTRL_BUF`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MonolithicSlot {
+    /// Slot index in `1..WAVE_MAX_META_SLOTS` (slot `0` is reserved for `arm_prefill_tile`).
+    slot_idx: usize,
+    /// 4 KiB-aligned HBM base address `meta_addr + slot_idx * plan.meta_slice_bytes`.
+    slot_base: u64,
+    /// Batch rows `t` this recipe was registered with (verified on reuse and launch).
+    rows: u64,
+    /// Routed top-k experts `k` this recipe was registered with (verified on reuse and launch).
+    k_top: u64,
+    /// Exact total MME activations in this recipe (upper bound on `rtr[]` u16 indices dirtied).
+    total_mme_acts: u32,
+}
+
+/// Narrow hardware operation seam so `MmeWaveRuntime`'s slot-registry and arm/switch state
+/// machine can be unit-tested exhaustively without opening `/dev/accel/accel0`.
+trait WaveDevOps {
+    fn check_mme_ready(&self, ctx: &str) -> Result<(), String>;
+    fn sync_compute(&self, ctx: &str) -> Result<(), String>;
+    fn copy_h2d_sync(&self, src: &[u8], dst_hbm: u64, ctx: &str) -> Result<(), String>;
+    fn zero_hbm_compute(&self, dst_hbm: u64, bytes: u64, ctx: &str) -> Result<(), String>;
+    fn configure_reset_per_launch(&self, cfg: &IndirectConfig) -> Result<(), String>;
+    fn configure_relative(&self, cfg: &IndirectConfig, window_len: u32) -> Result<(u32, u32), String>;
+    fn wd_seqs(&self) -> Result<(u32, u32), String>;
+    fn set_passthrough(&self) -> Result<(), String>;
+    fn set_passthrough_reset_on_dispatch(&self) -> Result<(), String>;
+}
+
+struct HpuWaveOps<'a>(&'a HpuDevice);
+
+impl WaveDevOps for HpuWaveOps<'_> {
+    fn check_mme_ready(&self, ctx: &str) -> Result<(), String> {
+        self.0
+            .mme_cores()
+            .map(|_| ())
+            .ok_or_else(|| format!("{ctx} requested without verified MME firmware"))
+    }
+
+    fn sync_compute(&self, ctx: &str) -> Result<(), String> {
+        // SAFETY: `self.0.compute_stream()` belongs to `self.0`.
+        unsafe { self.0.sync_stream(self.0.compute_stream()) }
+            .map_err(|e| format!("{ctx}: {e}"))
+    }
+
+    fn copy_h2d_sync(&self, src: &[u8], dst_hbm: u64, ctx: &str) -> Result<(), String> {
+        self.0
+            .copy_h2d_sync(src, dst_hbm)
+            .map_err(|e| format!("{ctx}: {e}"))
+    }
+
+    fn zero_hbm_compute(&self, dst_hbm: u64, bytes: u64, ctx: &str) -> Result<(), String> {
+        self.0
+            .zero_hbm_compute(dst_hbm, bytes)
+            .map_err(|e| format!("{ctx}: {e}"))
+    }
+
+    fn configure_reset_per_launch(&self, cfg: &IndirectConfig) -> Result<(), String> {
+        let mme = self
+            .0
+            .mme_cores()
+            .ok_or_else(|| "Wave MME requested without verified MME firmware".to_string())?;
+        mme.configure_reset_per_launch(cfg)
+    }
+
+    fn configure_relative(&self, cfg: &IndirectConfig, window_len: u32) -> Result<(u32, u32), String> {
+        let mme = self
+            .0
+            .mme_cores()
+            .ok_or_else(|| "Wave MME prefill requested without verified MME firmware".to_string())?;
+        mme.configure_relative(cfg, window_len)
+    }
+
+    fn wd_seqs(&self) -> Result<(u32, u32), String> {
+        let mme = self
+            .0
+            .mme_cores()
+            .ok_or_else(|| "Wave MME prefill requested without verified MME firmware".to_string())?;
+        mme.wd_seqs()
+    }
+
+    fn set_passthrough(&self) -> Result<(), String> {
+        let mme = self
+            .0
+            .mme_cores()
+            .ok_or_else(|| "Wave MME disarm requested without MME firmware handle".to_string())?;
+        mme.set_passthrough()
+    }
+
+    fn set_passthrough_reset_on_dispatch(&self) -> Result<(), String> {
+        let mme = self
+            .0
+            .mme_cores()
+            .ok_or_else(|| "Wave MME prefill requested without verified MME firmware".to_string())?;
+        mme.set_passthrough_reset_on_dispatch()
+    }
+}
+
 /// Live device runtime owning the 256 MiB-window-safe Wave MME control block (`table + rtr + meta`),
-/// parsed per-recipe activation maps, and verified ARC arm/disarm state (`v::MwArmState`).
+/// per-recipe disjoint metadata slices, parsed activation maps, and verified ARC arm/disarm state
+/// (`v::MwArmState`).
 pub struct MmeWaveRuntime {
     pub plan: CtrlWindowPlan,
     pub table_addr: u64,
     pub rtr_addr: u64,
+    /// Base address of metadata slot `0` (reserved for `arm_prefill_tile()`); monolithic recipes
+    /// occupy disjoint slots `1..WAVE_MAX_META_SLOTS` at `meta_addr + slot * plan.meta_slice_bytes`.
     pub meta_addr: u64,
     pub rtr_off_in_win: u32,
     pub n_layers: usize,
@@ -980,8 +1173,11 @@ pub struct MmeWaveRuntime {
     kernels: WaveKernelDigests,
     wave_maps: HashMap<String, RecipeWaveMap>,
     dense_counts: HashMap<String, u32>,
+    monolithic_slots: HashMap<String, MonolithicSlot>,
+    next_meta_slot: usize,
     arm_state: v::MwArmState,
     armed_key: Option<ArmedKey>,
+    last_monolithic: Option<(String, u32)>,
 }
 
 impl MmeWaveRuntime {
@@ -990,6 +1186,17 @@ impl MmeWaveRuntime {
     /// and uploads the static multi-layer BF16 or FP8 expert indirection table, and zeroes `rtr[]`.
     pub fn init(
         dev: &HpuDevice,
+        raw_ctrl_addr: u64,
+        spec: &ModelSpec,
+        ew12_addrs: &[u64],
+        ew3_addrs: &[u64],
+        kernels: WaveKernelDigests,
+    ) -> Result<Self, String> {
+        Self::init_with(&HpuWaveOps(dev), raw_ctrl_addr, spec, ew12_addrs, ew3_addrs, kernels)
+    }
+
+    fn init_with(
+        ops: &impl WaveDevOps,
         raw_ctrl_addr: u64,
         spec: &ModelSpec,
         ew12_addrs: &[u64],
@@ -1052,11 +1259,9 @@ impl MmeWaveRuntime {
                 table.len() * std::mem::size_of::<MmeEntryV1>(),
             )
         };
-        dev.copy_h2d_sync(table_bytes_slice, table_addr)
-            .map_err(|e| format!("Wave MME table upload: {e}"))?;
+        ops.copy_h2d_sync(table_bytes_slice, table_addr, "Wave MME table upload")?;
         let zero_rtr = vec![0u8; plan.rtr_bytes as usize];
-        dev.copy_h2d_sync(&zero_rtr, rtr_addr)
-            .map_err(|e| format!("Wave MME router zero-init: {e}"))?;
+        ops.copy_h2d_sync(&zero_rtr, rtr_addr, "Wave MME router zero-init")?;
 
         Ok(Self {
             plan,
@@ -1072,14 +1277,23 @@ impl MmeWaveRuntime {
             kernels,
             wave_maps: HashMap::new(),
             dense_counts: HashMap::new(),
+            monolithic_slots: HashMap::new(),
+            next_meta_slot: WAVE_PREFILL_META_SLOT + 1,
             arm_state: v::MwArmState::MwDisarmed,
             armed_key: None,
+            last_monolithic: None,
         })
     }
 
-    /// Address of layer `l`'s 8-word `meta` buffer (`meta_addr + l * 128`).
+    /// Address of layer `l`'s 8-word prefill `meta` buffer in slot `0` (`meta_addr + l * 128`).
     pub fn meta_addr_for_layer(&self, l: usize) -> u64 {
         self.meta_addr + (l as u64) * WAVE_META_STRIDE_BYTES
+    }
+
+    /// Returns the 4 KiB-aligned HBM metadata slice base assigned to monolithic recipe `fp`, if
+    /// already registered.
+    pub fn monolithic_meta_base(&self, fp: &str) -> Option<u64> {
+        self.monolithic_slots.get(fp).map(|s| s.slot_base)
     }
 
     fn get_or_parse_wave_map(
@@ -1113,56 +1327,50 @@ impl MmeWaveRuntime {
         Ok(acts.total_mme_acts)
     }
 
-    fn upload_meta_rows(&self, dev: &HpuDevice, rows: &[[i32; 8]]) -> Result<(), String> {
-        let mut buf = vec![0u8; rows.len() * (WAVE_META_STRIDE_BYTES as usize)];
+    fn upload_meta_rows_to(
+        &self,
+        ops: &impl WaveDevOps,
+        slot_base: u64,
+        rows: &[[i32; 8]],
+    ) -> Result<(), String> {
+        let byte_len = rows.len() * (WAVE_META_STRIDE_BYTES as usize);
+        if (byte_len as u64) > self.plan.meta_slice_bytes {
+            return Err(format!(
+                "Wave MME meta rows ({byte_len} B) exceed planned slot slice ({} B)",
+                self.plan.meta_slice_bytes
+            ));
+        }
+        let mut buf = vec![0u8; byte_len];
         for (l, row) in rows.iter().enumerate() {
             let base = l * (WAVE_META_STRIDE_BYTES as usize);
             for (i, &w) in row.iter().enumerate() {
                 buf[base + i * 4..base + (i + 1) * 4].copy_from_slice(&w.to_le_bytes());
             }
         }
-        dev.copy_h2d_sync(&buf, self.meta_addr)
-            .map_err(|e| format!("Wave MME meta upload: {e}"))
+        ops.copy_h2d_sync(&buf, slot_base, "Wave MME meta upload")
     }
 
-    fn zero_router_prefix(&self, dev: &HpuDevice, total_acts: u32) -> Result<(), String> {
-        let bytes = (v::mw_rtr_i32_len(u64::from(total_acts)) * 4) as usize;
+    fn zero_router_prefix(&self, ops: &impl WaveDevOps, total_acts: u32) -> Result<(), String> {
+        let bytes = rtr_dirty_bytes(total_acts, &self.plan)? as usize;
         if bytes == 0 {
             return Ok(());
         }
         let zeros = vec![0u8; bytes];
-        dev.copy_h2d_sync(&zeros, self.rtr_addr)
-            .map_err(|e| format!("Wave MME router zero: {e}"))
+        ops.copy_h2d_sync(&zeros, self.rtr_addr, "Wave MME router zero")
     }
 
-    /// Arms both MME Engine ARCs for a monolithic `n_layers`-layer Wave MME decode / verify
-    /// recipe. Returns immediately with zero DCCM writes or H2D copies when confirmed armed for
-    /// the exact same recipe fingerprint.
-    pub fn arm_monolithic(
-        &mut self,
-        dev: &HpuDevice,
-        recipe: &CompiledRecipe,
-        t: u64,
-        k: u64,
-    ) -> Result<(), String> {
-        let want_key = ArmedKey::Monolithic {
-            fp: recipe.fingerprint.clone(),
-        };
-        let key_matches = self.armed_key.as_ref() == Some(&want_key);
-        if v::mw_fast_path_ok(self.arm_state, key_matches) {
-            return Ok(());
-        }
-        let mme = dev
-            .mme_cores()
-            .ok_or_else(|| "Wave MME requested without verified MME firmware".to_string())?;
-        let geom = wave_geometry(k, t, self.ne as u64)
-            .ok_or_else(|| format!("Wave MME geometry unsupported for k={k} t={t} ne={}", self.ne))?;
+    fn zero_router_full(&self, ops: &impl WaveDevOps) -> Result<(), String> {
+        let zeros = vec![0u8; self.plan.rtr_bytes as usize];
+        ops.copy_h2d_sync(&zeros, self.rtr_addr, "Wave MME full router zero")
+    }
+
+    fn monolithic_expectations(&self, geom: WaveGeometry) -> Vec<WaveLayerExpectation> {
         let w12_a_stride = v::mw_expert_bytes(self.hidden, geom.c, self.fp8);
         let w12_c_stride = v::mw_expert_bytes(2 * self.moe_intermediate, geom.c, false);
         let w3_a_stride = v::mw_expert_bytes(self.moe_intermediate, geom.c, self.fp8);
         let w3_c_stride = v::mw_expert_bytes(self.hidden, geom.c, false);
         let scale_wave_bytes = v::mw_scale_wave_bytes(geom.wave_slots, geom.c);
-        let expected: Vec<WaveLayerExpectation> = (0..self.n_layers)
+        (0..self.n_layers)
             .map(|l| WaveLayerExpectation {
                 meta_tensor: format!("L{l}_mme_meta"),
                 rtr_tensor: "mme_rtr_in".into(),
@@ -1180,21 +1388,60 @@ impl MmeWaveRuntime {
                     scale_wave_bytes,
                 }),
             })
-            .collect();
-        let map = self.get_or_parse_wave_map(recipe, &expected)?;
-        if u64::from(map.total_mme_acts) > WAVE_RTR_CAP_U16 {
+            .collect()
+    }
+
+    fn build_monolithic_meta_rows(
+        &self,
+        recipe_name: &str,
+        map: &RecipeWaveMap,
+    ) -> Result<Vec<[i32; 8]>, String> {
+        if map.layers.len() != self.n_layers {
             return Err(format!(
-                "recipe {} has {} MME activations, exceeding router cap {WAVE_RTR_CAP_U16}",
-                recipe.name, map.total_mme_acts
+                "Wave MME recipe {recipe_name}: expected {} layer entries, got {}",
+                self.n_layers,
+                map.layers.len()
             ));
         }
-
-        // Caller must have drained the compute stream when switching recipes.
-        // SAFETY: `dev.compute_stream()` belongs to `dev`.
-        unsafe { dev.sync_stream(dev.compute_stream()) }
-            .map_err(|e| format!("Wave MME drain before arm_monolithic: {e}"))?;
+        if u64::from(map.total_mme_acts) > WAVE_RTR_CAP_U16 {
+            return Err(format!(
+                "recipe {recipe_name} has {} MME activations, exceeding router cap {WAVE_RTR_CAP_U16}",
+                map.total_mme_acts
+            ));
+        }
         let mut meta_rows = Vec::with_capacity(self.n_layers);
         for (l, pos) in map.layers.iter().enumerate() {
+            // TODO(rusty-bends-overhaul): prove every layer's written u16 router span
+            // `[rtr_off + w * wave_stride, rtr_off + w * wave_stride + wave_slots * (a12 + a3))`
+            // lies strictly inside `[0, map.total_mme_acts)` so `rtr_dirty_bytes(prev_total_mme_acts)`
+            // zeroes every word `gaudium_moe_wave_plan` could have written.
+            let per_wave = u64::from(pos.wave_slots)
+                .checked_mul(
+                    u64::from(pos.a12)
+                        .checked_add(u64::from(pos.a3))
+                        .ok_or_else(|| format!("Wave MME {recipe_name} layer {l}: a12+a3 overflow"))?,
+                )
+                .ok_or_else(|| format!("Wave MME {recipe_name} layer {l}: wave span overflow"))?;
+            let last_wave_end = if pos.n_waves == 0 {
+                u64::from(pos.rtr_off)
+            } else {
+                u64::from(pos.rtr_off)
+                    .checked_add(
+                        u64::from(pos.n_waves - 1)
+                            .checked_mul(u64::from(pos.wave_stride))
+                            .ok_or_else(|| {
+                                format!("Wave MME {recipe_name} layer {l}: wave stride overflow")
+                            })?,
+                    )
+                    .and_then(|base| base.checked_add(per_wave))
+                    .ok_or_else(|| format!("Wave MME {recipe_name} layer {l}: router end overflow"))?
+            };
+            if last_wave_end > u64::from(map.total_mme_acts) {
+                return Err(format!(
+                    "Wave MME {recipe_name} layer {l}: router span end {last_wave_end} exceeds total_mme_acts {}",
+                    map.total_mme_acts
+                ));
+            }
             let w12_base = v::mw_w12_entry(l as u64, self.ne as u64, 0) as i32;
             let w3_base = v::mw_w3_entry(l as u64, self.ne as u64, 0) as i32;
             meta_rows.push([
@@ -1208,17 +1455,189 @@ impl MmeWaveRuntime {
                 pos.a3 as i32,
             ]);
         }
+        Ok(meta_rows)
+    }
+
+    /// Registers a monolithic `n_layers`-layer Wave MME decode / verify recipe, allocating (or
+    /// reusing) its disjoint 4 KiB-aligned metadata slice inside [`MME_WAVE_CTRL_BUF`] and
+    /// uploading its `meta_rows` once over `h2d_stream` (no `compute_stream` sync required because
+    /// a freshly allocated slot is never referenced by any in-flight launch).
+    ///
+    /// Returns the 4 KiB-aligned `slot_base` so the caller binds `L<l>_mme_meta` to
+    /// `slot_base + l * WAVE_META_STRIDE_BYTES` when preparing the recipe's `PreparedLaunch`.
+    pub fn register_monolithic(
+        &mut self,
+        dev: &HpuDevice,
+        recipe: &CompiledRecipe,
+        rows: u64,
+        k_top: u64,
+    ) -> Result<u64, String> {
+        if let Some(slot) = self.monolithic_slots.get(&recipe.fingerprint) {
+            if slot.rows != rows || slot.k_top != k_top {
+                return Err(format!(
+                    "Wave MME recipe {} ({}) already registered for (rows={}, k={}), refusing mismatched (rows={rows}, k={k_top})",
+                    recipe.name, recipe.fingerprint, slot.rows, slot.k_top
+                ));
+            }
+            return Ok(slot.slot_base);
+        }
+        // Fail fast on slot exhaustion before serializing/parsing the recipe.
+        if self.next_meta_slot == WAVE_PREFILL_META_SLOT {
+            return Err(
+                "Wave MME internal error: monolithic slot allocator pointed at prefill slot 0"
+                    .to_string(),
+            );
+        }
+        let _ = meta_slot_base(self.meta_addr, &self.plan, self.next_meta_slot)?;
+        let geom = wave_geometry(k_top, rows, self.ne as u64).ok_or_else(|| {
+            format!(
+                "Wave MME geometry unsupported for k={k_top} t={rows} ne={}",
+                self.ne
+            )
+        })?;
+        let expected = self.monolithic_expectations(geom);
+        let map = self.get_or_parse_wave_map(recipe, &expected)?;
+        self.register_monolithic_map(
+            &HpuWaveOps(dev),
+            &recipe.fingerprint,
+            &recipe.name,
+            rows,
+            k_top,
+            &map,
+        )
+    }
+
+    fn register_monolithic_map(
+        &mut self,
+        ops: &impl WaveDevOps,
+        fp: &str,
+        recipe_name: &str,
+        rows: u64,
+        k_top: u64,
+        map: &RecipeWaveMap,
+    ) -> Result<u64, String> {
+        if let Some(slot) = self.monolithic_slots.get(fp) {
+            if slot.rows != rows || slot.k_top != k_top {
+                return Err(format!(
+                    "Wave MME recipe {recipe_name} ({fp}) already registered for (rows={}, k={}), refusing mismatched (rows={rows}, k={k_top})",
+                    slot.rows, slot.k_top
+                ));
+            }
+            return Ok(slot.slot_base);
+        }
+        let slot_idx = self.next_meta_slot;
+        // TODO(rusty-bends-overhaul): prove `slot_idx >= 1` never aliases `WAVE_PREFILL_META_SLOT` (0),
+        // and each distinct fingerprint gets a unique `slot_idx < plan.meta_slots`.
+        if slot_idx == WAVE_PREFILL_META_SLOT {
+            return Err(
+                "Wave MME internal error: monolithic slot allocator pointed at prefill slot 0"
+                    .to_string(),
+            );
+        }
+        let slot_base = meta_slot_base(self.meta_addr, &self.plan, slot_idx)?;
+        let meta_rows = self.build_monolithic_meta_rows(recipe_name, map)?;
+        // Validate dirty-bytes upper bound eagerly at registration time.
+        let _ = rtr_dirty_bytes(map.total_mme_acts, &self.plan)?;
+        // Upload once into this fresh, unbound slot on `h2d_stream` (no compute drain needed).
+        self.upload_meta_rows_to(ops, slot_base, &meta_rows)?;
+        self.next_meta_slot = slot_idx + 1;
+        self.monolithic_slots.insert(
+            fp.to_string(),
+            MonolithicSlot {
+                slot_idx,
+                slot_base,
+                rows,
+                k_top,
+                total_mme_acts: map.total_mme_acts,
+            },
+        );
+        Ok(slot_base)
+    }
+
+    /// Arms both MME Engine ARCs for a previously registered monolithic `n_layers`-layer Wave MME
+    /// decode / verify recipe (`register_monolithic` must have been called when preparing its
+    /// `PreparedLaunch`).
+    ///
+    /// - **Cold entry** (from `Disarmed`, `Uncertain`, or `PrefillTile`): drains `compute_stream`,
+    ///   zeroes the full `rtr[]` buffer (`plan.rtr_bytes`), and configures ARC31/32 DCCM once with
+    ///   `router_entries = WAVE_RTR_CAP_U16` (`65536`) and `FLAG_RESET_ON_DISPATCH_ECB`.
+    /// - **Same-recipe consecutive launch** (`prev_fp == next_fp`): zero work (no sync, no memset,
+    ///   no H2D, no DCCM write).
+    /// - **Monolithic-to-monolithic switch** (`prev_fp != next_fp`): enqueues a stream-ordered
+    ///   device `synMemsetD32Async` on `compute_stream` covering only the previous recipe's dirty
+    ///   router prefix (`rtr_dirty_bytes(prev_total_mme_acts)`), with zero `sync_stream()`, zero
+    ///   host H2D, and zero ARC31/32 DCCM writes.
+    pub fn arm_monolithic(
+        &mut self,
+        dev: &HpuDevice,
+        recipe: &CompiledRecipe,
+        t: u64,
+        k: u64,
+    ) -> Result<(), String> {
+        self.arm_monolithic_fp(&HpuWaveOps(dev), &recipe.fingerprint, &recipe.name, t, k)
+    }
+
+    fn arm_monolithic_fp(
+        &mut self,
+        ops: &impl WaveDevOps,
+        fp: &str,
+        recipe_name: &str,
+        t: u64,
+        k: u64,
+    ) -> Result<(), String> {
+        let Some(slot) = self.monolithic_slots.get(fp) else {
+            return Err(format!(
+                "Wave MME recipe {recipe_name} ({fp}) was not registered before arm_monolithic()"
+            ));
+        };
+        if slot.rows != t || slot.k_top != k {
+            return Err(format!(
+                "Wave MME recipe {recipe_name} ({fp}) registered for (rows={}, k={}), but arm_monolithic() called with (rows={t}, k={k})",
+                slot.rows, slot.k_top
+            ));
+        }
+        let next_acts = slot.total_mme_acts;
+
+        let key_matches = self.armed_key == Some(ArmedKey::Monolithic);
+        if v::mw_fast_path_ok(self.arm_state, key_matches) {
+            if let Some((prev_fp, prev_acts)) = self.last_monolithic.as_ref() {
+                if prev_fp == fp {
+                    return Ok(());
+                }
+                let dirty_bytes = rtr_dirty_bytes(*prev_acts, &self.plan)?;
+                if dirty_bytes > 0 {
+                    // Stream-ordered device memset on `compute_stream`: Synapse inserts LongSO
+                    // barriers `COMPUTE(prev) -> DMA_D2D(memset) -> COMPUTE(next)` on-device with
+                    // zero host sync and zero ARC31/32 DCCM writes.
+                    if let Err(e) = ops.zero_hbm_compute(
+                        self.rtr_addr,
+                        dirty_bytes,
+                        "Wave MME switch router zero",
+                    ) {
+                        // Fail-closed: router state is unknown, force full cold re-entry next time.
+                        self.arm_state = v::mw_arm_finish(v::mw_arm_begin(self.arm_state), false);
+                        self.armed_key = None;
+                        self.last_monolithic = None;
+                        return Err(e);
+                    }
+                }
+                self.last_monolithic = Some((fp.to_string(), next_acts));
+                return Ok(());
+            }
+        }
+
+        ops.check_mme_ready("Wave MME")?;
+        // Cold entry into monolithic mode: drain compute stream, zero the full router buffer
+        // (`WAVE_RTR_CAP_U16` entries = `plan.rtr_bytes`), and configure ARC31/32 DCCM once.
+        ops.sync_compute("Wave MME drain before arm_monolithic")?;
 
         // Invalidate cached state BEFORE mutating HBM or firmware so any H2D/configure failure
         // leaves the runtime `MwUncertain` (disabling fast-paths and forcing hardware disarm).
         self.arm_state = v::mw_arm_begin(self.arm_state);
         self.armed_key = None;
+        self.last_monolithic = None;
 
-        if let Err(e) = self.upload_meta_rows(dev, &meta_rows) {
-            self.arm_state = v::mw_arm_finish(self.arm_state, false);
-            return Err(e);
-        }
-        if let Err(e) = self.zero_router_prefix(dev, map.total_mme_acts) {
+        if let Err(e) = self.zero_router_full(ops) {
             self.arm_state = v::mw_arm_finish(self.arm_state, false);
             return Err(e);
         }
@@ -1229,15 +1648,16 @@ impl MmeWaveRuntime {
             table_hbm_addr: self.table_addr,
             table_entries: self.plan.table_entries,
             router_hbm_off: self.rtr_off_in_win,
-            router_entries: map.total_mme_acts,
+            router_entries: WAVE_RTR_CAP_U16 as u32,
             wd_seq_start: 0,
             wd_seq_end: 0,
             sync_sob_lbu_addr: 0,
         };
-        match mme.configure_reset_per_launch(&cfg) {
+        match ops.configure_reset_per_launch(&cfg) {
             Ok(()) => {
                 self.arm_state = v::mw_arm_finish(self.arm_state, true);
-                self.armed_key = Some(want_key);
+                self.armed_key = Some(ArmedKey::Monolithic);
+                self.last_monolithic = Some((fp.to_string(), next_acts));
                 Ok(())
             }
             Err(e) => {
@@ -1248,11 +1668,12 @@ impl MmeWaveRuntime {
     }
 
     /// Arms both MME Engine ARCs for one full `n_layers`-layer prefill tile (`ple` + `gdn`/`qsa`)
-    /// using an exact `wd_seq_end = cur + tile_total_acts` window so any trailing drafter/head
-    /// recipes run in automatic passthrough with zero host syncs. If either ARC's live `u32`
-    /// `wd_seq` counter is within `tile_total_acts` of wrapping `u32::MAX`, transitions both ARCs
-    /// to `MODE_PASSTHROUGH | FLAG_RESET_ON_DISPATCH_ECB` and runs `reset_wd_seq` (a harmless
-    /// single-launch MME recipe such as `head_t1`) to reset both counters before arming.
+    /// using dedicated metadata slot `0` and an exact `wd_seq_end = cur + tile_total_acts` window
+    /// so any trailing drafter/head recipes run in automatic passthrough with zero host syncs. If
+    /// either ARC's live `u32` `wd_seq` counter is within `tile_total_acts` of wrapping
+    /// `u32::MAX`, transitions both ARCs to `MODE_PASSTHROUGH | FLAG_RESET_ON_DISPATCH_ECB` and
+    /// runs `reset_wd_seq` (a harmless single-launch MME recipe such as `head_t1`) to reset both
+    /// counters before arming.
     #[allow(clippy::too_many_arguments)]
     pub fn arm_prefill_tile<F>(
         &mut self,
@@ -1270,9 +1691,8 @@ impl MmeWaveRuntime {
     where
         F: FnOnce(&HpuDevice) -> Result<(), String>,
     {
-        let mme = dev
-            .mme_cores()
-            .ok_or_else(|| "Wave MME prefill requested without verified MME firmware".to_string())?;
+        let ops = HpuWaveOps(dev);
+        ops.check_mme_ready("Wave MME prefill")?;
         let geom = wave_geometry(k, t, self.ne as u64)
             .ok_or_else(|| format!("Wave MME prefill geometry unsupported for k={k} t={t}"))?;
         for aux in aux_zero_recipes {
@@ -1312,7 +1732,41 @@ impl MmeWaveRuntime {
             Some(r) => self.get_or_parse_dense_count(r)?,
             None => 0,
         };
+        let key = (
+            ple_recipe.map(|r| r.fingerprint.clone()).unwrap_or_default(),
+            gdn_recipe.fingerprint.clone(),
+            qsa_recipe.fingerprint.clone(),
+        );
+        self.arm_prefill_tile_maps(
+            &ops,
+            key,
+            ple_layers,
+            ple_acts,
+            &gdn_map,
+            &qsa_map,
+            is_full_attn,
+            t,
+            || reset_wd_seq(dev),
+        )
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn arm_prefill_tile_maps<F>(
+        &mut self,
+        ops: &impl WaveDevOps,
+        key: (String, String, String),
+        ple_layers: &[usize],
+        ple_acts: u32,
+        gdn_map: &RecipeWaveMap,
+        qsa_map: &RecipeWaveMap,
+        is_full_attn: &[bool],
+        t: u64,
+        reset_wd_seq: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce() -> Result<(), String>,
+    {
+        ops.check_mme_ready("Wave MME prefill")?;
         let mut cursor = 0u32;
         let mut meta_rows = Vec::with_capacity(self.n_layers);
         for (l, &full) in is_full_attn.iter().enumerate() {
@@ -1321,7 +1775,7 @@ impl MmeWaveRuntime {
                     .checked_add(ple_acts)
                     .ok_or_else(|| "prefill tile MME count overflow".to_string())?;
             }
-            let lmap = if full { &qsa_map } else { &gdn_map };
+            let lmap = if full { qsa_map } else { gdn_map };
             let pos = lmap.layers[0];
             let w12_base = v::mw_w12_entry(l as u64, self.ne as u64, 0) as i32;
             let w3_base = v::mw_w3_entry(l as u64, self.ne as u64, 0) as i32;
@@ -1347,26 +1801,19 @@ impl MmeWaveRuntime {
         }
 
         // Drain compute before sampling live `wd_seq` for `configure_relative`.
-        // SAFETY: `dev.compute_stream()` belongs to `dev`.
-        unsafe { dev.sync_stream(dev.compute_stream()) }
-            .map_err(|e| format!("Wave MME drain before arm_prefill_tile: {e}"))?;
-        let want_key = ArmedKey::Prefill {
-            key: (
-                ple_recipe.map(|r| r.fingerprint.clone()).unwrap_or_default(),
-                gdn_recipe.fingerprint.clone(),
-                qsa_recipe.fingerprint.clone(),
-            ),
-        };
+        ops.sync_compute("Wave MME drain before arm_prefill_tile")?;
+        let want_key = ArmedKey::Prefill { key };
         let key_matches = self.armed_key.as_ref() == Some(&want_key);
         let need_upload = !v::mw_fast_path_ok(self.arm_state, key_matches);
 
         // Invalidate cached state BEFORE mutating HBM or firmware.
         self.arm_state = v::mw_arm_begin(self.arm_state);
         self.armed_key = None;
+        self.last_monolithic = None;
 
         // If either ARC's live u32 `wd_seq` counter would wrap across `[seq, seq + tile_total_acts)`,
         // reset both counters to near-zero via one passthrough `DISPATCH_ECB_V3` launch first.
-        let (seq0, seq2) = match mme.wd_seqs() {
+        let (seq0, seq2) = match ops.wd_seqs() {
             Ok(s) => s,
             Err(e) => {
                 self.arm_state = v::mw_arm_finish(self.arm_state, false);
@@ -1376,27 +1823,27 @@ impl MmeWaveRuntime {
         if seq0.checked_add(tile_total_acts).is_none()
             || seq2.checked_add(tile_total_acts).is_none()
         {
-            if let Err(e) = mme.set_passthrough_reset_on_dispatch() {
+            if let Err(e) = ops.set_passthrough_reset_on_dispatch() {
                 self.arm_state = v::mw_arm_finish(self.arm_state, false);
                 return Err(format!("Wave MME prefill wd_seq wrap reset config: {e}"));
             }
-            if let Err(e) = reset_wd_seq(dev) {
+            if let Err(e) = reset_wd_seq() {
                 self.arm_state = v::mw_arm_finish(self.arm_state, false);
                 return Err(format!("Wave MME prefill wd_seq wrap reset launch: {e}"));
             }
-            // SAFETY: `dev.compute_stream()` belongs to `dev`.
-            if let Err(e) = unsafe { dev.sync_stream(dev.compute_stream()) } {
+            if let Err(e) = ops.sync_compute("Wave MME prefill wd_seq wrap reset sync") {
                 self.arm_state = v::mw_arm_finish(self.arm_state, false);
-                return Err(format!("Wave MME prefill wd_seq wrap reset sync: {e}"));
+                return Err(e);
             }
         }
 
         if need_upload {
-            if let Err(e) = self.upload_meta_rows(dev, &meta_rows) {
+            let prefill_base = meta_slot_base(self.meta_addr, &self.plan, WAVE_PREFILL_META_SLOT)?;
+            if let Err(e) = self.upload_meta_rows_to(ops, prefill_base, &meta_rows) {
                 self.arm_state = v::mw_arm_finish(self.arm_state, false);
                 return Err(e);
             }
-            if let Err(e) = self.zero_router_prefix(dev, tile_total_acts) {
+            if let Err(e) = self.zero_router_prefix(ops, tile_total_acts) {
                 self.arm_state = v::mw_arm_finish(self.arm_state, false);
                 return Err(e);
             }
@@ -1413,7 +1860,7 @@ impl MmeWaveRuntime {
             wd_seq_end: 0,
             sync_sob_lbu_addr: 0,
         };
-        match mme.configure_relative(&cfg, tile_total_acts) {
+        match ops.configure_relative(&cfg, tile_total_acts) {
             Ok(_) => {
                 self.arm_state = v::mw_arm_finish(self.arm_state, true);
                 self.armed_key = Some(want_key);
@@ -1430,20 +1877,22 @@ impl MmeWaveRuntime {
     /// confirmed `MwDisarmed`. Drains the compute stream first so no in-flight Wave MME launch
     /// loses its routed configuration.
     pub fn disarm(&mut self, dev: &HpuDevice) -> Result<(), String> {
+        self.disarm_with(&HpuWaveOps(dev))
+    }
+
+    fn disarm_with(&mut self, ops: &impl WaveDevOps) -> Result<(), String> {
         if !v::mw_disarm_needs_hw(self.arm_state) {
+            self.armed_key = None;
+            self.last_monolithic = None;
             return Ok(());
         }
         self.armed_key = None;
-        // SAFETY: `dev.compute_stream()` belongs to `dev`.
-        if let Err(e) = unsafe { dev.sync_stream(dev.compute_stream()) } {
+        self.last_monolithic = None;
+        if let Err(e) = ops.sync_compute("Wave MME drain before disarm") {
             self.arm_state = v::mw_disarm_finish(self.arm_state, false);
-            return Err(format!("Wave MME drain before disarm: {e}"));
+            return Err(e);
         }
-        let Some(mme) = dev.mme_cores() else {
-            self.arm_state = v::mw_disarm_finish(self.arm_state, false);
-            return Err("Wave MME disarm requested without MME firmware handle".to_string());
-        };
-        if let Err(e) = mme.set_passthrough() {
+        if let Err(e) = ops.set_passthrough() {
             self.arm_state = v::mw_disarm_finish(self.arm_state, false);
             return Err(e);
         }
@@ -1531,19 +1980,88 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_window_plan_qwen4_fits_under_2mib() {
+    fn ctrl_window_plan_qwen4_multi_slot_layout_and_window_bounds() {
         let p = ctrl_window_plan(40, 256).expect("qwen4 ctrl plan");
         assert_eq!(p.table_entries, 20_481);
-        assert!(p.span < 1024 * 1024, "span={} bytes", p.span);
-        assert!(p.alloc_bytes <= 2 * 1024 * 1024, "alloc={}", p.alloc_bytes);
-        // 151 layers x 217 experts => 1 + 2*151*217 = 65535? Wait: 1 + 2*151*217 = 65535 (max valid),
-        // while 65536 (e.g. 151 x 217 = 65535 -> last index 65534 < 0xFFFF; 128 x 256 = 65537 -> rejected;
-        // 16384 x 2 = 65537 -> rejected; 151 x 217 vs 1 + 2*16384*2 = 65537; exact 65536 is impossible
-        // for 1 + 2*l*ne since it is always odd, and 65535 has max index 65534 < 0xFFFF!
-        // Verify 65537 (e.g. 128 x 256) and u64::MAX are rejected without overflow.
+        assert_eq!(p.meta_slice_bytes, 8192);
+        assert_eq!(p.meta_slice_bytes % WAVE_META_SLICE_ALIGN, 0);
+        assert!(p.meta_slice_bytes >= 40 * WAVE_META_STRIDE_BYTES);
+        assert_eq!(p.meta_slots, WAVE_MAX_META_SLOTS as u64);
+        assert_eq!(p.meta_bytes, p.meta_slots * p.meta_slice_bytes);
+        assert_eq!(p.rtr_off, p.table_bytes);
+        assert_eq!(p.meta_off, p.table_bytes + p.rtr_bytes);
+        assert_eq!(p.span, p.table_bytes + p.rtr_bytes + p.meta_bytes);
+        assert_eq!(p.alloc_bytes, 2 * p.span);
+        assert!(p.span < 4 * 1024 * 1024, "span={} bytes", p.span);
+        assert!(p.alloc_bytes <= 8 * 1024 * 1024, "alloc={}", p.alloc_bytes);
+        assert!(p.alloc_bytes <= fw::HBM_WIN_SIZE);
+
+        // Verify 256 MiB window placement & disjoint 4 KiB-aligned meta slots across both
+        // already-aligned bases and bases straddling a 256 MiB boundary.
+        let base_prefix = u64::from(fw::HBM_HI_PREFIX) << 32;
+        for raw in [
+            base_prefix + 0x0010_0000,
+            base_prefix + fw::HBM_WIN_SIZE - 0x0008_0000, // crosses 256 MiB boundary -> shifts to second half
+        ] {
+            let placed = v::nc_window_place(raw, p.span, fw::HBM_WIN_SIZE);
+            assert!(v::nc_in_window(placed, p.span, fw::HBM_WIN_SIZE));
+            let table_addr = placed;
+            let rtr_addr = placed + p.rtr_off;
+            let meta_addr = placed + p.meta_off;
+            let rtr_off_in_win = (rtr_addr % fw::HBM_WIN_SIZE) as u32;
+
+            // Validate full 65536-entry IndirectConfig used across all monolithic recipes.
+            let cfg = IndirectConfig {
+                mode: fw::MODE_ROUTED,
+                flags: fw::FLAG_WAIT_VIRT_TPC_SOB | fw::FLAG_RESET_ON_DISPATCH_ECB,
+                table_hbm_addr: table_addr,
+                table_entries: p.table_entries,
+                router_hbm_off: rtr_off_in_win,
+                router_entries: WAVE_RTR_CAP_U16 as u32,
+                wd_seq_start: 0,
+                wd_seq_end: 0,
+                sync_sob_lbu_addr: 0,
+            };
+            cfg.validate().expect("monolithic IndirectConfig must validate");
+
+            // Every slot 0..WAVE_MAX_META_SLOTS is 4 KiB-aligned, strictly inside `[placed, placed+span)`,
+            // disjoint from table/rtr, and pairwise disjoint from every other slot.
+            let mut prev_end = rtr_addr + p.rtr_bytes;
+            for slot in 0..WAVE_MAX_META_SLOTS {
+                let sb = meta_slot_base(meta_addr, &p, slot).expect("valid slot");
+                assert_eq!(sb % WAVE_META_SLICE_ALIGN, 0);
+                assert!(sb >= prev_end, "slot {slot} overlaps previous region");
+                let send = sb + p.meta_slice_bytes;
+                assert!(send <= placed + p.span, "slot {slot} exceeds ctrl span");
+                assert!(v::mme_no_overlap(
+                    rtr_addr - placed,
+                    p.rtr_bytes,
+                    sb - placed,
+                    p.meta_slice_bytes,
+                ));
+                prev_end = send;
+            }
+            assert_eq!(prev_end, placed + p.span);
+            assert!(meta_slot_base(meta_addr, &p, WAVE_MAX_META_SLOTS).is_err());
+        }
+
+        // Verify 65537 (e.g. 128 x 256), oversized u64::MAX, and 0 layers are rejected without overflow.
         assert!(ctrl_window_plan(128, 256).is_err());
         assert!(ctrl_window_plan(u64::MAX, 256).is_err());
         assert!(ctrl_window_plan(0, 256).is_err());
+    }
+
+    #[test]
+    fn rtr_dirty_bytes_handles_even_odd_zero_and_cap() {
+        let p = ctrl_window_plan(40, 256).expect("qwen4 ctrl plan");
+        assert_eq!(rtr_dirty_bytes(0, &p).unwrap(), 0);
+        assert_eq!(rtr_dirty_bytes(1, &p).unwrap(), 4);
+        assert_eq!(rtr_dirty_bytes(2, &p).unwrap(), 4);
+        assert_eq!(rtr_dirty_bytes(3, &p).unwrap(), 8);
+        assert_eq!(rtr_dirty_bytes(801, &p).unwrap(), 1604);
+        assert_eq!(rtr_dirty_bytes(65_535, &p).unwrap(), p.rtr_bytes);
+        assert_eq!(rtr_dirty_bytes(65_536, &p).unwrap(), p.rtr_bytes);
+        assert!(rtr_dirty_bytes(65_537, &p).is_err());
     }
 
     #[test]
@@ -1813,5 +2331,439 @@ mod tests {
             g_small_base.fingerprint("syn-test"),
             g_small_wave.fingerprint("syn-test")
         );
+    }
+
+    #[derive(Default)]
+    struct MockWaveOps {
+        sync_compute: std::cell::Cell<usize>,
+        h2d_copies: std::cell::RefCell<Vec<(u64, usize)>>,
+        zero_compute: std::cell::RefCell<Vec<(u64, u64)>>,
+        dccm_monolithic: std::cell::RefCell<Vec<IndirectConfig>>,
+        dccm_relative: std::cell::RefCell<Vec<(IndirectConfig, u32)>>,
+        passthrough: std::cell::Cell<usize>,
+        passthrough_reset: std::cell::Cell<usize>,
+        wd_seq: std::cell::Cell<(u32, u32)>,
+        fail_zero_compute: std::cell::Cell<bool>,
+        fail_dccm: std::cell::Cell<bool>,
+    }
+
+    impl MockWaveOps {
+        fn clear_counts(&self) {
+            self.sync_compute.set(0);
+            self.h2d_copies.borrow_mut().clear();
+            self.zero_compute.borrow_mut().clear();
+            self.dccm_monolithic.borrow_mut().clear();
+            self.dccm_relative.borrow_mut().clear();
+            self.passthrough.set(0);
+            self.passthrough_reset.set(0);
+        }
+    }
+
+    impl WaveDevOps for MockWaveOps {
+        fn check_mme_ready(&self, _ctx: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn sync_compute(&self, _ctx: &str) -> Result<(), String> {
+            self.sync_compute.set(self.sync_compute.get() + 1);
+            Ok(())
+        }
+
+        fn copy_h2d_sync(&self, src: &[u8], dst_hbm: u64, _ctx: &str) -> Result<(), String> {
+            self.h2d_copies.borrow_mut().push((dst_hbm, src.len()));
+            Ok(())
+        }
+
+        fn zero_hbm_compute(&self, dst_hbm: u64, bytes: u64, _ctx: &str) -> Result<(), String> {
+            if self.fail_zero_compute.get() {
+                return Err("injected zero_hbm_compute failure".into());
+            }
+            self.zero_compute.borrow_mut().push((dst_hbm, bytes));
+            Ok(())
+        }
+
+        fn configure_reset_per_launch(&self, cfg: &IndirectConfig) -> Result<(), String> {
+            if self.fail_dccm.get() {
+                return Err("injected dccm configure failure".into());
+            }
+            cfg.validate()?;
+            self.dccm_monolithic.borrow_mut().push(*cfg);
+            Ok(())
+        }
+
+        fn configure_relative(&self, cfg: &IndirectConfig, window_len: u32) -> Result<(u32, u32), String> {
+            if self.fail_dccm.get() {
+                return Err("injected dccm relative failure".into());
+            }
+            let (s0, s2) = self.wd_seq.get();
+            let mut check = *cfg;
+            check.wd_seq_start = s0;
+            check.wd_seq_end = s0.checked_add(window_len).ok_or("wd_seq overflow")?;
+            check.validate()?;
+            self.dccm_relative.borrow_mut().push((*cfg, window_len));
+            Ok((s0, s2))
+        }
+
+        fn wd_seqs(&self) -> Result<(u32, u32), String> {
+            Ok(self.wd_seq.get())
+        }
+
+        fn set_passthrough(&self) -> Result<(), String> {
+            self.passthrough.set(self.passthrough.get() + 1);
+            Ok(())
+        }
+
+        fn set_passthrough_reset_on_dispatch(&self) -> Result<(), String> {
+            self.passthrough_reset.set(self.passthrough_reset.get() + 1);
+            Ok(())
+        }
+    }
+
+    fn make_mock_runtime(ops: &MockWaveOps) -> MmeWaveRuntime {
+        let mut spec = qwen4_35b_spec();
+        spec.moe_routed = true;
+        let nl = spec.n_layers as usize;
+        let base_prefix = u64::from(fw::HBM_HI_PREFIX) << 32;
+        let ew12: Vec<u64> = (0..nl).map(|l| base_prefix + 0x2000_0000 + (l as u64) * 0x0200_0000).collect();
+        let ew3: Vec<u64> = (0..nl).map(|l| base_prefix + 0x8000_0000 + (l as u64) * 0x0100_0000).collect();
+        let kernels = WaveKernelDigests {
+            layout: WaveTpcLayout::Bf16,
+            plan: "plan".into(),
+            gather: "gather".into(),
+            swiglu: "swiglu".into(),
+            comb: "comb".into(),
+        };
+        let rt = MmeWaveRuntime::init_with(ops, base_prefix + 0x0010_0000, &spec, &ew12, &ew3, kernels)
+            .expect("init mock MmeWaveRuntime");
+        ops.clear_counts();
+        rt
+    }
+
+    fn synthetic_monolithic_map(n_layers: usize, wave_slots: u32, n_waves: u32, extra_tail: u32) -> RecipeWaveMap {
+        use crate::mme::recipe_map::LayerWavePos;
+        let stride = 2 * wave_slots;
+        let per_layer = 4 + n_waves * stride;
+        let mut layers = Vec::with_capacity(n_layers);
+        for l in 0..n_layers {
+            layers.push(LayerWavePos {
+                rtr_off: (l as u32) * per_layer + 2,
+                wave_stride: stride,
+                wave_slots,
+                n_waves,
+                a12: 1,
+                a3: 1,
+            });
+        }
+        RecipeWaveMap {
+            total_mme_acts: (n_layers as u32) * per_layer + extra_tail,
+            layers,
+        }
+    }
+
+    fn synthetic_single_layer_map(wave_slots: u32, n_waves: u32) -> RecipeWaveMap {
+        use crate::mme::recipe_map::LayerWavePos;
+        let stride = 2 * wave_slots;
+        RecipeWaveMap {
+            total_mme_acts: 4 + n_waves * stride,
+            layers: vec![LayerWavePos {
+                rtr_off: 2,
+                wave_stride: stride,
+                wave_slots,
+                n_waves,
+                a12: 1,
+                a3: 1,
+            }],
+        }
+    }
+
+    #[test]
+    fn monolithic_slot_registry_reuses_validates_and_exhausts_fail_closed() {
+        let ops = MockWaveOps::default();
+        let mut rt = make_mock_runtime(&ops);
+        let map_k0 = synthetic_monolithic_map(rt.n_layers, 8, 1, 1);
+
+        // First registration allocates slot 1 (never prefill slot 0) and uploads meta once on H2D
+        // with zero compute_stream syncs.
+        let s1 = rt
+            .register_monolithic_map(&ops, "fp_k0", "q4_step_k0", 1, 8, &map_k0)
+            .expect("register fp_k0");
+        assert_eq!(s1, rt.meta_addr + rt.plan.meta_slice_bytes);
+        assert_ne!(s1, rt.meta_addr);
+        assert_eq!(ops.sync_compute.get(), 0);
+        assert_eq!(ops.h2d_copies.borrow().len(), 1);
+        assert_eq!(ops.h2d_copies.borrow()[0].0, s1);
+        assert_eq!(ops.h2d_copies.borrow()[0].1, rt.n_layers * WAVE_META_STRIDE_BYTES as usize);
+
+        // Reuse identical fingerprint: returns same base, zero extra H2D or sync.
+        let s1_again = rt
+            .register_monolithic_map(&ops, "fp_k0", "q4_step_k0", 1, 8, &map_k0)
+            .expect("reuse fp_k0");
+        assert_eq!(s1_again, s1);
+        assert_eq!(ops.h2d_copies.borrow().len(), 1);
+        assert_eq!(ops.sync_compute.get(), 0);
+
+        // Mismatched rows or k_top on the same fingerprint is rejected fail-closed.
+        assert!(rt.register_monolithic_map(&ops, "fp_k0", "q4_step_k0", 2, 8, &map_k0).is_err());
+        assert!(rt.register_monolithic_map(&ops, "fp_k0", "q4_step_k0", 1, 4, &map_k0).is_err());
+
+        // Unregistered recipe or mismatched (t, k) in arm_monolithic fails closed.
+        assert!(rt.arm_monolithic_fp(&ops, "fp_unknown", "unknown", 1, 8).is_err());
+        assert!(rt.arm_monolithic_fp(&ops, "fp_k0", "q4_step_k0", 2, 8).is_err());
+        assert!(rt.arm_monolithic_fp(&ops, "fp_k0", "q4_step_k0", 1, 4).is_err());
+
+        // Out-of-bounds layer router span is rejected without consuming a slot.
+        let mut bad_map = map_k0.clone();
+        bad_map.total_mme_acts = 10;
+        assert!(rt.register_monolithic_map(&ops, "fp_bad", "bad", 1, 8, &bad_map).is_err());
+        assert!(rt.monolithic_meta_base("fp_bad").is_none());
+
+        // Fill all remaining monolithic slots (2..WAVE_MAX_META_SLOTS), verifying disjoint 4 KiB-aligned bases.
+        let mut bases = std::collections::BTreeSet::new();
+        bases.insert(rt.meta_addr); // slot 0 (prefill)
+        bases.insert(s1); // slot 1
+        for slot in 2..WAVE_MAX_META_SLOTS {
+            let fp = format!("fp_slot_{slot}");
+            let base = rt
+                .register_monolithic_map(&ops, &fp, &fp, 1, 8, &map_k0)
+                .expect("slot within capacity");
+            assert_eq!(base, rt.meta_addr + (slot as u64) * rt.plan.meta_slice_bytes);
+            assert_eq!(base % WAVE_META_SLICE_ALIGN, 0);
+            assert!(bases.insert(base), "duplicate slot base for slot {slot}");
+        }
+        assert_eq!(bases.len(), WAVE_MAX_META_SLOTS);
+
+        // Next distinct fingerprint hits slot exhaustion fail-closed.
+        let err = rt
+            .register_monolithic_map(&ops, "fp_overflow", "overflow", 1, 8, &map_k0)
+            .expect_err("must fail on slot exhaustion");
+        assert!(err.contains("exhausted"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn verify_launch_bindings_accepts_disjoint_meta_slots_and_rejects_splits() {
+        use crate::synapse::recipe_cache::{verify_launch_bindings, BindingViolation, RetrievedTensorDesc};
+        use std::collections::BTreeMap;
+
+        let ops = MockWaveOps::default();
+        let mut rt = make_mock_runtime(&ops);
+        let map_a = synthetic_monolithic_map(rt.n_layers, 8, 1, 0);
+        let map_b = synthetic_monolithic_map(rt.n_layers, 64, 1, 0);
+        let slot_a = rt.register_monolithic_map(&ops, "fp_a", "a", 1, 8, &map_a).unwrap();
+        let slot_b = rt.register_monolithic_map(&ops, "fp_b", "b", 8, 8, &map_b).unwrap();
+        assert_ne!(slot_a, slot_b);
+
+        let mut descs = vec![RetrievedTensorDesc {
+            name: "mme_rtr_in".into(),
+            tensor_id: 1,
+            section_id: 10,
+            offset_in_section: 0,
+            is_input: true,
+            dtype: SynDataType::Int32 as u32,
+            dims: vec![WAVE_RTR_CAP_I32],
+        }];
+        for l in 0..rt.n_layers {
+            descs.push(RetrievedTensorDesc {
+                name: format!("L{l}_mme_rtr"),
+                tensor_id: (100 + l) as u64,
+                section_id: 10,
+                offset_in_section: 0,
+                is_input: false,
+                dtype: SynDataType::Int32 as u32,
+                dims: vec![WAVE_RTR_CAP_I32],
+            });
+            descs.push(RetrievedTensorDesc {
+                name: format!("L{l}_mme_meta"),
+                tensor_id: (200 + l) as u64,
+                section_id: 11,
+                offset_in_section: (l as u64) * WAVE_META_STRIDE_BYTES,
+                is_input: true,
+                dtype: SynDataType::Int32 as u32,
+                dims: vec![8],
+            });
+        }
+
+        for slot_base in [slot_a, slot_b] {
+            let mut bindings = BTreeMap::new();
+            bindings.insert("mme_rtr_in".into(), rt.rtr_addr);
+            for l in 0..rt.n_layers {
+                bindings.insert(format!("L{l}_mme_rtr"), rt.rtr_addr);
+                bindings.insert(
+                    format!("L{l}_mme_meta"),
+                    slot_base + (l as u64) * WAVE_META_STRIDE_BYTES,
+                );
+            }
+            verify_launch_bindings(&descs, &bindings, 0, 0)
+                .expect("disjoint monolithic slot must pass verify_launch_bindings");
+
+            // Mixing one layer onto a different slot base must fail with MismatchedSectionBase.
+            let mut split = bindings.clone();
+            split.insert(
+                "L1_mme_meta".into(),
+                rt.meta_addr + WAVE_META_STRIDE_BYTES, // slot 0 instead of slot_base
+            );
+            assert!(matches!(
+                verify_launch_bindings(&descs, &split, 0, 0),
+                Err(BindingViolation::MismatchedSectionBase { section: 11, .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn arm_monolithic_state_machine_eliminates_sync_and_dccm_on_switches() {
+        let ops = MockWaveOps::default();
+        let mut rt = make_mock_runtime(&ops);
+
+        // Odd activation count for M0 (`801` -> dirty_bytes = ceil(801/2)*4 = 401*4 = 1604),
+        // even counts for M7 (`5280` -> 10560 B) and M3 (`2720` -> 5440 B).
+        let map_m0 = synthetic_monolithic_map(rt.n_layers, 8, 1, 1);
+        assert_eq!(map_m0.total_mme_acts, 801);
+        let map_m7 = synthetic_monolithic_map(rt.n_layers, 64, 1, 0);
+        assert_eq!(map_m7.total_mme_acts, 5280);
+        let map_m3 = synthetic_monolithic_map(rt.n_layers, 32, 1, 0);
+        assert_eq!(map_m3.total_mme_acts, 2720);
+
+        let slot0 = rt.register_monolithic_map(&ops, "fp_m0", "m0", 1, 8, &map_m0).unwrap();
+        let slot7 = rt.register_monolithic_map(&ops, "fp_m7", "m7", 8, 8, &map_m7).unwrap();
+        let slot3 = rt.register_monolithic_map(&ops, "fp_m3", "m3", 4, 8, &map_m3).unwrap();
+        assert_eq!(ops.sync_compute.get(), 0);
+        assert_eq!(ops.h2d_copies.borrow().len(), 3);
+        assert_eq!(ops.zero_compute.borrow().len(), 0);
+        assert_eq!(ops.dccm_monolithic.borrow().len(), 0);
+        assert!(slot0 != rt.meta_addr && slot7 != slot0 && slot3 != slot7);
+        ops.clear_counts();
+
+        // 1. Disarmed -> Monolithic(M0): cold entry (1 sync, 1 full rtr H2D, 1 DCCM write w/ 65536, 0 zero_hbm_compute).
+        rt.arm_monolithic_fp(&ops, "fp_m0", "m0", 1, 8).unwrap();
+        assert_eq!(ops.sync_compute.get(), 1);
+        assert_eq!(ops.h2d_copies.borrow().as_slice(), &[(rt.rtr_addr, rt.plan.rtr_bytes as usize)]);
+        assert_eq!(ops.zero_compute.borrow().len(), 0);
+        assert_eq!(ops.dccm_monolithic.borrow().len(), 1);
+        assert_eq!(ops.dccm_monolithic.borrow()[0].router_entries, WAVE_RTR_CAP_U16 as u32);
+        assert_eq!(
+            ops.dccm_monolithic.borrow()[0].flags,
+            fw::FLAG_WAIT_VIRT_TPC_SOB | fw::FLAG_RESET_ON_DISPATCH_ECB
+        );
+        ops.clear_counts();
+
+        // 2. Monolithic(M0) -> Monolithic(M0): same recipe -> ZERO work of any kind.
+        rt.arm_monolithic_fp(&ops, "fp_m0", "m0", 1, 8).unwrap();
+        assert_eq!(ops.sync_compute.get(), 0);
+        assert_eq!(ops.h2d_copies.borrow().len(), 0);
+        assert_eq!(ops.zero_compute.borrow().len(), 0);
+        assert_eq!(ops.dccm_monolithic.borrow().len(), 0);
+
+        // 3. Monolithic(M0) -> Monolithic(M7): switch -> ZERO sync, ZERO H2D, ZERO DCCM,
+        //    1 stream-ordered zero_hbm_compute covering M0's odd 801 acts (= 1604 B).
+        rt.arm_monolithic_fp(&ops, "fp_m7", "m7", 8, 8).unwrap();
+        assert_eq!(ops.sync_compute.get(), 0);
+        assert_eq!(ops.h2d_copies.borrow().len(), 0);
+        assert_eq!(ops.dccm_monolithic.borrow().len(), 0);
+        assert_eq!(ops.zero_compute.borrow().as_slice(), &[(rt.rtr_addr, 1604)]);
+        ops.clear_counts();
+
+        // 4. Monolithic(M7) -> Monolithic(M7): same recipe -> ZERO work.
+        rt.arm_monolithic_fp(&ops, "fp_m7", "m7", 8, 8).unwrap();
+        assert_eq!(ops.sync_compute.get(), 0);
+        assert_eq!(ops.h2d_copies.borrow().len(), 0);
+        assert_eq!(ops.zero_compute.borrow().len(), 0);
+        assert_eq!(ops.dccm_monolithic.borrow().len(), 0);
+
+        // 5. Monolithic(M7) -> Monolithic(M3): switch -> ZERO sync, ZERO H2D, ZERO DCCM,
+        //    1 stream-ordered zero_hbm_compute covering M7's 5280 acts (= 10560 B).
+        rt.arm_monolithic_fp(&ops, "fp_m3", "m3", 4, 8).unwrap();
+        assert_eq!(ops.sync_compute.get(), 0);
+        assert_eq!(ops.h2d_copies.borrow().len(), 0);
+        assert_eq!(ops.dccm_monolithic.borrow().len(), 0);
+        assert_eq!(ops.zero_compute.borrow().as_slice(), &[(rt.rtr_addr, 10_560)]);
+        ops.clear_counts();
+
+        // 6. Monolithic(M3) -> PrefillTile(P1): drains compute, clears last_monolithic, uploads
+        //    meta into dedicated slot 0 (`rt.meta_addr`), zeroes prefill prefix, arms relative.
+        let gdn_map = synthetic_single_layer_map(64, 1);
+        let qsa_map = synthetic_single_layer_map(64, 1);
+        let is_full: Vec<bool> = (0..rt.n_layers).map(|l| l % 4 == 3).collect();
+        let ple_layers = [1usize, 5, 9, 13, 17, 21, 25, 29, 33, 37];
+        rt.arm_prefill_tile_maps(
+            &ops,
+            ("ple".into(), "gdn".into(), "qsa".into()),
+            &ple_layers,
+            2,
+            &gdn_map,
+            &qsa_map,
+            &is_full,
+            8,
+            || Ok(()),
+        )
+        .unwrap();
+        let want_prefill_acts = (rt.n_layers as u32) * gdn_map.total_mme_acts + (ple_layers.len() as u32) * 2;
+        assert_eq!(ops.sync_compute.get(), 1);
+        assert_eq!(ops.zero_compute.borrow().len(), 0);
+        assert_eq!(ops.h2d_copies.borrow().len(), 2);
+        // Prefill meta goes to slot 0 (`rt.meta_addr`), never touching monolithic slots 1..3.
+        assert_eq!(ops.h2d_copies.borrow()[0].0, rt.meta_addr);
+        assert_eq!(
+            ops.h2d_copies.borrow()[1],
+            (rt.rtr_addr, rtr_dirty_bytes(want_prefill_acts, &rt.plan).unwrap() as usize)
+        );
+        assert_eq!(ops.dccm_relative.borrow().len(), 1);
+        assert_eq!(ops.dccm_relative.borrow()[0].1, want_prefill_acts);
+        assert!(rt.last_monolithic.is_none());
+        ops.clear_counts();
+
+        // 7. PrefillTile(P1) -> PrefillTile(P1): same prefill tile skips slot-0 upload/zero.
+        rt.arm_prefill_tile_maps(
+            &ops,
+            ("ple".into(), "gdn".into(), "qsa".into()),
+            &ple_layers,
+            2,
+            &gdn_map,
+            &qsa_map,
+            &is_full,
+            8,
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(ops.sync_compute.get(), 1);
+        assert_eq!(ops.h2d_copies.borrow().len(), 0);
+        assert_eq!(ops.dccm_relative.borrow().len(), 1);
+        ops.clear_counts();
+
+        // 8. PrefillTile(P1) -> Monolithic(M7): cold re-entry into monolithic (1 sync, 1 full rtr H2D, 1 DCCM).
+        rt.arm_monolithic_fp(&ops, "fp_m7", "m7", 8, 8).unwrap();
+        assert_eq!(ops.sync_compute.get(), 1);
+        assert_eq!(ops.h2d_copies.borrow().as_slice(), &[(rt.rtr_addr, rt.plan.rtr_bytes as usize)]);
+        assert_eq!(ops.zero_compute.borrow().len(), 0);
+        assert_eq!(ops.dccm_monolithic.borrow().len(), 1);
+        ops.clear_counts();
+
+        // 9. Monolithic(M7) -> Disarmed: drains compute, restores passthrough, clears last_monolithic.
+        rt.disarm_with(&ops).unwrap();
+        assert_eq!(ops.sync_compute.get(), 1);
+        assert_eq!(ops.passthrough.get(), 1);
+        assert!(rt.last_monolithic.is_none());
+        ops.clear_counts();
+
+        // 10. Disarmed -> Disarmed: no-op.
+        rt.disarm_with(&ops).unwrap();
+        assert_eq!(ops.sync_compute.get(), 0);
+        assert_eq!(ops.passthrough.get(), 0);
+
+        // 11. Fail-closed switch error: if zero_hbm_compute fails during switch, state becomes
+        //     MwUncertain and next arm_monolithic forces full cold re-entry (sync + full rtr + DCCM).
+        rt.arm_monolithic_fp(&ops, "fp_m7", "m7", 8, 8).unwrap();
+        ops.clear_counts();
+        ops.fail_zero_compute.set(true);
+        assert!(rt.arm_monolithic_fp(&ops, "fp_m3", "m3", 4, 8).is_err());
+        assert_eq!(rt.arm_state, v::MwArmState::MwUncertain);
+        assert!(rt.armed_key.is_none());
+        assert!(rt.last_monolithic.is_none());
+        ops.fail_zero_compute.set(false);
+        ops.clear_counts();
+
+        rt.arm_monolithic_fp(&ops, "fp_m3", "m3", 4, 8).unwrap();
+        assert_eq!(ops.sync_compute.get(), 1);
+        assert_eq!(ops.h2d_copies.borrow().as_slice(), &[(rt.rtr_addr, rt.plan.rtr_bytes as usize)]);
+        assert_eq!(ops.zero_compute.borrow().len(), 0);
+        assert_eq!(ops.dccm_monolithic.borrow().len(), 1);
     }
 }

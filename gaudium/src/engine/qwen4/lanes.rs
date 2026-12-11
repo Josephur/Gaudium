@@ -1134,7 +1134,7 @@ pub(super) fn allocate_and_init(
             base.insert(name.clone(), addr);
         }
     }
-    if let (Some(rtr), Some(meta)) = (addrs.mme_wave_rtr, addrs.mme_wave_meta) {
+    if let Some(rtr) = addrs.mme_wave_rtr {
         base.insert("mme_rtr_in".to_string(), rtr);
         let mut l = 0usize;
         while let (Some(&w12), Some(&w3)) = (
@@ -1144,10 +1144,9 @@ pub(super) fn allocate_and_init(
             base.insert(format!("L{l}_EW12_s0"), w12);
             base.insert(format!("L{l}_EW3_s0"), w3);
             base.insert(format!("L{l}_mme_rtr"), rtr);
-            base.insert(
-                format!("L{l}_mme_meta"),
-                meta + (l as u64) * crate::engine::mme_moe::WAVE_META_STRIDE_BYTES,
-            );
+            // `L{l}_mme_meta` is intentionally omitted from `base`: each monolithic batched step
+            // registers its own disjoint metadata slot in `prepare()` so switching recipes needs
+            // zero `compute_stream` drains or metadata H2D re-uploads.
             l += 1;
         }
     }
@@ -2246,6 +2245,13 @@ fn split_pair_name(name: &str) -> Option<(&str, &str)> {
     Some((&name[..sep], &name[sep + 1..]))
 }
 
+fn step_key_rows(key: &Q4StepKey) -> u64 {
+    match &key.0 {
+        Q4StepKind::K0 { b, .. } => *b,
+        Q4StepKind::Spec { widths, .. } => widths.iter().copied().sum(),
+    }
+}
+
 fn prepare(
     eng: &mut Qwen4Engine,
     key: &Q4StepKey,
@@ -2261,8 +2267,28 @@ fn prepare(
     {
         return Ok(());
     }
+    let mme_meta_base = if let Some(mme_rt) = eng.mme_wave.as_mut() {
+        let rt = eng.lanes.as_ref().expect("lanes");
+        let recipe = &rt.recipes[key];
+        Some(mme_rt.register_monolithic(
+            &eng.dev,
+            recipe,
+            step_key_rows(key),
+            eng.spec.experts_per_tok,
+        )?)
+    } else {
+        None
+    };
     let rt = eng.lanes.as_ref().expect("lanes");
     let mut pool = rt.base.clone();
+    if let Some(meta_base) = mme_meta_base {
+        for l in 0..eng.spec.n_layers as usize {
+            pool.insert(
+                format!("L{l}_mme_meta"),
+                meta_base + (l as u64) * crate::engine::mme_moe::WAVE_META_STRIDE_BYTES,
+            );
+        }
+    }
     let is_spec = matches!(key.0, Q4StepKind::Spec { .. });
     let is_replay = matches!(key.0, Q4StepKind::Spec { replay: true, .. });
     let multi_prefix = match &key.0 {
