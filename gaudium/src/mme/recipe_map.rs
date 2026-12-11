@@ -78,6 +78,10 @@ const MME_DREG_BASE_ADDR_A: u32 = MME_REG_BASE_ADDR_A >> 2;
 /// Gaudi 2 MME `ARCH_BASE_ADDR_B` byte offset (`0xB020`) and dword `dreg_offset` (`0xB020 >> 2 = 0x2C08`).
 const MME_REG_BASE_ADDR_B: u32 = 0xB020;
 const MME_DREG_BASE_ADDR_B: u32 = MME_REG_BASE_ADDR_B >> 2;
+/// Gaudi 2 on-chip 48 MiB SRAM device address range (`gaudi2.h`: `SRAM_BASE_ADDR`, `SRAM_SIZE`).
+const GAUDI2_SRAM_BASE: u64 = 0x1000_FFFF_FD00_0000;
+const GAUDI2_SRAM_SIZE: u64 = 0x0300_0000;
+const GAUDI2_SRAM_END: u64 = GAUDI2_SRAM_BASE + GAUDI2_SRAM_SIZE;
 
 /// Gaudi 2 TPC `TENSOR_0_BASE_ADDR` byte offset (`0xB5DC`) and per-tensor stride (`0x50` bytes).
 const TPC_REG_TENSOR_0_BASE: u32 = 0xB5DC;
@@ -312,12 +316,18 @@ pub enum OperandASpace {
     Raw,
 }
 
+/// Gaudi 2 MME work-descriptor context size (`sizeof(mme_wd_ctxt_exact_t) == 0x24`) and slot count.
+const MME_WD_CTXT_BYTES: usize = 36;
+const MME_WD_CTXT_SLOTS: usize = 8;
+
 /// Decoded per-activation operand-A / operand-B sequence of one serialized recipe (verified across
 /// both MME Engine ARCs: engine 0 / ARC 31 and engine 1 / ARC 32).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecipeMmeActivations {
     /// Total unconditional MME activations (`dynamic_ecb` `WD_FENCE_AND_EXE` count).
     pub total_mme_acts: u32,
+    /// Per-activation `(bm, virt_tpc_thr)` from `arc_jobs[MME]` `dynamic_ecb` + `mme_wd_ctxt`.
+    pub mme_wd_tpc_wait: Vec<(u8, u16)>,
     /// For each MME activation `0..total_mme_acts`, the persistent `(tensor_name, byte_offset)`
     /// bound to `ARCH_BASE_ADDR_B` (verified identical on engine 0 and engine 1).
     pub operand_b: Vec<Option<(String, u64)>>,
@@ -526,17 +536,19 @@ fn advance_ecb_in_chunk(p: usize, cmd_sz: usize, limit: usize, label: &str) -> R
     Ok(next)
 }
 
-/// Counts unconditional `ECB_CMD_WD_FENCE_AND_EXE` commands inside a Gaudi 2 dynamic ECB stream,
-/// honoring both the leading `ECB_CMD_LIST_SIZE` byte bound and firmware's 256-byte chunk refill
-/// boundaries while rejecting conditional (`bit 25`), dynamic-skip (`bit 27`), or `SKIP_META`
-/// commands.
-fn count_dynamic_wd_cmds(buf: &[u8]) -> Result<u32, String> {
+/// Walks `arc_jobs[MME]`'s dynamic ECB stream, honoring both the leading `ECB_CMD_LIST_SIZE`
+/// byte bound and firmware's 256-byte chunk refill boundaries while rejecting conditional
+/// (`bit 25`), dynamic-skip (`bit 27`), or `SKIP_META` commands, and records `(bm, virt_tpc_thr)`
+/// for every `WD_FENCE_AND_EXE` activation (matching `g2cf-arc-mme/main.c:605-618`).
+fn decode_dynamic_mme_wds(buf: &[u8], dyn_buf: &[u8]) -> Result<Vec<(u8, u16)>, String> {
     let limit = parse_ecb_list_limit(buf, "dynamic ECB")?;
     if limit <= 4 {
-        return Ok(0);
+        return Ok(Vec::new());
     }
     let mut p = 4usize;
-    let mut wds = 0u32;
+    let mut out: Vec<(u8, u16)> = Vec::new();
+    let mut slots: [Option<(u8, u16)>; MME_WD_CTXT_SLOTS] = [None; MME_WD_CTXT_SLOTS];
+    let mut virt_tpc: u16 = 0;
     while p < limit {
         let w0 = read_u32_le(buf, p)?;
         let op = w0 & 0xF;
@@ -546,7 +558,11 @@ fn count_dynamic_wd_cmds(buf: &[u8]) -> Result<u32, String> {
                     "unexpected embedded MME dynamic ECB LIST_SIZE at offset {p}"
                 ));
             }
-            ECB_CMD_SFG | ECB_CMD_RESET_SOSET => {
+            ECB_CMD_SFG => {
+                p = advance_ecb_in_chunk(p, 4, limit, "dynamic ECB")?;
+            }
+            ECB_CMD_RESET_SOSET => {
+                virt_tpc = 0;
                 p = advance_ecb_in_chunk(p, 4, limit, "dynamic ECB")?;
             }
             ECB_CMD_NOP => {
@@ -565,12 +581,53 @@ fn count_dynamic_wd_cmds(buf: &[u8]) -> Result<u32, String> {
                         "unsupported conditional/dynamic-skip MME WD_FENCE_AND_EXE (cond_act={cond_act}, dyn_skip={dyn_skip}) at offset {p}"
                     ));
                 }
-                wds = wds
-                    .checked_add(1)
-                    .ok_or_else(|| "dynamic ECB WD count overflow".to_string())?;
+                let ctxt_id = ((w0 >> 11) & 0x7) as usize;
+                let wait = if let Some((bm, tpc_delta)) = slots[ctxt_id] {
+                    if (bm & 1) != 0 {
+                        virt_tpc = virt_tpc.wrapping_add(tpc_delta);
+                        (bm, virt_tpc & 0x7FE0)
+                    } else {
+                        (bm, 0)
+                    }
+                } else {
+                    (0, 0)
+                };
+                out.push(wait);
                 p = advance_ecb_in_chunk(p, 4, limit, "dynamic ECB WD")?;
             }
-            ECB_CMD_SCHED_DMA | ECB_CMD_SCHED_DMA_V2 => {
+            ECB_CMD_SCHED_DMA => {
+                let next_p = advance_ecb_in_chunk(p, 8, limit, "dynamic ECB SCHED_DMA")?;
+                let addr_idx = (w0 >> 5) & 0x7;
+                let sz = ((w0 >> 8) & 0x3FF) as usize;
+                let gc_off = ((w0 >> 18) & 0x1FFF) as usize;
+                let src_off = read_u32_le(buf, p + 4)? as usize;
+                if addr_idx == 2
+                    && sz == MME_WD_CTXT_BYTES
+                    && (gc_off % MME_WD_CTXT_BYTES) == 0
+                {
+                    let slot = gc_off / MME_WD_CTXT_BYTES;
+                    if slot < MME_WD_CTXT_SLOTS {
+                        let end = src_off
+                            .checked_add(sz)
+                            .ok_or_else(|| "MME SCHED_DMA source offset overflow".to_string())?;
+                        if end > dyn_buf.len() {
+                            return Err(format!(
+                                "MME SCHED_DMA source [{src_off}, {end}) exceeds dynamic_blobs_buffer len {}",
+                                dyn_buf.len()
+                            ));
+                        }
+                        let word0 = read_u32_le(dyn_buf, src_off + 4)?;
+                        let bm = ((word0 >> 24) & 0xFF) as u8;
+                        let tpc_delta = u16::from_le_bytes([
+                            dyn_buf[src_off + 8],
+                            dyn_buf[src_off + 9],
+                        ]);
+                        slots[slot] = Some((bm, tpc_delta));
+                    }
+                }
+                p = next_p;
+            }
+            ECB_CMD_SCHED_DMA_V2 => {
                 p = advance_ecb_in_chunk(p, 8, limit, "dynamic ECB SCHED_DMA")?;
             }
             ECB_CMD_SKIP_META => {
@@ -590,7 +647,7 @@ fn count_dynamic_wd_cmds(buf: &[u8]) -> Result<u32, String> {
             "MME dynamic ECB overrun: ended at {p}, list_size {limit}"
         ));
     }
-    Ok(wds)
+    Ok(out)
 }
 
 fn touches_base_cache(reg: u32, bytes: u32) -> bool {
@@ -625,6 +682,8 @@ fn decode_static_operands(
     let mut base_cache_a: [Option<(OperandASpace, u64)>; CP_BASE_REGS_CACHE_SLOTS] =
         Default::default();
     let mut cur_a: Option<(OperandASpace, u64)> = None;
+    let mut cur_a_raw_lo: Option<u32> = None;
+    let mut cur_a_raw_hi: Option<u32> = None;
     let mut cur_c: Option<(OperandASpace, u64)> = None;
     let mut cur_b: Option<(String, u64)> = None;
     let mut out_a: Vec<Option<(OperandASpace, u64)>> = Vec::new();
@@ -759,7 +818,32 @@ fn decode_static_operands(
                                             cur_c = None;
                                         }
                                         if touches_reg64(reg, 4, MME_REG_BASE_ADDR_A) {
-                                            cur_a = None;
+                                            // Track unpatched `exec_buf` (`ai == 1`) 32-bit
+                                            // DescriptorShadow updates to `ARCH_BASE_ADDR_A`
+                                            // (`0xB018` lo / `0xB01C` hi) used by Gaudi 2's
+                                            // 48 MiB SRAM ring; fail closed on any patched or
+                                            // misaligned write.
+                                            if ai == 1 && reg == MME_REG_BASE_ADDR_A {
+                                                cur_a_raw_lo = Some(dw0);
+                                                cur_a = cur_a_raw_hi.map(|hi| {
+                                                    (
+                                                        OperandASpace::Raw,
+                                                        u64::from(dw0) | (u64::from(hi) << 32),
+                                                    )
+                                                });
+                                            } else if ai == 1 && reg == MME_REG_BASE_ADDR_A + 4 {
+                                                cur_a_raw_hi = Some(dw0);
+                                                cur_a = cur_a_raw_lo.map(|lo| {
+                                                    (
+                                                        OperandASpace::Raw,
+                                                        u64::from(lo) | (u64::from(dw0) << 32),
+                                                    )
+                                                });
+                                            } else {
+                                                cur_a_raw_lo = None;
+                                                cur_a_raw_hi = None;
+                                                cur_a = None;
+                                            }
                                         }
                                         if touches_reg64(reg, 4, MME_REG_BASE_ADDR_B) {
                                             cur_b = None;
@@ -881,6 +965,8 @@ fn decode_static_operands(
                                             let k = ((MME_REG_BASE_ADDR_A - reg) / 8) as usize;
                                             let po = q + 8 + k * 8;
                                             if ai == 0 {
+                                                cur_a_raw_lo = None;
+                                                cur_a_raw_hi = None;
                                                 cur_a = resolve_patched_u64(pp_by_byte, po)
                                                     .map(|(sidx, ea)| {
                                                         (OperandASpace::Section(sidx), ea)
@@ -888,6 +974,8 @@ fn decode_static_operands(
                                             } else {
                                                 let lo = read_u32_le(buf, po)?;
                                                 let hi = read_u32_le(buf, po + 4)?;
+                                                cur_a_raw_lo = Some(lo);
+                                                cur_a_raw_hi = Some(hi);
                                                 cur_a = Some((
                                                     OperandASpace::Raw,
                                                     u64::from(lo) | (u64::from(hi) << 32),
@@ -940,6 +1028,13 @@ fn decode_static_operands(
                                                 cur_a = base_cache_a[bidx].and_then(|(sp, base)| {
                                                     base.checked_add(u64::from(dw0)).map(|ea| (sp, ea))
                                                 });
+                                                if let Some((OperandASpace::Raw, v)) = cur_a {
+                                                    cur_a_raw_lo = Some(v as u32);
+                                                    cur_a_raw_hi = Some((v >> 32) as u32);
+                                                } else {
+                                                    cur_a_raw_lo = None;
+                                                    cur_a_raw_hi = None;
+                                                }
                                             } else {
                                                 cur_b = base_cache_b[bidx].as_ref().and_then(|(n, ea)| {
                                                     ea.checked_add(u64::from(dw0))
@@ -964,7 +1059,12 @@ fn decode_static_operands(
                                             || dreg == MME_DREG_BASE_ADDR_A
                                             || dreg == MME_DREG_BASE_ADDR_B
                                         {
-                                            if pred != 0 || rel != 0 || dw_enable != 3 {
+                                            // Per Gaudi 2 `WriteReg64Common::fillLongBinary` and
+                                            // `blob_to_desc_map.cpp`: `rel == 1` is base-relative
+                                            // (`CP_BASE_REGS_CACHE[base] + offset`, emitted when
+                                            // workspace offsets exceed 2 GiB); `rel == 0` is
+                                            // absolute and rejected fail-closed.
+                                            if pred != 0 || rel != 1 || dw_enable != 3 {
                                                 return Err(format!(
                                                     "eng{eng_idx}: unsupported WREG64_LONG (pred={pred}, rel={rel}, dw_enable={dw_enable}) to dreg {dreg:#x}"
                                                 ));
@@ -980,6 +1080,13 @@ fn decode_static_operands(
                                                 cur_a = base_cache_a[bidx].and_then(|(sp, base)| {
                                                     base.checked_add(off64).map(|ea| (sp, ea))
                                                 });
+                                                if let Some((OperandASpace::Raw, v)) = cur_a {
+                                                    cur_a_raw_lo = Some(v as u32);
+                                                    cur_a_raw_hi = Some((v >> 32) as u32);
+                                                } else {
+                                                    cur_a_raw_lo = None;
+                                                    cur_a_raw_hi = None;
+                                                }
                                             } else {
                                                 cur_b = base_cache_b[bidx].as_ref().and_then(|(n, ea)| {
                                                     ea.checked_add(off64).map(|off| (n.clone(), off))
@@ -1337,7 +1444,7 @@ fn decode_tpc_static_tensors(
                                     let rel = (dw1 >> 9) & 1;
                                     let dreg = (dw1 >> 10) & 0x3FFF;
                                     if let Some(ti) = tpc_tensor_slot_of_dreg(dreg) {
-                                        if pred != 0 || rel != 0 || dw_enable != 3 {
+                                        if pred != 0 || rel != 1 || dw_enable != 3 {
                                             return Err(format!(
                                                 "TPC: unsupported WREG64_LONG (pred={pred}, rel={rel}, dw_enable={dw_enable}) to T{ti}"
                                             ));
@@ -1353,7 +1460,7 @@ fn decode_tpc_static_tensors(
                                         };
                                         written_here[ti] = true;
                                     } else if dreg == TPC_DREG_KERNEL_BASE_ADDR {
-                                        if pred != 0 || rel != 0 || dw_enable != 3 {
+                                        if pred != 0 || rel != 1 || dw_enable != 3 {
                                             return Err(format!(
                                                 "TPC: unsupported WREG64_LONG (pred={pred}, rel={rel}, dw_enable={dw_enable}) to KERNEL_BASE_ADDRESS"
                                             ));
@@ -1704,6 +1811,7 @@ pub fn parse_recipe_mme_activations(bytes: &[u8]) -> Result<RecipeMmeActivations
     let (Some((sbuf, soff)), Some(dbuf)) = (mme_static, mme_dyn) else {
         return Ok(RecipeMmeActivations {
             total_mme_acts: 0,
+            mme_wd_tpc_wait: Vec::new(),
             operand_b: Vec::new(),
             operand_a_eng0: Vec::new(),
             operand_a_eng1: Vec::new(),
@@ -1831,7 +1939,9 @@ pub fn parse_recipe_mme_activations(bytes: &[u8]) -> Result<RecipeMmeActivations
         let _node_exe_idx = c.u32()?;
     }
 
-    let dyn_wds = count_dynamic_wd_cmds(dbuf)?;
+    let mme_wd_tpc_wait = decode_dynamic_mme_wds(dbuf, dyn_buf)?;
+    let dyn_wds = u32::try_from(mme_wd_tpc_wait.len())
+        .map_err(|_| "dynamic ECB WD count overflow".to_string())?;
     let (sbuf0, sbuf1) = if soff > 0 && soff < sbuf.len() {
         if soff.checked_mul(2) != Some(sbuf.len()) {
             return Err(format!(
@@ -1888,6 +1998,7 @@ pub fn parse_recipe_mme_activations(bytes: &[u8]) -> Result<RecipeMmeActivations
 
     Ok(RecipeMmeActivations {
         total_mme_acts: dyn_wds,
+        mme_wd_tpc_wait,
         operand_b: op_b0,
         operand_a_eng0: op_a0,
         operand_a_eng1: op_a1,
@@ -1978,6 +2089,85 @@ fn verify_wave_slot_order(
         prev = Some(cur);
     }
     first.ok_or_else(|| format!("layer {li} wave {wi} {phase}: empty wave"))
+}
+
+/// Verifies a Synapse SRAM-prefetched `W12` operand-A wave (e.g. `T = 2048, C = 128`, where eDMA
+/// stages each `x2_s` slot into Gaudi 2's 48 MiB on-chip SRAM ring before `W12` executes):
+/// - Both MME engines resolve to the exact same `OperandASpace::Raw(addr)` on every slot.
+/// - Every slot `[addr, addr + expected_stride)` lies strictly inside Gaudi 2's 48 MiB SRAM
+///   `[GAUDI2_SRAM_BASE, GAUDI2_SRAM_END)`.
+/// - All `b` slot addresses in the wave are distinct (zero aliasing).
+/// - Consecutive slots advance by exact `+expected_stride` with at most one wrap around the
+///   48 MiB SRAM ring (`addr < prev`).
+// TODO(rusty-bends-overhaul): prove `verify_wave_w12_sram_ring` rejects any address outside
+// `[GAUDI2_SRAM_BASE, GAUDI2_SRAM_END)`, any duplicate slot, or >1 ring wrap.
+fn verify_wave_w12_sram_ring(
+    operand_a_eng0: &[Option<(OperandASpace, u64)>],
+    operand_a_eng1: &[Option<(OperandASpace, u64)>],
+    li: usize,
+    wi: usize,
+    phase_start: usize,
+    b: usize,
+    expected_stride: u64,
+) -> Result<(), String> {
+    if expected_stride == 0 {
+        return Err(format!(
+            "layer {li} wave {wi} W12: expected SRAM operand-A stride must be nonzero"
+        ));
+    }
+    let mut seen: HashSet<u64> = HashSet::with_capacity(b);
+    let mut prev: Option<u64> = None;
+    let mut wraps = 0usize;
+    for bi in 0..b {
+        let idx = phase_start + bi;
+        let a0 = operand_a_eng0.get(idx).copied().flatten().ok_or_else(|| {
+            format!("layer {li} wave {wi} W12 slot {bi}: eng0 missing resolved operand-A address")
+        })?;
+        let a1 = operand_a_eng1.get(idx).copied().flatten().ok_or_else(|| {
+            format!("layer {li} wave {wi} W12 slot {bi}: eng1 missing resolved operand-A address")
+        })?;
+        if a0 != a1 {
+            return Err(format!(
+                "layer {li} wave {wi} W12 slot {bi}: eng0 operand-A {a0:?} != eng1 {a1:?}"
+            ));
+        }
+        let (OperandASpace::Raw, addr) = a0 else {
+            return Err(format!(
+                "layer {li} wave {wi} W12 slot {bi}: mixed HBM/SRAM operand-A address {a0:?} mid-wave"
+            ));
+        };
+        let end = addr.checked_add(expected_stride).ok_or_else(|| {
+            format!(
+                "layer {li} wave {wi} W12 slot {bi}: SRAM address {addr:#x} + stride {expected_stride:#x} overflow"
+            )
+        })?;
+        if addr < GAUDI2_SRAM_BASE || end > GAUDI2_SRAM_END {
+            return Err(format!(
+                "layer {li} wave {wi} W12 slot {bi}: raw operand-A [{addr:#x}, {end:#x}) outside Gaudi 2 48 MiB SRAM [{GAUDI2_SRAM_BASE:#x}, {GAUDI2_SRAM_END:#x})"
+            ));
+        }
+        if !seen.insert(addr) {
+            return Err(format!(
+                "layer {li} wave {wi} W12 slot {bi}: duplicate SRAM operand-A address {addr:#x}"
+            ));
+        }
+        if let Some(paddr) = prev {
+            let want = paddr.checked_add(expected_stride).ok_or_else(|| {
+                format!("layer {li} wave {wi} W12 slot {bi}: SRAM stride overflow")
+            })?;
+            if addr != want {
+                if wraps == 0 && addr < paddr {
+                    wraps += 1;
+                } else {
+                    return Err(format!(
+                        "layer {li} wave {wi} W12 slot {bi}: SRAM operand-A {addr:#x} != expected {want:#x} (wraps={wraps})"
+                    ));
+                }
+            }
+        }
+        prev = Some(addr);
+    }
+    Ok(())
 }
 
 /// Validates that `ta` (already known to execute `role`'s exact trusted kernel `.text` digest)
@@ -2473,6 +2663,26 @@ pub fn extract_wave_map(
             ));
         }
 
+        // Fail-closed: Wave 0 W12[0] (activation `start`) MUST carry a direct `VIRTUAL_SOB_INDEX_TPC`
+        // wait (`(bm & 1) != 0 && tpc_thr > 0`) in `arc_jobs[MME]`'s dynamic ECB so firmware's
+        // `FLAG_WAIT_VIRT_TPC_SOB` stalls ARC 31/32 until `mw_plan`/`mw_gather` commits `router[]`
+        // (and invalidates `last_rtr_line`) before reading `router[rtr_off]`. If Synapse inserts an
+        // intermediate eDMA/SRAM prefetch before `W12[0]` (`bm = 0x04`, `tpc = 0`), ARC would race
+        // `mw_plan` and read stale router entries.
+        // TODO(rusty-bends-overhaul): prove `w12_wave0_tpc_sob_wait_ok(bm, thr)` holds for every layer.
+        let (w12_bm, w12_tpc_thr) = acts
+            .mme_wd_tpc_wait
+            .get(start)
+            .copied()
+            .ok_or_else(|| {
+                format!("layer {li}: missing dynamic MME SOB wait info for W12[0] (act {start})")
+            })?;
+        if (w12_bm & 1) == 0 || w12_tpc_thr == 0 {
+            return Err(format!(
+                "layer {li} wave 0 W12[0] (act {start}): missing direct virtual TPC SOB wait (bm={w12_bm:#x}, tpc_thr={w12_tpc_thr}); MME ARC FLAG_WAIT_VIRT_TPC_SOB would race mw_plan writing router[]"
+            ));
+        }
+
         for wi in 0..w {
             let ws = start + wi * wave_stride;
             for bi in 0..b {
@@ -2561,22 +2771,40 @@ pub fn extract_wave_map(
                 format!("layer {li} wave {wi}: TPC mw_sw activation {swi} missing ACT (T{sw_act_slot}) address")
             })?;
 
-            // Anchor W12 input (`xg2`) directly to `mw_gather`'s output buffer + wave offset.
-            let want_w12_a_off = (wi as u64)
-                .checked_mul(w12_wave_bytes)
-                .and_then(|d| xg2_addr.1.checked_add(d))
-                .ok_or_else(|| format!("layer {li} wave {wi}: W12 offset overflow"))?;
-            let _w12_start = verify_wave_slot_order(
-                &acts.operand_a_eng0,
-                &acts.operand_a_eng1,
-                li,
-                wi,
-                "W12",
-                ws,
-                b,
-                exp.w12_a_stride,
-                Some((xg2_addr.0, want_w12_a_off)),
-            )?;
+            // Anchor W12 input (`xg2`) directly to `mw_gather`'s HBM output buffer + wave offset,
+            // OR when Synapse eDMA-prefetches `x2_s` into Gaudi 2's 48 MiB SRAM ring (e.g.
+            // `T = 2048, C = 128`), verify the strict dual-engine SRAM ring while `W12_out` below
+            // continues proving exact HBM slot order `0..B-1` directly against `mw_sw[wi].GU`.
+            if matches!(
+                acts.operand_a_eng0.get(ws).copied().flatten(),
+                Some((OperandASpace::Raw, _))
+            ) {
+                verify_wave_w12_sram_ring(
+                    &acts.operand_a_eng0,
+                    &acts.operand_a_eng1,
+                    li,
+                    wi,
+                    ws,
+                    b,
+                    exp.w12_a_stride,
+                )?;
+            } else {
+                let want_w12_a_off = (wi as u64)
+                    .checked_mul(w12_wave_bytes)
+                    .and_then(|d| xg2_addr.1.checked_add(d))
+                    .ok_or_else(|| format!("layer {li} wave {wi}: W12 offset overflow"))?;
+                let _w12_start = verify_wave_slot_order(
+                    &acts.operand_a_eng0,
+                    &acts.operand_a_eng1,
+                    li,
+                    wi,
+                    "W12",
+                    ws,
+                    b,
+                    exp.w12_a_stride,
+                    Some((xg2_addr.0, want_w12_a_off)),
+                )?;
+            }
             // Anchor W12 output (`GU_wi`) directly to `mw_sw[wi]`'s input T0 buffer.
             let _w12_c_start = verify_wave_slot_order(
                 &acts.operand_c_eng0,
@@ -2771,6 +2999,8 @@ mod tests {
         bf16_comb_elide_sr_t4: bool,
         gather_elide_x_t0: bool,
         fp8_comb_elide_sr_t7: bool,
+        w12_edma_only_no_tpc_wait: bool,
+        w12_zero_tpc_sob_thr: bool,
     }
 
     impl Default for SynthOpts {
@@ -2835,6 +3065,8 @@ mod tests {
                 bf16_comb_elide_sr_t4: false,
                 gather_elide_x_t0: false,
                 fp8_comb_elide_sr_t7: false,
+                w12_edma_only_no_tpc_wait: false,
+                w12_zero_tpc_sob_thr: false,
             }
         }
     }
@@ -3014,31 +3246,6 @@ mod tests {
         let soff = sbuf_eng[0].len() as u32;
         let mut sbuf = sbuf_eng[0].clone();
         sbuf.extend_from_slice(&sbuf_eng[1]);
-
-        let mut dbuf = Vec::new();
-        push_u32(&mut dbuf, 0);
-        if opts.dyn_nop_cross_chunk {
-            // Pad to offset 252, then emit an 8-byte NOP crossing the 256-byte chunk boundary.
-            let pad_dw0 = ((252 - 4) / 4 - 1) as u32;
-            push_u32(&mut dbuf, ECB_CMD_NOP | (pad_dw0 << 9));
-            dbuf.resize(252, 0);
-            push_u32(&mut dbuf, ECB_CMD_NOP | (1u32 << 9)); // 8 bytes -> ends at 260 > 256
-            push_u32(&mut dbuf, 0);
-        }
-        for (i, _) in act_specs.iter().enumerate() {
-            let mut wd = ECB_CMD_WD_FENCE_AND_EXE;
-            if opts.cond_wd && i == 0 {
-                wd |= 1 << 25;
-            }
-            push_u32(&mut dbuf, wd);
-        }
-        let dlen = if opts.truncate_dyn_list_sz && dbuf.len() >= 8 {
-            (dbuf.len() - 4) as u32
-        } else {
-            dbuf.len() as u32
-        };
-        let dhdr = ECB_CMD_LIST_SIZE | (dlen << 8);
-        dbuf[0..4].copy_from_slice(&dhdr.to_le_bytes());
 
         // Build TPC static ECB: load base cache, then mw_plan -> mw_gather -> mw_sw[0..W-1] -> mw_comb.
         let mut tpc_sbuf = Vec::new();
@@ -3420,6 +3627,65 @@ mod tests {
                 dyn_buf[i * TPC_WD_CTXT_BYTES + TPC_WD_CTXT_SWITCH_BYTE] = 1;
             }
         }
+        let mme_dyn_base = dyn_buf.len();
+        dyn_buf.resize(mme_dyn_base + act_specs.len() * MME_WD_CTXT_BYTES, 0);
+        let mut dbuf = Vec::new();
+        push_u32(&mut dbuf, 0);
+        if opts.dyn_nop_cross_chunk {
+            // Pad to offset 252, then emit an 8-byte NOP crossing the 256-byte chunk boundary.
+            let pad_dw0 = ((252 - 4) / 4 - 1) as u32;
+            push_u32(&mut dbuf, ECB_CMD_NOP | (pad_dw0 << 9));
+            dbuf.resize(252, 0);
+            push_u32(&mut dbuf, ECB_CMD_NOP | (1u32 << 9)); // 8 bytes -> ends at 260 > 256
+            push_u32(&mut dbuf, 0);
+        }
+        let first_w12_idx = act_specs.iter().position(|&(b_sec, _, _)| {
+            tensors
+                .iter()
+                .any(|&(name, sec)| sec == b_sec && name.ends_with("EW12_s0"))
+        });
+        for i in 0..act_specs.len() {
+            let slot = (i % MME_WD_CTXT_SLOTS) as u32;
+            let ctxt_off = mme_dyn_base + i * MME_WD_CTXT_BYTES;
+            let is_w12_0 = first_w12_idx == Some(i);
+            let (bm, tpc_delta): (u8, u16) = if opts.w12_edma_only_no_tpc_wait && is_w12_0 {
+                (0x04, 0)
+            } else if opts.w12_zero_tpc_sob_thr {
+                (0x01, if i == 0 { 16 } else { 0 })
+            } else {
+                (0x01, if i == 0 { 32 } else { 1 })
+            };
+            let word0 = u32::from(bm) << 24;
+            dyn_buf[ctxt_off + 4..ctxt_off + 8].copy_from_slice(&word0.to_le_bytes());
+            dyn_buf[ctxt_off + 8..ctxt_off + 10].copy_from_slice(&tpc_delta.to_le_bytes());
+            // Keep each 8-byte SCHED_DMA + 4-byte WD_FENCE_AND_EXE inside a 256-byte ECB chunk.
+            let rem = ECB_CHUNK_BYTES - (dbuf.len() % ECB_CHUNK_BYTES);
+            if rem < 12 && rem >= 4 {
+                let pad_dw = (rem / 4 - 1) as u32;
+                push_u32(&mut dbuf, ECB_CMD_NOP | (pad_dw << 9));
+                dbuf.resize(dbuf.len() + rem - 4, 0);
+            }
+            let gc_off = slot * (MME_WD_CTXT_BYTES as u32);
+            let dma_w0 = ECB_CMD_SCHED_DMA
+                | (1 << 4)
+                | (2 << 5)
+                | ((MME_WD_CTXT_BYTES as u32) << 8)
+                | (gc_off << 18);
+            push_u32(&mut dbuf, dma_w0);
+            push_u32(&mut dbuf, ctxt_off as u32);
+            let mut wd = ECB_CMD_WD_FENCE_AND_EXE | (1 << 5) | (slot << 11);
+            if opts.cond_wd && i == 0 {
+                wd |= 1 << 25;
+            }
+            push_u32(&mut dbuf, wd);
+        }
+        let dlen = if opts.truncate_dyn_list_sz && dbuf.len() >= 8 {
+            (dbuf.len() - 4) as u32
+        } else {
+            dbuf.len() as u32
+        };
+        let dhdr = ECB_CMD_LIST_SIZE | (dlen << 8);
+        dbuf[0..4].copy_from_slice(&dhdr.to_le_bytes());
         let mut tpc_dbuf = Vec::new();
         if !opts.empty_tpc_dyn_ecb {
             push_u32(&mut tpc_dbuf, 0);
@@ -4314,5 +4580,163 @@ mod tests {
             let bad = synth_recipe(&tensors, &acts, &o);
             assert!(parse_and_extract_wave_map(&bad, &exp, &kernels).is_err());
         }
+    }
+
+    #[test]
+    fn verify_wave_w12_sram_ring_enforces_bounds_uniqueness_and_single_wrap() {
+        let stride = 0x4_0000u64; // 256 KiB (`T=2048, C=128, H=2048` FP8)
+        let raw = |a: u64| Some((OperandASpace::Raw, a));
+
+        // 1. Contiguous SRAM wave passes.
+        let contig: Vec<_> = (0..4).map(|i| raw(GAUDI2_SRAM_BASE + 0x10_0000 + i * stride)).collect();
+        verify_wave_w12_sram_ring(&contig, &contig, 0, 0, 0, 4, stride).unwrap();
+
+        // 2. Single ring-buffer wrap inside `[GAUDI2_SRAM_BASE, GAUDI2_SRAM_END)` passes.
+        let wrap1 = vec![
+            raw(GAUDI2_SRAM_END - 2 * stride),
+            raw(GAUDI2_SRAM_END - stride),
+            raw(GAUDI2_SRAM_BASE + 0x8_0000),
+            raw(GAUDI2_SRAM_BASE + 0x8_0000 + stride),
+        ];
+        verify_wave_w12_sram_ring(&wrap1, &wrap1, 0, 1, 0, 4, stride).unwrap();
+
+        // 3. Two wraps in one wave must fail.
+        let wrap2 = vec![
+            raw(GAUDI2_SRAM_END - stride),
+            raw(GAUDI2_SRAM_BASE + 2 * stride),
+            raw(GAUDI2_SRAM_BASE),
+            raw(GAUDI2_SRAM_BASE + stride),
+        ];
+        assert!(verify_wave_w12_sram_ring(&wrap2, &wrap2, 0, 1, 0, 4, stride).is_err());
+
+        // 4. Non-SRAM raw address (`0x99900`) and SRAM end overrun must fail.
+        let non_sram = vec![raw(0x9_9900), raw(0x9_9900 + stride)];
+        assert!(verify_wave_w12_sram_ring(&non_sram, &non_sram, 0, 0, 0, 2, stride).is_err());
+        let overrun = vec![raw(GAUDI2_SRAM_END - stride + 1)];
+        assert!(verify_wave_w12_sram_ring(&overrun, &overrun, 0, 0, 0, 1, stride).is_err());
+
+        // 5. Duplicate SRAM address and eng0 != eng1 mismatch must fail.
+        let dup = vec![raw(GAUDI2_SRAM_BASE), raw(GAUDI2_SRAM_BASE)];
+        assert!(verify_wave_w12_sram_ring(&dup, &dup, 0, 0, 0, 2, stride).is_err());
+        let mut eng1_diff = contig.clone();
+        eng1_diff[1] = raw(GAUDI2_SRAM_BASE + 0x20_0000);
+        assert!(verify_wave_w12_sram_ring(&contig, &eng1_diff, 0, 0, 0, 4, stride).is_err());
+
+        // 6. Mixed HBM Section / Raw SRAM mid-wave must fail.
+        let mixed = vec![raw(GAUDI2_SRAM_BASE), Some((OperandASpace::Section(0), 0x1000))];
+        assert!(verify_wave_w12_sram_ring(&mixed, &mixed, 0, 0, 0, 2, stride).is_err());
+    }
+
+    #[test]
+    fn mme_wreg64_long_accepts_base_relative_rel1_and_rejects_absolute_rel0() {
+        let mut sbuf = Vec::new();
+        let mut exec = Vec::new();
+        let mut patch = Vec::new();
+        // Base cache slot 0 -> Section(5) offset 0x0 via patched WREG_BULK in patch_buf.
+        let pp_off = patch.len() + 8;
+        push_u32(&mut patch, 1); // cnt=1
+        push_u32(&mut patch, (QMAN_OP_WREG_BULK << 24) | (CP_BASE_REGS_CACHE_BASE << 8));
+        push_u64(&mut patch, 0);
+        let mut pp_by_byte = HashMap::new();
+        pp_by_byte.insert(pp_off, PatchSlot::FullLo(5, 0));
+        pp_by_byte.insert(pp_off + 4, PatchSlot::FullHi);
+        let mut sec_to_tensor = HashMap::new();
+        sec_to_tensor.insert(5u16, Some(("W_ws".to_string(), 0u64)));
+
+        // Emit WREG64_LONG(rel=1, dw_enable=3) with >2 GiB offset 0x8e48_4000 to ARCH_BASE_ADDR_A.
+        let off64 = 0x8e48_4000u64;
+        emit_wreg64_long(&mut exec, 0, MME_DREG_BASE_ADDR_A, off64, 3, 1, 0);
+        // Build minimal static ECB: LIST_SIZE + patch desc + exec desc (yield) + NOP switch_cq.
+        let list_size_pos = sbuf.len();
+        push_u32(&mut sbuf, 0);
+        // STATIC_DESC_V2: addr_idx=0 (patch), cpu=0xFE, yld=0
+        push_u32(&mut sbuf, ECB_CMD_STATIC_DESC_V2 | (CPU_INDEX_ALL << 8) | ((patch.len() as u32) << 16));
+        push_u32(&mut sbuf, 0);
+        // STATIC_DESC_V2: addr_idx=1 (exec), cpu=0xFE, yld=1
+        push_u32(
+            &mut sbuf,
+            ECB_CMD_STATIC_DESC_V2 | (1 << 4) | (CPU_INDEX_ALL << 8) | ((exec.len() as u32) << 16) | (1 << 29),
+        );
+        push_u32(&mut sbuf, 0);
+        // Terminal NOP switch_cq
+        push_u32(&mut sbuf, ECB_CMD_NOP | ECB_NOP_SWITCH_CQ);
+        let total_len = sbuf.len() as u32;
+        sbuf[list_size_pos..list_size_pos + 4].copy_from_slice(&(total_len << 8).to_le_bytes());
+
+        let (_b, a, _c) =
+            decode_static_operands(&sbuf, 0, &patch, &exec, &sec_to_tensor, &pp_by_byte)
+                .expect("WREG64_LONG rel=1 must decode");
+        assert_eq!(a, vec![Some((OperandASpace::Section(5), off64))]);
+
+        // Flip rel from 1 to 0 (absolute): must fail closed.
+        let mut exec_rel0 = Vec::new();
+        emit_wreg64_long(&mut exec_rel0, 0, MME_DREG_BASE_ADDR_A, off64, 3, 0, 0);
+        assert!(
+            decode_static_operands(&sbuf, 0, &patch, &exec_rel0, &sec_to_tensor, &pp_by_byte)
+                .is_err(),
+            "WREG64_LONG rel=0 must fail closed"
+        );
+    }
+
+    #[test]
+    fn rejects_w12_wave0_missing_direct_tpc_sob_wait_or_zero_threshold() {
+        let tensors = [
+            ("L0_dense", 10u16),
+            ("L0_EW12_s0", 11u16),
+            ("L0_EW3_s0", 12u16),
+            ("L0_mme_meta", 13u16),
+            ("mme_rtr_in", 14u16),
+        ];
+        let valid_acts = [
+            (10u16, 0u32, 0u32),
+            (11, 0x1000, 0x20000),
+            (11, 0x2000, 0x20800),
+            (12, 0x8000, 0x40000),
+            (12, 0x8400, 0x41000),
+        ];
+        let exp = [WaveLayerExpectation {
+            meta_tensor: "L0_mme_meta".into(),
+            rtr_tensor: "mme_rtr_in".into(),
+            w12_tensor: "L0_EW12_s0".into(),
+            w3_tensor: "L0_EW3_s0".into(),
+            n_waves: 1,
+            wave_slots: 2,
+            w12_a_stride: 0x1000,
+            w12_c_stride: 0x800,
+            w3_a_stride: 0x400,
+            w3_c_stride: 0x1000,
+            fp8_scales: None,
+        }];
+        let kernels = test_kernels();
+
+        // Baseline with direct TPC SOB wait (`bm = 0x01`, `thr >= 32`) passes.
+        let ok_bytes = synth_recipe(&tensors, &valid_acts, &SynthOpts::default());
+        assert!(parse_and_extract_wave_map(&ok_bytes, &exp, &kernels).is_ok());
+
+        // EDMA-only wait (`bm = 0x04`, `tpc = 0`) on Wave 0 W12[0] must fail closed.
+        let edma_only = synth_recipe(
+            &tensors,
+            &valid_acts,
+            &SynthOpts {
+                w12_edma_only_no_tpc_wait: true,
+                ..Default::default()
+            },
+        );
+        let err = parse_and_extract_wave_map(&edma_only, &exp, &kernels)
+            .expect_err("EDMA-only W12[0] without TPC SOB wait must fail closed");
+        assert!(err.contains("missing direct virtual TPC SOB wait"), "{err}");
+
+        // TPC wait bit set (`bm = 0x01`) but `virt_tpc < 32` (`tpc_thr == 0`) must fail closed.
+        let zero_thr = synth_recipe(
+            &tensors,
+            &valid_acts,
+            &SynthOpts {
+                w12_zero_tpc_sob_thr: true,
+                ..Default::default()
+            },
+        );
+        let err = parse_and_extract_wave_map(&zero_thr, &exp, &kernels)
+            .expect_err("zero tpc_thr on W12[0] must fail closed");
+        assert!(err.contains("tpc_thr=0"), "{err}");
     }
 }

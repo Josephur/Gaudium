@@ -210,8 +210,8 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         (when libgaudium_mme.so is present and max decode batch <= 64),
                         requires CAP_WAIT_VIRT_TPC_SOB (refusing older images lacking
                         it) and enables Wave MME routed-MoE scheduling for decode (K=0,
-                        batched, and speculative steps) and small prefill tiles
-                        (T <= 64); wider prefill tiles stay on native moe_bf16 / moe_hf8
+                        batched, and speculative steps) and prefill tiles (BF16 T <= 64,
+                        FP8 / hybrid-moe-fp8 T <= 2048); wider BF16 prefill stays on moe_bf16
   --context-radar       Opt-in (default: off; needs --nic-firmware). One NIC core keeps
                         a summary of every chunk of the context (the summed keys of one
                         attention layer) and, for each decode step, scores the step's
