@@ -397,6 +397,26 @@ impl GraphBuilder {
         self.tensors.iter().filter(|t| t.kept).count() as u64
     }
 
+    /// Makes the intermediate tensors named in `names` persistent, each in a section of its own,
+    /// so that a reader outside the graph (the step taps, `engine::insight`) finds their rows in a
+    /// buffer the engine binds. The node that writes such a tensor is unchanged: it writes the
+    /// bound buffer instead of a place the compiler picks. A name the graph does not have, or has
+    /// as a persistent tensor already, is left alone. Returns the names it made persistent. The
+    /// change is part of the fingerprint (the tensor's section), so a graph with exposed tensors
+    /// is another recipe, and a graph without is the recipe it always was.
+    pub fn expose(&mut self, names: &[String]) -> Vec<String> {
+        let mut out = Vec::new();
+        for i in 0..self.tensors.len() {
+            if self.tensors[i].section.is_some() || !names.contains(&self.tensors[i].name) {
+                continue;
+            }
+            let sec = self.add_persistent_section(false);
+            self.tensors[i].section = Some((sec, 0));
+            out.push(self.tensors[i].name.clone());
+        }
+        out
+    }
+
     /// The names of the tensors marked with [`Self::mark_kept`].
     pub fn kept_names(&self) -> Vec<String> {
         self.tensors
@@ -1595,6 +1615,33 @@ mod tests {
         let mut g3 = g1.clone();
         g3.record_kernel_elf_hash("gdn_f32", "deadbeef");
         assert_ne!(fp1, g3.fingerprint("1.24.2"));
+    }
+
+    #[test]
+    fn an_exposed_intermediate_is_another_recipe_and_nothing_exposed_is_the_same() {
+        let graph = || {
+            let mut g = GraphBuilder::new("expose");
+            let a = g.add_persistent_tensor("a", SynDataType::Bf16, &[128]);
+            let tmp = g.add_intermediate("tmp", SynDataType::Bf16, &[128]);
+            let out = g.add_persistent_tensor("out", SynDataType::Bf16, &[128]);
+            g.add_node("relu_fwd_bf16", "n0", &[a], &[tmp], &[]);
+            g.add_node("relu_fwd_bf16", "n1", &[tmp], &[out], &[]);
+            g
+        };
+        let fp = graph().fingerprint("d");
+        // a name it does not have, or one already persistent: the same recipe
+        let mut same = graph();
+        assert!(same.expose(&["nope".to_string(), "out".to_string()]).is_empty());
+        assert_eq!(same.fingerprint("d"), fp);
+        let mut g = graph();
+        assert_eq!(g.expose(&["tmp".to_string()]), vec!["tmp".to_string()]);
+        assert_ne!(g.fingerprint("d"), fp);
+        assert!(g.persistent_tensor_specs().iter().any(|s| s.0 == "tmp"));
+        assert_eq!(g.declared_intermediate_bytes(), 0);
+        // exposing again changes nothing
+        let fp2 = g.fingerprint("d");
+        assert!(g.expose(&["tmp".to_string()]).is_empty());
+        assert_eq!(g.fingerprint("d"), fp2);
     }
 
     #[test]

@@ -33,7 +33,7 @@ use std::collections::HashMap;
 use super::*;
 use crate::core::kv_cache::KvDtype;
 use crate::engine::insight::{self as tapl, TapModel, Unit};
-pub(super) use crate::engine::insight::{CoreRead, Launch, Path, SlotOut, SlotStep, Want};
+pub(super) use crate::engine::insight::{CoreRead, Handing, Launch, Path, SlotStep, Want};
 use crate::verified as v;
 
 /// The description of this engine's step tensors for a configuration.
@@ -326,18 +326,6 @@ pub(super) fn step(eng: &mut Inkling2Engine, path: Path, tl: Option<Launch>, tro
 /// The last one-stream step launch (what a report of the step names).
 pub(super) fn last(eng: &Inkling2Engine) -> Option<Launch> {
     eng.insight.as_ref().and_then(|t| t.last)
-}
-
-/// A lane's part of a batched step: `n` accepted rows of a chain from `cursor`.
-pub(super) fn slot_out(cursor: u64, toks_in: &[i32], toks_out: &[i32]) -> SlotOut {
-    let n = toks_out.len().min(toks_in.len());
-    SlotOut {
-        rows: (0..n as u32).collect(),
-        cursor,
-        valid: cursor + v::it_final_rows(n as u64, n as u64),
-        toks_in: toks_in[..n].to_vec(),
-        toks_out: toks_out[..n].to_vec(),
-    }
 }
 
 #[cfg(test)]

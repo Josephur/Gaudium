@@ -129,8 +129,9 @@ the hottest in one step, and fell behind the first chunks of the context as the 
   lane's request scores the lanes before it too and the host keeps its own slice (a first-chunk argument
   for the score request would save that work; not built).
 - **Where it runs.** Every engine whose step taps are described for the shared tap layer
-  (`src/engine/insight/`): the Qwen3 engine (Qwen3 and Qwen3.5, dense and MoE), the Gemma 4 engine and
-  the Inkling 2 engine (below). Qwen4-MoE is pending (#353; `engine::insight::PENDING`, and
+  (`src/engine/insight/`): the Qwen3 engine (Qwen3 and Qwen3.5, dense and MoE), the Qwen4-MoE engine, the
+  Gemma 4 engine and the Inkling 2 engine (below). No family is pending today (a new one is described or
+  listed in `engine::insight::PENDING` with its issue, and
   `tests/tap_contract.rs` fails for a family that is neither described nor listed there). Every decode loop
   of one stream reports: greedy, host-sampled and on-card-sampled single steps, the pipelined greedy loop,
   the chain verify of every drafter (DSpine, oracle, DFlash2, MTP, layer-skip), tree verify, prompt-lookup
@@ -214,6 +215,25 @@ What the scores are on this architecture, and what the radar reads:
   circuit breaker read the hidden rows and work on every size.
 - **Images and audio.** A prompt's image and audio placeholder rows hold the media's keys, not the
   placeholder's, so the summaries a later request keeps stop at the first image or audio clip.
+
+### Qwen4-MoE
+
+- **Its taps are made for the load that asks.** The Qwen4-MoE decode graphs hold a layer's query block
+  (`L<l>_qb`) and its output (`L<l>_R_out`) as compiler intermediates. A load with a feature on makes the
+  tapped ones persistent (`GraphBuilder::expose`): those recipes are other entries of the recipe cache, their
+  nodes unchanged, and the extra buffers are in the memory plan (the `step-taps` part). With every feature
+  off nothing is exposed: recipes, cache entries, tokens and speed are those of an engine without the flags.
+  `--build-cache` with the same flags compiles the tapped recipes.
+- **Its default layer** is the attention layer nearest four fifths of the depth, as for every model (layer 31
+  of the 35B-A3B); the DeltaNet layers keep no keys, and `--context-radar-layer` refuses one.
+- **The scores are of keys the layer may not have read.** Qwen4-MoE attention is sparse: an indexer picks
+  the blocks of the context each query reads. The radar's summary of a chunk sums all its keys, so a hot
+  chunk is one whose keys are like the step's queries, whether or not the indexer picked its blocks this
+  step. Treat it as where the context resembles the reply, not as what the layer attended to. (How the hot
+  chunks relate to the blocks the indexer picked is not measured yet.)
+- **Every loop reports:** the single stream's `K = 0` loop and its verify loop (DFlash2, DFlash2 with the MTP
+  gate, native MTP), and the lanes' batched steps (`K = 0`, speculative, a step queued ahead, a lane's
+  single-row steps near its end).
 
 ## On the wire
 

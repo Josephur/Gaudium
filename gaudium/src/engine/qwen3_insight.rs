@@ -42,10 +42,7 @@ pub(super) fn tap_model(spec: &ModelSpec, kv_dtype: crate::core::kv_cache::KvDty
 /// Counts a decode-step launch, before it is submitted (`Taps::launch`). Without taps: the first
 /// pair, nothing counted.
 pub(super) fn launch(eng: &mut Qwen3Engine, ahead: bool, parity: usize) -> Launch {
-    match eng.insight.as_mut() {
-        Some(t) => t.launch(ahead, parity),
-        None => Launch { n: 0, slot: parity as u64 & 1, second: false, ahead },
-    }
+    tapl::launch_of(eng.insight.as_mut(), ahead, parity)
 }
 
 /// Counts a launch of the lanes (a batched step, or a lane's single-row step), before it is
@@ -54,10 +51,7 @@ pub(super) fn launch(eng: &mut Qwen3Engine, ahead: bool, parity: usize) -> Launc
 /// of four in turn (`Taps::launch_turn`, `it_turn_slot`): no four launches in a row write one.
 /// Without taps: the tensors' own buffers, nothing counted.
 pub(super) fn launch_lanes(eng: &mut Qwen3Engine) -> Launch {
-    match eng.insight.as_mut() {
-        Some(t) => t.launch_turn(true),
-        None => Launch { n: 0, slot: 0, second: false, ahead: true },
-    }
+    tapl::launch_turn_of(eng.insight.as_mut(), true)
 }
 
 /// One collected launch of the lanes on `path` (`Taps::step_slots`): `slots` in the launch's
@@ -89,20 +83,12 @@ pub(super) fn stray(eng: &mut Qwen3Engine) {
     }
 }
 
-fn first_image(eng: &Qwen3Engine, ids: &[i32]) -> u64 {
-    let Some(vt) = eng.vision.as_ref() else {
-        return u64::MAX;
-    };
-    let (img, vid) = (vt.spec().image_token_id, vt.spec().video_token_id);
-    ids.iter().position(|&t| t == img || t == vid).map_or(u64::MAX, |p| p as u64)
-}
-
 /// A request begins on `lane` (`Taps::begin_request`).
 pub(super) fn begin_request_on(eng: &mut Qwen3Engine, lane: usize, prompt_ids: &[i32], tap: Option<crate::nic::insight::InsightTap>, breaker: Option<Arc<crate::circuit_breaker::Breaker>>) -> Result<(), String> {
     if eng.insight.is_none() {
         return Ok(());
     }
-    let fi = first_image(eng, prompt_ids);
+    let fi = tapl::first_image(eng.vision.as_ref(), prompt_ids);
     eng.insight.as_mut().expect("taps").begin_request(lane, prompt_ids, fi, tap, breaker)
 }
 

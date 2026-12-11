@@ -181,7 +181,40 @@ pub fn config() -> Option<&'static Config> {
 /// its hooks, or the batched lane sessions): never silently absent.
 pub fn not_watched(what: &str) {
     if CONFIG.get().is_some() {
-        eprintln!("[gaudium] {FLAG}: the requests of {what} are not watched (the breaker follows the decode loops of the Qwen3, Gemma 4 and Inkling 2 engines)");
+        eprintln!("[gaudium] {FLAG}: the requests of {what} are not watched (the breaker follows the decode loops of the Qwen3, Qwen4-MoE, Gemma 4 and Inkling 2 engines)");
+    }
+}
+
+/// Whether a token the decode loop of `b`'s request made is handed over: not once the breaker
+/// ended the request, and not the token its loop detector ends the request at. Every engine's
+/// loops pass their tokens through this (`None`: no breaker).
+pub fn passes(b: Option<&Breaker>, tok: i32) -> bool {
+    match b {
+        Some(b) if b.ended() => false,
+        Some(b) => !matches!(b.token(tok), Verdict::End(_)),
+        None => true,
+    }
+}
+
+/// A logits row the host read for `b`'s request, at sequence position `pos`, before its token is
+/// taken: an error with the breaker's reason when the row ends the request.
+pub fn check_row(b: Option<&Breaker>, row: &[u16], pos: u64) -> Result<(), String> {
+    match b.map(|b| b.logits(row, pos)) {
+        Some(Verdict::End(msg)) => Err(msg),
+        _ => Ok(()),
+    }
+}
+
+/// The result of `b`'s request: a request the breaker ended fails with its reason; a failure it
+/// did not cause (a launch, a grammar or a capture error, ...) is recorded as its fault event.
+pub fn settle<T>(b: Option<&Breaker>, res: Result<T, String>) -> Result<T, String> {
+    match (b, res) {
+        (Some(b), Ok(_)) if b.ended() => Err(b.why().unwrap_or_else(|| "circuit breaker".into())),
+        (Some(b), Err(e)) if !b.ended() => {
+            b.fault(&e);
+            Err(e)
+        }
+        (_, r) => r,
     }
 }
 

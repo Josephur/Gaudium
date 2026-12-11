@@ -541,12 +541,8 @@ fn append_ik_app_batched(
         gb.add_node("gaudium_ik_save", format!("{sa}save_k"), &[kx_s[j], cursors[j]], &[kraw], &u32_params(&[0]));
         gb.add_node("gaudium_ik_save", format!("{sa}save_v"), &[vx_s[j], cursors[j]], &[vraw], &u32_params(&[0]));
 
-        // step taps: a tapped query block stays in a buffer of its own (a NIC core reads it)
-        let qb = if d.tapped(&format!("{apfx}qb")) {
-            gb.add_persistent_tensor(format!("{sa}qb"), kv_dt, &[128, d.gq * t_j, kv_b])
-        } else {
-            gb.add_intermediate(format!("{sa}qb"), kv_dt, &[128, d.gq * t_j, kv_b])
-        };
+        // (a tapped query block is exposed by the step graph: `IkDims::insight`)
+        let qb = gb.add_intermediate(format!("{sa}qb"), kv_dt, &[128, d.gq * t_j, kv_b]);
         let rs = gb.add_intermediate(format!("{sa}rs"), bf, &[128, ng * t_j]);
         gb.add_node(
             "gaudium_ik_qprep",
@@ -900,9 +896,8 @@ pub fn try_build_batched_step_graph_with_cap(
             msgs: app.msgs,
             expert_fmt: d.routed.then(|| d.layer_fmt[app.layer]),
         };
-        // the drafter's taps, and the step taps' output rows, stay in buffers of their own
-        let keep_out = (keep_taps && d.keep_srcs.contains(&(app.index + 1)))
-            || d.tapped(&format!("{apfx}out"));
+        // the drafter's taps stay in buffers of their own (the step taps' are exposed below)
+        let keep_out = keep_taps && d.keep_srcs.contains(&(app.index + 1));
         let (out, out_s) = append_ik_app_batched(
             &mut gb,
             d,
@@ -951,6 +946,13 @@ pub fn try_build_batched_step_graph_with_cap(
         &u32_params(&[0, f32_bits(d.eps)]),
     );
     let _ = append_ik_head_batched(&mut gb, d, h_final, ts, &cursors, sampled);
+    // step taps: the tapped tensors (the output rows every slot shares, each slot's own query
+    // block) become persistent; without taps nothing changes (a tensor the drafter keeps is
+    // persistent already)
+    if let Some(w) = &d.insight {
+        let prefixes: Vec<String> = (0..ts.len()).map(slot_pfx).collect();
+        gb.expose(&crate::engine::insight::exposed_names(&w.tensors, &prefixes));
+    }
     Ok(gb)
 }
 
@@ -2684,19 +2686,17 @@ fn step_k0_group(
     let mut tap_slots = Vec::with_capacity(if tapped { b } else { 0 });
     for (&lane, tok) in group.iter().zip(got) {
         let run = runs[lane].as_mut().expect("decoding lane");
-        // step taps: the lane's row read its last token at its cursor and gave `tok`
-        if tapped {
-            tap_slots.push(super::insight_rt::SlotStep {
-                lane,
-                trows: 1,
-                out: Some(super::insight_rt::slot_out(run.cursor, &[run.cur_tok], &[tok])),
-            });
-        }
+        // step taps: the lane's row read its last token at its cursor and gave `tok` (a readout
+        // only when the lane hands `tok` over)
+        let before = super::insight_rt::Handing { cursor: run.cursor, tok: run.cur_tok, had: run.generated.len() };
         run.cursor = ln_lane_cursor_next(run.cursor, 1, 1);
         run.steps += 1;
         run.observe_cancel();
         if !run.done() {
             run.emit(tok);
+        }
+        if tapped {
+            tap_slots.push(super::insight_rt::SlotStep { lane, trows: 1, out: before.out(run.generated.len(), &[tok]) });
         }
         if run.done() {
             eng.lanes
@@ -3023,7 +3023,9 @@ fn step_mtp_group(
         let got_slot = &all_got[slot * rows..(slot + 1) * rows];
         let accepted = super::chain_accept(&t_slot[..=draft_cnt], &got_slot[..=draft_cnt]);
         let run = runs[lane].as_mut().expect("decoding lane");
-        let cursor0 = run.cursor;
+        // step taps: row 0 read the slot's first token, row `i` the draft it accepted as its
+        // token `i - 1`; a readout for each token the lane hands over
+        let before = super::insight_rt::Handing { cursor: run.cursor, tok: t_slot[0], had: run.generated.len() };
         run.used_mtp = true;
         run.fidx = mtp_frnn_row(accepted as u64, eng.spec_rows);
         run.drafted += draft_cnt as u64;
@@ -3032,13 +3034,11 @@ fn step_mtp_group(
         total_accepted += accepted as u64;
         let emitted = emit_mtp_verified_block(run, &got_slot[..=accepted]);
         total_emitted += emitted;
-        // step taps: the slot's emitted rows (each read the token before it)
         if tapped {
-            let e = emitted as usize;
             tap_slots.push(super::insight_rt::SlotStep {
                 lane,
                 trows: rows as u64,
-                out: Some(super::insight_rt::slot_out(cursor0, &t_slot[..e], &got_slot[..e])),
+                out: before.out(run.generated.len(), &got_slot[..=accepted]),
             });
         }
         run.cursor = ln_lane_cursor_next(run.cursor, emitted, (accepted + 1) as u64);

@@ -220,8 +220,8 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         its stream; the Web UI draws them as a minimap of the context.
                         The scores are a similarity of the queries to each chunk as a
                         whole, not the model's attention. Engines whose step taps are
-                        described (Qwen3 and Qwen3.5 dense and MoE, Gemma 4, Inkling 2;
-                        Qwen4-MoE is pending, #353): every decode loop of one
+                        described (Qwen3 and Qwen3.5 dense and MoE, Qwen4-MoE, Gemma 4,
+                        Inkling 2): every decode loop of one
                         stream (greedy, sampled, on-card sampler, pipelined, every
                         drafter's verify, trees, prompt lookup) and, with --parallel
                         above 1, the lanes' batched steps (K=0, every drafter, the
@@ -231,9 +231,10 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         several models, loaded with the radar off (/props and the Web
                         UI say why). The attention layer's query block gets three more
                         buffers that the steps write in turn; tokens and speed stay as
-                        they are. No single-stream graph changes; the batched lane steps
-                        of Gemma 4 and Inkling 2 keep a tapped tensor in a buffer of its
-                        own (other recipes, same tokens) (docs/context-radar.md)
+                        they are. Qwen4-MoE's steps and the batched lane steps of Gemma
+                        4 and Inkling 2 keep a tapped tensor in a buffer of its own
+                        (other recipes, same tokens); the other single-stream graphs do
+                        not change (docs/context-radar.md)
   --context-radar-layer <l>
                         The full-attention layer whose keys and queries the radar reads
                         (on Inkling 2: a global application of the looped trunk;
@@ -264,19 +265,21 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         the earlier files as they are. One lane (--parallel 1). Slows
                         decode
   --tap-capture-tensors <a,b,..>
-                        The step tensors to capture: L<l>_out (the output rows of layer
-                        l) and L<l>_qb (the query block of attention layer l); on
-                        Inkling 2, A<a>_out and A<a>_qb (application a of the looped
-                        trunk)
+                        The step tensors to capture, each by the model's own name:
+                        L<l>_out (the output rows of layer l; on Qwen4-MoE L<l>_R_out,
+                        the layer's residual) and L<l>_qb (the query block of attention
+                        layer l); on Inkling 2, A<a>_out and A<a>_qb (application a of
+                        the looped trunk)
   --circuit-breaker     Opt-in watchdog (default: off). Ends a request whose logits hold a
                         NaN or an infinity, or whose reply has fallen into a repetition
                         loop, with an error ("circuit breaker: ..."). Without nudges it
                         only watches: tokens and every decode loop stay as they are. The
                         loop detector runs on the host on every reply token; the logits
                         the host reads (sampled on the host, penalised) are checked
-                        before their token is taken. Qwen3, Gemma 4 and Inkling 2
-                        engines, one request at a time and in lanes; other engines say at
-                        load that they are not watched (docs/circuit-breaker.md)
+                        before their token is taken. Qwen3, Qwen4-MoE, Gemma 4 and
+                        Inkling 2 engines, one request at a time and in lanes; other
+                        engines say at load that they are not watched
+                        (docs/circuit-breaker.md)
   --circuit-breaker-nic Also scan the hidden state the head reads (the last layer's
                         output) of every decode step for NaNs and infinities on NIC core
                         ARC 68 (needs --nic-firmware; same loads as --mind-reader). The

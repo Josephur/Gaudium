@@ -27,6 +27,7 @@ use crate::engine::qwen3::spec::dflash2::{self, DFlash2Cfg};
 use crate::engine::qwen3::spec::dspine::DSpineLane;
 use crate::engine::qwen3::spec::WidthPolicy;
 use crate::engine::qwen3::KV_CHUNK;
+use crate::engine::insight::{Handing, SlotOut, SlotStep};
 use crate::engine::qwen4_ple::PleContext;
 use crate::engine::{FeedHead, GenParams, GenReport, LaneDone, LaneFeed, LaneJob, LaneOut, LaneView};
 use crate::model_spec::ModelSpec;
@@ -112,7 +113,9 @@ pub(super) enum Q4StepKind {
 pub(super) type Q4StepKey = (Q4StepKind, u64);
 
 /// Key identifying a prepared launch binding (`recipe_key`, `slot_lanes`, `slot_parities`).
-type LaunchKey = (Q4StepKey, Vec<u8>, Vec<u8>);
+/// A prepared batched launch: its step, its lanes and their parities, and the buffer of each
+/// tapped tensor it writes (`insight::launch_lanes`; always 0 without taps).
+type LaunchKey = (Q4StepKey, Vec<u8>, Vec<u8>, u8);
 
 /// Speculative drafter parameters needed by [`Q4LanePlan`] and graph builders (device-free).
 #[derive(Debug, Clone)]
@@ -148,6 +151,9 @@ pub(super) struct Q4LaneFamily {
     pub mme_wave: bool,
     pub ks: Vec<u64>,
     pub draft: Option<Q4LaneDraftCfg>,
+    /// The step taps' tensors the batched step graphs make persistent (`insight::exposed`, with
+    /// every slot's prefix): none without taps.
+    pub tapped: Vec<String>,
 }
 
 impl Q4LaneFamily {
@@ -235,6 +241,18 @@ impl Q4LaneFamily {
     }
 
     pub fn graph(
+        &self,
+        spec: &ModelSpec,
+        lmax: u64,
+        key: &Q4StepKey,
+        elf_hashes: &[(String, String)],
+    ) -> GraphBuilder {
+        let mut gb = self.graph_untapped(spec, lmax, key, elf_hashes);
+        gb.expose(&self.tapped);
+        gb
+    }
+
+    fn graph_untapped(
         &self,
         spec: &ModelSpec,
         lmax: u64,
@@ -484,6 +502,10 @@ pub(super) struct Q4LanePlan {
     pub df_nofix_extra_bytes: u64,
     pub eager: Vec<(Q4StepKey, CompiledRecipe)>,
     pub max_ws: u64,
+    /// The step taps' buffers among `act_specs` (`insight::plan_alternates`) and the tapped
+    /// tensors of the batched steps (every slot's): none without taps.
+    pub tap_lens: crate::engine::insight::CoreRead,
+    pub tap_names: Vec<String>,
 }
 
 fn recipe_keys(
@@ -585,6 +607,7 @@ impl Q4LanePlan {
         verbose: bool,
         compile_all: bool,
         fresh: bool,
+        tap_tensors: &[String],
     ) -> Result<Self, String> {
         let off = RecipeCache::disabled();
         let eff_cache = if fresh { &off } else { cache };
@@ -600,6 +623,12 @@ impl Q4LanePlan {
             elf_hashes,
             &planned_bytes,
         )?;
+        let mut act_specs = act_specs;
+        // the step taps' tensors of every slot (exposed in the graphs) and their further buffers
+        let tap_names =
+            crate::engine::insight::path_tensors(tap_tensors, &tap_prefixes(n), &act_specs);
+        let tap_lens = crate::engine::insight::plan_alternates(&tap_names, &mut act_specs)
+            .map_err(|e| format!("lanes: {e}"))?;
 
         let io_layout = Q4BatchedIoLayout::plan(n, sampled, family.draft.as_ref())?;
 
@@ -690,6 +719,8 @@ impl Q4LanePlan {
             df_nofix_extra_bytes,
             eager,
             max_ws,
+            tap_lens,
+            tap_names,
         })
     }
 
@@ -821,9 +852,30 @@ pub(super) struct Q4LaneRt {
     widths: WidthCosts,
     events: Vec<(DeviceEvent, DeviceEvent)>,
     next_event: usize,
+    /// The step taps' tensors of the batched steps (`Q4LanePlan::tap_names`).
+    tap_names: Vec<String>,
 }
 
+// The name prefixes of the batched steps' own tensors: none (a one-slot speculative step, and
+// the rows every slot shares) and each slot's (the Qwen3 lanes' names, which these steps use).
+pub(super) use crate::engine::qwen3::lanes_rt::tap_prefixes;
+
 impl Q4LaneRt {
+    /// Lane `lane`'s own caches, while it is not the active lane.
+    pub(super) fn lane_kv(&self, lane: usize) -> Option<&BTreeMap<String, u64>> {
+        self.bufs.get(lane).filter(|_| lane != self.active).map(|b| &b.kv)
+    }
+
+    /// The batched steps' shared activations (the step taps' buffers among them).
+    pub(super) fn act_addr(&self) -> &BTreeMap<String, u64> {
+        &self.act_addr
+    }
+
+    /// [`tap_prefixes`] of this runtime's lanes.
+    pub(super) fn tap_prefixes(&self) -> Vec<String> {
+        tap_prefixes(self.n)
+    }
+
     /// Abandons compiled lane recipe and event handles on unconfirmed device teardown.
     pub(super) fn preserve_for_teardown(&mut self) {
         for r in self.recipes.values_mut() {
@@ -904,6 +956,8 @@ pub(super) fn allocate_and_init(
     for (name, &bytes) in &lp.act_specs {
         act_addr.insert(name.clone(), super::suballoc(other_arena, bytes)?);
     }
+    // the step taps' buffers, each where one address window of the NIC cores holds it
+    crate::engine::insight::place(&lp.tap_lens, &mut act_addr).map_err(|e| format!("lanes: {e}"))?;
     let Q4FixedIoAddrs {
         io_ids,
         io_tokens,
@@ -1151,6 +1205,7 @@ pub(super) fn allocate_and_init(
         widths: WidthCosts::default(),
         events,
         next_event: 0,
+        tap_names: std::mem::take(&mut lp.tap_names),
     })
 }
 
@@ -1311,6 +1366,9 @@ struct Run {
     policy_wide: Option<WidthPolicy>,
     /// The decode launches reported to the request so far (`LaneOut::Step`).
     lane_steps: crate::engine::LaneSteps,
+    /// `--circuit-breaker`: the request's watcher (its loop detector, the host's logits rows and
+    /// the NIC core's scan of its hidden rows).
+    breaker: Option<Arc<crate::circuit_breaker::Breaker>>,
 }
 
 impl Run {
@@ -1339,11 +1397,23 @@ impl Run {
         );
     }
 
+    /// Notes a cancellation of the request (or its circuit breaker's end).
     fn observe_cancel(&mut self) {
-        self.stopped_by_cancel |= self.cancel.load(Ordering::Relaxed);
+        self.stopped_by_cancel |= self.cancel.load(Ordering::Relaxed) || self.broken();
     }
 
+    /// Has the request's circuit breaker ended it?
+    fn broken(&self) -> bool {
+        self.breaker.as_ref().is_some_and(|b| b.ended())
+    }
+
+    /// Takes one generated token, through the circuit breaker's loop detector first: a token it
+    /// ends the request at is not handed over.
     fn emit(&mut self, tok: i32) {
+        if !crate::circuit_breaker::passes(self.breaker.as_deref(), tok) {
+            self.stopped_by_cancel = true;
+            return;
+        }
         self.budget.record_emitted(1);
         self.generated.push(tok);
         (self.out)(LaneOut::Token(tok));
@@ -1355,6 +1425,8 @@ impl Run {
 }
 
 struct LaneLaunch {
+    /// What the launch is to the step taps (`insight::launch_lanes`).
+    tap: crate::engine::insight::Launch,
     lanes: Vec<(usize, u64)>,
     parities: Vec<usize>,
     nch: u64,
@@ -1500,12 +1572,29 @@ fn fail_start_with_drain<T>(
     Ok(None)
 }
 
+/// A lane's request that fails before it decodes: a failure its circuit breaker did not cause is
+/// recorded as the breaker's fault event, and the step taps end the request (as `end_lane` and
+/// the single stream's `settle` do), so no exit path leaves the lane's tap or watcher behind.
+fn end_failed_start(
+    eng: &mut Qwen4Engine,
+    lane: usize,
+    breaker: Option<&Arc<crate::circuit_breaker::Breaker>>,
+    err: &str,
+) {
+    let _ = crate::circuit_breaker::settle(breaker.map(|b| &**b), Err::<(), _>(err.to_string()));
+    // the request fails with `err` whatever the taps report on their way out
+    let _ = super::insight::end_request(eng, lane);
+}
+
 fn fail_host_start<T>(
     eng: &mut Qwen4Engine,
+    lane: usize,
+    breaker: Option<&Arc<crate::circuit_breaker::Breaker>>,
     exclusive: bool,
     out: &mut dyn FnMut(LaneOut),
     err: String,
 ) -> Result<Option<T>, String> {
+    end_failed_start(eng, lane, breaker, &err);
     if live_alone(eng) {
         eng.live.end_request_with("error");
     }
@@ -1515,6 +1604,8 @@ fn fail_host_start<T>(
 
 fn fail_device_start<T>(
     eng: &mut Qwen4Engine,
+    lane: usize,
+    breaker: Option<&Arc<crate::circuit_breaker::Breaker>>,
     exclusive: bool,
     out: &mut dyn FnMut(LaneOut),
     err: String,
@@ -1527,6 +1618,7 @@ fn fail_device_start<T>(
     if eng.drain_failed {
         eng.preserve_resources_for_teardown();
     }
+    end_failed_start(eng, lane, breaker, &err);
     eng.clear_vision_request();
     if live_alone(eng) {
         eng.live.end_request_with("error");
@@ -1556,6 +1648,7 @@ struct Prefilling {
     /// The tiles of the prompt (`None`: the request was cancelled while its images were
     /// encoded, no tile runs).
     st: Option<super::PrefillRun>,
+    breaker: Option<Arc<crate::circuit_breaker::Breaker>>,
 }
 
 /// How a prefill slice left its lane.
@@ -1590,8 +1683,18 @@ fn begin_lane(
     eng.vision_req.last_layout = None;
     out(LaneOut::Started { lane, steps: true });
 
+    // `--circuit-breaker`: the request's watcher; the step taps follow the lane's request. Both
+    // begin before the request is checked, as in the single stream, so a refused request is
+    // recorded and ended like any other failure.
+    let breaker = crate::circuit_breaker::Breaker::begin();
+    if let Err(e) =
+        super::insight::begin_request(eng, lane, &prompt, params.insight.clone(), breaker.clone())
+    {
+        return fail_host_start(eng, lane, breaker.as_ref(), exclusive, &mut out, e);
+    }
+
     if prompt.is_empty() {
-        return fail_host_start(eng, exclusive, &mut out, "prompt must contain at least 1 token".into());
+        return fail_host_start(eng, lane, breaker.as_ref(), exclusive, &mut out, "prompt must contain at least 1 token".into());
     }
     if let Some(&bad) = prompt
         .iter()
@@ -1599,17 +1702,21 @@ fn begin_lane(
     {
         return fail_host_start(
             eng,
+            lane,
+            breaker.as_ref(),
             exclusive,
             &mut out,
             format!("prompt token id {bad} is outside the vocabulary (0..{})", eng.vocab),
         );
     }
     if audio.is_some_and(|clips| !clips.is_empty()) {
-        return fail_host_start(eng, exclusive, &mut out, "this model has no audio input".into());
+        return fail_host_start(eng, lane, breaker.as_ref(), exclusive, &mut out, "this model has no audio input".into());
     }
     if !crate::verified::pen_path_allowed(params.host_picked(), false) {
         return fail_host_start(
             eng,
+            lane,
+            breaker.as_ref(),
             exclusive,
             &mut out,
             "sampling penalties, logit_bias and structured output are not applied in a lane: serve the model without --parallel to use them".into(),
@@ -1618,6 +1725,8 @@ fn begin_lane(
     if params.logprobs.is_some() || params.force_tokens.is_some() || params.sample_check {
         return fail_host_start(
             eng,
+            lane,
+            breaker.as_ref(),
             exclusive,
             &mut out,
             "logprobs, force_tokens and sample_check are not supported in parallel lanes (--parallel above 1)".into(),
@@ -1628,6 +1737,8 @@ fn begin_lane(
     if !crate::verified::sampling_request_admitted(can_sample, sampled) {
         return fail_host_start(
             eng,
+            lane,
+            breaker.as_ref(),
             exclusive,
             &mut out,
             "a sampled request in a lane needs the on-card sampler".into(),
@@ -1639,6 +1750,8 @@ fn begin_lane(
             Err(e) => {
                 return fail_host_start(
                     eng,
+                    lane,
+                    breaker.as_ref(),
                     exclusive,
                     &mut out,
                     format!("SequenceBudget rejected prompt/max_new: {e:?}"),
@@ -1662,7 +1775,7 @@ fn begin_lane(
                 rt.family.slot_widths_for(rt.n as u64)
             };
             if let Err(e) = validate_pinned_k(&batch_widths, pin) {
-                return fail_host_start(eng, exclusive, &mut out, e);
+                return fail_host_start(eng, lane, breaker.as_ref(), exclusive, &mut out, e);
             }
         }
     }
@@ -1670,7 +1783,7 @@ fn begin_lane(
     let vis_prepared = match images.filter(|v| !v.is_empty()) {
         Some(im) => match eng.vision_prepare(im, &prompt) {
             Ok(vp) => vp,
-            Err(e) => return fail_device_start(eng, exclusive, &mut out, e),
+            Err(e) => return fail_device_start(eng, lane, breaker.as_ref(), exclusive, &mut out, e),
         },
         None => None,
     };
@@ -1682,6 +1795,8 @@ fn begin_lane(
         if buf.len() < super::IO_ALIGN + 32 {
             return fail_device_start(
                 eng,
+                lane,
+                breaker.as_ref(),
                 exclusive,
                 &mut out,
                 "qwen4 lanes: staging buffer unavailable for sampler params".into(),
@@ -1699,7 +1814,7 @@ fn begin_lane(
             .copy_h2d_pinned_batch_sync(&eng.stage_io, &[(0, 32, af), (super::IO_ALIGN, 32, ai)])
             .map_err(|e| format!("qwen4 lanes: write sampler params H2D: {e}"))
         {
-            return fail_device_start(eng, exclusive, &mut out, e);
+            return fail_device_start(eng, lane, breaker.as_ref(), exclusive, &mut out, e);
         }
     }
 
@@ -1713,7 +1828,7 @@ fn begin_lane(
     }
 
     if let Err(e) = eng.reset_state() {
-        return fail_device_start(eng, exclusive, &mut out, e);
+        return fail_device_start(eng, lane, breaker.as_ref(), exclusive, &mut out, e);
     }
     let ple_ctx = eng.ple.as_ref().map(|p| PleContext::new(&p.cfg));
     let t_start = Instant::now();
@@ -1725,7 +1840,7 @@ fn begin_lane(
         &is_cancelled,
     ) {
         Ok(v) => v,
-        Err(e) => return fail_device_start(eng, exclusive, &mut out, e),
+        Err(e) => return fail_device_start(eng, lane, breaker.as_ref(), exclusive, &mut out, e),
     };
     let st = if vis_cancelled {
         eng.clear_vision_request();
@@ -1733,7 +1848,7 @@ fn begin_lane(
     } else {
         match eng.prefill_begin(prompt.len(), use_spec) {
             Ok(st) => Some(st),
-            Err(e) => return fail_device_start(eng, exclusive, &mut out, e),
+            Err(e) => return fail_device_start(eng, lane, breaker.as_ref(), exclusive, &mut out, e),
         }
     };
     Ok(Some(Prefilling {
@@ -1752,6 +1867,7 @@ fn begin_lane(
         vis_compile_ms,
         live_owner,
         st,
+        breaker,
     }))
 }
 
@@ -1809,6 +1925,7 @@ fn finish_prefill(
         vis_compile_ms,
         live_owner,
         st,
+        breaker,
     } = p;
     eng.release_vision_embeddings();
     let (parity_bool, tile_compile_ms) = st
@@ -1866,16 +1983,23 @@ fn finish_prefill(
         policy,
         policy_wide,
         lane_steps: crate::engine::LaneSteps::default(),
+        breaker,
     };
 
     if cancelled {
         run.ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
         return Ok(Some(run));
     }
+    // the prompt's keys are in: the radar may summarise them
+    super::insight::prefill_rows(eng, lane, run.prompt_len);
     let init_res: Result<(), String> = (|| {
         if run.budget.remaining() > 0 {
             let mut forks = Vec::new();
-            let picked = eng.pick(&run.params, run.prompt_len - 1)?;
+            // (the host's logits row of a sampled first token goes through the lane's breaker)
+            eng.breaker = run.breaker.clone();
+            let picked = eng.pick(&run.params, run.prompt_len - 1);
+            eng.breaker = None;
+            let picked = picked?;
             let first = eng.emit(&run.params, 0, picked, &mut forks)?;
             let ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
             let pf_ms = (ttft_ms - run.ttft_recipe_ms).max(1e-9);
@@ -1994,7 +2118,7 @@ fn finish_prefill(
         Ok(())
     })();
     if let Err(e) = init_res {
-        return fail_device_start(eng, run.exclusive, &mut run.out, e);
+        return fail_device_start(eng, lane, run.breaker.clone().as_ref(), run.exclusive, &mut run.out, e);
     }
 
     Ok(Some(run))
@@ -2002,6 +2126,22 @@ fn finish_prefill(
 
 fn end_lane(eng: &mut Qwen4Engine, lane: usize, mut run: Run) {
     activate(eng, lane);
+    // a request its circuit breaker ended fails with the breaker's reason
+    let tap_res = super::insight::end_request(eng, lane);
+    if run.broken() || tap_res.is_err() {
+        let why = if run.broken() {
+            run.breaker.as_ref().and_then(|b| b.why()).unwrap_or_else(|| "circuit breaker".into())
+        } else {
+            tap_res.err().unwrap_or_default()
+        };
+        if live_alone(eng) {
+            eng.live.end_request_with("error");
+        }
+        run.report_steps();
+        let ev = done_event(Err(why), eng, run.exclusive);
+        (run.out)(ev);
+        return;
+    }
     let decode_ms = run
         .t_decode
         .map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
@@ -2092,11 +2232,12 @@ fn ensure_recipe(eng: &mut Qwen4Engine, key: &Q4StepKey) -> Result<f64, String> 
     Ok(t0.elapsed().as_secs_f64() * 1000.0)
 }
 
-fn launch_key(key: &Q4StepKey, lanes: &[usize], parities: &[usize]) -> LaunchKey {
+fn launch_key(key: &Q4StepKey, lanes: &[usize], parities: &[usize], tap_slot: u64) -> LaunchKey {
     (
         key.clone(),
         lanes.iter().map(|&l| l as u8).collect(),
         parities.iter().map(|&p| p as u8).collect(),
+        tap_slot as u8,
     )
 }
 
@@ -2110,8 +2251,9 @@ fn prepare(
     key: &Q4StepKey,
     lanes: &[usize],
     parities: &[usize],
+    tap_slot: u64,
 ) -> Result<(), String> {
-    let lk = launch_key(key, lanes, parities);
+    let lk = launch_key(key, lanes, parities, tap_slot);
     if eng
         .lanes
         .as_ref()
@@ -2240,7 +2382,8 @@ fn prepare(
     }
 
     let recipe = &rt.recipes[key];
-    let exact = select_exact_bindings(recipe, &pool)?;
+    let mut exact = select_exact_bindings(recipe, &pool)?;
+    crate::engine::insight::rebind(&mut exact, &rt.tap_names, &rt.act_addr, tap_slot);
     let prepared = recipe
         .prepare_launch(&exact)
         .map_err(|e| format!("prepare {}: {e}", recipe.name))?;
@@ -2340,7 +2483,7 @@ fn step_k0(
     lanes: &[usize],
     runs: &mut [Option<Run>],
     sampled: bool,
-) -> Result<Vec<i32>, String> {
+) -> Result<(Vec<i32>, crate::engine::insight::Launch), String> {
     let t0 = eng.lanes.as_ref().expect("lanes").timing.begin();
     let b = lanes.len() as u64;
     let slots: Vec<(u64, u64)> = lanes
@@ -2364,7 +2507,9 @@ fn step_k0(
         .iter()
         .map(|&l| runs[l].as_ref().expect("decoding lane").parity)
         .collect();
-    prepare(eng, &key, lanes, &parities)?;
+    // [taps] counted before it is submitted
+    let tl = super::insight::launch_lanes(eng);
+    prepare(eng, &key, lanes, &parities, tl.slot)?;
 
     let (io_ids, io_tokens, io_cursor, act_addr) = {
         let rt = eng.lanes.as_ref().expect("lanes");
@@ -2447,7 +2592,7 @@ fn step_k0(
         }
     }
 
-    let lk = launch_key(&key, lanes, &parities);
+    let lk = launch_key(&key, lanes, &parities, tl.slot);
     // the live record's mark of this launch, with its byte model (report-only)
     eng.live
         .launch_begin_with(lane_traffic_key(&key), || lane_traffic(eng, &key));
@@ -2472,14 +2617,102 @@ fn step_k0(
         .map_err(|e| format!("qwen4 batched K=0: enqueue tokens D2H: {e}"))?;
     eng.sync()?;
     let synced = Instant::now();
-    let toks = eng.stage_io.as_slice()[..lanes.len() * 4]
+    let toks: Vec<i32> = eng.stage_io.as_slice()[..lanes.len() * 4]
         .as_chunks::<4>()
         .0
         .iter()
         .map(|&c| i32::from_le_bytes(c))
         .collect();
     eng.lanes.as_mut().expect("lanes").timing.end(t0, launched, synced);
-    Ok(toks)
+    Ok((toks, tl))
+}
+
+/// Step taps: what lane `lane` had before the lanes take a launch's tokens (`Handing`); `None`
+/// without taps or for a lane whose request has ended.
+fn tap_before(eng: &Qwen4Engine, runs: &[Option<Run>], lane: usize) -> Option<Handing> {
+    runs[lane].as_ref().filter(|_| eng.insight.is_some()).and_then(handing)
+}
+
+/// What a running request had before a step's tokens are taken; `None` once it has ended.
+fn handing(r: &Run) -> Option<Handing> {
+    (!r.done()).then(|| Handing { cursor: r.cursor, tok: r.cur_tok, had: r.generated.len() })
+}
+
+/// What lane `lane` handed over of a step that emitted `em`, after the lanes took its tokens.
+fn tap_after(runs: &[Option<Run>], lane: usize, before: Option<Handing>, em: &[i32]) -> Option<SlotOut> {
+    before.and_then(|h| h.out(runs[lane].as_ref().map_or(h.had, |r| r.generated.len()), em))
+}
+
+/// Takes the tokens of a collected batched `K = 0` launch `tl` (`toks[j]`: lane `lanes[j]`'s)
+/// and reports each slot's row to the step taps, once the lanes have handed them over.
+fn land_k0(
+    eng: &mut Qwen4Engine,
+    runs: &mut [Option<Run>],
+    lanes: &[usize],
+    toks: &[i32],
+    tl: crate::engine::insight::Launch,
+) -> Result<(), String> {
+    let before: Vec<Option<Handing>> = lanes.iter().map(|&l| tap_before(eng, runs, l)).collect();
+    for (&lane, &tok) in lanes.iter().zip(toks) {
+        let run = runs[lane].as_mut().expect("decoding lane");
+        run.advance(1, 1);
+        run.observe_cancel();
+        if !run.done() {
+            run.emit(tok);
+        }
+        if run.done() {
+            eng.lanes
+                .as_mut()
+                .expect("lanes")
+                .table
+                .finish(lane)
+                .map_err(|e| format!("lanes: {e}"))?;
+        }
+    }
+    eng.live.step(lanes.len() as u64, 0, 0);
+    step_parities(runs, lanes);
+    if eng.insight.is_some() {
+        // step taps: each slot's one row (slot `j` is lane `lanes[j]`, its row `j`)
+        let slots: Vec<SlotStep> = lanes
+            .iter()
+            .zip(toks)
+            .zip(before)
+            .map(|((&lane, &tok), b)| SlotStep { lane, trows: 1, out: tap_after(runs, lane, b, &[tok]) })
+            .collect();
+        super::insight::step_slots(eng, tl, &slots, &slot_pfx)?;
+    }
+    Ok(())
+}
+
+/// Collects batched speculative launch `l`, has its lanes take their tokens (only the lanes
+/// whose requests are still running when `only_live`: a launch queued ahead of a lane's end),
+/// then reports to the step taps what each slot handed over. A slot whose lane handed nothing
+/// over gives no readout; its rows still come before the next slot's.
+fn land_spec(eng: &mut Qwen4Engine, runs: &mut [Option<Run>], l: &LaneLaunch, only_live: bool) -> Result<(), String> {
+    let em = spec_collect(eng, l)?;
+    let before: Vec<Option<Handing>> = em.iter().map(|s| tap_before(eng, runs, s.lane)).collect();
+    let taps: Vec<(usize, u64, Vec<i32>)> = if eng.insight.is_some() {
+        em.iter().map(|s| (s.lane, s.rows, s.emitted.clone())).collect()
+    } else {
+        Vec::new()
+    };
+    let landing: Vec<CollectedSlot> = if only_live {
+        em.into_iter().filter(|s| runs[s.lane].as_ref().is_some_and(|r| !r.done())).collect()
+    } else {
+        em
+    };
+    apply_spec(eng, runs, landing, &l.key)?;
+    if taps.is_empty() {
+        return Ok(());
+    }
+    let multi = l.lanes.len() > 1;
+    let slots: Vec<SlotStep> = taps
+        .iter()
+        .zip(before)
+        .map(|((lane, rows, e), b)| SlotStep { lane: *lane, trows: *rows, out: tap_after(runs, *lane, b, e) })
+        .collect();
+    let pfx = |j: u64| if multi { slot_pfx(j) } else { String::new() };
+    super::insight::step_slots(eng, l.tap, &slots, &pfx)
 }
 
 fn lane_rows_of(
@@ -2593,7 +2826,9 @@ fn spec_launch(
     );
     ensure_recipe(eng, &key)?;
     let ids: Vec<usize> = lanes.iter().map(|&(l, _)| l).collect();
-    prepare(eng, &key, &ids, parities)?;
+    // [taps] counted before it is submitted
+    let tl = super::insight::launch_lanes(eng);
+    prepare(eng, &key, &ids, parities, tl.slot)?;
 
     if eng.ple.is_some() {
         let act_addr = eng.lanes.as_ref().expect("lanes").act_addr.clone();
@@ -2615,7 +2850,7 @@ fn spec_launch(
         )?;
     }
 
-    let lk = launch_key(&key, &ids, parities);
+    let lk = launch_key(&key, &ids, parities, tl.slot);
     let total_rows: u64 = lanes.iter().map(|&(_, w)| w).sum();
     let rt = eng.lanes.as_mut().expect("lanes");
     if let Some(mme_rt) = eng.mme_wave.as_mut() {
@@ -2640,6 +2875,7 @@ fn spec_launch(
     }
     rt.next_event = (event + 1) % rt.events.len().max(1);
     Ok(LaneLaunch {
+        tap: tl,
         lanes: lanes.to_vec(),
         parities: parities.to_vec(),
         nch,
@@ -2925,20 +3161,14 @@ fn spec_group_step(
         } else {
             None
         };
-        let em = spec_collect(eng, &a)?;
-        apply_spec(eng, runs, em, &a.key)?;
+        land_spec(eng, runs, &a, false)?;
         if let Some(b) = next {
             let ended = b
                 .lanes
                 .iter()
                 .any(|&(l, _)| runs[l].as_ref().is_none_or(|r| r.done()));
             if crate::core::lanes::ahead_lands(ended) {
-                let em = spec_collect(eng, &b)?;
-                let live: Vec<CollectedSlot> = em
-                    .into_iter()
-                    .filter(|s| runs[s.lane].as_ref().is_some_and(|r| !r.done()))
-                    .collect();
-                apply_spec(eng, runs, live, &b.key)?;
+                land_spec(eng, runs, &b, true)?;
             } else {
                 *ahead = Some(b);
             }
@@ -2969,31 +3199,13 @@ fn spec_group_step(
             *ahead = Some(a);
             return Ok(());
         }
-        let em = spec_collect(eng, &a)?;
-        apply_spec(eng, runs, em, &a.key)?;
+        land_spec(eng, runs, &a, false)?;
     }
     if !tail.is_empty() {
         // Fallback single-row step via batched K=0 for any lane within `narrow - 1` of `lmax`.
-        let toks = step_k0(eng, &tail, runs, false)?;
-        // (its launch, marked by `step_k0`, reported to the live record)
-        eng.live.step(tail.len() as u64, 0, 0);
-        for (&lane, tok) in tail.iter().zip(toks) {
-            let run = runs[lane].as_mut().expect("decoding lane");
-            run.advance(1, 1);
-            run.observe_cancel();
-            if !run.done() {
-                run.emit(tok);
-            }
-            if run.done() {
-                eng.lanes
-                    .as_mut()
-                    .expect("lanes")
-                    .table
-                    .finish(lane)
-                    .map_err(|e| format!("lanes: {e}"))?;
-            }
-        }
-        step_parities(runs, &tail);
+        let (toks, tl) = step_k0(eng, &tail, runs, false)?;
+        // (its launch, marked by `step_k0`, reported to the live record by `land_k0`)
+        land_k0(eng, runs, &tail, &toks, tl)?;
     }
     Ok(())
 }
@@ -3076,7 +3288,8 @@ fn prefill_turn(
             let (decoding, prefilling) = counts(eng, pre);
             *slice_t0 = None;
             sched.slice_ended(lane, micros_since(t0), decoding, prefilling);
-            fail_device_start(eng, p.exclusive, &mut p.out, e)?
+            let breaker = p.breaker.clone();
+            fail_device_start(eng, lane, breaker.as_ref(), p.exclusive, &mut p.out, e)?
         }
     };
     let t = &mut eng.lanes.as_mut().expect("lanes").table;
@@ -3183,12 +3396,7 @@ fn serve_loop(
             if queued == now {
                 ahead = Some(a);
             } else {
-                let em = spec_collect(eng, &a)?;
-                let live: Vec<CollectedSlot> = em
-                    .into_iter()
-                    .filter(|s| runs[s.lane].as_ref().is_some_and(|r| !r.done()))
-                    .collect();
-                apply_spec(eng, runs, live, &a.key)?;
+                land_spec(eng, runs, &a, true)?;
             }
         }
 
@@ -3242,25 +3450,8 @@ fn serve_loop(
                         spec_group_step(eng, runs, &group, hold, one_group, &mut ahead)?;
                         report_steps(runs);
                     } else {
-                        let toks = step_k0(eng, &group, runs, sampled)?;
-                        for (&lane, tok) in group.iter().zip(toks) {
-                            let run = runs[lane].as_mut().expect("decoding lane");
-                            run.advance(1, 1);
-                            run.observe_cancel();
-                            if !run.done() {
-                                run.emit(tok);
-                            }
-                            if run.done() {
-                                eng.lanes
-                                    .as_mut()
-                                    .expect("lanes")
-                                    .table
-                                    .finish(lane)
-                                    .map_err(|e| format!("lanes: {e}"))?;
-                            }
-                        }
-                        eng.live.step(group.len() as u64, 0, 0);
-                        step_parities(runs, &group);
+                        let (toks, tl) = step_k0(eng, &group, runs, sampled)?;
+                        land_k0(eng, runs, &group, &toks, tl)?;
                         report_steps(runs);
                     }
                 }
@@ -3344,6 +3535,11 @@ pub(super) fn serve(eng: &mut Qwen4Engine, feed: &mut dyn LaneFeed) -> Result<()
         for (lane, slot) in runs.iter_mut().enumerate() {
             if let Some(mut run) = slot.take() {
                 activate(eng, lane);
+                // a failure the circuit breaker did not cause is recorded as its fault event
+                if let Some(b) = run.breaker.as_ref().filter(|b| !b.ended()) {
+                    b.fault(&err_msg);
+                }
+                let _ = super::insight::end_request(eng, lane);
                 let ev = done_event(Err(err_msg.clone()), eng, run.exclusive);
                 (run.out)(ev);
             }
@@ -3352,6 +3548,7 @@ pub(super) fn serve(eng: &mut Qwen4Engine, feed: &mut dyn LaneFeed) -> Result<()
         for (lane, slot) in pre.iter_mut().enumerate() {
             if let Some(mut p) = slot.take() {
                 activate(eng, lane);
+                end_failed_start(eng, lane, p.breaker.as_ref(), &err_msg);
                 let ev = done_event(Err(err_msg.clone()), eng, p.exclusive);
                 (p.out)(ev);
             }
@@ -3434,6 +3631,7 @@ mod tests {
             mme_wave: false,
             ks,
             draft,
+            tapped: Vec::new(),
         }
     }
 
@@ -3610,6 +3808,8 @@ mod tests {
                     let (plan, act_specs, io_layout, df_nofix_extra) =
                         plan_family_specs(&spec_mtp, lmax, nch, b, &family, true);
                     let lp_dummy = io_layout.map(|io_layout| Q4LanePlan {
+                        tap_lens: Default::default(),
+                        tap_names: Vec::new(),
                         n: b,
                         family: family.clone(),
                         sampled: true,
@@ -4278,6 +4478,8 @@ mod tests {
             plan_family_specs(&spec, lmax, nch, 2, &df_fam, true);
         plan.validate_fp8_experts(&spec, false).unwrap();
         let lp_dummy = Q4LanePlan {
+            tap_lens: Default::default(),
+            tap_names: Vec::new(),
             n: 2,
             family: df_fam,
             sampled: true,
@@ -4414,9 +4616,8 @@ mod tests {
         assert!(validate_pinned_k(&[2, 8], 4).is_err());
     }
 
-    #[test]
-    fn step_parities_flips_active_and_keeps_idle() {
-        let make_dummy = |parity: usize| Run {
+    fn dummy_run(parity: usize) -> Run {
+        Run {
             id: 0,
             params: GenParams::default(),
             cancel: Arc::new(AtomicBool::new(false)),
@@ -4446,7 +4647,46 @@ mod tests {
             policy: None,
             policy_wide: None,
             lane_steps: crate::engine::LaneSteps::default(),
-        };
+            breaker: None,
+        }
+    }
+
+    // the taps' report of a speculative slot is the tokens the lane handed over: inputs from the
+    // run's token and the emitted ones, never from a drafted block that was not read back (a
+    // model without PLE layers or the MTP gate keeps its first block in `spec_ids`)
+    #[test]
+    fn a_lane_reports_the_tokens_it_handed_over() {
+        let mut r = dummy_run(0);
+        r.cursor = 40;
+        r.cur_tok = 5;
+        r.spec_ids = vec![1, 2, 3, 4];
+        let before = handing(&r);
+        let em = [6, 7, 8, -1];
+        // the lane took all three tokens
+        r.generated.extend_from_slice(&em[..3]);
+        let runs = vec![Some(r)];
+        let out = tap_after(&runs, 0, before, &em).expect("a running lane reports");
+        assert_eq!(out.rows, vec![0, 1, 2]);
+        assert_eq!(out.cursor, 40);
+        assert_eq!(out.valid, 43);
+        assert_eq!(out.toks_in, vec![5, 6, 7]);
+        assert_eq!(out.toks_out, vec![6, 7, 8]);
+        // its request ended after two of them (an end-of-text token, its budget): two readouts
+        let mut runs = runs;
+        runs[0].as_mut().unwrap().generated.truncate(2);
+        let out = tap_after(&runs, 0, before, &em).unwrap();
+        assert_eq!((out.toks_in, out.toks_out), (vec![5, 6], vec![6, 7]));
+        // a lane that handed nothing over, or whose request had ended, gives none
+        runs[0].as_mut().unwrap().generated.clear();
+        assert!(tap_after(&runs, 0, before, &em).is_none());
+        let r = runs[0].as_mut().unwrap();
+        r.stopped_by_eos = true;
+        assert!(handing(r).is_none());
+    }
+
+    #[test]
+    fn step_parities_flips_active_and_keeps_idle() {
+        let make_dummy = dummy_run;
         let mut runs = vec![Some(make_dummy(0)), Some(make_dummy(1)), Some(make_dummy(1))];
         step_parities(&mut runs, &[0, 2]);
         assert_eq!(runs[0].as_ref().unwrap().parity, 1);
@@ -4571,6 +4811,8 @@ mod tests {
             plan_family_specs(&spec, lmax, nch, 2, &family, true);
         plan.validate_fp8_experts(&spec, false).unwrap();
         let lp = Q4LanePlan {
+            tap_lens: Default::default(),
+            tap_names: Vec::new(),
             n: 2,
             family,
             sampled: true,
@@ -4653,6 +4895,7 @@ mod tests {
             policy: None,
             policy_wide: None,
             lane_steps: crate::engine::LaneSteps::default(),
+            breaker: None,
             parity: 0,
         };
 
@@ -4733,6 +4976,7 @@ mod tests {
             mme_wave: false,
             ks: vec![1, 3, 7],
             draft: None,
+            tapped: Vec::new(),
         };
         let b1_widths = fam_mid.slot_widths_for(1);
         let b2_widths = fam_mid.slot_widths_for(2);
@@ -4805,6 +5049,7 @@ mod tests {
                 mme_wave: false,
                 ks: vec![7],
                 draft: Some(draft.clone()),
+                tapped: Vec::new(),
             };
             let weights = |name: &str| matches!(classify(name), BufKind::Weight);
             let act_specs = collect_step_act_specs(

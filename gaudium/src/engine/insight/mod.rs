@@ -11,18 +11,18 @@
 //! [`Taps::launch`], [`Taps::launch_turn`]), each lane's request state, the step reports and the
 //! prefill's progress.
 //!
-//! The tensors a feature reads are persistent tensors of the decode-step recipes, each with its
-//! own device buffer: a unit's output rows and an attention unit's query block. The engine gives
-//! a tapped tensor more buffers and binds them in turn, so that a reader has time to read one
-//! before it is written again (`nc_tap_slot`, `it_turn_slot`). Where an engine's recipes already
-//! hold these tensors as persistent (Qwen3, the single-stream steps of Gemma 4 and Inkling 2),
-//! nothing is added to a compiled graph: recipes, fingerprints and cache entries are those of an
-//! engine without taps, and only prepared launches are added. Two engines' batched lane steps hold
-//! them inside the compiled graph, and with a feature on keep exactly the tapped tensors
-//! persistent, in buffers of their own: Inkling 2's is a recipe of its own, named for them
-//! (`IkDims::tap_tag`), and Gemma 4's (`G4Dims::tap_keep`) changes only the tapped steps; an
-//! untapped recipe stays byte-identical. With every feature off, nothing here runs: no buffer is
-//! planned, no launch is prepared, no graph changes, and the decode loops make the same launches.
+//! The tensors a feature reads are a unit's output rows and an attention unit's query block. The
+//! engine gives a tapped tensor more buffers and binds them in turn, so that a reader has time to
+//! read one before it is written again (`nc_tap_slot`, `it_turn_slot`). Where an engine's recipes
+//! already hold these tensors as persistent (Qwen3, the single-stream steps of Gemma 4 and
+//! Inkling 2), nothing is added to a compiled graph: recipes, fingerprints and cache entries are
+//! those of an engine without taps, and only prepared launches are added. Where a step holds them
+//! as compiler intermediates (every Qwen4-MoE step, the batched lane steps of Gemma 4 and
+//! Inkling 2), a load that taps them makes exactly the tapped ones persistent, in buffers of their
+//! own (`GraphBuilder::expose`): those recipes are other cache entries with the same nodes, and an
+//! untapped recipe stays byte-identical. With every feature off, nothing here runs: no tensor is
+//! exposed, no buffer is planned, no launch is prepared, and the decode loops make the same
+//! launches.
 //!
 //! Whether a buffer is still the launch's that a reader took it for is decided by launch numbers
 //! ([`Taps::launch`], `nc_fresh`): the launch that writes a buffer again cannot run before the
@@ -57,7 +57,7 @@ use crate::verified as v;
 /// and fails the load of a process that serves one alone (`options::untapped_engine`). The one
 /// place this list is kept: `tests/tap_contract.rs` fails when a family is neither described nor
 /// listed here.
-pub const PENDING: [(ModelFamily, &str, u32); 1] = [(ModelFamily::Qwen4Moe, "Qwen4-MoE", 353)];
+pub const PENDING: [(ModelFamily, &str, u32); 0] = [];
 
 /// The pending entry of `family`, if its taps are not described yet.
 pub fn pending(family: ModelFamily) -> Option<(&'static str, u32)> {
@@ -505,6 +505,30 @@ pub fn bind_slot(names: &[String], addr: &BTreeMap<String, u64>, slot: u64, pool
     }
 }
 
+/// Binds buffer `slot` of each tapped tensor in `names` into the bindings `map` of a prepared
+/// launch, for the tensors the launch's recipe has (`map` holds exactly the recipe's tensors).
+pub fn rebind(map: &mut BTreeMap<String, u64>, names: &[String], addr: &BTreeMap<String, u64>, slot: u64) {
+    let mut pool = BTreeMap::new();
+    bind_slot(names, addr, slot, &mut pool);
+    for (n, a) in pool {
+        if let Some(e) = map.get_mut(&n) {
+            *e = a;
+        }
+    }
+}
+
+/// The first image or video position of a prompt for a model with the vision tower `vision`
+/// (`u64::MAX`: none, or no vision tower).
+pub fn first_image(vision: Option<&crate::vision::vit::VisionTower>, ids: &[i32]) -> u64 {
+    vision.map_or(u64::MAX, |vt| first_media(ids, vt.spec().image_token_id, vt.spec().video_token_id))
+}
+
+/// The first position of `ids` holding the image token `img` or the video token `vid`
+/// (`u64::MAX`: none).
+pub fn first_media(ids: &[i32], img: i32, vid: i32) -> u64 {
+    ids.iter().position(|&t| t == img || t == vid).map_or(u64::MAX, |p| p as u64)
+}
+
 /// The tapped tensors of a path whose step tensors carry name prefixes (a batched step's slots):
 /// every `prefix + tensor` that `acts` holds, in the order of `tensors`, then of `prefixes`.
 pub fn path_tensors(tensors: &[String], prefixes: &[String], acts: &BTreeMap<String, u64>) -> Vec<String> {
@@ -518,6 +542,36 @@ pub fn path_tensors(tensors: &[String], prefixes: &[String], acts: &BTreeMap<Str
         }
     }
     out
+}
+
+/// The names an engine whose tapped tensors are compiler intermediates exposes in its step
+/// graphs (`GraphBuilder::expose`): every tapped tensor, and each with the name prefix of a slot
+/// of a batched step (`slot_prefixes`). A graph exposes the ones it has.
+pub fn exposed_names(tensors: &[String], slot_prefixes: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = tensors.to_vec();
+    for p in slot_prefixes {
+        out.extend(tensors.iter().map(|t| format!("{p}{t}")));
+    }
+    out
+}
+
+/// [`Taps::launch`] of a load's taps; without taps, the tensors' own buffers (slot 0) in the
+/// first pair, nothing counted. (An engine that picks a prepared tap launch by `slot` must find
+/// the untapped launch there: no other slot is prepared without taps.)
+pub fn launch_of(t: Option<&mut Taps>, ahead: bool, parity: usize) -> Launch {
+    match t {
+        Some(t) => t.launch(ahead, parity),
+        None => Launch { n: 0, slot: 0, second: false, ahead },
+    }
+}
+
+/// [`Taps::launch_turn`] of a load's taps; without taps, the tensors' own buffers, nothing
+/// counted.
+pub fn launch_turn_of(t: Option<&mut Taps>, ahead: bool) -> Launch {
+    match t {
+        Some(t) => t.launch_turn(ahead),
+        None => Launch { n: 0, slot: 0, second: false, ahead },
+    }
 }
 
 /// Binds the tapped tensors in the pool of a launch of step parity `parity`, in the first or the

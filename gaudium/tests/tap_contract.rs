@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 use gaudium::core::kv_cache::KvDtype;
 use gaudium::engine::insight::{self, Unit, PENDING};
-use gaudium::engine::{gemma4, inkling2, qwen3};
+use gaudium::engine::{gemma4, inkling2, qwen3, qwen4};
 use gaudium::model_spec::{ModelFamily, ModelSpec};
 
 const ALL: [ModelFamily; 8] = [
@@ -126,6 +126,33 @@ fn gemma4_spec() -> ModelSpec {
     ))
 }
 
+fn qwen4_moe_spec() -> ModelSpec {
+    spec(
+        r#"{
+            "model_type": "qwen4_moe",
+            "text_config": {
+                "model_type": "qwen4_moe_text",
+                "hidden_size": 2048, "num_hidden_layers": 8,
+                "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 256,
+                "vocab_size": 248320, "rms_norm_eps": 1e-6, "eos_token_id": 248044,
+                "full_attention_interval": 4,
+                "linear_num_key_heads": 16, "linear_num_value_heads": 32,
+                "linear_key_head_dim": 128, "linear_value_head_dim": 128,
+                "linear_conv_kernel_dim": 4, "output_gate_type": "sigmoid",
+                "hc_count": 4, "hc_lowrank": 256,
+                "ple_layer_ids": [2], "ple_embed_dim": 2048, "ple_conv_kernel_size": 4,
+                "ngram_size": 3, "heads_per_ngram": 8, "ngram_vocab_size_base": 10000000,
+                "make_ngram_vocab_size_divisible_by": 512, "split_ngram_parts": 128,
+                "indexer_n_heads": 4, "indexer_kv_heads": 1, "indexer_head_dim": 128,
+                "indexer_budget": 2048, "indexer_compress_ratio": 4,
+                "num_experts": 256, "num_experts_per_tok": 8,
+                "moe_intermediate_size": 512, "shared_expert_intermediate_size": 512,
+                "rope_parameters": {"rope_theta": 10000000, "partial_rotary_factor": 0.25}
+            }
+        }"#,
+    )
+}
+
 fn assert_described(label: &str, family: ModelFamily, spec: &ModelSpec) {
     let models = [KvDtype::KvBf16, KvDtype::KvFp8].map(|kv| qwen3::tap_model(spec, kv));
     assert_models(label, family, spec, &models);
@@ -146,6 +173,21 @@ fn assert_models(label: &str, family: ModelFamily, spec: &ModelSpec, models: &[i
         assert!(m.attention_units.contains(&radar), "{label}: radar unit {radar} is not an attention unit");
         assert!(m.watchdog_unit < m.units, "{label}: watchdog unit outside the trunk");
         assert_eq!(m.unit, Unit::Layer, "{label}: a trunk step is a layer");
+        assert_names_parse(label, &m);
+    }
+}
+
+/// Every step tensor of a description is a name `--tap-capture-tensors` takes and maps back to
+/// its unit and kind (the capture refuses a name that is not the model's own).
+fn assert_names_parse(label: &str, m: &insight::TapModel) {
+    use gaudium::nic::options::{parse_tensor, TapKind};
+    for u in 0..m.units {
+        let h = m.tensor_name(u, TapKind::Hidden);
+        assert_eq!(parse_tensor(&h), Some((u, TapKind::Hidden)), "{label}: hidden row name {h}");
+    }
+    for &u in &m.attention_units {
+        let q = m.tensor_name(u, TapKind::Query);
+        assert_eq!(parse_tensor(&q), Some((u, TapKind::Query)), "{label}: query block name {q}");
     }
 }
 
@@ -176,9 +218,12 @@ fn assert_described_inkling2(label: &str, spec: &ModelSpec) {
         assert!(m.attention_units.contains(&radar), "{label}: radar unit {radar} is not an attention unit");
         assert!(m.watchdog_unit < m.units, "{label}: watchdog unit outside the trunk");
         assert_eq!(m.kv_dtype, if kv_fp8 { KvDtype::KvFp8 } else { KvDtype::KvBf16 });
+        assert_names_parse(label, &m);
     }
 }
 
+/// A family listed in `engine::insight::PENDING` (none today) names itself and its issue.
+#[allow(dead_code)]
 fn assert_pending(label: &str, family: ModelFamily) {
     let (name, issue) = insight::pending(family)
         .unwrap_or_else(|| panic!("{label}: neither described nor listed in engine::insight::PENDING"));
@@ -194,7 +239,11 @@ fn every_model_family_describes_its_step_taps_or_is_pending() {
             ModelFamily::Qwen3Moe => assert_described("Qwen3Moe", family, &qwen3_moe_spec()),
             ModelFamily::Qwen35Dense => assert_described("Qwen35Dense", family, &qwen35_dense_spec()),
             ModelFamily::Qwen35Moe => assert_described("Qwen35Moe", family, &qwen35_moe_spec()),
-            ModelFamily::Qwen4Moe => assert_pending("Qwen4Moe", family),
+            ModelFamily::Qwen4Moe => {
+                let s = qwen4_moe_spec();
+                // the Qwen4-MoE decode graphs keep BF16 key caches
+                assert_models("Qwen4Moe", family, &s, &[qwen4::insight::tap_model(&s)]);
+            }
             ModelFamily::Gemma4 => {
                 let s = gemma4_spec();
                 assert_models("Gemma4", family, &s, &[gemma4::tap_model(&s).expect("Gemma 4 dims")]);

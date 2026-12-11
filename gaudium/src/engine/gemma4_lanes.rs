@@ -465,7 +465,7 @@ impl G4LaneSpecs {
 
     /// Step taps: adds the further buffers of the batched steps' tapped tensors (`w.tensors` as
     /// the steps name them: the rows every slot shares, and each slot's query block) to the step
-    /// buffers. The steps keep them only when `G4Dims::tap_keep` names them; a tapped tensor no
+    /// buffers. The steps expose them only when `G4Dims::tap_keep` names them; a tapped tensor no
     /// batched step has is refused.
     pub fn add_tap_buffers(&mut self, w: &crate::engine::insight::Want) -> Result<(), String> {
         let names = crate::engine::insight::path_tensors(&w.tensors, &tap_prefixes(self.n), &self.act_specs);

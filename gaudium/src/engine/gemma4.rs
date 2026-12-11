@@ -244,8 +244,9 @@ pub struct G4Dims {
     /// Projection and MLP matrices run as per-output-channel FP8 GEMMs (`engine/fp8_graph.rs`).
     pub fp8: bool,
     /// Step taps (`engine/insight/`): the tensors of the batched lane steps that a feature reads
-    /// (`L<l>_out`, `L<l>_qb`; empty without one). A batched step keeps them in device memory of
-    /// their own instead of the workspace (each slot's own `s<j>_L<l>_qb`).
+    /// (`L<l>_out`, `L<l>_qb`; empty without one). The batched trunk exposes them
+    /// (`GraphBuilder::expose`): device memory of their own instead of the workspace (each
+    /// slot's own `s<j>_L<l>_qb`).
     pub tap_keep: Vec<String>,
     global: Vec<bool>,
 }
@@ -1052,12 +1053,8 @@ fn append_g4_layer_batched(
         let st = ts[j];
         let r = gq * st;
         let sp = format!("s{j}_{lpfx}");
-        // (a tapped query block is the slot's own persistent tensor: `G4Dims::tap_keep`)
-        let qb = if d.tap_keep.iter().any(|n| *n == format!("{lpfx}qb")) {
-            gb.add_persistent_tensor(format!("{sp}qb"), bf, &[dh, r, b_kv])
-        } else {
-            gb.add_intermediate(format!("{sp}qb"), bf, &[dh, r, b_kv])
-        };
+        // (a tapped query block is exposed by the trunk: `G4Dims::tap_keep`)
+        let qb = gb.add_intermediate(format!("{sp}qb"), bf, &[dh, r, b_kv]);
         let kcache = gb.get_or_add_persistent_tensor(
             format!("{}{kk}", slot.kv_pfx),
             bf,
@@ -1158,11 +1155,7 @@ fn append_g4_layer_batched(
     }
 
     let ls = gb.get_or_add_persistent_tensor(format!("{lpfx}ls"), bf, &[1, 1]);
-    let out = if d.tap_keep.iter().any(|n| *n == format!("{lpfx}out")) {
-        gb.add_persistent_tensor(format!("{lpfx}out"), bf, &[hid, rows])
-    } else {
-        gb.add_intermediate(format!("{lpfx}out"), bf, &[hid, rows])
-    };
+    let out = gb.add_intermediate(format!("{lpfx}out"), bf, &[hid, rows]);
     gb.op_mult_bf16(format!("{lpfx}lscale"), xs, ls, out);
     out
 }
@@ -1672,6 +1665,9 @@ pub(super) fn append_g4_trunk_batched(
         layer_out.push(x);
     }
     let h_final = g4_norm_as(gb, x, "w_final", "h_final", d.hid, rows, row, true);
+    // step taps: the tapped tensors (the rows every slot shares, each slot's own query block)
+    // become persistent; without taps nothing changes
+    gb.expose(&crate::engine::insight::exposed_names(&d.tap_keep, &lanes_rt::tap_prefixes(ts.len())));
     (h_final, layer_out)
 }
 

@@ -57,6 +57,7 @@ use crate::synapse::recipe_cache::RecipeCache;
 use crate::verified::HbmCat;
 
 pub mod graphs;
+pub mod insight;
 pub mod lanes;
 pub mod mtp;
 pub mod packer;
@@ -339,6 +340,8 @@ pub(super) struct Q4Plan {
     pub scratch: BTreeMap<String, u64>,
     /// Number of routed experts (used to scale Wave MME 2-D weight sentinels back to full 3-D).
     n_experts: u64,
+    /// The step taps' buffers among `scratch` (`engine::insight::plan`): none without taps.
+    pub taps: BTreeSet<String>,
 }
 
 fn grow(m: &mut BTreeMap<String, u64>, name: &str, bytes: u64) {
@@ -620,6 +623,10 @@ impl Q4Plan {
         }
         for (name, &bytes) in &self.scratch {
             let b = planned_bytes(bytes)?;
+            if self.taps.contains(name) {
+                r.add(HbmCat::CatScratch, "step-taps", name, b);
+                continue;
+            }
             match qwen4_scratch_cat_part(name, has_spec) {
                 Some((cat, part)) => r.add(cat, part, name, b),
                 None => r.add_classified(HbmCat::CatOther, None, name, b),
@@ -630,7 +637,8 @@ impl Q4Plan {
         }
         if let Some(lp) = lane_plan {
             for (name, &b) in &lp.act_specs {
-                r.add(HbmCat::CatOther, "lanes", name, b);
+                let part = if lp.tap_lens.contains_key(name) { "step-taps" } else { "lanes" };
+                r.add(HbmCat::CatOther, part, name, b);
             }
             r.add(
                 HbmCat::CatOther,
@@ -657,6 +665,12 @@ impl Q4Plan {
             "shared recipe workspace",
             ws_bytes,
         );
+        if r.part_bytes("step-taps") > 0 {
+            r.set_source(
+                "step-taps",
+                "the step taps' tensors and their further buffers, the radar's summaries and the probes' weights (NIC-core features)",
+            );
+        }
         r.set_source(
             "target",
             format!(
@@ -868,6 +882,7 @@ struct Q4LoadLedger {
 }
 
 /// Validated speculative mode for [`Q4LoadGraphs::build`].
+#[derive(Clone, Copy)]
 enum Q4LoadMode<'a> {
     Plain,
     Mtp(&'a mtp::Q4MtpCfg),
@@ -904,6 +919,7 @@ impl Q4LoadGraphs {
         mme_wave: bool,
         mode: Q4LoadMode<'_>,
         elf_hashes: &[(String, String)],
+        tapped: &[String],
     ) -> Result<Self, String> {
         let (has_df2, has_mtp_ctx) = match mode {
             Q4LoadMode::Plain => (false, false),
@@ -911,8 +927,10 @@ impl Q4LoadGraphs {
             Q4LoadMode::DFlash2 { mtp_gate, .. } => (true, mtp_gate),
         };
         let head_g = build_q4_head_t1_graph(spec, elf_hashes);
-        let step_g =
+        let mut step_g =
             build_q4_decode_step_graph_mode(spec, lmax, nch, gdn_fast, mme_wave, elf_hashes);
+        // the step taps' tensors, persistent for a load that taps them (none otherwise)
+        step_g.expose(tapped);
         let qsa_nch_init = nch.min(Q4_QSA_CHUNKED_MAX_CHUNKS);
         let tile_g = TileGraphs::build_mode(
             spec,
@@ -928,7 +946,7 @@ impl Q4LoadGraphs {
             mme_wave,
             elf_hashes,
         );
-        let spec_g: Vec<(u64, GraphBuilder)> = match mode {
+        let mut spec_g: Vec<(u64, GraphBuilder)> = match mode {
             Q4LoadMode::Plain => Vec::new(),
             Q4LoadMode::Mtp(m) => m
                 .widths
@@ -984,6 +1002,9 @@ impl Q4LoadGraphs {
                 })
                 .collect(),
         };
+        for (_, g) in &mut spec_g {
+            g.expose(tapped);
+        }
         let mtp_first_g = match mode {
             Q4LoadMode::Plain => None,
             Q4LoadMode::Mtp(m) => Some(mtp::build_q4_mtp_first_graph(
@@ -1151,6 +1172,7 @@ fn hbm_plan_report_mode(
         false,
         mme_wave && mme_moe::mme_wave_model_eligible(spec, true, false, max_decode_t),
         load_mode,
+        &[],
         &[],
     )?;
     let ws = planned_bytes(MIN_SHARED_WORKSPACE_BYTES)?;
@@ -1938,6 +1960,13 @@ pub struct Qwen4Engine {
     lanes: Option<lanes::Q4LaneRt>,
     mme_wave_enabled: bool,
     pub(super) mme_wave: Option<mme_moe::MmeWaveRuntime>,
+    /// The step taps of the NIC-core features and the capture (`engine/insight/`), when a feature
+    /// asked for them reads this model.
+    pub(super) insight: Option<crate::engine::insight::Taps>,
+    /// The circuit breaker of the request now running (`--circuit-breaker`).
+    pub(super) breaker: Option<Arc<crate::circuit_breaker::Breaker>>,
+    /// Bytes of each key cache (`L<l>_kcache`): the capture reads the active lane's.
+    pub(super) tap_kv_bytes: BTreeMap<String, u64>,
 
     _arenas: Vec<HbmArena>,
     pub(super) dev: HpuDevice,
@@ -2680,29 +2709,58 @@ impl Qwen4Engine {
         } else {
             Q4LoadMode::Plain
         };
-        let Q4LoadGraphs {
-            head_g,
-            step_g,
-            tile_g,
-            spec_g,
-            mtp_first_g,
-            mut plan,
-        } = Q4LoadGraphs::build(
-            &spec,
-            &ple_layers,
-            ple_rows.as_ref().map(|(l, d)| (&l[..], *d)),
-            prefill_tile,
-            lmax,
-            nch,
-            gdn_fast,
-            replay,
-            vision.is_some(),
-            keep_cal,
-            mme_wave,
-            load_mode,
-            &elf_hashes,
-        )?;
+        // step taps: what the NIC-core features and the capture ask of this load, decided first
+        // as if every core answered (a plan without the card plans their buffers so); the
+        // device's own answer below may turn a feature off, and the graphs are then built again
+        // without its tensors
+        let tap_model = insight::tap_model(&spec);
+        let want_with = |cores: crate::engine::insight::Cores| {
+            crate::engine::insight::want(
+                &tap_model,
+                max_ctx,
+                n_lanes as u64,
+                cores,
+                cfg.probes_file.as_deref(),
+            )
+        };
+        let mut tap_want = want_with(crate::engine::insight::Cores {
+            radar: true,
+            probes: true,
+            watchdog: true,
+        })?;
+        let build_graphs = |w: Option<&crate::engine::insight::Want>| -> Result<(Q4LoadGraphs, crate::engine::insight::CoreRead), String> {
+            let mut g = Q4LoadGraphs::build(
+                &spec,
+                &ple_layers,
+                ple_rows.as_ref().map(|(l, d)| (&l[..], *d)),
+                prefill_tile,
+                lmax,
+                nch,
+                gdn_fast,
+                replay,
+                vision.is_some(),
+                keep_cal,
+                mme_wave,
+                load_mode,
+                &elf_hashes,
+                &insight::exposed(w, &[]),
+            )?;
+            let lens = match w {
+                Some(w) => crate::engine::insight::plan(w, &tap_model, &mut g.plan.scratch, true)?,
+                None => crate::engine::insight::CoreRead::new(),
+            };
+            g.plan.taps = lens.keys().cloned().collect();
+            Ok((g, lens))
+        };
+        let (mut built, mut tap_lens) = build_graphs(tap_want.as_ref())?;
         if let Some(Some(card_bytes)) = launch {
+            let Q4LoadGraphs {
+                head_g,
+                step_g,
+                tile_g,
+                plan,
+                ..
+            } = &built;
             let g_qsa_max = (nch > Q4_QSA_CHUNKED_MAX_CHUNKS).then(|| {
                 build_q4_prefill_qsa_layer_graph_mode(
                     &spec,
@@ -2717,13 +2775,13 @@ impl Qwen4Engine {
             });
             let ws_cached = cached_workspace_bytes(
                 cfg,
-                [&head_g, &step_g]
+                [head_g, step_g]
                     .into_iter()
                     .chain(tile_g.graphs())
                     .chain(g_qsa_max.as_ref()),
             );
             return launch_verdict(
-                &plan,
+                plan,
                 vision.as_ref(),
                 served_lanes(cfg) as u64,
                 max_ctx,
@@ -2765,6 +2823,27 @@ impl Qwen4Engine {
                 }
             }
         }
+        if let Some(dev) = dev_slot.as_ref() {
+            // the cores this device answers with: a feature whose core does not answer is off
+            // for this model beside others (or fails the load, `decide_tapped`)
+            let real = want_with(crate::engine::insight::Cores::of(dev))?;
+            let shape = |w: &Option<crate::engine::insight::Want>| {
+                w.as_ref().map(|w| (w.tensors.clone(), w.radar, w.probes.is_some()))
+            };
+            if shape(&real) != shape(&tap_want) {
+                drop(built);
+                (built, tap_lens) = build_graphs(real.as_ref())?;
+            }
+            tap_want = real;
+        }
+        let Q4LoadGraphs {
+            head_g,
+            step_g,
+            tile_g,
+            spec_g,
+            mtp_first_g,
+            mut plan,
+        } = built;
         let prof_obj = match &dev_slot {
             Some(d) if !cfg.step.profile.is_empty() => Some(
                 crate::synapse::profiler::Profiler::new(d.device_id(), cfg.step.profile.clone())
@@ -2957,6 +3036,7 @@ impl Qwen4Engine {
                 mme_wave,
                 ks: ks.clone(),
                 draft: lane_draft,
+                tapped: insight::exposed(tap_want.as_ref(), &lanes::tap_prefixes(n_lanes)),
             };
             let lp = lanes::Q4LanePlan::prepare(
                 n_lanes,
@@ -2973,6 +3053,7 @@ impl Qwen4Engine {
                 cfg.verbose,
                 plan_only,
                 !cfg.step.profile.is_empty(),
+                tap_want.as_ref().map_or(&[][..], |w| &w.tensors[..]),
             )?;
             max_ws = max_ws.max(lp.max_ws);
             Some(lp)
@@ -3175,6 +3256,23 @@ impl Qwen4Engine {
         }
         let mut addrs =
             Addrs::assign(&plan, &mut |arena, bytes| suballoc(&mut arenas[arena], bytes))?;
+        // the step taps' buffers, each where one address window of the NIC cores holds it
+        crate::engine::insight::place(&tap_lens, &mut addrs.scratch)?;
+        let tap_names: Vec<String> =
+            tap_want.as_ref().map_or_else(Vec::new, |w| w.tensors.clone());
+        // (a copy, so the Wave MME runtime can still record its addresses in `addrs` below)
+        let tap_scratch: BTreeMap<String, u64> =
+            if tap_names.is_empty() { BTreeMap::new() } else { addrs.scratch.clone() };
+        // a launch of state parity `parity` writes buffer `nc_tap_slot` of each tapped tensor
+        let tap_bound = |mut m: BTreeMap<String, u64>, parity: bool| {
+            crate::engine::insight::rebind(
+                &mut m,
+                &tap_names,
+                &tap_scratch,
+                crate::verified::nc_tap_slot(parity, false),
+            );
+            m
+        };
         if let Some(p) = &prof_obj {
             if prof_bytes > 0 {
                 let paddr = addrs.scratch("profiler_trace_buffer")?;
@@ -3346,7 +3444,7 @@ impl Qwen4Engine {
                     let mut all = Vec::with_capacity(steps.len());
                     for (k, step) in steps {
                         let prepare = |parity: bool| -> Result<PreparedLaunch, String> {
-                            step.prepare_launch(&addrs.step_bindings(step, parity)?)
+                            step.prepare_launch(&tap_bound(addrs.step_bindings(step, parity)?, parity))
                                 .map_err(|e| {
                                     format!(
                                         "prepare speculative step K={k} (parity {}): {e}",
@@ -3445,10 +3543,10 @@ impl Qwen4Engine {
 
             let decode_launches = [
                 decode_step
-                    .prepare_launch(&addrs.model_bindings(&decode_step, false)?)
+                    .prepare_launch(&tap_bound(addrs.model_bindings(&decode_step, false)?, false))
                     .map_err(|e| format!("prepare decode step (parity 0): {e}"))?,
                 decode_step
-                    .prepare_launch(&addrs.model_bindings(&decode_step, true)?)
+                    .prepare_launch(&tap_bound(addrs.model_bindings(&decode_step, true)?, true))
                     .map_err(|e| format!("prepare decode step (parity 1): {e}"))?,
             ];
             let max_ple_slots = (n_lanes as u64)
@@ -3580,9 +3678,63 @@ impl Qwen4Engine {
                 t_models.elapsed().as_secs_f64()
             );
         }
+        // the step taps: the features' threads, the capture file, the paths' buffers
+        let tap_kv_bytes: BTreeMap<String, u64> = plan
+            .kv
+            .iter()
+            .filter(|(n, _)| n.ends_with("_kcache"))
+            .map(|(n, &b)| (n.clone(), b))
+            .collect();
+        let insight_rt = match &tap_want {
+            Some(w) => {
+                // the radar reads each lane's key cache of its layer: lane 0's are the engine's
+                // own (the active lane at load), the others' are the lane buffers'
+                let kcaches = match w.radar {
+                    Some(r) => {
+                        let name = (tap_model.kcache_name)(r.unit);
+                        let bytes = *tap_kv_bytes
+                            .get(&name)
+                            .ok_or_else(|| format!("the radar's key cache {name} is not planned"))?;
+                        (0..r.lanes as usize)
+                            .map(|lane| {
+                                let kv = match (lane, lanes.as_ref()) {
+                                    (0, _) | (_, None) => Some(&addrs.kv),
+                                    (l, Some(rt)) => rt.lane_kv(l),
+                                };
+                                kv.and_then(|kv| kv.get(&name))
+                                    .map(|&a| (a, bytes))
+                                    .ok_or_else(|| format!("no key cache {name} of lane {lane}"))
+                            })
+                            .collect::<Result<Vec<_>, String>>()?
+                    }
+                    None => Vec::new(),
+                };
+                let dev = dev_slot.as_ref().expect("device opened");
+                let mut t = crate::engine::insight::Taps::build(
+                    w,
+                    &tap_model,
+                    &addrs.scratch,
+                    kcaches,
+                    dev,
+                    cfg.verbose,
+                )?;
+                if spec_rt.is_some() {
+                    // the verify steps write the same buffers as the K=0 step (one at a time)
+                    t.add_path(crate::engine::insight::Path::Verify, &addrs.scratch, &[String::new()]);
+                }
+                if let Some(rt) = lanes.as_ref() {
+                    t.add_path(crate::engine::insight::Path::Batched, rt.act_addr(), &rt.tap_prefixes());
+                }
+                Some(t)
+            }
+            None => None,
+        };
         let vocab = spec.vocab;
         live.set_phase("idle", "ready");
         Ok(Q4Done::Engine(Box::new(Self {
+            insight: insight_rt,
+            breaker: None,
+            tap_kv_bytes,
             spec_rt,
             vision,
             vision_req: vision::VisionRequestState::default(),
@@ -4043,6 +4195,8 @@ impl Qwen4Engine {
             return Ok((i32::from_le_bytes([s[0], s[1], s[2], s[3]]), None));
         }
         let bf16 = self.logits_row()?;
+        // `--circuit-breaker`: every logits row the host reads is checked
+        crate::circuit_breaker::check_row(self.breaker.as_deref(), &bf16, seq_pos)?;
         let dev_sp = self.dev_params(params);
         let token = sample_row(&bf16, &dev_sp, 0, seq_pos as u32, true).token as i32;
         if params.sample_check {
@@ -4074,7 +4228,9 @@ impl Qwen4Engine {
         let need_row =
             trace || params.logprobs.is_some() || forced.is_some_and(|f| f != engine_tok);
         if need_row && row.is_none() {
-            row = Some(self.logits_row()?);
+            let r = self.logits_row()?;
+            crate::circuit_breaker::check_row(self.breaker.as_deref(), &r, gen_pos as u64)?;
+            row = Some(r);
         }
         if let (true, Some(r)) = (trace, row.as_deref()) {
             let logits: Vec<f32> = r.iter().map(|&b| crate::fp8::bf16_to_f32(b)).collect();
@@ -4797,7 +4953,9 @@ impl Qwen4Engine {
         const WINDOW: u64 = 32;
         let mut window = (cursor, 0u64);
         while budget.remaining() > 0 {
-            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                || self.breaker.as_ref().is_some_and(|b| b.ended())
+            {
                 run.stopped_by_cancel = true;
                 break;
             }
@@ -4825,7 +4983,6 @@ impl Qwen4Engine {
                 p.before_launch(&self.dev, run.steps, false)?;
             }
             let sr = self.spec_rt.as_ref().expect("drafter");
-            let width = &sr.widths[w];
             self.live.launch_begin_with(readout::step_key(rows as u64, true), || match &sr.drafter {
                 Q4Drafter::DFlash2 { dflash2: d, .. } => {
                     readout::spec_step(&self.spec, &d.cfg, rows as u64, self.lmax, self.nch)
@@ -4838,6 +4995,14 @@ impl Qwen4Engine {
             let off_next = off_emitted + (rows * 4).div_ceil(IO_ALIGN) * IO_ALIGN;
             let off_gate = off_next + (block * 4).div_ceil(IO_ALIGN) * IO_ALIGN;
             let t_step = Instant::now();
+            // [taps] counted before it is submitted (the borrow of the width ends first)
+            let tap_launch = crate::engine::insight::launch_of(
+                self.insight.as_mut(),
+                false,
+                usize::from(parity),
+            );
+            let sr = self.spec_rt.as_ref().expect("drafter");
+            let width = &sr.widths[w];
             if let Some(mme_rt) = self.mme_wave.as_mut() {
                 mme_rt.arm_monolithic(
                     &self.dev,
@@ -4941,6 +5106,21 @@ impl Qwen4Engine {
                     break;
                 }
             }
+            // step taps: the rows whose tokens the loop handed over (the budget or an end-of-text
+            // token can end the reply inside this step): row 0 read `ids[0]`, row `i` the draft
+            // the step accepted as its token `i - 1` (no work with every feature off)
+            if self.insight.is_some() {
+                insight::step(
+                    self,
+                    crate::engine::insight::Path::Verify,
+                    tap_launch,
+                    rows as u64,
+                    cursor,
+                    ids[0],
+                    &emitted[..=a],
+                    n_out as usize,
+                )?;
+            }
             self.live.step(n_out, k, a as u64);
             if self.verbose && run.steps.is_multiple_of(WINDOW) {
                 let toks = cursor + a as u64 + 1 - window.0;
@@ -5012,6 +5192,26 @@ impl Qwen4Engine {
     ) -> Result<GenReport, String> {
         self.check_unpoisoned()?;
         lanes::activate(self, 0);
+        // `--circuit-breaker`: the request's watcher; a request it ends stops as a cancelled one
+        // does (after its last synced launch), and its tokens go through the loop detector
+        self.breaker = crate::circuit_breaker::Breaker::begin();
+        let breaker = self.breaker.clone();
+        let lane = insight::stream_lane(self);
+        if let Err(e) = insight::begin_request(
+            self,
+            lane,
+            prompt_ids,
+            params.insight.clone(),
+            breaker.clone(),
+        ) {
+            self.breaker = None;
+            return Err(e);
+        }
+        let mut watched = |tok: i32| {
+            if crate::circuit_breaker::passes(breaker.as_deref(), tok) {
+                on_token(tok);
+            }
+        };
         // the speculative step for this request (`verified::q4_spec_path`)
         let use_spec = crate::verified::q4_spec_path(
             crate::verified::spec_request_runs_drafter(
@@ -5026,7 +5226,7 @@ impl Qwen4Engine {
         self.live.begin_request(prompt_ids.len() as u64, &label, "");
         self.live.prefill_progress(0);
         let gen_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.generate_inner(prompt_ids, params, cancel, on_token, use_spec, label)
+            self.generate_inner(prompt_ids, params, cancel, &mut watched, use_spec, label)
         }));
         let mut res = match gen_res {
             Ok(r) => r,
@@ -5035,10 +5235,21 @@ impl Qwen4Engine {
                 if self.drain_failed {
                     self.preserve_resources_for_teardown();
                 }
+                // the taps end the request too (its watcher and tap), as every other exit does
+                let _ = crate::circuit_breaker::settle(self.breaker.as_deref(), Err::<(), _>("panic".to_string()));
+                let _ = insight::end_request(self, lane);
+                self.breaker = None;
                 self.live.end_request_with("error");
                 std::panic::resume_unwind(panic);
             }
         };
+        // a request its breaker ended fails with the breaker's reason; a failure it did not
+        // cause is its fault event
+        res = crate::circuit_breaker::settle(self.breaker.as_deref(), res);
+        if let Err(te) = insight::end_request(self, lane) {
+            res = res.and(Err(te));
+        }
+        self.breaker = None;
         if let Err(e) = res {
             // never leave a launch queued behind an error
             let drain_res = self.record_drain(&e, self.dev.sync_all());
@@ -5101,7 +5312,11 @@ impl Qwen4Engine {
                 eos_ids.push(id);
             }
         }
-        let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+        let breaker = self.breaker.clone();
+        let is_cancelled = || {
+            cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                || breaker.as_ref().is_some_and(|b| b.ended())
+        };
 
         if let Some(p) = self.prof.as_mut() {
             p.begin_request();
@@ -5141,6 +5356,8 @@ impl Qwen4Engine {
             return Ok(report);
         }
         let prompt_len = prompt_ids.len() as u64;
+        // the prompt's keys are in: the radar may summarise them
+        insight::prefill_rows(self, insight::stream_lane(self), prompt_len);
         let mut forks = Vec::new();
         // a request with no tokens to emit (max_new 0) stops after the prefill
         let first = match budget.remaining() {
@@ -5277,6 +5494,8 @@ impl Qwen4Engine {
             self.live.launch_begin_with(readout::step_key(1, false), || {
                 readout::step(&self.spec, self.lmax, self.nch)
             });
+            // [taps] counted before it is submitted
+            let tap_launch = insight::launch(self, parity);
             if let Some(mme_rt) = self.mme_wave.as_mut() {
                 mme_rt.arm_monolithic(
                     &self.dev,
@@ -5298,13 +5517,30 @@ impl Qwen4Engine {
             parity = crate::verified::q4_next_parity(parity);
             launches += 1;
             steps += 1;
-            let picked = if fast_greedy_tok.is_some() {
+            // after a circuit breaker's nudge the host samples the row, hotter
+            let nudges = self.breaker.as_ref().map_or(0, |b| b.nudges());
+            let picked = if nudges > 0 {
+                let mut p = params.clone();
+                p.temperature = crate::circuit_breaker::nudged(p.temperature, 1.0, nudges).0;
+                self.pick(&p, cursor)?
+            } else if fast_greedy_tok.is_some() {
                 let s = self.stage_io.as_slice();
                 (i32::from_le_bytes([s[0], s[1], s[2], s[3]]), None)
             } else {
                 self.pick(params, cursor)?
             };
             let next = self.emit(params, generated.len(), picked, &mut forks)?;
+            // step taps: this step's row
+            insight::step(
+                self,
+                crate::engine::insight::Path::K0,
+                tap_launch,
+                1,
+                cursor,
+                cur,
+                &[next],
+                1,
+            )?;
             budget.record_emitted(1);
             generated.push(next);
             self.live.step(1, 0, 0);

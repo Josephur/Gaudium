@@ -854,8 +854,6 @@ pub fn load_engine(cfg: &EngineConfig) -> Result<Box<dyn GenEngine>, String> {
         | ModelFamily::Qwen35Moe => Ok(Box::new(qwen3::Qwen3Engine::load(cfg)?)),
         ModelFamily::Qwen4Moe => {
             check_engine_setting_taken(false, false, cfg.kv_dtype, "Qwen4-MoE")?;
-            crate::nic::options::untapped_engine(ModelFamily::Qwen4Moe)?;
-            crate::circuit_breaker::not_watched("the Qwen4-MoE engine");
             Ok(Box::new(qwen4::Qwen4Engine::load(cfg)?))
         }
         // [kv8] these engines' graphs have no FP8 attention

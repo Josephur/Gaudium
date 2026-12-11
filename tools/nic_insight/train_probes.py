@@ -185,8 +185,7 @@ def quantise(w):
     return np.clip(np.rint(w * scale), -127, 127).astype(np.int8), 1.0 / scale
 
 
-def train_layer(recs, layer, x_base, names):
-    key = f"L{layer}_out"
+def train_layer(recs, key, x_base, names):
     x = np.empty((len(recs), len(recs[0]["step"]["data"][key][0])), dtype=np.float32)
     for at in range(0, len(recs), 4096):
         bits = np.stack([r["step"]["data"][key][r["row"]] for r in recs[at:at + 4096]])
@@ -266,7 +265,10 @@ def main():
     for d in a.captures:
         cap = Capture(f"{d}/taps.bin")
         assert len(cap.requests) == len(files), f"{d}: {len(cap.requests)} requests, {len(files)} prompts"
-        layers = sorted(l for _, kind, l in cap.tensors if kind == 0)
+        # each layer's output rows under the capture's own tensor name (L<l>_out, or L<l>_R_out
+        # for a model whose residual is several streams wide)
+        hidden_name = {l: name for name, kind, l in cap.tensors if kind == 0}
+        layers = sorted(hidden_name)
         hidden = cap.hidden
         recs += rows_of(cap, tok, files, with_think="think" in os.path.basename(d.rstrip("/")), unsure_below=a.uncertain_below)
     names = [n for n in TITLES if a.only is None or n in a.only.split(",")]
@@ -277,7 +279,7 @@ def main():
              f"Inputs: 12-bit fixed point, one unit = 2^{a.x_base - 134} (saturating at {2047 * 2.0 ** (a.x_base - 134):.1f}). "
              "Baseline: always guessing the commoner class of the held-out rows. AUC 0.5 = no better than chance.", ""]
     for l in layers:
-        res, sat = train_layer(recs, l, a.x_base, names)
+        res, sat = train_layer(recs, hidden_name[l], a.x_base, names)
         per_layer[l] = res
         lines += [f"## Layer {l} ({100 * sat:.3f} % of the inputs saturate)", "", "| probe | held-out rows | positive | accuracy | baseline | AUC | kept |", "|---|---|---|---|---|---|---|"]
         for r in res:

@@ -249,8 +249,8 @@ fn print_usage() {
          \x20                       its stream; the Web UI draws them as a minimap of the context.\n\
          \x20                       The scores are a similarity of the queries to each chunk as a\n\
          \x20                       whole, not the model's attention. Engines whose step taps are\n\
-         \x20                       described (Qwen3 and Qwen3.5 dense and MoE, Gemma 4, Inkling 2;\n\
-         \x20                       Qwen4-MoE is pending, #353): every decode loop of one\n\
+         \x20                       described (Qwen3 and Qwen3.5 dense and MoE, Qwen4-MoE, Gemma 4,\n\
+         \x20                       Inkling 2): every decode loop of one\n\
          \x20                       stream (greedy, sampled, on-card sampler, pipelined, every\n\
          \x20                       drafter's verify, trees, prompt lookup) and, with --parallel\n\
          \x20                       above 1, the lanes' batched steps (K=0, every drafter, the\n\
@@ -260,9 +260,10 @@ fn print_usage() {
          \x20                       several models, loaded with the radar off (/props and the Web\n\
          \x20                       UI say why). The attention layer's query block gets three more\n\
          \x20                       buffers that the steps write in turn; tokens and speed stay as\n\
-         \x20                       they are. No single-stream graph changes; the batched lane steps\n\
-         \x20                       of Gemma 4 and Inkling 2 keep a tapped tensor in a buffer of its\n\
-         \x20                       own (other recipes, same tokens) (docs/context-radar.md)\n\
+         \x20                       they are. Qwen4-MoE's steps and the batched lane steps of Gemma\n\
+         \x20                       4 and Inkling 2 keep a tapped tensor in a buffer of its own\n\
+         \x20                       (other recipes, same tokens); the other single-stream graphs do\n\
+         \x20                       not change (docs/context-radar.md)\n\
          \x20 --context-radar-layer <l>\n\
          \x20                       The full-attention layer whose keys and queries the radar reads\n\
          \x20                       (on Inkling 2: a global application of the looped trunk;\n\
@@ -293,19 +294,21 @@ fn print_usage() {
          \x20                       the earlier files as they are. One lane (--parallel 1). Slows\n\
          \x20                       decode\n\
          \x20 --tap-capture-tensors <a,b,..>\n\
-         \x20                       The step tensors to capture: L<l>_out (the output rows of layer\n\
-         \x20                       l) and L<l>_qb (the query block of attention layer l); on\n\
-         \x20                       Inkling 2, A<a>_out and A<a>_qb (application a of the looped\n\
-         \x20                       trunk)\n\
+         \x20                       The step tensors to capture, each by the model's own name:\n\
+         \x20                       L<l>_out (the output rows of layer l; on Qwen4-MoE L<l>_R_out,\n\
+         \x20                       the layer's residual) and L<l>_qb (the query block of attention\n\
+         \x20                       layer l); on Inkling 2, A<a>_out and A<a>_qb (application a of\n\
+         \x20                       the looped trunk)\n\
          \x20 --circuit-breaker     Opt-in watchdog (default: off). Ends a request whose logits hold a\n\
          \x20                       NaN or an infinity, or whose reply has fallen into a repetition\n\
          \x20                       loop, with an error (\"circuit breaker: ...\"). Without nudges it\n\
          \x20                       only watches: tokens and every decode loop stay as they are. The\n\
          \x20                       loop detector runs on the host on every reply token; the logits\n\
          \x20                       the host reads (sampled on the host, penalised) are checked\n\
-         \x20                       before their token is taken. Qwen3, Gemma 4 and Inkling 2\n\
-         \x20                       engines, one request at a time and in lanes; other engines say at\n\
-         \x20                       load that they are not watched (docs/circuit-breaker.md)\n\
+         \x20                       before their token is taken. Qwen3, Qwen4-MoE, Gemma 4 and\n\
+         \x20                       Inkling 2 engines, one request at a time and in lanes; other\n\
+         \x20                       engines say at load that they are not watched\n\
+         \x20                       (docs/circuit-breaker.md)\n\
          \x20 --circuit-breaker-nic Also scan the hidden state the head reads (the last layer's\n\
          \x20                       output) of every decode step for NaNs and infinities on NIC core\n\
          \x20                       ARC 68 (needs --nic-firmware; same loads as --mind-reader). The\n\
