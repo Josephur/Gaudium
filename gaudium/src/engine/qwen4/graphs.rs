@@ -161,7 +161,11 @@ pub fn qwen4_required_elfs_for_mode(
     mme_wave: bool,
 ) -> Vec<&'static str> {
     let mut elfs = QWEN4_BASE_ELFS.to_vec();
-    if spec.qwen4.as_ref().is_some_and(|q| hc_comb_norm_ok(spec.hidden, q.hc_count)) {
+    let hc_norm_ok = spec
+        .qwen4
+        .as_ref()
+        .is_some_and(|q| hc_comb_norm_ok(spec.hidden, q.hc_count));
+    if hc_norm_ok {
         elfs.push("GAUDIUM_HCCOMBNORM_ELF");
     }
     let sigmoid = spec.qwen4.as_ref().is_some_and(|q| q.output_gate_sigmoid);
@@ -173,6 +177,19 @@ pub fn qwen4_required_elfs_for_mode(
         elfs.push("GAUDIUM_POST_K16R2_ELF");
         elfs.push("GAUDIUM_POSTD_K16R2_ELF");
         elfs.push("GAUDIUM_POSTB_K16R2_ELF");
+    }
+    if spec.fp8_weights {
+        elfs.push("GAUDIUM_MOEACT_FP8_ELF");
+        elfs.push("GAUDIUM_HCCOMB_FP8_ELF");
+        if hc_norm_ok {
+            elfs.push("GAUDIUM_HCCOMBNORM_FP8_ELF");
+        }
+        elfs.push("GAUDIUM_APOSTF_FP8_G2Q8_ELF");
+        if sigmoid {
+            elfs.push("GAUDIUM_POSTD_FP8_K16R2S_ELF");
+        } else {
+            elfs.push("GAUDIUM_POSTD_FP8_K16R2_ELF");
+        }
     }
     if gdn_fast {
         elfs.push("GAUDIUM_GDNV_ELF");
@@ -500,6 +517,37 @@ pub fn append_hc_write(
     r_out
 }
 
+/// Fused FP8-scaled Hyper-Connection write-back (`gaudium_hc_combine_fp8`):
+/// applies pre-folded power-of-two per-channel scale `sc {HID}` (in 128-lane `lane256` order) to
+/// raw pure-MME `blk_out` before `R'[s] = R[s] + (2 * sigmoid(inj[s])) * (blk * sc)`.
+#[allow(clippy::too_many_arguments)]
+pub fn append_hc_write_fp8(
+    gb: &mut GraphBuilder,
+    r_in: TensorId,
+    blk_out: TensorId,
+    inj: TensorId,
+    sc: TensorId,
+    apfx: &str,
+    out_name: &str,
+    out_persistent: bool,
+    rw: u64,
+    t: u64,
+) -> TensorId {
+    let r_out = if out_persistent {
+        gb.add_persistent_tensor(out_name, SynDataType::Bf16, &[rw, t])
+    } else {
+        gb.add_intermediate(out_name, SynDataType::Bf16, &[rw, t])
+    };
+    gb.add_node(
+        "gaudium_hc_combine_fp8",
+        format!("{apfx}hc_comb"),
+        &[r_in, blk_out, inj, sc],
+        &[r_out],
+        &[],
+    );
+    r_out
+}
+
 /// Fused Hyper-Connection write-back + next per-stream RMSNorm (`gaudium_hc_comb_norm`):
 /// computes `R'` and `hc_norm(R', next_w_norm)` in one TPC node without re-reading `R'` from HBM.
 #[allow(clippy::too_many_arguments)]
@@ -529,6 +577,43 @@ pub fn append_hc_write_norm(
         "gaudium_hc_comb_norm",
         format!("{apfx}hc_comb_norm"),
         &[r_in, blk_out, inj, w_norm],
+        &[r_out, next_xn],
+        &[],
+    );
+    (r_out, next_xn)
+}
+
+/// Fused FP8-scaled Hyper-Connection write-back + next per-stream RMSNorm
+/// (`gaudium_hc_comb_norm_fp8`): applies pre-folded power-of-two per-channel scale `sc {HID}` (in
+/// 128-lane `lane256` order) to raw pure-MME `blk_out`, then writes `R'` and `hc_norm(R', w)`.
+#[allow(clippy::too_many_arguments)]
+pub fn append_hc_write_norm_fp8(
+    gb: &mut GraphBuilder,
+    r_in: TensorId,
+    blk_out: TensorId,
+    inj: TensorId,
+    next_w_norm_name: &str,
+    sc: TensorId,
+    apfx: &str,
+    out_name: &str,
+    out_persistent: bool,
+    next_xn_name: &str,
+    hid: u64,
+    hc: u64,
+    t: u64,
+) -> (TensorId, TensorId) {
+    let rw = hc_width(hc, hid);
+    let w_norm = gb.get_or_add_persistent_tensor(next_w_norm_name, SynDataType::Bf16, &[hid, hc]);
+    let r_out = if out_persistent {
+        gb.add_persistent_tensor(out_name, SynDataType::Bf16, &[rw, t])
+    } else {
+        gb.add_intermediate(out_name, SynDataType::Bf16, &[rw, t])
+    };
+    let next_xn = gb.add_intermediate(next_xn_name, SynDataType::Bf16, &[rw, t]);
+    gb.add_node(
+        "gaudium_hc_comb_norm_fp8",
+        format!("{apfx}hc_comb_norm"),
+        &[r_in, blk_out, inj, w_norm, sc],
         &[r_out, next_xn],
         &[],
     );
@@ -835,7 +920,7 @@ pub fn append_q4_gdn_sublayer(
         rp_first: None,
         ns,
     }];
-    append_q4_gdn_slots_cal(gb, spec, x, &one, wpfx, spfx, write_ckpt, gdn_fast, false)
+    append_q4_gdn_slots_cal(gb, spec, x, &one, wpfx, spfx, write_ckpt, gdn_fast, false, false)
 }
 
 /// Multi-slot Gated DeltaNet sublayer (`gaudium_gdn_f32[v|r]`): runs `W_qkvz`, `W_ba`,
@@ -852,7 +937,7 @@ pub fn append_q4_gdn_slots(
     write_ckpt: bool,
     gdn_fast: bool,
 ) -> TensorId {
-    append_q4_gdn_slots_cal(gb, spec, x, slots, wpfx, spfx, write_ckpt, gdn_fast, false)
+    append_q4_gdn_slots_cal(gb, spec, x, slots, wpfx, spfx, write_ckpt, gdn_fast, false, false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -866,6 +951,7 @@ fn append_q4_gdn_slots_cal(
     write_ckpt: bool,
     gdn_fast: bool,
     keep_cal: bool,
+    raw_wo: bool,
 ) -> TensorId {
     let hid = spec.hidden;
     let hk = spec.gdn_k_heads;
@@ -907,14 +993,31 @@ fn append_q4_gdn_slots_cal(
         gb.get_or_add_persistent_tensor(format!("{wpfx}dt_bias"), SynDataType::Float, &[hvp]);
     let norm_w =
         gb.get_or_add_persistent_tensor(format!("{wpfx}norm_w"), SynDataType::Float, &[dl]);
-    let core = if keep_cal {
-        gb.add_persistent_tensor(format!("{spfx}core"), SynDataType::Bf16, &[hv * dl, t])
-    } else {
-        gb.add_intermediate(format!("{spfx}core"), SynDataType::Bf16, &[hv * dl, t])
-    };
+    let consumer_wo_fp8 =
+        spfx == wpfx && crate::engine::fp8_graph::is_fp8_matrix(&format!("{wpfx}W_o"));
+    let use_gdn_post_fp8 = crate::verified::fp8_gdn_post_eligible(
+        gb.fp8_weights(),
+        consumer_wo_fp8,
+        !keep_cal,
+        hk,
+        hv,
+        spec.gdn_k_dim,
+        dl,
+        16,
+        32,
+        128,
+        128,
+        2,
+    );
 
-    if slots.len() == 1 && !replay && crate::verified::q4_gdn_chunked_ok(t, Q4_GDN_CHUNK, write_ckpt)
+    let core_in =
+        if slots.len() == 1 && !replay && crate::verified::q4_gdn_chunked_ok(t, Q4_GDN_CHUNK, write_ckpt)
     {
+        let core = if keep_cal {
+            gb.add_persistent_tensor(format!("{spfx}core"), SynDataType::Bf16, &[hv * dl, t])
+        } else {
+            gb.add_intermediate(format!("{spfx}core"), SynDataType::Bf16, &[hv * dl, t])
+        };
         let sl = &slots[0];
         let ssp = format!("{}{spfx}", sl.pfx);
         let ns = sl.ns;
@@ -993,6 +1096,7 @@ fn append_q4_gdn_slots_cal(
             &[core],
             &u32_params(&[postb_param]),
         );
+        core
     } else {
         let widths: Vec<u64> = slots.iter().map(|s| s.t).collect();
         let (qkvzs, bas) = if slots.len() == 1 {
@@ -1171,24 +1275,60 @@ fn append_q4_gdn_slots_cal(
         };
         // Flag bit 10 (1024) selects the sigmoid-gate K<hk>R<rep>S build in gdn_glue.cpp.
         let post_flag = u32_params(&[if sigmoid { 1u32 << 10 } else { 0u32 }]);
-        gb.add_node(
-            "gaudium_gdn_post",
-            format!("{spfx}gdn_post"),
-            &[o_all, qkvz, norm_w],
-            &[core],
-            &post_flag,
-        );
-    }
+        if use_gdn_post_fp8 {
+            let core_cs = gb.get_or_add_persistent_tensor(
+                format!("{wpfx}core_cs"),
+                SynDataType::Float,
+                &[1],
+            );
+            let core_xq =
+                gb.add_intermediate(format!("{spfx}core_xq"), SynDataType::Fp8_143, &[hv * dl, t]);
+            gb.add_node(
+                "gaudium_gdn_post_fp8",
+                format!("{spfx}gdn_post"),
+                &[o_all, qkvz, norm_w, core_cs],
+                &[core_xq],
+                &post_flag,
+            );
+            core_xq
+        } else {
+            let core = if keep_cal {
+                gb.add_persistent_tensor(format!("{spfx}core"), SynDataType::Bf16, &[hv * dl, t])
+            } else {
+                gb.add_intermediate(format!("{spfx}core"), SynDataType::Bf16, &[hv * dl, t])
+            };
+            gb.add_node(
+                "gaudium_gdn_post",
+                format!("{spfx}gdn_post"),
+                &[o_all, qkvz, norm_w],
+                &[core],
+                &post_flag,
+            );
+            core
+        }
+    };
 
-    add_linear_bf16_interm(
-        gb,
-        core,
-        &format!("{wpfx}W_o"),
-        hv * dl,
-        hid,
-        t,
-        &format!("{spfx}attn"),
-    )
+    if raw_wo {
+        crate::engine::fp8_graph::add_linear_fp8_raw_interm(
+            gb,
+            core_in,
+            &format!("{wpfx}W_o"),
+            hv * dl,
+            hid,
+            t,
+            &format!("{spfx}attn"),
+        )
+    } else {
+        add_linear_bf16_interm(
+            gb,
+            core_in,
+            &format!("{wpfx}W_o"),
+            hv * dl,
+            hid,
+            t,
+            &format!("{spfx}attn"),
+        )
+    }
 }
 
 /// Appends the Qwen Sparse Attention (QSA) sublayer for Qwen4 using the unified gathered sparse
@@ -1219,7 +1359,7 @@ pub fn append_q4_qsa_sublayer(
     }];
     let plan_ctx = q4_active_ctx(nch, lmax);
     append_q4_qsa_slots_cal(
-        gb, spec, x, &one, rope_c, rope_s, wpfx, spfx, nch, lmax, plan_ctx, false, false,
+        gb, spec, x, &one, rope_c, rope_s, wpfx, spfx, nch, lmax, plan_ctx, false, false, false,
     )
 }
 
@@ -1241,7 +1381,7 @@ pub fn append_q4_qsa_slots(
 ) -> TensorId {
     let plan_ctx = q4_active_ctx(nch, lmax);
     append_q4_qsa_slots_cal(
-        gb, spec, x, slots, rope_c, rope_s, wpfx, spfx, nch, lmax, plan_ctx, false, false,
+        gb, spec, x, slots, rope_c, rope_s, wpfx, spfx, nch, lmax, plan_ctx, false, false, false,
     )
 }
 
@@ -1260,6 +1400,7 @@ fn append_q4_qsa_slots_cal(
     plan_ctx: u64,
     chunked_qsa: bool,
     keep_cal: bool,
+    raw_wo: bool,
 ) -> TensorId {
     let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
     let hid = spec.hidden;
@@ -1344,6 +1485,23 @@ fn append_q4_qsa_slots_cal(
         )
     };
 
+    let consumer_wo_fp8 =
+        spfx == wpfx && crate::engine::fp8_graph::is_fp8_matrix(&format!("{wpfx}W_o"));
+    let use_attn_post_fp8 = crate::verified::fp8_attn_post_eligible(
+        gb.fp8_weights(),
+        consumer_wo_fp8,
+        !keep_cal,
+        dh,
+        nkv,
+        nh,
+        256,
+        2,
+        16,
+    );
+    let core_cs = use_attn_post_fp8.then(|| {
+        gb.get_or_add_persistent_tensor(format!("{wpfx}core_cs"), SynDataType::Float, &[1])
+    });
+
     let zero_coff = u32_params(&[0u32]);
     let mut cores = Vec::with_capacity(slots.len());
     for (j, sl) in slots.iter().enumerate() {
@@ -1408,16 +1566,27 @@ fn append_q4_qsa_slots_cal(
                 nch,
                 act_ctx,
                 keep_cal,
+                core_cs,
+                raw_wo,
             );
         }
         cores.push(append_q4_qsa_core_pre_wo_cal(
             gb, spec, qb, qi, qgs[j], kcache, vcache, ibcache, sl.cursor, 0, &ssp, st, nch, lmax,
-            plan_ctx, keep_cal,
+            plan_ctx, keep_cal, core_cs,
         ));
     }
 
     let core_all = if slots.len() == 1 {
         cores[0]
+    } else if core_cs.is_some() {
+        cat_slot_cols(
+            gb,
+            &cores,
+            SynDataType::Fp8_143,
+            &[nh * dh, total_t],
+            1,
+            &format!("{spfx}core_xq"),
+        )
     } else {
         // FP8 graphs derive static cast sites `<site>_cs`/`<site>_sa` from the W_o input's tensor
         // name (`L{l}_core`); BF16 keeps `core_cat` so cached BF16 fingerprints remain unchanged.
@@ -1435,15 +1604,27 @@ fn append_q4_qsa_slots_cal(
             &core_name,
         )
     };
-    add_linear_bf16_interm(
-        gb,
-        core_all,
-        &format!("{wpfx}W_o"),
-        nh * dh,
-        hid,
-        total_t,
-        &format!("{spfx}attn"),
-    )
+    if raw_wo {
+        crate::engine::fp8_graph::add_linear_fp8_raw_interm(
+            gb,
+            core_all,
+            &format!("{wpfx}W_o"),
+            nh * dh,
+            hid,
+            total_t,
+            &format!("{spfx}attn"),
+        )
+    } else {
+        add_linear_bf16_interm(
+            gb,
+            core_all,
+            &format!("{wpfx}W_o"),
+            nh * dh,
+            hid,
+            total_t,
+            &format!("{spfx}attn"),
+        )
+    }
 }
 
 /// Chunked masked QSA prefill core (`qsa_dot` -> `qsa_score` -> `qsa_select` -> per-chunk
@@ -1467,6 +1648,8 @@ fn append_q4_qsa_chunked_core_cal(
     nch: u64,
     lmax: u64,
     keep_cal: bool,
+    fp8_cs: Option<TensorId>,
+    raw_wo: bool,
 ) -> TensorId {
     let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
     let hid = spec.hidden;
@@ -1599,28 +1782,54 @@ fn append_q4_qsa_chunked_core_cal(
         );
     }
 
-    // 12. Output gate (`* sigmoid(gate)`) -> core {NH*DH, T} -> W_o -> attn {H, T}
-    let core = if keep_cal {
-        gb.add_persistent_tensor(format!("{spfx}core"), SynDataType::Bf16, &[nh * dh, t])
+    // 12. Output gate (`* sigmoid(gate)`) -> core[_xq] {NH*DH, T} -> W_o -> attn {H, T}
+    let core_in = if let Some(cs) = fp8_cs {
+        let core_xq =
+            gb.add_intermediate(format!("{spfx}core_xq"), SynDataType::Fp8_143, &[nh * dh, t]);
+        gb.add_node(
+            "gaudium_attn_post_f32_fp8",
+            format!("{spfx}attn_post"),
+            &[ao, qg, cs],
+            &[core_xq],
+            &[],
+        );
+        core_xq
     } else {
-        gb.add_intermediate(format!("{spfx}core"), SynDataType::Bf16, &[nh * dh, t])
+        let core = if keep_cal {
+            gb.add_persistent_tensor(format!("{spfx}core"), SynDataType::Bf16, &[nh * dh, t])
+        } else {
+            gb.add_intermediate(format!("{spfx}core"), SynDataType::Bf16, &[nh * dh, t])
+        };
+        gb.add_node(
+            "gaudium_attn_post_f32",
+            format!("{spfx}attn_post"),
+            &[ao, qg],
+            &[core],
+            &[],
+        );
+        core
     };
-    gb.add_node(
-        "gaudium_attn_post_f32",
-        format!("{spfx}attn_post"),
-        &[ao, qg],
-        &[core],
-        &[],
-    );
-    add_linear_bf16_interm(
-        gb,
-        core,
-        &format!("{wpfx}W_o"),
-        nh * dh,
-        hid,
-        t,
-        &format!("{spfx}attn"),
-    )
+    if raw_wo {
+        crate::engine::fp8_graph::add_linear_fp8_raw_interm(
+            gb,
+            core_in,
+            &format!("{wpfx}W_o"),
+            nh * dh,
+            hid,
+            t,
+            &format!("{spfx}attn"),
+        )
+    } else {
+        add_linear_bf16_interm(
+            gb,
+            core_in,
+            &format!("{wpfx}W_o"),
+            nh * dh,
+            hid,
+            t,
+            &format!("{spfx}attn"),
+        )
+    }
 }
 
 /// `(off, w)` of each serialized gathered-QSA sub-tile span of a `t`-row tile cut into sub-tiles
@@ -1661,7 +1870,7 @@ pub(super) fn append_q4_qsa_core_pre_wo(
     let plan_ctx = q4_active_ctx(nch, lmax);
     append_q4_qsa_core_pre_wo_cal(
         gb, spec, qb, qi, qg, kcache, vcache, ibcache, cursor, coff, spfx, t, nch, lmax, plan_ctx,
-        false,
+        false, None,
     )
 }
 
@@ -1683,6 +1892,7 @@ fn append_q4_qsa_core_pre_wo_cal(
     lmax: u64,
     plan_ctx: u64,
     keep_cal: bool,
+    fp8_cs: Option<TensorId>,
 ) -> TensorId {
     let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
     let nh = spec.n_heads;
@@ -1699,7 +1909,7 @@ fn append_q4_qsa_core_pre_wo_cal(
     if sub_t >= t {
         return append_q4_qsa_core_block(
             gb, spec, qb, qi, qg, kcache, vcache, ibcache, cursor, coff, spfx, t, nblk, g_slots,
-            nb, nw, nbw, keep_cal, None,
+            nb, nw, nbw, keep_cal, fp8_cs, None,
         )
         .0;
     }
@@ -1794,13 +2004,16 @@ fn append_q4_qsa_core_pre_wo_cal(
             nw,
             nbw,
             false,
+            fp8_cs,
             prev_end,
         );
         prev_end = Some(end_node);
         core_parts.push(core_s);
     }
 
-    let core = if keep_cal {
+    let core = if fp8_cs.is_some() {
+        gb.add_intermediate(format!("{spfx}core_xq"), SynDataType::Fp8_143, &[nh * dh, t])
+    } else if keep_cal {
         gb.add_persistent_tensor(format!("{spfx}core"), SynDataType::Bf16, &[nh * dh, t])
     } else {
         gb.add_intermediate(format!("{spfx}core"), SynDataType::Bf16, &[nh * dh, t])
@@ -1829,6 +2042,7 @@ fn append_q4_qsa_core_block(
     nw: u64,
     nbw: u64,
     keep_cal: bool,
+    fp8_cs: Option<TensorId>,
     prev_end: Option<NodeId>,
 ) -> (TensorId, NodeId) {
     let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
@@ -1921,7 +2135,19 @@ fn append_q4_qsa_core_block(
         &sp_out_params,
     );
 
-    // 12. Output gate (`* sigmoid(gate)`) -> core {NH*DH, T}
+    // 12. Output gate (`* sigmoid(gate)`) -> core[_xq] {NH*DH, T}
+    if let Some(cs) = fp8_cs {
+        let core_xq =
+            gb.add_intermediate(format!("{spfx}core_xq"), SynDataType::Fp8_143, &[nh * dh, t]);
+        let post_node = gb.add_node(
+            "gaudium_attn_post_f32_fp8",
+            format!("{spfx}attn_post"),
+            &[ao, qg, cs],
+            &[core_xq],
+            &[],
+        );
+        return (core_xq, post_node);
+    }
     let core = if keep_cal {
         gb.add_persistent_tensor(format!("{spfx}core"), SynDataType::Bf16, &[nh * dh, t])
     } else {
@@ -2098,6 +2324,17 @@ fn append_q4_decoder_slots(
             t,
         ),
     };
+    let consumer_wo_fp8 =
+        spfx == wpfx && crate::engine::fp8_graph::is_fp8_matrix(&format!("{wpfx}W_o"));
+    let fuse_wo_scale = crate::engine::fp8_graph::fp8_hc_combine_eligible(
+        gb.fp8_weights(),
+        consumer_wo_fp8,
+        !keep_cal,
+        hid,
+        256,
+        hc,
+        HC_COMB_NORM_MAX_STREAMS,
+    );
     let attn_out = if is_full_attn {
         append_q4_qsa_slots_cal(
             gb,
@@ -2113,11 +2350,58 @@ fn append_q4_decoder_slots(
             plan_ctx,
             chunked_qsa,
             keep_cal,
+            fuse_wo_scale,
         )
     } else {
-        append_q4_gdn_slots_cal(gb, spec, x_attn, slots, wpfx, spfx, write_ckpt, gdn_fast, keep_cal)
+        append_q4_gdn_slots_cal(
+            gb,
+            spec,
+            x_attn,
+            slots,
+            wpfx,
+            spfx,
+            write_ckpt,
+            gdn_fast,
+            keep_cal,
+            fuse_wo_scale,
+        )
     };
-    let (r_mid, mhc_xn) = if fuse_hc {
+    let (r_mid, mhc_xn) = if fuse_wo_scale {
+        let wo_eff =
+            gb.get_or_add_persistent_tensor(format!("{wpfx}W_o_eff"), SynDataType::Float, &[hid]);
+        if fuse_hc {
+            let (rm, xn) = append_hc_write_norm_fp8(
+                gb,
+                r_in,
+                attn_out,
+                inj_attn.expect("attn HC combine"),
+                &format!("{wpfx}mhc_norm_w"),
+                wo_eff,
+                &format!("{spfx}ahc_"),
+                &format!("{spfx}r_mid"),
+                false,
+                &format!("{spfx}mhc_xn"),
+                hid,
+                hc,
+                t,
+            );
+            (rm, Some(xn))
+        } else {
+            let rm = append_hc_write_fp8(
+                gb,
+                r_in,
+                attn_out,
+                inj_attn.expect("attn HC combine"),
+                wo_eff,
+                &format!("{spfx}ahc_"),
+                &format!("{spfx}r_mid"),
+                false,
+                rw,
+                t,
+            );
+            (rm, None)
+        }
+    } else if fuse_hc {
         let (rm, xn) = append_hc_write_norm(
             gb,
             r_in,

@@ -786,6 +786,74 @@ pub fn append_wave_moe_fp8(
     meta_layer_idx: u64,
     dense_mme_before: &[NodeId],
 ) -> NodeId {
+    append_wave_moe_fp8_with_mo(
+        gb,
+        spec,
+        h2,
+        rid,
+        rw,
+        sr,
+        wpfx,
+        lpfx,
+        t,
+        meta_layer_idx,
+        dense_mme_before,
+        |_, _| mo,
+    )
+}
+
+/// Like [`append_wave_moe_fp8`], but emits shared-expert `W_down` via `emit_mo(gb, &last_w3)`
+/// AFTER the last wave's `W3` GEMMs (with a `last_w3 -> W_down` control edge to keep Wave 0..W-1
+/// strictly contiguous for `recipe_map.rs`). Used when dense weights are FP8 (`gb.fp8_weights()`),
+/// where silicon A/B measurements showed deferring `fp8_gemm_bf16` `W_down` unlocks Wave 0 `W12`
+/// overlap (`-0.21` to `-0.36 ms/step` across `K=0..7`), whereas BF16 `W_down` in `hybrid-moe-fp8`
+/// already overlaps `mw_plan` + `mw_gather` and stays on [`append_wave_moe_fp8`].
+#[allow(clippy::too_many_arguments)]
+pub fn append_wave_moe_fp8_deferred(
+    gb: &mut GraphBuilder,
+    spec: &ModelSpec,
+    h2: TensorId,
+    rid: TensorId,
+    rw: TensorId,
+    sr: TensorId,
+    wpfx: &str,
+    lpfx: &str,
+    t: u64,
+    meta_layer_idx: u64,
+    dense_mme_before: &[NodeId],
+    emit_mo: impl FnOnce(&mut GraphBuilder, &[NodeId]) -> TensorId,
+) -> NodeId {
+    append_wave_moe_fp8_with_mo(
+        gb,
+        spec,
+        h2,
+        rid,
+        rw,
+        sr,
+        wpfx,
+        lpfx,
+        t,
+        meta_layer_idx,
+        dense_mme_before,
+        emit_mo,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_wave_moe_fp8_with_mo(
+    gb: &mut GraphBuilder,
+    spec: &ModelSpec,
+    h2: TensorId,
+    rid: TensorId,
+    rw: TensorId,
+    sr: TensorId,
+    wpfx: &str,
+    lpfx: &str,
+    t: u64,
+    meta_layer_idx: u64,
+    dense_mme_before: &[NodeId],
+    emit_mo: impl FnOnce(&mut GraphBuilder, &[NodeId]) -> TensorId,
+) -> NodeId {
     let hid = spec.hidden;
     let ne = spec.n_experts;
     let ek = spec.experts_per_tok;
@@ -852,12 +920,12 @@ pub fn append_wave_moe_fp8(
     );
 
     let wave0_deps = (!dense_mme_before.is_empty()).then_some(dense_mme_before);
-    let (yb2, as2) = if w == 1 {
+    let (yb2, as2, last_w3) = if w == 1 {
         let xg3 = gb.add_intermediate(format!("{lpfx}mw_xg3"), SynDataType::Fp8_143, &[hid, c, b]);
         gb.op_reshape(format!("{lpfx}mw_rxg"), xg8, xg3);
         let xs3 = gb.add_intermediate(format!("{lpfx}mw_xs3"), SynDataType::Float, &[1, c, b]);
         gb.op_reshape(format!("{lpfx}mw_rxs"), xs2, xs3);
-        let (yb3, as3, _) = append_single_wave_fp8(
+        let (yb3, as3, w3_nodes) = append_single_wave_fp8(
             gb,
             xg3,
             xs3,
@@ -877,7 +945,7 @@ pub fn append_wave_moe_fp8(
         gb.op_reshape(format!("{lpfx}mw_ryb"), yb3, yb2);
         let as2 = gb.add_intermediate(format!("{lpfx}mw_as2"), SynDataType::Float, &[1, s * c]);
         gb.op_reshape(format!("{lpfx}mw_ras"), as3, as2);
-        (yb2, as2)
+        (yb2, as2, w3_nodes)
     } else {
         let xg4 =
             gb.add_intermediate(format!("{lpfx}mw_xg4"), SynDataType::Fp8_143, &[hid, c, b, w]);
@@ -965,8 +1033,10 @@ pub fn append_wave_moe_fp8(
         gb.op_concat(format!("{lpfx}mw_cas4"), &as_w4, as_all4, 3);
         let as2 = gb.add_intermediate(format!("{lpfx}mw_as2"), SynDataType::Float, &[1, s * c]);
         gb.op_reshape(format!("{lpfx}mw_ras"), as_all4, as2);
-        (yb2, as2)
+        (yb2, as2, prev_w3)
     };
+
+    let mo = emit_mo(gb, &last_w3);
 
     gb.add_node(
         "gaudium_moe_wave_comb_fp8",

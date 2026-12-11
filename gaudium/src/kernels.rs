@@ -171,6 +171,7 @@ const STATIC_ELF_VARS: &[(&str, &str)] = &[
     ("GAUDIUM_MOEROUTE_ELF", "moe_route_gaudi2.o"),
     ("GAUDIUM_MOEROUTESG_ELF", "moe_routesg_gaudi2.o"),
     ("GAUDIUM_MOEACT_ELF", "moe_act_gaudi2.o"),
+    ("GAUDIUM_MOEACT_FP8_ELF", "moe_act_fp8_gaudi2.o"),
     ("GAUDIUM_MOEIDXGU_ELF", "moe_idx_gu_gaudi2.o"),
     ("GAUDIUM_MOEIDXGU8_ELF", "moe_idx_gu_fp8_gaudi2.o"),
     ("GAUDIUM_MOEIDXDN_ELF", "moe_idx_dn_gaudi2.o"),
@@ -215,7 +216,9 @@ const STATIC_ELF_VARS: &[(&str, &str)] = &[
     ("GAUDIUM_HCNORM_ELF", "hc_norm_gaudi2.o"),
     ("GAUDIUM_HCMIX_ELF", "hc_mix_gaudi2.o"),
     ("GAUDIUM_HCCOMB_ELF", "hc_combine_gaudi2.o"),
+    ("GAUDIUM_HCCOMB_FP8_ELF", "hc_combine_fp8_gaudi2.o"),
     ("GAUDIUM_HCCOMBNORM_ELF", "hc_comb_norm_gaudi2.o"),
+    ("GAUDIUM_HCCOMBNORM_FP8_ELF", "hc_comb_norm_fp8_gaudi2.o"),
     ("GAUDIUM_PLEGATE_ELF", "ple_gate_gaudi2.o"),
     ("GAUDIUM_PLECONV_ELF", "ple_conv_gaudi2.o"),
     ("GAUDIUM_PLESYNC_ELF", "ple_sync_gaudi2.o"),
@@ -342,6 +345,7 @@ pub fn all_elf_mappings() -> Vec<(String, String)> {
             ("APREP_K8V4", "attn_prep_k8v4"),
             ("APOST", "attn_post"),
             ("APOSTF", "attn_post_f32"),
+            ("APOSTF_FP8", "attn_post_f32_fp8"),
             ("ASOFT", "attn_softmax"),
         ] {
             out.push((
@@ -375,6 +379,7 @@ pub fn all_elf_mappings() -> Vec<(String, String)> {
             ("PREPB", "gdn_prepb"),
             ("POST", "gdn_post"),
             ("POSTD", "gdn_postd"),
+            ("POSTD_FP8", "gdn_postd_fp8"),
             ("POST2", "gdn_post2"),
             ("POSTB", "gdn_postb"),
         ] {
@@ -389,6 +394,7 @@ pub fn all_elf_mappings() -> Vec<(String, String)> {
         for &(var_pfx, file_pfx) in &[
             ("POST", "gdn_post"),
             ("POSTD", "gdn_postd"),
+            ("POSTD_FP8", "gdn_postd_fp8"),
             ("POST2", "gdn_post2"),
             ("POSTB", "gdn_postb"),
         ] {

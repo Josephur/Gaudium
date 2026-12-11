@@ -4498,7 +4498,9 @@ mod tests {
                 .map(|(n, dt, _, _)| (n, dt))
                 .collect();
             assert_eq!(specs.get("L0_core_cs"), Some(&crate::synapse::ffi::SynDataType::Float));
-            assert_eq!(specs.get("L0_core_sa"), Some(&crate::synapse::ffi::SynDataType::Float));
+            assert_eq!(specs.get("L0_W_o_eff"), Some(&crate::synapse::ffi::SynDataType::Float));
+            assert!(!specs.contains_key("L0_core_sa"));
+            assert!(!specs.contains_key("L0_W_o_scale"));
             assert!(!specs.contains_key("L0_core_cat_cs"));
             assert!(!specs.contains_key("L0_core_cat_sa"));
             assert_eq!(specs.get("W_lm"), Some(&crate::synapse::ffi::SynDataType::Bf16));

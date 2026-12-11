@@ -274,6 +274,11 @@ impl GraphBuilder {
         }
     }
 
+    /// Returns all recorded batched control-dependency groups `(blocking, blocked)`.
+    pub fn dep_groups(&self) -> &[(Vec<NodeId>, Vec<NodeId>)] {
+        &self.dep_groups
+    }
+
     /// Returns all `NodeId`s created at or after `start_node` whose GUID runs on the MME
     /// (`"gemm"`, `"batch_gemm"`, or `"fp8_gemm_bf16"`), used to insert control barriers before
     /// Wave MME planners.

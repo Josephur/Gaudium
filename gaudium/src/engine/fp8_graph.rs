@@ -94,11 +94,98 @@ pub fn is_fp8_matrix(name: &str) -> bool {
     split_layer_name(name).is_some_and(|(_, what)| FP8_MATRIX_SUFFIXES.contains(&what))
 }
 
+/// Activation site suffix (`"h2"` or `"core"`) whose static dequant scale `sa` is pre-folded
+/// into a matrix's effective per-channel scale `<W>_eff` (`sa * sb[n]` in 128-lane `lane256`
+/// order), or `None` for matrices without a fused downstream consumer.
+pub fn fp8_eff_site(matrix_suffix: &str) -> Option<&'static str> {
+    match matrix_suffix {
+        "W_gate" | "W_up" => Some("h2"),
+        "W_o" => Some("core"),
+        _ => None,
+    }
+}
+
+/// Pre-folds exact power-of-two activation scale `sa` with per-channel weight scales `sb` into
+/// 128-lane deinterleaved `lane256` order (`verified::lane256`), matching the lane order of
+/// Gaudi 2's `v_convert_bf16_to_f32_all_b` in fused downstream TPC consumers (`moe_act_fp8`,
+/// `hc_comb_norm_fp8`, `hc_combine_fp8`).
+pub fn pre_fold_eff_lane256(sa: f32, sb: &[f32]) -> Result<Vec<f32>, String> {
+    if !sb.len().is_multiple_of(128) {
+        return Err(format!(
+            "pre_fold_eff_lane256: channel count {} is not a multiple of 128",
+            sb.len()
+        ));
+    }
+    let mut out = vec![0.0f32; sb.len()];
+    for (c, &b) in sb.iter().enumerate() {
+        let dst = crate::verified::lane256(c as u64) as usize;
+        out[dst] = sa * b;
+    }
+    Ok(out)
+}
+
+/// Eligibility predicate for `gaudium_moe_act_fp8` (fusing pre-folded `W_gate_eff` / `W_up_eff`
+/// scales and static `ms_cs` FP8 cast directly into MoE activation).
+///
+/// Eligible when policy (`!keep_cal && use_interm`), dense FP8 weights (`gb.fp8_weights()`), and
+/// FP8 consumers (`W_gate`, `W_up`, `W_down` on matching prefix) are active, `align`, `ef`, and
+/// `inter` are positive, `ef` is a multiple of `align` (`256`), and `inter` is a multiple of `ef`.
+// TODO(rusty-bends-overhaul): prove `fp8_moe_act_safe` (requires policy, FP8 mode, FP8 consumer,
+// positive align/ef/inter, `ef % align == 0`, `inter % ef == 0`) and `fp8_moe_act_accepts_aligned`.
+pub fn fp8_moe_act_eligible(
+    fp8_weights: bool,
+    consumer_fp8: bool,
+    policy_ok: bool,
+    ef: u64,
+    inter: u64,
+    align: u64,
+) -> bool {
+    policy_ok
+        && fp8_weights
+        && consumer_fp8
+        && align > 0
+        && ef > 0
+        && inter > 0
+        && ef.is_multiple_of(align)
+        && inter.is_multiple_of(ef)
+}
+
+/// Eligibility predicate for `gaudium_hc_combine_fp8` / `gaudium_hc_comb_norm_fp8` (fusing
+/// pre-folded `W_o_eff` scale directly into attention Hyper-Connection write-back).
+///
+/// Eligible when policy (`!keep_cal`), dense FP8 weights (`gb.fp8_weights()`), and an FP8 `W_o`
+/// on matching prefix are active, `align` and `hidden` are positive with `hidden % align == 0`
+/// (`256`), and `hc_count` is positive within `max_streams` (`4`).
+// TODO(rusty-bends-overhaul): prove `fp8_hc_combine_safe` (requires policy, FP8 mode, FP8 W_o
+// consumer, positive aligned hidden, `1 <= hc_count <= max_streams`) and `fp8_hc_combine_accepts_aligned`.
+pub fn fp8_hc_combine_eligible(
+    fp8_weights: bool,
+    consumer_fp8: bool,
+    policy_ok: bool,
+    hidden: u64,
+    align: u64,
+    hc_count: u64,
+    max_streams: u64,
+) -> bool {
+    policy_ok
+        && fp8_weights
+        && consumer_fp8
+        && align > 0
+        && hidden > 0
+        && hidden.is_multiple_of(align)
+        && hc_count > 0
+        && hc_count <= max_streams
+}
+
 /// Is `suffix` (the part after `L<l>_`) an FP8 auxiliary device tensor: a per-output-channel
-/// weight scale (`<W>_scale`) or a site's activation cast scale (`<site>_cs`, `<site>_sa`)?
+/// weight scale (`<W>_scale`), a pre-folded effective scale (`<W>_eff`), or a site's activation
+/// cast scale (`<site>_cs`, `<site>_sa`)?
 pub fn is_fp8_aux_suffix(suffix: &str) -> bool {
     if let Some(w) = suffix.strip_suffix("_scale") {
         return FP8_MATRIX_SUFFIXES.contains(&w);
+    }
+    if let Some(w) = suffix.strip_suffix("_eff") {
+        return fp8_eff_site(w).is_some();
     }
     suffix.ends_with("_cs") || suffix.ends_with("_sa")
 }
@@ -158,6 +245,38 @@ pub(crate) fn resolve_fp8_input(gb: &mut GraphBuilder, x: TensorId, k: u64, t: u
     let sa = gb.get_or_add_persistent_tensor(format!("{site}_sa"), SynDataType::Float, &[1]);
     let xq = cast_to_fp8(gb, x, cs, &format!("{site}_xq"), &format!("{site}_cast"), k, t);
     (xq, sa)
+}
+
+/// Resolves only the FP8 input tensor `xq` for a pure 2-input unit-scale `gemm` whose downstream
+/// consumer applies the pre-folded effective scale `s_eff[n] = sa * sb[n]` directly (avoiding an
+/// unused `{site}_sa` persistent tensor binding).
+pub(crate) fn resolve_fp8_xq(gb: &mut GraphBuilder, x: TensorId, k: u64, t: u64) -> TensorId {
+    if gb.tensor_dtype(x) == SynDataType::Fp8_143 {
+        return x;
+    }
+    let site = gb.tensor_name(x).to_owned();
+    let cs = gb.get_or_add_persistent_tensor(format!("{site}_cs"), SynDataType::Float, &[1]);
+    cast_to_fp8(gb, x, cs, &format!("{site}_xq"), &format!("{site}_cast"), k, t)
+}
+
+/// Appends a pure 2-input unit-scale MME FP8 GEMM `y_raw {N, T} bf16 = gemm(xq, W8^T)` without
+/// `fp8_gemm_bf16`'s post-GEMM TPC scale node. The downstream consumer must multiply by the
+/// pre-folded power-of-two scale `{w_name}_eff` (`sa * sb[n]` in `lane256` order).
+#[allow(clippy::too_many_arguments)]
+pub fn add_linear_fp8_raw_interm(
+    gb: &mut GraphBuilder,
+    x: TensorId,
+    w_name: &str,
+    k: u64,
+    n: u64,
+    t: u64,
+    y_name: &str,
+) -> TensorId {
+    let xq = resolve_fp8_xq(gb, x, k, t);
+    let w = gb.get_or_add_persistent_tensor(w_name, SynDataType::Fp8_143, &[k, n]);
+    let y = gb.add_intermediate(y_name, SynDataType::Bf16, &[n, t]);
+    gb.op_gemm(format!("{y_name}_gemm"), xq, w, y, false, true);
+    y
 }
 
 /// The `fp8_143` cast `xq_name {K, T}` of the BF16 tensor `x {K, T}` with the cast scale `cs {1}`
@@ -433,6 +552,11 @@ mod tests {
         assert!(!is_fp8_matrix("L3_W_router"));
         assert!(!is_fp8_matrix("W_lm"));
         assert!(is_fp8_aux_suffix("W_gate_scale"));
+        assert!(is_fp8_aux_suffix("W_gate_eff"));
+        assert!(is_fp8_aux_suffix("W_up_eff"));
+        assert!(is_fp8_aux_suffix("W_o_eff"));
+        assert!(!is_fp8_aux_suffix("W_down_eff"));
+        assert!(!is_fp8_aux_suffix("W_ba_eff"));
         assert!(is_fp8_aux_suffix("h2_cs"));
         assert!(is_fp8_aux_suffix("core_sa"));
         assert!(!is_fp8_aux_suffix("h2_xq"));
@@ -441,6 +565,83 @@ mod tests {
         assert_eq!(site_of_cast_scale("L3_h2_cs"), Some(("L3_h2", true)));
         assert_eq!(site_of_cast_scale("L3_m_sa"), Some(("L3_m", false)));
         assert_eq!(site_of_cast_scale("L3_m"), None);
+    }
+
+    #[test]
+    fn pre_fold_eff_lane256_is_bit_identical_to_two_step_pow2_scale() {
+        // Test both 512 (W_gate / W_up) and 2048 (W_o) widths with exact power-of-two sa and sb[n].
+        for &n in &[512usize, 2048usize] {
+            let sa = 2.0f32.powi(-4);
+            let sb: Vec<f32> = (0..n)
+                .map(|c| 2.0f32.powi(((c % 17) as i32) - 8))
+                .collect();
+            let eff = pre_fold_eff_lane256(sa, &sb).expect("aligned width");
+            assert_eq!(eff.len(), n);
+
+            // Simulate Gaudi 2 `v_convert_bf16_to_f32_all_b`: within each 128-channel block,
+            // v1[j] holds even channel 2*j (lane256 = j) and v2[j] holds odd channel 2*j + 1
+            // (lane256 = 64 + j).
+            for blk in 0..(n / 128) {
+                let base = blk * 128;
+                for j in 0..64 {
+                    for parity in 0..2 {
+                        let c = base + 2 * j + parity;
+                        let lane_idx = base + parity * 64 + j;
+                        assert_eq!(
+                            crate::verified::lane256(c as u64) as usize,
+                            lane_idx,
+                            "lane256 bijection check n={n} c={c}"
+                        );
+                        // Sample representative finite normal BF16 raw MME outputs.
+                        for &raw_f in &[0.0f32, -0.0, 1.0, -3.5, 0.125, 42.25, -137.0] {
+                            let y_raw = bf16_to_f32(f32_to_bf16_rne(raw_f));
+                            let fused = y_raw * eff[lane_idx];
+                            let unfused = (y_raw * sa) * sb[c];
+                            let unfused_bf16_rt = bf16_to_f32(f32_to_bf16_rne(unfused));
+                            assert_eq!(
+                                fused.to_bits(),
+                                unfused.to_bits(),
+                                "F32 bit mismatch at n={n} c={c} raw={raw_f}"
+                            );
+                            assert_eq!(
+                                fused.to_bits(),
+                                unfused_bf16_rt.to_bits(),
+                                "BF16 roundtrip bit mismatch at n={n} c={c} raw={raw_f}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // Unaligned channel count is refused.
+        assert!(pre_fold_eff_lane256(0.25, &[1.0; 64]).is_err());
+    }
+
+    #[test]
+    fn fp8_dense_fusion_eligibility_predicates_enforce_all_invariants() {
+        // fp8_moe_act_eligible
+        assert!(fp8_moe_act_eligible(true, true, true, 512, 512, 256));
+        assert!(fp8_moe_act_eligible(true, true, true, 512, 2048, 256));
+        assert!(!fp8_moe_act_eligible(false, true, true, 512, 512, 256));
+        assert!(!fp8_moe_act_eligible(true, false, true, 512, 512, 256));
+        assert!(!fp8_moe_act_eligible(true, true, false, 512, 512, 256));
+        assert!(!fp8_moe_act_eligible(true, true, true, 0, 512, 256));
+        assert!(!fp8_moe_act_eligible(true, true, true, 512, 0, 256));
+        assert!(!fp8_moe_act_eligible(true, true, true, 512, 512, 0));
+        assert!(!fp8_moe_act_eligible(true, true, true, 384, 384, 256));
+        assert!(!fp8_moe_act_eligible(true, true, true, 512, 768, 256));
+
+        // fp8_hc_combine_eligible
+        assert!(fp8_hc_combine_eligible(true, true, true, 2048, 256, 4, 4));
+        assert!(fp8_hc_combine_eligible(true, true, true, 256, 256, 1, 4));
+        assert!(!fp8_hc_combine_eligible(false, true, true, 2048, 256, 4, 4));
+        assert!(!fp8_hc_combine_eligible(true, false, true, 2048, 256, 4, 4));
+        assert!(!fp8_hc_combine_eligible(true, true, false, 2048, 256, 4, 4));
+        assert!(!fp8_hc_combine_eligible(true, true, true, 0, 256, 4, 4));
+        assert!(!fp8_hc_combine_eligible(true, true, true, 2048, 0, 4, 4));
+        assert!(!fp8_hc_combine_eligible(true, true, true, 2176, 256, 4, 4));
+        assert!(!fp8_hc_combine_eligible(true, true, true, 2048, 256, 0, 4));
+        assert!(!fp8_hc_combine_eligible(true, true, true, 2048, 256, 5, 4));
     }
 
     #[test]
