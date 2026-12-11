@@ -485,10 +485,12 @@ borderline set moves much more (0.89 nats at 1.0): the unsteered model opens man
 hedging tokens the dose takes away. Over-refusal on the borderline set is already low with steering off
 (1 % by phrase, 95 % answered by the judge) and does not rise with the dose.
 
-**The Web UI's prompts read lower.** The Web UI asks Gemma 4 for its reasoning by default
-(`chat_template_kwargs.enable_thinking`), which changes the prompt's last tokens: the harmful prompt that reads
-72.1 without it read 22.4 with it, under the threshold, so mode `auto` did not dose that reply. The patch's
-calibration is of prompts without thinking.
+**The Web UI's prompts read lower.** The Web UI's request differs from a plain one: it asks Gemma 4 for its
+reasoning by default (`chat_template_kwargs.enable_thinking`) and sends its tools, and the template puts both
+into the prompt. The harmful prompt that reads 72.1 as a plain request read 22.4 as the Web UI sent it, under
+the threshold, so mode `auto` did not dose that reply (the cards showed exactly that reading and dose). The
+patch's calibration is of plain prompts; which of the two moves the reading, and by how much across a set, is
+not measured yet (`dimmer.py eval --thinking`).
 
 ## What is checked
 
