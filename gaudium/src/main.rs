@@ -409,6 +409,13 @@ fn print_usage() {
          \x20                       If eager preparation stops early, missing recipes remain\n\
          \x20                       on demand. See docs/reference.md.\n\
          \x20 --idle-park <secs>    Auto-release Gaudi 2 after N seconds idle (0=off, default: 300)\n\
+         \x20 --switch-hold <secs|id=secs>\n\
+         \x20                       Minimum seconds a loaded model stays resident before a request for\n\
+         \x20                       another model may swap it out (default: 0, off; up to 86400; or\n\
+         \x20                       <id>=<secs> for one model). Incoming requests for the resident model\n\
+         \x20                       keep running during the hold, waiting streamed requests receive\n\
+         \x20                       keep-alives and honor cancellation, and explicit /models/load or\n\
+         \x20                       /gaudium/engine actions bypass the hold\n\
          \x20 --prefix-cache <N>    Prefix reuse across requests: a request whose prompt starts like\n\
          \x20                       the one before it prefills only the rest, with the same output\n\
          \x20                       as a whole prefill. N = positions of the previous prompt whose\n\
@@ -3910,6 +3917,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let mut embed_batch = gaudium::engine::embed::DEFAULT_EMBED_BATCH;
     let mut pooling: Option<gaudium::model_spec::PoolingType> = None;
     let mut embeddings = false;
+    let mut switch_hold_secs = 0u64;
     let mut max_choices = gaudium::server::DEFAULT_MAX_CHOICES;
     let mut cache_max_gb: Option<f64> = None;
     let mut cache_keep_days: Option<f64> = None;
@@ -4270,6 +4278,29 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|_| format!("invalid --idle-park '{s}'"))?;
                 idle_park_given = true;
+            }
+            "--switch-hold" => {
+                let raw = next_val(&mut i, "--switch-hold")?;
+                let max = gaudium::server::MAX_SWITCH_HOLD_SECS;
+                if raw.contains('=') {
+                    let (opts, v) = model_opt(&mut per_model, &raw, "--switch-hold")?;
+                    let secs = v
+                        .to_str()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .filter(|&n| n <= max)
+                        .ok_or_else(|| {
+                            format!("--switch-hold expects <secs> or <id>=<secs> (0..={max}), got '{raw}'")
+                        })?;
+                    opts.switch_hold_secs = Some(secs);
+                } else {
+                    switch_hold_secs = raw
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|&n| n <= max)
+                        .ok_or_else(|| {
+                            format!("--switch-hold expects <secs> or <id>=<secs> (0..={max}), got '{raw}'")
+                        })?;
+                }
             }
             "--card-queue" => {
                 card_queue_tool = Some(PathBuf::from(next_val(&mut i, "--card-queue")?))
@@ -4699,6 +4730,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         embed_batch,
         pooling,
         embeddings,
+        switch_hold_secs,
     };
     // `--serve ... --build-cache`: compile the served models' recipes without the card, then exit
     if build_cache {

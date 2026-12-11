@@ -182,9 +182,18 @@ pub(super) fn drive_embeddings(state: Arc<AppState>, idx: usize) {
     let batch_budget = state.models[idx].embed_batch.max(1) as usize;
     loop {
         let since = state.embeds.oldest(idx).unwrap_or_else(Instant::now);
-        let turn = state
-            .turns
-            .acquire_from(idx, since, || state.ready_model(), limits);
+        let Some(turn) = state.turns.acquire_from_unless(
+            idx,
+            since,
+            || state.resident_state(),
+            limits,
+            || !state.embeds.drop_cancelled(idx),
+        ) else {
+            if state.embeds.end_if_empty(idx) {
+                return;
+            }
+            continue;
+        };
         let gave_up = std::cell::Cell::new(false);
         let cancelled = || {
             gave_up.set(!state.embeds.drop_cancelled(idx));
