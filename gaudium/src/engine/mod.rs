@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use crate::model_spec::{ModelFamily, ModelSpec};
 
+pub mod embed;
 pub mod fp8_graph;
 pub mod fp8_pack;
 pub mod gemma4;
@@ -38,6 +39,33 @@ pub type EngineConfig = qwen3::Qwen3Config;
 pub type GenParams = qwen3::Qwen3GenParams;
 /// Engine-independent generation report (prefill and decode timings kept separate).
 pub type GenReport = qwen3::Qwen3GenReport;
+
+/// Options controlling embedding execution (`pooling`, optional MRL truncation `dimensions`, L2 `normalize`).
+#[derive(Debug, Clone)]
+pub struct EmbedOpts {
+    pub pooling: Option<crate::model_spec::PoolingType>,
+    pub dimensions: Option<usize>,
+    pub normalize: bool,
+}
+
+impl Default for EmbedOpts {
+    fn default() -> Self {
+        Self {
+            pooling: None,
+            dimensions: None,
+            normalize: true,
+        }
+    }
+}
+
+/// Output vectors and timing/usage counters from a batched embedding execution.
+#[derive(Debug, Clone, Default)]
+pub struct EmbedReport {
+    pub embeddings: Vec<Vec<f32>>,
+    pub prompt_tokens: usize,
+    pub elapsed_ms: f64,
+    pub batches: usize,
+}
 
 /// One request handed to an engine's lanes (`GenEngine::serve_lanes`).
 pub struct LaneJob {
@@ -332,6 +360,21 @@ pub trait GenEngine: Send {
     /// Reader of the engine's measured live `profile` block (`None`: the engine reports none).
     fn live_profile(&self) -> Option<crate::live_report::ProfileHandle> {
         None
+    }
+
+    /// Whether this engine serves embeddings instead of generative completions.
+    fn is_embedding(&self) -> bool {
+        false
+    }
+
+    /// Computes normalized embeddings for a batch of tokenized sequences.
+    fn embed_batch(
+        &mut self,
+        _inputs: &[Vec<i32>],
+        _opts: &EmbedOpts,
+        _cancel: Option<&AtomicBool>,
+    ) -> Result<EmbedReport, String> {
+        Err("model does not support embeddings".into())
     }
 
     /// The speculative runtime the engine was loaded with (`None`: every request is `K = 0`).
@@ -697,9 +740,55 @@ impl GenEngine for inkling2::Inkling2Engine {
     }
 }
 
+impl GenEngine for embed::Qwen3EmbedEngine {
+    fn spec(&self) -> &ModelSpec {
+        embed::Qwen3EmbedEngine::spec(self)
+    }
+    fn max_ctx(&self) -> u64 {
+        embed::Qwen3EmbedEngine::max_ctx(self)
+    }
+    fn hbm_bytes(&self) -> [u64; 5] {
+        embed::Qwen3EmbedEngine::hbm_bytes(self)
+    }
+    fn is_embedding(&self) -> bool {
+        true
+    }
+    fn live_profile(&self) -> Option<crate::live_report::ProfileHandle> {
+        Some(embed::Qwen3EmbedEngine::live_profile(self))
+    }
+    fn is_poisoned(&self) -> bool {
+        embed::Qwen3EmbedEngine::is_poisoned(self)
+    }
+    fn teardown_status(&self) -> Option<std::sync::Arc<std::sync::Mutex<Option<String>>>> {
+        embed::Qwen3EmbedEngine::teardown_status(self)
+    }
+    fn before_release(&mut self) {
+        embed::Qwen3EmbedEngine::before_release(self)
+    }
+    fn generate_cancellable(
+        &mut self,
+        _prompt_ids: &[i32],
+        _params: &GenParams,
+        _cancel: Option<&AtomicBool>,
+        _on_token: &mut dyn FnMut(i32),
+    ) -> Result<GenReport, String> {
+        Err("embedding model does not support text generation; use /v1/embeddings or --embed".into())
+    }
+    fn embed_batch(
+        &mut self,
+        inputs: &[Vec<i32>],
+        opts: &EmbedOpts,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<EmbedReport, String> {
+        embed::Qwen3EmbedEngine::embed_batch(self, inputs, opts, cancel)
+    }
+}
+
 /// Most lanes an engine is loaded with (`--parallel`): the batched step graphs carry one
 /// attention and recurrence subgraph per lane.
 pub const MAX_LANES: u64 = 16;
+/// Maximum concurrent request parallelism (`--parallel`) advertised for embedding models.
+pub const MAX_EMBED_LANES: u64 = 64;
 
 /// What the verified lane rule (`ln_moe_lanes_ok`) asks of a mixture-of-experts load.
 #[derive(Debug, Clone, Copy, Default)]
@@ -832,18 +921,30 @@ pub fn model_spec(model: &std::path::Path) -> Result<ModelSpec, String> {
         .map_err(|e| format!("load config.json: {e}"))
 }
 
-/// Loads the engine matching the model family declared in `<model_dir>/config.json`.
+/// Loads the engine matching the model family declared in `<model_dir>/config.json` or GGUF metadata.
 pub fn load_engine(cfg: &EngineConfig) -> Result<Box<dyn GenEngine>, String> {
     use crate::core::kv_cache::check_engine_setting_taken;
+    let spec = model_spec(&cfg.model_dir)?;
+    if spec.is_embedding || cfg.embed_mode {
+        if spec.family != ModelFamily::Qwen3 {
+            return Err(format!(
+                "embedding engine supports Qwen3 / Qwen3-VL dense models only, got {:?}",
+                spec.family
+            ));
+        }
+        return Ok(Box::new(embed::Qwen3EmbedEngine::load(cfg)?));
+    }
+    if cfg.embed_pooling.is_some() {
+        return Err("--pooling requires an embedding model (or --embeddings)".into());
+    }
     if crate::gguf::looks_like_gguf(&cfg.model_dir) {
-        // a GGUF file names its family in its metadata
         let g = crate::gguf::Gguf::open(&cfg.model_dir).map_err(|e| format!("open GGUF: {e}"))?;
         if inkling2::gguf_source::is_family(&g) {
             drop(g);
             check_engine_setting_taken(true, false, cfg.kv_dtype, "Inkling 2")?;
             return Ok(Box::new(inkling2::Inkling2Engine::load(cfg)?));
         }
-        if crate::gguf::qwen35::is_family(&g) {
+        if crate::gguf::qwen35::is_family(&g) || crate::gguf::qwen3::is_family(&g) {
             drop(g);
             return Ok(Box::new(qwen3::Qwen3Engine::load(cfg)?));
         }
@@ -852,8 +953,6 @@ pub fn load_engine(cfg: &EngineConfig) -> Result<Box<dyn GenEngine>, String> {
             g.arch()
         ));
     }
-    let spec = ModelSpec::from_config_file(cfg.model_dir.join("config.json"))
-        .map_err(|e| format!("load config.json: {e}"))?;
     match spec.family {
         // (a Qwen3 MoE checkpoint reaches the Qwen engine, which refuses a shape it has no
         // kernels for with the shape it got)
@@ -941,6 +1040,18 @@ pub fn has_offcard_build(family: ModelFamily) -> bool {
 /// builds also compile the recipes of `requests` (the Qwen build covers every last tile of the first chunk itself).
 pub fn build_cache(cfg: &EngineConfig, requests: &[BuildRequest]) -> Result<(), String> {
     let spec = model_spec(&cfg.model_dir)?;
+    if spec.is_embedding || cfg.embed_mode {
+        if spec.family != ModelFamily::Qwen3 {
+            return Err(format!(
+                "embedding engine supports Qwen3 / Qwen3-VL dense models only, got {:?}",
+                spec.family
+            ));
+        }
+        return embed::Qwen3EmbedEngine::build_cache(cfg);
+    }
+    if cfg.embed_pooling.is_some() {
+        return Err("--pooling requires an embedding model (or --embeddings)".into());
+    }
     match spec.family {
         ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe => {
             qwen3::Qwen3Engine::build_cache(cfg)

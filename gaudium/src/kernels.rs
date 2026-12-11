@@ -39,6 +39,7 @@ const STATIC_ELF_VARS: &[(&str, &str)] = &[
     ("GAUDIUM_ASOFTCX_ELF", "attn_softmax_chunkx_gaudi2.o"),
     ("GAUDIUM_ASOFTCX4_ELF", "attn_softmax_chunkx4_gaudi2.o"),
     ("GAUDIUM_ASOFTCX5_ELF", "attn_softmax_chunkx5_gaudi2.o"),
+    ("GAUDIUM_ASOFTPACK_ELF", "attn_softmax_pack_gaudi2.o"),
     ("GAUDIUM_ASOFTF_ELF", "attn_softmax_fresh_gaudi2.o"),
     ("GAUDIUM_ASOFT16_ELF", "attn_softmax16_gaudi2.o"),
     ("GAUDIUM_ASOFT16P8_ELF", "attn_softmax16p8_gaudi2.o"),
@@ -316,6 +317,7 @@ pub fn all_elf_mappings() -> Vec<(String, String)> {
         let tag = shape.to_ascii_uppercase();
         for &(var_pfx, file_pfx) in &[
             ("A128PREP", "attn128_prep"),
+            ("A128PREPP", "attn128_prepp"),
             ("A128PREPT", "attn128_prept"),
             ("A128POST", "attn128_post"),
         ] {

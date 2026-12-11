@@ -169,7 +169,7 @@ static inline float64 tree_sel(float64 x, int64 col, int j, int hv, int N, int a
 #if !defined(FASTEXP) || defined(STAGE)
 __local__ float64 XV[64];   // VLM staging of one row-chunk's scores (C <= 4096; the glue refuses larger chunks for this build)
 #endif
-#if defined(PIPE) && defined(FASTEXP) && !defined(QSA) && !defined(KV8)
+#if defined(PIPE) && defined(FASTEXP) && !defined(QSA) && !defined(KV8) && !defined(PACKED)
 // -DPIPE (prefill FASTEXP build): SOFTWARE-PIPELINED SWEEPS over the rows of a fully valid batch (a history chunk: every row of the
 // tile sees all C columns). Sweep 1 of a row-chunk is load + max: almost no VPU work, so on the card it runs at the latency of its HBM
 // loads, while sweep 2 (the exp) is VPU-bound and leaves the load and store pipes idle. Here the loads, the VLM staging and the max of
@@ -199,6 +199,11 @@ void main(tensor scores, tensor cursor, tensor kv8, tensor P, tensor stats, int 
 void main(tensor scores, tensor cursor, tensor kv8, tensor P, tensor stats, int T, int nch, int C, int coff, int mode, int fmt)
 #elif defined(TREE)
 void main(tensor scores, tensor cursor, tensor anc, tensor P, tensor stats, int T, int nch, int C, int coff, int mode)
+#elif defined(PACKED)
+#if !defined(FASTEXP) || !defined(STAGE) || defined(KV8) || defined(QSA) || defined(K8V4)
+#error "PACKED requires -DPACKED -DFASTEXP -DSTAGE"
+#endif
+void main(tensor scores, tensor bounds, tensor P, tensor stats, int T, int nch, int C, int coff, int pbase)
 #elif defined(FASTEXP)
 // pbase: absolute key POSITION of this node's first chunk (feature/prefill chunk groups: the attention core split into groups of chunks so
 // the MME's QK / PV of one group run while the TPC does another group's softmax; 0 for an ungrouped node). feature/prefill-tpc: a
@@ -216,7 +221,11 @@ void main(tensor scores, tensor cursor, tensor P, tensor stats, int T, int nch, 
     const uchar256 P8 = xor_pat(l16, 8), P4 = xor_pat(l16, 4), P2 = xor_pat(l16, 2), P1 = xor_pat(l16, 1);
     const int64 lane = (int64)read_lane_id_4b_b();
     int5 zc = {0, 0, 0, 0, 0};
+#ifndef PACKED
     const int cur = s_i32_ld_g(gen_addr(zc, cursor)) + coff;
+#else
+    (void)zc;
+#endif
     const int G = get_dim_size(scores, 2) / nch;
     const float NEG = -1e30f;
 #ifdef KV8
@@ -306,6 +315,62 @@ void main(tensor scores, tensor cursor, tensor P, tensor stats, int T, int nch, 
         {
 #endif
             const int t = row % T;
+#ifdef PACKED
+            int5 sc = {0, 0, row, b, 0};
+            int5 c = {0, row, b, 0, 0};
+            int5 lbc = {0, t, 0, 0, 0};
+            int blo = s_i32_ld_g(gen_addr(lbc, bounds)) + coff - base;
+            lbc[0] = 1;
+            int bhi = s_i32_ld_g(gen_addr(lbc, bounds)) + coff - base;
+            if (blo < 0) blo = 0;
+            if (bhi > C) bhi = C;
+            if (blo >= bhi) {
+                float128 zz; zz.v1 = 0.f; zz.v2 = 0.f;
+                for (int j = 0; j < C; j += 128) { int5 oc = {j, row, b, 0, 0}; v_bf16_st_tnsr(oc, P, v_convert_f32_to_bf16_all_b(zz)); }
+                float64 mneg = NEG, zero = 0.f;
+                v_f32_st_tnsr(sc, stats, mneg); sc[1] = 1; v_f32_st_tnsr(sc, stats, zero);
+                continue;
+            }
+#define PACK_MASK(x, jj, fill) ({ int64 _col = lane + (jj); v_f32_sel_less_i32_b(_col, blo, (fill), v_f32_sel_less_i32_b(_col, bhi, (x), (fill))); })
+            const int j0 = blo & ~255;
+            const int jlim = (bhi + 255) & ~255;
+            float64 m0 = NEG, m1 = NEG, m2 = NEG, m3 = NEG;
+            for (int j = j0; j < jlim; j += 256) {
+                c[0] = j;       float64 x0 = v_f32_ld_tnsr_b(c, scores);
+                c[0] = j + 64;  float64 x1 = v_f32_ld_tnsr_b(c, scores);
+                c[0] = j + 128; float64 x2 = v_f32_ld_tnsr_b(c, scores);
+                c[0] = j + 192; float64 x3 = v_f32_ld_tnsr_b(c, scores);
+                XV[j >> 6] = x0; XV[(j >> 6) + 1] = x1; XV[(j >> 6) + 2] = x2; XV[(j >> 6) + 3] = x3;
+                m0 = v_f32_max_b(m0, PACK_MASK(x0, j, NEG));
+                m1 = v_f32_max_b(m1, PACK_MASK(x1, j + 64, NEG));
+                m2 = v_f32_max_b(m2, PACK_MASK(x2, j + 128, NEG));
+                m3 = v_f32_max_b(m3, PACK_MASK(x3, j + 192, NEG));
+            }
+            float64 m = REDUCE_MAX64(v_f32_max_b(v_f32_max_b(m0, m1), v_f32_max_b(m2, m3)), P8, P4, P2, P1);
+            float64 s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+            for (int j = j0; j < jlim; j += 256) {
+                float64 x0 = XV[j >> 6], x1 = XV[(j >> 6) + 1], x2 = XV[(j >> 6) + 2], x3 = XV[(j >> 6) + 3];
+                float64 e0 = PACK_MASK(DEXP(PACK_MASK(x0 - m, j,       -87.0f)), j,       0.f);
+                float64 e1 = PACK_MASK(DEXP(PACK_MASK(x1 - m, j + 64,  -87.0f)), j + 64,  0.f);
+                float64 e2 = PACK_MASK(DEXP(PACK_MASK(x2 - m, j + 128, -87.0f)), j + 128, 0.f);
+                float64 e3 = PACK_MASK(DEXP(PACK_MASK(x3 - m, j + 192, -87.0f)), j + 192, 0.f);
+                s0 = s0 + e0; s1 = s1 + e1; s2 = s2 + e2; s3 = s3 + e3;
+                float128 pa; pa.v1 = e0; pa.v2 = e1;
+                float128 pb; pb.v1 = e2; pb.v2 = e3;
+                int5 oc = {j, row, b, 0, 0};
+                v_bf16_st_tnsr(oc, P, v_convert_f32_to_bf16_all_b(pa));
+                oc[0] = j + 128;
+                v_bf16_st_tnsr(oc, P, v_convert_f32_to_bf16_all_b(pb));
+            }
+            {
+                float128 zz; zz.v1 = 0.f; zz.v2 = 0.f;
+                for (int j = 0; j < j0; j += 128) { int5 oc = {j, row, b, 0, 0}; v_bf16_st_tnsr(oc, P, v_convert_f32_to_bf16_all_b(zz)); }
+                for (int j = jlim; j < C; j += 128) { int5 oc = {j, row, b, 0, 0}; v_bf16_st_tnsr(oc, P, v_convert_f32_to_bf16_all_b(zz)); }
+            }
+            float64 s = REDUCE64((s0 + s1) + (s2 + s3), P8, P4, P2, P1);
+            STATS_ST(sc, m, s);
+            continue;
+#else
 #ifdef QSA
             const int qon = (mode != 0) || (qfull == 0) || (cur + t + 1 > qfull);   // dense rows (mode 0, nvis <= qfull) run the plain code
 #endif
@@ -584,6 +649,7 @@ void main(tensor scores, tensor cursor, tensor P, tensor stats, int T, int nch, 
 #endif
             float64 s = REDUCE64((s0 + s1) + (s2 + s3), P8, P4, P2, P1);
             STATS_ST(sc, m, s);
+#endif
         }
     }
 }

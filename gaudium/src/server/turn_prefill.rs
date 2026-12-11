@@ -170,6 +170,7 @@ pub(super) fn run(state: &AppState) {
         // requests have left the waiting count already), and card operations waiting for its lock
         let waiting: u64 = s.waiting.iter().map(|&w| w as u64).sum::<u64>()
             + state.lanes.sessions()
+            + state.embeds.sessions()
             + state.turn.blockers.load(Ordering::SeqCst);
         if !crate::verified::tp_starts(
             pending.is_some(),

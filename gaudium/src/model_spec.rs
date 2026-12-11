@@ -34,6 +34,38 @@ pub enum ModelFamily {
     Inkling2,
 }
 
+/// Pooling strategy for embedding models.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PoolingType {
+    /// Final token of the sequence (causal decoder embedding checkpoints).
+    #[default]
+    Last,
+    /// Uniform mean over all sequence tokens.
+    Mean,
+    /// First token of the sequence.
+    Cls,
+}
+
+impl PoolingType {
+    /// Parses `"last"`, `"mean"`, or `"cls"` (plus sentence-transformers aliases).
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "last" | "last_token" | "lasttoken" => Some(Self::Last),
+            "mean" | "mean_tokens" => Some(Self::Mean),
+            "cls" | "cls_token" => Some(Self::Cls),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Last => "last",
+            Self::Mean => "mean",
+            Self::Cls => "cls",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Gemma4Spec {
     pub unified: bool,
@@ -217,6 +249,10 @@ pub struct ModelSpec {
     pub gemma4: Option<Gemma4Spec>,
     pub inkling2: Option<Inkling2Spec>,
     pub qwen4: Option<Qwen4Spec>,
+    /// Model produces fixed-size sequence embeddings instead of next-token logits.
+    pub is_embedding: bool,
+    /// Sequence pooling mode for embedding checkpoints (`Last` by default).
+    pub pooling: PoolingType,
 }
 
 /// [moe] Where the routed experts of a MoE trunk live (`engine/moe_slots.rs`): the verified plan
@@ -317,9 +353,27 @@ fn str_field<'a>(v: &'a JsonValue, key: &str) -> &'a str {
 
 impl ModelSpec {
     pub fn from_config_file(path: impl AsRef<Path>) -> Result<Self, SpecError> {
-        let txt = fs::read_to_string(path.as_ref())
-            .map_err(|e| SpecError::Io(format!("{}: {e}", path.as_ref().display())))?;
-        Self::from_config_json(&txt)
+        let path = path.as_ref();
+        let txt = fs::read_to_string(path)
+            .map_err(|e| SpecError::Io(format!("{}: {e}", path.display())))?;
+        let mut spec = Self::from_config_json(&txt)?;
+        if !spec.is_embedding {
+            if let Some(pool_path) = path.parent().map(|d| d.join("1_Pooling/config.json")) {
+                if let Ok(pool_txt) = fs::read_to_string(&pool_path) {
+                    if let Ok(pv) = parse_json(&pool_txt) {
+                        spec.is_embedding = true;
+                        spec.pooling = if bool_field(&pv, "pooling_mode_mean_tokens", false) {
+                            PoolingType::Mean
+                        } else if bool_field(&pv, "pooling_mode_cls_token", false) {
+                            PoolingType::Cls
+                        } else {
+                            PoolingType::Last
+                        };
+                    }
+                }
+            }
+        }
+        Ok(spec)
     }
 
     pub fn from_config_json(text: &str) -> Result<Self, SpecError> {
@@ -378,7 +432,11 @@ impl ModelSpec {
             || u64_field(tc, "linear_num_key_heads") > 0
         {
             ModelFamily::Qwen35Dense
-        } else if architecture.contains("Qwen3") || model_type == "qwen3" {
+        } else if architecture.contains("Qwen3")
+            || model_type == "qwen3"
+            || model_type == "qwen3vl"
+            || model_type == "qwen3_vl"
+        {
             ModelFamily::Qwen3
         } else {
             return Err(SpecError::Unsupported(format!(
@@ -718,6 +776,17 @@ impl ModelSpec {
             None
         };
 
+        let is_embedding = bool_field(
+            &root,
+            "gaudium_embedding",
+            architecture.contains("Embedding"),
+        );
+        let pooling = root
+            .get("gaudium_pooling")
+            .and_then(JsonValue::as_str)
+            .and_then(PoolingType::parse)
+            .unwrap_or(PoolingType::Last);
+
         let spec = Self {
             family,
             architecture,
@@ -761,6 +830,8 @@ impl ModelSpec {
             gemma4,
             inkling2,
             qwen4,
+            is_embedding,
+            pooling,
         };
         Ok(spec)
     }
@@ -1418,5 +1489,40 @@ mod tests {
             ModelSpec::from_config_json(plain).unwrap().family,
             ModelFamily::Qwen3Moe
         );
+    }
+
+    #[test]
+    fn parses_embedding_architecture_and_sentence_transformers_pooling() {
+        let cfg = r#"{
+            "architectures": ["Qwen3VLForEmbedding"],
+            "model_type": "qwen3vl",
+            "hidden_size": 4096, "intermediate_size": 12288, "vocab_size": 151936,
+            "num_hidden_layers": 36, "num_attention_heads": 32, "num_key_value_heads": 8,
+            "head_dim": 128, "rope_theta": 5000000.0
+        }"#;
+        let s = ModelSpec::from_config_json(cfg).unwrap();
+        assert_eq!(s.family, ModelFamily::Qwen3);
+        assert!(s.is_embedding);
+        assert_eq!(s.pooling, PoolingType::Last);
+        s.validate().unwrap();
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("gaudium_pool_spec_{nanos}"));
+        std::fs::create_dir_all(dir.join("1_Pooling")).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"architectures":["Qwen3Model"],"model_type":"qwen3","hidden_size":1024,"intermediate_size":3072,"vocab_size":151936,"num_hidden_layers":28,"num_attention_heads":16,"num_key_value_heads":8,"head_dim":128}"#,
+        ).unwrap();
+        std::fs::write(
+            dir.join("1_Pooling/config.json"),
+            r#"{"pooling_mode_mean_tokens":true,"pooling_mode_lasttoken":false,"pooling_mode_cls_token":false}"#,
+        ).unwrap();
+        let s2 = ModelSpec::from_config_file(dir.join("config.json")).unwrap();
+        assert!(s2.is_embedding);
+        assert_eq!(s2.pooling, PoolingType::Mean);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

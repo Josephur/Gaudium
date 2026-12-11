@@ -186,6 +186,8 @@ $(KDIR)/gdn_postb_gaudi2.o: $(TPC_SRC)/gdn_postb_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/attn_softmax_chunkxs_gaudi2.o: $(TPC_SRC)/attn_softmax_chunk_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DFASTEXP -DSTAGE -x c++ -c $(notdir $<) -o $@
+$(KDIR)/attn_softmax_pack_gaudi2.o: $(TPC_SRC)/attn_softmax_chunk_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DPACKED -DFASTEXP -DSTAGE -x c++ -c $(notdir $<) -o $@
 $(KDIR)/samp_bmax_gaudi2.o: $(TPC_SRC)/samp_gaudi2.c $(TPC_SRC)/samp_noise.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DSAMP_BMAX -x c++ -c $(notdir $<) -o $@
 $(KDIR)/samp_init_gaudi2.o: $(TPC_SRC)/samp_gaudi2.c $(TPC_SRC)/samp_noise.h | $(KDIR)
@@ -228,6 +230,7 @@ KERNEL_OBJS := $(KDIR)/gdn_f32_gaudi2.o \
   $(KDIR)/attn_softmax_gaudi2.o \
   $(KDIR)/attn_post_gaudi2.o \
   $(KDIR)/attn_softmax_chunk_gaudi2.o \
+  $(KDIR)/attn_softmax_pack_gaudi2.o \
   $(KDIR)/attn_combine_gaudi2.o \
   $(KDIR)/attn_post_f32_gaudi2.o \
   $(KDIR)/attn_softmax_fresh_gaudi2.o \
@@ -338,6 +341,7 @@ KERNEL_ASMS := $(KDIR)/accept_e_gaudi2.asm \
   $(KDIR)/attn_softmax_chunkx_gaudi2.asm \
   $(KDIR)/attn_softmax_fresh_gaudi2.asm \
   $(KDIR)/attn_softmax_gaudi2.asm \
+  $(KDIR)/attn_softmax_pack_gaudi2.asm \
   $(KDIR)/cert_compact_gaudi2.asm \
   $(KDIR)/cert_final_gaudi2.asm \
   $(KDIR)/cert_hq_gaudi2.asm \
@@ -464,7 +468,7 @@ $(foreach sh,$(ATT_SHAPES),$(foreach k,$(ATT_VARIANT_KERNELS),$(eval $(call SHAP
 # head, full RoPE, no output gate). ATT128_SHAPES <tag>:<NKV>:<GQ> builds prep / tree prep / post per head-count shape (env.sh exports
 # GAUDIUM_A128<K>_<TAG>_ELF: keep the two lists in step); the combine depends on the head width only. bf16 KV only.
 ATT128_SHAPES := g8q4:8:4
-ATT128_VARIANT_KERNELS := attn128_prep:attn_prep_gaudi2.c: attn128_prept:attn_prep_gaudi2.c:-DTREE attn128_post:attn_post_f32_gaudi2.c:
+ATT128_VARIANT_KERNELS := attn128_prep:attn_prep_gaudi2.c: attn128_prepp:attn_prep_gaudi2.c:-DPACKED attn128_prept:attn_prep_gaudi2.c:-DTREE attn128_post:attn_post_f32_gaudi2.c:
 $(foreach sh,$(ATT128_SHAPES),$(foreach k,$(ATT128_VARIANT_KERNELS),$(eval $(call SHAPE_VARIANT_RULE,$(word 1,$(subst :, ,$(k))),$(word 2,$(subst :, ,$(k))),$(word 3,$(subst :, ,$(k))),$(word 1,$(subst :, ,$(sh))),-DATT_DH=128 -DATT_NKV=$(word 2,$(subst :, ,$(sh))) -DATT_GQ=$(word 3,$(subst :, ,$(sh)))))))
 $(KDIR)/attn128_combine_gaudi2.o: $(TPC_SRC)/attn_combine_gaudi2.c $(TPC_SRC)/attn_shape.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DATT_DH=128 -x c++ -c $(notdir $<) -o $@

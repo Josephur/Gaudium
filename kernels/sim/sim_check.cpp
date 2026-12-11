@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -1337,6 +1338,151 @@ static const Case CASES[] = {
          g_note = note;
          return std::string();
      }},
+    {"attn128_prep_pack", [](Glue& g) -> std::string {
+         // Verify packed 128-channel prep: per-token pos_ids RoPE + zero-filled padding rows [T, C) in K/V caches.
+         const uint64_t NH = 32, NKV = 8, GQ = 4, DH = 128, T = 10, C = 256, nch = 1, L = 16;
+         Buf qg(DATA_BF16, {DH * NH, T}), k(DATA_BF16, {DH * NKV, T}), v(DATA_BF16, {DH * NKV, T});
+         Buf qnw(DATA_F32, {DH}), knw(DATA_F32, {DH}), rc(DATA_F32, {DH, L}), rs(DATA_F32, {DH, L}), pos_ids(DATA_I32, {T});
+         Buf qb(DATA_BF16, {DH, GQ * T, NKV * nch}), kc(DATA_BF16, {DH, C, NKV * nch}), vc(DATA_BF16, {DH, C, NKV * nch});
+         std::mt19937 rng(707);
+         auto rnd = [&](float s) { return std::uniform_real_distribution<float>(-s, s)(rng); };
+         for (size_t i = 0; i < qg.count(); ++i) qg.bf16()[i] = f32_to_bf16(rnd(1.0f));
+         for (size_t i = 0; i < k.count(); ++i) k.bf16()[i] = f32_to_bf16(rnd(1.0f));
+         for (size_t i = 0; i < v.count(); ++i) v.bf16()[i] = f32_to_bf16(rnd(1.0f));
+         for (size_t i = 0; i < DH; ++i) { qnw.f32()[i] = 1.0f; knw.f32()[i] = 1.0f; }
+         for (uint64_t p = 0; p < L; ++p) {
+             for (uint64_t j = 0; j < 64; ++j) {
+                 float ang = float(p) * std::pow(10000.0f, -float(2 * (j % 32)) / 128.0f);
+                 float c = std::cos(ang), s = (j < 32) ? -std::sin(ang) : std::sin(ang);
+                 rc.f32()[p * DH + j] = c; rc.f32()[p * DH + 64 + j] = c;
+                 rs.f32()[p * DH + j] = s; rs.f32()[p * DH + 64 + j] = s;
+             }
+         }
+         int32_t* pids = reinterpret_cast<int32_t*>(pos_ids.bytes.data());
+         const int32_t seq_pos[10] = {0, 1, 2, 0, 1, 2, 3, 0, 1, 0};
+         for (uint64_t t = 0; t < T; ++t) pids[t] = seq_pos[t];
+         std::memset(kc.bytes.data(), 0x7f, kc.bytes.size());   // poison padding rows with NaN bit pattern first
+         std::memset(vc.bytes.data(), 0x7f, vc.bytes.size());
+         std::string err = simulate(g, "gaudium_attn128_prep_pack",
+                                    {&qg, &k, &v, &qnw, &knw, &rc, &rs, &pos_ids},
+                                    {&qb, &kc, &vc}, {0u}, "GAUDIUM_A128PREPP_G8Q4_ELF");
+         if (!err.empty()) return "attn128_prep_pack: " + err;
+         auto vperm = [](uint64_t j) -> uint64_t {
+             uint64_t r = j & 127;
+             return (j & ~127ULL) + (r < 64 ? 2 * r : 2 * (r - 64) + 1);
+         };
+         for (uint64_t h = 0; h < NKV; ++h) {
+             for (uint64_t tp = T; tp < C; ++tp) {
+                 uint64_t vp = vperm(tp);
+                 for (uint64_t c = 0; c < DH; ++c) {
+                     if (kc.bf16()[(h * C + tp) * DH + c] != 0) return "kcache pad row not zero";
+                     if (vc.bf16()[(h * C + vp) * DH + c] != 0) return "vcache pad row not zero";
+                 }
+             }
+             for (uint64_t t = 0; t < T; ++t) {
+                 for (uint64_t c = 0; c < DH; ++c) {
+                     if (vc.bf16()[(h * C + vperm(t)) * DH + c] != v.bf16()[t * DH * NKV + h * DH + c])
+                         return "vcache value mismatch";
+                 }
+                 float ss = 0.f;
+                 std::vector<float> kv(DH);
+                 for (uint64_t l = 0; l < 64; ++l) {
+                     float even = bf16_to_f32(k.bf16()[t * DH * NKV + h * DH + 2 * l]);
+                     float odd  = bf16_to_f32(k.bf16()[t * DH * NKV + h * DH + 2 * l + 1]);
+                     kv[l] = even; kv[64 + l] = odd; ss += even * even + odd * odd;
+                 }
+                 float inv = 1.0f / std::sqrt(ss / 128.0f + 1e-6f);
+                 for (uint64_t l = 0; l < 128; ++l) kv[l] *= inv;
+                 int p = seq_pos[t];
+                 for (uint64_t l = 0; l < 64; ++l) {
+                     float a0 = kv[l], a1 = kv[l ^ 32];
+                     float krot = a0 * rc.f32()[p * DH + l] + a1 * rs.f32()[p * DH + l];
+                     uint16_t want = f32_to_bf16(krot);
+                     uint16_t got = kc.bf16()[(h * C + t) * DH + 2 * l];
+                     if (bf16_ulps(got, want) > 2) {
+                         char msg[160];
+                         snprintf(msg, sizeof(msg), "kc mismatch h=%u t=%u l=%u got=%g want=%g",
+                                  unsigned(h), unsigned(t), unsigned(l), bf16_to_f32(got), bf16_to_f32(want));
+                         return msg;
+                     }
+                 }
+             }
+         }
+         for (uint64_t t = 0; t < T; ++t) {
+             int p = seq_pos[t];
+             for (uint64_t h = 0; h < NH; ++h) {
+                 float ss = 0.f;
+                 std::vector<float> qv(DH);
+                 for (uint64_t l = 0; l < 64; ++l) {
+                     float even = bf16_to_f32(qg.bf16()[t * DH * NH + h * DH + 2 * l]);
+                     float odd  = bf16_to_f32(qg.bf16()[t * DH * NH + h * DH + 2 * l + 1]);
+                     qv[l] = even; qv[64 + l] = odd; ss += even * even + odd * odd;
+                 }
+                 float inv = 1.0f / std::sqrt(ss / 128.0f + 1e-6f);
+                 for (uint64_t l = 0; l < 128; ++l) qv[l] *= inv;
+                 for (uint64_t l = 0; l < 64; ++l) {
+                     float qrot = (qv[l] * rc.f32()[p * DH + l] + qv[l ^ 32] * rs.f32()[p * DH + l]) / std::sqrt(128.0f);
+                     uint16_t want = f32_to_bf16(qrot);
+                     uint16_t got = qb.bf16()[((h / GQ) * GQ * T + (h % GQ) * T + t) * DH + 2 * l];
+                     if (bf16_ulps(got, want) > 2) return "qb value mismatch";
+                 }
+             }
+         }
+         return std::string();
+     }},
+    {"attn_softmax_pack", [](Glue& g) -> std::string {
+         // Packed softmax across 3 variable-length causal sequences + empty padded row + masked NaN poison columns.
+         const uint64_t T = 8, GQ = 4, NKV = 2, nch = 1, C = 512, R = GQ * T, B = NKV * nch;
+         Buf scores(DATA_F32, {C, R, B}), bounds(DATA_I32, {2, T});
+         Buf P(DATA_BF16, {C, R, B}), stats(DATA_F32, {64, 2, R, B});
+         std::mt19937 rng(808);
+         auto rnd = [&](float s) { return std::uniform_real_distribution<float>(-s, s)(rng); };
+         for (size_t i = 0; i < scores.count(); ++i) scores.f32()[i] = std::numeric_limits<float>::quiet_NaN();
+         const int32_t bnds[8][2] = {{0, 1}, {0, 2}, {0, 3}, {3, 4}, {3, 5}, {300, 305}, {300, 512}, {0, 0}};
+         int32_t* bp = reinterpret_cast<int32_t*>(bounds.bytes.data());
+         for (uint64_t t = 0; t < T; ++t) { bp[2 * t] = bnds[t][0]; bp[2 * t + 1] = bnds[t][1]; }
+         for (uint64_t b = 0; b < B; ++b) {
+             for (uint64_t r = 0; r < R; ++r) {
+                 uint64_t t = r % T;
+                 for (int32_t j = bnds[t][0]; j < bnds[t][1]; ++j) scores.f32()[(b * R + r) * C + j] = rnd(6.0f);
+             }
+         }
+         std::string err = simulate(g, "gaudium_attn_softmax_pack",
+                                    {&scores, &bounds}, {&P, &stats},
+                                    {uint32_t(T), uint32_t(nch), 0u, 0u}, "GAUDIUM_ASOFTPACK_ELF");
+         if (!err.empty()) return "attn_softmax_pack: " + err;
+         for (uint64_t b = 0; b < B; ++b) {
+             for (uint64_t r = 0; r < R; ++r) {
+                 uint64_t t = r % T;
+                 int32_t lo = bnds[t][0], hi = bnds[t][1];
+                 float m_got = stats.f32()[((b * R + r) * 2 + 0) * 64];
+                 float s_got = stats.f32()[((b * R + r) * 2 + 1) * 64];
+                 if (lo >= hi) {
+                     if (m_got > -1e29f || s_got != 0.0f) return "empty row bad stats";
+                     for (uint64_t j = 0; j < C; ++j) if (P.bf16()[(b * R + r) * C + j] != 0) return "empty row non-zero P";
+                     continue;
+                 }
+                 float m_want = -1e30f;
+                 for (int32_t j = lo; j < hi; ++j) m_want = std::max(m_want, scores.f32()[(b * R + r) * C + j]);
+                 if (std::fabs(m_got - m_want) > 1e-5f) return "m mismatch";
+                 double s_want = 0.0;
+                 for (int32_t j = lo; j < hi; ++j) s_want += std::exp(double(scores.f32()[(b * R + r) * C + j] - m_want));
+                 if (std::fabs(s_got - float(s_want)) > 1e-3f * float(s_want) + 1e-5f) return "s mismatch";
+                 for (uint64_t j = 0; j < C; j += 128) {
+                     for (uint64_t c = 0; c < 64; ++c) {
+                         uint64_t col_even = j + c, col_odd = j + 64 + c;
+                         float want_e = (int32_t(col_even) >= lo && int32_t(col_even) < hi) ? std::exp(scores.f32()[(b * R + r) * C + col_even] - m_want) : 0.f;
+                         float want_o = (int32_t(col_odd)  >= lo && int32_t(col_odd)  < hi) ? std::exp(scores.f32()[(b * R + r) * C + col_odd]  - m_want) : 0.f;
+                         uint16_t got_e = P.bf16()[(b * R + r) * C + j + 2 * c];
+                         uint16_t got_o = P.bf16()[(b * R + r) * C + j + 2 * c + 1];
+                         if (std::isnan(bf16_to_f32(got_e)) || std::isnan(bf16_to_f32(got_o))) return "NaN in P";
+                         if (bf16_ulps(got_e, f32_to_bf16(want_e)) > 4 || bf16_ulps(got_o, f32_to_bf16(want_o)) > 4) return "P mismatch";
+                     }
+                 }
+             }
+         }
+         return std::string();
+     }},
     // the check itself: the kernel compared with a reference that has a known error must fail, or the comparison is blind
     // to that error (the other weight form; the plain form with one rounding dropped; the unrounded sum normalised)
     {"check_is_sharp", [](Glue& g) {
@@ -1401,7 +1547,9 @@ int main(int argc, char** argv) {
                              {"GAUDIUM_MOEAR4EXP_ELF", "moe_ar4_expand_gaudi2.o"},
                              {"GAUDIUM_MOEAR2EXPD_ELF", "moe_ar2_expandd_gaudi2.o"},
                              {"GAUDIUM_MOEAR3EXPD_ELF", "moe_ar3_expandd_gaudi2.o"},
-                             {"GAUDIUM_MOEAR4EXPD_ELF", "moe_ar4_expandd_gaudi2.o"}};
+                             {"GAUDIUM_MOEAR4EXPD_ELF", "moe_ar4_expandd_gaudi2.o"},
+                             {"GAUDIUM_A128PREPP_G8Q4_ELF", "attn128_prepp_g8q4_gaudi2.o"},
+                             {"GAUDIUM_ASOFTPACK_ELF", "attn_softmax_pack_gaudi2.o"}};
     for (auto& e : elfs) setenv(e[0], (kdir + "/" + e[1]).c_str(), 1);
     gsim::g_kdir = kdir;
     gsim::Glue glue;

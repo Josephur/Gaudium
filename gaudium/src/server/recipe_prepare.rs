@@ -159,7 +159,7 @@ impl AppState {
                 ready,
                 s.active_requests,
                 s.waiting.iter().sum(),
-                self.lanes.sessions(),
+                self.lanes.sessions() + self.embeds.sessions(),
                 self.turn.blockers.load(Ordering::SeqCst),
                 s.idle_due,
                 turn_pending,

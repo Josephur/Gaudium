@@ -61,7 +61,7 @@ pub const KV_CHUNK: u64 = 4096;
 /// Maximum prefill tile width pre-planned into the activation scratch arena.
 pub const MAX_PREFILL_TILE: u64 = prefill::TILE_MAX;
 /// Minimum pre-planned shared workspace bytes so lazily compiled remainder tiles never need HBM allocs.
-const MIN_SHARED_WORKSPACE_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const MIN_SHARED_WORKSPACE_BYTES: u64 = 256 * 1024 * 1024;
 /// Reusable host pinned staging buffer size for chunked weight uploads.
 const STAGE_BUF_BYTES: usize = 64 * 1024 * 1024;
 
@@ -156,6 +156,12 @@ pub struct Qwen3Config {
     /// Requests served at once (`--parallel`): lanes with their own K/V rows, recurrent state
     /// and prefix table, decoded together in batched steps. 1 = one request at a time.
     pub lanes: u64,
+    /// Explicitly run in embedding mode (`--embeddings`).
+    pub embed_mode: bool,
+    /// Packed sequence batch budget (`--embed-batch`, `64..=4096`, default `512`).
+    pub embed_batch: u64,
+    /// Override embedding pooling strategy (`--pooling`).
+    pub embed_pooling: Option<crate::model_spec::PoolingType>,
     /// Optional shared slot populated if [`HpuDevice::drop`] fails to confirm clean teardown.
     pub teardown_err: Option<std::sync::Arc<std::sync::Mutex<Option<String>>>>,
 }
@@ -202,6 +208,9 @@ impl Qwen3Config {
             kv_calibrate: false,
 
             lanes: 1,
+            embed_mode: false,
+            embed_batch: crate::engine::embed::DEFAULT_EMBED_BATCH,
+            embed_pooling: None,
             teardown_err: None,
         }
     }
@@ -445,7 +454,7 @@ mod moe_rt;
 /// under the checkpoint names (`gguf::qwen35::open_store`). A GGUF model asked to draft with an
 /// MTP head that it neither carries nor finds beside it (`verified::qgm_has_head`) is refused
 /// here, before any device time.
-fn open_weights(
+pub(crate) fn open_weights(
     model: &std::path::Path,
     sc: Option<&spec::SpecConfig>,
     verbose: bool,
@@ -453,6 +462,18 @@ fn open_weights(
     if !crate::gguf::looks_like_gguf(model) {
         return SafetensorsStore::open(model).map_err(|e| format!("open safetensors: {e}"));
     }
+    let g = crate::gguf::Gguf::open(model).map_err(|e| format!("open GGUF: {e}"))?;
+    if crate::gguf::qwen3::is_family(&g) {
+        drop(g);
+        if sc.is_some_and(|sc| matches!(sc.method, spec::SpecMethod::Mtp { .. })) {
+            return Err(format!(
+                "--spec mtp: {} is a dense qwen3 GGUF with no MTP block",
+                model.display()
+            ));
+        }
+        return crate::gguf::qwen3::open_store(model, verbose);
+    }
+    drop(g);
     let (store, head) = crate::gguf::qwen35::open_store(model, verbose)?;
     if sc.is_some_and(|sc| matches!(sc.method, spec::SpecMethod::Mtp { .. }))
         && !crate::verified::qgm_has_head(head)
@@ -5786,7 +5807,7 @@ impl Qwen3Engine {
     }
 }
 
-fn select_exact_bindings(
+pub(crate) fn select_exact_bindings(
     recipe: &CompiledRecipe,
     pool: &BTreeMap<String, u64>,
 ) -> Result<BTreeMap<String, u64>, String> {
@@ -5805,7 +5826,7 @@ fn select_exact_bindings(
 
 /// Host-only itemised device-memory report and verified plan total of a Qwen3 / Qwen3.5 / Qwen3.8
 /// configuration (without opening the card).
-fn q3_align256(n: u64) -> u64 {
+pub(crate) fn q3_align256(n: u64) -> u64 {
     align_up(n.max(256), 256)
 }
 
@@ -6520,7 +6541,7 @@ fn hbm_plan_report_with(
     Ok((report, plan.planned_total))
 }
 
-fn is_kv_tensor(name: &str) -> bool {
+pub(crate) fn is_kv_tensor(name: &str) -> bool {
     name.ends_with("_kcache") || name.ends_with("_vcache") || name.ends_with("_vscale")
 }
 
