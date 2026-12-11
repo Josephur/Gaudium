@@ -1578,6 +1578,43 @@ pub(super) struct HostPle {
 }
 
 impl HostPle {
+    fn row_budget(memory: &crate::hostmem::HostMemory, bytes: u64) -> Option<crate::hostmem::Admitted> {
+        if !memory.limits_known() {
+            return None;
+        }
+        let available = memory.available();
+        // TODO(rusty-bends-overhaul): charge every rounded mapping and leave the default host cache budget available.
+        let spare = available.saturating_sub(crate::verified::hc_default_budget(available));
+        crate::hostmem::Admitted::ask(bytes, spare)
+    }
+
+    fn load_resident_if_fits(&mut self, live: &LiveReporter, verbose: bool) {
+        let Some(bytes) = self.tables.iter().try_fold(0u64, |sum, (_, table)| {
+            sum.checked_add(table.resident_bytes()?)
+        }) else {
+            return;
+        };
+        let memory = crate::hostmem::HostMemory::read();
+        let Some(mut budget) = Self::row_budget(&memory, bytes) else {
+            if verbose {
+                eprintln!("[gaudium] qwen4 PLE: using positioned reads; resident rows need {:.2} GiB", gib(bytes));
+            }
+            return;
+        };
+        live.set_phase("loading", "loading resident host PLE rows");
+        let start = Instant::now();
+        let result = self.tables.iter_mut().try_for_each(|(_, table)| table.load_resident(&mut budget));
+        if verbose {
+            match result {
+                Ok(()) => eprintln!(
+                    "[gaudium] qwen4 PLE: loaded {:.2} GiB of resident rows in {:.2}s",
+                    gib(bytes), start.elapsed().as_secs_f64()
+                ),
+                Err(e) => eprintln!("[gaudium] qwen4 PLE: using positioned reads for unloaded tables: {e}"),
+            }
+        }
+    }
+
     fn open(
         dir: &Path,
         store: &SafetensorsStore,
@@ -2644,7 +2681,7 @@ impl Qwen4Engine {
             .map_err(|e| format!("open safetensors in {}: {e}", cfg.model_dir.display()))?;
         let root = parse_json(&cfg_text).map_err(|e| format!("parse config.json: {e}"))?;
         let text_cfg = root.get("text_config").unwrap_or(&root);
-        let ple = HostPle::open(&cfg.model_dir, &store, text_cfg, &ple_layers, spec.n_layers)?;
+        let mut ple = HostPle::open(&cfg.model_dir, &store, text_cfg, &ple_layers, spec.n_layers)?;
 
         // kernels and their fingerprints, before SynapseAI is loaded
         let kenv = KernelEnv::configure_from_dir(&cfg.kernels_dir)?;
@@ -3785,6 +3822,10 @@ impl Qwen4Engine {
             }
         };
 
+        drop(store);
+        if let Some(p) = ple.as_mut() {
+            p.load_resident_if_fits(&live, cfg.verbose);
+        }
         full_tile.ensure_prepared_for(
             0,
             nch.min(Q4_QSA_CHUNKED_MAX_CHUNKS),
@@ -6515,6 +6556,15 @@ mod tests {
         assert!(spec_widths(&[8], 8).is_err());
         assert!(spec_widths(&[0, 3], 8).is_err());
         assert!(spec_widths(&[], 1).is_err());
+    }
+
+    #[test]
+    fn ple_residency_leaves_host_cache_room_and_requires_known_limits() {
+        let mut memory = crate::hostmem::HostMemory::of_host(1024);
+        assert_eq!(HostPle::row_budget(&memory, 768).unwrap().left(), 768);
+        assert!(HostPle::row_budget(&memory, 769).is_none());
+        memory.unread = Some("unknown limit".into());
+        assert!(HostPle::row_budget(&memory, 1).is_none());
     }
 
     #[test]

@@ -24,6 +24,7 @@ const PROT_WRITE: i32 = 2;
 const MAP_PRIVATE: i32 = 0x02;
 const MAP_ANONYMOUS: i32 = 0x20;
 const MADV_HUGEPAGE: i32 = 14;
+const MADV_NOHUGEPAGE: i32 = 15;
 
 unsafe extern "C" {
     fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64)
@@ -133,6 +134,13 @@ impl AnonMap {
             ptr: start as *mut u8,
             len,
         })
+    }
+
+    /// Request base pages before populating a sparse-access table. This avoids
+    /// synchronous huge-page compaction as a large admitted table is filled.
+    pub(crate) fn prefer_base_pages(&mut self) {
+        // SAFETY: the entire mapping is owned by this object and writable.
+        unsafe { madvise(self.ptr.cast(), self.len, MADV_NOHUGEPAGE) };
     }
 
     pub fn len(&self) -> usize {

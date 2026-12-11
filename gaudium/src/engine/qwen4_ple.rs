@@ -5,10 +5,9 @@
 //! tokens of its segment; an end-of-sequence token starts a new segment) into one row of each of
 //! `(ngram_size - 1) * heads_per_ngram` hash tables, and concatenates the rows into the token's
 //! `ple_embed_dim` vector. The tables are tens of GiB, sharded on rows over many safetensors
-//! tensors (`<prefix>.ngram_embedding.shard_<k>.weight`): this module never loads or maps them
-//! whole. It keeps one open file per safetensors file and reads each needed row with a positioned
-//! read (`pread`) at the offset the checkpoint header gives, so the host cost is the page cache
-//! the kernel can drop, never anonymous memory.
+//! tensors (`<prefix>.ngram_embedding.shard_<k>.weight`). An engine with sufficient host memory
+//! loads the rows into an admitted anonymous mapping after weight upload. Otherwise each lookup
+//! uses positioned reads from the checkpoint.
 //!
 //! The hash follows the model's definition: per-layer odd multipliers from a SplitMix64 stream
 //! seeded with `seed + 10007 * ple_layer_index`, head table sizes the consecutive primes after
@@ -31,35 +30,29 @@ use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 
-#[cfg(target_os = "linux")]
-fn advise_random(f: &File) {
-    const POSIX_FADV_RANDOM: i32 = 1;
-    extern "C" {
-        fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
-    }
-    // SAFETY: `f` is an open file descriptor; `posix_fadvise` is advisory-only.
-    let _ = unsafe { posix_fadvise(f.as_raw_fd(), 0, 0, POSIX_FADV_RANDOM) };
+#[repr(i32)]
+enum FileAdvice {
+    Random = 1,
+    Sequential = 2,
+    WillNeed = 3,
 }
 
 #[cfg(target_os = "linux")]
-fn advise_willneed(f: &File, offset: u64, len: u64) {
-    const POSIX_FADV_WILLNEED: i32 = 3;
+fn advise(f: &File, offset: u64, len: u64, advice: FileAdvice) {
     extern "C" {
         fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
     }
-    if let (Ok(off), Ok(l)) = (i64::try_from(offset), i64::try_from(len)) {
-        // SAFETY: `f` is an open file descriptor; `posix_fadvise` is advisory-only.
-        let _ = unsafe { posix_fadvise(f.as_raw_fd(), off, l, POSIX_FADV_WILLNEED) };
+    if let (Ok(off), Ok(len)) = (i64::try_from(offset), i64::try_from(len)) {
+        // SAFETY: the file remains open during this advisory call.
+        let _ = unsafe { posix_fadvise(f.as_raw_fd(), off, len, advice as i32) };
     }
 }
 
 #[cfg(not(target_os = "linux"))]
-fn advise_random(_f: &File) {}
-
-#[cfg(not(target_os = "linux"))]
-fn advise_willneed(_f: &File, _offset: u64, _len: u64) {}
+fn advise(_f: &File, _offset: u64, _len: u64, _advice: FileAdvice) {}
 
 use crate::core::qwen4::{resolve_q4_ple_shard, validate_q4_ple, validate_q4_ple_layer_id};
+use crate::hostmem::{Admitted, AnonMap};
 use crate::json::JsonValue;
 use crate::safetensors::{SafetensorsStore, TensorMeta};
 
@@ -339,6 +332,7 @@ pub struct Qwen4Ple {
     shard_rows: u64,
     shards: Vec<ShardRef>,
     files: Vec<File>,
+    resident: Option<AnonMap>,
     conv_state_len: u64,
 }
 
@@ -513,7 +507,7 @@ impl Qwen4Ple {
                 None => {
                     let f = File::open(dir.join(&m.shard_name))
                         .map_err(|e| format!("{}: {e}", m.shard_name))?;
-                    advise_random(&f);
+                    advise(&f, 0, 0, FileAdvice::Random);
                     files.push(f);
                     file_of.insert(m.shard_name.clone(), files.len() - 1);
                     files.len() - 1
@@ -536,6 +530,7 @@ impl Qwen4Ple {
             shard_rows,
             shards,
             files,
+            resident: None,
             conv_state_len,
         })
     }
@@ -563,6 +558,36 @@ impl Qwen4Ple {
     /// Rolling state length of the layer's dilated convolution, `(conv_k - 1) * ngram_size`.
     pub fn conv_state_len(&self) -> u64 {
         self.conv_state_len
+    }
+
+    /// All validated shard payloads in row order, including padding in the last shard.
+    fn table_bytes(&self) -> Option<usize> {
+        let rows = usize::try_from(self.shard_rows).ok()?.checked_mul(self.shards.len())?;
+        rows.checked_mul(self.head_dim)?
+            .checked_mul(self.dtype.size() as usize)
+            .filter(|&bytes| bytes > 0 && bytes <= isize::MAX as usize)
+    }
+
+    pub(super) fn resident_bytes(&self) -> Option<u64> {
+        self.table_bytes().map(|bytes| AnonMap::mapped_len(bytes as u64))
+    }
+
+    /// Publish the resident rows only after every read completes successfully.
+    pub(super) fn load_resident(&mut self, budget: &mut Admitted) -> Result<(), String> {
+        let bytes = self.table_bytes().ok_or("PLE table exceeds host address space")?;
+        let mut table = AnonMap::new(bytes as u64, budget)?;
+        table.prefer_base_pages();
+        let shard_bytes = bytes / self.shards.len();
+        let payloads = table.as_mut_slice()[..bytes].chunks_exact_mut(shard_bytes);
+        for (shard, dst) in self.shards.iter().zip(payloads) {
+            let file = &self.files[shard.file];
+            advise(file, 0, 0, FileAdvice::Sequential);
+            let result = file.read_exact_at(dst, shard.offset);
+            advise(file, 0, 0, FileAdvice::Random);
+            result.map_err(|e| format!("read PLE shard at byte {}: {e}", shard.offset))?;
+        }
+        self.resident = Some(table);
+        Ok(())
     }
 
     /// Open checkpoint files (one per safetensors file holding a shard).
@@ -605,6 +630,19 @@ impl Qwen4Ple {
         let rows = self.ngram_rows(ctx, tokens);
         let head_bytes = self.head_dim * 2;
         let row_bytes = self.head_dim * self.dtype.size() as usize;
+        if let Some(table) = &self.resident {
+            for (&row, dst) in rows.iter().zip(out.chunks_exact_mut(head_bytes)) {
+                // TODO(rusty-bends-overhaul): validated equal-sized shards concatenate in global row order.
+                resolve_q4_ple_shard(row, self.split_parts, self.shard_rows)?;
+                let at = row as usize * row_bytes;
+                let raw = &table.as_slice()[at..at + row_bytes];
+                match self.dtype {
+                    RowDtype::Bf16 => dst.copy_from_slice(raw),
+                    RowDtype::F32 => f32_row_to_bf16(raw, dst),
+                }
+            }
+            return Ok(());
+        }
         if tokens.len() <= 8 || rows.len() <= 32 {
             // Keep short verify blocks on the decode thread. Issue readahead first so the kernel
             // queues their page reads concurrently, then read each row.
@@ -614,7 +652,7 @@ impl Qwen4Ple {
                     resolve_q4_ple_shard(row, self.split_parts, self.shard_rows)?;
                 let s = self.shards[shard as usize];
                 let at = s.offset + in_shard * row_bytes as u64;
-                advise_willneed(&self.files[s.file], at, row_bytes as u64);
+                advise(&self.files[s.file], at, row_bytes as u64, FileAdvice::WillNeed);
                 locs.push((row, shard, s.file, at));
             }
             let mut f32_buf = if self.dtype == RowDtype::F32 {
@@ -670,7 +708,7 @@ impl Qwen4Ple {
                 s.spawn(move || {
                     for &ui in idx_chunk {
                         let (_, _, file, at) = uniq_ref[ui];
-                        advise_willneed(&self.files[file], at, row_bytes as u64);
+                        advise(&self.files[file], at, row_bytes as u64, FileAdvice::WillNeed);
                     }
                     let mut f32_buf = if self.dtype == RowDtype::F32 {
                         vec![0u8; row_bytes]
@@ -722,11 +760,7 @@ impl Qwen4Ple {
                 self.files[file]
                     .read_exact_at(f32_buf, at)
                     .map_err(|e| format!("PLE row {row} (shard {shard}): {e}"))?;
-                for (d, c) in dst.chunks_exact_mut(2).zip(f32_buf.chunks_exact(4)) {
-                    let b = f32_to_bf16(f32::from_le_bytes(c.try_into().unwrap())).to_le_bytes();
-                    d[0] = b[0];
-                    d[1] = b[1];
-                }
+                f32_row_to_bf16(f32_buf, dst);
                 Ok(())
             }
         }
@@ -768,6 +802,12 @@ impl Qwen4Ple {
         self.lookup_bf16(ctx, tokens, out)?;
         ctx.advance(tokens);
         Ok(())
+    }
+}
+
+fn f32_row_to_bf16(src: &[u8], dst: &mut [u8]) {
+    for (d, c) in dst.chunks_exact_mut(2).zip(src.chunks_exact(4)) {
+        d.copy_from_slice(&f32_to_bf16(f32::from_le_bytes(c.try_into().unwrap())).to_le_bytes());
     }
 }
 
@@ -1130,7 +1170,7 @@ mod tests {
 
     /// A checkpoint of the tiny config's table: `parts` equal shards over two files, with or
     /// without the derived buffers.
-    fn write_checkpoint(dir: &Path, cfg: &PleConfig, with_buffers: bool) -> SafetensorsStore {
+    fn write_checkpoint(dir: &Path, cfg: &PleConfig, with_buffers: bool, dtype: RowDtype) -> SafetensorsStore {
         let heads = cfg.ngram_heads();
         let head_dim = cfg.ple_embed_dim / heads;
         let (sizes, offsets, total) = head_layout(cfg.ngram_vocab_size_base, 0, heads);
@@ -1142,12 +1182,16 @@ mod tests {
             let mut bytes = Vec::new();
             for r in k * rows..(k + 1) * rows {
                 for c in 0..head_dim {
-                    bytes.extend_from_slice(&cell(r, c).to_le_bytes());
+                    let val = cell(r, c);
+                    match dtype {
+                        RowDtype::Bf16 => bytes.extend_from_slice(&val.to_le_bytes()),
+                        RowDtype::F32 => bytes.extend_from_slice(&((u32::from(val) << 16) | 0x8000).to_le_bytes()),
+                    }
                 }
             }
             files[(k % 2) as usize].push((
                 format!("{PREFIX}.ngram_embedding.shard_{k}.weight"),
-                "BF16",
+                match dtype { RowDtype::Bf16 => "BF16", RowDtype::F32 => "F32" },
                 vec![rows, head_dim],
                 bytes,
             ));
@@ -1194,15 +1238,31 @@ mod tests {
     fn lookups_read_the_hashed_rows_from_the_shards() {
         let cfg = tiny_cfg();
         let dir = temp_dir("read");
-        let store = write_checkpoint(&dir, &cfg, true);
+        let store = write_checkpoint(&dir, &cfg, true, RowDtype::Bf16);
         assert_eq!(find_ple_embedding_prefixes(&store), [PREFIX]);
-        let ple = Qwen4Ple::open(&dir, &store, PREFIX, &cfg, 0).unwrap();
+        let mut ple = Qwen4Ple::open(&dir, &store, PREFIX, &cfg, 0).unwrap();
         assert_eq!(ple.open_files(), 2);
+        let stored_bytes: u64 = store.names()
+            .into_iter()
+            .filter(|name| name.contains(".ngram_embedding.shard_"))
+            .map(|name| store.get(name).unwrap().nbytes as u64)
+            .sum();
+        assert_eq!(ple.table_bytes().unwrap() as u64, stored_bytes);
         assert_eq!(ple.conv_state_len(), 9);
         let seq = stream(40, 7);
         let mut ctx = PleContext::new(&cfg);
         let mut out = vec![0u16; seq.len() * 8];
         ple.lookup_bf16(&ctx, &seq, &mut out).unwrap();
+        let bytes = ple.resident_bytes().unwrap();
+        let mut too_small = Admitted::ask(bytes - 1, bytes).unwrap();
+        assert!(ple.load_resident(&mut too_small).is_err());
+        assert!(ple.resident.is_none());
+        let mut budget = Admitted::ask(bytes, bytes).unwrap();
+        ple.load_resident(&mut budget).unwrap();
+        assert_eq!(budget.left(), 0);
+        let mut resident = vec![0; out.len()];
+        ple.lookup_bf16(&ctx, &seq, &mut resident).unwrap();
+        assert_eq!(resident, out);
         let rows = ple.ngram_rows(&ctx, &seq);
         assert_eq!(rows, reference_rows(&cfg, &[EOS, EOS], &seq));
         for (k, &row) in rows.iter().enumerate() {
@@ -1225,11 +1285,11 @@ mod tests {
     fn a_checkpoint_that_disagrees_with_the_config_is_refused() {
         let cfg = tiny_cfg();
         let dir = temp_dir("bad");
-        let store = write_checkpoint(&dir, &cfg, false);
+        let store = write_checkpoint(&dir, &cfg, false, RowDtype::Bf16);
         // without the derived buffers the derived values serve
         assert!(Qwen4Ple::open(&dir, &store, PREFIX, &cfg, 0).is_ok());
         // stored buffers of another layer index disagree
-        let store = write_checkpoint(&dir, &cfg, true);
+        let store = write_checkpoint(&dir, &cfg, true, RowDtype::Bf16);
         let err = Qwen4Ple::open(&dir, &store, PREFIX, &cfg, 1).err().unwrap();
         assert!(err.contains("layer_multipliers"), "{err}");
         // another shard count
@@ -1275,6 +1335,24 @@ mod tests {
         let (_, _, total) = head_layout(10_000_000, 0, 16);
         let padded = total.div_ceil(512) * 512;
         assert_eq!(padded % 128, 0);
+    }
+
+    #[test]
+    fn resident_f32_shards_preserve_positioned_read_rounding() {
+        let cfg = tiny_cfg();
+        let dir = temp_dir("resident-f32");
+        let store = write_checkpoint(&dir, &cfg, true, RowDtype::F32);
+        let mut table = Qwen4Ple::open(&dir, &store, PREFIX, &cfg, 0).unwrap();
+        let ctx = PleContext::new(&cfg);
+        let tokens = stream(40, 7);
+        let mut expected = vec![0; tokens.len() * cfg.ple_embed_dim as usize];
+        table.lookup_bf16(&ctx, &tokens, &mut expected).unwrap();
+        let bytes = table.resident_bytes().unwrap();
+        table.load_resident(&mut Admitted::ask(bytes, bytes).unwrap()).unwrap();
+        let mut got = vec![0; expected.len()];
+        table.lookup_bf16(&ctx, &tokens, &mut got).unwrap();
+        assert_eq!(got, expected);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
