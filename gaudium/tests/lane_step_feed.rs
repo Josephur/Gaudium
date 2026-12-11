@@ -84,3 +84,64 @@ fn every_lane_engine_reports_its_requests_launches() {
     assert!(checked >= 5, "only {checked} lane engine files found under {}", root.display());
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
+
+/// Every engine file that populates non-zero `reused_tokens` must also report cached prompt rows
+/// mid-stream: `set_cached(` for single-stream engines and `LaneOut::PromptCached(` for lane
+/// engines (and `generate_in_lane` in `engine/mod.rs` forwards `prompt_cached` for serial lanes).
+#[test]
+fn every_engine_with_prefix_reuse_reports_prompt_cached() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/engine");
+    let mut files = Vec::new();
+    engine_files(&root, &mut files);
+    files.sort();
+    let mut checked_single = 0;
+    let mut checked_lanes = 0;
+    let mut problems = Vec::new();
+    for f in &files {
+        let name = f.strip_prefix(&root).unwrap().display().to_string();
+        if name.ends_with("_tests.rs") || name == "mock.rs" {
+            continue;
+        }
+        let src = fs::read_to_string(f).unwrap();
+        let code = non_test(&src);
+        if name == "mod.rs" {
+            if !code.contains("LaneOut::PromptCached(") {
+                problems.push(
+                    "mod.rs: generate_in_lane does not forward prompt_cached via LaneOut::PromptCached"
+                        .to_string(),
+                );
+            }
+            continue;
+        }
+        let assigns_nonzero_reused = code.lines().any(|l| {
+            let t = l.trim();
+            !t.starts_with("//")
+                && (t.contains("reused_tokens = ") || t.contains("reused_tokens:"))
+                && !t.contains("reused_tokens: 0")
+                && !t.contains("reused_tokens = 0")
+                && !t.contains("pub reused_tokens:")
+        });
+        if !assigns_nonzero_reused {
+            continue;
+        }
+        if code.contains("LaneOut::Started {") {
+            checked_lanes += 1;
+            if !code.contains("LaneOut::PromptCached(") {
+                problems.push(format!(
+                    "{name}: reports reused_tokens in lanes without emitting LaneOut::PromptCached"
+                ));
+            }
+        } else {
+            checked_single += 1;
+            if !code.contains("set_cached(") {
+                problems.push(format!(
+                    "{name}: reports reused_tokens without calling live.set_cached"
+                ));
+            }
+        }
+    }
+    // qwen3 + inkling2 (both single-stream and lanes)
+    assert!(checked_single >= 2, "only {checked_single} single-stream prefix-reuse engines found");
+    assert!(checked_lanes >= 2, "only {checked_lanes} lane prefix-reuse engines found");
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}

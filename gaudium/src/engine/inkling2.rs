@@ -5708,6 +5708,9 @@ impl Inkling2Engine {
 
         // reuse: where the prefill starts (0: nothing is taken over)
         let (start, prefix_common) = self.reuse_begin(prompt_ids, params.cache_prompt)?;
+        if start > 0 {
+            self.live.set_cached(start as u64);
+        }
 
         // ---- PREFILL ----
         let (mut first_tok, recipe_ms) = if self.step_prefill {

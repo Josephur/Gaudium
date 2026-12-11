@@ -82,6 +82,9 @@ pub enum LaneOut {
     /// The request entered lane `lane`: its prefill starts now. `steps`: the engine reports the
     /// request's decode launches (`Step`); without them a reader can not tell launches apart.
     Started { lane: usize, steps: bool },
+    /// Prompt tokens the lane took over from a held prefix (not prefilled), reported once the
+    /// prefix plan is known and before the first token.
+    PromptCached(u64),
     /// A generated token, in order.
     Token(i32),
     /// One decode launch of the request (the lane's own share of a batched step): the decode
@@ -167,9 +170,15 @@ pub fn generate_in_lane<E: GenEngine + ?Sized>(
     let shared = Arc::new(Mutex::new(std::mem::replace(out, Box::new(|_| {}))));
     if let Some(h) = &feed {
         let o = Arc::clone(&shared);
+        let mut cached_sent = 0u64;
         h.set_launch_sink(Some(Box::new(move |ev| {
+            let mut out = o.lock().unwrap_or_else(|e| e.into_inner());
+            if ev.prompt_cached > cached_sent {
+                cached_sent = ev.prompt_cached;
+                out(LaneOut::PromptCached(cached_sent));
+            }
             if ev.kind == crate::live_report::LaunchKind::Step {
-                (o.lock().unwrap_or_else(|e| e.into_inner()))(LaneOut::Step {
+                out(LaneOut::Step {
                     emitted: ev.launch_emitted,
                     drafted: ev.launch_drafted,
                     accepted: ev.launch_accepted,

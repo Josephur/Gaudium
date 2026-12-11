@@ -2380,6 +2380,12 @@ fn start_lane(eng: &mut Inkling2Engine, lane: usize, job: LaneJob) -> Result<Opt
             return Ok(None);
         }
     };
+    if start > 0 {
+        if live_alone(eng) {
+            eng.live.set_cached(start as u64);
+        }
+        out(LaneOut::PromptCached(start as u64));
+    }
     let is_cancelled = || cancel.load(Ordering::Relaxed) || breaker.as_ref().is_some_and(|b| b.ended());
     let pre = eng.prefill_tiles(&prompt, start, &params, &is_cancelled);
     let mut run = Run {
