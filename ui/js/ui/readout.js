@@ -4,7 +4,7 @@
 import { html, cx } from './h.js';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { methodInfo, familyAt, familyName, fmt1, fmt2, fmtInt, fmtMs, fmtPct, fmtGBs, reuseSource, waterfallSummary, noStepRecord } from '../lib/stats.js';
-import { queueLine } from '../lib/card.js';
+import { queueLine, busyInfo } from '../lib/card.js';
 import { placementOf, isSpeculative, mtpHeadLabel } from '../lib/model.js';
 
 const HBM_SPEC = 2450, HBM_BEST = 2240;   // GB/s: Gaudi 2 HBM2E spec (tier B) and the best measured on this card (docs/profiling.md)
@@ -235,6 +235,7 @@ export function WarmUp({ engine, receivedAt, now }) {
   const st = engine ? engine.state : 'unknown';
   const elapsed = engine ? (engine.state_for_s || 0) + Math.max(0, (now - (receivedAt || now)) / 1000) : 0;
   const expect = (engine && engine.expected_ready_s) || 36;
+  const bi = busyInfo(engine, receivedAt, now);
   let title, body, pct = null;
   if (st === 'parked') { title = 'Taking the card'; body = 'The engine is parked: it gave the card to other jobs while the chat was idle. It is being started for this message.'; }
   else if (st === 'queued') {
@@ -243,9 +244,11 @@ export function WarmUp({ engine, receivedAt, now }) {
     title = holder ? `Waiting for the card: ${holder} has it` : 'Waiting for the card';
     body = line ? `${line} This message runs as soon as it is this server's turn and the engine has started; the job that has the card is not interrupted.` : holder ? `Another job holds the Gaudi 2. This message runs as soon as it releases the card${engine.waiting_jobs ? ` (${engine.waiting_jobs} job${engine.waiting_jobs > 1 ? 's' : ''} in the queue)` : ''}, then the engine takes about ${Math.round(expect)} s to start.` : `The card queue is handing the card over. Then the engine starts, about ${Math.round(expect)} s.`;
   } else if (st === 'loading') {
-    title = 'Warming up the card';
-    body = `Loading the weights and compiled recipes onto the Gaudi 2. A start takes about ${Math.round(expect)} s with the checkpoint in the page cache (about 3 min from disk).`;
-    pct = Math.min(97, (100 * elapsed) / Math.max(1, expect));
+    title = bi && bi.kind === 'compile' ? 'Warming up · compiling recipe' : 'Warming up the card';
+    body = bi && bi.kind === 'compile'
+      ? bi.body
+      : `Loading the weights and compiled recipes onto the Gaudi 2. A start takes about ${Math.round(expect)} s with the checkpoint in the page cache (about 3 min from disk).`;
+    pct = bi && bi.kind === 'compile' ? null : Math.min(97, (100 * elapsed) / Math.max(1, expect));
   } else if (st === 'stopping') { title = 'The engine is stopping'; body = 'It is handing the card back; this message starts it again right after.'; }
   else if (st === 'failed') { title = 'The engine failed'; body = (engine && engine.last_error) || 'See gaudium-serve log.'; }
   else { title = 'Sending'; body = 'Waiting for the server.'; }
@@ -253,7 +256,7 @@ export function WarmUp({ engine, receivedAt, now }) {
     <div class="warm-head"><span class=${cx('dot', st === 'failed' ? 'bad' : 'warn', st !== 'failed' && 'pulse')}></span>${title}</div>
     <p>${body}</p>
     <div class=${cx('progress', pct == null && 'indet')}><div style=${pct == null ? '' : `width:${pct}%`}></div></div>
-    <div class="mono">${st} · ${fmtInt(elapsed)} s${st === 'loading' ? ` of ~${Math.round(expect)} s` : ''}${engine && engine.mock ? ' · mock card' : ''}</div>
+    <div class="mono">${st} · ${fmtInt(elapsed)} s${st === 'loading' && !(bi && bi.kind === 'compile') ? ` of ~${Math.round(expect)} s` : ''}${bi ? ` · ${bi.short} (${fmtInt(bi.elapsed)} s)` : ''}${engine && engine.mock ? ' · mock card' : ''}</div>
   </section>`;
 }
 

@@ -19,6 +19,7 @@ import { forkPrefixForToken } from './lib/xray.js';
 import { finalStats, methodInfo, setDfName, fmtInt, contextUsed, mergeWaterfall } from './lib/stats.js';
 import { advertisedMethods, methodPlanFor, requestMethodSettings } from './lib/methods.js';
 import { modelDesc, modelFacts, precisionShort, hasDrafter, dfFamilyName, effortLevels, effortFor, expertsSplit, engineStatus } from './lib/model.js';
+import { busyInfo } from './lib/card.js';
 import { reserveTokens, compactPercent, projection, summaryMaxTokens, usedLive, estimateMessages, estimateText, longestText, elideMessage, setVisionLimits } from './lib/context.js';
 import { setAudioLimits } from './lib/audio.js';
 import { visionLimits } from './lib/media.js';
@@ -257,7 +258,7 @@ function finishSegment(seg, live, mindInfo) {
 async function streamPass(st, convId, targetId, body, { kind = null, compacted = 0, canCompact = true, initialSeg = null } = {}) {
   const signal = st.abort.signal;
   const mark = (g) => { if (g && kind) { g.kind = kind; g.prefill = SUMMARY_PREFILL; g.compacted = compacted; } return g; };
-  st.seg = mark(initialSeg || newSegment()); st.started = false; st.switchStep = null; st.rec = null; st.sections = null; st.phase = 'sending'; st.kind = kind; bump();
+  st.seg = mark(initialSeg || newSegment()); st.started = false; st.switchStep = null; st.rec = null; st.sections = null; st.job = null; st.jobExact = false; st.phase = 'sending'; st.kind = kind; bump();
   let seg = null, err = null;
   try {
     seg = await api.streamChat(body, {
@@ -265,6 +266,7 @@ async function streamPass(st, convId, targetId, body, { kind = null, compacted =
       initialSeg: st.seg,
       onUpdate: (g, res) => {
         mark(g); st.seg = g; st.started = true;
+        if (!st.jobExact && g.id && jobById.has(g.id)) { st.job = jobById.get(g.id); st.jobExact = true; }
         const inR = !!g.reasoning && !g.content && !g.toolCalls.length;
         if (st.inReasoning && !inR && g.reasoning && g.reasoningMs == null && g.firstTokenAt != null) g.reasoningMs = performance.now() - g.firstTokenAt;
         st.inReasoning = inR;
@@ -294,7 +296,7 @@ async function streamPass(st, convId, targetId, body, { kind = null, compacted =
     delete fin.prefill;
     mutate(convId, (c, m) => ({ messages: update(m, targetId, (n) => ({ segments: [...(n.segments || []), fin] })) }));
   }
-  if (hasAny && !hasDecodeProfile(st.rec)) pendingLive = { convId, msgId: targetId, seg: segIndex, job: st.job, until: Date.now() + 6000 };   // the engine's final record may land after the reply
+  if (hasAny && (st.job != null || !hasDecodeProfile(st.rec))) pendingLive = { convId, msgId: targetId, seg: segIndex, job: st.job, until: Date.now() + 6000 };   // the engine's final record may land after the reply
   if (seg && seg.firstTokenAt != null) st.prevSeg = seg;   // the docked readout keeps this turn's numbers while tools run
   st.seg = newSegment(); st.kind = null;
   return { seg, aborted, segIndex, hasAny, overflow: !!(seg && seg.error && seg.error.overflow) };
@@ -671,7 +673,8 @@ async function loadProps() {
 }
 let events = null;
 const hasDecodeProfile = (r) => !!(r && r.profile && r.profile.hbm);
-let pendingLive = null;   // {convId, msgId, seg, job, until}: a finished reply without a profile yet
+let pendingLive = null;   // {convId, msgId, seg, job, until}: a finished reply awaiting its final profile
+const jobById = new Map();   // req_id -> job number from `request` events (bounded)
 function onEvent(ev) {
   const st = S().streaming;
   switch (ev.type) {
@@ -689,9 +692,10 @@ function onEvent(ev) {
       // a record counts for a reply only when it carries the decode profile (HBM flow, step split): the prefill-phase record, and the
       // record of the background turn re-render that follows a reply, have a prefill-only profile and used to overwrite the good one
       if (st && ev.record && (st.job == null || ev.job === st.job) && (hasDecodeProfile(ev.record) || !hasDecodeProfile(st.rec))) { st.rec = ev.record; bump(); }
-      else if (pendingLive && hasDecodeProfile(ev.record) && (pendingLive.job == null || ev.job === pendingLive.job) && Date.now() < pendingLive.until) {   // the engine's record arrived after the reply ended
-        const p = pendingLive; pendingLive = null;
-        mutate(p.convId, (c, m) => ({ messages: update(m, p.msgId, (n) => ({ segments: n.segments.map((g, i) => (i === p.seg && !hasDecodeProfile(g.live) ? { ...g, live: ev.record } : g)) })) }), { now: false });
+      else if (pendingLive && hasDecodeProfile(ev.record) && (pendingLive.job == null || ev.job === pendingLive.job) && Date.now() < pendingLive.until) {   // the engine's final record arrived after [DONE]
+        const p = pendingLive;
+        if (ev.final || !hasDecodeProfile(st && st.rec)) pendingLive = null;
+        mutate(p.convId, (c, m) => ({ messages: update(m, p.msgId, (n) => ({ segments: n.segments.map((g, i) => (i === p.seg && (ev.final || !hasDecodeProfile(g.live)) ? { ...g, live: ev.record } : g)) })) }), { now: false });
       }
       break;
     case 'switch': if (st && (st.job == null || ev.job === st.job)) { st.switchStep = ev.step; bump(); } break;
@@ -699,7 +703,16 @@ function onEvent(ev) {
     case 'sections': if (st && (st.job == null || ev.job === st.job)) { st.sections = ev; bump(); } break;
     // the launch waterfall's new frames (docs/flight-recorder.md): kept with the ones before, newest last
     case 'waterfall': set({ waterfall: mergeWaterfall(S().waterfall, ev) }); break;
-    case 'request': if (st && !ev.background && (ev.phase === 'queued' || ev.phase === 'prefill')) st.job = ev.job; break;
+    case 'request':
+      if (ev.id && ev.job != null) {
+        jobById.set(ev.id, ev.job);
+        if (jobById.size > 32) jobById.delete(jobById.keys().next().value);
+      }
+      if (st && !ev.background) {
+        if (ev.id && st.seg && st.seg.id === ev.id) { st.job = ev.job; st.jobExact = true; }
+        else if (!st.jobExact && st.job == null && (ev.phase === 'queued' || ev.phase === 'prefill')) { st.job = ev.job; }
+      }
+      break;
     default: break;
   }
 }
@@ -726,7 +739,7 @@ export async function boot() {
   onLibsReady(() => set({ tick: S().tick + 1, libs: (S().libs || 0) + 1 }));
   const mq = window.matchMedia('(prefers-color-scheme: dark)');
   mq.addEventListener('change', () => set({ themeKey: effectiveDark() ? 'd' : 'l' }));
-  setInterval(() => { if (S().streaming || (S().engine && S().engine.state !== 'ready') || S().dialog === 'card') set({ now: Date.now() }); }, 1000);
+  setInterval(() => { if (S().streaming || (S().engine && (S().engine.state !== 'ready' || S().engine.busy)) || S().dialog === 'card') set({ now: Date.now() }); }, 1000);
   document.addEventListener('click', (e) => {   // code-block copy buttons (rendered markdown)
     const b = e.target.closest && e.target.closest('[data-copy]'); if (!b) return;
     const code = b.closest('.code').querySelector('code');
@@ -773,11 +786,15 @@ function CardPill({ engine, hello, events, onClick, now, engineAt, precision }) 
   const e = engine || {};
   const st = e.state || (events === 'error' ? 'offline' : 'connecting');
   const elapsed = Math.round((e.state_for_s || 0) + Math.max(0, (now - (engineAt || now)) / 1000));
-  const text = { ready: e.mock && !e.available ? 'mock replay' : 'card ready', parked: 'card parked', queued: 'waiting for the card', loading: `warming up ${elapsed} s`, stopping: 'releasing the card', failed: 'engine failed', offline: 'no event stream', connecting: 'connecting' }[st] || st;
-  const cls = st === 'ready' ? 'ok' : st === 'failed' || st === 'offline' ? 'bad' : 'warn';
-  return html`<button class="cardpill" onClick=${onClick} title="Engine & Model (Ctrl+Shift+G)">
-    <span class=${cx('dot', cls, (st === 'queued' || st === 'loading' || st === 'stopping') && 'pulse')}></span>
-    <span class="label">${text}</span>${precision && st === 'ready' ? html`<span class="mono">${precision}</span>` : null}
+  const bi = busyInfo(engine, engineAt, now);
+  const text = bi && st === 'ready'
+    ? `${bi.kind === 'compile' ? 'compiling' : 'busy'} ${Math.round(bi.elapsed)} s`
+    : ({ ready: e.mock && !e.available ? 'mock replay' : 'card ready', parked: 'card parked', queued: 'waiting for the card', loading: `warming up ${elapsed} s`, stopping: 'releasing the card', failed: 'engine failed', offline: 'no event stream', connecting: 'connecting' }[st] || st);
+  const cls = bi && st === 'ready' ? 'warn' : st === 'ready' ? 'ok' : st === 'failed' || st === 'offline' ? 'bad' : 'warn';
+  const title = bi ? `${bi.headline}: ${bi.recipe} (${Math.round(bi.elapsed)} s) — click for details` : 'Engine & Model (Ctrl+Shift+G)';
+  return html`<button class="cardpill" onClick=${onClick} title=${title}>
+    <span class=${cx('dot', cls, (st === 'queued' || st === 'loading' || st === 'stopping' || !!bi) && 'pulse')}></span>
+    <span class="label">${text}</span>${precision && st === 'ready' && !bi ? html`<span class="mono">${precision}</span>` : null}
   </button>`;
 }
 

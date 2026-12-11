@@ -3286,7 +3286,7 @@ fn apply_spec(
         live_kept += kept;
         if drafted > 0 {
             if let Some(p) = run.policy.as_mut() {
-                p.observe(drafted, kept as usize, 0.0);
+                p.observe_acceptance(drafted, kept as usize);
             }
         }
         run.observe_cancel();
