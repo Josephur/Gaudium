@@ -1357,31 +1357,51 @@ pub(crate) fn append_moe_sublayer_with(
                 align,
                 Q4_TPC_MOE_VLM_CAP,
             );
-        let use_mme_wave = gb.mme_wave()
+        let use_mme_wave_bf16 = gb.mme_wave()
             && !fp8_routed
-            && !keep_cal
             && wpfx.starts_with('L')
             && crate::engine::mme_moe::mme_wave_bf16_eligible(spec, true, keep_cal, t);
-        if use_mme_wave {
+        let use_mme_wave_fp8 = gb.mme_wave()
+            && fp8_routed
+            && wpfx.starts_with('L')
+            && crate::engine::mme_moe::mme_wave_fp8_eligible(spec, true, keep_cal, t);
+        if use_mme_wave_bf16 || use_mme_wave_fp8 {
             let sr = buf(gb, format!("{lpfx}mlp_sr"), SynDataType::Bf16, &[hid, t]);
             let meta_idx = trunk_layer(wpfx).unwrap_or(0) as u64;
             let dense_mme_before = layer_node_start
                 .map(|start| gb.mme_nodes_since(start))
                 .unwrap_or_default();
-            crate::engine::mme_moe::append_wave_moe_bf16(
-                gb,
-                spec,
-                h2,
-                rid,
-                rw,
-                mo,
-                sr,
-                wpfx,
-                lpfx,
-                t,
-                meta_idx,
-                &dense_mme_before,
-            );
+            if use_mme_wave_fp8 {
+                crate::engine::mme_moe::append_wave_moe_fp8(
+                    gb,
+                    spec,
+                    h2,
+                    rid,
+                    rw,
+                    mo,
+                    sr,
+                    wpfx,
+                    lpfx,
+                    t,
+                    meta_idx,
+                    &dense_mme_before,
+                );
+            } else {
+                crate::engine::mme_moe::append_wave_moe_bf16(
+                    gb,
+                    spec,
+                    h2,
+                    rid,
+                    rw,
+                    mo,
+                    sr,
+                    wpfx,
+                    lpfx,
+                    t,
+                    meta_idx,
+                    &dense_mme_before,
+                );
+            }
             mo = sr;
         } else if use_tpc_idx {
             let sr = buf(gb, format!("{lpfx}mlp_sr"), SynDataType::Bf16, &[hid, t]);

@@ -195,7 +195,7 @@ pub fn qwen4_required_elfs_for_mode(
         }
     }
     if mme_wave {
-        for &e in crate::engine::mme_moe::MME_WAVE_BF16_ELFS {
+        for &e in crate::engine::mme_moe::mme_wave_required_elfs(spec) {
             if !elfs.contains(&e) {
                 elfs.push(e);
             }
@@ -2351,7 +2351,7 @@ pub fn build_q4_prefill_gdn_layer_graph_mode(
         ""
     };
     let mme_wave =
-        mme_wave && crate::engine::mme_moe::mme_wave_bf16_eligible(spec, true, keep_cal, t);
+        mme_wave && crate::engine::mme_moe::mme_wave_eligible(spec, true, keep_cal, t);
     let wave_tag = if mme_wave { "_mmew" } else { "" };
     let mut gb = GraphBuilder::new(format!("g_q4_pf_gdn{mme_tag}_T{t}{tag}{wave_tag}"));
     gb.set_fp8_weights(spec.fp8_weights);
@@ -2457,7 +2457,7 @@ pub fn build_q4_prefill_qsa_layer_graph_mode(
         ""
     };
     let mme_wave =
-        mme_wave && crate::engine::mme_moe::mme_wave_bf16_eligible(spec, true, keep_cal, t);
+        mme_wave && crate::engine::mme_moe::mme_wave_eligible(spec, true, keep_cal, t);
     let wave_tag = if mme_wave { "_mmew" } else { "" };
     let mut gb = GraphBuilder::new(format!("g_q4_pf_qsa{qsa_tag}_T{t}_C{nch}{tag}{wave_tag}"));
     gb.set_fp8_weights(spec.fp8_weights);

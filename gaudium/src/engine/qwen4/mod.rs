@@ -741,7 +741,17 @@ impl Q4Plan {
     /// Checks that every layer's planned FP8 routed expert tensors (`EW12`+`EW3`) and scale
     /// tensors (`EW12_scale`+`EW3_scale`+`EW_int_sa`) match the verified byte extents
     /// (`verified::q4_fp8_expert_bytes`, `verified::q4_fp8_expert_scale_bytes`).
+    #[cfg(test)]
     fn validate_fp8_experts(&self, spec: &ModelSpec, keep_cal: bool) -> Result<(), String> {
+        self.validate_fp8_experts_with(spec, keep_cal, true)
+    }
+
+    fn validate_fp8_experts_with(
+        &self,
+        spec: &ModelSpec,
+        keep_cal: bool,
+        expect_int_sa: bool,
+    ) -> Result<(), String> {
         let mode = crate::verified::q4_routed_moe_mode(
             spec.moe_routed,
             spec.fp8_weights,
@@ -757,10 +767,11 @@ impl Q4Plan {
             spec.n_experts,
         )
         .ok_or_else(|| "qwen4: FP8 routed expert byte extent overflows u64".to_owned())?;
-        let want_s = crate::verified::q4_fp8_expert_scale_bytes(
+        let want_s = crate::verified::mw_fp8_expert_scale_bytes(
             spec.hidden,
             spec.moe_intermediate,
             spec.n_experts,
+            expect_int_sa,
         )
         .ok_or_else(|| "qwen4: FP8 routed expert scale extent overflows u64".to_owned())?;
         for l in 0..spec.n_layers as usize {
@@ -786,9 +797,15 @@ impl Q4Plan {
                 .get(&format!("L{l}_EW_int_sa"))
                 .copied()
                 .unwrap_or(0);
-            if s12.saturating_add(s3).saturating_add(si) != want_s {
+            if expect_int_sa {
+                if s12.saturating_add(s3).saturating_add(si) != want_s {
+                    return Err(format!(
+                        "qwen4: layer {l} FP8 routed expert scales {s12}+{s3}+{si} != verified extent {want_s}"
+                    ));
+                }
+            } else if si != 0 || s12.saturating_add(s3) != want_s {
                 return Err(format!(
-                    "qwen4: layer {l} FP8 routed expert scales {s12}+{s3}+{si} != verified extent {want_s}"
+                    "qwen4: layer {l} FP8 Wave MME expert scales {s12}+{s3} (si={si}) != verified extent {want_s}"
                 ));
             }
         }
@@ -1005,7 +1022,8 @@ impl Q4LoadGraphs {
             plan.add_model_graph(fg);
         }
         plan.check_scratch_names()?;
-        plan.validate_fp8_experts(spec, keep_cal)?;
+        let expect_int_sa = !mme_wave || !tile_g.gdn.mme_wave();
+        plan.validate_fp8_experts_with(spec, keep_cal, expect_int_sa)?;
         Ok(Self {
             head_g,
             step_g,
@@ -1052,7 +1070,7 @@ pub fn hbm_plan_report_with(
     hbm_plan_report_mode(spec, max_ctx, prefill_tile, mode, vision, false)
 }
 
-/// [`hbm_plan_report_with`] with Wave MME BF16 routed-MoE lowering active (`--mme-firmware`).
+/// [`hbm_plan_report_with`] with Wave MME BF16/FP8 routed-MoE lowering active (`--mme-firmware`).
 pub fn hbm_plan_report_mme_wave(
     spec: &ModelSpec,
     max_ctx: u64,
@@ -1131,7 +1149,7 @@ fn hbm_plan_report_mode(
         false,
         vision.is_some(),
         false,
-        mme_wave && mme_moe::mme_wave_bf16_model_eligible(spec, true, false, max_decode_t),
+        mme_wave && mme_moe::mme_wave_model_eligible(spec, true, false, max_decode_t),
         load_mode,
         &[],
     )?;
@@ -2581,14 +2599,14 @@ impl Qwen4Engine {
             (None, None) => Vec::new(),
         };
         let have_mme_wave_kernels = kenv.kernels_dir.join(crate::kernels::MME_GLUE).is_file()
-            && mme_moe::MME_WAVE_BF16_ELFS
+            && mme_moe::mme_wave_required_elfs(&spec)
                 .iter()
                 .all(|e| kenv.present_elfs.contains_key(*e));
         let max_verify_rows = ks.last().map_or(1, |&k| k + 1);
         let max_decode_t = (n_lanes as u64).saturating_mul(max_verify_rows);
         let mme_wave = crate::mme::start::started().is_some()
             && have_mme_wave_kernels
-            && mme_moe::mme_wave_bf16_model_eligible(&spec, true, keep_cal, max_decode_t);
+            && mme_moe::mme_wave_model_eligible(&spec, true, keep_cal, max_decode_t);
         if crate::mme::start::started().is_some() && !mme_wave {
             if !have_mme_wave_kernels {
                 eprintln!(
@@ -2598,12 +2616,15 @@ impl Qwen4Engine {
                 );
             } else if cfg.verbose {
                 eprintln!(
-                    "[gaudium] qwen4: --mme-firmware is active (BF16 Wave MME not enabled for this model configuration; fp8={}, cal={}, max_decode_t={})",
+                    "[gaudium] qwen4: --mme-firmware is active (Wave MME not enabled for this model configuration; fp8={}, cal={}, max_decode_t={})",
                     spec.fp8_weights, keep_cal, max_decode_t
                 );
             }
         } else if mme_wave && (cfg.verbose || plan_only) {
-            eprintln!("[gaudium] qwen4: Wave MME BF16 routed-MoE enabled (--mme-firmware)");
+            eprintln!(
+                "[gaudium] qwen4: Wave MME {} routed-MoE enabled (--mme-firmware)",
+                if spec.fp8_weights { "FP8" } else { "BF16" }
+            );
         }
         let mut req_elfs = qwen4_required_elfs_for_mode(
             &spec,
@@ -3291,13 +3312,24 @@ impl Qwen4Engine {
                             .ok_or_else(|| format!("Wave MME: missing weight L{l}_EW3"))?,
                     );
                 }
-                let wave_kernels = crate::mme::recipe_map::WaveKernelDigests {
-                    plan: kenv.elf_text_hash("GAUDIUM_MWPLAN_ELF")?,
-                    gather: kenv.elf_text_hash("GAUDIUM_MGATHER_ELF")?,
-                    swiglu: kenv.elf_text_hash("GAUDIUM_MWSWIGLU_ELF")?,
-                    comb: kenv.elf_text_hash("GAUDIUM_MCOMB_ELF")?,
+                let wave_kernels = if spec.fp8_weights {
+                    crate::mme::recipe_map::WaveKernelDigests {
+                        layout: crate::mme::recipe_map::WaveTpcLayout::Fp8,
+                        plan: kenv.elf_text_hash("GAUDIUM_MWPLAN8_ELF")?,
+                        gather: kenv.elf_text_hash("GAUDIUM_MWGATHER8_ELF")?,
+                        swiglu: kenv.elf_text_hash("GAUDIUM_MWSWIGLU8_ELF")?,
+                        comb: kenv.elf_text_hash("GAUDIUM_MWCOMB8_ELF")?,
+                    }
+                } else {
+                    crate::mme::recipe_map::WaveKernelDigests {
+                        layout: crate::mme::recipe_map::WaveTpcLayout::Bf16,
+                        plan: kenv.elf_text_hash("GAUDIUM_MWPLAN_ELF")?,
+                        gather: kenv.elf_text_hash("GAUDIUM_MGATHER_ELF")?,
+                        swiglu: kenv.elf_text_hash("GAUDIUM_MWSWIGLU_ELF")?,
+                        comb: kenv.elf_text_hash("GAUDIUM_MCOMB_ELF")?,
+                    }
                 };
-                let rt = mme_moe::MmeWaveRuntime::init_bf16(
+                let rt = mme_moe::MmeWaveRuntime::init(
                     dev,
                     raw_ctrl,
                     &spec,
@@ -4253,7 +4285,7 @@ impl Qwen4Engine {
         let t_l = Instant::now();
 
         if let Some(mme_rt) = self.mme_wave.as_mut() {
-            if mme_moe::mme_wave_bf16_eligible(&self.spec, true, false, t) {
+            if mme_moe::mme_wave_eligible(&self.spec, true, false, t) {
                 let tr = &self.tiles[&t];
                 let mut aux_zero: Vec<&CompiledRecipe> = vec![&tr.embed, &tr.hc_expand];
                 if let Some(tap) = tr.tap.as_ref() {
@@ -6685,6 +6717,44 @@ mod tests {
                 "missing QSA calibration buffer {name}"
             );
         }
+    }
+
+    #[test]
+    fn fp8_qwen4_wave_mme_graphs_and_hbm_plan() {
+        let mut fp8_spec = spec_35b();
+        fp8_spec.fp8_weights = true;
+
+        // Small-tile plan (tile=64: all tiles use FP8 Wave MME, no moe_hf8 EW_int_sa) and
+        // wide-tile plan (tile=2048: wide prefill keeps moe_hf8 with EW_int_sa) must both succeed.
+        for tile in [64u64, 2048] {
+            let (rep, tot) = hbm_plan_report_mme_wave(
+                &fp8_spec,
+                253_952,
+                tile,
+                Q4PlanReportMode::Plain,
+                None,
+            )
+            .unwrap();
+            assert!(rep.unclassified().is_empty(), "tile={tile}: {:?}", rep.unclassified());
+            assert_eq!(rep.total_bytes(), tot);
+            assert!(rep.part_bytes("mme-wave") > 0, "tile={tile}: missing mme-wave ctrl");
+        }
+
+        let step = build_q4_decode_step_graph_mode(&fp8_spec, 4096, 1, false, true, &[]);
+        assert!(step.recipe_name().ends_with("_mmew"));
+        let specs = step.persistent_tensor_specs();
+        let find = |n: &str| specs.iter().find(|s| s.0 == n).cloned();
+        assert_eq!(find("L0_EW12_s0").unwrap().1, crate::synapse::ffi::SynDataType::Fp8_143);
+        assert_eq!(find("L0_EW3_s0").unwrap().1, crate::synapse::ffi::SynDataType::Fp8_143);
+        assert_eq!(find("L0_EW12_scale").unwrap().1, crate::synapse::ffi::SynDataType::Float);
+        assert_eq!(find("L0_EW3_scale").unwrap().1, crate::synapse::ffi::SynDataType::Float);
+        let nl = fp8_spec.n_layers as usize;
+        assert_eq!(step.node_io_views().iter().filter(|n| n.guid == "gaudium_moe_wave_plan_fp8").count(), nl);
+        assert_eq!(step.node_io_views().iter().filter(|n| n.guid == "gaudium_moe_wave_gather_fp8").count(), nl);
+        assert_eq!(step.node_io_views().iter().filter(|n| n.guid == "gaudium_moe_wave_swiglu_fp8").count(), nl);
+        assert_eq!(step.node_io_views().iter().filter(|n| n.guid == "gaudium_moe_wave_comb_fp8").count(), nl);
+        assert_eq!(step.node_io_views().iter().filter(|n| n.guid == "gaudium_moe_idx_gu_fp8").count(), 0);
+        assert_eq!(step.node_io_views().iter().filter(|n| n.guid == "moe_hf8").count(), 0);
     }
 
     /// The masked prefill softmax skips the mask for the very rows the block selection writes

@@ -383,3 +383,41 @@ def g_or_excl(a: Bool, b: Bool, y: Bool, ha: {Bool.and(a, y) == False{} : Bool},
       hb
     case False{} False{}:
       {==}
+
+# `(a && b) => a` in boolean implication form.
+def g_and_imp_l(+a: Bool, b: Bool) -> {Bool.or(Bool.not(Bool.and(a, b)), a) == True{} : Bool}:
+  match a:
+    case True{}:
+      match b:
+        case True{}: {==}
+        case False{}: {==}
+    case False{}: {==}
+
+# If `b => c`, then `(a && b) => c`.
+def g_and_imp_r(a: Bool, b: Bool, c: Bool, h: {Bool.or(Bool.not(b), c) == True{} : Bool}) -> {Bool.or(Bool.not(Bool.and(a, b)), c) == True{} : Bool}:
+  match a:
+    case True{}: h
+    case False{}: {==}
+
+# If `a => p` and `a => q`, then `a => (p && q)`.
+def g_imp_both(+a: Bool, +p: Bool, q: Bool, hp: {Bool.or(Bool.not(a), p) == True{} : Bool}, hq: {Bool.or(Bool.not(a), q) == True{} : Bool}) -> {Bool.or(Bool.not(a), Bool.and(p, q)) == True{} : Bool}:
+  match a:
+    case False{}: {==}
+    case True{}:
+      match p:
+        case False{}:
+          L.bool_absurd({Bool.and(False{}, q) == True{} : Bool}, hp)
+        case True{}:
+          hq
+
+# Reflexivity of boolean implication: `a => a`.
+def g_imp_refl(+a: Bool) -> {Bool.or(Bool.not(a), a) == True{} : Bool}:
+  match a:
+    case True{}: {==}
+    case False{}: {==}
+
+# Any positive natural number divides itself evenly: `(1 + ap) % (1 + ap) == 0`.
+def g_mod_self(+ap: Nat) -> {Nat.mod(1n+ap, 1n+ap) == 0n : Nat}:
+  +h = L.nat_mod_mul(1n, ap)
+  %L.nat_add_zero_r(1n+ap) : {Nat.mod(_, 1n+ap) == 0n : Nat}
+  h

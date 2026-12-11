@@ -1,14 +1,19 @@
-//! Shared Wave MME routed-MoE graph builder and runtime (`G2CF_MME_INDIRECT_V1`, BF16).
+//! Shared Wave MME routed-MoE graph builder and runtime (`G2CF_MME_INDIRECT_V1`, BF16 & FP8).
 //!
-//! Replaces both TPC indexed MoE (`gaudium_moe_idx_*`) and vendor `moe_bf16` when `--mme-firmware`
-//! is active with `CAP_WAIT_VIRT_TPC_SOB`:
-//! - On-card `gaudium_moe_wave_plan` packs the layer's `K * T` assignments into `<= S` slots of
-//!   capacity `C` and writes the layer's dynamic `u16` router entries directly into HBM.
+//! Replaces both TPC indexed MoE (`gaudium_moe_idx_*`) and vendor `moe_bf16` / `moe_hf8` (for
+//! `T <= 64`) when `--mme-firmware` is active with `CAP_WAIT_VIRT_TPC_SOB`:
+//! - On-card `gaudium_moe_wave_plan` (`_fp8`) packs the layer's `K * T` assignments into `<= S`
+//!   slots of capacity `C` and writes the layer's dynamic `u16` router entries directly into HBM.
 //! - Each wave runs `B <= 64` independent `gemm` W12 ops back-to-back -> fused
-//!   `gaudium_moe_wave_swiglu` -> `B` independent `gemm` W3 ops back-to-back, eliminating
+//!   `gaudium_moe_wave_swiglu` (`_fp8`) -> `B` independent `gemm` W3 ops back-to-back, eliminating
 //!   MME<->TPC ping-pong bubbles while letting the MME Engine ARC firmware patch each slot's
 //!   `ARCH_BASE_ADDR_B` (or skip unused slots with `NULL_DESC`) after waiting on the activation's
 //!   own virtual TPC SOB (`FLAG_WAIT_VIRT_TPC_SOB`).
+//! - FP8 Wave MME quantizes gathered input rows dynamically per row (`gaudium_moe_wave_gather_fp8`,
+//!   `amax / 240`), runs unit-scale pure-MME FP8 `gemm(fp8_143, fp8_143 -> bf16)` ops with zero
+//!   post-GEMM TPC scale nodes, fuses per-channel `EW12_scale` + `x_scale` dequant, SwiGLU, and
+//!   dynamic per-row FP8 requant in `gaudium_moe_wave_swiglu_fp8`, and fuses per-channel `EW3_scale`
+//!   + `a_scale` dequant, weighted combine, and residual add in `gaudium_moe_wave_comb_fp8`.
 //! - Exact activation positions are extracted off-card from each compiled `.recipe` via
 //!   [`crate::mme::recipe_map`] so dense GEMMs, QSA chunk buckets, and multi-wave layers never
 //!   rely on heuristic activation counts.
@@ -18,8 +23,8 @@ use std::collections::HashMap;
 use crate::mme::cores::IndirectConfig;
 use crate::mme::layout::{self as fw, MmeEntryV1};
 use crate::mme::recipe_map::{
-    parse_and_extract_wave_map, parse_recipe_mme_activations, RecipeWaveMap, WaveKernelDigests,
-    WaveLayerExpectation,
+    parse_and_extract_wave_map, parse_recipe_mme_activations, RecipeWaveMap, WaveFp8ScaleExpectation,
+    WaveKernelDigests, WaveLayerExpectation, WaveTpcLayout,
 };
 use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::synapse::device::HpuDevice;
@@ -34,6 +39,12 @@ use crate::verified as v;
 /// (keeping `K=0`, batched, and speculative decode bit-identical on the same MME arithmetic),
 /// while wide BF16 prefill tiles (`T >= 128`, e.g. `T = 2048`) keep Habana's native `moe_bf16`.
 pub const WAVE_BF16_MAX_T: u64 = 64;
+/// Maximum batch width `T` lowered through FP8 Wave MME (`T <= 64`).
+///
+/// Covers single-token (`T=1`), speculative (`T=8`), batched (`T=2..32`), and small/medium prefill
+/// tiles where TPC FP8 dequantization is compute-bound, while wide FP8 prefill tiles (`T >= 128`,
+/// e.g. `T = 2048`) keep Habana's native `moe_hf8`.
+pub const WAVE_FP8_MAX_T: u64 = 64;
 /// Maximum slots per wave (Synapse `split(axis=2)` output limit = 64).
 pub const WAVE_MAX_SLOTS_PER_WAVE: u64 = 64;
 /// Maximum total slots supported by `moe_wave_gaudi2.c` (`__local__ int SLOT_EXP[512]`).
@@ -103,6 +114,42 @@ pub const MME_WAVE_BF16_ELFS: &[&str] = &[
     "GAUDIUM_MWPLAN_ELF",
     "GAUDIUM_MWSWIGLU_ELF",
 ];
+
+/// TPC kernel ELFs required whenever a graph lowers routed MoE through Wave MME FP8.
+pub const MME_WAVE_FP8_ELFS: &[&str] = &[
+    "GAUDIUM_MWPLAN8_ELF",
+    "GAUDIUM_MWGATHER8_ELF",
+    "GAUDIUM_MWSWIGLU8_ELF",
+    "GAUDIUM_MWCOMB8_ELF",
+];
+
+/// Required Wave MME TPC kernel ELFs for `spec` (`FP8` or `BF16`).
+pub fn mme_wave_required_elfs(spec: &ModelSpec) -> &'static [&'static str] {
+    if spec.fp8_weights {
+        MME_WAVE_FP8_ELFS
+    } else {
+        MME_WAVE_BF16_ELFS
+    }
+}
+
+/// Returns `true` for recipe-fingerprint hash keys belonging exclusively to Wave MME kernels or
+/// `libgaudium_mme.so`. Non-Wave-MME graphs (such as wide `T = 2048` `moe_hf8`/`moe_bf16` prefill
+/// tiles, `head_t1`, and drafter graphs) omit these keys from their recipe cache fingerprint so
+/// enabling or updating Wave MME kernels preserves existing stock recipe caches.
+pub fn is_mme_wave_only_hash_key(key: &str) -> bool {
+    key == crate::kernels::MME_GLUE
+        || matches!(
+            key,
+            "GAUDIUM_MGATHER_ELF"
+                | "GAUDIUM_MCOMB_ELF"
+                | "GAUDIUM_MWPLAN_ELF"
+                | "GAUDIUM_MWSWIGLU_ELF"
+                | "GAUDIUM_MWPLAN8_ELF"
+                | "GAUDIUM_MWGATHER8_ELF"
+                | "GAUDIUM_MWSWIGLU8_ELF"
+                | "GAUDIUM_MWCOMB8_ELF"
+        )
+}
 
 /// Synapse graph-compiler toggles required on Wave MME graphs so Synapse keeps each `W12`/`W3`
 /// slot reading its persistent HBM weight pointer directly (preventing shared-weight SRAM reuse
@@ -234,6 +281,63 @@ fn table_fits_checked(n_layers: u64, ne: u64) -> bool {
     )
 }
 
+/// Maximum hidden size staged in FP8 Wave MME gather VLM (`XV[32]` x 128 BF16 = 4096).
+pub const WAVE_FP8_MAX_HIDDEN: u64 = 4096;
+/// Maximum expert intermediate width staged in FP8 Wave MME SwiGLU VLM (`S12G[32]`/`HV[32]` = 2048).
+pub const WAVE_FP8_MAX_EF: u64 = 2048;
+/// FP8 Wave MME 256-element vector alignment on `hidden` and `moe_intermediate`.
+pub const WAVE_FP8_ALIGN: u64 = 256;
+/// Maximum active experts per token staged in Wave MME SLM (`PK[16]`/`EK[16]`/`WK[16]`).
+pub const WAVE_FP8_MAX_K: u64 = 16;
+
+/// Verified FP8 Wave MME eligibility decision for a model and batch width `t`.
+pub fn mme_wave_fp8_eligible(
+    spec: &ModelSpec,
+    has_mme_fw: bool,
+    is_cal: bool,
+    t: u64,
+) -> bool {
+    if !mme_wave_bf16_supported_family(spec.family) || !spec.is_moe() {
+        return false;
+    }
+    let shape_ok = v::mw_fp8_shape_ok(
+        spec.hidden,
+        spec.moe_intermediate,
+        spec.experts_per_tok,
+        WAVE_FP8_MAX_HIDDEN,
+        WAVE_FP8_MAX_EF,
+        WAVE_FP8_ALIGN,
+        WAVE_FP8_MAX_K,
+    );
+    let slots_ok = v::mw_bf16_t_eligible(t, WAVE_FP8_MAX_T)
+        && wave_geometry(spec.experts_per_tok, t, spec.n_experts).is_some();
+    let table_ok = table_fits_checked(spec.n_layers, spec.n_experts);
+    let is_spilled = spec.moe_slots.spill(spec.n_experts).is_some();
+    let is_packed = !matches!(spec.moe_slots.pack, v::MpPlan::MpPlain);
+    let is_ar = spec.autoround_plan.is_some();
+    v::mw_fp8_eligible(
+        has_mme_fw,
+        spec.moe_routed,
+        spec.fp8_weights,
+        is_cal,
+        is_spilled,
+        is_packed,
+        is_ar,
+        shape_ok,
+        slots_ok,
+        table_ok,
+    )
+}
+
+/// Verified Wave MME eligibility for `spec` (dispatches to FP8 or BF16 based on `spec.fp8_weights`).
+pub fn mme_wave_eligible(spec: &ModelSpec, has_mme_fw: bool, is_cal: bool, t: u64) -> bool {
+    if spec.fp8_weights {
+        mme_wave_fp8_eligible(spec, has_mme_fw, is_cal, t)
+    } else {
+        mme_wave_bf16_eligible(spec, has_mme_fw, is_cal, t)
+    }
+}
+
 /// Model-level BF16 Wave MME eligibility: enables the shared control window iff every decode width
 /// `1..=max_decode_t` is eligible (guaranteeing zero fallback split between `K=0`, batched, and
 /// speculative decode; wider prefill tiles `T > WAVE_BF16_MAX_T` stay on native `moe_bf16`).
@@ -245,6 +349,33 @@ pub fn mme_wave_bf16_model_eligible(
 ) -> bool {
     mme_wave_bf16_eligible(spec, has_mme_fw, is_cal, 1)
         && mme_wave_bf16_eligible(spec, has_mme_fw, is_cal, max_decode_t.max(1))
+}
+
+/// Model-level FP8 Wave MME eligibility: enables the shared control window iff every decode width
+/// `1..=max_decode_t` is eligible (guaranteeing zero fallback split between `K=0`, batched, and
+/// speculative decode; wider FP8 prefill tiles `T > WAVE_FP8_MAX_T` stay on native `moe_hf8`).
+pub fn mme_wave_fp8_model_eligible(
+    spec: &ModelSpec,
+    has_mme_fw: bool,
+    is_cal: bool,
+    max_decode_t: u64,
+) -> bool {
+    mme_wave_fp8_eligible(spec, has_mme_fw, is_cal, 1)
+        && mme_wave_fp8_eligible(spec, has_mme_fw, is_cal, max_decode_t.max(1))
+}
+
+/// Model-level Wave MME eligibility for `spec` (BF16 or FP8).
+pub fn mme_wave_model_eligible(
+    spec: &ModelSpec,
+    has_mme_fw: bool,
+    is_cal: bool,
+    max_decode_t: u64,
+) -> bool {
+    if spec.fp8_weights {
+        mme_wave_fp8_model_eligible(spec, has_mme_fw, is_cal, max_decode_t)
+    } else {
+        mme_wave_bf16_model_eligible(spec, has_mme_fw, is_cal, max_decode_t)
+    }
 }
 
 /// Verified HBM control-window layout `(table_bytes, rtr_bytes, meta_bytes, span, alloc_bytes)`
@@ -538,6 +669,295 @@ fn append_single_wave_bf16(
     (yb3, w3_nodes)
 }
 
+/// Appends the FP8 Wave MME routed-MoE subgraph (`gaudium_moe_wave_plan_fp8` ->
+/// `gaudium_moe_wave_gather_fp8` -> `W` waves of `[B × FP8 W12 gemm -> gaudium_moe_wave_swiglu_fp8
+/// -> B × FP8 W3 gemm]` -> `gaudium_moe_wave_comb_fp8`) writing `sr = mo + sum_k w_k expert_k(h2)`.
+///
+/// Each `W12`/`W3` op emits a 2-input unit-scale `gemm(fp8_143, fp8_143 -> bf16)` that compiles
+/// to a single pure MME activation with zero post-GEMM TPC scale nodes; per-row activation scales
+/// (`x_scale`, `a_scale`) and per-channel weight scales (`EW12_scale`, `EW3_scale`) are fused into
+/// `gaudium_moe_wave_swiglu_fp8` and `gaudium_moe_wave_comb_fp8`.
+#[allow(clippy::too_many_arguments)]
+pub fn append_wave_moe_fp8(
+    gb: &mut GraphBuilder,
+    spec: &ModelSpec,
+    h2: TensorId,
+    rid: TensorId,
+    rw: TensorId,
+    mo: TensorId,
+    sr: TensorId,
+    wpfx: &str,
+    lpfx: &str,
+    t: u64,
+    meta_layer_idx: u64,
+    dense_mme_before: &[NodeId],
+) -> NodeId {
+    let hid = spec.hidden;
+    let ne = spec.n_experts;
+    let ek = spec.experts_per_tok;
+    let ef = spec.moe_intermediate;
+    let geom = wave_geometry(ek, t, ne).expect("append_wave_moe_fp8 requires eligible WaveGeometry");
+    let (c, b, w, s) = (geom.c, geom.wave_slots, geom.n_waves, geom.total_slots);
+
+    for &(k, val) in MME_WAVE_GC_SETTINGS {
+        gb.set_gc_setting(k, val);
+    }
+
+    let (_, meta_sec) = gb.mme_wave_sections();
+    let meta = gb.add_tensor_in_section(
+        format!("{lpfx}mme_meta"),
+        SynDataType::Int32,
+        &[8],
+        meta_sec,
+        meta_layer_idx * WAVE_META_STRIDE_BYTES,
+    );
+    let (rtr_in, rtr) = gb.mme_wave_rtr_pair(format!("{lpfx}mme_rtr"), WAVE_RTR_CAP_I32);
+
+    // 2-D FP8 sentinel slices bound at launch to `L<l>_EW12` and `L<l>_EW3` (expert 0 in-place,
+    // zero extra HBM) plus the full stacked per-channel F32 weight scale tables.
+    let w12_s0 = gb.get_or_add_persistent_tensor(
+        format!("{wpfx}EW12_s0"),
+        SynDataType::Fp8_143,
+        &[hid, 2 * ef],
+    );
+    let w3_s0 = gb.get_or_add_persistent_tensor(
+        format!("{wpfx}EW3_s0"),
+        SynDataType::Fp8_143,
+        &[ef, hid],
+    );
+    let s12 = gb.get_or_add_persistent_tensor(
+        format!("{wpfx}EW12_scale"),
+        SynDataType::Float,
+        &[2 * ef, ne],
+    );
+    let s3 = gb.get_or_add_persistent_tensor(
+        format!("{wpfx}EW3_scale"),
+        SynDataType::Float,
+        &[hid, ne],
+    );
+
+    let pos = gb.add_intermediate(format!("{lpfx}mw_pos"), SynDataType::Int32, &[ek, t]);
+    let scnt = gb.add_intermediate(format!("{lpfx}mw_scnt"), SynDataType::Int32, &[s]);
+    let sexp = gb.add_intermediate(format!("{lpfx}mw_sexp"), SynDataType::Int32, &[s]);
+    gb.add_node(
+        "gaudium_moe_wave_plan_fp8",
+        format!("{lpfx}mw_plan"),
+        &[rid, meta, rtr_in],
+        &[pos, rtr, scnt, sexp],
+        &u32_params(&[ne as u32, c as u32]),
+    );
+
+    let xg8 = gb.add_intermediate(format!("{lpfx}mw_xg8"), SynDataType::Fp8_143, &[hid, s * c]);
+    let xs2 = gb.add_intermediate(format!("{lpfx}mw_xs2"), SynDataType::Float, &[1, s * c]);
+    gb.add_node(
+        "gaudium_moe_wave_gather_fp8",
+        format!("{lpfx}mw_gather"),
+        &[h2, pos],
+        &[xg8, xs2],
+        &[],
+    );
+
+    let wave0_deps = (!dense_mme_before.is_empty()).then_some(dense_mme_before);
+    let (yb2, as2) = if w == 1 {
+        let xg3 = gb.add_intermediate(format!("{lpfx}mw_xg3"), SynDataType::Fp8_143, &[hid, c, b]);
+        gb.op_reshape(format!("{lpfx}mw_rxg"), xg8, xg3);
+        let xs3 = gb.add_intermediate(format!("{lpfx}mw_xs3"), SynDataType::Float, &[1, c, b]);
+        gb.op_reshape(format!("{lpfx}mw_rxs"), xs2, xs3);
+        let (yb3, as3, _) = append_single_wave_fp8(
+            gb,
+            xg3,
+            xs3,
+            scnt,
+            sexp,
+            w12_s0,
+            s12,
+            w3_s0,
+            &format!("{lpfx}mw_"),
+            hid,
+            ef,
+            c,
+            b,
+            wave0_deps,
+        );
+        let yb2 = gb.add_intermediate(format!("{lpfx}mw_yb2"), SynDataType::Bf16, &[hid, s * c]);
+        gb.op_reshape(format!("{lpfx}mw_ryb"), yb3, yb2);
+        let as2 = gb.add_intermediate(format!("{lpfx}mw_as2"), SynDataType::Float, &[1, s * c]);
+        gb.op_reshape(format!("{lpfx}mw_ras"), as3, as2);
+        (yb2, as2)
+    } else {
+        let xg4 =
+            gb.add_intermediate(format!("{lpfx}mw_xg4"), SynDataType::Fp8_143, &[hid, c, b, w]);
+        gb.op_reshape(format!("{lpfx}mw_rxg4"), xg8, xg4);
+        let xg_w4: Vec<TensorId> = (0..w)
+            .map(|wi| {
+                gb.add_intermediate(
+                    format!("{lpfx}mw_w{wi}_x4"),
+                    SynDataType::Fp8_143,
+                    &[hid, c, b, 1],
+                )
+            })
+            .collect();
+        gb.op_split(format!("{lpfx}mw_spx4"), xg4, &xg_w4, 3);
+
+        let xs4 =
+            gb.add_intermediate(format!("{lpfx}mw_xs4"), SynDataType::Float, &[1, c, b, w]);
+        gb.op_reshape(format!("{lpfx}mw_rxs4"), xs2, xs4);
+        let xs_w4: Vec<TensorId> = (0..w)
+            .map(|wi| {
+                gb.add_intermediate(
+                    format!("{lpfx}mw_w{wi}_xs4"),
+                    SynDataType::Float,
+                    &[1, c, b, 1],
+                )
+            })
+            .collect();
+        gb.op_split(format!("{lpfx}mw_spxs4"), xs4, &xs_w4, 3);
+
+        let sc_parts: Vec<TensorId> = (0..w)
+            .map(|wi| gb.add_intermediate(format!("{lpfx}mw_w{wi}_sc"), SynDataType::Int32, &[b]))
+            .collect();
+        gb.op_split(format!("{lpfx}mw_spsc"), scnt, &sc_parts, 0);
+
+        let se_parts: Vec<TensorId> = (0..w)
+            .map(|wi| gb.add_intermediate(format!("{lpfx}mw_w{wi}_se"), SynDataType::Int32, &[b]))
+            .collect();
+        gb.op_split(format!("{lpfx}mw_spse"), sexp, &se_parts, 0);
+
+        let mut y_w4: Vec<TensorId> = Vec::with_capacity(w as usize);
+        let mut as_w4: Vec<TensorId> = Vec::with_capacity(w as usize);
+        let mut prev_w3: Vec<NodeId> = Vec::new();
+        for wi in 0..w as usize {
+            let wp = format!("{lpfx}mw_w{wi}_");
+            let xg3 = gb.add_intermediate(format!("{wp}xg3"), SynDataType::Fp8_143, &[hid, c, b]);
+            gb.op_reshape(format!("{wp}rxg3"), xg_w4[wi], xg3);
+            let xs3 = gb.add_intermediate(format!("{wp}xs3"), SynDataType::Float, &[1, c, b]);
+            gb.op_reshape(format!("{wp}rxs3"), xs_w4[wi], xs3);
+            let wait_deps = if wi == 0 {
+                wave0_deps
+            } else {
+                (!prev_w3.is_empty()).then_some(prev_w3.as_slice())
+            };
+            let (yb3, as3, w3_nodes) = append_single_wave_fp8(
+                gb,
+                xg3,
+                xs3,
+                sc_parts[wi],
+                se_parts[wi],
+                w12_s0,
+                s12,
+                w3_s0,
+                &wp,
+                hid,
+                ef,
+                c,
+                b,
+                wait_deps,
+            );
+            prev_w3 = w3_nodes;
+            let y4 = gb.add_intermediate(format!("{wp}y4"), SynDataType::Bf16, &[hid, c, b, 1]);
+            gb.op_reshape(format!("{wp}ry4"), yb3, y4);
+            y_w4.push(y4);
+            let a4 = gb.add_intermediate(format!("{wp}as4"), SynDataType::Float, &[1, c, b, 1]);
+            gb.op_reshape(format!("{wp}ras4"), as3, a4);
+            as_w4.push(a4);
+        }
+        let yb4 = gb.add_intermediate(format!("{lpfx}mw_yb4"), SynDataType::Bf16, &[hid, c, b, w]);
+        gb.op_concat(format!("{lpfx}mw_cy4"), &y_w4, yb4, 3);
+        let yb2 = gb.add_intermediate(format!("{lpfx}mw_yb2"), SynDataType::Bf16, &[hid, s * c]);
+        gb.op_reshape(format!("{lpfx}mw_ryb"), yb4, yb2);
+
+        let as_all4 =
+            gb.add_intermediate(format!("{lpfx}mw_as4"), SynDataType::Float, &[1, c, b, w]);
+        gb.op_concat(format!("{lpfx}mw_cas4"), &as_w4, as_all4, 3);
+        let as2 = gb.add_intermediate(format!("{lpfx}mw_as2"), SynDataType::Float, &[1, s * c]);
+        gb.op_reshape(format!("{lpfx}mw_ras"), as_all4, as2);
+        (yb2, as2)
+    };
+
+    gb.add_node(
+        "gaudium_moe_wave_comb_fp8",
+        format!("{lpfx}mw_comb"),
+        &[yb2, s3, as2, pos, rid, rw, mo],
+        &[sr],
+        &[],
+    )
+}
+
+/// Emits one FP8 wave of `b <= 64` independent pure-MME FP8 `W12` GEMMs ->
+/// `gaudium_moe_wave_swiglu_fp8` -> `b` independent pure-MME FP8 `W3` GEMMs, returning
+/// `(yb3 {H, C, B}, as3 {1, C, B}, w3_nodes)`.
+#[allow(clippy::too_many_arguments)]
+fn append_single_wave_fp8(
+    gb: &mut GraphBuilder,
+    xg3: TensorId,
+    xs3: TensorId,
+    scnt: TensorId,
+    sexp: TensorId,
+    w12_s0: TensorId,
+    s12: TensorId,
+    w3_s0: TensorId,
+    pfx: &str,
+    hid: u64,
+    ef: u64,
+    c: u64,
+    b: u64,
+    wait_prev_w3: Option<&[NodeId]>,
+) -> (TensorId, TensorId, Vec<NodeId>) {
+    let x3: Vec<TensorId> = (0..b)
+        .map(|s| gb.add_intermediate(format!("{pfx}x3_{s}"), SynDataType::Fp8_143, &[hid, c, 1]))
+        .collect();
+    gb.op_split(format!("{pfx}spx"), xg3, &x3, 2);
+
+    let mut gu3: Vec<TensorId> = Vec::with_capacity(b as usize);
+    let mut w12_nodes: Vec<NodeId> = Vec::with_capacity(b as usize);
+    for (s, &x3s) in x3.iter().enumerate() {
+        let x2s = gb.add_intermediate(format!("{pfx}x2_{s}"), SynDataType::Fp8_143, &[hid, c]);
+        gb.op_reshape(format!("{pfx}rx_{s}"), x3s, x2s);
+        let gus = gb.add_intermediate(format!("{pfx}gu_{s}"), SynDataType::Bf16, &[2 * ef, c]);
+        let g_node = gb.op_gemm(format!("{pfx}w12_{s}"), x2s, w12_s0, gus, false, true);
+        w12_nodes.push(g_node);
+        let gu3s = gb.add_intermediate(format!("{pfx}gu3_{s}"), SynDataType::Bf16, &[2 * ef, c, 1]);
+        gb.op_reshape(format!("{pfx}rgu_{s}"), gus, gu3s);
+        gu3.push(gu3s);
+    }
+    if let Some(prev) = wait_prev_w3 {
+        gb.add_dependencies(prev, &w12_nodes);
+    }
+    let gu_cat = gb.add_intermediate(format!("{pfx}GU"), SynDataType::Bf16, &[2 * ef, c, b]);
+    gb.op_concat(format!("{pfx}cgu"), &gu3, gu_cat, 2);
+
+    let act8 = gb.add_intermediate(format!("{pfx}ACT8"), SynDataType::Fp8_143, &[ef, c, b]);
+    let as3 = gb.add_intermediate(format!("{pfx}AS3"), SynDataType::Float, &[1, c, b]);
+    gb.add_node(
+        "gaudium_moe_wave_swiglu_fp8",
+        format!("{pfx}sw"),
+        &[gu_cat, s12, xs3, scnt, sexp],
+        &[act8, as3],
+        &[],
+    );
+
+    let a3: Vec<TensorId> = (0..b)
+        .map(|s| gb.add_intermediate(format!("{pfx}a3_{s}"), SynDataType::Fp8_143, &[ef, c, 1]))
+        .collect();
+    gb.op_split(format!("{pfx}spa"), act8, &a3, 2);
+
+    let mut y3: Vec<TensorId> = Vec::with_capacity(b as usize);
+    let mut w3_nodes: Vec<NodeId> = Vec::with_capacity(b as usize);
+    for (s, &a3s) in a3.iter().enumerate() {
+        let a2s = gb.add_intermediate(format!("{pfx}a2_{s}"), SynDataType::Fp8_143, &[ef, c]);
+        gb.op_reshape(format!("{pfx}ra_{s}"), a3s, a2s);
+        let y2s = gb.add_intermediate(format!("{pfx}y2_{s}"), SynDataType::Bf16, &[hid, c]);
+        let w3_n = gb.op_gemm(format!("{pfx}w3_{s}"), a2s, w3_s0, y2s, false, true);
+        w3_nodes.push(w3_n);
+        let y3s = gb.add_intermediate(format!("{pfx}y3_{s}"), SynDataType::Bf16, &[hid, c, 1]);
+        gb.op_reshape(format!("{pfx}ry_{s}"), y2s, y3s);
+        y3.push(y3s);
+    }
+    let yb3 = gb.add_intermediate(format!("{pfx}Yb3"), SynDataType::Bf16, &[hid, c, b]);
+    gb.op_concat(format!("{pfx}cy"), &y3, yb3, 2);
+    (yb3, as3, w3_nodes)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ArmedKey {
     Monolithic { fp: String },
@@ -556,6 +976,7 @@ pub struct MmeWaveRuntime {
     pub ne: usize,
     pub hidden: u64,
     pub moe_intermediate: u64,
+    pub fp8: bool,
     kernels: WaveKernelDigests,
     wave_maps: HashMap<String, RecipeWaveMap>,
     dense_counts: HashMap<String, u32>,
@@ -566,8 +987,8 @@ pub struct MmeWaveRuntime {
 impl MmeWaveRuntime {
     /// Initializes the control window inside `raw_ctrl_addr` (of length `plan.alloc_bytes`, owned
     /// by the engine's `DeviceArena` so HBM planning and teardown ordering stay unified), builds
-    /// and uploads the static multi-layer BF16 expert indirection table, and zeroes `rtr[]`.
-    pub fn init_bf16(
+    /// and uploads the static multi-layer BF16 or FP8 expert indirection table, and zeroes `rtr[]`.
+    pub fn init(
         dev: &HpuDevice,
         raw_ctrl_addr: u64,
         spec: &ModelSpec,
@@ -575,6 +996,17 @@ impl MmeWaveRuntime {
         ew3_addrs: &[u64],
         kernels: WaveKernelDigests,
     ) -> Result<Self, String> {
+        let want_layout = if spec.fp8_weights {
+            WaveTpcLayout::Fp8
+        } else {
+            WaveTpcLayout::Bf16
+        };
+        if kernels.layout != want_layout {
+            return Err(format!(
+                "MmeWaveRuntime: kernel layout {:?} does not match model precision fp8={}",
+                kernels.layout, spec.fp8_weights
+            ));
+        }
         let n_layers = spec.n_layers as usize;
         let ne = spec.n_experts as usize;
         if ew12_addrs.len() != n_layers || ew3_addrs.len() != n_layers {
@@ -597,8 +1029,8 @@ impl MmeWaveRuntime {
         let meta_addr = placed + plan.meta_off;
         let rtr_off_in_win = (rtr_addr % fw::HBM_WIN_SIZE) as u32;
 
-        let w12_one = spec.hidden * (2 * spec.moe_intermediate) * 2;
-        let w3_one = spec.moe_intermediate * spec.hidden * 2;
+        let w12_one = v::mw_expert_bytes(spec.hidden, 2 * spec.moe_intermediate, spec.fp8_weights);
+        let w3_one = v::mw_expert_bytes(spec.moe_intermediate, spec.hidden, spec.fp8_weights);
         let mut table = vec![MmeEntryV1::passthrough(); plan.table_entries as usize];
         for l in 0..n_layers {
             for e in 0..ne {
@@ -636,6 +1068,7 @@ impl MmeWaveRuntime {
             ne,
             hidden: spec.hidden,
             moe_intermediate: spec.moe_intermediate,
+            fp8: spec.fp8_weights,
             kernels,
             wave_maps: HashMap::new(),
             dense_counts: HashMap::new(),
@@ -724,13 +1157,15 @@ impl MmeWaveRuntime {
             .ok_or_else(|| "Wave MME requested without verified MME firmware".to_string())?;
         let geom = wave_geometry(k, t, self.ne as u64)
             .ok_or_else(|| format!("Wave MME geometry unsupported for k={k} t={t} ne={}", self.ne))?;
-        let w12_a_stride = self.hidden * geom.c * 2;
-        let w12_c_stride = (2 * self.moe_intermediate) * geom.c * 2;
-        let w3_a_stride = self.moe_intermediate * geom.c * 2;
-        let w3_c_stride = self.hidden * geom.c * 2;
+        let w12_a_stride = v::mw_expert_bytes(self.hidden, geom.c, self.fp8);
+        let w12_c_stride = v::mw_expert_bytes(2 * self.moe_intermediate, geom.c, false);
+        let w3_a_stride = v::mw_expert_bytes(self.moe_intermediate, geom.c, self.fp8);
+        let w3_c_stride = v::mw_expert_bytes(self.hidden, geom.c, false);
+        let scale_wave_bytes = v::mw_scale_wave_bytes(geom.wave_slots, geom.c);
         let expected: Vec<WaveLayerExpectation> = (0..self.n_layers)
             .map(|l| WaveLayerExpectation {
                 meta_tensor: format!("L{l}_mme_meta"),
+                rtr_tensor: "mme_rtr_in".into(),
                 w12_tensor: format!("L{l}_EW12_s0"),
                 w3_tensor: format!("L{l}_EW3_s0"),
                 n_waves: geom.n_waves as u32,
@@ -739,6 +1174,11 @@ impl MmeWaveRuntime {
                 w12_c_stride,
                 w3_a_stride,
                 w3_c_stride,
+                fp8_scales: self.fp8.then(|| WaveFp8ScaleExpectation {
+                    s12_tensor: format!("L{l}_EW12_scale"),
+                    s3_tensor: format!("L{l}_EW3_scale"),
+                    scale_wave_bytes,
+                }),
             })
             .collect();
         let map = self.get_or_parse_wave_map(recipe, &expected)?;
@@ -844,12 +1284,14 @@ impl MmeWaveRuntime {
                 ));
             }
         }
-        let w12_a_stride = self.hidden * geom.c * 2;
-        let w12_c_stride = (2 * self.moe_intermediate) * geom.c * 2;
-        let w3_a_stride = self.moe_intermediate * geom.c * 2;
-        let w3_c_stride = self.hidden * geom.c * 2;
+        let w12_a_stride = v::mw_expert_bytes(self.hidden, geom.c, self.fp8);
+        let w12_c_stride = v::mw_expert_bytes(2 * self.moe_intermediate, geom.c, false);
+        let w3_a_stride = v::mw_expert_bytes(self.moe_intermediate, geom.c, self.fp8);
+        let w3_c_stride = v::mw_expert_bytes(self.hidden, geom.c, false);
+        let scale_wave_bytes = v::mw_scale_wave_bytes(geom.wave_slots, geom.c);
         let single_exp = [WaveLayerExpectation {
             meta_tensor: "L_mme_meta".into(),
+            rtr_tensor: "mme_rtr_in".into(),
             w12_tensor: "L_EW12_s0".into(),
             w3_tensor: "L_EW3_s0".into(),
             n_waves: geom.n_waves as u32,
@@ -858,6 +1300,11 @@ impl MmeWaveRuntime {
             w12_c_stride,
             w3_a_stride,
             w3_c_stride,
+            fp8_scales: self.fp8.then(|| WaveFp8ScaleExpectation {
+                s12_tensor: "L_EW12_scale".into(),
+                s3_tensor: "L_EW3_scale".into(),
+                scale_wave_bytes,
+            }),
         }];
         let gdn_map = self.get_or_parse_wave_map(gdn_recipe, &single_exp)?;
         let qsa_map = self.get_or_parse_wave_map(qsa_recipe, &single_exp)?;
@@ -1175,9 +1622,117 @@ mod tests {
         assert!(!mme_wave_bf16_model_eligible(&spec, true, true, 1));
         spec.fp8_weights = true;
         assert!(!mme_wave_bf16_model_eligible(&spec, true, false, 1));
+        assert!(mme_wave_fp8_model_eligible(&spec, true, false, 1));
+        assert!(mme_wave_fp8_model_eligible(&spec, true, false, WAVE_FP8_MAX_T));
+        assert!(!mme_wave_fp8_model_eligible(&spec, true, false, WAVE_FP8_MAX_T + 1));
+        assert!(mme_wave_eligible(&spec, true, false, 1));
+        assert!(mme_wave_eligible(&spec, true, false, WAVE_FP8_MAX_T));
+        assert!(!mme_wave_eligible(&spec, true, false, WAVE_FP8_MAX_T + 1));
+        assert!(!mme_wave_eligible(&spec, true, false, 2048));
+        assert!(!mme_wave_fp8_model_eligible(&spec, false, false, 1));
+        assert!(!mme_wave_fp8_model_eligible(&spec, true, true, 1));
+        assert_eq!(v::mw_expert_bytes(2048, 1024, true), 2048 * 1024);
+        assert_eq!(v::mw_expert_bytes(2048, 1024, false), 2 * 2048 * 1024);
+        assert_eq!(v::mw_scale_wave_bytes(64, 8), 64 * 8 * 4);
+        assert_eq!(
+            v::mw_fp8_expert_scale_bytes(2048, 512, 256, false),
+            Some(4 * (1024 + 2048) * 256)
+        );
+        assert_eq!(
+            v::mw_fp8_expert_scale_bytes(2048, 512, 256, true),
+            Some(4 * (1024 + 2048 + 1) * 256)
+        );
         spec.fp8_weights = false;
+        assert!(!mme_wave_fp8_model_eligible(&spec, true, false, 1));
         spec.moe_routed = false;
         assert!(!mme_wave_bf16_model_eligible(&spec, true, false, 1));
+        assert!(!mme_wave_model_eligible(&spec, true, false, 1));
+    }
+
+    #[test]
+    fn qwen4_wave_mme_fp8_graph_lowers_decode_and_small_prefill_only() {
+        let mut spec = qwen4_35b_spec();
+        spec.moe_routed = true;
+        spec.fp8_weights = true;
+        let g_small = crate::engine::qwen4::graphs::build_q4_prefill_gdn_layer_graph_mode(
+            &spec,
+            8,
+            false,
+            true,
+            &[],
+        );
+        assert!(g_small.mme_wave(), "T=8 FP8 prefill should use Wave MME");
+        assert!(g_small.recipe_name().ends_with("_mmew"));
+        assert!(g_small.find_persistent_tensor("mme_rtr_in").is_some());
+        assert!(g_small.find_persistent_tensor("L_mme_rtr").is_some());
+        assert!(g_small.find_persistent_tensor("L_EW12_s0").is_some());
+        assert!(g_small.find_persistent_tensor("L_EW12_scale").is_some());
+        assert!(g_small.find_persistent_tensor("L_EW3_s0").is_some());
+        assert!(g_small.find_persistent_tensor("L_EW3_scale").is_some());
+        let g_wide = crate::engine::qwen4::graphs::build_q4_prefill_gdn_layer_graph_mode(
+            &spec,
+            2048,
+            false,
+            true,
+            &[],
+        );
+        assert!(
+            !g_wide.mme_wave(),
+            "T=2048 FP8 prefill should stay on native moe_hf8"
+        );
+        assert!(!g_wide.recipe_name().ends_with("_mmew"));
+
+        // Non-Wave-MME recipes (e.g. T=2048 moe_hf8 and readout head) must keep identical
+        // fingerprints under the full production FP8 Wave MME hash list, while Wave MME recipes
+        // (T=8) must include every Wave ELF hash.
+        let prod_fp8_hashes: Vec<(String, String)> =
+            crate::engine::qwen4::graphs::qwen4_required_elfs_for_mode(
+                &spec, None, true, true, false, false,
+            )
+            .into_iter()
+            .map(|k| (k.to_string(), format!("base-{k}")))
+            .collect();
+        let mut prod_fp8_wave_hashes = prod_fp8_hashes.clone();
+        prod_fp8_wave_hashes.push((crate::kernels::MME_GLUE.to_string(), "mme-glue".into()));
+        for &k in mme_wave_required_elfs(&spec) {
+            prod_fp8_wave_hashes.push((k.to_string(), format!("wave-{k}")));
+        }
+        let g_wide_base = crate::engine::qwen4::graphs::build_q4_prefill_gdn_layer_graph_mode(
+            &spec,
+            2048,
+            false,
+            false,
+            &prod_fp8_hashes,
+        );
+        let g_wide_wave = crate::engine::qwen4::graphs::build_q4_prefill_gdn_layer_graph_mode(
+            &spec,
+            2048,
+            false,
+            true,
+            &prod_fp8_wave_hashes,
+        );
+        assert_eq!(
+            g_wide_base.fingerprint("syn-test"),
+            g_wide_wave.fingerprint("syn-test")
+        );
+        let g_small_base = crate::engine::qwen4::graphs::build_q4_prefill_gdn_layer_graph_mode(
+            &spec,
+            8,
+            false,
+            true,
+            &prod_fp8_hashes,
+        );
+        let g_small_wave = crate::engine::qwen4::graphs::build_q4_prefill_gdn_layer_graph_mode(
+            &spec,
+            8,
+            false,
+            true,
+            &prod_fp8_wave_hashes,
+        );
+        assert_ne!(
+            g_small_base.fingerprint("syn-test"),
+            g_small_wave.fingerprint("syn-test")
+        );
     }
 
     #[test]
@@ -1207,5 +1762,56 @@ mod tests {
             "T=2048 BF16 prefill should stay on native moe_bf16"
         );
         assert!(!g_wide.recipe_name().ends_with("_mmew"));
+
+        // Non-Wave-MME BF16 recipes (T=2048 moe_bf16) must keep identical fingerprints under the
+        // full production BF16 Wave MME hash list (including GAUDIUM_MGATHER_ELF & GAUDIUM_MCOMB_ELF).
+        let prod_bf16_hashes: Vec<(String, String)> =
+            crate::engine::qwen4::graphs::qwen4_required_elfs_for_mode(
+                &spec, None, true, true, false, false,
+            )
+            .into_iter()
+            .map(|k| (k.to_string(), format!("base-{k}")))
+            .collect();
+        let mut prod_bf16_wave_hashes = prod_bf16_hashes.clone();
+        prod_bf16_wave_hashes.push((crate::kernels::MME_GLUE.to_string(), "mme-glue".into()));
+        for &k in mme_wave_required_elfs(&spec) {
+            prod_bf16_wave_hashes.push((k.to_string(), format!("wave-{k}")));
+        }
+        let g_wide_base = crate::engine::qwen4::graphs::build_q4_prefill_gdn_layer_graph_mode(
+            &spec,
+            2048,
+            false,
+            false,
+            &prod_bf16_hashes,
+        );
+        let g_wide_wave = crate::engine::qwen4::graphs::build_q4_prefill_gdn_layer_graph_mode(
+            &spec,
+            2048,
+            false,
+            true,
+            &prod_bf16_wave_hashes,
+        );
+        assert_eq!(
+            g_wide_base.fingerprint("syn-test"),
+            g_wide_wave.fingerprint("syn-test")
+        );
+        let g_small_base = crate::engine::qwen4::graphs::build_q4_prefill_gdn_layer_graph_mode(
+            &spec,
+            8,
+            false,
+            true,
+            &prod_bf16_hashes,
+        );
+        let g_small_wave = crate::engine::qwen4::graphs::build_q4_prefill_gdn_layer_graph_mode(
+            &spec,
+            8,
+            false,
+            true,
+            &prod_bf16_wave_hashes,
+        );
+        assert_ne!(
+            g_small_base.fingerprint("syn-test"),
+            g_small_wave.fingerprint("syn-test")
+        );
     }
 }

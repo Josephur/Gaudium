@@ -1211,3 +1211,370 @@ def mw_disarm_failed_requires_retry(s, km):
     case MwDisarmed{}: {==}
     case MwArmed{}: {==}
     case MwUncertain{}: {==}
+
+# ── FP8 Wave MME shape/eligibility & element-stride sizing (PR 3) ──────────
+
+# Element width in bytes for Wave MME expert weights & inputs (`1` for FP8, `2` for BF16).
+def mw_elem_bytes(is_fp8: Bool) -> Nat:
+  match is_fp8:
+    case True{}: 1n
+    case False{}: 2n
+
+# Byte stride of one expert matrix or per-slot activation slab `{d0, d1}` in HBM for the chosen precision.
+def mw_expert_bytes(d0: Nat, d1: Nat, is_fp8: Bool) -> Nat:
+  Nat.mul(mw_elem_bytes(is_fp8), Nat.mul(d0, d1))
+
+# Byte stride of one wave of FP8 F32 activation scales `{1, c, wave_slots}` (4 bytes per F32 scale).
+def mw_scale_wave_bytes(wave_slots: Nat, c: Nat) -> Nat:
+  Nat.mul(4n, Nat.mul(wave_slots, c))
+
+# Total per-layer F32 scale bytes for FP8 routed experts:
+#   EW12_scale (2*ef*ne) + EW3_scale (h*ne) + optional EW_int_sa (ne when include_int_sa is True), x 4 bytes.
+# rusty-bends: total
+def mw_fp8_expert_scale_bytes(+h: Nat, +ef: Nat, +ne: Nat, include_int_sa: Bool) -> Nat:
+  match include_int_sa:
+    case True{}:
+      Nat.mul(4n, Nat.mul(Nat.add(Nat.add(Nat.mul(2n, ef), h), 1n), ne))
+    case False{}:
+      Nat.mul(4n, Nat.mul(Nat.add(Nat.mul(2n, ef), h), ne))
+
+# Whether `(h, ef, k)` satisfies the FP8 Wave MME TPC kernel VLM/SLM capacity and vector alignment
+# bounds: `align > 0`, `0 < h <= h_cap`, `h % align == 0`, `0 < ef <= ef_cap`, `ef % align == 0`,
+# and `0 < k <= k_cap`.
+def mw_fp8_shape_ok(+h: Nat, +ef: Nat, +k: Nat, +h_cap: Nat, +ef_cap: Nat, +align: Nat, +k_cap: Nat) -> Bool:
+  match align:
+    case 0n:
+      False{}
+    case 1n+ap:
+      Bool.and(
+        Nat.is_lt(0n, h),
+        Bool.and(
+          Nat.is_le(h, h_cap),
+          Bool.and(
+            Nat.is_eq(Nat.mod(h, 1n+ap), 0n),
+            Bool.and(
+              Nat.is_lt(0n, ef),
+              Bool.and(
+                Nat.is_le(ef, ef_cap),
+                Bool.and(
+                  Nat.is_eq(Nat.mod(ef, 1n+ap), 0n),
+                  Bool.and(Nat.is_lt(0n, k), Nat.is_le(k, k_cap))
+                )
+              )
+            )
+          )
+        )
+      )
+
+# Safety eligibility predicate for FP8 Wave MME routed-MoE lowering.
+# `cal_pass` is True only during `--fp8-calibrate` BF16 activation-scale collection (never during FP8 inference).
+def mw_fp8_eligible(
+  has_mme_fw: Bool,
+  is_routed: Bool,
+  is_fp8: Bool,
+  cal_pass: Bool,
+  is_spilled: Bool,
+  is_packed: Bool,
+  is_ar: Bool,
+  shape_ok: Bool,
+  slots_ok: Bool,
+  table_ok: Bool
+) -> Bool:
+  Bool.and(
+    has_mme_fw,
+    Bool.and(
+      is_routed,
+      Bool.and(
+        is_fp8,
+        Bool.and(
+          Bool.not(cal_pass),
+          Bool.and(
+            Bool.not(is_spilled),
+            Bool.and(
+              Bool.not(is_packed),
+              Bool.and(
+                Bool.not(is_ar),
+                Bool.and(shape_ok, Bool.and(slots_ok, table_ok))
+              )
+            )
+          )
+        )
+      )
+    )
+  )
+
+# promise: an FP8 expert matrix occupies exactly d0 * d1 bytes in HBM
+# catches: indexing FP8 expert HBM offsets with BF16 2-byte stride or wrong product
+law mw_expert_bytes_fp8_exact:
+  for d0: Nat
+  for d1: Nat
+  {mw_expert_bytes(d0, d1, True{}) == Nat.mul(d0, d1) : Nat}
+
+def mw_expert_bytes_fp8_exact(d0, d1):
+  L.nat_add_zero_r(Nat.mul(d0, d1))
+
+# promise: a BF16 expert matrix occupies exactly twice the bytes of the same FP8 expert matrix
+# catches: mis-scaling BF16 vs FP8 expert table strides in MmeWaveRuntime
+law mw_expert_bytes_bf16_double_fp8:
+  for d0: Nat
+  for d1: Nat
+  {mw_expert_bytes(d0, d1, False{}) == Nat.mul(2n, mw_expert_bytes(d0, d1, True{})) : Nat}
+
+def mw_expert_bytes_bf16_double_fp8(d0, d1):
+  +p = Nat.mul(d0, d1)
+  e1 = Equal.sym(Nat, Nat.add(p, 0n), p, L.nat_add_zero_r(p))
+  %e1 : {Nat.mul(2n, p) == Nat.mul(2n, _) : Nat}
+  {==}
+
+# promise: one FP8 F32 activation-scale wave occupies exactly twice the bytes of a BF16 slab of the same shape (4 bytes per scale)
+# catches: wrong scale element width or dropped wave_slots/c factor in FP8 scale wave stride
+law mw_scale_wave_bytes_exact:
+  for ws: Nat
+  for c: Nat
+  {mw_scale_wave_bytes(ws, c) == Nat.mul(2n, mw_expert_bytes(ws, c, False{})) : Nat}
+
+def mw_scale_wave_bytes_exact(ws, c):
+  L.nat_mul_assoc(2n, 2n, Nat.mul(ws, c))
+
+# promise: without EW_int_sa, FP8 routed expert scales occupy exactly 4 * (2*ef*ne) + 4 * (h*ne) bytes
+# catches: mis-sizing EW12_scale + EW3_scale or retaining EW_int_sa bytes when Wave MME omits EW_int_sa
+law mw_fp8_scale_bytes_wave_exact:
+  for +h: Nat
+  for +ef: Nat
+  for +ne: Nat
+  {mw_fp8_expert_scale_bytes(h, ef, ne, False{}) == Nat.add(Nat.mul(4n, Nat.mul(Nat.mul(2n, ef), ne)), Nat.mul(4n, Nat.mul(h, ne))) : Nat}
+
+def mw_fp8_scale_bytes_wave_exact(h, ef, ne):
+  +e1 = L.nat_mul_add_dist_r(Nat.mul(2n, ef), h, ne)
+  +e2 = L.nat_mul_add_dist_l(4n, Nat.mul(Nat.mul(2n, ef), ne), Nat.mul(h, ne))
+  Equal.trans(
+    Nat,
+    Nat.mul(4n, Nat.mul(Nat.add(Nat.mul(2n, ef), h), ne)),
+    Nat.mul(4n, Nat.add(Nat.mul(Nat.mul(2n, ef), ne), Nat.mul(h, ne))),
+    Nat.add(Nat.mul(4n, Nat.mul(Nat.mul(2n, ef), ne)), Nat.mul(4n, Nat.mul(h, ne))),
+    mw_cong_mul_l(4n, Nat.mul(Nat.add(Nat.mul(2n, ef), h), ne), Nat.add(Nat.mul(Nat.mul(2n, ef), ne), Nat.mul(h, ne)), e1),
+    e2
+  )
+
+# promise: including EW_int_sa adds exactly 4 * ne bytes to the FP8 routed expert scale extent
+# catches: wrong EW_int_sa per-expert scale count or byte width in the FP8 scale extent check
+law mw_fp8_scale_bytes_int_sa_delta:
+  for +h: Nat
+  for +ef: Nat
+  for +ne: Nat
+  {mw_fp8_expert_scale_bytes(h, ef, ne, True{}) == Nat.add(mw_fp8_expert_scale_bytes(h, ef, ne, False{}), Nat.mul(4n, ne)) : Nat}
+
+def mw_fp8_scale_bytes_int_sa_delta(h, ef, ne):
+  +s = Nat.add(Nat.mul(2n, ef), h)
+  +e1 = L.nat_mul_add_dist_r(s, 1n, ne)
+  +e2 = mw_cong_add_l(Nat.mul(s, ne), Nat.mul(1n, ne), ne, L.nat_add_zero_r(ne))
+  +e12 = Equal.trans(Nat, Nat.mul(Nat.add(s, 1n), ne), Nat.add(Nat.mul(s, ne), Nat.mul(1n, ne)), Nat.add(Nat.mul(s, ne), ne), e1, e2)
+  Equal.trans(
+    Nat,
+    Nat.mul(4n, Nat.mul(Nat.add(s, 1n), ne)),
+    Nat.mul(4n, Nat.add(Nat.mul(s, ne), ne)),
+    Nat.add(Nat.mul(4n, Nat.mul(s, ne)), Nat.mul(4n, ne)),
+    mw_cong_mul_l(4n, Nat.mul(Nat.add(s, 1n), ne), Nat.add(Nat.mul(s, ne), ne), e12),
+    L.nat_mul_add_dist_l(4n, Nat.mul(s, ne), ne)
+  )
+
+# promise: whenever mw_fp8_shape_ok accepts, h, ef, and k are strictly positive and within their kernel VLM/SLM caps
+# catches: admitting zero dimensions or rows wider than XV/S12G/HV/PK local memory in FP8 Wave kernels
+law mw_fp8_shape_bounds:
+  for +h: Nat
+  for +ef: Nat
+  for +k: Nat
+  for +hc: Nat
+  for +ec: Nat
+  for +al: Nat
+  for +kc: Nat
+  {Bool.or(Bool.not(mw_fp8_shape_ok(h, ef, k, hc, ec, al, kc)), Bool.and(Nat.is_lt(0n, h), Bool.and(Nat.is_le(h, hc), Bool.and(Nat.is_lt(0n, ef), Bool.and(Nat.is_le(ef, ec), Bool.and(Nat.is_lt(0n, k), Nat.is_le(k, kc))))))) == True{} : Bool}
+
+def mw_fp8_shape_bounds(h, ef, k, hc, ec, al, kc):
+  match al:
+    case 0n:
+      {==}
+    case 1n+ap:
+      +t0 = Bool.and(Nat.is_lt(0n, k), Nat.is_le(k, kc))
+      +t1 = Bool.and(Nat.is_eq(Nat.mod(ef, 1n+ap), 0n), t0)
+      +t2 = Bool.and(Nat.is_le(ef, ec), t1)
+      +t3 = Bool.and(Nat.is_lt(0n, ef), t2)
+      +t4 = Bool.and(Nat.is_eq(Nat.mod(h, 1n+ap), 0n), t3)
+      +t5 = Bool.and(Nat.is_le(h, hc), t4)
+      +body = Bool.and(Nat.is_lt(0n, h), t5)
+      +h_hp = G.g_and_imp_l(Nat.is_lt(0n, h), t5)
+      +h_hc = G.g_and_imp_r(Nat.is_lt(0n, h), t5, Nat.is_le(h, hc), G.g_and_imp_l(Nat.is_le(h, hc), t4))
+      +h_ep = G.g_and_imp_r(Nat.is_lt(0n, h), t5, Nat.is_lt(0n, ef),
+              G.g_and_imp_r(Nat.is_le(h, hc), t4, Nat.is_lt(0n, ef),
+              G.g_and_imp_r(Nat.is_eq(Nat.mod(h, 1n+ap), 0n), t3, Nat.is_lt(0n, ef),
+              G.g_and_imp_l(Nat.is_lt(0n, ef), t2))))
+      +h_ec = G.g_and_imp_r(Nat.is_lt(0n, h), t5, Nat.is_le(ef, ec),
+              G.g_and_imp_r(Nat.is_le(h, hc), t4, Nat.is_le(ef, ec),
+              G.g_and_imp_r(Nat.is_eq(Nat.mod(h, 1n+ap), 0n), t3, Nat.is_le(ef, ec),
+              G.g_and_imp_r(Nat.is_lt(0n, ef), t2, Nat.is_le(ef, ec),
+              G.g_and_imp_l(Nat.is_le(ef, ec), t1)))))
+      +h_k = G.g_and_imp_r(Nat.is_lt(0n, h), t5, t0,
+              G.g_and_imp_r(Nat.is_le(h, hc), t4, t0,
+              G.g_and_imp_r(Nat.is_eq(Nat.mod(h, 1n+ap), 0n), t3, t0,
+              G.g_and_imp_r(Nat.is_lt(0n, ef), t2, t0,
+              G.g_and_imp_r(Nat.is_le(ef, ec), t1, t0,
+              G.g_and_imp_r(Nat.is_eq(Nat.mod(ef, 1n+ap), 0n), t0, t0, G.g_imp_refl(t0)))))))
+      +g1 = G.g_imp_both(body, Nat.is_le(ef, ec), t0, h_ec, h_k)
+      +g2 = G.g_imp_both(body, Nat.is_lt(0n, ef), Bool.and(Nat.is_le(ef, ec), t0), h_ep, g1)
+      +g3 = G.g_imp_both(body, Nat.is_le(h, hc), Bool.and(Nat.is_lt(0n, ef), Bool.and(Nat.is_le(ef, ec), t0)), h_hc, g2)
+      G.g_imp_both(body, Nat.is_lt(0n, h), Bool.and(Nat.is_le(h, hc), Bool.and(Nat.is_lt(0n, ef), Bool.and(Nat.is_le(ef, ec), t0))), h_hp, g3)
+
+# promise: whenever mw_fp8_shape_ok accepts, align is positive and divides both h and ef evenly
+# catches: admitting align == 0 or unaligned h/ef dimensions that break 256-element FP8 vector stores
+law mw_fp8_shape_aligned:
+  for +h: Nat
+  for +ef: Nat
+  for +k: Nat
+  for +hc: Nat
+  for +ec: Nat
+  for +al: Nat
+  for +kc: Nat
+  {Bool.or(Bool.not(mw_fp8_shape_ok(h, ef, k, hc, ec, al, kc)), Bool.and(Nat.is_lt(0n, al), Bool.and(Nat.is_eq(Nat.mod(h, al), 0n), Nat.is_eq(Nat.mod(ef, al), 0n)))) == True{} : Bool}
+
+def mw_fp8_shape_aligned(h, ef, k, hc, ec, al, kc):
+  match al:
+    case 0n:
+      {==}
+    case 1n+ap:
+      +t0 = Bool.and(Nat.is_lt(0n, k), Nat.is_le(k, kc))
+      +t1 = Bool.and(Nat.is_eq(Nat.mod(ef, 1n+ap), 0n), t0)
+      +t2 = Bool.and(Nat.is_le(ef, ec), t1)
+      +t3 = Bool.and(Nat.is_lt(0n, ef), t2)
+      +t4 = Bool.and(Nat.is_eq(Nat.mod(h, 1n+ap), 0n), t3)
+      +t5 = Bool.and(Nat.is_le(h, hc), t4)
+      +body = Bool.and(Nat.is_lt(0n, h), t5)
+      +h_mh = G.g_and_imp_r(Nat.is_lt(0n, h), t5, Nat.is_eq(Nat.mod(h, 1n+ap), 0n),
+              G.g_and_imp_r(Nat.is_le(h, hc), t4, Nat.is_eq(Nat.mod(h, 1n+ap), 0n),
+              G.g_and_imp_l(Nat.is_eq(Nat.mod(h, 1n+ap), 0n), t3)))
+      +h_me = G.g_and_imp_r(Nat.is_lt(0n, h), t5, Nat.is_eq(Nat.mod(ef, 1n+ap), 0n),
+              G.g_and_imp_r(Nat.is_le(h, hc), t4, Nat.is_eq(Nat.mod(ef, 1n+ap), 0n),
+              G.g_and_imp_r(Nat.is_eq(Nat.mod(h, 1n+ap), 0n), t3, Nat.is_eq(Nat.mod(ef, 1n+ap), 0n),
+              G.g_and_imp_r(Nat.is_lt(0n, ef), t2, Nat.is_eq(Nat.mod(ef, 1n+ap), 0n),
+              G.g_and_imp_r(Nat.is_le(ef, ec), t1, Nat.is_eq(Nat.mod(ef, 1n+ap), 0n),
+              G.g_and_imp_l(Nat.is_eq(Nat.mod(ef, 1n+ap), 0n), t0))))))
+      G.g_imp_both(body, Nat.is_eq(Nat.mod(h, 1n+ap), 0n), Nat.is_eq(Nat.mod(ef, 1n+ap), 0n), h_mh, h_me)
+
+# promise: mw_fp8_shape_ok accepts any positive aligned shape (1+ap, 1+ap, 1) within caps (1+ap, 1+ap, 1+kp)
+# catches: overly strict or constant-False shape admission in mw_fp8_shape_ok
+law mw_fp8_shape_accepts_aligned:
+  for +ap: Nat
+  for +kp: Nat
+  {mw_fp8_shape_ok(1n+ap, 1n+ap, 1n, 1n+ap, 1n+ap, 1n+ap, 1n+kp) == True{} : Bool}
+
+def mw_fp8_shape_accepts_aligned(ap, kp):
+  %Equal.sym(Bool, Nat.is_le(1n+ap, 1n+ap), True{}, L.nat_le_refl(1n+ap)) : {Bool.and(_, Bool.and(Nat.is_eq(Nat.mod(1n+ap, 1n+ap), 0n), Bool.and(_, Bool.and(Nat.is_eq(Nat.mod(1n+ap, 1n+ap), 0n), Nat.is_le(0n, kp))))) == True{} : Bool}
+  %Equal.sym(Nat, Nat.mod(1n+ap, 1n+ap), 0n, G.g_mod_self(ap)) : {Bool.and(Nat.is_eq(_, 0n), Bool.and(Nat.is_eq(_, 0n), Nat.is_le(0n, kp))) == True{} : Bool}
+  L.nat_le_zero(kp)
+
+# promise: whenever FP8 Wave MME activates, MME firmware is present, experts are routed, and weights are FP8
+# catches: enabling FP8 Wave MME without MME firmware, on dense MoE, or on BF16 weights
+law mw_fp8_requires_fw_routed_fp8:
+  for +fw: Bool
+  for +rt: Bool
+  for +fp8: Bool
+  for +cal: Bool
+  for +sp: Bool
+  for +pk: Bool
+  for +ar: Bool
+  for +sh: Bool
+  for +sl: Bool
+  for +tb: Bool
+  {Bool.or(Bool.not(mw_fp8_eligible(fw, rt, fp8, cal, sp, pk, ar, sh, sl, tb)), Bool.and(fw, Bool.and(rt, fp8))) == True{} : Bool}
+
+def mw_fp8_requires_fw_routed_fp8(fw, rt, fp8, cal, sp, pk, ar, sh, sl, tb):
+  match fw rt fp8:
+    case True{} True{} True{}:
+      G.g_bool_or_true_r(Bool.not(mw_fp8_eligible(True{}, True{}, True{}, cal, sp, pk, ar, sh, sl, tb)))
+    case True{} True{} False{}: {==}
+    case True{} False{} _: {==}
+    case False{} _ _: {==}
+
+# promise: FP8 Wave MME never activates on spilled, packed, or AutoRound expert layouts
+# catches: running FP8 Wave MME on non-resident or non-FP8-E4M3 expert weight layouts
+law mw_fp8_refuses_incompatible_layout:
+  for +fw: Bool
+  for +rt: Bool
+  for +fp8: Bool
+  for +cal: Bool
+  for +sp: Bool
+  for +pk: Bool
+  for +ar: Bool
+  for +sh: Bool
+  for +sl: Bool
+  for +tb: Bool
+  {Bool.or(Bool.not(mw_fp8_eligible(fw, rt, fp8, cal, sp, pk, ar, sh, sl, tb)), Bool.and(Bool.not(sp), Bool.and(Bool.not(pk), Bool.not(ar)))) == True{} : Bool}
+
+def mw_fp8_refuses_incompatible_layout(fw, rt, fp8, cal, sp, pk, ar, sh, sl, tb):
+  match fw rt fp8 cal sp pk ar:
+    case True{} True{} True{} False{} False{} False{} False{}:
+      G.g_bool_or_true_r(Bool.not(Bool.and(sh, Bool.and(sl, tb))))
+    case True{} True{} True{} False{} False{} False{} True{}: {==}
+    case True{} True{} True{} False{} False{} True{} _: {==}
+    case True{} True{} True{} False{} True{} _ _: {==}
+    case True{} True{} True{} True{} _ _ _: {==}
+    case True{} True{} False{} _ _ _ _: {==}
+    case True{} False{} _ _ _ _ _: {==}
+    case False{} _ _ _ _ _ _: {==}
+
+# promise: whenever FP8 Wave MME activates, kernel shape, wave slot capacity, and indirection table bounds all hold
+# catches: bypassing shape, slot-packing, or indirection-table checks in FP8 Wave MME eligibility
+law mw_fp8_requires_shape_slots_table:
+  for +fw: Bool
+  for +rt: Bool
+  for +fp8: Bool
+  for +cal: Bool
+  for +sp: Bool
+  for +pk: Bool
+  for +ar: Bool
+  for +sh: Bool
+  for +sl: Bool
+  for +tb: Bool
+  {Bool.or(Bool.not(mw_fp8_eligible(fw, rt, fp8, cal, sp, pk, ar, sh, sl, tb)), Bool.and(sh, Bool.and(sl, tb))) == True{} : Bool}
+
+def mw_fp8_requires_shape_slots_table(fw, rt, fp8, cal, sp, pk, ar, sh, sl, tb):
+  match fw rt fp8 cal sp pk ar sh sl tb:
+    case True{} True{} True{} False{} False{} False{} False{} True{} True{} True{}: {==}
+    case True{} True{} True{} False{} False{} False{} False{} True{} True{} False{}: {==}
+    case True{} True{} True{} False{} False{} False{} False{} True{} False{} _: {==}
+    case True{} True{} True{} False{} False{} False{} False{} False{} _ _: {==}
+    case True{} True{} True{} False{} False{} False{} True{} _ _ _: {==}
+    case True{} True{} True{} False{} False{} True{} _ _ _ _: {==}
+    case True{} True{} True{} False{} True{} _ _ _ _ _: {==}
+    case True{} True{} True{} True{} _ _ _ _ _ _: {==}
+    case True{} True{} False{} _ _ _ _ _ _ _: {==}
+    case True{} False{} _ _ _ _ _ _ _ _: {==}
+    case False{} _ _ _ _ _ _ _ _ _: {==}
+
+# promise: a `--fp8-calibrate` BF16 activation-scale collection pass never activates FP8 Wave MME
+# catches: running FP8 Wave MME during BF16 activation calibration instead of collecting BF16 amax
+law mw_fp8_refuses_cal_pass:
+  for fw: Bool
+  for rt: Bool
+  for fp8: Bool
+  for sp: Bool
+  for pk: Bool
+  for ar: Bool
+  for sh: Bool
+  for sl: Bool
+  for tb: Bool
+  {mw_fp8_eligible(fw, rt, fp8, True{}, sp, pk, ar, sh, sl, tb) == False{} : Bool}
+
+def mw_fp8_refuses_cal_pass(fw, rt, fp8, sp, pk, ar, sh, sl, tb):
+  match fw rt fp8:
+    case True{} True{} True{}: {==}
+    case True{} True{} False{}: {==}
+    case True{} False{} _: {==}
+    case False{} _ _: {==}
+
+# promise: a resident non-calibrating FP8 routed model with MME firmware and valid shape/slots/table is accepted
+# catches: constant-False or over-constrained refusal in mw_fp8_eligible
+law mw_fp8_accepts_valid:
+  {mw_fp8_eligible(True{}, True{}, True{}, False{}, False{}, False{}, False{}, True{}, True{}, True{}) == True{} : Bool}
+
+def mw_fp8_accepts_valid():
+  {==}
