@@ -29,6 +29,7 @@ const MADV_NOHUGEPAGE: i32 = 15;
 unsafe extern "C" {
     fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64)
         -> *mut c_void;
+    fn getpagesize() -> i32;
     fn munmap(addr: *mut c_void, len: usize) -> i32;
     fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
 }
@@ -91,13 +92,41 @@ impl AnonMap {
     /// Maps room for `bytes` (see [`Self::mapped_len`]), taken out of `leave`. The pages are
     /// not touched.
     pub fn new(bytes: u64, leave: &mut Admitted) -> Result<Self, String> {
-        let len = usize::try_from(Self::mapped_len(bytes))
-            .map_err(|_| format!("a mapping of {bytes} bytes does not fit this address space"))?;
+        Self::map_aligned(bytes, HUGE_PAGE, MADV_HUGEPAGE, leave)
+    }
+
+    /// Bytes charged for a sparse-access table, rounded to ordinary pages.
+    pub(crate) fn base_mapped_len(bytes: u64) -> Option<u64> {
+        // SAFETY: getpagesize has no arguments or side effects.
+        let page = u64::try_from(unsafe { getpagesize() }).ok()?;
+        bytes.max(1).checked_next_multiple_of(page)
+    }
+
+    pub(crate) fn base_pages(bytes: u64, leave: &mut Admitted) -> Result<Self, String> {
+        let page = Self::base_mapped_len(1).ok_or("invalid base page size")?;
+        Self::map_aligned(bytes, page, MADV_NOHUGEPAGE, leave)
+    }
+
+    fn map_aligned(
+        bytes: u64,
+        align: u64,
+        advice: i32,
+        leave: &mut Admitted,
+    ) -> Result<Self, String> {
+        let len = bytes
+            .max(1)
+            .checked_next_multiple_of(align)
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or_else(|| format!("a mapping of {bytes} bytes does not fit this address space"))?;
         leave.draw(len as u64)?;
-        // Over-map by one huge page so that the part kept can start on a huge-page boundary:
-        // only an aligned range can be backed by huge pages.
+        // Only huge-page allocations require extra space to align the mapping.
         let span = len
-            .checked_add(HUGE_PAGE as usize)
+            .checked_add(if advice == MADV_HUGEPAGE {
+                align as usize
+            } else {
+                0
+            })
             .ok_or_else(|| format!("a mapping of {bytes} bytes overflows"))?;
         // SAFETY: a fresh anonymous mapping at an address the kernel picks.
         let raw = unsafe {
@@ -117,7 +146,7 @@ impl AnonMap {
             ));
         }
         let base = raw as usize;
-        let start = base.next_multiple_of(HUGE_PAGE as usize);
+        let start = base.next_multiple_of(align as usize);
         let (head, tail) = (start - base, base + span - (start + len));
         // SAFETY: both ranges lie inside the mapping made above and are not used after this.
         unsafe {
@@ -128,19 +157,12 @@ impl AnonMap {
                 munmap((start + len) as *mut c_void, tail);
             }
             // advice only: a kernel without transparent huge pages keeps 4 KiB pages
-            madvise(start as *mut c_void, len, MADV_HUGEPAGE);
+            madvise(start as *mut c_void, len, advice);
         }
         Ok(Self {
             ptr: start as *mut u8,
             len,
         })
-    }
-
-    /// Request base pages before populating a sparse-access table. This avoids
-    /// synchronous huge-page compaction as a large admitted table is filled.
-    pub(crate) fn prefer_base_pages(&mut self) {
-        // SAFETY: the entire mapping is owned by this object and writable.
-        unsafe { madvise(self.ptr.cast(), self.len, MADV_NOHUGEPAGE) };
     }
 
     pub fn len(&self) -> usize {

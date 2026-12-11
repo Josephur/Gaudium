@@ -13,6 +13,7 @@
 #include "tpc_test_core_api.h"
 
 #include <dlfcn.h>
+#include <sys/mman.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -34,6 +35,7 @@ struct Buf {
     TensorDataType dt;
     std::vector<uint64_t> sizes;      // fastest dimension first
     std::vector<uint8_t> bytes;
+    uint8_t* sparse = nullptr;
     size_t esize() const { return dt == DATA_F8_143 || dt == DATA_U8 ? 1 : dt == DATA_BF16 ? 2 : 4; }
     size_t count() const { size_t n = 1; for (uint64_t s : sizes) n *= s; return n; }
     Buf(TensorDataType t, std::vector<uint64_t> s) : dt(t), sizes(std::move(s)) { bytes.assign(count() * esize(), 0); }
@@ -48,7 +50,7 @@ static uint32_t dtype_code(TensorDataType t) { return t == DATA_F8_143 ? 0 : t =
 static tpc_tests::TensorDesc2 descriptor(Buf& b) {
     tpc_tests::TensorDesc2 d;
     memset(&d, 0, sizeof(d));
-    d.baseAddrUnion.baseAddr = reinterpret_cast<uint64_t>(b.bytes.data());
+    d.baseAddrUnion.baseAddr = reinterpret_cast<uint64_t>(b.sparse ? b.sparse : b.bytes.data());
     uint32_t mask = 0, stride = 1;
     for (size_t i = 0; i < b.sizes.size(); ++i) {
         d.dimDescriptors[i].size = static_cast<uint32_t>(b.sizes[i]);
@@ -181,6 +183,37 @@ static std::string simulate(Glue& glue, const char* guid, std::vector<Buf*> ins,
 
 // ---- cases ------------------------------------------------------------------------------------------------------------
 struct Case { const char* name; std::function<std::string(Glue&)> run; };
+
+static std::string case_ple_gather(Glue& g) {
+    constexpr unsigned heads = 16, tokens = 3;
+    constexpr unsigned boundary = 1u << 24;  // 4 GiB in 256-byte rows
+    const unsigned keys[] = {0, 1, boundary - 1, boundary, boundary + 1, boundary + 2};
+    Buf table(DATA_BF16, {128, 1}), host(DATA_BF16, {128 * heads, tokens});
+    Buf idx(DATA_I32, {heads, tokens}), dst(DATA_BF16, host.sizes);
+    table.sizes[1] = boundary + 3;
+    const size_t length = table.count() * table.esize();
+    void* region = mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (region == MAP_FAILED) return "cannot reserve sparse PLE fixture";
+    table.sparse = static_cast<uint8_t*>(region);
+    for (unsigned k = 0; k < 6; ++k)
+        for (unsigned j = 0; j < 128; ++j)
+            reinterpret_cast<uint16_t*>(region)[size_t(keys[k]) * 128 + j] = uint16_t(32768 + k * 128 + j);
+    for (size_t i = 0; i < host.count(); ++i) host.bf16()[i] = uint16_t(i + 1);
+    auto slots = reinterpret_cast<int32_t*>(idx.bytes.data());
+    std::string err;
+    for (int mode = 0; mode < 3 && err.empty(); ++mode) {
+        for (size_t i = 0; i < idx.count(); ++i)
+            slots[i] = mode == 1 || (mode == 2 && i % 2) ? -1 : int32_t(keys[i % 6]);
+        err = simulate(g, "gaudium_ple_gather", {&table, &host, &idx}, {&dst}, {}, "GAUDIUM_PLEGATHER_ELF");
+        for (size_t i = 0; i < dst.count() && err.empty(); ++i) {
+            int32_t slot = slots[i / 128];
+            uint16_t expected = slot < 0 ? host.bf16()[i] : reinterpret_cast<uint16_t*>(region)[size_t(slot) * 128 + i % 128];
+            if (dst.bf16()[i] != expected) err = "wrong BF16 bits for slot " + std::to_string(slot);
+        }
+    }
+    munmap(region, length);
+    return err;
+}
 
 static std::string case_gdn_relayout(Glue& g) {
     const uint64_t heads = 48;
@@ -915,6 +948,7 @@ static const Case CASES[] = {
     {"moe_hot", case_moe_hot},
     {"attn_vnat8", case_attn_vnat8},
     {"attn_softmax16_fp8", case_attn_softmax16_fp8},
+    {"ple_gather", case_ple_gather},
     {"gdn_relayout", case_gdn_relayout},
     {"zero", case_zero},
     {"attn_prepq", case_attn_prepq},
@@ -1696,7 +1730,7 @@ int main(int argc, char** argv) {
     const std::string kdir = argv[1];
     // the glue reads each kernel's ELF from its variable, as the engine sets them (gaudium/src/kernels.rs)
     const char* elfs[][2] = {{"GAUDIUM_MOEEXPAND_ELF", "moe_expand_gaudi2.o"}, {"GAUDIUM_MOEEXPAND2_ELF", "moe_expand2_gaudi2.o"}, {"GAUDIUM_MOEEXPANDD_ELF", "moe_expandd_gaudi2.o"}, {"GAUDIUM_MOEHOT_ELF", "moe_hot_gaudi2.o"}, {"GAUDIUM_MOEPACKIDS_ELF", "moe_pack_ids_gaudi2.o"},
-                             {"GAUDIUM_RELAY_ELF", "gdn_relayout_gaudi2.o"}, {"GAUDIUM_RELAYS_ELF", "gdn_relayouts_gaudi2.o"},
+                             {"GAUDIUM_PLEGATHER_ELF", "ple_gather_gaudi2.o"}, {"GAUDIUM_RELAY_ELF", "gdn_relayout_gaudi2.o"}, {"GAUDIUM_RELAYS_ELF", "gdn_relayouts_gaudi2.o"},
                              {"GAUDIUM_ZERO_ELF", "zero_gaudi2.o"}, {"GAUDIUM_ANORM_ELF", "add_norm_gaudi2.o"},
                              {"GAUDIUM_ANORMP_ELF", "add_normp_gaudi2.o"},
                              {"GAUDIUM_ANORM_FP8_ELF", "add_norm_fp8_gaudi2.o"},

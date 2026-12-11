@@ -61,9 +61,11 @@ use crate::verified::HbmCat;
 pub mod graphs;
 pub mod insight;
 pub mod lanes;
+mod ple_storage;
 pub mod mtp;
 pub mod packer;
 mod prof;
+use crate::engine::qwen4_ple_cache::Batch as PleBatch;
 mod readout;
 pub mod ref_twin;
 mod vision;
@@ -1579,6 +1581,8 @@ impl TileRecipes {
 
 /// The host side of the n-gram embedding: one table per PLE layer.
 pub(super) struct HostPle {
+    tiers: Vec<ple_storage::Tier>,
+    verbose: bool,
     pub cfg: PleConfig,
     /// `(decoder layer, table)`, in layer order.
     pub tables: Vec<(usize, Qwen4Ple)>,
@@ -1586,43 +1590,6 @@ pub(super) struct HostPle {
 }
 
 impl HostPle {
-    fn row_budget(memory: &crate::hostmem::HostMemory, bytes: u64) -> Option<crate::hostmem::Admitted> {
-        if !memory.limits_known() {
-            return None;
-        }
-        let available = memory.available();
-        // TODO(rusty-bends-overhaul): charge every rounded mapping and leave the default host cache budget available.
-        let spare = available.saturating_sub(crate::verified::hc_default_budget(available));
-        crate::hostmem::Admitted::ask(bytes, spare)
-    }
-
-    fn load_resident_if_fits(&mut self, live: &LiveReporter, verbose: bool) {
-        let Some(bytes) = self.tables.iter().try_fold(0u64, |sum, (_, table)| {
-            sum.checked_add(table.resident_bytes()?)
-        }) else {
-            return;
-        };
-        let memory = crate::hostmem::HostMemory::read();
-        let Some(mut budget) = Self::row_budget(&memory, bytes) else {
-            if verbose {
-                eprintln!("[gaudium] qwen4 PLE: using positioned reads; resident rows need {:.2} GiB", gib(bytes));
-            }
-            return;
-        };
-        live.set_phase("loading", "loading resident host PLE rows");
-        let start = Instant::now();
-        let result = self.tables.iter_mut().try_for_each(|(_, table)| table.load_resident(&mut budget));
-        if verbose {
-            match result {
-                Ok(()) => eprintln!(
-                    "[gaudium] qwen4 PLE: loaded {:.2} GiB of resident rows in {:.2}s",
-                    gib(bytes), start.elapsed().as_secs_f64()
-                ),
-                Err(e) => eprintln!("[gaudium] qwen4 PLE: using positioned reads for unloaded tables: {e}"),
-            }
-        }
-    }
-
     fn open(
         dir: &Path,
         store: &SafetensorsStore,
@@ -1650,7 +1617,13 @@ impl HostPle {
             tables.push((l, Qwen4Ple::open(dir, store, prefix, &cfg, idx)?));
         }
         let dim = cfg.ple_embed_dim as usize;
-        Ok(Some(Self { cfg, tables, dim }))
+        Ok(Some(Self {
+            cfg,
+            tables,
+            dim,
+            tiers: Vec::new(),
+            verbose: false,
+        }))
     }
 }
 
@@ -2110,6 +2083,9 @@ pub struct Qwen4Engine {
 
 impl Drop for Qwen4Engine {
     fn drop(&mut self) {
+        if let Some(p) = self.ple.as_ref() {
+            p.log_stats();
+        }
         let drain_ok = self.dev.sync_all().is_ok() && !self.dev.is_undrained();
         self.drain_failed = crate::core::qwen4::drain_poison_next(self.drain_failed, drain_ok);
         if !self.drain_failed {
@@ -2550,7 +2526,7 @@ pub(super) struct PrefillRun {
     sync_ms: f64,
     last: (u64, u64),
     tiles_done: Vec<(u64, u64)>,
-    ple_bufs: Vec<Vec<u8>>,
+    ple_bufs: Vec<PleBatch>,
 }
 
 impl PrefillRun {
@@ -3368,7 +3344,7 @@ impl Qwen4Engine {
         } else {
             None
         };
-        let mem_report = plan.mem_report_with_lanes(
+        let mut mem_report = plan.mem_report_with_lanes(
             ws_bytes,
             df2.is_some() || mtp_cfg.is_some(),
             model_name,
@@ -3417,9 +3393,6 @@ impl Qwen4Engine {
             );
             return Ok(Q4Done::Planned);
         };
-        if cfg.verbose && mem_report_ok {
-            mem_report.log_plan();
-        }
         let (free_hbm, _) = dev_ref
             .memory_info()
             .map_err(|e| format!("query HBM info: {e}"))?;
@@ -3446,10 +3419,16 @@ impl Qwen4Engine {
                 gib(shortfall),
             ));
         }
-        if cfg.verbose {
-            eprintln!("[gaudium] {plan_line} fits ({:.2} GiB free)", gib(free_hbm));
-        }
-
+        let gather_max = prefill_tile.max(max_decode_t);
+        let park = crate::prefix_park::config().map_or(0, |c| c.bytes);
+        let spare = free_hbm
+            .saturating_sub(total)
+            .saturating_sub(2 << 30)
+            .saturating_sub(park);
+        let ple_device_bytes = match ple.as_mut() {
+            Some(p) => p.resolve_tiers(cfg, spare, gather_max)?,
+            None => 0,
+        };
         // ---- allocate, seal ----
         let dev = dev_slot.as_mut().expect("device opened");
         let mut arenas = vec![
@@ -3467,6 +3446,41 @@ impl Qwen4Engine {
                 dev.alloc_arena(lane_other_bytes.max(256), HbmCat::CatOther, "q4_lanes")
                     .map_err(|e| format!("alloc batched lanes arena: {e}"))?,
             );
+        }
+        let zero_arena_end = arenas.len();
+        if let Some(p) = ple.as_mut() {
+            if ple_device_bytes > 0 {
+                let mut arena = dev
+                    .alloc_arena(ple_device_bytes, HbmCat::CatOther, "q4_ple")
+                    .map_err(|e| format!("allocate PLE table and gather inputs: {e}"))?;
+                let mut widths: BTreeSet<_> = Q4_TILE_LADDER
+                    .iter()
+                    .copied()
+                    .filter(|&t| t <= prefill_tile)
+                    .collect();
+                widths.extend(1..=max_decode_t);
+                p.bind_tiers(
+                    suballoc(&mut arena, ple_device_bytes)?,
+                    &widths,
+                    &kenv,
+                    &compile,
+                )?;
+                mem_report.add(
+                    HbmCat::CatOther,
+                    "PLE",
+                    "row table and gather inputs",
+                    ple_device_bytes,
+                );
+                ledger.record(HbmCat::CatOther, ple_device_bytes);
+                arenas.push(arena);
+            }
+        }
+        if cfg.verbose {
+            eprintln!("[gaudium] {plan_line}; PLE table and gather inputs {:.3} GiB; total {:.3} GiB ({:.2} GiB free)",
+                gib(ple_device_bytes), gib(total + ple_device_bytes), gib(free_hbm));
+            if mem_report_ok {
+                mem_report.log_plan();
+            }
         }
         let mut addrs =
             Addrs::assign(&plan, &mut |arena, bytes| suballoc(&mut arenas[arena], bytes))?;
@@ -3599,7 +3613,8 @@ impl Qwen4Engine {
                     v.upload_weights(dev, &store, stage.as_mut().expect("staging buffer"))?;
             }
             // caches, state and activations start as zeros (no stale NaN is ever read)
-            for arena in &arenas[1..] {
+            // Every valid PLE slot and gather input is initialized before its first read.
+            for arena in &arenas[1..zero_arena_end] {
                 dev.zero_hbm_compute(arena.base(), arena.used() & !3)
                     .map_err(|e| format!("zero HBM arena: {e}"))?;
             }
@@ -3804,12 +3819,24 @@ impl Qwen4Engine {
                 max_ple_slots,
                 prefill_stage_io,
             )?;
+            let extra = if ple_device_bytes == 0 {
+                0
+            } else {
+                ple.as_ref().map_or(0, |p| {
+                    p.tables.len()
+                        * (gather_max as usize * p.cfg.ngram_heads() as usize * 4 + IO_ALIGN)
+                })
+            };
             let stage_io = dev
-                .alloc_pinned(stage_bytes)
+                .alloc_pinned(
+                    stage_bytes
+                        .checked_add(extra)
+                        .ok_or("PLE staging size overflow")?,
+                )
                 .map_err(|e| format!("alloc pinned IO buffer: {e}"))?;
             Ok((decode_launches, stage_io))
         })();
-        let (decode_launches, stage_io) = match init_res {
+        let (decode_launches, mut stage_io) = match init_res {
             Ok(v) => v,
             Err(e) => {
                 if dev.is_undrained() || dev.sync_all().is_err() {
@@ -3850,7 +3877,8 @@ impl Qwen4Engine {
 
         drop(store);
         if let Some(p) = ple.as_mut() {
-            p.load_resident_if_fits(&live, cfg.verbose);
+            live.set_phase("loading", "loading PLE storage");
+            p.start_tiers(cfg, dev, &mut stage_io)?;
         }
         full_tile.ensure_prepared_for(
             0,
@@ -4032,6 +4060,9 @@ impl Qwen4Engine {
     pub(super) fn preserve_resources_for_teardown(&mut self) {
         self.dev.mark_undrained();
         self.stage_io.leak_for_device_teardown();
+        if let Some(p) = self.ple.as_mut() {
+            p.preserve_gathers();
+        }
         if let Some(v) = self.vision.as_mut() {
             v.preserve_for_teardown();
         }
@@ -4055,6 +4086,9 @@ impl Qwen4Engine {
         context: &str,
         sync_res: Result<(), crate::synapse::ffi::SynapseError>,
     ) -> Result<(), String> {
+        if let Some(p) = self.ple.as_mut() {
+            p.invalidate();
+        }
         let drain_ok = sync_res.is_ok() && !self.dev.is_undrained();
         self.drain_failed = crate::core::qwen4::drain_poison_next(self.drain_failed, drain_ok);
         if self.drain_failed {
@@ -4244,15 +4278,13 @@ impl Qwen4Engine {
         Ok(())
     }
 
-    /// Stages `tokens`, `pos`, optional `extra` (`(&[i32], addr)` slices such as `a_in`,
-    /// `ctx_cursor` or `mtp_ctx_ids`) and every PLE layer's n-gram rows directly into `stage_io`,
-    /// then sends them in one batched H2D copy. Advances `ctx` past `tokens` when `advance_ctx` is true.
+    /// Enqueue scalar inputs and the prefetched PLE rows, then gather any HBM slots.
     fn upload_step_inputs_prefetched(
         &mut self,
         tokens: &[i32],
         pos: u64,
         extra: &[(&[i32], u64)],
-        prefetched_ple: &[Vec<u8>],
+        prefetched_ple: &[PleBatch],
     ) -> Result<f64, String> {
         let ids_addr = self.addrs.scratch("ids")?;
         let cur_addr = self.addrs.scratch("cursor")?;
@@ -4288,23 +4320,22 @@ impl Qwen4Engine {
         for &(vals, addr) in extra {
             push_i32s(vals, addr)?;
         }
-        for (bytes, &addr) in prefetched_ple.iter().zip(&ple_addrs) {
-            let nbytes = bytes.len();
-            let end = off + nbytes;
-            if end > buf.len() {
-                return Err(format!(
-                    "qwen4: step inputs need {end} bytes, the IO buffer holds {}",
-                    buf.len()
-                ));
-            }
-            buf[off..end].copy_from_slice(bytes);
-            xfers.push((off, nbytes, addr));
-            off = end.div_ceil(IO_ALIGN) * IO_ALIGN;
-        }
         let t_h2d = Instant::now();
-        self.dev
-            .copy_h2d_pinned_batch_sync(&self.stage_io, &xfers)
-            .map_err(|e| format!("qwen4: copy step inputs: {e}"))?;
+        if let Some(p) = self.ple.as_ref() {
+            p.upload_rows(
+                &self.dev,
+                &mut self.stage_io,
+                off,
+                xfers,
+                prefetched_ple,
+                &ple_addrs,
+                tokens.len() as u64,
+            )?;
+        } else {
+            self.dev
+                .copy_h2d_pinned_batch_sync(&self.stage_io, &xfers)
+                .map_err(|e| format!("qwen4: copy step inputs: {e}"))?;
+        }
         Ok(t_h2d.elapsed().as_secs_f64() * 1000.0)
     }
 
@@ -4352,20 +4383,17 @@ impl Qwen4Engine {
         push_i32s(tokens, ids_addr)?;
         push_i32s(&[pos as i32], cur_addr)?;
         push_i32s(&[accepted_row], accepted_addr)?;
-        if let (Some(p), Some(c)) = (&self.ple, ctx) {
-            let nbytes = tokens.len() * p.dim * 2;
-            for ((_, table), &addr) in p.tables.iter().zip(&ple_addrs) {
-                let end = off + nbytes;
-                if end > buf.len() {
-                    return Err(format!(
-                        "qwen4: step inputs need {end} bytes, the IO buffer holds {}",
-                        buf.len()
-                    ));
-                }
-                table.lookup_bf16_bytes(c, tokens, &mut buf[off..end])?;
-                xfers.push((off, nbytes, addr));
-                off = end.div_ceil(IO_ALIGN) * IO_ALIGN;
-            }
+        if let (Some(p), Some(c)) = (&mut self.ple, ctx) {
+            let rows = p.prepare_rows(&[(tokens, c)])?;
+            return p.upload_rows(
+                &self.dev,
+                &mut self.stage_io,
+                off,
+                xfers,
+                &rows,
+                &ple_addrs,
+                tokens.len() as u64,
+            );
         }
         self.dev
             .enqueue_h2d_compute_batch(&self.stage_io, &xfers)
@@ -4574,10 +4602,7 @@ impl Qwen4Engine {
                 }
             }
         }
-        let ple_bufs: Vec<Vec<u8>> = match &self.ple {
-            Some(p) => p.tables.iter().map(|_| Vec::new()).collect(),
-            None => Vec::new(),
-        };
+        let ple_bufs = Vec::new();
         Ok(PrefillRun {
             prompt_len,
             next: 0,
@@ -4633,12 +4658,8 @@ impl Qwen4Engine {
         // Prefetch this tile's host PLE embeddings BEFORE syncing the previous tile so the
         // parallel NVMe/page-cache reads overlap with the card executing the previous tile.
         let t_ple = Instant::now();
-        if let (Some(p), Some(c)) = (&self.ple, ctx.as_mut()) {
-            let nbytes = slice.len() * p.dim * 2;
-            for ((_, table), dst) in p.tables.iter().zip(&mut st.ple_bufs) {
-                dst.resize(nbytes, 0);
-                table.lookup_bf16_bytes(c, slice, dst)?;
-            }
+        if let (Some(p), Some(c)) = (&mut self.ple, ctx.as_mut()) {
+            st.ple_bufs = p.prepare_rows(&[(slice, c)])?;
             c.advance(slice);
         }
         st.ple_ms += t_ple.elapsed().as_secs_f64() * 1000.0;
@@ -5490,6 +5511,9 @@ impl Qwen4Engine {
             }
             res = Err(drain_res.err().unwrap_or(e));
         }
+        if let Some(p) = &self.ple {
+            p.log_stats();
+        }
         self.live.end_request_with(match &res {
             Ok(r) if r.stopped_by_cancel => "cancelled",
             Ok(_) => "done",
@@ -5704,22 +5728,24 @@ impl Qwen4Engine {
                 cur_dst.copy_from_slice(&(cursor as i32).to_le_bytes());
                 dec_xfers.push((off, 4, dec_cur_addr));
                 off += IO_ALIGN;
-                if let (Some(p), Some(c)) = (&self.ple, ctx.as_mut()) {
-                    let nbytes = p.dim * 2;
-                    for ((_, table), &addr) in p.tables.iter().zip(&dec_ple_addrs) {
-                        let dst = buf
-                            .get_mut(off..off + nbytes)
-                            .ok_or_else(|| "qwen4: step IO staging buffer too small for PLE".to_string())?;
-                        table.lookup_bf16_bytes(c, &[cur], dst)?;
-                        dec_xfers.push((off, nbytes, addr));
-                        off += nbytes.div_ceil(IO_ALIGN) * IO_ALIGN;
-                    }
+                if let (Some(p), Some(c)) = (&mut self.ple, ctx.as_mut()) {
+                    let rows = p.prepare_rows(&[(&[cur], c)])?;
+                    p.upload_rows(
+                        &self.dev,
+                        &mut self.stage_io,
+                        off,
+                        std::mem::take(&mut dec_xfers),
+                        &rows,
+                        &dec_ple_addrs,
+                        1,
+                    )?;
                     c.advance(&[cur]);
+                } else {
+                    self.dev
+                        .enqueue_h2d_compute_batch(&self.stage_io, &dec_xfers)
+                        .map_err(|e| format!("qwen4: enqueue decode inputs: {e}"))?;
                 }
             }
-            self.dev
-                .enqueue_h2d_compute_batch(&self.stage_io, &dec_xfers)
-                .map_err(|e| format!("qwen4: enqueue decode inputs: {e}"))?;
             if let Some(p) = self.prof.as_mut() {
                 p.before_launch(&self.dev, steps, false)?;
             }
@@ -6586,11 +6612,13 @@ mod tests {
 
     #[test]
     fn ple_residency_leaves_host_cache_room_and_requires_known_limits() {
-        let mut memory = crate::hostmem::HostMemory::of_host(1024);
-        assert_eq!(HostPle::row_budget(&memory, 768).unwrap().left(), 768);
-        assert!(HostPle::row_budget(&memory, 769).is_none());
+        let g = 1u64 << 30;
+        let mut memory = crate::hostmem::HostMemory::of_host(16 * g);
+        assert_eq!(ple_storage::ram_available(&memory, None), 10 * g);
+        assert_eq!(ple_storage::ram_available(&memory, Some(3 * g)), 11 * g);
+        assert_eq!(ple_storage::ram_available(&memory, Some(20 * g)), 0);
         memory.unread = Some("unknown limit".into());
-        assert!(HostPle::row_budget(&memory, 1).is_none());
+        assert_eq!(ple_storage::ram_available(&memory, Some(0)), 0);
     }
 
     #[test]

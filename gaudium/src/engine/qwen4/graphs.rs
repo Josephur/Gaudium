@@ -2568,6 +2568,33 @@ pub fn build_q4_hc_mean_graph(spec: &ModelSpec, t: u64) -> GraphBuilder {
     gb
 }
 
+/// Materialize a packed embedding for the following PLE graph on the same stream.
+pub(super) fn ple_gather_graph(
+    slots: u64,
+    heads: u64,
+    t: u64,
+    hashes: &[(String, String)],
+) -> GraphBuilder {
+    let mut g = GraphBuilder::new(format!("g_q4_ple_T{t}_H{heads}_S{slots}_gather"));
+    for (k, h) in hashes {
+        g.record_kernel_elf_hash(k, h);
+    }
+    // TODO(rusty-bends-overhaul): the final dimension is the row coordinate; its
+    // extended AGU product reaches rows beyond a 32-bit byte displacement.
+    let table = g.add_persistent_tensor("table", SynDataType::Bf16, &[128, slots]);
+    let host = g.add_persistent_tensor("host", SynDataType::Bf16, &[128 * heads, t]);
+    let idx = g.add_persistent_tensor("idx", SynDataType::Int32, &[heads, t]);
+    let out = g.add_persistent_tensor("out", SynDataType::Bf16, &[128 * heads, t]);
+    g.add_node(
+        "gaudium_ple_gather",
+        "gather",
+        &[table, host, idx],
+        &[out],
+        &[],
+    );
+    g
+}
+
 /// Standalone PLE prefill tile recipe (`R_in {RW, t}, ple_emb {PE, t}, L_ps_in -> R_out, L_ps_out`).
 pub fn build_q4_prefill_ple_graph(
     spec: &ModelSpec,

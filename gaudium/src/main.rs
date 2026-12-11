@@ -675,6 +675,8 @@ fn print_usage() {
          \x20                       sizes' encoder (about 0.6 GB of weights) and its buffers are\n\
          \x20                       planned for the longest clip this allows; it needs the model's\n\
          \x20                       image path\n\
+         \x20 --ple-tier <SPEC>       Qwen4 PLE storage across HBM, RAM and NVMe (default auto).\n\
+         \x20 --model-ple-tier <id=SPEC>  PLE storage override for one served model.\n\
          \x20 --model-vision <id=N|off|host[:N]>  The vision tower of model <id> instead of the\n\
          \x20                       options above: its largest image in patches on the card, off for\n\
          \x20                       text only, or host (optional :N patch cap) to run the image path\n\
@@ -1286,6 +1288,8 @@ fn print_usage() {
          \x20                       projections, hyper-connections, PLE and shared MLP with FP8 routed\n\
          \x20                       experts; refused on other families and with --fp8-calibrate).\n\
          \x20                       A Gemma 4 model given --fp8-act runs FP8 under auto\n\
+         \x20 --ple-tier <SPEC>       Qwen4 PLE storage: auto, hbm, ram, nvme or a comma-separated\n\
+         \x20                        split such as hbm:20%,ram:50%,nvme or hbm:8g,ram:16g,nvme.\n\
          \x20 --lm-head <p>         Readout-matrix (lm_head) precision: bf16 (default), fp8 (opt-in:\n\
          \x20                       fp8_143 codes with one power-of-two scale per vocabulary row, read\n\
          \x20                       by an FP8 GEMM: half the matrix's HBM and bytes read per step) or\n\
@@ -1712,6 +1716,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let mut dump_tokens = false;
     let mut verbose = false;
     let mut precision = WeightPrecision::Auto;
+    let mut ple_tier = None;
     let mut lm_head = gaudium::engine::lm_head::LmHeadPrecision::Bf16;
     let mut fp8_act: Option<PathBuf> = None;
     let mut fp8_cache: Option<PathBuf> = None;
@@ -2167,6 +2172,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
                     format!("invalid --precision '{s}' (auto, bf16, fp8, hybrid-moe-fp8)")
                 })?;
             }
+            "--ple-tier" => ple_tier = Some(next_val(&mut i, "--ple-tier")?.parse()?),
             "--lm-head" => {
                 let s = next_val(&mut i, "--lm-head")?;
                 lm_head = gaudium::engine::lm_head::LmHeadPrecision::parse(&s)
@@ -2451,6 +2457,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     cfg.no_cache = no_cache;
     cfg.verbose = verbose;
     cfg.precision = precision;
+    cfg.ple_tier = ple_tier;
     cfg.lm_head = lm_head;
     cfg.fp8_act = fp8_act;
     cfg.fp8_cache = fp8_cache;
@@ -3911,6 +3918,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let mut loop_guard = gaudium::server::loop_guard::Config::default();
     let mut prefix_slots = gaudium::engine::qwen3::prefix_cache::DEFAULT_SLOTS;
     let mut draft_step = gaudium::engine::step_opts::StepOpts::from_env();
+    let mut ple_tier = None;
     let mut cache_ram_bytes: Option<u64> = None;
     let mut response_store = gaudium::server::ResponseStoreLimits::default();
     let mut parallel = 1u64;
@@ -4117,6 +4125,12 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                 vision_host_mb = s
                     .parse::<u64>()
                     .map_err(|_| format!("invalid --vision-host-mb '{s}'"))?;
+            }
+            "--ple-tier" => ple_tier = Some(next_val(&mut i, "--ple-tier")?.parse()?),
+            "--model-ple-tier" => {
+                let raw = next_val(&mut i, "--model-ple-tier")?;
+                let (opts, spec) = model_opt(&mut per_model, &raw, "--model-ple-tier")?;
+                opts.ple_tier = Some(spec.to_str().ok_or("invalid PLE storage spec")?.parse()?);
             }
             "--model-vision" => {
                 let raw = next_val(&mut i, "--model-vision")?;
@@ -4717,6 +4731,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         tls_key,
         tls_http,
         hsts_max_age,
+        ple_tier,
         cache_ram_bytes,
         parallel,
         max_choices,

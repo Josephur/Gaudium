@@ -235,6 +235,7 @@ pub struct ServerConfig {
     /// `max-age` of the Strict-Transport-Security header of responses over TLS, in seconds
     /// (`--hsts-max-age`; 0 tells browsers to forget an earlier one).
     pub hsts_max_age: u64,
+    pub ple_tier: Option<crate::engine::qwen4_ple_tier::PleTier>,
     /// Budget of the host-RAM tier of prefix reuse in bytes (`--cache-ram`): `None` = a share
     /// of the host memory available at start, `Some(0)` = off.
     pub cache_ram_bytes: Option<u64>,
@@ -281,6 +282,7 @@ const OWN_MTP_DRAFT_VOCAB: u64 = 98_304;
 /// Optional per-model run configuration (speculative drafter, FP8 tables).
 #[derive(Debug, Clone)]
 pub struct ModelRunOptions {
+    pub ple_tier: Option<crate::engine::qwen4_ple_tier::PleTier>,
     /// Drafter checkpoint: enables speculative decoding for this model.
     pub draft_model: Option<PathBuf>,
     /// Weight precision instead of the automatic one (`fp8` quantises a BF16 checkpoint at
@@ -332,6 +334,7 @@ pub struct ModelRunOptions {
 impl Default for ModelRunOptions {
     fn default() -> Self {
         Self {
+            ple_tier: None,
             draft_model: None,
             precision: None,
             lm_head: None,
@@ -2459,6 +2462,13 @@ fn engine_config_of(
     qcfg.verbose = cfg.verbose;
     qcfg.step.profile = cfg.profile.clone();
     qcfg.prefix_slots = cfg.prefix_slots;
+    qcfg.prefix_ram_reservation = cfg.cache_ram_bytes;
+    qcfg.ple_tier = cfg
+        .per_model
+        .iter()
+        .find(|(k, _)| k == id)
+        .and_then(|(_, opts)| opts.ple_tier)
+        .or(cfg.ple_tier);
     let spec = ModelText::open(dir).and_then(|t| t.spec()).ok();
     qcfg.lanes = spec
         .as_ref()

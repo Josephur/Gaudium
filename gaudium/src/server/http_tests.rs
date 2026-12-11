@@ -479,6 +479,7 @@ fn harness_with(
             tls_http: crate::core::listener::PlainHttpMode::LsHttpRedirect,
             hsts_max_age: super::DEFAULT_HSTS_MAX_AGE,
             max_choices: super::choices::DEFAULT_MAX_CHOICES,
+            ple_tier: None,
             cache_ram_bytes: Some(0),
             parallel: 1,
             cache_trim: None,
@@ -2376,6 +2377,7 @@ fn served_engine_configuration_follows_the_server_options() {
         tls_http: crate::core::listener::PlainHttpMode::LsHttpRedirect,
         hsts_max_age: super::DEFAULT_HSTS_MAX_AGE,
         max_choices: super::choices::DEFAULT_MAX_CHOICES,
+        ple_tier: None,
         cache_ram_bytes: Some(0),
         parallel: 1,
         cache_trim: None,
@@ -3025,6 +3027,7 @@ fn vision_tower_follows_the_checkpoint_the_drafter_and_the_options() {
         tls_http: crate::core::listener::PlainHttpMode::LsHttpRedirect,
         hsts_max_age: super::DEFAULT_HSTS_MAX_AGE,
         max_choices: super::choices::DEFAULT_MAX_CHOICES,
+        ple_tier: None,
         cache_ram_bytes: Some(0),
         parallel: 1,
         cache_trim: None,
@@ -5276,6 +5279,7 @@ fn inkling2_server_mtp_config_reflects_updated_block_and_defers_default_width_to
         tls_key: None,
         tls_http: crate::core::listener::PlainHttpMode::LsHttpRedirect,
         hsts_max_age: super::DEFAULT_HSTS_MAX_AGE,
+        ple_tier: None,
         cache_ram_bytes: Some(0),
         parallel: 1,
         cache_trim: None,
@@ -5400,6 +5404,7 @@ fn qwen4_moe_server_planning_defaults_routed_and_skips_chain_lookup() {
         tls_key: None,
         tls_http: crate::core::listener::PlainHttpMode::LsHttpRedirect,
         hsts_max_age: super::DEFAULT_HSTS_MAX_AGE,
+        ple_tier: None,
         cache_ram_bytes: Some(0),
         parallel: 1,
         cache_trim: None,
@@ -5477,6 +5482,13 @@ fn qwen4_moe_server_planning_defaults_routed_and_skips_chain_lookup() {
     );
     let (qv, _) = engine_config_of(&vis_cfg, "q4", &dir, 253_952);
     assert_eq!((qv.vision_max_patches, qv.vision_max_tokens), (4096, 16_384));
+    let mut tier_cfg = vis_cfg.clone();
+    tier_cfg.ple_tier = Some("nvme".parse().unwrap());
+    tier_cfg.per_model[0].1.ple_tier = Some("ram:8g,nvme".parse().unwrap());
+    let (global, _) = engine_config_of(&tier_cfg, "plain", &dir, 8192);
+    let (overridden, _) = engine_config_of(&tier_cfg, "q4", &dir, 8192);
+    assert_eq!(global.ple_tier, tier_cfg.ple_tier);
+    assert_eq!(overridden.ple_tier, tier_cfg.per_model[0].1.ple_tier);
 
     // `--parallel 4` gives Qwen4-MoE 4 lanes across K=0, DFlash2, and MTP without `--moe-lanes`.
     let mut df_cfg = vis_cfg.clone();
@@ -7515,6 +7527,7 @@ fn served_lanes_for_gemma4_matches_engine_rules() {
         tls_http: crate::core::listener::PlainHttpMode::LsHttpRedirect,
         hsts_max_age: super::DEFAULT_HSTS_MAX_AGE,
         max_choices: super::choices::DEFAULT_MAX_CHOICES,
+        ple_tier: None,
         cache_ram_bytes: Some(0),
         parallel: 4,
         cache_trim: None,
@@ -8058,6 +8071,7 @@ fn moe_parallel_lanes_defaults_vision_and_cache_tiers() {
         tls_key: None,
         tls_http: crate::core::listener::PlainHttpMode::LsHttpRedirect,
         hsts_max_age: super::DEFAULT_HSTS_MAX_AGE,
+        ple_tier: None,
         cache_ram_bytes: Some(0),
         parallel: 4,
         cache_trim: None,
@@ -8199,6 +8213,7 @@ fn inkling2_server_lanes_agree_with_engine_and_offcard_build() {
         tls_key: None,
         tls_http: crate::core::listener::PlainHttpMode::LsHttpRedirect,
         hsts_max_age: super::DEFAULT_HSTS_MAX_AGE,
+        ple_tier: None,
         cache_ram_bytes: Some(0),
         parallel: 4,
         cache_trim: None,

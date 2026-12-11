@@ -5,9 +5,8 @@
 //! tokens of its segment; an end-of-sequence token starts a new segment) into one row of each of
 //! `(ngram_size - 1) * heads_per_ngram` hash tables, and concatenates the rows into the token's
 //! `ple_embed_dim` vector. The tables are tens of GiB, sharded on rows over many safetensors
-//! tensors (`<prefix>.ngram_embedding.shard_<k>.weight`). An engine with sufficient host memory
-//! loads the rows into an admitted anonymous mapping after weight upload. Otherwise each lookup
-//! uses positioned reads from the checkpoint.
+//! tensors (`<prefix>.ngram_embedding.shard_<k>.weight`). Placement selects a flat HBM or
+//! RAM table, positioned checkpoint reads, or exclusive frequency-gated row caches.
 //!
 //! The hash follows the model's definition: per-layer odd multipliers from a SplitMix64 stream
 //! seeded with `seed + 10007 * ple_layer_index`, head table sizes the consecutive primes after
@@ -561,6 +560,7 @@ impl Qwen4Ple {
     }
 
     /// All validated shard payloads in row order, including padding in the last shard.
+    #[cfg(test)]
     fn table_bytes(&self) -> Option<usize> {
         let rows = usize::try_from(self.shard_rows).ok()?.checked_mul(self.shards.len())?;
         rows.checked_mul(self.head_dim)?
@@ -568,23 +568,97 @@ impl Qwen4Ple {
             .filter(|&bytes| bytes > 0 && bytes <= isize::MAX as usize)
     }
 
+    pub(super) fn rows(&self) -> u64 {
+        self.shard_rows * self.split_parts
+    }
+
+    pub(super) fn row_width(&self) -> usize {
+        self.head_dim * 2
+    }
+
+    pub(super) fn read_cached_row(&self, row: u32, dst: &mut [u8]) -> Result<(), String> {
+        let (shard, local) = resolve_q4_ple_shard(row.into(), self.split_parts, self.shard_rows)?;
+        let s = self.shards[shard as usize];
+        let width = self.head_dim * self.dtype.size() as usize;
+        let mut scratch = [0u8; 512];
+        self.read_row_bf16(
+            row.into(),
+            shard,
+            s.file,
+            s.offset + local * width as u64,
+            dst,
+            &mut scratch[..width],
+        )
+    }
+
+    /// Stream each validated range into bounded staging, preserving BF16 bit patterns.
+    pub(super) fn stream_device(
+        &self,
+        buf: &mut [u8],
+        mut send: impl FnMut(&[u8], u64) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let raw_width = self.head_dim * self.dtype.size() as usize;
+        let chunk_rows = buf.len() / raw_width;
+        if chunk_rows == 0 {
+            return Err("PLE staging cannot hold one checkpoint row".into());
+        }
+        let mut offset = 0u64;
+        for s in &self.shards {
+            let mut row = 0u64;
+            while row < self.shard_rows {
+                let count = (self.shard_rows - row).min(chunk_rows as u64) as usize;
+                let raw = &mut buf[..count * raw_width];
+                self.files[s.file]
+                    .read_exact_at(raw, s.offset + row * raw_width as u64)
+                    .map_err(|e| format!("stream PLE shard: {e}"))?;
+                if self.dtype == RowDtype::F32 {
+                    for i in 0..count * self.head_dim {
+                        let val: [u8; 4] = raw[4 * i..4 * i + 4].try_into().unwrap();
+                        f32_row_to_bf16(&val, &mut raw[2 * i..2 * i + 2]);
+                    }
+                }
+                let bytes = count * self.row_width();
+                send(&raw[..bytes], offset)?;
+                offset += bytes as u64;
+                row += count as u64;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn close_backing(&mut self) {
+        self.files.clear();
+    }
+
     pub(super) fn resident_bytes(&self) -> Option<u64> {
-        self.table_bytes().map(|bytes| AnonMap::mapped_len(bytes as u64))
+        AnonMap::base_mapped_len(self.rows().checked_mul(self.row_width() as u64)?)
     }
 
     /// Publish the resident rows only after every read completes successfully.
     pub(super) fn load_resident(&mut self, budget: &mut Admitted) -> Result<(), String> {
-        let bytes = self.table_bytes().ok_or("PLE table exceeds host address space")?;
-        let mut table = AnonMap::new(bytes as u64, budget)?;
-        table.prefer_base_pages();
-        let shard_bytes = bytes / self.shards.len();
-        let payloads = table.as_mut_slice()[..bytes].chunks_exact_mut(shard_bytes);
-        for (shard, dst) in self.shards.iter().zip(payloads) {
-            let file = &self.files[shard.file];
-            advise(file, 0, 0, FileAdvice::Sequential);
-            let result = file.read_exact_at(dst, shard.offset);
-            advise(file, 0, 0, FileAdvice::Random);
-            result.map_err(|e| format!("read PLE shard at byte {}: {e}", shard.offset))?;
+        let bytes = self
+            .rows()
+            .checked_mul(self.row_width() as u64)
+            .ok_or("PLE table exceeds host address space")?;
+        let mut table = AnonMap::base_pages(bytes, budget)?;
+        if self.dtype == RowDtype::Bf16 {
+            let shard_bytes = bytes as usize / self.shards.len();
+            let payloads = table.as_mut_slice()[..bytes as usize].chunks_exact_mut(shard_bytes);
+            for (shard, dst) in self.shards.iter().zip(payloads) {
+                let file = &self.files[shard.file];
+                advise(file, 0, 0, FileAdvice::Sequential);
+                let result = file.read_exact_at(dst, shard.offset);
+                advise(file, 0, 0, FileAdvice::Random);
+                result.map_err(|e| format!("read PLE shard at byte {}: {e}", shard.offset))?;
+            }
+        } else {
+            // Store canonical BF16 once. The RAM budget describes the same rows as HBM.
+            let mut block = vec![0; (self.shard_rows as usize * self.head_dim * 4).min(1 << 20)];
+            self.stream_device(&mut block, |rows, off| {
+                let at = off as usize;
+                table.as_mut_slice()[at..at + rows.len()].copy_from_slice(rows);
+                Ok(())
+            })?;
         }
         self.resident = Some(table);
         Ok(())
@@ -634,12 +708,8 @@ impl Qwen4Ple {
             for (&row, dst) in rows.iter().zip(out.chunks_exact_mut(head_bytes)) {
                 // TODO(rusty-bends-overhaul): validated equal-sized shards concatenate in global row order.
                 resolve_q4_ple_shard(row, self.split_parts, self.shard_rows)?;
-                let at = row as usize * row_bytes;
-                let raw = &table.as_slice()[at..at + row_bytes];
-                match self.dtype {
-                    RowDtype::Bf16 => dst.copy_from_slice(raw),
-                    RowDtype::F32 => f32_row_to_bf16(raw, dst),
-                }
+                let at = row as usize * head_bytes;
+                dst.copy_from_slice(&table.as_slice()[at..at + head_bytes]);
             }
             return Ok(());
         }
@@ -1279,6 +1349,70 @@ mod tests {
         // a wrong output size is refused
         assert!(ple.lookup_bf16(&ctx, &seq[..2], &mut step).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tiered_rows_match_flat_after_evictions_and_context_rollback() {
+        use crate::engine::qwen4_ple_cache::{HotCache, ROW};
+        let mut cfg = tiny_cfg();
+        cfg.ple_embed_dim = cfg.ngram_heads() * 128;
+        for dtype in [RowDtype::Bf16, RowDtype::F32] {
+            let dir = temp_dir("tiered");
+            let store = write_checkpoint(&dir, &cfg, true, dtype);
+            let mut flat = Qwen4Ple::open(&dir, &store, PREFIX, &cfg, 0).unwrap();
+            let source = Qwen4Ple::open(&dir, &store, PREFIX, &cfg, 0).unwrap();
+            let bytes = flat.resident_bytes().unwrap();
+            flat.load_resident(&mut Admitted::ask(bytes, bytes).unwrap())
+                .unwrap();
+            let mut device = vec![0; 3 * ROW];
+            let mut cache = HotCache::new(3, 7).unwrap();
+            let mut ctx = PleContext::new(&cfg);
+            let mut streamed = Vec::new();
+            source
+                .stream_device(&mut vec![0; 3 * ROW * 2], |data, off| {
+                    assert_eq!(off, streamed.len() as u64);
+                    streamed.extend_from_slice(data);
+                    Ok(())
+                })
+                .unwrap();
+            for r in 0..120 {
+                let saved = ctx.snapshot();
+                let ids = [11 + (r / 12) % 4, 12, 13];
+                let rows: Vec<_> = source
+                    .ngram_rows(&ctx, &ids)
+                    .into_iter()
+                    .map(|n| n as u32)
+                    .collect();
+                let batch = cache
+                    .lookup(&rows, |row, dst| source.read_cached_row(row, dst), 64)
+                    .unwrap();
+                let mut expected = vec![0; rows.len() * ROW];
+                flat.lookup_bf16_bytes(&ctx, &ids, &mut expected).unwrap();
+                for &(k, slot) in &batch.uploads {
+                    device[slot as usize * ROW..(slot as usize + 1) * ROW]
+                        .copy_from_slice(&batch.host[k * ROW..(k + 1) * ROW]);
+                }
+                for (k, &slot) in batch.indices.iter().enumerate() {
+                    let got = if slot < 0 {
+                        &batch.host[k * ROW..(k + 1) * ROW]
+                    } else {
+                        &device[slot as usize * ROW..(slot as usize + 1) * ROW]
+                    };
+                    assert_eq!(got, &expected[k * ROW..(k + 1) * ROW]);
+                    let source = rows[k] as usize * ROW;
+                    assert_eq!(got, &streamed[source..source + ROW]);
+                }
+                ctx.advance(&ids);
+                if r % 3 != 0 {
+                    ctx.restore(&saved);
+                }
+            }
+            assert!(cache.stats.hbm_evictions > 0 && cache.stats.ram_evictions > 0);
+            assert!(
+                cache.stats.hbm_hits > 0 && cache.stats.ram_hits > 0 && cache.stats.nvme_hits > 0
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
