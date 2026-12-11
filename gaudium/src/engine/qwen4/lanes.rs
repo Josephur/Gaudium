@@ -2201,6 +2201,9 @@ fn end_lane(eng: &mut Qwen4Engine, lane: usize, mut run: Run) {
             "done"
         });
     }
+    if let Some(p) = &eng.ple {
+        p.log_stats();
+    }
     run.report_steps();
     let ev = done_event(Ok(report), eng, run.exclusive);
     (run.out)(ev);

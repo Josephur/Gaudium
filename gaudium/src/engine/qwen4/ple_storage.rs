@@ -148,13 +148,7 @@ fn host_budget(cfg: &EngineConfig) -> u64 {
 }
 
 impl HostPle {
-    pub(super) fn resolve_tiers(
-        &mut self,
-        cfg: &EngineConfig,
-        free: u64,
-        max_rows: u64,
-    ) -> Result<u64, String> {
-        let host_free = host_budget(cfg);
+    fn table_and_gather_bytes(&self, max_rows: u64) -> Result<(u64, u64), String> {
         let total = self
             .tables
             .iter()
@@ -162,7 +156,6 @@ impl HostPle {
                 acc.checked_add(t.rows().checked_mul(t.row_width() as u64)?)
             })
             .ok_or("PLE table size overflow")?;
-        let spec = cfg.ple_tier.unwrap_or_default();
         let all_scratch: u64 = self
             .tables
             .iter()
@@ -171,6 +164,34 @@ impl HostPle {
                 aligned(n * 4) + aligned(n * ROW as u64)
             })
             .sum();
+        Ok((total, all_scratch))
+    }
+
+    pub(super) fn minimum_device_bytes(
+        &self,
+        cfg: &EngineConfig,
+        max_rows: u64,
+    ) -> Result<u64, String> {
+        let (total, scratch) = self.table_and_gather_bytes(max_rows)?;
+        let required = cfg.ple_tier.unwrap_or_default().minimum_hbm(total);
+        if required > 0 && required == total {
+            required
+                .checked_add(scratch)
+                .ok_or_else(|| "PLE gather allocation overflows".into())
+        } else {
+            Ok(required)
+        }
+    }
+
+    pub(super) fn resolve_tiers(
+        &mut self,
+        cfg: &EngineConfig,
+        free: u64,
+        max_rows: u64,
+    ) -> Result<u64, String> {
+        let host_free = host_budget(cfg);
+        let (total, all_scratch) = self.table_and_gather_bytes(max_rows)?;
+        let spec = cfg.ple_tier.unwrap_or_default();
         // Auto falls through to RAM even when HBM is a few staging pages short of full residency.
         let fit = if spec == Default::default()
             && total <= free

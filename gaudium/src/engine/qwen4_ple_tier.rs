@@ -98,6 +98,16 @@ impl PleTier {
         self == Self::default() || self.limits[1] == Some(Limit::Auto)
     }
 
+    /// Device capacity explicitly required even before a card is opened.
+    pub(super) fn minimum_hbm(self, total: u64) -> u64 {
+        match self.limits[0] {
+            Some(Limit::Auto) if self.limits[1..] == [None, None] => total,
+            Some(Limit::Bytes(bytes)) => bytes.min(total),
+            Some(Limit::Percent(bp)) => (u128::from(total) * u128::from(bp) / 10000) as u64,
+            _ => 0,
+        }
+    }
+
     /// HBM row bytes and RAM allowance (row bytes and admission metadata combined).
     /// Checkpoint shards back every cache miss, including unfilled or rejected slots.
     pub(super) fn budgets(
@@ -120,11 +130,7 @@ impl PleTier {
                 _ => 0,
             };
         }
-        let required_hbm = if limits == [Some(Limit::Auto), None, None] {
-            total
-        } else {
-            request[0]
-        };
+        let required_hbm = self.minimum_hbm(total);
         if required_hbm > hbm_free {
             let gib = |n: u64| n as f64 / (1u64 << 30) as f64;
             return Err(format!(

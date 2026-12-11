@@ -18,8 +18,8 @@
 //! - **Device memory** is planned from the persistent tensors of every recipe before anything is
 //!   allocated, checked against the card in the verified ledger, allocated in four arenas and
 //!   sealed with the shared workspace.
-//! - **PLE rows** are looked up on the host (positioned reads of the checkpoint shards) and copied
-//!   in with the step's ids and cursor.
+//! - **PLE** computes checkpoint row IDs on the host. Each step supplies host rows or gathers
+//!   HBM slots on the compute stream according to the configured placement.
 //! - **Speculative decoding** (`--draft-model` with a DFlash2 drafter): each prefill tile also
 //!   averages the four residual streams of every tapped layer into the drafter's tap rows and runs
 //!   the drafter's context pass. Decode is the drafter's first block, then one launch per step
@@ -2439,6 +2439,7 @@ fn launch_verdict(
     slack: u64,
     card_bytes: u64,
     ws_cached: u64,
+    ple_required: u64,
 ) -> Result<crate::engine::LaunchCheck, String> {
     use crate::engine::LaunchCheck;
     let over = || "qwen4 minimum HBM plan overflows u64".to_owned();
@@ -2456,12 +2457,18 @@ fn launch_verdict(
     let per_lane =
         crate::core::qwen4::lane_per_lane_bytes(target_kv, state, drafter_kv).ok_or_else(over)?;
     let shared_min =
-        crate::core::qwen4::lane_shared_bytes(weights, scratch, 0, ws_min).ok_or_else(over)?;
-    let card_usable = card_bytes.saturating_sub(HBM_HEADROOM_BYTES);
+        crate::core::qwen4::lane_shared_bytes(weights, scratch, ple_required, ws_min).ok_or_else(over)?;
+    let reserve = if ple_required > 0 {
+        (2u64 << 30).saturating_add(crate::prefix_park::config().map_or(0, |c| c.bytes))
+    } else {
+        HBM_HEADROOM_BYTES
+    };
+    let card_usable = card_bytes.saturating_sub(reserve);
+    let ple_note = if ple_required > 0 { format!(" + PLE {:.3}", gib(ple_required)) } else { String::new() };
     let lanes_bytes = n_lanes.checked_mul(per_lane).ok_or_else(over)?;
     let total_min = crate::core::qwen4::lane_plan_total(n_lanes, per_lane, shared_min).ok_or_else(over)?;
     let plan_line = format!(
-        "at least {:.2} GiB = weights {:.2} + {n_lanes} x {:.2} per lane (kv {:.2}, state {:.2}) + activations {:.2} + workspace {:.2}{ws_note}",
+        "at least {:.2} GiB = weights {:.2} + {n_lanes} x {:.2} per lane (kv {:.2}, state {:.2}) + activations {:.2} + workspace {:.2}{ws_note}{ple_note}",
         gib(total_min),
         gib(weights),
         gib(per_lane),
@@ -2497,7 +2504,7 @@ fn launch_verdict(
         "Qwen4Engine: context {max_ctx} ({lmax} positions) x {n_lanes} lanes plans {plan_line}, and the card has {:.2} GiB usable HBM ({:.2} GiB in all - {:.2} GiB headroom): short by at least {:.2} GiB ({shortfall} bytes); {hint}",
         gib(card_usable),
         gib(card_bytes),
-        gib(HBM_HEADROOM_BYTES),
+        gib(reserve),
         gib(shortfall),
     )))
 }
@@ -2932,6 +2939,8 @@ impl Qwen4Engine {
                 path.display()
             ));
         }
+        let gather_max = prefill_tile.max(max_decode_t);
+        let required_ple = ple.as_ref().map_or(Ok(0), |p| p.minimum_device_bytes(cfg, gather_max))?;
         if let Some(Some(card_bytes)) = launch {
             let Q4LoadGraphs {
                 head_g,
@@ -2968,6 +2977,7 @@ impl Qwen4Engine {
                 slack,
                 card_bytes,
                 ws_cached,
+                required_ple,
             )
             .map(Q4Done::Launch);
         }
@@ -3384,6 +3394,12 @@ impl Qwen4Engine {
         );
         let Some(dev_ref) = dev_slot.as_ref() else {
             eprintln!("[gaudium] {plan_line}");
+            if ple.is_some() {
+                eprintln!("[gaudium] PLE requires at least {:.3} GiB HBM; placement resolves against free HBM and host memory at load", gib(required_ple));
+                if required_ple > 0 {
+                    mem_report.add(HbmCat::CatOther, "PLE", "required table and gather inputs", required_ple);
+                }
+            }
             if mem_report_ok {
                 mem_report.log_plan();
             }
@@ -3419,7 +3435,6 @@ impl Qwen4Engine {
                 gib(shortfall),
             ));
         }
-        let gather_max = prefill_tile.max(max_decode_t);
         let park = crate::prefix_park::config().map_or(0, |c| c.bytes);
         let spare = free_hbm
             .saturating_sub(total)
@@ -6399,11 +6414,11 @@ mod tests {
         let per_lane = tkv + dkv + plan.state_bytes().unwrap();
         let shared = total1 - per_lane;
         let run = |n: u64, usable: u64| {
-            launch_verdict(&plan, None, n, KV_CHUNK, lmax, dc.block, usable + HBM_HEADROOM_BYTES, 0).unwrap()
+            launch_verdict(&plan, None, n, KV_CHUNK, lmax, dc.block, usable + HBM_HEADROOM_BYTES, 0, 0).unwrap()
         };
         // a workspace read from cached recipes replaces the smallest one when it is larger
         let run_ws = |usable: u64, ws_cached: u64| {
-            launch_verdict(&plan, None, 1, KV_CHUNK, lmax, dc.block, usable + HBM_HEADROOM_BYTES, ws_cached)
+            launch_verdict(&plan, None, 1, KV_CHUNK, lmax, dc.block, usable + HBM_HEADROOM_BYTES, ws_cached, 0)
                 .unwrap()
         };
         let big = 2 * MIN_SHARED_WORKSPACE_BYTES;
@@ -6420,6 +6435,8 @@ mod tests {
             panic!("a card one byte short passed")
         };
         assert!(why.contains("short by at least") && why.contains("(1 bytes)"), "{why}");
+        let refusal = launch_verdict(&plan, None, 1, KV_CHUNK, lmax, dc.block, total1 + (2 << 30), 0, 1 << 30).unwrap();
+        assert!(matches!(refusal, LaunchCheck::Refused(ref why) if why.contains("PLE 1.000")));
         // every lane is counted
         assert!(matches!(run(2, total1 + per_lane), LaunchCheck::Passed(_)));
         assert!(matches!(run(2, total1 + per_lane - 1), LaunchCheck::Refused(_)));
