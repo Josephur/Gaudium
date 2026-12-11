@@ -856,11 +856,9 @@ pub(super) struct Q4LaneRt {
     tap_names: Vec<String>,
 }
 
-/// The name prefixes of the batched steps' own tensors: none (a one-slot speculative step, and
-/// the rows every slot shares) and each slot's.
-pub(super) fn tap_prefixes(n: usize) -> Vec<String> {
-    std::iter::once(String::new()).chain((0..n as u64).map(slot_pfx)).collect()
-}
+// The name prefixes of the batched steps' own tensors: none (a one-slot speculative step, and
+// the rows every slot shares) and each slot's (the Qwen3 lanes' names, which these steps use).
+pub(super) use crate::engine::qwen3::lanes_rt::tap_prefixes;
 
 impl Q4LaneRt {
     /// Lane `lane`'s own caches, while it is not the active lane.
