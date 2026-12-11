@@ -94,6 +94,119 @@ void main(tensor rid, tensor meta, tensor rtr_in,
     const int contig_rtr    = (n_waves == 1) || (wave_stride == rtr_total_u16);
     const int64 lane        = (int64)read_lane_id_4b_b();
 
+    // Small single-wave decode has eight routes per token and one descriptor per
+    // slot in each projection. Keep the row-major first-use assignment, including
+    // the T=1 convention that every route owns a separate slot.
+    // TODO(rusty-bends-overhaul): every route owns a unique slot row and only the router slice changes.
+    if (K == 8 && T <= 8 && S_total == 8 * T && n_waves == 1 &&
+        wave_slots == S_total && a12 == 1 && a3 == 1 &&
+        rtr_off >= 0 && rtr_off <= rtr_u16_cap - 2 * S_total) {
+        const int first_word = rtr_off >> 1;
+        const int odd = rtr_off & 1;
+        const int last_word = first_word + S_total;
+        unsigned int carry = 0, tail = 0;
+        if (odd) {
+            carry = (unsigned int)s_i32_ld_g(gen_addr(((int5){first_word, 0, 0, 0, 0}), rtr_in)) & 0xffffu;
+            tail = (unsigned int)s_i32_ld_g(gen_addr(((int5){last_word, 0, 0, 0, 0}), rtr_in)) & 0xffff0000u;
+        }
+
+        // One token assigns the eight routes to eight independent slots, even for
+        // repeated experts. Emit both router projections while each pair is in registers.
+        if (T == 1 && C == 1) {
+            const int5 origin = {0, 0, 0, 0, 0};
+            v_i32_st_tnsr(origin, pos, lane);
+            v_i32_st_tnsr(origin, slot_cnt, (int64)1);
+#ifdef WAVE_PLAN_FP8
+            int64 e = v_i32_max_b(v_i32_ld_tnsr_b(origin, rid), 0);
+            v_i32_st_tnsr(origin, slot_exp, v_i32_sel_less_i32_b(e, NE, e, 0));
+#endif
+            unsigned int first_w3 = 0, carry3 = 0;
+            #pragma unroll
+            for (int k = 0; k < 8; k += 2) {
+                int a = s_i32_ld_g(gen_addr(((int5){k, 0, 0, 0, 0}), rid));
+                int b = s_i32_ld_g(gen_addr(((int5){k + 1, 0, 0, 0, 0}), rid));
+                if (a < 0 || a >= NE) a = 0;
+                if (b < 0 || b >= NE) b = 0;
+                const unsigned int a12_id = (unsigned)(tbl_w12_base + a) & 0xffffu;
+                const unsigned int b12_id = (unsigned)(tbl_w12_base + b) & 0xffffu;
+                const unsigned int a3_id = (unsigned)(tbl_w3_base + a) & 0xffffu;
+                const unsigned int b3_id = (unsigned)(tbl_w3_base + b) & 0xffffu;
+                const unsigned int w12 = odd ? carry | (a12_id << 16) : a12_id | (b12_id << 16);
+                const unsigned int w3 = odd ? carry3 | (a3_id << 16) : a3_id | (b3_id << 16);
+                const int wi = first_word + (k >> 1);
+                s_i32_st_g(gen_addr(((int5){wi, 0, 0, 0, 0}), rtr_out), (int)w12);
+                if (k == 0) first_w3 = w3;
+                else s_i32_st_g(gen_addr(((int5){wi + 4, 0, 0, 0, 0}), rtr_out), (int)w3);
+                carry = b12_id;
+                carry3 = b3_id;
+            }
+            if (odd) {
+                first_w3 |= carry;
+                s_i32_st_g(gen_addr(((int5){last_word, 0, 0, 0, 0}), rtr_out), (int)(tail | carry3));
+            }
+            s_i32_st_g(gen_addr(((int5){first_word + 4, 0, 0, 0, 0}), rtr_out), (int)first_w3);
+            return;
+        }
+
+        for (int t = 0; t < T; ++t) {
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                int e = s_i32_ld_g(gen_addr(((int5){k, t, 0, 0, 0}), rid));
+                if (e < 0 || e >= NE) e = 0;
+                RID_LOC[t * 8 + k] = e;
+                CUR_SLOT[e] = 0;
+            }
+        }
+        int used = 0;
+        int64 counts = 0;
+#ifdef WAVE_PLAN_FP8
+        int64 experts = -1;
+#endif
+        for (int t = 0; t < T; ++t) {
+            int64 positions = 0;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int e = RID_LOC[t * 8 + k];
+                const int state = CUR_SLOT[e];
+                int slot = state >> 8;
+                int row = state & 255;
+                if (T == 1 || row == 0 || row == C) {
+                    slot = used++;
+                    row = 0;
+                    SLOT_EXP[slot] = e;
+#ifdef WAVE_PLAN_FP8
+                    experts = v_i32_sel_eq_i32_b(lane, slot, e, experts);
+#endif
+                }
+                CUR_SLOT[e] = (slot << 8) | (row + 1);
+                counts = v_i32_sel_eq_i32_b(lane, slot, row + 1, counts);
+                positions = v_i32_sel_eq_i32_b(lane, k, slot * C + row, positions);
+            }
+            v_i32_st_tnsr(((int5){0, t, 0, 0, 0}), pos, positions);
+        }
+        v_i32_st_tnsr(((int5){0, 0, 0, 0, 0}), slot_cnt, counts);
+#ifdef WAVE_PLAN_FP8
+        v_i32_st_tnsr(((int5){0, 0, 0, 0, 0}), slot_exp, experts);
+#endif
+        // Scalar router stores share the cache domain of the two boundary reads.
+        // Carry the final W12 halfword into the first W3 word on an odd start.
+        int wi = first_word;
+        for (int phase = 0; phase < 2; ++phase) {
+            const int base = phase == 0 ? tbl_w12_base : tbl_w3_base;
+            for (int s = 0; s < S_total; s += 2) {
+                unsigned int a = s < used ? (unsigned int)(base + SLOT_EXP[s]) & 0xffffu : 0xffffu;
+                unsigned int b = s + 1 < used ? (unsigned int)(base + SLOT_EXP[s + 1]) & 0xffffu : 0xffffu;
+                unsigned int word = odd ? (carry | (a << 16)) : (a | (b << 16));
+                carry = b;
+                s_i32_st_g(gen_addr(((int5){wi, 0, 0, 0, 0}), rtr_out), (int)word);
+                ++wi;
+            }
+        }
+        if (odd)
+            s_i32_st_g(gen_addr(((int5){last_word, 0, 0, 0, 0}), rtr_out), (int)(tail | carry));
+        return;
+    }
+
     // SLM-tiled phase-separated planner for all batch widths T = 1..65536 (K <= 16, NE <= 512, S <= 512):
     //   - T == 1 decode fast path skips CUR_SLOT[0..NE] initialization.
     //   - General path processes tokens in chunks of `t_blk_max = 512 / K` rows (`t_blk_max * K <= 512`):

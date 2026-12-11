@@ -731,6 +731,65 @@ static std::string case_qsa_select(Glue& g, bool wide) {
 
 static std::string g_kdir;
 
+// Compare every output, including both halfwords next to an odd-offset router slice.
+static std::string case_wave_plan(Glue&, bool fp8) {
+    Glue g;
+    if (!g.open(g_kdir + "/libgaudium_mme.so")) return "cannot load Wave MME glue";
+    std::string timings;
+    for (uint32_t t : {1u, 2u, 4u, 8u, 64u, 128u, 256u, 512u, 1024u, 2048u}) {
+        constexpr uint32_t k = 8, ne = 256;
+        const uint32_t routes = k * t, cap = std::min(t, 64u);
+        const uint32_t distinct = std::min(routes, ne);
+        const uint32_t required = distinct + (routes - distinct) / cap;
+        const uint32_t width = std::min(required, 64u), waves = (required + width - 1) / width;
+        const uint32_t slots = width * waves;
+        for (uint32_t offset : {5u, 128u}) {
+            Buf rid(DATA_I32, {k, t}), pos(DATA_I32, {k, t}), meta(DATA_I32, {8});
+            Buf router(DATA_I32, {slots + 128}), count(DATA_I32, {slots}), expert(DATA_I32, {slots});
+            const uint32_t config[] = {512, 768, offset, width * 2, width, waves, 1, 1};
+            memcpy(meta.bytes.data(), config, sizeof(config));
+            std::fill(router.bytes.begin(), router.bytes.end(), 0x5a);
+            std::vector<uint8_t> expected_router = router.bytes;
+            std::vector<int32_t> ids(routes), positions(routes), counts(slots), experts(slots, -1);
+            std::vector<int> active(ne, -1);
+            uint32_t used = 0;
+            for (uint32_t i = 0; i < routes; ++i) {
+                // Repeated experts, a full slot, invalid IDs, and empty tail slots.
+                ids[i] = i % 5 == 0 ? -1 : (i % 7 == 0 ? int(ne) : int((i % k) * 17));
+                // The aligned short case fills every slot, including vector lane 63 at T=8.
+                if (offset == 128 && t <= 8) ids[i] = (17 * i + 11) % ne;
+                const int e = ids[i] < 0 || ids[i] >= int(ne) ? 0 : ids[i];
+                int& slot = active[e];
+                if (t == 1 || slot < 0 || counts[slot] == int(cap)) {
+                    slot = used++;
+                    experts[slot] = e;
+                }
+                positions[i] = slot * cap + counts[slot]++;
+            }
+            memcpy(rid.bytes.data(), ids.data(), rid.bytes.size());
+            for (unsigned phase = 0; phase < 2; ++phase) {
+                for (unsigned s = 0; s < slots; ++s) {
+                    const uint16_t entry = experts[s] < 0 ? 0xffff : config[phase] + experts[s];
+                    const uint32_t index = offset + (s / width) * width * 2 + phase * width + s % width;
+                    memcpy(expected_router.data() + 2 * index, &entry, 2);
+                }
+            }
+            std::vector<Buf*> outputs = {&pos, &router, &count};
+            if (fp8) outputs.push_back(&expert);
+            auto err = simulate(g, fp8 ? "gaudium_moe_wave_plan_fp8" : "gaudium_moe_wave_plan",
+                                {&rid, &meta, &router}, outputs, {ne, cap});
+            if (!err.empty()) return err;
+            if (router.bytes != expected_router || memcmp(positions.data(), pos.bytes.data(), routes * 4)
+                || memcmp(counts.data(), count.bytes.data(), slots * 4)
+                || (fp8 && memcmp(experts.data(), expert.bytes.data(), slots * 4)))
+                return "planner output differs at T=" + std::to_string(t) + ", offset=" + std::to_string(offset);
+            if (offset == 5) timings += " T=" + std::to_string(t) + " " + std::to_string(g_cycles);
+        }
+    }
+    g_note = timings;
+    return "";
+}
+
 // Mixed-precision AutoRound sub-4-bit (2/3/4-bit) routed expert expansion: bit-for-bit against
 // bf16_rne((q - z) * scale) across bits in {2, 3, 4}, group_size in {32, 64, 128}, D0 in {512, 2048},
 // and both scratch (`gaudium_moe_ar_expand`) and hot-slot (`gaudium_moe_ar_expandd`) forms.
@@ -846,6 +905,8 @@ static std::string case_moe_ar_expand(Glue& /*tpc_glue*/, bool dst) {
 }
 
 static const Case CASES[] = {
+    {"wave_plan", [](Glue& g) { return case_wave_plan(g, false); }},
+    {"wave_plan_fp8", [](Glue& g) { return case_wave_plan(g, true); }},
     {"moe_expand", case_moe_expand},
     {"moe_pack_ids", case_moe_pack_ids},
     {"moe_expandd", case_moe_expandd},
@@ -1664,6 +1725,7 @@ int main(int argc, char** argv) {
                              {"GAUDIUM_ACOMB_PAIR_ELF", "attn_combine_pair_gaudi2.o"},
                              {"GAUDIUM_A128COMB_ELF", "attn128_combine_gaudi2.o"}, {"GAUDIUM_A128COMBX_ELF", "attn128_combinex_gaudi2.o"},
                              {"GAUDIUM_A128COMB_PAIR_ELF", "attn128_combine_pair_gaudi2.o"},
+                             {"GAUDIUM_MWPLAN_ELF", "moe_wave_plan_gaudi2.o"}, {"GAUDIUM_MWPLAN8_ELF", "moe_wave_plan_fp8_gaudi2.o"},
                              {"GAUDIUM_MOEIDXGU_ELF", "moe_idx_gu_gaudi2.o"},
                              {"GAUDIUM_MOEIDXGU8_ELF", "moe_idx_gu_fp8_gaudi2.o"},
                              {"GAUDIUM_MOEIDXDN_ELF", "moe_idx_dn_gaudi2.o"},
