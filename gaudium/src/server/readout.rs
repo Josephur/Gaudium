@@ -59,6 +59,8 @@ pub(super) struct RunFacts {
     pub from_engine: bool,
     /// The projection / MLP matrices run as FP8.
     pub fp8_weights: bool,
+    /// Routed MoE experts run as FP8 (set for both `--precision fp8` and `--precision hybrid-moe-fp8`).
+    pub fp8_moe_experts: bool,
     /// The readout matrix's precision (`--lm-head`; BF16 unless asked for).
     pub lm_head: crate::engine::lm_head::LmHeadPrecision,
     pub moe_routed: bool,
@@ -79,6 +81,7 @@ pub(super) struct RunFacts {
 pub(super) fn run_spec(spec: &ModelSpec, facts: &RunFacts) -> ModelSpec {
     let mut s = spec.clone();
     s.fp8_weights = facts.fp8_weights;
+    s.fp8_moe_experts = facts.fp8_moe_experts;
     s.lm_head = facts.lm_head;
     s.moe_routed = facts.moe_routed;
     s.moe_slots = facts.moe_slots;
@@ -213,10 +216,12 @@ pub(super) fn dtype_label(d: SynDataType) -> &'static str {
     }
 }
 
-/// The engine's run precision as one lower-case word (`fp8`, `bf16`).
+/// The engine's run precision as one lower-case token (`fp8`, `hybrid-moe-fp8`, `bf16`).
 pub(super) fn precision_word(facts: &RunFacts) -> &'static str {
     if facts.fp8_weights {
         "fp8"
+    } else if facts.fp8_moe_experts {
+        "hybrid-moe-fp8"
     } else {
         "bf16"
     }
@@ -259,11 +264,26 @@ fn precision_json(spec: &ModelSpec, facts: &RunFacts, dt: Option<&StepDtypes>) -
         ),
         (Some(m), Some(h)) if m != h => format!("{m} matrices, {h} embedding and readout"),
         (Some(m), _) => m.to_string(),
-        // a family whose graphs are not described here: the engine's run flag is all we know
-        (None, _) => precision_word(facts).to_uppercase(),
+        // a family whose graphs are not described here: the engine's run flags are all we know
+        (None, _) => {
+            let base = if facts.fp8_weights {
+                "FP8".to_string()
+            } else if facts.fp8_moe_experts {
+                "BF16 dense + FP8 routed MoE".to_string()
+            } else {
+                "BF16".to_string()
+            };
+            if facts.lm_head.is_fp8() {
+                format!("{base}, FP8 readout (--lm-head {})", facts.lm_head.name())
+            } else {
+                base
+            }
+        }
     };
-    if spec.fp8_quantized && !facts.fp8_weights {
+    if spec.fp8_quantized && !facts.fp8_weights && !facts.fp8_moe_experts {
         weights.push_str(" (FP8 checkpoint dequantised at load)");
+    } else if spec.fp8_quantized && !facts.fp8_weights && facts.fp8_moe_experts {
+        weights.push_str(" (dense weights dequantised at load)");
     }
     let mut out = format!("{{\"weights\":{}", jq(&weights));
     if let Some(kv) = dt.and_then(|d| d.kv) {
@@ -786,6 +806,7 @@ mod tests {
         let facts = RunFacts {
             from_engine: true,
             fp8_weights: true,
+            fp8_moe_experts: false,
             lm_head: Default::default(),
             moe_routed: false,
             moe_slots: MoeSlots::default(),
@@ -840,6 +861,7 @@ mod tests {
         let planned = RunFacts {
             from_engine: false,
             fp8_weights: false,
+            fp8_moe_experts: false,
             lm_head: Default::default(),
             moe_routed: false,
             moe_slots: MoeSlots::default(),
@@ -904,6 +926,26 @@ mod tests {
             .unwrap();
         assert!(w.starts_with("BF16") && w.contains("dequantised"));
         assert!(v.get("precision").unwrap().get("drafter").is_none());
+
+        // Hybrid MoE FP8 (no qwen3_traffic StepDtypes, e.g. Qwen4-MoE): distinct word and readout
+        let hybrid = RunFacts {
+            from_engine: true,
+            fp8_weights: false,
+            fp8_moe_experts: true,
+            lm_head: crate::engine::lm_head::LmHeadPrecision::Fp8,
+            moe_routed: true,
+            moe_slots: MoeSlots::default(),
+            kv_dtype: crate::verified::KvDtype::KvBf16,
+            drafter: None,
+            vision: false,
+            hbm_bytes: None,
+        };
+        assert_eq!(precision_word(&hybrid), "hybrid-moe-fp8");
+        let vh = json::parse_json(&model_desc_json("q4", "q4", &spec_b, 4096, &hybrid, None)).unwrap();
+        assert_eq!(
+            vh.get("precision").and_then(|p| p.get("weights")).and_then(|x| x.as_str()),
+            Some("BF16 dense + FP8 routed MoE, FP8 readout (--lm-head fp8) (dense weights dequantised at load)")
+        );
     }
 
     #[test]

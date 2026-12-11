@@ -132,9 +132,9 @@ pub const MME_WAVE_FP8_ELFS: &[&str] = &[
     "GAUDIUM_MWCOMB8_ELF",
 ];
 
-/// Required Wave MME TPC kernel ELFs for `spec` (`FP8` or `BF16`).
+/// Required Wave MME TPC kernel ELFs for `spec` (`FP8` or `BF16` routed experts).
 pub fn mme_wave_required_elfs(spec: &ModelSpec) -> &'static [&'static str] {
-    if spec.fp8_weights {
+    if spec.has_fp8_moe() {
         MME_WAVE_FP8_ELFS
     } else {
         MME_WAVE_BF16_ELFS
@@ -257,10 +257,11 @@ pub fn mme_wave_bf16_eligible(
     let is_spilled = spec.moe_slots.spill(spec.n_experts).is_some();
     let is_packed = !matches!(spec.moe_slots.pack, v::MpPlan::MpPlain);
     let is_ar = spec.autoround_plan.is_some();
+    // TODO(rusty-bends-overhaul): pass routed-expert FP8 flag explicitly into mw_bf16_eligible
     v::mw_bf16_eligible(
         has_mme_fw,
         spec.moe_routed,
-        spec.fp8_weights,
+        spec.has_fp8_moe(),
         is_cal,
         is_spilled,
         is_packed,
@@ -324,10 +325,11 @@ pub fn mme_wave_fp8_eligible(
     let is_spilled = spec.moe_slots.spill(spec.n_experts).is_some();
     let is_packed = !matches!(spec.moe_slots.pack, v::MpPlan::MpPlain);
     let is_ar = spec.autoround_plan.is_some();
+    // TODO(rusty-bends-overhaul): pass routed-expert FP8 flag explicitly into mw_fp8_eligible
     v::mw_fp8_eligible(
         has_mme_fw,
         spec.moe_routed,
-        spec.fp8_weights,
+        spec.has_fp8_moe(),
         is_cal,
         is_spilled,
         is_packed,
@@ -338,9 +340,9 @@ pub fn mme_wave_fp8_eligible(
     )
 }
 
-/// Verified Wave MME eligibility for `spec` (dispatches to FP8 or BF16 based on `spec.fp8_weights`).
+/// Verified Wave MME eligibility for `spec` (dispatches to FP8 or BF16 based on `spec.has_fp8_moe()`).
 pub fn mme_wave_eligible(spec: &ModelSpec, has_mme_fw: bool, is_cal: bool, t: u64) -> bool {
-    if spec.fp8_weights {
+    if spec.has_fp8_moe() {
         mme_wave_fp8_eligible(spec, has_mme_fw, is_cal, t)
     } else {
         mme_wave_bf16_eligible(spec, has_mme_fw, is_cal, t)
@@ -373,14 +375,14 @@ pub fn mme_wave_fp8_model_eligible(
         && mme_wave_fp8_eligible(spec, has_mme_fw, is_cal, max_decode_t.max(1))
 }
 
-/// Model-level Wave MME eligibility for `spec` (BF16 or FP8).
+/// Model-level Wave MME eligibility for `spec` (BF16 or FP8 routed experts).
 pub fn mme_wave_model_eligible(
     spec: &ModelSpec,
     has_mme_fw: bool,
     is_cal: bool,
     max_decode_t: u64,
 ) -> bool {
-    if spec.fp8_weights {
+    if spec.has_fp8_moe() {
         mme_wave_fp8_model_eligible(spec, has_mme_fw, is_cal, max_decode_t)
     } else {
         mme_wave_bf16_model_eligible(spec, has_mme_fw, is_cal, max_decode_t)
@@ -1203,15 +1205,16 @@ impl MmeWaveRuntime {
         ew3_addrs: &[u64],
         kernels: WaveKernelDigests,
     ) -> Result<Self, String> {
-        let want_layout = if spec.fp8_weights {
+        let fp8_moe = spec.has_fp8_moe();
+        let want_layout = if fp8_moe {
             WaveTpcLayout::Fp8
         } else {
             WaveTpcLayout::Bf16
         };
         if kernels.layout != want_layout {
             return Err(format!(
-                "MmeWaveRuntime: kernel layout {:?} does not match model precision fp8={}",
-                kernels.layout, spec.fp8_weights
+                "MmeWaveRuntime: kernel layout {:?} does not match model routed-MoE precision fp8={fp8_moe}",
+                kernels.layout
             ));
         }
         let n_layers = spec.n_layers as usize;
@@ -1236,8 +1239,9 @@ impl MmeWaveRuntime {
         let meta_addr = placed + plan.meta_off;
         let rtr_off_in_win = (rtr_addr % fw::HBM_WIN_SIZE) as u32;
 
-        let w12_one = v::mw_expert_bytes(spec.hidden, 2 * spec.moe_intermediate, spec.fp8_weights);
-        let w3_one = v::mw_expert_bytes(spec.moe_intermediate, spec.hidden, spec.fp8_weights);
+        // TODO(rusty-bends-overhaul): pass routed-expert FP8 flag explicitly into mw_expert_bytes
+        let w12_one = v::mw_expert_bytes(spec.hidden, 2 * spec.moe_intermediate, fp8_moe);
+        let w3_one = v::mw_expert_bytes(spec.moe_intermediate, spec.hidden, fp8_moe);
         let mut table = vec![MmeEntryV1::passthrough(); plan.table_entries as usize];
         for l in 0..n_layers {
             for e in 0..ne {
@@ -1273,7 +1277,7 @@ impl MmeWaveRuntime {
             ne,
             hidden: spec.hidden,
             moe_intermediate: spec.moe_intermediate,
-            fp8: spec.fp8_weights,
+            fp8: fp8_moe,
             kernels,
             wave_maps: HashMap::new(),
             dense_counts: HashMap::new(),
@@ -2162,6 +2166,17 @@ mod tests {
         );
         spec.fp8_weights = false;
         assert!(!mme_wave_fp8_model_eligible(&spec, true, false, 1));
+        // Hybrid mode (`fp8_weights = false, fp8_moe_experts = true`): FP8 Wave MME is eligible
+        // and BF16 Wave MME is excluded.
+        spec.fp8_moe_experts = true;
+        assert!(!mme_wave_bf16_model_eligible(&spec, true, false, 1));
+        assert!(mme_wave_fp8_model_eligible(&spec, true, false, 1));
+        assert!(mme_wave_fp8_model_eligible(&spec, true, false, WAVE_FP8_MAX_T));
+        assert!(mme_wave_model_eligible(&spec, true, false, WAVE_FP8_MAX_T));
+        assert!(!mme_wave_eligible(&spec, true, false, WAVE_FP8_MAX_T + 1));
+        assert_eq!(mme_wave_required_elfs(&spec), MME_WAVE_FP8_ELFS);
+        spec.fp8_moe_experts = false;
+        assert_eq!(mme_wave_required_elfs(&spec), MME_WAVE_BF16_ELFS);
         spec.moe_routed = false;
         assert!(!mme_wave_bf16_model_eligible(&spec, true, false, 1));
         assert!(!mme_wave_model_eligible(&spec, true, false, 1));
@@ -2765,5 +2780,79 @@ mod tests {
         assert_eq!(ops.h2d_copies.borrow().as_slice(), &[(rt.rtr_addr, rt.plan.rtr_bytes as usize)]);
         assert_eq!(ops.zero_compute.borrow().len(), 0);
         assert_eq!(ops.dccm_monolithic.borrow().len(), 1);
+    }
+
+    #[test]
+    fn hybrid_moe_fp8_init_uses_fp8_layout_and_monolithic_disjoint_slots() {
+        let ops = MockWaveOps::default();
+        let mut spec = qwen4_35b_spec();
+        spec.moe_routed = true;
+        spec.fp8_weights = false;
+        spec.fp8_moe_experts = true;
+        assert!(spec.has_fp8_moe());
+
+        let nl = spec.n_layers as usize;
+        let base_prefix = u64::from(fw::HBM_HI_PREFIX) << 32;
+        let ew12: Vec<u64> = (0..nl)
+            .map(|l| base_prefix + 0x2000_0000 + (l as u64) * 0x0200_0000)
+            .collect();
+        let ew3: Vec<u64> = (0..nl)
+            .map(|l| base_prefix + 0x8000_0000 + (l as u64) * 0x0100_0000)
+            .collect();
+        let bf16_kernels = WaveKernelDigests {
+            layout: WaveTpcLayout::Bf16,
+            plan: "plan".into(),
+            gather: "gather".into(),
+            swiglu: "swiglu".into(),
+            comb: "comb".into(),
+        };
+        assert!(
+            MmeWaveRuntime::init_with(&ops, base_prefix + 0x0010_0000, &spec, &ew12, &ew3, bf16_kernels)
+                .is_err(),
+            "hybrid-moe-fp8 must reject BF16 Wave MME kernels"
+        );
+
+        let fp8_kernels = WaveKernelDigests {
+            layout: WaveTpcLayout::Fp8,
+            plan: "plan8".into(),
+            gather: "gather8".into(),
+            swiglu: "swiglu8".into(),
+            comb: "comb8".into(),
+        };
+        let mut rt = MmeWaveRuntime::init_with(
+            &ops,
+            base_prefix + 0x0010_0000,
+            &spec,
+            &ew12,
+            &ew3,
+            fp8_kernels,
+        )
+        .expect("hybrid-moe-fp8 must initialize with FP8 Wave MME kernels");
+        assert!(rt.fp8);
+
+        let geom = wave_geometry(8, 8, spec.n_experts).unwrap();
+        let exp = rt.monolithic_expectations(geom);
+        assert_eq!(exp.len(), nl);
+        assert!(exp[0].fp8_scales.is_some());
+        assert_eq!(exp[0].w12_a_stride, v::mw_expert_bytes(spec.hidden, geom.c, true));
+        assert_eq!(exp[0].w3_a_stride, v::mw_expert_bytes(spec.moe_intermediate, geom.c, true));
+
+        ops.clear_counts();
+        let map_k0 = synthetic_monolithic_map(rt.n_layers, 8, 1, 0);
+        let map_k7 = synthetic_monolithic_map(rt.n_layers, 64, 1, 0);
+        let s0 = rt.register_monolithic_map(&ops, "hyb_k0", "hyb_k0", 1, 8, &map_k0).unwrap();
+        let s7 = rt.register_monolithic_map(&ops, "hyb_k7", "hyb_k7", 8, 8, &map_k7).unwrap();
+        assert_ne!(s0, s7);
+        assert_eq!(ops.sync_compute.get(), 0);
+
+        rt.arm_monolithic_fp(&ops, "hyb_k0", "hyb_k0", 1, 8).unwrap();
+        ops.clear_counts();
+        rt.arm_monolithic_fp(&ops, "hyb_k7", "hyb_k7", 8, 8).unwrap();
+        assert_eq!(ops.sync_compute.get(), 0);
+        assert_eq!(ops.dccm_monolithic.borrow().len(), 0);
+        assert_eq!(
+            ops.zero_compute.borrow().as_slice(),
+            &[(rt.rtr_addr, rtr_dirty_bytes(map_k0.total_mme_acts, &rt.plan).unwrap())]
+        );
     }
 }

@@ -48,6 +48,9 @@ pub enum WeightPrecision {
     /// Per-output-channel FP8 GEMMs with static activation casts (needs the model's
     /// activation-scale table).
     Fp8,
+    /// Hybrid precision (Qwen4-MoE): dense projections, HC, PLE and shared MLP stay BF16 while
+    /// routed MoE experts run as per-output-channel FP8 (Wave MME or `moe_hf8` prefill fallback).
+    HybridMoeFp8,
 }
 
 impl WeightPrecision {
@@ -56,6 +59,7 @@ impl WeightPrecision {
             "auto" => Some(Self::Auto),
             "bf16" => Some(Self::Bf16),
             "fp8" => Some(Self::Fp8),
+            "hybrid-moe-fp8" | "moe-fp8" => Some(Self::HybridMoeFp8),
             _ => None,
         }
     }
@@ -480,5 +484,22 @@ mod tests {
         assert_eq!(a.k, 2);
         assert_eq!(a.cs(), 4.0);
         assert_eq!(a.sa(), 0.25);
+    }
+
+    #[test]
+    fn weight_precision_parses_hybrid_moe_fp8_and_alias() {
+        assert_eq!(WeightPrecision::parse("auto"), Some(WeightPrecision::Auto));
+        assert_eq!(WeightPrecision::parse("bf16"), Some(WeightPrecision::Bf16));
+        assert_eq!(WeightPrecision::parse("fp8"), Some(WeightPrecision::Fp8));
+        assert_eq!(
+            WeightPrecision::parse("hybrid-moe-fp8"),
+            Some(WeightPrecision::HybridMoeFp8)
+        );
+        assert_eq!(
+            WeightPrecision::parse("moe-fp8"),
+            Some(WeightPrecision::HybridMoeFp8)
+        );
+        assert_eq!(WeightPrecision::parse("int4"), None);
+        assert_eq!(WeightPrecision::parse(""), None);
     }
 }

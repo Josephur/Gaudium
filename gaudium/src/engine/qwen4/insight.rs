@@ -257,7 +257,7 @@ mod tests {
         use super::super::lanes::{tap_prefixes, Q4LaneFamily, Q4StepKind};
         let spec = super::super::tests::spec_35b();
         let want = hidden_and_query_want();
-        let mut fam = Q4LaneFamily { fp8: false, gdn_fast: true, replay: false, mme_wave: false, ks: Vec::new(), draft: None, tapped: Vec::new() };
+        let mut fam = Q4LaneFamily { fp8: false, fp8_moe: false, lm_head: crate::engine::lm_head::LmHeadPrecision::Bf16, gdn_fast: true, replay: false, mme_wave: false, ks: Vec::new(), draft: None, tapped: Vec::new() };
         let key = (Q4StepKind::K0 { b: 2, sampled: false }, 1);
         let kv = crate::engine::qwen3::KV_CHUNK;
         let plain = fam.graph(&spec, kv, &key, &[]);

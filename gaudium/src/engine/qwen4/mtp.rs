@@ -200,6 +200,7 @@ impl<'a> Q4MtpPacker<'a> {
         let mut mtp_spec = spec.clone();
         // Native MTP layer always stays BF16 (`q4_moe_hf8_never_non_trunk`).
         mtp_spec.fp8_weights = false;
+        mtp_spec.fp8_moe_experts = false;
         mtp_spec.text_prefix = "mtp.".into();
         mtp_spec.n_layers = 1;
         mtp_spec.layer_types = vec!["full_attention".into()];
@@ -420,22 +421,26 @@ fn append_q4_mtp_readout_slots(
         Some(xn) => append_hc_read_from_xn(gb, xn, "mtp_F_hc_", apfx, hid, hc, lr, false, b),
         None => append_hc_read(gb, r_out, "mtp_F_hc_", apfx, hid, hc, lr, false, b),
     };
-    let (lm_w, lm_rows) = if nvd > 0 {
-        (dv_head, nvd)
-    } else if spec.tie_word_embeddings {
-        ("embed_table", spec.vocab)
+    let logits = if nvd > 0 {
+        add_linear_bf16_interm(
+            gb,
+            h_final,
+            dv_head,
+            hid,
+            nvd,
+            b,
+            &format!("{apfx}logits"),
+        )
     } else {
-        ("W_lm", spec.vocab)
+        crate::engine::lm_head::add_lm_head(
+            gb,
+            spec,
+            h_final,
+            b,
+            &format!("{apfx}logits"),
+            false,
+        )
     };
-    let logits = add_linear_bf16_interm(
-        gb,
-        h_final,
-        lm_w,
-        hid,
-        lm_rows,
-        b,
-        &format!("{apfx}logits"),
-    );
     let li = gb.add_intermediate(format!("{apfx}tok_li"), SynDataType::Int32, &[1, b]);
     gb.op_argmax_bf16(format!("{apfx}argmax"), logits, li, 0);
     let toks_1b = if nvd == 0 {
@@ -1191,7 +1196,12 @@ pub fn build_q4_mtp_first_graph_with_head(
     let rw = hc_width(hc, hid);
 
     let tag = if dv_head == "mtp_W_lmd" { "" } else { "_df" };
-    let mut gb = GraphBuilder::new(format!("g_q4_mtp_first_K{kd}_V{nvd}{tag}_C{nch}"));
+    let lm_tag = if nvd == 0 {
+        super::graphs::q4_lm_head_tag(spec.lm_head)
+    } else {
+        ""
+    };
+    let mut gb = GraphBuilder::new(format!("g_q4_mtp_first_K{kd}_V{nvd}{tag}_C{nch}{lm_tag}"));
     for (k, h) in elf_hashes {
         gb.record_kernel_elf_hash(k, h);
     }
@@ -1524,11 +1534,39 @@ pub fn q4_spec_mtp_step_name_mode(
     fp8: bool,
     mme_wave: bool,
 ) -> String {
+    q4_spec_mtp_step_name_prec(
+        widths,
+        nch,
+        kd,
+        nvd,
+        replay,
+        fp8,
+        fp8,
+        crate::engine::lm_head::LmHeadPrecision::Bf16,
+        mme_wave,
+    )
+}
+
+/// Canonical recipe name for a solo or batched native MTP speculative verify + draft step across
+/// full precision, hybrid routed-MoE precision, readout precision, and Wave MME lowering.
+#[allow(clippy::too_many_arguments)]
+pub fn q4_spec_mtp_step_name_prec(
+    widths: &[u64],
+    nch: u64,
+    kd: u64,
+    nvd: u64,
+    replay: bool,
+    fp8_weights: bool,
+    fp8_moe_experts: bool,
+    lm_head: crate::engine::lm_head::LmHeadPrecision,
+    mme_wave: bool,
+) -> String {
     let rp = if replay { "r" } else { "" };
     let wtag = q4_widths_tag(widths);
-    let fp8_tag = if fp8 { "_fp8" } else { "" };
+    let prec_tag = super::graphs::q4_prec_tag(fp8_weights, fp8_moe_experts);
+    let lm_tag = super::graphs::q4_lm_head_tag(lm_head);
     let wave_tag = if mme_wave { "_mmew" } else { "" };
-    format!("g_q4_spec_mtp{rp}_{wtag}_D{kd}_V{nvd}_C{nch}{fp8_tag}{wave_tag}")
+    format!("g_q4_spec_mtp{rp}_{wtag}_D{kd}_V{nvd}_C{nch}{prec_tag}{lm_tag}{wave_tag}")
 }
 
 /// Monolithic speculative verify + native MTP catch-up + recursive draft step (`T = k + 1`
@@ -1594,13 +1632,15 @@ pub fn build_q4_spec_mtp_step_graph_slots_mode(
     mme_wave: bool,
     elf_hashes: &[(String, String)],
 ) -> GraphBuilder {
-    let mut gb = GraphBuilder::new(q4_spec_mtp_step_name_mode(
+    let mut gb = GraphBuilder::new(q4_spec_mtp_step_name_prec(
         widths,
         nch,
         kd,
         nvd,
         replay,
         spec.fp8_weights,
+        spec.fp8_moe_experts,
+        spec.lm_head,
         mme_wave,
     ));
     for (k, h) in elf_hashes {

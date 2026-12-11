@@ -27,12 +27,18 @@ use crate::verified::IkPrecReq;
 /// Layer projections quantized to `fp8_143` under `--precision fp8` for Inkling 2.
 pub const IK_FP8_WEIGHTS: &[&str] = &["W_qx", "W_kx", "W_vx", "W_o"];
 
-/// Converts CLI/config [`WeightPrecision`] to the verified Bend enum [`IkPrecReq`].
-pub fn trunk_prec_req(p: WeightPrecision) -> IkPrecReq {
+/// Converts CLI/config [`WeightPrecision`] to the verified Bend enum [`IkPrecReq`], refusing
+/// precision modes not wired for Inkling 2.
+pub fn trunk_prec_req(p: WeightPrecision) -> Result<IkPrecReq, String> {
+    // TODO(rusty-bends-overhaul): extend IkPrecReq / ikf_decide_weights if hybrid-moe-fp8 is wired for Inkling 2
     match p {
-        WeightPrecision::Auto => IkPrecReq::IkPrecAuto,
-        WeightPrecision::Bf16 => IkPrecReq::IkPrecBf16,
-        WeightPrecision::Fp8 => IkPrecReq::IkPrecFp8,
+        WeightPrecision::Auto => Ok(IkPrecReq::IkPrecAuto),
+        WeightPrecision::Bf16 => Ok(IkPrecReq::IkPrecBf16),
+        WeightPrecision::Fp8 => Ok(IkPrecReq::IkPrecFp8),
+        WeightPrecision::HybridMoeFp8 => Err(
+            "--precision hybrid-moe-fp8 is currently only wired for Qwen4-MoE (not Inkling2); use auto, bf16, or fp8"
+                .into(),
+        ),
     }
 }
 
@@ -316,9 +322,11 @@ mod tests {
 
     #[test]
     fn trunk_prec_req_and_fp8_weight_names() {
-        assert_eq!(trunk_prec_req(WeightPrecision::Auto), IkPrecReq::IkPrecAuto);
-        assert_eq!(trunk_prec_req(WeightPrecision::Bf16), IkPrecReq::IkPrecBf16);
-        assert_eq!(trunk_prec_req(WeightPrecision::Fp8), IkPrecReq::IkPrecFp8);
+        assert_eq!(trunk_prec_req(WeightPrecision::Auto).unwrap(), IkPrecReq::IkPrecAuto);
+        assert_eq!(trunk_prec_req(WeightPrecision::Bf16).unwrap(), IkPrecReq::IkPrecBf16);
+        assert_eq!(trunk_prec_req(WeightPrecision::Fp8).unwrap(), IkPrecReq::IkPrecFp8);
+        let err = trunk_prec_req(WeightPrecision::HybridMoeFp8).unwrap_err();
+        assert!(err.contains("hybrid-moe-fp8") && err.contains("Inkling2"), "{err}");
 
         for name in ["L0_W_qx", "L5_W_kx", "L5_W_vx", "L11_W_o"] {
             assert!(is_ik_fp8_weight(name), "{name}");

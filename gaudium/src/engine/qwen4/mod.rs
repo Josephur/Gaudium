@@ -37,7 +37,9 @@ use crate::core::budget::SequenceBudget;
 use crate::core::hbm::HbmLedgerGuard;
 use crate::engine::fp8_graph::{ActCalibrator, WeightPrecision};
 use crate::engine::qwen3::spec::dflash2::{self, DFlash2};
-use crate::engine::fp8_pack::{act_path_of, cache_dir_of, load_act_table, ExtPacker};
+use crate::engine::fp8_pack::{
+    act_path_of, cache_dir_of, load_act_table, load_hybrid_moe_act_table, ExtPacker,
+};
 use crate::engine::packer::WeightPacker;
 use crate::engine::qwen3::KV_CHUNK;
 use crate::engine::qwen4_ple::{find_ple_embedding_prefixes, PleConfig, PleContext, Qwen4Ple};
@@ -671,11 +673,22 @@ impl Q4Plan {
                 "the step taps' tensors and their further buffers, the radar's summaries and the probes' weights (NIC-core features)",
             );
         }
+        let prec_desc = if spec.fp8_weights {
+            "FP8"
+        } else if spec.fp8_moe_experts {
+            "BF16 dense + FP8 routed MoE"
+        } else {
+            "BF16"
+        };
+        let head_desc = if spec.lm_head.is_fp8() {
+            format!(", FP8 readout (--lm-head {})", spec.lm_head.name())
+        } else {
+            String::new()
+        };
         r.set_source(
             "target",
             format!(
-                "{model_name}, {} weights ({}), BF16 K/V",
-                if spec.fp8_weights { "FP8" } else { "BF16" },
+                "{model_name}, {prec_desc} weights ({}){head_desc}, BF16 K/V",
                 if spec.moe_routed { "routed MoE" } else { "dense MoE" },
             ),
         );
@@ -766,9 +779,10 @@ impl Q4Plan {
         keep_cal: bool,
         expect_int_sa: bool,
     ) -> Result<(), String> {
+        // TODO(rusty-bends-overhaul): separate dense vs routed-expert FP8 in q4_routed_moe_mode
         let mode = crate::verified::q4_routed_moe_mode(
             spec.moe_routed,
-            spec.fp8_weights,
+            spec.has_fp8_moe(),
             keep_cal,
             true,
         );
@@ -900,6 +914,7 @@ struct Q4LoadGraphs {
     tile_g: TileGraphs,
     spec_g: Vec<(u64, GraphBuilder)>,
     mtp_first_g: Option<GraphBuilder>,
+    bound_head: crate::engine::lm_head::BoundHead,
     plan: Q4Plan,
 }
 
@@ -1029,19 +1044,27 @@ impl Q4LoadGraphs {
             } => None,
         };
         let mut plan = Q4Plan::build(spec, ple_layers, ple_rows, tile, [&step_g, &head_g], &tile_g);
+        let mut bound_head = crate::engine::lm_head::BoundHead::default();
+        bound_head.note_graph(&head_g);
+        bound_head.note_graph(&step_g);
         if mme_wave {
             plan.reserve_mme_wave_ctrl(spec)?;
         }
         for (_, g) in &spec_g {
             plan.add_step_graph(g);
+            bound_head.note_graph(g);
         }
         if let Q4LoadMode::DFlash2 { dc, .. } = mode {
-            plan.add_model_graph(&dflash2::build_block0_graph(spec, dc, lmax, elf_hashes));
+            let blk0 = dflash2::build_block0_graph(spec, dc, lmax, elf_hashes);
+            bound_head.note_graph(&blk0);
+            plan.add_model_graph(&blk0);
             plan.add_model_graph(&dflash2::build_ctx_graph(spec, dc, tile, lmax, elf_hashes));
         }
         if let Some(fg) = &mtp_first_g {
+            bound_head.note_graph(fg);
             plan.add_model_graph(fg);
         }
+        bound_head.check(spec)?;
         plan.check_scratch_names()?;
         let expect_int_sa = !mme_wave || !tile_g.gdn.mme_wave();
         plan.validate_fp8_experts_with(spec, keep_cal, expect_int_sa)?;
@@ -1051,6 +1074,7 @@ impl Q4LoadGraphs {
             tile_g,
             spec_g,
             mtp_first_g,
+            bound_head,
             plan,
         })
     }
@@ -2184,8 +2208,9 @@ fn check_options(cfg: &EngineConfig) -> Result<(), String> {
     Ok(())
 }
 
-/// Resolves Qwen4-MoE trunk weight precision through the verified `q4_decide_fp8` policy and
-/// loads/validates the activation-scale table when FP8 is selected. Runs before the card is opened.
+/// Resolves Qwen4-MoE trunk weight precision through the verified `q4_decide_fp8` policy (or the
+/// hybrid BF16-dense + FP8-routed-MoE policy for `WeightPrecision::HybridMoeFp8`) and
+/// loads/validates the activation-scale table when needed. Runs before the card is opened.
 fn resolve_q4_precision(
     cfg: &EngineConfig,
     spec: &mut ModelSpec,
@@ -2193,10 +2218,53 @@ fn resolve_q4_precision(
     use crate::verified::{
         q4_decide_fp8, q4_is_fp8_refuse, q4_is_fp8_run, Q4Fp8Decision, Q4PrecReq,
     };
+    if cfg.precision == WeightPrecision::HybridMoeFp8 {
+        // TODO(rusty-bends-overhaul): extend Q4PrecReq / q4_decide_fp8 with HybridMoeFp8
+        if cfg.fp8_calibrate {
+            return Err(
+                "Qwen4Engine: an FP8 calibration pass measures the BF16 graphs: run it with --precision bf16 or auto"
+                    .into(),
+            );
+        }
+        if !spec.moe_routed {
+            return Err(
+                "Qwen4Engine: --precision hybrid-moe-fp8 requires routed MoE (--moe-form auto or routed), not --moe-form dense"
+                    .into(),
+            );
+        }
+        spec.fp8_weights = false;
+        spec.fp8_moe_experts = true;
+        crate::engine::lm_head::resolve(cfg.lm_head, spec, cfg.verbose)?;
+        let path = act_path_of(cfg);
+        let env_set = std::env::var_os("GAUDIUM_FP8_ACT").is_some_and(|v| !v.is_empty());
+        let act = if cfg.fp8_act.is_some() || env_set || path.is_file() {
+            load_hybrid_moe_act_table(&path, spec)?
+        } else {
+            // Decode Wave MME / TPC-indexed FP8 and `--prefill tile=64` with Wave MME need no
+            // activation-scale table; wider `moe_hf8` prefill tiles fail closed right after graph
+            // planning when `act` is empty.
+            BTreeMap::new()
+        };
+        if cfg.verbose {
+            if act.is_empty() {
+                eprintln!(
+                    "[gaudium] qwen4 precision: HYBRID-MOE-FP8 (BF16 dense + FP8 routed MoE experts, no activation-scale table loaded)"
+                );
+            } else {
+                eprintln!(
+                    "[gaudium] qwen4 precision: HYBRID-MOE-FP8 (BF16 dense + FP8 routed MoE experts), {} calibration entries from {}",
+                    act.len(),
+                    path.display()
+                );
+            }
+        }
+        return Ok(act);
+    }
     let req = match cfg.precision {
         WeightPrecision::Auto => Q4PrecReq::Q4PrecAuto,
         WeightPrecision::Bf16 => Q4PrecReq::Q4PrecBf16,
         WeightPrecision::Fp8 => Q4PrecReq::Q4PrecFp8,
+        WeightPrecision::HybridMoeFp8 => unreachable!("handled above"),
     };
     let path = act_path_of(cfg);
     let need_probe = matches!(req, Q4PrecReq::Q4PrecFp8)
@@ -2227,7 +2295,7 @@ fn resolve_q4_precision(
     }
     let fp8 = q4_is_fp8_run(decision);
     spec.fp8_weights = fp8;
-    // (this engine builds no FP8 readout: a request for one is refused here, not ignored)
+    spec.fp8_moe_experts = fp8;
     crate::engine::lm_head::resolve(cfg.lm_head, spec, cfg.verbose)?;
     if !fp8 {
         if cfg.verbose {
@@ -2693,14 +2761,14 @@ impl Qwen4Engine {
                 );
             } else if cfg.verbose {
                 eprintln!(
-                    "[gaudium] qwen4: --mme-firmware is active (Wave MME not enabled for this model configuration; fp8={}, cal={}, max_decode_t={})",
-                    spec.fp8_weights, keep_cal, max_decode_t
+                    "[gaudium] qwen4: --mme-firmware is active (Wave MME not enabled for this model configuration; fp8_dense={}, fp8_moe={}, cal={}, max_decode_t={})",
+                    spec.fp8_weights, spec.has_fp8_moe(), keep_cal, max_decode_t
                 );
             }
         } else if mme_wave && (cfg.verbose || plan_only) {
             eprintln!(
                 "[gaudium] qwen4: Wave MME {} routed-MoE enabled (--mme-firmware)",
-                if spec.fp8_weights { "FP8" } else { "BF16" }
+                if spec.has_fp8_moe() { "FP8" } else { "BF16" }
             );
         }
         let mut req_elfs = qwen4_required_elfs_for_mode(
@@ -2801,6 +2869,30 @@ impl Qwen4Engine {
             Ok((g, lens))
         };
         let (mut built, mut tap_lens) = build_graphs(tap_want.as_ref())?;
+        // TODO(rusty-bends-overhaul): prove hybrid-moe-fp8 never compiles or uploads moe_hf8 without L*_h2 / L*_me scales
+        if spec.has_fp8_moe()
+            && fp8_act_table.is_empty()
+            && built.plan.weights.contains_key("L0_EW_int_sa")
+        {
+            let path = act_path_of(cfg);
+            let wave_cap = mme_moe::WAVE_FP8_MAX_T;
+            let why = match (mme_wave, prefill_tile > wave_cap) {
+                (false, true) => format!(
+                    "without Wave MME active (`--mme-firmware` omitted or ineligible) and with prefill tile {prefill_tile} (> Wave MME cap {wave_cap})"
+                ),
+                (false, false) => {
+                    "without Wave MME active (`--mme-firmware` omitted or ineligible)".to_string()
+                }
+                (true, true) => {
+                    format!("with prefill tile {prefill_tile} (> Wave MME cap {wave_cap})")
+                }
+                (true, false) => "on graphs that lower routed MoE via moe_hf8".to_string(),
+            };
+            return Err(format!(
+                "Qwen4Engine: --precision hybrid-moe-fp8 {why} uses moe_hf8 and needs activation scales (L*_h2, L*_me) at {}. Create the table with `gaudium --fp8-calibrate`, pass `--fp8-act <file>`, or enable FP8 Wave MME with `--mme-firmware` and `--prefill tile={wave_cap}`.",
+                path.display()
+            ));
+        }
         if let Some(Some(card_bytes)) = launch {
             let Q4LoadGraphs {
                 head_g,
@@ -2890,6 +2982,7 @@ impl Qwen4Engine {
             tile_g,
             spec_g,
             mtp_first_g,
+            mut bound_head,
             mut plan,
         } = built;
         let prof_obj = match &dev_slot {
@@ -3066,6 +3159,7 @@ impl Qwen4Engine {
                 }
             }
         }
+        let lane_head = std::cell::Cell::new(crate::engine::lm_head::BoundHead::default());
         let lane_plan = if n_lanes > 1 {
             let lane_draft = if let Some(d) = df2.as_ref() {
                 Some(lanes::Q4LaneDraftCfg::DFlash2 {
@@ -3079,6 +3173,8 @@ impl Qwen4Engine {
             };
             let family = lanes::Q4LaneFamily {
                 fp8: spec.fp8_weights,
+                fp8_moe: spec.fp8_moe_experts,
+                lm_head: spec.lm_head,
                 gdn_fast,
                 replay,
                 mme_wave,
@@ -3093,7 +3189,12 @@ impl Qwen4Engine {
                 nch,
                 family,
                 batched_sampled,
-                &|name| matches!(classify(name), BufKind::Weight),
+                &|name| {
+                    let mut b = lane_head.get();
+                    b.note(name);
+                    lane_head.set(b);
+                    matches!(classify(name), BufKind::Weight)
+                },
                 &elf_hashes,
                 &api,
                 &cache,
@@ -3108,6 +3209,8 @@ impl Qwen4Engine {
         } else {
             None
         };
+        bound_head.merge(lane_head.get());
+        bound_head.check(&spec)?;
         let ws_bytes = planned_bytes(max_ws.max(MIN_SHARED_WORKSPACE_BYTES))?;
         if cfg.verbose || plan_only {
             eprintln!(
@@ -3458,7 +3561,7 @@ impl Qwen4Engine {
                             .ok_or_else(|| format!("Wave MME: missing weight L{l}_EW3"))?,
                     );
                 }
-                let wave_kernels = if spec.fp8_weights {
+                let wave_kernels = if spec.has_fp8_moe() {
                     crate::mme::recipe_map::WaveKernelDigests {
                         layout: crate::mme::recipe_map::WaveTpcLayout::Fp8,
                         plan: kenv.elf_text_hash("GAUDIUM_MWPLAN8_ELF")?,
@@ -3693,10 +3796,16 @@ impl Qwen4Engine {
         tiles.insert(prefill_tile, full_tile);
         let hbm_bytes = mem_report.totals();
         if cfg.verbose {
+            let prec_desc = if spec.fp8_weights {
+                "FP8"
+            } else if spec.fp8_moe_experts {
+                "HYBRID-MOE-FP8"
+            } else {
+                "BF16"
+            };
             eprintln!(
-                "[gaudium] Qwen4Engine ready in {:.1}s: {} ({}) {} layers ({} full attention), PLE layers {:?}, max_ctx={max_ctx}, prefill tile {prefill_tile}",
+                "[gaudium] Qwen4Engine ready in {:.1}s: {prec_desc} ({}) {} layers ({} full attention), PLE layers {:?}, max_ctx={max_ctx}, prefill tile {prefill_tile}",
                 t_start.elapsed().as_secs_f64(),
-                if spec.fp8_weights { "FP8" } else { "BF16" },
                 if spec.moe_routed { "routed MoE" } else { "dense MoE" },
                 spec.n_layers,
                 layers_of(&spec, &ple_layers, LayerSet::Full).len(),
@@ -4642,7 +4751,7 @@ impl Qwen4Engine {
                 }
                 if crate::verified::q4_moe_is_amax(crate::verified::q4_routed_moe_mode(
                     self.spec.moe_routed,
-                    self.spec.fp8_weights,
+                    self.spec.has_fp8_moe(),
                     true,
                     true,
                 )) {
@@ -5240,7 +5349,13 @@ impl Qwen4Engine {
         } else {
             "greedy".to_string()
         };
-        let prec = if self.spec.fp8_weights { "FP8" } else { "BF16" };
+        let prec = if self.spec.fp8_weights {
+            "FP8"
+        } else if self.spec.fp8_moe_experts {
+            "HYBRID-MOE-FP8"
+        } else {
+            "BF16"
+        };
         match self.spec_rt.as_ref().filter(|_| use_spec) {
             Some(s) => {
                 let ks: Vec<String> = s.ks().iter().map(u64::to_string).collect();
@@ -7161,9 +7276,258 @@ mod tests {
         let store = crate::safetensors::SafetensorsStore::open(&dir).unwrap();
         let mut spec = spec_35b();
         spec.fp8_weights = true;
+        spec.fp8_moe_experts = true;
         let packer = mtp::Q4MtpPacker::new(&store, &spec, 16_384);
         assert!(!packer.mtp_spec.fp8_weights);
+        assert!(!packer.mtp_spec.fp8_moe_experts);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_q4_precision_hybrid_moe_fp8_and_lm_head_policy() {
+        use crate::engine::lm_head::LmHeadPrecision;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("gaudium_q4_hybrid_act_{nanos}.txt"));
+        // Minimal hybrid table: only L*_h2 and L*_me
+        let mut txt = String::new();
+        for l in 0..40 {
+            for s in ["h2", "me"] {
+                txt.push_str(&format!("L{l}_{s} 2 30.0 1.0\n"));
+            }
+        }
+        std::fs::write(&path, &txt).unwrap();
+
+        let mut cfg = EngineConfig::new(std::path::PathBuf::new(), std::path::PathBuf::new());
+        cfg.precision = WeightPrecision::HybridMoeFp8;
+        cfg.fp8_act = Some(path.clone());
+        cfg.lm_head = LmHeadPrecision::Fp8;
+
+        // Hybrid + valid table + --lm-head fp8 -> fp8_weights=false, fp8_moe_experts=true, lm_head=Fp8
+        let mut spec = spec_35b();
+        let act = resolve_q4_precision(&cfg, &mut spec).unwrap();
+        assert!(!spec.fp8_weights && spec.fp8_moe_experts && spec.has_fp8_moe());
+        assert_eq!(spec.lm_head, LmHeadPrecision::Fp8);
+        assert_eq!(act.len(), 80);
+
+        // Hybrid + --lm-head fp8-amax -> accepted
+        cfg.lm_head = LmHeadPrecision::Fp8Amax;
+        let mut spec = spec_35b();
+        resolve_q4_precision(&cfg, &mut spec).unwrap();
+        assert_eq!(spec.lm_head, LmHeadPrecision::Fp8Amax);
+
+        // Hybrid + --fp8-calibrate -> refused
+        cfg.fp8_calibrate = true;
+        let mut spec = spec_35b();
+        assert!(resolve_q4_precision(&cfg, &mut spec).is_err());
+        cfg.fp8_calibrate = false;
+
+        // Hybrid + dense MoE (`--moe-form dense`) -> refused
+        let mut spec = spec_35b();
+        spec.moe_routed = false;
+        let err = resolve_q4_precision(&cfg, &mut spec).unwrap_err();
+        assert!(err.contains("routed MoE"), "{err}");
+
+        // Hybrid with no --fp8-act and absent default path -> succeeds with empty act (for Wave MME tile<=64)
+        let mut cfg_no_act = EngineConfig::new(
+            std::env::temp_dir().join(format!("gaudium_absent_model_{nanos}")),
+            std::path::PathBuf::new(),
+        );
+        cfg_no_act.precision = WeightPrecision::HybridMoeFp8;
+        cfg_no_act.lm_head = LmHeadPrecision::Fp8;
+        let mut spec = spec_35b();
+        let act = resolve_q4_precision(&cfg_no_act, &mut spec).unwrap();
+        assert!(!spec.fp8_weights && spec.fp8_moe_experts && act.is_empty());
+        assert_eq!(spec.lm_head, LmHeadPrecision::Fp8);
+
+        // Hybrid with explicitly missing --fp8-act -> refused immediately
+        std::fs::remove_file(&path).unwrap();
+        let mut spec = spec_35b();
+        assert!(resolve_q4_precision(&cfg, &mut spec).is_err());
+
+        // Plain BF16 + --lm-head fp8 -> refused
+        let mut cfg_bf16 = EngineConfig::new(std::path::PathBuf::new(), std::path::PathBuf::new());
+        cfg_bf16.precision = WeightPrecision::Bf16;
+        cfg_bf16.lm_head = LmHeadPrecision::Fp8;
+        let mut spec = spec_35b();
+        let err = resolve_q4_precision(&cfg_bf16, &mut spec).unwrap_err();
+        assert!(err.contains("trunk runs BF16"), "{err}");
+    }
+
+    #[test]
+    fn hybrid_moe_fp8_and_lm_head_fp8_qwen4_graphs_cache_keys_and_hbm_plan() {
+        use crate::engine::lm_head::{BoundHead, LmHeadPrecision, BF16_NAME, CAST_CS, CAST_SA, FP8_NAME, FP8_SCALE};
+        use crate::synapse::ffi::SynDataType;
+
+        let bf16_spec = spec_35b();
+        let mut fp8_spec = spec_35b();
+        fp8_spec.fp8_weights = true;
+        fp8_spec.fp8_moe_experts = true;
+
+        let mut hybrid_spec = spec_35b();
+        hybrid_spec.fp8_weights = false;
+        hybrid_spec.fp8_moe_experts = true;
+
+        let mut hybrid_lm8 = hybrid_spec.clone();
+        hybrid_lm8.lm_head = LmHeadPrecision::Fp8;
+
+        let mut hybrid_lm8a = hybrid_spec.clone();
+        hybrid_lm8a.lm_head = LmHeadPrecision::Fp8Amax;
+
+        let mut fp8_lm8 = fp8_spec.clone();
+        fp8_lm8.lm_head = LmHeadPrecision::Fp8;
+
+        let dc = drafter_cfg();
+        let mut dc_dv = dc.clone();
+        dc_dv.nvd = 16_384;
+
+        // 1. Recipe names must never collide across BF16, Hybrid, Hybrid+lm8, Hybrid+lm8a, FP8, FP8+lm8
+        let mut step_names = BTreeSet::new();
+        let mut bstep_names = BTreeSet::new();
+        let mut df2_names = BTreeSet::new();
+        let mut mtp_names = BTreeSet::new();
+        for s in [&bf16_spec, &hybrid_spec, &hybrid_lm8, &hybrid_lm8a, &fp8_spec, &fp8_lm8] {
+            let mut sm = s.clone();
+            sm.qwen4.as_mut().unwrap().mtp_num_hidden_layers = 1;
+            assert!(step_names.insert(build_q4_decode_step_graph_mode(s, 4096, 1, false, true, &[]).recipe_name().to_string()));
+            assert!(bstep_names.insert(graphs::build_q4_batched_decode_step_graph_mode(s, 4096, 1, 2, false, false, true, &[]).recipe_name().to_string()));
+            assert!(df2_names.insert(graphs::build_q4_spec_dflash2_step_graph_slots_mode(s, &dc, 4096, 1, &[8], 8, false, false, true, &[]).recipe_name().to_string()));
+            assert!(mtp_names.insert(mtp::build_q4_spec_mtp_step_graph_slots_mode(&sm, 4096, 1, &[2], 1, 2, 0, false, false, true, &[]).recipe_name().to_string()));
+        }
+        // Prefill GDN/QSA names distinct across BF16 / Hybrid / FP8
+        let pf_bf16 = graphs::build_q4_prefill_gdn_layer_graph_mode(&bf16_spec, 64, false, true, &[]);
+        let pf_hyb = graphs::build_q4_prefill_gdn_layer_graph_mode(&hybrid_spec, 64, false, true, &[]);
+        let pf_fp8 = graphs::build_q4_prefill_gdn_layer_graph_mode(&fp8_spec, 64, false, true, &[]);
+        assert_ne!(pf_bf16.recipe_name(), pf_hyb.recipe_name());
+        assert_ne!(pf_hyb.recipe_name(), pf_fp8.recipe_name());
+        assert!(pf_hyb.recipe_name().contains("_hfp8"), "{}", pf_hyb.recipe_name());
+        // Head T1 names distinct across BF16 / lm8 / lm8a
+        let h_bf16 = build_q4_head_t1_graph(&hybrid_spec, &[]);
+        let h_lm8 = build_q4_head_t1_graph(&hybrid_lm8, &[]);
+        let h_lm8a = build_q4_head_t1_graph(&hybrid_lm8a, &[]);
+        assert_eq!(h_bf16.recipe_name(), "g_q4_head_T1");
+        assert_eq!(h_lm8.recipe_name(), "g_q4_head_T1_lm8");
+        assert_eq!(h_lm8a.recipe_name(), "g_q4_head_T1_lm8a");
+
+        // 2. Hybrid Wave MME decode step: dense BF16, FP8 Wave MME routed experts, FP8 lm_head
+        let step_h = build_q4_decode_step_graph_mode(&hybrid_lm8, 4096, 1, false, true, &[]);
+        assert!(step_h.recipe_name().contains("_hfp8_lm8_mmew"), "{}", step_h.recipe_name());
+        let specs = step_h.persistent_tensor_specs();
+        let find = |n: &str| specs.iter().find(|s| s.0 == n).map(|s| s.1);
+        // Dense projections & shared expert stay BF16, zero dense cast scales
+        assert_eq!(find("L0_W_qkvz"), Some(SynDataType::Bf16));
+        assert_eq!(find("L0_W_o"), Some(SynDataType::Bf16));
+        assert_eq!(find("L0_W_gate"), Some(SynDataType::Bf16));
+        assert_eq!(find("L0_W_up"), Some(SynDataType::Bf16));
+        assert_eq!(find("L0_W_down"), Some(SynDataType::Bf16));
+        assert_eq!(find("L3_W_qg"), Some(SynDataType::Bf16));
+        assert_eq!(find("L0_h_cs"), None);
+        assert_eq!(find("L0_core_cs"), None);
+        assert_eq!(find("L0_ms_cs"), None);
+        // Routed experts use FP8 Wave MME
+        assert_eq!(find("L0_EW12_s0"), Some(SynDataType::Fp8_143));
+        assert_eq!(find("L0_EW3_s0"), Some(SynDataType::Fp8_143));
+        assert_eq!(find("L0_EW12_scale"), Some(SynDataType::Float));
+        assert_eq!(find("L0_EW3_scale"), Some(SynDataType::Float));
+        assert_eq!(
+            step_h.node_io_views().iter().filter(|n| n.guid == "gaudium_moe_wave_plan_fp8").count(),
+            hybrid_lm8.n_layers as usize
+        );
+        // Readout binds W_lm8, W_lm8_scale, lm_head_cs, lm_head_sa and NOT W_lm
+        assert_eq!(find(BF16_NAME), None);
+        assert_eq!(find(FP8_NAME), Some(SynDataType::Fp8_143));
+        assert_eq!(find(FP8_SCALE), Some(SynDataType::Float));
+        assert_eq!(find(CAST_CS), Some(SynDataType::Float));
+        assert_eq!(find(CAST_SA), Some(SynDataType::Float));
+
+        // 3. BoundHead consistency across EVERY Qwen4 recipe family (head, K=0, batched, DFlash2 nvd=0/nvd>0, MTP nvd=0/nvd>0)
+        let mut hybrid_lm8_mtp = hybrid_lm8.clone();
+        hybrid_lm8_mtp.qwen4.as_mut().unwrap().mtp_num_hidden_layers = 1;
+        let all_lm8_graphs = [
+            build_q4_head_t1_graph(&hybrid_lm8, &[]),
+            build_q4_decode_step_graph_mode(&hybrid_lm8, 4096, 1, false, true, &[]),
+            graphs::build_q4_batched_decode_step_graph_mode(&hybrid_lm8, 4096, 1, 2, false, false, true, &[]),
+            graphs::build_q4_spec_dflash2_step_graph_slots_mode(&hybrid_lm8, &dc, 4096, 1, &[8], 8, false, false, true, &[]),
+            graphs::build_q4_spec_dflash2_step_graph_slots_mode(&hybrid_lm8, &dc_dv, 4096, 1, &[8], 8, false, false, true, &[]),
+            dflash2::build_block0_graph(&hybrid_lm8, &dc, 4096, &[]),
+            mtp::build_q4_spec_mtp_step_graph_slots_mode(&hybrid_lm8_mtp, 4096, 1, &[2], 1, 2, 0, false, false, true, &[]),
+            mtp::build_q4_spec_mtp_step_graph_slots_mode(&hybrid_lm8_mtp, 4096, 1, &[2], 1, 2, 16_384, false, false, true, &[]),
+            mtp::build_q4_mtp_first_graph(&hybrid_lm8_mtp, 4096, 1, 1, 0, &[]),
+        ];
+        let mut bh = BoundHead::default();
+        for g in &all_lm8_graphs {
+            let mut one = BoundHead::default();
+            one.note_graph(g);
+            one.check(&hybrid_lm8)
+                .unwrap_or_else(|e| panic!("{}: {e}", g.recipe_name()));
+            bh.merge(one);
+        }
+        bh.check(&hybrid_lm8).unwrap();
+
+        // 4. HBM plan & MemReport conservation in Hybrid + --lm-head fp8 across tile=64, tile=2048, DFlash2, MTP
+        let (rep_bf16, tot_bf16) = hbm_plan_report_mme_wave(&bf16_spec, 253_952, 64, Q4PlanReportMode::Plain, None).unwrap();
+        for tile in [64u64, 2048] {
+            let (rep, tot) = hbm_plan_report_mme_wave(
+                &hybrid_lm8,
+                253_952,
+                tile,
+                Q4PlanReportMode::Plain,
+                None,
+            )
+            .unwrap();
+            assert!(rep.unclassified().is_empty(), "tile={tile}: {:?}", rep.unclassified());
+            assert_eq!(rep.total_bytes(), tot);
+            assert!(rep.part_bytes("mme-wave") > 0);
+            // Hybrid + FP8 lm_head saves ~29.5 GiB vs BF16 (~30 GiB experts + ~0.5 GiB lm_head - ~0.3 GiB scales)
+            let saved = tot_bf16.saturating_sub(tot);
+            assert!(
+                saved > 28 * (1u64 << 30) && saved < 32 * (1u64 << 30),
+                "tile={tile}: expected ~29.5 GiB saved, got {:.2} GiB",
+                saved as f64 / (1u64 << 30) as f64
+            );
+            // lm-head part is roughly half BF16's (~509 MiB codes + ~1 MiB scales vs ~1017 MiB)
+            assert!(
+                rep.part_bytes("lm-head") < rep_bf16.part_bytes("lm-head") * 55 / 100,
+                "lm-head did not shrink: {} vs {}",
+                rep.part_bytes("lm-head"),
+                rep_bf16.part_bytes("lm-head")
+            );
+        }
+        // DFlash2 (nvd=0 and nvd>0) and MTP (nvd=0) under Hybrid + --lm-head fp8
+        let (rep_df, tot_df) = hbm_plan_report_mme_wave(
+            &hybrid_lm8,
+            4096,
+            64,
+            Q4PlanReportMode::DFlash2 { dc: &dc, widths: &[1, 3, 7], mtp_gate: false },
+            None,
+        )
+        .unwrap();
+        assert!(rep_df.unclassified().is_empty(), "{:?}", rep_df.unclassified());
+        assert_eq!(rep_df.total_bytes(), tot_df);
+
+        let (rep_df_dv, tot_df_dv) = hbm_plan_report_mme_wave(
+            &hybrid_lm8,
+            4096,
+            64,
+            Q4PlanReportMode::DFlash2 { dc: &dc_dv, widths: &[1, 3, 7], mtp_gate: false },
+            None,
+        )
+        .unwrap();
+        assert!(rep_df_dv.unclassified().is_empty(), "{:?}", rep_df_dv.unclassified());
+        assert_eq!(rep_df_dv.total_bytes(), tot_df_dv);
+
+        let (rep_mtp, tot_mtp) = hbm_plan_report_mme_wave(
+            &hybrid_lm8_mtp,
+            4096,
+            64,
+            Q4PlanReportMode::Mtp { widths: &[1, 3], nvd: 0 },
+            None,
+        )
+        .unwrap();
+        assert!(rep_mtp.unclassified().is_empty(), "{:?}", rep_mtp.unclassified());
+        assert_eq!(rep_mtp.total_bytes(), tot_mtp);
     }
 
     /// Pins today's gathered-QSA per-row byte sizing and sub-tile tuning (`Q4_QSA_GATHER_WS_BUDGET`

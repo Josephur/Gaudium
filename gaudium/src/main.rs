@@ -606,13 +606,16 @@ fn print_usage() {
          \x20                       without raising): levels of minimal, low, medium, high,\n\
          \x20                       xhigh, max, or none for no effort setting. /props advertises\n\
          \x20                       them; a request's reasoning_effort goes to the nearest one\n\
-         \x20 --precision <id=p>    Weight precision of model <id>: auto (default), bf16 or fp8 (a\n\
+         \x20 --precision <id=p>    Weight precision of model <id>: auto (default), bf16, fp8 (a\n\
          \x20                       BF16 checkpoint is quantised at load per output channel; give\n\
-         \x20                       its activation-scale table with --fp8-act)\n\
+         \x20                       its activation-scale table with --fp8-act) or hybrid-moe-fp8\n\
+         \x20                       (alias moe-fp8; Qwen4-MoE only: BF16 dense projections and\n\
+         \x20                       shared MLP with FP8 routed experts; refused on other families)\n\
          \x20 --lm-head <id=p>      Readout-matrix (lm_head) precision of model <id>: bf16 (default),\n\
-         \x20                       fp8 or fp8-amax (opt-in FP8 codes for an untied Qwen3-family model\n\
-         \x20                       with FP8 weights: half the matrix's bytes; its K=0 stream is its\n\
-         \x20                       own and the reference of its drafter; see --lm-head under generate)\n\
+         \x20                       fp8 or fp8-amax (opt-in FP8 codes for an untied Qwen3-family or\n\
+         \x20                       Qwen4-MoE model with FP8 weights or hybrid-moe-fp8: half the\n\
+         \x20                       matrix's bytes; its K=0 stream is its own and the reference of\n\
+         \x20                       its drafter; see --lm-head under generate)\n\
          \x20 --draft-k <N[,N..]>   DSpine drafts verified per launch (default: 7,15 adaptive)\n\
          \x20 --draft-gate <p> / --draft-gate-cut <p> / --draft-block <N> / --draft-lookup <L> /\n\
          \x20 --draft-lookup-match <N> / --draft-lookup-branch <off|cut|root> /\n\
@@ -1261,18 +1264,22 @@ fn print_usage() {
          \x20                       (a BF16 checkpoint, Gemma 4 and Qwen4-MoE included, is quantised\n\
          \x20                       at load per output channel, and so is a GGUF model of any tensor\n\
          \x20                       type, decoded first; needs the model's table from --fp8-calibrate.\n\
-         \x20                       FP8 is a precision of its own: its K=0 stream is not the BF16 one).\n\
+         \x20                       FP8 is a precision of its own: its K=0 stream is not the BF16 one),\n\
+         \x20                       or hybrid-moe-fp8 (alias moe-fp8; Qwen4-MoE only: BF16 dense\n\
+         \x20                       projections, hyper-connections, PLE and shared MLP with FP8 routed\n\
+         \x20                       experts; refused on other families and with --fp8-calibrate).\n\
          \x20                       A Gemma 4 model given --fp8-act runs FP8 under auto\n\
          \x20 --lm-head <p>         Readout-matrix (lm_head) precision: bf16 (default), fp8 (opt-in:\n\
          \x20                       fp8_143 codes with one power-of-two scale per vocabulary row, read\n\
          \x20                       by an FP8 GEMM: half the matrix's HBM and bytes read per step) or\n\
          \x20                       fp8-amax (the same, each row scaled by its own amax / 240). For an\n\
-         \x20                       untied dense or mixture-of-experts Qwen3-family model running FP8\n\
-         \x20                       weights; any other load is refused with the reason. The cast scale\n\
-         \x20                       of the final-norm rows is derived from the norm's weight (no\n\
-         \x20                       calibration). A precision of its own: its K=0 stream is not the\n\
-         \x20                       BF16 head's, and it is the reference of its speculation. A DSpine\n\
-         \x20                       drafter keeps a BF16 copy of the matrix for its base scores\n\
+         \x20                       untied dense or mixture-of-experts Qwen3-family or Qwen4-MoE model\n\
+         \x20                       running FP8 weights or hybrid-moe-fp8; any other load is refused\n\
+         \x20                       with the reason. The cast scale of the final-norm rows is derived\n\
+         \x20                       from the norm's weight (no calibration). A precision of its own:\n\
+         \x20                       its K=0 stream is not the BF16 head's, and it is the reference of\n\
+         \x20                       its speculation. A DSpine drafter keeps a BF16 copy of the matrix\n\
+         \x20                       for its base scores\n\
          \x20 --fp8-act <file>      FP8 activation-scale table (or GAUDIUM_FP8_ACT; default:\n\
          \x20                       <model_dir>-gaudium-pc/act_scales_lc.txt)\n\
          \x20 --fp8-cache <dir>     Cache directory for the quantised FP8 matrices (or GAUDIUM_FP8_CACHE)\n\
@@ -1352,7 +1359,7 @@ fn print_usage() {
          \x20 --max-ctx <N>         Context capacity, multiple of 4096 (default and least: what the\n\
          \x20                       longest prompt needs, with the engine's reserve)\n\
          \x20 --precision <p>       Weight precision of the measuring load, as the served one: auto\n\
-         \x20                       (default), bf16 or fp8\n\
+         \x20                       (default), bf16, fp8 or hybrid-moe-fp8 (Qwen4-MoE only)\n\
          \x20 --fp8-act <file>      FP8 activation-scale table of an fp8 load\n\
          \x20 --fp8-cache <dir>     Cache directory for the quantised FP8 matrices\n\
          \x20 --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)\n\
@@ -2122,8 +2129,9 @@ fn run_generate(args: &[String]) -> Result<(), String> {
             "--no-cache" => no_cache = true,
             "--precision" => {
                 let s = next_val(&mut i, "--precision")?;
-                precision = WeightPrecision::parse(&s)
-                    .ok_or_else(|| format!("invalid --precision '{s}' (auto, bf16, fp8)"))?;
+                precision = WeightPrecision::parse(&s).ok_or_else(|| {
+                    format!("invalid --precision '{s}' (auto, bf16, fp8, hybrid-moe-fp8)")
+                })?;
             }
             "--lm-head" => {
                 let s = next_val(&mut i, "--lm-head")?;
@@ -3327,8 +3335,9 @@ fn run_kv_calibrate(args: &[String]) -> Result<(), String> {
             }
             "--precision" => {
                 let s = next_val(&mut i, "--precision")?;
-                precision = WeightPrecision::parse(&s)
-                    .ok_or_else(|| format!("invalid --precision '{s}' (auto, bf16, fp8)"))?;
+                precision = WeightPrecision::parse(&s).ok_or_else(|| {
+                    format!("invalid --precision '{s}' (auto, bf16, fp8, hybrid-moe-fp8)")
+                })?;
             }
             "--fp8-act" => fp8_act = Some(PathBuf::from(next_val(&mut i, "--fp8-act")?)),
             "--fp8-cache" => fp8_cache = Some(PathBuf::from(next_val(&mut i, "--fp8-cache")?)),
@@ -3942,7 +3951,9 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                 let (opts, p) = model_opt(&mut per_model, &raw, "--precision")?;
                 opts.precision =
                     Some(p.to_str().and_then(WeightPrecision::parse).ok_or_else(|| {
-                        format!("--precision expects <model id>=auto|bf16|fp8, got '{raw}'")
+                        format!(
+                            "--precision expects <model id>=auto|bf16|fp8|hybrid-moe-fp8, got '{raw}'"
+                        )
                     })?);
             }
             "--lm-head" => {

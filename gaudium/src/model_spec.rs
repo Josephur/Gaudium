@@ -191,6 +191,10 @@ pub struct ModelSpec {
     /// [fp8] Run precision chosen at load (not a checkpoint property): the projection and MLP
     /// matrices are per-output-channel `fp8_143` on the device (`engine/fp8_graph.rs`).
     pub fp8_weights: bool,
+    /// [fp8] Routed MoE experts run as per-output-channel `fp8_143` (Wave MME or `moe_hf8`).
+    /// Set under `--precision fp8` (alongside `fp8_weights = true`) and under
+    /// `--precision hybrid-moe-fp8` (`fp8_weights = false`, dense projections stay BF16).
+    pub fp8_moe_experts: bool,
     /// Run precision of the readout matrix chosen at load (not a checkpoint property): BF16, or
     /// the opt-in `fp8_143` codes (`engine/lm_head.rs`).
     pub lm_head: crate::engine::lm_head::LmHeadPrecision,
@@ -747,6 +751,7 @@ impl ModelSpec {
             has_vision,
             fp8_quantized,
             fp8_weights: false,
+            fp8_moe_experts: false,
             lm_head: crate::engine::lm_head::LmHeadPrecision::Bf16,
             moe_routed: false,
             moe_slots: MoeSlots::default(),
@@ -917,6 +922,18 @@ impl ModelSpec {
 
     pub fn is_moe(&self) -> bool {
         self.n_experts > 0
+    }
+
+    /// Whether routed MoE experts run as per-output-channel FP8 (`--precision fp8` or
+    /// `--precision hybrid-moe-fp8`).
+    pub fn has_fp8_moe(&self) -> bool {
+        self.fp8_weights || self.fp8_moe_experts
+    }
+
+    /// Whether the load runs hybrid MoE precision: BF16 dense projections/MLP with FP8 routed
+    /// experts (`--precision hybrid-moe-fp8`).
+    pub fn is_hybrid_moe_fp8(&self) -> bool {
+        !self.fp8_weights && self.fp8_moe_experts
     }
 
     /// Output dimension of `q_proj`: `NH * DH` (plain Qwen3) or `2 * NH * DH` (gated Qwen3.5).

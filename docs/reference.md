@@ -577,13 +577,16 @@ Serve options:
                         without raising): levels of minimal, low, medium, high,
                         xhigh, max, or none for no effort setting. /props advertises
                         them; a request's reasoning_effort goes to the nearest one
-  --precision <id=p>    Weight precision of model <id>: auto (default), bf16 or fp8 (a
+  --precision <id=p>    Weight precision of model <id>: auto (default), bf16, fp8 (a
                         BF16 checkpoint is quantised at load per output channel; give
-                        its activation-scale table with --fp8-act)
+                        its activation-scale table with --fp8-act) or hybrid-moe-fp8
+                        (alias moe-fp8; Qwen4-MoE only: BF16 dense projections and
+                        shared MLP with FP8 routed experts; refused on other families)
   --lm-head <id=p>      Readout-matrix (lm_head) precision of model <id>: bf16 (default),
-                        fp8 or fp8-amax (opt-in FP8 codes for an untied Qwen3-family model
-                        with FP8 weights: half the matrix's bytes; its K=0 stream is its
-                        own and the reference of its drafter; see --lm-head under generate)
+                        fp8 or fp8-amax (opt-in FP8 codes for an untied Qwen3-family or
+                        Qwen4-MoE model with FP8 weights or hybrid-moe-fp8: half the
+                        matrix's bytes; its K=0 stream is its own and the reference of
+                        its drafter; see --lm-head under generate)
   --draft-k <N[,N..]>   DSpine drafts verified per launch (default: 7,15 adaptive)
   --draft-gate <p> / --draft-gate-cut <p> / --draft-block <N> / --draft-lookup <L> /
   --draft-lookup-match <N> / --draft-lookup-branch <off|cut|root> /
@@ -1232,18 +1235,22 @@ Generate options:
                         (a BF16 checkpoint, Gemma 4 and Qwen4-MoE included, is quantised
                         at load per output channel, and so is a GGUF model of any tensor
                         type, decoded first; needs the model's table from --fp8-calibrate.
-                        FP8 is a precision of its own: its K=0 stream is not the BF16 one).
+                        FP8 is a precision of its own: its K=0 stream is not the BF16 one),
+                        or hybrid-moe-fp8 (alias moe-fp8; Qwen4-MoE only: BF16 dense
+                        projections, hyper-connections, PLE and shared MLP with FP8 routed
+                        experts; refused on other families and with --fp8-calibrate).
                         A Gemma 4 model given --fp8-act runs FP8 under auto
   --lm-head <p>         Readout-matrix (lm_head) precision: bf16 (default), fp8 (opt-in:
                         fp8_143 codes with one power-of-two scale per vocabulary row, read
                         by an FP8 GEMM: half the matrix's HBM and bytes read per step) or
                         fp8-amax (the same, each row scaled by its own amax / 240). For an
-                        untied dense or mixture-of-experts Qwen3-family model running FP8
-                        weights; any other load is refused with the reason. The cast scale
-                        of the final-norm rows is derived from the norm's weight (no
-                        calibration). A precision of its own: its K=0 stream is not the
-                        BF16 head's, and it is the reference of its speculation. A DSpine
-                        drafter keeps a BF16 copy of the matrix for its base scores
+                        untied dense or mixture-of-experts Qwen3-family or Qwen4-MoE model
+                        running FP8 weights or hybrid-moe-fp8; any other load is refused
+                        with the reason. The cast scale of the final-norm rows is derived
+                        from the norm's weight (no calibration). A precision of its own:
+                        its K=0 stream is not the BF16 head's, and it is the reference of
+                        its speculation. A DSpine drafter keeps a BF16 copy of the matrix
+                        for its base scores
   --fp8-act <file>      FP8 activation-scale table (or GAUDIUM_FP8_ACT; default:
                         <model_dir>-gaudium-pc/act_scales_lc.txt)
   --fp8-cache <dir>     Cache directory for the quantised FP8 matrices (or GAUDIUM_FP8_CACHE)
@@ -1323,7 +1330,7 @@ lines, the largest |K| and |V| per kv head; FP8 K/V takes its V multipliers from
   --max-ctx <N>         Context capacity, multiple of 4096 (default and least: what the
                         longest prompt needs, with the engine's reserve)
   --precision <p>       Weight precision of the measuring load, as the served one: auto
-                        (default), bf16 or fp8
+                        (default), bf16, fp8 or hybrid-moe-fp8 (Qwen4-MoE only)
   --fp8-act <file>      FP8 activation-scale table of an fp8 load
   --fp8-cache <dir>     Cache directory for the quantised FP8 matrices
   --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)
