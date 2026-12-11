@@ -66,9 +66,16 @@ pub(super) fn tap_model(d: &IkDims) -> TapModel {
 
 /// What the options ask of a load of `d` with `lanes` lanes (a plan without a device plans the
 /// buffers as if the cores answered).
-pub(super) fn want(d: &IkDims, max_ctx: u64, lanes: usize, dev: Option<&HpuDevice>, probes_file: Option<&std::path::Path>) -> Result<Option<Want>, String> {
-    let cores = dev.map_or(tapl::Cores { radar: true, probes: true, watchdog: true }, tapl::Cores::of);
-    tapl::want(&tap_model(d), max_ctx, lanes as u64, cores, probes_file)
+pub(super) fn want(
+    d: &IkDims,
+    max_ctx: u64,
+    lanes: usize,
+    dev: Option<&HpuDevice>,
+    probes_file: Option<&std::path::Path>,
+    steer_file: Option<&std::path::Path>,
+) -> Result<Option<Want>, String> {
+    let cores = dev.map_or(tapl::Cores::all(), tapl::Cores::of);
+    tapl::want(&tap_model(d), max_ctx, lanes as u64, cores, probes_file, steer_file)
 }
 
 /// Places the buffers of `lens` in their rooms (`insight::place`) in a map of `(address, bytes)`:
@@ -352,6 +359,7 @@ mod tests {
             tensors: vec!["A35_qb".into(), "A47_out".into()],
             radar: None,
             probes: None,
+            steer: None,
             watchdog: Some(47),
             capture: None,
             lanes,
@@ -401,7 +409,7 @@ mod tests {
         let plain = lanes::batched_step_name(&d, &[1, 1], 4, false, false);
         assert!(!plain.contains("_NC"), "{plain}");
         let mut t = d.clone();
-        t.insight = Some(Want { tensors: vec!["A35_qb".into(), "A47_out".into()], radar: None, probes: None, watchdog: None, capture: None, lanes: 2 });
+        t.insight = Some(Want { tensors: vec!["A35_qb".into(), "A47_out".into()], radar: None, probes: None, steer: None, watchdog: None, capture: None, lanes: 2 });
         assert_eq!(t.tap_tag(), "_NCq35o47");
         assert!(t.tapped("A35_qb") && t.tapped("A47_out") && !t.tapped("A41_qb"));
         assert_ne!(lanes::batched_step_name(&t, &[1, 1], 4, false, false), plain);

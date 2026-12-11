@@ -184,6 +184,7 @@ mod tests {
             tensors: vec!["L31_qb".into(), "L39_R_out".into()],
             radar: None,
             probes: None,
+            steer: None,
             watchdog: Some(39),
             capture: None,
             lanes: 1,

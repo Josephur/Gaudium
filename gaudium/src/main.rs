@@ -283,6 +283,30 @@ fn print_usage() {
          \x20                       for every model; <model id>=<file> (repeatable, one per id)\n\
          \x20                       gives a model probes of its own, and a model with neither has\n\
          \x20                       the mind reader off (/props says why) (docs/mind-reader.md)\n\
+         \x20 --steer <patch file> | <model id>=<patch file>\n\
+         \x20                       Opt-in (default: off; needs --nic-firmware). Activation steering\n\
+         \x20                       from a patch file (format gaudium-patch-1): per layer one\n\
+         \x20                       direction of the hidden state. NIC core ARC 48 reads how far\n\
+         \x20                       every generated token's hidden rows point along each direction\n\
+         \x20                       (the output rows of up to 16 layers), runs the file's dose rule\n\
+         \x20                       on the trigger layer's readings (fire above a threshold, ramp,\n\
+         \x20                       hold, release) and keeps each lane's dose in a small control\n\
+         \x20                       table in device memory, for the projection\n\
+         \x20                       h' = h - dose * (h . r) * r. Steering starts off: it is turned\n\
+         \x20                       on, set to the rule (\"auto\") or to a fixed dose (\"manual\"),\n\
+         \x20                       and turned off again without a reload, for the server by\n\
+         \x20                       POST /gaudium/patch {\"enabled\", \"mode\", \"alpha\", \"model\"?} and\n\
+         \x20                       for one request by its \"gaudium_steer\" field (refused on a\n\
+         \x20                       model without steering). A request that asks\n\
+         \x20                       (\"gaudium_insight\": true) gets the readings and doses on its\n\
+         \x20                       stream; the Web UI shows them as a layer-by-token map with the\n\
+         \x20                       control beside it. All engine families read and report (same\n\
+         \x20                       loads and graphs as --mind-reader); none applies the dose in\n\
+         \x20                       its decode step yet, so tokens stay as they are, and /props\n\
+         \x20                       says so per model (insight.steer.apply). A plain file is for\n\
+         \x20                       every model; <model id>=<file> (repeatable, one per id) gives a\n\
+         \x20                       model a patch of its own, and a model with neither is served\n\
+         \x20                       without steering (docs/steering.md)\n\
          \x20 --tap-capture <dir>   A tool for choosing layers and training probes (default: off;\n\
          \x20                       needs no firmware): the host reads the tensors named by\n\
          \x20                       --tap-capture-tensors back after every decode step and writes\n\
@@ -1552,7 +1576,7 @@ fn tapped_params(
 ) {
     let o = gaudium::nic::options::get();
     let mut p = params.clone();
-    let tap = (o.radar || o.asks_probes()).then(gaudium::nic::insight::InsightTap::new);
+    let tap = (o.radar || o.asks_probes() || o.asks_steer()).then(gaudium::nic::insight::InsightTap::new);
     p.insight = tap.clone();
     if o.capture_dir.is_some() && p.logprobs.is_none() {
         p.logprobs = Some(gaudium::logprobs::LogprobTap::new(1));
@@ -1589,14 +1613,14 @@ fn print_insight(tap: &gaudium::nic::insight::InsightTap) {
         .iter()
         .filter_map(|i| match i {
             gaudium::nic::insight::Item::Radar(f) => Some(f),
-            gaudium::nic::insight::Item::Probes(_) => None,
+            gaudium::nic::insight::Item::Probes(_) | gaudium::nic::insight::Item::Steer(_) => None,
         })
         .collect();
     let pframes: Vec<&gaudium::nic::insight::ProbeFrame> = items
         .iter()
         .filter_map(|i| match i {
             gaudium::nic::insight::Item::Probes(f) => Some(f),
-            gaudium::nic::insight::Item::Radar(_) => None,
+            gaudium::nic::insight::Item::Radar(_) | gaudium::nic::insight::Item::Steer(_) => None,
         })
         .collect();
     let busy = if idle { "" } else { "; a core was still busy at the end" };
@@ -1628,6 +1652,39 @@ fn print_insight(tap: &gaudium::nic::insight::InsightTap) {
                 for (i, row) in f.values.iter().enumerate() {
                     let s: Vec<String> = row.iter().map(|x| format!("{x:.3}")).collect();
                     eprintln!("PROBE-ROW {} {} {}", f.step, f.gen_from + i as u64, s.join(","));
+                }
+            }
+        }
+    }
+    if let Some(st) = gaudium::nic::options::get().steer_for(None).and_then(|p| gaudium::steer::loaded(&p)) {
+        let sframes: Vec<&gaudium::nic::insight::SteerFrame> = items
+            .iter()
+            .filter_map(|i| match i {
+                gaudium::nic::insight::Item::Steer(f) => Some(f),
+                gaudium::nic::insight::Item::Radar(_) | gaudium::nic::insight::Item::Probes(_) => None,
+            })
+            .collect();
+        let p = &st.patch;
+        let trig = &p.layers[p.trigger];
+        let rows: usize = sframes.iter().map(|f| f.dot.len()).sum();
+        let us: f64 = sframes.iter().map(|f| f64::from(f.core_us)).sum();
+        let over = sframes.iter().flat_map(|f| f.dot.iter()).filter(|r| f64::from(r[p.trigger]) > trig.threshold).count();
+        let top = sframes.iter().flat_map(|f| f.dot.iter()).map(|r| r[p.trigger]).fold(f32::NEG_INFINITY, f32::max);
+        let sat: u64 = sframes.iter().map(|f| u64::from(f.saturated)).sum();
+        eprintln!(
+            "[gaudium] steering: readings for {rows} tokens in {} steps ({stale} steps dropped as stale{busy}); {:.0} us on the core per token ({} layers); {over} tokens above the threshold {:.3} of layer {} (highest reading {:.3}); {sat} hidden values at the fixed-point limit",
+            sframes.len(),
+            us / rows.max(1) as f64,
+            p.layers.len(),
+            trig.threshold,
+            trig.layer,
+            if rows > 0 { top } else { 0.0 }
+        );
+        if std::env::var("GAUDIUM_RADAR_DUMP").is_ok_and(|v| v == "1") {
+            for f in &sframes {
+                for (i, row) in f.dot.iter().enumerate() {
+                    let s: Vec<String> = row.iter().zip(&f.norm[i]).map(|(d, n)| format!("{d:.3}/{n:.3}")).collect();
+                    eprintln!("STEER-ROW {} {} {} dose {:.3} {}", f.step, f.gen_from + i as u64, f.mode, f.alpha[i], s.join(","));
                 }
             }
         }
@@ -4771,6 +4828,13 @@ fn main() {
         for file in o.probes_file.iter().chain(o.probes_by_model.iter().map(|(_, f)| f)) {
             if let Err(e) = gaudium::nic::probes::load(file) {
                 eprintln!("FAIL: {}: {e}", gaudium::nic::options::PROBES_FLAG);
+                process::exit(2);
+            }
+        }
+        // and every steering patch, for the same reasons
+        for file in o.steer_file.iter().chain(o.steer_by_model.iter().map(|(_, f)| f)) {
+            if let Err(e) = gaudium::steer::load(file) {
+                eprintln!("FAIL: {}: {e}", gaudium::nic::options::STEER_FLAG);
                 process::exit(2);
             }
         }

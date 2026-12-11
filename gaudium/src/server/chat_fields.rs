@@ -93,6 +93,7 @@ const FIELDS: &[Field] = &[
     applied("gaudium_method"),
     applied("gaudium_a2ui"),
     applied("gaudium_insight"),
+    applied("gaudium_steer"),
     applied("gaudium_ghost"),
     applied("gaudium_hidden_tools"),
     applied("gaudium_return_tokens"),

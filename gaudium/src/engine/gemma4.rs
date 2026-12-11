@@ -2566,10 +2566,11 @@ impl Gemma4Engine {
             max_ctx,
             n_lanes as u64,
             dev_opt.as_ref().map_or(
-                crate::engine::insight::Cores { radar: true, probes: true, watchdog: true },
+                crate::engine::insight::Cores::all(),
                 crate::engine::insight::Cores::of,
             ),
             cfg.probes_file.as_deref(),
+            cfg.steer_file.as_deref(),
         )?;
 
         // ---- Plan + compile: find the largest prefill tile whose exact post-compile plan fits ----

@@ -2971,6 +2971,7 @@ impl Inkling2Engine {
             lanes_n,
             dev_opt.as_ref(),
             cfg.probes_file.as_deref(),
+            cfg.steer_file.as_deref(),
         )?;
         let mut head = build_head_graph(&head_dims, &elf_hashes)
             .compile(Arc::clone(&api), &cache, &driver_version)

@@ -2837,13 +2837,10 @@ impl Qwen4Engine {
                 n_lanes as u64,
                 cores,
                 cfg.probes_file.as_deref(),
+                cfg.steer_file.as_deref(),
             )
         };
-        let mut tap_want = want_with(crate::engine::insight::Cores {
-            radar: true,
-            probes: true,
-            watchdog: true,
-        })?;
+        let mut tap_want = want_with(crate::engine::insight::Cores::all())?;
         let build_graphs = |w: Option<&crate::engine::insight::Want>| -> Result<(Q4LoadGraphs, crate::engine::insight::CoreRead), String> {
             let mut g = Q4LoadGraphs::build(
                 &spec,

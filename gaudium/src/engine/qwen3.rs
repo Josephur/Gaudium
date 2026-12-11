@@ -79,6 +79,8 @@ pub struct Qwen3Config {
     pub verbose: bool,
     /// `--mind-reader`: the probes file of this model (`nic::options::probes_for`), if any.
     pub probes_file: Option<PathBuf>,
+    /// `--steer`: the steering patch of this model (`nic::options::steer_for`), if any.
+    pub steer_file: Option<PathBuf>,
     /// Largest image (in patches) the vision tower is planned for; 0 = no image input.
     pub vision_max_patches: u64,
     /// Image tokens one request may hold (0 = the tokens of one largest image).
@@ -172,6 +174,7 @@ impl Qwen3Config {
             prefill: None,
             verbose: false,
             probes_file: crate::nic::options::get().probes_for(None),
+            steer_file: crate::nic::options::get().steer_for(None),
             vision_max_patches: 0,
             vision_max_tokens: 0,
             audio_max_tokens: 0,
@@ -2393,10 +2396,11 @@ impl Qwen3Engine {
             max_ctx,
             n_lanes as u64,
             dev_opt.as_ref().map_or(
-                crate::engine::insight::Cores { radar: true, probes: true, watchdog: true },
+                crate::engine::insight::Cores::all(),
                 crate::engine::insight::Cores::of,
             ),
             cfg.probes_file.as_deref(),
+            cfg.steer_file.as_deref(),
         )?;
         // [step] device traces: the profiler's own device buffer is planned with the rest
         let prof = match &dev_opt {

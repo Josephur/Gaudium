@@ -1,5 +1,5 @@
 //! Step taps shared by every engine family: what the features on the NIC cores
-//! (`--context-radar`, `--mind-reader`, `--circuit-breaker-nic`) and the capture
+//! (`--context-radar`, `--mind-reader`, `--steer`, `--circuit-breaker-nic`) and the capture
 //! (`--tap-capture`) read of a decode step, for any model, any lane count and any decode loop.
 //!
 //! An engine family supplies a description of its step tensors ([`TapModel`]: the tensor names,
@@ -45,10 +45,12 @@ use crate::nic::insight::InsightTap;
 use crate::nic::options::{self, TapKind};
 use crate::nic::probes::{self, MindReader, ProbeSet};
 use crate::nic::radar::{self, Radar, RadarGeometry};
+use crate::nic::steer::{self as nic_steer, Steerer};
 use crate::nic::twin::RadarShape;
 use crate::nic::watchdog::{self, Watchdog};
-use crate::nic::wire::{ProbeSetup, RadarSetup, WatchdogSetup};
+use crate::nic::wire::{steer_buf_bytes, ProbeSetup, RadarSetup, SteerSetup, WatchdogSetup};
 use crate::nic::{layout as fw, selftest};
+use crate::steer::Steering;
 use crate::synapse::device::HpuDevice;
 use crate::verified as v;
 
@@ -181,6 +183,8 @@ pub fn tap_slots() -> u64 {
 pub const RADAR_SUM: &str = "nc_radar_sum";
 /// The probes' weight rows.
 pub const PROBE_W: &str = "nc_probe_w";
+/// The steering patcher's buffer: its control table, then one direction row per layer.
+pub const STEER_BUF: &str = "nc_steer";
 
 /// Chunk sizes the radar tries, smallest first: the finest minimap the core's summary count
 /// allows for the served context.
@@ -211,6 +215,8 @@ pub struct Want {
     pub tensors: Vec<String>,
     pub radar: Option<RadarPick>,
     pub probes: Option<Arc<ProbeSet>>,
+    /// The steering patch (`--steer`) with its live control.
+    pub steer: Option<Arc<Steering>>,
     /// The circuit breaker's watchdog scans this unit's output rows.
     pub watchdog: Option<u64>,
     /// The captured tensors (`--tap-capture`), by name.
@@ -225,9 +231,15 @@ pub struct Cores {
     pub radar: bool,
     pub probes: bool,
     pub watchdog: bool,
+    pub patcher: bool,
 }
 
 impl Cores {
+    /// Every core answering: what a plan without a device assumes.
+    pub fn all() -> Self {
+        Self { radar: true, probes: true, watchdog: true, patcher: true }
+    }
+
     /// A feature's core answers when it is there and may be configured: a core a refused
     /// request took out of use is no core, so the load decides as for one that never answered.
     pub fn of(dev: &HpuDevice) -> Self {
@@ -237,6 +249,7 @@ impl Cores {
             radar: up(c.and_then(|c| c.radar.as_ref())),
             probes: up(c.and_then(|c| c.probes.as_ref())),
             watchdog: up(c.and_then(|c| c.watchdog.as_ref())),
+            patcher: up(c.and_then(|c| c.patcher.as_ref())),
         }
     }
 }
@@ -251,8 +264,9 @@ fn no_cores(flag: &str) -> String {
 
 /// Decides what a load of `m` with `lanes` lanes taps, or why a requested feature cannot run on
 /// it (`it_use`: its core answers and the model's shape fits; the lane count, the decode loop and
-/// the family are no reason). `probes_file`: the model's probes (`options::probes_for`).
-pub fn want(m: &TapModel, max_ctx: u64, lanes: u64, cores: Cores, probes_file: Option<&FsPath>) -> Result<Option<Want>, String> {
+/// the family are no reason). `probes_file`: the model's probes (`options::probes_for`);
+/// `steer_file`: its steering patch (`options::steer_for`).
+pub fn want(m: &TapModel, max_ctx: u64, lanes: u64, cores: Cores, probes_file: Option<&FsPath>, steer_file: Option<&FsPath>) -> Result<Option<Want>, String> {
     let o = options::get();
     if !o.any() {
         return Ok(None);
@@ -291,6 +305,26 @@ pub fn want(m: &TapModel, max_ctx: u64, lanes: u64, cores: Cores, probes_file: O
             let set = shape?;
             add(&mut tensors, (m.hidden_name)(set.layer));
             probe_set = Some(set);
+        }
+    }
+    let mut steer = None;
+    if o.asks_steer() {
+        // a patch file that cannot be read fails the load (no model could use it)
+        let shape = match (cores.patcher, steer_file) {
+            (false, _) => Err(no_cores(options::STEER_FLAG)),
+            (true, None) => Err(format!("{}: no patch file is named for this model", options::STEER_FLAG)),
+            (true, Some(path)) => {
+                let st = crate::steer::load(path).map_err(|e| format!("{}: {e}", options::STEER_FLAG))?;
+                steer_shape(m, lanes, st)
+            }
+        };
+        let why = shape.as_ref().err().cloned().unwrap_or_default();
+        if options::decide_tapped(options::STEER_FLAG, cores.patcher, shape.is_ok(), why)? {
+            let st = shape?;
+            for l in &st.patch.layers {
+                add(&mut tensors, (m.hidden_name)(l.layer));
+            }
+            steer = Some(st);
         }
     }
     let mut wd = None;
@@ -348,7 +382,7 @@ pub fn want(m: &TapModel, max_ctx: u64, lanes: u64, cores: Cores, probes_file: O
         // every feature asked for is off for this model
         return Ok(None);
     }
-    Ok(Some(Want { tensors, radar, probes: probe_set, watchdog: wd, capture, lanes }))
+    Ok(Some(Want { tensors, radar, probes: probe_set, steer, watchdog: wd, capture, lanes }))
 }
 
 /// The probes if they are for this model (its hidden size and a unit it has), or why not.
@@ -368,6 +402,36 @@ fn probes_shape(m: &TapModel, set: Arc<ProbeSet>) -> Result<Arc<ProbeSet>, Strin
         ));
     }
     Ok(set)
+}
+
+/// The patch if it is for this model (its hidden size, layers it has, a lane count the patcher
+/// keeps a dose for), or why not. The shape rule of a layer's rows is the probes'
+/// (`it_probes_take`): BF16 rows of the patch's width, a unit of the trunk, a stride that holds a
+/// row.
+// TODO(rusty-bends-overhaul): a patch is taken only when every one of its layers passes
+// `it_probes_take` and the load's lanes are at most MAX_STEER_LANES (each lane then has a slot of
+// its own in the control table).
+fn steer_shape(m: &TapModel, lanes: u64, st: Arc<Steering>) -> Result<Arc<Steering>, String> {
+    let p = &st.patch;
+    let flag = options::STEER_FLAG;
+    if let Some(l) = p.layers.iter().find(|l| !v::it_probes_take(m.hidden_bf16, p.hidden, l.layer, m.hidden, m.units, m.hidden_stride, fw::MAX_HIDDEN)) {
+        return Err(format!(
+            "{flag}: the patch '{}' reads {} {} of a model with BF16 hidden states of {} values (the firmware holds up to {}); this model has {} {}s and {} (rows {} bytes apart)",
+            p.name,
+            m.unit.word(),
+            l.layer,
+            p.hidden,
+            fw::MAX_HIDDEN,
+            m.units,
+            m.unit.word(),
+            m.hidden,
+            m.hidden_stride
+        ));
+    }
+    if lanes > fw::MAX_STEER_LANES {
+        return Err(format!("{flag}: the patcher keeps a dose for up to {} lanes; this load has {lanes}", fw::MAX_STEER_LANES));
+    }
+    Ok(st)
 }
 
 /// The radar's unit, chunk size and summaries per lane on this model, or why its shape does not
@@ -455,8 +519,8 @@ pub fn place(lens: &CoreRead, addr: &mut BTreeMap<String, u64>) -> Result<(), St
     Ok(())
 }
 
-/// Adds the further buffers of every tapped tensor (and the radar's summaries and the probes'
-/// weights) to a map of step activations. A tapped tensor the step graphs do not have is
+/// Adds the further buffers of every tapped tensor (and the radar's summaries, the probes'
+/// weights and the steering patcher's buffer) to a map of step activations. A tapped tensor the step graphs do not have is
 /// refused.
 pub fn plan(w: &Want, m: &TapModel, acts: &mut BTreeMap<String, u64>, with_summaries: bool) -> Result<CoreRead, String> {
     let mut lens = plan_alternates(&w.tensors, acts)?;
@@ -467,6 +531,9 @@ pub fn plan(w: &Want, m: &TapModel, acts: &mut BTreeMap<String, u64>, with_summa
     }
     if let (true, Some(set)) = (with_summaries, &w.probes) {
         room(acts, &mut lens, PROBE_W.to_string(), v::nc_rows_bytes(set.probes.len() as u64, set.hidden));
+    }
+    if let (true, Some(st)) = (with_summaries, &w.steer) {
+        room(acts, &mut lens, STEER_BUF.to_string(), steer_buf_bytes(st.patch.layers.len() as u64, st.patch.hidden));
     }
     Ok(lens)
 }
@@ -764,6 +831,9 @@ struct LaneState {
     step: u64,
     /// Context positions whose rows are final (the prompt, then the accepted rows of each step).
     valid: u64,
+    /// Steering was on for the lane when its request began: its steps are reported also when the
+    /// request asked for no readout.
+    steer_on: bool,
     /// The tokens the radar's summaries of this lane were made from, and the first image
     /// position in them.
     ctx: Vec<i32>,
@@ -789,6 +859,7 @@ pub struct Taps {
     addrs: BTreeMap<(Path, String), Vec<u64>>,
     radar: Option<Radar>,
     reader: Option<MindReader>,
+    steer: Option<Steerer>,
     /// The circuit breaker's watchdog and the unit whose output it scans.
     watchdog: Option<(Watchdog, u64)>,
     capture: Option<Capture>,
@@ -897,6 +968,40 @@ impl Taps {
             }
             reader = Some(MindReader::start(Arc::clone(set), setup, core, Arc::clone(&launched))?);
         }
+        let mut steer = None;
+        if let Some(st) = &w.steer {
+            let p = &st.patch;
+            let buf_addr = *k0.get(STEER_BUF).ok_or("the steering buffer was not planned")?;
+            // the control table (cleared again by the core when it is configured), then the rows
+            let mut bytes = vec![0u8; fw::CT_BYTES as usize];
+            bytes.extend(p.weight_bytes());
+            dev.copy_h2d_sync(&bytes, buf_addr).map_err(|e| format!("upload the steering directions: {e}"))?;
+            let core = dev.nic_cores().and_then(|c| c.patcher.clone()).ok_or("the steering NIC core does not answer")?;
+            let setup = SteerSetup {
+                layers: p.layers.len() as u64,
+                hidden: p.hidden,
+                x_base: p.x_base,
+                trigger: p.trigger as u64,
+                rule: p.rule_fixed(),
+                lanes: w.lanes.max(1),
+                buf_addr,
+            };
+            if verbose {
+                let c = st.control();
+                eprintln!(
+                    "[gaudium] steering: patch '{}' on the output of {}s {} (rule on {} {}), {:.1} KiB of directions and control table, on NIC core ARC {}; {}",
+                    p.name,
+                    m.unit.word(),
+                    p.layer_numbers().iter().map(u64::to_string).collect::<Vec<_>>().join(", "),
+                    m.unit.word(),
+                    p.layers[p.trigger].layer,
+                    setup.buf_bytes() as f64 / 1024.0,
+                    fw::ARC_PATCHER,
+                    if c.enabled { format!("on ({})", c.mode.word()) } else { "off until it is turned on".to_string() }
+                );
+            }
+            steer = Some(Steerer::start(Arc::clone(st), setup, core, Arc::clone(&launched))?);
+        }
         let mut wd = None;
         if let Some(unit) = w.watchdog {
             let core = dev.nic_cores().and_then(|c| c.watchdog.clone()).ok_or("the circuit breaker's NIC core does not answer")?;
@@ -927,6 +1032,7 @@ impl Taps {
             addrs,
             radar,
             reader,
+            steer,
             watchdog: wd,
             capture,
             launched,
@@ -1016,6 +1122,13 @@ impl Taps {
         st.valid = st.prompt_len;
         st.tap = tap;
         st.breaker = breaker;
+        st.steer_on = false;
+        if let Some(s) = &self.steer {
+            // the lane's mode: the live control, with the request's own on top
+            let ask = st.tap.as_ref().and_then(InsightTap::steer);
+            st.steer_on = nic_steer::control_for(&s.steering.control(), ask.as_ref(), &s.steering).enabled;
+            s.begin(lane, ask);
+        }
         if let Some(r) = &self.radar {
             let lcp = st.ctx.iter().zip(prompt_ids).take_while(|(a, b)| a == b).count() as u64;
             let keep = v::rd_keep(lcp, st.ctx_first_image.min(first_image), r.summarised(lane), r.geo.chunk_tokens);
@@ -1049,9 +1162,9 @@ impl Taps {
         }
     }
 
-    /// The request of `lane` asked for readouts.
+    /// The request of `lane` asked for readouts, or steering is on for it.
     pub fn reads(&self, lane: usize) -> bool {
-        self.lanes.get(lane).is_some_and(|st| st.tap.is_some() || st.breaker.is_some())
+        self.lanes.get(lane).is_some_and(|st| st.tap.is_some() || st.breaker.is_some() || st.steer_on)
     }
 
     /// A collected step of `lane` gives no readout, for `why` (a loop that cannot report it): its
@@ -1123,6 +1236,33 @@ impl Taps {
                     });
                 } else {
                     tap.no_readout("a step's hidden rows are past what the mind reader's core reads");
+                }
+            }
+            if let (Some(s), true) = (&self.steer, st.tap.is_some() || st.steer_on) {
+                let rows = core_rows(p.row0, p.trows, p.rows);
+                // every layer of the patch has its rows in a buffer of this path, or none is read
+                let taps: Option<Vec<u64>> = s
+                    .steering
+                    .patch
+                    .layers
+                    .iter()
+                    .map(|l| self.addrs.get(&(path, (self.model.hidden_name)(l.layer))).and_then(|a| a.get(tl.slot as usize).copied()))
+                    .collect();
+                if let (Some(taps), true) = (taps, give(&rows)) {
+                    s.step(nic_steer::StepJob {
+                        lane: p.lane,
+                        tap: st.tap.clone(),
+                        launch: tl.n,
+                        ring,
+                        step: shown,
+                        taps,
+                        stride: self.model.hidden_stride,
+                        rows,
+                        gen_from: st.tap.as_ref().map_or(p.cursor.saturating_sub(st.prompt_len), &gen_from),
+                        base: st.tap.as_ref().map_or(0, InsightTap::base),
+                    });
+                } else if let Some(t) = &st.tap {
+                    t.no_readout("a step's hidden rows are past what the steering core reads");
                 }
             }
             if let (Some((w, unit)), Some(b)) = (&self.watchdog, &st.breaker) {
@@ -1256,6 +1396,10 @@ impl Taps {
         if let (Some((w, _)), Some(_)) = (&self.watchdog, &st.breaker) {
             w.end(lane);
         }
+        if let Some(s) = &self.steer {
+            s.end(lane);
+        }
+        st.steer_on = false;
         st.tap = None;
         st.breaker = None;
         let Some(c) = self.capture.as_ref() else {
