@@ -97,9 +97,12 @@ export function applySteer(seg, member, known) {
 // How far a reading stands between the two sets' means, 0..1: 0 at the base set's mean (or below), 1 at the target
 // set's (or above). The scale of the heatmap and the tension strip.
 export function pressure(x, layer) {
+  return Math.min(1, Math.max(0, stand(x, layer)));
+}
+// The same without the limits: below 0 and above 1 a reading lies outside the two means (layers are compared by it).
+export function stand(x, layer) {
   const gap = layer.meanTarget - layer.meanBase;
-  if (!(Math.abs(gap) > 1e-12)) return 0;
-  return Math.min(1, Math.max(0, (x - layer.meanBase) / gap));
+  return Math.abs(gap) > 1e-12 ? (x - layer.meanBase) / gap : 0;
 }
 
 // An estimate of the chance that a row with this reading is of the target set: a logistic curve through the layer's
@@ -187,7 +190,8 @@ export function verdict(st, info) {
   if (at < 0) return null;
   const c = cell(st, info, at, t);
   let peak = 0;
-  for (let l = 1; l < info.layers.length; l++) { const a = cell(st, info, at, l), b = cell(st, info, at, peak); if (a && b && a.prePressure > b.prePressure) peak = l; }
+  const row = st.dot[at];
+  for (let l = 1; l < info.layers.length && l < row.length; l++) if (stand(row[l], info.layers[l]) > stand(row[peak], info.layers[peak])) peak = l;
   return {
     token: at,
     pre: { x: c.pre, chance: targetChance(c.pre, layer), z: zScore(c.pre, layer) },

@@ -295,7 +295,7 @@ fn print_usage() {
          \x20                       h' = h - dose * (h . r) * r. Steering starts off: it is turned\n\
          \x20                       on, set to the rule (\"auto\") or to a fixed dose (\"manual\"),\n\
          \x20                       and turned off again without a reload, for the server by\n\
-         \x20                       POST /gaudium/patch {\"enabled\", \"mode\", \"alpha\", \"model\"?} and\n\
+         \x20                       POST /gaudium/patch {{\"enabled\", \"mode\", \"alpha\", \"model\"?}} and\n\
          \x20                       for one request by its \"gaudium_steer\" field (refused on a\n\
          \x20                       model without steering). A request that asks\n\
          \x20                       (\"gaudium_insight\": true) gets the readings and doses on its\n\

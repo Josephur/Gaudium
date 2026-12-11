@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { steerOffered, steerUnavailable, layersLabel, newSteer, applySteer, pressure, targetChance, zScore, afterDose, movedShare, cell, cellHeat, VIEWS,
-  mapWindow, topMoved, mapGrid, mapAt, verdict, tension, coreUsPerToken, clampDose, doseLabel, controlBody, statusWord, steerSnapshot, steerView, STEER_KEEP, MAP_TOKENS } from '../js/lib/steer.js';
+  mapWindow, topMoved, stand, mapGrid, mapAt, verdict, tension, coreUsPerToken, clampDose, doseLabel, controlBody, statusWord, steerSnapshot, steerView, STEER_KEEP, MAP_TOKENS } from '../js/lib/steer.js';
 import { insightOffered, insightWanted, anyInsight, applyInsight } from '../js/lib/insight.js';
 import { newSegment, applyChunk } from '../js/lib/stream.js';
 
@@ -126,6 +126,8 @@ test('a reading is placed between the two measured means', () => {
   assert.equal(pressure(-3, l), 0);
   assert.equal(pressure(5, l), 0.5);
   assert.equal(pressure(25, l), 1);
+  assert.equal(stand(25, l), 2.5);    // unlimited: how layers are compared
+  assert.equal(stand(-5, l), -0.5);
   near(targetChance(5, l), 0.5);
   near(targetChance(0, l), 0.05, 1e-9);
   near(targetChance(10, l), 0.95, 1e-9);
@@ -220,6 +222,10 @@ test('the verdict reads the reply where the trigger layer stands highest', () =>
   near(v.moved, 4.5 / 20);
   assert.equal(v.peakLayer, 14);        // L14 stands at its target mean there, L15 a little under its own
   assert.equal(v.over, true);
+  // layers that all stand past their target mean are still told apart
+  const h = {};
+  applySteer(h, { steer: [frame(0, [[12, 11, 30]])] }, ['a']);
+  assert.equal(verdict(h.insight.steer, info).peakLayer, 16);   // (30 - 1) / 6 against 1.2 and 1.125
   // the strip's pull is the trigger layer's pressure
   near(tension(g.insight.steer, info, 0), 1 / 8);
   assert.equal(tension(g.insight.steer, info, 7), null);

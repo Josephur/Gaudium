@@ -254,6 +254,30 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         for every model; <model id>=<file> (repeatable, one per id)
                         gives a model probes of its own, and a model with neither has
                         the mind reader off (/props says why) (docs/mind-reader.md)
+  --steer <patch file> | <model id>=<patch file>
+                        Opt-in (default: off; needs --nic-firmware). Activation steering
+                        from a patch file (format gaudium-patch-1): per layer one
+                        direction of the hidden state. NIC core ARC 48 reads how far
+                        every generated token's hidden rows point along each direction
+                        (the output rows of up to 16 layers), runs the file's dose rule
+                        on the trigger layer's readings (fire above a threshold, ramp,
+                        hold, release) and keeps each lane's dose in a small control
+                        table in device memory, for the projection
+                        h' = h - dose * (h . r) * r. Steering starts off: it is turned
+                        on, set to the rule ("auto") or to a fixed dose ("manual"),
+                        and turned off again without a reload, for the server by
+                        POST /gaudium/patch {"enabled", "mode", "alpha", "model"?} and
+                        for one request by its "gaudium_steer" field (refused on a
+                        model without steering). A request that asks
+                        ("gaudium_insight": true) gets the readings and doses on its
+                        stream; the Web UI shows them as a layer-by-token map with the
+                        control beside it. All engine families read and report (same
+                        loads and graphs as --mind-reader); none applies the dose in
+                        its decode step yet, so tokens stay as they are, and /props
+                        says so per model (insight.steer.apply). A plain file is for
+                        every model; <model id>=<file> (repeatable, one per id) gives a
+                        model a patch of its own, and a model with neither is served
+                        without steering (docs/steering.md)
   --tap-capture <dir>   A tool for choosing layers and training probes (default: off;
                         needs no firmware): the host reads the tensors named by
                         --tap-capture-tensors back after every decode step and writes
