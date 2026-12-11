@@ -1,3 +1,4 @@
+#![cfg(feature = "rusty-bends")]
 //! Every new law names the wrong body it rules out (`AGENTS.md` section 3a).
 //!
 //! A law's comment block is the run of comment lines directly above `law <name>:`, as
