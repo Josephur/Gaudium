@@ -1725,7 +1725,7 @@ fn is_loop_bound(name: &str) -> bool {
 /// [moe] The routed form's experts recipe reads the tensors its layer recipe leaves
 /// (`moe::ROUTED_PREFILL_INPUTS`) at a padded row count (`moe::routed_prefill_rows`): those get
 /// room for the padded rows, so the padded reads stay inside their own section.
-fn scratch_layout(gb: &GraphBuilder) -> (BTreeMap<String, u64>, u64) {
+pub(crate) fn scratch_layout(gb: &GraphBuilder) -> (BTreeMap<String, u64>, u64) {
     let mut map = BTreeMap::new();
     let mut off = 0u64;
     for (name, _dt, dims, bytes) in gb.persistent_tensor_specs() {

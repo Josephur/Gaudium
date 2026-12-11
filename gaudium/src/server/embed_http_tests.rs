@@ -1,0 +1,599 @@
+//! End-to-end HTTP tests for `/v1/embeddings` and `/embeddings` using `MockEngine`.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use super::*;
+use crate::model_spec::PoolingType;
+
+static SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct EmbedHarness {
+    h: Harness,
+    _dirs: TempClean,
+}
+
+struct TempClean(Vec<PathBuf>);
+
+impl Drop for TempClean {
+    fn drop(&mut self) {
+        for d in &self.0 {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+}
+
+fn parsed(text: &str) -> JsonValue {
+    json::parse_json(text).unwrap_or_else(|e| panic!("{e}: {text}"))
+}
+
+fn make_temp_model(label: &str, is_embedding: bool, pooling: Option<&str>) -> PathBuf {
+    let id = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "gaudium-embed-http-{label}-{}-{id}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = if is_embedding {
+        r#"{
+            "architectures": ["Qwen3VLForEmbedding"],
+            "model_type": "qwen3vl",
+            "hidden_size": 256,
+            "intermediate_size": 512,
+            "vocab_size": 256,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 8,
+            "head_dim": 128,
+            "max_position_embeddings": 32768
+        }"#
+    } else {
+        r#"{
+            "architectures": ["Qwen3ForCausalLM"],
+            "model_type": "qwen3",
+            "hidden_size": 256,
+            "intermediate_size": 512,
+            "vocab_size": 256,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 8,
+            "head_dim": 128,
+            "max_position_embeddings": 32768
+        }"#
+    };
+    std::fs::write(dir.join("config.json"), cfg).unwrap();
+    std::fs::write(
+        dir.join("tokenizer.json"),
+        crate::tokenizer::test_tokenizer_json(&[
+            ("<|endoftext|>", true),
+            ("<|im_start|>", true),
+            ("<|im_end|>", true),
+        ]),
+    )
+    .unwrap();
+    if is_embedding {
+        std::fs::write(
+            dir.join("tokenizer_config.json"),
+            r#"{"add_bos_token": false, "add_eos_token": true, "eos_token": "<|endoftext|>"}"#,
+        )
+        .unwrap();
+        if let Some(p) = pooling {
+            std::fs::create_dir_all(dir.join("1_Pooling")).unwrap();
+            let mut flags = Vec::new();
+            flags.push(format!(
+                "\"pooling_mode_mean_tokens\":{}",
+                p == "mean"
+            ));
+            flags.push(format!(
+                "\"pooling_mode_cls_token\":{}",
+                p == "cls"
+            ));
+            flags.push(format!(
+                "\"pooling_mode_lasttoken\":{}",
+                p == "last"
+            ));
+            std::fs::write(
+                dir.join("1_Pooling/config.json"),
+                format!("{{{}}}", flags.join(",")),
+            )
+            .unwrap();
+        }
+    }
+    dir
+}
+
+fn build_embed_harness(
+    entries: &[(&str, bool, Option<&str>)],
+    max_ctx: u64,
+    embed_batch: u64,
+    parallel: u64,
+    per_model: Vec<(String, ModelRunOptions)>,
+    api_key: Option<&str>,
+) -> EmbedHarness {
+    let mut dirs = Vec::new();
+    let mut spec_entries = Vec::new();
+    for (id, is_emb, pooling) in entries {
+        let dir = make_temp_model(id, *is_emb, *pooling);
+        spec_entries.push(ModelSpecEntry {
+            id: (*id).to_string(),
+            dir: dir.clone(),
+        });
+        dirs.push(dir);
+    }
+
+    let cfg = ServerConfig {
+        host: "127.0.0.1".into(),
+        port: 0,
+        models: spec_entries,
+        kernels_dir: PathBuf::from("/nonexistent"),
+        ui_dir: None,
+        max_ctx,
+        cache_dir: None,
+        no_cache: true,
+        recipe_preparation: RecipePreparation::OnDemand,
+        lazy: true,
+        mock_engine: Some(10_000.0),
+        idle_park_secs: 0,
+        queue_config: None,
+        card_queue: None,
+        api_key: api_key.map(str::to_string),
+        a2ui: false,
+        a2ui_prompt: None,
+        ghost_drafts: false,
+        verbose: false,
+        debug_endpoints: false,
+        xray: false,
+        per_model,
+        draft_k: Vec::new(),
+        draft_step: crate::engine::step_opts::StepOpts::default(),
+        vision: false,
+        vision_max_patches: DEFAULT_VISION_MAX_PATCHES,
+        vision_max_tokens: DEFAULT_VISION_MAX_TOKENS,
+        vision_host: false,
+        vision_host_mb: 0,
+        audio_max_tokens: DEFAULT_AUDIO_MAX_TOKENS,
+        prefix_slots: 0,
+        mcp_proxy: ProxyOptions::default(),
+        pdf: crate::pdf::Limits::default(),
+        tls_cert: None,
+        tls_key: None,
+        tls_http: crate::core::listener::PlainHttpMode::LsHttpRedirect,
+        hsts_max_age: 0,
+        cache_ram_bytes: None,
+        parallel,
+        max_choices: DEFAULT_MAX_CHOICES,
+        cache_trim: None,
+        profile: Vec::new(),
+        response_store: ResponseStoreLimits::default(),
+        files: Default::default(),
+        turn_prefill: false,
+        vdec: crate::media::VdecConfig::default(),
+        loop_guard: super::loop_guard::Config::default(),
+        embed_batch,
+        pooling: None,
+        embeddings: false,
+    };
+
+    let mut reg = Vec::new();
+    for entry in &cfg.models {
+        let text = ModelText::open(&entry.dir).unwrap();
+        let spec = text.spec().unwrap();
+        let tok = Arc::new(text.tokenizer().unwrap());
+        let (is_embedding, eb, pool) = embed_settings_of(&cfg, &entry.id, &spec).unwrap();
+        let mctx = served_max_ctx(&cfg, &entry.id, &entry.dir);
+        let lanes = lanes_of(&cfg, &entry.id, &spec);
+        let n_ctx_train = text.max_positions();
+        reg.push(RegisteredModel {
+            id: entry.id.clone(),
+            dir: entry.dir.clone(),
+            spec,
+            tokenizer: tok,
+            extra_eos_ids: Vec::new(),
+            max_ctx: mctx,
+            gemma_closes_thought: false,
+            chat: None,
+            qwen4_protocol: false,
+            format: OutputFormat::default(),
+            gen_defaults: SamplerDefaults::FALLBACK,
+            vision: None,
+            n_ctx_train,
+            audio: None,
+            lanes,
+            text,
+            is_embedding,
+            embed_batch: eb,
+            pooling: pool,
+        });
+    }
+
+    let n = reg.len();
+    let state = Arc::new(AppState {
+        cfg,
+        models: reg,
+        slot: Mutex::new(EngineSlot {
+            engine: None,
+            resident_idx: None,
+            lifecycle: Lifecycle::Parked,
+            detail: String::new(),
+            since: Instant::now(),
+            last_activity: Instant::now(),
+            admin_parked: false,
+            hold: false,
+            active_requests: 0,
+            waiting: vec![0; n],
+            switches: 0,
+            last_switch_s: None,
+            switching_for: None,
+            last_warmup_s: None,
+            last_live_json: None,
+            last_request_json: None,
+            hbm_bytes: None,
+            facts: None,
+            prefix: None,
+            host_tier: None,
+            idle_due: false,
+            decode_recipes: VecDeque::new(),
+            insight_off: vec![None; n],
+            teardown_failed: None,
+        }),
+        card_op: Mutex::new(()),
+        card: None,
+        cancels: Mutex::new(HashMap::new()),
+        next_req_id: AtomicU64::new(1),
+        hub: EventHub::new(),
+        dtypes: Mutex::new(HashMap::new()),
+        turns: TurnQueue::default(),
+        proxy: proxy::McpProxy::disabled(),
+        tls: None,
+        host_cache: None,
+        lanes: lanes::LaneHub::new(n),
+        recent: requests::RecentRequests::new(requests::RECENT_REQUESTS),
+        insight_ctx: Mutex::new(insight::Contexts::default()),
+        stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
+        responses: response_store::ResponseStore::new(ResponseStoreLimits::default()),
+        files: None,
+        turn: super::turn_prefill::TurnPrefill::default(),
+        media: Mutex::new(
+            crate::media::MediaRuntime::init(&crate::media::VdecConfig::default(), Some(0), 32)
+                .unwrap(),
+        ),
+        embeds: embeddings::EmbedHub::new(n),
+    });
+
+    EmbedHarness {
+        h: Harness {
+            state,
+            replies: Arc::new(Mutex::new(VecDeque::new())),
+            prompts: Arc::new(Mutex::new(Vec::new())),
+            images: Arc::new(Mutex::new(Vec::new())),
+            tier: Arc::new(Mutex::new(ScriptedTier::default())),
+        },
+        _dirs: TempClean(dirs),
+    }
+}
+
+fn floats_of(v: &JsonValue, idx: usize) -> Vec<f32> {
+    at(v, &["data", &idx.to_string(), "embedding"])
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_f64().unwrap() as f32)
+        .collect()
+}
+
+#[test]
+fn embeddings_endpoint_handles_text_arrays_token_ids_base64_and_mrl_dimensions() {
+    let eh = build_embed_harness(
+        &[("qwen3-emb", true, Some("last"))],
+        4096,
+        512,
+        4,
+        Vec::new(),
+        None,
+    );
+
+    // 1. Single string and alias /embeddings
+    let (st, body) = eh.h.post("/v1/embeddings", r#"{"input":"Hello"}"#);
+    assert_eq!(st, 200, "{body}");
+    let v = parsed(&body);
+    assert_eq!(s(&v, &["object"]), "list");
+    assert_eq!(s(&v, &["model"]), "qwen3-emb");
+    let vec_hi = floats_of(&v, 0);
+    assert_eq!(vec_hi.len(), 256);
+    let norm: f64 = vec_hi.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
+    assert!((norm - 1.0).abs() < 1e-4, "norm={norm}");
+
+    // 2. Empty string still gets trailing EOS token -> prompt_tokens = 1
+    let (st, empty_body) = eh.h.post("/embeddings", r#"{"model":"qwen3-emb","input":""}"#);
+    assert_eq!(st, 200, "{empty_body}");
+    let ev = parsed(&empty_body);
+    assert_eq!(at(&ev, &["usage", "prompt_tokens"]).as_u64(), Some(1));
+    assert_eq!(at(&ev, &["usage", "total_tokens"]).as_u64(), Some(1));
+
+    // 3. Batch of strings and base64 encoding roundtrip
+    let (st, float_batch) = eh.h.post("/v1/embeddings", r#"{"input":["Hello","world"]}"#);
+    assert_eq!(st, 200, "{float_batch}");
+    let fb = parsed(&float_batch);
+    let f0 = floats_of(&fb, 0);
+    let f1 = floats_of(&fb, 1);
+    assert_eq!(f0, vec_hi);
+
+    let (st, b64_batch) = eh.h.post(
+        "/v1/embeddings",
+        r#"{"input":["Hello","world"],"encoding_format":"base64"}"#,
+    );
+    assert_eq!(st, 200, "{b64_batch}");
+    let bb = parsed(&b64_batch);
+    for (idx, exp) in [(0, &f0), (1, &f1)] {
+        let raw_b64 = s(&bb, &["data", &idx.to_string(), "embedding"]);
+        let bytes = crate::vision::media::base64_decode(&raw_b64).unwrap();
+        let got: Vec<f32> = bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(&got, exp);
+    }
+
+    // 4. Token-ID array & nested token-ID arrays (exact tokens, no automatic EOS appended)
+    let eos = eh.h.state.models[0].tokenizer.token_id("<|endoftext|>").unwrap();
+    let tok_ids = eh.h.state.models[0]
+        .text
+        .encode_embedding_text(&eh.h.state.models[0].tokenizer, "Hello");
+    assert_eq!(*tok_ids.last().unwrap(), eos);
+    let ids_json = format!(
+        "[{}]",
+        tok_ids.iter().map(ToString::to_string).collect::<Vec<_>>().join(",")
+    );
+    let (st, id_body) = eh.h.post("/v1/embeddings", &format!(r#"{{"input":{ids_json}}}"#));
+    assert_eq!(st, 200, "{id_body}");
+    let iv = parsed(&id_body);
+    assert_eq!(floats_of(&iv, 0), f0);
+
+    let (st, batch_ids_body) = eh.h.post("/v1/embeddings", r#"{"input":[[1,2],[3,4,5]]}"#);
+    assert_eq!(st, 200, "{batch_ids_body}");
+    let biv = parsed(&batch_ids_body);
+    assert_eq!(at(&biv, &["usage", "prompt_tokens"]).as_u64(), Some(5));
+    assert_eq!(at(&biv, &["data"]).as_array().unwrap().len(), 2);
+
+    // 5. MRL dimensions & explicit pooling override
+    let (st, mrl_body) = eh.h.post("/v1/embeddings", r#"{"input":"Hello","dimensions":64}"#);
+    assert_eq!(st, 200, "{mrl_body}");
+    let mrl = floats_of(&parsed(&mrl_body), 0);
+    assert_eq!(mrl.len(), 64);
+    let mrl_norm: f64 = mrl.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
+    assert!((mrl_norm - 1.0).abs() < 1e-4);
+
+    let (st, mean_body) = eh.h.post(
+        "/v1/embeddings",
+        r#"{"input":"Hello world","pooling_type":"mean"}"#,
+    );
+    assert_eq!(st, 200, "{mean_body}");
+    let (st, last_body) = eh.h.post(
+        "/v1/embeddings",
+        r#"{"input":"Hello world","pooling_type":"last"}"#,
+    );
+    assert_eq!(st, 200, "{last_body}");
+    assert_ne!(floats_of(&parsed(&mean_body), 0), floats_of(&parsed(&last_body), 0));
+
+    // 6. Malformed requests return HTTP 400
+    for bad in [
+        r#"{"input":[]}"#,
+        r#"{"input":[[]]}"#,
+        r#"{"input":[-1]}"#,
+        r#"{"input":[9999]}"#,
+        r#"{"input":"hi","dimensions":0}"#,
+        r#"{"input":"hi","dimensions":9999}"#,
+        r#"{"input":"hi","encoding_format":"int8"}"#,
+        r#"{"input":"hi","pooling_type":"bogus"}"#,
+        r#"{"model":"qwen3-emb"}"#,
+    ] {
+        let (st, err_body) = eh.h.post("/v1/embeddings", bad);
+        assert_eq!(st, 400, "bad={bad} -> {err_body}");
+    }
+}
+
+#[test]
+fn context_overflow_emits_exact_exceed_context_size_error_json() {
+    let eh = build_embed_harness(
+        &[("qwen3-emb", true, Some("last"))],
+        512,
+        512,
+        2,
+        Vec::new(),
+        None,
+    );
+    assert_eq!(eh.h.state.models[0].max_ctx, 512);
+    let over: Vec<String> = (0..520).map(|i| (i % 100).to_string()).collect();
+    let body = format!(r#"{{"input":[{}]}}"#, over.join(","));
+    let (st, err_body) = eh.h.post("/v1/embeddings", &body);
+    assert_eq!(st, 400, "{err_body}");
+    let v = parsed(&err_body);
+    assert_eq!(at(&v, &["error", "code"]).as_u64(), Some(400));
+    assert_eq!(s(&v, &["error", "type"]), "exceed_context_size_error");
+    assert_eq!(at(&v, &["error", "n_prompt_tokens"]).as_u64(), Some(520));
+    assert_eq!(at(&v, &["error", "n_ctx"]).as_u64(), Some(512));
+    assert_eq!(
+        s(&v, &["error", "message"]),
+        "request (520 tokens) exceeds the available context size (512 tokens), try increasing it"
+    );
+}
+
+#[test]
+fn props_slots_models_and_api_key_auth_reflect_per_model_batch_ctx_and_parallel() {
+    let per_model = vec![
+        (
+            "emb".to_string(),
+            ModelRunOptions {
+                max_ctx: Some(512),
+                embed_batch: Some(512),
+                parallel: Some(6),
+                pooling: Some(PoolingType::Mean),
+                ..Default::default()
+            },
+        ),
+        (
+            "emb_long".to_string(),
+            ModelRunOptions {
+                max_ctx: Some(512),
+                embed_batch: Some(256),
+                parallel: Some(2),
+                ..Default::default()
+            },
+        ),
+    ];
+    let eh = build_embed_harness(
+        &[("emb", true, Some("last")), ("emb_long", true, Some("last"))],
+        8192,
+        512,
+        2,
+        per_model,
+        Some("secret-key"),
+    );
+    // max_ctx > embed_batch aligns to KV_CHUNK (4096) for long-KV fallback
+    assert_eq!(eh.h.state.models[1].max_ctx, 4096);
+
+    // Auth check: unauthenticated /v1/embeddings -> 401
+    let (st, _) = eh.h.post("/v1/embeddings", r#"{"input":"hi"}"#);
+    assert_eq!(st, 401);
+    let (st, ok_body) = eh.h.exchange_with(
+        "POST",
+        "/v1/embeddings",
+        "Authorization: Bearer secret-key\r\n",
+        r#"{"input":"hi"}"#,
+    );
+    assert_eq!(st, 200, "{ok_body}");
+
+    let (st, props_txt) = eh.h.exchange_with(
+        "GET",
+        "/props",
+        "Authorization: Bearer secret-key\r\n",
+        "",
+    );
+    assert_eq!(st, 200, "{props_txt}");
+    let props = parsed(&props_txt);
+    assert_eq!(
+        at(&props, &["default_generation_settings", "n_ctx"]).as_u64(),
+        Some(512)
+    );
+    assert_eq!(at(&props, &["total_slots"]).as_u64(), Some(6));
+    assert_eq!(at(&props, &["embedding"]).as_bool(), Some(true));
+    assert_eq!(s(&props, &["pooling"]), "mean");
+    assert_eq!(at(&props, &["embed_batch"]).as_u64(), Some(512));
+
+    let (st, slots_txt) = eh.h.exchange_with(
+        "GET",
+        "/slots",
+        "Authorization: Bearer secret-key\r\n",
+        "",
+    );
+    assert_eq!(st, 200, "{slots_txt}");
+    let slots = parsed(&slots_txt);
+    assert_eq!(slots.as_array().unwrap().len(), 6);
+    assert_eq!(at(&slots, &["0", "n_ctx"]).as_u64(), Some(512));
+
+    let (st, models_txt) = eh.h.exchange_with(
+        "GET",
+        "/v1/models",
+        "Authorization: Bearer secret-key\r\n",
+        "",
+    );
+    assert_eq!(st, 200, "{models_txt}");
+    let models = parsed(&models_txt);
+    assert_eq!(
+        at(&models, &["data", "0", "meta", "embedding"]).as_bool(),
+        Some(true)
+    );
+    assert_eq!(s(&models, &["data", "0", "meta", "pooling"]), "mean");
+}
+
+#[test]
+fn concurrent_requests_coalesce_in_embed_hub_with_identical_outputs() {
+    let eh = build_embed_harness(
+        &[("emb", true, Some("last"))],
+        4096,
+        512,
+        8,
+        Vec::new(),
+        None,
+    );
+    let mut reference = Vec::new();
+    for i in 0..8 {
+        let prompt = format!("concurrent query number {i}");
+        let (st, body) = eh.h.post("/v1/embeddings", &format!(r#"{{"input":"{prompt}"}}"#));
+        assert_eq!(st, 200, "{body}");
+        reference.push(floats_of(&parsed(&body), 0));
+    }
+
+    // Hold `card_op` briefly so all 8 client requests enter `EmbedHub` before driver executes
+    let op = eh.h.state.card_op.lock().unwrap();
+    let outputs: Vec<Vec<f32>> = std::thread::scope(|sc| {
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let h = &eh.h;
+                sc.spawn(move || {
+                    let prompt = format!("concurrent query number {i}");
+                    let (st, body) = h.post("/v1/embeddings", &format!(r#"{{"input":"{prompt}"}}"#));
+                    assert_eq!(st, 200, "{body}");
+                    floats_of(&parsed(&body), 0)
+                })
+            })
+            .collect();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while eh.h.state.embeds.sessions() == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        std::thread::sleep(Duration::from_millis(15));
+        drop(op);
+        handles.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    assert_eq!(outputs, reference);
+}
+
+#[test]
+fn mixed_server_isolates_chat_and_embedding_endpoints() {
+    let eh = build_embed_harness(
+        &[("chat", false, None), ("emb", true, Some("last"))],
+        4096,
+        512,
+        4,
+        Vec::new(),
+        None,
+    );
+
+    // Embedding endpoint rejects generative model, accepts embedding model
+    let (st, err) = eh.h.post("/v1/embeddings", r#"{"model":"chat","input":"hi"}"#);
+    assert_eq!(st, 400, "{err}");
+    assert!(err.contains("not an embedding model"), "{err}");
+
+    let (st, ok) = eh.h.post("/v1/embeddings", r#"{"model":"emb","input":"hi"}"#);
+    assert_eq!(st, 200, "{ok}");
+
+    // Chat/Completions/Messages/Responses reject embedding model
+    let (st, err) = eh.h.post(
+        "/v1/chat/completions",
+        r#"{"model":"emb","messages":[{"role":"user","content":"hi"}]}"#,
+    );
+    assert_eq!(st, 400, "{err}");
+    assert!(err.contains("embedding model"), "{err}");
+
+    let (st, err) = eh.h.post(
+        "/v1/completions",
+        r#"{"model":"emb","prompt":"hi"}"#,
+    );
+    assert_eq!(st, 400, "{err}");
+    assert!(err.contains("embedding model"), "{err}");
+
+    let (st, err) = eh.h.post(
+        "/v1/messages",
+        r#"{"model":"emb","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
+    );
+    assert_eq!(st, 400, "{err}");
+    assert!(err.contains("embedding model"), "{err}");
+
+    let (st, err) = eh.h.post(
+        "/v1/responses",
+        r#"{"model":"emb","input":"hi"}"#,
+    );
+    assert_eq!(st, 400, "{err}");
+    assert!(err.contains("embedding model"), "{err}");
+}

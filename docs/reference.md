@@ -79,6 +79,7 @@ Usage:
                                             without opening the card (Qwen and Gemma 4
                                             engines)
   gaudium --serve [options]                 Start OpenAI HTTP/SSE + Gaudium Web UI server
+  gaudium --embed [options]                 Compute embeddings on Gaudi 2 (JSON output)
   gaudium --fp8-calibrate [options]         Measure a model's FP8 activation scales (BF16 graphs)
   gaudium --kv-calibrate [options]          Measure the K/V maxima a model's FP8 K/V scale tables
                                             are made from (BF16 caches, read back per prompt)
@@ -396,7 +397,9 @@ Serve options:
                         are resumed while the bounded rings still hold what the rest
                         of the prompt reads, and a copy of the rings taken when each
                         prompt is in, 0.6 GiB, covers a long generation after it)
-  --parallel <N>        Requests a model runs at once (default: 1; at most 16): each in a
+  --parallel <N|id=N>   Requests a model runs at once (default: 1; at most 16 for
+                        generation, up to 64 for embedding models; pass <id>=<N> for a
+                        single model on mixed servers): each in a
                         lane of its own (its own K/V rows, recurrent state and prefix
                         reuse), the decoding lanes in each compatible group
                         (speculative verify or K = 0) stepped together in one launch
@@ -572,6 +575,13 @@ Serve options:
                         ranks, or whose memory plan for the served lanes, counted with
                         the workspace of its recipes already in the recipe cache, is
                         larger than the card's HBM); the exact plan is checked at load
+  --embeddings          Force embedding mode for checkpoints without auto-detected
+                        embedding metadata (POST /v1/embeddings and /embeddings)
+  --embed-batch <N|id=N> Packed token batch budget for embedding models (default: 512;
+                        64 to 4096, aligned up to 64; zero persistent KV cache when
+                        --max-ctx <= --embed-batch; supports <id>=<N>)
+  --pooling <p|id=p>    Pooling strategy override for embedding models: last, mean, or
+                        cls (default: checkpoint metadata; supports <id>=<p>)
   --effort-levels <id=l,..>  Reasoning-effort levels of model <id> instead of the ones
                         read from its chat template (each one the template renders
                         without raising): levels of minimal, low, medium, high,
@@ -1378,6 +1388,20 @@ request after the images giving the fresh engine's tokens; exit status 0 = all p
   --build-cache         Compile every selected row's recipes into the recipe cache
                         without the card (--build-cache rows) instead of running them
   -- <options>          Further --generate options for every row
+
+Embed options (gaudium --embed ...; standalone single-batch embeddings to stdout):
+  --model <dir|gguf>    Model directory or GGUF file (or GAUDIUM_MODEL)
+  --kernels <dir>       Built TPC-C kernels & glue dir (or GAUDIUM_KERNELS)
+  --embed [<text>]      Select standalone embedding mode; optional inline text input
+                        (repeatable to batch multiple inputs in one invocation)
+  --max-ctx <N>         Maximum sequence context capacity (default: 4096)
+  --embed-batch <N>     Packed sequence batch budget in tokens (default: 512; 64..=4096)
+  --pooling <p>         Pooling override: last, mean, or cls (default: checkpoint)
+  --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)
+  --no-cache            Disable on-disk compiled recipe cache
+  --build-cache         Compile embedding recipes into cache without opening the card
+  --mock-engine         Run without Gaudi 2 hardware (host test engine)
+  --verbose             Print HBM, recipe compile, and batch timing diagnostics
 ```
 <!-- help:end -->
 

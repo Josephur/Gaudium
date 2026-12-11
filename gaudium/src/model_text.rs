@@ -66,6 +66,7 @@ const SAMPLING_KEYS: [(&str, &str); 3] = [
 ];
 
 /// The text resources of one model path.
+#[derive(Clone)]
 pub struct ModelText {
     path: PathBuf,
     /// Where the side files are: the checkpoint directory, or the directory holding the GGUF.
@@ -74,6 +75,15 @@ pub struct ModelText {
 }
 
 impl ModelText {
+    /// Synthetic unloaded handle for unit/HTTP tests that do not read model files from disk.
+    pub fn synthetic(dir: PathBuf) -> Self {
+        Self {
+            path: dir.clone(),
+            dir,
+            gguf: None,
+        }
+    }
+
     /// A checkpoint directory, a GGUF file, or a directory holding one GGUF model (the GGUF
     /// metadata is read here; tensors are not touched).
     pub fn open(path: &Path) -> Result<Self, String> {
@@ -276,6 +286,82 @@ impl ModelText {
             MtSource::MtAbsent => None,
         }
     }
+
+    /// Automatic BOS/EOS token IDs appended or prepended when tokenizing embedding inputs.
+    pub fn embedding_special_tokens(&self, tok: &Tokenizer) -> EmbedSpecialTokens {
+        let valid_id = |id: i32| (id >= 0 && (id as usize) < tok.vocab_size()).then_some(id);
+        if let Some(g) = self.gguf.as_deref() {
+            let add_bos = g
+                .kv("tokenizer.ggml.add_bos_token")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let add_eos = g
+                .kv("tokenizer.ggml.add_eos_token")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let bos = add_bos
+                .then(|| g.kv("tokenizer.ggml.bos_token_id").and_then(|v| v.as_u64()))
+                .flatten()
+                .and_then(|v| i32::try_from(v).ok())
+                .and_then(valid_id);
+            let eos = add_eos
+                .then(|| g.kv("tokenizer.ggml.eos_token_id").and_then(|v| v.as_u64()))
+                .flatten()
+                .and_then(|v| i32::try_from(v).ok())
+                .and_then(valid_id);
+            return EmbedSpecialTokens { bos, eos };
+        }
+        let Some(cfg) = self
+            .read_dir_file("tokenizer_config.json")
+            .and_then(|s| parse_json(&s).ok())
+        else {
+            return EmbedSpecialTokens::default();
+        };
+        let resolve = |field: &str| -> Option<i32> {
+            match cfg.get(field) {
+                Some(JsonValue::Str(s)) => tok.token_id(s),
+                Some(JsonValue::Object(_)) => cfg
+                    .get(field)
+                    .and_then(|o| o.get("content"))
+                    .and_then(JsonValue::as_str)
+                    .and_then(|s| tok.token_id(s)),
+                _ => None,
+            }
+        };
+        let add_bos = cfg
+            .get("add_bos_token")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let add_eos = cfg
+            .get("add_eos_token")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        EmbedSpecialTokens {
+            bos: add_bos.then(|| resolve("bos_token")).flatten(),
+            eos: add_eos.then(|| resolve("eos_token")).flatten(),
+        }
+    }
+
+    /// Tokenizes a text input for embedding inference with `parse_special = true` and applies
+    /// any automatic BOS/EOS tokens configured by the checkpoint.
+    pub fn encode_embedding_text(&self, tok: &Tokenizer, text: &str) -> Vec<i32> {
+        let sp = self.embedding_special_tokens(tok);
+        let mut ids = tok.encode(text, true);
+        if let Some(bos) = sp.bos {
+            ids.insert(0, bos);
+        }
+        if let Some(eos) = sp.eos {
+            ids.push(eos);
+        }
+        ids
+    }
+}
+
+/// Automatic BOS/EOS token IDs applied to string inputs on embedding models.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EmbedSpecialTokens {
+    pub bos: Option<i32>,
+    pub eos: Option<i32>,
 }
 
 /// The `chat_template` of a `tokenizer_config.json`: a string, or the default entry of a list of
@@ -298,6 +384,9 @@ fn gguf_config_json(path: &Path, g: &Gguf) -> Result<String, String> {
     use crate::engine::inkling2::gguf_source as ink;
     if ink::is_family(g) {
         return ink::config_json(g);
+    }
+    if crate::gguf::qwen3::is_family(g) {
+        return crate::gguf::qwen3::config_json(g);
     }
     if crate::gguf::qwen35::is_family(g) {
         // with the tower of a projector file beside it
@@ -548,6 +637,28 @@ mod tests {
         // a template at the root comes first
         std::fs::write(d.join("chat_template.jinja"), "ROOT").unwrap();
         assert_eq!(t.chat_template_source().as_deref(), Some("ROOT"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn embedding_text_tokenization_adds_configured_special_tokens() {
+        let d = scratch("embed_tok");
+        std::fs::write(
+            d.join("tokenizer.json"),
+            crate::tokenizer::test_tokenizer_json(&[("<|endoftext|>", true)]),
+        )
+        .unwrap();
+        std::fs::write(
+            d.join("tokenizer_config.json"),
+            r#"{"add_bos_token": false, "add_eos_token": true, "eos_token": "<|endoftext|>"}"#,
+        )
+        .unwrap();
+        let mt = ModelText::open(&d).unwrap();
+        let tok = mt.tokenizer().unwrap();
+        let eos_id = tok.token_id("<|endoftext|>").unwrap();
+        assert_eq!(mt.encode_embedding_text(&tok, ""), vec![eos_id]);
+        let with_eos = mt.encode_embedding_text(&tok, "<|endoftext|>");
+        assert_eq!(with_eos, vec![eos_id, eos_id]);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

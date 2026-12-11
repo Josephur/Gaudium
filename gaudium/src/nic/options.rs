@@ -275,6 +275,48 @@ fn decide_with(several: bool, flag: &'static str, fit: v::NcFeature, shape_ok: b
     use_of(v::nc_feature_use(fit, shape_ok, several), flag, why)
 }
 
+/// Refuses or disables NIC decode-step features (`--context-radar`, `--mind-reader`,
+/// `--circuit-breaker-nic`, `--tap-capture`) for an engine that does not emit step taps.
+///
+/// Beside other models (`SEVERAL_MODELS == true`), non-capture flags record a load note and turn
+/// off for this model; on a single-model process they fail the load cleanly.
+pub fn untapped_reason(engine: &str, why_suffix: &str) -> Result<(), String> {
+    untapped_reason_with(get(), engine, why_suffix, |flag, why| {
+        decide(flag, v::NcFeature::NfEngine, true, why)
+    })
+}
+
+fn untapped_reason_with(
+    o: &Options,
+    engine: &str,
+    why_suffix: &str,
+    mut on_feature: impl FnMut(&'static str, String) -> Result<bool, String>,
+) -> Result<(), String> {
+    if o.radar {
+        on_feature(
+            RADAR_FLAG,
+            format!("{RADAR_FLAG} is not supported by the {engine} engine: {why_suffix}"),
+        )?;
+    }
+    if o.asks_probes() {
+        on_feature(
+            PROBES_FLAG,
+            format!("{PROBES_FLAG} is not supported by the {engine} engine: {why_suffix}"),
+        )?;
+    }
+    if o.watchdog {
+        let flag = crate::circuit_breaker::NIC_FLAG;
+        on_feature(
+            flag,
+            format!("{flag} is not supported by the {engine} engine: {why_suffix}"),
+        )?;
+    }
+    if o.capture_dir.is_some() {
+        return Err(format!("{CAPTURE_FLAG} is not supported by the {engine} engine"));
+    }
+    Ok(())
+}
+
 /// For an engine family whose tap description is still pending (`engine::insight::PENDING`): a
 /// feature asked for is off for its models on a server of
 /// several models (and says so), and fails the load otherwise (`decide`); the capture, a tool,
@@ -283,36 +325,7 @@ pub fn untapped_engine(family: crate::model_spec::ModelFamily) -> Result<(), Str
     let Some((engine, issue)) = crate::engine::insight::pending(family) else {
         return Ok(());
     };
-    let o = get();
-    if o.radar {
-        decide(
-            RADAR_FLAG,
-            v::NcFeature::NfEngine,
-            true,
-            format!("{RADAR_FLAG} is not supported by the {engine} engine yet: its step taps are not described (#{issue})"),
-        )?;
-    }
-    if o.asks_probes() {
-        decide(
-            PROBES_FLAG,
-            v::NcFeature::NfEngine,
-            true,
-            format!("{PROBES_FLAG} is not supported by the {engine} engine yet: its step taps are not described (#{issue})"),
-        )?;
-    }
-    if o.watchdog {
-        let flag = crate::circuit_breaker::NIC_FLAG;
-        decide(
-            flag,
-            v::NcFeature::NfEngine,
-            true,
-            format!("{flag} is not supported by the {engine} engine yet: its step taps are not described (#{issue})"),
-        )?;
-    }
-    if o.capture_dir.is_some() {
-        return Err(format!("{CAPTURE_FLAG} is not supported by the {engine} engine"));
-    }
-    Ok(())
+    untapped_reason(engine, &format!("its step taps are not described (#{issue})"))
 }
 
 #[cfg(test)]
@@ -441,5 +454,35 @@ mod tests {
         assert_eq!(parse_tensor("A47_out"), Some((47, TapKind::Hidden)));
         assert_eq!(parse_tensor("s0_A3_qb"), None);
         assert_eq!(parse_tensor("A_out"), None);
+    }
+
+    #[test]
+    fn untapped_reason_refuses_solo_and_disables_beside_other_models() {
+        let (mut o, _) = take_all(v(&["gaudium", RADAR_FLAG, PROBES_FLAG, "/m/probes.json"])).unwrap();
+        o.watchdog = true;
+        let solo = untapped_reason_with(&o, "embedding", "no decode steps", |flag, why| {
+            decide_with(false, flag, v::NcFeature::NfEngine, true, why).map(|u| u.is_none())
+        });
+        assert!(solo.is_err());
+
+        let mut noted = Vec::new();
+        let multi = untapped_reason_with(&o, "embedding", "no decode steps", |flag, why| {
+            let res = decide_with(true, flag, v::NcFeature::NfEngine, true, why)?;
+            if let Some(u) = res {
+                noted.push(u.flag);
+                Ok(false)
+            } else {
+                Ok(true)
+            }
+        });
+        assert!(multi.is_ok());
+        assert_eq!(
+            noted,
+            vec![RADAR_FLAG, PROBES_FLAG, crate::circuit_breaker::NIC_FLAG]
+        );
+
+        let (cap_o, _) = take_all(v(&["gaudium", CAPTURE_FLAG, "/tmp/out", CAPTURE_TENSORS_FLAG, "L0_out"])).unwrap();
+        let cap = untapped_reason_with(&cap_o, "embedding", "no decode steps", |_flag, _why| Ok(true));
+        assert!(cap.is_err());
     }
 }

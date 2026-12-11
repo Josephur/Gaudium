@@ -74,6 +74,7 @@ mod choices;
 pub use choices::{DEFAULT_MAX_CHOICES, MAX_CHOICES};
 mod completion;
 mod conn;
+mod embeddings;
 pub mod file_store;
 mod files;
 mod insight;
@@ -259,6 +260,12 @@ pub struct ServerConfig {
     /// The repetition guard (`--loop-guard`, `loop_guard.rs`): a reply that repeats a passage
     /// over and over is cut. On by default; a request may set its own (`gaudium_loop_guard`).
     pub loop_guard: loop_guard::Config,
+    /// Packed sequence batch budget in tokens for embedding models (`--embed-batch`, `0` = default 512).
+    pub embed_batch: u64,
+    /// Embedding pooling override (`--pooling`: `last`, `mean`, or `cls`); `None` = model default.
+    pub pooling: Option<crate::model_spec::PoolingType>,
+    /// Serve all configured models as embedding models (`--embeddings`).
+    pub embeddings: bool,
 }
 
 /// Token ids an own-MTP drafter reads out per draft (the old engine's measured default: the same
@@ -306,6 +313,12 @@ pub struct ModelRunOptions {
     pub kv_dtype: Option<crate::verified::KvDtype>,
     /// [kv8] The K/V calibration of an FP8 K/V load (`None`: the model's default table).
     pub kv_scales: Option<PathBuf>,
+    /// Packed sequence batch budget for this embedding model (`--embed-batch <id=N>`).
+    pub embed_batch: Option<u64>,
+    /// Pooling strategy override for this embedding model (`--pooling <id=p>`).
+    pub pooling: Option<crate::model_spec::PoolingType>,
+    /// Concurrent slots / parallel lanes for this model (`--parallel <id=N>`).
+    pub parallel: Option<u64>,
 }
 
 impl Default for ModelRunOptions {
@@ -328,6 +341,9 @@ impl Default for ModelRunOptions {
             effort_levels: None,
             kv_dtype: None,
             kv_scales: None,
+            embed_batch: None,
+            pooling: None,
+            parallel: None,
         }
     }
 }
@@ -360,6 +376,14 @@ struct RegisteredModel {
     audio: Option<audio_in::AudioServe>,
     /// Lanes the model is served with (`--parallel`; 1 = one request at a time).
     lanes: usize,
+    /// Model text resource handle (GGUF or tokenizer config side files).
+    text: ModelText,
+    /// Whether this model serves embeddings (`/v1/embeddings`).
+    is_embedding: bool,
+    /// Resolved packed token batch budget for embedding requests.
+    embed_batch: u64,
+    /// Resolved default pooling strategy for embedding requests.
+    pooling: crate::model_spec::PoolingType,
 }
 
 /// Sampler settings a request falls back to (temperature, top-k, top-p).
@@ -589,6 +613,8 @@ struct AppState {
     turn: turn_prefill::TurnPrefill,
     /// Shared Gaudi 2 VDEC / CPU media decode runtime and verified split buffer/slot pool.
     media: Mutex<crate::media::MediaRuntime>,
+    /// Per-model dynamic batching queue for `/v1/embeddings` requests.
+    embeds: embeddings::EmbedHub,
 }
 
 impl AppState {
@@ -1130,6 +1156,11 @@ impl AppState {
             m.spec.n_layers,
             m.spec.hidden,
         );
+        out.push_str(&format!(
+            ",\"embedding\":{},\"pooling\":{}",
+            m.is_embedding,
+            jq(m.pooling.as_str())
+        ));
         if let Some(d) = &facts.drafter {
             out.push_str(&format!(",\"drafter\":{}", jq(&d.kind)));
         }
@@ -1233,6 +1264,13 @@ impl AppState {
         );
         // the repetition guard as the server runs it (a request may set its own)
         out.push_str(&format!(",\"loop_guard\":{}", self.cfg.loop_guard.props_json()));
+        if m.is_embedding {
+            out.push_str(&format!(
+                ",\"embedding\":true,\"pooling\":{},\"embed_batch\":{}",
+                jq(m.pooling.as_str()),
+                m.embed_batch
+            ));
+        }
         // (only a server with a feature on the NIC cores says so: nothing is added without one)
         out.push_str(&insight::props_member(self.insight_off(idx).as_deref(), &self.models[idx].id));
         // (only a server started with --ghost-drafts says so: nothing is added without it)
@@ -1882,6 +1920,26 @@ fn served_lanes(cfg: &ServerConfig, id: &str, spec: &ModelSpec) -> (usize, Optio
     served_lanes_with_opts(cfg, id, spec, &step_opts)
 }
 
+/// Resolved embedding settings for model `id`: `(is_embedding, embed_batch, pooling)`.
+fn embed_settings_of(
+    cfg: &ServerConfig,
+    id: &str,
+    spec: &ModelSpec,
+) -> Result<(bool, u64, crate::model_spec::PoolingType), String> {
+    let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
+    let is_embedding = spec.is_embedding || cfg.embeddings;
+    let raw_batch = own.and_then(|o| o.embed_batch).unwrap_or(cfg.embed_batch);
+    let embed_batch = crate::engine::embed::normalize_embed_batch(raw_batch)?;
+    let asked_pooling = own.and_then(|o| o.pooling).or(cfg.pooling);
+    if asked_pooling.is_some() && !is_embedding {
+        return Err(format!(
+            "model '{id}': --pooling requires an embedding model (or --embeddings)"
+        ));
+    }
+    let pooling = asked_pooling.unwrap_or(spec.pooling);
+    Ok((is_embedding, embed_batch, pooling))
+}
+
 fn served_lanes_with_opts(
     cfg: &ServerConfig,
     id: &str,
@@ -1889,22 +1947,29 @@ fn served_lanes_with_opts(
     step_opts: &crate::engine::step_opts::StepOpts,
 ) -> (usize, Option<&'static str>) {
     use crate::verified::{ln_lanes_ok, ln_served_lanes};
-    let method = planned_drafter_of(cfg, id).and_then(|(dir, kind, _)| planned_method(kind, dir));
-    // Inkling 2 MTP does not use DeltaNet verify forms, so bypass `step_opts.gdn_verify`;
-    // Gemma 4 uses checkpoint verify.
-    let verify = match spec.family {
-        ModelFamily::Inkling2 => crate::engine::step_opts::GdnVerify::Replay,
-        ModelFamily::Gemma4 => crate::engine::step_opts::GdnVerify::Checkpoint,
-        _ => crate::engine::lane_verify(step_opts, cfg.parallel),
-    };
-    let draft_kind = method.as_ref().map(|m| m.lane_kind());
-    let drafter = crate::engine::lane_drafter(draft_kind, verify);
     let defaults = ModelRunOptions::default();
     let own = cfg
         .per_model
         .iter()
         .find(|(k, _)| k == id)
         .map_or(&defaults, |(_, o)| o);
+    let parallel = own.parallel.unwrap_or(cfg.parallel);
+    if embed_settings_of(cfg, id, spec).is_ok_and(|(is_emb, _, _)| is_emb) {
+        return (
+            parallel.clamp(1, crate::engine::MAX_EMBED_LANES) as usize,
+            None,
+        );
+    }
+    let method = planned_drafter_of(cfg, id).and_then(|(dir, kind, _)| planned_method(kind, dir));
+    // Inkling 2 MTP does not use DeltaNet verify forms, so bypass `step_opts.gdn_verify`;
+    // Gemma 4 uses checkpoint verify.
+    let verify = match spec.family {
+        ModelFamily::Inkling2 => crate::engine::step_opts::GdnVerify::Replay,
+        ModelFamily::Gemma4 => crate::engine::step_opts::GdnVerify::Checkpoint,
+        _ => crate::engine::lane_verify(step_opts, parallel),
+    };
+    let draft_kind = method.as_ref().map(|m| m.lane_kind());
+    let drafter = crate::engine::lane_drafter(draft_kind, verify);
     let form = own.moe_form.unwrap_or(crate::verified::IkMoeForm::IkMoeAuto);
     let (step_prefill, verify_check, dump_on, mtp_dump_on) = if spec.family == ModelFamily::Inkling2 {
         (
@@ -1956,11 +2021,11 @@ fn served_lanes_with_opts(
     }
     // (the server never calibrates)
     let n = ln_served_lanes(
-        cfg.parallel,
+        parallel,
         crate::engine::MAX_LANES,
         ln_lanes_ok(engine_ok, drafter, false),
     ) as usize;
-    let why = (cfg.parallel > 1 && n <= 1).then_some(
+    let why = (parallel > 1 && n <= 1).then_some(
         if spec.family == ModelFamily::Inkling2
             && crate::verified::ikl_single_stream_only(
                 false,
@@ -1995,9 +2060,14 @@ fn served_lanes_with_opts(
 fn lanes_of(cfg: &ServerConfig, id: &str, spec: &ModelSpec) -> usize {
     let (n, why) = served_lanes(cfg, id, spec);
     if let Some(why) = why {
+        let parallel = cfg
+            .per_model
+            .iter()
+            .find(|(k, _)| k == id)
+            .and_then(|(_, o)| o.parallel)
+            .unwrap_or(cfg.parallel);
         eprintln!(
-            "[server] model '{id}': served with one lane (--parallel {}: {why})",
-            cfg.parallel
+            "[server] model '{id}': served with one lane (--parallel {parallel}: {why})",
         );
     }
     n
@@ -2130,6 +2200,29 @@ fn template_family(family: ModelFamily) -> &'static str {
 /// The context the served model `id` runs at: `--max-ctx` (or the model's own `--model-ctx`) in
 /// whole KV chunks, clamped to the model's own limit.
 fn served_max_ctx(cfg: &ServerConfig, id: &str, dir: &Path) -> u64 {
+    if let Ok(mt) = ModelText::open(dir) {
+        if let Ok(spec) = mt.spec() {
+            if let Ok((true, embed_batch, _)) = embed_settings_of(cfg, id, &spec) {
+                let own_ctx = cfg
+                    .per_model
+                    .iter()
+                    .find(|(k, _)| k == id)
+                    .and_then(|(_, o)| o.max_ctx);
+                let asked = own_ctx.unwrap_or(cfg.max_ctx);
+                let cap_pos = mt.max_positions();
+                let clamped = cap_pos.map_or(asked, |mp| asked.min(mp));
+                return if clamped > embed_batch {
+                    let up = crate::verified::align_up(clamped, KV_CHUNK);
+                    match cap_pos {
+                        Some(mp) if mp >= KV_CHUNK => up.min((mp / KV_CHUNK) * KV_CHUNK),
+                        _ => up,
+                    }
+                } else {
+                    clamped.max(crate::engine::embed::MIN_EMBED_BATCH)
+                };
+            }
+        }
+    }
     let max_ctx = crate::verified::align_up(cfg.max_ctx.max(KV_CHUNK), KV_CHUNK);
     crate::engine::clamp_ctx_to_model(
         cfg.per_model
@@ -2181,6 +2274,13 @@ fn vision_plan_of(
     }
     if own_patches.is_none() && own_device.is_none() && !cfg.vision {
         return None;
+    }
+    if let Ok(mt) = ModelText::open(dir) {
+        if let Ok(spec) = mt.spec() {
+            if embed_settings_of(cfg, id, &spec).is_ok_and(|(is_emb, _, _)| is_emb) {
+                return None;
+            }
+        }
     }
     // vision: a checkpoint with a tower, or a GGUF model with a projector file beside it
     let spec = crate::vision::model_with_tower(dir)?;
@@ -2317,6 +2417,15 @@ fn engine_config_of(
     qcfg.lanes = spec
         .as_ref()
         .map_or(1, |s| served_lanes(cfg, id, s).0 as u64);
+    if let Some(s) = &spec {
+        if let Ok((is_emb, eb, pool)) = embed_settings_of(cfg, id, s) {
+            qcfg.embed_mode = is_emb;
+            qcfg.embed_batch = eb;
+            if is_emb {
+                qcfg.embed_pooling = Some(pool);
+            }
+        }
+    }
     let is_inkling2 = spec
         .as_ref()
         .is_some_and(|s| s.family == ModelFamily::Inkling2);
@@ -2772,7 +2881,9 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
                 a.budget.request_tokens,
             );
         }
+        let (is_embedding, embed_batch, pooling) = embed_settings_of(&cfg, &entry.id, &spec)?;
         let lanes = lanes_of(&cfg, &entry.id, &spec);
+        let n_ctx_train = text.max_positions();
         models.push(RegisteredModel {
             id: entry.id.clone(),
             dir: entry.dir.clone(),
@@ -2792,9 +2903,13 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
                 .chat_template_source()
                 .map(|t| crate::tokenizer::gemma4_template_closes_thought(&t))
                 .unwrap_or(false),
-            n_ctx_train: text.max_positions(),
+            n_ctx_train,
             audio,
             lanes,
+            text,
+            is_embedding,
+            embed_batch,
+            pooling,
         });
     }
 
@@ -2893,6 +3008,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
         stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
         responses: response_store::ResponseStore::new(cfg.response_store),
         media: Mutex::new(media_rt),
+        embeds: embeddings::EmbedHub::new(n_models),
     });
     if cfg.card_queue.is_some() {
         // the queue's holder record and log are the queue's own: the live record writes neither
@@ -2974,12 +3090,13 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
                 }
                 thread::sleep(every);
                 let verdict = || {
+                    let embed_sessions = st.embeds.sessions();
                     let (active, admitted, hold, idle_s, lifecycle_state) = {
                         let s = st.slot.lock().unwrap();
                         (
-                            s.active_requests,
+                            s.active_requests + embed_sessions,
                             // admitted requests that wait for their turn run next: busy, too
-                            s.active_requests + s.waiting.iter().sum::<u64>(),
+                            s.active_requests + s.waiting.iter().sum::<u64>() + embed_sessions,
                             s.hold,
                             s.last_activity.elapsed().as_secs(),
                             s.lifecycle.as_card_state(),
@@ -3611,6 +3728,9 @@ fn handle_request(state: Arc<AppState>, mut stream: Conn, loopback: bool) {
         ("POST", "/v1/chat/completions/control") => handle_chat_control(&state, &req, &mut stream),
         ("POST", "/v1/chat/completions") | ("POST", "/chat/completions") => {
             handle_chat_completions(&state, &req, &mut stream);
+        }
+        ("POST", "/v1/embeddings") | ("POST", "/embeddings") => {
+            embeddings::handle_embeddings(&state, &req, &mut stream);
         }
         ("POST", "/v1/messages") => handle_messages(&state, &req, &mut stream),
         ("POST", "/completion") => handle_completions(&state, &req, &mut stream, true),
@@ -5125,6 +5245,12 @@ fn handle_messages_count(state: &AppState, req: &HttpRequest, stream: &mut Conn)
             // the MCP servers' tools are part of the prompt: they are listed for the count too
             let _tools = tool_loop::open_server_tools(state, caller, &val, &mut t)?;
             let m = &state.models[state.find_model(t.chat.get("model").and_then(|v| v.as_str()))];
+            if m.is_embedding {
+                return Err(tool_loop::Refused::from(format!(
+                    "model '{}' is an embedding model; use /v1/embeddings",
+                    m.id
+                )));
+            }
             let p = prepare_prompt(state.cfg.a2ui, m, &t.chat)?;
             Ok(tokenize_prompt_with_media(m, &p, false, Some(&state.media))
                 .map(|(ids, _, _)| ids.len())?)
@@ -5533,6 +5659,17 @@ fn run_chat(
     let begun = rounds.as_deref().and_then(|r| r.sink.clone());
     let idx = state.find_model(val.get("model").and_then(|v| v.as_str()));
     let m = &state.models[idx];
+    if m.is_embedding {
+        refuse(
+            api,
+            stream,
+            begun.as_ref(),
+            400,
+            "invalid_request_error",
+            &format!("model '{}' is an embedding model; use /v1/embeddings", m.id),
+        );
+        return;
+    }
     let prompt = match prepare_prompt(state.cfg.a2ui, m, val) {
         Ok(p) => p,
         Err(e) => {
@@ -5594,6 +5731,15 @@ fn handle_completions(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Con
     };
     let idx = state.find_model(val.get("model").and_then(|v| v.as_str()));
     let m = &state.models[idx];
+    if m.is_embedding {
+        api.error(
+            stream,
+            400,
+            "invalid_request_error",
+            &format!("model '{}' is an embedding model; use /v1/embeddings", m.id),
+        );
+        return;
+    }
     let (text, ids) = match &creq.prompt {
         completion::CompletionPrompt::Text(t) => (t.clone(), Ok(m.tokenizer.encode(t, true))),
         completion::CompletionPrompt::Ids(ids) => (
