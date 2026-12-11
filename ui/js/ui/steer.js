@@ -139,7 +139,7 @@ export function MapCard({ info, st, live, view, onView, themeKey }) {
       ${VIEWS.map((v) => html`<button role="tab" aria-selected=${v.id === cur.id} class=${cx(v.id === cur.id && 'on')} onClick=${() => onView(v.id)}>${v.label}</button>`)}
     </div>
     ${w.to > w.from ? html`<${SteerMap} info=${info} st=${st} view=${cur.id} themeKey=${themeKey} />
-      <div class="insight-note">${cur.legend}. ${info.layers.length} layers by the newest ${Math.min(MAP_TOKENS, w.to - w.from)} of ${fmtInt(w.to + ((st && st.dropped) || 0))} reply tokens; a cell’s dose is the one ${info.apply.wired ? 'its token’s step ran with, and a reading is taken before the projection' : 'in force when its token was computed'}.</div>`
+      <div class="insight-note">${cur.legend}. ${info.layers.length} ${info.layers.length === 1 ? 'layer' : 'layers'} by the newest ${Math.min(MAP_TOKENS, w.to - w.from)} of ${fmtInt(w.to + ((st && st.dropped) || 0))} reply tokens; a cell’s dose is the one ${info.apply.wired ? 'its token’s step ran with, and a reading is taken before the projection' : 'in force when its token was computed'}.</div>`
       : html`<div class="insight-note">${live ? 'Waiting for the first readings.' : 'The next reply fills the map.'}</div>`}
   </section>`;
 }
