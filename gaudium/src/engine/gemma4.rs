@@ -1617,8 +1617,6 @@ pub(super) fn append_g4_trunk_batched(
     nch: u64,
 ) -> (TensorId, Vec<TensorId>) {
     let rows: u64 = ts.iter().sum();
-    // (a load with steering serves one lane: `steer_rt::at_load`)
-    assert!(d.steer.is_none(), "the batched trunk has no projection");
     let row = d.norm.row_norm(false);
     let f32t = SynDataType::Float;
     let rope_c = gb.get_or_add_persistent_tensor("rope_c", f32t, &[d.rope_width(true), lmax]);
@@ -1678,6 +1676,12 @@ pub(super) fn append_g4_trunk_batched(
             row,
         );
         layer_out.push(x);
+        // steering: each slot's rows with the direction projected out at its lane's dose feed the
+        // next layer (`L<l>_out`, the rows before the projection, stays what a tap reads)
+        if let Some(at) = d.steer.as_ref().filter(|at| at.layer == l) {
+            assert!(ts.iter().all(|&r| r == ts[0]), "the projection of the lanes takes the same rows in every slot: {ts:?}");
+            x = steer_rt::append_slots(gb, at, d.hid, x, ts.len() as u64, rows, &format!("L{l}_sto"));
+        }
     }
     let h_final = g4_norm_as(gb, x, "w_final", "h_final", d.hid, rows, row, true);
     // step taps: the tapped tensors (the rows every slot shares, each slot's own query block)
@@ -2627,7 +2631,7 @@ impl Gemma4Engine {
                     d.tap_keep = tap_want.as_ref().map_or_else(Vec::new, |w| w.tensors.clone());
                 }
                 // steering: the projection after the patch's layer, or why this load has none
-                d.steer = steer_rt::at_load(tap_want.as_ref(), &d, &kenv, n_lanes, spec_cfg.is_some(), cfg.fp8_calibrate)?;
+                d.steer = steer_rt::at_load(tap_want.as_ref(), &d, &kenv, cfg.fp8_calibrate)?;
                 if let Some(sc) = spec_cfg.as_mut() {
                     sc.tile = tile;
                     sc.check_target(&d)?;
@@ -3483,16 +3487,20 @@ impl Gemma4Engine {
             engine.write_i32_scalar(rsel, 0)?;
         }
         spec::finish(&mut engine)?;
-        if let (Some(at), Some(st)) = (engine.dims.steer.clone(), tap_want.as_ref().and_then(|w| w.steer.clone())) {
-            let addr = |m: &BTreeMap<String, u64>, n: &str| m.get(n).copied().ok_or_else(|| format!("the steering buffer '{n}' was not planned"));
-            let (dose, x, r) = (addr(&engine.step_act_addr, steer_rt::STEER_DOSE)?, addr(&engine.pf_scratch, steer_rt::STEER_X)?, addr(&engine.weights_addr, steer_rt::STEER_R)?);
-            engine.steer = Some(steer_rt::G4Steer::new(st, at.layer, dose, x, r));
-            // the cell holds dose 0 until a request sets its own
-            engine.steer_begin(false)?;
-        }
         if let Some(mut rt) = lane_rt {
             rt.finish(&engine.dev, &engine.weights_addr, &engine.step_act_addr)?;
             engine.lanes = Some(rt);
+        }
+        if let (Some(at), Some(st)) = (engine.dims.steer.clone(), tap_want.as_ref().and_then(|w| w.steer.clone())) {
+            let addr = |m: &BTreeMap<String, u64>, n: &str| m.get(n).copied().ok_or_else(|| format!("the steering buffer '{n}' was not planned"));
+            let (dose, x, r) = (addr(&engine.step_act_addr, steer_rt::STEER_DOSE)?, addr(&engine.pf_scratch, steer_rt::STEER_X)?, addr(&engine.weights_addr, steer_rt::STEER_R)?);
+            // a cell per lane: lane 0's the one-lane graphs' own, the others' planned with the lanes
+            let cells = steer_rt::lane_cells(dose, engine.lanes.as_ref().map_or(&[][..], |rt| &rt.steer_cells));
+            engine.steer = Some(steer_rt::G4Steer::new(st, at.layer, &cells, x, r));
+            // every cell holds dose 0 until a request sets its own
+            for lane in 0..cells.len() {
+                engine.steer_write(lane, 0.0)?;
+            }
         }
         if let Some(w) = &tap_want {
             // the radar reads each lane's key cache of its layer (a layer without keys of its own:

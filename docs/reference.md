@@ -271,10 +271,11 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         model without steering). A request that asks
                         ("gaudium_insight": true) gets the readings and doses on its
                         stream; the Web UI shows them as a layer-by-token map with the
-                        control beside it. Gemma 4 applies the dose (one lane, no
-                        drafter, text prompts): a device kernel projects the trigger
-                        layer's output rows, prompt and reply, with the dose read from
-                        device memory at every launch; mode auto decides at the
+                        control beside it. Gemma 4 applies the dose (text prompts;
+                        a dose per lane, the same tokens with a drafter): a device
+                        kernel projects the trigger layer's output rows, prompt and
+                        reply, with the lane's dose read from device memory at every
+                        launch; mode auto decides at the
                         prompt's last token. At dose 0 the tokens are those of a run
                         without the flag. The other families read and report only
                         (same loads and graphs as --mind-reader) and their tokens stay

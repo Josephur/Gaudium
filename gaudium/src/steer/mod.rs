@@ -499,8 +499,8 @@ pub struct ApplyStatus {
 pub fn apply_status(family: ModelFamily) -> ApplyStatus {
     const KERNEL: &str = "the projection kernel is not in this engine's decode step yet: steering reads and reports, the tokens are not changed (#369)";
     match family {
-        // (a load of the family either applies the projection or refuses the patch: one lane,
-        // no drafter, `engine/gemma4_steer.rs`)
+        // (a load of the family applies the projection, in every lane and under a drafter, or
+        // refuses the patch: `engine/gemma4_steer.rs`)
         ModelFamily::Gemma4 => ApplyStatus { wired: true, why: "" },
         ModelFamily::Gemma4Assistant => ApplyStatus { wired: false, why: KERNEL },
         ModelFamily::Qwen3 | ModelFamily::Qwen3Moe | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe => ApplyStatus { wired: false, why: KERNEL },

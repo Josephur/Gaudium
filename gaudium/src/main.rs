@@ -300,10 +300,11 @@ fn print_usage() {
          \x20                       model without steering). A request that asks\n\
          \x20                       (\"gaudium_insight\": true) gets the readings and doses on its\n\
          \x20                       stream; the Web UI shows them as a layer-by-token map with the\n\
-         \x20                       control beside it. Gemma 4 applies the dose (one lane, no\n\
-         \x20                       drafter, text prompts): a device kernel projects the trigger\n\
-         \x20                       layer's output rows, prompt and reply, with the dose read from\n\
-         \x20                       device memory at every launch; mode auto decides at the\n\
+         \x20                       control beside it. Gemma 4 applies the dose (text prompts;\n\
+         \x20                       a dose per lane, the same tokens with a drafter): a device\n\
+         \x20                       kernel projects the trigger layer's output rows, prompt and\n\
+         \x20                       reply, with the lane's dose read from device memory at every\n\
+         \x20                       launch; mode auto decides at the\n\
          \x20                       prompt's last token. At dose 0 the tokens are those of a run\n\
          \x20                       without the flag. The other families read and report only\n\
          \x20                       (same loads and graphs as --mind-reader) and their tokens stay\n\

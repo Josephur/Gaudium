@@ -41,10 +41,12 @@ shape.
 
 **Applied on Gemma 4** (`insight.steer.apply.wired: true` in `/props`): the projection runs on the output rows
 of the patch's trigger layer, in the prefill and in every decode step, with a fixed dose (mode `manual`) or the
-dose the rule sets from the prompt's last token (mode `auto`). A Gemma 4 load with `--steer` is refused, with
-the reason, where the projection is not wired: more than one lane (`--parallel` above 1), a drafter, a
-calibration load, a hidden width that is not a multiple of 128, or a kernel directory without the steering
-library. A request with images or audio is refused while steering is on for it (turn it off for that request:
+dose the rule sets from the prompt's last token (mode `auto`). Every lane (`--parallel N`) has a dose of its
+own, so concurrent requests with different controls each get the tokens they get alone, and a drafter
+(`--draft-model`: the assistant or DFlash) leaves the tokens those of the same dose without it. A Gemma 4 load
+with `--steer` is refused, with the reason, where the projection is not wired: a calibration load, a hidden
+width that is not a multiple of 128, or a kernel directory without the steering library. A request with images
+or audio is refused while steering is on for it (turn it off for that request:
 `"gaudium_steer": {"enabled": false}`).
 
 **Read and reported only, on the other families that have the step taps** (the dense Qwen 3 family, Qwen4-MoE,
@@ -150,8 +152,25 @@ its own, so no other recipe's cache key changes) takes rows of BF16, the directi
 row converts to f32, sums `h . r` in f32, subtracts `dose * (h . r) * r` in f32 and casts back to BF16 once. A
 dose of 0 returns every row with its values unchanged (the conversions are exact). In a decode step it is a node after the trigger layer; in the prefill
 the trigger layer of a tile writes its rows to a buffer of their own and one more launch projects them into
-the rows the next layer reads. The direction (`hidden` f32) and the dose (a cell of 64 f32) are planned device
-buffers; the kernel reads the cell at every launch.
+the rows the next layer reads. The direction (`hidden` f32) and the dose (a cell of 64 f32 per lane) are
+planned device buffers; the kernel reads the cell at every launch.
+
+**Lanes.** Lane 0's cell is the one the single-request graphs read (a server without lanes has only it); lane
+`j`'s is a buffer of its own beside the lane's other per-request inputs. Every launch that projects a lane's
+rows binds that lane's cell: the projection of its prefill tiles, and its slot of each batched decode or
+verify step. A batched step of `S` lanes joins the slots' cells into one `{64, S}` operand; the kernel's index space is
+`{rows per lane, S}`, and group `s` of the rows (slot `s`'s tokens, `rows / S` of them, the same count for every
+slot of a step) is projected with column `s`. A lane's projection therefore reads only its own dose, and its
+rows are the same whichever lanes share the step: the per-row arithmetic does not depend on the other rows.
+
+**Drafters.** The target's verify step runs the full decoder with the projection, at the lane's dose, on every
+row it checks; a draft only decides how many of the target's own tokens one step accepts. So the tokens with a
+drafter are those of the same dose without one; what the dose changes is the acceptance length. The drafters
+read the target's state after the projection where it depends on the trigger layer: the assistant attends
+over the target's K/V and reads its final-norm row; DFlash reads the target's rows at its tap layers (for
+Gemma 4 12B 1, 10, 19, 27, 36 and 45: layer 30 is not one of them, and the taps after it are of projected
+rows). Were the trigger layer itself a DFlash tap, its decode tap would be the row before the projection and
+its prefill tap the row after it; that changes drafts, never tokens.
 
 **When a dose takes effect.** The engine writes the cell only while no launch of the lane is queued, so the
 first launch that runs with a dose is a defined one:
@@ -168,6 +187,10 @@ first launch that runs with a dose is a defined one:
 - *The live control changes during a reply.* The decode loop stops launching, collects what it has queued,
   writes the cell, and carries on; the frames say from which token the new dose ran. Which token that is
   depends on when the `POST` arrived. A request's own `gaudium_steer` is fixed for the request.
+- *Lanes.* A lane's cell is written when its request starts, after the step the lanes run ahead (with a
+  drafter) has landed, so no launch reading the cell is queued. A change of the live control reaches every lane
+  that follows it at the lanes' next step: the serve loop lands the step queued ahead, writes the cells of the
+  lanes whose dose changed, and goes on. A lane whose request names its own control keeps it.
 
 The rule still runs on the core for every generated token, and its state is reported (`armed`, `fired`, the
 rule's own dose `alpha`), but those per-token steps do not change the dose a reply runs with.
@@ -274,8 +297,8 @@ shown with those.
 
 ## Limits
 
-- **Gemma 4, one lane, no drafter, text prompts.** Other configurations of Gemma 4 refuse the patch at load or
-  the request (above); the other families read and report without applying.
+- **Gemma 4, text prompts.** A prompt with images or audio is refused while steering is on for it; the other
+  families read and report without applying.
 - **One layer is projected.** A patch of several layers has all of them read, and the trigger layer projected.
 - **Mode `auto` decides once, at the prompt's last token.** The per-token rule on the core (ramp, hold,
   release, a rule that arms in the middle of a reply) is computed and shown and does not change the dose: the
@@ -299,9 +322,9 @@ shown with those.
 ## What it costs
 
 One NIC core (ARC 48); the core's buffer (256 bytes plus `layers * hidden` bytes, planned and reported with the
-step taps); and, on a model that applies the dose, the direction as f32 (`hidden * 4` bytes), the dose cell
-(256 bytes), the projected row of the decode step and one more prefill tile buffer (`tile rows * hidden * 2`
-bytes). The kernel is one more node in the decode step and one more launch per prefill tile. The numbers for
+step taps); and, on a model that applies the dose, the direction as f32 (`hidden * 4` bytes), a dose cell per
+lane (256 bytes each), the projected rows of the decode step and one more prefill tile buffer
+(`tile rows * hidden * 2` bytes). The kernel is one more node in the decode step and one more launch per prefill tile. The numbers for
 one model are in the next section.
 
 ## What was measured
@@ -377,23 +400,23 @@ core 232 us (one layer of 3,840 values); the decode loop does not wait for it.
 
 - The projection kernel in the TPC simulator (`kernels/sim/sim_check.cpp`, case `steer`): dose 0 returns the
   rows, every other dose is within one BF16 step of a float64 reference, a row alone equals the row among
-  others, and a dose of 1 leaves nothing along the direction.
+  others, a dose of 1 leaves nothing along the direction, and in a step of three lanes with three doses each
+  lane's rows are bit for bit those of a pass at its own dose alone.
 - The firmware's patcher role in both emulators (`firmware/nic-core/check/scenario_patcher.txt`: every
   reading, rule step, table word and refusal, against an integer model written independently of the image).
 - The engine's own integer model against the same scenario, the rule and the table (`src/nic/twin.rs`), the
   patch file and the control (`src/steer/`), the worker (`src/nic/steer.rs`), the Gemma 4 graphs, the
-  direction's layout and the request's dose (`src/engine/gemma4_steer.rs`), the shared tap layer's plan and
+  direction's layout and the request's dose, a cell per lane and a batched step that binds each slot's
+  (`src/engine/gemma4_steer.rs`, `src/engine/gemma4_lanes.rs`), the shared tap layer's plan and
   shapes (`src/engine/insight/`), the server contract (`src/server/insight.rs`), and the Web UI's numbers
   (`ui/test/steer.test.mjs`).
 - On the card: the measurements above.
 
 ## What remains
 
-1. Lanes (`--parallel` above 1) and the drafter's steps on Gemma 4: a dose cell per lane, the projection in
-   the batched and the speculative step graphs.
-2. The other engine families (`steer::apply_status`).
-3. Prompts with images or audio.
-4. A dose that follows the reply token by token (the rule's ramp, hold and release), as a fixed function of
+1. The other engine families (`steer::apply_status`).
+2. Prompts with images or audio.
+3. A dose that follows the reply token by token (the rule's ramp, hold and release), as a fixed function of
    the request.
-5. Load-time weight patches (the `weights` section), applied before weights are quantised; changing weights in
+4. Load-time weight patches (the `weights` section), applied before weights are quantised; changing weights in
    device memory while the server runs, with undo.
