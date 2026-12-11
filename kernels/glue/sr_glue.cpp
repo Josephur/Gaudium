@@ -1,7 +1,8 @@
 // Graph-compiler glue of the activation-steering kernel (docs/steering.md): its own plugin library, libgaudium_sr.so, beside the
 // other glue libraries in GC_KERNEL_PATH. A separate library keeps the others the same binaries, so the recipes of a load
 // without steering keep their recipe-cache keys, and the kernel serves every model family (a row of BF16 hidden values).
-//   gaudium_steer      y = bf16(x - dose (x . r) r) per row, in f32, the dose read from a tensor (steer_gaudi2.c)   ELF: GAUDIUM_STEER_ELF
+//   gaudium_steer      y = bf16(x - dose (x . r) r) per row, in f32, each group of rows' dose read from a tensor (steer_gaudi2.c)
+//                      ELF: GAUDIUM_STEER_ELF
 // The graph compiler needs the GetShapeInference and GetLibVersion entry points or it skips the library.
 #include "tpc_kernel_lib_interface.h"
 #include <cstdio>
@@ -71,7 +72,8 @@ GlueCodeReturn GetKernelGuids(_IN_ DeviceId deviceId, _INOUT_ uint32_t* kernelCo
 
 GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKernelInstantiation* out) {
     const std::string g = p->guid.name;
-    if (g == "gaudium_steer") {   // x bf16 {C, P}, r f32 {C} (lane order), dose f32 {64} -> y bf16 {C, P}; C a multiple of 128; index {P}: a row is one member
+    if (g == "gaudium_steer") {   // x bf16 {C, P}, r f32 {C} (lane order), dose f32 {64, S} -> y bf16 {C, P}; C a multiple of 128, P = R S;
+                                  // index {R, S}: a row is one member, group s (rows s R .. s R + R - 1) takes dose column s
         if (p->inputTensorNr != 3) { p->inputTensorNr = 3; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
         if (p->outputTensorNr != 1) { p->outputTensorNr = 1; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
         const TensorDataType in[3] = {DATA_BF16, DATA_F32, DATA_F32}, ot[1] = {DATA_BF16};
@@ -79,9 +81,10 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         const Tensor& x = p->inputTensors[0]; const Tensor& r = p->inputTensors[1]; const Tensor& d = p->inputTensors[2]; const Tensor& y = p->outputTensors[0];
         const uint64_t C = x.geometry.maxSizes[0], P = x.geometry.maxSizes[1];
         if (x.geometry.dims != 2 || C == 0 || C % 128 || P == 0 || r.geometry.dims != 1 || r.geometry.maxSizes[0] != C) return GLUE_INCOMPATIBLE_INPUT_SIZE;
-        if (d.geometry.dims != 1 || d.geometry.maxSizes[0] != 64) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        const uint64_t S = d.geometry.dims == 2 ? d.geometry.maxSizes[1] : 0;
+        if (d.geometry.dims != 2 || d.geometry.maxSizes[0] != 64 || S == 0 || P % S) return GLUE_INCOMPATIBLE_INPUT_SIZE;
         if (y.geometry.dims != 2 || y.geometry.maxSizes[0] != C || y.geometry.maxSizes[1] != P) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
-        out->indexSpaceRank = 1; out->indexSpaceGeometry[0] = P;
+        out->indexSpaceRank = 2; out->indexSpaceGeometry[0] = P / S; out->indexSpaceGeometry[1] = S;
         for (uint32_t i = 0; i < 3; ++i) pattern(out->inputTensorAccessPattern[i], p->inputTensors[i], -1);
         pattern(out->outputTensorAccessPattern[0], y, -1);
         out->kernel.paramsNr = 0;

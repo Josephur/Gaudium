@@ -1349,7 +1349,7 @@ static const Case CASES[] = {
          auto lane = [](uint64_t c) { return (c / 128) * 128 + ((c % 128) % 2 ? 64 + (c % 128) / 2 : (c % 128) / 2); };
          for (const uint64_t C : {uint64_t{384}, uint64_t{3840}}) {
              const uint64_t P = 5;
-             Buf x(DATA_BF16, {C, P}), r(DATA_F32, {C}), r_nat(DATA_F32, {C}), dose(DATA_F32, {64}), y(DATA_BF16, {C, P});
+             Buf x(DATA_BF16, {C, P}), r(DATA_F32, {C}), r_nat(DATA_F32, {C}), dose(DATA_F32, {64, 1}), y(DATA_BF16, {C, P});
              std::vector<double> dir(C);
              double n2 = 0.0;
              for (uint64_t c = 0; c < C; ++c) { dir[c] = n01(rng); n2 += dir[c] * dir[c]; }
@@ -1401,6 +1401,38 @@ static const Case CASES[] = {
              e = simulate(ga, "gaudium_steer", {&x, &r, &dose}, {&y}, {}, "GAUDIUM_STEER_ELF");
              if (!e.empty()) return e;
              if (!memcmp(yn.bytes.data(), y.bytes.data(), y.bytes.size())) return "the lane order of r made no difference";
+             // groups of rows (the lanes of a batched step): 3 groups of 2 rows, each with a dose of its own, give each group's rows
+             // the bits a pass of the whole tile at that group's dose gives them; a group of zeros' dose changes no row
+             {
+                 const uint64_t S = 3, R = 2, PG = S * R;
+                 Buf xg(DATA_BF16, {C, PG}), yg(DATA_BF16, {C, PG}), dg(DATA_F32, {64, S});
+                 for (uint64_t p = 0; p < PG; ++p)
+                     for (uint64_t c = 0; c < C; ++c)
+                         xg.bf16()[p * C + c] = f32_to_bf16(4.0f * n01(rng) + static_cast<float>(30.0 * (p + 1) * dir[c]));
+                 const float gd[3] = {1.0f, 0.0f, 0.5f};
+                 for (uint64_t g = 0; g < S; ++g)
+                     for (int i = 0; i < 64; ++i) dg.f32()[g * 64 + i] = gd[g];
+                 e = simulate(ga, "gaudium_steer", {&xg, &r, &dg}, {&yg}, {}, "GAUDIUM_STEER_ELF");
+                 if (!e.empty()) return e;
+                 for (uint64_t g = 0; g < S; ++g) {
+                     Buf d1(DATA_F32, {64, 1}), y1(DATA_BF16, {C, PG});
+                     for (int i = 0; i < 64; ++i) d1.f32()[i] = gd[g];
+                     e = simulate(ga, "gaudium_steer", {&xg, &r, &d1}, {&y1}, {}, "GAUDIUM_STEER_ELF");
+                     if (!e.empty()) return e;
+                     const size_t off = g * R * C * 2;
+                     if (memcmp(yg.bytes.data() + off, y1.bytes.data() + off, R * C * 2))
+                         return "group " + std::to_string(g) + " (dose " + std::to_string(gd[g]) + ") differs from a pass at its own dose";
+                 }
+                 // the group at dose 0 is its input
+                 for (uint64_t c = 0; c < R * C; ++c)
+                     if ((yg.bf16()[R * C + c] & 0x7fff) != (xg.bf16()[R * C + c] & 0x7fff)) return "the group at dose 0 changed a row";
+                 // and the doses are not all one: the groups at doses 1 and 0.5 differ from what dose 1 gives them
+                 for (int i = 0; i < 64; ++i) dose.f32()[i] = 1.0f;
+                 Buf yall(DATA_BF16, {C, PG});
+                 e = simulate(ga, "gaudium_steer", {&xg, &r, &dose}, {&yall}, {}, "GAUDIUM_STEER_ELF");
+                 if (!e.empty()) return e;
+                 if (!memcmp(yall.bytes.data() + 2 * R * C * 2, yg.bytes.data() + 2 * R * C * 2, R * C * 2)) return "the third group's dose was not its own";
+             }
          }
          return std::string();
      }},
