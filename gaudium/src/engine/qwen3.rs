@@ -4819,6 +4819,7 @@ impl Qwen3Engine {
         budget: &mut SequenceBudget,
         is_cancelled: &(dyn Fn() -> bool + Sync),
         defer_one_row: bool,
+        on_cached: Option<&mut dyn FnMut(u64)>,
     ) -> Result<Prefilled, PrefillErr> {
         // (before the reset: whether it zeroes K/V rows decides what the request may take over)
         let rows_zeroed = self.reset.zeroes_rows();
@@ -4887,6 +4888,9 @@ impl Qwen3Engine {
         spec::set_context_floor(self, self.prefix_plan.ring_flo)?;
         if resume > 0 {
             self.live.set_cached(resume as u64);
+            if let Some(f) = on_cached {
+                f(resume as u64);
+            }
         }
         if self.verbose && self.prefix.enabled() {
             eprintln!(
@@ -5413,7 +5417,7 @@ impl Qwen3Engine {
         on_token: &mut impl FnMut(i32),
     ) -> Result<Qwen3GenReport, String> {
         let pf = match self
-            .run_prefill(prompt_ids, params, budget, is_cancelled, false)
+            .run_prefill(prompt_ids, params, budget, is_cancelled, false, None)
             .map_err(PrefillErr::into_message)?
         {
             Prefilled::First(f) => f,

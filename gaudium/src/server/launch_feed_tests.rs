@@ -22,6 +22,9 @@ struct StepEngine {
     replies: Arc<Mutex<VecDeque<String>>>,
     k: u64,
     batched: bool,
+    /// When set, each request simulates reusing `reused` prompt tokens (`prompt_len - 1` max)
+    /// and a prefill time of `ttft_ms`, reporting both on the launch feed and the final report.
+    cached_sim: Option<(u64, f64)>,
     live: LiveReporter,
 }
 
@@ -59,6 +62,8 @@ struct Lane {
     drafted: u64,
     accepted: u64,
     prompt_len: usize,
+    reused: u64,
+    ttft_ms: f64,
     steps: LaneSteps,
 }
 
@@ -87,16 +92,30 @@ impl GenEngine for StepEngine {
         on_token: &mut dyn FnMut(i32),
     ) -> Result<GenReport, String> {
         let ids = self.reply(params.max_new)?;
+        let (reused, ttft_ms) = match self.cached_sim {
+            Some((r, ms)) => {
+                if ms > 0.0 {
+                    thread::sleep(Duration::from_secs_f64(ms / 1e3));
+                }
+                (r.min(prompt_ids.len().saturating_sub(1) as u64), Some(ms))
+            }
+            None => (0, None),
+        };
         self.live
             .begin_request(prompt_ids.len() as u64, self.method(), "");
+        if reused > 0 {
+            self.live.set_cached(reused);
+        }
         let mut rep = GenReport {
             prompt_tokens: prompt_ids.len(),
+            reused_tokens: reused,
+            ttft_ms: ttft_ms.unwrap_or(0.0),
             method: self.method(),
             stopped_by_eos: true,
             ..GenReport::default()
         };
         // the prefill's token
-        self.live.first_token(None, 1);
+        self.live.first_token(ttft_ms, 1);
         on_token(ids[0]);
         let mut sent = 1;
         while sent < ids.len() {
@@ -149,6 +168,23 @@ impl GenEngine for StepEngine {
                     lane: lanes.len(),
                     steps: true,
                 });
+                let reused = self
+                    .cached_sim
+                    .map_or(0, |(r, _)| r.min(job.prompt.len().saturating_sub(1) as u64));
+                let t_pf = Instant::now();
+                if let Some((_, ms)) = self.cached_sim {
+                    if ms > 0.0 {
+                        thread::sleep(Duration::from_secs_f64(ms / 1e3));
+                    }
+                }
+                if reused > 0 {
+                    (job.out)(LaneOut::PromptCached(reused));
+                }
+                let ttft_ms = if self.cached_sim.is_some() {
+                    t_pf.elapsed().as_secs_f64() * 1e3
+                } else {
+                    0.0
+                };
                 match self.reply(job.params.max_new) {
                     Ok(toks) => {
                         (job.out)(LaneOut::Token(toks[0]));
@@ -160,6 +196,8 @@ impl GenEngine for StepEngine {
                             drafted: 0,
                             accepted: 0,
                             prompt_len: job.prompt.len(),
+                            reused,
+                            ttft_ms,
                             steps: LaneSteps::default(),
                         });
                     }
@@ -194,6 +232,8 @@ impl GenEngine for StepEngine {
                 }
                 let report = GenReport {
                     prompt_tokens: l.prompt_len,
+                    reused_tokens: l.reused,
+                    ttft_ms: l.ttft_ms,
                     generated_tokens: l.toks.clone(),
                     launches: l.launches,
                     drafted: l.drafted,
@@ -249,6 +289,15 @@ fn families() -> Vec<ModelFamily> {
 
 /// A harness whose one model, of `family`, is served by a [`StepEngine`] in `mode`.
 pub(super) fn step_harness(family: ModelFamily, mode: Mode, k: u64) -> Harness {
+    step_harness_with_cache(family, mode, k, None)
+}
+
+fn step_harness_with_cache(
+    family: ModelFamily,
+    mode: Mode,
+    k: u64,
+    cached_sim: Option<(u64, f64)>,
+) -> Harness {
     let h = lane_harness_family(if mode == Mode::Single { 1 } else { 2 }, family);
     let m = &h.state.models[0];
     let engine = StepEngine {
@@ -257,6 +306,7 @@ pub(super) fn step_harness(family: ModelFamily, mode: Mode, k: u64) -> Harness {
         replies: Arc::clone(&h.replies),
         k,
         batched: mode == Mode::LanesBatched,
+        cached_sim,
         live: LiveReporter::in_memory("step-engine", "test", "test"),
     };
     h.state.slot.lock().unwrap().engine = Some(Box::new(engine));
@@ -396,4 +446,96 @@ fn a_lane_engine_without_a_launch_feed_streams_every_token_and_claims_no_steps()
     assert!(texts > 10, "token-by-token chunks: {texts}");
     let fin = evs.iter().find_map(|e| e.get("gaudium")).unwrap();
     assert!(fin.get("aseq").is_none(), "{}", fin.dump());
+}
+
+/// When a request reuses cached prefix rows, every intermediate SSE chunk must report
+/// `timings.cache_n == reused`, `timings.prompt_n == total_prompt - reused`, and
+/// `timings.prompt_per_second` computed from `prompt_n / prompt_ms` (never inflated by the cached
+/// prefix), matching the final completion chunk across single-stream, serial-lane, and
+/// batched-lane serving modes.
+#[test]
+fn cached_prompt_midstream_timings_match_final_chunk_across_modes() {
+    let long_user = "prefix context token ".repeat(20);
+    let req = format!(
+        r#"{{"stream":true,"max_tokens":400,"messages":[{{"role":"user","content":"{long_user}"}}]}}"#
+    );
+    for family in [
+        ModelFamily::Qwen35Dense,
+        ModelFamily::Inkling2,
+        ModelFamily::Qwen4Moe,
+        ModelFamily::Gemma4,
+    ] {
+        for mode in [Mode::Single, Mode::LanesSerial, Mode::LanesBatched] {
+            for k in [1, 4] {
+                let label = format!("{family:?} {mode:?} k={k}");
+                // reuse ~90% of the prompt so an uncached rate would be ~10x inflated
+                let h = step_harness_with_cache(family, mode, k, Some((400, 5.0)));
+                h.script(REPLY);
+                let (status, body) = h.post("/v1/chat/completions", &req);
+                assert_eq!(status, 200, "{label}: {body}");
+
+                let evs = events(&body);
+                let fin = evs
+                    .iter()
+                    .find(|e| e.get("gaudium").is_some())
+                    .unwrap_or_else(|| panic!("{label}: missing final chunk"));
+                let fin_t = fin.get("timings").unwrap();
+                let fin_cache = fin_t.get("cache_n").and_then(JsonValue::as_u64).unwrap();
+                let fin_prompt = fin_t.get("prompt_n").and_then(JsonValue::as_u64).unwrap();
+                let total_prompt = fin_cache + fin_prompt;
+                assert!(
+                    fin_cache > 0 && fin_prompt > 0 && fin_cache > fin_prompt,
+                    "{label}: expected majority-cached prompt, got cache_n={fin_cache} prompt_n={fin_prompt}"
+                );
+                let fin_ms = fin_t.get("prompt_ms").and_then(JsonValue::as_f64).unwrap();
+                let fin_pps = fin_t
+                    .get("prompt_per_second")
+                    .and_then(JsonValue::as_f64)
+                    .unwrap();
+
+                let mid: Vec<&JsonValue> = evs
+                    .iter()
+                    .filter(|e| e.get("gaudium").is_none() && e.get("timings").is_some())
+                    .collect();
+                assert!(mid.len() > 1, "{label}: expected multiple mid-stream chunks");
+                for (i, c) in mid.iter().enumerate() {
+                    let t = c.get("timings").unwrap();
+                    let cache_n = t.get("cache_n").and_then(JsonValue::as_u64).unwrap();
+                    let prompt_n = t.get("prompt_n").and_then(JsonValue::as_u64).unwrap();
+                    let prompt_ms = t.get("prompt_ms").and_then(JsonValue::as_f64).unwrap();
+                    let pps = t.get("prompt_per_second").and_then(JsonValue::as_f64).unwrap();
+                    assert_eq!(
+                        cache_n, fin_cache,
+                        "{label} chunk {i}: mid-stream cache_n must match final: {}",
+                        c.dump()
+                    );
+                    assert_eq!(
+                        prompt_n, fin_prompt,
+                        "{label} chunk {i}: mid-stream prompt_n must match final: {}",
+                        c.dump()
+                    );
+                    assert!(prompt_ms > 0.0, "{label} chunk {i}: prompt_ms={prompt_ms}");
+                    let expected_pps = 1e3 * prompt_n as f64 / prompt_ms;
+                    let inflated_pps = 1e3 * total_prompt as f64 / prompt_ms;
+                    // `prompt_ms` is formatted to 2 decimal places while `prompt_per_second` uses
+                    // the unrounded `prompt_ms`, so allow the +-0.005 ms rounding window.
+                    let round_tol = expected_pps * (0.005 / prompt_ms) + 0.02;
+                    assert!(
+                        (pps - expected_pps).abs() <= round_tol,
+                        "{label} chunk {i}: prompt_per_second {pps} != prompt_n/prompt_ms {expected_pps} +- {round_tol} (inflated would be {inflated_pps})"
+                    );
+                    assert!(
+                        pps < inflated_pps * 0.5,
+                        "{label} chunk {i}: prompt_per_second {pps} looks inflated toward {inflated_pps}"
+                    );
+                    if mode == Mode::Single {
+                        assert!(
+                            (prompt_ms - fin_ms).abs() < 0.02 && (pps - fin_pps).abs() < 0.02,
+                            "{label} chunk {i}: single-stream mid ({prompt_ms} ms, {pps} tok/s) != final ({fin_ms} ms, {fin_pps} tok/s)"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

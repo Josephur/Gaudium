@@ -2114,7 +2114,15 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
         .map(crate::grammar::constraint::Constraint::begin);
     eng.lp_pen_row = None;
     // (a one-row prompt runs as the single-stream step, bound to this lane)
-    let pre = eng.run_prefill(&prompt, &params, &mut budget, &is_cancelled, false);
+    let mut notify_cached = |cached: u64| out(LaneOut::PromptCached(cached));
+    let pre = eng.run_prefill(
+        &prompt,
+        &params,
+        &mut budget,
+        &is_cancelled,
+        false,
+        Some(&mut notify_cached),
+    );
     eng.breaker = None;
     eng.release_vision_embeddings();
     let vision_report = has_images

@@ -219,6 +219,8 @@ pub(super) struct StreamOut {
     seen: u64,
     /// Tokens covered by the launches reported so far.
     covered: u64,
+    /// Prompt tokens taken over from a held prefix during this request's first prefill.
+    prompt_cached: u64,
     last: Option<LaunchEvent>,
     started: Instant,
     first_token_at: Option<Instant>,
@@ -333,6 +335,7 @@ impl StreamOut {
             held: String::new(),
             seen: 0,
             covered: 0,
+            prompt_cached: 0,
             last: None,
             started: Instant::now(),
             first_token_at: None,
@@ -450,12 +453,9 @@ impl StreamOut {
                 launches: Some(ev.launches),
                 draft_n: ev.drafted,
                 draft_n_accepted: ev.accepted,
-                ..Timings::of_prompt(self.n_prompt, ev.prompt_cached)
+                ..Timings::of_prompt(self.n_prompt, self.prompt_cached)
             },
-            (_, true) => Timings::of_prompt(
-                self.n_prompt,
-                self.last.as_ref().map_or(0, |ev| ev.prompt_cached),
-            ),
+            (_, true) => Timings::of_prompt(self.n_prompt, self.prompt_cached),
             // no launch feed: this writer's own clock around the token callback; the prompt
             // time then includes whatever the engine did before its prefill
             (_, false) => Timings {
@@ -468,8 +468,7 @@ impl StreamOut {
                 launches: None,
                 draft_n: 0,
                 draft_n_accepted: 0,
-                // without the engine's feed the reused rows are only known at the end
-                ..Timings::of_prompt(self.n_prompt, 0)
+                ..Timings::of_prompt(self.n_prompt, self.prompt_cached)
             },
         }
     }
@@ -568,6 +567,9 @@ impl StreamOut {
 
     /// One event of the engine's launch feed.
     pub fn on_event(&mut self, ev: &LaunchEvent) {
+        if self.last.is_none() {
+            self.prompt_cached = self.prompt_cached.max(ev.prompt_cached);
+        }
         if ev.kind == LaunchKind::Prefill {
             self.progress(ev);
             return;
@@ -599,7 +601,7 @@ impl StreamOut {
         let progress = format!(
             "\"prompt_progress\":{{\"total\":{},\"cache\":{},\"processed\":{},\"time_ms\":{:.1}}}",
             self.n_prompt,
-            ev.prompt_cached.min(self.n_prompt),
+            self.prompt_cached.min(self.n_prompt),
             ev.prefill_pos.min(self.n_prompt),
             ev.request_ms,
         );
@@ -1320,5 +1322,233 @@ mod tests {
             )
             .collect();
         assert_eq!(blocks, ["A.", "{\"x\":1}", "B.", "{\"x\":2}"]);
+    }
+
+    fn timing_f64(v: &JsonValue, k: &str) -> Option<f64> {
+        v.get("timings")
+            .and_then(|t| t.get(k))
+            .and_then(JsonValue::as_f64)
+    }
+
+    #[test]
+    fn cached_prompt_timings_match_final_completion_across_all_intermediate_chunks() {
+        let total_prompt = 28_296u64;
+        let reused = 28_160u64;
+        let uncached = total_prompt - reused;
+        let ttft_ms = 67.07f64;
+
+        let (tx, rx) = pair();
+        let mut w = StreamOut::new(
+            Some(SseSink::new(tx.into())),
+            "chatcmpl-cache",
+            "m",
+            7,
+            true,
+            false,
+            total_prompt,
+            true,
+            Arc::new(AtomicBool::new(false)),
+            ChunkForm::Chat,
+        );
+        let with_cache = |kind: LaunchKind, gen: u64, launches: u64, ms: f64| LaunchEvent {
+            ttft_ms,
+            prefill_pos: total_prompt,
+            prompt_cached: reused,
+            ..ev(kind, gen, launches, 0, 0, ms)
+        };
+        w.on_event(&with_cache(LaunchKind::Prefill, 0, 0, 0.0));
+        assert_eq!(w.timings().cache_n, reused);
+        assert_eq!(w.timings().prompt_n, uncached);
+
+        w.on_event(&with_cache(LaunchKind::First, 1, 0, 0.0));
+        w.push_token(text("", "Hello"));
+        for (i, piece) in [" world", "!"].iter().enumerate() {
+            w.push_token(text("", piece));
+            w.on_event(&with_cache(
+                LaunchKind::Step,
+                2 + i as u64,
+                1 + i as u64,
+                10.0 * (i + 1) as f64,
+            ));
+        }
+        drop(w);
+
+        let final_timings = Timings {
+            prompt_ms: ttft_ms,
+            predicted_n: 3,
+            predicted_ms: 20.0,
+            launches: Some(2),
+            ..Timings::of_prompt(total_prompt, reused)
+        };
+        let fin = json::parse_json(&format!("{{\"timings\":{}}}", final_timings.json())).unwrap();
+        let fin_pps = timing_f64(&fin, "prompt_per_second").unwrap();
+        let expected_pps = 1e3 * uncached as f64 / ttft_ms;
+        let inflated_pps = 1e3 * total_prompt as f64 / ttft_ms;
+        assert!((fin_pps - expected_pps).abs() < 0.02, "{fin_pps} vs {expected_pps}");
+        assert!(fin_pps < inflated_pps / 100.0);
+
+        let chunks = payloads(rx);
+        assert_eq!(chunks.len(), 3);
+        for (i, c) in chunks.iter().enumerate() {
+            assert_eq!(timing(c, "cache_n"), Some(reused), "chunk {i}: {}", c.dump());
+            assert_eq!(timing(c, "prompt_n"), Some(uncached), "chunk {i}: {}", c.dump());
+            assert_eq!(
+                timing_f64(c, "prompt_per_second"),
+                Some(fin_pps),
+                "chunk {i} must match final prompt_per_second with zero jump: {}",
+                c.dump()
+            );
+        }
+    }
+
+    #[test]
+    fn prompt_cached_is_preserved_when_subsequent_decode_events_omit_it() {
+        let total_prompt = 28_296u64;
+        let reused = 28_160u64;
+        let uncached = total_prompt - reused;
+        let ttft_ms = 67.07f64;
+
+        // Case 1: Prefill sets prompt_cached; First and Step carry 0.
+        let (tx, rx) = pair();
+        let mut w = StreamOut::new(
+            Some(SseSink::new(tx.into())),
+            "chatcmpl-1",
+            "m",
+            7,
+            true,
+            true,
+            total_prompt,
+            true,
+            Arc::new(AtomicBool::new(false)),
+            ChunkForm::Chat,
+        );
+        w.on_event(&LaunchEvent {
+            prefill_pos: reused,
+            prompt_cached: reused,
+            request_ms: 1.0,
+            ..ev(LaunchKind::Prefill, 0, 0, 0, 0, 0.0)
+        });
+        assert_eq!(w.timings().cache_n, reused);
+        assert_eq!(w.timings().prompt_n, uncached);
+        w.on_event(&LaunchEvent {
+            ttft_ms,
+            prompt_cached: 0,
+            ..ev(LaunchKind::First, 1, 0, 0, 0, 0.0)
+        });
+        w.push_token(text("", "A"));
+        w.push_token(text("", "B"));
+        w.on_event(&LaunchEvent {
+            ttft_ms,
+            prompt_cached: 0,
+            ..ev(LaunchKind::Step, 2, 1, 0, 0, 12.0)
+        });
+        drop(w);
+        let chunks = payloads(rx);
+        assert_eq!(chunks.len(), 3, "progress + 2 text chunks");
+        assert_eq!(
+            chunks[0]
+                .get("prompt_progress")
+                .and_then(|p| p.get("cache"))
+                .and_then(JsonValue::as_u64),
+            Some(reused)
+        );
+        let expected_pps = (1e3 * uncached as f64 / ttft_ms * 100.0).round() / 100.0;
+        for c in &chunks[1..] {
+            assert_eq!(timing(c, "cache_n"), Some(reused), "{}", c.dump());
+            assert_eq!(timing(c, "prompt_n"), Some(uncached), "{}", c.dump());
+            assert!(
+                (timing_f64(c, "prompt_per_second").unwrap() - expected_pps).abs() < 0.02,
+                "{}",
+                c.dump()
+            );
+        }
+
+        // Case 2: First sets prompt_cached; Step carries 0.
+        let (tx, rx) = pair();
+        let mut w = StreamOut::new(
+            Some(SseSink::new(tx.into())),
+            "chatcmpl-2",
+            "m",
+            7,
+            true,
+            false,
+            total_prompt,
+            true,
+            Arc::new(AtomicBool::new(false)),
+            ChunkForm::Chat,
+        );
+        w.on_event(&LaunchEvent {
+            ttft_ms,
+            prompt_cached: reused,
+            ..ev(LaunchKind::First, 1, 0, 0, 0, 0.0)
+        });
+        w.push_token(text("", "A"));
+        w.push_token(text("", "B"));
+        w.on_event(&LaunchEvent {
+            ttft_ms,
+            prompt_cached: 0,
+            ..ev(LaunchKind::Step, 2, 1, 0, 0, 12.0)
+        });
+        drop(w);
+        for c in payloads(rx) {
+            assert_eq!(timing(&c, "cache_n"), Some(reused), "{}", c.dump());
+            assert_eq!(timing(&c, "prompt_n"), Some(uncached), "{}", c.dump());
+        }
+
+        // Case 3: No decode launch feed (feed == false), Prefill carried prompt_cached.
+        let (tx, rx) = pair();
+        let mut w = StreamOut::new(
+            Some(SseSink::new(tx.into())),
+            "chatcmpl-3",
+            "m",
+            7,
+            true,
+            false,
+            total_prompt,
+            false,
+            Arc::new(AtomicBool::new(false)),
+            ChunkForm::Chat,
+        );
+        w.on_event(&LaunchEvent {
+            prefill_pos: reused,
+            prompt_cached: reused,
+            ..ev(LaunchKind::Prefill, 0, 0, 0, 0, 0.0)
+        });
+        w.push_token(text("", "A"));
+        drop(w);
+        let chunks = payloads(rx);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(timing(&chunks[0], "cache_n"), Some(reused));
+        assert_eq!(timing(&chunks[0], "prompt_n"), Some(uncached));
+    }
+
+    #[test]
+    fn resumed_run_after_first_token_does_not_overwrite_prompt_cached() {
+        for run1_cached in [0u64, 24u64] {
+            let (tx, rx) = pair();
+            let mut w = writer(tx, true, false);
+            w.on_event(&LaunchEvent {
+                prompt_cached: run1_cached,
+                ..ev(LaunchKind::First, 1, 0, 0, 0, 0.0)
+            });
+            w.push_token(text("think", ""));
+            // a resumed run (thinking budget) reuses more tokens than the original prompt
+            w.on_event(&LaunchEvent {
+                prompt_cached: 48,
+                ..ev(LaunchKind::Prefill, 0, 0, 0, 0, 0.0)
+            });
+            w.on_event(&LaunchEvent {
+                prompt_cached: 48,
+                ..ev(LaunchKind::First, 2, 0, 0, 0, 10.0)
+            });
+            w.push_token(text("", "answer"));
+            drop(w);
+            let chunks = payloads(rx);
+            assert_eq!(chunks.len(), 2);
+            for c in chunks {
+                assert_eq!(timing(&c, "cache_n"), Some(run1_cached));
+                assert_eq!(timing(&c, "prompt_n"), Some(50 - run1_cached));
+            }
+        }
     }
 }

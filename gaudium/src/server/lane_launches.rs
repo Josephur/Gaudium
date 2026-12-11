@@ -22,6 +22,8 @@ pub(super) struct LaneLaunches {
     /// A run started and its first token, which its prefill made (no decode launch's), is still to
     /// come. (A reply resumed after its thinking budget runs a second time.)
     prefill_token_due: bool,
+    /// Prompt tokens the generation's first run took over from a held prefix (`PromptCached`).
+    prompt_cached: u64,
     /// Tokens covered so far: each run's prefill token and every launch's tokens.
     gen_tokens: u64,
     launches: u64,
@@ -44,6 +46,18 @@ impl LaneLaunches {
         let now = Instant::now();
         self.started = Some(now);
         Some(self.event(LaunchKind::Prefill, now, (0, 0, 0)))
+    }
+
+    /// Prompt tokens the generation's first run took over from a held prefix (not prefilled).
+    /// A resumed run after a thinking-budget cut keeps the first run's count (`resumed_report`).
+    /// Emits a `Prefill` event so the stream writer records `prompt_cached` before the first token
+    /// (also when the engine reports no decode launches).
+    pub fn prompt_cached(&mut self, cached: u64) -> Option<LaunchEvent> {
+        if self.first.is_some() {
+            return None;
+        }
+        self.prompt_cached = self.prompt_cached.max(cached);
+        Some(self.event(LaunchKind::Prefill, Instant::now(), (0, 0, 0)))
     }
 
     /// A token of the generation came: the first of a run is its prefill's, covered at once.
@@ -115,9 +129,12 @@ impl LaneLaunches {
             launch_accepted: launch.2,
             decode_ms: self.decode_ms(now),
             ttft_ms: self.ttft_ms,
-            prefill_pos: 0,
-            // (the rows the lane took over are known at the request's end)
-            prompt_cached: 0,
+            prefill_pos: if kind == LaunchKind::Prefill {
+                self.prompt_cached
+            } else {
+                0
+            },
+            prompt_cached: self.prompt_cached,
             request_ms: self
                 .started
                 .map_or(0.0, |t| now.duration_since(t).as_secs_f64() * 1e3),
@@ -155,8 +172,45 @@ mod tests {
         let mut l = LaneLaunches::default();
         // (the prefill event still comes: prefill progress does not depend on launch reports)
         assert!(l.started(false).is_some());
+        let cached = l.prompt_cached(256).unwrap();
+        assert_eq!(
+            (cached.kind, cached.prompt_cached, cached.prefill_pos),
+            (LaunchKind::Prefill, 256, 256)
+        );
         assert!(l.token().is_none());
         assert!(l.step(2, 0, 0).is_none());
         assert!(l.summary().is_none());
+    }
+
+    #[test]
+    fn prompt_cached_propagates_to_first_and_step_events_and_survives_resume() {
+        let mut l = LaneLaunches::default();
+        let pf0 = l.started(true).unwrap();
+        assert_eq!((pf0.kind, pf0.prompt_cached, pf0.prefill_pos), (LaunchKind::Prefill, 0, 0));
+        let pf1 = l.prompt_cached(28_160).unwrap();
+        assert_eq!(
+            (pf1.kind, pf1.prompt_cached, pf1.prefill_pos),
+            (LaunchKind::Prefill, 28_160, 28_160)
+        );
+        let first = l.token().unwrap();
+        assert_eq!((first.kind, first.prompt_cached), (LaunchKind::First, 28_160));
+        let step1 = l.step(3, 7, 2).unwrap();
+        assert_eq!((step1.kind, step1.prompt_cached), (LaunchKind::Step, 28_160));
+        // a resumed run (thinking budget) must not overwrite the request's prompt_cached
+        assert!(l.started(true).is_none());
+        assert!(l.prompt_cached(28_500).is_none());
+        let first2 = l.token().unwrap();
+        assert_eq!(first2.prompt_cached, 28_160);
+        let step2 = l.step(2, 7, 1).unwrap();
+        assert_eq!(step2.prompt_cached, 28_160);
+
+        // a cold first run stays 0 even if a resumed run hits the prefix cache
+        let mut cold = LaneLaunches::default();
+        assert!(cold.started(true).is_some());
+        assert_eq!(cold.token().unwrap().prompt_cached, 0);
+        assert!(cold.started(true).is_none());
+        assert!(cold.prompt_cached(128).is_none());
+        assert_eq!(cold.token().unwrap().prompt_cached, 0);
+        assert_eq!(cold.step(1, 0, 0).unwrap().prompt_cached, 0);
     }
 }

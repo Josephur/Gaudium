@@ -6608,6 +6608,7 @@ fn run_prompt(
                     }
                     pf
                 }
+                LaneOut::PromptCached(cached) => l[r].prompt_cached(cached),
                 LaneOut::Token(_) => l[r].token(),
                 LaneOut::Step {
                     emitted,
@@ -6887,7 +6888,9 @@ fn run_prompt(
                                 on_token(r, t);
                                 on_launch(r, &ev);
                             }
-                            Some((_, ev @ (LaneOut::Started { .. } | LaneOut::Step { .. }))) => {
+                            Some(
+                                (_, ev @ (LaneOut::Started { .. } | LaneOut::PromptCached(_) | LaneOut::Step { .. })),
+                            ) => {
                                 on_launch(r, &ev)
                             }
                             Some((_, LaneOut::Done(mut d))) => {
@@ -6912,7 +6915,9 @@ fn run_prompt(
                             on_token(r, t);
                             on_launch(r, &ev);
                         }
-                        Some((r, ev @ (LaneOut::Started { .. } | LaneOut::Step { .. }))) => {
+                        Some(
+                            (r, ev @ (LaneOut::Started { .. } | LaneOut::PromptCached(_) | LaneOut::Step { .. })),
+                        ) => {
                             on_launch(r, &ev)
                         }
                         Some((r, LaneOut::Done(mut d))) => {
