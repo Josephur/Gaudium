@@ -605,8 +605,8 @@ impl Qwen4Ple {
         let rows = self.ngram_rows(ctx, tokens);
         let head_bytes = self.head_dim * 2;
         let row_bytes = self.head_dim * self.dtype.size() as usize;
-        if rows.len() <= 32 {
-            // Decode / small verify batch: issue async readahead for all rows first so the kernel
+        if tokens.len() <= 8 || rows.len() <= 32 {
+            // Keep short verify blocks on the decode thread. Issue readahead first so the kernel
             // queues their page reads concurrently, then read each row.
             let mut locs = Vec::with_capacity(rows.len());
             for &row in &rows {

@@ -4241,14 +4241,17 @@ impl Qwen4Engine {
         Ok(t_h2d.elapsed().as_secs_f64() * 1000.0)
     }
 
-    fn upload_step_inputs_timed(
+    /// The verify kernel reads these inputs on the compute stream. Its D2H results reuse
+    /// the same staging memory later on that stream. The decode loop drains it before
+    /// inspecting results or writing the next batch, including on a request error.
+    // TODO(rusty-bends-overhaul): reuse the pinned bytes only after compute drains or poisons them.
+    fn enqueue_verify_inputs(
         &mut self,
         tokens: &[i32],
         pos: u64,
-        extra: &[(&[i32], u64)],
-        ctx: &mut Option<PleContext>,
-        advance_ctx: bool,
-    ) -> Result<(f64, f64), String> {
+        accepted_row: i32,
+        ctx: Option<&PleContext>,
+    ) -> Result<(), String> {
         let ids_addr = self.addrs.scratch("ids")?;
         let cur_addr = self.addrs.scratch("cursor")?;
         let ple_addrs: Vec<u64> = match &self.ple {
@@ -4259,9 +4262,10 @@ impl Qwen4Engine {
                 .collect::<Result<_, _>>()?,
             None => Vec::new(),
         };
+        let accepted_addr = self.addrs.scratch("a_in")?;
         let buf = self.stage_io.as_mut_slice();
         let mut off = 0usize;
-        let mut xfers = Vec::with_capacity(2 + extra.len() + ple_addrs.len());
+        let mut xfers = Vec::with_capacity(3 + ple_addrs.len());
         let mut push_i32s = |vals: &[i32], addr: u64| -> Result<(), String> {
             let n = vals.len() * 4;
             let end = off + n;
@@ -4280,11 +4284,8 @@ impl Qwen4Engine {
         };
         push_i32s(tokens, ids_addr)?;
         push_i32s(&[pos as i32], cur_addr)?;
-        for &(vals, addr) in extra {
-            push_i32s(vals, addr)?;
-        }
-        let t_ple = Instant::now();
-        if let (Some(p), Some(c)) = (&self.ple, ctx.as_mut()) {
+        push_i32s(&[accepted_row], accepted_addr)?;
+        if let (Some(p), Some(c)) = (&self.ple, ctx) {
             let nbytes = tokens.len() * p.dim * 2;
             for ((_, table), &addr) in p.tables.iter().zip(&ple_addrs) {
                 let end = off + nbytes;
@@ -4298,29 +4299,10 @@ impl Qwen4Engine {
                 xfers.push((off, nbytes, addr));
                 off = end.div_ceil(IO_ALIGN) * IO_ALIGN;
             }
-            if advance_ctx {
-                c.advance(tokens);
-            }
         }
-        let ple_ms = t_ple.elapsed().as_secs_f64() * 1000.0;
-        let t_h2d = Instant::now();
         self.dev
-            .copy_h2d_pinned_batch_sync(&self.stage_io, &xfers)
-            .map_err(|e| format!("qwen4: copy step inputs: {e}"))?;
-        let h2d_ms = t_h2d.elapsed().as_secs_f64() * 1000.0;
-        Ok((ple_ms, h2d_ms))
-    }
-
-    fn upload_step_inputs(
-        &mut self,
-        tokens: &[i32],
-        pos: u64,
-        extra: &[(&[i32], u64)],
-        ctx: &mut Option<PleContext>,
-        advance_ctx: bool,
-    ) -> Result<(), String> {
-        let _ = self.upload_step_inputs_timed(tokens, pos, extra, ctx, advance_ctx)?;
-        Ok(())
+            .enqueue_h2d_compute_batch(&self.stage_io, &xfers)
+            .map_err(|e| format!("qwen4: enqueue verify inputs: {e}"))
     }
 
     fn launch(&self, r: &CompiledRecipe, map: &BTreeMap<String, u64>) -> Result<(), String> {
@@ -5155,9 +5137,7 @@ impl Qwen4Engine {
             let (k, rows) = (ks[w], ks[w] as usize + 1);
             // the step's inputs: ids, cursor, the checkpoint row to resume from, PLE rows (the
             // n-gram context moves only past the rows the verify keeps)
-            let a_in_addr = self.addrs.scratch("a_in")?;
-            let a_in_arr = [a_in];
-            self.upload_step_inputs(&ids[..rows], cursor, &[(&a_in_arr[..], a_in_addr)], ctx, false)?;
+            self.enqueue_verify_inputs(&ids[..rows], cursor, a_in, ctx.as_ref())?;
             if let Some(p) = self.prof.as_mut() {
                 p.before_launch(&self.dev, run.steps, false)?;
             }
