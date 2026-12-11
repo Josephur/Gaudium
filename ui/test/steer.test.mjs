@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { steerOffered, steerUnavailable, layersLabel, newSteer, applySteer, pressure, targetChance, zScore, afterDose, movedShare, cell, cellHeat, VIEWS,
-  mapWindow, topMoved, stand, mapGrid, mapAt, verdict, tension, coreUsPerToken, clampDose, doseLabel, controlBody, statusWord, steerSnapshot, steerView, STEER_KEEP, MAP_TOKENS } from '../js/lib/steer.js';
+  mapWindow, topMoved, stand, mapGrid, mapAt, verdict, tension, coreUsPerToken, clampDose, doseLabel, doseOf, controlBody, statusWord, steerSnapshot, steerView, STEER_KEEP, MAP_TOKENS } from '../js/lib/steer.js';
 import { insightOffered, insightWanted, anyInsight, applyInsight } from '../js/lib/insight.js';
 import { newSegment, applyChunk } from '../js/lib/stream.js';
 
@@ -273,4 +273,87 @@ test('a finished reply keeps its newest readings with the patch they are of', ()
   const a = verdict(seg.insight.steer, info), b = verdict(snap, snap.info);
   assert.equal(a.token - 5, b.token);
   near(a.pre.chance, b.pre.chance, 1e-3);
+});
+
+test('a model that applies the dose reports it: the projection is at the trigger layer only', () => {
+  const info = steerOffered(props({ apply: { wired: true, why: '' } }));
+  const seg = {};
+  // the rule's own dose (alpha_in) is not what ran: the frame says the cell held 0.5
+  applySteer(seg, { steer: [frame(0, [[4, 8, 6]], { alpha_in: 1, alpha: [1], applied: 0.5 })] }, ['x']);
+  const st = seg.insight.steer;
+  assert.deepEqual(st.applied, [0.5]);
+  assert.deepEqual(doseOf(st, 0), { dose: 0.5, real: true });
+  const trig = cell(st, info, 0, 1);
+  assert.equal(trig.projected, true);
+  assert.equal(trig.real, true);
+  near(trig.removed, 4);
+  near(trig.post, 4);
+  near(trig.moved, 4 / 20);
+  // the other layers: as measured, nothing taken out
+  for (const l of [0, 2]) {
+    const c = cell(st, info, 0, l);
+    assert.equal(c.projected, false);
+    assert.equal(c.removed, 0);
+    assert.equal(c.post, c.pre);
+    assert.equal(c.moved, 0);
+    assert.equal(c.postPressure, c.prePressure);
+  }
+  near(topMoved(st, info, 0, 1), 4 / 20);
+  // a dose of 0 that ran is a real 0, not the rule's
+  applySteer(seg, { steer: [frame(1, [[4, 8, 6]], { alpha_in: 1, alpha: [1], applied: 0 })] });
+  assert.deepEqual(doseOf(st, 1), { dose: 0, real: true });
+  assert.equal(cell(st, info, 1, 1).post, 8);
+  // a frame without it (a model that applies none) keeps the rule's dose at every layer
+  applySteer(seg, { steer: [frame(2, [[4, 8, 6]], { alpha_in: 1, alpha: [1] })] });
+  assert.deepEqual(doseOf(st, 2), { dose: 1, real: false });
+  assert.equal(cell(st, info, 2, 0).projected, true);
+  near(cell(st, info, 2, 0).post, 0);
+});
+
+test('the prompt frame is the tripwire reading and gives the verdict', () => {
+  const info = steerOffered(props({ apply: { wired: true, why: '' } }));
+  const seg = {};
+  // the prompt's last token read 9 at the trigger layer (threshold 6, base 2 ± 1, target 10); the reply runs with 1.0
+  const p = { step: 0, from: 0, dot: [[0, 9, 0]], norm: [[0, 30, 0]], alpha_in: 0, alpha: [1], armed: true, fired: 1, fired_all: 1, rows_all: 1, mode: 'auto', sat: 0, core_us: 300, applied: 1, prompt: true };
+  assert.equal(applySteer(seg, { steer: [p] }), true);
+  const st = seg.insight.steer;
+  // no reply token is filled by it, and its time is not a token's
+  assert.equal(st.rows, 0);
+  assert.deepEqual(st.dot, []);
+  assert.equal(coreUsPerToken(st), null);
+  assert.deepEqual(st.prompt, { dot: [0, 9, 0], norm: [0, 30, 0], applied: 1, armed: true, mode: 'auto', coreUs: 300 });
+  let v = verdict(st, info);
+  assert.equal(v.at, 'prompt');
+  assert.equal(v.over, true);
+  assert.equal(v.armed, true);
+  assert.equal(v.real, true);
+  assert.equal(v.peakLayer, 15);
+  near(v.pre.x, 9);
+  near(v.post.x, 0);
+  near(v.moved, 9 / 30);
+  near(v.pre.z, 7);
+  assert.ok(v.pre.chance > 0.5 && v.post.chance < 0.05);
+  // the reply's own readings do not replace it, however high they stand
+  applySteer(seg, { steer: [frame(0, [[1, 40, 1]], { applied: 1 })] }, ['Sure']);
+  v = verdict(st, info);
+  assert.equal(v.at, 'prompt');
+  near(v.pre.x, 9);
+  // a prompt under the threshold in mode auto: unarmed, dose 0, nothing taken
+  const g = {};
+  applySteer(g, { steer: [{ ...p, dot: [[0, 3, 0]], armed: false, fired: 0, alpha: [0], applied: 0 }] });
+  v = verdict(g.insight.steer, info);
+  assert.equal(v.over, false);
+  assert.equal(v.armed, false);
+  near(v.post.x, 3);
+  assert.equal(v.moved, 0);
+  // the saved reply keeps the reading and the applied doses
+  const snap = steerSnapshot(st, info);
+  assert.deepEqual(snap.prompt, { dot: [0, 9, 0], norm: [0, 30, 0], applied: 1, armed: true, mode: 'auto', coreUs: 300 });
+  assert.deepEqual(snap.applied, [1]);
+  assert.equal(verdict(snap, snap.info).at, 'prompt');
+  assert.equal(cell(snap, snap.info, 0, 1).real, true);
+  // without a prompt frame the verdict is the reply's highest, as before
+  const h = {};
+  applySteer(h, { steer: [frame(0, [[1, 7, 1]])] });
+  assert.equal(verdict(h.insight.steer, info).at, 'reply');
 });

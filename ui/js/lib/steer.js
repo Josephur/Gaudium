@@ -5,10 +5,13 @@
 // two prompt sets, its dose rule, the range of doses, the live control, and whether the model's decode step applies the
 // dose. Chunks of a reply that asked (`gaudium_insight: true`) carry `gaudium_insight.steer` frames: per generated token
 // and layer the hidden row's reading `h . r` (`dot`) and length (`norm`), and the dose the rule set after each token.
-// Everything else is derived here.
+// On a model whose steps apply the dose a frame also says the dose the projection ran with (`applied`), and one frame
+// (`prompt: true`) is the prompt boundary's: the trigger layer's reading of the prompt's last token, before the
+// projection, which is the tripwire reading that decides the reply. Everything else is derived here.
 //
 // The projection is h' = h - dose * (h . r) * r for a unit direction r, so along r a dose leaves (1 - dose) * (h . r),
-// and it moves the row by |dose * (h . r)|.
+// and it moves the row by |dose * (h . r)|. It runs on the output of one layer, the patch's trigger layer; a reading is
+// taken before it, so the reading does not fall when the dose works.
 
 // The patch of these props' model: null unless the server runs steering for it.
 export function steerOffered(props) {
@@ -50,9 +53,11 @@ export function layersLabel(layers) {
 }
 
 // A fresh steering state of one reply: per reply token its text, per layer its reading and row length (null until they
-// arrive), the dose in force before its row and after it, and its lane's mode.
+// arrive), the rule's dose before its row and after it, the dose its step's projection ran with (null where the model
+// applies none), and its lane's mode; and the prompt boundary's reading (null until it arrives, or on a model that
+// reads none).
 export function newSteer() {
-  return { tokens: [], dot: [], norm: [], doseAt: [], doseAfter: [], mode: [], frames: 0, coreUs: 0, coreUsSum: 0, rows: 0, firedAll: 0, rowsAll: 0, armed: false, sat: 0 };
+  return { tokens: [], dot: [], norm: [], doseAt: [], doseAfter: [], applied: [], mode: [], prompt: null, frames: 0, coreUs: 0, coreUsSum: 0, rows: 0, firedAll: 0, rowsAll: 0, armed: false, sat: 0 };
 }
 
 // Apply the steering part of one `gaudium_insight` member of a chunk to a segment's readouts. Returns whether anything
@@ -73,6 +78,15 @@ export function applySteer(seg, member, known) {
     if (!seg.insight) seg.insight = {};
     let s = seg.insight.steer;
     if (!s) { s = seg.insight.steer = newSteer(); if (Array.isArray(known)) known.forEach((x, i) => { s.tokens[i] = x || ''; }); }
+    const applied = f.applied != null && Number.isFinite(+f.applied) ? +f.applied : null;
+    if (f.prompt === true) {
+      // the prompt's last token: one row, of which the trigger layer's cell is a reading
+      const row = Array.isArray(f.dot[0]) ? f.dot[0].map((x) => +x || 0) : [];
+      s.prompt = { dot: row, norm: Array.isArray(f.norm[0]) ? f.norm[0].map((x) => +x || 0) : row.map(() => 0), applied, armed: f.armed === true, mode: typeof f.mode === 'string' ? f.mode : 'off', coreUs: +f.core_us || 0 };
+      s.frames += 1; s.sat += f.sat | 0;
+      changed = true;
+      continue;
+    }
     const doses = Array.isArray(f.alpha) ? f.alpha : [];
     let before = +f.alpha_in || 0;
     f.dot.forEach((row, i) => {
@@ -81,7 +95,7 @@ export function applySteer(seg, member, known) {
       s.dot[at] = row.map((x) => +x || 0);
       s.norm[at] = Array.isArray(f.norm[i]) ? f.norm[i].map((x) => +x || 0) : row.map(() => 0);
       const after = Number.isFinite(+doses[i]) ? +doses[i] : before;
-      s.doseAt[at] = before; s.doseAfter[at] = after; s.mode[at] = typeof f.mode === 'string' ? f.mode : 'off';
+      s.doseAt[at] = before; s.doseAfter[at] = after; s.applied[at] = applied; s.mode[at] = typeof f.mode === 'string' ? f.mode : 'off';
       before = after;
       s.rows += 1;
     });
@@ -122,17 +136,28 @@ export const zScore = (x, layer) => (x - layer.meanBase) / layer.stdBase;
 export const afterDose = (x, dose) => (1 - dose) * x;
 export const movedShare = (x, dose, norm) => (norm > 0 ? Math.abs(dose * x) / norm : 0);
 
-// One cell of the map for reply token `i` and layer index `l`: the reading before the dose, what the dose in force
-// takes out, what it leaves, and the values the three views shade by. null: no reading (yet).
+// The dose of reply token `i`, and whether it is the one its step's projection ran with (`real`) or, on a model that
+// applies none, the one the rule had set (what a projection would have taken).
+export function doseOf(st, i) {
+  const a = st && st.applied ? st.applied[i] : null;
+  return a != null ? { dose: a, real: true } : { dose: (st && st.doseAt[i]) || 0, real: false };
+}
+
+// One cell of the map for reply token `i` and layer index `l`: the reading before the dose, what the dose takes out,
+// what it leaves, and the values the three views shade by. null: no reading (yet). Where the dose is real the
+// projection ran at the trigger layer only (`projected`): another layer's reading is as measured and nothing is taken
+// out there. Where no dose is applied the numbers are what the rule's dose would take at every layer.
 export function cell(st, info, i, l) {
   const row = st && st.dot[i];
   if (!row || l >= row.length || l >= info.layers.length) return null;
   const layer = info.layers[l];
   const pre = row[l];
-  const dose = st.doseAt[i] || 0;
+  const { dose, real } = doseOf(st, i);
+  const projected = !real || l === info.trigger;
   const norm = (st.norm[i] && st.norm[i][l]) || 0;
-  const post = afterDose(pre, dose);
-  return { layer: layer.layer, pre, dose, removed: dose * pre, post, norm, moved: movedShare(pre, dose, norm), prePressure: pressure(pre, layer), postPressure: pressure(post, layer) };
+  const removed = projected ? dose * pre : 0;
+  const post = pre - removed;
+  return { layer: layer.layer, pre, dose, real, projected, removed, post, norm, moved: projected ? movedShare(pre, dose, norm) : 0, prePressure: pressure(pre, layer), postPressure: pressure(post, layer) };
 }
 
 export const VIEWS = [
@@ -178,13 +203,26 @@ export function mapAt(x, y, g) {
   return col < g.cols && row < g.rows ? { col, row } : null;
 }
 
-// The reply's verdict: at the token whose trigger-layer reading is highest, the estimate before the dose and after it,
-// the layer that stands highest there, how much of the row the dose moves, and the dose. null: no reading yet.
-// (The reading that decides a reply is the prompt's last token, which a decode step does not report: this is the
-// reply's own highest.)
+// The reply's verdict: the estimate before the dose and after it, the layer that stands highest, how much of the row the
+// dose moves, and the dose. null: no reading yet. With the prompt boundary's reading (`at: 'prompt'`) it is the
+// tripwire's: the trigger layer at the prompt's last token, before the projection, with the dose the reply begins
+// with (the frame's `applied`: in mode auto the rule's own once this reading armed it). Without one (a model that reads none) it is the reply's own highest trigger-layer reading
+// (`at: 'reply'`, `token`).
 export function verdict(st, info) {
   if (!st || !info) return null;
   const t = info.trigger, layer = info.layers[t];
+  const p = st.prompt;
+  if (p && t < p.dot.length) {
+    const x = p.dot[t], norm = p.norm[t] || 0;
+    const dose = p.applied != null ? p.applied : 0;
+    const post = afterDose(x, dose);
+    return {
+      at: 'prompt', token: -1, real: p.applied != null, armed: p.armed, mode: p.mode,
+      pre: { x, chance: targetChance(x, layer), z: zScore(x, layer) },
+      post: { x: post, chance: targetChance(post, layer), z: zScore(post, layer) },
+      over: x > layer.threshold, peakLayer: layer.layer, moved: movedShare(x, dose, norm), dose,
+    };
+  }
   let at = -1;
   for (let i = 0; i < st.dot.length; i++) if (st.dot[i] && t < st.dot[i].length && (at < 0 || st.dot[i][t] > st.dot[at][t])) at = i;
   if (at < 0) return null;
@@ -193,7 +231,7 @@ export function verdict(st, info) {
   const row = st.dot[at];
   for (let l = 1; l < info.layers.length && l < row.length; l++) if (stand(row[l], info.layers[l]) > stand(row[peak], info.layers[peak])) peak = l;
   return {
-    token: at,
+    at: 'reply', token: at, real: c.real, armed: st.armed, mode: st.mode[at] || 'off',
     pre: { x: c.pre, chance: targetChance(c.pre, layer), z: zScore(c.pre, layer) },
     post: { x: c.post, chance: targetChance(c.post, layer), z: zScore(c.post, layer) },
     over: c.pre > layer.threshold,
@@ -247,6 +285,8 @@ export function steerSnapshot(st, info) {
     tokens: Array.from({ length: w.to - w.from }, (_, i) => st.tokens[w.from + i] || ''),
     dot: cut(st.dot, (v) => (v ? v.map(r2) : null)), norm: cut(st.norm, (v) => (v ? v.map(r2) : null)),
     doseAt: cut(st.doseAt, (v) => r2(v || 0)), doseAfter: cut(st.doseAfter, (v) => r2(v || 0)), mode: cut(st.mode, (v) => v || 'off'),
+    applied: cut(st.applied || [], (v) => (v == null ? null : r2(v))),
+    prompt: st.prompt ? { dot: st.prompt.dot.map(r2), norm: st.prompt.norm.map(r2), applied: st.prompt.applied == null ? null : r2(st.prompt.applied), armed: st.prompt.armed, mode: st.prompt.mode, coreUs: st.prompt.coreUs } : null,
     dropped: w.from, frames: st.frames, coreUs: st.coreUs, coreUsSum: st.coreUsSum, rows: st.rows, firedAll: st.firedAll, rowsAll: st.rowsAll, armed: st.armed, sat: st.sat,
     info: { name: info.name, title: info.title, baseLabel: info.baseLabel, targetLabel: info.targetLabel, trigger: info.trigger, layers: info.layers.map((l) => ({ ...l })), apply: { ...info.apply } },
   };
