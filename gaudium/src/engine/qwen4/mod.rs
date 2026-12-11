@@ -7061,8 +7061,12 @@ mod tests {
         assert_eq!(find("L0_EW3_scale").unwrap().1, crate::synapse::ffi::SynDataType::Float);
         assert_eq!(find("L0_W_qkvz").unwrap().1, crate::synapse::ffi::SynDataType::Fp8_143);
         assert_eq!(find("L0_h_cs").unwrap().1, crate::synapse::ffi::SynDataType::Float);
-        assert_eq!(find("L0_h2_sa").unwrap().1, crate::synapse::ffi::SynDataType::Float);
+        assert_eq!(find("L0_h2_cs").unwrap().1, crate::synapse::ffi::SynDataType::Float);
+        assert_eq!(find("L0_W_gate_eff").unwrap().1, crate::synapse::ffi::SynDataType::Float);
+        assert_eq!(find("L0_W_up_eff").unwrap().1, crate::synapse::ffi::SynDataType::Float);
+        assert_eq!(find("L0_W_o_eff").unwrap().1, crate::synapse::ffi::SynDataType::Float);
         assert_eq!(find("L0_ms_cs").unwrap().1, crate::synapse::ffi::SynDataType::Float);
+        assert_eq!(find("L0_ms_sa").unwrap().1, crate::synapse::ffi::SynDataType::Float);
         assert_eq!(find("L0_W_router").unwrap().1, crate::synapse::ffi::SynDataType::Bf16);
         assert_eq!(find("L0_ahc_W_dn").unwrap().1, crate::synapse::ffi::SynDataType::Bf16);
         assert_eq!(find("W_lm").unwrap().1, crate::synapse::ffi::SynDataType::Bf16);
@@ -7223,6 +7227,205 @@ mod tests {
         assert_eq!(step.node_io_views().iter().filter(|n| n.guid == "gaudium_moe_wave_comb_fp8").count(), nl);
         assert_eq!(step.node_io_views().iter().filter(|n| n.guid == "gaudium_moe_idx_gu_fp8").count(), 0);
         assert_eq!(step.node_io_views().iter().filter(|n| n.guid == "moe_hf8").count(), 0);
+    }
+
+    #[test]
+    fn fp8_qwen4_dense_fusion_drops_cast_and_fp8_gemm_counts_and_keeps_bf16_cal_intact() {
+        let bf16_spec = spec_35b();
+        let mut fp8_spec = spec_35b();
+        fp8_spec.fp8_weights = true;
+        let nl = fp8_spec.n_layers as usize; // 40 (30 GDN + 10 QSA)
+        let n_gdn = fp8_spec.n_linear_layers() as usize;
+        let n_qsa = fp8_spec.n_full_attention_layers() as usize;
+
+        let count = |g: &GraphBuilder, guid: &str| {
+            g.node_io_views().iter().filter(|n| n.guid == guid).count()
+        };
+
+        // 1. Qwen4-FP8 decode T=1 (Wave MME, !keep_cal):
+        //    - convert_to_fp8_bf16 drops from 160 (4*40) to 80 (only L_h + L_h2; 40 L_core + 40 L_ms fused).
+        //    - fp8_gemm_bf16 drops from 220 (30*5 + 10*7) to 100 (W_o, W_gate, W_up -> pure 2-input gemm).
+        let g_fp8 = build_q4_decode_step_graph_mode(&fp8_spec, 4096, 1, true, true, &[]);
+        assert_eq!(count(&g_fp8, "convert_to_fp8_bf16"), 2 * nl);
+        assert_eq!(count(&g_fp8, "fp8_gemm_bf16"), n_gdn + 3 * n_qsa + nl);
+        assert_eq!(count(&g_fp8, "gaudium_gdn_post_fp8"), n_gdn);
+        assert_eq!(count(&g_fp8, "gaudium_gdn_post"), 0);
+        assert_eq!(count(&g_fp8, "gaudium_attn_post_f32_fp8"), n_qsa);
+        assert_eq!(count(&g_fp8, "gaudium_attn_post_f32"), 0);
+        assert_eq!(count(&g_fp8, "gaudium_moe_act_fp8"), nl);
+        assert_eq!(count(&g_fp8, "gaudium_moe_act"), 0);
+        assert_eq!(count(&g_fp8, "gaudium_hc_comb_norm_fp8"), nl);
+        assert_eq!(count(&g_fp8, "gaudium_hc_comb_norm"), nl); // mhc stays unscaled
+        assert_eq!(count(&g_fp8, "gaudium_hc_combine_fp8"), 0);
+        assert_eq!(count(&g_fp8, "gaudium_hc_combine"), 0);
+        // No unused W_gate_scale / W_up_scale / W_o_scale / h2_sa / core_sa bindings in FP8 Wave decode.
+        let pnames: std::collections::BTreeSet<String> = g_fp8
+            .persistent_tensor_specs()
+            .into_iter()
+            .map(|s| s.0)
+            .collect();
+        assert!(pnames.contains("L0_W_gate_eff"));
+        assert!(pnames.contains("L0_W_up_eff"));
+        assert!(pnames.contains("L0_W_o_eff"));
+        assert!(pnames.contains("L0_W_down_scale"));
+        assert!(!pnames.contains("L0_W_gate_scale"));
+        assert!(!pnames.contains("L0_W_up_scale"));
+        assert!(!pnames.contains("L0_W_o_scale"));
+        assert!(!pnames.contains("L0_h2_sa"));
+        assert!(!pnames.contains("L0_core_sa"));
+
+        // 2. Batched decode B=2 (multi-slot QSA + GDN) gets the exact same cast/GEMM reductions.
+        let g_b2 =
+            graphs::build_q4_batched_decode_step_graph_mode(&fp8_spec, 4096, 1, 2, true, false, true, &[]);
+        assert_eq!(count(&g_b2, "convert_to_fp8_bf16"), 2 * nl);
+        assert_eq!(count(&g_b2, "fp8_gemm_bf16"), n_gdn + 3 * n_qsa + nl);
+        assert_eq!(count(&g_b2, "gaudium_gdn_post_fp8"), n_gdn);
+        assert_eq!(count(&g_b2, "gaudium_attn_post_f32_fp8"), 2 * n_qsa);
+        assert_eq!(count(&g_b2, "gaudium_moe_act_fp8"), nl);
+        assert_eq!(count(&g_b2, "gaudium_hc_comb_norm_fp8"), nl);
+
+        // 3. Wide prefill T=2048 (> 64): ahc uses gaudium_hc_combine_fp8 (mhc stays unscaled),
+        //    QSA uses gaudium_attn_post_f32_fp8, moe_act uses gaudium_moe_act_fp8.
+        let pf_qsa =
+            graphs::build_q4_prefill_qsa_layer_graph_mode(&fp8_spec, 2048, 4096, 1, 4096, false, true, &[]);
+        assert_eq!(count(&pf_qsa, "gaudium_hc_combine_fp8"), 1);
+        assert_eq!(count(&pf_qsa, "gaudium_hc_combine"), 1);
+        assert_eq!(count(&pf_qsa, "gaudium_attn_post_f32_fp8"), 1);
+        assert_eq!(count(&pf_qsa, "gaudium_moe_act_fp8"), 1);
+        assert_eq!(count(&pf_qsa, "convert_to_fp8_bf16"), 2); // L_h + L_h2 only
+        assert_eq!(count(&pf_qsa, "fp8_gemm_bf16"), 4); // W_qg, W_k, W_v, W_down
+
+        // 4. Calibration (keep_cal=true), hybrid-moe-fp8 (BF16 dense + FP8 MoE), and BF16 paths
+        //    keep dense projections completely untouched (zero dense-FP8 fused kernels or `_eff`).
+        let g_bf16 = build_q4_decode_step_graph_mode(&bf16_spec, 4096, 1, true, true, &[]);
+        assert_eq!(count(&g_bf16, "convert_to_fp8_bf16"), 0);
+        assert_eq!(count(&g_bf16, "fp8_gemm_bf16"), 0);
+        assert_eq!(count(&g_bf16, "gaudium_gdn_post_fp8"), 0);
+        assert_eq!(count(&g_bf16, "gaudium_attn_post_f32_fp8"), 0);
+        assert_eq!(count(&g_bf16, "gaudium_moe_act_fp8"), 0);
+        assert_eq!(count(&g_bf16, "gaudium_hc_comb_norm_fp8"), 0);
+        assert_eq!(count(&g_bf16, "gaudium_hc_combine_fp8"), 0);
+        assert_eq!(count(&g_bf16, "gaudium_hc_comb_norm"), 2 * nl);
+
+        let mut hybrid_spec = spec_35b();
+        hybrid_spec.fp8_weights = false;
+        hybrid_spec.fp8_moe_experts = true;
+        let g_hyb = build_q4_decode_step_graph_mode(&hybrid_spec, 4096, 1, true, true, &[]);
+        assert_eq!(count(&g_hyb, "convert_to_fp8_bf16"), 0);
+        assert_eq!(count(&g_hyb, "fp8_gemm_bf16"), 0);
+        assert_eq!(count(&g_hyb, "gaudium_gdn_post_fp8"), 0);
+        assert_eq!(count(&g_hyb, "gaudium_attn_post_f32_fp8"), 0);
+        assert_eq!(count(&g_hyb, "gaudium_moe_act_fp8"), 0);
+        assert_eq!(count(&g_hyb, "gaudium_hc_comb_norm_fp8"), 0);
+        assert_eq!(count(&g_hyb, "gaudium_hc_combine_fp8"), 0);
+        assert_eq!(count(&g_hyb, "gaudium_moe_wave_plan_fp8"), nl);
+        assert!(!g_hyb.persistent_tensor_specs().iter().any(|s| s.0.ends_with("_eff")));
+        assert!(!qwen4_required_elfs_for_mode(&hybrid_spec, None, true, false, false, true)
+            .contains(&"GAUDIUM_MOEACT_FP8_ELF"));
+
+        let pf_cal_gdn =
+            graphs::build_q4_prefill_gdn_layer_graph_with(&fp8_spec, 8, true, &[]);
+        assert_eq!(count(&pf_cal_gdn, "gaudium_gdn_post_fp8"), 0);
+        assert_eq!(count(&pf_cal_gdn, "gaudium_moe_act_fp8"), 0);
+        assert_eq!(count(&pf_cal_gdn, "gaudium_hc_comb_norm_fp8"), 0);
+        assert_eq!(count(&pf_cal_gdn, "gaudium_hc_combine_fp8"), 0);
+        assert!(pf_cal_gdn.persistent_tensor_specs().iter().any(|s| s.0 == "L_core"));
+        assert!(pf_cal_gdn.persistent_tensor_specs().iter().any(|s| s.0 == "L_ms"));
+    }
+
+    #[test]
+    fn wave_mme_defers_w_down_only_for_full_fp8_and_preserves_bf16_hybrid_order() {
+        // Full FP8 (`fp8_weights = true`) defers `fp8_gemm_bf16` W_down after `last_w3` with a
+        // `last_w3 -> W_down` control edge across T=1, 16, 2048; BF16 and hybrid-moe-fp8 keep
+        // BF16 W_down before Wave 0 W12 (matching origin/main).
+        for (label, fp8_w, fp8_e, expect_defer, widths) in [
+            ("bf16", false, false, false, &[1u64, 16u64][..]),
+            ("hybrid", false, true, false, &[1u64, 16u64, 2048u64][..]),
+            ("fp8", true, true, true, &[1u64, 16u64, 2048u64][..]),
+        ] {
+            let mut spec = spec_35b();
+            spec.fp8_weights = fp8_w;
+            spec.fp8_moe_experts = fp8_e;
+            for &t in widths {
+                let g = graphs::build_q4_prefill_gdn_layer_graph_mode(&spec, t, false, true, &[]);
+                let views = g.node_io_views();
+                let deps = g.dep_groups();
+
+                let idx_of = |name: &str| {
+                    views
+                        .iter()
+                        .position(|n| n.name == name)
+                        .unwrap_or_else(|| panic!("missing node {name} ({label}, T={t})"))
+                };
+                let w_down = crate::synapse::graph::NodeId(idx_of("L_mo_gemm"));
+                let mw_comb = idx_of("L_mw_comb");
+                let geom = mme_moe::wave_geometry(spec.experts_per_tok, t, spec.n_experts).unwrap();
+                let w0_prefix = if geom.n_waves == 1 {
+                    "L_mw_w12_".to_string()
+                } else {
+                    "L_mw_w0_w12_".to_string()
+                };
+                let last_w3_prefix = if geom.n_waves == 1 {
+                    "L_mw_w3_".to_string()
+                } else {
+                    format!("L_mw_w{}_w3_", geom.n_waves - 1)
+                };
+
+                let wave0_w12: Vec<crate::synapse::graph::NodeId> = views
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, n)| n.name.starts_with(&w0_prefix))
+                    .map(|(i, _)| crate::synapse::graph::NodeId(i))
+                    .collect();
+                let last_w3: Vec<crate::synapse::graph::NodeId> = views
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, n)| n.name.starts_with(&last_w3_prefix))
+                    .map(|(i, _)| crate::synapse::graph::NodeId(i))
+                    .collect();
+                assert!(!wave0_w12.is_empty(), "{label} T={t}: empty wave0_w12");
+                assert!(!last_w3.is_empty(), "{label} T={t}: empty last_w3");
+
+                let w0_min = wave0_w12.iter().map(|n| n.0).min().unwrap();
+                let last_w3_max = last_w3.iter().map(|n| n.0).max().unwrap();
+                let w_down_blocks_wave0 = deps.iter().any(|(blk, bld)| {
+                    blk.contains(&w_down) && wave0_w12.iter().any(|w| bld.contains(w))
+                });
+                let last_w3_blocks_w_down = deps
+                    .iter()
+                    .any(|(blk, bld)| blk == &last_w3 && bld == &[w_down]);
+
+                if expect_defer {
+                    assert!(
+                        w_down.0 > last_w3_max && w_down.0 < mw_comb,
+                        "{label} T={t}: expected last_w3 ({last_w3_max}) < W_down ({}) < mw_comb ({mw_comb})",
+                        w_down.0
+                    );
+                    assert!(
+                        !w_down_blocks_wave0,
+                        "{label} T={t}: deferred W_down must not block Wave 0 W12"
+                    );
+                    assert!(
+                        last_w3_blocks_w_down,
+                        "{label} T={t}: missing last_w3 -> W_down control edge"
+                    );
+                } else {
+                    assert!(
+                        w_down.0 < w0_min,
+                        "{label} T={t}: expected non-deferred W_down ({}) < wave0_w12 ({w0_min})",
+                        w_down.0
+                    );
+                    assert!(
+                        w_down_blocks_wave0,
+                        "{label} T={t}: non-deferred W_down must be in dense_mme_before"
+                    );
+                    assert!(
+                        !last_w3_blocks_w_down,
+                        "{label} T={t}: non-deferred W_down must not have last_w3 -> W_down edge"
+                    );
+                }
+            }
+        }
     }
 
     /// The masked prefill softmax skips the mask for the very rows the block selection writes

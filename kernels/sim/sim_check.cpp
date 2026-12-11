@@ -939,6 +939,134 @@ static const Case CASES[] = {
          }
          return std::string();
      }},
+    {"q4_fp8_fuse", [](Glue& g) -> std::string {
+         Glue vendor;
+         if (!vendor.open("libtpc_kernels.so")) return "cannot load libtpc_kernels.so";
+         auto vendor_cast = [&](const Buf& src_in, Buf& cs_f32, Buf& dst) -> std::string {
+             Buf src = src_in;
+             Buf cs_bf(DATA_BF16, {1}), scaled(DATA_BF16, src.sizes);
+             std::string e = simulate(vendor, "cast_f32_to_bf16", {&cs_f32}, {&cs_bf}, {0});
+             if (!e.empty()) return e;
+             e = simulate(vendor, "mult_bf16", {&src, &cs_bf}, {&scaled});
+             if (!e.empty()) return e;
+             return simulate(vendor, "cast_bf16_to_hf8", {&scaled}, {&dst}, {0, 0, 1, 0});
+         };
+         std::mt19937 rng(4242);
+         std::normal_distribution<float> n01(0.0f, 1.0f);
+         auto lane256 = [](uint64_t c) -> uint64_t {
+             const uint64_t blk = c & ~127ULL;
+             const uint64_t off = c & 127ULL;
+             return blk + ((off & 1ULL) ? 64ULL + (off >> 1) : (off >> 1));
+         };
+         // 1) gaudium_moe_act_fp8 (pre-folded lane256 sg/su + direct FP8 out) vs pre-scaled gaudium_moe_act + vendor cast
+         {
+             const uint64_t F = 512, NB = 1, T = 2, NE = 128;
+             Buf g_raw(DATA_BF16, {NB * F, T}), u_raw(DATA_BF16, {NB * F, T});
+             Buf g_sc(DATA_BF16, {NB * F, T}), u_sc(DATA_BF16, {NB * F, T});
+             Buf wd2(DATA_F32, {NE / 2 + 64, 2, T}), sg(DATA_F32, {NB * F}), su(DATA_F32, {NB * F}), cs(DATA_F32, {1});
+             cs.f32()[0] = 8.0f;
+             for (size_t i = 0; i < wd2.count(); ++i) wd2.f32()[i] = 0.0f;
+             for (uint64_t t = 0; t < T; ++t) wd2.f32()[(t * 2 + 0) * (NE / 2 + 64) + 0] = 0.375f + 0.125f * float(t);
+             std::vector<float> sg_lin(NB * F), su_lin(NB * F);
+             for (uint64_t c = 0; c < NB * F; ++c) {
+                 sg_lin[c] = std::ldexp(1.0f, int(c % 7) - 3);
+                 su_lin[c] = std::ldexp(1.0f, int((c * 3 + 1) % 7) - 3);
+                 sg.f32()[lane256(c)] = sg_lin[c];
+                 su.f32()[lane256(c)] = su_lin[c];
+             }
+             for (uint64_t t = 0; t < T; ++t) {
+                 for (uint64_t c = 0; c < NB * F; ++c) {
+                     uint16_t gb = f32_to_bf16(0.5f * n01(rng));
+                     uint16_t ub = f32_to_bf16(0.5f * n01(rng));
+                     g_raw.bf16()[t * NB * F + c] = gb;
+                     u_raw.bf16()[t * NB * F + c] = ub;
+                     g_sc.bf16()[t * NB * F + c] = f32_to_bf16(bf16_to_f32(gb) * sg_lin[c]);
+                     u_sc.bf16()[t * NB * F + c] = f32_to_bf16(bf16_to_f32(ub) * su_lin[c]);
+                 }
+             }
+             Buf a_ref(DATA_BF16, {NB * F, T}), xq_ref(DATA_F8_143, {NB * F, T}), xq_got(DATA_F8_143, {NB * F, T});
+             std::string e = simulate(g, "gaudium_moe_act", {&g_sc, &u_sc, &wd2}, {&a_ref}, {uint32_t(F), 0u});
+             if (!e.empty()) return "moe_act ref: " + e;
+             e = vendor_cast(a_ref, cs, xq_ref);
+             if (!e.empty()) return "moe_act vendor_cast: " + e;
+             e = simulate(g, "gaudium_moe_act_fp8", {&g_raw, &u_raw, &wd2, &sg, &su, &cs}, {&xq_got}, {uint32_t(F), 0u});
+             if (!e.empty()) return "moe_act_fp8: " + e;
+             if (xq_got.bytes != xq_ref.bytes) return "moe_act_fp8 differs from scaled moe_act + vendor cast";
+             g_note = "moe_act_fp8 " + std::to_string(g_cycles);
+         }
+         // 2) gaudium_hc_combine_fp8 & gaudium_hc_comb_norm_fp8 (pre-folded lane256 sc) vs pre-scaled unfused
+         {
+             const uint64_t HID = 2048, S = 4, T = 2;
+             Buf R(DATA_BF16, {S * HID, T}), blk_raw(DATA_BF16, {HID, T}), blk_sc(DATA_BF16, {HID, T});
+             Buf inj(DATA_BF16, {S, T}), w(DATA_BF16, {HID, S}), sc(DATA_F32, {HID});
+             std::vector<float> sc_lin(HID);
+             for (uint64_t c = 0; c < HID; ++c) {
+                 sc_lin[c] = std::ldexp(1.0f, int((c * 5 + 2) % 7) - 3);
+                 sc.f32()[lane256(c)] = sc_lin[c];
+             }
+             for (size_t i = 0; i < R.count(); ++i) R.bf16()[i] = f32_to_bf16(0.5f * n01(rng));
+             for (size_t i = 0; i < inj.count(); ++i) inj.bf16()[i] = f32_to_bf16(0.25f * n01(rng));
+             for (size_t i = 0; i < w.count(); ++i) w.bf16()[i] = f32_to_bf16(0.1f * n01(rng));
+             for (uint64_t t = 0; t < T; ++t) {
+                 for (uint64_t c = 0; c < HID; ++c) {
+                     uint16_t b = f32_to_bf16(0.5f * n01(rng));
+                     blk_raw.bf16()[t * HID + c] = b;
+                     blk_sc.bf16()[t * HID + c] = f32_to_bf16(bf16_to_f32(b) * sc_lin[c]);
+                 }
+             }
+             Buf Ro_ref(DATA_BF16, {S * HID, T}), Ro_got(DATA_BF16, {S * HID, T});
+             std::string e = simulate(g, "gaudium_hc_combine", {&R, &blk_sc, &inj}, {&Ro_ref});
+             if (!e.empty()) return "hc_combine ref: " + e;
+             e = simulate(g, "gaudium_hc_combine_fp8", {&R, &blk_raw, &inj, &sc}, {&Ro_got});
+             if (!e.empty()) return "hc_combine_fp8: " + e;
+             if (Ro_got.bytes != Ro_ref.bytes) return "hc_combine_fp8 differs from scaled hc_combine";
+             g_note += ", hc_comb_fp8 " + std::to_string(g_cycles);
+
+             Buf cn_Ro_ref(DATA_BF16, {S * HID, T}), cn_y_ref(DATA_BF16, {S * HID, T});
+             Buf cn_Ro_got(DATA_BF16, {S * HID, T}), cn_y_got(DATA_BF16, {S * HID, T});
+             e = simulate(g, "gaudium_hc_comb_norm", {&R, &blk_sc, &inj, &w}, {&cn_Ro_ref, &cn_y_ref});
+             if (!e.empty()) return "hc_comb_norm ref: " + e;
+             e = simulate(g, "gaudium_hc_comb_norm_fp8", {&R, &blk_raw, &inj, &w, &sc}, {&cn_Ro_got, &cn_y_got});
+             if (!e.empty()) return "hc_comb_norm_fp8: " + e;
+             if (cn_Ro_got.bytes != cn_Ro_ref.bytes) return "hc_comb_norm_fp8 Ro differs from scaled hc_comb_norm";
+             if (cn_y_got.bytes != cn_y_ref.bytes) return "hc_comb_norm_fp8 y differs from scaled hc_comb_norm";
+             g_note += ", hc_cn_fp8 " + std::to_string(g_cycles);
+         }
+         // 3) Qwen4 G2Q8 gaudium_attn_post_f32_fp8 vs gaudium_attn_post_f32 + vendor cast
+         {
+             const uint64_t T = 2;
+             Buf ao(DATA_F32, {256, 8 * T, 2}), qg(DATA_BF16, {8192, T}), cs(DATA_F32, {1});
+             cs.f32()[0] = 16.0f;
+             for (size_t i = 0; i < ao.count(); ++i) ao.f32()[i] = n01(rng);
+             for (size_t i = 0; i < qg.count(); ++i) qg.bf16()[i] = f32_to_bf16(n01(rng));
+             Buf core_ref(DATA_BF16, {4096, T}), xq_ref(DATA_F8_143, {4096, T}), xq_got(DATA_F8_143, {4096, T});
+             std::string e = simulate(g, "gaudium_attn_post_f32", {&ao, &qg}, {&core_ref});
+             if (!e.empty()) return "attn_post_f32 g2q8 ref: " + e;
+             e = vendor_cast(core_ref, cs, xq_ref);
+             if (!e.empty()) return "attn_post_f32 g2q8 vendor_cast: " + e;
+             e = simulate(g, "gaudium_attn_post_f32_fp8", {&ao, &qg, &cs}, {&xq_got});
+             if (!e.empty()) return "attn_post_f32_fp8 g2q8: " + e;
+             if (xq_got.bytes != xq_ref.bytes) return "attn_post_f32_fp8 g2q8 differs from unfused + vendor cast";
+         }
+         // 4) Qwen4 K16R2S (flags=1024) gaudium_gdn_post_fp8 vs gaudium_gdn_post + vendor cast
+         {
+             const uint64_t T = 2;
+             Buf o(DATA_F32, {128, 32, T}), qkvz(DATA_BF16, {12288, T}), nw(DATA_F32, {128}), cs(DATA_F32, {1});
+             cs.f32()[0] = 32.0f;
+             for (size_t i = 0; i < o.count(); ++i) o.f32()[i] = n01(rng);
+             for (size_t i = 0; i < qkvz.count(); ++i) qkvz.bf16()[i] = f32_to_bf16(n01(rng));
+             for (size_t i = 0; i < nw.count(); ++i) nw.f32()[i] = 1.0f + 0.1f * n01(rng);
+             Buf core_ref(DATA_BF16, {4096, T}), xq_ref(DATA_F8_143, {4096, T}), xq_got(DATA_F8_143, {4096, T});
+             std::string e = simulate(g, "gaudium_gdn_post", {&o, &qkvz, &nw}, {&core_ref}, {1024u});
+             if (!e.empty()) return "gdn_post k16r2s ref: " + e;
+             e = vendor_cast(core_ref, cs, xq_ref);
+             if (!e.empty()) return "gdn_post k16r2s vendor_cast: " + e;
+             e = simulate(g, "gaudium_gdn_post_fp8", {&o, &qkvz, &nw, &cs}, {&xq_got}, {1024u});
+             if (!e.empty()) return "gdn_post_fp8 k16r2s: " + e;
+             if (xq_got.bytes != xq_ref.bytes) return "gdn_post_fp8 k16r2s differs from unfused + vendor cast";
+         }
+         return std::string();
+     }},
     {"df_topk", [](Glue& g) -> std::string {
          constexpr uint64_t V = 8192, T = 4, K = 16, CH = 32;
          Buf logits(DATA_BF16, {V, T});
@@ -1514,8 +1642,18 @@ int main(int argc, char** argv) {
                              {"GAUDIUM_ANORM_FP8Y_ELF", "add_norm_fp8y_gaudi2.o"},
                              {"GAUDIUM_APOSTF_ELF", "attn_post_f32_gaudi2.o"},
                              {"GAUDIUM_APOSTF_FP8_ELF", "attn_post_f32_fp8_gaudi2.o"},
+                             {"GAUDIUM_APOSTF_G2Q8_ELF", "attn_post_f32_g2q8_gaudi2.o"},
+                             {"GAUDIUM_APOSTF_FP8_G2Q8_ELF", "attn_post_f32_fp8_g2q8_gaudi2.o"},
                              {"GAUDIUM_POSTD_ELF", "gdn_postd_gaudi2.o"},
                              {"GAUDIUM_POSTD_FP8_ELF", "gdn_postd_fp8_gaudi2.o"},
+                             {"GAUDIUM_POSTD_K16R2S_ELF", "gdn_postd_k16r2s_gaudi2.o"},
+                             {"GAUDIUM_POSTD_FP8_K16R2S_ELF", "gdn_postd_fp8_k16r2s_gaudi2.o"},
+                             {"GAUDIUM_MOEACT_ELF", "moe_act_gaudi2.o"},
+                             {"GAUDIUM_MOEACT_FP8_ELF", "moe_act_fp8_gaudi2.o"},
+                             {"GAUDIUM_HCCOMB_ELF", "hc_combine_gaudi2.o"},
+                             {"GAUDIUM_HCCOMB_FP8_ELF", "hc_combine_fp8_gaudi2.o"},
+                             {"GAUDIUM_HCCOMBNORM_ELF", "hc_comb_norm_gaudi2.o"},
+                             {"GAUDIUM_HCCOMBNORM_FP8_ELF", "hc_comb_norm_fp8_gaudi2.o"},
                              {"GAUDIUM_DFTOPK1_ELF", "df_topk1_gaudi2.o"},
                              {"GAUDIUM_DFTOPK2_ELF", "df_topk2_gaudi2.o"},
                              {"GAUDIUM_APREP_ELF", "attn_prep_gaudi2.o"}, {"GAUDIUM_APREPQ_ELF", "attn_prepq_gaudi2.o"},

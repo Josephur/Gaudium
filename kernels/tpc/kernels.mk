@@ -691,9 +691,24 @@ $(KDIR)/add_norm_fp8y_gaudi2.o: $(TPC_SRC)/add_norm_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DFP8_OUT -DWRITE_Y -x c++ -c $(notdir $<) -o $@
 $(KDIR)/attn_post_f32_fp8_gaudi2.o: $(TPC_SRC)/attn_post_f32_gaudi2.c $(TPC_SRC)/attn_shape.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DFP8_OUT -x c++ -c $(notdir $<) -o $@
+$(KDIR)/attn_post_f32_fp8_g2q8_gaudi2.o: $(TPC_SRC)/attn_post_f32_gaudi2.c $(TPC_SRC)/attn_shape.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DFP8_OUT -DATT_NKV=2 -DATT_GQ=8 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/gdn_postd_fp8_gaudi2.o: $(TPC_SRC)/gdn_post_gaudi2.c $(TPC_SRC)/gdn_shape.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DDECODE -DFP8_OUT -x c++ -c $(notdir $<) -o $@
-KERNEL_OBJS += $(KDIR)/add_norm_fp8_gaudi2.o $(KDIR)/add_norm_fp8y_gaudi2.o $(KDIR)/attn_post_f32_fp8_gaudi2.o $(KDIR)/gdn_postd_fp8_gaudi2.o
+$(KDIR)/gdn_postd_fp8_k16r2_gaudi2.o: $(TPC_SRC)/gdn_post_gaudi2.c $(TPC_SRC)/gdn_shape.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DDECODE -DFP8_OUT -DGDN_HK=16 -DGDN_REP=2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/gdn_postd_fp8_k16r2s_gaudi2.o: $(TPC_SRC)/gdn_post_gaudi2.c $(TPC_SRC)/gdn_shape.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DDECODE -DFP8_OUT -DGATE_SIGMOID -DGDN_HK=16 -DGDN_REP=2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/moe_act_fp8_gaudi2.o: $(TPC_SRC)/moe_act_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DFP8_FUSED -x c++ -c $(notdir $<) -o $@
+$(KDIR)/hc_combine_fp8_gaudi2.o: $(TPC_SRC)/hc_combine_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DFP8_SCALE -x c++ -c $(notdir $<) -o $@
+$(KDIR)/hc_comb_norm_fp8_gaudi2.o: $(TPC_SRC)/hc_comb_norm_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DFP8_SCALE -x c++ -c $(notdir $<) -o $@
+KERNEL_OBJS += $(KDIR)/add_norm_fp8_gaudi2.o $(KDIR)/add_norm_fp8y_gaudi2.o \
+  $(KDIR)/attn_post_f32_fp8_gaudi2.o $(KDIR)/attn_post_f32_fp8_g2q8_gaudi2.o \
+  $(KDIR)/gdn_postd_fp8_gaudi2.o $(KDIR)/gdn_postd_fp8_k16r2_gaudi2.o $(KDIR)/gdn_postd_fp8_k16r2s_gaudi2.o \
+  $(KDIR)/moe_act_fp8_gaudi2.o $(KDIR)/hc_combine_fp8_gaudi2.o $(KDIR)/hc_comb_norm_fp8_gaudi2.o
 # ---- DFlash2 16Q/2KV (g2q8) drafter head-geometry builds (Qwen4-35B-A3B-Dflash2)
 $(KDIR)/df_attn_prep_g2q8_gaudi2.o: $(TPC_SRC)/df_attn_prep_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DDF_NQ=16 -DDF_GQ=8 -x c++ -c $(notdir $<) -o $@

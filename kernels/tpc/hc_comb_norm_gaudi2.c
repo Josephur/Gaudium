@@ -22,7 +22,13 @@ static inline uchar256 xor_pat(uchar256 l16, int s) { uchar256 src = l16 ^ (unsi
 // Rounded Ro vectors for one stream, VLM-resident (12 KB static, NB <= 24 => HID <= 6144).
 __local__ bfloat128 sv0[24], sv1[24];
 
+// -DFP8_SCALE build (gaudium_hc_comb_norm_fp8): fuses pre-folded power-of-two per-channel W_o
+// dequantization scale `sc f32 {HID}` (in 128-lane deinterleaved lane256 order) into `blk`.
+#ifdef FP8_SCALE
+void main(tensor R, tensor blk, tensor inj, tensor w, tensor sc, tensor Ro, tensor y, int HID, int S)
+#else
 void main(tensor R, tensor blk, tensor inj, tensor w, tensor Ro, tensor y, int HID, int S)
+#endif
 {
     const int5 idx = get_index_space_offset();
     const int5 isz = get_index_space_size();
@@ -50,6 +56,13 @@ void main(tensor R, tensor blk, tensor inj, tensor w, tensor Ro, tensor y, int H
             int5 rc = {base + b * 256, t, 0, 0, 0};
             bfloat128 rb0 = v_bf16_ld_tnsr_b(rc, R); rc[0] += 128; bfloat128 rb1 = v_bf16_ld_tnsr_b(rc, R);
             float128 k0 = v_convert_bf16_to_f32_all_b(bb0), k1 = v_convert_bf16_to_f32_all_b(bb1);
+#ifdef FP8_SCALE
+            int5 scc = {b * 256, 0, 0, 0, 0};
+            k0.v1 = k0.v1 * v_f32_ld_tnsr_b(scc, sc); scc[0] += 64;
+            k0.v2 = k0.v2 * v_f32_ld_tnsr_b(scc, sc); scc[0] += 64;
+            k1.v1 = k1.v1 * v_f32_ld_tnsr_b(scc, sc); scc[0] += 64;
+            k1.v2 = k1.v2 * v_f32_ld_tnsr_b(scc, sc);
+#endif
             float128 r0 = v_convert_bf16_to_f32_all_b(rb0), r1 = v_convert_bf16_to_f32_all_b(rb1);
             float128 j0 = RBF(k0.v1 * ws, k0.v2 * ws), j1 = RBF(k1.v1 * ws, k1.v2 * ws);
             float128 o0; o0.v1 = r0.v1 + j0.v1; o0.v2 = r0.v2 + j0.v2;

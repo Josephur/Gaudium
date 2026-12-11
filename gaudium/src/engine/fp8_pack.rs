@@ -1314,6 +1314,40 @@ impl<'a> ExtPacker<'a> {
             }
         }
 
+        // pre-folded power-of-two effective scales `sa * sb[n]` in 128-lane `lane256` order
+        // (computed in RAM from the unchanged FP8 cache + activation scale table).
+        if let Some(base) = suffix.strip_suffix("_eff") {
+            let Some(site_sfx) = crate::engine::fp8_graph::fp8_eff_site(base) else {
+                return None;
+            };
+            if !m.fp8_weights {
+                return None;
+            }
+            let site = format!("L{layer}_{site_sfx}");
+            let sa = match self.act.get(&site) {
+                Some(a) => a.sa(),
+                None => return Some(Err(format!("no activation scale for site {site}"))),
+            };
+            let wname = &name[..name.len() - "_eff".len()];
+            let to_bytes = |s: &[f32]| -> Result<Cow<'static, [u8]>, String> {
+                let eff = crate::engine::fp8_graph::pre_fold_eff_lane256(sa, s)?;
+                Ok(Cow::Owned(
+                    eff.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                ))
+            };
+            if let Some((mname, sc)) = self.memo.borrow().as_ref() {
+                if mname == wname {
+                    return Some(to_bytes(sc));
+                }
+            }
+            let res = self
+                .plan(layer, base, chunked_attn)
+                .and_then(|plan| self.fp8_matrix(wname, &plan))
+                .and_then(|(_, sc)| to_bytes(&sc));
+            self.stats.borrow_mut().pack_seconds += t0.elapsed().as_secs_f64();
+            return Some(res);
+        }
+
         // per-output-channel scales: memoised by the matrix request that precedes them
         if let Some(base) = suffix.strip_suffix("_scale") {
             let ok = (m.fp8_weights && FP8_MATRIX_SUFFIXES.contains(&base))
@@ -2080,6 +2114,34 @@ mod tests {
         assert_eq!(w8c.as_ref(), &other[..]);
         assert_ne!(p8c.cache_files_id(), id);
         drop(w8c);
+        // Pre-folded effective scale `L0_W_gate_eff`: `sa(L0_h2) * sb[n]` in 128-lane `lane256`
+        // order, computed in RAM with zero on-disk cache format change.
+        let p8_eff = ExtPacker::new(&store, &spec8, act.clone(), Some(cache.clone()));
+        let _wg = p8_eff.pack("L0_W_gate", true).unwrap().unwrap();
+        let wg_eff_warm = p8_eff.pack("L0_W_gate_eff", true).unwrap().unwrap();
+        let wg_sc = p8_eff.pack("L0_W_gate_scale", true).unwrap().unwrap();
+        // Cold call (no memo) on a second packer yields bit-identical bytes and writes no `.eff` file.
+        let p8_eff_cold = ExtPacker::new(&store, &spec8, act.clone(), Some(cache.clone()));
+        let wg_eff_cold = p8_eff_cold.pack("L0_W_gate_eff", true).unwrap().unwrap();
+        assert_eq!(wg_eff_warm.as_ref(), wg_eff_cold.as_ref());
+        assert_eq!(wg_eff_warm.len(), wg_sc.len());
+        assert!(!cache.join("L0_W_gate.eff").exists());
+        let sc_f32: Vec<f32> = wg_sc
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&b| f32::from_le_bytes(b))
+            .collect();
+        let eff_f32: Vec<f32> = wg_eff_warm
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&b| f32::from_le_bytes(b))
+            .collect();
+        for (c, &sb) in sc_f32.iter().enumerate() {
+            let dst = crate::verified::lane256(c as u64) as usize;
+            assert_eq!(eff_f32[dst].to_bits(), (0.125f32 * sb).to_bits());
+        }
         // a NaN code is refused as the load-time expansion refuses it
         let nan_dir = dir.join("nan");
         fs::create_dir_all(&nan_dir).unwrap();
