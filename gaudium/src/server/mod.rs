@@ -953,13 +953,19 @@ impl AppState {
             String::new()
         };
 
+        let busy_now = crate::live_report::current_busy();
+        let busy_json = match &busy_now {
+            Some((secs, what)) => format!("\"busy\":{},\"busy_for_s\":{secs},", jq(what)),
+            None => "\"busy\":null,\"busy_for_s\":null,".into(),
+        };
+
         let mut out = String::with_capacity(1024);
         out.push('{');
         if include_type {
             out.push_str("\"type\":\"engine\",");
         }
         out.push_str(&format!(
-            "\"available\":true,\"mock\":{mock},\"state\":{},\"detail\":{},\"state_for_s\":{},\
+            "\"available\":true,\"mock\":{mock},\"state\":{},\"detail\":{},\"state_for_s\":{},{busy_json}\
              \"holder\":{holder_str},\"owner\":{owner},\"waiting_jobs\":{waiting_jobs},\
              \"idle_s\":{idle_for_s},\"idle_for_s\":{idle_for_s},{idle_yield}\
              \"idle_release_s\":{},\"idle_park_s\":{},\
@@ -2884,6 +2890,14 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
     if cfg.card_queue.is_some() {
         // the queue's holder record and log are the queue's own: the live record writes neither
         crate::live_report::set_queue_member();
+    }
+    {
+        let weak = Arc::downgrade(&state);
+        crate::live_report::set_busy_on_change(Some(Arc::new(move || {
+            if let Some(st) = weak.upgrade() {
+                st.publish_engine_event();
+            }
+        })));
     }
     if let Some(cq) = &state.card {
         let weak = Arc::downgrade(&state);
@@ -6109,9 +6123,10 @@ fn run_prompt(
     // the fields every `request` event of this job starts with
     let req_base = |phase: &str, queued_ms: f64| {
         format!(
-            "\"type\":\"request\",\"job\":{req_num},\"phase\":{},\"background\":false,\
+            "\"type\":\"request\",\"job\":{req_num},\"id\":{},\"phase\":{},\"background\":false,\
              \"method\":{},\"greedy\":{is_greedy},\"prompt_tokens\":{n_prompt},\"images\":{n_images},\
              \"max_new\":{max_new},\"queued_ms\":{queued_ms:.1}",
+            jq(&req_id),
             jq(phase),
             jq(&method),
         )
@@ -6783,9 +6798,11 @@ fn run_prompt(
                         None
                     };
                     if let Some(rec) = rec {
-                        state.hub.publish(format!(
-                        "{{\"type\":\"live\",\"job\":{req_num},\"source\":\"engine\",\"record\":{rec}}}"
-                    ));
+                        let msg = format!(
+                            "{{\"type\":\"live\",\"job\":{req_num},\"source\":\"engine\",\"record\":{rec}}}"
+                        );
+                        state.slot.lock().unwrap().last_live_json = Some(msg.clone());
+                        state.hub.publish(msg);
                     }
                 }
             }
@@ -7207,7 +7224,7 @@ fn run_prompt(
             .and_then(|h| h.final_snapshot())
     });
     let final_live = format!(
-        "{{\"type\":\"live\",\"job\":{req_num},\"source\":\"engine\",\"record\":{}}}",
+        "{{\"type\":\"live\",\"job\":{req_num},\"final\":true,\"source\":\"engine\",\"record\":{}}}",
         readout::live_record_json(
             "decode",
             &method,

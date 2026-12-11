@@ -1448,7 +1448,12 @@ fn lane_traffic(eng: &Qwen4Engine, key: &Q4StepKey) -> crate::live_profile::Traf
     let Some(rt) = eng.lanes.as_ref() else {
         return crate::live_profile::Traffic::default();
     };
-    let gb = rt.family.graph(&eng.spec, eng.lmax, key, &eng.elf_hashes);
+    // Build the report-only traffic graph in stacked-expert form (`mme_wave = false`, matching
+    // single-stream `readout::spec_step`) so `Traffic::from_batched_graph` scales routed experts
+    // by `expected_expert_share` instead of charging 100% of 64-padded Wave MME sentinel slots.
+    let mut fam = rt.family.clone();
+    fam.mme_wave = false;
+    let gb = fam.graph(&eng.spec, eng.lmax, key, &eng.elf_hashes);
     let rows: Vec<u64> = match &key.0 {
         Q4StepKind::K0 { b, .. } => vec![1; *b as usize],
         Q4StepKind::Spec { widths, .. } => widths.clone(),
@@ -2180,6 +2185,9 @@ fn end_lane(eng: &mut Qwen4Engine, lane: usize, mut run: Run) {
         ttft_recipe_ms: run.ttft_recipe_ms,
         ..GenReport::default()
     };
+    if let (Some(sr), Some(pol)) = (eng.spec_rt.as_mut(), run.policy.take()) {
+        sr.cost = pol.into_cost();
+    }
     if live_alone(eng) {
         eng.live.end_request_with(if report.stopped_by_cancel {
             "cancelled"
@@ -2715,7 +2723,7 @@ fn land_k0(
 /// then reports to the step taps what each slot handed over. A slot whose lane handed nothing
 /// over gives no readout; its rows still come before the next slot's.
 fn land_spec(eng: &mut Qwen4Engine, runs: &mut [Option<Run>], l: &LaneLaunch, only_live: bool) -> Result<(), String> {
-    let em = spec_collect(eng, l)?;
+    let (em, em_ms) = spec_collect(eng, l)?;
     let before: Vec<Option<Handing>> = em.iter().map(|s| tap_before(eng, runs, s.lane)).collect();
     let taps: Vec<(usize, u64, Vec<i32>)> = if eng.insight.is_some() {
         em.iter().map(|s| (s.lane, s.rows, s.emitted.clone())).collect()
@@ -2727,7 +2735,7 @@ fn land_spec(eng: &mut Qwen4Engine, runs: &mut [Option<Run>], l: &LaneLaunch, on
     } else {
         em
     };
-    apply_spec(eng, runs, landing, &l.key)?;
+    apply_spec(eng, runs, landing, l, em_ms)?;
     if taps.is_empty() {
         return Ok(());
     }
@@ -2746,6 +2754,7 @@ fn lane_rows_of(
     stepping: &[usize],
     runs: &[Option<Run>],
     cursor_of: &dyn Fn(usize) -> u64,
+    pending_k: Option<u64>,
 ) -> Vec<(usize, u64)> {
     let rt = eng.lanes.as_ref().expect("lanes");
     let (narrow, wide) = rt.family.rows();
@@ -2757,6 +2766,8 @@ fn lane_rows_of(
         .is_some_and(Q4LaneDraftCfg::has_gate);
     let planned_widths = rt.family.slot_widths_for(stepping.len() as u64);
     let run = |l: usize| runs[l].as_ref().expect("decoding lane");
+    let pending_slice = pending_k.map(|k| [k]);
+    let pending: &[u64] = pending_slice.as_ref().map_or(&[], |p| &p[..]);
     let select_rows = |r: &Run, cursor: u64, unpinned_agree: bool| -> u64 {
         let (go_wide, nk, wk) = if let Some(pin) = r.params.spec_k.or(r.params.force_draft_k) {
             (false, pin, pin)
@@ -2779,11 +2790,80 @@ fn lane_rows_of(
             .iter()
             .map(|&l| {
                 let r = run(l);
-                (l, select_rows(r, cursor_of(l), r.agree))
+                let cursor = cursor_of(l);
+                let rows = if stepping.len() == 1
+                    && r.params.spec_k.or(r.params.force_draft_k).is_none()
+                    && planned_widths.len() > 2
+                {
+                    let room = eng.lmax.saturating_sub(cursor).min(wide);
+                    let wk = r
+                        .policy_wide
+                        .as_ref()
+                        .map_or(wide_k, |pw| pw.choose_with_pending(room, pending))
+                        .max(narrow_k);
+                    crate::core::qwen4::gate_slot_rows(
+                        r.agree,
+                        narrow_k,
+                        wk,
+                        &planned_widths,
+                        wide,
+                        cursor,
+                        eng.lmax,
+                    )
+                } else {
+                    select_rows(r, cursor, r.agree)
+                };
+                (l, rows)
             })
             .collect();
         out.sort_by(|a, b| b.1.cmp(&a.1));
         return out;
+    }
+
+    // Solo decoding lane (`b == 1`): use the full per-width `WidthPolicy` across every compiled
+    // width (`K = 1, 3, 7`), matching the solo engine instead of collapsing to binary narrow/wide.
+    if stepping.len() == 1 {
+        let l = stepping[0];
+        let r = run(l);
+        let cursor = cursor_of(l);
+        if let Some(pin) = r.params.spec_k.or(r.params.force_draft_k) {
+            let rows = crate::core::qwen4::gate_slot_rows(
+                false,
+                pin,
+                pin,
+                &planned_widths,
+                wide,
+                cursor,
+                eng.lmax,
+            );
+            return vec![(l, rows)];
+        }
+        if let Some(p) = r.policy.as_ref() {
+            let room = eng.lmax.saturating_sub(cursor).min(wide);
+            let chosen_k = p.choose_with_pending(room, pending);
+            let rows = if chosen_k > 0 {
+                crate::core::qwen4::gate_slot_rows(
+                    false,
+                    chosen_k,
+                    chosen_k,
+                    &planned_widths,
+                    wide,
+                    cursor,
+                    eng.lmax,
+                )
+            } else {
+                crate::core::qwen4::gate_slot_rows(
+                    false,
+                    narrow_k,
+                    wide_k,
+                    &planned_widths,
+                    wide,
+                    cursor,
+                    eng.lmax,
+                )
+            };
+            return vec![(l, rows)];
+        }
     }
 
     let b = stepping.len() as u64;
@@ -2921,7 +3001,10 @@ struct CollectedSlot {
     agree: Option<bool>,
 }
 
-fn spec_collect(eng: &mut Qwen4Engine, l: &LaneLaunch) -> Result<Vec<CollectedSlot>, String> {
+fn spec_collect(
+    eng: &mut Qwen4Engine,
+    l: &LaneLaunch,
+) -> Result<(Vec<CollectedSlot>, Option<f64>), String> {
     {
         let rt = eng.lanes.as_ref().expect("lanes");
         match rt.events.get(l.event) {
@@ -2988,17 +3071,25 @@ fn spec_collect(eng: &mut Qwen4Engine, l: &LaneLaunch) -> Result<Vec<CollectedSl
 
     let rt = eng.lanes.as_mut().expect("lanes");
     rt.timing.end(l.t0, l.launched, synced);
+    let mut step_ms = None;
     if let Some((a, b)) = rt.events.get(l.event) {
         if let Ok(ns) = DeviceEvent::elapsed_ns(a, b) {
-            let wide = l
-                .lanes
-                .iter()
-                .filter(|&&(_, t)| t > rt.family.rows().0)
-                .count() as u64;
-            rt.widths.observe(l.lanes.len() as u64, l.nch, wide, ns as f64 / 1e6);
+            let ms = ns as f64 / 1e6;
+            step_ms = Some(ms);
+            let (narrow, wide_rows) = rt.family.rows();
+            if l.lanes.iter().all(|&(_, t)| t == narrow || t == wide_rows) {
+                let wide = l.lanes.iter().filter(|&&(_, t)| t == wide_rows).count() as u64;
+                rt.widths.observe(l.lanes.len() as u64, l.nch, wide, ms);
+            }
         }
     }
-    Ok(out)
+    if step_ms.is_none() {
+        let wall_ms = (synced - l.launched).as_secs_f64() * 1e3;
+        if wall_ms > 0.0 {
+            step_ms = Some(wall_ms);
+        }
+    }
+    Ok((out, step_ms))
 }
 
 fn step_parities(runs: &mut [Option<Run>], stepped: &[usize]) {
@@ -3017,8 +3108,13 @@ fn apply_spec(
     eng: &mut Qwen4Engine,
     runs: &mut [Option<Run>],
     collected: Vec<CollectedSlot>,
-    launched: &Q4StepKey,
+    launched: &LaneLaunch,
+    step_ms: Option<f64>,
 ) -> Result<(), String> {
+    let solo_ms = matches!(&launched.key.0, Q4StepKind::Spec { widths, .. } if widths.len() == 1)
+        .then_some(step_ms)
+        .flatten()
+        .filter(|&m| m > 0.0);
     let stepped: Vec<usize> = collected.iter().map(|s| s.lane).collect();
     // the launch's totals over its lanes, for the live record (report-only)
     let (mut live_emitted, mut live_drafted, mut live_kept) = (0u64, 0u64, 0u64);
@@ -3055,11 +3151,19 @@ fn apply_spec(
         live_kept += kept;
         if drafted > 0 {
             if let Some(p) = run.policy.as_mut() {
-                p.observe(drafted, kept as usize, 0.0);
+                if let Some(ms) = solo_ms {
+                    p.observe(drafted, kept as usize, ms);
+                } else {
+                    p.observe_acceptance(drafted, kept as usize);
+                }
             }
             if let Some(pw) = run.policy_wide.as_mut() {
                 if rows > eng.lanes.as_ref().expect("lanes").family.rows().0 {
-                    pw.observe(drafted, kept as usize, 0.0);
+                    if let Some(ms) = solo_ms {
+                        pw.observe(drafted, kept as usize, ms);
+                    } else {
+                        pw.observe_acceptance(drafted, kept as usize);
+                    }
                 }
             }
         }
@@ -3082,12 +3186,14 @@ fn apply_spec(
     }
     step_parities(runs, &stepped);
     if landed {
-        eng.live.step_with(
+        eng.live.step_timed_with(
             live_emitted,
             live_drafted,
             live_kept,
-            lane_traffic_key(launched),
-            || lane_traffic(eng, launched),
+            launched.t0,
+            launched.launched,
+            lane_traffic_key(&launched.key),
+            || lane_traffic(eng, &launched.key),
         );
     }
     Ok(())
@@ -3167,7 +3273,9 @@ fn spec_group_step(
             );
         let next = if can_queue {
             let lanes: Vec<usize> = a.lanes.iter().map(|&(l, _)| l).collect();
-            let with_rows: Vec<(usize, u64)> = lane_rows_of(eng, &lanes, runs, &|l| bound[&l])
+            let pending_k = (a.lanes.len() == 1).then(|| a.lanes[0].1.saturating_sub(1));
+            let with_rows: Vec<(usize, u64)> =
+                lane_rows_of(eng, &lanes, runs, &|l| bound[&l], pending_k)
                 .into_iter()
                 .filter(|&(_, w)| w > 1)
                 .collect();
@@ -3202,9 +3310,13 @@ fn spec_group_step(
         return Ok(());
     }
 
-    let planned = lane_rows_of(eng, group, runs, &|l| {
-        runs[l].as_ref().expect("decoding lane").cursor
-    });
+    let planned = lane_rows_of(
+        eng,
+        group,
+        runs,
+        &|l| runs[l].as_ref().expect("decoding lane").cursor,
+        None,
+    );
     let with_rows: Vec<(usize, u64)> = planned.iter().copied().filter(|&(_, w)| w > 1).collect();
     let tail: Vec<usize> = planned
         .into_iter()

@@ -6,6 +6,7 @@ import { renderMarkdown } from '../lib/markdown.js';
 import { Readout, WarmUp } from './readout.js';
 import { useFollow } from './follow.js';
 import { methodInfo, familyAt, liveStats, finalStats, stepsFromSamples, fmtInt, fmt1, fmt2, fmtMs, fmtPct, fmtBytes, reuseSource } from '../lib/stats.js';
+import { busyInfo } from '../lib/card.js';
 import { requestSections } from '../lib/model.js';
 import { parseArgs, endNotice } from '../lib/stream.js';
 import { splitContent, hasA2ui, readUserTurn, actionLabel } from '../lib/a2ui.js';
@@ -252,7 +253,13 @@ export const AssistantMessage = memo(function AssistantMessage({ m, sib, act, li
           ${overflow && !isNode && g.error.canCompact !== false && act.compactRetry ? html`<div class="err-actions"><button class="btn primary" disabled=${busy} onClick=${() => act.compactRetry(m.id)}><${Icon} name="compact" />Compact and retry</button></div>` : null}</div>` : null}
         ${!liveSeg && endNotice(g, sum) ? html`<div class="notice">${endNotice(g, sum)}</div>` : null}`;
     })}
-    ${waiting && !view.settings.telemetry ? (view.engineReady ? html`<div class="notice"><span class="dot warn pulse" style="display:inline-block;margin-right:8px"></span>Prefilling ${live.progressText || ''}</div>` : html`<${WarmUp} engine=${view.engine} receivedAt=${view.engineAt} now=${view.now} />`) : null}
+    ${waiting && !view.settings.telemetry ? (() => {
+      if (!view.engineReady) return html`<${WarmUp} engine=${view.engine} receivedAt=${view.engineAt} now=${view.now} />`;
+      const bi = busyInfo(view.engine, view.engineAt, view.now);
+      return bi
+        ? html`<div class="notice"><span class="dot warn pulse" style="display:inline-block;margin-right:8px"></span>${bi.headline}: ${bi.recipe} · ${fmtInt(bi.elapsed)} s (cached once built)</div>`
+        : html`<div class="notice"><span class="dot warn pulse" style="display:inline-block;margin-right:8px"></span>Prefilling ${live.progressText || ''}</div>`;
+    })() : null}
     ${isNode ? null : html`<${GhostLine} segs=${all} />`}
     ${!isLive && lastDone ? html`<${StatsLine} s=${lastDone.stats} nCtx=${isNode ? 0 : view.nCtx} info=${methodOf(lastDone)} open=${roOpen} onToggle=${() => setOpenRo(!roOpen)} />` : null}
     ${!isLive && roOpen && passes.length ? (() => {
@@ -282,14 +289,20 @@ export const AssistantMessage = memo(function AssistantMessage({ m, sib, act, li
 });
 
 // The prompt is being read (prefill): shown in the docked readout's box until the first token.
-function PrefillWait({ seg, text }) {
+// When the engine is compiling a missing Synapse recipe on host CPU, say so explicitly instead of
+// looking frozen on "Reading the prompt".
+function PrefillWait({ seg, text, engine, receivedAt, now }) {
+  const bi = busyInfo(engine, receivedAt, now);
   const p = seg && seg.progress;
-  const pct = p && p.total > 0 ? Math.min(100, (100 * p.processed) / p.total) : null;
+  const pct = !bi && p && p.total > 0 ? Math.min(100, (100 * p.processed) / p.total) : null;
+  const head = bi ? bi.headline : 'Reading the prompt';
+  const body = bi ? bi.body : 'The engine prefills the whole prompt before it writes the first token; the numbers start with that token.';
+  const foot = bi ? `${bi.recipe} · ${fmtInt(bi.elapsed)} s${text ? ` · ${text}` : ''}` : (text || 'sending');
   return html`<section class="warm" role="status" aria-live="polite">
-    <div class="warm-head"><span class="dot warn pulse"></span>Reading the prompt</div>
-    <p>The engine prefills the whole prompt before it writes the first token; the numbers start with that token.</p>
+    <div class="warm-head"><span class="dot warn pulse"></span>${head}</div>
+    <p>${body}</p>
     <div class=${cx('progress', pct == null && 'indet')}><div style=${pct == null ? '' : `width:${pct}%`}></div></div>
-    <div class="mono">${text || 'sending'}</div>
+    <div class="mono">${foot}</div>
   </section>`;
 }
 
@@ -306,7 +319,8 @@ export function LiveDock({ live, m, view, collapsed, onToggle }) {
   const steps = stepsFromSamples(seg.samples || []);
   const pre = live.phase === 'sending' || live.phase === 'prefill';
   const warm = pre && !view.engineReady;
-  const phase = warm ? 'waiting' : live.phase;
+  const bi = pre && !warm ? busyInfo(view.engine, view.engineAt, view.now) : null;
+  const phase = warm ? 'waiting' : bi ? (bi.kind === 'compile' ? 'compiling' : 'busy') : live.phase;
   const toggle = html`<button class="icon-btn ro-toggle" title=${collapsed ? 'Show the full readout' : 'Shrink the readout to one line'}
     aria-label=${collapsed ? 'Show the full readout' : 'Shrink the readout to one line'} aria-expanded=${!collapsed} onClick=${onToggle}><${Icon} name=${collapsed ? 'up' : 'down'} /></button>`;
   if (collapsed) {
@@ -314,13 +328,13 @@ export function LiveDock({ live, m, view, collapsed, onToggle }) {
     const elapsed = e.state ? (e.state_for_s || 0) + Math.max(0, (view.now - (view.engineAt || view.now)) / 1000) : 0;
     const fam = info.maxTok === 1 ? 'none' : familyAt(info, Math.max(0, steps.length - 1), live.switchStep);
     return html`<div class="dock collapsed"><div class="dock-line" role="status" aria-label="Engine readout">
-      ${pre ? html`<span class="dot warn pulse"></span><span class="what">${warm ? `${WAIT_TEXT[e.state] || e.state || 'sending'} · ${fmtInt(elapsed)} s` : `reading the prompt${live.progressText ? ` · ${live.progressText}` : ''}`}</span>`
+      ${pre ? html`<span class="dot warn pulse"></span><span class="what">${warm ? `${WAIT_TEXT[e.state] || e.state || 'sending'} · ${fmtInt(elapsed)} s` : bi ? `${bi.headline.toLowerCase()} (${bi.recipe}) · ${fmtInt(bi.elapsed)} s` : `reading the prompt${live.progressText ? ` · ${live.progressText}` : ''}`}</span>`
         : html`<span class="what nums"><span class="meth"><span class=${`dot ${fam}`}></span>${info.short || info.label}<span class="sw">${live.switchStep != null && live.switchStep >= 0 ? ' → MTP tree' : ''}</span></span>
           <span><b>${fmt1(st.tps)}</b> tok/s</span>${info.maxTok === 1 ? html`<span><b>${st.msPerStep ? fmt1(st.msPerStep) : '–'}</b> ms/step</span>` : html`<span><b>${fmt2(st.perStep)}</b> tok/step</span><span class="acc">accept <b>${fmtPct(st.accept)}</b></span>`}</span>`}
       <span class="grow"></span><span class="ro-phase">${phase}</span>${toggle}
     </div></div>`;
   }
-  const cover = warm ? html`<${WarmUp} engine=${view.engine} receivedAt=${view.engineAt} now=${view.now} />` : pre ? html`<${PrefillWait} seg=${seg} text=${live.progressText} />` : null;
+  const cover = warm ? html`<${WarmUp} engine=${view.engine} receivedAt=${view.engineAt} now=${view.now} />` : pre ? html`<${PrefillWait} seg=${seg} text=${live.progressText} engine=${view.engine} receivedAt=${view.engineAt} now=${view.now} />` : null;
   return html`<div class="dock"><${Readout} mode="live" st=${st} info=${info} switchStep=${live.switchStep} rec=${live.rec} steps=${steps}
     sampling=${samplingOf(seg, snap)} note=${methodNoteOf(seg, snap)} precision=${view.precision} phase=${phase} themeKey=${view.themeKey} mock=${view.mock} tool=${toggle} cover=${cover}
     desc=${view.desc} sec=${requestSections(seg.gaudium, live.sections)} wf=${view.waterfall} /></div>`;

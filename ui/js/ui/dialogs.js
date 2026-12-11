@@ -5,6 +5,7 @@ import { Icon } from './icons.js';
 import { methodInfo, greedyOnly, fmtInt, fmt1, fmtGBs } from '../lib/stats.js';
 import { methodPickLabel } from '../lib/methods.js';
 import { placementOf, drafterNames } from '../lib/model.js';
+import { busyInfo } from '../lib/card.js';
 import { WaterfallPanel } from './readout.js';
 import { uid } from '../lib/tree.js';
 import { ghostOffered } from '../lib/ghost.js';
@@ -174,16 +175,18 @@ export function CardDialog({ engine, hello, live, waterfall, onClose, onAction, 
   const prof = live && live.record && live.record.profile;
   const st = e.state || 'unknown';
   const elapsed = (e.state_for_s || 0) + Math.max(0, (now - (engineAt || now)) / 1000);
-  const label = { ready: 'Ready', parked: 'Parked: the card is free for other jobs', queued: 'Waiting for the card', loading: 'Warming up the card', stopping: 'Stopping', failed: 'Failed' }[st] || st;
-  const cls = st === 'ready' ? 'ok' : st === 'failed' ? 'bad' : 'warn';
+  const bi = busyInfo(engine, engineAt, now);
+  const label = bi && st === 'ready' ? `${bi.headline}: ${bi.recipe}` : ({ ready: 'Ready', parked: 'Parked: the card is free for other jobs', queued: 'Waiting for the card', loading: 'Warming up the card', stopping: 'Stopping', failed: 'Failed' }[st] || st);
+  const cls = bi && st === 'ready' ? 'warn' : st === 'ready' ? 'ok' : st === 'failed' ? 'bad' : 'warn';
   return html`<${Dialog} title="Engine & Model" onClose=${onClose} narrow foot=${e.available ? html`
       <button class="btn" onClick=${() => onAction(e.hold ? 'unhold' : 'hold')} title="Hold: keep the card while idle, even when other jobs wait">${e.hold ? 'Stop holding' : 'Hold the card'}</button>
       ${st === 'ready' ? html`<button class="btn" onClick=${() => onAction('release')} title="Free the card now; the next message takes it again">Release the card</button>` : null}
       ${st === 'parked' || st === 'failed' ? html`<button class="btn primary" onClick=${() => onAction('start')}>Start the engine</button>` : null}` : null}>
-    <div class="card-state"><span class=${cx('dot', cls, (st === 'queued' || st === 'loading') && 'pulse')}></span>${label}</div>
-    <p class="notice" style="margin:0">${e.mock ? 'Mock engine (--mock-engine): a fixed reply streamed through the real server; no model runs and no card is used.' : `The engine gives the card to other jobs after ${Math.round(e.idle_yield_s || 60)} s idle while one waits${(e.expected_ready_s || e.last_start_to_ready_s) ? `, and takes about ${Math.round(e.expected_ready_s || e.last_start_to_ready_s)} s to come back (this model, measured at its last start)` : ''}.`}</p>
+    <div class="card-state"><span class=${cx('dot', cls, (st === 'queued' || st === 'loading' || !!bi) && 'pulse')}></span>${label}</div>
+    <p class="notice" style="margin:0">${bi ? bi.body : e.mock ? 'Mock engine (--mock-engine): a fixed reply streamed through the real server; no model runs and no card is used.' : `The engine gives the card to other jobs after ${Math.round(e.idle_yield_s || 60)} s idle while one waits${(e.expected_ready_s || e.last_start_to_ready_s) ? `, and takes about ${Math.round(e.expected_ready_s || e.last_start_to_ready_s)} s to come back (this model, measured at its last start)` : ''}.`}</p>
     <div class="card-sec"><h3>Card</h3><dl class="kv">
       <dt>state</dt><dd>${st} for ${fmtInt(elapsed)} s${e.detail ? ` · ${e.detail}` : ''}</dd>
+      ${bi ? html`<dt>${bi.kind === 'compile' ? 'compiling' : 'host work'}</dt><dd>${bi.recipe} · ${fmtInt(bi.elapsed)} s${bi.kind === 'compile' ? ' (cached on disk once done)' : ''}</dd>` : null}
       <dt>holder</dt><dd>${e.holder || 'nobody'}${e.owner && e.holder === e.owner ? ' (this server)' : ''}</dd>
       <dt>queue</dt><dd>${e.waiting_jobs != null ? `${e.waiting_jobs} other job(s) waiting` : '–'}</dd>
       <dt>warm-up</dt><dd>${e.last_warmup_s != null ? `${fmt1(e.last_warmup_s)} s, card taken to ready (last start)` : `about ${Math.round(e.expected_ready_s || 36)} s`}</dd>

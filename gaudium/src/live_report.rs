@@ -129,6 +129,7 @@ static PROGRESS_AT_MS: AtomicU64 = AtomicU64::new(0);
 /// Process-wide: the operations running now ([`busy`]), by start order: id -> (start, what).
 static BUSY: Mutex<BTreeMap<u64, (f64, String)>> = Mutex::new(BTreeMap::new());
 static BUSY_SEQ: AtomicU64 = AtomicU64::new(0);
+static BUSY_ON_CHANGE: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
 
 fn wall_now_s() -> f64 {
     SystemTime::now()
@@ -159,15 +160,41 @@ fn oldest_busy() -> Option<(f64, String)> {
         .cloned()
 }
 
+/// The oldest long operation running now in this process, as `(elapsed_secs, what)`.
+pub fn current_busy() -> Option<(u64, String)> {
+    let (since, what) = oldest_busy()?;
+    let elapsed = (wall_now_s() - since).max(0.0).round() as u64;
+    Some((elapsed, what))
+}
+
+/// Registers a callback invoked whenever a [`busy`] operation begins or ends (after releasing
+/// the internal busy table lock). Pass `None` to clear.
+pub fn set_busy_on_change(cb: Option<Arc<dyn Fn() + Send + Sync>>) {
+    *BUSY_ON_CHANGE.lock().unwrap_or_else(|e| e.into_inner()) = cb;
+}
+
+fn notify_busy_changed() {
+    let cb = BUSY_ON_CHANGE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(cb) = cb {
+        cb();
+    }
+}
+
 /// Marks a long operation (a recipe compile) as running until the guard drops: the records show
 /// `busy_since` and `busy` meanwhile, and its end counts as progress. A watchdog outside the
 /// process uses it to tell one operation that runs far too long from an engine that is working.
 #[must_use = "the operation counts as running only while the guard lives"]
 pub fn busy(what: impl Into<String>) -> BusyGuard {
     let id = BUSY_SEQ.fetch_add(1, Ordering::Relaxed);
-    BUSY.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(id, (wall_now_s(), what.into()));
+    {
+        BUSY.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, (wall_now_s(), what.into()));
+    }
+    notify_busy_changed();
     BusyGuard { id }
 }
 
@@ -178,10 +205,13 @@ pub struct BusyGuard {
 
 impl Drop for BusyGuard {
     fn drop(&mut self) {
-        BUSY.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.id);
+        {
+            BUSY.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.id);
+        }
         note_progress();
+        notify_busy_changed();
     }
 }
 
@@ -794,6 +824,40 @@ impl LiveReporter {
     /// this call consumes (built once per `key`, see [`lane_key`], then reused). Used in place of
     /// a [`LaunchModel`], whose key (drafts and position of one stream) cannot name a batched
     /// launch. A launch mark left pending is dropped: this launch was not marked.
+    /// Records a decode launch whose start (`begin`) and submission (`submitted`) instants were
+    /// captured on the launch object itself (supports async queue-ahead without colliding on the
+    /// single-slot `launch_begin`/`launch_submitted` markers).
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_timed_with(
+        &self,
+        emitted: u64,
+        drafted: u64,
+        accepted: u64,
+        begin: Instant,
+        submitted: Instant,
+        key: u64,
+        build: impl FnOnce() -> Traffic,
+    ) {
+        let Some(s) = &self.shared else {
+            note_progress();
+            return;
+        };
+        let tr = cached_traffic(s, key, build);
+        {
+            let mut st = s.state.lock().unwrap();
+            let tb = begin.saturating_duration_since(st.origin).as_secs_f64();
+            let ts = submitted
+                .saturating_duration_since(st.origin)
+                .as_secs_f64()
+                .max(tb);
+            st.t_launch_begin = Some(tb);
+            st.t_launch_submitted = Some(ts);
+            st.cur_traffic = Some((key, Arc::clone(&tr)));
+            st.profile_auto = true;
+        }
+        self.step_traffic(emitted, drafted, accepted, Some((key, tr)));
+    }
+
     pub fn step_with(
         &self,
         emitted: u64,
@@ -1395,14 +1459,19 @@ impl State {
         if let Some(tb) = self.t_launch_begin.take() {
             let ts = self.t_launch_submitted.take().unwrap_or(tb);
             let prev = self.t_prev_tokens;
+            // For queue-ahead launches submitted before the previous launch landed on the host
+            // (`tb < prev`), the device could not begin this launch until `prev`; clamping keeps
+            // `dev_ms + gap_ms == wall_ms` and prevents pipelined steps from inflating `dev_ms`.
+            let dev_start = prev.map_or(tb, |p| tb.max(p));
+            let wait_start = prev.map_or(ts, |p| ts.max(p));
             self.timeline.add(LaunchSample {
                 t_s: t,
                 wall_ms: (t - prev.unwrap_or(tb)) * 1e3,
-                dev_ms: (t - tb) * 1e3,
+                dev_ms: ((t - dev_start) * 1e3).max(0.0),
                 gap_ms: prev.map(|p| ((tb - p) * 1e3).max(0.0)),
                 enqueue_us: (ts - tb) * 1e6,
                 launch_us: (ts - tb) * 1e6,
-                wait_ms: (t - ts) * 1e3,
+                wait_ms: ((t - wait_start) * 1e3).max(0.0),
                 marked: true,
                 traffic: self.cur_traffic.as_ref().map(|c| Arc::clone(&c.1)),
             });
@@ -2144,7 +2213,13 @@ mod tests {
         assert!(p1 > p0, "a phase change is progress ({p1} > {p0})");
 
         // while operations run, the record names the oldest one; its end is progress
+        let hook_hits = Arc::new(AtomicU64::new(0));
+        let hook_hits_c = Arc::clone(&hook_hits);
+        set_busy_on_change(Some(Arc::new(move || {
+            hook_hits_c.fetch_add(1, Ordering::Relaxed);
+        })));
         let outer = busy("compile recipe g_live_test_outer");
+        assert_eq!(current_busy().map(|(_, w)| w).as_deref(), Some("compile recipe g_live_test_outer"));
         thread::sleep(Duration::from_millis(20));
         let inner = busy("compile recipe g_live_test_inner");
         rep.set_notes("x"); // no write of its own: the next forced write shows the busy fields
@@ -2157,6 +2232,7 @@ mod tests {
             "the oldest operation is shown"
         );
         drop(outer);
+        assert_eq!(current_busy().map(|(_, w)| w).as_deref(), Some("compile recipe g_live_test_inner"));
         rep.set_model("m");
         let v = read_record(&path);
         assert_eq!(st(&v, "busy").as_deref(), Some("compile recipe g_live_test_inner"));
@@ -2164,6 +2240,9 @@ mod tests {
         let before_end = f(&v, "progress_at").unwrap();
         thread::sleep(Duration::from_millis(20));
         drop(inner);
+        assert!(current_busy().is_none());
+        set_busy_on_change(None);
+        assert!(hook_hits.load(Ordering::Relaxed) >= 4, "busy hook fires on start and drop");
         rep.set_model("m");
         let v = read_record(&path);
         assert!(v.get("busy_since").is_none() && v.get("busy").is_none(), "nothing runs");
@@ -2955,6 +3034,54 @@ mod tests {
             let h = fs::read_to_string(root.join("holder")).unwrap();
             assert!(h.contains("note=Qwen3.8-27B"), "{h}");
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn step_timed_with_records_busy_pct_and_clamps_queue_ahead() {
+        let root = env::temp_dir().join(format!("gaudium_live_timed_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("live");
+        fs::create_dir_all(&dir).unwrap();
+        let rep = LiveReporter::in_dir(&dir, "gaudium-rust", "v0.1", "engine", false);
+        let path = rep.path().unwrap().to_path_buf();
+        rep.begin_request(16, "dflash2 K=1,3,7 FP8 greedy", "");
+        rep.first_token(Some(10.0), 1);
+
+        let mk_tr = || {
+            let mut tr = Traffic::default();
+            tr.read = 6_000_000_000.0;
+            tr.bytes[0][0] = 6_000_000_000.0;
+            tr
+        };
+
+        // Step 1: non-overlapped launch (host gap before begin).
+        thread::sleep(Duration::from_millis(5));
+        let t0_a = Instant::now();
+        let sub_a = Instant::now();
+        thread::sleep(Duration::from_millis(10));
+        // Pretend Step 2 was queued ahead while Step 1 was still running.
+        let t0_b = Instant::now();
+        let sub_b = Instant::now();
+        thread::sleep(Duration::from_millis(5));
+        rep.step_timed_with(2, 1, 1, t0_a, sub_a, lane_key(&1u64), mk_tr);
+
+        // Step 2 lands after Step 1 even though t0_b < prev.
+        thread::sleep(Duration::from_millis(10));
+        rep.step_timed_with(2, 1, 1, t0_b, sub_b, lane_key(&1u64), mk_tr);
+        rep.end_request();
+
+        let v = read_record(&path);
+        let prof = v.get("profile").expect("profile block present");
+        let step_ms = prof.get("step_ms").and_then(|x| x.as_f64()).expect("step_ms");
+        let dev_ms = prof.get("dev_ms").and_then(|x| x.as_f64()).expect("dev_ms");
+        let busy_pct = prof
+            .get("busy_pct")
+            .and_then(|x| x.as_f64())
+            .expect("busy_pct");
+        assert!(dev_ms > 0.0 && dev_ms <= step_ms + 0.05, "dev_ms={dev_ms} step_ms={step_ms}");
+        assert!(busy_pct > 0.0 && busy_pct <= 100.0, "busy_pct={busy_pct}");
+        drop(rep);
         let _ = fs::remove_dir_all(&root);
     }
 }

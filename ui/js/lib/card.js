@@ -14,3 +14,34 @@ export function queueLine(engine) {
 }
 
 function fmtWait(s) { return s < 90 ? `${Math.round(s)} s` : `${Math.round(s / 60)} min`; }
+
+// Long host operation currently running in the engine process (`busy` / `busy_for_s` of the engine
+// record, e.g. `compile recipe g_q4_pf_gdn_mme_T1024_fp8`). Null when nothing is busy.
+export function busyInfo(engine, receivedAt = 0, now = receivedAt) {
+  const raw = engine && typeof engine.busy === 'string' ? engine.busy.trim() : '';
+  if (!raw) return null;
+  const delta = receivedAt && now > receivedAt ? (now - receivedAt) / 1000 : 0;
+  const elapsed = Math.max(0, (Number(engine.busy_for_s) || 0) + delta);
+  const m = raw.match(/^compile recipe\s+(.+)$/i);
+  if (m) {
+    const recipe = m[1].trim();
+    return {
+      kind: 'compile',
+      raw,
+      recipe,
+      elapsed,
+      headline: 'Compiling missing recipe',
+      short: `compiling ${recipe}`,
+      body: `Building a missing Synapse recipe on the host CPU (${recipe}). First-time recipes can take several minutes; once built it is cached on disk and prefill resumes automatically.`,
+    };
+  }
+  return {
+    kind: 'busy',
+    raw,
+    recipe: raw,
+    elapsed,
+    headline: 'Working on the host',
+    short: raw,
+    body: `Host operation running (${raw}). The card resumes automatically once it finishes.`,
+  };
+}

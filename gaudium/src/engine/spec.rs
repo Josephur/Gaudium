@@ -331,6 +331,18 @@ impl WidthPolicy {
         stats.expected_tokens(&self.shapes[i])
     }
 
+    /// Records acceptance for `k` drafts without touching the latency model (used when a
+    /// multi-lane launch time cannot be attributed to a single lane's width).
+    pub fn observe_acceptance(&mut self, k: u64, accepted: usize) {
+        if let Some(i) = self.shapes.iter().position(|s| s.spine() as u64 == k) {
+            self.stats.observe(&self.shapes[i], accepted, accepted);
+            let tested = (k as usize).min(accepted + 1);
+            for (j, age) in self.age.iter_mut().enumerate().skip(1) {
+                *age = if j <= tested { 0 } else { *age + 1 };
+            }
+        }
+    }
+
     /// A step verified `k` drafts, the first `accepted` of them were right, and it took `ms`.
     pub fn observe(&mut self, k: u64, accepted: usize, ms: f64) {
         if let Some(i) = self.shapes.iter().position(|s| s.spine() as u64 == k) {
@@ -5241,5 +5253,32 @@ mod tests {
         // Out-of-range chunks are always refused.
         assert!(!step_chunk_eager(0, 64, true, true));
         assert!(!step_chunk_eager(65, 64, true, true));
+    }
+
+    #[test]
+    fn width_policy_k137_selects_middle_width_and_observe_acceptance_preserves_cost() {
+        let mut p = WidthPolicy::new(&[1, 3, 7]);
+        // Time each width with realistic Qwen4-35B-A3B-FP8 Wave MME latencies:
+        // K=1 (~11.3 ms), K=3 (~12.6 ms), K=7 (~17.0 ms), ~55% per-position acceptance.
+        for _ in 0..WidthPolicy::MIN_TIMED {
+            p.observe(7, 1, 17.0);
+            p.observe(3, 1, 12.6);
+            p.observe(1, 1, 11.3);
+        }
+        // Multi-lane acceptance observations must never corrupt measured solo step costs.
+        for step in 0..20 {
+            let acc = if step % 2 == 0 { 2 } else { 1 };
+            p.observe_acceptance(3, acc);
+        }
+        // At ~55% acceptance, K=3 (~1.95 tok / 12.6 ms = 0.155 tok/ms) beats both
+        // K=1 (~1.55 / 11.3 = 0.137) and K=7 (~2.15 / 17.0 = 0.126).
+        assert_eq!(p.choose(8), 3, "mid-acceptance should pick K=3 instead of clamping to K=1");
+        // If observe_acceptance had written 0.0 ms into cost, K=3's timed cost would have dropped.
+        let cost = p.into_cost();
+        assert!(
+            cost.measured["chain3"].0 >= 12.0,
+            "observe_acceptance must not overwrite solo latency with 0.0: {:?}",
+            cost.measured
+        );
     }
 }
