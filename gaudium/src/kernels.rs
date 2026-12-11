@@ -297,6 +297,8 @@ const STATIC_ELF_VARS: &[(&str, &str)] = &[
     ("GAUDIUM_GAARGMAX_ELF", "ga_argmax_gaudi2.o"),
     ("GAUDIUM_GALNORM_ELF", "ga_lnorm_gaudi2.o"),
     ("GAUDIUM_GARMSNORM_ELF", "ga_rmsnorm_gaudi2.o"),
+    // activation steering (libgaudium_sr.so)
+    ("GAUDIUM_STEER_ELF", "steer_gaudi2.o"),
     // Misc utility / test kernels
     ("GAUDIUM_RMW_ELF", "rmw_add_gaudi2.o"),
     ("GAUDIUM_VTEST_ELF", "vtest_f32_gaudi2.o"),
@@ -409,6 +411,12 @@ pub const INKLING2_GLUE: &str = "libgaudium_ik.so";
 /// Glue plugin of the speculation kernels added after the step glue (`kernels/glue/sp_glue.cpp`).
 pub const SPEC_GLUE: &str = "libgaudium_sp.so";
 
+/// Glue plugin of the activation-steering kernel (`kernels/glue/sr_glue.cpp`).
+pub const STEER_GLUE: &str = "libgaudium_sr.so";
+
+/// The steering kernel's ELF variable (`kernels/tpc/steer_gaudi2.c`).
+pub const STEER_ELF: &str = "GAUDIUM_STEER_ELF";
+
 /// Glue plugin of the Wave MME routed-MoE kernels (`kernels/glue/mme_glue.cpp`).
 pub const MME_GLUE: &str = "libgaudium_mme.so";
 
@@ -459,6 +467,10 @@ impl KernelEnv {
         let sp_glue = kernels_dir.join(SPEC_GLUE);
         if sp_glue.is_file() {
             gc_parts.push(sp_glue.to_string_lossy().into_owned());
+        }
+        let sr_glue = kernels_dir.join(STEER_GLUE);
+        if sr_glue.is_file() {
+            gc_parts.push(sr_glue.to_string_lossy().into_owned());
         }
         let mme_glue = kernels_dir.join(MME_GLUE);
         if mme_glue.is_file() {
