@@ -5,6 +5,7 @@
 import Base
 import nat_lemmas.bend as L
 import lemmas.bend as G
+import mme_wave.bend as MW
 
 # ============================================================================
 # 1. Helper lemmas (erased before Rust codegen)
@@ -2012,9 +2013,10 @@ def q4_fp8_expert_bytes(+h: Nat, +ef: Nat, +ne: Nat) -> Nat:
 
 # Total F32 (4 bytes/element) scale bytes of one layer's FP8 routed experts:
 # `EW12_scale {2*EF, NE}` + `EW3_scale {H, NE}` + `EW_int_sa {1, NE}` = `4 * (2*EF + H + 1) * NE`.
+# Delegates to the shared verified extent in `mme_wave.bend` (`include_int_sa = True{}`).
 # rusty-bends: total
 def q4_fp8_expert_scale_bytes(+h: Nat, +ef: Nat, +ne: Nat) -> Nat:
-  Nat.mul(4n, Nat.mul(Nat.add(Nat.add(Nat.mul(2n, ef), h), 1n), ne))
+  MW.mw_fp8_expert_scale_bytes(h, ef, ne, True{})
 
 def q4_fp8_expert_eq(+h: Nat, +ef: Nat, +ne: Nat) -> {q4_fp8_expert_bytes(h, ef, ne) == Nat.add(Nat.mul(Nat.mul(h, Nat.mul(2n, ef)), ne), Nat.mul(Nat.mul(ef, h), ne)) : Nat}:
   +p = Nat.mul(h, ef)
@@ -2735,27 +2737,13 @@ def q4_use_tpc_indexed_moe(routed: Bool, all_resident: Bool, keep_cal: Bool, +t:
   Bool.and(routed, Bool.and(all_resident, Bool.and(Bool.not(keep_cal), Bool.and(Nat.is_gt(t, 0n), Bool.and(Nat.is_le(t, max_t), Bool.and(Nat.is_gt(align, 0n), Bool.and(Nat.is_gt(hidden, 0n), Bool.and(Nat.is_le(hidden, vlm_cap), Bool.and(Nat.is_eq(Nat.mod(hidden, align), 0n), Bool.and(Nat.is_gt(ef, 0n), Bool.and(Nat.is_le(ef, vlm_cap), Bool.and(Nat.is_eq(Nat.mod(ef, align), 0n), Bool.and(Nat.is_gt(ek, 0n), Bool.and(Nat.is_le(ek, ek_cap), Nat.is_gt(ne, 0n)))))))))))))))
 
 def q4_and_imp_l(+a: Bool, b: Bool) -> {Bool.or(Bool.not(Bool.and(a, b)), a) == True{} : Bool}:
-  match a:
-    case True{}:
-      match b:
-        case True{}: {==}
-        case False{}: {==}
-    case False{}: {==}
+  G.g_and_imp_l(a, b)
 
 def q4_and_imp_r(a: Bool, b: Bool, c: Bool, h: {Bool.or(Bool.not(b), c) == True{} : Bool}) -> {Bool.or(Bool.not(Bool.and(a, b)), c) == True{} : Bool}:
-  match a:
-    case True{}: h
-    case False{}: {==}
+  G.g_and_imp_r(a, b, c, h)
 
 def q4_imp_both(+a: Bool, +p: Bool, q: Bool, hp: {Bool.or(Bool.not(a), p) == True{} : Bool}, hq: {Bool.or(Bool.not(a), q) == True{} : Bool}) -> {Bool.or(Bool.not(a), Bool.and(p, q)) == True{} : Bool}:
-  match a:
-    case False{}: {==}
-    case True{}:
-      match p:
-        case False{}:
-          L.bool_absurd({Bool.and(False{}, q) == True{} : Bool}, hp)
-        case True{}:
-          hq
+  G.g_imp_both(a, p, q, hp, hq)
 
 # promise: a dense-masked MoE model never takes the direct TPC indexed-expert path.
 # harm: dense-masked models have no stacked EW12/EW3 tensors and would fail binding or read invalid memory.
@@ -2965,9 +2953,7 @@ def q4_tpc_moe_dims_aligned(r, res, kc, t, mt, h, ef, ek, ekc, ne, al, vc):
   q4_imp_both(q4_use_tpc_indexed_moe(r, res, kc, t, mt, h, ef, ek, ekc, ne, al, vc), Nat.is_eq(Nat.mod(h, al), 0n), Nat.is_eq(Nat.mod(ef, al), 0n), hh, he)
 
 def q4_mod_self(+ap: Nat) -> {Nat.mod(1n+ap, 1n+ap) == 0n : Nat}:
-  +h = L.nat_mod_mul(1n, ap)
-  %L.nat_add_zero_r(1n+ap) : {Nat.mod(_, 1n+ap) == 0n : Nat}
-  h
+  G.g_mod_self(ap)
 
 # promise: a routed resident non-calibration single-row pass whose hidden and ef equal a 256-aligned width within vlm_cap is accepted by the direct TPC indexed-expert path.
 # harm: an overly strict gate (such as a constant False) would silently fall back to the slower vendor node on every decode step.
@@ -2988,9 +2974,7 @@ def q4_tpc_moe_accepts_valid(mp, ap, kp, np):
   {==}
 
 def q4_imp_refl(+a: Bool) -> {Bool.or(Bool.not(a), a) == True{} : Bool}:
-  match a:
-    case True{}: {==}
-    case False{}: {==}
+  G.g_imp_refl(a)
 
 # promise: whenever the direct TPC indexed-expert path is taken, hidden, ef, ek, and ne are positive and ek fits within ek_cap.
 # harm: zero dimensions or ek > ek_cap would be rejected by the TPC glue or divide by zero in index-space calculation.

@@ -1,10 +1,19 @@
-// On-card Wave MME routed-MoE planner and fused SwiGLU kernels for G2CF_MME_INDIRECT_V1.
+// On-card Wave MME routed-MoE planner, gather/quant, fused SwiGLU, and combine kernels for G2CF_MME_INDIRECT_V1.
 //
-// Builds (2 ELFs from one source):
-//   -DWAVE_PLAN    gaudium_moe_wave_plan    rid i32 {K, T}, meta i32 {8}, rtr_in i32 {RTR_I32}
-//                                           -> pos i32 {K, T}, rtr_out i32 {RTR_I32}, slot_cnt i32 {S}
-//   -DWAVE_SWIGLU  gaudium_moe_wave_swiglu  gu bf16 {2*EF, C, B}, slot_cnt i32 {B}
-//                                           -> act bf16 {EF, C, B}
+// Builds (6 ELFs from one source):
+//   -DWAVE_PLAN                  gaudium_moe_wave_plan        rid i32 {K, T}, meta i32 {8}, rtr_in i32 {RTR_I32}
+//                                                             -> pos i32 {K, T}, rtr_out i32 {RTR_I32}, slot_cnt i32 {S}
+//   -DWAVE_PLAN -DWAVE_PLAN_FP8  gaudium_moe_wave_plan_fp8    same + slot_exp i32 {S}
+//   -DWAVE_SWIGLU                gaudium_moe_wave_swiglu      gu bf16 {2*EF, C, B}, slot_cnt i32 {B}
+//                                                             -> act bf16 {EF, C, B}
+//   -DWAVE_GATHER_FP8            gaudium_moe_wave_gather_fp8  h2 bf16 {H, T}, pos i32 {K, T}
+//                                                             -> xg8 fp8_143 {H, S*C}, x_scale f32 {1, S*C}
+//   -DWAVE_SWIGLU_FP8            gaudium_moe_wave_swiglu_fp8  gu bf16 {2*EF, C, B}, s12 f32 {2*EF, NE},
+//                                                             x_scale f32 {1, C, B}, slot_cnt i32 {B}, slot_exp i32 {B}
+//                                                             -> act8 fp8_143 {EF, C, B}, a_scale f32 {1, C, B}
+//   -DWAVE_COMB_FP8              gaudium_moe_wave_comb_fp8    yb bf16 {H, S*C}, s3 f32 {H, NE}, a_scale f32 {1, S*C},
+//                                                             pos i32 {K, T}, rid i32 {K, T}, rw f32 {K, T}, mo bf16 {H, T}
+//                                                             -> sr bf16 {H, T}
 //
 // `gaudium_moe_wave_plan` packs the K*T routed assignments deterministically into <= S slots of
 // height <= C (each slot belongs to one expert), writes `pos[k, t] = slot * C + local_row` for
@@ -20,6 +29,9 @@
 __local__ int CUR_SLOT[512];
 __local__ int SLOT_EXP[512];
 __local__ int SLOT_CNT[512];
+__local__ int RID_LOC[512];
+__local__ int POS_LOC[512];
+__local__ int RTR_TAIL[64];
 
 static inline void rtr_flush(tensor rtr_in, tensor rtr_out, int wi, unsigned int word, int mask)
 {
@@ -59,9 +71,15 @@ static inline void rtr_flush(tensor rtr_in, tensor rtr_out, int wi, unsigned int
         }                                                                                \
     } while (0)
 
+#ifdef WAVE_PLAN_FP8
+void main(tensor rid, tensor meta, tensor rtr_in,
+          tensor pos, tensor rtr_out, tensor slot_cnt, tensor slot_exp,
+          int K, int T, int NE, int C, int S_total)
+#else
 void main(tensor rid, tensor meta, tensor rtr_in,
           tensor pos, tensor rtr_out, tensor slot_cnt,
           int K, int T, int NE, int C, int S_total)
+#endif
 {
     const int tbl_w12_base = s_i32_ld_g(gen_addr(((int5){0, 0, 0, 0, 0}), meta));
     const int tbl_w3_base  = s_i32_ld_g(gen_addr(((int5){1, 0, 0, 0, 0}), meta));
@@ -72,39 +90,191 @@ void main(tensor rid, tensor meta, tensor rtr_in,
     const int a12          = s_i32_ld_g(gen_addr(((int5){6, 0, 0, 0, 0}), meta));
     const int a3           = s_i32_ld_g(gen_addr(((int5){7, 0, 0, 0, 0}), meta));
     const int rtr_u16_cap  = get_dim_size(rtr_out, 0) * 2;
+    const int rtr_total_u16 = (wave_slots * (a12 + a3));
+    const int contig_rtr = (n_waves == 1) || (wave_stride == rtr_total_u16);
 
-    // Fast path for T == 1 (K distinct experts per token): skip clearing CUR_SLOT[0..NE).
-    if (T == 1 && C >= 1 && K <= S_total) {
+    // Phase-separated fast path for K * T <= 512 (covers all T <= 64, K <= 8):
+    // 1) Read-only HBM phase: load all rid[] and at-most-2 odd boundary rtr_in words.
+    // 2) Pure SLM compute phase: assign slots with zero HBM traffic.
+    // 3) Write-only HBM phase: posted scalar stores for pos, slot_cnt, slot_exp, and rtr_out.
+    if (contig_rtr && K * T <= 512) {
+        const int rtr_span_u16 = n_waves * rtr_total_u16;
+        const int head_wi = (rtr_off >= 0 && rtr_off < rtr_u16_cap && (rtr_off & 1)) ? (rtr_off >> 1) : -1;
+        const int rtr_end = rtr_off + rtr_span_u16;
+        const int tail_u16 = rtr_end - 1;
+        const int tail_wi = (rtr_span_u16 > 0 && tail_u16 >= 0 && tail_u16 < rtr_u16_cap && (rtr_end & 1))
+                                ? (tail_u16 >> 1)
+                                : -1;
+        const unsigned int old_head =
+            (head_wi >= 0) ? (unsigned int)s_i32_ld_g(gen_addr(((int5){head_wi, 0, 0, 0, 0}), rtr_in)) : 0u;
+        const unsigned int old_tail =
+            (tail_wi >= 0 && tail_wi != head_wi)
+                ? (unsigned int)s_i32_ld_g(gen_addr(((int5){tail_wi, 0, 0, 0, 0}), rtr_in))
+                : old_head;
+
+        for (int t = 0; t < T; ++t) {
+            for (int k = 0; k < K; ++k) {
+                RID_LOC[t * K + k] = s_i32_ld_g(gen_addr(((int5){k, t, 0, 0, 0}), rid));
+            }
+        }
+
+        if (T == 1 && C >= 1 && K <= S_total) {
+            for (int k = 0; k < K; ++k) {
+                int e = RID_LOC[k];
+                if (e < 0 || e >= NE) e = 0;
+                SLOT_EXP[k] = e;
+                SLOT_CNT[k] = 1;
+                POS_LOC[k] = k * C;
+            }
+            for (int s = K; s < S_total; ++s) {
+                SLOT_EXP[s] = -1;
+                SLOT_CNT[s] = 0;
+            }
+        } else {
+            for (int e = 0; e < NE; ++e) CUR_SLOT[e] = -1;
+            for (int s = 0; s < S_total; ++s) {
+                SLOT_EXP[s] = -1;
+                SLOT_CNT[s] = 0;
+            }
+            int used = 0;
+            for (int t = 0; t < T; ++t) {
+                for (int k = 0; k < K; ++k) {
+                    int e = RID_LOC[t * K + k];
+                    if (e < 0 || e >= NE) e = 0;
+                    int s = CUR_SLOT[e];
+                    if (s < 0 || SLOT_CNT[s] >= C) {
+                        if (used < S_total) {
+                            s = used++;
+                            CUR_SLOT[e] = s;
+                            SLOT_EXP[s] = e;
+                            SLOT_CNT[s] = 0;
+                        } else {
+                            s = S_total - 1;
+                        }
+                    }
+                    int r = SLOT_CNT[s];
+                    if (r < C) SLOT_CNT[s] = r + 1;
+                    else r = C - 1;
+                    POS_LOC[t * K + k] = s * C + r;
+                }
+            }
+        }
+
+        // Write-only phase (vectorized 256-byte VPU tensor stores for pos, slot_cnt, slot_exp,
+        // and every full 64-word owned chunk of rtr_out; scalar only for < 64-word rtr_out tails).
+        const int64 lane = (int64)read_lane_id_4b_b();
+        for (int t = 0; t < T; ++t) {
+            int64 pv = 0;
+            for (int k = 0; k < K; ++k) {
+                pv = v_i32_sel_eq_i32_b(lane, k, POS_LOC[t * K + k], pv);
+            }
+            v_i32_st_tnsr(((int5){0, t, 0, 0, 0}), pos, pv);
+        }
+        for (int s0 = 0; s0 < S_total; s0 += 64) {
+            int64 cv = 0;
+#ifdef WAVE_PLAN_FP8
+            int64 ev = 0;
+#endif
+            const int lim = (s0 + 64 < S_total) ? 64 : (S_total - s0);
+            for (int j = 0; j < lim; ++j) {
+                cv = v_i32_sel_eq_i32_b(lane, j, SLOT_CNT[s0 + j], cv);
+#ifdef WAVE_PLAN_FP8
+                ev = v_i32_sel_eq_i32_b(lane, j, SLOT_EXP[s0 + j], ev);
+#endif
+            }
+            v_i32_st_tnsr(((int5){s0, 0, 0, 0, 0}), slot_cnt, cv);
+#ifdef WAVE_PLAN_FP8
+            v_i32_st_tnsr(((int5){s0, 0, 0, 0, 0}), slot_exp, ev);
+#endif
+        }
+        // Pack router u32 words sequentially into 64-word vectors when owned span >= 64 words.
         int cur_wi = -1;
         unsigned int cur_word = 0u;
         int cur_mask = 0;
-        for (int k = 0; k < K; ++k) {
-            int e = s_i32_ld_g(gen_addr(((int5){k, 0, 0, 0, 0}), rid));
-            if (e < 0 || e >= NE) e = 0;
-            SLOT_EXP[k] = e;
-            s_i32_st_g(gen_addr(((int5){k, 0, 0, 0, 0}), pos), k * C);
-            s_i32_st_g(gen_addr(((int5){k, 0, 0, 0, 0}), slot_cnt), 1);
-        }
-        for (int s = K; s < S_total; ++s) {
-            SLOT_EXP[s] = -1;
-            s_i32_st_g(gen_addr(((int5){s, 0, 0, 0, 0}), slot_cnt), 0);
-        }
+        int vec_base_wi = -1;
+        int vec_n = 0;
+        int64 vec_w = 0;
+        const int rtr_i32_cap = rtr_u16_cap >> 1;
         for (int w = 0; w < n_waves; ++w) {
             int p = rtr_off + w * wave_stride;
-            for (int b = 0; b < wave_slots; ++b) {
-                const int s = w * wave_slots + b;
-                const int e = (s < S_total) ? SLOT_EXP[s] : -1;
-                const unsigned int entry = (e >= 0) ? (unsigned int)(tbl_w12_base + e) : 0xFFFFu;
-                for (int a = 0; a < a12; ++a) RTR_PUT_U16(p++, entry);
-            }
-            for (int b = 0; b < wave_slots; ++b) {
-                const int s = w * wave_slots + b;
-                const int e = (s < S_total) ? SLOT_EXP[s] : -1;
-                const unsigned int entry = (e >= 0) ? (unsigned int)(tbl_w3_base + e) : 0xFFFFu;
-                for (int a = 0; a < a3; ++a) RTR_PUT_U16(p++, entry);
+            for (int phase = 0; phase < 2; ++phase) {
+                const int tbl_base = (phase == 0) ? tbl_w12_base : tbl_w3_base;
+                const int reps = (phase == 0) ? a12 : a3;
+                for (int b = 0; b < wave_slots; ++b) {
+                    const int s = w * wave_slots + b;
+                    const int e = (s < S_total) ? SLOT_EXP[s] : -1;
+                    const unsigned int entry = (e >= 0) ? (unsigned int)(tbl_base + e) : 0xFFFFu;
+                    for (int a = 0; a < reps; ++a) {
+                        const int idx = p++;
+                        if (idx >= 0 && idx < rtr_u16_cap) {
+                            const int wi = idx >> 1;
+                            if (wi != cur_wi) {
+                                if (cur_wi >= 0 && cur_mask != 0) {
+                                    unsigned int outw = cur_word;
+                                    if (cur_mask != 3) {
+                                        const unsigned int old =
+                                            (cur_wi == head_wi) ? old_head : ((cur_wi == tail_wi) ? old_tail : 0u);
+                                        outw = (cur_mask == 1)
+                                            ? ((old & 0xFFFF0000u) | (cur_word & 0x0000FFFFu))
+                                            : ((old & 0x0000FFFFu) | (cur_word & 0xFFFF0000u));
+                                    }
+                                    if (vec_n == 0) vec_base_wi = cur_wi;
+                                    if (cur_wi == vec_base_wi + vec_n) {
+                                        vec_w = v_i32_sel_eq_i32_b(lane, vec_n, (int)outw, vec_w);
+                                        RTR_TAIL[vec_n] = (int)outw;
+                                        vec_n++;
+                                        if (vec_n == 64 && vec_base_wi + 64 <= rtr_i32_cap) {
+                                            v_i32_st_tnsr(((int5){vec_base_wi, 0, 0, 0, 0}), rtr_out, vec_w);
+                                            vec_n = 0;
+                                            vec_w = 0;
+                                        }
+                                    } else {
+                                        s_i32_st_g(gen_addr(((int5){cur_wi, 0, 0, 0, 0}), rtr_out), (int)outw);
+                                    }
+                                }
+                                cur_wi = wi;
+                                cur_word = 0u;
+                                cur_mask = 0;
+                            }
+                            const unsigned int v16 = entry & 0xFFFFu;
+                            if (idx & 1) {
+                                cur_word = (cur_word & 0x0000FFFFu) | (v16 << 16);
+                                cur_mask |= 2;
+                            } else {
+                                cur_word = (cur_word & 0xFFFF0000u) | v16;
+                                cur_mask |= 1;
+                            }
+                        }
+                    }
+                }
             }
         }
-        rtr_flush(rtr_in, rtr_out, cur_wi, cur_word, cur_mask);
+        // Flush final word and any remaining < 64 partial vector words safely via scalar stores.
+        if (cur_wi >= 0 && cur_mask != 0) {
+            unsigned int outw = cur_word;
+            if (cur_mask != 3) {
+                const unsigned int old =
+                    (cur_wi == head_wi) ? old_head : ((cur_wi == tail_wi) ? old_tail : 0u);
+                outw = (cur_mask == 1)
+                    ? ((old & 0xFFFF0000u) | (cur_word & 0x0000FFFFu))
+                    : ((old & 0x0000FFFFu) | (cur_word & 0xFFFF0000u));
+            }
+            if (vec_n == 0) vec_base_wi = cur_wi;
+            if (cur_wi == vec_base_wi + vec_n) {
+                vec_w = v_i32_sel_eq_i32_b(lane, vec_n, (int)outw, vec_w);
+                RTR_TAIL[vec_n] = (int)outw;
+                vec_n++;
+                if (vec_n == 64 && vec_base_wi + 64 <= rtr_i32_cap) {
+                    v_i32_st_tnsr(((int5){vec_base_wi, 0, 0, 0, 0}), rtr_out, vec_w);
+                    vec_n = 0;
+                }
+            } else {
+                s_i32_st_g(gen_addr(((int5){cur_wi, 0, 0, 0, 0}), rtr_out), (int)outw);
+            }
+        }
+        for (int j = 0; j < vec_n; ++j) {
+            s_i32_st_g(gen_addr(((int5){vec_base_wi + j, 0, 0, 0, 0}), rtr_out), RTR_TAIL[j]);
+        }
         return;
     }
 
@@ -161,6 +331,9 @@ void main(tensor rid, tensor meta, tensor rtr_in,
 
     for (int s = 0; s < S_total; ++s) {
         s_i32_st_g(gen_addr(((int5){s, 0, 0, 0, 0}), slot_cnt), SLOT_CNT[s]);
+#ifdef WAVE_PLAN_FP8
+        s_i32_st_g(gen_addr(((int5){s, 0, 0, 0, 0}), slot_exp), SLOT_EXP[s]);
+#endif
     }
 }
 
@@ -190,6 +363,199 @@ void main(tensor gu, tensor slot_cnt, tensor act)
                 hf.v2 = SWIGLU(gf.v2, uf.v2);
                 v_bf16_st_tnsr(((int5){128 * v, c, b, 0, 0}), act, v_convert_f32_to_bf16_all_b(hf, SW_RHNE));
             }
+        }
+    }
+}
+
+#elif defined(WAVE_GATHER_FP8)
+
+// Full 64-lane max broadcast across all 4 dual groups.
+#define MAX64(a_, P8_, P4_, P2_, P1_) ({                  \
+    float64 _m = DGMAX((a_), P8_, P4_, P2_, P1_);         \
+    _m = v_f32_max_b(_m, MOVDG_F(_m, 1, 0, 3, 2));        \
+    _m = v_f32_max_b(_m, MOVDG_F(_m, 2, 3, 0, 1));        \
+    _m; })
+
+#define FP8_MAX_VAL 240.0f
+#define FP8_INV_MAX (1.0f / 240.0f)
+
+__local__ int PK[16];
+__local__ bfloat128 XV[32];
+
+// Dynamic per-row FP8 (E4M3) gather: quantizes each input token row `x[:, t]` once using its
+// exact per-row amax (`row_s = amax / 240`, `inv_s = 240 / amax`, single-rounding F32 -> FP8)
+// and scatters the quantized FP8 row + scale to `xg8[:, pos[k, t]]` and `x_scale[pos[k, t]]`
+// for all `k = 0..K-1`. Rows with `amax <= W4_AMIN` (`2^-100`, ~7.89e-31f in `moe_w4_common.h`)
+// are zeroed with unit scale `1.0f` to avoid reciprocal overflow.
+// Index space {T}: one point per token row.
+void main(tensor x, tensor pos, tensor xg8, tensor x_scale, int K)
+{
+    const int5 off = get_index_space_offset(), sz = get_index_space_size();
+    const int H  = get_dim_size(x, 0);
+    const int NB = H >> 8; // number of 256-element FP8 store chunks
+    const int NV = H >> 7; // number of 128-element BF16 load chunks (<= 32)
+    const uchar256 P8 = xor_pat16(8), P4 = xor_pat16(4), P2 = xor_pat16(2), P1 = xor_pat16(1);
+
+    for (int t = off[0]; t < off[0] + sz[0]; ++t) {
+        for (int k = 0; k < K; ++k) PK[k] = s_i32_ld_g(gen_addr(((int5){k, t, 0, 0, 0}), pos));
+        if (PK[0] < 0) continue;
+
+        float64 vmax = 0.0f;
+        for (int v = 0; v < NV; ++v) {
+            const bfloat128 bv = v_bf16_ld_tnsr_b(((int5){128 * v, t, 0, 0, 0}), x);
+            XV[v] = bv;
+            const float128 f = v_convert_bf16_to_f32_all_b(bv);
+            vmax = v_f32_max_b(vmax, v_f32_max_b(v_f32_abs_b(f.v1), v_f32_abs_b(f.v2)));
+        }
+        const float64 amax = MAX64(vmax, P8, P4, P2, P1);
+        const float64 inv_v = v_f32_sel_grt_f32_b(amax, W4_AMIN, RECIP(amax) * FP8_MAX_VAL, 0.0f);
+        const float64 rs_v  = v_f32_sel_grt_f32_b(amax, W4_AMIN, amax * FP8_INV_MAX, 1.0f);
+
+        for (int b = 0; b < NB; ++b) {
+            const float128 f0 = convert_bfloat128_to_float128(XV[2 * b], SW_LINEAR);
+            const float128 f1 = convert_bfloat128_to_float128(XV[2 * b + 1], SW_LINEAR);
+            float256 q;
+            q.v1 = f0.v1 * inv_v;
+            q.v2 = f0.v2 * inv_v;
+            q.v3 = f1.v1 * inv_v;
+            q.v4 = f1.v2 * inv_v;
+            const minifloat256 q8 = convert_float256_to_minifloat256(q, SW_LINEAR | SW_RHNE | SW_CLIP_FP);
+            for (int k = 0; k < K; ++k) {
+                v_f8_st_tnsr(((int5){256 * b, PK[k], 0, 0, 0}), xg8, q8);
+            }
+        }
+        for (int k = 0; k < K; ++k) {
+            v_f32_st_tnsr(((int5){0, PK[k], 0, 0, 0}), x_scale, rs_v);
+        }
+    }
+}
+
+#elif defined(WAVE_SWIGLU_FP8)
+
+#define MAX64(a_, P8_, P4_, P2_, P1_) ({                  \
+    float64 _m = DGMAX((a_), P8_, P4_, P2_, P1_);         \
+    _m = v_f32_max_b(_m, MOVDG_F(_m, 1, 0, 3, 2));        \
+    _m = v_f32_max_b(_m, MOVDG_F(_m, 2, 3, 0, 1));        \
+    _m; })
+
+#define FP8_MAX_VAL 240.0f
+#define FP8_INV_MAX (1.0f / 240.0f)
+
+__local__ float64 S12G[32];
+__local__ float64 S12U[32];
+__local__ float64 HV[32];
+
+// Fused FP8 dequant + SwiGLU + dynamic per-row FP8 requant for Wave 1 output:
+//   gu bf16 {2*EF, C, B}, s12 f32 {2*EF, NE}, x_scale f32 {1, C, B}, slot_cnt i32 {B}, slot_exp i32 {B}
+//   -> act8 fp8_143 {EF, C, B}, a_scale f32 {1, C, B}
+// Rows with `amax <= W4_AMIN` (`2^-100`, ~7.89e-31f in `moe_w4_common.h`) are zeroed with unit
+// scale `1.0f` to avoid reciprocal overflow.
+// Index space {B}: one point per wave slot.
+void main(tensor gu, tensor s12, tensor x_scale, tensor slot_cnt, tensor slot_exp,
+          tensor act8, tensor a_scale)
+{
+    const int5 off = get_index_space_offset(), sz = get_index_space_size();
+    const int EF = get_dim_size(act8, 0);
+    const int C  = get_dim_size(act8, 1);
+    const int NE = get_dim_size(s12, 1);
+    const int NV = EF >> 7; // 128-element chunks (<= 16 for EF <= 2048)
+    const int NB = EF >> 8; // 256-element FP8 chunks
+    const uchar256 P8 = xor_pat16(8), P4 = xor_pat16(4), P2 = xor_pat16(2), P1 = xor_pat16(1);
+
+    for (int b = off[0]; b < off[0] + sz[0]; ++b) {
+        int cnt = s_i32_ld_g(gen_addr(((int5){b, 0, 0, 0, 0}), slot_cnt));
+        if (cnt <= 0) continue;
+        if (cnt > C) cnt = C;
+        int e = s_i32_ld_g(gen_addr(((int5){b, 0, 0, 0, 0}), slot_exp));
+        if (e < 0 || e >= NE) e = 0;
+
+        for (int v = 0; v < NV; ++v) {
+            S12G[2 * v]     = v_f32_ld_tnsr_b(((int5){128 * v,           e, 0, 0, 0}), s12);
+            S12G[2 * v + 1] = v_f32_ld_tnsr_b(((int5){128 * v + 64,      e, 0, 0, 0}), s12);
+            S12U[2 * v]     = v_f32_ld_tnsr_b(((int5){EF + 128 * v,      e, 0, 0, 0}), s12);
+            S12U[2 * v + 1] = v_f32_ld_tnsr_b(((int5){EF + 128 * v + 64, e, 0, 0, 0}), s12);
+        }
+
+        for (int c = 0; c < cnt; ++c) {
+            const float xs = s_f32_ld_g(gen_addr(((int5){0, c, b, 0, 0}), x_scale));
+            const float64 xsv = xs;
+            float64 vmax = 0.0f;
+            for (int v = 0; v < NV; ++v) {
+                const bfloat128 gv = v_bf16_ld_tnsr_b(((int5){128 * v, c, b, 0, 0}), gu);
+                const bfloat128 uv = v_bf16_ld_tnsr_b(((int5){EF + 128 * v, c, b, 0, 0}), gu);
+                const float128 gf = convert_bfloat128_to_float128(gv, SW_LINEAR);
+                const float128 uf = convert_bfloat128_to_float128(uv, SW_LINEAR);
+                const float64 g0 = gf.v1 * (xsv * S12G[2 * v]);
+                const float64 g1 = gf.v2 * (xsv * S12G[2 * v + 1]);
+                const float64 u0 = uf.v1 * (xsv * S12U[2 * v]);
+                const float64 u1 = uf.v2 * (xsv * S12U[2 * v + 1]);
+                const float64 h0 = SWIGLU(g0, u0);
+                const float64 h1 = SWIGLU(g1, u1);
+                HV[2 * v]     = h0;
+                HV[2 * v + 1] = h1;
+                vmax = v_f32_max_b(vmax, v_f32_max_b(v_f32_abs_b(h0), v_f32_abs_b(h1)));
+            }
+            const float64 amax = MAX64(vmax, P8, P4, P2, P1);
+            const float64 inv_v = v_f32_sel_grt_f32_b(amax, W4_AMIN, RECIP(amax) * FP8_MAX_VAL, 0.0f);
+            const float64 rs_v  = v_f32_sel_grt_f32_b(amax, W4_AMIN, amax * FP8_INV_MAX, 1.0f);
+
+            for (int p = 0; p < NB; ++p) {
+                float256 q;
+                q.v1 = HV[4 * p]     * inv_v;
+                q.v2 = HV[4 * p + 1] * inv_v;
+                q.v3 = HV[4 * p + 2] * inv_v;
+                q.v4 = HV[4 * p + 3] * inv_v;
+                v_f8_st_tnsr(((int5){256 * p, c, b, 0, 0}), act8,
+                             convert_float256_to_minifloat256(q, SW_LINEAR | SW_RHNE | SW_CLIP_FP));
+            }
+            v_f32_st_tnsr(((int5){0, c, b, 0, 0}), a_scale, rs_v);
+        }
+    }
+}
+
+#elif defined(WAVE_COMB_FP8)
+
+__local__ int PK[16];
+__local__ int EK[16];
+__local__ float WK[16];
+
+// Fused FP8 dequant + weighted expert combine + shared-expert residual add:
+//   yb bf16 {H, S*C}, s3 f32 {H, NE}, a_scale f32 {1, S*C}, pos i32 {K, T}, rid i32 {K, T},
+//   rw f32 {K, T}, mo bf16 {H, T} -> sr bf16 {H, T}
+// Index space {H/128, T}: parallelizes across both hidden chunks and tokens (saturating all 24 TPCs).
+void main(tensor yb, tensor s3, tensor a_scale, tensor pos, tensor rid, tensor rw, tensor mo,
+          tensor sr, int K)
+{
+    const int5 off = get_index_space_offset(), sz = get_index_space_size();
+    const int NE = get_dim_size(s3, 1);
+
+    for (int t = off[1]; t < off[1] + sz[1]; ++t) {
+        for (int k = 0; k < K; ++k) PK[k] = s_i32_ld_g(gen_addr(((int5){k, t, 0, 0, 0}), pos));
+        if (PK[0] < 0) continue;
+        for (int k = 0; k < K; ++k) {
+            int e = s_i32_ld_g(gen_addr(((int5){k, t, 0, 0, 0}), rid));
+            if (e < 0 || e >= NE) e = 0;
+            EK[k] = e;
+            const float w = s_f32_ld_g(gen_addr(((int5){k, t, 0, 0, 0}), rw));
+            const float as = s_f32_ld_g(gen_addr(((int5){0, PK[k], 0, 0, 0}), a_scale));
+            WK[k] = (w == 0.0f) ? 0.0f : (w * as);
+        }
+        for (int v = off[0]; v < off[0] + sz[0]; ++v) {
+            float128 acc = convert_bfloat128_to_float128(
+                v_bf16_ld_tnsr_b(((int5){128 * v, t, 0, 0, 0}), mo), SW_LINEAR);
+            for (int k = 0; k < K; ++k) {
+                const float wk = WK[k];
+                if (wk == 0.0f) continue;
+                const float64 wv = wk;
+                const float128 y = convert_bfloat128_to_float128(
+                    v_bf16_ld_tnsr_b(((int5){128 * v, PK[k], 0, 0, 0}), yb), SW_LINEAR);
+                const float64 s0 = v_f32_ld_tnsr_b(((int5){128 * v,      EK[k], 0, 0, 0}), s3);
+                const float64 s1 = v_f32_ld_tnsr_b(((int5){128 * v + 64, EK[k], 0, 0, 0}), s3);
+                acc.v1 = acc.v1 + (wv * s0) * y.v1;
+                acc.v2 = acc.v2 + (wv * s1) * y.v2;
+            }
+            v_bf16_st_tnsr(((int5){128 * v, t, 0, 0, 0}), sr,
+                           convert_float128_to_bfloat128(acc, SW_LINEAR | SW_RHNE));
         }
     }
 }

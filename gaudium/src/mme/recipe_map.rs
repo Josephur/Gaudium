@@ -82,7 +82,9 @@ const MME_DREG_BASE_ADDR_B: u32 = MME_REG_BASE_ADDR_B >> 2;
 /// Gaudi 2 TPC `TENSOR_0_BASE_ADDR` byte offset (`0xB5DC`) and per-tensor stride (`0x50` bytes).
 const TPC_REG_TENSOR_0_BASE: u32 = 0xB5DC;
 const TPC_TENSOR_REG_STRIDE: u32 = 0x50;
-const TPC_TRACKED_TENSORS: usize = 6;
+/// Tracked TPC tensor slots `T0..T7` (covers 8-tensor `gaudium_moe_wave_comb_fp8` and all BF16/FP8
+/// Wave MME TPC kernels; `T7_BASE_ADDR = 0xB80C < TPC_REG_KERNEL_BASE_ADDR = 0xBAE4`).
+const TPC_TRACKED_TENSORS: usize = 8;
 /// Gaudi 2 TPC `KERNEL_BASE_ADDRESS` register byte offset (`0xBAE4`) and dword offset (`0x2EB9`).
 const TPC_REG_KERNEL_BASE_ADDR: u32 = 0xBAE4;
 const TPC_DREG_KERNEL_BASE_ADDR: u32 = TPC_REG_KERNEL_BASE_ADDR >> 2;
@@ -123,24 +125,126 @@ impl TpcSlotAddr {
     }
 }
 
-/// Decoded tensor base addresses `T0..T5` and kernel program address (`KERNEL_BASE_ADDRESS`) for
-/// one TPC static ECB activation (`yield == 1` group).
+/// Decoded effective tensor base addresses `T0..T7`, per-activation write mask, and kernel
+/// program address (`KERNEL_BASE_ADDRESS`) for one TPC static ECB activation (`yield == 1` group).
+/// Gaudi 2 TPC config registers persist across activations (SynapseAI `DescriptorShadow` elides
+/// redundant writes when an unchanged tensor such as `EW12_scale` or `KERNEL_BASE_ADDRESS` stays
+/// resident across consecutive waves), so `tensors` / `kernel_addr` track the persistent register
+/// file while `written_here` records which tensor slots were touched by this activation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TpcActivationInfo {
     pub tensors: [TpcSlotAddr; TPC_TRACKED_TENSORS],
+    pub written_here: [bool; TPC_TRACKED_TENSORS],
     pub kernel_addr: TpcSlotAddr,
 }
 
+/// TPC tensor-slot layout for Wave MME anchors (`Bf16` vs `Fp8`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaveTpcLayout {
+    /// BF16 Wave MME: `mw_plan` (6), `mw_gather` (3), `mw_sw` (3), `mw_comb` (5).
+    Bf16,
+    /// FP8 Wave MME: `mw_plan_fp8` (7), `mw_gather_fp8` (4), `mw_sw_fp8` (7), `mw_comb_fp8` (8).
+    Fp8,
+}
+
+impl WaveTpcLayout {
+    const fn plan_arity(self) -> usize {
+        match self {
+            Self::Bf16 => 6,
+            Self::Fp8 => 7,
+        }
+    }
+    const fn gather_arity(self) -> usize {
+        match self {
+            Self::Bf16 => 3,
+            Self::Fp8 => 4,
+        }
+    }
+    const fn swiglu_arity(self) -> usize {
+        match self {
+            Self::Bf16 => 3,
+            Self::Fp8 => 7,
+        }
+    }
+    const fn comb_arity(self) -> usize {
+        match self {
+            Self::Bf16 => 5,
+            Self::Fp8 => 8,
+        }
+    }
+    const fn comb_pos_slot(self) -> usize {
+        match self {
+            Self::Bf16 => 1,
+            Self::Fp8 => 3,
+        }
+    }
+    const fn sw_scnt_slot(self) -> usize {
+        match self {
+            Self::Bf16 => 1,
+            Self::Fp8 => 3,
+        }
+    }
+    const fn sw_act_slot(self) -> usize {
+        match self {
+            Self::Bf16 => 2,
+            Self::Fp8 => 5,
+        }
+    }
+    /// Bitmask of tensor slots on `mw_plan` that are NOT anchored to an externally known persistent
+    /// address and therefore MUST be freshly written in this activation (`written_here[ti] == true`).
+    /// `T1` (`meta`), `T2` (`rtr_in`), and `T4` (`rtr_out`) are independently verified against
+    /// persistent recipe tensors.
+    const fn plan_must_write_mask(self) -> u8 {
+        match self {
+            Self::Bf16 => (1 << 0) | (1 << 3) | (1 << 5),
+            Self::Fp8 => (1 << 0) | (1 << 3) | (1 << 5) | (1 << 6),
+        }
+    }
+    /// Bitmask of unanchored tensor slots on `mw_gather` (`T0 = x`; `T1 = pos`, `T2 = xg`,
+    /// `T3 = x_scale` are anchored against `mw_plan`, MME `W12`, and `mw_sw`).
+    const fn gather_must_write_mask(self) -> u8 {
+        let _ = self;
+        1 << 0
+    }
+    /// Bitmask of unanchored tensor slots on `mw_sw`: every slot `0..arity` is independently
+    /// anchored (allowing Gaudi 2 `DescriptorShadow` to elide unchanged `T1 = s12` across waves).
+    const fn swiglu_must_write_mask(self) -> u8 {
+        let _ = self;
+        0
+    }
+    /// Bitmask of unanchored tensor slots on `mw_comb` (`rw`, `mo`, and output `sr` — preventing
+    /// an absent write on BF16 `T4` from inheriting `mw_plan` `T4 = rtr_out` and overwriting the
+    /// live router table!).
+    const fn comb_must_write_mask(self) -> u8 {
+        match self {
+            Self::Bf16 => (1 << 2) | (1 << 3) | (1 << 4),
+            Self::Fp8 => (1 << 5) | (1 << 6) | (1 << 7),
+        }
+    }
+}
+
 /// Trusted SHA-256 hex digests of the `.text` sections of the four Wave MME TPC kernel ELF
-/// binaries (`plan`, `gather`, `swiglu`, `comb`). Each matched TPC activation's
-/// `KERNEL_BASE_ADDRESS` must resolve to a `program_data_blob` whose raw bytes match the expected
-/// digest for its role.
+/// binaries (`plan`, `gather`, `swiglu`, `comb`), together with their tensor-slot layout.
+/// Each matched TPC activation's `KERNEL_BASE_ADDRESS` must resolve to a `program_data_blob`
+/// whose raw bytes match the expected digest for its role.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaveKernelDigests {
+    pub layout: WaveTpcLayout,
     pub plan: String,
     pub gather: String,
     pub swiglu: String,
     pub comb: String,
+}
+
+/// Per-layer FP8 scale anchors checked when `WaveKernelDigests::layout == WaveTpcLayout::Fp8`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaveFp8ScaleExpectation {
+    /// Persistent per-channel W12 scale tensor name (`"L0_EW12_scale"` or `"L_EW12_scale"`).
+    pub s12_tensor: String,
+    /// Persistent per-channel W3 scale tensor name (`"L0_EW3_scale"` or `"L_EW3_scale"`).
+    pub s3_tensor: String,
+    /// Exact byte stride between consecutive waves of `x_scale` and `a_scale` (`B * C * 4`).
+    pub scale_wave_bytes: u64,
 }
 
 /// Expected Wave MME layout for one layer inside a recipe.
@@ -149,6 +253,9 @@ pub struct WaveLayerExpectation {
     /// Persistent per-layer metadata tensor name (`"L0_mme_meta"` or `"L_mme_meta"`) used to anchor
     /// the TPC `mw_plan -> mw_gather -> mw_sw[0..W-1] -> mw_comb` buffer provenance chain.
     pub meta_tensor: String,
+    /// Persistent Wave MME dynamic router tensor name (`"mme_rtr_in"`) backing both `rtr_in` (T2)
+    /// and `rtr_out` (T4) of `mw_plan` / `mw_plan_fp8` in-place.
+    pub rtr_tensor: String,
     /// Persistent sentinel tensor name for Wave 1 (`W12`), e.g. `"L0_EW12_s0"` or `"L_EW12_s0"`.
     pub w12_tensor: String,
     /// Persistent sentinel tensor name for Wave 2 (`W3`), e.g. `"L0_EW3_s0"` or `"L_EW3_s0"`.
@@ -165,6 +272,9 @@ pub struct WaveLayerExpectation {
     pub w3_a_stride: u64,
     /// Exact byte stride between consecutive slots' operand-C (`Yb2`) output addresses in Wave 2 (`H * C * out_bytes`).
     pub w3_c_stride: u64,
+    /// FP8 scale-tensor and per-wave row-scale anchors; must be `Some` iff
+    /// `WaveKernelDigests::layout == WaveTpcLayout::Fp8`.
+    pub fp8_scales: Option<WaveFp8ScaleExpectation>,
 }
 
 /// Verified router activation positions for one Wave MME layer inside a recipe.
@@ -952,6 +1062,9 @@ fn decode_tpc_static_tensors(
         return Ok(Vec::new());
     }
     let mut base_cache: [Option<(u16, u64)>; CP_BASE_REGS_CACHE_SLOTS] = Default::default();
+    let mut cur_tensors: [TpcSlotAddr; TPC_TRACKED_TENSORS] =
+        [TpcSlotAddr::Untouched; TPC_TRACKED_TENSORS];
+    let mut cur_kernel: TpcSlotAddr = TpcSlotAddr::Untouched;
     let mut out: Vec<TpcActivationInfo> = Vec::new();
     let mut cur_descs: Vec<(u32, usize, usize)> = Vec::new();
     let mut terminal_switch_cq_count = 0usize;
@@ -1010,9 +1123,7 @@ fn decode_tpc_static_tensors(
                 let addr_idx = (w0 >> 29) & 0x7;
                 cur_descs.push((addr_idx, w1, desc_sz));
                 if yld {
-                    let mut written: [TpcSlotAddr; TPC_TRACKED_TENSORS] =
-                        [TpcSlotAddr::Untouched; TPC_TRACKED_TENSORS];
-                    let mut kernel_addr: TpcSlotAddr = TpcSlotAddr::Untouched;
+                    let mut written_here = [false; TPC_TRACKED_TENSORS];
                     let mut switch_count = 0usize;
                     let mut last_pkt_switch = false;
                     for &(ai, off, sz) in &cur_descs {
@@ -1070,11 +1181,12 @@ fn decode_tpc_static_tensors(
                                         }
                                     }
                                     if touches_reg64(reg, 4, TPC_REG_KERNEL_BASE_ADDR) {
-                                        kernel_addr = TpcSlotAddr::Unresolved;
+                                        cur_kernel = TpcSlotAddr::Unresolved;
                                     }
-                                    for (ti, slot) in written.iter_mut().enumerate() {
+                                    for (ti, slot) in cur_tensors.iter_mut().enumerate() {
                                         if touches_reg64(reg, 4, tpc_tensor_base_reg(ti)) {
                                             *slot = TpcSlotAddr::Unresolved;
+                                            written_here[ti] = true;
                                         }
                                     }
                                     q += 8;
@@ -1132,18 +1244,19 @@ fn decode_tpc_static_tensors(
                                         {
                                             let k = ((TPC_REG_KERNEL_BASE_ADDR - reg) / 8) as usize;
                                             let po = q + 8 + k * 8;
-                                            kernel_addr =
+                                            cur_kernel =
                                                 match resolve_patched_u64(pp_by_byte, po) {
                                                     Some((s, a)) => TpcSlotAddr::Resolved(s, a),
                                                     None => TpcSlotAddr::Unresolved,
                                                 };
                                         } else {
-                                            kernel_addr = TpcSlotAddr::Unresolved;
+                                            cur_kernel = TpcSlotAddr::Unresolved;
                                         }
                                     }
-                                    for (ti, slot) in written.iter_mut().enumerate() {
+                                    for (ti, slot) in cur_tensors.iter_mut().enumerate() {
                                         let treg = tpc_tensor_base_reg(ti);
                                         if touches_reg64(reg, byte_span, treg) {
+                                            written_here[ti] = true;
                                             let span_end = reg.saturating_add(byte_span);
                                             if ai == 0
                                                 && reg <= treg
@@ -1180,19 +1293,20 @@ fn decode_tpc_static_tensors(
                                                 "TPC: unsupported WREG64_SHORT (pred={pred}, reg_flag={reg_flag}) to T{ti}"
                                             ));
                                         }
-                                        written[ti] = match base_cache[bidx].and_then(|(sidx, base)| {
+                                        cur_tensors[ti] = match base_cache[bidx].and_then(|(sidx, base)| {
                                             base.checked_add(u64::from(dw0)).map(|ea| (sidx, ea))
                                         }) {
                                             Some((s, a)) => TpcSlotAddr::Resolved(s, a),
                                             None => TpcSlotAddr::Unresolved,
                                         };
+                                        written_here[ti] = true;
                                     } else if dreg == TPC_DREG_KERNEL_BASE_ADDR {
                                         if pred != 0 || reg_flag != 0 {
                                             return Err(format!(
                                                 "TPC: unsupported WREG64_SHORT (pred={pred}, reg_flag={reg_flag}) to KERNEL_BASE_ADDRESS"
                                             ));
                                         }
-                                        kernel_addr = match base_cache[bidx].and_then(|(sidx, base)| {
+                                        cur_kernel = match base_cache[bidx].and_then(|(sidx, base)| {
                                             base.checked_add(u64::from(dw0)).map(|ea| (sidx, ea))
                                         }) {
                                             Some((s, a)) => TpcSlotAddr::Resolved(s, a),
@@ -1231,12 +1345,13 @@ fn decode_tpc_static_tensors(
                                         let lo = read_u32_le(buf, q + 8)?;
                                         let hi = read_u32_le(buf, q + 12)?;
                                         let off64 = u64::from(lo) | (u64::from(hi) << 32);
-                                        written[ti] = match base_cache[bidx].and_then(|(sidx, base)| {
+                                        cur_tensors[ti] = match base_cache[bidx].and_then(|(sidx, base)| {
                                             base.checked_add(off64).map(|ea| (sidx, ea))
                                         }) {
                                             Some((s, a)) => TpcSlotAddr::Resolved(s, a),
                                             None => TpcSlotAddr::Unresolved,
                                         };
+                                        written_here[ti] = true;
                                     } else if dreg == TPC_DREG_KERNEL_BASE_ADDR {
                                         if pred != 0 || rel != 0 || dw_enable != 3 {
                                             return Err(format!(
@@ -1246,7 +1361,7 @@ fn decode_tpc_static_tensors(
                                         let lo = read_u32_le(buf, q + 8)?;
                                         let hi = read_u32_le(buf, q + 12)?;
                                         let off64 = u64::from(lo) | (u64::from(hi) << 32);
-                                        kernel_addr = match base_cache[bidx].and_then(|(sidx, base)| {
+                                        cur_kernel = match base_cache[bidx].and_then(|(sidx, base)| {
                                             base.checked_add(off64).map(|ea| (sidx, ea))
                                         }) {
                                             Some((s, a)) => TpcSlotAddr::Resolved(s, a),
@@ -1298,8 +1413,9 @@ fn decode_tpc_static_tensors(
                         ));
                     }
                     out.push(TpcActivationInfo {
-                        tensors: written,
-                        kernel_addr,
+                        tensors: cur_tensors,
+                        written_here,
+                        kernel_addr: cur_kernel,
                     });
                     cur_descs.clear();
                 }
@@ -1865,12 +1981,15 @@ fn verify_wave_slot_order(
 }
 
 /// Validates that `ta` (already known to execute `role`'s exact trusted kernel `.text` digest)
-/// has resolved addresses on `0..arity` and untouched slots on `arity..TPC_TRACKED_TENSORS`.
+/// has resolved effective addresses on `0..arity`, freshly writes every unanchored slot indicated
+/// by `must_write_mask` (so an omitted write on an unanchored slot such as BF16 combine output `T4`
+/// can never inherit a stale register like `mw_plan`'s `rtr_out`), and writes no slots past `arity`.
 fn check_tpc_role_arity(
     ta: &TpcActivationInfo,
     act_idx: usize,
     role: &str,
     arity: usize,
+    must_write_mask: u8,
     ctx: &str,
 ) -> Result<(), String> {
     for ti in 0..arity {
@@ -1880,11 +1999,17 @@ fn check_tpc_role_arity(
                 ta.tensors[ti]
             ));
         }
+        if ((must_write_mask >> ti) & 1) != 0 && !ta.written_here[ti] {
+            return Err(format!(
+                "{ctx}: TPC {role} activation {act_idx} inherited unanchored tensor T{ti} ({:?}) without a fresh write",
+                ta.tensors[ti]
+            ));
+        }
     }
     for ti in arity..TPC_TRACKED_TENSORS {
-        if ta.tensors[ti] != TpcSlotAddr::Untouched {
+        if ta.written_here[ti] {
             return Err(format!(
-                "{ctx}: TPC {role} activation {act_idx} has unexpected/unresolved tensor T{ti} ({:?})",
+                "{ctx}: TPC {role} activation {act_idx} unexpectedly wrote tensor T{ti} ({:?})",
                 ta.tensors[ti]
             ));
         }
@@ -1948,22 +2073,51 @@ pub fn extract_wave_map(
     // Validate arity and exact global count of EVERY activation executing ANY of the four trusted
     // Wave MME kernel digests across the ENTIRE recipe so no extra/unresolved plan, gather, swiglu,
     // or comb activation can hide outside a layer's search sub-range.
+    let layout = kernels.layout;
     let mut all_plans: Vec<usize> = Vec::new();
     let mut total_gathers = 0usize;
     let mut total_sws = 0usize;
     let mut total_combs = 0usize;
     for (i, &dig) in tpc_digests.iter().enumerate() {
         if dig == kernels.plan.as_str() {
-            check_tpc_role_arity(&acts.tpc_acts[i], i, "mw_plan", 6, "recipe")?;
+            check_tpc_role_arity(
+                &acts.tpc_acts[i],
+                i,
+                "mw_plan",
+                layout.plan_arity(),
+                layout.plan_must_write_mask(),
+                "recipe",
+            )?;
             all_plans.push(i);
         } else if dig == kernels.gather.as_str() {
-            check_tpc_role_arity(&acts.tpc_acts[i], i, "mw_gather", 3, "recipe")?;
+            check_tpc_role_arity(
+                &acts.tpc_acts[i],
+                i,
+                "mw_gather",
+                layout.gather_arity(),
+                layout.gather_must_write_mask(),
+                "recipe",
+            )?;
             total_gathers += 1;
         } else if dig == kernels.swiglu.as_str() {
-            check_tpc_role_arity(&acts.tpc_acts[i], i, "mw_sw", 3, "recipe")?;
+            check_tpc_role_arity(
+                &acts.tpc_acts[i],
+                i,
+                "mw_sw",
+                layout.swiglu_arity(),
+                layout.swiglu_must_write_mask(),
+                "recipe",
+            )?;
             total_sws += 1;
         } else if dig == kernels.comb.as_str() {
-            check_tpc_role_arity(&acts.tpc_acts[i], i, "mw_comb", 5, "recipe")?;
+            check_tpc_role_arity(
+                &acts.tpc_acts[i],
+                i,
+                "mw_comb",
+                layout.comb_arity(),
+                layout.comb_must_write_mask(),
+                "recipe",
+            )?;
             total_combs += 1;
         }
     }
@@ -2116,27 +2270,109 @@ pub fn extract_wave_map(
 
         // Anchor every Wave MME first-slot buffer directly to the trusted TPC kernel provenance
         // chain inside this layer's exclusive TPC window `[pi, layer_tpc_end)`:
-        //   persistent `meta_tensor` -> unique trusted `mw_plan` (pos=T3, scnt=T5)
-        //   -> unique trusted `mw_comb` in `(pi, layer_tpc_end)` (Yb2=T0, pos=T1)
-        //   -> unique trusted `mw_gather` in `(pi, ci)` (pos=T1, xg2=T2)
-        //   -> exact `W` trusted `mw_sw[wi]` in `(gi, ci)` (GU_wi=T0, scnt+wi*B*4=T1, ACT_wi=T2)
+        //   BF16: plan(pos=T3, scnt=T5) -> comb(Yb2=T0, pos=T1) -> gather(pos=T1, xg2=T2)
+        //         -> sw[wi](GU=T0, scnt_wi=T1, ACT=T2)
+        //   FP8:  plan(pos=T3, scnt=T5, sexp=T6) -> comb(Yb2=T0, s3=T1, as=T2, pos=T3)
+        //         -> gather(pos=T1, xg8=T2, xs=T3)
+        //         -> sw[wi](GU=T0, s12=T1, xs_wi=T2, scnt_wi=T3, sexp_wi=T4, ACT8=T5, as_wi=T6)
+        let fp8_anchors = match (layout, exp.fp8_scales.as_ref()) {
+            (WaveTpcLayout::Bf16, None) => None,
+            (WaveTpcLayout::Bf16, Some(_)) => {
+                return Err(format!(
+                    "layer {li}: unexpected fp8_scales expectation under WaveTpcLayout::Bf16"
+                ));
+            }
+            (WaveTpcLayout::Fp8, None) => {
+                return Err(format!(
+                    "layer {li}: missing fp8_scales expectation under WaveTpcLayout::Fp8"
+                ));
+            }
+            (WaveTpcLayout::Fp8, Some(sc)) => {
+                if sc.scale_wave_bytes == 0 {
+                    return Err(format!(
+                        "layer {li}: FP8 scale_wave_bytes must be nonzero"
+                    ));
+                }
+                let s12_addr = acts
+                    .persist_tensor_addrs
+                    .get(&sc.s12_tensor)
+                    .copied()
+                    .ok_or_else(|| {
+                        format!(
+                            "layer {li}: persistent FP8 W12 scale tensor {} missing from recipe",
+                            sc.s12_tensor
+                        )
+                    })?;
+                let s3_addr = acts
+                    .persist_tensor_addrs
+                    .get(&sc.s3_tensor)
+                    .copied()
+                    .ok_or_else(|| {
+                        format!(
+                            "layer {li}: persistent FP8 W3 scale tensor {} missing from recipe",
+                            sc.s3_tensor
+                        )
+                    })?;
+                Some((s12_addr, s3_addr, sc.scale_wave_bytes))
+            }
+        };
+
         let pi = plan_indices[li];
         let layer_tpc_end = plan_indices
             .get(li + 1)
             .copied()
             .unwrap_or(acts.tpc_acts.len());
         let lctx = format!("layer {li}");
+        let rtr_addr = acts
+            .persist_tensor_addrs
+            .get(&exp.rtr_tensor)
+            .copied()
+            .ok_or_else(|| {
+                format!(
+                    "layer {li}: persistent Wave MME router tensor {} missing from recipe",
+                    exp.rtr_tensor
+                )
+            })?;
+        if acts.tpc_acts[pi].tensors[2] != TpcSlotAddr::Resolved(rtr_addr.0, rtr_addr.1) {
+            return Err(format!(
+                "layer {li}: TPC mw_plan activation {pi} rtr_in T2 ({:?}) != persistent router {} {rtr_addr:?}",
+                acts.tpc_acts[pi].tensors[2], exp.rtr_tensor
+            ));
+        }
+        if acts.tpc_acts[pi].tensors[4] != TpcSlotAddr::Resolved(rtr_addr.0, rtr_addr.1) {
+            return Err(format!(
+                "layer {li}: TPC mw_plan activation {pi} rtr_out T4 ({:?}) != persistent router {} {rtr_addr:?}",
+                acts.tpc_acts[pi].tensors[4], exp.rtr_tensor
+            ));
+        }
+        let rid_addr = acts.tpc_acts[pi].tensors[0].resolved().ok_or_else(|| {
+            format!("layer {li}: TPC mw_plan activation {pi} missing rid (T0) address")
+        })?;
         let pos_addr = acts.tpc_acts[pi].tensors[3].resolved().ok_or_else(|| {
             format!("layer {li}: TPC mw_plan activation {pi} missing pos (T3) address")
         })?;
         let scnt_addr = acts.tpc_acts[pi].tensors[5].resolved().ok_or_else(|| {
             format!("layer {li}: TPC mw_plan activation {pi} missing scnt (T5) address")
         })?;
+        let sexp_addr = if layout == WaveTpcLayout::Fp8 {
+            Some(acts.tpc_acts[pi].tensors[6].resolved().ok_or_else(|| {
+                format!("layer {li}: TPC mw_plan_fp8 activation {pi} missing sexp (T6) address")
+            })?)
+        } else {
+            None
+        };
 
         let mut layer_combs: Vec<usize> = Vec::new();
         for i in (pi + 1)..layer_tpc_end {
             if tpc_digests[i] == kernels.comb.as_str() {
-                check_tpc_role_arity(&acts.tpc_acts[i], i, "mw_comb", 5, &lctx)?;
+                check_tpc_role_arity(
+                    &acts.tpc_acts[i],
+                    i,
+                    "mw_comb",
+                    layout.comb_arity(),
+                    layout.comb_must_write_mask(),
+                    &lctx,
+                )?;
                 layer_combs.push(i);
             }
         }
@@ -2147,20 +2383,48 @@ pub fn extract_wave_map(
             ));
         }
         let ci = layer_combs[0];
-        if acts.tpc_acts[ci].tensors[1] != TpcSlotAddr::Resolved(pos_addr.0, pos_addr.1) {
+        let comb_pos_slot = layout.comb_pos_slot();
+        if acts.tpc_acts[ci].tensors[comb_pos_slot] != TpcSlotAddr::Resolved(pos_addr.0, pos_addr.1)
+        {
             return Err(format!(
-                "layer {li}: TPC mw_comb activation {ci} T1 ({:?}) != mw_plan pos {pos_addr:?}",
-                acts.tpc_acts[ci].tensors[1]
+                "layer {li}: TPC mw_comb activation {ci} T{comb_pos_slot} ({:?}) != mw_plan pos {pos_addr:?}",
+                acts.tpc_acts[ci].tensors[comb_pos_slot]
             ));
         }
         let yb2_addr = acts.tpc_acts[ci].tensors[0].resolved().ok_or_else(|| {
             format!("layer {li}: TPC mw_comb activation {ci} missing Yb2 (T0) address")
         })?;
+        let comb_as_addr = if let Some((_, s3_addr, _)) = fp8_anchors {
+            if acts.tpc_acts[ci].tensors[1] != TpcSlotAddr::Resolved(s3_addr.0, s3_addr.1) {
+                return Err(format!(
+                    "layer {li}: TPC mw_comb_fp8 activation {ci} T1 ({:?}) != persistent s3 {s3_addr:?}",
+                    acts.tpc_acts[ci].tensors[1]
+                ));
+            }
+            if acts.tpc_acts[ci].tensors[4] != TpcSlotAddr::Resolved(rid_addr.0, rid_addr.1) {
+                return Err(format!(
+                    "layer {li}: TPC mw_comb_fp8 activation {ci} rid T4 ({:?}) != mw_plan_fp8 rid T0 {rid_addr:?}",
+                    acts.tpc_acts[ci].tensors[4]
+                ));
+            }
+            Some(acts.tpc_acts[ci].tensors[2].resolved().ok_or_else(|| {
+                format!("layer {li}: TPC mw_comb_fp8 activation {ci} missing a_scale (T2) address")
+            })?)
+        } else {
+            None
+        };
 
         let mut layer_gathers: Vec<usize> = Vec::new();
         for i in (pi + 1)..ci {
             if tpc_digests[i] == kernels.gather.as_str() {
-                check_tpc_role_arity(&acts.tpc_acts[i], i, "mw_gather", 3, &lctx)?;
+                check_tpc_role_arity(
+                    &acts.tpc_acts[i],
+                    i,
+                    "mw_gather",
+                    layout.gather_arity(),
+                    layout.gather_must_write_mask(),
+                    &lctx,
+                )?;
                 layer_gathers.push(i);
             }
         }
@@ -2180,11 +2444,25 @@ pub fn extract_wave_map(
         let xg2_addr = acts.tpc_acts[gi].tensors[2].resolved().ok_or_else(|| {
             format!("layer {li}: TPC mw_gather activation {gi} missing xg2 (T2) address")
         })?;
+        let gather_xs_addr = if layout == WaveTpcLayout::Fp8 {
+            Some(acts.tpc_acts[gi].tensors[3].resolved().ok_or_else(|| {
+                format!("layer {li}: TPC mw_gather_fp8 activation {gi} missing x_scale (T3) address")
+            })?)
+        } else {
+            None
+        };
 
         let mut layer_sws: Vec<usize> = Vec::new();
         for i in (gi + 1)..ci {
             if tpc_digests[i] == kernels.swiglu.as_str() {
-                check_tpc_role_arity(&acts.tpc_acts[i], i, "mw_sw", 3, &lctx)?;
+                check_tpc_role_arity(
+                    &acts.tpc_acts[i],
+                    i,
+                    "mw_sw",
+                    layout.swiglu_arity(),
+                    layout.swiglu_must_write_mask(),
+                    &lctx,
+                )?;
                 layer_sws.push(i);
             }
         }
@@ -2218,10 +2496,11 @@ pub fn extract_wave_map(
                 .and_then(|d| scnt_addr.1.checked_add(d))
                 .ok_or_else(|| format!("layer {li} wave {wi}: scnt offset overflow"))?;
             let want_scnt_wi = TpcSlotAddr::Resolved(scnt_addr.0, scnt_wi_off);
+            let sw_scnt_slot = layout.sw_scnt_slot();
             let sw_idxs: Vec<usize> = layer_sws
                 .iter()
                 .copied()
-                .filter(|&i| acts.tpc_acts[i].tensors[1] == want_scnt_wi)
+                .filter(|&i| acts.tpc_acts[i].tensors[sw_scnt_slot] == want_scnt_wi)
                 .collect();
             if sw_idxs.len() != 1 {
                 return Err(format!(
@@ -2230,11 +2509,56 @@ pub fn extract_wave_map(
                 ));
             }
             let swi = sw_idxs[0];
+            if let Some((s12_addr, _, scale_wave_bytes)) = fp8_anchors {
+                if acts.tpc_acts[swi].tensors[1] != TpcSlotAddr::Resolved(s12_addr.0, s12_addr.1) {
+                    return Err(format!(
+                        "layer {li} wave {wi}: TPC mw_sw_fp8 activation {swi} T1 ({:?}) != persistent s12 {s12_addr:?}",
+                        acts.tpc_acts[swi].tensors[1]
+                    ));
+                }
+                let sexp_base = sexp_addr.expect("FP8 layout requires sexp_addr");
+                let sexp_wi_off = (wi as u64)
+                    .checked_mul((b as u64) * 4)
+                    .and_then(|d| sexp_base.1.checked_add(d))
+                    .ok_or_else(|| format!("layer {li} wave {wi}: sexp offset overflow"))?;
+                let want_sexp_wi = TpcSlotAddr::Resolved(sexp_base.0, sexp_wi_off);
+                if acts.tpc_acts[swi].tensors[4] != want_sexp_wi {
+                    return Err(format!(
+                        "layer {li} wave {wi}: TPC mw_sw_fp8 activation {swi} T4 ({:?}) != expected sexp {want_sexp_wi:?}",
+                        acts.tpc_acts[swi].tensors[4]
+                    ));
+                }
+                let xs_base = gather_xs_addr.expect("FP8 layout requires x_scale");
+                let xs_wi_off = (wi as u64)
+                    .checked_mul(scale_wave_bytes)
+                    .and_then(|d| xs_base.1.checked_add(d))
+                    .ok_or_else(|| format!("layer {li} wave {wi}: x_scale offset overflow"))?;
+                let want_xs_wi = TpcSlotAddr::Resolved(xs_base.0, xs_wi_off);
+                if acts.tpc_acts[swi].tensors[2] != want_xs_wi {
+                    return Err(format!(
+                        "layer {li} wave {wi}: TPC mw_sw_fp8 activation {swi} T2 ({:?}) != expected x_scale {want_xs_wi:?}",
+                        acts.tpc_acts[swi].tensors[2]
+                    ));
+                }
+                let as_base = comb_as_addr.expect("FP8 layout requires a_scale");
+                let as_wi_off = (wi as u64)
+                    .checked_mul(scale_wave_bytes)
+                    .and_then(|d| as_base.1.checked_add(d))
+                    .ok_or_else(|| format!("layer {li} wave {wi}: a_scale offset overflow"))?;
+                let want_as_wi = TpcSlotAddr::Resolved(as_base.0, as_wi_off);
+                if acts.tpc_acts[swi].tensors[6] != want_as_wi {
+                    return Err(format!(
+                        "layer {li} wave {wi}: TPC mw_sw_fp8 activation {swi} T6 ({:?}) != expected a_scale {want_as_wi:?}",
+                        acts.tpc_acts[swi].tensors[6]
+                    ));
+                }
+            }
             let gu_wi_addr = acts.tpc_acts[swi].tensors[0].resolved().ok_or_else(|| {
                 format!("layer {li} wave {wi}: TPC mw_sw activation {swi} missing GU (T0) address")
             })?;
-            let act_wi_addr = acts.tpc_acts[swi].tensors[2].resolved().ok_or_else(|| {
-                format!("layer {li} wave {wi}: TPC mw_sw activation {swi} missing ACT (T2) address")
+            let sw_act_slot = layout.sw_act_slot();
+            let act_wi_addr = acts.tpc_acts[swi].tensors[sw_act_slot].resolved().ok_or_else(|| {
+                format!("layer {li} wave {wi}: TPC mw_sw activation {swi} missing ACT (T{sw_act_slot}) address")
             })?;
 
             // Anchor W12 input (`xg2`) directly to `mw_gather`'s output buffer + wave offset.
@@ -2429,6 +2753,24 @@ mod tests {
         tpc_early_static_switch_cq: bool,
         tpc_missing_static_switch_cq: bool,
         sentinel_nonzero_off_in_sec: bool,
+        fp8_layout: bool,
+        fp8_scale_wave_bytes: u32,
+        fp8_bad_s12: bool,
+        fp8_bad_s3: bool,
+        fp8_bad_sexp: bool,
+        fp8_bad_xs: bool,
+        fp8_bad_as: bool,
+        fp8_elide_w1_s12: bool,
+        fp8_sw_extra_t7: bool,
+        fp8_bad_comb_rid: bool,
+        fp8_stale_comb_rid: bool,
+        plan_bad_rtr_in: bool,
+        plan_bad_rtr_out: bool,
+        plan_stale_rtr_in: bool,
+        plan_stale_rtr_out: bool,
+        bf16_comb_elide_sr_t4: bool,
+        gather_elide_x_t0: bool,
+        fp8_comb_elide_sr_t7: bool,
     }
 
     impl Default for SynthOpts {
@@ -2475,6 +2817,24 @@ mod tests {
                 tpc_early_static_switch_cq: false,
                 tpc_missing_static_switch_cq: false,
                 sentinel_nonzero_off_in_sec: false,
+                fp8_layout: false,
+                fp8_scale_wave_bytes: 0x40,
+                fp8_bad_s12: false,
+                fp8_bad_s3: false,
+                fp8_bad_sexp: false,
+                fp8_bad_xs: false,
+                fp8_bad_as: false,
+                fp8_elide_w1_s12: false,
+                fp8_sw_extra_t7: false,
+                fp8_bad_comb_rid: false,
+                fp8_stale_comb_rid: false,
+                plan_bad_rtr_in: false,
+                plan_bad_rtr_out: false,
+                plan_stale_rtr_in: false,
+                plan_stale_rtr_out: false,
+                bf16_comb_elide_sr_t4: false,
+                gather_elide_x_t0: false,
+                fp8_comb_elide_sr_t7: false,
             }
         }
     }
@@ -2487,6 +2847,7 @@ mod tests {
 
     fn test_kernels() -> WaveKernelDigests {
         WaveKernelDigests {
+            layout: WaveTpcLayout::Bf16,
             plan: sha256_hex(TEST_BLOB_PLAN),
             gather: sha256_hex(TEST_BLOB_GATHER),
             swiglu: sha256_hex(TEST_BLOB_SW),
@@ -2747,20 +3108,178 @@ mod tests {
         };
         if let Some(meta_pos) = tensors.iter().position(|&(n, _)| n == "L0_mme_meta") {
             let meta_bidx = (meta_pos as u32) + 1;
+            let rtr_bidx = tensors
+                .iter()
+                .position(|&(n, _)| n == "mme_rtr_in")
+                .map(|p| (p as u32) + 1)
+                .unwrap_or(0);
             let pos_off = 0x100u32;
             let scnt_off = 0x200u32;
+            let sexp_off = 0x280u32;
+            let xs_off = 0x500u32;
+            let as_off = 0x700u32;
+            if opts.plan_stale_rtr_in || opts.plan_stale_rtr_out {
+                // Preceding unrelated activation populates T2/T4 with non-router scratch addresses
+                // so an elided T2/T4 write on mw_plan inherits a stale non-router base.
+                emit_tpc_act(
+                    &mut exec_buf,
+                    &mut tpc_sbuf,
+                    &[(2, 0, 0x9000), (4, 0, 0x9400)],
+                    0x14000,
+                    CPU_INDEX_ALL,
+                    None,
+                    false,
+                    false,
+                );
+            }
+            let plan_rtr_entries = |entries: &mut Vec<(usize, u32, u32)>| {
+                if !opts.plan_stale_rtr_in {
+                    let (b, o) = if opts.plan_bad_rtr_in { (0, 0x90) } else { (rtr_bidx, 0) };
+                    entries.push((2, b, o));
+                }
+                if !opts.plan_stale_rtr_out {
+                    let (b, o) = if opts.plan_bad_rtr_out { (0, 0x90) } else { (rtr_bidx, 0) };
+                    entries.push((4, b, o));
+                }
+            };
+            if opts.fp8_layout {
+                let s12_bidx = tensors
+                    .iter()
+                    .position(|&(n, _)| n == "L0_EW12_scale")
+                    .map(|p| (p as u32) + 1)
+                    .unwrap_or(0);
+                let s3_bidx = tensors
+                    .iter()
+                    .position(|&(n, _)| n == "L0_EW3_scale")
+                    .map(|p| (p as u32) + 1)
+                    .unwrap_or(0);
+                // mw_plan_fp8: 7 tensors (T0..T6)
+                let mut plan_entries = vec![
+                    (0, 0, 0x80),
+                    (1, meta_bidx, 0),
+                    (3, 0, pos_off),
+                    (5, 0, scnt_off),
+                    (6, 0, sexp_off),
+                ];
+                plan_rtr_entries(&mut plan_entries);
+                emit_tpc_act(
+                    &mut exec_buf,
+                    &mut tpc_sbuf,
+                    &plan_entries,
+                    0x10000,
+                    CPU_INDEX_ALL,
+                    None,
+                    false,
+                    false,
+                );
+                // mw_gather_fp8: 4 tensors (T0..T3)
+                emit_tpc_act(
+                    &mut exec_buf,
+                    &mut tpc_sbuf,
+                    &[
+                        (0, 0, 0x40),
+                        (1, 0, pos_off),
+                        (2, 0, opts.tpc_xg2_off),
+                        (3, 0, xs_off),
+                    ],
+                    0x11000,
+                    CPU_INDEX_ALL,
+                    None,
+                    false,
+                    false,
+                );
+                // mw_sw_fp8[wi]: 7 tensors (T0..T6)
+                for (wi, &(gu_off, act_off)) in opts.tpc_waves.iter().enumerate() {
+                    let sc_wi = scnt_off + (wi as u32) * opts.tpc_wave_slots * 4;
+                    let se_wi = sexp_off
+                        + (wi as u32) * opts.tpc_wave_slots * 4
+                        + if opts.fp8_bad_sexp && wi == 0 { 4 } else { 0 };
+                    let xs_wi = xs_off
+                        + (wi as u32) * opts.fp8_scale_wave_bytes
+                        + if opts.fp8_bad_xs && wi == 0 { 4 } else { 0 };
+                    let as_wi = as_off
+                        + (wi as u32) * opts.fp8_scale_wave_bytes
+                        + if opts.fp8_bad_as && wi == 0 { 4 } else { 0 };
+                    let sw_s12_bidx = if opts.fp8_bad_s12 { s3_bidx } else { s12_bidx };
+                    let mut sw_entries: Vec<(usize, u32, u32)> = vec![
+                        (0, 0, gu_off),
+                        (2, 0, xs_wi),
+                        (3, 0, sc_wi),
+                        (4, 0, se_wi),
+                        (5, 0, act_off),
+                        (6, 0, as_wi),
+                    ];
+                    if !(opts.fp8_elide_w1_s12 && wi == 1) {
+                        sw_entries.push((1, sw_s12_bidx, 0));
+                    }
+                    if opts.fp8_sw_extra_t7 && wi == 0 {
+                        sw_entries.push((7, 0, 0x900));
+                    }
+                    emit_tpc_act(
+                        &mut exec_buf,
+                        &mut tpc_sbuf,
+                        &sw_entries,
+                        0x12000,
+                        CPU_INDEX_ALL,
+                        None,
+                        false,
+                        false,
+                    );
+                }
+                // mw_comb_fp8: 8 tensors (T0..T7)
+                if opts.fp8_comb_elide_sr_t7 {
+                    // Populate T7 in an earlier unrelated activation so eliding T7 on mw_comb_fp8
+                    // still leaves T7 Resolved in the register shadow without a fresh write.
+                    emit_tpc_act(
+                        &mut exec_buf,
+                        &mut tpc_sbuf,
+                        &[(7, 0, 0x55000)],
+                        0x14000,
+                        CPU_INDEX_ALL,
+                        None,
+                        false,
+                        false,
+                    );
+                }
+                let comb_s3_bidx = if opts.fp8_bad_s3 { s12_bidx } else { s3_bidx };
+                let mut comb_entries = vec![
+                    (0, 0, opts.tpc_yb2_off),
+                    (1, comb_s3_bidx, 0),
+                    (2, 0, as_off),
+                    (3, 0, pos_off),
+                    (5, 0, 0x300),
+                    (6, 0, 0x400),
+                ];
+                if !opts.fp8_comb_elide_sr_t7 {
+                    comb_entries.push((7, 0, 0x50000));
+                }
+                if !opts.fp8_stale_comb_rid {
+                    let rid_off = if opts.fp8_bad_comb_rid { 0x84 } else { 0x80 };
+                    comb_entries.push((4, 0, rid_off));
+                }
+                emit_tpc_act(
+                    &mut exec_buf,
+                    &mut tpc_sbuf,
+                    &comb_entries,
+                    0x13000,
+                    CPU_INDEX_ALL,
+                    None,
+                    false,
+                    false,
+                );
+            } else {
             // mw_plan: 6 tensors (T0..T5)
+            let mut plan_entries = vec![
+                (0, 0, 0x80),
+                (1, meta_bidx, 0),
+                (3, 0, pos_off),
+                (5, 0, scnt_off),
+            ];
+            plan_rtr_entries(&mut plan_entries);
             emit_tpc_act(
                 &mut exec_buf,
                 &mut tpc_sbuf,
-                &[
-                    (0, 0, 0x80),
-                    (1, meta_bidx, 0),
-                    (2, 0, 0x90),
-                    (3, 0, pos_off),
-                    (4, 0, 0x90),
-                    (5, 0, scnt_off),
-                ],
+                &plan_entries,
                 0x10000,
                 CPU_INDEX_ALL,
                 None,
@@ -2778,10 +3297,14 @@ mod tests {
             } else {
                 CPU_INDEX_ALL
             };
+            let mut gather_entries = vec![(1, 0, pos_off), (2, 0, opts.tpc_xg2_off)];
+            if !opts.gather_elide_x_t0 {
+                gather_entries.insert(0, (0, 0, 0x40));
+            }
             emit_tpc_act(
                 &mut exec_buf,
                 &mut tpc_sbuf,
-                &[(0, 0, 0x40), (1, 0, pos_off), (2, 0, opts.tpc_xg2_off)],
+                &gather_entries,
                 gather_kern_off,
                 gather_cpu,
                 opts.tpc_wreg32_clobber_xg2.then_some(2),
@@ -2828,22 +3351,26 @@ mod tests {
                 );
             }
             // mw_comb: 5 tensors (T0..T4)
+            let mut bf16_comb_entries = vec![
+                (0, 0, opts.tpc_yb2_off),
+                (1, 0, pos_off),
+                (2, 0, 0x300),
+                (3, 0, 0x400),
+            ];
+            if !opts.bf16_comb_elide_sr_t4 {
+                bf16_comb_entries.push((4, 0, 0x50000));
+            }
             emit_tpc_act(
                 &mut exec_buf,
                 &mut tpc_sbuf,
-                &[
-                    (0, 0, opts.tpc_yb2_off),
-                    (1, 0, pos_off),
-                    (2, 0, 0x300),
-                    (3, 0, 0x400),
-                    (4, 0, 0x50000),
-                ],
+                &bf16_comb_entries,
                 0x13000,
                 CPU_INDEX_ALL,
                 None,
                 false,
                 false,
             );
+            }
             if opts.tpc_unrelated_sram_bulk {
                 // Unrelated SRAM-backed TPC kernel writing T2_LO via WREG32 and T2_HI+metadata
                 // via WREG_BULK at 0xB680 (exact Gaudi 2 SRAM descriptor pattern).
@@ -3051,6 +3578,7 @@ mod tests {
             ("L0_EW12_s0", 11),
             ("L0_EW3_s0", 12),
             ("L0_mme_meta", 20),
+            ("mme_rtr_in", 23),
         ];
         let acts = [
             (10, 0x0, 0x0),
@@ -3078,6 +3606,7 @@ mod tests {
         );
         let exp = [WaveLayerExpectation {
             meta_tensor: "L0_mme_meta".into(),
+            rtr_tensor: "mme_rtr_in".into(),
             w12_tensor: "L0_EW12_s0".into(),
             w3_tensor: "L0_EW3_s0".into(),
             n_waves: 2,
@@ -3086,6 +3615,7 @@ mod tests {
             w12_c_stride: 0x800,
             w3_a_stride: 0x400,
             w3_c_stride: 0x1000,
+            fp8_scales: None,
         }];
         let kernels = test_kernels();
         let map =
@@ -3112,6 +3642,7 @@ mod tests {
             ("L0_EW12_s0", 11),
             ("L0_EW3_s0", 12),
             ("L0_mme_meta", 20),
+            ("mme_rtr_in", 23),
         ];
         let valid_acts = [
             (10, 0x0, 0x0),
@@ -3123,6 +3654,7 @@ mod tests {
         let kernels = test_kernels();
         let exp = [WaveLayerExpectation {
             meta_tensor: "L0_mme_meta".into(),
+            rtr_tensor: "mme_rtr_in".into(),
             w12_tensor: "L0_EW12_s0".into(),
             w3_tensor: "L0_EW3_s0".into(),
             n_waves: 1,
@@ -3131,6 +3663,7 @@ mod tests {
             w12_c_stride: 0x800,
             w3_a_stride: 0x400,
             w3_c_stride: 0x1000,
+            fp8_scales: None,
         }];
 
         // Interleaved dense GEMM
@@ -3285,6 +3818,7 @@ mod tests {
         // Swapped cross-wave W12 order (wave 1 before wave 0)
         let exp2 = [WaveLayerExpectation {
             meta_tensor: "L0_mme_meta".into(),
+            rtr_tensor: "mme_rtr_in".into(),
             w12_tensor: "L0_EW12_s0".into(),
             w3_tensor: "L0_EW3_s0".into(),
             n_waves: 2,
@@ -3293,6 +3827,7 @@ mod tests {
             w12_c_stride: 0x800,
             w3_a_stride: 0x400,
             w3_c_stride: 0x1000,
+            fp8_scales: None,
         }];
         let swapped_waves = synth_recipe(
             &tensors,
@@ -3655,5 +4190,129 @@ mod tests {
             },
         );
         assert!(parse_and_extract_wave_map(&nonzero_sentinel_off, &exp, &kernels).is_err());
+
+        // Planner rtr_in / rtr_out wrong writes, stale inherited non-router bases, and elided
+        // unanchored slots (BF16 mw_comb T4 inheriting mw_plan's live rtr_out, mw_gather T0) must fail
+        for mutate in [
+            |o: &mut SynthOpts| o.plan_bad_rtr_in = true,
+            |o: &mut SynthOpts| o.plan_bad_rtr_out = true,
+            |o: &mut SynthOpts| o.plan_stale_rtr_in = true,
+            |o: &mut SynthOpts| o.plan_stale_rtr_out = true,
+            |o: &mut SynthOpts| o.bf16_comb_elide_sr_t4 = true,
+            |o: &mut SynthOpts| o.gather_elide_x_t0 = true,
+        ] {
+            let mut o = SynthOpts::default();
+            mutate(&mut o);
+            let bad = synth_recipe(&tensors, &valid_acts, &o);
+            assert!(parse_and_extract_wave_map(&bad, &exp, &kernels).is_err());
+        }
+    }
+
+    #[test]
+    fn extracts_fp8_multi_wave_and_rejects_scale_mismatches() {
+        let tensors = [
+            ("L0_W_qkvz", 10),
+            ("L0_EW12_s0", 11),
+            ("L0_EW3_s0", 12),
+            ("L0_mme_meta", 20),
+            ("L0_EW12_scale", 21),
+            ("L0_EW3_scale", 22),
+            ("mme_rtr_in", 23),
+        ];
+        // 2 dense + 2 waves x (2 W12 + 2 W3) + 1 trailing dense; FP8 inputs (half BF16 stride), BF16 outputs.
+        let acts = [
+            (10, 0x0, 0x0),
+            (10, 0x0, 0x0),
+            // Wave 0: W12 (A=0x1000..0x1800, C=0x20000..0x20800), W3 (A=0x8000..0x8200, C=0x40000..0x41000)
+            (11, 0x1000, 0x20000),
+            (11, 0x1800, 0x20800),
+            (12, 0x8000, 0x40000),
+            (12, 0x8200, 0x41000),
+            // Wave 1: W12 (A=0x2000..0x2800, C=0x21000..0x21800), W3 (A=0x8400..0x8600, C=0x42000..0x43000)
+            (11, 0x2000, 0x21000),
+            (11, 0x2800, 0x21800),
+            (12, 0x8400, 0x42000),
+            (12, 0x8600, 0x43000),
+            (10, 0x0, 0x0),
+        ];
+        let mut kernels = test_kernels();
+        kernels.layout = WaveTpcLayout::Fp8;
+        let exp = [WaveLayerExpectation {
+            meta_tensor: "L0_mme_meta".into(),
+            rtr_tensor: "mme_rtr_in".into(),
+            w12_tensor: "L0_EW12_s0".into(),
+            w3_tensor: "L0_EW3_s0".into(),
+            n_waves: 2,
+            wave_slots: 2,
+            w12_a_stride: 0x800,
+            w12_c_stride: 0x800,
+            w3_a_stride: 0x200,
+            w3_c_stride: 0x1000,
+            fp8_scales: Some(WaveFp8ScaleExpectation {
+                s12_tensor: "L0_EW12_scale".into(),
+                s3_tensor: "L0_EW3_scale".into(),
+                scale_wave_bytes: 0x40,
+            }),
+        }];
+        let base_opts = || SynthOpts {
+            fp8_layout: true,
+            fp8_scale_wave_bytes: 0x40,
+            tpc_waves: vec![(0x20000, 0x8000), (0x21000, 0x8400)],
+            tpc_wave_slots: 2,
+            tpc_unrelated_sram_bulk: true,
+            ..Default::default()
+        };
+        let raw_ok = synth_recipe(&tensors, &acts, &base_opts());
+        let map = parse_and_extract_wave_map(&raw_ok, &exp, &kernels)
+            .expect("valid FP8 dual-engine multi-wave recipe");
+        assert_eq!(map.total_mme_acts, 11);
+        assert_eq!(
+            map.layers[0],
+            LayerWavePos {
+                rtr_off: 2,
+                wave_stride: 4,
+                wave_slots: 2,
+                n_waves: 2,
+                a12: 1,
+                a3: 1,
+            }
+        );
+
+        // BF16 layout must reject FP8 recipe (wrong arities)
+        let bf16_kernels = test_kernels();
+        assert!(parse_and_extract_wave_map(&raw_ok, &exp, &bf16_kernels).is_err());
+        // Missing fp8_scales under WaveTpcLayout::Fp8 must fail
+        let mut exp_no_sc = exp.clone();
+        exp_no_sc[0].fp8_scales = None;
+        assert!(parse_and_extract_wave_map(&raw_ok, &exp_no_sc, &kernels).is_err());
+
+        // Elided unchanged T1 (s12) on wave 1 (Gaudi 2 DescriptorShadow persistence) must succeed
+        let mut o_elide = base_opts();
+        o_elide.fp8_elide_w1_s12 = true;
+        let raw_elide = synth_recipe(&tensors, &acts, &o_elide);
+        assert!(parse_and_extract_wave_map(&raw_elide, &exp, &kernels).is_ok());
+
+        // Swapped s12/s3, shifted sexp/x_scale/a_scale, extra T7 write, wrong or stale-inherited
+        // combine rid T4, and wrong or stale-inherited planner rtr_in/rtr_out must all fail
+        for mutate in [
+            |o: &mut SynthOpts| o.fp8_bad_s12 = true,
+            |o: &mut SynthOpts| o.fp8_bad_s3 = true,
+            |o: &mut SynthOpts| o.fp8_bad_sexp = true,
+            |o: &mut SynthOpts| o.fp8_bad_xs = true,
+            |o: &mut SynthOpts| o.fp8_bad_as = true,
+            |o: &mut SynthOpts| o.fp8_sw_extra_t7 = true,
+            |o: &mut SynthOpts| o.fp8_bad_comb_rid = true,
+            |o: &mut SynthOpts| o.fp8_stale_comb_rid = true,
+            |o: &mut SynthOpts| o.plan_bad_rtr_in = true,
+            |o: &mut SynthOpts| o.plan_bad_rtr_out = true,
+            |o: &mut SynthOpts| o.plan_stale_rtr_in = true,
+            |o: &mut SynthOpts| o.plan_stale_rtr_out = true,
+            |o: &mut SynthOpts| o.fp8_comb_elide_sr_t7 = true,
+        ] {
+            let mut o = base_opts();
+            mutate(&mut o);
+            let bad = synth_recipe(&tensors, &acts, &o);
+            assert!(parse_and_extract_wave_map(&bad, &exp, &kernels).is_err());
+        }
     }
 }

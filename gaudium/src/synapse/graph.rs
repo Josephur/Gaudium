@@ -275,13 +275,14 @@ impl GraphBuilder {
     }
 
     /// Returns all `NodeId`s created at or after `start_node` whose GUID runs on the MME
-    /// (`"gemm"` or `"batch_gemm"`), used to insert control barriers before Wave MME planners.
+    /// (`"gemm"`, `"batch_gemm"`, or `"fp8_gemm_bf16"`), used to insert control barriers before
+    /// Wave MME planners.
     pub fn mme_nodes_since(&self, start_node: usize) -> Vec<NodeId> {
         self.nodes
             .iter()
             .enumerate()
             .skip(start_node)
-            .filter(|(_, n)| n.guid == "gemm" || n.guid == "batch_gemm")
+            .filter(|(_, n)| matches!(n.guid.as_str(), "gemm" | "batch_gemm" | "fp8_gemm_bf16"))
             .map(|(i, _)| NodeId(i))
             .collect()
     }
@@ -702,8 +703,14 @@ impl GraphBuilder {
             h.update_u64(b.0 as u64);
         }
 
-        h.update_u64(self.kernel_elf_hashes.len() as u64);
-        for (k, d) in &self.kernel_elf_hashes {
+        let uses_wave = self.mme_rtr_cur.is_some();
+        let elfs: Vec<&(String, String)> = self
+            .kernel_elf_hashes
+            .iter()
+            .filter(|(k, _)| uses_wave || !crate::engine::mme_moe::is_mme_wave_only_hash_key(k))
+            .collect();
+        h.update_u64(elfs.len() as u64);
+        for (k, d) in elfs {
             h.update_str(k);
             h.update_str(d);
         }

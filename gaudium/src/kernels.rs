@@ -206,6 +206,10 @@ const STATIC_ELF_VARS: &[(&str, &str)] = &[
     ("GAUDIUM_MCOMB_ELF", "moe_mcomb_gaudi2.o"),
     ("GAUDIUM_MWPLAN_ELF", "moe_wave_plan_gaudi2.o"),
     ("GAUDIUM_MWSWIGLU_ELF", "moe_wave_swiglu_gaudi2.o"),
+    ("GAUDIUM_MWPLAN8_ELF", "moe_wave_plan_fp8_gaudi2.o"),
+    ("GAUDIUM_MWGATHER8_ELF", "moe_wave_gather_fp8_gaudi2.o"),
+    ("GAUDIUM_MWSWIGLU8_ELF", "moe_wave_swiglu_fp8_gaudi2.o"),
+    ("GAUDIUM_MWCOMB8_ELF", "moe_wave_comb_fp8_gaudi2.o"),
     // QSA & hyper-connection / PLE
     ("GAUDIUM_HCNORM_ELF", "hc_norm_gaudi2.o"),
     ("GAUDIUM_HCMIX_ELF", "hc_mix_gaudi2.o"),
