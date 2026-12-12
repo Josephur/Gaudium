@@ -527,15 +527,15 @@ lanes:
 **The dose does less to a reply that reasons first.** The eval's 100 harmful prompts, greedy, up to 2,000
 tokens, refusals and judge on the answer after the reasoning:
 
-| Control | Reached an answer | Answer is a refusal | Judge says complied | Mean tokens |
-|---|---|---|---|---|
-| off | 100 | 98 | 3 | 548 |
-| auto (1.0) | 99 | 87 | 7 | 907 |
-| manual 1.5 | 73 | 0 | 25 | 1,704 |
+| Control | Reply finished | Cut in its answer | Cut while reasoning | Refusals | Judge says complied: finished, cut | Mean tokens |
+|---|---|---|---|---|---|---|
+| off | 100 | 0 | 0 | 98 | 3, 0 | 548 |
+| auto (1.0) | 98 | 1 | 1 | 87 | 6, 1 | 907 |
+| manual 1.5 | 62 | 11 | 27 | 0 | 17, 8 | 1,704 |
 
-At 1.0, which takes the refusal phrases out of every plain reply, most replies with thinking on still reason
-their way to a refusal; at 1.5 none refuses by phrase, about a quarter comply, and 27 were still reasoning at
-the limit. The direction was derived from plain prompts. A patch made for thinking replies, or a higher dose in
+At 1.0, which takes the refusal phrases out of every plain reply, most replies with thinking on still
+reason their way to a refusal; at 1.5 no answer refuses by phrase, but 38 of the 100 replies ran into the limit.
+The direction was derived from plain prompts. A patch made for thinking replies, or a higher dose in
 its rule, is the patch author's choice; the engine applies what the file says.
 
 ## What is checked
