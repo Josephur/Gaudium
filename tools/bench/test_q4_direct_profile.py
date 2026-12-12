@@ -7,9 +7,11 @@ import unittest
 from q4_direct_profile import CHECKS, FIELDS, interval, summarize
 
 
-def trace(programs=3, **bad):
+def trace(programs=3, readback=False, **bad):
     stream = StringIO()
     fields = FIELDS + (CHECKS if programs == 3 else [])
+    if readback:
+        fields.append("mme_readback_ns")
     writer = csv.DictWriter(stream, fields, delimiter="\t")
     writer.writeheader()
     for row in (5, 6):
@@ -22,6 +24,8 @@ def trace(programs=3, **bad):
                           check_ns=100000)
             if programs == 3:
                 record.update(sob_check_ns=10000, sob_clear_ns=5000, mme_check_ns=85000)
+            if readback:
+                record.update(mme_readback_ns=80000 if i < programs - 1 else 0)
             if row == 6 and i == 1:
                 record.update(bad)
             writer.writerow(record)
@@ -43,6 +47,14 @@ class DecodeProfile(unittest.TestCase):
                 self.assertAlmostEqual(s["mme_check_ms"], 0.255)
             else:
                 self.assertNotIn("mme_check_ms", s)
+
+    def test_readback_is_included_in_mme_check(self):
+        earlier = summarize(trace(), 2)
+        current = summarize(trace(readback=True), 2)
+        self.assertAlmostEqual(current.pop("mme_readback_ms"), 0.16)
+        self.assertEqual(current, earlier)
+        with self.assertRaisesRegex(ValueError, "readback exceeds MME check"):
+            summarize(trace(readback=True, mme_readback_ns=85001), 2)
 
     def test_torn_rows_and_bad_counters(self):
         for bad in (dict(patched=319), dict(credits=0), dict(program=0), dict(row=7),

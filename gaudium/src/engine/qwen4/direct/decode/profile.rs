@@ -61,7 +61,7 @@ impl Trace {
                         .open(file)
                         .map_err(|e| format!("create direct trace {}: {e}", file.display()))?,
                 );
-                writeln!(file, "row\tprogram\tstart_tick\tend_tick\tspan_ticks\tgap_ticks\tsetup_ns\tapply_ns\treset_ns\tencode_ns\tsubmit_ns\tdrain_ns\tcheck_ns\tpatched\tcredits\tsob_check_ns\tsob_clear_ns\tmme_check_ns")?;
+                writeln!(file, "row\tprogram\tstart_tick\tend_tick\tspan_ticks\tgap_ticks\tsetup_ns\tapply_ns\treset_ns\tencode_ns\tsubmit_ns\tdrain_ns\tcheck_ns\tpatched\tcredits\tsob_check_ns\tsob_clear_ns\tmme_check_ns\tmme_readback_ns")?;
                 Some(file)
             } else {
                 None
@@ -84,7 +84,7 @@ impl Trace {
                     if let Some(f) = &mut out {
                         writeln!(
                             f,
-                            "{step}\t{i}\t{}\t{}\t{}\t{gap}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                            "{step}\t{i}\t{}\t{}\t{}\t{gap}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                             m.start,
                             m.end,
                             m.span_ticks,
@@ -100,6 +100,7 @@ impl Trace {
                             h.counters.as_nanos(),
                             h.clear_readback.as_nanos(),
                             h.mme_check.as_nanos(),
+                            h.mme_readback.as_nanos(),
                         )?;
                     }
                 }

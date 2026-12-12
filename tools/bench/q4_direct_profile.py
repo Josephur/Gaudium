@@ -22,7 +22,7 @@ def interval(start, end):
 
 def summarize(stream, expected_rows):
     reader = csv.DictReader(stream, delimiter="\t")
-    if reader.fieldnames not in (FIELDS, FIELDS + CHECKS):
+    if reader.fieldnames not in (FIELDS, FIELDS + CHECKS, FIELDS + CHECKS + ["mme_readback_ns"]):
         raise ValueError("unknown Direct-SCAL trace header")
     timings = [name for name in reader.fieldnames if name.endswith("_ns")]
 
@@ -55,6 +55,9 @@ def summarize(stream, expected_rows):
                 raise ValueError(f"inconsistent markers or counters at row {row} program {i}")
             if "mme_check_ns" in p and sum(p[k] for k in CHECKS) != p["check_ns"]:
                 raise ValueError(f"inconsistent check breakdown at row {row} program {i}")
+            # Snapshot acquisition is part of mme_check_ns, never a fourth check.
+            if "mme_readback_ns" in p and p["mme_readback_ns"] > p["mme_check_ns"]:
+                raise ValueError(f"readback exceeds MME check at row {row} program {i}")
             last_end = p["end_tick"]
         spans = sum(p["span_ticks"] for p in programs)
         gaps = sum(p["gap_ticks"] for p in programs)
