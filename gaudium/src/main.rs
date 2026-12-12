@@ -284,6 +284,10 @@ fn print_usage() {
          \x20                       for every model; <model id>=<file> (repeatable, one per id)\n\
          \x20                       gives a model probes of its own, and a model with neither has\n\
          \x20                       the mind reader off (/props says why) (docs/mind-reader.md)\n\
+         \x20 --weight-patch <file> | <model id>=<file>\n\
+         \x20                       Apply gaudium-patch-1 weights before packing or FP8 conversion.\n\
+         \x20                       Gemma 4 BF16 Safetensors only. One default file, optional\n\
+         \x20                       per-model overrides with --serve. See docs/steering.md.\n\
          \x20 --steer <patch file> | <model id>=<patch file>\n\
          \x20                       Opt-in (default: off; needs --nic-firmware). Activation steering\n\
          \x20                       from a patch file (format gaudium-patch-1): per layer one\n\
@@ -2805,6 +2809,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     // mixture-of-experts steps take tens of seconds each); without it, every recipe a load of
     // this configuration uses.
     if build_cache {
+        if cfg.weight_patch.is_some() { return Err("--weight-patch requires a weight load".into()); }
         if !build_cache_chunks.is_empty() {
             return gaudium::engine::qwen3::build_cache(&cfg, &build_cache_chunks);
         }
@@ -4836,6 +4841,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         embeddings,
         switch_hold_secs,
     };
+    gaudium::weight_patch::options().validate_server(&cfg.models, cfg.mock_engine.is_some(), build_cache)?;
     // `--serve ... --build-cache`: compile the served models' recipes without the card, then exit
     if build_cache {
         return gaudium::server::build_cache(&cfg, &build_cache_only);
@@ -4997,6 +5003,7 @@ fn main() {
     let mut flight = gaudium::synapse::flight_recorder::FrontOptions::default();
     let mut nic_firmware = None;
     let mut mme_firmware = None;
+    let mut patches = gaudium::weight_patch::Options::default();
     let mut nic_options = gaudium::nic::options::FrontOptions::default();
     let mut breaker = gaudium::circuit_breaker::FrontOptions::default();
     let mut park = gaudium::prefix_park::FrontOptions::default();
@@ -5005,7 +5012,7 @@ fn main() {
             comm_layer_off = true;
             continue;
         }
-        match nic_options.take_one(&mut args) {
+        match patches.take_one(&mut args).and_then(|taken| if taken { Ok(true) } else { nic_options.take_one(&mut args) }) {
             Ok(true) => continue,
             Ok(false) => {}
             Err(e) => {
@@ -5101,6 +5108,10 @@ fn main() {
     if args.len() == 2 && (args[1] == "--version" || args[1] == "-V") {
         println!("{}", version_line());
         return;
+    }
+    if let Err(e) = patches.install(args.get(1).map(String::as_str)) {
+        eprintln!("FAIL: {e}");
+        process::exit(2);
     }
     if comm_layer_off {
         // before any mode loads the runtime library, while the process is single-threaded

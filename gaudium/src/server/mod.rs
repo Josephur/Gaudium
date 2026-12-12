@@ -2457,6 +2457,7 @@ fn engine_config_of(
     let dir_of_model = dir;
     qcfg.max_ctx = max_ctx;
     qcfg.probes_file = crate::nic::options::get().probes_for(Some(id));
+    qcfg.weight_patch = crate::weight_patch::options().for_model(Some(id));
     qcfg.steer_file = crate::nic::options::get().steer_for(Some(id));
     qcfg.cache_dir = cfg.cache_dir.clone();
     qcfg.no_cache = cfg.no_cache;

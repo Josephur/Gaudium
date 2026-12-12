@@ -144,7 +144,10 @@ impl<'a, 'p> G4Fp8Packer<'a, 'p> {
             .ok_or_else(|| format!("'{name}' is not an FP8 matrix of this model"))?;
         let (n, k) = (n as usize, k as usize);
         let t0 = Instant::now();
-        if let Some(dir) = &self.cache_dir {
+        // The disk cache belongs to the unedited checkpoint. Neither read its old codes
+        // nor publish a patched matrix or its scales there.
+        let cache = self.cache_dir.as_ref().filter(|_| !self.base.edited(name));
+        if let Some(dir) = cache {
             if let Some(hit) = cache_load_fp8(dir, name, n, k)
                 .map_err(|e| format!("read FP8 cache {}: {e}", dir.display()))?
             {
@@ -171,7 +174,7 @@ impl<'a, 'p> G4Fp8Packer<'a, 'p> {
             .collect();
         drop(bf);
         let (w8, scale, _) = quantize_rows_bf16(&vals, n, k, self.threads);
-        if let Some(dir) = &self.cache_dir {
+        if let Some(dir) = cache {
             cache_store_fp8(dir, name, &w8, &scale)
                 .map_err(|e| format!("write FP8 cache {}: {e}", dir.display()))?;
         }

@@ -240,9 +240,7 @@ impl SteerPatch {
             return Err(format!("not a patch file of format '{FORMAT}'"));
         }
         if val.get("weights").is_some() {
-            // (load-time weight patches are another part of the format: nothing reads them yet,
-            // and a file that asks for them is not taken as if it did not)
-            return Err("the file has a 'weights' section: weight patches are not supported yet, only 'steer'".into());
+            return Err("use --weight-patch for weight patches, with a separate file for --steer".into());
         }
         let (hidden, x_base) = (num(&val, "hidden")?, num(&val, "x_base")?);
         if !whole(hidden, 1.0, fw::MAX_HIDDEN as f64) {

@@ -12,6 +12,7 @@
 //! - Every other matrix is borrowed unchanged from the checkpoint (`Cow::Borrowed`).
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use crate::core::gemma4::{deinterleave_channel_table, lane_in_block, natural_channel};
 use crate::engine::gemma4::G4Dims;
@@ -24,6 +25,7 @@ pub struct Gemma4Packer<'a> {
     store: &'a SafetensorsStore,
     spec: &'a ModelSpec,
     dims: &'a G4Dims,
+    patched: Option<&'a Images>,
 }
 
 fn f32_slice_to_bytes(v: &[f32]) -> Vec<u8> {
@@ -85,7 +87,12 @@ pub fn build_g4_rope_tables(
 
 impl<'a> Gemma4Packer<'a> {
     pub fn new(store: &'a SafetensorsStore, spec: &'a ModelSpec, dims: &'a G4Dims) -> Self {
-        Self { store, spec, dims }
+        Self {
+            store,
+            spec,
+            dims,
+            patched: None,
+        }
     }
 
     fn tensor_ref(&self, suffix: &str) -> Result<(String, &'a TensorMeta), String> {
@@ -104,60 +111,82 @@ impl<'a> Gemma4Packer<'a> {
             .ok_or_else(|| format!("weight '{name}' is lazy/unmapped (expected mapped tensor)"))
     }
 
-    /// Borrows a BF16 tensor of exactly `shape` unchanged from the mmap.
-    fn borrow_bf16(&self, suffix: &str, shape: &[u64]) -> Result<Cow<'a, [u8]>, String> {
-        let (full, t) = self.tensor_ref(suffix)?;
-        if t.dtype != "BF16" {
-            return Err(format!(
-                "weight '{full}' has dtype {}, expected BF16",
-                t.dtype
-            ));
-        }
-        if t.shape != shape {
-            return Err(format!(
-                "weight '{full}' has shape {:?}, expected {:?}",
-                t.shape, shape
-            ));
-        }
-        Ok(Cow::Borrowed(self.raw_bytes(&full)?))
+    pub(crate) fn with_images(mut self, patched: &'a Images) -> Self {
+        self.patched = Some(patched);
+        self
     }
 
-    /// Borrows a BF16 vector by element count (accepts `[n]` and scalar-shaped `[]` / `[1]`).
-    fn borrow_bf16_elems(&self, suffix: &str, elems: u64) -> Result<Cow<'a, [u8]>, String> {
-        let (full, t) = self.tensor_ref(suffix)?;
-        if t.dtype != "BF16" || t.nbytes as u64 != elems * 2 {
+    pub(crate) fn edited(&self, name: &str) -> bool {
+        self.patched.is_some_and(|p| p.contains_key(name))
+    }
+
+    fn raw(&self, source: &Source, strict: bool) -> Result<&'a [u8], String> {
+        let (full, t) = self.tensor_ref(&source.suffix)?;
+        let count = source.shape.iter().try_fold(2u64, |n, x| n.checked_mul(*x));
+        if t.dtype != "BF16"
+            || count != Some(t.nbytes as u64)
+            || (strict && t.byte_offset % 2 != 0)
+            || ((strict || source.shape.len() == 2)
+                && t.shape != source.shape
+                && !(source.shape == [1] && t.shape.is_empty()))
+        {
             return Err(format!(
-                "weight '{full}' has dtype {} and {} bytes, expected BF16 with {} elements",
-                t.dtype, t.nbytes, elems
+                "weight '{full}' needs aligned BF16 {:?}, got {} {:?} ({} bytes)",
+                source.shape, t.dtype, t.shape, t.nbytes
             ));
         }
-        Ok(Cow::Borrowed(self.raw_bytes(&full)?))
+        let raw = self.raw_bytes(&full)?;
+        if raw.len() != t.nbytes {
+            return Err(format!("weight '{full}' has truncated data"));
+        }
+        Ok(raw)
     }
 
-    /// Projection `{rows, hid}` with its rows moved to lane order inside each 128-row block.
-    fn lane_order_rows(&self, suffix: &str, rows: u64) -> Result<Cow<'a, [u8]>, String> {
-        let hid = self.dims.hid;
-        let src = self.borrow_bf16(suffix, &[rows, hid])?;
-        let row_bytes = (hid as usize) * 2;
-        let mut dst = vec![0u8; src.len()];
-        for r in 0..rows {
-            let s_off = (r as usize) * row_bytes;
-            let d_off = (lane_order_row(r) as usize) * row_bytes;
-            dst[d_off..d_off + row_bytes].copy_from_slice(&src[s_off..s_off + row_bytes]);
+    // TODO(rusty-bends-overhaul): each expanded selector resolves to exactly one planned
+    // checkpoint weight. Validate the entire staged set before uploading any of it.
+    pub(crate) fn prepare(
+        &self,
+        patch: &crate::weight_patch::Patch,
+        plan: &BTreeMap<String, u64>,
+    ) -> Result<Images, String> {
+        let mut todo = patch.resolve(&self.spec.text_prefix, self.dims.n_layers)?;
+        let mut images = Images::new();
+        let mut total = 0u64;
+        for (device, &expected) in plan {
+            // Skip generated constants, drafter tensors, FP8 scales and rotary tables.
+            let Ok(source) = self.source(device) else {
+                continue;
+            };
+            let Some(edits) = todo.remove(&source.suffix) else {
+                continue;
+            };
+            let raw = self.raw(&source, true)?;
+            total = total
+                .checked_add(raw.len() as u64)
+                .filter(|n| *n <= 4 << 30)
+                .ok_or("selected tensors exceed 4 GiB of host staging")?;
+            let mut bytes = raw.to_vec();
+            for edit in edits {
+                edit.apply(&mut bytes, &source.shape, 1.)
+                    .map_err(|e| format!("{}: {e}", source.suffix))?;
+            }
+            let packed = source.pack(Cow::Owned(bytes))?;
+            let size = if self.dims.fp8 && crate::engine::fp8_graph::is_fp8_matrix(device) {
+                packed.len() / 2
+            } else {
+                packed.len()
+            };
+            if size as u64 != expected {
+                return Err(format!(
+                    "'{device}' patched size {size} does not match {expected}"
+                ));
+            }
+            images.insert(device.clone(), packed.into_owned());
         }
-        Ok(Cow::Owned(dst))
-    }
-
-    /// Per-head norm weight `{dh}` as an f32 table in the kernels' deinterleaved view.
-    fn head_norm_table(&self, suffix: &str, dh: u64) -> Result<Cow<'a, [u8]>, String> {
-        let src = self.borrow_bf16_elems(suffix, dh)?;
-        let mut w = Vec::with_capacity(dh as usize);
-        for &ch in src.as_chunks::<2>().0 {
-            w.push(bf16_to_f32(u16::from_le_bytes(ch)));
+        if let Some(name) = todo.keys().next() {
+            return Err(format!("'{name}' is not a planned Gemma 4 text weight"));
         }
-        Ok(Cow::Owned(f32_slice_to_bytes(&deinterleave_channel_table(
-            &w,
-        ))))
+        Ok(images)
     }
 
     /// RoPE tables of the global (`full_attention`) layers: `rope_c` / `rope_s`.
@@ -174,35 +203,60 @@ impl<'a> Gemma4Packer<'a> {
 
     /// Packs a named device weight tensor into its exact HBM byte representation.
     pub fn pack_weight(&self, name: &str) -> Result<Cow<'a, [u8]>, String> {
+        if let Some(bytes) = self.patched.and_then(|m| m.get(name)) {
+            return Ok(Cow::Borrowed(bytes));
+        }
+        let d = self.dims;
+        let scalar = match name {
+            "embed_scale" => Some((d.hid as f32).sqrt()),
+            "ple_scale" if d.ple > 0 => Some((d.ple as f32).sqrt()),
+            "plm_scale" if d.ple > 0 => Some((d.hid as f64).powf(-0.5) as f32),
+            "ple_mix" if d.ple > 0 => Some(2.0f64.powf(-0.5) as f32),
+            _ => None,
+        };
+        if let Some(x) = scalar {
+            return Ok(Cow::Owned(bf16_scalar(x)));
+        }
+        let source = self.source(name)?;
+        source.pack(Cow::Borrowed(self.raw(&source, false)?))
+    }
+
+    fn source(&self, name: &str) -> Result<Source, String> {
         let d = self.dims;
         let hid = d.hid;
-        let vocab = d.vocab;
-        let pw = (d.n_layers as u64) * d.ple;
-
+        let pw = d.n_layers as u64 * d.ple;
+        let matrix = |suffix: &str, shape: &[u64]| {
+            Ok(Source {
+                suffix: suffix.to_owned(),
+                shape: shape.to_vec(),
+                layout: Layout::Plain,
+            })
+        };
+        let vector = |suffix: &str, n: u64| matrix(suffix, &[n]);
+        let lanes = |suffix: &str, n: u64| {
+            Ok(Source {
+                suffix: suffix.to_owned(),
+                shape: vec![n, hid],
+                layout: Layout::Lanes,
+            })
+        };
+        let norm = |suffix: &str, n: u64| {
+            Ok(Source {
+                suffix: suffix.to_owned(),
+                shape: vec![n],
+                layout: Layout::Norm,
+            })
+        };
         match name {
-            "embed_table" => return self.borrow_bf16("embed_tokens.weight", &[vocab, hid]),
-            "embed_scale" => return Ok(Cow::Owned(bf16_scalar((hid as f32).sqrt()))),
-            "w_final" => return self.borrow_bf16_elems("norm.weight", hid),
-            _ => {}
-        }
-        if d.ple > 0 {
-            match name {
-                "ple_table" => {
-                    return self.borrow_bf16("embed_tokens_per_layer.weight", &[vocab, pw])
-                }
-                "ple_scale" => return Ok(Cow::Owned(bf16_scalar((d.ple as f32).sqrt()))),
-                "W_plm" => {
-                    return self.borrow_bf16("per_layer_model_projection.weight", &[pw, hid])
-                }
-                "plm_scale" => return Ok(Cow::Owned(bf16_scalar((hid as f64).powf(-0.5) as f32))),
-                "ple_mix" => return Ok(Cow::Owned(bf16_scalar(2.0f64.powf(-0.5) as f32))),
-                "w_plm" => {
-                    return self.borrow_bf16_elems("per_layer_projection_norm.weight", d.ple)
-                }
-                _ => {}
+            "embed_table" => return matrix("embed_tokens.weight", &[d.vocab, hid]),
+            "w_final" => return vector("norm.weight", hid),
+            "ple_table" if d.ple > 0 => {
+                return matrix("embed_tokens_per_layer.weight", &[d.vocab, pw])
             }
+            "W_plm" if d.ple > 0 => return matrix("per_layer_model_projection.weight", &[pw, hid]),
+            "w_plm" if d.ple > 0 => return vector("per_layer_projection_norm.weight", d.ple),
+            _ => (),
         }
-
         let rest = name
             .strip_prefix('L')
             .ok_or_else(|| format!("unknown Gemma 4 weight tensor '{name}'"))?;
@@ -225,36 +279,97 @@ impl<'a> Gemma4Packer<'a> {
         let inter = d.layer_inter(l);
 
         match what {
-            "w_in" => self.borrow_bf16_elems(&format!("{lp}input_layernorm.weight"), hid),
-            "w_pa" => self.borrow_bf16_elems(&format!("{lp}post_attention_layernorm.weight"), hid),
-            "w_post" => {
-                self.borrow_bf16_elems(&format!("{lp}pre_feedforward_layernorm.weight"), hid)
-            }
-            "w_pf" => {
-                self.borrow_bf16_elems(&format!("{lp}post_feedforward_layernorm.weight"), hid)
-            }
-            "ls" => self.borrow_bf16_elems(&format!("{lp}layer_scalar"), 1),
-            "W_gate" => self.borrow_bf16(&format!("{lp}mlp.gate_proj.weight"), &[inter, hid]),
-            "W_up" => self.borrow_bf16(&format!("{lp}mlp.up_proj.weight"), &[inter, hid]),
-            "W_down" => self.borrow_bf16(&format!("{lp}mlp.down_proj.weight"), &[hid, inter]),
-            "W_o" => self.borrow_bf16(&format!("{ap}o_proj.weight"), &[hid, nh * dh]),
-            "W_qg" => self.lane_order_rows(&format!("{ap}q_proj.weight"), nh * dh),
-            "qn_w" => self.head_norm_table(&format!("{ap}q_norm.weight"), dh),
-            "W_k" if !shared => self.lane_order_rows(&format!("{ap}k_proj.weight"), nkv * dh),
-            "W_v" if !shared && !(glob && d.keqv) => {
-                self.lane_order_rows(&format!("{ap}v_proj.weight"), nkv * dh)
-            }
-            "kn_w" if !shared => self.head_norm_table(&format!("{ap}k_norm.weight"), dh),
+            "w_in" => vector(&format!("{lp}input_layernorm.weight"), hid),
+            "w_pa" => vector(&format!("{lp}post_attention_layernorm.weight"), hid),
+            "w_post" => vector(&format!("{lp}pre_feedforward_layernorm.weight"), hid),
+            "w_pf" => vector(&format!("{lp}post_feedforward_layernorm.weight"), hid),
+            "ls" => vector(&format!("{lp}layer_scalar"), 1),
+            "W_gate" => matrix(&format!("{lp}mlp.gate_proj.weight"), &[inter, hid]),
+            "W_up" => matrix(&format!("{lp}mlp.up_proj.weight"), &[inter, hid]),
+            "W_down" => matrix(&format!("{lp}mlp.down_proj.weight"), &[hid, inter]),
+            "W_o" => matrix(&format!("{ap}o_proj.weight"), &[hid, nh * dh]),
+            "W_qg" => lanes(&format!("{ap}q_proj.weight"), nh * dh),
+            "qn_w" => norm(&format!("{ap}q_norm.weight"), dh),
+            "W_k" if !shared => lanes(&format!("{ap}k_proj.weight"), nkv * dh),
+            "W_v" if !shared && !(glob && d.keqv) => lanes(&format!("{ap}v_proj.weight"), nkv * dh),
+            "kn_w" if !shared => norm(&format!("{ap}k_norm.weight"), dh),
             "W_pg" if d.ple > 0 => {
-                self.borrow_bf16(&format!("{lp}per_layer_input_gate.weight"), &[d.ple, hid])
+                matrix(&format!("{lp}per_layer_input_gate.weight"), &[d.ple, hid])
             }
             "W_pp" if d.ple > 0 => {
-                self.borrow_bf16(&format!("{lp}per_layer_projection.weight"), &[hid, d.ple])
+                matrix(&format!("{lp}per_layer_projection.weight"), &[hid, d.ple])
             }
-            "w_pl" if d.ple > 0 => {
-                self.borrow_bf16_elems(&format!("{lp}post_per_layer_input_norm.weight"), hid)
-            }
+            "w_pl" if d.ple > 0 => vector(&format!("{lp}post_per_layer_input_norm.weight"), hid),
             _ => Err(format!("unsupported Gemma 4 weight tensor '{name}'")),
+        }
+    }
+}
+
+// TODO(rusty-bends-overhaul): every patch destination is aligned and contained in the
+// reserved weight arena. The arena suballocator gives each name an exclusive interval.
+pub(crate) fn validate_destination(
+    arena: &crate::synapse::device::HbmArena,
+    addr: u64,
+    bytes: u64,
+) -> Result<(), String> {
+    let end = addr
+        .checked_sub(arena.base())
+        .and_then(|n| n.checked_add(bytes));
+    if addr == 0
+        || addr % crate::verified::g4v_arena_step() != 0
+        || bytes == 0
+        || addr.checked_add(bytes).is_none()
+        || end.is_none_or(|e| e > arena.used())
+    {
+        return Err("invalid weight patch destination".into());
+    }
+    Ok(())
+}
+
+pub(crate) type Images = BTreeMap<String, Vec<u8>>;
+
+#[derive(Clone, Copy)]
+enum Layout {
+    Plain,
+    Lanes,
+    Norm,
+}
+
+struct Source {
+    suffix: String,
+    shape: Vec<u64>,
+    layout: Layout,
+}
+
+impl Source {
+    fn pack<'a>(&self, src: Cow<'a, [u8]>) -> Result<Cow<'a, [u8]>, String> {
+        match self.layout {
+            Layout::Plain => Ok(src),
+            Layout::Lanes => {
+                let rows = self.shape[0];
+                if rows % 128 != 0 {
+                    return Err("incomplete projection row block".into());
+                }
+                let row_bytes = self.shape[1] as usize * 2;
+                let mut dst = vec![0u8; src.len()];
+                for r in 0..rows {
+                    let from = r as usize * row_bytes;
+                    let to = lane_order_row(r) as usize * row_bytes;
+                    dst[to..to + row_bytes].copy_from_slice(&src[from..from + row_bytes]);
+                }
+                Ok(Cow::Owned(dst))
+            }
+            Layout::Norm => {
+                let w: Vec<_> = src
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&x| bf16_to_f32(u16::from_le_bytes(x)))
+                    .collect();
+                Ok(Cow::Owned(f32_slice_to_bytes(&deinterleave_channel_table(
+                    &w,
+                ))))
+            }
         }
     }
 }
@@ -262,6 +377,79 @@ impl<'a> Gemma4Packer<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weight_patch_precedes_lane_order_and_fp8_and_never_updates_the_cache() {
+        use crate::engine::gemma4::{tests::e2b, G4NormMode};
+        use crate::engine::gemma4_fp8::G4Fp8Packer;
+        use crate::weight_patch::Patch;
+        use std::fs;
+        let spec = e2b();
+        let mut dims = G4Dims::from_spec(&spec, 64, G4NormMode::Row).unwrap();
+        let rows = dims.nh * dims.s_dh;
+        let n = rows * dims.hid * 2;
+        let dir = std::env::temp_dir().join(format!("g4-patch-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let tensor = "layers.0.self_attn.q_proj.weight";
+        let header = format!(
+            r#"{{"{}{tensor}":{{"dtype":"BF16","shape":[{rows},{}],"data_offsets":[0,{n}]}}}}"#,
+            spec.text_prefix, dims.hid
+        );
+        let mut file = (header.len() as u64)
+            .next_multiple_of(8)
+            .to_le_bytes()
+            .to_vec();
+        file.extend(header.as_bytes());
+        file.resize(file.len().next_multiple_of(8), b' ');
+        file.resize(file.len() + n as usize, 0);
+        fs::write(dir.join("model.safetensors"), file).unwrap();
+        let store = SafetensorsStore::open(&dir).unwrap();
+        let patch=Patch::parse(&format!(r#"{{"format":"gaudium-patch-1","name":"row","weights":[{{"tensor":"{tensor}","rows":[1,2],"cols":[0,1],"op":"replace","value":1}}]}}"#)).unwrap();
+        let name = "L0_W_qg";
+        let plan = |bytes| BTreeMap::from([(name.to_owned(), bytes)]);
+        let packer = Gemma4Packer::new(&store, &spec, &dims);
+        assert!(packer.prepare(&patch, &BTreeMap::new()).is_err());
+        assert!(packer.prepare(&patch, &plan(n - 1)).is_err());
+        let prepared = packer.prepare(&patch, &plan(n)).unwrap();
+        let offset = 64 * dims.hid as usize;
+        assert_eq!(
+            &prepared[name][offset * 2..offset * 2 + 2],
+            &0x3f80u16.to_le_bytes()
+        );
+        assert!(packer.pack_weight(name).unwrap().iter().all(|&b| b == 0));
+        dims.fp8 = true;
+        let base = Gemma4Packer::new(&store, &spec, &dims);
+        let changed = base.prepare(&patch, &plan(n / 2)).unwrap();
+        let edited = Gemma4Packer::new(&store, &spec, &dims).with_images(&changed);
+        let pack = |p| G4Fp8Packer::new(p, &dims, BTreeMap::new(), Some(dir.clone()));
+        let codes = |p: &G4Fp8Packer| p.pack(name).unwrap().into_owned();
+        let original = codes(&pack(&base));
+        let fp8 = pack(&edited);
+        let now = codes(&fp8);
+        assert_ne!(now[offset], original[offset]);
+        assert_eq!(fp8.stats().from_cache, 0);
+        assert_eq!(fp8.pack("L0_W_qg_scale").unwrap().len(), rows as usize * 4);
+        let again = pack(&base);
+        assert_eq!(original, codes(&again));
+        assert_eq!(again.stats().from_cache, 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn weight_patch_destinations_are_bounded_and_aligned() {
+        let mut a = crate::synapse::device::HbmArena::new(4096, 2048);
+        a.suballoc(512, 256).unwrap();
+        assert!(validate_destination(&a, 4352, 256).is_ok());
+        for (address, n) in [
+            (4096, 0),
+            (4098, 2),
+            (3840, 256),
+            (4352, 257),
+            (4096, u64::MAX),
+        ] {
+            assert!(validate_destination(&a, address, n).is_err());
+        }
+    }
 
     fn rd(b: &[u8], i: usize) -> f32 {
         f32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]])

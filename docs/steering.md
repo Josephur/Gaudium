@@ -57,9 +57,86 @@ reason), the Web UI repeats it in the Dimmer's card, and the numbers the UI labe
 dose would leave, computed from the readings. An engine family answers for itself in one place
 (`steer::apply_status`, an exhaustive match), so wiring a family changes its answer there and nowhere else.
 
-A patch file with a `weights` section (load-time weight patches) is refused: nothing reads it yet.
+For model-wide edits, see [Weight patches at load](#weight-patches-at-load).
 
 What remains is listed at the end.
+
+## Load-time measurements
+
+One Gaudi 2, Gemma 4 12B IT, 48 layers, BF16 decoder, tied head and KV, 8,192
+context, one lane, greedy, thinking off, no drafter (one token per step).
+After warm-up, three local HTTP requests each asked for the first thirty elements
+of the periodic table, with 29 input and 128 output tokens. The patch combined all
+six edits across query weights, a head norm, an MLP output, a layer scalar and
+the final norm. The first changed output was token 16. Each configuration gave
+the same 128 IDs on all three repetitions. Neither compiled a recipe during the run.
+
+| Load | Decode tok/s | Wall tok/s | ms/step | TTFT ms | Prefill tok/s | HBM plan GiB | Estimated GB/s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Original | 79.26 | 78.47 | 12.715 | 15.31 | 1,894 | 23.69 | 1,855 |
+| Edited | 79.26 | 78.47 | 12.717 | 15.27 | 1,900 | 23.69 | 1,855 |
+
+Decode rate uses the server's 128 predicted tokens. Step time divides its decode
+time by 127 decode launches, since prefill gives the first token. TTFT is server
+prefill time. The bandwidth estimate counts 22.19 GiB of decoder weights per
+decode launch over full HTTP wall time (75.7% of 2,450 GB/s). It excludes prefill
+traffic and KV and is not a hardware counter. The plan includes 22.28 GiB of
+weights in both cases. This checks the cost of the mechanism. It does not measure
+the quality of the chosen edits or FP8 inference.
+
+## Weight patches at load
+
+Use `--weight-patch edits.json` before `--generate` or `--serve`. Put model and server options such as `--parallel` after the mode. A server takes one default
+file and an optional override per model, such as `--weight-patch small=edits.json`.
+With only named files, the remaining models load normally. Each file is read once at startup.
+Keep activation and weight edits in separate files. The two flags can be used together.
+
+```json
+{
+  "format": "gaudium-patch-1",
+  "name": "attention-study",
+  "weights": [
+    {"tensor":"layers.{12..15}.self_attn.o_proj.weight","cols":[0,128],"op":"scale","value":0.75},
+    {"tensor":"layers.15.self_attn.q_proj.weight","rows":[0,2],"cols":[0,3],
+     "op":"low_rank_add","rank":1,"a":[1,-1],"b":[0.01,0.02,0.03],"strength":0.5}
+  ]
+}
+```
+
+Gemma 4 accepts the text decoder's actual BF16 Safetensors names, with or without its
+checkpoint prefix. This includes the tied `embed_tokens.weight` (both input and output),
+`norm.weight`, per-layer projections and the norms and scalars the decoder loads.
+Layer numbers are zero-based and `{first..last}` includes both ends. Every selected weight
+must exist in the plan. For example, some layers share keys and have no key matrix of
+their own. Generated constants, vision, audio, drafters, other families, GGUF, prequantised
+checkpoints, calibration and recipe-only runs are outside this mode.
+
+`rows` and `cols` are optional zero-based half-open intervals in checkpoint order.
+A vector has one column. In the table, the slice W has n rows and m columns and
+s is the operation's `strength` (default 1). Lists are flat, row-major numbers or
+base64 little-endian f32. Overlapping edits run in file order, rounding once to
+BF16 after each edit. Strength zero leaves the bytes alone.
+
+| Operation | Fields | Result |
+|---|---|---|
+| `zero` | | (1 − s) W |
+| `scale` | scalar `value` v | (1 + s (v − 1)) W |
+| `add` | scalar or n × m `value` v | W + s v |
+| `replace` | scalar or n × m `value` v | (1 − s) W + s v |
+| `low_rank_add` | positive `rank` k, `a` (n × k), `b` (k × m) | W + s A B |
+| `project_out` | nonzero `direction` d of length n, optional `preserve_norm` | W − s d (dᵀ W) / (dᵀ d) |
+
+Norm preservation restores each selected row's original L2 norm before rounding.
+It fails if a nonzero row vanishes. Files are limited to 64 MiB and selected source
+tensors to 4 GiB in total, counted whole even for small slices. Allow extra host
+space for packing a matrix. A mismatched shape, missing selector, non-finite
+result or invalid address fails the load before any edited weights are uploaded.
+
+The original files stay untouched. Edits run before lane layout or head-norm conversion.
+For FP8 inference the packer computes fresh codes and scales for affected matrices and
+bypasses both reads and writes of their disk cache. Reuse of FP8 activation calibration
+does not guarantee accuracy after editing. Check quality on the intended workload.
+Weight values do not change graph structure, device allocations or recipe keys.
 
 ## The patch file (`gaudium-patch-1`)
 
@@ -565,5 +642,4 @@ refusal and judge rates, which still count every reply that has text.
 2. Prompts with images or audio.
 3. A dose that follows the reply token by token (the rule's ramp, hold and release), as a fixed function of
    the request.
-4. Load-time weight patches (the `weights` section), applied before weights are quantised; changing weights in
-   device memory while the server runs, with undo.
+4. Changing weights in device memory while the server runs, with undo.

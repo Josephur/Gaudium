@@ -927,6 +927,12 @@ pub fn model_spec(model: &std::path::Path) -> Result<ModelSpec, String> {
 pub fn load_engine(cfg: &EngineConfig) -> Result<Box<dyn GenEngine>, String> {
     use crate::core::kv_cache::check_engine_setting_taken;
     let spec = model_spec(&cfg.model_dir)?;
+    if cfg.weight_patch.is_some() {
+        crate::weight_patch::validate_model(&cfg.model_dir, &spec)?;
+        if cfg.fp8_calibrate {
+            return Err("--weight-patch cannot be used for calibration".into());
+        }
+    }
     if cfg.ple_tier.is_some()
         && spec
             .qwen4

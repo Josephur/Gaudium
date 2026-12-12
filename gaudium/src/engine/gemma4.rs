@@ -3257,6 +3257,17 @@ impl Gemma4Engine {
         let store =
             SafetensorsStore::open(&cfg.model_dir).map_err(|e| format!("open safetensors: {e}"))?;
         let packer = Gemma4Packer::new(&store, &spec, &dims);
+        let images = cfg.weight_patch.as_ref().map(|p| packer.prepare(p, &plan.weights)
+            .map_err(|e| format!("--weight-patch '{}': {e}", p.name))).transpose()?;
+        let packer = match &images {
+            Some(m) => {
+                for name in m.keys() {
+                    crate::engine::gemma4_packer::validate_destination(&weights_arena, weights_addr[name], plan.weights[name])?;
+                }
+                packer.with_images(m)
+            }
+            None => packer,
+        };
         let fpacker = G4Fp8Packer::new(
             &packer,
             &dims,
@@ -3353,6 +3364,7 @@ impl Gemma4Engine {
         }
         let fstats = fpacker.stats();
         drop(fpacker);
+        drop(images);
         drop(store);
         if cfg.verbose {
             let dt = t_up.elapsed().as_secs_f64();
