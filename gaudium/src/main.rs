@@ -896,9 +896,9 @@ fn print_usage() {
          \x20                       past it is refused; a start with more files is refused\n\
          \n\
          Live status environment variables:\n\
-         \x20 GAUDI_LIVE_DIR        Directory for live dashboard JSON records (GAUDI_LIVE=0 disables).\n\
-         \x20                       A directory that does not exist turns the records off; neither\n\
-         \x20                       turns off the card-lock check (see GAUDI_CARDLOCK_DIR)\n\
+         \x20 GAUDI_LIVE_DIR        Job JSON directory (GAUDI_LIVE=0 disables this copy).\n\
+         \x20                       Device engines also report to an installed /etc/gaudium-live link.\n\
+         \x20                       Neither setting disables the card-lock check (GAUDI_CARDLOCK_DIR).\n\
          \x20 GAUDIUM_LIVE_ROOT     Used when GAUDI_LIVE_DIR is unset: the records go to\n\
          \x20                       <root>/.cardlock/live\n\
          \x20 GAUDI_LIVE_TAG        First part of the record's file name, <tag>.<pid>.json (default:\n\

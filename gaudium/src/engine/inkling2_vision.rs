@@ -1880,6 +1880,7 @@ impl Inkling2Engine {
         let Some(req) = vis.active.take() else {
             return Ok(());
         };
+        let _media = crate::live_report::busy("encoding images");
         let res = self.ikv_encode(&req);
         if let Some(vis) = self.vision.as_mut() {
             vis.active = Some(req);

@@ -2112,6 +2112,7 @@ fn view(rt: &IkLaneRt, runs: &[Option<Run>]) -> Vec<LaneView> {
 
 fn publish(eng: &Inkling2Engine, feed: &mut dyn LaneFeed, runs: &[Option<Run>]) {
     let v = view(eng.lanes.as_ref().expect("lanes"), runs);
+    eng.live.lane_view(&v);
     feed.lanes(&v);
 }
 
@@ -2360,10 +2361,7 @@ fn start_lane(eng: &mut Inkling2Engine, lane: usize, job: LaneJob) -> Result<Opt
     }
 
     let method_label = eng.live_method_label(&params);
-    if live_alone(eng) {
-        eng.live.begin_request(prompt.len() as u64, &method_label, "");
-        eng.live.prefill_progress(0);
-    }
+    eng.live.begin_lane(lane, prompt.len() as u64, &method_label, live_alone(eng));
 
     let t_start = Instant::now();
     // `--circuit-breaker`: the request's watcher; step taps: the lane's prompt, before its
@@ -2381,9 +2379,7 @@ fn start_lane(eng: &mut Inkling2Engine, lane: usize, job: LaneJob) -> Result<Opt
         }
     };
     if start > 0 {
-        if live_alone(eng) {
-            eng.live.set_cached(start as u64);
-        }
+        eng.live.set_cached(start as u64);
         out(LaneOut::PromptCached(start as u64));
     }
     let is_cancelled = || cancel.load(Ordering::Relaxed) || breaker.as_ref().is_some_and(|b| b.ended());
@@ -2434,9 +2430,7 @@ fn start_lane(eng: &mut Inkling2Engine, lane: usize, job: LaneJob) -> Result<Opt
             run.prefill_tok_s = (prefilled as f64) / ((run.ttft_ms - recipe_ms).max(1e-6) / 1000.0);
             run.observe_cancel();
             if run.budget.remaining() > 0 && !run.stopped_by_cancel {
-                if live_alone(eng) {
-                    eng.live.first_token(Some(run.ttft_ms), 1);
-                }
+                eng.live.lane_first(run.ttft_ms);
                 run.emit(first_tok);
             }
             if let Err(e) = eng.reuse_prompt_in() {
@@ -2615,6 +2609,17 @@ fn ensure_batched_step(
     Ok(())
 }
 
+// Use the same shapes and routed plan as the recipes. The live reporter builds
+// this description only once per shape and never compiles or launches it.
+fn mark_lane_launch(eng: &Inkling2Engine, key: &BatchedStepKey, block_chunks: Option<u64>) {
+    let id = crate::live_report::lane_key(&("inkling2", key, block_chunks));
+    eng.live.launch_begin_with(id, || {
+        let cap = eng.dims.routed.then(|| eng.lanes.as_ref().expect("lanes").plan.routed_plan_cap);
+        let draft = block_chunks.map(|db| (&eng.mtp_ref().g, db));
+        readout::lane_step(&eng.dims, eng.max_ctx, key, cap, draft).unwrap_or_default()
+    });
+}
+
 fn step_k0_group(
     eng: &mut Inkling2Engine,
     runs: &mut [Option<Run>],
@@ -2671,6 +2676,7 @@ fn step_k0_group(
     let tl = super::insight_rt::launch_lanes(eng, &mut pool);
     let recipe = &eng.lanes.as_ref().expect("lanes").step_recipes[&key];
     let exact = select_exact_bindings(recipe, &pool)?;
+    mark_lane_launch(eng, &key, None);
     recipe
         .launch_checked(&eng.dev, &exact)
         .map_err(|e| format!("launch batched step B={b} C={nch}: {e}"))?;
@@ -2838,6 +2844,14 @@ fn step_mtp_group(
         .unwrap_or(1);
     ensure_batched_mtp(eng, b, db, vb, sampled)?;
 
+    let ts = vec![eng.spec_rows; b];
+    let step_key = BatchedStepKey {
+        ts: ts.clone(),
+        nch: vb,
+        sampled,
+        keep_taps: true,
+    };
+
     // Launch A: Batched drafter block (`g_ik_mtp_[s]block_B{b}`).
     let blk_addrs: Vec<(u64, u64, u64)> = group
         .iter()
@@ -2913,6 +2927,7 @@ fn step_mtp_group(
         let rt = eng.lanes.as_ref().expect("lanes");
         let r_blk = &rt.mtp_blk_recipes[&(b, db, sampled)];
         let exact = select_exact_bindings(r_blk, &blk_pool)?;
+        mark_lane_launch(eng, &step_key, Some(db));
         r_blk
             .launch_checked(&eng.dev, &exact)
             .map_err(|e| format!("launch batched MTP block B={b}: {e}"))?;
@@ -2942,13 +2957,6 @@ fn step_mtp_group(
     }
 
     // Launch B: Queue batched verify trunk + batched MTP context back-to-back, sync once.
-    let ts = vec![eng.spec_rows; b];
-    let step_key = BatchedStepKey {
-        ts: ts.clone(),
-        nch: vb,
-        sampled,
-        keep_taps: true,
-    };
     let (ids_addr, tokens_addr) = {
         let rt = eng.lanes.as_ref().expect("lanes");
         (rt.shared_acts["ids"].0, rt.shared_acts["tokens"].0)
@@ -3533,6 +3541,17 @@ mod tests {
             .collect();
         let mut g = MtpGeom::new(cfg, &d, 8192, 8).unwrap();
         g = g.with_fp8(false, false);
+
+        let key = BatchedStepKey { ts: vec![4, 4], nch: 2, sampled: false, keep_taps: true };
+        let trunk = readout::lane_step(&d, 8192, &key, None, None).unwrap();
+        let mtp = readout::lane_step(&d, 8192, &key, None, Some((&g, 2))).unwrap();
+        use crate::live_profile::{Kind, Phase};
+        assert!(trunk.bytes[Phase::Verify as usize][Kind::Kv as usize] > 0.0);
+        assert!(mtp.by_phase(Phase::Draft as usize) > 0.0);
+        assert!(mtp.total() > trunk.total());
+        let greedy = BatchedStepKey { ts: vec![1; 4], nch: 2, sampled: false, keep_taps: false };
+        let step = readout::lane_step(&d, 8192, &greedy, None, None).unwrap();
+        assert!(step.bytes[Phase::Verify as usize][Kind::Weight as usize] > 0.0);
 
         // Verify trunk keeps taps A3_out, A21_out, A39_out, h_final.
         let v_gb =

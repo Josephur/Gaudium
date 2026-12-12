@@ -2376,19 +2376,12 @@ impl Gemma4Engine {
     ) -> Result<Option<Self>, String> {
         let t_start = Instant::now();
         let plan_only = build.is_some();
-        let live = if plan_only {
-            LiveReporter::disabled()
-        } else {
-            LiveReporter::from_env("gaudium-rust", env!("CARGO_PKG_VERSION"), "engine", true)
-        };
         let model_name = cfg
             .model_dir
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("gaudium-model")
             .to_string();
-        live.set_model(&model_name);
-        live.set_phase("loading", "opening device and compiling recipes");
 
         let mut spec = ModelSpec::from_config_file(cfg.model_dir.join("config.json"))
             .map_err(|e| format!("load config.json: {e}"))?;
@@ -2485,6 +2478,7 @@ impl Gemma4Engine {
                     .map_err(|e| format!("open Gaudi 2 device: {e}"))?,
             )
         };
+        let live = LiveReporter::for_device(dev_opt.as_ref(), &cfg.model_dir);
         let (free_hbm, total_hbm) = match &dev_opt {
             Some(dev) => dev
                 .memory_info()
@@ -4523,6 +4517,7 @@ impl Gemma4Engine {
         let mut recipe_ms = 0.0f64;
         let mut last_out = None;
         if !images.is_empty() {
+            let _media = crate::live_report::busy("encoding image or audio prompt");
             for (item, col) in images {
                 match item {
                     MediaItem::Image(im) => {
@@ -4541,6 +4536,7 @@ impl Gemma4Engine {
             if let Some(r) = self.audio.as_ref().and_then(|a| a.last_report()) {
                 recipe_ms += r.compile_ms;
             }
+            drop(_media);
             match self.prefill_vis(prompt_ids, is_cancelled)? {
                 Some((t, out, ms)) => {
                     last_tile = t;

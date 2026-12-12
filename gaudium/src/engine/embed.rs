@@ -625,6 +625,7 @@ impl Qwen3EmbedEngine {
         let driver_version = api.driver_version().unwrap_or_else(|_| "unknown".into());
         let dev = HpuDevice::open_gaudi2_with_teardown(Arc::clone(&api), cfg.teardown_err.clone())
             .map_err(|e| format!("open Gaudi 2 device: {e}"))?;
+        let live = crate::live_report::LiveReporter::for_device(Some(&dev), &cfg.model_dir);
         let cache = open_cache(cfg, false);
 
         if cfg.verbose {
@@ -755,12 +756,7 @@ impl Qwen3EmbedEngine {
         dev.check_plan_fits(planned_total, 256 * 1024 * 1024)
             .map_err(|e| format!("HBM check failed ({planned_total} B planned): {e}"))?;
 
-        let live = crate::live_report::LiveReporter::from_env(
-            "gaudium-rust",
-            env!("CARGO_PKG_VERSION"),
-            "engine",
-            true,
-        );
+        live.set_phase("loading", "uploading embedding weights");
         if mem_report_ok {
             mem_report.publish_live(&live);
         }
@@ -897,6 +893,7 @@ impl Qwen3EmbedEngine {
             );
         }
 
+        live.set_phase("idle", "embeddings ready");
         Ok(Self {
             spec,
             max_ctx,
@@ -1188,6 +1185,7 @@ impl Qwen3EmbedEngine {
     fn run_long_sequence(
         &mut self,
         toks: &[i32],
+        completed: usize,
         pooling: PoolingType,
         dims: Option<usize>,
         normalize: bool,
@@ -1280,6 +1278,7 @@ impl Qwen3EmbedEngine {
                     .map_err(|e| format!("launch long tile T={t_tile} C={nch} L={l}: {e}"))?;
             }
             self.sync_compute("sync embed long tile compute")?;
+            self.live.prefill_progress((completed + end) as u64);
 
             let fin = self.final_hidden_addr();
             let row_bytes = hid * 2;
@@ -1443,41 +1442,52 @@ impl Qwen3EmbedEngine {
         let mut batches = 0usize;
         let prompt_tokens: usize = lengths.iter().sum();
 
-        for bin in bins {
-            let seqs: Vec<&[i32]> = bin.iter().map(|&idx| inputs[idx].as_slice()).collect();
-            let vecs = self.run_packed_bin(&seqs, pooling, opts.dimensions, opts.normalize, cancel)?;
-            for (&orig_idx, emb) in bin.iter().zip(vecs) {
-                out[orig_idx] = Some(emb);
+        self.live.begin_request(prompt_tokens as u64, "embeddings", "pooling input rows");
+        self.live.prefill_progress(0);
+        let result = (|| {
+            let mut completed = 0;
+            for bin in bins {
+                let seqs: Vec<&[i32]> = bin.iter().map(|&idx| inputs[idx].as_slice()).collect();
+                let vecs = self.run_packed_bin(&seqs, pooling, opts.dimensions, opts.normalize, cancel)?;
+                for (&orig_idx, emb) in bin.iter().zip(vecs) {
+                    out[orig_idx] = Some(emb);
+                }
+                batches += 1;
+                completed += seqs.iter().map(|s| s.len()).sum::<usize>();
+                self.live.prefill_progress(completed as u64);
             }
-            batches += 1;
-        }
 
-        for (idx, &len) in lengths.iter().enumerate() {
-            if len > self.embed_batch as usize {
-                let (emb, tiles) = self.run_long_sequence(
-                    &inputs[idx],
-                    pooling,
-                    opts.dimensions,
-                    opts.normalize,
-                    cancel,
-                )?;
-                out[idx] = Some(emb);
-                batches += tiles;
+            for (idx, &len) in lengths.iter().enumerate() {
+                if len > self.embed_batch as usize {
+                    let (emb, tiles) = self.run_long_sequence(
+                        &inputs[idx],
+                        completed,
+                        pooling,
+                        opts.dimensions,
+                        opts.normalize,
+                        cancel,
+                    )?;
+                    out[idx] = Some(emb);
+                    batches += tiles;
+                    completed += len;
+                }
             }
-        }
 
-        let embeddings = out
-            .into_iter()
-            .enumerate()
-            .map(|(i, v)| v.ok_or_else(|| format!("missing embedding result for item {i}")))
-            .collect::<Result<Vec<_>, _>>()?;
+            let embeddings = out
+                .into_iter()
+                .enumerate()
+                .map(|(i, v)| v.ok_or_else(|| format!("missing embedding result for item {i}")))
+                .collect::<Result<Vec<_>, _>>()?;
 
-        Ok(EmbedReport {
-            embeddings,
-            prompt_tokens,
-            elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
-            batches,
-        })
+            Ok(EmbedReport {
+                embeddings,
+                prompt_tokens,
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
+                batches,
+            })
+        })();
+        self.live.end_request_with(if result.is_ok() { "done" } else { "error" });
+        result
     }
 }
 

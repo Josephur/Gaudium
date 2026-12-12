@@ -1173,6 +1173,7 @@ fn view(rt: &G4LaneRt, runs: &[Option<Run>]) -> Vec<LaneView> {
 
 fn publish(eng: &Gemma4Engine, feed: &mut dyn LaneFeed, runs: &[Option<Run>]) {
     let v = view(eng.lanes.as_ref().expect("lanes"), runs);
+    eng.live.lane_view(&v);
     feed.lanes(&v);
 }
 
@@ -1330,10 +1331,7 @@ fn start_lane(eng: &mut Gemma4Engine, lane: usize, job: LaneJob) -> Result<Optio
     } else {
         format!("K=0 {wprec} greedy")
     };
-    if live_alone(eng) {
-        eng.live.begin_request(prompt.len() as u64, &label, "");
-        eng.live.prefill_progress(0);
-    }
+    eng.live.begin_lane(lane, prompt.len() as u64, &label, live_alone(eng));
 
     eng.breaker = breaker.clone();
     // step taps: every request tells them its lane's prompt before the prefill writes the lane's
@@ -1430,7 +1428,7 @@ fn start_lane(eng: &mut Gemma4Engine, lane: usize, job: LaneJob) -> Result<Optio
             run.t_decode = Some(Instant::now());
             run.observe_cancel();
             if run.budget.remaining() > 0 && !run.stopped_by_cancel {
-                eng.live.first_token(Some(ttft_ms), 1);
+                eng.live.lane_first(ttft_ms);
                 run.emit(first_tok);
             }
             let spec_active = eng.specrt.is_some() && eng.spec_on;
@@ -2156,6 +2154,7 @@ pub(super) fn serve(eng: &mut Gemma4Engine, feed: &mut dyn LaneFeed) -> Result<(
             rt.table = LaneTable::new(n);
         }
         let v = view(rt, &runs);
+        eng.live.lane_view(&v);
         feed.lanes(&v);
     }
     res
