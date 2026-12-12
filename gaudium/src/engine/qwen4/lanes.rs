@@ -1653,8 +1653,6 @@ struct Prefilling {
     t_start: Instant,
     vis_layout: Option<crate::vision::PromptLayout>,
     vis_compile_ms: f64,
-    /// The request began the live record (it entered an idle engine).
-    live_owner: bool,
     /// The tiles of the prompt (`None`: the request was cancelled while its images were
     /// encoded, no tile runs).
     st: Option<super::PrefillRun>,
@@ -1698,7 +1696,7 @@ fn begin_lane(
     // recorded and ended like any other failure.
     let breaker = crate::circuit_breaker::Breaker::begin();
     if let Err(e) =
-        super::insight::begin_request(eng, lane, &prompt, params.insight.clone(), breaker.clone())
+        super::insight::begin_request(eng, lane, &prompt, params.insight.clone(), params.steer_ask(), breaker.clone())
     {
         return fail_host_start(eng, lane, breaker.as_ref(), exclusive, &mut out, e);
     }
@@ -1831,11 +1829,7 @@ fn begin_lane(
     let label = eng.method_label(use_spec, &params);
     // the live record follows the lane session: the request that enters an idle engine begins
     // it, and reports its own first token even when another lane was admitted meanwhile
-    let live_owner = live_alone(eng);
-    if live_owner {
-        eng.live.begin_request(prompt.len() as u64, &label, "");
-        eng.live.prefill_progress(0);
-    }
+    eng.live.begin_lane(lane, prompt.len() as u64, &label, live_alone(eng));
 
     if let Err(e) = eng.reset_state() {
         return fail_device_start(eng, lane, breaker.as_ref(), exclusive, &mut out, e);
@@ -1875,7 +1869,6 @@ fn begin_lane(
         t_start,
         vis_layout,
         vis_compile_ms,
-        live_owner,
         st,
         breaker,
     }))
@@ -1900,6 +1893,7 @@ fn prefill_slice(eng: &mut Qwen4Engine, lane: usize, p: &mut Prefilling) -> Resu
         });
     }
     let last = crate::core::lanes::slice_last(st.tiles_run(), st.tiles_total());
+    eng.live.select_prefill_lane(lane);
     match eng.prefill_slice(st, &p.prompt, &mut p.ple_ctx, p.vis_layout.as_ref(), last)? {
         Some(r_last) => Ok(Slice::Ready {
             cancelled: false,
@@ -1933,7 +1927,6 @@ fn finish_prefill(
         t_start,
         vis_layout: _,
         vis_compile_ms,
-        live_owner,
         st,
         breaker,
     } = p;
@@ -2016,9 +2009,7 @@ fn finish_prefill(
             run.ttft_ms = ttft_ms;
             run.prefill_tok_s = run.prompt_len as f64 / (pf_ms / 1000.0);
             run.t_decode = Some(Instant::now());
-            if live_owner || live_alone(eng) {
-                eng.live.first_token(Some(ttft_ms), 1);
-            }
+            eng.live.lane_first(ttft_ms);
             run.emit(first);
         } else {
             run.ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
@@ -2427,6 +2418,9 @@ fn prepare(
     let recipe = &rt.recipes[key];
     let mut exact = select_exact_bindings(recipe, &pool)?;
     crate::engine::insight::rebind(&mut exact, &rt.tap_names, &rt.act_addr, tap_slot);
+    if let Some(mme_rt) = &eng.mme_wave {
+        mme_rt.bind_wave_router(&recipe.fingerprint, &mut exact)?;
+    }
     let prepared = recipe
         .prepare_launch(&exact)
         .map_err(|e| format!("prepare {}: {e}", recipe.name))?;
@@ -2604,6 +2598,9 @@ fn step_k0(
         .enqueue_d2h_compute(io_tokens, lanes.len() * 4, &mut eng.stage_io, 0)
         .map_err(|e| format!("qwen4 batched K=0: enqueue tokens D2H: {e}"))?;
     eng.sync()?;
+    if let Some(rt) = &mut eng.mme_wave {
+        rt.check_step(&eng.dev)?;
+    }
     let synced = Instant::now();
     let toks: Vec<i32> = eng.stage_io.as_slice()[..lanes.len() * 4]
         .as_chunks::<4>()
@@ -2968,6 +2965,9 @@ fn spec_collect(
             None => eng.sync()?,
         }
     }
+    if let Some(rt) = &mut eng.mme_wave {
+        rt.check_step(&eng.dev)?;
+    }
     let synced = Instant::now();
     let has_ple = eng.ple.is_some();
     let (has_gate, block) = {
@@ -3171,6 +3171,8 @@ fn spec_group_step(
     ahead: &mut Option<LaneLaunch>,
 ) -> Result<(), String> {
     let has_ple = eng.ple.is_some();
+    // V2 reuses a mutable slot window and checks a counter delta for one dispatch at a time.
+    let needs_step_fence = eng.mme_wave.as_ref().is_some_and(|rt| rt.needs_step_fence());
     let (narrow_k, wide_k, wide, has_gate) = {
         let rt = eng.lanes.as_ref().expect("lanes");
         (
@@ -3203,7 +3205,8 @@ fn spec_group_step(
             .expect("lanes")
             .family
             .slot_widths_for(lanes_a.len() as u64);
-        let can_queue = crate::core::qwen4::queue_ahead_ok(has_ple, has_live_gate)
+        let can_queue = !needs_step_fence
+            && crate::core::qwen4::queue_ahead_ok(has_ple, has_live_gate)
             && crate::core::lanes::queue_ahead(
                 waiting,
                 one_group && lanes_a == lanes_g,
@@ -3285,7 +3288,8 @@ fn spec_group_step(
         let parities: Vec<usize> = with_rows.iter().map(|&(l, _)| parity(runs, l)).collect();
         let a = spec_launch(eng, &with_rows, runs, &cursors, &parities)?;
         let has_live_gate = group_has_live_gate(has_gate, &launched_lanes, runs);
-        if crate::core::qwen4::queue_ahead_ok(has_ple, has_live_gate)
+        if !needs_step_fence
+            && crate::core::qwen4::queue_ahead_ok(has_ple, has_live_gate)
             && crate::core::lanes::queue_ahead(waiting, one_group && tail.is_empty(), true)
         {
             *ahead = Some(a);
@@ -3309,6 +3313,7 @@ fn publish(
     pre: &[Option<Prefilling>],
 ) {
     let v = view(eng.lanes.as_ref().expect("lanes"), runs, pre);
+    eng.live.lane_view(&v);
     feed.lanes(&v);
 }
 
@@ -3652,6 +3657,7 @@ pub(super) fn serve(eng: &mut Qwen4Engine, feed: &mut dyn LaneFeed) -> Result<()
             }
         }
         let v = view(eng.lanes.as_ref().expect("lanes"), &runs, &pre);
+        eng.live.lane_view(&v);
         feed.lanes(&v);
     }
     activate(eng, 0);

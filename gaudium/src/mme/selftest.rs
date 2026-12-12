@@ -1,4 +1,4 @@
-//! `--mme-selftest`: live Gaudi 2 verification of `eng_g2cf_mme.bin` (`G2CF_MME_INDIRECT_V1`).
+//! `--mme-selftest`: live Gaudi 2 verification of `eng_g2cf_mme.bin` (V1 and optional V2).
 //!
 //! Opens the card, verifies `ARC31` (`DCORE0_MME_0`) and `ARC32` (`DCORE2_MME_0`), compiles one
 //! tiny BF16 GEMM recipe (`128 × 128 × 16`), and exercises:
@@ -8,16 +8,20 @@
 //!    `table[1..=acts]`, plus `0xFFFF` `NULL_DESC` skip leaving a poisoned output buffer untouched);
 //! 4. Clean restore back to `MODE_PASSTHROUGH`, verifying per-phase telemetry deltas and zero
 //!    faults on both ARCs.
+//! 5. On V2, an audited FP8 GEMM at each exact dense bias scale and again in passthrough.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use g2cf_proto::mme_indirect as abi;
+
 use super::cores::{CoreTelemetry, IndirectConfig};
 use super::layout::{self as fw, MmeEntryV1};
-use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
+use crate::engine::fp8_graph::dense_bias_slot;
+use crate::fp8::{bf16_to_f32, e4m3_to_f32, f32_to_bf16_rne, f32_to_e4m3};
 use crate::synapse::device::HpuDevice;
 use crate::synapse::ffi::{SynDataType, SynapseApi};
-use crate::synapse::graph::GraphBuilder;
+use crate::synapse::graph::{CompiledRecipe, GraphBuilder};
 use crate::synapse::recipe_cache::RecipeCache;
 use crate::verified::{self as v, HbmCat};
 
@@ -27,6 +31,8 @@ pub const FLAG: &str = "--mme-selftest";
 const M_ROWS: usize = 16;
 const K_DIM: usize = 128;
 const N_DIM: usize = 128;
+const DENSE_K: usize = 2048;
+const DENSE_N: usize = 1024;
 
 /// Reserved non-overlapping subranges inside the 64 KiB single-window control buffer.
 const CTRL_LEN: u64 = 64 * 1024;
@@ -35,6 +41,30 @@ const TABLE_RTR_OFF: u64 = 4096; // [4096, 8192): up to 128 entries (entry 0 = W
 const ROUTER_ACTIVE_OFF: u64 = 8192; // [8192, 12288): up to 2048 u16 entries
 const ROUTER_SKIP_OFF: u64 = 12288; // [12288, 16384): up to 2048 u16 entries
 const MAX_SELFTEST_ACTS: u32 = 63; // `acts + 1 <= 64` entries => <= 2048 B < 4096 B slot
+const _: () = {
+    assert!(abi::G2CF_MME_EXPERT_SIZE_V2 as u64 <= ROUTER_ACTIVE_OFF);
+    assert!(ROUTER_ACTIVE_OFF + abi::G2CF_MME_SLOT_SIZE_V2 as u64 <= CTRL_LEN);
+};
+
+const BF16_BYTES: [u64; 3] = [
+    (K_DIM * M_ROWS * 2) as u64,
+    (N_DIM * K_DIM * 2) as u64,
+    (N_DIM * M_ROWS * 2) as u64,
+];
+
+// TODO(rusty-bends-overhaul): Each shared allocation covers both sequential GEMM shapes.
+fn shared_bytes(v2: bool) -> [u64; 3] {
+    let [a, b, c] = BF16_BYTES;
+    if v2 {
+        [
+            a.max((M_ROWS * DENSE_K) as u64),
+            b.max((DENSE_K * DENSE_N) as u64),
+            c.max((M_ROWS * DENSE_N * 2) as u64),
+        ]
+    } else {
+        BF16_BYTES
+    }
+}
 
 fn encode_bf16_slice(vals: &[f32]) -> Vec<u8> {
     vals.iter()
@@ -92,6 +122,10 @@ fn check_phase_deltas(
 ) -> Result<(), String> {
     for (idx, (b, a)) in before.iter().zip(after.iter()).enumerate() {
         let name = if idx == 0 { "ARC31" } else { "ARC32" };
+        let wd = a.wd_seq.wrapping_sub(b.wd_seq);
+        if a.state != fw::STATE_RUN || wd != want_pt + want_patched + want_skipped {
+            return Err(format!("{phase}: {name} unexpected state/WD delta {wd}, {a:?}"));
+        }
         if a.fault_code != fw::FAULT_NONE {
             return Err(format!(
                 "{phase}: {name} faulted ({}, {:#x})",
@@ -106,6 +140,105 @@ fn check_phase_deltas(
             return Err(format!(
                 "{phase}: {name} counter delta mismatch: got (pt={d_pt}, patched={d_pa}, skipped={d_sk}), expected ({want_pt}, {want_patched}, {want_skipped})"
             ));
+        }
+    }
+    Ok(())
+}
+
+fn dense_recipe(
+    api: &Arc<SynapseApi>,
+    cache: &RecipeCache,
+    driver: &str,
+) -> Result<CompiledRecipe, String> {
+    let mut graph = GraphBuilder::new("g_mme_selftest_dense_bias");
+    for &(key, value) in crate::engine::mme_moe::MME_WAVE_GC_SETTINGS {
+        graph.set_gc_setting(key, value);
+    }
+    let a = graph.add_persistent_tensor("A", SynDataType::Fp8_143, &[DENSE_K as u64, M_ROWS as u64]);
+    let b = graph.add_persistent_tensor("B", SynDataType::Fp8_143, &[DENSE_N as u64, DENSE_K as u64]);
+    let c = graph.add_persistent_tensor("C", SynDataType::Bf16, &[DENSE_N as u64, M_ROWS as u64]);
+    graph.op_gemm("gemm", a, b, c, false, false);
+    let recipe = graph.compile(Arc::clone(api), cache, driver).map_err(|e| e.to_string())?;
+    let bytes = recipe.serialized_bytes().map_err(|e| e.to_string())?;
+    super::recipe_map::audit_dense_fp8(&bytes)?;
+    Ok(recipe)
+}
+
+/// Reuse the drained V1 allocations. A is one-hot, so row m selects B[m] exactly.
+fn check_dense_bias(
+    dev: &HpuDevice,
+    recipe: &CompiledRecipe,
+    [a, b, c]: [u64; 3],
+    ctrl: u64,
+) -> Result<(), String> {
+    let mme = dev.mme_cores().ok_or("no MME cores")?;
+    let launch = recipe
+        .prepare_launch(&BTreeMap::from([("A".into(), a), ("B".into(), b), ("C".into(), c)]))
+        .map_err(|e| e.to_string())?;
+    let expert = abi::G2cfMmeExpertV2 {
+        a: [a; 2],
+        b: [b; 2],
+        c: [c; 2],
+        k: DENSE_K as u32,
+        n: DENSE_N as u32,
+        capacity: M_ROWS as u32,
+        flags: abi::EXPERT_FP8,
+    };
+    abi::validate_expert_v2(&expert).map_err(|code| format!("dense expert fault {code}"))?;
+    let slot_addr = ctrl + ROUTER_ACTIVE_OFF;
+    let cfg = IndirectConfig {
+        mode: fw::MODE_BUCKET_V2,
+        flags: fw::FLAG_INV_DCACHE_PER_ENTRY,
+        table_hbm_addr: ctrl,
+        table_entries: 1,
+        router_hbm_off: (slot_addr % fw::HBM_WIN_SIZE) as u32,
+        router_entries: 1,
+        wd_seq_start: 0,
+        wd_seq_end: 0,
+        sync_sob_lbu_addr: 0,
+    };
+    cfg.validate()?;
+    let mut x = vec![0; M_ROWS * DENSE_K];
+    for m in 0..M_ROWS {
+        x[m * DENSE_K + m] = f32_to_e4m3(1.0);
+    }
+    let w: Vec<_> = (0..DENSE_K * DENSE_N)
+        .map(|i| f32_to_e4m3(((i + i / DENSE_N) % 16) as f32 - 7.5))
+        .collect();
+    let upload = |bytes: &[u8], addr| dev.copy_h2d_sync(bytes, addr).map_err(|e| e.to_string());
+    upload(&x, a)?;
+    upload(&w, b)?;
+    upload(&expert.to_le_bytes(), ctrl)?;
+    let mut y = vec![0; M_ROWS * DENSE_N * 2];
+    // Each fresh launch programs the full static descriptor. Probe the default bias
+    // both before and after a non-unit patch, including every BF16 output bit.
+    for power in [None, Some(-16), Some(-12), Some(-8), Some(-4), Some(0), Some(4), Some(8), None] {
+        y.fill(0xa5);
+        upload(&y, c)?;
+        let before = mme.telemetry()?;
+        let scale = 2.0f32.powi(power.unwrap_or(0));
+        if power.is_some() {
+            let slot = dense_bias_slot(1.0, &[scale; DENSE_N]).ok_or("unsupported dense bias")?;
+            abi::validate_slot_v2(&slot, &[expert], M_ROWS as u32)
+                .map_err(|code| format!("dense slot fault {code}"))?;
+            upload(&slot.to_le_bytes(), slot_addr)?;
+            mme.configure_relative(&cfg, 1)?;
+        }
+        let result = recipe.launch_prepared(dev, &launch);
+        dev.sync_all().map_err(|e| format!("dense drain failed: {e}"))?;
+        let after = mme.telemetry();
+        mme.set_passthrough()?;
+        result.map_err(|e| format!("dense GEMM failed: {e}"))?;
+        let patched = u32::from(power.is_some());
+        check_phase_deltas("dense FP8", before, after?, 1 - patched, patched, 0)?;
+        dev.copy_d2h_sync(c, &mut y).map_err(|e| e.to_string())?;
+        for (i, bytes) in y.chunks_exact(2).enumerate() {
+            let want = f32_to_bf16_rne(e4m3_to_f32(w[i]) * scale);
+            if bytes != want.to_le_bytes() {
+                return Err(format!(
+                    "dense FP8 power {power:?}, output {i}: got {bytes:02x?}, want {want:#06x}"
+                ));
+            }
         }
     }
     Ok(())
@@ -141,28 +274,31 @@ pub fn run() -> Result<(), String> {
     let mut recipe = gb
         .compile(Arc::clone(&api), &cache, &drv_ver)
         .map_err(|e| format!("compile selftest GEMM: {e}"))?;
-    let ws_size = recipe.ws_size.max(4096);
+    let mut dense = dev
+        .mme_cores()
+        .is_some_and(|mme| mme.supports_indirect_v2())
+        .then(|| dense_recipe(&api, &cache, &drv_ver))
+        .transpose()?;
+    let ws_size = recipe.ws_size.max(4096).max(dense.as_ref().map_or(0, |r| r.ws_size));
 
-    let a_bytes = (K_DIM * M_ROWS * 2) as u64;
-    let w_bytes = (N_DIM * K_DIM * 2) as u64;
-    let y_bytes = (N_DIM * M_ROWS * 2) as u64;
+    let [_, w_bytes, y_bytes] = BF16_BYTES;
     let ctrl_room = v::nc_window_room(CTRL_LEN);
-
-    let planned_total = a_bytes + 2 * w_bytes + y_bytes + ctrl_room + ws_size;
+    let [a_size, w0_size, y_size] = shared_bytes(dense.is_some());
+    let planned_total = a_size + w0_size + w_bytes + y_size + ctrl_room + ws_size;
     dev.check_plan_fits(planned_total, 64 << 20)
         .map_err(|e| format!("HBM plan: {e}"))?;
 
     let a_addr = dev
-        .dmalloc(a_bytes, HbmCat::CatScratch, "mme_st_a")
+        .dmalloc(a_size, HbmCat::CatScratch, "mme_st_a")
         .map_err(|e| format!("alloc A: {e}"))?;
     let w0_addr = dev
-        .dmalloc(w_bytes, HbmCat::CatWeights, "mme_st_w0")
+        .dmalloc(w0_size, HbmCat::CatWeights, "mme_st_w0")
         .map_err(|e| format!("alloc W0: {e}"))?;
     let w1_addr = dev
         .dmalloc(w_bytes, HbmCat::CatWeights, "mme_st_w1")
         .map_err(|e| format!("alloc W1: {e}"))?;
     let y_addr = dev
-        .dmalloc(y_bytes, HbmCat::CatScratch, "mme_st_y")
+        .dmalloc(y_size, HbmCat::CatScratch, "mme_st_y")
         .map_err(|e| format!("alloc Y: {e}"))?;
     let ctrl_alloc = dev
         .dmalloc(ctrl_room, HbmCat::CatScratch, "mme_st_ctrl")
@@ -176,6 +312,9 @@ pub fn run() -> Result<(), String> {
     recipe
         .bind_shared_workspace(&dev)
         .map_err(|e| format!("bind workspace: {e}"))?;
+    if let Some(dense) = &mut dense {
+        dense.bind_shared_workspace(&dev).map_err(|e| e.to_string())?;
+    }
 
     let a_vals: Vec<f32> = (0..K_DIM * M_ROWS)
         .map(|i| bf16_to_f32(f32_to_bf16_rne(((i % 13) as f32 - 6.0) * 0.125)))
@@ -209,10 +348,9 @@ pub fn run() -> Result<(), String> {
                     recipe: &crate::synapse::graph::CompiledRecipe,
                     out: &mut [u8]|
      -> Result<Vec<f32>, String> {
-        recipe
-            .launch_checked(dev, &bindings)
-            .map_err(|e| format!("launch GEMM: {e}"))?;
+        let result = recipe.launch_checked(dev, &bindings);
         dev.sync_all().map_err(|e| format!("sync compute: {e}"))?;
+        result.map_err(|e| format!("launch GEMM: {e}"))?;
         dev.copy_d2h_sync(y_addr, out)
             .map_err(|e| format!("read Y: {e}"))?;
         Ok(decode_bf16_slice(out))
@@ -366,7 +504,11 @@ pub fn run() -> Result<(), String> {
         ));
     }
 
-    let [t0, t2] = tel_after_rest;
+    if let Some(dense) = &dense {
+        check_dense_bias(&dev, dense, [a_addr, w0_addr, y_addr], ctrl_base)?;
+        println!("V2 dense FP8: seven exact scales and passthrough restored");
+    }
+    let [t0, t2] = mme.telemetry()?;
     println!(
         "PASS --mme-selftest: acts/gemm={acts0} diff(pt={diff0:.5}, idx={diff_idx:.5}, rtr={diff_rtr:.5}, restored={diff_restored:.5}) ARC31(wd={}, patched={}, skipped={}, fault=0) ARC32(wd={}, patched={}, skipped={}, fault=0)",
         t0.wd_seq,
@@ -377,4 +519,32 @@ pub fn run() -> Result<(), String> {
         t2.skipped_count
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selftest_buffers_fit_each_live_shape() {
+        assert_eq!(shared_bytes(false), [4096, 32768, 4096]);
+        assert_eq!(shared_bytes(true), [32768, 2 << 20, 32768]);
+    }
+
+    #[test]
+    fn dense_deltas_require_both_cores_running_and_one_patch() {
+        let before = [CoreTelemetry { state: fw::STATE_RUN, ..Default::default() }; 2];
+        let mut after = [CoreTelemetry {
+            state: fw::STATE_RUN,
+            wd_seq: 1,
+            patched_count: 1,
+            ..Default::default()
+        }; 2];
+        check_phase_deltas("dense", before, after, 0, 1, 0).unwrap();
+        after[0].wd_seq = 2;
+        assert!(check_phase_deltas("dense", before, after, 0, 1, 0).is_err());
+        after[0] = after[1];
+        after[1].state = fw::STATE_FAULT;
+        assert!(check_phase_deltas("dense", before, after, 0, 1, 0).is_err());
+    }
 }

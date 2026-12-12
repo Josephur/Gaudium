@@ -53,7 +53,8 @@ pub fn slot_bound(name: &str) -> Option<(usize, &str)> {
     let lane_owned = matches!(
         own,
         "ids" | "next_ids" | "cursor" | "cursor_out" | "emitted" | "samp_f" | "samp_i"
-    ) || is_kv_name(own)
+    ) || own == steer_rt::STEER_DOSE
+        || is_kv_name(own)
         || spec::is_spec_state(own);
     lane_owned.then_some((j, own))
 }
@@ -331,7 +332,9 @@ pub(super) struct G4MultiLanePlan {
     pub total: u64,
 }
 
-pub(super) fn io_specs(n: usize, sampled: bool) -> Vec<(String, u64)> {
+/// The lanes' I/O buffers. `steer`: each lane also has a steering dose cell (`io_steer<j>`, the
+/// `f32 {64, 1}` a batched step binds as its slot's `s<j>_steer_dose`).
+pub(super) fn io_specs(n: usize, sampled: bool, steer: bool) -> Vec<(String, u64)> {
     let mut v = vec![
         ("io_ids".to_string(), (4 * n as u64).max(4)),
         ("io_tokens".to_string(), (4 * n as u64).max(4)),
@@ -340,6 +343,9 @@ pub(super) fn io_specs(n: usize, sampled: bool) -> Vec<(String, u64)> {
         v.push((format!("io_cursor{j}"), IO_SCALAR));
         v.push((format!("io_samp_f{j}"), IO_SCALAR));
         v.push((format!("io_samp_i{j}"), IO_SCALAR));
+        if steer {
+            v.push((format!("io_steer{j}"), IO_SCALAR));
+        }
     }
     if sampled {
         v.push((sg::SAMP_RSEL.to_string(), IO_SCALAR));
@@ -401,10 +407,11 @@ fn is_per_lane_io(name: &str) -> bool {
     name.starts_with("io_cursor")
         || name.starts_with("io_samp_f")
         || name.starts_with("io_samp_i")
+        || name.starts_with("io_steer")
 }
 
 fn is_lane0_io(name: &str) -> bool {
-    name == "io_cursor0" || name == "io_samp_f0" || name == "io_samp_i0"
+    name == "io_cursor0" || name == "io_samp_f0" || name == "io_samp_i0" || name == "io_steer0"
 }
 
 impl G4LaneSpecs {
@@ -445,7 +452,7 @@ impl G4LaneSpecs {
             }
             act_specs.insert(name, bytes);
         }
-        let io_specs = io_specs(n, can_sample);
+        let io_specs = io_specs(n, can_sample, dims.steer.is_some());
         let sp_lane_specs = if sc.is_some() {
             spec::lane_state_specs()
         } else {
@@ -809,6 +816,9 @@ pub(super) struct G4LaneRt {
     pub io_ids: u64,
     pub io_tokens: u64,
     pub io_cursor: Vec<u64>,
+    /// Steering: each lane's dose cell (`io_steer<j>`; empty without steering). Lane 0's is not
+    /// read: lane 0 keeps the one-lane graphs' cell (`steer_rt::lane_cells`).
+    pub steer_cells: Vec<u64>,
     pub samp_rsel: Option<u64>,
     pub base: BTreeMap<String, u64>,
     pub family: G4LaneFamily,
@@ -877,6 +887,7 @@ impl G4LaneRt {
             })
             .collect();
         let samp_rsel = io_addrs.get(sg::SAMP_RSEL).copied();
+        let steer_cells: Vec<u64> = (0..n).map_while(|j| io_addrs.get(&format!("io_steer{j}")).copied()).collect();
 
         let mut base = BTreeMap::new();
         for (name, &bytes) in &specs.act_specs {
@@ -896,6 +907,7 @@ impl G4LaneRt {
             io_ids,
             io_tokens,
             io_cursor,
+            steer_cells,
             samp_rsel,
             base,
             family: specs.family,
@@ -1161,6 +1173,7 @@ fn view(rt: &G4LaneRt, runs: &[Option<Run>]) -> Vec<LaneView> {
 
 fn publish(eng: &Gemma4Engine, feed: &mut dyn LaneFeed, runs: &[Option<Run>]) {
     let v = view(eng.lanes.as_ref().expect("lanes"), runs);
+    eng.live.lane_view(&v);
     feed.lanes(&v);
 }
 
@@ -1196,6 +1209,7 @@ fn dev_sample_params(params: &GenParams, vocab: u64) -> DevSampleParams {
 
 fn start_lane(eng: &mut Gemma4Engine, lane: usize, job: LaneJob) -> Result<Option<Run>, String> {
     let has_images = job.images.as_ref().is_some_and(|v| !v.is_empty());
+    let has_media = has_images || job.audio.as_ref().is_some_and(|v| !v.is_empty());
     let LaneJob {
         id,
         prompt,
@@ -1317,15 +1331,24 @@ fn start_lane(eng: &mut Gemma4Engine, lane: usize, job: LaneJob) -> Result<Optio
     } else {
         format!("K=0 {wprec} greedy")
     };
-    if live_alone(eng) {
-        eng.live.begin_request(prompt.len() as u64, &label, "");
-        eng.live.prefill_progress(0);
-    }
+    eng.live.begin_lane(lane, prompt.len() as u64, &label, live_alone(eng));
 
     eng.breaker = breaker.clone();
     // step taps: every request tells them its lane's prompt before the prefill writes the lane's
     // caches, also one that asks for no readout
-    if let Err(e) = ins_rt::begin_request_on(eng, lane, &prompt, params.insight.clone(), breaker.clone()) {
+    if let Err(e) = ins_rt::begin_request_on(eng, lane, &prompt, params.insight.clone(), params.steer_ask(), breaker.clone()) {
+        fail_start(eng, lane, breaker.as_deref(), &e);
+        let _ = eng.set_request_images(Vec::new());
+        let _ = eng.set_request_audio(Vec::new());
+        if live_alone(eng) {
+            eng.live.end_request();
+        }
+        out(done_event(Err(e), eng, false));
+        return Ok(None);
+    }
+    // steering: the lane's control and the dose its prefill starts with (no launch is queued:
+    // the lanes' queued step was landed before this request was taken)
+    if let Err(e) = eng.steer_begin(&prompt, has_media, params.steer.clone()) {
         fail_start(eng, lane, breaker.as_deref(), &e);
         let _ = eng.set_request_images(Vec::new());
         let _ = eng.set_request_audio(Vec::new());
@@ -1405,7 +1428,7 @@ fn start_lane(eng: &mut Gemma4Engine, lane: usize, job: LaneJob) -> Result<Optio
             run.t_decode = Some(Instant::now());
             run.observe_cancel();
             if run.budget.remaining() > 0 && !run.stopped_by_cancel {
-                eng.live.first_token(Some(ttft_ms), 1);
+                eng.live.lane_first(ttft_ms);
                 run.emit(first_tok);
             }
             let spec_active = eng.specrt.is_some() && eng.spec_on;
@@ -1579,6 +1602,10 @@ fn prepare_launch(
         let q = crate::verified::ln_lane_parity_next(p as u64) as usize;
         pool.insert(format!("{sp}samp_f"), rt.samp_bufs[lane].0);
         pool.insert(format!("{sp}samp_i"), rt.samp_bufs[lane].1);
+        // steering: the slot's rows are projected with its lane's dose
+        if let Some(cell) = eng.steer.as_ref().and_then(|s| s.cell(lane)) {
+            pool.insert(format!("{sp}{}", steer_rt::STEER_DOSE), cell);
+        }
         let kv = if rt.active == lane {
             &eng.kv_addr
         } else {
@@ -2127,6 +2154,7 @@ pub(super) fn serve(eng: &mut Gemma4Engine, feed: &mut dyn LaneFeed) -> Result<(
             rt.table = LaneTable::new(n);
         }
         let v = view(rt, &runs);
+        eng.live.lane_view(&v);
         feed.lanes(&v);
     }
     res
@@ -2233,6 +2261,29 @@ fn serve_loop(
                 ahead = Some(a);
             } else {
                 land_spec(eng, runs, &a, true)?;
+            }
+        }
+
+        // steering: a lane whose dose the live control changed gets it between two launches,
+        // once the launch queued ahead (which reads the lanes' cells) has landed
+        if eng.steer.is_some() {
+            let due: Vec<usize> = eng
+                .lanes
+                .as_ref()
+                .expect("lanes")
+                .table
+                .batch()
+                .into_iter()
+                .filter(|&l| runs[l].as_ref().is_some_and(|r| !r.done()))
+                .filter(|&l| eng.steer_lane_changed(l))
+                .collect();
+            if !due.is_empty() {
+                if let Some(a) = ahead.take() {
+                    land_spec(eng, runs, &a, true)?;
+                }
+                for l in due {
+                    eng.steer_lane_apply(l)?;
+                }
             }
         }
 
@@ -2611,6 +2662,39 @@ mod tests {
     }
 
     #[test]
+    fn steered_batched_steps_bind_a_cell_per_slot_and_keep_no_activation() {
+        let mut d = G4Dims::from_spec(&b12(), 256, G4NormMode::Row).unwrap();
+        d.steer = Some(steer_rt::G4SteerAt { layer: 30, elf: Vec::new() });
+        let sc = dflash_cfg_12b(&d);
+        let cells = |gb: &GraphBuilder| -> Vec<String> {
+            gb.persistent_tensor_specs().into_iter().map(|s| s.0).filter(|n| n.ends_with(steer_rt::STEER_DOSE)).collect()
+        };
+        for b in [1u64, 2, 4, 8] {
+            let k0 = build_batched_step_graph(&d, 8192, 2, b, &[], false);
+            assert_eq!(unexpected_persistent(&k0), Vec::<String>::new());
+            assert_eq!(cells(&k0).len(), b as usize);
+            let gb = spec::build_batched_spec_step_graph(&d, &sc, 8192, 2, b, 8, 7, false, &[]);
+            assert_eq!(unexpected_persistent(&gb), Vec::<String>::new());
+            let mut got = cells(&gb);
+            got.sort();
+            let mut want: Vec<String> = (0..b).map(|j| format!("s{j}_{}", steer_rt::STEER_DOSE)).collect();
+            want.sort();
+            assert_eq!(got, want);
+            // one projection node, after the steered layer, over every slot's verify rows
+            let views = gb.node_io_views();
+            let steer: Vec<_> = views.iter().filter(|n| n.guid == "gaudium_steer").collect();
+            assert_eq!(steer.len(), 1);
+            // the per-lane dose of every slot is the slot-bound cell (an I/O the lanes bind)
+            assert!(slot_bound(&format!("s0_{}", steer_rt::STEER_DOSE)).is_some());
+        }
+        // a step of the lanes without steering is the step it was
+        d.steer = None;
+        let plain = build_batched_step_graph(&d, 8192, 2, 4, &[], false);
+        assert!(cells(&plain).is_empty());
+        assert!(!plain.node_io_views().iter().any(|n| n.guid == "gaudium_steer"));
+    }
+
+    #[test]
     fn plan_shortfall_and_mem_report_conserve_exact_totals() {
         let e2b_spec = e2b();
         let d_e2b = G4Dims::from_spec(&e2b_spec, 256, G4NormMode::Row).unwrap();
@@ -2627,7 +2711,7 @@ mod tests {
                     drafter_label: "mtp",
                 },
                 act_specs: BTreeMap::new(),
-                io_specs: io_specs(4, true),
+                io_specs: io_specs(4, true, false),
                 sp_lane_specs: spec::lane_state_specs(),
                 tap_tensors: Vec::new(),
                 tap_lens: BTreeMap::new(),
@@ -2814,7 +2898,7 @@ mod tests {
                 drafter_label: "mtp",
             },
             act_specs: specs_act,
-            io_specs: io_specs(4, true),
+            io_specs: io_specs(4, true, false),
             sp_lane_specs: spec::lane_state_specs(),
             tap_tensors: Vec::new(),
             tap_lens: BTreeMap::new(),

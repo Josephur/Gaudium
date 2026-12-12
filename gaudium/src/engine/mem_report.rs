@@ -550,6 +550,8 @@ pub fn gemma4_weight_part(name: &str) -> Option<&'static str> {
         "rope_c" | "rope_s" | "rope_sc" | "rope_ss" => Some("rope"),
         "ple_table" | "ple_scale" | "W_plm" | "plm_scale" | "ple_mix" | "w_plm" => Some("ple"),
         "w_final" => Some("tables"),
+        // (activation steering's direction, `engine::gemma4::steer_rt::STEER_R`)
+        "steer_r" => Some("steering"),
         _ => match layer_suffix(name) {
             Some("W_qg" | "W_k" | "W_v" | "qn_w" | "kn_w") => Some("target-attn"),
             Some("W_o") => Some("target-out-proj"),

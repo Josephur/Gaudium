@@ -249,6 +249,11 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         it) and enables Wave MME routed-MoE scheduling for decode (K=0,
                         batched, and speculative steps) and prefill tiles (BF16 T <= 64,
                         FP8 / hybrid-moe-fp8 T <= 2048); wider BF16 prefill stays on moe_bf16
+  --mme-buckets-v2      Experimental Qwen4-35B-A3B variable-height Wave MME decode for
+                        2 through 16 rows. Requires --mme-firmware. The authenticated
+                        V2 image and both live cores must support CAP_INDIRECT_V2.
+                        Compact runs require the pinned CAP_COMPACT_BUCKETS image
+                        and both live cores. V1 images and prefill keep V1 routing.
   --context-radar       Opt-in (default: off; needs --nic-firmware). One NIC core keeps
                         a summary of every chunk of the context (the summed keys of one
                         attention layer) and, for each decode step, scores the step's
@@ -291,6 +296,44 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         for every model; <model id>=<file> (repeatable, one per id)
                         gives a model probes of its own, and a model with neither has
                         the mind reader off (/props says why) (docs/mind-reader.md)
+  --allow-runtime-patch <file> | <model id>=<file>
+                        Register a named live weight patch for --serve (repeatable,
+                        Gemma 4 BF16 only). POST /gaudium/patch while idle and
+                        resident to select, adjust or undo. See docs/steering.md.
+  --weight-patch <file> | <model id>=<file>
+                        Apply gaudium-patch-1 weights before packing or FP8 conversion.
+                        Gemma 4 BF16 Safetensors only. One default file, optional
+                        per-model overrides with --serve. See docs/steering.md.
+  --steer <patch file> | <model id>=<patch file>
+                        Opt-in (default: off; needs --nic-firmware). Activation steering
+                        from a patch file (format gaudium-patch-1): per layer one
+                        direction of the hidden state. NIC core ARC 48 reads how far
+                        every generated token's hidden rows point along each direction
+                        (the output rows of up to 16 layers), runs the file's dose rule
+                        on the trigger layer's readings (fire above a threshold, ramp,
+                        hold, release) and keeps each lane's dose in a small control
+                        table in device memory, for the projection
+                        h' = h - dose * (h . r) * r. Steering starts off: it is turned
+                        on, set to the rule ("auto") or to a fixed dose ("manual"),
+                        and turned off again without a reload, for the server by
+                        POST /gaudium/patch {"enabled", "mode", "alpha", "model"?} and
+                        for one request by its "gaudium_steer" field (refused on a
+                        model without steering). A request that asks
+                        ("gaudium_insight": true) gets the readings and doses on its
+                        stream; the Web UI shows them as a layer-by-token map with the
+                        control beside it. Gemma 4 applies the dose (text prompts;
+                        a dose per lane, the same tokens with a drafter): a device
+                        kernel projects the trigger layer's output rows, prompt and
+                        reply, with the lane's dose read from device memory at every
+                        launch; mode auto decides at the
+                        prompt's last token. At dose 0 the tokens are those of a run
+                        without the flag. The other families read and report only
+                        (same loads and graphs as --mind-reader) and their tokens stay
+                        as they are; /props says which per model
+                        (insight.steer.apply). A plain file is for
+                        every model; <model id>=<file> (repeatable, one per id) gives a
+                        model a patch of its own, and a model with neither is served
+                        without steering (docs/steering.md)
   --tap-capture <dir>   A tool for choosing layers and training probes (default: off;
                         needs no firmware): the host reads the tensors named by
                         --tap-capture-tensors back after every decode step and writes
@@ -873,9 +916,9 @@ Serve options:
                         past it is refused; a start with more files is refused
 
 Live status environment variables:
-  GAUDI_LIVE_DIR        Directory for live dashboard JSON records (GAUDI_LIVE=0 disables).
-                        A directory that does not exist turns the records off; neither
-                        turns off the card-lock check (see GAUDI_CARDLOCK_DIR)
+  GAUDI_LIVE_DIR        Job JSON directory (GAUDI_LIVE=0 disables this copy).
+                        Device engines also report to an installed /etc/gaudium-live link.
+                        Neither setting disables the card-lock check (GAUDI_CARDLOCK_DIR).
   GAUDIUM_LIVE_ROOT     Used when GAUDI_LIVE_DIR is unset: the records go to
                         <root>/.cardlock/live
   GAUDI_LIVE_TAG        First part of the record's file name, <tag>.<pid>.json (default:
@@ -918,8 +961,18 @@ Engine environment variables:
                         every request (0 = the first) where --circuit-breaker reads it
                         (the host-read logits row; with --circuit-breaker-nic the row
                         the NIC core scans, which nothing reads after its step)
+  GAUDIUM_PREFILL_LOGITS_DUMP  A grading tool (Gemma 4): <dir> writes every request's
+                        logits row for the token after the prompt (BF16, one value per
+                        vocabulary entry) to <dir>/logits-<n>.bf16, n counting the
+                        process's requests from 0 (tools/steer/dimmer.py card reads
+                        them for the divergence a steering dose causes)
   GAUDIUM_RADAR_DUMP    1 = --generate prints every readout of the NIC-core features of a
                         request (default: a summary)
+  GAUDIUM_STEER_ROWS_DUMP  A calibration tool (Gemma 4 with --steer): <dir> writes the
+                        steered layer's rows of the last 16 tokens of every prompt
+                        whose reading is taken (BF16, before the projection) to
+                        <dir>/rows-<n>.bf16, n counting from 0 (tools/steer/dimmer.py
+                        reading makes a prompt reading from them)
   GAUDIUM_SYNAPSE_LIB   The SynapseAI library to load, tried before
                         /usr/lib/habanalabs/libSynapse.so and the loader's search path
   GAUDIUM_<KERNEL>_ELF  One TPC kernel's ELF file, read by the graph-compiler glue. When

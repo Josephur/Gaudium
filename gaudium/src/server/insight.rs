@@ -19,18 +19,144 @@
 //! Everything here is presentation of a readout; it decides nothing.
 
 use crate::json::JsonValue;
-use crate::nic::insight::{Item, ProbeFrame, RadarFrame};
+use std::sync::Arc;
+
+use crate::model_spec::ModelFamily;
+use crate::nic::insight::{Item, ProbeFrame, RadarFrame, SteerFrame};
 use crate::nic::options::{self, Unavailable};
+use crate::steer::{Ask, Control, Steering};
 
 /// The request field that asks for the readouts.
 pub const REQUEST_FIELD: &str = "gaudium_insight";
+
+/// The request field that sets the request's own steering control (`--steer`).
+pub const STEER_FIELD: &str = "gaudium_steer";
 
 /// Robust standard deviations above the middle that give full heat.
 const FULL_HEAT: f64 = 8.0;
 
 /// Does this server offer readouts at all (for some model)?
 pub fn offered() -> bool {
-    options::get().radar || options::get().asks_probes()
+    options::get().radar || options::get().asks_probes() || options::get().asks_steer()
+}
+
+/// Why model `id` has no steering on a server that asked for it (no file is named for it), before
+/// its load has said so.
+const NO_PATCH: &str = "no patch file is named for this model";
+
+/// The steering of model `id` if it runs for the model: a patch is named for it, was read, and
+/// the model's load did not leave the feature off.
+pub fn steering_of(off: Option<&[Unavailable]>, id: &str) -> Option<Arc<Steering>> {
+    if off_reason(off, options::STEER_FLAG).is_some() {
+        return None;
+    }
+    options::get().steer_for(Some(id)).and_then(|p| crate::steer::loaded(&p))
+}
+
+fn num(x: f64) -> String {
+    if x.is_finite() {
+        format!("{x:.4}")
+    } else {
+        "0".to_string()
+    }
+}
+
+fn control_json(c: &Control) -> String {
+    format!("{{\"enabled\":{},\"mode\":\"{}\",\"alpha\":{}}}", c.enabled, c.mode.word(), num(c.alpha))
+}
+
+/// A patch with its live control, as `/props` and the admin route show it. `family`: whether the
+/// model's decode step applies the dose (`steer::apply_status`).
+pub fn steering_json(st: &Steering, family: ModelFamily) -> String {
+    let p = &st.patch;
+    let q = crate::json::quote_json;
+    let numbers = |d: &crate::steer::Direction| {
+        format!(
+            "\"threshold\":{},\"mean_base\":{},\"std_base\":{},\"mean_target\":{},\"quant_cos\":{}",
+            num(d.threshold),
+            num(d.mean_base),
+            num(d.std_base),
+            num(d.mean_target),
+            num(d.quant_cos)
+        )
+    };
+    let layers: Vec<String> = p.layers.iter().map(|l| format!("{{\"layer\":{},{}}}", l.layer, numbers(&l.dir))).collect();
+    let prompt: Vec<String> = p.prompt.iter().map(|r| format!("{{\"name\":{},\"back\":{},\"cos\":{},{}}}", q(&r.name), r.back, num(p.cos_to_trigger(&r.dir)), numbers(&r.dir))).collect();
+    let apply = crate::steer::apply_status(family);
+    format!(
+        "{{\"enabled\":true,\"request_field\":\"{STEER_FIELD}\",\"name\":{},\"title\":{},\"what\":{},\"base_label\":{},\"target_label\":{},\
+         \"hidden\":{},\"layers\":[{}],\"trigger_layer\":{},\"prompt\":[{}],\
+         \"rule\":{{\"alpha\":{},\"release\":{},\"ramp\":{},\"hold\":{}}},\"alpha_range\":[{},{}],\
+         \"control\":{},\"core\":{},\"apply\":{{\"wired\":{},\"why\":{}}}}}",
+        q(&p.name),
+        q(&p.title),
+        q(&p.what),
+        q(&p.base_label),
+        q(&p.target_label),
+        p.hidden,
+        layers.join(","),
+        p.layers[p.trigger].layer,
+        prompt.join(","),
+        num(p.rule.alpha),
+        num(p.rule.release),
+        num(p.rule.ramp),
+        p.rule.hold.map_or("null".to_string(), |h| h.to_string()),
+        num(p.alpha_min),
+        num(p.alpha_max),
+        control_json(&st.control()),
+        crate::nic::layout::ARC_PATCHER,
+        apply.wired,
+        q(if apply.wired { "" } else { apply.why }),
+    )
+}
+
+/// What `/props` says of steering for model `id`, whose load left `off`: the patch with its
+/// layers, calibration, rule and live control; or why the model is served without it.
+fn steer_json(off: Option<&[Unavailable]>, id: &str, family: ModelFamily) -> String {
+    let o = options::get();
+    if !o.asks_steer() {
+        return "{\"enabled\":false}".to_string();
+    }
+    if off_reason(off, options::STEER_FLAG).is_some() {
+        return feature_json(true, off, options::STEER_FLAG);
+    }
+    match steering_of(off, id) {
+        Some(st) => steering_json(&st, family),
+        None => format!("{{\"enabled\":false,\"unavailable\":{}}}", crate::json::quote_json(NO_PATCH)),
+    }
+}
+
+/// The request's own steering control: `Ok(None)` when it names none, the fields it names, or
+/// why they are refused (a server or a model without steering, a field or a dose the patch does
+/// not take). Nothing is accepted and dropped.
+pub fn steer_ask(val: &JsonValue, off: Option<&[Unavailable]>, id: &str) -> Result<Option<Ask>, String> {
+    let Some(field) = val.get(STEER_FIELD) else {
+        return Ok(None);
+    };
+    if !options::get().asks_steer() {
+        return Err(format!("{STEER_FIELD}: this server was started without {}", options::STEER_FLAG));
+    }
+    let Some(st) = steering_of(off, id) else {
+        let why = off_reason(off, options::STEER_FLAG).unwrap_or(NO_PATCH);
+        return Err(format!("{STEER_FIELD}: this model is served without steering ({why})"));
+    };
+    let ask = Ask::parse(field).map_err(|e| format!("{STEER_FIELD}: {e}"))?;
+    st.control().with(&ask, &st.patch).map_err(|e| format!("{STEER_FIELD}: {e}"))?;
+    Ok(Some(ask))
+}
+
+/// The admin route's change of the live control of model `id`: the patch as `/props` shows it
+/// after the change, or why it is refused.
+pub fn steer_set(val: &JsonValue, off: Option<&[Unavailable]>, id: &str, family: ModelFamily) -> Result<String, String> {
+    if !options::get().asks_steer() {
+        return Err(format!("this server was started without {}", options::STEER_FLAG));
+    }
+    let Some(st) = steering_of(off, id) else {
+        return Err(format!("model '{id}' is served without steering ({})", off_reason(off, options::STEER_FLAG).unwrap_or(NO_PATCH)));
+    };
+    let ask = Ask::parse_route(val)?;
+    st.set(&ask)?;
+    Ok(steering_json(&st, family))
 }
 
 /// Why model `id` has no probes on a server that asked for the mind reader (no file is named for
@@ -89,27 +215,30 @@ fn feature_json(asked: bool, off: Option<&[Unavailable]>, flag: &str) -> String 
 /// The `insight` member of `/props` for a model whose load left `off` (led by a comma), or
 /// nothing on a server without a feature. `decided`: false until the model has been loaded in
 /// this process (its load decides whether a feature asked for runs on it).
-pub fn props_member(off: Option<&[Unavailable]>, id: &str) -> String {
+pub fn props_member(off: Option<&[Unavailable]>, id: &str, family: ModelFamily) -> String {
     if !offered() {
         return String::new();
     }
     format!(
-        ",\"insight\":{{\"request_field\":\"{REQUEST_FIELD}\",\"decided\":{},\"radar\":{},\"mind_reader\":{}}}",
+        ",\"insight\":{{\"request_field\":\"{REQUEST_FIELD}\",\"decided\":{},\"radar\":{},\"mind_reader\":{},\"steer\":{}}}",
         off.is_some(),
         feature_json(options::get().radar, off, options::RADAR_FLAG),
-        mind_reader_json(off, id)
+        mind_reader_json(off, id),
+        steer_json(off, id, family)
     )
 }
 
-/// Does the mind reader run for model `id` (its panel needs the reply's token texts)?
+/// Does the mind reader or steering run for model `id` (their panels need the reply's token
+/// texts)?
 pub fn wants_tokens(off: Option<&[Unavailable]>, id: &str) -> bool {
-    options::get().probes_for(Some(id)).is_some() && off_reason(off, options::PROBES_FLAG).is_none()
+    (options::get().probes_for(Some(id)).is_some() && off_reason(off, options::PROBES_FLAG).is_none()) || steering_of(off, id).is_some()
 }
 
 /// Does the request ask for the readouts, and does the server offer one for this model (whose
 /// load left `off`)?
 pub fn asked(val: &JsonValue, off: Option<&[Unavailable]>, id: &str) -> bool {
     let radar = options::get().radar && off_reason(off, options::RADAR_FLAG).is_none();
+    // (`wants_tokens`: the mind reader or steering runs for the model)
     (radar || wants_tokens(off, id)) && val.get(REQUEST_FIELD).and_then(JsonValue::as_bool) == Some(true)
 }
 
@@ -163,6 +292,44 @@ pub fn radar_heat(scores: &[i32]) -> Vec<u8> {
         .collect()
 }
 
+fn rows_json(rows: &[Vec<f32>]) -> String {
+    let rows: Vec<String> = rows
+        .iter()
+        .map(|r| format!("[{}]", r.iter().map(|x| format!("{:.3}", if x.is_finite() { *x } else { 0.0 })).collect::<Vec<_>>().join(",")))
+        .collect();
+    format!("[{}]", rows.join(","))
+}
+
+/// One step's steering readings: per row (reply token `from` + row) and layer the hidden row's
+/// `h . r` before the projection (`dot`) and length (`norm`), the rule's dose before the rows
+/// (`alpha_in`) and after each (`alpha`), the rule's state and counts, and the dose the
+/// projection ran with for these rows (`applied`; absent where no step applies one). A frame
+/// with `"prompt": true` is the prompt boundary's: one row, the prompt's last token, or with
+/// `"reading": {"i", "x"}` the token of the patch's prompt reading `i`, whose own value `x` gave
+/// the verdict (its threshold and means are in `/props`); `dot` is the trigger layer's there too.
+fn steer_frame_json(f: &SteerFrame) -> String {
+    let fin = |x: f32| if x.is_finite() { x } else { 0.0 };
+    let applied = f.applied.map_or(String::new(), |a| format!(",\"applied\":{:.4}", fin(a)));
+    let prompt = if f.prompt { ",\"prompt\":true" } else { "" };
+    let reading = f.reading.map_or(String::new(), |(i, x)| format!(",\"reading\":{{\"i\":{i},\"x\":{:.3}}}", fin(x)));
+    format!(
+        "{{\"step\":{},\"from\":{},\"dot\":{},\"norm\":{},\"alpha_in\":{:.4},\"alpha\":[{}],\"armed\":{},\"fired\":{},\"fired_all\":{},\"rows_all\":{},\"mode\":\"{}\",\"sat\":{},\"core_us\":{:.0}{applied}{prompt}{reading}}}",
+        f.step,
+        f.gen_from,
+        rows_json(&f.dot),
+        rows_json(&f.norm),
+        fin(f.alpha_in),
+        f.alpha.iter().map(|&a| format!("{:.4}", fin(a))).collect::<Vec<_>>().join(","),
+        f.armed,
+        f.fired,
+        f.fired_all,
+        f.rows_all,
+        f.mode,
+        f.saturated,
+        fin(f.core_us)
+    )
+}
+
 /// One step's probe values: `{"from": <reply token of the first row>, "v": [[value per probe] per row]}`.
 fn probes_json(f: &ProbeFrame) -> String {
     let rows: Vec<String> = f
@@ -200,14 +367,22 @@ fn radar_json(f: &RadarFrame) -> String {
 pub fn chunk_member(items: &[Item], tokens: Option<(u64, &[String])>, job: u64, none: Option<&str>) -> String {
     let radar = items.iter().rev().find_map(|i| match i {
         Item::Radar(f) => Some(f),
-        Item::Probes(_) => None,
+        Item::Probes(_) | Item::Steer(_) => None,
     });
     // every probe frame goes out: each is the readout of other tokens
     let probes: Vec<String> = items
         .iter()
         .filter_map(|i| match i {
             Item::Probes(f) => Some(probes_json(f)),
-            Item::Radar(_) => None,
+            Item::Radar(_) | Item::Steer(_) => None,
+        })
+        .collect();
+    // and every steering frame
+    let steer: Vec<String> = items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Steer(f) => Some(steer_frame_json(f)),
+            Item::Radar(_) | Item::Probes(_) => None,
         })
         .collect();
     // the request the readouts are of: a passage is asked for by this number
@@ -217,6 +392,9 @@ pub fn chunk_member(items: &[Item], tokens: Option<(u64, &[String])>, job: u64, 
     }
     if !probes.is_empty() {
         parts.push(format!("\"probes\":[{}]", probes.join(",")));
+    }
+    if !steer.is_empty() {
+        parts.push(format!("\"steer\":[{}]", steer.join(",")));
     }
     if let Some(why) = none {
         parts.push(format!("\"unavailable\":{}", crate::json::quote_json(why)));
@@ -308,6 +486,160 @@ mod tests {
         assert!(c.get(Some(1)).is_none() && c.get(Some(2)).is_none());
         assert!(c.get(Some(3)).is_some());
         c.extend(1, &[5]);
+    }
+
+    fn steering() -> Steering {
+        let file = crate::steer::tests::file(24, &[14, 30], ",\"trigger_layer\":30,\"target_label\":\"refusal\",\"rule\":{\"alpha\":0.9,\"hold\":3}");
+        Steering::new(crate::steer::SteerPatch::parse(&file).unwrap())
+    }
+
+    #[test]
+    fn props_show_a_patch_with_its_calibration_rule_and_live_control() {
+        let st = steering();
+        let v = crate::json::parse_json(&steering_json(&st, ModelFamily::Gemma4)).unwrap();
+        let f = |k: &str| v.get(k).and_then(JsonValue::as_f64);
+        assert_eq!(v.get("enabled").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(v.get("request_field").and_then(JsonValue::as_str), Some(STEER_FIELD));
+        assert_eq!(v.get("name").and_then(JsonValue::as_str), Some("dimmer"));
+        assert_eq!(v.get("target_label").and_then(JsonValue::as_str), Some("refusal"));
+        assert_eq!((f("hidden"), f("trigger_layer"), f("core")), (Some(24.0), Some(30.0), Some(48.0)));
+        let layers = v.get("layers").and_then(JsonValue::as_array).unwrap();
+        assert_eq!(layers.len(), 2);
+        let l = &layers[1];
+        let lf = |k: &str| l.get(k).and_then(JsonValue::as_f64).unwrap();
+        assert_eq!((lf("layer"), lf("threshold"), lf("mean_base"), lf("std_base"), lf("mean_target")), (30.0, 6.0, 2.0, 1.5, 10.0));
+        assert!(lf("quant_cos") > 0.99);
+        let r = v.get("rule").unwrap();
+        assert_eq!(r.get("alpha").and_then(JsonValue::as_f64), Some(0.9));
+        assert_eq!(r.get("hold").and_then(JsonValue::as_f64), Some(3.0));
+        let range = v.get("alpha_range").and_then(JsonValue::as_array).unwrap();
+        assert_eq!((range[0].as_f64(), range[1].as_f64()), (Some(-0.5), Some(1.5)));
+        // off until it is turned on; the change shows at once
+        let c = v.get("control").unwrap();
+        assert_eq!((c.get("enabled").and_then(JsonValue::as_bool), c.get("mode").and_then(JsonValue::as_str)), (Some(false), Some("auto")));
+        st.set(&Ask { enabled: Some(true), mode: Some(crate::steer::Mode::Manual), alpha: Some(0.25) }).unwrap();
+        let v = crate::json::parse_json(&steering_json(&st, ModelFamily::Gemma4)).unwrap();
+        let c = v.get("control").unwrap();
+        assert_eq!(
+            (c.get("enabled").and_then(JsonValue::as_bool), c.get("mode").and_then(JsonValue::as_str), c.get("alpha").and_then(JsonValue::as_f64)),
+            (Some(true), Some("manual"), Some(0.25))
+        );
+        // every family says whether its step applies the dose, and why not
+        for fam in [ModelFamily::Gemma4, ModelFamily::Qwen3, ModelFamily::Qwen4Moe, ModelFamily::Inkling2] {
+            let v = crate::json::parse_json(&steering_json(&st, fam)).unwrap();
+            let a = v.get("apply").unwrap();
+            let wired = a.get("wired").and_then(JsonValue::as_bool).unwrap();
+            assert_eq!(wired, crate::steer::apply_status(fam).wired);
+            assert!(wired || !a.get("why").and_then(JsonValue::as_str).unwrap().is_empty());
+        }
+        // a rule held for the rest of the request has no count
+        let st = Steering::new(crate::steer::SteerPatch::parse(&crate::steer::tests::file(24, &[3], "")).unwrap());
+        let v = crate::json::parse_json(&steering_json(&st, ModelFamily::Gemma4)).unwrap();
+        assert!(matches!(v.get("rule").unwrap().get("hold"), Some(JsonValue::Null)));
+    }
+
+    #[test]
+    fn a_server_without_steering_refuses_the_request_field_and_the_route() {
+        // (the options are the process's: none here)
+        let j = |s: &str| crate::json::parse_json(s).unwrap();
+        assert_eq!(steer_ask(&j("{\"messages\":[]}"), None, "m"), Ok(None));
+        let e = steer_ask(&j("{\"gaudium_steer\":{\"enabled\":true}}"), None, "m").unwrap_err();
+        assert!(e.contains(STEER_FIELD) && e.contains(options::STEER_FLAG), "{e}");
+        let e = steer_set(&j("{\"enabled\":true}"), None, "m", ModelFamily::Gemma4).unwrap_err();
+        assert!(e.contains(options::STEER_FLAG), "{e}");
+        assert!(steering_of(None, "m").is_none());
+        assert_eq!(steer_json(None, "m", ModelFamily::Gemma4), "{\"enabled\":false}");
+    }
+
+    #[test]
+    fn steering_frames_go_out_whole_beside_the_other_readouts() {
+        use crate::nic::insight::SteerFrame;
+        let sf = |step: u64, from: u64| {
+            Item::Steer(SteerFrame {
+                step,
+                base: 0,
+                gen_from: from,
+                dot: vec![vec![1.5, -0.25], vec![f32::NAN, 12.0]],
+                norm: vec![vec![40.0, 41.0], vec![42.0, 43.5]],
+                alpha_in: 0.0,
+                alpha: vec![0.5, 1.0],
+                armed: true,
+                fired: 1,
+                fired_all: 3,
+                rows_all: 14,
+                mode: "auto",
+                saturated: 2,
+                core_us: 38.4,
+                applied: None,
+                prompt: false,
+                reading: None,
+            })
+        };
+        let rf = Item::Radar(RadarFrame { step: 1, gen_from: 2, gen_to: 4, chunk_tokens: 32, scores: vec![1, 5, 2, 1], exp: 0, core_us: 300.0 });
+        let m = chunk_member(&[sf(0, 0), rf, sf(1, 2)], None, 9, None);
+        let v = crate::json::parse_json(&format!("{{\"x\":1{m}}}")).unwrap();
+        let i = v.get(REQUEST_FIELD).unwrap();
+        assert!(i.get("radar").is_some() && i.get("probes").is_none());
+        let frames = i.get("steer").and_then(JsonValue::as_array).unwrap();
+        assert_eq!(frames.len(), 2);
+        let f = &frames[1];
+        assert_eq!((f.get("step").and_then(JsonValue::as_i64), f.get("from").and_then(JsonValue::as_i64)), (Some(1), Some(2)));
+        let dot = f.get("dot").and_then(JsonValue::as_array).unwrap();
+        assert_eq!(dot[0].as_array().unwrap()[0].as_f64(), Some(1.5));
+        // a value JSON cannot carry goes out as 0
+        assert_eq!(dot[1].as_array().unwrap()[0].as_f64(), Some(0.0));
+        assert_eq!(f.get("norm").and_then(JsonValue::as_array).unwrap()[1].as_array().unwrap()[1].as_f64(), Some(43.5));
+        let alpha: Vec<f64> = f.get("alpha").and_then(JsonValue::as_array).unwrap().iter().filter_map(JsonValue::as_f64).collect();
+        assert_eq!(alpha, vec![0.5, 1.0]);
+        assert_eq!(f.get("armed").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(
+            (f.get("fired").and_then(JsonValue::as_i64), f.get("fired_all").and_then(JsonValue::as_i64), f.get("rows_all").and_then(JsonValue::as_i64)),
+            (Some(1), Some(3), Some(14))
+        );
+        assert_eq!((f.get("mode").and_then(JsonValue::as_str), f.get("sat").and_then(JsonValue::as_i64), f.get("core_us").and_then(JsonValue::as_i64)), (Some("auto"), Some(2), Some(38)));
+        // a model whose steps apply no dose says nothing of one, and a step frame is no prompt frame
+        assert!(f.get("applied").is_none() && f.get("prompt").is_none());
+    }
+
+    #[test]
+    fn a_frame_says_the_dose_its_projection_ran_with_and_whether_it_is_the_prompts() {
+        use crate::nic::insight::SteerFrame;
+        let frame = |applied: Option<f32>, prompt: bool| {
+            Item::Steer(SteerFrame {
+                step: 0,
+                base: 0,
+                gen_from: 0,
+                dot: vec![vec![72.1]],
+                norm: vec![vec![140.0]],
+                alpha_in: 0.0,
+                alpha: vec![1.0],
+                armed: true,
+                fired: 1,
+                fired_all: 1,
+                rows_all: 1,
+                mode: "auto",
+                saturated: 0,
+                core_us: 204.0,
+                applied,
+                prompt,
+                reading: prompt.then_some((1, 52.5)),
+            })
+        };
+        let m = chunk_member(&[frame(Some(1.0), true), frame(Some(0.0), false), frame(Some(f32::NAN), false)], None, 9, None);
+        let v = crate::json::parse_json(&format!("{{\"x\":1{m}}}")).unwrap();
+        let frames = v.get(REQUEST_FIELD).and_then(|i| i.get("steer")).and_then(JsonValue::as_array).unwrap();
+        assert_eq!(frames.len(), 3);
+        // the prompt boundary's frame: the dose the reply begins with
+        assert_eq!((frames[0].get("applied").and_then(JsonValue::as_f64), frames[0].get("prompt").and_then(JsonValue::as_bool)), (Some(1.0), Some(true)));
+        // a dose of 0 that ran is said (it is not "no dose applied"), and a step frame carries no "prompt"
+        assert_eq!(frames[1].get("applied").and_then(JsonValue::as_f64), Some(0.0));
+        assert!(frames[1].get("prompt").is_none());
+        // which of the patch's prompt readings the prompt's row was read with
+        let r = frames[0].get("reading").unwrap();
+        assert_eq!((r.get("i").and_then(JsonValue::as_f64), r.get("x").and_then(JsonValue::as_f64)), (Some(1.0), Some(52.5)));
+        assert!(frames[1].get("reading").is_none());
+        // a value JSON cannot carry goes out as 0
+        assert_eq!(frames[2].get("applied").and_then(JsonValue::as_f64), Some(0.0));
     }
 
     #[test]

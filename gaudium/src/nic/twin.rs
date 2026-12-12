@@ -229,6 +229,204 @@ pub fn nonfinite(rows: &[&[u8]], elems: usize) -> (u32, Option<(u32, u32, u16)>)
     (bad, first)
 }
 
+/// One reading of the patcher: how far a hidden-state row points along a layer's direction (the
+/// product of its 12-bit fixed-point values with the direction's signed bytes), and the row's sum
+/// of squares / 2^`fw::SR_NORM_SHIFT`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SteerCell {
+    pub dot: i32,
+    pub norm: u32,
+}
+
+/// The patcher's readings: `out[row][layer]`, and how many hidden elements saturated.
+/// `xrows[layer][row]` = one BF16 row of `hidden` elements; `weights` = one direction row of
+/// `hidden` signed bytes per layer.
+pub fn steer_cells(xrows: &[Vec<&[u8]>], weights: &[i8], hidden: usize, x_base: i32) -> (Vec<Vec<SteerCell>>, u32) {
+    let layers = xrows.len();
+    let rows = xrows.first().map_or(0, Vec::len);
+    let mut out = vec![vec![SteerCell::default(); layers]; rows];
+    let mut sat = 0;
+    for (l, layer) in xrows.iter().enumerate() {
+        let at = v::nc_row_off(l as u64, hidden as u64) as usize;
+        let w = &weights[at..at + hidden];
+        for (r, x) in layer.iter().enumerate() {
+            let (mut dot, mut sq) = (0i32, 0u64);
+            for i in 0..hidden {
+                let (val, s) = dec16(u16::from_le_bytes([x[2 * i], x[2 * i + 1]]), x_base, fw::X_MAX_SHIFT);
+                sat += u32::from(s);
+                dot = dot.wrapping_add(val * i32::from(w[i]));
+                sq += (val * val) as u64;
+            }
+            out[r][l] = SteerCell { dot, norm: (sq >> fw::SR_NORM_SHIFT) as u32 };
+        }
+    }
+    (out, sat)
+}
+
+/// Is `dose` one the patcher takes (`+-fw::ALPHA_LIMIT`)?
+pub fn steer_dose_ok(dose: i32) -> bool {
+    (-fw::ALPHA_LIMIT..=fw::ALPHA_LIMIT).contains(&dose)
+}
+
+/// The dose rule's numbers (the `NICFW_SC_*` words of a configuration): the trigger product above
+/// which the rule fires and below which an armed rule counts its hold down, the dose of an armed
+/// rule, the dose step per row (0 = at once), and the hold count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SteerRule {
+    pub on: i32,
+    pub off: i32,
+    pub alpha: i32,
+    pub ramp: u32,
+    pub hold: u32,
+}
+
+impl SteerRule {
+    /// The rule of a prompt reading: this one with the reading's threshold for both of its own.
+    pub fn with_threshold(self, thr: i32) -> Self {
+        Self { on: thr, off: thr, ..self }
+    }
+
+    /// Does the firmware take this rule?
+    pub fn valid(&self) -> bool {
+        self.off <= self.on && steer_dose_ok(self.alpha) && self.ramp <= 2 * fw::ALPHA_LIMIT as u32
+    }
+}
+
+/// One lane's state on the patcher: its mode, the dose a control request gave, its dose now, the
+/// rule's state, and the counts since the lane's request began.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SteerLane {
+    pub mode: u32,
+    pub manual: i32,
+    pub alpha: i32,
+    pub armed: bool,
+    pub left: u32,
+    pub fired: u32,
+    pub rows: u32,
+}
+
+impl SteerLane {
+    /// A control request: the lane's mode and dose; `begin` clears the rule's state and the counts.
+    // TODO(rusty-bends-overhaul): whatever the mode and the history, the dose a control request
+    // leaves is inside +-ALPHA_LIMIT, it is 0 in mode OFF, and `begin` leaves the rule released.
+    pub fn ctl(&mut self, rule: &SteerRule, mode: u32, dose: i32, begin: bool) {
+        self.mode = mode;
+        self.manual = dose;
+        if begin {
+            self.armed = false;
+            self.left = 0;
+            self.fired = 0;
+            self.rows = 0;
+        }
+        match mode {
+            fw::SM_MANUAL => self.alpha = dose,
+            fw::SM_OFF => {
+                self.alpha = 0;
+                self.armed = false;
+                self.left = 0;
+            }
+            _ => self.alpha = if self.armed { rule.alpha } else { 0 },
+        }
+    }
+
+    /// One row's trigger product through the rule of a lane in mode AUTO. Returns whether the
+    /// row fired the rule.
+    // TODO(rusty-bends-overhaul): the dose never leaves the range between 0 and the rule's dose
+    // (so it stays inside +-ALPHA_LIMIT), a released rule only moves it toward 0, and an armed
+    // rule is released only after `hold` + 1 rows below THR_OFF (never when HOLD_FOREVER).
+    pub fn row(&mut self, rule: &SteerRule, d: i32) -> bool {
+        let mut fired = false;
+        if d > rule.on {
+            self.armed = true;
+            self.left = rule.hold;
+            self.fired += 1;
+            fired = true;
+        } else if self.armed && d < rule.off {
+            if self.left == fw::HOLD_FOREVER {
+            } else if self.left != 0 {
+                self.left -= 1;
+            } else {
+                self.armed = false;
+            }
+        }
+        let target = if self.armed { rule.alpha } else { 0 };
+        let ramp = rule.ramp as i32;
+        if ramp == 0 {
+            self.alpha = target;
+        } else if self.alpha < target {
+            self.alpha = (self.alpha + ramp).min(target);
+        } else if self.alpha > target {
+            self.alpha = (self.alpha - ramp).max(target);
+        }
+        fired
+    }
+
+    /// The rows of one step request through the lane (`rule`: the request's flag): every row is
+    /// counted, and in mode AUTO goes through the rule. Returns how many fired it.
+    pub fn step(&mut self, rule: &SteerRule, trigger: &[i32], through_rule: bool) -> u32 {
+        let mut fired = 0;
+        if through_rule {
+            for &d in trigger {
+                self.rows += 1;
+                if self.mode == fw::SM_AUTO {
+                    fired += u32::from(self.row(rule, d));
+                }
+            }
+        }
+        fired
+    }
+}
+
+/// The control table as the patcher keeps it in device memory: `fw::CT_BYTES` of 32-bit words,
+/// two slots of doses, one of them live.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SteerTable {
+    pub words: Vec<u32>,
+}
+
+impl SteerTable {
+    /// The table a configuration leaves: every dose 0, slot 0 live.
+    pub fn new(lanes: u32) -> Self {
+        let mut words = vec![0u32; (fw::CT_BYTES / 4) as usize];
+        words[fw::CT_MAGIC] = fw::CT_MAGIC_WORD;
+        words[fw::CT_LANES] = lanes;
+        Self { words }
+    }
+
+    /// Every lane's dose into the slot that is not live, which then is the live one. Returns the
+    /// table's new epoch.
+    pub fn put(&mut self, doses: &[i32]) -> u32 {
+        let other = (self.words[fw::CT_LIVE] ^ 1) as usize;
+        let epoch = self.words[fw::CT_EPOCH].wrapping_add(1);
+        let at = fw::CT_SLOT0 + other * fw::CT_SLOT_WORDS;
+        self.words[at + fw::CTS_SEQ] = epoch;
+        for l in 0..fw::MAX_STEER_LANES as usize {
+            self.words[at + fw::CTS_ALPHA + l] = doses.get(l).copied().unwrap_or(0) as u32;
+        }
+        self.words[fw::CT_EPOCH] = epoch;
+        self.words[fw::CT_LIVE] = other as u32;
+        epoch
+    }
+}
+
+/// What a reader of the control table takes: the live slot's epoch and the dose of each of the
+/// table's lanes. `None`: not a table (no magic, a slot number that is none, more lanes than a
+/// slot holds, a dose outside the range): such a table is never applied.
+// TODO(rusty-bends-overhaul): a reader never indexes outside the `fw::CT_BYTES` of the table
+// whatever its words hold, and never returns a dose outside +-ALPHA_LIMIT.
+pub fn steer_table_read(words: &[u32]) -> Option<(u32, Vec<i32>)> {
+    if words.len() < (fw::CT_BYTES / 4) as usize || words[fw::CT_MAGIC] != fw::CT_MAGIC_WORD {
+        return None;
+    }
+    let (live, lanes) = (words[fw::CT_LIVE] as usize, words[fw::CT_LANES] as usize);
+    if live > 1 || lanes == 0 || lanes > fw::MAX_STEER_LANES as usize {
+        return None;
+    }
+    let at = fw::CT_SLOT0 + live * fw::CT_SLOT_WORDS;
+    let doses: Vec<i32> = words[at + fw::CTS_ALPHA..at + fw::CTS_ALPHA + lanes].iter().map(|&w| w as i32).collect();
+    doses.iter().all(|&d| steer_dose_ok(d)).then_some((words[at + fw::CTS_SEQ], doses))
+}
+
 /// The real number a probe input of fixed-point value 1 stands for: `2^(x_base - 134)`.
 pub fn x_unit(x_base: i32) -> f64 {
     2f64.powi(x_base - 134)
@@ -280,6 +478,7 @@ mod tests {
         probes: Option<(usize, usize, i32, u64)>,                         // probes, hidden, x base, weights base
         watchdog: Option<(u64, u64)>,                                     // elements, stride
         recorder: Option<Recorder>,
+        steer: Option<Steer>,
         role: u32,
         checked: usize,
     }
@@ -313,7 +512,7 @@ mod tests {
         }
 
         /// One request: `(status, extra)` and the result words it leaves.
-        fn request(&mut self, kind: u32, a0: u32, a1: u32, a2: u32) -> (u32, u32) {
+        fn request(&mut self, kind: u32, a0: u32, a1: u32, a2: u32, a3: u32) -> (u32, u32) {
             match kind {
                 fw::REQ_PING => (fw::OK, self.role),
                 fw::REQ_STOP => {
@@ -324,6 +523,7 @@ mod tests {
                     self.probes = None;
                     self.watchdog = None;
                     self.recorder = None;
+                    self.steer = None;
                     (fw::OK, 0)
                 }
                 fw::REQ_RADAR_CONFIG | fw::REQ_RADAR_CHUNK | fw::REQ_RADAR_SCORE if self.role != fw::ROLE_RADAR => {
@@ -339,6 +539,10 @@ mod tests {
                     (fw::OK, fw::FR_RING as u32)
                 }
                 fw::REQ_FR_READ => self.fr_read(a0),
+                fw::REQ_STEER_CONFIG | fw::REQ_STEER_CTL | fw::REQ_STEER_STEP if self.role != fw::ROLE_PATCHER => (fw::REFUSED_ROLE, 0),
+                fw::REQ_STEER_CONFIG => (self.steer_config(), 0),
+                fw::REQ_STEER_CTL => self.steer_ctl(a0, a1, a2 as i32, a3),
+                fw::REQ_STEER_STEP => self.steer_step(a0, a1, a2, a3),
                 fw::REQ_RADAR_CONFIG => (self.radar_config(), 0),
                 fw::REQ_RADAR_CHUNK => self.radar_chunk(a0, a1),
                 fw::REQ_RADAR_SCORE => self.radar_score(a0, a1, a2),
@@ -627,6 +831,164 @@ mod tests {
         }
     }
 
+    /// The patcher's configuration and state: layers, hidden, x base, trigger layer, the rule,
+    /// lanes, the buffer's address in the model's memory, each lane, the control table.
+    struct Steer {
+        layers: usize,
+        hidden: usize,
+        x_base: i32,
+        trigger: usize,
+        rule: SteerRule,
+        lanes: usize,
+        /// The thresholds of the prompt readings.
+        reads: Vec<i32>,
+        buf: u64,
+        lane: Vec<SteerLane>,
+        table: SteerTable,
+    }
+
+    impl Machine {
+        fn steer_table_out(&mut self) {
+            let Some(s) = self.steer.as_ref() else { return };
+            let (buf, words) = (s.buf, s.table.words.clone());
+            for (i, w) in words.into_iter().enumerate() {
+                self.mem.insert(buf + 4 * i as u64, w);
+            }
+        }
+
+        fn steer_put(&mut self) -> u32 {
+            let s = self.steer.as_mut().unwrap();
+            let doses: Vec<i32> = s.lane.iter().map(|l| l.alpha).collect();
+            let epoch = s.table.put(&doses);
+            self.steer_table_out();
+            epoch
+        }
+
+        fn steer_config(&mut self) -> u32 {
+            self.steer = None;
+            let p = |i| u64::from(self.param(i));
+            let (layers, hidden, bytes, lanes) = (p(fw::SC_LAYERS), p(fw::SC_HIDDEN), p(fw::SC_BUF_BYTES), p(fw::SC_LANES));
+            if layers == 0 || layers > fw::MAX_STEER_LAYERS || hidden == 0 || hidden > fw::MAX_HIDDEN {
+                return fw::REFUSED_ARG;
+            }
+            let reads = p(fw::SC_READS);
+            if p(fw::SC_X_BASE) > 255 || p(fw::SC_TRIGGER) >= layers || lanes == 0 || lanes > fw::MAX_STEER_LANES || reads > fw::MAX_STEER_READS {
+                return fw::REFUSED_ARG;
+            }
+            let rule = SteerRule {
+                on: self.param(fw::SC_THR_ON) as i32,
+                off: self.param(fw::SC_THR_OFF) as i32,
+                alpha: self.param(fw::SC_ALPHA) as i32,
+                ramp: self.param(fw::SC_RAMP),
+                hold: self.param(fw::SC_HOLD),
+            };
+            let need = fw::CT_BYTES + (layers + reads) * hidden;
+            let (lo, hi) = (self.param(fw::SC_BUF_LO), self.param(fw::SC_BUF_HI));
+            if !rule.valid() || bytes < need || lo & 3 != 0 || !Self::addr_ok(lo, hi, need) {
+                return fw::REFUSED_ARG;
+            }
+            self.steer = Some(Steer {
+                layers: layers as usize,
+                hidden: hidden as usize,
+                x_base: p(fw::SC_X_BASE) as i32,
+                trigger: p(fw::SC_TRIGGER) as usize,
+                rule,
+                lanes: lanes as usize,
+                reads: (0..reads as usize).map(|i| self.param(fw::SC_READ_THR + i) as i32).collect(),
+                buf: WIN1 + u64::from(lo) % fw::WIN_SPAN,
+                lane: vec![SteerLane::default(); fw::MAX_STEER_LANES as usize],
+                table: SteerTable::new(lanes as u32),
+            });
+            self.steer_table_out();
+            fw::OK
+        }
+
+        fn steer_ctl(&mut self, lane: u32, mode: u32, dose: i32, flags: u32) -> (u32, u32) {
+            let Some(s) = self.steer.as_mut() else {
+                return (fw::REFUSED_STATE, 0);
+            };
+            if mode > fw::SM_AUTO || !steer_dose_ok(dose) || flags > fw::SF_BEGIN {
+                return (fw::REFUSED_ARG, 0);
+            }
+            let range = if lane == fw::LANE_ALL {
+                0..s.lanes
+            } else if (lane as usize) < s.lanes {
+                lane as usize..lane as usize + 1
+            } else {
+                return (fw::REFUSED_ARG, 0);
+            };
+            let rule = s.rule;
+            for l in &mut s.lane[range] {
+                l.ctl(&rule, mode, dose, flags & fw::SF_BEGIN != 0);
+            }
+            (fw::OK, self.steer_put())
+        }
+
+        fn steer_step(&mut self, rows: u32, stride: u32, lane: u32, flags: u32) -> (u32, u32) {
+            let Some(s) = self.steer.as_ref() else {
+                return (fw::REFUSED_STATE, 0);
+            };
+            let (mut layers, hidden, x_base, mut trigger, mut rule, buf) = (s.layers, s.hidden, s.x_base, s.trigger, s.rule, s.buf);
+            let read = (flags >> fw::SF_READ_SHIFT) as usize;
+            let flags = flags & ((1 << fw::SF_READ_SHIFT) - 1);
+            if rows == 0 || u64::from(rows) > fw::MAX_ROWS || lane as usize >= s.lanes || flags > fw::SF_RULE || read > s.reads.len() {
+                return (fw::REFUSED_ARG, 0);
+            }
+            // a prompt reading: its direction row and threshold in place of the layers'
+            let mut first = 0;
+            if read > 0 {
+                rule = rule.with_threshold(s.reads[read - 1]);
+                (first, layers, trigger) = (layers + read - 1, 1, 0);
+            }
+            if stride & 1 != 0 || ((stride / 2) as usize) < hidden || u64::from(stride) > 4 * fw::MAX_HIDDEN {
+                return (fw::REFUSED_ARG, 0);
+            }
+            if rows as usize * layers * fw::SR_CELL_WORDS > fw::RESULT_WORDS as usize - fw::SR_HEAD {
+                return (fw::REFUSED_ARG, 0);
+            }
+            let list: Vec<u64> = (0..rows as usize).map(|r| u64::from(self.param(fw::SS_ROWS + r))).collect();
+            if list.iter().any(|&t| t >= fw::MAX_STEP_ROWS) {
+                return (fw::REFUSED_ARG, 0);
+            }
+            let top = *list.iter().max().unwrap();
+            let mut data: Vec<Vec<Vec<u8>>> = Vec::new();
+            for l in 0..layers {
+                let (lo, hi) = (self.param(fw::SS_TAPS + 2 * l), self.param(fw::SS_TAPS + 2 * l + 1));
+                if !Self::addr_ok(lo, hi, top * u64::from(stride) + hidden as u64 * 2) {
+                    return (fw::REFUSED_ARG, 0);
+                }
+                let tap = WIN0 + u64::from(lo) % fw::WIN_SPAN;
+                data.push(list.iter().map(|&t| self.bytes(tap + v::nc_row_off(t, u64::from(stride)), hidden * 2)).collect());
+            }
+            let xr: Vec<Vec<&[u8]>> = data.iter().map(|l| l.iter().map(Vec::as_slice).collect()).collect();
+            let w: Vec<i8> = self.bytes(buf + fw::CT_BYTES + (first * hidden) as u64, layers * hidden).iter().map(|&b| b as i8).collect();
+            let (cells, sat) = steer_cells(&xr, &w, hidden, x_base);
+            let trig: Vec<i32> = cells.iter().map(|row| row[trigger].dot).collect();
+            let s = self.steer.as_mut().unwrap();
+            let ln = &mut s.lane[lane as usize];
+            let before = ln.alpha;
+            let fired = ln.step(&rule, &trig, flags & fw::SF_RULE != 0);
+            let ln = *ln;
+            if ln.alpha != before {
+                self.steer_put();
+            }
+            let epoch = self.steer.as_ref().unwrap().table.words[fw::CT_EPOCH];
+            let head = [before as u32, ln.alpha as u32, u32::from(ln.armed), fired, ln.fired, ln.rows, epoch, 0];
+            let res = DCCM + fw::RESULT_OFF;
+            for (i, w) in head.into_iter().enumerate() {
+                self.mem.insert(res + 4 * i as u64, w);
+            }
+            for (r, row) in cells.iter().enumerate() {
+                for (l, c) in row.iter().enumerate() {
+                    let at = res + 4 * (fw::SR_HEAD + (r * layers + l) * fw::SR_CELL_WORDS) as u64;
+                    self.mem.insert(at, c.dot as u32);
+                    self.mem.insert(at + 4, c.norm);
+                }
+            }
+            (fw::OK, sat)
+        }
+    }
+
     fn num(s: &str) -> u64 {
         match s.strip_prefix("0x") {
             Some(h) => u64::from_str_radix(h, 16).unwrap(),
@@ -639,7 +1001,7 @@ mod tests {
     fn run_scenario(name: &str) -> usize {
         let path = format!("{}/../firmware/nic-core/check/{name}", env!("CARGO_MANIFEST_DIR"));
         let text = std::fs::read_to_string(&path).expect("read scenario");
-        let mut m = Machine { mem: BTreeMap::new(), radar: None, probes: None, watchdog: None, recorder: None, role: fw::ROLE_IDLE, checked: 0 };
+        let mut m = Machine { mem: BTreeMap::new(), radar: None, probes: None, watchdog: None, recorder: None, steer: None, role: fw::ROLE_IDLE, checked: 0 };
         for (ln, line) in text.lines().enumerate() {
             let f: Vec<&str> = line.split_whitespace().collect();
             match f.first().copied() {
@@ -649,6 +1011,7 @@ mod tests {
                         fw::ARC_PROBES => fw::ROLE_PROBES,
                         fw::ARC_WATCHDOG => fw::ROLE_WATCHDOG,
                         fw::ARC_RECORDER => fw::ROLE_RECORDER,
+                        fw::ARC_PATCHER => fw::ROLE_PATCHER,
                         _ => fw::ROLE_IDLE,
                     }
                 }
@@ -660,9 +1023,9 @@ mod tests {
                     // req <kind> <a0> <status> [value] [extra]; reqw <kind> <a0> <a1> <a2> <a3> <status> [value] [extra]
                     let w = f[0] == "reqw";
                     let (kind, a0) = (num(f[1]) as u32, num(f[2]) as u32);
-                    let (a1, a2) = if w { (num(f[3]) as u32, num(f[4]) as u32) } else { (0, 0) };
+                    let (a1, a2, a3) = if w { (num(f[3]) as u32, num(f[4]) as u32, num(f[5]) as u32) } else { (0, 0, 0) };
                     let rest = if w { &f[6..] } else { &f[3..] };
-                    let (st, extra) = m.request(kind, a0, a1, a2);
+                    let (st, extra) = m.request(kind, a0, a1, a2, a3);
                     assert_eq!(u64::from(st), num(rest[0]), "{name}:{}: status of `{line}`", ln + 1);
                     if let Some(x) = rest.get(2) {
                         assert_eq!(u64::from(extra), num(x), "{name}:{}: extra of `{line}`", ln + 1);
@@ -704,7 +1067,125 @@ mod tests {
     }
 
     #[test]
+    fn the_model_passes_the_patcher_scenario() {
+        assert!(run_scenario("scenario_patcher.txt") > 2000);
+    }
+
+    #[test]
     fn the_model_passes_the_idle_scenario() {
-        assert!(run_scenario("scenario_idle.txt") >= 8);
+        assert!(run_scenario("scenario_idle.txt") >= 11);
+    }
+
+    #[test]
+    fn the_dose_rule_fires_ramps_holds_and_releases() {
+        let rule = SteerRule { on: 100, off: 50, alpha: 230, ramp: 100, hold: 1 };
+        assert!(rule.valid());
+        let mut l = SteerLane::default();
+        l.ctl(&rule, fw::SM_AUTO, 0, true);
+        // below the threshold nothing happens; between the two an armed rule stays as it is
+        assert!(!l.row(&rule, 100) && l.alpha == 0 && !l.armed);
+        assert!(l.row(&rule, 101) && l.alpha == 100 && l.armed && l.left == 1);
+        assert!(!l.row(&rule, 75) && l.alpha == 200 && l.left == 1);
+        // below THR_OFF: the hold count, then the release; the dose reaches the rule's and not more
+        assert!(!l.row(&rule, 49) && l.alpha == 230 && l.armed && l.left == 0);
+        assert!(!l.row(&rule, 49) && l.alpha == 130 && !l.armed);
+        assert!(!l.row(&rule, 49) && l.alpha == 30);
+        assert!(!l.row(&rule, 49) && l.alpha == 0);
+        assert!(!l.row(&rule, 49) && l.alpha == 0);
+        assert_eq!((l.fired, l.rows), (1, 0)); // rows are counted by `step`
+        // a negative dose ramps the other way and stops at it
+        let neg = SteerRule { alpha: -150, ..rule };
+        let mut l = SteerLane::default();
+        l.ctl(&neg, fw::SM_AUTO, 0, true);
+        l.row(&neg, 1000);
+        l.row(&neg, 1000);
+        assert_eq!(l.alpha, -150);
+        // a latch: at once, and never released
+        let latch = SteerRule { ramp: 0, hold: fw::HOLD_FOREVER, ..rule };
+        let mut l = SteerLane::default();
+        l.ctl(&latch, fw::SM_AUTO, 0, true);
+        assert_eq!(l.step(&latch, &[0, 500, 0, 0, 0, 0], true), 1);
+        assert!(l.armed && l.alpha == 230 && l.rows == 6 && l.left == fw::HOLD_FOREVER);
+        // a new request of the lane starts released; off and manual do not run the rule
+        l.ctl(&latch, fw::SM_AUTO, 0, true);
+        assert!(!l.armed && l.alpha == 0 && l.fired == 0 && l.rows == 0);
+        l.ctl(&latch, fw::SM_MANUAL, -128, false);
+        assert_eq!(l.step(&latch, &[500, 500], true), 0);
+        assert!(l.alpha == -128 && l.rows == 2 && !l.armed);
+        l.ctl(&latch, fw::SM_OFF, 77, false);
+        assert_eq!(l.alpha, 0);
+        // rows that only are read leave the lane alone
+        let before = l;
+        assert_eq!(l.step(&latch, &[500], false), 0);
+        assert_eq!(l, before);
+    }
+
+    #[test]
+    fn the_dose_never_leaves_the_range_of_the_rule() {
+        // every rule of a small grid, over a pseudo-random walk of trigger products
+        let mut x = 0x2545_f491u32;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x
+        };
+        for alpha in [-fw::ALPHA_LIMIT, -77, 0, 1, 230, fw::ALPHA_LIMIT] {
+            for ramp in [0u32, 1, 100, 2 * fw::ALPHA_LIMIT as u32] {
+                for hold in [0u32, 1, 3, fw::HOLD_FOREVER] {
+                    let rule = SteerRule { on: 10, off: -10, alpha, ramp, hold };
+                    assert!(rule.valid());
+                    let mut l = SteerLane::default();
+                    l.ctl(&rule, fw::SM_AUTO, 0, true);
+                    for _ in 0..400 {
+                        l.row(&rule, (next() % 61) as i32 - 30);
+                        assert!((alpha.min(0)..=alpha.max(0)).contains(&l.alpha), "{rule:?} {l:?}");
+                        assert!(steer_dose_ok(l.alpha));
+                        assert!(l.armed || hold != fw::HOLD_FOREVER || l.fired == 0);
+                    }
+                }
+            }
+        }
+        assert!(!SteerRule { on: 0, off: 1, alpha: 0, ramp: 0, hold: 0 }.valid());
+        assert!(!SteerRule { on: 0, off: 0, alpha: fw::ALPHA_LIMIT + 1, ramp: 0, hold: 0 }.valid());
+        assert!(!SteerRule { on: 0, off: 0, alpha: 0, ramp: 2 * fw::ALPHA_LIMIT as u32 + 1, hold: 0 }.valid());
+    }
+
+    #[test]
+    fn a_reader_of_the_control_table_takes_the_live_slot_or_nothing() {
+        let mut t = SteerTable::new(3);
+        assert_eq!(steer_table_read(&t.words), Some((0, vec![0, 0, 0])));
+        assert_eq!(t.put(&[10, -20, 30, 999]), 1);
+        assert_eq!(t.words[fw::CT_LIVE], 1);
+        assert_eq!(steer_table_read(&t.words), Some((1, vec![10, -20, 30])));
+        // the slot that is not live still holds the doses before: a reader that took LIVE before
+        // the update reads a whole slot
+        let mut old = t.words.clone();
+        old[fw::CT_LIVE] = 0;
+        assert_eq!(steer_table_read(&old), Some((0, vec![0, 0, 0])));
+        assert_eq!(t.put(&[1, 2, 3]), 2);
+        assert_eq!(steer_table_read(&t.words), Some((2, vec![1, 2, 3])));
+        // not a table: nothing
+        let mut bad = t.words.clone();
+        bad[fw::CT_MAGIC] = 0;
+        assert_eq!(steer_table_read(&bad), None);
+        for (word, val) in [(fw::CT_LIVE, 2), (fw::CT_LANES, 0), (fw::CT_LANES, 17), (fw::CT_SLOT0 + fw::CTS_ALPHA, 1025)] {
+            let mut bad = t.words.clone();
+            bad[word] = val;
+            assert_eq!(steer_table_read(&bad), None, "word {word}");
+        }
+        assert_eq!(steer_table_read(&t.words[..40]), None);
+    }
+
+    #[test]
+    fn a_reading_is_the_product_and_the_sum_of_squares() {
+        // two layers of one row each: 1.0 and -2.0 at base 127 are 0x80 and -0x100
+        let row: Vec<u8> = [0x3f80u16, 0xc000, 0x0000, 0x3f80].iter().flat_map(|c| c.to_le_bytes()).collect();
+        let w: Vec<i8> = vec![1, 1, 1, 1, 2, -3, 127, 0];
+        let (cells, sat) = steer_cells(&[vec![row.as_slice()], vec![row.as_slice()]], &w, 4, 127);
+        assert_eq!(sat, 0);
+        assert_eq!(cells[0][0], SteerCell { dot: 0x80 - 0x100 + 0x80, norm: (2 * 0x80 * 0x80 + 0x100 * 0x100) >> 4 });
+        assert_eq!(cells[0][1].dot, 2 * 0x80 + 3 * 0x100);
+        assert_eq!(cells[0][1].norm, cells[0][0].norm);
     }
 }

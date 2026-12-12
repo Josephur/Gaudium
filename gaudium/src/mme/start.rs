@@ -1,4 +1,4 @@
-//! `--mme-firmware <image>`: load an external MME Engine ARC firmware image (`G2CF_MME_INDIRECT_V1`)
+//! `--mme-firmware <image>`: load an external MME Engine ARC firmware image (ABI 1, optional V2)
 //! on Gaudi 2's compute MME ARCs (`DCORE0_MME_0` / `ARC31` and `DCORE2_MME_0` / `ARC32`).
 //!
 //! Composes cleanly with `--nic-firmware` and any existing `SCAL_CFG_OVERRIDE_PATH` patch via
@@ -27,15 +27,35 @@ pub const CLUSTER_PATH: &str = "/gaudi2/cores/engine_clusters/1";
 pub const CLUSTER_NAME: &str = "mme";
 pub const STOCK_IMAGE: &str = "eng_mme_cmpt";
 
+/// Measured G2CFirm Stage-5 images at 44437fa, 47989d3 and 1185755. All use ABI 1.
+const COMPACT_SHA256: &str = "ea2502fe92eb28deb6eb275d5452bf463209eed1b05de97644c40f94a73a2269";
+const V2_SHA256: [&str; 3] = [
+    COMPACT_SHA256,
+    "c604f7051c1fbda8b978aef7b4473907ab240d7c5ebab0736779c8cdf604c70a",
+    "af807551f6be1574f3ba96d7ee34996efd1005c07051c0a18119728f111454d3",
+];
+
 /// Staged MME firmware state recorded before SynapseAI initialization.
 #[derive(Debug, Clone)]
 pub struct Started {
     pub image: PathBuf,
     pub sha256: String,
+    pub buckets_requested: bool,
     pub dir: PathBuf,
     pub patch: PathBuf,
     /// [`OVERRIDE_ENV`] and [`BIN_PATH_ENV`] as the process had them before [`prepare`] ran.
     pub previous_env: [(&'static str, Option<std::ffi::OsString>); 2],
+}
+
+impl Started {
+    /// Offline eligibility only. Live use additionally requires a verified ARC pair.
+    pub fn is_v2(&self) -> bool {
+        V2_SHA256.contains(&self.sha256.as_str())
+    }
+
+    pub fn is_compact(&self) -> bool {
+        self.sha256 == COMPACT_SHA256
+    }
 }
 
 static STARTED: OnceLock<Started> = OnceLock::new();
@@ -75,8 +95,12 @@ pub fn take_flag(args: &mut Vec<String>) -> Result<Option<PathBuf>, String> {
     Ok(Some(PathBuf::from(value)))
 }
 
-/// Validates a `G2CF_MME_INDIRECT_V1` engine container image before staging.
+/// Validate the engine container, including the image pin for the optional V2 extension.
 pub fn check_image(bytes: &[u8]) -> Result<(), String> {
+    checked_digest(bytes).map(|_| ())
+}
+
+fn checked_digest(bytes: &[u8]) -> Result<String, String> {
     if bytes.len() as u64 != fw::IMAGE_BYTES {
         return Err(format!(
             "{} bytes, an engine image has {}",
@@ -125,7 +149,16 @@ pub fn check_image(bytes: &[u8]) -> Result<(), String> {
     if !has_magic {
         return Err("it does not carry the G2M1 magic of G2CF_MME_INDIRECT_V1 firmware".into());
     }
-    Ok(())
+    let digest = crate::synapse::recipe_cache::sha256_hex(bytes);
+    // TODO(rusty-bends-overhaul): A tagged V2 image must match the complete measured binary.
+    // V1 leaves this IVT-to-text gap zero. The digest covers the V2 and optional compact tags
+    // (G2M2, capabilities and both strides), including corruption of the tag itself.
+    if hbm[0x80..0xa0] != [0; 32] && !V2_SHA256.contains(&digest.as_str()) {
+        return Err(format!(
+            "unrecognized G2M2 firmware SHA-256 {digest}, expected one of {V2_SHA256:?}"
+        ));
+    }
+    Ok(digest)
 }
 
 /// The three RFC 6902 patch operations switching the MME compute cluster to `eng_g2cf_mme`.
@@ -159,8 +192,17 @@ pub fn bin_path(dir: &Path, previous: Option<&str>) -> String {
 /// Caller must ensure no other threads are running (call from single-threaded startup before
 /// `libSynapse.so` loads, and after `nic::start::prepare` when both flags are given).
 pub unsafe fn prepare(image: &Path) -> Result<&'static Started, String> {
+    // SAFETY: identical startup requirements, with the default V1 routing policy.
+    unsafe { prepare_with_buckets(image, false) }
+}
+
+/// Stages the same firmware and requests experimental V2 routing for eligible decode steps.
+///
+/// # Safety
+/// Same single-threaded startup requirements as [`prepare`].
+pub unsafe fn prepare_with_buckets(image: &Path, buckets_requested: bool) -> Result<&'static Started, String> {
     let bytes = std::fs::read(image).map_err(|e| format!("{FLAG}: read {}: {e}", image.display()))?;
-    let checked = check_image(&bytes);
+    let checked = checked_digest(&bytes);
     let decision = v::mme_start(checked.is_ok());
     if !v::mme_started(decision) {
         return Err(format!(
@@ -169,6 +211,7 @@ pub unsafe fn prepare(image: &Path) -> Result<&'static Started, String> {
             checked.err().unwrap_or_else(|| "invalid image".into())
         ));
     }
+    let sha256 = checked?;
     let root = std::env::temp_dir();
     scal_fw::sweep(&root, "gaudium-mme-");
     let dir = scal_fw::private_dir(&root, "gaudium-mme-", FLAG)?;
@@ -206,7 +249,6 @@ pub unsafe fn prepare(image: &Path) -> Result<&'static Started, String> {
         std::env::set_var(OVERRIDE_ENV, &patch);
         std::env::set_var(BIN_PATH_ENV, bins);
     }
-    let sha256 = crate::synapse::recipe_cache::sha256_hex(&bytes);
     eprintln!(
         "[gaudium] MME firmware ({FLAG}): {} (sha256 {}, ABI v{}) for the {CLUSTER_NAME} cluster; {linked} stock images linked beside it",
         image.display(),
@@ -219,7 +261,11 @@ pub unsafe fn prepare(image: &Path) -> Result<&'static Started, String> {
         ),
         None => eprintln!("[gaudium] {FLAG}: {OVERRIDE_ENV} = the MME cluster's image name"),
     }
+    if buckets_requested && !V2_SHA256.contains(&sha256.as_str()) {
+        eprintln!("[gaudium] --mme-buckets-v2: V1 image, retaining V1 routing");
+    }
     let _ = STARTED.set(Started {
+        buckets_requested,
         image: image.to_path_buf(),
         sha256,
         dir,
@@ -278,6 +324,19 @@ mod tests {
         let mut stock_like = good;
         stock_like[hbm + 0x200..hbm + 0x204].fill(0);
         assert!(check_image(&stock_like).unwrap_err().contains("G2M1"));
+    }
+
+    #[test]
+    fn a_v2_tag_alone_cannot_authenticate_the_container() {
+        let mut image = valid_image();
+        let tag = fw::CONTAINER_HDR_BYTES + fw::DCCM_BYTES as usize + 0x80;
+        image[tag..tag + 16].copy_from_slice(b"G2M2\xff\0\0\0\x40\0\0\0\x20\0\0\0");
+        assert!(check_image(&image).unwrap_err().contains("SHA-256"));
+        image[tag] ^= 1;
+        assert!(check_image(&image).unwrap_err().contains("SHA-256"));
+        image[tag..tag+16].fill(0);
+        image[tag+16..tag+20].copy_from_slice(b"G2MC");
+        assert!(check_image(&image).unwrap_err().contains("SHA-256"));
     }
 
     #[test]

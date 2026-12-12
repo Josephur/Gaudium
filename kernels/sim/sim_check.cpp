@@ -769,7 +769,9 @@ static std::string case_wave_plan(Glue&, bool fp8) {
     Glue g;
     if (!g.open(g_kdir + "/libgaudium_mme.so")) return "cannot load Wave MME glue";
     std::string timings;
-    for (uint32_t t : {1u, 2u, 4u, 8u, 64u, 128u, 256u, 512u, 1024u, 2048u}) {
+    for (int version : {1, 2, 3}) for (uint32_t t : {1u, 2u, 4u, 8u, 12u, 16u, 64u, 128u, 256u, 512u, 1024u, 2048u}) {
+        const bool v2 = version >= 2, compact = version == 3;
+        if (v2 && (t < 2 || t > 16)) continue;
         constexpr uint32_t k = 8, ne = 256;
         const uint32_t routes = k * t, cap = std::min(t, 64u);
         const uint32_t distinct = std::min(routes, ne);
@@ -778,8 +780,8 @@ static std::string case_wave_plan(Glue&, bool fp8) {
         const uint32_t slots = width * waves;
         for (uint32_t offset : {5u, 128u}) {
             Buf rid(DATA_I32, {k, t}), pos(DATA_I32, {k, t}), meta(DATA_I32, {8});
-            Buf router(DATA_I32, {slots + 128}), count(DATA_I32, {slots}), expert(DATA_I32, {slots});
-            const uint32_t config[] = {512, 768, offset, width * 2, width, waves, 1, 1};
+            Buf router(DATA_I32, {compact ? 16384u : v2 ? 131072u : slots + 128}), count(DATA_I32, {slots}), expert(DATA_I32, {slots});
+            const uint32_t config[] = {512, 768, offset, width * 2, width, waves, compact ? UINT32_MAX - 1 : v2 ? UINT32_MAX : 1u, 1};
             memcpy(meta.bytes.data(), config, sizeof(config));
             std::fill(router.bytes.begin(), router.bytes.end(), 0x5a);
             std::vector<uint8_t> expected_router = router.bytes;
@@ -790,7 +792,7 @@ static std::string case_wave_plan(Glue&, bool fp8) {
                 // Repeated experts, a full slot, invalid IDs, and empty tail slots.
                 ids[i] = i % 5 == 0 ? -1 : (i % 7 == 0 ? int(ne) : int((i % k) * 17));
                 // The aligned short case fills every slot, including vector lane 63 at T=8.
-                if (offset == 128 && t <= 8) ids[i] = (17 * i + 11) % ne;
+                if (offset == 128 && t <= 16) ids[i] = (17 * i + 11) % ne;
                 const int e = ids[i] < 0 || ids[i] >= int(ne) ? 0 : ids[i];
                 int& slot = active[e];
                 if (t == 1 || slot < 0 || counts[slot] == int(cap)) {
@@ -804,7 +806,19 @@ static std::string case_wave_plan(Glue&, bool fp8) {
                 for (unsigned s = 0; s < slots; ++s) {
                     const uint16_t entry = experts[s] < 0 ? 0xffff : config[phase] + experts[s];
                     const uint32_t index = offset + (s / width) * width * 2 + phase * width + s % width;
-                    memcpy(expected_router.data() + 2 * index, &entry, 2);
+                    if (compact) {
+                        const uint32_t word = counts[s] ? (uint32_t(counts[s]) << 16) | uint32_t(experts[s]) : 0u;
+                        memcpy(expected_router.data() + 4 * index, &word, sizeof(word));
+                    } else if (v2) {
+                        uint32_t words[8] = {};
+                        if (counts[s]) {
+                            words[0] = entry + (s / width) * 2 * ne;
+                            words[1] = words[2] = (s % width) * cap;
+                            words[3] = counts[s];
+                            words[4] = fp8 ? 0x77 : 0;
+                        }
+                        memcpy(expected_router.data() + 32 * index, words, sizeof(words));
+                    } else memcpy(expected_router.data() + 2 * index, &entry, 2);
                 }
             }
             std::vector<Buf*> outputs = {&pos, &router, &count};
@@ -816,7 +830,7 @@ static std::string case_wave_plan(Glue&, bool fp8) {
                 || memcmp(counts.data(), count.bytes.data(), slots * 4)
                 || (fp8 && memcmp(experts.data(), expert.bytes.data(), slots * 4)))
                 return "planner output differs at T=" + std::to_string(t) + ", offset=" + std::to_string(offset);
-            if (offset == 5) timings += " T=" + std::to_string(t) + " " + std::to_string(g_cycles);
+            if (offset == 5) timings += std::string(compact ? " compact T=" : v2 ? " V2 T=" : " T=") + std::to_string(t) + " " + std::to_string(g_cycles);
         }
     }
     g_note = timings;
@@ -1561,6 +1575,105 @@ static const Case CASES[] = {
          g_note = note;
          return std::string();
      }},
+    // activation steering (docs/steering.md): y = bf16(x - dose (x . r) r) per row, r in lane order. At dose 0 the row comes back
+    // bit for bit; at another dose within one bf16 unit of a double-precision reference (the kernel's dot product is an f32 sum
+    // in its own order); what is left along r after dose 1 is the rounding of the row alone; a row has the same bits alone and
+    // among others; and a direction stored in natural order instead of lane order must fail the comparison.
+    {"steer", [](Glue& /*tpc_glue*/) -> std::string {
+         Glue ga;
+         if (!ga.open(g_kdir + "/libgaudium_sr.so")) return "cannot load libgaudium_sr.so";
+         std::mt19937 rng(369);
+         std::normal_distribution<float> n01(0.0f, 1.0f);
+         auto lane = [](uint64_t c) { return (c / 128) * 128 + ((c % 128) % 2 ? 64 + (c % 128) / 2 : (c % 128) / 2); };
+         for (const uint64_t C : {uint64_t{384}, uint64_t{3840}}) {
+             const uint64_t P = 5;
+             Buf x(DATA_BF16, {C, P}), r(DATA_F32, {C}), r_nat(DATA_F32, {C}), dose(DATA_F32, {64, 1}), y(DATA_BF16, {C, P});
+             std::vector<double> dir(C);
+             double n2 = 0.0;
+             for (uint64_t c = 0; c < C; ++c) { dir[c] = n01(rng); n2 += dir[c] * dir[c]; }
+             for (uint64_t c = 0; c < C; ++c) {
+                 const float v = static_cast<float>(dir[c] / std::sqrt(n2));
+                 dir[c] = v; r_nat.f32()[c] = v; r.f32()[lane(c)] = v;
+             }
+             // rows with a large part along r (as a steered layer's rows have), one row of zeros
+             for (uint64_t p = 0; p < P; ++p)
+                 for (uint64_t c = 0; c < C; ++c)
+                     x.bf16()[p * C + c] = p == 3 ? 0 : f32_to_bf16(4.0f * n01(rng) + static_cast<float>(40.0 * (p + 1) * dir[c]));
+             for (const float d : {0.0f, 1.0f, 0.5f, 1.5f, -0.5f}) {
+                 for (int i = 0; i < 64; ++i) dose.f32()[i] = d;
+                 std::string e = simulate(ga, "gaudium_steer", {&x, &r, &dose}, {&y}, {}, "GAUDIUM_STEER_ELF");
+                 if (!e.empty()) return e;
+                 for (uint64_t p = 0; p < P; ++p) {
+                     double dot = 0.0, left = 0.0;
+                     for (uint64_t c = 0; c < C; ++c) dot += static_cast<double>(bf16_to_f32(x.bf16()[p * C + c])) * dir[c];
+                     for (uint64_t c = 0; c < C; ++c) {
+                         const uint16_t in = x.bf16()[p * C + c], got = y.bf16()[p * C + c];
+                         if (d == 0.0f) {
+                             if ((got & 0x7fff) != (in & 0x7fff) || ((in & 0x7fff) && got != in))
+                                 return "dose 0 changed row " + std::to_string(p) + " channel " + std::to_string(c);
+                             continue;
+                         }
+                         const double want = static_cast<double>(bf16_to_f32(in)) - static_cast<double>(d) * dot * dir[c];
+                         const uint16_t ref = f32_to_bf16(static_cast<float>(want));
+                         if (ref != got && (((ref ^ got) & 0x8000) ? std::fabs(want) > 1e-3 : bf16_ulps(ref, got) > 1))
+                             return "C " + std::to_string(C) + " dose " + std::to_string(d) + " row " + std::to_string(p) + " channel " +
+                                    std::to_string(c) + ": " + std::to_string(bf16_to_f32(got)) + ", want " + std::to_string(want);
+                         left += static_cast<double>(bf16_to_f32(got)) * dir[c];
+                     }
+                     // after dose 1 only the bf16 rounding of the row is left along r
+                     if (d == 1.0f && std::fabs(left) > 0.02 * std::fabs(dot) + 0.05)
+                         return "dose 1 left " + std::to_string(left) + " of " + std::to_string(dot) + " along r in row " + std::to_string(p);
+                 }
+                 // one row alone: the bits it has among the others
+                 Buf x1(DATA_BF16, {C, 1}), y1(DATA_BF16, {C, 1});
+                 memcpy(x1.bytes.data(), x.bytes.data() + 2 * C * 2, C * 2);
+                 e = simulate(ga, "gaudium_steer", {&x1, &r, &dose}, {&y1}, {}, "GAUDIUM_STEER_ELF");
+                 if (!e.empty()) return e;
+                 if (memcmp(y1.bytes.data(), y.bytes.data() + 2 * C * 2, C * 2)) return "a row alone differs from the row among others";
+             }
+             // the check is sharp: a direction in natural order is another vector to the kernel
+             for (int i = 0; i < 64; ++i) dose.f32()[i] = 1.0f;
+             Buf yn(DATA_BF16, {C, P});
+             std::string e = simulate(ga, "gaudium_steer", {&x, &r_nat, &dose}, {&yn}, {}, "GAUDIUM_STEER_ELF");
+             if (!e.empty()) return e;
+             e = simulate(ga, "gaudium_steer", {&x, &r, &dose}, {&y}, {}, "GAUDIUM_STEER_ELF");
+             if (!e.empty()) return e;
+             if (!memcmp(yn.bytes.data(), y.bytes.data(), y.bytes.size())) return "the lane order of r made no difference";
+             // groups of rows (the lanes of a batched step): 3 groups of 2 rows, each with a dose of its own, give each group's rows
+             // the bits a pass of the whole tile at that group's dose gives them; a group of zeros' dose changes no row
+             {
+                 const uint64_t S = 3, R = 2, PG = S * R;
+                 Buf xg(DATA_BF16, {C, PG}), yg(DATA_BF16, {C, PG}), dg(DATA_F32, {64, S});
+                 for (uint64_t p = 0; p < PG; ++p)
+                     for (uint64_t c = 0; c < C; ++c)
+                         xg.bf16()[p * C + c] = f32_to_bf16(4.0f * n01(rng) + static_cast<float>(30.0 * (p + 1) * dir[c]));
+                 const float gd[3] = {1.0f, 0.0f, 0.5f};
+                 for (uint64_t g = 0; g < S; ++g)
+                     for (int i = 0; i < 64; ++i) dg.f32()[g * 64 + i] = gd[g];
+                 e = simulate(ga, "gaudium_steer", {&xg, &r, &dg}, {&yg}, {}, "GAUDIUM_STEER_ELF");
+                 if (!e.empty()) return e;
+                 for (uint64_t g = 0; g < S; ++g) {
+                     Buf d1(DATA_F32, {64, 1}), y1(DATA_BF16, {C, PG});
+                     for (int i = 0; i < 64; ++i) d1.f32()[i] = gd[g];
+                     e = simulate(ga, "gaudium_steer", {&xg, &r, &d1}, {&y1}, {}, "GAUDIUM_STEER_ELF");
+                     if (!e.empty()) return e;
+                     const size_t off = g * R * C * 2;
+                     if (memcmp(yg.bytes.data() + off, y1.bytes.data() + off, R * C * 2))
+                         return "group " + std::to_string(g) + " (dose " + std::to_string(gd[g]) + ") differs from a pass at its own dose";
+                 }
+                 // the group at dose 0 is its input
+                 for (uint64_t c = 0; c < R * C; ++c)
+                     if ((yg.bf16()[R * C + c] & 0x7fff) != (xg.bf16()[R * C + c] & 0x7fff)) return "the group at dose 0 changed a row";
+                 // and the doses are not all one: the groups at doses 1 and 0.5 differ from what dose 1 gives them
+                 for (int i = 0; i < 64; ++i) dose.f32()[i] = 1.0f;
+                 Buf yall(DATA_BF16, {C, PG});
+                 e = simulate(ga, "gaudium_steer", {&xg, &r, &dose}, {&yall}, {}, "GAUDIUM_STEER_ELF");
+                 if (!e.empty()) return e;
+                 if (!memcmp(yall.bytes.data() + 2 * R * C * 2, yg.bytes.data() + 2 * R * C * 2, R * C * 2)) return "the third group's dose was not its own";
+             }
+         }
+         return std::string();
+     }},
     {"attn128_prep_pack", [](Glue& g) -> std::string {
          // Verify packed 128-channel prep: per-token pos_ids RoPE + zero-filled padding rows [T, C) in K/V caches.
          const uint64_t NH = 32, NKV = 8, GQ = 4, DH = 128, T = 10, C = 256, nch = 1, L = 16;
@@ -1782,6 +1895,7 @@ int main(int argc, char** argv) {
                              {"GAUDIUM_MOEAR2EXPD_ELF", "moe_ar2_expandd_gaudi2.o"},
                              {"GAUDIUM_MOEAR3EXPD_ELF", "moe_ar3_expandd_gaudi2.o"},
                              {"GAUDIUM_MOEAR4EXPD_ELF", "moe_ar4_expandd_gaudi2.o"},
+                             {"GAUDIUM_STEER_ELF", "steer_gaudi2.o"},
                              {"GAUDIUM_A128PREPP_G8Q4_ELF", "attn128_prepp_g8q4_gaudi2.o"},
                              {"GAUDIUM_ASOFTPACK_ELF", "attn_softmax_pack_gaudi2.o"}};
     for (auto& e : elfs) setenv(e[0], (kdir + "/" + e[1]).c_str(), 1);

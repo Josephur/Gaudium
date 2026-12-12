@@ -23,9 +23,9 @@ HABANA_INC ?= /usr/include/habanalabs
 
 include $(TPC_SRC)/kernels.mk
 
-all: $(KERNEL_OBJS) $(KDIR)/libgaudium_tpc.so $(KDIR)/libgaudium_ga.so $(KDIR)/libgaudium_st.so $(KDIR)/libgaudium_ik.so $(KDIR)/libgaudium_sp.so $(KDIR)/libgaudium_mme.so
+all: $(KERNEL_OBJS) $(KDIR)/libgaudium_tpc.so $(KDIR)/libgaudium_ga.so $(KDIR)/libgaudium_st.so $(KDIR)/libgaudium_ik.so $(KDIR)/libgaudium_sp.so $(KDIR)/libgaudium_sr.so $(KDIR)/libgaudium_mme.so
 
-glue: $(KDIR)/libgaudium_tpc.so $(KDIR)/libgaudium_ga.so $(KDIR)/libgaudium_st.so $(KDIR)/libgaudium_ik.so $(KDIR)/libgaudium_sp.so $(KDIR)/libgaudium_mme.so
+glue: $(KDIR)/libgaudium_tpc.so $(KDIR)/libgaudium_ga.so $(KDIR)/libgaudium_st.so $(KDIR)/libgaudium_ik.so $(KDIR)/libgaudium_sp.so $(KDIR)/libgaudium_sr.so $(KDIR)/libgaudium_mme.so
 
 QWEN3_OBJS := \
   $(KDIR)/attn128_prep_g8q4_gaudi2.o \
@@ -67,7 +67,7 @@ sim-run: $(KDIR)/ple_gather_gaudi2.o $(KDIR)/libgaudium_mme.so $(KDIR)/moe_wave_
   $(KDIR)/moe_ar2_expand_gaudi2.o $(KDIR)/moe_ar3_expand_gaudi2.o $(KDIR)/moe_ar4_expand_gaudi2.o $(KDIR)/moe_ar2_expandd_gaudi2.o $(KDIR)/moe_ar3_expandd_gaudi2.o $(KDIR)/moe_ar4_expandd_gaudi2.o \
   $(KDIR)/moe_act_gaudi2.o $(KDIR)/moe_act_fp8_gaudi2.o $(KDIR)/hc_combine_gaudi2.o $(KDIR)/hc_combine_fp8_gaudi2.o $(KDIR)/hc_comb_norm_gaudi2.o $(KDIR)/hc_comb_norm_fp8_gaudi2.o \
   $(KDIR)/attn_post_f32_g2q8_gaudi2.o $(KDIR)/attn_post_f32_fp8_g2q8_gaudi2.o $(KDIR)/gdn_postd_k16r2s_gaudi2.o $(KDIR)/gdn_postd_fp8_k16r2s_gaudi2.o \
-  $(KDIR)/libgaudium_tpc.so $(KDIR)/libgaudium_st.so
+  $(KDIR)/steer_gaudi2.o $(KDIR)/libgaudium_tpc.so $(KDIR)/libgaudium_st.so $(KDIR)/libgaudium_sr.so
 	LD_LIBRARY_PATH=$(HABANA_TOOLS)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH} $(KDIR)/sim_check $(KDIR)
 
 clean:

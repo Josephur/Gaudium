@@ -644,6 +644,14 @@ KERNEL_OBJS += $(KDIR)/df_convb_gaudi2.o
 $(KDIR)/libgaudium_sp.so: $(GLUE_SRC)/sp_glue.cpp $(GLUE_SRC)/elf_record.inc | $(KDIR)
 	$(CXX) -O2 -std=c++17 -fPIC -shared -I$(HABANA_INC) $< -o $@
 
+# activation steering (docs/steering.md): one direction projected out of each row of hidden values, the dose read from device
+# memory. Its glue is a plugin of its own (libgaudium_sr.so): the recipes of a load without steering keep their recipe-cache keys.
+$(KDIR)/steer_gaudi2.o: $(TPC_SRC)/steer_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+KERNEL_OBJS += $(KDIR)/steer_gaudi2.o
+$(KDIR)/libgaudium_sr.so: $(GLUE_SRC)/sr_glue.cpp $(GLUE_SRC)/elf_record.inc | $(KDIR)
+	$(CXX) -O2 -std=c++17 -fPIC -shared -I$(HABANA_INC) $< -o $@
+
 # ---- Inkling 2 (looped MoE decoder without rotary positions): block-residual mix, message gates, short convolutions with their
 # position rings, clipped / position-scaled queries, biased softmax with a sink, sigmoid router, soft-capped expert activation.
 # Their glue is libgaudium_ik.so, a plugin of its own beside the other glue libraries.

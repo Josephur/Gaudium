@@ -78,6 +78,7 @@ mod embeddings;
 pub mod file_store;
 mod files;
 mod insight;
+mod weight_control;
 mod ghost;
 mod jinja;
 mod lane_launches;
@@ -480,6 +481,7 @@ impl Lifecycle {
 }
 
 struct EngineSlot {
+    weight_selection: crate::weight_patch::Selection,
     engine: Option<Box<dyn GenEngine>>,
     resident_idx: Option<usize>,
     lifecycle: Lifecycle,
@@ -1303,7 +1305,8 @@ impl AppState {
             ));
         }
         // (only a server with a feature on the NIC cores says so: nothing is added without one)
-        out.push_str(&insight::props_member(self.insight_off(idx).as_deref(), &self.models[idx].id));
+        weight_control::props(self, idx, &mut out);
+        out.push_str(&insight::props_member(self.insight_off(idx).as_deref(), &self.models[idx].id, self.models[idx].spec.family));
         // (only a server started with --ghost-drafts says so: nothing is added without it)
         out.push_str(&ghost::props_member(self.cfg.ghost_drafts));
         // what this model is and how it runs (the same description the event stream carries)
@@ -1590,6 +1593,7 @@ impl AppState {
         }
         s.last_warmup_s = Some(dt);
         s.insight_off[target_idx] = Some(crate::nic::options::load_notes());
+        s.weight_selection = Default::default();
         s.engine = Some(eng);
         s.decode_recipes = jobs;
         s.resident_idx = Some(target_idx);
@@ -2457,6 +2461,9 @@ fn engine_config_of(
     let dir_of_model = dir;
     qcfg.max_ctx = max_ctx;
     qcfg.probes_file = crate::nic::options::get().probes_for(Some(id));
+    qcfg.live_patches = crate::weight_patch::options().live_for(id);
+    qcfg.weight_patch = crate::weight_patch::options().for_model(Some(id));
+    qcfg.steer_file = crate::nic::options::get().steer_for(Some(id));
     qcfg.cache_dir = cfg.cache_dir.clone();
     qcfg.no_cache = cfg.no_cache;
     qcfg.verbose = cfg.verbose;
@@ -3026,6 +3033,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
         cfg: cfg.clone(),
         models,
         slot: Mutex::new(EngineSlot {
+            weight_selection: Default::default(),
             engine: None,
             resident_idx: Some(0),
             lifecycle: Lifecycle::Parked,
@@ -3762,6 +3770,7 @@ fn handle_request(state: Arc<AppState>, mut stream: Conn, loopback: bool) {
             write_json(&mut stream, 200, &state.engine_status_json(false));
         }
         ("POST", "/gaudium/engine") => handle_engine_action(&state, &req, &mut stream),
+        ("POST", "/gaudium/patch") => handle_patch_control(&state, &req, &mut stream),
         ("GET", "/gaudium/waterfall") => {
             let since = req.query.get("since").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
             let w = crate::synapse::waterfall::snapshot(since);
@@ -4104,6 +4113,41 @@ fn handle_streams_lookup(state: &AppState, req: &HttpRequest, stream: &mut Conn)
         200,
         &state.recent.running_streams_json(ids.as_deref()),
     );
+}
+
+/// A `weights` request selects one startup-registered weight patch on an idle model.
+/// Otherwise `POST /gaudium/patch` changes the live steering
+/// control of a model's patch (`--steer`) without a reload, and answers with the patch as
+/// `/props` shows it. The change reaches a running reply before its next decode step.
+fn handle_patch_control(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Conn) {
+    let body_str = String::from_utf8_lossy(&req.body);
+    let Ok(val) = json::parse_json(&body_str) else {
+        write_error(stream, 400, "invalid_request_error", "invalid JSON");
+        return;
+    };
+    let idx = match val.get("model").map(|v| v.as_str().filter(|s| !s.is_empty())) {
+        // a model that is named must be one this server has: a control is never set on another
+        Some(Some(name)) => match state.model_named(name) {
+            Some(i) => i,
+            None => {
+                write_error(stream, 404, "invalid_request_error", &format!("no model '{name}'"));
+                return;
+            }
+        },
+        Some(None) => {
+            write_error(stream, 400, "invalid_request_error", "'model' must be the name of a served model");
+            return;
+        }
+        None => state.find_model(None),
+    };
+    let m = &state.models[idx];
+    if val.get("weights").is_some() {
+        return weight_control::handle(state, idx, &val, stream);
+    }
+    match insight::steer_set(&val, state.insight_off(idx).as_deref(), &m.id, m.spec.family) {
+        Ok(steer) => write_json(stream, 200, &format!("{{\"model\":{},\"steer\":{steer}}}", json::quote_json(&m.id))),
+        Err(e) => write_error(stream, 400, "invalid_request_error", &e),
+    }
 }
 
 fn handle_engine_action(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Conn) {
@@ -6076,6 +6120,15 @@ fn run_prompt(
             return;
         }
     };
+    // The request's own steering control (`gaudium_steer`, `server/insight.rs`): refused on a
+    // server or a model without steering, and with a field or a dose the patch does not take.
+    let steer_ask = match insight::steer_ask(val, state.insight_off(idx).as_deref(), &state.models[idx].id) {
+        Ok(a) => a,
+        Err(e) => {
+            refuse(api, stream, begun.as_ref(), 400, "invalid_request_error", &e);
+            return;
+        }
+    };
     // Structured output (`response_format`, strict tools): the reply's grammar, applied per
     // position on the same host-picked path.
     let structured_req = match structured::request(val, &prompt) {
@@ -6626,7 +6679,11 @@ fn run_prompt(
     // The readouts of the features on the NIC cores (`server/insight.rs`): for a streamed
     // request that asks, on a server that offers them. They follow the reply's first generation.
     let insight_off = state.insight_off(idx);
-    let insight_tap = (stream_mode && insight::asked(val, insight_off.as_deref(), &state.models[idx].id)).then(crate::nic::insight::InsightTap::new);
+    let insight_tap = (stream_mode && insight::asked(val, insight_off.as_deref(), &state.models[idx].id))
+        .then(crate::nic::insight::InsightTap::new);
+    // Steering: every generation runs with the request's own control, and the runs of one
+    // generation (a reply resumed after its thinking budget) share its prompt's verdict.
+    let steer: Vec<crate::steer::Request> = (0..runs).map(|_| crate::steer::Request::new(steer_ask)).collect();
     let insight_tokens = insight::wants_tokens(insight_off.as_deref(), &state.models[idx].id);
     if insight_tap.is_some() {
         state.insight_ctx.lock().unwrap().begin(insight::Context { job: req_num, model: idx, ids: prompt_ids.clone() });
@@ -6635,6 +6692,7 @@ fn run_prompt(
         seed: choices::choice_seed(seed, r as u64),
         logprobs: taps[r].clone(),
         insight: insight_tap.clone().filter(|_| r == 0),
+        steer: Some(steer[r].clone()),
         ..params.clone()
     };
 

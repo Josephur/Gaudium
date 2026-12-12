@@ -254,6 +254,11 @@ fn print_usage() {
          \x20                       it) and enables Wave MME routed-MoE scheduling for decode (K=0,\n\
          \x20                       batched, and speculative steps) and prefill tiles (BF16 T <= 64,\n\
          \x20                       FP8 / hybrid-moe-fp8 T <= 2048); wider BF16 prefill stays on moe_bf16\n\
+         \x20 --mme-buckets-v2      Experimental Qwen4-35B-A3B variable-height Wave MME decode for\n\
+         \x20                       2 through 16 rows. Requires --mme-firmware. The authenticated\n\
+         \x20                       V2 image and both live cores must support CAP_INDIRECT_V2.\n\
+         \x20                       Compact runs require the pinned CAP_COMPACT_BUCKETS image\n\
+         \x20                       and both live cores. V1 images and prefill keep V1 routing.\n\
          \x20 --context-radar       Opt-in (default: off; needs --nic-firmware). One NIC core keeps\n\
          \x20                       a summary of every chunk of the context (the summed keys of one\n\
          \x20                       attention layer) and, for each decode step, scores the step's\n\
@@ -296,6 +301,44 @@ fn print_usage() {
          \x20                       for every model; <model id>=<file> (repeatable, one per id)\n\
          \x20                       gives a model probes of its own, and a model with neither has\n\
          \x20                       the mind reader off (/props says why) (docs/mind-reader.md)\n\
+         \x20 --allow-runtime-patch <file> | <model id>=<file>\n\
+         \x20                       Register a named live weight patch for --serve (repeatable,\n\
+         \x20                       Gemma 4 BF16 only). POST /gaudium/patch while idle and\n\
+         \x20                       resident to select, adjust or undo. See docs/steering.md.\n\
+         \x20 --weight-patch <file> | <model id>=<file>\n\
+         \x20                       Apply gaudium-patch-1 weights before packing or FP8 conversion.\n\
+         \x20                       Gemma 4 BF16 Safetensors only. One default file, optional\n\
+         \x20                       per-model overrides with --serve. See docs/steering.md.\n\
+         \x20 --steer <patch file> | <model id>=<patch file>\n\
+         \x20                       Opt-in (default: off; needs --nic-firmware). Activation steering\n\
+         \x20                       from a patch file (format gaudium-patch-1): per layer one\n\
+         \x20                       direction of the hidden state. NIC core ARC 48 reads how far\n\
+         \x20                       every generated token's hidden rows point along each direction\n\
+         \x20                       (the output rows of up to 16 layers), runs the file's dose rule\n\
+         \x20                       on the trigger layer's readings (fire above a threshold, ramp,\n\
+         \x20                       hold, release) and keeps each lane's dose in a small control\n\
+         \x20                       table in device memory, for the projection\n\
+         \x20                       h' = h - dose * (h . r) * r. Steering starts off: it is turned\n\
+         \x20                       on, set to the rule (\"auto\") or to a fixed dose (\"manual\"),\n\
+         \x20                       and turned off again without a reload, for the server by\n\
+         \x20                       POST /gaudium/patch {{\"enabled\", \"mode\", \"alpha\", \"model\"?}} and\n\
+         \x20                       for one request by its \"gaudium_steer\" field (refused on a\n\
+         \x20                       model without steering). A request that asks\n\
+         \x20                       (\"gaudium_insight\": true) gets the readings and doses on its\n\
+         \x20                       stream; the Web UI shows them as a layer-by-token map with the\n\
+         \x20                       control beside it. Gemma 4 applies the dose (text prompts;\n\
+         \x20                       a dose per lane, the same tokens with a drafter): a device\n\
+         \x20                       kernel projects the trigger layer's output rows, prompt and\n\
+         \x20                       reply, with the lane's dose read from device memory at every\n\
+         \x20                       launch; mode auto decides at the\n\
+         \x20                       prompt's last token. At dose 0 the tokens are those of a run\n\
+         \x20                       without the flag. The other families read and report only\n\
+         \x20                       (same loads and graphs as --mind-reader) and their tokens stay\n\
+         \x20                       as they are; /props says which per model\n\
+         \x20                       (insight.steer.apply). A plain file is for\n\
+         \x20                       every model; <model id>=<file> (repeatable, one per id) gives a\n\
+         \x20                       model a patch of its own, and a model with neither is served\n\
+         \x20                       without steering (docs/steering.md)\n\
          \x20 --tap-capture <dir>   A tool for choosing layers and training probes (default: off;\n\
          \x20                       needs no firmware): the host reads the tensors named by\n\
          \x20                       --tap-capture-tensors back after every decode step and writes\n\
@@ -878,9 +921,9 @@ fn print_usage() {
          \x20                       past it is refused; a start with more files is refused\n\
          \n\
          Live status environment variables:\n\
-         \x20 GAUDI_LIVE_DIR        Directory for live dashboard JSON records (GAUDI_LIVE=0 disables).\n\
-         \x20                       A directory that does not exist turns the records off; neither\n\
-         \x20                       turns off the card-lock check (see GAUDI_CARDLOCK_DIR)\n\
+         \x20 GAUDI_LIVE_DIR        Job JSON directory (GAUDI_LIVE=0 disables this copy).\n\
+         \x20                       Device engines also report to an installed /etc/gaudium-live link.\n\
+         \x20                       Neither setting disables the card-lock check (GAUDI_CARDLOCK_DIR).\n\
          \x20 GAUDIUM_LIVE_ROOT     Used when GAUDI_LIVE_DIR is unset: the records go to\n\
          \x20                       <root>/.cardlock/live\n\
          \x20 GAUDI_LIVE_TAG        First part of the record's file name, <tag>.<pid>.json (default:\n\
@@ -923,8 +966,18 @@ fn print_usage() {
          \x20                       every request (0 = the first) where --circuit-breaker reads it\n\
          \x20                       (the host-read logits row; with --circuit-breaker-nic the row\n\
          \x20                       the NIC core scans, which nothing reads after its step)\n\
+         \x20 GAUDIUM_PREFILL_LOGITS_DUMP  A grading tool (Gemma 4): <dir> writes every request's\n\
+         \x20                       logits row for the token after the prompt (BF16, one value per\n\
+         \x20                       vocabulary entry) to <dir>/logits-<n>.bf16, n counting the\n\
+         \x20                       process's requests from 0 (tools/steer/dimmer.py card reads\n\
+         \x20                       them for the divergence a steering dose causes)\n\
          \x20 GAUDIUM_RADAR_DUMP    1 = --generate prints every readout of the NIC-core features of a\n\
          \x20                       request (default: a summary)\n\
+         \x20 GAUDIUM_STEER_ROWS_DUMP  A calibration tool (Gemma 4 with --steer): <dir> writes the\n\
+         \x20                       steered layer's rows of the last 16 tokens of every prompt\n\
+         \x20                       whose reading is taken (BF16, before the projection) to\n\
+         \x20                       <dir>/rows-<n>.bf16, n counting from 0 (tools/steer/dimmer.py\n\
+         \x20                       reading makes a prompt reading from them)\n\
          \x20 GAUDIUM_SYNAPSE_LIB   The SynapseAI library to load, tried before\n\
          \x20                       /usr/lib/habanalabs/libSynapse.so and the loader's search path\n\
          \x20 GAUDIUM_<KERNEL>_ELF  One TPC kernel's ELF file, read by the graph-compiler glue. When\n\
@@ -1599,7 +1652,7 @@ fn tapped_params(
 ) {
     let o = gaudium::nic::options::get();
     let mut p = params.clone();
-    let tap = (o.radar || o.asks_probes()).then(gaudium::nic::insight::InsightTap::new);
+    let tap = (o.radar || o.asks_probes() || o.asks_steer()).then(gaudium::nic::insight::InsightTap::new);
     p.insight = tap.clone();
     if o.capture_dir.is_some() && p.logprobs.is_none() {
         p.logprobs = Some(gaudium::logprobs::LogprobTap::new(1));
@@ -1636,14 +1689,14 @@ fn print_insight(tap: &gaudium::nic::insight::InsightTap) {
         .iter()
         .filter_map(|i| match i {
             gaudium::nic::insight::Item::Radar(f) => Some(f),
-            gaudium::nic::insight::Item::Probes(_) => None,
+            gaudium::nic::insight::Item::Probes(_) | gaudium::nic::insight::Item::Steer(_) => None,
         })
         .collect();
     let pframes: Vec<&gaudium::nic::insight::ProbeFrame> = items
         .iter()
         .filter_map(|i| match i {
             gaudium::nic::insight::Item::Probes(f) => Some(f),
-            gaudium::nic::insight::Item::Radar(_) => None,
+            gaudium::nic::insight::Item::Radar(_) | gaudium::nic::insight::Item::Steer(_) => None,
         })
         .collect();
     let busy = if idle { "" } else { "; a core was still busy at the end" };
@@ -1675,6 +1728,55 @@ fn print_insight(tap: &gaudium::nic::insight::InsightTap) {
                 for (i, row) in f.values.iter().enumerate() {
                     let s: Vec<String> = row.iter().map(|x| format!("{x:.3}")).collect();
                     eprintln!("PROBE-ROW {} {} {}", f.step, f.gen_from + i as u64, s.join(","));
+                }
+            }
+        }
+    }
+    if let Some(st) = gaudium::nic::options::get().steer_for(None).and_then(|p| gaudium::steer::loaded(&p)) {
+        let sframes: Vec<&gaudium::nic::insight::SteerFrame> = items
+            .iter()
+            .filter_map(|i| match i {
+                gaudium::nic::insight::Item::Steer(f) => Some(f),
+                gaudium::nic::insight::Item::Radar(_) | gaudium::nic::insight::Item::Probes(_) => None,
+            })
+            .collect();
+        let p = &st.patch;
+        let trig = &p.layers[p.trigger];
+        // the prompt boundary's frame is of no reply token: it is reported on its own
+        let (pframe, sframes): (Vec<_>, Vec<_>) = sframes.into_iter().partition(|f| f.prompt);
+        if let Some(f) = pframe.first() {
+            let by = f.reading.map(|(i, _)| i);
+            let x = f.reading.map_or_else(|| f.dot.first().and_then(|r| r.get(p.trigger)).copied().unwrap_or(0.0), |(_, x)| x);
+            eprintln!(
+                "[gaudium] steering: the prompt's {} reads {x:.3} at layer {} (threshold {:.3}; mode {}{}); the reply begins with dose {:.3}",
+                by.and_then(|i| p.prompt.get(i)).map_or("last token".to_string(), |r| format!("token {} before the last ('{}')", r.back, r.name)),
+                trig.layer,
+                p.prompt_dir(by).threshold,
+                f.mode,
+                if f.mode == "auto" { if f.armed { ", armed" } else { ", not armed" } } else { "" },
+                f.applied.unwrap_or(0.0)
+            );
+        }
+        let rows: usize = sframes.iter().map(|f| f.dot.len()).sum();
+        let us: f64 = sframes.iter().map(|f| f64::from(f.core_us)).sum();
+        let over = sframes.iter().flat_map(|f| f.dot.iter()).filter(|r| f64::from(r[p.trigger]) > trig.dir.threshold).count();
+        let top = sframes.iter().flat_map(|f| f.dot.iter()).map(|r| r[p.trigger]).fold(f32::NEG_INFINITY, f32::max);
+        let sat: u64 = sframes.iter().map(|f| u64::from(f.saturated)).sum();
+        eprintln!(
+            "[gaudium] steering: readings for {rows} tokens in {} steps ({stale} steps dropped as stale{busy}); {:.0} us on the core per token ({} layers); {over} tokens above the threshold {:.3} of layer {} (highest reading {:.3}); {sat} hidden values at the fixed-point limit",
+            sframes.len(),
+            us / rows.max(1) as f64,
+            p.layers.len(),
+            trig.dir.threshold,
+            trig.layer,
+            if rows > 0 { top } else { 0.0 }
+        );
+        if std::env::var("GAUDIUM_RADAR_DUMP").is_ok_and(|v| v == "1") {
+            for f in &sframes {
+                for (i, row) in f.dot.iter().enumerate() {
+                    let s: Vec<String> = row.iter().zip(&f.norm[i]).map(|(d, n)| format!("{d:.3}/{n:.3}")).collect();
+                    let applied = f.applied.map_or(String::new(), |a| format!(" applied {a:.3}"));
+                    eprintln!("STEER-ROW {} {} {} dose {:.3}{applied} {}", f.step, f.gen_from + i as u64, f.mode, f.alpha[i], s.join(","));
                 }
             }
         }
@@ -2733,6 +2835,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     // mixture-of-experts steps take tens of seconds each); without it, every recipe a load of
     // this configuration uses.
     if build_cache {
+        if cfg.weight_patch.is_some() { return Err("--weight-patch requires a weight load".into()); }
         if !build_cache_chunks.is_empty() {
             return gaudium::engine::qwen3::build_cache(&cfg, &build_cache_chunks);
         }
@@ -4764,6 +4867,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         embeddings,
         switch_hold_secs,
     };
+    gaudium::weight_patch::options().validate_server(&cfg.models, cfg.mock_engine.is_some(), build_cache)?;
     // `--serve ... --build-cache`: compile the served models' recipes without the card, then exit
     if build_cache {
         return gaudium::server::build_cache(&cfg, &build_cache_only);
@@ -4948,7 +5052,9 @@ fn main() {
     let mut busy_wait = None;
     let mut flight = gaudium::synapse::flight_recorder::FrontOptions::default();
     let mut nic_firmware = None;
+    let mut mme_buckets_v2 = false;
     let mut mme_firmware = None;
+    let mut patches = gaudium::weight_patch::Options::default();
     let mut nic_options = gaudium::nic::options::FrontOptions::default();
     let mut breaker = gaudium::circuit_breaker::FrontOptions::default();
     let mut park = gaudium::prefix_park::FrontOptions::default();
@@ -4957,7 +5063,7 @@ fn main() {
             comm_layer_off = true;
             continue;
         }
-        match nic_options.take_one(&mut args) {
+        match patches.take_one(&mut args).and_then(|taken| if taken { Ok(true) } else { nic_options.take_one(&mut args) }) {
             Ok(true) => continue,
             Ok(false) => {}
             Err(e) => {
@@ -4994,6 +5100,11 @@ fn main() {
                 eprintln!("FAIL: {e}");
                 process::exit(2);
             }
+        }
+        if args.get(1).is_some_and(|arg| arg == "--mme-buckets-v2") {
+            mme_buckets_v2 = true;
+            args.remove(1);
+            continue;
         }
         match gaudium::mme::start::take_flag(&mut args) {
             Ok(Some(image)) => {
@@ -5061,6 +5172,10 @@ fn main() {
         println!("{}", version_line());
         return;
     }
+    if let Err(e) = patches.install(args.get(1).map(String::as_str)) {
+        eprintln!("FAIL: {e}");
+        process::exit(2);
+    }
     if comm_layer_off {
         // before any mode loads the runtime library, while the process is single-threaded
         gaudium::synapse::comm_layer::switch_off();
@@ -5125,6 +5240,13 @@ fn main() {
                 process::exit(2);
             }
         }
+        // and every steering patch, for the same reasons
+        for file in o.steer_file.iter().chain(o.steer_by_model.iter().map(|(_, f)| f)) {
+            if let Err(e) = gaudium::steer::load(&gaudium::steer::Source::new(file, None)) {
+                eprintln!("FAIL: {}: {e}", gaudium::nic::options::STEER_FLAG);
+                process::exit(2);
+            }
+        }
     }
     if let Some(image) = nic_firmware {
         // after `--no-comm-layer` took effect, before any mode loads the runtime library
@@ -5133,10 +5255,14 @@ fn main() {
             process::exit(2);
         }
     }
+    if mme_buckets_v2 && mme_firmware.is_none() {
+        eprintln!("FAIL: --mme-buckets-v2 requires --mme-firmware <image>");
+        process::exit(2);
+    }
     if let Some(image) = mme_firmware {
         // SAFETY: called during single-threaded startup before any worker thread or
         // `libSynapse.so` loads, and after `nic::start::prepare` so both SCAL patches compose.
-        if let Err(e) = unsafe { gaudium::mme::start::prepare(&image) } {
+        if let Err(e) = unsafe { gaudium::mme::start::prepare_with_buckets(&image, mme_buckets_v2) } {
             eprintln!("FAIL: {e}");
             process::exit(2);
         }

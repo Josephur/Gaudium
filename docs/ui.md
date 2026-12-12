@@ -121,9 +121,13 @@ alternatives the model weighed, and clicking one forks the reply from there.
 ## 8. NIC-core panels and ghost drafts
 
 On a server that offers them (`/props`), the UI asks for the NIC-core readouts (`gaudium_insight`,
-setting `insight`: `context-radar.md`, `mind-reader.md`) and draws their panels, and shows ghost drafts
+setting `insight`: `context-radar.md`, `mind-reader.md`, `steering.md`) and draws their panels, and shows ghost drafts
 (`gaudium_ghost`, setting `ghost`: `ghost-drafts.md`), the drafts of each speculative step in grey ahead of
 the reply.
+
+With a steering patch (`--steer`) the same column holds the Dimmer: the live control (on or off, Auto or
+Manual, the dose; each change is a `POST /gaudium/patch`), the reply's verdict, a layer-by-token map with
+three views and the tokens shaded by their reading. `steering.md` says how each number is made.
 
 ## 9. Interactive interfaces (A2UI)
 

@@ -1,17 +1,18 @@
-//! Frozen `G2CF_MME_INDIRECT_V1` ABI constants and descriptors shared between the host client
-//! and the external Gaudi 2 MME Engine ARC firmware (`eng_g2cf_mme.bin`).
+//! Frozen V1 control layout and the optional V2 bucket protocol.
+
+use g2cf_proto::mme_indirect as abi;
 
 /// Control block byte offset inside each MME Engine ARC's 32 KiB DCCM (`0x8000_2400`).
-pub const CTRL_OFF: u64 = 0x2400;
+pub const CTRL_OFF: u64 = abi::G2CF_MME_CTRL_DCCM_OFF as u64;
 /// 32 KiB DCCM size per MME Engine ARC.
 pub const DCCM_BYTES: u64 = 0x8000;
 
 /// `"G2M1"` (`0x314D3247`), published last by firmware after initialization.
-pub const MAGIC: u32 = 0x314D_3247;
+pub const MAGIC: u32 = abi::G2CF_MME_MAGIC;
 /// ARCv2 middle-endian 32-bit LIMM encoding of [`MAGIC`] in the HBM instruction stream (`"M1G2"`).
 pub const MAGIC_ARC_LIMM: u32 = 0x3247_314D;
 /// Frozen ABI version spoken by this host client.
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = abi::G2CF_MME_ABI_VERSION;
 
 /// Accepted Gaudi 2 MME Compute Engine ARC IDs.
 pub const ARC_DCORE0: u32 = 31; // DCORE0_MME_0, engine_index = 0
@@ -38,19 +39,14 @@ pub const SM_SOB_LBU_BASES: [u64; 4] = [0xF410_0000, 0xF430_0000, 0xF450_0000, 0
 pub const SM_SOB_LBU_SPAN: u64 = 0x8000;
 
 /// Capability bitmask (`ctrl.caps`).
-pub const CAP_PASSTHROUGH: u32 = 1 << 0;
-pub const CAP_INDIRECT_V1: u32 = 1 << 1;
-pub const CAP_COND_SKIP: u32 = 1 << 2;
-pub const CAP_FP8_BIAS: u32 = 1 << 3;
-pub const CAP_ROUTER_IDX: u32 = 1 << 4;
-pub const CAP_ROUTER_SYNC: u32 = 1 << 5;
-pub const CAP_WAIT_VIRT_TPC_SOB: u32 = 1 << 6;
+pub use abi::{
+    CAP_COND_SKIP, CAP_FP8_BIAS, CAP_INDIRECT_V1, CAP_INDIRECT_V2, CAP_PASSTHROUGH, CAP_ROUTER_IDX,
+    CAP_ROUTER_SYNC, CAP_WAIT_VIRT_TPC_SOB,
+};
 pub const CAP_REQUIRED: u32 = CAP_PASSTHROUGH | CAP_INDIRECT_V1 | CAP_COND_SKIP | CAP_ROUTER_IDX;
 
 /// Operating modes (`ctrl.mode`).
-pub const MODE_PASSTHROUGH: u32 = 0;
-pub const MODE_INDEXED: u32 = 1;
-pub const MODE_ROUTED: u32 = 2;
+pub use abi::{MODE_BUCKET_V2, MODE_INDEXED, MODE_PASSTHROUGH, MODE_ROUTED};
 
 /// Control flags (`ctrl.flags`).
 pub const FLAG_RESET_ON_ALLOC_BARRIER: u32 = 1 << 0;
@@ -273,6 +269,8 @@ pub fn fault_name(code: u32) -> &'static str {
         FAULT_BAD_MODE => "bad_mode",
         FAULT_BAD_ENTRY_ADDR => "bad_entry_addr",
         FAULT_BAD_SYNC_ADDR => "bad_sync_addr",
+        abi::FAULT_BAD_BUCKET => "bad_bucket",
+        abi::FAULT_BAD_BIAS => "bad_bias",
         FAULT_EXCEPTION => "cpu_exception",
         _ => "unknown",
     }

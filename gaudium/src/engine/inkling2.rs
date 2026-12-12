@@ -2572,16 +2572,12 @@ impl Inkling2Engine {
     ) -> Result<Option<Self>, String> {
         let plan_only = build_requests.is_some();
         let t_start = Instant::now();
-        let live =
-            LiveReporter::from_env("gaudium-rust", env!("CARGO_PKG_VERSION"), "engine", true);
         let model_name = cfg
             .model_dir
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("gaudium-model")
             .to_string();
-        live.set_model(&model_name);
-        live.set_phase("loading", "opening device and compiling recipes");
 
         // A GGUF file (or a directory of its shards) carries the geometry in its metadata.
         let gguf = if crate::gguf::looks_like_gguf(&cfg.model_dir) {
@@ -2909,6 +2905,7 @@ impl Inkling2Engine {
                     .map_err(|e| format!("open Gaudi 2 device: {e}"))?,
             )
         };
+        let live = LiveReporter::for_device(dev_opt.as_ref(), &cfg.model_dir);
         let (free_hbm, total_hbm) = match &dev_opt {
             Some(dev) => dev
                 .memory_info()
@@ -2971,6 +2968,7 @@ impl Inkling2Engine {
             lanes_n,
             dev_opt.as_ref(),
             cfg.probes_file.as_deref(),
+            cfg.steer_file.as_ref(),
         )?;
         let mut head = build_head_graph(&head_dims, &elf_hashes)
             .compile(Arc::clone(&api), &cache, &driver_version)
@@ -5378,7 +5376,7 @@ impl Inkling2Engine {
         // step taps: the request's prompt, before its prefill writes the caches (also a request
         // that asks for no readout)
         if let Err(e) =
-            insight_rt::begin_request_on(self, 0, prompt_ids, params.insight.clone(), breaker.clone())
+            insight_rt::begin_request_on(self, 0, prompt_ids, params.insight.clone(), params.steer_ask(), breaker.clone())
         {
             self.breaker = None;
             return Err(e);

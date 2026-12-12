@@ -215,6 +215,7 @@ impl Qwen4Engine {
         max_new: u64,
         is_cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(Option<PromptLayout>, f64, bool), String> {
+        let _media = prepared.as_ref().map(|_| crate::live_report::busy("encoding images"));
         let Some(tower) = self.vision.as_mut() else {
             self.vision_req.last_report = None;
             self.vision_req.last_layout = None;

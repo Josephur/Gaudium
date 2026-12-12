@@ -2087,14 +2087,9 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
     let label = lane_method_label(eng, uses_spec, wprec, &params);
     // the live record follows the lane session: it begins with the first busy lane (a request
     // admitted beside others must not reset what they report) and ends with the last
-    if live_alone(eng) {
-        eng.live.begin_request(prompt.len() as u64, &label, "");
-        // a lane step is no single-stream step: a byte model a single-stream request left armed
-        // would charge it the wrong traffic (every batched launch reports its own: `step`,
-        // `apply_spec`)
-        eng.live.set_launch_model(None);
-        eng.live.prefill_progress(0);
-    }
+    eng.live.begin_lane(lane, prompt.len() as u64, &label, live_alone(eng));
+    // Batched launches provide their own byte models.
+    eng.live.set_launch_model(None);
     let t_start = Instant::now();
     // `--circuit-breaker`: the request's watcher, also the engine's during its prefill (the host's
     // read of its first logits row)
@@ -2102,7 +2097,7 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
     eng.breaker = breaker.clone();
     // step taps: every request tells them its lane's prompt before the prefill writes the lane's
     // caches, also one that asks for no readout
-    if let Err(e) = ins_rt::begin_request_on(eng, lane, &prompt, params.insight.clone(), breaker.clone()) {
+    if let Err(e) = ins_rt::begin_request_on(eng, lane, &prompt, params.insight.clone(), params.steer_ask(), breaker.clone()) {
         fail(eng, &mut out, e, None);
         return Ok(None);
     }
@@ -2265,7 +2260,7 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
                         );
                     }
                 };
-                eng.live.first_token(Some(f.ttft_ms), 1);
+                eng.live.lane_first(f.ttft_ms);
                 lp_rt::push(&run.params, lp);
                 run.emit(f.first_tok);
             } else {
@@ -3483,6 +3478,7 @@ pub(super) fn serve(eng: &mut Qwen3Engine, feed: &mut dyn LaneFeed) -> Result<()
             }
         }
         let v = view(eng.lanes.as_ref().expect("lanes"), &runs);
+        eng.live.lane_view(&v);
         feed.lanes(&v);
     }
     res
@@ -3490,6 +3486,7 @@ pub(super) fn serve(eng: &mut Qwen3Engine, feed: &mut dyn LaneFeed) -> Result<()
 
 fn publish(eng: &Qwen3Engine, feed: &mut dyn LaneFeed, runs: &[Option<Run>]) {
     let v = view(eng.lanes.as_ref().expect("lanes"), runs);
+    eng.live.lane_view(&v);
     feed.lanes(&v);
 }
 

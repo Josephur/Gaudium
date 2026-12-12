@@ -13,6 +13,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::synapse::recipe_cache::sha256_hex;
 
+mod v2;
+pub(crate) use v2::{audit_dense_fp8, parse_and_extract_wave_v2, WaveBuffersV2};
+
 /// Gaudi 2 TPC work-distribution context size (`sizeof(tpc_wd_ctxt_t)`) and ring depth.
 const TPC_WD_CTXT_BYTES: usize = 88;
 const TPC_WD_CTXT_SLOTS: usize = 8;
@@ -540,7 +543,7 @@ fn advance_ecb_in_chunk(p: usize, cmd_sz: usize, limit: usize, label: &str) -> R
 /// byte bound and firmware's 256-byte chunk refill boundaries while rejecting conditional
 /// (`bit 25`), dynamic-skip (`bit 27`), or `SKIP_META` commands, and records `(bm, virt_tpc_thr)`
 /// for every `WD_FENCE_AND_EXE` activation (matching `g2cf-arc-mme/main.c:605-618`).
-fn decode_dynamic_mme_wds(buf: &[u8], dyn_buf: &[u8]) -> Result<Vec<(u8, u16)>, String> {
+fn decode_dynamic_mme_wds(buf: &[u8], dyn_buf: &[u8], v2: bool) -> Result<Vec<(u8, u16)>, String> {
     let limit = parse_ecb_list_limit(buf, "dynamic ECB")?;
     if limit <= 4 {
         return Ok(Vec::new());
@@ -582,6 +585,11 @@ fn decode_dynamic_mme_wds(buf: &[u8], dyn_buf: &[u8]) -> Result<Vec<(u8, u16)>, 
                     ));
                 }
                 let ctxt_id = ((w0 >> 11) & 0x7) as usize;
+                // V2 owns the patch. A stock operand/bias patch or an unknown commit
+                // would make the statically audited descriptor insufficient.
+                if v2 && (w0 & (1 << 17) != 0 || slots[ctxt_id].is_none()) {
+                    return Err(format!("MME V2 unexpected patch or missing WD context at {p}"));
+                }
                 let wait = if let Some((bm, tpc_delta)) = slots[ctxt_id] {
                     if (bm & 1) != 0 {
                         virt_tpc = virt_tpc.wrapping_add(tpc_delta);
@@ -601,6 +609,15 @@ fn decode_dynamic_mme_wds(buf: &[u8], dyn_buf: &[u8]) -> Result<Vec<(u8, u16)>, 
                 let sz = ((w0 >> 8) & 0x3FF) as usize;
                 let gc_off = ((w0 >> 18) & 0x1FFF) as usize;
                 let src_off = read_u32_le(buf, p + 4)? as usize;
+                if v2
+                    && (addr_idx != 2
+                        || sz != MME_WD_CTXT_BYTES
+                        || gc_off % MME_WD_CTXT_BYTES != 0
+                        || gc_off / MME_WD_CTXT_BYTES >= MME_WD_CTXT_SLOTS
+                        || read_u32_le(dyn_buf, src_off)? != 0x03ff)
+                {
+                    return Err(format!("MME V2 unexpected context load or commit at {p}"));
+                }
                 if addr_idx == 2
                     && sz == MME_WD_CTXT_BYTES
                     && (gc_off % MME_WD_CTXT_BYTES) == 0
@@ -670,6 +687,7 @@ fn decode_static_operands(
     exec_buf: &[u8],
     sec_to_tensor: &HashMap<u16, Option<(String, u64)>>,
     pp_by_byte: &HashMap<usize, PatchSlot>,
+    audit: Option<&v2::Audit<'_>>,
 ) -> Result<
     (
         Vec<Option<(String, u64)>>,
@@ -678,6 +696,7 @@ fn decode_static_operands(
     ),
     String,
 > {
+    let mut shadow = audit.map(|a| a.shadow(eng_idx));
     let mut base_cache_b: [Option<(String, u64)>; CP_BASE_REGS_CACHE_SLOTS] = Default::default();
     let mut base_cache_a: [Option<(OperandASpace, u64)>; CP_BASE_REGS_CACHE_SLOTS] =
         Default::default();
@@ -790,6 +809,9 @@ fn decode_static_operands(
                                 let dw0 = read_u32_le(buf, q)?;
                                 let dw1 = read_u32_le(buf, q + 4)?;
                                 let qop = (dw1 >> 24) & 0x1F;
+                                if let Some(shadow) = &mut shadow {
+                                    shadow.observe(ai, &buf[q..end], dw0, dw1)?;
+                                }
                                 match qop {
                                     QMAN_OP_WREG32 => {
                                         let pred = dw1 & 0x1F;
@@ -1118,6 +1140,10 @@ fn decode_static_operands(
                                     }
                                 }
                             }
+                        }
+                        if let Some(shadow) = &mut shadow {
+                            shadow.finish(cur_b.as_ref().map(|(name, _)| name.as_str()))
+                                .map_err(|e| format!("MME V2 eng{eng_idx} activation {}: {e}", out_b.len()))?;
                         }
                         out_b.push(cur_b.clone());
                         out_a.push(cur_a);
@@ -1728,6 +1754,13 @@ fn validate_tpc_dynamic_schedule(
 /// Parses a serialized Gaudi 2 SynapseAI `.recipe` byte slice and returns its dual-engine
 /// verified per-activation MME operand-B and operand-A map.
 pub fn parse_recipe_mme_activations(bytes: &[u8]) -> Result<RecipeMmeActivations, String> {
+    parse_activations(bytes, None)
+}
+
+fn parse_activations(
+    bytes: &[u8],
+    audit: Option<&v2::Audit<'_>>,
+) -> Result<RecipeMmeActivations, String> {
     let mut c = Cursor::new(bytes);
     let _ver_major = c.u32()?;
     let _ver_minor = c.u32()?;
@@ -1781,13 +1814,19 @@ pub fn parse_recipe_mme_activations(bytes: &[u8]) -> Result<RecipeMmeActivations
     let mut tpc_ecbs: Option<(&[u8], &[u8])> = None;
     for _ in 0..arc_nr {
         let eng = c.u8()?;
-        let _filt = c.u32()?;
+        let filter = c.u32()?;
         let ssz = c.u32()? as usize;
         let soff = c.u32()? as usize;
         let sbuf = c.take(ssz)?;
         let dsz = c.u32()? as usize;
         let doff = c.u32()? as usize;
         let dbuf = c.take(dsz)?;
+        if audit.is_some()
+            && ((eng == ARC_ENGINE_MME && (mme_static.is_some() || filter != 0 || doff != 0))
+                || (eng == ARC_ENGINE_TPC && (tpc_ecbs.is_some() || filter != 0)))
+        {
+            return Err("MME V2 requires unique unfiltered jobs and one dynamic MME list".into());
+        }
         if eng == ARC_ENGINE_MME {
             mme_static = Some((sbuf, soff));
             mme_dyn = Some(dbuf);
@@ -1939,7 +1978,7 @@ pub fn parse_recipe_mme_activations(bytes: &[u8]) -> Result<RecipeMmeActivations
         let _node_exe_idx = c.u32()?;
     }
 
-    let mme_wd_tpc_wait = decode_dynamic_mme_wds(dbuf, dyn_buf)?;
+    let mme_wd_tpc_wait = decode_dynamic_mme_wds(dbuf, dyn_buf, audit.is_some())?;
     let dyn_wds = u32::try_from(mme_wd_tpc_wait.len())
         .map_err(|_| "dynamic ECB WD count overflow".to_string())?;
     let (sbuf0, sbuf1) = if soff > 0 && soff < sbuf.len() {
@@ -1960,9 +1999,9 @@ pub fn parse_recipe_mme_activations(bytes: &[u8]) -> Result<RecipeMmeActivations
     };
 
     let (op_b0, op_a0, op_c0) =
-        decode_static_operands(sbuf0, 0, patch_buf, exec_buf, &sec_to_tensor, &pp_by_byte)?;
+        decode_static_operands(sbuf0, 0, patch_buf, exec_buf, &sec_to_tensor, &pp_by_byte, audit)?;
     let (op_b1, op_a1, op_c1) =
-        decode_static_operands(sbuf1, 1, patch_buf, exec_buf, &sec_to_tensor, &pp_by_byte)?;
+        decode_static_operands(sbuf1, 1, patch_buf, exec_buf, &sec_to_tensor, &pp_by_byte, audit)?;
     if op_b0.len() != dyn_wds as usize {
         return Err(format!(
             "MME eng0 static/dynamic ECB mismatch: dynamic WD_FENCE_AND_EXE={dyn_wds}, static yield groups={}",
@@ -1988,6 +2027,12 @@ pub fn parse_recipe_mme_activations(bytes: &[u8]) -> Result<RecipeMmeActivations
     }
 
     let tpc_acts = match tpc_ecbs {
+        Some((ts, td)) if matches!(audit, Some(v2::Audit::Dense))
+            && v2::dense_initialization_only(ts, td, patch_buf) =>
+        {
+            validate_tpc_dynamic_schedule(td, dyn_buf, 0)?;
+            Vec::new()
+        }
         Some((ts, td)) => {
             let acts = decode_tpc_static_tensors(ts, patch_buf, exec_buf, &pp_by_byte)?;
             validate_tpc_dynamic_schedule(td, dyn_buf, acts.len())?;
@@ -4664,7 +4709,7 @@ mod tests {
         sbuf[list_size_pos..list_size_pos + 4].copy_from_slice(&(total_len << 8).to_le_bytes());
 
         let (_b, a, _c) =
-            decode_static_operands(&sbuf, 0, &patch, &exec, &sec_to_tensor, &pp_by_byte)
+            decode_static_operands(&sbuf, 0, &patch, &exec, &sec_to_tensor, &pp_by_byte, None)
                 .expect("WREG64_LONG rel=1 must decode");
         assert_eq!(a, vec![Some((OperandASpace::Section(5), off64))]);
 
@@ -4672,7 +4717,7 @@ mod tests {
         let mut exec_rel0 = Vec::new();
         emit_wreg64_long(&mut exec_rel0, 0, MME_DREG_BASE_ADDR_A, off64, 3, 0, 0);
         assert!(
-            decode_static_operands(&sbuf, 0, &patch, &exec_rel0, &sec_to_tensor, &pp_by_byte)
+            decode_static_operands(&sbuf, 0, &patch, &exec_rel0, &sec_to_tensor, &pp_by_byte, None)
                 .is_err(),
             "WREG64_LONG rel=0 must fail closed"
         );

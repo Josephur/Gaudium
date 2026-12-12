@@ -345,6 +345,10 @@ pub fn serve_lanes_serially(
 /// Common interface of every live Gaudi 2 text-generation engine, so the CLI and the server
 /// dispatch on the model family instead of naming a concrete engine type.
 pub trait GenEngine: Send {
+    /// Exclusive, idle engine only. A device error requires disposal before another request.
+    fn patch_weights(&mut self, _selection: &crate::weight_patch::Selection) -> Result<(), crate::weight_patch::LiveError> {
+        Err(crate::weight_patch::LiveError::Rejected("live weight patches are unavailable on this engine".into()))
+    }
     fn spec(&self) -> &ModelSpec;
     fn max_ctx(&self) -> u64;
     /// Exact 5-category HBM ledger bytes `[weights, kv, state, scratch, workspace]`.
@@ -598,6 +602,9 @@ impl GenEngine for qwen3::Qwen3Engine {
 }
 
 impl GenEngine for gemma4::Gemma4Engine {
+    fn patch_weights(&mut self, selection: &crate::weight_patch::Selection) -> Result<(), crate::weight_patch::LiveError> {
+        self.switch_weights(selection)
+    }
     fn decode_recipes(&self) -> Vec<DecodeRecipe> {
         gemma4::Gemma4Engine::decode_recipes(self)
     }
@@ -927,6 +934,12 @@ pub fn model_spec(model: &std::path::Path) -> Result<ModelSpec, String> {
 pub fn load_engine(cfg: &EngineConfig) -> Result<Box<dyn GenEngine>, String> {
     use crate::core::kv_cache::check_engine_setting_taken;
     let spec = model_spec(&cfg.model_dir)?;
+    if cfg.weight_patch.is_some() || !cfg.live_patches.is_empty() {
+        crate::weight_patch::validate_model(&cfg.model_dir, &spec)?;
+        if cfg.fp8_calibrate {
+            return Err("--weight-patch cannot be used for calibration".into());
+        }
+    }
     if cfg.ple_tier.is_some()
         && spec
             .qwen4
@@ -937,6 +950,9 @@ pub fn load_engine(cfg: &EngineConfig) -> Result<Box<dyn GenEngine>, String> {
     }
     if std::env::var_os("GAUDIUM_Q4_CAPTURE_W12").is_some() && spec.family != ModelFamily::Qwen4Moe {
         return Err("GAUDIUM_Q4_CAPTURE_W12 requires Qwen4-35B-A3B".into());
+    }
+    if crate::mme::start::started().is_some_and(|s| s.buckets_requested) && !mme_moe::v2_model(&spec) {
+        return Err("--mme-buckets-v2 requires Qwen4-35B-A3B".into());
     }
     if spec.is_embedding || cfg.embed_mode {
         if spec.family != ModelFamily::Qwen3 {
@@ -1053,6 +1069,9 @@ pub fn has_offcard_build(family: ModelFamily) -> bool {
 /// builds also compile the recipes of `requests` (the Qwen build covers every last tile of the first chunk itself).
 pub fn build_cache(cfg: &EngineConfig, requests: &[BuildRequest]) -> Result<(), String> {
     let spec = model_spec(&cfg.model_dir)?;
+    if crate::mme::start::started().is_some_and(|s| s.buckets_requested) && !mme_moe::v2_model(&spec) {
+        return Err("--mme-buckets-v2 requires Qwen4-35B-A3B".into());
+    }
     if cfg.ple_tier.is_some()
         && spec
             .qwen4

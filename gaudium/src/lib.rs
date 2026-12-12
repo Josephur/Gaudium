@@ -44,6 +44,8 @@ pub mod sampler;
 pub mod sampler_penalty;
 pub mod server;
 pub mod signals;
+pub mod steer;
+pub mod weight_patch;
 pub mod synapse;
 pub mod tls;
 pub mod tls_cert;

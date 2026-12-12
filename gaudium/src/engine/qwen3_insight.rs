@@ -84,18 +84,18 @@ pub(super) fn stray(eng: &mut Qwen3Engine) {
 }
 
 /// A request begins on `lane` (`Taps::begin_request`).
-pub(super) fn begin_request_on(eng: &mut Qwen3Engine, lane: usize, prompt_ids: &[i32], tap: Option<crate::nic::insight::InsightTap>, breaker: Option<Arc<crate::circuit_breaker::Breaker>>) -> Result<(), String> {
+pub(super) fn begin_request_on(eng: &mut Qwen3Engine, lane: usize, prompt_ids: &[i32], tap: Option<crate::nic::insight::InsightTap>, ask: Option<crate::steer::Ask>, breaker: Option<Arc<crate::circuit_breaker::Breaker>>) -> Result<(), String> {
     if eng.insight.is_none() {
         return Ok(());
     }
     let fi = tapl::first_image(eng.vision.as_ref(), prompt_ids);
-    eng.insight.as_mut().expect("taps").begin_request(lane, prompt_ids, fi, tap, breaker)
+    eng.insight.as_mut().expect("taps").begin_request(lane, prompt_ids, fi, tap, ask, breaker)
 }
 
 /// The single stream's request begins.
 pub(super) fn begin_request(eng: &mut Qwen3Engine, prompt_ids: &[i32], params: &Qwen3GenParams) -> Result<(), String> {
     let breaker = eng.breaker.clone();
-    begin_request_on(eng, 0, prompt_ids, params.insight.clone(), breaker)
+    begin_request_on(eng, 0, prompt_ids, params.insight.clone(), params.steer_ask(), breaker)
 }
 
 /// The prefill of the active lane (the single stream's, or a lane's, which runs the same

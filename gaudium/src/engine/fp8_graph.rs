@@ -25,6 +25,8 @@
 
 use std::collections::BTreeMap;
 
+use g2cf_proto::mme_indirect::{fp8_143_bias, G2cfMmeSlotV2};
+
 use crate::fp8::{bf16_to_f32, ActScale};
 use crate::model_spec::ModelSpec;
 use crate::synapse::device::HpuDevice;
@@ -103,6 +105,27 @@ pub fn fp8_eff_site(matrix_suffix: &str) -> Option<&'static str> {
         "W_o" => Some("core"),
         _ => None,
     }
+}
+
+/// Select the V2 dense slot for a complete FP8-143 descriptor with BF16 output.
+/// Relative to bias 7 on each input, the product scales by 2^(14 - a - b).
+/// The caller must also audit the recipe and the next static register reload.
+// TODO(rusty-bends-overhaul): One bias represents every channel exactly or the scale op stays.
+pub fn dense_bias_slot(sa: f32, sb: &[f32]) -> Option<G2cfMmeSlotV2> {
+    fn exponent(x: f32) -> Option<i32> {
+        (x.is_normal() && x > 0.0 && x.to_bits() & 0x7f_ffff == 0)
+            .then_some((x.to_bits() >> 23) as i32 - 127)
+    }
+    let (&first, rest) = sb.split_first()?;
+    let power = exponent(sa)? + exponent(first)?;
+    if rest.iter().any(|&scale| scale != first) {
+        return None;
+    }
+    // Prefer the default activation bias whenever the weight bias alone suffices.
+    [7, 11, 15, 3].into_iter().find_map(|a| {
+        let b = u32::try_from(14 - power - a).ok()?;
+        fp8_143_bias(a as u32, b, 0).ok().map(G2cfMmeSlotV2::dense_bias)
+    })
 }
 
 /// Pre-folds exact power-of-two activation scale `sa` with per-channel weight scales `sb` into
@@ -541,6 +564,33 @@ pub(crate) fn calibrate_layer(
 mod tests {
     use super::*;
     use crate::fp8::f32_to_bf16_rne;
+
+    #[test]
+    fn dense_bias_requires_one_exact_product() {
+        use g2cf_proto::mme_indirect::{validate_slot_v2, SLOT_DENSE_BIAS};
+
+        for power in -32..=32 {
+            let slot = dense_bias_slot(0.25, &[2.0f32.powi(power + 2); 512]);
+            assert_eq!(slot.is_some(), (-16..=8).contains(&power) && power % 4 == 0);
+            if let Some(slot) = slot {
+                validate_slot_v2(&slot, &[], 16).unwrap();
+                assert_eq!(slot.flags, SLOT_DENSE_BIAS);
+                let a = (slot.fp8_bias & 15) as i32;
+                let b = (slot.fp8_bias >> 4) as i32;
+                assert_eq!(14 - a - b, power);
+            }
+        }
+        assert_eq!(dense_bias_slot(1.0, &[1.0]).unwrap().fp8_bias, 0x77);
+        assert!(dense_bias_slot(1.0, &[]).is_none());
+        assert!(dense_bias_slot(1.0, &[1.0, 16.0]).is_none());
+        // The rounded product of these two non-power-of-two inputs is 1.0.
+        assert!(dense_bias_slot(1.5, &[2.0 / 3.0]).is_none());
+        for bad in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::from_bits(1)] {
+            assert!(dense_bias_slot(bad, &[1.0]).is_none());
+            assert!(dense_bias_slot(1.0, &[bad]).is_none());
+            assert!(dense_bias_slot(1.0, &[1.0, bad]).is_none());
+        }
+    }
 
     #[test]
     fn layer_names_split_and_classify() {

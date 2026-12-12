@@ -1,6 +1,6 @@
 //! Live telemetry reporter for the Gaudi card status dashboard (`schema: 1` live-stats protocol).
 //!
-//! Writes a single atomic JSON status file (`<dir>/<tag>.<pid>.json`) refreshed on every phase
+//! Writes an atomic JSON status file (`<dir>/<tag>.<pid>.json`) refreshed on every phase
 //! transition, at most once per second during decode, and on a 1-second background heartbeat so
 //! long recipe compiles or weight uploads stay live.
 //!
@@ -10,8 +10,9 @@
 //! and the thread that reports a change is the one running the request. Who writes is the verified
 //! `live_write_route`.
 //!
-//! Controlled strictly through standard environment variables (zero site-specific defaults):
-//! - `GAUDI_LIVE=0`: disables reporting unconditionally.
+//! Device engines also publish to the administrator-installed /etc/gaudium-live directory link.
+//! The optional job copy is configured separately:
+//! - `GAUDI_LIVE=0`: disables the job copy.
 //! - `GAUDI_LIVE_DIR`: target directory for live JSON records.
 //! - `GAUDIUM_LIVE_ROOT`: fallback root (uses `<root>/.cardlock/live` if `GAUDI_LIVE_DIR` is unset).
 //! - `GAUDI_LIVE_TAG`: optional filename prefix (defaults to hostname or `"job"`).
@@ -331,7 +332,20 @@ struct StepSample {
     accepted: u64,
 }
 
+/// A lane session spans admissions and releases. Decode counters cover the whole
+/// session. Prompt rows cover one group of overlapping prefills, TTFT the latest
+/// first token, and context the longest currently decoding sequence.
+#[derive(Default)]
+struct Lanes {
+    running: usize,
+    context: Option<u64>,
+    current: usize,
+    cursors: HashMap<usize, u64>,
+    joined: bool,
+}
+
 struct State {
+    lanes: Option<Lanes>,
     engine: String,
     version: String,
     source: String,
@@ -407,6 +421,7 @@ struct Shared {
     last_writer: Mutex<Option<thread::ThreadId>>,
     path: PathBuf,
     tmp_path: PathBuf,
+    job_copy: Option<(PathBuf, PathBuf)>,
     lock_dir: Option<PathBuf>,
     holder_path: Option<PathBuf>,
     holder_tmp_path: Option<PathBuf>,
@@ -444,7 +459,7 @@ impl LiveReporter {
         match live_dir_from_env() {
             Some(dir) => {
                 let lock = card_lock_dir_from_env().map(|d| (d, given_owner()));
-                Self::in_dir_with_shm(dir, engine, engine_version, source, heartbeat, true, lock)
+                Self::in_dir_with_shm(dir, engine, engine_version, source, heartbeat, true, lock, None)
             }
             None if IN_MEMORY.load(Ordering::Relaxed) => {
                 Self::in_memory(engine, engine_version, source)
@@ -478,6 +493,7 @@ impl LiveReporter {
                 last_writer: Mutex::new(None),
                 path: PathBuf::new(),
                 tmp_path: PathBuf::new(),
+                job_copy: None,
                 lock_dir: None,
                 holder_path: None,
                 holder_tmp_path: None,
@@ -498,16 +514,49 @@ impl LiveReporter {
     ) -> Self {
         // no lock directory from the environment and no owner: such a reporter never notes in a
         // holder record (only `from_env` resolves the process's card lock)
-        Self::in_dir_with_shm(dir, engine, engine_version, source, heartbeat, false, None)
+        Self::in_dir_with_shm(dir, engine, engine_version, source, heartbeat, false, None, None)
     }
 
     /// A reporter in `dir` that notes in the card lock at `lock_dir` as `owner` (tests).
     #[cfg(test)]
     fn in_dir_as(dir: &Path, lock_dir: &Path, owner: Option<&str>, heartbeat: bool) -> Self {
         let lock = Some((lock_dir.to_path_buf(), owner.map(str::to_string)));
-        Self::in_dir_with_shm(dir, "gaudium-rust", "v0.1", "engine", heartbeat, false, lock)
+        Self::in_dir_with_shm(dir, "gaudium-rust", "v0.1", "engine", heartbeat, false, lock, None)
     }
 
+    /// Only used by device engines. Explicit reporters, tests and off-card planners
+    /// never inherit the machine dashboard. The link grants no card-lock authority.
+    pub(crate) fn for_device(
+        device: Option<&crate::synapse::device::HpuDevice>,
+        model: &Path,
+    ) -> Self {
+        if device.is_none() {
+            return Self::disabled();
+        }
+        let site = Path::new("/etc/gaudium-live");
+        let live = if site.is_symlink() && site.is_dir() {
+            Self::device_in(site, live_dir_from_env(), true)
+        } else {
+            Self::from_env("gaudium-rust", env!("CARGO_PKG_VERSION"), "engine", true)
+        };
+        live.set_model(model.file_name().and_then(|s| s.to_str()).unwrap_or("gaudium-model"));
+        live.set_phase("loading", "preparing recipes");
+        live
+    }
+
+    fn device_in(site: &Path, job: Option<PathBuf>, production: bool) -> Self {
+        let copy = job.filter(|d| !matches!((d.canonicalize(), site.canonicalize()),
+            (Ok(a), Ok(b)) if a == b));
+        let lock = if production {
+            card_lock_dir_from_env().map(|d| (d, given_owner()))
+        } else {
+            None
+        };
+        Self::in_dir_with_shm(site, "gaudium-rust", env!("CARGO_PKG_VERSION"), "engine",
+            production, production, lock, copy)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn in_dir_with_shm(
         dir: impl AsRef<Path>,
         engine: impl Into<String>,
@@ -516,6 +565,7 @@ impl LiveReporter {
         heartbeat: bool,
         enable_shm: bool,
         lock: Option<(PathBuf, Option<String>)>,
+        copy: Option<PathBuf>,
     ) -> Self {
         let dir = dir.as_ref();
         if !dir.is_dir() {
@@ -523,7 +573,8 @@ impl LiveReporter {
         }
         let raw_tag = env::var("GAUDI_LIVE_TAG")
             .ok()
-            .filter(|s| !s.is_empty())
+            // Hidden files are ignored by collectors. Leave room for the PID and temp suffix.
+            .filter(|s| !s.is_empty() && !s.starts_with('.') && s.len() <= 200)
             .or_else(read_hostname)
             .unwrap_or_else(|| "job".to_string());
         let tag: String = raw_tag
@@ -538,7 +589,10 @@ impl LiveReporter {
             .collect();
         let pid = std::process::id();
         let path = dir.join(format!("{tag}.{pid}.json"));
-        let tmp_path = dir.join(format!(".{tag}.{pid}.json.tmp"));
+        // A crashed writer can leave a temp file across PID reuse.
+        let tmp_name = format!(".{tag}.{pid}.{}.tmp", wall_now_s().to_bits());
+        let tmp_path = dir.join(&tmp_name);
+        let job_copy = copy.map(|d| (d.join(format!("{tag}.{pid}.json")), d.join(&tmp_name)));
         let engine_str: String = engine.into();
         let owner = given_owner().unwrap_or_else(|| format!("server/{engine_str}"));
 
@@ -578,13 +632,14 @@ impl LiveReporter {
             last_writer: Mutex::new(None),
             path,
             tmp_path,
+            job_copy,
             lock_dir,
             holder_path,
             holder_tmp_path,
             card_owner,
             shm_path,
         });
-        // The first record exists before this returns (the caller opens the device next); every
+        // The first record exists before this returns. Every
         // later write is the writer thread's, when there is one.
         note_progress();
         flush(&shared, true, false);
@@ -749,6 +804,7 @@ impl LiveReporter {
         if let Some(s) = &self.shared {
             {
                 let mut st = s.state.lock().unwrap();
+                st.lanes = None;
                 st.phase = "prefill".to_string();
                 st.prompt_tokens = Some(prompt_tokens);
                 st.prompt_cached = 0;
@@ -778,12 +834,94 @@ impl LiveReporter {
         }
     }
 
+    pub(crate) fn begin_lane(&self, lane: usize, prompt: u64, method: &str, alone: bool) {
+        let Some(s) = &self.shared else { return };
+        if alone {
+            self.begin_request(prompt, method, "");
+        }
+        {
+            let mut st = s.state.lock().unwrap();
+            if !alone {
+                // A new prompt must not reset the rolling launch samples or generation totals.
+                if st.lanes.as_ref().is_none_or(|l| l.cursors.is_empty()) {
+                    st.prompt_tokens = Some(0);
+                    st.prompt_cached = 0;
+                    st.prefill_samples.clear();
+                    st.prefill_seen = false;
+                    st.prefill_done = 0;
+                    st.t_begin_s = st.origin.elapsed().as_secs_f64();
+                    st.timeline.reset();
+                    st.profile.clear();
+                    st.req_seq += 1;
+                }
+                st.prompt_tokens = Some(st.prompt_tokens.unwrap_or(0) + prompt);
+                st.phase = "prefill".into();
+                st.method = method.into();
+            }
+            let l = st.lanes.get_or_insert_with(Lanes::default);
+            l.joined |= !alone;
+            l.current = lane;
+            l.cursors.insert(lane, 0);
+            l.running = if alone { 1 } else { l.running.max(2) };
+        }
+        self.prefill_progress(0);
+    }
+
+    /// Interleaved prefill slices can belong to different prompts.
+    pub(crate) fn select_prefill_lane(&self, lane: usize) {
+        if let Some(s) = &self.shared {
+            if let Some(l) = &mut s.state.lock().unwrap().lanes {
+                l.current = lane;
+            }
+        }
+    }
+
+    pub(crate) fn lane_view(&self, view: &[crate::engine::LaneView]) {
+        let Some(s) = &self.shared else { return };
+        let mut st = s.state.lock().unwrap();
+        let Some(l) = &mut st.lanes else { return };
+        let n = view.iter().filter(|v| v.busy).count();
+        let changed = n != l.running;
+        l.running = n;
+        if let Some(max) = view.iter().filter(|v| v.busy && v.generated > 0)
+            .map(|v| v.prompt_tokens + v.generated).max() {
+            l.context = Some(max);
+        }
+        l.cursors.retain(|&i, _| view.get(i).is_some_and(|v| v.state == "prefill"));
+        drop(st);
+        if changed {
+            request_write(s, true);
+        }
+    }
+
+    /// Every lane emits a first token, but only the first starts the decode clock.
+    pub(crate) fn lane_first(&self, ttft_ms: f64) {
+        let Some(s) = &self.shared else { return };
+        let mut st = s.state.lock().unwrap();
+        if st.first_n == 0 {
+            drop(st);
+            self.first_token(Some(ttft_ms), 1);
+            return;
+        }
+        let t = st.origin.elapsed().as_secs_f64();
+        st.first_n += 1;
+        st.gen_tokens += 1;
+        st.ttft_ms = Some(ttft_ms);
+        st.phase = "decode".into();
+        st.on_first_token(t);
+        drop(st);
+        request_write(s, true);
+    }
+
     pub fn set_cached(&self, cached_tokens: u64) {
         if let Some(s) = &self.shared {
             {
                 let mut st = s.state.lock().unwrap();
                 st.prompt_cached = cached_tokens;
                 st.prefill_done = st.prefill_done.max(cached_tokens);
+                if let Some(l) = &mut st.lanes {
+                    l.cursors.insert(l.current, cached_tokens);
+                }
             }
             request_write(s, true);
         }
@@ -1294,6 +1432,7 @@ fn fmt_eta(secs: f64) -> String {
 impl State {
     fn new(engine: String, version: String, source: String, owner: String) -> Self {
         Self {
+            lanes: None,
             engine,
             version,
             source,
@@ -1396,6 +1535,13 @@ impl State {
 
     /// Returns whether this is the request's first progress report (written at once).
     fn on_prefill(&mut self, t: f64, done_tokens: u64) -> bool {
+        let done_tokens = if let Some(l) = &mut self.lanes {
+            self.phase = "prefill".into();
+            let prev = l.cursors.insert(l.current, done_tokens).unwrap_or(0);
+            self.prefill_done + done_tokens.saturating_sub(prev)
+        } else {
+            done_tokens
+        };
         let first = !self.prefill_seen;
         self.prefill_seen = true;
         self.prefill_reporting = true;
@@ -1433,7 +1579,8 @@ impl State {
     }
 
     fn on_first_token(&mut self, t: f64) {
-        if let Some(p) = self.prompt_tokens {
+        let mixed = self.lanes.as_ref().is_some_and(|l| l.joined);
+        if let Some(p) = self.prompt_tokens.filter(|_| !mixed) {
             self.prefill_done = p;
             if let Some(ttft) = self.ttft_ms.filter(|&x| x > 0.0) {
                 // the request's prefill rate: rows actually prefilled / time to first token
@@ -1447,7 +1594,8 @@ impl State {
         self.t_launch_begin = None;
         self.t_launch_submitted = None;
         if self.profile_auto {
-            self.timeline.prefill_done(self.ttft_ms.unwrap_or(0.0));
+            let ms = if mixed { (t - self.t_begin_s) * 1e3 } else { self.ttft_ms.unwrap_or(0.0) };
+            self.timeline.prefill_done(ms);
             self.timeline.refresh(t, "decode");
             self.profile = self.timeline.block_str().to_string();
             // the first decode launch replaces the prefill-only block at once
@@ -1512,7 +1660,7 @@ impl State {
         if self.phase == "prefill" && self.prefill_reporting {
             self.prefill_done.max(self.prompt_cached).min(prompt)
         } else {
-            prompt + self.gen_tokens
+            self.lanes.as_ref().and_then(|l| l.context).unwrap_or(prompt + self.gen_tokens)
         }
     }
 
@@ -1571,7 +1719,7 @@ impl State {
                 if let Some(a) = self.accept_rate {
                     s.push_str(&format!(", accept {:.0}%", 100.0 * a));
                 }
-                s.push_str(&format!(", ctx {}", prompt + self.gen_tokens));
+                s.push_str(&format!(", ctx {}", self.context_pos_now(prompt)));
                 Some(s)
             }
             "idle" if !self.outcome.is_empty() => {
@@ -1606,6 +1754,10 @@ impl Drop for LiveReporter {
         if let Some(s) = self.shared.as_ref().filter(|s| s.write_files) {
             let _ = fs::remove_file(&s.path);
             let _ = fs::remove_file(&s.tmp_path);
+            if let Some((path, tmp)) = &s.job_copy {
+                let _ = fs::remove_file(path);
+                let _ = fs::remove_file(tmp);
+            }
             if let Some(shm) = &s.shm_path {
                 let _ = fs::remove_file(shm);
             }
@@ -1977,7 +2129,12 @@ fn flush(shared: &Shared, force: bool, heartbeat: bool) {
             json_opt_f64(st.ms_per_launch, 2),
             json_opt_f64(st.accept_rate, 3),
         ));
-        let running = if st.phase == "idle" { 0 } else { 1 };
+        let running = if matches!(st.phase.as_str(), "prefill" | "decode") {
+            st.lanes.as_ref().map_or(1, |l| l.running)
+        } else { 0 };
+        if let Some(l) = &st.lanes {
+            j.push_str(&format!(",\"lane_session\":{}", l.joined));
+        }
         j.push_str(&format!(",\"requests_running\":{running}"));
         st.push_lifecycle_fields(&mut j);
 
@@ -2059,15 +2216,18 @@ fn flush(shared: &Shared, force: bool, heartbeat: bool) {
         (j, holder, st.hbm_used_bytes)
     };
 
-    if let Ok(mut f) = fs::File::create(&shared.tmp_path) {
-        let ok = f.write_all(payload.as_bytes()).is_ok();
-        let _ = fs::set_permissions(&shared.tmp_path, fs::Permissions::from_mode(0o666));
-        drop(f);
-        if ok {
-            let _ = fs::rename(&shared.tmp_path, &shared.path);
-        } else {
-            let _ = fs::remove_file(&shared.tmp_path);
+    // Publish the machine copy first, even when the optional job destination fails.
+    let publish = |path: &Path, tmp: &Path| {
+        if let Ok(mut f) = fs::File::create_new(tmp) {
+            let _ = f.set_permissions(fs::Permissions::from_mode(0o666));
+            if f.write_all(payload.as_bytes()).is_err() || fs::rename(tmp, path).is_err() {
+                let _ = fs::remove_file(tmp);
+            }
         }
+    };
+    publish(&shared.path, &shared.tmp_path);
+    if let Some((path, tmp)) = &shared.job_copy {
+        publish(path, tmp);
     }
 
     if let (Some(dir), Some(hp), Some(ht), Some((note, progress))) = (
@@ -2502,6 +2662,105 @@ mod tests {
         let mut st = rep.shared.as_ref().unwrap().state.lock().unwrap();
         st.last_write_s = -1e9;
         st.timeline.invalidate();
+    }
+
+    #[test]
+    fn device_destination_survives_job_overrides_and_missing_environment() {
+        // Isolate real environment changes from all other tests. Neither directory
+        // is the system link, even on a configured test host.
+        let root = env::temp_dir().join(format!("gaudium_dest_{}", std::process::id()));
+        let site = root.join("site");
+        let job = root.join("job");
+        fs::create_dir_all(&site).unwrap();
+        fs::create_dir_all(&job).unwrap();
+        for (live, tag) in [("1", "override"), ("0", ".hidden"), ("", "")] {
+            let mut cmd = std::process::Command::new(env::current_exe().unwrap());
+            cmd.args(["--ignored", "--exact", "live_report::tests::device_child"])
+                .current_dir(&root).env_remove("GAUDIUM_LIVE_ROOT")
+                .env_remove("GAUDI_LIVE").env_remove("GAUDI_LIVE_DIR").env_remove("GAUDI_LIVE_TAG");
+            if !live.is_empty() {
+                cmd.env("GAUDI_LIVE_DIR", &job).env("GAUDI_LIVE", live).env("GAUDI_LIVE_TAG", tag);
+            }
+            let output = cmd.output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            assert_eq!(fs::read_dir(&site).unwrap().count(), 0);
+            assert_eq!(fs::read_dir(&job).unwrap().count(), 0);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "invoked in a subprocess with private destination directories"]
+    fn device_child() {
+        if !Path::new("site").is_dir() || !Path::new("job").is_dir() { return; }
+        assert!(!LiveReporter::for_device(None, Path::new("test")).is_enabled());
+        let rep = LiveReporter::device_in(Path::new("site"), live_dir_from_env(), false);
+        rep.set_model("example");
+        let path = rep.path().unwrap();
+        assert!(!path.file_name().unwrap().to_string_lossy().starts_with('.'));
+        assert_eq!(read_record(path).get("model").unwrap().as_str(), Some("example"));
+        let copy = Path::new("job").join(path.file_name().unwrap());
+        assert_eq!(copy.exists(), env::var("GAUDI_LIVE").as_deref() == Ok("1"));
+        if copy.exists() { assert_eq!(fs::read(path).unwrap(), fs::read(copy).unwrap()); }
+    }
+
+    #[test]
+    fn joining_lanes_keep_decode_samples_count_all_first_tokens_and_model_the_batch() {
+        use crate::engine::LaneView;
+        let root = env::temp_dir().join(format!("gaudium_lanes_{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let rep = LiveReporter::in_dir(&root, "engine", "test", "engine", false);
+        let mut view = vec![LaneView::default(); 4];
+        for i in 0..4 {
+            view[i] = LaneView { state: "prefill", busy: true, prompt_tokens: 32, ..Default::default() };
+            rep.lane_view(&view);
+            rep.begin_lane(i, 32, "draft K=3", i == 0);
+            thread::sleep(Duration::from_millis(2));
+            rep.prefill_tile(32, 1, 9, || tiny_traffic(1e6));
+            rep.lane_first(5.0);
+            view[i].state = "decode";
+            view[i].generated = 1;
+            rep.lane_view(&view);
+            thread::sleep(Duration::from_millis(2));
+            let n = (i + 1) as u64;
+            rep.step_with(2*n, 3*n, n, lane_key(&n), || tiny_traffic(2e6));
+            for v in &mut view[..=i] { v.generated += 2; }
+            rep.lane_view(&view);
+        }
+        flush(rep.shared.as_ref().unwrap(), true, false);
+        let v = read_record(rep.path().unwrap());
+        let val = |k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap();
+        assert_eq!((val("requests_running"), val("gen_tokens"), val("context_pos")), (4, 24, 41));
+        assert_eq!(v.get("tok_per_launch").unwrap().as_f64(), Some(5.0));
+        assert_eq!(v.get("accept_rate").unwrap().as_f64(), Some(0.333));
+        let pr = v.get("profile").unwrap();
+        assert!(pr.get("hbm").unwrap().get("gbps").unwrap().as_f64().unwrap() > 0.0);
+        assert_eq!(pr.get("prefill").unwrap().get("launches").unwrap().as_u64(), Some(1));
+        drop(rep);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn interleaved_prompt_cursors_charge_each_lane_once() {
+        let rep = LiveReporter::in_memory("engine", "test", "engine");
+        rep.begin_lane(0, 32, "greedy", true);
+        rep.prefill_progress(8);
+        rep.begin_lane(1, 16, "greedy", false);
+        rep.prefill_progress(8);
+        rep.select_prefill_lane(0);
+        rep.prefill_progress(24);
+        rep.prefill_progress(24);
+        assert_eq!(rep.shared.as_ref().unwrap().state.lock().unwrap().prefill_done, 32);
+        rep.select_prefill_lane(1);
+        rep.prefill_progress(16);
+        rep.lane_first(7.0);
+        rep.select_prefill_lane(0);
+        rep.prefill_progress(32);
+        rep.lane_first(9.0);
+        let st = rep.shared.as_ref().unwrap().state.lock().unwrap();
+        assert_eq!((st.prompt_tokens, st.prefill_done), (Some(48), 48));
+        assert_eq!((st.gen_tokens, st.first_n, st.ttft_ms), (2, 2, Some(9.0)));
     }
 
     #[test]

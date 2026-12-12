@@ -8,6 +8,8 @@
 //! | `--context-radar-layer <l>` | the full-attention layer (on a looped trunk: the application of a global layer) whose keys and queries the radar reads |
 //! | `--mind-reader <probes file>` | a NIC core runs the file's linear probes on the hidden state of every generated token, for every model the file fits |
 //! | `--mind-reader <model id>=<probes file>` | the probes of one model (repeatable; before or beside the file for every model) |
+//! | `--steer <patch file>` | a NIC core reads how far every generated token's hidden rows point along the file's directions and runs its dose rule, for every model the file fits |
+//! | `--steer <model id>=<patch file>` | the patch of one model (repeatable; before or beside the file for every model) |
 //! | `--tap-capture <dir>` | write the tapped step tensors of every decode step to `<dir>/taps.bin` (a tool for choosing layers and training probes; needs no firmware) |
 //! | `--tap-capture-tensors <a,b,..>` | the step tensors to capture (`L<l>_out`: a layer's output rows; `L<l>_qb`: an attention layer's query block; `A<a>_out` / `A<a>_qb`: the same of application `a` of a looped trunk) |
 
@@ -23,6 +25,7 @@ pub const PROBES_FLAG: &str = "--mind-reader";
 pub const CAPTURE_FLAG: &str = "--tap-capture";
 pub const CAPTURE_TENSORS_FLAG: &str = "--tap-capture-tensors";
 pub const RECORDER_FLAG: &str = "--flight-recorder-nic";
+pub const STEER_FLAG: &str = "--steer";
 
 /// The capture file of engine load `load` of this process (0 for the first): a process that
 /// loads an engine again (a server after an idle release, or with another model) writes a new
@@ -43,6 +46,10 @@ pub struct Options {
     pub probes_file: Option<PathBuf>,
     /// The probes files named for one model each (`<model id>=<file>`).
     pub probes_by_model: Vec<(String, PathBuf)>,
+    /// The steering patch for every model no file of its own is named for, and the files named
+    /// for one model each (`<model id>=<file>`).
+    pub steer_file: Option<PathBuf>,
+    pub steer_by_model: Vec<(String, PathBuf)>,
     pub capture_dir: Option<PathBuf>,
     pub capture_tensors: Vec<String>,
     /// The circuit breaker's scan on a NIC core (`--circuit-breaker-nic`; set by `main` from the
@@ -56,7 +63,18 @@ pub struct Options {
 impl Options {
     /// Does any option ask an engine to tap its decode steps?
     pub fn any(&self) -> bool {
-        self.radar || self.asks_probes() || self.capture_dir.is_some() || self.watchdog
+        self.radar || self.asks_probes() || self.asks_steer() || self.capture_dir.is_some() || self.watchdog
+    }
+
+    /// Whether steering was asked for, for some model.
+    pub fn asks_steer(&self) -> bool {
+        self.steer_file.is_some() || !self.steer_by_model.is_empty()
+    }
+
+    /// The steering patch of model `id` (as [`Options::probes_for`]).
+    pub fn steer_for(&self, id: Option<&str>) -> Option<crate::steer::Source> {
+        let own = id.and_then(|id| self.steer_by_model.iter().find(|(m, _)| m == id).map(|(_, p)| p));
+        own.or(self.steer_file.as_ref()).map(|p| crate::steer::Source::new(p, id))
     }
 
     /// Whether the mind reader was asked for, for some model.
@@ -127,7 +145,7 @@ impl FrontOptions {
             args.remove(1);
             return Ok(true);
         }
-        if ![RADAR_LAYER_FLAG, PROBES_FLAG, CAPTURE_FLAG, CAPTURE_TENSORS_FLAG].contains(&name.as_str()) {
+        if ![RADAR_LAYER_FLAG, PROBES_FLAG, STEER_FLAG, CAPTURE_FLAG, CAPTURE_TENSORS_FLAG].contains(&name.as_str()) {
             return Ok(false);
         }
         let value = match args.get(2) {
@@ -154,6 +172,18 @@ impl FrontOptions {
                     return Err(format!("{PROBES_FLAG}: one probes file for every model; name the others <model id>=<file>"))
                 }
                 None => self.o.probes_file = Some(PathBuf::from(value)),
+            },
+            STEER_FLAG => match split_model(&value) {
+                Some((id, file)) => {
+                    if self.o.steer_by_model.iter().any(|(m, _)| m == id) {
+                        return Err(format!("{STEER_FLAG}: a patch for model '{id}' named twice"));
+                    }
+                    self.o.steer_by_model.push((id.to_string(), PathBuf::from(file)));
+                }
+                None if self.o.steer_file.is_some() => {
+                    return Err(format!("{STEER_FLAG}: one patch file for every model; name the others <model id>=<file>"))
+                }
+                None => self.o.steer_file = Some(PathBuf::from(value)),
             },
             CAPTURE_FLAG => self.o.capture_dir = Some(PathBuf::from(value)),
             _ => {
@@ -275,7 +305,7 @@ fn decide_with(several: bool, flag: &'static str, fit: v::NcFeature, shape_ok: b
     use_of(v::nc_feature_use(fit, shape_ok, several), flag, why)
 }
 
-/// Refuses or disables NIC decode-step features (`--context-radar`, `--mind-reader`,
+/// Refuses or disables NIC decode-step features (`--context-radar`, `--mind-reader`, `--steer`,
 /// `--circuit-breaker-nic`, `--tap-capture`) for an engine that does not emit step taps.
 ///
 /// Beside other models (`SEVERAL_MODELS == true`), non-capture flags record a load note and turn
@@ -302,6 +332,12 @@ fn untapped_reason_with(
         on_feature(
             PROBES_FLAG,
             format!("{PROBES_FLAG} is not supported by the {engine} engine: {why_suffix}"),
+        )?;
+    }
+    if o.asks_steer() {
+        on_feature(
+            STEER_FLAG,
+            format!("{STEER_FLAG} is not supported by the {engine} engine: {why_suffix}"),
         )?;
     }
     if o.watchdog {
@@ -420,6 +456,25 @@ mod tests {
     }
 
     #[test]
+    fn steering_names_its_patch_file_for_every_model_or_for_one() {
+        let (o, rest) = take_all(v(&["gaudium", STEER_FLAG, "/m/dimmer.json", "--serve"])).unwrap();
+        assert_eq!(o.steer_file, Some(PathBuf::from("/m/dimmer.json")));
+        assert!(o.any() && o.asks_steer() && !o.asks_probes());
+        assert_eq!(rest, v(&["gaudium", "--serve"]));
+        let (o, _) = take_all(v(&["gaudium", STEER_FLAG, "a=/m/a.json", STEER_FLAG, "/m/all.json", PROBES_FLAG, "/m/p.json"])).unwrap();
+        assert_eq!(o.steer_for(Some("a")), Some(crate::steer::Source::new(std::path::Path::new("/m/a.json"), Some("a"))));
+        assert_eq!(o.steer_for(Some("c")), Some(crate::steer::Source::new(std::path::Path::new("/m/all.json"), Some("c"))));
+        assert_eq!(o.steer_for(None), Some(crate::steer::Source::new(std::path::Path::new("/m/all.json"), None)));
+        assert_eq!(o.probes_for(Some("a")), Some(PathBuf::from("/m/p.json")));
+        let (o, _) = take_all(v(&["gaudium", STEER_FLAG, "a=/m/a.json"])).unwrap();
+        assert!(o.asks_steer() && o.steer_for(Some("c")).is_none());
+        assert!(take_all(v(&["gaudium", STEER_FLAG])).is_err());
+        assert!(take_all(v(&["gaudium", STEER_FLAG, "--serve"])).is_err());
+        assert!(take_all(v(&["gaudium", STEER_FLAG, "a=/x", STEER_FLAG, "a=/y"])).is_err());
+        assert!(take_all(v(&["gaudium", STEER_FLAG, "/x", STEER_FLAG, "/y"])).is_err());
+    }
+
+    #[test]
     fn a_tapped_engine_runs_a_feature_where_its_core_answers_and_the_model_fits() {
         let d = |several, cores, shape_ok| decide_tapped_with(several, RADAR_FLAG, cores, shape_ok, "why".to_string());
         let off = Ok(Some(Unavailable { flag: RADAR_FLAG, why: "why".to_string() }));
@@ -458,7 +513,7 @@ mod tests {
 
     #[test]
     fn untapped_reason_refuses_solo_and_disables_beside_other_models() {
-        let (mut o, _) = take_all(v(&["gaudium", RADAR_FLAG, PROBES_FLAG, "/m/probes.json"])).unwrap();
+        let (mut o, _) = take_all(v(&["gaudium", RADAR_FLAG, PROBES_FLAG, "/m/probes.json", STEER_FLAG, "/m/patch.json"])).unwrap();
         o.watchdog = true;
         let solo = untapped_reason_with(&o, "embedding", "no decode steps", |flag, why| {
             decide_with(false, flag, v::NcFeature::NfEngine, true, why).map(|u| u.is_none())
@@ -478,7 +533,7 @@ mod tests {
         assert!(multi.is_ok());
         assert_eq!(
             noted,
-            vec![RADAR_FLAG, PROBES_FLAG, crate::circuit_breaker::NIC_FLAG]
+            vec![RADAR_FLAG, PROBES_FLAG, STEER_FLAG, crate::circuit_breaker::NIC_FLAG]
         );
 
         let (cap_o, _) = take_all(v(&["gaudium", CAPTURE_FLAG, "/tmp/out", CAPTURE_TENSORS_FLAG, "L0_out"])).unwrap();

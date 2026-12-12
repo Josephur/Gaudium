@@ -10,11 +10,11 @@ const b64 = (bytes) => Buffer.from(Uint8Array.from(bytes)).toString('base64');
 const radar = (heat, extra = {}) => ({ radar: { step: 3, from: 12, to: 16, chunk_tokens: 32, n: heat.length, heat: b64(heat), top: [[2, 255]], core_us: 271, ...extra } });
 
 test('the panels show only when the server says the feature is on', () => {
-  const none = { radar: false, mind: null, unavailable: [] };
+  const none = { radar: false, mind: null, steer: null, unavailable: [] };
   assert.deepEqual(insightOffered(null), none);
   assert.deepEqual(insightOffered({}), none);
   assert.deepEqual(insightOffered({ insight: { radar: { enabled: false } } }), none);
-  assert.deepEqual(insightOffered({ insight: { radar: { enabled: true } } }), { radar: true, mind: null, unavailable: [] });
+  assert.deepEqual(insightOffered({ insight: { radar: { enabled: true } } }), { radar: true, mind: null, steer: null, unavailable: [] });
   assert.equal(anyInsight(insightOffered({ a2ui: { enabled: true } })), false);
 });
 
