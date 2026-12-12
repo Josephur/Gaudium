@@ -89,7 +89,7 @@ fn print_usage() {
          \x20                                           and clean restore (opens the card; no model is\n\
          \x20                                           loaded)\n\
          \x20 gaudium --q4-direct-w12 <capture>       Replay a Qwen4 BF16 layer-0 projection on\n\
-         \x20                                           stock SCAL with resident SRAM weights.\n\
+         \x20                                           stock SCAL with SRAM and HBM weights.\n\
          \x20                                           Requires Linux x86-64, an exclusive lease,\n\
          \x20                                           GAUDI_CARD_OWNER, GAUDI_CARDLOCK_DIR and the\n\
          \x20                                           pinned full-sram.json SCAL_CFG_OVERRIDE_PATH.\n\

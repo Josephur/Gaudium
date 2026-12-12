@@ -1,0 +1,262 @@
+//! Attribute a recorded K=0 trace to the **source** graph. Use MME interval
+//! unions, never summed master/slave times or a throughput extrapolation.
+use gaudium::engine::qwen4::direct::planner::DecodePlan;
+use gaudium::synapse::profiler::{family_of, node_of_event};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+#[derive(Clone, Copy)]
+struct Event<'a> {
+    start: u64,
+    end: u64,
+    engine: &'a str,
+    name: &'a str,
+}
+
+// The profiler emits microseconds with three decimal places. Subtract in
+// integer nanoseconds to avoid cancellation on long-running device clocks.
+fn ns(v: &str) -> Result<u64> {
+    let (whole, frac) = v.split_once('.').ok_or("missing fractional timestamp")?;
+    if frac.len() != 3 || !frac.bytes().all(|x| x.is_ascii_digit()) {
+        return Err("invalid timestamp".into());
+    }
+    let n = frac.parse::<u64>()?;
+    Ok(whole
+        .parse::<u64>()?
+        .checked_mul(1000)
+        .and_then(|x| x.checked_add(n))
+        .ok_or("timestamp overflow")?)
+}
+
+fn parse(tsv: &str) -> Result<(Vec<Event<'_>>, Vec<usize>)> {
+    let mut events = vec![];
+    let mut starts = vec![];
+    let mut prev = 0;
+    let mut embedding = false;
+    for line in tsv.lines() {
+        let f: Vec<_> = line.splitn(6, '\t').collect();
+        if f.len() != 6 || !matches!(f[2], "MME" | "TPC" | "DMA") {
+            return Err("unexpected profile row".into());
+        }
+        let start = ns(f[0])?;
+        let end = start.checked_add(ns(f[1])?).ok_or("invalid event extent")?;
+        if start < prev {
+            return Err("unordered profile".into());
+        }
+        prev = start;
+        if f[2] != "DMA" {
+            let embed = f[2] == "TPC" && f[5] == "embed";
+            if embed && !embedding {
+                starts.push(events.len());
+            }
+            if starts.is_empty() {
+                return Err("partial first decode launch".into());
+            }
+            embedding = embed;
+        }
+        events.push(Event {
+            start,
+            end,
+            engine: f[2],
+            name: node_of_event(f[5]),
+        });
+    }
+    if starts.is_empty() {
+        return Err("no decode launches".into());
+    }
+    Ok((events, starts))
+}
+
+// DMA can cross a compute launch boundary. The longest outstanding
+// transfer covers all other carry-in intervals at the new start.
+fn carry_in<'a>(
+    dma: &mut Option<Event<'a>>,
+    previous: &[Event<'a>],
+    start: u64,
+) -> Option<Event<'a>> {
+    for &e in previous {
+        if e.engine == "DMA" && dma.is_none_or(|old| old.end < e.end) {
+            *dma = Some(e);
+        }
+    }
+    dma.filter(|e| e.end > start).map(|e| Event { start, ..e })
+}
+
+#[derive(Default)]
+struct Union {
+    end: u64,
+    busy: u64,
+}
+impl Union {
+    fn add(&mut self, e: &Event<'_>) {
+        self.busy += e.end.saturating_sub(self.end.max(e.start));
+        self.end = self.end.max(e.end);
+    }
+}
+
+fn median(mut v: Vec<u64>) -> f64 {
+    v.sort_unstable();
+    (v[(v.len() - 1) / 2] as f64 + v[v.len() / 2] as f64) / 2000.0
+}
+
+pub fn report(plan: &DecodePlan, path: &Path) -> Result<()> {
+    let mut group = BTreeMap::new();
+    for (name, s) in &plan.unsupported {
+        group.insert(
+            name.as_str(),
+            format!(
+                "uncovered M{} K{} N{} B{} {}",
+                s.m, s.k, s.n, s.batch, s.output
+            ),
+        );
+    }
+    for tile in &plan.tiles {
+        let kind = if tile.routed_slot.is_some() {
+            "tiled routed"
+        } else if tile.second.is_some() {
+            "paired"
+        } else {
+            "tiled dense"
+        };
+        group.insert(tile.node.as_str(), kind.to_string());
+        if let Some((other, _)) = &tile.second {
+            group.insert(other.as_str(), kind.to_string());
+        }
+    }
+    let tsv = std::fs::read_to_string(path)?;
+    let (events, mut starts) = parse(&tsv)?;
+    let log = std::fs::read_to_string(path.with_extension("log"))?;
+    let summary = log
+        .split_once("[profile] window ")
+        .ok_or("no profile window in companion log")?
+        .1
+        .lines()
+        .next()
+        .ok_or("empty window")?;
+    if !summary.contains(&format!(" over {} launches ", starts.len()))
+        || !summary.contains(&format!("; {} device events;", events.len()))
+    {
+        return Err("launch or event count differs from companion log".into());
+    }
+    starts.push(events.len());
+    let mut times = BTreeMap::<String, Vec<u64>>::new();
+    let mut alone = BTreeMap::<String, Vec<u64>>::new();
+    let mut holes = BTreeMap::<(String, String), u64>::new();
+    let mut dma = None;
+    let mut last = 0;
+    for range in starts.windows(2) {
+        let raw = &events[range[0]..range[1]];
+        let carried = carry_in(&mut dma, &events[last..range[0]], raw[0].start);
+        last = range[0];
+        let step = || carried.iter().chain(raw);
+        let end = step()
+            .filter(|e| e.engine != "DMA")
+            .map(|e| e.end)
+            .max()
+            .unwrap();
+        if range[1] < events.len() && end > events[range[1]].start {
+            return Err("overlapping compute launches".into());
+        }
+        let mut prev = &raw[0];
+        let mut all = Union::default();
+        let mut mme = Union::default();
+        let mut seen = BTreeSet::new();
+        let mut by_shape = BTreeMap::<&str, Union>::new();
+        for e in step().take_while(|e| e.start < end) {
+            if e.engine == "MME" {
+                let key = group
+                    .get(e.name)
+                    .ok_or_else(|| format!("unknown MME node {}", e.name))?;
+                seen.insert(e.name);
+                by_shape.entry(key).or_default().add(e);
+                mme.add(e);
+            }
+            if e.start > prev.end {
+                *holes
+                    .entry((family_of(prev.name), family_of(e.name)))
+                    .or_default() += e.start - prev.end;
+            }
+            if e.end > prev.end {
+                prev = e;
+            }
+            all.add(e);
+        }
+        if seen.len() != group.len() {
+            return Err(format!("incomplete MME set: {} of {}", seen.len(), group.len()).into());
+        }
+        let span = end - raw[0].start;
+        let idle = span - (all.busy - (all.end - end));
+        for (name, value) in [("step", span), ("MME", mme.busy), ("idle", idle)] {
+            times.entry(name.into()).or_default().push(value);
+        }
+        for (shape, time) in by_shape {
+            // Removing one class from the union leaves its exposed intervals.
+            // This is observed overlap. It cannot predict a latency improvement.
+            let mut rest = Union::default();
+            for e in step().take_while(|e| e.start < end) {
+                if e.engine != "MME" || group[e.name] != shape {
+                    rest.add(e);
+                }
+            }
+            alone
+                .entry(shape.to_owned())
+                .or_default()
+                .push(all.busy - rest.busy);
+            times.entry(shape.to_owned()).or_default().push(time.busy);
+        }
+    }
+    println!(
+        "Median µs over {} steps. Independent unions can overlap.",
+        starts.len() - 1
+    );
+    for (key, v) in times {
+        if let Some(exclusive) = alone.remove(&key) {
+            println!("{:9.3}  {:9.3} alone  {key}", median(v), median(exclusive));
+        } else {
+            println!("{:9.3}  {key}", median(v));
+        }
+    }
+    let mut gaps: Vec<_> = holes.into_iter().collect();
+    gaps.sort_by_key(|&(_, v)| std::cmp::Reverse(v));
+    println!("Largest adjacent gaps by aggregate family, mean µs per step");
+    for ((a, b), v) in gaps.into_iter().take(10) {
+        println!(
+            "{:9.3}  {a} -> {b}",
+            v as f64 / 1000.0 / (starts.len() - 1) as f64
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn overlapping_engines_and_partial_launches() {
+    let (e,s)=parse("900000000000.123\t1.000\tTPC\t0\t0\tembed\n900000000000.124\t1.000\tTPC\t0\t1\tembed\n900000000000.200\t0.500\tMME\t0\t0\tn_bundle_0/op_1\n900000000002.000\t1.000\tTPC\t0\t0\tembed").unwrap();
+    assert_eq!(s, [0, 3]);
+    assert_eq!(e[2].name, "n");
+    let mut u = Union::default();
+    for x in &e {
+        u.add(x);
+    }
+    assert_eq!(u.busy, 2001);
+    assert!(parse("1.000\t1.000\tMME\t0\t0\tn").is_err());
+    assert!(ns("2.1230").is_err());
+}
+
+#[test]
+fn dma_can_span_multiple_launches() {
+    let (e, _) = parse(concat!(
+        "1.000\t8.000\tDMA\t0\t0\tcopy\n",
+        "2.000\t1.000\tTPC\t0\t0\tembed\n",
+        "3.000\t1.000\tDMA\t0\t0\tcopy2\n",
+        "3.500\t1.000\tMME\t0\t0\top\n",
+        "5.000\t1.000\tTPC\t0\t0\tembed",
+    ))
+    .unwrap();
+    let mut dma = None;
+    let first = carry_in(&mut dma, &e[..1], 2000).unwrap();
+    assert_eq!((first.start, first.end), (2000, 9000));
+    let second = carry_in(&mut dma, &e[1..4], 5000).unwrap();
+    assert_eq!((second.start, second.end), (5000, 9000));
+    assert!(carry_in(&mut dma, &e[4..], 9000).is_none());
+}

@@ -84,7 +84,7 @@ Usage:
                                             and clean restore (opens the card; no model is
                                             loaded)
   gaudium --q4-direct-w12 <capture>       Replay a Qwen4 BF16 layer-0 projection on
-                                            stock SCAL with resident SRAM weights.
+                                            stock SCAL with SRAM and HBM weights.
                                             Requires Linux x86-64, an exclusive lease,
                                             GAUDI_CARD_OWNER, GAUDI_CARDLOCK_DIR and the
                                             pinned full-sram.json SCAL_CFG_OVERRIDE_PATH.

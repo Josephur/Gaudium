@@ -3,6 +3,7 @@
 //! tensor bytes cross the boundary. All addresses come from the live owner.
 pub(crate) mod capture;
 mod device;
+pub mod planner;
 
 use crate::synapse::recipe_cache::sha256_hex;
 use g2cf_exec::arena::{Arena, Span, SRAM_BYTES};
@@ -12,9 +13,11 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const EXPERTS: usize = 8;
+const PROGRAMS: usize = 2 * EXPERTS;
+const BANK_BYTES: u64 = (EXPERTS * MATRIX) as u64;
 const ROW: usize = 2 * K as usize;
 const OUT: usize = 2 * N as usize;
 const MATRIX: usize = ROW * N as usize;
@@ -107,6 +110,41 @@ fn transpose(source: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The only accepted data placements are the two full banks we allocated.
+/// Program indices 0..8 read SRAM, 8..16 read the corresponding HBM matrix.
+/// Both variants read and write the very same SRAM activation and result rows.
+#[derive(Clone, Copy)]
+struct Memory {
+    sram: Span,
+    pages: Span,
+    weights: Span,
+}
+
+impl Memory {
+    // TODO(rusty-bends-overhaul): The data pool cannot overlap any byte of the executable pages.
+    fn new(sram: Span, pages: Span, weights: Span) -> Result<Self, String> {
+        if sram
+            != Arena::sram(SRAM_BYTES)
+                .map_err(|e| e.to_string())?
+                .backing()
+            || pages.bytes() != PROGRAMS as u64 * PAGE
+            || weights.bytes() != BANK_BYTES
+            || [pages, weights]
+                .iter()
+                .any(|b| b.address() % PAGE != 0 || Arena::hbm(b.address(), b.bytes()).is_err())
+            || (weights.address() < pages.address() + pages.bytes()
+                && pages.address() < weights.address() + weights.bytes())
+        {
+            return Err("invalid or overlapping W12 command and weight banks".into());
+        }
+        Ok(Self {
+            sram,
+            pages,
+            weights,
+        })
+    }
+}
+
 struct Plan {
     x: Span,
     w: Span,
@@ -116,28 +154,27 @@ struct Plan {
 }
 
 // TODO(rusty-bends-overhaul): All resident tensors and guarded scratch are disjoint, with one whole page per slot.
-fn plan(sram: Span, pages: Span, index: usize) -> Result<Plan, String> {
-    let mut arena = Arena::sram(SRAM_BYTES).map_err(|e| e.to_string())?;
-    if sram != arena.backing()
-        || index >= EXPERTS
-        || pages.bytes() < PAGE * EXPERTS as u64
-        || pages.address() % PAGE != 0
-        || Arena::hbm(pages.address(), pages.bytes()).is_err()
-    {
-        return Err(
-            "W12 requires the full SRAM allocation and eight aligned shared HBM pages".into(),
-        );
+fn plan(memory: Memory, program: usize) -> Result<Plan, String> {
+    if program >= PROGRAMS {
+        return Err("W12 program out of range".into());
     }
+    let mut arena = Arena::sram(memory.sram.bytes()).map_err(|e| e.to_string())?;
+    let index = program % EXPERTS;
     let bytes = (TILE_ROWS as usize + 2) * OUT;
     let mut allocate = || -> Result<Plan, g2cf_exec::arena::Error> {
-        let bank = arena.persistent((EXPERTS * MATRIX) as u64, PAGE)?;
+        let hot = arena.persistent(BANK_BYTES, PAGE)?;
+        let bank = if program < EXPERTS {
+            hot
+        } else {
+            memory.weights
+        };
         let w = bank.subspan((index * MATRIX) as u64, MATRIX as u64)?;
         let input = arena.scratch(TILE_ROWS as u64 * ROW as u64, PAGE)?;
         let x = input.subspan(0, ROW as u64)?;
         let outputs = arena.scratch((EXPERTS * bytes) as u64, PAGE)?;
         let guarded = outputs.subspan((index * bytes) as u64, bytes as u64)?;
         let y = guarded.subspan(OUT as u64, OUT as u64)?;
-        let page = pages.subspan(index as u64 * PAGE, PAGE)?;
+        let page = memory.pages.subspan(program as u64 * PAGE, PAGE)?;
         Ok(Plan {
             x,
             w,
@@ -152,8 +189,8 @@ fn plan(sram: Span, pages: Span, index: usize) -> Result<Plan, String> {
 // TODO(rusty-bends-overhaul): Two complete engine programs, one WD and the per-engine ECB lists fit a single page.
 // Pinned G2CFirm direct MME layout, Tier A. The static and dynamic fetches
 // share the command page. A program length describes one engine.
-fn command(sram: Span, pages: Span, index: usize, signals: u32) -> Result<(Job, Vec<u8>), String> {
-    let p = plan(sram, pages, index)?;
+fn command(memory: Memory, index: usize, signals: u32) -> Result<(Job, Vec<u8>), String> {
+    let p = plan(memory, index)?;
     if signals != 4 {
         return Err(format!(
             "unexpected MME cluster contribution count {signals}"
@@ -225,72 +262,98 @@ pub fn replay(path: &Path) -> Result<(), String> {
     let data = read_capture(path)?;
     let (input, weights, expected) = tensors(&data);
     let mut dev = device::Device::open()?;
-    let sram = dev.sram();
-    let pages = dev.pages();
-    let mut projections = Vec::with_capacity(EXPERTS);
-    for i in 0..EXPERTS {
-        let p = plan(sram, pages, i)?;
-        let (job, image) = command(sram, pages, i, dev.mme_signals())?;
+    let memory = dev.memory();
+    let mut jobs = Vec::with_capacity(PROGRAMS);
+    let mut outputs = Vec::with_capacity(EXPERTS);
+    for i in 0..PROGRAMS {
+        let p = plan(memory, i)?;
+        let (job, image) = command(memory, i, dev.mme_signals())?;
         if i == 0 {
             dev.upload(p.x, input)?;
         }
-        let weight = transpose(&weights[i * MATRIX..(i + 1) * MATRIX]);
+        if i < EXPERTS {
+            outputs.push(p.guarded);
+        }
+        let j = i % EXPERTS;
+        let weight = transpose(&weights[j * MATRIX..(j + 1) * MATRIX]);
         dev.upload(p.w, &weight)?;
-        dev.upload(p.guarded, &vec![POISON; p.guarded.bytes() as usize])?;
+        if dev.download(p.w)? != weight {
+            return Err(format!("W12 weight tile {i} did not survive readback"));
+        }
         dev.upload(p.page, &image)?;
         if dev.download(p.page)? != image {
             return Err(format!("W12 command page {i} did not survive readback"));
         }
-        projections.push((p, job));
+        jobs.push(job);
     }
     let check = |dev: &mut device::Device| -> Result<(), String> {
-        for (i, (p, _)) in projections.iter().enumerate() {
-            compare(
-                i,
-                &dev.download(p.guarded)?,
-                &expected[i * OUT..(i + 1) * OUT],
-            )?;
+        for (i, &span) in outputs.iter().enumerate() {
+            compare(i, &dev.download(span)?, &expected[i * OUT..(i + 1) * OUT])?;
         }
         Ok(())
     };
-    let jobs: Vec<_> = projections.iter().map(|(_, job)| *job).collect();
-    let run = |dev: &mut device::Device, batch: bool| -> Result<(), String> {
-        for group in jobs.chunks(if batch { EXPERTS } else { 1 }) {
-            dev.compute(group)?;
+    let (hot, cold) = jobs.split_at(EXPERTS);
+    let poison = vec![POISON; outputs[0].bytes() as usize];
+    let run = |dev: &mut device::Device, batch: &[Job], group: usize| -> Result<[f64; 2], String> {
+        let mut submitted = Duration::ZERO;
+        let start = Instant::now();
+        for part in batch.chunks(group) {
+            submitted += dev.compute(part)?;
         }
-        Ok(())
+        Ok([start.elapsed(), submitted].map(|d| d.as_secs_f64() * 1e6))
     };
-    // Check both forms independently against freshly poisoned destinations.
-    for batch in [false, true] {
-        if batch {
-            for (p, _) in &projections {
-                dev.upload(p.guarded, &vec![POISON; p.guarded.bytes() as usize])?;
+    // Match A, C, the eight completion increments and publication count between
+    // placements. Poison and compare every arm separately outside the timer.
+    let arms = [(hot, 1), (hot, EXPERTS), (cold, EXPERTS)];
+    let mut timings = [[[0.0; 2]; 31]; 3];
+    for trial in 0..=31 {
+        for offset in 0..arms.len() {
+            let arm = (trial + offset) % arms.len();
+            let (batch, group) = arms[arm];
+            for &span in &outputs {
+                dev.upload(span, &poison)?;
             }
-        }
-        run(&mut dev, batch)?;
-        check(&mut dev)?;
-    }
-    let mut serial = [0.0; 31];
-    let mut batched = [0.0; 31];
-    for trial in 0..serial.len() {
-        // Alternate order, with one grant check per publication in both arms.
-        for batch in [trial % 2 == 0, trial % 2 != 0] {
-            let start = Instant::now();
-            run(&mut dev, batch)?;
-            let elapsed = start.elapsed().as_secs_f64() * 1e6;
-            if batch {
-                batched[trial] = elapsed;
-            } else {
-                serial[trial] = elapsed;
+            let us = run(&mut dev, batch, group)?;
+            check(&mut dev)?;
+            if trial != 0 {
+                timings[arm][trial - 1] = us;
             }
         }
     }
-    check(&mut dev)?;
     dev.close()?;
-    serial.sort_by(f64::total_cmp);
-    batched.sort_by(f64::total_cmp);
-    println!("PASS Qwen4 L0 W12 BF16 direct SRAM, 8 experts, 8192/8192 exact outputs, guards intact, 32 MiB weights, serial {:.3} us, batch {:.3} us (31 paired trials, medians)", serial[15],batched[15]);
+    println!("PASS Qwen4 L0 W12 BF16 direct, 8 experts, 8192/8192 exact outputs per arm, guards intact, 32 MiB weights per placement (31 rotated trials)");
+    for (label, trials) in ["SRAM serial", "SRAM batch", "HBM batch"]
+        .into_iter()
+        .zip(timings)
+    {
+        let [total, submit] = [0, 1].map(|i| {
+            let mut row = trials.map(|pair| pair[i]);
+            row.sort_by(f64::total_cmp);
+            row[row.len() / 2]
+        });
+        println!("{label} median host {total:.3} us, submit through drain {submit:.3} us");
+    }
+    let wins = timings[1]
+        .iter()
+        .zip(timings[2])
+        .filter(|(s, h)| s[1] < h[1])
+        .count();
+    println!("SRAM batch faster than HBM batch on {wins}/31 paired submit intervals");
     Ok(())
+}
+
+#[cfg(test)]
+fn test_memory() -> Memory {
+    Memory::new(
+        Arena::sram(SRAM_BYTES).unwrap().backing(),
+        Arena::hbm(0x1001_6000_5200_0000, PROGRAMS as u64 * PAGE)
+            .unwrap()
+            .backing(),
+        Arena::hbm(0x1001_6000_6000_0000, BANK_BYTES)
+            .unwrap()
+            .backing(),
+    )
+    .unwrap()
 }
 
 #[cfg(test)]
@@ -300,27 +363,41 @@ mod tests {
     #[test]
     fn addresses_are_derived_only_from_the_owned_pools() {
         let s = Arena::sram(SRAM_BYTES).unwrap().backing();
-        let pages = Arena::hbm(0x1001_6000_5200_0000, 8 * PAGE)
-            .unwrap()
-            .backing();
+        let memory = test_memory();
+        let Memory { pages, weights, .. } = memory;
         for i in 0..EXPERTS {
-            let p = plan(s, pages, i).unwrap();
+            let p = plan(memory, i).unwrap();
+            let q = plan(memory, i + EXPERTS).unwrap();
             assert!(s.contains(p.w) && s.contains(p.x) && s.contains(p.guarded));
             assert!(p.guarded.contains(p.y));
             assert!(p.w.address() + p.w.bytes() <= p.guarded.address());
             assert!(p.guarded.address() + p.guarded.bytes() <= p.x.address());
-            let (job, image) = command(s, pages, i, 4).unwrap();
+            assert_eq!((p.x, p.y, p.guarded), (q.x, q.y, q.guarded));
+            assert_eq!(
+                q.w,
+                weights.subspan((i * MATRIX) as u64, MATRIX as u64).unwrap()
+            );
+            let (job, image) = command(memory, i, 4).unwrap();
+            let (cold, cold_image) = command(memory, i + EXPERTS, 4).unwrap();
             assert_eq!(job.program, pages.address() + PAGE * i as u64);
+            assert_eq!(cold.program, job.program + PAGE * EXPERTS as u64);
             assert_eq!(job.context, Some(job.program + 2048));
             assert_eq!(job.ecb, (job.program + 2304) as u32);
             assert_eq!(image.len(), 4096);
             assert_ne!(&image[..736], &image[736..1472]);
+            assert_ne!(&image[..736], &cold_image[..736]);
+            assert_eq!(&image[1472..], &cold_image[1472..]);
         }
-        assert!(command(s, pages, EXPERTS, 4).is_err());
-        assert!(command(s, pages, 0, 2).is_err());
-        assert!(plan(pages, s, 0).is_err());
-        assert!(plan(s, pages.subspan(1, 7 * PAGE).unwrap(), 0).is_err());
-        assert!(plan(s.subspan(0, SRAM_BYTES - 2048).unwrap(), pages, 0).is_err());
+        assert!(command(memory, PROGRAMS, 4).is_err());
+        assert!(command(memory, 0, 2).is_err());
+        assert!(Memory::new(pages, s, weights).is_err());
+        assert!(Memory::new(s, pages.subspan(1, 7 * PAGE).unwrap(), weights).is_err());
+        assert!(Memory::new(s.subspan(0, SRAM_BYTES - 2048).unwrap(), pages, weights).is_err());
+        let overlap = weights
+            .subspan(BANK_BYTES - pages.bytes(), pages.bytes())
+            .unwrap();
+        assert!(Memory::new(s, overlap, weights).is_err());
+        assert!(Memory::new(s, pages, weights.subspan(0, BANK_BYTES - 1).unwrap()).is_err());
     }
 
     #[test]

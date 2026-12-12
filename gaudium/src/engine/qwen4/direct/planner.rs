@@ -1,0 +1,725 @@
+//! Host-only planning for one whole Qwen4 decode step. A level is a set of
+//! nodes whose predecessors have completed. Storage can be reused only after
+//! completing the last consuming level. No streams or physical buffers here.
+use super::super::{graphs, is_q4_weight_or_table, ModelFamily, ModelSpec, KV_CHUNK};
+use crate::synapse::ffi::SynDataType;
+use crate::synapse::graph::{GraphBuilder, NodeId, NodeIoView, TensorId, TensorView};
+use g2cf_exec::arena::{Arena, Span, CACHE_LINE, SRAM_BYTES};
+use g2cf_mme_desc::{Gemm, Input, K, N};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+type Result<T> = std::result::Result<T, String>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Allocation {
+    pub span: Span,
+    /// Inclusive lifetime, including all aliases.
+    pub first: usize,
+    pub last: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Shape {
+    pub batch: u64,
+    pub m: u64,
+    pub k: u64,
+    pub n: u64,
+    pub transpose_b: bool,
+    pub output: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tile {
+    pub node: String,
+    pub input: Span,
+    pub output: Span,
+    /// Source matrix or expert bank. Routed weights still need a live expert ID.
+    pub weight: String,
+    /// If two 512-wide projections share a row and level, pack the second
+    /// matrix after the first in N, preserving each independent reduction.
+    pub second: Option<(String, String)>,
+    pub column: u64,
+    bank_bytes: u64,
+    pub routed_slot: Option<usize>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct DecodePlan {
+    pub levels: Vec<Vec<String>>,
+    pub activations: BTreeMap<String, Allocation>,
+    pub hot: BTreeMap<String, Span>,
+    pub scratch_bytes: u64,
+    pub remaining: u64,
+    pub views: usize,
+    pub shapes: BTreeMap<Shape, usize>,
+    pub tiles: Vec<Tile>,
+    pub unsupported: BTreeMap<String, Shape>,
+    pub other_ops: BTreeMap<String, usize>,
+}
+
+impl DecodePlan {
+    /// Construct the actual single-lane graph in memory. No model data, graph
+    /// compiler, device acquisition, environment overrides or firmware required.
+    pub fn build(spec: &ModelSpec) -> Result<Self> {
+        spec.validate().map_err(|e| e.to_string())?;
+        // TODO(rusty-bends-overhaul): Only the measured trunk and attention geometry can enter this static plan.
+        let q4 = spec.qwen4.as_ref().ok_or("expected Qwen4 configuration")?;
+        if spec.family != ModelFamily::Qwen4Moe
+            || (
+                spec.gdn_k_heads,
+                spec.gdn_v_heads,
+                spec.gdn_k_dim,
+                spec.gdn_v_dim,
+                spec.gdn_conv_k,
+            ) != (16, 32, 128, 128, 4)
+            || (
+                spec.n_heads,
+                spec.n_kv_heads,
+                spec.head_dim,
+                spec.shared_expert_intermediate,
+            ) != (16, 2, 256, 512)
+            || (
+                q4.hc_count,
+                q4.hc_lowrank,
+                q4.indexer_budget,
+                q4.indexer_compress_ratio,
+            ) != (4, 256, 2048, 4)
+            || q4.ple_layer_ids != [2]
+            || q4.ple_embed_dim != 2048
+            || (0..40).any(|l| spec.is_full_attention_layer(l) != ((l + 1) % 4 == 0))
+            || !spec.moe_routed
+            || spec.has_fp8_moe()
+            || spec.fp8_weights
+            || spec.lm_head != crate::engine::lm_head::LmHeadPrecision::Bf16
+            || (
+                spec.hidden,
+                spec.n_layers,
+                spec.moe_intermediate,
+                spec.n_experts,
+                spec.experts_per_tok,
+                spec.vocab,
+            ) != (2048, 40, 512, 256, 8, 248320)
+        {
+            return Err("direct plan requires routed Qwen4-35B-A3B BF16".into());
+        }
+        let graph = graphs::build_q4_decode_step_graph_mode(spec, KV_CHUNK, 1, true, true, &[]);
+        compile(&graph)
+    }
+
+    /// Block partial execution even if an unsupported shape has few occurrences.
+    pub fn require_complete(&self) -> Result<()> {
+        if !self.unsupported.is_empty()
+            || !self.other_ops.is_empty()
+            || self.tiles.iter().any(|t| t.routed_slot.is_some())
+        {
+            return Err(format!("incomplete direct plan: {} uncovered MME nodes, {} other operations, {} dynamic routes",
+                self.unsupported.len(), self.other_ops.values().sum::<usize>(), self.tiles.iter().filter(|t|t.routed_slot.is_some()).count()));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Schedule {
+    level: Vec<usize>,
+    levels: Vec<Vec<usize>>,
+}
+
+// TODO(rusty-bends-overhaul): Every input producer and explicit control predecessor retires before use.
+fn schedule(
+    g: &GraphBuilder,
+    nodes: &[NodeIoView<'_>],
+    views: &BTreeSet<usize>,
+) -> Result<Schedule> {
+    let mut writers = BTreeMap::new();
+    for (i, node) in nodes.iter().enumerate() {
+        for t in &node.outputs {
+            if writers.insert(t.id, i).is_some() {
+                return Err(format!("multiple producers for {}", t.name));
+            }
+        }
+    }
+    let count = nodes.len();
+    let mut after = vec![BTreeSet::new(); count];
+    let mut pending = vec![0usize; count];
+    let mut edge = |from: usize, to: usize| -> Result<()> {
+        if from >= count || to >= count || from == to {
+            return Err("invalid dependency".into());
+        }
+        if after[from].insert(to) {
+            pending[to] += 1;
+        }
+        Ok(())
+    };
+    for (i, node) in nodes.iter().enumerate() {
+        for t in &node.inputs {
+            if let Some(&from) = writers.get(&t.id) {
+                edge(from, i)?;
+            } else if !t.persistent {
+                return Err(format!("no producer for {}", t.name));
+            }
+        }
+    }
+    for &(a, b) in g.direct_dependencies()? {
+        edge(a.0, b.0)?;
+    }
+    for (before, later) in g.dep_groups() {
+        for a in before {
+            for b in later {
+                edge(a.0, b.0)?;
+            }
+        }
+    }
+    let mut ready: Vec<_> = (0..count).filter(|&i| pending[i] == 0).collect();
+    let mut order = Schedule {
+        level: vec![0; count],
+        ..Default::default()
+    };
+    let mut done = 0;
+    while !ready.is_empty() {
+        ready.sort_unstable();
+        let group = std::mem::take(&mut ready);
+        for &i in &group {
+            let level = order.level[i];
+            let work = !views.contains(&i);
+            if work {
+                if order.levels.len() == level {
+                    order.levels.push(vec![]);
+                }
+                order.levels[level].push(i);
+            }
+            done += 1;
+            for &j in &after[i] {
+                order.level[j] = order.level[j].max(level + usize::from(work));
+                pending[j] -= 1;
+                if pending[j] == 0 {
+                    ready.push(j);
+                }
+            }
+        }
+    }
+    if done != count {
+        return Err("cycle in decode graph".into());
+    }
+    Ok(order)
+}
+
+// Links express child start = parent start + displacement. A reshape,
+// last-axis split and last-axis concatenation need no device copy when
+// all endpoints are private scratch and the pieces are contiguous in FCD order.
+type Links = BTreeMap<usize, Vec<(usize, i128)>>;
+
+// TODO(rusty-bends-overhaul): Every logical view covers exactly its declared byte range.
+fn connect(g: &GraphBuilder, i: usize, node: &NodeIoView<'_>, links: &mut Links) -> Result<bool> {
+    let (parent, parts) = match (node.guid, node.inputs.as_slice(), node.outputs.as_slice()) {
+        ("reshape", [a], [_]) | ("split", [a], _) => (a, node.outputs.as_slice()),
+        ("concat", _, [a]) => (a, node.inputs.as_slice()),
+        _ => return Ok(false),
+    };
+    if parent.persistent || parts.iter().any(|t| t.persistent) {
+        return Ok(false);
+    }
+    if node.guid != "reshape" {
+        let axis = g.node_attributes(NodeId(i));
+        let last = parent
+            .dims
+            .len()
+            .checked_sub(1)
+            .ok_or("missing split axis")?;
+        if axis != (last as u32).to_le_bytes()
+            || parts
+                .iter()
+                .any(|p| p.dims.len() != parent.dims.len() || p.dims[..last] != parent.dims[..last])
+        {
+            return Ok(false);
+        }
+        // hc_expand reads one source repeatedly. Its copies need distinct storage.
+        if parts.iter().map(|p| p.id).collect::<BTreeSet<_>>().len() != parts.len() {
+            return Ok(false);
+        }
+    }
+    let mut off = 0i128;
+    for t in parts {
+        if g.tensor_dtype(TensorId(parent.id)) != g.tensor_dtype(TensorId(t.id)) {
+            return Err(format!("view dtype mismatch in {}", node.name));
+        }
+        links.entry(parent.id).or_default().push((t.id, off));
+        links.entry(t.id).or_default().push((parent.id, -off));
+        off += i128::from(t.bytes);
+    }
+    if off != i128::from(parent.bytes) {
+        return Err(format!("view size mismatch in {}", node.name));
+    }
+    Ok(true)
+}
+
+struct Block<'a> {
+    first: usize,
+    last: usize,
+    bytes: u64,
+    members: Vec<(&'a str, u64, u64)>,
+    offset: u64,
+}
+
+// TODO(rusty-bends-overhaul): Alias groups stay live from the earliest write to the last reader.
+fn lifetimes<'a>(
+    nodes: &[NodeIoView<'a>],
+    order: &Schedule,
+    links: &Links,
+) -> Result<Vec<Block<'a>>> {
+    let mut uses = BTreeMap::new();
+    for (i, node) in nodes.iter().enumerate() {
+        let l = order.level[i];
+        for t in node
+            .inputs
+            .iter()
+            .chain(&node.outputs)
+            .filter(|t| !t.persistent)
+        {
+            if t.bytes == 0 || t.bytes > SRAM_BYTES {
+                return Err(format!("invalid scratch tensor {}", t.name));
+            }
+            let x = uses.entry(t.id).or_insert((t.name, t.bytes, l, l));
+            x.2 = x.2.min(l);
+            x.3 = x.3.max(l);
+        }
+    }
+    let mut blocks = vec![];
+    while let Some((&root, _)) = uses.first_key_value() {
+        let mut offsets = BTreeMap::from([(root, 0i128)]);
+        let mut q = VecDeque::from([root]);
+        while let Some(id) = q.pop_front() {
+            for &(other, delta) in links.get(&id).into_iter().flatten() {
+                let off = offsets[&id] + delta;
+                match offsets.insert(other, off) {
+                    None => q.push_back(other),
+                    Some(prev) if prev != off => return Err("inconsistent logical views".into()),
+                    _ => {}
+                }
+            }
+        }
+        let min = *offsets.values().min().unwrap();
+        let mut b = Block {
+            first: usize::MAX,
+            last: 0,
+            bytes: 0,
+            offset: 0,
+            members: vec![],
+        };
+        for (id, pos) in offsets {
+            let (name, bytes, first, last) = uses.remove(&id).ok_or("view outside scratch")?;
+            let off = u64::try_from(pos - min).map_err(|_| "view offset overflow")?;
+            b.bytes = b
+                .bytes
+                .max(off.checked_add(bytes).ok_or("view end overflow")?);
+            b.first = b.first.min(first);
+            b.last = b.last.max(last);
+            b.members.push((name, off, bytes));
+        }
+        blocks.push(b);
+    }
+    Ok(blocks)
+}
+
+// TODO(rusty-bends-overhaul): Intersecting inclusive lifetimes have disjoint cache-line-aligned storage.
+fn place(blocks: &mut [Block<'_>], capacity: u64) -> Result<u64> {
+    blocks.sort_by_key(|b| (b.first, std::cmp::Reverse(b.bytes)));
+    let mut active = Vec::<(u64, u64, usize)>::new();
+    let mut peak = 0;
+    for block in blocks {
+        active.retain(|&(_, _, last)| last >= block.first);
+        active.sort_unstable();
+        let size = block
+            .bytes
+            .checked_next_multiple_of(CACHE_LINE)
+            .ok_or("scratch alignment overflow")?;
+        let mut start = 0u64;
+        for &(lo, hi, _) in &active {
+            if lo - start >= size {
+                break;
+            }
+            start = hi;
+        }
+        let end = start
+            .checked_add(size)
+            .filter(|&x| x <= capacity)
+            .ok_or("live scratch exceeds SRAM")?;
+        active.push((start, end, block.last));
+        block.offset = start;
+        peak = peak.max(end);
+    }
+    Ok(peak)
+}
+
+// Small, repeated projections first. The graph determines sizes, including
+// BF16 BA and FP32 norms. Never pin a sentinel slice as an expert bank.
+fn priority(name: &str) -> Option<u8> {
+    if !is_q4_weight_or_table(name) {
+        return None;
+    }
+    let suffix = super::super::split_layer(name).map_or(name, |(_, s)| s);
+    match suffix {
+        "ahc_W_inj" | "mhc_W_inj" => Some(0),
+        "W_ba" => Some(1),
+        "W_sgate" | "ahc_norm_w" | "mhc_norm_w" | "F_hc_norm_w" | "norm_w" | "qn_w" | "kn_w"
+        | "iqn_w" | "ikn_w" | "ple_nk_w" | "ple_nq_w" | "ple_nc_w" => Some(2),
+        "W_router" => Some(3),
+        _ => None,
+    }
+}
+
+fn compile(g: &GraphBuilder) -> Result<DecodePlan> {
+    let nodes = g.node_io_views();
+
+    let mut links = Links::new();
+    let mut views = BTreeSet::new();
+    let mut weights = BTreeMap::new();
+    for (i, node) in nodes.iter().enumerate() {
+        if connect(g, i, node, &mut links)? {
+            views.insert(i);
+        }
+        for t in node.inputs.iter().filter(|t| t.persistent) {
+            if let Some(priority) = priority(t.name) {
+                weights.insert(
+                    (
+                        priority,
+                        super::super::split_layer(t.name).map(|x| x.0),
+                        t.name,
+                    ),
+                    t.bytes,
+                );
+            }
+        }
+    }
+    let order = schedule(g, &nodes, &views)?;
+    let mut matrices = BTreeMap::new();
+    for (i, node) in nodes.iter().enumerate() {
+        if matches!(node.guid, "gemm" | "batch_gemm") {
+            matrices.insert(i, geometry(g, i, node)?);
+        }
+    }
+    // Both halves must be ready together, use identical A and have
+    // independent, private result rows. Column order is graph order.
+    // TODO(rusty-bends-overhaul): Paired outputs have disjoint contiguous spans and identical dependency levels.
+    let mut halves = BTreeMap::<(usize, usize), usize>::new();
+    let mut pairs = BTreeMap::new();
+    let mut seconds = BTreeSet::new();
+    for (&i, shape) in &matrices {
+        let node = &nodes[i];
+        let (a, b, c) = (&node.inputs[0], &node.inputs[1], &node.outputs[0]);
+        if (
+            shape.m,
+            shape.k,
+            shape.batch,
+            shape.n,
+            shape.transpose_b,
+            shape.output,
+        ) != (1, u64::from(K), 1, u64::from(N / 2), true, "bf16")
+            || a.persistent
+            || !b.persistent
+            || c.persistent
+            || links.contains_key(&c.id)
+            || !is_q4_weight_or_table(b.name)
+        {
+            continue;
+        }
+        let key = (a.id, order.level[i]);
+        if let Some(j) = halves.remove(&key) {
+            let left = &nodes[j].outputs[0];
+            let delta = i128::from(left.bytes);
+            links.entry(left.id).or_default().push((c.id, delta));
+            links.entry(c.id).or_default().push((left.id, -delta));
+            pairs.insert(j, i);
+            seconds.insert(i);
+        } else {
+            halves.insert(key, i);
+        }
+    }
+    let mut arena = Arena::sram(SRAM_BYTES).map_err(|e| e.to_string())?;
+    let mut blocks = lifetimes(&nodes, &order, &links)?;
+    let scratch_bytes = place(&mut blocks, arena.remaining())?;
+    let mut hot = BTreeMap::new();
+    // TODO(rusty-bends-overhaul): The hot prefix leaves room for the entire aligned scratch slab.
+    for ((_, _, name), bytes) in weights {
+        let size = bytes
+            .checked_next_multiple_of(CACHE_LINE)
+            .ok_or("hot alignment overflow")?;
+        if size <= arena.remaining() - scratch_bytes {
+            let span = arena
+                .persistent(size, CACHE_LINE)
+                .and_then(|s| s.subspan(0, bytes))
+                .map_err(|e| e.to_string())?;
+            hot.insert(name.to_owned(), span);
+        }
+    }
+    let scratch = arena
+        .scratch(scratch_bytes, CACHE_LINE)
+        .map_err(|e| e.to_string())?;
+    let mut activations = BTreeMap::new();
+    for b in blocks {
+        let range = scratch
+            .subspan(b.offset, b.bytes)
+            .map_err(|e| e.to_string())?;
+        for (name, off, bytes) in b.members {
+            let span = range.subspan(off, bytes).map_err(|e| e.to_string())?;
+            if activations
+                .insert(
+                    name.to_owned(),
+                    Allocation {
+                        span,
+                        first: b.first,
+                        last: b.last,
+                    },
+                )
+                .is_some()
+            {
+                return Err(format!("ambiguous tensor {name}"));
+            }
+        }
+    }
+    let mut plan = DecodePlan {
+        levels: order
+            .levels
+            .iter()
+            .map(|group| {
+                group
+                    .iter()
+                    .filter(|i| !seconds.contains(i))
+                    .map(|&i| nodes[i].name.to_owned())
+                    .collect()
+            })
+            .collect(),
+        activations,
+        hot,
+        scratch_bytes,
+        remaining: arena.remaining(),
+        views: views.len(),
+        shapes: BTreeMap::new(),
+        tiles: vec![],
+        unsupported: BTreeMap::new(),
+        other_ops: BTreeMap::new(),
+    };
+    for (i, node) in nodes.iter().enumerate() {
+        if views.contains(&i) {
+            continue;
+        }
+        if !matches!(node.guid, "gemm" | "batch_gemm") {
+            *plan.other_ops.entry(node.guid.to_owned()).or_default() += 1;
+            continue;
+        }
+        let shape = matrices.remove(&i).ok_or("missing GEMM geometry")?;
+        *plan.shapes.entry(shape.clone()).or_default() += 1;
+        if seconds.contains(&i) {
+            continue;
+        }
+        let right = pairs.get(&i).map(|&j| &nodes[j]);
+        if !plan.lower(node, &shape, right, scratch)? {
+            plan.unsupported.insert(node.name.to_owned(), shape);
+        }
+    }
+    Ok(plan)
+}
+
+// TODO(rusty-bends-overhaul): Validate A/B/C in FCD order before using the declared transpose flags.
+fn geometry(g: &GraphBuilder, i: usize, node: &NodeIoView<'_>) -> Result<Shape> {
+    let ([a, b], [c]) = (node.inputs.as_slice(), node.outputs.as_slice()) else {
+        return Err("unexpected GEMM arity".into());
+    };
+    let ty = |t: &TensorView<'_>| g.tensor_dtype(TensorId(t.id));
+    let transpose_b = match g.node_attributes(NodeId(i)) {
+        [0, x @ 0..=1] => *x != 0,
+        _ => return Err(format!("unsupported GEMM parameters at {}", node.name)),
+    };
+    let output = match ty(c) {
+        SynDataType::Bf16 => "bf16",
+        SynDataType::Float => "f32",
+        _ => return Err("unexpected GEMM output dtype".into()),
+    };
+    let rows = |t: &TensorView<'_>| -> Result<(u64, u64, u64)> {
+        match (node.guid, t.dims) {
+            ("gemm", [x, y]) => Ok((*x, *y, 1)),
+            ("batch_gemm", [x, y, z]) => Ok((*x, *y, *z)),
+            _ => Err(format!("unsupported matrix dimensions at {}", node.name)),
+        }
+    };
+    let (k, m, batch) = rows(a)?;
+    let (n, cm, cb) = rows(c)?;
+    let want = if transpose_b {
+        (k, n, batch)
+    } else {
+        (n, k, batch)
+    };
+    if ty(a) != SynDataType::Bf16
+        || ty(b) != SynDataType::Bf16
+        || [k, m, batch, n].contains(&0)
+        || (m, batch) != (cm, cb)
+        || rows(b)? != want
+    {
+        return Err(format!("inconsistent GEMM at {}", node.name));
+    }
+    Ok(Shape {
+        batch,
+        m,
+        k,
+        n,
+        transpose_b,
+        output,
+    })
+}
+
+impl DecodePlan {
+    // TODO(rusty-bends-overhaul): Each tile covers whole dot products, partitions N exactly and never splits K.
+    fn lower(
+        &mut self,
+        node: &NodeIoView<'_>,
+        shape: &Shape,
+        right: Option<&NodeIoView<'_>>,
+        scratch: Span,
+    ) -> Result<bool> {
+        let a = &node.inputs[0];
+        let b = &node.inputs[1];
+        let c = &node.outputs[0];
+        let width = if right.is_some() {
+            2 * shape.n
+        } else {
+            shape.n
+        };
+        if (
+            shape.m,
+            shape.k,
+            shape.batch,
+            shape.transpose_b,
+            shape.output,
+        ) != (1, u64::from(K), 1, true, "bf16")
+            || width % u64::from(N) != 0
+            || a.persistent
+            || !b.persistent
+            || c.persistent
+        {
+            return Ok(false);
+        }
+        let (weight, routed_slot) = if let Some(bank) = b.name.strip_suffix("_s0") {
+            let (layer, part) =
+                super::super::split_layer(bank).ok_or("invalid expert bank name")?;
+            let slot = node
+                .name
+                .strip_prefix(&format!("L{layer}_mw_w12_"))
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|&v| v < super::EXPERTS)
+                .ok_or("invalid routed slot")?;
+            if part != "EW12" || shape.n != u64::from(N) {
+                return Err("unsupported routed product".into());
+            }
+            (bank, Some(slot))
+        } else {
+            (b.name, None)
+        };
+        let input = self.activations[a.name].span;
+        let mut output = self.activations[c.name].span;
+        let mut second = None;
+        if let Some(other) = right {
+            let next = self.activations[other.outputs[0].name].span;
+            if output.address() + output.bytes() != next.address() || next.bytes() != output.bytes()
+            {
+                return Err("noncontiguous paired outputs".into());
+            }
+            output = scratch
+                .subspan(output.address() - scratch.address(), 2 * output.bytes())
+                .map_err(|e| e.to_string())?;
+            second = Some((other.name.to_owned(), other.inputs[1].name.to_owned()));
+        }
+        let bank_bytes = if routed_slot.is_some() {
+            256 * super::MATRIX as u64
+        } else {
+            width * 2 * shape.k
+        };
+        for column in (0..width).step_by(N as usize) {
+            self.tiles.push(Tile {
+                node: node.name.to_owned(),
+                input,
+                output: output
+                    .subspan(column * 2, 2 * u64::from(N))
+                    .map_err(|e| e.to_string())?,
+                weight: weight.to_owned(),
+                second: second.clone(),
+                column,
+                routed_slot,
+                bank_bytes,
+            });
+        }
+        Ok(true)
+    }
+}
+
+impl Tile {
+    /// Transform complete BF16 row-major weight rows without changing any
+    /// bits. For a routed tile, source is one expert selected by the uploader.
+    // TODO(rusty-bends-overhaul): Packed N slices preserve every BF16 input bit, including signed zero.
+    pub fn pack(&self, source: &[u8], second: Option<&[u8]>) -> Result<Vec<u8>> {
+        let size = super::MATRIX;
+        if self.second.is_some() {
+            let second = second.ok_or("missing second matrix")?;
+            if source.len() != size / 2 || second.len() != size / 2 {
+                return Err("invalid half-width matrices".into());
+            }
+            return Ok(super::transpose(&[source, second].concat()));
+        }
+        let want = if self.routed_slot.is_some() {
+            size
+        } else {
+            self.bank_bytes as usize
+        };
+        if source.len() != want || second.is_some() {
+            return Err("incorrect matrix extent".into());
+        }
+        let start = (self.column as usize)
+            .checked_mul(super::ROW)
+            .ok_or("weight tile overflow")?;
+        let tile = source
+            .get(start..)
+            .and_then(|s| s.get(..size))
+            .ok_or("weight tile outside matrix")?;
+        Ok(super::transpose(tile))
+    }
+
+    /// Bind an already transposed tile in a planned HBM bank. Each 1,024-column
+    /// group occupies a separate K-by-N block, never a strided view of a wide B.
+    /// The caller supplies the matching layer's eight distinct expert IDs in Wave order.
+    // TODO(rusty-bends-overhaul): Sentinel zero never substitutes for an unbound route.
+    pub fn bind(&self, bank: Span, route: Option<&[u32; super::EXPERTS]>) -> Result<Gemm> {
+        Arena::hbm(bank.address(), bank.bytes()).map_err(|e| e.to_string())?;
+        if bank.bytes() != self.bank_bytes {
+            return Err("wrong weight bank extent".into());
+        }
+        let size = super::MATRIX as u64;
+        let index = match (self.routed_slot, route) {
+            (None, None) if self.column % u64::from(N) == 0 => self.column / u64::from(N),
+            (Some(slot), Some(ids))
+                if slot < ids.len()
+                    && bank.bytes() == 256 * size
+                    && ids.iter().all(|&i| i < 256)
+                    && ids.iter().collect::<BTreeSet<_>>().len() == ids.len() =>
+            {
+                u64::from(ids[slot])
+            }
+            _ => return Err("missing or inconsistent weight binding".into()),
+        };
+        let b = bank
+            .subspan(index.checked_mul(size).ok_or("tile offset overflow")?, size)
+            .map_err(|e| e.to_string())?;
+        if self.input.bytes() != super::ROW as u64 || self.output.bytes() != super::OUT as u64 {
+            return Err("invalid tile buffers".into());
+        }
+        Gemm::new(
+            1,
+            Input::Bf16,
+            self.input.address(),
+            b.address(),
+            self.output.address(),
+        )
+        .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests;

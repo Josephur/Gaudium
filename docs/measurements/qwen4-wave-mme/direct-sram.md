@@ -5,7 +5,39 @@ Gaudi 2 HL-225. This prototype can replay that projection without loading
 `libSynapse.so`. Generation still uses Synapse. There is no Direct-SCAL token
 rate, layer-to-layer handoff or measured reduction in full-step bubbles yet.
 
-## Measurements
+## Paired SRAM and HBM comparison
+
+Tier A on the same HL-225, December 12, 2026, Indianapolis (EST).
+A fresh BF16 K=0 capture reproduced the original payload digest and all
+128 output IDs of the JSON reference below. Two independent Direct-SCAL
+processes replayed that capture under separate exclusive card leases.
+Each process warmed up once, then rotated the first arm across 31 trials.
+All three arms read the same input and used the same guarded SRAM
+destinations. Only the placement of the 32 MiB weight bank differs
+between the two batched arms. All 16 program pages and weight tiles
+passed independent readback. The process poisoned the destinations
+before **each** arm and checked all 8,192 BF16 results, unused rows and
+guards afterward. Every check passed. The private capture was removed
+after the second replay.
+
+| Publication and weight placement | Host µs, run 1 | Host µs, run 2 | Submit to drain µs, run 1 | Submit to drain µs, run 2 |
+|:--|--:|--:|--:|--:|
+| Eight separate, SRAM | 181.236 | 182.149 | 129.035 | 129.328 |
+| One batch, SRAM | 44.805 | 44.536 | 37.231 | 37.051 |
+| One batch, HBM | 53.402 | 53.532 | 45.858 | 45.988 |
+
+Medians are over 31 trials in each process. The host clock includes lease
+validation, command preparation and completion. The inner clock starts
+immediately before submission and ends on observed completion. In the
+serial arm the inner clock sums eight such intervals per trial. Both
+exclude one-time setup, poisoning and readback. SRAM won all 62 paired
+batch submit intervals. It reduced median host time by 16.1% and 16.8%
+versus HBM in the two runs. This is a placement benefit for one projection.
+The 37 µs submit interval still includes submission and synchronization.
+Comparing it directly to the 15.957 µs device interval below would mix clocks.
+There is no complete direct device trace or token throughput measurement.
+
+## Original SRAM measurement
 
 Tier A, December 12, 2026, Indianapolis (EST). The reference was Qwen4-35B-A3B
 at Gaudium `3562dd64`, B=1, K=0, context 4,096, prefill tile 64, NVMe PLE,
@@ -45,7 +77,7 @@ unchanged guards and unused rows, before timing and after the timing loop.
 The second process reproduced the result. The two runs use the same input.
 They check neither other layers nor end-to-end direct token identity.
 
-### Full-step reference
+## Full-step reference
 
 | Device span | MME | TPC | Compute union | Neither | All-engine idle | W12 across 40 layers | W3 across 40 layers |
 |--:|--:|--:|--:|--:|--:|--:|--:|
@@ -72,13 +104,17 @@ data. Keep it private, outside the source tree, and delete it after replay.
 The replay process checks size, version, checksum and finiteness before
 opening the card. No device addresses or commands come from the file.
 The process validates the pinned SDK, lease, stock configuration, cluster,
-completion queues and allocations. The SRAM arena reserves 32 MiB for
+completion queues and allocations. The paired test uses the G2CFirm crates at
+`44437fa45deaa6ace04d1744fd5d73a56a126265`. The SRAM arena reserves 32 MiB for
 eight K=2,048 by N=1,024 matrices, 2 MiB for input scratch and 8.03125 MiB
 for guarded output tiles. Transposition preserves every BF16 bit. Only the
-first input and output row of each product is live. Eight 4 KiB HBM pages
-hold the programs, contexts and ECBs. Each page must match a fresh readback
-before use. Each ordered barrier gets four MME contributions. The batch
-waits for eight completion increments before readback or teardown.
+first input and output row of each product is live. The paired test allocates a
+second 32 MiB bank in global HBM, separate from the sixteen 4 KiB pages
+that hold programs, contexts and ECBs in shared HBM. Each page must match a fresh
+readback before use. A batch must contain all eight verified jobs from one
+placement in order. The two placements share the same input and outputs.
+Each ordered barrier gets four MME contributions. The batch waits for eight
+completion increments before readback or teardown.
 
 ## Reproduction
 
@@ -99,12 +135,63 @@ gaudi-card run --owner dev/q4-replay --lease 30 --wait 240 -- \
   env SCAL_CFG_OVERRIDE_PATH="$FULL_SRAM_PATCH" gaudium --q4-direct-w12 "$CAPTURE"
 ```
 
-The pinned descriptor constructor supports this contiguous K and N. A BF16
-single-row Wave graph census found 1,235 GEMMs plus 20 batch GEMMs and
-18 shape combinations. The 320 routed W12 products fit after transposition.
-The W3 and shared down projections alone require 360 K=512, N=2,048 products.
-A full executor needs additional audited shapes, the real TPC kernels and
-their dependencies, cache and recurrent state updates, and an SRAM lifetime
-plan across layers. The pinned runtime's standalone examples use fixed work
-items. The implementation refuses unsupported capture configurations and
-keeps replay separate from generation.
+## Whole-step plan and remaining work
+
+From the Rust crate, run the following offline with the checkpoint metadata.
+The TSV argument is optional. When supplied it needs the matching profiler
+log at the same path with a `.log` suffix.
+
+```sh
+cargo run --locked --example q4_direct_plan -- "$MODEL/config.json" "$PROFILE_TSV"
+cargo test --locked --example q4_direct_plan
+```
+
+The planner builds the real B=1, K=0 BF16 Wave graph, indexes data and
+explicit dependencies, and assigns 3,466 source nodes to 1,003 dependency
+levels, including 1,520 logical views. Contiguous views share storage.
+Repeated expansion needs distinct storage. A block lives until the last
+reader of any alias finishes. This includes all 40 layers and their
+activation handoffs. The planner refuses explicit execution orders that
+it cannot preserve.
+
+The following is an offline 48 MiB layout independent of the one-projection
+test. Hot weights are selected in a deterministic order. This proves capacity
+for this schedule. The selections have yet to be tested for full-step speed.
+
+| Reservation | Tensors | Bytes |
+|:--|--:|--:|
+| HC injection | 80 | 5,242,880 |
+| Padded GDN BA | 30 | 15,728,640 |
+| Norms and shared gates | 194 | 1,586,176 |
+| Routers, layer order | 22 | 23,068,672 |
+| Reused activation scratch | 4,434 | 4,657,792 |
+| Unallocated | | 47,488 |
+| Total | | 50,331,648 |
+
+Of 1,235 GEMMs and 20 batch GEMMs, 460 source nodes can be represented as
+810 checked K=2,048, N=1,024 tiles. Of these tiles, 440 split wide outputs
+along N, 50 combine pairs of 512-wide outputs sharing an input and level,
+and 320 are routed gate/up products. The packing tests preserve BF16 bits
+and column order without splitting a dot product. Host tests construct both
+engines' descriptors for each tile. A routed tile needs a validated expert
+selection. Partial schedules fail the completeness check before execution.
+
+The same 16-step reference trace shows which missing shapes matter.
+Exposed time is the reduction in the measured all-engine union when the
+events of that class are removed. This measures overlap in the reference
+and cannot predict a new schedule's latency.
+
+| M=1 BF16 matrix | Products per step | Median union, µs | Median exposed, µs |
+|:--|--:|--:|--:|
+| K=512 N=2,048 | 360 | 568.111 | 500.846 |
+| K=8,192 N=256 | 81 | 498.941 | 498.941 |
+| K=2,048 N=248,320 | 1 | 433.793 | 433.793 |
+| K=4,096 N=2,048 | 40 | 352.522 | 352.522 |
+
+Full direct execution still lacks 795 matrix nodes and 691 other operations.
+The pinned MME constructor has fixed K and N. The TPC interface authenticates
+one fixed copy program. See [additional geometry](https://github.com/Josephur/G2CFirm/issues/9)
+and [dependent TPC execution](https://github.com/Josephur/G2CFirm/issues/10).
+After these interfaces are available the engine still needs actual kernel
+bindings, route publication, dependencies, cache and recurrent state updates,
+sampling and full-step silicon verification. Generation stays on Synapse.

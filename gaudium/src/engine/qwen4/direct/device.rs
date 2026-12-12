@@ -3,7 +3,7 @@
 //! HCL 11f9114 dependencies/scal/scal.h. Stream geometry and ordering follow
 //! the Tier A Direct SCAL results in G2CFirm 47989d3.
 
-use super::{EXPERTS, PAGE};
+use super::{Memory, BANK_BYTES, EXPERTS, PAGE, PROGRAMS};
 use g2cf_exec::arena::{Arena, Span, SRAM_BYTES};
 use g2cf_exec::packets::{Ccb, Completion, Direction, Job, Transfer};
 use g2cf_exec::scal::{
@@ -14,7 +14,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::{fence, AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const RING: usize = 64 << 10;
 const STAGE: usize = 4 << 20;
@@ -89,8 +89,15 @@ struct Buffer {
     size: u64,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Pool {
+    Host,
+    Command,
+    Weights,
+}
+
 // TODO(rusty-bends-overhaul): An allocation fits its pool at the same offset in both address spaces.
-fn validate_buffer(pool: PoolInfo, b: Buffer, align: u64, host: bool) -> Result<()> {
+fn validate_buffer(pool: PoolInfo, b: Buffer, align: u64, kind: Pool) -> Result<()> {
     let va = b.info.device_address;
     let off = va
         .checked_sub(pool.device_base_address)
@@ -104,7 +111,7 @@ fn validate_buffer(pool: PoolInfo, b: Buffer, align: u64, host: bool) -> Result<
     {
         return Err("unaligned or out-of-pool SCAL allocation".into());
     }
-    if host {
+    if kind == Pool::Host {
         let cpu = b.info.host_address as usize;
         if pool.host_base_address.is_null()
             || cpu == 0
@@ -115,6 +122,10 @@ fn validate_buffer(pool: PoolInfo, b: Buffer, align: u64, host: bool) -> Result<
         }
     } else {
         Arena::hbm(va, b.size).map_err(error)?;
+        // Only the command pages are dereferenced through an ARC core address.
+        if kind == Pool::Weights {
+            return Ok(());
+        }
         let core = b.info.core_address;
         if core == 0
             || core != va as u32
@@ -220,8 +231,12 @@ impl Context {
         Ok(result)
     }
 
-    fn allocate(&mut self, host: bool, size: u64, align: u64) -> Result<Buffer> {
-        let name = if host { c"host_shared" } else { c"hbm_shared" };
+    fn allocate(&mut self, kind: Pool, size: u64, align: u64) -> Result<Buffer> {
+        let name = match kind {
+            Pool::Host => c"host_shared",
+            Pool::Command => c"hbm_shared",
+            Pool::Weights => c"global_hbm",
+        };
         let pool = self.lookup(self.api.scal_get_pool_handle_by_name, name)?;
         let mut p = PoolInfo::default();
         let mut b = Buffer {
@@ -252,7 +267,7 @@ impl Context {
         if b.info.pool != pool {
             return Err("SCAL returned an allocation from a different pool".into());
         }
-        validate_buffer(p, b, align, host)?;
+        validate_buffer(p, b, align, kind)?;
         Ok(b)
     }
 
@@ -409,7 +424,7 @@ impl Queue {
         if !alignment.is_power_of_two() || alignment as usize > RING {
             return Err("unsupported SCAL ring alignment".into());
         }
-        let ring = ctx.allocate(true, RING as u64, RING as u64)?;
+        let ring = ctx.allocate(Pool::Host, RING as u64, RING as u64)?;
         let mut info = StreamInfo::default();
         let mut cg = CompletionGroupInfoV3::default();
         // SAFETY: ring stays pinned. Query stream alignment only after binding
@@ -439,6 +454,8 @@ impl Queue {
         })
     }
 
+    /// Host interval from the PI submission through the final observed
+    /// completion. Excludes the lease check and CCB preparation.
     fn run(
         &mut self,
         ctx: &mut Context,
@@ -447,7 +464,7 @@ impl Queue {
             &mut Ccb,
             Completion,
         ) -> std::result::Result<(), g2cf_exec::packets::PacketError>,
-    ) -> Result<()> {
+    ) -> Result<Duration> {
         ctx.lease.verify()?;
         if ctx.pending.is_some() {
             return Err("previous SCAL submission still outstanding".into());
@@ -467,6 +484,7 @@ impl Queue {
             ptr::copy_nonoverlapping(src.add(first), ring, n - first);
         }
         fence(Ordering::SeqCst);
+        let submitted = Instant::now();
         // SAFETY: one aligned PI publication to the bound ring. No fallible
         // operations after a successful publish until ctx owns its target.
         check("stream submit", unsafe {
@@ -475,7 +493,8 @@ impl Queue {
         ctx.pending = Some((self.group, target));
         self.pi = next;
         self.counter = target;
-        ctx.drain()
+        ctx.drain()?;
+        Ok(submitted.elapsed())
     }
 }
 
@@ -492,7 +511,7 @@ fn page_index(pages: Span, span: Span) -> Result<usize> {
         return Err("expected one owned, aligned EW12 command page".into());
     }
     let index = ((span.address() - pages.address()) / PAGE) as usize;
-    if index >= EXPERTS {
+    if index >= PROGRAMS {
         return Err("EW12 command index out of range".into());
     }
     Ok(index)
@@ -511,14 +530,25 @@ fn matches_job(state: PageState, j: Job) -> bool {
         && j.per_engine == want.per_engine
 }
 
+// TODO(rusty-bends-overhaul): One publication targets either a single known job
+// or a full ordered bank. Mixing placements could overwrite an earlier output.
+fn verified_batch(state: &[PageState; PROGRAMS], jobs: &[Job]) -> bool {
+    match jobs {
+        [job] => state.iter().any(|&s| matches_job(s, *job)),
+        group if group.len() == EXPERTS => state
+            .chunks_exact(EXPERTS)
+            .any(|bank| bank.iter().zip(group).all(|(&s, &j)| matches_job(s, j))),
+        _ => false,
+    }
+}
+
 pub(super) struct Device {
     ctx: Context,
     queues: [Queue; 3],
     staging: Buffer,
-    sram: Span,
-    pages: Span,
+    memory: Memory,
     signals: u32,
-    state: [PageState; EXPERTS],
+    state: [PageState; PROGRAMS],
 }
 
 impl Device {
@@ -548,8 +578,12 @@ impl Device {
             Queue::create(&mut ctx, c"pdma_tx0", c"pdma_tx_completion_queue0", 6)?,
             Queue::create(&mut ctx, c"pdma_rx0", c"pdma_rx_completion_queue0", 3)?,
         ];
-        let staging = ctx.allocate(true, STAGE as u64, PAGE)?;
-        let commands = ctx.allocate(false, EXPERTS as u64 * PAGE, PAGE)?;
+        let staging = ctx.allocate(Pool::Host, STAGE as u64, PAGE)?;
+        let commands = ctx.allocate(Pool::Command, PROGRAMS as u64 * PAGE, PAGE)?;
+        let weights = ctx.allocate(Pool::Weights, BANK_BYTES, PAGE)?;
+        let weights = Arena::hbm(weights.info.device_address, weights.size)
+            .map_err(error)?
+            .backing();
         let pages = Arena::hbm(commands.info.device_address, commands.size)
             .map_err(error)?
             .backing();
@@ -557,18 +591,14 @@ impl Device {
             ctx,
             queues,
             staging,
-            sram,
-            pages,
+            memory: Memory::new(sram, pages, weights)?,
             signals: cluster.num_completions,
-            state: [PageState::Empty; EXPERTS],
+            state: [PageState::Empty; PROGRAMS],
         })
     }
 
-    pub(super) fn sram(&self) -> Span {
-        self.sram
-    }
-    pub(super) fn pages(&self) -> Span {
-        self.pages
+    pub(super) fn memory(&self) -> Memory {
+        self.memory
     }
     pub(super) fn mme_signals(&self) -> u32 {
         self.signals
@@ -578,12 +608,12 @@ impl Device {
         if dst.bytes() != data.len() as u64 {
             return Err("EW12 upload length mismatch".into());
         }
-        let page = if self.sram.contains(dst) {
+        let page = if self.memory.sram.contains(dst) || self.memory.weights.contains(dst) {
             None
         } else {
-            let i = page_index(self.pages, dst)?;
+            let i = page_index(self.memory.pages, dst)?;
             self.state[i] = PageState::Empty;
-            let (_, expected) = super::command(self.sram, self.pages, i, self.signals)?;
+            let (_, expected) = super::command(self.memory, i, self.signals)?;
             if expected != data {
                 return Err("refusing unrecognized EW12 command bytes".into());
             }
@@ -614,10 +644,10 @@ impl Device {
     }
 
     pub(super) fn download(&mut self, src: Span) -> Result<Vec<u8>> {
-        let page = if self.sram.contains(src) {
+        let page = if self.memory.sram.contains(src) || self.memory.weights.contains(src) {
             None
         } else {
-            let i = page_index(self.pages, src)?;
+            let i = page_index(self.memory.pages, src)?;
             if matches!(self.state[i], PageState::Empty) {
                 return Err("EW12 command page has not been written".into());
             }
@@ -642,7 +672,7 @@ impl Device {
             unsafe { ptr::copy_nonoverlapping(stage, chunk.as_mut_ptr(), chunk.len()) };
         }
         if let Some(i) = page {
-            let (job, expected) = super::command(self.sram, self.pages, i, self.signals)?;
+            let (job, expected) = super::command(self.memory, i, self.signals)?;
             if out != expected {
                 self.state[i] = PageState::Empty;
                 return Err(format!("EW12 command page {i} failed readback"));
@@ -654,17 +684,8 @@ impl Device {
 
     /// Each expert has its own destination, program page and outer barrier.
     /// The eight-barrier form publishes once and waits for the final ordered credit.
-    pub(super) fn compute(&mut self, jobs: &[Job]) -> Result<()> {
-        if jobs.is_empty()
-            || jobs.len() > EXPERTS
-            || jobs.iter().enumerate().any(|(i, &job)| {
-                if jobs.len() == 1 {
-                    !self.state.iter().any(|&s| matches_job(s, job))
-                } else {
-                    !matches_job(self.state[i], job)
-                }
-            })
-        {
+    pub(super) fn compute(&mut self, jobs: &[Job]) -> Result<Duration> {
+        if !verified_batch(&self.state, jobs) {
             return Err("EW12 batch requires a verified command page per expert".into());
         }
         self.queues[0].run(&mut self.ctx, jobs.len(), |ccb, cg| {
@@ -742,9 +763,9 @@ mod tests {
             handle: ptr::null_mut(),
             size: PAGE,
         };
-        validate_buffer(pool, b, PAGE, false).unwrap();
-        assert!(validate_buffer(pool, b, PAGE, true).is_err());
-        assert!(validate_buffer(pool, b, PAGE * 2, false).is_err());
+        validate_buffer(pool, b, PAGE, Pool::Command).unwrap();
+        assert!(validate_buffer(pool, b, PAGE, Pool::Host).is_err());
+        assert!(validate_buffer(pool, b, PAGE * 2, Pool::Command).is_err());
         assert!(validate_buffer(
             pool,
             Buffer {
@@ -752,11 +773,22 @@ mod tests {
                 ..b
             },
             PAGE,
-            false
+            Pool::Command
         )
         .is_err());
         b.info.core_address += 4;
-        assert!(validate_buffer(pool, b, PAGE, false).is_err());
+        validate_buffer(pool, b, PAGE, Pool::Weights).unwrap();
+        assert!(validate_buffer(
+            pool,
+            Buffer {
+                size: PAGE + 1,
+                ..b
+            },
+            PAGE,
+            Pool::Weights
+        )
+        .is_err());
+        assert!(validate_buffer(pool, b, PAGE, Pool::Command).is_err());
     }
 
     #[test]
@@ -802,11 +834,26 @@ mod tests {
     }
 
     #[test]
+    fn batch_requires_one_complete_verified_bank() {
+        let memory = super::super::test_memory();
+        let jobs: [Job; PROGRAMS] =
+            std::array::from_fn(|i| super::super::command(memory, i, 4).unwrap().0);
+        let mut state = jobs.map(PageState::Verified);
+        assert!(verified_batch(&state, &jobs[..EXPERTS]));
+        assert!(verified_batch(&state, &jobs[EXPERTS..]));
+        assert!(verified_batch(&state, &jobs[PROGRAMS - 1..]));
+        assert!(!verified_batch(&state, &[]));
+        assert!(!verified_batch(&state, &jobs[..2]));
+        assert!(!verified_batch(&state, &jobs[1..=EXPERTS]));
+        assert!(!verified_batch(&state, &jobs));
+        state[EXPERTS] = PageState::Written;
+        assert!(!verified_batch(&state, &jobs[EXPERTS..]));
+    }
+
+    #[test]
     fn job_requires_matching_verified_page_and_all_fields() {
-        let pages = Arena::hbm(0x1001_6000_5200_0000, 8 * PAGE)
-            .unwrap()
-            .backing();
-        let sram = Arena::sram(SRAM_BYTES).unwrap().backing();
+        let memory = super::super::test_memory();
+        let Memory { pages, sram, .. } = memory;
         assert_eq!(
             page_index(pages, pages.subspan(7 * PAGE, PAGE).unwrap()).unwrap(),
             7
@@ -814,7 +861,7 @@ mod tests {
         assert!(page_index(pages, pages.subspan(1, PAGE).unwrap()).is_err());
         assert!(page_index(pages, pages).is_err());
         assert!(page_index(pages, sram.subspan(0, PAGE).unwrap()).is_err());
-        let (j, _) = super::super::command(sram, pages, 0, 4).unwrap();
+        let (j, _) = super::super::command(memory, 0, 4).unwrap();
         let valid = PageState::Verified(j);
         assert!(!matches_job(PageState::Empty, j));
         assert!(!matches_job(PageState::Written, j));
