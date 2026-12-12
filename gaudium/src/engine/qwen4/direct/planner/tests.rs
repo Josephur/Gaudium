@@ -445,8 +445,8 @@ fn attention_planes_preserve_graph_layout_and_all_fp32_bytes() {
 #[test]
 fn resident_dags_own_all_live_outputs_until_drain() {
     let (p, g) = DecodePlan::resident(&spec_35b()).unwrap();
-    let order = publications(&g, &g.node_io_views()).unwrap();
-    assert_eq!(p.levels.len(), 41);
+    let order = resident_schedule(&g, &g.node_io_views()).unwrap();
+    assert_eq!(p.levels.len(), GROUPS + 1);
     assert_eq!(p.attention.len(), 30);
     assert!(p.unsupported.is_empty());
     assert_eq!(p.tiles.len() + 40, real().tiles.len());

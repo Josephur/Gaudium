@@ -20,11 +20,16 @@ use std::{collections::BTreeMap, path::Path};
 
 pub(super) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub(super) const LAYERS: usize = 40;
-// Room for up to 64 stock WDs before the two eight-slot projections. The
-// runtime computes the actual first route word (including passthroughs).
-const ROUTE_PREFIX: u64 = 256;
+// Each group has at least one recurrent layer. Two expert runs and
+// one coalesced stock interval per layer fit the 64-record table.
+pub(super) const WIDTH: usize = 20;
+pub(super) const GROUPS: usize = LAYERS / WIDTH;
+// One fixed, audited layout per parity. The first group also runs PLE.
+// Includes the second WD of each paired reduction and excludes routed WDs.
+pub(super) const STOCK_WDS: [u32; GROUPS + 1] = [388, 385, 64];
+const _: () = assert!(WIDTH >= 2 && LAYERS.is_multiple_of(WIDTH) && 3 * WIDTH <= 64);
 const ROUTE_BYTES: u64 = 2 * EXPERTS as u64 * 4;
-const ROUTE_SPACE: u64 = 512;
+const ROUTE_SPACE: u64 = WIDTH as u64 * 64 * 4;
 
 fn contract(guid: &str) -> Option<Program> {
     match guid {
@@ -84,7 +89,7 @@ impl Objects {
 enum Work {
     Dense(Gemm),
     Attention(Fp32Gemm),
-    Tpc(Program, Vec<Tensor>),
+    Tpc(Program, Vec<Tensor>, Vec<u32>),
     Compact {
         k: u32,
         n: u32,
@@ -107,17 +112,30 @@ fn dense(product: Gemm) -> Result<Operation> {
 }
 
 impl Work {
+    // Every launch retains the authenticated program's static parameters.
+    // Only the route publisher has one variable scalar per placement.
+    fn tpc(p: Program, tensors: Vec<Tensor>, offset: Option<u32>) -> Result<Self> {
+        let scalars = match (p.file == point::PLAN, offset) {
+            (true, Some(word)) => vec![word],
+            (false, None) => p.scalars.to_vec(),
+            _ => return Err(format!("invalid route coordinate for {}", p.file).into()),
+        };
+        (p.spec.validate)(&tensors, &scalars, &p.space)
+            .map_err(|e| format!("{} TPC contract: {e}", p.file))?;
+        Ok(Self::Tpc(p, tensors, scalars))
+    }
+
     fn bind(&self, binder: &DagBinder<'_>, ready: &Ready<'_>) -> Result<Operation> {
         Ok(match self {
             Self::Dense(g) => dense(*g)?,
             Self::Attention(g) => Operation::Fp32(*g),
-            Self::Tpc(p, tensors) => {
+            Self::Tpc(p, tensors, scalars) => {
                 let &(staged, kernel) = ready.get(p.file).ok_or("missing staged kernel")?;
                 Operation::Tpc(binder.tpc_launch(
                     staged,
                     kernel,
                     tensors,
-                    p.scalars,
+                    scalars,
                     p.space,
                     Cache::Prefetch,
                 )?)
@@ -162,7 +180,7 @@ struct Graph<'a> {
 
 impl<'a> Graph<'a> {
     fn new(plan: &'a DecodePlan, graph: &'a GraphBuilder, model: Span) -> Result<Self> {
-        if !plan.unsupported.is_empty() || plan.levels.len() != LAYERS + 1 {
+        if !plan.unsupported.is_empty() || plan.levels.len() != GROUPS + 1 {
             return Err("expected the complete resident graph".into());
         }
         let mut nodes = BTreeMap::new();
@@ -197,7 +215,12 @@ impl<'a> Graph<'a> {
         Ok(Tensor::dense(span, &dims)?)
     }
 
-    fn launch(&self, n: &NodeIoView<'_>, odd: bool, routes: Span) -> Result<Work> {
+    fn launch(
+        &self,
+        n: &NodeIoView<'_>,
+        odd: bool,
+        publication: Option<(Tensor, u32)>,
+    ) -> Result<Work> {
         let p = contract(n.guid)
             .ok_or_else(|| format!("no direct operation for {} ({})", n.name, n.guid))?;
         let args = match n.guid {
@@ -225,10 +248,11 @@ impl<'a> Graph<'a> {
                 else {
                     return Err("wave plan arity".into());
                 };
+                let (output, _) = publication.ok_or("missing route word view")?;
                 vec![
                     self.tensor(ids, odd)?,
                     self.tensor(positions, odd)?,
-                    Tensor::dense(routes, &[16])?,
+                    output,
                     self.tensor(counts, odd)?,
                 ]
             }
@@ -239,9 +263,21 @@ impl<'a> Graph<'a> {
                 .map(|t| self.tensor(t, odd))
                 .collect::<Result<Vec<_>>>()?,
         };
-        (p.spec.validate)(&args, p.scalars, &p.space)
-            .map_err(|e| format!("{} TPC contract: {e}", n.name))?;
-        Ok(Work::Tpc(p, args))
+        Work::tpc(p, args, publication.map(|(_, offset)| offset))
+    }
+
+    // In a normal step the last mixer writes the residual and F_xn. On
+    // resume only the residual is restored, so compute F_xn once here.
+    fn resume_norm(&self) -> Result<Work> {
+        Work::tpc(
+            contract("gaudium_hc_norm").ok_or("missing HC norm")?,
+            vec![
+                Tensor::dense(self.bindings.tensor("L39_R_out", false)?, &[8192, 1])?,
+                Tensor::dense(self.bindings.tensor("F_hc_norm_w", false)?, &[2048, 4])?,
+                Tensor::dense(self.bindings.tensor("F_xn", false)?, &[8192, 1])?,
+            ],
+            None,
+        )
     }
 
     // TODO(rusty-bends-overhaul): Verify all 16 routed views, including the
@@ -296,55 +332,82 @@ impl<'a> Graph<'a> {
         })
     }
 
-    fn lower(&self, layer: usize, odd: bool, storage: Span) -> Result<Vec<Work>> {
-        let routes = storage.subspan(ROUTE_PREFIX, ROUTE_BYTES)?;
-        if storage.bytes() != ROUTE_SPACE || !routes.address().is_multiple_of(CACHE_LINE) {
+    // TODO(rusty-bends-overhaul): The firmware cursor advances once per WD,
+    // including both halves of a paired reduction. Every publisher writes
+    // exactly the next 16 route words. All other words remain zero.
+    fn lower(&self, group: usize, odd: bool, storage: Span) -> Result<Vec<Work>> {
+        if storage.bytes() != ROUTE_SPACE || !storage.address().is_multiple_of(CACHE_LINE) {
             return Err("unaligned compact publication".into());
         }
         let mut ops = Vec::new();
         let mut slots = 0;
         let mut views = 0;
-        for name in &self.plan.levels[layer] {
+        let mut cursor = 0u64;
+        let mut pending = None;
+        for name in &self.plan.levels[group] {
             let n = &self.nodes[name.as_str()];
             if let Some(tiles) = self.tiles.get(n.name) {
                 for t in tiles {
                     if let Some(slot) = t.routed_slot {
-                        let op = if slots < EXPERTS { "w12" } else { "w3" };
+                        let layer = group * WIDTH + slots / (2 * EXPERTS);
+                        let down = slots / EXPERTS % 2 == 1;
+                        let op = if down { "w3" } else { "w12" };
                         if slot != slots % EXPERTS || name != &format!("L{layer}_mw_{op}_{slot}") {
                             return Err(format!("unexpected routed slot {name}").into());
                         }
                         if slot == 0 {
-                            ops.push(self.routed(layer, slots != 0, routes)?);
+                            let (start, routes) = pending.ok_or("missing route producer")?;
+                            if cursor != start + if down { ROUTE_BYTES / 2 } else { 0 } {
+                                return Err("noncontiguous Compact projections".into());
+                            }
+                            ops.push(self.routed(layer, down, routes)?);
+                            if down {
+                                pending = None;
+                            }
                         }
                         slots += 1;
+                        cursor += 4;
                     } else {
-                        ops.push(Work::Dense(
-                            t.bind(self.bindings.tensor(&t.weight, false)?, None)?,
-                        ));
+                        let gemm = t.bind(self.bindings.tensor(&t.weight, false)?, None)?;
+                        cursor += 4 * u64::from(gemm.tile_count());
+                        ops.push(Work::Dense(gemm));
                     }
                 }
             } else if self.plan.attention.contains_key(n.name) {
-                ops.extend(
-                    self.bindings
-                        .attention(n.name)?
-                        .into_iter()
-                        .map(Work::Attention),
-                );
+                for gemm in self.bindings.attention(n.name)? {
+                    cursor += 4 * u64::from(gemm.tile_count());
+                    ops.push(Work::Attention(gemm));
+                }
             } else if n.name == "hc_expand" {
                 // Emitted by direct_embed.
             } else if matches!(n.guid, "split" | "concat" | "reshape") {
                 views += 1;
             } else {
-                ops.push(self.launch(n, odd, routes)?);
+                let publication = if n.guid == "gaudium_moe_wave_plan" {
+                    let layer = group * WIDTH + slots / (2 * EXPERTS);
+                    if pending.is_some() || name != &format!("L{layer}_mw_plan") {
+                        return Err("invalid Compact route producer".into());
+                    }
+                    let routes = storage.subspan(cursor, ROUTE_BYTES)?;
+                    pending = Some((cursor, routes));
+                    Some(point::SLICE.descriptor(storage, routes)?)
+                } else {
+                    None
+                };
+                ops.push(self.launch(n, odd, publication)?);
             }
         }
-        let (count, expected_views) = if layer == LAYERS {
-            (0, 0)
-        } else {
-            (2 * EXPERTS, 38)
-        };
-        if slots != count || views != expected_views {
-            return Err(format!("layer {layer}: {slots} slots and {views} views").into());
+        let layers = if group == GROUPS { 0 } else { WIDTH };
+        if cursor != u64::from(STOCK_WDS[group]) * 4 + layers as u64 * ROUTE_BYTES
+            || slots != 2 * EXPERTS * layers
+            || views != 38 * layers
+            || pending.is_some()
+            || cursor > storage.bytes()
+        {
+            return Err(format!(
+                "group {group}: {cursor} route bytes, {slots} slots and {views} views"
+            )
+            .into());
         }
         Ok(ops)
     }
@@ -369,22 +432,32 @@ fn dependencies(ops: &[Work]) -> Vec<Vec<usize>> {
     edges
 }
 
-/// One table of program handles. A drained step switches every state pair
-/// together. Attention-only layers and the output head have identical bindings.
+// The SDK also checks the live stream depth. The qualified 128-slot
+// stream must retain one free credit, even at an interior boundary.
+// TODO(rusty-bends-overhaul): Nonempty windows account for every graph
+// increment exactly once. A cursor reset is outside the graph.
+fn valid_windows(windows: &[u32], total: u32) -> bool {
+    !windows.is_empty()
+        && windows.iter().all(|&n| (1..128).contains(&n))
+        && windows.iter().try_fold(0u32, |acc, &n| acc.checked_add(n)) == Some(total)
+}
+
+/// Each group runs at one state parity. The read-only head uses the
+/// final residual and is shared by both parities.
 pub(super) struct Programs {
     resume_norm: Option<PreparedDag>,
-    graphs: Vec<PreparedDag>,
-    order: [Vec<usize>; 2],
+    body: [Vec<PreparedDag>; 2],
+    head: PreparedDag,
 }
 
 impl Programs {
     pub(super) fn sequence(&self, odd: bool, predict: bool) -> impl Iterator<Item = &PreparedDag> {
-        let order = &self.order[usize::from(odd)];
-        let count = if predict { order.len() } else { LAYERS };
-        order[..count].iter().map(|&index| &self.graphs[index])
+        self.body[usize::from(odd)]
+            .iter()
+            .chain(predict.then_some(&self.head))
     }
 
-    // TODO(rusty-bends-overhaul): Each layer's graph reads an immutable
+    // TODO(rusty-bends-overhaul): Each group reads an immutable
     // parity and writes its complement. Only a completely drained step swaps.
     pub(super) fn prepare(
         plan: &DecodePlan,
@@ -395,72 +468,87 @@ impl Programs {
         lease: &Lease,
         resume: bool,
     ) -> Result<Self> {
-        let g = Graph::new(plan, graph, model)?;
+        let g = Graph::new(plan, graph, model).map_err(|e| format!("bind graph storage: {e}"))?;
         let mut ready = Ready::new();
         for (&file, k) in kernels {
-            ready.insert(file, (session.stage_kernel(k)?, k));
-        }
-        // In normal execution L39's final mixer writes both the residual and F_xn.
-        // An imported residual still requires normalization before the readout.
-        let resume_norm = if resume {
-            let work = Work::Tpc(
-                contract("gaudium_hc_norm").ok_or("missing HC norm")?,
-                vec![
-                    Tensor::dense(g.bindings.tensor("L39_R_out", false)?, &[8192, 1])?,
-                    Tensor::dense(g.bindings.tensor("F_hc_norm_w", false)?, &[2048, 4])?,
-                    Tensor::dense(g.bindings.tensor("F_xn", false)?, &[8192, 1])?,
-                ],
+            ready.insert(
+                file,
+                (
+                    session
+                        .stage_kernel(k)
+                        .map_err(|e| format!("stage {file}: {e}"))?,
+                    k,
+                ),
             );
-            Some(session.prepare_grouped(|b| {
-                Ok(vec![Node {
-                    op: work.bind(b, &ready)?,
-                    after: vec![],
-                }])
-            })?)
+        }
+        let resume_norm = if resume {
+            let work = g.resume_norm()?;
+            Some(
+                session
+                    .prepare_grouped(|b| {
+                        Ok(vec![Node {
+                            op: work.bind(b, &ready)?,
+                            after: vec![],
+                        }])
+                    })
+                    .map_err(|e| format!("prepare prefill normalization: {e}"))?,
+            )
         } else {
             None
         };
-        let mut programs = Self {
-            resume_norm,
-            graphs: vec![],
-            order: [vec![], vec![]],
-        };
-        for layer in 0..=LAYERS {
-            let both = layer < LAYERS && (layer + 1) % 4 != 0;
-            for odd in [false, true].into_iter().take(if both { 2 } else { 1 }) {
-                lease.verify()?;
-                let storage = session.alloc_compact_routes(ROUTE_SPACE)?;
-                let ops = g.lower(layer, odd, storage.span())?;
-                // The final mixer and all 61 vocabulary tiles fit one
-                // publication when the tiles share a producer signal.
-                let prepared = session
-                    .prepare_grouped(|binder| {
-                        ops.iter()
-                            .zip(dependencies(&ops))
-                            .map(|(op, after)| {
-                                Ok(Node {
-                                    op: op.bind(binder, &ready)?,
-                                    after,
-                                })
-                            })
-                            .collect()
+        let mut prepare = |group: usize, odd: bool| -> Result<PreparedDag> {
+            lease.verify()?;
+            let storage = session
+                .alloc_compact_routes(ROUTE_SPACE)
+                .map_err(|e| format!("allocate group {group} routes: {e}"))?;
+            let ops = g
+                .lower(group, odd, storage.span())
+                .map_err(|e| format!("lower group {group}, odd {odd}: {e}"))?;
+            let bindings = |binder: &DagBinder<'_>| {
+                ops.iter()
+                    .zip(dependencies(&ops))
+                    .map(|(op, after)| {
+                        Ok(Node {
+                            op: op.bind(binder, &ready)?,
+                            after,
+                        })
                     })
-                    .map_err(|e| format!("prepare layer {layer}, odd {odd}: {e}"))?;
-                if prepared.uses_compact_mme() != (layer < LAYERS) {
-                    return Err(format!("incorrect Compact train in layer {layer}").into());
-                }
-                let index = programs.graphs.len();
-                programs.order[usize::from(odd)].push(index);
-                if !both {
-                    programs.order[1].push(index);
-                }
-                programs.graphs.push(prepared);
+                    .collect()
+            };
+            let prepared = if group < GROUPS {
+                session.prepare_windowed(bindings)
+            } else {
+                session.prepare_grouped(bindings)
             }
+            .map_err(|e| format!("prepare group {group}, odd {odd}: {e}"))?;
+            if prepared.uses_compact_mme() != (group < GROUPS) {
+                return Err(format!("incorrect Compact train in group {group}").into());
+            }
+            let windows = prepared.window_increments();
+            if !valid_windows(&windows, prepared.increments()) {
+                return Err(format!("invalid completion windows in group {group}").into());
+            }
+            if !odd {
+                eprintln!(
+                    "[gaudium] Direct-SCAL group {group}: nodes={} windows={} increments={}",
+                    ops.len(),
+                    windows.len(),
+                    prepared.increments()
+                );
+            }
+            Ok(prepared)
+        };
+        let mut body = [Vec::with_capacity(GROUPS), Vec::with_capacity(GROUPS)];
+        for group in 0..GROUPS {
+            body[0].push(prepare(group, false)?);
+            body[1].push(prepare(group, true)?);
         }
-        if programs.order.iter().any(|o| o.len() != LAYERS + 1) || programs.graphs.len() != 71 {
-            return Err("incomplete direct program set".into());
-        }
-        Ok(programs)
+        let head = prepare(GROUPS, false)?;
+        Ok(Self {
+            resume_norm,
+            body,
+            head,
+        })
     }
 
     pub(super) fn readout(&self, session: &mut DagSession) -> Result<()> {
@@ -468,11 +556,7 @@ impl Programs {
             .resume_norm
             .as_ref()
             .ok_or("missing prefill normalization")?;
-        let head = self
-            .sequence(false, true)
-            .last()
-            .ok_or("missing output head")?;
-        let reports = session.run_sequence(&[norm, head])?;
+        let reports = session.run_sequence(&[norm, &self.head])?;
         if reports.len() != 2
             || reports
                 .iter()
@@ -484,7 +568,13 @@ impl Programs {
     }
 
     pub(super) fn verify(&self, session: &mut DagSession) -> Result<()> {
-        for g in self.graphs.iter().chain(&self.resume_norm) {
+        for g in self
+            .body
+            .iter()
+            .flatten()
+            .chain([&self.head])
+            .chain(&self.resume_norm)
+        {
             session.verify_program(g)?;
         }
         Ok(())

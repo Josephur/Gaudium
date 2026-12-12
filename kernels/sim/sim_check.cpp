@@ -162,6 +162,10 @@ static std::string simulate(Glue& glue, const char* guid, std::vector<Buf*> ins,
         k.kernel.elfSize = static_cast<uint32_t>(n);
         k.indexSpaceRank = 1;
         k.indexSpaceGeometry[0] = direct_points;
+        if (node_params.size() > sizeof(k.kernel.scalarParams) / sizeof(k.kernel.scalarParams[0]))
+            return "too many Direct-SCAL scalar arguments";
+        k.kernel.paramsNr = static_cast<uint32_t>(node_params.size());
+        std::copy(node_params.begin(), node_params.end(), k.kernel.scalarParams);
         for (auto& a : in_ap) a.allRequired = 1;
         for (auto& a : out_ap) a.allRequired = 1;
     } else {
@@ -998,20 +1002,31 @@ static std::string case_direct_embed(Glue& g) {
 }
 
 static std::string case_direct_wave_plan(Glue& g) {
-    Buf ids(DATA_I32, {8, 1}), pos(DATA_I32, {8, 1}), routes(DATA_I32, {16}), counts(DATA_I32, {8});
+    Buf ids(DATA_I32, {8, 1}), pos(DATA_I32, {8, 1}), routes(DATA_I32, {64}), counts(DATA_I32, {8});
     const uint32_t values[] = {0, 255, 39, 1, 256, UINT32_MAX, 2, 171};
     memcpy(ids.bytes.data(), values, sizeof(values));
-    for (Buf* b : {&pos, &routes, &counts}) std::fill(b->bytes.begin(), b->bytes.end(), 0xa5);
-    std::string e = simulate(g, "direct_wave_plan", {&ids}, {&pos, &routes, &counts}, {}, nullptr, false, 1);
-    if (!e.empty()) return e;
-    uint32_t slots[16], n[8], order[8];
-    memcpy(slots, routes.bytes.data(), sizeof(slots));
-    memcpy(n, counts.bytes.data(), sizeof(n));
-    memcpy(order, pos.bytes.data(), sizeof(order));
-    for (unsigned i = 0; i < 8; ++i) {
-        uint32_t expected = values[i] < 256 ? 65536 + values[i] : 0;
-        if (slots[i] != expected || slots[i+8] != expected || n[i] != expected >> 16 || order[i] != i)
-            return "incorrect compact route, order or height";
+    // Run both a full canary window and the truncated production descriptor.
+    for (uint32_t offset = 0; offset <= 32; ++offset) {
+        for (bool exact : {false, true}) {
+            routes.sizes[0] = exact ? offset + 16 : 64;
+            for (Buf* b : {&pos, &routes, &counts}) std::fill(b->bytes.begin(), b->bytes.end(), 0xa5);
+            std::string e = simulate(g, "direct_wave_plan", {&ids}, {&pos, &routes, &counts}, {offset}, nullptr, false, 1);
+            if (!e.empty()) return e;
+            uint32_t slots[64], n[8], order[8];
+            memcpy(slots, routes.bytes.data(), sizeof(slots));
+            memcpy(n, counts.bytes.data(), sizeof(n));
+            memcpy(order, pos.bytes.data(), sizeof(order));
+            for (unsigned i = 0; i < 64; ++i) {
+                uint32_t expected = 0xa5a5a5a5;
+                if (offset < 32 && i >= offset && i < offset + 16) {
+                    unsigned id = (i - offset) % 8;
+                    expected = values[id] < 256 ? 65536 + values[id] : 0;
+                    if (n[id] != expected >> 16 || order[id] != id)
+                        return "incorrect compact slot order or height";
+                }
+                if (slots[i] != expected) return "incorrect compact route at offset " + std::to_string(offset);
+            }
+        }
     }
     return "";
 }

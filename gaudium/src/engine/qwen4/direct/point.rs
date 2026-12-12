@@ -11,6 +11,42 @@ use g2cf_exec::tpc::{
     Operand::{Input, Output},
 };
 
+pub(super) const PLAN: &str = "direct_wave_plan_gaudi2.o";
+pub(super) const SLICE: g2cf_exec::tpc::U32Slice = g2cf_exec::tpc::U32Slice {
+    output: 2,
+    offset_scalar: 0,
+    words: 16,
+};
+
+// TODO(rusty-bends-overhaul): A single point stores exactly two eight-word
+// intervals. The prefix in the aligned firmware view remains read-only.
+fn validate_plan(
+    args: &[g2cf_exec::tpc::Tensor],
+    scalars: &[u32],
+    space: &g2cf_exec::tpc::IndexSpace,
+) -> Result<(), g2cf_exec::packets::PacketError> {
+    use g2cf_exec::{packets::PacketError, tpc::Tensor};
+    let [offset] = scalars else {
+        return Err(PacketError::Job);
+    };
+    if *offset >= 32 || *space != ONE || args.len() != 4 {
+        return Err(PacketError::Job);
+    }
+    let lengths = [offset + SLICE.words];
+    for (t, dims) in args.iter().zip([&[8, 1][..], &[8, 1], &lengths, &[8]]) {
+        if !t
+            .buffer
+            .address()
+            .is_multiple_of(g2cf_exec::arena::CACHE_LINE)
+            || t.buffer.bytes() != 4 * u64::from(dims[0])
+            || *t != Tensor::dense(t.buffer, dims)?
+        {
+            return Err(PacketError::Job);
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn contract(guid: &str) -> Option<Program> {
     Some(match guid {
         // The only output is hc_expand's R0. No x0 or separate concat.
@@ -56,15 +92,17 @@ pub(super) fn contract(guid: &str) -> Option<Program> {
         ),
         // Omit meta and rtr_in. Replace rtr_out with the two adjacent
         // eight-word compact runs (W12 then W3) in one aligned HBM view.
-        "gaudium_moe_wave_plan" => program!(
-            "direct_wave_plan_gaudi2.o",
-            "6c6fd300782d36d3d8085520956b37d58838c872ec2bbf2883cabf717b2dc7de3e06d2ff943c143a30be4883625fa377",
-            ONE, [],
-            Input(I32) => [8, 1],
-            Output(I32) => [8, 1],
-            Output(U32) => [16],
-            Output(I32) => [8],
-        ),
+        "gaudium_moe_wave_plan" => Program {
+            file: PLAN,
+            spec: g2cf_exec::tpc::KernelSpec {
+                text_sha384: super::abi::pin("95845a76afcba4641e4c2082e1824a3662bc0476002765ab42548c2cee2a0d69c914b6430d3e25a193da962ce749061f"),
+                operands: &[Input(I32), Output(I32), Output(U32), Output(I32)],
+                scalar_words: 1,
+                validate: validate_plan,
+            },
+            space: ONE,
+            scalars: &[0],
+        },
         "gaudium_moe_mgather" => program!(
             "moe_mgather_gaudi2.o",
             "f895ad1cad77fb941a6c286c30519f5096d8e808caa7a57f134403d49b4a393ac10c44e1be6d7b23144b941920684d45",

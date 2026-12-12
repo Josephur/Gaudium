@@ -294,12 +294,18 @@ fn run(
         if session.hbm_max_alloc() < plan.storage.bytes() {
             return Err("no contiguous direct model segment".into());
         }
-        let hbm = session.alloc_hbm(plan.storage.bytes())?;
-        let sram = session.alloc_sram(SRAM_BYTES)?;
+        let hbm = session
+            .alloc_hbm(plan.storage.bytes())
+            .map_err(|e| format!("allocate model HBM: {e}"))?;
+        let sram = session
+            .alloc_sram(SRAM_BYTES)
+            .map_err(|e| format!("allocate model SRAM: {e}"))?;
         if sram.span() != Arena::sram(SRAM_BYTES)?.backing() {
             return Err("unexpected Direct-SCAL SRAM mapping".into());
         }
-        session.install_h6(&coefficients)?;
+        session
+            .install_h6(&coefficients)
+            .map_err(|e| format!("install H6: {e}"))?;
         let programs = Programs::prepare(
             &plan,
             &g,
@@ -308,8 +314,11 @@ fn run(
             &mut session,
             &lease,
             resume.is_some(),
-        )?;
-        programs.verify(&mut session)?;
+        )
+        .map_err(|e| format!("prepare resident programs: {e}"))?;
+        programs
+            .verify(&mut session)
+            .map_err(|e| format!("verify resident commands: {e}"))?;
         let hot = plan.hot.values().map(|s| s.bytes()).sum::<u64>();
         eprintln!(
             "[gaudium] Direct-SCAL prepared both parities, {} kernels, {} HBM bytes, SRAM {hot} hot + {} scratch, {} command pages, {:.3}s",
@@ -387,7 +396,7 @@ fn direct_model_memory_matches_the_resident_allocation() {
     let report = memory_plan(&plan, config).unwrap();
     assert_eq!(
         report.totals(),
-        [70_045_744_256, 96_993_280, 198_475_776, 384, 54_309_376]
+        [70_069_836_416, 96_993_280, 198_475_776, 384, 54_309_888]
     );
     config.hbm_bytes = plan.storage.bytes() - 1;
     assert!(memory_plan(&plan, config).is_err());

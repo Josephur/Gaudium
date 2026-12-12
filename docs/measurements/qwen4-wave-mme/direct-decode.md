@@ -3,7 +3,10 @@
 Gaudium can run the BF16 checkpoint on one HL-225 using the opt-in
 `--generate --q4-direct <H6>` backend. The production server keeps
 [Compact Wave MME](compact.md). The measured direct path is slower.
-[Component replays](direct-sram.md) cover the smaller experiments.
+This page records the original one-layer programs. See the
+[grouped schedule and current scorecard](direct-groups.md) for the
+20-layer implementation. [Component replays](direct-sram.md) cover the
+smaller experiments.
 
 ## What runs on the card
 
