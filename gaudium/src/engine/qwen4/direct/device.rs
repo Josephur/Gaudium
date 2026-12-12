@@ -36,7 +36,7 @@ fn check(call: &str, status: i32) -> Result<()> {
 }
 
 static OPEN: AtomicBool = AtomicBool::new(false);
-struct Exclusive;
+pub(super) struct Exclusive;
 
 impl Drop for Exclusive {
     fn drop(&mut self) {
@@ -65,13 +65,32 @@ fn granted(record: &str, owner: &str, now: u64) -> bool {
             .any(|l| l.strip_prefix("stuck=").is_some_and(|s| !s.is_empty()))
 }
 
-struct Lease {
+pub(super) struct Lease {
     owner: String,
     holder: PathBuf,
 }
 
 impl Lease {
-    fn verify(&self) -> Result<()> {
+    // TODO(rusty-bends-overhaul): Both SCAL entry points hold this guard through final drain and context teardown.
+    pub(super) fn acquire() -> Result<(Exclusive, Self)> {
+        OPEN.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| "Direct SCAL already active")?;
+        let exclusive = Exclusive;
+        let lease = Lease {
+            owner: std::env::var("GAUDI_CARD_OWNER").map_err(error)?,
+            holder: PathBuf::from(
+                std::env::var_os("GAUDI_CARDLOCK_DIR")
+                    .ok_or("Direct SCAL requires GAUDI_CARDLOCK_DIR")?,
+            )
+            .join("holder"),
+        };
+        if let Some(reason) = crate::live_report::card_lock_refusal() {
+            return Err(reason);
+        }
+        lease.verify()?;
+        Ok((exclusive, lease))
+    }
+    pub(super) fn verify(&self) -> Result<()> {
         let record = std::fs::read_to_string(&self.holder).map_err(error)?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -164,20 +183,7 @@ struct Context {
 
 impl Context {
     fn open() -> Result<Self> {
-        OPEN.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| "Direct SCAL already active")?;
-        let exclusive = Exclusive;
-        let lease = Lease {
-            owner: std::env::var("GAUDI_CARD_OWNER").map_err(error)?,
-            holder: PathBuf::from(
-                std::env::var_os("GAUDI_CARDLOCK_DIR")
-                    .ok_or("Direct SCAL requires GAUDI_CARDLOCK_DIR")?,
-            )
-            .join("holder"),
-        };
-        if let Some(reason) = crate::live_report::card_lock_refusal() {
-            return Err(reason);
-        }
+        let (exclusive, lease) = Lease::acquire()?;
         // Keep both loader references alive through the pinned hash, stock configuration
         // and libSynapse exclusion checks, and until all handles have been destroyed.
         let api = Api::load()?;

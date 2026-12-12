@@ -92,6 +92,9 @@ Usage:
                                             Replay BF16 experts through the layer 0 sum.
                                             Requires a new capture, pinned kernels
                                             and the same lease and SCAL setup as above.
+  gaudium --q4-direct-dag <capture> <kernels>
+                                            Compare one resident expert graph with four
+                                            stages using the same BF16 expert capture.
   gaudium --q4-direct-hot <capture> <model>
                                             Check Qwen4 projections and attention from
                                             a capture with the same checkpoint and lease.

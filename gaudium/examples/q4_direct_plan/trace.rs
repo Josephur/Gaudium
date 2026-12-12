@@ -102,11 +102,17 @@ fn median(mut v: Vec<u64>) -> f64 {
 
 // Compare the exact dependency segment replayed by --q4-direct-experts.
 // Count unrelated device activity inside the interval when measuring idle.
-fn expert_window(events: &[Event<'_>], carried: Option<Event<'_>>) -> Result<[u64; 4]> {
+fn expert_window(
+    events: &[Event<'_>],
+    carried: Option<Event<'_>>,
+    reduction: bool,
+) -> Result<[u64; 4]> {
     let is_mme = |e: &Event<'_>| {
         e.engine == "MME" && (e.name.starts_with("L0_mw_w12_") || e.name.starts_with("L0_mw_w3_"))
     };
-    let is_tpc = |e: &Event<'_>| e.engine == "TPC" && e.name == "L0_mw_sw";
+    let is_tpc = |e: &Event<'_>| {
+        e.engine == "TPC" && (e.name == "L0_mw_sw" || (reduction && e.name == "L0_mw_comb"))
+    };
     let mut mme = Union::default();
     let mut tpc = Union::default();
     let mut names = BTreeSet::new();
@@ -122,7 +128,7 @@ fn expert_window(events: &[Event<'_>], carried: Option<Event<'_>>) -> Result<[u6
         names.insert(e.name);
         start = start.min(e.start);
     }
-    if names.len() != 17
+    if names.len() != 17 + usize::from(reduction)
         || tpc.busy == 0
         || !(0..8).all(|i| {
             ["w12", "w3"]
@@ -221,17 +227,14 @@ pub fn report(plan: &DecodePlan, path: &Path) -> Result<()> {
         if range[1] < events.len() && end > events[range[1]].start {
             return Err("overlapping compute launches".into());
         }
-        let window = expert_window(raw, carried)?;
-        for (name, value) in [
-            "L0 expert span",
-            "L0 expert MME",
-            "L0 expert TPC",
-            "L0 expert idle",
-        ]
-        .into_iter()
-        .zip(window)
-        {
-            times.entry(name.to_owned()).or_default().push(value);
+        for (prefix, reduction) in [("L0 expert", false), ("L0 through sum", true)] {
+            let window = expert_window(raw, carried, reduction)?;
+            for (name, value) in ["span", "MME", "TPC", "idle"].into_iter().zip(window) {
+                times
+                    .entry(format!("{prefix} {name}"))
+                    .or_default()
+                    .push(value);
+            }
         }
         let mut prev = &raw[0];
         let mut all = Union::default();
@@ -371,11 +374,23 @@ fn expert_window_clips_background_activity_and_requires_all_products() {
         engine: "DMA",
         name: "download",
     });
-    assert_eq!(expert_window(&events, None).unwrap(), [25, 18, 2, 5]);
+    assert_eq!(expert_window(&events, None, false).unwrap(), [25, 18, 2, 5]);
     let dma = Event {
         end: 22,
         ..events[0]
     };
-    assert_eq!(expert_window(&events, Some(dma)).unwrap(), [25, 18, 2, 3]);
-    assert!(expert_window(&events[..16], None).is_err());
+    assert_eq!(
+        expert_window(&events, Some(dma), false).unwrap(),
+        [25, 18, 2, 3]
+    );
+    assert!(expert_window(&events[..16], None, false).is_err());
+    assert!(expert_window(&events, None, true).is_err());
+    events.push(Event {
+        start: 37,
+        end: 41,
+        engine: "TPC",
+        name: "L0_mw_comb",
+    });
+    assert_eq!(expert_window(&events, None, true).unwrap(), [31, 18, 6, 5]);
+    assert_eq!(expert_window(&events, None, false).unwrap(), [25, 18, 2, 5]);
 }

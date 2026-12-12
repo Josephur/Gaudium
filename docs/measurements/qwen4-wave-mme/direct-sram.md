@@ -10,6 +10,44 @@ attention products at each of the ten full-attention layers.
 Full direct token rate, cross-layer execution and full-step bubble reduction
 remain unmeasured.
 
+## Resident graph including the weighted sum
+
+Tier A, December 12, 2026, 06:46–06:51 EST. Three exclusive HL-225 leases
+used the same version 2 capture from the 173-token JSON prompt in the
+full-step reference. The capture run matched all 128 greedy reference tokens.
+The [SDK at b9dc7a7](https://github.com/Josephur/G2CFirm-SDK/tree/b9dc7a7b17ce4c4a47d466ab54a43638dd6e8cd5)
+keeps the code, buffers and programs in one session. Eight W12 products
+feed a packed SwiGLU. Eight W3 products read slices of its output and
+feed one weighted sum with the shared branch. The joined graph has
+18 nodes and 24 edges. The split control submits each of the four stages
+separately through the same encoder with the same allocations.
+
+The session reserves 48 MiB SRAM, 64 MiB user HBM and 2 MiB command
+space. The first bank (32 MiB) moves between SRAM and HBM. W3 (16 MiB)
+stays in HBM and intermediates stay in SRAM. After warm-up, each lease
+rotated the four variants for 31 trials each. Each cell lists the three
+independent medians in chronological order.
+
+| W12 | Submissions | Host elapsed, µs | Summed submit to drain, µs |
+|:--|--:|:--|:--|
+| SRAM | 4 | 268.804 / 269.866 / 269.546 | 146.730 / 147.402 / 147.162 |
+| SRAM | 1 | 145.308 / 146.240 / 145.729 | 113.598 / 114.469 / 114.119 |
+| HBM | 4 | 273.714 / 274.775 / 274.916 | 151.649 / 152.363 / 152.321 |
+| HBM | 1 | 150.298 / 150.989 / 150.367 | 118.687 / 119.238 / 118.617 |
+
+Every trial matched 30,720 BF16 words across the three intermediates
+and the final output. Guards, immutable inputs, command pages and
+completion counts passed. There were no transfers in the timed interval.
+Joining saved about 46% of host elapsed time with SRAM. The older
+three-stage ordered lists below omit the reduction and use a different
+encoder. Neither host metric measures the device clock.
+
+For the corresponding Synapse nodes, the 16-step profile gives median
+device span 42.208 µs, MME union 28.575 µs, TPC union 8.495 µs and
+all-engine idle 4.122 µs. These are independent medians. Measuring the
+direct graph on a common device clock remains necessary before claiming
+a bubble or throughput improvement over Synapse.
+
 ## FP32 attention replay
 
 Tier A, December 12, 2026, 06:03–06:04 EST. The [public SDK at 20b5c53](https://github.com/Josephur/G2CFirm-SDK/tree/20b5c53a1d61f6f79d17c6d501e0028134fa1e04)
@@ -295,6 +333,10 @@ gaudi-card run --owner dev/q4-replay --lease 30 --wait 240 -- \
   gaudium --q4-direct-experts "$CAPTURE" "$KERNELS"
 ```
 
+Use `--q4-direct-dag "$CAPTURE" "$KERNELS"` in place of
+`--q4-direct-experts "$CAPTURE" "$KERNELS"` to compare the resident
+joined and split graphs in one process.
+
 Use `--q4-direct-w12 "$CAPTURE"` instead for the W12-only measurement.
 That command also accepts the original version 1 capture. Expert replay
 requires a new version 2 capture. Delete the capture after the last replay.
@@ -388,10 +430,15 @@ shrinks when that class is removed. It cannot predict a new schedule's latency.
 | 2 | 8 | 2,176 | 256 | no | 24.933 | 24.933 |
 
 The whole-step planner also counts 691 other operations with no whole-step
-execution binding. It rejects incomplete plans. Work remaining includes
-[live routing](https://github.com/Josephur/G2CFirm/issues/11),
-[dependencies](https://github.com/Josephur/G2CFirm/issues/12),
-[batched chains](https://github.com/Josephur/G2CFirm/issues/18),
-[lookup support](https://github.com/Josephur/G2CFirm/issues/22), cache and recurrent state updates, sampling and
+execution binding. It rejects incomplete plans. Whole-step execution still needs
+[resident capacity](https://github.com/Josephur/G2CFirm/issues/31),
+[producer-fenced routing](https://github.com/Josephur/G2CFirm/issues/32),
+cache and recurrent state updates, sampling and
 [device timing](https://github.com/Josephur/G2CFirm/issues/14).
+The experimental four-stream normalization failed all 8,192 BF16
+comparisons, including 128 nonfinite values per stream, even after
+coefficient installation. The replay excludes this kernel pending
+[diagnosis](https://github.com/Josephur/G2CFirm/issues/33).
+The remaining costs include [host work per submission](https://github.com/Josephur/G2CFirm/issues/34)
+and [device synchronization](https://github.com/Josephur/G2CFirm/issues/35).
 A complete decode still needs silicon token, quality and performance checks.

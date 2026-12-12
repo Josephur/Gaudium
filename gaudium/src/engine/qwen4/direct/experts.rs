@@ -21,7 +21,7 @@ pub(super) const ONE: IndexSpace = IndexSpace {
     box_size: [1; 5],
     first_tpc: 0,
 };
-const ALL: IndexSpace = IndexSpace {
+pub(super) const ALL: IndexSpace = IndexSpace {
     grid: [EXPERTS as u32, 1, 1, 1, 1],
     ..ONE
 };
@@ -97,7 +97,7 @@ impl<'a> Reference<'a> {
     }
 }
 
-fn object(dir: &Path, name: &str) -> Result<Vec<u8>> {
+pub(super) fn object(dir: &Path, name: &str) -> Result<Vec<u8>> {
     let mut buf = vec![];
     File::open(dir.join(name))
         .and_then(|f| f.take(1 << 20).read_to_end(&mut buf))
@@ -108,7 +108,11 @@ fn object(dir: &Path, name: &str) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn checked<'a>(data: &'a [u8], name: &str, spec: KernelSpec<'static>) -> Result<Authenticated<'a>> {
+pub(super) fn checked<'a>(
+    data: &'a [u8],
+    name: &str,
+    spec: KernelSpec<'static>,
+) -> Result<Authenticated<'a>> {
     Kernel::elf(data, ".text")
         .and_then(|k| spec.authenticate(k))
         .map_err(|e| format!("expected pinned BF16 {name}: {e}"))
@@ -117,6 +121,12 @@ fn checked<'a>(data: &'a [u8], name: &str, spec: KernelSpec<'static>) -> Result<
 /// Only these two pinned images have been audited here for use without TPC
 /// special-function tables. Authenticate both before opening the card.
 pub fn replay_experts(path: &Path, kernels: &Path) -> Result<()> {
+    run_experts(path, kernels, false)
+}
+pub fn replay_dag(path: &Path, kernels: &Path) -> Result<()> {
+    run_experts(path, kernels, true)
+}
+fn run_experts(path: &Path, kernels: &Path, dag: bool) -> Result<()> {
     let capture = read_capture(path)?;
     let reference = Reference::new(&capture)?;
     let sw = "moe_wave_swiglu_gaudi2.o";
@@ -125,7 +135,11 @@ pub fn replay_experts(path: &Path, kernels: &Path) -> Result<()> {
     let name = super::combine::NAME;
     let reduction = object(kernels, name)?;
     let tail = checked(&reduction, name, super::combine::KERNEL)?;
-    device::chain::run(&reference, &kernel, &tail)
+    if dag {
+        super::dag::run(&reference, &kernel, &tail).map_err(|e| e.to_string())
+    } else {
+        device::chain::run(&reference, &kernel, &tail)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -211,7 +225,7 @@ impl Layout {
         alloc().map_err(|e| e.to_string())
     }
 
-    fn products(&self, i: usize, w12: Span, w3: Span) -> Result<(Gemm, Gemm)> {
+    pub(super) fn products(&self, i: usize, w12: Span, w3: Span) -> Result<(Gemm, Gemm)> {
         if i >= EXPERTS || w12.bytes() != super::BANK_BYTES || w3.bytes() != (EXPERTS * DOWN) as u64
         {
             return Err("invalid expert weight extent or index".into());

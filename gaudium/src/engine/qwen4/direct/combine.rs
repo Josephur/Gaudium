@@ -97,7 +97,7 @@ pub(super) const KERNEL: KernelSpec<'static> = KernelSpec {
 pub(super) struct Reduction {
     pub start: Vec<u8>,
     expected: Vec<u8>,
-    fields: Vec<Tensor>,
+    pub(super) fields: Vec<Tensor>,
 }
 impl Reduction {
     // TODO(rusty-bends-overhaul): Inputs are immutable, guards separate every tensor, and reference outputs are never uploaded.

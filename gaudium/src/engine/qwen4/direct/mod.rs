@@ -3,10 +3,11 @@
 //! tensor bytes cross the boundary. All addresses come from the live owner.
 pub(crate) mod capture;
 mod combine;
+mod dag;
 mod device;
 mod experts;
 mod hot;
-pub use experts::replay_experts;
+pub use experts::{replay_dag, replay_experts};
 pub use hot::replay_hot;
 pub mod planner;
 

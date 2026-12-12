@@ -97,6 +97,9 @@ fn print_usage() {
          \x20                                           Replay BF16 experts through the layer 0 sum.\n\
          \x20                                           Requires a new capture, pinned kernels\n\
          \x20                                           and the same lease and SCAL setup as above.\n\
+         \x20 gaudium --q4-direct-dag <capture> <kernels>\n\
+         \x20                                           Compare one resident expert graph with four\n\
+         \x20                                           stages using the same BF16 expert capture.\n\
          \x20 gaudium --q4-direct-hot <capture> <model>\n\
          \x20                                           Check Qwen4 projections and attention from\n\
          \x20                                           a capture with the same checkpoint and lease.\n\
@@ -5028,20 +5031,23 @@ fn main() {
     // The direct process must never stage an image override or load Synapse.
     if args
         .get(1)
-        .is_some_and(|a| matches!(a.as_str(), "--q4-direct-w12" | "--q4-direct-experts" | "--q4-direct-hot"))
+        .is_some_and(|a| matches!(a.as_str(), "--q4-direct-w12" | "--q4-direct-experts" | "--q4-direct-dag" | "--q4-direct-hot"))
     {
         let experts = args[1] == "--q4-direct-experts";
+        let dag = args[1] == "--q4-direct-dag";
         let hot = args[1] == "--q4-direct-hot";
-        if args.len() != 3 + usize::from(experts || hot)
+        if args.len() != 3 + usize::from(experts || hot || dag)
             || env::var_os("GAUDIUM_Q4_CAPTURE_W12").is_some()
             || env::var_os("GAUDIUM_Q4_CAPTURE_HOT").is_some()
         {
-            eprintln!("FAIL: direct replay needs only a capture plus a kernel directory for --q4-direct-experts or a model directory for --q4-direct-hot");
+            eprintln!("FAIL: direct replay requires the capture and arguments shown in --help, with capture variables unset");
             process::exit(2);
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let result = if hot {
             gaudium::engine::qwen4::direct::replay_hot(Path::new(&args[2]), Path::new(&args[3]))
+        } else if dag {
+            gaudium::engine::qwen4::direct::replay_dag(Path::new(&args[2]), Path::new(&args[3]))
         } else if experts {
             gaudium::engine::qwen4::direct::replay_experts(Path::new(&args[2]), Path::new(&args[3]))
         } else {
