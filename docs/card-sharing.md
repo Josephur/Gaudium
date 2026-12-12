@@ -68,9 +68,8 @@ process given no owner, owns none). The live reporter rewrites only the record's
 `progress` lines (what the dashboard shows), under the tool's meta lock, and only while the record
 is its own and not STUCK (`live_holder_may_note`). The engine opens the device only while there is
 no record, or the record is its own and not STUCK (`live_lock_may_open`). It finds the lock
-directory from `GAUDI_CARDLOCK_DIR`, else from the live directory it is given, even when the live
-records are off (`GAUDI_LIVE=0`, or a live directory that does not exist): turning the records off
-never turns this check off.
+directory from `GAUDI_CARDLOCK_DIR`, else from the live directory it is given, even when the job copy is disabled
+(`GAUDI_LIVE=0` or a missing directory). Disabling the job copy leaves this check in place.
 
 **P6. The server yields, the queue never takes.** Nothing is ever taken from a holder. The
 server gives the card back by its own rules, which are a verified state machine
@@ -205,3 +204,18 @@ whose context is closed. About 20 s of the 28 s move weights, two thirds of that
 storage, so the part worth keeping warm is the packed weights in pinned host memory (about 32 GiB for
 this model with its drafter). The server does not do that yet: it would take the memory of other jobs'
 host-side work, so it needs its own plan and its own limit.
+
+### Machine dashboard
+
+An administrator can install a directory symlink at `/etc/gaudium-live` pointing to the shared
+live directory, in each mount namespace used for device jobs. Device engines publish there even
+if a wrapper drops all environment variables or sets `GAUDI_LIVE=0`. A distinct existing
+`GAUDI_LIVE_DIR` receives a second copy unless disabled. Explicit reporters, off-card cache builds
+and tests retain their own destinations. Only install the link where jobs consent to sharing
+model names, progress and resource use. The link never supplies a card owner or a lock grant.
+
+For overlapping lanes, `lane_session: true` marks aggregate generation and decode rates since
+the first admission. Each lane's first token counts in generation and is excluded from decode.
+`requests_running` follows occupied slots. Context during decode is the longest active sequence.
+Prompt progress covers overlapping prefills and TTFT is the latest lane's time to first token.
+Embedding requests report input rows as prefill. They have no generation or draft acceptance.

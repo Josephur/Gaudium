@@ -130,6 +130,46 @@ fn fold_phases(mut tr: Traffic, keep: Option<Phase>, to: Phase) -> Traffic {
     tr
 }
 
+/// Per-slot state names carry an sN_ prefix. Shared weights keep their ordinary names.
+fn slot_name(name: &str) -> &str {
+    name.strip_prefix('s')
+        .and_then(|n| n.split_once('_'))
+        .filter(|(i, _)| i.parse::<usize>().is_ok())
+        .map_or(name, |(_, tail)| tail)
+}
+
+pub(super) fn lane_step(
+    d: &IkDims,
+    lmax: u64,
+    key: &lanes::BatchedStepKey,
+    cap: Option<u64>,
+    draft: Option<(&MtpGeom, u64)>,
+) -> Result<Traffic, String> {
+    let model = |gb: &GraphBuilder, ts: &[u64], chunks, nkv, experts| {
+        Traffic::from_batched_graph_positions(
+            gb, ts, IK_CHUNK * chunks, experts,
+            &|n| kind_of_name(slot_name(n)),
+            &|n, dims| kv_positions_of(slot_name(n), dims, nkv),
+        )
+    };
+    let step = lanes::try_build_batched_step_graph_with_cap(
+        d, lmax, key.nch, &key.ts, &[], key.sampled, key.keep_taps, cap,
+    )?;
+    let mut tr = fold_phases(
+        model(&step, &key.ts, key.nch, d.nkv, if d.routed { d.ek } else { 0 }),
+        Some(Phase::Readout), Phase::Verify,
+    );
+    if let Some((g, db)) = draft {
+        let b = key.ts.len();
+        let block = lanes::try_build_batched_mtp_block_graph(g, b, db, &[], key.sampled)?;
+        let ctx = lanes::try_build_batched_mtp_ctx_graph(g, &key.ts, &[])?;
+        let mut drafts = model(&block, &vec![g.c.block; b], db, g.c.nkv, 0);
+        drafts.add(&model(&ctx, &key.ts, g.max_chunks, g.c.nkv, 0), 1.0);
+        tr.add(&fold_phases(drafts, None, Phase::Draft), 1.0);
+    }
+    Ok(tr)
+}
+
 /// One launch of the decode step recipe of `rows` rows over `bucket` chunks (a one-row step, or
 /// the verify pass of `rows - 1` drafts).
 pub(super) fn verify(d: &IkDims, lmax: u64, rows: u64, bucket: u64) -> Traffic {

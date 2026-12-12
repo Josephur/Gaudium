@@ -201,6 +201,7 @@ impl Qwen3Engine {
         resume: usize,
         is_cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(Option<PromptLayout>, bool), String> {
+        let _media = prepared.as_ref().map(|_| crate::live_report::busy("encoding images"));
         let Some(tower) = self.vision.as_mut() else {
             return Ok((None, false));
         };

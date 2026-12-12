@@ -2603,18 +2603,6 @@ impl Qwen4Engine {
             Q4Run::Launch { card_hbm_bytes } => Some(card_hbm_bytes),
             _ => None,
         };
-        let live = if plan_only || launch.is_some() {
-            LiveReporter::disabled()
-        } else {
-            LiveReporter::from_env("gaudium-rust", env!("CARGO_PKG_VERSION"), "engine", true)
-        };
-        live.set_model(
-            cfg.model_dir
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("gaudium-model"),
-        );
-        live.set_phase("loading", "opening device and compiling recipes");
         check_options(cfg)?;
         let (mut spec, cfg_text) = load_spec(cfg)?;
         let fp8_act_table = resolve_q4_precision(cfg, &mut spec)?;
@@ -3009,6 +2997,7 @@ impl Qwen4Engine {
                 }
             }
         }
+        let live = LiveReporter::for_device(dev_slot.as_ref(), &cfg.model_dir);
         if let Some(dev) = dev_slot.as_ref() {
             // the cores this device answers with: a feature whose core does not answer is off
             // for this model beside others (or fails the load, `decide_tapped`)

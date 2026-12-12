@@ -324,6 +324,18 @@ impl Traffic {
         experts_per_row: u64,
         kind_fn: &dyn Fn(&str) -> Kind,
     ) -> Self {
+        Self::from_batched_graph_positions(gb, slot_rows, kv_positions, experts_per_row, kind_fn, &|_, _| None)
+    }
+
+    /// Batched traffic with per-tensor position counts for mixed sliding and global caches.
+    pub(crate) fn from_batched_graph_positions(
+        gb: &GraphBuilder,
+        slot_rows: &[u64],
+        kv_positions: u64,
+        experts_per_row: u64,
+        kind_fn: &dyn Fn(&str) -> Kind,
+        positions_fn: &dyn Fn(&str, &[u64]) -> Option<u64>,
+    ) -> Self {
         let widest = slot_rows.iter().copied().max().unwrap_or(1).max(1);
         let all: u64 = slot_rows.iter().sum::<u64>().max(1);
         let rules = |rows| TrafficRules {
@@ -331,10 +343,10 @@ impl Traffic {
             kv_positions,
             experts_per_row,
         };
-        let mut tr = Self::from_graph_kinds(gb, rules(widest), kind_fn);
+        let mut tr = Self::from_graph_positions(gb, rules(widest), kind_fn, positions_fn);
         if all != widest {
             // only the byte rules of weights depend on the rows of every slot
-            let wide = Self::from_graph_kinds(gb, rules(all), kind_fn);
+            let wide = Self::from_graph_positions(gb, rules(all), kind_fn, positions_fn);
             let w = Kind::Weight as usize;
             for p in 0..4 {
                 let extra = wide.bytes[p][w] - tr.bytes[p][w];

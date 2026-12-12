@@ -2275,19 +2275,12 @@ impl Qwen3Engine {
     /// `plan_only`: stop after the recipes and the memory plan (`Ok(None)`), no device.
     fn load_or_plan(cfg: &Qwen3Config, plan_only: bool) -> Result<Option<Self>, String> {
         let t_start = Instant::now();
-        let live = if plan_only {
-            LiveReporter::disabled()
-        } else {
-            LiveReporter::from_env("gaudium-rust", env!("CARGO_PKG_VERSION"), "engine", true)
-        };
         let model_name = cfg
             .model_dir
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("gaudium-model")
             .to_string();
-        live.set_model(&model_name);
-        live.set_phase("loading", "opening device and compiling recipes");
 
         let mut spec = crate::engine::model_spec(&cfg.model_dir)?;
         spec.validate()
@@ -2417,6 +2410,7 @@ impl Qwen3Engine {
                     .map_err(|e| format!("open Gaudi 2 device: {e}"))?,
             )
         };
+        let live = LiveReporter::for_device(dev_opt.as_ref(), &cfg.model_dir);
         let (free_hbm, total_hbm) = match &dev_opt {
             Some(dev) => dev
                 .memory_info()
