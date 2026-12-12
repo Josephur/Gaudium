@@ -1,10 +1,10 @@
 # Qwen4 Wave MME decode follow-up
 
-Measurements were taken on December 11, 2026 (Indianapolis time, EST). The controls use the merged #377 tree at `9194e700`. Silicon timings and output IDs are direct measurements (tier A). The experiments ran on one Gaudi 2 with the existing Wave MME firmware (ABI v1, capabilities `0x7f`). Timed runs used greedy `--generate`, one slot, temperature zero, the MTP gate disabled and up to 512 output tokens. BF16 and FP8 used 253,952 context. Hybrid FP8 used the 32,768 context of the earlier FP8-head benchmark. Within a row, the parent and branch used identical settings and prompts. The bare run loaded only the target. Fixed and adaptive runs also loaded the DFlash2 drafter. All targets used BF16 K/V and FP32 GDN recurrent state. The BF16 and FP8 runs kept the default BF16 head. Hybrid used BF16 dense weights, FP8 routed experts and the explicitly selected FP8 head.
+Measurements were taken on December 11, 2026 (Indianapolis time, EST). The original decode controls use the merged #377 tree at `9194e700`. Silicon timings and output IDs are direct measurements (tier A). The experiments ran on one Gaudi 2 with the existing Wave MME firmware (ABI v1, capabilities `0x7f`). The original timed runs used greedy `--generate`, one slot, temperature zero, the MTP gate disabled and up to 512 output tokens. BF16 and FP8 used 253,952 context. Hybrid FP8 used the 32,768 context of the earlier FP8-head benchmark. Within a row, the parent and branch used identical settings and prompts. The bare run loaded only the target. Fixed and adaptive runs also loaded the DFlash2 drafter. All targets used BF16 K/V and FP32 GDN recurrent state. The BF16 and FP8 runs kept the default BF16 head. Hybrid used BF16 dense weights, FP8 routed experts and the explicitly selected FP8 head.
 
 ## Batched FP8 bindings
 
-The one-slot branch of batched QSA feeds its slot-local activation directly into the shared output projection. With two slots, that projection consumes the concatenated activation. The original FP8 builder derived both the cast output and the calibration parameters from the input tensor name. The one-slot recipe consequently requested scales that the checkpoint never supplied. The builder now uses the layer's calibration name for the scale pair and retains the activation name for the cast output. The regression builds the shared model weight plan and checks that it can bind every calibration tensor requested by one-slot and two-slot graphs, for greedy and sampled steps with Wave MME on and off. The same host test also passed on an uncommitted integration tree with the dense FP8 fusions from #379. The original decode comparisons use the fixed #377 base. The PLE tier measurements at the end include #379 and #380.
+The one-slot branch of batched QSA feeds its slot-local activation directly into the shared output projection. With two slots, that projection consumes the concatenated activation. The original FP8 builder derived both the cast output and the calibration parameters from the input tensor name. The one-slot recipe consequently requested scales that the checkpoint never supplied. The builder now uses the layer's calibration name for the scale pair and retains the activation name for the cast output. The regression builds the shared model weight plan and checks that it can bind every calibration tensor requested by one-slot and two-slot graphs, for greedy and sampled steps with Wave MME on and off. The same host test also passed on an uncommitted integration tree with the dense FP8 fusions from #379. The original decode comparisons use the fixed #377 base. The [same-build PLE measurements](#same-build-gaudi-2-scorecard) include #379 and #380 and use a separate 256-token protocol.
 
 ## Where BF16 verify waited
 
@@ -173,6 +173,109 @@ The default and RustyBends test-target checks passed. The locked Rust suite pass
 
 The tiered runtime at `cf7caee0` builds on `4170bfb1`, including the #379 dense FP8 fusions and Wave-0 overlap. A single PLE layer contains 160,003,584 rows of 256 bytes (38.148 GiB). The gather passes the slot as the final tensor coordinate and lets the device generate the address. The SDK simulator compared every BF16 output against a host reference for all-host, all-HBM and mixed gathers at rows immediately below and above the 4 GiB boundary. The Gaudi 2 HAL specifies a 47-bit limit for the extended final TPC dimension. [Gaudi 2 HAL addressing limits](https://github.com/heyuanliu-intel/Intel_Gaudi3_Software/blob/6de1f66a4ab658685f23dbe007bdc9eb8fe8dbdf/synapse/src/hal_reader/include/hal_reader/gaudi2/hal.h#L31-L35).
 
-A preliminary hybrid FP8-head run loaded the full table into HBM in 40.77 s and reached engine-ready in 57.8 s. All 31,824 requested rows came from HBM. PLE retained zero host table bytes. The process used 0.924 GiB RSS in steady generation and peaked at 35.784 GiB during model loading. Across six prompts, all 1,366 generated IDs matched the corresponding prefixes in the earlier hybrid K=0 archive. On the five measured prompts the median decode rate was 134.12 tok/s and the median end-to-end rate was 124.56 tok/s. Across 1,353 same-width transitions, the median inter-step gap was 0.296 ms and p99 was 0.482 ms.
+### Same-build Gaudi 2 scorecard
+
+These Tier A measurements used a single Qwen4-35B-A3B release binary from `cf7caee0` (SHA-256 `c213d636c0ac481fe08964e297b9ffa0733a350a9dd98cb400c378fd988d93b9`) with the same kernels and Wave MME ABI v1. The [six-prompt suite](README.md#method-and-reproduce) used one slot, greedy chat without thinking, `--max-new 256 --dump-tokens` and a 128 MiB flight recorder with zero sleep. Prompts contained 36–173 input tokens. Context limits describe allocated capacity.
+
+* **Hybrid** used 32,768 context and `--precision hybrid-moe-fp8 --lm-head fp8` with BF16 dense weights and FP8 routed experts.
+* **BF16** used 253,952 context with BF16 weights and output head. Both precisions used BF16 KV and FP32 recurrent state.
+* **K=0** loaded only the target. **K=1,3,7** added the BF16 DFlash2 drafter with adaptive `--draft-k 1,3,7`.
+* **Split** used `--ple-tier hbm:20%,ram:50%,nvme:30%` and **RAM 8** used `--ple-tier ram:8g,nvme`. HBM and NVMe used `--ple-tier hbm` and `--ple-tier nvme`.
+
+**Every output length and token ID matched the same-precision NVMe K=0 control** across all six prompts, including warm-up. That covers 1,366 IDs per hybrid run and 1,375 per BF16 run. The full-HBM adaptive run served all 47,568 lookups from the device and reached slot 160,001,970 (byte offset 40,960,504,320). No host table was allocated.
+
+### Greedy performance
+
+Rates, cycle time and accepted length are medians of five prompts after warm-up. Wall tok/s divides all generated tokens by TTFT plus decode time, including on-demand compilation. The adjacent column removes reported compilation time, as do clean TTFT and prefill throughput. Neither wall rate includes model startup.
+
+| Model | PLE | K | Decode tok/s | Wall tok/s | Wall excl. compile (tok/s) | ms/step | Tokens/step | Clean TTFT (ms) | Prefill tok/s |
+|:---|:---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Hybrid | NVMe | 0 | 134.05 | 122.44 | 123.77 | 7.46 | 1.00 | 157.2 | 945 |
+| Hybrid | RAM 8 | 0 | 133.99 | 123.55 | 123.85 | 7.46 | 1.00 | 165.3 | 937 |
+| Hybrid | Split | 0 | 133.67 | 124.07 | 124.07 | 7.48 | 1.00 | 155.7 | 929 |
+| Hybrid | HBM | 0 | 134.24 | 124.58 | 124.58 | 7.45 | 1.00 | 154.9 | 964 |
+| Hybrid | Split | 1,3,7 | 185.76 | 130.75 | 163.86 | 13.29 | 2.43 | 166.9 | 912 |
+| Hybrid | Split repeat | 1,3,7 | 207.17 | 191.70 | 191.70 | 11.68 | 2.43 | 166.6 | 847 |
+| Hybrid | HBM | 1,3,7 | 209.54 | 193.76 | 193.76 | 11.54 | 2.43 | 166.0 | 930 |
+| BF16 | NVMe | 0 | 129.23 | 119.96 | 120.77 | 7.74 | 1.00 | 147.0 | 1004 |
+| BF16 | RAM 8 | 0 | 110.75 | 107.75 | 107.75 | 9.03 | 1.00 | 158.0 | 1001 |
+| BF16 | RAM 8 repeat | 0 | 129.13 | 120.14 | 120.52 | 7.74 | 1.00 | 148.0 | 1024 |
+| BF16 | RAM 8 | 1,3,7 | 186.10 | 128.58 | 166.65 | 13.65 | 2.48 | 150.7 | 935 |
+| BF16 | RAM 8 repeat | 1,3,7 | 205.10 | 179.94 | 183.56 | 11.95 | 2.48 | 151.3 | 937 |
+
+The first adaptive split run spent 1,204.8 and 1,196.3 ms compiling during the JSON and table prompts. A fresh process with cached recipes spent 28.9 and 23.7 ms respectively. The repeat followed the full-HBM adaptive run, which read the entire checkpoint table. File-cache residency was uncontrolled. The differences in decode gaps cannot be attributed to recipe compilation alone.
+
+### Device and host memory
+
+Ready time includes startup recipe preparation. All memory columns are GiB. PLE HBM includes gather inputs. Total HBM counts the engine's device arenas and shared workspace. The separate device-wide `hl-smi` gauge reported 96 GiB during decode for every configuration and could not distinguish placements. The host cap covers PLE rows and metadata. Decode RSS is the median of per-prompt medians sampled every 120 ms. Peak RSS uses the process high-water mark across startup and generation. Traffic is the [runtime estimate](../../profiling.md) over decode windows, with bandwidth relative to 2,450 GB/s.
+
+| Model | PLE | K | Ready (s) | Recipes (s) | PLE HBM | Total HBM | Host cap | Decode RSS | Peak RSS | Est. GB/step | Est. GB/s (% peak) |
+|:---|:---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Hybrid | NVMe | 0 | 12.5 | 0.05 | 0.000 | 38.292 | 0.000 | 0.816 | 35.587 | 5.41 | 725.1 (29.6%) |
+| Hybrid | RAM 8 | 0 | 12.2 | 0.04 | 0.000 | 38.292 | 8.000 | 0.826 | 35.594 | 5.41 | 724.5 (29.6%) |
+| Hybrid | Split | 0 | 14.0 | 0.05 | 7.630 | 45.921 | 19.074 | 0.839 | 35.437 | 5.41 | 722.5 (29.5%) |
+| Hybrid | HBM | 0 | 53.9 | 0.04 | 38.156 | 76.448 | 0.000 | 0.816 | 35.662 | 5.41 | 725.9 (29.6%) |
+| Hybrid | Split | 1,3,7 | 26.6 | 13.74 | 7.630 | 48.086 | 19.074 | 1.017 | 36.679 | 10.15 | 712.1 (29.1%) |
+| Hybrid | Split repeat | 1,3,7 | 13.3 | 0.11 | 7.630 | 48.086 | 19.074 | 0.852 | 36.442 | 10.14 | 839.5 (34.3%) |
+| Hybrid | HBM | 1,3,7 | 53.9 | 0.11 | 38.156 | 78.612 | 0.000 | 0.841 | 36.447 | 10.12 | 850.3 (34.7%) |
+| BF16 | NVMe | 0 | 35.2 | 0.05 | 0.000 | 74.269 | 0.000 | 0.819 | 66.347 | 7.06 | 912.6 (37.2%) |
+| BF16 | RAM 8 | 0 | 82.6 | 26.25 | 0.000 | 74.269 | 8.000 | 0.909 | 65.640 | 7.06 | 777.2 (31.7%) |
+| BF16 | RAM 8 repeat | 0 | 34.9 | 0.04 | 0.000 | 74.269 | 8.000 | 0.829 | 66.348 | 7.06 | 911.6 (37.2%) |
+| BF16 | RAM 8 | 1,3,7 | 150.4 | 115.10 | 0.000 | 76.672 | 8.000 | 1.015 | 67.778 | 14.27 | 1050.4 (42.9%) |
+| BF16 | RAM 8 repeat | 1,3,7 | 36.8 | 0.11 | 0.000 | 76.672 | 8.000 | 0.845 | 67.478 | 14.24 | 1196.2 (48.8%) |
+
+Loading the full HBM table took 41.67 s at K=0 and 40.47 s with the drafter. The highest sampled decode RSS for hybrid RAM 8 was 0.837 GiB. The 8 GiB allowance includes metadata and applies only to PLE. Model upload accounts for a much larger process peak.
+
+### Row sources and admissions
+
+Counters sum all six prompts, including prefill and speculative candidates. Each row counts against the source that supplied it before promotion. NVMe counts checkpoint reads that the OS page cache may satisfy. The split provided 7.622 GiB of HBM rows and 16.105 GiB of RAM rows after staging and metadata. The 8 GiB host budget provided 7.108 GiB of rows. These short runs populated only part of each cache.
+
+| Model | PLE | K | HBM hits | RAM hits | NVMe rows | Cold skips | RAM admissions | HBM promotions |
+|:---|:---|---:|---:|---:|---:|---:|---:|---:|
+| Hybrid | NVMe | 0 | 0 | 0 | 31,824 | 0 | 0 | 0 |
+| Hybrid | RAM 8 | 0 | 0 | 5,694 | 26,130 | 23,117 | 3,013 | 0 |
+| Hybrid | Split | 0 | 3,610 | 2,084 | 26,130 | 23,117 | 3,013 | 1,750 |
+| Hybrid | HBM | 0 | 31,824 | 0 | 0 | 0 | 0 | 0 |
+| Hybrid | Split | 1,3,7 | 4,702 | 2,658 | 40,144 | 35,416 | 4,728 | 2,308 |
+| Hybrid | Split repeat | 1,3,7 | 4,679 | 2,640 | 40,185 | 35,463 | 4,722 | 2,292 |
+| Hybrid | HBM | 1,3,7 | 47,568 | 0 | 0 | 0 | 0 | 0 |
+| BF16 | NVMe | 0 | 0 | 0 | 31,968 | 0 | 0 | 0 |
+| BF16 | RAM 8 | 0 | 0 | 5,250 | 26,718 | 23,219 | 3,499 | 0 |
+| BF16 | RAM 8 repeat | 0 | 0 | 5,250 | 26,718 | 23,219 | 3,499 | 0 |
+| BF16 | RAM 8 | 1,3,7 | 0 | 6,868 | 40,380 | 35,538 | 4,842 | 0 |
+| BF16 | RAM 8 repeat | 1,3,7 | 0 | 6,868 | 40,444 | 35,586 | 4,858 | 0 |
+
+At K=0, the split reproduced the host replay's hit, cold-skip and promotion counts. No partial cache reached capacity on the card. Adaptive runs can choose different widths and examine different candidate rows while emitting the same IDs.
+
+### Gaps between same-width model launches
+
+Gaps run from the last observed signal of a model launch to the first of the next launch at the same width, including any intervening PLE gather. They include warm-up and exclude prefill and width changes. Adaptive rows pool eligible pairs across K=1, 3 and 7. The recorder retained every sample.
+
+| Model | PLE | K | Pairs | p50 (ms) | p99 (ms) | Max (ms) |
+|:---|:---|---:|---:|---:|---:|---:|
+| Hybrid | NVMe | 0 | 1,354 | 0.304 | 0.549 | 32.287 |
+| Hybrid | RAM 8 | 0 | 1,348 | 0.306 | 0.546 | 0.736 |
+| Hybrid | Split | 0 | 1,352 | 0.315 | 0.540 | 0.684 |
+| Hybrid | HBM | 0 | 1,354 | 0.278 | 0.575 | 0.843 |
+| Hybrid | Split | 1,3,7 | 543 | 1.644 | 18.357 | 21.784 |
+| Hybrid | Split repeat | 1,3,7 | 538 | 0.445 | 0.842 | 2.026 |
+| Hybrid | HBM | 1,3,7 | 541 | 0.303 | 0.502 | 0.640 |
+| BF16 | NVMe | 0 | 1,359 | 0.336 | 0.485 | 20.866 |
+| BF16 | RAM 8 | 0 | 1,362 | 0.460 | 47.523 | 53.194 |
+| BF16 | RAM 8 repeat | 0 | 1,363 | 0.337 | 0.594 | 0.770 |
+| BF16 | RAM 8 | 1,3,7 | 557 | 1.518 | 15.005 | 16.647 |
+| BF16 | RAM 8 repeat | 1,3,7 | 555 | 0.383 | 0.706 | 4.304 |
+
+BF16 RAM 8 had the same 5,250 RAM hits and 26,718 checkpoint reads in both K=0 runs. The p99 gap fell from 47.523 to 0.594 ms on the repeat. The run order was RAM 8 K=0, NVMe K=0, RAM 8 adaptive, then both RAM 8 repeats. The first BF16 adaptive JSON prefill spent 18,529.1 ms preparing recipes, compared with 28.1 ms on the repeat. These results show substantial run-to-run variation with checkpoint backing. The six short prompts do not establish latency for a sustained workload or a full cache.
+
+### Two-slot FP8 serving
+
+The rebased server used `--parallel 2`, a 4,096-token context per slot, prefill tile 64, FP8 weights, the default BF16 head and the split set with `--model-ple-tier`. The DFlash2 model was loaded. All four requests reported `K=0 FP8 greedy`, zero draft tokens and zero cached prompt tokens. The engine allocated 44.265 GiB of HBM, including 7.630 GiB for PLE, and was ready in 99.5 s.
+
+Two distinct prompts ran first alone and then concurrently. The pair matched **128/128 token IDs** and both response texts against the solo runs. Each solo request took 63 decode launches. The pair shared 71 launches. During the pair, PLE served 715 rows from HBM, 732 from RAM and 1,481 from the checkpoint, with 478 HBM promotions. Both batch widths bound the FP8 scales successfully, including the one-slot projection that previously requested `s0_L3_core_cs`.
+
+### Rebased build checks
+
+Both locked Rust test-target checks passed, including the opt-in RustyBends build. The locked suite passed 1,892 tests with 32 ignored, including the reference documentation checks. All 133 UI tests and repository hygiene passed. The kernel build emitted no warnings or errors and the simulator passed 30 of 30 cases. The gather object contains 1,344 bytes of text and no read-only data.
 
 An off-card replay used the six original prompts, their generated IDs, the production tokenizer and the validated 38.148 GiB checkpoint. Each of the four cache configurations reproduced all 8,146,944 reference bytes in 1,384 prefill and decode steps. The largest requested checkpoint row was 159,988,095, at byte offset 40,956,952,320 (38.144 GiB). A 64-slot device cache and a 128-slot RAM cache forced 158 device and 406 RAM evictions. A larger exclusive cache served 3,610 rows from simulated device slots, 2,084 from RAM and 26,130 from the checkpoint, with 23,117 cold skips and 1,750 promotions. These counts come from host replay of the production admission code.
