@@ -2427,6 +2427,9 @@ fn prepare(
     let recipe = &rt.recipes[key];
     let mut exact = select_exact_bindings(recipe, &pool)?;
     crate::engine::insight::rebind(&mut exact, &rt.tap_names, &rt.act_addr, tap_slot);
+    if let Some(mme_rt) = &eng.mme_wave {
+        mme_rt.bind_wave_router(&recipe.fingerprint, &mut exact)?;
+    }
     let prepared = recipe
         .prepare_launch(&exact)
         .map_err(|e| format!("prepare {}: {e}", recipe.name))?;

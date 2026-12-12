@@ -769,7 +769,8 @@ static std::string case_wave_plan(Glue&, bool fp8) {
     Glue g;
     if (!g.open(g_kdir + "/libgaudium_mme.so")) return "cannot load Wave MME glue";
     std::string timings;
-    for (bool v2 : {false, true}) for (uint32_t t : {1u, 2u, 4u, 8u, 12u, 16u, 64u, 128u, 256u, 512u, 1024u, 2048u}) {
+    for (int version : {1, 2, 3}) for (uint32_t t : {1u, 2u, 4u, 8u, 12u, 16u, 64u, 128u, 256u, 512u, 1024u, 2048u}) {
+        const bool v2 = version >= 2, compact = version == 3;
         if (v2 && (t < 2 || t > 16)) continue;
         constexpr uint32_t k = 8, ne = 256;
         const uint32_t routes = k * t, cap = std::min(t, 64u);
@@ -779,8 +780,8 @@ static std::string case_wave_plan(Glue&, bool fp8) {
         const uint32_t slots = width * waves;
         for (uint32_t offset : {5u, 128u}) {
             Buf rid(DATA_I32, {k, t}), pos(DATA_I32, {k, t}), meta(DATA_I32, {8});
-            Buf router(DATA_I32, {v2 ? 131072u : slots + 128}), count(DATA_I32, {slots}), expert(DATA_I32, {slots});
-            const uint32_t config[] = {512, 768, offset, width * 2, width, waves, v2 ? UINT32_MAX : 1u, 1};
+            Buf router(DATA_I32, {compact ? 16384u : v2 ? 131072u : slots + 128}), count(DATA_I32, {slots}), expert(DATA_I32, {slots});
+            const uint32_t config[] = {512, 768, offset, width * 2, width, waves, compact ? UINT32_MAX - 1 : v2 ? UINT32_MAX : 1u, 1};
             memcpy(meta.bytes.data(), config, sizeof(config));
             std::fill(router.bytes.begin(), router.bytes.end(), 0x5a);
             std::vector<uint8_t> expected_router = router.bytes;
@@ -805,7 +806,10 @@ static std::string case_wave_plan(Glue&, bool fp8) {
                 for (unsigned s = 0; s < slots; ++s) {
                     const uint16_t entry = experts[s] < 0 ? 0xffff : config[phase] + experts[s];
                     const uint32_t index = offset + (s / width) * width * 2 + phase * width + s % width;
-                    if (v2) {
+                    if (compact) {
+                        const uint32_t word = counts[s] ? (uint32_t(counts[s]) << 16) | uint32_t(experts[s]) : 0u;
+                        memcpy(expected_router.data() + 4 * index, &word, sizeof(word));
+                    } else if (v2) {
                         uint32_t words[8] = {};
                         if (counts[s]) {
                             words[0] = entry + (s / width) * 2 * ne;
@@ -826,7 +830,7 @@ static std::string case_wave_plan(Glue&, bool fp8) {
                 || memcmp(counts.data(), count.bytes.data(), slots * 4)
                 || (fp8 && memcmp(experts.data(), expert.bytes.data(), slots * 4)))
                 return "planner output differs at T=" + std::to_string(t) + ", offset=" + std::to_string(offset);
-            if (offset == 5) timings += std::string(v2 ? " V2 T=" : " T=") + std::to_string(t) + " " + std::to_string(g_cycles);
+            if (offset == 5) timings += std::string(compact ? " compact T=" : v2 ? " V2 T=" : " T=") + std::to_string(t) + " " + std::to_string(g_cycles);
         }
     }
     g_note = timings;

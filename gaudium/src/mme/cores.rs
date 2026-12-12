@@ -11,7 +11,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use g2cf_proto::mme_indirect::{validate_ctrl_config, validate_v2_pair, G2cfMmeCtrlV1};
+use g2cf_proto::mme_indirect::{
+    validate_compact_pair, validate_ctrl_config, validate_v2_pair, G2cfMmeCtrlV1,
+    CTRL_FLAG_COMPACT_BUCKETS,
+};
 
 use super::layout::{self as fw, ctrl};
 use crate::synapse::hw_block::{map_hw_block, unmap_hw_block};
@@ -40,7 +43,7 @@ impl IndirectConfig {
     /// backing allocations and the contents of each table, router and slot.
     pub fn validate(&self) -> Result<(), String> {
         if self.mode == fw::MODE_BUCKET_V2 {
-            // TODO(rusty-bends-overhaul): Disjoint 64-byte experts and 32-byte slots fit one window.
+            // TODO(rusty-bends-overhaul): Disjoint 64-byte tables and 4- or 32-byte slots fit one window.
             let ctrl = G2cfMmeCtrlV1 {
                 mode: self.mode,
                 flags: self.flags,
@@ -567,9 +570,14 @@ impl MmeCores {
     }
 
     // TODO(rusty-bends-overhaul): Both live controls must belong to this session before mode 3.
-    fn check_v2_pair(c0: &MmeCoreLink, c2: &MmeCoreLink) -> Result<(), String> {
-        validate_v2_pair(&[c0.v2_identity()?, c2.v2_identity()?])
-            .map_err(|code| format!("MME V2 pair refused ({})", fw::fault_name(code)))
+    fn check_v2_pair(c0: &MmeCoreLink, c2: &MmeCoreLink, compact: bool) -> Result<(), String> {
+        let pair = [c0.v2_identity()?, c2.v2_identity()?];
+        let result = if compact {
+            validate_compact_pair(&pair)
+        } else {
+            validate_v2_pair(&pair)
+        };
+        result.map_err(|code| format!("MME V2 pair refused ({})", fw::fault_name(code)))
     }
 
     /// Returns whether both MME cores are verified and usable.
@@ -728,7 +736,14 @@ impl MmeCores {
             if !self.indirect_v2 {
                 return Err("MODE_BUCKET_V2 requires a pinned image and CAP_INDIRECT_V2".into());
             }
-            Self::check_v2_pair(c0, c2)?;
+            let compact = cfg0.flags & CTRL_FLAG_COMPACT_BUCKETS != 0;
+            if compact != (cfg2.flags & CTRL_FLAG_COMPACT_BUCKETS != 0)
+                || (compact && (!super::start::started().is_some_and(|s| s.is_compact())
+                    || cfg0 != cfg2))
+            {
+                return Err("compact buckets require a pinned image and identical controls".into());
+            }
+            Self::check_v2_pair(c0, c2, compact)?;
         }
 
         let result = c0
@@ -796,7 +811,8 @@ fn open_core(
 /// when `--mme-firmware` was staged. Crate-private and guarded by `ACTIVE_SESSION` so only
 /// `HpuDevice::open_gaudi2_with_teardown` can own the active session.
 pub(crate) fn start_for_device() -> Option<MmeCores> {
-    let indirect_v2 = super::start::started()?.is_v2();
+    let staged = super::start::started()?;
+    let indirect_v2 = staged.is_v2();
     if ACTIVE_SESSION
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
@@ -832,7 +848,7 @@ pub(crate) fn start_for_device() -> Option<MmeCores> {
         }
     };
     if indirect_v2 {
-        if let Err(e) = MmeCores::check_v2_pair(&c0, &c2) {
+        if let Err(e) = MmeCores::check_v2_pair(&c0, &c2, staged.is_compact()) {
             ACTIVE_SESSION.store(false, Ordering::Release);
             eprintln!("[gaudium] MME cores off: {e}");
             return None;
@@ -943,6 +959,34 @@ mod tests {
     }
 
     #[test]
+    fn compact_needs_both_capabilities_the_correct_pin_and_the_short_slot_stride() {
+        let mut a = vec![0; (fw::DCCM_BYTES / 4) as usize];
+        let mut b = a.clone();
+        let c0 = fake_core(&mut a, 31, 0, 0x1ff);
+        let old = fake_core(&mut b, 32, 1, 0xff);
+        assert!(MmeCores::check_v2_pair(&c0, &old, true).is_err());
+        assert!(MmeCores::check_v2_pair(&c0, &old, false).is_ok());
+        let c2 = fake_core(&mut b, 32, 1, 0x1ff);
+        assert!(MmeCores::check_v2_pair(&c0, &c2, true).is_ok());
+        let mut cfg = bucket_cfg();
+        cfg.router_hbm_off = fw::HBM_WIN_SIZE as u32 - 4 * cfg.router_entries;
+        assert!(cfg.validate().is_err());
+        cfg.flags |= CTRL_FLAG_COMPACT_BUCKETS;
+        cfg.validate().unwrap();
+        cfg.table_entries = 513;
+        assert!(cfg.validate().is_err());
+        cfg.table_entries = 64;
+        let pair = MmeCores {
+            dcore0: Mutex::new(c0),
+            dcore2: Mutex::new(c2),
+            indirect_v2: true,
+        };
+        assert!(pair.configure_reset_per_launch(&cfg).is_err());
+        assert_eq!(pair.dcore0.lock().unwrap().ctl(ctrl::CFG_SEQ), 0);
+        assert_eq!(pair.dcore2.lock().unwrap().ctl(ctrl::CFG_SEQ), 0);
+    }
+
+    #[test]
     fn v2_requires_the_pinned_image_and_two_live_cores_before_either_write() {
         let mut a = vec![0; (fw::DCCM_BYTES / 4) as usize];
         let mut b = a.clone();
@@ -950,7 +994,7 @@ mod tests {
         let c2 = fake_core(&mut b, 32, 1, 0xff);
         assert!(c0.verify(0, false).unwrap_err().contains("staged image"));
         assert!(c0.configure(&bucket_cfg(), Duration::ZERO).is_err());
-        assert_eq!(MmeCores::check_v2_pair(&c0, &c2), Ok(()));
+        assert_eq!(MmeCores::check_v2_pair(&c0, &c2, false), Ok(()));
         let pair = MmeCores {
             dcore0: Mutex::new(c0),
             dcore2: Mutex::new(c2),
@@ -985,7 +1029,7 @@ mod tests {
         let mut b = a.clone();
         let c0 = fake_core(&mut a, 31, 0, 0x7f);
         let c2 = fake_core(&mut b, 32, 1, 0x7f);
-        assert!(MmeCores::check_v2_pair(&c0, &c2).is_err());
+        assert!(MmeCores::check_v2_pair(&c0, &c2, false).is_err());
         let pair = MmeCores {
             dcore0: Mutex::new(c0),
             dcore2: Mutex::new(c2),

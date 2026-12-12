@@ -1,6 +1,9 @@
 # Qwen4-35B-A3B Wave MME mode 3 on Gaudi 2
 
-**Decision.** Keep the V1 router as the default. Exact variable heights preserved every
+This is the original 32-byte slot experiment. See the [compact follow-up](compact.md)
+for the new image, four-byte slots, repeated timings and verification.
+
+**Original decision.** Keep the V1 router as the default. Exact variable heights preserved every
 tested token but added about 5 ms per fixed K=7 device step. The two routed projections
 account for almost all of that increase. Loading the V2 firmware alone does not require
 switching routers.

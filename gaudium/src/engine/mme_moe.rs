@@ -1351,7 +1351,11 @@ impl MmeWaveRuntime {
             ));
         }
         let plan = ctrl_window_plan(spec.n_layers, spec.n_experts)?;
-        let placed = v::nc_window_place(raw_ctrl_addr, plan.span, fw::HBM_WIN_SIZE);
+        let placed = if buckets::staged(spec.n_layers, spec.n_experts) {
+            buckets::place(raw_ctrl_addr, &plan)?
+        } else {
+            v::nc_window_place(raw_ctrl_addr, plan.span, fw::HBM_WIN_SIZE)
+        };
         if !v::nc_in_window(placed, plan.span, fw::HBM_WIN_SIZE) {
             return Err(format!(
                 "Wave MME control window [{placed:#x}, {:#x}) crosses a 256 MiB boundary",
@@ -1632,14 +1636,19 @@ impl MmeWaveRuntime {
         } else {
             self.get_or_parse_wave_map(recipe, &expected)?
         };
-        self.register_monolithic_map(
+        let result = self.register_monolithic_map(
             &HpuWaveOps(dev),
             &recipe.fingerprint,
             &recipe.name,
             rows,
             k_top,
             &map,
-        )
+        );
+        if result.is_err() {
+            // A failed metadata upload cannot leave a private range registered for reuse.
+            self.v2_recipes.remove(&recipe.fingerprint);
+        }
+        result
     }
 
     fn register_monolithic_map(
@@ -1671,8 +1680,15 @@ impl MmeWaveRuntime {
         }
         let slot_base = meta_slot_base(self.meta_addr, &self.plan, slot_idx)?;
         let mut meta_rows = self.build_monolithic_meta_rows(recipe_name, map)?;
-        if self.v2_recipes.contains_key(fp) {
+        if let Some(plan) = self.v2_recipes.get(fp) {
             for (l, row) in meta_rows.iter_mut().enumerate() {
+                if plan.compact() {
+                    // Compact words carry the local expert. The negotiated run selects the bank.
+                    row[0] = 0;
+                    row[1] = 0;
+                    row[6] = -2;
+                    continue;
+                }
                 // V2 has no sentinel at index zero. Each wave owns two tables.
                 row[0] = (2 * l * map.layers[l].n_waves as usize * self.ne) as i32;
                 row[1] = row[0] + self.ne as i32;
@@ -1701,8 +1717,9 @@ impl MmeWaveRuntime {
     /// decode / verify recipe (`register_monolithic` must have been called when preparing its
     /// `PreparedLaunch`).
     ///
-    /// V2 drains and publishes the recipe-specific table and slot image once on entry or
-    /// shape change. A repeated V2 launch reuses it after the previous completion check.
+    /// V2 drains and arms the recipe-specific configuration on entry or shape change.
+    /// Only recipes outside the resident set also upload the table and slots here.
+    /// A repeated V2 launch reuses its configuration after the previous completion check.
     /// V1 uses the following transitions.
     /// - **Cold entry** (from `Disarmed`, `Uncertain`, or `PrefillTile`): drains `compute_stream`,
     ///   zeroes the full `rtr[]` buffer (`plan.rtr_bytes`), and configures ARC31/32 DCCM once with
@@ -2852,19 +2869,19 @@ mod tests {
     #[derive(Default)]
     pub(super) struct MockWaveOps {
         sync_compute: std::cell::Cell<usize>,
-        h2d_copies: std::cell::RefCell<Vec<(u64, usize)>>,
+        pub(super) h2d_copies: std::cell::RefCell<Vec<(u64, usize)>>,
         zero_compute: std::cell::RefCell<Vec<(u64, u64)>>,
-        dccm_monolithic: std::cell::RefCell<Vec<IndirectConfig>>,
+        pub(super) dccm_monolithic: std::cell::RefCell<Vec<IndirectConfig>>,
         dccm_relative: std::cell::RefCell<Vec<(IndirectConfig, u32)>>,
         passthrough: std::cell::Cell<usize>,
         passthrough_reset: std::cell::Cell<usize>,
         wd_seq: std::cell::Cell<(u32, u32)>,
         fail_zero_compute: std::cell::Cell<bool>,
-        fail_dccm: std::cell::Cell<bool>,
+        pub(super) fail_dccm: std::cell::Cell<bool>,
     }
 
     impl MockWaveOps {
-        fn clear_counts(&self) {
+        pub(super) fn clear_counts(&self) {
             self.sync_compute.set(0);
             self.h2d_copies.borrow_mut().clear();
             self.zero_compute.borrow_mut().clear();

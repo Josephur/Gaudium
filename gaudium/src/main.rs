@@ -245,8 +245,8 @@ fn print_usage() {
          \x20 --mme-buckets-v2      Experimental Qwen4-35B-A3B variable-height Wave MME decode for\n\
          \x20                       2 through 16 rows. Requires --mme-firmware. The authenticated\n\
          \x20                       V2 image and both live cores must support CAP_INDIRECT_V2.\n\
-         \x20                       V1 images retain V1 routing. Off by default because V2 costs\n\
-         \x20                       more device time on the measured model. Prefill stays on V1.\n\
+         \x20                       Compact runs require the pinned CAP_COMPACT_BUCKETS image\n\
+         \x20                       and both live cores. V1 images and prefill keep V1 routing.\n\
          \x20 --context-radar       Opt-in (default: off; needs --nic-firmware). One NIC core keeps\n\
          \x20                       a summary of every chunk of the context (the summed keys of one\n\
          \x20                       attention layer) and, for each decode step, scores the step's\n\

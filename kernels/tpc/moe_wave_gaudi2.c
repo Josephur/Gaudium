@@ -71,6 +71,19 @@ static inline void rtr_flush(tensor rtr_in, tensor rtr_out, int wi, unsigned int
         }                                                                                \
     } while (0)
 
+// A compact run fixes A/C and the B bank. Both projections consume the
+// same local expert and height. Never round the writes into a dense gap.
+// TODO(rusty-bends-overhaul): Each active word fits two u16 fields, all remaining words are zero.
+static inline void wave_words(tensor router, int start, int width, int first, int used)
+{
+    for (int i = 0; i < width; ++i) {
+        const int s = first + i;
+        const int word = s < used ? (SLOT_CNT[s] << 16) | SLOT_EXP[s] : 0;
+        s_i32_st_g(gen_addr(((int5){start + i, 0, 0, 0, 0}), router), word);
+        s_i32_st_g(gen_addr(((int5){start + width + i, 0, 0, 0, 0}), router), word);
+    }
+}
+
 // Eight 32-byte G2cfMmeSlotV2 records per vector. The host owns dense
 // records. Only touch the two routed intervals, including their empty tails.
 // TODO(rusty-bends-overhaul): active slot s has 0 < rows <= C and both
@@ -119,7 +132,8 @@ void main(tensor rid, tensor meta, tensor rtr_in,
     const int n_waves      = s_i32_ld_g(gen_addr(((int5){5, 0, 0, 0, 0}), meta));
     // Negative descriptor count selects V2. V1 counts are always positive.
     const int mode_count   = s_i32_ld_g(gen_addr(((int5){6, 0, 0, 0, 0}), meta));
-    const int v2           = mode_count == -1;
+    const int compact      = mode_count == -2;
+    const int v2           = mode_count == -1 || compact;
     const int a12          = v2 ? 1 : mode_count;
     const int a3           = s_i32_ld_g(gen_addr(((int5){7, 0, 0, 0, 0}), meta));
     const int rtr_u16_cap   = get_dim_size(rtr_out, 0) * 2;
@@ -127,11 +141,12 @@ void main(tensor rid, tensor meta, tensor rtr_in,
     const int contig_rtr    = (n_waves == 1) || (wave_stride == rtr_total_u16);
     const int64 lane        = (int64)read_lane_id_4b_b();
 
+    if (mode_count < -2 || mode_count == 0) return;
     if (v2 && (K != 8 || T < 2 || T > 16 || C != T || NE != 256 ||
                wave_slots < 8 || wave_slots > 64 || (wave_slots & 7) ||
                n_waves < 1 || n_waves > 2 || S_total != n_waves * wave_slots ||
                S_total < K*T || wave_stride != 2*wave_slots || a3 != 1 ||
-               rtr_off < 0 || rtr_off > get_dim_size(rtr_out, 0)/8 - 2*S_total)) return;
+               rtr_off < 0 || rtr_off > get_dim_size(rtr_out, 0)/(compact ? 1 : 8) - 2*S_total)) return;
 
     // Small single-wave decode has eight routes per token and one descriptor per
     // slot in each projection. Keep the row-major first-use assignment, including
@@ -229,7 +244,8 @@ void main(tensor rid, tensor meta, tensor rtr_in,
         v_i32_st_tnsr(((int5){0, 0, 0, 0, 0}), slot_exp, experts);
 #endif
         if (v2) {
-            wave_slots_v2(rtr_out, rtr_off, wave_slots, tbl_w12_base, tbl_w3_base, 0, used, C);
+            if (compact) wave_words(rtr_out, rtr_off, wave_slots, 0, used);
+            else wave_slots_v2(rtr_out, rtr_off, wave_slots, tbl_w12_base, tbl_w3_base, 0, used, C);
             return;
         }
         // Scalar router stores share the cache domain of the two boundary reads.
@@ -350,7 +366,8 @@ void main(tensor rid, tensor meta, tensor rtr_in,
             const int first = wave * wave_slots;
             int used = first;
             while (used < first + wave_slots && SLOT_CNT[used]) ++used;
-            wave_slots_v2(rtr_out, rtr_off + wave * wave_stride, wave_slots,
+            if (compact) wave_words(rtr_out, rtr_off + wave * wave_stride, wave_slots, first, used);
+            else wave_slots_v2(rtr_out, rtr_off + wave * wave_stride, wave_slots,
                           tbl_w12_base + wave * 2 * NE, tbl_w3_base + wave * 2 * NE,
                           first, used, C);
         }

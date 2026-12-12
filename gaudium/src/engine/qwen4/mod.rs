@@ -3698,10 +3698,14 @@ impl Qwen4Engine {
                         None => None,
                     };
                     let prepare = |parity: bool| -> Result<PreparedLaunch, String> {
-                        step.prepare_launch(&tap_bound(
+                        let mut bindings = tap_bound(
                             addrs.step_bindings_with_meta(step, parity, meta_base)?,
                             parity,
-                        ))
+                        );
+                        if let Some(rt) = mme_rt.as_deref() {
+                            rt.bind_wave_router(&step.fingerprint, &mut bindings)?;
+                        }
+                        step.prepare_launch(&bindings)
                         .map_err(|e| {
                             format!(
                                 "prepare speculative step K={k} (parity {}): {e}",

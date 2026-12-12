@@ -27,8 +27,13 @@ pub const CLUSTER_PATH: &str = "/gaudi2/cores/engine_clusters/1";
 pub const CLUSTER_NAME: &str = "mme";
 pub const STOCK_IMAGE: &str = "eng_mme_cmpt";
 
-/// G2CFirm's measured Stage-5 MME image. Its control block still speaks ABI 1.
-const V2_SHA256: &str = "c604f7051c1fbda8b978aef7b4473907ab240d7c5ebab0736779c8cdf604c70a";
+/// Measured G2CFirm Stage-5 images at 44437fa, 47989d3 and 1185755. All use ABI 1.
+const COMPACT_SHA256: &str = "ea2502fe92eb28deb6eb275d5452bf463209eed1b05de97644c40f94a73a2269";
+const V2_SHA256: [&str; 3] = [
+    COMPACT_SHA256,
+    "c604f7051c1fbda8b978aef7b4473907ab240d7c5ebab0736779c8cdf604c70a",
+    "af807551f6be1574f3ba96d7ee34996efd1005c07051c0a18119728f111454d3",
+];
 
 /// Staged MME firmware state recorded before SynapseAI initialization.
 #[derive(Debug, Clone)]
@@ -45,7 +50,11 @@ pub struct Started {
 impl Started {
     /// Offline eligibility only. Live use additionally requires a verified ARC pair.
     pub fn is_v2(&self) -> bool {
-        self.sha256 == V2_SHA256
+        V2_SHA256.contains(&self.sha256.as_str())
+    }
+
+    pub fn is_compact(&self) -> bool {
+        self.sha256 == COMPACT_SHA256
     }
 }
 
@@ -142,11 +151,11 @@ fn checked_digest(bytes: &[u8]) -> Result<String, String> {
     }
     let digest = crate::synapse::recipe_cache::sha256_hex(bytes);
     // TODO(rusty-bends-overhaul): A tagged V2 image must match the complete measured binary.
-    // V1 leaves this IVT-to-text gap zero. The digest covers all four V2 tag words
+    // V1 leaves this IVT-to-text gap zero. The digest covers the V2 and optional compact tags
     // (G2M2, capabilities and both strides), including corruption of the tag itself.
-    if hbm[0x80..0x90] != [0; 16] && digest != V2_SHA256 {
+    if hbm[0x80..0xa0] != [0; 32] && !V2_SHA256.contains(&digest.as_str()) {
         return Err(format!(
-            "unrecognized G2M2 firmware SHA-256 {digest}, expected {V2_SHA256}"
+            "unrecognized G2M2 firmware SHA-256 {digest}, expected one of {V2_SHA256:?}"
         ));
     }
     Ok(digest)
@@ -252,7 +261,7 @@ pub unsafe fn prepare_with_buckets(image: &Path, buckets_requested: bool) -> Res
         ),
         None => eprintln!("[gaudium] {FLAG}: {OVERRIDE_ENV} = the MME cluster's image name"),
     }
-    if buckets_requested && sha256 != V2_SHA256 {
+    if buckets_requested && !V2_SHA256.contains(&sha256.as_str()) {
         eprintln!("[gaudium] --mme-buckets-v2: V1 image, retaining V1 routing");
     }
     let _ = STARTED.set(Started {
@@ -324,6 +333,9 @@ mod tests {
         image[tag..tag + 16].copy_from_slice(b"G2M2\xff\0\0\0\x40\0\0\0\x20\0\0\0");
         assert!(check_image(&image).unwrap_err().contains("SHA-256"));
         image[tag] ^= 1;
+        assert!(check_image(&image).unwrap_err().contains("SHA-256"));
+        image[tag..tag+16].fill(0);
+        image[tag+16..tag+20].copy_from_slice(b"G2MC");
         assert!(check_image(&image).unwrap_err().contains("SHA-256"));
     }
 
