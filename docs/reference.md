@@ -83,6 +83,29 @@ Usage:
                                             patching, MODE_ROUTED + 0xFFFF NULL_DESC skip,
                                             and clean restore (opens the card; no model is
                                             loaded)
+  gaudium --q4-direct-w12 <capture>       Replay a Qwen4 BF16 layer-0 projection on
+                                            stock SCAL with SRAM and HBM weights.
+                                            Requires Linux x86-64, an exclusive lease,
+                                            GAUDI_CARD_OWNER, GAUDI_CARDLOCK_DIR and the
+                                            pinned full-sram.json SCAL_CFG_OVERRIDE_PATH.
+  gaudium --q4-direct-experts <capture> <kernels>
+                                            Replay BF16 experts through the layer 0 sum.
+                                            Requires a new capture, pinned kernels
+                                            and the same lease and SCAL setup as above.
+  gaudium --q4-direct-dag <capture> <kernels>
+                                            Compare one resident expert graph with four
+                                            stages using the same BF16 expert capture.
+  gaudium --q4-direct-hot <capture> <model>
+                                            Check Qwen4 projections and attention from
+                                            a capture with the same checkpoint and lease.
+  gaudium --q4-direct-hc <capture> <model> <kernels> <H6>
+                                            Replay BF16 hyper-connections with a private
+                                            H6 table under a separate stock SCAL lease.
+  GAUDIUM_Q4_CAPTURE_HOT                   Private BF16 rows, KV and FP32 attention data
+                                            for --q4-direct-hot or --q4-direct-hc.
+  GAUDIUM_Q4_CAPTURE_W12                   New private file for a Qwen4-35B-A3B BF16
+                                            --generate run with Wave MME and no draft.
+                                            Contains weights and prompt-derived data.
   gaudium --probe-copy [GiB]                Measure copies between the card and host memory
                                             (both directions, through the pinned transfer ring
                                             the host-RAM prefix cache uses; opens the card;
@@ -1054,6 +1077,16 @@ Generate options:
                         other families: the model's own template, reasoning off with --no-think)
   --no-think            Disable thinking block (with --chat)
   --system <text>       System prompt (with --chat)
+  --q4-direct <H6>      Experimental --generate only, Linux x86-64. Qwen4-35B-A3B BF16,
+                        greedy K=0 text, one lane, --max-ctx 4096 (3968 usable tokens).
+                        Requires gaudi-card, verified H6 and the Compact MME SCAL patch.
+                        Start with --generate and omit Synapse and firmware flags.
+                        --profile-steps counts rows here. Its TSV gives host times and
+                        QMAN publication boundaries. Supply a new path for each trace.
+  --q4-save-prefill <new-dir>  Save private BF16 Qwen4-35B-A3B Wave MME text state for
+                        local decode comparisons, K=0, context 4096. One file per prompt.
+  --q4-resume-prefill <dir>  With --q4-direct, restore matching prompt and checkpoint
+                        state. Use only trusted local files. The head runs again.
   --max-new <N>         Maximum tokens to generate (default: 64)
   --max-ctx <N>         Context capacity, multiple of 4096 (default: 4096)
   --temperature <F>     Sampling temperature; 0 = greedy (default: 0.0)

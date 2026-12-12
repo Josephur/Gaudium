@@ -3,14 +3,33 @@
 version = 4
 
 [[package]]
+name = "g2cf-exec"
+version = "0.1.0"
+source = "git+https://github.com/Josephur/G2CFirm-SDK?rev=b7bba184506b1dc1ee097285f1058bb9c1f39050#b7bba184506b1dc1ee097285f1058bb9c1f39050"
+dependencies = [
+ "g2cf-mme-desc",
+ "g2cf-proto",
+]
+
+[[package]]
+name = "g2cf-mme-desc"
+version = "0.1.0"
+source = "git+https://github.com/Josephur/G2CFirm-SDK?rev=b7bba184506b1dc1ee097285f1058bb9c1f39050#b7bba184506b1dc1ee097285f1058bb9c1f39050"
+dependencies = [
+ "g2cf-proto",
+]
+
+[[package]]
 name = "g2cf-proto"
 version = "0.1.0"
-source = "git+https://github.com/Josephur/G2CFirm-SDK?rev=c8bf06ee4aadae4f42b8da4e71012e0ac598ba06#c8bf06ee4aadae4f42b8da4e71012e0ac598ba06"
+source = "git+https://github.com/Josephur/G2CFirm-SDK?rev=b7bba184506b1dc1ee097285f1058bb9c1f39050#b7bba184506b1dc1ee097285f1058bb9c1f39050"
 
 [[package]]
 name = "gaudium"
 version = "0.0.2"
 dependencies = [
+ "g2cf-exec",
+ "g2cf-mme-desc",
  "g2cf-proto",
  "rusty-bends-build",
 ]

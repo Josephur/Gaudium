@@ -1,0 +1,169 @@
+use super::*;
+use crate::engine::qwen4::{direct::planner::DecodePlan, tests::spec_35b};
+
+#[test]
+fn only_live_rows_are_transferred_in_logical_order() {
+    let mut v: Vec<_> = (0..4096).map(v_row).collect();
+    v.sort_unstable();
+    assert!(v.into_iter().eq(0..4096));
+    assert_eq!(
+        [0, 1, 63, 64, 127, 128, 129].map(v_row),
+        [0, 2, 126, 1, 127, 128, 130]
+    );
+    for (kind, heads, width, capacity) in [
+        (Kind::K, 2, 512, 4096),
+        (Kind::V, 2, 512, 4096),
+        (Kind::Index, 1, 256, 4096),
+        (Kind::Block, 1, 256, 1024),
+    ] {
+        let f = Field {
+            name: "cache".into(),
+            kind,
+            bytes: heads * width * capacity,
+        };
+        for count in [1, 3, 4, 63, 64, 65, 127, 128, 129, 3805, 4096] {
+            let rows = if matches!(kind, Kind::Block) {
+                count / 4
+            } else {
+                count
+            };
+            let mut expected = vec![0; f.bytes];
+            let mut logical = Vec::new();
+            for head in 0..heads {
+                for row in 0..rows {
+                    let index = if matches!(kind, Kind::V) {
+                        v_row(row)
+                    } else {
+                        row
+                    };
+                    let start = (head * capacity + index) * width;
+                    let value = (head * capacity + row + 1) as u16;
+                    expected[start..start + 2].copy_from_slice(&value.to_le_bytes());
+                    logical.extend_from_slice(&expected[start..start + width]);
+                }
+            }
+            let mut raw = Vec::new();
+            f.pack(count, &mut raw, |start, dst| {
+                dst.copy_from_slice(&expected[start..start + dst.len()]);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(raw.len(), f.packed_size(count));
+            assert!(raw == logical);
+            assert!(f.unpack(count, &raw) == expected);
+        }
+    }
+}
+
+fn private_dir(test: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("gaudium-q4-prefix-{test}-{}", std::process::id()))
+}
+
+#[test]
+fn archive_is_bound_to_prompt_checkpoint_and_actual_state_views() {
+    let dir = private_dir("model");
+    let (plan, graph) = DecodePlan::resident(&spec_35b()).unwrap();
+    let model = dir.join("model");
+    let saved = dir.join("saved");
+    fs::create_dir(&dir).unwrap();
+    fs::create_dir(&model).unwrap();
+    fs::write(model.join("config.json"), b"{}").unwrap();
+    let archive = Archive::open(&saved, &model, &graph, true).unwrap();
+    assert!(Archive::open(&saved, &model, &graph, true).is_err());
+    let hbm = g2cf_exec::arena::Arena::hbm(0x1001_6000_0000_0000, plan.storage.bytes())
+        .unwrap()
+        .backing();
+    let view = plan.bind_storage(hbm).unwrap();
+    assert_eq!(archive.fields.len(), 102);
+    for field in &archive.fields {
+        let even = view.tensor(&field.name, false).unwrap();
+        let odd = view.tensor(&field.name, true).unwrap();
+        assert_eq!(even == odd, !matches!(field.kind, Kind::State));
+        assert_eq!(even.bytes(), field.bytes as u64);
+        assert_eq!(odd.bytes(), even.bytes());
+        assert!(!["logits", "tokens", "ids", "cursor"].contains(&field.name.as_str()));
+    }
+    for input in [&[][..], &[-1], &[248_320], &vec![0; 4097]] {
+        assert!(archive.layout(input).is_err());
+    }
+    let prompt = [1, 2, 3, 4];
+    let key = archive.layout(&prompt).unwrap();
+    assert_ne!(key, archive.layout(&[1, 2, 3, 5]).unwrap());
+    assert_eq!(
+        key,
+        Archive::open(&saved, &model, &graph, false)
+            .unwrap()
+            .layout(&prompt)
+            .unwrap()
+    );
+    fs::write(model.join("config.json"), b"{ }").unwrap();
+    assert_ne!(
+        key,
+        Archive::open(&saved, &model, &graph, false)
+            .unwrap()
+            .layout(&prompt)
+            .unwrap()
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn malformed_or_nonfinite_state_never_reaches_an_upload() {
+    let dir = private_dir("checks");
+    fs::create_dir(&dir).unwrap();
+    let archive = Archive {
+        dir: dir.clone(),
+        checkpoint: Sha256::new(),
+        fields: vec![
+            Field {
+                name: "row".into(),
+                kind: Kind::Last,
+                bytes: 2,
+            },
+            Field {
+                name: "state".into(),
+                kind: Kind::State,
+                bytes: 4,
+            },
+        ],
+    };
+    let prompt = [1, 2, 3];
+    let (path, header, _) = archive.layout(&prompt).unwrap();
+    let encode = |row: u16, state: f32| {
+        let mut data = header.clone();
+        data.extend(row.to_le_bytes());
+        data.extend(state.to_le_bytes());
+        let mut digest = Sha256::new();
+        digest.update(&data);
+        data.extend(digest.finalize());
+        data
+    };
+    let good = encode(0x3f80, 1.0);
+    let mut bad_header = good.clone();
+    bad_header[0] ^= 1;
+    let mut bad_state = good.clone();
+    bad_state[header.len()] ^= 1;
+    for data in [
+        bad_header,
+        bad_state,
+        good[1..].to_vec(),
+        [good.as_slice(), &[0]].concat(),
+        encode(0x7fc0, 1.0),
+        encode(0x3f80, f32::INFINITY),
+    ] {
+        fs::write(&path, data).unwrap();
+        assert!(archive
+            .restore(&prompt, |_, _| panic!("unvalidated upload"))
+            .is_err());
+    }
+    fs::write(&path, good).unwrap();
+    let mut total = 0;
+    archive
+        .restore(&prompt, |_, bytes| {
+            total += bytes.len();
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(total, 6);
+    fs::remove_dir_all(dir).unwrap();
+}

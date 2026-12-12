@@ -1,0 +1,394 @@
+//! One Direct-SCAL context per engine. The worker owns every SCAL handle
+//! from open through drain and close, including when a caller disconnects.
+mod profile;
+mod step;
+use super::{
+    super::{readout, HostPle, KV_CHUNK},
+    device::Lease,
+    planner::DecodePlan,
+    resident::{Objects, Programs, Result},
+    weights,
+};
+use crate::{
+    engine::{fp8_graph::WeightPrecision, EngineConfig, GenEngine, GenParams, GenReport},
+    model_spec::ModelSpec,
+    safetensors::SafetensorsStore,
+    synapse::profiler::ProfileWindow,
+};
+use g2cf_exec::{
+    arena::{Arena, SRAM_BYTES},
+    runtime::dag::{DagConfig, DagSession, ResidentBuffer},
+    tpc::{Coefficients, H6_BYTES, H6_VERSION},
+};
+use std::{
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, SyncSender},
+        Arc, Mutex,
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+type Reply<T> = std::result::Result<T, String>;
+type Ledger = [u64; 5];
+const SHARED: u64 = 48 << 20;
+const VOCAB: u64 = 248_320;
+const HIDDEN: usize = 2048;
+
+enum Event {
+    Token(i32),
+    Complete(Box<GenReport>),
+}
+
+struct Request {
+    prompt: Vec<i32>,
+    params: GenParams,
+    cancel: Arc<AtomicBool>,
+    reply: SyncSender<Reply<Event>>,
+}
+
+struct Load {
+    model: PathBuf,
+    kernels: PathBuf,
+    h6: PathBuf,
+    resume: Option<PathBuf>,
+    verbose: bool,
+    profile: Vec<ProfileWindow>,
+}
+
+struct Engine {
+    spec: ModelSpec,
+    ledger: Ledger,
+    requests: Option<SyncSender<Request>>,
+    worker: Option<JoinHandle<Reply<()>>>,
+    teardown: Arc<Mutex<Option<String>>>,
+}
+
+/// The opt-in generation backend. Keep the program set private to the same
+/// address space and card grant as the uploaded model.
+pub fn load(cfg: &EngineConfig, h6: &Path, resume: Option<&Path>) -> Reply<Box<dyn GenEngine>> {
+    crate::nic::options::untapped_reason(
+        "Qwen4 Direct-SCAL",
+        "the standalone resident programs have no NIC tap outputs",
+    )?;
+    if cfg.max_ctx != KV_CHUNK
+        || cfg.spec.is_some()
+        || cfg.q4_save_prefill.is_some()
+        || !cfg.live_patches.is_empty()
+        || cfg.lanes != 1
+        || !matches!(cfg.precision, WeightPrecision::Bf16 | WeightPrecision::Auto)
+    {
+        return Err("--q4-direct requires BF16, one lane, K=0 and context 4096".into());
+    }
+    let mut spec = crate::engine::model_spec(&cfg.model_dir)?;
+    spec.moe_routed = true;
+    let (commands, rx) = mpsc::sync_channel(0);
+    let (tx, started) = mpsc::sync_channel(1);
+    let load = Load {
+        model: cfg.model_dir.clone(),
+        kernels: cfg.kernels_dir.clone(),
+        verbose: cfg.verbose,
+        h6: h6.to_path_buf(),
+        resume: resume.map(Path::to_owned),
+        profile: cfg.step.profile.clone(),
+    };
+    let config = spec.clone();
+    let worker = thread::Builder::new()
+        .name("q4-direct".to_owned())
+        .spawn(move || run(config, load, tx, rx).map_err(|e| e.to_string()))
+        .map_err(|e| e.to_string())?;
+    let Ok(ledger) = started.recv() else {
+        return Err(worker
+            .join()
+            .map_err(|_| "direct owner panicked at load")?
+            .err()
+            .unwrap_or_else(|| "direct owner closed before load".to_owned()));
+    };
+    Ok(Box::new(Engine {
+        spec,
+        ledger,
+        requests: Some(commands),
+        worker: Some(worker),
+        teardown: Arc::new(Mutex::new(None)),
+    }))
+}
+
+impl GenEngine for Engine {
+    fn spec(&self) -> &ModelSpec {
+        &self.spec
+    }
+    fn max_ctx(&self) -> u64 {
+        KV_CHUNK
+    }
+    fn hbm_bytes(&self) -> Ledger {
+        self.ledger
+    }
+    fn teardown_status(&self) -> Option<Arc<Mutex<Option<String>>>> {
+        Some(self.teardown.clone())
+    }
+    fn generate_cancellable(
+        &mut self,
+        prompt: &[i32],
+        params: &GenParams,
+        cancel: Option<&AtomicBool>,
+        on_token: &mut dyn FnMut(i32),
+    ) -> Reply<GenReport> {
+        step::admit(prompt, params)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancelled = || cancel.is_some_and(|b| b.load(Ordering::Relaxed));
+        stop.store(cancelled(), Ordering::Relaxed);
+        let (reply, events) = mpsc::sync_channel(1);
+        self.requests
+            .as_ref()
+            .ok_or("closed direct engine")?
+            .send(Request {
+                prompt: prompt.to_vec(),
+                params: params.clone(),
+                cancel: stop.clone(),
+                reply,
+            })
+            .map_err(|_| "direct owner unavailable")?;
+        loop {
+            if cancelled() {
+                stop.store(true, Ordering::Relaxed);
+            }
+            match events.recv_timeout(Duration::from_millis(20)) {
+                Ok(Ok(Event::Token(id))) => on_token(id),
+                Ok(Ok(Event::Complete(report))) => return Ok(*report),
+                Ok(Err(e)) => return Err(e),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(_) => return Err("direct owner exited during generation".into()),
+            }
+        }
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.requests.take();
+        if let Some(worker) = self.worker.take() {
+            if let Err(e) = worker
+                .join()
+                .unwrap_or_else(|_| Err("direct owner panicked".into()))
+            {
+                eprintln!("[gaudium] Direct-SCAL shutdown error: {e}");
+                *self.teardown.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
+            }
+        }
+    }
+}
+
+struct Model<'a> {
+    plan: &'a DecodePlan,
+    live: &'a crate::live_report::LiveReporter,
+    programs: Programs,
+    resume: Option<super::prefix::Archive>,
+    hbm: ResidentBuffer,
+    sram: ResidentBuffer,
+    ple: HostPle,
+    lease: &'a Lease,
+    spec: &'a ModelSpec,
+    verbose: bool,
+}
+
+// Pinned SDK DagSession Compact mode reserves three setup pages in shared
+// HBM in addition to user commands. The host DMA staging pool is separate.
+const SETUP: u64 = 3 * 4096;
+const COMPACT: u64 = 3 << 20;
+
+fn memory_plan(
+    plan: &DecodePlan,
+    config: DagConfig,
+) -> Result<crate::engine::mem_report::MemReport> {
+    use crate::verified::HbmCat::CatOther;
+    let s = &plan.storage;
+    let mut report = s.report();
+    // TODO(rusty-bends-overhaul): Slab intervals and SDK reservations cover the total allocation once.
+    let padding = config
+        .hbm_bytes
+        .checked_sub(s.bytes())
+        .ok_or("short HBM allocation")?;
+    for (part, name, bytes) in [
+        ("model", "page padding", padding),
+        ("SCAL", "commands and kernels", config.shared_bytes),
+        ("SCAL", "setup pages", SETUP),
+        ("SCAL", "H6 coefficients", H6_BYTES),
+        ("SCAL", "Compact tables", COMPACT),
+    ] {
+        report.add(CatOther, part, name, bytes);
+    }
+    report.set_source("SCAL", "Direct-SCAL resident session");
+    let extra = SETUP + H6_BYTES + COMPACT + config.shared_bytes;
+    if !report.matches_plan(config.hbm_bytes + extra)
+        || report.totals() != [s.weights, s.kv, s.recurrent, s.step_io, padding + extra]
+        || !report.unclassified().is_empty()
+    {
+        return Err(format!(
+            "incomplete direct allocation plan: {:?}",
+            report.unclassified()
+        )
+        .into());
+    }
+    Ok(report)
+}
+
+fn run(
+    spec: ModelSpec,
+    load: Load,
+    ready: SyncSender<Ledger>,
+    requests: Receiver<Request>,
+) -> Result<()> {
+    let model_dir = load.model.as_path();
+    let kernels = load.kernels.as_path();
+    let start = Instant::now();
+    let (plan, g) = DecodePlan::resident(&spec)?;
+    let resume = load
+        .resume
+        .as_ref()
+        .map(|dir| super::prefix::Archive::open(dir, model_dir, &g, false))
+        .transpose()?;
+    let store = SafetensorsStore::open(model_dir)?;
+    let root = crate::json::parse_json(&std::fs::read_to_string(model_dir.join("config.json"))?)?;
+    let ple = HostPle::open(
+        model_dir,
+        &store,
+        root.get("text_config").unwrap_or(&root),
+        &[1],
+        spec.n_layers,
+    )?
+    .ok_or("missing Direct-SCAL PLE table")?;
+    if ple.dim != HIDDEN || ple.tables.len() != 1 || ple.tables[0].0 != 1 {
+        return Err("unsupported PLE layout for direct decode".into());
+    }
+    let objects = Objects::load(&plan, kernels)?;
+    let authenticated = objects.authenticate()?;
+    let mut bytes = Vec::new();
+    File::open(load.h6)?
+        .take(H6_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    let coefficients = Coefficients::verify(H6_VERSION, &bytes)?;
+    let (_exclusive, lease) = Lease::acquire()?;
+    let hbm_bytes = plan
+        .storage
+        .bytes()
+        .checked_next_multiple_of(4096)
+        .ok_or("HBM plan overflow")?;
+    let config = DagConfig {
+        hbm_bytes,
+        shared_bytes: SHARED,
+    };
+    let mem_report = memory_plan(&plan, config)?;
+    let mut session = DagSession::open_compact_mme(config)?;
+    let outcome = (|| -> Result<()> {
+        lease.verify()?;
+        let live = crate::live_report::LiveReporter::for_active_device(model_dir);
+        live.set_phase("loading", "preparing Direct-SCAL programs");
+        mem_report.log_plan();
+        mem_report.publish_live(&live);
+        // TODO(rusty-bends-overhaul): The complete model fits in a single
+        // checked user slab and all activation views lie in the owned SRAM.
+        if session.hbm_max_alloc() < plan.storage.bytes() {
+            return Err("no contiguous direct model segment".into());
+        }
+        let hbm = session.alloc_hbm(plan.storage.bytes())?;
+        let sram = session.alloc_sram(SRAM_BYTES)?;
+        if sram.span() != Arena::sram(SRAM_BYTES)?.backing() {
+            return Err("unexpected Direct-SCAL SRAM mapping".into());
+        }
+        session.install_h6(&coefficients)?;
+        let programs = Programs::prepare(
+            &plan,
+            &g,
+            hbm.span(),
+            &authenticated,
+            &mut session,
+            &lease,
+            resume.is_some(),
+        )?;
+        programs.verify(&mut session)?;
+        let hot = plan.hot.values().map(|s| s.bytes()).sum::<u64>();
+        eprintln!(
+            "[gaudium] Direct-SCAL prepared both parities, {} kernels, {} HBM bytes, SRAM {hot} hot + {} scratch, {} command pages, {:.3}s",
+            authenticated.len(), hbm.bytes(), plan.scratch_bytes,
+            session.total_command_pages() - session.free_command_pages(), start.elapsed().as_secs_f64()
+        );
+        live.set_phase("loading", "uploading Direct-SCAL weights");
+        weights::upload(&plan, &store, &spec, &mut session, hbm, sram, &lease)?;
+        // Match the Synapse control's logical byte estimate. This includes
+        // SRAM hits and is not a hardware HBM counter.
+        live.prime_launch(readout::step_key(1, false), || {
+            readout::step(&spec, KV_CHUNK, 1)
+        });
+        let owner = Model {
+            plan: &plan,
+            live: &live,
+            programs,
+            resume,
+            hbm,
+            sram,
+            ple,
+            lease: &lease,
+            spec: &spec,
+            verbose: load.verbose,
+        };
+        owner.verify_environment(&mut session)?;
+        eprintln!(
+            "[gaudium] Qwen4-35B-A3B BF16 Direct-SCAL ready in {:.3}s, no libSynapse.so",
+            start.elapsed().as_secs_f64()
+        );
+        live.set_phase("idle", "ready");
+        ready
+            .send(mem_report.totals())
+            .map_err(|_| "direct load cancelled")?;
+        for (idx, request) in requests.into_iter().enumerate() {
+            let done = owner.generate(&mut session, &request, &load.profile, idx as u64);
+            live.end_request_with(match &done {
+                Ok(r) if r.stopped_by_cancel => "cancelled",
+                Ok(_) => "done",
+                Err(_) => "error",
+            });
+            match done {
+                Ok(report) => {
+                    let _ = request.reply.send(Ok(Event::Complete(Box::new(report))));
+                }
+                Err(err) => {
+                    let message = err.to_string();
+                    let _ = request.reply.send(Err(message));
+                    return Err(err);
+                }
+            }
+        }
+        owner.verify_environment(&mut session)?;
+        owner.programs.verify(&mut session)
+    })();
+    let closed = session.close();
+    if let Err(e) = closed {
+        return Err(match outcome {
+            Ok(()) => format!("Direct-SCAL close: {e}"),
+            Err(problem) => format!("{problem}, Direct-SCAL close: {e}"),
+        }
+        .into());
+    }
+    outcome
+}
+
+#[cfg(test)]
+#[test]
+fn direct_model_memory_matches_the_resident_allocation() {
+    let (plan, _) = DecodePlan::resident(&crate::engine::qwen4::tests::spec_35b()).unwrap();
+    let mut config = DagConfig {
+        hbm_bytes: plan.storage.bytes().next_multiple_of(4096),
+        shared_bytes: SHARED,
+    };
+    let report = memory_plan(&plan, config).unwrap();
+    assert_eq!(
+        report.totals(),
+        [70_045_744_256, 96_993_280, 198_475_776, 384, 54_309_376]
+    );
+    config.hbm_bytes = plan.storage.bytes() - 1;
+    assert!(memory_plan(&plan, config).is_err());
+}

@@ -61,6 +61,8 @@ use crate::verified::HbmCat;
 pub mod graphs;
 pub mod insight;
 pub mod lanes;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod direct;
 mod ple_storage;
 pub mod mtp;
 pub mod packer;
@@ -190,6 +192,82 @@ fn split_layer(name: &str) -> Option<(usize, &str)> {
         return None;
     }
     Some((digits.parse().ok()?, &rest[sep + 1..]))
+}
+
+fn sample_settings(vocab: u64, params: &GenParams) -> crate::sampler::DevSampleParams {
+    SampleParams {
+        temperature: params.temperature,
+        top_k: params.top_k,
+        top_p: params.top_p,
+        min_p: params.min_p,
+        seed: params.seed,
+        coupled: params.coupled,
+        draft_trunc: params.draft_trunc,
+    }
+    .to_dev(vocab)
+}
+
+/// Both BF16 backends record teacher-forced forks and log probabilities
+/// from the same vocabulary row before handing the token to the caller.
+fn record_pick(
+    params: &GenParams,
+    vocab: u64,
+    gen_pos: usize,
+    engine_tok: i32,
+    row: Option<&[u16]>,
+    forks: &mut Vec<crate::engine::qwen3::ForkRecord>,
+    trace: bool,
+) -> i32 {
+    let forced = params
+        .force_tokens
+        .as_ref()
+        .and_then(|f| f.get(gen_pos).copied());
+    let token = forced.unwrap_or(engine_tok);
+    if let (true, Some(r)) = (trace, row) {
+        let logits: Vec<f32> = r.iter().map(|&b| crate::fp8::bf16_to_f32(b)).collect();
+        let mut order: Vec<usize> = (0..logits.len()).collect();
+        let k = 20.min(order.len());
+        order.select_nth_unstable_by(k.saturating_sub(1), |&a, &b| {
+            logits[b].total_cmp(&logits[a]).then(a.cmp(&b))
+        });
+        order.truncate(k);
+        order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]).then(a.cmp(&b)));
+        let top: Vec<String> = order
+            .iter()
+            .map(|&i| format!("{i}:{}", logits[i]))
+            .collect();
+        eprintln!("[gaudium] qwen4 top20 @{gen_pos}: {}", top.join(" "));
+        // A forced ID or a matching top-20 can hide differences elsewhere
+        // in the vocabulary. Hash only on an explicit, untimed sample check.
+        if params.sample_check {
+            let bytes: Vec<_> = r.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let digest = crate::synapse::recipe_cache::sha256_hex(&bytes);
+            eprintln!("[gaudium] qwen4 row sha256 @{gen_pos}: {digest}");
+        }
+    }
+    if let (Some(f), Some(r)) = (forced, row) {
+        if f != engine_tok {
+            let logit_of = |t: i32| -> f32 {
+                r.get(t as usize)
+                    .filter(|_| t >= 0)
+                    .map_or(f32::NAN, |&b| crate::fp8::bf16_to_f32(b))
+            };
+            forks.push(crate::engine::qwen3::ForkRecord {
+                pos: gen_pos,
+                engine_token: engine_tok,
+                forced_token: f,
+                engine_logit: logit_of(engine_tok),
+                forced_logit: logit_of(f),
+            });
+        }
+    }
+    if let (Some(tap), Some(r)) = (params.logprobs.as_ref(), row) {
+        let dev_sp = sample_settings(vocab, params);
+        tap.push(crate::logprobs::row_logprobs_u16(
+            r, &dev_sp, token, tap.top,
+        ));
+    }
+    token
 }
 
 /// Ping-pong state suffixes: `(input suffix, output suffix, pair suffix)`.
@@ -2066,6 +2144,10 @@ pub struct Qwen4Engine {
     pub(super) live: LiveReporter,
     pub(super) drain_failed: bool,
     lanes: Option<lanes::Q4LaneRt>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    direct_capture: Option<direct::capture::Capture>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    save_prefill: Option<direct::prefix::Archive>,
     mme_wave_enabled: bool,
     pub(super) mme_wave: Option<mme_moe::MmeWaveRuntime>,
     /// The step taps of the NIC-core features and the capture (`engine/insight/`), when a feature
@@ -2786,6 +2868,8 @@ impl Qwen4Engine {
         let mme_wave = crate::mme::start::started().is_some()
             && have_mme_wave_kernels
             && mme_moe::mme_wave_model_eligible(&spec, true, keep_cal, max_decode_t);
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let direct_capture = direct::capture::Capture::request(cfg, &spec, mme_wave, run)?;
         if crate::mme::start::started().is_some_and(|s| s.buckets_requested)
             && (!mme_wave || !mme_moe::v2_model(&spec))
         {
@@ -2881,6 +2965,12 @@ impl Qwen4Engine {
         };
         let mut tap_want = want_with(crate::engine::insight::Cores::all())?;
         let build_graphs = |w: Option<&crate::engine::insight::Want>| -> Result<(Q4LoadGraphs, crate::engine::insight::CoreRead), String> {
+            let tapped = insight::exposed(w, &[]);
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            let tapped = match &direct_capture {
+                Some(capture) => capture.expose(tapped),
+                None => tapped,
+            };
             let mut g = Q4LoadGraphs::build(
                 &spec,
                 &ple_layers,
@@ -2895,8 +2985,12 @@ impl Qwen4Engine {
                 mme_wave,
                 load_mode,
                 &elf_hashes,
-                &insight::exposed(w, &[]),
+                &tapped,
             )?;
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            if let Some(capture) = &direct_capture {
+                capture.validate(&g)?;
+            }
             let lens = match w {
                 Some(w) => crate::engine::insight::plan(w, &tap_model, &mut g.plan.scratch, true)?,
                 None => crate::engine::insight::CoreRead::new(),
@@ -2905,6 +2999,25 @@ impl Qwen4Engine {
             Ok((g, lens))
         };
         let (mut built, mut tap_lens) = build_graphs(tap_want.as_ref())?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let save_prefill = if let Some(dir) = &cfg.q4_save_prefill {
+            if !direct::capture::Capture::supported(cfg, &spec, mme_wave, run)
+                || cfg.max_ctx != KV_CHUNK
+                || spec.fp8_weights
+                || !cfg.live_patches.is_empty()
+                || direct_capture.is_some()
+                || cfg.fp8_calibrate
+                || tap_want.is_some()
+            {
+                return Err("--q4-save-prefill needs one unmodified BF16 Qwen4-35B-A3B Wave MME lane, K=0, context 4096 and no other captures".into());
+            }
+            Some(
+                direct::prefix::Archive::open(dir, &cfg.model_dir, &built.step_g, true)
+                    .map_err(|e| format!("create local prefill archive: {e}"))?,
+            )
+        } else {
+            None
+        };
         // TODO(rusty-bends-overhaul): prove hybrid-moe-fp8 never compiles or uploads moe_hf8 without L*_h2 / L*_me scales
         if spec.has_fp8_moe()
             && fp8_act_table.is_empty()
@@ -4046,6 +4159,10 @@ impl Qwen4Engine {
             live,
             drain_failed: false,
             lanes,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            direct_capture,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            save_prefill,
             mme_wave_enabled: mme_wave,
             mme_wave: mme_wave_rt,
             _arenas: arenas,
@@ -4430,16 +4547,7 @@ impl Qwen4Engine {
 
     /// The request's sampler parameters in the device layout (`row_logprobs` and `sample_row`).
     pub(super) fn dev_params(&self, params: &GenParams) -> crate::sampler::DevSampleParams {
-        SampleParams {
-            temperature: params.temperature,
-            top_k: params.top_k,
-            top_p: params.top_p,
-            min_p: params.min_p,
-            seed: params.seed,
-            coupled: params.coupled,
-            draft_trunc: params.draft_trunc,
-        }
-        .to_dev(self.vocab)
+        sample_settings(self.vocab, params)
     }
 
     /// The token after the row whose logits the last launch wrote: the device argmax, or a host
@@ -4485,7 +4593,6 @@ impl Qwen4Engine {
             .force_tokens
             .as_ref()
             .and_then(|f| f.get(gen_pos).copied());
-        let token = forced.unwrap_or(engine_tok);
         // `--verbose` under teacher forcing prints every position's top logits, for comparing a
         // forced run with a reference position by position
         let trace = self.verbose && forced.is_some();
@@ -4496,39 +4603,15 @@ impl Qwen4Engine {
             crate::circuit_breaker::check_row(self.breaker.as_deref(), &r, gen_pos as u64)?;
             row = Some(r);
         }
-        if let (true, Some(r)) = (trace, row.as_deref()) {
-            let logits: Vec<f32> = r.iter().map(|&b| crate::fp8::bf16_to_f32(b)).collect();
-            let mut order: Vec<usize> = (0..logits.len()).collect();
-            let k = 20.min(order.len());
-            order.select_nth_unstable_by(k.saturating_sub(1), |&a, &b| {
-                logits[b].total_cmp(&logits[a]).then(a.cmp(&b))
-            });
-            order.truncate(k);
-            order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]).then(a.cmp(&b)));
-            let top: Vec<String> = order.iter().map(|&i| format!("{i}:{}", logits[i])).collect();
-            eprintln!("[gaudium] qwen4 top20 @{gen_pos}: {}", top.join(" "));
-        }
-        if let (Some(f), Some(r)) = (forced, row.as_deref()) {
-            if f != engine_tok {
-                let logit_of = |t: i32| -> f32 {
-                    r.get(t as usize)
-                        .filter(|_| t >= 0)
-                        .map_or(f32::NAN, |&b| crate::fp8::bf16_to_f32(b))
-                };
-                forks.push(crate::engine::qwen3::ForkRecord {
-                    pos: gen_pos,
-                    engine_token: engine_tok,
-                    forced_token: f,
-                    engine_logit: logit_of(engine_tok),
-                    forced_logit: logit_of(f),
-                });
-            }
-        }
-        if let (Some(tap), Some(r)) = (params.logprobs.as_ref(), row.as_deref()) {
-            let dev_sp = self.dev_params(params);
-            tap.push(crate::logprobs::row_logprobs_u16(r, &dev_sp, token, tap.top));
-        }
-        Ok(token)
+        Ok(record_pick(
+            params,
+            self.vocab,
+            gen_pos,
+            engine_tok,
+            row.as_deref(),
+            forks,
+            trace,
+        ))
     }
 
     /// `--sample-check` on a sampled row: the card's argmax of the row against the host's argmax
@@ -5515,6 +5598,10 @@ impl Qwen4Engine {
             res = res.and(Err(te));
         }
         self.breaker = None;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if res.is_ok() && self.direct_capture.is_some() {
+            res = Err("Qwen4 capture requires a completed K=0 decode step after prefill".into());
+        }
         if let Err(e) = res {
             // never leave a launch queued behind an error
             let drain_res = self.record_drain(&e, self.dev.sync_all());
@@ -5622,6 +5709,15 @@ impl Qwen4Engine {
             report.stopped_by_cancel = true;
             report.launches = launches;
             return Ok(report);
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(archive) = &self.save_prefill {
+            if vis_layout.is_some() || use_spec {
+                return Err("cannot export non-text or speculative prompt state".into());
+            }
+            archive
+                .save(self, prompt_ids, parity, r_last)
+                .map_err(|e| format!("save local prefill: {e}"))?;
         }
         let prompt_len = prompt_ids.len() as u64;
         // the prompt's keys are in: the radar may summarise them
@@ -5800,6 +5896,10 @@ impl Qwen4Engine {
                 self.pick(params, cursor)?
             };
             let next = self.emit(params, generated.len(), picked, &mut forks)?;
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            if let Some(capture) = self.direct_capture.take() {
+                capture.save(self)?;
+            }
             // step taps: this step's row
             insight::step(
                 self,
@@ -5974,6 +6074,31 @@ mod tests {
     };
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn forced_pick_keeps_the_engine_prediction_and_scores_the_emitted_id() {
+        let tap = crate::logprobs::LogprobTap::new(2);
+        let p = GenParams {
+            force_tokens: Some(vec![1, 0]),
+            logprobs: Some(tap.clone()),
+            ..GenParams::default()
+        };
+        let row = [0x4000, 0x3f80, 0x0000];
+        let mut forks = Vec::new();
+        for i in 0..3 {
+            let id = record_pick(&p, 3, i, 0, Some(&row), &mut forks, false);
+            assert_eq!(id, i32::from(i == 0));
+            let entry = tap.pop().unwrap();
+            assert_eq!(entry.token, id);
+            assert_eq!(entry.top[0].0, 0);
+            assert_eq!(entry.logprob, entry.top[id as usize].1);
+        }
+        assert!(tap.pop().is_none());
+        assert_eq!(forks.len(), 1);
+        let f = &forks[0];
+        assert_eq!((f.pos, f.engine_token, f.forced_token), (0, 0, 1));
+        assert_eq!((f.engine_logit, f.forced_logit), (2., 1.));
+    }
 
     /// `config.json` of the released 35B-A3B text geometry.
     const SPEC_35B_JSON: &str = r#"{

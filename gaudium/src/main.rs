@@ -88,6 +88,29 @@ fn print_usage() {
          \x20                                           patching, MODE_ROUTED + 0xFFFF NULL_DESC skip,\n\
          \x20                                           and clean restore (opens the card; no model is\n\
          \x20                                           loaded)\n\
+         \x20 gaudium --q4-direct-w12 <capture>       Replay a Qwen4 BF16 layer-0 projection on\n\
+         \x20                                           stock SCAL with SRAM and HBM weights.\n\
+         \x20                                           Requires Linux x86-64, an exclusive lease,\n\
+         \x20                                           GAUDI_CARD_OWNER, GAUDI_CARDLOCK_DIR and the\n\
+         \x20                                           pinned full-sram.json SCAL_CFG_OVERRIDE_PATH.\n\
+         \x20 gaudium --q4-direct-experts <capture> <kernels>\n\
+         \x20                                           Replay BF16 experts through the layer 0 sum.\n\
+         \x20                                           Requires a new capture, pinned kernels\n\
+         \x20                                           and the same lease and SCAL setup as above.\n\
+         \x20 gaudium --q4-direct-dag <capture> <kernels>\n\
+         \x20                                           Compare one resident expert graph with four\n\
+         \x20                                           stages using the same BF16 expert capture.\n\
+         \x20 gaudium --q4-direct-hot <capture> <model>\n\
+         \x20                                           Check Qwen4 projections and attention from\n\
+         \x20                                           a capture with the same checkpoint and lease.\n\
+         \x20 gaudium --q4-direct-hc <capture> <model> <kernels> <H6>\n\
+         \x20                                           Replay BF16 hyper-connections with a private\n\
+         \x20                                           H6 table under a separate stock SCAL lease.\n\
+         \x20 GAUDIUM_Q4_CAPTURE_HOT                   Private BF16 rows, KV and FP32 attention data\n\
+         \x20                                           for --q4-direct-hot or --q4-direct-hc.\n\
+         \x20 GAUDIUM_Q4_CAPTURE_W12                   New private file for a Qwen4-35B-A3B BF16\n\
+         \x20                                           --generate run with Wave MME and no draft.\n\
+         \x20                                           Contains weights and prompt-derived data.\n\
          \x20 gaudium --probe-copy [GiB]                Measure copies between the card and host memory\n\
          \x20                                           (both directions, through the pinned transfer ring\n\
          \x20                                           the host-RAM prefix cache uses; opens the card;\n\
@@ -1059,6 +1082,16 @@ fn print_usage() {
          \x20                       other families: the model's own template, reasoning off with --no-think)\n\
          \x20 --no-think            Disable thinking block (with --chat)\n\
          \x20 --system <text>       System prompt (with --chat)\n\
+         \x20 --q4-direct <H6>      Experimental --generate only, Linux x86-64. Qwen4-35B-A3B BF16,\n\
+         \x20                       greedy K=0 text, one lane, --max-ctx 4096 (3968 usable tokens).\n\
+         \x20                       Requires gaudi-card, verified H6 and the Compact MME SCAL patch.\n\
+         \x20                       Start with --generate and omit Synapse and firmware flags.\n\
+         \x20                       --profile-steps counts rows here. Its TSV gives host times and\n\
+         \x20                       QMAN publication boundaries. Supply a new path for each trace.\n\
+         \x20 --q4-save-prefill <new-dir>  Save private BF16 Qwen4-35B-A3B Wave MME text state for\n\
+         \x20                       local decode comparisons, K=0, context 4096. One file per prompt.\n\
+         \x20 --q4-resume-prefill <dir>  With --q4-direct, restore matching prompt and checkpoint\n\
+         \x20                       state. Use only trusted local files. The head runs again.\n\
          \x20 --max-new <N>         Maximum tokens to generate (default: 64)\n\
          \x20 --max-ctx <N>         Context capacity, multiple of 4096 (default: 4096)\n\
          \x20 --temperature <F>     Sampling temperature; 0 = greedy (default: 0.0)\n\
@@ -1804,6 +1837,62 @@ fn print_insight(tap: &gaudium::nic::insight::InsightTap) {
     }
 }
 
+fn check_direct_options(
+    flags: &[&str],
+    temperature: f32,
+    precision: WeightPrecision,
+    ctx: u64,
+) -> Result<(), String> {
+    let direct = flags.contains(&"--q4-direct");
+    let save = flags.contains(&"--q4-save-prefill");
+    let resume = flags.contains(&"--q4-resume-prefill");
+    if (save && direct) || (resume && !direct) {
+        return Err("save prefill on Synapse, resume it with --q4-direct".into());
+    }
+    for &name in flags {
+        match name {
+            "--cache-dir" | "--no-cache" | "--prefill" | "--ple-tier" if save => {}
+            "--q4-save-prefill"
+            | "--q4-resume-prefill"
+            | "--generate"
+            | "--q4-direct"
+            | "--model"
+            | "--kernels"
+            | "--precision"
+            | "--chat"
+            | "--no-think"
+            | "--system"
+            | "--prompt"
+            | "--prompt-file"
+            | "--prompt-ids"
+            | "--prompt-ids-file"
+            | "--also-prompt-file"
+            | "--also-prompt-ids-file"
+            | "--max-ctx"
+            | "--max-new"
+            | "--no-eos"
+            | "--temperature"
+            | "--force-tokens-file"
+            | "--sample-check"
+            | "--dump-prompt-ids"
+            | "--dump-tokens"
+            | "--profile-steps"
+            | "--verbose"
+            | "-v" => {}
+            _ => return Err(format!("Qwen4 direct comparison does not support {name}")),
+        }
+    }
+    if temperature != 0.0
+        || !matches!(precision, WeightPrecision::Bf16 | WeightPrecision::Auto)
+        || ctx != KV_CHUNK
+    {
+        return Err(
+            "Qwen4 direct comparison requires greedy BF16 text generation at context 4096".into(),
+        );
+    }
+    Ok(())
+}
+
 fn run_generate(args: &[String]) -> Result<(), String> {
     let mut model_dir: Option<PathBuf> = env::var_os("GAUDIUM_MODEL").map(PathBuf::from);
     let mut kernels_dir: Option<PathBuf> = env::var_os("GAUDIUM_KERNELS").map(PathBuf::from);
@@ -1896,6 +1985,10 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let mut draft_lookup_check = false;
     let mut width_sweep = false;
     let mut layer_skip_sched: Option<String> = None;
+    let mut direct_h6: Option<PathBuf> = None;
+    let mut save_prefill = None;
+    let mut resume_prefill = None;
+    let mut generation_flags = Vec::new();
 
     let mut i = 0usize;
     while i < args.len() {
@@ -1906,8 +1999,26 @@ fn run_generate(args: &[String]) -> Result<(), String> {
                 .cloned()
                 .ok_or_else(|| format!("missing value for {name}"))
         };
+        generation_flags.push(flag);
         match flag {
             "--generate" => {}
+            "--q4-save-prefill" | "--q4-resume-prefill" => {
+                let path = next_val(&mut i, flag)?;
+                let slot = if flag == "--q4-save-prefill" {
+                    &mut save_prefill
+                } else {
+                    &mut resume_prefill
+                };
+                if path.is_empty() || slot.replace(PathBuf::from(path)).is_some() {
+                    return Err(format!("supply one directory for {flag}"));
+                }
+            }
+            "--q4-direct" => {
+                if direct_h6.is_some() {
+                    return Err("duplicate --q4-direct".into());
+                }
+                direct_h6 = Some(PathBuf::from(next_val(&mut i, "--q4-direct")?));
+            }
             "--build-cache" => build_cache = true,
             "--model" => model_dir = Some(PathBuf::from(next_val(&mut i, "--model")?)),
             "--kernels" => kernels_dir = Some(PathBuf::from(next_val(&mut i, "--kernels")?)),
@@ -2368,6 +2479,23 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let kernels_dir = kernels_dir
         .ok_or_else(|| "missing --kernels <dir> (or GAUDIUM_KERNELS env var)".to_string())?;
 
+    let direct_comparison =
+        direct_h6.is_some() || save_prefill.is_some() || resume_prefill.is_some();
+    if direct_comparison {
+        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            return Err("Qwen4 direct comparisons require Linux x86-64".into());
+        }
+        if resume_prefill.is_some() && profile_windows.iter().any(|w| w.prefill) {
+            return Err("restored prefixes have no prefill steps to profile".into());
+        }
+        if direct_h6.is_some() && env::args().nth(1).as_deref() != Some("--generate") {
+            return Err(
+                "--q4-direct requires --generate first without global runtime options".into(),
+            );
+        }
+        check_direct_options(&generation_flags, params.temperature, precision, max_ctx)?;
+    }
+
     // the model's text resources: a checkpoint directory or a GGUF file
     let text = gaudium::model_text::ModelText::open(&model_dir)?;
     let tok = text.tokenizer()?;
@@ -2377,6 +2505,9 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let is_qwen4 = text
         .spec()
         .is_ok_and(|s| s.family == gaudium::model_spec::ModelFamily::Qwen4Moe);
+    if direct_comparison && !is_qwen4 {
+        return Err("Qwen4 Direct-SCAL and prefill archives require Qwen4-35B-A3B".into());
+    }
     // `--chat`: the family's built-in chat form, or the model's own template (`mt_cli_chat`)
     let builtin_chat = text.spec().map_or(true, |s| has_builtin_chat_form(s.family));
     let one_turn = if gaudium::verified::mt_cli_wants_template(chat, builtin_chat) {
@@ -2551,6 +2682,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
 
     let mut cfg = Qwen3Config::new(model_dir, kernels_dir);
     cfg.max_ctx = max_ctx;
+    cfg.q4_save_prefill = save_prefill;
     // the encoder is planned when a clip is given (a request's clips up to the processor's cut)
     cfg.audio_max_tokens = audio_max_tokens.unwrap_or(if audio_clips.is_empty() {
         0
@@ -2663,8 +2795,10 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     if !profile_windows.is_empty() {
         // The profiler template must be in the environment before the device opens, and node
         // names reach the trace only from recipes compiled in this process.
-        gaudium::synapse::profiler::setup_env();
-        cfg.no_cache = true;
+        if direct_h6.is_none() {
+            gaudium::synapse::profiler::setup_env();
+            cfg.no_cache = true;
+        }
         cfg.step.profile = profile_windows;
     }
     cfg.prefill = prefill_opts;
@@ -2813,6 +2947,11 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     all_prompts.extend(extra_text_ids);
     // a further request's image-pad placeholders become its images' token runs
     gaudium::vision::cli::expand_requests(&mut all_prompts[1..], &request_images[1..])?;
+    if let Some(path) = env::var_os("GAUDIUM_Q4_CAPTURE_W12").or_else(|| env::var_os("GAUDIUM_Q4_CAPTURE_HOT")) {
+        if build_cache || params.max_new < 2 || all_prompts.len() != 1 || Path::new(&path).exists() {
+            return Err("Qwen4 capture requires a new path, one prompt and at least two generated tokens".into());
+        }
+    }
 
     // `--build-cache`: compile this configuration's recipes without the card (SynapseAI is
     // initialized, the device is never acquired), then exit. With `--build-cache-chunks` the
@@ -2847,7 +2986,19 @@ fn run_generate(args: &[String]) -> Result<(), String> {
 
     // Stop requests (SIGINT/SIGTERM) end generation between synced launches, never mid-launch.
     gaudium::signals::install();
-    let mut engine: Box<dyn GenEngine> = load_engine(&cfg)?;
+    let mut engine: Box<dyn GenEngine> = if let Some(h6) = direct_h6.as_deref() {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            gaudium::engine::qwen4::direct::load(&cfg, h6, resume_prefill.as_deref())?
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        {
+            let _ = h6;
+            return Err("--q4-direct requires Linux x86-64".into());
+        }
+    } else {
+        load_engine(&cfg)?
+    };
     if let Some(v) = vision_in {
         engine.set_request_images(v.images.clone())?;
     }
@@ -3230,6 +3381,19 @@ fn run_generate(args: &[String]) -> Result<(), String> {
         after_ids.as_deref(),
         gaudium::signals::term_flag(),
     )?;
+    if direct_h6.is_some() {
+        let status = engine
+            .teardown_status()
+            .ok_or("missing Direct-SCAL teardown status")?;
+        drop(engine);
+        if let Some(err) = status
+            .lock()
+            .map_err(|_| "Direct-SCAL teardown status poisoned")?
+            .take()
+        {
+            return Err(err);
+        };
+    }
     Ok(())
 }
 
@@ -5005,6 +5169,45 @@ fn run_embed(args: &[String]) -> Result<(), String> {
 
 fn main() {
     let mut args: Vec<String> = env::args().collect();
+    // The direct process must never stage an image override or load Synapse.
+    if args
+        .get(1)
+        .is_some_and(|a| matches!(a.as_str(), "--q4-direct-w12" | "--q4-direct-experts" | "--q4-direct-dag" | "--q4-direct-hot" | "--q4-direct-hc"))
+    {
+        let experts = args[1] == "--q4-direct-experts";
+        let dag = args[1] == "--q4-direct-dag";
+        let hot = args[1] == "--q4-direct-hot";
+        let hc = args[1] == "--q4-direct-hc";
+        let count = if hc { 6 } else if experts || hot || dag { 4 } else { 3 };
+        if args.len() != count
+            || env::var_os("GAUDIUM_Q4_CAPTURE_W12").is_some()
+            || env::var_os("GAUDIUM_Q4_CAPTURE_HOT").is_some()
+        {
+            eprintln!("FAIL: direct replay requires the capture and arguments shown in --help, with capture variables unset");
+            process::exit(2);
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let result = if hc {
+            gaudium::engine::qwen4::direct::replay_hc(
+                Path::new(&args[2]), Path::new(&args[3]), Path::new(&args[4]), Path::new(&args[5]),
+            )
+        } else if hot {
+            gaudium::engine::qwen4::direct::replay_hot(Path::new(&args[2]), Path::new(&args[3]))
+        } else if dag {
+            gaudium::engine::qwen4::direct::replay_dag(Path::new(&args[2]), Path::new(&args[3]))
+        } else if experts {
+            gaudium::engine::qwen4::direct::replay_experts(Path::new(&args[2]), Path::new(&args[3]))
+        } else {
+            gaudium::engine::qwen4::direct::replay(Path::new(&args[2]))
+        };
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        let result: Result<(), String> = Err("Direct expert execution requires Linux x86-64".into());
+        if let Err(e) = result {
+            eprintln!("FAIL: {e}");
+            process::exit(1);
+        }
+        return;
+    }
     // taken from the front (before the mode) so every mode works with it and no later
     // argument, such as a prompt that reads like the flag, is ever taken for it
     // `--no-comm-layer` and the `--flight-recorder` options, in any order
@@ -5103,6 +5306,13 @@ fn main() {
                 process::exit(2);
             }
         }
+    }
+    if (env::var_os("GAUDIUM_Q4_CAPTURE_W12").is_some() || env::var_os("GAUDIUM_Q4_CAPTURE_HOT").is_some())
+        && (!cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            || !args.get(1).is_some_and(|a| a == "--generate"))
+    {
+        eprintln!("FAIL: Qwen4 capture requires --generate on Linux x86-64");
+        process::exit(2);
     }
     let park = match park.finish() {
         Ok(p) => p,
@@ -5465,6 +5675,59 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{parse_force_tokens, tapped_params, teacher_nll_from_logprobs};
+
+    #[test]
+    fn q4_direct_requires_the_qualified_text_path() {
+        use super::{
+            check_direct_options as check,
+            WeightPrecision::{Bf16, Fp8},
+        };
+        assert!(check(
+            &[
+                "--generate",
+                "--q4-direct",
+                "--prompt-file",
+                "--sample-check",
+                "--profile-steps"
+            ],
+            0.,
+            Bf16,
+            4096
+        )
+        .is_ok());
+        for flag in [
+            "--build-cache",
+            "--spec",
+            "--image",
+            "--kv-dtype",
+            "--draft-k",
+        ] {
+            assert!(check(&[flag], 0., Bf16, 4096).is_err());
+        }
+        assert!(check(&[], 0.5, Bf16, 4096).is_err());
+        assert!(check(&[], 0., Fp8, 4096).is_err());
+        let save = "--q4-save-prefill";
+        let resume = "--q4-resume-prefill";
+        let direct = "--q4-direct";
+        assert!(check(
+            &[save, "--prefill", "--ple-tier", "--cache-dir"],
+            0.,
+            Bf16,
+            4096
+        )
+        .is_ok());
+        assert!(check(&[direct, resume], 0., Bf16, 4096).is_ok());
+        for incompatible in [
+            [direct, save],
+            [save, resume],
+            [resume, "--prompt"],
+            [direct, "--prefill"],
+            [save, "--spec"],
+        ] {
+            assert!(check(&incompatible, 0., Bf16, 4096).is_err());
+        }
+        assert!(check(&[], 0., Bf16, 8192).is_err());
+    }
     use gaudium::engine::qwen3::Qwen3GenParams;
     use gaudium::logprobs::{LogprobTap, TokenLogprob};
 
