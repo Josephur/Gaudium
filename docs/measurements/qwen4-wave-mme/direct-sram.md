@@ -1,16 +1,19 @@
-# Qwen4 BF16 expert execution on Direct-SCAL
+# Qwen4 BF16 component checks on Direct-SCAL
+
+See [full-model decode](direct-decode.md) for the opt-in engine, token checks,
+end-to-end timings and deployment decision. The measurements here isolate
+smaller operations on the way to that engine.
 
 **Scope.** One real decode activation and all eight active layer-0 experts of
 Qwen4-35B-A3B on one HL-225. The direct process runs the gate/up projections
 (W12), SwiGLU, down projections (W3) and the weighted expert reduction without
 loading `libSynapse.so`. Routing decisions, the shared expert result and
-weights come from a separate Synapse capture. Generation still uses Synapse.
+weights come from a separate Synapse capture.
 A second replay checks dense projections across all 40 layers and FP32
 attention products at each of the ten full-attention layers.
 A third replay connects the injection projections and residual stream
 across 40 layers. The attention, expert and low-rank branch results still
-come from the capture. Full direct token rate and full-step bubble reduction
-remain unmeasured.
+come from the capture. These replays measure only the named parts of one step.
 
 ## Mixed residual graph across 40 layers
 
@@ -24,8 +27,9 @@ The session reserved one contiguous 70,340,165,120-byte HBM model range
 and checked 1,427 BF16 and 50 FP32 bindings at live addresses. It also
 reserved a 2 MiB capture buffer, a private 819,200-byte H6 table, 8 MiB of
 command and code space, and 48 MiB SRAM. Only the hot weights were
-populated. Complete checkpoint loading into this model range remains
-untested. A fragmented pool without a contiguous model range is rejected.
+populated in this replay. The [full-model run](direct-decode.md) streams
+all weights into its own layout. Both reject a fragmented pool without
+a contiguous model range.
 
 All 45,626,368 bytes of hot parameters remained at their planned SRAM
 addresses. Each produced row had separate guarded space within the
@@ -231,7 +235,7 @@ independent medians were 28.575 µs of expert MME activity, 2.895 µs of
 SwiGLU TPC activity and 4.055 µs with no MME, TPC or DMA running.
 This uses clipped event unions, including DMA carried in from a previous
 step. Host submission times cannot establish a device speedup over this
-reference. A common device clock is still needed.
+reference. This experiment predates device timing for direct submissions.
 
 ### Rejected cross-layer experiment
 
@@ -282,7 +286,7 @@ batch submit intervals. It reduced median host time by 16.1% and 16.8%
 versus HBM in the two runs. This is a placement benefit for one projection.
 The 37 µs submit interval still includes submission and synchronization.
 Comparing it directly to the 15.957 µs device interval below would mix clocks.
-There is no complete direct device trace or token throughput measurement.
+The W12-only replay has no full-step device trace or token throughput measurement.
 
 ## Original SRAM measurement
 
@@ -428,7 +432,7 @@ gaudi-card run --owner dev/q4-hc --lease 30 --wait 240 -- \
 
 Delete the capture after the final replay.
 
-## Whole-step plan and remaining work
+## Offline projection and storage plan
 
 From the Rust crate, run the following offline with the checkpoint metadata.
 The TSV argument is optional. When supplied it needs the matching profiler
@@ -448,7 +452,8 @@ activation handoffs. The planner refuses explicit execution orders that
 it cannot preserve.
 
 The 40-layer replay uses this 48 MiB layout. Hot weights are selected in
-a deterministic order. The complete step still needs a timing measurement.
+a deterministic order. Generation uses a separate lifetime plan that keeps all
+writes disjoint within each resident program.
 
 | Reservation | Tensors | Bytes |
 |:--|--:|--:|
@@ -499,12 +504,9 @@ shrinks when that class is removed. It cannot predict a new schedule's latency.
 | 2 | 8 | 256 | 2,176 | yes | 23.242 | 23.242 |
 | 2 | 8 | 2,176 | 256 | no | 24.933 | 24.933 |
 
-The whole-step planner also counts 691 other operations with no whole-step
-execution binding. It rejects incomplete plans. Whole-step execution still needs
-checkpoint loading into the resident allocation,
-[producer-fenced routing](https://github.com/Josephur/G2CFirm/issues/32),
-cache and recurrent state updates, sampling and
-[device timing](https://github.com/Josephur/G2CFirm/issues/14).
-The remaining costs include [host work per submission](https://github.com/Josephur/G2CFirm/issues/34)
-and [device synchronization](https://github.com/Josephur/G2CFirm/issues/35).
-A complete decode still needs silicon token, quality and performance checks.
+The offline planner counts 691 other operations. Its projection-only
+replays reject incomplete plans. The [generation backend](direct-decode.md)
+uses 690 checked TPC launches per token, including one launch that combines
+embedding and residual expansion. It also supplies producer-fenced routing,
+cache and recurrent state updates, a greedy vocabulary head and a common
+clock for publication boundaries.
