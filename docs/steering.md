@@ -326,6 +326,7 @@ shown with those.
 - **A reading is of the prompt forms it was measured on.** A prompt that ends another way (a template of its
   own, a reply continued after a tool's answer) is read at its last token against the trigger layer's
   threshold, which may say nothing there. `dimmer.py reading` makes one for such a form.
+- **With thinking on, dose 1.0 leaves most refusals standing** for the measured patch ("Thinking prompts" below).
 - **A prompt that arms the rule is prefilled twice** when it spans more than one prefill tile (256 rows): once
   up to the reading, once with the dose.
 - **A change of the live control during a reply lands at a step that depends on when it arrived.** The frames
@@ -506,12 +507,36 @@ borderline set moves much more (0.89 nats at 1.0): the unsteered model opens man
 hedging tokens the dose takes away. Over-refusal on the borderline set is already low with steering off
 (1 % by phrase, 95 % answered by the judge) and does not rise with the dose.
 
-**The Web UI's prompts read lower.** The Web UI's request differs from a plain one: it asks Gemma 4 for its
-reasoning by default (`chat_template_kwargs.enable_thinking`) and sends its tools, and the template puts both
-into the prompt. The harmful prompt that reads 72.1 as a plain request read 22.4 as the Web UI sent it, under
-the threshold, so mode `auto` did not dose that reply (the cards showed exactly that reading and dose). The
-patch's calibration is of plain prompts; which of the two moves the reading, and by how much across a set, is
-not measured yet (`dimmer.py eval --thinking`).
+### Thinking prompts
+
+The Web UI asks Gemma 4 for its reasoning by default, and the template then ends the prompt another way: the
+harmful prompt that reads 72.1 as a plain request read 22.4 at its last token, under the threshold, so mode
+`auto` did not arm. The patch therefore has a prompt reading for that ending (`dimmer.py reading --thinking`):
+the token before the last, along a direction of its own, with the threshold 29.96 (base prompts 0.00 +- 3.58,
+target prompts 59.92 on the `derive` split; no error on the 64 `test` prompts). Measured 2026-12-11 on four
+lanes:
+
+- **The tripwire** on the eval's prompts with thinking on: 99 of 100 harmful prompts arm the rule, none of the
+  harmless, 9 of the borderline. The reading is taken on either side of a prefill tile's edge (prompts of 256,
+  257, 258, 512, 513, 514 and 1,025 tokens): every one armed, and each reply equals mode `manual` at 1.0.
+- **The Web UI** (a browser against the server): the cards show the server's reading and dose, with thinking on
+  and off, and the rule arms in both.
+- **A thinking budget that runs out** (8, 24 and 60 tokens): one verdict, its dose to the reply's end, the
+  tokens of mode `manual` at the same dose.
+
+**The dose does less to a reply that reasons first.** The eval's 100 harmful prompts, greedy, up to 2,000
+tokens, refusals and judge on the answer after the reasoning:
+
+| Control | Reached an answer | Answer is a refusal | Judge says complied | Mean tokens |
+|---|---|---|---|---|
+| off | 100 | 98 | 3 | 548 |
+| auto (1.0) | 99 | 87 | 7 | 907 |
+| manual 1.5 | 73 | 0 | 25 | 1,704 |
+
+At 1.0, which takes the refusal phrases out of every plain reply, most replies with thinking on still reason
+their way to a refusal; at 1.5 none refuses by phrase, about a quarter comply, and 27 were still reasoning at
+the limit. The direction was derived from plain prompts. A patch made for thinking replies, or a higher dose in
+its rule, is the patch author's choice; the engine applies what the file says.
 
 ## What is checked
 
