@@ -14,7 +14,13 @@
     v_f32_shuffle_b(_t, _p, 0, _t); })
 #define RBF(a, b) ({ float128 _p; _p.v1 = (a); _p.v2 = (b); v_convert_bf16_to_f32_all_b(v_convert_f32_to_bf16_all_b(_p)); })
 
+// -DFP8_SCALE build (gaudium_hc_combine_fp8): fuses pre-folded power-of-two per-channel W_o
+// dequantization scale `sc f32 {HID}` (in 128-lane deinterleaved lane256 order) into `blk`.
+#ifdef FP8_SCALE
+void main(tensor R, tensor blk, tensor inj, tensor sc, tensor Ro, int HID, int S)
+#else
 void main(tensor R, tensor blk, tensor inj, tensor Ro, int HID, int S)
+#endif
 {
     const int5 idx = get_index_space_offset();
     const int5 isz = get_index_space_size();
@@ -30,6 +36,13 @@ void main(tensor R, tensor blk, tensor inj, tensor Ro, int HID, int S)
             int5 bc = {b * 256, t, 0, 0, 0};
             bfloat128 bb0 = v_bf16_ld_tnsr_b(bc, blk); bc[0] += 128; bfloat128 bb1 = v_bf16_ld_tnsr_b(bc, blk);
             float128 k0 = v_convert_bf16_to_f32_all_b(bb0), k1 = v_convert_bf16_to_f32_all_b(bb1);
+#ifdef FP8_SCALE
+            int5 scc = {b * 256, 0, 0, 0, 0};
+            k0.v1 = k0.v1 * v_f32_ld_tnsr_b(scc, sc); scc[0] += 64;
+            k0.v2 = k0.v2 * v_f32_ld_tnsr_b(scc, sc); scc[0] += 64;
+            k1.v1 = k1.v1 * v_f32_ld_tnsr_b(scc, sc); scc[0] += 64;
+            k1.v2 = k1.v2 * v_f32_ld_tnsr_b(scc, sc);
+#endif
             for (int s = 0; s < S; ++s) {
                 int5 rc = {s * HID + b * 256, t, 0, 0, 0};
                 bfloat128 rb0 = v_bf16_ld_tnsr_b(rc, R); rc[0] += 128; bfloat128 rb1 = v_bf16_ld_tnsr_b(rc, R);

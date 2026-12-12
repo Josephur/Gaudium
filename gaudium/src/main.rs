@@ -108,6 +108,7 @@ fn print_usage() {
          \x20                                           without opening the card (Qwen and Gemma 4\n\
          \x20                                           engines)\n\
          \x20 gaudium --serve [options]                 Start OpenAI HTTP/SSE + Gaudium Web UI server\n\
+         \x20 gaudium --embed [options]                 Compute embeddings on Gaudi 2 (JSON output)\n\
          \x20 gaudium --fp8-calibrate [options]         Measure a model's FP8 activation scales (BF16 graphs)\n\
          \x20 gaudium --kv-calibrate [options]          Measure the K/V maxima a model's FP8 K/V scale tables\n\
          \x20                                           are made from (BF16 caches, read back per prompt)\n\
@@ -239,8 +240,8 @@ fn print_usage() {
          \x20                       (when libgaudium_mme.so is present and max decode batch <= 64),\n\
          \x20                       requires CAP_WAIT_VIRT_TPC_SOB (refusing older images lacking\n\
          \x20                       it) and enables Wave MME routed-MoE scheduling for decode (K=0,\n\
-         \x20                       batched, and speculative steps) and small prefill tiles\n\
-         \x20                       (T <= 64); wider prefill tiles stay on native moe_bf16 / moe_hf8\n\
+         \x20                       batched, and speculative steps) and prefill tiles (BF16 T <= 64,\n\
+         \x20                       FP8 / hybrid-moe-fp8 T <= 2048); wider BF16 prefill stays on moe_bf16\n\
          \x20 --context-radar       Opt-in (default: off; needs --nic-firmware). One NIC core keeps\n\
          \x20                       a summary of every chunk of the context (the summed keys of one\n\
          \x20                       attention layer) and, for each decode step, scores the step's\n\
@@ -438,6 +439,13 @@ fn print_usage() {
          \x20                       If eager preparation stops early, missing recipes remain\n\
          \x20                       on demand. See docs/reference.md.\n\
          \x20 --idle-park <secs>    Auto-release Gaudi 2 after N seconds idle (0=off, default: 300)\n\
+         \x20 --switch-hold <secs|id=secs>\n\
+         \x20                       Minimum seconds a loaded model stays resident before a request for\n\
+         \x20                       another model may swap it out (default: 0, off; up to 86400; or\n\
+         \x20                       <id>=<secs> for one model). Incoming requests for the resident model\n\
+         \x20                       keep running during the hold, waiting streamed requests receive\n\
+         \x20                       keep-alives and honor cancellation, and explicit /models/load or\n\
+         \x20                       /gaudium/engine actions bypass the hold\n\
          \x20 --prefix-cache <N>    Prefix reuse across requests: a request whose prompt starts like\n\
          \x20                       the one before it prefills only the rest, with the same output\n\
          \x20                       as a whole prefill. N = positions of the previous prompt whose\n\
@@ -455,7 +463,9 @@ fn print_usage() {
          \x20                       are resumed while the bounded rings still hold what the rest\n\
          \x20                       of the prompt reads, and a copy of the rings taken when each\n\
          \x20                       prompt is in, 0.6 GiB, covers a long generation after it)\n\
-         \x20 --parallel <N>        Requests a model runs at once (default: 1; at most 16): each in a\n\
+         \x20 --parallel <N|id=N>   Requests a model runs at once (default: 1; at most 16 for\n\
+         \x20                       generation, up to 64 for embedding models; pass <id>=<N> for a\n\
+         \x20                       single model on mixed servers): each in a\n\
          \x20                       lane of its own (its own K/V rows, recurrent state and prefix\n\
          \x20                       reuse), the decoding lanes in each compatible group\n\
          \x20                       (speculative verify or K = 0) stepped together in one launch\n\
@@ -631,6 +641,13 @@ fn print_usage() {
          \x20                       ranks, or whose memory plan for the served lanes, counted with\n\
          \x20                       the workspace of its recipes already in the recipe cache, is\n\
          \x20                       larger than the card's HBM); the exact plan is checked at load\n\
+         \x20 --embeddings          Force embedding mode for checkpoints without auto-detected\n\
+         \x20                       embedding metadata (POST /v1/embeddings and /embeddings)\n\
+         \x20 --embed-batch <N|id=N> Packed token batch budget for embedding models (default: 512;\n\
+         \x20                       64 to 4096, aligned up to 64; zero persistent KV cache when\n\
+         \x20                       --max-ctx <= --embed-batch; supports <id>=<N>)\n\
+         \x20 --pooling <p|id=p>    Pooling strategy override for embedding models: last, mean, or\n\
+         \x20                       cls (default: checkpoint metadata; supports <id>=<p>)\n\
          \x20 --effort-levels <id=l,..>  Reasoning-effort levels of model <id> instead of the ones\n\
          \x20                       read from its chat template (each one the template renders\n\
          \x20                       without raising): levels of minimal, low, medium, high,\n\
@@ -688,6 +705,8 @@ fn print_usage() {
          \x20                       sizes' encoder (about 0.6 GB of weights) and its buffers are\n\
          \x20                       planned for the longest clip this allows; it needs the model's\n\
          \x20                       image path\n\
+         \x20 --ple-tier <SPEC>       Qwen4 PLE storage across HBM, RAM and NVMe (default auto).\n\
+         \x20 --model-ple-tier <id=SPEC>  PLE storage override for one served model.\n\
          \x20 --model-vision <id=N|off|host[:N]>  The vision tower of model <id> instead of the\n\
          \x20                       options above: its largest image in patches on the card, off for\n\
          \x20                       text only, or host (optional :N patch cap) to run the image path\n\
@@ -1304,6 +1323,8 @@ fn print_usage() {
          \x20                       projections, hyper-connections, PLE and shared MLP with FP8 routed\n\
          \x20                       experts; refused on other families and with --fp8-calibrate).\n\
          \x20                       A Gemma 4 model given --fp8-act runs FP8 under auto\n\
+         \x20 --ple-tier <SPEC>       Qwen4 PLE storage: auto, hbm, ram, nvme or a comma-separated\n\
+         \x20                        split such as hbm:20%,ram:50%,nvme or hbm:8g,ram:16g,nvme.\n\
          \x20 --lm-head <p>         Readout-matrix (lm_head) precision: bf16 (default), fp8 (opt-in:\n\
          \x20                       fp8_143 codes with one power-of-two scale per vocabulary row, read\n\
          \x20                       by an FP8 GEMM: half the matrix's HBM and bytes read per step) or\n\
@@ -1441,7 +1462,21 @@ fn print_usage() {
          \x20 --only <row>          Run only this model, or model/method (repeatable)\n\
          \x20 --build-cache         Compile every selected row's recipes into the recipe cache\n\
          \x20                       without the card (--build-cache rows) instead of running them\n\
-         \x20 -- <options>          Further --generate options for every row"
+         \x20 -- <options>          Further --generate options for every row\n\
+         \n\
+         Embed options (gaudium --embed ...; standalone single-batch embeddings to stdout):\n\
+         \x20 --model <dir|gguf>    Model directory or GGUF file (or GAUDIUM_MODEL)\n\
+         \x20 --kernels <dir>       Built TPC-C kernels & glue dir (or GAUDIUM_KERNELS)\n\
+         \x20 --embed [<text>]      Select standalone embedding mode; optional inline text input\n\
+         \x20                       (repeatable to batch multiple inputs in one invocation)\n\
+         \x20 --max-ctx <N>         Maximum sequence context capacity (default: 4096)\n\
+         \x20 --embed-batch <N>     Packed sequence batch budget in tokens (default: 512; 64..=4096)\n\
+         \x20 --pooling <p>         Pooling override: last, mean, or cls (default: checkpoint)\n\
+         \x20 --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)\n\
+         \x20 --no-cache            Disable on-disk compiled recipe cache\n\
+         \x20 --build-cache         Compile embedding recipes into cache without opening the card\n\
+         \x20 --mock-engine         Run without Gaudi 2 hardware (host test engine)\n\
+         \x20 --verbose             Print HBM, recipe compile, and batch timing diagnostics"
     );
 }
 
@@ -1763,6 +1798,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let mut dump_tokens = false;
     let mut verbose = false;
     let mut precision = WeightPrecision::Auto;
+    let mut ple_tier = None;
     let mut lm_head = gaudium::engine::lm_head::LmHeadPrecision::Bf16;
     let mut fp8_act: Option<PathBuf> = None;
     let mut fp8_cache: Option<PathBuf> = None;
@@ -1806,6 +1842,9 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let mut prefill_warm = 0u64;
     let mut request_reset: Option<String> = None;
     let mut prefix_slots = 0u64;
+    let mut embed_mode = false;
+    let mut embed_batch = gaudium::engine::embed::DEFAULT_EMBED_BATCH;
+    let mut embed_pooling: Option<gaudium::model_spec::PoolingType> = None;
     let mut profile_windows: Vec<gaudium::synapse::profiler::ProfileWindow> = Vec::new();
     let mut draft_vocab_set = false;
     let mut draft_fp8: Option<bool> = None;
@@ -2215,6 +2254,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
                     format!("invalid --precision '{s}' (auto, bf16, fp8, hybrid-moe-fp8)")
                 })?;
             }
+            "--ple-tier" => ple_tier = Some(next_val(&mut i, "--ple-tier")?.parse()?),
             "--lm-head" => {
                 let s = next_val(&mut i, "--lm-head")?;
                 lm_head = gaudium::engine::lm_head::LmHeadPrecision::parse(&s)
@@ -2267,6 +2307,24 @@ fn run_generate(args: &[String]) -> Result<(), String> {
                 gaudium::engine::qwen3::prefill::PrefillOpts::parse(&s)
                     .map_err(|e| format!("--prefill: {e}"))?;
                 prefill_opts = Some(s);
+            }
+            "--embeddings" => embed_mode = true,
+            "--embed-batch" => {
+                let s = next_val(&mut i, "--embed-batch")?;
+                let raw = s
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| format!("invalid --embed-batch '{s}'"))?;
+                embed_batch = gaudium::engine::embed::normalize_embed_batch(raw)?;
+            }
+            "--pooling" => {
+                let s = next_val(&mut i, "--pooling")?;
+                embed_pooling = Some(
+                    gaudium::model_spec::PoolingType::parse(&s).ok_or_else(|| {
+                        format!("invalid --pooling '{s}' (last, mean, cls)")
+                    })?,
+                );
             }
             "--dump-tokens" => dump_tokens = true,
             "--force-tokens-file" => {
@@ -2481,6 +2539,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     cfg.no_cache = no_cache;
     cfg.verbose = verbose;
     cfg.precision = precision;
+    cfg.ple_tier = ple_tier;
     cfg.lm_head = lm_head;
     cfg.fp8_act = fp8_act;
     cfg.fp8_cache = fp8_cache;
@@ -2494,6 +2553,9 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     cfg.prefill_warm_rows = prefill_warm;
     cfg.request_reset = request_reset;
     cfg.prefix_slots = prefix_slots;
+    cfg.embed_mode = embed_mode;
+    cfg.embed_batch = embed_batch;
+    cfg.embed_pooling = embed_pooling;
     if let Some(v) = draft_fp8 {
         cfg.step.draft_fp8 = Some(v);
     }
@@ -3938,9 +4000,14 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let mut loop_guard = gaudium::server::loop_guard::Config::default();
     let mut prefix_slots = gaudium::engine::qwen3::prefix_cache::DEFAULT_SLOTS;
     let mut draft_step = gaudium::engine::step_opts::StepOpts::from_env();
+    let mut ple_tier = None;
     let mut cache_ram_bytes: Option<u64> = None;
     let mut response_store = gaudium::server::ResponseStoreLimits::default();
     let mut parallel = 1u64;
+    let mut embed_batch = gaudium::engine::embed::DEFAULT_EMBED_BATCH;
+    let mut pooling: Option<gaudium::model_spec::PoolingType> = None;
+    let mut embeddings = false;
+    let mut switch_hold_secs = 0u64;
     let mut max_choices = gaudium::server::DEFAULT_MAX_CHOICES;
     let mut cache_max_gb: Option<f64> = None;
     let mut cache_keep_days: Option<f64> = None;
@@ -4061,6 +4128,46 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                         })?,
                 );
             }
+            "--embeddings" => embeddings = true,
+            "--embed-batch" => {
+                let raw = next_val(&mut i, "--embed-batch")?;
+                if raw.contains('=') {
+                    let (opts, v) = model_opt(&mut per_model, &raw, "--embed-batch")?;
+                    let n = v
+                        .to_str()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .filter(|&n| n > 0)
+                        .ok_or_else(|| {
+                            format!("--embed-batch expects <N> or <id>=<N>, got '{raw}'")
+                        })?;
+                    opts.embed_batch = Some(gaudium::engine::embed::normalize_embed_batch(n)?);
+                } else {
+                    let n = raw
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|&n| n > 0)
+                        .ok_or_else(|| format!("invalid --embed-batch '{raw}'"))?;
+                    embed_batch = gaudium::engine::embed::normalize_embed_batch(n)?;
+                }
+            }
+            "--pooling" => {
+                let raw = next_val(&mut i, "--pooling")?;
+                if raw.contains('=') {
+                    let (opts, v) = model_opt(&mut per_model, &raw, "--pooling")?;
+                    let p = v.to_str().unwrap_or("");
+                    opts.pooling = Some(
+                        gaudium::model_spec::PoolingType::parse(p).ok_or_else(|| {
+                            format!("--pooling expects last|mean|cls or <id>=last|mean|cls, got '{raw}'")
+                        })?,
+                    );
+                } else {
+                    pooling = Some(
+                        gaudium::model_spec::PoolingType::parse(&raw).ok_or_else(|| {
+                            format!("invalid --pooling '{raw}' (last, mean, cls)")
+                        })?,
+                    );
+                }
+            }
             "--effort-levels" => {
                 let raw = next_val(&mut i, "--effort-levels")?;
                 let (opts, list) = model_opt(&mut per_model, &raw, "--effort-levels")?;
@@ -4100,6 +4207,12 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                 vision_host_mb = s
                     .parse::<u64>()
                     .map_err(|_| format!("invalid --vision-host-mb '{s}'"))?;
+            }
+            "--ple-tier" => ple_tier = Some(next_val(&mut i, "--ple-tier")?.parse()?),
+            "--model-ple-tier" => {
+                let raw = next_val(&mut i, "--model-ple-tier")?;
+                let (opts, spec) = model_opt(&mut per_model, &raw, "--model-ple-tier")?;
+                opts.ple_tier = Some(spec.to_str().ok_or("invalid PLE storage spec")?.parse()?);
             }
             "--model-vision" => {
                 let raw = next_val(&mut i, "--model-vision")?;
@@ -4262,6 +4375,29 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                     .map_err(|_| format!("invalid --idle-park '{s}'"))?;
                 idle_park_given = true;
             }
+            "--switch-hold" => {
+                let raw = next_val(&mut i, "--switch-hold")?;
+                let max = gaudium::server::MAX_SWITCH_HOLD_SECS;
+                if raw.contains('=') {
+                    let (opts, v) = model_opt(&mut per_model, &raw, "--switch-hold")?;
+                    let secs = v
+                        .to_str()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .filter(|&n| n <= max)
+                        .ok_or_else(|| {
+                            format!("--switch-hold expects <secs> or <id>=<secs> (0..={max}), got '{raw}'")
+                        })?;
+                    opts.switch_hold_secs = Some(secs);
+                } else {
+                    switch_hold_secs = raw
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|&n| n <= max)
+                        .ok_or_else(|| {
+                            format!("--switch-hold expects <secs> or <id>=<secs> (0..={max}), got '{raw}'")
+                        })?;
+                }
+            }
             "--card-queue" => {
                 card_queue_tool = Some(PathBuf::from(next_val(&mut i, "--card-queue")?))
             }
@@ -4299,16 +4435,35 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             }
             "--parallel" => {
                 let s = next_val(&mut i, "--parallel")?;
-                parallel = s
-                    .parse()
-                    .ok()
-                    .filter(|&n| gaudium::verified::ln_lanes_arg_ok(n, gaudium::engine::MAX_LANES))
-                    .ok_or_else(|| {
-                        format!(
-                            "invalid --parallel '{s}' (1 to {} lanes)",
-                            gaudium::engine::MAX_LANES
-                        )
-                    })?;
+                if s.contains('=') {
+                    let (opts, n) = model_opt(&mut per_model, &s, "--parallel")?;
+                    opts.parallel = Some(
+                        n.to_str()
+                            .and_then(|v| v.parse::<u64>().ok())
+                            .filter(|&n| {
+                                gaudium::verified::ln_lanes_arg_ok(n, gaudium::engine::MAX_EMBED_LANES)
+                            })
+                            .ok_or_else(|| {
+                                format!(
+                                    "--parallel expects <model id>=<1..={}>, got '{s}'",
+                                    gaudium::engine::MAX_EMBED_LANES
+                                )
+                            })?,
+                    );
+                } else {
+                    parallel = s
+                        .parse()
+                        .ok()
+                        .filter(|&n| {
+                            gaudium::verified::ln_lanes_arg_ok(n, gaudium::engine::MAX_EMBED_LANES)
+                        })
+                        .ok_or_else(|| {
+                            format!(
+                                "invalid --parallel '{s}' (1 to {} lanes, or <id>=<N>)",
+                                gaudium::engine::MAX_EMBED_LANES
+                            )
+                        })?;
+                }
             }
             "--max-choices" => {
                 let s = next_val(&mut i, "--max-choices")?;
@@ -4658,6 +4813,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         tls_key,
         tls_http,
         hsts_max_age,
+        ple_tier,
         cache_ram_bytes,
         parallel,
         max_choices,
@@ -4668,12 +4824,159 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         turn_prefill,
         vdec,
         loop_guard,
+        embed_batch,
+        pooling,
+        embeddings,
+        switch_hold_secs,
     };
     // `--serve ... --build-cache`: compile the served models' recipes without the card, then exit
     if build_cache {
         return gaudium::server::build_cache(&cfg, &build_cache_only);
     }
     run_server(cfg)
+}
+
+fn run_embed(args: &[String]) -> Result<(), String> {
+    let mut model_dir: Option<PathBuf> = env::var("GAUDIUM_MODEL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let mut kernels_dir: Option<PathBuf> = env::var("GAUDIUM_KERNELS")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let mut max_ctx = KV_CHUNK;
+    let mut embed_batch = gaudium::engine::embed::DEFAULT_EMBED_BATCH;
+    let mut pooling: Option<gaudium::model_spec::PoolingType> = None;
+    let mut cache_dir: Option<PathBuf> = None;
+    let mut no_cache = false;
+    let mut build_cache = false;
+    let mut mock_engine = false;
+    let mut verbose = false;
+    let mut texts: Vec<String> = Vec::new();
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        let next_val = |idx: &mut usize, name: &str| -> Result<String, String> {
+            *idx += 1;
+            args.get(*idx)
+                .cloned()
+                .ok_or_else(|| format!("missing value for {name}"))
+        };
+        match flag {
+            "--embed" => {
+                if let Some(next) = args.get(i + 1) {
+                    if !next.starts_with('-') {
+                        texts.push(next.clone());
+                        i += 1;
+                    }
+                }
+            }
+            "--prompt" => texts.push(next_val(&mut i, "--prompt")?),
+            "--model" => model_dir = Some(PathBuf::from(next_val(&mut i, "--model")?)),
+            "--kernels" => kernels_dir = Some(PathBuf::from(next_val(&mut i, "--kernels")?)),
+            "--max-ctx" => {
+                let s = next_val(&mut i, "--max-ctx")?;
+                max_ctx = s
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| format!("invalid --max-ctx '{s}'"))?;
+            }
+            "--embed-batch" => {
+                let s = next_val(&mut i, "--embed-batch")?;
+                let raw = s
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| format!("invalid --embed-batch '{s}'"))?;
+                embed_batch = gaudium::engine::embed::normalize_embed_batch(raw)?;
+            }
+            "--pooling" => {
+                let s = next_val(&mut i, "--pooling")?;
+                pooling = Some(gaudium::model_spec::PoolingType::parse(&s).ok_or_else(|| {
+                    format!("invalid --pooling '{s}' (last, mean, cls)")
+                })?);
+            }
+            "--cache-dir" => cache_dir = Some(PathBuf::from(next_val(&mut i, "--cache-dir")?)),
+            "--no-cache" => no_cache = true,
+            "--build-cache" => build_cache = true,
+            "--mock-engine" => mock_engine = true,
+            "--verbose" | "-v" => verbose = true,
+            other => return Err(format!("unknown --embed flag '{other}'")),
+        }
+        i += 1;
+    }
+
+    let model_dir =
+        model_dir.ok_or_else(|| "missing --model <dir> (or GAUDIUM_MODEL env var)".to_string())?;
+    let kernels_dir = match kernels_dir {
+        Some(d) => d,
+        None if mock_engine => PathBuf::new(),
+        None => return Err("missing --kernels <dir> (or GAUDIUM_KERNELS env var)".into()),
+    };
+
+    let text = gaudium::model_text::ModelText::open(&model_dir)?;
+    let spec = text.spec()?;
+    let tok = text.tokenizer()?;
+    let mut cfg = Qwen3Config::new(model_dir.clone(), kernels_dir);
+    cfg.max_ctx = max_ctx;
+    cfg.cache_dir = cache_dir;
+    cfg.no_cache = no_cache;
+    cfg.verbose = verbose;
+    cfg.embed_mode = true;
+    cfg.embed_batch = embed_batch;
+    cfg.embed_pooling = pooling;
+
+    if build_cache {
+        return gaudium::engine::build_cache(&cfg, &[]);
+    }
+    if texts.is_empty() {
+        return Err("provide at least one --embed <text> input (or --build-cache)".into());
+    }
+
+    let items: Vec<Vec<i32>> = texts
+        .iter()
+        .map(|t| text.encode_embedding_text(&tok, t))
+        .collect();
+    if verbose {
+        eprintln!(
+            "[gaudium] embed standalone inputs={} tokens={:?} pooling={:?}",
+            items.len(),
+            items.iter().map(Vec::len).collect::<Vec<_>>(),
+            pooling.unwrap_or(spec.pooling),
+        );
+    }
+
+    gaudium::signals::install();
+    let mut engine: Box<dyn GenEngine> = if mock_engine {
+        Box::new(gaudium::engine::mock::MockEngine::load(&cfg, 60.0)?)
+    } else {
+        load_engine(&cfg)?
+    };
+    let report = engine.embed_batch(
+        &items,
+        &gaudium::engine::EmbedOpts {
+            pooling,
+            dimensions: None,
+            normalize: true,
+        },
+        None,
+    )?;
+    let model_id = model_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("embedding")
+        .to_string();
+    let json = gaudium::engine::embed::format_embeddings_json(
+        &model_id,
+        &report.embeddings,
+        report.prompt_tokens,
+        false,
+    );
+    println!("{json}");
+    Ok(())
 }
 
 fn main() {
@@ -5039,6 +5342,14 @@ fn main() {
         }
     }
     let serving = args.iter().any(|a| a == "--serve");
+    let generating = args.iter().any(|a| a == "--generate");
+    if !serving && !generating && args.iter().any(|a| a == "--embed") {
+        if let Err(e) = run_embed(&args[1..]) {
+            eprintln!("EMBED FAIL: {e}");
+            process::exit(1);
+        }
+        return;
+    }
     if !serving
         && args
             .iter()

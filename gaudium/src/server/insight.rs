@@ -624,7 +624,7 @@ mod tests {
         };
         let m = chunk_member(&[frame(Some(1.0), true), frame(Some(0.0), false), frame(Some(f32::NAN), false)], None, 9, None);
         let v = crate::json::parse_json(&format!("{{\"x\":1{m}}}")).unwrap();
-        let frames = v.get(REQUEST_FIELD).and_then(|i| i.get("steer")).and_then(JsonValue::as_array).unwrap().clone();
+        let frames = v.get(REQUEST_FIELD).and_then(|i| i.get("steer")).and_then(JsonValue::as_array).unwrap();
         assert_eq!(frames.len(), 3);
         // the prompt boundary's frame: the dose the reply begins with
         assert_eq!((frames[0].get("applied").and_then(JsonValue::as_f64), frames[0].get("prompt").and_then(JsonValue::as_bool)), (Some(1.0), Some(true)));

@@ -14,6 +14,10 @@ use super::recipe_prepare::RECIPE_IDLE_DWELL;
 #[path = "completion_http_tests.rs"]
 mod completion_http_tests;
 
+/// The `/v1/embeddings` and `/embeddings` endpoints over real sockets.
+#[path = "embed_http_tests.rs"]
+mod embed_http_tests;
+
 /// The per-step launch feed of every reply, on this file's harness (#315).
 #[path = "launch_feed_tests.rs"]
 mod launch_feed_tests;
@@ -408,6 +412,11 @@ fn harness_with(
             n_ctx_train: None,
             audio: None,
             lanes: 1,
+            text: ModelText::synthetic(PathBuf::from("/nonexistent")),
+            is_embedding: false,
+            embed_batch: crate::engine::embed::DEFAULT_EMBED_BATCH,
+            pooling: crate::model_spec::PoolingType::Last,
+            switch_hold: Duration::ZERO,
         }
     };
     let replies = Arc::new(Mutex::new(VecDeque::new()));
@@ -470,6 +479,7 @@ fn harness_with(
             tls_http: crate::core::listener::PlainHttpMode::LsHttpRedirect,
             hsts_max_age: super::DEFAULT_HSTS_MAX_AGE,
             max_choices: super::choices::DEFAULT_MAX_CHOICES,
+            ple_tier: None,
             cache_ram_bytes: Some(0),
             parallel: 1,
             cache_trim: None,
@@ -479,6 +489,10 @@ fn harness_with(
             turn_prefill: false,
             vdec: crate::media::VdecConfig::default(),
             loop_guard: super::loop_guard::Config::default(),
+            embed_batch: crate::engine::embed::DEFAULT_EMBED_BATCH,
+            pooling: None,
+            embeddings: false,
+            switch_hold_secs: 0,
         },
         models: vec![model("tags", chat::TEST_TEMPLATE, None)],
         slot: Mutex::new(EngineSlot {
@@ -525,6 +539,7 @@ fn harness_with(
         tls: None,
         host_cache,
         lanes: lanes::LaneHub::new(1),
+        embeds: embeddings::EmbedHub::new(1),
         recent: requests::RecentRequests::new(requests::RECENT_REQUESTS),
         insight_ctx: Mutex::new(insight::Contexts::default()),
         responses: response_store::ResponseStore::new(ResponseStoreLimits::default()),
@@ -1008,6 +1023,11 @@ fn model_harness_edit(
         n_ctx_train: None,
         audio: None,
         lanes: 1,
+        text: ModelText::synthetic(PathBuf::from("/nonexistent")),
+        is_embedding: false,
+        embed_batch: crate::engine::embed::DEFAULT_EMBED_BATCH,
+        pooling: crate::model_spec::PoolingType::Last,
+        switch_hold: Duration::ZERO,
     };
     let mut model = model;
     edit(&mut model);
@@ -1052,6 +1072,7 @@ fn model_harness_edit(
         tls: None,
         host_cache: None,
         lanes: lanes::LaneHub::new(1),
+        embeds: embeddings::EmbedHub::new(1),
         responses: response_store::ResponseStore::new(ResponseStoreLimits::default()),
         media: Mutex::new(
             crate::media::MediaRuntime::init(&crate::media::VdecConfig::default(), Some(0), 32)
@@ -1152,6 +1173,11 @@ fn media_harness(max_patches: u64, max_tokens: u64, audio: Option<audio_in::Audi
         n_ctx_train: None,
         audio,
         lanes: 1,
+        text: ModelText::synthetic(PathBuf::from("/nonexistent")),
+        is_embedding: false,
+        embed_batch: crate::engine::embed::DEFAULT_EMBED_BATCH,
+        pooling: crate::model_spec::PoolingType::Last,
+        switch_hold: Duration::ZERO,
     };
     let engine = h.state.slot.lock().unwrap().engine.take();
     let state = Arc::new(AppState {
@@ -1199,6 +1225,7 @@ fn media_harness(max_patches: u64, max_tokens: u64, audio: Option<audio_in::Audi
                 .unwrap(),
         ),
         lanes: lanes::LaneHub::new(1),
+        embeds: embeddings::EmbedHub::new(1),
         recent: requests::RecentRequests::new(requests::RECENT_REQUESTS),
         insight_ctx: Mutex::new(insight::Contexts::default()),
         stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
@@ -2350,6 +2377,7 @@ fn served_engine_configuration_follows_the_server_options() {
         tls_http: crate::core::listener::PlainHttpMode::LsHttpRedirect,
         hsts_max_age: super::DEFAULT_HSTS_MAX_AGE,
         max_choices: super::choices::DEFAULT_MAX_CHOICES,
+        ple_tier: None,
         cache_ram_bytes: Some(0),
         parallel: 1,
         cache_trim: None,
@@ -2359,6 +2387,10 @@ fn served_engine_configuration_follows_the_server_options() {
         turn_prefill: false,
         vdec: crate::media::VdecConfig::default(),
         loop_guard: super::loop_guard::Config::default(),
+        embed_batch: crate::engine::embed::DEFAULT_EMBED_BATCH,
+        pooling: None,
+        embeddings: false,
+        switch_hold_secs: 0,
     };
     // a DSpine drafter: the adaptive pair of widths, the model's precision and cache
     let (q, drafter) = engine_config_of(&cfg, "a", Path::new("/models/Target"), 131_072);
@@ -2995,6 +3027,7 @@ fn vision_tower_follows_the_checkpoint_the_drafter_and_the_options() {
         tls_http: crate::core::listener::PlainHttpMode::LsHttpRedirect,
         hsts_max_age: super::DEFAULT_HSTS_MAX_AGE,
         max_choices: super::choices::DEFAULT_MAX_CHOICES,
+        ple_tier: None,
         cache_ram_bytes: Some(0),
         parallel: 1,
         cache_trim: None,
@@ -3004,6 +3037,10 @@ fn vision_tower_follows_the_checkpoint_the_drafter_and_the_options() {
         turn_prefill: false,
         vdec: crate::media::VdecConfig::default(),
         loop_guard: super::loop_guard::Config::default(),
+        embed_batch: crate::engine::embed::DEFAULT_EMBED_BATCH,
+        pooling: None,
+        embeddings: false,
+        switch_hold_secs: 0,
     };
     // plain decode and the drafters that passed the vision suite on this (dense) family: the
     // server-wide tower
@@ -3703,6 +3740,11 @@ fn lane_harness_family(n: usize, family: ModelFamily) -> Harness {
         n_ctx_train: None,
         audio: None,
         lanes: n,
+        text: ModelText::synthetic(PathBuf::from("/nonexistent")),
+        is_embedding: false,
+        embed_batch: crate::engine::embed::DEFAULT_EMBED_BATCH,
+        pooling: crate::model_spec::PoolingType::Last,
+        switch_hold: Duration::ZERO,
     };
     let engine = h.state.slot.lock().unwrap().engine.take();
     let mut cfg = h.state.cfg.clone();
@@ -3747,6 +3789,7 @@ fn lane_harness_family(n: usize, family: ModelFamily) -> Harness {
         tls: None,
         host_cache: None,
         lanes: lanes::LaneHub::new(1),
+        embeds: embeddings::EmbedHub::new(1),
         recent: requests::RecentRequests::new(requests::RECENT_REQUESTS),
         insight_ctx: Mutex::new(insight::Contexts::default()),
         responses: response_store::ResponseStore::new(ResponseStoreLimits::default()),
@@ -4049,6 +4092,11 @@ fn failed_eager_prepare_teardown_blocks_subsequent_opens() {
         n_ctx_train: None,
         audio: None,
         lanes: 1,
+        text: ModelText::synthetic(PathBuf::from("/nonexistent")),
+        is_embedding: false,
+        embed_batch: crate::engine::embed::DEFAULT_EMBED_BATCH,
+        pooling: crate::model_spec::PoolingType::Last,
+        switch_hold: Duration::ZERO,
     };
     let state = Arc::new(AppState {
         card: None,
@@ -4090,6 +4138,7 @@ fn failed_eager_prepare_teardown_blocks_subsequent_opens() {
         tls: None,
         host_cache: None,
         lanes: lanes::LaneHub::new(1),
+        embeds: embeddings::EmbedHub::new(1),
         recent: requests::RecentRequests::new(requests::RECENT_REQUESTS),
         insight_ctx: Mutex::new(insight::Contexts::default()),
         responses: response_store::ResponseStore::new(ResponseStoreLimits::default()),
@@ -4165,6 +4214,11 @@ fn failed_engine_drop_with_card_queue_keeps_lock_stuck_without_unlocking() {
         n_ctx_train: None,
         audio: None,
         lanes: 1,
+        text: ModelText::synthetic(PathBuf::from("/nonexistent")),
+        is_embedding: false,
+        embed_batch: crate::engine::embed::DEFAULT_EMBED_BATCH,
+        pooling: crate::model_spec::PoolingType::Last,
+        switch_hold: Duration::ZERO,
     };
     let state = Arc::new(AppState {
         card: Some(Arc::clone(&q)),
@@ -4206,6 +4260,7 @@ fn failed_engine_drop_with_card_queue_keeps_lock_stuck_without_unlocking() {
         tls: None,
         host_cache: None,
         lanes: lanes::LaneHub::new(1),
+        embeds: embeddings::EmbedHub::new(1),
         recent: requests::RecentRequests::new(requests::RECENT_REQUESTS),
         insight_ctx: Mutex::new(insight::Contexts::default()),
         responses: response_store::ResponseStore::new(ResponseStoreLimits::default()),
@@ -4820,10 +4875,16 @@ fn two_model_harness() -> Harness {
         n_ctx_train: None,
         audio: None,
         lanes: 1,
+        text: ModelText::synthetic(PathBuf::from("/nonexistent")),
+        is_embedding: false,
+        embed_batch: crate::engine::embed::DEFAULT_EMBED_BATCH,
+        pooling: crate::model_spec::PoolingType::Last,
+        switch_hold: Duration::ZERO,
     };
     st.models.push(other);
     st.slot.get_mut().unwrap().waiting = vec![0; 2];
     st.lanes = lanes::LaneHub::new(2);
+    st.embeds = embeddings::EmbedHub::new(2);
     Harness {
         state: Arc::new(st),
         replies,
@@ -5218,6 +5279,7 @@ fn inkling2_server_mtp_config_reflects_updated_block_and_defers_default_width_to
         tls_key: None,
         tls_http: crate::core::listener::PlainHttpMode::LsHttpRedirect,
         hsts_max_age: super::DEFAULT_HSTS_MAX_AGE,
+        ple_tier: None,
         cache_ram_bytes: Some(0),
         parallel: 1,
         cache_trim: None,
@@ -5229,6 +5291,10 @@ fn inkling2_server_mtp_config_reflects_updated_block_and_defers_default_width_to
         turn_prefill: false,
         vdec: crate::media::VdecConfig::default(),
         loop_guard: super::loop_guard::Config::default(),
+        embed_batch: crate::engine::embed::DEFAULT_EMBED_BATCH,
+        pooling: None,
+        embeddings: false,
+        switch_hold_secs: 0,
     };
     let (q, drafter) = engine_config_of(&cfg, "ik", &dir.0, 8192);
     assert!(drafter.is_none());
@@ -5338,6 +5404,7 @@ fn qwen4_moe_server_planning_defaults_routed_and_skips_chain_lookup() {
         tls_key: None,
         tls_http: crate::core::listener::PlainHttpMode::LsHttpRedirect,
         hsts_max_age: super::DEFAULT_HSTS_MAX_AGE,
+        ple_tier: None,
         cache_ram_bytes: Some(0),
         parallel: 1,
         cache_trim: None,
@@ -5349,6 +5416,10 @@ fn qwen4_moe_server_planning_defaults_routed_and_skips_chain_lookup() {
         turn_prefill: false,
         vdec: crate::media::VdecConfig::default(),
         loop_guard: super::loop_guard::Config::default(),
+        embed_batch: crate::engine::embed::DEFAULT_EMBED_BATCH,
+        pooling: None,
+        embeddings: false,
+        switch_hold_secs: 0,
     };
     let (q, drafter) = engine_config_of(&cfg, "q4", &dir, 8192);
     assert_eq!(drafter.as_deref(), Some(draft_dir.as_path()));
@@ -5411,6 +5482,13 @@ fn qwen4_moe_server_planning_defaults_routed_and_skips_chain_lookup() {
     );
     let (qv, _) = engine_config_of(&vis_cfg, "q4", &dir, 253_952);
     assert_eq!((qv.vision_max_patches, qv.vision_max_tokens), (4096, 16_384));
+    let mut tier_cfg = vis_cfg.clone();
+    tier_cfg.ple_tier = Some("nvme".parse().unwrap());
+    tier_cfg.per_model[0].1.ple_tier = Some("ram:8g,nvme".parse().unwrap());
+    let (global, _) = engine_config_of(&tier_cfg, "plain", &dir, 8192);
+    let (overridden, _) = engine_config_of(&tier_cfg, "q4", &dir, 8192);
+    assert_eq!(global.ple_tier, tier_cfg.ple_tier);
+    assert_eq!(overridden.ple_tier, tier_cfg.per_model[0].1.ple_tier);
 
     // `--parallel 4` gives Qwen4-MoE 4 lanes across K=0, DFlash2, and MTP without `--moe-lanes`.
     let mut df_cfg = vis_cfg.clone();
@@ -5685,9 +5763,15 @@ fn three_model_harness() -> Harness {
         n_ctx_train: None,
         audio: None,
         lanes: 1,
+        text: ModelText::synthetic(PathBuf::from("/nonexistent")),
+        is_embedding: false,
+        embed_batch: crate::engine::embed::DEFAULT_EMBED_BATCH,
+        pooling: crate::model_spec::PoolingType::Last,
+        switch_hold: Duration::ZERO,
     };
     st.models.push(third);
     st.slot.get_mut().unwrap().waiting = vec![0; 3];
+    st.embeds = embeddings::EmbedHub::new(3);
     Harness {
         state: Arc::new(st),
         replies,
@@ -7443,6 +7527,7 @@ fn served_lanes_for_gemma4_matches_engine_rules() {
         tls_http: crate::core::listener::PlainHttpMode::LsHttpRedirect,
         hsts_max_age: super::DEFAULT_HSTS_MAX_AGE,
         max_choices: super::choices::DEFAULT_MAX_CHOICES,
+        ple_tier: None,
         cache_ram_bytes: Some(0),
         parallel: 4,
         cache_trim: None,
@@ -7452,6 +7537,10 @@ fn served_lanes_for_gemma4_matches_engine_rules() {
         turn_prefill: false,
         vdec: crate::media::VdecConfig::default(),
         loop_guard: super::loop_guard::Config::default(),
+        embed_batch: crate::engine::embed::DEFAULT_EMBED_BATCH,
+        pooling: None,
+        embeddings: false,
+        switch_hold_secs: 0,
     };
     // K=0 Gemma 4 admits lanes.
     assert_eq!(served_lanes(&cfg, "g4", &g4_text), (4, None));
@@ -7633,6 +7722,11 @@ fn qwen4_model() -> RegisteredModel {
         n_ctx_train: None,
         audio: None,
         lanes: 1,
+        text: ModelText::synthetic(PathBuf::from("/nonexistent")),
+        is_embedding: false,
+        embed_batch: crate::engine::embed::DEFAULT_EMBED_BATCH,
+        pooling: crate::model_spec::PoolingType::Last,
+        switch_hold: Duration::ZERO,
     }
 }
 
@@ -7977,6 +8071,7 @@ fn moe_parallel_lanes_defaults_vision_and_cache_tiers() {
         tls_key: None,
         tls_http: crate::core::listener::PlainHttpMode::LsHttpRedirect,
         hsts_max_age: super::DEFAULT_HSTS_MAX_AGE,
+        ple_tier: None,
         cache_ram_bytes: Some(0),
         parallel: 4,
         cache_trim: None,
@@ -7988,6 +8083,10 @@ fn moe_parallel_lanes_defaults_vision_and_cache_tiers() {
         turn_prefill: false,
         vdec: crate::media::VdecConfig::default(),
         loop_guard: super::loop_guard::Config::default(),
+        embed_batch: crate::engine::embed::DEFAULT_EMBED_BATCH,
+        pooling: None,
+        embeddings: false,
+        switch_hold_secs: 0,
     };
     for id in [
         "moe-default",
@@ -8114,6 +8213,7 @@ fn inkling2_server_lanes_agree_with_engine_and_offcard_build() {
         tls_key: None,
         tls_http: crate::core::listener::PlainHttpMode::LsHttpRedirect,
         hsts_max_age: super::DEFAULT_HSTS_MAX_AGE,
+        ple_tier: None,
         cache_ram_bytes: Some(0),
         parallel: 4,
         cache_trim: None,
@@ -8125,6 +8225,10 @@ fn inkling2_server_lanes_agree_with_engine_and_offcard_build() {
         turn_prefill: false,
         vdec: crate::media::VdecConfig::default(),
         loop_guard: super::loop_guard::Config::default(),
+        embed_batch: crate::engine::embed::DEFAULT_EMBED_BATCH,
+        pooling: None,
+        embeddings: false,
+        switch_hold_secs: 0,
     };
 
     // K=0 Inkling 2 takes requested lanes cleanly without needing --moe-lanes.

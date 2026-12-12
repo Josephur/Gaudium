@@ -18,6 +18,30 @@ To add a flag or a variable: write its line in `print_usage` (`gaudium/src/main.
 `GAUDIUM_UPDATE_REFERENCE=1 cargo test --test reference_docs` to refresh the copy below, and
 commit both.
 
+## Qwen4 per-layer embedding storage
+
+`--ple-tier` applies to generation and serving. A server can override it for a registered model with `--model-ple-tier id=SPEC`. The table size comes from the validated checkpoint shards. Qwen4-35B-A3B has 160,003,584 padded rows of 128 BF16 values each, or 38.148 GiB. Placement changes where the engine reads a row. All paths return the same BF16 bytes.
+
+| Spec | Placement |
+|---|---|
+| `auto` (default) | Assign HBM first, then RAM, with NVMe serving the remainder and cold misses. |
+| `hbm` | Load the complete table into HBM once. Only row indices cross from the host at inference. Insufficient HBM produces a load error with the required and available GiB. |
+| `ram` | Read all shards into ordinary anonymous host pages if the complete rounded allocation fits. Otherwise use positioned reads. |
+| `nvme` | Read checkpoint rows on demand using the existing batched readahead path. |
+| `hbm:20%,ram:50%,nvme:30%` | Cap each fast tier at its share of the BF16 table size. NVMe keeps the authoritative backing for every row. |
+| `hbm:8g,ram:16g,nvme` or `ram:12g,nvme` | Set byte budgets. Units are binary. For example, `2048m` and `2GiB` specify the same size. |
+| `hbm:auto,ram:80%,nvme:20%` | Fill HBM with as much as fits first, then place 80% of what remains in RAM and the final 20% on NVMe. |
+| `hbm:auto,ram:8g,nvme` | Fill HBM with as much as fits first, then cap RAM for the remainder at 8 GiB with NVMe serving the rest. |
+| `hbm:50%,ram:50%` | Split the fast-tier budgets equally. Cold rows still come from their checkpoint shards. |
+
+List tiers in HBM, RAM, NVMe order. Names and units accept either case. An unsized trailing tier takes the remainder. Percentages accept two fractional digits and must sum to at most 100%; percentages before any `auto` tier apply to the full table size, and percentages after an `auto` tier split whatever remains after that tier auto-fits.
+
+The waterfall measures free HBM after graph compilation. It deducts the model's weights, KV, state, batched lane buffers, activations and actual shared workspace, the configured prefix-park allowance, and 2 GiB of headroom. Gather buffers count toward a partial HBM budget. On the host, the engine uses the smaller of available system memory and cgroup headroom, then subtracts 2 GiB and the unused host prefix-cache reservation. Without an explicit reservation it sets aside one quarter of available host RAM for prefix caching. Unknown host limits disable PLE host allocations.
+
+Partial tiers cache rows on demand. HBM and RAM hold disjoint rows. RAM capacity pays for the row directory, Clock slots, a 2 MiB four-row Count-Min Sketch and a 1 MiB table of tagged repeat observations per PLE layer. A partial HBM cache with zero RAM row slots still needs that host metadata. The three full-tier layouts allocate no hot-cache metadata. Host RSS also includes the model runtime, pinned buffers and transient checkpoint mappings.
+
+The first observation reads the checkpoint. A second verified observation can admit a row to RAM, and a third can promote it to HBM. A tagged repeat check prevents sketch collisions from admitting a first-time row. A full cache accepts a candidate only if its estimate exceeds the Clock victim's estimate. Slots used by the current batch stay pinned through gather. At most 64 promoted rows (16 KiB) upload per step. Warm HBM victims can return to RAM from their original checkpoint bytes. The four-bit counters saturate at 15 and halve after every `8 × max(65536, HBM slots + RAM slots)` observations. Verbose output gives planned bytes, hit counts by source, admission decisions, evictions, promotions and sketch halvings.
+
 ## `gaudium --help`
 
 <!-- help:begin (written by the reference_docs test; do not edit by hand) -->
@@ -79,6 +103,7 @@ Usage:
                                             without opening the card (Qwen and Gemma 4
                                             engines)
   gaudium --serve [options]                 Start OpenAI HTTP/SSE + Gaudium Web UI server
+  gaudium --embed [options]                 Compute embeddings on Gaudi 2 (JSON output)
   gaudium --fp8-calibrate [options]         Measure a model's FP8 activation scales (BF16 graphs)
   gaudium --kv-calibrate [options]          Measure the K/V maxima a model's FP8 K/V scale tables
                                             are made from (BF16 caches, read back per prompt)
@@ -210,8 +235,8 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         (when libgaudium_mme.so is present and max decode batch <= 64),
                         requires CAP_WAIT_VIRT_TPC_SOB (refusing older images lacking
                         it) and enables Wave MME routed-MoE scheduling for decode (K=0,
-                        batched, and speculative steps) and small prefill tiles
-                        (T <= 64); wider prefill tiles stay on native moe_bf16 / moe_hf8
+                        batched, and speculative steps) and prefill tiles (BF16 T <= 64,
+                        FP8 / hybrid-moe-fp8 T <= 2048); wider BF16 prefill stays on moe_bf16
   --context-radar       Opt-in (default: off; needs --nic-firmware). One NIC core keeps
                         a summary of every chunk of the context (the summed keys of one
                         attention layer) and, for each decode step, scores the step's
@@ -409,6 +434,13 @@ Serve options:
                         If eager preparation stops early, missing recipes remain
                         on demand. See docs/reference.md.
   --idle-park <secs>    Auto-release Gaudi 2 after N seconds idle (0=off, default: 300)
+  --switch-hold <secs|id=secs>
+                        Minimum seconds a loaded model stays resident before a request for
+                        another model may swap it out (default: 0, off; up to 86400; or
+                        <id>=<secs> for one model). Incoming requests for the resident model
+                        keep running during the hold, waiting streamed requests receive
+                        keep-alives and honor cancellation, and explicit /models/load or
+                        /gaudium/engine actions bypass the hold
   --prefix-cache <N>    Prefix reuse across requests: a request whose prompt starts like
                         the one before it prefills only the rest, with the same output
                         as a whole prefill. N = positions of the previous prompt whose
@@ -426,7 +458,9 @@ Serve options:
                         are resumed while the bounded rings still hold what the rest
                         of the prompt reads, and a copy of the rings taken when each
                         prompt is in, 0.6 GiB, covers a long generation after it)
-  --parallel <N>        Requests a model runs at once (default: 1; at most 16): each in a
+  --parallel <N|id=N>   Requests a model runs at once (default: 1; at most 16 for
+                        generation, up to 64 for embedding models; pass <id>=<N> for a
+                        single model on mixed servers): each in a
                         lane of its own (its own K/V rows, recurrent state and prefix
                         reuse), the decoding lanes in each compatible group
                         (speculative verify or K = 0) stepped together in one launch
@@ -602,6 +636,13 @@ Serve options:
                         ranks, or whose memory plan for the served lanes, counted with
                         the workspace of its recipes already in the recipe cache, is
                         larger than the card's HBM); the exact plan is checked at load
+  --embeddings          Force embedding mode for checkpoints without auto-detected
+                        embedding metadata (POST /v1/embeddings and /embeddings)
+  --embed-batch <N|id=N> Packed token batch budget for embedding models (default: 512;
+                        64 to 4096, aligned up to 64; zero persistent KV cache when
+                        --max-ctx <= --embed-batch; supports <id>=<N>)
+  --pooling <p|id=p>    Pooling strategy override for embedding models: last, mean, or
+                        cls (default: checkpoint metadata; supports <id>=<p>)
   --effort-levels <id=l,..>  Reasoning-effort levels of model <id> instead of the ones
                         read from its chat template (each one the template renders
                         without raising): levels of minimal, low, medium, high,
@@ -659,6 +700,8 @@ Serve options:
                         sizes' encoder (about 0.6 GB of weights) and its buffers are
                         planned for the longest clip this allows; it needs the model's
                         image path
+  --ple-tier <SPEC>       Qwen4 PLE storage across HBM, RAM and NVMe (default auto).
+  --model-ple-tier <id=SPEC>  PLE storage override for one served model.
   --model-vision <id=N|off|host[:N]>  The vision tower of model <id> instead of the
                         options above: its largest image in patches on the card, off for
                         text only, or host (optional :N patch cap) to run the image path
@@ -1275,6 +1318,8 @@ Generate options:
                         projections, hyper-connections, PLE and shared MLP with FP8 routed
                         experts; refused on other families and with --fp8-calibrate).
                         A Gemma 4 model given --fp8-act runs FP8 under auto
+  --ple-tier <SPEC>       Qwen4 PLE storage: auto, hbm, ram, nvme or a comma-separated
+                         split such as hbm:20%,ram:50%,nvme or hbm:8g,ram:16g,nvme.
   --lm-head <p>         Readout-matrix (lm_head) precision: bf16 (default), fp8 (opt-in:
                         fp8_143 codes with one power-of-two scale per vocabulary row, read
                         by an FP8 GEMM: half the matrix's HBM and bytes read per step) or
@@ -1413,6 +1458,20 @@ request after the images giving the fresh engine's tokens; exit status 0 = all p
   --build-cache         Compile every selected row's recipes into the recipe cache
                         without the card (--build-cache rows) instead of running them
   -- <options>          Further --generate options for every row
+
+Embed options (gaudium --embed ...; standalone single-batch embeddings to stdout):
+  --model <dir|gguf>    Model directory or GGUF file (or GAUDIUM_MODEL)
+  --kernels <dir>       Built TPC-C kernels & glue dir (or GAUDIUM_KERNELS)
+  --embed [<text>]      Select standalone embedding mode; optional inline text input
+                        (repeatable to batch multiple inputs in one invocation)
+  --max-ctx <N>         Maximum sequence context capacity (default: 4096)
+  --embed-batch <N>     Packed sequence batch budget in tokens (default: 512; 64..=4096)
+  --pooling <p>         Pooling override: last, mean, or cls (default: checkpoint)
+  --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)
+  --no-cache            Disable on-disk compiled recipe cache
+  --build-cache         Compile embedding recipes into cache without opening the card
+  --mock-engine         Run without Gaudi 2 hardware (host test engine)
+  --verbose             Print HBM, recipe compile, and batch timing diagnostics
 ```
 <!-- help:end -->
 

@@ -16,8 +16,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use super::{EngineConfig, GenEngine, GenParams, GenReport};
-use crate::model_spec::ModelSpec;
+use super::{EmbedOpts, EmbedReport, EngineConfig, GenEngine, GenParams, GenReport};
+use crate::model_spec::{ModelSpec, PoolingType};
 use crate::tokenizer::Tokenizer;
 
 /// Default replay speed of `--mock-engine` (`--mock-speed`), tokens per second.
@@ -43,6 +43,8 @@ pub struct MockEngine {
     tok: Tokenizer,
     max_ctx: u64,
     tok_s: f64,
+    is_embedding: bool,
+    default_pooling: PoolingType,
     vision: Option<crate::vision::VisionSpec>,
     pending_images: usize,
     last_images: usize,
@@ -76,16 +78,20 @@ impl MockEngine {
     /// "Loads" the model of `cfg`: its description, tokenizer and image settings.
     pub fn load(cfg: &EngineConfig, tok_s: f64) -> Result<Self, String> {
         let dir = &cfg.model_dir;
-        if !dir.is_dir() {
-            return Err(format!(
-                "--mock-engine needs a checkpoint directory (config.json, tokenizer.json): {}",
+        let mt = crate::model_text::ModelText::open(dir).map_err(|e| {
+            format!(
+                "--mock-engine needs a checkpoint directory or GGUF ({}): {e}",
                 dir.display()
-            ));
+            )
+        })?;
+        let spec = mt.spec()?;
+        let tok = mt.tokenizer()?;
+        let is_embedding = spec.is_embedding || cfg.embed_mode;
+        if !is_embedding && cfg.embed_pooling.is_some() {
+            return Err("--pooling requires an embedding model (or --embeddings)".into());
         }
-        let spec = ModelSpec::from_config_file(dir.join("config.json"))
-            .map_err(|e| format!("load config.json: {e}"))?;
-        let tok = Tokenizer::from_model_dir(dir).map_err(|e| format!("load tokenizer: {e}"))?;
-        let vision = (cfg.vision_max_patches > 0)
+        let default_pooling = cfg.embed_pooling.unwrap_or(spec.pooling);
+        let vision = (cfg.vision_max_patches > 0 && dir.is_dir())
             .then(|| crate::vision::VisionSpec::from_model_dir(dir).ok())
             .flatten();
         Ok(Self {
@@ -93,6 +99,8 @@ impl MockEngine {
             tok,
             max_ctx: cfg.max_ctx,
             tok_s,
+            is_embedding,
+            default_pooling,
             vision,
             pending_images: 0,
             last_images: 0,
@@ -192,6 +200,100 @@ impl GenEngine for MockEngine {
 
     fn hbm_bytes(&self) -> [u64; 5] {
         [0; 5]
+    }
+
+    fn is_embedding(&self) -> bool {
+        self.is_embedding
+    }
+
+    fn embed_batch(
+        &mut self,
+        inputs: &[Vec<i32>],
+        opts: &EmbedOpts,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<EmbedReport, String> {
+        if !self.is_embedding {
+            return Err("model does not support embeddings".into());
+        }
+        if inputs.is_empty() {
+            return Ok(EmbedReport::default());
+        }
+        let hid = self.spec.hidden as usize;
+        let dim = match opts.dimensions {
+            Some(d) => {
+                if d == 0 || d > hid {
+                    return Err(format!("dimensions={d} out of supported range 1..={hid}"));
+                }
+                d
+            }
+            None => hid,
+        };
+        let pooling = opts.pooling.unwrap_or(self.default_pooling);
+        let t0 = Instant::now();
+        let total_toks: usize = inputs.iter().map(Vec::len).sum();
+        for seq in inputs {
+            if seq.is_empty() {
+                return Err("embedding input must contain at least 1 token".into());
+            }
+            if seq.len() as u64 > self.max_ctx {
+                return Err(format!(
+                    "request ({} tokens) exceeds the available context size ({} tokens), try increasing it",
+                    seq.len(),
+                    self.max_ctx
+                ));
+            }
+        }
+        let prefill = Duration::from_secs_f64((1.0 + total_toks as f64 / PREFILL_TOK_S) / 1e3);
+        if Self::sleep_or_cancel(prefill, cancel) {
+            return Err("embedding request cancelled".into());
+        }
+
+        let splitmix = |mut x: u64| -> f64 {
+            x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            x ^= x >> 31;
+            ((x >> 11) as f64) / ((1u64 << 53) as f64) * 2.0 - 1.0
+        };
+        let pool_tag = match pooling {
+            PoolingType::Last => 0x11u64,
+            PoolingType::Mean => 0x22u64,
+            PoolingType::Cls => 0x33u64,
+        };
+        let mut embeddings = Vec::with_capacity(inputs.len());
+        for seq in inputs {
+            let mut vec_f64 = vec![0.0f64; hid];
+            let anchor = match pooling {
+                PoolingType::Last => *seq.last().unwrap() as u64,
+                PoolingType::Cls => seq[0] as u64,
+                PoolingType::Mean => 0,
+            };
+            let mut h = (seq.len() as u64)
+                .wrapping_mul(0x517c_c1b7_2722_0a95)
+                ^ pool_tag
+                ^ anchor.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            for (pos, &tok) in seq.iter().enumerate() {
+                h = h.rotate_left(7) ^ ((tok as u64).wrapping_add((pos as u64) * 131));
+            }
+            for (d, slot) in vec_f64.iter_mut().take(dim).enumerate() {
+                *slot = splitmix(h ^ ((d as u64).wrapping_mul(0x2545_f491_4f6c_dd1d)));
+            }
+            let truncated = &vec_f64[..dim];
+            let scale = if opts.normalize {
+                let norm = truncated.iter().map(|v| v * v).sum::<f64>().sqrt();
+                if norm > 0.0 { 1.0 / norm } else { 1.0 }
+            } else {
+                1.0
+            };
+            embeddings.push(truncated.iter().map(|v| (v * scale) as f32).collect());
+        }
+        self.requests += inputs.len() as u64;
+        Ok(EmbedReport {
+            embeddings,
+            prompt_tokens: total_toks,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
+            batches: 1,
+        })
     }
 
     fn vision_spec(&self) -> Option<&crate::vision::VisionSpec> {

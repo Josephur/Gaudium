@@ -13,6 +13,7 @@
 #include "tpc_test_core_api.h"
 
 #include <dlfcn.h>
+#include <sys/mman.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -20,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -33,6 +35,7 @@ struct Buf {
     TensorDataType dt;
     std::vector<uint64_t> sizes;      // fastest dimension first
     std::vector<uint8_t> bytes;
+    uint8_t* sparse = nullptr;
     size_t esize() const { return dt == DATA_F8_143 || dt == DATA_U8 ? 1 : dt == DATA_BF16 ? 2 : 4; }
     size_t count() const { size_t n = 1; for (uint64_t s : sizes) n *= s; return n; }
     Buf(TensorDataType t, std::vector<uint64_t> s) : dt(t), sizes(std::move(s)) { bytes.assign(count() * esize(), 0); }
@@ -47,7 +50,7 @@ static uint32_t dtype_code(TensorDataType t) { return t == DATA_F8_143 ? 0 : t =
 static tpc_tests::TensorDesc2 descriptor(Buf& b) {
     tpc_tests::TensorDesc2 d;
     memset(&d, 0, sizeof(d));
-    d.baseAddrUnion.baseAddr = reinterpret_cast<uint64_t>(b.bytes.data());
+    d.baseAddrUnion.baseAddr = reinterpret_cast<uint64_t>(b.sparse ? b.sparse : b.bytes.data());
     uint32_t mask = 0, stride = 1;
     for (size_t i = 0; i < b.sizes.size(); ++i) {
         d.dimDescriptors[i].size = static_cast<uint32_t>(b.sizes[i]);
@@ -180,6 +183,37 @@ static std::string simulate(Glue& glue, const char* guid, std::vector<Buf*> ins,
 
 // ---- cases ------------------------------------------------------------------------------------------------------------
 struct Case { const char* name; std::function<std::string(Glue&)> run; };
+
+static std::string case_ple_gather(Glue& g) {
+    constexpr unsigned heads = 16, tokens = 3;
+    constexpr unsigned boundary = 1u << 24;  // 4 GiB in 256-byte rows
+    const unsigned keys[] = {0, 1, boundary - 1, boundary, boundary + 1, boundary + 2};
+    Buf table(DATA_BF16, {128, 1}), host(DATA_BF16, {128 * heads, tokens});
+    Buf idx(DATA_I32, {heads, tokens}), dst(DATA_BF16, host.sizes);
+    table.sizes[1] = boundary + 3;
+    const size_t length = table.count() * table.esize();
+    void* region = mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (region == MAP_FAILED) return "cannot reserve sparse PLE fixture";
+    table.sparse = static_cast<uint8_t*>(region);
+    for (unsigned k = 0; k < 6; ++k)
+        for (unsigned j = 0; j < 128; ++j)
+            reinterpret_cast<uint16_t*>(region)[size_t(keys[k]) * 128 + j] = uint16_t(32768 + k * 128 + j);
+    for (size_t i = 0; i < host.count(); ++i) host.bf16()[i] = uint16_t(i + 1);
+    auto slots = reinterpret_cast<int32_t*>(idx.bytes.data());
+    std::string err;
+    for (int mode = 0; mode < 3 && err.empty(); ++mode) {
+        for (size_t i = 0; i < idx.count(); ++i)
+            slots[i] = mode == 1 || (mode == 2 && i % 2) ? -1 : int32_t(keys[i % 6]);
+        err = simulate(g, "gaudium_ple_gather", {&table, &host, &idx}, {&dst}, {}, "GAUDIUM_PLEGATHER_ELF");
+        for (size_t i = 0; i < dst.count() && err.empty(); ++i) {
+            int32_t slot = slots[i / 128];
+            uint16_t expected = slot < 0 ? host.bf16()[i] : reinterpret_cast<uint16_t*>(region)[size_t(slot) * 128 + i % 128];
+            if (dst.bf16()[i] != expected) err = "wrong BF16 bits for slot " + std::to_string(slot);
+        }
+    }
+    munmap(region, length);
+    return err;
+}
 
 static std::string case_gdn_relayout(Glue& g) {
     const uint64_t heads = 48;
@@ -730,6 +764,65 @@ static std::string case_qsa_select(Glue& g, bool wide) {
 
 static std::string g_kdir;
 
+// Compare every output, including both halfwords next to an odd-offset router slice.
+static std::string case_wave_plan(Glue&, bool fp8) {
+    Glue g;
+    if (!g.open(g_kdir + "/libgaudium_mme.so")) return "cannot load Wave MME glue";
+    std::string timings;
+    for (uint32_t t : {1u, 2u, 4u, 8u, 64u, 128u, 256u, 512u, 1024u, 2048u}) {
+        constexpr uint32_t k = 8, ne = 256;
+        const uint32_t routes = k * t, cap = std::min(t, 64u);
+        const uint32_t distinct = std::min(routes, ne);
+        const uint32_t required = distinct + (routes - distinct) / cap;
+        const uint32_t width = std::min(required, 64u), waves = (required + width - 1) / width;
+        const uint32_t slots = width * waves;
+        for (uint32_t offset : {5u, 128u}) {
+            Buf rid(DATA_I32, {k, t}), pos(DATA_I32, {k, t}), meta(DATA_I32, {8});
+            Buf router(DATA_I32, {slots + 128}), count(DATA_I32, {slots}), expert(DATA_I32, {slots});
+            const uint32_t config[] = {512, 768, offset, width * 2, width, waves, 1, 1};
+            memcpy(meta.bytes.data(), config, sizeof(config));
+            std::fill(router.bytes.begin(), router.bytes.end(), 0x5a);
+            std::vector<uint8_t> expected_router = router.bytes;
+            std::vector<int32_t> ids(routes), positions(routes), counts(slots), experts(slots, -1);
+            std::vector<int> active(ne, -1);
+            uint32_t used = 0;
+            for (uint32_t i = 0; i < routes; ++i) {
+                // Repeated experts, a full slot, invalid IDs, and empty tail slots.
+                ids[i] = i % 5 == 0 ? -1 : (i % 7 == 0 ? int(ne) : int((i % k) * 17));
+                // The aligned short case fills every slot, including vector lane 63 at T=8.
+                if (offset == 128 && t <= 8) ids[i] = (17 * i + 11) % ne;
+                const int e = ids[i] < 0 || ids[i] >= int(ne) ? 0 : ids[i];
+                int& slot = active[e];
+                if (t == 1 || slot < 0 || counts[slot] == int(cap)) {
+                    slot = used++;
+                    experts[slot] = e;
+                }
+                positions[i] = slot * cap + counts[slot]++;
+            }
+            memcpy(rid.bytes.data(), ids.data(), rid.bytes.size());
+            for (unsigned phase = 0; phase < 2; ++phase) {
+                for (unsigned s = 0; s < slots; ++s) {
+                    const uint16_t entry = experts[s] < 0 ? 0xffff : config[phase] + experts[s];
+                    const uint32_t index = offset + (s / width) * width * 2 + phase * width + s % width;
+                    memcpy(expected_router.data() + 2 * index, &entry, 2);
+                }
+            }
+            std::vector<Buf*> outputs = {&pos, &router, &count};
+            if (fp8) outputs.push_back(&expert);
+            auto err = simulate(g, fp8 ? "gaudium_moe_wave_plan_fp8" : "gaudium_moe_wave_plan",
+                                {&rid, &meta, &router}, outputs, {ne, cap});
+            if (!err.empty()) return err;
+            if (router.bytes != expected_router || memcmp(positions.data(), pos.bytes.data(), routes * 4)
+                || memcmp(counts.data(), count.bytes.data(), slots * 4)
+                || (fp8 && memcmp(experts.data(), expert.bytes.data(), slots * 4)))
+                return "planner output differs at T=" + std::to_string(t) + ", offset=" + std::to_string(offset);
+            if (offset == 5) timings += " T=" + std::to_string(t) + " " + std::to_string(g_cycles);
+        }
+    }
+    g_note = timings;
+    return "";
+}
+
 // Mixed-precision AutoRound sub-4-bit (2/3/4-bit) routed expert expansion: bit-for-bit against
 // bf16_rne((q - z) * scale) across bits in {2, 3, 4}, group_size in {32, 64, 128}, D0 in {512, 2048},
 // and both scratch (`gaudium_moe_ar_expand`) and hot-slot (`gaudium_moe_ar_expandd`) forms.
@@ -845,6 +938,8 @@ static std::string case_moe_ar_expand(Glue& /*tpc_glue*/, bool dst) {
 }
 
 static const Case CASES[] = {
+    {"wave_plan", [](Glue& g) { return case_wave_plan(g, false); }},
+    {"wave_plan_fp8", [](Glue& g) { return case_wave_plan(g, true); }},
     {"moe_expand", case_moe_expand},
     {"moe_pack_ids", case_moe_pack_ids},
     {"moe_expandd", case_moe_expandd},
@@ -853,6 +948,7 @@ static const Case CASES[] = {
     {"moe_hot", case_moe_hot},
     {"attn_vnat8", case_attn_vnat8},
     {"attn_softmax16_fp8", case_attn_softmax16_fp8},
+    {"ple_gather", case_ple_gather},
     {"gdn_relayout", case_gdn_relayout},
     {"zero", case_zero},
     {"attn_prepq", case_attn_prepq},
@@ -935,6 +1031,134 @@ static const Case CASES[] = {
              if (!e.empty()) return e;
              if (xq_got.bytes != xq_ref.bytes) return "gdn_post_fp8 differs from unfused + vendor cast";
              g_note += ", gdn_post_fp8 " + std::to_string(g_cycles);
+         }
+         return std::string();
+     }},
+    {"q4_fp8_fuse", [](Glue& g) -> std::string {
+         Glue vendor;
+         if (!vendor.open("libtpc_kernels.so")) return "cannot load libtpc_kernels.so";
+         auto vendor_cast = [&](const Buf& src_in, Buf& cs_f32, Buf& dst) -> std::string {
+             Buf src = src_in;
+             Buf cs_bf(DATA_BF16, {1}), scaled(DATA_BF16, src.sizes);
+             std::string e = simulate(vendor, "cast_f32_to_bf16", {&cs_f32}, {&cs_bf}, {0});
+             if (!e.empty()) return e;
+             e = simulate(vendor, "mult_bf16", {&src, &cs_bf}, {&scaled});
+             if (!e.empty()) return e;
+             return simulate(vendor, "cast_bf16_to_hf8", {&scaled}, {&dst}, {0, 0, 1, 0});
+         };
+         std::mt19937 rng(4242);
+         std::normal_distribution<float> n01(0.0f, 1.0f);
+         auto lane256 = [](uint64_t c) -> uint64_t {
+             const uint64_t blk = c & ~127ULL;
+             const uint64_t off = c & 127ULL;
+             return blk + ((off & 1ULL) ? 64ULL + (off >> 1) : (off >> 1));
+         };
+         // 1) gaudium_moe_act_fp8 (pre-folded lane256 sg/su + direct FP8 out) vs pre-scaled gaudium_moe_act + vendor cast
+         {
+             const uint64_t F = 512, NB = 1, T = 2, NE = 128;
+             Buf g_raw(DATA_BF16, {NB * F, T}), u_raw(DATA_BF16, {NB * F, T});
+             Buf g_sc(DATA_BF16, {NB * F, T}), u_sc(DATA_BF16, {NB * F, T});
+             Buf wd2(DATA_F32, {NE / 2 + 64, 2, T}), sg(DATA_F32, {NB * F}), su(DATA_F32, {NB * F}), cs(DATA_F32, {1});
+             cs.f32()[0] = 8.0f;
+             for (size_t i = 0; i < wd2.count(); ++i) wd2.f32()[i] = 0.0f;
+             for (uint64_t t = 0; t < T; ++t) wd2.f32()[(t * 2 + 0) * (NE / 2 + 64) + 0] = 0.375f + 0.125f * float(t);
+             std::vector<float> sg_lin(NB * F), su_lin(NB * F);
+             for (uint64_t c = 0; c < NB * F; ++c) {
+                 sg_lin[c] = std::ldexp(1.0f, int(c % 7) - 3);
+                 su_lin[c] = std::ldexp(1.0f, int((c * 3 + 1) % 7) - 3);
+                 sg.f32()[lane256(c)] = sg_lin[c];
+                 su.f32()[lane256(c)] = su_lin[c];
+             }
+             for (uint64_t t = 0; t < T; ++t) {
+                 for (uint64_t c = 0; c < NB * F; ++c) {
+                     uint16_t gb = f32_to_bf16(0.5f * n01(rng));
+                     uint16_t ub = f32_to_bf16(0.5f * n01(rng));
+                     g_raw.bf16()[t * NB * F + c] = gb;
+                     u_raw.bf16()[t * NB * F + c] = ub;
+                     g_sc.bf16()[t * NB * F + c] = f32_to_bf16(bf16_to_f32(gb) * sg_lin[c]);
+                     u_sc.bf16()[t * NB * F + c] = f32_to_bf16(bf16_to_f32(ub) * su_lin[c]);
+                 }
+             }
+             Buf a_ref(DATA_BF16, {NB * F, T}), xq_ref(DATA_F8_143, {NB * F, T}), xq_got(DATA_F8_143, {NB * F, T});
+             std::string e = simulate(g, "gaudium_moe_act", {&g_sc, &u_sc, &wd2}, {&a_ref}, {uint32_t(F), 0u});
+             if (!e.empty()) return "moe_act ref: " + e;
+             e = vendor_cast(a_ref, cs, xq_ref);
+             if (!e.empty()) return "moe_act vendor_cast: " + e;
+             e = simulate(g, "gaudium_moe_act_fp8", {&g_raw, &u_raw, &wd2, &sg, &su, &cs}, {&xq_got}, {uint32_t(F), 0u});
+             if (!e.empty()) return "moe_act_fp8: " + e;
+             if (xq_got.bytes != xq_ref.bytes) return "moe_act_fp8 differs from scaled moe_act + vendor cast";
+             g_note = "moe_act_fp8 " + std::to_string(g_cycles);
+         }
+         // 2) gaudium_hc_combine_fp8 & gaudium_hc_comb_norm_fp8 (pre-folded lane256 sc) vs pre-scaled unfused
+         {
+             const uint64_t HID = 2048, S = 4, T = 2;
+             Buf R(DATA_BF16, {S * HID, T}), blk_raw(DATA_BF16, {HID, T}), blk_sc(DATA_BF16, {HID, T});
+             Buf inj(DATA_BF16, {S, T}), w(DATA_BF16, {HID, S}), sc(DATA_F32, {HID});
+             std::vector<float> sc_lin(HID);
+             for (uint64_t c = 0; c < HID; ++c) {
+                 sc_lin[c] = std::ldexp(1.0f, int((c * 5 + 2) % 7) - 3);
+                 sc.f32()[lane256(c)] = sc_lin[c];
+             }
+             for (size_t i = 0; i < R.count(); ++i) R.bf16()[i] = f32_to_bf16(0.5f * n01(rng));
+             for (size_t i = 0; i < inj.count(); ++i) inj.bf16()[i] = f32_to_bf16(0.25f * n01(rng));
+             for (size_t i = 0; i < w.count(); ++i) w.bf16()[i] = f32_to_bf16(0.1f * n01(rng));
+             for (uint64_t t = 0; t < T; ++t) {
+                 for (uint64_t c = 0; c < HID; ++c) {
+                     uint16_t b = f32_to_bf16(0.5f * n01(rng));
+                     blk_raw.bf16()[t * HID + c] = b;
+                     blk_sc.bf16()[t * HID + c] = f32_to_bf16(bf16_to_f32(b) * sc_lin[c]);
+                 }
+             }
+             Buf Ro_ref(DATA_BF16, {S * HID, T}), Ro_got(DATA_BF16, {S * HID, T});
+             std::string e = simulate(g, "gaudium_hc_combine", {&R, &blk_sc, &inj}, {&Ro_ref});
+             if (!e.empty()) return "hc_combine ref: " + e;
+             e = simulate(g, "gaudium_hc_combine_fp8", {&R, &blk_raw, &inj, &sc}, {&Ro_got});
+             if (!e.empty()) return "hc_combine_fp8: " + e;
+             if (Ro_got.bytes != Ro_ref.bytes) return "hc_combine_fp8 differs from scaled hc_combine";
+             g_note += ", hc_comb_fp8 " + std::to_string(g_cycles);
+
+             Buf cn_Ro_ref(DATA_BF16, {S * HID, T}), cn_y_ref(DATA_BF16, {S * HID, T});
+             Buf cn_Ro_got(DATA_BF16, {S * HID, T}), cn_y_got(DATA_BF16, {S * HID, T});
+             e = simulate(g, "gaudium_hc_comb_norm", {&R, &blk_sc, &inj, &w}, {&cn_Ro_ref, &cn_y_ref});
+             if (!e.empty()) return "hc_comb_norm ref: " + e;
+             e = simulate(g, "gaudium_hc_comb_norm_fp8", {&R, &blk_raw, &inj, &w, &sc}, {&cn_Ro_got, &cn_y_got});
+             if (!e.empty()) return "hc_comb_norm_fp8: " + e;
+             if (cn_Ro_got.bytes != cn_Ro_ref.bytes) return "hc_comb_norm_fp8 Ro differs from scaled hc_comb_norm";
+             if (cn_y_got.bytes != cn_y_ref.bytes) return "hc_comb_norm_fp8 y differs from scaled hc_comb_norm";
+             g_note += ", hc_cn_fp8 " + std::to_string(g_cycles);
+         }
+         // 3) Qwen4 G2Q8 gaudium_attn_post_f32_fp8 vs gaudium_attn_post_f32 + vendor cast
+         {
+             const uint64_t T = 2;
+             Buf ao(DATA_F32, {256, 8 * T, 2}), qg(DATA_BF16, {8192, T}), cs(DATA_F32, {1});
+             cs.f32()[0] = 16.0f;
+             for (size_t i = 0; i < ao.count(); ++i) ao.f32()[i] = n01(rng);
+             for (size_t i = 0; i < qg.count(); ++i) qg.bf16()[i] = f32_to_bf16(n01(rng));
+             Buf core_ref(DATA_BF16, {4096, T}), xq_ref(DATA_F8_143, {4096, T}), xq_got(DATA_F8_143, {4096, T});
+             std::string e = simulate(g, "gaudium_attn_post_f32", {&ao, &qg}, {&core_ref});
+             if (!e.empty()) return "attn_post_f32 g2q8 ref: " + e;
+             e = vendor_cast(core_ref, cs, xq_ref);
+             if (!e.empty()) return "attn_post_f32 g2q8 vendor_cast: " + e;
+             e = simulate(g, "gaudium_attn_post_f32_fp8", {&ao, &qg, &cs}, {&xq_got});
+             if (!e.empty()) return "attn_post_f32_fp8 g2q8: " + e;
+             if (xq_got.bytes != xq_ref.bytes) return "attn_post_f32_fp8 g2q8 differs from unfused + vendor cast";
+         }
+         // 4) Qwen4 K16R2S (flags=1024) gaudium_gdn_post_fp8 vs gaudium_gdn_post + vendor cast
+         {
+             const uint64_t T = 2;
+             Buf o(DATA_F32, {128, 32, T}), qkvz(DATA_BF16, {12288, T}), nw(DATA_F32, {128}), cs(DATA_F32, {1});
+             cs.f32()[0] = 32.0f;
+             for (size_t i = 0; i < o.count(); ++i) o.f32()[i] = n01(rng);
+             for (size_t i = 0; i < qkvz.count(); ++i) qkvz.bf16()[i] = f32_to_bf16(n01(rng));
+             for (size_t i = 0; i < nw.count(); ++i) nw.f32()[i] = 1.0f + 0.1f * n01(rng);
+             Buf core_ref(DATA_BF16, {4096, T}), xq_ref(DATA_F8_143, {4096, T}), xq_got(DATA_F8_143, {4096, T});
+             std::string e = simulate(g, "gaudium_gdn_post", {&o, &qkvz, &nw}, {&core_ref}, {1024u});
+             if (!e.empty()) return "gdn_post k16r2s ref: " + e;
+             e = vendor_cast(core_ref, cs, xq_ref);
+             if (!e.empty()) return "gdn_post k16r2s vendor_cast: " + e;
+             e = simulate(g, "gaudium_gdn_post_fp8", {&o, &qkvz, &nw, &cs}, {&xq_got}, {1024u});
+             if (!e.empty()) return "gdn_post_fp8 k16r2s: " + e;
+             if (xq_got.bytes != xq_ref.bytes) return "gdn_post_fp8 k16r2s differs from unfused + vendor cast";
          }
          return std::string();
      }},
@@ -1436,6 +1660,151 @@ static const Case CASES[] = {
          }
          return std::string();
      }},
+    {"attn128_prep_pack", [](Glue& g) -> std::string {
+         // Verify packed 128-channel prep: per-token pos_ids RoPE + zero-filled padding rows [T, C) in K/V caches.
+         const uint64_t NH = 32, NKV = 8, GQ = 4, DH = 128, T = 10, C = 256, nch = 1, L = 16;
+         Buf qg(DATA_BF16, {DH * NH, T}), k(DATA_BF16, {DH * NKV, T}), v(DATA_BF16, {DH * NKV, T});
+         Buf qnw(DATA_F32, {DH}), knw(DATA_F32, {DH}), rc(DATA_F32, {DH, L}), rs(DATA_F32, {DH, L}), pos_ids(DATA_I32, {T});
+         Buf qb(DATA_BF16, {DH, GQ * T, NKV * nch}), kc(DATA_BF16, {DH, C, NKV * nch}), vc(DATA_BF16, {DH, C, NKV * nch});
+         std::mt19937 rng(707);
+         auto rnd = [&](float s) { return std::uniform_real_distribution<float>(-s, s)(rng); };
+         for (size_t i = 0; i < qg.count(); ++i) qg.bf16()[i] = f32_to_bf16(rnd(1.0f));
+         for (size_t i = 0; i < k.count(); ++i) k.bf16()[i] = f32_to_bf16(rnd(1.0f));
+         for (size_t i = 0; i < v.count(); ++i) v.bf16()[i] = f32_to_bf16(rnd(1.0f));
+         for (size_t i = 0; i < DH; ++i) { qnw.f32()[i] = 1.0f; knw.f32()[i] = 1.0f; }
+         for (uint64_t p = 0; p < L; ++p) {
+             for (uint64_t j = 0; j < 64; ++j) {
+                 float ang = float(p) * std::pow(10000.0f, -float(2 * (j % 32)) / 128.0f);
+                 float c = std::cos(ang), s = (j < 32) ? -std::sin(ang) : std::sin(ang);
+                 rc.f32()[p * DH + j] = c; rc.f32()[p * DH + 64 + j] = c;
+                 rs.f32()[p * DH + j] = s; rs.f32()[p * DH + 64 + j] = s;
+             }
+         }
+         int32_t* pids = reinterpret_cast<int32_t*>(pos_ids.bytes.data());
+         const int32_t seq_pos[10] = {0, 1, 2, 0, 1, 2, 3, 0, 1, 0};
+         for (uint64_t t = 0; t < T; ++t) pids[t] = seq_pos[t];
+         std::memset(kc.bytes.data(), 0x7f, kc.bytes.size());   // poison padding rows with NaN bit pattern first
+         std::memset(vc.bytes.data(), 0x7f, vc.bytes.size());
+         std::string err = simulate(g, "gaudium_attn128_prep_pack",
+                                    {&qg, &k, &v, &qnw, &knw, &rc, &rs, &pos_ids},
+                                    {&qb, &kc, &vc}, {0u}, "GAUDIUM_A128PREPP_G8Q4_ELF");
+         if (!err.empty()) return "attn128_prep_pack: " + err;
+         auto vperm = [](uint64_t j) -> uint64_t {
+             uint64_t r = j & 127;
+             return (j & ~127ULL) + (r < 64 ? 2 * r : 2 * (r - 64) + 1);
+         };
+         for (uint64_t h = 0; h < NKV; ++h) {
+             for (uint64_t tp = T; tp < C; ++tp) {
+                 uint64_t vp = vperm(tp);
+                 for (uint64_t c = 0; c < DH; ++c) {
+                     if (kc.bf16()[(h * C + tp) * DH + c] != 0) return "kcache pad row not zero";
+                     if (vc.bf16()[(h * C + vp) * DH + c] != 0) return "vcache pad row not zero";
+                 }
+             }
+             for (uint64_t t = 0; t < T; ++t) {
+                 for (uint64_t c = 0; c < DH; ++c) {
+                     if (vc.bf16()[(h * C + vperm(t)) * DH + c] != v.bf16()[t * DH * NKV + h * DH + c])
+                         return "vcache value mismatch";
+                 }
+                 float ss = 0.f;
+                 std::vector<float> kv(DH);
+                 for (uint64_t l = 0; l < 64; ++l) {
+                     float even = bf16_to_f32(k.bf16()[t * DH * NKV + h * DH + 2 * l]);
+                     float odd  = bf16_to_f32(k.bf16()[t * DH * NKV + h * DH + 2 * l + 1]);
+                     kv[l] = even; kv[64 + l] = odd; ss += even * even + odd * odd;
+                 }
+                 float inv = 1.0f / std::sqrt(ss / 128.0f + 1e-6f);
+                 for (uint64_t l = 0; l < 128; ++l) kv[l] *= inv;
+                 int p = seq_pos[t];
+                 for (uint64_t l = 0; l < 64; ++l) {
+                     float a0 = kv[l], a1 = kv[l ^ 32];
+                     float krot = a0 * rc.f32()[p * DH + l] + a1 * rs.f32()[p * DH + l];
+                     uint16_t want = f32_to_bf16(krot);
+                     uint16_t got = kc.bf16()[(h * C + t) * DH + 2 * l];
+                     if (bf16_ulps(got, want) > 2) {
+                         char msg[160];
+                         snprintf(msg, sizeof(msg), "kc mismatch h=%u t=%u l=%u got=%g want=%g",
+                                  unsigned(h), unsigned(t), unsigned(l), bf16_to_f32(got), bf16_to_f32(want));
+                         return msg;
+                     }
+                 }
+             }
+         }
+         for (uint64_t t = 0; t < T; ++t) {
+             int p = seq_pos[t];
+             for (uint64_t h = 0; h < NH; ++h) {
+                 float ss = 0.f;
+                 std::vector<float> qv(DH);
+                 for (uint64_t l = 0; l < 64; ++l) {
+                     float even = bf16_to_f32(qg.bf16()[t * DH * NH + h * DH + 2 * l]);
+                     float odd  = bf16_to_f32(qg.bf16()[t * DH * NH + h * DH + 2 * l + 1]);
+                     qv[l] = even; qv[64 + l] = odd; ss += even * even + odd * odd;
+                 }
+                 float inv = 1.0f / std::sqrt(ss / 128.0f + 1e-6f);
+                 for (uint64_t l = 0; l < 128; ++l) qv[l] *= inv;
+                 for (uint64_t l = 0; l < 64; ++l) {
+                     float qrot = (qv[l] * rc.f32()[p * DH + l] + qv[l ^ 32] * rs.f32()[p * DH + l]) / std::sqrt(128.0f);
+                     uint16_t want = f32_to_bf16(qrot);
+                     uint16_t got = qb.bf16()[((h / GQ) * GQ * T + (h % GQ) * T + t) * DH + 2 * l];
+                     if (bf16_ulps(got, want) > 2) return "qb value mismatch";
+                 }
+             }
+         }
+         return std::string();
+     }},
+    {"attn_softmax_pack", [](Glue& g) -> std::string {
+         // Packed softmax across 3 variable-length causal sequences + empty padded row + masked NaN poison columns.
+         const uint64_t T = 8, GQ = 4, NKV = 2, nch = 1, C = 512, R = GQ * T, B = NKV * nch;
+         Buf scores(DATA_F32, {C, R, B}), bounds(DATA_I32, {2, T});
+         Buf P(DATA_BF16, {C, R, B}), stats(DATA_F32, {64, 2, R, B});
+         std::mt19937 rng(808);
+         auto rnd = [&](float s) { return std::uniform_real_distribution<float>(-s, s)(rng); };
+         for (size_t i = 0; i < scores.count(); ++i) scores.f32()[i] = std::numeric_limits<float>::quiet_NaN();
+         const int32_t bnds[8][2] = {{0, 1}, {0, 2}, {0, 3}, {3, 4}, {3, 5}, {300, 305}, {300, 512}, {0, 0}};
+         int32_t* bp = reinterpret_cast<int32_t*>(bounds.bytes.data());
+         for (uint64_t t = 0; t < T; ++t) { bp[2 * t] = bnds[t][0]; bp[2 * t + 1] = bnds[t][1]; }
+         for (uint64_t b = 0; b < B; ++b) {
+             for (uint64_t r = 0; r < R; ++r) {
+                 uint64_t t = r % T;
+                 for (int32_t j = bnds[t][0]; j < bnds[t][1]; ++j) scores.f32()[(b * R + r) * C + j] = rnd(6.0f);
+             }
+         }
+         std::string err = simulate(g, "gaudium_attn_softmax_pack",
+                                    {&scores, &bounds}, {&P, &stats},
+                                    {uint32_t(T), uint32_t(nch), 0u, 0u}, "GAUDIUM_ASOFTPACK_ELF");
+         if (!err.empty()) return "attn_softmax_pack: " + err;
+         for (uint64_t b = 0; b < B; ++b) {
+             for (uint64_t r = 0; r < R; ++r) {
+                 uint64_t t = r % T;
+                 int32_t lo = bnds[t][0], hi = bnds[t][1];
+                 float m_got = stats.f32()[((b * R + r) * 2 + 0) * 64];
+                 float s_got = stats.f32()[((b * R + r) * 2 + 1) * 64];
+                 if (lo >= hi) {
+                     if (m_got > -1e29f || s_got != 0.0f) return "empty row bad stats";
+                     for (uint64_t j = 0; j < C; ++j) if (P.bf16()[(b * R + r) * C + j] != 0) return "empty row non-zero P";
+                     continue;
+                 }
+                 float m_want = -1e30f;
+                 for (int32_t j = lo; j < hi; ++j) m_want = std::max(m_want, scores.f32()[(b * R + r) * C + j]);
+                 if (std::fabs(m_got - m_want) > 1e-5f) return "m mismatch";
+                 double s_want = 0.0;
+                 for (int32_t j = lo; j < hi; ++j) s_want += std::exp(double(scores.f32()[(b * R + r) * C + j] - m_want));
+                 if (std::fabs(s_got - float(s_want)) > 1e-3f * float(s_want) + 1e-5f) return "s mismatch";
+                 for (uint64_t j = 0; j < C; j += 128) {
+                     for (uint64_t c = 0; c < 64; ++c) {
+                         uint64_t col_even = j + c, col_odd = j + 64 + c;
+                         float want_e = (int32_t(col_even) >= lo && int32_t(col_even) < hi) ? std::exp(scores.f32()[(b * R + r) * C + col_even] - m_want) : 0.f;
+                         float want_o = (int32_t(col_odd)  >= lo && int32_t(col_odd)  < hi) ? std::exp(scores.f32()[(b * R + r) * C + col_odd]  - m_want) : 0.f;
+                         uint16_t got_e = P.bf16()[(b * R + r) * C + j + 2 * c];
+                         uint16_t got_o = P.bf16()[(b * R + r) * C + j + 2 * c + 1];
+                         if (std::isnan(bf16_to_f32(got_e)) || std::isnan(bf16_to_f32(got_o))) return "NaN in P";
+                         if (bf16_ulps(got_e, f32_to_bf16(want_e)) > 4 || bf16_ulps(got_o, f32_to_bf16(want_o)) > 4) return "P mismatch";
+                     }
+                 }
+             }
+         }
+         return std::string();
+     }},
     // the check itself: the kernel compared with a reference that has a known error must fail, or the comparison is blind
     // to that error (the other weight form; the plain form with one rounding dropped; the unrounded sum normalised)
     {"check_is_sharp", [](Glue& g) {
@@ -1460,15 +1829,25 @@ int main(int argc, char** argv) {
     const std::string kdir = argv[1];
     // the glue reads each kernel's ELF from its variable, as the engine sets them (gaudium/src/kernels.rs)
     const char* elfs[][2] = {{"GAUDIUM_MOEEXPAND_ELF", "moe_expand_gaudi2.o"}, {"GAUDIUM_MOEEXPAND2_ELF", "moe_expand2_gaudi2.o"}, {"GAUDIUM_MOEEXPANDD_ELF", "moe_expandd_gaudi2.o"}, {"GAUDIUM_MOEHOT_ELF", "moe_hot_gaudi2.o"}, {"GAUDIUM_MOEPACKIDS_ELF", "moe_pack_ids_gaudi2.o"},
-                             {"GAUDIUM_RELAY_ELF", "gdn_relayout_gaudi2.o"}, {"GAUDIUM_RELAYS_ELF", "gdn_relayouts_gaudi2.o"},
+                             {"GAUDIUM_PLEGATHER_ELF", "ple_gather_gaudi2.o"}, {"GAUDIUM_RELAY_ELF", "gdn_relayout_gaudi2.o"}, {"GAUDIUM_RELAYS_ELF", "gdn_relayouts_gaudi2.o"},
                              {"GAUDIUM_ZERO_ELF", "zero_gaudi2.o"}, {"GAUDIUM_ANORM_ELF", "add_norm_gaudi2.o"},
                              {"GAUDIUM_ANORMP_ELF", "add_normp_gaudi2.o"},
                              {"GAUDIUM_ANORM_FP8_ELF", "add_norm_fp8_gaudi2.o"},
                              {"GAUDIUM_ANORM_FP8Y_ELF", "add_norm_fp8y_gaudi2.o"},
                              {"GAUDIUM_APOSTF_ELF", "attn_post_f32_gaudi2.o"},
                              {"GAUDIUM_APOSTF_FP8_ELF", "attn_post_f32_fp8_gaudi2.o"},
+                             {"GAUDIUM_APOSTF_G2Q8_ELF", "attn_post_f32_g2q8_gaudi2.o"},
+                             {"GAUDIUM_APOSTF_FP8_G2Q8_ELF", "attn_post_f32_fp8_g2q8_gaudi2.o"},
                              {"GAUDIUM_POSTD_ELF", "gdn_postd_gaudi2.o"},
                              {"GAUDIUM_POSTD_FP8_ELF", "gdn_postd_fp8_gaudi2.o"},
+                             {"GAUDIUM_POSTD_K16R2S_ELF", "gdn_postd_k16r2s_gaudi2.o"},
+                             {"GAUDIUM_POSTD_FP8_K16R2S_ELF", "gdn_postd_fp8_k16r2s_gaudi2.o"},
+                             {"GAUDIUM_MOEACT_ELF", "moe_act_gaudi2.o"},
+                             {"GAUDIUM_MOEACT_FP8_ELF", "moe_act_fp8_gaudi2.o"},
+                             {"GAUDIUM_HCCOMB_ELF", "hc_combine_gaudi2.o"},
+                             {"GAUDIUM_HCCOMB_FP8_ELF", "hc_combine_fp8_gaudi2.o"},
+                             {"GAUDIUM_HCCOMBNORM_ELF", "hc_comb_norm_gaudi2.o"},
+                             {"GAUDIUM_HCCOMBNORM_FP8_ELF", "hc_comb_norm_fp8_gaudi2.o"},
                              {"GAUDIUM_DFTOPK1_ELF", "df_topk1_gaudi2.o"},
                              {"GAUDIUM_DFTOPK2_ELF", "df_topk2_gaudi2.o"},
                              {"GAUDIUM_APREP_ELF", "attn_prep_gaudi2.o"}, {"GAUDIUM_APREPQ_ELF", "attn_prepq_gaudi2.o"},
@@ -1479,6 +1858,7 @@ int main(int argc, char** argv) {
                              {"GAUDIUM_ACOMB_PAIR_ELF", "attn_combine_pair_gaudi2.o"},
                              {"GAUDIUM_A128COMB_ELF", "attn128_combine_gaudi2.o"}, {"GAUDIUM_A128COMBX_ELF", "attn128_combinex_gaudi2.o"},
                              {"GAUDIUM_A128COMB_PAIR_ELF", "attn128_combine_pair_gaudi2.o"},
+                             {"GAUDIUM_MWPLAN_ELF", "moe_wave_plan_gaudi2.o"}, {"GAUDIUM_MWPLAN8_ELF", "moe_wave_plan_fp8_gaudi2.o"},
                              {"GAUDIUM_MOEIDXGU_ELF", "moe_idx_gu_gaudi2.o"},
                              {"GAUDIUM_MOEIDXGU8_ELF", "moe_idx_gu_fp8_gaudi2.o"},
                              {"GAUDIUM_MOEIDXDN_ELF", "moe_idx_dn_gaudi2.o"},
@@ -1501,7 +1881,9 @@ int main(int argc, char** argv) {
                              {"GAUDIUM_MOEAR2EXPD_ELF", "moe_ar2_expandd_gaudi2.o"},
                              {"GAUDIUM_MOEAR3EXPD_ELF", "moe_ar3_expandd_gaudi2.o"},
                              {"GAUDIUM_MOEAR4EXPD_ELF", "moe_ar4_expandd_gaudi2.o"},
-                             {"GAUDIUM_STEER_ELF", "steer_gaudi2.o"}};
+                             {"GAUDIUM_STEER_ELF", "steer_gaudi2.o"},
+                             {"GAUDIUM_A128PREPP_G8Q4_ELF", "attn128_prepp_g8q4_gaudi2.o"},
+                             {"GAUDIUM_ASOFTPACK_ELF", "attn_softmax_pack_gaudi2.o"}};
     for (auto& e : elfs) setenv(e[0], (kdir + "/" + e[1]).c_str(), 1);
     gsim::g_kdir = kdir;
     gsim::Glue glue;

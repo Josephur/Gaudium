@@ -1284,8 +1284,46 @@ pub(crate) fn append_moe_sublayer_with(
         }
     };
 
-    let gate = lin(gb, h2, &format!("{wpfx}W_gate"), hid, inter, &format!("{lpfx}gate"));
-    let up = lin(gb, h2, &format!("{wpfx}W_up"), hid, inter, &format!("{lpfx}up"));
+    let consumer_fp8 = wpfx == lpfx
+        && crate::engine::fp8_graph::is_fp8_matrix(&format!("{wpfx}W_gate"))
+        && crate::engine::fp8_graph::is_fp8_matrix(&format!("{wpfx}W_up"))
+        && crate::engine::fp8_graph::is_fp8_matrix(&format!("{wpfx}W_down"));
+    let fuse_moe_act_fp8 = crate::engine::fp8_graph::fp8_moe_act_eligible(
+        gb.fp8_weights(),
+        consumer_fp8,
+        !keep_cal && use_interm,
+        ef,
+        inter,
+        256,
+    );
+
+    let (gate, up) = if fuse_moe_act_fp8 {
+        (
+            crate::engine::fp8_graph::add_linear_fp8_raw_interm(
+                gb,
+                h2,
+                &format!("{wpfx}W_gate"),
+                hid,
+                inter,
+                t,
+                &format!("{lpfx}gate"),
+            ),
+            crate::engine::fp8_graph::add_linear_fp8_raw_interm(
+                gb,
+                h2,
+                &format!("{wpfx}W_up"),
+                hid,
+                inter,
+                t,
+                &format!("{lpfx}up"),
+            ),
+        )
+    } else {
+        (
+            lin(gb, h2, &format!("{wpfx}W_gate"), hid, inter, &format!("{lpfx}gate")),
+            lin(gb, h2, &format!("{wpfx}W_up"), hid, inter, &format!("{lpfx}up")),
+        )
+    };
 
     // Router and shared-expert gate logits, in the model dtype, from the unquantised rows.
     let rl = lin(gb, h2, &format!("{wpfx}W_router"), hid, ne, &format!("{lpfx}rlogit"));
@@ -1306,30 +1344,62 @@ pub(crate) fn append_moe_sublayer_with(
 
     // m = silu(g) * u * w per selected block, zeros elsewhere. Dense-masked: block 0 = expert 0.
     // Routed: the one block is the shared expert, whose weight is table slot NE (the shared gate).
-    let m = if keep_cal {
-        gb.add_persistent_tensor(
-            format!("{lpfx}{}", down_site(spec)),
-            SynDataType::Bf16,
-            &[inter, t],
-        )
-    } else {
-        buf(
-            gb,
-            format!("{lpfx}{}", down_site(spec)),
-            SynDataType::Bf16,
-            &[inter, t],
-        )
-    };
+    // When `fuse_moe_act_fp8` is active, pre-folded `W_gate_eff` / `W_up_eff` scales and the static
+    // `{down_site}_cs` FP8 cast are fused directly into `gaudium_moe_act_fp8` -> `{down_site}_xq`.
     let first_block = if routed { ne as u32 } else { 0u32 };
-    gb.add_node(
-        "gaudium_moe_act",
-        format!("{lpfx}moe_act"),
-        &[gate, up, rw2],
-        &[m],
-        &u32_params(&[ef as u32, first_block]),
-    );
-
-    let mut mo = lin(gb, m, &format!("{wpfx}W_down"), inter, hid, &format!("{lpfx}mo"));
+    let m = if fuse_moe_act_fp8 {
+        let sg = gb.get_or_add_persistent_tensor(
+            format!("{wpfx}W_gate_eff"),
+            SynDataType::Float,
+            &[inter],
+        );
+        let su = gb.get_or_add_persistent_tensor(
+            format!("{wpfx}W_up_eff"),
+            SynDataType::Float,
+            &[inter],
+        );
+        let ms_cs = gb.get_or_add_persistent_tensor(
+            format!("{lpfx}{}_cs", down_site(spec)),
+            SynDataType::Float,
+            &[1],
+        );
+        let ms_xq = gb.add_intermediate(
+            format!("{lpfx}{}_xq", down_site(spec)),
+            SynDataType::Fp8_143,
+            &[inter, t],
+        );
+        gb.add_node(
+            "gaudium_moe_act_fp8",
+            format!("{lpfx}moe_act"),
+            &[gate, up, rw2, sg, su, ms_cs],
+            &[ms_xq],
+            &u32_params(&[ef as u32, first_block]),
+        );
+        ms_xq
+    } else {
+        let m = if keep_cal {
+            gb.add_persistent_tensor(
+                format!("{lpfx}{}", down_site(spec)),
+                SynDataType::Bf16,
+                &[inter, t],
+            )
+        } else {
+            buf(
+                gb,
+                format!("{lpfx}{}", down_site(spec)),
+                SynDataType::Bf16,
+                &[inter, t],
+            )
+        };
+        gb.add_node(
+            "gaudium_moe_act",
+            format!("{lpfx}moe_act"),
+            &[gate, up, rw2],
+            &[m],
+            &u32_params(&[ef as u32, first_block]),
+        );
+        m
+    };
 
     if routed && include_routed {
         let fp8_routed = crate::verified::q4_moe_is_hf8(moe_mode);
@@ -1365,6 +1435,41 @@ pub(crate) fn append_moe_sublayer_with(
             && fp8_routed
             && wpfx.starts_with('L')
             && crate::engine::mme_moe::mme_wave_fp8_eligible(spec, true, keep_cal, t);
+        if use_mme_wave_fp8 && gb.fp8_weights() {
+            // Silicon A/B proved deferring FP8 `W_down` (`fp8_gemm_bf16`) after `last_w3` saves
+            // 0.21-0.36 ms/step across K=0..7 by unblocking Wave 0 `W12` behind `moe_act_fp8`,
+            // whereas BF16 `W_down` in `hybrid-moe-fp8` / BF16 already overlaps `mw_plan` +
+            // `mw_gather` and regresses +0.01-0.09 ms when deferred.
+            let sr = buf(gb, format!("{lpfx}mlp_sr"), SynDataType::Bf16, &[hid, t]);
+            let meta_idx = trunk_layer(wpfx).unwrap_or(0) as u64;
+            let dense_mme_before = layer_node_start
+                .map(|start| gb.mme_nodes_since(start))
+                .unwrap_or_default();
+            let emit_w_down =
+                |gb: &mut GraphBuilder, last_w3: &[crate::synapse::graph::NodeId]| -> TensorId {
+                    let wd_start = gb.node_count();
+                    let mo = lin(gb, m, &format!("{wpfx}W_down"), inter, hid, &format!("{lpfx}mo"));
+                    let wd_mme = gb.mme_nodes_since(wd_start);
+                    gb.add_dependencies(last_w3, &wd_mme);
+                    mo
+                };
+            crate::engine::mme_moe::append_wave_moe_fp8_deferred(
+                gb,
+                spec,
+                h2,
+                rid,
+                rw,
+                sr,
+                wpfx,
+                lpfx,
+                t,
+                meta_idx,
+                &dense_mme_before,
+                emit_w_down,
+            );
+            return sr;
+        }
+        let mo = lin(gb, m, &format!("{wpfx}W_down"), inter, hid, &format!("{lpfx}mo"));
         if use_mme_wave_bf16 || use_mme_wave_fp8 {
             let sr = buf(gb, format!("{lpfx}mlp_sr"), SynDataType::Bf16, &[hid, t]);
             let meta_idx = trunk_layer(wpfx).unwrap_or(0) as u64;
@@ -1402,31 +1507,31 @@ pub(crate) fn append_moe_sublayer_with(
                     &dense_mme_before,
                 );
             }
-            mo = sr;
-        } else if use_tpc_idx {
+            return sr;
+        }
+        if use_tpc_idx {
             let sr = buf(gb, format!("{lpfx}mlp_sr"), SynDataType::Bf16, &[hid, t]);
             append_tpc_indexed_experts(gb, spec, h2, rid, rw, mo, sr, wpfx, lpfx, t, fp8_routed);
-            mo = sr;
-        } else {
-            let r = buf(gb, format!("{lpfx}mlp_r"), SynDataType::Bf16, &[hid, t]);
-            match moe_mode {
-                crate::verified::Q4MoeMode::Q4MoeHf8Static => {
-                    append_routed_experts_fp8(gb, spec, h2, rid, rwb, r, wpfx, lpfx, t, routed_group);
-                }
-                crate::verified::Q4MoeMode::Q4MoeBf16Amax => {
-                    append_routed_experts_amax(gb, spec, h2, rid, rwb, r, wpfx, lpfx);
-                }
-                crate::verified::Q4MoeMode::Q4MoeBf16 => {
-                    append_routed_experts(gb, spec, h2, rid, rwb, r, wpfx, lpfx, t, routed_group, false);
-                }
-            }
-            let sr = buf(gb, format!("{lpfx}mlp_sr"), SynDataType::Bf16, &[hid, t]);
-            gb.op_add_bf16(format!("{lpfx}mlp_sr_add"), mo, r, sr);
-            mo = sr;
+            return sr;
         }
+        let r = buf(gb, format!("{lpfx}mlp_r"), SynDataType::Bf16, &[hid, t]);
+        match moe_mode {
+            crate::verified::Q4MoeMode::Q4MoeHf8Static => {
+                append_routed_experts_fp8(gb, spec, h2, rid, rwb, r, wpfx, lpfx, t, routed_group);
+            }
+            crate::verified::Q4MoeMode::Q4MoeBf16Amax => {
+                append_routed_experts_amax(gb, spec, h2, rid, rwb, r, wpfx, lpfx);
+            }
+            crate::verified::Q4MoeMode::Q4MoeBf16 => {
+                append_routed_experts(gb, spec, h2, rid, rwb, r, wpfx, lpfx, t, routed_group, false);
+            }
+        }
+        let sr = buf(gb, format!("{lpfx}mlp_sr"), SynDataType::Bf16, &[hid, t]);
+        gb.op_add_bf16(format!("{lpfx}mlp_sr_add"), mo, r, sr);
+        return sr;
     }
 
-    mo
+    lin(gb, m, &format!("{wpfx}W_down"), inter, hid, &format!("{lpfx}mo"))
 }
 
 #[allow(clippy::too_many_arguments)]

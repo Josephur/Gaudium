@@ -18,8 +18,8 @@
 //! - **Device memory** is planned from the persistent tensors of every recipe before anything is
 //!   allocated, checked against the card in the verified ledger, allocated in four arenas and
 //!   sealed with the shared workspace.
-//! - **PLE rows** are looked up on the host (positioned reads of the checkpoint shards) and copied
-//!   in with the step's ids and cursor.
+//! - **PLE** computes checkpoint row IDs on the host. Each step supplies host rows or gathers
+//!   HBM slots on the compute stream according to the configured placement.
 //! - **Speculative decoding** (`--draft-model` with a DFlash2 drafter): each prefill tile also
 //!   averages the four residual streams of every tapped layer into the drafter's tap rows and runs
 //!   the drafter's context pass. Decode is the drafter's first block, then one launch per step
@@ -61,9 +61,11 @@ use crate::verified::HbmCat;
 pub mod graphs;
 pub mod insight;
 pub mod lanes;
+mod ple_storage;
 pub mod mtp;
 pub mod packer;
 mod prof;
+use crate::engine::qwen4_ple_cache::Batch as PleBatch;
 mod readout;
 pub mod ref_twin;
 mod vision;
@@ -223,7 +225,11 @@ pub(super) enum BufKind {
 }
 
 pub(super) fn classify(name: &str) -> BufKind {
-    if is_q4_weight_or_table(name) || is_drafter_table(name) || mtp::is_q4_mtp_weight(name) {
+    if name.ends_with("_ahc_W_dn_inj")
+        || is_q4_weight_or_table(name)
+        || is_drafter_table(name)
+        || mtp::is_q4_mtp_weight(name)
+    {
         return BufKind::Weight;
     }
     if dflash2::is_drafter_kv(name) || mtp::is_q4_mtp_kv(name) {
@@ -356,6 +362,10 @@ const LAUNCH_BOUND: [&str; 5] = ["R_last", "R_in", "R_out", "ple_emb", "tap_out"
 
 impl Q4Plan {
     fn add(&mut self, name: &str, bytes: u64) {
+        // The packed attention projection is a view of two checkpoint weights.
+        if name.ends_with("_ahc_W_dn_inj") {
+            return;
+        }
         match classify(name) {
             BufKind::Weight => grow(&mut self.weights, name, bytes),
             BufKind::Kv => grow(&mut self.kv, name, bytes),
@@ -1571,6 +1581,8 @@ impl TileRecipes {
 
 /// The host side of the n-gram embedding: one table per PLE layer.
 pub(super) struct HostPle {
+    tiers: Vec<ple_storage::Tier>,
+    verbose: bool,
     pub cfg: PleConfig,
     /// `(decoder layer, table)`, in layer order.
     pub tables: Vec<(usize, Qwen4Ple)>,
@@ -1605,7 +1617,13 @@ impl HostPle {
             tables.push((l, Qwen4Ple::open(dir, store, prefix, &cfg, idx)?));
         }
         let dim = cfg.ple_embed_dim as usize;
-        Ok(Some(Self { cfg, tables, dim }))
+        Ok(Some(Self {
+            cfg,
+            tables,
+            dim,
+            tiers: Vec::new(),
+            verbose: false,
+        }))
     }
 }
 
@@ -1639,6 +1657,24 @@ impl Addrs {
     ) -> Result<Self, String> {
         let mut a = Self::default();
         for (name, &b) in &plan.weights {
+            if a.weights.contains_key(name) {
+                continue;
+            }
+            if let Some(layer) = name.strip_suffix("_ahc_W_dn") {
+                let inj = format!("{layer}_ahc_W_inj");
+                if let Some(&tail) = plan.weights.get(&inj) {
+                    if b.is_multiple_of(crate::verified::ikh_buf_unit()) {
+                        // TODO(rusty-bends-overhaul): the two aligned weights exactly partition the packed view.
+                        let bytes = b.checked_add(tail).ok_or("packed HC weight size overflow")?;
+                        let base = alloc(0, bytes)?;
+                        let tail_addr = base.checked_add(b).ok_or("packed HC weight address overflow")?;
+                        a.weights.insert(name.clone(), base);
+                        a.weights.insert(inj, tail_addr);
+                        a.weights.insert(format!("{layer}_ahc_W_dn_inj"), base);
+                        continue;
+                    }
+                }
+            }
             a.weights.insert(name.clone(), alloc(0, b)?);
         }
         for (name, &b) in &plan.kv {
@@ -2047,6 +2083,9 @@ pub struct Qwen4Engine {
 
 impl Drop for Qwen4Engine {
     fn drop(&mut self) {
+        if let Some(p) = self.ple.as_ref() {
+            p.log_stats();
+        }
         let drain_ok = self.dev.sync_all().is_ok() && !self.dev.is_undrained();
         self.drain_failed = crate::core::qwen4::drain_poison_next(self.drain_failed, drain_ok);
         if !self.drain_failed {
@@ -2240,9 +2279,9 @@ fn resolve_q4_precision(
         let act = if cfg.fp8_act.is_some() || env_set || path.is_file() {
             load_hybrid_moe_act_table(&path, spec)?
         } else {
-            // Decode Wave MME / TPC-indexed FP8 and `--prefill tile=64` with Wave MME need no
-            // activation-scale table; wider `moe_hf8` prefill tiles fail closed right after graph
-            // planning when `act` is empty.
+            // Decode Wave MME / TPC-indexed FP8 and `--prefill tile<=2048` with Wave MME need no
+            // activation-scale table; wider `moe_hf8` prefill tiles (or runs without `--mme-firmware`)
+            // fail closed right after graph planning when `act` is empty.
             BTreeMap::new()
         };
         if cfg.verbose {
@@ -2400,6 +2439,7 @@ fn launch_verdict(
     slack: u64,
     card_bytes: u64,
     ws_cached: u64,
+    ple_required: u64,
 ) -> Result<crate::engine::LaunchCheck, String> {
     use crate::engine::LaunchCheck;
     let over = || "qwen4 minimum HBM plan overflows u64".to_owned();
@@ -2417,12 +2457,18 @@ fn launch_verdict(
     let per_lane =
         crate::core::qwen4::lane_per_lane_bytes(target_kv, state, drafter_kv).ok_or_else(over)?;
     let shared_min =
-        crate::core::qwen4::lane_shared_bytes(weights, scratch, 0, ws_min).ok_or_else(over)?;
-    let card_usable = card_bytes.saturating_sub(HBM_HEADROOM_BYTES);
+        crate::core::qwen4::lane_shared_bytes(weights, scratch, ple_required, ws_min).ok_or_else(over)?;
+    let reserve = if ple_required > 0 {
+        (2u64 << 30).saturating_add(crate::prefix_park::config().map_or(0, |c| c.bytes))
+    } else {
+        HBM_HEADROOM_BYTES
+    };
+    let card_usable = card_bytes.saturating_sub(reserve);
+    let ple_note = if ple_required > 0 { format!(" + PLE {:.3}", gib(ple_required)) } else { String::new() };
     let lanes_bytes = n_lanes.checked_mul(per_lane).ok_or_else(over)?;
     let total_min = crate::core::qwen4::lane_plan_total(n_lanes, per_lane, shared_min).ok_or_else(over)?;
     let plan_line = format!(
-        "at least {:.2} GiB = weights {:.2} + {n_lanes} x {:.2} per lane (kv {:.2}, state {:.2}) + activations {:.2} + workspace {:.2}{ws_note}",
+        "at least {:.2} GiB = weights {:.2} + {n_lanes} x {:.2} per lane (kv {:.2}, state {:.2}) + activations {:.2} + workspace {:.2}{ws_note}{ple_note}",
         gib(total_min),
         gib(weights),
         gib(per_lane),
@@ -2458,7 +2504,7 @@ fn launch_verdict(
         "Qwen4Engine: context {max_ctx} ({lmax} positions) x {n_lanes} lanes plans {plan_line}, and the card has {:.2} GiB usable HBM ({:.2} GiB in all - {:.2} GiB headroom): short by at least {:.2} GiB ({shortfall} bytes); {hint}",
         gib(card_usable),
         gib(card_bytes),
-        gib(HBM_HEADROOM_BYTES),
+        gib(reserve),
         gib(shortfall),
     )))
 }
@@ -2487,7 +2533,7 @@ pub(super) struct PrefillRun {
     sync_ms: f64,
     last: (u64, u64),
     tiles_done: Vec<(u64, u64)>,
-    ple_bufs: Vec<Vec<u8>>,
+    ple_bufs: Vec<PleBatch>,
 }
 
 impl PrefillRun {
@@ -2644,7 +2690,7 @@ impl Qwen4Engine {
             .map_err(|e| format!("open safetensors in {}: {e}", cfg.model_dir.display()))?;
         let root = parse_json(&cfg_text).map_err(|e| format!("parse config.json: {e}"))?;
         let text_cfg = root.get("text_config").unwrap_or(&root);
-        let ple = HostPle::open(&cfg.model_dir, &store, text_cfg, &ple_layers, spec.n_layers)?;
+        let mut ple = HostPle::open(&cfg.model_dir, &store, text_cfg, &ple_layers, spec.n_layers)?;
 
         // kernels and their fingerprints, before SynapseAI is loaded
         let kenv = KernelEnv::configure_from_dir(&cfg.kernels_dir)?;
@@ -2890,6 +2936,8 @@ impl Qwen4Engine {
                 path.display()
             ));
         }
+        let gather_max = prefill_tile.max(max_decode_t);
+        let required_ple = ple.as_ref().map_or(Ok(0), |p| p.minimum_device_bytes(cfg, gather_max))?;
         if let Some(Some(card_bytes)) = launch {
             let Q4LoadGraphs {
                 head_g,
@@ -2926,6 +2974,7 @@ impl Qwen4Engine {
                 slack,
                 card_bytes,
                 ws_cached,
+                required_ple,
             )
             .map(Q4Done::Launch);
         }
@@ -3302,7 +3351,7 @@ impl Qwen4Engine {
         } else {
             None
         };
-        let mem_report = plan.mem_report_with_lanes(
+        let mut mem_report = plan.mem_report_with_lanes(
             ws_bytes,
             df2.is_some() || mtp_cfg.is_some(),
             model_name,
@@ -3342,6 +3391,12 @@ impl Qwen4Engine {
         );
         let Some(dev_ref) = dev_slot.as_ref() else {
             eprintln!("[gaudium] {plan_line}");
+            if ple.is_some() {
+                eprintln!("[gaudium] PLE requires at least {:.3} GiB HBM; placement resolves against free HBM and host memory at load", gib(required_ple));
+                if required_ple > 0 {
+                    mem_report.add(HbmCat::CatOther, "PLE", "required table and gather inputs", required_ple);
+                }
+            }
             if mem_report_ok {
                 mem_report.log_plan();
             }
@@ -3351,9 +3406,6 @@ impl Qwen4Engine {
             );
             return Ok(Q4Done::Planned);
         };
-        if cfg.verbose && mem_report_ok {
-            mem_report.log_plan();
-        }
         let (free_hbm, _) = dev_ref
             .memory_info()
             .map_err(|e| format!("query HBM info: {e}"))?;
@@ -3380,10 +3432,15 @@ impl Qwen4Engine {
                 gib(shortfall),
             ));
         }
-        if cfg.verbose {
-            eprintln!("[gaudium] {plan_line} fits ({:.2} GiB free)", gib(free_hbm));
-        }
-
+        let park = crate::prefix_park::config().map_or(0, |c| c.bytes);
+        let spare = free_hbm
+            .saturating_sub(total)
+            .saturating_sub(2 << 30)
+            .saturating_sub(park);
+        let ple_device_bytes = match ple.as_mut() {
+            Some(p) => p.resolve_tiers(cfg, spare, gather_max)?,
+            None => 0,
+        };
         // ---- allocate, seal ----
         let dev = dev_slot.as_mut().expect("device opened");
         let mut arenas = vec![
@@ -3401,6 +3458,41 @@ impl Qwen4Engine {
                 dev.alloc_arena(lane_other_bytes.max(256), HbmCat::CatOther, "q4_lanes")
                     .map_err(|e| format!("alloc batched lanes arena: {e}"))?,
             );
+        }
+        let zero_arena_end = arenas.len();
+        if let Some(p) = ple.as_mut() {
+            if ple_device_bytes > 0 {
+                let mut arena = dev
+                    .alloc_arena(ple_device_bytes, HbmCat::CatOther, "q4_ple")
+                    .map_err(|e| format!("allocate PLE table and gather inputs: {e}"))?;
+                let mut widths: BTreeSet<_> = Q4_TILE_LADDER
+                    .iter()
+                    .copied()
+                    .filter(|&t| t <= prefill_tile)
+                    .collect();
+                widths.extend(1..=max_decode_t);
+                p.bind_tiers(
+                    suballoc(&mut arena, ple_device_bytes)?,
+                    &widths,
+                    &kenv,
+                    &compile,
+                )?;
+                mem_report.add(
+                    HbmCat::CatOther,
+                    "PLE",
+                    "row table and gather inputs",
+                    ple_device_bytes,
+                );
+                ledger.record(HbmCat::CatOther, ple_device_bytes);
+                arenas.push(arena);
+            }
+        }
+        if cfg.verbose {
+            eprintln!("[gaudium] {plan_line}; PLE table and gather inputs {:.3} GiB; total {:.3} GiB ({:.2} GiB free)",
+                gib(ple_device_bytes), gib(total + ple_device_bytes), gib(free_hbm));
+            if mem_report_ok {
+                mem_report.log_plan();
+            }
         }
         let mut addrs =
             Addrs::assign(&plan, &mut |arena, bytes| suballoc(&mut arenas[arena], bytes))?;
@@ -3482,8 +3574,8 @@ impl Qwen4Engine {
             };
             let (rope_c, rope_s) = q4p.build_rope_tables(lmax as usize);
             let mut uploaded = 0u64;
-            for (name, &addr) in &addrs.weights {
-                let want = plan.weights[name];
+            for (name, &want) in &plan.weights {
+                let addr = addrs.weights[name];
                 let data: std::borrow::Cow<'_, [u8]> = match name.as_str() {
                     "rope_c" => std::borrow::Cow::Borrowed(&rope_c[..]),
                     "rope_s" => std::borrow::Cow::Borrowed(&rope_s[..]),
@@ -3533,7 +3625,8 @@ impl Qwen4Engine {
                     v.upload_weights(dev, &store, stage.as_mut().expect("staging buffer"))?;
             }
             // caches, state and activations start as zeros (no stale NaN is ever read)
-            for arena in &arenas[1..] {
+            // Every valid PLE slot and gather input is initialized before its first read.
+            for arena in &arenas[1..zero_arena_end] {
                 dev.zero_hbm_compute(arena.base(), arena.used() & !3)
                     .map_err(|e| format!("zero HBM arena: {e}"))?;
             }
@@ -3738,12 +3831,24 @@ impl Qwen4Engine {
                 max_ple_slots,
                 prefill_stage_io,
             )?;
+            let extra = if ple_device_bytes == 0 {
+                0
+            } else {
+                ple.as_ref().map_or(0, |p| {
+                    p.tables.len()
+                        * (gather_max as usize * p.cfg.ngram_heads() as usize * 4 + IO_ALIGN)
+                })
+            };
             let stage_io = dev
-                .alloc_pinned(stage_bytes)
+                .alloc_pinned(
+                    stage_bytes
+                        .checked_add(extra)
+                        .ok_or("PLE staging size overflow")?,
+                )
                 .map_err(|e| format!("alloc pinned IO buffer: {e}"))?;
             Ok((decode_launches, stage_io))
         })();
-        let (decode_launches, stage_io) = match init_res {
+        let (decode_launches, mut stage_io) = match init_res {
             Ok(v) => v,
             Err(e) => {
                 if dev.is_undrained() || dev.sync_all().is_err() {
@@ -3782,6 +3887,11 @@ impl Qwen4Engine {
             }
         };
 
+        drop(store);
+        if let Some(p) = ple.as_mut() {
+            live.set_phase("loading", "loading PLE storage");
+            p.start_tiers(cfg, dev, &mut stage_io)?;
+        }
         full_tile.ensure_prepared_for(
             0,
             nch.min(Q4_QSA_CHUNKED_MAX_CHUNKS),
@@ -3962,6 +4072,9 @@ impl Qwen4Engine {
     pub(super) fn preserve_resources_for_teardown(&mut self) {
         self.dev.mark_undrained();
         self.stage_io.leak_for_device_teardown();
+        if let Some(p) = self.ple.as_mut() {
+            p.preserve_gathers();
+        }
         if let Some(v) = self.vision.as_mut() {
             v.preserve_for_teardown();
         }
@@ -3985,6 +4098,9 @@ impl Qwen4Engine {
         context: &str,
         sync_res: Result<(), crate::synapse::ffi::SynapseError>,
     ) -> Result<(), String> {
+        if let Some(p) = self.ple.as_mut() {
+            p.invalidate();
+        }
         let drain_ok = sync_res.is_ok() && !self.dev.is_undrained();
         self.drain_failed = crate::core::qwen4::drain_poison_next(self.drain_failed, drain_ok);
         if self.drain_failed {
@@ -4174,15 +4290,13 @@ impl Qwen4Engine {
         Ok(())
     }
 
-    /// Stages `tokens`, `pos`, optional `extra` (`(&[i32], addr)` slices such as `a_in`,
-    /// `ctx_cursor` or `mtp_ctx_ids`) and every PLE layer's n-gram rows directly into `stage_io`,
-    /// then sends them in one batched H2D copy. Advances `ctx` past `tokens` when `advance_ctx` is true.
+    /// Enqueue scalar inputs and the prefetched PLE rows, then gather any HBM slots.
     fn upload_step_inputs_prefetched(
         &mut self,
         tokens: &[i32],
         pos: u64,
         extra: &[(&[i32], u64)],
-        prefetched_ple: &[Vec<u8>],
+        prefetched_ple: &[PleBatch],
     ) -> Result<f64, String> {
         let ids_addr = self.addrs.scratch("ids")?;
         let cur_addr = self.addrs.scratch("cursor")?;
@@ -4218,34 +4332,36 @@ impl Qwen4Engine {
         for &(vals, addr) in extra {
             push_i32s(vals, addr)?;
         }
-        for (bytes, &addr) in prefetched_ple.iter().zip(&ple_addrs) {
-            let nbytes = bytes.len();
-            let end = off + nbytes;
-            if end > buf.len() {
-                return Err(format!(
-                    "qwen4: step inputs need {end} bytes, the IO buffer holds {}",
-                    buf.len()
-                ));
-            }
-            buf[off..end].copy_from_slice(bytes);
-            xfers.push((off, nbytes, addr));
-            off = end.div_ceil(IO_ALIGN) * IO_ALIGN;
-        }
         let t_h2d = Instant::now();
-        self.dev
-            .copy_h2d_pinned_batch_sync(&self.stage_io, &xfers)
-            .map_err(|e| format!("qwen4: copy step inputs: {e}"))?;
+        if let Some(p) = self.ple.as_ref() {
+            p.upload_rows(
+                &self.dev,
+                &mut self.stage_io,
+                off,
+                xfers,
+                prefetched_ple,
+                &ple_addrs,
+                tokens.len() as u64,
+            )?;
+        } else {
+            self.dev
+                .copy_h2d_pinned_batch_sync(&self.stage_io, &xfers)
+                .map_err(|e| format!("qwen4: copy step inputs: {e}"))?;
+        }
         Ok(t_h2d.elapsed().as_secs_f64() * 1000.0)
     }
 
-    fn upload_step_inputs_timed(
+    /// The verify kernel reads these inputs on the compute stream. Its D2H results reuse
+    /// the same staging memory later on that stream. The decode loop drains it before
+    /// inspecting results or writing the next batch, including on a request error.
+    // TODO(rusty-bends-overhaul): reuse the pinned bytes only after compute drains or poisons them.
+    fn enqueue_verify_inputs(
         &mut self,
         tokens: &[i32],
         pos: u64,
-        extra: &[(&[i32], u64)],
-        ctx: &mut Option<PleContext>,
-        advance_ctx: bool,
-    ) -> Result<(f64, f64), String> {
+        accepted_row: i32,
+        ctx: Option<&PleContext>,
+    ) -> Result<(), String> {
         let ids_addr = self.addrs.scratch("ids")?;
         let cur_addr = self.addrs.scratch("cursor")?;
         let ple_addrs: Vec<u64> = match &self.ple {
@@ -4256,9 +4372,10 @@ impl Qwen4Engine {
                 .collect::<Result<_, _>>()?,
             None => Vec::new(),
         };
+        let accepted_addr = self.addrs.scratch("a_in")?;
         let buf = self.stage_io.as_mut_slice();
         let mut off = 0usize;
-        let mut xfers = Vec::with_capacity(2 + extra.len() + ple_addrs.len());
+        let mut xfers = Vec::with_capacity(3 + ple_addrs.len());
         let mut push_i32s = |vals: &[i32], addr: u64| -> Result<(), String> {
             let n = vals.len() * 4;
             let end = off + n;
@@ -4277,47 +4394,22 @@ impl Qwen4Engine {
         };
         push_i32s(tokens, ids_addr)?;
         push_i32s(&[pos as i32], cur_addr)?;
-        for &(vals, addr) in extra {
-            push_i32s(vals, addr)?;
+        push_i32s(&[accepted_row], accepted_addr)?;
+        if let (Some(p), Some(c)) = (&mut self.ple, ctx) {
+            let rows = p.prepare_rows(&[(tokens, c)])?;
+            return p.upload_rows(
+                &self.dev,
+                &mut self.stage_io,
+                off,
+                xfers,
+                &rows,
+                &ple_addrs,
+                tokens.len() as u64,
+            );
         }
-        let t_ple = Instant::now();
-        if let (Some(p), Some(c)) = (&self.ple, ctx.as_mut()) {
-            let nbytes = tokens.len() * p.dim * 2;
-            for ((_, table), &addr) in p.tables.iter().zip(&ple_addrs) {
-                let end = off + nbytes;
-                if end > buf.len() {
-                    return Err(format!(
-                        "qwen4: step inputs need {end} bytes, the IO buffer holds {}",
-                        buf.len()
-                    ));
-                }
-                table.lookup_bf16_bytes(c, tokens, &mut buf[off..end])?;
-                xfers.push((off, nbytes, addr));
-                off = end.div_ceil(IO_ALIGN) * IO_ALIGN;
-            }
-            if advance_ctx {
-                c.advance(tokens);
-            }
-        }
-        let ple_ms = t_ple.elapsed().as_secs_f64() * 1000.0;
-        let t_h2d = Instant::now();
         self.dev
-            .copy_h2d_pinned_batch_sync(&self.stage_io, &xfers)
-            .map_err(|e| format!("qwen4: copy step inputs: {e}"))?;
-        let h2d_ms = t_h2d.elapsed().as_secs_f64() * 1000.0;
-        Ok((ple_ms, h2d_ms))
-    }
-
-    fn upload_step_inputs(
-        &mut self,
-        tokens: &[i32],
-        pos: u64,
-        extra: &[(&[i32], u64)],
-        ctx: &mut Option<PleContext>,
-        advance_ctx: bool,
-    ) -> Result<(), String> {
-        let _ = self.upload_step_inputs_timed(tokens, pos, extra, ctx, advance_ctx)?;
-        Ok(())
+            .enqueue_h2d_compute_batch(&self.stage_io, &xfers)
+            .map_err(|e| format!("qwen4: enqueue verify inputs: {e}"))
     }
 
     fn launch(&self, r: &CompiledRecipe, map: &BTreeMap<String, u64>) -> Result<(), String> {
@@ -4522,10 +4614,7 @@ impl Qwen4Engine {
                 }
             }
         }
-        let ple_bufs: Vec<Vec<u8>> = match &self.ple {
-            Some(p) => p.tables.iter().map(|_| Vec::new()).collect(),
-            None => Vec::new(),
-        };
+        let ple_bufs = Vec::new();
         Ok(PrefillRun {
             prompt_len,
             next: 0,
@@ -4581,12 +4670,8 @@ impl Qwen4Engine {
         // Prefetch this tile's host PLE embeddings BEFORE syncing the previous tile so the
         // parallel NVMe/page-cache reads overlap with the card executing the previous tile.
         let t_ple = Instant::now();
-        if let (Some(p), Some(c)) = (&self.ple, ctx.as_mut()) {
-            let nbytes = slice.len() * p.dim * 2;
-            for ((_, table), dst) in p.tables.iter().zip(&mut st.ple_bufs) {
-                dst.resize(nbytes, 0);
-                table.lookup_bf16_bytes(c, slice, dst)?;
-            }
+        if let (Some(p), Some(c)) = (&mut self.ple, ctx.as_mut()) {
+            st.ple_bufs = p.prepare_rows(&[(slice, c)])?;
             c.advance(slice);
         }
         st.ple_ms += t_ple.elapsed().as_secs_f64() * 1000.0;
@@ -4617,7 +4702,7 @@ impl Qwen4Engine {
         let t_l = Instant::now();
 
         if let Some(mme_rt) = self.mme_wave.as_mut() {
-            if mme_moe::mme_wave_eligible(&self.spec, true, false, t) {
+            if mme_moe::mme_wave_eligible(&self.spec, true, self.calib.is_some(), t) {
                 let tr = &self.tiles[&t];
                 let mut aux_zero: Vec<&CompiledRecipe> = vec![&tr.embed, &tr.hc_expand];
                 if let Some(tap) = tr.tap.as_ref() {
@@ -5152,9 +5237,7 @@ impl Qwen4Engine {
             let (k, rows) = (ks[w], ks[w] as usize + 1);
             // the step's inputs: ids, cursor, the checkpoint row to resume from, PLE rows (the
             // n-gram context moves only past the rows the verify keeps)
-            let a_in_addr = self.addrs.scratch("a_in")?;
-            let a_in_arr = [a_in];
-            self.upload_step_inputs(&ids[..rows], cursor, &[(&a_in_arr[..], a_in_addr)], ctx, false)?;
+            self.enqueue_verify_inputs(&ids[..rows], cursor, a_in, ctx.as_ref())?;
             if let Some(p) = self.prof.as_mut() {
                 p.before_launch(&self.dev, run.steps, false)?;
             }
@@ -5440,6 +5523,9 @@ impl Qwen4Engine {
             }
             res = Err(drain_res.err().unwrap_or(e));
         }
+        if let Some(p) = &self.ple {
+            p.log_stats();
+        }
         self.live.end_request_with(match &res {
             Ok(r) if r.stopped_by_cancel => "cancelled",
             Ok(_) => "done",
@@ -5654,22 +5740,24 @@ impl Qwen4Engine {
                 cur_dst.copy_from_slice(&(cursor as i32).to_le_bytes());
                 dec_xfers.push((off, 4, dec_cur_addr));
                 off += IO_ALIGN;
-                if let (Some(p), Some(c)) = (&self.ple, ctx.as_mut()) {
-                    let nbytes = p.dim * 2;
-                    for ((_, table), &addr) in p.tables.iter().zip(&dec_ple_addrs) {
-                        let dst = buf
-                            .get_mut(off..off + nbytes)
-                            .ok_or_else(|| "qwen4: step IO staging buffer too small for PLE".to_string())?;
-                        table.lookup_bf16_bytes(c, &[cur], dst)?;
-                        dec_xfers.push((off, nbytes, addr));
-                        off += nbytes.div_ceil(IO_ALIGN) * IO_ALIGN;
-                    }
+                if let (Some(p), Some(c)) = (&mut self.ple, ctx.as_mut()) {
+                    let rows = p.prepare_rows(&[(&[cur], c)])?;
+                    p.upload_rows(
+                        &self.dev,
+                        &mut self.stage_io,
+                        off,
+                        std::mem::take(&mut dec_xfers),
+                        &rows,
+                        &dec_ple_addrs,
+                        1,
+                    )?;
                     c.advance(&[cur]);
+                } else {
+                    self.dev
+                        .enqueue_h2d_compute_batch(&self.stage_io, &dec_xfers)
+                        .map_err(|e| format!("qwen4: enqueue decode inputs: {e}"))?;
                 }
             }
-            self.dev
-                .enqueue_h2d_compute_batch(&self.stage_io, &dec_xfers)
-                .map_err(|e| format!("qwen4: enqueue decode inputs: {e}"))?;
             if let Some(p) = self.prof.as_mut() {
                 p.before_launch(&self.dev, steps, false)?;
             }
@@ -6323,11 +6411,11 @@ mod tests {
         let per_lane = tkv + dkv + plan.state_bytes().unwrap();
         let shared = total1 - per_lane;
         let run = |n: u64, usable: u64| {
-            launch_verdict(&plan, None, n, KV_CHUNK, lmax, dc.block, usable + HBM_HEADROOM_BYTES, 0).unwrap()
+            launch_verdict(&plan, None, n, KV_CHUNK, lmax, dc.block, usable + HBM_HEADROOM_BYTES, 0, 0).unwrap()
         };
         // a workspace read from cached recipes replaces the smallest one when it is larger
         let run_ws = |usable: u64, ws_cached: u64| {
-            launch_verdict(&plan, None, 1, KV_CHUNK, lmax, dc.block, usable + HBM_HEADROOM_BYTES, ws_cached)
+            launch_verdict(&plan, None, 1, KV_CHUNK, lmax, dc.block, usable + HBM_HEADROOM_BYTES, ws_cached, 0)
                 .unwrap()
         };
         let big = 2 * MIN_SHARED_WORKSPACE_BYTES;
@@ -6344,6 +6432,8 @@ mod tests {
             panic!("a card one byte short passed")
         };
         assert!(why.contains("short by at least") && why.contains("(1 bytes)"), "{why}");
+        let refusal = launch_verdict(&plan, None, 1, KV_CHUNK, lmax, dc.block, total1 + (2 << 30), 0, 1 << 30).unwrap();
+        assert!(matches!(refusal, LaunchCheck::Refused(ref why) if why.contains("PLE 1.000")));
         // every lane is counted
         assert!(matches!(run(2, total1 + per_lane), LaunchCheck::Passed(_)));
         assert!(matches!(run(2, total1 + per_lane - 1), LaunchCheck::Refused(_)));
@@ -6532,6 +6622,72 @@ mod tests {
         assert!(spec_widths(&[8], 8).is_err());
         assert!(spec_widths(&[0, 3], 8).is_err());
         assert!(spec_widths(&[], 1).is_err());
+    }
+
+    #[test]
+    fn ple_residency_leaves_host_cache_room_and_requires_known_limits() {
+        let g = 1u64 << 30;
+        let mut memory = crate::hostmem::HostMemory::of_host(16 * g);
+        assert_eq!(ple_storage::ram_available(&memory, None), 10 * g);
+        assert_eq!(ple_storage::ram_available(&memory, Some(3 * g)), 11 * g);
+        assert_eq!(ple_storage::ram_available(&memory, Some(20 * g)), 0);
+        memory.unread = Some("unknown limit".into());
+        assert_eq!(ple_storage::ram_available(&memory, Some(0)), 0);
+    }
+
+    #[test]
+    fn attention_projection_splits_down_then_injection_columns() {
+        use crate::synapse::ffi::SynDataType;
+
+        let spec = spec_35b();
+        let hc = spec.qwen4.as_ref().unwrap();
+        let rows = 8;
+        let mut gb = GraphBuilder::new("test_hc");
+        gb.set_mme_wave(true);
+        let rw = hc.hc_count * spec.hidden;
+        let r = gb.add_persistent_tensor("R", SynDataType::Bf16, &[rw, rows]);
+        let (_, inj) = graphs::append_hc_read(
+            &mut gb, r, "L0_ahc_", "ahc_", spec.hidden, hc.hc_count, hc.hc_lowrank, true, rows,
+        );
+        let nodes = gb.node_io_views();
+        let joint = nodes.iter().find(|n| n.name == "ahc_dn_inj_gemm").unwrap();
+        assert_eq!(joint.inputs[1].name, "L0_ahc_W_dn_inj");
+        assert_eq!(joint.inputs[1].dims, [rw, hc.hc_lowrank + hc.hc_count]);
+        let split = nodes.iter().find(|n| n.name == "ahc_joint_split").unwrap();
+        assert_eq!(split.inputs[0].id, joint.outputs[0].id);
+        assert_eq!(split.outputs[0].dims, [hc.hc_lowrank, rows]);
+        assert_eq!(split.outputs[1].dims, [hc.hc_count, rows]);
+        assert_eq!(split.outputs[1].name, gb.tensor_name(inj.unwrap()));
+        let silu = nodes.iter().find(|n| n.name == "ahc_silu").unwrap();
+        assert_eq!(silu.inputs[0].id, split.outputs[0].id);
+    }
+
+    #[test]
+    fn attention_down_and_injection_share_an_aligned_weight_view() {
+        let unit = crate::verified::ikh_buf_unit();
+        let mut plan = Q4Plan::default();
+        for (layer, down) in [(0, 2 * unit), (1, unit - 2)] {
+            plan.add(&format!("L{layer}_ahc_W_dn"), down);
+            plan.add(&format!("L{layer}_ahc_W_inj"), unit / 2);
+        }
+        plan.add("L0_ahc_W_dn_inj", 2 * unit + unit / 2);
+        let mut cursor = unit;
+        let mut allocations = Vec::new();
+        let addrs = Addrs::assign(&plan, &mut |arena, bytes| {
+            assert_eq!(arena, 0);
+            allocations.push(bytes);
+            let base = cursor;
+            cursor += planned_bytes(bytes)?;
+            Ok(base)
+        })
+        .unwrap();
+        assert_eq!(allocations, [2 * unit + unit / 2, unit - 2, unit / 2]);
+        assert_eq!(plan.weights_bytes().unwrap(), cursor - unit);
+        assert_eq!(addrs.get("L0_ahc_W_dn_inj", false), Some(unit));
+        assert_eq!(addrs.get("L0_ahc_W_dn", false), Some(unit));
+        assert_eq!(addrs.get("L0_ahc_W_inj", false), Some(3 * unit));
+        assert_eq!(addrs.get("L1_ahc_W_dn_inj", false), None);
+        assert_eq!(addrs.get("L1_ahc_W_inj", false), Some(5 * unit));
     }
 
     #[test]
@@ -7058,8 +7214,12 @@ mod tests {
         assert_eq!(find("L0_EW3_scale").unwrap().1, crate::synapse::ffi::SynDataType::Float);
         assert_eq!(find("L0_W_qkvz").unwrap().1, crate::synapse::ffi::SynDataType::Fp8_143);
         assert_eq!(find("L0_h_cs").unwrap().1, crate::synapse::ffi::SynDataType::Float);
-        assert_eq!(find("L0_h2_sa").unwrap().1, crate::synapse::ffi::SynDataType::Float);
+        assert_eq!(find("L0_h2_cs").unwrap().1, crate::synapse::ffi::SynDataType::Float);
+        assert_eq!(find("L0_W_gate_eff").unwrap().1, crate::synapse::ffi::SynDataType::Float);
+        assert_eq!(find("L0_W_up_eff").unwrap().1, crate::synapse::ffi::SynDataType::Float);
+        assert_eq!(find("L0_W_o_eff").unwrap().1, crate::synapse::ffi::SynDataType::Float);
         assert_eq!(find("L0_ms_cs").unwrap().1, crate::synapse::ffi::SynDataType::Float);
+        assert_eq!(find("L0_ms_sa").unwrap().1, crate::synapse::ffi::SynDataType::Float);
         assert_eq!(find("L0_W_router").unwrap().1, crate::synapse::ffi::SynDataType::Bf16);
         assert_eq!(find("L0_ahc_W_dn").unwrap().1, crate::synapse::ffi::SynDataType::Bf16);
         assert_eq!(find("W_lm").unwrap().1, crate::synapse::ffi::SynDataType::Bf16);
@@ -7141,10 +7301,45 @@ mod tests {
     fn fp8_qwen4_wave_mme_graphs_and_hbm_plan() {
         let mut fp8_spec = spec_35b();
         fp8_spec.fp8_weights = true;
+        let ple_layers = validated_ple_layers(&fp8_spec).unwrap();
+        let ple_dim = fp8_spec.qwen4.as_ref().unwrap().ple_embed_dim;
 
-        // Small-tile plan (tile=64: all tiles use FP8 Wave MME, no moe_hf8 EW_int_sa) and
-        // wide-tile plan (tile=2048: wide prefill keeps moe_hf8 with EW_int_sa) must both succeed.
-        for tile in [64u64, 2048] {
+        // Full FP8 prefill ladder (T=64..2048) lowers through FP8 Wave MME with zero `moe_hf8`,
+        // zero `EW_int_sa` (`expect_int_sa == false`), and verified HBM plan conservation.
+        for tile in [64u64, 128, 256, 512, 1024, 2048] {
+            let built = Q4LoadGraphs::build(
+                &fp8_spec,
+                &ple_layers,
+                Some((&ple_layers, ple_dim)),
+                tile,
+                4096,
+                1,
+                true,
+                false,
+                false,
+                false,
+                true,
+                Q4LoadMode::Plain,
+                &[],
+                &[],
+            )
+            .unwrap();
+            assert!(built.tile_g.gdn.mme_wave(), "tile={tile}: gdn must use Wave MME");
+            assert!(built.tile_g.qsa.mme_wave(), "tile={tile}: qsa must use Wave MME");
+            assert_eq!(
+                built.tile_g.gdn.node_io_views().iter().filter(|n| n.guid == "moe_hf8").count(),
+                0,
+                "tile={tile}: gdn must emit zero moe_hf8"
+            );
+            assert_eq!(
+                built.tile_g.qsa.node_io_views().iter().filter(|n| n.guid == "moe_hf8").count(),
+                0,
+                "tile={tile}: qsa must emit zero moe_hf8"
+            );
+            assert!(
+                !built.plan.weights.keys().any(|k| k.ends_with("_EW_int_sa")),
+                "tile={tile}: FP8 Wave MME plan must omit EW_int_sa (expect_int_sa == false)"
+            );
             let (rep, tot) = hbm_plan_report_mme_wave(
                 &fp8_spec,
                 253_952,
@@ -7156,6 +7351,18 @@ mod tests {
             assert!(rep.unclassified().is_empty(), "tile={tile}: {:?}", rep.unclassified());
             assert_eq!(rep.total_bytes(), tot);
             assert!(rep.part_bytes("mme-wave") > 0, "tile={tile}: missing mme-wave ctrl");
+        }
+
+        // Calibration (`keep_cal = true`) on BF16 weights with `mme_wave = true` requested must
+        // refuse Wave MME and keep `L_eamax` + calibration sites persistent.
+        let bf16_spec = spec_35b();
+        let gdn_cal = graphs::build_q4_prefill_gdn_layer_graph_mode(&bf16_spec, 2048, true, true, &[]);
+        assert!(!gdn_cal.mme_wave(), "keep_cal must never enable Wave MME");
+        for name in ["L_h", "L_core", "L_h2", "L_ms", "L_eamax"] {
+            assert!(
+                gdn_cal.persistent_tensor_specs().iter().any(|s| s.0 == name),
+                "missing calibration buffer {name} under mme_wave=true"
+            );
         }
 
         let step = build_q4_decode_step_graph_mode(&fp8_spec, 4096, 1, false, true, &[]);
@@ -7173,6 +7380,205 @@ mod tests {
         assert_eq!(step.node_io_views().iter().filter(|n| n.guid == "gaudium_moe_wave_comb_fp8").count(), nl);
         assert_eq!(step.node_io_views().iter().filter(|n| n.guid == "gaudium_moe_idx_gu_fp8").count(), 0);
         assert_eq!(step.node_io_views().iter().filter(|n| n.guid == "moe_hf8").count(), 0);
+    }
+
+    #[test]
+    fn fp8_qwen4_dense_fusion_drops_cast_and_fp8_gemm_counts_and_keeps_bf16_cal_intact() {
+        let bf16_spec = spec_35b();
+        let mut fp8_spec = spec_35b();
+        fp8_spec.fp8_weights = true;
+        let nl = fp8_spec.n_layers as usize; // 40 (30 GDN + 10 QSA)
+        let n_gdn = fp8_spec.n_linear_layers() as usize;
+        let n_qsa = fp8_spec.n_full_attention_layers() as usize;
+
+        let count = |g: &GraphBuilder, guid: &str| {
+            g.node_io_views().iter().filter(|n| n.guid == guid).count()
+        };
+
+        // 1. Qwen4-FP8 decode T=1 (Wave MME, !keep_cal):
+        //    - convert_to_fp8_bf16 drops from 160 (4*40) to 80 (only L_h + L_h2; 40 L_core + 40 L_ms fused).
+        //    - fp8_gemm_bf16 drops from 220 (30*5 + 10*7) to 100 (W_o, W_gate, W_up -> pure 2-input gemm).
+        let g_fp8 = build_q4_decode_step_graph_mode(&fp8_spec, 4096, 1, true, true, &[]);
+        assert_eq!(count(&g_fp8, "convert_to_fp8_bf16"), 2 * nl);
+        assert_eq!(count(&g_fp8, "fp8_gemm_bf16"), n_gdn + 3 * n_qsa + nl);
+        assert_eq!(count(&g_fp8, "gaudium_gdn_post_fp8"), n_gdn);
+        assert_eq!(count(&g_fp8, "gaudium_gdn_post"), 0);
+        assert_eq!(count(&g_fp8, "gaudium_attn_post_f32_fp8"), n_qsa);
+        assert_eq!(count(&g_fp8, "gaudium_attn_post_f32"), 0);
+        assert_eq!(count(&g_fp8, "gaudium_moe_act_fp8"), nl);
+        assert_eq!(count(&g_fp8, "gaudium_moe_act"), 0);
+        assert_eq!(count(&g_fp8, "gaudium_hc_comb_norm_fp8"), nl);
+        assert_eq!(count(&g_fp8, "gaudium_hc_comb_norm"), nl); // mhc stays unscaled
+        assert_eq!(count(&g_fp8, "gaudium_hc_combine_fp8"), 0);
+        assert_eq!(count(&g_fp8, "gaudium_hc_combine"), 0);
+        // No unused W_gate_scale / W_up_scale / W_o_scale / h2_sa / core_sa bindings in FP8 Wave decode.
+        let pnames: std::collections::BTreeSet<String> = g_fp8
+            .persistent_tensor_specs()
+            .into_iter()
+            .map(|s| s.0)
+            .collect();
+        assert!(pnames.contains("L0_W_gate_eff"));
+        assert!(pnames.contains("L0_W_up_eff"));
+        assert!(pnames.contains("L0_W_o_eff"));
+        assert!(pnames.contains("L0_W_down_scale"));
+        assert!(!pnames.contains("L0_W_gate_scale"));
+        assert!(!pnames.contains("L0_W_up_scale"));
+        assert!(!pnames.contains("L0_W_o_scale"));
+        assert!(!pnames.contains("L0_h2_sa"));
+        assert!(!pnames.contains("L0_core_sa"));
+
+        // 2. Batched decode B=2 (multi-slot QSA + GDN) gets the exact same cast/GEMM reductions.
+        let g_b2 =
+            graphs::build_q4_batched_decode_step_graph_mode(&fp8_spec, 4096, 1, 2, true, false, true, &[]);
+        assert_eq!(count(&g_b2, "convert_to_fp8_bf16"), 2 * nl);
+        assert_eq!(count(&g_b2, "fp8_gemm_bf16"), n_gdn + 3 * n_qsa + nl);
+        assert_eq!(count(&g_b2, "gaudium_gdn_post_fp8"), n_gdn);
+        assert_eq!(count(&g_b2, "gaudium_attn_post_f32_fp8"), 2 * n_qsa);
+        assert_eq!(count(&g_b2, "gaudium_moe_act_fp8"), nl);
+        assert_eq!(count(&g_b2, "gaudium_hc_comb_norm_fp8"), nl);
+
+        // 3. Wide prefill T=2048 (> 64): ahc uses gaudium_hc_combine_fp8 (mhc stays unscaled),
+        //    QSA uses gaudium_attn_post_f32_fp8, moe_act uses gaudium_moe_act_fp8.
+        let pf_qsa =
+            graphs::build_q4_prefill_qsa_layer_graph_mode(&fp8_spec, 2048, 4096, 1, 4096, false, true, &[]);
+        assert_eq!(count(&pf_qsa, "gaudium_hc_combine_fp8"), 1);
+        assert_eq!(count(&pf_qsa, "gaudium_hc_combine"), 1);
+        assert_eq!(count(&pf_qsa, "gaudium_attn_post_f32_fp8"), 1);
+        assert_eq!(count(&pf_qsa, "gaudium_moe_act_fp8"), 1);
+        assert_eq!(count(&pf_qsa, "convert_to_fp8_bf16"), 2); // L_h + L_h2 only
+        assert_eq!(count(&pf_qsa, "fp8_gemm_bf16"), 4); // W_qg, W_k, W_v, W_down
+
+        // 4. Calibration (keep_cal=true), hybrid-moe-fp8 (BF16 dense + FP8 MoE), and BF16 paths
+        //    keep dense projections completely untouched (zero dense-FP8 fused kernels or `_eff`).
+        let g_bf16 = build_q4_decode_step_graph_mode(&bf16_spec, 4096, 1, true, true, &[]);
+        assert_eq!(count(&g_bf16, "convert_to_fp8_bf16"), 0);
+        assert_eq!(count(&g_bf16, "fp8_gemm_bf16"), 0);
+        assert_eq!(count(&g_bf16, "gaudium_gdn_post_fp8"), 0);
+        assert_eq!(count(&g_bf16, "gaudium_attn_post_f32_fp8"), 0);
+        assert_eq!(count(&g_bf16, "gaudium_moe_act_fp8"), 0);
+        assert_eq!(count(&g_bf16, "gaudium_hc_comb_norm_fp8"), 0);
+        assert_eq!(count(&g_bf16, "gaudium_hc_combine_fp8"), 0);
+        assert_eq!(count(&g_bf16, "gaudium_hc_comb_norm"), 2 * nl);
+
+        let mut hybrid_spec = spec_35b();
+        hybrid_spec.fp8_weights = false;
+        hybrid_spec.fp8_moe_experts = true;
+        let g_hyb = build_q4_decode_step_graph_mode(&hybrid_spec, 4096, 1, true, true, &[]);
+        assert_eq!(count(&g_hyb, "convert_to_fp8_bf16"), 0);
+        assert_eq!(count(&g_hyb, "fp8_gemm_bf16"), 0);
+        assert_eq!(count(&g_hyb, "gaudium_gdn_post_fp8"), 0);
+        assert_eq!(count(&g_hyb, "gaudium_attn_post_f32_fp8"), 0);
+        assert_eq!(count(&g_hyb, "gaudium_moe_act_fp8"), 0);
+        assert_eq!(count(&g_hyb, "gaudium_hc_comb_norm_fp8"), 0);
+        assert_eq!(count(&g_hyb, "gaudium_hc_combine_fp8"), 0);
+        assert_eq!(count(&g_hyb, "gaudium_moe_wave_plan_fp8"), nl);
+        assert!(!g_hyb.persistent_tensor_specs().iter().any(|s| s.0.ends_with("_eff")));
+        assert!(!qwen4_required_elfs_for_mode(&hybrid_spec, None, true, false, false, true)
+            .contains(&"GAUDIUM_MOEACT_FP8_ELF"));
+
+        let pf_cal_gdn =
+            graphs::build_q4_prefill_gdn_layer_graph_with(&fp8_spec, 8, true, &[]);
+        assert_eq!(count(&pf_cal_gdn, "gaudium_gdn_post_fp8"), 0);
+        assert_eq!(count(&pf_cal_gdn, "gaudium_moe_act_fp8"), 0);
+        assert_eq!(count(&pf_cal_gdn, "gaudium_hc_comb_norm_fp8"), 0);
+        assert_eq!(count(&pf_cal_gdn, "gaudium_hc_combine_fp8"), 0);
+        assert!(pf_cal_gdn.persistent_tensor_specs().iter().any(|s| s.0 == "L_core"));
+        assert!(pf_cal_gdn.persistent_tensor_specs().iter().any(|s| s.0 == "L_ms"));
+    }
+
+    #[test]
+    fn wave_mme_defers_w_down_only_for_full_fp8_and_preserves_bf16_hybrid_order() {
+        // Full FP8 (`fp8_weights = true`) defers `fp8_gemm_bf16` W_down after `last_w3` with a
+        // `last_w3 -> W_down` control edge across T=1, 16, 2048; BF16 and hybrid-moe-fp8 keep
+        // BF16 W_down before Wave 0 W12 (matching origin/main).
+        for (label, fp8_w, fp8_e, expect_defer, widths) in [
+            ("bf16", false, false, false, &[1u64, 16u64][..]),
+            ("hybrid", false, true, false, &[1u64, 16u64, 2048u64][..]),
+            ("fp8", true, true, true, &[1u64, 16u64, 2048u64][..]),
+        ] {
+            let mut spec = spec_35b();
+            spec.fp8_weights = fp8_w;
+            spec.fp8_moe_experts = fp8_e;
+            for &t in widths {
+                let g = graphs::build_q4_prefill_gdn_layer_graph_mode(&spec, t, false, true, &[]);
+                let views = g.node_io_views();
+                let deps = g.dep_groups();
+
+                let idx_of = |name: &str| {
+                    views
+                        .iter()
+                        .position(|n| n.name == name)
+                        .unwrap_or_else(|| panic!("missing node {name} ({label}, T={t})"))
+                };
+                let w_down = crate::synapse::graph::NodeId(idx_of("L_mo_gemm"));
+                let mw_comb = idx_of("L_mw_comb");
+                let geom = mme_moe::wave_geometry(spec.experts_per_tok, t, spec.n_experts).unwrap();
+                let w0_prefix = if geom.n_waves == 1 {
+                    "L_mw_w12_".to_string()
+                } else {
+                    "L_mw_w0_w12_".to_string()
+                };
+                let last_w3_prefix = if geom.n_waves == 1 {
+                    "L_mw_w3_".to_string()
+                } else {
+                    format!("L_mw_w{}_w3_", geom.n_waves - 1)
+                };
+
+                let wave0_w12: Vec<crate::synapse::graph::NodeId> = views
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, n)| n.name.starts_with(&w0_prefix))
+                    .map(|(i, _)| crate::synapse::graph::NodeId(i))
+                    .collect();
+                let last_w3: Vec<crate::synapse::graph::NodeId> = views
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, n)| n.name.starts_with(&last_w3_prefix))
+                    .map(|(i, _)| crate::synapse::graph::NodeId(i))
+                    .collect();
+                assert!(!wave0_w12.is_empty(), "{label} T={t}: empty wave0_w12");
+                assert!(!last_w3.is_empty(), "{label} T={t}: empty last_w3");
+
+                let w0_min = wave0_w12.iter().map(|n| n.0).min().unwrap();
+                let last_w3_max = last_w3.iter().map(|n| n.0).max().unwrap();
+                let w_down_blocks_wave0 = deps.iter().any(|(blk, bld)| {
+                    blk.contains(&w_down) && wave0_w12.iter().any(|w| bld.contains(w))
+                });
+                let last_w3_blocks_w_down = deps
+                    .iter()
+                    .any(|(blk, bld)| blk == &last_w3 && bld == &[w_down]);
+
+                if expect_defer {
+                    assert!(
+                        w_down.0 > last_w3_max && w_down.0 < mw_comb,
+                        "{label} T={t}: expected last_w3 ({last_w3_max}) < W_down ({}) < mw_comb ({mw_comb})",
+                        w_down.0
+                    );
+                    assert!(
+                        !w_down_blocks_wave0,
+                        "{label} T={t}: deferred W_down must not block Wave 0 W12"
+                    );
+                    assert!(
+                        last_w3_blocks_w_down,
+                        "{label} T={t}: missing last_w3 -> W_down control edge"
+                    );
+                } else {
+                    assert!(
+                        w_down.0 < w0_min,
+                        "{label} T={t}: expected non-deferred W_down ({}) < wave0_w12 ({w0_min})",
+                        w_down.0
+                    );
+                    assert!(
+                        w_down_blocks_wave0,
+                        "{label} T={t}: non-deferred W_down must be in dense_mme_before"
+                    );
+                    assert!(
+                        !last_w3_blocks_w_down,
+                        "{label} T={t}: non-deferred W_down must not have last_w3 -> W_down edge"
+                    );
+                }
+            }
+        }
     }
 
     /// The masked prefill softmax skips the mask for the very rows the block selection writes
@@ -7327,7 +7733,7 @@ mod tests {
         let err = resolve_q4_precision(&cfg, &mut spec).unwrap_err();
         assert!(err.contains("routed MoE"), "{err}");
 
-        // Hybrid with no --fp8-act and absent default path -> succeeds with empty act (for Wave MME tile<=64)
+        // Hybrid with no --fp8-act and absent default path -> succeeds with empty act (for Wave MME tile<=2048)
         let mut cfg_no_act = EngineConfig::new(
             std::env::temp_dir().join(format!("gaudium_absent_model_{nanos}")),
             std::path::PathBuf::new(),
@@ -7463,9 +7869,46 @@ mod tests {
         }
         bh.check(&hybrid_lm8).unwrap();
 
-        // 4. HBM plan & MemReport conservation in Hybrid + --lm-head fp8 across tile=64, tile=2048, DFlash2, MTP
+        // 4. HBM plan & MemReport conservation in Hybrid + --lm-head fp8 across tile=64..2048, DFlash2, MTP.
+        //    With WAVE_FP8_MAX_T = 2048, every hybrid prefill tile up to 2048 lowers via FP8 Wave MME
+        //    with zero moe_hf8 and zero L*_EW_int_sa (so no --fp8-act table is required).
+        let ple_layers = validated_ple_layers(&hybrid_lm8).unwrap();
+        let ple_dim = hybrid_lm8.qwen4.as_ref().unwrap().ple_embed_dim;
         let (rep_bf16, tot_bf16) = hbm_plan_report_mme_wave(&bf16_spec, 253_952, 64, Q4PlanReportMode::Plain, None).unwrap();
-        for tile in [64u64, 2048] {
+        for tile in [64u64, 128, 256, 512, 1024, 2048] {
+            let built_hyb = Q4LoadGraphs::build(
+                &hybrid_lm8,
+                &ple_layers,
+                Some((&ple_layers, ple_dim)),
+                tile,
+                4096,
+                1,
+                true,
+                false,
+                false,
+                false,
+                true,
+                Q4LoadMode::Plain,
+                &[],
+                &[],
+            )
+            .unwrap();
+            assert!(built_hyb.tile_g.gdn.mme_wave(), "hybrid tile={tile}: gdn must use Wave MME");
+            assert!(built_hyb.tile_g.qsa.mme_wave(), "hybrid tile={tile}: qsa must use Wave MME");
+            assert_eq!(
+                built_hyb.tile_g.gdn.node_io_views().iter().filter(|n| n.guid == "moe_hf8").count(),
+                0,
+                "hybrid tile={tile}: gdn must emit zero moe_hf8"
+            );
+            assert_eq!(
+                built_hyb.tile_g.qsa.node_io_views().iter().filter(|n| n.guid == "moe_hf8").count(),
+                0,
+                "hybrid tile={tile}: qsa must emit zero moe_hf8"
+            );
+            assert!(
+                !built_hyb.plan.weights.keys().any(|k| k.ends_with("_EW_int_sa")),
+                "hybrid tile={tile}: Wave MME plan must omit EW_int_sa (zero --fp8-act needed)"
+            );
             let (rep, tot) = hbm_plan_report_mme_wave(
                 &hybrid_lm8,
                 253_952,

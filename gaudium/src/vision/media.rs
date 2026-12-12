@@ -227,6 +227,30 @@ pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
     (bits < 6).then_some(out)
 }
 
+/// Encodes `data` as standard RFC 4648 base64 with `=` padding.
+pub fn base64_encode(data: &[u8]) -> String {
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let v = (u32::from(c[0]) << 16)
+            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*c.get(2).unwrap_or(&0));
+        s.push(B64[(v >> 18) as usize] as char);
+        s.push(B64[((v >> 12) & 63) as usize] as char);
+        s.push(if c.len() > 1 {
+            B64[((v >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        s.push(if c.len() > 2 {
+            B64[(v & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    s
+}
+
 /// The bytes of a media reference. Only inline data is taken (`data:<type>;base64,<payload>`):
 /// the server fetches nothing unless the limits allow it, and has no fetcher.
 pub fn inline_bytes(url: &str, limits: &MediaLimits) -> Result<Vec<u8>, String> {
@@ -871,28 +895,8 @@ mod tests {
     use super::*;
     use crate::vision::test_util::qwen38_vision_spec;
 
-    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
     pub(crate) fn base64(data: &[u8]) -> String {
-        let mut s = String::new();
-        for c in data.chunks(3) {
-            let v = (u32::from(c[0]) << 16)
-                | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
-                | u32::from(*c.get(2).unwrap_or(&0));
-            s.push(B64[(v >> 18) as usize] as char);
-            s.push(B64[((v >> 12) & 63) as usize] as char);
-            s.push(if c.len() > 1 {
-                B64[((v >> 6) & 63) as usize] as char
-            } else {
-                '='
-            });
-            s.push(if c.len() > 2 {
-                B64[(v & 63) as usize] as char
-            } else {
-                '='
-            });
-        }
-        s
+        super::base64_encode(data)
     }
 
     /// Deterministic frame `k` of a synthetic video (the generator of the reference dumps).

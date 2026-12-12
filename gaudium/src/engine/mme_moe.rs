@@ -1,7 +1,7 @@
 //! Shared Wave MME routed-MoE graph builder and runtime (`G2CF_MME_INDIRECT_V1`, BF16 & FP8).
 //!
-//! Replaces both TPC indexed MoE (`gaudium_moe_idx_*`) and vendor `moe_bf16` / `moe_hf8` (for
-//! `T <= 64`) when `--mme-firmware` is active with `CAP_WAIT_VIRT_TPC_SOB`:
+//! Replaces both TPC indexed MoE (`gaudium_moe_idx_*`) and vendor `moe_bf16` (for `T <= 64`) /
+//! `moe_hf8` (for `T <= 2048`) when `--mme-firmware` is active with `CAP_WAIT_VIRT_TPC_SOB`:
 //! - On-card `gaudium_moe_wave_plan` (`_fp8`) packs the layer's `K * T` assignments into `<= S`
 //!   slots of capacity `C` and writes the layer's dynamic `u16` router entries directly into HBM.
 //! - Each wave runs `B <= 64` independent `gemm` W12 ops back-to-back -> fused
@@ -39,12 +39,14 @@ use crate::verified as v;
 /// (keeping `K=0`, batched, and speculative decode bit-identical on the same MME arithmetic),
 /// while wide BF16 prefill tiles (`T >= 128`, e.g. `T = 2048`) keep Habana's native `moe_bf16`.
 pub const WAVE_BF16_MAX_T: u64 = 64;
-/// Maximum batch width `T` lowered through FP8 Wave MME (`T <= 64`).
+/// Maximum batch width `T` lowered through FP8 Wave MME (`T <= 2048`).
 ///
-/// Covers single-token (`T=1`), speculative (`T=8`), batched (`T=2..32`), and small/medium prefill
-/// tiles where TPC FP8 dequantization is compute-bound, while wide FP8 prefill tiles (`T >= 128`,
-/// e.g. `T = 2048`) keep Habana's native `moe_hf8`.
-pub const WAVE_FP8_MAX_T: u64 = 64;
+/// Covers all single-token (`T=1`), speculative (`T=8`), batched (`T=2..32`), and full-ladder
+/// FP8 / `hybrid-moe-fp8` prefill tiles (`T=1..2048`), eliminating slow `moe_hf8` prefill
+/// compiles while keeping exact dynamic per-row FP8 scaling across every decode and prefill tile
+/// width. All 40 Qwen4 layers at `T = 2048` stay well within `WAVE_RTR_CAP_U16` (`65536`) under
+/// `arm_prefill_tile`'s disjoint per-layer `configure_relative` router layout (`~43.8K <= 65536`).
+pub const WAVE_FP8_MAX_T: u64 = 2048;
 /// Maximum slots per wave (Synapse `split(axis=2)` output limit = 64).
 pub const WAVE_MAX_SLOTS_PER_WAVE: u64 = 64;
 /// Maximum total slots supported by `moe_wave_gaudi2.c` (`__local__ int SLOT_EXP[512]`).
@@ -142,7 +144,7 @@ pub fn mme_wave_required_elfs(spec: &ModelSpec) -> &'static [&'static str] {
 }
 
 /// Returns `true` for recipe-fingerprint hash keys belonging exclusively to Wave MME kernels or
-/// `libgaudium_mme.so`. Non-Wave-MME graphs (such as wide `T = 2048` `moe_hf8`/`moe_bf16` prefill
+/// `libgaudium_mme.so`. Non-Wave-MME graphs (such as wide `T = 2048` BF16 `moe_bf16` prefill
 /// tiles, `head_t1`, and drafter graphs) omit these keys from their recipe cache fingerprint so
 /// enabling or updating Wave MME kernels preserves existing stock recipe caches.
 pub fn is_mme_wave_only_hash_key(key: &str) -> bool {
@@ -179,15 +181,17 @@ pub struct WaveGeometry {
     pub total_slots: u64,
 }
 
-/// Selects the per-slot row capacity ceiling for batch width `t`: `64` for `t < 2048` and `128`
-/// for `t >= 2048` (keeping `total_slots <= 384 <= 512` up to `T = 2048, K = 8, NE = 256` while
-/// filling Gaudi 2's `128x128` MME systolic tiles cleanly on wide prefill tiles).
-pub fn wave_max_slot_cap(t: u64) -> u64 {
-    if t >= 2048 {
-        128
-    } else {
-        64
-    }
+/// Selects the per-slot row capacity ceiling for batch width `t`: `64` across all `t <= 2048`.
+///
+/// Keeping `C = 64` at `T = 2048` (`K = 8, NE = 256` -> `req_slots = 508`, `n_waves = 8`,
+/// `total_slots = 512 <= WAVE_MAX_TOTAL_SLOTS`, `S * C = 32,768` vs `49,152` at `C = 128`):
+/// 1. Matches mean tokens/expert (`16,384 / 256 = 64.0`) and cuts `mw_gather`/`mw_comb` HBM
+///    traffic by 33% (`32,768` vs `49,152` padded rows);
+/// 2. Keeps each `W12.A` slice at `128 KiB` (HBM-backed, avoiding Synapse's 48 MiB SRAM eDMA
+///    prefetch that strips Wave 0 `W12[0]`'s direct `VIRTUAL_SOB_INDEX_TPC` wait `bm & 1`);
+/// 3. Keeps all 40 Qwen4 layers well inside `WAVE_RTR_CAP_U16 = 65,536` (`53,991 <= 65,536`).
+pub fn wave_max_slot_cap(_t: u64) -> u64 {
+    64
 }
 
 /// Computes the verified Wave MME slot geometry for `(k, t, ne)`, returning `None` if the
@@ -364,7 +368,7 @@ pub fn mme_wave_bf16_model_eligible(
 
 /// Model-level FP8 Wave MME eligibility: enables the shared control window iff every decode width
 /// `1..=max_decode_t` is eligible (guaranteeing zero fallback split between `K=0`, batched, and
-/// speculative decode; wider FP8 prefill tiles `T > WAVE_FP8_MAX_T` stay on native `moe_hf8`).
+/// speculative decode, and full-ladder FP8 / `hybrid-moe-fp8` prefill up to `WAVE_FP8_MAX_T = 2048`).
 pub fn mme_wave_fp8_model_eligible(
     spec: &ModelSpec,
     has_mme_fw: bool,
@@ -782,6 +786,74 @@ pub fn append_wave_moe_fp8(
     meta_layer_idx: u64,
     dense_mme_before: &[NodeId],
 ) -> NodeId {
+    append_wave_moe_fp8_with_mo(
+        gb,
+        spec,
+        h2,
+        rid,
+        rw,
+        sr,
+        wpfx,
+        lpfx,
+        t,
+        meta_layer_idx,
+        dense_mme_before,
+        |_, _| mo,
+    )
+}
+
+/// Like [`append_wave_moe_fp8`], but emits shared-expert `W_down` via `emit_mo(gb, &last_w3)`
+/// AFTER the last wave's `W3` GEMMs (with a `last_w3 -> W_down` control edge to keep Wave 0..W-1
+/// strictly contiguous for `recipe_map.rs`). Used when dense weights are FP8 (`gb.fp8_weights()`),
+/// where silicon A/B measurements showed deferring `fp8_gemm_bf16` `W_down` unlocks Wave 0 `W12`
+/// overlap (`-0.21` to `-0.36 ms/step` across `K=0..7`), whereas BF16 `W_down` in `hybrid-moe-fp8`
+/// already overlaps `mw_plan` + `mw_gather` and stays on [`append_wave_moe_fp8`].
+#[allow(clippy::too_many_arguments)]
+pub fn append_wave_moe_fp8_deferred(
+    gb: &mut GraphBuilder,
+    spec: &ModelSpec,
+    h2: TensorId,
+    rid: TensorId,
+    rw: TensorId,
+    sr: TensorId,
+    wpfx: &str,
+    lpfx: &str,
+    t: u64,
+    meta_layer_idx: u64,
+    dense_mme_before: &[NodeId],
+    emit_mo: impl FnOnce(&mut GraphBuilder, &[NodeId]) -> TensorId,
+) -> NodeId {
+    append_wave_moe_fp8_with_mo(
+        gb,
+        spec,
+        h2,
+        rid,
+        rw,
+        sr,
+        wpfx,
+        lpfx,
+        t,
+        meta_layer_idx,
+        dense_mme_before,
+        emit_mo,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_wave_moe_fp8_with_mo(
+    gb: &mut GraphBuilder,
+    spec: &ModelSpec,
+    h2: TensorId,
+    rid: TensorId,
+    rw: TensorId,
+    sr: TensorId,
+    wpfx: &str,
+    lpfx: &str,
+    t: u64,
+    meta_layer_idx: u64,
+    dense_mme_before: &[NodeId],
+    emit_mo: impl FnOnce(&mut GraphBuilder, &[NodeId]) -> TensorId,
+) -> NodeId {
     let hid = spec.hidden;
     let ne = spec.n_experts;
     let ek = spec.experts_per_tok;
@@ -848,12 +920,12 @@ pub fn append_wave_moe_fp8(
     );
 
     let wave0_deps = (!dense_mme_before.is_empty()).then_some(dense_mme_before);
-    let (yb2, as2) = if w == 1 {
+    let (yb2, as2, last_w3) = if w == 1 {
         let xg3 = gb.add_intermediate(format!("{lpfx}mw_xg3"), SynDataType::Fp8_143, &[hid, c, b]);
         gb.op_reshape(format!("{lpfx}mw_rxg"), xg8, xg3);
         let xs3 = gb.add_intermediate(format!("{lpfx}mw_xs3"), SynDataType::Float, &[1, c, b]);
         gb.op_reshape(format!("{lpfx}mw_rxs"), xs2, xs3);
-        let (yb3, as3, _) = append_single_wave_fp8(
+        let (yb3, as3, w3_nodes) = append_single_wave_fp8(
             gb,
             xg3,
             xs3,
@@ -873,7 +945,7 @@ pub fn append_wave_moe_fp8(
         gb.op_reshape(format!("{lpfx}mw_ryb"), yb3, yb2);
         let as2 = gb.add_intermediate(format!("{lpfx}mw_as2"), SynDataType::Float, &[1, s * c]);
         gb.op_reshape(format!("{lpfx}mw_ras"), as3, as2);
-        (yb2, as2)
+        (yb2, as2, w3_nodes)
     } else {
         let xg4 =
             gb.add_intermediate(format!("{lpfx}mw_xg4"), SynDataType::Fp8_143, &[hid, c, b, w]);
@@ -961,8 +1033,10 @@ pub fn append_wave_moe_fp8(
         gb.op_concat(format!("{lpfx}mw_cas4"), &as_w4, as_all4, 3);
         let as2 = gb.add_intermediate(format!("{lpfx}mw_as2"), SynDataType::Float, &[1, s * c]);
         gb.op_reshape(format!("{lpfx}mw_ras"), as_all4, as2);
-        (yb2, as2)
+        (yb2, as2, prev_w3)
     };
+
+    let mo = emit_mo(gb, &last_w3);
 
     gb.add_node(
         "gaudium_moe_wave_comb_fp8",
@@ -1970,7 +2044,7 @@ mod tests {
             (256, 64, 64, 5, 320),
             (512, 64, 64, 5, 320),
             (1024, 64, 64, 6, 384),
-            (2048, 128, 64, 6, 384),
+            (2048, 64, 64, 8, 512),
         ] {
             let g = wave_geometry(8, t, 256).expect("valid qwen4 width");
             assert_eq!(
@@ -2150,7 +2224,12 @@ mod tests {
         assert!(mme_wave_eligible(&spec, true, false, 1));
         assert!(mme_wave_eligible(&spec, true, false, WAVE_FP8_MAX_T));
         assert!(!mme_wave_eligible(&spec, true, false, WAVE_FP8_MAX_T + 1));
-        assert!(!mme_wave_eligible(&spec, true, false, 2048));
+        assert!(mme_wave_eligible(&spec, true, false, 128));
+        assert!(mme_wave_eligible(&spec, true, false, 256));
+        assert!(mme_wave_eligible(&spec, true, false, 512));
+        assert!(mme_wave_eligible(&spec, true, false, 1024));
+        assert!(mme_wave_eligible(&spec, true, false, 2048));
+        assert!(!mme_wave_eligible(&spec, true, false, 4096));
         assert!(!mme_wave_fp8_model_eligible(&spec, false, false, 1));
         assert!(!mme_wave_fp8_model_eligible(&spec, true, true, 1));
         assert_eq!(v::mw_expert_bytes(2048, 1024, true), 2048 * 1024);
@@ -2183,41 +2262,71 @@ mod tests {
     }
 
     #[test]
-    fn qwen4_wave_mme_fp8_graph_lowers_decode_and_small_prefill_only() {
-        let mut spec = qwen4_35b_spec();
-        spec.moe_routed = true;
-        spec.fp8_weights = true;
-        let g_small = crate::engine::qwen4::graphs::build_q4_prefill_gdn_layer_graph_mode(
-            &spec,
-            8,
-            false,
-            true,
-            &[],
-        );
-        assert!(g_small.mme_wave(), "T=8 FP8 prefill should use Wave MME");
-        assert!(g_small.recipe_name().ends_with("_mmew"));
-        assert!(g_small.find_persistent_tensor("mme_rtr_in").is_some());
-        assert!(g_small.find_persistent_tensor("L_mme_rtr").is_some());
-        assert!(g_small.find_persistent_tensor("L_EW12_s0").is_some());
-        assert!(g_small.find_persistent_tensor("L_EW12_scale").is_some());
-        assert!(g_small.find_persistent_tensor("L_EW3_s0").is_some());
-        assert!(g_small.find_persistent_tensor("L_EW3_scale").is_some());
-        let g_wide = crate::engine::qwen4::graphs::build_q4_prefill_gdn_layer_graph_mode(
-            &spec,
-            2048,
-            false,
-            true,
-            &[],
-        );
-        assert!(
-            !g_wide.mme_wave(),
-            "T=2048 FP8 prefill should stay on native moe_hf8"
-        );
-        assert!(!g_wide.recipe_name().ends_with("_mmew"));
+    fn qwen4_wave_mme_fp8_graph_lowers_decode_and_full_prefill_ladder() {
+        let mut fp8_spec = qwen4_35b_spec();
+        fp8_spec.moe_routed = true;
+        fp8_spec.fp8_weights = true;
+        fp8_spec.fp8_moe_experts = true;
 
-        // Non-Wave-MME recipes (e.g. T=2048 moe_hf8 and readout head) must keep identical
-        // fingerprints under the full production FP8 Wave MME hash list, while Wave MME recipes
-        // (T=8) must include every Wave ELF hash.
+        let mut hybrid_spec = qwen4_35b_spec();
+        hybrid_spec.moe_routed = true;
+        hybrid_spec.fp8_weights = false;
+        hybrid_spec.fp8_moe_experts = true;
+
+        for (label, spec, want_tag) in [
+            ("fp8", &fp8_spec, "_fp8_mmew"),
+            ("hybrid-moe-fp8", &hybrid_spec, "_hfp8_mmew"),
+        ] {
+            for &t in &[8u64, 64, 128, 256, 512, 1024, 2048] {
+                let geom = wave_geometry(spec.experts_per_tok, t, spec.n_experts).expect("geom");
+                assert!(geom.total_slots <= WAVE_MAX_TOTAL_SLOTS);
+                assert!(geom.total_slots * geom.c <= 65536);
+                assert!(geom.wave_slots <= WAVE_MAX_SLOTS_PER_WAVE);
+
+                let g_gdn = crate::engine::qwen4::graphs::build_q4_prefill_gdn_layer_graph_mode(
+                    spec, t, false, true, &[],
+                );
+                assert!(g_gdn.mme_wave(), "{label} T={t} GDN prefill should use Wave MME");
+                assert!(
+                    g_gdn.recipe_name().ends_with(want_tag),
+                    "{label} T={t} unexpected gdn name {}",
+                    g_gdn.recipe_name()
+                );
+                assert!(g_gdn.find_persistent_tensor("mme_rtr_in").is_some());
+                assert!(g_gdn.find_persistent_tensor("L_mme_rtr").is_some());
+                assert!(g_gdn.find_persistent_tensor("L_EW12_s0").is_some());
+                assert!(g_gdn.find_persistent_tensor("L_EW12_scale").is_some());
+                assert!(g_gdn.find_persistent_tensor("L_EW3_s0").is_some());
+                assert!(g_gdn.find_persistent_tensor("L_EW3_scale").is_some());
+                assert!(g_gdn.find_persistent_tensor("L_EW_int_sa").is_none());
+                let nodes = g_gdn.node_io_views();
+                assert_eq!(nodes.iter().filter(|n| n.guid == "moe_hf8").count(), 0);
+                assert_eq!(nodes.iter().filter(|n| n.guid == "gaudium_moe_wave_plan_fp8").count(), 1);
+                assert_eq!(nodes.iter().filter(|n| n.guid == "gaudium_moe_wave_gather_fp8").count(), 1);
+                assert_eq!(
+                    nodes.iter().filter(|n| n.guid == "gaudium_moe_wave_swiglu_fp8").count(),
+                    geom.n_waves as usize
+                );
+                assert_eq!(nodes.iter().filter(|n| n.guid == "gaudium_moe_wave_comb_fp8").count(), 1);
+
+                let g_qsa = crate::engine::qwen4::graphs::build_q4_prefill_qsa_layer_graph_mode(
+                    spec, t, 4096, 1, 4096, false, true, &[],
+                );
+                assert!(g_qsa.mme_wave(), "{label} T={t} QSA prefill should use Wave MME");
+                assert!(
+                    g_qsa.recipe_name().ends_with(want_tag),
+                    "{label} T={t} unexpected qsa name {}",
+                    g_qsa.recipe_name()
+                );
+                let qnodes = g_qsa.node_io_views();
+                assert_eq!(qnodes.iter().filter(|n| n.guid == "moe_hf8").count(), 0);
+            }
+        }
+        let spec = fp8_spec;
+
+        // Non-Wave-MME recipes (head_t1) must keep identical fingerprints under the full
+        // production FP8 Wave MME hash list, while Wave MME recipes (T=8 and T=2048) must
+        // include every Wave ELF hash.
         let prod_fp8_hashes: Vec<(String, String)> =
             crate::engine::qwen4::graphs::qwen4_required_elfs_for_mode(
                 &spec, None, true, true, false, false,
@@ -2230,42 +2339,339 @@ mod tests {
         for &k in mme_wave_required_elfs(&spec) {
             prod_fp8_wave_hashes.push((k.to_string(), format!("wave-{k}")));
         }
-        let g_wide_base = crate::engine::qwen4::graphs::build_q4_prefill_gdn_layer_graph_mode(
-            &spec,
-            2048,
-            false,
-            false,
-            &prod_fp8_hashes,
-        );
-        let g_wide_wave = crate::engine::qwen4::graphs::build_q4_prefill_gdn_layer_graph_mode(
-            &spec,
-            2048,
-            false,
-            true,
-            &prod_fp8_wave_hashes,
-        );
+        let g_head_base = crate::engine::qwen4::graphs::build_q4_head_t1_graph(&spec, &prod_fp8_hashes);
+        let g_head_wave =
+            crate::engine::qwen4::graphs::build_q4_head_t1_graph(&spec, &prod_fp8_wave_hashes);
         assert_eq!(
-            g_wide_base.fingerprint("syn-test"),
-            g_wide_wave.fingerprint("syn-test")
+            g_head_base.fingerprint("syn-test"),
+            g_head_wave.fingerprint("syn-test")
         );
-        let g_small_base = crate::engine::qwen4::graphs::build_q4_prefill_gdn_layer_graph_mode(
-            &spec,
-            8,
-            false,
-            true,
-            &prod_fp8_hashes,
-        );
-        let g_small_wave = crate::engine::qwen4::graphs::build_q4_prefill_gdn_layer_graph_mode(
-            &spec,
-            8,
-            false,
-            true,
-            &prod_fp8_wave_hashes,
-        );
-        assert_ne!(
-            g_small_base.fingerprint("syn-test"),
-            g_small_wave.fingerprint("syn-test")
-        );
+        for &t in &[8u64, 2048] {
+            let g_base = crate::engine::qwen4::graphs::build_q4_prefill_gdn_layer_graph_mode(
+                &spec, t, false, true, &prod_fp8_hashes,
+            );
+            let g_wave = crate::engine::qwen4::graphs::build_q4_prefill_gdn_layer_graph_mode(
+                &spec, t, false, true, &prod_fp8_wave_hashes,
+            );
+            assert_ne!(
+                g_base.fingerprint("syn-test"),
+                g_wave.fingerprint("syn-test"),
+                "T={t} FP8 Wave MME fingerprint must depend on Wave ELF hashes"
+            );
+        }
+    }
+
+    /// Host reference twin verifying that the SLM-tiled `mw_plan` / `mw_plan_fp8` chunking
+    /// (`t_blk_max = 512 / K`) produces bit-identical `(pos, slot_cnt, slot_exp)` to the
+    /// unchunked scalar assignment across edge-case `K`, `T`, `C`, `S`, and that the 256-byte
+    /// cache-line-aligned `rtr_out` writer never shares a 64-word cache line between scalar
+    /// D-cache (`s_i32_ld_g`/`s_i32_st_g`) and VPU `v_i32_st_tnsr` while matching exact u16 writes.
+    #[test]
+    fn mw_plan_slm_tiling_and_aligned_rtr_match_reference() {
+        fn plan_reference(
+            rid: &[i32],
+            k: usize,
+            t: usize,
+            ne: usize,
+            c: usize,
+            s_total: usize,
+        ) -> (Vec<i32>, Vec<i32>, Vec<i32>) {
+            let mut cur_slot = vec![-1i32; ne];
+            let mut slot_exp = vec![-1i32; s_total];
+            let mut slot_cnt = vec![0i32; s_total];
+            let mut pos = vec![0i32; k * t];
+            let mut used = 0usize;
+            for ti in 0..t {
+                for ki in 0..k {
+                    let mut e = rid[ti * k + ki];
+                    if e < 0 || (e as usize) >= ne {
+                        e = 0;
+                    }
+                    let eu = e as usize;
+                    let mut s = cur_slot[eu];
+                    if s < 0 || slot_cnt[s as usize] >= c as i32 {
+                        if used < s_total {
+                            s = used as i32;
+                            used += 1;
+                            cur_slot[eu] = s;
+                            slot_exp[s as usize] = e;
+                            slot_cnt[s as usize] = 0;
+                        } else {
+                            s = (s_total - 1) as i32;
+                        }
+                    }
+                    let su = s as usize;
+                    let mut r = slot_cnt[su];
+                    if r < c as i32 {
+                        slot_cnt[su] = r + 1;
+                    } else {
+                        r = (c - 1) as i32;
+                    }
+                    pos[ti * k + ki] = s * (c as i32) + r;
+                }
+            }
+            (pos, slot_cnt, slot_exp)
+        }
+
+        fn plan_slm_tiled(
+            rid: &[i32],
+            k: usize,
+            t: usize,
+            ne: usize,
+            c: usize,
+            s_total: usize,
+        ) -> (Vec<i32>, Vec<i32>, Vec<i32>) {
+            let mut cur_slot = vec![-1i32; ne];
+            let mut slot_exp = vec![-1i32; s_total];
+            let mut slot_cnt = vec![0i32; s_total];
+            let mut pos = vec![0i32; k * t];
+            let mut rid_loc = [0i32; 512];
+            let mut pos_loc = [0i32; 512];
+
+            if t == 1 && c >= 1 && k <= s_total {
+                for ki in 0..k {
+                    rid_loc[ki] = rid[ki];
+                }
+                for ki in 0..k {
+                    let mut e = rid_loc[ki];
+                    if e < 0 || (e as usize) >= ne {
+                        e = 0;
+                    }
+                    slot_exp[ki] = e;
+                    slot_cnt[ki] = 1;
+                    pos[ki] = (ki * c) as i32;
+                }
+                return (pos, slot_cnt, slot_exp);
+            }
+
+            let mut used = 0usize;
+            let t_blk_max = 512 / k;
+            assert!(t_blk_max >= 1 && t_blk_max * k <= 512);
+            let mut t0 = 0usize;
+            while t0 < t {
+                let n_rows = (t - t0).min(t_blk_max);
+                assert!(n_rows * k <= 512);
+                for dt in 0..n_rows {
+                    for ki in 0..k {
+                        rid_loc[dt * k + ki] = rid[(t0 + dt) * k + ki];
+                    }
+                }
+                for dt in 0..n_rows {
+                    for ki in 0..k {
+                        let mut e = rid_loc[dt * k + ki];
+                        if e < 0 || (e as usize) >= ne {
+                            e = 0;
+                        }
+                        let eu = e as usize;
+                        let mut s = cur_slot[eu];
+                        if s < 0 || slot_cnt[s as usize] >= c as i32 {
+                            if used < s_total {
+                                s = used as i32;
+                                used += 1;
+                                cur_slot[eu] = s;
+                                slot_exp[s as usize] = e;
+                                slot_cnt[s as usize] = 0;
+                            } else {
+                                s = (s_total - 1) as i32;
+                            }
+                        }
+                        let su = s as usize;
+                        let mut r = slot_cnt[su];
+                        if r < c as i32 {
+                            slot_cnt[su] = r + 1;
+                        } else {
+                            r = (c - 1) as i32;
+                        }
+                        pos_loc[dt * k + ki] = s * (c as i32) + r;
+                    }
+                }
+                for dt in 0..n_rows {
+                    for ki in 0..k {
+                        pos[(t0 + dt) * k + ki] = pos_loc[dt * k + ki];
+                    }
+                }
+                t0 += t_blk_max;
+            }
+            (pos, slot_cnt, slot_exp)
+        }
+
+        // Cover T=1..2048, K not dividing 512 (3, 10), K*T not multiple of 64/512, C=1/64/128, S<=512.
+        for &(k, t, ne) in &[
+            (8usize, 1usize, 256usize),
+            (8, 7, 256),
+            (3, 171, 64),
+            (10, 53, 128),
+            (8, 64, 256),
+            (8, 65, 256),
+            (8, 128, 256),
+            (8, 256, 256),
+            (8, 512, 256),
+            (8, 1024, 256),
+            (8, 2048, 256),
+            (16, 129, 256),
+        ] {
+            let geom = wave_geometry(k as u64, t as u64, ne as u64).expect("valid geom");
+            let (c, s_total) = (geom.c as usize, geom.total_slots as usize);
+            let mut rid = vec![0i32; k * t];
+            for ti in 0..t {
+                for ki in 0..k {
+                    rid[ti * k + ki] = if t == 1 {
+                        ((ki * 17 + 3) % ne) as i32
+                    } else if ki == 0 && ti % 3 != 0 {
+                        0
+                    } else {
+                        ((ti * 31 + ki * 13 + 7) % ne) as i32
+                    };
+                }
+            }
+            let r_ref = plan_reference(&rid, k, t, ne, c, s_total);
+            let r_slm = plan_slm_tiled(&rid, k, t, ne, c, s_total);
+            assert_eq!(r_slm, r_ref, "SLM-tiled mismatch for K={k} T={t} C={c} S={s_total}");
+            let total_rows: i32 = r_slm.1.iter().sum();
+            assert_eq!(total_rows, (k * t) as i32, "K={k} T={t}");
+            for &p in &r_slm.0 {
+                assert!(p >= 0 && (p as usize) < s_total * c);
+            }
+        }
+
+        // Verify 256-byte cache-line-aligned `contig_rtr` writer: exact u16 match AND zero
+        // 64-word cache line shared between scalar (`s_i32_ld_g`/`s_i32_st_g`) and VPU `v_i32_st_tnsr`.
+        for &(rtr_off, span) in &[
+            (0usize, 16usize),
+            (1, 16),
+            (19, 512),
+            (127, 256),
+            (128, 256),
+            (129, 257),
+            (1023, 768),
+            (1024, 768),
+            (1025, 769),
+            (43_000, 768),
+        ] {
+            let rtr_i32_cap = 32768usize;
+            let rtr_u16_cap = rtr_i32_cap * 2;
+            let mut rtr = vec![0xA55A_5AA5u32; rtr_i32_cap];
+            let mut scalar_cls = std::collections::BTreeSet::new();
+            let mut vpu_cls = std::collections::BTreeSet::new();
+            let head_wi: isize = if (rtr_off & 1) != 0 { (rtr_off >> 1) as isize } else { -1 };
+            let rtr_end = rtr_off + span;
+            let tail_wi: isize = if (rtr_end & 1) != 0 { ((rtr_end - 1) >> 1) as isize } else { -1 };
+            let head_cl = if head_wi >= 0 { head_wi >> 6 } else { -1 };
+            let tail_cl = if tail_wi >= 0 { tail_wi >> 6 } else { -1 };
+            let old_head = if head_wi >= 0 {
+                scalar_cls.insert(head_cl);
+                rtr[head_wi as usize]
+            } else {
+                0
+            };
+            let old_tail = if tail_wi >= 0 && tail_wi != head_wi {
+                scalar_cls.insert(tail_cl);
+                rtr[tail_wi as usize]
+            } else {
+                old_head
+            };
+
+            let mut cur_wi: isize = -1;
+            let mut cur_word = 0u32;
+            let mut cur_mask = 0i32;
+            let mut vec_base_wi: isize = -1;
+            let mut vec_n = 0usize;
+            let mut tail_buf = [0u32; 64];
+            let mut emit_word = |wi: isize, word: u32, mask: i32| {
+                let mut outw = word;
+                if mask != 3 {
+                    let old = if wi == head_wi {
+                        old_head
+                    } else if wi == tail_wi {
+                        old_tail
+                    } else {
+                        0
+                    };
+                    outw = if mask == 1 {
+                        (old & 0xFFFF_0000) | (word & 0x0000_FFFF)
+                    } else {
+                        (old & 0x0000_FFFF) | (word & 0xFFFF_0000)
+                    };
+                }
+                let cur_cl = wi >> 6;
+                let can_start_vec = vec_n == 0
+                    && (wi & 63) == 0
+                    && cur_cl != head_cl
+                    && cur_cl != tail_cl
+                    && (wi as usize) + 64 <= rtr_i32_cap;
+                if can_start_vec {
+                    vec_base_wi = wi;
+                }
+                if can_start_vec || (vec_n > 0 && wi == vec_base_wi + (vec_n as isize)) {
+                    tail_buf[vec_n] = outw;
+                    vec_n += 1;
+                    if vec_n == 64 {
+                        assert_eq!(vec_base_wi & 63, 0);
+                        vpu_cls.insert(vec_base_wi >> 6);
+                        for j in 0..64 {
+                            rtr[(vec_base_wi as usize) + j] = tail_buf[j];
+                        }
+                        vec_n = 0;
+                    }
+                } else {
+                    for j in 0..vec_n {
+                        let wj = (vec_base_wi as usize) + j;
+                        scalar_cls.insert((wj >> 6) as isize);
+                        rtr[wj] = tail_buf[j];
+                    }
+                    vec_n = 0;
+                    scalar_cls.insert(cur_cl);
+                    rtr[wi as usize] = outw;
+                }
+            };
+
+            for step in 0..span {
+                let idx = rtr_off + step;
+                assert!(idx < rtr_u16_cap);
+                let wi = (idx >> 1) as isize;
+                if wi != cur_wi {
+                    if cur_wi >= 0 && cur_mask != 0 {
+                        emit_word(cur_wi, cur_word, cur_mask);
+                    }
+                    cur_wi = wi;
+                    cur_word = 0;
+                    cur_mask = 0;
+                }
+                let v16 = ((step * 37 + 1) & 0xFFFF) as u32;
+                if (idx & 1) != 0 {
+                    cur_word = (cur_word & 0x0000_FFFF) | (v16 << 16);
+                    cur_mask |= 2;
+                } else {
+                    cur_word = (cur_word & 0xFFFF_0000) | v16;
+                    cur_mask |= 1;
+                }
+            }
+            if cur_wi >= 0 && cur_mask != 0 {
+                emit_word(cur_wi, cur_word, cur_mask);
+            }
+            for j in 0..vec_n {
+                let wj = (vec_base_wi as usize) + j;
+                scalar_cls.insert((wj >> 6) as isize);
+                rtr[wj] = tail_buf[j];
+            }
+
+            assert!(
+                scalar_cls.is_disjoint(&vpu_cls),
+                "off={rtr_off} span={span}: scalar and VPU touched same 256B cache line!"
+            );
+            for idx in (rtr_off.saturating_sub(8))..(rtr_end + 8).min(rtr_u16_cap) {
+                let w = rtr[idx >> 1];
+                let got = if (idx & 1) == 0 { (w & 0xFFFF) as u16 } else { (w >> 16) as u16 };
+                let want = if idx >= rtr_off && idx < rtr_end {
+                    (((idx - rtr_off) * 37 + 1) & 0xFFFF) as u16
+                } else if (idx & 1) == 0 {
+                    0x5AA5
+                } else {
+                    0xA55A
+                };
+                assert_eq!(got, want, "off={rtr_off} span={span} idx={idx}");
+            }
+        }
     }
 
     #[test]

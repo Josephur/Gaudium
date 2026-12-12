@@ -89,57 +89,170 @@ void main(tensor rid, tensor meta, tensor rtr_in,
     const int n_waves      = s_i32_ld_g(gen_addr(((int5){5, 0, 0, 0, 0}), meta));
     const int a12          = s_i32_ld_g(gen_addr(((int5){6, 0, 0, 0, 0}), meta));
     const int a3           = s_i32_ld_g(gen_addr(((int5){7, 0, 0, 0, 0}), meta));
-    const int rtr_u16_cap  = get_dim_size(rtr_out, 0) * 2;
+    const int rtr_u16_cap   = get_dim_size(rtr_out, 0) * 2;
     const int rtr_total_u16 = (wave_slots * (a12 + a3));
-    const int contig_rtr = (n_waves == 1) || (wave_stride == rtr_total_u16);
+    const int contig_rtr    = (n_waves == 1) || (wave_stride == rtr_total_u16);
+    const int64 lane        = (int64)read_lane_id_4b_b();
 
-    // Phase-separated fast path for K * T <= 512 (covers all T <= 64, K <= 8):
-    // 1) Read-only HBM phase: load all rid[] and at-most-2 odd boundary rtr_in words.
-    // 2) Pure SLM compute phase: assign slots with zero HBM traffic.
-    // 3) Write-only HBM phase: posted scalar stores for pos, slot_cnt, slot_exp, and rtr_out.
-    if (contig_rtr && K * T <= 512) {
-        const int rtr_span_u16 = n_waves * rtr_total_u16;
-        const int head_wi = (rtr_off >= 0 && rtr_off < rtr_u16_cap && (rtr_off & 1)) ? (rtr_off >> 1) : -1;
-        const int rtr_end = rtr_off + rtr_span_u16;
-        const int tail_u16 = rtr_end - 1;
-        const int tail_wi = (rtr_span_u16 > 0 && tail_u16 >= 0 && tail_u16 < rtr_u16_cap && (rtr_end & 1))
-                                ? (tail_u16 >> 1)
-                                : -1;
-        const unsigned int old_head =
-            (head_wi >= 0) ? (unsigned int)s_i32_ld_g(gen_addr(((int5){head_wi, 0, 0, 0, 0}), rtr_in)) : 0u;
-        const unsigned int old_tail =
-            (tail_wi >= 0 && tail_wi != head_wi)
-                ? (unsigned int)s_i32_ld_g(gen_addr(((int5){tail_wi, 0, 0, 0, 0}), rtr_in))
-                : old_head;
-
-        for (int t = 0; t < T; ++t) {
-            for (int k = 0; k < K; ++k) {
-                RID_LOC[t * K + k] = s_i32_ld_g(gen_addr(((int5){k, t, 0, 0, 0}), rid));
-            }
+    // Small single-wave decode has eight routes per token and one descriptor per
+    // slot in each projection. Keep the row-major first-use assignment, including
+    // the T=1 convention that every route owns a separate slot.
+    // TODO(rusty-bends-overhaul): every route owns a unique slot row and only the router slice changes.
+    if (K == 8 && T <= 8 && S_total == 8 * T && n_waves == 1 &&
+        wave_slots == S_total && a12 == 1 && a3 == 1 &&
+        rtr_off >= 0 && rtr_off <= rtr_u16_cap - 2 * S_total) {
+        const int first_word = rtr_off >> 1;
+        const int odd = rtr_off & 1;
+        const int last_word = first_word + S_total;
+        unsigned int carry = 0, tail = 0;
+        if (odd) {
+            carry = (unsigned int)s_i32_ld_g(gen_addr(((int5){first_word, 0, 0, 0, 0}), rtr_in)) & 0xffffu;
+            tail = (unsigned int)s_i32_ld_g(gen_addr(((int5){last_word, 0, 0, 0, 0}), rtr_in)) & 0xffff0000u;
         }
 
-        if (T == 1 && C >= 1 && K <= S_total) {
-            for (int k = 0; k < K; ++k) {
-                int e = RID_LOC[k];
+        // One token assigns the eight routes to eight independent slots, even for
+        // repeated experts. Emit both router projections while each pair is in registers.
+        if (T == 1 && C == 1) {
+            const int5 origin = {0, 0, 0, 0, 0};
+            v_i32_st_tnsr(origin, pos, lane);
+            v_i32_st_tnsr(origin, slot_cnt, (int64)1);
+#ifdef WAVE_PLAN_FP8
+            int64 e = v_i32_max_b(v_i32_ld_tnsr_b(origin, rid), 0);
+            v_i32_st_tnsr(origin, slot_exp, v_i32_sel_less_i32_b(e, NE, e, 0));
+#endif
+            unsigned int first_w3 = 0, carry3 = 0;
+            #pragma unroll
+            for (int k = 0; k < 8; k += 2) {
+                int a = s_i32_ld_g(gen_addr(((int5){k, 0, 0, 0, 0}), rid));
+                int b = s_i32_ld_g(gen_addr(((int5){k + 1, 0, 0, 0, 0}), rid));
+                if (a < 0 || a >= NE) a = 0;
+                if (b < 0 || b >= NE) b = 0;
+                const unsigned int a12_id = (unsigned)(tbl_w12_base + a) & 0xffffu;
+                const unsigned int b12_id = (unsigned)(tbl_w12_base + b) & 0xffffu;
+                const unsigned int a3_id = (unsigned)(tbl_w3_base + a) & 0xffffu;
+                const unsigned int b3_id = (unsigned)(tbl_w3_base + b) & 0xffffu;
+                const unsigned int w12 = odd ? carry | (a12_id << 16) : a12_id | (b12_id << 16);
+                const unsigned int w3 = odd ? carry3 | (a3_id << 16) : a3_id | (b3_id << 16);
+                const int wi = first_word + (k >> 1);
+                s_i32_st_g(gen_addr(((int5){wi, 0, 0, 0, 0}), rtr_out), (int)w12);
+                if (k == 0) first_w3 = w3;
+                else s_i32_st_g(gen_addr(((int5){wi + 4, 0, 0, 0, 0}), rtr_out), (int)w3);
+                carry = b12_id;
+                carry3 = b3_id;
+            }
+            if (odd) {
+                first_w3 |= carry;
+                s_i32_st_g(gen_addr(((int5){last_word, 0, 0, 0, 0}), rtr_out), (int)(tail | carry3));
+            }
+            s_i32_st_g(gen_addr(((int5){first_word + 4, 0, 0, 0, 0}), rtr_out), (int)first_w3);
+            return;
+        }
+
+        for (int t = 0; t < T; ++t) {
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                int e = s_i32_ld_g(gen_addr(((int5){k, t, 0, 0, 0}), rid));
                 if (e < 0 || e >= NE) e = 0;
-                SLOT_EXP[k] = e;
-                SLOT_CNT[k] = 1;
-                POS_LOC[k] = k * C;
+                RID_LOC[t * 8 + k] = e;
+                CUR_SLOT[e] = 0;
             }
-            for (int s = K; s < S_total; ++s) {
-                SLOT_EXP[s] = -1;
-                SLOT_CNT[s] = 0;
+        }
+        int used = 0;
+        int64 counts = 0;
+#ifdef WAVE_PLAN_FP8
+        int64 experts = -1;
+#endif
+        for (int t = 0; t < T; ++t) {
+            int64 positions = 0;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int e = RID_LOC[t * 8 + k];
+                const int state = CUR_SLOT[e];
+                int slot = state >> 8;
+                int row = state & 255;
+                if (T == 1 || row == 0 || row == C) {
+                    slot = used++;
+                    row = 0;
+                    SLOT_EXP[slot] = e;
+#ifdef WAVE_PLAN_FP8
+                    experts = v_i32_sel_eq_i32_b(lane, slot, e, experts);
+#endif
+                }
+                CUR_SLOT[e] = (slot << 8) | (row + 1);
+                counts = v_i32_sel_eq_i32_b(lane, slot, row + 1, counts);
+                positions = v_i32_sel_eq_i32_b(lane, k, slot * C + row, positions);
             }
-        } else {
-            for (int e = 0; e < NE; ++e) CUR_SLOT[e] = -1;
-            for (int s = 0; s < S_total; ++s) {
-                SLOT_EXP[s] = -1;
-                SLOT_CNT[s] = 0;
+            v_i32_st_tnsr(((int5){0, t, 0, 0, 0}), pos, positions);
+        }
+        v_i32_st_tnsr(((int5){0, 0, 0, 0, 0}), slot_cnt, counts);
+#ifdef WAVE_PLAN_FP8
+        v_i32_st_tnsr(((int5){0, 0, 0, 0, 0}), slot_exp, experts);
+#endif
+        // Scalar router stores share the cache domain of the two boundary reads.
+        // Carry the final W12 halfword into the first W3 word on an odd start.
+        int wi = first_word;
+        for (int phase = 0; phase < 2; ++phase) {
+            const int base = phase == 0 ? tbl_w12_base : tbl_w3_base;
+            for (int s = 0; s < S_total; s += 2) {
+                unsigned int a = s < used ? (unsigned int)(base + SLOT_EXP[s]) & 0xffffu : 0xffffu;
+                unsigned int b = s + 1 < used ? (unsigned int)(base + SLOT_EXP[s + 1]) & 0xffffu : 0xffffu;
+                unsigned int word = odd ? (carry | (a << 16)) : (a | (b << 16));
+                carry = b;
+                s_i32_st_g(gen_addr(((int5){wi, 0, 0, 0, 0}), rtr_out), (int)word);
+                ++wi;
             }
-            int used = 0;
-            for (int t = 0; t < T; ++t) {
+        }
+        if (odd)
+            s_i32_st_g(gen_addr(((int5){last_word, 0, 0, 0, 0}), rtr_out), (int)(tail | carry));
+        return;
+    }
+
+    // SLM-tiled phase-separated planner for all batch widths T = 1..65536 (K <= 16, NE <= 512, S <= 512):
+    //   - T == 1 decode fast path skips CUR_SLOT[0..NE] initialization.
+    //   - General path processes tokens in chunks of `t_blk_max = 512 / K` rows (`t_blk_max * K <= 512`):
+    //     (A) read-only HBM burst into RID_LOC[512] (sequential L0-cache hits, zero interleaved stores),
+    //     (B) pure SLM slot assignment into CUR_SLOT/SLOT_EXP/SLOT_CNT/POS_LOC[512],
+    //     (C) vectorized 256-byte VPU tensor stores (`v_i32_st_tnsr`) for `pos`.
+    //   - Followed by vectorized `slot_cnt`/`slot_exp` stores and vectorized 64-word `rtr_out` stores.
+    if (T == 1 && C >= 1 && K <= S_total) {
+        for (int k = 0; k < K; ++k) {
+            RID_LOC[k] = s_i32_ld_g(gen_addr(((int5){k, 0, 0, 0, 0}), rid));
+        }
+        int64 pv = 0;
+        for (int k = 0; k < K; ++k) {
+            int e = RID_LOC[k];
+            if (e < 0 || e >= NE) e = 0;
+            SLOT_EXP[k] = e;
+            SLOT_CNT[k] = 1;
+            pv = v_i32_sel_eq_i32_b(lane, k, k * C, pv);
+        }
+        for (int s = K; s < S_total; ++s) {
+            SLOT_EXP[s] = -1;
+            SLOT_CNT[s] = 0;
+        }
+        v_i32_st_tnsr(((int5){0, 0, 0, 0, 0}), pos, pv);
+    } else {
+        for (int e = 0; e < NE; ++e) CUR_SLOT[e] = -1;
+        for (int s = 0; s < S_total; ++s) {
+            SLOT_EXP[s] = -1;
+            SLOT_CNT[s] = 0;
+        }
+        int used = 0;
+        const int t_blk_max = (K > 0) ? (512 / K) : 1;
+        for (int t0 = 0; t0 < T; t0 += t_blk_max) {
+            const int t_end = (t0 + t_blk_max < T) ? (t0 + t_blk_max) : T;
+            const int n_rows = t_end - t0;
+
+            for (int dt = 0; dt < n_rows; ++dt) {
+                const int t = t0 + dt;
                 for (int k = 0; k < K; ++k) {
-                    int e = RID_LOC[t * K + k];
+                    RID_LOC[dt * K + k] = s_i32_ld_g(gen_addr(((int5){k, t, 0, 0, 0}), rid));
+                }
+            }
+
+            for (int dt = 0; dt < n_rows; ++dt) {
+                for (int k = 0; k < K; ++k) {
+                    int e = RID_LOC[dt * K + k];
                     if (e < 0 || e >= NE) e = 0;
                     int s = CUR_SLOT[e];
                     if (s < 0 || SLOT_CNT[s] >= C) {
@@ -155,39 +268,61 @@ void main(tensor rid, tensor meta, tensor rtr_in,
                     int r = SLOT_CNT[s];
                     if (r < C) SLOT_CNT[s] = r + 1;
                     else r = C - 1;
-                    POS_LOC[t * K + k] = s * C + r;
+                    POS_LOC[dt * K + k] = s * C + r;
                 }
             }
-        }
 
-        // Write-only phase (vectorized 256-byte VPU tensor stores for pos, slot_cnt, slot_exp,
-        // and every full 64-word owned chunk of rtr_out; scalar only for < 64-word rtr_out tails).
-        const int64 lane = (int64)read_lane_id_4b_b();
-        for (int t = 0; t < T; ++t) {
-            int64 pv = 0;
-            for (int k = 0; k < K; ++k) {
-                pv = v_i32_sel_eq_i32_b(lane, k, POS_LOC[t * K + k], pv);
+            for (int dt = 0; dt < n_rows; ++dt) {
+                int64 pv = 0;
+                for (int k = 0; k < K; ++k) {
+                    pv = v_i32_sel_eq_i32_b(lane, k, POS_LOC[dt * K + k], pv);
+                }
+                v_i32_st_tnsr(((int5){0, t0 + dt, 0, 0, 0}), pos, pv);
             }
-            v_i32_st_tnsr(((int5){0, t, 0, 0, 0}), pos, pv);
         }
-        for (int s0 = 0; s0 < S_total; s0 += 64) {
-            int64 cv = 0;
+    }
+
+    // Vectorized 256-byte VPU tensor stores for `slot_cnt` (and `slot_exp` for FP8).
+    for (int s0 = 0; s0 < S_total; s0 += 64) {
+        int64 cv = 0;
 #ifdef WAVE_PLAN_FP8
-            int64 ev = 0;
+        int64 ev = 0;
 #endif
-            const int lim = (s0 + 64 < S_total) ? 64 : (S_total - s0);
-            for (int j = 0; j < lim; ++j) {
-                cv = v_i32_sel_eq_i32_b(lane, j, SLOT_CNT[s0 + j], cv);
+        const int lim = (s0 + 64 < S_total) ? 64 : (S_total - s0);
+        for (int j = 0; j < lim; ++j) {
+            cv = v_i32_sel_eq_i32_b(lane, j, SLOT_CNT[s0 + j], cv);
 #ifdef WAVE_PLAN_FP8
-                ev = v_i32_sel_eq_i32_b(lane, j, SLOT_EXP[s0 + j], ev);
-#endif
-            }
-            v_i32_st_tnsr(((int5){s0, 0, 0, 0, 0}), slot_cnt, cv);
-#ifdef WAVE_PLAN_FP8
-            v_i32_st_tnsr(((int5){s0, 0, 0, 0, 0}), slot_exp, ev);
+            ev = v_i32_sel_eq_i32_b(lane, j, SLOT_EXP[s0 + j], ev);
 #endif
         }
-        // Pack router u32 words sequentially into 64-word vectors when owned span >= 64 words.
+        v_i32_st_tnsr(((int5){s0, 0, 0, 0, 0}), slot_cnt, cv);
+#ifdef WAVE_PLAN_FP8
+        v_i32_st_tnsr(((int5){s0, 0, 0, 0, 0}), slot_exp, ev);
+#endif
+    }
+
+    if (contig_rtr) {
+        // Read at-most-2 odd boundary words from `rtr_in` before streaming vectorized stores.
+        const int rtr_span_u16 = n_waves * rtr_total_u16;
+        const int head_wi = (rtr_off >= 0 && rtr_off < rtr_u16_cap && (rtr_off & 1)) ? (rtr_off >> 1) : -1;
+        const int rtr_end = rtr_off + rtr_span_u16;
+        const int tail_u16 = rtr_end - 1;
+        const int tail_wi = (rtr_span_u16 > 0 && tail_u16 >= 0 && tail_u16 < rtr_u16_cap && (rtr_end & 1))
+                                ? (tail_u16 >> 1)
+                                : -1;
+        const unsigned int old_head =
+            (head_wi >= 0) ? (unsigned int)s_i32_ld_g(gen_addr(((int5){head_wi, 0, 0, 0, 0}), rtr_in)) : 0u;
+        const unsigned int old_tail =
+            (tail_wi >= 0 && tail_wi != head_wi)
+                ? (unsigned int)s_i32_ld_g(gen_addr(((int5){tail_wi, 0, 0, 0, 0}), rtr_in))
+                : old_head;
+
+        // Pack router u32 words sequentially into 64-word (256-byte) cache-line-aligned VPU tensor
+        // stores strictly disjoint from odd RMW boundary cache lines (`head_wi`/`tail_wi`), so no
+        // 256-byte cache line is ever shared between scalar D-cache (`s_i32_ld_g`/`s_i32_st_g`)
+        // and VPU `v_i32_st_tnsr`.
+        const int head_cl = (head_wi >= 0) ? (head_wi >> 6) : -1;
+        const int tail_cl = (tail_wi >= 0) ? (tail_wi >> 6) : -1;
         int cur_wi = -1;
         unsigned int cur_word = 0u;
         int cur_mask = 0;
@@ -218,17 +353,29 @@ void main(tensor rid, tensor meta, tensor rtr_in,
                                             ? ((old & 0xFFFF0000u) | (cur_word & 0x0000FFFFu))
                                             : ((old & 0x0000FFFFu) | (cur_word & 0xFFFF0000u));
                                     }
-                                    if (vec_n == 0) vec_base_wi = cur_wi;
-                                    if (cur_wi == vec_base_wi + vec_n) {
+                                    const int cur_cl = cur_wi >> 6;
+                                    const int can_start_vec =
+                                        (vec_n == 0) && ((cur_wi & 63) == 0) &&
+                                        (cur_cl != head_cl) && (cur_cl != tail_cl) &&
+                                        (cur_wi + 64 <= rtr_i32_cap);
+                                    if (can_start_vec) {
+                                        vec_base_wi = cur_wi;
+                                    }
+                                    if (can_start_vec || (vec_n > 0 && cur_wi == vec_base_wi + vec_n)) {
                                         vec_w = v_i32_sel_eq_i32_b(lane, vec_n, (int)outw, vec_w);
                                         RTR_TAIL[vec_n] = (int)outw;
                                         vec_n++;
-                                        if (vec_n == 64 && vec_base_wi + 64 <= rtr_i32_cap) {
+                                        if (vec_n == 64) {
                                             v_i32_st_tnsr(((int5){vec_base_wi, 0, 0, 0, 0}), rtr_out, vec_w);
                                             vec_n = 0;
                                             vec_w = 0;
                                         }
                                     } else {
+                                        for (int j = 0; j < vec_n; ++j) {
+                                            s_i32_st_g(gen_addr(((int5){vec_base_wi + j, 0, 0, 0, 0}), rtr_out), RTR_TAIL[j]);
+                                        }
+                                        vec_n = 0;
+                                        vec_w = 0;
                                         s_i32_st_g(gen_addr(((int5){cur_wi, 0, 0, 0, 0}), rtr_out), (int)outw);
                                     }
                                 }
@@ -259,16 +406,27 @@ void main(tensor rid, tensor meta, tensor rtr_in,
                     ? ((old & 0xFFFF0000u) | (cur_word & 0x0000FFFFu))
                     : ((old & 0x0000FFFFu) | (cur_word & 0xFFFF0000u));
             }
-            if (vec_n == 0) vec_base_wi = cur_wi;
-            if (cur_wi == vec_base_wi + vec_n) {
+            const int cur_cl = cur_wi >> 6;
+            const int can_start_vec =
+                (vec_n == 0) && ((cur_wi & 63) == 0) &&
+                (cur_cl != head_cl) && (cur_cl != tail_cl) &&
+                (cur_wi + 64 <= rtr_i32_cap);
+            if (can_start_vec) {
+                vec_base_wi = cur_wi;
+            }
+            if (can_start_vec || (vec_n > 0 && cur_wi == vec_base_wi + vec_n)) {
                 vec_w = v_i32_sel_eq_i32_b(lane, vec_n, (int)outw, vec_w);
                 RTR_TAIL[vec_n] = (int)outw;
                 vec_n++;
-                if (vec_n == 64 && vec_base_wi + 64 <= rtr_i32_cap) {
+                if (vec_n == 64) {
                     v_i32_st_tnsr(((int5){vec_base_wi, 0, 0, 0, 0}), rtr_out, vec_w);
                     vec_n = 0;
                 }
             } else {
+                for (int j = 0; j < vec_n; ++j) {
+                    s_i32_st_g(gen_addr(((int5){vec_base_wi + j, 0, 0, 0, 0}), rtr_out), RTR_TAIL[j]);
+                }
+                vec_n = 0;
                 s_i32_st_g(gen_addr(((int5){cur_wi, 0, 0, 0, 0}), rtr_out), (int)outw);
             }
         }
@@ -276,35 +434,6 @@ void main(tensor rid, tensor meta, tensor rtr_in,
             s_i32_st_g(gen_addr(((int5){vec_base_wi + j, 0, 0, 0, 0}), rtr_out), RTR_TAIL[j]);
         }
         return;
-    }
-
-    for (int e = 0; e < NE; ++e) CUR_SLOT[e] = -1;
-    for (int s = 0; s < S_total; ++s) {
-        SLOT_EXP[s] = -1;
-        SLOT_CNT[s] = 0;
-    }
-
-    int used = 0;
-    for (int t = 0; t < T; ++t) {
-        for (int k = 0; k < K; ++k) {
-            int e = s_i32_ld_g(gen_addr(((int5){k, t, 0, 0, 0}), rid));
-            if (e < 0 || e >= NE) e = 0;
-            int s = CUR_SLOT[e];
-            if (s < 0 || SLOT_CNT[s] >= C) {
-                if (used < S_total) {
-                    s = used++;
-                    CUR_SLOT[e] = s;
-                    SLOT_EXP[s] = e;
-                    SLOT_CNT[s] = 0;
-                } else {
-                    s = S_total - 1;
-                }
-            }
-            int r = SLOT_CNT[s];
-            if (r < C) SLOT_CNT[s] = r + 1;
-            else r = C - 1;
-            s_i32_st_g(gen_addr(((int5){k, t, 0, 0, 0}), pos), s * C + r);
-        }
     }
 
     int cur_wi = -1;
@@ -328,13 +457,6 @@ void main(tensor rid, tensor meta, tensor rtr_in,
         }
     }
     rtr_flush(rtr_in, rtr_out, cur_wi, cur_word, cur_mask);
-
-    for (int s = 0; s < S_total; ++s) {
-        s_i32_st_g(gen_addr(((int5){s, 0, 0, 0, 0}), slot_cnt), SLOT_CNT[s]);
-#ifdef WAVE_PLAN_FP8
-        s_i32_st_g(gen_addr(((int5){s, 0, 0, 0, 0}), slot_exp), SLOT_EXP[s]);
-#endif
-    }
 }
 
 #elif defined(WAVE_SWIGLU)

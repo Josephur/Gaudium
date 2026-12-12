@@ -186,6 +186,8 @@ $(KDIR)/gdn_postb_gaudi2.o: $(TPC_SRC)/gdn_postb_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/attn_softmax_chunkxs_gaudi2.o: $(TPC_SRC)/attn_softmax_chunk_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DFASTEXP -DSTAGE -x c++ -c $(notdir $<) -o $@
+$(KDIR)/attn_softmax_pack_gaudi2.o: $(TPC_SRC)/attn_softmax_chunk_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DPACKED -DFASTEXP -DSTAGE -x c++ -c $(notdir $<) -o $@
 $(KDIR)/samp_bmax_gaudi2.o: $(TPC_SRC)/samp_gaudi2.c $(TPC_SRC)/samp_noise.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DSAMP_BMAX -x c++ -c $(notdir $<) -o $@
 $(KDIR)/samp_init_gaudi2.o: $(TPC_SRC)/samp_gaudi2.c $(TPC_SRC)/samp_noise.h | $(KDIR)
@@ -228,6 +230,7 @@ KERNEL_OBJS := $(KDIR)/gdn_f32_gaudi2.o \
   $(KDIR)/attn_softmax_gaudi2.o \
   $(KDIR)/attn_post_gaudi2.o \
   $(KDIR)/attn_softmax_chunk_gaudi2.o \
+  $(KDIR)/attn_softmax_pack_gaudi2.o \
   $(KDIR)/attn_combine_gaudi2.o \
   $(KDIR)/attn_post_f32_gaudi2.o \
   $(KDIR)/attn_softmax_fresh_gaudi2.o \
@@ -338,6 +341,7 @@ KERNEL_ASMS := $(KDIR)/accept_e_gaudi2.asm \
   $(KDIR)/attn_softmax_chunkx_gaudi2.asm \
   $(KDIR)/attn_softmax_fresh_gaudi2.asm \
   $(KDIR)/attn_softmax_gaudi2.asm \
+  $(KDIR)/attn_softmax_pack_gaudi2.asm \
   $(KDIR)/cert_compact_gaudi2.asm \
   $(KDIR)/cert_final_gaudi2.asm \
   $(KDIR)/cert_hq_gaudi2.asm \
@@ -464,7 +468,7 @@ $(foreach sh,$(ATT_SHAPES),$(foreach k,$(ATT_VARIANT_KERNELS),$(eval $(call SHAP
 # head, full RoPE, no output gate). ATT128_SHAPES <tag>:<NKV>:<GQ> builds prep / tree prep / post per head-count shape (env.sh exports
 # GAUDIUM_A128<K>_<TAG>_ELF: keep the two lists in step); the combine depends on the head width only. bf16 KV only.
 ATT128_SHAPES := g8q4:8:4
-ATT128_VARIANT_KERNELS := attn128_prep:attn_prep_gaudi2.c: attn128_prept:attn_prep_gaudi2.c:-DTREE attn128_post:attn_post_f32_gaudi2.c:
+ATT128_VARIANT_KERNELS := attn128_prep:attn_prep_gaudi2.c: attn128_prepp:attn_prep_gaudi2.c:-DPACKED attn128_prept:attn_prep_gaudi2.c:-DTREE attn128_post:attn_post_f32_gaudi2.c:
 $(foreach sh,$(ATT128_SHAPES),$(foreach k,$(ATT128_VARIANT_KERNELS),$(eval $(call SHAPE_VARIANT_RULE,$(word 1,$(subst :, ,$(k))),$(word 2,$(subst :, ,$(k))),$(word 3,$(subst :, ,$(k))),$(word 1,$(subst :, ,$(sh))),-DATT_DH=128 -DATT_NKV=$(word 2,$(subst :, ,$(sh))) -DATT_GQ=$(word 3,$(subst :, ,$(sh)))))))
 $(KDIR)/attn128_combine_gaudi2.o: $(TPC_SRC)/attn_combine_gaudi2.c $(TPC_SRC)/attn_shape.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DATT_DH=128 -x c++ -c $(notdir $<) -o $@
@@ -493,7 +497,7 @@ KERNEL_OBJS += $(KDIR)/moe_routesg_gaudi2.o $(KDIR)/moe_act_gaudi2.o
 KERNEL_ASMS += $(KDIR)/moe_routesg_gaudi2.asm $(KDIR)/moe_act_gaudi2.asm
 
 # ---- qwen4_exp (Qwen3.8-Flash-Next): hyper-connections and the n-gram (PLE) layer ----
-Q4X_KERNELS := hc_norm hc_mix hc_combine ple_gate ple_conv ple_sync
+Q4X_KERNELS := hc_norm hc_mix hc_combine ple_gather ple_gate ple_conv ple_sync
 define Q4X_RULE
 $$(KDIR)/$(1)_gaudi2.o: $$(TPC_SRC)/$(1)_gaudi2.c | $$(KDIR)
 	cd $$(TPC_SRC) && $$(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(1)_gaudi2.c -o $$@
@@ -695,9 +699,24 @@ $(KDIR)/add_norm_fp8y_gaudi2.o: $(TPC_SRC)/add_norm_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DFP8_OUT -DWRITE_Y -x c++ -c $(notdir $<) -o $@
 $(KDIR)/attn_post_f32_fp8_gaudi2.o: $(TPC_SRC)/attn_post_f32_gaudi2.c $(TPC_SRC)/attn_shape.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DFP8_OUT -x c++ -c $(notdir $<) -o $@
+$(KDIR)/attn_post_f32_fp8_g2q8_gaudi2.o: $(TPC_SRC)/attn_post_f32_gaudi2.c $(TPC_SRC)/attn_shape.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DFP8_OUT -DATT_NKV=2 -DATT_GQ=8 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/gdn_postd_fp8_gaudi2.o: $(TPC_SRC)/gdn_post_gaudi2.c $(TPC_SRC)/gdn_shape.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DDECODE -DFP8_OUT -x c++ -c $(notdir $<) -o $@
-KERNEL_OBJS += $(KDIR)/add_norm_fp8_gaudi2.o $(KDIR)/add_norm_fp8y_gaudi2.o $(KDIR)/attn_post_f32_fp8_gaudi2.o $(KDIR)/gdn_postd_fp8_gaudi2.o
+$(KDIR)/gdn_postd_fp8_k16r2_gaudi2.o: $(TPC_SRC)/gdn_post_gaudi2.c $(TPC_SRC)/gdn_shape.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DDECODE -DFP8_OUT -DGDN_HK=16 -DGDN_REP=2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/gdn_postd_fp8_k16r2s_gaudi2.o: $(TPC_SRC)/gdn_post_gaudi2.c $(TPC_SRC)/gdn_shape.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DDECODE -DFP8_OUT -DGATE_SIGMOID -DGDN_HK=16 -DGDN_REP=2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/moe_act_fp8_gaudi2.o: $(TPC_SRC)/moe_act_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DFP8_FUSED -x c++ -c $(notdir $<) -o $@
+$(KDIR)/hc_combine_fp8_gaudi2.o: $(TPC_SRC)/hc_combine_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DFP8_SCALE -x c++ -c $(notdir $<) -o $@
+$(KDIR)/hc_comb_norm_fp8_gaudi2.o: $(TPC_SRC)/hc_comb_norm_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DFP8_SCALE -x c++ -c $(notdir $<) -o $@
+KERNEL_OBJS += $(KDIR)/add_norm_fp8_gaudi2.o $(KDIR)/add_norm_fp8y_gaudi2.o \
+  $(KDIR)/attn_post_f32_fp8_gaudi2.o $(KDIR)/attn_post_f32_fp8_g2q8_gaudi2.o \
+  $(KDIR)/gdn_postd_fp8_gaudi2.o $(KDIR)/gdn_postd_fp8_k16r2_gaudi2.o $(KDIR)/gdn_postd_fp8_k16r2s_gaudi2.o \
+  $(KDIR)/moe_act_fp8_gaudi2.o $(KDIR)/hc_combine_fp8_gaudi2.o $(KDIR)/hc_comb_norm_fp8_gaudi2.o
 # ---- DFlash2 16Q/2KV (g2q8) drafter head-geometry builds (Qwen4-35B-A3B-Dflash2)
 $(KDIR)/df_attn_prep_g2q8_gaudi2.o: $(TPC_SRC)/df_attn_prep_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DDF_NQ=16 -DDF_GQ=8 -x c++ -c $(notdir $<) -o $@

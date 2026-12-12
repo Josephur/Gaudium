@@ -330,6 +330,16 @@ fn every_live_engine_runs_the_shared_taps_or_is_pending() {
                 .unwrap_or_else(|e| panic!("live engine `{module}`: read {}: {e}", child_path.display()));
             src.push_str(&text);
         }
+        if module == "embed" {
+            // Embedding models only run prefill/pooling forward passes with no decode steps or
+            // KV-step taps; verify they fail closed or record multi-model opt-out via NIC options.
+            assert!(
+                src.contains("nic::options::untapped_reason"),
+                "live engine `{module}` ({}) has no decode taps and must reject NIC tap flags via nic::options::untapped_reason",
+                src_path.display()
+            );
+            continue;
+        }
         let tapped = src.contains("insight::Taps");
         if pending.contains(module.as_str()) {
             assert!(!tapped, "live engine `{module}` runs the shared taps: take it off engine::insight::PENDING");

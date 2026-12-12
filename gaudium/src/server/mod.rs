@@ -74,6 +74,7 @@ mod choices;
 pub use choices::{DEFAULT_MAX_CHOICES, MAX_CHOICES};
 mod completion;
 mod conn;
+mod embeddings;
 pub mod file_store;
 mod files;
 mod insight;
@@ -169,6 +170,9 @@ pub struct ServerConfig {
     /// (`engine/mock.rs`) at this many tokens a second; `None`: the real engines.
     pub mock_engine: Option<f64>,
     pub idle_park_secs: u64,
+    /// Minimum seconds a loaded model remains resident before a request for another model may
+    /// swap it out (`--switch-hold`, `0` = off; capped at [`MAX_SWITCH_HOLD_SECS`]).
+    pub switch_hold_secs: u64,
     /// Card-queue settings file (`queue.conf`), re-read on every turn decision; missing = defaults.
     pub queue_config: Option<PathBuf>,
     /// Membership in the card queue (`--card-queue`): the server queues for the card like any
@@ -231,6 +235,7 @@ pub struct ServerConfig {
     /// `max-age` of the Strict-Transport-Security header of responses over TLS, in seconds
     /// (`--hsts-max-age`; 0 tells browsers to forget an earlier one).
     pub hsts_max_age: u64,
+    pub ple_tier: Option<crate::engine::qwen4_ple_tier::PleTier>,
     /// Budget of the host-RAM tier of prefix reuse in bytes (`--cache-ram`): `None` = a share
     /// of the host memory available at start, `Some(0)` = off.
     pub cache_ram_bytes: Option<u64>,
@@ -259,7 +264,16 @@ pub struct ServerConfig {
     /// The repetition guard (`--loop-guard`, `loop_guard.rs`): a reply that repeats a passage
     /// over and over is cut. On by default; a request may set its own (`gaudium_loop_guard`).
     pub loop_guard: loop_guard::Config,
+    /// Packed sequence batch budget in tokens for embedding models (`--embed-batch`, `0` = default 512).
+    pub embed_batch: u64,
+    /// Embedding pooling override (`--pooling`: `last`, `mean`, or `cls`); `None` = model default.
+    pub pooling: Option<crate::model_spec::PoolingType>,
+    /// Serve all configured models as embedding models (`--embeddings`).
+    pub embeddings: bool,
 }
+
+/// Largest accepted `--switch-hold` duration in seconds (24 hours; avoids `Instant` overflow).
+pub const MAX_SWITCH_HOLD_SECS: u64 = 86_400;
 
 /// Token ids an own-MTP drafter reads out per draft (the old engine's measured default: the same
 /// acceptance as the full vocabulary at about 1 ms less per launch).
@@ -268,6 +282,7 @@ const OWN_MTP_DRAFT_VOCAB: u64 = 98_304;
 /// Optional per-model run configuration (speculative drafter, FP8 tables).
 #[derive(Debug, Clone)]
 pub struct ModelRunOptions {
+    pub ple_tier: Option<crate::engine::qwen4_ple_tier::PleTier>,
     /// Drafter checkpoint: enables speculative decoding for this model.
     pub draft_model: Option<PathBuf>,
     /// Weight precision instead of the automatic one (`fp8` quantises a BF16 checkpoint at
@@ -306,11 +321,20 @@ pub struct ModelRunOptions {
     pub kv_dtype: Option<crate::verified::KvDtype>,
     /// [kv8] The K/V calibration of an FP8 K/V load (`None`: the model's default table).
     pub kv_scales: Option<PathBuf>,
+    /// Packed sequence batch budget for this embedding model (`--embed-batch <id=N>`).
+    pub embed_batch: Option<u64>,
+    /// Pooling strategy override for this embedding model (`--pooling <id=p>`).
+    pub pooling: Option<crate::model_spec::PoolingType>,
+    /// Concurrent slots / parallel lanes for this model (`--parallel <id=N>`).
+    pub parallel: Option<u64>,
+    /// Minimum residency before a request for another model may swap this model out (`--switch-hold <id=secs>`).
+    pub switch_hold_secs: Option<u64>,
 }
 
 impl Default for ModelRunOptions {
     fn default() -> Self {
         Self {
+            ple_tier: None,
             draft_model: None,
             precision: None,
             lm_head: None,
@@ -328,6 +352,10 @@ impl Default for ModelRunOptions {
             effort_levels: None,
             kv_dtype: None,
             kv_scales: None,
+            embed_batch: None,
+            pooling: None,
+            parallel: None,
+            switch_hold_secs: None,
         }
     }
 }
@@ -360,6 +388,16 @@ struct RegisteredModel {
     audio: Option<audio_in::AudioServe>,
     /// Lanes the model is served with (`--parallel`; 1 = one request at a time).
     lanes: usize,
+    /// Model text resource handle (GGUF or tokenizer config side files).
+    text: ModelText,
+    /// Whether this model serves embeddings (`/v1/embeddings`).
+    is_embedding: bool,
+    /// Resolved packed token batch budget for embedding requests.
+    embed_batch: u64,
+    /// Resolved default pooling strategy for embedding requests.
+    pooling: crate::model_spec::PoolingType,
+    /// Minimum residency before a request for another model may swap this model out.
+    switch_hold: Duration,
 }
 
 /// Sampler settings a request falls back to (temperature, top-k, top-p).
@@ -589,14 +627,24 @@ struct AppState {
     turn: turn_prefill::TurnPrefill,
     /// Shared Gaudi 2 VDEC / CPU media decode runtime and verified split buffer/slot pool.
     media: Mutex<crate::media::MediaRuntime>,
+    /// Per-model dynamic batching queue for `/v1/embeddings` requests.
+    embeds: embeddings::EmbedHub,
 }
 
 impl AppState {
-    /// The model loaded and ready on the card, if any.
-    fn ready_model(&self) -> Option<usize> {
-        match self.slot.lock().unwrap().lifecycle {
-            Lifecycle::Ready(i) => Some(i),
-            _ => None,
+    /// Snapshot of the currently resident model and its active switch-hold deadline.
+    fn resident_state(&self) -> ResidentState {
+        let s = self.slot.lock().unwrap();
+        let Lifecycle::Ready(i) = s.lifecycle else {
+            return ResidentState::unheld(None);
+        };
+        let hold = self.models.get(i).map_or(Duration::ZERO, |m| m.switch_hold);
+        let hold_until = (!hold.is_zero())
+            .then(|| s.since.checked_add(hold))
+            .flatten();
+        ResidentState {
+            ready: Some(i),
+            hold_until,
         }
     }
 
@@ -865,6 +913,14 @@ impl AppState {
         let state_str = s.lifecycle.as_str();
         let detail = s.detail.clone();
         let hold = s.hold;
+        let switch_hold_left_s = match s.lifecycle {
+            Lifecycle::Ready(r) => {
+                let hold = self.models.get(r).map_or(Duration::ZERO, |m| m.switch_hold);
+                let rem = hold.saturating_sub(s.since.elapsed());
+                u64::try_from(rem.as_millis().saturating_add(999) / 1000).unwrap_or(u64::MAX)
+            }
+            _ => 0,
+        };
         let admin_parked = s.admin_parked;
         let switches = s.switches;
         let last_switch_s = s.last_switch_s;
@@ -896,13 +952,14 @@ impl AppState {
             };
             let is_res = s.resident_idx == Some(i) && matches!(s.lifecycle, Lifecycle::Ready(_));
             models_arr.push_str(&format!(
-                "{{\"id\":{},\"state\":{},\"resident\":{},\"running\":{},\"waiting\":{},\"n_ctx\":{},\"vision\":{},\"speculative\":{},\"precision\":{},\"greedy\":{},\"sampled\":{},\"selectable\":{}}}",
+                "{{\"id\":{},\"state\":{},\"resident\":{},\"running\":{},\"waiting\":{},\"n_ctx\":{},\"switch_hold_s\":{},\"vision\":{},\"speculative\":{},\"precision\":{},\"greedy\":{},\"sampled\":{},\"selectable\":{}}}",
                 jq(&m.id),
                 jq(mstate),
                 is_res,
                 if is_res { active_reqs } else { 0 },
                 s.waiting.get(i).copied().unwrap_or(0),
                 m.max_ctx,
+                m.switch_hold.as_secs(),
                 m.vision.is_some(),
                 per_model[i].0,
                 jq(per_model[i].1),
@@ -977,7 +1034,7 @@ impl AppState {
              \"idle_release_s\":{},\"idle_park_s\":{},\
              \"expected_ready_s\":{expected_ready},\"last_warmup_s\":{warmup_val},\"last_start_to_ready_s\":{warmup_val},\
              \"last_error\":{},\"info\":{info},\
-             \"hold\":{hold},\"admin_parked\":{admin_parked},\"running\":{active_reqs},\"residency\":\"swap\",\"resident\":{},\
+             \"hold\":{hold},\"switch_hold_left_s\":{switch_hold_left_s},\"admin_parked\":{admin_parked},\"running\":{active_reqs},\"residency\":\"swap\",\"resident\":{},\
              \"switching_to\":{},\"switches\":{switches},\"last_switch_s\":{},\"models\":{models_arr},\
              \"card\":{{\"owner\":{owner},\"holder\":{card_holder_str},\"waiting_jobs\":{waiting_jobs}}}{card_queue}}}",
             jq(state_str),
@@ -1130,6 +1187,11 @@ impl AppState {
             m.spec.n_layers,
             m.spec.hidden,
         );
+        out.push_str(&format!(
+            ",\"embedding\":{},\"pooling\":{}",
+            m.is_embedding,
+            jq(m.pooling.as_str())
+        ));
         if let Some(d) = &facts.drafter {
             out.push_str(&format!(",\"drafter\":{}", jq(&d.kind)));
         }
@@ -1233,6 +1295,13 @@ impl AppState {
         );
         // the repetition guard as the server runs it (a request may set its own)
         out.push_str(&format!(",\"loop_guard\":{}", self.cfg.loop_guard.props_json()));
+        if m.is_embedding {
+            out.push_str(&format!(
+                ",\"embedding\":true,\"pooling\":{},\"embed_batch\":{}",
+                jq(m.pooling.as_str()),
+                m.embed_batch
+            ));
+        }
         // (only a server with a feature on the NIC cores says so: nothing is added without one)
         out.push_str(&insight::props_member(self.insight_off(idx).as_deref(), &self.models[idx].id, self.models[idx].spec.family));
         // (only a server started with --ghost-drafts says so: nothing is added without it)
@@ -1539,6 +1608,7 @@ impl AppState {
             cq.end_load(true);
         }
         self.publish_engine_event();
+        self.turns.wake();
         if self.cfg.verbose {
             eprintln!("[server] model '{}' ready on Gaudi 2 in {:.2}s", m.id, dt);
         }
@@ -1565,6 +1635,7 @@ impl AppState {
             cq.end_load(false);
         }
         self.publish_engine_event();
+        self.turns.wake();
         e
     }
 
@@ -1589,6 +1660,7 @@ impl AppState {
             cq.teardown_failed(full);
         }
         self.publish_engine_event();
+        self.turns.wake();
     }
 
     /// Drops `eng`, checks any recorded device teardown status (`synStreamSynchronize`,
@@ -1641,10 +1713,12 @@ impl AppState {
                 if let Some(cq) = &self.card {
                     cq.released_engine(&why);
                 }
+                self.turns.wake();
                 why
             }
             Err(td_why) => {
                 crate::hostmem::trim_allocator_heap();
+                self.turns.wake();
                 td_why
             }
         }
@@ -1773,6 +1847,7 @@ impl AppState {
             }
         }
         self.publish_engine_event();
+        self.turns.wake();
         if had_engine && self.cfg.verbose {
             eprintln!("[server] card released ({reason})");
         }
@@ -1882,6 +1957,38 @@ fn served_lanes(cfg: &ServerConfig, id: &str, spec: &ModelSpec) -> (usize, Optio
     served_lanes_with_opts(cfg, id, spec, &step_opts)
 }
 
+/// Resolved anti-thrash switch hold for model `id`.
+fn switch_hold_of(cfg: &ServerConfig, id: &str) -> Duration {
+    let secs = cfg
+        .per_model
+        .iter()
+        .find(|(k, _)| k == id)
+        .and_then(|(_, o)| o.switch_hold_secs)
+        .unwrap_or(cfg.switch_hold_secs)
+        .min(MAX_SWITCH_HOLD_SECS);
+    Duration::from_secs(secs)
+}
+
+/// Resolved embedding settings for model `id`: `(is_embedding, embed_batch, pooling)`.
+fn embed_settings_of(
+    cfg: &ServerConfig,
+    id: &str,
+    spec: &ModelSpec,
+) -> Result<(bool, u64, crate::model_spec::PoolingType), String> {
+    let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
+    let is_embedding = spec.is_embedding || cfg.embeddings;
+    let raw_batch = own.and_then(|o| o.embed_batch).unwrap_or(cfg.embed_batch);
+    let embed_batch = crate::engine::embed::normalize_embed_batch(raw_batch)?;
+    let asked_pooling = own.and_then(|o| o.pooling).or(cfg.pooling);
+    if asked_pooling.is_some() && !is_embedding {
+        return Err(format!(
+            "model '{id}': --pooling requires an embedding model (or --embeddings)"
+        ));
+    }
+    let pooling = asked_pooling.unwrap_or(spec.pooling);
+    Ok((is_embedding, embed_batch, pooling))
+}
+
 fn served_lanes_with_opts(
     cfg: &ServerConfig,
     id: &str,
@@ -1889,22 +1996,29 @@ fn served_lanes_with_opts(
     step_opts: &crate::engine::step_opts::StepOpts,
 ) -> (usize, Option<&'static str>) {
     use crate::verified::{ln_lanes_ok, ln_served_lanes};
-    let method = planned_drafter_of(cfg, id).and_then(|(dir, kind, _)| planned_method(kind, dir));
-    // Inkling 2 MTP does not use DeltaNet verify forms, so bypass `step_opts.gdn_verify`;
-    // Gemma 4 uses checkpoint verify.
-    let verify = match spec.family {
-        ModelFamily::Inkling2 => crate::engine::step_opts::GdnVerify::Replay,
-        ModelFamily::Gemma4 => crate::engine::step_opts::GdnVerify::Checkpoint,
-        _ => crate::engine::lane_verify(step_opts, cfg.parallel),
-    };
-    let draft_kind = method.as_ref().map(|m| m.lane_kind());
-    let drafter = crate::engine::lane_drafter(draft_kind, verify);
     let defaults = ModelRunOptions::default();
     let own = cfg
         .per_model
         .iter()
         .find(|(k, _)| k == id)
         .map_or(&defaults, |(_, o)| o);
+    let parallel = own.parallel.unwrap_or(cfg.parallel);
+    if embed_settings_of(cfg, id, spec).is_ok_and(|(is_emb, _, _)| is_emb) {
+        return (
+            parallel.clamp(1, crate::engine::MAX_EMBED_LANES) as usize,
+            None,
+        );
+    }
+    let method = planned_drafter_of(cfg, id).and_then(|(dir, kind, _)| planned_method(kind, dir));
+    // Inkling 2 MTP does not use DeltaNet verify forms, so bypass `step_opts.gdn_verify`;
+    // Gemma 4 uses checkpoint verify.
+    let verify = match spec.family {
+        ModelFamily::Inkling2 => crate::engine::step_opts::GdnVerify::Replay,
+        ModelFamily::Gemma4 => crate::engine::step_opts::GdnVerify::Checkpoint,
+        _ => crate::engine::lane_verify(step_opts, parallel),
+    };
+    let draft_kind = method.as_ref().map(|m| m.lane_kind());
+    let drafter = crate::engine::lane_drafter(draft_kind, verify);
     let form = own.moe_form.unwrap_or(crate::verified::IkMoeForm::IkMoeAuto);
     let (step_prefill, verify_check, dump_on, mtp_dump_on) = if spec.family == ModelFamily::Inkling2 {
         (
@@ -1956,11 +2070,11 @@ fn served_lanes_with_opts(
     }
     // (the server never calibrates)
     let n = ln_served_lanes(
-        cfg.parallel,
+        parallel,
         crate::engine::MAX_LANES,
         ln_lanes_ok(engine_ok, drafter, false),
     ) as usize;
-    let why = (cfg.parallel > 1 && n <= 1).then_some(
+    let why = (parallel > 1 && n <= 1).then_some(
         if spec.family == ModelFamily::Inkling2
             && crate::verified::ikl_single_stream_only(
                 false,
@@ -1995,9 +2109,14 @@ fn served_lanes_with_opts(
 fn lanes_of(cfg: &ServerConfig, id: &str, spec: &ModelSpec) -> usize {
     let (n, why) = served_lanes(cfg, id, spec);
     if let Some(why) = why {
+        let parallel = cfg
+            .per_model
+            .iter()
+            .find(|(k, _)| k == id)
+            .and_then(|(_, o)| o.parallel)
+            .unwrap_or(cfg.parallel);
         eprintln!(
-            "[server] model '{id}': served with one lane (--parallel {}: {why})",
-            cfg.parallel
+            "[server] model '{id}': served with one lane (--parallel {parallel}: {why})",
         );
     }
     n
@@ -2130,6 +2249,29 @@ fn template_family(family: ModelFamily) -> &'static str {
 /// The context the served model `id` runs at: `--max-ctx` (or the model's own `--model-ctx`) in
 /// whole KV chunks, clamped to the model's own limit.
 fn served_max_ctx(cfg: &ServerConfig, id: &str, dir: &Path) -> u64 {
+    if let Ok(mt) = ModelText::open(dir) {
+        if let Ok(spec) = mt.spec() {
+            if let Ok((true, embed_batch, _)) = embed_settings_of(cfg, id, &spec) {
+                let own_ctx = cfg
+                    .per_model
+                    .iter()
+                    .find(|(k, _)| k == id)
+                    .and_then(|(_, o)| o.max_ctx);
+                let asked = own_ctx.unwrap_or(cfg.max_ctx);
+                let cap_pos = mt.max_positions();
+                let clamped = cap_pos.map_or(asked, |mp| asked.min(mp));
+                return if clamped > embed_batch {
+                    let up = crate::verified::align_up(clamped, KV_CHUNK);
+                    match cap_pos {
+                        Some(mp) if mp >= KV_CHUNK => up.min((mp / KV_CHUNK) * KV_CHUNK),
+                        _ => up,
+                    }
+                } else {
+                    clamped.max(crate::engine::embed::MIN_EMBED_BATCH)
+                };
+            }
+        }
+    }
     let max_ctx = crate::verified::align_up(cfg.max_ctx.max(KV_CHUNK), KV_CHUNK);
     crate::engine::clamp_ctx_to_model(
         cfg.per_model
@@ -2181,6 +2323,13 @@ fn vision_plan_of(
     }
     if own_patches.is_none() && own_device.is_none() && !cfg.vision {
         return None;
+    }
+    if let Ok(mt) = ModelText::open(dir) {
+        if let Ok(spec) = mt.spec() {
+            if embed_settings_of(cfg, id, &spec).is_ok_and(|(is_emb, _, _)| is_emb) {
+                return None;
+            }
+        }
     }
     // vision: a checkpoint with a tower, or a GGUF model with a projector file beside it
     let spec = crate::vision::model_with_tower(dir)?;
@@ -2314,10 +2463,26 @@ fn engine_config_of(
     qcfg.verbose = cfg.verbose;
     qcfg.step.profile = cfg.profile.clone();
     qcfg.prefix_slots = cfg.prefix_slots;
+    qcfg.prefix_ram_reservation = cfg.cache_ram_bytes;
+    qcfg.ple_tier = cfg
+        .per_model
+        .iter()
+        .find(|(k, _)| k == id)
+        .and_then(|(_, opts)| opts.ple_tier)
+        .or(cfg.ple_tier);
     let spec = ModelText::open(dir).and_then(|t| t.spec()).ok();
     qcfg.lanes = spec
         .as_ref()
         .map_or(1, |s| served_lanes(cfg, id, s).0 as u64);
+    if let Some(s) = &spec {
+        if let Ok((is_emb, eb, pool)) = embed_settings_of(cfg, id, s) {
+            qcfg.embed_mode = is_emb;
+            qcfg.embed_batch = eb;
+            if is_emb {
+                qcfg.embed_pooling = Some(pool);
+            }
+        }
+    }
     let is_inkling2 = spec
         .as_ref()
         .is_some_and(|s| s.family == ModelFamily::Inkling2);
@@ -2773,7 +2938,17 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
                 a.budget.request_tokens,
             );
         }
+        let (is_embedding, embed_batch, pooling) = embed_settings_of(&cfg, &entry.id, &spec)?;
         let lanes = lanes_of(&cfg, &entry.id, &spec);
+        let switch_hold = switch_hold_of(&cfg, &entry.id);
+        if !switch_hold.is_zero() {
+            eprintln!(
+                "[server] model '{}': switch hold {}s (minimum residency before another model may swap it out)",
+                entry.id,
+                switch_hold.as_secs()
+            );
+        }
+        let n_ctx_train = text.max_positions();
         models.push(RegisteredModel {
             id: entry.id.clone(),
             dir: entry.dir.clone(),
@@ -2793,9 +2968,14 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
                 .chat_template_source()
                 .map(|t| crate::tokenizer::gemma4_template_closes_thought(&t))
                 .unwrap_or(false),
-            n_ctx_train: text.max_positions(),
+            n_ctx_train,
             audio,
             lanes,
+            text,
+            is_embedding,
+            embed_batch,
+            pooling,
+            switch_hold,
         });
     }
 
@@ -2894,6 +3074,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
         stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
         responses: response_store::ResponseStore::new(cfg.response_store),
         media: Mutex::new(media_rt),
+        embeds: embeddings::EmbedHub::new(n_models),
     });
     if cfg.card_queue.is_some() {
         // the queue's holder record and log are the queue's own: the live record writes neither
@@ -2975,12 +3156,13 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
                 }
                 thread::sleep(every);
                 let verdict = || {
-                    let (active, admitted, hold, idle_s, lifecycle_state) = {
+                    let embed_sessions = st.embeds.sessions();
+                    let (_active, admitted, hold, idle_s, lifecycle_state) = {
                         let s = st.slot.lock().unwrap();
                         (
-                            s.active_requests,
+                            s.active_requests + embed_sessions,
                             // admitted requests that wait for their turn run next: busy, too
-                            s.active_requests + s.waiting.iter().sum::<u64>(),
+                            s.active_requests + s.waiting.iter().sum::<u64>() + embed_sessions,
                             s.hold,
                             s.last_activity.elapsed().as_secs(),
                             s.lifecycle.as_card_state(),
@@ -2991,7 +3173,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
                         Some(cq) => cq.idle_verdict(admitted, hold, idle_s),
                         None => {
                             let facts = IdleFacts {
-                                active,
+                                active: admitted,
                                 hold,
                                 idle_s,
                                 ..IdleFacts::default()
@@ -3613,6 +3795,9 @@ fn handle_request(state: Arc<AppState>, mut stream: Conn, loopback: bool) {
         ("POST", "/v1/chat/completions/control") => handle_chat_control(&state, &req, &mut stream),
         ("POST", "/v1/chat/completions") | ("POST", "/chat/completions") => {
             handle_chat_completions(&state, &req, &mut stream);
+        }
+        ("POST", "/v1/embeddings") | ("POST", "/embeddings") => {
+            embeddings::handle_embeddings(&state, &req, &mut stream);
         }
         ("POST", "/v1/messages") => handle_messages(&state, &req, &mut stream),
         ("POST", "/completion") => handle_completions(&state, &req, &mut stream, true),
@@ -4275,6 +4460,33 @@ struct TurnWaiter {
     skips: u32,
 }
 
+/// Snapshot of the currently resident model and its active anti-thrash switch-hold deadline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ResidentState {
+    ready: Option<usize>,
+    hold_until: Option<Instant>,
+}
+
+impl ResidentState {
+    fn unheld(ready: Option<usize>) -> Self {
+        Self {
+            ready,
+            hold_until: None,
+        }
+    }
+
+    // TODO(rusty-bends-overhaul): prove hold_remaining is Some(>0) iff ready.is_some() and now < hold_until.
+    fn hold_remaining(&self, now: Instant) -> Option<Duration> {
+        let _ = self.ready?;
+        let until = self.hold_until?;
+        until.checked_duration_since(now).filter(|d| !d.is_zero())
+    }
+
+    fn is_held_for(&self, model: usize, now: Instant) -> bool {
+        self.ready == Some(model) && self.hold_remaining(now).is_some()
+    }
+}
+
 /// May no request pass `w` over any more (the verified `turn_due`)?
 fn waiter_due(w: &TurnWaiter, now: Instant, lim: TurnLimits) -> bool {
     let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
@@ -4286,18 +4498,37 @@ fn waiter_due(w: &TurnWaiter, now: Instant, lim: TurnLimits) -> bool {
     )
 }
 
+/// The waiter that gets the card next, honoring any active anti-thrash switch hold.
+// TODO(rusty-bends-overhaul): prove that while hold_remaining(now).is_some() for ready == Some(r),
+// only waiters with w.model == r can be selected (in arrival order), never a different model,
+// and once now >= hold_until, standard verified turn_rank resumes without starving non-resident waiters.
+fn next_turn_with_hold(
+    waiting: &[TurnWaiter],
+    resident: ResidentState,
+    now: Instant,
+    lim: TurnLimits,
+) -> Option<usize> {
+    if let Some(r) = resident.ready {
+        if resident.hold_remaining(now).is_some() {
+            return waiting.iter().position(|w| w.model == r);
+        }
+    }
+    crate::core::lanes::next_turn_of(
+        waiting
+            .iter()
+            .map(|w| (waiter_due(w, now, lim), resident.ready == Some(w.model))),
+    )
+}
+
 /// The waiter that gets the card next: its position in `waiting` (arrival order).
+#[cfg(test)]
 fn next_turn(
     waiting: &[TurnWaiter],
     ready: Option<usize>,
     now: Instant,
     lim: TurnLimits,
 ) -> Option<usize> {
-    crate::core::lanes::next_turn_of(
-        waiting
-            .iter()
-            .map(|w| (waiter_due(w, now, lim), ready == Some(w.model))),
-    )
+    next_turn_with_hold(waiting, ResidentState::unheld(ready), now, lim)
 }
 
 /// Holding the card: dropping it hands the card to the next waiter.
@@ -4329,15 +4560,29 @@ impl TurnQueue {
     fn acquire_unless(
         &self,
         model: usize,
-        ready: impl Fn() -> Option<usize>,
+        resident: impl Fn() -> ResidentState,
         limits: impl Fn() -> TurnLimits,
         gone: impl Fn() -> bool,
     ) -> Option<Turn<'_>> {
-        self.wait_turn(model, Instant::now(), ready, limits, gone)
+        self.wait_turn(model, Instant::now(), resident, limits, gone)
+    }
+
+    /// [`Self::acquire`] for a waiter that has waited since `since` (a lane/embed session queues at
+    /// its oldest request's arrival), leaving the queue cleanly if `gone` returns true.
+    fn acquire_from_unless(
+        &self,
+        model: usize,
+        since: Instant,
+        resident: impl Fn() -> ResidentState,
+        limits: impl Fn() -> TurnLimits,
+        gone: impl Fn() -> bool,
+    ) -> Option<Turn<'_>> {
+        self.wait_turn(model, since, resident, limits, gone)
     }
 
     /// [`Self::acquire`] for a waiter that has waited since `since` (a lane session queues at its
     /// oldest request's arrival): it takes its place in arrival order.
+    #[cfg(test)]
     fn acquire_from(
         &self,
         model: usize,
@@ -4345,8 +4590,14 @@ impl TurnQueue {
         ready: impl Fn() -> Option<usize>,
         limits: impl Fn() -> TurnLimits,
     ) -> Turn<'_> {
-        self.wait_turn(model, since, ready, limits, || false)
-            .expect("a waiter that never gives up gets its turn")
+        self.wait_turn(
+            model,
+            since,
+            || ResidentState::unheld(ready()),
+            limits,
+            || false,
+        )
+        .expect("a waiter that never gives up gets its turn")
     }
 
     /// Wakes every waiter, so one whose request was cancelled leaves the queue now.
@@ -4358,7 +4609,7 @@ impl TurnQueue {
         &self,
         model: usize,
         since: Instant,
-        ready: impl Fn() -> Option<usize>,
+        resident: impl Fn() -> ResidentState,
         limits: impl Fn() -> TurnLimits,
         gone: impl Fn() -> bool,
     ) -> Option<Turn<'_>> {
@@ -4383,8 +4634,10 @@ impl TurnQueue {
                 self.cv.notify_all();
                 return None;
             }
+            let now = Instant::now();
+            let res = resident();
             if !st.busy {
-                if let Some(pos) = next_turn(&st.waiting, ready(), Instant::now(), limits()) {
+                if let Some(pos) = next_turn_with_hold(&st.waiting, res, now, limits()) {
                     if st.waiting[pos].id == id {
                         // the waiters it takes the card before, that arrived first, were passed
                         // over once more (the verified rule a lane session's admissions use)
@@ -4402,14 +4655,27 @@ impl TurnQueue {
                     }
                 }
             }
-            // a timed wait, so a waiter that becomes due by waiting is noticed without a release
-            st = self.cv.wait_timeout(st, Duration::from_secs(1)).unwrap().0;
+            // Wake on the earlier of 1s (cancellation/limit polling) or active hold expiry.
+            let wait = match res.hold_remaining(now) {
+                Some(rem) if rem < Duration::from_secs(1) => rem,
+                _ => Duration::from_secs(1),
+            };
+            st = self.cv.wait_timeout(st, wait).unwrap().0;
         }
     }
 
     /// An arrival on the clock the verified turn rules compare (ns since the queue began).
     fn clock(&self, t: Instant) -> u64 {
         u64::try_from(t.saturating_duration_since(self.epoch).as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    /// [lanes] Would admitting a request for `model` that arrived at `since` pass over a waiter
+    /// whose turn is due? Never blocks while `model` is actively held by its switch hold.
+    fn blocks_for(&self, model: usize, since: Instant, resident: ResidentState, lim: TurnLimits) -> bool {
+        if resident.is_held_for(model, Instant::now()) {
+            return false;
+        }
+        self.blocks(since, lim)
     }
 
     /// [lanes] Would admitting a request that arrived at `since` pass over a waiter whose turn
@@ -4498,9 +4764,18 @@ fn drive_lanes(state: Arc<AppState>, idx: usize) {
         // queued at the arrival of the oldest request it serves, so a session that handed the
         // card back keeps its requests' place in line
         let since = state.lanes.oldest(idx).unwrap_or_else(Instant::now);
-        let turn = state
-            .turns
-            .acquire_from(idx, since, || state.ready_model(), limits);
+        let Some(turn) = state.turns.acquire_from_unless(
+            idx,
+            since,
+            || state.resident_state(),
+            limits,
+            || !state.lanes.drop_cancelled(idx),
+        ) else {
+            if state.lanes.end_if_empty(idx) {
+                return;
+            }
+            continue;
+        };
         // a member of the card queue stops waiting once no lane request waits any more
         let gave_up = std::cell::Cell::new(false);
         let cancelled = || {
@@ -4561,7 +4836,9 @@ fn drive_lanes(state: Arc<AppState>, idx: usize) {
         }));
         // the queue settings are read once per turn, like the turn queue's own
         let lim = limits();
-        feed.blocks = Some(Box::new(move |since| st.turns.blocks(since, lim)));
+        feed.blocks = Some(Box::new(move |since| {
+            st.turns.blocks_for(idx, since, st.resident_state(), lim)
+        }));
         feed.on_admit = Some(Box::new(move |since| st.turns.passed_over(since)));
         // the session's requests read the engine's profile block (HBM flow, step split) here:
         // the engine is on this thread, not theirs
@@ -5154,6 +5431,12 @@ fn handle_messages_count(state: &AppState, req: &HttpRequest, stream: &mut Conn)
             // the MCP servers' tools are part of the prompt: they are listed for the count too
             let _tools = tool_loop::open_server_tools(state, caller, &val, &mut t)?;
             let m = &state.models[state.find_model(t.chat.get("model").and_then(|v| v.as_str()))];
+            if m.is_embedding {
+                return Err(tool_loop::Refused::from(format!(
+                    "model '{}' is an embedding model; use /v1/embeddings",
+                    m.id
+                )));
+            }
             let p = prepare_prompt(state.cfg.a2ui, m, &t.chat)?;
             Ok(tokenize_prompt_with_media(m, &p, false, Some(&state.media))
                 .map(|(ids, _, _)| ids.len())?)
@@ -5562,6 +5845,17 @@ fn run_chat(
     let begun = rounds.as_deref().and_then(|r| r.sink.clone());
     let idx = state.find_model(val.get("model").and_then(|v| v.as_str()));
     let m = &state.models[idx];
+    if m.is_embedding {
+        refuse(
+            api,
+            stream,
+            begun.as_ref(),
+            400,
+            "invalid_request_error",
+            &format!("model '{}' is an embedding model; use /v1/embeddings", m.id),
+        );
+        return;
+    }
     let prompt = match prepare_prompt(state.cfg.a2ui, m, val) {
         Ok(p) => p,
         Err(e) => {
@@ -5623,6 +5917,15 @@ fn handle_completions(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Con
     };
     let idx = state.find_model(val.get("model").and_then(|v| v.as_str()));
     let m = &state.models[idx];
+    if m.is_embedding {
+        api.error(
+            stream,
+            400,
+            "invalid_request_error",
+            &format!("model '{}' is an embedding model; use /v1/embeddings", m.id),
+        );
+        return;
+    }
     let (text, ids) = match &creq.prompt {
         completion::CompletionPrompt::Text(t) => (t.clone(), Ok(m.tokenizer.encode(t, true))),
         completion::CompletionPrompt::Ids(ids) => (
@@ -6216,7 +6519,7 @@ fn run_prompt(
         .then(|| {
             state.turns.acquire_unless(
                 idx,
-                || state.ready_model(),
+                || state.resident_state(),
                 || TurnLimits::read(state.cfg.queue_config.as_deref()),
                 || group.cancelled(),
             )
@@ -6406,7 +6709,7 @@ fn run_prompt(
         if let Some((e, cancelled)) = err {
             release_cancel();
             // a request cancelled while the server waited for the card ends as cancelled
-            if state.card.is_some() && cancelled {
+            if cancelled {
                 rguard.cancel();
                 debug_assert!(rguard.is_terminal());
                 end_cancelled(&mut resp_start, stream);
@@ -8407,6 +8710,140 @@ mod tests {
             "bad values keep defaults"
         );
         assert_eq!(TurnLimits::read(None), d);
+    }
+
+    #[test]
+    fn switch_hold_blocks_other_models_until_deadline_while_serving_resident_past_max_skips() {
+        let now = Instant::now();
+        let lim = TurnLimits::default();
+        let hold_until = now + Duration::from_secs(90);
+        let held = ResidentState {
+            ready: Some(0),
+            hold_until: Some(hold_until),
+        };
+
+        // Even a non-resident waiter past both max_skips and max_wait cannot swap during hold.
+        let mut w_other = waiters(&[1], now);
+        w_other[0].skips = lim.max_skips;
+        w_other[0].since = now - lim.max_wait - Duration::from_secs(1);
+        assert_eq!(next_turn_with_hold(&w_other, held, now, lim), None);
+
+        // If a resident waiter arrives behind it, the resident waiter runs immediately.
+        let mut both = waiters(&[1, 0], now);
+        both[0].skips = lim.max_skips;
+        both[0].since = now - lim.max_wait - Duration::from_secs(1);
+        assert_eq!(next_turn_with_hold(&both, held, now, lim), Some(1));
+
+        // Once the hold deadline expires, standard due-waiter priority resumes cleanly.
+        assert_eq!(next_turn_with_hold(&both, held, hold_until, lim), Some(0));
+
+        // Lane admission checks do not block the actively held model, and resume after expiry.
+        let q = TurnQueue::default();
+        {
+            let mut st = q.mu.lock().unwrap();
+            st.waiting = waiters(&[1], now);
+            st.waiting[0].skips = lim.max_skips;
+        }
+        assert!(
+            !q.blocks_for(0, now + Duration::from_millis(5), held, lim),
+            "held model is not blocked by due waiters during its switch hold"
+        );
+        let expired = ResidentState {
+            ready: Some(0),
+            hold_until: Some(Instant::now() - Duration::from_millis(1)),
+        };
+        assert!(
+            q.blocks_for(0, Instant::now(), expired, lim),
+            "due waiter blocks admission once hold expires"
+        );
+    }
+
+    #[test]
+    fn turn_queue_waits_for_switch_hold_and_serves_resident_during_hold() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let q = TurnQueue::default();
+        let lim = TurnLimits::default();
+        let start = Instant::now();
+        let hold_until = start + Duration::from_millis(250);
+        let res = || ResidentState {
+            ready: Some(0),
+            hold_until: Some(hold_until),
+        };
+        let waiter_entered = AtomicBool::new(false);
+
+        std::thread::scope(|sc| {
+            let other = sc.spawn(|| {
+                waiter_entered.store(true, Ordering::Release);
+                let turn = q
+                    .acquire_from_unless(1, start, res, || lim, || false)
+                    .unwrap();
+                let elapsed = start.elapsed();
+                drop(turn);
+                elapsed
+            });
+            while q.mu.lock().unwrap().waiting.is_empty() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(waiter_entered.load(Ordering::Acquire));
+
+            // Exceed group_max_skips (3) while hold is active: all 5 resident turns run immediately.
+            for _ in 0..5 {
+                let turn = q
+                    .acquire_from_unless(0, Instant::now(), res, || lim, || false)
+                    .unwrap();
+                drop(turn);
+            }
+            assert!(
+                start.elapsed() < Duration::from_millis(200),
+                "resident turns must not block behind non-resident waiter during hold"
+            );
+
+            let waited = other.join().unwrap();
+            assert!(
+                waited >= Duration::from_millis(230),
+                "non-resident switched too early: {waited:?}"
+            );
+            assert!(
+                waited < Duration::from_secs(2),
+                "non-resident did not wake promptly after hold expiry: {waited:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn turn_queue_cancels_waiter_during_switch_hold_without_waiting_for_expiry() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let q = TurnQueue::default();
+        let lim = TurnLimits::default();
+        let start = Instant::now();
+        let hold_until = start + Duration::from_secs(10);
+        let cancelled = AtomicBool::new(false);
+
+        std::thread::scope(|sc| {
+            let h = sc.spawn(|| {
+                q.acquire_unless(
+                    1,
+                    || ResidentState {
+                        ready: Some(0),
+                        hold_until: Some(hold_until),
+                    },
+                    || lim,
+                    || cancelled.load(Ordering::Relaxed),
+                )
+                .is_none()
+            });
+            while q.mu.lock().unwrap().waiting.is_empty() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(Duration::from_millis(30));
+            cancelled.store(true, Ordering::Relaxed);
+            q.wake();
+            assert!(h.join().unwrap());
+            assert!(
+                start.elapsed() < Duration::from_secs(1),
+                "cancelled waiter must exit without waiting for 10s switch hold"
+            );
+        });
     }
 
     use super::*;

@@ -129,6 +129,8 @@ pub const ROUTES: &[Route] = &[
         path: RoutePath::Prefix("/v1/files/"),
         kind: Inference,
     },
+    route("POST", "/v1/embeddings", Inference),
+    route("POST", "/embeddings", Inference),
 ];
 
 /// Path prefixes the API owns: a request under one that the table does not list needs the key.

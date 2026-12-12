@@ -30,11 +30,11 @@
 //    kv head is one index point, so no other TPC touches its rows. Loads of fix sources precede every store of this instance to the
 //    same rows (no load-after-store, hardware-learnings section 5). Single writer of the cache inside the recipe.
 //  (integration: one build for both tree users: DFlash2 passes F = 1 (fix {2}), the MTP tree up to 4 path moves (fix {8}).)
-//  -DATT_DH=128 builds (plain Qwen3, GUID gaudium_attn128_prep): a head is ONE 128-channel row (one bfloat128 load = {v1 even, v2 odd}
+//  -DATT_DH=128 builds (plain Qwen3, GUID gaudium_attn128_prep / gaudium_attn128_prep_pack): a head is ONE 128-channel row (one bfloat128 load = {v1 even, v2 odd}
 //  channels), q_proj carries q only (no output gate), RoPE covers all 128 channels (NeoX pairs (i, i+64): lanes (j, j+32) of the same vector,
 //  dual groups 0<->2 and 1<->3, as gaudium_df_ctx's ROPE128), q is scaled by 1/sqrt(128) in f32 before the bf16 store. Tables: rope_c / rope_s
 //  {128, Lmax} lanes [0..31] cos / -sin of the even frequencies f_2j, [32..63] cos / +sin of the same, lanes 64.. the odd frequencies
-//  (qw::Packer::rope_rows with ROT = 128). Plain and -DTREE builds only (no FRESH: the MTP passes; no KV8).
+//  (qw::Packer::rope_rows with ROT = 128). Plain, -DTREE, and -DPACKED (pos_ids i32 {T} instead of scalar cursor, zeroing K/V rows T..C) builds.
 #define WRA MkWrA(0b11, 0b11, 0b11, 0b11)
 #define MOVDG_ALL(a, s0, s1, s2, s3, inc) v_f32_mov_dual_group_all_b((a), 0xFFFFFFFF, s0, s1, s2, s3, WRA, (inc))
 #define REDUCE64(a, P8, P4, P2, P1) ({ float64 _a = (a); float64 _r; \
@@ -97,6 +97,12 @@ void main(tensor qg, tensor k, tensor v, tensor qn_w, tensor kn_w, tensor rope_c
 #elif defined(TREE)
 void main(tensor qg, tensor k, tensor v, tensor qn_w, tensor kn_w, tensor rope_c, tensor rope_s, tensor cursor, tensor depth, tensor fix,
           tensor qb, tensor kcache, tensor vcache, int T, int coff, int nch, int C)
+#elif defined(PACKED)
+#if ATT_DH != 128
+#error "attn_prep -DPACKED is 128-channel only"
+#endif
+void main(tensor qg, tensor k, tensor v, tensor qn_w, tensor kn_w, tensor rope_c, tensor rope_s, tensor pos_ids,
+          tensor qb, tensor kcache, tensor vcache, int T, int coff, int nch, int C)
 #else
 void main(tensor qg, tensor k, tensor v, tensor qn_w, tensor kn_w, tensor rope_c, tensor rope_s, tensor cursor,
           tensor qb, tensor kcache, tensor vcache, int T, int coff, int nch, int C)
@@ -112,7 +118,11 @@ void main(tensor qg, tensor k, tensor v, tensor qn_w, tensor kn_w, tensor rope_c
 #endif
     const float eps = 1e-6f, qscale = 0.0625f, inv_n = 1.0f / 256.0f;
     int5 zc = {0, 0, 0, 0, 0};
+#ifndef PACKED
     const int cur = s_i32_ld_g(gen_addr(zc, cursor)) + coff;
+#else
+    (void)zc;
+#endif
 #ifdef FRESH
     // window copy: every row of the previous pass's window that this pass does not rewrite, spread over the 28 index points.
     //   K row p holds slot p; V row p holds slot VPERM^-1(p) (V rows are permuted). A row is copied iff the SLOT it holds is
@@ -183,8 +193,8 @@ void main(tensor qg, tensor k, tensor v, tensor qn_w, tensor kn_w, tensor rope_c
 #endif
 
 #if ATT_DH == 128
-#if defined(FRESH) || defined(KV8)
-#error "attn_prep: the 128-channel builds are plain / TREE only"
+#if defined(FRESH) || defined(KV8) || (defined(PACKED) && defined(TREE))
+#error "attn_prep: the 128-channel builds are plain / TREE / PACKED only"
 #endif
 #define ROPE128(x, C, S) ({ float64 _x = (x); float64 _sw = MOVDG_ALL(_x, 2, 3, 0, 1, _x); _x * (C) + _sw * (S); })
     (void)qscale; (void)inv_n;
@@ -197,7 +207,11 @@ void main(tensor qg, tensor k, tensor v, tensor qn_w, tensor kn_w, tensor rope_c
         if (is_q) { w1 = v_f32_ld_tnsr_b(wc, qn_w); wc[0] = 64; w2 = v_f32_ld_tnsr_b(wc, qn_w); }
         else      { w1 = v_f32_ld_tnsr_b(wc, kn_w); wc[0] = 64; w2 = v_f32_ld_tnsr_b(wc, kn_w); }
         for (int t = 0; t < T; ++t) {
-#ifdef TREE
+#ifdef PACKED
+            int5 psc = {t, 0, 0, 0, 0};
+            const int pos = coff + s_i32_ld_g(gen_addr(psc, pos_ids));
+            const int kslot = t;
+#elif defined(TREE)
             int5 dpc = {t, 0, 0, 0, 0};
             const int pos = cur + s_i32_ld_g(gen_addr(dpc, depth));
             const int kslot = cur + t;
@@ -228,6 +242,18 @@ void main(tensor qg, tensor k, tensor v, tensor qn_w, tensor kn_w, tensor rope_c
                 int5 vo = {0, VPERM(pin), chk * ATT_NKV + h, 0, 0}; v_bf16_st_tnsr(vo, vcache, v1);
             }
         }
+#ifdef PACKED
+        if (!is_q) {
+            // Zero padded K/V rows [T, nch*C) so scores/V GEMMs never touch uninitialized scratchpad data
+            float128 fz; fz.v1 = 0.f; fz.v2 = 0.f;
+            bfloat128 bz = v_convert_f32_to_bf16_all_b(fz);
+            for (int tp = T; tp < nch * C; ++tp) {
+                const int chk = tp / C, pin = tp - chk * C;
+                int5 kc = {0, pin, chk * ATT_NKV + h, 0, 0}; v_bf16_st_tnsr(kc, kcache, bz);
+                int5 vo = {0, VPERM(pin), chk * ATT_NKV + h, 0, 0}; v_bf16_st_tnsr(vo, vcache, bz);
+            }
+        }
+#endif
     }
 #else
     for (int i = idx[0]; i < idx[0] + isz[0]; ++i) {

@@ -50,21 +50,25 @@ static void pattern(TensorAccessPattern& ap, const Tensor& t, int split_dim) {
         else { ap.mapping[d].a = 0; ap.mapping[d].start_b = 0; ap.mapping[d].end_b = (float)(t.geometry.maxSizes[d] - 1); ap.mapping[d].allRequired = true; }
     }
 }
+// Set `allRequired = 1` on every 2-D Wave MME combine access pattern so Synapse's graph-level
+// SRAM slicer keeps `gaudium_moe_wave_comb_fp8` as a single HBM-backed TPC activation (matching
+// `pattern()` used by `mw_plan`, `mw_gather_fp8`, `mw_swiglu_fp8`, and BF16 `gaudium_moe_mcomb`)
+// while TPC work distribution still spreads `{H/128, T}` across all 24 TPCs.
 static void pattern2d_h128_t(TensorAccessPattern& ap) {
     memset(&ap, 0, sizeof(ap));
-    ap.allRequired = 0;
+    ap.allRequired = 1;
     ap.mapping[0].indexSpaceDim = 0; ap.mapping[0].a = 128.f; ap.mapping[0].start_b = 0; ap.mapping[0].end_b = 127.f;
     ap.mapping[1].indexSpaceDim = 1; ap.mapping[1].a = 1.f;   ap.mapping[1].start_b = 0; ap.mapping[1].end_b = 0;
 }
 static void pattern2d_h128_full(TensorAccessPattern& ap, const Tensor& t) {
     memset(&ap, 0, sizeof(ap));
-    ap.allRequired = 0;
+    ap.allRequired = 1;
     ap.mapping[0].indexSpaceDim = 0; ap.mapping[0].a = 128.f; ap.mapping[0].start_b = 0; ap.mapping[0].end_b = 127.f;
     ap.mapping[1].indexSpaceDim = 1; ap.mapping[1].a = 0; ap.mapping[1].start_b = 0; ap.mapping[1].end_b = (float)(t.geometry.maxSizes[1] - 1); ap.mapping[1].allRequired = true;
 }
 static void pattern2d_full_t(TensorAccessPattern& ap, const Tensor& t) {
     memset(&ap, 0, sizeof(ap));
-    ap.allRequired = 0;
+    ap.allRequired = 1;
     ap.mapping[0].indexSpaceDim = 0; ap.mapping[0].a = 0; ap.mapping[0].start_b = 0; ap.mapping[0].end_b = (float)(t.geometry.maxSizes[0] - 1); ap.mapping[0].allRequired = true;
     ap.mapping[1].indexSpaceDim = 1; ap.mapping[1].a = 1.f; ap.mapping[1].start_b = 0; ap.mapping[1].end_b = 0;
 }
