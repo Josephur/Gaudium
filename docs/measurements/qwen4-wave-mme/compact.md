@@ -227,3 +227,35 @@ Supply `timed` logs for every cell and `repeat` logs for speculative cells
 with `--warm`. Each K=7 `profile` log needs its matching `.tsv`. Each FP8
 K=0 `ppl` log needs verbose teacher-forced output. Keep raw prompts, tokens
 and logits private.
+
+## Mixed-server release check
+
+On December 12, 2026, 8:43–8:50 AM EST in Indianapolis, a fresh release
+build ran both arms under separate exclusive HL-225 leases. The server
+accepts `--mme-buckets-v2` when at least one served model is a supported
+Qwen4 target. A secondary embedding or chat model keeps its own execution
+path. The same check runs before off-card recipe preparation. A single
+unsupported family, a mismatched Qwen4 geometry and a collision with the
+40-layer, 256-expert window layout are rejected.
+
+We used the B=1, context 4,096, six-prompt protocol above with greedy
+DFlash2 K=1,3,7. The first prompt warmed each arm. BF16 and FP8 also
+repeated the entire set before scoring the second pass. Hybrid used a
+single pass. All three comparisons ran during off-card recipe compilation.
+These are CLI medians for the release binary. They do not measure network
+latency, serving concurrency or the separate Direct-SCAL prototype.
+
+| Target | Routing | Decode tok/s | Wall tok/s | ms/cycle | AL | TTFT ms | Prefill tok/s | Plan GiB | Est. GB/cycle | Est. GB/s | Peak |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| BF16 | V1 | 206.91 | 163.18 | 11.962 | 2.490 | 124.1 | 935.0 | 68.15 | 14.173 | 1,183 | 48.27% |
+| BF16 | Compact | 221.22 | 174.22 | 11.257 | 2.490 | 124.3 | 971.9 | 68.15 | 14.311 | 1,261 | 51.47% |
+| Hybrid | V1 | 210.47 | 136.03 | 12.838 | 2.592 | 159.7 | 795.4 | 37.79 | 9.993 | 782 | 31.90% |
+| Hybrid | Compact | 237.38 | 165.55 | 10.886 | 2.646 | 159.9 | 816.4 | 37.80 | 10.065 | 927 | 37.82% |
+| FP8 | V1 | 209.50 | 164.65 | 11.886 | 2.490 | 124.1 | 968.5 | 36.96 | 8.740 | 743 | 30.32% |
+| FP8 | Compact | 232.90 | 179.60 | 10.631 | 2.490 | 124.0 | 970.3 | 36.96 | 8.736 | 821 | 33.52% |
+
+The gate compared all token IDs to the stored, precision-matched K=0
+reference. Both arms matched all 735 BF16, 726 hybrid and 728 FP8 IDs
+per set, including the warm-up. The repeated sets matched too. Every
+adaptive width ran on both arms. HBM traffic uses the same active-byte
+model as the earlier results.
