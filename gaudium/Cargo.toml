@@ -14,9 +14,9 @@ rusty-bends = ["dep:rusty-bends-build"]
 
 [dependencies]
 # Pure Rust runtime dependencies only — NEVER add Bend 2 or rusty-bends-build here!
-g2cf-proto = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "b9dc7a7b17ce4c4a47d466ab54a43638dd6e8cd5" }
-g2cf-mme-desc = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "b9dc7a7b17ce4c4a47d466ab54a43638dd6e8cd5" }
-g2cf-exec = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "b9dc7a7b17ce4c4a47d466ab54a43638dd6e8cd5" }
+g2cf-proto = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "5d9391387c3885bf352f43698f94265d3031d35c" }
+g2cf-mme-desc = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "5d9391387c3885bf352f43698f94265d3031d35c" }
+g2cf-exec = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "5d9391387c3885bf352f43698f94265d3031d35c" }
 
 [build-dependencies]
 rusty-bends-build = { path = "../rusty-bends-build", optional = true }

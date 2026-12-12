@@ -155,6 +155,42 @@ fn expert_window(
     Ok([end - start, mme.busy, tpc.busy, end - start - all.busy])
 }
 
+// HC nodes are interleaved with the attention and expert branches. The
+// interval from the first to last HC operation spans nearly a whole step.
+// Measure their union and the portion exposed after other work instead.
+fn hc_unions<'a>(events: impl Iterator<Item = &'a Event<'a>>, total: u64) -> Result<[u64; 4]> {
+    let mut names = BTreeSet::new();
+    let mut mme = Union::default();
+    let mut tpc = Union::default();
+    let mut both = Union::default();
+    let mut rest = Union::default();
+    for e in events {
+        if e.engine == "MME" && e.name.ends_with("_inj_gemm") {
+            mme.add(e);
+        } else if e.engine == "TPC"
+            && ["_hc_norm", "_hc_comb_norm", "_hc_mix", "_ple_nk", "_ple_nc"]
+                .iter()
+                .any(|suffix| e.name.ends_with(suffix))
+        {
+            tpc.add(e);
+        } else {
+            rest.add(e);
+            continue;
+        }
+        names.insert(e.name);
+        both.add(e);
+    }
+    if names.len() != 245 {
+        return Err("incomplete residual graph trace".into());
+    }
+    Ok([
+        mme.busy,
+        tpc.busy,
+        both.busy,
+        total.checked_sub(rest.busy).ok_or("invalid HC trace")?,
+    ])
+}
+
 pub fn report(plan: &DecodePlan, path: &Path) -> Result<()> {
     let mut group = BTreeMap::new();
     for (name, a) in &plan.attention {
@@ -266,6 +302,13 @@ pub fn report(plan: &DecodePlan, path: &Path) -> Result<()> {
         let span = end - raw[0].start;
         let idle = span - (all.busy - (all.end - end));
         for (name, value) in [("step", span), ("MME", mme.busy), ("idle", idle)] {
+            times.entry(name.into()).or_default().push(value);
+        }
+        let hc = hc_unions(step().take_while(|e| e.start < end), all.busy)?;
+        for (name, value) in ["HC MME", "HC TPC", "HC union", "HC exposed"]
+            .into_iter()
+            .zip(hc)
+        {
             times.entry(name.into()).or_default().push(value);
         }
         for (shape, time) in by_shape {
@@ -393,4 +436,35 @@ fn expert_window_clips_background_activity_and_requires_all_products() {
     });
     assert_eq!(expert_window(&events, None, true).unwrap(), [31, 18, 6, 5]);
     assert_eq!(expert_window(&events, None, false).unwrap(), [25, 18, 2, 5]);
+}
+
+#[test]
+fn hc_union_removes_overlap_with_unrelated_work() {
+    let names: Vec<_> = (0..245)
+        .map(|i| {
+            if i < 80 {
+                format!("L{i}_inj_gemm")
+            } else {
+                format!("L{i}_hc_mix")
+            }
+        })
+        .collect();
+    let mut events: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| Event {
+            start: i as u64,
+            end: i as u64 + 2,
+            engine: if i < 80 { "MME" } else { "TPC" },
+            name,
+        })
+        .collect();
+    events.push(Event {
+        start: 244,
+        end: 247,
+        engine: "DMA",
+        name: "copy",
+    });
+    assert_eq!(hc_unions(events.iter(), 247).unwrap(), [81, 166, 246, 244]);
+    assert!(hc_unions(events[1..].iter(), 247).is_err());
 }

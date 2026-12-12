@@ -98,8 +98,11 @@ Usage:
   gaudium --q4-direct-hot <capture> <model>
                                             Check Qwen4 projections and attention from
                                             a capture with the same checkpoint and lease.
+  gaudium --q4-direct-hc <capture> <model> <kernels> <H6>
+                                            Replay BF16 hyper-connections with a private
+                                            H6 table under a separate stock SCAL lease.
   GAUDIUM_Q4_CAPTURE_HOT                   Private BF16 rows, KV and FP32 attention data
-                                            for --q4-direct-hot. Use one capture mode.
+                                            for --q4-direct-hot or --q4-direct-hc.
   GAUDIUM_Q4_CAPTURE_W12                   New private file for a Qwen4-35B-A3B BF16
                                             --generate run with Wave MME and no draft.
                                             Contains weights and prompt-derived data.

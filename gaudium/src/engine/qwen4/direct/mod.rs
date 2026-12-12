@@ -6,9 +6,10 @@ mod combine;
 mod dag;
 mod device;
 mod experts;
+mod hc;
 mod hot;
 pub use experts::{replay_dag, replay_experts};
-pub use hot::replay_hot;
+pub use hot::{replay_hc, replay_hot};
 pub mod planner;
 
 use crate::synapse::recipe_cache::sha256_hex;

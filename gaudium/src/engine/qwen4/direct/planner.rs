@@ -65,6 +65,7 @@ pub struct DecodePlan {
     pub shapes: BTreeMap<Shape, usize>,
     pub tiles: Vec<Tile>,
     pub attention: BTreeMap<String, Attention>,
+    pub(super) hc: Vec<super::hc::Node>,
     pub unsupported: BTreeMap<String, Shape>,
     pub other_ops: BTreeMap<String, usize>,
 }
@@ -520,6 +521,7 @@ fn compile(g: &GraphBuilder) -> Result<DecodePlan> {
         shapes: BTreeMap::new(),
         tiles: vec![],
         attention: BTreeMap::new(),
+        hc: vec![],
         unsupported: BTreeMap::new(),
         other_ops: BTreeMap::new(),
     };
@@ -528,6 +530,9 @@ fn compile(g: &GraphBuilder) -> Result<DecodePlan> {
             continue;
         }
         if !matches!(node.guid, "gemm" | "batch_gemm") {
+            if let Some(op) = super::hc::Node::from_graph(g, node)? {
+                plan.hc.push(op);
+            }
             *plan.other_ops.entry(node.guid.to_owned()).or_default() += 1;
             continue;
         }

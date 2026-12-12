@@ -19,10 +19,11 @@ use std::{
 
 type Result<T> = std::result::Result<T, String>;
 const LEGACY: &[u8; 8] = b"Q4HOT\x01\0\0";
-pub(super) const MAGIC: &[u8; 8] = b"Q4HOT\x02\0\0";
+const ATTENTION: &[u8; 8] = b"Q4HOT\x02\0\0";
+pub(super) const MAGIC: &[u8; 8] = b"Q4HOT\x03\0\0";
 const LAYERS: usize = 40;
 const WIDTH: usize = 256;
-type Rows<'a> = BTreeMap<&'a str, &'a [u8]>;
+pub(super) type Rows<'a> = BTreeMap<&'a str, &'a [u8]>;
 
 #[derive(PartialEq, Eq)]
 pub(super) struct Field {
@@ -33,7 +34,7 @@ pub(super) struct Field {
 }
 
 impl Field {
-    fn bf16(n: u64) -> Self {
+    pub(super) fn bf16(n: u64) -> Self {
         Self {
             ty: SynDataType::Bf16,
             dims: vec![n / 2, 1],
@@ -62,10 +63,13 @@ pub(super) struct Schema {
 impl Schema {
     // TODO(rusty-bends-overhaul): Replay only complete one-tile products, with input/output inside the live scratch slab.
     pub fn new(spec: &ModelSpec) -> Result<Self> {
-        Self::for_version(spec, true)
+        Self::for_version(spec, MAGIC)
     }
 
-    fn for_version(spec: &ModelSpec, include_attention: bool) -> Result<Self> {
+    fn for_version(spec: &ModelSpec, version: &[u8]) -> Result<Self> {
+        if version != MAGIC && version != ATTENTION && version != LEGACY {
+            return Err("unknown hot projection capture version".into());
+        }
         let p = DecodePlan::build(spec)?;
         let mut a = Arena::sram(SRAM_BYTES).map_err(|e| e.to_string())?;
         let scratch = a
@@ -116,7 +120,7 @@ impl Schema {
             return Err("incomplete resident projection inventory".into());
         }
         let mut attention = Vec::new();
-        if include_attention {
+        if version != LEGACY {
             // Only the persistent indexer cache comes from HBM. The graph fixes
             // the full input and output planes, including any padded KV rows.
             for (node, op) in p.attention {
@@ -158,6 +162,9 @@ impl Schema {
             if attention.len() != 30 {
                 return Err("incomplete FP32 attention inventory".into());
             }
+        }
+        if version == MAGIC {
+            super::hc::extend_capture(&p.hc, &mut fields)?;
         }
         Ok(Self {
             attention,
@@ -260,7 +267,11 @@ fn range(base: Span, span: Span) -> Result<std::ops::Range<usize>> {
 }
 
 // TODO(rusty-bends-overhaul): Every hot parameter is written once, preserving scratch and all alignment gaps.
-fn prepare<'a>(schema: &'a Schema, rows: Rows<'a>, packer: &Qwen4Packer<'_>) -> Result<Replay<'a>> {
+pub(super) fn prepare<'a>(
+    schema: &'a Schema,
+    rows: Rows<'a>,
+    packer: &Qwen4Packer<'_>,
+) -> Result<Replay<'a>> {
     let base = Arena::sram(SRAM_BYTES)
         .map_err(|e| e.to_string())?
         .backing();
@@ -339,20 +350,25 @@ fn prepare<'a>(schema: &'a Schema, rows: Rows<'a>, packer: &Qwen4Packer<'_>) -> 
 
 /// Validate the complete capture and pack all checkpoint tensors before opening SCAL.
 pub fn replay_hot(path: &Path, model: &Path) -> Result<()> {
+    replay(path, model, None)
+}
+
+/// Validate the real residual, RMSNorm and mixer products in one mixed stock SCAL session.
+pub fn replay_hc(path: &Path, model: &Path, kernels: &Path, h6: &Path) -> Result<()> {
+    replay(path, model, Some((kernels, h6)))
+}
+
+fn replay(path: &Path, model: &Path, hc: Option<(&Path, &Path)>) -> Result<()> {
     let mut spec =
         ModelSpec::from_config_file(model.join("config.json")).map_err(|e| e.to_string())?;
     spec.moe_routed = true;
     let mut file = File::open(path).map_err(|e| e.to_string())?;
     let mut header = [0; HEADER];
     file.read_exact(&mut header).map_err(|e| e.to_string())?;
-    let schema = Schema::for_version(
-        &spec,
-        match &header[..MAGIC.len()] {
-            v if v == MAGIC => true,
-            v if v == LEGACY => false,
-            _ => return Err("unknown hot projection capture version".into()),
-        },
-    )?;
+    let schema = Schema::for_version(&spec, &header[..MAGIC.len()])?;
+    if hc.is_some() && &header[..MAGIC.len()] != MAGIC {
+        return Err("HC replay requires a version 3 capture".into());
+    }
     let mut data = Vec::with_capacity(schema.bytes() + 1);
     file.take(schema.bytes() as u64 + 1)
         .read_to_end(&mut data)
@@ -366,6 +382,11 @@ pub fn replay_hot(path: &Path, model: &Path) -> Result<()> {
     let mut base = WeightPacker::new(&store, &spec);
     base.ext = Some(&ext);
     let packer = Qwen4Packer::with_base(base, &spec);
+    if let Some((kernels, h6)) = hc {
+        let plan = DecodePlan::build(&spec)?;
+        let replay = prepare(&schema, rows.clone(), &packer)?;
+        return super::hc::run(&plan, rows, replay, kernels, h6).map_err(|e| e.to_string());
+    }
     let replay = prepare(&schema, rows, &packer)?;
     device::hot::run(replay)
 }
@@ -410,9 +431,14 @@ mod tests {
         schema.validate(&bytes).unwrap();
         assert!(schema.validate(&bytes[1..]).is_err());
         assert_eq!(
-            Schema::for_version(&spec_35b(), false).unwrap().bytes() + HEADER,
+            Schema::for_version(&spec_35b(), LEGACY).unwrap().bytes() + HEADER,
             1_627_672
         );
+        assert_eq!(
+            Schema::for_version(&spec_35b(), ATTENTION).unwrap().bytes() + HEADER,
+            51_322_392
+        );
+        assert!(Schema::for_version(&spec_35b(), b"unknown!").is_err());
         let i = fp32.unwrap();
         bytes[i..i + 4].copy_from_slice(&f32::NAN.to_le_bytes());
         assert!(schema.validate(&bytes).is_err());

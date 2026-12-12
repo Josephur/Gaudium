@@ -71,7 +71,7 @@ pub(super) struct Lease {
 }
 
 impl Lease {
-    // TODO(rusty-bends-overhaul): Both SCAL entry points hold this guard through final drain and context teardown.
+    // TODO(rusty-bends-overhaul): All SCAL entry points hold this guard through final drain and context teardown.
     pub(super) fn acquire() -> Result<(Exclusive, Self)> {
         OPEN.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| "Direct SCAL already active")?;

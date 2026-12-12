@@ -7,8 +7,64 @@ loading `libSynapse.so`. Routing decisions, the shared expert result and
 weights come from a separate Synapse capture. Generation still uses Synapse.
 A second replay checks dense projections across all 40 layers and FP32
 attention products at each of the ten full-attention layers.
-Full direct token rate, cross-layer execution and full-step bubble reduction
+A third replay connects the injection projections and residual stream
+across 40 layers. The attention, expert and low-rank branch results still
+come from the capture. Full direct token rate and full-step bubble reduction
 remain unmeasured.
+
+## Mixed residual graph across 40 layers
+
+Tier A, December 12, 2026, 07:18–07:20 EST. Two independent HL-225
+leases used separate BF16 K=0 captures of the same 173-token JSON prompt
+and the configuration in the full-step reference. Both Synapse captures
+reproduced all 128 greedy reference IDs. The stock-SCAL replay ran with
+`libSynapse.so` absent using the [public SDK at 5d93913](https://github.com/Josephur/G2CFirm-SDK/tree/5d9391387c3885bf352f43698f94265d3031d35c).
+
+The session reserved one contiguous 70,340,165,120-byte HBM model range
+and checked 1,427 BF16 and 50 FP32 bindings at live addresses. It also
+reserved a 2 MiB capture buffer, a private 819,200-byte H6 table, 8 MiB of
+command and code space, and 48 MiB SRAM. Only the hot weights were
+populated. Complete checkpoint loading into this model range remains
+untested. A fragmented pool without a contiguous model range is rejected.
+
+All 45,626,368 bytes of hot parameters remained at their planned SRAM
+addresses. Each produced row had separate guarded space within the
+4,657,792-byte scratch region so it could be checked after drain.
+The 80 injection matrices read the live normalized rows. The 80 fused
+residual updates consumed their four-value results and produced both the
+residual and normalized rows. Four standalone norms and 81 mixers brought
+the total to 245 operations. The replay supplies external branch inputs
+from HBM, including the break at the PLE sublayer. This is partial execution.
+
+Each lease ran one warm-up and nine timed trials. Eight prepared graphs
+ran in order with explicit dependencies inside each graph and a full drain
+at each boundary. Each run matched all 1,509,696 BF16 values in 325
+outputs after poisoning them. No host transfers occurred inside timing.
+Input, weight, guard, command and completion checks passed. The driver
+reported no new faults.
+
+| Metric | First lease | Second lease |
+|:--|--:|--:|
+| H6 installation and readback, ms | 2.095 | 2.072 |
+| Median host elapsed, µs | 2,125.886 | 2,125.165 |
+| Median summed submit to drain, µs | 1,883.382 | 1,884.115 |
+
+The independent 16-step Synapse trace measured a median 526.942 µs MME
+union, 331.163 µs TPC union and 734.098 µs combined for these 245 nodes.
+Removing those nodes shortened the all-engine union by 583.230 µs.
+Attention and expert work interleaves with these nodes. Device activity
+and direct host times have different boundaries. There is no demonstrated
+speedup over Synapse here.
+
+### Normalization regression
+
+With the coefficient table installed but the small VLM mode clear, the
+first four-stream norm mismatched all 8,192 BF16 values and produced
+128 nonfinite values per stream. The [SDK fix](https://github.com/Josephur/G2CFirm-SDK/commit/554ac5c87d9540c81b5e4d53a5789940d46f97e4)
+selects small VLM for authenticated H6 programs. Two isolated TPC replays
+at 07:12 EST then matched all 1,509,376 BF16 values from 165 operations
+each. The mixed replay above checks the mode during authentication and
+again at launch. It adds 320 live MME results.
 
 ## Resident graph including the weighted sum
 
@@ -191,8 +247,9 @@ coefficient table setup. Missing table setup is a hypothesis. The fault address 
 identify the instruction. See [G2CFirm #19](https://github.com/Josephur/G2CFirm/issues/19),
 the Tier B Gaudi 2 coefficient-table configuration interface and the
 [TPC special functions](https://docs.habana.ai/en/latest/TPC/TPC_C_Language_Spec/Built_in_Special_Functions.html).
-The replay accepts only the two audited, lookup-free instruction hashes
-for SwiGLU and reduction. It never submits either lookup kernel. The
+The expert replay accepts only the two audited, lookup-free instruction hashes
+for SwiGLU and reduction. The separate residual replay requires verified
+coefficient setup and authenticated programs with small VLM. The
 subsequent capture and both limited replays completed without a new fault.
 
 ## Earlier W12-only SRAM and HBM comparison
@@ -354,9 +411,22 @@ gaudi-card run --owner dev/q4-hot --lease 30 --wait 240 -- \
   gaudium --q4-direct-hot "$HOT_CAPTURE" "$MODEL"
 ```
 
-The version 2 private file contains 51,322,392 bytes, including KV and
-prompt-derived data. Version 1 files replay the original projection subset
-only. Delete the capture after the final replay. This path uses MMEs only.
+Version 3 adds the residual and mixer rows, for 54,464,024 private
+bytes including KV and prompt-derived data. The MME-only projection
+check also accepts version 2 (51,322,392 bytes) and version 1 (original
+projection subset only).
+
+To run the mixed residual graph, use version 3 and supply an authorized
+private 819,200-byte H6 table from 1.24.2-481. The SDK checks its version,
+length and digest before installation. Keep the table and capture private.
+
+```sh
+gaudi-card run --owner dev/q4-hc --lease 30 --wait 240 -- \
+  env SCAL_CFG_OVERRIDE_PATH="$FULL_SRAM_PATCH" \
+  gaudium --q4-direct-hc "$HOT_CAPTURE" "$MODEL" "$KERNELS" "$H6"
+```
+
+Delete the capture after the final replay.
 
 ## Whole-step plan and remaining work
 
@@ -403,8 +473,8 @@ The storage planner binds a single checked HBM data allocation, starting
 at a cache-line boundary. It expands the relative expert slots into full
 banks and coalesces the 50 paired weights. The allocation excludes resident
 parameters, the SRAM scratch rows, command rings, firmware controls and
-prefill resources. It is an offline requirement. The replay allocates only
-its own subset on the card.
+prefill resources. The mixed residual replay reserves this full range.
+The other replays allocate only their own subsets.
 
 | HBM reservation | Aligned bytes |
 |:--|--:|
@@ -431,14 +501,10 @@ shrinks when that class is removed. It cannot predict a new schedule's latency.
 
 The whole-step planner also counts 691 other operations with no whole-step
 execution binding. It rejects incomplete plans. Whole-step execution still needs
-[resident capacity](https://github.com/Josephur/G2CFirm/issues/31),
+checkpoint loading into the resident allocation,
 [producer-fenced routing](https://github.com/Josephur/G2CFirm/issues/32),
 cache and recurrent state updates, sampling and
 [device timing](https://github.com/Josephur/G2CFirm/issues/14).
-The experimental four-stream normalization failed all 8,192 BF16
-comparisons, including 128 nonfinite values per stream, even after
-coefficient installation. The replay excludes this kernel pending
-[diagnosis](https://github.com/Josephur/G2CFirm/issues/33).
 The remaining costs include [host work per submission](https://github.com/Josephur/G2CFirm/issues/34)
 and [device synchronization](https://github.com/Josephur/G2CFirm/issues/35).
 A complete decode still needs silicon token, quality and performance checks.
