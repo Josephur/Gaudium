@@ -61,7 +61,7 @@ impl Trace {
                         .open(file)
                         .map_err(|e| format!("create direct trace {}: {e}", file.display()))?,
                 );
-                writeln!(file, "row\tprogram\tstart_tick\tend_tick\tspan_ticks\tgap_ticks\tsetup_ns\tapply_ns\treset_ns\tencode_ns\tsubmit_ns\tdrain_ns\tcheck_ns\tpatched\tcredits")?;
+                writeln!(file, "row\tprogram\tstart_tick\tend_tick\tspan_ticks\tgap_ticks\tsetup_ns\tapply_ns\treset_ns\tencode_ns\tsubmit_ns\tdrain_ns\tcheck_ns\tpatched\tcredits\tsob_check_ns\tsob_clear_ns\tmme_check_ns")?;
                 Some(file)
             } else {
                 None
@@ -73,7 +73,7 @@ impl Trace {
                 count += 1;
                 wall += seq.wall;
                 for (i, r) in seq.runs.iter().enumerate() {
-                    let m = r.device.ok_or("missing Direct-SCAL publication markers")?;
+                    let m = r.device.ok_or("missing Direct-SCAL program markers")?;
                     let h = &r.host;
                     let gap = m.gap_ticks.unwrap_or(0);
                     let check = h.counters + h.clear_readback + h.mme_check;
@@ -84,7 +84,7 @@ impl Trace {
                     if let Some(f) = &mut out {
                         writeln!(
                             f,
-                            "{step}\t{i}\t{}\t{}\t{}\t{gap}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                            "{step}\t{i}\t{}\t{}\t{}\t{gap}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                             m.start,
                             m.end,
                             m.span_ticks,
@@ -96,7 +96,10 @@ impl Trace {
                             r.report.submit_to_drain.as_nanos(),
                             check.as_nanos(),
                             r.report.mme_patched,
-                            r.report.compute_increments
+                            r.report.compute_increments,
+                            h.counters.as_nanos(),
+                            h.clear_readback.as_nanos(),
+                            h.mme_check.as_nanos(),
                         )?;
                     }
                 }
@@ -117,7 +120,7 @@ impl Trace {
             // idle inference. Compare rates only in an uninstrumented run.
             let ticks = |t: u64| t as f64 / (50_000. * count as f64);
             let ms = |t: Duration| t.as_secs_f64() * 1000. / count as f64;
-            eprintln!("[profile] Direct-SCAL {phase} {count} rows, ms/row: QMAN span {:.4} (publications {:.4}, gaps {:.4}), host sequence {:.4} (MME setup {:.4}, checks {:.4})",ticks(spans+gaps),ticks(spans),ticks(gaps),ms(wall),ms(setup),ms(checks));
+            eprintln!("[profile] Direct-SCAL {phase} {count} rows, ms/row: QMAN span {:.4} (programs {:.4}, gaps {:.4}), host sequence {:.4} (MME setup {:.4}, checks {:.4})",ticks(spans+gaps),ticks(spans),ticks(gaps),ms(wall),ms(setup),ms(checks));
         }
         Ok(())
     }

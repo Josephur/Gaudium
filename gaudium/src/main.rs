@@ -1087,7 +1087,7 @@ fn print_usage() {
          \x20                       Requires gaudi-card, verified H6 and the Compact MME SCAL patch.\n\
          \x20                       Start with --generate and omit Synapse and firmware flags.\n\
          \x20                       --profile-steps counts rows here. Its TSV gives host times and\n\
-         \x20                       QMAN publication boundaries. Supply a new path for each trace.\n\
+         \x20                       QMAN program boundaries. Supply a new path for each trace.\n\
          \x20 --q4-save-prefill <new-dir>  Save private BF16 Qwen4-35B-A3B Wave MME text state for\n\
          \x20                       local decode comparisons, K=0, context 4096. One file per prompt.\n\
          \x20 --q4-resume-prefill <dir>  With --q4-direct, restore matching prompt and checkpoint\n\

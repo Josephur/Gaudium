@@ -114,7 +114,13 @@ pub(super) fn checked<'a>(
     spec: KernelSpec<'static>,
 ) -> Result<Authenticated<'a>> {
     Kernel::elf(data, ".text")
-        .and_then(|k| spec.authenticate(k))
+        .and_then(|k| {
+            if name == super::point::PLAN {
+                spec.authenticate_u32_slice(k, super::point::SLICE)
+            } else {
+                spec.authenticate(k)
+            }
+        })
         .map_err(|e| format!("expected pinned BF16 {name}: {e}"))
 }
 

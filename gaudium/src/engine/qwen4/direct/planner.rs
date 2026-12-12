@@ -4,6 +4,7 @@
 mod attention;
 mod storage;
 use super::super::{graphs, is_q4_weight_or_table, ModelFamily, ModelSpec, KV_CHUNK};
+use super::resident::{GROUPS, LAYERS, WIDTH};
 use crate::synapse::ffi::SynDataType;
 use crate::synapse::graph::{GraphBuilder, NodeId, NodeIoView, TensorId, TensorView};
 pub use attention::Attention;
@@ -77,8 +78,8 @@ impl DecodePlan {
         Self::graph(spec).and_then(|g| compile(&g, false))
     }
 
-    /// Same kernel geometry as replay. All writes in a publication need
-    /// disjoint storage until the owning DAG has drained.
+    /// A resident level covers a whole program. Even across completion
+    /// windows, keep all writes disjoint until the owning DAG has drained.
     pub(super) fn resident(spec: &ModelSpec) -> Result<(Self, GraphBuilder)> {
         let g = Self::graph(spec)?;
         Ok((compile(&g, true)?, g))
@@ -404,19 +405,21 @@ fn priority(name: &str) -> Option<u8> {
 }
 
 // TODO(rusty-bends-overhaul): The node order respects all data and control edges.
-// Fused embedding belongs to layer zero. The head consumes the last layer.
-fn publications(g: &GraphBuilder, nodes: &[NodeIoView<'_>]) -> Result<Schedule> {
+// Storage lifetimes span the entire group, including intermediate layers.
+// Only the final head can run separately without mutating recurrent state.
+fn resident_schedule(g: &GraphBuilder, nodes: &[NodeIoView<'_>]) -> Result<Schedule> {
     let mut level = Vec::with_capacity(nodes.len());
-    let mut levels = vec![Vec::new(); 41];
+    let mut levels = vec![Vec::new(); GROUPS + 1];
     let mut written = BTreeSet::new();
     for (i, n) in nodes.iter().enumerate() {
         let index = match n.name {
             "embed" | "hc_expand" => 0,
-            "logits_gemm" | "argmax" => 40,
-            s if s.starts_with("F_") => 40,
+            "logits_gemm" | "argmax" => GROUPS,
+            s if s.starts_with("F_") => GROUPS,
             s => super::super::split_layer(s)
                 .map(|v| v.0)
-                .filter(|&l| l < 40)
+                .filter(|&l| l < LAYERS)
+                .map(|l| l / WIDTH)
                 .ok_or_else(|| format!("unassigned decode node {s}"))?,
         };
         if level.last().is_some_and(|&prev| prev > index)
@@ -436,7 +439,7 @@ fn publications(g: &GraphBuilder, nodes: &[NodeIoView<'_>]) -> Result<Schedule> 
             .iter()
             .any(|(before, later)| before.iter().any(|a| later.iter().any(|b| a.0 >= b.0)))
     {
-        return Err("invalid direct publication boundaries".into());
+        return Err("invalid direct program boundaries".into());
     }
     Ok(Schedule { level, levels })
 }
@@ -509,7 +512,7 @@ fn compile(g: &GraphBuilder, resident: bool) -> Result<DecodePlan> {
         }
     }
     let order = if resident {
-        publications(g, &nodes)?
+        resident_schedule(g, &nodes)?
     } else {
         order
     };

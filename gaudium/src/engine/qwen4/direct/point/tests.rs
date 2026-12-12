@@ -1,4 +1,4 @@
-use super::contract;
+use super::{contract, SLICE};
 use crate::{
     engine::qwen4::{
         direct::{experts, planner::DecodePlan, Program},
@@ -35,7 +35,7 @@ fn cases() -> BTreeMap<String, (Program, Vec<Tensor>)> {
         let (scalars, params): (&[u32], &[u32]) = match n.guid {
             "gaudium_moe_route" => (&[8, 1], &[1]),
             "gaudium_moe_act" => (&[512, 256], &[512, 256]),
-            "gaudium_moe_wave_plan" => (&[], &[256, 1]),
+            "gaudium_moe_wave_plan" => (&[0], &[256, 1]),
             "gaudium_moe_mgather" => (&[8], &[]),
             "gather_fwd_bf16" => (&[], &[1]),
             "silu_fwd_bf16" => (&[], &[]),
@@ -155,5 +155,34 @@ fn release_text_pins_and_special_function_requirements() {
         );
         assert_eq!(kernel.needs_h6(), h6, "{guid}");
         assert_eq!(kernel.small_vlm(), h6, "{guid}");
+    }
+}
+
+#[test]
+fn only_exact_route_slices_fit_the_aligned_descriptor() {
+    let (p, mut args) = cases().remove("gaudium_moe_wave_plan").unwrap();
+    let parent = Arena::hbm(0x1001_6018_0000_0000, 512).unwrap().backing();
+    for word in 0..64 {
+        let target = parent.subspan(4 * word, 64).unwrap();
+        let (tensor, offset) = SLICE.descriptor(parent, target).unwrap();
+        assert_eq!(offset, (word % 32) as u32);
+        assert_eq!(
+            tensor.buffer.address() + u64::from(offset) * 4,
+            target.address()
+        );
+        assert_eq!(tensor.buffer.bytes(), 64 + u64::from(offset) * 4);
+        args[2] = tensor;
+        let check = p.spec.validate;
+        assert!(check(&args, &[offset], &p.space).is_ok());
+        for bad in [offset ^ 1, 32, u32::MAX] {
+            assert!(check(&args, &[bad], &p.space).is_err());
+        }
+    }
+    for bad in [
+        parent.subspan(1, 64),
+        parent.subspan(0, 60),
+        parent.subspan(0, 68),
+    ] {
+        assert!(SLICE.descriptor(parent, bad.unwrap()).is_err());
     }
 }

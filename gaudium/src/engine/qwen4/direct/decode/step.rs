@@ -1,6 +1,6 @@
 //! T=1 prefill and decode use exactly the same resident layer plans. The
 //! prediction head runs only on the last prompt row and generated rows.
-use super::super::resident::LAYERS;
+use super::super::resident::{GROUPS, LAYERS, STOCK_WDS, WIDTH};
 use super::*;
 use crate::{core::budget::SequenceBudget, engine::qwen4_ple::PleContext};
 use g2cf_exec::runtime::dag::RunReport;
@@ -37,7 +37,7 @@ pub(super) fn admit(prompt: &[i32], p: &GenParams) -> Reply<SequenceBudget> {
 #[derive(Default)]
 struct Timing {
     trace: profile::Trace,
-    publications: u64,
+    programs: u64,
     elapsed: Duration,
     drain: Duration,
     bell: Duration,
@@ -45,14 +45,15 @@ struct Timing {
 
 impl Timing {
     fn add(&mut self, reports: &[RunReport], elapsed: Duration, predict: bool) -> Result<()> {
-        if reports.len() != LAYERS + usize::from(predict) {
-            return Err("missing direct publication".into());
+        if reports.len() != GROUPS + usize::from(predict) {
+            return Err("missing direct program".into());
         }
         for (i, r) in reports.iter().enumerate() {
-            if r.mme_patched != if i < LAYERS { 16 } else { 0 } || r.mme_skipped != 0 {
+            let routed = if i < GROUPS { 16 * WIDTH as u32 } else { 0 };
+            if r.mme_patched != routed || r.mme_skipped != 0 || r.mme_passthrough != STOCK_WDS[i] {
                 return Err(format!(
-                    "invalid direct routing at program {i}: {} patched, {} skipped",
-                    r.mme_patched, r.mme_skipped
+                    "invalid direct routing at program {i}: {} patched, {} skipped, {} stock",
+                    r.mme_patched, r.mme_skipped, r.mme_passthrough
                 )
                 .into());
             }
@@ -60,7 +61,7 @@ impl Timing {
             self.drain += r.submit_to_drain;
         }
         self.elapsed += elapsed;
-        self.publications += reports.len() as u64;
+        self.programs += reports.len() as u64;
         Ok(())
     }
 }
@@ -322,7 +323,7 @@ impl Model<'_> {
         report.prefill_tok_s = (r.prompt.len() as u64 - report.reused_tokens) as f64 * 1000.
             / report.ttft_ms.max(1e-9);
         // A K=0 decode launch is one complete run_sequence. The first
-        // prediction belongs to prefill. Report physical publications separately.
+        // prediction belongs to prefill. Report prepared programs separately.
         report.launches = report.generated_tokens.len().saturating_sub(1) as u64;
         let steps = report.launches as f64;
         if steps > 0. {
@@ -333,11 +334,11 @@ impl Model<'_> {
             if self.verbose {
                 let ms = |d: Duration| d.as_secs_f64() * 1000. / steps;
                 eprintln!(
-                    "[gaudium] Direct-SCAL per decode row: sequence {:.4} ms, summed submit-to-drain {:.4} ms, doorbells {:.5} ms, {} publications, {} routed WDs per ARC",
+                    "[gaudium] Direct-SCAL per decode row: sequence {:.4} ms, summed submit-to-drain {:.4} ms, doorbells {:.5} ms, {} programs, {} routed WDs per ARC",
                     ms(decode.elapsed),
                     ms(decode.drain),
                     ms(decode.bell),
-                    decode.publications / report.launches,
+                    decode.programs / report.launches,
                     LAYERS * 2 * super::super::EXPERTS
                 );
             }
@@ -377,17 +378,23 @@ mod tests {
                 compute_increments: 1,
                 doorbell: Duration::ZERO,
                 submit_to_drain: Duration::ZERO,
-                mme_patched: 16,
+                mme_patched: 16 * WIDTH as u32,
                 mme_skipped: 0,
                 mme_passthrough: 0
             };
-            40
+            GROUPS
         ];
+        for (i, r) in rows.iter_mut().enumerate() {
+            r.mme_passthrough = STOCK_WDS[i];
+        }
         let mut timing = Timing::default();
         assert!(timing.add(&rows, Duration::ZERO, false).is_ok());
         assert!(timing.add(&rows, Duration::ZERO, true).is_err());
-        rows[21].mme_patched = 15;
-        rows[21].mme_skipped = 1;
+        rows[0].mme_passthrough -= 1;
+        assert!(timing.add(&rows, Duration::ZERO, false).is_err());
+        rows[0].mme_passthrough += 1;
+        rows[1].mme_patched -= 1;
+        rows[1].mme_skipped = 1;
         assert!(timing.add(&rows, Duration::ZERO, false).is_err());
     }
 }
