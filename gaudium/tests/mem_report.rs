@@ -10,9 +10,10 @@
 //! 3. Any family's itemised `MemReport` misses the verified plan total, leaves any planned buffer
 //!    outside every named part (`unclassified`), or produces invalid / inconsistent JSON detail.
 
-use std::collections::BTreeSet;
+#[path = "support/live_engines.rs"]
+mod engines;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use gaudium::engine::gemma4::{self, G4NormMode};
 use gaudium::engine::inkling2;
@@ -658,36 +659,7 @@ fn every_model_family_has_an_itemised_mem_report() {
 #[test]
 fn every_live_engine_wires_mem_report_into_load() {
     let engine_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/engine");
-    let mut rs_files = Vec::new();
-    collect_rs_files(&engine_dir, &mut rs_files);
-    rs_files.sort();
-
-    let mut live_engines: BTreeSet<String> = BTreeSet::new();
-    for path in &rs_files {
-        let rel = path.strip_prefix(&engine_dir).unwrap().to_string_lossy();
-        if rel == "mock.rs" || rel.ends_with("_tests.rs") {
-            continue;
-        }
-        let text = fs::read_to_string(path).expect("read engine source");
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("impl GenEngine for ") {
-                let ty = rest.split(|c: char| c.is_whitespace() || c == '{').next().unwrap();
-                let module = if let Some((m, _)) = ty.split_once("::") {
-                    m.to_string()
-                } else {
-                    // `impl GenEngine for Qwen4Engine` inside `qwen4/mod.rs`
-                    path.parent()
-                        .and_then(|p| p.file_name())
-                        .and_then(|s| s.to_str())
-                        .unwrap()
-                        .to_string()
-                };
-                live_engines.insert(module);
-            }
-        }
-    }
-
+    let live_engines = engines::live_engines(&engine_dir);
     assert!(
         live_engines.len() >= 4,
         "expected at least 4 live engines (qwen3, gemma4, inkling2, qwen4), found {live_engines:?}"
@@ -728,16 +700,5 @@ fn every_live_engine_wires_mem_report_into_load() {
             "live engine `{module}` ({}) does not publish MemReport to LiveReporter",
             src_path.display()
         );
-    }
-}
-
-fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    for entry in fs::read_dir(dir).expect("read dir") {
-        let p = entry.expect("dir entry").path();
-        if p.is_dir() {
-            collect_rs_files(&p, out);
-        } else if p.extension().is_some_and(|e| e == "rs") {
-            out.push(p);
-        }
     }
 }

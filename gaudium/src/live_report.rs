@@ -533,6 +533,11 @@ impl LiveReporter {
         if device.is_none() {
             return Self::disabled();
         }
+        Self::for_active_device(model)
+    }
+
+    /// Also used by the direct engine after acquiring its SCAL device and card grant.
+    pub(crate) fn for_active_device(model: &Path) -> Self {
         let site = Path::new("/etc/gaudium-live");
         let live = if site.is_symlink() && site.is_dir() {
             Self::device_in(site, live_dir_from_env(), true)

@@ -622,6 +622,22 @@ impl GraphBuilder {
             .sum()
     }
 
+    /// Stable node indices avoid conflating repeated names during offline scheduling.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn node_attributes(&self, id: NodeId) -> &[u8] {
+        &self.nodes[id.0].params
+    }
+
+    /// Dependencies beyond tensor flow and dep_groups. Refuse a requested queue
+    /// order until the direct planner also implements that ordering contract.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn direct_dependencies(&self) -> Result<&[(NodeId, NodeId)], String> {
+        if self.user_exec_group.is_some() || !self.node_exec_orders.is_empty() {
+            return Err("direct planning does not support explicit execution groups".into());
+        }
+        Ok(&self.deps)
+    }
+
     /// The parameter bytes of node `name` (tests of what a graph hands a kernel).
     #[cfg(test)]
     pub fn node_params(&self, name: &str) -> Option<&[u8]> {

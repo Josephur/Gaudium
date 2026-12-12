@@ -1,0 +1,393 @@
+//! T=1 prefill and decode use exactly the same resident layer plans. The
+//! prediction head runs only on the last prompt row and generated rows.
+use super::super::resident::LAYERS;
+use super::*;
+use crate::{core::budget::SequenceBudget, engine::qwen4_ple::PleContext};
+use g2cf_exec::runtime::dag::RunReport;
+
+fn valid_id(id: i32) -> bool {
+    (0..VOCAB as i32).contains(&id)
+}
+
+// TODO(rusty-bends-overhaul): Prompt, forced and predicted IDs are in the
+// embedding table. Cursor 4096 and out-of-range IDs never reach device code.
+pub(super) fn admit(prompt: &[i32], p: &GenParams) -> Reply<SequenceBudget> {
+    if prompt.is_empty()
+        || !prompt
+            .iter()
+            .chain(p.force_tokens.iter().flatten())
+            .all(|&id| valid_id(id))
+    {
+        return Err("direct Qwen4 needs nonempty input and token IDs in 0..248320".into());
+    }
+    if p.temperature != 0.0
+        || p.host_picked()
+        || p.spec_k.is_some()
+        || p.force_draft_k.is_some()
+        || p.insight.is_some()
+        || p.steer.is_some()
+        || p.ghost.is_some()
+    {
+        return Err("direct Qwen4 supports greedy BF16 K=0 text only".into());
+    }
+    SequenceBudget::admit(prompt.len() as u64, Some(p.max_new), KV_CHUNK)
+        .map_err(|e| format!("direct Qwen4 sequence budget: {e:?}"))
+}
+
+#[derive(Default)]
+struct Timing {
+    trace: profile::Trace,
+    publications: u64,
+    elapsed: Duration,
+    drain: Duration,
+    bell: Duration,
+}
+
+impl Timing {
+    fn add(&mut self, reports: &[RunReport], elapsed: Duration, predict: bool) -> Result<()> {
+        if reports.len() != LAYERS + usize::from(predict) {
+            return Err("missing direct publication".into());
+        }
+        for (i, r) in reports.iter().enumerate() {
+            if r.mme_patched != if i < LAYERS { 16 } else { 0 } || r.mme_skipped != 0 {
+                return Err(format!(
+                    "invalid direct routing at program {i}: {} patched, {} skipped",
+                    r.mme_patched, r.mme_skipped
+                )
+                .into());
+            }
+            self.bell += r.doorbell;
+            self.drain += r.submit_to_drain;
+        }
+        self.elapsed += elapsed;
+        self.publications += reports.len() as u64;
+        Ok(())
+    }
+}
+
+struct Row {
+    buffer: ResidentBuffer,
+    offset: u64,
+    bytes: u64,
+}
+impl Row {
+    fn upload(&self, session: &mut DagSession, bytes: &[u8]) -> Result<()> {
+        if bytes.len() as u64 != self.bytes {
+            return Err("invalid direct row upload".into());
+        }
+        session.upload_range(self.buffer, self.offset, bytes)
+    }
+    fn read(&self, session: &mut DagSession) -> Result<Vec<u8>> {
+        session.download_range(self.buffer, self.offset, self.bytes)
+    }
+}
+
+impl Model<'_> {
+    // TODO(rusty-bends-overhaul): Every host transfer targets only the named
+    // subspan of the current owner's data slab, disjoint from command pages.
+    fn row(&self, name: &str) -> Result<Row> {
+        self.slot(name, false)
+    }
+    fn slot(&self, name: &str, parity: bool) -> Result<Row> {
+        let span = self
+            .plan
+            .bind_storage(self.hbm.span())?
+            .tensor(name, parity)?;
+        let buffer = if self.sram.span().contains(span) {
+            self.sram
+        } else if self.hbm.span().contains(span) {
+            self.hbm
+        } else {
+            return Err(format!("unowned span {name}").into());
+        };
+        Ok(Row {
+            buffer,
+            offset: span.address() - buffer.address(),
+            bytes: span.bytes(),
+        })
+    }
+    pub(super) fn verify_environment(&self, session: &mut DagSession) -> Result<()> {
+        self.lease.verify()?;
+        if std::fs::read_to_string("/proc/self/maps")?.contains("libSynapse.so") {
+            return Err("unexpected Synapse mapping during direct decode".into());
+        }
+        if self.row("zero_slot")?.read(session)? != [0; 4] {
+            return Err("direct state slot must be zero".into());
+        }
+        Ok(())
+    }
+
+    fn reset(&self, session: &mut DagSession) -> Result<()> {
+        // The tail contains caches, both state parities, checkpoints and I/O.
+        // Never clear or reload the weight prefix between requests.
+        let mut off = self.plan.storage.weights;
+        let zeros = vec![0; 8 << 20];
+        while off < self.hbm.bytes() {
+            self.lease.verify()?;
+            let len = (self.hbm.bytes() - off).min(zeros.len() as u64);
+            session.upload_range(self.hbm, off, &zeros[..len as usize])?;
+            off += len;
+        }
+        self.verify_environment(session)
+    }
+
+    fn step(
+        &self,
+        session: &mut DagSession,
+        ctx: &mut PleContext,
+        position: usize,
+        id: i32,
+        predict: bool,
+        timing: &mut Timing,
+    ) -> Result<()> {
+        self.lease.verify()?;
+        if position >= KV_CHUNK as usize || !valid_id(id) {
+            return Err("invalid direct Qwen4 cursor or token".into());
+        }
+        let mut ple = [0; 2 * HIDDEN];
+        self.ple.tables[0]
+            .1
+            .lookup_bf16_bytes(ctx, &[id], &mut ple)?;
+        super::super::finite(&[&ple])?;
+        self.row("L1_ple_emb")?.upload(session, &ple)?;
+        self.row("ids")?.upload(session, &id.to_le_bytes())?;
+        self.row("cursor")?
+            .upload(session, &(position as i32).to_le_bytes())?;
+        let jobs: Vec<_> = self.programs.sequence(position % 2 != 0, predict).collect();
+        let (reports, elapsed) = timing.trace.submit(session, &jobs)?;
+        timing.add(&reports, elapsed, predict)?;
+        ctx.advance(&[id]);
+        Ok(())
+    }
+
+    fn emit(
+        &self,
+        session: &mut DagSession,
+        params: &GenParams,
+        report: &mut GenReport,
+    ) -> Result<i32> {
+        let token = self.row("tokens")?.read(session)?;
+        let predicted = i32::from_le_bytes(token.try_into().map_err(|_| "invalid argmax output")?);
+        if !valid_id(predicted) {
+            return Err(format!("invalid direct argmax {predicted}").into());
+        }
+        let pos = report.generated_tokens.len();
+        let forced = params.force_tokens.as_ref().and_then(|f| f.get(pos));
+        let trace = forced.is_some() && self.verbose;
+        let row = if params.logprobs.is_some() || params.sample_check || forced.is_some() {
+            let raw = self.row("logits")?.read(session)?;
+            if raw.len() != VOCAB as usize * 2 {
+                return Err("invalid direct logits extent".into());
+            }
+            super::super::finite(&[&raw])?;
+            let values: Vec<_> = raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes)
+                .collect();
+            if params.sample_check {
+                let mut top = 0;
+                for (i, &v) in values.iter().enumerate().skip(1) {
+                    if crate::fp8::bf16_to_f32(v) > crate::fp8::bf16_to_f32(values[top]) {
+                        top = i;
+                    }
+                }
+                report.sample_check_rows += 1;
+                if top != predicted as usize {
+                    return Err(format!(
+                        "direct argmax disagrees at row {pos}: card {predicted}, host {top}"
+                    )
+                    .into());
+                }
+            }
+            Some(values)
+        } else {
+            None
+        };
+        Ok(super::super::super::record_pick(
+            params,
+            VOCAB,
+            pos,
+            predicted,
+            row.as_deref(),
+            &mut report.forks,
+            trace,
+        ))
+    }
+
+    pub(super) fn generate(
+        &self,
+        session: &mut DagSession,
+        r: &Request,
+        windows: &[ProfileWindow],
+        request: u64,
+    ) -> Result<GenReport> {
+        let mut budget = admit(&r.prompt, &r.params)?;
+        let mut report = GenReport {
+            prompt_tokens: r.prompt.len(),
+            method: "K=0 BF16 Direct-SCAL greedy".into(),
+            ..Default::default()
+        };
+        if self.resume.is_some() {
+            report.method.push_str(" (restored prefill)");
+        }
+        self.live
+            .begin_request(r.prompt.len() as u64, &report.method, "");
+        let mut ctx = PleContext::new(&self.ple.cfg);
+        let timing = |prefill| Timing {
+            trace: profile::Trace::new(windows, request, prefill),
+            ..Timing::default()
+        };
+        let mut prefill = timing(true);
+        let mut decode = timing(false);
+        let cancelled = || r.cancel.load(Ordering::Relaxed) || crate::signals::term_requested();
+        let start = Instant::now();
+        self.reset(session)?;
+        if let Some(archive) = &self.resume {
+            // TODO(rusty-bends-overhaul): The next input state is chosen by
+            // the number of logical rows, independent of the source tile count.
+            let odd = r.prompt.len() % 2 == 1;
+            archive.restore(&r.prompt, |name, bytes| {
+                self.lease.verify()?;
+                self.slot(name, odd)?.upload(session, bytes)
+            })?;
+            ctx.advance(&r.prompt);
+            report.reused_tokens = r.prompt.len() as u64;
+            report.prefix_common = report.reused_tokens;
+            self.live.set_cached(report.reused_tokens);
+            if !budget.is_exhausted() && !cancelled() {
+                self.lease.verify()?;
+                self.programs.readout(session)?;
+            }
+        } else {
+            for (position, &id) in r.prompt.iter().enumerate() {
+                if cancelled() {
+                    report.stopped_by_cancel = true;
+                    return Ok(report);
+                }
+                let last = position + 1 == r.prompt.len();
+                self.step(
+                    session,
+                    &mut ctx,
+                    position,
+                    id,
+                    last && !budget.is_exhausted(),
+                    &mut prefill,
+                )
+                .map_err(|e| format!("direct prefill {position}: {e}"))?;
+                self.live.prefill_progress(position as u64 + 1);
+            }
+        }
+        let mut decode_start = None;
+        while !budget.is_exhausted() {
+            if cancelled() {
+                report.stopped_by_cancel = true;
+                break;
+            }
+            if let Some(&id) = report.generated_tokens.last() {
+                let position = r.prompt.len() + report.generated_tokens.len() - 1;
+                self.step(session, &mut ctx, position, id, true, &mut decode)
+                    .map_err(|e| format!("direct decode {position}: {e}"))?;
+            }
+            let next = self.emit(session, &r.params, &mut report)?;
+            if decode_start.is_none() {
+                let now = Instant::now();
+                decode_start = Some(now);
+                self.live
+                    .first_token(Some((now - start).as_secs_f64() * 1000.), 1);
+            } else {
+                self.live
+                    .step_with(1, 0, 0, readout::step_key(1, false), || {
+                        readout::step(self.spec, KV_CHUNK, 1)
+                    });
+            }
+            budget.record_emitted(1);
+            report.generated_tokens.push(next);
+            r.reply
+                .send(Ok(Event::Token(next)))
+                .map_err(|_| "direct request closed")?;
+            if r.params.stop_on_eos
+                && (self.spec.eos_token_ids.contains(&next)
+                    || r.params.extra_eos_ids.contains(&next))
+            {
+                report.stopped_by_eos = true;
+                break;
+            }
+        }
+        let end = Instant::now();
+        let first = decode_start.unwrap_or(end);
+        report.ttft_ms = (first - start).as_secs_f64() * 1000.;
+        report.prefill_tok_s = (r.prompt.len() as u64 - report.reused_tokens) as f64 * 1000.
+            / report.ttft_ms.max(1e-9);
+        // A K=0 decode launch is one complete run_sequence. The first
+        // prediction belongs to prefill. Report physical publications separately.
+        report.launches = report.generated_tokens.len().saturating_sub(1) as u64;
+        let steps = report.launches as f64;
+        if steps > 0. {
+            report.decode_ms = (end - first).as_secs_f64() * 1000.;
+            report.decode_tok_s = steps * 1000. / report.decode_ms.max(1e-9);
+            report.ms_per_step = report.decode_ms / steps;
+            report.tokens_per_launch = 1.;
+            if self.verbose {
+                let ms = |d: Duration| d.as_secs_f64() * 1000. / steps;
+                eprintln!(
+                    "[gaudium] Direct-SCAL per decode row: sequence {:.4} ms, summed submit-to-drain {:.4} ms, doorbells {:.5} ms, {} publications, {} routed WDs per ARC",
+                    ms(decode.elapsed),
+                    ms(decode.drain),
+                    ms(decode.bell),
+                    decode.publications / report.launches,
+                    LAYERS * 2 * super::super::EXPERTS
+                );
+            }
+        }
+        self.verify_environment(session)?;
+        prefill.trace.finish()?;
+        decode.trace.finish()?;
+        Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_bounds_precede_embedding_or_state_access() {
+        let mut p = GenParams::default();
+        assert!(admit(&[0, 248319], &p).is_ok());
+        let edge = admit(&[1; 3967], &p).unwrap();
+        assert_eq!(edge.max_new(), 1);
+        for ids in [&[][..], &[-1], &[248320], &[1; 3968], &[1; 4097]] {
+            assert!(admit(ids, &p).is_err());
+        }
+        p.force_tokens = Some(vec![248320]);
+        assert!(admit(&[0], &p).is_err());
+        p.force_tokens = None;
+        p.temperature = 0.5;
+        assert!(admit(&[0], &p).is_err());
+    }
+
+    #[test]
+    fn skipped_or_missing_expert_work_is_fatal() {
+        let mut rows = vec![
+            RunReport {
+                sobs: [0; 8],
+                compute_increments: 1,
+                doorbell: Duration::ZERO,
+                submit_to_drain: Duration::ZERO,
+                mme_patched: 16,
+                mme_skipped: 0,
+                mme_passthrough: 0
+            };
+            40
+        ];
+        let mut timing = Timing::default();
+        assert!(timing.add(&rows, Duration::ZERO, false).is_ok());
+        assert!(timing.add(&rows, Duration::ZERO, true).is_err());
+        rows[21].mme_patched = 15;
+        rows[21].mme_skipped = 1;
+        assert!(timing.add(&rows, Duration::ZERO, false).is_err());
+    }
+}

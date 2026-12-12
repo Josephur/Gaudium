@@ -14,7 +14,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use gaudium::core::kv_cache::KvDtype;
 use gaudium::engine::insight::{self, Unit, PENDING};
@@ -261,37 +261,8 @@ fn every_model_family_describes_its_step_taps_or_is_pending() {
     assert_eq!(listed.len(), PENDING.len(), "a family listed twice in PENDING");
 }
 
-/// The module a live engine (`impl GenEngine for <Type>`) is defined in, for every non-mock
-/// engine under `src/engine/`.
-fn live_engines(engine_dir: &Path) -> BTreeSet<String> {
-    let mut rs_files = Vec::new();
-    collect_rs_files(engine_dir, &mut rs_files);
-    rs_files.sort();
-    let mut out = BTreeSet::new();
-    for path in &rs_files {
-        let rel = path.strip_prefix(engine_dir).unwrap().to_string_lossy();
-        if rel == "mock.rs" || rel.ends_with("_tests.rs") {
-            continue;
-        }
-        let text = fs::read_to_string(path).expect("read engine source");
-        for line in text.lines() {
-            if let Some(rest) = line.trim().strip_prefix("impl GenEngine for ") {
-                let ty = rest.split(|c: char| c.is_whitespace() || c == '{').next().unwrap();
-                let module = match ty.split_once("::") {
-                    Some((m, _)) => m.to_string(),
-                    None => path
-                        .parent()
-                        .and_then(|p| p.file_name())
-                        .and_then(|s| s.to_str())
-                        .unwrap()
-                        .to_string(),
-                };
-                out.insert(module);
-            }
-        }
-    }
-    out
-}
+#[path = "support/live_engines.rs"]
+mod engines;
 
 /// The engine modules a pending family's models load into.
 fn pending_module(family: ModelFamily) -> &'static str {
@@ -310,7 +281,7 @@ fn pending_module(family: ModelFamily) -> &'static str {
 #[test]
 fn every_live_engine_runs_the_shared_taps_or_is_pending() {
     let engine_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/engine");
-    let live = live_engines(&engine_dir);
+    let live = engines::live_engines(&engine_dir);
     assert!(live.len() >= 4, "expected at least 4 live engines, found {live:?}");
     let pending: BTreeSet<&str> = PENDING.iter().map(|(f, _, _)| pending_module(*f)).collect();
     let loader = fs::read_to_string(engine_dir.join("mod.rs")).expect("read engine/mod.rs");
@@ -330,9 +301,9 @@ fn every_live_engine_runs_the_shared_taps_or_is_pending() {
                 .unwrap_or_else(|e| panic!("live engine `{module}`: read {}: {e}", child_path.display()));
             src.push_str(&text);
         }
-        if module == "embed" {
-            // Embedding models only run prefill/pooling forward passes with no decode steps or
-            // KV-step taps; verify they fail closed or record multi-model opt-out via NIC options.
+        if matches!(module.as_str(), "embed" | "qwen4/direct/decode") {
+            // Embedding has no decode step. Direct-SCAL has no NIC taps in its
+            // CLI-only row programs. Both must reject requests for these features.
             assert!(
                 src.contains("nic::options::untapped_reason"),
                 "live engine `{module}` ({}) has no decode taps and must reject NIC tap flags via nic::options::untapped_reason",
@@ -367,15 +338,4 @@ fn path_children(src: &str) -> Vec<String> {
         .filter_map(|rest| rest.split('"').next())
         .map(str::to_string)
         .collect()
-}
-
-fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    for entry in fs::read_dir(dir).expect("read dir") {
-        let p = entry.expect("dir entry").path();
-        if p.is_dir() {
-            collect_rs_files(&p, out);
-        } else if p.extension().is_some_and(|e| e == "rs") {
-            out.push(p);
-        }
-    }
 }

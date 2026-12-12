@@ -105,10 +105,11 @@ struct Glue {
 
 // Instantiates `guid` for these tensors through the glue and runs it on the simulator. Returns "" or what went wrong; the
 // simulator's return value (the kernel's simulated cycle count) goes to `cycles`.
+static std::string g_kdir;
 static unsigned int g_cycles = 0;
 static std::string g_note;   // what a passing case measured, printed beside its result
 static std::string simulate(Glue& glue, const char* guid, std::vector<Buf*> ins, std::vector<Buf*> outs,
-                            std::vector<uint32_t> node_params = {}, const char* expected_elf = nullptr, bool lookup = false) {
+                            std::vector<uint32_t> node_params = {}, const char* expected_elf = nullptr, bool lookup = false, unsigned direct_points = 0) {
     std::vector<Tensor> in_t, out_t;
     for (Buf* b : ins) in_t.push_back(gc_tensor(*b));
     for (Buf* b : outs) out_t.push_back(gc_tensor(*b));
@@ -149,8 +150,24 @@ static std::string simulate(Glue& glue, const char* guid, std::vector<Buf*> ins,
         table_descriptor = descriptor(layout);
         table_descriptor.baseAddrUnion.baseAddr = addr;
     }
-    GlueCodeReturn r = glue.instantiate(&p, &k);
-    if (r != GLUE_SUCCESS) return "the glue refused the instantiation (GlueCodeReturn " + std::to_string(static_cast<int>(r)) + ")";
+    if (direct_points) {
+        // Direct-SCAL programs have no graph compiler glue. As in the resident
+        // runtime, use a single axis and full tensor descriptors.
+        FILE* f = fopen((g_kdir + "/" + guid + "_gaudi2.o").c_str(), "rb");
+        if (!f) return "missing direct kernel ELF";
+        const size_t n = fread(elf.data(), 1, elf.size(), f);
+        const bool valid = n > 0 && feof(f) && !ferror(f);
+        fclose(f);
+        if (!valid) return "invalid direct kernel ELF size";
+        k.kernel.elfSize = static_cast<uint32_t>(n);
+        k.indexSpaceRank = 1;
+        k.indexSpaceGeometry[0] = direct_points;
+        for (auto& a : in_ap) a.allRequired = 1;
+        for (auto& a : out_ap) a.allRequired = 1;
+    } else {
+        GlueCodeReturn r = glue.instantiate(&p, &k);
+        if (r != GLUE_SUCCESS) return "the glue refused the instantiation (GlueCodeReturn " + std::to_string(static_cast<int>(r)) + ")";
+    }
     if (expected_elf) {
         using ElfGet = int (*)(const char*, const unsigned char**, uint64_t*);
         auto get = reinterpret_cast<ElfGet>(dlsym(glue.lib, "GaudiumElfGet"));
@@ -762,7 +779,6 @@ static std::string case_qsa_select(Glue& g, bool wide) {
 }
 
 
-static std::string g_kdir;
 
 // Compare every output, including both halfwords next to an odd-offset router slice.
 static std::string case_wave_plan(Glue&, bool fp8) {
@@ -951,7 +967,59 @@ static std::string case_moe_ar_expand(Glue& /*tpc_glue*/, bool dst) {
     return "";
 }
 
+static std::string case_direct_silu(Glue& g) {
+    Buf x(DATA_BF16, {65536, 1}), y(DATA_BF16, {65536, 1});
+    for (unsigned i = 0; i < x.count(); ++i) x.bf16()[i] = static_cast<uint16_t>(i);
+    std::string e = simulate(g, "direct_silu", {&x}, {&y}, {}, nullptr, false, 512);
+    if (!e.empty()) return e;
+    // FNV-1a of the little-endian output. Both one 65536-element launch and
+    // 256 independent 256-element silu_fwd_bf16 launches on the HL-225 agreed.
+    uint64_t hash = 14695981039346656037ull;
+    for (uint8_t b : y.bytes) hash = (hash ^ b) * 1099511628211ull;
+    if (hash != 0x727a785d3b32d0eaull) return "BF16 SiLU rounding changed";
+    g_note = "all 65536 BF16 encodings";
+    return "";
+}
+
+static std::string case_direct_embed(Glue& g) {
+    Buf table(DATA_BF16, {2048, 2}), id(DATA_I32, {1}), r(DATA_BF16, {8192, 1});
+    for (unsigned i = 0; i < table.count(); ++i) table.bf16()[i] = i + 1;
+    for (int32_t token : {1, 0, -1, 248320}) {
+        memcpy(id.bytes.data(), &token, sizeof(token));
+        std::fill(r.bytes.begin(), r.bytes.end(), 0xa5);
+        std::string e = simulate(g, "direct_embed", {&table, &id}, {&r}, {}, nullptr, false, 16);
+        if (!e.empty()) return e;
+        for (unsigned j = 0; j < r.count(); ++j) {
+            const uint16_t expected = token == 0 || token == 1 ? table.bf16()[2048 * token + j % 2048] : 0;
+            if (r.bf16()[j] != expected) return "wrong embedding or stream offset";
+        }
+    }
+    return "";
+}
+
+static std::string case_direct_wave_plan(Glue& g) {
+    Buf ids(DATA_I32, {8, 1}), pos(DATA_I32, {8, 1}), routes(DATA_I32, {16}), counts(DATA_I32, {8});
+    const uint32_t values[] = {0, 255, 39, 1, 256, UINT32_MAX, 2, 171};
+    memcpy(ids.bytes.data(), values, sizeof(values));
+    for (Buf* b : {&pos, &routes, &counts}) std::fill(b->bytes.begin(), b->bytes.end(), 0xa5);
+    std::string e = simulate(g, "direct_wave_plan", {&ids}, {&pos, &routes, &counts}, {}, nullptr, false, 1);
+    if (!e.empty()) return e;
+    uint32_t slots[16], n[8], order[8];
+    memcpy(slots, routes.bytes.data(), sizeof(slots));
+    memcpy(n, counts.bytes.data(), sizeof(n));
+    memcpy(order, pos.bytes.data(), sizeof(order));
+    for (unsigned i = 0; i < 8; ++i) {
+        uint32_t expected = values[i] < 256 ? 65536 + values[i] : 0;
+        if (slots[i] != expected || slots[i+8] != expected || n[i] != expected >> 16 || order[i] != i)
+            return "incorrect compact route, order or height";
+    }
+    return "";
+}
+
 static const Case CASES[] = {
+    {"direct_silu", case_direct_silu},
+    {"direct_embed", case_direct_embed},
+    {"direct_wave", case_direct_wave_plan},
     {"wave_plan", [](Glue& g) { return case_wave_plan(g, false); }},
     {"wave_plan_fp8", [](Glue& g) { return case_wave_plan(g, true); }},
     {"moe_expand", case_moe_expand},

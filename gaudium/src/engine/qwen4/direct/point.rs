@@ -1,0 +1,89 @@
+//! BF16 Qwen4-35B-A3B single-token point operations. Inputs precede outputs.
+//! The owner validates the input token, fences the route producer and binds
+//! both compact projections to the same eight active slots in router order.
+use super::{
+    abi::{grid, program},
+    experts::ONE,
+    Program,
+};
+use g2cf_exec::tpc::{
+    Element::{Bf16, F32, I32, U32},
+    Operand::{Input, Output},
+};
+
+pub(super) fn contract(guid: &str) -> Option<Program> {
+    Some(match guid {
+        // The only output is hc_expand's R0. No x0 or separate concat.
+        "gather_fwd_bf16" => program!(
+            "direct_embed_gaudi2.o",
+            "bc27a1393a2b2d7051d00215e46c78b3c0e893919f002de0854bae302aed4a7ebbb9e7f97248201e361675fe9e9a317d",
+            grid([16, 1], 1), [],
+            Input(Bf16) => [2048, 248320],
+            Input(I32) => [1],
+            Output(Bf16) => [8192, 1],
+        ),
+        // Match the BF16 exponential, denominator, reciprocal and product.
+        "silu_fwd_bf16" => program!(
+            "direct_silu_gaudi2.o",
+            "22a0fb90dda7325eac362797a87549a84d97bf114720cea60118adac832b741ed73527abc9c6512e73d955ba8887e8e5",
+            grid([2, 1], 1), [],
+            Input(Bf16) => [256, 1],
+            Output(Bf16) => [256, 1],
+        ),
+        // Shared-gate variant, K=8 and routed-only flag. The dense table
+        // is unused. Keep the full ABI, including the shared FP32 slot.
+        "gaudium_moe_route" => program!(
+            "moe_routesg_gaudi2.o",
+            "607c92bfbc5205c66fad3b780253328825f5740cf94c3bda9a91f562d89f210c341ad40cc77c713bf011cd8fd726ec38",
+            ONE, [8, 1],
+            Input(Bf16) => [256, 1],
+            Input(Bf16) => [1, 1],
+            Output(I32) => [8, 1],
+            Output(F32) => [8, 1],
+            Output(Bf16) => [256, 1],
+            Output(F32) => [192, 2, 1],
+            Output(Bf16) => [8, 1],
+        ),
+        // One 512-channel shared block reads rw2[128,0,0] (first = 256).
+        "gaudium_moe_act" => program!(
+            "moe_act_gaudi2.o",
+            "d5196a5458272b725ea8f970d58120f7abc07db47bb7d0e500c936a6afe622b203be848b3c19fd301cc3d87975ee811f",
+            ONE, [512, 256],
+            Input(Bf16) => [512, 1],
+            Input(Bf16) => [512, 1],
+            Input(F32) => [192, 2, 1],
+            Output(Bf16) => [512, 1],
+        ),
+        // Omit meta and rtr_in. Replace rtr_out with the two adjacent
+        // eight-word compact runs (W12 then W3) in one aligned HBM view.
+        "gaudium_moe_wave_plan" => program!(
+            "direct_wave_plan_gaudi2.o",
+            "6c6fd300782d36d3d8085520956b37d58838c872ec2bbf2883cabf717b2dc7de3e06d2ff943c143a30be4883625fa377",
+            ONE, [],
+            Input(I32) => [8, 1],
+            Output(I32) => [8, 1],
+            Output(U32) => [16],
+            Output(I32) => [8],
+        ),
+        "gaudium_moe_mgather" => program!(
+            "moe_mgather_gaudi2.o",
+            "f895ad1cad77fb941a6c286c30519f5096d8e808caa7a57f134403d49b4a393ac10c44e1be6d7b23144b941920684d45",
+            ONE, [8],
+            Input(Bf16) => [2048, 1],
+            Input(I32) => [8, 1],
+            Output(Bf16) => [2048, 8],
+        ),
+        // The complete BF16 column, with lowest token ID winning ties.
+        "argmax_fwd_bf16" => program!(
+            "ga_argmax_gaudi2.o",
+            "4239fad17da1f63faa088212d7c8e70e0821a12220f489f53ea5de0197f3f788383791373426793d715f7f9e71870ac7",
+            ONE, [],
+            Input(Bf16) => [248320, 1],
+            Output(I32) => [1, 1],
+        ),
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests;

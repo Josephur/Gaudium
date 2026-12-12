@@ -69,6 +69,8 @@ const STAGE_BUF_BYTES: usize = 64 * 1024 * 1024;
 pub struct Qwen3Config {
     /// Host prefix-store reservation carried into the PLE placement plan.
     pub prefix_ram_reservation: Option<u64>,
+    /// Explicit, private prompt state for standalone Qwen4 Direct-SCAL comparisons.
+    pub q4_save_prefill: Option<PathBuf>,
     /// The mixed server has a separate Qwen4 target for --mme-buckets-v2.
     pub mixed_bucket_server: bool,
     pub ple_tier: Option<crate::engine::qwen4_ple_tier::PleTier>,
@@ -180,6 +182,7 @@ impl Qwen3Config {
     pub fn new(model_dir: PathBuf, kernels_dir: PathBuf) -> Self {
         Self {
             prefix_ram_reservation: None,
+            q4_save_prefill: None,
             mixed_bucket_server: false,
             ple_tier: None,
             model_dir,

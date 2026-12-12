@@ -74,6 +74,7 @@ models/
 *.onnx
 *.npy
 *.npz
+*.w12
 *.f32
 *.tar
 *.tar.gz

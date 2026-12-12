@@ -1,0 +1,208 @@
+use super::*;
+use crate::{
+    engine::qwen4::{
+        direct::{experts, planner::DecodePlan},
+        graphs,
+        tests::spec_35b,
+    },
+    synapse::{ffi::SynDataType, graph::TensorId, ops::u32_params},
+};
+use g2cf_exec::{
+    arena::{Arena, SRAM_BYTES},
+    kernel::Kernel,
+    packets::PacketError,
+    tpc::{Cache, Tensor, KERNEL_BYTES},
+};
+use std::{collections::BTreeMap, path::PathBuf};
+
+const MODEL: u64 = 0x1001_6000_0000_0000;
+
+// Use the real graph and planner for both state parities. Keep one set of
+// arguments per GUID for negative cases and optional release authentication.
+fn cases() -> BTreeMap<String, (Program, Vec<Tensor>)> {
+    let spec = spec_35b();
+    let plan = DecodePlan::build(&spec).unwrap();
+    let model = Arena::hbm(MODEL, plan.storage.bytes()).unwrap().backing();
+    let bindings = plan.bind_storage(model).unwrap();
+    let graph = graphs::build_q4_decode_step_graph_mode(&spec, 4096, 1, true, true, &[]);
+    let mut cases = BTreeMap::new();
+    let mut count = 0;
+    for node in graph.node_io_views() {
+        let sequence = [
+            "gaudium_gdn_",
+            "gaudium_qsa_",
+            "gaudium_attn_",
+            "gaudium_ple_",
+        ]
+        .iter()
+        .any(|p| node.guid.starts_with(p));
+        let Some(p) = contract(node.guid) else {
+            assert!(!sequence, "missing {}", node.guid);
+            continue;
+        };
+        assert!(sequence);
+        count += 1;
+        let fields = node.inputs.iter().chain(&node.outputs);
+        let operands: Vec<_> = fields
+            .clone()
+            .enumerate()
+            .map(|(i, t)| {
+                let element = match graph.tensor_dtype(TensorId(t.id)) {
+                    SynDataType::Bf16 => Bf16,
+                    SynDataType::Float => F32,
+                    SynDataType::Int32 => I32,
+                    _ => panic!("unexpected dtype for {}", t.name),
+                };
+                if i < node.inputs.len() {
+                    Input(element)
+                } else {
+                    Output(element)
+                }
+            })
+            .collect();
+        assert_eq!(p.spec.operands, operands, "{}", node.name);
+        assert_eq!(p.spec.scalar_words, p.scalars.len());
+        // The glue augments graph parameters with sizes and derived constants.
+        let params = match node.guid {
+            "gaudium_gdn_prep" | "gaudium_gdn_f32v" | "gaudium_gdn_post" | "gaudium_ple_conv" => {
+                &p.scalars[1..]
+            }
+            "gaudium_gdn_gate" | "gaudium_ple_gate" | "gaudium_attn_post_f32" => &[],
+            "gaudium_attn_prep" => &p.scalars[1..2],
+            "gaudium_qsa_gather" => &p.scalars[1..3],
+            _ => p.scalars,
+        };
+        assert_eq!(
+            graph.node_params(node.name).unwrap(),
+            u32_params(params),
+            "{}",
+            node.name
+        );
+        let [args, _] = [false, true].map(|parity| {
+            let args = fields
+                .clone()
+                .map(|t| {
+                    let span = bindings.tensor(t.name, parity).unwrap();
+                    assert_eq!(span.bytes(), t.bytes, "{}", t.name);
+                    let dims: Vec<_> = t.dims.iter().map(|&d| u32::try_from(d).unwrap()).collect();
+                    Tensor::dense(span, &dims).unwrap()
+                })
+                .collect::<Vec<_>>();
+            (p.spec.validate)(&args, p.scalars, &p.space)
+                .unwrap_or_else(|e| panic!("{}: {e}", node.name));
+            args
+        });
+        cases.entry(node.guid.to_owned()).or_insert((p, args));
+    }
+    assert_eq!((count, cases.len()), (202, 14));
+    cases
+}
+
+#[test]
+fn wave_decode_contracts_reject_altered_views_scalars_partitions_and_code() {
+    let cases = cases();
+    assert_eq!(
+        cases["gaudium_ple_gate"].0.scalars,
+        [2048, (1.0 / 2048f32.sqrt()).to_bits()]
+    );
+    assert_eq!(cases["gaudium_qsa_gather"].0.scalars, [1, 0, 512, 24, 12]);
+    assert_eq!(cases["gaudium_attn_prep"].0.scalars, [1, 0, 1, 4096]);
+    for (guid, (p, args)) in cases {
+        let check = p.spec.validate;
+        assert!(p
+            .spec
+            .authenticate(Kernel::binary(&[0; 32]).unwrap())
+            .is_err());
+        assert!(check(&args[1..], p.scalars, &p.space).is_err());
+        assert!(check(&args, &[], &p.space).is_err());
+        for i in 0..p.scalars.len() {
+            let mut changed = p.scalars.to_vec();
+            changed[i] ^= 1;
+            assert!(check(&args, &changed, &p.space).is_err());
+        }
+        for i in 0..args.len() {
+            let mut wrong = args.clone();
+            wrong[i].size[0] += 1;
+            assert!(check(&wrong, p.scalars, &p.space).is_err());
+            wrong[i] = args[i];
+            wrong[i].stride[0] += 1;
+            assert!(check(&wrong, p.scalars, &p.space).is_err());
+            wrong[i] = args[i];
+            let b = args[i].buffer;
+            let extended = Arena::hbm(MODEL, b.bytes() + 1).unwrap().backing();
+            for buffer in [
+                b.subspan(0, b.bytes() - 1).unwrap(),
+                extended,
+                extended.subspan(1, b.bytes()).unwrap(),
+            ] {
+                wrong[i].buffer = buffer;
+                assert!(check(&wrong, p.scalars, &p.space).is_err());
+            }
+        }
+        if matches!(guid.as_str(), "gaudium_qsa_score" | "gaudium_qsa_select") {
+            let mut wrong = args.clone();
+            wrong[2].buffer = Arena::hbm(MODEL, 4).unwrap().backing();
+            assert_ne!(wrong[1], wrong[2]);
+            assert!(check(&wrong, p.scalars, &p.space).is_err());
+        }
+        // Independently check the index geometry returned by the glue.
+        let [x, y] = match guid.as_str() {
+            "gaudium_gdn_prep" | "gaudium_ple_conv" => [64, 1],
+            "gaudium_gdn_f32v" | "gaudium_gdn_post" => [32, 1],
+            "gaudium_ple_gate" => [4, 1],
+            "gaudium_attn_prep" => [18, 1],
+            "gaudium_qsa_gather" => [1, 24],
+            "gaudium_qsa_sp_softmax" | "gaudium_attn_post_f32" => [16, 1],
+            "gaudium_qsa_sp_out" => [8, 2],
+            _ => [1, 1],
+        };
+        assert_eq!(p.space.grid, [x, y, 1, 1, 1], "{guid}");
+        assert_eq!(p.space.base, [0; 5]);
+        assert_eq!(p.space.first_tpc, 0);
+        let mut boxes = 1;
+        for (dim, width) in p.space.grid.into_iter().zip(p.space.box_size) {
+            assert_eq!(dim % width, 0);
+            boxes *= dim / width;
+        }
+        assert!((1..=24).contains(&boxes));
+        let mut altered = [p.space; 4];
+        altered[0].base[0] += 1;
+        altered[1].grid[0] += 1;
+        altered[2].box_size[0] += 1;
+        altered[3].first_tpc += 1;
+        for wrong in altered {
+            assert!(check(&args, p.scalars, &wrong).is_err());
+        }
+    }
+}
+
+#[test]
+#[ignore = "host only, requires GAUDIUM_KERNELS with the release objects"]
+fn release_objects_authenticate_and_require_the_expected_vlm_mode() {
+    let dir = PathBuf::from(std::env::var_os("GAUDIUM_KERNELS").unwrap());
+    let hbm = Arena::hbm(MODEL, 128 << 30).unwrap().backing();
+    let code = hbm
+        .subspan(hbm.bytes() - KERNEL_BYTES, KERNEL_BYTES)
+        .unwrap();
+    let owned = [hbm, Arena::sram(SRAM_BYTES).unwrap().backing()];
+    for (guid, (p, args)) in cases() {
+        let data = experts::object(&dir, p.file).unwrap();
+        let program = experts::checked(&data, p.file, p.spec).unwrap();
+        let h6 = !matches!(
+            guid.as_str(),
+            "gaudium_gdn_f32v"
+                | "gaudium_qsa_score"
+                | "gaudium_qsa_select"
+                | "gaudium_qsa_gather"
+                | "gaudium_qsa_sp_softmax"
+        );
+        assert_eq!(program.needs_h6(), h6, "{guid}");
+        assert_eq!(program.small_vlm(), h6, "{guid}");
+        let launch = program.launch(&owned, code, &args, p.scalars, p.space, Cache::Prefetch);
+        if h6 {
+            assert!(matches!(launch, Err(PacketError::Sync)));
+        } else {
+            assert!(!launch.unwrap().small_vlm());
+        }
+    }
+}
