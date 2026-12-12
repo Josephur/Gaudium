@@ -5,7 +5,9 @@ pub(crate) mod capture;
 mod combine;
 mod device;
 mod experts;
+mod hot;
 pub use experts::replay_experts;
+pub use hot::replay_hot;
 pub mod planner;
 
 use crate::synapse::recipe_cache::sha256_hex;
@@ -50,7 +52,7 @@ fn finite(parts: &[&[u8]]) -> Result<(), String> {
             .iter()
             .any(|b| u16::from_le_bytes(*b) & 0x7f80 == 0x7f80)
         {
-            return Err("nonfinite BF16 data in Qwen4 W12 capture".into());
+            return Err("nonfinite BF16 data in Qwen4 replay".into());
         }
     }
     Ok(())
@@ -65,22 +67,29 @@ pub(crate) fn write_capture(path: &Path, parts: [&[u8]; 7]) -> Result<(), String
     }
     finite(&[down, act, y])?;
     let payload = parts.concat();
-    let hash = sha256_hex(&payload);
+    save_private(
+        path,
+        EXPERT_MAGIC,
+        &payload,
+        "W12/SwiGLU/W3, 8 active experts",
+    )
+}
+
+fn save_private(path: &Path, magic: &[u8; 8], payload: &[u8], what: &str) -> Result<(), String> {
+    let hash = sha256_hex(payload);
     // The capture contains original checkpoint bytes and a prompt-derived activation.
     let mut file = OpenOptions::new()
         .create_new(true)
         .write(true)
         .mode(0o600)
         .open(path)
-        .map_err(|e| format!("create new W12 capture: {e}"))?;
-    file.write_all(EXPERT_MAGIC)
+        .map_err(|e| format!("create new Qwen4 capture: {e}"))?;
+    file.write_all(magic)
         .and_then(|_| file.write_all(hash.as_bytes()))
-        .and_then(|_| file.write_all(&payload))
+        .and_then(|_| file.write_all(payload))
         .and_then(|_| file.sync_all())
-        .map_err(|e| format!("write W12 capture: {e}"))?;
-    eprintln!(
-        "[gaudium] captured Qwen4 layer 0 BF16 W12/SwiGLU/W3, 8 active experts, SHA-256 {hash}"
-    );
+        .map_err(|e| format!("write Qwen4 capture: {e}"))?;
+    eprintln!("[gaudium] captured Qwen4 BF16 {what}, SHA-256 {hash}");
     Ok(())
 }
 

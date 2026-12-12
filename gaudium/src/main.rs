@@ -97,6 +97,11 @@ fn print_usage() {
          \x20                                           Replay BF16 experts through the layer 0 sum.\n\
          \x20                                           Requires a new capture, pinned kernels\n\
          \x20                                           and the same lease and SCAL setup as above.\n\
+         \x20 gaudium --q4-direct-hot <capture> <model>\n\
+         \x20                                           Check Qwen4 SRAM projections against a hot\n\
+         \x20                                           capture with the same checkpoint and lease.\n\
+         \x20 GAUDIUM_Q4_CAPTURE_HOT                   New private capture of BF16 projection rows\n\
+         \x20                                           for --q4-direct-hot. Use one capture mode.\n\
          \x20 GAUDIUM_Q4_CAPTURE_W12                   New private file for a Qwen4-35B-A3B BF16\n\
          \x20                                           --generate run with Wave MME and no draft.\n\
          \x20                                           Contains weights and prompt-derived data.\n\
@@ -2823,9 +2828,9 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     all_prompts.extend(extra_text_ids);
     // a further request's image-pad placeholders become its images' token runs
     gaudium::vision::cli::expand_requests(&mut all_prompts[1..], &request_images[1..])?;
-    if let Some(path) = env::var_os("GAUDIUM_Q4_CAPTURE_W12") {
+    if let Some(path) = env::var_os("GAUDIUM_Q4_CAPTURE_W12").or_else(|| env::var_os("GAUDIUM_Q4_CAPTURE_HOT")) {
         if build_cache || params.max_new < 2 || all_prompts.len() != 1 || Path::new(&path).exists() {
-            return Err("GAUDIUM_Q4_CAPTURE_W12 requires a new path, one prompt and at least two generated tokens".into());
+            return Err("Qwen4 capture requires a new path, one prompt and at least two generated tokens".into());
         }
     }
 
@@ -5023,15 +5028,21 @@ fn main() {
     // The direct process must never stage an image override or load Synapse.
     if args
         .get(1)
-        .is_some_and(|a| a == "--q4-direct-w12" || a == "--q4-direct-experts")
+        .is_some_and(|a| matches!(a.as_str(), "--q4-direct-w12" | "--q4-direct-experts" | "--q4-direct-hot"))
     {
         let experts = args[1] == "--q4-direct-experts";
-        if args.len() != 3 + usize::from(experts) || env::var_os("GAUDIUM_Q4_CAPTURE_W12").is_some() {
-            eprintln!("FAIL: expected only a capture for --q4-direct-w12 or a capture and kernel directory for --q4-direct-experts");
+        let hot = args[1] == "--q4-direct-hot";
+        if args.len() != 3 + usize::from(experts || hot)
+            || env::var_os("GAUDIUM_Q4_CAPTURE_W12").is_some()
+            || env::var_os("GAUDIUM_Q4_CAPTURE_HOT").is_some()
+        {
+            eprintln!("FAIL: direct replay needs only a capture plus a kernel directory for --q4-direct-experts or a model directory for --q4-direct-hot");
             process::exit(2);
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        let result = if experts {
+        let result = if hot {
+            gaudium::engine::qwen4::direct::replay_hot(Path::new(&args[2]), Path::new(&args[3]))
+        } else if experts {
             gaudium::engine::qwen4::direct::replay_experts(Path::new(&args[2]), Path::new(&args[3]))
         } else {
             gaudium::engine::qwen4::direct::replay(Path::new(&args[2]))
@@ -5143,11 +5154,11 @@ fn main() {
             }
         }
     }
-    if env::var_os("GAUDIUM_Q4_CAPTURE_W12").is_some()
+    if (env::var_os("GAUDIUM_Q4_CAPTURE_W12").is_some() || env::var_os("GAUDIUM_Q4_CAPTURE_HOT").is_some())
         && (!cfg!(all(target_os = "linux", target_arch = "x86_64"))
             || !args.get(1).is_some_and(|a| a == "--generate"))
     {
-        eprintln!("FAIL: GAUDIUM_Q4_CAPTURE_W12 requires --generate on Linux x86-64");
+        eprintln!("FAIL: Qwen4 capture requires --generate on Linux x86-64");
         process::exit(2);
     }
     let park = match park.finish() {

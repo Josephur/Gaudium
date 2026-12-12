@@ -31,6 +31,10 @@ pub struct Shape {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tile {
     pub node: String,
+    pub(super) source: String,
+    pub(super) destination: String,
+    // Only this allocation is eligible for SRAM weight binding.
+    pub(super) resident: Option<Span>,
     pub input: Span,
     pub output: Span,
     /// Source matrix or expert bank. Routed weights still need a live expert ID.
@@ -654,6 +658,9 @@ impl DecodePlan {
             let n = (width - column).min(u64::from(limit)) as u32;
             self.tiles.push(Tile {
                 node: node.name.to_owned(),
+                source: a.name.to_owned(),
+                destination: c.name.to_owned(),
+                resident: self.hot.get(weight).copied(),
                 input,
                 output: output
                     .subspan(column * 2, 2 * u64::from(n))
@@ -708,7 +715,15 @@ impl Tile {
     /// A live route selects one complete expert from a verified HBM bank.
     // TODO(rusty-bends-overhaul): A routed binding requires eight distinct in-range IDs and a complete bank.
     pub fn bind(&self, bank: Span, route: Option<&[u32; super::EXPERTS]>) -> Result<Gemm> {
-        Arena::hbm(bank.address(), bank.bytes()).map_err(|e| e.to_string())?;
+        // TODO(rusty-bends-overhaul): SRAM weight spans must match the immutable reservation for this tile.
+        if Some(bank) != self.resident {
+            Arena::hbm(bank.address(), bank.bytes()).map_err(|e| e.to_string())?;
+        } else if self.routed_slot.is_some()
+            || bank.overlaps(self.input)
+            || bank.overlaps(self.output)
+        {
+            return Err("invalid resident matrix binding".into());
+        }
         if bank.bytes() != self.bank_bytes {
             return Err("wrong weight bank extent".into());
         }

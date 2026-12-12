@@ -4,6 +4,7 @@
 //! the Tier A Direct SCAL results in G2CFirm 47989d3.
 
 pub(super) mod chain;
+pub(super) mod hot;
 use super::{Memory, BANK_BYTES, EXPERTS, PAGE, PROGRAMS};
 use g2cf_exec::arena::{Arena, Span, SRAM_BYTES};
 use g2cf_exec::packets::{Ccb, Completion, Direction, Job, Transfer};

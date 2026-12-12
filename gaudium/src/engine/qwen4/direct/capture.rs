@@ -19,7 +19,10 @@ const DOWN_OUTPUT: &str = "L0_mw_Yb3";
 const DOWN_WEIGHT: &str = "L0_EW3";
 const WEIGHT: &str = "L0_EW12";
 
-pub(in super::super) struct Capture(PathBuf);
+pub(in super::super) struct Capture {
+    path: PathBuf,
+    hot: Option<super::hot::Schema>,
+}
 
 impl Capture {
     pub(in super::super) fn request(
@@ -28,13 +31,22 @@ impl Capture {
         wave: bool,
         run: Q4Run,
     ) -> Result<Option<Self>, String> {
-        let Some(path) = std::env::var_os(ENV) else {
-            return Ok(None);
+        let (path, hot) = match (
+            std::env::var_os(ENV),
+            std::env::var_os("GAUDIUM_Q4_CAPTURE_HOT"),
+        ) {
+            (None, None) => return Ok(None),
+            (Some(path), None) => (path, false),
+            (None, Some(path)) => (path, true),
+            _ => return Err("choose only one Qwen4 capture mode".into()),
         };
         if path.is_empty() || !Self::supported(cfg, spec, wave, run) {
-            return Err(format!("{ENV} requires a file path and a single-lane Qwen4-35B-A3B BF16 Wave MME load without a drafter"));
+            return Err(format!("Qwen4 capture requires a file path and a single-lane Qwen4-35B-A3B BF16 Wave MME load without a drafter"));
         }
-        Ok(Some(Self(path.into())))
+        Ok(Some(Self {
+            path: path.into(),
+            hot: hot.then(|| super::hot::Schema::new(spec)).transpose()?,
+        }))
     }
 
     fn supported(cfg: &EngineConfig, spec: &ModelSpec, wave: bool, run: Q4Run) -> bool {
@@ -55,6 +67,10 @@ impl Capture {
     }
 
     pub(in super::super) fn expose(&self, mut names: Vec<String>) -> Vec<String> {
+        if let Some(hot) = &self.hot {
+            names.extend(hot.fields.keys().cloned());
+            return names;
+        }
         names.extend([ROUTE, INPUT, OUTPUT, ACTIVATION, DOWN_OUTPUT].map(str::to_owned));
         names.extend(combine::DATA.iter().map(|(name, _, _)| name.to_string()));
         names
@@ -63,6 +79,20 @@ impl Capture {
     // TODO(rusty-bends-overhaul): Capture reads only complete persistent T=1 tensor spans.
     pub(in super::super) fn validate(&self, g: &Q4LoadGraphs) -> Result<(), String> {
         let tensors = g.step_g.persistent_tensor_specs();
+        if let Some(hot) = &self.hot {
+            for (name, &(ty, size)) in &hot.fields {
+                if !tensors.iter().any(|(n, t, d, b)| {
+                    n == name
+                        && *t == ty
+                        && d.as_slice() == [size / if ty == SynDataType::Bf16 { 2 } else { 4 }, 1]
+                        && *b == size
+                        && g.plan.scratch.get(name) == Some(b)
+                }) {
+                    return Err(format!("incompatible hot projection tensor {name}"));
+                }
+            }
+            return Ok(());
+        }
         for (name, ty, dims) in [
             (ROUTE, SynDataType::Int32, &[SLOTS as u64, 1][..]),
             (INPUT, SynDataType::Bf16, &[K as u64, SLOTS as u64][..]),
@@ -114,6 +144,15 @@ impl Capture {
             Ok(eng.stage_io.as_slice()[..len].to_vec())
         };
         let addr = |name, len| span(&eng.addrs, name, len);
+        if let Some(hot) = self.hot {
+            let mut payload = Vec::with_capacity(hot.bytes());
+            for (name, &(_, size)) in &hot.fields {
+                let n = size as usize;
+                payload.extend_from_slice(&read(addr(name, n)?, n)?);
+            }
+            hot.validate(&payload)?;
+            return super::save_private(&self.path, super::hot::MAGIC, &payload, "hot projections");
+        }
         let ids = read(addr(ROUTE, SLOTS * 4)?, SLOTS * 4)?;
         let experts = expert_addresses(addr(WEIGHT, BANK_SIZE * MATRIX)?, &ids, MATRIX)?;
         let downs = expert_addresses(
@@ -143,7 +182,7 @@ impl Capture {
             tail.extend_from_slice(&read(addr(name, n)?, n)?);
         }
         super::write_capture(
-            &self.0,
+            &self.path,
             [&gathered[..ROW], &weights, &output, &down, &act, &y, &tail],
         )
     }
@@ -214,7 +253,10 @@ mod tests {
 
     #[test]
     fn real_wave_graph_reserves_every_capture_tensor() {
-        let capture = Capture(PathBuf::new());
+        let capture = Capture {
+            path: PathBuf::new(),
+            hot: None,
+        };
         let mut graph = Q4LoadGraphs::build(
             &spec_35b(),
             &[2],
@@ -237,6 +279,34 @@ mod tests {
         assert!(capture.validate(&graph).is_err());
         *graph.plan.weights.get_mut(WEIGHT).unwrap() += 1;
         graph.plan.scratch.remove(OUTPUT);
+        assert!(capture.validate(&graph).is_err());
+    }
+
+    #[test]
+    fn hot_capture_checks_the_real_forty_layer_scratch_plan() {
+        let capture = Capture {
+            path: PathBuf::new(),
+            hot: Some(super::super::hot::Schema::new(&spec_35b()).unwrap()),
+        };
+        let mut graph = Q4LoadGraphs::build(
+            &spec_35b(),
+            &[2],
+            Some((&[2], 2048)),
+            64,
+            4096,
+            1,
+            true,
+            false,
+            false,
+            false,
+            true,
+            Q4LoadMode::Plain,
+            &[],
+            &capture.expose(vec![]),
+        )
+        .unwrap();
+        capture.validate(&graph).unwrap();
+        graph.plan.scratch.remove("L39_rid");
         assert!(capture.validate(&graph).is_err());
     }
 

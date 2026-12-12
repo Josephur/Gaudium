@@ -92,6 +92,11 @@ Usage:
                                             Replay BF16 experts through the layer 0 sum.
                                             Requires a new capture, pinned kernels
                                             and the same lease and SCAL setup as above.
+  gaudium --q4-direct-hot <capture> <model>
+                                            Check Qwen4 SRAM projections against a hot
+                                            capture with the same checkpoint and lease.
+  GAUDIUM_Q4_CAPTURE_HOT                   New private capture of BF16 projection rows
+                                            for --q4-direct-hot. Use one capture mode.
   GAUDIUM_Q4_CAPTURE_W12                   New private file for a Qwen4-35B-A3B BF16
                                             --generate run with Wave MME and no draft.
                                             Contains weights and prompt-derived data.

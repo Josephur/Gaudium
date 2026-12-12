@@ -5,8 +5,60 @@ Qwen4-35B-A3B on one HL-225. The direct process runs the gate/up projections
 (W12), SwiGLU, down projections (W3) and the weighted expert reduction without
 loading `libSynapse.so`. Routing decisions, the shared expert result and
 weights come from a separate Synapse capture. Generation still uses Synapse.
+A second replay checks individual dense projections from all 40 layers.
 Full direct token rate, cross-layer execution and full-step bubble reduction
 remain unmeasured.
+
+## Checkpoint projections across the 40 layers
+
+Tier A, December 12, 2026, Indianapolis (EST). The placement replay uses
+the same BF16 K=0 model, JSON prompt, 4,096 context and driver as the
+expert experiment. The capture matched all 128 greedy reference tokens.
+It saves only the input and output rows of the selected products and the
+40 sets of eight routed expert IDs. The separate Direct-SCAL process
+reconstructs the step graph and reads the weights from the checkpoint.
+No device address is deserialized.
+
+The replay loads all 45,626,368 planned parameter bytes into the 48 MiB
+SRAM arena, including the TPC parameters. It runs 80 HC injection
+projections, 30 padded GDN BA products, 40 shared gates and 22 routers
+directly from their reserved SRAM addresses. It runs the other 18 routers
+from HBM. Each projection uses the actual planned input and output
+addresses in the 4,657,792-byte scratch area. The host supplies the
+corresponding captured activation before each independent product.
+The TPC parameters are checked for integrity only.
+
+The [Gaudi architecture overview](https://docs.habana.ai/en/latest/Gaudi_Overview/Gaudi_Architecture.html)
+and Tier B `specs/gaudi2/mme.h` describe shared memory access and the MME
+operand address fields. The binding checks permit exactly the SRAM span
+reserved for each matrix. The existing checked HBM bindings provide the
+control for the same packed matrix.
+
+Two independent card leases matched all 14,440 BF16 output values and
+320 expert IDs per replay. An independent host check selects eight IDs
+from each router's 256 direct logits with the same tie order as Wave.
+The check does not compute the route weights or publish them on device.
+Scratch, guard bytes, command pages and immutable weights passed readback.
+The driver recorded no new faults.
+
+| Weight placement | Median sum, run 1 | Median sum, run 2 |
+|:--|--:|--:|
+| HBM | 3,163.656 µs | 3,142.906 µs |
+| SRAM | 3,018.657 µs | 3,002.494 µs |
+| Reduction | 4.58% | 4.47% |
+
+The paired rows use one warm-up per placement per matrix. For each of
+15 trial indices we sum the host submit-to-drain intervals of 172 separate
+submissions, alternating the first placement by trial and matrix. The table
+reports the median of those sums. Setup, uploads, poisoning, readback and
+reference checks are excluded. Each submission starts with inverted output
+bytes. The unpaired 18 routers run once and are excluded from timing.
+
+The same 172 projections span a median 1,333.312 µs of MME activity
+in the 16-step Synapse reference trace. Removing them from the recorded
+all-engine union reduces that union by 358.454 µs. The other 18 routers
+cover 63.447 µs, of which 0.517 µs is exposed. This overlap and the
+individual Direct-SCAL drains preclude a throughput extrapolation.
 
 ## Eight expert chains versus three stages
 
@@ -216,6 +268,21 @@ Use `--q4-direct-w12 "$CAPTURE"` instead for the W12-only measurement.
 That command also accepts the original version 1 capture. Expert replay
 requires a new version 2 capture. Delete the capture after the last replay.
 
+### Reproduce the 40-layer projection check
+
+Use the capture command above with `GAUDIUM_Q4_CAPTURE_HOT="$HOT_CAPTURE"`
+in place of `GAUDIUM_Q4_CAPTURE_W12="$CAPTURE"`. Use a fresh private path
+and the exact checkpoint used to generate the reference. Once that process
+has drained, run the following under a separate lease.
+
+```sh
+gaudi-card run --owner dev/q4-hot --lease 30 --wait 240 -- \
+  env SCAL_CFG_OVERRIDE_PATH="$FULL_SRAM_PATCH" \
+  gaudium --q4-direct-hot "$HOT_CAPTURE" "$MODEL"
+```
+
+Delete the capture after the final replay. This path uses MME products only.
+
 ## Whole-step plan and remaining work
 
 From the Rust crate, run the following offline with the checkpoint metadata.
@@ -235,9 +302,8 @@ reader of any alias finishes. This includes all 40 layers and their
 activation handoffs. The planner refuses explicit execution orders that
 it cannot preserve.
 
-The following is an offline 48 MiB layout independent of the replay
-tests. Hot weights are selected in a deterministic order. This proves capacity
-for this schedule. The selections have yet to be tested for full-step speed.
+The 40-layer replay uses this 48 MiB layout. Hot weights are selected in
+a deterministic order. The complete step still needs a timing measurement.
 
 | Reservation | Tensors | Bytes |
 |:--|--:|--:|

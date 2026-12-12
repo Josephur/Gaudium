@@ -165,6 +165,10 @@ pub fn report(plan: &DecodePlan, path: &Path) -> Result<()> {
             "tiled routed"
         } else if tile.second.is_some() {
             "paired"
+        } else if plan.hot.contains_key(&tile.weight) {
+            "resident projections"
+        } else if tile.weight.ends_with("_W_router") {
+            "HBM-only routers"
         } else {
             "tiled dense"
         };
