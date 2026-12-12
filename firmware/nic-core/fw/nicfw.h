@@ -5,7 +5,9 @@
  * scores the context ("radar"), one runs linear probes on hidden-state rows ("probes"), one looks
  * for non-finite elements in rows of a step's buffer ("watchdog", for the circuit breaker), one
  * records the progress of every launch from the compute sync manager's counters ("recorder", the
- * flight recorder of --flight-recorder-nic), every other core answers the runtime's start
+ * flight recorder of --flight-recorder-nic), one reads how far hidden-state rows point along
+ * steering directions, runs the dose rule on those readings and keeps the control table a
+ * projection kernel reads ("patcher", --steer), every other core answers the runtime's start
  * handshake and idles.
  *
  * Everything the engine and a core exchange lives in the core's own data memory (DCCM, 32 KiB):
@@ -33,11 +35,13 @@
 #define NICFW_ARC_PROBES       46
 #define NICFW_ARC_WATCHDOG     68
 #define NICFW_ARC_RECORDER     47
+#define NICFW_ARC_PATCHER      48
 #define NICFW_ROLE_IDLE        0
 #define NICFW_ROLE_RADAR       1
 #define NICFW_ROLE_PROBES      2
 #define NICFW_ROLE_WATCHDOG    3
 #define NICFW_ROLE_RECORDER    4
+#define NICFW_ROLE_PATCHER     5
 
 /* start acknowledgement to the runtime: every engine core writes 1 to the address the runtime
  * left in aux SCRATCHPAD_0, a queue manager's fence register in config space (0xF4xxA2A0). */
@@ -60,6 +64,9 @@
 #define NICFW_REQ_WD_SCAN      49
 #define NICFW_REQ_FR_START     50             /* clear the record and start following the launch counters */
 #define NICFW_REQ_FR_READ      52             /* a0 = first record wanted: copies records to the results */
+#define NICFW_REQ_STEER_CONFIG 64
+#define NICFW_REQ_STEER_CTL    65             /* a0 = lane (or every lane), a1 = mode, a2 = dose, a3 = flags */
+#define NICFW_REQ_STEER_STEP   66             /* a0 = rows, a1 = bytes from one row to the next, a2 = lane, a3 = flags */
 
 /* answer status */
 #define NICFW_OK               0
@@ -104,6 +111,9 @@
 #define NICFW_MAX_HIDDEN       8192
 #define NICFW_EXP_PAD          8              /* exponent bytes after a summary row */
 #define NICFW_MAX_WD_ELEMS     0x80000        /* BF16 elements of one row the watchdog scans */
+#define NICFW_MAX_STEER_LAYERS 16             /* layers one patch reads */
+#define NICFW_MAX_STEER_READS  4              /* prompt readings beside the layers' directions */
+#define NICFW_MAX_STEER_LANES  16             /* lanes with a dose of their own */
 
 /* fixed-point decoding of BF16: an element with exponent field e and 8-bit significand m
  * (hidden one included) becomes m << (e - base) (rounded right shift when e < base);
@@ -153,6 +163,83 @@
 #define NICFW_WR_ELEM          2
 #define NICFW_WR_BITS          3
 #define NICFW_WR_NONE          0xFFFFFFFFu    /* row / element words when nothing was found */
+
+/* The patcher (ARC 48). Per layer it holds one steering direction: a row of signed bytes as long
+ * as the hidden state. A step names rows of each layer's output; per row and layer the core
+ * returns the product of the row (12-bit fixed point, as the probes') with the direction, and
+ * the row's sum of squares. The products of one layer (the trigger) drive the dose rule of the
+ * lane the rows belong to. Every lane's dose is kept in a small control table in device memory,
+ * which a projection kernel reads: h' = h - dose * (h . r) * r.
+ *
+ * A dose is a signed fixed-point number, NICFW_ALPHA_ONE = 1.0.
+ *
+ * The rule of a lane in mode AUTO, row by row (d = the trigger layer's product of the row):
+ *   d > THR_ON            the rule fires: armed, and the hold count is set to HOLD;
+ *   armed and d < THR_OFF the hold count goes down by one; at zero the rule is released
+ *                         (HOLD = NICFW_HOLD_FOREVER never counts down);
+ *   the dose moves toward ALPHA when armed and toward 0 when not: at once when RAMP is 0,
+ *   else by RAMP per row.
+ * In mode MANUAL the dose is the one STEER_CTL gave, in mode OFF it is 0.
+ *
+ * Beside the layers' directions the core holds up to NICFW_MAX_STEER_READS prompt readings: a
+ * direction and a threshold each, for a token of the prompt where the trigger layer's own
+ * direction does not tell the two sides apart. A step that names one (STEER_STEP a3, bits 8 up:
+ * its number + 1) reads its rows against that direction alone, one cell per row from the first
+ * buffer address, and its products run the rule with that reading's threshold as THR_ON and
+ * THR_OFF. */
+#define NICFW_ALPHA_ONE        256
+#define NICFW_ALPHA_LIMIT      1024           /* doses lie in -LIMIT .. +LIMIT */
+#define NICFW_SM_OFF           0
+#define NICFW_SM_MANUAL        1
+#define NICFW_SM_AUTO          2
+#define NICFW_HOLD_FOREVER     0xFFFFFFFFu
+#define NICFW_LANE_ALL         0xFFFFFFFFu    /* STEER_CTL a0: every lane */
+#define NICFW_SF_BEGIN         1u             /* STEER_CTL a3: a request begins on the lane (rule state and counts cleared) */
+#define NICFW_SF_RULE          1u             /* STEER_STEP a3: the rows drive the lane's rule */
+#define NICFW_SF_READ_SHIFT    8              /* STEER_STEP a3: a prompt reading's number + 1, from this bit up */
+/* STEER_CONFIG parameter words */
+#define NICFW_SC_BUF_LO        0              /* the buffer: the control table, then one direction row per layer, then one per prompt reading */
+#define NICFW_SC_BUF_HI        1
+#define NICFW_SC_BUF_BYTES     2
+#define NICFW_SC_LAYERS        3
+#define NICFW_SC_HIDDEN        4
+#define NICFW_SC_X_BASE        5
+#define NICFW_SC_TRIGGER       6              /* which of the layers (in the order of the rows) drives the rule */
+#define NICFW_SC_THR_ON        7              /* signed */
+#define NICFW_SC_THR_OFF       8              /* signed, at most THR_ON */
+#define NICFW_SC_ALPHA         9              /* signed: the dose of an armed rule */
+#define NICFW_SC_RAMP          10             /* dose per row; 0 = at once */
+#define NICFW_SC_HOLD          11
+#define NICFW_SC_LANES         12
+#define NICFW_SC_READS         13             /* prompt readings, 0 .. NICFW_MAX_STEER_READS */
+#define NICFW_SC_READ_THR      14             /* signed: one threshold per prompt reading */
+/* STEER_STEP parameter words: one buffer address (low, high) per layer, then a0 row numbers */
+#define NICFW_SS_TAPS          0
+#define NICFW_SS_ROWS          32             /* 2 * NICFW_MAX_STEER_LAYERS */
+/* STEER_STEP result words: a head, then per row (as listed) and layer two words */
+#define NICFW_SR_ALPHA_IN      0              /* the lane's dose before the rows */
+#define NICFW_SR_ALPHA_OUT     1              /* the lane's dose after them */
+#define NICFW_SR_ARMED         2
+#define NICFW_SR_FIRED         3              /* rows of this request that fired the rule */
+#define NICFW_SR_FIRED_ALL     4              /* the same, and the rows the rule saw, since the lane's request began */
+#define NICFW_SR_ROWS_ALL      5
+#define NICFW_SR_EPOCH         6              /* the control table's epoch after the request */
+#define NICFW_SR_HEAD          8
+#define NICFW_SR_CELL_WORDS    2              /* the product, then the sum of squares / 16 */
+#define NICFW_SR_NORM_SHIFT    4
+/* The control table: the first NICFW_CT_BYTES of the buffer, 32-bit words. Two slots; the core
+ * fills the slot that is not live, then makes it live with one store. A reader takes the word
+ * LIVE, then that slot: it never sees a slot half written. */
+#define NICFW_CT_BYTES         256
+#define NICFW_CT_MAGIC_WORD    0x52545347     /* "GSTR" */
+#define NICFW_CT_LIVE          0              /* word: the live slot, 0 or 1 */
+#define NICFW_CT_EPOCH         1              /* word: updates so far; the live slot's SEQ */
+#define NICFW_CT_MAGIC         2
+#define NICFW_CT_LANES         3
+#define NICFW_CT_SLOT0         8              /* word of slot 0; slot 1 follows */
+#define NICFW_CT_SLOT_WORDS    24
+#define NICFW_CTS_SEQ          0
+#define NICFW_CTS_ALPHA        1              /* NICFW_MAX_STEER_LANES signed words: each lane's dose */
 
 /* The recorder (ARC 47). It reads, and only reads, three counters of each of the 16 signal sets
  * of sync manager 3 (config space, uncached): the first MME, TPC and EDMA slot of a set. A set's

@@ -3,11 +3,10 @@
 A Gaudi 2 has 24 NIC ports, each with its own small processor (an ARC core at about 976 MHz with 32 KiB of
 data memory). On one card that serves a model they do nothing. `--nic-firmware <image>` loads the engine's own
 firmware on them for the life of the process, so that features can compute on them beside the model:
-the context radar (`docs/context-radar.md`), the mind reader (`docs/mind-reader.md`) and the circuit breaker's
-watchdog (`docs/circuit-breaker.md`, `--circuit-breaker-nic`). It is opt-in and off
-the context radar (`docs/context-radar.md`), the mind reader (`docs/mind-reader.md`) and the flight recorder's
-launch waterfall (`docs/flight-recorder.md`, `--flight-recorder-nic`). It is opt-in and off
-by default. Without it nothing changes: stock firmware, no extra buffers, the same tokens and the same speed.
+the context radar (`docs/context-radar.md`), the mind reader (`docs/mind-reader.md`), the circuit breaker's
+watchdog (`docs/circuit-breaker.md`, `--circuit-breaker-nic`), the flight recorder's launch waterfall
+(`docs/flight-recorder.md`, `--flight-recorder-nic`) and activation steering (`docs/steering.md`, `--steer`).
+It is opt-in and off by default. Without it nothing changes: stock firmware, no extra buffers, the same tokens and the same speed.
 
 ```
 gaudium --no-comm-layer --nic-firmware eng_gaudium_nic.bin --serve ...
@@ -44,7 +43,7 @@ Nothing installed is written: not the stock images, not the driver. The runtime 
 acquire of this process only; the driver resets the cores when the process releases the device, and the next
 process without the flag gets the stock firmware.
 
-After the device is acquired the engine maps the data memory of the two cores that have a role (the driver
+After the device is acquired the engine maps the data memory of the cores that have a role (the driver
 offers every engine core's data memory as a mappable block, as the runtime itself uses) and checks that its
 firmware runs there: the magic and interface version, the state, the ARC number and role, the start
 acknowledgement, a moving heartbeat and an answered ping. A core that does not check out is logged and left
@@ -61,7 +60,8 @@ only; the address-space id and the MMU setting of each window are in registers a
 driver sets them to the process's own. So a core can read and write what the process has mapped and nothing
 else, and the engine only ever names its own planned buffers to it. The flight recorder's core (ARC 47) also reads, and only
 reads, 48 counters of the compute sync manager (three per signal set, at fixed addresses), the one
-uncached load of the image. The firmware checks every address and
+uncached load of the image. The steering core (ARC 48) reads hidden-state rows and writes one planned
+buffer, its control table of doses. The firmware checks every address and
 length again (the device address range, the window's end) and refuses anything else. A refusal, a fault or a
 missed answer takes a core out of use until the device is closed; the model goes on unaffected. Every model
 load opens the device again (a switch, a reload after a park, a load after a failed one), and the cores are

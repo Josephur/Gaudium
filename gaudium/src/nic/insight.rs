@@ -45,11 +45,52 @@ pub struct ProbeFrame {
     pub core_us: f32,
 }
 
+/// The steering readings of the accepted rows of one decode step (`--steer`): how far each
+/// token's hidden rows point along the patch's directions, and the dose its rule set.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SteerFrame {
+    pub step: u64,
+    /// As in [`ProbeFrame`]: the run of a resumed reply, and the reply token of row 0.
+    pub base: u64,
+    pub gen_from: u64,
+    /// `dot[row][layer]`: the hidden row's `h . r`; `norm[row][layer]`: its length `|h|`.
+    pub dot: Vec<Vec<f32>>,
+    pub norm: Vec<Vec<f32>>,
+    /// The lane's dose before the step's rows, and after each of them (the dose a projection
+    /// takes for the token that follows the row).
+    pub alpha_in: f32,
+    pub alpha: Vec<f32>,
+    /// The rule's state after the rows; the rows of this step that fired it; the same and the
+    /// rows the rule saw since the request began.
+    pub armed: bool,
+    pub fired: u32,
+    pub fired_all: u32,
+    pub rows_all: u32,
+    /// The lane's mode for this step: "off", "auto" or "manual".
+    pub mode: &'static str,
+    /// Hidden values of the step that hit the core's fixed-point limit.
+    pub saturated: u32,
+    /// Time the core spent on the step's rows.
+    pub core_us: f32,
+    /// The dose the projection ran with for these rows (`None`: this model's steps do not apply
+    /// one, `steer::apply_status`).
+    pub applied: Option<f32>,
+    /// The frame is the prompt boundary's: one row, the prompt's last token (or the token the
+    /// patch's prompt reading names), read before the first reply token (`gen_from` is 0 and
+    /// names no reply token). In mode auto the rule's verdict on this row sets the reply's dose.
+    pub prompt: bool,
+    /// A prompt frame whose verdict came from one of the patch's prompt readings: which one, and
+    /// what it read (`dot` and `norm` are the trigger layer's of the same row). `None`: the
+    /// verdict came from the trigger layer's own reading, the one in `dot`.
+    pub reading: Option<(usize, f32)>,
+}
+
 /// What the features hand a request.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
     Radar(RadarFrame),
     Probes(ProbeFrame),
+    Steer(SteerFrame),
 }
 
 #[derive(Default)]
@@ -111,8 +152,8 @@ impl InsightTap {
         self.inner.cuts.lock().unwrap().push((self.base(), kept));
     }
 
-    /// Everything pushed since the last call, oldest first, without the probe rows of tokens
-    /// past a cut of their run.
+    /// Everything pushed since the last call, oldest first, without the probe and steering rows
+    /// of tokens past a cut of their run.
     pub fn drain(&self) -> Vec<Item> {
         let cuts = self.inner.cuts.lock().unwrap().clone();
         self.inner
@@ -126,6 +167,16 @@ impl InsightTap {
                         f.values.truncate(kept.saturating_sub(f.gen_from) as usize);
                     }
                     (!f.values.is_empty()).then_some(Item::Probes(f))
+                }
+                Item::Steer(mut f) => {
+                    // (the prompt boundary's row is of no reply token: no cut drops it)
+                    if let Some(&(_, kept)) = cuts.iter().filter(|_| !f.prompt).find(|&&(base, _)| base == f.base) {
+                        let n = kept.saturating_sub(f.gen_from) as usize;
+                        f.dot.truncate(n);
+                        f.norm.truncate(n);
+                        f.alpha.truncate(n);
+                    }
+                    (!f.dot.is_empty()).then_some(Item::Steer(f))
                 }
                 other => Some(other),
             })
@@ -212,6 +263,7 @@ mod tests {
                 .map(|i| match i {
                     Item::Probes(f) => (f.gen_from, f.values.len()),
                     Item::Radar(f) => (f.gen_from, 0),
+                    Item::Steer(f) => (f.gen_from, f.dot.len()),
                 })
                 .collect()
         };
@@ -229,6 +281,39 @@ mod tests {
         tap.set_base(22);
         tap.push(pf(22, 22, 5));
         assert_eq!(lens(&tap.drain()), vec![(8, 8), (16, 4), (22, 5)]);
+    }
+
+    #[test]
+    fn steering_rows_past_a_cut_are_dropped_with_their_doses() {
+        let sf = |from: u64, n: usize| {
+            Item::Steer(SteerFrame {
+                step: 0,
+                base: 0,
+                gen_from: from,
+                dot: vec![vec![1.0, 2.0]; n],
+                norm: vec![vec![3.0, 4.0]; n],
+                alpha_in: 0.0,
+                alpha: vec![0.5; n],
+                armed: true,
+                fired: 1,
+                fired_all: 1,
+                rows_all: n as u32,
+                mode: "auto",
+                saturated: 0,
+                core_us: 1.0,
+                applied: None,
+                prompt: false,
+                reading: None,
+            })
+        };
+        let tap = InsightTap::new();
+        tap.push(sf(16, 8));
+        tap.cut_run(20);
+        tap.push(sf(24, 4));
+        let out = tap.drain();
+        assert_eq!(out.len(), 1);
+        let Item::Steer(f) = &out[0] else { panic!() };
+        assert_eq!((f.dot.len(), f.norm.len(), f.alpha.len()), (4, 4, 4));
     }
 
     fn frame(step: u64) -> Item {

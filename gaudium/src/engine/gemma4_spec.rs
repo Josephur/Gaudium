@@ -2370,9 +2370,17 @@ pub(super) fn decode(
         };
     }
 
+    // steering: the live control changed the dose; nothing is launched until the queued steps are
+    // collected and the dose is written (the verify of the next launch then runs with it)
+    let mut dose_due = false;
     loop {
+        dose_due = dose_due || eng.steer_changed();
+        if dose_due && flights.is_empty() {
+            tryd!(eng.steer_apply_change());
+            dose_due = false;
+        }
         // ---- enqueue (two launches in flight: the host's work hides under device time) ----
-        while flights.len() < 2 {
+        while !dose_due && flights.len() < 2 {
             if is_cancelled() {
                 stopped_by_cancel = true;
                 break;
@@ -2579,6 +2587,10 @@ pub(super) fn decode_sampled(
         if is_cancelled() {
             stopped_by_cancel = true;
             break;
+        }
+        // steering: a changed live control lands here (one launch at a time: nothing is queued)
+        if eng.steer_changed() {
+            eng.steer_apply_change()?;
         }
         let room = eng.max_ctx.saturating_sub(cursor);
         if room == 0 {

@@ -4,9 +4,12 @@
 // The server says in /props what it offers (`insight`); a request asks with `gaudium_insight: true`; chunks of the reply's
 // stream then carry `gaudium_insight` members. The radar's member holds one byte of heat per chunk of the context
 // (base64): how far the chunk's score for the current decode step stands above the middle of all chunks.
+// Activation steering has its own file (lib/steer.js); its patch and its readings come and go through the functions here.
+import { steerOffered, steerUnavailable, applySteer } from './steer.js';
 
 // What the server offers for the model of these props:
-// { radar: bool, mind: null | { layer, probes: [{ name, title, appliesTo, what, heldOut }] }, unavailable: [{ feature, why }] }.
+// { radar: bool, mind: null | { layer, probes: [{ name, title, appliesTo, what, heldOut }] }, steer: null | the patch
+//   (lib/steer.js steerOffered), unavailable: [{ feature, why }] }.
 // Nothing unless /props says so. `unavailable` lists the features the server was started with that this model was loaded
 // without, and why (a model that cannot take them, on a server of several models): the page says so instead of leaving
 // them out silently.
@@ -17,6 +20,7 @@ export function insightOffered(props) {
   const why = (f) => (f && f.enabled === false && typeof f.unavailable === 'string' && f.unavailable ? f.unavailable : null);
   if (i && why(i.radar)) unavailable.push({ feature: 'Context radar', why: why(i.radar) });
   if (i && why(i.mind_reader)) unavailable.push({ feature: 'Mind reader', why: why(i.mind_reader) });
+  if (steerUnavailable(props)) unavailable.push({ feature: 'Steering', why: steerUnavailable(props) });
   return {
     radar: !!(i && i.radar && i.radar.enabled),
     mind: m ? {
@@ -26,10 +30,11 @@ export function insightOffered(props) {
         heldOut: p.held_out && typeof p.held_out === 'object' ? { rows: p.held_out.rows | 0, accuracy: +p.held_out.accuracy || 0, baseline: +p.held_out.baseline || 0, auc: +p.held_out.auc || 0 } : null,
       })),
     } : null,
+    steer: steerOffered(props),
     unavailable,
   };
 }
-export const anyInsight = (o) => !!(o && (o.radar || o.mind));
+export const anyInsight = (o) => !!(o && (o.radar || o.mind || o.steer));
 
 // Whether a request asks for the readouts: the server offers one and the reader has not turned the panels off.
 export function insightWanted(props, settings) {
@@ -85,6 +90,8 @@ export function applyInsight(seg, member) {
       changed = true;
     }
   }
+  // the steering readings (lib/steer.js); the reply's token texts so far are the mind reader's list
+  if (applySteer(seg, member, seg.insight && seg.insight.mind ? seg.insight.mind.tokens : null)) changed = true;
   return applyRadar(seg, member.radar, member.job) || changed;
 }
 

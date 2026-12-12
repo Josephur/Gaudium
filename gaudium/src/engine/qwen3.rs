@@ -82,6 +82,8 @@ pub struct Qwen3Config {
     pub verbose: bool,
     /// `--mind-reader`: the probes file of this model (`nic::options::probes_for`), if any.
     pub probes_file: Option<PathBuf>,
+    /// `--steer`: the steering patch of this model (`nic::options::steer_for`), if any.
+    pub steer_file: Option<crate::steer::Source>,
     /// Largest image (in patches) the vision tower is planned for; 0 = no image input.
     pub vision_max_patches: u64,
     /// Image tokens one request may hold (0 = the tokens of one largest image).
@@ -183,6 +185,7 @@ impl Qwen3Config {
             prefill: None,
             verbose: false,
             probes_file: crate::nic::options::get().probes_for(None),
+            steer_file: crate::nic::options::get().steer_for(None),
             vision_max_patches: 0,
             vision_max_tokens: 0,
             audio_max_tokens: 0,
@@ -277,9 +280,17 @@ pub struct Qwen3GenParams {
     /// this request's decode steps goes to this tap (`None`: the request does not ask; the
     /// cores are sent nothing for it).
     pub insight: Option<crate::nic::insight::InsightTap>,
+    /// Steering (`--steer`): the request's own control, and the verdict its runs share (`None`:
+    /// the live control, and a verdict for each run).
+    pub steer: Option<crate::steer::Request>,
 }
 
 impl Qwen3GenParams {
+    /// The request's own steering control (`gaudium_steer`), if it named one.
+    pub fn steer_ask(&self) -> Option<crate::steer::Ask> {
+        self.steer.as_ref().and_then(|s| s.ask)
+    }
+
     /// The request's tokens are picked on the host, where its penalties and its grammar apply.
     pub fn host_picked(&self) -> bool {
         crate::verified::gram_host_pick(self.penalties.active(), self.grammar.is_some())
@@ -311,6 +322,7 @@ impl Default for Qwen3GenParams {
             logprobs: None,
             ghost: None,
             insight: None,
+            steer: None,
         }
     }
 }
@@ -2419,10 +2431,11 @@ impl Qwen3Engine {
             max_ctx,
             n_lanes as u64,
             dev_opt.as_ref().map_or(
-                crate::engine::insight::Cores { radar: true, probes: true, watchdog: true },
+                crate::engine::insight::Cores::all(),
                 crate::engine::insight::Cores::of,
             ),
             cfg.probes_file.as_deref(),
+            cfg.steer_file.as_ref(),
         )?;
         // [step] device traces: the profiler's own device buffer is planned with the rest
         let prof = match &dev_opt {

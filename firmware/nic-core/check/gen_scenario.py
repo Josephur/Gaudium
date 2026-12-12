@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""gen_scenario.py <radar|probes|watchdog|recorder|idle> > scenario_<name>.txt
+"""gen_scenario.py <radar|probes|watchdog|recorder|patcher|idle> > scenario_<name>.txt
 
 Writes one scenario file for the firmware checks (run_fwcheck.sh under Ghidra's emulator,
 run_simcheck.sh under QEMU; the same file for both). A scenario presets registers and memory,
@@ -29,6 +29,11 @@ MAX_WD_ELEMS, WR_NONE = 0x80000, 0xFFFFFFFF
 FR_START, FR_READ = 50, 52
 FR_SM, FR_RING, FR_READ_MAX, FR_HEAD = 0xF4702000, 128, 31, 4
 ACC_MAX_SHIFT, X_MAX_SHIFT, EXP_PAD = 12, 3, 8
+S_CONFIG, S_CTL, S_STEP = 64, 65, 66
+SM_OFF, SM_MANUAL, SM_AUTO = 0, 1, 2
+ALPHA_ONE, ALPHA_LIMIT, HOLD_FOREVER, LANE_ALL = 256, 1024, 0xFFFFFFFF, 0xFFFFFFFF
+CT_BYTES, CT_MAGIC, CT_SLOT0, CT_SLOT_WORDS, STEER_LANES = 256, 0x52545347, 8, 24, 16
+SS_ROWS, SR_HEAD, RESULT_WORDS = 32, 8, 1024
 
 out = []
 w = out.append
@@ -150,6 +155,98 @@ def probe_rows(xrows, weights, xbase):
             sat += s
         res.append([wrap32(sum(a * b for a, b in zip(x12, wr))) for wr in weights])
     return res, sat
+
+
+class Patcher:
+    """The patcher of nicfw.h: per layer one direction row; per row and layer the product with the
+    row's 12-bit fixed-point values and the sum of their squares / 16; the dose rule of each lane;
+    the control table with two slots. reads: the prompt readings, (direction row, threshold) each."""
+
+    def __init__(self, weights, xbase, trigger, on, off, alpha, ramp, hold, lanes, reads=()):
+        self.reads = list(reads)
+        self.weights, self.xbase, self.trigger = weights, xbase, trigger
+        self.on, self.off, self.alpha, self.ramp, self.hold, self.lanes = on, off, alpha, ramp, hold, lanes
+        self.lane = [dict(mode=SM_OFF, manual=0, alpha=0, armed=0, left=0, fired=0, rows=0) for _ in range(STEER_LANES)]
+        self.live, self.epoch = 0, 0
+        self.table = [0] * (CT_BYTES // 4)
+        self.table[2], self.table[3] = CT_MAGIC, lanes
+
+    def put_table(self):
+        """Every lane's dose into the slot that is not live; then that slot is the live one."""
+        other = self.live ^ 1
+        self.epoch += 1
+        at = CT_SLOT0 + other * CT_SLOT_WORDS
+        self.table[at] = self.epoch
+        for i, ln in enumerate(self.lane):
+            self.table[at + 1 + i] = u32(ln["alpha"])
+        self.table[0], self.table[1] = other, self.epoch
+        self.live = other
+
+    def ctl(self, lane, mode, dose, begin):
+        for ln in (self.lane[:self.lanes] if lane == LANE_ALL else [self.lane[lane]]):
+            ln["mode"], ln["manual"] = mode, dose
+            if begin:
+                ln["armed"] = ln["left"] = ln["fired"] = ln["rows"] = 0
+            if mode == SM_MANUAL:
+                ln["alpha"] = dose
+            elif mode == SM_OFF:
+                ln["alpha"] = ln["armed"] = ln["left"] = 0
+            else:
+                ln["alpha"] = self.alpha if ln["armed"] else 0
+        self.put_table()
+        return self.epoch
+
+    def rule(self, ln, d, on, off):
+        """One row's trigger product through a lane's rule; -> fired?"""
+        fired = 0
+        if d > on:
+            ln["armed"], ln["left"], fired = 1, self.hold, 1
+            ln["fired"] += 1
+        elif ln["armed"] and d < off:
+            if ln["left"] == HOLD_FOREVER:
+                pass
+            elif ln["left"]:
+                ln["left"] -= 1
+            else:
+                ln["armed"] = 0
+        target = self.alpha if ln["armed"] else 0
+        if self.ramp == 0:
+            ln["alpha"] = target
+        elif ln["alpha"] < target:
+            ln["alpha"] = min(target, ln["alpha"] + self.ramp)
+        elif ln["alpha"] > target:
+            ln["alpha"] = max(target, ln["alpha"] - self.ramp)
+        return fired
+
+    def step(self, xrows, lane, rule, read=0):
+        """xrows[layer][row] = BF16 codes of one hidden row -> (result words, saturated). read: a
+        prompt reading's number + 1; the rows are then xrows[0]'s, against that direction alone."""
+        weights, trigger, on, off = self.weights, self.trigger, self.on, self.off
+        if read:
+            (wr, on), trigger = self.reads[read - 1], 0
+            weights, off = [wr], on
+        layers, rows = len(weights), len(xrows[0])
+        cells, sat = [0] * (2 * rows * layers), 0
+        for l in range(layers):
+            for r in range(rows):
+                x12 = []
+                for c in xrows[l][r]:
+                    v, s = dec16(c, self.xbase, X_MAX_SHIFT)
+                    x12.append(v)
+                    sat += s
+                cells[2 * (r * layers + l)] = u32(sum(a * b for a, b in zip(x12, weights[l])))
+                cells[2 * (r * layers + l) + 1] = sum(a * a for a in x12) >> 4
+        ln = self.lane[lane]
+        before, fired = ln["alpha"], 0
+        if rule:
+            for r in range(rows):
+                ln["rows"] += 1
+                if ln["mode"] == SM_AUTO:
+                    fired += self.rule(ln, wrap32(cells[2 * (r * layers + trigger)]), on, off)
+        if ln["alpha"] != before:
+            self.put_table()
+        head = [u32(before), u32(ln["alpha"]), ln["armed"], fired, ln["fired"], ln["rows"], self.epoch, 0]
+        return head + cells, sat
 
 
 def wd_scan(rows_data, rows):
@@ -632,12 +729,216 @@ def scenario_recorder():
     w("writes")
 
 
+def scenario_patcher():
+    rng = random.Random(20261211)
+    w("# patcher core (ARC 48): products of steering directions with hidden-state rows, the dose rule,")
+    w("# the control table in device memory, then every refusal.")
+    header(48)
+    boot(5)
+    w("## requests of the other roles are refused")
+    for kind in (R_CONFIG, R_CHUNK, R_SCORE, P_CONFIG, P_STEP, W_CONFIG, W_SCAN, FR_START, FR_READ):
+        req(kind, 0, 1, 1, 0, R_ROLE)
+    w("## work before a configuration is refused")
+    req(S_STEP, 1, 64, 0, 0, R_STATE)
+    req(S_CTL, 0, SM_AUTO, 0, 1, R_STATE)
+    layers, hidden, xbase, stride, lanes, trigger = 3, 24, 128, 64, 4, 1
+    buf_lo = 0x70050000
+    taps = [0x60070000, 0x60090000, 0x600B0000]
+    buf = WIN1 + (buf_lo & 0x0FFFFFFF)
+    weights = [[rng.randrange(-127, 128) for _ in range(hidden)] for _ in range(layers)]
+    weights[0][:4] = [127, -127, 127, -127]
+    reads = [[rng.randrange(-127, 128) for _ in range(hidden)] for _ in range(2)]
+    # the buffer holds other bytes before the configuration: the core must clear its table
+    put_bytes(buf, bytes(rng.randrange(1, 256) for _ in range(CT_BYTES)) + b"".join(struct.pack("<%db" % hidden, *wr) for wr in weights + reads))
+
+    def code():
+        x = rng.choice([0.0, 1e-9, 5e3, -5e3, float("inf")]) if rng.random() < 0.1 else rng.uniform(-12.0, 12.0) * rng.choice([1.0, 0.05, 20.0])
+        return bf16(x)
+
+    nrows = 8
+    data = [[[code() for _ in range(hidden)] for _ in range(nrows)] for _ in range(layers)]
+    for l in range(layers):
+        for t in range(nrows):
+            put_bytes(WIN0 + (taps[l] & 0x0FFFFFFF) + t * stride, codes_bytes(data[l][t], 2))
+    # thresholds between the trigger layer's products, so that some rows fire the rule and some release it
+    probe = Patcher(weights, xbase, trigger, 0, 0, 0, 0, 0, lanes)
+    words, _ = probe.step([[data[l][t] for t in range(nrows)] for l in range(layers)], 0, False)
+    prod = [wrap32(words[SR_HEAD + 2 * (t * layers + trigger)]) for t in range(nrows)]
+    ds = sorted(prod)
+    on, off = (ds[4] + ds[5]) // 2, (ds[1] + ds[2]) // 2
+    alpha, ramp, hold = 230, 100, 1
+    # a row above THR_ON, one below THR_OFF, one between the two
+    hot = next(t for t in range(nrows) if prod[t] > on)
+    cold = next(t for t in range(nrows) if prod[t] < off)
+    mid = next(t for t in range(nrows) if off <= prod[t] <= on)
+
+    def config_words(p):
+        return [buf_lo, MSB, CT_BYTES + (layers + len(p.reads)) * hidden, layers, hidden, xbase, p.trigger, u32(p.on), u32(p.off), u32(p.alpha), p.ramp,
+                p.hold, p.lanes, len(p.reads)] + [u32(thr) for _, thr in p.reads]
+
+    def config(p):
+        params(config_words(p))
+        req(S_CONFIG, 0, 0, 0, 0, OK)
+        w("expectblk 0x24 1")
+        expect_words(buf, p.table)
+
+    def ctl(p, lane, mode, dose, begin):
+        epoch = p.ctl(lane, mode, dose, begin)
+        req(S_CTL, lane, mode, u32(dose), 1 if begin else 0, OK, epoch)
+        expect_words(buf, p.table)
+
+    def step(p, rows, lane, rule):
+        w("## step rows %s of lane %d%s" % (rows, lane, ", through the rule" if rule else ""))
+        for l in range(layers):
+            poke(2 * l, taps[l])
+            poke(2 * l + 1, MSB)
+        for i, t in enumerate(rows):
+            poke(SS_ROWS + i, t)
+        words, sat = p.step([[data[l][t] for t in rows] for l in range(layers)], lane, rule)
+        req(S_STEP, len(rows), stride, lane, 1 if rule else 0, OK, sat)
+        expect_words(RESULT, words)
+        expect_words(buf, p.table)
+
+    w("## configuration: a table of zero doses, slot 0 live")
+    p = Patcher(weights, xbase, trigger, on, off, alpha, ramp, hold, lanes)
+    config(p)
+    w("expectaux 0x8000016c 0x%x" % MSB)
+    w("## readings without the rule: every lane is off, the table stays as it is")
+    step(p, [0], 0, False)
+    step(p, [5, 1], 2, True)                    # a lane that is off counts its rows and keeps a dose of 0
+    w("## lane 0 in mode AUTO: the rule fires, ramps, holds and releases")
+    ctl(p, 0, SM_AUTO, 0, True)
+    step(p, [cold, mid], 0, True)               # nothing fires: the dose stays 0 and the table as it is
+    step(p, [hot], 0, True)                     # fires: armed, one ramp step up
+    step(p, [mid], 0, True)                     # between the thresholds: stays armed, the hold count untouched
+    step(p, [cold], 0, True)                    # below THR_OFF: the hold count goes down, the dose reaches ALPHA
+    step(p, [cold], 0, True)                    # the count is used up: released, one ramp step down
+    step(p, [mid, mid], 0, True)                # down to 0, never below
+    step(p, [hot, cold, cold, cold], 0, True)   # a whole cycle inside one request
+    step(p, [hot, hot, cold, hot, mid, cold, cold, hot], 0, True)   # a later firing sets the hold count again
+    step(p, [0, 1, 2, 3, 4, 5, 6, 7], 0, True)
+    step(p, [1, 3], 0, False)                   # readings alone leave the rule where it is
+    w("## lane 1 in mode MANUAL with a negative dose; lane 0 keeps its own")
+    ctl(p, 1, SM_MANUAL, -128, True)
+    step(p, [4, 2], 1, True)
+    ctl(p, 1, SM_MANUAL, 384, False)
+    w("## every lane off, then every lane AUTO again without a new request: the counts stay")
+    ctl(p, LANE_ALL, SM_OFF, 0, False)
+    step(p, [6], 0, True)
+    ctl(p, LANE_ALL, SM_AUTO, 0, False)
+    step(p, [7, 6, 5, 4], 3, True)
+    w("## a rule that latches: no ramp, held for the rest of the request")
+    p = Patcher(weights, xbase, 2, on, off, -77, 0, HOLD_FOREVER, lanes)
+    probe = Patcher(weights, xbase, 2, 0, 0, 0, 0, 0, lanes)
+    words, _ = probe.step([[data[l][t] for t in range(nrows)] for l in range(layers)], 0, False)
+    ds = sorted(wrap32(words[SR_HEAD + 2 * (t * layers + 2)]) for t in range(nrows))
+    p.on, p.off = (ds[5] + ds[6]) // 2, (ds[5] + ds[6]) // 2
+    config(p)
+    ctl(p, 3, SM_AUTO, 0, True)
+    for rows in ([0, 1, 2, 3], [4, 5, 6, 7], [0, 1, 2, 3, 4, 5, 6, 7]):
+        step(p, rows, 3, True)
+    ctl(p, 3, SM_AUTO, 0, True)                 # the next request of the lane starts released
+    w("## prompt readings: a direction and a threshold of their own, one cell per row of one buffer")
+
+    def read_step(p, read, t, lane, rule):
+        w("## prompt reading %d of row %d, lane %d%s" % (read, t, lane, ", through the rule" if rule else ""))
+        poke(0, taps[2])
+        poke(1, MSB)
+        poke(SS_ROWS, t)
+        words, sat = p.step([[data[2][t]]], lane, rule, read + 1)
+        req(S_STEP, 1, stride, lane, ((read + 1) << 8) | (1 if rule else 0), OK, sat)
+        expect_words(RESULT, words)
+        expect_words(buf, p.table)
+
+    prods = []
+    for wr in reads:
+        q = Patcher(weights, xbase, trigger, 0, 0, 0, 0, 0, lanes, [(wr, 0)])
+        prods.append([wrap32(q.step([[data[2][t]]], 0, False, 1)[0][SR_HEAD]) for t in range(nrows)])
+    mids = [(sorted(d)[3] + sorted(d)[4]) // 2 for d in prods]
+    p = Patcher(weights, xbase, trigger, on, off, alpha, 0, HOLD_FOREVER, lanes, [(reads[0], mids[0]), (reads[1], mids[1])])
+    config(p)
+    for read in range(2):
+        for above in (False, True):             # a row below the reading's threshold, then one above it
+            t = next(t for t in range(nrows) if (prods[read][t] > mids[read]) == above)
+            ctl(p, read, SM_AUTO, 0, True)
+            read_step(p, read, t, read, True)
+            read_step(p, read, t, read, False)
+            step(p, [cold], read, True)         # the rows after it go through the layers' rule as before
+    req(S_STEP, 1, stride, 0, 0x300, R_ARG)      # a reading the configuration does not have
+    req(S_STEP, 1, stride, 0, 0x102, R_ARG)      # an unknown flag beside a reading
+    w("## refusals of a step")
+    good_rows = [0]
+
+    def step_params(tap=None, hi=MSB, row=0):
+        for l in range(layers):
+            poke(2 * l, taps[l] if tap is None else tap)
+            poke(2 * l + 1, hi)
+        poke(SS_ROWS, row)
+
+    step_params()
+    req(S_STEP, 0, stride, 0, 0, R_ARG)          # no row
+    req(S_STEP, 33, stride, 0, 0, R_ARG)         # more rows than a request names
+    req(S_STEP, 1, stride + 1, 0, 0, R_ARG)      # odd distance between rows
+    req(S_STEP, 1, 46, 0, 0, R_ARG)              # rows would overlap
+    req(S_STEP, 1, stride, lanes, 0, R_ARG)      # a lane the configuration does not have
+    req(S_STEP, 1, stride, 0, 2, R_ARG)          # an unknown flag
+    step_params(row=64)
+    req(S_STEP, 1, stride, 0, 0, R_ARG)          # row past the step's rows
+    step_params(hi=0x10007001)
+    req(S_STEP, 1, stride, 0, 0, R_ARG)          # address outside the process's device memory
+    step_params(tap=0x6FFFFFE0)
+    req(S_STEP, 1, stride, 0, 0, R_ARG)          # crosses the window's end
+    w("## refusals of a control request")
+    req(S_CTL, 0, 3, 0, 0, R_ARG)                # no such mode
+    req(S_CTL, 0, SM_MANUAL, ALPHA_LIMIT + 1, 0, R_ARG)
+    req(S_CTL, 0, SM_MANUAL, u32(-ALPHA_LIMIT - 1), 0, R_ARG)
+    req(S_CTL, lanes, SM_AUTO, 0, 0, R_ARG)      # a lane the configuration does not have
+    req(S_CTL, 0, SM_AUTO, 0, 2, R_ARG)          # an unknown flag
+    expect_words(buf, p.table)                   # none of them touched the table
+    w("## the largest doses are taken")
+    ctl(p, 0, SM_MANUAL, ALPHA_LIMIT, False)
+    ctl(p, 0, SM_MANUAL, -ALPHA_LIMIT, False)
+    w("## more rows and layers than the result area holds are refused")
+    wide = 16
+    put_bytes(WIN1 + 0x00060000, bytes(CT_BYTES + wide * 8))
+    params([0x70060000, MSB, CT_BYTES + wide * 8, wide, 8, xbase, 0, 0, 0, 0, 0, 0, 1, 0])
+    req(S_CONFIG, 0, 0, 0, 0, OK)
+    for l in range(wide):
+        poke(2 * l, taps[0])
+        poke(2 * l + 1, MSB)
+    poke(SS_ROWS, 0)
+    req(S_STEP, 32, 16, 0, 0, R_ARG)             # 8 + 32 * 16 * 2 words
+    w("## configurations the firmware refuses")
+    good = config_words(p)
+    params(good)
+    for field, value in ((3, 0), (3, 17), (4, 0), (4, 8193), (5, 256), (6, layers), (12, 0), (12, 17), (8, u32(p.on + 1)),
+                         (9, ALPHA_LIMIT + 1), (9, u32(-ALPHA_LIMIT - 1)), (10, 2 * ALPHA_LIMIT + 1), (2, CT_BYTES + (layers + 2) * hidden - 1), (13, 5), (13, 3),
+                         (2, CT_BYTES - 1), (0, buf_lo + 2), (1, 0x30016001)):
+        poke(field, value)
+        req(S_CONFIG, 0, 0, 0, 0, R_ARG)
+        w("expectblk 0x24 0")
+        poke(field, good[field])
+    step_params()
+    req(S_STEP, 1, stride, 0, 0, R_STATE)        # the refused configuration cleared the old one
+    req(S_CTL, 0, SM_AUTO, 0, 0, R_STATE)
+    w("## stop")
+    params(good)
+    req(S_CONFIG, 0, 0, 0, 0, OK)
+    req(STOP, 0, 0, 0, 0, OK)
+    for n in (0x80000160, 0x80000168):
+        w("expectaux 0x%x 0x5" % n)
+    for n in (0x80000164, 0x8000016C):
+        w("expectaux 0x%x 0x%x" % (n, MSB))
+    w("req 0 0 %d" % R_KIND)
+    w("writes")
+
+
 def scenario_idle():
     w("# a core without a role (ARC 52), started with an address that is not a fence register:")
     w("# it writes nothing outside its own data memory and refuses every request but the ping.")
     header(52, hs=0xF4A0A2A4)
     boot(0, hs_done=False)
-    for kind in (STOP, R_CONFIG, R_CHUNK, R_SCORE, P_CONFIG, P_STEP, W_CONFIG, W_SCAN, FR_START, FR_READ):
+    for kind in (STOP, R_CONFIG, R_CHUNK, R_SCORE, P_CONFIG, P_STEP, W_CONFIG, W_SCAN, FR_START, FR_READ, S_CONFIG, S_CTL, S_STEP):
         req(kind, 0, 1, 1, 0, R_ROLE)
     w("req 3 0 %d" % R_KIND)
     for n in (0x80000160, 0x80000168):
@@ -648,5 +949,6 @@ def scenario_idle():
 
 
 if __name__ == "__main__":
-    {"radar": scenario_radar, "probes": scenario_probes, "watchdog": scenario_watchdog, "recorder": scenario_recorder, "idle": scenario_idle}[sys.argv[1]]()
+    {"radar": scenario_radar, "probes": scenario_probes, "watchdog": scenario_watchdog, "recorder": scenario_recorder,
+     "patcher": scenario_patcher, "idle": scenario_idle}[sys.argv[1]]()
     print("\n".join(out))

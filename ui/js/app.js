@@ -8,6 +8,7 @@ import { UserMessage, AssistantMessage, LiveDock } from './ui/message.js';
 import { useFollow } from './ui/follow.js';
 import { InsightPanel } from './ui/insight.js';
 import { insightOffered, insightWanted, anyInsight, radarSnapshot, mindSnapshot, mindView, chunkRange } from './lib/insight.js';
+import { steerSnapshot, steerView, controlBody } from './lib/steer.js';
 import { SettingsDialog, CardDialog, ShortcutsDialog, ConfirmDialog, KeyDialog } from './ui/dialogs.js';
 import { onLibsReady } from './lib/markdown.js';
 import * as api from './lib/api.js';
@@ -241,13 +242,13 @@ function friendlyError(e, { canCompact = true } = {}) {
   return { message: /Failed to fetch|NetworkError|network/i.test(String(e && e.message)) ? 'The connection to the server was lost.' : String((e && e.message) || e), hint: 'Check that gaudium-server is running (gaudium-serve status).' };
 }
 
-function finishSegment(seg, live, mindInfo) {
+function finishSegment(seg, live, offered) {
   const g = { ...seg };
   g.stats = finalStats(seg);
   g.live = live && live.rec ? live.rec : null;
   delete g.samples; delete g.progress; delete g.done;
   if (g.ghost) g.ghost = ghostSnapshot(g.ghost);   // the counts only: the drafts are gone with the stream
-  if (g.insight) { const snap = { radar: radarSnapshot(g.insight.radar), mind: mindSnapshot(g.insight.mind, mindInfo) }; g.insight = snap.radar || snap.mind ? snap : null; }   // plain data for the conversation store
+  if (g.insight) { const snap = { radar: radarSnapshot(g.insight.radar), mind: offered.mind ? mindSnapshot(g.insight.mind, offered.mind) : null, steer: steerSnapshot(g.insight.steer, offered.steer) }; g.insight = snap.radar || snap.mind || snap.steer ? snap : null; }   // plain data for the conversation store
   if (g.gaudium && g.gaudium.tokens) { g.gaudium = { ...g.gaudium }; delete g.gaudium.tokens; }   // ids are not needed in the browser
   delete g.lpAt;   // X-ray's cursor of the stream (lib/stream.js)
   return g;
@@ -291,7 +292,7 @@ async function streamPass(st, convId, targetId, body, { kind = null, compacted =
       if (ad.moved) { seg.content = ad.content; seg.toolCalls = ad.calls; if (!ad.calls.length && seg.finish === 'tool_calls') seg.finish = 'stop'; }
     }
     if (seg.toolCalls.length) for (const c of seg.toolCalls) c.status = aborted ? 'skipped' : 'pending';
-    const fin = finishSegment(seg, st, insightOffered(S().props).mind);
+    const fin = finishSegment(seg, st, insightOffered(S().props));
     if (kind && fin.content) fin.content = SUMMARY_PREFILL + fin.content;
     delete fin.prefill;
     mutate(convId, (c, m) => ({ messages: update(m, targetId, (n) => ({ segments: [...(n.segments || []), fin] })) }));
@@ -845,6 +846,17 @@ export function App() {
   const lastInsight = (k) => { for (let i = path.length - 1; i >= 0; i--) { const segs = path[i].segments || []; for (let j = segs.length - 1; j >= 0; j--) if (segs[j].insight && segs[j].insight[k]) return segs[j].insight[k]; } return null; };
   const radarNow = insightOn ? ((st && st.seg && st.seg.insight && st.seg.insight.radar) || lastInsight('radar')) : null;
   const mindShown = insightOn ? mindView(st && st.seg && st.seg.insight && st.seg.insight.mind, lastInsight('mind'), offered.mind) : { mind: null, info: offered.mind };
+  const steerShown = insightOn ? steerView(st && st.seg && st.seg.insight && st.seg.insight.steer, lastInsight('steer'), offered.steer) : { st: null, info: offered.steer };
+  // a change of the live steering control (docs/steering.md): the server answers with the patch as it now stands
+  const setSteer = async (change) => {
+    set({ steerBusy: true, steerError: null });
+    try {
+      // (the model whose patch is on the screen, not whichever the server takes by default)
+      const p = S().props;
+      const r = await api.setSteer(controlBody(change, p && p.model_alias));
+      set({ steerBusy: false, ...(p && p.insight && r && r.steer ? { props: { ...p, insight: { ...p.insight, steer: r.steer } } } : {}) });
+    } catch (e) { set({ steerBusy: false, steerError: e.message || 'The control could not be set.' }); }
+  };
   const pickChunk = async (chunk) => {
     if (!radarNow) return;
     const r = chunkRange(chunk, radarNow.chunkTokens);
@@ -898,7 +910,8 @@ export function App() {
           <${Icon} name=${s.insightOpen ? 'right' : 'left'} />${s.insightOpen ? 'Hide model insights' : 'Show model insights'}
         </button>
         ${s.insightOpen ? html`<${InsightPanel} offered=${offered} radar=${radarNow} mind=${mindShown.mind} mindInfo=${mindShown.info} live=${!!(st && st.seg && st.seg.insight)} none=${st && st.seg && st.seg.insight && st.seg.insight.none} passage=${s.passage && s.passage.convId === s.conv.id ? s.passage : null}
-          onPick=${pickChunk} probe=${s.mindProbe} onProbe=${(name) => set({ mindProbe: name })} themeKey=${s.themeKey} />` : null}
+          onPick=${pickChunk} probe=${s.mindProbe} onProbe=${(name) => set({ mindProbe: name })} themeKey=${s.themeKey}
+          steer=${steerShown.st} steerInfo=${steerShown.info} onSteer=${setSteer} steerBusy=${!!s.steerBusy} steerError=${s.steerError} steerMap=${s.steerMap} onSteerMap=${(v) => set({ steerMap: v })} />` : null}
       </div>` : null}
     </div>
     ${s.dialog === 'settings' ? html`<${SettingsDialog} tab0=${s.settingsTab} settings=${effSet} vision=${vision} video=${video} set=${setSetting} onClose=${() => set({ dialog: null, settingsTab: null })} props=${s.props} methods=${methods} efforts=${efforts}

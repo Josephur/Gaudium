@@ -89,7 +89,7 @@ fn a_launch_of_another_kind_moves_the_clock_past_every_ring() {
 fn the_plan_gives_every_core_read_buffer_the_room_for_one_window() {
     let m = model();
     let pick = RadarPick { unit: 35, chunk_tokens: 256, per_lane: 1024, lanes: 1 };
-    let w = Want { tensors: vec!["L47_out".into(), "L35_qb".into()], radar: Some(pick), probes: None, watchdog: None, capture: None, lanes: 1 };
+    let w = Want { tensors: vec!["L47_out".into(), "L35_qb".into()], radar: Some(pick), probes: None, steer: None, watchdog: None, capture: None, lanes: 1 };
     let (out, qb, sum) = (5120 * 16 * 2, 256 * 96 * 256 * 2, 1024 * (4 * 256 + fw::EXP_PAD));
     let mut acts = BTreeMap::new();
     acts.insert("L47_out".to_string(), out);
@@ -362,4 +362,59 @@ fn an_untapped_launch_is_slot_zero() {
     }
     let l = launch_turn_of(None, true);
     assert_eq!((l.n, l.slot, l.second), (0, 0, false));
+}
+
+fn steering(hidden: usize, layers: &[u64]) -> Arc<Steering> {
+    let file = crate::steer::tests::file(hidden, layers, "");
+    Arc::new(Steering::new(crate::steer::SteerPatch::parse(&file).unwrap()))
+}
+
+#[test]
+fn a_patch_is_taken_only_by_a_model_with_its_hidden_size_its_layers_and_few_enough_lanes() {
+    let m = model();
+    assert!(steer_shape(&m, 1, steering(5120, &[14, 30, 63])).is_ok());
+    assert!(steer_shape(&m, fw::MAX_STEER_LANES, steering(5120, &[30])).is_ok());
+    // another hidden size, a layer the trunk does not have, more lanes than the table holds
+    let e = steer_shape(&m, 1, steering(3840, &[30])).unwrap_err();
+    assert!(e.contains(options::STEER_FLAG) && e.contains("3840") && e.contains("5120"), "{e}");
+    assert!(steer_shape(&m, 1, steering(5120, &[30, 64])).unwrap_err().contains("layer 64"));
+    assert!(steer_shape(&m, fw::MAX_STEER_LANES + 1, steering(5120, &[30])).unwrap_err().contains("lanes"));
+    // hidden rows that are not BF16, or closer together than a row is long
+    let mut other = model();
+    other.hidden_bf16 = false;
+    assert!(steer_shape(&other, 1, steering(5120, &[30])).is_err());
+    let mut tight = model();
+    tight.hidden_stride = 5120;
+    assert!(steer_shape(&tight, 1, steering(5120, &[30])).is_err());
+}
+
+#[test]
+fn the_plan_holds_the_patchers_buffer_and_every_layers_rows_in_turn() {
+    let m = model();
+    let st = steering(5120, &[14, 30]);
+    let tensors: Vec<String> = st.patch.layers.iter().map(|l| (m.hidden_name)(l.layer)).collect();
+    assert_eq!(tensors, vec!["L14_out".to_string(), "L30_out".to_string()]);
+    let w = Want { tensors, radar: None, probes: None, steer: Some(st), watchdog: None, capture: None, lanes: 2 };
+    let out = 5120 * 16 * 2;
+    let mut acts = BTreeMap::new();
+    acts.insert("L14_out".to_string(), out);
+    acts.insert("L30_out".to_string(), out);
+    let lens = plan(&w, &m, &mut acts, true).unwrap();
+    // the control table and one direction row per layer, with the room to lie in one window
+    let buf = fw::CT_BYTES + 2 * 5120;
+    assert_eq!((acts[STEER_BUF], lens[STEER_BUF]), (2 * buf, buf));
+    for name in ["L14_out", "L30_out"] {
+        for slot in 1..tap_slots() {
+            assert_eq!(lens[&alt_name(name, slot)], out);
+        }
+    }
+    // a path without the load's own buffers (a verify step's) plans no second patcher buffer
+    let mut acts = BTreeMap::new();
+    acts.insert("L14_out".to_string(), out);
+    acts.insert("L30_out".to_string(), out);
+    assert!(!plan(&w, &m, &mut acts, false).unwrap().contains_key(STEER_BUF));
+    // a layer the step graphs do not hold is refused, not skipped
+    let mut acts = BTreeMap::new();
+    acts.insert("L14_out".to_string(), out);
+    assert!(plan(&w, &m, &mut acts, true).unwrap_err().contains("L30_out"));
 }

@@ -1698,7 +1698,7 @@ fn begin_lane(
     // recorded and ended like any other failure.
     let breaker = crate::circuit_breaker::Breaker::begin();
     if let Err(e) =
-        super::insight::begin_request(eng, lane, &prompt, params.insight.clone(), breaker.clone())
+        super::insight::begin_request(eng, lane, &prompt, params.insight.clone(), params.steer_ask(), breaker.clone())
     {
         return fail_host_start(eng, lane, breaker.as_ref(), exclusive, &mut out, e);
     }
