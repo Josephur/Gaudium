@@ -192,8 +192,8 @@ impl HostPle {
         let host_free = host_budget(cfg);
         let (total, all_scratch) = self.table_and_gather_bytes(max_rows)?;
         let spec = cfg.ple_tier.unwrap_or_default();
-        // Auto falls through to RAM even when HBM is a few staging pages short of full residency.
-        let fit = if spec == Default::default()
+        // Auto HBM falls through to the next tier when HBM is a few staging pages short of full residency.
+        let fit = if spec.automatic_hbm()
             && total <= free
             && total.saturating_add(all_scratch) > free
         {

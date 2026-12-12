@@ -30,10 +30,11 @@ commit both.
 | `nvme` | Read checkpoint rows on demand using the existing batched readahead path. |
 | `hbm:20%,ram:50%,nvme:30%` | Cap each fast tier at its share of the BF16 table size. NVMe keeps the authoritative backing for every row. |
 | `hbm:8g,ram:16g,nvme` or `ram:12g,nvme` | Set byte budgets. Units are binary. For example, `2048m` and `2GiB` specify the same size. |
-| `hbm:auto,ram:8g,nvme` | Assign HBM up to the available capacity after setting aside the requested RAM share. |
+| `hbm:auto,ram:80%,nvme:20%` | Fill HBM with as much as fits first, then place 80% of what remains in RAM and the final 20% on NVMe. |
+| `hbm:auto,ram:8g,nvme` | Fill HBM with as much as fits first, then cap RAM for the remainder at 8 GiB with NVMe serving the rest. |
 | `hbm:50%,ram:50%` | Split the fast-tier budgets equally. Cold rows still come from their checkpoint shards. |
 
-List tiers in HBM, RAM, NVMe order. Names and units accept either case. An unsized trailing tier takes the remainder. Percentages accept two fractional digits and must sum to at most 100%.
+List tiers in HBM, RAM, NVMe order. Names and units accept either case. An unsized trailing tier takes the remainder. Percentages accept two fractional digits and must sum to at most 100%; percentages before any `auto` tier apply to the full table size, and percentages after an `auto` tier split whatever remains after that tier auto-fits.
 
 The waterfall measures free HBM after graph compilation. It deducts the model's weights, KV, state, batched lane buffers, activations and actual shared workspace, the configured prefix-park allowance, and 2 GiB of headroom. Gather buffers count toward a partial HBM budget. On the host, the engine uses the smaller of available system memory and cgroup headroom, then subtracts 2 GiB and the unused host prefix-cache reservation. Without an explicit reservation it sets aside one quarter of available host RAM for prefix caching. Unknown host limits disable PLE host allocations.
 

@@ -94,6 +94,11 @@ impl FromStr for PleTier {
 }
 
 impl PleTier {
+    pub(super) fn automatic_hbm(self) -> bool {
+        self == Self::default()
+            || (self.limits[0] == Some(Limit::Auto) && self.limits[1..] != [None, None])
+    }
+
     pub(super) fn automatic_ram(self) -> bool {
         self == Self::default() || self.limits[1] == Some(Limit::Auto)
     }
@@ -122,14 +127,6 @@ impl PleTier {
         } else {
             self.limits
         };
-        let mut request = [0u64; 3];
-        for (i, limit) in limits.iter().enumerate() {
-            request[i] = match limit {
-                Some(Limit::Bytes(b)) => (*b).min(total),
-                Some(Limit::Percent(bp)) => ((u128::from(total) * u128::from(*bp)) / 10000) as u64,
-                _ => 0,
-            };
-        }
         let required_hbm = self.minimum_hbm(total);
         if required_hbm > hbm_free {
             let gib = |n: u64| n as f64 / (1u64 << 30) as f64;
@@ -139,20 +136,29 @@ impl PleTier {
                 gib(hbm_free)
             ));
         }
+        // RAM-only requests fall back to positioned reads if the complete resident table cannot fit.
+        if limits == [None, Some(Limit::Auto), None] && total > ram_free {
+            return Ok((0, 0));
+        }
+        let mut request = [0u64; 3];
         let mut left = total;
+        let mut pct_base = total;
         for (i, cap) in [hbm_free, ram_free, total].into_iter().enumerate() {
+            let want = match limits[i] {
+                None => 0,
+                Some(Limit::Auto) => left,
+                Some(Limit::Bytes(b)) => b,
+                Some(Limit::Percent(bp)) => {
+                    ((u128::from(pct_base) * u128::from(bp)) / 10000) as u64
+                }
+            };
+            let take = want.min(cap).min(left);
+            request[i] = take;
+            left -= take;
             if limits[i] == Some(Limit::Auto) {
-                let reserved = request[i + 1..]
-                    .iter()
-                    .fold(0u64, |n, b| n.saturating_add(*b));
-                request[i] = left.saturating_sub(reserved);
+                // Any percentages after an `auto` tier split what remains after it auto-fits.
+                pct_base = left;
             }
-            // RAM-only requests fall back to positioned reads if the complete resident table cannot fit.
-            if limits == [None, Some(Limit::Auto), None] && total > ram_free {
-                return Ok((0, 0));
-            }
-            request[i] = request[i].min(cap).min(left);
-            left -= request[i];
         }
         Ok((request[0], request[1]))
     }
@@ -172,7 +178,7 @@ mod tests {
             ("hbm:20%,ram:50%,nvme:30%", 8, 20),
             ("hbm:8g,ram:16GiB,nvme", 8, 16),
             ("ram:12g,nvme", 0, 12),
-            ("hbm:auto,ram:8g,nvme", 32, 8),
+            ("hbm:auto,ram:8g,nvme", 40, 0),
             ("hbm:50%,ram:50%", 20, 20),
             ("ram:2048m,nvme", 0, 2),
         ] {
@@ -190,6 +196,47 @@ mod tests {
                 "{s}"
             );
         }
+        // `hbm:auto` fills HBM first, then subsequent `%` or byte caps apply to what remains.
+        assert_eq!(
+            "hbm:auto,ram:80%,nvme:20%"
+                .parse::<PleTier>()
+                .unwrap()
+                .budgets(40 * g, 10 * g, 40 * g)
+                .unwrap(),
+            (10 * g, 24 * g)
+        );
+        assert_eq!(
+            "hbm:auto,ram:80%,nvme:20%"
+                .parse::<PleTier>()
+                .unwrap()
+                .budgets(40 * g, 40 * g, 40 * g)
+                .unwrap(),
+            (40 * g, 0)
+        );
+        assert_eq!(
+            "hbm:auto,ram:80%,nvme:20%"
+                .parse::<PleTier>()
+                .unwrap()
+                .budgets(40 * g, 0, 40 * g)
+                .unwrap(),
+            (0, 32 * g)
+        );
+        assert_eq!(
+            "hbm:auto,ram:8g,nvme"
+                .parse::<PleTier>()
+                .unwrap()
+                .budgets(40 * g, 12 * g, 40 * g)
+                .unwrap(),
+            (12 * g, 8 * g)
+        );
+        assert_eq!(
+            "hbm:auto,nvme"
+                .parse::<PleTier>()
+                .unwrap()
+                .budgets(40 * g, 12 * g, 40 * g)
+                .unwrap(),
+            (12 * g, 0)
+        );
         assert_eq!(
             "ram"
                 .parse::<PleTier>()
