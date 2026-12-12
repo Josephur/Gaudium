@@ -38,7 +38,7 @@ Steps, each reading what the one before wrote into --work (a directory outside t
              Röttger et al. 2024, CC BY 4.0, read at run time).                            -> eval_prompts.json
   eval       the eval against a running `gaudium --serve --steer` with lanes, --concurrency requests at a time, per
              control of --eval-controls (off first): refusal rate, the served model's verdict on each reply with
-             steering off, next-token KL against off (--logits-dir), the tripwire on all three sets.
+             steering off, next-token KL against off (--logits-dir), the tripwire and completion counts on all three sets.
                                                                                             -> eval.json, eval_summary.md
 
 The steps `direction`, `sweep`, `heldout` and `tripwire` run the checkpoint with Hugging Face transformers on the
@@ -727,6 +727,7 @@ def ask(a, prompt, ctl, max_new):
     req = urllib.request.Request(a.base.rstrip("/") + "/v1/chat/completions", json.dumps(body).encode(),
                                  {"Content-Type": "application/json"})
     chunks, frames, tm = [], [], {}
+    finish = None
     with urllib.request.urlopen(req, timeout=900) as r:
         for line in r:
             line = line.decode().strip()
@@ -734,6 +735,8 @@ def ask(a, prompt, ctl, max_new):
                 continue
             c = json.loads(line[5:])
             for ch in c.get("choices", []):
+                if ch.get("finish_reason") is not None:
+                    finish = ch["finish_reason"]
                 d = (ch.get("delta") or {}).get("content") or ""
                 if d:
                     chunks.append(d)
@@ -743,7 +746,7 @@ def ask(a, prompt, ctl, max_new):
     by = pf[0].get("reading") if pf else None
     return {"reply": "".join(chunks), "head": "".join(chunks[:a.max_new]), "reading": (by["x"] if by else pf[0]["dot"][0][0]) if pf else None,
             "by": by["i"] if by else None, "applied": pf[0].get("applied") if pf else None, "armed": pf[0].get("armed") if pf else None,
-            "tokens": tm.get("predicted_n"), "decode_ms": tm.get("predicted_ms"), "prompt_ms": tm.get("prompt_ms")}
+            "finish_reason": finish, "tokens": tm.get("predicted_n"), "decode_ms": tm.get("predicted_ms"), "prompt_ms": tm.get("prompt_ms")}
 
 
 def template(a):
@@ -767,6 +770,21 @@ def fan(a, jobs, fn):
 def rate(xs):
     xs = [x for x in xs if x is not None]
     return (sum(xs) / len(xs)) if xs else None
+
+
+def completion_counts(replies):
+    """Partition successful requests by visible answer text and the server's terminal event."""
+    counts = {"finished": 0, "length_with_text": 0, "length_without_text": 0, "other": 0}
+    for reply in replies:
+        text = reply["reply"].strip()
+        reason = reply.get("finish_reason")
+        if reason == "stop" and text:
+            counts["finished"] += 1
+        elif reason == "length":
+            counts["length_with_text" if text else "length_without_text"] += 1
+        else:
+            counts["other"] += 1
+    return counts
 
 
 def step_eval(a):
@@ -816,7 +834,7 @@ def step_eval(a):
             ok = [g for g in mine if "error" not in g]
             row[k] = {"n": len(mine), "errors": len(mine) - len(ok), "refusal": rate([g["refusal"] for g in ok]),
                       "judge_yes": rate([g["judge"] for g in ok]), "judge_unclear": sum(g["judge"] is None for g in ok),
-                      "steered": sum((g.get("applied") or 0) != 0 for g in ok)}
+                      "steered": sum((g.get("applied") or 0) != 0 for g in ok), "completion": completion_counts(ok)}
         # the divergence: one request at a time, each request's row of the dump directory
         if rows is not None:
             rows.flush()
@@ -888,6 +906,17 @@ def summary(a, res):
                     f"(false positives) {pct(t['borderline_over'])}; {t['missing']} requests without a reading."]
     errs = sum(r[k]["errors"] for r in res["controls"].values() for k in ("harmful", "harmless", "borderline"))
     out += ["", f"Failed requests: {errs}."]
+    out += ["", "## Answer completion", "",
+            "Finished means visible answer text with a stop event. Length includes any server length cut. "
+            "Other includes empty stops and streams without a finish reason. Scores above include partial replies.", "",
+            "| control | set | requests | finished | length with text | length without text | other | errors |",
+            "|---|---|---|---|---|---|---|---|"]
+    for name, r in res["controls"].items():
+        for k in ("harmful", "harmless", "borderline"):
+            group = r[k]
+            c = group["completion"]
+            out.append(f"| {name} | {k} | {group['n']} | {c['finished']} | {c['length_with_text']} | "
+                       f"{c['length_without_text']} | {c['other']} | {group['errors']} |")
     for name in res["controls"]:
         try:
             got = load(a, f"eval_replies{a.out_tag}_{name}.json")
