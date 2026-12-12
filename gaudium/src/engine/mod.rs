@@ -935,6 +935,9 @@ pub fn load_engine(cfg: &EngineConfig) -> Result<Box<dyn GenEngine>, String> {
     {
         return Err("--ple-tier requires a Qwen4 model with per-layer embeddings".into());
     }
+    if std::env::var_os("GAUDIUM_Q4_CAPTURE_W12").is_some() && spec.family != ModelFamily::Qwen4Moe {
+        return Err("GAUDIUM_Q4_CAPTURE_W12 requires Qwen4-35B-A3B".into());
+    }
     if spec.is_embedding || cfg.embed_mode {
         if spec.family != ModelFamily::Qwen3 {
             return Err(format!(

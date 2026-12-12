@@ -61,6 +61,8 @@ use crate::verified::HbmCat;
 pub mod graphs;
 pub mod insight;
 pub mod lanes;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod direct;
 mod ple_storage;
 pub mod mtp;
 pub mod packer;
@@ -2066,6 +2068,8 @@ pub struct Qwen4Engine {
     pub(super) live: LiveReporter,
     pub(super) drain_failed: bool,
     lanes: Option<lanes::Q4LaneRt>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    capture_w12: Option<direct::capture::Capture>,
     mme_wave_enabled: bool,
     pub(super) mme_wave: Option<mme_moe::MmeWaveRuntime>,
     /// The step taps of the NIC-core features and the capture (`engine/insight/`), when a feature
@@ -2798,6 +2802,8 @@ impl Qwen4Engine {
         let mme_wave = crate::mme::start::started().is_some()
             && have_mme_wave_kernels
             && mme_moe::mme_wave_model_eligible(&spec, true, keep_cal, max_decode_t);
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let capture_w12 = direct::capture::Capture::request(cfg, &spec, mme_wave, run)?;
         if crate::mme::start::started().is_some() && !mme_wave {
             if !have_mme_wave_kernels {
                 eprintln!(
@@ -2891,6 +2897,12 @@ impl Qwen4Engine {
             watchdog: true,
         })?;
         let build_graphs = |w: Option<&crate::engine::insight::Want>| -> Result<(Q4LoadGraphs, crate::engine::insight::CoreRead), String> {
+            let tapped = insight::exposed(w, &[]);
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            let tapped = match &capture_w12 {
+                Some(capture) => capture.expose(tapped),
+                None => tapped,
+            };
             let mut g = Q4LoadGraphs::build(
                 &spec,
                 &ple_layers,
@@ -2905,8 +2917,12 @@ impl Qwen4Engine {
                 mme_wave,
                 load_mode,
                 &elf_hashes,
-                &insight::exposed(w, &[]),
+                &tapped,
             )?;
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            if let Some(capture) = &capture_w12 {
+                capture.validate(&g)?;
+            }
             let lens = match w {
                 Some(w) => crate::engine::insight::plan(w, &tap_model, &mut g.plan.scratch, true)?,
                 None => crate::engine::insight::CoreRead::new(),
@@ -4053,6 +4069,8 @@ impl Qwen4Engine {
             live,
             drain_failed: false,
             lanes,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            capture_w12,
             mme_wave_enabled: mme_wave,
             mme_wave: mme_wave_rt,
             _arenas: arenas,
@@ -5518,6 +5536,10 @@ impl Qwen4Engine {
             res = res.and(Err(te));
         }
         self.breaker = None;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if res.is_ok() && self.capture_w12.is_some() {
+            res = Err("GAUDIUM_Q4_CAPTURE_W12 requires a completed K=0 decode step after prefill".into());
+        }
         if let Err(e) = res {
             // never leave a launch queued behind an error
             let drain_res = self.record_drain(&e, self.dev.sync_all());
@@ -5803,6 +5825,10 @@ impl Qwen4Engine {
                 self.pick(params, cursor)?
             };
             let next = self.emit(params, generated.len(), picked, &mut forks)?;
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            if let Some(capture) = self.capture_w12.take() {
+                capture.save(self)?;
+            }
             // step taps: this step's row
             insight::step(
                 self,

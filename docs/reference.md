@@ -83,6 +83,14 @@ Usage:
                                             patching, MODE_ROUTED + 0xFFFF NULL_DESC skip,
                                             and clean restore (opens the card; no model is
                                             loaded)
+  gaudium --q4-direct-w12 <capture>       Replay a Qwen4 BF16 layer-0 projection on
+                                            stock SCAL with resident SRAM weights.
+                                            Requires Linux x86-64, an exclusive lease,
+                                            GAUDI_CARD_OWNER, GAUDI_CARDLOCK_DIR and the
+                                            pinned full-sram.json SCAL_CFG_OVERRIDE_PATH.
+  GAUDIUM_Q4_CAPTURE_W12                   New private file for a Qwen4-35B-A3B BF16
+                                            --generate run with Wave MME and no draft.
+                                            Contains weights and prompt-derived data.
   gaudium --probe-copy [GiB]                Measure copies between the card and host memory
                                             (both directions, through the pinned transfer ring
                                             the host-RAM prefix cache uses; opens the card;

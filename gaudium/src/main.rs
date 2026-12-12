@@ -88,6 +88,14 @@ fn print_usage() {
          \x20                                           patching, MODE_ROUTED + 0xFFFF NULL_DESC skip,\n\
          \x20                                           and clean restore (opens the card; no model is\n\
          \x20                                           loaded)\n\
+         \x20 gaudium --q4-direct-w12 <capture>       Replay a Qwen4 BF16 layer-0 projection on\n\
+         \x20                                           stock SCAL with resident SRAM weights.\n\
+         \x20                                           Requires Linux x86-64, an exclusive lease,\n\
+         \x20                                           GAUDI_CARD_OWNER, GAUDI_CARDLOCK_DIR and the\n\
+         \x20                                           pinned full-sram.json SCAL_CFG_OVERRIDE_PATH.\n\
+         \x20 GAUDIUM_Q4_CAPTURE_W12                   New private file for a Qwen4-35B-A3B BF16\n\
+         \x20                                           --generate run with Wave MME and no draft.\n\
+         \x20                                           Contains weights and prompt-derived data.\n\
          \x20 gaudium --probe-copy [GiB]                Measure copies between the card and host memory\n\
          \x20                                           (both directions, through the pinned transfer ring\n\
          \x20                                           the host-RAM prefix cache uses; opens the card;\n\
@@ -2709,6 +2717,11 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     all_prompts.extend(extra_text_ids);
     // a further request's image-pad placeholders become its images' token runs
     gaudium::vision::cli::expand_requests(&mut all_prompts[1..], &request_images[1..])?;
+    if let Some(path) = env::var_os("GAUDIUM_Q4_CAPTURE_W12") {
+        if build_cache || params.max_new < 2 || all_prompts.len() != 1 || Path::new(&path).exists() {
+            return Err("GAUDIUM_Q4_CAPTURE_W12 requires a new path, one prompt and at least two generated tokens".into());
+        }
+    }
 
     // `--build-cache`: compile this configuration's recipes without the card (SynapseAI is
     // initialized, the device is never acquired), then exit. With `--build-cache-chunks` the
@@ -4899,6 +4912,22 @@ fn run_embed(args: &[String]) -> Result<(), String> {
 
 fn main() {
     let mut args: Vec<String> = env::args().collect();
+    // The direct process must never stage an image override or load Synapse.
+    if args.get(1).is_some_and(|a| a == "--q4-direct-w12") {
+        if args.len() != 3 || env::var_os("GAUDIUM_Q4_CAPTURE_W12").is_some() {
+            eprintln!("FAIL: --q4-direct-w12 takes one capture file and no other options");
+            process::exit(2);
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let result = gaudium::engine::qwen4::direct::replay(Path::new(&args[2]));
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        let result: Result<(), String> = Err("Direct W12 requires Linux x86-64".into());
+        if let Err(e) = result {
+            eprintln!("FAIL: {e}");
+            process::exit(1);
+        }
+        return;
+    }
     // taken from the front (before the mode) so every mode works with it and no later
     // argument, such as a prompt that reads like the flag, is ever taken for it
     // `--no-comm-layer` and the `--flight-recorder` options, in any order
@@ -4990,6 +5019,13 @@ fn main() {
                 process::exit(2);
             }
         }
+    }
+    if env::var_os("GAUDIUM_Q4_CAPTURE_W12").is_some()
+        && (!cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            || !args.get(1).is_some_and(|a| a == "--generate"))
+    {
+        eprintln!("FAIL: GAUDIUM_Q4_CAPTURE_W12 requires --generate on Linux x86-64");
+        process::exit(2);
     }
     let park = match park.finish() {
         Ok(p) => p,
