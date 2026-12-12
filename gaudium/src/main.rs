@@ -1088,6 +1088,10 @@ fn print_usage() {
          \x20                       Start with --generate and omit Synapse and firmware flags.\n\
          \x20                       --profile-steps counts rows here. Its TSV gives host times and\n\
          \x20                       QMAN publication boundaries. Supply a new path for each trace.\n\
+         \x20 --q4-save-prefill <new-dir>  Save private BF16 Qwen4-35B-A3B Wave MME text state for\n\
+         \x20                       local decode comparisons, K=0, context 4096. One file per prompt.\n\
+         \x20 --q4-resume-prefill <dir>  With --q4-direct, restore matching prompt and checkpoint\n\
+         \x20                       state. Use only trusted local files. The head runs again.\n\
          \x20 --max-new <N>         Maximum tokens to generate (default: 64)\n\
          \x20 --max-ctx <N>         Context capacity, multiple of 4096 (default: 4096)\n\
          \x20 --temperature <F>     Sampling temperature; 0 = greedy (default: 0.0)\n\
@@ -1839,9 +1843,18 @@ fn check_direct_options(
     precision: WeightPrecision,
     ctx: u64,
 ) -> Result<(), String> {
+    let direct = flags.contains(&"--q4-direct");
+    let save = flags.contains(&"--q4-save-prefill");
+    let resume = flags.contains(&"--q4-resume-prefill");
+    if (save && direct) || (resume && !direct) {
+        return Err("save prefill on Synapse, resume it with --q4-direct".into());
+    }
     for &name in flags {
         match name {
-            "--generate"
+            "--cache-dir" | "--no-cache" | "--prefill" | "--ple-tier" if save => {}
+            "--q4-save-prefill"
+            | "--q4-resume-prefill"
+            | "--generate"
             | "--q4-direct"
             | "--model"
             | "--kernels"
@@ -1866,14 +1879,16 @@ fn check_direct_options(
             | "--profile-steps"
             | "--verbose"
             | "-v" => {}
-            _ => return Err(format!("--q4-direct does not support {name}")),
+            _ => return Err(format!("Qwen4 direct comparison does not support {name}")),
         }
     }
     if temperature != 0.0
         || !matches!(precision, WeightPrecision::Bf16 | WeightPrecision::Auto)
         || ctx != KV_CHUNK
     {
-        return Err("--q4-direct requires greedy BF16 text generation at context 4096".into());
+        return Err(
+            "Qwen4 direct comparison requires greedy BF16 text generation at context 4096".into(),
+        );
     }
     Ok(())
 }
@@ -1971,6 +1986,8 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let mut width_sweep = false;
     let mut layer_skip_sched: Option<String> = None;
     let mut direct_h6: Option<PathBuf> = None;
+    let mut save_prefill = None;
+    let mut resume_prefill = None;
     let mut generation_flags = Vec::new();
 
     let mut i = 0usize;
@@ -1985,6 +2002,17 @@ fn run_generate(args: &[String]) -> Result<(), String> {
         generation_flags.push(flag);
         match flag {
             "--generate" => {}
+            "--q4-save-prefill" | "--q4-resume-prefill" => {
+                let path = next_val(&mut i, flag)?;
+                let slot = if flag == "--q4-save-prefill" {
+                    &mut save_prefill
+                } else {
+                    &mut resume_prefill
+                };
+                if path.is_empty() || slot.replace(PathBuf::from(path)).is_some() {
+                    return Err(format!("supply one directory for {flag}"));
+                }
+            }
             "--q4-direct" => {
                 if direct_h6.is_some() {
                     return Err("duplicate --q4-direct".into());
@@ -2451,8 +2479,16 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let kernels_dir = kernels_dir
         .ok_or_else(|| "missing --kernels <dir> (or GAUDIUM_KERNELS env var)".to_string())?;
 
-    if direct_h6.is_some() {
-        if env::args().nth(1).as_deref() != Some("--generate") {
+    let direct_comparison =
+        direct_h6.is_some() || save_prefill.is_some() || resume_prefill.is_some();
+    if direct_comparison {
+        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            return Err("Qwen4 direct comparisons require Linux x86-64".into());
+        }
+        if resume_prefill.is_some() && profile_windows.iter().any(|w| w.prefill) {
+            return Err("restored prefixes have no prefill steps to profile".into());
+        }
+        if direct_h6.is_some() && env::args().nth(1).as_deref() != Some("--generate") {
             return Err(
                 "--q4-direct requires --generate first without global runtime options".into(),
             );
@@ -2469,6 +2505,9 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let is_qwen4 = text
         .spec()
         .is_ok_and(|s| s.family == gaudium::model_spec::ModelFamily::Qwen4Moe);
+    if direct_comparison && !is_qwen4 {
+        return Err("Qwen4 Direct-SCAL and prefill archives require Qwen4-35B-A3B".into());
+    }
     // `--chat`: the family's built-in chat form, or the model's own template (`mt_cli_chat`)
     let builtin_chat = text.spec().map_or(true, |s| has_builtin_chat_form(s.family));
     let one_turn = if gaudium::verified::mt_cli_wants_template(chat, builtin_chat) {
@@ -2643,6 +2682,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
 
     let mut cfg = Qwen3Config::new(model_dir, kernels_dir);
     cfg.max_ctx = max_ctx;
+    cfg.q4_save_prefill = save_prefill;
     // the encoder is planned when a clip is given (a request's clips up to the processor's cut)
     cfg.audio_max_tokens = audio_max_tokens.unwrap_or(if audio_clips.is_empty() {
         0
@@ -2949,7 +2989,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let mut engine: Box<dyn GenEngine> = if let Some(h6) = direct_h6.as_deref() {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
-            gaudium::engine::qwen4::direct::load(&cfg, h6)?
+            gaudium::engine::qwen4::direct::load(&cfg, h6, resume_prefill.as_deref())?
         }
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         {
@@ -5666,6 +5706,26 @@ mod tests {
         }
         assert!(check(&[], 0.5, Bf16, 4096).is_err());
         assert!(check(&[], 0., Fp8, 4096).is_err());
+        let save = "--q4-save-prefill";
+        let resume = "--q4-resume-prefill";
+        let direct = "--q4-direct";
+        assert!(check(
+            &[save, "--prefill", "--ple-tier", "--cache-dir"],
+            0.,
+            Bf16,
+            4096
+        )
+        .is_ok());
+        assert!(check(&[direct, resume], 0., Bf16, 4096).is_ok());
+        for incompatible in [
+            [direct, save],
+            [save, resume],
+            [resume, "--prompt"],
+            [direct, "--prefill"],
+            [save, "--spec"],
+        ] {
+            assert!(check(&incompatible, 0., Bf16, 4096).is_err());
+        }
         assert!(check(&[], 0., Bf16, 8192).is_err());
     }
     use gaudium::engine::qwen3::Qwen3GenParams;

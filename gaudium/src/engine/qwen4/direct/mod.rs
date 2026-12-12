@@ -12,6 +12,7 @@ mod experts;
 mod hc;
 mod hot;
 mod point;
+pub(super) mod prefix;
 mod resident;
 mod sequence;
 mod weights;

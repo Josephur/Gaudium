@@ -29,6 +29,38 @@ impl Storage {
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
+    /// Account for the physical slab after packing, including each cache-line tail.
+    pub(in super::super) fn report(&self) -> crate::engine::mem_report::MemReport {
+        use crate::engine::mem_report::{
+            qwen4_ckpt_part, qwen4_kv_part, qwen4_pair_part, qwen4_weight_part, MemReport,
+        };
+        use crate::verified::HbmCat::*;
+        let mut report = MemReport::new();
+        for (name, r) in &self.fixed {
+            let (cat, part) = if r.offset < self.weights {
+                (CatWeights, qwen4_weight_part(name))
+            } else if r.offset < self.weights + self.kv {
+                (CatKv, qwen4_kv_part(name))
+            } else if r.offset < self.bytes - self.step_io {
+                (CatCheckpoints, qwen4_ckpt_part(name))
+            } else {
+                (CatScratch, Some("step-io"))
+            };
+            report.add_classified(cat, part, name, r.bytes.next_multiple_of(CACHE_LINE));
+        }
+        for (name, pair) in &self.state {
+            for r in pair {
+                report.add_classified(
+                    CatCheckpoints,
+                    qwen4_pair_part(name),
+                    name,
+                    r.bytes.next_multiple_of(CACHE_LINE),
+                );
+            }
+        }
+        report
+    }
+
     pub fn state_pairs(&self) -> usize {
         self.state.len()
     }

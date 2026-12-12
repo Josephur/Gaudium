@@ -86,10 +86,13 @@ impl Model<'_> {
     // TODO(rusty-bends-overhaul): Every host transfer targets only the named
     // subspan of the current owner's data slab, disjoint from command pages.
     fn row(&self, name: &str) -> Result<Row> {
+        self.slot(name, false)
+    }
+    fn slot(&self, name: &str, parity: bool) -> Result<Row> {
         let span = self
             .plan
             .bind_storage(self.hbm.span())?
-            .tensor(name, false)?;
+            .tensor(name, parity)?;
         let buffer = if self.sram.span().contains(span) {
             self.sram
         } else if self.hbm.span().contains(span) {
@@ -227,6 +230,11 @@ impl Model<'_> {
             method: "K=0 BF16 Direct-SCAL greedy".into(),
             ..Default::default()
         };
+        if self.resume.is_some() {
+            report.method.push_str(" (restored prefill)");
+        }
+        self.live
+            .begin_request(r.prompt.len() as u64, &report.method, "");
         let mut ctx = PleContext::new(&self.ple.cfg);
         let timing = |prefill| Timing {
             trace: profile::Trace::new(windows, request, prefill),
@@ -237,21 +245,40 @@ impl Model<'_> {
         let cancelled = || r.cancel.load(Ordering::Relaxed) || crate::signals::term_requested();
         let start = Instant::now();
         self.reset(session)?;
-        for (position, &id) in r.prompt.iter().enumerate() {
-            if cancelled() {
-                report.stopped_by_cancel = true;
-                return Ok(report);
+        if let Some(archive) = &self.resume {
+            // TODO(rusty-bends-overhaul): The next input state is chosen by
+            // the number of logical rows, independent of the source tile count.
+            let odd = r.prompt.len() % 2 == 1;
+            archive.restore(&r.prompt, |name, bytes| {
+                self.lease.verify()?;
+                self.slot(name, odd)?.upload(session, bytes)
+            })?;
+            ctx.advance(&r.prompt);
+            report.reused_tokens = r.prompt.len() as u64;
+            report.prefix_common = report.reused_tokens;
+            self.live.set_cached(report.reused_tokens);
+            if !budget.is_exhausted() && !cancelled() {
+                self.lease.verify()?;
+                self.programs.readout(session)?;
             }
-            let last = position + 1 == r.prompt.len();
-            self.step(
-                session,
-                &mut ctx,
-                position,
-                id,
-                last && !budget.is_exhausted(),
-                &mut prefill,
-            )
-            .map_err(|e| format!("direct prefill {position}: {e}"))?;
+        } else {
+            for (position, &id) in r.prompt.iter().enumerate() {
+                if cancelled() {
+                    report.stopped_by_cancel = true;
+                    return Ok(report);
+                }
+                let last = position + 1 == r.prompt.len();
+                self.step(
+                    session,
+                    &mut ctx,
+                    position,
+                    id,
+                    last && !budget.is_exhausted(),
+                    &mut prefill,
+                )
+                .map_err(|e| format!("direct prefill {position}: {e}"))?;
+                self.live.prefill_progress(position as u64 + 1);
+            }
         }
         let mut decode_start = None;
         while !budget.is_exhausted() {
@@ -266,7 +293,15 @@ impl Model<'_> {
             }
             let next = self.emit(session, &r.params, &mut report)?;
             if decode_start.is_none() {
-                decode_start = Some(Instant::now());
+                let now = Instant::now();
+                decode_start = Some(now);
+                self.live
+                    .first_token(Some((now - start).as_secs_f64() * 1000.), 1);
+            } else {
+                self.live
+                    .step_with(1, 0, 0, readout::step_key(1, false), || {
+                        readout::step(self.spec, KV_CHUNK, 1)
+                    });
             }
             budget.record_emitted(1);
             report.generated_tokens.push(next);
@@ -284,7 +319,8 @@ impl Model<'_> {
         let end = Instant::now();
         let first = decode_start.unwrap_or(end);
         report.ttft_ms = (first - start).as_secs_f64() * 1000.;
-        report.prefill_tok_s = r.prompt.len() as f64 * 1000. / report.ttft_ms.max(1e-9);
+        report.prefill_tok_s = (r.prompt.len() as u64 - report.reused_tokens) as f64 * 1000.
+            / report.ttft_ms.max(1e-9);
         // A K=0 decode launch is one complete run_sequence. The first
         // prediction belongs to prefill. Report physical publications separately.
         report.launches = report.generated_tokens.len().saturating_sub(1) as u64;

@@ -1083,6 +1083,10 @@ Generate options:
                         Start with --generate and omit Synapse and firmware flags.
                         --profile-steps counts rows here. Its TSV gives host times and
                         QMAN publication boundaries. Supply a new path for each trace.
+  --q4-save-prefill <new-dir>  Save private BF16 Qwen4-35B-A3B Wave MME text state for
+                        local decode comparisons, K=0, context 4096. One file per prompt.
+  --q4-resume-prefill <dir>  With --q4-direct, restore matching prompt and checkpoint
+                        state. Use only trusted local files. The head runs again.
   --max-new <N>         Maximum tokens to generate (default: 64)
   --max-ctx <N>         Context capacity, multiple of 4096 (default: 4096)
   --temperature <F>     Sampling temperature; 0 = greedy (default: 0.0)

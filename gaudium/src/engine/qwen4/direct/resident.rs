@@ -372,6 +372,7 @@ fn dependencies(ops: &[Work]) -> Vec<Vec<usize>> {
 /// One table of program handles. A drained step switches every state pair
 /// together. Attention-only layers and the output head have identical bindings.
 pub(super) struct Programs {
+    resume_norm: Option<PreparedDag>,
     graphs: Vec<PreparedDag>,
     order: [Vec<usize>; 2],
 }
@@ -392,13 +393,35 @@ impl Programs {
         kernels: &Kernels<'_>,
         session: &mut DagSession,
         lease: &Lease,
+        resume: bool,
     ) -> Result<Self> {
         let g = Graph::new(plan, graph, model)?;
         let mut ready = Ready::new();
         for (&file, k) in kernels {
             ready.insert(file, (session.stage_kernel(k)?, k));
         }
+        // In normal execution L39's final mixer writes both the residual and F_xn.
+        // An imported residual still requires normalization before the readout.
+        let resume_norm = if resume {
+            let work = Work::Tpc(
+                contract("gaudium_hc_norm").ok_or("missing HC norm")?,
+                vec![
+                    Tensor::dense(g.bindings.tensor("L39_R_out", false)?, &[8192, 1])?,
+                    Tensor::dense(g.bindings.tensor("F_hc_norm_w", false)?, &[2048, 4])?,
+                    Tensor::dense(g.bindings.tensor("F_xn", false)?, &[8192, 1])?,
+                ],
+            );
+            Some(session.prepare_grouped(|b| {
+                Ok(vec![Node {
+                    op: work.bind(b, &ready)?,
+                    after: vec![],
+                }])
+            })?)
+        } else {
+            None
+        };
         let mut programs = Self {
+            resume_norm,
             graphs: vec![],
             order: [vec![], vec![]],
         };
@@ -440,8 +463,28 @@ impl Programs {
         Ok(programs)
     }
 
+    pub(super) fn readout(&self, session: &mut DagSession) -> Result<()> {
+        let norm = self
+            .resume_norm
+            .as_ref()
+            .ok_or("missing prefill normalization")?;
+        let head = self
+            .sequence(false, true)
+            .last()
+            .ok_or("missing output head")?;
+        let reports = session.run_sequence(&[norm, head])?;
+        if reports.len() != 2
+            || reports
+                .iter()
+                .any(|r| r.mme_patched != 0 || r.mme_skipped != 0)
+        {
+            return Err("unexpected routed work during prefill readout".into());
+        }
+        Ok(())
+    }
+
     pub(super) fn verify(&self, session: &mut DagSession) -> Result<()> {
-        for g in &self.graphs {
+        for g in self.graphs.iter().chain(&self.resume_norm) {
             session.verify_program(g)?;
         }
         Ok(())

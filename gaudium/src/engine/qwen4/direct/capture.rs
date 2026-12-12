@@ -49,7 +49,7 @@ impl Capture {
         }))
     }
 
-    fn supported(cfg: &EngineConfig, spec: &ModelSpec, wave: bool, run: Q4Run) -> bool {
+    pub(in super::super) fn supported(cfg: &EngineConfig, spec: &ModelSpec, wave: bool, run: Q4Run) -> bool {
         run == Q4Run::Load
             && cfg.spec.is_none()
             && cfg.lanes == 1

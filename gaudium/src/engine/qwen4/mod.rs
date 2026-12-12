@@ -2146,6 +2146,8 @@ pub struct Qwen4Engine {
     lanes: Option<lanes::Q4LaneRt>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     direct_capture: Option<direct::capture::Capture>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    save_prefill: Option<direct::prefix::Archive>,
     mme_wave_enabled: bool,
     pub(super) mme_wave: Option<mme_moe::MmeWaveRuntime>,
     /// The step taps of the NIC-core features and the capture (`engine/insight/`), when a feature
@@ -2997,6 +2999,25 @@ impl Qwen4Engine {
             Ok((g, lens))
         };
         let (mut built, mut tap_lens) = build_graphs(tap_want.as_ref())?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let save_prefill = if let Some(dir) = &cfg.q4_save_prefill {
+            if !direct::capture::Capture::supported(cfg, &spec, mme_wave, run)
+                || cfg.max_ctx != KV_CHUNK
+                || spec.fp8_weights
+                || !cfg.live_patches.is_empty()
+                || direct_capture.is_some()
+                || cfg.fp8_calibrate
+                || tap_want.is_some()
+            {
+                return Err("--q4-save-prefill needs one unmodified BF16 Qwen4-35B-A3B Wave MME lane, K=0, context 4096 and no other captures".into());
+            }
+            Some(
+                direct::prefix::Archive::open(dir, &cfg.model_dir, &built.step_g, true)
+                    .map_err(|e| format!("create local prefill archive: {e}"))?,
+            )
+        } else {
+            None
+        };
         // TODO(rusty-bends-overhaul): prove hybrid-moe-fp8 never compiles or uploads moe_hf8 without L*_h2 / L*_me scales
         if spec.has_fp8_moe()
             && fp8_act_table.is_empty()
@@ -4140,6 +4161,8 @@ impl Qwen4Engine {
             lanes,
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             direct_capture,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            save_prefill,
             mme_wave_enabled: mme_wave,
             mme_wave: mme_wave_rt,
             _arenas: arenas,
@@ -5686,6 +5709,15 @@ impl Qwen4Engine {
             report.stopped_by_cancel = true;
             report.launches = launches;
             return Ok(report);
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(archive) = &self.save_prefill {
+            if vis_layout.is_some() || use_spec {
+                return Err("cannot export non-text or speculative prompt state".into());
+            }
+            archive
+                .save(self, prompt_ids, parity, r_last)
+                .map_err(|e| format!("save local prefill: {e}"))?;
         }
         let prompt_len = prompt_ids.len() as u64;
         // the prompt's keys are in: the radar may summarise them

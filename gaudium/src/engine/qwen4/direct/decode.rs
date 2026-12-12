@@ -3,7 +3,7 @@
 mod profile;
 mod step;
 use super::{
-    super::{HostPle, KV_CHUNK},
+    super::{readout, HostPle, KV_CHUNK},
     device::Lease,
     planner::DecodePlan,
     resident::{Objects, Programs, Result},
@@ -55,6 +55,7 @@ struct Load {
     model: PathBuf,
     kernels: PathBuf,
     h6: PathBuf,
+    resume: Option<PathBuf>,
     verbose: bool,
     profile: Vec<ProfileWindow>,
 }
@@ -69,9 +70,15 @@ struct Engine {
 
 /// The opt-in generation backend. Keep the program set private to the same
 /// address space and card grant as the uploaded model.
-pub fn load(cfg: &EngineConfig, h6: &Path) -> Reply<Box<dyn GenEngine>> {
+pub fn load(cfg: &EngineConfig, h6: &Path, resume: Option<&Path>) -> Reply<Box<dyn GenEngine>> {
+    crate::nic::options::untapped_reason(
+        "Qwen4 Direct-SCAL",
+        "the standalone resident programs have no NIC tap outputs",
+    )?;
     if cfg.max_ctx != KV_CHUNK
         || cfg.spec.is_some()
+        || cfg.q4_save_prefill.is_some()
+        || !cfg.live_patches.is_empty()
         || cfg.lanes != 1
         || !matches!(cfg.precision, WeightPrecision::Bf16 | WeightPrecision::Auto)
     {
@@ -86,6 +93,7 @@ pub fn load(cfg: &EngineConfig, h6: &Path) -> Reply<Box<dyn GenEngine>> {
         kernels: cfg.kernels_dir.clone(),
         verbose: cfg.verbose,
         h6: h6.to_path_buf(),
+        resume: resume.map(Path::to_owned),
         profile: cfg.step.profile.clone(),
     };
     let config = spec.clone();
@@ -176,13 +184,56 @@ impl Drop for Engine {
 
 struct Model<'a> {
     plan: &'a DecodePlan,
+    live: &'a crate::live_report::LiveReporter,
     programs: Programs,
+    resume: Option<super::prefix::Archive>,
     hbm: ResidentBuffer,
     sram: ResidentBuffer,
     ple: HostPle,
     lease: &'a Lease,
     spec: &'a ModelSpec,
     verbose: bool,
+}
+
+// Pinned SDK DagSession Compact mode reserves three setup pages in shared
+// HBM in addition to user commands. The host DMA staging pool is separate.
+const SETUP: u64 = 3 * 4096;
+const COMPACT: u64 = 3 << 20;
+
+fn memory_plan(
+    plan: &DecodePlan,
+    config: DagConfig,
+) -> Result<crate::engine::mem_report::MemReport> {
+    use crate::verified::HbmCat::CatOther;
+    let s = &plan.storage;
+    let mut report = s.report();
+    // TODO(rusty-bends-overhaul): Slab intervals and SDK reservations cover the total allocation once.
+    let padding = config
+        .hbm_bytes
+        .checked_sub(s.bytes())
+        .ok_or("short HBM allocation")?;
+    for (part, name, bytes) in [
+        ("model", "page padding", padding),
+        ("SCAL", "commands and kernels", config.shared_bytes),
+        ("SCAL", "setup pages", SETUP),
+        ("SCAL", "H6 coefficients", H6_BYTES),
+        ("SCAL", "Compact tables", COMPACT),
+    ] {
+        report.add(CatOther, part, name, bytes);
+    }
+    report.set_source("SCAL", "Direct-SCAL resident session");
+    let extra = SETUP + H6_BYTES + COMPACT + config.shared_bytes;
+    if !report.matches_plan(config.hbm_bytes + extra)
+        || report.totals() != [s.weights, s.kv, s.recurrent, s.step_io, padding + extra]
+        || !report.unclassified().is_empty()
+    {
+        return Err(format!(
+            "incomplete direct allocation plan: {:?}",
+            report.unclassified()
+        )
+        .into());
+    }
+    Ok(report)
 }
 
 fn run(
@@ -195,6 +246,11 @@ fn run(
     let kernels = load.kernels.as_path();
     let start = Instant::now();
     let (plan, g) = DecodePlan::resident(&spec)?;
+    let resume = load
+        .resume
+        .as_ref()
+        .map(|dir| super::prefix::Archive::open(dir, model_dir, &g, false))
+        .transpose()?;
     let store = SafetensorsStore::open(model_dir)?;
     let root = crate::json::parse_json(&std::fs::read_to_string(model_dir.join("config.json"))?)?;
     let ple = HostPle::open(
@@ -225,9 +281,14 @@ fn run(
         hbm_bytes,
         shared_bytes: SHARED,
     };
+    let mem_report = memory_plan(&plan, config)?;
     let mut session = DagSession::open_compact_mme(config)?;
     let outcome = (|| -> Result<()> {
         lease.verify()?;
+        let live = crate::live_report::LiveReporter::for_active_device(model_dir);
+        live.set_phase("loading", "preparing Direct-SCAL programs");
+        mem_report.log_plan();
+        mem_report.publish_live(&live);
         // TODO(rusty-bends-overhaul): The complete model fits in a single
         // checked user slab and all activation views lie in the owned SRAM.
         if session.hbm_max_alloc() < plan.storage.bytes() {
@@ -239,23 +300,34 @@ fn run(
             return Err("unexpected Direct-SCAL SRAM mapping".into());
         }
         session.install_h6(&coefficients)?;
-        let programs =
-            Programs::prepare(&plan, &g, hbm.span(), &authenticated, &mut session, &lease)?;
+        let programs = Programs::prepare(
+            &plan,
+            &g,
+            hbm.span(),
+            &authenticated,
+            &mut session,
+            &lease,
+            resume.is_some(),
+        )?;
         programs.verify(&mut session)?;
         let hot = plan.hot.values().map(|s| s.bytes()).sum::<u64>();
-        eprintln!("[gaudium] Direct-SCAL prepared both parities, {} kernels, {} HBM bytes, SRAM {hot} hot + {} scratch, {} command pages, {:.3}s", authenticated.len(),hbm.bytes(),plan.scratch_bytes,session.total_command_pages()-session.free_command_pages(),start.elapsed().as_secs_f64());
+        eprintln!(
+            "[gaudium] Direct-SCAL prepared both parities, {} kernels, {} HBM bytes, SRAM {hot} hot + {} scratch, {} command pages, {:.3}s",
+            authenticated.len(), hbm.bytes(), plan.scratch_bytes,
+            session.total_command_pages() - session.free_command_pages(), start.elapsed().as_secs_f64()
+        );
+        live.set_phase("loading", "uploading Direct-SCAL weights");
         weights::upload(&plan, &store, &spec, &mut session, hbm, sram, &lease)?;
-        let storage = &plan.storage;
-        let ledger = [
-            storage.weights,
-            storage.kv,
-            storage.recurrent,
-            storage.step_io,
-            hbm_bytes - storage.bytes() + SHARED + H6_BYTES + (3 << 20),
-        ];
+        // Match the Synapse control's logical byte estimate. This includes
+        // SRAM hits and is not a hardware HBM counter.
+        live.prime_launch(readout::step_key(1, false), || {
+            readout::step(&spec, KV_CHUNK, 1)
+        });
         let owner = Model {
             plan: &plan,
+            live: &live,
             programs,
+            resume,
             hbm,
             sram,
             ple,
@@ -268,9 +340,17 @@ fn run(
             "[gaudium] Qwen4-35B-A3B BF16 Direct-SCAL ready in {:.3}s, no libSynapse.so",
             start.elapsed().as_secs_f64()
         );
-        ready.send(ledger).map_err(|_| "direct load cancelled")?;
+        live.set_phase("idle", "ready");
+        ready
+            .send(mem_report.totals())
+            .map_err(|_| "direct load cancelled")?;
         for (idx, request) in requests.into_iter().enumerate() {
             let done = owner.generate(&mut session, &request, &load.profile, idx as u64);
+            live.end_request_with(match &done {
+                Ok(r) if r.stopped_by_cancel => "cancelled",
+                Ok(_) => "done",
+                Err(_) => "error",
+            });
             match done {
                 Ok(report) => {
                     let _ = request.reply.send(Ok(Event::Complete(Box::new(report))));
@@ -294,4 +374,21 @@ fn run(
         .into());
     }
     outcome
+}
+
+#[cfg(test)]
+#[test]
+fn direct_model_memory_matches_the_resident_allocation() {
+    let (plan, _) = DecodePlan::resident(&crate::engine::qwen4::tests::spec_35b()).unwrap();
+    let mut config = DagConfig {
+        hbm_bytes: plan.storage.bytes().next_multiple_of(4096),
+        shared_bytes: SHARED,
+    };
+    let report = memory_plan(&plan, config).unwrap();
+    assert_eq!(
+        report.totals(),
+        [70_045_744_256, 96_993_280, 198_475_776, 384, 54_309_376]
+    );
+    config.hbm_bytes = plan.storage.bytes() - 1;
+    assert!(memory_plan(&plan, config).is_err());
 }
