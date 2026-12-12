@@ -61,9 +61,32 @@ For model-wide edits, see [Weight patches at load](#weight-patches-at-load).
 
 What remains is listed at the end.
 
+## Load-time measurements
+
+One Gaudi 2, Gemma 4 12B IT, 48 layers, BF16 decoder, tied head and KV, 8,192
+context, one lane, greedy, thinking off, no drafter (one token per step).
+After warm-up, three local HTTP requests each asked for the first thirty elements
+of the periodic table, with 29 input and 128 output tokens. The patch combined all
+six edits across query weights, a head norm, an MLP output, a layer scalar and
+the final norm. The first changed output was token 16. Each configuration gave
+the same 128 IDs on all three repetitions. Neither compiled a recipe during the run.
+
+| Load | Decode tok/s | Wall tok/s | ms/step | TTFT ms | Prefill tok/s | HBM plan GiB | Estimated GB/s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Original | 79.26 | 78.47 | 12.715 | 15.31 | 1,894 | 23.69 | 1,855 |
+| Edited | 79.26 | 78.47 | 12.717 | 15.27 | 1,900 | 23.69 | 1,855 |
+
+Decode rate uses the server's 128 predicted tokens. Step time divides its decode
+time by 127 decode launches, since prefill gives the first token. TTFT is server
+prefill time. The bandwidth estimate counts 22.19 GiB of decoder weights per
+decode launch over full HTTP wall time (75.7% of 2,450 GB/s). It excludes prefill
+traffic and KV and is not a hardware counter. The plan includes 22.28 GiB of
+weights in both cases. This checks the cost of the mechanism. It does not measure
+the quality of the chosen edits or FP8 inference.
+
 ## Weight patches at load
 
-Use `--weight-patch edits.json` before `--generate` or `--serve`. A server takes one default
+Use `--weight-patch edits.json` before `--generate` or `--serve`. Put model and server options such as `--parallel` after the mode. A server takes one default
 file and an optional override per model, such as `--weight-patch small=edits.json`.
 With only named files, the remaining models load normally. Each file is read once at startup.
 Keep activation and weight edits in separate files. The two flags can be used together.
