@@ -2595,7 +2595,7 @@ impl Gemma4Engine {
                 crate::engine::insight::Cores::of,
             ),
             cfg.probes_file.as_deref(),
-            cfg.steer_file.as_deref(),
+            cfg.steer_file.as_ref(),
         )?;
 
         // ---- Plan + compile: find the largest prefill tile whose exact post-compile plan fits ----
@@ -4429,7 +4429,7 @@ impl Gemma4Engine {
         // the breaker's fault event and ends the taps' request, as every later failure does
         let tap_lane = ins_rt::active_lane(self);
         // (steering: the request's control and the dose its prefill starts with)
-        let began = ins_rt::begin_request_on(self, tap_lane, prompt_ids, params.insight.clone(), breaker.clone()).and_then(|()| self.steer_begin(prompt_ids, !images.is_empty()));
+        let began = ins_rt::begin_request_on(self, tap_lane, prompt_ids, params.insight.clone(), params.steer_ask(), breaker.clone()).and_then(|()| self.steer_begin(prompt_ids, !images.is_empty(), params.steer.clone()));
         if let Err(e) = began {
             if let Some(b) = &breaker {
                 b.fault(&e);

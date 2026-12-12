@@ -72,7 +72,7 @@ pub(super) fn want(
     lanes: usize,
     dev: Option<&HpuDevice>,
     probes_file: Option<&std::path::Path>,
-    steer_file: Option<&std::path::Path>,
+    steer_file: Option<&crate::steer::Source>,
 ) -> Result<Option<Want>, String> {
     let cores = dev.map_or(tapl::Cores::all(), tapl::Cores::of);
     tapl::want(&tap_model(d), max_ctx, lanes as u64, cores, probes_file, steer_file)
@@ -281,13 +281,14 @@ pub(super) fn begin_request_on(
     lane: usize,
     prompt_ids: &[i32],
     tap: Option<crate::nic::insight::InsightTap>,
+    ask: Option<crate::steer::Ask>,
     breaker: Option<Arc<crate::circuit_breaker::Breaker>>,
 ) -> Result<(), String> {
     if eng.insight.is_none() {
         return Ok(());
     }
     let fi = first_image(eng, prompt_ids);
-    eng.insight.as_mut().expect("taps").taps.begin_request(lane, prompt_ids, fi, tap, breaker)
+    eng.insight.as_mut().expect("taps").taps.begin_request(lane, prompt_ids, fi, tap, ask, breaker)
 }
 
 /// The prefill of the active lane has written the key rows `[0, rows)`.

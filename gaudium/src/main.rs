@@ -5168,7 +5168,7 @@ fn main() {
         }
         // and every steering patch, for the same reasons
         for file in o.steer_file.iter().chain(o.steer_by_model.iter().map(|(_, f)| f)) {
-            if let Err(e) = gaudium::steer::load(file) {
+            if let Err(e) = gaudium::steer::load(&gaudium::steer::Source::new(file, None)) {
                 eprintln!("FAIL: {}: {e}", gaudium::nic::options::STEER_FLAG);
                 process::exit(2);
             }

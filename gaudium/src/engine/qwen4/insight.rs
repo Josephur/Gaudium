@@ -67,12 +67,12 @@ pub fn stream_lane(eng: &Qwen4Engine) -> usize {
 }
 
 /// A request begins on `lane` (`Taps::begin_request`).
-pub fn begin_request(eng: &mut Qwen4Engine, lane: usize, prompt_ids: &[i32], tap: Option<InsightTap>, breaker: Option<Arc<Breaker>>) -> Result<(), String> {
+pub fn begin_request(eng: &mut Qwen4Engine, lane: usize, prompt_ids: &[i32], tap: Option<InsightTap>, ask: Option<crate::steer::Ask>, breaker: Option<Arc<Breaker>>) -> Result<(), String> {
     if eng.insight.is_none() {
         return Ok(());
     }
     let fi = tapl::first_image(eng.vision.as_ref(), prompt_ids);
-    eng.insight.as_mut().expect("taps").begin_request(lane, prompt_ids, fi, tap, breaker)
+    eng.insight.as_mut().expect("taps").begin_request(lane, prompt_ids, fi, tap, ask, breaker)
 }
 
 /// The prefill of `lane` has written and synchronised the key rows `[0, rows)`.

@@ -72,9 +72,9 @@ impl Options {
     }
 
     /// The steering patch of model `id` (as [`Options::probes_for`]).
-    pub fn steer_for(&self, id: Option<&str>) -> Option<PathBuf> {
-        id.and_then(|id| self.steer_by_model.iter().find(|(m, _)| m == id).map(|(_, p)| p.clone()))
-            .or_else(|| self.steer_file.clone())
+    pub fn steer_for(&self, id: Option<&str>) -> Option<crate::steer::Source> {
+        let own = id.and_then(|id| self.steer_by_model.iter().find(|(m, _)| m == id).map(|(_, p)| p));
+        own.or(self.steer_file.as_ref()).map(|p| crate::steer::Source::new(p, id))
     }
 
     /// Whether the mind reader was asked for, for some model.
@@ -462,9 +462,9 @@ mod tests {
         assert!(o.any() && o.asks_steer() && !o.asks_probes());
         assert_eq!(rest, v(&["gaudium", "--serve"]));
         let (o, _) = take_all(v(&["gaudium", STEER_FLAG, "a=/m/a.json", STEER_FLAG, "/m/all.json", PROBES_FLAG, "/m/p.json"])).unwrap();
-        assert_eq!(o.steer_for(Some("a")), Some(PathBuf::from("/m/a.json")));
-        assert_eq!(o.steer_for(Some("c")), Some(PathBuf::from("/m/all.json")));
-        assert_eq!(o.steer_for(None), Some(PathBuf::from("/m/all.json")));
+        assert_eq!(o.steer_for(Some("a")), Some(crate::steer::Source::new(std::path::Path::new("/m/a.json"), Some("a"))));
+        assert_eq!(o.steer_for(Some("c")), Some(crate::steer::Source::new(std::path::Path::new("/m/all.json"), Some("c"))));
+        assert_eq!(o.steer_for(None), Some(crate::steer::Source::new(std::path::Path::new("/m/all.json"), None)));
         assert_eq!(o.probes_for(Some("a")), Some(PathBuf::from("/m/p.json")));
         let (o, _) = take_all(v(&["gaudium", STEER_FLAG, "a=/m/a.json"])).unwrap();
         assert!(o.asks_steer() && o.steer_for(Some("c")).is_none());

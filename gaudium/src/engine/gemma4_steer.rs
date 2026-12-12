@@ -188,8 +188,10 @@ pub(super) struct LaneSteer {
     cell: u64,
     /// The live control's version the cell follows.
     seen: u64,
-    /// The request's own control (`gaudium_steer`).
-    ask: Option<Ask>,
+    /// The request's own control (`gaudium_steer`), and the verdict its runs share.
+    req: Option<crate::steer::Request>,
+    /// The prompt has images or audio: the request runs without steering to its end.
+    media: bool,
     ctl: Control,
     /// The dose in the cell.
     dose: f32,
@@ -204,7 +206,12 @@ pub(super) struct LaneSteer {
 
 impl LaneSteer {
     fn new(cell: u64, steering: &Steering) -> Self {
-        Self { cell, seen: steering.version(), ask: None, ctl: steering.control(), dose: 0.0, armed: None, reading: None, row: 0, in_tile: None }
+        Self { cell, seen: steering.version(), req: None, media: false, ctl: steering.control(), dose: 0.0, armed: None, reading: None, row: 0, in_tile: None }
+    }
+
+    /// The request's own control.
+    fn ask(&self) -> Option<Ask> {
+        self.req.as_ref().and_then(|r| r.ask)
     }
 
     /// The dose of the control in force, with mode auto's verdict.
@@ -277,7 +284,10 @@ impl G4Steer {
             return false;
         }
         l.seen = now;
-        l.ctl = crate::nic::steer::control_for(&st.control(), l.ask.as_ref(), &st);
+        if l.media {
+            return false;
+        }
+        l.ctl = crate::nic::steer::control_for(&st.control(), l.ask().as_ref(), &st);
         l.target(&st) != l.dose
     }
 }
@@ -303,11 +313,11 @@ impl Gemma4Engine {
     }
 
     /// A request begins on the active lane (after the taps were told): its control, and the dose
-    /// its prefill starts with, and the prompt row its verdict is taken on. `media`: the prompt has images or audio. No launch that reads the
-    /// lane's cell is queued.
-    pub(super) fn steer_begin(&mut self, prompt_ids: &[i32], media: bool) -> Result<(), String> {
+    /// its prefill starts with, and the prompt row its verdict is taken on. `media`: the prompt has
+    /// images or audio. A run that goes on with a reply (`steer::Request`) takes no verdict: it has
+    /// the one of the reply's prompt. No launch that reads the lane's cell is queued.
+    pub(super) fn steer_begin(&mut self, prompt_ids: &[i32], media: bool, req: Option<crate::steer::Request>) -> Result<(), String> {
         let lane = ins_rt::active_lane(self);
-        let ask = self.insight.as_ref().and_then(|t| t.steer_ask(lane));
         let Some(s) = self.steer.as_mut() else {
             return Ok(());
         };
@@ -315,12 +325,18 @@ impl Gemma4Engine {
         let l = s.lane_mut(lane);
         // (the version first: a change between the two reads is seen again by the decode loop)
         l.seen = st.version();
-        l.ask = ask;
-        l.ctl = crate::nic::steer::control_for(&st.control(), l.ask.as_ref(), &st);
-        l.armed = None;
+        let verdict = req.as_ref().and_then(crate::steer::Request::begin_run);
+        l.req = req;
+        l.media = media;
+        l.ctl = crate::nic::steer::control_for(&st.control(), l.ask().as_ref(), &st);
+        l.armed = verdict;
         l.in_tile = None;
         l.reading = st.patch.reading_of(prompt_ids);
         l.row = st.patch.verdict_row(l.reading, prompt_ids.len() as u64);
+        if media && l.ctl.enabled && verdict.is_some() {
+            // (the live control was turned on after the reply began, which goes on as it began)
+            l.ctl.enabled = false;
+        }
         if media && l.ctl.enabled {
             return Err("steering is not applied to a prompt with images or audio yet: turn it off for this request (\"gaudium_steer\": {\"enabled\": false})".into());
         }
@@ -366,7 +382,11 @@ impl Gemma4Engine {
             let read = self.insight.as_ref().and_then(|i| i.steer_prompt(lane, x_addr, row as u32, reading));
             let armed = read.is_some_and(|r| r.armed);
             let s = self.steer.as_mut().expect("steering");
-            s.lane_mut(lane).armed = Some(armed);
+            let l = s.lane_mut(lane);
+            l.armed = Some(armed);
+            if let Some(r) = &l.req {
+                r.set_verdict(armed);
+            }
             let (dose, now) = (s.target(lane), s.lane(lane).dose);
             if dose != now {
                 self.steer_write(lane, dose)?;
@@ -556,7 +576,7 @@ mod tests {
         let st = Arc::new(steering(""));
         let mut s = G4Steer::new(Arc::clone(&st), 3, &[0, 256, 512], 0, 0);
         // lane 1 named its own control (off); lanes 0 and 2 follow the live one
-        s.lanes[1].ask = Some(Ask { enabled: Some(false), mode: None, alpha: None });
+        s.lanes[1].req = Some(crate::steer::Request::new(Some(Ask { enabled: Some(false), mode: None, alpha: None })));
         assert!(!s.changed(0) && !s.changed(1) && !s.changed(2));
         st.set(&Ask { enabled: Some(true), mode: Some(Mode::Manual), alpha: Some(1.0) }).expect("a dose inside the range");
         // lanes 0 and 2 move to 1.0; lane 1's own control keeps it off (its dose stays 0)
@@ -567,6 +587,12 @@ mod tests {
         // taken in once: no change until the next one
         s.lanes[0].dose = 1.0;
         assert!(!s.changed(0));
+        // a request with images began without steering and ends without it
+        s.lanes[2].media = true;
+        s.lanes[2].ctl.enabled = false;
+        st.set(&Ask { alpha: Some(0.5), ..Ask::default() }).expect("a dose inside the range");
+        assert!(s.changed(0) && !s.changed(2));
+        assert_eq!(s.target(2), 0.0);
     }
 
     #[test]

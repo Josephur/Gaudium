@@ -851,8 +851,9 @@ export function App() {
   const setSteer = async (change) => {
     set({ steerBusy: true, steerError: null });
     try {
-      const r = await api.setSteer(controlBody(change));
+      // (the model whose patch is on the screen, not whichever the server takes by default)
       const p = S().props;
+      const r = await api.setSteer(controlBody(change, p && p.model_alias));
       set({ steerBusy: false, ...(p && p.insight && r && r.steer ? { props: { ...p, insight: { ...p.insight, steer: r.steer } } } : {}) });
     } catch (e) { set({ steerBusy: false, steerError: e.message || 'The control could not be set.' }); }
   };

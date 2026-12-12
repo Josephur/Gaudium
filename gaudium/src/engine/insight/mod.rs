@@ -266,7 +266,7 @@ fn no_cores(flag: &str) -> String {
 /// it (`it_use`: its core answers and the model's shape fits; the lane count, the decode loop and
 /// the family are no reason). `probes_file`: the model's probes (`options::probes_for`);
 /// `steer_file`: its steering patch (`options::steer_for`).
-pub fn want(m: &TapModel, max_ctx: u64, lanes: u64, cores: Cores, probes_file: Option<&FsPath>, steer_file: Option<&FsPath>) -> Result<Option<Want>, String> {
+pub fn want(m: &TapModel, max_ctx: u64, lanes: u64, cores: Cores, probes_file: Option<&FsPath>, steer_file: Option<&crate::steer::Source>) -> Result<Option<Want>, String> {
     let o = options::get();
     if !o.any() {
         return Ok(None);
@@ -313,8 +313,8 @@ pub fn want(m: &TapModel, max_ctx: u64, lanes: u64, cores: Cores, probes_file: O
         let shape = match (cores.patcher, steer_file) {
             (false, _) => Err(no_cores(options::STEER_FLAG)),
             (true, None) => Err(format!("{}: no patch file is named for this model", options::STEER_FLAG)),
-            (true, Some(path)) => {
-                let st = crate::steer::load(path).map_err(|e| format!("{}: {e}", options::STEER_FLAG))?;
+            (true, Some(src)) => {
+                let st = crate::steer::load(src).map_err(|e| format!("{}: {e}", options::STEER_FLAG))?;
                 steer_shape(m, lanes, st)
             }
         };
@@ -1109,8 +1109,9 @@ impl Taps {
     /// A request begins on `lane`: the radar keeps the lane's summaries that are still good for
     /// this prompt, and stops reading the lane's key cache until this request says which rows are
     /// written. Every request says so, also one that asks for no readout: its prefill writes the
-    /// same cache. `first_image`: the prompt's first image position (`u64::MAX`: none).
-    pub fn begin_request(&mut self, lane: usize, prompt_ids: &[i32], first_image: u64, tap: Option<InsightTap>, breaker: Option<Arc<Breaker>>) -> Result<(), String> {
+    /// same cache. `first_image`: the prompt's first image position (`u64::MAX`: none). `ask`: the
+    /// request's own steering control (`gaudium_steer`).
+    pub fn begin_request(&mut self, lane: usize, prompt_ids: &[i32], first_image: u64, tap: Option<InsightTap>, ask: Option<crate::steer::Ask>, breaker: Option<Arc<Breaker>>) -> Result<(), String> {
         // whatever a reader still holds of an earlier request's launches no longer counts
         self.launched.fetch_add(tap_slots(), Ordering::AcqRel);
         if self.lanes.len() == 1 {
@@ -1129,7 +1130,6 @@ impl Taps {
         st.steer_on = false;
         if let Some(s) = &self.steer {
             // the lane's mode: the live control, with the request's own on top
-            let ask = st.tap.as_ref().and_then(InsightTap::steer);
             st.steer_on = nic_steer::control_for(&s.steering.control(), ask.as_ref(), &s.steering).enabled;
             s.begin(lane, ask);
         }
@@ -1173,12 +1173,6 @@ impl Taps {
         if let Some(st) = self.lanes.get_mut(lane) {
             st.steer_applied = Some(dose);
         }
-    }
-
-    /// Steering: the control the request of `lane` named for itself (`gaudium_steer`).
-    pub fn steer_ask(&self, lane: usize) -> Option<crate::steer::Ask> {
-        self.steer.as_ref()?;
-        self.lanes.get(lane)?.tap.as_ref().and_then(InsightTap::steer)
     }
 
     /// Steering: the request of `lane` shows its readings (it has a tap).

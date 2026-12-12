@@ -2369,7 +2369,7 @@ fn start_lane(eng: &mut Inkling2Engine, lane: usize, job: LaneJob) -> Result<Opt
     // `--circuit-breaker`: the request's watcher; step taps: the lane's prompt, before its
     // prefill writes the lane's caches (also a request that asks for no readout)
     let breaker = crate::circuit_breaker::Breaker::begin();
-    if let Err(e) = super::insight_rt::begin_request_on(eng, lane, &prompt, params.insight.clone(), breaker.clone()) {
+    if let Err(e) = super::insight_rt::begin_request_on(eng, lane, &prompt, params.insight.clone(), params.steer_ask(), breaker.clone()) {
         fail_lane_start(eng, live_alone(eng), exclusive, e, &mut out, breaker.as_deref())?;
         return Ok(None);
     }

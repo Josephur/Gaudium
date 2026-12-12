@@ -110,8 +110,6 @@ struct Inner {
     /// Why some of the request's steps give no readout (a decode loop that cannot report them),
     /// and whether the reason was handed out already.
     no_readout: Mutex<(Option<String>, bool)>,
-    /// The request's own steering control (`gaudium_steer`), if it named one.
-    steer: Mutex<Option<crate::steer::Ask>>,
 }
 
 /// A request's tap: the queue the features push into, and counts of what they could not use.
@@ -139,15 +137,6 @@ impl InsightTap {
 
     pub fn base(&self) -> u64 {
         self.inner.base.load(Ordering::Acquire)
-    }
-
-    /// The request's own steering control: the fields its `gaudium_steer` named.
-    pub fn set_steer(&self, ask: crate::steer::Ask) {
-        *self.inner.steer.lock().unwrap() = Some(ask);
-    }
-
-    pub fn steer(&self) -> Option<crate::steer::Ask> {
-        *self.inner.steer.lock().unwrap()
     }
 
     pub fn push(&self, item: Item) {
@@ -325,10 +314,6 @@ mod tests {
         assert_eq!(out.len(), 1);
         let Item::Steer(f) = &out[0] else { panic!() };
         assert_eq!((f.dot.len(), f.norm.len(), f.alpha.len()), (4, 4, 4));
-        // a request's own control rides on its tap
-        assert_eq!(tap.steer(), None);
-        tap.set_steer(crate::steer::Ask { enabled: Some(true), ..Default::default() });
-        assert_eq!(tap.clone().steer().unwrap().enabled, Some(true));
     }
 
     fn frame(step: u64) -> Item {

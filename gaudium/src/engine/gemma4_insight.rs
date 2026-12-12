@@ -95,13 +95,14 @@ pub(super) fn begin_request_on(
     lane: usize,
     prompt_ids: &[i32],
     tap: Option<crate::nic::insight::InsightTap>,
+    ask: Option<crate::steer::Ask>,
     breaker: Option<Arc<crate::circuit_breaker::Breaker>>,
 ) -> Result<(), String> {
     if eng.insight.is_none() {
         return Ok(());
     }
     let fm = first_media(eng, prompt_ids);
-    eng.insight.as_mut().expect("taps").begin_request(lane, prompt_ids, fm, tap, breaker)
+    eng.insight.as_mut().expect("taps").begin_request(lane, prompt_ids, fm, tap, ask, breaker)
 }
 
 /// The lane whose caches the engine's own buffers hold: lane 0 without lanes, else the active

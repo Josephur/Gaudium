@@ -486,8 +486,17 @@ pub struct Ask {
 
 impl Ask {
     /// Reads `{"enabled": bool, "mode": "auto" | "manual", "alpha": number}` (every field
-    /// optional; nothing else is taken).
+    /// optional; nothing else is taken): a request's own `gaudium_steer`.
     pub fn parse(v: &JsonValue) -> Result<Self, String> {
+        Self::parse_fields(v, false)
+    }
+
+    /// [`Self::parse`] of the admin route's body, which may also name its `model` (read there).
+    pub fn parse_route(v: &JsonValue) -> Result<Self, String> {
+        Self::parse_fields(v, true)
+    }
+
+    fn parse_fields(v: &JsonValue, names_model: bool) -> Result<Self, String> {
         let fields = v.as_object().ok_or("must be an object")?;
         let mut ask = Ask::default();
         for (k, x) in fields {
@@ -498,8 +507,7 @@ impl Ask {
                     Some(a) if a.is_finite() => ask.alpha = Some(a),
                     _ => return Err("'alpha' must be a number".into()),
                 },
-                // (the admin route's own field, read there)
-                "model" => {}
+                "model" if names_model => {}
                 other => return Err(format!("unknown field '{other}'")),
             }
         }
@@ -508,6 +516,44 @@ impl Ask {
 
     pub fn is_empty(&self) -> bool {
         self.enabled.is_none() && self.mode.is_none() && self.alpha.is_none()
+    }
+}
+
+/// What a request brings to steering through every run that makes its reply: its own control, and
+/// the prompt boundary's verdict. A reply whose thinking budget runs out is made in two runs; the
+/// second one's prompt is the first one's with the reply so far, and it keeps the first one's
+/// verdict: the verdict is the prompt's, and is taken once.
+#[derive(Debug, Clone, Default)]
+pub struct Request {
+    pub ask: Option<Ask>,
+    /// `None` until a run of the reply began; then mode auto's verdict (`Some(None)`: none was
+    /// taken, mode auto was not on at the prompt's end).
+    verdict: Arc<Mutex<Option<Option<bool>>>>,
+}
+
+impl Request {
+    pub fn new(ask: Option<Ask>) -> Self {
+        Self { ask, ..Self::default() }
+    }
+
+    /// A run of the reply begins: `None` for the first one (it takes the verdict), else what the
+    /// earlier run's prompt said (a reply that began without a verdict goes on as not armed).
+    // TODO(rusty-bends-overhaul): of the runs of one reply exactly the first takes a verdict, and
+    // every later one steers with that verdict.
+    pub fn begin_run(&self) -> Option<bool> {
+        let mut v = self.verdict.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match *v {
+            None => {
+                *v = Some(None);
+                None
+            }
+            Some(armed) => Some(armed == Some(true)),
+        }
+    }
+
+    /// The prompt boundary's verdict of the first run.
+    pub fn set_verdict(&self, armed: bool) {
+        *self.verdict.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Some(armed));
     }
 }
 
@@ -587,25 +633,48 @@ impl Steering {
     }
 }
 
-static LOADED: OnceLock<Mutex<HashMap<PathBuf, Arc<Steering>>>> = OnceLock::new();
+/// Whose patch: the file, and the served model it steers (`None`: a model loaded without a server
+/// id). Two models that name one file each have a control of their own.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Source {
+    pub path: PathBuf,
+    pub model: Option<String>,
+}
 
-fn loaded_files() -> std::sync::MutexGuard<'static, HashMap<PathBuf, Arc<Steering>>> {
+impl Source {
+    pub fn new(path: &Path, model: Option<&str>) -> Self {
+        Self { path: path.to_path_buf(), model: model.map(str::to_string) }
+    }
+}
+
+static LOADED: OnceLock<Mutex<HashMap<Source, Arc<Steering>>>> = OnceLock::new();
+
+fn loaded_files() -> std::sync::MutexGuard<'static, HashMap<Source, Arc<Steering>>> {
     LOADED.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Reads a patch file of `--steer` (once per path and process).
-pub fn load(path: &Path) -> Result<Arc<Steering>, String> {
-    if let Some(s) = loaded_files().get(path) {
-        return Ok(Arc::clone(s));
+/// The patch of `src` with its model's control; its file is read once per path and process.
+pub fn load(src: &Source) -> Result<Arc<Steering>, String> {
+    if let Some(s) = loaded(src) {
+        return Ok(s);
     }
+    let path = &src.path;
     let json = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let s = Arc::new(Steering::new(SteerPatch::parse(&json).map_err(|e| format!("{}: {e}", path.display()))?));
-    Ok(Arc::clone(loaded_files().entry(path.to_path_buf()).or_insert(s)))
+    Ok(Arc::clone(loaded_files().entry(src.clone()).or_insert(s)))
 }
 
-/// The patch of `path` if this process has read it.
-pub fn loaded(path: &Path) -> Option<Arc<Steering>> {
-    loaded_files().get(path).cloned()
+/// The patch of `src` with its model's control, if this process has read the file (for any model:
+/// a server reads every file at its start).
+// TODO(rusty-bends-overhaul): two sources share a control only if they are the same file and the
+// same model.
+pub fn loaded(src: &Source) -> Option<Arc<Steering>> {
+    let mut files = loaded_files();
+    if let Some(s) = files.get(src) {
+        return Some(Arc::clone(s));
+    }
+    let patch = files.iter().find(|(k, _)| k.path == src.path).map(|(_, s)| s.patch.clone())?;
+    Some(Arc::clone(files.entry(src.clone()).or_insert_with(|| Arc::new(Steering::new(patch)))))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -870,15 +939,47 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_runs_of_one_reply_share_the_first_ones_verdict() {
+        // the first run takes the verdict; a later one (a clone of the same request) has it
+        for armed in [true, false] {
+            let r = Request::new(None);
+            assert_eq!(r.begin_run(), None);
+            r.set_verdict(armed);
+            assert_eq!(r.clone().begin_run(), Some(armed));
+            assert_eq!(r.begin_run(), Some(armed));
+        }
+        // a reply that began without a verdict (mode manual, or off) goes on as not armed
+        let r = Request::new(Some(Ask { enabled: Some(true), ..Ask::default() }));
+        assert_eq!((r.begin_run(), r.clone().begin_run()), (None, Some(false)));
+        // another request takes its own
+        assert_eq!(Request::new(r.ask).begin_run(), None);
+    }
+
+    #[test]
+    fn two_models_of_one_file_have_a_control_each() {
+        let path = std::env::temp_dir().join(format!("gaudium-steer-{}.json", std::process::id()));
+        let (a, b) = (Source::new(&path, Some("a")), Source::new(&path, Some("b")));
+        assert!(loaded(&a).is_none());
+        std::fs::write(&path, file(24, &[3], "")).unwrap();
+        // the server reads the file at its start, for no model; each model then has its control
+        load(&Source::new(&path, None)).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let (sa, sb) = (loaded(&a).unwrap(), load(&b).unwrap());
+        sa.set(&Ask { enabled: Some(true), ..Ask::default() }).unwrap();
+        assert!(sa.control().enabled && !sb.control().enabled);
+        assert!(Arc::ptr_eq(&sa, &load(&a).unwrap()) && Arc::ptr_eq(&sb, &loaded(&b).unwrap()));
+    }
+
+    #[test]
     fn an_ask_names_only_its_fields() {
         let j = |s: &str| parse_json(s).unwrap();
         assert_eq!(Ask::parse(&j("{}")).unwrap(), Ask::default());
         assert!(Ask::default().is_empty());
         assert_eq!(
-            Ask::parse(&j("{\"enabled\":true,\"mode\":\"manual\",\"alpha\":0.75,\"model\":\"m\"}")).unwrap(),
+            Ask::parse_route(&j("{\"enabled\":true,\"mode\":\"manual\",\"alpha\":0.75,\"model\":\"m\"}")).unwrap(),
             Ask { enabled: Some(true), mode: Some(Mode::Manual), alpha: Some(0.75) }
         );
-        for bad in ["[]", "true", "{\"enabled\":1}", "{\"mode\":\"on\"}", "{\"alpha\":\"1\"}", "{\"alpha\":1e999}", "{\"dose\":1}"] {
+        for bad in ["[]", "true", "{\"enabled\":1}", "{\"mode\":\"on\"}", "{\"alpha\":\"1\"}", "{\"alpha\":1e999}", "{\"dose\":1}", "{\"model\":\"m\"}"] {
             assert!(Ask::parse(&j(bad)).is_err(), "{bad}");
         }
     }

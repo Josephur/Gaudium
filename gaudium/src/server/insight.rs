@@ -154,7 +154,7 @@ pub fn steer_set(val: &JsonValue, off: Option<&[Unavailable]>, id: &str, family:
     let Some(st) = steering_of(off, id) else {
         return Err(format!("model '{id}' is served without steering ({})", off_reason(off, options::STEER_FLAG).unwrap_or(NO_PATCH)));
     };
-    let ask = Ask::parse(val)?;
+    let ask = Ask::parse_route(val)?;
     st.set(&ask)?;
     Ok(steering_json(&st, family))
 }

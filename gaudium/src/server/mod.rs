@@ -4117,15 +4117,19 @@ fn handle_patch_control(state: &Arc<AppState>, req: &HttpRequest, stream: &mut C
         write_error(stream, 400, "invalid_request_error", "invalid JSON");
         return;
     };
-    let idx = match val.get("model").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+    let idx = match val.get("model").map(|v| v.as_str().filter(|s| !s.is_empty())) {
         // a model that is named must be one this server has: a control is never set on another
-        Some(name) => match state.model_named(name) {
+        Some(Some(name)) => match state.model_named(name) {
             Some(i) => i,
             None => {
                 write_error(stream, 404, "invalid_request_error", &format!("no model '{name}'"));
                 return;
             }
         },
+        Some(None) => {
+            write_error(stream, 400, "invalid_request_error", "'model' must be the name of a served model");
+            return;
+        }
         None => state.find_model(None),
     };
     let m = &state.models[idx];
@@ -6664,13 +6668,11 @@ fn run_prompt(
     // The readouts of the features on the NIC cores (`server/insight.rs`): for a streamed
     // request that asks, on a server that offers them. They follow the reply's first generation.
     let insight_off = state.insight_off(idx);
-    // (a request's own steering control, `gaudium_steer`, rides on the tap: such a request has
-    // one also when it asked for no readout)
-    let insight_tap = ((stream_mode && insight::asked(val, insight_off.as_deref(), &state.models[idx].id)) || steer_ask.is_some())
+    let insight_tap = (stream_mode && insight::asked(val, insight_off.as_deref(), &state.models[idx].id))
         .then(crate::nic::insight::InsightTap::new);
-    if let (Some(t), Some(ask)) = (&insight_tap, steer_ask) {
-        t.set_steer(ask);
-    }
+    // Steering: every generation runs with the request's own control, and the runs of one
+    // generation (a reply resumed after its thinking budget) share its prompt's verdict.
+    let steer: Vec<crate::steer::Request> = (0..runs).map(|_| crate::steer::Request::new(steer_ask)).collect();
     let insight_tokens = insight::wants_tokens(insight_off.as_deref(), &state.models[idx].id);
     if insight_tap.is_some() {
         state.insight_ctx.lock().unwrap().begin(insight::Context { job: req_num, model: idx, ids: prompt_ids.clone() });
@@ -6679,6 +6681,7 @@ fn run_prompt(
         seed: choices::choice_seed(seed, r as u64),
         logprobs: taps[r].clone(),
         insight: insight_tap.clone().filter(|_| r == 0),
+        steer: Some(steer[r].clone()),
         ..params.clone()
     };
 

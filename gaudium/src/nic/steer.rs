@@ -23,8 +23,8 @@
 //! direction the patch names for this prompt's ending ([`Steerer::prompt`], the one call here an
 //! engine waits for).
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -87,7 +87,27 @@ struct PromptJob {
     reading: Option<usize>,
     /// The dose the lane's projection ran with before the verdict.
     applied: f32,
+    /// The caller's wait and the worker's answer: whichever claims it first decides whether the
+    /// reading counts.
+    claim: Arc<Claim>,
     reply: Sender<Option<PromptRead>>,
+}
+
+/// Who settled a prompt boundary: the caller that stopped waiting, or the worker with its answer.
+/// A reading that comes after the caller went on is of rows the caller may have overwritten, and
+/// its verdict steers nothing: it gives no frame.
+#[derive(Debug, Default)]
+struct Claim(AtomicBool);
+
+impl Claim {
+    // TODO(rusty-bends-overhaul): exactly one of the two sides gets `true`.
+    fn take(&self) -> bool {
+        !self.0.swap(true, Ordering::AcqRel)
+    }
+
+    fn taken(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
 }
 
 enum Job {
@@ -143,8 +163,17 @@ impl Steerer {
     #[allow(clippy::too_many_arguments)]
     pub fn prompt(&self, lane: usize, tap: Option<InsightTap>, addr: u64, stride: u64, row: u32, reading: Option<usize>, applied: f32) -> Option<PromptRead> {
         let (reply, answer) = channel();
-        self.tx.send(Job::Prompt(PromptJob { lane, tap, addr, stride, row, reading, applied, reply })).ok()?;
-        answer.recv_timeout(PROMPT_WAIT).ok().flatten()
+        let claim = Arc::new(Claim::default());
+        self.tx.send(Job::Prompt(PromptJob { lane, tap, addr, stride, row, reading, applied, claim: Arc::clone(&claim), reply })).ok()?;
+        match answer.recv_timeout(PROMPT_WAIT) {
+            Ok(read) => read,
+            Err(RecvTimeoutError::Timeout) if claim.take() => {
+                eprintln!("[nic] steering: no reading of the prompt on lane {lane} within {} ms; the request runs as if the rule had not armed", PROMPT_WAIT.as_millis());
+                None
+            }
+            // (the worker had claimed its answer, which is on its way; or the thread is gone)
+            Err(_) => answer.recv().ok().flatten(),
+        }
     }
 
     /// The request of `lane` ended: the lane's dose goes back to 0.
@@ -313,7 +342,7 @@ fn run(steering: Arc<Steering>, setup: SteerSetup, core: Arc<Mutex<CoreLink>>, r
                     let _ = pj.reply.send(None);
                     continue;
                 };
-                if dead {
+                if dead || pj.claim.taken() {
                     let _ = pj.reply.send(None);
                     continue;
                 }
@@ -353,7 +382,7 @@ fn run(steering: Arc<Steering>, setup: SteerSetup, core: Arc<Mutex<CoreLink>>, r
                                     Err(_) => dead = !c.may_work(),
                                 }
                             }
-                            t.push(Item::Steer(SteerFrame {
+                            let frame = SteerFrame {
                                 step: 0,
                                 base: t.base(),
                                 gen_from: 0,
@@ -372,7 +401,11 @@ fn run(steering: Arc<Steering>, setup: SteerSetup, core: Arc<Mutex<CoreLink>>, r
                                 applied: Some(if l.lane.0 == fw::SM_AUTO { crate::steer::verdict_dose(&steering.patch.rule, step.armed) } else { pj.applied }),
                                 prompt: true,
                                 reading: pj.reading.map(|i| (i, read.dot)),
-                            }));
+                            };
+                            // (a caller that stopped waiting has gone on without this reading)
+                            if pj.claim.take() {
+                                t.push(Item::Steer(frame));
+                            }
                         }
                         let _ = pj.reply.send(Some(read));
                     }
@@ -456,6 +489,14 @@ mod tests {
 
     fn steering() -> Steering {
         Steering::new(SteerPatch::parse(&file(24, &[3, 9], ",\"trigger_layer\":9")).unwrap())
+    }
+
+    #[test]
+    fn a_prompt_boundary_is_settled_by_one_side() {
+        let c = Claim::default();
+        assert!(!c.taken());
+        assert!(c.take());
+        assert!(c.taken() && !c.take());
     }
 
     #[test]

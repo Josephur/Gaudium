@@ -2971,7 +2971,7 @@ impl Inkling2Engine {
             lanes_n,
             dev_opt.as_ref(),
             cfg.probes_file.as_deref(),
-            cfg.steer_file.as_deref(),
+            cfg.steer_file.as_ref(),
         )?;
         let mut head = build_head_graph(&head_dims, &elf_hashes)
             .compile(Arc::clone(&api), &cache, &driver_version)
@@ -5379,7 +5379,7 @@ impl Inkling2Engine {
         // step taps: the request's prompt, before its prefill writes the caches (also a request
         // that asks for no readout)
         if let Err(e) =
-            insight_rt::begin_request_on(self, 0, prompt_ids, params.insight.clone(), breaker.clone())
+            insight_rt::begin_request_on(self, 0, prompt_ids, params.insight.clone(), params.steer_ask(), breaker.clone())
         {
             self.breaker = None;
             return Err(e);

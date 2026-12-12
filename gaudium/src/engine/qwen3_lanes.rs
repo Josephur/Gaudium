@@ -2102,7 +2102,7 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
     eng.breaker = breaker.clone();
     // step taps: every request tells them its lane's prompt before the prefill writes the lane's
     // caches, also one that asks for no readout
-    if let Err(e) = ins_rt::begin_request_on(eng, lane, &prompt, params.insight.clone(), breaker.clone()) {
+    if let Err(e) = ins_rt::begin_request_on(eng, lane, &prompt, params.insight.clone(), params.steer_ask(), breaker.clone()) {
         fail(eng, &mut out, e, None);
         return Ok(None);
     }

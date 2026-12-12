@@ -196,7 +196,8 @@ first launch that runs with a dose is a defined one:
   reply; a prompt of several tiles is then prefilled again from its first row, so every position is projected.
   (Layers up to the trigger layer do not depend on the dose, so the reading is the same on the second pass and
   is not asked for again.) A reading at or below the threshold leaves the dose at 0. The dose of a reply is
-  therefore a function of its prompt alone: the same request gives the same tokens.
+  therefore a function of its prompt alone: the same request gives the same tokens. A reply whose thinking
+  budget runs out is made in two runs (`docs/server.md`): the second one keeps the first one's verdict.
 - *The live control changes during a reply.* The decode loop stops launching, collects what it has queued,
   writes the cell, and carries on; the frames say from which token the new dose ran. Which token that is
   depends on when the `POST` arrived. A request's own `gaudium_steer` is fixed for the request.
@@ -234,9 +235,10 @@ the dose of mode `manual`.
   Only the fields named change. The answer is `{"model", "steer"}` with the patch as `/props` shows it. No
   reload: lanes follow the change at their next step, a reply that is being generated included. A dose outside
   the patch's range, an unknown field, or a model served without steering is a 400 with the reason; an unknown
-  model is a 404.
+  model is a 404. Without `model` the change is the default model's. Two models that name the same patch file
+  have a control each.
 - **For one request:** the body field `"gaudium_steer": {"enabled"?, "mode"?, "alpha"?}` sets the same three
-  for that request's lane only. On a server or model without steering the request is refused (400): the field
+  for that request only, in each of its choices (`n`). On a server or model without steering the request is refused (400): the field
   is never accepted and dropped.
 
 `/props` → `insight.steer`:
