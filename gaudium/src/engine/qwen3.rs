@@ -82,6 +82,8 @@ pub struct Qwen3Config {
     pub verbose: bool,
     /// `--mind-reader`: the probes file of this model (`nic::options::probes_for`), if any.
     pub probes_file: Option<PathBuf>,
+    /// Startup edits for this model in checkpoint order.
+    pub weight_patch: Option<std::sync::Arc<crate::weight_patch::Patch>>,
     /// `--steer`: the steering patch of this model (`nic::options::steer_for`), if any.
     pub steer_file: Option<crate::steer::Source>,
     /// Largest image (in patches) the vision tower is planned for; 0 = no image input.
@@ -185,6 +187,7 @@ impl Qwen3Config {
             prefill: None,
             verbose: false,
             probes_file: crate::nic::options::get().probes_for(None),
+            weight_patch: crate::weight_patch::options().for_model(None),
             steer_file: crate::nic::options::get().steer_for(None),
             vision_max_patches: 0,
             vision_max_tokens: 0,
