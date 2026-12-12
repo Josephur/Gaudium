@@ -72,6 +72,7 @@ pub const MAX_HIDDEN: u64 = 8192;
 pub const EXP_PAD: u64 = 8;
 pub const MAX_WD_ELEMS: u64 = 0x8_0000;
 pub const MAX_STEER_LAYERS: u64 = 16;
+pub const MAX_STEER_READS: u64 = 4;
 pub const MAX_STEER_LANES: u64 = 16;
 
 pub const ACC_MAX_SHIFT: i32 = 12;
@@ -122,6 +123,7 @@ pub const HOLD_FOREVER: u32 = 0xFFFF_FFFF;
 pub const LANE_ALL: u32 = 0xFFFF_FFFF;
 pub const SF_BEGIN: u32 = 1;
 pub const SF_RULE: u32 = 1;
+pub const SF_READ_SHIFT: u32 = 8;
 pub const SC_BUF_LO: usize = 0;
 pub const SC_BUF_HI: usize = 1;
 pub const SC_BUF_BYTES: usize = 2;
@@ -135,6 +137,8 @@ pub const SC_ALPHA: usize = 9;
 pub const SC_RAMP: usize = 10;
 pub const SC_HOLD: usize = 11;
 pub const SC_LANES: usize = 12;
+pub const SC_READS: usize = 13;
+pub const SC_READ_THR: usize = 14;
 pub const SS_TAPS: usize = 0;
 pub const SS_ROWS: usize = 32;
 pub const SR_ALPHA_IN: usize = 0;
@@ -318,6 +322,7 @@ mod tests {
             ("NICFW_REQ_STEER_CTL", REQ_STEER_CTL as u64),
             ("NICFW_REQ_STEER_STEP", REQ_STEER_STEP as u64),
             ("NICFW_MAX_STEER_LAYERS", MAX_STEER_LAYERS),
+            ("NICFW_MAX_STEER_READS", MAX_STEER_READS),
             ("NICFW_MAX_STEER_LANES", MAX_STEER_LANES),
             ("NICFW_ALPHA_ONE", ALPHA_ONE as u64),
             ("NICFW_ALPHA_LIMIT", ALPHA_LIMIT as u64),
@@ -341,6 +346,9 @@ mod tests {
             ("NICFW_SC_RAMP", SC_RAMP as u64),
             ("NICFW_SC_HOLD", SC_HOLD as u64),
             ("NICFW_SC_LANES", SC_LANES as u64),
+            ("NICFW_SC_READS", SC_READS as u64),
+            ("NICFW_SC_READ_THR", SC_READ_THR as u64),
+            ("NICFW_SF_READ_SHIFT", SF_READ_SHIFT as u64),
             ("NICFW_SS_TAPS", SS_TAPS as u64),
             ("NICFW_SS_ROWS", SS_ROWS as u64),
             ("NICFW_SR_ALPHA_IN", SR_ALPHA_IN as u64),
@@ -499,7 +507,9 @@ mod tests {
         // two slots of the control table fit it, each holding every lane's dose
         assert_eq!(SS_ROWS, SS_TAPS + 2 * MAX_STEER_LAYERS as usize);
         assert!(SS_ROWS + MAX_ROWS as usize <= PARAM_WORDS as usize);
-        assert!(SC_LANES < PARAM_WORDS as usize);
+        assert!(SC_READ_THR + MAX_STEER_READS as usize <= PARAM_WORDS as usize);
+        // a reading's number + 1 lies above every flag of a step
+        assert!(SF_RULE < 1 << SF_READ_SHIFT);
         assert!(SR_EPOCH < SR_HEAD && SR_HEAD + SR_CELL_WORDS <= RESULT_WORDS as usize);
         assert!(CTS_ALPHA + MAX_STEER_LANES as usize <= CT_SLOT_WORDS);
         assert!(4 * (CT_SLOT0 + 2 * CT_SLOT_WORDS) as u64 <= CT_BYTES);

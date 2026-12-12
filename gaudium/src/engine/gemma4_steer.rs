@@ -17,8 +17,8 @@
 //! the first launch that sees a dose is a defined one):
 //! - a request begins on the lane: the dose of mode manual, or 0 (off; auto before its verdict);
 //! - mode auto, the prompt boundary: after the steered layer of the prompt's last prefill tile the
-//!   patcher's core reads the last prompt row (before the projection) and runs the patch's rule
-//!   on it. An armed rule gives the request the rule's dose, for the whole reply; a prompt of
+//!   patcher's core reads the last prompt row (before the projection), or the row the patch's
+//!   prompt reading for this prompt's ending names, and runs the patch's rule on it. An armed rule gives the request the rule's dose, for the whole reply; a prompt of
 //!   several tiles is then prefilled again with it, so every position is projected;
 //! - the live control changes during a reply (`POST /gaudium/patch`): the decode loop (the single
 //!   stream's, a drafter's, or the lanes') collects what it has queued, writes the lane's dose, and
@@ -165,6 +165,13 @@ pub(super) fn at_load(want: Option<&ins_rt::Want>, d: &G4Dims, kenv: &KernelEnv,
     Ok(Some(G4SteerAt { layer, elf }))
 }
 
+/// Where prompt row `row` lies in the prefill tile of `t` rows from prompt row `first`.
+// TODO(rusty-bends-overhaul): exactly one tile of a prompt's tiling holds a row of the prompt,
+// and the row it names is inside that tile's buffer.
+pub(super) fn row_in_tile(row: u64, first: u64, t: u64) -> Option<u64> {
+    row.checked_sub(first).filter(|&r| r < t)
+}
+
 /// What the prompt boundary's reading said.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Boundary {
@@ -188,13 +195,16 @@ pub(super) struct LaneSteer {
     dose: f32,
     /// Mode auto: the rule armed at the prompt boundary (`None`: no verdict yet).
     armed: Option<bool>,
-    /// The tile now in the prefill is the prompt's last, and it begins at this row.
-    last_tile: Option<u64>,
+    /// The prompt reading its prompt takes (`SteerPatch::reading_of`) and the prompt row it reads.
+    reading: Option<usize>,
+    row: u64,
+    /// The tile now in the prefill holds that row: the tile's first row, and the row in the tile.
+    in_tile: Option<(u64, u64)>,
 }
 
 impl LaneSteer {
     fn new(cell: u64, steering: &Steering) -> Self {
-        Self { cell, seen: steering.version(), ask: None, ctl: steering.control(), dose: 0.0, armed: None, last_tile: None }
+        Self { cell, seen: steering.version(), ask: None, ctl: steering.control(), dose: 0.0, armed: None, reading: None, row: 0, in_tile: None }
     }
 
     /// The dose of the control in force, with mode auto's verdict.
@@ -293,9 +303,9 @@ impl Gemma4Engine {
     }
 
     /// A request begins on the active lane (after the taps were told): its control, and the dose
-    /// its prefill starts with. `media`: the prompt has images or audio. No launch that reads the
+    /// its prefill starts with, and the prompt row its verdict is taken on. `media`: the prompt has images or audio. No launch that reads the
     /// lane's cell is queued.
-    pub(super) fn steer_begin(&mut self, media: bool) -> Result<(), String> {
+    pub(super) fn steer_begin(&mut self, prompt_ids: &[i32], media: bool) -> Result<(), String> {
         let lane = ins_rt::active_lane(self);
         let ask = self.insight.as_ref().and_then(|t| t.steer_ask(lane));
         let Some(s) = self.steer.as_mut() else {
@@ -308,7 +318,9 @@ impl Gemma4Engine {
         l.ask = ask;
         l.ctl = crate::nic::steer::control_for(&st.control(), l.ask.as_ref(), &st);
         l.armed = None;
-        l.last_tile = None;
+        l.in_tile = None;
+        l.reading = st.patch.reading_of(prompt_ids);
+        l.row = st.patch.verdict_row(l.reading, prompt_ids.len() as u64);
         if media && l.ctl.enabled {
             return Err("steering is not applied to a prompt with images or audio yet: turn it off for this request (\"gaudium_steer\": {\"enabled\": false})".into());
         }
@@ -316,12 +328,12 @@ impl Gemma4Engine {
         self.steer_write(lane, dose)
     }
 
-    /// The prefill is about to launch a tile's layers: `last`: the tile's first row when it is
-    /// the prompt's last tile.
-    pub(super) fn steer_tile(&mut self, last: Option<u64>) {
+    /// The prefill is about to launch the layers of the tile of `t` rows from prompt row `first`.
+    pub(super) fn steer_tile(&mut self, first: u64, t: u64) {
         let lane = ins_rt::active_lane(self);
         if let Some(s) = self.steer.as_mut() {
-            s.lane_mut(lane).last_tile = last;
+            let l = s.lane_mut(lane);
+            l.in_tile = row_in_tile(l.row, first, t).map(|r| (first, r));
         }
     }
 
@@ -344,12 +356,14 @@ impl Gemma4Engine {
         let ls = s.lane(lane);
         let auto = ls.ctl.enabled && ls.ctl.mode == Mode::Auto;
         let reads = self.insight.as_ref().is_some_and(|i| i.steer_reads(lane));
-        if let (Some(first), true, None) = (ls.last_tile, auto || reads, ls.armed) {
-            // the prompt's last row, before the projection: the core reads it once the layer has
+        if let (Some((first, row)), true, None) = (ls.in_tile, auto || reads, ls.armed) {
+            let reading = ls.reading;
+            // the verdict's row, before the projection: the core reads it once the layer has
             // written it
             let x_addr = s.x_addr;
-            self.sync_compute("the steered layer of the prompt's last tile")?;
-            let read = self.insight.as_ref().and_then(|i| i.steer_prompt(lane, x_addr, (t - 1) as u32));
+            self.sync_compute("the steered layer of the verdict's tile")?;
+            self.steer_dump_rows(x_addr, t)?;
+            let read = self.insight.as_ref().and_then(|i| i.steer_prompt(lane, x_addr, row as u32, reading));
             let armed = read.is_some_and(|r| r.armed);
             let s = self.steer.as_mut().expect("steering");
             s.lane_mut(lane).armed = Some(armed);
@@ -363,6 +377,31 @@ impl Gemma4Engine {
         }
         self.steer_launch_tile(lane, t, x_out)?;
         Ok(Boundary::Go)
+    }
+
+    /// `GAUDIUM_STEER_ROWS_DUMP=<dir>` (a calibration tool, `tools/steer/dimmer.py reading`): writes
+    /// the steered layer's rows of the prompt's last tokens, before the projection (BF16,
+    /// little-endian, the last `DUMP_ROWS` rows of the prompt's last tile or all of a shorter
+    /// one), to `<dir>/rows-<n>.bf16`, `n` counting the readings of this process from 0. The
+    /// launch that wrote the rows is synchronised and nothing is launched while they are read.
+    fn steer_dump_rows(&mut self, x_addr: u64, t: u64) -> Result<(), String> {
+        const DUMP_ROWS: u64 = 16;
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let Some(dir) = std::env::var_os("GAUDIUM_STEER_ROWS_DUMP").filter(|d| !d.is_empty()) else {
+            return Ok(());
+        };
+        let row = self.dims.hid * 2;
+        let rows = t.min(DUMP_ROWS);
+        let bytes = ((rows * row) as usize).min(self.stage_io.as_slice().len());
+        self.dev
+            .copy_d2h_pinned_sync(x_addr + (t - rows) * row, &mut self.stage_io, bytes)
+            .map_err(|e| format!("GAUDIUM_STEER_ROWS_DUMP: read the rows: {e}"))?;
+        let file = std::path::Path::new(&dir).join(format!("rows-{}.bf16", SEQ.fetch_add(1, Ordering::Relaxed)));
+        // (written under another name first: a reader that lists the directory sees whole files)
+        let part = file.with_extension("part");
+        std::fs::write(&part, &self.stage_io.as_slice()[..bytes])
+            .and_then(|()| std::fs::rename(&part, &file))
+            .map_err(|e| format!("GAUDIUM_STEER_ROWS_DUMP: {}: {e}", file.display()))
     }
 
     /// Launches the projection of a prefill tile of `t` rows of lane `lane` into `x_out`.
@@ -459,6 +498,15 @@ mod tests {
         assert_eq!(dose_of(&auto), 0.0);
         let st = steering(",\"rule\":{\"alpha\":0.75}");
         assert_eq!((verdict_dose(&st, false), verdict_dose(&st, true)), (0.0, 0.75));
+    }
+
+    #[test]
+    fn one_tile_holds_the_verdicts_row() {
+        // tiles of 256 rows: the last row of a prompt, and the row before it across a tile's edge
+        assert_eq!(row_in_tile(299, 0, 256), None);
+        assert_eq!(row_in_tile(299, 256, 44), Some(43));
+        assert_eq!((row_in_tile(255, 0, 256), row_in_tile(255, 256, 1)), (Some(255), None));
+        assert_eq!(row_in_tile(0, 0, 1), Some(0));
     }
 
     #[test]

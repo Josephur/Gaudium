@@ -3308,7 +3308,7 @@ impl Gemma4Engine {
                 std::borrow::Cow::Owned(rt.pack_weight(name, expected)?)
             } else if name == steer_rt::STEER_R {
                 let st = tap_want.as_ref().and_then(|w| w.steer.as_ref()).ok_or("a steering direction without a patch")?;
-                std::borrow::Cow::Owned(steer_rt::direction_bytes(&st.patch.layers[st.patch.trigger].direction))
+                std::borrow::Cow::Owned(steer_rt::direction_bytes(&st.patch.layers[st.patch.trigger].dir.direction))
             } else {
                 fpacker.pack(name)?
             };
@@ -4429,7 +4429,7 @@ impl Gemma4Engine {
         // the breaker's fault event and ends the taps' request, as every later failure does
         let tap_lane = ins_rt::active_lane(self);
         // (steering: the request's control and the dose its prefill starts with)
-        let began = ins_rt::begin_request_on(self, tap_lane, prompt_ids, params.insight.clone(), breaker.clone()).and_then(|()| self.steer_begin(!images.is_empty()));
+        let began = ins_rt::begin_request_on(self, tap_lane, prompt_ids, params.insight.clone(), breaker.clone()).and_then(|()| self.steer_begin(prompt_ids, !images.is_empty()));
         if let Err(e) = began {
             if let Some(b) = &breaker {
                 b.fault(&e);
@@ -4565,8 +4565,8 @@ impl Gemma4Engine {
             let end_pos = pos as u64 + t;
             let nch = recipes::tile_chunks(end_pos, self.max_chunks);
             last_tile = t;
-            // steering: the prompt's last tile holds the row the rule is run on
-            self.steer_tile((end_pos as usize == prompt_ids.len()).then_some(pos as u64));
+            // steering: one tile holds the row the rule is run on (the last, or the one before it)
+            self.steer_tile(pos as u64, t);
 
             let t_rec = Instant::now();
             self.ensure_pf(recipes::embed_recipe(false, t))?;

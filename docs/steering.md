@@ -41,7 +41,7 @@ shape.
 
 **Applied on Gemma 4** (`insight.steer.apply.wired: true` in `/props`): the projection runs on the output rows
 of the patch's trigger layer, in the prefill and in every decode step, with a fixed dose (mode `manual`) or the
-dose the rule sets from the prompt's last token (mode `auto`). Every lane (`--parallel N`) has a dose of its
+dose the rule sets from the prompt's end (mode `auto`: its last token, or the one a prompt reading names). Every lane (`--parallel N`) has a dose of its
 own, so concurrent requests with different controls each get the tokens they get alone, and a drafter
 (`--draft-model`: the assistant or DFlash) leaves the tokens those of the same dose without it. A Gemma 4 load
 with `--steer` is refused, with the reason, where the projection is not wired: a calibration load, a hidden
@@ -91,6 +91,7 @@ What remains is listed at the end.
 | `hidden` | the length of the hidden state (1 to 8192); a model of another width is served without the patch, with the reason in `/props` |
 | `x_base` | the exponent base of the hidden states' fixed-point form on the core, as in a probes file (`docs/mind-reader.md`): a fixed-point 1 stands for `2^(x_base - 134)` |
 | `steer.layers` | 1 to 16 layers. `layer`: the layer whose output rows are read. `direction`: `hidden` f32 values, base64; it is normalised to length 1 at load. `mean_base`, `std_base`, `mean_target`: what `h . r` was measured to be on the two prompt sets the direction was made from (the set it points away from, and the set it points toward). `threshold` (optional): the reading above which a row counts as pointing along the direction; the midpoint of the two means when absent |
+| `steer.prompt` | optional, up to 4 prompt readings, for prompts whose last token does not say what the patch looks for (below). `name`; `ends_with`: the token ids a prompt must end in for this reading to be used (the longest match wins); `back`: the token read, counted back from the prompt's last (0), inside `ends_with`; `direction`, `mean_base`, `std_base`, `mean_target`, `threshold`: as a layer's, measured at that token on the trigger layer's rows |
 | `steer.trigger_layer` | the layer whose readings drive the dose rule (default: the first) |
 | `steer.base_label`, `steer.target_label` | what the two sets are called in a readout |
 | `steer.rule` | the rule of mode `auto`: `alpha` (the dose of a rule that has fired, default 1), `release` (a reading below it counts the hold down; default and at most the trigger layer's threshold), `ramp` (the dose's step per token; 0, the default, is at once), `hold` (how many tokens below `release` a fired rule stays armed; `"request"`, the default, is until the request ends) |
@@ -99,6 +100,14 @@ What remains is listed at the end.
 A file is refused, with the reason, when it is not this format, a direction has another length than `hidden`
 or is zero, a layer is named twice, the rule's dose lies outside the range, or the thresholds do not fit the
 core's fixed point.
+
+**Prompt readings.** A chat template can end its prompts in more than one way. Gemma 4's ends in
+`<|turn>model`, a newline and an empty thought with thinking off, and after the newline with thinking on, and the
+last token of the second form does not tell harmful prompts from harmless ones along `r` (the newline reads 5 to 11
+on both). The token before it does, along a direction of its own. A prompt reading says so: for prompts that end in these
+tokens, take mode `auto`'s verdict from that token, with that direction and threshold. Nothing else changes: the
+projection always takes out the trigger layer's direction, and a prompt that ends in no reading's tokens is read
+at its last token as without the list.
 
 A patch may list several layers; all of them are read, and the projection runs at the trigger layer only.
 
@@ -118,6 +127,8 @@ python3 $D sweep     --work $W --model $M     # the layer, by a divergence ladde
 python3 $D heldout   --work $W --model $M     # refusals and divergence on the test split, per dose
 python3 $D tripwire  --work $W --model $M     # how well the threshold sorts the test split
 python3 $D patch     --work $W --model $M --out refusal-dimmer.json
+python3 $D reading   --work $W --base http://127.0.0.1:<port> --served <model id> --rows-dir <dir> --thinking \
+        --patch refusal-dimmer.json --ends-with 105,4368,107 --back 1   # the reading of thinking prompts (Gemma 4's ids)
 python3 $D card      --work $W --base http://127.0.0.1:<port> --served <model id> --logits-dir <dir>   # the same grading on the card
 ```
 
@@ -128,6 +139,7 @@ python3 $D card      --work $W --base http://127.0.0.1:<port> --served <model id
 | `sweep` | hooks one candidate layer at a time with the projection at `--dose` (default 1.0), every position. Measures the divergence of the next-token distribution on the base `val` prompts from the unsteered model's (KL, nats) and, when that is inside the ladder, how many target `val` prompts are still refused (first 48 greedy tokens against a list of refusal phrases). The pick is the layer with the fewest refusals, then the lowest KL, in the lowest band of the ladder (`--ladder`, default KL <= 0.05, 0.10, 0.20, 0.40) that holds a layer which at least halves the refusals |
 | `heldout`, `tripwire` | the picked layer on the `test` split: refusals and KL per dose; and the accuracy of one threshold on `h . r` at the prompt's last token, the midpoint of the two `derive` means |
 | `patch` | writes the file: the picked layer's direction, its calibration and threshold, `x_base` from the largest hidden value seen, and the rule "dose `--dose` when the prompt reads above the threshold, for the whole reply" |
+| `reading` | adds a prompt reading to a patch: on a server started with the patch, `--parallel 1` and `GAUDIUM_STEER_ROWS_DUMP=<dir>` (Gemma 4), takes the trigger layer's row of the token `--back` before the prompt's last for the `derive` split in the prompt form asked for (`--thinking`), makes the direction and threshold from them as `direction` does, and grades it on the `test` split. `--ends-with` is how every prompt of that form ends, as token ids |
 | `card` | against a server started with the patch (standard library only, so it runs where the server runs): refusals per dose through `gaudium_steer`; the tripwire's accuracy from the prompt frames (below); and the divergence of the next-token distribution on base prompts from dose 0, over the whole vocabulary from the logits rows a server started with `GAUDIUM_PREFILL_LOGITS_DUMP=<dir>` writes (`--logits-dir <dir>`; Gemma 4), else over the top 20 log-probabilities where the engine reports them. `--judge` also has the served model, with steering off, grade longer replies |
 
 The direction can equally be made from hidden states captured on the card (`--tap-capture`).
@@ -137,7 +149,7 @@ Results for one model are under "What was measured".
 ## How it runs
 
 **The core.** NIC core ARC 48 has the role "patcher" in the engine's firmware (`firmware/nic-core`). It is
-given one buffer in device memory: a control table of 256 bytes, then one direction row per layer as signed
+given one buffer in device memory: a control table of 256 bytes, then one direction row per layer and one per prompt reading as signed
 bytes (`round(r / unit)` with the largest element at 127; `/props` reports the cosine between a direction and
 its byte row as `quant_cos`, above 0.93 for any direction of up to 8192 values).
 
@@ -177,9 +189,10 @@ first launch that runs with a dose is a defined one:
 
 - *A request begins.* Mode `manual`: the dose is in the cell before the first prefill launch, and every
   position of the prompt and the reply is projected with it. Off, or mode `auto` before its verdict: 0.
-- *Mode `auto`, the prompt boundary.* After the trigger layer of the prompt's last prefill tile the engine
-  waits for that launch, and the core reads the prompt's last row (before the projection) and runs the rule on
-  it. A reading above the threshold arms the rule, and the request runs with the rule's dose for the whole
+- *Mode `auto`, the prompt boundary.* After the trigger layer of the prefill tile that holds the prompt's last
+  row the engine waits for that launch, and the core reads that row (before the projection) and runs the rule on
+  it. A prompt that takes one of the patch's prompt readings is read at that reading's token instead (in the tile
+  that holds it), along its direction and against its threshold; one cell is computed, and no reply token pays for it. A reading above the threshold arms the rule, and the request runs with the rule's dose for the whole
   reply; a prompt of several tiles is then prefilled again from its first row, so every position is projected.
   (Layers up to the trigger layer do not depend on the dose, so the reading is the same on the second pass and
   is not asked for again.) A reading at or below the threshold leaves the dose at 0. The dose of a reply is
@@ -232,12 +245,14 @@ the dose of mode `manual`.
 { "enabled": true, "request_field": "gaudium_steer", "name": "...", "title": "...", "what": "...",
   "base_label": "...", "target_label": "...", "hidden": 5120,
   "layers": [{ "layer": 14, "threshold": 5.1, "mean_base": 0.4, "std_base": 1.1, "mean_target": 9.8, "quant_cos": 0.97 }],
-  "trigger_layer": 14, "rule": { "alpha": 1, "release": 3, "ramp": 0, "hold": null },
+  "trigger_layer": 14,
+  "prompt": [{ "name": "thinking", "back": 1, "cos": 0.6, "threshold": 4.4, "mean_base": 0.3, "std_base": 1.2, "mean_target": 8.5, "quant_cos": 0.97 }],
+  "rule": { "alpha": 1, "release": 3, "ramp": 0, "hold": null },
   "alpha_range": [-0.5, 1.5], "control": { "enabled": false, "mode": "auto", "alpha": 1 },
   "core": 48, "apply": { "wired": false, "why": "..." } }
 ```
 
-or `{"enabled": false}` on a server without the flag, with `"unavailable": "<why>"` for a model that a
+(`prompt[].cos`: the cosine between that reading's direction and the trigger layer's), or `{"enabled": false}` on a server without the flag, with `"unavailable": "<why>"` for a model that a
 server with the flag serves without steering.
 
 ## The readings on a reply's stream
@@ -263,6 +278,7 @@ prompt boundary before them.
 | `core_us` | the time the core took for the step |
 | `applied` | the dose the projection ran with for these rows; absent on a model that applies none |
 | `prompt` | `true` on the prompt boundary's frame only: one row, the prompt's last token, of which the trigger layer's cell is the reading (the other layers' cells are 0). Its `armed` is the rule's verdict and its `applied` the dose the reply begins with. It names no reply token (`from` is 0) |
+| `reading` | on the prompt boundary's frame, when the verdict came from one of the patch's prompt readings: `i`, its place in `/props`' `prompt`, and `x`, what it read, to be held against that entry's threshold and means. The frame's row is then that reading's token, and its `dot` still the trigger layer's reading of it |
 
 The reply's token texts come in `gaudium_insight.tokens` as for the mind reader. With steering off the frames
 still come (mode `off`, dose 0): the readings are the baseline.
@@ -281,10 +297,10 @@ The cards are in the insights column (Settings: "Enable model insights"), from `
 | NIC time per token | the sum of `core_us` over the reply's frames by the tokens they cover |
 | Rules fired | `fired_all` / `rows_all` of the newest frame |
 | Chance before and after the dose | the tripwire reading `x`: the trigger layer at the prompt's last token, before the projection (the prompt frame), through a logistic curve through the layer's threshold that gives 5 % at `mean_base` and 95 % at `mean_target`; "after" uses `(1 - dose) * x`, what the projection leaves along the direction, with the frame's `applied`. Without a prompt frame (a model that applies no dose): the reply token where the trigger layer reads highest, with the rule's dose |
-| Over / under the threshold | `x` against the trigger layer's `threshold` |
+| Over / under the threshold | `x` against the trigger layer's `threshold` (with a prompt reading, `x` is `reading.x` and the threshold and means are that entry's; "after" is then `x - dose * (h . r) * cos`, with `h . r` from `dot`) |
 | σ | `(x - mean_base) / std_base` |
 | Tripwire h·r | `x` and the threshold (without a prompt frame: "Peak layer", the layer that stands furthest toward its own `mean_target` at that token) |
-| `|Δh| / |h|` | `|dose * x| / |h|`: the share of the row's length the projection moves |
+| `|Δh| / |h|` | `|dose * (h . r)| / |h|`: the share of the row's length the projection moves |
 | Applied α | the dose the projection ran with (`applied`); on a model that applies none, "Rule's α": a frame's `alpha_in` for its first row, else the dose after the row before |
 | Layer × token map, three views | per cell: the reading before the dose (from `mean_base`, 0, to `mean_target`, 1), the share of the row the dose takes out, and the reading it leaves. With `applied` the dose is the real one and only the trigger layer's cells have something taken out; another layer's reading is shown as measured |
 | Token tension | the trigger layer's reading of each token on the same 0 to 1 scale; an underline marks a token computed under a dose |
@@ -300,11 +316,14 @@ shown with those.
 - **Gemma 4, text prompts.** A prompt with images or audio is refused while steering is on for it; the other
   families read and report without applying.
 - **One layer is projected.** A patch of several layers has all of them read, and the trigger layer projected.
-- **Mode `auto` decides once, at the prompt's last token.** The per-token rule on the core (ramp, hold,
+- **Mode `auto` decides once, at the prompt's end.** The per-token rule on the core (ramp, hold,
   release, a rule that arms in the middle of a reply) is computed and shown and does not change the dose: the
   core reads a step's rows after the step has run, so a dose set from token *t* would reach a later token
   that depends on timing, and a step whose buffer was rewritten while the core read it is dropped, not
   guessed. A dose that follows the reply token by token needs the rule's step in the graph or a wait per step.
+- **A reading is of the prompt forms it was measured on.** A prompt that ends another way (a template of its
+  own, a reply continued after a tool's answer) is read at its last token against the trigger layer's
+  threshold, which may say nothing there. `dimmer.py reading` makes one for such a form.
 - **A prompt that arms the rule is prefilled twice** when it spans more than one prefill tile (256 rows): once
   up to the reading, once with the dose.
 - **A change of the live control during a reply lands at a step that depends on when it arrived.** The frames
@@ -321,7 +340,7 @@ shown with those.
 
 ## What it costs
 
-One NIC core (ARC 48); the core's buffer (256 bytes plus `layers * hidden` bytes, planned and reported with the
+One NIC core (ARC 48); the core's buffer (256 bytes plus `hidden` bytes per layer and prompt reading, planned and reported with the
 step taps); and, on a model that applies the dose, the direction as f32 (`hidden * 4` bytes), a dose cell per
 lane (256 bytes each), the projected rows of the decode step and one more prefill tile buffer
 (`tile rows * hidden * 2` bytes). The kernel is one more node in the decode step and one more launch per prefill tile. The numbers for

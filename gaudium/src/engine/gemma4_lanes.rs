@@ -1350,7 +1350,7 @@ fn start_lane(eng: &mut Gemma4Engine, lane: usize, job: LaneJob) -> Result<Optio
     }
     // steering: the lane's control and the dose its prefill starts with (no launch is queued:
     // the lanes' queued step was landed before this request was taken)
-    if let Err(e) = eng.steer_begin(has_media) {
+    if let Err(e) = eng.steer_begin(&prompt, has_media) {
         fail_start(eng, lane, breaker.as_deref(), &e);
         let _ = eng.set_request_images(Vec::new());
         let _ = eng.set_request_audio(Vec::new());

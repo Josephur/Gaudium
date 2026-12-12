@@ -948,6 +948,11 @@ fn print_usage() {
          \x20                       them for the divergence a steering dose causes)\n\
          \x20 GAUDIUM_RADAR_DUMP    1 = --generate prints every readout of the NIC-core features of a\n\
          \x20                       request (default: a summary)\n\
+         \x20 GAUDIUM_STEER_ROWS_DUMP  A calibration tool (Gemma 4 with --steer): <dir> writes the\n\
+         \x20                       steered layer's rows of the last 16 tokens of every prompt\n\
+         \x20                       whose reading is taken (BF16, before the projection) to\n\
+         \x20                       <dir>/rows-<n>.bf16, n counting from 0 (tools/steer/dimmer.py\n\
+         \x20                       reading makes a prompt reading from them)\n\
          \x20 GAUDIUM_SYNAPSE_LIB   The SynapseAI library to load, tried before\n\
          \x20                       /usr/lib/habanalabs/libSynapse.so and the loader's search path\n\
          \x20 GAUDIUM_<KERNEL>_ELF  One TPC kernel's ELF file, read by the graph-compiler glue. When\n\
@@ -1715,11 +1720,13 @@ fn print_insight(tap: &gaudium::nic::insight::InsightTap) {
         // the prompt boundary's frame is of no reply token: it is reported on its own
         let (pframe, sframes): (Vec<_>, Vec<_>) = sframes.into_iter().partition(|f| f.prompt);
         if let Some(f) = pframe.first() {
-            let x = f.dot.first().and_then(|r| r.get(p.trigger)).copied().unwrap_or(0.0);
+            let by = f.reading.map(|(i, _)| i);
+            let x = f.reading.map_or_else(|| f.dot.first().and_then(|r| r.get(p.trigger)).copied().unwrap_or(0.0), |(_, x)| x);
             eprintln!(
-                "[gaudium] steering: the prompt's last token reads {x:.3} at layer {} (threshold {:.3}; mode {}{}); the reply begins with dose {:.3}",
+                "[gaudium] steering: the prompt's {} reads {x:.3} at layer {} (threshold {:.3}; mode {}{}); the reply begins with dose {:.3}",
+                by.and_then(|i| p.prompt.get(i)).map_or("last token".to_string(), |r| format!("token {} before the last ('{}')", r.back, r.name)),
                 trig.layer,
-                trig.threshold,
+                p.prompt_dir(by).threshold,
                 f.mode,
                 if f.mode == "auto" { if f.armed { ", armed" } else { ", not armed" } } else { "" },
                 f.applied.unwrap_or(0.0)
@@ -1727,7 +1734,7 @@ fn print_insight(tap: &gaudium::nic::insight::InsightTap) {
         }
         let rows: usize = sframes.iter().map(|f| f.dot.len()).sum();
         let us: f64 = sframes.iter().map(|f| f64::from(f.core_us)).sum();
-        let over = sframes.iter().flat_map(|f| f.dot.iter()).filter(|r| f64::from(r[p.trigger]) > trig.threshold).count();
+        let over = sframes.iter().flat_map(|f| f.dot.iter()).filter(|r| f64::from(r[p.trigger]) > trig.dir.threshold).count();
         let top = sframes.iter().flat_map(|f| f.dot.iter()).map(|r| r[p.trigger]).fold(f32::NEG_INFINITY, f32::max);
         let sat: u64 = sframes.iter().map(|f| u64::from(f.saturated)).sum();
         eprintln!(
@@ -1735,7 +1742,7 @@ fn print_insight(tap: &gaudium::nic::insight::InsightTap) {
             sframes.len(),
             us / rows.max(1) as f64,
             p.layers.len(),
-            trig.threshold,
+            trig.dir.threshold,
             trig.layer,
             if rows > 0 { top } else { 0.0 }
         );

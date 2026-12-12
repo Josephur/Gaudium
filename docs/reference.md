@@ -943,6 +943,11 @@ Engine environment variables:
                         them for the divergence a steering dose causes)
   GAUDIUM_RADAR_DUMP    1 = --generate prints every readout of the NIC-core features of a
                         request (default: a summary)
+  GAUDIUM_STEER_ROWS_DUMP  A calibration tool (Gemma 4 with --steer): <dir> writes the
+                        steered layer's rows of the last 16 tokens of every prompt
+                        whose reading is taken (BF16, before the projection) to
+                        <dir>/rows-<n>.bf16, n counting from 0 (tools/steer/dimmer.py
+                        reading makes a prompt reading from them)
   GAUDIUM_SYNAPSE_LIB   The SynapseAI library to load, tried before
                         /usr/lib/habanalabs/libSynapse.so and the loader's search path
   GAUDIUM_<KERNEL>_ELF  One TPC kernel's ELF file, read by the graph-compiler glue. When

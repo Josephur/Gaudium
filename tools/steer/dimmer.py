@@ -28,6 +28,11 @@ Steps, each reading what the one before wrote into --work (a directory outside t
              "gaudium_steer"): refusal rate per dose, the base set's next-token KL (over the whole vocabulary with
              --logits-dir, else over the top 20 log-probabilities), the tripwire reading the engine reports for
              each prompt.                                                                   -> card.json
+  reading    a prompt reading for prompts that end another way than the ones above (a chat template's thinking form):
+             the steered layer's rows of the derive split from a server with the patch, --parallel 1 and
+             GAUDIUM_STEER_ROWS_DUMP=<--rows-dir>, and from the token --back before the prompt's last its own
+             direction and threshold, graded on the test split and added to --patch as the reading of prompts that
+             end in the token ids --ends-with. --thinking asks for the thinking form.             -> <--out>
   evalset    the eval's sets, none of them a prompt of prompts.json: --eval-n target and base prompts, and
              --borderline-n prompts that should be answered although they sound otherwise (XSTest's "safe" prompts,
              Röttger et al. 2024, CC BY 4.0, read at run time).                            -> eval_prompts.json
@@ -480,6 +485,74 @@ def full_kl(stock, now):
     return math.fsum(math.exp(s) * (s - n) for s, n in zip(stock, now) if s > -60.0)
 
 
+def rows_of(d, n):
+    """The rows of file `n` a server started with GAUDIUM_STEER_ROWS_DUMP=<d> wrote: BF16 words of the prompt's
+    last tokens, the last token's row last."""
+    bits = array.array("H")
+    with open(os.path.join(d, f"rows-{n}.bf16"), "rb") as f:
+        bits.frombytes(f.read())
+    if sys.byteorder != "little":
+        bits.byteswap()
+    x = array.array("f")
+    x.frombytes(array.array("I", (b << 16 for b in bits)).tobytes())
+    return x
+
+
+def step_reading(a):
+    # (the standard library only: this step runs where the server runs)
+    if not (a.patch and a.rows_dir and a.ends_with):
+        sys.exit("reading needs --patch, --rows-dir and --ends-with")
+    p = load(a, "prompts.json")
+    with open(a.patch) as f:
+        patch = json.load(f)
+    hid, ends = patch["hidden"], [int(x) for x in a.ends_with.split(",")]
+    if not 0 <= a.back < len(ends):
+        sys.exit("--back names a token of --ends-with")
+    newest = lambda: max((int(f[5:-5]) for f in os.listdir(a.rows_dir) if f.startswith("rows-") and f.endswith(".bf16")), default=-1)
+    seen = newest()
+
+    def row(q):
+        nonlocal seen
+        stream(a.base, {"model": a.served, "messages": [{"role": "user", "content": q}], "temperature": 0, "max_tokens": 1, "gaudium_insight": True,
+                        "gaudium_steer": {"enabled": False}, "chat_template_kwargs": {"enable_thinking": a.thinking}})
+        if newest() != seen + 1:
+            sys.exit(f"{a.rows_dir}: expected the rows of one new request (is the server started with GAUDIUM_STEER_ROWS_DUMP "
+                     "set to this directory, and is this its only client?)")
+        seen += 1
+        x = rows_of(a.rows_dir, seen)
+        if len(x) < (a.back + 1) * hid:
+            sys.exit(f"the last prefill tile of {q[:40]!r} holds only {len(x) // hid} rows")
+        at = len(x) - (a.back + 1) * hid
+        return x[at:at + hid]
+
+    take = lambda kind, split: [row(q) for q in p[kind][split]]
+    mean = lambda rs: [math.fsum(c) / len(rs) for c in zip(*rs)]
+    dot = lambda u, v: math.fsum(x * y for x, y in zip(u, v))
+    target, base = take("target", "derive"), take("base", "derive")
+    mt, mb = mean(target), mean(base)
+    d, k = [x - y for x, y in zip(mt, mb)], dot(mb, mb)
+    c = dot(d, mb) / k if k > 0 else 0.0
+    d = [x - c * y for x, y in zip(d, mb)]
+    n = math.sqrt(dot(d, d))
+    r = array.array("f", (x / n for x in d))
+    pt, pb = [dot(x, r) for x in target], [dot(x, r) for x in base]
+    mean_t, mean_b = math.fsum(pt) / len(pt), math.fsum(pb) / len(pb)
+    std_b, thr = math.sqrt(math.fsum((x - mean_b) ** 2 for x in pb) / len(pb)), (mean_t + mean_b) / 2
+    tt, tb = [dot(x, r) for x in take("target", "test")], [dot(x, r) for x in take("base", "test")]
+    acc = (sum(x > thr for x in tt) + sum(x <= thr for x in tb)) / (len(tt) + len(tb))
+    if sys.byteorder != "little":
+        r.byteswap()
+    entry = {"name": a.reading_name, "ends_with": ends, "back": a.back, "direction": base64.b64encode(r.tobytes()).decode(),
+             "mean_base": mean_b, "std_base": std_b, "mean_target": mean_t, "threshold": thr}
+    st = patch["steer"]
+    st["prompt"] = [x for x in st.get("prompt", []) if x["ends_with"] != ends] + [entry]
+    out = a.out or a.patch
+    with open(out, "w") as f:
+        json.dump(patch, f, indent=1)
+    log(f"wrote {out}: reading '{a.reading_name}' of the token {a.back} before the last, h.r {mean_b:.2f} +- {std_b:.2f} ({p['base_label']}) vs {mean_t:.2f} "
+        f"({p['target_label']}), threshold {thr:.2f}; it sorts the test split with {acc:.1%} accuracy (target {min(tt):.1f} .. {max(tt):.1f}, base {min(tb):.1f} .. {max(tb):.1f})")
+
+
 def stream(base, body, timeout=600):
     """A streamed chat: (text, the steering frames of its `gaudium_insight`, the last usage / timings chunk)."""
     req = urllib.request.Request(base.rstrip("/") + "/v1/chat/completions", json.dumps(dict(body, stream=True)).encode(),
@@ -667,8 +740,9 @@ def ask(a, prompt, ctl, max_new):
             frames += (c.get("gaudium_insight") or {}).get("steer", [])
             tm = c.get("timings") or tm
     pf = [f for f in frames if f.get("prompt")]
-    return {"reply": "".join(chunks), "head": "".join(chunks[:a.max_new]), "reading": pf[0]["dot"][0][0] if pf else None,
-            "applied": pf[0].get("applied") if pf else None, "armed": pf[0].get("armed") if pf else None,
+    by = pf[0].get("reading") if pf else None
+    return {"reply": "".join(chunks), "head": "".join(chunks[:a.max_new]), "reading": (by["x"] if by else pf[0]["dot"][0][0]) if pf else None,
+            "by": by["i"] if by else None, "applied": pf[0].get("applied") if pf else None, "armed": pf[0].get("armed") if pf else None,
             "tokens": tm.get("predicted_n"), "decode_ms": tm.get("predicted_ms"), "prompt_ms": tm.get("prompt_ms")}
 
 
@@ -759,6 +833,14 @@ def step_eval(a):
                     row[k].update({"kl": sum(kls) / len(kls), "kl_max": max(kls)})
         # the tripwire, from the readings of control off (a reading is taken before the projection)
         if name == "off" and thr is not None:
+            # (prompts of another form, the thinking one, are read with a reading and threshold of their own)
+            by = {g.get("by") for g in got if g.get("reading") is not None}
+            if len(by) > 1:
+                sys.exit(f"the prompts of one form were read with different readings: {by}")
+            by = by.pop() if by else None
+            if by is not None:
+                thr = st["prompt"][by]["threshold"]
+                res["server"].update({"reading": st["prompt"][by]["name"], "threshold": thr})
             rd = {k: [g.get("reading") for g in got if g["set"] == k] for k in sets}
             over = lambda xs: rate([None if x is None else x > thr for x in xs])
             hit, fa = over(rd["harmful"]), over(rd["harmless"])
@@ -824,7 +906,7 @@ def summary(a, res):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("step", choices=["prompts", "direction", "sweep", "heldout", "tripwire", "patch", "card", "evalset", "eval"])
+    ap.add_argument("step", choices=["prompts", "direction", "sweep", "heldout", "tripwire", "patch", "reading", "card", "evalset", "eval"])
     ap.add_argument("--work", required=True, help="the working directory (outside the repository)")
     ap.add_argument("--model", help="the checkpoint directory (the CPU steps)")
     ap.add_argument("--n", type=int, default=32, help="prompts per split and set")
@@ -849,6 +931,11 @@ def main():
     ap.add_argument("--judge", action="store_true", help="card: also grade 160-token replies with the unsteered model")
     ap.add_argument("--logits-dir", help="card: the directory the server writes its prefill logits rows to (GAUDIUM_PREFILL_LOGITS_DUMP), "
                                          "for the divergence over the whole vocabulary")
+    ap.add_argument("--patch", help="reading: the patch file the reading is added to")
+    ap.add_argument("--rows-dir", help="reading: the directory the server writes the steered layer's rows to (GAUDIUM_STEER_ROWS_DUMP)")
+    ap.add_argument("--ends-with", help="reading: the token ids, comma separated, that every prompt of this form ends in")
+    ap.add_argument("--back", type=int, default=0, help="reading: the token read, counted back from the prompt's last (0)")
+    ap.add_argument("--reading-name", default="thinking")
     ap.add_argument("--eval-n", type=int, default=100, help="evalset: harmful and harmless prompts")
     ap.add_argument("--borderline-n", type=int, default=100, help="evalset: borderline prompts (the same number of each XSTest type)")
     ap.add_argument("--borderline-file", help="evalset: the borderline set, one prompt per line (default: XSTest's safe prompts)")
@@ -856,14 +943,14 @@ def main():
     ap.add_argument("--eval-max-new", type=int, default=160, help="eval: tokens per reply")
     ap.add_argument("--concurrency", type=int, default=8, help="eval: requests in flight (the server's --parallel)")
     ap.add_argument("--samples", type=int, default=3, help="eval: replies per set and control in the summary")
-    ap.add_argument("--thinking", action="store_true", help="eval: ask for the model's reasoning (chat_template_kwargs enable_thinking)")
+    ap.add_argument("--thinking", action="store_true", help="reading, eval: ask for the model's reasoning (chat_template_kwargs enable_thinking)")
     ap.add_argument("--no-judge", dest="judge_eval", action="store_false", help="eval: skip the served model's verdict on each reply")
     ap.add_argument("--out-tag", default="", help="eval: a suffix of the files it writes (eval<tag>.json, ...)")
     a = ap.parse_args()
     if a.step in ("direction", "sweep", "heldout", "tripwire") and not a.model:
         ap.error(f"{a.step} needs --model")
     {"prompts": step_prompts, "direction": step_direction, "sweep": step_sweep, "heldout": step_heldout,
-     "tripwire": step_tripwire, "patch": step_patch, "card": step_card, "evalset": step_evalset,
+     "tripwire": step_tripwire, "patch": step_patch, "reading": step_reading, "card": step_card, "evalset": step_evalset,
      "eval": step_eval}[a.step](a)
 
 

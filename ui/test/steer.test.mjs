@@ -362,7 +362,7 @@ test('the prompt frame is the tripwire reading and gives the verdict', () => {
   assert.equal(st.rows, 0);
   assert.deepEqual(st.dot, []);
   assert.equal(coreUsPerToken(st), null);
-  assert.deepEqual(st.prompt, { dot: [0, 9, 0], norm: [0, 30, 0], applied: 1, armed: true, mode: 'auto', coreUs: 300 });
+  assert.deepEqual(st.prompt, { dot: [0, 9, 0], norm: [0, 30, 0], applied: 1, armed: true, mode: 'auto', coreUs: 300, reading: null });
   let v = verdict(st, info);
   assert.equal(v.at, 'prompt');
   assert.equal(v.over, true);
@@ -389,10 +389,25 @@ test('the prompt frame is the tripwire reading and gives the verdict', () => {
   assert.equal(v.moved, 0);
   // the saved reply keeps the reading and the applied doses
   const snap = steerSnapshot(st, info);
-  assert.deepEqual(snap.prompt, { dot: [0, 9, 0], norm: [0, 30, 0], applied: 1, armed: true, mode: 'auto', coreUs: 300 });
+  assert.deepEqual(snap.prompt, { dot: [0, 9, 0], norm: [0, 30, 0], applied: 1, armed: true, mode: 'auto', coreUs: 300, reading: null });
   assert.deepEqual(snap.applied, [1]);
   assert.equal(verdict(snap, snap.info).at, 'prompt');
   assert.equal(cell(snap, snap.info, 0, 1).real, true);
+  // a patch with a prompt reading of its own for thinking prompts: the frame names it, and it is what the value is held
+  // against; what the dose takes out is still along the trigger layer's direction
+  assert.deepEqual(info.prompt, []);
+  const two = steerOffered(props({ apply: { wired: true, why: '' }, prompt: [{ name: 'thinking', back: 1, cos: 0.5, threshold: 30, mean_base: 2, std_base: 7, mean_target: 58, quant_cos: 0.98 }] }));
+  assert.deepEqual(two.prompt, [{ name: 'thinking', back: 1, cos: 0.5, threshold: 30, meanBase: 2, stdBase: 7, meanTarget: 58, quantCos: 0.98 }]);
+  const q = {};
+  applySteer(q, { steer: [{ ...p, reading: { i: 0, x: 44 } }] });
+  v = verdict(q.insight.steer, two);
+  assert.deepEqual([v.at, v.over, v.threshold, v.back, v.pre.x, v.pre.z], ['prompt', true, 30, 1, 44, 6]);
+  near(v.post.x, 44 - 9 * 0.5);
+  near(v.moved, 9 / 30);
+  // kept with a saved reply; a reading the patch does not have gives no verdict from it
+  const kept = steerSnapshot({ ...q.insight.steer, rows: 1 }, two);
+  assert.deepEqual([kept.prompt.reading, kept.info.prompt], [{ i: 0, x: 44 }, two.prompt]);
+  assert.equal(verdict(q.insight.steer, info), null);
   // without a prompt frame the verdict is the reply's highest, as before
   const h = {};
   applySteer(h, { steer: [frame(0, [[1, 7, 1]])] });

@@ -112,6 +112,7 @@
 #define NICFW_EXP_PAD          8              /* exponent bytes after a summary row */
 #define NICFW_MAX_WD_ELEMS     0x80000        /* BF16 elements of one row the watchdog scans */
 #define NICFW_MAX_STEER_LAYERS 16             /* layers one patch reads */
+#define NICFW_MAX_STEER_READS  4              /* prompt readings beside the layers' directions */
 #define NICFW_MAX_STEER_LANES  16             /* lanes with a dose of their own */
 
 /* fixed-point decoding of BF16: an element with exponent field e and 8-bit significand m
@@ -178,7 +179,14 @@
  *                         (HOLD = NICFW_HOLD_FOREVER never counts down);
  *   the dose moves toward ALPHA when armed and toward 0 when not: at once when RAMP is 0,
  *   else by RAMP per row.
- * In mode MANUAL the dose is the one STEER_CTL gave, in mode OFF it is 0. */
+ * In mode MANUAL the dose is the one STEER_CTL gave, in mode OFF it is 0.
+ *
+ * Beside the layers' directions the core holds up to NICFW_MAX_STEER_READS prompt readings: a
+ * direction and a threshold each, for a token of the prompt where the trigger layer's own
+ * direction does not tell the two sides apart. A step that names one (STEER_STEP a3, bits 8 up:
+ * its number + 1) reads its rows against that direction alone, one cell per row from the first
+ * buffer address, and its products run the rule with that reading's threshold as THR_ON and
+ * THR_OFF. */
 #define NICFW_ALPHA_ONE        256
 #define NICFW_ALPHA_LIMIT      1024           /* doses lie in -LIMIT .. +LIMIT */
 #define NICFW_SM_OFF           0
@@ -188,8 +196,9 @@
 #define NICFW_LANE_ALL         0xFFFFFFFFu    /* STEER_CTL a0: every lane */
 #define NICFW_SF_BEGIN         1u             /* STEER_CTL a3: a request begins on the lane (rule state and counts cleared) */
 #define NICFW_SF_RULE          1u             /* STEER_STEP a3: the rows drive the lane's rule */
+#define NICFW_SF_READ_SHIFT    8              /* STEER_STEP a3: a prompt reading's number + 1, from this bit up */
 /* STEER_CONFIG parameter words */
-#define NICFW_SC_BUF_LO        0              /* the buffer: the control table, then one direction row per layer */
+#define NICFW_SC_BUF_LO        0              /* the buffer: the control table, then one direction row per layer, then one per prompt reading */
 #define NICFW_SC_BUF_HI        1
 #define NICFW_SC_BUF_BYTES     2
 #define NICFW_SC_LAYERS        3
@@ -202,6 +211,8 @@
 #define NICFW_SC_RAMP          10             /* dose per row; 0 = at once */
 #define NICFW_SC_HOLD          11
 #define NICFW_SC_LANES         12
+#define NICFW_SC_READS         13             /* prompt readings, 0 .. NICFW_MAX_STEER_READS */
+#define NICFW_SC_READ_THR      14             /* signed: one threshold per prompt reading */
 /* STEER_STEP parameter words: one buffer address (low, high) per layer, then a0 row numbers */
 #define NICFW_SS_TAPS          0
 #define NICFW_SS_ROWS          32             /* 2 * NICFW_MAX_STEER_LAYERS */

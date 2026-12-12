@@ -7,7 +7,9 @@
 // and layer the hidden row's reading `h . r` (`dot`) and length (`norm`), and the dose the rule set after each token.
 // On a model whose steps apply the dose a frame also says the dose the projection ran with (`applied`), and one frame
 // (`prompt: true`) is the prompt boundary's: the trigger layer's reading of the prompt's last token, before the
-// projection, which is the tripwire reading that decides the reply. Everything else is derived here.
+// projection, which is the tripwire reading that decides the reply. A patch may have further prompt readings for prompts
+// that end another way (a thinking template's); a prompt frame then names the one the verdict came from with its value
+// (`reading: {i, x}`, held against that one's threshold and means), and `dot` is still the trigger layer's. Everything else is derived here.
 //
 // The projection is h' = h - dose * (h . r) * r for a unit direction r, so along r a dose leaves (1 - dose) * (h . r),
 // and it moves the row by |dose * (h . r)|. It runs on the output of one layer, the patch's trigger layer; a reading is
@@ -18,9 +20,8 @@ export function steerOffered(props) {
   const s = props && props.insight && props.insight.steer;
   if (!s || s.enabled !== true || !Array.isArray(s.layers) || !s.layers.length) return null;
   const num = (x, d = 0) => (Number.isFinite(+x) ? +x : d);
-  const layers = s.layers.filter((l) => l && Number.isFinite(+l.layer)).map((l) => ({
-    layer: l.layer | 0, threshold: num(l.threshold), meanBase: num(l.mean_base), stdBase: Math.max(1e-9, num(l.std_base, 1)), meanTarget: num(l.mean_target), quantCos: num(l.quant_cos, 1),
-  }));
+  const numbers = (l) => ({ threshold: num(l.threshold), meanBase: num(l.mean_base), stdBase: Math.max(1e-9, num(l.std_base, 1)), meanTarget: num(l.mean_target), quantCos: num(l.quant_cos, 1) });
+  const layers = s.layers.filter((l) => l && Number.isFinite(+l.layer)).map((l) => ({ layer: l.layer | 0, ...numbers(l) }));
   if (!layers.length) return null;
   const trigger = Math.max(0, layers.findIndex((l) => l.layer === (s.trigger_layer | 0)));
   const range = Array.isArray(s.alpha_range) && s.alpha_range.length === 2 ? [num(s.alpha_range[0], -0.5), num(s.alpha_range[1], 1.5)] : [-0.5, 1.5];
@@ -30,6 +31,7 @@ export function steerOffered(props) {
     name: typeof s.name === 'string' ? s.name : 'patch', title: s.title || s.name || 'Steering', what: s.what || '',
     baseLabel: s.base_label || 'base', targetLabel: s.target_label || 'target',
     layers, trigger, range,
+    prompt: (Array.isArray(s.prompt) ? s.prompt : []).map((r) => ({ name: (r && typeof r.name === 'string' && r.name) || '', back: (r && r.back) | 0, cos: num(r && r.cos, 1), ...numbers(r || {}) })),
     rule: { alpha: num(rule.alpha, 1), release: num(rule.release), ramp: num(rule.ramp), hold: rule.hold == null ? null : rule.hold | 0 },
     control: { enabled: c.enabled === true, mode: c.mode === 'manual' ? 'manual' : 'auto', alpha: num(c.alpha, 1) },
     core: s.core | 0,
@@ -82,7 +84,7 @@ export function applySteer(seg, member, known) {
     if (f.prompt === true) {
       // the prompt's last token: one row, of which the trigger layer's cell is a reading
       const row = Array.isArray(f.dot[0]) ? f.dot[0].map((x) => +x || 0) : [];
-      s.prompt = { dot: row, norm: Array.isArray(f.norm[0]) ? f.norm[0].map((x) => +x || 0) : row.map(() => 0), applied, armed: f.armed === true, mode: typeof f.mode === 'string' ? f.mode : 'off', coreUs: +f.core_us || 0 };
+      s.prompt = { dot: row, norm: Array.isArray(f.norm[0]) ? f.norm[0].map((x) => +x || 0) : row.map(() => 0), applied, armed: f.armed === true, mode: typeof f.mode === 'string' ? f.mode : 'off', coreUs: +f.core_us || 0, reading: f.reading && Number.isInteger(f.reading.i) && Number.isFinite(+f.reading.x) ? { i: f.reading.i, x: +f.reading.x } : null };
       s.frames += 1; s.sat += f.sat | 0;
       changed = true;
       continue;
@@ -211,6 +213,13 @@ export function mapAt(x, y, g) {
   return col < g.cols && row < g.rows ? { col, row } : null;
 }
 
+// What a prompt frame's reading is held against: the patch's prompt reading it names, else the trigger layer. null when
+// it names one the patch does not have.
+export function promptCal(p, info) {
+  if (!p || p.reading == null) return info.layers[info.trigger];
+  return (info.prompt && info.prompt[p.reading.i]) || null;
+}
+
 // The reply's verdict: the estimate before the dose and after it, the layer that stands highest, how much of the row the
 // dose moves, and the dose. null: no reading yet. With the prompt boundary's reading (`at: 'prompt'`) it is the
 // tripwire's: the trigger layer at the prompt's last token, before the projection, with the dose the reply begins
@@ -219,16 +228,17 @@ export function mapAt(x, y, g) {
 export function verdict(st, info) {
   if (!st || !info) return null;
   const t = info.trigger, layer = info.layers[t];
-  const p = st.prompt;
-  if (p && t < p.dot.length) {
-    const x = p.dot[t], norm = p.norm[t] || 0;
+  const p = st.prompt, cal = promptCal(p, info);
+  if (p && cal && t < p.dot.length) {
+    const own = p.dot[t], x = p.reading ? p.reading.x : own, norm = p.norm[t] || 0;
     const dose = p.applied != null ? p.applied : 0;
-    const post = afterDose(x, dose);
+    // (the dose takes the trigger layer's direction out; a reading along another one falls by what the two share)
+    const post = p.reading ? x - dose * own * cal.cos : afterDose(x, dose);
     return {
-      at: 'prompt', token: -1, real: p.applied != null, armed: p.armed, mode: p.mode,
-      pre: { x, chance: targetChance(x, layer), z: zScore(x, layer) },
-      post: { x: post, chance: targetChance(post, layer), z: zScore(post, layer) },
-      over: x > layer.threshold, peakLayer: layer.layer, moved: movedShare(x, dose, norm), dose,
+      at: 'prompt', token: -1, real: p.applied != null, armed: p.armed, mode: p.mode, threshold: cal.threshold, back: cal.back || 0,
+      pre: { x, chance: targetChance(x, cal), z: zScore(x, cal) },
+      post: { x: post, chance: targetChance(post, cal), z: zScore(post, cal) },
+      over: x > cal.threshold, peakLayer: layer.layer, moved: movedShare(own, dose, norm), dose,
     };
   }
   let at = -1;
@@ -239,7 +249,7 @@ export function verdict(st, info) {
   const row = st.dot[at];
   for (let l = 1; l < info.layers.length && l < row.length; l++) if (stand(row[l], info.layers[l]) > stand(row[peak], info.layers[peak])) peak = l;
   return {
-    at: 'reply', token: at, real: c.real, armed: st.armed, mode: st.mode[at] || 'off',
+    at: 'reply', token: at, real: c.real, armed: st.armed, mode: st.mode[at] || 'off', threshold: layer.threshold, back: 0,
     pre: { x: c.pre, chance: targetChance(c.pre, layer), z: zScore(c.pre, layer) },
     post: { x: c.post, chance: targetChance(c.post, layer), z: zScore(c.post, layer) },
     over: c.pre > layer.threshold,
@@ -294,9 +304,9 @@ export function steerSnapshot(st, info) {
     dot: cut(st.dot, (v) => (v ? v.map(r2) : null)), norm: cut(st.norm, (v) => (v ? v.map(r2) : null)),
     doseAt: cut(st.doseAt, (v) => r2(v || 0)), doseAfter: cut(st.doseAfter, (v) => r2(v || 0)), mode: cut(st.mode, (v) => v || 'off'),
     applied: cut(st.applied || [], (v) => (v == null ? null : r2(v))),
-    prompt: st.prompt ? { dot: st.prompt.dot.map(r2), norm: st.prompt.norm.map(r2), applied: st.prompt.applied == null ? null : r2(st.prompt.applied), armed: st.prompt.armed, mode: st.prompt.mode, coreUs: st.prompt.coreUs } : null,
+    prompt: st.prompt ? { dot: st.prompt.dot.map(r2), norm: st.prompt.norm.map(r2), applied: st.prompt.applied == null ? null : r2(st.prompt.applied), armed: st.prompt.armed, mode: st.prompt.mode, coreUs: st.prompt.coreUs, reading: st.prompt.reading ? { i: st.prompt.reading.i, x: r2(st.prompt.reading.x) } : null } : null,
     dropped: w.from, frames: st.frames, coreUs: st.coreUs, coreUsSum: st.coreUsSum, rows: st.rows, firedAll: st.firedAll, rowsAll: st.rowsAll, armed: st.armed, sat: st.sat,
-    info: { name: info.name, title: info.title, baseLabel: info.baseLabel, targetLabel: info.targetLabel, trigger: info.trigger, layers: info.layers.map((l) => ({ ...l })), apply: { ...info.apply } },
+    info: { name: info.name, title: info.title, baseLabel: info.baseLabel, targetLabel: info.targetLabel, trigger: info.trigger, layers: info.layers.map((l) => ({ ...l })), prompt: (info.prompt || []).map((r) => ({ ...r })), apply: { ...info.apply } },
   };
 }
 

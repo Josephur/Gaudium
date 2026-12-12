@@ -37,7 +37,7 @@ export function DimmerCard({ info, st, live, onSet, busy, error }) {
       aria-valuetext=${`alpha ${doseLabel(dose)}`}
       onInput=${(e) => setDrag(+e.target.value)}
       onChange=${(e) => { const a = clampDose(+e.target.value, info.range); setDrag(null); onSet({ mode: 'manual', alpha: a }); }} />
-    <div class="steer-scale"><span>${doseLabel(info.range[0])}</span><span>${c.mode === 'auto' ? `the rule doses ${doseLabel(info.rule.alpha)} when the prompt’s last token reads above ${num2(trig.threshold)} at L${trig.layer}; moving the slider switches to Manual` : '0 leaves the row as it is, 1 takes the direction out'}</span><span>${doseLabel(info.range[1])}</span></div>
+    <div class="steer-scale"><span>${doseLabel(info.range[0])}</span><span>${c.mode === 'auto' ? `the rule doses ${doseLabel(info.rule.alpha)} when the prompt reads above ${[trig, ...info.prompt].map((r) => num2(r.threshold) + (r.name ? ` (${r.name})` : '')).join(' or ')} at L${trig.layer}; moving the slider switches to Manual` : '0 leaves the row as it is, 1 takes the direction out'}</span><span>${doseLabel(info.range[1])}</span></div>
     <div class=${cx('steer-status', info.apply.wired ? 'ok' : 'warn')}>
       <b>${statusWord(c, st)}</b> · rule on NIC core ${info.core} → ${info.apply.wired ? `projected out of L${trig.layer}’s output, prompt and reply` : 'not applied to this model yet'}</div>
     ${info.apply.wired ? null : html`<div class="insight-note">${info.apply.why || 'This model’s decode step does not apply the dose.'} The readings, the rule and the doses below are real; the “after” numbers are what the dose would leave.</div>`}
@@ -51,7 +51,7 @@ export function DimmerCard({ info, st, live, onSet, busy, error }) {
   </section>`;
 }
 
-// The reply's verdict: the tripwire's reading at the prompt's last token (on a model that reads none: the estimate at
+// The reply's verdict: the tripwire's reading at the prompt's end (on a model that reads none: the estimate at
 // the reply's strongest token), before the dose and after it.
 export function VerdictCard({ info, st, live }) {
   const v = verdict(st, info);
@@ -65,13 +65,13 @@ export function VerdictCard({ info, st, live }) {
       ${bar(wired ? 'After the dose' : 'After (if applied)', v.post, 'post')}
       <div class="steer-tiles">
         ${v.at === 'prompt'
-          ? html`<div><small>Tripwire h·r</small><b>${num2(v.pre.x)} <small>/ ${num2(trig.threshold)}</small></b></div>`
+          ? html`<div><small>Tripwire h·r</small><b>${num2(v.pre.x)} <small>/ ${num2(v.threshold)}</small></b></div>`
           : html`<div><small>Peak layer</small><b>L${v.peakLayer}</b></div>`}
         <div><small>|Δh| / |h|</small><b>${(v.moved * 100).toFixed(1)} %</b></div>
         <div><small>${wired ? 'Applied α' : 'Rule’s α'}</small><b>${doseLabel(v.dose)}</b></div>
       </div>
       <div class="insight-note">${v.at === 'prompt'
-        ? html`Read at the prompt’s last token on the output of L${trig.layer}, before the projection: the reading that decides the reply${v.mode === 'auto' ? html` (${v.armed ? 'it armed the rule' : 'it left the rule unarmed'})` : null}. “After” is what the dose leaves of it along the direction.`
+        ? html`Read at the prompt’s ${v.back ? `token ${v.back} before the last` : 'last token'} on the output of L${trig.layer}, before the projection: the reading that decides the reply${v.mode === 'auto' ? html` (${v.armed ? 'it armed the rule' : 'it left the rule unarmed'})` : null}. “After” is what the dose leaves of it.`
         : html`Read at reply token ${fmtInt(v.token + 1 + (st.dropped || 0))}, where the trigger layer (L${trig.layer}) stands highest; this model reports no reading of the prompt’s own last token.`}
         The percentage places the reading between what the direction measured on “${info.baseLabel}” prompts (5 %) and on “${info.targetLabel}” prompts (95 %); σ counts the first set’s
         standard deviations. It is one direction’s reading, not a forecast of the reply.</div>`

@@ -75,10 +75,14 @@ pub struct SteerFrame {
     /// The dose the projection ran with for these rows (`None`: this model's steps do not apply
     /// one, `steer::apply_status`).
     pub applied: Option<f32>,
-    /// The frame is the prompt boundary's: one row, the prompt's last token, read before the
-    /// first reply token (`gen_from` is 0 and names no reply token). In mode auto the rule's
-    /// verdict on this row sets the reply's dose.
+    /// The frame is the prompt boundary's: one row, the prompt's last token (or the token the
+    /// patch's prompt reading names), read before the first reply token (`gen_from` is 0 and
+    /// names no reply token). In mode auto the rule's verdict on this row sets the reply's dose.
     pub prompt: bool,
+    /// A prompt frame whose verdict came from one of the patch's prompt readings: which one, and
+    /// what it read (`dot` and `norm` are the trigger layer's of the same row). `None`: the
+    /// verdict came from the trigger layer's own reading, the one in `dot`.
+    pub reading: Option<(usize, f32)>,
 }
 
 /// What the features hand a request.
@@ -310,6 +314,7 @@ mod tests {
                 core_us: 1.0,
                 applied: None,
                 prompt: false,
+                reading: None,
             })
         };
         let tap = InsightTap::new();

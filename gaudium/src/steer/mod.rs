@@ -32,10 +32,9 @@ pub const FORMAT: &str = "gaudium-patch-1";
 /// The largest dose a patch may name: the firmware's limit in real units.
 pub const DOSE_LIMIT: f64 = fw::ALPHA_LIMIT as f64 / fw::ALPHA_ONE as f64;
 
-/// One layer of a patch: its direction, and what `h . r` was measured to be.
+/// A direction, and what `h . r` was measured to be.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Layer {
-    pub layer: u64,
+pub struct Direction {
     /// The unit direction `r`.
     pub direction: Vec<f32>,
     /// `r` as the core reads it: `round(r / w_unit)`, signed bytes.
@@ -53,6 +52,28 @@ pub struct Layer {
     pub mean_base: f64,
     pub std_base: f64,
     pub mean_target: f64,
+}
+
+/// One layer of a patch.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Layer {
+    pub layer: u64,
+    pub dir: Direction,
+}
+
+/// A prompt reading: the reading mode auto takes in place of the trigger layer's own for prompts
+/// that end in certain tokens (a chat template ends its prompts in more than one way, and the
+/// last token of one of them may not say what the patch looks for). It reads a token just before
+/// the prompt's end against a direction and a threshold of its own, on the trigger layer's
+/// rows. The projection does not change: it always takes out the trigger layer's direction.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reading {
+    pub name: String,
+    /// The token ids a prompt must end in for this reading to be the one that counts.
+    pub ends_with: Vec<i32>,
+    /// The token read: this many before the prompt's last (always one of `ends_with`).
+    pub back: u64,
+    pub dir: Direction,
 }
 
 /// The dose rule of a patch in real units: the dose of an armed rule, the reading below which an
@@ -82,6 +103,8 @@ pub struct SteerPatch {
     pub layers: Vec<Layer>,
     /// Which of `layers` drives the dose rule.
     pub trigger: usize,
+    /// The prompt readings, in the order of their direction rows after the layers'.
+    pub prompt: Vec<Reading>,
     pub rule: RuleSpec,
     /// The doses a control may set.
     pub alpha_min: f64,
@@ -152,6 +175,63 @@ pub fn verdict_dose(rule: &RuleSpec, armed: bool) -> f32 {
     }
 }
 
+impl Direction {
+    /// A direction of `hidden` values and its numbers, of a layer or a prompt reading.
+    fn parse(o: &JsonValue, hidden: usize) -> Result<Self, String> {
+        let b64 = text(o, "direction").ok_or("'direction' must be a string (base64 of little-endian f32 values)")?;
+        let bytes = crate::vision::media::base64_decode(&b64).ok_or("'direction' is not base64")?;
+        if bytes.len() != 4 * hidden {
+            return Err(format!("the direction has {} bytes, a hidden state of {hidden} values needs {}", bytes.len(), 4 * hidden));
+        }
+        let raw: Vec<f32> = bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let norm = raw.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>().sqrt();
+        if !norm.is_finite() || norm < 1e-12 {
+            return Err("the direction is zero or not finite".into());
+        }
+        let direction: Vec<f32> = raw.iter().map(|&x| (f64::from(x) / norm) as f32).collect();
+        let (weights, w_unit, quant_cos) = quantise(&direction);
+        let (mean_base, std_base, mean_target) = (num(o, "mean_base")?, num(o, "std_base")?, num(o, "mean_target")?);
+        if std_base <= 0.0 {
+            return Err("'std_base' must be above 0".into());
+        }
+        let threshold = num_or(o, "threshold", (mean_base + mean_target) / 2.0)?;
+        Ok(Self { direction, weights, w_unit, quant_cos, threshold, mean_base, std_base, mean_target })
+    }
+}
+
+impl Reading {
+    /// The `steer.prompt` list of a patch file (optional).
+    fn parse_all(st: &JsonValue, hidden: usize) -> Result<Vec<Self>, String> {
+        let Some(list) = st.get("prompt") else {
+            return Ok(Vec::new());
+        };
+        let list = list.as_array().ok_or("'steer.prompt' must be an array")?;
+        if list.len() as u64 > fw::MAX_STEER_READS {
+            return Err(format!("{} prompt readings: at most {}", list.len(), fw::MAX_STEER_READS));
+        }
+        let mut out: Vec<Self> = Vec::with_capacity(list.len());
+        for (i, o) in list.iter().enumerate() {
+            let name = text(o, "name").unwrap_or_else(|| format!("prompt {}", i + 1));
+            let at = |e: String| format!("prompt reading '{name}': {e}");
+            let ids = o.get("ends_with").and_then(JsonValue::as_array).unwrap_or(&[]);
+            let ends_with: Vec<i32> = ids.iter().filter_map(JsonValue::as_f64).filter(|&x| whole(x, 0.0, f64::from(i32::MAX))).map(|x| x as i32).collect();
+            if ends_with.is_empty() || ends_with.len() != ids.len() {
+                return Err(at("'ends_with' must be a list of token ids".into()));
+            }
+            if out.iter().any(|p| p.ends_with == ends_with) {
+                return Err(at("another reading has the same 'ends_with'".into()));
+            }
+            let back = num_or(o, "back", 0.0).map_err(at)?;
+            if !whole(back, 0.0, ends_with.len() as f64 - 1.0) {
+                return Err(at("'back' counts tokens before the prompt's last, inside 'ends_with'".into()));
+            }
+            let dir = Direction::parse(o, hidden).map_err(at)?;
+            out.push(Self { ends_with, back: back as u64, dir, name });
+        }
+        Ok(out)
+    }
+}
+
 impl SteerPatch {
     /// Parses a patch file and checks it against what the patcher's firmware takes.
     pub fn parse(json: &str) -> Result<Self, String> {
@@ -187,31 +267,15 @@ impl SteerPatch {
             if layers.iter().any(|x| x.layer == n) {
                 return Err(format!("layer {n} is named twice"));
             }
-            let b64 = text(l, "direction").ok_or_else(|| format!("layer {n}: 'direction' must be a string (base64 of little-endian f32 values)"))?;
-            let bytes = crate::vision::media::base64_decode(&b64).ok_or_else(|| format!("layer {n}: 'direction' is not base64"))?;
-            if bytes.len() != 4 * hidden {
-                return Err(format!("layer {n}: the direction has {} bytes, a hidden state of {hidden} values needs {}", bytes.len(), 4 * hidden));
-            }
-            let raw: Vec<f32> = bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-            let norm = raw.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>().sqrt();
-            if !norm.is_finite() || norm < 1e-12 {
-                return Err(format!("layer {n}: the direction is zero or not finite"));
-            }
-            let direction: Vec<f32> = raw.iter().map(|&x| (f64::from(x) / norm) as f32).collect();
-            let (weights, w_unit, quant_cos) = quantise(&direction);
-            let (mean_base, std_base, mean_target) = (num(l, "mean_base")?, num(l, "std_base")?, num(l, "mean_target")?);
-            if std_base <= 0.0 {
-                return Err(format!("layer {n}: 'std_base' must be above 0"));
-            }
-            let threshold = num_or(l, "threshold", (mean_base + mean_target) / 2.0)?;
-            layers.push(Layer { layer: n, direction, weights, w_unit, quant_cos, threshold, mean_base, std_base, mean_target });
+            layers.push(Layer { layer: n, dir: Direction::parse(l, hidden).map_err(|e| format!("layer {n}: {e}"))? });
         }
         let trigger_layer = num_or(st, "trigger_layer", layers[0].layer as f64)?;
         let trigger = layers
             .iter()
             .position(|l| l.layer as f64 == trigger_layer)
             .ok_or_else(|| format!("'steer.trigger_layer' {trigger_layer} is not one of the patch's layers"))?;
-        let thr = layers[trigger].threshold;
+        let prompt = Reading::parse_all(st, hidden)?;
+        let thr = layers[trigger].dir.threshold;
         let rule = match st.get("rule") {
             None => RuleSpec { alpha: 1.0, release: thr, ramp: 0.0, hold: None },
             Some(r) => {
@@ -258,29 +322,92 @@ impl SteerPatch {
             x_base: x_base as i32,
             layers,
             trigger,
+            prompt,
             rule,
             alpha_min,
             alpha_max,
         };
-        if !patch.rule_fixed().valid() {
+        if !patch.rule_fixed().valid() || !patch.threshold_fits() {
             return Err("the rule's thresholds do not fit the patcher's fixed-point form (is 'x_base' the hidden states' exponent base?)".into());
         }
         Ok(patch)
     }
 
-    /// The buffer a patcher core is given, after its control table: one direction row per layer.
+    /// The buffer a patcher core is given, after its control table: one direction row per layer,
+    /// then one per prompt reading.
     pub fn weight_bytes(&self) -> Vec<u8> {
-        self.layers.iter().flat_map(|l| l.weights.iter().map(|&w| w as u8)).collect()
+        let rows = self.layers.iter().map(|l| &l.dir).chain(self.prompt.iter().map(|p| &p.dir));
+        rows.flat_map(|d| d.weights.iter().map(|&w| w as u8)).collect()
+    }
+
+    /// The direction rows of that buffer.
+    pub fn rows(&self) -> u64 {
+        (self.layers.len() + self.prompt.len()) as u64
+    }
+
+    /// Which prompt reading a prompt of these tokens takes (the longest ending that matches),
+    /// `None`: the trigger layer's own reading, of the prompt's last token.
+    pub fn reading_of(&self, prompt_ids: &[i32]) -> Option<usize> {
+        (0..self.prompt.len()).filter(|&i| prompt_ids.ends_with(&self.prompt[i].ends_with)).max_by_key(|&i| self.prompt[i].ends_with.len())
+    }
+
+    /// The prompt row the verdict of mode auto is taken on, for a prompt of `len` tokens with
+    /// reading `reading`.
+    // TODO(rusty-bends-overhaul): for a prompt that ends in the reading's tokens the row is a row
+    // of the prompt (`back < ends_with.len() <= len`).
+    pub fn verdict_row(&self, reading: Option<usize>, len: u64) -> u64 {
+        let back = reading.and_then(|i| self.prompt.get(i)).map_or(0, |p| p.back);
+        len.saturating_sub(1 + back)
+    }
+
+    /// The direction a prompt's reading is taken against.
+    pub fn prompt_dir(&self, reading: Option<usize>) -> &Direction {
+        reading.and_then(|i| self.prompt.get(i)).map_or(&self.layers[self.trigger].dir, |p| &p.dir)
+    }
+
+    /// The cosine between a prompt reading's direction and the one the projection takes out: a
+    /// dose `a` moves the reading by `-a (h . r) cos`.
+    pub fn cos_to_trigger(&self, d: &Direction) -> f64 {
+        let r = &self.layers[self.trigger].dir.direction;
+        r.iter().zip(&d.direction).map(|(&a, &b)| f64::from(a) * f64::from(b)).sum()
+    }
+
+    /// The thresholds of the prompt readings, each in units of its own product.
+    pub fn reads_fixed(&self) -> [i32; fw::MAX_STEER_READS as usize] {
+        let mut out = [0; fw::MAX_STEER_READS as usize];
+        for (o, p) in out.iter_mut().zip(&self.prompt) {
+            *o = self.raw(&p.dir, p.dir.threshold);
+        }
+        out
+    }
+
+    /// Does every prompt reading's threshold keep its value in the patcher's fixed-point form?
+    fn threshold_fits(&self) -> bool {
+        self.prompt.iter().all(|p| (p.dir.threshold / self.unit_of(&p.dir)).abs() < f64::from(i32::MAX))
+    }
+
+    /// The real `h . r` one unit of a core's product with direction `d` stands for.
+    fn unit_of(&self, d: &Direction) -> f64 {
+        twin::x_unit(self.x_base) * d.w_unit
+    }
+
+    fn raw(&self, d: &Direction, x: f64) -> i32 {
+        (x / self.unit_of(d)).round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
     }
 
     /// The real `h . r` one unit of a core's product of layer `l` stands for.
     pub fn unit(&self, l: usize) -> f64 {
-        twin::x_unit(self.x_base) * self.layers[l].w_unit
+        self.unit_of(&self.layers[l].dir)
     }
 
     /// The real `h . r` of a product the core returned for layer `l`.
     pub fn reading(&self, l: usize, raw: i32) -> f32 {
         (f64::from(raw) * self.unit(l)) as f32
+    }
+
+    /// The real `h . r` of a product the core returned for the prompt's reading.
+    pub fn prompt_reading(&self, reading: Option<usize>, raw: i32) -> f32 {
+        (f64::from(raw) * self.unit_of(self.prompt_dir(reading))) as f32
     }
 
     /// The real `|h|` of a sum-of-squares word the core returned.
@@ -294,12 +421,11 @@ impl SteerPatch {
     // threshold (rounding and the clamp to i32 keep the order), and the dose is inside
     // +-ALPHA_LIMIT.
     pub fn rule_fixed(&self) -> SteerRule {
-        let unit = self.unit(self.trigger);
-        let raw = |x: f64| (x / unit).round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
-        let on = raw(self.layers[self.trigger].threshold);
+        let d = &self.layers[self.trigger].dir;
+        let on = self.raw(d, d.threshold);
         SteerRule {
             on,
-            off: raw(self.rule.release).min(on),
+            off: self.raw(d, self.rule.release).min(on),
             alpha: dose_fixed(self.rule.alpha),
             ramp: (self.rule.ramp * f64::from(fw::ALPHA_ONE)).round().clamp(0.0, 2.0 * f64::from(fw::ALPHA_LIMIT)) as u32,
             hold: self.rule.hold.unwrap_or(fw::HOLD_FOREVER),
@@ -564,12 +690,12 @@ pub(crate) mod tests {
         assert_eq!(p.layer_numbers(), vec![14, 30, 28]);
         assert_eq!((p.name.as_str(), p.title.as_str(), p.target_label.as_str()), ("dimmer", "Refusal dimmer", "refusal"));
         // the direction is made a unit vector; its byte form keeps it
-        let n: f32 = p.layers[0].direction.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let n: f32 = p.layers[0].dir.direction.iter().map(|x| x * x).sum::<f32>().sqrt();
         assert!((n - 1.0).abs() < 1e-5);
-        assert!(p.layers.iter().all(|l| l.quant_cos > 0.99 && l.weights.len() == 24));
+        assert!(p.layers.iter().all(|l| l.dir.quant_cos > 0.99 && l.dir.weights.len() == 24));
         assert_eq!(p.weight_bytes().len(), 72);
         // the threshold is the midpoint unless named; the rule latches at dose 1 by default
-        assert_eq!(p.layers[1].threshold, 6.0);
+        assert_eq!(p.layers[1].dir.threshold, 6.0);
         assert_eq!(p.rule, RuleSpec { alpha: 1.0, release: 6.0, ramp: 0.0, hold: None });
         assert_eq!((p.alpha_min, p.alpha_max), (-0.5, 1.5));
         let r = p.rule_fixed();
@@ -585,12 +711,56 @@ pub(crate) mod tests {
         // a hidden row of BF16 values, through the firmware's arithmetic
         let h: Vec<f32> = (0..24).map(|i| ((i * 5 % 13) as f32 - 6.0) * 0.75).collect();
         let row: Vec<u8> = h.iter().flat_map(|x| ((x.to_bits() >> 16) as u16).to_le_bytes()).collect();
-        let (cells, sat) = twin::steer_cells(&[vec![row.as_slice()]], &p.layers[0].weights, 24, p.x_base);
+        let (cells, sat) = twin::steer_cells(&[vec![row.as_slice()]], &p.layers[0].dir.weights, 24, p.x_base);
         assert_eq!(sat, 0);
-        let want: f32 = h.iter().zip(&p.layers[0].direction).map(|(a, b)| a * b).sum();
+        let want: f32 = h.iter().zip(&p.layers[0].dir.direction).map(|(a, b)| a * b).sum();
         let norm: f32 = h.iter().map(|x| x * x).sum::<f32>().sqrt();
         assert!((p.reading(0, cells[0][0].dot) - want).abs() < 0.05 * norm, "{} vs {want}", p.reading(0, cells[0][0].dot));
         assert!((p.norm(cells[0][0].norm) - norm).abs() < 0.02 * norm, "{} vs {norm}", p.norm(cells[0][0].norm));
+    }
+
+    /// A `steer.prompt` member with a reading per (ending, back).
+    pub(crate) fn readings(hidden: usize, list: &[(&[i32], u64)]) -> String {
+        let one = |(i, (ends, back)): (usize, &(&[i32], u64))| {
+            let bytes: Vec<u8> = dir(hidden, 5 + i).iter().flat_map(|x| x.to_le_bytes()).collect();
+            format!("{{\"name\":\"form {i}\",\"ends_with\":{ends:?},\"back\":{back},\"direction\":\"{}\",\"mean_base\":1.0,\"std_base\":2.0,\"mean_target\":21.0}}", b64(&bytes))
+        };
+        format!(",\"prompt\":[{}]", list.iter().enumerate().map(one).collect::<Vec<_>>().join(","))
+    }
+
+    #[test]
+    fn a_prompt_takes_the_reading_of_its_ending() {
+        let plain = SteerPatch::parse(&file(24, &[3, 9], "")).unwrap();
+        assert!(plain.prompt.is_empty());
+        assert_eq!((plain.reading_of(&[1, 2, 3]), plain.verdict_row(None, 3), plain.rows()), (None, 2, 2));
+        let p = SteerPatch::parse(&file(24, &[3, 9], &readings(24, &[(&[7, 8], 0), (&[5, 7, 8], 1)]))).unwrap();
+        // the longest ending that matches; none: the trigger layer's own, of the last token
+        assert_eq!(p.reading_of(&[1, 7, 8]), Some(0));
+        assert_eq!(p.reading_of(&[1, 5, 7, 8]), Some(1));
+        assert_eq!((p.reading_of(&[7, 8, 1]), p.reading_of(&[8]), p.reading_of(&[])), (None, None, None));
+        assert_eq!((p.verdict_row(None, 4), p.verdict_row(Some(0), 4), p.verdict_row(Some(1), 4)), (3, 3, 2));
+        // the readings' direction rows follow the layers', and each threshold is in its own unit
+        let w = p.weight_bytes();
+        assert_eq!((p.rows(), w.len()), (4, 4 * 24));
+        assert_eq!(&w[3 * 24..], p.prompt[1].dir.weights.iter().map(|&x| x as u8).collect::<Vec<u8>>());
+        let thr = p.reads_fixed();
+        assert!((p.prompt_reading(Some(1), thr[1]) - 11.0).abs() < 0.01, "{}", p.prompt_reading(Some(1), thr[1]));
+        assert_eq!((thr[2], thr[3]), (0, 0));
+        assert_eq!(p.prompt_dir(None), &p.layers[p.trigger].dir);
+        assert!((p.cos_to_trigger(p.prompt_dir(None)) - 1.0).abs() < 1e-6);
+        // refused: no ending, two the same, a token outside the ending, more than the core holds
+        for (bad, what) in [
+            (readings(24, &[(&[], 0)]), "ends_with"),
+            (readings(24, &[(&[-1], 0)]), "ends_with"),
+            (readings(24, &[(&[7], 0), (&[7], 0)]), "same"),
+            (readings(24, &[(&[7, 8], 2)]), "back"),
+            (readings(24, &[(&[1], 0), (&[2], 0), (&[3], 0), (&[4], 0), (&[5], 0)]), "at most 4"),
+            (readings(8, &[(&[7], 0)]), "bytes"),
+            (",\"prompt\":3".to_string(), "array"),
+        ] {
+            let e = SteerPatch::parse(&file(24, &[3], &bad)).unwrap_err();
+            assert!(e.contains(what), "{what}: {e}");
+        }
     }
 
     #[test]
@@ -637,8 +807,8 @@ pub(crate) mod tests {
         let start = big.find("\"direction\":\"").unwrap() + 13;
         let end = start + big[start..].find('"').unwrap();
         let p = SteerPatch::parse(&format!("{}{}{}", &big[..start], b64(&bytes), &big[end..])).unwrap();
-        assert!(p.layers[0].quant_cos > 0.93 && p.layers[0].quant_cos < 0.99, "{}", p.layers[0].quant_cos);
-        assert_eq!(p.layers[0].weights[7], 127);
+        assert!(p.layers[0].dir.quant_cos > 0.93 && p.layers[0].dir.quant_cos < 0.99, "{}", p.layers[0].dir.quant_cos);
+        assert_eq!(p.layers[0].dir.weights[7], 127);
     }
 
     #[test]
@@ -716,7 +886,7 @@ pub(crate) mod tests {
     #[test]
     fn the_projection_takes_the_dose_of_the_direction_out() {
         let p = SteerPatch::parse(&file(24, &[3], "")).unwrap();
-        let r = &p.layers[0].direction;
+        let r = &p.layers[0].dir.direction;
         let h0: Vec<f32> = (0..24).map(|i| (i as f32 * 0.37).sin() * 3.0).collect();
         let dot0: f32 = h0.iter().zip(r).map(|(a, b)| a * b).sum();
         for alpha in [0.0f32, 0.5, 1.0, 1.5, -0.5] {

@@ -19,8 +19,9 @@
 //!
 //! The dose a model's steps apply (`steer::apply_status`) is decided where it is a fixed function
 //! of the request: mode manual's is the control's, and mode auto's is the rule's verdict on one
-//! row, the prompt's last token at the trigger layer before the projection ([`Steerer::prompt`],
-//! the one call here an engine waits for).
+//! row, the prompt's last token at the trigger layer before the projection, or the token and
+//! direction the patch names for this prompt's ending ([`Steerer::prompt`], the one call here an
+//! engine waits for).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -82,6 +83,8 @@ struct PromptJob {
     addr: u64,
     stride: u64,
     row: u32,
+    /// The patch's prompt reading (`None`: the trigger layer's own).
+    reading: Option<usize>,
     /// The dose the lane's projection ran with before the verdict.
     applied: f32,
     reply: Sender<Option<PromptRead>>,
@@ -134,11 +137,13 @@ impl Steerer {
     /// The prompt boundary of `lane`'s request: the core reads row `row` of the trigger layer's
     /// rows at `addr` (rows `stride` bytes apart; the caller has synchronised the launch that
     /// wrote them and launches nothing over them until this returns), runs the lane's rule on
-    /// it, and the reading goes to the request's tap as its prompt frame. `None`: the core gave
+    /// it (with the patch's prompt reading `reading`, or the trigger layer's own), and the
+    /// reading goes to the request's tap as its prompt frame. `None`: the core gave
     /// no answer in time (the caller then steers as if the rule had not armed).
-    pub fn prompt(&self, lane: usize, tap: Option<InsightTap>, addr: u64, stride: u64, row: u32, applied: f32) -> Option<PromptRead> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn prompt(&self, lane: usize, tap: Option<InsightTap>, addr: u64, stride: u64, row: u32, reading: Option<usize>, applied: f32) -> Option<PromptRead> {
         let (reply, answer) = channel();
-        self.tx.send(Job::Prompt(PromptJob { lane, tap, addr, stride, row, applied, reply })).ok()?;
+        self.tx.send(Job::Prompt(PromptJob { lane, tap, addr, stride, row, reading, applied, reply })).ok()?;
         answer.recv_timeout(PROMPT_WAIT).ok().flatten()
     }
 
@@ -235,6 +240,7 @@ pub fn frame(steering: &Steering, s: &StepJob, cells: &[Vec<SteerCell>], alpha_i
         core_us,
         applied: s.applied,
         prompt: false,
+        reading: None,
     }
 }
 
@@ -315,11 +321,16 @@ fn run(steering: Arc<Steering>, setup: SteerSetup, core: Arc<Mutex<CoreLink>>, r
                 // are not readings of their layers and are not reported.) The row is named by its
                 // own address, as row 0: a prefill tile has more rows than a step's tensor, and
                 // the core takes row numbers of a step's tensor only.
-                let taps = vec![prompt_row_addr(pj.addr, pj.stride, pj.row); setup.layers as usize];
+                let at = prompt_row_addr(pj.addr, pj.stride, pj.row);
                 let alpha_in = l.model.alpha;
-                match setup.step(&mut c, &taps, pj.stride, &[0], pj.lane as u32, true) {
+                // (a prompt reading's answer is one cell, against its own direction and threshold)
+                let (cell_at, rule, answer) = match pj.reading {
+                    Some(i) => (0, rule.with_threshold(setup.read_thr[i]), setup.read(&mut c, i as u64, at, pj.stride, pj.lane as u32)),
+                    None => (trigger, rule, setup.step(&mut c, &vec![at; setup.layers as usize], pj.stride, &[0], pj.lane as u32, true)),
+                };
+                match answer {
                     Ok((step, ack)) => {
-                        let cell = step.cells.first().and_then(|r| r.get(trigger)).copied().unwrap_or_default();
+                        let cell = step.cells.first().and_then(|r| r.get(cell_at)).copied().unwrap_or_default();
                         let (doses, fired) = replay(&mut l.model, &rule, &[cell.dot]);
                         if !agrees(&l.model, &step) && !differed {
                             differed = true;
@@ -327,13 +338,21 @@ fn run(steering: Arc<Steering>, setup: SteerSetup, core: Arc<Mutex<CoreLink>>, r
                         }
                         let core_us = (f64::from(ack.value) / CORE_HZ * 1e6) as f32;
                         let p = &steering.patch;
-                        let read = PromptRead { dot: p.reading(trigger, cell.dot), norm: p.norm(cell.norm), armed: step.armed, core_us };
+                        let read = PromptRead { dot: p.prompt_reading(pj.reading, cell.dot), norm: p.norm(cell.norm), armed: step.armed, core_us };
                         if let Some(t) = &pj.tap {
                             // one row, the trigger layer's reading in its place among the layers
                             let mut dot = vec![0.0; setup.layers as usize];
                             let mut norm = vec![0.0; setup.layers as usize];
                             dot[trigger] = read.dot;
                             norm[trigger] = read.norm;
+                            if pj.reading.is_some() {
+                                // (the trigger layer's own reading of the row, which says what the
+                                // projection takes out of it: read, not run through the rule)
+                                match setup.step(&mut c, &vec![at; setup.layers as usize], pj.stride, &[0], pj.lane as u32, false) {
+                                    Ok((own, _)) => dot[trigger] = own.cells.first().and_then(|r| r.get(trigger)).map_or(0.0, |c| p.reading(trigger, c.dot)),
+                                    Err(_) => dead = !c.may_work(),
+                                }
+                            }
                             t.push(Item::Steer(SteerFrame {
                                 step: 0,
                                 base: t.base(),
@@ -352,12 +371,13 @@ fn run(steering: Arc<Steering>, setup: SteerSetup, core: Arc<Mutex<CoreLink>>, r
                                 // the dose the reply begins with: mode auto's is this row's verdict
                                 applied: Some(if l.lane.0 == fw::SM_AUTO { crate::steer::verdict_dose(&steering.patch.rule, step.armed) } else { pj.applied }),
                                 prompt: true,
+                                reading: pj.reading.map(|i| (i, read.dot)),
                             }));
                         }
                         let _ = pj.reply.send(Some(read));
                     }
                     Err(e) => {
-                        eprintln!("[nic] steering: no reading of the prompt's last token on lane {} ({e}); the request runs as if the rule had not armed", pj.lane);
+                        eprintln!("[nic] steering: no reading of the prompt on lane {} ({e}); the request runs as if the rule had not armed", pj.lane);
                         dead = !c.may_work();
                         let _ = pj.reply.send(None);
                     }

@@ -160,9 +160,10 @@ def probe_rows(xrows, weights, xbase):
 class Patcher:
     """The patcher of nicfw.h: per layer one direction row; per row and layer the product with the
     row's 12-bit fixed-point values and the sum of their squares / 16; the dose rule of each lane;
-    the control table with two slots."""
+    the control table with two slots. reads: the prompt readings, (direction row, threshold) each."""
 
-    def __init__(self, weights, xbase, trigger, on, off, alpha, ramp, hold, lanes):
+    def __init__(self, weights, xbase, trigger, on, off, alpha, ramp, hold, lanes, reads=()):
+        self.reads = list(reads)
         self.weights, self.xbase, self.trigger = weights, xbase, trigger
         self.on, self.off, self.alpha, self.ramp, self.hold, self.lanes = on, off, alpha, ramp, hold, lanes
         self.lane = [dict(mode=SM_OFF, manual=0, alpha=0, armed=0, left=0, fired=0, rows=0) for _ in range(STEER_LANES)]
@@ -195,13 +196,13 @@ class Patcher:
         self.put_table()
         return self.epoch
 
-    def rule(self, ln, d):
+    def rule(self, ln, d, on, off):
         """One row's trigger product through a lane's rule; -> fired?"""
         fired = 0
-        if d > self.on:
+        if d > on:
             ln["armed"], ln["left"], fired = 1, self.hold, 1
             ln["fired"] += 1
-        elif ln["armed"] and d < self.off:
+        elif ln["armed"] and d < off:
             if ln["left"] == HOLD_FOREVER:
                 pass
             elif ln["left"]:
@@ -217,9 +218,14 @@ class Patcher:
             ln["alpha"] = max(target, ln["alpha"] - self.ramp)
         return fired
 
-    def step(self, xrows, lane, rule):
-        """xrows[layer][row] = BF16 codes of one hidden row -> (result words, saturated)."""
-        layers, rows = len(self.weights), len(xrows[0])
+    def step(self, xrows, lane, rule, read=0):
+        """xrows[layer][row] = BF16 codes of one hidden row -> (result words, saturated). read: a
+        prompt reading's number + 1; the rows are then xrows[0]'s, against that direction alone."""
+        weights, trigger, on, off = self.weights, self.trigger, self.on, self.off
+        if read:
+            (wr, on), trigger = self.reads[read - 1], 0
+            weights, off = [wr], on
+        layers, rows = len(weights), len(xrows[0])
         cells, sat = [0] * (2 * rows * layers), 0
         for l in range(layers):
             for r in range(rows):
@@ -228,7 +234,7 @@ class Patcher:
                     v, s = dec16(c, self.xbase, X_MAX_SHIFT)
                     x12.append(v)
                     sat += s
-                cells[2 * (r * layers + l)] = u32(sum(a * b for a, b in zip(x12, self.weights[l])))
+                cells[2 * (r * layers + l)] = u32(sum(a * b for a, b in zip(x12, weights[l])))
                 cells[2 * (r * layers + l) + 1] = sum(a * a for a in x12) >> 4
         ln = self.lane[lane]
         before, fired = ln["alpha"], 0
@@ -236,7 +242,7 @@ class Patcher:
             for r in range(rows):
                 ln["rows"] += 1
                 if ln["mode"] == SM_AUTO:
-                    fired += self.rule(ln, wrap32(cells[2 * (r * layers + self.trigger)]))
+                    fired += self.rule(ln, wrap32(cells[2 * (r * layers + trigger)]), on, off)
         if ln["alpha"] != before:
             self.put_table()
         head = [u32(before), u32(ln["alpha"]), ln["armed"], fired, ln["fired"], ln["rows"], self.epoch, 0]
@@ -741,8 +747,9 @@ def scenario_patcher():
     buf = WIN1 + (buf_lo & 0x0FFFFFFF)
     weights = [[rng.randrange(-127, 128) for _ in range(hidden)] for _ in range(layers)]
     weights[0][:4] = [127, -127, 127, -127]
+    reads = [[rng.randrange(-127, 128) for _ in range(hidden)] for _ in range(2)]
     # the buffer holds other bytes before the configuration: the core must clear its table
-    put_bytes(buf, bytes(rng.randrange(1, 256) for _ in range(CT_BYTES)) + b"".join(struct.pack("<%db" % hidden, *wr) for wr in weights))
+    put_bytes(buf, bytes(rng.randrange(1, 256) for _ in range(CT_BYTES)) + b"".join(struct.pack("<%db" % hidden, *wr) for wr in weights + reads))
 
     def code():
         x = rng.choice([0.0, 1e-9, 5e3, -5e3, float("inf")]) if rng.random() < 0.1 else rng.uniform(-12.0, 12.0) * rng.choice([1.0, 0.05, 20.0])
@@ -766,7 +773,8 @@ def scenario_patcher():
     mid = next(t for t in range(nrows) if off <= prod[t] <= on)
 
     def config_words(p):
-        return [buf_lo, MSB, CT_BYTES + layers * hidden, layers, hidden, xbase, p.trigger, u32(p.on), u32(p.off), u32(p.alpha), p.ramp, p.hold, p.lanes]
+        return [buf_lo, MSB, CT_BYTES + (layers + len(p.reads)) * hidden, layers, hidden, xbase, p.trigger, u32(p.on), u32(p.off), u32(p.alpha), p.ramp,
+                p.hold, p.lanes, len(p.reads)] + [u32(thr) for _, thr in p.reads]
 
     def config(p):
         params(config_words(p))
@@ -830,6 +838,34 @@ def scenario_patcher():
     for rows in ([0, 1, 2, 3], [4, 5, 6, 7], [0, 1, 2, 3, 4, 5, 6, 7]):
         step(p, rows, 3, True)
     ctl(p, 3, SM_AUTO, 0, True)                 # the next request of the lane starts released
+    w("## prompt readings: a direction and a threshold of their own, one cell per row of one buffer")
+
+    def read_step(p, read, t, lane, rule):
+        w("## prompt reading %d of row %d, lane %d%s" % (read, t, lane, ", through the rule" if rule else ""))
+        poke(0, taps[2])
+        poke(1, MSB)
+        poke(SS_ROWS, t)
+        words, sat = p.step([[data[2][t]]], lane, rule, read + 1)
+        req(S_STEP, 1, stride, lane, ((read + 1) << 8) | (1 if rule else 0), OK, sat)
+        expect_words(RESULT, words)
+        expect_words(buf, p.table)
+
+    prods = []
+    for wr in reads:
+        q = Patcher(weights, xbase, trigger, 0, 0, 0, 0, 0, lanes, [(wr, 0)])
+        prods.append([wrap32(q.step([[data[2][t]]], 0, False, 1)[0][SR_HEAD]) for t in range(nrows)])
+    mids = [(sorted(d)[3] + sorted(d)[4]) // 2 for d in prods]
+    p = Patcher(weights, xbase, trigger, on, off, alpha, 0, HOLD_FOREVER, lanes, [(reads[0], mids[0]), (reads[1], mids[1])])
+    config(p)
+    for read in range(2):
+        for above in (False, True):             # a row below the reading's threshold, then one above it
+            t = next(t for t in range(nrows) if (prods[read][t] > mids[read]) == above)
+            ctl(p, read, SM_AUTO, 0, True)
+            read_step(p, read, t, read, True)
+            read_step(p, read, t, read, False)
+            step(p, [cold], read, True)         # the rows after it go through the layers' rule as before
+    req(S_STEP, 1, stride, 0, 0x300, R_ARG)      # a reading the configuration does not have
+    req(S_STEP, 1, stride, 0, 0x102, R_ARG)      # an unknown flag beside a reading
     w("## refusals of a step")
     good_rows = [0]
 
@@ -865,7 +901,7 @@ def scenario_patcher():
     w("## more rows and layers than the result area holds are refused")
     wide = 16
     put_bytes(WIN1 + 0x00060000, bytes(CT_BYTES + wide * 8))
-    params([0x70060000, MSB, CT_BYTES + wide * 8, wide, 8, xbase, 0, 0, 0, 0, 0, 0, 1])
+    params([0x70060000, MSB, CT_BYTES + wide * 8, wide, 8, xbase, 0, 0, 0, 0, 0, 0, 1, 0])
     req(S_CONFIG, 0, 0, 0, 0, OK)
     for l in range(wide):
         poke(2 * l, taps[0])
@@ -876,7 +912,7 @@ def scenario_patcher():
     good = config_words(p)
     params(good)
     for field, value in ((3, 0), (3, 17), (4, 0), (4, 8193), (5, 256), (6, layers), (12, 0), (12, 17), (8, u32(p.on + 1)),
-                         (9, ALPHA_LIMIT + 1), (9, u32(-ALPHA_LIMIT - 1)), (10, 2 * ALPHA_LIMIT + 1), (2, CT_BYTES + layers * hidden - 1),
+                         (9, ALPHA_LIMIT + 1), (9, u32(-ALPHA_LIMIT - 1)), (10, 2 * ALPHA_LIMIT + 1), (2, CT_BYTES + (layers + 2) * hidden - 1), (13, 5), (13, 3),
                          (2, CT_BYTES - 1), (0, buf_lo + 2), (1, 0x30016001)):
         poke(field, value)
         req(S_CONFIG, 0, 0, 0, 0, R_ARG)

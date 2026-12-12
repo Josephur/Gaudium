@@ -281,6 +281,11 @@ pub struct SteerRule {
 }
 
 impl SteerRule {
+    /// The rule of a prompt reading: this one with the reading's threshold for both of its own.
+    pub fn with_threshold(self, thr: i32) -> Self {
+        Self { on: thr, off: thr, ..self }
+    }
+
     /// Does the firmware take this rule?
     pub fn valid(&self) -> bool {
         self.off <= self.on && steer_dose_ok(self.alpha) && self.ramp <= 2 * fw::ALPHA_LIMIT as u32
@@ -835,6 +840,8 @@ mod tests {
         trigger: usize,
         rule: SteerRule,
         lanes: usize,
+        /// The thresholds of the prompt readings.
+        reads: Vec<i32>,
         buf: u64,
         lane: Vec<SteerLane>,
         table: SteerTable,
@@ -864,7 +871,8 @@ mod tests {
             if layers == 0 || layers > fw::MAX_STEER_LAYERS || hidden == 0 || hidden > fw::MAX_HIDDEN {
                 return fw::REFUSED_ARG;
             }
-            if p(fw::SC_X_BASE) > 255 || p(fw::SC_TRIGGER) >= layers || lanes == 0 || lanes > fw::MAX_STEER_LANES {
+            let reads = p(fw::SC_READS);
+            if p(fw::SC_X_BASE) > 255 || p(fw::SC_TRIGGER) >= layers || lanes == 0 || lanes > fw::MAX_STEER_LANES || reads > fw::MAX_STEER_READS {
                 return fw::REFUSED_ARG;
             }
             let rule = SteerRule {
@@ -874,7 +882,7 @@ mod tests {
                 ramp: self.param(fw::SC_RAMP),
                 hold: self.param(fw::SC_HOLD),
             };
-            let need = fw::CT_BYTES + layers * hidden;
+            let need = fw::CT_BYTES + (layers + reads) * hidden;
             let (lo, hi) = (self.param(fw::SC_BUF_LO), self.param(fw::SC_BUF_HI));
             if !rule.valid() || bytes < need || lo & 3 != 0 || !Self::addr_ok(lo, hi, need) {
                 return fw::REFUSED_ARG;
@@ -886,6 +894,7 @@ mod tests {
                 trigger: p(fw::SC_TRIGGER) as usize,
                 rule,
                 lanes: lanes as usize,
+                reads: (0..reads as usize).map(|i| self.param(fw::SC_READ_THR + i) as i32).collect(),
                 buf: WIN1 + u64::from(lo) % fw::WIN_SPAN,
                 lane: vec![SteerLane::default(); fw::MAX_STEER_LANES as usize],
                 table: SteerTable::new(lanes as u32),
@@ -919,9 +928,17 @@ mod tests {
             let Some(s) = self.steer.as_ref() else {
                 return (fw::REFUSED_STATE, 0);
             };
-            let (layers, hidden, x_base, trigger, rule, buf) = (s.layers, s.hidden, s.x_base, s.trigger, s.rule, s.buf);
-            if rows == 0 || u64::from(rows) > fw::MAX_ROWS || lane as usize >= s.lanes || flags > fw::SF_RULE {
+            let (mut layers, hidden, x_base, mut trigger, mut rule, buf) = (s.layers, s.hidden, s.x_base, s.trigger, s.rule, s.buf);
+            let read = (flags >> fw::SF_READ_SHIFT) as usize;
+            let flags = flags & ((1 << fw::SF_READ_SHIFT) - 1);
+            if rows == 0 || u64::from(rows) > fw::MAX_ROWS || lane as usize >= s.lanes || flags > fw::SF_RULE || read > s.reads.len() {
                 return (fw::REFUSED_ARG, 0);
+            }
+            // a prompt reading: its direction row and threshold in place of the layers'
+            let mut first = 0;
+            if read > 0 {
+                rule = rule.with_threshold(s.reads[read - 1]);
+                (first, layers, trigger) = (layers + read - 1, 1, 0);
             }
             if stride & 1 != 0 || ((stride / 2) as usize) < hidden || u64::from(stride) > 4 * fw::MAX_HIDDEN {
                 return (fw::REFUSED_ARG, 0);
@@ -944,7 +961,7 @@ mod tests {
                 data.push(list.iter().map(|&t| self.bytes(tap + v::nc_row_off(t, u64::from(stride)), hidden * 2)).collect());
             }
             let xr: Vec<Vec<&[u8]>> = data.iter().map(|l| l.iter().map(Vec::as_slice).collect()).collect();
-            let w: Vec<i8> = self.bytes(buf + fw::CT_BYTES, layers * hidden).iter().map(|&b| b as i8).collect();
+            let w: Vec<i8> = self.bytes(buf + fw::CT_BYTES + (first * hidden) as u64, layers * hidden).iter().map(|&b| b as i8).collect();
             let (cells, sat) = steer_cells(&xr, &w, hidden, x_base);
             let trig: Vec<i32> = cells.iter().map(|row| row[trigger].dot).collect();
             let s = self.steer.as_mut().unwrap();

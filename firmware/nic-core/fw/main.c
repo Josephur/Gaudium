@@ -712,6 +712,8 @@ static u32 fr_read(u32 want, u32 *extra)
 #define SC_LANES     9
 #define SC_LIVE      10                                  /* the control table's live slot and epoch */
 #define SC_EPOCH     11
+#define SC_READS     12
+#define SC_READ_THR  13                                  /* NICFW_MAX_STEER_READS words */
 #define S_LANE       ((u32 *)(WORK + 0x4100))            /* SL_WORDS words per lane */
 #define SL_WORDS     8
 #define SL_MODE      0
@@ -754,7 +756,7 @@ static u32 steer_dose_ok(i32 a)
 static u32 steer_config(void)
 {
     u32 layers = PARAM[NICFW_SC_LAYERS], hidden = PARAM[NICFW_SC_HIDDEN], bytes = PARAM[NICFW_SC_BUF_BYTES];
-    u32 lanes = PARAM[NICFW_SC_LANES], i, st;
+    u32 lanes = PARAM[NICFW_SC_LANES], reads = PARAM[NICFW_SC_READS], i, st;
     i32 on = (i32)PARAM[NICFW_SC_THR_ON], off = (i32)PARAM[NICFW_SC_THR_OFF];
     u32 *t;
 
@@ -762,17 +764,19 @@ static u32 steer_config(void)
     if (layers == 0 || layers > NICFW_MAX_STEER_LAYERS || hidden == 0 || hidden > NICFW_MAX_HIDDEN) return NICFW_REFUSED_ARG;
     if (PARAM[NICFW_SC_X_BASE] > 255u || PARAM[NICFW_SC_TRIGGER] >= layers) return NICFW_REFUSED_ARG;
     if (lanes == 0 || lanes > NICFW_MAX_STEER_LANES) return NICFW_REFUSED_ARG;
+    if (reads > NICFW_MAX_STEER_READS) return NICFW_REFUSED_ARG;
     if (off > on) return NICFW_REFUSED_ARG;
     if (!steer_dose_ok((i32)PARAM[NICFW_SC_ALPHA]) || PARAM[NICFW_SC_RAMP] > 2u * NICFW_ALPHA_LIMIT) return NICFW_REFUSED_ARG;
     /* the table and the direction rows must fit the buffer; the table starts on a word */
-    if (bytes < NICFW_CT_BYTES + MUL(layers, hidden)) return NICFW_REFUSED_ARG;
+    if (bytes < NICFW_CT_BYTES + MUL(layers + reads, hidden)) return NICFW_REFUSED_ARG;
     if (PARAM[NICFW_SC_BUF_LO] & 3u) return NICFW_REFUSED_ARG;
-    st = win_set(1, PARAM[NICFW_SC_BUF_LO], PARAM[NICFW_SC_BUF_HI], NICFW_CT_BYTES + MUL(layers, hidden));
+    st = win_set(1, PARAM[NICFW_SC_BUF_LO], PARAM[NICFW_SC_BUF_HI], NICFW_CT_BYTES + MUL(layers + reads, hidden));
     if (st != NICFW_OK) return st;
     S_CFG[SC_LAYERS] = layers; S_CFG[SC_HIDDEN] = hidden; S_CFG[SC_XBASE] = PARAM[NICFW_SC_X_BASE];
     S_CFG[SC_TRIGGER] = PARAM[NICFW_SC_TRIGGER]; S_CFG[SC_THR_ON] = (u32)on; S_CFG[SC_THR_OFF] = (u32)off;
     S_CFG[SC_ALPHA] = PARAM[NICFW_SC_ALPHA]; S_CFG[SC_RAMP] = PARAM[NICFW_SC_RAMP]; S_CFG[SC_HOLD] = PARAM[NICFW_SC_HOLD];
-    S_CFG[SC_LANES] = lanes;
+    S_CFG[SC_LANES] = lanes; S_CFG[SC_READS] = reads;
+    for (i = 0; i < reads; i++) S_CFG[SC_READ_THR + i] = PARAM[NICFW_SC_READ_THR + i];
     for (i = 0; i < NICFW_MAX_STEER_LANES * SL_WORDS; i++) S_LANE[i] = 0;
     /* a table of zero doses with slot 0 live, written whole before anything reads it */
     t = (u32 *)win_core(1);
@@ -811,10 +815,11 @@ static u32 steer_ctl(u32 lane, u32 mode, u32 dose, u32 flags, u32 *extra)
     return NICFW_OK;
 }
 
-/* one row's product through a lane's rule (mode AUTO) */
-static void steer_rule(u32 *s, i32 d, u32 *fired)
+/* one row's product through a lane's rule (mode AUTO), with the thresholds of the direction it
+ * was taken against */
+static void steer_rule(u32 *s, i32 d, i32 on, i32 off, u32 *fired)
 {
-    i32 on = (i32)S_CFG[SC_THR_ON], off = (i32)S_CFG[SC_THR_OFF], ramp = (i32)S_CFG[SC_RAMP];
+    i32 ramp = (i32)S_CFG[SC_RAMP];
     i32 alpha = (i32)s[SL_ALPHA], target = 0;
 
     KEEP(on);
@@ -840,13 +845,25 @@ static void steer_rule(u32 *s, i32 d, u32 *fired)
 static u32 steer_step(u32 rows, u32 stride, u32 lane, u32 flags, u32 *extra)
 {
     u32 layers = S_CFG[SC_LAYERS], hidden = S_CFG[SC_HIDDEN], r, i, l, st, sat = 0, top = 0, fired = 0;
+    u32 read = flags >> NICFW_SF_READ_SHIFT, trigger = S_CFG[SC_TRIGGER];
+    i32 on = (i32)S_CFG[SC_THR_ON], off = (i32)S_CFG[SC_THR_OFF];
     u32 *s;
     i32 before;
     const i8 *w;
 
     if (!PB->configured) return NICFW_REFUSED_STATE;
-    if (rows == 0 || rows > NICFW_MAX_ROWS || lane >= S_CFG[SC_LANES] || flags > NICFW_SF_RULE) return NICFW_REFUSED_ARG;
+    if (rows == 0 || rows > NICFW_MAX_ROWS || lane >= S_CFG[SC_LANES]) return NICFW_REFUSED_ARG;
+    if ((flags & ((1u << NICFW_SF_READ_SHIFT) - 1u)) > NICFW_SF_RULE || read > S_CFG[SC_READS]) return NICFW_REFUSED_ARG;
     if ((stride & 1u) || stride / 2u < hidden || stride > 4u * NICFW_MAX_HIDDEN) return NICFW_REFUSED_ARG;
+    w = (const i8 *)(win_core(1) + NICFW_CT_BYTES);
+    if (read != 0) {
+        /* a prompt reading: its direction row and threshold in place of the layers' */
+        w += MUL(layers + read - 1u, hidden);
+        on = (i32)S_CFG[SC_READ_THR + read - 1u];
+        off = on;
+        trigger = 0;
+        layers = 1;
+    }
     /* the head and two words per row and layer must fit the result area */
     if (MUL(MUL(rows, layers), NICFW_SR_CELL_WORDS) > NICFW_RESULT_WORDS - NICFW_SR_HEAD) return NICFW_REFUSED_ARG;
     for (r = 0; r < rows; r++) {
@@ -854,7 +871,6 @@ static u32 steer_step(u32 rows, u32 stride, u32 lane, u32 flags, u32 *extra)
         if (t >= NICFW_MAX_STEP_ROWS) return NICFW_REFUSED_ARG;
         if (t > top) { top = t; KEEP(top); }
     }
-    w = (const i8 *)(win_core(1) + NICFW_CT_BYTES);
     for (l = 0; l < layers; l++) {
         const u8 *tap;
         st = win_set(0, PARAM[NICFW_SS_TAPS + l + l], PARAM[NICFW_SS_TAPS + l + l + 1u], MUL(top, stride) + hidden * 2u);
@@ -885,7 +901,7 @@ static u32 steer_step(u32 rows, u32 stride, u32 lane, u32 flags, u32 *extra)
         for (r = 0; r < rows; r++) {
             s[SL_ROWS] = s[SL_ROWS] + 1u;
             if (s[SL_MODE] == NICFW_SM_AUTO)
-                steer_rule(s, (i32)RESULT[NICFW_SR_HEAD + MUL(MUL(r, layers) + S_CFG[SC_TRIGGER], NICFW_SR_CELL_WORDS)], &fired);
+                steer_rule(s, (i32)RESULT[NICFW_SR_HEAD + MUL(MUL(r, layers) + trigger, NICFW_SR_CELL_WORDS)], on, off, &fired);
         }
     }
     if ((i32)s[SL_ALPHA] != before) steer_table();

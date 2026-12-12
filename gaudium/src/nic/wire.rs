@@ -172,7 +172,9 @@ impl ProbeSetup {
 
 /// The patcher's configuration: `layers` direction rows of `hidden` signed bytes after the
 /// control table in the buffer at `buf_addr`, the BF16 exponent base of the hidden states, which
-/// of the layers drives the dose rule, the rule, and the lanes with a dose of their own.
+/// of the layers drives the dose rule, the rule, and the lanes with a dose of their own. `reads`
+/// prompt readings follow the layers in the buffer, a direction row each, with a threshold of
+/// their own (`read_thr`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SteerSetup {
     pub layers: u64,
@@ -181,6 +183,8 @@ pub struct SteerSetup {
     pub trigger: u64,
     pub rule: SteerRule,
     pub lanes: u64,
+    pub reads: u64,
+    pub read_thr: [i32; fw::MAX_STEER_READS as usize],
     pub buf_addr: u64,
 }
 
@@ -199,10 +203,10 @@ pub struct SteerStep {
     pub cells: Vec<Vec<SteerCell>>,
 }
 
-/// Bytes of the patcher's buffer for `layers` directions of `hidden` values: the control table,
-/// then the direction rows.
-pub fn steer_buf_bytes(layers: u64, hidden: u64) -> u64 {
-    fw::CT_BYTES + v::nc_rows_bytes(layers, hidden)
+/// Bytes of the patcher's buffer for `rows` directions of `hidden` values (one per layer, then
+/// one per prompt reading): the control table, then the direction rows.
+pub fn steer_buf_bytes(rows: u64, hidden: u64) -> u64 {
+    fw::CT_BYTES + v::nc_rows_bytes(rows, hidden)
 }
 
 /// Rows one step request may name for a patch of `layers` layers: the request's row limit, and
@@ -216,7 +220,7 @@ pub fn steer_rows_per_request(layers: u64) -> usize {
 
 impl SteerSetup {
     pub fn buf_bytes(&self) -> u64 {
-        steer_buf_bytes(self.layers, self.hidden)
+        steer_buf_bytes(self.layers + self.reads, self.hidden)
     }
 
     /// Does the firmware take this configuration (its own checks, made before anything is sent)?
@@ -226,12 +230,13 @@ impl SteerSetup {
             && (0..=255).contains(&self.x_base)
             && self.trigger < self.layers
             && (1..=fw::MAX_STEER_LANES).contains(&self.lanes)
+            && self.reads <= fw::MAX_STEER_READS
             && self.rule.valid()
             && self.buf_addr % 4 == 0
     }
 
     pub fn config_words(&self) -> Vec<u32> {
-        let mut p = vec![0u32; fw::SC_LANES + 1];
+        let mut p = vec![0u32; fw::SC_READ_THR + fw::MAX_STEER_READS as usize];
         let [lo, hi] = halves(self.buf_addr);
         p[fw::SC_BUF_LO] = lo;
         p[fw::SC_BUF_HI] = hi;
@@ -246,6 +251,10 @@ impl SteerSetup {
         p[fw::SC_RAMP] = self.rule.ramp;
         p[fw::SC_HOLD] = self.rule.hold;
         p[fw::SC_LANES] = self.lanes as u32;
+        p[fw::SC_READS] = self.reads as u32;
+        for (i, &thr) in self.read_thr.iter().take(self.reads as usize).enumerate() {
+            p[fw::SC_READ_THR + i] = thr as u32;
+        }
         p
     }
 
@@ -269,11 +278,25 @@ impl SteerSetup {
     /// layer, in the order of the direction rows; rows `stride` bytes apart) for `lane`;
     /// `through_rule`: the rows drive the lane's dose rule.
     pub fn step(&self, core: &mut CoreLink, taps: &[u64], stride: u64, rows: &[u32], lane: u32, through_rule: bool) -> Result<(SteerStep, Ack), String> {
-        let layers = self.layers as usize;
-        if taps.len() != layers {
-            return Err(format!("{} buffers for a patch of {layers} layers", taps.len()));
+        if taps.len() as u64 != self.layers {
+            return Err(format!("{} buffers for a patch of {} layers", taps.len(), self.layers));
         }
-        if rows.is_empty() || rows.len() > steer_rows_per_request(self.layers) {
+        Self::rows(core, taps, stride, rows, lane, if through_rule { fw::SF_RULE } else { 0 })
+    }
+
+    /// The prompt reading `read` of one row of `hidden` values at `addr` for `lane`, through the
+    /// lane's rule with the reading's threshold. The answer has one cell.
+    pub fn read(&self, core: &mut CoreLink, read: u64, addr: u64, stride: u64, lane: u32) -> Result<(SteerStep, Ack), String> {
+        if read >= self.reads {
+            return Err(format!("prompt reading {read} of a patch with {}", self.reads));
+        }
+        Self::rows(core, &[addr], stride, &[0], lane, fw::SF_RULE | ((read as u32 + 1) << fw::SF_READ_SHIFT))
+    }
+
+    /// One `STEER_STEP`: a cell per row and buffer.
+    fn rows(core: &mut CoreLink, taps: &[u64], stride: u64, rows: &[u32], lane: u32, flags: u32) -> Result<(SteerStep, Ack), String> {
+        let layers = taps.len();
+        if rows.is_empty() || rows.len() > steer_rows_per_request(layers as u64) {
             return Err(format!("{} rows of {layers} readings do not fit one request", rows.len()));
         }
         let mut p = vec![0u32; fw::SS_ROWS];
@@ -283,7 +306,6 @@ impl SteerSetup {
             p[fw::SS_TAPS + 2 * l + 1] = hi;
         }
         p.extend_from_slice(rows);
-        let flags = if through_rule { fw::SF_RULE } else { 0 };
         let ack = core.request(fw::REQ_STEER_STEP, [rows.len() as u32, stride as u32, lane, flags], &p, TIMEOUT)?;
         let n = fw::SR_HEAD + rows.len() * layers * fw::SR_CELL_WORDS;
         let w = core.results(n);
@@ -479,14 +501,19 @@ mod tests {
             trigger: 1,
             rule: SteerRule { on: 5000, off: -40, alpha: 230, ramp: 16, hold: fw::HOLD_FOREVER },
             lanes: 2,
+            reads: 1,
+            read_thr: [-7, 9, 9, 9],
             buf_addr: 0x1001_6002_3000_0100,
         };
         assert!(s.valid());
-        assert_eq!(s.buf_bytes(), 256 + 3 * 3840);
+        // a direction row per layer, then one per prompt reading
+        assert_eq!(s.buf_bytes(), 256 + 4 * 3840);
         let p = s.config_words();
-        assert_eq!((p[fw::SC_BUF_LO], p[fw::SC_BUF_HI], p[fw::SC_BUF_BYTES]), (0x3000_0100, 0x1001_6002, 256 + 3 * 3840));
+        assert_eq!((p[fw::SC_BUF_LO], p[fw::SC_BUF_HI], p[fw::SC_BUF_BYTES]), (0x3000_0100, 0x1001_6002, 256 + 4 * 3840));
         assert_eq!((p[fw::SC_LAYERS], p[fw::SC_HIDDEN], p[fw::SC_X_BASE], p[fw::SC_TRIGGER], p[fw::SC_LANES]), (3, 3840, 131, 1, 2));
         assert_eq!((p[fw::SC_THR_ON] as i32, p[fw::SC_THR_OFF] as i32, p[fw::SC_ALPHA] as i32, p[fw::SC_RAMP], p[fw::SC_HOLD]), (5000, -40, 230, 16, fw::HOLD_FOREVER));
+        // the thresholds of the readings there are, nothing for the others
+        assert_eq!((p[fw::SC_READS], p[fw::SC_READ_THR] as i32, p[fw::SC_READ_THR + 1]), (1, -7, 0));
         assert!(p.len() as u64 <= fw::PARAM_WORDS);
         // what the firmware would refuse is not sent
         for bad in [
@@ -497,6 +524,7 @@ mod tests {
             SteerSetup { trigger: 3, ..s },
             SteerSetup { lanes: 0, ..s },
             SteerSetup { lanes: 17, ..s },
+            SteerSetup { reads: 5, ..s },
             SteerSetup { buf_addr: s.buf_addr + 2, ..s },
             SteerSetup { rule: SteerRule { off: 5001, ..s.rule }, ..s },
             SteerSetup { rule: SteerRule { alpha: 1025, ..s.rule }, ..s },

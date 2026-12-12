@@ -533,7 +533,7 @@ pub fn plan(w: &Want, m: &TapModel, acts: &mut BTreeMap<String, u64>, with_summa
         room(acts, &mut lens, PROBE_W.to_string(), v::nc_rows_bytes(set.probes.len() as u64, set.hidden));
     }
     if let (true, Some(st)) = (with_summaries, &w.steer) {
-        room(acts, &mut lens, STEER_BUF.to_string(), steer_buf_bytes(st.patch.layers.len() as u64, st.patch.hidden));
+        room(acts, &mut lens, STEER_BUF.to_string(), steer_buf_bytes(st.patch.rows(), st.patch.hidden));
     }
     Ok(lens)
 }
@@ -986,6 +986,8 @@ impl Taps {
                 trigger: p.trigger as u64,
                 rule: p.rule_fixed(),
                 lanes: w.lanes.max(1),
+                reads: p.prompt.len() as u64,
+                read_thr: p.reads_fixed(),
                 buf_addr,
             };
             if verbose {
@@ -1185,11 +1187,12 @@ impl Taps {
     }
 
     /// Steering: the prompt boundary of `lane`'s request (`nic::steer::Steerer::prompt`): row
-    /// `row` of the trigger layer's rows at `addr`, before the projection.
-    pub fn steer_prompt(&self, lane: usize, addr: u64, row: u32) -> Option<nic_steer::PromptRead> {
+    /// `row` of the trigger layer's rows at `addr`, before the projection, with the patch's
+    /// prompt reading `reading` (`None`: the trigger layer's own).
+    pub fn steer_prompt(&self, lane: usize, addr: u64, row: u32, reading: Option<usize>) -> Option<nic_steer::PromptRead> {
         let s = self.steer.as_ref()?;
         let st = self.lanes.get(lane)?;
-        s.prompt(lane, st.tap.clone(), addr, self.model.hidden_stride, row, st.steer_applied.unwrap_or(0.0))
+        s.prompt(lane, st.tap.clone(), addr, self.model.hidden_stride, row, reading, st.steer_applied.unwrap_or(0.0))
     }
 
     /// The prefill of `lane` starts again from the prompt's first row (steering armed at the

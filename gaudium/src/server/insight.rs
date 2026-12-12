@@ -70,25 +70,22 @@ fn control_json(c: &Control) -> String {
 pub fn steering_json(st: &Steering, family: ModelFamily) -> String {
     let p = &st.patch;
     let q = crate::json::quote_json;
-    let layers: Vec<String> = p
-        .layers
-        .iter()
-        .map(|l| {
-            format!(
-                "{{\"layer\":{},\"threshold\":{},\"mean_base\":{},\"std_base\":{},\"mean_target\":{},\"quant_cos\":{}}}",
-                l.layer,
-                num(l.threshold),
-                num(l.mean_base),
-                num(l.std_base),
-                num(l.mean_target),
-                num(l.quant_cos)
-            )
-        })
-        .collect();
+    let numbers = |d: &crate::steer::Direction| {
+        format!(
+            "\"threshold\":{},\"mean_base\":{},\"std_base\":{},\"mean_target\":{},\"quant_cos\":{}",
+            num(d.threshold),
+            num(d.mean_base),
+            num(d.std_base),
+            num(d.mean_target),
+            num(d.quant_cos)
+        )
+    };
+    let layers: Vec<String> = p.layers.iter().map(|l| format!("{{\"layer\":{},{}}}", l.layer, numbers(&l.dir))).collect();
+    let prompt: Vec<String> = p.prompt.iter().map(|r| format!("{{\"name\":{},\"back\":{},\"cos\":{},{}}}", q(&r.name), r.back, num(p.cos_to_trigger(&r.dir)), numbers(&r.dir))).collect();
     let apply = crate::steer::apply_status(family);
     format!(
         "{{\"enabled\":true,\"request_field\":\"{STEER_FIELD}\",\"name\":{},\"title\":{},\"what\":{},\"base_label\":{},\"target_label\":{},\
-         \"hidden\":{},\"layers\":[{}],\"trigger_layer\":{},\
+         \"hidden\":{},\"layers\":[{}],\"trigger_layer\":{},\"prompt\":[{}],\
          \"rule\":{{\"alpha\":{},\"release\":{},\"ramp\":{},\"hold\":{}}},\"alpha_range\":[{},{}],\
          \"control\":{},\"core\":{},\"apply\":{{\"wired\":{},\"why\":{}}}}}",
         q(&p.name),
@@ -99,6 +96,7 @@ pub fn steering_json(st: &Steering, family: ModelFamily) -> String {
         p.hidden,
         layers.join(","),
         p.layers[p.trigger].layer,
+        prompt.join(","),
         num(p.rule.alpha),
         num(p.rule.release),
         num(p.rule.ramp),
@@ -306,13 +304,16 @@ fn rows_json(rows: &[Vec<f32>]) -> String {
 /// `h . r` before the projection (`dot`) and length (`norm`), the rule's dose before the rows
 /// (`alpha_in`) and after each (`alpha`), the rule's state and counts, and the dose the
 /// projection ran with for these rows (`applied`; absent where no step applies one). A frame
-/// with `"prompt": true` is the prompt boundary's: one row, the prompt's last token.
+/// with `"prompt": true` is the prompt boundary's: one row, the prompt's last token, or with
+/// `"reading": {"i", "x"}` the token of the patch's prompt reading `i`, whose own value `x` gave
+/// the verdict (its threshold and means are in `/props`); `dot` is the trigger layer's there too.
 fn steer_frame_json(f: &SteerFrame) -> String {
     let fin = |x: f32| if x.is_finite() { x } else { 0.0 };
     let applied = f.applied.map_or(String::new(), |a| format!(",\"applied\":{:.4}", fin(a)));
     let prompt = if f.prompt { ",\"prompt\":true" } else { "" };
+    let reading = f.reading.map_or(String::new(), |(i, x)| format!(",\"reading\":{{\"i\":{i},\"x\":{:.3}}}", fin(x)));
     format!(
-        "{{\"step\":{},\"from\":{},\"dot\":{},\"norm\":{},\"alpha_in\":{:.4},\"alpha\":[{}],\"armed\":{},\"fired\":{},\"fired_all\":{},\"rows_all\":{},\"mode\":\"{}\",\"sat\":{},\"core_us\":{:.0}{applied}{prompt}}}",
+        "{{\"step\":{},\"from\":{},\"dot\":{},\"norm\":{},\"alpha_in\":{:.4},\"alpha\":[{}],\"armed\":{},\"fired\":{},\"fired_all\":{},\"rows_all\":{},\"mode\":\"{}\",\"sat\":{},\"core_us\":{:.0}{applied}{prompt}{reading}}}",
         f.step,
         f.gen_from,
         rows_json(&f.dot),
@@ -571,6 +572,7 @@ mod tests {
                 core_us: 38.4,
                 applied: None,
                 prompt: false,
+                reading: None,
             })
         };
         let rf = Item::Radar(RadarFrame { step: 1, gen_from: 2, gen_to: 4, chunk_tokens: 32, scores: vec![1, 5, 2, 1], exp: 0, core_us: 300.0 });
@@ -620,6 +622,7 @@ mod tests {
                 core_us: 204.0,
                 applied,
                 prompt,
+                reading: prompt.then_some((1, 52.5)),
             })
         };
         let m = chunk_member(&[frame(Some(1.0), true), frame(Some(0.0), false), frame(Some(f32::NAN), false)], None, 9, None);
@@ -631,6 +634,10 @@ mod tests {
         // a dose of 0 that ran is said (it is not "no dose applied"), and a step frame carries no "prompt"
         assert_eq!(frames[1].get("applied").and_then(JsonValue::as_f64), Some(0.0));
         assert!(frames[1].get("prompt").is_none());
+        // which of the patch's prompt readings the prompt's row was read with
+        let r = frames[0].get("reading").unwrap();
+        assert_eq!((r.get("i").and_then(JsonValue::as_f64), r.get("x").and_then(JsonValue::as_f64)), (Some(1.0), Some(52.5)));
+        assert!(frames[1].get("reading").is_none());
         // a value JSON cannot carry goes out as 0
         assert_eq!(frames[2].get("applied").and_then(JsonValue::as_f64), Some(0.0));
     }

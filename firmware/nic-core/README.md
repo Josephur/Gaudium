@@ -71,7 +71,7 @@ answer and every result word must be: summaries with one-byte and two-byte eleme
 with a channel wrap, scores with a chunk that has no summary, probe products with saturating and vanishing
 inputs, the watchdog's counts of NaNs and infinities in either half of a word and in an odd last element, the
 patcher's products and sums of squares, every step of its dose rule (fire, ramp, hold, release, manual, off,
-a request's start), every word of its control table after each update, and
+a request's start), a prompt reading on either side of its threshold, every word of its control table after each update, and
 every refusal (wrong role, no configuration, each argument out of range, an address outside the
 process's device memory, an odd address, a buffer across a window's end). The expected values come from
 `check/gen_scenario.py`'s own integer model, so a scenario also checks the firmware's arithmetic bit for bit.
@@ -131,11 +131,13 @@ The checks also rely on two fixes to the module's carry flag (`cmp_s`, `neg`) an
   BF16 values read a 32-bit word at a time; an element whose exponent field is all ones, an infinity or a NaN,
   is counted, and the first one's row, element and bits are kept).
 - **Patcher.** `STEER_CONFIG` (the buffer: a control table of 256 bytes, then one direction row of signed
-  bytes per layer; the trigger layer and the rule's thresholds, dose, ramp and hold; the lanes), `STEER_CTL`
+  bytes per layer and one per prompt reading; the trigger layer and the rule's thresholds, dose, ramp and hold; the
+  lanes; each prompt reading's threshold), `STEER_CTL`
   (a lane's mode, off, manual with a dose, or auto; a request's start clears the lane's rule state),
   `STEER_STEP` (per named row and layer the product of the row, in the probes' 12-bit fixed point, with the
   layer's direction, and the row's sum of squares; with the rule flag the trigger layer's products drive the
-  lane's rule row by row). After every change of a dose the core writes all lanes' doses to the table's slot
+  lane's rule row by row; with a prompt reading's number the rows of one buffer are taken against that reading's
+  direction alone, and drive the rule with its threshold). After every change of a dose the core writes all lanes' doses to the table's slot
   that is not live and makes it live with one store, so a reader never sees a slot half written.
 - **Recorder.** `FR_START` (clear the record, start sampling), `FR_READ` (copy up to 31 records from a given
   number on). While started, every loop also reads the first MME, TPC and EDMA counter of each signal set that
