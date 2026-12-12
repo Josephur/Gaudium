@@ -5,16 +5,47 @@ Qwen4-35B-A3B on one HL-225. The direct process runs the gate/up projections
 (W12), SwiGLU, down projections (W3) and the weighted expert reduction without
 loading `libSynapse.so`. Routing decisions, the shared expert result and
 weights come from a separate Synapse capture. Generation still uses Synapse.
-A second replay checks individual dense projections from all 40 layers.
+A second replay checks dense projections across all 40 layers and FP32
+attention products at each of the ten full-attention layers.
 Full direct token rate, cross-layer execution and full-step bubble reduction
 remain unmeasured.
+
+## FP32 attention replay
+
+Tier A, December 12, 2026, 06:03–06:04 EST. The [public SDK at 20b5c53](https://github.com/Josephur/G2CFirm-SDK/tree/20b5c53a1d61f6f79d17c6d501e0028134fa1e04)
+incorporates the Rust changes from G2CFirm `8c3b33df`. A new BF16 B=1,
+K=0 Synapse capture at context 4,096 reproduced all 128 greedy JSON
+reference tokens. Each of two fresh Direct-SCAL leases then compared the
+following raw FP32 words with the captured tensors.
+
+| Operation | Nodes | Independent products | Words per replay | Mismatches, first / second |
+|:--|--:|--:|--:|--:|
+| Indexer scores | 10 | 10 | 40,960 | 0 / 0 |
+| Gathered query × key | 10 | 20 | 348,160 | 0 / 0 |
+| Probability × value | 10 | 20 | 40,960 | 0 / 0 |
+| Total | 30 | 50 | 430,080 | 0 / 0 |
+
+The indexer reads the captured HBM cache. The two gathered heads use
+separate batch planes in SRAM. Indexer and key matrices use physical N × K
+storage. Values use K × N. Each reduction uses the complete K extent with
+one paired MME activation and direct FP32 output. Each command page drains
+before reuse. The replay poisons the destination before each batch and
+compares the complete scratch slab afterwards. All page, guard, HBM and
+SRAM checks passed. The driver logged no new faults.
+
+Each process also reproduced all 14,440 BF16 outputs and 320 router IDs.
+The 172 matched placements took 3,154.138 and 3,195.953 µs in HBM versus
+3,006.041 and 3,050.245 µs in SRAM using the timing method below. The
+attention replays are correctness checks only. They inject captured inputs
+to each node independently, including the softmax output and gathered KV.
+They cannot establish generated token identity or throughput for direct decode.
 
 ## Checkpoint projections across the 40 layers
 
 Tier A, December 12, 2026, Indianapolis (EST). The placement replay uses
 the same BF16 K=0 model, JSON prompt, 4,096 context and driver as the
 expert experiment. The capture matched all 128 greedy reference tokens.
-It saves only the input and output rows of the selected products and the
+The original capture saved the input and output rows of the selected products and the
 40 sets of eight routed expert IDs. The separate Direct-SCAL process
 reconstructs the step graph and reads the weights from the checkpoint.
 No device address is deserialized.
@@ -117,8 +148,8 @@ credit was 1,626. The driver terminated that process and reported a successful
 automatic reset. No timing or correctness evidence from that run is used.
 
 Disassembly showed special-function lookup instructions in both normalization
-and the following gate. The pinned runtime has no checked coefficient table
-setup. Missing table setup is a hypothesis. The fault address alone cannot
+and the following gate. The runtime used in that experiment had no checked
+coefficient table setup. Missing table setup is a hypothesis. The fault address alone cannot
 identify the instruction. See [G2CFirm #19](https://github.com/Josephur/G2CFirm/issues/19),
 the Tier B Gaudi 2 coefficient-table configuration interface and the
 [TPC special functions](https://docs.habana.ai/en/latest/TPC/TPC_C_Language_Spec/Built_in_Special_Functions.html).
@@ -281,7 +312,9 @@ gaudi-card run --owner dev/q4-hot --lease 30 --wait 240 -- \
   gaudium --q4-direct-hot "$HOT_CAPTURE" "$MODEL"
 ```
 
-Delete the capture after the final replay. This path uses MME products only.
+The version 2 private file contains 51,322,392 bytes, including KV and
+prompt-derived data. Version 1 files replay the original projection subset
+only. Delete the capture after the final replay. This path uses MMEs only.
 
 ## Whole-step plan and remaining work
 
@@ -324,7 +357,27 @@ outputs along N and preserves complete K reductions. The tests instantiate
 both engines' descriptors for every tile and check bit-preserving packing.
 The count measures descriptor coverage only.
 
-Thirty FP32-output matrix nodes remain. The trace below covers ten instances
+The storage planner binds a single checked HBM data allocation, starting
+at a cache-line boundary. It expands the relative expert slots into full
+banks and coalesces the 50 paired weights. The allocation excludes resident
+parameters, the SRAM scratch rows, command rings, firmware controls and
+prefill resources. It is an offline requirement. The replay allocates only
+its own subset on the card.
+
+| HBM reservation | Aligned bytes |
+|:--|--:|
+| Packed weights and tables | 70,044,695,680 |
+| KV caches | 96,993,280 |
+| Recurrent state including 61 ping-pong pairs and checkpoints | 198,475,776 |
+| Step inputs and outputs | 384 |
+| Total | 70,340,165,120 |
+
+Tests exchange every recurrent pair across both parity values, keep
+checkpoints and KV fixed, and verify the two expert-bank offsets for all
+eight slots in every layer against a single route snapshot.
+
+The remaining 30 source matrix nodes have FP32 output and use 50 checked
+products. This covers all 1,255 matrix nodes. The Synapse trace covers ten instances
 of each shape per step. Exposed time measures how much the all-engine union
 shrinks when that class is removed. It cannot predict a new schedule's latency.
 
@@ -336,10 +389,9 @@ shrinks when that class is removed. It cannot predict a new schedule's latency.
 
 The whole-step planner also counts 691 other operations with no whole-step
 execution binding. It rejects incomplete plans. Work remaining includes
-[FP32 outputs and batches](https://github.com/Josephur/G2CFirm/issues/17),
 [live routing](https://github.com/Josephur/G2CFirm/issues/11),
 [dependencies](https://github.com/Josephur/G2CFirm/issues/12),
 [batched chains](https://github.com/Josephur/G2CFirm/issues/18),
-safe lookup kernels, cache and recurrent state updates, sampling and
+[lookup support](https://github.com/Josephur/G2CFirm/issues/22), cache and recurrent state updates, sampling and
 [device timing](https://github.com/Josephur/G2CFirm/issues/14).
 A complete decode still needs silicon token, quality and performance checks.

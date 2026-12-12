@@ -5,7 +5,7 @@ use super::super::{
 };
 use super::{
     device, finite,
-    planner::{DecodePlan, Tile},
+    planner::{Attention, DecodePlan, Tile},
     sha256_hex, EXPERTS, HEADER, POISON,
 };
 use crate::synapse::ffi::SynDataType;
@@ -18,13 +18,42 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, String>;
-pub(super) const MAGIC: &[u8; 8] = b"Q4HOT\x01\0\0";
+const LEGACY: &[u8; 8] = b"Q4HOT\x01\0\0";
+pub(super) const MAGIC: &[u8; 8] = b"Q4HOT\x02\0\0";
 const LAYERS: usize = 40;
 const WIDTH: usize = 256;
 type Rows<'a> = BTreeMap<&'a str, &'a [u8]>;
 
+#[derive(PartialEq, Eq)]
+pub(super) struct Field {
+    pub ty: SynDataType,
+    pub dims: Vec<u64>,
+    pub bytes: u64,
+    pub kv: bool,
+}
+
+impl Field {
+    fn bf16(n: u64) -> Self {
+        Self {
+            ty: SynDataType::Bf16,
+            dims: vec![n / 2, 1],
+            bytes: n,
+            kv: false,
+        }
+    }
+}
+
+struct Projection {
+    node: String,
+    op: Attention,
+    a: Span,
+    b: Option<Span>,
+    c: Span,
+}
+
 pub(super) struct Schema {
-    pub fields: BTreeMap<String, (SynDataType, u64)>,
+    pub fields: BTreeMap<String, Field>,
+    attention: Vec<Projection>,
     tiles: Vec<Tile>,
     hot: BTreeMap<String, Span>,
     scratch: Span,
@@ -33,6 +62,10 @@ pub(super) struct Schema {
 impl Schema {
     // TODO(rusty-bends-overhaul): Replay only complete one-tile products, with input/output inside the live scratch slab.
     pub fn new(spec: &ModelSpec) -> Result<Self> {
+        Self::for_version(spec, true)
+    }
+
+    fn for_version(spec: &ModelSpec, include_attention: bool) -> Result<Self> {
         let p = DecodePlan::build(spec)?;
         let mut a = Arena::sram(SRAM_BYTES).map_err(|e| e.to_string())?;
         let scratch = a
@@ -56,27 +89,78 @@ impl Schema {
                 return Err(format!("invalid hot projection {}", t.node));
             }
             for (name, s) in [(&t.source, t.input), (&t.destination, t.output)] {
-                let view = (SynDataType::Bf16, s.bytes());
-                if fields.insert(name.clone(), view).is_some_and(|v| v != view) {
+                if fields
+                    .insert(name.clone(), Field::bf16(s.bytes()))
+                    .is_some_and(|v| v != Field::bf16(s.bytes()))
+                {
                     return Err(format!("ambiguous projection row {name}"));
                 }
             }
             tiles.push(t);
         }
         for l in 0..LAYERS {
-            if fields.get(&format!("L{l}_rlogit")) != Some(&(SynDataType::Bf16, (2 * WIDTH) as u64))
-            {
+            if fields.get(&format!("L{l}_rlogit")) != Some(&Field::bf16((2 * WIDTH) as u64)) {
                 return Err(format!("missing layer {l} router"));
             }
             fields.insert(
                 format!("L{l}_rid"),
-                (SynDataType::Int32, (4 * EXPERTS) as u64),
+                Field {
+                    ty: SynDataType::Int32,
+                    dims: vec![EXPERTS as u64, 1],
+                    bytes: (4 * EXPERTS) as u64,
+                    kv: false,
+                },
             );
         }
         if tiles.len() != 190 || tiles.iter().filter(|t| t.resident.is_some()).count() != 172 {
             return Err("incomplete resident projection inventory".into());
         }
+        let mut attention = Vec::new();
+        if include_attention {
+            // Only the persistent indexer cache comes from HBM. The graph fixes
+            // the full input and output planes, including any padded KV rows.
+            for (node, op) in p.attention {
+                let sizes = op.sizes();
+                let mut placement = [None; 3];
+                for (i, name) in op.operands.iter().enumerate() {
+                    let kv = i == 1 && op.shape.batch == 1;
+                    let ty = if i == 2 {
+                        SynDataType::Float
+                    } else {
+                        SynDataType::Bf16
+                    };
+                    let field = Field {
+                        ty,
+                        dims: op.dims[i].clone(),
+                        bytes: sizes[i],
+                        kv,
+                    };
+                    if fields.insert(name.clone(), field).is_some() {
+                        return Err(format!("ambiguous attention field {name}"));
+                    }
+                    if !kv {
+                        let s = p
+                            .activations
+                            .get(name)
+                            .ok_or("missing attention scratch")?
+                            .span;
+                        if !scratch.contains(s) || s.bytes() != sizes[i] {
+                            return Err(format!("incorrect attention placement {name}"));
+                        }
+                        placement[i] = Some(s);
+                    }
+                }
+                let [Some(a), b, Some(c)] = placement else {
+                    return Err("missing QSA operands".into());
+                };
+                attention.push(Projection { node, op, a, b, c });
+            }
+            if attention.len() != 30 {
+                return Err("incomplete FP32 attention inventory".into());
+            }
+        }
         Ok(Self {
+            attention,
             fields,
             tiles,
             hot: p.hot,
@@ -85,7 +169,7 @@ impl Schema {
     }
 
     pub fn bytes(&self) -> usize {
-        self.fields.values().map(|(_, size)| *size as usize).sum()
+        self.fields.values().map(|f| f.bytes as usize).sum()
     }
 
     pub fn validate<'a>(&'a self, data: &'a [u8]) -> Result<Rows<'a>> {
@@ -94,11 +178,19 @@ impl Schema {
         }
         let mut rows = BTreeMap::new();
         let mut rest = data;
-        for (name, &(ty, size)) in &self.fields {
-            let (row, tail) = rest.split_at(size as usize);
+        for (name, field) in &self.fields {
+            let (row, tail) = rest.split_at(field.bytes as usize);
             rest = tail;
-            if ty == SynDataType::Bf16 {
+            if field.ty == SynDataType::Bf16 {
                 finite(&[row])?;
+            } else if field.ty == SynDataType::Float
+                && row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|w| !f32::from_le_bytes(*w).is_finite())
+            {
+                return Err(format!("nonfinite attention result {name}"));
             }
             rows.insert(name.as_str(), row);
         }
@@ -140,7 +232,19 @@ pub(super) struct Sample<'a> {
     pub size: u64,
 }
 
+pub(super) struct AttentionSample<'a> {
+    pub node: &'a str,
+    pub op: &'a Attention,
+    pub a: Span,
+    pub b: Option<Span>,
+    pub c: Span,
+    pub input: [&'a [u8]; 2],
+    pub expected: &'a [u8],
+    pub offset: u64,
+}
+
 pub(super) struct Replay<'a> {
+    pub attention: Vec<AttentionSample<'a>>,
     pub sram: Vec<u8>,
     pub hbm: Vec<u8>,
     pub scratch: Span,
@@ -206,7 +310,26 @@ fn prepare<'a>(schema: &'a Schema, rows: Rows<'a>, packer: &Qwen4Packer<'_>) -> 
         }
         sram[range(base, span)?].copy_from_slice(&data);
     }
+    let mut attention = Vec::new();
+    for proj in &schema.attention {
+        let [a, b, c] = proj.op.operands.each_ref().map(|s| rows[s.as_str()]);
+        let offset = hbm.len() as u64;
+        if proj.b.is_none() {
+            hbm.extend_from_slice(b);
+        }
+        attention.push(AttentionSample {
+            node: &proj.node,
+            op: &proj.op,
+            a: proj.a,
+            b: proj.b,
+            c: proj.c,
+            input: [a, b],
+            expected: c,
+            offset,
+        });
+    }
     Ok(Replay {
+        attention,
         sram,
         hbm,
         scratch: schema.scratch,
@@ -219,18 +342,25 @@ pub fn replay_hot(path: &Path, model: &Path) -> Result<()> {
     let mut spec =
         ModelSpec::from_config_file(model.join("config.json")).map_err(|e| e.to_string())?;
     spec.moe_routed = true;
-    let schema = Schema::new(&spec)?;
-    let mut data = Vec::with_capacity(HEADER + schema.bytes() + 1);
-    File::open(path)
-        .and_then(|f| f.take(data.capacity() as u64).read_to_end(&mut data))
+    let mut file = File::open(path).map_err(|e| e.to_string())?;
+    let mut header = [0; HEADER];
+    file.read_exact(&mut header).map_err(|e| e.to_string())?;
+    let schema = Schema::for_version(
+        &spec,
+        match &header[..MAGIC.len()] {
+            v if v == MAGIC => true,
+            v if v == LEGACY => false,
+            _ => return Err("unknown hot projection capture version".into()),
+        },
+    )?;
+    let mut data = Vec::with_capacity(schema.bytes() + 1);
+    file.take(schema.bytes() as u64 + 1)
+        .read_to_end(&mut data)
         .map_err(|e| e.to_string())?;
-    if data.len() != HEADER + schema.bytes()
-        || !data.starts_with(MAGIC)
-        || data[MAGIC.len()..HEADER] != *sha256_hex(&data[HEADER..]).as_bytes()
-    {
+    if data.len() != schema.bytes() || header[MAGIC.len()..] != *sha256_hex(&data).as_bytes() {
         return Err("invalid hot projection capture version, size or SHA-256".into());
     }
-    let rows = schema.validate(&data[HEADER..])?;
+    let rows = schema.validate(&data)?;
     let store = SafetensorsStore::open(model).map_err(|e| e.to_string())?;
     let ext = ExtPacker::new(&store, &spec, Default::default(), None);
     let mut base = WeightPacker::new(&store, &spec);
@@ -264,9 +394,13 @@ mod tests {
         let schema = Schema::new(&spec_35b()).unwrap();
         let mut bytes = Vec::new();
         let mut changed = 0;
-        for &(ty, n) in schema.fields.values() {
-            if ty == SynDataType::Bf16 {
-                bytes.resize(bytes.len() + n as usize, 0);
+        let mut fp32 = None;
+        for f in schema.fields.values() {
+            if f.ty != SynDataType::Int32 {
+                if f.ty == SynDataType::Float {
+                    fp32 = Some(bytes.len());
+                }
+                bytes.resize(bytes.len() + f.bytes as usize, 0);
             } else {
                 changed = bytes.len();
                 bytes.extend((0..8u32).flat_map(u32::to_le_bytes));
@@ -275,6 +409,14 @@ mod tests {
         assert_eq!(schema.bytes(), bytes.len());
         schema.validate(&bytes).unwrap();
         assert!(schema.validate(&bytes[1..]).is_err());
+        assert_eq!(
+            Schema::for_version(&spec_35b(), false).unwrap().bytes() + HEADER,
+            1_627_672
+        );
+        let i = fp32.unwrap();
+        bytes[i..i + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(schema.validate(&bytes).is_err());
+        bytes[i..i + 4].fill(0);
         bytes[changed] = 7;
         assert!(schema.validate(&bytes).is_err());
         let mut values = 0;

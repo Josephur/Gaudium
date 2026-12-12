@@ -1,12 +1,16 @@
 //! Host-only planning for one whole Qwen4 decode step. A level is a set of
 //! nodes whose predecessors have completed. Storage can be reused only after
 //! completing the last consuming level. No streams or physical buffers here.
+mod attention;
+mod storage;
 use super::super::{graphs, is_q4_weight_or_table, ModelFamily, ModelSpec, KV_CHUNK};
 use crate::synapse::ffi::SynDataType;
 use crate::synapse::graph::{GraphBuilder, NodeId, NodeIoView, TensorId, TensorView};
+pub use attention::Attention;
 use g2cf_exec::arena::{Arena, Span, CACHE_LINE, SRAM_BYTES};
 use g2cf_mme_desc::{Bf16Matrix, Gemm, K, N};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+pub use storage::{Bindings, Storage};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -54,11 +58,13 @@ pub struct DecodePlan {
     pub levels: Vec<Vec<String>>,
     pub activations: BTreeMap<String, Allocation>,
     pub hot: BTreeMap<String, Span>,
+    pub storage: Storage,
     pub scratch_bytes: u64,
     pub remaining: u64,
     pub views: usize,
     pub shapes: BTreeMap<Shape, usize>,
     pub tiles: Vec<Tile>,
+    pub attention: BTreeMap<String, Attention>,
     pub unsupported: BTreeMap<String, Shape>,
     pub other_ops: BTreeMap<String, usize>,
 }
@@ -507,11 +513,13 @@ fn compile(g: &GraphBuilder) -> Result<DecodePlan> {
             .collect(),
         activations,
         hot,
+        storage: Storage::default(),
         scratch_bytes,
         remaining: arena.remaining(),
         views: views.len(),
         shapes: BTreeMap::new(),
         tiles: vec![],
+        attention: BTreeMap::new(),
         unsupported: BTreeMap::new(),
         other_ops: BTreeMap::new(),
     };
@@ -528,11 +536,22 @@ fn compile(g: &GraphBuilder) -> Result<DecodePlan> {
         if seconds.contains(&i) {
             continue;
         }
+        if let Some(attention) = Attention::from_graph(node, &shape)? {
+            if plan
+                .attention
+                .insert(node.name.to_owned(), attention)
+                .is_some()
+            {
+                return Err(format!("duplicate FP32 operation {}", node.name));
+            }
+            continue;
+        }
         let right = pairs.get(&i).map(|&j| &nodes[j]);
         if !plan.lower(node, &shape, right, scratch)? {
             plan.unsupported.insert(node.name.to_owned(), shape);
         }
     }
+    plan.storage = Storage::build(g, &plan)?;
     Ok(plan)
 }
 

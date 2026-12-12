@@ -93,9 +93,9 @@ Usage:
                                             Requires a new capture, pinned kernels
                                             and the same lease and SCAL setup as above.
   gaudium --q4-direct-hot <capture> <model>
-                                            Check Qwen4 SRAM projections against a hot
-                                            capture with the same checkpoint and lease.
-  GAUDIUM_Q4_CAPTURE_HOT                   New private capture of BF16 projection rows
+                                            Check Qwen4 projections and attention from
+                                            a capture with the same checkpoint and lease.
+  GAUDIUM_Q4_CAPTURE_HOT                   Private BF16 rows, KV and FP32 attention data
                                             for --q4-direct-hot. Use one capture mode.
   GAUDIUM_Q4_CAPTURE_W12                   New private file for a Qwen4-35B-A3B BF16
                                             --generate run with Wave MME and no draft.

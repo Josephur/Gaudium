@@ -235,11 +235,18 @@ fn command(memory: Memory, index: usize, signals: u32) -> Result<(Job, Vec<u8>),
 }
 
 fn mme_page(page: Span, gemm: &Gemm, signals: u32) -> Result<(Job, Vec<u8>), String> {
-    if page.bytes() != PAGE
-        || !page.address().is_multiple_of(PAGE)
-        || gemm.tile_count() != 1
-        || signals != 4
-    {
+    if gemm.tile_count() != 1 {
+        return Err("expected a single BF16 activation".into());
+    }
+    mme_activation(page, signals, |engine| gemm.descriptor(0, engine, 0))
+}
+
+fn mme_activation(
+    page: Span,
+    signals: u32,
+    descriptor: impl Fn(u32) -> Result<g2cf_mme_desc::Descriptor, g2cf_mme_desc::Error>,
+) -> Result<(Job, Vec<u8>), String> {
+    if page.bytes() != PAGE || !page.address().is_multiple_of(PAGE) || signals != 4 {
         return Err("invalid single-activation MME page".into());
     }
     let mut image = vec![0; PAGE as usize];
@@ -253,7 +260,7 @@ fn mme_page(page: Span, gemm: &Gemm, signals: u32) -> Result<(Job, Vec<u8>), Str
         Ok(())
     };
     for engine in 0..2 {
-        let desc = gemm.descriptor(0, engine, 0).map_err(|e| e.to_string())?;
+        let desc = descriptor(engine).map_err(|e| e.to_string())?;
         let program = packets::mme_program(desc.words()).map_err(|e| e.to_string())?;
         put(engine as usize * 736, &program, 736)?;
     }

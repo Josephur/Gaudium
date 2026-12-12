@@ -2,7 +2,7 @@
 //! in graph order. Each captured row is staged only after the preceding drain.
 use super::super::{
     hot::{selected, Replay},
-    mme_page,
+    mme_activation, mme_page,
 };
 use super::*;
 use g2cf_exec::arena::CACHE_LINE;
@@ -124,11 +124,16 @@ pub(in super::super) fn run(mut replay: Replay<'_>) -> Result<()> {
             return Err(format!("{} changed scratch outside its result", t.node));
         }
     }
+    let fp32 = attention(&mut dev, &mut replay, hbm)?;
     if dev.download(memory.sram)? != replay.sram || dev.transfer_from(hbm)? != replay.hbm {
         return Err("projection replay changed weights or guards".into());
     }
     dev.close()?;
     println!("PASS {} resident and {} HBM-only projections, {values} exact BF16 results and {routes} expert IDs, SRAM and HBM intact",counts[1],counts[0]);
+    if !replay.attention.is_empty() {
+        let (products, tiles, words) = fp32;
+        println!("PASS {} attention nodes, {products} products, {tiles} paired MME activations, {words} exact FP32 words", replay.attention.len());
+    }
     for (name, mut trials) in ["HBM", "SRAM"].into_iter().zip(totals) {
         trials.sort_unstable();
         println!(
@@ -138,6 +143,73 @@ pub(in super::super) fn run(mut replay: Replay<'_>) -> Result<()> {
         );
     }
     Ok(())
+}
+
+// TODO(rusty-bends-overhaul): One full engine pair drains before any page rewrite or reuse of the current tensor planes.
+fn attention(dev: &mut Device, replay: &mut Replay<'_>, hbm: Span) -> Result<(usize, u32, usize)> {
+    let memory = dev.memory();
+    let page = memory.pages.subspan(0, PAGE).map_err(error)?;
+    let mut products = 0;
+    let mut tiles = 0;
+    let mut words = 0;
+    for p in &replay.attention {
+        let b = match p.b {
+            Some(s) => s,
+            None => hbm
+                .subspan(p.offset, p.input[1].len() as u64)
+                .map_err(error)?,
+        };
+        let batch = p.op.bind([p.a, b, p.c])?;
+        for (s, input) in [(Some(p.a), p.input[0]), (p.b, p.input[1])] {
+            if let Some(s) = s {
+                let r = range(memory.sram, s)?;
+                if r.len() != input.len() || !replay.scratch.contains(s) {
+                    return Err("invalid attention input".into());
+                }
+                replay.sram[r].copy_from_slice(input);
+                super::chain::verified(dev, s, input)?;
+            }
+        }
+        let output = range(memory.sram, p.c)?;
+        if !replay.scratch.contains(p.c) || output.len() != p.expected.len() {
+            return Err("invalid attention output".into());
+        }
+        replay.sram[output].copy_from_slice(p.expected);
+        let poison: Vec<_> = p.expected.iter().map(|b| !*b).collect();
+        super::chain::verified(dev, p.c, &poison)?;
+        for gemm in batch {
+            products += 1;
+            for tile in 0..gemm.tile_count() {
+                let (job, image) = mme_activation(page, dev.mme_signals(), |engine| {
+                    gemm.descriptor(tile, engine, 0)
+                })?;
+                super::chain::verified(dev, page, &image)?;
+                dev.queues[0].run(&mut dev.ctx, 1, |ccb, cg| {
+                    ccb.compute(cg.index, cg, std::slice::from_ref(&job))
+                })?;
+                if dev.transfer_from(page)? != image {
+                    return Err("attention program changed".into());
+                }
+                tiles += 1;
+            }
+        }
+        let actual = dev.download(replay.scratch)?;
+        let expected = &replay.sram[range(memory.sram, replay.scratch)?];
+        if actual != expected {
+            let pos = actual.iter().zip(expected).position(|(a, b)| a != b);
+            let dst = range(replay.scratch, p.c)?;
+            let wrong = actual[dst.clone()]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(p.expected.as_chunks::<4>().0)
+                .filter(|(a, b)| a != b)
+                .count();
+            return Err(format!("{} differs at scratch byte {pos:?}, output at {dst:?}, {wrong} of {} FP32 words differ",p.node,p.expected.len()/4));
+        }
+        words += p.expected.len() / 4;
+    }
+    Ok((products, tiles, words))
 }
 
 #[cfg(test)]

@@ -98,9 +98,9 @@ fn print_usage() {
          \x20                                           Requires a new capture, pinned kernels\n\
          \x20                                           and the same lease and SCAL setup as above.\n\
          \x20 gaudium --q4-direct-hot <capture> <model>\n\
-         \x20                                           Check Qwen4 SRAM projections against a hot\n\
-         \x20                                           capture with the same checkpoint and lease.\n\
-         \x20 GAUDIUM_Q4_CAPTURE_HOT                   New private capture of BF16 projection rows\n\
+         \x20                                           Check Qwen4 projections and attention from\n\
+         \x20                                           a capture with the same checkpoint and lease.\n\
+         \x20 GAUDIUM_Q4_CAPTURE_HOT                   Private BF16 rows, KV and FP32 attention data\n\
          \x20                                           for --q4-direct-hot. Use one capture mode.\n\
          \x20 GAUDIUM_Q4_CAPTURE_W12                   New private file for a Qwen4-35B-A3B BF16\n\
          \x20                                           --generate run with Wave MME and no draft.\n\

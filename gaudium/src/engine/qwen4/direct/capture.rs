@@ -68,7 +68,12 @@ impl Capture {
 
     pub(in super::super) fn expose(&self, mut names: Vec<String>) -> Vec<String> {
         if let Some(hot) = &self.hot {
-            names.extend(hot.fields.keys().cloned());
+            names.extend(
+                hot.fields
+                    .iter()
+                    .filter(|(_, f)| !f.kv)
+                    .map(|(n, _)| n.clone()),
+            );
             return names;
         }
         names.extend([ROUTE, INPUT, OUTPUT, ACTIVATION, DOWN_OUTPUT].map(str::to_owned));
@@ -80,13 +85,14 @@ impl Capture {
     pub(in super::super) fn validate(&self, g: &Q4LoadGraphs) -> Result<(), String> {
         let tensors = g.step_g.persistent_tensor_specs();
         if let Some(hot) = &self.hot {
-            for (name, &(ty, size)) in &hot.fields {
+            for (name, f) in &hot.fields {
+                let buffers = if f.kv { &g.plan.kv } else { &g.plan.scratch };
                 if !tensors.iter().any(|(n, t, d, b)| {
                     n == name
-                        && *t == ty
-                        && d.as_slice() == [size / if ty == SynDataType::Bf16 { 2 } else { 4 }, 1]
-                        && *b == size
-                        && g.plan.scratch.get(name) == Some(b)
+                        && *t == f.ty
+                        && *d == f.dims
+                        && *b == f.bytes
+                        && buffers.get(name) == Some(b)
                 }) {
                     return Err(format!("incompatible hot projection tensor {name}"));
                 }
@@ -146,8 +152,8 @@ impl Capture {
         let addr = |name, len| span(&eng.addrs, name, len);
         if let Some(hot) = self.hot {
             let mut payload = Vec::with_capacity(hot.bytes());
-            for (name, &(_, size)) in &hot.fields {
-                let n = size as usize;
+            for (name, f) in &hot.fields {
+                let n = f.bytes as usize;
                 payload.extend_from_slice(&read(addr(name, n)?, n)?);
             }
             hot.validate(&payload)?;
@@ -306,6 +312,9 @@ mod tests {
         )
         .unwrap();
         capture.validate(&graph).unwrap();
+        let kv = graph.plan.kv.remove("L3_ibcache").unwrap();
+        assert!(capture.validate(&graph).is_err());
+        graph.plan.kv.insert("L3_ibcache".into(), kv);
         graph.plan.scratch.remove("L39_rid");
         assert!(capture.validate(&graph).is_err());
     }

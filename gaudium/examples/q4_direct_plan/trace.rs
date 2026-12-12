@@ -151,6 +151,16 @@ fn expert_window(events: &[Event<'_>], carried: Option<Event<'_>>) -> Result<[u6
 
 pub fn report(plan: &DecodePlan, path: &Path) -> Result<()> {
     let mut group = BTreeMap::new();
+    for (name, a) in &plan.attention {
+        let s = &a.shape;
+        group.insert(
+            name.as_str(),
+            format!(
+                "attention M{} K{} N{} B{} {}",
+                s.m, s.k, s.n, s.batch, s.output
+            ),
+        );
+    }
     for (name, s) in &plan.unsupported {
         group.insert(
             name.as_str(),

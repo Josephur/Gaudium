@@ -49,6 +49,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "Scratch {} bytes, free {} bytes",
         p.scratch_bytes, p.remaining
     );
+    let mem = &p.storage;
+    println!(
+        "HBM data {} bytes, weights {}, KV {}, recurrent {} ({} pairs), step I/O {}",
+        mem.bytes(),
+        mem.weights,
+        mem.kv,
+        mem.recurrent,
+        mem.state_pairs(),
+        mem.step_io
+    );
     println!("batch M K N transpose_B output total uncovered");
     for (s, count) in &p.shapes {
         println!(
@@ -71,6 +81,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "{} pairs",
         p.tiles.iter().filter(|t| t.second.is_some()).count()
+    );
+    println!(
+        "{} attention nodes, {} FP32 products",
+        p.attention.len(),
+        p.attention.values().map(|a| a.shape.batch).sum::<u64>()
     );
     if let Err(reason) = p.require_complete() {
         println!("{reason}");
