@@ -1,7 +1,7 @@
 // Unit tests of activation steering's state and numbers (no DOM): node --test ui/test/
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { steerOffered, steerUnavailable, layersLabel, newSteer, applySteer, pressure, targetChance, zScore, afterDose, movedShare, cell, cellHeat, VIEWS,
+import { weightBody, steerOffered, steerUnavailable, layersLabel, newSteer, applySteer, pressure, targetChance, zScore, afterDose, movedShare, cell, cellHeat, VIEWS,
   mapWindow, topMoved, stand, mapGrid, mapAt, verdict, tension, coreUsPerToken, clampDose, doseLabel, doseOf, controlBody, statusWord, steerSnapshot, steerView, STEER_KEEP, MAP_TOKENS, mapRowH, doseMark } from '../js/lib/steer.js';
 import { insightOffered, insightWanted, anyInsight, applyInsight } from '../js/lib/insight.js';
 import { newSegment, applyChunk } from '../js/lib/stream.js';
@@ -412,4 +412,12 @@ test('the prompt frame is the tripwire reading and gives the verdict', () => {
   const h = {};
   applySteer(h, { steer: [frame(0, [[1, 7, 1]])] });
   assert.equal(verdict(h.insight.steer, info).at, 'reply');
+});
+
+test('live weight changes are model-wide and never turn on token readouts', () => {
+  assert.equal(insightWanted({ weight_patch: { available: ['study'] } }, {}), false);
+  assert.deepEqual(weightBody('small', 'study', 0.25), { model: 'small', weights: { name: 'study', strength: 0.25 } });
+  assert.deepEqual(weightBody('small', null), { model: 'small', weights: { name: null } });
+  for (const n of [NaN, Infinity, -1, 1.01]) assert.throws(() => weightBody('small', 'study', n));
+  assert.throws(() => weightBody('', 'study', 1));
 });

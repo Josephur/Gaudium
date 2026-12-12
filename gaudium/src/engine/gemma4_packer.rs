@@ -11,6 +11,9 @@
 //!   global: "proportional", the leading pairs only, the rest `cos 1 / sin 0`).
 //! - Every other matrix is borrowed unchanged from the checkpoint (`Cow::Borrowed`).
 
+#[path = "gemma4_live.rs"]
+pub(crate) mod live;
+
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 

@@ -345,6 +345,10 @@ pub fn serve_lanes_serially(
 /// Common interface of every live Gaudi 2 text-generation engine, so the CLI and the server
 /// dispatch on the model family instead of naming a concrete engine type.
 pub trait GenEngine: Send {
+    /// Exclusive, idle engine only. A device error requires disposal before another request.
+    fn patch_weights(&mut self, _selection: &crate::weight_patch::Selection) -> Result<(), crate::weight_patch::LiveError> {
+        Err(crate::weight_patch::LiveError::Rejected("live weight patches are unavailable on this engine".into()))
+    }
     fn spec(&self) -> &ModelSpec;
     fn max_ctx(&self) -> u64;
     /// Exact 5-category HBM ledger bytes `[weights, kv, state, scratch, workspace]`.
@@ -598,6 +602,9 @@ impl GenEngine for qwen3::Qwen3Engine {
 }
 
 impl GenEngine for gemma4::Gemma4Engine {
+    fn patch_weights(&mut self, selection: &crate::weight_patch::Selection) -> Result<(), crate::weight_patch::LiveError> {
+        self.switch_weights(selection)
+    }
     fn decode_recipes(&self) -> Vec<DecodeRecipe> {
         gemma4::Gemma4Engine::decode_recipes(self)
     }
@@ -927,7 +934,7 @@ pub fn model_spec(model: &std::path::Path) -> Result<ModelSpec, String> {
 pub fn load_engine(cfg: &EngineConfig) -> Result<Box<dyn GenEngine>, String> {
     use crate::core::kv_cache::check_engine_setting_taken;
     let spec = model_spec(&cfg.model_dir)?;
-    if cfg.weight_patch.is_some() {
+    if cfg.weight_patch.is_some() || !cfg.live_patches.is_empty() {
         crate::weight_patch::validate_model(&cfg.model_dir, &spec)?;
         if cfg.fp8_calibrate {
             return Err("--weight-patch cannot be used for calibration".into());

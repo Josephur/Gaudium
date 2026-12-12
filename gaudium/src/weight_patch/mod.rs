@@ -9,10 +9,12 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 pub const FLAG: &str = "--weight-patch";
+pub const LIVE: &str = "--allow-runtime-patch";
 const MAX_FILE: u64 = 64 << 20;
 
 #[derive(Default)]
 pub struct Options {
+    live: BTreeMap<Option<String>, Vec<Arc<Patch>>>,
     files: BTreeMap<Option<String>, Arc<Patch>>,
 }
 
@@ -24,22 +26,28 @@ pub fn options() -> &'static Options {
 
 impl Options {
     pub fn take_one(&mut self, args: &mut Vec<String>) -> Result<bool, String> {
-        if !args.get(1).is_some_and(|s| s == FLAG) {
+        let Some(flag @ (FLAG | LIVE)) = args.get(1).map(String::as_str) else {
             return Ok(false);
-        }
+        };
         let arg = args
             .get(2)
             .filter(|s| !s.starts_with("--") && !s.is_empty())
-            .ok_or_else(|| format!("{FLAG} needs [model id=]<file>"))?;
+            .ok_or_else(|| format!("{flag} needs [model id=]<file>"))?;
         let (id, file) = match arg.split_once('=') {
-            Some(("", _)) | Some((_, "")) => return Err(format!("{FLAG}: empty model id or file")),
+            Some(("", _)) | Some((_, "")) => return Err(format!("{flag}: empty model id or file")),
             Some((id, f)) => (Some(id.to_owned()), f),
             None => (None, arg.as_str()),
         };
-        let patch = Patch::read(Path::new(file)).map_err(|e| format!("{FLAG} {file}: {e}"))?;
-        if self.files.insert(id, Arc::new(patch)).is_some() {
+        let patch = Patch::read(Path::new(file)).map_err(|e| format!("{flag} {file}: {e}"))?;
+        if flag == LIVE {
+            let list = self.live.entry(id).or_default();
+            if list.iter().any(|p| p.name == patch.name) {
+                return Err(format!("{LIVE}: duplicate patch name '{}'", patch.name));
+            }
+            list.push(Arc::new(patch));
+        } else if self.files.insert(id, Arc::new(patch)).is_some() {
             return Err(format!(
-                "{FLAG}: give at most one file per model and one default"
+                "{flag}: give at most one file per model and one default"
             ));
         }
         args.drain(1..=2);
@@ -47,8 +55,11 @@ impl Options {
     }
 
     pub fn install(self, mode: Option<&str>) -> Result<(), String> {
-        if self.files.is_empty() {
+        if self.files.is_empty() && self.live.is_empty() {
             return Ok(());
+        }
+        if !self.live.is_empty() && mode != Some("--serve") {
+            return Err(format!("{LIVE} requires --serve"));
         }
         match mode {
             Some("--serve") => (),
@@ -70,25 +81,33 @@ impl Options {
             .cloned()
     }
 
+    pub fn live_for(&self, id: &str) -> Vec<Arc<Patch>> {
+        self.live
+            .get(&Some(id.to_owned()))
+            .or_else(|| self.live.get(&None))
+            .cloned()
+            .unwrap_or_default()
+    }
+
     pub fn validate_server(
         &self,
         models: &[crate::server::ModelSpecEntry],
         mock: bool,
         build_only: bool,
     ) -> Result<(), String> {
-        if self.files.is_empty() {
+        if self.files.is_empty() && self.live.is_empty() {
             return Ok(());
         }
         if mock || build_only {
-            return Err(format!("{FLAG} requires a real weight load"));
+            return Err("weight patches require a real weight load".into());
         }
-        for id in self.files.keys().flatten() {
+        for id in self.files.keys().chain(self.live.keys()).flatten() {
             if !models.iter().any(|m| m.id == *id) {
-                return Err(format!("{FLAG}: unknown model '{id}'"));
+                return Err(format!("weight patches: unknown model '{id}'"));
             }
         }
         for m in models {
-            if self.for_model(Some(&m.id)).is_some() {
+            if self.for_model(Some(&m.id)).is_some() || !self.live_for(&m.id).is_empty() {
                 validate_model(&m.dir, &crate::engine::model_spec(&m.dir)?)?;
             }
         }
@@ -439,3 +458,37 @@ impl Edit {
 
 #[cfg(test)]
 mod tests;
+
+/// Failure after device I/O begins invalidates the resident engine. A rejected request
+/// leaves its weights unchanged.
+#[derive(Debug)]
+pub enum LiveError {
+    Rejected(String),
+    Device(String),
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Selection {
+    pub name: Option<String>,
+    pub strength: f64,
+}
+
+impl Selection {
+    pub fn parse(body: &J) -> Result<Self, String> {
+        fields(body, &["model", "weights"])?;
+        let w = body.get("weights").ok_or("missing weights")?;
+        fields(w, &["name", "strength"])?;
+        if w.get("name") == Some(&J::Null) && w.get("strength").is_none() {
+            return Ok(Self::default());
+        }
+        let name = string(w, "name")?.to_owned();
+        let strength = w.get("strength").map(scalar).transpose()?.unwrap_or(1.);
+        if !(0.0..=1.0).contains(&strength) {
+            return Err("weight strength must be in [0,1]".into());
+        }
+        Ok(Self {
+            name: Some(name),
+            strength,
+        })
+    }
+}

@@ -279,6 +279,10 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         for every model; <model id>=<file> (repeatable, one per id)
                         gives a model probes of its own, and a model with neither has
                         the mind reader off (/props says why) (docs/mind-reader.md)
+  --allow-runtime-patch <file> | <model id>=<file>
+                        Register a named live weight patch for --serve (repeatable,
+                        Gemma 4 BF16 only). POST /gaudium/patch while idle and
+                        resident to select, adjust or undo. See docs/steering.md.
   --weight-patch <file> | <model id>=<file>
                         Apply gaudium-patch-1 weights before packing or FP8 conversion.
                         Gemma 4 BF16 Safetensors only. One default file, optional

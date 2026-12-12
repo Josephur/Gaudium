@@ -284,6 +284,10 @@ fn print_usage() {
          \x20                       for every model; <model id>=<file> (repeatable, one per id)\n\
          \x20                       gives a model probes of its own, and a model with neither has\n\
          \x20                       the mind reader off (/props says why) (docs/mind-reader.md)\n\
+         \x20 --allow-runtime-patch <file> | <model id>=<file>\n\
+         \x20                       Register a named live weight patch for --serve (repeatable,\n\
+         \x20                       Gemma 4 BF16 only). POST /gaudium/patch while idle and\n\
+         \x20                       resident to select, adjust or undo. See docs/steering.md.\n\
          \x20 --weight-patch <file> | <model id>=<file>\n\
          \x20                       Apply gaudium-patch-1 weights before packing or FP8 conversion.\n\
          \x20                       Gemma 4 BF16 Safetensors only. One default file, optional\n\

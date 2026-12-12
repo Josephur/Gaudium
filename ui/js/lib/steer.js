@@ -317,3 +317,12 @@ export function steerView(streaming, saved, offered) {
   if (saved && saved.info && Array.isArray(saved.info.layers) && saved.info.layers.length) return { st: saved, info: saved.info };
   return { st: null, info: offered };
 }
+
+// A weight change always addresses the model on screen. Keep it separate from the
+// per-request activation control, even on a server that offers both.
+export function weightBody(model, name, strength) {
+  if (!model) throw new Error('Select a model first.');
+  if (name === null) return { model, weights: { name: null } };
+  if (!name || !Number.isFinite(strength) || strength < 0 || strength > 1) throw new Error('Choose a patch and strength between 0 and 1.');
+  return { model, weights: { name, strength } };
+}
