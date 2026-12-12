@@ -67,6 +67,9 @@ const STAGE_BUF_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct Qwen3Config {
+    /// Host prefix-store reservation carried into the PLE placement plan.
+    pub prefix_ram_reservation: Option<u64>,
+    pub ple_tier: Option<crate::engine::qwen4_ple_tier::PleTier>,
     pub model_dir: PathBuf,
     pub kernels_dir: PathBuf,
     pub max_ctx: u64,
@@ -169,6 +172,8 @@ pub struct Qwen3Config {
 impl Qwen3Config {
     pub fn new(model_dir: PathBuf, kernels_dir: PathBuf) -> Self {
         Self {
+            prefix_ram_reservation: None,
+            ple_tier: None,
             model_dir,
             kernels_dir,
             max_ctx: KV_CHUNK,

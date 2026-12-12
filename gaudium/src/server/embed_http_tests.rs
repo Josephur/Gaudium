@@ -159,6 +159,7 @@ fn build_embed_harness(
         tls_key: None,
         tls_http: crate::core::listener::PlainHttpMode::LsHttpRedirect,
         hsts_max_age: 0,
+        ple_tier: None,
         cache_ram_bytes: None,
         parallel,
         max_choices: DEFAULT_MAX_CHOICES,

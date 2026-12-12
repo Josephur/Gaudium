@@ -16,6 +16,17 @@ use crate::verified::{
     LnPrefillErr, SessionMove,
 };
 
+/// Splits a slot-prefixed tensor name `s{j}_<rest>` into `(j, rest)`.
+pub fn slot_bound(name: &str) -> Option<(usize, &str)> {
+    let rest = name.strip_prefix('s')?;
+    let sep = rest.find('_')?;
+    if sep == 0 {
+        return None;
+    }
+    let j: usize = rest[..sep].parse().ok()?;
+    Some((j, &rest[sep + 1..]))
+}
+
 /// What a free lane offers a request (routing).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Offer {

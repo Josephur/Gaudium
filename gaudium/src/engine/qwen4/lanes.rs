@@ -57,16 +57,7 @@ const LAUNCH_CACHE: usize = 128;
 /// Alignment unit for scalar IO buffers in device memory.
 pub(super) const IO_SCALAR: u64 = 256;
 
-/// Splits a slot-prefixed tensor name `s{j}_<rest>` into `(j, rest)`.
-pub fn slot_bound(name: &str) -> Option<(usize, &str)> {
-    let rest = name.strip_prefix('s')?;
-    let sep = rest.find('_')?;
-    if sep == 0 {
-        return None;
-    }
-    let j: usize = rest[..sep].parse().ok()?;
-    Some((j, &rest[sep + 1..]))
-}
+pub use crate::core::lanes::slot_bound;
 
 fn is_q4_slot_bound_rest(rest: &str) -> bool {
     matches!(
@@ -1626,6 +1617,9 @@ fn fail_device_start<T>(
     out: &mut dyn FnMut(LaneOut),
     err: String,
 ) -> Result<Option<T>, String> {
+    if let Some(p) = eng.ple.as_mut() {
+        p.invalidate();
+    }
     let sync_res = eng.dev.sync_all().map_err(|se| se.to_string());
     // Record drain/poison state before invoking caller callbacks so an unwinding callback cannot
     // observe an unpoisoned engine.
@@ -2207,6 +2201,9 @@ fn end_lane(eng: &mut Qwen4Engine, lane: usize, mut run: Run) {
             "done"
         });
     }
+    if let Some(p) = &eng.ple {
+        p.log_stats();
+    }
     run.report_steps();
     let ev = done_event(Ok(report), eng, run.exclusive);
     (run.out)(ev);
@@ -2445,82 +2442,27 @@ fn prepare(
 fn upload_batched_inputs(
     dev: &HpuDevice,
     stage_io: &mut PinnedBuf,
-    ple: Option<&super::HostPle>,
+    ple: Option<&mut super::HostPle>,
     act_addr: &BTreeMap<String, u64>,
     slot_inputs: &[(&[i32], Option<&PleContext>)],
     extra_xfers: Vec<(usize, usize, u64)>,
-    mut off: usize,
+    off: usize,
 ) -> Result<(), String> {
-    let mut xfers = extra_xfers;
-    if let Some(ple) = ple {
-        let mut total_rows = 0u64;
-        for &(toks, _) in slot_inputs {
-            let nrows = u64::try_from(toks.len())
-                .map_err(|_| "qwen4 lanes: PLE slot row count overflow".to_string())?;
-            total_rows = crate::core::qwen4::ple_prefix_add(total_rows, nrows)
-                .ok_or("qwen4 lanes: PLE total row count overflow")?;
-        }
-        let ple_dim = ple.dim as u64;
-        let total_bytes_u64 = crate::core::qwen4::ple_batch_bytes(total_rows, ple_dim)
-            .ok_or("qwen4 lanes: PLE batch byte size overflow")?;
-        let total_bytes = usize::try_from(total_bytes_u64)
-            .map_err(|_| "qwen4 lanes: PLE batch byte size exceeds host usize".to_string())?;
-        let align_u64 = u64::try_from(super::IO_ALIGN)
-            .map_err(|_| "qwen4 lanes: IO_ALIGN overflow".to_string())?;
-        let buf = stage_io.as_mut_slice();
-        let buf_len_u64 = u64::try_from(buf.len())
-            .map_err(|_| "qwen4 lanes: staging buffer length exceeds u64".to_string())?;
-        for (l, table) in &ple.tables {
-            let addr = act_addr[&format!("L{l}_ple_emb")];
-            let off_u64 = u64::try_from(off)
-                .map_err(|_| "qwen4 lanes: PLE staging offset overflow".to_string())?;
-            if !crate::core::qwen4::ple_stage_fits(
-                off_u64,
-                total_bytes_u64,
-                align_u64,
-                buf_len_u64,
-            ) {
-                return Err(format!(
-                    "qwen4 lanes: PLE step inputs at offset {off} (+ {total_bytes} bytes aligned to {align_u64}) exceed stage buffer capacity {}",
-                    buf.len()
-                ));
-            }
-            let mut prefix_rows = 0u64;
-            for &(toks, ctx_opt) in slot_inputs {
-                let ctx = ctx_opt.ok_or("qwen4 lanes: missing PleContext on PLE lane")?;
-                let nrows = u64::try_from(toks.len())
-                    .map_err(|_| "qwen4 lanes: PLE slot row count overflow".to_string())?;
-                let slot_off_u64 = crate::core::qwen4::ple_slot_off(prefix_rows, ple_dim)
-                    .ok_or("qwen4 lanes: PLE slot offset overflow")?;
-                let slot_off = usize::try_from(slot_off_u64)
-                    .map_err(|_| "qwen4 lanes: PLE slot offset exceeds host usize".to_string())?;
-                let slot_bytes_u64 = crate::core::qwen4::ple_batch_bytes(nrows, ple_dim)
-                    .ok_or("qwen4 lanes: PLE slot byte size overflow")?;
-                let slot_bytes = usize::try_from(slot_bytes_u64)
-                    .map_err(|_| "qwen4 lanes: PLE slot byte size exceeds host usize".to_string())?;
-                let slice_start = off
-                    .checked_add(slot_off)
-                    .ok_or("qwen4 lanes: PLE slice start overflow")?;
-                let slice_end = slice_start
-                    .checked_add(slot_bytes)
-                    .ok_or("qwen4 lanes: PLE slice end overflow")?;
-                let dst = buf
-                    .get_mut(slice_start..slice_end)
-                    .ok_or_else(|| "qwen4 lanes: PLE slice out of staging bounds".to_string())?;
-                table.lookup_bf16_bytes(ctx, toks, dst)?;
-                prefix_rows = crate::core::qwen4::ple_prefix_add(prefix_rows, nrows)
-                    .ok_or("qwen4 lanes: PLE prefix row count overflow")?;
-            }
-            xfers.push((off, total_bytes, addr));
-            off = crate::core::qwen4::ple_stage_next_off(off_u64, total_bytes_u64, align_u64)
-                .and_then(|v| usize::try_from(v).ok())
-                .ok_or("qwen4 lanes: PLE staging offset overflow")?;
-        }
+    if let Some(p) = ple {
+        let inputs = slot_inputs
+            .iter()
+            .map(|&(ids, c)| Ok((ids, c.ok_or("missing PLE context on batched lane")?)))
+            .collect::<Result<Vec<_>, String>>()?;
+        let t = inputs.iter().map(|(ids, _)| ids.len() as u64).sum();
+        let outputs = p
+            .tables
+            .iter()
+            .map(|(l, _)| act_addr[&format!("L{l}_ple_emb")])
+            .collect::<Vec<_>>();
+        let rows = p.prepare_rows(&inputs)?;
+        return p.upload_rows(dev, stage_io, off, extra_xfers, &rows, &outputs, t);
     }
-    if xfers.is_empty() {
-        return Ok(());
-    }
-    dev.enqueue_h2d_compute_batch(stage_io, &xfers)
+    dev.enqueue_h2d_compute_batch(stage_io, &extra_xfers)
         .map_err(|e| format!("qwen4 lanes: enqueue batched step inputs H2D: {e}"))
 }
 
@@ -2623,7 +2565,7 @@ fn step_k0(
     upload_batched_inputs(
         &eng.dev,
         &mut eng.stage_io,
-        eng.ple.as_ref(),
+        eng.ple.as_mut(),
         &act_addr,
         &ple_slots,
         xfers,
@@ -2960,7 +2902,7 @@ fn spec_launch(
         upload_batched_inputs(
             &eng.dev,
             &mut eng.stage_io,
-            eng.ple.as_ref(),
+            eng.ple.as_mut(),
             &act_addr,
             &ple_slots,
             Vec::new(),
@@ -3646,6 +3588,9 @@ pub(super) fn serve(eng: &mut Qwen4Engine, feed: &mut dyn LaneFeed) -> Result<()
     let mut res = match loop_res {
         Ok(r) => r,
         Err(panic) => {
+            if let Some(p) = eng.ple.as_mut() {
+                p.invalidate();
+            }
             let drain_ok = eng.dev.sync_all().is_ok() && !eng.dev.is_undrained();
             eng.drain_failed = crate::core::qwen4::drain_poison_next(eng.is_poisoned(), drain_ok);
             if eng.drain_failed {
@@ -3668,6 +3613,9 @@ pub(super) fn serve(eng: &mut Qwen4Engine, feed: &mut dyn LaneFeed) -> Result<()
         }
     }
     if let Err(e) = &res {
+        if let Some(p) = eng.ple.as_mut() {
+            p.invalidate();
+        }
         let sync_res = eng.dev.sync_all().map_err(|se| se.to_string());
         // Record drain/poison state before invoking caller callbacks so an unwinding callback cannot
         // observe an unpoisoned engine.
@@ -4457,6 +4405,34 @@ mod tests {
                     assert_eq!(sp.contains_key("sp_gate0"), has_gate);
                 }
                 assert_eq!(arena.used(), lay.fixed_io_bytes + lay.spec_step_io_bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn fp8_k0_lanes_bind_calibration_from_the_solo_weight_pool() {
+        let mut spec = spec_35b_mtp();
+        spec.fp8_weights = true;
+        spec.fp8_moe_experts = true;
+        let mut family = test_family(true, None, vec![], false);
+        for wave in [false, true] {
+            family.mme_wave = wave;
+            let (plan, _, _, _) = plan_family_specs(&spec, KV_CHUNK, 1, 2, &family, true);
+            for b in [1, 2] {
+                for sampled in [false, true] {
+                    let graph = family.graph(&spec, KV_CHUNK, &(Q4StepKind::K0 { b, sampled }, 1), &[]);
+                    let bound: BTreeSet<_> = graph.persistent_tensor_specs().into_iter()
+                        .map(|(name, _, _, _)| name)
+                        .filter(|name| crate::engine::fp8_graph::site_of_cast_scale(name).is_some())
+                        .collect();
+                    assert!(bound.contains("L3_core_cs"), "B={b}, sampled={sampled}, wave={wave}");
+                    for name in bound {
+                        assert!(
+                            plan.weights.contains_key(&name),
+                            "missing shared FP8 binding {name}, B={b}, sampled={sampled}, wave={wave}"
+                        );
+                    }
+                }
             }
         }
     }

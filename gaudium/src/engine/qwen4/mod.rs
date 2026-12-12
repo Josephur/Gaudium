@@ -18,8 +18,8 @@
 //! - **Device memory** is planned from the persistent tensors of every recipe before anything is
 //!   allocated, checked against the card in the verified ledger, allocated in four arenas and
 //!   sealed with the shared workspace.
-//! - **PLE rows** are looked up on the host (positioned reads of the checkpoint shards) and copied
-//!   in with the step's ids and cursor.
+//! - **PLE** computes checkpoint row IDs on the host. Each step supplies host rows or gathers
+//!   HBM slots on the compute stream according to the configured placement.
 //! - **Speculative decoding** (`--draft-model` with a DFlash2 drafter): each prefill tile also
 //!   averages the four residual streams of every tapped layer into the drafter's tap rows and runs
 //!   the drafter's context pass. Decode is the drafter's first block, then one launch per step
@@ -61,9 +61,11 @@ use crate::verified::HbmCat;
 pub mod graphs;
 pub mod insight;
 pub mod lanes;
+mod ple_storage;
 pub mod mtp;
 pub mod packer;
 mod prof;
+use crate::engine::qwen4_ple_cache::Batch as PleBatch;
 mod readout;
 pub mod ref_twin;
 mod vision;
@@ -223,7 +225,11 @@ pub(super) enum BufKind {
 }
 
 pub(super) fn classify(name: &str) -> BufKind {
-    if is_q4_weight_or_table(name) || is_drafter_table(name) || mtp::is_q4_mtp_weight(name) {
+    if name.ends_with("_ahc_W_dn_inj")
+        || is_q4_weight_or_table(name)
+        || is_drafter_table(name)
+        || mtp::is_q4_mtp_weight(name)
+    {
         return BufKind::Weight;
     }
     if dflash2::is_drafter_kv(name) || mtp::is_q4_mtp_kv(name) {
@@ -356,6 +362,10 @@ const LAUNCH_BOUND: [&str; 5] = ["R_last", "R_in", "R_out", "ple_emb", "tap_out"
 
 impl Q4Plan {
     fn add(&mut self, name: &str, bytes: u64) {
+        // The packed attention projection is a view of two checkpoint weights.
+        if name.ends_with("_ahc_W_dn_inj") {
+            return;
+        }
         match classify(name) {
             BufKind::Weight => grow(&mut self.weights, name, bytes),
             BufKind::Kv => grow(&mut self.kv, name, bytes),
@@ -1571,6 +1581,8 @@ impl TileRecipes {
 
 /// The host side of the n-gram embedding: one table per PLE layer.
 pub(super) struct HostPle {
+    tiers: Vec<ple_storage::Tier>,
+    verbose: bool,
     pub cfg: PleConfig,
     /// `(decoder layer, table)`, in layer order.
     pub tables: Vec<(usize, Qwen4Ple)>,
@@ -1605,7 +1617,13 @@ impl HostPle {
             tables.push((l, Qwen4Ple::open(dir, store, prefix, &cfg, idx)?));
         }
         let dim = cfg.ple_embed_dim as usize;
-        Ok(Some(Self { cfg, tables, dim }))
+        Ok(Some(Self {
+            cfg,
+            tables,
+            dim,
+            tiers: Vec::new(),
+            verbose: false,
+        }))
     }
 }
 
@@ -1639,6 +1657,24 @@ impl Addrs {
     ) -> Result<Self, String> {
         let mut a = Self::default();
         for (name, &b) in &plan.weights {
+            if a.weights.contains_key(name) {
+                continue;
+            }
+            if let Some(layer) = name.strip_suffix("_ahc_W_dn") {
+                let inj = format!("{layer}_ahc_W_inj");
+                if let Some(&tail) = plan.weights.get(&inj) {
+                    if b.is_multiple_of(crate::verified::ikh_buf_unit()) {
+                        // TODO(rusty-bends-overhaul): the two aligned weights exactly partition the packed view.
+                        let bytes = b.checked_add(tail).ok_or("packed HC weight size overflow")?;
+                        let base = alloc(0, bytes)?;
+                        let tail_addr = base.checked_add(b).ok_or("packed HC weight address overflow")?;
+                        a.weights.insert(name.clone(), base);
+                        a.weights.insert(inj, tail_addr);
+                        a.weights.insert(format!("{layer}_ahc_W_dn_inj"), base);
+                        continue;
+                    }
+                }
+            }
             a.weights.insert(name.clone(), alloc(0, b)?);
         }
         for (name, &b) in &plan.kv {
@@ -2047,6 +2083,9 @@ pub struct Qwen4Engine {
 
 impl Drop for Qwen4Engine {
     fn drop(&mut self) {
+        if let Some(p) = self.ple.as_ref() {
+            p.log_stats();
+        }
         let drain_ok = self.dev.sync_all().is_ok() && !self.dev.is_undrained();
         self.drain_failed = crate::core::qwen4::drain_poison_next(self.drain_failed, drain_ok);
         if !self.drain_failed {
@@ -2400,6 +2439,7 @@ fn launch_verdict(
     slack: u64,
     card_bytes: u64,
     ws_cached: u64,
+    ple_required: u64,
 ) -> Result<crate::engine::LaunchCheck, String> {
     use crate::engine::LaunchCheck;
     let over = || "qwen4 minimum HBM plan overflows u64".to_owned();
@@ -2417,12 +2457,18 @@ fn launch_verdict(
     let per_lane =
         crate::core::qwen4::lane_per_lane_bytes(target_kv, state, drafter_kv).ok_or_else(over)?;
     let shared_min =
-        crate::core::qwen4::lane_shared_bytes(weights, scratch, 0, ws_min).ok_or_else(over)?;
-    let card_usable = card_bytes.saturating_sub(HBM_HEADROOM_BYTES);
+        crate::core::qwen4::lane_shared_bytes(weights, scratch, ple_required, ws_min).ok_or_else(over)?;
+    let reserve = if ple_required > 0 {
+        (2u64 << 30).saturating_add(crate::prefix_park::config().map_or(0, |c| c.bytes))
+    } else {
+        HBM_HEADROOM_BYTES
+    };
+    let card_usable = card_bytes.saturating_sub(reserve);
+    let ple_note = if ple_required > 0 { format!(" + PLE {:.3}", gib(ple_required)) } else { String::new() };
     let lanes_bytes = n_lanes.checked_mul(per_lane).ok_or_else(over)?;
     let total_min = crate::core::qwen4::lane_plan_total(n_lanes, per_lane, shared_min).ok_or_else(over)?;
     let plan_line = format!(
-        "at least {:.2} GiB = weights {:.2} + {n_lanes} x {:.2} per lane (kv {:.2}, state {:.2}) + activations {:.2} + workspace {:.2}{ws_note}",
+        "at least {:.2} GiB = weights {:.2} + {n_lanes} x {:.2} per lane (kv {:.2}, state {:.2}) + activations {:.2} + workspace {:.2}{ws_note}{ple_note}",
         gib(total_min),
         gib(weights),
         gib(per_lane),
@@ -2458,7 +2504,7 @@ fn launch_verdict(
         "Qwen4Engine: context {max_ctx} ({lmax} positions) x {n_lanes} lanes plans {plan_line}, and the card has {:.2} GiB usable HBM ({:.2} GiB in all - {:.2} GiB headroom): short by at least {:.2} GiB ({shortfall} bytes); {hint}",
         gib(card_usable),
         gib(card_bytes),
-        gib(HBM_HEADROOM_BYTES),
+        gib(reserve),
         gib(shortfall),
     )))
 }
@@ -2487,7 +2533,7 @@ pub(super) struct PrefillRun {
     sync_ms: f64,
     last: (u64, u64),
     tiles_done: Vec<(u64, u64)>,
-    ple_bufs: Vec<Vec<u8>>,
+    ple_bufs: Vec<PleBatch>,
 }
 
 impl PrefillRun {
@@ -2644,7 +2690,7 @@ impl Qwen4Engine {
             .map_err(|e| format!("open safetensors in {}: {e}", cfg.model_dir.display()))?;
         let root = parse_json(&cfg_text).map_err(|e| format!("parse config.json: {e}"))?;
         let text_cfg = root.get("text_config").unwrap_or(&root);
-        let ple = HostPle::open(&cfg.model_dir, &store, text_cfg, &ple_layers, spec.n_layers)?;
+        let mut ple = HostPle::open(&cfg.model_dir, &store, text_cfg, &ple_layers, spec.n_layers)?;
 
         // kernels and their fingerprints, before SynapseAI is loaded
         let kenv = KernelEnv::configure_from_dir(&cfg.kernels_dir)?;
@@ -2893,6 +2939,8 @@ impl Qwen4Engine {
                 path.display()
             ));
         }
+        let gather_max = prefill_tile.max(max_decode_t);
+        let required_ple = ple.as_ref().map_or(Ok(0), |p| p.minimum_device_bytes(cfg, gather_max))?;
         if let Some(Some(card_bytes)) = launch {
             let Q4LoadGraphs {
                 head_g,
@@ -2929,6 +2977,7 @@ impl Qwen4Engine {
                 slack,
                 card_bytes,
                 ws_cached,
+                required_ple,
             )
             .map(Q4Done::Launch);
         }
@@ -3305,7 +3354,7 @@ impl Qwen4Engine {
         } else {
             None
         };
-        let mem_report = plan.mem_report_with_lanes(
+        let mut mem_report = plan.mem_report_with_lanes(
             ws_bytes,
             df2.is_some() || mtp_cfg.is_some(),
             model_name,
@@ -3345,6 +3394,12 @@ impl Qwen4Engine {
         );
         let Some(dev_ref) = dev_slot.as_ref() else {
             eprintln!("[gaudium] {plan_line}");
+            if ple.is_some() {
+                eprintln!("[gaudium] PLE requires at least {:.3} GiB HBM; placement resolves against free HBM and host memory at load", gib(required_ple));
+                if required_ple > 0 {
+                    mem_report.add(HbmCat::CatOther, "PLE", "required table and gather inputs", required_ple);
+                }
+            }
             if mem_report_ok {
                 mem_report.log_plan();
             }
@@ -3354,9 +3409,6 @@ impl Qwen4Engine {
             );
             return Ok(Q4Done::Planned);
         };
-        if cfg.verbose && mem_report_ok {
-            mem_report.log_plan();
-        }
         let (free_hbm, _) = dev_ref
             .memory_info()
             .map_err(|e| format!("query HBM info: {e}"))?;
@@ -3383,10 +3435,15 @@ impl Qwen4Engine {
                 gib(shortfall),
             ));
         }
-        if cfg.verbose {
-            eprintln!("[gaudium] {plan_line} fits ({:.2} GiB free)", gib(free_hbm));
-        }
-
+        let park = crate::prefix_park::config().map_or(0, |c| c.bytes);
+        let spare = free_hbm
+            .saturating_sub(total)
+            .saturating_sub(2 << 30)
+            .saturating_sub(park);
+        let ple_device_bytes = match ple.as_mut() {
+            Some(p) => p.resolve_tiers(cfg, spare, gather_max)?,
+            None => 0,
+        };
         // ---- allocate, seal ----
         let dev = dev_slot.as_mut().expect("device opened");
         let mut arenas = vec![
@@ -3404,6 +3461,41 @@ impl Qwen4Engine {
                 dev.alloc_arena(lane_other_bytes.max(256), HbmCat::CatOther, "q4_lanes")
                     .map_err(|e| format!("alloc batched lanes arena: {e}"))?,
             );
+        }
+        let zero_arena_end = arenas.len();
+        if let Some(p) = ple.as_mut() {
+            if ple_device_bytes > 0 {
+                let mut arena = dev
+                    .alloc_arena(ple_device_bytes, HbmCat::CatOther, "q4_ple")
+                    .map_err(|e| format!("allocate PLE table and gather inputs: {e}"))?;
+                let mut widths: BTreeSet<_> = Q4_TILE_LADDER
+                    .iter()
+                    .copied()
+                    .filter(|&t| t <= prefill_tile)
+                    .collect();
+                widths.extend(1..=max_decode_t);
+                p.bind_tiers(
+                    suballoc(&mut arena, ple_device_bytes)?,
+                    &widths,
+                    &kenv,
+                    &compile,
+                )?;
+                mem_report.add(
+                    HbmCat::CatOther,
+                    "PLE",
+                    "row table and gather inputs",
+                    ple_device_bytes,
+                );
+                ledger.record(HbmCat::CatOther, ple_device_bytes);
+                arenas.push(arena);
+            }
+        }
+        if cfg.verbose {
+            eprintln!("[gaudium] {plan_line}; PLE table and gather inputs {:.3} GiB; total {:.3} GiB ({:.2} GiB free)",
+                gib(ple_device_bytes), gib(total + ple_device_bytes), gib(free_hbm));
+            if mem_report_ok {
+                mem_report.log_plan();
+            }
         }
         let mut addrs =
             Addrs::assign(&plan, &mut |arena, bytes| suballoc(&mut arenas[arena], bytes))?;
@@ -3485,8 +3577,8 @@ impl Qwen4Engine {
             };
             let (rope_c, rope_s) = q4p.build_rope_tables(lmax as usize);
             let mut uploaded = 0u64;
-            for (name, &addr) in &addrs.weights {
-                let want = plan.weights[name];
+            for (name, &want) in &plan.weights {
+                let addr = addrs.weights[name];
                 let data: std::borrow::Cow<'_, [u8]> = match name.as_str() {
                     "rope_c" => std::borrow::Cow::Borrowed(&rope_c[..]),
                     "rope_s" => std::borrow::Cow::Borrowed(&rope_s[..]),
@@ -3536,7 +3628,8 @@ impl Qwen4Engine {
                     v.upload_weights(dev, &store, stage.as_mut().expect("staging buffer"))?;
             }
             // caches, state and activations start as zeros (no stale NaN is ever read)
-            for arena in &arenas[1..] {
+            // Every valid PLE slot and gather input is initialized before its first read.
+            for arena in &arenas[1..zero_arena_end] {
                 dev.zero_hbm_compute(arena.base(), arena.used() & !3)
                     .map_err(|e| format!("zero HBM arena: {e}"))?;
             }
@@ -3741,12 +3834,24 @@ impl Qwen4Engine {
                 max_ple_slots,
                 prefill_stage_io,
             )?;
+            let extra = if ple_device_bytes == 0 {
+                0
+            } else {
+                ple.as_ref().map_or(0, |p| {
+                    p.tables.len()
+                        * (gather_max as usize * p.cfg.ngram_heads() as usize * 4 + IO_ALIGN)
+                })
+            };
             let stage_io = dev
-                .alloc_pinned(stage_bytes)
+                .alloc_pinned(
+                    stage_bytes
+                        .checked_add(extra)
+                        .ok_or("PLE staging size overflow")?,
+                )
                 .map_err(|e| format!("alloc pinned IO buffer: {e}"))?;
             Ok((decode_launches, stage_io))
         })();
-        let (decode_launches, stage_io) = match init_res {
+        let (decode_launches, mut stage_io) = match init_res {
             Ok(v) => v,
             Err(e) => {
                 if dev.is_undrained() || dev.sync_all().is_err() {
@@ -3785,6 +3890,11 @@ impl Qwen4Engine {
             }
         };
 
+        drop(store);
+        if let Some(p) = ple.as_mut() {
+            live.set_phase("loading", "loading PLE storage");
+            p.start_tiers(cfg, dev, &mut stage_io)?;
+        }
         full_tile.ensure_prepared_for(
             0,
             nch.min(Q4_QSA_CHUNKED_MAX_CHUNKS),
@@ -3965,6 +4075,9 @@ impl Qwen4Engine {
     pub(super) fn preserve_resources_for_teardown(&mut self) {
         self.dev.mark_undrained();
         self.stage_io.leak_for_device_teardown();
+        if let Some(p) = self.ple.as_mut() {
+            p.preserve_gathers();
+        }
         if let Some(v) = self.vision.as_mut() {
             v.preserve_for_teardown();
         }
@@ -3988,6 +4101,9 @@ impl Qwen4Engine {
         context: &str,
         sync_res: Result<(), crate::synapse::ffi::SynapseError>,
     ) -> Result<(), String> {
+        if let Some(p) = self.ple.as_mut() {
+            p.invalidate();
+        }
         let drain_ok = sync_res.is_ok() && !self.dev.is_undrained();
         self.drain_failed = crate::core::qwen4::drain_poison_next(self.drain_failed, drain_ok);
         if self.drain_failed {
@@ -4177,15 +4293,13 @@ impl Qwen4Engine {
         Ok(())
     }
 
-    /// Stages `tokens`, `pos`, optional `extra` (`(&[i32], addr)` slices such as `a_in`,
-    /// `ctx_cursor` or `mtp_ctx_ids`) and every PLE layer's n-gram rows directly into `stage_io`,
-    /// then sends them in one batched H2D copy. Advances `ctx` past `tokens` when `advance_ctx` is true.
+    /// Enqueue scalar inputs and the prefetched PLE rows, then gather any HBM slots.
     fn upload_step_inputs_prefetched(
         &mut self,
         tokens: &[i32],
         pos: u64,
         extra: &[(&[i32], u64)],
-        prefetched_ple: &[Vec<u8>],
+        prefetched_ple: &[PleBatch],
     ) -> Result<f64, String> {
         let ids_addr = self.addrs.scratch("ids")?;
         let cur_addr = self.addrs.scratch("cursor")?;
@@ -4221,34 +4335,36 @@ impl Qwen4Engine {
         for &(vals, addr) in extra {
             push_i32s(vals, addr)?;
         }
-        for (bytes, &addr) in prefetched_ple.iter().zip(&ple_addrs) {
-            let nbytes = bytes.len();
-            let end = off + nbytes;
-            if end > buf.len() {
-                return Err(format!(
-                    "qwen4: step inputs need {end} bytes, the IO buffer holds {}",
-                    buf.len()
-                ));
-            }
-            buf[off..end].copy_from_slice(bytes);
-            xfers.push((off, nbytes, addr));
-            off = end.div_ceil(IO_ALIGN) * IO_ALIGN;
-        }
         let t_h2d = Instant::now();
-        self.dev
-            .copy_h2d_pinned_batch_sync(&self.stage_io, &xfers)
-            .map_err(|e| format!("qwen4: copy step inputs: {e}"))?;
+        if let Some(p) = self.ple.as_ref() {
+            p.upload_rows(
+                &self.dev,
+                &mut self.stage_io,
+                off,
+                xfers,
+                prefetched_ple,
+                &ple_addrs,
+                tokens.len() as u64,
+            )?;
+        } else {
+            self.dev
+                .copy_h2d_pinned_batch_sync(&self.stage_io, &xfers)
+                .map_err(|e| format!("qwen4: copy step inputs: {e}"))?;
+        }
         Ok(t_h2d.elapsed().as_secs_f64() * 1000.0)
     }
 
-    fn upload_step_inputs_timed(
+    /// The verify kernel reads these inputs on the compute stream. Its D2H results reuse
+    /// the same staging memory later on that stream. The decode loop drains it before
+    /// inspecting results or writing the next batch, including on a request error.
+    // TODO(rusty-bends-overhaul): reuse the pinned bytes only after compute drains or poisons them.
+    fn enqueue_verify_inputs(
         &mut self,
         tokens: &[i32],
         pos: u64,
-        extra: &[(&[i32], u64)],
-        ctx: &mut Option<PleContext>,
-        advance_ctx: bool,
-    ) -> Result<(f64, f64), String> {
+        accepted_row: i32,
+        ctx: Option<&PleContext>,
+    ) -> Result<(), String> {
         let ids_addr = self.addrs.scratch("ids")?;
         let cur_addr = self.addrs.scratch("cursor")?;
         let ple_addrs: Vec<u64> = match &self.ple {
@@ -4259,9 +4375,10 @@ impl Qwen4Engine {
                 .collect::<Result<_, _>>()?,
             None => Vec::new(),
         };
+        let accepted_addr = self.addrs.scratch("a_in")?;
         let buf = self.stage_io.as_mut_slice();
         let mut off = 0usize;
-        let mut xfers = Vec::with_capacity(2 + extra.len() + ple_addrs.len());
+        let mut xfers = Vec::with_capacity(3 + ple_addrs.len());
         let mut push_i32s = |vals: &[i32], addr: u64| -> Result<(), String> {
             let n = vals.len() * 4;
             let end = off + n;
@@ -4280,47 +4397,22 @@ impl Qwen4Engine {
         };
         push_i32s(tokens, ids_addr)?;
         push_i32s(&[pos as i32], cur_addr)?;
-        for &(vals, addr) in extra {
-            push_i32s(vals, addr)?;
+        push_i32s(&[accepted_row], accepted_addr)?;
+        if let (Some(p), Some(c)) = (&mut self.ple, ctx) {
+            let rows = p.prepare_rows(&[(tokens, c)])?;
+            return p.upload_rows(
+                &self.dev,
+                &mut self.stage_io,
+                off,
+                xfers,
+                &rows,
+                &ple_addrs,
+                tokens.len() as u64,
+            );
         }
-        let t_ple = Instant::now();
-        if let (Some(p), Some(c)) = (&self.ple, ctx.as_mut()) {
-            let nbytes = tokens.len() * p.dim * 2;
-            for ((_, table), &addr) in p.tables.iter().zip(&ple_addrs) {
-                let end = off + nbytes;
-                if end > buf.len() {
-                    return Err(format!(
-                        "qwen4: step inputs need {end} bytes, the IO buffer holds {}",
-                        buf.len()
-                    ));
-                }
-                table.lookup_bf16_bytes(c, tokens, &mut buf[off..end])?;
-                xfers.push((off, nbytes, addr));
-                off = end.div_ceil(IO_ALIGN) * IO_ALIGN;
-            }
-            if advance_ctx {
-                c.advance(tokens);
-            }
-        }
-        let ple_ms = t_ple.elapsed().as_secs_f64() * 1000.0;
-        let t_h2d = Instant::now();
         self.dev
-            .copy_h2d_pinned_batch_sync(&self.stage_io, &xfers)
-            .map_err(|e| format!("qwen4: copy step inputs: {e}"))?;
-        let h2d_ms = t_h2d.elapsed().as_secs_f64() * 1000.0;
-        Ok((ple_ms, h2d_ms))
-    }
-
-    fn upload_step_inputs(
-        &mut self,
-        tokens: &[i32],
-        pos: u64,
-        extra: &[(&[i32], u64)],
-        ctx: &mut Option<PleContext>,
-        advance_ctx: bool,
-    ) -> Result<(), String> {
-        let _ = self.upload_step_inputs_timed(tokens, pos, extra, ctx, advance_ctx)?;
-        Ok(())
+            .enqueue_h2d_compute_batch(&self.stage_io, &xfers)
+            .map_err(|e| format!("qwen4: enqueue verify inputs: {e}"))
     }
 
     fn launch(&self, r: &CompiledRecipe, map: &BTreeMap<String, u64>) -> Result<(), String> {
@@ -4525,10 +4617,7 @@ impl Qwen4Engine {
                 }
             }
         }
-        let ple_bufs: Vec<Vec<u8>> = match &self.ple {
-            Some(p) => p.tables.iter().map(|_| Vec::new()).collect(),
-            None => Vec::new(),
-        };
+        let ple_bufs = Vec::new();
         Ok(PrefillRun {
             prompt_len,
             next: 0,
@@ -4584,12 +4673,8 @@ impl Qwen4Engine {
         // Prefetch this tile's host PLE embeddings BEFORE syncing the previous tile so the
         // parallel NVMe/page-cache reads overlap with the card executing the previous tile.
         let t_ple = Instant::now();
-        if let (Some(p), Some(c)) = (&self.ple, ctx.as_mut()) {
-            let nbytes = slice.len() * p.dim * 2;
-            for ((_, table), dst) in p.tables.iter().zip(&mut st.ple_bufs) {
-                dst.resize(nbytes, 0);
-                table.lookup_bf16_bytes(c, slice, dst)?;
-            }
+        if let (Some(p), Some(c)) = (&mut self.ple, ctx.as_mut()) {
+            st.ple_bufs = p.prepare_rows(&[(slice, c)])?;
             c.advance(slice);
         }
         st.ple_ms += t_ple.elapsed().as_secs_f64() * 1000.0;
@@ -5155,9 +5240,7 @@ impl Qwen4Engine {
             let (k, rows) = (ks[w], ks[w] as usize + 1);
             // the step's inputs: ids, cursor, the checkpoint row to resume from, PLE rows (the
             // n-gram context moves only past the rows the verify keeps)
-            let a_in_addr = self.addrs.scratch("a_in")?;
-            let a_in_arr = [a_in];
-            self.upload_step_inputs(&ids[..rows], cursor, &[(&a_in_arr[..], a_in_addr)], ctx, false)?;
+            self.enqueue_verify_inputs(&ids[..rows], cursor, a_in, ctx.as_ref())?;
             if let Some(p) = self.prof.as_mut() {
                 p.before_launch(&self.dev, run.steps, false)?;
             }
@@ -5443,6 +5526,9 @@ impl Qwen4Engine {
             }
             res = Err(drain_res.err().unwrap_or(e));
         }
+        if let Some(p) = &self.ple {
+            p.log_stats();
+        }
         self.live.end_request_with(match &res {
             Ok(r) if r.stopped_by_cancel => "cancelled",
             Ok(_) => "done",
@@ -5657,22 +5743,24 @@ impl Qwen4Engine {
                 cur_dst.copy_from_slice(&(cursor as i32).to_le_bytes());
                 dec_xfers.push((off, 4, dec_cur_addr));
                 off += IO_ALIGN;
-                if let (Some(p), Some(c)) = (&self.ple, ctx.as_mut()) {
-                    let nbytes = p.dim * 2;
-                    for ((_, table), &addr) in p.tables.iter().zip(&dec_ple_addrs) {
-                        let dst = buf
-                            .get_mut(off..off + nbytes)
-                            .ok_or_else(|| "qwen4: step IO staging buffer too small for PLE".to_string())?;
-                        table.lookup_bf16_bytes(c, &[cur], dst)?;
-                        dec_xfers.push((off, nbytes, addr));
-                        off += nbytes.div_ceil(IO_ALIGN) * IO_ALIGN;
-                    }
+                if let (Some(p), Some(c)) = (&mut self.ple, ctx.as_mut()) {
+                    let rows = p.prepare_rows(&[(&[cur], c)])?;
+                    p.upload_rows(
+                        &self.dev,
+                        &mut self.stage_io,
+                        off,
+                        std::mem::take(&mut dec_xfers),
+                        &rows,
+                        &dec_ple_addrs,
+                        1,
+                    )?;
                     c.advance(&[cur]);
+                } else {
+                    self.dev
+                        .enqueue_h2d_compute_batch(&self.stage_io, &dec_xfers)
+                        .map_err(|e| format!("qwen4: enqueue decode inputs: {e}"))?;
                 }
             }
-            self.dev
-                .enqueue_h2d_compute_batch(&self.stage_io, &dec_xfers)
-                .map_err(|e| format!("qwen4: enqueue decode inputs: {e}"))?;
             if let Some(p) = self.prof.as_mut() {
                 p.before_launch(&self.dev, steps, false)?;
             }
@@ -6326,11 +6414,11 @@ mod tests {
         let per_lane = tkv + dkv + plan.state_bytes().unwrap();
         let shared = total1 - per_lane;
         let run = |n: u64, usable: u64| {
-            launch_verdict(&plan, None, n, KV_CHUNK, lmax, dc.block, usable + HBM_HEADROOM_BYTES, 0).unwrap()
+            launch_verdict(&plan, None, n, KV_CHUNK, lmax, dc.block, usable + HBM_HEADROOM_BYTES, 0, 0).unwrap()
         };
         // a workspace read from cached recipes replaces the smallest one when it is larger
         let run_ws = |usable: u64, ws_cached: u64| {
-            launch_verdict(&plan, None, 1, KV_CHUNK, lmax, dc.block, usable + HBM_HEADROOM_BYTES, ws_cached)
+            launch_verdict(&plan, None, 1, KV_CHUNK, lmax, dc.block, usable + HBM_HEADROOM_BYTES, ws_cached, 0)
                 .unwrap()
         };
         let big = 2 * MIN_SHARED_WORKSPACE_BYTES;
@@ -6347,6 +6435,8 @@ mod tests {
             panic!("a card one byte short passed")
         };
         assert!(why.contains("short by at least") && why.contains("(1 bytes)"), "{why}");
+        let refusal = launch_verdict(&plan, None, 1, KV_CHUNK, lmax, dc.block, total1 + (2 << 30), 0, 1 << 30).unwrap();
+        assert!(matches!(refusal, LaunchCheck::Refused(ref why) if why.contains("PLE 1.000")));
         // every lane is counted
         assert!(matches!(run(2, total1 + per_lane), LaunchCheck::Passed(_)));
         assert!(matches!(run(2, total1 + per_lane - 1), LaunchCheck::Refused(_)));
@@ -6535,6 +6625,72 @@ mod tests {
         assert!(spec_widths(&[8], 8).is_err());
         assert!(spec_widths(&[0, 3], 8).is_err());
         assert!(spec_widths(&[], 1).is_err());
+    }
+
+    #[test]
+    fn ple_residency_leaves_host_cache_room_and_requires_known_limits() {
+        let g = 1u64 << 30;
+        let mut memory = crate::hostmem::HostMemory::of_host(16 * g);
+        assert_eq!(ple_storage::ram_available(&memory, None), 10 * g);
+        assert_eq!(ple_storage::ram_available(&memory, Some(3 * g)), 11 * g);
+        assert_eq!(ple_storage::ram_available(&memory, Some(20 * g)), 0);
+        memory.unread = Some("unknown limit".into());
+        assert_eq!(ple_storage::ram_available(&memory, Some(0)), 0);
+    }
+
+    #[test]
+    fn attention_projection_splits_down_then_injection_columns() {
+        use crate::synapse::ffi::SynDataType;
+
+        let spec = spec_35b();
+        let hc = spec.qwen4.as_ref().unwrap();
+        let rows = 8;
+        let mut gb = GraphBuilder::new("test_hc");
+        gb.set_mme_wave(true);
+        let rw = hc.hc_count * spec.hidden;
+        let r = gb.add_persistent_tensor("R", SynDataType::Bf16, &[rw, rows]);
+        let (_, inj) = graphs::append_hc_read(
+            &mut gb, r, "L0_ahc_", "ahc_", spec.hidden, hc.hc_count, hc.hc_lowrank, true, rows,
+        );
+        let nodes = gb.node_io_views();
+        let joint = nodes.iter().find(|n| n.name == "ahc_dn_inj_gemm").unwrap();
+        assert_eq!(joint.inputs[1].name, "L0_ahc_W_dn_inj");
+        assert_eq!(joint.inputs[1].dims, [rw, hc.hc_lowrank + hc.hc_count]);
+        let split = nodes.iter().find(|n| n.name == "ahc_joint_split").unwrap();
+        assert_eq!(split.inputs[0].id, joint.outputs[0].id);
+        assert_eq!(split.outputs[0].dims, [hc.hc_lowrank, rows]);
+        assert_eq!(split.outputs[1].dims, [hc.hc_count, rows]);
+        assert_eq!(split.outputs[1].name, gb.tensor_name(inj.unwrap()));
+        let silu = nodes.iter().find(|n| n.name == "ahc_silu").unwrap();
+        assert_eq!(silu.inputs[0].id, split.outputs[0].id);
+    }
+
+    #[test]
+    fn attention_down_and_injection_share_an_aligned_weight_view() {
+        let unit = crate::verified::ikh_buf_unit();
+        let mut plan = Q4Plan::default();
+        for (layer, down) in [(0, 2 * unit), (1, unit - 2)] {
+            plan.add(&format!("L{layer}_ahc_W_dn"), down);
+            plan.add(&format!("L{layer}_ahc_W_inj"), unit / 2);
+        }
+        plan.add("L0_ahc_W_dn_inj", 2 * unit + unit / 2);
+        let mut cursor = unit;
+        let mut allocations = Vec::new();
+        let addrs = Addrs::assign(&plan, &mut |arena, bytes| {
+            assert_eq!(arena, 0);
+            allocations.push(bytes);
+            let base = cursor;
+            cursor += planned_bytes(bytes)?;
+            Ok(base)
+        })
+        .unwrap();
+        assert_eq!(allocations, [2 * unit + unit / 2, unit - 2, unit / 2]);
+        assert_eq!(plan.weights_bytes().unwrap(), cursor - unit);
+        assert_eq!(addrs.get("L0_ahc_W_dn_inj", false), Some(unit));
+        assert_eq!(addrs.get("L0_ahc_W_dn", false), Some(unit));
+        assert_eq!(addrs.get("L0_ahc_W_inj", false), Some(3 * unit));
+        assert_eq!(addrs.get("L1_ahc_W_dn_inj", false), None);
+        assert_eq!(addrs.get("L1_ahc_W_inj", false), Some(5 * unit));
     }
 
     #[test]
