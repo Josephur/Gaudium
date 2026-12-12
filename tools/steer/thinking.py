@@ -102,6 +102,29 @@ def fit(rows, model, layer, back):
                       "alpha_range": [-0.5, 1.5]}}
 
 
+def with_readings(patch, original):
+    """Keep the two original L30 decisions while changing the direction applied."""
+    if (any(original.get(k) != patch[k] for k in ("format", "model", "hidden", "x_base"))
+            or patch["steer"]["trigger_layer"] != 30 or "weights" in original):
+        raise ValueError("expected the same 12B model and a layer-30 steering patch")
+    steer = original["steer"]
+    if steer.get("trigger_layer") != 30 or len(steer["layers"]) != 1:
+        raise ValueError("expected one original layer-30 direction")
+    plain = steer["layers"][0].copy()
+    if plain.pop("layer") != 30:
+        raise ValueError("expected the original layer-30 reading")
+    readings = steer.get("prompt", [])
+    if (len(readings) != 1 or readings[0].get("ends_with") != [105, 4368, 107]
+            or readings[0].get("back") != 1):
+        raise ValueError("missing the original thinking prompt reading")
+    # The plain chat template ends with an empty thought. Its original rule
+    # used the last row along the original projection direction.
+    plain.update(name="plain", ends_with=[100, 45518, 107, 101], back=0)
+    return dict(patch, name="benign-L30", title="Gemma 4 benign contrast",
+                what="Layer 30 thinking contrast with the original chat prompt readings",
+                steer=dict(patch["steer"], prompt=[readings[0], plain]))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True)
@@ -115,12 +138,16 @@ def main():
     p.add_argument("--layer", type=int, choices=(24, 28, 30, 33, 36), default=30)
     p.add_argument("--prompt-back", type=int, choices=(0, 1), help="use a prompt token instead of reasoning")
     p.add_argument("--warmup", action="store_true", help="skip one warmup request without insight")
+    p.add_argument("--readings-from", type=Path, help="use the original L30 patch for both chat decisions")
     args = parser.parse_args()
     if args.action == "collect":
         collect(args)
     else:
         x = samples(args.directory, args.layer, args.prompt_back, args.warmup)
-        print(json.dumps(fit(x, args.model, args.layer, args.prompt_back), allow_nan=False))
+        patch = fit(x, args.model, args.layer, args.prompt_back)
+        if args.readings_from:
+            patch = with_readings(patch, json.loads(args.readings_from.read_text(encoding="utf-8")))
+        print(json.dumps(patch, allow_nan=False))
 
 
 if __name__ == "__main__":

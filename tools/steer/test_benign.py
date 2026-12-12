@@ -92,3 +92,18 @@ class BenignStudy(unittest.TestCase):
         for bad in (rows[:4], np.ones_like(rows), np.full_like(rows, np.nan)):
             with self.assertRaises(ValueError):
                 thinking.fit(bad, "test", 30, None)
+
+    def test_decisions_and_projection_stay_separate(self):
+        meta = dict(model="test", hidden=3840, x_base=131, format="gaudium-patch-1")
+        old = dict(meta, steer=dict(trigger_layer=30, layers=[dict(layer=30, direction="original")],
+                                    prompt=[dict(ends_with=[105, 4368, 107], back=1, direction="thinking")]))
+        new = dict(meta, steer=dict(trigger_layer=30, layers=[dict(layer=30, direction="candidate")]))
+        steer = thinking.with_readings(new, old)["steer"]
+        self.assertEqual(steer["layers"][0]["direction"], "candidate")
+        self.assertEqual([r["direction"] for r in steer["prompt"]], ["thinking", "original"])
+        self.assertEqual(steer["prompt"][1]["back"], 0)
+        self.assertEqual(steer["prompt"][1]["ends_with"], [100, 45518, 107, 101])
+        self.assertEqual(old["steer"]["layers"][0]["layer"], 30)
+        for bad in [dict(old, hidden=1), dict(old, weights=[]), dict(old, steer=dict(old["steer"], prompt=[]))]:
+            with self.assertRaises(ValueError):
+                thinking.with_readings(new, bad)
