@@ -236,6 +236,20 @@ fn memory_plan(
     Ok(report)
 }
 
+// TODO(rusty-bends-overhaul): Select once before submission. Only a healthy
+// Compact session can fall back to serial snapshots of both drained ARCs.
+fn configure_readback(mut set: impl FnMut(bool) -> Result<()>, verbose: bool) -> Result<()> {
+    if let Err(error) = set(true) {
+        // The SDK checks session health and Compact ownership on both calls.
+        // Never retry a read or a validation failure after work has started.
+        set(false).map_err(|e| format!("MME readback setup: {error}, serial setup: {e}"))?;
+        eprintln!("[gaudium] Direct-SCAL using serial MME readback: {error}");
+    } else if verbose {
+        eprintln!("[gaudium] Direct-SCAL using parallel MME readback");
+    }
+    Ok(())
+}
+
 fn run(
     spec: ModelSpec,
     load: Load,
@@ -285,6 +299,10 @@ fn run(
     let mut session = DagSession::open_compact_mme(config)?;
     let outcome = (|| -> Result<()> {
         lease.verify()?;
+        configure_readback(
+            |enable| session.set_parallel_mme_readback(enable),
+            load.verbose,
+        )?;
         let live = crate::live_report::LiveReporter::for_active_device(model_dir);
         live.set_phase("loading", "preparing Direct-SCAL programs");
         mem_report.log_plan();
@@ -383,6 +401,34 @@ fn run(
         .into());
     }
     outcome
+}
+
+#[cfg(test)]
+#[test]
+fn readback_setup_requires_a_healthy_session_even_for_serial_fallback() {
+    for (parallel, serial) in [(true, false), (false, true), (false, false)] {
+        let mut calls = Vec::new();
+        let result = configure_readback(
+            |enable| {
+                calls.push(enable);
+                match enable {
+                    true if !parallel => Err("helper unavailable".into()),
+                    false if !serial => Err("session unavailable".into()),
+                    _ => Ok(()),
+                }
+            },
+            false,
+        );
+        assert_eq!(result.is_ok(), parallel || serial);
+        assert_eq!(
+            calls,
+            if parallel {
+                vec![true]
+            } else {
+                vec![true, false]
+            }
+        );
+    }
 }
 
 #[cfg(test)]

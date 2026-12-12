@@ -8,6 +8,9 @@ It preserved all 730 generated IDs from the initial Direct-SCAL build.
 Synapse Wave MME still reached 129.96 tokens/s at K=0. Direct-SCAL
 remains an opt-in CLI backend. The server keeps [Compact Wave MME](compact.md).
 
+The [parallel readback follow-up](direct-readback.md) measures the cost
+of checking both MME cores at every window boundary.
+
 ## What changed
 
 The [initial implementation](direct-decode.md) switched MME tables once

@@ -25,6 +25,28 @@ class TestComparison(unittest.TestCase):
         with self.assertRaises(ValueError):
             compare(SAVE + ref, RESTORE + candidate, prompts=1)
 
+    def test_independent_prompts_align_at_the_first_completion_row(self):
+        prefix = "PROMPT_IDS: [42]\nTOKENS: [7, 8, 1, 2]\n"
+        ref = (prefix + FORCE.replace("2 positions", "4 positions")
+               + "FORK @1: engine 18 (logit 1) vs forced 8 (logit 0) gap 1\n"
+               + "".join(f"[gaudium] qwen4 row sha256 @{i}: {h*64}\n"
+                         for i, h in enumerate("ab01")))
+        direct = (CARD + HOST + "PROMPT_IDS: [42, 7, 8]\n" + TOKENS + ROWS
+                  + FORCE.replace("1 disagree", "0 disagree"))
+        self.assertIn("2 full BF16 completion", compare(ref, direct, completion_rows=2))
+        for bad in (ref.replace("[42]", "[41]"), ref.replace("7, 8", "8, 7"),
+                    ref.replace("FORK @1", "FORK @2"), ref.replace("@0:", "@1:"),
+                    ref.replace("0"*64, "a"*64), ref.replace("1 disagree", "2 disagree"), SAVE + ref):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                compare(bad, direct, completion_rows=2)
+        for bad in (direct.replace(HOST, ""), direct.replace("1, 2", "1, 3"),
+                    direct.replace("PROMPT_IDS", "missing"), direct.replace("0 disagree", "1 disagree"),
+                    direct.replace("1"*64, "c"*64), RESTORE + direct):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                compare(ref, bad, completion_rows=2)
+        with self.assertRaises(ValueError):
+            compare(ref, direct, completion_rows=1)
+
     def test_greedy_rejects_truncation_and_unmatched_state(self):
         ref = SAVE + TOKENS
         candidate = CARD + RESTORE + TOKENS
