@@ -202,6 +202,12 @@ the original checkpoint, inactive and undone states. An unknown name returned
 400. A change attempted during decoding returned 409 and the in-flight reply
 matched the original IDs. The admin response matched the next `/props` each time.
 
+A separate run loaded the same six edits at startup. A live patch then zeroed
+a different slice of the already edited final norm, changing the output.
+A registered name at strength zero and an explicit null selection each restored
+all 128 IDs from the startup-edited model. The smaller changes took 0.36–0.47 ms
+including readback. An unknown name at strength zero still returned 400.
+
 ## The patch file (`gaudium-patch-1`)
 
 ```json
