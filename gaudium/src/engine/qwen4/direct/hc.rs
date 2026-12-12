@@ -42,7 +42,26 @@ pub(super) struct Node {
     fields: Vec<String>,
 }
 
+pub(super) fn contract(guid: &str) -> Option<super::Program> {
+    let kind = Kind::for_guid(guid)?;
+    Some(super::Program {
+        file: kind.file(),
+        spec: kind.spec(),
+        scalars: kind.scalars(),
+        space: kind.space(),
+    })
+}
+
 impl Kind {
+    fn for_guid(guid: &str) -> Option<Self> {
+        Some(match guid {
+            "gaudium_hc_norm" => Kind::Norm,
+            "gaudium_hc_comb_norm" => Kind::Combine,
+            "gaudium_hc_mix" => Kind::Mix,
+            _ => return None,
+        })
+    }
+
     fn file(self) -> &'static str {
         match self {
             Self::Norm => "hc_norm_gaudi2.o",
@@ -162,11 +181,8 @@ fn bytes([w, h]: [u32; 2]) -> u64 {
 
 impl Node {
     pub(super) fn from_graph(g: &GraphBuilder, n: &NodeIoView<'_>) -> Result<Option<Self>> {
-        let kind = match n.guid {
-            "gaudium_hc_norm" => Kind::Norm,
-            "gaudium_hc_comb_norm" => Kind::Combine,
-            "gaudium_hc_mix" => Kind::Mix,
-            _ => return Ok(None),
+        let Some(kind) = Kind::for_guid(n.guid) else {
+            return Ok(None);
         };
         if n.inputs.len() != kind.inputs() || n.outputs.len() + n.inputs.len() != kind.dims().len()
         {

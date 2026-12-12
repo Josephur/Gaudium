@@ -1,13 +1,30 @@
-//! Replay the first-layer Qwen4 BF16 experts of a real decode
-//! step with stock SCAL. Capture and replay run in separate processes. Only
-//! tensor bytes cross the boundary. All addresses come from the live owner.
+//! Standalone Qwen4-35B-A3B BF16 decode and validation on Direct-SCAL.
+//! Generation owns the complete checkpoint and caches. The smaller replay
+//! tools read tensor captures from separate processes. No address survives
+//! the end of a device session.
+mod abi;
 pub(crate) mod capture;
 mod combine;
 mod dag;
+mod decode;
 mod device;
 mod experts;
 mod hc;
 mod hot;
+mod point;
+mod resident;
+mod sequence;
+mod weights;
+
+/// Pinned BF16 decode kernel and its single, validated launch contract.
+#[derive(Clone, Copy)]
+pub(super) struct Program {
+    pub file: &'static str,
+    pub spec: g2cf_exec::tpc::KernelSpec<'static>,
+    pub scalars: &'static [u32],
+    pub space: g2cf_exec::tpc::IndexSpace,
+}
+pub use decode::load;
 pub use experts::{replay_dag, replay_experts};
 pub use hot::{replay_hc, replay_hot};
 pub mod planner;
@@ -54,7 +71,7 @@ fn finite(parts: &[&[u8]]) -> Result<(), String> {
             .iter()
             .any(|b| u16::from_le_bytes(*b) & 0x7f80 == 0x7f80)
         {
-            return Err("nonfinite BF16 data in Qwen4 replay".into());
+            return Err("nonfinite BF16 data in Direct-SCAL Qwen4".into());
         }
     }
     Ok(())

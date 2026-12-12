@@ -1075,6 +1075,12 @@ Generate options:
                         other families: the model's own template, reasoning off with --no-think)
   --no-think            Disable thinking block (with --chat)
   --system <text>       System prompt (with --chat)
+  --q4-direct <H6>      Experimental --generate only, Linux x86-64. Qwen4-35B-A3B BF16,
+                        greedy K=0 text, one lane, --max-ctx 4096 (3968 usable tokens).
+                        Requires gaudi-card, verified H6 and the Compact MME SCAL patch.
+                        Start with --generate and omit Synapse and firmware flags.
+                        --profile-steps counts rows here. Its TSV gives host times and
+                        QMAN publication boundaries. Supply a new path for each trace.
   --max-new <N>         Maximum tokens to generate (default: 64)
   --max-ctx <N>         Context capacity, multiple of 4096 (default: 4096)
   --temperature <F>     Sampling temperature; 0 = greedy (default: 0.0)

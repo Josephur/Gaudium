@@ -33,6 +33,13 @@ impl Storage {
         self.state.len()
     }
 
+    /// Physical HBM weights only. Consumed halves and hot parameters have no allocation here.
+    pub(in super::super) fn weight_names(&self) -> impl Iterator<Item = &str> {
+        self.fixed
+            .iter()
+            .filter_map(|(name, r)| (r.offset < self.weights).then_some(name.as_str()))
+    }
+
     // TODO(rusty-bends-overhaul): All model allocations have a unique nonempty, cache-line aligned interval.
     fn reserve(&mut self, bytes: u64) -> Result<Region> {
         if bytes == 0 {

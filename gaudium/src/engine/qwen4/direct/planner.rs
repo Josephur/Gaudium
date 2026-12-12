@@ -74,6 +74,17 @@ impl DecodePlan {
     /// Construct the actual single-lane graph in memory. No model data, graph
     /// compiler, device acquisition, environment overrides or firmware required.
     pub fn build(spec: &ModelSpec) -> Result<Self> {
+        Self::graph(spec).and_then(|g| compile(&g, false))
+    }
+
+    /// Same kernel geometry as replay. All writes in a publication need
+    /// disjoint storage until the owning DAG has drained.
+    pub(super) fn resident(spec: &ModelSpec) -> Result<(Self, GraphBuilder)> {
+        let g = Self::graph(spec)?;
+        Ok((compile(&g, true)?, g))
+    }
+
+    fn graph(spec: &ModelSpec) -> Result<GraphBuilder> {
         spec.validate().map_err(|e| e.to_string())?;
         // TODO(rusty-bends-overhaul): Only the measured trunk and attention geometry can enter this static plan.
         let q4 = spec.qwen4.as_ref().ok_or("expected Qwen4 configuration")?;
@@ -97,6 +108,7 @@ impl DecodePlan {
                 q4.indexer_budget,
                 q4.indexer_compress_ratio,
             ) != (4, 256, 2048, 4)
+            || !q4.output_gate_sigmoid
             || q4.ple_layer_ids != [2]
             || q4.ple_embed_dim != 2048
             || (0..40).any(|l| spec.is_full_attention_layer(l) != ((l + 1) % 4 == 0))
@@ -116,7 +128,7 @@ impl DecodePlan {
             return Err("direct plan requires routed Qwen4-35B-A3B BF16".into());
         }
         let graph = graphs::build_q4_decode_step_graph_mode(spec, KV_CHUNK, 1, true, true, &[]);
-        compile(&graph)
+        Ok(graph)
     }
 
     /// Block partial execution even if an unsupported shape has few occurrences.
@@ -391,7 +403,45 @@ fn priority(name: &str) -> Option<u8> {
     }
 }
 
-fn compile(g: &GraphBuilder) -> Result<DecodePlan> {
+// TODO(rusty-bends-overhaul): The node order respects all data and control edges.
+// Fused embedding belongs to layer zero. The head consumes the last layer.
+fn publications(g: &GraphBuilder, nodes: &[NodeIoView<'_>]) -> Result<Schedule> {
+    let mut level = Vec::with_capacity(nodes.len());
+    let mut levels = vec![Vec::new(); 41];
+    let mut written = BTreeSet::new();
+    for (i, n) in nodes.iter().enumerate() {
+        let index = match n.name {
+            "embed" | "hc_expand" => 0,
+            "logits_gemm" | "argmax" => 40,
+            s if s.starts_with("F_") => 40,
+            s => super::super::split_layer(s)
+                .map(|v| v.0)
+                .filter(|&l| l < 40)
+                .ok_or_else(|| format!("unassigned decode node {s}"))?,
+        };
+        if level.last().is_some_and(|&prev| prev > index)
+            || n.inputs
+                .iter()
+                .any(|t| !t.persistent && !written.contains(&t.id))
+        {
+            return Err(format!("invalid program order at {}", n.name));
+        }
+        written.extend(n.outputs.iter().map(|t| t.id));
+        levels[index].push(i);
+        level.push(index);
+    }
+    if levels.iter().any(Vec::is_empty)
+        || g.direct_dependencies()?.iter().any(|(a, b)| a.0 >= b.0)
+        || g.dep_groups()
+            .iter()
+            .any(|(before, later)| before.iter().any(|a| later.iter().any(|b| a.0 >= b.0)))
+    {
+        return Err("invalid direct publication boundaries".into());
+    }
+    Ok(Schedule { level, levels })
+}
+
+fn compile(g: &GraphBuilder, resident: bool) -> Result<DecodePlan> {
     let nodes = g.node_io_views();
 
     let mut links = Links::new();
@@ -458,6 +508,11 @@ fn compile(g: &GraphBuilder) -> Result<DecodePlan> {
             halves.insert(key, i);
         }
     }
+    let order = if resident {
+        publications(g, &nodes)?
+    } else {
+        order
+    };
     let mut arena = Arena::sram(SRAM_BYTES).map_err(|e| e.to_string())?;
     let mut blocks = lifetimes(&nodes, &order, &links)?;
     let scratch_bytes = place(&mut blocks, arena.remaining())?;
@@ -552,7 +607,7 @@ fn compile(g: &GraphBuilder) -> Result<DecodePlan> {
             continue;
         }
         let right = pairs.get(&i).map(|&j| &nodes[j]);
-        if !plan.lower(node, &shape, right, scratch)? {
+        if !plan.lower(node, &shape, right, scratch, resident)? {
             plan.unsupported.insert(node.name.to_owned(), shape);
         }
     }
@@ -608,13 +663,15 @@ fn geometry(g: &GraphBuilder, i: usize, node: &NodeIoView<'_>) -> Result<Shape> 
 }
 
 impl DecodePlan {
-    // TODO(rusty-bends-overhaul): Each tile covers whole dot products, partitions N exactly and never splits K.
+    // TODO(rusty-bends-overhaul): N partitions cover each output once. The
+    // accumulated projection retains the whole K input until its final store.
     fn lower(
         &mut self,
         node: &NodeIoView<'_>,
         shape: &Shape,
         right: Option<&NodeIoView<'_>>,
         scratch: Span,
+        resident: bool,
     ) -> Result<bool> {
         let a = &node.inputs[0];
         let b = &node.inputs[1];
@@ -675,9 +732,16 @@ impl DecodePlan {
             ));
         }
         let bank_bytes = width * 2 * shape.k * if routed_slot.is_some() { 256 } else { 1 };
-        // K stays whole. The short-row mapping supports four 1024-column
-        // iterations for K <= 2048. Confirm each binding has one activation.
-        let limit = if shape.k <= u64::from(K) { 4 * N } else { N };
+        // The stock 4096 × 2048 projection accumulates two K halves before
+        // rounding. Two independent N halves change BF16 values (#48 in
+        // G2CFirm). Keep one packed bank for the two-WD resident operation.
+        let limit = if resident && (shape.k, width) == (4096, 2048) {
+            2048
+        } else if shape.k <= u64::from(K) {
+            4 * N
+        } else {
+            N
+        };
         for column in (0..width).step_by(limit as usize) {
             let n = (width - column).min(u64::from(limit)) as u32;
             self.tiles.push(Tile {
@@ -780,8 +844,12 @@ impl Tile {
             matrix(self.output, self.n),
         )
         .map_err(|e| e.to_string())?;
-        if gemm.tile_count() != 1 {
-            return Err("planned tile exceeds one MME activation".into());
+        let reduction = (self.k, self.n) == (4096, 2048);
+        if gemm.tile_count() != if reduction { 2 } else { 1 }
+            || reduction
+                && (self.column != 0 || self.routed_slot.is_some() || self.second.is_some())
+        {
+            return Err("unexpected direct MME tile geometry".into());
         }
         Ok(gemm)
     }

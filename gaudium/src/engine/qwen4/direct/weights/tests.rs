@@ -1,0 +1,181 @@
+use super::*;
+use crate::engine::qwen4::tests::spec_35b;
+use std::collections::BTreeSet;
+
+fn backing(plan: &DecodePlan) -> (Span, Span) {
+    (
+        Arena::hbm(0x1001_6000_0000_0000, plan.storage.bytes())
+            .unwrap()
+            .backing(),
+        Arena::sram(SRAM_BYTES).unwrap().backing(),
+    )
+}
+
+#[test]
+fn physical_weights_exclude_all_non_parameter_storage() {
+    let plan = DecodePlan::resident(&spec_35b()).unwrap().0;
+    let (hbm, sram) = backing(&plan);
+    let bindings = plan.bind_storage(hbm).unwrap();
+    let mut names = BTreeSet::new();
+    let mut bytes = 0;
+    for name in plan.storage.weight_names() {
+        assert!(names.insert(name));
+        let s = bindings.tensor(name, false).unwrap();
+        assert!(hbm.contains(s));
+        assert!(crate::engine::qwen4::is_q4_weight_or_table(name));
+        bytes += s.bytes().next_multiple_of(CACHE_LINE);
+    }
+    assert_eq!(bytes, plan.storage.weights);
+    for (name, &s) in &plan.hot {
+        assert!(sram.contains(s));
+        assert!(names.insert(name));
+    }
+    for required in [
+        "W_lm",
+        "embed_table",
+        "rope_c",
+        "rope_s",
+        "zero_slot",
+        "L1_ple_conv_w",
+    ] {
+        assert!(names.contains(required));
+    }
+    for t in &plan.tiles {
+        assert!(names.contains(t.weight.as_str()));
+        if let Some((_, other)) = &t.second {
+            assert!(!names.contains(other.as_str()));
+        }
+    }
+    for layer in 0..40 {
+        for key in ["EW12", "EW3"] {
+            assert!(names.contains(format!("L{layer}_{key}").as_str()));
+        }
+    }
+}
+
+#[test]
+fn grouped_transpose_matches_both_expert_packers_bit_for_bit() {
+    let plan = DecodePlan::resident(&spec_35b()).unwrap().0;
+    for key in ["L0_EW12", "L0_EW3"] {
+        let tile = plan.tiles.iter().find(|t| t.weight == key).unwrap();
+        let (k, n) = (
+            tile.input.bytes() as usize / 2,
+            tile.output.bytes() as usize / 2,
+        );
+        let mut src = vec![0u8; k * n * 2];
+        for (i, x) in src.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            *x = (i as u16 ^ (i >> 16) as u16).to_le_bytes();
+        }
+        let mut out = vec![0u8; src.len()];
+        transpose(&src, &mut out, k, n).unwrap();
+        assert_eq!(out, tile.pack(&src, None).unwrap());
+        assert!(transpose(&src[1..], &mut out, k, n).is_err());
+    }
+    for (k, n) in [(0, 8), (1, 0), (8, 1), (usize::MAX, 8), (1, 16)] {
+        assert!(transpose(&[0; 16], &mut [0; 16], k, n).is_err());
+    }
+}
+
+#[test]
+fn invalid_mappings_and_incomplete_plans_fail_before_writing() {
+    assert_eq!(tensor_bytes(2, &[256, 1024, 2048]), Some(1 << 30));
+    assert_eq!(tensor_bytes(2, &[u64::MAX, 2]), None);
+    let spec = spec_35b();
+    let mut plan = DecodePlan::resident(&spec).unwrap().0;
+    let store = SafetensorsStore::empty();
+    let (hbm, sram) = backing(&plan);
+    let fail = |p: &DecodePlan, h, s| {
+        stream(p, &store, &spec, h, s, |_, _, _, _| {
+            panic!("unexpected upload")
+        })
+        .unwrap_err()
+        .to_string()
+    };
+    assert!(fail(&plan, hbm, hbm).contains("SRAM"));
+    let short = hbm.subspan(0, 1).unwrap();
+    assert_eq!(
+        fail(&plan, short, sram),
+        plan.bind_storage(short).err().unwrap()
+    );
+    plan.tiles.retain(|t| t.weight != "W_lm");
+    assert!(fail(&plan, hbm, sram).contains("plan does not match"));
+}
+
+#[test]
+#[ignore = "set MODEL to the BF16 Qwen4-35B-A3B directory to stream the full checkpoint on the host"]
+fn full_checkpoint() -> Result<()> {
+    let dir = std::path::PathBuf::from(std::env::var_os("MODEL").ok_or("MODEL required")?);
+    let mut spec = ModelSpec::from_config_file(dir.join("config.json"))?;
+    spec.moe_routed = true;
+    let plan = DecodePlan::resident(&spec)?.0;
+    let store = SafetensorsStore::open(dir)?;
+    let (hbm, sram) = backing(&plan);
+    let bindings = plan.bind_storage(hbm)?;
+    let mut written = BTreeMap::<String, u64>::new();
+    let mut chunks = 0;
+    let ext = ExtPacker::new(&store, &spec, Default::default(), None);
+    let mut packer = Qwen4Packer::new(&store, &spec);
+    packer.base.ext = Some(&ext);
+    let (cos, sin) = packer.build_rope_tables(KV_CHUNK as usize);
+    stream(&plan, &store, &spec, hbm, sram, |name, bank, part, data| {
+        assert_eq!(bank, bindings.tensor(name, false)?);
+        assert!(data.len() <= CHUNK);
+        let next = written.entry(name.to_owned()).or_default();
+        assert_eq!(part, bank.subspan(*next, data.len() as u64)?);
+        match name {
+            "zero_slot" => assert_eq!(data, [0; 4]),
+            "rope_c" => assert_eq!(data, cos),
+            "rope_s" => assert_eq!(data, sin),
+            "embed_table" => {
+                let src = packer.pack_weight(name)?;
+                assert!(data == &src[*next as usize..][..data.len()]);
+            }
+            "L0_W_gate" | "L3_W_k" | "L0_W_qkvz" | "L0_W_ba" | "L0_ahc_W_inj" | "L0_W_o"
+            | "W_lm" => {
+                let tile = plan
+                    .tiles
+                    .iter()
+                    .find(|t| t.weight == name && t.column * t.input.bytes() == *next)
+                    .unwrap();
+                let src = packer.pack_weight(name)?;
+                let second = tile
+                    .second
+                    .as_ref()
+                    .map(|(_, n)| packer.pack_weight(n))
+                    .transpose()?;
+                assert!(
+                    data == tile.pack(&src, second.as_deref())?,
+                    "wrong tile for {name} at byte {next}"
+                );
+            }
+            _ => {}
+        }
+        if let Some((_, "EW12" | "EW3")) = split_layer(name) {
+            let source = expert_bank(&store, &spec, name)?;
+            let k = if name.ends_with("EW12") { 2048 } else { 512 };
+            let n = data.len() / (2 * k);
+            for (r, c) in [(0, 0), (n / 2, k / 2 - 1), (n - 1, k - 1)] {
+                let j = *next as usize + 2 * (r * k + c);
+                assert_eq!(&data[2 * (c * n + r)..][..2], &source[j..][..2]);
+            }
+        }
+        *next += part.bytes();
+        chunks += 1;
+        Ok(())
+    })?;
+    let mut totals = [0; 2];
+    for name in plan
+        .storage
+        .weight_names()
+        .chain(plan.hot.keys().map(String::as_str))
+    {
+        let bytes = bindings.tensor(name, false)?.bytes();
+        assert_eq!(written[name], bytes);
+        totals[usize::from(plan.hot.contains_key(name))] += bytes;
+    }
+    eprintln!(
+        "{} weights, {chunks} bounded uploads, HBM/SRAM bytes {totals:?}",
+        written.len()
+    );
+    Ok(())
+}

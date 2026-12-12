@@ -40,6 +40,9 @@ fn released_graph_has_exact_coverage_and_refuses_partial_execution() {
     assert!(p.tiles.iter().any(|t| t.node == "L1_ple_k_gemm"));
     assert!(p.require_complete().is_err());
     let mut spec = spec_35b();
+    spec.qwen4.as_mut().unwrap().output_gate_sigmoid = false;
+    assert!(DecodePlan::build(&spec).is_err());
+    spec.qwen4.as_mut().unwrap().output_gate_sigmoid = true;
     spec.gdn_k_dim = 64;
     assert!(DecodePlan::build(&spec).is_err());
     spec.gdn_k_dim = 128;
@@ -437,4 +440,51 @@ fn attention_planes_preserve_graph_layout_and_all_fp32_bytes() {
     }
     assert_eq!((products, words), (50, 430080));
     assert!(mem.attention("L0_qk").is_err());
+}
+
+#[test]
+fn resident_dags_own_all_live_outputs_until_drain() {
+    let (p, g) = DecodePlan::resident(&spec_35b()).unwrap();
+    let order = publications(&g, &g.node_io_views()).unwrap();
+    assert_eq!(p.levels.len(), 41);
+    assert_eq!(p.attention.len(), 30);
+    assert!(p.unsupported.is_empty());
+    assert_eq!(p.tiles.len() + 40, real().tiles.len());
+    let data = Arena::hbm(0x1001_6000_0000_0000, p.storage.bytes())
+        .unwrap()
+        .backing();
+    let bindings = p.bind_storage(data).unwrap();
+    for layer in 0..40 {
+        let name = format!("L{layer}_attn_gemm");
+        let mut projection = p.tiles.iter().filter(|t| t.node == name);
+        let tile = projection.next().unwrap();
+        assert!(projection.next().is_none());
+        let bank = bindings.tensor(&tile.weight, false).unwrap();
+        assert_eq!(bank.bytes(), 4096 * 2048 * 2);
+        let product = tile.bind(bank, None).unwrap();
+        assert_eq!(product.dimensions(), [1, 4096, 2048]);
+        assert_eq!(product.row_strides(), [4096, 2048, 2048]);
+        assert_eq!(product.tile_count(), 2);
+        assert_eq!(tile.column, 0);
+        assert!(tile.weight == format!("L{layer}_W_o"));
+    }
+    for (index, node) in g.node_io_views().iter().enumerate() {
+        for tensor in node
+            .inputs
+            .iter()
+            .chain(&node.outputs)
+            .filter(|t| !t.persistent)
+        {
+            let a = &p.activations[tensor.name];
+            assert!((a.first..=a.last).contains(&order.level[index]));
+            assert_eq!(a.span.bytes(), tensor.bytes);
+        }
+    }
+    eprintln!(
+        "resident data {} hot {} scratch {} remaining {}",
+        p.storage.bytes(),
+        p.hot.values().map(|s| s.bytes()).sum::<u64>(),
+        p.scratch_bytes,
+        p.remaining
+    );
 }

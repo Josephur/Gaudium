@@ -1080,6 +1080,12 @@ fn print_usage() {
          \x20                       other families: the model's own template, reasoning off with --no-think)\n\
          \x20 --no-think            Disable thinking block (with --chat)\n\
          \x20 --system <text>       System prompt (with --chat)\n\
+         \x20 --q4-direct <H6>      Experimental --generate only, Linux x86-64. Qwen4-35B-A3B BF16,\n\
+         \x20                       greedy K=0 text, one lane, --max-ctx 4096 (3968 usable tokens).\n\
+         \x20                       Requires gaudi-card, verified H6 and the Compact MME SCAL patch.\n\
+         \x20                       Start with --generate and omit Synapse and firmware flags.\n\
+         \x20                       --profile-steps counts rows here. Its TSV gives host times and\n\
+         \x20                       QMAN publication boundaries. Supply a new path for each trace.\n\
          \x20 --max-new <N>         Maximum tokens to generate (default: 64)\n\
          \x20 --max-ctx <N>         Context capacity, multiple of 4096 (default: 4096)\n\
          \x20 --temperature <F>     Sampling temperature; 0 = greedy (default: 0.0)\n\
@@ -1825,6 +1831,51 @@ fn print_insight(tap: &gaudium::nic::insight::InsightTap) {
     }
 }
 
+fn check_direct_options(
+    flags: &[&str],
+    temperature: f32,
+    precision: WeightPrecision,
+    ctx: u64,
+) -> Result<(), String> {
+    for &name in flags {
+        match name {
+            "--generate"
+            | "--q4-direct"
+            | "--model"
+            | "--kernels"
+            | "--precision"
+            | "--chat"
+            | "--no-think"
+            | "--system"
+            | "--prompt"
+            | "--prompt-file"
+            | "--prompt-ids"
+            | "--prompt-ids-file"
+            | "--also-prompt-file"
+            | "--also-prompt-ids-file"
+            | "--max-ctx"
+            | "--max-new"
+            | "--no-eos"
+            | "--temperature"
+            | "--force-tokens-file"
+            | "--sample-check"
+            | "--dump-prompt-ids"
+            | "--dump-tokens"
+            | "--profile-steps"
+            | "--verbose"
+            | "-v" => {}
+            _ => return Err(format!("--q4-direct does not support {name}")),
+        }
+    }
+    if temperature != 0.0
+        || !matches!(precision, WeightPrecision::Bf16 | WeightPrecision::Auto)
+        || ctx != KV_CHUNK
+    {
+        return Err("--q4-direct requires greedy BF16 text generation at context 4096".into());
+    }
+    Ok(())
+}
+
 fn run_generate(args: &[String]) -> Result<(), String> {
     let mut model_dir: Option<PathBuf> = env::var_os("GAUDIUM_MODEL").map(PathBuf::from);
     let mut kernels_dir: Option<PathBuf> = env::var_os("GAUDIUM_KERNELS").map(PathBuf::from);
@@ -1917,6 +1968,8 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let mut draft_lookup_check = false;
     let mut width_sweep = false;
     let mut layer_skip_sched: Option<String> = None;
+    let mut direct_h6: Option<PathBuf> = None;
+    let mut generation_flags = Vec::new();
 
     let mut i = 0usize;
     while i < args.len() {
@@ -1927,8 +1980,15 @@ fn run_generate(args: &[String]) -> Result<(), String> {
                 .cloned()
                 .ok_or_else(|| format!("missing value for {name}"))
         };
+        generation_flags.push(flag);
         match flag {
             "--generate" => {}
+            "--q4-direct" => {
+                if direct_h6.is_some() {
+                    return Err("duplicate --q4-direct".into());
+                }
+                direct_h6 = Some(PathBuf::from(next_val(&mut i, "--q4-direct")?));
+            }
             "--build-cache" => build_cache = true,
             "--model" => model_dir = Some(PathBuf::from(next_val(&mut i, "--model")?)),
             "--kernels" => kernels_dir = Some(PathBuf::from(next_val(&mut i, "--kernels")?)),
@@ -2389,6 +2449,15 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let kernels_dir = kernels_dir
         .ok_or_else(|| "missing --kernels <dir> (or GAUDIUM_KERNELS env var)".to_string())?;
 
+    if direct_h6.is_some() {
+        if env::args().nth(1).as_deref() != Some("--generate") {
+            return Err(
+                "--q4-direct requires --generate first without global runtime options".into(),
+            );
+        }
+        check_direct_options(&generation_flags, params.temperature, precision, max_ctx)?;
+    }
+
     // the model's text resources: a checkpoint directory or a GGUF file
     let text = gaudium::model_text::ModelText::open(&model_dir)?;
     let tok = text.tokenizer()?;
@@ -2684,8 +2753,10 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     if !profile_windows.is_empty() {
         // The profiler template must be in the environment before the device opens, and node
         // names reach the trace only from recipes compiled in this process.
-        gaudium::synapse::profiler::setup_env();
-        cfg.no_cache = true;
+        if direct_h6.is_none() {
+            gaudium::synapse::profiler::setup_env();
+            cfg.no_cache = true;
+        }
         cfg.step.profile = profile_windows;
     }
     cfg.prefill = prefill_opts;
@@ -2873,7 +2944,19 @@ fn run_generate(args: &[String]) -> Result<(), String> {
 
     // Stop requests (SIGINT/SIGTERM) end generation between synced launches, never mid-launch.
     gaudium::signals::install();
-    let mut engine: Box<dyn GenEngine> = load_engine(&cfg)?;
+    let mut engine: Box<dyn GenEngine> = if let Some(h6) = direct_h6.as_deref() {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            gaudium::engine::qwen4::direct::load(&cfg, h6)?
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        {
+            let _ = h6;
+            return Err("--q4-direct requires Linux x86-64".into());
+        }
+    } else {
+        load_engine(&cfg)?
+    };
     if let Some(v) = vision_in {
         engine.set_request_images(v.images.clone())?;
     }
@@ -3256,6 +3339,19 @@ fn run_generate(args: &[String]) -> Result<(), String> {
         after_ids.as_deref(),
         gaudium::signals::term_flag(),
     )?;
+    if direct_h6.is_some() {
+        let status = engine
+            .teardown_status()
+            .ok_or("missing Direct-SCAL teardown status")?;
+        drop(engine);
+        if let Some(err) = status
+            .lock()
+            .map_err(|_| "Direct-SCAL teardown status poisoned")?
+            .take()
+        {
+            return Err(err);
+        };
+    }
     Ok(())
 }
 
@@ -5537,6 +5633,39 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{parse_force_tokens, tapped_params, teacher_nll_from_logprobs};
+
+    #[test]
+    fn q4_direct_requires_the_qualified_text_path() {
+        use super::{
+            check_direct_options as check,
+            WeightPrecision::{Bf16, Fp8},
+        };
+        assert!(check(
+            &[
+                "--generate",
+                "--q4-direct",
+                "--prompt-file",
+                "--sample-check",
+                "--profile-steps"
+            ],
+            0.,
+            Bf16,
+            4096
+        )
+        .is_ok());
+        for flag in [
+            "--build-cache",
+            "--spec",
+            "--image",
+            "--kv-dtype",
+            "--draft-k",
+        ] {
+            assert!(check(&[flag], 0., Bf16, 4096).is_err());
+        }
+        assert!(check(&[], 0.5, Bf16, 4096).is_err());
+        assert!(check(&[], 0., Fp8, 4096).is_err());
+        assert!(check(&[], 0., Bf16, 8192).is_err());
+    }
     use gaudium::engine::qwen3::Qwen3GenParams;
     use gaudium::logprobs::{LogprobTap, TokenLogprob};
 
