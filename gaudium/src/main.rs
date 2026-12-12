@@ -93,6 +93,10 @@ fn print_usage() {
          \x20                                           Requires Linux x86-64, an exclusive lease,\n\
          \x20                                           GAUDI_CARD_OWNER, GAUDI_CARDLOCK_DIR and the\n\
          \x20                                           pinned full-sram.json SCAL_CFG_OVERRIDE_PATH.\n\
+         \x20 gaudium --q4-direct-experts <capture> <kernels>\n\
+         \x20                                           Replay BF16 experts through the layer 0 sum.\n\
+         \x20                                           Requires a new capture, pinned kernels\n\
+         \x20                                           and the same lease and SCAL setup as above.\n\
          \x20 GAUDIUM_Q4_CAPTURE_W12                   New private file for a Qwen4-35B-A3B BF16\n\
          \x20                                           --generate run with Wave MME and no draft.\n\
          \x20                                           Contains weights and prompt-derived data.\n\
@@ -4913,15 +4917,23 @@ fn run_embed(args: &[String]) -> Result<(), String> {
 fn main() {
     let mut args: Vec<String> = env::args().collect();
     // The direct process must never stage an image override or load Synapse.
-    if args.get(1).is_some_and(|a| a == "--q4-direct-w12") {
-        if args.len() != 3 || env::var_os("GAUDIUM_Q4_CAPTURE_W12").is_some() {
-            eprintln!("FAIL: --q4-direct-w12 takes one capture file and no other options");
+    if args
+        .get(1)
+        .is_some_and(|a| a == "--q4-direct-w12" || a == "--q4-direct-experts")
+    {
+        let experts = args[1] == "--q4-direct-experts";
+        if args.len() != 3 + usize::from(experts) || env::var_os("GAUDIUM_Q4_CAPTURE_W12").is_some() {
+            eprintln!("FAIL: expected only a capture for --q4-direct-w12 or a capture and kernel directory for --q4-direct-experts");
             process::exit(2);
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        let result = gaudium::engine::qwen4::direct::replay(Path::new(&args[2]));
+        let result = if experts {
+            gaudium::engine::qwen4::direct::replay_experts(Path::new(&args[2]), Path::new(&args[3]))
+        } else {
+            gaudium::engine::qwen4::direct::replay(Path::new(&args[2]))
+        };
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        let result: Result<(), String> = Err("Direct W12 requires Linux x86-64".into());
+        let result: Result<(), String> = Err("Direct expert execution requires Linux x86-64".into());
         if let Err(e) = result {
             eprintln!("FAIL: {e}");
             process::exit(1);

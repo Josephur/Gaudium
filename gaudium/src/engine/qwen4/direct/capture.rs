@@ -2,7 +2,7 @@
 //! The direct process gets tensor bytes only. No addresses survive device teardown.
 
 use super::super::{Addrs, EngineConfig, ModelFamily, ModelSpec, Q4LoadGraphs, Q4Run, Qwen4Engine};
-use super::{EXPERTS as SLOTS, MATRIX, OUT, ROW};
+use super::{combine, EXPERTS as SLOTS, MATRIX, OUT, ROW};
 use crate::engine::lm_head::LmHeadPrecision;
 use crate::synapse::ffi::SynDataType;
 use g2cf_mme_desc::{K, N};
@@ -14,6 +14,9 @@ const BANK_SIZE: usize = 256;
 const ROUTE: &str = "L0_rid";
 const INPUT: &str = "L0_mw_xg2";
 const OUTPUT: &str = "L0_mw_GU";
+const ACTIVATION: &str = "L0_mw_ACT";
+const DOWN_OUTPUT: &str = "L0_mw_Yb3";
+const DOWN_WEIGHT: &str = "L0_EW3";
 const WEIGHT: &str = "L0_EW12";
 
 pub(in super::super) struct Capture(PathBuf);
@@ -52,7 +55,8 @@ impl Capture {
     }
 
     pub(in super::super) fn expose(&self, mut names: Vec<String>) -> Vec<String> {
-        names.extend([ROUTE, INPUT, OUTPUT].map(str::to_owned));
+        names.extend([ROUTE, INPUT, OUTPUT, ACTIVATION, DOWN_OUTPUT].map(str::to_owned));
+        names.extend(combine::DATA.iter().map(|(name, _, _)| name.to_string()));
         names
     }
 
@@ -62,6 +66,16 @@ impl Capture {
         for (name, ty, dims) in [
             (ROUTE, SynDataType::Int32, &[SLOTS as u64, 1][..]),
             (INPUT, SynDataType::Bf16, &[K as u64, SLOTS as u64][..]),
+            (
+                ACTIVATION,
+                SynDataType::Bf16,
+                &[(N / 2) as u64, 1, SLOTS as u64][..],
+            ),
+            (
+                DOWN_OUTPUT,
+                SynDataType::Bf16,
+                &[K as u64, 1, SLOTS as u64][..],
+            ),
             (OUTPUT, SynDataType::Bf16, &[N as u64, 1, SLOTS as u64][..]),
         ] {
             if !tensors.iter().any(|(n, t, d, bytes)| {
@@ -72,7 +86,20 @@ impl Capture {
                 ));
             }
         }
-        if g.plan.weights.get(WEIGHT) != Some(&((BANK_SIZE * MATRIX) as u64)) {
+        for (i, (name, ty, dims)) in combine::DATA.iter().enumerate() {
+            if !tensors.iter().any(|(n, t, d, bytes)| {
+                n == name
+                    && t == ty
+                    && d == dims
+                    && *bytes == combine::bytes(i) as u64
+                    && g.plan.scratch.get(*name) == Some(bytes)
+            }) {
+                return Err(format!("{ENV} incompatible combine tensor {name}"));
+            }
+        }
+        if g.plan.weights.get(WEIGHT) != Some(&((BANK_SIZE * MATRIX) as u64))
+            || g.plan.weights.get(DOWN_WEIGHT) != Some(&((BANK_SIZE * super::DOWN) as u64))
+        {
             return Err(format!("{ENV} requires the full BF16 layer-0 expert bank"));
         }
         Ok(())
@@ -88,7 +115,12 @@ impl Capture {
         };
         let addr = |name, len| span(&eng.addrs, name, len);
         let ids = read(addr(ROUTE, SLOTS * 4)?, SLOTS * 4)?;
-        let experts = expert_addresses(addr(WEIGHT, BANK_SIZE * MATRIX)?, &ids)?;
+        let experts = expert_addresses(addr(WEIGHT, BANK_SIZE * MATRIX)?, &ids, MATRIX)?;
+        let downs = expert_addresses(
+            addr(DOWN_WEIGHT, BANK_SIZE * super::DOWN)?,
+            &ids,
+            super::DOWN,
+        )?;
         let gathered = read(addr(INPUT, SLOTS * ROW)?, SLOTS * ROW)?;
         if !gathered.chunks_exact(ROW).all(|r| r == &gathered[..ROW]) {
             return Err(format!("{ENV} K=0 gather rows disagree"));
@@ -99,7 +131,21 @@ impl Capture {
         for addr in experts {
             weights.extend_from_slice(&read(addr, MATRIX)?);
         }
-        super::write_capture(&self.0, &gathered[..ROW], &weights, &output)
+        let mut down = Vec::with_capacity(SLOTS * super::DOWN);
+        for addr in downs {
+            down.extend_from_slice(&read(addr, super::DOWN)?);
+        }
+        let act = read(addr(ACTIVATION, SLOTS * super::ACT)?, SLOTS * super::ACT)?;
+        let y = read(addr(DOWN_OUTPUT, SLOTS * ROW)?, SLOTS * ROW)?;
+        let mut tail = Vec::with_capacity(combine::SIZE);
+        for (i, (name, _, _)) in combine::DATA.iter().enumerate() {
+            let n = combine::bytes(i);
+            tail.extend_from_slice(&read(addr(name, n)?, n)?);
+        }
+        super::write_capture(
+            &self.0,
+            [&gathered[..ROW], &weights, &output, &down, &act, &y, &tail],
+        )
     }
 }
 
@@ -117,9 +163,12 @@ fn span(addrs: &Addrs, name: &str, len: usize) -> Result<u64, String> {
         .ok_or_else(|| format!("{ENV} missing or invalid HBM span for {name}"))
 }
 
-// TODO(rusty-bends-overhaul): Eight distinct router IDs each address one complete EW12 matrix.
-fn expert_addresses(base: u64, ids: &[u8]) -> Result<[u64; SLOTS], String> {
-    if ids.len() != 4 * SLOTS || base.checked_add((BANK_SIZE * MATRIX) as u64).is_none() {
+// TODO(rusty-bends-overhaul): Eight distinct router IDs each address one complete EW12 or EW3 matrix.
+fn expert_addresses(base: u64, ids: &[u8], bytes: usize) -> Result<[u64; SLOTS], String> {
+    if !matches!(bytes, MATRIX | super::DOWN)
+        || ids.len() != 4 * SLOTS
+        || base.checked_add((BANK_SIZE * bytes) as u64).is_none()
+    {
         return Err(format!("{ENV} invalid route or expert bank size"));
     }
     let mut addresses = [0; SLOTS];
@@ -130,7 +179,7 @@ fn expert_addresses(base: u64, ids: &[u8]) -> Result<[u64; SLOTS], String> {
             return Err(format!("{ENV} invalid or duplicate expert ID {id}"));
         }
         seen[id] = true;
-        *dst = base + (id * MATRIX) as u64;
+        *dst = base + (id * bytes) as u64;
     }
     Ok(addresses)
 }
@@ -204,14 +253,19 @@ mod tests {
         addrs.weights.insert(WEIGHT.into(), 0x1001_60ff_ffff_fff0);
         assert!(span(&addrs, WEIGHT, BANK_SIZE * MATRIX).is_err());
         assert_eq!(
-            expert_addresses(base, &raw).unwrap(),
+            expert_addresses(base, &raw, MATRIX).unwrap(),
             ids.map(|i| base + i as u64 * MATRIX as u64)
         );
-        assert!(expert_addresses(base, &raw[..28]).is_err());
-        assert!(expert_addresses(u64::MAX, &raw).is_err());
+        assert!(expert_addresses(base, &raw[..28], MATRIX).is_err());
+        assert!(expert_addresses(u64::MAX, &raw, MATRIX).is_err());
+        assert_eq!(
+            expert_addresses(base, &raw, super::super::DOWN).unwrap(),
+            ids.map(|id| base + id as u64 * super::super::DOWN as u64)
+        );
+        assert!(expert_addresses(base, &raw, 0).is_err());
         for invalid in [0, 256, u32::MAX] {
             raw[..4].copy_from_slice(&invalid.to_le_bytes());
-            assert!(expert_addresses(base, &raw).is_err());
+            assert!(expert_addresses(base, &raw, MATRIX).is_err());
         }
     }
 }

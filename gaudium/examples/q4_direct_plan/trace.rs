@@ -100,6 +100,55 @@ fn median(mut v: Vec<u64>) -> f64 {
     (v[(v.len() - 1) / 2] as f64 + v[v.len() / 2] as f64) / 2000.0
 }
 
+// Compare the exact dependency segment replayed by --q4-direct-experts.
+// Count unrelated device activity inside the interval when measuring idle.
+fn expert_window(events: &[Event<'_>], carried: Option<Event<'_>>) -> Result<[u64; 4]> {
+    let is_mme = |e: &Event<'_>| {
+        e.engine == "MME" && (e.name.starts_with("L0_mw_w12_") || e.name.starts_with("L0_mw_w3_"))
+    };
+    let is_tpc = |e: &Event<'_>| e.engine == "TPC" && e.name == "L0_mw_sw";
+    let mut mme = Union::default();
+    let mut tpc = Union::default();
+    let mut names = BTreeSet::new();
+    let mut start = u64::MAX;
+    for e in events {
+        if is_mme(e) {
+            mme.add(e);
+        } else if is_tpc(e) {
+            tpc.add(e);
+        } else {
+            continue;
+        }
+        names.insert(e.name);
+        start = start.min(e.start);
+    }
+    if names.len() != 17
+        || tpc.busy == 0
+        || !(0..8).all(|i| {
+            ["w12", "w3"]
+                .iter()
+                .all(|op| names.contains(format!("L0_mw_{op}_{i}").as_str()))
+        })
+    {
+        return Err("incomplete layer-0 expert trace".into());
+    }
+    let end = mme.end.max(tpc.end);
+    let mut all = Union::default();
+    for &event in carried
+        .iter()
+        .chain(events)
+        .take_while(|e| e.start < end)
+        .filter(|e| e.end > start)
+    {
+        all.add(&Event {
+            start: event.start.max(start),
+            end: event.end.min(end),
+            ..event
+        });
+    }
+    Ok([end - start, mme.busy, tpc.busy, end - start - all.busy])
+}
+
 pub fn report(plan: &DecodePlan, path: &Path) -> Result<()> {
     let mut group = BTreeMap::new();
     for (name, s) in &plan.unsupported {
@@ -157,6 +206,18 @@ pub fn report(plan: &DecodePlan, path: &Path) -> Result<()> {
             .unwrap();
         if range[1] < events.len() && end > events[range[1]].start {
             return Err("overlapping compute launches".into());
+        }
+        let window = expert_window(raw, carried)?;
+        for (name, value) in [
+            "L0 expert span",
+            "L0 expert MME",
+            "L0 expert TPC",
+            "L0 expert idle",
+        ]
+        .into_iter()
+        .zip(window)
+        {
+            times.entry(name.to_owned()).or_default().push(value);
         }
         let mut prev = &raw[0];
         let mut all = Union::default();
@@ -259,4 +320,48 @@ fn dma_can_span_multiple_launches() {
     let second = carry_in(&mut dma, &e[1..4], 5000).unwrap();
     assert_eq!((second.start, second.end), (5000, 9000));
     assert!(carry_in(&mut dma, &e[4..], 9000).is_none());
+}
+
+#[test]
+fn expert_window_clips_background_activity_and_requires_all_products() {
+    let names: Vec<_> = ["w12", "w3"]
+        .iter()
+        .flat_map(|op| (0..8).map(move |i| format!("L0_mw_{op}_{i}")))
+        .collect();
+    let mut events = vec![Event {
+        start: 0,
+        end: 12,
+        engine: "DMA",
+        name: "upload",
+    }];
+    for (i, name) in names.iter().enumerate() {
+        if i == 8 {
+            events.push(Event {
+                start: 21,
+                end: 23,
+                engine: "TPC",
+                name: "L0_mw_sw",
+            });
+        }
+        let start = 10 + i as u64 + if i >= 8 { 8 } else { 0 };
+        events.push(Event {
+            start,
+            end: start + 2,
+            engine: "MME",
+            name,
+        });
+    }
+    events.push(Event {
+        start: 33,
+        end: 100,
+        engine: "DMA",
+        name: "download",
+    });
+    assert_eq!(expert_window(&events, None).unwrap(), [25, 18, 2, 5]);
+    let dma = Event {
+        end: 22,
+        ..events[0]
+    };
+    assert_eq!(expert_window(&events, Some(dma)).unwrap(), [25, 18, 2, 3]);
+    assert!(expert_window(&events[..16], None).is_err());
 }

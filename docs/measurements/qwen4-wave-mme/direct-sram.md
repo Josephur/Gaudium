@@ -1,11 +1,80 @@
-# Qwen4 BF16 gate and up projections on Direct-SCAL
+# Qwen4 BF16 expert execution on Direct-SCAL
 
-**Scope.** One real decode activation, all eight active layer-0 experts, one
-Gaudi 2 HL-225. This prototype can replay that projection without loading
-`libSynapse.so`. Generation still uses Synapse. There is no Direct-SCAL token
-rate, layer-to-layer handoff or measured reduction in full-step bubbles yet.
+**Scope.** One real decode activation and all eight active layer-0 experts of
+Qwen4-35B-A3B on one HL-225. The direct process runs the gate/up projections
+(W12), SwiGLU, down projections (W3) and the weighted expert reduction without
+loading `libSynapse.so`. Routing decisions, the shared expert result and
+weights come from a separate Synapse capture. Generation still uses Synapse.
+Full direct token rate, cross-layer execution and full-step bubble reduction
+remain unmeasured.
 
-## Paired SRAM and HBM comparison
+## Eight expert chains versus three stages
+
+Tier A, December 12, 2026, Indianapolis (EST). Same model, prompt, checkpoint
+and precision as the original measurement below. The BF16 K=0 capture
+reproduced the 128 reference tokens. Two fresh Direct-SCAL processes used
+separate exclusive leases and the [public SDK snapshot](https://github.com/Josephur/G2CFirm-SDK/tree/043adcce66e66b1cea8e54d5784e6b68c28dc041)
+corresponding to G2CFirm `2594ffd5`. Both used stock images, one 48 MiB SRAM
+arena and the same guarded output buffers. The 32 MiB W12 bank was resident
+in either SRAM or HBM. W3 occupied 16 MiB in HBM. All intermediate rows
+stayed in SRAM.
+
+One schedule issues eight device-ordered MME → TPC → MME chains with a
+completion per expert. The other batches all eight W12 products, launches
+one eight-slot SwiGLU kernel, then batches all eight W3 products. It drains
+between stages. The comparison changes both submission count and TPC work
+distribution. Each process prefetched the kernel, warmed each arm once
+and rotated the starting arm for 31 scored trials.
+
+| Schedule and W12 placement | Host µs, run 1 | Host µs, run 2 | Submit to drain µs, run 1 | Submit to drain µs, run 2 |
+|:--|--:|--:|--:|--:|
+| Eight chains, SRAM | 229.179 | 228.356 | 173.590 | 175.166 |
+| Eight chains, HBM | 237.233 | 236.292 | 182.229 | 183.501 |
+| Three stages, SRAM | 113.497 | 113.027 | 92.126 | 92.335 |
+| Three stages, HBM | 123.106 | 122.134 | 101.324 | 101.465 |
+
+With W12 in SRAM, batching by stage reduced median submission-through-drain
+time by 46.9% and 47.3% relative to the eight direct chains. Within the three-stage
+schedule, SRAM reduced this interval by 9.1% and 9.0% relative to HBM.
+All four columns report medians, separately for each process.
+
+The host clock covers preparation, grant checks, submission and completion.
+The inner clock sums the intervals from each submission until its observed
+completion. Both exclude initial packing, uploads, verification and the
+separate reduction check. Every trial began with poisoned destinations.
+Each arm checked 8,192 W12, 4,096 SwiGLU and 16,384 W3 BF16 values against
+Synapse. A separate fresh three-stage run fed W3 directly to the TPC
+reduction with no intermediate readback or upload. The 2,048 combined
+BF16 values matched. All guards, inputs, code and command pages passed
+readback in both processes.
+
+The corresponding Synapse device interval from the first W12 event to
+the last W3 event had a median span of 35.504 µs across 16 steps. The
+independent medians were 28.575 µs of expert MME activity, 2.895 µs of
+SwiGLU TPC activity and 4.055 µs with no MME, TPC or DMA running.
+This uses clipped event unions, including DMA carried in from a previous
+step. Host submission times cannot establish a device speedup over this
+reference. A common device clock is still needed.
+
+### Rejected cross-layer experiment
+
+An earlier development build continued after reduction to residual
+normalization. The driver reported a TPC read error and PMMU fault at
+`0x1000` while waiting for compute completion 1,627. The last completed
+credit was 1,626. The driver terminated that process and reported a successful
+automatic reset. No timing or correctness evidence from that run is used.
+
+Disassembly showed special-function lookup instructions in both normalization
+and the following gate. The pinned runtime has no checked coefficient table
+setup. Missing table setup is a hypothesis. The fault address alone cannot
+identify the instruction. See [G2CFirm #19](https://github.com/Josephur/G2CFirm/issues/19),
+the Tier B Gaudi 2 coefficient-table configuration interface and the
+[TPC special functions](https://docs.habana.ai/en/latest/TPC/TPC_C_Language_Spec/Built_in_Special_Functions.html).
+The replay accepts only the two audited, lookup-free instruction hashes
+for SwiGLU and reduction. It never submits either lookup kernel. The
+subsequent capture and both limited replays completed without a new fault.
+
+## Earlier W12-only SRAM and HBM comparison
 
 Tier A on the same HL-225, December 12, 2026, Indianapolis (EST).
 A fresh BF16 K=0 capture reproduced the original payload digest and all
@@ -44,7 +113,7 @@ at Gaudium `3562dd64`, B=1, K=0, context 4,096, prefill tile 64, NVMe PLE,
 BF16 dense weights, routed weights, head and KV, FP32 recurrent state, no
 drafter or vision. The Wave reference used the V1 interface of the Stage-5 MME
 image with caps `0xff`. Direct execution used stock images and the 48 MiB SRAM
-configuration from [G2CFirm at 47989d3](https://github.com/Josephur/G2CFirm/tree/47989d3/crates/g2cf-exec).
+configuration from G2CFirm `47989d3`.
 
 A dedicated `--profile-steps 0-15:<file>` run on the 173-token JSON prompt
 matched all 128 greedy output IDs from an uninstrumented run and the capture
@@ -94,17 +163,23 @@ a 128-token cap, `--chat --no-think --temperature 0` and a 36-token warm-up.
 
 ## What runs directly
 
-The capture process exposes the first layer's route IDs, gathered input and
-gate/up output. After the first K=0 step completes, it checks that all eight
-gathered rows match, validates eight distinct IDs and reads their actual
-matrices in slot order. A new mode-0600 file contains tensor bytes, format
+The capture process exposes the first layer's route IDs, slot positions,
+router weights, shared expert result, gathered input and reference outputs.
+After the first K=0 step completes, it checks that all eight gathered rows
+match, validates eight distinct IDs and reads their actual matrices in
+slot order. A new mode-0600 file contains tensor bytes, format
 version and a SHA-256 checksum. It contains model weights and prompt-derived
 data. Keep it private, outside the source tree, and delete it after replay.
 
 The replay process checks size, version, checksum and finiteness before
 opening the card. No device addresses or commands come from the file.
 The process validates the pinned SDK, lease, stock configuration, cluster,
-completion queues and allocations. The paired test uses the G2CFirm crates at
+completion queues and allocations. Expert replay also verifies the SHA-384
+digest of each kernel's instruction bytes before acquiring a context. Its
+separate 16 KiB guarded SRAM region holds the slot map, router weights,
+shared expert result and combined output. Only the three inputs are uploaded.
+
+The earlier W12-only placement test used the G2CFirm crates at
 `44437fa45deaa6ace04d1744fd5d73a56a126265`. The SRAM arena reserves 32 MiB for
 eight K=2,048 by N=1,024 matrices, 2 MiB for input scratch and 8.03125 MiB
 for guarded output tiles. Transposition preserves every BF16 bit. Only the
@@ -121,8 +196,9 @@ completion increments before readback or teardown.
 Use the pinned 1.24.2 SDK on Linux x86-64 with an exclusive queue that sets
 `GAUDI_CARD_OWNER` and exposes its holder record under `GAUDI_CARDLOCK_DIR`.
 Use a new private capture path. Obtain the full SRAM patch from the pinned
-crate and leave firmware overrides unset for the second process. Run the
-two commands in sequence, allowing the capture context to drain and exit.
+crate, use the pinned Wave kernel objects from the reference build
+and leave firmware overrides unset for the second process. Run the commands
+in sequence, allowing the capture context to drain and exit.
 
 ```sh
 gaudi-card run --owner dev/q4-capture --lease 30 --wait 240 -- \
@@ -132,8 +208,13 @@ gaudi-card run --owner dev/q4-capture --lease 30 --wait 240 -- \
   --chat --no-think --temperature 0 --prompt-file "$PROMPT" --max-new 128 --dump-tokens
 
 gaudi-card run --owner dev/q4-replay --lease 30 --wait 240 -- \
-  env SCAL_CFG_OVERRIDE_PATH="$FULL_SRAM_PATCH" gaudium --q4-direct-w12 "$CAPTURE"
+  env SCAL_CFG_OVERRIDE_PATH="$FULL_SRAM_PATCH" \
+  gaudium --q4-direct-experts "$CAPTURE" "$KERNELS"
 ```
+
+Use `--q4-direct-w12 "$CAPTURE"` instead for the W12-only measurement.
+That command also accepts the original version 1 capture. Expert replay
+requires a new version 2 capture. Delete the capture after the last replay.
 
 ## Whole-step plan and remaining work
 
@@ -154,8 +235,8 @@ reader of any alias finishes. This includes all 40 layers and their
 activation handoffs. The planner refuses explicit execution orders that
 it cannot preserve.
 
-The following is an offline 48 MiB layout independent of the one-projection
-test. Hot weights are selected in a deterministic order. This proves capacity
+The following is an offline 48 MiB layout independent of the replay
+tests. Hot weights are selected in a deterministic order. This proves capacity
 for this schedule. The selections have yet to be tested for full-step speed.
 
 | Reservation | Tensors | Bytes |
@@ -164,34 +245,35 @@ for this schedule. The selections have yet to be tested for full-step speed.
 | Padded GDN BA | 30 | 15,728,640 |
 | Norms and shared gates | 194 | 1,586,176 |
 | Routers, layer order | 22 | 23,068,672 |
-| Reused activation scratch | 4,434 | 4,657,792 |
+| Reused activation scratch | 4,436 | 4,657,792 |
 | Unallocated | | 47,488 |
 | Total | | 50,331,648 |
 
-Of 1,235 GEMMs and 20 batch GEMMs, 460 source nodes can be represented as
-810 checked K=2,048, N=1,024 tiles. Of these tiles, 440 split wide outputs
-along N, 50 combine pairs of 512-wide outputs sharing an input and level,
-and 320 are routed gate/up products. The packing tests preserve BF16 bits
-and column order without splitting a dot product. Host tests construct both
-engines' descriptors for each tile. A routed tile needs a validated expert
-selection. Partial schedules fail the completeness check before execution.
+Of 1,235 GEMMs and 20 batch GEMMs, 1,225 source nodes have checked
+BF16 tile plans. The 1,427 tiles include 640 routed products and 50 pairs of
+512-wide products sharing a level and input. This includes W3, the PLE
+projections and the vocabulary head. External PLE inputs have space from the
+start of the step and logits live through readback. The layout splits wide
+outputs along N and preserves complete K reductions. The tests instantiate
+both engines' descriptors for every tile and check bit-preserving packing.
+The count measures descriptor coverage only.
 
-The same 16-step reference trace shows which missing shapes matter.
-Exposed time is the reduction in the measured all-engine union when the
-events of that class are removed. This measures overlap in the reference
-and cannot predict a new schedule's latency.
+Thirty FP32-output matrix nodes remain. The trace below covers ten instances
+of each shape per step. Exposed time measures how much the all-engine union
+shrinks when that class is removed. It cannot predict a new schedule's latency.
 
-| M=1 BF16 matrix | Products per step | Median union, µs | Median exposed, µs |
-|:--|--:|--:|--:|
-| K=512 N=2,048 | 360 | 568.111 | 500.846 |
-| K=8,192 N=256 | 81 | 498.941 | 498.941 |
-| K=2,048 N=248,320 | 1 | 433.793 | 433.793 |
-| K=4,096 N=2,048 | 40 | 352.522 | 352.522 |
+| Batch | M | K | N | B transposed | Median union, µs | Median exposed, µs |
+|--:|--:|--:|--:|:--|--:|--:|
+| 1 | 4 | 128 | 1,024 | yes | 11.133 | 11.133 |
+| 2 | 8 | 256 | 2,176 | yes | 23.242 | 23.242 |
+| 2 | 8 | 2,176 | 256 | no | 24.933 | 24.933 |
 
-Full direct execution still lacks 795 matrix nodes and 691 other operations.
-The pinned MME constructor has fixed K and N. The TPC interface authenticates
-one fixed copy program. See [additional geometry](https://github.com/Josephur/G2CFirm/issues/9)
-and [dependent TPC execution](https://github.com/Josephur/G2CFirm/issues/10).
-After these interfaces are available the engine still needs actual kernel
-bindings, route publication, dependencies, cache and recurrent state updates,
-sampling and full-step silicon verification. Generation stays on Synapse.
+The whole-step planner also counts 691 other operations with no whole-step
+execution binding. It rejects incomplete plans. Work remaining includes
+[FP32 outputs and batches](https://github.com/Josephur/G2CFirm/issues/17),
+[live routing](https://github.com/Josephur/G2CFirm/issues/11),
+[dependencies](https://github.com/Josephur/G2CFirm/issues/12),
+[batched chains](https://github.com/Josephur/G2CFirm/issues/18),
+safe lookup kernels, cache and recurrent state updates, sampling and
+[device timing](https://github.com/Josephur/G2CFirm/issues/14).
+A complete decode still needs silicon token, quality and performance checks.

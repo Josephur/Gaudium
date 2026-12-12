@@ -15,18 +15,29 @@ fn released_graph_has_exact_coverage_and_refuses_partial_execution() {
     assert_eq!(p.levels.iter().map(Vec::len).sum::<usize>(), 1896);
     assert_eq!(p.shapes.len(), 18);
     assert_eq!(p.shapes.values().sum::<usize>(), 1255);
-    assert_eq!(p.tiles.len(), 810);
+    assert_eq!(p.tiles.len(), 1427);
     assert_eq!(p.tiles.iter().filter(|t| t.second.is_some()).count(), 50);
     assert_eq!(
         p.tiles.iter().filter(|t| t.routed_slot.is_some()).count(),
-        320
+        640
     );
-    assert_eq!(p.unsupported.len(), 795);
+    assert_eq!(p.unsupported.len(), 30);
     assert_eq!(p.other_ops.values().sum::<usize>(), 691);
-    assert_eq!(p.unsupported["L2_mw_w3_0"].k, 512);
+    let down = p.tiles.iter().find(|t| t.node == "L2_mw_w3_0").unwrap();
+    assert_eq!((down.k, down.n, down.routed_slot), (512, 2048, Some(0)));
+    assert_eq!(down.weight, "L2_EW3");
+    assert!(p.unsupported.values().all(|s| s.output == "f32"));
     assert_eq!(p.unsupported["L3_pv"].output, "f32");
     assert!(!p.unsupported["L3_pv"].transpose_b);
-    assert_eq!(p.unsupported["logits_gemm"].n, 248320);
+    let lm: Vec<_> = p.tiles.iter().filter(|t| t.node == "logits_gemm").collect();
+    assert_eq!(lm.len(), 61);
+    assert_eq!(
+        lm.last().unwrap().column + lm.last().unwrap().n as u64,
+        248320
+    );
+    assert_eq!(p.activations["L1_ple_emb"].first, 0);
+    assert_eq!(p.activations["logits"].last, p.levels.len() - 1);
+    assert!(p.tiles.iter().any(|t| t.node == "L1_ple_k_gemm"));
     assert!(p.require_complete().is_err());
     let mut spec = spec_35b();
     spec.gdn_k_dim = 64;
@@ -127,7 +138,7 @@ fn schedule_respects_single_grouped_and_data_dependencies_and_rejects_cycles() {
 
 #[test]
 fn both_engine_descriptors_cover_each_planned_tile_and_reject_missing_routes() {
-    let mut hbm = Arena::hbm(0x1001_6000_0000_0000, 64 << 30).unwrap();
+    let mut hbm = Arena::hbm(0x1001_6000_0000_0000, 80 << 30).unwrap();
     let mut banks = BTreeMap::new();
     let ids = [255, 5, 7, 100, 203, 119, 0, 1];
     for t in &real().tiles {
@@ -137,6 +148,7 @@ fn both_engine_descriptors_cover_each_planned_tile_and_reject_missing_routes() {
         let route = t.routed_slot.map(|_| &ids);
         let gemm = t.bind(bank, route).unwrap();
         assert_eq!(gemm.tile_count(), 1);
+        assert_eq!(gemm.dimensions(), [1, t.k, t.n]);
         assert_ne!(
             gemm.descriptor(0, 0, 0).unwrap(),
             gemm.descriptor(0, 1, 0).unwrap()
@@ -181,16 +193,16 @@ fn paired_and_wide_packing_preserve_bf16_bits_and_column_order() {
         .iter()
         .filter(|t| t.node == "L0_qkvz_gemm")
         .collect();
-    assert_eq!(wide.len(), 12);
+    assert_eq!(wide.len(), 3);
     let mut rows = vec![0; 12 * 2 * half];
-    rows[11 * 2 * half..][..2].copy_from_slice(&b[..2]);
-    assert_eq!(&wide[11].pack(&rows, None).unwrap()[..2], &b[..2]);
+    rows[8 * 2 * half..][..2].copy_from_slice(&b[..2]);
+    assert_eq!(&wide[2].pack(&rows, None).unwrap()[..2], &b[..2]);
     for (j, item) in wide.iter().enumerate() {
         assert_eq!(
             item.output,
             p.activations["L0_qkvz"]
                 .span
-                .subspan(j as u64 * 2048, 2048)
+                .subspan(j as u64 * 8192, 8192)
                 .unwrap()
         );
     }
@@ -201,10 +213,15 @@ fn simultaneously_live_physical_writes_never_overlap_across_the_trunk() {
     let spec = spec_35b();
     let g = graphs::build_q4_decode_step_graph_mode(&spec, KV_CHUNK, 1, true, true, &[]);
     let p = real();
-    let mut writes = Vec::new();
+    // The external PLE input starts live before the first compute step.
+    let mut writes = vec![("L1_ple_emb", &p.activations["L1_ple_emb"])];
     for (i, node) in g.node_io_views().iter().enumerate() {
         if !connect(&g, i, node, &mut Links::new()).unwrap() {
-            for t in node.outputs.iter().filter(|t| !t.persistent) {
+            for t in node
+                .outputs
+                .iter()
+                .filter(|t| !t.persistent || t.name == "logits")
+            {
                 let a = &p.activations[t.name];
                 assert_eq!(t.bytes, a.span.bytes());
                 writes.push((t.name, a));
@@ -225,4 +242,41 @@ fn simultaneously_live_physical_writes_never_overlap_across_the_trunk() {
         }
         live.push((name, a));
     }
+}
+
+#[test]
+fn output_tiles_form_a_complete_ordered_partition_including_the_head_tail() {
+    let mut ends = BTreeMap::<&str, (u64, u64)>::new();
+    let plan = real();
+    for t in &plan.tiles {
+        let (col, address) = ends.entry(&t.node).or_insert((0, t.output.address()));
+        assert_eq!(t.column, *col);
+        assert_eq!(t.output.address(), *address);
+        assert_eq!(t.output.bytes(), u64::from(t.n) * 2);
+        *address += t.output.bytes();
+        *col += u64::from(t.n);
+        if t.routed_slot.is_some() {
+            assert_eq!(t.bank_bytes, 256 * 2 * u64::from(t.k) * u64::from(t.n));
+        }
+    }
+    assert_eq!(ends.len() + 50 + plan.unsupported.len(), 1255);
+    assert_eq!(ends["logits_gemm"].0, 248320);
+    assert_eq!(ends["L0_attn_gemm"].0, 2048);
+}
+
+#[test]
+fn down_weight_packing_preserves_bf16_and_rejects_wrong_expert_extent() {
+    let down = real()
+        .tiles
+        .iter()
+        .find(|t| t.node == "L0_mw_w3_7")
+        .unwrap();
+    let mut w = vec![0u8; super::super::DOWN];
+    w[1024..1026].copy_from_slice(&0x8000u16.to_le_bytes());
+    w[2..4].copy_from_slice(&0xbf80u16.to_le_bytes());
+    let packed = down.pack(&w, None).unwrap();
+    assert_eq!(packed[2..4], 0x8000u16.to_le_bytes());
+    assert_eq!(packed[4096..4098], 0xbf80u16.to_le_bytes());
+    assert!(down.pack(&w[2..], None).is_err());
+    assert!(down.pack(&w, Some(&w)).is_err());
 }

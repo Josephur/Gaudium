@@ -1,8 +1,11 @@
-//! Replay the eight first-layer Qwen4 BF16 gate/up products of a real decode
+//! Replay the first-layer Qwen4 BF16 experts of a real decode
 //! step with stock SCAL. Capture and replay run in separate processes. Only
 //! tensor bytes cross the boundary. All addresses come from the live owner.
 pub(crate) mod capture;
+mod combine;
 mod device;
+mod experts;
+pub use experts::replay_experts;
 pub mod planner;
 
 use crate::synapse::recipe_cache::sha256_hex;
@@ -22,6 +25,10 @@ const ROW: usize = 2 * K as usize;
 const OUT: usize = 2 * N as usize;
 const MATRIX: usize = ROW * N as usize;
 const PAYLOAD: usize = ROW + EXPERTS * (MATRIX + OUT);
+const ACT: usize = OUT / 2;
+const DOWN: usize = ACT * K as usize;
+const EXTRA: usize = EXPERTS * (DOWN + ACT + ROW);
+const EXPERT_MAGIC: &[u8; 8] = b"Q4W12\x02\0\0";
 const MAGIC: &[u8; 8] = b"Q4W12\x01\0\0";
 const HEADER: usize = MAGIC.len() + 64;
 const PAGE: u64 = 4096;
@@ -32,7 +39,11 @@ fn validate(input: &[u8], weights: &[u8], expected: &[u8]) -> Result<(), String>
     if (input.len(), weights.len(), expected.len()) != (ROW, EXPERTS * MATRIX, EXPERTS * OUT) {
         return Err("Qwen4 W12 capture has the wrong geometry".into());
     }
-    for bytes in [input, weights, expected] {
+    finite(&[input, weights, expected])
+}
+
+fn finite(parts: &[&[u8]]) -> Result<(), String> {
+    for bytes in parts {
         if bytes
             .as_chunks::<2>()
             .0
@@ -45,14 +56,15 @@ fn validate(input: &[u8], weights: &[u8], expected: &[u8]) -> Result<(), String>
     Ok(())
 }
 
-pub(crate) fn write_capture(
-    path: &Path,
-    input: &[u8],
-    weights: &[u8],
-    expected: &[u8],
-) -> Result<(), String> {
+pub(crate) fn write_capture(path: &Path, parts: [&[u8]; 7]) -> Result<(), String> {
+    let [input, weights, expected, down, act, y, tail] = parts;
+    combine::validate(tail)?;
     validate(input, weights, expected)?;
-    let payload = [input, weights, expected].concat();
+    if (down.len(), act.len(), y.len()) != (EXPERTS * DOWN, EXPERTS * ACT, EXPERTS * ROW) {
+        return Err("invalid BF16 expert capture extent".into());
+    }
+    finite(&[down, act, y])?;
+    let payload = parts.concat();
     let hash = sha256_hex(&payload);
     // The capture contains original checkpoint bytes and a prompt-derived activation.
     let mut file = OpenOptions::new()
@@ -61,12 +73,14 @@ pub(crate) fn write_capture(
         .mode(0o600)
         .open(path)
         .map_err(|e| format!("create new W12 capture: {e}"))?;
-    file.write_all(MAGIC)
+    file.write_all(EXPERT_MAGIC)
         .and_then(|_| file.write_all(hash.as_bytes()))
         .and_then(|_| file.write_all(&payload))
         .and_then(|_| file.sync_all())
         .map_err(|e| format!("write W12 capture: {e}"))?;
-    eprintln!("[gaudium] captured Qwen4 layer 0 BF16 W12, 8 active experts, SHA-256 {hash}");
+    eprintln!(
+        "[gaudium] captured Qwen4 layer 0 BF16 W12/SwiGLU/W3, 8 active experts, SHA-256 {hash}"
+    );
     Ok(())
 }
 
@@ -76,23 +90,28 @@ fn read_capture(path: &Path) -> Result<Vec<u8>, String> {
 }
 
 fn decode_capture(file: impl Read) -> Result<Vec<u8>, String> {
-    let mut data = Vec::with_capacity(HEADER + PAYLOAD + 1);
-    file.take((HEADER + PAYLOAD + 1) as u64)
+    let mut data = Vec::with_capacity(HEADER + PAYLOAD + EXTRA + combine::SIZE + 1);
+    file.take((HEADER + PAYLOAD + EXTRA + combine::SIZE + 1) as u64)
         .read_to_end(&mut data)
         .map_err(|e| format!("read W12 capture: {e}"))?;
-    if data.len() != HEADER + PAYLOAD
-        || !data.starts_with(MAGIC)
-        || &data[MAGIC.len()..HEADER] != sha256_hex(&data[HEADER..]).as_bytes()
-    {
+    let v1 = data.starts_with(MAGIC) && data.len() == HEADER + PAYLOAD;
+    let v2 =
+        data.starts_with(EXPERT_MAGIC) && data.len() == HEADER + PAYLOAD + EXTRA + combine::SIZE;
+    if !(v1 || v2) || &data[MAGIC.len()..HEADER] != sha256_hex(&data[HEADER..]).as_bytes() {
         return Err("invalid W12 capture version, size or SHA-256".into());
     }
     let (x, w, y) = tensors(&data);
     validate(x, w, y)?;
+    if v2 {
+        let (bf16, tail) = data[HEADER + PAYLOAD..].split_at(EXTRA);
+        finite(&[bf16])?;
+        combine::validate(tail)?;
+    }
     Ok(data)
 }
 
 fn tensors(data: &[u8]) -> (&[u8], &[u8], &[u8]) {
-    let (x, rest) = data[HEADER..].split_at(ROW);
+    let (x, rest) = data[HEADER..HEADER + PAYLOAD].split_at(ROW);
     let (w, y) = rest.split_at(EXPERTS * MATRIX);
     (x, w, y)
 }
@@ -100,10 +119,15 @@ fn tensors(data: &[u8]) -> (&[u8], &[u8], &[u8]) {
 // Preserve every BF16 bit. Wave stores B as N contiguous rows of K, the
 // pinned direct descriptor consumes K contiguous rows of N.
 fn transpose(source: &[u8]) -> Vec<u8> {
-    let mut out = vec![0; MATRIX];
-    for (n, row) in source.chunks_exact(ROW).enumerate() {
+    transpose_bf16(source, ROW, OUT)
+}
+
+fn transpose_bf16(source: &[u8], row: usize, out_row: usize) -> Vec<u8> {
+    debug_assert_eq!(source.len(), row * out_row / 2);
+    let mut out = vec![0; source.len()];
+    for (n, row) in source.chunks_exact(row).enumerate() {
         for (k, pair) in row.chunks_exact(2).enumerate() {
-            let dst = k * OUT + 2 * n;
+            let dst = k * out_row + 2 * n;
             out[dst..dst + 2].copy_from_slice(pair);
         }
     }
@@ -198,6 +222,17 @@ fn command(memory: Memory, index: usize, signals: u32) -> Result<(Job, Vec<u8>),
     }
     let gemm = Gemm::new(1, Input::Bf16, p.x.address(), p.w.address(), p.y.address())
         .map_err(|e| e.to_string())?;
+    mme_page(p.page, &gemm, signals)
+}
+
+fn mme_page(page: Span, gemm: &Gemm, signals: u32) -> Result<(Job, Vec<u8>), String> {
+    if page.bytes() != PAGE
+        || !page.address().is_multiple_of(PAGE)
+        || gemm.tile_count() != 1
+        || signals != 4
+    {
+        return Err("invalid single-activation MME page".into());
+    }
     let mut image = vec![0; PAGE as usize];
     let mut put = |offset: usize, words: &[u32], size: usize| -> Result<(), String> {
         if words.len() * 4 != size || offset + size > image.len() {
@@ -219,7 +254,7 @@ fn command(memory: Memory, index: usize, signals: u32) -> Result<(Job, Vec<u8>),
         &packets::mme_ecb(736, true).map_err(|e| e.to_string())?,
         768,
     )?;
-    let program = p.page.address();
+    let program = page.address();
     let job = Job {
         group: Group::Mme,
         program,
@@ -403,7 +438,12 @@ mod tests {
     #[test]
     fn rejects_short_capture_before_acquiring_a_device() {
         use std::io::Cursor;
-        for data in [b"".as_slice(), MAGIC.as_slice(), &[0u8; HEADER + 1]] {
+        for data in [
+            b"".as_slice(),
+            MAGIC.as_slice(),
+            EXPERT_MAGIC.as_slice(),
+            &[0u8; HEADER + 1],
+        ] {
             assert!(decode_capture(Cursor::new(data)).is_err());
         }
     }

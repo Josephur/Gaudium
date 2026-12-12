@@ -1,8 +1,9 @@
-//! Sole stock-SCAL owner for the eight Qwen4 EW12 products. No general
+//! Sole stock-SCAL owner for the Qwen4 expert replay. No general
 //! command upload or foreign device address is accepted. Tier B ABI source
 //! HCL 11f9114 dependencies/scal/scal.h. Stream geometry and ordering follow
 //! the Tier A Direct SCAL results in G2CFirm 47989d3.
 
+pub(super) mod chain;
 use super::{Memory, BANK_BYTES, EXPERTS, PAGE, PROGRAMS};
 use g2cf_exec::arena::{Arena, Span, SRAM_BYTES};
 use g2cf_exec::packets::{Ccb, Completion, Direction, Job, Transfer};
@@ -619,6 +620,18 @@ impl Device {
             }
             Some(i)
         };
+        self.transfer_to(dst, data)?;
+        if let Some(i) = page {
+            self.state[i] = PageState::Written;
+        }
+        Ok(())
+    }
+
+    // Private transport. Callers must first bind the destination to a checked allocation.
+    fn transfer_to(&mut self, dst: Span, data: &[u8]) -> Result<()> {
+        if data.len() as u64 != dst.bytes() {
+            return Err("Direct-SCAL upload length mismatch".into());
+        }
         for (i, chunk) in data.chunks(STAGE).enumerate() {
             let tx = Transfer {
                 src: self.staging.info.device_address,
@@ -637,9 +650,6 @@ impl Device {
                 ccb.pdma(Direction::HostToDevice, cg, &[tx])
             })?;
         }
-        if let Some(i) = page {
-            self.state[i] = PageState::Written;
-        }
         Ok(())
     }
 
@@ -654,6 +664,19 @@ impl Device {
             self.state[i] = PageState::Written;
             Some(i)
         };
+        let out = self.transfer_from(src)?;
+        if let Some(i) = page {
+            let (job, expected) = super::command(self.memory, i, self.signals)?;
+            if out != expected {
+                self.state[i] = PageState::Empty;
+                return Err(format!("EW12 command page {i} failed readback"));
+            }
+            self.state[i] = PageState::Verified(job);
+        }
+        Ok(out)
+    }
+
+    fn transfer_from(&mut self, src: Span) -> Result<Vec<u8>> {
         let mut out = vec![0; src.bytes() as usize];
         let stage = self.staging.info.host_address.cast::<u8>();
         for (i, chunk) in out.chunks_mut(STAGE).enumerate() {
@@ -670,14 +693,6 @@ impl Device {
             })?;
             // SAFETY: the transfer's completion and CPU fence precede this read.
             unsafe { ptr::copy_nonoverlapping(stage, chunk.as_mut_ptr(), chunk.len()) };
-        }
-        if let Some(i) = page {
-            let (job, expected) = super::command(self.memory, i, self.signals)?;
-            if out != expected {
-                self.state[i] = PageState::Empty;
-                return Err(format!("EW12 command page {i} failed readback"));
-            }
-            self.state[i] = PageState::Verified(job);
         }
         Ok(out)
     }

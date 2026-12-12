@@ -5,7 +5,7 @@ use super::super::{graphs, is_q4_weight_or_table, ModelFamily, ModelSpec, KV_CHU
 use crate::synapse::ffi::SynDataType;
 use crate::synapse::graph::{GraphBuilder, NodeId, NodeIoView, TensorId, TensorView};
 use g2cf_exec::arena::{Arena, Span, CACHE_LINE, SRAM_BYTES};
-use g2cf_mme_desc::{Gemm, Input, K, N};
+use g2cf_mme_desc::{Bf16Matrix, Gemm, K, N};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 type Result<T> = std::result::Result<T, String>;
@@ -40,6 +40,8 @@ pub struct Tile {
     pub second: Option<(String, String)>,
     pub column: u64,
     bank_bytes: u64,
+    k: u32,
+    n: u32,
     pub routed_slot: Option<usize>,
 }
 
@@ -274,14 +276,24 @@ fn lifetimes<'a>(
             .inputs
             .iter()
             .chain(&node.outputs)
-            .filter(|t| !t.persistent)
+            .filter(|t| !t.persistent || matches!(t.name, "L1_ple_emb" | "logits"))
         {
             if t.bytes == 0 || t.bytes > SRAM_BYTES {
                 return Err(format!("invalid scratch tensor {}", t.name));
             }
             let x = uses.entry(t.id).or_insert((t.name, t.bytes, l, l));
-            x.2 = x.2.min(l);
-            x.3 = x.3.max(l);
+            // PLE arrives before the first launch. The logits row survives
+            // through the final argmax and the optional output readback.
+            x.2 = if t.name == "L1_ple_emb" {
+                0
+            } else {
+                x.2.min(l)
+            };
+            x.3 = if t.name == "logits" {
+                order.levels.len() - 1
+            } else {
+                x.3.max(l)
+            };
         }
     }
     let mut blocks = vec![];
@@ -584,32 +596,29 @@ impl DecodePlan {
         } else {
             shape.n
         };
-        if (
-            shape.m,
-            shape.k,
-            shape.batch,
-            shape.transpose_b,
-            shape.output,
-        ) != (1, u64::from(K), 1, true, "bf16")
-            || width % u64::from(N) != 0
-            || a.persistent
+        if (shape.m, shape.batch, shape.transpose_b, shape.output) != (1, 1, true, "bf16")
+            || !(64..=8192).contains(&shape.k)
+            || !shape.k.is_multiple_of(64)
+            || (a.persistent && a.name != "L1_ple_emb")
             || !b.persistent
-            || c.persistent
+            || (c.persistent && c.name != "logits")
         {
             return Ok(false);
         }
         let (weight, routed_slot) = if let Some(bank) = b.name.strip_suffix("_s0") {
             let (layer, part) =
                 super::super::split_layer(bank).ok_or("invalid expert bank name")?;
+            let op = match (part, shape.k, shape.n) {
+                ("EW12", 2048, 1024) => "w12",
+                ("EW3", 512, 2048) => "w3",
+                _ => return Err("unsupported routed product".into()),
+            };
             let slot = node
                 .name
-                .strip_prefix(&format!("L{layer}_mw_w12_"))
+                .strip_prefix(&format!("L{layer}_mw_{op}_"))
                 .and_then(|v| v.parse::<usize>().ok())
                 .filter(|&v| v < super::EXPERTS)
                 .ok_or("invalid routed slot")?;
-            if part != "EW12" || shape.n != u64::from(N) {
-                return Err("unsupported routed product".into());
-            }
             (bank, Some(slot))
         } else {
             (b.name, None)
@@ -628,23 +637,34 @@ impl DecodePlan {
                 .map_err(|e| e.to_string())?;
             second = Some((other.name.to_owned(), other.inputs[1].name.to_owned()));
         }
-        let bank_bytes = if routed_slot.is_some() {
-            256 * super::MATRIX as u64
-        } else {
-            width * 2 * shape.k
-        };
-        for column in (0..width).step_by(N as usize) {
+        if input.bytes() != 2 * shape.k
+            || output.bytes() != 2 * width
+            || b.bytes != 2 * shape.n * shape.k
+        {
+            return Err(format!(
+                "matrix byte count does not match shape at {}",
+                node.name
+            ));
+        }
+        let bank_bytes = width * 2 * shape.k * if routed_slot.is_some() { 256 } else { 1 };
+        // K stays whole. The short-row mapping supports four 1024-column
+        // iterations for K <= 2048. Confirm each binding has one activation.
+        let limit = if shape.k <= u64::from(K) { 4 * N } else { N };
+        for column in (0..width).step_by(limit as usize) {
+            let n = (width - column).min(u64::from(limit)) as u32;
             self.tiles.push(Tile {
                 node: node.name.to_owned(),
                 input,
                 output: output
-                    .subspan(column * 2, 2 * u64::from(N))
+                    .subspan(column * 2, 2 * u64::from(n))
                     .map_err(|e| e.to_string())?,
                 weight: weight.to_owned(),
                 second: second.clone(),
                 column,
                 routed_slot,
                 bank_bytes,
+                k: shape.k as u32,
+                n,
             });
         }
         Ok(true)
@@ -656,13 +676,15 @@ impl Tile {
     /// bits. For a routed tile, source is one expert selected by the uploader.
     // TODO(rusty-bends-overhaul): Packed N slices preserve every BF16 input bit, including signed zero.
     pub fn pack(&self, source: &[u8], second: Option<&[u8]>) -> Result<Vec<u8>> {
-        let size = super::MATRIX;
+        let row = self.k as usize * 2;
+        let out = self.n as usize * 2;
+        let size = row * self.n as usize;
         if self.second.is_some() {
             let second = second.ok_or("missing second matrix")?;
-            if source.len() != size / 2 || second.len() != size / 2 {
+            if source.len() != size / 2 || second.len() != size / 2 || self.column != 0 {
                 return Err("invalid half-width matrices".into());
             }
-            return Ok(super::transpose(&[source, second].concat()));
+            return Ok(super::transpose_bf16(&[source, second].concat(), row, out));
         }
         let want = if self.routed_slot.is_some() {
             size
@@ -673,51 +695,56 @@ impl Tile {
             return Err("incorrect matrix extent".into());
         }
         let start = (self.column as usize)
-            .checked_mul(super::ROW)
+            .checked_mul(row)
             .ok_or("weight tile overflow")?;
         let tile = source
             .get(start..)
             .and_then(|s| s.get(..size))
             .ok_or("weight tile outside matrix")?;
-        Ok(super::transpose(tile))
+        Ok(super::transpose_bf16(tile, row, out))
     }
 
-    /// Bind an already transposed tile in a planned HBM bank. Each 1,024-column
-    /// group occupies a separate K-by-N block, never a strided view of a wide B.
-    /// The caller supplies the matching layer's eight distinct expert IDs in Wave order.
-    // TODO(rusty-bends-overhaul): Sentinel zero never substitutes for an unbound route.
+    /// Each output slice has a separately transposed K-by-N weight block.
+    /// A live route selects one complete expert from a verified HBM bank.
+    // TODO(rusty-bends-overhaul): A routed binding requires eight distinct in-range IDs and a complete bank.
     pub fn bind(&self, bank: Span, route: Option<&[u32; super::EXPERTS]>) -> Result<Gemm> {
         Arena::hbm(bank.address(), bank.bytes()).map_err(|e| e.to_string())?;
         if bank.bytes() != self.bank_bytes {
             return Err("wrong weight bank extent".into());
         }
-        let size = super::MATRIX as u64;
-        let index = match (self.routed_slot, route) {
-            (None, None) if self.column % u64::from(N) == 0 => self.column / u64::from(N),
+        let row = 2 * u64::from(self.k);
+        let size = row * u64::from(self.n);
+        let offset = match (self.routed_slot, route) {
+            (None, None) => self.column.checked_mul(row).ok_or("tile offset overflow")?,
             (Some(slot), Some(ids))
-                if slot < ids.len()
-                    && bank.bytes() == 256 * size
+                if self.column == 0
+                    && slot < ids.len()
+                    && bank.bytes() == size * 256
                     && ids.iter().all(|&i| i < 256)
                     && ids.iter().collect::<BTreeSet<_>>().len() == ids.len() =>
             {
-                u64::from(ids[slot])
+                u64::from(ids[slot]) * size
             }
             _ => return Err("missing or inconsistent weight binding".into()),
         };
-        let b = bank
-            .subspan(index.checked_mul(size).ok_or("tile offset overflow")?, size)
-            .map_err(|e| e.to_string())?;
-        if self.input.bytes() != super::ROW as u64 || self.output.bytes() != super::OUT as u64 {
+        let b = bank.subspan(offset, size).map_err(|e| e.to_string())?;
+        if self.input.bytes() != row || self.output.bytes() != 2 * u64::from(self.n) {
             return Err("invalid tile buffers".into());
         }
-        Gemm::new(
+        let matrix = |s: Span, n| Bf16Matrix::new(s.address(), s.bytes(), n);
+        let gemm = Gemm::bf16(
             1,
-            Input::Bf16,
-            self.input.address(),
-            b.address(),
-            self.output.address(),
+            self.k,
+            self.n,
+            matrix(self.input, self.k),
+            matrix(b, self.n),
+            matrix(self.output, self.n),
         )
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+        if gemm.tile_count() != 1 {
+            return Err("planned tile exceeds one MME activation".into());
+        }
+        Ok(gemm)
     }
 }
 

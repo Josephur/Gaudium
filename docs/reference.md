@@ -88,6 +88,10 @@ Usage:
                                             Requires Linux x86-64, an exclusive lease,
                                             GAUDI_CARD_OWNER, GAUDI_CARDLOCK_DIR and the
                                             pinned full-sram.json SCAL_CFG_OVERRIDE_PATH.
+  gaudium --q4-direct-experts <capture> <kernels>
+                                            Replay BF16 experts through the layer 0 sum.
+                                            Requires a new capture, pinned kernels
+                                            and the same lease and SCAL setup as above.
   GAUDIUM_Q4_CAPTURE_W12                   New private file for a Qwen4-35B-A3B BF16
                                             --generate run with Wave MME and no draft.
                                             Contains weights and prompt-derived data.
