@@ -128,7 +128,7 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         const uint64_t min_s = u + (kt - u) / (uint64_t)C;
         if (S < min_s) return GLUE_INCOMPATIBLE_INPUT_SIZE;
         if (meta.geometry.maxSizes[0] != 8) return GLUE_INCOMPATIBLE_INPUT_SIZE;
-        if (pos.geometry.maxSizes[0] != K || pos.geometry.maxSizes[1] != T || rtr.geometry.maxSizes[0] == 0 || rtr.geometry.maxSizes[0] > 32768 || rtr_in.geometry.maxSizes[0] != rtr.geometry.maxSizes[0]) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+        if (pos.geometry.maxSizes[0] != K || pos.geometry.maxSizes[1] != T || rtr.geometry.maxSizes[0] == 0 || (rtr.geometry.maxSizes[0] > 32768 && rtr.geometry.maxSizes[0] != 131072) || rtr_in.geometry.maxSizes[0] != rtr.geometry.maxSizes[0]) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
         for (uint32_t i = 0; i < 3; ++i) pattern(out->inputTensorAccessPattern[i], p->inputTensors[i], -1);
         for (uint32_t i = 0; i < 3; ++i) pattern(out->outputTensorAccessPattern[i], p->outputTensors[i], -1);
         // Bind `rtr_out` in-place onto `rtr_in` (same persistent router buffer, sparse RMW update).
@@ -191,7 +191,7 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         const uint64_t min_s = u + (kt - u) / (uint64_t)C;
         if (S < min_s) return GLUE_INCOMPATIBLE_INPUT_SIZE;
         if (meta.geometry.maxSizes[0] != 8) return GLUE_INCOMPATIBLE_INPUT_SIZE;
-        if (pos.geometry.maxSizes[0] != K || pos.geometry.maxSizes[1] != T || rtr.geometry.maxSizes[0] == 0 || rtr.geometry.maxSizes[0] > 32768 || rtr_in.geometry.maxSizes[0] != rtr.geometry.maxSizes[0] || sexp.geometry.maxSizes[0] != S) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+        if (pos.geometry.maxSizes[0] != K || pos.geometry.maxSizes[1] != T || rtr.geometry.maxSizes[0] == 0 || (rtr.geometry.maxSizes[0] > 32768 && rtr.geometry.maxSizes[0] != 131072) || rtr_in.geometry.maxSizes[0] != rtr.geometry.maxSizes[0] || sexp.geometry.maxSizes[0] != S) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
         for (uint32_t i = 0; i < 3; ++i) pattern(out->inputTensorAccessPattern[i], p->inputTensors[i], -1);
         for (uint32_t i = 0; i < 4; ++i) pattern(out->outputTensorAccessPattern[i], p->outputTensors[i], -1);
         out->outputTensorAccessPattern[1].inputsReusability = (1u << 2);

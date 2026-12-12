@@ -242,6 +242,11 @@ fn print_usage() {
          \x20                       it) and enables Wave MME routed-MoE scheduling for decode (K=0,\n\
          \x20                       batched, and speculative steps) and prefill tiles (BF16 T <= 64,\n\
          \x20                       FP8 / hybrid-moe-fp8 T <= 2048); wider BF16 prefill stays on moe_bf16\n\
+         \x20 --mme-buckets-v2      Experimental Qwen4-35B-A3B variable-height Wave MME decode for\n\
+         \x20                       2 through 16 rows. Requires --mme-firmware. The authenticated\n\
+         \x20                       V2 image and both live cores must support CAP_INDIRECT_V2.\n\
+         \x20                       Compact runs require the pinned CAP_COMPACT_BUCKETS image\n\
+         \x20                       and both live cores. V1 images and prefill keep V1 routing.\n\
          \x20 --context-radar       Opt-in (default: off; needs --nic-firmware). One NIC core keeps\n\
          \x20                       a summary of every chunk of the context (the summed keys of one\n\
          \x20                       attention layer) and, for each decode step, scores the step's\n\
@@ -5006,6 +5011,7 @@ fn main() {
     let mut busy_wait = None;
     let mut flight = gaudium::synapse::flight_recorder::FrontOptions::default();
     let mut nic_firmware = None;
+    let mut mme_buckets_v2 = false;
     let mut mme_firmware = None;
     let mut patches = gaudium::weight_patch::Options::default();
     let mut nic_options = gaudium::nic::options::FrontOptions::default();
@@ -5053,6 +5059,11 @@ fn main() {
                 eprintln!("FAIL: {e}");
                 process::exit(2);
             }
+        }
+        if args.get(1).is_some_and(|arg| arg == "--mme-buckets-v2") {
+            mme_buckets_v2 = true;
+            args.remove(1);
+            continue;
         }
         match gaudium::mme::start::take_flag(&mut args) {
             Ok(Some(image)) => {
@@ -5196,10 +5207,14 @@ fn main() {
             process::exit(2);
         }
     }
+    if mme_buckets_v2 && mme_firmware.is_none() {
+        eprintln!("FAIL: --mme-buckets-v2 requires --mme-firmware <image>");
+        process::exit(2);
+    }
     if let Some(image) = mme_firmware {
         // SAFETY: called during single-threaded startup before any worker thread or
         // `libSynapse.so` loads, and after `nic::start::prepare` so both SCAL patches compose.
-        if let Err(e) = unsafe { gaudium::mme::start::prepare(&image) } {
+        if let Err(e) = unsafe { gaudium::mme::start::prepare_with_buckets(&image, mme_buckets_v2) } {
             eprintln!("FAIL: {e}");
             process::exit(2);
         }

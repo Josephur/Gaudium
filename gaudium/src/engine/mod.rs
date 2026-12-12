@@ -948,6 +948,9 @@ pub fn load_engine(cfg: &EngineConfig) -> Result<Box<dyn GenEngine>, String> {
     {
         return Err("--ple-tier requires a Qwen4 model with per-layer embeddings".into());
     }
+    if crate::mme::start::started().is_some_and(|s| s.buckets_requested) && !mme_moe::v2_model(&spec) {
+        return Err("--mme-buckets-v2 requires Qwen4-35B-A3B".into());
+    }
     if spec.is_embedding || cfg.embed_mode {
         if spec.family != ModelFamily::Qwen3 {
             return Err(format!(
@@ -1063,6 +1066,9 @@ pub fn has_offcard_build(family: ModelFamily) -> bool {
 /// builds also compile the recipes of `requests` (the Qwen build covers every last tile of the first chunk itself).
 pub fn build_cache(cfg: &EngineConfig, requests: &[BuildRequest]) -> Result<(), String> {
     let spec = model_spec(&cfg.model_dir)?;
+    if crate::mme::start::started().is_some_and(|s| s.buckets_requested) && !mme_moe::v2_model(&spec) {
+        return Err("--mme-buckets-v2 requires Qwen4-35B-A3B".into());
+    }
     if cfg.ple_tier.is_some()
         && spec
             .qwen4

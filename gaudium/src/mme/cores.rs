@@ -1,8 +1,8 @@
-//! Host client for Gaudi 2 MME Engine ARC firmware (`G2CF_MME_INDIRECT_V1`).
+//! Host client for Gaudi 2 MME Engine ARC firmware (ABI 1 with optional V2 buckets).
 //!
 //! Maps the 32 KiB DCCM of both MME compute cores (`ARC31` / `DCORE0_MME_0` and `ARC32` /
 //! `DCORE2_MME_0`) via the shared `synapse::hw_block` helper, verifies the `G2M1` control block,
-//! exposes verified `MODE_PASSTHROUGH` / `MODE_INDEXED` / `MODE_ROUTED` configuration, and
+//! negotiates supported modes before publishing an indirect configuration, and
 //! guarantees atomic passthrough restoration + admission closure during `HpuDevice::drop` before
 //! HBM allocations are freed.
 
@@ -11,11 +11,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use g2cf_proto::mme_indirect::{
+    validate_compact_pair, validate_ctrl_config, validate_v2_pair, G2cfMmeCtrlV1,
+    CTRL_FLAG_COMPACT_BUCKETS,
+};
+
 use super::layout::{self as fw, ctrl};
 use crate::synapse::hw_block::{map_hw_block, unmap_hw_block};
 use crate::verified as v;
 
-/// Configuration payload for `MODE_INDEXED` or `MODE_ROUTED`.
+/// Configuration payload for `MODE_INDEXED`, `MODE_ROUTED` or `MODE_BUCKET_V2`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IndirectConfig {
     pub mode: u32,
@@ -24,7 +29,7 @@ pub struct IndirectConfig {
     pub table_entries: u32,
     /// Byte offset inside the same 256 MiB window as `table_hbm_addr` (must be 0 if `MODE_INDEXED`).
     pub router_hbm_off: u32,
-    /// Number of `u16` entries in `router[]` (must be 0 if `MODE_INDEXED`).
+    /// Number of V1 `u16` router entries or V2 slots (must be 0 if `MODE_INDEXED`).
     pub router_entries: u32,
     pub wd_seq_start: u32,
     /// Exclusive upper bound (`0` = unbounded).
@@ -34,9 +39,31 @@ pub struct IndirectConfig {
 }
 
 impl IndirectConfig {
-    /// Verifies every `G2CF_MME_INDIRECT_V1` flag, mode, address, alignment, window, non-overlap,
-    /// activation range, and SOB invariant against `verified/mme_indirect.bend` before any DCCM write.
+    /// Check the control payload before publication. The caller must still validate the
+    /// backing allocations and the contents of each table, router and slot.
     pub fn validate(&self) -> Result<(), String> {
+        if self.mode == fw::MODE_BUCKET_V2 {
+            // TODO(rusty-bends-overhaul): Disjoint 64-byte tables and 4- or 32-byte slots fit one window.
+            let ctrl = G2cfMmeCtrlV1 {
+                mode: self.mode,
+                flags: self.flags,
+                table_hbm_addr_lo: self.table_hbm_addr as u32,
+                table_hbm_addr_hi: (self.table_hbm_addr >> 32) as u32,
+                table_entries: self.table_entries,
+                router_hbm_off: self.router_hbm_off,
+                router_entries: self.router_entries,
+                wd_seq_start: self.wd_seq_start,
+                wd_seq_end: self.wd_seq_end,
+                sync_sob_lbu_addr: self.sync_sob_lbu_addr,
+                ..Default::default()
+            };
+            validate_ctrl_config(&ctrl)
+                .map_err(|code| format!("invalid V2 control block ({})", fw::fault_name(code)))?;
+            if self.flags & fw::FLAG_ROUTER_SYNC_SOB == 0 && self.sync_sob_lbu_addr != 0 {
+                return Err("V2 sync_sob_lbu_addr must be 0 without FLAG_ROUTER_SYNC_SOB".into());
+            }
+            return Ok(());
+        }
         if self.mode != fw::MODE_INDEXED && self.mode != fw::MODE_ROUTED {
             return Err(format!("unsupported indirect mode {}", self.mode));
         }
@@ -152,7 +179,7 @@ pub struct MmeCoreLink {
     mapped: bool,
     cfg_seq: u32,
     state: v::MmeCore,
-    /// True if the last published `cfg_seq` asked firmware to activate `MODE_INDEXED`/`MODE_ROUTED`.
+    /// True if the last published `cfg_seq` asked firmware to activate indirection.
     pending_active: bool,
     /// True if the core was already in `MmeActive` before publishing the last `cfg_seq`.
     was_active_before_pending: bool,
@@ -242,7 +269,7 @@ impl MmeCoreLink {
 
     /// Verifies `G2M1` magic, ABI v1, required capabilities, `STATE_RUN`, matching ARC ID and
     /// engine index, zero fault code, and an advancing firmware heartbeat.
-    fn verify(&mut self, want_engine_index: u32) -> Result<(), String> {
+    fn verify(&mut self, want_engine_index: u32, staged_v2: bool) -> Result<(), String> {
         let magic = self.ctl(ctrl::MAGIC);
         if magic != fw::MAGIC {
             return Err(format!(
@@ -273,6 +300,11 @@ impl MmeCoreLink {
             ));
         }
         let caps = self.ctl(ctrl::CAPS);
+        if (caps & fw::CAP_INDIRECT_V2 != 0) != staged_v2 {
+            return Err(format!(
+                "MME firmware caps {caps:#x} disagree with staged image V2={staged_v2}"
+            ));
+        }
         if (caps & fw::CAP_REQUIRED) != fw::CAP_REQUIRED {
             return Err(format!(
                 "MME firmware caps {caps:#x} missing required bits {:#x}",
@@ -298,8 +330,29 @@ impl MmeCoreLink {
         self.engine_index = eng_idx;
         self.cfg_seq = self.ctl(ctrl::ACK_SEQ);
         self.step(v::MmeEvent::MmeEvVerified);
-        // Ensure a clean passthrough state on open (even if an earlier run left stale config).
-        self.set_passthrough(Duration::from_millis(200))
+        Ok(())
+    }
+
+    /// Read the live identity and status fields used by the pinned pair validator.
+    /// The owning session has already observed heartbeat progress in `verify`.
+    fn v2_identity(&self) -> Result<G2cfMmeCtrlV1, String> {
+        let live = G2cfMmeCtrlV1 {
+            magic: self.ctl(ctrl::MAGIC),
+            abi_version: self.ctl(ctrl::ABI_VERSION),
+            caps: self.ctl(ctrl::CAPS),
+            state: self.ctl(ctrl::STATE),
+            arc_num: self.ctl(ctrl::ARC_NUM),
+            engine_index: self.ctl(ctrl::ENGINE_INDEX),
+            fault_code: self.ctl(ctrl::FAULT_CODE),
+            cfg_seq: self.ctl(ctrl::CFG_SEQ),
+            ack_seq: self.ctl(ctrl::ACK_SEQ),
+            ack_status: self.ctl(ctrl::ACK_STATUS),
+            ..Default::default()
+        };
+        if !self.usable() || live.caps != self.caps || live.cfg_seq != self.cfg_seq {
+            return Err(format!("ARC {} lost its verified MME session", self.arc));
+        }
+        Ok(live)
     }
 
     fn publish_and_wait(&mut self, is_active: bool, timeout: Duration) -> Result<(), String> {
@@ -392,7 +445,14 @@ impl MmeCoreLink {
 
     /// Configures this core for `MODE_INDEXED` or `MODE_ROUTED` after verified bounds checks.
     pub fn configure(&mut self, cfg: &IndirectConfig, timeout: Duration) -> Result<(), String> {
+        if cfg.mode == fw::MODE_BUCKET_V2 {
+            return Err("MODE_BUCKET_V2 requires both verified MME cores".into());
+        }
         self.preflight_configure(cfg)?;
+        self.publish_config(cfg, timeout)
+    }
+
+    fn publish_config(&mut self, cfg: &IndirectConfig, timeout: Duration) -> Result<(), String> {
         self.set_ctl(ctrl::MODE, cfg.mode);
         self.set_ctl(ctrl::FLAGS, cfg.flags);
         self.set_ctl(ctrl::TABLE_LO, cfg.table_hbm_addr as u32);
@@ -494,6 +554,7 @@ static ACTIVE_SESSION: AtomicBool = AtomicBool::new(false);
 pub struct MmeCores {
     dcore0: Mutex<MmeCoreLink>, // ARC31, engine_index = 0
     dcore2: Mutex<MmeCoreLink>, // ARC32, engine_index = 1
+    indirect_v2: bool,
 }
 
 impl Drop for MmeCores {
@@ -503,6 +564,22 @@ impl Drop for MmeCores {
 }
 
 impl MmeCores {
+    /// Cached boot negotiation for planning. Publication rechecks both live controls.
+    pub fn supports_indirect_v2(&self) -> bool {
+        self.indirect_v2 && self.usable()
+    }
+
+    // TODO(rusty-bends-overhaul): Both live controls must belong to this session before mode 3.
+    fn check_v2_pair(c0: &MmeCoreLink, c2: &MmeCoreLink, compact: bool) -> Result<(), String> {
+        let pair = [c0.v2_identity()?, c2.v2_identity()?];
+        let result = if compact {
+            validate_compact_pair(&pair)
+        } else {
+            validate_v2_pair(&pair)
+        };
+        result.map_err(|code| format!("MME V2 pair refused ({})", fw::fault_name(code)))
+    }
+
     /// Returns whether both MME cores are verified and usable.
     pub fn usable(&self) -> bool {
         let ok0 = self.dcore0.lock().is_ok_and(|c| c.usable());
@@ -598,43 +675,7 @@ impl MmeCores {
         cfg.flags |= fw::FLAG_RESET_ON_DISPATCH_ECB;
         cfg.wd_seq_start = 0;
         cfg.wd_seq_end = 0;
-        c0.preflight_configure(&cfg)
-            .map_err(|e| format!("ARC31 preflight failed: {e}"))?;
-        c2.preflight_configure(&cfg)
-            .map_err(|e| format!("ARC32 preflight failed: {e}"))?;
-
-        let rollback_both = |c0: &mut MmeCoreLink, c2: &mut MmeCoreLink| -> Result<(), String> {
-            let mut errs = Vec::new();
-            if c0.usable() {
-                if let Err(re) = c0.set_passthrough(DEFAULT_CFG_TIMEOUT) {
-                    errs.push(format!("ARC31 rollback failed ({re})"));
-                }
-            }
-            if c2.usable() {
-                if let Err(re) = c2.set_passthrough(DEFAULT_CFG_TIMEOUT) {
-                    errs.push(format!("ARC32 rollback failed ({re})"));
-                }
-            }
-            if errs.is_empty() {
-                Ok(())
-            } else {
-                Err(errs.join("; "))
-            }
-        };
-
-        if let Err(e) = c0.configure(&cfg, DEFAULT_CFG_TIMEOUT) {
-            return match rollback_both(&mut c0, &mut c2) {
-                Ok(()) => Err(format!("ARC31 configure failed: {e}")),
-                Err(re) => Err(format!("ARC31 configure failed: {e}; {re}")),
-            };
-        }
-        if let Err(e) = c2.configure(&cfg, DEFAULT_CFG_TIMEOUT) {
-            return match rollback_both(&mut c0, &mut c2) {
-                Ok(()) => Err(format!("ARC32 configure failed (ARC31 rolled back): {e}")),
-                Err(re) => Err(format!("ARC32 configure failed: {e}; {re}")),
-            };
-        }
-        Ok(())
+        self.configure_pair(&mut c0, &mut c2, &cfg, &cfg)
     }
 
     /// Configures both MME Engine ARCs with a strictly bounded per-core window
@@ -672,45 +713,56 @@ impl MmeCores {
         cfg2.wd_seq_end = seq2
             .checked_add(window_len)
             .ok_or_else(|| "ARC32 wd_seq window overflow".to_string())?;
-        // Validate BOTH cores and configs BEFORE writing either DCCM so host-side validation or
-        // capability failures leave both cores untouched (never asymmetric active/passthrough).
-        c0.preflight_configure(&cfg0)
-            .map_err(|e| format!("ARC31 preflight failed: {e}"))?;
-        c2.preflight_configure(&cfg2)
-            .map_err(|e| format!("ARC32 preflight failed: {e}"))?;
-
-        let rollback_both = |c0: &mut MmeCoreLink, c2: &mut MmeCoreLink| -> Result<(), String> {
-            let mut errs = Vec::new();
-            if c0.usable() {
-                if let Err(re) = c0.set_passthrough(DEFAULT_CFG_TIMEOUT) {
-                    errs.push(format!("ARC31 rollback failed ({re})"));
-                }
-            }
-            if c2.usable() {
-                if let Err(re) = c2.set_passthrough(DEFAULT_CFG_TIMEOUT) {
-                    errs.push(format!("ARC32 rollback failed ({re})"));
-                }
-            }
-            if errs.is_empty() {
-                Ok(())
-            } else {
-                Err(errs.join("; "))
-            }
-        };
-
-        if let Err(e) = c0.configure(&cfg0, DEFAULT_CFG_TIMEOUT) {
-            if let Err(re) = rollback_both(&mut c0, &mut c2) {
-                return Err(format!("ARC31 configure failed ({e}); {re}"));
-            }
-            return Err(format!("ARC31 configure failed: {e}"));
-        }
-        if let Err(e) = c2.configure(&cfg2, DEFAULT_CFG_TIMEOUT) {
-            if let Err(re) = rollback_both(&mut c0, &mut c2) {
-                return Err(format!("ARC32 configure failed ({e}); {re}"));
-            }
-            return Err(format!("ARC32 configure failed: {e}"));
-        }
+        self.configure_pair(&mut c0, &mut c2, &cfg0, &cfg2)?;
         Ok((seq0, seq2))
+    }
+
+    /// Both locks stay held from preflight through acknowledgement or rollback.
+    fn configure_pair(
+        &self,
+        c0: &mut MmeCoreLink,
+        c2: &mut MmeCoreLink,
+        cfg0: &IndirectConfig,
+        cfg2: &IndirectConfig,
+    ) -> Result<(), String> {
+        c0.preflight_configure(cfg0)
+            .map_err(|e| format!("ARC31 preflight failed: {e}"))?;
+        c2.preflight_configure(cfg2)
+            .map_err(|e| format!("ARC32 preflight failed: {e}"))?;
+        if cfg0.mode != cfg2.mode {
+            return Err("MME cores require matching indirect modes".into());
+        }
+        if cfg0.mode == fw::MODE_BUCKET_V2 {
+            if !self.indirect_v2 {
+                return Err("MODE_BUCKET_V2 requires a pinned image and CAP_INDIRECT_V2".into());
+            }
+            let compact = cfg0.flags & CTRL_FLAG_COMPACT_BUCKETS != 0;
+            if compact != (cfg2.flags & CTRL_FLAG_COMPACT_BUCKETS != 0)
+                || (compact && (!super::start::started().is_some_and(|s| s.is_compact())
+                    || cfg0 != cfg2))
+            {
+                return Err("compact buckets require a pinned image and identical controls".into());
+            }
+            Self::check_v2_pair(c0, c2, compact)?;
+        }
+
+        let result = c0
+            .publish_config(cfg0, DEFAULT_CFG_TIMEOUT)
+            .map_err(|e| format!("ARC31 configure failed: {e}"))
+            .and_then(|()| {
+                c2.publish_config(cfg2, DEFAULT_CFG_TIMEOUT)
+                    .map_err(|e| format!("ARC32 configure failed: {e}"))
+            });
+        result.map_err(|mut error| {
+            for core in [c0, c2] {
+                if core.usable() {
+                    if let Err(e) = core.set_passthrough(DEFAULT_CFG_TIMEOUT) {
+                        error.push_str(&format!("; ARC{} rollback failed ({e})", core.arc));
+                    }
+                }
+            }
+            error
+        })
     }
 
     /// Restores both cores to `MODE_PASSTHROUGH` and closes admission permanently while holding
@@ -730,7 +782,12 @@ impl MmeCores {
     }
 }
 
-fn open_core(fd: c_int, arc: u32, want_engine_index: u32) -> Result<MmeCoreLink, String> {
+fn open_core(
+    fd: c_int,
+    arc: u32,
+    want_engine_index: u32,
+    staged_v2: bool,
+) -> Result<MmeCoreLink, String> {
     let addr = fw::dccm_block(arc).ok_or_else(|| format!("ARC {arc} is not an MME compute core"))?;
     let (base, bytes) = map_hw_block(fd, addr, fw::DCCM_BYTES)?;
     let mut link = MmeCoreLink {
@@ -746,7 +803,7 @@ fn open_core(fd: c_int, arc: u32, want_engine_index: u32) -> Result<MmeCoreLink,
         caps: 0,
         trouble: None,
     };
-    link.verify(want_engine_index)?;
+    link.verify(want_engine_index, staged_v2)?;
     Ok(link)
 }
 
@@ -754,7 +811,8 @@ fn open_core(fd: c_int, arc: u32, want_engine_index: u32) -> Result<MmeCoreLink,
 /// when `--mme-firmware` was staged. Crate-private and guarded by `ACTIVE_SESSION` so only
 /// `HpuDevice::open_gaudi2_with_teardown` can own the active session.
 pub(crate) fn start_for_device() -> Option<MmeCores> {
-    super::start::started()?;
+    let staged = super::start::started()?;
+    let indirect_v2 = staged.is_v2();
     if ACTIVE_SESSION
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
@@ -767,7 +825,7 @@ pub(crate) fn start_for_device() -> Option<MmeCores> {
         eprintln!("[gaudium] MME cores off: no single open device file");
         return None;
     };
-    let c0 = match open_core(fd, fw::ARC_DCORE0, 0) {
+    let c0 = match open_core(fd, fw::ARC_DCORE0, 0, indirect_v2) {
         Ok(c) => c,
         Err(e) => {
             ACTIVE_SESSION.store(false, Ordering::Release);
@@ -778,7 +836,7 @@ pub(crate) fn start_for_device() -> Option<MmeCores> {
             return None;
         }
     };
-    let c2 = match open_core(fd, fw::ARC_DCORE2, 1) {
+    let c2 = match open_core(fd, fw::ARC_DCORE2, 1, indirect_v2) {
         Ok(c) => c,
         Err(e) => {
             ACTIVE_SESSION.store(false, Ordering::Release);
@@ -789,14 +847,31 @@ pub(crate) fn start_for_device() -> Option<MmeCores> {
             return None;
         }
     };
-    eprintln!(
-        "[gaudium] MME cores: G2CF_MME_INDIRECT_V1 verified on ARC {} (caps={:#x}) and ARC {} (caps={:#x}); MODE_PASSTHROUGH active",
-        c0.arc, c0.caps, c2.arc, c2.caps
-    );
-    Some(MmeCores {
+    if indirect_v2 {
+        if let Err(e) = MmeCores::check_v2_pair(&c0, &c2, staged.is_compact()) {
+            ACTIVE_SESSION.store(false, Ordering::Release);
+            eprintln!("[gaudium] MME cores off: {e}");
+            return None;
+        }
+    }
+    let caps = [c0.caps, c2.caps];
+    let pair = MmeCores {
         dcore0: Mutex::new(c0),
         dcore2: Mutex::new(c2),
-    })
+        indirect_v2,
+    };
+    // Authenticate both cores before the first write. Restoring passthrough clears the
+    // firmware's fault and acknowledgement status, which the V2 check above must see.
+    if let Err(e) = pair.set_passthrough() {
+        eprintln!("[gaudium] MME cores off: initial passthrough failed ({e})");
+        return None;
+    }
+    let protocol = if indirect_v2 { "V1+V2" } else { "V1" };
+    eprintln!(
+        "[gaudium] MME cores: G2CF_MME_INDIRECT_{protocol} verified on ARC {} (caps={:#x}) and ARC {} (caps={:#x}); MODE_PASSTHROUGH active",
+        fw::ARC_DCORE0, caps[0], fw::ARC_DCORE2, caps[1]
+    );
+    Some(pair)
 }
 
 #[cfg(test)]
@@ -831,6 +906,156 @@ mod tests {
             wd_seq_end: 0,
             sync_sob_lbu_addr: 0xF410_0100,
         }
+    }
+
+    fn bucket_cfg() -> IndirectConfig {
+        IndirectConfig {
+            mode: fw::MODE_BUCKET_V2,
+            flags: fw::FLAG_WAIT_VIRT_TPC_SOB,
+            router_hbm_off: 64 * 64,
+            sync_sob_lbu_addr: 0,
+            ..sample_routed_cfg()
+        }
+    }
+
+    fn fake_core(mem: &mut Vec<u32>, arc: u32, index: u32, caps: u32) -> MmeCoreLink {
+        let mut core = fake_link(mem, arc, index);
+        core.caps = caps;
+        core.set_ctl(ctrl::MAGIC, fw::MAGIC);
+        core.set_ctl(ctrl::ABI_VERSION, fw::ABI_VERSION);
+        core.set_ctl(ctrl::CAPS, caps);
+        core.set_ctl(ctrl::STATE, fw::STATE_RUN);
+        core.set_ctl(ctrl::ARC_NUM, arc);
+        core.set_ctl(ctrl::ENGINE_INDEX, index);
+        core
+    }
+
+    #[test]
+    fn v2_requires_disjoint_aligned_full_stride_windows() {
+        let cfg = bucket_cfg();
+        assert_eq!(cfg.validate(), Ok(()));
+        let end = fw::HBM_WIN_SIZE as u32 - cfg.router_entries * 32;
+        let mut last = cfg;
+        last.router_hbm_off = end;
+        assert!(last.validate().is_ok());
+        let rejects = |edit: fn(&mut IndirectConfig)| {
+            let mut bad = cfg;
+            edit(&mut bad);
+            assert!(bad.validate().is_err(), "accepted {bad:?}");
+        };
+        rejects(|c| c.table_hbm_addr += 32);
+        rejects(|c| c.table_hbm_addr &= 0xffff_ffff);
+        rejects(|c| c.router_hbm_off = 64 * 32);
+        rejects(|c| c.router_hbm_off += 2);
+        rejects(|c| c.router_hbm_off = fw::HBM_WIN_SIZE as u32 - 32);
+        rejects(|c| c.router_entries = 0);
+        rejects(|c| c.router_entries = 65_537);
+        rejects(|c| c.table_entries = 65_537);
+        rejects(|c| c.flags = 0x20);
+        rejects(|c| c.sync_sob_lbu_addr = 0xf410_0100);
+        rejects(|c| c.wd_seq_end = c.wd_seq_start);
+        assert_eq!(fw::fault_name(9), "bad_bucket");
+        assert_eq!(fw::fault_name(10), "bad_bias");
+    }
+
+    #[test]
+    fn compact_needs_both_capabilities_the_correct_pin_and_the_short_slot_stride() {
+        let mut a = vec![0; (fw::DCCM_BYTES / 4) as usize];
+        let mut b = a.clone();
+        let c0 = fake_core(&mut a, 31, 0, 0x1ff);
+        let old = fake_core(&mut b, 32, 1, 0xff);
+        assert!(MmeCores::check_v2_pair(&c0, &old, true).is_err());
+        assert!(MmeCores::check_v2_pair(&c0, &old, false).is_ok());
+        let c2 = fake_core(&mut b, 32, 1, 0x1ff);
+        assert!(MmeCores::check_v2_pair(&c0, &c2, true).is_ok());
+        let mut cfg = bucket_cfg();
+        cfg.router_hbm_off = fw::HBM_WIN_SIZE as u32 - 4 * cfg.router_entries;
+        assert!(cfg.validate().is_err());
+        cfg.flags |= CTRL_FLAG_COMPACT_BUCKETS;
+        cfg.validate().unwrap();
+        cfg.table_entries = 513;
+        assert!(cfg.validate().is_err());
+        cfg.table_entries = 64;
+        let pair = MmeCores {
+            dcore0: Mutex::new(c0),
+            dcore2: Mutex::new(c2),
+            indirect_v2: true,
+        };
+        assert!(pair.configure_reset_per_launch(&cfg).is_err());
+        assert_eq!(pair.dcore0.lock().unwrap().ctl(ctrl::CFG_SEQ), 0);
+        assert_eq!(pair.dcore2.lock().unwrap().ctl(ctrl::CFG_SEQ), 0);
+    }
+
+    #[test]
+    fn v2_requires_the_pinned_image_and_two_live_cores_before_either_write() {
+        let mut a = vec![0; (fw::DCCM_BYTES / 4) as usize];
+        let mut b = a.clone();
+        let mut c0 = fake_core(&mut a, 31, 0, 0xff);
+        let c2 = fake_core(&mut b, 32, 1, 0xff);
+        assert!(c0.verify(0, false).unwrap_err().contains("staged image"));
+        assert!(c0.configure(&bucket_cfg(), Duration::ZERO).is_err());
+        assert_eq!(MmeCores::check_v2_pair(&c0, &c2, false), Ok(()));
+        let pair = MmeCores {
+            dcore0: Mutex::new(c0),
+            dcore2: Mutex::new(c2),
+            indirect_v2: true,
+        };
+        assert!(pair.supports_indirect_v2());
+        for (field, bad) in [
+            (ctrl::MAGIC, 0),
+            (ctrl::ABI_VERSION, 2),
+            (ctrl::ARC_NUM, 31),
+            (ctrl::ENGINE_INDEX, 0),
+            (ctrl::STATE, fw::STATE_FAULT),
+            (ctrl::FAULT_CODE, fw::FAULT_BAD_MODE),
+            (ctrl::CAPS, 0x7f),
+            (ctrl::CFG_SEQ, 1),
+            (ctrl::ACK_SEQ, 1),
+            (ctrl::ACK_STATUS, fw::FAULT_BAD_MODE),
+        ] {
+            let prev = pair.dcore2.lock().unwrap().ctl(field);
+            pair.dcore2.lock().unwrap().set_ctl(field, bad);
+            let before = (a.clone(), b.clone());
+            assert!(pair.configure_reset_per_launch(&bucket_cfg()).is_err());
+            assert!(pair.configure_relative(&bucket_cfg(), 1).is_err());
+            assert_eq!((&a, &b), (&before.0, &before.1));
+            pair.dcore2.lock().unwrap().set_ctl(field, prev);
+        }
+    }
+
+    #[test]
+    fn legacy_pair_keeps_v1_wave_without_bucket_admission() {
+        let mut a = vec![0; (fw::DCCM_BYTES / 4) as usize];
+        let mut b = a.clone();
+        let c0 = fake_core(&mut a, 31, 0, 0x7f);
+        let c2 = fake_core(&mut b, 32, 1, 0x7f);
+        assert!(MmeCores::check_v2_pair(&c0, &c2, false).is_err());
+        let pair = MmeCores {
+            dcore0: Mutex::new(c0),
+            dcore2: Mutex::new(c2),
+            indirect_v2: false,
+        };
+        assert!(!pair.supports_indirect_v2());
+        assert!(pair.supports_wait_virt_tpc_sob());
+        assert!(pair.configure_reset_per_launch(&bucket_cfg()).is_err());
+        assert!(pair.configure_relative(&bucket_cfg(), 1).is_err());
+        for core in [&pair.dcore0, &pair.dcore2] {
+            let link = core.lock().unwrap();
+            assert_eq!(link.ctl(ctrl::CFG_SEQ), 0);
+            link.set_ctl(ctrl::ACK_SEQ, 1);
+        }
+        let routed = sample_routed_cfg();
+        pair.configure_reset_per_launch(&routed).unwrap();
+        for core in [&pair.dcore0, &pair.dcore2] {
+            let link = core.lock().unwrap();
+            assert_eq!(link.ctl(ctrl::MODE), fw::MODE_ROUTED);
+            assert_eq!(
+                link.ctl(ctrl::FLAGS),
+                routed.flags | fw::FLAG_RESET_ON_DISPATCH_ECB
+            );
+            link.set_ctl(ctrl::ACK_SEQ, 2);
+        }
+        assert_eq!(pair.configure_relative(&routed, 3), Ok((0, 0)));
     }
 
     #[test]

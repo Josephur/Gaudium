@@ -2786,6 +2786,11 @@ impl Qwen4Engine {
         let mme_wave = crate::mme::start::started().is_some()
             && have_mme_wave_kernels
             && mme_moe::mme_wave_model_eligible(&spec, true, keep_cal, max_decode_t);
+        if crate::mme::start::started().is_some_and(|s| s.buckets_requested)
+            && (!mme_wave || !mme_moe::v2_model(&spec))
+        {
+            return Err("--mme-buckets-v2 requires Qwen4-35B-A3B with eligible Wave MME kernels".into());
+        }
         if crate::mme::start::started().is_some() && !mme_wave {
             if !have_mme_wave_kernels {
                 eprintln!(
@@ -3627,18 +3632,16 @@ impl Qwen4Engine {
                 let mut ew12 = Vec::with_capacity(spec.n_layers as usize);
                 let mut ew3 = Vec::with_capacity(spec.n_layers as usize);
                 for l in 0..spec.n_layers as usize {
-                    ew12.push(
-                        *addrs
-                            .weights
-                            .get(&format!("L{l}_EW12"))
-                            .ok_or_else(|| format!("Wave MME: missing weight L{l}_EW12"))?,
-                    );
-                    ew3.push(
-                        *addrs
-                            .weights
-                            .get(&format!("L{l}_EW3"))
-                            .ok_or_else(|| format!("Wave MME: missing weight L{l}_EW3"))?,
-                    );
+                    let bank = |suffix: &str, k, n| -> Result<u64, String> {
+                        let name = format!("L{l}_{suffix}");
+                        let base = *addrs.weights.get(&name)
+                            .ok_or_else(|| format!("Wave MME: missing weight {name}"))?;
+                        let bytes = plan.weights.get(&name).copied().unwrap_or(0);
+                        mme_moe::expert_bank(base, bytes, k, n, spec.n_experts, spec.has_fp8_moe())
+                            .map_err(|e| format!("Wave MME {name}: {e}"))
+                    };
+                    ew12.push(bank("EW12", spec.hidden, 2 * spec.moe_intermediate)?);
+                    ew3.push(bank("EW3", spec.moe_intermediate, spec.hidden)?);
                 }
                 let wave_kernels = if spec.has_fp8_moe() {
                     crate::mme::recipe_map::WaveKernelDigests {
@@ -3681,10 +3684,14 @@ impl Qwen4Engine {
                         None => None,
                     };
                     let prepare = |parity: bool| -> Result<PreparedLaunch, String> {
-                        step.prepare_launch(&tap_bound(
+                        let mut bindings = tap_bound(
                             addrs.step_bindings_with_meta(step, parity, meta_base)?,
                             parity,
-                        ))
+                        );
+                        if let Some(rt) = mme_rt.as_deref() {
+                            rt.bind_wave_router(&step.fingerprint, &mut bindings)?;
+                        }
+                        step.prepare_launch(&bindings)
                         .map_err(|e| {
                             format!(
                                 "prepare speculative step K={k} (parity {}): {e}",
@@ -5285,6 +5292,9 @@ impl Qwen4Engine {
                 .map_err(|e| format!("qwen4: enqueue step outputs D2H: {e}"))?;
             self.live.launch_submitted();
             self.sync()?;
+            if let Some(rt) = &mut self.mme_wave {
+                rt.check_step(&self.dev)?;
+            }
             let step_ms = t_step.elapsed().as_secs_f64() * 1e3;
             run.steps += 1;
 
