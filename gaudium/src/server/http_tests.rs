@@ -5433,6 +5433,25 @@ fn qwen4_moe_server_planning_defaults_routed_and_skips_chain_lookup() {
     let qspec = q.spec.expect("dflash2 configured");
     assert!(qspec.draft_k.is_empty());
 
+    // A mixed server validates all models, including those loaded only on demand.
+    let mut mixed = cfg.clone();
+    let embed = dir.join("embed");
+    std::fs::create_dir_all(&embed).unwrap();
+    std::fs::write(
+        embed.join("config.json"),
+        r#"{"architectures":["Qwen3Model"],"model_type":"qwen3","hidden_size":1024,
+            "intermediate_size":3072,"vocab_size":151936,"num_hidden_layers":28,
+            "num_attention_heads":16,"num_key_value_heads":8,"head_dim":128}"#,
+    ).unwrap();
+    mixed.models.push(super::ModelSpecEntry { id: "embed".into(), dir: embed.clone() });
+    assert!(super::bucket_targets(&mixed).is_err());
+    assert!(!engine_config_of(&mixed, "embed", &embed, 8192).0.mixed_bucket_server);
+    mixed.models.push(super::ModelSpecEntry { id: "also-embed".into(), dir: embed.clone() });
+    assert!(super::bucket_targets(&mixed).is_err());
+    mixed.models.push(super::ModelSpecEntry { id: "q4".into(), dir: dir.clone() });
+    assert_eq!(super::bucket_targets(&mixed).unwrap(), ["q4"]);
+    assert!(engine_config_of(&mixed, "embed", &embed, 8192).0.mixed_bucket_server);
+
     // With vision_config and vision enabled, Qwen4-MoE plans its vision tower both plain and with DFlash2.
     let vis_cfg_json = r#"{
       "architectures": ["Qwen4MoeForConditionalGeneration"],

@@ -438,6 +438,13 @@ pub(crate) fn expert_bank(
     Ok(base)
 }
 
+// TODO(rusty-bends-overhaul): Only the exact target may use V2 storage. A co-served
+// family may use the ordinary path only if it cannot match the staged window geometry.
+pub(crate) fn bucket_target_allowed(spec: &ModelSpec, mixed: bool) -> bool {
+    v2_model(spec)
+        || (mixed && spec.family != ModelFamily::Qwen4Moe && (spec.n_layers, spec.n_experts) != (40, 256))
+}
+
 pub(crate) fn v2_model(spec: &ModelSpec) -> bool {
     spec.family == ModelFamily::Qwen4Moe
         && (spec.n_layers, spec.hidden, spec.moe_intermediate, spec.n_experts, spec.experts_per_tok)
@@ -2091,8 +2098,15 @@ mod tests {
         assert!(expert_bank(base, 2, 1, 1, 0, false).is_err());
         let mut spec = qwen4_35b_spec();
         assert!(v2_model(&spec));
+        assert!(bucket_target_allowed(&spec, false));
         spec.family = ModelFamily::Qwen3Moe;
         assert!(!v2_model(&spec));
+        assert!(!bucket_target_allowed(&spec, true)); // would alias the window geometry
+        spec.n_layers -= 1;
+        assert!(!bucket_target_allowed(&spec, false));
+        assert!(bucket_target_allowed(&spec, true));
+        spec.family = ModelFamily::Qwen4Moe;
+        assert!(!bucket_target_allowed(&spec, true));
     }
 
     fn qwen4_35b_spec() -> ModelSpec {
