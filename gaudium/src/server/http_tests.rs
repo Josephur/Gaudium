@@ -496,6 +496,7 @@ fn harness_with(
         },
         models: vec![model("tags", chat::TEST_TEMPLATE, None)],
         slot: Mutex::new(EngineSlot {
+            weight_selection: Default::default(),
             engine: if mock.is_some() {
                 None
             } else {
@@ -1037,6 +1038,7 @@ fn model_harness_edit(
         cfg: server_cfg,
         models: vec![model],
         slot: Mutex::new(EngineSlot {
+            weight_selection: Default::default(),
             engine,
             resident_idx: Some(0),
             lifecycle: Lifecycle::Ready(0),
@@ -1185,6 +1187,7 @@ fn media_harness(max_patches: u64, max_tokens: u64, audio: Option<audio_in::Audi
         cfg: h.state.cfg.clone(),
         models: vec![model],
         slot: Mutex::new(EngineSlot {
+            weight_selection: Default::default(),
             engine,
             resident_idx: Some(0),
             lifecycle: Lifecycle::Ready(0),
@@ -3754,6 +3757,7 @@ fn lane_harness_family(n: usize, family: ModelFamily) -> Harness {
         cfg,
         models: vec![model],
         slot: Mutex::new(EngineSlot {
+            weight_selection: Default::default(),
             engine,
             resident_idx: Some(0),
             lifecycle: Lifecycle::Ready(0),
@@ -4103,6 +4107,7 @@ fn failed_eager_prepare_teardown_blocks_subsequent_opens() {
         cfg,
         models: vec![model],
         slot: Mutex::new(EngineSlot {
+            weight_selection: Default::default(),
             engine: None,
             resident_idx: None,
             lifecycle: Lifecycle::Parked,
@@ -4225,6 +4230,7 @@ fn failed_engine_drop_with_card_queue_keeps_lock_stuck_without_unlocking() {
         cfg: h.state.cfg.clone(),
         models: vec![model],
         slot: Mutex::new(EngineSlot {
+            weight_selection: Default::default(),
             engine: None,
             resident_idx: None,
             lifecycle: Lifecycle::Stopping,
@@ -8282,4 +8288,23 @@ fn inkling2_server_lanes_agree_with_engine_and_offcard_build() {
     mme_opts.gdn_verify = crate::engine::step_opts::GdnVerify::Mme;
     mme_opts.gdn_verify_asked = true;
     assert_eq!(served_lanes_with_opts(&cfg, "ik", &spec, &mme_opts), (4, None));
+}
+
+#[test]
+fn live_weight_admin_requires_startup_files_and_rejects_mixed_controls() {
+    let h = harness();
+    let (code, body) = h.post("/gaudium/patch", r#"{"weights":{"name":"test"}}"#);
+    assert_eq!(code, 400, "{body}");
+    assert!(body.contains("--allow-runtime-patch"), "{body}");
+    assert!(!h.get("/props").1.contains("weight_patch"));
+    for body in [
+        r#"{"weights":{"name":null},"enabled":true}"#,
+        r#"{"weights":{"name":"x","strength":1.01}}"#,
+        r#"{"weights":{"name":"x","file":"x"}}"#,
+        r#"{"weights":{"name":null,"strength":0}}"#,
+        r#"{"weights":{"name":"x","name":"y"}}"#,
+    ] {
+        assert_eq!(h.post("/gaudium/patch", body).0, 400, "{body}");
+    }
+    assert_eq!(h.post("/gaudium/patch", r#"{"model":"absent","weights":{"name":null}}"#).0, 404);
 }

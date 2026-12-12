@@ -122,3 +122,48 @@ fn defaults_model_overrides_and_unsupported_modes() {
     assert!(opts.validate_server(&[], false, false).is_err());
     assert!(opts.install(Some("--generate")).is_err());
 }
+
+#[test]
+fn live_files_are_opt_in_and_per_model_and_undo_is_explicit() {
+    let mut o = Options::default();
+    let dir = std::env::temp_dir().join(format!("patch-test-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut take = |model: &str, name: &str| {
+        let f = dir.join("test.json");
+        std::fs::write(&f,format!(r#"{{"format":"gaudium-patch-1","name":"{name}","weights":[{{"op":"zero","tensor":"x"}}]}}"#)).unwrap();
+        let mut args = vec![
+            "gaudium".into(),
+            LIVE.into(),
+            format!("{model}{}", f.display()),
+            "--serve".into(),
+        ];
+        o.take_one(&mut args)
+    };
+    assert_eq!(take("", "default"), Ok(true));
+    assert_eq!(take("m=", "own"), Ok(true));
+    assert!(take("m=", "own").is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(o.live_for("m")[0].name, "own");
+    assert_eq!(o.live_for("other")[0].name, "default");
+    assert!(o.install(Some("--generate")).is_err());
+    let select = |s| Selection::parse(&parse_json(s).unwrap());
+    assert_eq!(
+        select(r#"{"weights":{"name":null}}"#).unwrap(),
+        Selection::default()
+    );
+    assert_eq!(
+        select(r#"{"weights":{"name":"own"}}"#).unwrap().strength,
+        1.
+    );
+    for malformed in [
+        r#"{"weights":{}}"#,
+        r#"{"weights":{"name":"own","strength":-0.01}}"#,
+        r#"{"weights":{"name":"own","strength":1.01}}"#,
+        r#"{"weights":{"name":null,"strength":1}}"#,
+        r#"{"weights":{"name":"own","file":"other"}}"#,
+        r#"{"weights":{"name":"own"},"enabled":true}"#,
+        r#"{"weights":{"name":"own","name":"other"}}"#,
+    ] {
+        assert!(select(malformed).is_err(), "{malformed}");
+    }
+}

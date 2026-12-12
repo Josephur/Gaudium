@@ -138,6 +138,76 @@ bypasses both reads and writes of their disk cache. Reuse of FP8 activation cali
 does not guarantee accuracy after editing. Check quality on the intended workload.
 Weight values do not change graph structure, device allocations or recipe keys.
 
+## Live weight patches
+
+Register trusted files before `--serve`. For example, the following model can switch
+between the two files by their `name` fields.
+
+```
+gaudium --allow-runtime-patch small=first.json --allow-runtime-patch small=second.json --serve --model small=<checkpoint> ...
+```
+
+An unqualified set of files is the default. A named model's own set replaces the default.
+Duplicate names within a set fail startup. Live edits require BF16 Gemma 4 inference.
+They need no firmware. The model loads with its base weights, including any
+`--weight-patch` edits. The server validates all live files against the plan and keeps
+one host snapshot per affected tensor, up to 2 GiB of original BF16 data per load.
+Allow additional space for the replacement images and packing scratch.
+
+Use **Model insights → Weight patch** to select a patch, set its strength and apply
+it between requests. **Undo** restores the base. **Refresh** reads the current state
+after another client makes a change. The controls affect all clients of this model.
+
+The admin route `POST /gaudium/patch` takes either a weight change or a steering
+change in one request. Omit `model` for the server's default.
+
+```json
+{"model":"small","weights":{"name":"attention-study","strength":0.5}}
+```
+
+`strength` (0 through 1, default 1) multiplies each operation's strength. Each change
+starts from the base. Switch by sending a different registered name. To undo, send
+`{"model":"small","weights":{"name":null}}` or set the active strength to zero.
+The endpoint accepts no paths or tensor data. The response and `/props` include
+`weight_patch` with `loaded` (the startup patch name or null), `available` (registered
+names), `resident`, `name` (the active live patch or null) and `strength`. Unloading
+the model discards the live change.
+
+A busy or nonresident model returns HTTP 409. Send a request to load it and retry
+when idle. Invalid selections return 400. The server holds exclusive access to the
+resident engine, builds the entire replacement in host memory and drains all streams
+before uploading. It reads each image back in full and compares the bytes, including
+on undo. A device error discards the engine before it can serve another request.
+No edited weights are written to disk and the patch allocates no new HBM.
+
+### Live measurements
+
+On the same card and workload as the [load test](#load-time-measurements), two
+registered patches raised the loaded server's host RSS from 827 to 1,030 MiB.
+All states used 23.69 GiB of planned HBM. No new recipe compiled. Server timings
+exclude the admin calls.
+
+| Live state | Decode tok/s | Wall tok/s | ms/step | TTFT ms | Prefill tok/s | Estimated GB/s |
+|---|---:|---:|---:|---:|---:|---:|
+| Registered, inactive | 79.26 | 78.47 | 12.716 | 15.29 | 1,897 | 1,855 |
+| Six edits | 79.26 | 78.47 | 12.716 | 15.29 | 1,896 | 1,855 |
+| Quarter strength | 79.26 | 78.41 | 12.716 | 15.30 | 1,896 | 1,854 |
+| Second patch | 79.26 | 78.47 | 12.716 | 15.30 | 1,896 | 1,855 |
+| Undo | 79.26 | 78.48 | 12.716 | 15.26 | 1,900 | 1,855 |
+
+The five calls (apply, reduce, switch, switch back, undo) took 216, 196, 195,
+193 and 189 ms including full device readback. All 128 IDs matched between
+live and load-time application, between both quarter-strength runs, and between
+the original checkpoint, inactive and undone states. An unknown name returned
+400. A change attempted during decoding returned 409 and the in-flight reply
+matched the original IDs. The admin response matched the next `/props` each time.
+
+A separate run loaded the same six edits at startup. A live patch then zeroed
+a different slice of the already edited final norm, changing the output.
+A registered name at strength zero and an explicit null selection each restored
+all 128 IDs from the startup-edited model. The smaller changes took 0.36–0.47 ms
+including readback. An unknown name at strength zero still returned 400.
+
 ## The patch file (`gaudium-patch-1`)
 
 ```json
@@ -642,4 +712,3 @@ refusal and judge rates, which still count every reply that has text.
 2. Prompts with images or audio.
 3. A dose that follows the reply token by token (the rule's ramp, hold and release), as a fixed function of
    the request.
-4. Changing weights in device memory while the server runs, with undo.

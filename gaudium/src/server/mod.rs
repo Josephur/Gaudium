@@ -78,6 +78,7 @@ mod embeddings;
 pub mod file_store;
 mod files;
 mod insight;
+mod weight_control;
 mod ghost;
 mod jinja;
 mod lane_launches;
@@ -480,6 +481,7 @@ impl Lifecycle {
 }
 
 struct EngineSlot {
+    weight_selection: crate::weight_patch::Selection,
     engine: Option<Box<dyn GenEngine>>,
     resident_idx: Option<usize>,
     lifecycle: Lifecycle,
@@ -1303,6 +1305,7 @@ impl AppState {
             ));
         }
         // (only a server with a feature on the NIC cores says so: nothing is added without one)
+        weight_control::props(self, idx, &mut out);
         out.push_str(&insight::props_member(self.insight_off(idx).as_deref(), &self.models[idx].id, self.models[idx].spec.family));
         // (only a server started with --ghost-drafts says so: nothing is added without it)
         out.push_str(&ghost::props_member(self.cfg.ghost_drafts));
@@ -1590,6 +1593,7 @@ impl AppState {
         }
         s.last_warmup_s = Some(dt);
         s.insight_off[target_idx] = Some(crate::nic::options::load_notes());
+        s.weight_selection = Default::default();
         s.engine = Some(eng);
         s.decode_recipes = jobs;
         s.resident_idx = Some(target_idx);
@@ -2457,6 +2461,7 @@ fn engine_config_of(
     let dir_of_model = dir;
     qcfg.max_ctx = max_ctx;
     qcfg.probes_file = crate::nic::options::get().probes_for(Some(id));
+    qcfg.live_patches = crate::weight_patch::options().live_for(id);
     qcfg.weight_patch = crate::weight_patch::options().for_model(Some(id));
     qcfg.steer_file = crate::nic::options::get().steer_for(Some(id));
     qcfg.cache_dir = cfg.cache_dir.clone();
@@ -3028,6 +3033,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
         cfg: cfg.clone(),
         models,
         slot: Mutex::new(EngineSlot {
+            weight_selection: Default::default(),
             engine: None,
             resident_idx: Some(0),
             lifecycle: Lifecycle::Parked,
@@ -4109,7 +4115,8 @@ fn handle_streams_lookup(state: &AppState, req: &HttpRequest, stream: &mut Conn)
     );
 }
 
-/// `POST /gaudium/patch` `{"model"?, "enabled"?, "mode"?, "alpha"?}`: changes the live steering
+/// A `weights` request selects one startup-registered weight patch on an idle model.
+/// Otherwise `POST /gaudium/patch` changes the live steering
 /// control of a model's patch (`--steer`) without a reload, and answers with the patch as
 /// `/props` shows it. The change reaches a running reply before its next decode step.
 fn handle_patch_control(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Conn) {
@@ -4134,6 +4141,9 @@ fn handle_patch_control(state: &Arc<AppState>, req: &HttpRequest, stream: &mut C
         None => state.find_model(None),
     };
     let m = &state.models[idx];
+    if val.get("weights").is_some() {
+        return weight_control::handle(state, idx, &val, stream);
+    }
     match insight::steer_set(&val, state.insight_off(idx).as_deref(), &m.id, m.spec.family) {
         Ok(steer) => write_json(stream, 200, &format!("{{\"model\":{},\"steer\":{steer}}}", json::quote_json(&m.id))),
         Err(e) => write_error(stream, 400, "invalid_request_error", &e),

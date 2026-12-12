@@ -8,7 +8,7 @@ import { UserMessage, AssistantMessage, LiveDock } from './ui/message.js';
 import { useFollow } from './ui/follow.js';
 import { InsightPanel } from './ui/insight.js';
 import { insightOffered, insightWanted, anyInsight, radarSnapshot, mindSnapshot, mindView, chunkRange } from './lib/insight.js';
-import { steerSnapshot, steerView, controlBody } from './lib/steer.js';
+import { weightBody, steerSnapshot, steerView, controlBody } from './lib/steer.js';
 import { SettingsDialog, CardDialog, ShortcutsDialog, ConfirmDialog, KeyDialog } from './ui/dialogs.js';
 import { onLibsReady } from './lib/markdown.js';
 import * as api from './lib/api.js';
@@ -842,19 +842,30 @@ export function App() {
   const offered = insightOffered(s.props);
   const insightOn = anyInsight(offered) && s.settings.insight !== false;
   // a feature this model was loaded without is said so in the same place (only on a server that runs it for other models)
-  const insightShown = (insightOn || offered.unavailable.length > 0) && s.settings.insight !== false;
+  const weights = s.props && s.props.weight_patch;
+  const insightShown = (insightOn || weights || offered.unavailable.length > 0) && s.settings.insight !== false;
   const lastInsight = (k) => { for (let i = path.length - 1; i >= 0; i--) { const segs = path[i].segments || []; for (let j = segs.length - 1; j >= 0; j--) if (segs[j].insight && segs[j].insight[k]) return segs[j].insight[k]; } return null; };
   const radarNow = insightOn ? ((st && st.seg && st.seg.insight && st.seg.insight.radar) || lastInsight('radar')) : null;
   const mindShown = insightOn ? mindView(st && st.seg && st.seg.insight && st.seg.insight.mind, lastInsight('mind'), offered.mind) : { mind: null, info: offered.mind };
   const steerShown = insightOn ? steerView(st && st.seg && st.seg.insight && st.seg.insight.steer, lastInsight('steer'), offered.steer) : { st: null, info: offered.steer };
   // a change of the live steering control (docs/steering.md): the server answers with the patch as it now stands
+  const setWeights = async (name, strength) => {
+    const model = S().props.model_alias;
+    set({ weightsBusy: true, weightsError: null });
+    try {
+      const r = await api.setSteer(weightBody(model, name, strength));
+      const p = S().props;
+      if (p && model === p.model_alias) set({ props: { ...p, weight_patch: r.weight_patch } });
+    } catch (e) { set({ weightsError: e.message || 'Weight change failed.' }); }
+    finally { set({ weightsBusy: false }); }
+  };
   const setSteer = async (change) => {
     set({ steerBusy: true, steerError: null });
     try {
       // (the model whose patch is on the screen, not whichever the server takes by default)
       const p = S().props;
       const r = await api.setSteer(controlBody(change, p && p.model_alias));
-      set({ steerBusy: false, ...(p && p.insight && r && r.steer ? { props: { ...p, insight: { ...p.insight, steer: r.steer } } } : {}) });
+      set({ steerBusy: false, ...(p && S().props && p.model_alias === S().props.model_alias && p.insight && r && r.steer ? { props: { ...S().props, insight: { ...p.insight, steer: r.steer } } } : {}) });
     } catch (e) { set({ steerBusy: false, steerError: e.message || 'The control could not be set.' }); }
   };
   const pickChunk = async (chunk) => {
@@ -911,6 +922,7 @@ export function App() {
         </button>
         ${s.insightOpen ? html`<${InsightPanel} offered=${offered} radar=${radarNow} mind=${mindShown.mind} mindInfo=${mindShown.info} live=${!!(st && st.seg && st.seg.insight)} none=${st && st.seg && st.seg.insight && st.seg.insight.none} passage=${s.passage && s.passage.convId === s.conv.id ? s.passage : null}
           onPick=${pickChunk} probe=${s.mindProbe} onProbe=${(name) => set({ mindProbe: name })} themeKey=${s.themeKey}
+          weights=${weights} weightKey=${s.props && s.props.model_alias} weightsBusy=${busy || !!s.weightsBusy} weightsError=${s.weightsError} onWeights=${setWeights} onRefresh=${loadProps}
           steer=${steerShown.st} steerInfo=${steerShown.info} onSteer=${setSteer} steerBusy=${!!s.steerBusy} steerError=${s.steerError} steerMap=${s.steerMap} onSteerMap=${(v) => set({ steerMap: v })} />` : null}
       </div>` : null}
     </div>

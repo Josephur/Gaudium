@@ -215,6 +215,7 @@ fn build_embed_harness(
         cfg,
         models: reg,
         slot: Mutex::new(EngineSlot {
+            weight_selection: Default::default(),
             engine: None,
             resident_idx: None,
             lifecycle: Lifecycle::Parked,

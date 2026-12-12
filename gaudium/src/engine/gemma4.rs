@@ -2282,6 +2282,7 @@ pub struct Gemma4Engine {
     /// Activation steering (`--steer`): the projection's buffers, tile recipes and the running
     /// request's dose (must drop before `dev`).
     steer: Option<steer_rt::G4Steer>,
+    live_weights: Option<crate::engine::gemma4_packer::live::Bank>,
     /// `--circuit-breaker`: the watcher of the single stream's request now running.
     breaker: Option<Arc<crate::circuit_breaker::Breaker>>,
     /// The engine's enqueue-ahead switch (`--k0-pipeline`), from load.
@@ -2351,6 +2352,11 @@ pub(crate) fn served_lanes_count(
 unsafe impl Send for Gemma4Engine {}
 
 impl Gemma4Engine {
+    pub(crate) fn switch_weights(&mut self, selection: &crate::weight_patch::Selection) -> Result<(), crate::weight_patch::LiveError> {
+        let bank = self.live_weights.as_mut().ok_or_else(|| crate::weight_patch::LiveError::Rejected("start this model with --allow-runtime-patch".into()))?;
+        bank.switch(selection, &self.dev, &mut self.stage_io)
+    }
+
     /// Opens the card, validates the model, plans and seals device memory, uploads the weights.
     pub fn load(cfg: &EngineConfig) -> Result<Self, String> {
         Self::load_or_plan(cfg, None)?
@@ -2403,6 +2409,9 @@ impl Gemma4Engine {
         }
         let act = crate::engine::fp8_pack::resolve_precision(&pcfg, &mut spec)?;
         let fp8 = spec.fp8_weights;
+        if !cfg.live_patches.is_empty() && (fp8 || cfg.fp8_calibrate) {
+            return Err("--allow-runtime-patch requires BF16 Gemma 4 inference".into());
+        }
 
         let mut spec_cfg = match &cfg.spec {
             Some(sc) => Some(spec::G4SpecCfg::open(sc)?),
@@ -3257,6 +3266,9 @@ impl Gemma4Engine {
         let store =
             SafetensorsStore::open(&cfg.model_dir).map_err(|e| format!("open safetensors: {e}"))?;
         let packer = Gemma4Packer::new(&store, &spec, &dims);
+        let live_weights = crate::engine::gemma4_packer::live::Bank::prepare(
+            &packer, cfg, &plan.weights, &weights_addr, &weights_arena,
+        )?;
         let images = cfg.weight_patch.as_ref().map(|p| packer.prepare(p, &plan.weights)
             .map_err(|e| format!("--weight-patch '{}': {e}", p.name))).transpose()?;
         let packer = match &images {
@@ -3441,6 +3453,7 @@ impl Gemma4Engine {
             step_tap_fb: BTreeMap::new(),
             insight: None,
             steer: None,
+            live_weights,
             breaker: None,
             step_k0_pipeline: cfg.step.k0_pipeline,
             step_k0_hold: cfg.step.k0_hold,

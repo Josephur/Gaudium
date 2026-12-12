@@ -83,6 +83,7 @@ pub struct Qwen3Config {
     /// `--mind-reader`: the probes file of this model (`nic::options::probes_for`), if any.
     pub probes_file: Option<PathBuf>,
     /// Startup edits for this model in checkpoint order.
+    pub live_patches: Vec<std::sync::Arc<crate::weight_patch::Patch>>,
     pub weight_patch: Option<std::sync::Arc<crate::weight_patch::Patch>>,
     /// `--steer`: the steering patch of this model (`nic::options::steer_for`), if any.
     pub steer_file: Option<crate::steer::Source>,
@@ -187,6 +188,7 @@ impl Qwen3Config {
             prefill: None,
             verbose: false,
             probes_file: crate::nic::options::get().probes_for(None),
+            live_patches: Vec::new(),
             weight_patch: crate::weight_patch::options().for_model(None),
             steer_file: crate::nic::options::get().steer_for(None),
             vision_max_patches: 0,

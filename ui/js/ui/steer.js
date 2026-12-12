@@ -176,3 +176,30 @@ export function SteerCards({ offered, info, st, live, onSet, busy, error, view, 
     <${MapCard} info=${info} st=${st} live=${live} view=${view} onView=${onView} themeKey=${themeKey} />
     <${TensionCard} info=${info} st=${st} live=${live} />`;
 }
+
+// A draft stays local until Apply. The status always reflects the server's last reply.
+export function WeightCard({ info, busy, error, onSet, onRefresh }) {
+  const [name, setName] = useState(info.name || info.available[0]);
+  const [strength, setStrength] = useState(info.name ? info.strength : 1);
+  const locked = busy || !info.resident;
+  const changed = name !== info.name || strength !== info.strength;
+  return html`<section class="insight-card steer-card">
+    <h3>Weight patch</h3>
+    <div class="insight-sub">Base · ${info.loaded || 'Original checkpoint'}</div>
+    <div class="steer-status">${!info.resident ? 'Model unloaded' : info.name ? `${info.name} · ${doseLabel(info.strength)}` : 'Base weights active'}</div>
+    ${info.available.length ? html`
+      <div class="steer-row"><label class="steer-lbl" for="weight-name">Live patch</label>
+        <select id="weight-name" disabled=${locked} value=${name} onChange=${(e) => setName(e.target.value)}>
+          ${info.available.map((n) => html`<option key=${n} value=${n}>${n}</option>`)}
+        </select></div>
+      <div class="steer-row"><label class="steer-lbl" for="weight-strength">Strength</label><span class="steer-dose">${doseLabel(strength)}</span></div>
+      <input type="range" class="steer-slider" id="weight-strength" min="0" max="1" step="0.01" disabled=${locked} value=${strength} onInput=${(e) => setStrength(+e.target.value)} />
+      <div class="steer-row">
+        <button class="btn" disabled=${locked || !changed || !strength} onClick=${() => onSet(name, strength)}>Apply</button>
+        <button class="btn" disabled=${locked || !info.name} onClick=${() => onSet(null)}>Undo</button>
+        <button class="btn" disabled=${busy} onClick=${onRefresh}>Refresh</button>
+      </div>
+      <div class="insight-note">Changes all requests until undo or unload. The model must be loaded and idle.</div>` : null}
+    ${error ? html`<div class="err" role="alert">${error}</div>` : null}
+  </section>`;
+}
