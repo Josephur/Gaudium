@@ -50,6 +50,13 @@ fn apply(state: &AppState, idx: usize, selection: Selection) -> Result<String, (
     {
         return Err((400, format!("unknown weight patch for model '{id}'")));
     }
+    // A named zero must still pass the allowlist. Then both the engine and
+    // /props should see exactly the same undo as an explicit null selection.
+    let selection = if selection.strength == 0. {
+        Selection::default()
+    } else {
+        selection
+    };
     let busy = || {
         (
             409,
@@ -67,11 +74,7 @@ fn apply(state: &AppState, idx: usize, selection: Selection) -> Result<String, (
     let engine = slot.engine.as_mut().ok_or_else(busy)?;
     match engine.patch_weights(&selection) {
         Ok(()) => {
-            slot.weight_selection = if selection.strength == 0. {
-                Selection::default()
-            } else {
-                selection
-            };
+            slot.weight_selection = selection;
             slot.last_activity = Instant::now();
             Ok(format!(
                 r#"{{"model":{},"weight_patch":{}}}"#,

@@ -4115,7 +4115,8 @@ fn handle_streams_lookup(state: &AppState, req: &HttpRequest, stream: &mut Conn)
     );
 }
 
-/// `POST /gaudium/patch` `{"model"?, "enabled"?, "mode"?, "alpha"?}`: changes the live steering
+/// A `weights` request selects one startup-registered weight patch on an idle model.
+/// Otherwise `POST /gaudium/patch` changes the live steering
 /// control of a model's patch (`--steer`) without a reload, and answers with the patch as
 /// `/props` shows it. The change reaches a running reply before its next decode step.
 fn handle_patch_control(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Conn) {

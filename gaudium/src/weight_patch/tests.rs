@@ -155,5 +155,15 @@ fn live_files_are_opt_in_and_per_model_and_undo_is_explicit() {
         select(r#"{"weights":{"name":"own"}}"#).unwrap().strength,
         1.
     );
-    assert!(select(r#"{"weights":{}}"#).is_err());
+    for malformed in [
+        r#"{"weights":{}}"#,
+        r#"{"weights":{"name":"own","strength":-0.01}}"#,
+        r#"{"weights":{"name":"own","strength":1.01}}"#,
+        r#"{"weights":{"name":null,"strength":1}}"#,
+        r#"{"weights":{"name":"own","file":"other"}}"#,
+        r#"{"weights":{"name":"own"},"enabled":true}"#,
+        r#"{"weights":{"name":"own","name":"other"}}"#,
+    ] {
+        assert!(select(malformed).is_err(), "{malformed}");
+    }
 }

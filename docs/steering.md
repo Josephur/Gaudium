@@ -180,6 +180,28 @@ before uploading. It reads each image back in full and compares the bytes, inclu
 on undo. A device error discards the engine before it can serve another request.
 No edited weights are written to disk and the patch allocates no new HBM.
 
+### Live measurements
+
+On the same card and workload as the [load test](#load-time-measurements), two
+registered patches raised the loaded server's host RSS from 827 to 1,030 MiB.
+All states used 23.69 GiB of planned HBM. No new recipe compiled. Server timings
+exclude the admin calls.
+
+| Live state | Decode tok/s | Wall tok/s | ms/step | TTFT ms | Prefill tok/s | Estimated GB/s |
+|---|---:|---:|---:|---:|---:|---:|
+| Registered, inactive | 79.26 | 78.47 | 12.716 | 15.29 | 1,897 | 1,855 |
+| Six edits | 79.26 | 78.47 | 12.716 | 15.29 | 1,896 | 1,855 |
+| Quarter strength | 79.26 | 78.41 | 12.716 | 15.30 | 1,896 | 1,854 |
+| Second patch | 79.26 | 78.47 | 12.716 | 15.30 | 1,896 | 1,855 |
+| Undo | 79.26 | 78.48 | 12.716 | 15.26 | 1,900 | 1,855 |
+
+The five calls (apply, reduce, switch, switch back, undo) took 216, 196, 195,
+193 and 189 ms including full device readback. All 128 IDs matched between
+live and load-time application, between both quarter-strength runs, and between
+the original checkpoint, inactive and undone states. An unknown name returned
+400. A change attempted during decoding returned 409 and the in-flight reply
+matched the original IDs. The admin response matched the next `/props` each time.
+
 ## The patch file (`gaudium-patch-1`)
 
 ```json
