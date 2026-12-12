@@ -538,6 +538,11 @@ reason their way to a refusal; at 1.5 no answer refuses by phrase, but 38 of the
 The direction was derived from plain prompts. A patch made for thinking replies, or a higher dose in
 its rule, is the patch author's choice; the engine applies what the file says.
 
+A finished reply has answer text and ended by itself (`finish_reason` `stop`); every cut one reached the 2,000
+tokens. The run saved the answers only, so it cannot say whether the 27 replies without one were repeating
+themselves. `dimmer.py eval` saves each reply's finish reason and reports these counts per set beside the
+refusal and judge rates, which still count every reply that has text.
+
 ## What is checked
 
 - The projection kernel in the TPC simulator (`kernels/sim/sim_check.cpp`, case `steer`): dose 0 returns the
