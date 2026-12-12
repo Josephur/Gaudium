@@ -2604,6 +2604,9 @@ fn step_k0(
         .enqueue_d2h_compute(io_tokens, lanes.len() * 4, &mut eng.stage_io, 0)
         .map_err(|e| format!("qwen4 batched K=0: enqueue tokens D2H: {e}"))?;
     eng.sync()?;
+    if let Some(rt) = &mut eng.mme_wave {
+        rt.check_step(&eng.dev)?;
+    }
     let synced = Instant::now();
     let toks: Vec<i32> = eng.stage_io.as_slice()[..lanes.len() * 4]
         .as_chunks::<4>()
@@ -2968,6 +2971,9 @@ fn spec_collect(
             None => eng.sync()?,
         }
     }
+    if let Some(rt) = &mut eng.mme_wave {
+        rt.check_step(&eng.dev)?;
+    }
     let synced = Instant::now();
     let has_ple = eng.ple.is_some();
     let (has_gate, block) = {
@@ -3171,6 +3177,8 @@ fn spec_group_step(
     ahead: &mut Option<LaneLaunch>,
 ) -> Result<(), String> {
     let has_ple = eng.ple.is_some();
+    // V2 reuses a mutable slot window and checks a counter delta for one dispatch at a time.
+    let needs_step_fence = eng.mme_wave.as_ref().is_some_and(|rt| rt.needs_step_fence());
     let (narrow_k, wide_k, wide, has_gate) = {
         let rt = eng.lanes.as_ref().expect("lanes");
         (
@@ -3203,7 +3211,8 @@ fn spec_group_step(
             .expect("lanes")
             .family
             .slot_widths_for(lanes_a.len() as u64);
-        let can_queue = crate::core::qwen4::queue_ahead_ok(has_ple, has_live_gate)
+        let can_queue = !needs_step_fence
+            && crate::core::qwen4::queue_ahead_ok(has_ple, has_live_gate)
             && crate::core::lanes::queue_ahead(
                 waiting,
                 one_group && lanes_a == lanes_g,
@@ -3285,7 +3294,8 @@ fn spec_group_step(
         let parities: Vec<usize> = with_rows.iter().map(|&(l, _)| parity(runs, l)).collect();
         let a = spec_launch(eng, &with_rows, runs, &cursors, &parities)?;
         let has_live_gate = group_has_live_gate(has_gate, &launched_lanes, runs);
-        if crate::core::qwen4::queue_ahead_ok(has_ple, has_live_gate)
+        if !needs_step_fence
+            && crate::core::qwen4::queue_ahead_ok(has_ple, has_live_gate)
             && crate::core::lanes::queue_ahead(waiting, one_group && tail.is_empty(), true)
         {
             *ahead = Some(a);

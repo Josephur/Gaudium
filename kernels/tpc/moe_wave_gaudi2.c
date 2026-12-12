@@ -1,4 +1,4 @@
-// On-card Wave MME routed-MoE planner, gather/quant, fused SwiGLU, and combine kernels for G2CF_MME_INDIRECT_V1.
+// On-card Wave MME routed-MoE planner, gather/quant, fused SwiGLU, and combine kernels for G2CF_MME_INDIRECT_V1 and V2.
 //
 // Builds (6 ELFs from one source):
 //   -DWAVE_PLAN                  gaudium_moe_wave_plan        rid i32 {K, T}, meta i32 {8}, rtr_in i32 {RTR_I32}
@@ -71,6 +71,36 @@ static inline void rtr_flush(tensor rtr_in, tensor rtr_out, int wi, unsigned int
         }                                                                                \
     } while (0)
 
+// Eight 32-byte G2cfMmeSlotV2 records per vector. The host owns dense
+// records. Only touch the two routed intervals, including their empty tails.
+// TODO(rusty-bends-overhaul): active slot s has 0 < rows <= C and both
+// wave-local row intervals are contained in [s*C,(s+1)*C).
+static inline void wave_slots_v2(tensor router, int start, int width,
+                                 int w12, int w3, int first, int used, int C)
+{
+    const int64 lane = (int64)read_lane_id_4b_b();
+    for (int i = 0; i < width; i += 8) {
+        int64 slot = 0;
+        int64 delta = 0;
+        #pragma clang loop unroll(disable)
+        for (int j = 0; j < 8; ++j) {
+            const int s = first + i + j;
+            if (s < used) {
+                slot = v_i32_sel_eq_i32_b(lane, 8*j, w12 + SLOT_EXP[s], slot);
+                delta = v_i32_sel_eq_i32_b(lane, 8*j, w3 - w12, delta);
+                slot = v_i32_sel_eq_i32_b(lane, 8*j+1, (i+j)*C, slot);
+                slot = v_i32_sel_eq_i32_b(lane, 8*j+2, (i+j)*C, slot);
+                slot = v_i32_sel_eq_i32_b(lane, 8*j+3, SLOT_CNT[s], slot);
+#ifdef WAVE_PLAN_FP8
+                slot = v_i32_sel_eq_i32_b(lane, 8*j+4, 0x77, slot);
+#endif
+            }
+        }
+        v_i32_st_tnsr(((int5){(start + i) * 8, 0, 0, 0, 0}), router, slot);
+        v_i32_st_tnsr(((int5){(start + width + i) * 8, 0, 0, 0, 0}), router, slot + delta);
+    }
+}
+
 #ifdef WAVE_PLAN_FP8
 void main(tensor rid, tensor meta, tensor rtr_in,
           tensor pos, tensor rtr_out, tensor slot_cnt, tensor slot_exp,
@@ -87,12 +117,21 @@ void main(tensor rid, tensor meta, tensor rtr_in,
     const int wave_stride  = s_i32_ld_g(gen_addr(((int5){3, 0, 0, 0, 0}), meta));
     const int wave_slots   = s_i32_ld_g(gen_addr(((int5){4, 0, 0, 0, 0}), meta));
     const int n_waves      = s_i32_ld_g(gen_addr(((int5){5, 0, 0, 0, 0}), meta));
-    const int a12          = s_i32_ld_g(gen_addr(((int5){6, 0, 0, 0, 0}), meta));
+    // Negative descriptor count selects V2. V1 counts are always positive.
+    const int mode_count   = s_i32_ld_g(gen_addr(((int5){6, 0, 0, 0, 0}), meta));
+    const int v2           = mode_count == -1;
+    const int a12          = v2 ? 1 : mode_count;
     const int a3           = s_i32_ld_g(gen_addr(((int5){7, 0, 0, 0, 0}), meta));
     const int rtr_u16_cap   = get_dim_size(rtr_out, 0) * 2;
     const int rtr_total_u16 = (wave_slots * (a12 + a3));
     const int contig_rtr    = (n_waves == 1) || (wave_stride == rtr_total_u16);
     const int64 lane        = (int64)read_lane_id_4b_b();
+
+    if (v2 && (K != 8 || T < 2 || T > 16 || C != T || NE != 256 ||
+               wave_slots < 8 || wave_slots > 64 || (wave_slots & 7) ||
+               n_waves < 1 || n_waves > 2 || S_total != n_waves * wave_slots ||
+               S_total < K*T || wave_stride != 2*wave_slots || a3 != 1 ||
+               rtr_off < 0 || rtr_off > get_dim_size(rtr_out, 0)/8 - 2*S_total)) return;
 
     // Small single-wave decode has eight routes per token and one descriptor per
     // slot in each projection. Keep the row-major first-use assignment, including
@@ -102,7 +141,7 @@ void main(tensor rid, tensor meta, tensor rtr_in,
         wave_slots == S_total && a12 == 1 && a3 == 1 &&
         rtr_off >= 0 && rtr_off <= rtr_u16_cap - 2 * S_total) {
         const int first_word = rtr_off >> 1;
-        const int odd = rtr_off & 1;
+        const int odd = !v2 && (rtr_off & 1);
         const int last_word = first_word + S_total;
         unsigned int carry = 0, tail = 0;
         if (odd) {
@@ -179,6 +218,7 @@ void main(tensor rid, tensor meta, tensor rtr_in,
 #endif
                 }
                 CUR_SLOT[e] = (slot << 8) | (row + 1);
+                if (v2) SLOT_CNT[slot] = row + 1;
                 counts = v_i32_sel_eq_i32_b(lane, slot, row + 1, counts);
                 positions = v_i32_sel_eq_i32_b(lane, k, slot * C + row, positions);
             }
@@ -188,6 +228,10 @@ void main(tensor rid, tensor meta, tensor rtr_in,
 #ifdef WAVE_PLAN_FP8
         v_i32_st_tnsr(((int5){0, 0, 0, 0, 0}), slot_exp, experts);
 #endif
+        if (v2) {
+            wave_slots_v2(rtr_out, rtr_off, wave_slots, tbl_w12_base, tbl_w3_base, 0, used, C);
+            return;
+        }
         // Scalar router stores share the cache domain of the two boundary reads.
         // Carry the final W12 halfword into the first W3 word on an odd start.
         int wi = first_word;
@@ -301,6 +345,17 @@ void main(tensor rid, tensor meta, tensor rtr_in,
 #endif
     }
 
+    if (v2) {
+        for (int wave = 0; wave < n_waves; ++wave) {
+            const int first = wave * wave_slots;
+            int used = first;
+            while (used < first + wave_slots && SLOT_CNT[used]) ++used;
+            wave_slots_v2(rtr_out, rtr_off + wave * wave_stride, wave_slots,
+                          tbl_w12_base + wave * 2 * NE, tbl_w3_base + wave * 2 * NE,
+                          first, used, C);
+        }
+        return;
+    }
     if (contig_rtr) {
         // Read at-most-2 odd boundary words from `rtr_in` before streaming vectorized stores.
         const int rtr_span_u16 = n_waves * rtr_total_u16;

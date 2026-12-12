@@ -1,9 +1,10 @@
-//! Shared Wave MME routed-MoE graph builder and runtime (`G2CF_MME_INDIRECT_V1`, BF16 & FP8).
+//! Shared Wave MME routed-MoE graph builder and runtime (V1 and V2, BF16 & FP8).
 //!
 //! Replaces both TPC indexed MoE (`gaudium_moe_idx_*`) and vendor `moe_bf16` (for `T <= 64`) /
 //! `moe_hf8` (for `T <= 2048`) when `--mme-firmware` is active with `CAP_WAIT_VIRT_TPC_SOB`:
 //! - On-card `gaudium_moe_wave_plan` (`_fp8`) packs the layer's `K * T` assignments into `<= S`
-//!   slots of capacity `C` and writes the layer's dynamic `u16` router entries directly into HBM.
+//!   slots of capacity `C`. V1 emits `u16` indices. Mode 3 emits one 32-byte slot per descriptor
+//!   with the exact active height and wave-local A/C row offsets. The graph retains its static pitch.
 //! - Each wave runs `B <= 64` independent `gemm` W12 ops back-to-back -> fused
 //!   `gaudium_moe_wave_swiglu` (`_fp8`) -> `B` independent `gemm` W3 ops back-to-back, eliminating
 //!   MME<->TPC ping-pong bubbles while letting the MME Engine ARC firmware patch each slot's
@@ -17,6 +18,8 @@
 //! - Exact activation positions are extracted off-card from each compiled `.recipe` via
 //!   [`crate::mme::recipe_map`] so dense GEMMs, QSA chunk buckets, and multi-wave layers never
 //!   rely on heuristic activation counts.
+
+mod buckets;
 
 use std::collections::HashMap;
 
@@ -417,7 +420,35 @@ pub struct CtrlWindowPlan {
     pub alloc_bytes: u64,
 }
 
+// TODO(rusty-bends-overhaul): The entire stack fits its allocation and the final byte stays in HBM.
+pub(crate) fn expert_bank(
+    base: u64, allocation: u64, k: u64, n: u64, ne: u64, fp8: bool,
+) -> Result<u64, String> {
+    let element = v::mw_elem_bytes(fp8);
+    let size = k.checked_mul(n)
+        .and_then(|x| x.checked_mul(element))
+        .and_then(|x| x.checked_mul(ne))
+        .filter(|&x| x > 0 && x <= allocation)
+        .ok_or("short or overflowing expert weight allocation")?;
+    if base % element != 0 || !fw::hbm_prefix_ok(base)
+        || !base.checked_add(size - 1).is_some_and(fw::hbm_prefix_ok)
+    {
+        return Err("expert weight span outside aligned user HBM".into());
+    }
+    Ok(base)
+}
+
+pub(crate) fn v2_model(spec: &ModelSpec) -> bool {
+    spec.family == ModelFamily::Qwen4Moe
+        && (spec.n_layers, spec.hidden, spec.moe_intermediate, spec.n_experts, spec.experts_per_tok)
+            == (40, 2048, 512, 256, 8)
+}
+
 pub fn ctrl_window_plan(n_layers: u64, ne: u64) -> Result<CtrlWindowPlan, String> {
+    window_plan(n_layers, ne, buckets::staged(n_layers, ne))
+}
+
+fn window_plan(n_layers: u64, ne: u64, v2: bool) -> Result<CtrlWindowPlan, String> {
     if !table_fits_checked(n_layers, ne) {
         return Err(format!(
             "Wave MME table ({n_layers} layers x {ne} experts) exceeds firmware/sentinel limit {}",
@@ -432,6 +463,7 @@ pub fn ctrl_window_plan(n_layers: u64, ne: u64) -> Result<CtrlWindowPlan, String
     let rtr_i32 = v::mw_rtr_i32_len(WAVE_RTR_CAP_U16);
     debug_assert_eq!(rtr_i32, WAVE_RTR_CAP_I32);
     let rtr_bytes = v::align_up(rtr_i32 * 4, 4096);
+    let (table_bytes, rtr_bytes) = buckets::storage(v2, table_bytes, rtr_bytes);
     let meta_raw = n_layers
         .checked_mul(WAVE_META_STRIDE_BYTES)
         .ok_or_else(|| "Wave MME metadata byte size overflow".to_string())?;
@@ -577,7 +609,7 @@ pub fn append_wave_moe_bf16(
     );
     // Chain `mme_rtr_in -> L0_mme_rtr -> ... -> L{n-1}_mme_rtr` in-place at offset 0 of `rtr_sec`
     // (marked kept so Synapse neither reuses `rtr` as scratch nor demotes earlier layers' writes).
-    let (rtr_in, rtr) = gb.mme_wave_rtr_pair(format!("{lpfx}mme_rtr"), WAVE_RTR_CAP_I32);
+    let (rtr_in, rtr) = gb.mme_wave_rtr_pair(format!("{lpfx}mme_rtr"), buckets::router_words(spec, t));
 
     // 2-D sentinel slices bound at launch to `L<l>_EW12` and `L<l>_EW3` (expert 0 in-place,
     // zero extra HBM). Stacked tensors have shape `{H, 2*EF, NE}` and `{EF, H, NE}`, so each
@@ -873,7 +905,7 @@ fn append_wave_moe_fp8_with_mo(
         meta_sec,
         meta_layer_idx * WAVE_META_STRIDE_BYTES,
     );
-    let (rtr_in, rtr) = gb.mme_wave_rtr_pair(format!("{lpfx}mme_rtr"), WAVE_RTR_CAP_I32);
+    let (rtr_in, rtr) = gb.mme_wave_rtr_pair(format!("{lpfx}mme_rtr"), buckets::router_words(spec, t));
 
     // 2-D FP8 sentinel slices bound at launch to `L<l>_EW12` and `L<l>_EW3` (expert 0 in-place,
     // zero extra HBM) plus the full stacked per-channel F32 weight scale tables.
@@ -1129,6 +1161,7 @@ enum ArmedKey {
     /// `router_entries = WAVE_RTR_CAP_U16`, `wd_seq_start = 0`, `wd_seq_end = 0`),
     /// so monolithic-to-monolithic recipe switches need zero DCCM writes.
     Monolithic,
+    Buckets,
     Prefill { key: (String, String, String) },
 }
 
@@ -1150,6 +1183,9 @@ struct MonolithicSlot {
 /// Narrow hardware operation seam so `MmeWaveRuntime`'s slot-registry and arm/switch state
 /// machine can be unit-tested exhaustively without opening `/dev/accel/accel0`.
 trait WaveDevOps {
+    fn telemetry(&self) -> Result<[crate::mme::cores::CoreTelemetry; 2], String> {
+        Err("MME telemetry unavailable".into())
+    }
     fn check_mme_ready(&self, ctx: &str) -> Result<(), String>;
     fn sync_compute(&self, ctx: &str) -> Result<(), String>;
     fn copy_h2d_sync(&self, src: &[u8], dst_hbm: u64, ctx: &str) -> Result<(), String>;
@@ -1164,6 +1200,10 @@ trait WaveDevOps {
 struct HpuWaveOps<'a>(&'a HpuDevice);
 
 impl WaveDevOps for HpuWaveOps<'_> {
+    fn telemetry(&self) -> Result<[crate::mme::cores::CoreTelemetry; 2], String> {
+        self.0.mme_cores().ok_or("Wave MME V2 cores unavailable")?.telemetry()
+    }
+
     fn check_mme_ready(&self, ctx: &str) -> Result<(), String> {
         self.0
             .mme_cores()
@@ -1247,6 +1287,9 @@ pub struct MmeWaveRuntime {
     pub moe_intermediate: u64,
     pub fp8: bool,
     kernels: WaveKernelDigests,
+    v2_weights: Option<buckets::Weights>,
+    v2_recipes: HashMap<String, buckets::Recipe>,
+    v2_session: Option<buckets::Session>,
     wave_maps: HashMap<String, RecipeWaveMap>,
     dense_counts: HashMap<String, u32>,
     monolithic_slots: HashMap<String, MonolithicSlot>,
@@ -1268,7 +1311,14 @@ impl MmeWaveRuntime {
         ew3_addrs: &[u64],
         kernels: WaveKernelDigests,
     ) -> Result<Self, String> {
-        Self::init_with(&HpuWaveOps(dev), raw_ctrl_addr, spec, ew12_addrs, ew3_addrs, kernels)
+        let mut rt = Self::init_with(&HpuWaveOps(dev), raw_ctrl_addr, spec, ew12_addrs, ew3_addrs, kernels)?;
+        if buckets::staged(spec.n_layers, spec.n_experts)
+            && dev.mme_cores().is_some_and(|c| c.supports_indirect_v2())
+            && v2_model(spec)
+        {
+            rt.v2_weights = Some(buckets::Weights { w12: ew12_addrs.to_vec(), w3: ew3_addrs.to_vec() });
+        }
+        Ok(rt)
     }
 
     fn init_with(
@@ -1353,6 +1403,9 @@ impl MmeWaveRuntime {
             moe_intermediate: spec.moe_intermediate,
             fp8: fp8_moe,
             kernels,
+            v2_weights: None,
+            v2_recipes: HashMap::new(),
+            v2_session: None,
             wave_maps: HashMap::new(),
             dense_counts: HashMap::new(),
             monolithic_slots: HashMap::new(),
@@ -1574,7 +1627,11 @@ impl MmeWaveRuntime {
             )
         })?;
         let expected = self.monolithic_expectations(geom);
-        let map = self.get_or_parse_wave_map(recipe, &expected)?;
+        let map = if self.v2_weights.is_some() && k_top == 8 && (2..=16).contains(&rows) {
+            self.register_v2(dev, recipe, geom, &expected)?
+        } else {
+            self.get_or_parse_wave_map(recipe, &expected)?
+        };
         self.register_monolithic_map(
             &HpuWaveOps(dev),
             &recipe.fingerprint,
@@ -1613,7 +1670,15 @@ impl MmeWaveRuntime {
             );
         }
         let slot_base = meta_slot_base(self.meta_addr, &self.plan, slot_idx)?;
-        let meta_rows = self.build_monolithic_meta_rows(recipe_name, map)?;
+        let mut meta_rows = self.build_monolithic_meta_rows(recipe_name, map)?;
+        if self.v2_recipes.contains_key(fp) {
+            for (l, row) in meta_rows.iter_mut().enumerate() {
+                // V2 has no sentinel at index zero. Each wave owns two tables.
+                row[0] = (2 * l * map.layers[l].n_waves as usize * self.ne) as i32;
+                row[1] = row[0] + self.ne as i32;
+                row[6] = -1; // V2 marker in place of V1's positive W12 descriptor count.
+            }
+        }
         // Validate dirty-bytes upper bound eagerly at registration time.
         let _ = rtr_dirty_bytes(map.total_mme_acts, &self.plan)?;
         // Upload once into this fresh, unbound slot on `h2d_stream` (no compute drain needed).
@@ -1636,6 +1701,9 @@ impl MmeWaveRuntime {
     /// decode / verify recipe (`register_monolithic` must have been called when preparing its
     /// `PreparedLaunch`).
     ///
+    /// V2 drains and publishes the recipe-specific table and slot image once on entry or
+    /// shape change. A repeated V2 launch reuses it after the previous completion check.
+    /// V1 uses the following transitions.
     /// - **Cold entry** (from `Disarmed`, `Uncertain`, or `PrefillTile`): drains `compute_stream`,
     ///   zeroes the full `rtr[]` buffer (`plan.rtr_bytes`), and configures ARC31/32 DCCM once with
     ///   `router_entries = WAVE_RTR_CAP_U16` (`65536`) and `FLAG_RESET_ON_DISPATCH_ECB`.
@@ -1674,6 +1742,9 @@ impl MmeWaveRuntime {
                 slot.rows, slot.k_top
             ));
         }
+        if self.v2_recipes.contains_key(fp) {
+            return self.arm_v2(ops, fp);
+        }
         let next_acts = slot.total_mme_acts;
 
         let key_matches = self.armed_key == Some(ArmedKey::Monolithic);
@@ -1696,6 +1767,7 @@ impl MmeWaveRuntime {
                         self.arm_state = v::mw_arm_finish(v::mw_arm_begin(self.arm_state), false);
                         self.armed_key = None;
                         self.last_monolithic = None;
+                        self.v2_session = None;
                         return Err(e);
                     }
                 }
@@ -1714,6 +1786,7 @@ impl MmeWaveRuntime {
         self.arm_state = v::mw_arm_begin(self.arm_state);
         self.armed_key = None;
         self.last_monolithic = None;
+        self.v2_session = None;
 
         if let Err(e) = self.zero_router_full(ops) {
             self.arm_state = v::mw_arm_finish(self.arm_state, false);
@@ -1888,6 +1961,7 @@ impl MmeWaveRuntime {
         self.arm_state = v::mw_arm_begin(self.arm_state);
         self.armed_key = None;
         self.last_monolithic = None;
+        self.v2_session = None;
 
         // If either ARC's live u32 `wd_seq` counter would wrap across `[seq, seq + tile_total_acts)`,
         // reset both counters to near-zero via one passthrough `DISPATCH_ECB_V3` launch first.
@@ -1962,10 +2036,12 @@ impl MmeWaveRuntime {
         if !v::mw_disarm_needs_hw(self.arm_state) {
             self.armed_key = None;
             self.last_monolithic = None;
+            self.v2_session = None;
             return Ok(());
         }
         self.armed_key = None;
         self.last_monolithic = None;
+        self.v2_session = None;
         if let Err(e) = ops.sync_compute("Wave MME drain before disarm") {
             self.arm_state = v::mw_disarm_finish(self.arm_state, false);
             return Err(e);
@@ -1982,6 +2058,25 @@ impl MmeWaveRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expert_span_checks_the_last_weight_and_its_alignment() {
+        let base = 0x1001_6000_0000_0000;
+        for fp8 in [false, true] {
+            let bytes = v::mw_expert_bytes(2048, 1024, fp8) * 256;
+            assert_eq!(expert_bank(base, bytes, 2048, 1024, 256, fp8), Ok(base));
+            assert!(expert_bank(base, bytes - 1, 2048, 1024, 256, fp8).is_err());
+            assert!(expert_bank(0x1001_60ff_ffff_ff00, bytes, 2048, 1024, 256, fp8).is_err());
+            assert!(expert_bank(base, bytes, u64::MAX, 1024, 256, fp8).is_err());
+        }
+        assert!(expert_bank(base + 1, 2, 1, 1, 1, false).is_err());
+        assert!(expert_bank(0, 2, 1, 1, 1, false).is_err());
+        assert!(expert_bank(base, 2, 1, 1, 0, false).is_err());
+        let mut spec = qwen4_35b_spec();
+        assert!(v2_model(&spec));
+        spec.family = ModelFamily::Qwen3Moe;
+        assert!(!v2_model(&spec));
+    }
 
     fn qwen4_35b_spec() -> ModelSpec {
         ModelSpec::from_config_json(
@@ -2755,7 +2850,7 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct MockWaveOps {
+    pub(super) struct MockWaveOps {
         sync_compute: std::cell::Cell<usize>,
         h2d_copies: std::cell::RefCell<Vec<(u64, usize)>>,
         zero_compute: std::cell::RefCell<Vec<(u64, u64)>>,
@@ -2781,6 +2876,10 @@ mod tests {
     }
 
     impl WaveDevOps for MockWaveOps {
+        fn telemetry(&self) -> Result<[crate::mme::cores::CoreTelemetry; 2], String> {
+            Ok([Default::default(); 2])
+        }
+
         fn check_mme_ready(&self, _ctx: &str) -> Result<(), String> {
             Ok(())
         }
@@ -2840,7 +2939,7 @@ mod tests {
         }
     }
 
-    fn make_mock_runtime(ops: &MockWaveOps) -> MmeWaveRuntime {
+    pub(super) fn make_mock_runtime(ops: &MockWaveOps) -> MmeWaveRuntime {
         let mut spec = qwen4_35b_spec();
         spec.moe_routed = true;
         let nl = spec.n_layers as usize;
@@ -2860,7 +2959,7 @@ mod tests {
         rt
     }
 
-    fn synthetic_monolithic_map(n_layers: usize, wave_slots: u32, n_waves: u32, extra_tail: u32) -> RecipeWaveMap {
+    pub(super) fn synthetic_monolithic_map(n_layers: usize, wave_slots: u32, n_waves: u32, extra_tail: u32) -> RecipeWaveMap {
         use crate::mme::recipe_map::LayerWavePos;
         let stride = 2 * wave_slots;
         let per_layer = 4 + n_waves * stride;

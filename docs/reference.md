@@ -237,6 +237,11 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         it) and enables Wave MME routed-MoE scheduling for decode (K=0,
                         batched, and speculative steps) and prefill tiles (BF16 T <= 64,
                         FP8 / hybrid-moe-fp8 T <= 2048); wider BF16 prefill stays on moe_bf16
+  --mme-buckets-v2      Experimental Qwen4-35B-A3B variable-height Wave MME decode for
+                        2 through 16 rows. Requires --mme-firmware. The authenticated
+                        V2 image and both live cores must support CAP_INDIRECT_V2.
+                        V1 images retain V1 routing. Off by default because V2 costs
+                        more device time on the measured model. Prefill stays on V1.
   --context-radar       Opt-in (default: off; needs --nic-firmware). One NIC core keeps
                         a summary of every chunk of the context (the summed keys of one
                         attention layer) and, for each decode step, scores the step's

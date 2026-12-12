@@ -94,3 +94,6 @@ Thumbs.db
 
 # --- NIC-core firmware build outputs (firmware/nic-core/build.sh) ---
 firmware/nic-core/out/
+
+# Optional site-local Cargo source overrides
+/.cargo/config.toml
