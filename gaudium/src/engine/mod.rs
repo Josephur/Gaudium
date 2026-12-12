@@ -930,6 +930,15 @@ pub fn model_spec(model: &std::path::Path) -> Result<ModelSpec, String> {
         .map_err(|e| format!("load config.json: {e}"))
 }
 
+fn check_bucket_target(cfg: &EngineConfig, spec: &ModelSpec) -> Result<(), String> {
+    if crate::mme::start::started().is_some_and(|s| s.buckets_requested)
+        && !mme_moe::bucket_target_allowed(spec, cfg.mixed_bucket_server)
+    {
+        return Err("--mme-buckets-v2 requires Qwen4-35B-A3B".into());
+    }
+    Ok(())
+}
+
 /// Loads the engine matching the model family declared in `<model_dir>/config.json` or GGUF metadata.
 pub fn load_engine(cfg: &EngineConfig) -> Result<Box<dyn GenEngine>, String> {
     use crate::core::kv_cache::check_engine_setting_taken;
@@ -954,9 +963,7 @@ pub fn load_engine(cfg: &EngineConfig) -> Result<Box<dyn GenEngine>, String> {
     {
         return Err("Direct capture requires Qwen4-35B-A3B".into());
     }
-    if crate::mme::start::started().is_some_and(|s| s.buckets_requested) && !mme_moe::v2_model(&spec) {
-        return Err("--mme-buckets-v2 requires Qwen4-35B-A3B".into());
-    }
+    check_bucket_target(cfg, &spec)?;
     if spec.is_embedding || cfg.embed_mode {
         if spec.family != ModelFamily::Qwen3 {
             return Err(format!(
@@ -1072,9 +1079,7 @@ pub fn has_offcard_build(family: ModelFamily) -> bool {
 /// builds also compile the recipes of `requests` (the Qwen build covers every last tile of the first chunk itself).
 pub fn build_cache(cfg: &EngineConfig, requests: &[BuildRequest]) -> Result<(), String> {
     let spec = model_spec(&cfg.model_dir)?;
-    if crate::mme::start::started().is_some_and(|s| s.buckets_requested) && !mme_moe::v2_model(&spec) {
-        return Err("--mme-buckets-v2 requires Qwen4-35B-A3B".into());
-    }
+    check_bucket_target(cfg, &spec)?;
     if cfg.ple_tier.is_some()
         && spec
             .qwen4

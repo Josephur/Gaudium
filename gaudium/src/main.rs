@@ -270,6 +270,8 @@ fn print_usage() {
          \x20                       V2 image and both live cores must support CAP_INDIRECT_V2.\n\
          \x20                       Compact runs require the pinned CAP_COMPACT_BUCKETS image\n\
          \x20                       and both live cores. V1 images and prefill keep V1 routing.\n\
+         \x20                       With --serve, applies only to Qwen4-35B-A3B models. At least\n\
+         \x20                       one must be configured. Other families keep their usual path.\n\
          \x20 --context-radar       Opt-in (default: off; needs --nic-firmware). One NIC core keeps\n\
          \x20                       a summary of every chunk of the context (the summed keys of one\n\
          \x20                       attention layer) and, for each decode step, scores the step's\n\

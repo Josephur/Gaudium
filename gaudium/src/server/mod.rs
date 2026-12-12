@@ -2460,6 +2460,7 @@ fn engine_config_of(
     let mut qcfg = Qwen3Config::new(dir.to_path_buf(), cfg.kernels_dir.clone());
     let dir_of_model = dir;
     qcfg.max_ctx = max_ctx;
+    qcfg.mixed_bucket_server = serves_several_models(cfg);
     qcfg.probes_file = crate::nic::options::get().probes_for(Some(id));
     qcfg.live_patches = crate::weight_patch::options().live_for(id);
     qcfg.weight_patch = crate::weight_patch::options().for_model(Some(id));
@@ -2646,6 +2647,38 @@ fn serves_several_models(cfg: &ServerConfig) -> bool {
     cfg.models.len() > 1
 }
 
+// Validate the entire model set before an off-card build or a lazy server start.
+// A build filtered to a secondary model still uses the serving configuration.
+fn check_bucket_targets(cfg: &ServerConfig) -> Result<(), String> {
+    if !crate::mme::start::started().is_some_and(|s| s.buckets_requested) {
+        return Ok(());
+    }
+    let ids = bucket_targets(cfg)?;
+    eprintln!("[server] --mme-buckets-v2 targets {}", ids.join(", "));
+    Ok(())
+}
+
+fn bucket_targets(cfg: &ServerConfig) -> Result<Vec<&str>, String> {
+    use crate::engine::mme_moe::{bucket_target_allowed, v2_model};
+    if cfg.mock_engine.is_some() {
+        return Err("--mme-buckets-v2 cannot run on a mock engine".into());
+    }
+    let mut ids = Vec::new();
+    for m in &cfg.models {
+        let spec = crate::engine::model_spec(&m.dir).map_err(|e| format!("model '{}': {e}", m.id))?;
+        if !bucket_target_allowed(&spec, serves_several_models(cfg)) {
+            return Err(format!("model '{}': incompatible with --mme-buckets-v2", m.id));
+        }
+        if v2_model(&spec) {
+            ids.push(m.id.as_str());
+        }
+    }
+    if ids.is_empty() {
+        return Err("--mme-buckets-v2 requires a served Qwen4-35B-A3B model".into());
+    }
+    Ok(ids)
+}
+
 /// `--serve ... --build-cache`: compiles the off-card set of recipes for the served models
 /// into the recipe cache without opening the card or listening. `only`
 /// limits it to those model ids. Each model takes the engine configuration a load of it takes
@@ -2662,6 +2695,7 @@ pub fn build_cache(cfg: &ServerConfig, only: &[String]) -> Result<(), String> {
             "--build-cache-only '{id}': no --model with that id"
         ));
     }
+    check_bucket_targets(cfg)?;
     let cache = server_recipe_cache(cfg);
     if !cache.is_enabled() && crate::synapse::placement::dir().is_none() {
         return Err("--serve --build-cache requires a recipe cache (--cache-dir or GAUDIUM_RECIPE_CACHE)".into());
@@ -2780,6 +2814,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
     if cfg.models.is_empty() {
         return Err("at least one --model <dir> is required for --serve".into());
     }
+    check_bucket_targets(&cfg)?;
     let cache = server_recipe_cache(&cfg);
     validate_recipe_preparation(
         cfg.recipe_preparation,
