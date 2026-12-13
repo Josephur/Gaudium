@@ -350,8 +350,10 @@ impl Layout {
             dims(self.count, [n, 1, 1])?,
             dims(act, [N / 2, 1, n])?,
         ];
+        // TODO(rusty-bends-overhaul): The one-box chain only proves code
+        // residency for its own ranks. Prefetch before using all eight boxes.
         let launch = kernel
-            .launch(&owned, code, &args, &[], ALL, Cache::Resident)
+            .launch(&owned, code, &args, &[], ALL, Cache::Prefetch)
             .map_err(|e| e.to_string())?;
         let mut out = Vec::new();
         for index in 0..STAGE_PAGES {
@@ -457,6 +459,23 @@ mod tests {
         for bank in [layout.hot, w12] {
             let jobs = layout.stages(&kernel, code, stage, bank, w3).unwrap();
             assert_eq!(jobs.len(), 17);
+            // The staged launch expands from the one-box chain to eight boxes.
+            // Compare the actual broadcast program with a fresh SDK prefetch.
+            let [gu, act, _] = layout.outputs.fields;
+            let n = EXPERTS as u32;
+            let args = [
+                Tensor::dense(gu, &[N, 1, n]).unwrap(),
+                Tensor::dense(layout.count, &[n, 1, 1]).unwrap(),
+                Tensor::dense(act, &[N / 2, 1, n]).unwrap(),
+            ];
+            let sram = Arena::sram(SRAM_BYTES).unwrap().backing();
+            let expected = kernel
+                .launch(&[sram, code], code, &args, &[], ALL, Cache::Prefetch)
+                .unwrap();
+            let tpc = &jobs[EXPERTS];
+            let (job, image) = tpc_page(tpc.page, &expected).unwrap();
+            assert_eq!(tpc.job.program_bytes, job.program_bytes);
+            assert_eq!(tpc.image, image);
             for (i, p) in jobs.iter().enumerate() {
                 assert_eq!(p.job.group, if i == 8 { Group::Tpc } else { Group::Mme });
                 assert_eq!(p.job.program, stage.address() + 4096 * i as u64);
