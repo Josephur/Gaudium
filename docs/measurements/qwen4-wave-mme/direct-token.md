@@ -166,3 +166,28 @@ plan=(--q4-direct-plan token)
 Keep at least three host CPUs available to the process for the
 completion spin. With fewer the decoder still runs and waits in the
 kernel instead.
+
+## Later SDK snapshot
+
+The pin later moved to the public
+[G2CFirm SDK at 5e8a28f1](https://github.com/Josephur/G2CFirm-SDK/tree/5e8a28f1267e135cf4bfe14d58ce3f292eeec32b),
+exported from G2CFirm `5770bcbbfe286f36556da4bc8d14ef961960b4b5`. Its
+default `eng_g2cf_mme.bin`, SHA-256
+`abcfd127b63ac2b985c24cb216f023143fa94d4f27f7c113450822e39751ba05`,
+has an assembly command loop and retained profiles in one image. The
+earlier digests are still accepted. The same inputs and checks were
+repeated with a release build at the new pin, with no decoder change.
+
+| Image | Decode tok/s | ms/step | Sequence ms | Submit to drain ms |
+|:--|--:|--:|--:|--:|
+| `ff037370`, earlier pin | 140.72 / 140.73 | 7.106 | 7.044 | 7.007 |
+| `abcfd127`, this pin | 140.80 / 140.77 | 7.102 / 7.104 | 7.041 / 7.040 | 7.004 / 7.003 |
+
+The token program is within 0.004 ms per step of the earlier image,
+which is inside run-to-run spread. The firmware's own gains are in
+command-loop time; this program already spends its span waiting on
+engine work, so they do not show here. Exactness is unchanged: all
+1,460 timed IDs match, 32 smoke rows and 1,708 forced BF16 rows match
+in full with 0 host mismatches (NLL 1.293489, PPL 3.645483, top-1
+68.85%), and the seven fidelity prompts match all 164 reference IDs.
+The HBM plan is unchanged at 65.61 GiB.
