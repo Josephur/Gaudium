@@ -32,6 +32,18 @@ const _: () = assert!(WIDTH >= 2 && LAYERS.is_multiple_of(WIDTH) && 3 * WIDTH <=
 const ROUTE_BYTES: u64 = 2 * EXPERTS as u64 * 4;
 const ROUTE_SPACE: u64 = WIDTH as u64 * 64 * 4;
 
+// TPC publishers write only their own 16-word intervals. The intervening
+// stock WDs must see zero even when SCAL reuses a previous allocation.
+// TODO(rusty-bends-overhaul): Each body and parity starts with a fully
+// cleared private route span before any of its commands can be prepared.
+fn initialize_routes(round_trip: impl FnOnce(&[u8]) -> Result<Vec<u8>>) -> Result<()> {
+    const EMPTY: &[u8] = &[0; ROUTE_SPACE as usize];
+    if round_trip(EMPTY)? != EMPTY {
+        return Err("Compact route initialization readback mismatch".into());
+    }
+    Ok(())
+}
+
 fn contract(guid: &str) -> Option<Program> {
     match guid {
         "gaudium_moe_wave_swiglu" => Some(Program {
@@ -503,6 +515,13 @@ impl Programs {
             let ops = g
                 .lower(group, odd, storage.span())
                 .map_err(|e| format!("lower group {group}, odd {odd}: {e}"))?;
+            if group < GROUPS {
+                initialize_routes(|empty| {
+                    session.upload(storage, empty)?;
+                    session.download(storage)
+                })
+                .map_err(|e| format!("initialize group {group} routes, odd {odd}: {e}"))?;
+            }
             let bindings = |binder: &DagBinder<'_>| {
                 ops.iter()
                     .zip(dependencies(&ops))

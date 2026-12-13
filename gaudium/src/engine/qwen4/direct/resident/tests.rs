@@ -3,6 +3,30 @@ use crate::engine::qwen4::tests::spec_35b;
 use g2cf_exec::arena::Arena;
 
 #[test]
+fn route_initialization_clears_reused_storage_and_checks_the_whole_span() -> Result<()> {
+    let mut slab = vec![0xa5; ROUTE_SPACE as usize + 2];
+    initialize_routes(|empty| {
+        let data = &mut slab[1..=ROUTE_SPACE as usize];
+        data.copy_from_slice(empty);
+        Ok(data.to_vec())
+    })?;
+    assert_eq!([slab[0], slab[slab.len() - 1]], [0xa5; 2]);
+    assert!(slab[1..slab.len() - 1].iter().all(|&b| b == 0));
+
+    for dirty in [0, ROUTE_SPACE as usize / 2, ROUTE_SPACE as usize - 1] {
+        assert!(initialize_routes(|empty| {
+            let mut data = empty.to_vec();
+            data[dirty] = 1;
+            Ok(data)
+        })
+        .is_err());
+    }
+    assert!(initialize_routes(|empty| Ok(empty[1..].to_vec())).is_err());
+    assert!(initialize_routes(|_| Err("failed transfer".into())).is_err());
+    Ok(())
+}
+
+#[test]
 fn complete_windows_reserve_one_credit() {
     assert!(valid_windows(&[1], 1));
     assert!(valid_windows(&[127, 127, 1], 255));
