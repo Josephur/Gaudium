@@ -383,6 +383,32 @@ and every output row, and confirmed that the process, device context
 and temporary staging were gone before resuming. No timed results
 come from this run.
 
+### Initializing private Compact routes
+
+Each of the two body programs owns a 5,120-byte allocation for each
+state parity. TPC publishers overwrite only two eight-word slices per
+layer. The stock words in between must stay zero. The
+[SDK checks them when preparing a program](https://github.com/Josephur/G2CFirm-SDK/blob/81edf6239e58af82d4c4b1b59ecf1cadd0260c73/crates/g2cf-exec/src/runtime/dag/session.rs#L1964-L1971).
+Gaudium now initializes each allocation at load and checks every byte
+by readback, including the unused tail. This costs four uploads and
+four downloads at setup, 20,480 bytes in each direction. It adds no
+transfer inside generation. The stock prediction head uses no routes.
+
+Tier A, December 13, 2026, 4:40–4:47 AM EST. We tested the original
+Compact image with the default windowed schedule and the paired G2R1
+image with reports and TPC trains on one HL-225. A diagnostic build
+wrote `0xa5` to every byte on even parity and `0x5a` on odd parity,
+then verified the pattern on the device. The normal initialization
+path cleared all four allocations. An independent download confirmed
+every byte was zero before preparation. The fixture never submitted a
+graph using the test pattern.
+
+We repeated both configurations with the release build, without the
+extra writes or reads. All four runs matched the same one-row Wave
+reference on 1,708 full BF16 vocabulary rows per run, all top-20 lists
+and all 532 fork checks. Mean NLL was 1.293489 and PPL was 3.645483.
+Host argmax disagreed on zero rows. No kernel driver fault was logged.
+
 ## Reproduce
 
 Use the [Direct-SCAL prerequisites](direct-decode.md#reproduce-the-paired-check)
