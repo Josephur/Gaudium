@@ -1083,6 +1083,12 @@ Generate options:
                         Start with --generate and omit Synapse and firmware flags.
                         --profile-steps counts rows here. Its TSV gives host times and
                         QMAN program boundaries. Supply a new path for each trace.
+  --q4-direct-g2r1 <parallel|reports>  With --q4-direct, require a pinned G2R1 MME
+                        image on both cores. Use parallel MMIO (needs two CPUs) or
+                        guarded reports. The original Compact image is the default.
+  --q4-direct-plan <name>  With --q4-direct, choose the body schedule from windowed
+                        (default), fused, tpc-trains or independent. The shared
+                        prediction head always uses the grouped schedule.
   --q4-save-prefill <new-dir>  Save private BF16 Qwen4-35B-A3B Wave MME text state for
                         local decode comparisons, K=0, context 4096. One file per prompt.
   --q4-resume-prefill <dir>  With --q4-direct, restore matching prompt and checkpoint

@@ -5,8 +5,9 @@ mod step;
 use super::{
     super::{readout, HostPle, KV_CHUNK},
     device::Lease,
+    options::Reader,
     planner::DecodePlan,
-    resident::{Objects, Programs, Result},
+    resident::{Graph, Objects, Programs, Result},
     weights,
 };
 use crate::{
@@ -58,6 +59,7 @@ struct Load {
     resume: Option<PathBuf>,
     verbose: bool,
     profile: Vec<ProfileWindow>,
+    options: super::Options,
 }
 
 struct Engine {
@@ -71,6 +73,16 @@ struct Engine {
 /// The opt-in generation backend. Keep the program set private to the same
 /// address space and card grant as the uploaded model.
 pub fn load(cfg: &EngineConfig, h6: &Path, resume: Option<&Path>) -> Reply<Box<dyn GenEngine>> {
+    load_with_options(cfg, h6, resume, super::Options::default())
+}
+
+/// Load one checked owner with explicit reader and scheduling choices.
+pub fn load_with_options(
+    cfg: &EngineConfig,
+    h6: &Path,
+    resume: Option<&Path>,
+    options: super::Options,
+) -> Reply<Box<dyn GenEngine>> {
     crate::nic::options::untapped_reason(
         "Qwen4 Direct-SCAL",
         "the standalone resident programs have no NIC tap outputs",
@@ -95,6 +107,7 @@ pub fn load(cfg: &EngineConfig, h6: &Path, resume: Option<&Path>) -> Reply<Box<d
         h6: h6.to_path_buf(),
         resume: resume.map(Path::to_owned),
         profile: cfg.step.profile.clone(),
+        options,
     };
     let config = spec.clone();
     let worker = thread::Builder::new()
@@ -236,6 +249,36 @@ fn memory_plan(
     Ok(report)
 }
 
+impl Reader {
+    // TODO(rusty-bends-overhaul): The original opener only admits the original
+    // Compact digest. Either G2R1 mode requires both report ports on this owner.
+    fn open(self, config: DagConfig) -> Result<DagSession> {
+        Ok(match self {
+            Self::Compact => DagSession::open_compact_mme(config)?,
+            Self::G2r1Parallel | Self::G2r1Reports => DagSession::open_compact_mme_reports(config)?,
+        })
+    }
+
+    // TODO(rusty-bends-overhaul): Only one reader can own each drained
+    // snapshot. Explicit G2R1 modes never retry or fall back on failure.
+    fn configure(self, session: &mut DagSession, verbose: bool) -> Result<()> {
+        match self {
+            Self::Compact => {
+                configure_readback(|enable| session.set_parallel_mme_readback(enable), verbose)?
+            }
+            Self::G2r1Parallel => {
+                session.set_mme_completion_reports(false)?;
+                session.set_parallel_mme_readback(true)?;
+            }
+            Self::G2r1Reports => {
+                session.set_parallel_mme_readback(false)?;
+                session.set_mme_completion_reports(true)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 // TODO(rusty-bends-overhaul): Select once before submission. Only a healthy
 // Compact session can fall back to serial snapshots of both drained ARCs.
 fn configure_readback(mut set: impl FnMut(bool) -> Result<()>, verbose: bool) -> Result<()> {
@@ -296,13 +339,16 @@ fn run(
         shared_bytes: SHARED,
     };
     let mem_report = memory_plan(&plan, config)?;
-    let mut session = DagSession::open_compact_mme(config)?;
+    let mut session = load.options.reader.open(config)?;
     let outcome = (|| -> Result<()> {
         lease.verify()?;
-        configure_readback(
-            |enable| session.set_parallel_mme_readback(enable),
-            load.verbose,
-        )?;
+        load.options.reader.configure(&mut session, load.verbose)?;
+        if load.verbose {
+            eprintln!(
+                "[gaudium] Direct-SCAL reader={:?} schedule={:?}",
+                load.options.reader, load.options.schedule
+            );
+        }
         let live = crate::live_report::LiveReporter::for_active_device(model_dir);
         live.set_phase("loading", "preparing Direct-SCAL programs");
         mem_report.log_plan();
@@ -324,16 +370,20 @@ fn run(
         session
             .install_h6(&coefficients)
             .map_err(|e| format!("install H6: {e}"))?;
+        let graph =
+            Graph::new(&plan, &g, hbm.span()).map_err(|e| format!("bind graph storage: {e}"))?;
         let programs = Programs::prepare(
-            &plan,
-            &g,
-            hbm.span(),
+            graph,
             &authenticated,
             &mut session,
             &lease,
             resume.is_some(),
+            load.options.schedule,
         )
         .map_err(|e| format!("prepare resident programs: {e}"))?;
+        if load.verbose {
+            programs.log_schedules();
+        }
         programs
             .verify(&mut session)
             .map_err(|e| format!("verify resident commands: {e}"))?;

@@ -7,8 +7,11 @@ FP8 lane bindings, host PLE stalls, HC projection scheduling, and the small-widt
 The later [Compact Wave MME](compact.md) measurements cover variable-height
 expert routing on the server. The experimental BF16 CLI uses
 [Direct-SCAL](direct-decode.md) with [grouped layers](direct-groups.md)
-and [parallel MME readback](direct-readback.md). The last report includes
-a full-vocabulary check with independent prompt processing.
+and [parallel MME readback](direct-readback.md). The
+[G2R1 comparison](direct-g2r1.md) isolates command reads, completion
+reports and scheduling on the same decoder. The [Wave MME controls](direct-wave-control.md)
+compare both builds with the same inputs and isolate the cost of processing
+the prompt one row at a time.
 
 **Main findings:**
 

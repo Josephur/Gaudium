@@ -11,6 +11,7 @@ mod device;
 mod experts;
 mod hc;
 mod hot;
+mod options;
 mod point;
 pub(super) mod prefix;
 mod resident;
@@ -25,9 +26,10 @@ pub(super) struct Program {
     pub scalars: &'static [u32],
     pub space: g2cf_exec::tpc::IndexSpace,
 }
-pub use decode::load;
+pub use decode::{load, load_with_options};
 pub use experts::{replay_dag, replay_experts};
 pub use hot::{replay_hc, replay_hot};
+pub use options::Options;
 pub mod planner;
 
 use crate::synapse::recipe_cache::sha256_hex;

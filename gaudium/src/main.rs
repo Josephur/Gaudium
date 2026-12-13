@@ -1088,6 +1088,12 @@ fn print_usage() {
          \x20                       Start with --generate and omit Synapse and firmware flags.\n\
          \x20                       --profile-steps counts rows here. Its TSV gives host times and\n\
          \x20                       QMAN program boundaries. Supply a new path for each trace.\n\
+         \x20 --q4-direct-g2r1 <parallel|reports>  With --q4-direct, require a pinned G2R1 MME\n\
+         \x20                       image on both cores. Use parallel MMIO (needs two CPUs) or\n\
+         \x20                       guarded reports. The original Compact image is the default.\n\
+         \x20 --q4-direct-plan <name>  With --q4-direct, choose the body schedule from windowed\n\
+         \x20                       (default), fused, tpc-trains or independent. The shared\n\
+         \x20                       prediction head always uses the grouped schedule.\n\
          \x20 --q4-save-prefill <new-dir>  Save private BF16 Qwen4-35B-A3B Wave MME text state for\n\
          \x20                       local decode comparisons, K=0, context 4096. One file per prompt.\n\
          \x20 --q4-resume-prefill <dir>  With --q4-direct, restore matching prompt and checkpoint\n\
@@ -1851,6 +1857,7 @@ fn check_direct_options(
     }
     for &name in flags {
         match name {
+            "--q4-direct-g2r1" | "--q4-direct-plan" if direct => {}
             "--cache-dir" | "--no-cache" | "--prefill" | "--ple-tier" if save => {}
             "--q4-save-prefill"
             | "--q4-resume-prefill"
@@ -1986,6 +1993,8 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let mut width_sweep = false;
     let mut layer_skip_sched: Option<String> = None;
     let mut direct_h6: Option<PathBuf> = None;
+    let mut direct_g2r1 = None;
+    let mut direct_plan = None;
     let mut save_prefill = None;
     let mut resume_prefill = None;
     let mut generation_flags = Vec::new();
@@ -2011,6 +2020,16 @@ fn run_generate(args: &[String]) -> Result<(), String> {
                 };
                 if path.is_empty() || slot.replace(PathBuf::from(path)).is_some() {
                     return Err(format!("supply one directory for {flag}"));
+                }
+            }
+            "--q4-direct-g2r1" | "--q4-direct-plan" => {
+                let slot = if flag == "--q4-direct-g2r1" {
+                    &mut direct_g2r1
+                } else {
+                    &mut direct_plan
+                };
+                if slot.replace(next_val(&mut i, flag)?).is_some() {
+                    return Err(format!("duplicate {flag}"));
                 }
             }
             "--q4-direct" => {
@@ -2479,6 +2498,9 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let kernels_dir = kernels_dir
         .ok_or_else(|| "missing --kernels <dir> (or GAUDIUM_KERNELS env var)".to_string())?;
 
+    if direct_h6.is_none() && (direct_g2r1.is_some() || direct_plan.is_some()) {
+        return Err("--q4-direct-g2r1 and --q4-direct-plan require --q4-direct".into());
+    }
     let direct_comparison =
         direct_h6.is_some() || save_prefill.is_some() || resume_prefill.is_some();
     if direct_comparison {
@@ -2495,6 +2517,12 @@ fn run_generate(args: &[String]) -> Result<(), String> {
         }
         check_direct_options(&generation_flags, params.temperature, precision, max_ctx)?;
     }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let direct_options = gaudium::engine::qwen4::direct::Options::parse(
+        direct_g2r1.as_deref(),
+        direct_plan.as_deref(),
+    )?;
 
     // the model's text resources: a checkpoint directory or a GGUF file
     let text = gaudium::model_text::ModelText::open(&model_dir)?;
@@ -2989,7 +3017,12 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let mut engine: Box<dyn GenEngine> = if let Some(h6) = direct_h6.as_deref() {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
-            gaudium::engine::qwen4::direct::load(&cfg, h6, resume_prefill.as_deref())?
+            gaudium::engine::qwen4::direct::load_with_options(
+                &cfg,
+                h6,
+                resume_prefill.as_deref(),
+                direct_options,
+            )?
         }
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         {
@@ -5717,6 +5750,11 @@ mod tests {
         )
         .is_ok());
         assert!(check(&[direct, resume], 0., Bf16, 4096).is_ok());
+        for selector in ["--q4-direct-g2r1", "--q4-direct-plan"] {
+            assert!(check(&[direct, selector], 0., Bf16, 4096).is_ok());
+            assert!(check(&[selector], 0., Bf16, 4096).is_err());
+            assert!(check(&[save, selector], 0., Bf16, 4096).is_err());
+        }
         for incompatible in [
             [direct, save],
             [save, resume],
