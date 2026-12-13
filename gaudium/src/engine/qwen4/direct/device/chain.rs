@@ -149,8 +149,8 @@ pub(in super::super) fn run(
         outputs.verify(&dev.download(outputs.guarded)?, reference.outputs)?;
         Ok(timing)
     };
-    // The first slot prefetches the image on all TPCs. Its completion
-    // precedes every resident use. Only command pages change after drain.
+    // Warm the one-box chains before reusing that same code and grid.
+    // Each wider staged program carries its own prefetch and fence.
     let warm = prepare(&mut dev, memory.pages, layout.hot, true)?;
     run(&mut dev, &warm)?;
     let batches = [

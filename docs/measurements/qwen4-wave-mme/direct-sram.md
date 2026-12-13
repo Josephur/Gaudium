@@ -237,6 +237,42 @@ This uses clipped event unions, including DMA carried in from a previous
 step. Host submission times cannot establish a device speedup over this
 reference. This experiment predates device timing for direct submissions.
 
+### Prefetch before the eight-box replay
+
+Tier A, December 13, 2026, 3:07–3:08 AM EST. In the original comparison
+above, the staged SwiGLU launch relied on the one-box chain warm-up.
+That run supplied no proof of instruction residency on the seven additional
+workers in the eight-box launch. [Intel's TPC programming model](https://docs.habana.ai/en/latest/TPC/TPC_User_Guide/TPC_Programming_Model.html)
+explains the division of an index space among TPCs. The Gaudi 2
+`tpc_wd_ctxt_t` and `index_space_tensor_t` fields describe the first
+worker and box geometry (Tier B, `gaudi2_arc_eng_packets.h`).
+
+`--q4-direct-experts` now includes a fresh instruction prefetch and fence
+in every eight-box program. The fixed one-box chains still warm up once.
+A host regression checks the entire staged command page in both weight
+placements. Before the fix the static program was 368 bytes. The checked
+prefetch program is 512 bytes. The full Direct-SCAL decoder already requests
+a prefetch for each TPC and uses a separate execution path.
+
+With [SDK 7819b957](https://github.com/Josephur/G2CFirm-SDK/tree/7819b9578e797f264ce8bee33904e406dbc74a77),
+a new BF16 K=0 Wave capture reproduced all 128 IDs of the 173-token
+JSON prompt. Two independent stock-SCAL leases replayed the same capture
+on one HL-225 with the same memory placements and 31 rotating trials
+per arm. Use these medians for the corrected diagnostic.
+
+| Schedule and W12 placement | Host µs, run 1 | Host µs, run 2 | Submit to drain µs, run 1 | Submit to drain µs, run 2 |
+|:--|--:|--:|--:|--:|
+| Eight chains, SRAM | 227.946 | 228.437 | 173.833 | 174.504 |
+| Eight chains, HBM | 236.211 | 236.522 | 182.057 | 182.628 |
+| Three stages, SRAM | 116.052 | 116.233 | 94.460 | 94.411 |
+| Three stages, HBM | 124.789 | 124.338 | 103.308 | 103.008 |
+
+Both runs matched all 8,192 gate/up, 4,096 SwiGLU and 16,384 down
+BF16 values per arm and the 2,048-value reduction. Guards and immutable
+inputs passed. We observed no new driver faults. The SDK revision also
+changed since the earlier measurements, so the difference between tables
+cannot isolate the cost of prefetch. These times cover one expert block.
+
 ### Rejected cross-layer experiment
 
 An earlier development build continued after reduction to residual
