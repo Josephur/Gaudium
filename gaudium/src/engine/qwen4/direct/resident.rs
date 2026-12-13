@@ -5,6 +5,7 @@ use super::{
     combine,
     device::Lease,
     experts, hc,
+    options::Schedule,
     planner::{Bindings, DecodePlan, Tile},
     point, sequence, Program, EXPERTS,
 };
@@ -171,7 +172,7 @@ impl Work {
     }
 }
 
-struct Graph<'a> {
+pub(super) struct Graph<'a> {
     plan: &'a DecodePlan,
     nodes: BTreeMap<&'a str, NodeIoView<'a>>,
     tiles: BTreeMap<&'a str, Vec<&'a Tile>>,
@@ -179,7 +180,7 @@ struct Graph<'a> {
 }
 
 impl<'a> Graph<'a> {
-    fn new(plan: &'a DecodePlan, graph: &'a GraphBuilder, model: Span) -> Result<Self> {
+    pub(super) fn new(plan: &'a DecodePlan, graph: &'a GraphBuilder, model: Span) -> Result<Self> {
         if !plan.unsupported.is_empty() || plan.levels.len() != GROUPS + 1 {
             return Err("expected the complete resident graph".into());
         }
@@ -460,15 +461,13 @@ impl Programs {
     // TODO(rusty-bends-overhaul): Each group reads an immutable
     // parity and writes its complement. Only a completely drained step swaps.
     pub(super) fn prepare(
-        plan: &DecodePlan,
-        graph: &GraphBuilder,
-        model: Span,
+        g: Graph<'_>,
         kernels: &Kernels<'_>,
         session: &mut DagSession,
         lease: &Lease,
         resume: bool,
+        schedule: Schedule,
     ) -> Result<Self> {
-        let g = Graph::new(plan, graph, model).map_err(|e| format!("bind graph storage: {e}"))?;
         let mut ready = Ready::new();
         for (&file, k) in kernels {
             ready.insert(
@@ -516,7 +515,14 @@ impl Programs {
                     .collect()
             };
             let prepared = if group < GROUPS {
-                session.prepare_windowed(bindings)
+                // Every lowering gets the same ordered nodes and dependencies.
+                // Never remove a state, route or cache edge to create a pair.
+                match schedule {
+                    Schedule::Windowed => session.prepare_windowed(bindings),
+                    Schedule::Fused => session.prepare_fused(bindings),
+                    Schedule::TpcTrains => session.prepare_tpc_trains(bindings),
+                    Schedule::Independent => session.prepare_independent(bindings),
+                }
             } else {
                 session.prepare_grouped(bindings)
             }
@@ -565,6 +571,22 @@ impl Programs {
             return Err("unexpected routed work during prefill readout".into());
         }
         Ok(())
+    }
+
+    pub(super) fn log_schedules(&self) {
+        let log = |parity: &str, group: usize, g: &PreparedDag| {
+            eprintln!(
+                "[gaudium] Direct-SCAL plan parity={parity} group={group} fused_chains={} tpc_train_lengths={:?} independent_pairs={} window_increments={:?} command_pages={} counters={:?}",
+                g.fused_chains(), g.tpc_train_lengths(), g.independent_pairs(),
+                g.window_increments(), g.command_pages(), g.counters()
+            );
+        };
+        for (parity, groups) in ["even", "odd"].into_iter().zip(&self.body) {
+            for (group, g) in groups.iter().enumerate() {
+                log(parity, group, g);
+            }
+        }
+        log("shared", GROUPS, &self.head);
     }
 
     pub(super) fn verify(&self, session: &mut DagSession) -> Result<()> {
