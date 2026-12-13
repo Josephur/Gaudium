@@ -12,6 +12,8 @@ and [parallel MME readback](direct-readback.md). The
 reports and scheduling on the same decoder. The [Wave MME controls](direct-wave-control.md)
 compare both builds with the same inputs and isolate the cost of processing
 the prompt one row at a time.
+Running [one Direct-SCAL program per token](direct-token.md) then passes
+the matched Wave control on that decoder.
 
 **Main findings:**
 

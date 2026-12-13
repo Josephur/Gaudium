@@ -26,6 +26,16 @@ pub struct Storage {
 }
 
 impl Storage {
+    /// Append activations that leave SRAM to the end of the step buffers.
+    pub(super) fn add_step_io(&mut self, tensors: BTreeMap<String, u64>) -> Result<()> {
+        let bytes = self.fixed(tensors)?;
+        self.step_io = self
+            .step_io
+            .checked_add(bytes)
+            .ok_or("step buffer overflow")?;
+        Ok(())
+    }
+
     pub fn bytes(&self) -> u64 {
         self.bytes
     }

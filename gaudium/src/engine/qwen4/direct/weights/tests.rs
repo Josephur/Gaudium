@@ -85,7 +85,7 @@ fn invalid_mappings_and_incomplete_plans_fail_before_writing() {
     let store = SafetensorsStore::empty();
     let (hbm, sram) = backing(&plan);
     let fail = |p: &DecodePlan, h, s| {
-        stream(p, &store, &spec, h, s, |_, _, _, _| {
+        stream(p, false, &store, &spec, h, s, |_, _, _, _| {
             panic!("unexpected upload")
         })
         .unwrap_err()
@@ -117,7 +117,7 @@ fn full_checkpoint() -> Result<()> {
     let mut packer = Qwen4Packer::new(&store, &spec);
     packer.base.ext = Some(&ext);
     let (cos, sin) = packer.build_rope_tables(KV_CHUNK as usize);
-    stream(&plan, &store, &spec, hbm, sram, |name, bank, part, data| {
+    stream(&plan, false, &store, &spec, hbm, sram, |name, bank, part, data| {
         assert_eq!(bank, bindings.tensor(name, false)?);
         assert!(data.len() <= CHUNK);
         let next = written.entry(name.to_owned()).or_default();

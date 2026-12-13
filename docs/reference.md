@@ -1087,8 +1087,11 @@ Generate options:
                         image on both cores. Use parallel MMIO (needs two CPUs) or
                         guarded reports. The original Compact image is the default.
   --q4-direct-plan <name>  With --q4-direct, choose the body schedule from windowed
-                        (default), fused, tpc-trains or independent. The shared
-                        prediction head always uses the grouped schedule.
+                        (default), fused, tpc-trains, independent or token. The
+                        shared prediction head uses the grouped schedule, except
+                        that token runs both bodies and the head as one program
+                        per predicted token. It needs --q4-direct-g2r1 reports and
+                        cannot resume a saved prefill.
   --q4-save-prefill <new-dir>  Save private BF16 Qwen4-35B-A3B Wave MME text state for
                         local decode comparisons, K=0, context 4096. One file per prompt.
   --q4-resume-prefill <dir>  With --q4-direct, restore matching prompt and checkpoint

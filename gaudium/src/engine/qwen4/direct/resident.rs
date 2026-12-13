@@ -13,7 +13,7 @@ use crate::synapse::graph::{GraphBuilder, NodeIoView, TensorView};
 use g2cf_exec::{
     arena::{Span, CACHE_LINE},
     packets::dag::{Node, Operation},
-    runtime::dag::{DagBinder, DagSession, PreparedDag, StagedKernel},
+    runtime::dag::{DagBinder, DagSession, PreparedDag, ResidentBuffer, StagedKernel},
     tpc::{Authenticated, Cache, Tensor},
 };
 use g2cf_mme_desc::{Fp32Gemm, Gemm, Input, PairedReduction};
@@ -35,10 +35,13 @@ const ROUTE_SPACE: u64 = WIDTH as u64 * 64 * 4;
 // TPC publishers write only their own 16-word intervals. The intervening
 // stock WDs must see zero even when SCAL reuses a previous allocation.
 // TODO(rusty-bends-overhaul): Each body and parity starts with a fully
-// cleared private route span before any of its commands can be prepared.
-fn initialize_routes(round_trip: impl FnOnce(&[u8]) -> Result<Vec<u8>>) -> Result<()> {
-    const EMPTY: &[u8] = &[0; ROUTE_SPACE as usize];
-    if round_trip(EMPTY)? != EMPTY {
+// cleared route span before any of its commands can be prepared.
+fn initialize_routes(
+    bytes: u64,
+    round_trip: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
+) -> Result<()> {
+    let empty = vec![0; usize::try_from(bytes)?];
+    if round_trip(&empty)? != empty {
         return Err("Compact route initialization readback mismatch".into());
     }
     Ok(())
@@ -348,8 +351,17 @@ impl<'a> Graph<'a> {
     // TODO(rusty-bends-overhaul): The firmware cursor advances once per WD,
     // including both halves of a paired reduction. Every publisher writes
     // exactly the next 16 route words. All other words remain zero.
-    fn lower(&self, group: usize, odd: bool, storage: Span) -> Result<Vec<Work>> {
-        if storage.bytes() != ROUTE_SPACE || !storage.address().is_multiple_of(CACHE_LINE) {
+    // Lower consecutive groups as one program. Only a span that starts at
+    // the first body can continue into the head.
+    // TODO(rusty-bends-overhaul): A joined span keeps the node order, route
+    // cursor and publications of its groups lowered one after another.
+    fn lower_span(&self, group: usize, end: usize, odd: bool, storage: Span) -> Result<Vec<Work>> {
+        if end <= group || end > GROUPS + 1 || (end > GROUPS && group != 0 && group != GROUPS) {
+            return Err("invalid group span".into());
+        }
+        if storage.bytes() != route_bytes(group, end)
+            || !storage.address().is_multiple_of(CACHE_LINE)
+        {
             return Err("unaligned compact publication".into());
         }
         let mut ops = Vec::new();
@@ -357,7 +369,7 @@ impl<'a> Graph<'a> {
         let mut views = 0;
         let mut cursor = 0u64;
         let mut pending = None;
-        for name in &self.plan.levels[group] {
+        for name in self.plan.levels[group..end].iter().flatten() {
             let n = &self.nodes[name.as_str()];
             if let Some(tiles) = self.tiles.get(n.name) {
                 for t in tiles {
@@ -410,20 +422,27 @@ impl<'a> Graph<'a> {
                 ops.push(self.launch(n, odd, publication)?);
             }
         }
-        let layers = if group == GROUPS { 0 } else { WIDTH };
-        if cursor != u64::from(STOCK_WDS[group]) * 4 + layers as u64 * ROUTE_BYTES
+        let layers = WIDTH * (end.min(GROUPS) - group.min(GROUPS));
+        let stock = STOCK_WDS[group..end].iter().map(|&n| u64::from(n)).sum::<u64>();
+        if cursor != stock * 4 + layers as u64 * ROUTE_BYTES
             || slots != 2 * EXPERTS * layers
             || views != 38 * layers
             || pending.is_some()
             || cursor > storage.bytes()
         {
             return Err(format!(
-                "group {group}: {cursor} route bytes, {slots} slots and {views} views"
+                "groups {group}..{end}: {cursor} route bytes, {slots} slots and {views} views"
             )
             .into());
         }
         Ok(ops)
     }
+}
+
+// One 64-word interval per layer of every body in the span. The head
+// publishes nothing and only keeps the allocation of a single body.
+fn route_bytes(group: usize, end: usize) -> u64 {
+    ROUTE_SPACE * (end.min(GROUPS).max(group + 1) - group) as u64
 }
 
 /// In this graph each consecutive group of ordinary matrix projections
@@ -456,18 +475,35 @@ fn valid_windows(windows: &[u32], total: u32) -> bool {
 }
 
 /// Each group runs at one state parity. The read-only head uses the
-/// final residual and is shared by both parities.
+/// final residual and is shared by both parities. The token schedule
+/// joins both groups into one body for a row that predicts nothing, and
+/// adds a program per parity that runs both groups and the head together.
 pub(super) struct Programs {
     resume_norm: Option<PreparedDag>,
     body: [Vec<PreparedDag>; 2],
     head: PreparedDag,
+    token: Option<[PreparedDag; 2]>,
 }
 
 impl Programs {
     pub(super) fn sequence(&self, odd: bool, predict: bool) -> impl Iterator<Item = &PreparedDag> {
-        self.body[usize::from(odd)]
-            .iter()
-            .chain(predict.then_some(&self.head))
+        let whole = self
+            .token
+            .as_ref()
+            .filter(|_| predict)
+            .map(|pair| &pair[usize::from(odd)]);
+        let parts = whole.is_none();
+        whole.into_iter().chain(
+            self.body[usize::from(odd)]
+                .iter()
+                .chain(predict.then_some(&self.head))
+                .filter(move |_| parts),
+        )
+    }
+
+    /// Whether a predicting row runs as one program.
+    pub(super) fn token(&self) -> bool {
+        self.token.is_some()
     }
 
     // TODO(rusty-bends-overhaul): Each group reads an immutable
@@ -480,6 +516,10 @@ impl Programs {
         resume: bool,
         schedule: Schedule,
     ) -> Result<Self> {
+        let token = schedule == Schedule::Token;
+        if token && resume {
+            return Err("the token schedule does not restore a saved prefill".into());
+        }
         let mut ready = Ready::new();
         for (&file, k) in kernels {
             ready.insert(
@@ -507,16 +547,25 @@ impl Programs {
         } else {
             None
         };
-        let mut prepare = |group: usize, odd: bool| -> Result<PreparedDag> {
+        // Both parities of the token program publish the same routes at the
+        // same cursor, so they can share one route span and one run table.
+        let mut prepare = |group: usize,
+                           end: usize,
+                           odd: bool,
+                           shared: Option<ResidentBuffer>|
+         -> Result<(PreparedDag, ResidentBuffer)> {
             lease.verify()?;
-            let storage = session
-                .alloc_compact_routes(ROUTE_SPACE)
-                .map_err(|e| format!("allocate group {group} routes: {e}"))?;
+            let storage = match shared {
+                Some(storage) => storage,
+                None => session
+                    .alloc_compact_routes(route_bytes(group, end))
+                    .map_err(|e| format!("allocate group {group} routes: {e}"))?,
+            };
             let ops = g
-                .lower(group, odd, storage.span())
+                .lower_span(group, end, odd, storage.span())
                 .map_err(|e| format!("lower group {group}, odd {odd}: {e}"))?;
             if group < GROUPS {
-                initialize_routes(|empty| {
+                initialize_routes(storage.bytes(), |empty| {
                     session.upload(storage, empty)?;
                     session.download(storage)
                 })
@@ -541,7 +590,10 @@ impl Programs {
                     Schedule::Fused => session.prepare_fused(bindings),
                     Schedule::TpcTrains => session.prepare_tpc_trains(bindings),
                     Schedule::Independent => session.prepare_independent(bindings),
+                    Schedule::Token => session.prepare_mixed_pipeline(bindings),
                 }
+            } else if token {
+                session.prepare_mixed_pipeline(bindings)
             } else {
                 session.prepare_grouped(bindings)
             }
@@ -555,24 +607,36 @@ impl Programs {
             }
             if !odd {
                 eprintln!(
-                    "[gaudium] Direct-SCAL group {group}: nodes={} windows={} increments={}",
+                    "[gaudium] Direct-SCAL groups {group}..{end}: nodes={} windows={} increments={}",
                     ops.len(),
                     windows.len(),
                     prepared.increments()
                 );
             }
-            Ok(prepared)
+            Ok((prepared, storage))
         };
         let mut body = [Vec::with_capacity(GROUPS), Vec::with_capacity(GROUPS)];
-        for group in 0..GROUPS {
-            body[0].push(prepare(group, false)?);
-            body[1].push(prepare(group, true)?);
+        let width = if token { GROUPS } else { 1 };
+        for group in (0..GROUPS).step_by(width) {
+            body[0].push(prepare(group, group + width, false, None)?.0);
+            body[1].push(prepare(group, group + width, true, None)?.0);
         }
-        let head = prepare(GROUPS, false)?;
+        let head = prepare(GROUPS, GROUPS + 1, false, None)?.0;
+        let token = if token {
+            let (even, routes) = prepare(0, GROUPS + 1, false, None)?;
+            let (odd, _) = prepare(0, GROUPS + 1, true, Some(routes))?;
+            if !even.shares_compact_table(&odd) {
+                eprintln!("[gaudium] Direct-SCAL token parities keep separate run tables");
+            }
+            Some([even, odd])
+        } else {
+            None
+        };
         Ok(Self {
             resume_norm,
             body,
             head,
+            token,
         })
     }
 
@@ -606,6 +670,9 @@ impl Programs {
             }
         }
         log("shared", GROUPS, &self.head);
+        for (parity, g) in ["even", "odd"].into_iter().zip(self.token.iter().flatten()) {
+            log(parity, GROUPS + 1, g);
+        }
     }
 
     pub(super) fn verify(&self, session: &mut DagSession) -> Result<()> {
@@ -614,6 +681,7 @@ impl Programs {
             .iter()
             .flatten()
             .chain([&self.head])
+            .chain(self.token.iter().flatten())
             .chain(&self.resume_norm)
         {
             session.verify_program(g)?;

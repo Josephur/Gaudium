@@ -5,7 +5,7 @@ use g2cf_exec::arena::Arena;
 #[test]
 fn route_initialization_clears_reused_storage_and_checks_the_whole_span() -> Result<()> {
     let mut slab = vec![0xa5; ROUTE_SPACE as usize + 2];
-    initialize_routes(|empty| {
+    initialize_routes(ROUTE_SPACE, |empty| {
         let data = &mut slab[1..=ROUTE_SPACE as usize];
         data.copy_from_slice(empty);
         Ok(data.to_vec())
@@ -14,15 +14,20 @@ fn route_initialization_clears_reused_storage_and_checks_the_whole_span() -> Res
     assert!(slab[1..slab.len() - 1].iter().all(|&b| b == 0));
 
     for dirty in [0, ROUTE_SPACE as usize / 2, ROUTE_SPACE as usize - 1] {
-        assert!(initialize_routes(|empty| {
+        assert!(initialize_routes(ROUTE_SPACE, |empty| {
             let mut data = empty.to_vec();
             data[dirty] = 1;
             Ok(data)
         })
         .is_err());
     }
-    assert!(initialize_routes(|empty| Ok(empty[1..].to_vec())).is_err());
-    assert!(initialize_routes(|_| Err("failed transfer".into())).is_err());
+    assert!(initialize_routes(ROUTE_SPACE, |empty| Ok(empty[1..].to_vec())).is_err());
+    assert!(initialize_routes(ROUTE_SPACE, |_| Err("failed transfer".into())).is_err());
+    // A joined span is cleared in full.
+    initialize_routes(2 * ROUTE_SPACE, |empty| {
+        assert_eq!(empty.len() as u64, 2 * ROUTE_SPACE);
+        Ok(empty.to_vec())
+    })?;
     Ok(())
 }
 
@@ -50,13 +55,13 @@ fn both_parities_cover_every_decode_operation_and_route() -> Result<()> {
     assert!(Work::tpc(norm, tensors, Some(0)).is_err());
     let storage = Arena::hbm(0x1001_6018_0000_0000, ROUTE_SPACE + 128)?.backing();
     assert!(graph
-        .lower(0, false, storage.subspan(4, ROUTE_SPACE)?)
+        .lower_span(0, 1, false, storage.subspan(4, ROUTE_SPACE)?)
         .is_err());
     let route = storage.subspan(0, ROUTE_SPACE)?;
     for odd in [false, true] {
         let mut ops = [0usize; 5];
         for group in 0..=GROUPS {
-            let work = graph.lower(group, odd, route)?;
+            let work = graph.lower_span(group, group + 1, odd, route)?;
             let after = dependencies(&work);
             assert_eq!(after.len(), work.len());
             if group == GROUPS {
@@ -137,5 +142,61 @@ fn all_26_pinned_programs_are_present() -> Result<()> {
         assert!(names.insert(p.file));
     }
     assert_eq!(names.len(), 26);
+    Ok(())
+}
+
+#[test]
+fn token_program_joins_both_bodies_and_the_head_in_order() -> Result<()> {
+    let (plan, g) = DecodePlan::token(&spec_35b())?;
+    let data = Arena::hbm(0x1001_6000_0000_0000, plan.storage.bytes())?.backing();
+    let graph = Graph::new(&plan, &g, data)?;
+    let route = Arena::hbm(0x1001_6018_0000_0000, 2 * ROUTE_SPACE)?.backing();
+    let one = route.subspan(0, ROUTE_SPACE)?;
+    assert_eq!(route_bytes(0, GROUPS), 2 * ROUTE_SPACE);
+    assert_eq!(route_bytes(0, GROUPS + 1), 2 * ROUTE_SPACE);
+    assert_eq!(route_bytes(GROUPS, GROUPS + 1), ROUTE_SPACE);
+    for (group, end, storage) in [
+        (0, 0, one),
+        (1, 1, one),
+        (1, GROUPS + 1, one),
+        (0, GROUPS + 2, route),
+        (0, GROUPS, one),
+        (0, 1, route),
+    ] {
+        assert!(graph.lower_span(group, end, false, storage).is_err());
+    }
+    let kind = |w: &Work| match w {
+        Work::Dense(_) => 0,
+        Work::Attention(_) => 1,
+        Work::Tpc(..) => 2,
+        Work::Compact { .. } => 3,
+    };
+    for odd in [false, true] {
+        let mut parts = Vec::new();
+        for group in 0..=GROUPS {
+            parts.extend(graph.lower_span(group, group + 1, odd, one)?.iter().map(kind));
+        }
+        let whole = graph.lower_span(0, GROUPS + 1, odd, route)?;
+        assert_eq!(whole.len(), 1567);
+        assert_eq!(whole.iter().map(kind).collect::<Vec<_>>(), parts);
+        let body = graph.lower_span(0, GROUPS, odd, route)?;
+        assert_eq!(body.len(), 1500);
+        // The route cursor continues through the second body.
+        let mut wds = 0;
+        for w in &whole {
+            match w {
+                Work::Dense(g) => wds += g.tile_count(),
+                Work::Attention(g) => wds += g.tile_count(),
+                Work::Tpc(..) => {}
+                Work::Compact { routes, .. } => {
+                    assert_eq!(routes.address(), route.address() + 4 * u64::from(wds));
+                    wds += 8;
+                }
+            }
+        }
+        assert_eq!(wds, 708 + 705 + 64);
+        assert!(4 * u64::from(wds) <= route.bytes());
+        assert_eq!(dependencies(&whole).len(), whole.len());
+    }
     Ok(())
 }

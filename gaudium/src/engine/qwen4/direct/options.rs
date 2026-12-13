@@ -16,6 +16,8 @@ pub(super) enum Schedule {
     Fused,
     TpcTrains,
     Independent,
+    /// One program per predicted token on the mixed pipeline.
+    Token,
 }
 
 /// A missing G2R1 selector keeps the original digest and capability gate.
@@ -38,12 +40,19 @@ impl Options {
             Some("fused") => Schedule::Fused,
             Some("tpc-trains") => Schedule::TpcTrains,
             Some("independent") => Schedule::Independent,
+            Some("token") => Schedule::Token,
             Some(_) => {
                 return Err(
-                    "--q4-direct-plan needs windowed, fused, tpc-trains or independent".into(),
+                    "--q4-direct-plan needs windowed, fused, tpc-trains, independent or token"
+                        .into(),
                 )
             }
         };
+        // TODO(rusty-bends-overhaul): The token program is only admitted with
+        // per-window completion reports from both MME cores.
+        if schedule == Schedule::Token && reader != Reader::G2r1Reports {
+            return Err("--q4-direct-plan token needs --q4-direct-g2r1 reports".into());
+        }
         Ok(Self { reader, schedule })
     }
 }
@@ -71,6 +80,16 @@ mod tests {
                     Options { reader, schedule }
                 );
             }
+        }
+        assert_eq!(
+            Options::parse(Some("reports"), Some("token")).unwrap(),
+            Options {
+                reader: Reader::G2r1Reports,
+                schedule: Schedule::Token
+            }
+        );
+        for reader in [None, Some("parallel")] {
+            assert!(Options::parse(reader, Some("token")).is_err());
         }
         for bad in ["", "auto", "0x3ff", "reports,parallel", "g2r1"] {
             assert!(Options::parse(Some(bad), None).is_err());
