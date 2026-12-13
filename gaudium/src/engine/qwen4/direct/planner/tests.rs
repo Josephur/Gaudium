@@ -488,3 +488,49 @@ fn resident_dags_own_all_live_outputs_until_drain() {
         p.remaining
     );
 }
+
+#[test]
+fn token_plan_keeps_the_hot_set_and_moves_only_late_cache_gathers() {
+    let spec = spec_35b();
+    let (base, _) = DecodePlan::resident(&spec).unwrap();
+    let (plan, _) = DecodePlan::token(&spec).unwrap();
+    assert_eq!(plan.hot, base.hot);
+    assert_eq!(plan.levels, base.levels);
+    assert_eq!(plan.tiles.len(), base.tiles.len());
+    assert_eq!(plan.unsupported, base.unsupported);
+    assert!(plan.scratch_bytes <= base.scratch_bytes);
+    assert_eq!(
+        (plan.storage.weights, plan.storage.kv, plan.storage.recurrent),
+        (base.storage.weights, base.storage.kv, base.storage.recurrent)
+    );
+    // Seven attention layers from layer 15 on, key and value gathers.
+    const MOVED: u64 = 14 * 2_228_224;
+    assert_eq!(plan.storage.step_io, base.storage.step_io + MOVED);
+    assert_eq!(plan.storage.bytes(), base.storage.bytes() + MOVED);
+    assert_eq!(plan.activations.len() + 14, base.activations.len());
+    // One writer per scratch byte: nothing is released inside the token.
+    assert!(plan
+        .activations
+        .values()
+        .all(|a| (a.first, a.last) == (0, GROUPS)));
+    let hbm = model_hbm();
+    let data = Arena::hbm(hbm.address(), plan.storage.bytes())
+        .unwrap()
+        .backing();
+    let bindings = plan.bind_storage(data).unwrap();
+    let mut moved = Vec::new();
+    for layer in (3..LAYERS).step_by(4) {
+        for field in ["kg", "vg"] {
+            let name = format!("L{layer}_{field}");
+            let span = bindings.tensor(&name, false).unwrap();
+            assert_eq!(plan.activations.contains_key(&name), layer < 15, "{name}");
+            if layer >= 15 {
+                assert_eq!(span.bytes(), 2_228_224);
+                assert!(span.address() >= data.address() + base.storage.bytes());
+                assert!(moved.iter().all(|m: &Span| !m.overlaps(span)));
+                moved.push(span);
+            }
+        }
+    }
+    assert_eq!(moved.len(), 14);
+}

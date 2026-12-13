@@ -5,7 +5,7 @@ mod step;
 use super::{
     super::{readout, HostPle, KV_CHUNK},
     device::Lease,
-    options::Reader,
+    options::{Reader, Schedule},
     planner::DecodePlan,
     resident::{Graph, Objects, Programs, Result},
     weights,
@@ -18,7 +18,7 @@ use crate::{
 };
 use g2cf_exec::{
     arena::{Arena, SRAM_BYTES},
-    runtime::dag::{DagConfig, DagSession, ResidentBuffer},
+    runtime::dag::{CompactSetupPolicy, DagConfig, DagSession, ResidentBuffer},
     tpc::{Coefficients, H6_BYTES, H6_VERSION},
 };
 use std::{
@@ -279,6 +279,39 @@ impl Reader {
     }
 }
 
+// The token program is submitted once per row, so its host cost is the idle
+// setup and the completion wait. Both MME cores are read together, the run
+// table continues from the idle cursor, identical tables are shared and a
+// verified idle state carries to the next submission. A short spin on the
+// completion counter needs a spare CPU and is skipped without one.
+// TODO(rusty-bends-overhaul): Every option keeps the SDK's per-row
+// activation and completion checks. Only where they are read changes.
+fn configure_token(session: &mut DagSession, verbose: bool) -> Result<()> {
+    const SPIN: Duration = Duration::from_millis(10);
+    let cpus = std::thread::available_parallelism()?.get();
+    let policy = CompactSetupPolicy {
+        allow_nonzero_initial_cursor: true,
+        parallel_setup_readback: true,
+        share_identical_tables: true,
+        carry_verified_idle_state: true,
+        ..CompactSetupPolicy::NONE
+    };
+    session
+        .set_compact_setup_policy(policy)
+        .map_err(|e| format!("token setup policy: {e}"))?;
+    if session.compact_setup_policy() != policy {
+        return Err("token setup policy was not applied".into());
+    }
+    let spin = cpus >= 3;
+    if spin {
+        session.set_completion_spin_limit(SPIN)?;
+    }
+    if verbose {
+        eprintln!("[gaudium] Direct-SCAL token setup: {cpus} CPUs, completion spin {spin}");
+    }
+    Ok(())
+}
+
 // TODO(rusty-bends-overhaul): Select once before submission. Only a healthy
 // Compact session can fall back to serial snapshots of both drained ARCs.
 fn configure_readback(mut set: impl FnMut(bool) -> Result<()>, verbose: bool) -> Result<()> {
@@ -302,7 +335,15 @@ fn run(
     let model_dir = load.model.as_path();
     let kernels = load.kernels.as_path();
     let start = Instant::now();
-    let (plan, g) = DecodePlan::resident(&spec)?;
+    let token = load.options.schedule == Schedule::Token;
+    if token && load.resume.is_some() {
+        return Err("--q4-direct-plan token does not support --q4-resume-prefill".into());
+    }
+    let (plan, g) = if token {
+        DecodePlan::token(&spec)?
+    } else {
+        DecodePlan::resident(&spec)?
+    };
     let resume = load
         .resume
         .as_ref()
@@ -343,6 +384,9 @@ fn run(
     let outcome = (|| -> Result<()> {
         lease.verify()?;
         load.options.reader.configure(&mut session, load.verbose)?;
+        if token {
+            configure_token(&mut session, load.verbose)?;
+        }
         if load.verbose {
             eprintln!(
                 "[gaudium] Direct-SCAL reader={:?} schedule={:?}",
@@ -394,7 +438,7 @@ fn run(
             session.total_command_pages() - session.free_command_pages(), start.elapsed().as_secs_f64()
         );
         live.set_phase("loading", "uploading Direct-SCAL weights");
-        weights::upload(&plan, &store, &spec, &mut session, hbm, sram, &lease)?;
+        weights::upload(&plan, token, &store, &spec, &mut session, hbm, sram, &lease)?;
         // Match the Synapse control's logical byte estimate. This includes
         // SRAM hits and is not a hardware HBM counter.
         live.prime_launch(readout::step_key(1, false), || {
@@ -496,4 +540,22 @@ fn direct_model_memory_matches_the_resident_allocation() {
     );
     config.hbm_bytes = plan.storage.bytes() - 1;
     assert!(memory_plan(&plan, config).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn token_layout_moves_fourteen_gathers_into_the_reported_step_buffers() {
+    let spec = crate::engine::qwen4::tests::spec_35b();
+    let (base, _) = DecodePlan::resident(&spec).unwrap();
+    let (plan, _) = DecodePlan::token(&spec).unwrap();
+    let totals = |plan: &DecodePlan| {
+        let config = DagConfig {
+            hbm_bytes: plan.storage.bytes().next_multiple_of(4096),
+            shared_bytes: SHARED,
+        };
+        memory_plan(plan, config).unwrap().totals()
+    };
+    let (old, new) = (totals(&base), totals(&plan));
+    assert_eq!(new[..3], old[..3]);
+    assert_eq!(new[3], old[3] + 14 * 2_228_224);
 }

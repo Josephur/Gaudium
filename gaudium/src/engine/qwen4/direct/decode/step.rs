@@ -36,6 +36,7 @@ pub(super) fn admit(prompt: &[i32], p: &GenParams) -> Reply<SequenceBudget> {
 
 #[derive(Default)]
 struct Timing {
+    token: bool,
     trace: profile::Trace,
     programs: u64,
     elapsed: Duration,
@@ -45,12 +46,24 @@ struct Timing {
 
 impl Timing {
     fn add(&mut self, reports: &[RunReport], elapsed: Duration, predict: bool) -> Result<()> {
-        if reports.len() != GROUPS + usize::from(predict) {
+        // TODO(rusty-bends-overhaul): Each row patches every routed WD of
+        // both bodies once and passes every stock WD through, whether the
+        // groups run as separate programs or joined.
+        let routed = 16 * WIDTH as u32;
+        let groups = GROUPS + usize::from(predict);
+        let expect: Vec<(u32, u32)> = if self.token {
+            let stock = STOCK_WDS[..groups].iter().sum();
+            vec![(routed * GROUPS as u32, stock)]
+        } else {
+            (0..groups)
+                .map(|i| (if i < GROUPS { routed } else { 0 }, STOCK_WDS[i]))
+                .collect()
+        };
+        if reports.len() != expect.len() {
             return Err("missing direct program".into());
         }
-        for (i, r) in reports.iter().enumerate() {
-            let routed = if i < GROUPS { 16 * WIDTH as u32 } else { 0 };
-            if r.mme_patched != routed || r.mme_skipped != 0 || r.mme_passthrough != STOCK_WDS[i] {
+        for (i, (r, (routed, stock))) in reports.iter().zip(expect).enumerate() {
+            if r.mme_patched != routed || r.mme_skipped != 0 || r.mme_passthrough != stock {
                 return Err(format!(
                     "invalid direct routing at program {i}: {} patched, {} skipped, {} stock",
                     r.mme_patched, r.mme_skipped, r.mme_passthrough
@@ -238,6 +251,7 @@ impl Model<'_> {
             .begin_request(r.prompt.len() as u64, &report.method, "");
         let mut ctx = PleContext::new(&self.ple.cfg);
         let timing = |prefill| Timing {
+            token: self.programs.token(),
             trace: profile::Trace::new(windows, request, prefill),
             ..Timing::default()
         };
@@ -387,6 +401,22 @@ mod tests {
         for (i, r) in rows.iter_mut().enumerate() {
             r.mme_passthrough = STOCK_WDS[i];
         }
+        let mut whole = rows[0];
+        whole.mme_patched = 640;
+        let mut token = Timing {
+            token: true,
+            ..Timing::default()
+        };
+        for (stock, predict) in [(773, false), (837, true)] {
+            whole.mme_passthrough = stock;
+            assert!(token.add(&[whole], Duration::ZERO, predict).is_ok());
+            assert!(token.add(&[whole], Duration::ZERO, !predict).is_err());
+            assert!(token.add(&[whole, whole], Duration::ZERO, predict).is_err());
+        }
+        assert!(token.add(&rows, Duration::ZERO, false).is_err());
+        whole.mme_patched -= 1;
+        whole.mme_skipped = 1;
+        assert!(token.add(&[whole], Duration::ZERO, true).is_err());
         let mut timing = Timing::default();
         assert!(timing.add(&rows, Duration::ZERO, false).is_ok());
         assert!(timing.add(&rows, Duration::ZERO, true).is_err());

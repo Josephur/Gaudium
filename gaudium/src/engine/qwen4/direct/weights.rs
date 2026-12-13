@@ -16,8 +16,10 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 // Largest packed tile in the plan (4096 vocabulary rows by 2048 channels).
 const CHUNK: usize = 16 << 20;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn upload(
     plan: &DecodePlan,
+    token: bool,
     store: &SafetensorsStore,
     spec: &ModelSpec,
     session: &mut DagSession,
@@ -28,6 +30,7 @@ pub(super) fn upload(
     lease.verify()?;
     stream(
         plan,
+        token,
         store,
         spec,
         hbm.span(),
@@ -217,6 +220,7 @@ fn matrices(
 // TODO(rusty-bends-overhaul): Every physical weight is loaded once, entirely within its assigned owner.
 fn stream(
     plan: &DecodePlan,
+    token: bool,
     store: &SafetensorsStore,
     spec: &ModelSpec,
     hbm: Span,
@@ -229,7 +233,12 @@ fn stream(
     }
     // Check the supplied geometry and immutable layout before writing. A
     // missing tile would otherwise be treated as an untransposed TPC tensor.
-    if *plan != DecodePlan::resident(spec)?.0 {
+    let expected = if token {
+        DecodePlan::token(spec)?
+    } else {
+        DecodePlan::resident(spec)?
+    };
+    if *plan != expected.0 {
         return Err("direct weight plan does not match the checkpoint configuration".into());
     }
     check_store(store, spec)?;

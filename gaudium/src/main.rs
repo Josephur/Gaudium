@@ -1092,8 +1092,11 @@ fn print_usage() {
          \x20                       image on both cores. Use parallel MMIO (needs two CPUs) or\n\
          \x20                       guarded reports. The original Compact image is the default.\n\
          \x20 --q4-direct-plan <name>  With --q4-direct, choose the body schedule from windowed\n\
-         \x20                       (default), fused, tpc-trains or independent. The shared\n\
-         \x20                       prediction head always uses the grouped schedule.\n\
+         \x20                       (default), fused, tpc-trains, independent or token. The\n\
+         \x20                       shared prediction head uses the grouped schedule, except\n\
+         \x20                       that token runs both bodies and the head as one program\n\
+         \x20                       per predicted token. It needs --q4-direct-g2r1 reports and\n\
+         \x20                       cannot resume a saved prefill.\n\
          \x20 --q4-save-prefill <new-dir>  Save private BF16 Qwen4-35B-A3B Wave MME text state for\n\
          \x20                       local decode comparisons, K=0, context 4096. One file per prompt.\n\
          \x20 --q4-resume-prefill <dir>  With --q4-direct, restore matching prompt and checkpoint\n\

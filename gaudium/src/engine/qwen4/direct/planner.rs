@@ -75,14 +75,22 @@ impl DecodePlan {
     /// Construct the actual single-lane graph in memory. No model data, graph
     /// compiler, device acquisition, environment overrides or firmware required.
     pub fn build(spec: &ModelSpec) -> Result<Self> {
-        Self::graph(spec).and_then(|g| compile(&g, false))
+        Self::graph(spec).and_then(|g| compile(&g, false, false))
     }
 
     /// A resident level covers a whole program. Even across completion
     /// windows, keep all writes disjoint until the owning DAG has drained.
     pub(super) fn resident(spec: &ModelSpec) -> Result<(Self, GraphBuilder)> {
         let g = Self::graph(spec)?;
-        Ok((compile(&g, true)?, g))
+        Ok((compile(&g, true, false)?, g))
+    }
+
+    /// The resident plan for one program per token. The SDK admits a single
+    /// assignment of each scratch byte in a graph, so every activation keeps
+    /// its bytes for the whole token. The hot weights do not move.
+    pub(super) fn token(spec: &ModelSpec) -> Result<(Self, GraphBuilder)> {
+        let g = Self::graph(spec)?;
+        Ok((compile(&g, true, true)?, g))
     }
 
     fn graph(spec: &ModelSpec) -> Result<GraphBuilder> {
@@ -444,7 +452,11 @@ fn resident_schedule(g: &GraphBuilder, nodes: &[NodeIoView<'_>]) -> Result<Sched
     Ok(Schedule { level, levels })
 }
 
-fn compile(g: &GraphBuilder, resident: bool) -> Result<DecodePlan> {
+// The token layout moves the cache gathers of attention layers from this
+// one on to HBM. Earlier gathers and all other activations stay in SRAM.
+const TOKEN_GATHER_FIRST: usize = 15;
+
+fn compile(g: &GraphBuilder, resident: bool, token: bool) -> Result<DecodePlan> {
     let nodes = g.node_io_views();
 
     let mut links = Links::new();
@@ -518,14 +530,49 @@ fn compile(g: &GraphBuilder, resident: bool) -> Result<DecodePlan> {
     };
     let mut arena = Arena::sram(SRAM_BYTES).map_err(|e| e.to_string())?;
     let mut blocks = lifetimes(&nodes, &order, &links)?;
-    let scratch_bytes = place(&mut blocks, arena.remaining())?;
+    let mut scratch_bytes = place(&mut blocks, arena.remaining())?;
+    // The hot prefix is chosen against the per-group scratch in every layout.
+    let reserve = scratch_bytes;
+    let mut moved = BTreeMap::new();
+    if token {
+        // TODO(rusty-bends-overhaul): With whole-token lifetimes no two
+        // activations share a byte, and the slab stays within the reserve
+        // once the late cache gathers live in HBM.
+        let mut kept = Vec::with_capacity(blocks.len());
+        for mut b in blocks {
+            b.first = 0;
+            b.last = GROUPS;
+            let late = |name: &str| {
+                super::super::split_layer(name).is_some_and(|(l, field)| {
+                    (TOKEN_GATHER_FIRST..LAYERS).contains(&l) && matches!(field, "kg" | "vg")
+                })
+            };
+            if b.members.iter().any(|(name, _, _)| late(name)) {
+                let [(name, 0, bytes)] = b.members.as_slice() else {
+                    return Err("aliased cache gather".into());
+                };
+                if *bytes != b.bytes || moved.insert(name.to_string(), *bytes).is_some() {
+                    return Err(format!("unexpected cache gather {name}"));
+                }
+            } else {
+                kept.push(b);
+            }
+        }
+        blocks = kept;
+        scratch_bytes = place(&mut blocks, arena.remaining())?;
+        if moved.is_empty() || scratch_bytes > reserve {
+            return Err(format!(
+                "token scratch {scratch_bytes} exceeds the {reserve} byte reserve"
+            ));
+        }
+    }
     let mut hot = BTreeMap::new();
     // TODO(rusty-bends-overhaul): The hot prefix leaves room for the entire aligned scratch slab.
     for ((_, _, name), bytes) in weights {
         let size = bytes
             .checked_next_multiple_of(CACHE_LINE)
             .ok_or("hot alignment overflow")?;
-        if size <= arena.remaining() - scratch_bytes {
+        if size <= arena.remaining() - reserve {
             let span = arena
                 .persistent(size, CACHE_LINE)
                 .and_then(|s| s.subspan(0, bytes))
@@ -615,6 +662,7 @@ fn compile(g: &GraphBuilder, resident: bool) -> Result<DecodePlan> {
         }
     }
     plan.storage = Storage::build(g, &plan)?;
+    plan.storage.add_step_io(moved)?;
     Ok(plan)
 }
 
