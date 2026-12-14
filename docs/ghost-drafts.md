@@ -64,9 +64,13 @@ drafts.
 
 ## How the engine reads them
 
-The drafts of a step live on the card: the step before it wrote them into the step's block of
-ids. The engine reads rows `0..=n` of that block back on the copy stream, at one of two moments,
-both after the step that wrote the block has completed:
+For single-request Qwen4 DFlash2 and MTP, the engine already holds the next verify inputs on
+the host. It previews the selected width just before submitting that step. The previous step
+has finished and reported, so each preview gets its own chunk. This adds no device transfers.
+The MTP agreement gate selects the width before the preview.
+
+For Qwen3 and Qwen3.8 the previous step wrote the block of ids on the card. The engine reads
+rows `0..=n` of that block back on the copy stream after the writing step has completed:
 
 - while collecting a step, for the step already in flight behind it (that step only reads the
   block now);

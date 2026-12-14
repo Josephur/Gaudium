@@ -5493,7 +5493,17 @@ impl Qwen4Engine {
             let (k, rows) = (ks[w], ks[w] as usize + 1);
             // the step's inputs: ids, cursor, the checkpoint row to resume from, PLE rows (the
             // n-gram context moves only past the rows the verify keeps)
-            self.enqueue_verify_inputs(&ids[..rows], cursor, a_in, ctx.as_ref())?;
+            let inputs = &ids[..rows];
+            if let Some(tap) = &params.ghost {
+                // The preceding step has drained and reported. Give the writer a copy
+                // before queueing any work, so a disconnect here can end the request.
+                tap.preview_inputs(inputs, budget.remaining());
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    run.stopped_by_cancel = true;
+                    break;
+                }
+            }
+            self.enqueue_verify_inputs(inputs, cursor, a_in, ctx.as_ref())?;
             if let Some(p) = self.prof.as_mut() {
                 p.before_launch(&self.dev, run.steps, false)?;
             }
