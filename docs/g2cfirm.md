@@ -10,7 +10,7 @@ device context and authenticates its own images.
 | `--generate --q4-direct` and `--serve --q4-direct` | Direct-SCAL, with the Compact MME or the requested G2R1 reader | BF16 Qwen4-35B-A3B, one text request at a time, K = 0, context 4096 |
 | `--q4-v5-experts` and `--q4-v5-readout` | V5 owner with a separate scheduler, MME, TPC and eDMA image set | Numerical qualification of the eight-expert group and full output head from private captures |
 
-V5 does not yet run the whole model. The SDK at `91bcb70b` bounds the program
+V5 does not yet run the whole model. The SDK at `85e73a57` bounds the program
 owner's shared region to 256 MiB. The Direct token plan needs over 65 GiB.
 A full migration needs a way to bind the model bank and persistent state
 across programs, plus model-level tests for each scheduler and NIC combination.
@@ -24,16 +24,19 @@ The normal serving path remains available.
   `cargo test --locked --all-targets`. Save the control binary
   before rebuilding. Changing the host crates and changing the MME image
   need separate measurements.
-- Verify the delivery manifest first. Use the SCAL configuration and
+- Verify both the delivery and Stage 5 manifests first. Use the SCAL configuration and
   image set prepared for the same SDK revision. Use absolute paths.
   Set `HABANA_SHIM_DISABLE=1` in the child and remove
   `HABANA_SCAL_DEBUG_BIN_PATH` from its environment.
-- Start each profile in an empty image directory. SDK `91bcb70b` requires
+- Start each profile in an empty image directory. Since `91bcb70b` the SDK requires
   updated PDMA and network eDMA workers. The loader checks their digests
   even when the names and ABI match. On a digest error, check the entire
   delivery and stage the profile again. Keep the control installation
   intact. Gaudium's Wave NIC transport and Direct discovery do not require
   the optional network copy workers.
+- Leave `pdma-add` out of these runs. An interrupted reduction can leave
+  the device in a mode that ordinary copy workers do not clear. If that
+  happens, the hardware owner must check recovery before card reuse.
 - Use a separate exclusive `gaudi-card` grant for each live process.
   Direct execution checks `GAUDI_CARD_OWNER` and `GAUDI_CARDLOCK_DIR`.
   Wait for the previous owner to drain and the driver to finish teardown.
@@ -82,19 +85,24 @@ tokens to K = 0 on the same model, request text concurrently and retry
 after disconnecting a stream. Verify the decoder selected in the logs.
 Test frame lists and software-decoded images separately.
 
-The SDK's [Queue 0 image API](https://github.com/Josephur/G2CFirm-SDK/tree/91bcb70b98a91bed6a5724dd97af148c33bdad87/crates/g2cf-exec#whole-image-rotation)
-requires its own process, `rot-stock` image set and `rot.json` override.
-Run `g2cf-rot image-sweep` offline, then `g2cf-rot --queue-preflight` in
-that environment. Only `g2cf-rot --queue-images` needs a device for these
-checks. Acquire a fresh exclusive lease after the inference owner exits.
+The SDK's [Queue 0 image API](https://github.com/Josephur/G2CFirm-SDK/tree/85e73a57932d8a5c06ec956d5baa628f02e89210/crates/g2cf-exec#whole-image-rotation)
+requires its own process. Run `g2cf-rot image-sweep` offline, then run
+the matching preflight with the process-local image set and override.
+Acquire a fresh exclusive lease for each live check after the inference
+owner exits.
+
+| Image set | Override | Offline preflight | Live coverage |
+| --- | --- | --- | --- |
+| `rot-stock` | `rot.json` | `g2cf-rot --queue-preflight` | EXIF 6 and 8 in one pass, EXIF 3 in two |
+| `rot-axes` | `rot-axes.json` | `g2cf-rot --axes-preflight` | EXIF 1 through 8 in one pass with `with_axes_queue` |
 
 For a Gaudium comparison, use the same decoded RGB8 buffer for both
 paths. Compare `Queue::rotate` to `vision::decode::apply_orientation`
-with EXIF orientation 6 for clockwise, 8 for counterclockwise and 3 for
-a half turn. Check the output dimensions and every channel. Include
+for each supported orientation. Check the output dimensions and every channel. Include
 non-square images and padded strides. Check `ImagePlan::jobs` against
-`Queue::remaining_jobs` before submitting. The server continues to
-apply orientation on the host.
+`Queue::remaining_jobs` before submitting. Compare default batching to
+`set_transfer_batching(false)` on a fresh queue, set before reading its
+budget. The server continues to apply orientation on the host.
 
 The SDK JPEG pilot runs in simulation. A native Y8 comparison requires a
 decoder that delivers a packed grayscale frame directly. Record RGB
@@ -420,8 +428,23 @@ For a drafter compare against K = 0 at the same precision and seed. Check
 that drafts actually ran and that some tokens were accepted. Compare
 embedding arrays directly, including the order of batched results.
 
-Test weight placement separately. At this revision the placement API
-supports stock MME and TPC graphs. The Qwen4 token graph includes routed
-Compact operations and leaves less SRAM than even one 1 MiB router weight.
-Its existing placement stays in force. A measured crossover for a small
-repeated graph is specific to that weight, reuse count and copy cost.
+### Measuring reusable weights
+
+Use the same stock MME and TPC graph, real inputs, completion policy and
+output checks for every arm. First measure direct HBM. Warm each plan
+and alternate the measurement order. Leave entry tracing off during timing.
+Entry markers identify queue waits and cannot establish engine utilization.
+
+- For reuse **across calls**, `prepare_weight_placement` uses the measured
+  time of a fill and a resident call. Include the initial fill and any
+  refills after the weight changes. Compare total times over the same
+  number of calls, including the cost of the first use.
+- For reuse **within a call**, `prepare_weight_staging` uses the measured
+  duration of the whole graph. Include the eDMA copies on every invocation.
+  Check the selected plan against the original HBM output and guard regions.
+  Both selectors keep direct HBM on a tie.
+
+The Qwen4 token graph includes routed Compact operations and leaves less
+SRAM than even one 1 MiB router weight. Its existing placement stays in
+force. A crossover for one output-head tile only applies to that tile,
+graph and reuse count.
