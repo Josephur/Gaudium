@@ -4101,6 +4101,10 @@ impl Qwen3Engine {
         self.live.profile_handle()
     }
 
+    pub(super) fn synapse_device_id(&self) -> u32 {
+        self.dev.device_id()
+    }
+
     /// Exact 5-category HBM ledger bytes `[weights, kv, state, scratch, workspace]`.
     pub fn hbm_bytes(&self) -> [u64; 5] {
         self.hbm_bytes

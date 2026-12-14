@@ -345,6 +345,13 @@ pub fn serve_lanes_serially(
 /// Common interface of every live Gaudi 2 text-generation engine, so the CLI and the server
 /// dispatch on the model family instead of naming a concrete engine type.
 pub trait GenEngine: Send {
+    /// Synapse device already acquired by this engine. The caller must exclude
+    /// engine release, replacement and inference for the whole decoder session.
+    /// Direct and mock engines have no Synapse device to lend.
+    fn media_device_id(&self) -> Option<u32> {
+        None
+    }
+
     /// Exclusive, idle engine only. A device error requires disposal before another request.
     fn patch_weights(&mut self, _selection: &crate::weight_patch::Selection) -> Result<(), crate::weight_patch::LiveError> {
         Err(crate::weight_patch::LiveError::Rejected("live weight patches are unavailable on this engine".into()))
@@ -508,6 +515,10 @@ pub trait GenEngine: Send {
 }
 
 impl GenEngine for qwen3::Qwen3Engine {
+    fn media_device_id(&self) -> Option<u32> {
+        Some(self.synapse_device_id())
+    }
+
     fn decode_recipes(&self) -> Vec<DecodeRecipe> {
         qwen3::Qwen3Engine::decode_recipes(self)
     }
@@ -602,6 +613,10 @@ impl GenEngine for qwen3::Qwen3Engine {
 }
 
 impl GenEngine for gemma4::Gemma4Engine {
+    fn media_device_id(&self) -> Option<u32> {
+        Some(self.synapse_device_id())
+    }
+
     fn patch_weights(&mut self, selection: &crate::weight_patch::Selection) -> Result<(), crate::weight_patch::LiveError> {
         self.switch_weights(selection)
     }
@@ -684,6 +699,10 @@ impl GenEngine for gemma4::Gemma4Engine {
 }
 
 impl GenEngine for inkling2::Inkling2Engine {
+    fn media_device_id(&self) -> Option<u32> {
+        Some(self.synapse_device_id())
+    }
+
     fn decode_recipes(&self) -> Vec<DecodeRecipe> {
         inkling2::Inkling2Engine::decode_recipes(self)
     }

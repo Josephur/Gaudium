@@ -259,6 +259,25 @@ impl MediaRuntime {
         bytes: &[u8],
         limits: &DecodeLimits,
     ) -> Result<MediaFrame, MediaError> {
+        self.with_still_slot(|rt| rt.decode_still_image_inner(bytes, limits))
+    }
+
+    /// Use the same pool before admission without consulting a shared device
+    /// that may be on loan to a different request.
+    pub(crate) fn decode_cpu_still(
+        &mut self,
+        bytes: &[u8],
+        limits: &DecodeLimits,
+    ) -> Result<MediaFrame, MediaError> {
+        self.with_still_slot(|_| CpuImageDecoder::new(*limits).decode_still(bytes))
+    }
+
+    // TODO(rusty-bends-overhaul): Both still decoders return their one slot
+    // on success or failure. An exhausted pool must never start decode.
+    fn with_still_slot(
+        &mut self,
+        decode: impl FnOnce(&Self) -> Result<MediaFrame, MediaError>,
+    ) -> Result<MediaFrame, MediaError> {
         if !self.pool.can_acquire_slots(1) {
             return Err(MediaError::PoolExhausted(format!(
                 "VDEC decode slot pool exhausted (0 of {} slots free)",
@@ -268,7 +287,7 @@ impl MediaRuntime {
         self.pool
             .acquire_slots(1)
             .map_err(|e| MediaError::PoolExhausted(e.to_string()))?;
-        let res = self.decode_still_image_inner(bytes, limits);
+        let res = decode(self);
         if self.pool.can_release_slots(1) {
             let _ = self.pool.release_slots(1);
         }
@@ -506,6 +525,29 @@ mod tests {
             .decode_still_image(&ppm, &DecodeLimits { max_pixels: 1024 })
             .unwrap_err();
         assert!(matches!(err, MediaError::PoolExhausted(_)));
+        assert!(matches!(
+            rt.decode_cpu_still(&ppm, &DecodeLimits { max_pixels: 1024 }),
+            Err(MediaError::PoolExhausted(_))
+        ));
+    }
+
+    #[test]
+    fn cpu_still_uses_one_slot_and_preserves_another_requests_binding() {
+        let cfg = VdecConfig {
+            mode: crate::verified::VdecMode::VdecModeCpu,
+            ..Default::default()
+        };
+        let mut rt = MediaRuntime::init(&cfg, Some(0), 2).unwrap();
+        rt.set_shared_device_id(Some(23));
+        rt.pool.acquire_slots(1).unwrap();
+        let limits = DecodeLimits { max_pixels: 1024 };
+        assert!(rt.decode_cpu_still(b"no pixels", &limits).is_err());
+        assert_eq!(rt.pool.free_slots(), 1);
+        let pixel = rt.decode_cpu_still(b"P6\n1 1\n255\nRGB", &limits).unwrap();
+        assert_eq!(pixel.into_rgb8().unwrap(), b"RGB");
+        assert_eq!(rt.pool.free_slots(), 1);
+        assert_eq!(rt.shared_syn_device_id, Some(23));
+        rt.pool.release_slots(1).unwrap();
     }
 
     #[test]

@@ -8,8 +8,8 @@ rows in the prompt. The 12B has no encoder: a soft token is its own frame of 640
 
 ## Using it
 
-The server (`--serve`) takes clips on the models with audio input (the E sizes, with their image
-path loaded) in all three APIs, as a WAV file (base64, or a data URL):
+The server (`--serve`) accepts WAV clips on E2B, E4B and 12B when the image path is loaded.
+All three APIs accept base64 data or a data URL.
 
 - chat completions: `{"type": "input_audio", "input_audio": {"data": "<base64>", "format": "wav"}}`
   (also `{"type": "audio_url", "audio_url": {"url": "data:audio/wav;base64,..."}}`);

@@ -3705,6 +3705,10 @@ impl Gemma4Engine {
         })
     }
 
+    pub(super) fn synapse_device_id(&self) -> u32 {
+        self.dev.device_id()
+    }
+
     /// Exact HBM ledger bytes `[weights, global K/V caches, sliding rings, scratch, workspace]`.
     pub fn hbm_bytes(&self) -> [u64; 5] {
         self.hbm_bytes

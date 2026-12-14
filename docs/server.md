@@ -92,9 +92,24 @@ sampler's chosen token. If a mask leaves no valid continuation, the request ends
 with an error and its lane is released. The batched K = 0 recipe reserves one BF16
 vocabulary row per slot and copies only requested rows back to the host.
 
-**Audio:** no served engine takes audio input yet, so an `input_audio` (or `audio`, `audio_url`) part is
-refused with a 400, and `/props` `modalities.audio` is false. The Web UI converts a clip to 16 kHz mono
-16-bit WAV before it sends it, for a model that offers audio.
+**Audio.** Check `modalities.audio` in `/props` before sending a clip. The
+[Gemma 4 audio guide](gemma4-audio.md) covers WAV input on E2B, E4B and
+12B with the image path loaded. The Web UI sends 16 kHz mono 16-bit WAV. Set
+`--audio-max-tokens 0` to turn off audio input. An unsupported audio request
+receives HTTP 400.
+
+**Compressed media.** Prompt counting and admission inspect image and
+video sizes without opening a compute device. CPU images, animations and
+frame lists can be prepared while waiting for the card. An MP4 video
+requires a supported model and the hardware decoder. With `--vdec auto`,
+JPEG stays on the CPU. `--vdec gaudi2` also permits hardware decode of
+eligible baseline JPEGs.
+
+The decoder borrows the resident model's Synapse device under the same
+lock used for inference and release. The server checks that the decoded
+inputs still have the admitted prompt IDs and tower dimensions. With
+`--parallel`, the request returns its decode turn before joining the
+model's lanes. Direct-SCAL serving is text-only.
 
 Defaults come from the model's `generation_config.json`. With no `seed` a sampled request takes one from
 the clock; the reply's `gaudium.sampling.seed` names it, so a run can be repeated. A request that names

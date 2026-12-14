@@ -6098,6 +6098,10 @@ impl Qwen4Engine {
 }
 
 impl GenEngine for Qwen4Engine {
+    fn media_device_id(&self) -> Option<u32> {
+        Some(self.dev.device_id())
+    }
+
     fn decode_recipes(&self) -> Vec<super::DecodeRecipe> {
         Qwen4Engine::decode_recipes(self)
     }

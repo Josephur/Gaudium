@@ -58,7 +58,7 @@ use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::model_text::ModelText;
 use crate::tokenizer::{StreamDecoder, Tokenizer};
 use crate::verified::{BackendState, CsState, ReqEvent};
-use crate::vision::media::{MediaCounts, RequestMedia, VisionServe};
+use crate::vision::media::{DecodePass, MediaCounts, RequestMedia, VisionServe};
 use crate::vision::VisionSpec;
 
 mod a2ui;
@@ -93,6 +93,7 @@ mod proxy;
 mod recipe_prepare;
 mod direct;
 pub use direct::{run_direct_server, run_step_server};
+mod media_lease;
 pub use recipe_prepare::RecipePreparation;
 use recipe_prepare::{
     reclaim_recipe_staging, server_recipe_cache, spawn_idle_recipe_worker,
@@ -4421,7 +4422,8 @@ fn handle_count_tokens(state: &AppState, req: &HttpRequest, stream: &mut Conn) {
         }
     };
     // image and video sizes come from the files' headers: no pixels are decoded for a count
-    let (ids, media, clips) = match tokenize_prompt_with_media(m, &prompt, false, Some(&state.media)) {
+    let pass = DecodePass::Routed(&state.media);
+    let (ids, media, clips) = match tokenize_prompt_with_media(m, &prompt, false, Some(pass)) {
         Ok(x) => x,
         Err(e) => {
             write_error(stream, 400, "invalid_request_error", &e);
@@ -5281,7 +5283,7 @@ fn tokenize_prompt_with_media(
     m: &RegisteredModel,
     prompt: &ChatPrompt,
     with_pixels: bool,
-    media_rt: Option<&Mutex<crate::media::MediaRuntime>>,
+    media_rt: Option<DecodePass<'_>>,
 ) -> Result<(Vec<i32>, Option<RequestMedia>, Vec<crate::audio::ClipFeatures>), String> {
     // audio clips: decoded here (their features are small), their runs written into the text
     let audio_refs: Vec<&crate::vision::media::MediaRef> = prompt.media.iter().filter(|r| r.is_audio()).collect();
@@ -5314,7 +5316,7 @@ fn tokenize_prompt_with_media(
             "this model takes no images or videos (text only)".to_string()
         });
     };
-    let media = RequestMedia::prepare_with_media(&visual, serve, with_pixels, media_rt)?;
+    let media = RequestMedia::prepare_pass(&visual, serve, with_pixels, media_rt)?;
     let text = media.expand_text(&text)?;
     let ids = media.expand_ids(&m.tokenizer.encode(&text, true), &serve.spec)?;
     Ok((ids, Some(media), clips))
@@ -5330,7 +5332,7 @@ fn tokenize_segments(
     audio_refs: &[&crate::vision::media::MediaRef],
     visual: &[crate::vision::media::MediaRef],
     with_pixels: bool,
-    media_rt: Option<&Mutex<crate::media::MediaRuntime>>,
+    media_rt: Option<DecodePass<'_>>,
 ) -> Result<(Vec<i32>, Option<RequestMedia>, Vec<crate::audio::ClipFeatures>), String> {
     let mut segs = segs.to_vec();
     let clips = if audio_refs.is_empty() {
@@ -5357,7 +5359,7 @@ fn tokenize_segments(
             "this model takes no images or videos (text only)".to_string()
         });
     };
-    let media = RequestMedia::prepare_with_media(visual, serve, with_pixels, media_rt)?;
+    let media = RequestMedia::prepare_pass(visual, serve, with_pixels, media_rt)?;
     expand_control_segments(&mut segs, |t| media.expand_text(t))?;
     let ids = media.expand_ids(&encode(&segs), &serve.spec)?;
     Ok((ids, Some(media), clips))
@@ -5517,7 +5519,7 @@ fn handle_messages_count(state: &AppState, req: &HttpRequest, stream: &mut Conn)
                 )));
             }
             let p = prepare_prompt(state.cfg.a2ui, m, &t.chat)?;
-            Ok(tokenize_prompt_with_media(m, &p, false, Some(&state.media))
+            Ok(tokenize_prompt_with_media(m, &p, false, Some(DecodePass::Routed(&state.media)))
                 .map(|(ids, _, _)| ids.len())?)
         });
     match rendered {
@@ -5943,10 +5945,19 @@ fn run_chat(
         }
     };
     ignored.extend(prompt.ignored.iter().cloned());
-    // Images and videos are decoded and prepared here, on the request's own thread, before the
-    // request waits for the card.
+    // CPU media can be prepared before admission. A hardware decoder must
+    // borrow the resident context, so only probe sizes in that case. Never
+    // supply an unbound decoder to a pixel-producing pass.
+    let device_media = !prompt.media.is_empty() && m.vision.as_ref().is_some_and(|serve| {
+        crate::vision::media::needs_card_decode(&prompt.media, serve, &state.media)
+    });
+    let pass = if device_media {
+        DecodePass::Routed(&state.media)
+    } else {
+        DecodePass::Cpu(&state.media)
+    };
     let (prompt_ids, media, audio) =
-        match tokenize_prompt_with_media(m, &prompt, true, Some(&state.media)) {
+        match tokenize_prompt_with_media(m, &prompt, !device_media, Some(pass)) {
         Ok(x) => x,
         Err(e) => {
             refuse(api, stream, begun.as_ref(), 400, "invalid_request_error", &e);
@@ -5969,6 +5980,7 @@ fn run_chat(
             prompt,
             ids: prompt_ids,
             media,
+            device_media,
             audio,
             req_max,
             ignored,
@@ -6042,6 +6054,7 @@ fn handle_completions(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Con
             prompt,
             ids,
             media: None,
+            device_media: false,
             audio: Vec::new(),
             req_max: creq.max_tokens,
             ignored: creq.ignored,
@@ -6060,6 +6073,8 @@ struct PreparedPrompt {
     /// The prompt's token ids, and its prepared images and videos.
     ids: Vec<i32>,
     media: Option<RequestMedia>,
+    /// Sizes only until the model owns the card and lends the decoder its device.
+    device_media: bool,
     /// The prompt's audio clips (their frontend features), in prompt order.
     audio: Vec<crate::audio::ClipFeatures>,
     /// The generation limit the request names (`None`: none).
@@ -6083,7 +6098,8 @@ fn run_prompt(
         idx,
         prompt,
         ids: prompt_ids,
-        media,
+        mut media,
+        device_media,
         audio,
         req_max,
         mut ignored,
@@ -6092,7 +6108,7 @@ fn run_prompt(
     // a later round of a reply with server-side tools writes on the stream its first round began
     let begun = rounds.as_deref().and_then(|r| r.sink.clone());
     let media_counts: MediaCounts = media.as_ref().map(|md| md.counts()).unwrap_or_default();
-    let media_host_ms = media.as_ref().map_or(0.0, |md| md.host_ms);
+    let mut media_host_ms = media.as_ref().map_or(0.0, |md| md.host_ms);
     let n_images = media_counts.images + media_counts.videos;
     let n_prompt = prompt_ids.len() as u64;
     let stream_mode = val.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -6594,7 +6610,10 @@ fn run_prompt(
     // One turn covers the model load and the generation, so no request for another model can swap the card
     // between them; a request for the model already on the card may go ahead of older ones (TurnQueue).
     // A request cancelled while it waits leaves the queue (`None`).
-    let turn = (!lane_mode)
+    // A lane session owns the turn during inference. If decoding needs
+    // hardware, take a short turn first and return it before joining lanes.
+    let needs_turn = !lane_mode || device_media;
+    let mut turn = needs_turn
         .then(|| {
             state.turns.acquire_unless(
                 idx,
@@ -6671,8 +6690,20 @@ fn run_prompt(
         }
         request_cancelled() || peer.as_ref().is_some_and(Conn::peer_closed)
     };
-    if let Err(e) = (!lane_mode)
-        .then(|| state.ensure_loaded_with(idx, false, &gave_up, &request_cancelled))
+    if let Err(e) = needs_turn
+        .then(|| -> Result<(), String> {
+            if turn.is_none() {
+                return Err("request lost its card turn".into());
+            }
+            state.ensure_loaded_with(idx, false, &gave_up, &request_cancelled)?;
+            if device_media && !request_cancelled() {
+                let sized = media.as_ref().ok_or("missing media sizes at admission")?;
+                let pixels = state.decode_on_resident(idx, &prompt, &prompt_ids, sized)?;
+                media_host_ms += pixels.host_ms;
+                media = Some(pixels);
+            }
+            Ok(())
+        })
         .unwrap_or(Ok(()))
     {
         // a request cancelled while the server waited for the card ends as cancelled
@@ -6700,6 +6731,9 @@ fn run_prompt(
         return;
     }
 
+    if lane_mode {
+        drop(turn.take());
+    }
     // A half-close after sending the HTTP request still permits a reply.
     if request_cancelled() {
         drop(turn);

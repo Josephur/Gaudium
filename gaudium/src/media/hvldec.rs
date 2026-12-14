@@ -1655,6 +1655,11 @@ impl HvldecDecoder {
         api: Option<Arc<HvldecApi>>,
         opts: HvldecSessionOptions,
     ) -> Result<Self, MediaError> {
+        // TODO(rusty-bends-overhaul): A shared id must fit the decoder ABI.
+        // Only an explicit standalone session may pass the uninitialized id.
+        if opts.shared_syn_device_id.is_some_and(|id| i32::try_from(id).is_err()) {
+            return Err(MediaError::Unsupported("invalid shared Synapse device id".into()));
+        }
         let Some(api) = api else {
             return Err(MediaError::BackendUnavailable(
                 "libhvldec.so is not present in this runtime environment".to_string(),
@@ -1921,6 +1926,20 @@ mod tests {
         let shared = hevc_param.read_struct::<HvlDeviceParam>(0x348);
         assert_eq!(shared.device_id, 0);
         assert_eq!(shared.ref_count, 1);
+    }
+
+    #[test]
+    fn invalid_shared_device_cannot_select_standalone_open() {
+        for codec in [MediaCodec::Jpeg, MediaCodec::H264, MediaCodec::Hevc] {
+            let opts = HvldecSessionOptions {
+                shared_syn_device_id: Some(u32::MAX),
+                ..Default::default()
+            };
+            assert!(matches!(
+                HvldecDecoder::open(codec, None, opts),
+                Err(MediaError::Unsupported(_))
+            ));
+        }
     }
 
     fn fnv1a64(bytes: &[u8]) -> u64 {
