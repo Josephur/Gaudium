@@ -199,6 +199,7 @@ struct Model<'a> {
     plan: &'a DecodePlan,
     live: &'a crate::live_report::LiveReporter,
     programs: Programs,
+    streamed: bool,
     resume: Option<super::prefix::Archive>,
     hbm: ResidentBuffer,
     sram: ResidentBuffer,
@@ -389,8 +390,8 @@ fn run(
         }
         if load.verbose {
             eprintln!(
-                "[gaudium] Direct-SCAL reader={:?} schedule={:?}",
-                load.options.reader, load.options.schedule
+                "[gaudium] Direct-SCAL reader={:?} schedule={:?} streamed={}",
+                load.options.reader, load.options.schedule, load.options.streamed()
             );
         }
         let live = crate::live_report::LiveReporter::for_active_device(model_dir);
@@ -448,6 +449,7 @@ fn run(
             plan: &plan,
             live: &live,
             programs,
+            streamed: load.options.streamed(),
             resume,
             hbm,
             sram,

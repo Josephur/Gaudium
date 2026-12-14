@@ -168,7 +168,7 @@ impl Model<'_> {
         self.row("cursor")?
             .upload(session, &(position as i32).to_le_bytes())?;
         let jobs: Vec<_> = self.programs.sequence(position % 2 != 0, predict).collect();
-        let (reports, elapsed) = timing.trace.submit(session, &jobs)?;
+        let (reports, elapsed) = timing.trace.submit(session, &jobs, self.streamed)?;
         timing.add(&reports, elapsed, predict)?;
         ctx.advance(&[id]);
         Ok(())

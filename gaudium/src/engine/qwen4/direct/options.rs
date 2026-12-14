@@ -28,6 +28,13 @@ pub struct Options {
 }
 
 impl Options {
+    /// Only the measured multi-window schedules benefit from pacing the
+    /// original command images. Leave the single token program unchanged.
+    pub(super) fn streamed(self) -> bool {
+        self.reader == Reader::G2r1Reports
+            && matches!(self.schedule, Schedule::Windowed | Schedule::TpcTrains)
+    }
+
     pub fn parse(g2r1: Option<&str>, plan: Option<&str>) -> std::result::Result<Self, String> {
         let reader = match g2r1 {
             None => Reader::Compact,
@@ -60,6 +67,21 @@ impl Options {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_qualified_multi_window_schedules_stream() {
+        for reader in [None, Some("parallel"), Some("reports")] {
+            for schedule in ["windowed", "fused", "tpc-trains", "independent"] {
+                let options = Options::parse(reader, Some(schedule)).unwrap();
+                assert_eq!(
+                    options.streamed(),
+                    reader == Some("reports") && matches!(schedule, "windowed" | "tpc-trains")
+                );
+            }
+        }
+        assert!(Options::parse(Some("reports"), None).unwrap().streamed());
+        assert!(!Options::parse(Some("reports"), Some("token")).unwrap().streamed());
+    }
 
     #[test]
     fn original_open_and_schedule_are_the_defaults() {
