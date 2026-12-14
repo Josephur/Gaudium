@@ -10,7 +10,7 @@ device context and authenticates its own images.
 | `--generate --q4-direct` and `--serve --q4-direct` | Direct-SCAL, with the Compact MME or the requested G2R1 reader | BF16 Qwen4-35B-A3B, one text request at a time, K = 0, context 4096 |
 | `--q4-v5-experts` and `--q4-v5-readout` | V5 owner with a separate scheduler, MME, TPC and eDMA image set | Numerical qualification of the eight-expert group and full output head from private captures |
 
-V5 does not yet run the whole model. The SDK at `0d00e8a` bounds the program
+V5 does not yet run the whole model. The SDK at `bfaff271` bounds the program
 owner's shared region to 256 MiB. The Direct token plan needs over 65 GiB.
 A full migration needs a way to bind the model bank and persistent state
 across programs, plus model-level tests for each scheduler and NIC combination.
@@ -108,11 +108,23 @@ token bans leave no valid continuation fails independently.
 Start with `--serve` and omit the ordinary global runtime flags.
 Recipe flags, drafters, the internal card queue and active NIC services
 are unavailable here. For a read-only NIC profile, use the environment
-and extra option below. The server restores its signal handlers after
-opening and closing SCAL. A client may disconnect mid-stream. SIGTERM
+and extra option below. A client may disconnect mid-stream. SIGTERM
 asks the active request to stop between completed rows. Wait for the
 server to report card release and exit successfully before releasing
 the lease. A failed close prevents the server from reusing the device.
+
+The CLI registers `signals::reassert` with the SDK before using SCAL.
+The SDK calls it after loader and device operations, including failures.
+The callback preserves the stop flag and restores ignored SIGPIPE.
+Normal server startup calls `signals::install` once. Calling it again in
+the callback would clear a pending shutdown. Synapse and media operations
+outside the SDK retain their own handler restoration.
+
+Library users should call `gaudium::signals::register_direct()` before
+their first SCAL operation. Repeated calls reuse the registration. A
+conflicting hook or an earlier callback failure fails startup. This is a
+post-call hook. A signal arriving inside a vendor call can still reach
+that library's handler.
 
 ### Read-only NIC discovery on Direct-SCAL
 

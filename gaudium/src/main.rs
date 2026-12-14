@@ -5307,6 +5307,12 @@ fn run_embed(args: &[String]) -> Result<(), String> {
 }
 
 fn main() {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let Err(error) = gaudium::signals::register_direct() {
+        eprintln!("Cannot register Direct-SCAL signal handling: {error}");
+        process::exit(2);
+    }
+
     let mut args: Vec<String> = env::args().collect();
     if args.get(1).is_some_and(|a| a == "--q4-nic-profile") {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

@@ -171,6 +171,7 @@ pub fn load_with_profile(
     }
     let mut spec = crate::engine::model_spec(&cfg.model_dir)?;
     spec.moe_routed = true;
+    crate::signals::register_direct()?;
     let (commands, rx) = mpsc::sync_channel(0);
     let (tx, started) = mpsc::sync_channel(1);
     let teardown = cfg.teardown_err.clone().unwrap_or_default();
@@ -502,15 +503,10 @@ fn run(
     let (_exclusive, lease) = Lease::acquire()?;
     let config = allocation(&plan)?;
     let mem_report = memory_plan(&plan, config)?;
-    // SCAL alone loads the vendor logger, which takes SIGTERM and SIGPIPE
-    // even when Synapse is absent. Restore the server's handlers on either
-    // outcome before accepting another request or reporting an open error.
-    let opened = match load.nic.as_deref() {
+    let mut session = match load.nic.as_deref() {
         Some(root) => super::nic_profile::open(root, load.options.reader, config, &lease),
         None => load.options.reader.open(config),
-    };
-    crate::signals::reassert();
-    let mut session = opened?;
+    }?;
     let outcome = (|| -> Result<()> {
         lease.verify()?;
         load.options.reader.configure(&mut session, load.verbose)?;
@@ -631,9 +627,7 @@ fn run(
         owner.verify_environment(&mut session)?;
         owner.programs.verify(&mut session)
     })();
-    let closed = session.close();
-    crate::signals::reassert();
-    if let Err(e) = closed {
+    if let Err(e) = session.close() {
         // The load can fail before there is an Engine to drop. In either
         // case the server must suppress further card acquisition on failure.
         let reason = match outcome {
