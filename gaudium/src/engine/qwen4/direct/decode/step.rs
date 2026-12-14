@@ -85,6 +85,21 @@ struct Row {
     offset: u64,
     bytes: u64,
 }
+// TODO(rusty-bends-overhaul): A Direct export is wholly within the named
+// field on this parity. An offset cannot wrap into a neighbouring field.
+fn export_offset(base: u64, bytes: u64, offset: u64, count: u64) -> Result<u64> {
+    if count == 0 || offset > bytes || count > bytes - offset {
+        return Err("invalid Direct prefill read extent".into());
+    }
+    let start = base
+        .checked_add(offset)
+        .ok_or("Direct prefill offset overflow")?;
+    start
+        .checked_add(count)
+        .ok_or("Direct prefill end overflow")?;
+    Ok(start)
+}
+
 impl Row {
     fn upload(&self, session: &mut DagSession, bytes: &[u8]) -> Result<()> {
         if bytes.len() as u64 != self.bytes {
@@ -356,11 +371,32 @@ impl Model<'_> {
                     &mut ctx,
                     position,
                     id,
-                    last && !budget.is_exhausted(),
+                    last && !budget.is_exhausted() && self.save.is_none(),
                     &mut prefill,
                 )
                 .map_err(|e| format!("direct prefill {position}: {e}"))?;
                 self.live.prefill_progress(position as u64 + 1);
+            }
+            if let Some(archive) = &self.save {
+                // Capture immediately after the body drains. Use the same
+                // read-only normalization and head as an archive resume.
+                let odd = r.prompt.len() % 2 == 1;
+                archive.save_state(&r.prompt, |name, offset, dst| {
+                    self.lease.verify()?;
+                    let field = self.slot(name, odd)?;
+                    let len = dst.len() as u64;
+                    let start = export_offset(field.offset, field.bytes, offset as u64, len)?;
+                    let data = session.download_range(field.buffer, start, len)?;
+                    if data.len() != dst.len() {
+                        return Err("short Direct prefill read".into());
+                    }
+                    dst.copy_from_slice(&data);
+                    Ok(())
+                })?;
+                if !budget.is_exhausted() && !cancelled() {
+                    self.lease.verify()?;
+                    self.programs.readout(session)?;
+                }
             }
         }
         let mut decode_start = None;
@@ -446,6 +482,20 @@ impl Model<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefill_reads_end_at_the_field_boundary() {
+        assert_eq!(export_offset(4096, 1024, 512, 512).unwrap(), 4608);
+        for (base, length, off, size) in [
+            (4096, 1024, 513, 512),
+            (0, 16, 0, 0),
+            (0, 16, u64::MAX, 8),
+            (u64::MAX - 7, 32, 8, 8),
+            (u64::MAX - 7, 32, 0, 8),
+        ] {
+            assert!(export_offset(base, length, off, size).is_err());
+        }
+    }
 
     #[test]
     fn direct_bounds_precede_embedding_or_state_access() {

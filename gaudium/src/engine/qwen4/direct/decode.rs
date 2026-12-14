@@ -95,6 +95,7 @@ struct Load {
     kernels: PathBuf,
     h6: PathBuf,
     resume: Option<PathBuf>,
+    save: Option<PathBuf>,
     verbose: bool,
     profile: Vec<ProfileWindow>,
     options: super::Options,
@@ -144,6 +145,9 @@ pub fn load_with_profile(
     readout: Option<&Path>,
     nic: Option<&Path>,
 ) -> Reply<Box<dyn GenEngine>> {
+    if cfg.q4_save_prefill.is_some() && (readout.is_some() || resume.is_some()) {
+        return Err("save prefill, restore prefill and readout capture are separate runs".into());
+    }
     if let Some(path) = readout {
         if options.schedule != Schedule::Token
             || resume.is_some()
@@ -159,7 +163,6 @@ pub fn load_with_profile(
     )?;
     if cfg.max_ctx != KV_CHUNK
         || cfg.spec.is_some()
-        || cfg.q4_save_prefill.is_some()
         || !cfg.live_patches.is_empty()
         || cfg.lanes != 1
         || !matches!(cfg.precision, WeightPrecision::Bf16 | WeightPrecision::Auto)
@@ -180,6 +183,7 @@ pub fn load_with_profile(
         verbose: cfg.verbose,
         h6: h6.to_path_buf(),
         resume: resume.map(Path::to_owned),
+        save: cfg.q4_save_prefill.clone(),
         profile: cfg.step.profile.clone(),
         options,
     };
@@ -291,6 +295,7 @@ struct Model<'a> {
     programs: Programs,
     streamed: bool,
     resume: Option<super::prefix::Archive>,
+    save: Option<super::prefix::Archive>,
     hbm: ResidentBuffer,
     sram: ResidentBuffer,
     ple: HostPle,
@@ -469,6 +474,11 @@ fn run(
         .as_ref()
         .map(|dir| super::prefix::Archive::open(dir, model_dir, &g, false))
         .transpose()?;
+    let save = load
+        .save
+        .as_ref()
+        .map(|dir| super::prefix::Archive::open(dir, model_dir, &g, true))
+        .transpose()?;
     let store = SafetensorsStore::open(model_dir)?;
     let root = crate::json::parse_json(&std::fs::read_to_string(model_dir.join("config.json"))?)?;
     let ple = HostPle::open(
@@ -533,7 +543,7 @@ fn run(
         if sram.span() != Arena::sram(SRAM_BYTES)?.backing() {
             return Err("unexpected Direct-SCAL SRAM mapping".into());
         }
-        if let Some(archive) = &resume {
+        if let Some(archive) = resume.as_ref().or(save.as_ref()) {
             archive.check_bindings(&plan.bind_storage(hbm.span())?)?;
         }
         session
@@ -546,7 +556,7 @@ fn run(
             &authenticated,
             &mut session,
             &lease,
-            resume.is_some(),
+            resume.is_some() || save.is_some(),
             load.options.schedule,
         )
         .map_err(|e| format!("prepare resident programs: {e}"))?;
@@ -576,6 +586,7 @@ fn run(
             programs,
             streamed: load.options.streamed(),
             resume,
+            save,
             hbm,
             sram,
             ple,

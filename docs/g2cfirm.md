@@ -76,8 +76,12 @@ row back to the host. The greedy path still reads just the selected
 token unless a diagnostic, teacher-forcing or logprob request needs more.
 
 To distinguish prefill differences from decode differences, use
-`--q4-save-prefill` on an ordinary BF16 K = 0 Wave generation and
-`--q4-resume-prefill` on a separate compatible Direct process. With the
+`--q4-save-prefill` on a greedy BF16 K = 0 Wave or Direct generation and
+`--q4-resume-prefill` on a separate compatible Direct process. Save each
+distinct prompt once per directory. Compare the files for the same
+checkpoint and prompt, then compare generated IDs from the same saved
+state. A capture includes host transfers and file writes. Measure
+native latency without either option. With the
 token schedule, a restored prompt first runs normalization and a read-only
 head. Its first prediction then enters the usual joined decode program.
 Match the prompt IDs and checkpoint and verify the output IDs for each

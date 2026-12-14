@@ -1126,8 +1126,9 @@ Generate options:
                         rows, full logit digests and argmax IDs for --q4-v5-readout.
                         One greedy request with --max-new 1..128. Exclude capture
                         runs from timings. Never publish or commit these files.
-  --q4-save-prefill <new-dir>  Save private BF16 Qwen4-35B-A3B Wave MME text state for
-                        local decode comparisons, K=0, context 4096. One file per prompt.
+  --q4-save-prefill <new-dir>  Save private BF16 Qwen4-35B-A3B prompt state from Wave
+                        or Direct-SCAL. Greedy K=0, context 4096. One file per prompt.
+                        Use distinct prompts and exclude captures from timing runs.
   --q4-resume-prefill <dir>  With --q4-direct, restore matching prompt and checkpoint
                         state. Use only trusted local files. The head runs again.
   --max-new <N>         Maximum tokens to generate (default: 64)

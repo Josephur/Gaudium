@@ -1131,8 +1131,9 @@ fn print_usage() {
          \x20                       rows, full logit digests and argmax IDs for --q4-v5-readout.\n\
          \x20                       One greedy request with --max-new 1..128. Exclude capture\n\
          \x20                       runs from timings. Never publish or commit these files.\n\
-         \x20 --q4-save-prefill <new-dir>  Save private BF16 Qwen4-35B-A3B Wave MME text state for\n\
-         \x20                       local decode comparisons, K=0, context 4096. One file per prompt.\n\
+         \x20 --q4-save-prefill <new-dir>  Save private BF16 Qwen4-35B-A3B prompt state from Wave\n\
+         \x20                       or Direct-SCAL. Greedy K=0, context 4096. One file per prompt.\n\
+         \x20                       Use distinct prompts and exclude captures from timing runs.\n\
          \x20 --q4-resume-prefill <dir>  With --q4-direct, restore matching prompt and checkpoint\n\
          \x20                       state. Use only trusted local files. The head runs again.\n\
          \x20 --max-new <N>         Maximum tokens to generate (default: 64)\n\
@@ -1889,14 +1890,18 @@ fn check_direct_options(
     let direct = flags.contains(&"--q4-direct");
     let save = flags.contains(&"--q4-save-prefill");
     let resume = flags.contains(&"--q4-resume-prefill");
-    if (save && direct) || (resume && !direct) {
-        return Err("save prefill on Synapse, resume it with --q4-direct".into());
+    if (save && resume) || (resume && !direct) {
+        return Err("restore prefill with --q4-direct in a separate run from saving".into());
+    }
+    if save && (temperature != 0.0 || flags.contains(&"--q4-save-readout")) {
+        return Err("saving prefill requires a separate greedy request without a readout capture".into());
     }
     for &name in flags {
         match name {
             "--q4-direct-g2r1" | "--q4-direct-plan" | "--q4-direct-nic" | "--q4-save-readout" if direct => {}
-            "--seed" | "--top-p" | "--top-k" | "--min-p" | "--sampling" if direct => {}
-            "--cache-dir" | "--no-cache" | "--prefill" | "--ple-tier" if save => {}
+            "--seed" if direct || save => {}
+            "--top-p" | "--top-k" | "--min-p" | "--sampling" if direct && !save => {}
+            "--cache-dir" | "--no-cache" | "--prefill" | "--ple-tier" if save && !direct => {}
             "--q4-save-prefill"
             | "--q4-resume-prefill"
             | "--generate"
@@ -5873,9 +5878,17 @@ mod tests {
         let save = "--q4-save-prefill";
         let resume = "--q4-resume-prefill";
         let direct = "--q4-direct";
-        for flag in ["--seed", "--top-p", "--top-k", "--min-p", "--sampling"] {
+        assert!(check(&[direct, "--seed"], 0.65, Bf16, 4096).is_ok());
+        assert!(check(&[save, "--seed"], 0., Bf16, 4096).is_ok());
+        assert!(check(&[direct, save, "--seed"], 0., Bf16, 4096).is_ok());
+        assert!(check(&[direct, save], 0.65, Bf16, 4096).is_err());
+        assert!(check(&[direct, save, resume], 0., Bf16, 4096).is_err());
+        assert!(check(&[direct, save, "--q4-save-readout"], 0., Bf16, 4096).is_err());
+        assert!(check(&[direct, save, "--prefill"], 0., Bf16, 4096).is_err());
+        for flag in ["--top-p", "--top-k", "--min-p", "--sampling"] {
             assert!(check(&[direct, flag], 0.65, Bf16, 4096).is_ok());
             assert!(check(&[save, flag], 0., Bf16, 4096).is_err());
+            assert!(check(&[direct, save, flag], 0., Bf16, 4096).is_err());
         }
         assert!(check(&[direct], f32::NAN, Bf16, 4096).is_err());
         assert!(check(&[direct], -0.2, Bf16, 4096).is_err());
@@ -5893,7 +5906,6 @@ mod tests {
             assert!(check(&[save, selector], 0., Bf16, 4096).is_err());
         }
         for incompatible in [
-            [direct, save],
             [save, resume],
             [resume, "--prompt"],
             [direct, "--prefill"],

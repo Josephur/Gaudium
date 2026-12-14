@@ -172,6 +172,27 @@ fn malformed_or_nonfinite_state_never_reaches_an_upload() {
         data
     };
     let good = encode(0x3f80, 1.0);
+    let save = |state: f32| {
+        archive.save_state(&prompt, |name, offset, dst| {
+            assert_eq!(offset, 0);
+            match name {
+                "row" => dst.copy_from_slice(&0x3f80u16.to_le_bytes()),
+                "state" => dst.copy_from_slice(&state.to_le_bytes()),
+                _ => panic!("unexpected field"),
+            }
+            Ok(())
+        })
+    };
+    assert!(save(f32::NAN).is_err());
+    assert!(!path.exists());
+    assert!(archive
+        .save_state(&prompt, |_, _, _| Err("read failed".into()))
+        .is_err());
+    assert!(!path.exists());
+    save(1.0).unwrap();
+    assert!(save(2.0).is_err());
+    assert_eq!(fs::read(&path).unwrap(), good);
+    assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
     let mut bad_header = good.clone();
     bad_header[0] ^= 1;
     let mut bad_state = good.clone();

@@ -295,29 +295,44 @@ impl Archive {
         parity: bool,
         last: u64,
     ) -> Result<()> {
-        let (path, mut data, size) = self.layout(prompt)?;
         engine.sync()?;
-        data.reserve_exact(size + 32);
-        for f in &self.fields {
-            let address = if matches!(f.kind, Kind::Last) {
+        self.save_state(prompt, |name, offset, dst| {
+            let address = if name == RESIDUAL {
                 last
             } else {
                 engine
                     .addrs
-                    .get(&f.name, parity)
-                    .ok_or_else(|| format!("missing prompt buffer {}", f.name))?
+                    .get(name, parity)
+                    .ok_or_else(|| format!("missing prompt buffer {name}"))?
             };
+            let src = address
+                .checked_add(offset as u64)
+                .ok_or("prompt address overflow")?;
+            engine
+                .dev
+                .copy_d2h_sync(src, dst)
+                .map_err(|e| e.to_string().into())
+        })
+    }
+
+    /// A Wave address and a Direct binding describe the same logical field.
+    /// Only packed live rows enter the private, checkpoint-bound file.
+    pub(super) fn save_state(
+        &self,
+        prompt: &[i32],
+        mut read: impl FnMut(&str, usize, &mut [u8]) -> Result<()>,
+    ) -> Result<()> {
+        let (path, mut data, size) = self.layout(prompt)?;
+        data.reserve_exact(size + 32);
+        for f in &self.fields {
             let start = data.len();
             f.pack(prompt.len(), &mut data, |offset, dst| {
-                let src = address
-                    .checked_add(offset as u64)
-                    .ok_or("prompt address overflow")?;
-                engine
-                    .dev
-                    .copy_d2h_sync(src, dst)
-                    .map_err(|e| e.to_string().into())
+                read(&f.name, offset, dst)
             })?;
             f.validate(&data[start..])?;
+        }
+        if data.len() != MAGIC.len() + 32 + size {
+            return Err("incomplete prefill export".into());
         }
         let mut digest = Sha256::new();
         digest.update(&data);
