@@ -27,7 +27,7 @@ pub(super) struct Program {
     pub scalars: &'static [u32],
     pub space: g2cf_exec::tpc::IndexSpace,
 }
-pub use decode::{load, load_with_options};
+pub use decode::{load, load_with_options, validate_sampler};
 pub use experts::{replay_dag, replay_experts};
 pub use hot::{replay_hc, replay_hot};
 pub use options::Options;

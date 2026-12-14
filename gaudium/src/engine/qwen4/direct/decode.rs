@@ -40,6 +40,20 @@ const SHARED: u64 = 48 << 20;
 const VOCAB: u64 = 248_320;
 const HIDDEN: usize = 2048;
 
+/// Reject unusable sampler settings before loading the model or starting a
+/// request. The BF16 logits readout uses the same sampler as Wave.
+pub fn validate_sampler(p: &GenParams) -> Reply<()> {
+    if !p.temperature.is_finite()
+        || p.temperature < 0.0
+        || (p.temperature > 0.0 && !p.temperature.recip().is_finite())
+        || !(0.0..=1.0).contains(&p.top_p)
+        || !(0.0..=1.0).contains(&p.min_p)
+    {
+        return Err("invalid Direct sampler temperature, top_p or min_p".into());
+    }
+    Ok(())
+}
+
 enum Event {
     Token(i32),
     Complete(Box<GenReport>),

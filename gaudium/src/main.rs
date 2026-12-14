@@ -1092,7 +1092,9 @@ fn print_usage() {
          \x20 --no-think            Disable thinking block (with --chat)\n\
          \x20 --system <text>       System prompt (with --chat)\n\
          \x20 --q4-direct <H6>      Experimental --generate only, Linux x86-64. Qwen4-35B-A3B BF16,\n\
-         \x20                       greedy K=0 text, one lane, --max-ctx 4096 (3968 usable tokens).\n\
+         \x20                       K=0 text, one lane, --max-ctx 4096 (3968 usable tokens).\n\
+         \x20                       Greedy uses the card argmax. Positive temperatures use the\n\
+         \x20                       host sampler with --seed, --top-k, --top-p and --min-p.\n\
          \x20                       Requires gaudi-card, verified H6 and the Compact MME SCAL patch.\n\
          \x20                       Start with --generate and omit Synapse and firmware flags.\n\
          \x20                       --profile-steps counts rows here. Its TSV gives host times and\n\
@@ -1872,6 +1874,7 @@ fn check_direct_options(
     for &name in flags {
         match name {
             "--q4-direct-g2r1" | "--q4-direct-plan" if direct => {}
+            "--seed" | "--top-p" | "--top-k" | "--min-p" | "--sampling" if direct => {}
             "--cache-dir" | "--no-cache" | "--prefill" | "--ple-tier" if save => {}
             "--q4-save-prefill"
             | "--q4-resume-prefill"
@@ -1903,12 +1906,14 @@ fn check_direct_options(
             _ => return Err(format!("Qwen4 direct comparison does not support {name}")),
         }
     }
-    if temperature != 0.0
+    if !temperature.is_finite()
+        || temperature < 0.0
+        || (!direct && temperature != 0.0)
         || !matches!(precision, WeightPrecision::Bf16 | WeightPrecision::Auto)
         || ctx != KV_CHUNK
     {
         return Err(
-            "Qwen4 direct comparison requires greedy BF16 text generation at context 4096".into(),
+            "Qwen4 direct comparison requires BF16 text at context 4096, a finite nonnegative temperature, and greedy sampling when saving prefill".into(),
         );
     }
     Ok(())
@@ -2530,6 +2535,14 @@ fn run_generate(args: &[String]) -> Result<(), String> {
             );
         }
         check_direct_options(&generation_flags, params.temperature, precision, max_ctx)?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if direct_h6.is_some() {
+            use gaudium::engine::qwen4::direct::validate_sampler;
+            validate_sampler(&params)?;
+            for raw in &samplings {
+                validate_sampler(&parse_sampling(raw, &params)?)?;
+            }
+        }
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -5761,6 +5774,12 @@ mod tests {
         let save = "--q4-save-prefill";
         let resume = "--q4-resume-prefill";
         let direct = "--q4-direct";
+        for flag in ["--seed", "--top-p", "--top-k", "--min-p", "--sampling"] {
+            assert!(check(&[direct, flag], 0.65, Bf16, 4096).is_ok());
+            assert!(check(&[save, flag], 0., Bf16, 4096).is_err());
+        }
+        assert!(check(&[direct], f32::NAN, Bf16, 4096).is_err());
+        assert!(check(&[direct], -0.2, Bf16, 4096).is_err());
         assert!(check(
             &[save, "--prefill", "--ple-tier", "--cache-dir"],
             0.,

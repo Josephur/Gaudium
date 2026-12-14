@@ -2,6 +2,7 @@
 //! prediction head runs only on the last prompt row and generated rows.
 use super::super::resident::{GROUPS, LAYERS, STOCK_WDS, WIDTH};
 use super::*;
+use crate::engine::qwen4::pick::Picker;
 use crate::{core::budget::SequenceBudget, engine::qwen4_ple::PleContext};
 use g2cf_exec::runtime::dag::RunReport;
 
@@ -20,16 +21,15 @@ pub(super) fn admit(prompt: &[i32], p: &GenParams) -> Reply<SequenceBudget> {
     {
         return Err("direct Qwen4 needs nonempty input and token IDs in 0..248320".into());
     }
-    if p.temperature != 0.0
-        || p.host_picked()
-        || p.spec_k.is_some()
+    if p.spec_k.is_some()
         || p.force_draft_k.is_some()
         || p.insight.is_some()
         || p.steer.is_some()
         || p.ghost.is_some()
     {
-        return Err("direct Qwen4 supports greedy BF16 K=0 text only".into());
+        return Err("direct Qwen4 supports BF16 K=0 text without step taps".into());
     }
+    super::validate_sampler(p)?;
     SequenceBudget::admit(prompt.len() as u64, Some(p.max_new), KV_CHUNK)
         .map_err(|e| format!("direct Qwen4 sequence budget: {e:?}"))
 }
@@ -179,6 +179,7 @@ impl Model<'_> {
         session: &mut DagSession,
         params: &GenParams,
         report: &mut GenReport,
+        picker: &mut Picker,
     ) -> Result<i32> {
         let token = self.row("tokens")?.read(session)?;
         let predicted = i32::from_le_bytes(token.try_into().map_err(|_| "invalid argmax output")?);
@@ -188,43 +189,54 @@ impl Model<'_> {
         let pos = report.generated_tokens.len();
         let forced = params.force_tokens.as_ref().and_then(|f| f.get(pos));
         let trace = forced.is_some() && self.verbose;
-        let row = if params.logprobs.is_some() || params.sample_check || forced.is_some() {
-            let raw = self.row("logits")?.read(session)?;
-            if raw.len() != VOCAB as usize * 2 {
-                return Err("invalid direct logits extent".into());
-            }
-            super::super::finite(&[&raw])?;
-            let values: Vec<_> = raw
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .copied()
-                .map(u16::from_le_bytes)
-                .collect();
-            if params.sample_check {
-                let mut top = 0;
-                for (i, &v) in values.iter().enumerate().skip(1) {
-                    if crate::fp8::bf16_to_f32(v) > crate::fp8::bf16_to_f32(values[top]) {
-                        top = i;
+        let sample = params.temperature > 0.0 || params.host_picked();
+        let mut row =
+            if sample || params.logprobs.is_some() || params.sample_check || forced.is_some() {
+                let raw = self.row("logits")?.read(session)?;
+                if raw.len() != VOCAB as usize * 2 {
+                    return Err("invalid direct logits extent".into());
+                }
+                super::super::finite(&[&raw])?;
+                let values: Vec<_> = raw
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u16::from_le_bytes)
+                    .collect();
+                if params.sample_check {
+                    let mut top = 0;
+                    for (i, &v) in values.iter().enumerate().skip(1) {
+                        if crate::fp8::bf16_to_f32(v) > crate::fp8::bf16_to_f32(values[top]) {
+                            top = i;
+                        }
+                    }
+                    report.sample_check_rows += 1;
+                    if top != predicted as usize {
+                        return Err(format!(
+                            "direct argmax disagrees at row {pos}: card {predicted}, host {top}"
+                        )
+                        .into());
                     }
                 }
-                report.sample_check_rows += 1;
-                if top != predicted as usize {
-                    return Err(format!(
-                        "direct argmax disagrees at row {pos}: card {predicted}, host {top}"
-                    )
-                    .into());
-                }
-            }
-            Some(values)
+                Some(values)
+            } else {
+                None
+            };
+        // Check the device argmax against the original row before applying
+        // any mask. The same input row keys the Wave and Direct samplers.
+        let picked = if sample {
+            let input = report.prompt_tokens + pos - 1;
+            let values = row.as_deref_mut().ok_or("missing Direct sampling row")?;
+            picker.pick(params, values, input as u64)?
         } else {
-            None
+            predicted
         };
         Ok(super::super::super::record_pick(
             params,
             VOCAB,
             pos,
-            predicted,
+            picked,
             row.as_deref(),
             &mut report.forks,
             trace,
@@ -239,9 +251,14 @@ impl Model<'_> {
         request: u64,
     ) -> Result<GenReport> {
         let mut budget = admit(&r.prompt, &r.params)?;
+        let mut picker = Picker::begin(&r.params, r.prompt.len());
         let mut report = GenReport {
             prompt_tokens: r.prompt.len(),
-            method: "K=0 BF16 Direct-SCAL greedy".into(),
+            method: if r.params.host_picked() || r.params.temperature > 0.0 {
+                format!("K=0 BF16 Direct-SCAL host T={:.2}", r.params.temperature)
+            } else {
+                "K=0 BF16 Direct-SCAL greedy".into()
+            },
             ..Default::default()
         };
         if self.resume.is_some() {
@@ -306,7 +323,7 @@ impl Model<'_> {
                 self.step(session, &mut ctx, position, id, true, &mut decode)
                     .map_err(|e| format!("direct decode {position}: {e}"))?;
             }
-            let next = self.emit(session, &r.params, &mut report)?;
+            let next = self.emit(session, &r.params, &mut report, &mut picker)?;
             if decode_start.is_none() {
                 let now = Instant::now();
                 decode_start = Some(now);
@@ -381,6 +398,19 @@ mod tests {
         assert!(admit(&[0], &p).is_err());
         p.force_tokens = None;
         p.temperature = 0.5;
+        assert!(admit(&[0], &p).is_ok());
+        p.temperature = f32::NAN;
+        assert!(admit(&[0], &p).is_err());
+        p.temperature = -1.0;
+        assert!(admit(&[0], &p).is_err());
+        p.temperature = 1.0;
+        p.top_p = 1.01;
+        assert!(admit(&[0], &p).is_err());
+        p.top_p = 0.9;
+        p.min_p = -0.01;
+        assert!(admit(&[0], &p).is_err());
+        p.min_p = 0.05;
+        p.spec_k = Some(1);
         assert!(admit(&[0], &p).is_err());
     }
 
