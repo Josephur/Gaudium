@@ -913,12 +913,12 @@ pub fn lane_verify(opts: &step_opts::StepOpts, lanes: u64) -> step_opts::GdnVeri
 
 /// Whether the engine of `family`, served with `lanes` lanes, applies a request's sampling
 /// penalties, logit bias and structured output (`sampler_penalty` / `grammar`): the Qwen3 /
-/// Qwen3.5 / Qwen3.8 engine both single-stream and with lanes (`--parallel`), via its host-picked
+/// Qwen3.5 / Qwen3.8 and Qwen4-MoE engines both single-stream and with lanes, via the host-picked
 /// `K = 0` path. The server gates requests with `verified::pen_path_allowed` on this.
 pub fn applies_penalties(family: ModelFamily, _lanes: usize) -> bool {
     matches!(
         family,
-        ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe
+        ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe | ModelFamily::Qwen4Moe
     )
 }
 
@@ -1030,14 +1030,12 @@ pub struct BuildRequest<'a> {
 
 /// Engines that read every emitted token's logits row out for per-token log-probabilities
 /// (`GenParams::logprobs`): the Qwen3 / Qwen3.5 / Qwen3.8 engine (single-stream and in lanes)
-/// and the Qwen4-MoE engine served one request at a time. (Gemma 4 and Inkling 2 have no
-/// readout yet.)
-pub fn has_logprob_readout(family: ModelFamily, lanes: usize) -> bool {
-    match family {
-        ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe => true,
-        ModelFamily::Qwen4Moe => lanes <= 1,
-        _ => false,
-    }
+/// and Qwen4-MoE (single-stream and in lanes).
+pub fn has_logprob_readout(family: ModelFamily, _lanes: usize) -> bool {
+    matches!(
+        family,
+        ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe | ModelFamily::Qwen4Moe
+    )
 }
 
 /// Engines that can run one request without their drafter (`GenParams::non_speculative`, a
@@ -1308,16 +1306,13 @@ mod tests {
             ModelFamily::Qwen3,
             ModelFamily::Qwen35Dense,
             ModelFamily::Qwen35Moe,
+            ModelFamily::Qwen4Moe,
         ] {
             for lanes in [1, 2, 4, 16] {
                 assert!(applies_penalties(fam, lanes), "{fam:?} lanes={lanes}");
                 assert!(has_logprob_readout(fam, lanes), "{fam:?} lanes={lanes}");
             }
         }
-        assert!(!applies_penalties(ModelFamily::Qwen4Moe, 1));
-        assert!(!applies_penalties(ModelFamily::Qwen4Moe, 3));
-        assert!(has_logprob_readout(ModelFamily::Qwen4Moe, 1));
-        assert!(!has_logprob_readout(ModelFamily::Qwen4Moe, 3));
         for fam in [ModelFamily::Gemma4, ModelFamily::Inkling2] {
             for lanes in [1, 3] {
                 assert!(!applies_penalties(fam, lanes), "{fam:?} lanes={lanes}");

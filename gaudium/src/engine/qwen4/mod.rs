@@ -51,7 +51,7 @@ use crate::live_report::LiveReporter;
 use crate::tree::TreeCost;
 use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::safetensors::SafetensorsStore;
-use crate::sampler::{sample_row, SampleParams};
+use crate::sampler::SampleParams;
 use crate::synapse::device::{CompileSession, HbmArena, HpuDevice, PinnedBuf};
 use crate::synapse::ffi::SynapseApi;
 use crate::synapse::graph::{CompiledRecipe, GraphBuilder, PreparedLaunch};
@@ -66,6 +66,7 @@ pub mod direct;
 mod ple_storage;
 pub mod mtp;
 pub mod packer;
+mod pick;
 mod prof;
 use crate::engine::qwen4_ple_cache::Batch as PleBatch;
 mod readout;
@@ -4550,15 +4551,15 @@ impl Qwen4Engine {
         sample_settings(self.vocab, params)
     }
 
-    /// The token after the row whose logits the last launch wrote: the device argmax, or a host
-    /// sample of the logits at sequence position `seq_pos`. Also returns the logits row when it
-    /// was read.
-    pub(super) fn pick(
+    /// Select from the last completed row using device argmax or the request's host
+    /// sampler. Return the adjusted row when the host reads it.
+    fn pick(
         &mut self,
         params: &GenParams,
         seq_pos: u64,
+        picker: &mut pick::Picker,
     ) -> Result<(i32, Option<Vec<u16>>), String> {
-        if params.temperature <= 0.0 {
+        if params.temperature <= 0.0 && !params.host_picked() {
             let a = self.addrs.scratch("tokens")?;
             self.dev
                 .copy_d2h_pinned_sync(a, &mut self.stage_io, 4)
@@ -4566,14 +4567,13 @@ impl Qwen4Engine {
             let s = self.stage_io.as_slice();
             return Ok((i32::from_le_bytes([s[0], s[1], s[2], s[3]]), None));
         }
-        let bf16 = self.logits_row()?;
+        let mut bf16 = self.logits_row()?;
         // `--circuit-breaker`: every logits row the host reads is checked
         crate::circuit_breaker::check_row(self.breaker.as_deref(), &bf16, seq_pos)?;
-        let dev_sp = self.dev_params(params);
-        let token = sample_row(&bf16, &dev_sp, 0, seq_pos as u32, true).token as i32;
         if params.sample_check {
             self.check_row(&bf16, params.temperature)?;
         }
+        let token = picker.pick(params, &mut bf16, seq_pos)?;
         Ok((token, Some(bf16)))
     }
 
@@ -5564,7 +5564,7 @@ impl Qwen4Engine {
         let use_spec = crate::verified::q4_spec_path(
             crate::verified::spec_request_runs_drafter(
                 self.spec_rt.as_ref().is_some_and(|s| s.on),
-                params.non_speculative,
+                params.non_speculative || params.host_picked(),
             ) && crate::circuit_breaker::fast_paths_kept(),
             params.temperature <= 0.0,
             params.logprobs.is_some(),
@@ -5643,9 +5643,6 @@ impl Qwen4Engine {
                 self.vocab
             ));
         }
-        if !crate::verified::pen_path_allowed(params.host_picked(), false) {
-            return Err("sampling penalties, logit_bias and structured output are not applied by the Qwen4-MoE engine yet".into());
-        }
         if let Some(&bad) = params
             .force_tokens
             .iter()
@@ -5723,11 +5720,12 @@ impl Qwen4Engine {
         // the prompt's keys are in: the radar may summarise them
         insight::prefill_rows(self, insight::stream_lane(self), prompt_len);
         let mut forks = Vec::new();
+        let mut picker = pick::Picker::begin(params, prompt_ids.len());
         // a request with no tokens to emit (max_new 0) stops after the prefill
         let first = match budget.remaining() {
             0 => None,
             _ => {
-                let picked = self.pick(params, prompt_len - 1)?;
+                let picked = self.pick(params, prompt_len - 1, &mut picker)?;
                 Some(self.emit(params, 0, picked, &mut forks)?)
             }
         };
@@ -5797,9 +5795,10 @@ impl Qwen4Engine {
                 eprintln!("[gaudium] qwen4 {method} widths: {}", used.join(", "));
             }
         }
-        let fast_greedy_tok = (params.temperature <= 0.0 && params.logprobs.is_none())
-            .then(|| self.addrs.scratch("tokens"))
-            .transpose()?;
+        let fast_greedy_tok =
+            (params.temperature <= 0.0 && params.logprobs.is_none() && !params.host_picked())
+                .then(|| self.addrs.scratch("tokens"))
+                .transpose()?;
         let dec_ids_addr = self.addrs.scratch("ids")?;
         let dec_cur_addr = self.addrs.scratch("cursor")?;
         let dec_ple_addrs: Vec<u64> = match &self.ple {
@@ -5888,12 +5887,12 @@ impl Qwen4Engine {
             let picked = if nudges > 0 {
                 let mut p = params.clone();
                 p.temperature = crate::circuit_breaker::nudged(p.temperature, 1.0, nudges).0;
-                self.pick(&p, cursor)?
+                self.pick(&p, cursor, &mut picker)?
             } else if fast_greedy_tok.is_some() {
                 let s = self.stage_io.as_slice();
                 (i32::from_le_bytes([s[0], s[1], s[2], s[3]]), None)
             } else {
-                self.pick(params, cursor)?
+                self.pick(params, cursor, &mut picker)?
             };
             let next = self.emit(params, generated.len(), picked, &mut forks)?;
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

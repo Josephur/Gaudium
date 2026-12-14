@@ -3172,7 +3172,9 @@ pub fn build_q4_batched_decode_step_graph_mode(
         Some(xn) => append_hc_read_from_xn(&mut gb, xn, "F_hc_", "F_", hid, hc, lr, false, b),
         None => append_hc_read(&mut gb, r, "F_hc_", "F_", hid, hc, lr, false, b),
     };
-    let logits = crate::engine::lm_head::add_lm_head(&mut gb, spec, h_final, b, "logits", false);
+    // Only K=0 needs per-slot readout. The lane arena sizes this tensor for the
+    // largest admitted batch, even if it is the first recipe fetched lazily.
+    let logits = crate::engine::lm_head::add_lm_head(&mut gb, spec, h_final, b, "logits", true);
     let tokens = gb.add_persistent_tensor("tokens", SynDataType::Int32, &[1, b]);
     if sampled {
         let widths = vec![1u64; b as usize];

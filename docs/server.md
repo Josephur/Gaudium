@@ -79,6 +79,14 @@ waits in the card's turn queue while the server parks the resident model and loa
 or a PDF, inline, as a Files API `file_id`, or by URL through the MCP proxy's outbound rules). A PDF is
 reduced to its text layer (`server/documents.rs`).
 
+On Qwen4-MoE, a request with penalties, `logit_bias`, structured output, strict tools
+or `logprobs` runs at K = 0. Other lanes can keep using their drafter. Each request
+has its own generated-token counts and grammar. A masked request scores the adjusted
+logits, including the first token. Asking only for log probabilities preserves the
+sampler's chosen token. If a mask leaves no valid continuation, the request ends
+with an error and its lane is released. The batched K = 0 recipe reserves one BF16
+vocabulary row per slot and copies only requested rows back to the host.
+
 **Audio:** no served engine takes audio input yet, so an `input_audio` (or `audio`, `audio_url`) part is
 refused with a 400, and `/props` `modalities.audio` is false. The Web UI converts a clip to 16 kHz mono
 16-bit WAV before it sends it, for a model that offers audio.

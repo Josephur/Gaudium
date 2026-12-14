@@ -43,8 +43,8 @@ What the engine does today:
   MTP head or DFlash2), Qwen4 mixture-of-experts models (text and images, without a drafter or
   with their MTP head or DFlash2), Gemma 4 models (K = 0, `-assistant`, or text-only DFlash;
   media requests run exclusively, without cross-request prefix reuse), and Inkling 2 models
-  (text and images, without a drafter or with `--draft-model <id>=mtp`), for now. Multi-lane
-  loads also serve per-request sampling penalties, `logit_bias`, structured output / grammars,
+  (text and images, without a drafter or with `--draft-model <id>=mtp`), for now. Qwen lanes
+  also serve per-request sampling penalties, `logit_bias`, structured output / grammars,
   and per-token `logprobs` alongside speculative lanes on plain requests.
   On Qwen4 models a long prompt is prefilled tile by tile beside the other lanes: a lane that
   decodes keeps stepping (every busy lane gets the same share of the card). Of two prompts
