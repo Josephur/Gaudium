@@ -208,6 +208,18 @@ fn sample_settings(vocab: u64, params: &GenParams) -> crate::sampler::DevSampleP
     .to_dev(vocab)
 }
 
+/// A decode step is a token-producing launch after the prefill readout. The HTTP
+/// step count and throughput must use the same denominator as the live step feed.
+fn record_decode(report: &mut GenReport, steps: u64, tokens: u64, ms: f64) {
+    report.launches = steps;
+    report.decode_ms = ms;
+    if steps > 0 {
+        report.decode_tok_s = tokens as f64 / (ms / 1000.0).max(1e-9);
+        report.ms_per_step = ms / steps as f64;
+        report.tokens_per_launch = tokens as f64 / steps as f64;
+    }
+}
+
 /// Rank the unmodified vocabulary, resolving equal logits in token order.
 /// The raw card row must be finite before host penalties or grammar masks.
 fn sample_check_top(row: &[u16]) -> Result<(Vec<f32>, Vec<usize>), String> {
@@ -5880,7 +5892,7 @@ impl Qwen4Engine {
                 ..GenReport::default()
             });
         }
-        let (mut parity, tile_compile_ms, mut launches, cancelled, r_last) =
+        let (mut parity, tile_compile_ms, _prefill_launches, cancelled, r_last) =
             self.prefill(prompt_ids, &mut ctx, cancel, use_spec, vis_layout.as_ref())?;
         let compile_ms = vis_compile_ms + tile_compile_ms;
         let mut report = GenReport {
@@ -5891,7 +5903,6 @@ impl Qwen4Engine {
         };
         if cancelled {
             report.stopped_by_cancel = true;
-            report.launches = launches;
             return Ok(report);
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -5962,7 +5973,6 @@ impl Qwen4Engine {
                 },
             )?;
             steps = run.steps;
-            launches += run.steps + 1;
             emitted_tokens = generated.len() as u64 - 1;
             stopped_by_eos = run.stopped_by_eos;
             stopped_by_cancel = run.stopped_by_cancel;
@@ -6063,7 +6073,6 @@ impl Qwen4Engine {
             self.live.launch_submitted();
             self.sync()?;
             parity = crate::verified::q4_next_parity(parity);
-            launches += 1;
             steps += 1;
             // after a circuit breaker's nudge the host samples the row, hotter
             let nudges = self.breaker.as_ref().map_or(0, |b| b.nudges());
@@ -6107,13 +6116,7 @@ impl Qwen4Engine {
             p.end_phase(&self.dev, steps, false)?;
         }
         let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
-        report.decode_ms = decode_ms;
-        if steps > 0 {
-            report.decode_tok_s = emitted_tokens as f64 / (decode_ms / 1000.0).max(1e-9);
-            report.ms_per_step = decode_ms / steps as f64;
-            report.tokens_per_launch = emitted_tokens as f64 / steps as f64;
-        }
-        report.launches = launches;
+        record_decode(&mut report, steps, emitted_tokens, decode_ms);
         report.stopped_by_eos = stopped_by_eos;
         report.stopped_by_cancel = stopped_by_cancel;
         report.generated_tokens = generated;
@@ -6273,6 +6276,25 @@ mod tests {
             assert!(sample_check_top(&[0, invalid]).is_err());
         }
         assert!(sample_check_top(&[]).is_err());
+    }
+
+    #[test]
+    fn decode_report_counts_only_steps_after_the_first_token() {
+        for (steps, tokens) in [(0, 0), (95, 95), (32, 95)] {
+            let mut report = GenReport {
+                prompt_tokens: 1519,
+                ..GenReport::default()
+            };
+            record_decode(&mut report, steps, tokens, 500.0);
+            assert_eq!(report.launches, steps);
+            assert_eq!(report.decode_tok_s, tokens as f64 * 2.0);
+            assert_eq!(report.tokens_per_launch, tokens as f64 / steps.max(1) as f64);
+            if steps == 0 {
+                assert_eq!(report.ms_per_step, 0.0);
+            } else {
+                assert_eq!(report.ms_per_step, 500.0 / steps as f64);
+            }
+        }
     }
 
     #[test]
