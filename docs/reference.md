@@ -1131,7 +1131,9 @@ Generate options:
                         Use distinct prompts and exclude captures from timing runs.
   --q4-step-prefill     Compare Wave to Direct by running each text prompt token through
                         the full Wave decode graph. BF16 Qwen4-35B-A3B, K=0, context 4096.
-                        Optional with --q4-save-prefill. Slower than ordinary tiles.
+                        --generate can also save the state with --q4-save-prefill.
+                        --serve accepts one text lane without prefix reuse. Both use
+                        --mme-buckets-v2 and are slower than ordinary tiled prefill.
   --q4-resume-prefill <dir>  Restore matching BF16 text state on Wave MME or Direct-SCAL,
                         K=0, context 4096. Use only trusted local files. Both paths
                         rerun the prediction head. Exclude restores from prefill rates.

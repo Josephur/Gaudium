@@ -92,7 +92,7 @@ mod penalty_fields;
 mod proxy;
 mod recipe_prepare;
 mod direct;
-pub use direct::run_direct_server;
+pub use direct::{run_direct_server, run_step_server};
 pub use recipe_prepare::RecipePreparation;
 use recipe_prepare::{
     reclaim_recipe_staging, server_recipe_cache, spawn_idle_recipe_worker,
@@ -587,7 +587,7 @@ impl EventHub {
 }
 
 struct AppState {
-    direct: Option<direct::Direct>,
+    comparison: Option<direct::Comparison>,
     cfg: ServerConfig,
     models: Vec<RegisteredModel>,
     slot: Mutex<EngineSlot>,
@@ -1365,7 +1365,7 @@ impl AppState {
         prepare_cancelled: &dyn Fn() -> bool,
     ) -> Result<(), String> {
         self.ensure_loaded_using(target_idx, force_unpark, wait_cancelled, prepare_cancelled, |cfg| {
-            if let Some(direct) = &self.direct {
+            if let Some(direct::Comparison::Direct(direct)) = &self.comparison {
                 return direct.load(cfg);
             }
             match self.cfg.mock_engine {
@@ -1428,11 +1428,11 @@ impl AppState {
                 }
             }
             let op = self.card_op.lock().unwrap();
-            // The Direct lease ends with this process. A client or admin
+            // The comparison lease ends with this process. A client or admin
             // request waiting on the operation lock must not reopen the
             // device after shutdown has parked its owner.
-            if self.direct.is_some() && crate::signals::term_requested() {
-                return Err("Direct-SCAL server is shutting down".into());
+            if self.comparison.is_some() && crate::signals::term_requested() {
+                return Err("Qwen4 comparison server is shutting down".into());
             }
             if self.card.as_ref().map_or(true, |cq| cq.has_turn()) {
                 break op;
@@ -1531,6 +1531,7 @@ impl AppState {
         let m = &self.models[target_idx];
         let t0 = Instant::now();
         let (mut qcfg, drafter_dir) = engine_config_of(&self.cfg, &m.id, &m.dir, m.max_ctx);
+        qcfg.q4_step_prefill = matches!(self.comparison, Some(direct::Comparison::WaveSteps));
         qcfg.host_cache = self.host_cache.clone();
 
         // what this load leaves off of the features on the NIC cores (`nic::options::decide`)
@@ -2826,7 +2827,7 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
     run_server_with(cfg, None)
 }
 
-fn run_server_with(cfg: ServerConfig, direct: Option<direct::Direct>) -> Result<(), String> {
+fn run_server_with(cfg: ServerConfig, comparison: Option<direct::Comparison>) -> Result<(), String> {
     if cfg.models.is_empty() {
         return Err("at least one --model <dir> is required for --serve".into());
     }
@@ -3041,7 +3042,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
         let card_hbm = crate::media::probe::probe_hw_media()
             .map(|p| p.dram_size_bytes)
             .filter(|&b| b > 0);
-        if let Some(owner) = &direct {
+        if let Some(direct::Comparison::Direct(owner)) = &comparison {
             let planned = owner.resident_bytes;
             if let Some(capacity) = card_hbm.filter(|&n| n < planned) {
                 return Err(format!("Direct-SCAL needs {planned} HBM bytes, card has {capacity}"));
@@ -3089,7 +3090,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
     // several models, and fails the load of a server of one (`nic::options::decide`)
     crate::nic::options::set_several_models(serves_several_models(&cfg));
     let state = Arc::new(AppState {
-        direct,
+        comparison,
         cfg: cfg.clone(),
         models,
         slot: Mutex::new(EngineSlot {
@@ -3351,7 +3352,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
     if let Some(cq) = &state.card {
         cq.shutdown();
     }
-    if state.direct.is_some() {
+    if state.comparison.is_some() {
         released?;
     }
     Ok(())
@@ -6755,9 +6756,9 @@ fn run_prompt(
         seed: choices::choice_seed(seed, r as u64),
         logprobs: taps[r].clone(),
         insight: insight_tap.clone().filter(|_| r == 0),
-        // Direct NIC discovery has no steering transport. An actual steering
+        // Neither comparison owner exposes steering. An actual steering
         // request was rejected by steer_ask before loading the engine.
-        steer: state.direct.is_none().then(|| steer[r].clone()),
+        steer: state.comparison.is_none().then(|| steer[r].clone()),
         ..params.clone()
     };
 

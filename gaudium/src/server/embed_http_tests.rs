@@ -212,7 +212,7 @@ fn build_embed_harness(
 
     let n = reg.len();
     let state = Arc::new(AppState {
-        direct: None,
+        comparison: None,
         cfg,
         models: reg,
         slot: Mutex::new(EngineSlot {

@@ -1,8 +1,13 @@
-//! A single externally leased Qwen4 owner behind the ordinary HTTP server.
+//! Matched externally leased Qwen4 owners behind the ordinary HTTP server.
 //! All requests use the same admission, tokenizer, queue and response code.
 use super::{GenEngine, Qwen3Config, ServerConfig, KV_CHUNK};
 use crate::engine::fp8_graph::WeightPrecision;
 use std::path::PathBuf;
+
+pub(super) enum Comparison {
+    Direct(Direct),
+    WaveSteps,
+}
 
 pub(super) struct Direct {
     h6: PathBuf,
@@ -34,15 +39,11 @@ impl Direct {
 }
 
 // Keep endpoint options shared. A hardware, model or recipe switch needs
-// explicit support before a Direct process may accept it.
-fn allowed(flag: &str) -> bool {
+// explicit support before either comparison process may accept it.
+fn shared(flag: &str) -> bool {
     matches!(
         flag,
         "--serve"
-            | "--q4-direct"
-            | "--q4-direct-g2r1"
-            | "--q4-direct-plan"
-            | "--q4-direct-nic"
             | "--host"
             | "--port"
             | "--model"
@@ -91,23 +92,32 @@ fn allowed(flag: &str) -> bool {
     )
 }
 
-/// Run a single Qwen4 text server inside an existing external card lease.
-pub fn run_direct_server(
-    mut cfg: ServerConfig,
+fn allowed(flag: &str) -> bool {
+    shared(flag)
+        || matches!(
+            flag,
+            "--q4-direct" | "--q4-direct-g2r1" | "--q4-direct-plan" | "--q4-direct-nic"
+        )
+}
+
+fn allowed_step(flag: &str) -> bool {
+    shared(flag) || matches!(flag, "--q4-step-prefill" | "--cache-dir")
+}
+
+fn check_server(
+    cfg: &ServerConfig,
     flags: &[&str],
-    h6: PathBuf,
-    nic: Option<PathBuf>,
-    reader: Option<&str>,
-    schedule: Option<&str>,
+    mode: &str,
+    supports: fn(&str) -> bool,
 ) -> Result<(), String> {
     if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        return Err("--q4-direct requires Linux x86-64".into());
+        return Err(format!("{mode} requires Linux x86-64"));
     }
-    if let Some(flag) = flags.iter().find(|f| !allowed(f)) {
-        return Err(format!("--serve --q4-direct does not support {flag}"));
+    if let Some(flag) = flags.iter().find(|f| !supports(f)) {
+        return Err(format!("--serve {mode} does not support {flag}"));
     }
     let [model] = cfg.models.as_slice() else {
-        return Err("--serve --q4-direct requires one Qwen4-35B-A3B model".into());
+        return Err(format!("--serve {mode} requires one Qwen4-35B-A3B model"));
     };
     if cfg.max_ctx != KV_CHUNK
         || cfg.parallel != 1
@@ -128,11 +138,60 @@ pub fn run_direct_server(
                 )
         })
     {
-        return Err(
-            "--serve --q4-direct requires BF16, K=0, one lane, context 4096 and an external lease"
-                .into(),
-        );
+        return Err(format!(
+            "--serve {mode} requires BF16, K=0, one lane, context 4096 and an external lease"
+        ));
     }
+    Ok(())
+}
+
+fn text_only(cfg: &mut ServerConfig) {
+    cfg.vision = false;
+    // Opening the hardware codec would also load libSynapse in a Direct owner.
+    cfg.vdec.mode = crate::verified::VdecMode::VdecModeCpu;
+    cfg.vdec.hbm_bps = 0;
+    cfg.cache_ram_bytes = Some(0);
+    cfg.prefix_slots = 0;
+    cfg.recipe_preparation = super::RecipePreparation::OnDemand;
+}
+
+/// Use the ordinary Wave engine, running its K=0 graph on every prompt row.
+/// Disable all prefix reuse so each request can be compared with Direct-SCAL.
+pub fn run_step_server(mut cfg: ServerConfig, flags: &[&str]) -> Result<(), String> {
+    check_server(&cfg, flags, "--q4-step-prefill", allowed_step)?;
+    if !crate::mme::start::started().is_some_and(|s| s.is_v2() && s.buckets_requested) {
+        return Err("--serve --q4-step-prefill requires --mme-firmware and --mme-buckets-v2".into());
+    }
+    let model = &cfg.models[0];
+    let spec = crate::engine::model_spec(&model.dir)?;
+    if !crate::engine::mme_moe::v2_model(&spec) || spec.fp8_quantized {
+        return Err("--serve --q4-step-prefill requires the Qwen4-35B-A3B BF16 checkpoint".into());
+    }
+    let id = Some(model.id.as_str());
+    let patches = crate::weight_patch::options();
+    let nic = crate::nic::options::get();
+    if patches.for_model(id).is_some()
+        || !patches.live_for(&model.id).is_empty()
+        || nic.probes_for(id).is_some()
+        || nic.steer_for(id).is_some()
+    {
+        return Err("--q4-step-prefill requires unmodified weights and no probes or steering".into());
+    }
+    text_only(&mut cfg);
+    super::run_server_with(cfg, Some(Comparison::WaveSteps))
+}
+
+/// Run a single Qwen4 text server inside an existing external card lease.
+pub fn run_direct_server(
+    mut cfg: ServerConfig,
+    flags: &[&str],
+    h6: PathBuf,
+    nic: Option<PathBuf>,
+    reader: Option<&str>,
+    schedule: Option<&str>,
+) -> Result<(), String> {
+    check_server(&cfg, flags, "--q4-direct", allowed)?;
+    let model = &cfg.models[0];
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let options = crate::engine::qwen4::direct::Options::parse(reader, schedule)?;
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -162,19 +221,34 @@ pub fn run_direct_server(
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         resident_bytes: 0,
     };
-    cfg.vision = false;
-    // Even opening the codec library maps libSynapse.so. Direct text
-    // serving must not initialize the hardware video decoder.
-    cfg.vdec.mode = crate::verified::VdecMode::VdecModeCpu;
-    cfg.vdec.hbm_bps = 0;
+    text_only(&mut cfg);
     cfg.no_cache = true;
-    cfg.cache_ram_bytes = Some(0);
-    cfg.recipe_preparation = super::RecipePreparation::OnDemand;
-    super::run_server_with(cfg, Some(owner))
+    super::run_server_with(cfg, Some(Comparison::Direct(owner)))
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn one_row_wave_uses_its_own_recipes_and_no_direct_controls() {
+        for flag in ["--q4-step-prefill", "--cache-dir"] {
+            assert!(super::allowed_step(flag));
+            assert!(!super::allowed(flag));
+        }
+        for flag in [
+            "--q4-direct",
+            "--q4-direct-g2r1",
+            "--q4-direct-plan",
+            "--q4-direct-nic",
+            "--prefix-cache",
+            "--turn-prefill",
+            "--draft-model",
+            "--build-cache",
+            "--model-vision",
+        ] {
+            assert!(!super::allowed_step(flag));
+        }
+    }
+
     #[test]
     fn direct_options_reject_unwired_modes() {
         for f in [

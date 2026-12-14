@@ -188,6 +188,32 @@ finishes the active program before honoring a stop. The stock expert
 replays call SCAL directly through function pointers and restore the
 handlers after those calls. The SDK manages the higher-level sessions.
 
+#### Compare the two HTTP paths
+
+After the Direct server has closed and released its lease, start a Wave
+server under a new lease with the same model alias, tokenizer and serving
+options. Use a fresh environment without Direct's SCAL overrides. Select
+the same MME image and leave the NICs on stock for the first comparison.
+
+```sh
+gaudium --no-comm-layer --mme-firmware "$MME" --mme-buckets-v2 \
+  --serve --q4-step-prefill --model "q4=$MODEL" --kernels "$KERNELS" \
+  --max-ctx 4096 --host 127.0.0.1 --port "$PORT" --no-vision
+```
+
+This diagnostic uses the full Wave decode graph for every prompt token.
+Both servers start each request from scratch, serialize queued clients and
+use one BF16 text model with no drafter. The Wave process may use its
+recipe cache. Prefix reuse, steering, probes and weight patches are
+unavailable during the comparison.
+
+Request `gaudium_return_tokens` on both servers. Compare every choice,
+including tools and constrained replies. Check the final stream event
+against its saved response and count the token list once. For seeded
+sampling, repeat a seed after an intervening request. Compare log
+probabilities and the text-only response formats separately. Remove
+`--q4-step-prefill` to restore full-speed tiled Wave prefill.
+
 ### Read-only NIC discovery on Direct-SCAL
 
 This opt-in path uses the SDK's stock scheduler. It authenticates the

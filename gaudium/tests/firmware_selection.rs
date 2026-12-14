@@ -5,7 +5,7 @@ use std::process::Command;
 
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn direct_serving_rejects_incompatible_options_before_model_or_card_access() {
+fn comparison_servers_reject_incompatible_options_before_model_or_card_access() {
     let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
         .args([
             "--mme-firmware",
@@ -20,6 +20,38 @@ fn direct_serving_rejects_incompatible_options_before_model_or_card_access() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("without global runtime options"));
 
     for (args, message) in [
+        (
+            vec!["--q4-direct", "x", "--q4-step-prefill"],
+            "does not support --q4-step-prefill",
+        ),
+        (
+            vec!["--q4-step-prefill", "--q4-step-prefill"],
+            "duplicate --q4-step-prefill",
+        ),
+        (
+            vec!["--q4-step-prefill", "--parallel", "2"],
+            "one lane",
+        ),
+        (
+            vec!["--q4-step-prefill", "--max-ctx", "8192"],
+            "context 4096",
+        ),
+        (
+            vec!["--q4-step-prefill", "--draft-model", "test=mtp"],
+            "does not support --draft-model",
+        ),
+        (
+            vec!["--q4-step-prefill", "--precision", "test=fp8"],
+            "requires BF16",
+        ),
+        (
+            vec!["--q4-step-prefill", "--model", "other=elsewhere"],
+            "requires one Qwen4",
+        ),
+        (
+            vec!["--q4-step-prefill"],
+            "requires --mme-firmware and --mme-buckets-v2",
+        ),
         (
             vec!["--q4-direct-nic", "/unused"],
             "server options require --q4-direct",

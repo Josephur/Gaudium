@@ -1136,7 +1136,9 @@ fn print_usage() {
          \x20                       Use distinct prompts and exclude captures from timing runs.\n\
          \x20 --q4-step-prefill     Compare Wave to Direct by running each text prompt token through\n\
          \x20                       the full Wave decode graph. BF16 Qwen4-35B-A3B, K=0, context 4096.\n\
-         \x20                       Optional with --q4-save-prefill. Slower than ordinary tiles.\n\
+         \x20                       --generate can also save the state with --q4-save-prefill.\n\
+         \x20                       --serve accepts one text lane without prefix reuse. Both use\n\
+         \x20                       --mme-buckets-v2 and are slower than ordinary tiled prefill.\n\
          \x20 --q4-resume-prefill <dir>  Restore matching BF16 text state on Wave MME or Direct-SCAL,\n\
          \x20                       K=0, context 4096. Use only trusted local files. Both paths\n\
          \x20                       rerun the prediction head. Exclude restores from prefill rates.\n\
@@ -4266,6 +4268,7 @@ fn run_make_cert(args: &[String]) -> Result<(), String> {
 }
 
 fn run_serve(args: &[String]) -> Result<(), String> {
+    let mut step_prefill = false;
     let mut direct_h6 = None;
     let mut direct_nic = None;
     let mut direct_reader = None;
@@ -4386,6 +4389,11 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         serve_flags.push(flag);
         match flag {
             "--serve" => {}
+            "--q4-step-prefill" => {
+                if std::mem::replace(&mut step_prefill, true) {
+                    return Err("duplicate --q4-step-prefill".into());
+                }
+            }
             "--q4-direct" | "--q4-direct-nic" | "--q4-direct-plan" | "--q4-direct-g2r1" => {
                 let slot = match flag {
                     "--q4-direct" => &mut direct_h6,
@@ -5191,6 +5199,9 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             cfg, &serve_flags, PathBuf::from(h6), direct_nic.map(PathBuf::from),
             direct_reader.as_deref(), direct_plan.as_deref(),
         );
+    }
+    if step_prefill {
+        return gaudium::server::run_step_server(cfg, &serve_flags);
     }
     // `--serve ... --build-cache`: compile the served models' recipes without the card, then exit
     if build_cache {
