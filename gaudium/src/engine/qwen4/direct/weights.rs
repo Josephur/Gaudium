@@ -141,7 +141,7 @@ fn expert_bank<'a>(store: &'a SafetensorsStore, spec: &ModelSpec, name: &str) ->
 // Same permutation as Tile::pack for one unpaired N slice. Group eight
 // source rows so each strided store writes sixteen adjacent bytes.
 // TODO(rusty-bends-overhaul): The transpose preserves every BF16 bit and never crosses an N slice.
-fn transpose(src: &[u8], dst: &mut [u8], k: usize, n: usize) -> Result<()> {
+pub(super) fn transpose(src: &[u8], dst: &mut [u8], k: usize, n: usize) -> Result<()> {
     if k == 0
         || n == 0
         || !n.is_multiple_of(8)

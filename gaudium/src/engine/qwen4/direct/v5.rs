@@ -2,6 +2,7 @@
 //! Two Compact trains select the eight gathered weights. The scheduler
 //! orders both TPC joins and publishes a word of the final sum via eDMA.
 //! Every device address belongs to this owner, including SRAM when selected.
+pub(super) mod head;
 use super::{
     combine::{self, Reduction},
     device::Lease,

@@ -27,11 +27,12 @@ pub(super) struct Program {
     pub scalars: &'static [u32],
     pub space: g2cf_exec::tpc::IndexSpace,
 }
-pub use decode::{load, load_with_options, validate_sampler};
+pub use decode::{load, load_with_options, load_with_readout, validate_sampler};
 pub use experts::{replay_dag, replay_experts};
 pub use hot::{replay_hc, replay_hot};
 pub use options::Options;
 pub use v5::replay_v5_experts;
+pub use v5::head::replay_v5_readout;
 pub mod planner;
 
 use crate::synapse::recipe_cache::sha256_hex;
@@ -101,7 +102,7 @@ pub(crate) fn write_capture(path: &Path, parts: [&[u8]; 7]) -> Result<(), String
 
 fn save_private(path: &Path, magic: &[u8; 8], payload: &[u8], what: &str) -> Result<(), String> {
     let hash = sha256_hex(payload);
-    // The capture contains original checkpoint bytes and a prompt-derived activation.
+    // Captures contain prompt-derived activations and may include checkpoint bytes.
     let mut file = OpenOptions::new()
         .create_new(true)
         .write(true)

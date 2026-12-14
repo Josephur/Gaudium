@@ -100,6 +100,10 @@ Usage:
                                             the separate V5 scheduler. Requires a lease,
                                             combined.json and the matching four-image
                                             V5 Compact or V5 SRAM B set. Never uses G2R1.
+  gaudium --q4-v5-readout <capture> <model> <kernels>
+                                            Verify full BF16 output rows and greedy IDs
+                                            with a separate V5 Compact lease and the
+                                            same checkpoint as --q4-save-readout.
   gaudium --q4-direct-hot <capture> <model>
                                             Check Qwen4 projections and attention from
                                             a capture with the same checkpoint and lease.
@@ -1105,6 +1109,10 @@ Generate options:
                         cannot resume a saved prefill. With reports, windowed and
                         tpc-trains stream each program up to the available credits.
                         Rows selected by --profile-steps use the traced submission.
+  --q4-save-readout <new-file>  With --q4-direct-plan token, save private hidden
+                        rows, full logit digests and argmax IDs for --q4-v5-readout.
+                        One greedy request with --max-new 1..128. Exclude capture
+                        runs from timings. Never publish or commit these files.
   --q4-save-prefill <new-dir>  Save private BF16 Qwen4-35B-A3B Wave MME text state for
                         local decode comparisons, K=0, context 4096. One file per prompt.
   --q4-resume-prefill <dir>  With --q4-direct, restore matching prompt and checkpoint

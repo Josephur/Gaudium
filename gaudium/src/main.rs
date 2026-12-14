@@ -105,6 +105,10 @@ fn print_usage() {
          \x20                                           the separate V5 scheduler. Requires a lease,\n\
          \x20                                           combined.json and the matching four-image\n\
          \x20                                           V5 Compact or V5 SRAM B set. Never uses G2R1.\n\
+         \x20 gaudium --q4-v5-readout <capture> <model> <kernels>\n\
+         \x20                                           Verify full BF16 output rows and greedy IDs\n\
+         \x20                                           with a separate V5 Compact lease and the\n\
+         \x20                                           same checkpoint as --q4-save-readout.\n\
          \x20 gaudium --q4-direct-hot <capture> <model>\n\
          \x20                                           Check Qwen4 projections and attention from\n\
          \x20                                           a capture with the same checkpoint and lease.\n\
@@ -1110,6 +1114,10 @@ fn print_usage() {
          \x20                       cannot resume a saved prefill. With reports, windowed and\n\
          \x20                       tpc-trains stream each program up to the available credits.\n\
          \x20                       Rows selected by --profile-steps use the traced submission.\n\
+         \x20 --q4-save-readout <new-file>  With --q4-direct-plan token, save private hidden\n\
+         \x20                       rows, full logit digests and argmax IDs for --q4-v5-readout.\n\
+         \x20                       One greedy request with --max-new 1..128. Exclude capture\n\
+         \x20                       runs from timings. Never publish or commit these files.\n\
          \x20 --q4-save-prefill <new-dir>  Save private BF16 Qwen4-35B-A3B Wave MME text state for\n\
          \x20                       local decode comparisons, K=0, context 4096. One file per prompt.\n\
          \x20 --q4-resume-prefill <dir>  With --q4-direct, restore matching prompt and checkpoint\n\
@@ -1873,7 +1881,7 @@ fn check_direct_options(
     }
     for &name in flags {
         match name {
-            "--q4-direct-g2r1" | "--q4-direct-plan" if direct => {}
+            "--q4-direct-g2r1" | "--q4-direct-plan" | "--q4-save-readout" if direct => {}
             "--seed" | "--top-p" | "--top-k" | "--min-p" | "--sampling" if direct => {}
             "--cache-dir" | "--no-cache" | "--prefill" | "--ple-tier" if save => {}
             "--q4-save-prefill"
@@ -2014,6 +2022,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let mut direct_h6: Option<PathBuf> = None;
     let mut direct_g2r1 = None;
     let mut direct_plan = None;
+    let mut save_readout = None;
     let mut save_prefill = None;
     let mut resume_prefill = None;
     let mut generation_flags = Vec::new();
@@ -2049,6 +2058,12 @@ fn run_generate(args: &[String]) -> Result<(), String> {
                 };
                 if slot.replace(next_val(&mut i, flag)?).is_some() {
                     return Err(format!("duplicate {flag}"));
+                }
+            }
+            "--q4-save-readout" => {
+                let path = next_val(&mut i, flag)?;
+                if path.is_empty() || save_readout.replace(PathBuf::from(path)).is_some() {
+                    return Err("--q4-save-readout requires one new file".into());
                 }
             }
             "--q4-direct" => {
@@ -2517,6 +2532,14 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let kernels_dir = kernels_dir
         .ok_or_else(|| "missing --kernels <dir> (or GAUDIUM_KERNELS env var)".to_string())?;
 
+    if save_readout.is_some()
+        && (direct_h6.is_none() || direct_plan.as_deref() != Some("token")
+            || params.temperature != 0.0 || !matches!(params.max_new, 1..=128)
+            || !samplings.is_empty() || generation_flags.iter().any(|&s| matches!(s,
+                "--force-tokens-file" | "--also-prompt-file" | "--also-prompt-ids-file")))
+    {
+        return Err("--q4-save-readout needs --q4-direct-plan token and one unforced greedy request of 1..128 tokens".into());
+    }
     if direct_h6.is_none() && (direct_g2r1.is_some() || direct_plan.is_some()) {
         return Err("--q4-direct-g2r1 and --q4-direct-plan require --q4-direct".into());
     }
@@ -3044,11 +3067,12 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let mut engine: Box<dyn GenEngine> = if let Some(h6) = direct_h6.as_deref() {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
-            gaudium::engine::qwen4::direct::load_with_options(
+            gaudium::engine::qwen4::direct::load_with_readout(
                 &cfg,
                 h6,
                 resume_prefill.as_deref(),
                 direct_options,
+                save_readout.as_deref(),
             )?
         }
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -5232,14 +5256,15 @@ fn main() {
     // The direct process must never stage an image override or load Synapse.
     if args
         .get(1)
-        .is_some_and(|a| matches!(a.as_str(), "--q4-direct-w12" | "--q4-direct-experts" | "--q4-direct-dag" | "--q4-direct-hot" | "--q4-direct-hc" | "--q4-v5-experts"))
+        .is_some_and(|a| matches!(a.as_str(), "--q4-direct-w12" | "--q4-direct-experts" | "--q4-direct-dag" | "--q4-direct-hot" | "--q4-direct-hc" | "--q4-v5-experts" | "--q4-v5-readout"))
     {
         let v5 = args[1] == "--q4-v5-experts";
+        let readout = args[1] == "--q4-v5-readout";
         let experts = args[1] == "--q4-direct-experts";
         let dag = args[1] == "--q4-direct-dag";
         let hot = args[1] == "--q4-direct-hot";
         let hc = args[1] == "--q4-direct-hc";
-        let count = if hc { 6 } else if v5 { 5 } else if experts || hot || dag { 4 } else { 3 };
+        let count = if hc { 6 } else if v5 || readout { 5 } else if experts || hot || dag { 4 } else { 3 };
         if args.len() != count
             || env::var_os("GAUDIUM_Q4_CAPTURE_W12").is_some()
             || env::var_os("GAUDIUM_Q4_CAPTURE_HOT").is_some()
@@ -5248,7 +5273,11 @@ fn main() {
             process::exit(2);
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        let result = if v5 {
+        let result = if readout {
+            gaudium::engine::qwen4::direct::replay_v5_readout(
+                Path::new(&args[2]), Path::new(&args[3]), Path::new(&args[4]),
+            )
+        } else if v5 {
             gaudium::engine::qwen4::direct::replay_v5_experts(
                 &args[2], Path::new(&args[3]), Path::new(&args[4]),
             )

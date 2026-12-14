@@ -1,6 +1,7 @@
 //! T=1 prefill and decode use exactly the same resident layer plans. The
 //! prediction head runs only on the last prompt row and generated rows.
 use super::super::resident::{GROUPS, LAYERS, STOCK_WDS, WIDTH};
+use super::super::v5::head;
 use super::*;
 use crate::engine::qwen4::pick::Picker;
 use crate::{core::budget::SequenceBudget, engine::qwen4_ple::PleContext};
@@ -174,12 +175,40 @@ impl Model<'_> {
         Ok(())
     }
 
+    // TODO(rusty-bends-overhaul): only the complete, single-assignment
+    // token program retains the head input after the final drain.
+    fn read_hidden(&self, session: &mut DagSession) -> Result<Vec<u8>> {
+        let mut tiles = self
+            .plan
+            .tiles
+            .iter()
+            .filter(|t| t.node == "logits_gemm" && t.column == 0);
+        let t = tiles.next().ok_or("missing Direct readout tile")?;
+        let base = self.sram.span();
+        if !self.programs.token()
+            || tiles.next().is_some()
+            || t.second.is_some()
+            || t.routed_slot.is_some()
+            || t.input.overlaps(t.output)
+            || !base.contains(t.input)
+            || t.input.bytes() != 2 * HIDDEN as u64
+        {
+            return Err("invalid Direct readout span".into());
+        }
+        session.download_range(
+            self.sram,
+            t.input.address() - base.address(),
+            t.input.bytes(),
+        )
+    }
+
     fn emit(
         &self,
         session: &mut DagSession,
         params: &GenParams,
         report: &mut GenReport,
         picker: &mut Picker,
+        capture: Option<&mut head::Capture>,
     ) -> Result<i32> {
         let token = self.row("tokens")?.read(session)?;
         let predicted = i32::from_le_bytes(token.try_into().map_err(|_| "invalid argmax output")?);
@@ -190,39 +219,46 @@ impl Model<'_> {
         let forced = params.force_tokens.as_ref().and_then(|f| f.get(pos));
         let trace = forced.is_some() && self.verbose;
         let sample = params.temperature > 0.0 || params.host_picked();
-        let mut row =
-            if sample || params.logprobs.is_some() || params.sample_check || forced.is_some() {
-                let raw = self.row("logits")?.read(session)?;
-                if raw.len() != VOCAB as usize * 2 {
-                    return Err("invalid direct logits extent".into());
-                }
-                super::super::finite(&[&raw])?;
-                let values: Vec<_> = raw
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .copied()
-                    .map(u16::from_le_bytes)
-                    .collect();
-                if params.sample_check {
-                    let mut top = 0;
-                    for (i, &v) in values.iter().enumerate().skip(1) {
-                        if crate::fp8::bf16_to_f32(v) > crate::fp8::bf16_to_f32(values[top]) {
-                            top = i;
-                        }
-                    }
-                    report.sample_check_rows += 1;
-                    if top != predicted as usize {
-                        return Err(format!(
-                            "direct argmax disagrees at row {pos}: card {predicted}, host {top}"
-                        )
-                        .into());
+        let mut row = if sample
+            || params.logprobs.is_some()
+            || params.sample_check
+            || forced.is_some()
+            || capture.is_some()
+        {
+            let raw = self.row("logits")?.read(session)?;
+            if raw.len() != VOCAB as usize * 2 {
+                return Err("invalid direct logits extent".into());
+            }
+            super::super::finite(&[&raw])?;
+            let values: Vec<_> = raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes)
+                .collect();
+            if params.sample_check || capture.is_some() {
+                let mut top = 0;
+                for (i, &v) in values.iter().enumerate().skip(1) {
+                    if crate::fp8::bf16_to_f32(v) > crate::fp8::bf16_to_f32(values[top]) {
+                        top = i;
                     }
                 }
-                Some(values)
-            } else {
-                None
-            };
+                report.sample_check_rows += 1;
+                if top != predicted as usize {
+                    return Err(format!(
+                        "direct argmax disagrees at row {pos}: card {predicted}, host {top}"
+                    )
+                    .into());
+                }
+            }
+            if let Some(c) = capture {
+                c.push(predicted, &raw, &self.read_hidden(session)?)?;
+            }
+            Some(values)
+        } else {
+            None
+        };
         // Check the device argmax against the original row before applying
         // any mask. The same input row keys the Wave and Direct samplers.
         let picked = if sample {
@@ -251,6 +287,19 @@ impl Model<'_> {
         request: u64,
     ) -> Result<GenReport> {
         let mut budget = admit(&r.prompt, &r.params)?;
+        let mut capture = self.readout.map(|_| head::Capture::default());
+        if capture.is_some()
+            && (request != 0
+                || !self.programs.token()
+                || !matches!(budget.max_new(), 1..=128)
+                || r.params.temperature != 0.0
+                || r.params.host_picked()
+                || r.params.force_tokens.is_some())
+        {
+            return Err(
+                "readout capture requires one unforced greedy request of 1..128 tokens".into(),
+            );
+        }
         let mut picker = Picker::begin(&r.params, r.prompt.len());
         let mut report = GenReport {
             prompt_tokens: r.prompt.len(),
@@ -323,7 +372,13 @@ impl Model<'_> {
                 self.step(session, &mut ctx, position, id, true, &mut decode)
                     .map_err(|e| format!("direct decode {position}: {e}"))?;
             }
-            let next = self.emit(session, &r.params, &mut report, &mut picker)?;
+            let next = self.emit(
+                session,
+                &r.params,
+                &mut report,
+                &mut picker,
+                capture.as_mut(),
+            )?;
             if decode_start.is_none() {
                 let now = Instant::now();
                 decode_start = Some(now);
@@ -377,6 +432,11 @@ impl Model<'_> {
         self.verify_environment(session)?;
         prefill.trace.finish()?;
         decode.trace.finish()?;
+        if let (Some(path), Some(rows)) = (self.readout, capture) {
+            if !report.stopped_by_cancel {
+                rows.save(path, &report.generated_tokens)?;
+            }
+        }
         Ok(report)
     }
 }

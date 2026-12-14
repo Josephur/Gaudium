@@ -68,6 +68,7 @@ struct Request {
 
 struct Load {
     model: PathBuf,
+    readout: Option<PathBuf>,
     kernels: PathBuf,
     h6: PathBuf,
     resume: Option<PathBuf>,
@@ -97,6 +98,26 @@ pub fn load_with_options(
     resume: Option<&Path>,
     options: super::Options,
 ) -> Reply<Box<dyn GenEngine>> {
+    load_with_readout(cfg, h6, resume, options, None)
+}
+
+/// Optionally export one token-program request for a separate V5 process.
+pub fn load_with_readout(
+    cfg: &EngineConfig,
+    h6: &Path,
+    resume: Option<&Path>,
+    options: super::Options,
+    readout: Option<&Path>,
+) -> Reply<Box<dyn GenEngine>> {
+    if let Some(path) = readout {
+        if options.schedule != Schedule::Token
+            || resume.is_some()
+            || path.as_os_str().is_empty()
+            || path.try_exists().map_err(|e| e.to_string())?
+        {
+            return Err("a readout capture needs a new file and the Direct token schedule".into());
+        }
+    }
     crate::nic::options::untapped_reason(
         "Qwen4 Direct-SCAL",
         "the standalone resident programs have no NIC tap outputs",
@@ -116,6 +137,7 @@ pub fn load_with_options(
     let (tx, started) = mpsc::sync_channel(1);
     let load = Load {
         model: cfg.model_dir.clone(),
+        readout: readout.map(Path::to_owned),
         kernels: cfg.kernels_dir.clone(),
         verbose: cfg.verbose,
         h6: h6.to_path_buf(),
@@ -211,6 +233,7 @@ impl Drop for Engine {
 
 struct Model<'a> {
     plan: &'a DecodePlan,
+    readout: Option<&'a Path>,
     live: &'a crate::live_report::LiveReporter,
     programs: Programs,
     streamed: bool,
@@ -405,7 +428,9 @@ fn run(
         if load.verbose {
             eprintln!(
                 "[gaudium] Direct-SCAL reader={:?} schedule={:?} streamed={}",
-                load.options.reader, load.options.schedule, load.options.streamed()
+                load.options.reader,
+                load.options.schedule,
+                load.options.streamed()
             );
         }
         let live = crate::live_report::LiveReporter::for_active_device(model_dir);
@@ -461,6 +486,7 @@ fn run(
         });
         let owner = Model {
             plan: &plan,
+            readout: load.readout.as_deref(),
             live: &live,
             programs,
             streamed: load.options.streamed(),
