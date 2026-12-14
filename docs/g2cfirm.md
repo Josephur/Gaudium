@@ -10,7 +10,7 @@ device context and authenticates its own images.
 | `--generate --q4-direct` and `--serve --q4-direct` | Direct-SCAL, with the Compact MME or the requested G2R1 reader | BF16 Qwen4-35B-A3B, one text request at a time, K = 0, context 4096 |
 | `--q4-v5-experts` and `--q4-v5-readout` | V5 owner with a separate scheduler, MME, TPC and eDMA image set | Numerical qualification of the eight-expert group and full output head from private captures |
 
-V5 does not yet run the whole model. The SDK at `f8bc8c1f` bounds the program
+V5 does not yet run the whole model. The SDK at `91bcb70b` bounds the program
 owner's shared region to 256 MiB. The Direct token plan needs over 65 GiB.
 A full migration needs a way to bind the model bank and persistent state
 across programs, plus model-level tests for each scheduler and NIC combination.
@@ -28,6 +28,12 @@ The normal serving path remains available.
   image set prepared for the same SDK revision. Use absolute paths.
   Set `HABANA_SHIM_DISABLE=1` in the child and remove
   `HABANA_SCAL_DEBUG_BIN_PATH` from its environment.
+- Start each profile in an empty image directory. SDK `91bcb70b` requires
+  updated PDMA and network eDMA workers. The loader checks their digests
+  even when the names and ABI match. On a digest error, check the entire
+  delivery and stage the profile again. Keep the control installation
+  intact. Gaudium's Wave NIC transport and Direct discovery do not require
+  the optional network copy workers.
 - Use a separate exclusive `gaudi-card` grant for each live process.
   Direct execution checks `GAUDI_CARD_OWNER` and `GAUDI_CARDLOCK_DIR`.
   Wait for the previous owner to drain and the driver to finish teardown.
@@ -67,7 +73,7 @@ tokens to K = 0 on the same model, request text concurrently and retry
 after disconnecting a stream. Verify the decoder selected in the logs.
 Test frame lists and software-decoded images separately.
 
-The SDK's [Queue 0 image API](https://github.com/Josephur/G2CFirm-SDK/tree/f8bc8c1f6e477866a0f2058263ca0b636ed04dd3/crates/g2cf-exec#whole-image-rotation)
+The SDK's [Queue 0 image API](https://github.com/Josephur/G2CFirm-SDK/tree/91bcb70b98a91bed6a5724dd97af148c33bdad87/crates/g2cf-exec#whole-image-rotation)
 requires its own process, `rot-stock` image set and `rot.json` override.
 Run `g2cf-rot image-sweep` offline, then `g2cf-rot --queue-preflight` in
 that environment. Only `g2cf-rot --queue-images` needs a device for these
