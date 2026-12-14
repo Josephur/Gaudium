@@ -16,6 +16,7 @@ mod point;
 pub(super) mod prefix;
 mod resident;
 mod sequence;
+mod v5;
 mod weights;
 
 /// Pinned BF16 decode kernel and its single, validated launch contract.
@@ -30,6 +31,7 @@ pub use decode::{load, load_with_options};
 pub use experts::{replay_dag, replay_experts};
 pub use hot::{replay_hc, replay_hot};
 pub use options::Options;
+pub use v5::replay_v5_experts;
 pub mod planner;
 
 use crate::synapse::recipe_cache::sha256_hex;

@@ -95,6 +95,11 @@ Usage:
   gaudium --q4-direct-dag <capture> <kernels>
                                             Compare one resident expert graph with four
                                             stages using the same BF16 expert capture.
+  gaudium --q4-v5-experts <hbm|sram> <capture> <kernels>
+                                            Check one BF16 expert layer and its sum on
+                                            the separate V5 scheduler. Requires a lease,
+                                            combined.json and the matching four-image
+                                            V5 Compact or V5 SRAM B set. Never uses G2R1.
   gaudium --q4-direct-hot <capture> <model>
                                             Check Qwen4 projections and attention from
                                             a capture with the same checkpoint and lease.

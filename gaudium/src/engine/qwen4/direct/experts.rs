@@ -64,7 +64,7 @@ pub(super) struct Reference<'a> {
 }
 
 impl<'a> Reference<'a> {
-    fn new(data: &'a [u8]) -> Result<Self> {
+    pub(super) fn new(data: &'a [u8]) -> Result<Self> {
         if !data.starts_with(EXPERT_MAGIC)
             || data.len() != HEADER + PAYLOAD + super::EXTRA + super::combine::SIZE
         {

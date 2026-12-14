@@ -100,6 +100,11 @@ fn print_usage() {
          \x20 gaudium --q4-direct-dag <capture> <kernels>\n\
          \x20                                           Compare one resident expert graph with four\n\
          \x20                                           stages using the same BF16 expert capture.\n\
+         \x20 gaudium --q4-v5-experts <hbm|sram> <capture> <kernels>\n\
+         \x20                                           Check one BF16 expert layer and its sum on\n\
+         \x20                                           the separate V5 scheduler. Requires a lease,\n\
+         \x20                                           combined.json and the matching four-image\n\
+         \x20                                           V5 Compact or V5 SRAM B set. Never uses G2R1.\n\
          \x20 gaudium --q4-direct-hot <capture> <model>\n\
          \x20                                           Check Qwen4 projections and attention from\n\
          \x20                                           a capture with the same checkpoint and lease.\n\
@@ -5214,13 +5219,14 @@ fn main() {
     // The direct process must never stage an image override or load Synapse.
     if args
         .get(1)
-        .is_some_and(|a| matches!(a.as_str(), "--q4-direct-w12" | "--q4-direct-experts" | "--q4-direct-dag" | "--q4-direct-hot" | "--q4-direct-hc"))
+        .is_some_and(|a| matches!(a.as_str(), "--q4-direct-w12" | "--q4-direct-experts" | "--q4-direct-dag" | "--q4-direct-hot" | "--q4-direct-hc" | "--q4-v5-experts"))
     {
+        let v5 = args[1] == "--q4-v5-experts";
         let experts = args[1] == "--q4-direct-experts";
         let dag = args[1] == "--q4-direct-dag";
         let hot = args[1] == "--q4-direct-hot";
         let hc = args[1] == "--q4-direct-hc";
-        let count = if hc { 6 } else if experts || hot || dag { 4 } else { 3 };
+        let count = if hc { 6 } else if v5 { 5 } else if experts || hot || dag { 4 } else { 3 };
         if args.len() != count
             || env::var_os("GAUDIUM_Q4_CAPTURE_W12").is_some()
             || env::var_os("GAUDIUM_Q4_CAPTURE_HOT").is_some()
@@ -5229,7 +5235,11 @@ fn main() {
             process::exit(2);
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        let result = if hc {
+        let result = if v5 {
+            gaudium::engine::qwen4::direct::replay_v5_experts(
+                &args[2], Path::new(&args[3]), Path::new(&args[4]),
+            )
+        } else if hc {
             gaudium::engine::qwen4::direct::replay_hc(
                 Path::new(&args[2]), Path::new(&args[3]), Path::new(&args[4]), Path::new(&args[5]),
             )

@@ -102,10 +102,14 @@ pub(super) struct Reduction {
 impl Reduction {
     // TODO(rusty-bends-overhaul): Inputs are immutable, guards separate every tensor, and reference outputs are never uploaded.
     pub fn new(span: Span, data: &[u8]) -> Result<Self> {
-        validate(data)?;
         let base = Arena::sram(SRAM_BYTES)
             .map_err(|e| e.to_string())?
             .backing();
+        Self::in_region(base, span, data)
+    }
+
+    pub(super) fn in_region(base: Span, span: Span, data: &[u8]) -> Result<Self> {
+        validate(data)?;
         if span.bytes() != SPACE || !base.contains(span) {
             return Err("invalid handoff reservation".into());
         }
@@ -130,7 +134,7 @@ impl Reduction {
             offset = (offset + n as u64).next_multiple_of(CACHE_LINE) + CACHE_LINE;
         }
         if offset > SPACE {
-            return Err("reduction guard outside SRAM".into());
+            return Err("reduction guard outside reservation".into());
         }
         Ok(Self {
             start,
@@ -142,7 +146,7 @@ impl Reduction {
         if bytes != self.expected {
             let first = bytes.iter().zip(&self.expected).position(|(a, b)| a != b);
             return Err(format!(
-                "SRAM reduction data or guard changed at byte {first:?}"
+                "expert reduction data or guard changed at byte {first:?}"
             ));
         }
         Ok(())
