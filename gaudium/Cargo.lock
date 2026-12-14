@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "g2cf-exec"
 version = "0.1.0"
-source = "git+https://github.com/Josephur/G2CFirm-SDK?rev=0d00e8a2a3a8e9316107fcffd5dfb312a6121f4b#0d00e8a2a3a8e9316107fcffd5dfb312a6121f4b"
+source = "git+https://github.com/Josephur/G2CFirm-SDK?rev=bfaff271a669a591f22ec3c83e672b848ef0c952#bfaff271a669a591f22ec3c83e672b848ef0c952"
 dependencies = [
  "g2cf-mme-desc",
  "g2cf-proto",
@@ -14,7 +14,7 @@ dependencies = [
 [[package]]
 name = "g2cf-mme-desc"
 version = "0.1.0"
-source = "git+https://github.com/Josephur/G2CFirm-SDK?rev=0d00e8a2a3a8e9316107fcffd5dfb312a6121f4b#0d00e8a2a3a8e9316107fcffd5dfb312a6121f4b"
+source = "git+https://github.com/Josephur/G2CFirm-SDK?rev=bfaff271a669a591f22ec3c83e672b848ef0c952#bfaff271a669a591f22ec3c83e672b848ef0c952"
 dependencies = [
  "g2cf-proto",
 ]
@@ -22,7 +22,7 @@ dependencies = [
 [[package]]
 name = "g2cf-proto"
 version = "0.1.0"
-source = "git+https://github.com/Josephur/G2CFirm-SDK?rev=0d00e8a2a3a8e9316107fcffd5dfb312a6121f4b#0d00e8a2a3a8e9316107fcffd5dfb312a6121f4b"
+source = "git+https://github.com/Josephur/G2CFirm-SDK?rev=bfaff271a669a591f22ec3c83e672b848ef0c952#bfaff271a669a591f22ec3c83e672b848ef0c952"
 
 [[package]]
 name = "gaudium"
