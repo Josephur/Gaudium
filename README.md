@@ -69,7 +69,7 @@ family from it. The Checkpoints column names the ones the engine is developed an
 | Qwen3.6 MoE | Qwen3.6-35B-A3B | BF16, FP8, GGUF | own MTP head, DFlash2 | yes | yes: dense or routed form, text and images, K = 0, MTP head or DFlash2 (`--moe-lanes <id>=off` for one lane; a host-spilled expert cache stays at one lane) |
 | Qwen4 MoE | Qwen4-35B-A3B | BF16, FP8 | DFlash2 (optionally gated by the MTP head: `--mtp-gate`, or `GAUDIUM_MTP_GATE=1` for the server), own MTP head; greedy requests only | yes | yes: text and images, K = 0, MTP head, or DFlash2 (uncached experts only; BF16 card-verified, FP8 unit-tested) |
 | Qwen3 (dense) | Qwen3-8B | BF16, FP8 | DSpine | no | yes |
-| Gemma 4 | E2B, E4B, 12B, 31B | BF16, FP8 | own `-assistant` drafter, DFlash / DFlash2 block drafters | yes (no video), and audio on E2B / E4B / 12B | yes: K = 0, `-assistant`, or text-only DFlash (image and audio requests run exclusively; no cross-request prefix reuse) |
+| Gemma 4 | E2B, E4B, 12B, 31B | BF16, FP8 | matching `-assistant` drafter or `DFlashDraftModel` via `--spec dflash2` | yes (no video), and audio on E2B / E4B / 12B | yes: K = 0, `-assistant`, or text-only DFlash (image and audio requests run exclusively; no cross-request prefix reuse) |
 | Inkling 2 | Inkling-2-Mini | BF16, FP8, GGUF | own block drafter (`--draft-model <id>=mtp`) | yes | yes: text and images, K = 0 or own MTP drafter (`--draft-model <id>=mtp`) |
 
 Notes:

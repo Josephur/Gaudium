@@ -341,7 +341,11 @@ impl G4SpecCfg {
         let is_block = parse_json(&text).ok().is_some_and(|j| {
             j.get("architectures")
                 .and_then(JsonValue::as_array)
-                .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("DFlashDraftModel")))
+                .is_some_and(|a| {
+                    a.iter().any(|x| {
+                        matches!(x.as_str(), Some("DFlashDraftModel" | "DFlash2DraftModel"))
+                    })
+                })
                 || j.get("dflash_config").is_some()
                 || j.get("speculators_config").is_some()
         });

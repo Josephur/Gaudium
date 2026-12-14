@@ -102,11 +102,22 @@ impl G4DFlash {
     pub fn from_config_json(dir: &Path, text: &str) -> Result<Self, String> {
         let bad = |what: &str| format!("block drafter {}: {what}", dir.display());
         let j = parse_json(text).map_err(|e| bad(&format!("config.json: {e:?}")))?;
-        let is_form = j
+        let architectures = j
             .get("architectures")
             .and_then(JsonValue::as_array)
-            .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("DFlashDraftModel")));
-        if !is_form {
+            .unwrap_or_default();
+        if architectures
+            .iter()
+            .any(|x| x.as_str() == Some("DFlash2DraftModel"))
+        {
+            return Err(bad(
+                "Gemma 4 does not support DFlash2DraftModel. Use the matching assistant or a DFlashDraftModel checkpoint",
+            ));
+        }
+        if !architectures
+            .iter()
+            .any(|x| x.as_str() == Some("DFlashDraftModel"))
+        {
             return Err(bad("architectures does not name DFlashDraftModel"));
         }
         let dc = j
@@ -995,6 +1006,14 @@ mod tests {
         assert!(G4DFlash::from_config_json(Path::new("d"), &sel).is_err());
         let heads = CFG_12B.replace("\"num_attention_heads\": 32", "\"num_attention_heads\": 16");
         assert!(G4DFlash::from_config_json(Path::new("d"), &heads).is_err());
+    }
+
+    #[test]
+    fn identifies_the_unsupported_dflash2_architecture_before_packing() {
+        let config = r#"{"architectures":["DFlash2DraftModel"],"speculators_config":{"algorithm":"dflash2"}}"#;
+        let error = G4DFlash::from_config_json(Path::new("d"), config).unwrap_err();
+        assert!(error.contains("Gemma 4 does not support DFlash2DraftModel"));
+        assert!(error.contains("assistant"));
     }
 
     #[test]
