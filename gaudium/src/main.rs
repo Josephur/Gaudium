@@ -5316,7 +5316,9 @@ fn main() {
     let mut args: Vec<String> = env::args().collect();
     if args.get(1).is_some_and(|a| a == "--q4-nic-profile") {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        let result = gaudium::engine::qwen4::direct::nic_profile(&args[2..]);
+        let result = gaudium::signals::run_direct_command(|| {
+            gaudium::engine::qwen4::direct::nic_profile(&args[2..])
+        });
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         let result: Result<(), String> = Err("--q4-nic-profile requires Linux x86-64".into());
         if let Err(e) = result {
@@ -5330,13 +5332,13 @@ fn main() {
         .get(1)
         .is_some_and(|a| matches!(a.as_str(), "--q4-direct-w12" | "--q4-direct-experts" | "--q4-direct-dag" | "--q4-direct-hot" | "--q4-direct-hc" | "--q4-v5-experts" | "--q4-v5-readout"))
     {
-        let v5 = args[1] == "--q4-v5-experts";
-        let readout = args[1] == "--q4-v5-readout";
-        let experts = args[1] == "--q4-direct-experts";
-        let dag = args[1] == "--q4-direct-dag";
-        let hot = args[1] == "--q4-direct-hot";
-        let hc = args[1] == "--q4-direct-hc";
-        let count = if hc { 6 } else if v5 || readout { 5 } else if experts || hot || dag { 4 } else { 3 };
+        let mode = args[1].as_str();
+        let count = match mode {
+            "--q4-direct-hc" => 6,
+            "--q4-v5-experts" | "--q4-v5-readout" => 5,
+            "--q4-direct-w12" => 3,
+            _ => 4,
+        };
         if args.len() != count
             || env::var_os("GAUDIUM_Q4_CAPTURE_W12").is_some()
             || env::var_os("GAUDIUM_Q4_CAPTURE_HOT").is_some()
@@ -5345,27 +5347,20 @@ fn main() {
             process::exit(2);
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        let result = if readout {
-            gaudium::engine::qwen4::direct::replay_v5_readout(
-                Path::new(&args[2]), Path::new(&args[3]), Path::new(&args[4]),
-            )
-        } else if v5 {
-            gaudium::engine::qwen4::direct::replay_v5_experts(
-                &args[2], Path::new(&args[3]), Path::new(&args[4]),
-            )
-        } else if hc {
-            gaudium::engine::qwen4::direct::replay_hc(
-                Path::new(&args[2]), Path::new(&args[3]), Path::new(&args[4]), Path::new(&args[5]),
-            )
-        } else if hot {
-            gaudium::engine::qwen4::direct::replay_hot(Path::new(&args[2]), Path::new(&args[3]))
-        } else if dag {
-            gaudium::engine::qwen4::direct::replay_dag(Path::new(&args[2]), Path::new(&args[3]))
-        } else if experts {
-            gaudium::engine::qwen4::direct::replay_experts(Path::new(&args[2]), Path::new(&args[3]))
-        } else {
-            gaudium::engine::qwen4::direct::replay(Path::new(&args[2]))
-        };
+        let result = gaudium::signals::run_direct_command(|| {
+            use gaudium::engine::qwen4::direct;
+            let path = |i: usize| Path::new(&args[i]);
+            match mode {
+                "--q4-v5-readout" => direct::replay_v5_readout(path(2), path(3), path(4)),
+                "--q4-v5-experts" => direct::replay_v5_experts(&args[2], path(3), path(4)),
+                "--q4-direct-hc" => direct::replay_hc(path(2), path(3), path(4), path(5)),
+                "--q4-direct-hot" => direct::replay_hot(path(2), path(3)),
+                "--q4-direct-dag" => direct::replay_dag(path(2), path(3)),
+                "--q4-direct-experts" => direct::replay_experts(path(2), path(3)),
+                "--q4-direct-w12" => direct::replay(path(2)),
+                _ => Err("unknown Direct-SCAL replay".into()),
+            }
+        });
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         let result: Result<(), String> = Err("Direct expert execution requires Linux x86-64".into());
         if let Err(e) = result {

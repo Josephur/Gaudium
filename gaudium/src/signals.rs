@@ -79,6 +79,27 @@ pub fn register_direct() -> Result<(), &'static str> {
     signal_restore_status()
 }
 
+/// Run a standalone diagnostic in its own process. Install once before
+/// preflight. Check the SDK's destructor status only after all owners have
+/// drained and dropped. Servers install their own handlers at startup.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub fn run_direct_command(run: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    register_direct()?;
+    install();
+    let result = run();
+    if let Err(error) = g2cf_exec::runtime::signal_restore_status() {
+        return Err(match result {
+            Ok(()) => error.to_owned(),
+            Err(first) => format!("{first} ({error})"),
+        });
+    }
+    result?;
+    if term_requested() {
+        return Err("stop requested during Direct-SCAL command".into());
+    }
+    Ok(())
+}
+
 /// True once SIGINT / SIGTERM has been received since the last `install`.
 pub fn term_requested() -> bool {
     TERM_FLAG.load(Ordering::Relaxed)

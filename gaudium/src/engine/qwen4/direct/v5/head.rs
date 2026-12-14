@@ -316,7 +316,7 @@ fn verify(file: &Path, model: &Path, kernels: &Path) -> Result<()> {
         owner.put_data(m.input, &inputs)?;
         let mut packed = vec![0; HIDDEN * TILE];
         for col in (0..VOCAB).step_by(TILE) {
-            lease.verify()?;
+            lease.before_program()?;
             let n = TILE.min(VOCAB - col);
             let w = &mut packed[..n * HIDDEN];
             weights::transpose(&raw[col * HIDDEN..(col + n) * HIDDEN], w, WIDTH, n)?;
@@ -331,7 +331,7 @@ fn verify(file: &Path, model: &Path, kernels: &Path) -> Result<()> {
         }
         let mut ids = Vec::new();
         for (i, (actual, r)) in rows.iter().zip(&expected).enumerate() {
-            lease.verify()?;
+            lease.before_program()?;
             if actual.len() != LOGITS || digest(actual) != r[4..36] {
                 return Err(format!("V5 logits differ at prediction {i}").into());
             }

@@ -48,4 +48,21 @@ fn a_failed_load_preserves_the_pending_stop_and_pipe_policy() {
         assert_eq!(unsafe { signal(SIGPIPE, SIG_IGN) }, SIG_IGN);
         assert!(signals::term_requested());
     }
+
+    let mut drained = false;
+    let stopped = signals::run_direct_command(|| {
+        assert!(!signals::term_requested());
+        signals::term_flag().store(true, Ordering::Relaxed);
+        assert!(g2cf_exec::scal::Api::load().is_err());
+        assert!(signals::term_requested());
+        drained = true;
+        Ok(())
+    });
+    assert!(drained);
+    assert!(stopped.unwrap_err().contains("stop requested"));
+    let error = signals::run_direct_command(|| {
+        signals::term_flag().store(true, Ordering::Relaxed);
+        Err("failed probe".into())
+    });
+    assert_eq!(error.unwrap_err(), "failed probe");
 }

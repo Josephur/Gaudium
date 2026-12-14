@@ -73,6 +73,9 @@ pub(super) struct Lease {
 impl Lease {
     // TODO(rusty-bends-overhaul): All SCAL entry points hold this guard through final drain and context teardown.
     pub(super) fn acquire() -> Result<(Exclusive, Self)> {
+        if crate::signals::term_requested() {
+            return Err("stop requested before Direct SCAL open".into());
+        }
         OPEN.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| "Direct SCAL already active")?;
         let exclusive = Exclusive;
@@ -90,6 +93,16 @@ impl Lease {
         lease.verify()?;
         Ok((exclusive, lease))
     }
+
+    // Only at a completed program boundary, never in the middle of a
+    // submission, its completion wait or owner teardown.
+    pub(super) fn before_program(&self) -> Result<()> {
+        if crate::signals::term_requested() {
+            return Err("stop requested between Direct SCAL programs".into());
+        }
+        self.verify()
+    }
+
     pub(super) fn verify(&self) -> Result<()> {
         let record = std::fs::read_to_string(&self.holder).map_err(error)?;
         let now = SystemTime::now()
@@ -191,6 +204,8 @@ impl Context {
         lease.verify()?;
         // SAFETY: granted isolated process, first Gaudi 2, no foreign context.
         let fd = unsafe { (api.hlthunk_open)(scal::HLTHUNK_DEVICE_GAUDI2, ptr::null()) };
+        // These raw calls bypass the SDK's session callbacks.
+        crate::signals::reassert();
         if fd < 0 {
             return Err(format!("Direct SCAL open returned {fd}"));
         }
@@ -210,15 +225,14 @@ impl Context {
             if (owner.api.hlthunk_get_device_name_from_fd)(fd) != scal::HLTHUNK_DEVICE_GAUDI2 {
                 return Err("Direct SCAL needs Gaudi 2".into());
             }
-            check(
-                "init",
-                (owner.api.scal_init)(
-                    fd,
-                    c":/default.json".as_ptr(),
-                    &mut handle,
-                    owner.sync.as_mut_ptr().cast(),
-                ),
-            )?;
+            let status = (owner.api.scal_init)(
+                fd,
+                c":/default.json".as_ptr(),
+                &mut handle,
+                owner.sync.as_mut_ptr().cast(),
+            );
+            crate::signals::reassert();
+            check("init", status)?;
         }
         if handle.is_null() {
             return Err("SCAL init returned no instance".into());
@@ -320,10 +334,12 @@ impl Context {
             }
             if !self.handle.is_null() {
                 (self.api.scal_destroy)(self.handle);
+                crate::signals::reassert();
                 self.handle = ptr::null_mut();
             }
             if self.fd >= 0 {
                 status = status.and(check("close", (self.api.hlthunk_close)(self.fd)));
+                crate::signals::reassert();
                 self.fd = -1;
             }
         }

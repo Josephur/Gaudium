@@ -292,7 +292,7 @@ fn run(
     owner.put_data(plan.down, &weights.1)?;
     let token = u32::from_le_bytes(r.combine[combine::SIZE - ROW..][..4].try_into()?);
     for (p, reuse) in [(&one, false), (&repeated, false), (&repeated, true)] {
-        lease.verify()?;
+        lease.before_program()?;
         owner.put_data(plan.io, &init)?;
         let mut seen = 0;
         let mut exact = true;

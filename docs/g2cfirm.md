@@ -126,6 +126,11 @@ conflicting hook or an earlier callback failure fails startup. This is a
 post-call hook. A signal arriving inside a vendor call can still reach
 that library's handler.
 
+Standalone probes and replays install handlers before preflight. V5
+finishes the active program before honoring a stop. The stock expert
+replays call SCAL directly through function pointers and restore the
+handlers after those calls. The SDK manages the higher-level sessions.
+
 ### Read-only NIC discovery on Direct-SCAL
 
 This opt-in path uses the SDK's stock scheduler. It authenticates the
