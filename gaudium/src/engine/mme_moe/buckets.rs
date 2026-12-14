@@ -409,7 +409,9 @@ impl Recipe {
             sync_sob_lbu_addr: 0,
         };
         cfg.validate()?;
-        // A zero word is a null WD in routed runs and ordinary work in the gaps.
+        // TODO(rusty-bends-overhaul): Only routed intervals receive TPC writes.
+        // Keep every passthrough word zero for the full life of the table. New
+        // Compact firmware can defer a virtual TPC wait when reading such a gap.
         let mut image = vec![0; (RUN_TABLE + u64::from(total) * WORD_BYTES) as usize];
         for (dst, run) in image.chunks_exact_mut(abi::COMPACT_RUN_BYTES).zip(&runs) {
             dst.copy_from_slice(&run.to_le_bytes());

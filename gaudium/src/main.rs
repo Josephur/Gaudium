@@ -258,7 +258,8 @@ fn print_usage() {
          \x20                       /gaudi2/cores/engine_clusters/1 are appended to\n\
          \x20                       SCAL_CFG_OVERRIDE_PATH (composes cleanly with --nic-firmware and\n\
          \x20                       existing pool patches; conflicting edits on that cluster are\n\
-         \x20                       refused). Starts in MODE_PASSTHROUGH and restores MODE_PASSTHROUGH\n\
+         \x20                       refused). Both live cores must verify before any model loads.\n\
+         \x20                       Starts in MODE_PASSTHROUGH and restores MODE_PASSTHROUGH\n\
          \x20                       on device teardown. On eligible BF16 and FP8 Qwen4-MoE models\n\
          \x20                       (when libgaudium_mme.so is present and max decode batch <= 64),\n\
          \x20                       requires CAP_WAIT_VIRT_TPC_SOB (refusing older images lacking\n\
@@ -268,8 +269,9 @@ fn print_usage() {
          \x20 --mme-buckets-v2      Experimental Qwen4-35B-A3B variable-height Wave MME decode for\n\
          \x20                       2 through 16 rows. Requires --mme-firmware. The authenticated\n\
          \x20                       V2 image and both live cores must support CAP_INDIRECT_V2.\n\
-         \x20                       Compact runs require the pinned CAP_COMPACT_BUCKETS image\n\
-         \x20                       and both live cores. V1 images and prefill keep V1 routing.\n\
+         \x20                       Compact runs accept pinned Compact and Reports images with\n\
+         \x20                       matching live capabilities on both cores. Wave uses MMIO on\n\
+         \x20                       both images. V1 images and prefill keep V1 routing.\n\
          \x20                       With --serve, applies only to Qwen4-35B-A3B models. At least\n\
          \x20                       one must be configured. Other families keep their usual path.\n\
          \x20 --context-radar       Opt-in (default: off; needs --nic-firmware). One NIC core keeps\n\
@@ -1007,6 +1009,8 @@ fn print_usage() {
          \x20 HABANA_SCAL_BIN_PATH / HABANA_PLUGINS_LIB_PATH\n\
          \x20                       Left as set; when unset, set to the SDK's usual directories if\n\
          \x20                       those exist\n\
+         \x20 HABANA_SCAL_DEBUG_BIN_PATH\n\
+         \x20                       Must be unset for --mme-firmware and Direct-SCAL image checks\n\
          \x20 HABANA_PROFILE        The SDK profiler's settings. --profile-steps sets its own when\n\
          \x20                       this is unset\n\
          SDK environment variables the engine sets only with --no-comm-layer (left as they are\n\

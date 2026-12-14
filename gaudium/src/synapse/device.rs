@@ -283,9 +283,7 @@ impl HpuDevice {
         let flight = super::flight_recorder::start_for_device();
         // the cores the runtime just started with the engine's firmware; off unless the flag was given
         let nic = crate::nic::cores::start_for_device();
-        let mme = crate::mme::cores::start_for_device();
-
-        Ok(Self {
+        let mut device = Self {
             api,
             guard,
             dev_id,
@@ -302,10 +300,16 @@ impl HpuDevice {
             net_edma: None,
             flight,
             nic,
-            mme,
+            mme: None,
             undrained: Arc::new(AtomicBool::new(false)),
             teardown_err: teardown_slot,
-        })
+        };
+        // TODO(rusty-bends-overhaul): No model may launch on an unverified requested MME pair.
+        // Arm normal drain and teardown before probing, including on models
+        // which use the MME entirely in passthrough.
+        device.mme = crate::mme::cores::start_for_device()
+            .map_err(|e| SynapseError::Guard(format!("--mme-firmware: {e}")))?;
+        Ok(device)
     }
 
     /// Shared teardown status slot populated if [`Drop`] cannot confirm clean device teardown.

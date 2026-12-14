@@ -569,6 +569,18 @@ impl MmeCores {
         self.indirect_v2 && self.usable()
     }
 
+    // TODO(rusty-bends-overhaul): Bind both verified sessions to the image before the first write.
+    fn check_boot_pair(c0: &MmeCoreLink, c2: &MmeCoreLink, expected: u32) -> Result<(), String> {
+        if [c0.caps, c2.caps] != [expected; 2] {
+            return Err(format!(
+                "MME staged image requires caps {expected:#x} on both cores, got {:#x} and {:#x}",
+                c0.caps, c2.caps
+            ));
+        }
+        // v2_identity also checks that neither of the verified masks has since changed.
+        Self::check_v2_pair(c0, c2, expected & g2cf_proto::mme_indirect::CAP_COMPACT_BUCKETS != 0)
+    }
+
     // TODO(rusty-bends-overhaul): Both live controls must belong to this session before mode 3.
     fn check_v2_pair(c0: &MmeCoreLink, c2: &MmeCoreLink, compact: bool) -> Result<(), String> {
         let pair = [c0.v2_identity()?, c2.v2_identity()?];
@@ -810,50 +822,29 @@ fn open_core(
 /// Probes `ARC31` (`DCORE0_MME_0`) and `ARC32` (`DCORE2_MME_0`) immediately after device acquire
 /// when `--mme-firmware` was staged. Crate-private and guarded by `ACTIVE_SESSION` so only
 /// `HpuDevice::open_gaudi2_with_teardown` can own the active session.
-pub(crate) fn start_for_device() -> Option<MmeCores> {
-    let staged = super::start::started()?;
+pub(crate) fn start_for_device() -> Result<Option<MmeCores>, String> {
+    let Some(staged) = super::start::started() else {
+        return Ok(None);
+    };
+    let fd = crate::synapse::flight_recorder::find_device_fd()
+        .ok_or("no single open device file")?;
     let indirect_v2 = staged.is_v2();
-    if ACTIVE_SESSION
+    let open = || -> Result<_, String> {
+        let c0 = open_core(fd, fw::ARC_DCORE0, 0, indirect_v2)
+            .map_err(|e| format!("ARC31 (DCORE0_MME_0): {e}"))?;
+        let c2 = open_core(fd, fw::ARC_DCORE2, 1, indirect_v2)
+            .map_err(|e| format!("ARC32 (DCORE2_MME_0): {e}"))?;
+        if let Some(expected) = staged.expected_caps() {
+            MmeCores::check_boot_pair(&c0, &c2, expected)?;
+        }
+        Ok((c0, c2))
+    };
+    // Failure before constructing MmeCores releases our claim here. Once
+    // constructed, its Drop owns the claim even if passthrough fails.
+    ACTIVE_SESSION
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        eprintln!("[gaudium] MME cores off: an MME ARC session is already active");
-        return None;
-    }
-    let Some(fd) = crate::synapse::flight_recorder::find_device_fd() else {
-        ACTIVE_SESSION.store(false, Ordering::Release);
-        eprintln!("[gaudium] MME cores off: no single open device file");
-        return None;
-    };
-    let c0 = match open_core(fd, fw::ARC_DCORE0, 0, indirect_v2) {
-        Ok(c) => c,
-        Err(e) => {
-            ACTIVE_SESSION.store(false, Ordering::Release);
-            eprintln!(
-                "[gaudium] MME core ARC {} (DCORE0_MME_0) off: {e}",
-                fw::ARC_DCORE0
-            );
-            return None;
-        }
-    };
-    let c2 = match open_core(fd, fw::ARC_DCORE2, 1, indirect_v2) {
-        Ok(c) => c,
-        Err(e) => {
-            ACTIVE_SESSION.store(false, Ordering::Release);
-            eprintln!(
-                "[gaudium] MME core ARC {} (DCORE2_MME_0) off: {e}",
-                fw::ARC_DCORE2
-            );
-            return None;
-        }
-    };
-    if indirect_v2 {
-        if let Err(e) = MmeCores::check_v2_pair(&c0, &c2, staged.is_compact()) {
-            ACTIVE_SESSION.store(false, Ordering::Release);
-            eprintln!("[gaudium] MME cores off: {e}");
-            return None;
-        }
-    }
+        .map_err(|_| "an MME ARC session is already active")?;
+    let (c0, c2) = open().inspect_err(|_| ACTIVE_SESSION.store(false, Ordering::Release))?;
     let caps = [c0.caps, c2.caps];
     let pair = MmeCores {
         dcore0: Mutex::new(c0),
@@ -862,16 +853,13 @@ pub(crate) fn start_for_device() -> Option<MmeCores> {
     };
     // Authenticate both cores before the first write. Restoring passthrough clears the
     // firmware's fault and acknowledgement status, which the V2 check above must see.
-    if let Err(e) = pair.set_passthrough() {
-        eprintln!("[gaudium] MME cores off: initial passthrough failed ({e})");
-        return None;
-    }
+    pair.set_passthrough().map_err(|e| format!("initial passthrough failed ({e})"))?;
     let protocol = if indirect_v2 { "V1+V2" } else { "V1" };
     eprintln!(
         "[gaudium] MME cores: G2CF_MME_INDIRECT_{protocol} verified on ARC {} (caps={:#x}) and ARC {} (caps={:#x}); MODE_PASSTHROUGH active",
         fw::ARC_DCORE0, caps[0], fw::ARC_DCORE2, caps[1]
     );
-    Some(pair)
+    Ok(Some(pair))
 }
 
 #[cfg(test)]
@@ -956,6 +944,26 @@ mod tests {
         rejects(|c| c.wd_seq_end = c.wd_seq_start);
         assert_eq!(fw::fault_name(9), "bad_bucket");
         assert_eq!(fw::fault_name(10), "bad_bias");
+    }
+
+    #[test]
+    fn boot_binds_both_cores_to_the_image_even_if_both_support_compact() {
+        let mut a = vec![0; (fw::DCCM_BYTES / 4) as usize];
+        let mut b = a.clone();
+        for expected in [0xff, 0x1ff, 0x7ff] {
+            for first in [0xff, 0x1ff, 0x3ff, 0x7ff, 0x1fff] {
+                for second in [0xff, 0x1ff, 0x3ff, 0x7ff, 0x1fff] {
+                    let c0 = fake_core(&mut a, 31, 0, first);
+                    let c2 = fake_core(&mut b, 32, 1, second);
+                    let before = (a.clone(), b.clone());
+                    assert_eq!(
+                        MmeCores::check_boot_pair(&c0, &c2, expected).is_ok(),
+                        first == expected && second == expected
+                    );
+                    assert_eq!((&a, &b), (&before.0, &before.1));
+                }
+            }
+        }
     }
 
     #[test]

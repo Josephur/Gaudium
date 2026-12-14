@@ -253,7 +253,8 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         /gaudi2/cores/engine_clusters/1 are appended to
                         SCAL_CFG_OVERRIDE_PATH (composes cleanly with --nic-firmware and
                         existing pool patches; conflicting edits on that cluster are
-                        refused). Starts in MODE_PASSTHROUGH and restores MODE_PASSTHROUGH
+                        refused). Both live cores must verify before any model loads.
+                        Starts in MODE_PASSTHROUGH and restores MODE_PASSTHROUGH
                         on device teardown. On eligible BF16 and FP8 Qwen4-MoE models
                         (when libgaudium_mme.so is present and max decode batch <= 64),
                         requires CAP_WAIT_VIRT_TPC_SOB (refusing older images lacking
@@ -263,8 +264,9 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
   --mme-buckets-v2      Experimental Qwen4-35B-A3B variable-height Wave MME decode for
                         2 through 16 rows. Requires --mme-firmware. The authenticated
                         V2 image and both live cores must support CAP_INDIRECT_V2.
-                        Compact runs require the pinned CAP_COMPACT_BUCKETS image
-                        and both live cores. V1 images and prefill keep V1 routing.
+                        Compact runs accept pinned Compact and Reports images with
+                        matching live capabilities on both cores. Wave uses MMIO on
+                        both images. V1 images and prefill keep V1 routing.
                         With --serve, applies only to Qwen4-35B-A3B models. At least
                         one must be configured. Other families keep their usual path.
   --context-radar       Opt-in (default: off; needs --nic-firmware). One NIC core keeps
@@ -1002,6 +1004,8 @@ SDK environment variables the engine reads and completes:
   HABANA_SCAL_BIN_PATH / HABANA_PLUGINS_LIB_PATH
                         Left as set; when unset, set to the SDK's usual directories if
                         those exist
+  HABANA_SCAL_DEBUG_BIN_PATH
+                        Must be unset for --mme-firmware and Direct-SCAL image checks
   HABANA_PROFILE        The SDK profiler's settings. --profile-steps sets its own when
                         this is unset
 SDK environment variables the engine sets only with --no-comm-layer (left as they are

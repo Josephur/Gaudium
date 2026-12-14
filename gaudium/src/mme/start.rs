@@ -7,6 +7,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use g2cf_proto::mme_indirect as abi;
+
 use super::layout as fw;
 use crate::json::JsonValue;
 use crate::synapse::scal_fw;
@@ -27,13 +29,24 @@ pub const CLUSTER_PATH: &str = "/gaudi2/cores/engine_clusters/1";
 pub const CLUSTER_NAME: &str = "mme";
 pub const STOCK_IMAGE: &str = "eng_mme_cmpt";
 
-/// Measured G2CFirm Stage-5 images at 44437fa, 47989d3 and 1185755. All use ABI 1.
-const COMPACT_SHA256: &str = "ea2502fe92eb28deb6eb275d5452bf463209eed1b05de97644c40f94a73a2269";
-const V2_SHA256: [&str; 3] = [
-    COMPACT_SHA256,
-    "c604f7051c1fbda8b978aef7b4473907ab240d7c5ebab0736779c8cdf604c70a",
-    "af807551f6be1574f3ba96d7ee34996efd1005c07051c0a18119728f111454d3",
+/// ABI 1 MME-only overrides and the exact capabilities required on *each* live core.
+/// The Compact and Reports builds at SDK c7dd673 share the G2MC tag. Wave uses
+/// ordinary MMIO on both, with reports and retained profiles left disabled.
+const V2_PINS: [(&str, u32); 5] = [
+    ("c604f7051c1fbda8b978aef7b4473907ab240d7c5ebab0736779c8cdf604c70a", abi::CAP_V2),
+    ("af807551f6be1574f3ba96d7ee34996efd1005c07051c0a18119728f111454d3", abi::CAP_V2),
+    ("ea2502fe92eb28deb6eb275d5452bf463209eed1b05de97644c40f94a73a2269", abi::CAP_ALL),
+    ("f84ceac2e650360ee2fbf0182e28094df96d77142d39ab4eec4113089f76bcff", abi::CAP_ALL),
+    (
+        "abcfd127b63ac2b985c24cb216f023143fa94d4f27f7c113450822e39751ba05",
+        abi::CAP_ALL | abi::report::CAP_REPORTS | abi::profile::CAP_PROFILES,
+    ),
 ];
+
+// TODO(rusty-bends-overhaul): Only a full image pin selects a slot layout and live capability mask.
+fn pinned_caps(digest: &str) -> Option<u32> {
+    V2_PINS.iter().find_map(|&(pin, caps)| (pin == digest).then_some(caps))
+}
 
 /// Staged MME firmware state recorded before SynapseAI initialization.
 #[derive(Debug, Clone)]
@@ -50,11 +63,15 @@ pub struct Started {
 impl Started {
     /// Offline eligibility only. Live use additionally requires a verified ARC pair.
     pub fn is_v2(&self) -> bool {
-        V2_SHA256.contains(&self.sha256.as_str())
+        self.expected_caps().is_some()
+    }
+
+    pub(super) fn expected_caps(&self) -> Option<u32> {
+        pinned_caps(&self.sha256)
     }
 
     pub fn is_compact(&self) -> bool {
-        self.sha256 == COMPACT_SHA256
+        self.expected_caps().is_some_and(|caps| caps & abi::CAP_COMPACT_BUCKETS != 0)
     }
 }
 
@@ -153,10 +170,8 @@ fn checked_digest(bytes: &[u8]) -> Result<String, String> {
     // TODO(rusty-bends-overhaul): A tagged V2 image must match the complete measured binary.
     // V1 leaves this IVT-to-text gap zero. The digest covers the V2 and optional compact tags
     // (G2M2, capabilities and both strides), including corruption of the tag itself.
-    if hbm[0x80..0xa0] != [0; 32] && !V2_SHA256.contains(&digest.as_str()) {
-        return Err(format!(
-            "unrecognized G2M2 firmware SHA-256 {digest}, expected one of {V2_SHA256:?}"
-        ));
+    if hbm[0x80..0xa0] != [0; 32] && pinned_caps(&digest).is_none() {
+        return Err(format!("unrecognized G2M2 firmware SHA-256 {digest}"));
     }
     Ok(digest)
 }
@@ -201,6 +216,9 @@ pub unsafe fn prepare(image: &Path) -> Result<&'static Started, String> {
 /// # Safety
 /// Same single-threaded startup requirements as [`prepare`].
 pub unsafe fn prepare_with_buckets(image: &Path, buckets_requested: bool) -> Result<&'static Started, String> {
+    if std::env::var_os("HABANA_SCAL_DEBUG_BIN_PATH").is_some() {
+        return Err(format!("{FLAG}: unset HABANA_SCAL_DEBUG_BIN_PATH before staging firmware"));
+    }
     let bytes = std::fs::read(image).map_err(|e| format!("{FLAG}: read {}: {e}", image.display()))?;
     let checked = checked_digest(&bytes);
     let decision = v::mme_start(checked.is_ok());
@@ -261,7 +279,7 @@ pub unsafe fn prepare_with_buckets(image: &Path, buckets_requested: bool) -> Res
         ),
         None => eprintln!("[gaudium] {FLAG}: {OVERRIDE_ENV} = the MME cluster's image name"),
     }
-    if buckets_requested && !V2_SHA256.contains(&sha256.as_str()) {
+    if buckets_requested && pinned_caps(&sha256).is_none() {
         eprintln!("[gaudium] --mme-buckets-v2: V1 image, retaining V1 routing");
     }
     let _ = STARTED.set(Started {
@@ -324,6 +342,19 @@ mod tests {
         let mut stock_like = good;
         stock_like[hbm + 0x200..hbm + 0x204].fill(0);
         assert!(check_image(&stock_like).unwrap_err().contains("G2M1"));
+    }
+
+    #[test]
+    fn pin_selects_one_live_contract_and_rejects_partial_or_unknown_digests() {
+        let mut seen = std::collections::HashSet::new();
+        for ((pin, _), expected) in V2_PINS.into_iter().zip([0xff, 0xff, 0x1ff, 0x1ff, 0x7ff]) {
+            assert_eq!(pin.len(), 64);
+            assert!(seen.insert(pin));
+            assert_eq!(pinned_caps(pin), Some(expected));
+            assert_eq!(pinned_caps(&pin[..63]), None);
+            assert_eq!(pinned_caps(&format!("{pin}0")), None);
+        }
+        assert_eq!(pinned_caps(&"0".repeat(64)), None);
     }
 
     #[test]
