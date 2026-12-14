@@ -197,6 +197,20 @@ First compare the generated IDs for each prompt. For a pin comparison,
 keep the model, precision, prompt tokens, seed, context, schedule, wait
 policy, kernels and firmware fixed. Alternate order across fresh grants,
 warm both arms, and report decode time separately from prefill and load.
+The [offline checker](../tools/bench/q4_direct_pair.py) accepts four logs
+in ABBA order or eight in ABBA BAAB order. Use the [six prompt
+procedure](measurements/qwen4-wave-mme/direct-g2r1.md) twice in each
+process. Make each log after exit by joining the ARC check from stdout
+and the verbose records from stderr. Keep every run separate.
+
+The checker verifies both program parities, the reader and capabilities,
+the plan, and every output ID including warmups. For the token schedule
+it also checks the joined program and CPU spin settings. The second
+pass summary excludes the first prompt. Verify the actual inputs, image
+digests, lease and exit status separately. The memory report describes
+the allocation plan. Record host peak RSS separately. Older logs leave
+the streamed field unknown.
+
 For a drafter compare against K = 0 at the same precision and seed. Check
 that drafts actually ran and that some tokens were accepted. Compare
 embedding arrays directly, including the order of batched results.
