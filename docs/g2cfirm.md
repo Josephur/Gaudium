@@ -10,7 +10,7 @@ device context and authenticates its own images.
 | `--generate --q4-direct` and `--serve --q4-direct` | Direct-SCAL, with the Compact MME or the requested G2R1 reader | BF16 Qwen4-35B-A3B, one text request at a time, K = 0, context 4096 |
 | `--q4-v5-experts` and `--q4-v5-readout` | V5 owner with a separate scheduler, MME, TPC and eDMA image set | Numerical qualification of the eight-expert group and full output head from private captures |
 
-V5 does not yet run the whole model. The SDK at `bfaff271` bounds the program
+V5 does not yet run the whole model. The SDK at `f8bc8c1f` bounds the program
 owner's shared region to 256 MiB. The Direct token plan needs over 65 GiB.
 A full migration needs a way to bind the model bank and persistent state
 across programs, plus model-level tests for each scheduler and NIC combination.
@@ -20,7 +20,10 @@ The normal serving path remains available.
 
 - Keep `g2cf-proto`, `g2cf-mme-desc` and `g2cf-exec` on one revision and
   update `Cargo.lock` with them. Run `cargo check --locked --all-targets`
-  and `cargo test --locked` from `gaudium`.
+  and `cargo test --locked` from `gaudium`. Include the examples with
+  `cargo test --locked --all-targets`. Save the control binary
+  before rebuilding. Changing the host crates and changing the MME image
+  need separate measurements.
 - Verify the delivery manifest first. Use the SCAL configuration and
   image set prepared for the same SDK revision. Use absolute paths.
   Set `HABANA_SHIM_DISABLE=1` in the child and remove
@@ -54,6 +57,33 @@ role set before requesting radar, probes, a flight recorder or the
 circuit breaker. Run `--mme-selftest` and `--nic-selftest` under separate
 leases. Check the authenticated roles and the device health after exit.
 Do not infer that an unselected role has passed a test.
+
+### Media and image checks
+
+Wave serving uses the [resident device for compressed media](server.md).
+Check token counts and reject an over-budget request while the model is
+parked. Then submit a supported MP4 as the first request. Compare its
+tokens to K = 0 on the same model, request text concurrently and retry
+after disconnecting a stream. Verify the decoder selected in the logs.
+Test frame lists and software-decoded images separately.
+
+The SDK's [Queue 0 image API](https://github.com/Josephur/G2CFirm-SDK/tree/f8bc8c1f6e477866a0f2058263ca0b636ed04dd3/crates/g2cf-exec#whole-image-rotation)
+requires its own process, `rot-stock` image set and `rot.json` override.
+Run `g2cf-rot image-sweep` offline, then `g2cf-rot --queue-preflight` in
+that environment. Only `g2cf-rot --queue-images` needs a device for these
+checks. Acquire a fresh exclusive lease after the inference owner exits.
+
+For a Gaudium comparison, use the same decoded RGB8 buffer for both
+paths. Compare `Queue::rotate` to `vision::decode::apply_orientation`
+with EXIF orientation 6 for clockwise, 8 for counterclockwise and 3 for
+a half turn. Check the output dimensions and every channel. Include
+non-square images and padded strides. Check `ImagePlan::jobs` against
+`Queue::remaining_jobs` before submitting. The server continues to
+apply orientation on the host.
+
+The SDK JPEG pilot runs in simulation. A native Y8 comparison requires a
+decoder that delivers a packed grayscale frame directly. Record RGB
+channel extraction, luma-plane selection and software fallback separately.
 
 ### Direct-SCAL
 
