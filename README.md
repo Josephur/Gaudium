@@ -166,7 +166,7 @@ variable; [`docs/mcp-proxy-https.md`](docs/mcp-proxy-https.md) covers the MCP pr
 
 Only one process may open the card at a time. The
 [G2CFirm guide](docs/g2cfirm.md) covers image selection, Direct-SCAL
-generation, saved prompts and separate V5 qualification.
+generation and serving, saved prompts and separate V5 qualification.
 
 ## Contributing
 

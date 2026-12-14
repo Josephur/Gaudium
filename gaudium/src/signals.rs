@@ -1,7 +1,7 @@
 //! Process-wide signal dispositions: SIGINT / SIGTERM for clean shutdown between synced
 //! launches, and SIGPIPE ignored.
 //!
-//! Loading the SynapseAI runtime and opening the device replace the process signal dispositions:
+//! Loading SCAL directly or through SynapseAI can replace the process signal dispositions:
 //! the runtime's logger installs one crash handler for SIGINT, SIGTERM, SIGPIPE and most other
 //! signals. That handler formats and opens log files inside the signal, on the small alternate
 //! signal stack each Rust thread has, and overflows it; the resulting SIGSEGV re-enters the
@@ -58,7 +58,7 @@ pub fn install() {
 
 /// Puts the engine's dispositions back: SIGPIPE ignored always, and the stop-request handler if
 /// `install` was called earlier. Call after any step that may have changed signal dispositions:
-/// loading the runtime library, `synInitialize`, opening the device and `synDestroy`.
+/// loading the runtime library, `synInitialize`, opening or closing SCAL and `synDestroy`.
 pub fn reassert() {
     ignore_broken_pipe();
     if WANTED.load(Ordering::Relaxed) {

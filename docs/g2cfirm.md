@@ -6,8 +6,8 @@ device context and authenticates its own images.
 
 | Entry point | Execution and firmware | Coverage |
 | --- | --- | --- |
-| `--serve` and ordinary `--generate` | Wave MME or MME passthrough, with the existing scheduler and optional Gaudium NIC firmware | Normal model loading, drafting, concurrent requests and server features |
-| `--generate --q4-direct` | Direct-SCAL, with the Compact MME or the requested G2R1 reader | BF16 Qwen4-35B-A3B, one text request at a time, K = 0, context 4096 |
+| Ordinary `--serve` and `--generate` | Wave MME or MME passthrough, with the existing scheduler and optional Gaudium NIC firmware | Normal model loading, drafting, concurrent requests and server features |
+| `--generate --q4-direct` and `--serve --q4-direct` | Direct-SCAL, with the Compact MME or the requested G2R1 reader | BF16 Qwen4-35B-A3B, one text request at a time, K = 0, context 4096 |
 | `--q4-v5-experts` and `--q4-v5-readout` | V5 owner with a separate scheduler, MME, TPC and eDMA image set | Numerical qualification of the eight-expert group and full output head from private captures |
 
 V5 does not yet run the whole model. The SDK at `0d00e8a` bounds the program
@@ -82,6 +82,33 @@ token schedule, a restored prompt first runs normalization and a read-only
 head. Its first prediction then enters the usual joined decode program.
 Match the prompt IDs and checkpoint and verify the output IDs for each
 seed. Separate prefill implementations can produce different prompt state.
+
+### Serving Qwen4 text
+
+With the same external lease, process environment and G2R1 Reports
+image set as the generation example, start an isolated server on an
+unused loopback port. Keep the lease for the whole process lifetime.
+
+```sh
+gaudium --serve --q4-direct "$H6" --q4-direct-g2r1 reports \
+  --q4-direct-plan token --model "q4=$MODEL" --kernels "$KERNELS" \
+  --max-ctx 4096 --host 127.0.0.1 --port "$PORT" --no-vision
+```
+
+Concurrent clients queue for one lane. Every request starts with fresh
+state and runs its own prefill. The engine reads the full logits row
+for sampling, penalties, constraints and log probabilities. Simple
+greedy generation reads the winning token. A request whose grammar and
+token bans leave no valid continuation fails independently.
+
+Start with `--serve` and omit the ordinary global runtime flags.
+Recipe flags, drafters, the internal card queue and active NIC services
+are unavailable here. For a read-only NIC profile, use the environment
+and extra option below. The server restores its signal handlers after
+opening and closing SCAL. A client may disconnect mid-stream. SIGTERM
+asks the active request to stop between completed rows. Wait for the
+server to report card release and exit successfully before releasing
+the lease. A failed close prevents the server from reusing the device.
 
 ### Read-only NIC discovery on Direct-SCAL
 

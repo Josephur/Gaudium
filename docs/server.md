@@ -6,6 +6,11 @@ API, the live event stream the Web UI draws from, and the Web UI itself (`ui.md`
 `gaudium --help` (copied in `reference.md`). This page describes what goes over the wire; the code is in
 `gaudium/src/server/`.
 
+For the experimental [Direct-SCAL server](g2cfirm.md#serving-qwen4-text),
+use one BF16 Qwen4-35B-A3B checkpoint. Clients share one generation lane
+under an external card lease. The ordinary server still supports multiple
+models, drafters, media and active NIC services.
+
 ## 1. Requests, the API key and errors
 
 - One request per connection (`Connection: close`); bodies are JSON unless stated. `OPTIONS` gets `204`

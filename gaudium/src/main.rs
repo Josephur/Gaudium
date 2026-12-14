@@ -1103,13 +1103,15 @@ fn print_usage() {
          \x20                       other families: the model's own template, reasoning off with --no-think)\n\
          \x20 --no-think            Disable thinking block (with --chat)\n\
          \x20 --system <text>       System prompt (with --chat)\n\
-         \x20 --q4-direct <H6>      Experimental --generate only, Linux x86-64. Qwen4-35B-A3B BF16,\n\
+         \x20 --q4-direct <H6>      Experimental --generate or --serve on Linux x86-64. Qwen4 BF16,\n\
          \x20                       K=0 text, one lane, --max-ctx 4096 (3968 usable tokens).\n\
          \x20                       Greedy uses the card argmax. Positive temperatures use the\n\
          \x20                       host sampler with --seed, --top-k, --top-p and --min-p.\n\
          \x20                       Requires gaudi-card, verified H6 and the Compact MME SCAL patch.\n\
-         \x20                       Start with --generate and omit Synapse and firmware flags.\n\
-         \x20                       --profile-steps counts rows here. Its TSV gives host times and\n\
+         \x20                       Start with --generate or --serve and omit global runtime flags.\n\
+         \x20                       Direct serving takes one Qwen4-35B-A3B model, an external\n\
+         \x20                       card lease and text input only. No draft or recipe options.\n\
+         \x20                       For --generate, --profile-steps records rows. Its TSV gives\n\
          \x20                       QMAN program boundaries. Supply a new path for each trace.\n\
          \x20 --q4-direct-g2r1 <parallel|reports>  With --q4-direct, require a pinned G2R1 MME\n\
          \x20                       image on both cores. Use parallel MMIO (needs two CPUs) or\n\
@@ -4223,6 +4225,11 @@ fn run_make_cert(args: &[String]) -> Result<(), String> {
 }
 
 fn run_serve(args: &[String]) -> Result<(), String> {
+    let mut direct_h6 = None;
+    let mut direct_nic = None;
+    let mut direct_reader = None;
+    let mut direct_plan = None;
+    let mut serve_flags = Vec::new();
     let mut host = env::var("GAUDIUM_SERVE_HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
     let mut port: u16 = env::var("GAUDIUM_SERVE_PORT")
         .ok()
@@ -4335,8 +4342,20 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                 .cloned()
                 .ok_or_else(|| format!("missing value for {name}"))
         };
+        serve_flags.push(flag);
         match flag {
             "--serve" => {}
+            "--q4-direct" | "--q4-direct-nic" | "--q4-direct-plan" | "--q4-direct-g2r1" => {
+                let slot = match flag {
+                    "--q4-direct" => &mut direct_h6,
+                    "--q4-direct-nic" => &mut direct_nic,
+                    "--q4-direct-plan" => &mut direct_plan,
+                    _ => &mut direct_reader,
+                };
+                if slot.replace(next_val(&mut i, flag)?).is_some() {
+                    return Err(format!("duplicate {flag}"));
+                }
+            }
             "--draft-model" => {
                 let raw = next_val(&mut i, "--draft-model")?;
                 let (opts, path) = model_opt(&mut per_model, &raw, "--draft-model")?;
@@ -4954,6 +4973,9 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             }
         }
     }
+    if direct_h6.is_none() && (direct_nic.is_some() || direct_plan.is_some() || direct_reader.is_some()) {
+        return Err("Direct-SCAL server options require --q4-direct".into());
+    }
     // the mock engine (`--mock-engine`) runs no kernel
     let kernels_dir = match kernels_dir {
         Some(d) => d,
@@ -5123,6 +5145,12 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         switch_hold_secs,
     };
     gaudium::weight_patch::options().validate_server(&cfg.models, cfg.mock_engine.is_some(), build_cache)?;
+    if let Some(h6) = direct_h6 {
+        return gaudium::server::run_direct_server(
+            cfg, &serve_flags, PathBuf::from(h6), direct_nic.map(PathBuf::from),
+            direct_reader.as_deref(), direct_plan.as_deref(),
+        );
+    }
     // `--serve ... --build-cache`: compile the served models' recipes without the card, then exit
     if build_cache {
         return gaudium::server::build_cache(&cfg, &build_cache_only);
@@ -5338,6 +5366,7 @@ fn main() {
     // taken from the front (before the mode) so every mode works with it and no later
     // argument, such as a prompt that reads like the flag, is ever taken for it
     // `--no-comm-layer` and the `--flight-recorder` options, in any order
+    let original_count = args.len();
     let mut comm_layer_off = false;
     let mut placement_dir = None;
     let mut busy_wait = None;
@@ -5433,6 +5462,14 @@ fn main() {
                 process::exit(2);
             }
         }
+    }
+    // Reject front options before installing any Wave image or NIC controls.
+    if args.get(1).is_some_and(|a| a == "--serve")
+        && args.len() != original_count
+        && args.iter().any(|a| a == "--q4-direct")
+    {
+        eprintln!("FAIL: Direct-SCAL requires --serve first without global runtime options");
+        process::exit(2);
     }
     if (env::var_os("GAUDIUM_Q4_CAPTURE_W12").is_some() || env::var_os("GAUDIUM_Q4_CAPTURE_HOT").is_some())
         && (!cfg!(all(target_os = "linux", target_arch = "x86_64"))

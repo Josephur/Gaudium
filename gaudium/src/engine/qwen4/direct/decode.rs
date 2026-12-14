@@ -35,6 +35,26 @@ use std::{
 };
 
 type Reply<T> = std::result::Result<T, String>;
+type Teardown = Arc<Mutex<Option<String>>>;
+
+fn failed_close(status: &Teardown, reason: String) -> String {
+    *status.lock().unwrap_or_else(|p| p.into_inner()) = Some(reason.clone());
+    reason
+}
+
+/// Only a host picker rejection after a completed row is request-local.
+/// Device, ledger, lease and readback failures must close the owner.
+#[derive(Debug)]
+struct PickRejected(String);
+
+impl std::fmt::Display for PickRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for PickRejected {}
+
 type Ledger = [u64; 5];
 const SHARED: u64 = 48 << 20;
 const VOCAB: u64 = 248_320;
@@ -57,6 +77,7 @@ pub fn validate_sampler(p: &GenParams) -> Reply<()> {
 enum Event {
     Token(i32),
     Complete(Box<GenReport>),
+    Rejected(String),
 }
 
 struct Request {
@@ -67,6 +88,7 @@ struct Request {
 }
 
 struct Load {
+    teardown: Teardown,
     model: PathBuf,
     nic: Option<PathBuf>,
     readout: Option<PathBuf>,
@@ -83,7 +105,7 @@ struct Engine {
     ledger: Ledger,
     requests: Option<SyncSender<Request>>,
     worker: Option<JoinHandle<Reply<()>>>,
-    teardown: Arc<Mutex<Option<String>>>,
+    teardown: Teardown,
 }
 
 /// The opt-in generation backend. Keep the program set private to the same
@@ -148,7 +170,9 @@ pub fn load_with_profile(
     spec.moe_routed = true;
     let (commands, rx) = mpsc::sync_channel(0);
     let (tx, started) = mpsc::sync_channel(1);
+    let teardown = cfg.teardown_err.clone().unwrap_or_default();
     let load = Load {
+        teardown: teardown.clone(),
         model: cfg.model_dir.clone(),
         nic: nic.map(Path::to_owned),
         readout: readout.map(Path::to_owned),
@@ -167,7 +191,7 @@ pub fn load_with_profile(
     let Ok(ledger) = started.recv() else {
         return Err(worker
             .join()
-            .map_err(|_| "direct owner panicked at load")?
+            .map_err(|_| failed_close(&teardown, "direct owner panicked at load".into()))?
             .err()
             .unwrap_or_else(|| "direct owner closed before load".to_owned()));
     };
@@ -176,7 +200,7 @@ pub fn load_with_profile(
         ledger,
         requests: Some(commands),
         worker: Some(worker),
-        teardown: Arc::new(Mutex::new(None)),
+        teardown,
     }))
 }
 
@@ -190,8 +214,11 @@ impl GenEngine for Engine {
     fn hbm_bytes(&self) -> Ledger {
         self.ledger
     }
-    fn teardown_status(&self) -> Option<Arc<Mutex<Option<String>>>> {
+    fn teardown_status(&self) -> Option<Teardown> {
         Some(self.teardown.clone())
+    }
+    fn is_poisoned(&self) -> bool {
+        self.requests.is_none()
     }
     fn generate_cancellable(
         &mut self,
@@ -205,7 +232,8 @@ impl GenEngine for Engine {
         let cancelled = || cancel.is_some_and(|b| b.load(Ordering::Relaxed));
         stop.store(cancelled(), Ordering::Relaxed);
         let (reply, events) = mpsc::sync_channel(1);
-        self.requests
+        if self
+            .requests
             .as_ref()
             .ok_or("closed direct engine")?
             .send(Request {
@@ -214,7 +242,11 @@ impl GenEngine for Engine {
                 cancel: stop.clone(),
                 reply,
             })
-            .map_err(|_| "direct owner unavailable")?;
+            .is_err()
+        {
+            self.requests.take();
+            return Err("direct owner unavailable".into());
+        }
         loop {
             if cancelled() {
                 stop.store(true, Ordering::Relaxed);
@@ -222,9 +254,16 @@ impl GenEngine for Engine {
             match events.recv_timeout(Duration::from_millis(20)) {
                 Ok(Ok(Event::Token(id))) => on_token(id),
                 Ok(Ok(Event::Complete(report))) => return Ok(*report),
-                Ok(Err(e)) => return Err(e),
+                Ok(Ok(Event::Rejected(e))) => return Err(e),
+                Ok(Err(e)) => {
+                    self.requests.take();
+                    return Err(e);
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(_) => return Err("direct owner exited during generation".into()),
+                Err(_) => {
+                    self.requests.take();
+                    return Err("direct owner exited during generation".into());
+                }
             }
         }
     }
@@ -239,7 +278,7 @@ impl Drop for Engine {
                 .unwrap_or_else(|_| Err("direct owner panicked".into()))
             {
                 eprintln!("[gaudium] Direct-SCAL shutdown error: {e}");
-                *self.teardown.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
+                failed_close(&self.teardown, e);
             }
         }
     }
@@ -264,6 +303,38 @@ struct Model<'a> {
 // HBM in addition to user commands. The host DMA staging pool is separate.
 const SETUP: u64 = 3 * 4096;
 const COMPACT: u64 = 3 << 20;
+
+fn allocation(plan: &DecodePlan) -> Result<DagConfig> {
+    Ok(DagConfig {
+        hbm_bytes: plan
+            .storage
+            .bytes()
+            .checked_next_multiple_of(4096)
+            .ok_or("HBM plan overflow")?,
+        shared_bytes: SHARED,
+    })
+}
+
+impl super::Options {
+    /// Check the same resident plan as the worker without opening a device.
+    pub(crate) fn serving_bytes(self, spec: &ModelSpec) -> Reply<u64> {
+        let (plan, _) = if self.schedule == Schedule::Token {
+            DecodePlan::token(spec)?
+        } else {
+            DecodePlan::resident(spec)?
+        };
+        let report = allocation(&plan)
+            .and_then(|config| memory_plan(&plan, config))
+            .map_err(|e| e.to_string())?;
+        // TODO(rusty-bends-overhaul): The five disjoint classes, including
+        // page padding and SDK reservations, fit the reported capacity.
+        report
+            .totals()
+            .into_iter()
+            .try_fold(0u64, u64::checked_add)
+            .ok_or_else(|| "Direct-SCAL serving allocation overflow".into())
+    }
+}
 
 fn memory_plan(
     plan: &DecodePlan,
@@ -419,20 +490,17 @@ fn run(
         .read_to_end(&mut bytes)?;
     let coefficients = Coefficients::verify(H6_VERSION, &bytes)?;
     let (_exclusive, lease) = Lease::acquire()?;
-    let hbm_bytes = plan
-        .storage
-        .bytes()
-        .checked_next_multiple_of(4096)
-        .ok_or("HBM plan overflow")?;
-    let config = DagConfig {
-        hbm_bytes,
-        shared_bytes: SHARED,
-    };
+    let config = allocation(&plan)?;
     let mem_report = memory_plan(&plan, config)?;
-    let mut session = match load.nic.as_deref() {
-        Some(root) => super::nic_profile::open(root, load.options.reader, config, &lease)?,
-        None => load.options.reader.open(config)?,
+    // SCAL alone loads the vendor logger, which takes SIGTERM and SIGPIPE
+    // even when Synapse is absent. Restore the server's handlers on either
+    // outcome before accepting another request or reporting an open error.
+    let opened = match load.nic.as_deref() {
+        Some(root) => super::nic_profile::open(root, load.options.reader, config, &lease),
+        None => load.options.reader.open(config),
     };
+    crate::signals::reassert();
+    let mut session = opened?;
     let outcome = (|| -> Result<()> {
         lease.verify()?;
         load.options.reader.configure(&mut session, load.verbose)?;
@@ -536,6 +604,13 @@ fn run(
                     let _ = request.reply.send(Ok(Event::Complete(Box::new(report))));
                 }
                 Err(err) => {
+                    // TODO(rusty-bends-overhaul): A host-only failure leaves
+                    // no pending work. The next request resets all state.
+                    if err.is::<PickRejected>() {
+                        owner.verify_environment(&mut session)?;
+                        let _ = request.reply.send(Ok(Event::Rejected(err.to_string())));
+                        continue;
+                    }
                     let message = err.to_string();
                     let _ = request.reply.send(Err(message));
                     return Err(err);
@@ -546,14 +621,53 @@ fn run(
         owner.programs.verify(&mut session)
     })();
     let closed = session.close();
+    crate::signals::reassert();
     if let Err(e) = closed {
-        return Err(match outcome {
+        // The load can fail before there is an Engine to drop. In either
+        // case the server must suppress further card acquisition on failure.
+        let reason = match outcome {
             Ok(()) => format!("Direct-SCAL close: {e}"),
             Err(problem) => format!("{problem}, Direct-SCAL close: {e}"),
-        }
-        .into());
+        };
+        return Err(failed_close(&load.teardown, reason).into());
     }
     outcome
+}
+
+#[cfg(test)]
+#[test]
+fn a_host_rejection_keeps_the_owner_but_a_device_failure_retires_it() {
+    let (commands, rx) = mpsc::sync_channel::<Request>(0);
+    let worker = thread::spawn(move || {
+        let a = rx.recv().unwrap();
+        a.reply
+            .send(Ok(Event::Rejected("no candidate".into())))
+            .unwrap();
+        let b = rx.recv().unwrap();
+        b.reply.send(Err("failed drain".into())).unwrap();
+        Err("failed drain".into())
+    });
+    let teardown = Teardown::default();
+    let mut engine = Engine {
+        spec: crate::engine::qwen4::tests::spec_35b(),
+        ledger: [0; 5],
+        requests: Some(commands),
+        worker: Some(worker),
+        teardown: teardown.clone(),
+    };
+    let request = |engine: &mut Engine| {
+        engine
+            .generate_cancellable(&[1], &GenParams::default(), None, &mut |_| {})
+            .err()
+            .unwrap()
+    };
+    assert_eq!(request(&mut engine), "no candidate");
+    assert!(!engine.is_poisoned());
+    assert_eq!(request(&mut engine), "failed drain");
+    assert!(engine.is_poisoned());
+    assert_eq!(request(&mut engine), "closed direct engine");
+    drop(engine);
+    assert_eq!(teardown.lock().unwrap().as_deref(), Some("failed drain"));
 }
 
 #[cfg(test)]
@@ -615,6 +729,13 @@ fn token_layout_moves_fourteen_gathers_into_the_reported_step_buffers() {
         memory_plan(plan, config).unwrap().totals()
     };
     let (old, new) = (totals(&base), totals(&plan));
+    use super::Options;
+    assert_eq!(
+        Options::default().serving_bytes(&spec).unwrap(),
+        old.iter().sum::<u64>()
+    );
+    let token = Options::parse(Some("reports"), Some("token")).unwrap();
+    assert_eq!(token.serving_bytes(&spec).unwrap(), new.iter().sum::<u64>());
     assert_eq!(new[..3], old[..3]);
     assert_eq!(new[3], old[3] + 14 * 2_228_224);
 }

@@ -1098,13 +1098,15 @@ Generate options:
                         other families: the model's own template, reasoning off with --no-think)
   --no-think            Disable thinking block (with --chat)
   --system <text>       System prompt (with --chat)
-  --q4-direct <H6>      Experimental --generate only, Linux x86-64. Qwen4-35B-A3B BF16,
+  --q4-direct <H6>      Experimental --generate or --serve on Linux x86-64. Qwen4 BF16,
                         K=0 text, one lane, --max-ctx 4096 (3968 usable tokens).
                         Greedy uses the card argmax. Positive temperatures use the
                         host sampler with --seed, --top-k, --top-p and --min-p.
                         Requires gaudi-card, verified H6 and the Compact MME SCAL patch.
-                        Start with --generate and omit Synapse and firmware flags.
-                        --profile-steps counts rows here. Its TSV gives host times and
+                        Start with --generate or --serve and omit global runtime flags.
+                        Direct serving takes one Qwen4-35B-A3B model, an external
+                        card lease and text input only. No draft or recipe options.
+                        For --generate, --profile-steps records rows. Its TSV gives
                         QMAN program boundaries. Supply a new path for each trace.
   --q4-direct-g2r1 <parallel|reports>  With --q4-direct, require a pinned G2R1 MME
                         image on both cores. Use parallel MMIO (needs two CPUs) or

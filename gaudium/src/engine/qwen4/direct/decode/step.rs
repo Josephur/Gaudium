@@ -22,7 +22,7 @@ pub(super) fn admit(prompt: &[i32], p: &GenParams) -> Reply<SequenceBudget> {
     {
         return Err("direct Qwen4 needs nonempty input and token IDs in 0..248320".into());
     }
-    if p.spec_k.is_some()
+    if p.spec_k.is_some_and(|k| k != 0)
         || p.force_draft_k.is_some()
         || p.insight.is_some()
         || p.steer.is_some()
@@ -264,7 +264,9 @@ impl Model<'_> {
         let picked = if sample {
             let input = report.prompt_tokens + pos - 1;
             let values = row.as_deref_mut().ok_or("missing Direct sampling row")?;
-            picker.pick(params, values, input as u64)?
+            picker
+                .pick(params, values, input as u64)
+                .map_err(PickRejected)?
         } else {
             predicted
         };
@@ -470,8 +472,20 @@ mod tests {
         p.min_p = -0.01;
         assert!(admit(&[0], &p).is_err());
         p.min_p = 0.05;
+        p.spec_k = Some(0);
+        assert!(admit(&[0], &p).is_ok());
         p.spec_k = Some(1);
         assert!(admit(&[0], &p).is_err());
+    }
+
+    #[test]
+    fn picker_rejections_cannot_be_confused_with_failed_device_checks() {
+        let rejected: Box<dyn std::error::Error> = PickRejected("no token".into()).into();
+        assert!(rejected.is::<PickRejected>());
+        assert_eq!(rejected.to_string(), "no token");
+        // Matching the message alone cannot permit another request.
+        let failed: Box<dyn std::error::Error> = rejected.to_string().into();
+        assert!(!failed.is::<PickRejected>());
     }
 
     #[test]

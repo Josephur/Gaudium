@@ -439,6 +439,7 @@ fn harness_with(
         tier: Arc::clone(&tier),
     };
     let state = Arc::new(AppState {
+        direct: None,
         card: None,
         cfg: ServerConfig {
             host: "127.0.0.1".into(),
@@ -1034,6 +1035,7 @@ fn model_harness_edit(
     edit(&mut model);
     let engine = h.state.slot.lock().unwrap().engine.take();
     let state = Arc::new(AppState {
+        direct: None,
         card: None,
         cfg: server_cfg,
         models: vec![model],
@@ -1183,6 +1185,7 @@ fn media_harness(max_patches: u64, max_tokens: u64, audio: Option<audio_in::Audi
     };
     let engine = h.state.slot.lock().unwrap().engine.take();
     let state = Arc::new(AppState {
+        direct: None,
         card: None,
         cfg: h.state.cfg.clone(),
         models: vec![model],
@@ -3753,6 +3756,7 @@ fn lane_harness_family(n: usize, family: ModelFamily) -> Harness {
     let mut cfg = h.state.cfg.clone();
     cfg.parallel = n as u64;
     let state = Arc::new(AppState {
+        direct: None,
         card: None,
         cfg,
         models: vec![model],
@@ -4103,6 +4107,7 @@ fn failed_eager_prepare_teardown_blocks_subsequent_opens() {
         switch_hold: Duration::ZERO,
     };
     let state = Arc::new(AppState {
+        direct: None,
         card: None,
         cfg,
         models: vec![model],
@@ -4226,6 +4231,7 @@ fn failed_engine_drop_with_card_queue_keeps_lock_stuck_without_unlocking() {
         switch_hold: Duration::ZERO,
     };
     let state = Arc::new(AppState {
+        direct: None,
         card: Some(Arc::clone(&q)),
         cfg: h.state.cfg.clone(),
         models: vec![model],

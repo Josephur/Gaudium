@@ -4,6 +4,83 @@
 use std::process::Command;
 
 #[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn direct_serving_rejects_incompatible_options_before_model_or_card_access() {
+    let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+        .args([
+            "--mme-firmware",
+            "missing",
+            "--serve",
+            "--q4-direct",
+            "missing",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("without global runtime options"));
+
+    for (args, message) in [
+        (
+            vec!["--q4-direct-nic", "/unused"],
+            "server options require --q4-direct",
+        ),
+        (
+            vec!["--q4-direct-plan", "token"],
+            "server options require --q4-direct",
+        ),
+        (
+            vec!["--q4-direct", "x", "--q4-direct", "x"],
+            "duplicate --q4-direct",
+        ),
+        (
+            vec!["--q4-direct", "x", "--draft-model", "test=none"],
+            "does not support --draft-model",
+        ),
+        (vec!["--q4-direct", "x", "--parallel", "2"], "one lane"),
+        (
+            vec!["--q4-direct", "x", "--max-ctx", "8192"],
+            "context 4096",
+        ),
+        (
+            vec!["--q4-direct", "x", "--precision", "test=fp8"],
+            "requires BF16",
+        ),
+        (
+            vec!["--q4-direct", "x", "--model", "other=elsewhere"],
+            "requires one Qwen4",
+        ),
+        (
+            vec!["--q4-direct", "x", "--mock-engine"],
+            "does not support --mock-engine",
+        ),
+        (
+            vec!["--q4-direct", "x", "--q4-direct-plan", "token"],
+            "needs --q4-direct-g2r1 reports",
+        ),
+        (vec!["--q4-direct", "absent-h6"], "needs an H6 file"),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+            .args([
+                "--serve",
+                "--model",
+                "test=absent",
+                "--kernels",
+                "absent",
+                "--max-ctx",
+                "4096",
+            ])
+            .args(&args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && stderr.contains(message),
+            "{args:?} {stderr}"
+        );
+    }
+}
+
+#[test]
 fn debug_search_path_cannot_override_a_staged_mme_image() {
     for path in ["", "alternate-images"] {
         let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))

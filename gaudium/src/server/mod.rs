@@ -91,6 +91,8 @@ mod turn_prefill;
 mod penalty_fields;
 mod proxy;
 mod recipe_prepare;
+mod direct;
+pub use direct::run_direct_server;
 pub use recipe_prepare::RecipePreparation;
 use recipe_prepare::{
     reclaim_recipe_staging, server_recipe_cache, spawn_idle_recipe_worker,
@@ -585,6 +587,7 @@ impl EventHub {
 }
 
 struct AppState {
+    direct: Option<direct::Direct>,
     cfg: ServerConfig,
     models: Vec<RegisteredModel>,
     slot: Mutex<EngineSlot>,
@@ -1362,6 +1365,9 @@ impl AppState {
         prepare_cancelled: &dyn Fn() -> bool,
     ) -> Result<(), String> {
         self.ensure_loaded_using(target_idx, force_unpark, wait_cancelled, prepare_cancelled, |cfg| {
+            if let Some(direct) = &self.direct {
+                return direct.load(cfg);
+            }
             match self.cfg.mock_engine {
                 Some(tok_s) => crate::engine::mock::MockEngine::load(cfg, tok_s)
                     .map(|e| Box::new(e) as Box<dyn GenEngine>),
@@ -1422,6 +1428,12 @@ impl AppState {
                 }
             }
             let op = self.card_op.lock().unwrap();
+            // The Direct lease ends with this process. A client or admin
+            // request waiting on the operation lock must not reopen the
+            // device after shutdown has parked its owner.
+            if self.direct.is_some() && crate::signals::term_requested() {
+                return Err("Direct-SCAL server is shutting down".into());
+            }
             if self.card.as_ref().map_or(true, |cq| cq.has_turn()) {
                 break op;
             }
@@ -2811,6 +2823,10 @@ fn log_cert_expiry(cert: &Path) {
 const ACCEPT_WAIT_MS: i32 = 200;
 
 pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
+    run_server_with(cfg, None)
+}
+
+fn run_server_with(cfg: ServerConfig, direct: Option<direct::Direct>) -> Result<(), String> {
     if cfg.models.is_empty() {
         return Err("at least one --model <dir> is required for --serve".into());
     }
@@ -3025,7 +3041,15 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
         let card_hbm = crate::media::probe::probe_hw_media()
             .map(|p| p.dram_size_bytes)
             .filter(|&b| b > 0);
-        launch_checks(&cfg, card_hbm)?;
+        if let Some(owner) = &direct {
+            let planned = owner.resident_bytes;
+            if let Some(capacity) = card_hbm.filter(|&n| n < planned) {
+                return Err(format!("Direct-SCAL needs {planned} HBM bytes, card has {capacity}"));
+            }
+            eprintln!("[server] Direct-SCAL resident allocation {planned} bytes including SDK reservations");
+        } else {
+            launch_checks(&cfg, card_hbm)?;
+        }
     }
 
     let host_cache = host_cache_of(&cfg)?;
@@ -3065,6 +3089,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
     // several models, and fails the load of a server of one (`nic::options::decide`)
     crate::nic::options::set_several_models(serves_several_models(&cfg));
     let state = Arc::new(AppState {
+        direct,
         cfg: cfg.clone(),
         models,
         slot: Mutex::new(EngineSlot {
@@ -3322,9 +3347,12 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
     if let Some(worker) = recipe_worker {
         let _ = worker.join();
     }
-    let _ = state.park(false, "server shutdown");
+    let released = state.park(false, "server shutdown");
     if let Some(cq) = &state.card {
         cq.shutdown();
+    }
+    if state.direct.is_some() {
+        released?;
     }
     Ok(())
 }
@@ -6727,7 +6755,9 @@ fn run_prompt(
         seed: choices::choice_seed(seed, r as u64),
         logprobs: taps[r].clone(),
         insight: insight_tap.clone().filter(|_| r == 0),
-        steer: Some(steer[r].clone()),
+        // Direct NIC discovery has no steering transport. An actual steering
+        // request was rejected by steer_ask before loading the engine.
+        steer: state.direct.is_none().then(|| steer[r].clone()),
         ..params.clone()
     };
 
