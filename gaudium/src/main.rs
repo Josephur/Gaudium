@@ -149,7 +149,10 @@ fn print_usage() {
          \x20                                           speculative method of the suite file with its\n\
          \x20                                           fixed images (gaudium/tests/vision_suite), one\n\
          \x20                                           --generate process per row, one after another\n\
-         \x20                                           (this process never opens the card)\n\
+         \x20                                           (this process never opens the card). Each row\n\
+         \x20                                           restages the selected MME and NIC firmware\n\
+         \x20                                           and rechecks it on live runs. Pass Qwen4-only\n\
+         \x20                                           options only to a Qwen4 subset (--only).\n\
          \x20 gaudium --trim-cache --cache-max-gb <N> [options]\n\
          \x20                                           Remove the least recently used recipes of the\n\
          \x20                                           recipe cache until it fits N GiB (host only;\n\

@@ -144,7 +144,10 @@ Usage:
                                             speculative method of the suite file with its
                                             fixed images (gaudium/tests/vision_suite), one
                                             --generate process per row, one after another
-                                            (this process never opens the card)
+                                            (this process never opens the card). Each row
+                                            restages the selected MME and NIC firmware
+                                            and rechecks it on live runs. Pass Qwen4-only
+                                            options only to a Qwen4 subset (--only).
   gaudium --trim-cache --cache-max-gb <N> [options]
                                             Remove the least recently used recipes of the
                                             recipe cache until it fits N GiB (host only;

@@ -71,6 +71,32 @@ references come from one request at a time (`--write-ref`, best against a `--par
 server), then every case runs beside the other prompts at each concurrency (`--check`). A case
 fails when its stream differs from its reference or its answer lacks the case's expected words.
 
+## Running with G2CFirm
+
+Use the same global firmware flags for the cache build and the live run.
+The parent checks and stages its selections, then gives each child the
+original SCAL environment and the paths to the checked copies. Each row
+stages its own images and authenticates the live cores before loading the
+model. Check the row's `stderr.txt` for the expected image digests and
+core capabilities. See the [G2CFirm guide](g2cfirm.md) for the profiles.
+
+For a Qwen4 DFlash2 row, run the following command under an exclusive
+card lease. Use a new output directory for each run.
+
+```sh
+gaudium --no-comm-layer --nic-firmware "$NIC" --mme-firmware "$MME" \
+  --mme-buckets-v2 --vision-suite gaudium/tests/vision_suite/suite.json \
+  --only qwen4-35b-a3b-bf16/dflash2 --models "$MODELS" --kernels "$KERNELS" \
+  --cache-dir "$CACHE" --out "$RESULTS"
+```
+
+Add `--build-cache` for an offline build. For other families, omit the
+Qwen4-only `--mme-buckets-v2`. The live row also inherits the wait budget,
+NIC recorder and circuit breaker selections. Radar, probes, steering and
+tap capture follow the recipe into both modes. Model-specific probes and
+steering files use the suite's model name. Each capture directory gets a
+numbered subdirectory per selected row. Keep all output private.
+
 ## Adding a model family or a drafter
 
 A new family is one more entry of `models` in the suite file, a new drafter one more entry of a
