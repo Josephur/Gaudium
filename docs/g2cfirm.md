@@ -52,6 +52,15 @@ command this second option is specific to Qwen4. Other model families
 can load the same image in passthrough mode. With a multi-model server,
 the request's model and engine determine whether to use Wave.
 
+For Qwen4 DFlash2, each active lane verifies the draft and one target
+row. With `--mme-buckets-v2` the BF16 expert path accepts up to 64 rows
+per launch. With a block of eight, the automatic draft widths are 1, 3
+and 7 through eight lanes, then 1 and 3 for nine through sixteen lanes.
+FP8 experts support all three widths through sixteen lanes. An explicit
+width still has to fit the launch. Keep the same lane count, draft
+model and NIC feature flags when preparing the recipe cache offline.
+The NIC watchdog can change which tensors a recipe has to expose.
+
 The engine checks the pinned digest, ABI, capabilities and advancing
 heartbeats of **both** MME cores before sending bucket commands. The
 Compact and Reports images have different expected capability words.

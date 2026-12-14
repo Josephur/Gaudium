@@ -2108,6 +2108,32 @@ fn spec_widths(draft_k: &[u64], block: u64) -> Result<Vec<u64>, String> {
 /// on a dense model (each row routes to its own experts), so a narrow width is in the set.
 pub(crate) const Q4_DEFAULT_WIDTHS: [u64; 3] = [1, 3, 7];
 
+fn wave_row_limit(fp8_moe: bool) -> u64 {
+    if fp8_moe {
+        mme_moe::WAVE_FP8_MAX_T
+    } else {
+        mme_moe::WAVE_BF16_MAX_T
+    }
+}
+
+/// A batched DFlash2 verifier also consumes one target row per active
+/// lane. Plan for every lane choosing the widest step at the same time.
+/// Only the automatic ladder may shrink. An explicit width still has to
+/// pass the normal full-model Wave eligibility check.
+pub(crate) fn fit_wave_defaults(
+    widths: &mut Vec<u64>,
+    lanes: usize,
+    fp8_moe: bool,
+    buckets_requested: bool,
+) {
+    if !buckets_requested {
+        return;
+    }
+    // TODO(rusty-bends-overhaul): every mixed batch has sum(k + 1) <= the Wave row cap.
+    let rows_per_lane = wave_row_limit(fp8_moe).checked_div(lanes as u64).unwrap_or(0);
+    widths.retain(|&k| k < rows_per_lane);
+}
+
 /// What a speculative decode did.
 #[derive(Debug, Default)]
 struct SpecRun {
@@ -2879,8 +2905,25 @@ impl Qwen4Engine {
                 .all(|e| kenv.present_elfs.contains_key(*e))
             && kenv.step_glue_hash().is_some();
         let batched_sampled = n_lanes > 1 && have_samp;
+        let buckets_requested = crate::mme::start::started().is_some_and(|s| s.buckets_requested);
         let ks = match (&df2, &mtp_cfg) {
-            (Some(_), _) => spec_widths(cfg.spec.as_ref().map_or(&[][..], |s| &s.draft_k), block)?,
+            (Some(_), _) => {
+                let requested = cfg.spec.as_ref().map_or(&[][..], |s| &s.draft_k);
+                let mut widths = spec_widths(requested, block)?;
+                if requested.is_empty() {
+                    let before = widths.len();
+                    fit_wave_defaults(&mut widths, n_lanes, spec.has_fp8_moe(), buckets_requested);
+                    if widths.is_empty() {
+                        return Err(format!("no Qwen4 DFlash2 verify width fits {n_lanes} Wave lanes"));
+                    }
+                    if widths.len() != before {
+                        eprintln!(
+                            "[gaudium] qwen4: Wave row budget for {n_lanes} lanes selects DFlash2 widths {widths:?}"
+                        );
+                    }
+                }
+                widths
+            }
             (_, Some(m)) => m.widths.clone(),
             (None, None) => Vec::new(),
         };
@@ -2895,9 +2938,14 @@ impl Qwen4Engine {
             && mme_moe::mme_wave_model_eligible(&spec, true, keep_cal, max_decode_t);
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let direct_capture = direct::capture::Capture::request(cfg, &spec, mme_wave, run)?;
-        if crate::mme::start::started().is_some_and(|s| s.buckets_requested)
-            && (!mme_wave || !mme_moe::v2_model(&spec))
-        {
+        if buckets_requested && (!mme_wave || !mme_moe::v2_model(&spec)) {
+            let cap = wave_row_limit(spec.has_fp8_moe());
+            if max_decode_t > cap {
+                return Err(format!(
+                    "--mme-buckets-v2 needs {max_decode_t} verify rows for {n_lanes} lanes with \
+                     {max_verify_rows} rows each, above the Wave limit of {cap}. Reduce --parallel or --draft-k."
+                ));
+            }
             return Err("--mme-buckets-v2 requires Qwen4-35B-A3B with eligible Wave MME kernels".into());
         }
         if crate::mme::start::started().is_some() && !mme_wave {
@@ -6889,6 +6937,36 @@ mod tests {
         assert!(spec_widths(&[8], 8).is_err());
         assert!(spec_widths(&[0, 3], 8).is_err());
         assert!(spec_widths(&[], 1).is_err());
+    }
+
+    #[test]
+    fn wave_dflash_defaults_fit_every_active_lane_and_the_block() {
+        for lanes in 1..=crate::engine::MAX_LANES as usize {
+            for block in [2, 4, 8, 16] {
+                for (fp8, buckets) in [(false, false), (true, true), (false, true)] {
+                    let mut ks = spec_widths(&[], block).unwrap();
+                    fit_wave_defaults(&mut ks, lanes, fp8, buckets);
+                    let mut expected = spec_widths(&[], block).unwrap();
+                    if buckets && !fp8 && lanes > 8 {
+                        expected.retain(|&k| k != 7);
+                    }
+                    assert_eq!(ks, expected, "block {block}, lanes {lanes}, FP8 {fp8}");
+                    if buckets {
+                        let mut spec = spec_35b();
+                        spec.fp8_weights = fp8;
+                        let rows = lanes as u64 * (*ks.last().unwrap() + 1);
+                        assert!(rows <= wave_row_limit(fp8));
+                        assert!(mme_moe::mme_wave_model_eligible(&spec, true, false, rows));
+                        assert!(mme_moe::wave_geometry(spec.experts_per_tok, rows, spec.n_experts).is_some());
+                    }
+                }
+            }
+        }
+        for invalid in [0, usize::MAX] {
+            let mut ks = Q4_DEFAULT_WIDTHS.to_vec();
+            fit_wave_defaults(&mut ks, invalid, false, true);
+            assert!(ks.is_empty());
+        }
     }
 
     #[test]

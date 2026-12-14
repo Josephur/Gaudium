@@ -770,6 +770,12 @@ impl AppState {
                 let is_q4_mtp = m.spec.family == ModelFamily::Qwen4Moe && kind == "mtp";
                 if is_q4_dflash {
                     ks = crate::engine::qwen4::Q4_DEFAULT_WIDTHS.to_vec();
+                    crate::engine::qwen4::fit_wave_defaults(
+                        &mut ks,
+                        m.lanes,
+                        fp8_moe_experts,
+                        crate::mme::start::started().is_some_and(|s| s.buckets_requested),
+                    );
                 } else if is_q4_mtp {
                     ks = crate::engine::qwen4::Q4_MTP_DEFAULT_WIDTHS.to_vec();
                 }

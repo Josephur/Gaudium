@@ -235,6 +235,12 @@ whether the request samples:
 | `T<tree>` | MTP draft tree (`--tree`) |
 | `<kind>:<K,...>` | another drafter kind with its widths |
 
+Qwen4 DFlash2 uses `df-ap` for adaptive greedy decoding and `0` for sampling.
+When `--mme-buckets-v2` is active, the server limits the automatic draft widths
+to the [Wave row budget](g2cfirm.md#wave-mme-and-nic) for the configured lane count.
+With BF16 experts and `--parallel 16`, a three-token draft uses four rows
+per lane, filling all 64 rows when all sixteen lanes are active.
+
 The `hello` event names the labels the resident model runs (`methods.greedy`, `methods.sampled`,
 `methods.loaded`) and those that only run greedy (`methods.greedy_only`); each model entry's `meta`
 names its greedy and sampled labels. A request may ask for one with
