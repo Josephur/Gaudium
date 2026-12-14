@@ -306,6 +306,19 @@ per generated token when requested. It compares both chat and text
 completion formats. A plain request and a streaming request each
 count once. Rechecking a final stream event adds no output tokens.
 
+For single-choice streams that expose complete launch timings, also run
+
+```sh
+python3 tools/quality/check_serving.py --check-steps "$CANDIDATE"
+```
+
+Use uninterrupted replies and a prompt that produces visible draft pieces
+when testing `gaudium_ghost`. The checker reconciles each launch with the
+final `aseq` and token IDs. It checks draft width, remaining space, accepted
+pieces and rejected pieces for previews sent on their own or with the
+previous step. Preview pieces never add to the output count. Test resumed
+thinking and streams with several choices separately.
+
 ### Read-only NIC discovery on Direct-SCAL
 
 This opt-in path uses the SDK's stock scheduler. It authenticates the

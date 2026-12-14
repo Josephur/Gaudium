@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from check_serving import archive, compare
+from check_serving import archive, check_steps, compare
 
 
 def save(root, key, request, reply):
@@ -43,6 +43,68 @@ def wire(root, request, events, ids):
     body = "".join("data: " + json.dumps(x) + "\n\n" for x in frames)
     (root / "x.sse").write_text(body + "data: [DONE]\n\n")
     save(root, "x", dict(stream=True, n=len(ids), **request), frames[-1])
+
+
+def launch_trace():
+    def event(step, tokens, drafted, accepted, **ghost):
+        timings = dict(launches=step, predicted_n=tokens, draft_n=drafted, draft_n_accepted=accepted)
+        return dict(timings=timings, gaudium_ghost=ghost)
+
+    last = event(2, 4, 6, 3, settle=dict(solid=1, faded=0))
+    last["gaudium"] = dict(tokens=[1, 2, 3, 4], steps=2, aseq="10",
+                           spec=dict(steps=2, drafted=6, accepted=3))
+    return [
+        event(0, 1, 0, 0),
+        dict(gaudium_ghost=dict(draft=dict(width=3, tokens=[" a", " b", " c"]))),
+        event(1, 3, 3, 1, settle=dict(solid=1, faded=2), draft=dict(width=3, tokens=[" d"])),
+        last,
+    ]
+
+
+class LaunchChecks(unittest.TestCase):
+    request = dict(gaudium_ghost=True, max_tokens=4)
+
+    def test_preview_can_follow_settlement_or_have_its_own_frame(self):
+        events = launch_trace()
+        self.assertEqual(check_steps(self.request, events), 4)
+        draft = events[2]["gaudium_ghost"].pop("draft")
+        events.insert(3, dict(gaudium_ghost=dict(draft=draft)))
+        self.assertEqual(check_steps(self.request, events), 4)
+
+    def test_reply_cannot_count_prefill_or_drop_a_launch(self):
+        events = launch_trace()
+        events[-1]["gaudium"]["steps"] = 524
+        with self.assertRaisesRegex(ValueError, "launch log"):
+            check_steps(self.request, events)
+        events = launch_trace()
+        del events[2]
+        with self.assertRaisesRegex(ValueError, "boundary"):
+            check_steps(self.request, events)
+
+    def test_preview_obeys_opt_in_window_and_acceptance(self):
+        with self.assertRaisesRegex(ValueError, "unsolicited"):
+            check_steps({}, launch_trace())
+        events = launch_trace()
+        events[2]["gaudium_ghost"]["draft"]["tokens"].append(" extra")
+        with self.assertRaisesRegex(ValueError, "window"):
+            check_steps(self.request, events)
+        events = launch_trace()
+        events[-1]["gaudium_ghost"]["settle"] = dict(solid=0, faded=1)
+        with self.assertRaisesRegex(ValueError, "settlement"):
+            check_steps(self.request, events)
+        events = launch_trace()
+        for e in events:
+            e.pop("gaudium_ghost", None)
+        with self.assertRaisesRegex(ValueError, "expected speculative"):
+            check_steps(self.request, events)
+
+    def test_first_token_only_has_no_launch(self):
+        event = launch_trace()[0]
+        event["gaudium"] = dict(tokens=[1], steps=0)
+        self.assertEqual(check_steps(self.request, [event]), 0)
+        event["gaudium"]["thinking"] = dict(forced_close=True)
+        with self.assertRaisesRegex(ValueError, "uninterrupted"):
+            check_steps(self.request, [event])
 
 
 class ServingChecks(unittest.TestCase):
