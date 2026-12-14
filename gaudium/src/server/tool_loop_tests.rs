@@ -227,6 +227,79 @@ fn kinds(blocks: &[JsonValue]) -> Vec<String> {
 }
 
 #[test]
+fn named_mcp_choice_uses_the_discovered_tool_only_in_the_first_round() {
+    let mcp = McpServer::start();
+    let h = harness_with_proxy("127.0.0.1");
+    let body = format!(
+        r#"{{"max_tokens":256,{},"thinking":{{"type":"disabled"}},
+            "tool_choice":{{"type":"tool","name":"mcp__clock__get_time"}},
+            "messages":[{{"role":"user","content":"What time is it?"}}]}}"#,
+        servers(&mcp.url())
+    );
+    let (status, text) = h.post("/v1/messages/count_tokens", &body);
+    assert_eq!(status, 200, "{text}");
+    assert!(tools_lists(&mcp) > 0 && tools_calls(&mcp).is_empty());
+
+    h.script("<parameter=zone>\nUTC\n</parameter>\n</function>\n</tool_call>");
+    h.script("It is 12:00 in UTC.");
+    let (status, text) = h.post("/v1/messages", &body);
+    assert_eq!(status, 200, "{text}");
+    let reply = json::parse_json(&text).unwrap();
+    let blocks = at(&reply, &["content"]).as_array().unwrap();
+    assert_eq!(kinds(blocks), ["mcp_tool_use", "mcp_tool_result", "text"]);
+    assert_eq!(s(&blocks[0], &["name"]), "get_time");
+    assert_eq!(s(&blocks[0], &["server_name"]), "clock");
+    assert_eq!(s(&blocks[2], &["text"]), "It is 12:00 in UTC.");
+    assert_eq!(tools_calls(&mcp).len(), 1);
+    let prompts = h.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 2);
+    let prefix = "<tool_call>\n<function=mcp__clock__get_time>\n";
+    assert!(prompts[0].ends_with(prefix), "{}", prompts[0]);
+    assert!(!prompts[1].ends_with(prefix));
+}
+
+#[test]
+fn named_mcp_choice_requires_an_offered_definition() {
+    let mcp = McpServer::start();
+    let h = harness_with_proxy("127.0.0.1");
+    for (name, tools, listed) in [
+        ("mcp__unknown__get_time", "", false),
+        ("mcp__clock__", "", false),
+        ("mcp__clock__get.time", "", false),
+        ("mcp__clock__missing", "", true),
+        (
+            "mcp__clock__missing",
+            r#""tools":[{"name":"client"}],"#,
+            true,
+        ),
+        (
+            "mcp__clock__get_time",
+            r#""tools":[{"type":"mcp_toolset","mcp_server_name":"clock","configs":{"get_time":{"enabled":false}}}],"#,
+            true,
+        ),
+        (
+            "mcp__clock__get_time",
+            r#""tools":[{"type":"mcp_toolset","mcp_server_name":"clock","configs":{"get_time":{"defer_loading":true}}}],"#,
+            true,
+        ),
+    ] {
+        let before = tools_lists(&mcp);
+        let body = format!(
+            r#"{{"max_tokens":128,{},{}"tool_choice":{{"type":"tool","name":"{name}"}},
+                "messages":[{{"role":"user","content":"Time?"}}]}}"#,
+            servers(&mcp.url()),
+            tools
+        );
+        let (status, text) = h.post("/v1/messages", &body);
+        assert_eq!(status, 400, "{name}: {text}");
+        assert!(text.contains("tool_choice"), "{name}: {text}");
+        assert_eq!(tools_lists(&mcp) > before, listed, "{name}: {text}");
+    }
+    assert!(h.prompts.lock().unwrap().is_empty());
+    assert!(tools_calls(&mcp).is_empty());
+}
+
+#[test]
 fn mcp_servers_run_server_side_and_the_reply_goes_on() {
     let mcp = McpServer::start();
     let h = harness_with_proxy("127.0.0.1");

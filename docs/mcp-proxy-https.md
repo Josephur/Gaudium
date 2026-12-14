@@ -122,6 +122,11 @@ not browsers (no `Origin`, no `Sec-Fetch-Site`) are not either.
   name refuses the request. A `tool_reference` in the history (a tool search result) may name a
   server's tool, deferred ones included: its definition is put in its place once the servers'
   tools are listed.
+- To request one MCP tool in the first round, pass its model-facing name in
+  `tool_choice`, for example `{"type":"tool","name":"mcp__clock__get_time"}`.
+  The server lists tools after the request passes admission. Both token counting
+  and generation check the name against the tools offered to the model. A
+  missing, disabled or deferred tool cannot be forced by naming it.
 - Transport: Streamable HTTP (`initialize`, `tools/list` with its pages, `tools/call`; answers as
   JSON or as an event stream; the session id the server assigns). Tool results are passed on as
   text (an image or audio part becomes a note).
