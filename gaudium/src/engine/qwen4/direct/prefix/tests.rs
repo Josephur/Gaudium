@@ -2,6 +2,41 @@ use super::*;
 use crate::engine::qwen4::{direct::planner::DecodePlan, tests::spec_35b};
 
 #[test]
+fn step_prefill_requires_one_persistent_final_row_in_the_wave_plan() -> Result<()> {
+    use crate::engine::qwen4::{EngineConfig, Q4LoadGraphs, Q4LoadMode};
+    let spec = spec_35b();
+    let mut graphs = Q4LoadGraphs::build(
+        &spec,
+        &[2],
+        Some((&[2], 2048)),
+        64,
+        4096,
+        1,
+        true,
+        false,
+        false,
+        false,
+        true,
+        Q4LoadMode::Plain,
+        &[],
+        &[RESIDUAL.into()],
+    )?;
+    let mut cfg = EngineConfig::new(PathBuf::new(), PathBuf::new());
+    cfg.q4_step_prefill = true;
+    let open = |cfg: &EngineConfig| WavePrefill::open(cfg, &graphs.step_g, &graphs.plan);
+    assert!(matches!(open(&cfg)?, WavePrefill::Steps(None)));
+    cfg.q4_resume_prefill = Some(PathBuf::new());
+    assert!(open(&cfg).is_err());
+    cfg.q4_resume_prefill = None;
+    cfg.prefill = Some("tile=1".into());
+    assert!(open(&cfg).is_err());
+    assert!(check_step_residual(&graphs.head_g, &graphs.plan).is_err());
+    *graphs.plan.scratch.get_mut(RESIDUAL).unwrap() -= 1;
+    assert!(check_step_residual(&graphs.step_g, &graphs.plan).is_err());
+    Ok(())
+}
+
+#[test]
 fn only_live_rows_are_transferred_in_logical_order() {
     let mut v: Vec<_> = (0..4096).map(v_row).collect();
     v.sort_unstable();

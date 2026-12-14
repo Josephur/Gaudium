@@ -2168,7 +2168,7 @@ pub struct Qwen4Engine {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     direct_capture: Option<direct::capture::Capture>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    prefill_archive: Option<direct::prefix::WaveArchive>,
+    prefill_comparison: Option<direct::prefix::WavePrefill>,
     mme_wave_enabled: bool,
     pub(super) mme_wave: Option<mme_moe::MmeWaveRuntime>,
     /// The step taps of the NIC-core features and the capture (`engine/insight/`), when a feature
@@ -2707,6 +2707,10 @@ impl Qwen4Engine {
             _ => None,
         };
         check_options(cfg)?;
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        if cfg.q4_step_prefill || cfg.q4_save_prefill.is_some() || cfg.q4_resume_prefill.is_some() {
+            return Err("Qwen4 prefill comparisons require Linux x86-64".into());
+        }
         let (mut spec, cfg_text) = load_spec(cfg)?;
         let fp8_act_table = resolve_q4_precision(cfg, &mut spec)?;
         let keep_cal = cfg.fp8_calibrate;
@@ -2992,6 +2996,14 @@ impl Qwen4Engine {
                 Some(capture) => capture.expose(tapped),
                 None => tapped,
             };
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            let tapped = if cfg.q4_step_prefill {
+                let mut names = tapped;
+                names.push(direct::prefix::RESIDUAL.to_owned());
+                names
+            } else {
+                tapped
+            };
             let mut g = Q4LoadGraphs::build(
                 &spec,
                 &ple_layers,
@@ -3021,15 +3033,10 @@ impl Qwen4Engine {
         };
         let (mut built, mut tap_lens) = build_graphs(tap_want.as_ref())?;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        let prefill_archive = if let Some(dir) = cfg
-            .q4_save_prefill
-            .as_ref()
-            .or(cfg.q4_resume_prefill.as_ref())
+        let prefill_comparison = if cfg.q4_step_prefill
+            || cfg.q4_save_prefill.is_some()
+            || cfg.q4_resume_prefill.is_some()
         {
-            let save = cfg.q4_save_prefill.is_some();
-            if save && cfg.q4_resume_prefill.is_some() {
-                return Err("save and restore prompt state in separate runs".into());
-            }
             if !direct::capture::Capture::supported(cfg, &spec, mme_wave, run)
                 || cfg.max_ctx != KV_CHUNK
                 || spec.fp8_weights
@@ -3038,18 +3045,10 @@ impl Qwen4Engine {
                 || cfg.fp8_calibrate
                 || tap_want.is_some()
             {
-                return Err("prefill archives need one unmodified BF16 Qwen4-35B-A3B Wave MME lane, K=0, context 4096 and no other captures".into());
+                return Err("prefill comparisons need one unmodified BF16 Qwen4-35B-A3B Wave MME lane, K=0, context 4096 and no other captures".into());
             }
-            let archive = direct::prefix::Archive::open(dir, &cfg.model_dir, &built.step_g, save)
-                .map_err(|e| format!("open local prefill archive: {e}"))?;
-            Some(if save {
-                direct::prefix::WaveArchive::Save(archive)
-            } else {
-                archive
-                    .check_wave_plan(&built.plan)
-                    .map_err(|e| e.to_string())?;
-                direct::prefix::WaveArchive::Resume(archive)
-            })
+            Some(direct::prefix::WavePrefill::open(cfg, &built.step_g, &built.plan)
+                .map_err(|e| format!("prepare Wave prefill comparison: {e}"))?)
         } else {
             None
         };
@@ -4197,7 +4196,7 @@ impl Qwen4Engine {
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             direct_capture,
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-            prefill_archive,
+            prefill_comparison,
             mme_wave_enabled: mme_wave,
             mme_wave: mme_wave_rt,
             _arenas: arenas,
@@ -5143,6 +5142,73 @@ impl Qwen4Engine {
         res
     }
 
+    /// A diagnostic reference with the same one-token graph at every prompt
+    /// position as at decode. The last launch already produced the prediction.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn prefill_steps(
+        &mut self,
+        prompt: &[i32],
+        ctx: &mut Option<PleContext>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(bool, f64, u64, bool, u64), String> {
+        if prompt.is_empty() || prompt.len() as u64 > self.max_ctx || self.mme_wave.is_none() {
+            return Err("invalid Wave step prefill request".into());
+        }
+        let residual = self.addrs.scratch(direct::prefix::RESIDUAL)?;
+        self.sync()?;
+        let mut parity = false;
+        let mut done = 0;
+        // TODO(rusty-bends-overhaul): Each completed prompt row advances
+        // PLE and state parity once. Drain before reusing staging or exiting.
+        for token in prompt.chunks_exact(1) {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                break;
+            }
+            let rows = match (&mut self.ple, ctx.as_mut()) {
+                (Some(p), Some(history)) => {
+                    let rows = p.prepare_rows(&[(token, history)])?;
+                    history.advance(token);
+                    rows
+                }
+                (None, None) => Vec::new(),
+                _ => return Err("inconsistent Wave step prefill history".into()),
+            };
+            self.upload_step_inputs_prefetched(token, done, &[], &rows)?;
+            if let Some(p) = self.prof.as_mut() {
+                p.before_launch(&self.dev, done, true)?;
+            }
+            self.launch_k0(parity)?;
+            self.sync()?;
+            parity = crate::verified::q4_next_parity(parity);
+            done += 1;
+            self.live.prefill_tile(done, 1, readout::step_key(1, false), || {
+                readout::step(&self.spec, self.lmax, self.nch)
+            });
+        }
+        self.disarm_mme_wave()?;
+        if let Some(p) = self.prof.as_mut() {
+            p.end_phase(&self.dev, done, true)?;
+        }
+        if self.verbose {
+            eprintln!("[gaudium] qwen4 step prefill: {done} prompt rows, {done} K=0 launches");
+        }
+        Ok((parity, 0., done, done != prompt.len() as u64, residual))
+    }
+
+    fn launch_k0(&mut self, parity: bool) -> Result<(), String> {
+        if let Some(mme_rt) = self.mme_wave.as_mut() {
+            mme_rt.arm_monolithic(
+                &self.dev,
+                &self.decode_step,
+                1,
+                self.spec.experts_per_tok,
+            )?;
+        }
+        self.decode_step
+            .launch_prepared(&self.dev, &self.decode_launches[usize::from(parity)])
+            .map_err(|e| format!("launch {}: {e}", self.decode_step.name))
+    }
+
     fn prefill_inner(
         &mut self,
         prompt: &[i32],
@@ -5151,9 +5217,16 @@ impl Qwen4Engine {
         drafter: bool,
         vis_layout: Option<&crate::vision::PromptLayout>,
     ) -> Result<(bool, f64, u64, bool, u64), String> {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if matches!(&self.prefill_comparison, Some(direct::prefix::WavePrefill::Steps(_))) {
+            if drafter || vis_layout.is_some() {
+                return Err("Wave step prefill requires K=0 text".into());
+            }
+            return self.prefill_steps(prompt, ctx, cancel);
+        }
         let mut st = self.prefill_begin(prompt.len(), drafter)?;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        if let Some(direct::prefix::WaveArchive::Resume(archive)) = &self.prefill_archive {
+        if let Some(direct::prefix::WavePrefill::Resume(archive)) = &self.prefill_comparison {
             if drafter || vis_layout.is_some() {
                 return Err("cannot restore non-text or speculative prompt state".into());
             }
@@ -5764,7 +5837,7 @@ impl Qwen4Engine {
             return Ok(report);
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        if let Some(direct::prefix::WaveArchive::Save(archive)) = &self.prefill_archive {
+        if let Some(archive) = self.prefill_comparison.as_ref().and_then(|p| p.writer()) {
             if vis_layout.is_some() || use_spec {
                 return Err("cannot export non-text or speculative prompt state".into());
             }
@@ -5774,7 +5847,7 @@ impl Qwen4Engine {
         }
         let prompt_len = prompt_ids.len() as u64;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        if matches!(&self.prefill_archive, Some(direct::prefix::WaveArchive::Resume(_))) {
+        if matches!(&self.prefill_comparison, Some(direct::prefix::WavePrefill::Resume(_))) {
             report.method.push_str(" (restored prefill)");
             report.prefix_common = prompt_len;
             report.reused_tokens = prompt_len;
@@ -5923,17 +5996,7 @@ impl Qwen4Engine {
             });
             // [taps] counted before it is submitted
             let tap_launch = insight::launch(self, parity);
-            if let Some(mme_rt) = self.mme_wave.as_mut() {
-                mme_rt.arm_monolithic(
-                    &self.dev,
-                    &self.decode_step,
-                    1,
-                    self.spec.experts_per_tok,
-                )?;
-            }
-            self.decode_step
-                .launch_prepared(&self.dev, &self.decode_launches[usize::from(parity)])
-                .map_err(|e| format!("launch {}: {e}", self.decode_step.name))?;
+            self.launch_k0(parity)?;
             if let Some(tok_addr) = fast_greedy_tok {
                 self.dev
                     .enqueue_d2h_compute(tok_addr, 4, &mut self.stage_io, 0)

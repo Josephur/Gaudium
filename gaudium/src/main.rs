@@ -1134,6 +1134,9 @@ fn print_usage() {
          \x20 --q4-save-prefill <new-dir>  Save private BF16 Qwen4-35B-A3B prompt state from Wave\n\
          \x20                       or Direct-SCAL. Greedy K=0, context 4096. One file per prompt.\n\
          \x20                       Use distinct prompts and exclude captures from timing runs.\n\
+         \x20 --q4-step-prefill     Compare Wave to Direct by running each text prompt token through\n\
+         \x20                       the full Wave decode graph. BF16 Qwen4-35B-A3B, K=0, context 4096.\n\
+         \x20                       Optional with --q4-save-prefill. Slower than ordinary tiles.\n\
          \x20 --q4-resume-prefill <dir>  Restore matching BF16 text state on Wave MME or Direct-SCAL,\n\
          \x20                       K=0, context 4096. Use only trusted local files. Both paths\n\
          \x20                       rerun the prediction head. Exclude restores from prefill rates.\n\
@@ -1893,6 +1896,10 @@ fn check_direct_options(
     let direct = flags.contains(&"--q4-direct");
     let save = flags.contains(&"--q4-save-prefill");
     let resume = flags.contains(&"--q4-resume-prefill");
+    let steps = flags.contains(&"--q4-step-prefill");
+    if steps && (direct || resume || flags.contains(&"--prefill")) {
+        return Err("--q4-step-prefill needs a fresh Wave prompt without --prefill".into());
+    }
     if resume && (save || flags.contains(&"--q4-save-readout")) {
         return Err("restore prefill in a separate run from saving or capturing readout".into());
     }
@@ -1902,12 +1909,13 @@ fn check_direct_options(
     for &name in flags {
         match name {
             "--q4-direct-g2r1" | "--q4-direct-plan" | "--q4-direct-nic" | "--q4-save-readout" if direct => {}
-            "--seed" if direct || save || resume => {}
-            "--top-p" | "--top-k" | "--min-p" | "--sampling" if (direct || resume) && !save => {}
-            "--cache-dir" | "--no-cache" | "--ple-tier" if (save || resume) && !direct => {}
+            "--seed" if direct || save || resume || steps => {}
+            "--top-p" | "--top-k" | "--min-p" | "--sampling" if (direct || resume || steps) && !save => {}
+            "--cache-dir" | "--no-cache" | "--ple-tier" if (save || resume || steps) && !direct => {}
             "--prefill" if save && !direct => {}
             "--q4-save-prefill"
             | "--q4-resume-prefill"
+            | "--q4-step-prefill"
             | "--generate"
             | "--q4-direct"
             | "--model"
@@ -1938,7 +1946,7 @@ fn check_direct_options(
     }
     if !temperature.is_finite()
         || temperature < 0.0
-        || (!direct && !resume && temperature != 0.0)
+        || (!direct && !resume && !steps && temperature != 0.0)
         || !matches!(precision, WeightPrecision::Bf16 | WeightPrecision::Auto)
         || ctx != KV_CHUNK
     {
@@ -2062,6 +2070,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let mut save_readout = None;
     let mut save_prefill = None;
     let mut resume_prefill = None;
+    let mut step_prefill = false;
     let mut generation_flags = Vec::new();
 
     let mut i = 0usize;
@@ -2076,6 +2085,11 @@ fn run_generate(args: &[String]) -> Result<(), String> {
         generation_flags.push(flag);
         match flag {
             "--generate" => {}
+            "--q4-step-prefill" => {
+                if std::mem::replace(&mut step_prefill, true) {
+                    return Err("duplicate --q4-step-prefill".into());
+                }
+            }
             "--q4-save-prefill" | "--q4-resume-prefill" => {
                 let path = next_val(&mut i, flag)?;
                 let slot = if flag == "--q4-save-prefill" {
@@ -2589,8 +2603,10 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     if direct_h6.is_none() && (direct_g2r1.is_some() || direct_plan.is_some()) {
         return Err("--q4-direct-g2r1 and --q4-direct-plan require --q4-direct".into());
     }
-    let direct_comparison =
-        direct_h6.is_some() || save_prefill.is_some() || resume_prefill.is_some();
+    let direct_comparison = direct_h6.is_some()
+        || save_prefill.is_some()
+        || resume_prefill.is_some()
+        || step_prefill;
     if direct_comparison {
         if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
             return Err("Qwen4 direct comparisons require Linux x86-64".into());
@@ -2605,7 +2621,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
         }
         check_direct_options(&generation_flags, params.temperature, precision, max_ctx)?;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        if direct_h6.is_some() || resume_prefill.is_some() {
+        if direct_h6.is_some() || resume_prefill.is_some() || step_prefill {
             use gaudium::engine::qwen4::direct::validate_sampler;
             validate_sampler(&params)?;
             for raw in &samplings {
@@ -2630,7 +2646,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
         .spec()
         .is_ok_and(|s| s.family == gaudium::model_spec::ModelFamily::Qwen4Moe);
     if direct_comparison && !is_qwen4 {
-        return Err("Qwen4 Direct-SCAL and prefill archives require Qwen4-35B-A3B".into());
+        return Err("Qwen4 Direct-SCAL and prefill comparisons require Qwen4-35B-A3B".into());
     }
     // `--chat`: the family's built-in chat form, or the model's own template (`mt_cli_chat`)
     let builtin_chat = text.spec().map_or(true, |s| has_builtin_chat_form(s.family));
@@ -2804,6 +2820,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     cfg.max_ctx = max_ctx;
     cfg.q4_save_prefill = save_prefill;
     cfg.q4_resume_prefill = resume_prefill;
+    cfg.q4_step_prefill = step_prefill;
     // the encoder is planned when a clip is given (a request's clips up to the processor's cut)
     cfg.audio_max_tokens = audio_max_tokens.unwrap_or(if audio_clips.is_empty() {
         0
@@ -5909,6 +5926,15 @@ mod tests {
         let save = "--q4-save-prefill";
         let resume = "--q4-resume-prefill";
         let direct = "--q4-direct";
+        let steps = "--q4-step-prefill";
+        assert!(check(&[steps, save, "--seed"], 0., Bf16, 4096).is_ok());
+        assert!(check(&[steps, "--sampling", "--cache-dir"], 0.7, Bf16, 4096).is_ok());
+        assert!(check(&[steps, save, "--sampling"], 0., Bf16, 4096).is_err());
+        assert!(check(&[steps, save], 0.1, Bf16, 4096).is_err());
+        assert!(check(&[steps], 0., Fp8, 4096).is_err());
+        for incompatible in [direct, resume, "--prefill", "--spec", "--image", "--q4-save-readout"] {
+            assert!(check(&[steps, incompatible], 0., Bf16, 4096).is_err());
+        }
         assert!(check(&[direct, "--seed"], 0.65, Bf16, 4096).is_ok());
         assert!(check(&[save, "--seed"], 0., Bf16, 4096).is_ok());
         assert!(check(&[direct, save, "--seed"], 0., Bf16, 4096).is_ok());

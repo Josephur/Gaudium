@@ -119,6 +119,31 @@ over the raw logits before applying any masks or forced token. Confirm
 one checked row per generated token and zero mismatches. Keep these
 full-row transfers out of throughput measurements.
 
+### Comparing independent prompts
+
+For a second comparison, process the same text independently on each
+backend. On Wave, add `--q4-step-prefill` to use the entire K = 0
+decode graph for each prompt token. This includes the prediction head.
+The final launch supplies both the residual and the first prediction.
+The ordinary `--prefill tile=1` still uses separate layer recipes and a
+separate readout. It answers a different question.
+
+Enable `--verbose --sample-check --dump-prompt-ids --dump-tokens` and
+`--q4-save-prefill` on **both** processes. Give each command a different
+new directory to create. Omit `--q4-resume-prefill` on both. After
+successful exit, pass the two logs and the expected number of prompts.
+
+```sh
+python3 tools/quality/check_direct.py --fresh 1 wave.log direct.log
+```
+
+The checker requires one Wave launch per input token and compares the
+input IDs, the checksum covering the checkpoint identity, prompt and
+packed state, all generated IDs and both host argmax checks. It rejects
+restored or forced requests. Keep the logs private even after deleting
+the state files. Use regular tiled Wave prefill for normal serving and
+time each backend with its native prompt processing separately.
+
 ### Serving Qwen4 text
 
 With the same external lease, process environment and G2R1 Reports

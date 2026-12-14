@@ -18,7 +18,7 @@ use std::{
 };
 
 const MAGIC: &[u8; 8] = b"GQ4PF01\0";
-const RESIDUAL: &str = "L39_R_out";
+pub(in super::super) const RESIDUAL: &str = "L39_R_out";
 const LAST_BYTES: usize = 4 * 2048 * 2;
 
 #[derive(Clone, Copy)]
@@ -172,9 +172,63 @@ pub(in super::super) struct Archive {
     fields: Vec<Field>,
 }
 
-pub(in super::super) enum WaveArchive {
+pub(in super::super) enum WavePrefill {
     Save(Archive),
     Resume(Archive),
+    Steps(Option<Archive>),
+}
+
+impl WavePrefill {
+    pub(in super::super) fn open(
+        cfg: &super::super::EngineConfig,
+        graph: &GraphBuilder,
+        plan: &Q4Plan,
+    ) -> Result<Self> {
+        let save = cfg.q4_save_prefill.as_deref();
+        if let Some(dir) = cfg.q4_resume_prefill.as_deref() {
+            if save.is_some() || cfg.q4_step_prefill {
+                return Err("restore prompt state in a separate run".into());
+            }
+            let archive = Archive::open(dir, &cfg.model_dir, graph, false)?;
+            archive.check_wave_plan(plan)?;
+            return Ok(Self::Resume(archive));
+        }
+        let create = |dir: &Path| Archive::open(dir, &cfg.model_dir, graph, true);
+        if cfg.q4_step_prefill {
+            if cfg.prefill.is_some() {
+                return Err("choose step prefill or a tile configuration".into());
+            }
+            check_step_residual(graph, plan)?;
+            return Ok(Self::Steps(save.map(create).transpose()?));
+        }
+        let dir = save.ok_or("missing prefill destination")?;
+        Ok(Self::Save(create(dir)?))
+    }
+
+    pub(in super::super) fn writer(&self) -> Option<&Archive> {
+        match self {
+            Self::Save(a) | Self::Steps(Some(a)) => Some(a),
+            _ => None,
+        }
+    }
+}
+
+// TODO(rusty-bends-overhaul): The exposed output is exactly the final BF16
+// residual, with its own persistent allocation. The step computes the head too.
+fn check_step_residual(graph: &GraphBuilder, plan: &Q4Plan) -> Result<()> {
+    use crate::synapse::ffi::SynDataType;
+    let mut specs = graph
+        .persistent_tensor_specs()
+        .into_iter()
+        .filter(|s| s.0 == RESIDUAL);
+    let valid = specs.next().is_some_and(|(_, dtype, dims, bytes)| {
+        dtype == SynDataType::Bf16 && dims == [8192, 1] && bytes == LAST_BYTES as u64
+    });
+    let reserved = plan.scratch.get(RESIDUAL) == Some(&(LAST_BYTES as u64));
+    if !valid || specs.next().is_some() || !reserved {
+        return Err("missing or invalid Wave step residual".into());
+    }
+    Ok(())
 }
 
 impl Archive {
@@ -421,7 +475,7 @@ impl Archive {
         }
         let mut digest = Sha256::new();
         digest.update(&data);
-        data.extend_from_slice(&digest.finalize());
+        data.extend_from_slice(&digest.clone().finalize());
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -433,6 +487,7 @@ impl Archive {
             "[gaudium] saved private prefill for {} tokens ({size} state bytes)",
             prompt.len()
         );
+        eprintln!("[gaudium] qwen4 prefill sha256: {}", digest.finalize_hex());
         Ok(())
     }
 
@@ -457,7 +512,7 @@ impl Archive {
         let (payload, checksum) = data.split_at(expected - 32);
         let mut digest = Sha256::new();
         digest.update(payload);
-        if digest.finalize() != checksum {
+        if digest.clone().finalize() != checksum {
             return Err("prefill checksum mismatch".into());
         }
         // Validate all values before the first state transfer.
@@ -477,6 +532,7 @@ impl Archive {
             "[gaudium] restored {} prompt tokens from {size} private state bytes",
             prompt.len()
         );
+        eprintln!("[gaudium] qwen4 prefill sha256: {}", digest.finalize_hex());
         Ok(())
     }
 }

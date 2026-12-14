@@ -145,6 +145,9 @@ pub fn load_with_profile(
     readout: Option<&Path>,
     nic: Option<&Path>,
 ) -> Reply<Box<dyn GenEngine>> {
+    if cfg.q4_step_prefill {
+        return Err("--q4-step-prefill requires Wave MME".into());
+    }
     if cfg.q4_resume_prefill.is_some() && resume.is_some() {
         return Err("give a single prefill archive to restore".into());
     }
