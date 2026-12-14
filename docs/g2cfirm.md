@@ -10,7 +10,7 @@ device context and authenticates its own images.
 | `--generate --q4-direct` | Direct-SCAL, with the Compact MME or the requested G2R1 reader | BF16 Qwen4-35B-A3B, one text request at a time, K = 0, context 4096 |
 | `--q4-v5-experts` and `--q4-v5-readout` | V5 owner with a separate scheduler, MME, TPC and eDMA image set | Numerical qualification of the eight-expert group and full output head from private captures |
 
-V5 does not yet run the whole model. The SDK at `c7dd673` bounds the program
+V5 does not yet run the whole model. The SDK at `0d00e8a` bounds the program
 owner's shared region to 256 MiB. The Direct token plan needs over 65 GiB.
 A full migration needs a way to bind the model bank and persistent state
 across programs, plus model-level tests for each scheduler and NIC combination.
@@ -82,6 +82,54 @@ token schedule, a restored prompt first runs normalization and a read-only
 head. Its first prediction then enters the usual joined decode program.
 Match the prompt IDs and checkpoint and verify the output IDs for each
 seed. Separate prefill implementations can produce different prompt state.
+
+### Read-only NIC discovery on Direct-SCAL
+
+This opt-in path uses the SDK's stock scheduler. It authenticates the
+Gaudium scale-up image at boot and leaves the scale-out slot stock.
+Ordinary Direct-SCAL runs keep both stock slots. Use the Wave path above
+for radar, probes, recording, steering, live weight changes and the
+circuit breaker. The Direct owner never sends a NIC command.
+
+Set `PROFILE` to a new absolute directory beneath a private, trusted
+parent outside the checkout. Use a pinned standalone MME and one of the
+Gaudium NIC releases accepted by the engine. Stage and verify without
+opening the card.
+
+```sh
+gaudium --q4-nic-profile stage "$MME" "$NIC" "$PROFILE"
+with_profile() (
+    unset HABANA_SCAL_DEBUG_BIN_PATH
+    export HABANA_SHIM_DISABLE=1
+    export SCAL_CFG_OVERRIDE_PATH="$PROFILE/config.json"
+    export HABANA_SCAL_BIN_PATH="$PROFILE/images"
+    "$@"
+)
+with_profile gaudium --q4-nic-profile preflight "$PROFILE"
+```
+
+In a fresh leased process, run the probe. It installs the verified H6
+table and checks both ends of four independent 8 MiB HBM segments.
+Release the lease before the next invocation.
+
+```sh
+with_profile gaudium --q4-nic-profile probe "$PROFILE" "$H6"
+```
+
+For real decoding, use a Reports profile with the token command above,
+prepend `with_profile` and pass `--q4-direct-nic "$PROFILE"`.
+A Compact profile accepts the original Compact reader. SRAM B is
+probe-only here. Each process reconstructs the plan from independently
+pinned digests and verifies the manifest, patch, image set, stock links
+and active paths. Keep the directory private and unchanged until the
+owner closes. Remove the private copy afterwards.
+
+For each physical ARC in the selected cluster the owner checks the
+release, the running state, canary, expected role and ARC number in both
+samples. It rejects missing heartbeat progress, any prior requests or
+configuration, a changed boot timestamp and nonzero fault registers.
+Exercise active roles with the separate Wave driver and check its
+teardown logs.
 
 ### V5 qualification
 

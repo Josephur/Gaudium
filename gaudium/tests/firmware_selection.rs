@@ -38,3 +38,42 @@ fn buckets_cannot_silently_use_stock_firmware() {
         "{stderr}"
     );
 }
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn direct_nic_discovery_is_explicit_and_cannot_start_via_wave() {
+    for (args, message) in [
+        (
+            vec!["--q4-nic-profile", "probe", "dir"],
+            "see --help for --q4-nic-profile",
+        ),
+        (
+            vec!["--generate", "--q4-direct-nic", "relative"],
+            "--q4-direct-nic requires one absolute deployment directory",
+        ),
+        (
+            vec![
+                "--generate",
+                "--model",
+                "missing-model",
+                "--kernels",
+                "missing-kernels",
+                "--prompt",
+                "test",
+                "--q4-direct-nic",
+                "/unused",
+            ],
+            "--q4-direct-nic requires --q4-direct",
+        ),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && stderr.contains(message),
+            "{stderr}"
+        );
+    }
+}

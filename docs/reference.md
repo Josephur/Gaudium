@@ -95,6 +95,11 @@ Usage:
   gaudium --q4-direct-dag <capture> <kernels>
                                             Compare one resident expert graph with four
                                             stages using the same BF16 expert capture.
+  gaudium --q4-nic-profile stage <mme-image> <nic-image> <new-dir>
+                          preflight <dir> | probe <dir> <H6>
+                        Stage a private stock-scheduler profile or verify its
+                        process-local SCAL settings offline. Only probe opens
+                        the leased card for NIC discovery and segmented HBM.
   gaudium --q4-v5-experts <hbm|sram> <capture> <kernels>
                                             Check one BF16 expert layer and its sum on
                                             the separate V5 scheduler. Requires a lease,
@@ -1104,6 +1109,9 @@ Generate options:
   --q4-direct-g2r1 <parallel|reports>  With --q4-direct, require a pinned G2R1 MME
                         image on both cores. Use parallel MMIO (needs two CPUs) or
                         guarded reports. The original Compact image is the default.
+  --q4-direct-nic <dir> With --q4-direct, verify the staged scale-up NICs at boot.
+                        Read-only. Requires the matching --q4-nic-profile directory,
+                        process-local SCAL paths and Compact or Reports MME reader.
   --q4-direct-plan <name>  With --q4-direct, choose the body schedule from windowed
                         (default), fused, tpc-trains, independent or token. The
                         shared prediction head uses the grouped schedule, except

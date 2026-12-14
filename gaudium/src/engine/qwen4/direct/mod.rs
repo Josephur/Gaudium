@@ -11,6 +11,7 @@ mod device;
 mod experts;
 mod hc;
 mod hot;
+mod nic_profile;
 mod options;
 mod point;
 pub(super) mod prefix;
@@ -27,7 +28,8 @@ pub(super) struct Program {
     pub scalars: &'static [u32],
     pub space: g2cf_exec::tpc::IndexSpace,
 }
-pub use decode::{load, load_with_options, load_with_readout, validate_sampler};
+pub use decode::{load, load_with_options, load_with_profile, load_with_readout, validate_sampler};
+pub use nic_profile::nic_profile;
 pub use experts::{replay_dag, replay_experts};
 pub use hot::{replay_hc, replay_hot};
 pub use options::Options;

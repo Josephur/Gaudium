@@ -100,6 +100,11 @@ fn print_usage() {
          \x20 gaudium --q4-direct-dag <capture> <kernels>\n\
          \x20                                           Compare one resident expert graph with four\n\
          \x20                                           stages using the same BF16 expert capture.\n\
+         \x20 gaudium --q4-nic-profile stage <mme-image> <nic-image> <new-dir>\n\
+         \x20                         preflight <dir> | probe <dir> <H6>\n\
+         \x20                       Stage a private stock-scheduler profile or verify its\n\
+         \x20                       process-local SCAL settings offline. Only probe opens\n\
+         \x20                       the leased card for NIC discovery and segmented HBM.\n\
          \x20 gaudium --q4-v5-experts <hbm|sram> <capture> <kernels>\n\
          \x20                                           Check one BF16 expert layer and its sum on\n\
          \x20                                           the separate V5 scheduler. Requires a lease,\n\
@@ -1109,6 +1114,9 @@ fn print_usage() {
          \x20 --q4-direct-g2r1 <parallel|reports>  With --q4-direct, require a pinned G2R1 MME\n\
          \x20                       image on both cores. Use parallel MMIO (needs two CPUs) or\n\
          \x20                       guarded reports. The original Compact image is the default.\n\
+         \x20 --q4-direct-nic <dir> With --q4-direct, verify the staged scale-up NICs at boot.\n\
+         \x20                       Read-only. Requires the matching --q4-nic-profile directory,\n\
+         \x20                       process-local SCAL paths and Compact or Reports MME reader.\n\
          \x20 --q4-direct-plan <name>  With --q4-direct, choose the body schedule from windowed\n\
          \x20                       (default), fused, tpc-trains, independent or token. The\n\
          \x20                       shared prediction head uses the grouped schedule, except\n\
@@ -1884,7 +1892,7 @@ fn check_direct_options(
     }
     for &name in flags {
         match name {
-            "--q4-direct-g2r1" | "--q4-direct-plan" | "--q4-save-readout" if direct => {}
+            "--q4-direct-g2r1" | "--q4-direct-plan" | "--q4-direct-nic" | "--q4-save-readout" if direct => {}
             "--seed" | "--top-p" | "--top-k" | "--min-p" | "--sampling" if direct => {}
             "--cache-dir" | "--no-cache" | "--prefill" | "--ple-tier" if save => {}
             "--q4-save-prefill"
@@ -2023,6 +2031,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let mut width_sweep = false;
     let mut layer_skip_sched: Option<String> = None;
     let mut direct_h6: Option<PathBuf> = None;
+    let mut direct_nic = None;
     let mut direct_g2r1 = None;
     let mut direct_plan = None;
     let mut save_readout = None;
@@ -2061,6 +2070,12 @@ fn run_generate(args: &[String]) -> Result<(), String> {
                 };
                 if slot.replace(next_val(&mut i, flag)?).is_some() {
                     return Err(format!("duplicate {flag}"));
+                }
+            }
+            "--q4-direct-nic" => {
+                let path = PathBuf::from(next_val(&mut i, flag)?);
+                if !path.is_absolute() || direct_nic.replace(path).is_some() {
+                    return Err("--q4-direct-nic requires one absolute deployment directory".into());
                 }
             }
             "--q4-save-readout" => {
@@ -2542,6 +2557,9 @@ fn run_generate(args: &[String]) -> Result<(), String> {
                 "--force-tokens-file" | "--also-prompt-file" | "--also-prompt-ids-file")))
     {
         return Err("--q4-save-readout needs --q4-direct-plan token and one unforced greedy request of 1..128 tokens".into());
+    }
+    if direct_h6.is_none() && direct_nic.is_some() {
+        return Err("--q4-direct-nic requires --q4-direct".into());
     }
     if direct_h6.is_none() && (direct_g2r1.is_some() || direct_plan.is_some()) {
         return Err("--q4-direct-g2r1 and --q4-direct-plan require --q4-direct".into());
@@ -3070,12 +3088,13 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let mut engine: Box<dyn GenEngine> = if let Some(h6) = direct_h6.as_deref() {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
-            gaudium::engine::qwen4::direct::load_with_readout(
+            gaudium::engine::qwen4::direct::load_with_profile(
                 &cfg,
                 h6,
                 resume_prefill.as_deref(),
                 direct_options,
                 save_readout.as_deref(),
+                direct_nic.as_deref(),
             )?
         }
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -5256,6 +5275,17 @@ fn run_embed(args: &[String]) -> Result<(), String> {
 
 fn main() {
     let mut args: Vec<String> = env::args().collect();
+    if args.get(1).is_some_and(|a| a == "--q4-nic-profile") {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let result = gaudium::engine::qwen4::direct::nic_profile(&args[2..]);
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        let result: Result<(), String> = Err("--q4-nic-profile requires Linux x86-64".into());
+        if let Err(e) = result {
+            eprintln!("NIC PROFILE FAIL: {e}");
+            process::exit(2);
+        }
+        return;
+    }
     // The direct process must never stage an image override or load Synapse.
     if args
         .get(1)
@@ -5820,7 +5850,7 @@ mod tests {
         )
         .is_ok());
         assert!(check(&[direct, resume], 0., Bf16, 4096).is_ok());
-        for selector in ["--q4-direct-g2r1", "--q4-direct-plan"] {
+        for selector in ["--q4-direct-g2r1", "--q4-direct-plan", "--q4-direct-nic"] {
             assert!(check(&[direct, selector], 0., Bf16, 4096).is_ok());
             assert!(check(&[selector], 0., Bf16, 4096).is_err());
             assert!(check(&[save, selector], 0., Bf16, 4096).is_err());

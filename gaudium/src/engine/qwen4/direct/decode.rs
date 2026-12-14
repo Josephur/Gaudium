@@ -68,6 +68,7 @@ struct Request {
 
 struct Load {
     model: PathBuf,
+    nic: Option<PathBuf>,
     readout: Option<PathBuf>,
     kernels: PathBuf,
     h6: PathBuf,
@@ -109,6 +110,18 @@ pub fn load_with_readout(
     options: super::Options,
     readout: Option<&Path>,
 ) -> Reply<Box<dyn GenEngine>> {
+    load_with_profile(cfg, h6, resume, options, readout, None)
+}
+
+/// Choose the checked NIC deployment only for the explicit discovery mode.
+pub fn load_with_profile(
+    cfg: &EngineConfig,
+    h6: &Path,
+    resume: Option<&Path>,
+    options: super::Options,
+    readout: Option<&Path>,
+    nic: Option<&Path>,
+) -> Reply<Box<dyn GenEngine>> {
     if let Some(path) = readout {
         if options.schedule != Schedule::Token
             || resume.is_some()
@@ -137,6 +150,7 @@ pub fn load_with_readout(
     let (tx, started) = mpsc::sync_channel(1);
     let load = Load {
         model: cfg.model_dir.clone(),
+        nic: nic.map(Path::to_owned),
         readout: readout.map(Path::to_owned),
         kernels: cfg.kernels_dir.clone(),
         verbose: cfg.verbose,
@@ -415,7 +429,10 @@ fn run(
         shared_bytes: SHARED,
     };
     let mem_report = memory_plan(&plan, config)?;
-    let mut session = load.options.reader.open(config)?;
+    let mut session = match load.nic.as_deref() {
+        Some(root) => super::nic_profile::open(root, load.options.reader, config, &lease)?,
+        None => load.options.reader.open(config)?,
+    };
     let outcome = (|| -> Result<()> {
         lease.verify()?;
         load.options.reader.configure(&mut session, load.verbose)?;
