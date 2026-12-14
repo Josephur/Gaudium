@@ -113,6 +113,12 @@ distinct prompts in each run.
 python3 tools/quality/check_direct.py --prompts 1 wave.log direct.log
 ```
 
+Add `--sample-check` to both single-lane K = 0 commands for a diagnostic
+run. Wave and Direct compare the device prediction with a host argmax
+over the raw logits before applying any masks or forced token. Confirm
+one checked row per generated token and zero mismatches. Keep these
+full-row transfers out of throughput measurements.
+
 ### Serving Qwen4 text
 
 With the same external lease, process environment and G2R1 Reports

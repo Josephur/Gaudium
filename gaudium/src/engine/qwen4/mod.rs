@@ -208,6 +208,26 @@ fn sample_settings(vocab: u64, params: &GenParams) -> crate::sampler::DevSampleP
     .to_dev(vocab)
 }
 
+/// Rank the unmodified vocabulary, resolving equal logits in token order.
+/// The raw card row must be finite before host penalties or grammar masks.
+fn sample_check_top(row: &[u16]) -> Result<(Vec<f32>, Vec<usize>), String> {
+    let logits: Vec<_> = row.iter().map(|&v| crate::fp8::bf16_to_f32(v)).collect();
+    if logits.is_empty() || logits.iter().any(|v| !v.is_finite()) {
+        return Err("qwen4 sample check needs a nonempty finite logits row".into());
+    }
+    let mut order: Vec<usize> = (0..logits.len()).collect();
+    let by_score = |&a: &usize, &b: &usize| {
+        // Signed zeros tie under the Direct host check's strict comparison.
+        logits[b].partial_cmp(&logits[a]).unwrap().then(a.cmp(&b))
+    };
+    if order.len() > 20 {
+        order.select_nth_unstable_by(19, by_score);
+        order.truncate(20);
+    }
+    order.sort_unstable_by(by_score);
+    Ok((logits, order))
+}
+
 /// Both BF16 backends record teacher-forced forks and log probabilities
 /// from the same vocabulary row before handing the token to the caller.
 fn record_pick(
@@ -4565,6 +4585,15 @@ impl Qwen4Engine {
         sample_settings(self.vocab, params)
     }
 
+    fn card_argmax(&mut self) -> Result<i32, String> {
+        let a = self.addrs.scratch("tokens")?;
+        self.dev
+            .copy_d2h_pinned_sync(a, &mut self.stage_io, 4)
+            .map_err(|e| format!("read token D2H: {e}"))?;
+        let s = self.stage_io.as_slice();
+        Ok(i32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
     /// Select from the last completed row using device argmax or the request's host
     /// sampler. Return the adjusted row when the host reads it.
     fn pick(
@@ -4574,18 +4603,14 @@ impl Qwen4Engine {
         picker: &mut pick::Picker,
     ) -> Result<(i32, Option<Vec<u16>>), String> {
         if params.temperature <= 0.0 && !params.host_picked() {
-            let a = self.addrs.scratch("tokens")?;
-            self.dev
-                .copy_d2h_pinned_sync(a, &mut self.stage_io, 4)
-                .map_err(|e| format!("read token D2H: {e}"))?;
-            let s = self.stage_io.as_slice();
-            return Ok((i32::from_le_bytes([s[0], s[1], s[2], s[3]]), None));
+            return Ok((self.card_argmax()?, None));
         }
         let mut bf16 = self.logits_row()?;
         // `--circuit-breaker`: every logits row the host reads is checked
         crate::circuit_breaker::check_row(self.breaker.as_deref(), &bf16, seq_pos)?;
         if params.sample_check {
-            self.check_row(&bf16, params.temperature)?;
+            let card = self.card_argmax()?;
+            self.check_row(&bf16, card, params.temperature)?;
         }
         let token = picker.pick(params, &mut bf16, seq_pos)?;
         Ok((token, Some(bf16)))
@@ -4610,11 +4635,19 @@ impl Qwen4Engine {
         // `--verbose` under teacher forcing prints every position's top logits, for comparing a
         // forced run with a reference position by position
         let trace = self.verbose && forced.is_some();
-        let need_row =
-            trace || params.logprobs.is_some() || forced.is_some_and(|f| f != engine_tok);
+        let need_row = params.sample_check
+            || trace
+            || params.logprobs.is_some()
+            || forced.is_some_and(|f| f != engine_tok);
         if need_row && row.is_none() {
             let r = self.logits_row()?;
             crate::circuit_breaker::check_row(self.breaker.as_deref(), &r, gen_pos as u64)?;
+            // Greedy K=0 normally transfers just the device prediction.
+            // Verify that ID before teacher forcing can replace it. A host
+            // pick already checked the original row before modifying it.
+            if params.sample_check {
+                self.check_row(&r, engine_tok, params.temperature)?;
+            }
             row = Some(r);
         }
         Ok(record_pick(
@@ -4628,24 +4661,10 @@ impl Qwen4Engine {
         ))
     }
 
-    /// `--sample-check` on a sampled row: the card's argmax of the row against the host's argmax
-    /// of the logits read back (they must agree, or the host samples from other logits than the
-    /// card computed), and with `--verbose` the shape of the first rows' distribution.
-    fn check_row(&mut self, bf16: &[u16], temperature: f32) -> Result<(), String> {
-        let logits: Vec<f32> = bf16.iter().map(|&b| crate::fp8::bf16_to_f32(b)).collect();
-        let mut order: Vec<usize> = (0..logits.len()).collect();
-        let k = 20.min(order.len());
-        order.select_nth_unstable_by(k.saturating_sub(1), |&a, &b| {
-            logits[b].total_cmp(&logits[a]).then(a.cmp(&b))
-        });
-        order.truncate(k);
-        order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]).then(a.cmp(&b)));
-        let a = self.addrs.scratch("tokens")?;
-        self.dev
-            .copy_d2h_pinned_sync(a, &mut self.stage_io, 4)
-            .map_err(|e| format!("read token D2H: {e}"))?;
-        let s = self.stage_io.as_slice();
-        let card = i32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+    /// Check the device argmax against the unmodified row, before sampling
+    /// or teacher forcing. Verbose runs also show the first distributions.
+    fn check_row(&mut self, bf16: &[u16], card: i32, temperature: f32) -> Result<(), String> {
+        let (logits, order) = sample_check_top(bf16)?;
         self.check.0 += 1;
         if order.first().map(|&i| i as i32) != Some(card) {
             self.check.1 += 1;
@@ -6116,6 +6135,20 @@ mod tests {
     };
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn sample_check_uses_the_first_maximum_and_rejects_bad_rows() {
+        assert_eq!(sample_check_top(&[0x8000, 0]).unwrap().1, [0, 1]);
+        let mut row = [0x3f80; 25];
+        row[23] = 0x4000;
+        row[24] = 0x4000;
+        let (_, order) = sample_check_top(&row).unwrap();
+        assert_eq!(order, [23, 24].into_iter().chain(0..18).collect::<Vec<_>>());
+        for invalid in [0x7f80, 0xff80, 0x7fc1] {
+            assert!(sample_check_top(&[0, invalid]).is_err());
+        }
+        assert!(sample_check_top(&[]).is_err());
+    }
 
     #[test]
     fn forced_pick_keeps_the_engine_prediction_and_scores_the_emitted_id() {
