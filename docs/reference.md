@@ -1201,7 +1201,9 @@ Generate options:
                         750, one 30 s clip; 0: no audio input); the encoder's buffers
                         are planned for the longest clip it allows
   --dump-audio-emb <p>  Write the audio clips' soft tokens (tokens x hidden, raw BF16)
-  --dump-prompt-ids     Print the final prompt token IDs to stderr and continue
+  --dump-prompt-ids     Print each expanded prompt's IDs to stderr in request order,
+                        once per input before repeats and sampler sweeps. The final
+                        text-only follow-up has its own AFTER_PROMPT_IDS line.
   --repeat <N>          Run the same request N times in one process (warm timings)
   --after-ids-file <p>  Then run a text-only request with these prompt token IDs, once
                         per sampler setting (checks that an image request leaves no

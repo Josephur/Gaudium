@@ -13,6 +13,7 @@ ROW = re.compile(r"\[gaudium\] qwen4 row sha256 @(\d+): ([a-f0-9]{64})$", re.M)
 HOST = re.compile(r"\[gaudium\] sample-check: (\d+) rows sampled again on the host, (\d+) mismatches")
 SAVED = re.compile(r"\[gaudium\] saved private prefill for (\d+) tokens \((\d+) state bytes\)")
 RESTORED = re.compile(r"\[gaudium\] restored (\d+) prompt tokens from (\d+) private state bytes")
+REQUEST = re.compile(r"^\[gaudium\] request \d+: prompt_tokens=(\d+) sampling: (.+)$", re.M)
 
 
 def require(ok, message):
@@ -37,9 +38,29 @@ def hashes(log, rows):
     return [digest for _, digest in found]
 
 
+def check_transfer(wave, direct, n):
+    """Both logs use the same argument order, whichever backend saved the state."""
+    source, destination = (direct, wave) if SAVED.search(direct) else (wave, direct)
+    saved = SAVED.findall(source)
+    require(len(saved) == n and saved == RESTORED.findall(destination)
+            and not RESTORED.search(source) and not SAVED.search(destination)
+            and all(int(length) > 0 and int(size) > 0 for length, size in saved),
+            "missing, ambiguous or mismatched prefill transfers")
+    lengths = [int(length) for length, _ in saved]
+    for log in (wave, direct):
+        requests = REQUEST.findall(log)
+        if requests:
+            require([int(count) for count, _ in requests] == lengths
+                    and all(method == "greedy" for _, method in requests),
+                    "expected one greedy request per saved prompt")
+    if PROMPT.search(wave) or PROMPT.search(direct):
+        prompts = sequences(wave, n, PROMPT)
+        require(prompts == sequences(direct, n, PROMPT) and list(map(len, prompts)) == lengths,
+                "prompt IDs or lengths differ from the prefill comparison")
+
+
 def compare_completion(reference, direct, left, right, rows):
     """The reference forces the prompt suffix through decode before the same completion."""
-    require(not SAVED.search(reference) and not RESTORED.search(direct), "expected independent prompts")
     first, = sequences(reference, 1, PROMPT)
     prompt, = sequences(direct, 1, PROMPT)
     require(len(first) == 1 and len(prompt) > 1 and first + left == prompt + right,
@@ -68,10 +89,14 @@ def compare(reference, direct, *, prompts=None, rows=None, completion_rows=None)
     require("no libSynapse.so" in direct and "no libSynapse.so" not in reference,
             "expected a Synapse reference followed by a Direct-SCAL run")
     left, right = sequences(reference, n), sequences(direct, n)
-    checked = HOST.findall(direct)
-    if checked or prompts is None:
-        require(checked == [(str(len(ids)), "0") for ids in right],
-                "missing argmax checks or host/device mismatches")
+    for log, outputs, mandatory in ((reference, left, False), (direct, right, prompts is None)):
+        checked = HOST.findall(log)
+        if checked or mandatory:
+            require(checked == [(str(len(ids)), "0") for ids in outputs],
+                    "missing argmax checks or host/device mismatches")
+    if prompts is None:
+        require(all(not SAVED.search(log) and not RESTORED.search(log) for log in (reference, direct)),
+                "expected independent prompts")
     if completion_rows is not None:
         return compare_completion(reference, direct, left[0], right[0], completion_rows)
     for i, (a, b) in enumerate(zip(left, right)):
@@ -79,11 +104,10 @@ def compare(reference, direct, *, prompts=None, rows=None, completion_rows=None)
         for j, (x, y) in enumerate(zip(a, b)):
             require(x == y, f"prompt {i} differs at generated position {j}")
     if rows is None:
-        require(all(not FORCED_RE.search(log) and not ROW.search(log) for log in (reference, direct)),
+        require(all(not pattern.search(log) for pattern in (FORCED_RE, NLL_RE, FORK, ROW)
+                    for log in (reference, direct)),
                 "teacher forcing cannot validate free generation")
-        saved = SAVED.findall(reference)
-        require(len(saved) == n and saved == RESTORED.findall(direct),
-                "missing or mismatched prefill transfers")
+        check_transfer(reference, direct, n)
         return f"{n} prompts and {sum(map(len, left))} greedy tokens match after prefill transfer"
 
     require(rows > 0 and len(left[0]) == rows, "unexpected forced sequence length")
@@ -106,8 +130,8 @@ if __name__ == "__main__":
     mode.add_argument("--rows", type=int, help="expected forced positions, one prompt")
     mode.add_argument("--completion-rows", type=int,
                       help="forced completion length after independent one-row prompt processing")
-    parser.add_argument("reference", type=Path)
-    parser.add_argument("direct", type=Path)
+    parser.add_argument("reference", type=Path, help="Wave log, including when Wave restores the prompt")
+    parser.add_argument("direct", type=Path, help="Direct-SCAL log, including when Direct saves the prompt")
     args = parser.parse_args()
     try:
         print(compare(args.reference.read_text(errors="replace"), args.direct.read_text(errors="replace"),

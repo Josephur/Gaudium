@@ -1206,7 +1206,9 @@ fn print_usage() {
          \x20                       750, one 30 s clip; 0: no audio input); the encoder's buffers\n\
          \x20                       are planned for the longest clip it allows\n\
          \x20 --dump-audio-emb <p>  Write the audio clips' soft tokens (tokens x hidden, raw BF16)\n\
-         \x20 --dump-prompt-ids     Print the final prompt token IDs to stderr and continue\n\
+         \x20 --dump-prompt-ids     Print each expanded prompt's IDs to stderr in request order,\n\
+         \x20                       once per input before repeats and sampler sweeps. The final\n\
+         \x20                       text-only follow-up has its own AFTER_PROMPT_IDS line.\n\
          \x20 --repeat <N>          Run the same request N times in one process (warm timings)\n\
          \x20 --after-ids-file <p>  Then run a text-only request with these prompt token IDs, once\n\
          \x20                       per sampler setting (checks that an image request leaves no\n\
@@ -1943,6 +1945,20 @@ fn check_direct_options(
         return Err(
             "Qwen4 direct comparison requires BF16 text at context 4096, a finite nonnegative temperature, and greedy sampling when saving prefill".into(),
         );
+    }
+    Ok(())
+}
+
+fn write_prompt_ids(
+    mut out: impl Write,
+    prompts: &[Vec<i32>],
+    after: Option<&[i32]>,
+) -> io::Result<()> {
+    for ids in prompts {
+        writeln!(out, "PROMPT_IDS: {ids:?}")?;
+    }
+    if let Some(ids) = after {
+        writeln!(out, "AFTER_PROMPT_IDS: {ids:?}")?;
     }
     Ok(())
 }
@@ -2776,10 +2792,6 @@ fn run_generate(args: &[String]) -> Result<(), String> {
         Some(v) => v.expand_prompt(&prompt_ids)?,
         None => prompt_ids,
     };
-    if dump_prompt_ids {
-        eprintln!("PROMPT_IDS: {prompt_ids:?}");
-    }
-
     if verbose {
         eprintln!(
             "[gaudium] prompt_tokens={} ids={:?}",
@@ -3056,6 +3068,10 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     all_prompts.extend(extra_text_ids);
     // a further request's image-pad placeholders become its images' token runs
     gaudium::vision::cli::expand_requests(&mut all_prompts[1..], &request_images[1..])?;
+    if dump_prompt_ids {
+        write_prompt_ids(io::stderr().lock(), &all_prompts, after_ids.as_deref())
+            .map_err(|e| format!("write prompt IDs: {e}"))?;
+    }
     if let Some(path) = env::var_os("GAUDIUM_Q4_CAPTURE_W12").or_else(|| env::var_os("GAUDIUM_Q4_CAPTURE_HOT")) {
         if build_cache || params.max_new < 2 || all_prompts.len() != 1 || Path::new(&path).exists() {
             return Err("Qwen4 capture requires a new path, one prompt and at least two generated tokens".into());
@@ -5848,6 +5864,17 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{parse_force_tokens, tapped_params, teacher_nll_from_logprobs};
+
+    #[test]
+    fn prompt_dump_keeps_duplicate_inputs_and_labels_the_followup() {
+        let mut out = Vec::new();
+        let prompts = [vec![1], vec![2, 3], vec![1]];
+        super::write_prompt_ids(&mut out, &prompts, Some(&[4, 5])).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "PROMPT_IDS: [1]\nPROMPT_IDS: [2, 3]\nPROMPT_IDS: [1]\nAFTER_PROMPT_IDS: [4, 5]\n"
+        );
+    }
 
     #[test]
     fn q4_direct_requires_the_qualified_text_path() {

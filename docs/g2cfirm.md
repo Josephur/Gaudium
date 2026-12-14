@@ -103,6 +103,16 @@ This separates a difference in the two prefill paths from a difference
 in subsequent generation. Measure native latency in fresh runs without
 either option. Capture and restore include host transfers and file I/O.
 
+For an offline greedy comparison, enable `--dump-prompt-ids` and
+`--dump-tokens` on both processes and capture their standard error.
+After checking both exit statuses, pass the Wave log first regardless
+of which process wrote the state. Set `--prompts` to the number of
+distinct prompts in each run.
+
+```sh
+python3 tools/quality/check_direct.py --prompts 1 wave.log direct.log
+```
+
 ### Serving Qwen4 text
 
 With the same external lease, process environment and G2R1 Reports

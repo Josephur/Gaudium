@@ -58,6 +58,39 @@ class TestComparison(unittest.TestCase):
         with self.assertRaises(ValueError):
             compare(ref, candidate, prompts=2)
 
+    def test_transfers_in_both_directions_bind_prompts_and_rescoring(self):
+        prompt = "PROMPT_IDS: [11, 12, 13]\n[gaudium] request 0: prompt_tokens=3 sampling: greedy\n"
+        for wave_action, direct_action in [(SAVE, RESTORE), (RESTORE, SAVE)]:
+            wave = wave_action + prompt + TOKENS + HOST
+            direct = CARD + direct_action + prompt + TOKENS + HOST
+            self.assertIn("2 greedy", compare(wave, direct, prompts=1))
+            for bad in [wave + direct_action, wave.replace("11, 12", "12, 11"),
+                        wave.replace("PROMPT_IDS", "skipped"), wave.replace("greedy", "T=0.7"),
+                        wave.replace("tokens=3", "tokens=4"), wave.replace("0 mismatches", "1 mismatches")]:
+                with self.subTest(log=bad), self.assertRaises(ValueError):
+                    compare(bad, direct, prompts=1)
+            with self.assertRaises(ValueError):
+                compare(wave, direct + wave_action, prompts=1)
+
+    def test_independent_scores_reject_archives_on_either_side(self):
+        ref = ROWS + TOKENS + FORCE
+        direct = CARD + ref + HOST
+        for marker in [SAVE, RESTORE]:
+            with self.assertRaises(ValueError):
+                compare(marker + ref, direct, rows=2)
+            with self.assertRaises(ValueError):
+                compare(ref, marker + direct, rows=2)
+
+    def test_incomplete_multi_prompt_dumps_are_rejected(self):
+        first, second = "PROMPT_IDS: [1, 2, 3]\n", "PROMPT_IDS: [4, 5, 6]\n"
+        wave, direct = (SAVE + TOKENS) * 2, CARD + (RESTORE + TOKENS) * 2
+        self.assertIn("4 greedy", compare(first + second + wave, first + second + direct, prompts=2))
+        for inputs in [first, second + first, first + first]:
+            with self.assertRaises(ValueError):
+                compare(first + second + wave, inputs + direct, prompts=2)
+        with self.assertRaises(ValueError):
+            compare(first + wave, first + direct, prompts=2)
+
 
 if __name__ == "__main__":
     unittest.main()
