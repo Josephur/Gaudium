@@ -164,7 +164,9 @@ variable; [`docs/mcp-proxy-https.md`](docs/mcp-proxy-https.md) covers the MCP pr
 [`docs/vision-suite.md`](docs/vision-suite.md) the vision regression suite
 (`gaudium --vision-suite`).
 
-Only one process may open the card at a time.
+Only one process may open the card at a time. The
+[G2CFirm guide](docs/g2cfirm.md) covers image selection, Direct-SCAL
+generation, saved prompts and separate V5 qualification.
 
 ## Contributing
 

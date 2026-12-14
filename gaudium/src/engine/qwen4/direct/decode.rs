@@ -374,9 +374,6 @@ fn run(
     let kernels = load.kernels.as_path();
     let start = Instant::now();
     let token = load.options.schedule == Schedule::Token;
-    if token && load.resume.is_some() {
-        return Err("--q4-direct-plan token does not support --q4-resume-prefill".into());
-    }
     let (plan, g) = if token {
         DecodePlan::token(&spec)?
     } else {
@@ -450,6 +447,9 @@ fn run(
             .map_err(|e| format!("allocate model SRAM: {e}"))?;
         if sram.span() != Arena::sram(SRAM_BYTES)?.backing() {
             return Err("unexpected Direct-SCAL SRAM mapping".into());
+        }
+        if let Some(archive) = &resume {
+            archive.check_bindings(&plan.bind_storage(hbm.span())?)?;
         }
         session
             .install_h6(&coefficients)

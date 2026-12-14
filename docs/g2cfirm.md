@@ -1,0 +1,129 @@
+# Running Gaudium with G2CFirm
+
+The engine currently has three ways to run work on Gaudi 2. Choose one per
+process. Keep the installed images in place. A later process starts a new
+device context and authenticates its own images.
+
+| Entry point | Execution and firmware | Coverage |
+| --- | --- | --- |
+| `--serve` and ordinary `--generate` | Wave MME or MME passthrough, with the existing scheduler and optional Gaudium NIC firmware | Normal model loading, drafting, concurrent requests and server features |
+| `--generate --q4-direct` | Direct-SCAL, with the Compact MME or the requested G2R1 reader | BF16 Qwen4-35B-A3B, one text request at a time, K = 0, context 4096 |
+| `--q4-v5-experts` and `--q4-v5-readout` | V5 owner with a separate scheduler, MME, TPC and eDMA image set | Numerical qualification of the eight-expert group and full output head from private captures |
+
+V5 does not yet run the whole model. The SDK at `c7dd673` bounds the program
+owner's shared region to 256 MiB. The Direct token plan needs over 65 GiB.
+A full migration needs a way to bind the model bank and persistent state
+across programs, plus model-level tests for each scheduler and NIC combination.
+The normal serving path remains available.
+
+## Loading and isolation
+
+- Keep `g2cf-proto`, `g2cf-mme-desc` and `g2cf-exec` on one revision and
+  update `Cargo.lock` with them. Run `cargo check --locked --all-targets`
+  and `cargo test --locked` from `gaudium`.
+- Verify the delivery manifest first. Use the SCAL configuration and
+  image set prepared for the same SDK revision. Use absolute paths.
+  Set `HABANA_SHIM_DISABLE=1` in the child and remove
+  `HABANA_SCAL_DEBUG_BIN_PATH` from its environment.
+- Use a separate exclusive `gaudi-card` grant for each live process.
+  Direct execution checks `GAUDI_CARD_OWNER` and `GAUDI_CARDLOCK_DIR`.
+  Wait for the previous owner to drain and the driver to finish teardown.
+  Keep all image overrides process local.
+- Captures and prompt state are private. Use new paths outside the
+  checkout, restrict access, and delete them when the comparison is done.
+  Expert captures contain checkpoint bytes. Readout captures contain
+  activations, token IDs and full-row digests. Neither format contains
+  reusable device addresses.
+
+### Wave MME and NIC
+
+Pass the standalone MME image with `--mme-firmware`. For Qwen4 Wave
+execution, also pass `--mme-buckets-v2`. On a single-model generation
+command this second option is specific to Qwen4. Other model families
+can load the same image in passthrough mode. With a multi-model server,
+the request's model and engine determine whether to use Wave.
+
+The engine checks the pinned digest, ABI, capabilities and advancing
+heartbeats of **both** MME cores before sending bucket commands. The
+Compact and Reports images have different expected capability words.
+Reports can run the existing MMIO protocol. Selecting its image alone
+does not enable a G2R1 report reader or switch the scheduler.
+
+The existing `--nic-firmware` option stays independent. Confirm the NIC
+role set before requesting radar, probes, a flight recorder or the
+circuit breaker. Run `--mme-selftest` and `--nic-selftest` under separate
+leases. Check the authenticated roles and the device health after exit.
+Do not infer that an unselected role has passed a test.
+
+### Direct-SCAL
+
+Use the MME-only SCAL configuration for `SCAL_CFG_OVERRIDE_PATH` and the
+matching image directory for `HABANA_SCAL_BIN_PATH`. The Reports reader
+requires its own image. Supply the verified H6 coefficients separately.
+
+```sh
+gaudium --generate --q4-direct "$H6" --q4-direct-g2r1 reports \
+  --q4-direct-plan token --model "$MODEL" --kernels "$KERNELS" \
+  --precision bf16 --max-ctx 4096 --chat --no-think --temperature 0 \
+  --seed 0 --prompt-file "$PROMPT" --max-new 128 --dump-tokens
+```
+
+The single token program uses one submission. With Reports, `windowed`
+and `tpc-trains` use `run_sequence_streamed`. Rows requested with
+`--profile-steps` use traced submissions. Check the unprofiled rows
+after the trace too. A sampled request reads the complete BF16 logits
+row back to the host. The greedy path still reads just the selected
+token unless a diagnostic, teacher-forcing or logprob request needs more.
+
+To distinguish prefill differences from decode differences, use
+`--q4-save-prefill` on an ordinary BF16 K = 0 Wave generation and
+`--q4-resume-prefill` on a separate compatible Direct process. With the
+token schedule, a restored prompt first runs normalization and a read-only
+head. Its first prediction then enters the usual joined decode program.
+Match the prompt IDs and checkpoint and verify the output IDs for each
+seed. Separate prefill implementations can produce different prompt state.
+
+### V5 qualification
+
+Use the separate `combined.json` override and one complete, matching V5
+image set. Run the SDK preflight and the live audit for Compact, or the
+SRAM preflight and live SRAM probe for SRAM B. Release the card between
+live commands. The V5 commands take no Wave, NIC or G2R1 flags.
+
+1. Produce a layer-zero capture by setting `GAUDIUM_Q4_CAPTURE_W12` to
+   a new private file for one ordinary BF16 Wave `--generate` run
+   with no drafter. Generate at least two tokens so a decode step runs.
+2. In a fresh V5 Compact process, run
+   `gaudium --q4-v5-experts hbm "$EXPERTS" "$KERNELS"`.
+3. To check SRAM B, use its own four-image profile and run
+   `gaudium --q4-v5-experts sram "$EXPERTS" "$KERNELS"`.
+   The 32 MiB gate/up bank moves to SRAM. The 16 MiB down bank stays
+   in HBM. The two Compact trains, SwiGLU, shared-branch reduction and
+   gated eDMA feedback all run under one V5 owner. The test checks
+   intermediate and final bytes, untouched inputs, guards, weight banks,
+   feedback order and descriptor counts. Timing a repeated layer does
+   not measure autoregressive token generation.
+4. For the output head, add `--q4-save-readout "$ROWS"` to the Direct
+   token command above. Capture one unforced greedy request of 1 to 128
+   tokens. In a fresh V5 Compact process run
+   `gaudium --q4-v5-readout "$ROWS" "$MODEL" "$KERNELS"`.
+   The owner stages 60 full weight tiles and a final 2,560-column tile.
+   It checks a digest of every 248,320-entry BF16 row and runs Gaudium's
+   pinned argmax on the reconstructed rows. Timings with capture or
+   readback enabled must be excluded from throughput comparisons.
+
+## Comparing changes
+
+First compare the generated IDs for each prompt. For a pin comparison,
+keep the model, precision, prompt tokens, seed, context, schedule, wait
+policy, kernels and firmware fixed. Alternate order across fresh grants,
+warm both arms, and report decode time separately from prefill and load.
+For a drafter compare against K = 0 at the same precision and seed. Check
+that drafts actually ran and that some tokens were accepted. Compare
+embedding arrays directly, including the order of batched results.
+
+Test weight placement separately. At this revision the placement API
+supports stock MME and TPC graphs. The Qwen4 token graph includes routed
+Compact operations and leaves less SRAM than even one 1 MiB router weight.
+Its existing placement stays in force. A measured crossover for a small
+repeated graph is specific to that weight, reuse count and copy cost.

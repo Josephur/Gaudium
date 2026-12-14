@@ -172,6 +172,36 @@ pub(in super::super) struct Archive {
 }
 
 impl Archive {
+    // TODO(rusty-bends-overhaul): Both prompt parities map every restored
+    // field to its own complete span, separate from the normalization
+    // output and weights needed by the read-only first prediction.
+    pub(super) fn check_bindings(&self, view: &super::planner::Bindings<'_>) -> Result<()> {
+        for odd in [false, true] {
+            let output = view.tensor("F_xn", odd)?;
+            let weight = view.tensor("F_hc_norm_w", odd)?;
+            if output.bytes() != LAST_BYTES as u64 || output.overlaps(weight) {
+                return Err("invalid restored normalization layout".into());
+            }
+            let mut live = vec![output, weight];
+            for f in &self.fields {
+                let span = view.tensor(&f.name, odd)?;
+                let other = view.tensor(&f.name, !odd)?;
+                let pair_ok = match f.kind {
+                    Kind::State => !span.overlaps(other),
+                    _ => span == other,
+                };
+                if !pair_ok
+                    || span.bytes() != f.bytes as u64
+                    || live.iter().any(|&s| s.overlaps(span))
+                {
+                    return Err(format!("invalid prefill binding for {}", f.name).into());
+                }
+                live.push(span);
+            }
+        }
+        Ok(())
+    }
+
     // TODO(rusty-bends-overhaul): Only the local graph defines names, order,
     // extents and types. No address, shape or length is supplied by the file.
     pub(in super::super) fn open(

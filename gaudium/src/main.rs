@@ -1110,9 +1110,9 @@ fn print_usage() {
          \x20                       (default), fused, tpc-trains, independent or token. The\n\
          \x20                       shared prediction head uses the grouped schedule, except\n\
          \x20                       that token runs both bodies and the head as one program\n\
-         \x20                       per predicted token. It needs --q4-direct-g2r1 reports and\n\
-         \x20                       cannot resume a saved prefill. With reports, windowed and\n\
-         \x20                       tpc-trains stream each program up to the available credits.\n\
+         \x20                       per predicted token. It needs --q4-direct-g2r1 reports.\n\
+         \x20                       With a saved prompt, the first prediction uses only the head.\n\
+         \x20                       With reports, windowed and tpc-trains stream within credits.\n\
          \x20                       Rows selected by --profile-steps use the traced submission.\n\
          \x20 --q4-save-readout <new-file>  With --q4-direct-plan token, save private hidden\n\
          \x20                       rows, full logit digests and argmax IDs for --q4-v5-readout.\n\

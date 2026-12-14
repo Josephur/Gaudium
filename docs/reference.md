@@ -1105,9 +1105,9 @@ Generate options:
                         (default), fused, tpc-trains, independent or token. The
                         shared prediction head uses the grouped schedule, except
                         that token runs both bodies and the head as one program
-                        per predicted token. It needs --q4-direct-g2r1 reports and
-                        cannot resume a saved prefill. With reports, windowed and
-                        tpc-trains stream each program up to the available credits.
+                        per predicted token. It needs --q4-direct-g2r1 reports.
+                        With a saved prompt, the first prediction uses only the head.
+                        With reports, windowed and tpc-trains stream within credits.
                         Rows selected by --profile-steps use the traced submission.
   --q4-save-readout <new-file>  With --q4-direct-plan token, save private hidden
                         rows, full logit digests and argmax IDs for --q4-v5-readout.

@@ -74,6 +74,7 @@ fn archive_is_bound_to_prompt_checkpoint_and_actual_state_views() {
         .unwrap()
         .backing();
     let view = plan.bind_storage(hbm).unwrap();
+    archive.check_bindings(&view).unwrap();
     assert_eq!(archive.fields.len(), 102);
     for field in &archive.fields {
         let even = view.tensor(&field.name, false).unwrap();
@@ -105,6 +106,38 @@ fn archive_is_bound_to_prompt_checkpoint_and_actual_state_views() {
             .unwrap()
     );
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn token_resume_preserves_every_live_field_through_the_separate_head() -> Result<()> {
+    let dir = private_dir("token");
+    fs::create_dir(&dir)?;
+    fs::write(dir.join("config.json"), b"{}")?;
+    let (plan, graph) = DecodePlan::token(&spec_35b())?;
+    let mut archive = Archive::open(&dir.join("saved"), &dir, &graph, true)?;
+    let hbm = g2cf_exec::arena::Arena::hbm(0x1001_6000_0000_0000, plan.storage.bytes())?.backing();
+    let view = plan.bind_storage(hbm)?;
+    assert_eq!(archive.fields.len(), 102);
+    archive.check_bindings(&view)?;
+    let last = &mut archive.fields[0];
+    assert_eq!(last.name, RESIDUAL);
+    last.bytes -= 2;
+    assert!(archive.check_bindings(&view).is_err());
+    archive.fields[0].bytes = LAST_BYTES;
+    for name in ["F_xn", "F_hc_norm_w"] {
+        archive.fields[0].name = name.into();
+        assert!(archive.check_bindings(&view).is_err());
+    }
+    archive.fields[0].name = RESIDUAL.into();
+    archive.fields[1].kind = Kind::Last;
+    assert!(archive.check_bindings(&view).is_err());
+    archive.fields[1].kind = Kind::State;
+    archive.check_bindings(&view)?;
+    archive.fields[2].name = archive.fields[1].name.clone();
+    archive.fields[2].bytes = archive.fields[1].bytes;
+    assert!(archive.check_bindings(&view).is_err());
+    fs::remove_dir_all(dir)?;
+    Ok(())
 }
 
 #[test]

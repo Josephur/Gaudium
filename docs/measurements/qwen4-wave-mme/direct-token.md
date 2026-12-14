@@ -48,9 +48,9 @@ accepted and runs the same programs more slowly.
 * **Firmware.** The default image defers the wait for TPC signals on
   stock descriptors, where the earlier image waited before each one.
 
-The token schedule does not restore a saved prefill and refuses
-`--q4-resume-prefill`. Other model families and the server do not accept
-the Direct-SCAL switches.
+The measured build refused `--q4-resume-prefill`. The
+[G2CFirm guide](../../g2cfirm.md) describes the later saved-prompt path.
+Other model families and the server do not accept the Direct-SCAL switches.
 
 ## Scorecard
 
