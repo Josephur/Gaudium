@@ -4555,11 +4555,11 @@ fn streamed_choices_carry_their_own_logprobs() {
     }
 }
 
-/// A lane model without lane logprob readout (`Qwen4Moe`) still refuses `logprobs` with one
+/// A lane model without lane logprob readout (`Gemma4`) still refuses `logprobs` with one
 /// choice and with several alike, before any generation runs.
 #[test]
 fn logprobs_on_an_unbacked_lane_model_are_refused_whatever_n() {
-    let h = lane_harness_family(3, ModelFamily::Qwen4Moe);
+    let h = lane_harness_family(3, ModelFamily::Gemma4);
     let before = h.prompts.lock().unwrap().len();
     for extra in [
         r#","logprobs":true"#,
@@ -4574,7 +4574,12 @@ fn logprobs_on_an_unbacked_lane_model_are_refused_whatever_n() {
 
 #[test]
 fn logprobs_on_a_qwen_lane_model_work_for_single_and_n_choices() {
-    let h = lane_harness(3);
+    for family in [ModelFamily::Qwen35Dense, ModelFamily::Qwen4Moe] {
+        check_lane_logprobs(lane_harness_family(3, family));
+    }
+}
+
+fn check_lane_logprobs(h: Harness) {
     let tok = Arc::clone(&h.state.models[0].tokenizer);
     let reply = "a</think>\n\nGreedy lane.";
     h.script(reply);
@@ -4605,7 +4610,12 @@ fn logprobs_on_a_qwen_lane_model_work_for_single_and_n_choices() {
 
 #[test]
 fn penalties_logit_bias_and_structured_output_run_through_a_qwen_lane_session() {
-    let h = lane_harness(3);
+    for family in [ModelFamily::Qwen35Dense, ModelFamily::Qwen4Moe] {
+        check_lane_sampling(lane_harness_family(3, family));
+    }
+}
+
+fn check_lane_sampling(h: Harness) {
     h.script("p={presence}</think>\n\nDone.");
     let (status, r) = h.chat(r#","temperature":0.8,"seed":4,"presence_penalty":0.5,"logit_bias":{"7":5}"#);
     assert_eq!(status, 200, "{}", r.dump());
@@ -4621,12 +4631,17 @@ fn penalties_logit_bias_and_structured_output_run_through_a_qwen_lane_session() 
     h.script("</think>\n\n{\"name\": \"Ada\"}");
     let (status, r) = h.chat(&format!(",{PERSON}"));
     assert_ne!(status, 200, "{}", r.dump());
+}
 
-    // Unbacked engine families served in lanes still refuse penalties and structured output
-    let h4 = lane_harness_family(3, ModelFamily::Qwen4Moe);
-    let (status, r) = h4.chat(r#","presence_penalty":0.5"#);
-    assert_eq!(status, 400, "{}", r.dump());
-    assert!(s(&r, &["error", "message"]).contains("--parallel"), "{}", r.dump());
+#[test]
+fn unbacked_lane_sampling_options_are_rejected_before_generation() {
+    let h = lane_harness_family(3, ModelFamily::Gemma4);
+    for extra in [r#","presence_penalty":0.5"#.to_owned(), format!(",{PERSON}")] {
+        let (status, r) = h.chat(&extra);
+        assert_eq!(status, 400, "{}", r.dump());
+        assert!(s(&r, &["error", "message"]).contains("--parallel"), "{}", r.dump());
+    }
+    assert!(h.prompts.lock().unwrap().is_empty());
 }
 
 // ------------------------------------------------------------------------------------------------
