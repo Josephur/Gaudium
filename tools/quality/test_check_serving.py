@@ -31,6 +31,20 @@ def streamed(root, words, response_id="one"):
     return reply
 
 
+def wire(root, request, events, ids):
+    """The last SSE chunk describes just one choice, but accounts for the whole reply."""
+    frames = [{"id": "r", "choices": [entry]} for entry in events]
+    total = sum(map(len, ids))
+    frames[-1].update(usage=dict(prompt_tokens=5, completion_tokens=total, total_tokens=5 + total),
+                      gaudium=dict(tokens=ids[0]))
+    if len(ids) > 1:
+        frames[-1]["gaudium"]["choices"] = [dict(index=i, tokens=a, finish_reason="stop")
+                                            for i, a in enumerate(ids)]
+    body = "".join("data: " + json.dumps(x) + "\n\n" for x in frames)
+    (root / "x.sse").write_text(body + "data: [DONE]\n\n")
+    save(root, "x", dict(stream=True, n=len(ids), **request), frames[-1])
+
+
 class ServingChecks(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -79,6 +93,99 @@ class ServingChecks(unittest.TestCase):
         save(self.b, "multi", {"n": 2}, reply)
         with self.assertRaisesRegex(ValueError, "choice zero"):
             archive(self.b)
+
+    def test_interleaved_choices_finish_separately_and_keep_all_probabilities(self):
+        def chunk(i, text, end=None):
+            entries = [dict(token=c, bytes=[ord(c)], logprob=-1.0, top_logprobs=[]) for c in text]
+            return dict(index=i, delta=dict(content=text), finish_reason=end,
+                        logprobs=dict(content=entries, refusal=None))
+
+        ids = [[8, 7], [3]]
+        events = [chunk(0, "a"), chunk(1, "z"), chunk(0, "b", "stop"), chunk(1, "", "stop")]
+        wire(self.a, {"logprobs": True}, events, ids)
+        reordered = [chunk(1, "z"), chunk(0, "ab", "stop"), chunk(1, "", "stop")]
+        wire(self.b, {"logprobs": True}, reordered, ids)
+        counts = compare(self.a, [self.b])
+        self.assertEqual(counts["returned_ids"], 3)
+        self.assertEqual(counts["stream_ids_rechecked"], 3)
+        wire(self.b, {"logprobs": True}, reordered[::2], ids)
+        with self.assertRaisesRegex(ValueError, "unfinished"):
+            archive(self.b)
+        wire(self.b, {"logprobs": True}, [*events[:-1], events[0], events[-1]], ids)
+        with self.assertRaisesRegex(ValueError, "after choice finished"):
+            archive(self.b)
+        events[1]["logprobs"]["content"][0]["logprob"] = -2.0
+        wire(self.b, {"logprobs": True}, events, ids)
+        with self.assertRaisesRegex(ValueError, "different logprobs"):
+            compare(self.a, [self.b])
+        events[1]["logprobs"]["content"].clear()
+        wire(self.b, {"logprobs": True}, events, ids)
+        with self.assertRaisesRegex(ValueError, "logprobs count"):
+            archive(self.b)
+
+    def test_tool_calls_keep_arguments_across_chunks_and_ignore_generated_ids(self):
+        def call(i, fragment, header=None):
+            entry = dict(index=i, function=dict(arguments=fragment))
+            if header:
+                entry.update(id=header, type="function")
+                entry["function"]["name"] = "weather"
+            return dict(index=0, delta=dict(tool_calls=[entry]))
+
+        end = dict(index=0, finish_reason="tool_calls", delta={})
+        left = [call(0, '{"city":', "a"), call(1, "{}", "b"), call(0, '"Oslo"}'), end]
+        right = [call(0, '{"city":"Oslo"}', "c"), call(1, "{}", "d"), end]
+        wire(self.a, {}, left, [[5]])
+        wire(self.b, {}, right, [[5]])
+        self.assertEqual(compare(self.a, [self.b])["returned_ids"], 1)
+        for broken in ([left[2]], [left[0], left[0]], [left[1]]):
+            wire(self.b, {}, [*broken, end], [[5]])
+            with self.assertRaisesRegex(ValueError, "tool"):
+                archive(self.b)
+        wire(self.b, {}, [*right[:-1], call(1, "x"), end], [[5]])
+        with self.assertRaisesRegex(ValueError, "different stream"):
+            compare(self.a, [self.b])
+
+    def test_completion_logprobs_preserve_each_offset_even_with_zero_alternatives(self):
+        def chunk(text, offsets, end=None):
+            probs = dict(tokens=list(text), token_logprobs=[-0.2] * len(text),
+                         top_logprobs=[{} for _ in text], text_offset=offsets)
+            return dict(index=0, text=text, logprobs=probs, finish_reason=end)
+
+        wire(self.a, {"logprobs": 0}, [chunk("ab", [0, 1], "stop")], [[7, 8]])
+        for offsets, reason in [([1], None), ([0], "different logprobs"), ([], "incomplete")]:
+            pieces = [chunk("a", [0]), chunk("b", offsets, "stop")]
+            wire(self.b, {"logprobs": 0}, pieces, [[7, 8]])
+            if reason:
+                with self.assertRaisesRegex(ValueError, reason):
+                    compare(self.a, [self.b])
+            else:
+                compare(self.a, [self.b])
+
+    def test_matching_replies_cannot_hide_missing_or_impossible_probabilities(self):
+        reply = chat([19])
+        for invalid in (None, 0.1, float("nan"), float("-inf")):
+            if invalid is not None:
+                reply["choices"][0]["logprobs"] = dict(content=[dict(logprob=invalid, top_logprobs=[])])
+            save(self.a, "x", {"logprobs": True}, reply)
+            with self.assertRaisesRegex(ValueError, "logprobs count|invalid log probability"):
+                archive(self.a)
+
+    def test_stream_pairs_match_with_their_own_regular_reply(self):
+        streamed(self.a, ["he", "llo"])
+        for path in list(self.a.glob("stream.*")):
+            path.rename(self.a / path.name.replace("stream.", "x-sse."))
+        with self.assertRaisesRegex(ValueError, "every case"):
+            compare(self.a, [], stream_pairs=True)
+        save(self.a, "x-ref", {}, chat([7, 9]))
+        counts = compare(self.a, [], stream_pairs=True)
+        self.assertEqual((counts["returned_ids"], counts["stream_ids_rechecked"]), (4, 2))
+        wrong = chat([7, 9])
+        wrong["choices"][0]["message"]["content"] = "goodbye"
+        for req, reply, reason in [({"seed": 42}, chat([7, 9]), "request"),
+                                   ({}, chat([7, 8]), "ids"), ({}, wrong, "streamed choice 0")]:
+            save(self.a, "x-ref", req, reply)
+            with self.assertRaisesRegex(ValueError, reason):
+                compare(self.a, [], stream_pairs=True)
 
     def test_bad_ids_usage_or_missing_requests_fail(self):
         with self.assertRaises(ValueError):

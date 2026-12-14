@@ -262,8 +262,10 @@ probabilities and the text-only response formats separately. Remove
 Keep a private directory per run. Save each JSON request as
 `name.request.json` and its reply as `name.json`, using the same name
 in both directories. For a streaming chat or completion, save the raw
-`data:` lines in `name.sse` and the final JSON event in `name.json`.
-Use nonstreaming requests for tools, log probabilities, Messages and
+`data:` lines, including `[DONE]`, in `name.sse` and the final JSON
+event in `name.json`. Preserve all frames for multiple choices. The
+final event has the finish reason of the last choice and the returned
+IDs of every choice. Use nonstreaming requests for Messages and
 Responses. Check the directories offline from the repository root.
 
 ```sh
@@ -277,6 +279,22 @@ reconstructs streamed content even if the chunk boundaries differ.
 `stream_ids_rechecked` counts the IDs verified again against the wire.
 Messages and Responses count as text checks. Timings, cache hits and
 generated request IDs can vary across runs.
+
+To test streaming against nonstreaming replies, repeat each request
+with the same seed and generation options. Name the two cases
+`name-ref` and `name-sse`. For example, the second case has
+`name-sse.request.json`, `name-sse.json` and `name-sse.sse`.
+
+```sh
+python3 tools/quality/check_serving.py --stream-pairs "$CONTROL" "$CANDIDATE"
+```
+
+With this option each case needs both forms. A single directory also
+works. The checker assembles tool arguments by call index, keeps each
+choice's reasoning and content in order and checks one log probability
+per generated token when requested. It compares both chat and text
+completion formats. A plain request and a streaming request each
+count once. Rechecking a final stream event adds no output tokens.
 
 ### Read-only NIC discovery on Direct-SCAL
 
