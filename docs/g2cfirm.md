@@ -75,17 +75,33 @@ after the trace too. A sampled request reads the complete BF16 logits
 row back to the host. The greedy path still reads just the selected
 token unless a diagnostic, teacher-forcing or logprob request needs more.
 
-To distinguish prefill differences from decode differences, use
-`--q4-save-prefill` on a greedy BF16 K = 0 Wave or Direct generation and
-`--q4-resume-prefill` on a separate compatible Direct process. Save each
-distinct prompt once per directory. Compare the files for the same
-checkpoint and prompt, then compare generated IDs from the same saved
-state. A capture includes host transfers and file writes. Measure
-native latency without either option. With the
-token schedule, a restored prompt first runs normalization and a read-only
-head. Its first prediction then enters the usual joined decode program.
-Match the prompt IDs and checkpoint and verify the output IDs for each
-seed. Separate prefill implementations can produce different prompt state.
+### Isolating prefill from decode
+
+Use `--q4-save-prefill` with greedy BF16 text generation on Wave MME or
+Direct. Use `--q4-resume-prefill` in a new process on either backend.
+Both need Qwen4-35B-A3B, K = 0, a single lane and context 4,096. Keep the
+checkpoint, prompt IDs and sampling parameters fixed. Save each distinct
+prompt once per directory. Use a separate directory per source backend.
+
+For example, append `--q4-save-prefill "$STATE"` to the Direct command
+above. After it releases its lease, rerun the same prompt on Wave with a
+fresh lease and its usual runtime environment.
+
+```sh
+gaudium --mme-firmware "$MME" --mme-buckets-v2 --generate \
+  --model "$MODEL" --kernels "$KERNELS" --precision bf16 --max-ctx 4096 \
+  --chat --no-think --temperature 0 --seed 0 --prompt-file "$PROMPT" \
+  --max-new 128 --dump-tokens --q4-resume-prefill "$STATE"
+```
+
+Only restore trusted, private files. The archive carries the last
+residual, recurrent state and live cache rows. Each backend verifies the
+archive and computes the first prediction again. Compare all generated
+IDs, starting with that prediction. Repeat in the opposite direction
+and compare each resumed run to the backend that wrote the archive.
+This separates a difference in the two prefill paths from a difference
+in subsequent generation. Measure native latency in fresh runs without
+either option. Capture and restore include host transfers and file I/O.
 
 ### Serving Qwen4 text
 

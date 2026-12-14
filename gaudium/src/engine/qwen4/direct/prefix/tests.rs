@@ -60,6 +60,56 @@ fn private_dir(test: &str) -> PathBuf {
 }
 
 #[test]
+fn wave_restore_validates_capacity_parity_and_exclusive_destinations() -> Result<()> {
+    let dir = private_dir("wave");
+    fs::create_dir(&dir)?;
+    fs::write(dir.join("config.json"), b"{}")?;
+    let (_, graph) = DecodePlan::resident(&spec_35b())?;
+    let archive = Archive::open(&dir.join("saved"), &dir, &graph, true)?;
+    let mut plan = Q4Plan::default();
+    plan.add_model_graph(&graph);
+    assert!(archive.check_wave_plan(&plan).is_err());
+    plan.scratch.insert("R_in".into(), LAST_BYTES as u64);
+    archive.check_wave_plan(&plan)?;
+    let mut small = plan.clone();
+    *small.kv.values_mut().next().unwrap() -= 1;
+    assert!(archive.check_wave_plan(&small).is_err());
+    let mut small = plan.clone();
+    *small.pairs.values_mut().next().unwrap() -= 1;
+    assert!(archive.check_wave_plan(&small).is_err());
+
+    let mut next = 0x1000_0000_0000u64;
+    let mut addrs = Addrs::assign(&plan, &mut |_, bytes| {
+        let base = next;
+        next += bytes.next_multiple_of(128);
+        Ok(base)
+    })?;
+    let even = archive.wave_targets(&addrs, false)?;
+    let odd = archive.wave_targets(&addrs, true)?;
+    assert_eq!(even.len(), 102);
+    assert_eq!(even[RESIDUAL], addrs.scratch("R_in")?);
+    assert_eq!(even[RESIDUAL], odd[RESIDUAL]);
+    for (name, pair) in &addrs.pairs {
+        let key = format!("{name}_in");
+        assert_eq!(even[key.as_str()], pair[0]);
+        assert_eq!(odd[key.as_str()], pair[1]);
+    }
+    for name in addrs.kv.keys() {
+        assert_eq!(even[name.as_str()], odd[name.as_str()]);
+    }
+    let a = addrs.pairs.values().next().unwrap()[0];
+    for bad in [a, 0, a + 3, u64::MAX - 127] {
+        addrs.scratch.insert("R_in".into(), bad);
+        assert!(archive.wave_targets(&addrs, false).is_err());
+        assert!(archive.wave_targets(&addrs, true).is_err());
+    }
+    addrs.scratch.remove("R_in");
+    assert!(archive.wave_targets(&addrs, false).is_err());
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
 fn archive_is_bound_to_prompt_checkpoint_and_actual_state_views() {
     let dir = private_dir("model");
     let (plan, graph) = DecodePlan::resident(&spec_35b()).unwrap();

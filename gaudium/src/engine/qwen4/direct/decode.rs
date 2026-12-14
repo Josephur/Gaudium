@@ -145,6 +145,10 @@ pub fn load_with_profile(
     readout: Option<&Path>,
     nic: Option<&Path>,
 ) -> Reply<Box<dyn GenEngine>> {
+    if cfg.q4_resume_prefill.is_some() && resume.is_some() {
+        return Err("give a single prefill archive to restore".into());
+    }
+    let resume = resume.or(cfg.q4_resume_prefill.as_deref());
     if cfg.q4_save_prefill.is_some() && (readout.is_some() || resume.is_some()) {
         return Err("save prefill, restore prefill and readout capture are separate runs".into());
     }

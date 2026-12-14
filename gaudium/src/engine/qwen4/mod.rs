@@ -2148,7 +2148,7 @@ pub struct Qwen4Engine {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     direct_capture: Option<direct::capture::Capture>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    save_prefill: Option<direct::prefix::Archive>,
+    prefill_archive: Option<direct::prefix::WaveArchive>,
     mme_wave_enabled: bool,
     pub(super) mme_wave: Option<mme_moe::MmeWaveRuntime>,
     /// The step taps of the NIC-core features and the capture (`engine/insight/`), when a feature
@@ -3001,7 +3001,15 @@ impl Qwen4Engine {
         };
         let (mut built, mut tap_lens) = build_graphs(tap_want.as_ref())?;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        let save_prefill = if let Some(dir) = &cfg.q4_save_prefill {
+        let prefill_archive = if let Some(dir) = cfg
+            .q4_save_prefill
+            .as_ref()
+            .or(cfg.q4_resume_prefill.as_ref())
+        {
+            let save = cfg.q4_save_prefill.is_some();
+            if save && cfg.q4_resume_prefill.is_some() {
+                return Err("save and restore prompt state in separate runs".into());
+            }
             if !direct::capture::Capture::supported(cfg, &spec, mme_wave, run)
                 || cfg.max_ctx != KV_CHUNK
                 || spec.fp8_weights
@@ -3010,12 +3018,18 @@ impl Qwen4Engine {
                 || cfg.fp8_calibrate
                 || tap_want.is_some()
             {
-                return Err("--q4-save-prefill needs one unmodified BF16 Qwen4-35B-A3B Wave MME lane, K=0, context 4096 and no other captures".into());
+                return Err("prefill archives need one unmodified BF16 Qwen4-35B-A3B Wave MME lane, K=0, context 4096 and no other captures".into());
             }
-            Some(
-                direct::prefix::Archive::open(dir, &cfg.model_dir, &built.step_g, true)
-                    .map_err(|e| format!("create local prefill archive: {e}"))?,
-            )
+            let archive = direct::prefix::Archive::open(dir, &cfg.model_dir, &built.step_g, save)
+                .map_err(|e| format!("open local prefill archive: {e}"))?;
+            Some(if save {
+                direct::prefix::WaveArchive::Save(archive)
+            } else {
+                archive
+                    .check_wave_plan(&built.plan)
+                    .map_err(|e| e.to_string())?;
+                direct::prefix::WaveArchive::Resume(archive)
+            })
         } else {
             None
         };
@@ -4163,7 +4177,7 @@ impl Qwen4Engine {
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             direct_capture,
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-            save_prefill,
+            prefill_archive,
             mme_wave_enabled: mme_wave,
             mme_wave: mme_wave_rt,
             _arenas: arenas,
@@ -5119,6 +5133,29 @@ impl Qwen4Engine {
         vis_layout: Option<&crate::vision::PromptLayout>,
     ) -> Result<(bool, f64, u64, bool, u64), String> {
         let mut st = self.prefill_begin(prompt.len(), drafter)?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(direct::prefix::WaveArchive::Resume(archive)) = &self.prefill_archive {
+            if drafter || vis_layout.is_some() {
+                return Err("cannot restore non-text or speculative prompt state".into());
+            }
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                self.sync()?;
+                return Ok((false, 0., 0, true, 0));
+            }
+            // TODO(rusty-bends-overhaul): The archived state is logical.
+            // Bind every input on the same side used by the next decode.
+            st.parity = prompt.len() % 2 == 1;
+            st.tiles.clear();
+            st.pos = prompt.len();
+            let last = archive
+                .restore_wave(self, prompt, st.parity)
+                .map_err(|e| format!("restore Wave prefill: {e}"))?;
+            st.last = (last, 1);
+            if let Some(history) = ctx {
+                history.advance(prompt);
+            }
+            self.live.set_cached(prompt.len() as u64);
+        }
         while st.tiles_left() > 0 {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 self.sync()?;
@@ -5708,7 +5745,7 @@ impl Qwen4Engine {
             return Ok(report);
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        if let Some(archive) = &self.save_prefill {
+        if let Some(direct::prefix::WaveArchive::Save(archive)) = &self.prefill_archive {
             if vis_layout.is_some() || use_spec {
                 return Err("cannot export non-text or speculative prompt state".into());
             }
@@ -5717,6 +5754,12 @@ impl Qwen4Engine {
                 .map_err(|e| format!("save local prefill: {e}"))?;
         }
         let prompt_len = prompt_ids.len() as u64;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if matches!(&self.prefill_archive, Some(direct::prefix::WaveArchive::Resume(_))) {
+            report.method.push_str(" (restored prefill)");
+            report.prefix_common = prompt_len;
+            report.reused_tokens = prompt_len;
+        }
         // the prompt's keys are in: the radar may summarise them
         insight::prefill_rows(self, insight::stream_lane(self), prompt_len);
         let mut forks = Vec::new();
@@ -5732,7 +5775,7 @@ impl Qwen4Engine {
         let ttft_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
         let pf_ms = (ttft_ms - compile_ms).max(1e-9);
         report.ttft_ms = ttft_ms;
-        report.prefill_tok_s = prompt_len as f64 / (pf_ms / 1000.0);
+        report.prefill_tok_s = (prompt_len - report.reused_tokens) as f64 / (pf_ms / 1000.0);
 
         let mut generated = Vec::with_capacity(budget.max_new() as usize);
         let mut stopped_by_eos = false;

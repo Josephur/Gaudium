@@ -1134,8 +1134,9 @@ fn print_usage() {
          \x20 --q4-save-prefill <new-dir>  Save private BF16 Qwen4-35B-A3B prompt state from Wave\n\
          \x20                       or Direct-SCAL. Greedy K=0, context 4096. One file per prompt.\n\
          \x20                       Use distinct prompts and exclude captures from timing runs.\n\
-         \x20 --q4-resume-prefill <dir>  With --q4-direct, restore matching prompt and checkpoint\n\
-         \x20                       state. Use only trusted local files. The head runs again.\n\
+         \x20 --q4-resume-prefill <dir>  Restore matching BF16 text state on Wave MME or Direct-SCAL,\n\
+         \x20                       K=0, context 4096. Use only trusted local files. Both paths\n\
+         \x20                       rerun the prediction head. Exclude restores from prefill rates.\n\
          \x20 --max-new <N>         Maximum tokens to generate (default: 64)\n\
          \x20 --max-ctx <N>         Context capacity, multiple of 4096 (default: 4096)\n\
          \x20 --temperature <F>     Sampling temperature; 0 = greedy (default: 0.0)\n\
@@ -1890,8 +1891,8 @@ fn check_direct_options(
     let direct = flags.contains(&"--q4-direct");
     let save = flags.contains(&"--q4-save-prefill");
     let resume = flags.contains(&"--q4-resume-prefill");
-    if (save && resume) || (resume && !direct) {
-        return Err("restore prefill with --q4-direct in a separate run from saving".into());
+    if resume && (save || flags.contains(&"--q4-save-readout")) {
+        return Err("restore prefill in a separate run from saving or capturing readout".into());
     }
     if save && (temperature != 0.0 || flags.contains(&"--q4-save-readout")) {
         return Err("saving prefill requires a separate greedy request without a readout capture".into());
@@ -1899,9 +1900,10 @@ fn check_direct_options(
     for &name in flags {
         match name {
             "--q4-direct-g2r1" | "--q4-direct-plan" | "--q4-direct-nic" | "--q4-save-readout" if direct => {}
-            "--seed" if direct || save => {}
-            "--top-p" | "--top-k" | "--min-p" | "--sampling" if direct && !save => {}
-            "--cache-dir" | "--no-cache" | "--prefill" | "--ple-tier" if save && !direct => {}
+            "--seed" if direct || save || resume => {}
+            "--top-p" | "--top-k" | "--min-p" | "--sampling" if (direct || resume) && !save => {}
+            "--cache-dir" | "--no-cache" | "--ple-tier" if (save || resume) && !direct => {}
+            "--prefill" if save && !direct => {}
             "--q4-save-prefill"
             | "--q4-resume-prefill"
             | "--generate"
@@ -1934,7 +1936,7 @@ fn check_direct_options(
     }
     if !temperature.is_finite()
         || temperature < 0.0
-        || (!direct && temperature != 0.0)
+        || (!direct && !resume && temperature != 0.0)
         || !matches!(precision, WeightPrecision::Bf16 | WeightPrecision::Auto)
         || ctx != KV_CHUNK
     {
@@ -2587,7 +2589,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
         }
         check_direct_options(&generation_flags, params.temperature, precision, max_ctx)?;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        if direct_h6.is_some() {
+        if direct_h6.is_some() || resume_prefill.is_some() {
             use gaudium::engine::qwen4::direct::validate_sampler;
             validate_sampler(&params)?;
             for raw in &samplings {
@@ -2789,6 +2791,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let mut cfg = Qwen3Config::new(model_dir, kernels_dir);
     cfg.max_ctx = max_ctx;
     cfg.q4_save_prefill = save_prefill;
+    cfg.q4_resume_prefill = resume_prefill;
     // the encoder is planned when a clip is given (a request's clips up to the processor's cut)
     cfg.audio_max_tokens = audio_max_tokens.unwrap_or(if audio_clips.is_empty() {
         0
@@ -3098,7 +3101,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
             gaudium::engine::qwen4::direct::load_with_profile(
                 &cfg,
                 h6,
-                resume_prefill.as_deref(),
+                None,
                 direct_options,
                 save_readout.as_deref(),
                 direct_nic.as_deref(),
@@ -5901,6 +5904,11 @@ mod tests {
         )
         .is_ok());
         assert!(check(&[direct, resume], 0., Bf16, 4096).is_ok());
+        assert!(check(&[resume, "--prompt", "--cache-dir"], 0., Bf16, 4096).is_ok());
+        assert!(check(&[resume, "--seed", "--sampling"], 0.65, Bf16, 4096).is_ok());
+        assert!(check(&[resume, "--seed"], 0., Fp8, 4096).is_err());
+        assert!(check(&[resume], 0., Bf16, 8192).is_err());
+        assert!(check(&[direct, resume, "--q4-save-readout"], 0., Bf16, 4096).is_err());
         for selector in ["--q4-direct-g2r1", "--q4-direct-plan", "--q4-direct-nic"] {
             assert!(check(&[direct, selector], 0., Bf16, 4096).is_ok());
             assert!(check(&[selector], 0., Bf16, 4096).is_err());
@@ -5908,7 +5916,9 @@ mod tests {
         }
         for incompatible in [
             [save, resume],
-            [resume, "--prompt"],
+            [resume, "--prefill"],
+            [resume, "--spec"],
+            [resume, "--q4-direct-nic"],
             [direct, "--prefill"],
             [save, "--spec"],
         ] {
