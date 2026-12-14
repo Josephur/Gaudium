@@ -219,6 +219,10 @@ pub(super) struct StreamOut {
     seen: u64,
     /// Tokens covered by the launches reported so far.
     covered: u64,
+    /// Reply length before a forced thinking close and length including its marker.
+    thinking_cut: Option<(u64, u64)>,
+    /// Single-request engines restart their counters for the answer after the cut.
+    before_resume: Option<LaunchEvent>,
     /// Prompt tokens taken over from a held prefix during this request's first prefill.
     prompt_cached: u64,
     last: Option<LaunchEvent>,
@@ -335,6 +339,8 @@ impl StreamOut {
             held: String::new(),
             seen: 0,
             covered: 0,
+            thinking_cut: None,
+            before_resume: None,
             prompt_cached: 0,
             last: None,
             started: Instant::now(),
@@ -367,6 +373,9 @@ impl StreamOut {
     /// before the report of the step collected just before it goes out with that report;
     /// otherwise it goes out at once, in a chunk of its own.
     pub fn on_ghost(&mut self, pieces: &[String], width: u64, before_report: bool) {
+        if self.thinking_cut.is_some() {
+            return;
+        }
         let Some(g) = self.ghost.as_mut() else {
             return;
         };
@@ -552,6 +561,28 @@ impl StreamOut {
         }
     }
 
+    /// A forced marker replaces the rest of this launch. A one-token launch can
+    /// already have reported its counters. Speculative launches usually report later.
+    pub fn cut_thinking(&mut self, marker: u64) {
+        let end = self.seen + marker;
+        self.thinking_cut = Some((self.seen, end));
+        if self.covered > self.seen {
+            self.covered = end;
+            if let Some(ev) = &mut self.last {
+                ev.gen_tokens = end;
+            }
+        }
+    }
+
+    /// The first run has finished. Lane feeds carry their own cumulative counters.
+    pub fn resume_thinking(&mut self, restarts_feed: bool) {
+        self.covered = self.seen;
+        self.thinking_cut = None;
+        if restarts_feed {
+            self.before_resume = self.last;
+        }
+    }
+
     /// One generated token: what the output parser made of it (it may be empty, e.g. a special
     /// token, bytes held back by the UTF-8 decoder or text the parser holds).
     pub fn push_token(&mut self, d: Delta) {
@@ -560,7 +591,10 @@ impl StreamOut {
         self.first_token_at.get_or_insert(now);
         self.last_token_at = Some(now);
         self.take_in(d);
-        if !self.feed || self.seen <= self.covered {
+        if !self.feed
+            || (self.seen <= self.covered
+                && self.thinking_cut.is_none_or(|(_, end)| self.seen >= end))
+        {
             self.flush();
         }
     }
@@ -571,10 +605,26 @@ impl StreamOut {
             self.prompt_cached = self.prompt_cached.max(ev.prompt_cached);
         }
         if ev.kind == LaunchKind::Prefill {
-            self.progress(ev);
+            if self.before_resume.is_none() {
+                self.progress(ev);
+            }
             return;
         }
-        self.last = Some(*ev);
+        let mut ev = *ev;
+        if let Some(base) = self.before_resume {
+            ev.gen_tokens += base.gen_tokens;
+            ev.launches += base.launches;
+            ev.drafted += base.drafted;
+            ev.accepted += base.accepted;
+            ev.ttft_ms = base.ttft_ms;
+            ev.decode_ms = base.decode_ms + ev.request_ms;
+        }
+        if let Some((kept, end)) = self.thinking_cut {
+            // Only the generated part of the launch can settle a preview as accepted.
+            ev.launch_emitted = kept.saturating_sub(self.covered);
+            ev.gen_tokens = end;
+        }
+        self.last = Some(ev);
         self.covered = ev.gen_tokens;
         if let (Some(g), LaunchKind::Step) = (self.ghost.as_mut(), ev.kind) {
             g.step(ev.launch_accepted, ev.launch_emitted);
@@ -1520,6 +1570,74 @@ mod tests {
         assert_eq!(chunks.len(), 1);
         assert_eq!(timing(&chunks[0], "cache_n"), Some(reused));
         assert_eq!(timing(&chunks[0], "prompt_n"), Some(uncached));
+    }
+
+    #[test]
+    fn thinking_cut_trims_speculative_previews_and_resume_keeps_launch_totals() {
+        let (tx, rx) = pair();
+        let mut w = writer(tx, true, true).with_ghost(true);
+        w.push_token(text("a", ""));
+        w.on_event(&ev(LaunchKind::First, 1, 0, 0, 0, 0.0));
+        w.on_ghost(&["b".into(), "c".into(), "d".into()], 3, false);
+        w.push_token(text("b", ""));
+        w.cut_thinking(1);
+        w.push_token(text("", ""));
+        w.on_ghost(&["dropped".into()], 1, true);
+        w.on_event(&LaunchEvent {
+            launch_emitted: 4,
+            launch_drafted: 3,
+            launch_accepted: 3,
+            ..ev(LaunchKind::Step, 5, 1, 3, 3, 10.0)
+        });
+        w.resume_thinking(true);
+        w.on_event(&ev(LaunchKind::Prefill, 0, 0, 0, 0, 0.0));
+        w.on_event(&LaunchEvent {
+            request_ms: 25.0,
+            ttft_ms: 25.0,
+            ..ev(LaunchKind::First, 1, 0, 0, 0, 0.0)
+        });
+        w.push_token(text("", "answer"));
+        w.push_token(text("", "!"));
+        w.on_event(&LaunchEvent {
+            request_ms: 28.0,
+            ..ev(LaunchKind::Step, 2, 1, 1, 0, 3.0)
+        });
+        let t = w.timings();
+        assert_eq!((t.predicted_n, t.launches), (5, Some(2)));
+        assert_eq!((t.draft_n, t.draft_n_accepted), (4, 3));
+        assert_eq!((t.prompt_ms, t.predicted_ms), (80.0, 38.0));
+        drop(w);
+        let c = payloads(rx);
+        assert_eq!(c.len(), 5);
+        assert_eq!(timing(&c[2], "predicted_n"), Some(3));
+        assert_eq!(timing(&c[3], "predicted_n"), Some(4));
+        assert_eq!(timing(&c[3], "launches"), Some(1));
+        let g = c[2].get("gaudium_ghost").unwrap();
+        assert!(g.get("draft").is_none());
+        let settle = g.get("settle").unwrap();
+        assert_eq!(settle.get("solid").and_then(JsonValue::as_u64), Some(1));
+        assert_eq!(settle.get("faded").and_then(JsonValue::as_u64), Some(2));
+    }
+
+    #[test]
+    fn thinking_close_replaces_an_already_reported_token_and_keeps_lane_offsets() {
+        let (tx, rx) = pair();
+        let mut w = writer(tx, true, false);
+        w.on_event(&ev(LaunchKind::First, 1, 0, 0, 0, 0.0));
+        w.push_token(text("hi", ""));
+        w.on_event(&ev(LaunchKind::Step, 2, 1, 0, 0, 5.0));
+        w.cut_thinking(2);
+        w.push_token(text("", ""));
+        w.push_token(text("", ""));
+        w.resume_thinking(false);
+        w.on_event(&ev(LaunchKind::First, 4, 1, 0, 0, 16.0));
+        w.push_token(text("", "answer"));
+        drop(w);
+        let c = payloads(rx);
+        assert_eq!(c.len(), 3);
+        assert_eq!(timing(&c[1], "predicted_n"), Some(3));
+        assert_eq!(timing(&c[2], "predicted_n"), Some(4));
+        assert_eq!(timing(&c[2], "launches"), Some(1));
     }
 
     #[test]

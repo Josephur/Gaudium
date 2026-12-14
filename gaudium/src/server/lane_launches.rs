@@ -33,6 +33,11 @@ pub(super) struct LaneLaunches {
 }
 
 impl LaneLaunches {
+    /// Keep the completed launches, replacing the trimmed tail by the forced marker.
+    pub fn resume_after_cut(&mut self, kept: u64) {
+        self.gen_tokens = kept;
+    }
+
     /// A lane run of the generation started; `steps`: its decode launches will be reported.
     /// The generation's first run gives a prefill event at position 0, as an engine's reporter
     /// does at a request's start: a stream that asked for prefill progress gets its first chunk
@@ -165,6 +170,19 @@ mod tests {
         // a resumed run starts with a prefill token of its own (and no second prefill event)
         assert!(l.started(true).is_none());
         assert_eq!(l.token().unwrap().gen_tokens, 6);
+    }
+
+    #[test]
+    fn resume_after_trim_retains_counts_and_offsets_the_next_prefill() {
+        let mut l = LaneLaunches::default();
+        l.started(true);
+        l.token();
+        l.step(4, 7, 3);
+        l.resume_after_cut(3);
+        assert!(l.started(true).is_none());
+        assert_eq!(l.token().unwrap().gen_tokens, 4);
+        let resumed = l.step(1, 0, 0).unwrap();
+        assert_eq!((resumed.gen_tokens, resumed.launches, resumed.drafted), (5, 2, 7));
     }
 
     #[test]

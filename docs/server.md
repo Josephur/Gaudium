@@ -214,6 +214,10 @@ counts the same launches as the digits),
 `tool_calls`, `ignored` (section 1) and `sampling` (`greedy`, `temperature`, `top_k`, `top_p`, `min_p`,
 `seed`; `seed` is `null` for a greedy request). Further sections appear when they apply: 7.5 to 7.9.
 
+When a thinking budget forces a close, the stream carries the launch and draft totals over
+to the answer. The reply token count includes the forced marker and the first token of the
+resumed run. Neither is a decode launch, so the final object omits `aseq` for a forced cut.
+
 ### 7.3 Greedy and sampled requests
 
 A request is greedy when its temperature is 0 (or `top_k` 1). Every default method is token-identical to

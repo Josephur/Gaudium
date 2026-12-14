@@ -7145,6 +7145,8 @@ fn run_prompt(
                         // The engine stops this generation; what runs next runs under a fresh
                         // flag, which a cancel of the request reaches like the old one.
                         think_cut.set(Some(step));
+                        let marker = if step == ThinkStep::Close { think_close_ids.len() } else { 0 };
+                        outs[0].lock().unwrap().cut_thinking(marker as u64);
                         // the readouts of this run end with the tokens kept so far: the rest of
                         // the step's rows are of tokens that are dropped here
                         if let Some(t) = insight_tap.as_ref().filter(|_| r == 0) {
@@ -7446,6 +7448,10 @@ fn run_prompt(
                         ..run_params(0)
                     };
                     think_cut.set(None);
+                    outs[0].lock().unwrap().resume_thinking(!lane_mode);
+                    if lane_mode {
+                        lane_launches.borrow_mut()[0].resume_after_cut(kept.borrow()[0].len() as u64);
+                    }
                     // the readouts of the resumed run number its tokens after the kept ones
                     if let Some(t) = params2.insight.as_ref() {
                         t.set_base(kept.borrow()[0].len() as u64);
@@ -7768,7 +7774,10 @@ fn run_prompt(
             ));
         }
     }
-    if let Some(sum) = summary.as_ref().filter(|s| !s.log.is_empty()) {
+    // A forced marker and the second prefill cannot be encoded as ordinary
+    // decode launches. Never present the last generation's log as the full reply.
+    let cut = think_cut.get().is_some() || think.borrow().as_ref().is_some_and(ThinkBudget::forced);
+    if let Some(sum) = summary.as_ref().filter(|s| !cut && !s.log.is_empty()) {
         details.push_str(&format!(",\"aseq\":{}", jq(&readout::aseq(&sum.log))));
     }
     if let Some(sec) = readout::spec_section_json(&timings) {
