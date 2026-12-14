@@ -1112,6 +1112,16 @@ mod tests {
             // only the draft tree may fork (opt-in)
             for k in &m.methods {
                 assert_eq!(k.opt_in(), k.name == "mtp-tree", "{}", k.name);
+                if m.model == "Qwen4-35B-A3B" {
+                    // The BF16 Wave shapes answer needs 222 tokens including EOS.
+                    let opts = SuiteOptions {
+                        models_dir: Some(PathBuf::from("/models")),
+                        ..Default::default()
+                    };
+                    let args = child_args(&s, &opts, m, k, Path::new("/out/r")).unwrap();
+                    let budget = args.windows(2).rfind(|w| w[0] == "--max-new").unwrap();
+                    assert!(budget[1].parse::<usize>().unwrap() >= 222, "{}", k.name);
+                }
             }
         }
         // a case whose second image span crosses the first 512-row prefill tile (and the MTP

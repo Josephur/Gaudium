@@ -32,6 +32,13 @@ when all of these hold:
 - **no state left behind**: the text request after the images gives the tokens it gave before
   them, under every sampler setting.
 
+Qwen4-35B-A3B uses a 256-token response budget for every method, including
+the K=0 reference. Its greedy shapes answer reached EOS at token 222 on
+the BF16 Wave path. The suite's 48-token default cut off the description
+before the colors appeared. The shorter run matched the first 48 IDs on
+both the deployed and Reports MME images. The prompts, expected words and
+identity checks are shared with the other rows.
+
 The verdict itself is verified code (`gaudium/verified/vision_suite.bend`): no fork passes a
 default method, an untraced fork or a missing report never passes, a diverged run passes an
 opt-in method only when its replay completed, traced the first divergence and found only ties,
