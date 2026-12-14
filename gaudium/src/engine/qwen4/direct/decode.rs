@@ -12,6 +12,7 @@ use super::{
 };
 use crate::{
     engine::{fp8_graph::WeightPrecision, EngineConfig, GenEngine, GenParams, GenReport},
+    live_report::ProfileHandle,
     model_spec::ModelSpec,
     safetensors::SafetensorsStore,
     synapse::profiler::ProfileWindow,
@@ -85,6 +86,24 @@ struct Request {
     params: GenParams,
     cancel: Arc<AtomicBool>,
     reply: SyncSender<Reply<Event>>,
+    delivered: Option<Receiver<()>>,
+}
+
+impl Request {
+    fn token(&self, id: i32) -> Reply<()> {
+        self.reply
+            .send(Ok(Event::Token(id)))
+            .map_err(|_| "direct request closed")?;
+        // The device work has drained. A writer must consume this token before the
+        // owner's next step can advance its cumulative counters. A dropped caller
+        // disconnects the channel, including when the token callback unwinds.
+        if let Some(delivered) = &self.delivered {
+            delivered
+                .recv()
+                .map_err(|_| "direct token receiver closed")?;
+        }
+        Ok(())
+    }
 }
 
 struct Load {
@@ -104,6 +123,7 @@ struct Load {
 struct Engine {
     spec: ModelSpec,
     ledger: Ledger,
+    profile: ProfileHandle,
     requests: Option<SyncSender<Request>>,
     worker: Option<JoinHandle<Reply<()>>>,
     teardown: Teardown,
@@ -200,7 +220,7 @@ pub fn load_with_profile(
         .name("q4-direct".to_owned())
         .spawn(move || run(config, load, tx, rx).map_err(|e| e.to_string()))
         .map_err(|e| e.to_string())?;
-    let Ok(ledger) = started.recv() else {
+    let Ok((ledger, profile)) = started.recv() else {
         return Err(worker
             .join()
             .map_err(|_| failed_close(&teardown, "direct owner panicked at load".into()))?
@@ -210,6 +230,7 @@ pub fn load_with_profile(
     Ok(Box::new(Engine {
         spec,
         ledger,
+        profile,
         requests: Some(commands),
         worker: Some(worker),
         teardown,
@@ -225,6 +246,9 @@ impl GenEngine for Engine {
     }
     fn hbm_bytes(&self) -> Ledger {
         self.ledger
+    }
+    fn live_profile(&self) -> Option<ProfileHandle> {
+        Some(self.profile.clone())
     }
     fn teardown_status(&self) -> Option<Teardown> {
         Some(self.teardown.clone())
@@ -244,6 +268,13 @@ impl GenEngine for Engine {
         let cancelled = || cancel.is_some_and(|b| b.load(Ordering::Relaxed));
         stop.store(cancelled(), Ordering::Relaxed);
         let (reply, events) = mpsc::sync_channel(1);
+        // Keep the usual pipelined handoff when there is no per-launch writer.
+        let (ack, delivered) = if self.profile.has_launch_sink() {
+            let (tx, rx) = mpsc::sync_channel(1);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         if self
             .requests
             .as_ref()
@@ -253,6 +284,7 @@ impl GenEngine for Engine {
                 params: params.clone(),
                 cancel: stop.clone(),
                 reply,
+                delivered,
             })
             .is_err()
         {
@@ -264,7 +296,15 @@ impl GenEngine for Engine {
                 stop.store(true, Ordering::Relaxed);
             }
             match events.recv_timeout(Duration::from_millis(20)) {
-                Ok(Ok(Event::Token(id))) => on_token(id),
+                Ok(Ok(Event::Token(id))) => {
+                    on_token(id);
+                    if let Some(ack) = &ack {
+                        if cancelled() {
+                            stop.store(true, Ordering::Relaxed);
+                        }
+                        let _ = ack.send(());
+                    }
+                }
                 Ok(Ok(Event::Complete(report))) => return Ok(*report),
                 Ok(Ok(Event::Rejected(e))) => return Err(e),
                 Ok(Err(e)) => {
@@ -465,7 +505,7 @@ fn configure_readback(mut set: impl FnMut(bool) -> Result<()>, verbose: bool) ->
 fn run(
     spec: ModelSpec,
     load: Load,
-    ready: SyncSender<Ledger>,
+    ready: SyncSender<(Ledger, ProfileHandle)>,
     requests: Receiver<Request>,
 ) -> Result<()> {
     let model_dir = load.model.as_path();
@@ -604,7 +644,7 @@ fn run(
         );
         live.set_phase("idle", "ready");
         ready
-            .send(mem_report.totals())
+            .send((mem_report.totals(), live.profile_handle()))
             .map_err(|_| "direct load cancelled")?;
         for (idx, request) in requests.into_iter().enumerate() {
             let done = owner.generate(&mut session, &request, &load.profile, idx as u64);
@@ -648,10 +688,76 @@ fn run(
 
 #[cfg(test)]
 #[test]
+fn direct_launches_wait_for_token_delivery_and_observe_cancellation() {
+    let live = crate::live_report::LiveReporter::in_memory("gaudium", "test", "engine");
+    let profile = live.profile_handle();
+    let (commands, rx) = mpsc::sync_channel::<Request>(0);
+    let worker = thread::spawn(move || {
+        let r = rx.recv().unwrap();
+        assert!(r.delivered.is_some());
+        live.begin_request(1, "K=0", "");
+        live.first_token(Some(1.0), 1);
+        r.token(10)?;
+        assert!(!r.cancel.load(Ordering::Relaxed));
+        live.step(1, 0, 0);
+        r.token(20)?;
+        assert!(r.cancel.load(Ordering::Relaxed));
+        live.end_request_with("cancelled");
+        let report = GenReport {
+            generated_tokens: vec![10, 20],
+            launches: 1,
+            stopped_by_cancel: true,
+            ..GenReport::default()
+        };
+        r.reply.send(Ok(Event::Complete(Box::new(report)))).unwrap();
+        let next = rx.recv().unwrap();
+        assert!(next.delivered.is_none());
+        next.token(30)?;
+        next.reply
+            .send(Ok(Event::Complete(Box::default())))
+            .unwrap();
+        Ok(())
+    });
+    let mut engine = Engine {
+        spec: crate::engine::qwen4::tests::spec_35b(),
+        ledger: [0; 5],
+        profile,
+        requests: Some(commands),
+        worker: Some(worker),
+        teardown: Teardown::default(),
+    };
+    let handle = engine.live_profile().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let feed = seen.clone();
+    handle.set_launch_sink(Some(Box::new(move |ev| {
+        if ev.gen_tokens != 0 {
+            feed.lock().unwrap().push(ev.gen_tokens as i32);
+        }
+    })));
+    let cancel = AtomicBool::new(false);
+    let params = GenParams::default();
+    let report = engine
+        .generate_cancellable(&[1], &params, Some(&cancel), &mut |id| {
+            seen.lock().unwrap().push(id);
+            cancel.store(id == 20, Ordering::Relaxed);
+        })
+        .unwrap();
+    assert!(report.stopped_by_cancel);
+    assert_eq!(handle.request_summary().unwrap().launches, 1);
+    handle.set_launch_sink(None);
+    engine
+        .generate_cancellable(&[1], &params, None, &mut |id| seen.lock().unwrap().push(id))
+        .unwrap();
+    assert_eq!(*seen.lock().unwrap(), [1, 10, 2, 20, 30]);
+}
+
+#[cfg(test)]
+#[test]
 fn a_host_rejection_keeps_the_owner_but_a_device_failure_retires_it() {
     let (commands, rx) = mpsc::sync_channel::<Request>(0);
     let worker = thread::spawn(move || {
         let a = rx.recv().unwrap();
+        assert!(a.delivered.is_none());
         a.reply
             .send(Ok(Event::Rejected("no candidate".into())))
             .unwrap();
@@ -663,6 +769,7 @@ fn a_host_rejection_keeps_the_owner_but_a_device_failure_retires_it() {
     let mut engine = Engine {
         spec: crate::engine::qwen4::tests::spec_35b(),
         ledger: [0; 5],
+        profile: crate::live_report::LiveReporter::disabled().profile_handle(),
         requests: Some(commands),
         worker: Some(worker),
         teardown: teardown.clone(),

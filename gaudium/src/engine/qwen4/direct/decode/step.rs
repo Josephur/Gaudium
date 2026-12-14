@@ -430,9 +430,7 @@ impl Model<'_> {
             }
             budget.record_emitted(1);
             report.generated_tokens.push(next);
-            r.reply
-                .send(Ok(Event::Token(next)))
-                .map_err(|_| "direct request closed")?;
+            r.token(next)?;
             if r.params.stop_on_eos
                 && (self.spec.eos_token_ids.contains(&next)
                     || r.params.extra_eos_ids.contains(&next))

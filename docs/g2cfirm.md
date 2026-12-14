@@ -120,6 +120,16 @@ after the trace too. A sampled request reads the complete BF16 logits
 row back to the host. The greedy path still reads just the selected
 token unless a diagnostic, teacher-forcing or logprob request needs more.
 
+When serving, Direct exposes its prefill progress and per-token launch
+feed to the HTTP writer. The owner finishes each device step before
+passing the token to the writer. It waits for the callback before
+reporting a later launch when a listener is attached. This also lets
+a disconnect observed by the callback cancel the next step. Inspect
+`timings.launches`, `gaudium.steps` and `gaudium.aseq` on an ordinary
+single-choice reply. Each K = 0 launch after the first token adds
+one zero to `aseq`. The CLI keeps its buffered token channel when
+there is no listener.
+
 ### Isolating prefill from decode
 
 Use `--q4-save-prefill` with greedy BF16 text generation on Wave MME or
