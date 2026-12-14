@@ -214,6 +214,25 @@ sampling, repeat a seed after an intervening request. Compare log
 probabilities and the text-only response formats separately. Remove
 `--q4-step-prefill` to restore full-speed tiled Wave prefill.
 
+Keep a private directory per run. Save each JSON request as
+`name.request.json` and its reply as `name.json`, using the same name
+in both directories. For a streaming chat or completion, save the raw
+`data:` lines in `name.sse` and the final JSON event in `name.json`.
+Use nonstreaming requests for tools, log probabilities, Messages and
+Responses. Check the directories offline from the repository root.
+
+```sh
+python3 tools/quality/check_serving.py "$CONTROL" "$CANDIDATE"
+```
+
+The checker compares the requests, model names, every choice's IDs,
+text, tool functions, log probabilities and embedding vectors. It
+reconstructs streamed content even if the chunk boundaries differ.
+`returned_ids` includes the primary array and all additional choices.
+`stream_ids_rechecked` counts the IDs verified again against the wire.
+Messages and Responses count as text checks. Timings, cache hits and
+generated request IDs can vary across runs.
+
 ### Read-only NIC discovery on Direct-SCAL
 
 This opt-in path uses the SDK's stock scheduler. It authenticates the
