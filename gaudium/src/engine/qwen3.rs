@@ -302,6 +302,14 @@ pub struct Qwen3GenParams {
 }
 
 impl Qwen3GenParams {
+    /// The recipe verifier emits its own accepted tokens. Only the plain loop applies
+    /// each forced ID before the next row and scores the reference continuation.
+    fn recipe_drafter(&self, available: bool) -> bool {
+        // TODO(rusty-bends-overhaul): every replay row consumes the reference prefix.
+        self.force_tokens.is_none()
+            && crate::verified::spec_request_runs_drafter(available, self.non_speculative)
+    }
+
     /// The request's own steering control (`gaudium_steer`), if it named one.
     pub fn steer_ask(&self) -> Option<crate::steer::Ask> {
         self.steer.as_ref().and_then(|s| s.ask)
@@ -4779,10 +4787,7 @@ impl Qwen3Engine {
         let wprec = if self.spec.fp8_weights { "FP8" } else { "BF16" }; // [fp8 hook]
         let method_label = if penalised {
             k0_method_label(wprec, params)
-        } else if let Some(sd) = self.specdec.as_ref().filter(|_| {
-            // a request that opted out of speculation (`gaudium_method: "0"`) runs K=0
-            crate::verified::spec_request_runs_drafter(self.specdec.is_some(), params.non_speculative)
-        }) {
+        } else if let Some(sd) = self.specdec.as_ref().filter(|_| params.recipe_drafter(true)) {
             sd.method_label(params.temperature).replace(
                 " BF16 ",
                 if self.spec.fp8_weights {
@@ -5554,11 +5559,10 @@ impl Qwen3Engine {
         }
 
         // ---- SPECULATIVE DECODE PHASE (requests of an engine loaded with `--spec`) ----
-        if crate::verified::spec_request_runs_drafter(
+        if params.recipe_drafter(
             self.specdec
                 .as_ref()
                 .is_some_and(|sd| params.temperature <= 0.0 || sd.handles_sampled()),
-            params.non_speculative,
         )
             // a circuit breaker with nudges keeps its requests in the plain loop
             && crate::circuit_breaker::fast_paths_kept()
@@ -6706,6 +6710,19 @@ pub(crate) fn is_generic_layer_weight(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forced_replay_bypasses_the_recipe_verifier_even_with_a_logprob_readout() {
+        let mut p = Qwen3GenParams::default();
+        p.logprobs = Some(crate::logprobs::LogprobTap::new(0));
+        assert!(p.recipe_drafter(true));
+        assert!(!p.recipe_drafter(false));
+        p.force_tokens = Some(vec![4, 2]);
+        assert!(!p.recipe_drafter(true));
+        p.force_tokens = None;
+        p.non_speculative = true;
+        assert!(!p.recipe_drafter(true));
+    }
 
     fn qwen3_8b_spec() -> ModelSpec {
         let cfg = r#"{

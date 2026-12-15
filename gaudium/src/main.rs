@@ -1779,12 +1779,39 @@ fn tapped_params(
     (p, tap, nll_tap)
 }
 
-/// The NLL of a teacher-forced run from its log-probability tap: the sum of `-logprob` over the
-/// first `forced` entries (the forced positions; a greedy row's log-probability is that of the
-/// model's own distribution, the softmax of the whole row) and how many entries it took.
-fn teacher_nll_from_logprobs(logprobs: &[f64], forced: usize) -> (f64, u64) {
-    let taken = &logprobs[..logprobs.len().min(forced)];
-    (taken.iter().map(|lp| -lp).sum(), taken.len() as u64)
+/// EOS or cancellation can shorten a replay. A free-running suffix can extend it.
+fn teacher_prefix<'a>(forced: &'a [i32], emitted: &[i32]) -> Result<&'a [i32], String> {
+    if let Some(i) = forced.iter().zip(emitted).position(|(f, t)| f != t) {
+        return Err(format!(
+            "teacher forcing diverged at position {i}: expected {}, emitted {}",
+            forced[i], emitted[i]
+        ));
+    }
+    Ok(&forced[..emitted.len().min(forced.len())])
+}
+
+/// TODO(rusty-bends-overhaul): every scored position has the requested ID in both
+/// the emitted sequence and the probability readout, in order and without gaps.
+fn teacher_nll_from_logprobs(
+    tap: &gaudium::logprobs::LogprobTap,
+    prefix: &[i32],
+) -> Result<(f64, u64), String> {
+    let mut sum = 0.0;
+    for (i, &id) in prefix.iter().enumerate() {
+        let row = tap
+            .pop()
+            .ok_or_else(|| format!("teacher forcing missing logprob at position {i}"))?;
+        if row.token != id {
+            return Err(format!(
+                "teacher forcing expected {id} at position {i}, got a logprob for {}",
+                row.token
+            ));
+        }
+        sum -= row.logprob;
+    }
+    // A free-running suffix is outside the score. Empty the per-run tap before reuse.
+    while tap.pop().is_some() {}
+    Ok((sum, prefix.len() as u64))
 }
 
 /// Prints what the features on the NIC cores returned for a request (generate mode).
@@ -3382,21 +3409,23 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
         if let Some(t) = &insight_tap {
             print_insight(t);
         }
-        if let (Some(t), Some(forced)) = (&nll_tap, &params.force_tokens) {
-            // an engine that does not score the forced tokens itself: from the tap
+        if let Some(forced) = &params.force_tokens {
+            let prefix = teacher_prefix(forced, &report.generated_tokens)?;
             if report.teacher_nll_count == 0 {
-                let mut lps = Vec::new();
-                while let Some(e) = t.pop() {
-                    lps.push(e.logprob);
+                if let Some(tap) = &nll_tap {
+                    (report.teacher_nll_sum, report.teacher_nll_count) =
+                        teacher_nll_from_logprobs(tap, prefix)?;
                 }
-                (report.teacher_nll_sum, report.teacher_nll_count) =
-                    teacher_nll_from_logprobs(&lps, forced.len());
+            } else if report.teacher_nll_count != prefix.len() as u64 {
+                return Err(format!(
+                    "teacher forcing scored {} of {} reference tokens",
+                    report.teacher_nll_count,
+                    prefix.len()
+                ));
             }
-        }
-        if params.force_tokens.is_some() {
             eprintln!(
                 "[gaudium] teacher-forced {} positions: {} disagree with greedy K=0",
-                report.generated_tokens.len(),
+                prefix.len(),
                 report.forks.len()
             );
             if report.teacher_nll_count == 0 && nll_tap.is_none() {
@@ -6176,13 +6205,29 @@ mod tests {
 
     #[test]
     fn teacher_nll_sums_the_forced_positions_only() {
-        let lps = [-0.5, -1.0, -2.0, -4.0];
-        assert_eq!(teacher_nll_from_logprobs(&lps, 3), (3.5, 3));
-        // a run shorter than its forced stream (EOS, a cancel) scores what it emitted
-        assert_eq!(teacher_nll_from_logprobs(&lps, 10), (7.5, 4));
-        assert_eq!(teacher_nll_from_logprobs(&[], 5), (0.0, 0));
-        // a forced token outside the distribution makes the NLL infinite, never skipped
-        assert_eq!(teacher_nll_from_logprobs(&[-1.0, f64::NEG_INFINITY], 2).0, f64::INFINITY);
+        let tap = LogprobTap::new(0);
+        for lp in [-0.5, -1.0, -2.0, -4.0] {
+            tap.push(entry(lp));
+        }
+        let prefix = super::teacher_prefix(&[1, 1, 1], &[1, 1, 1, 2]).unwrap();
+        assert_eq!(teacher_nll_from_logprobs(&tap, prefix), Ok((3.5, 3)));
+        assert!(tap.pop().is_none());
+        // A run shorter than its forced stream scores only what it emitted.
+        let short = super::teacher_prefix(&[1, 2], &[1]).unwrap();
+        tap.push(entry(f64::NEG_INFINITY));
+        assert_eq!(teacher_nll_from_logprobs(&tap, short), Ok((f64::INFINITY, 1)));
+        assert_eq!(teacher_nll_from_logprobs(&tap, &[]), Ok((0.0, 0)));
+    }
+
+    #[test]
+    fn teacher_nll_rejects_free_running_tokens_and_missing_or_wrong_scores() {
+        assert!(super::teacher_prefix(&[1, 2], &[1, 3]).unwrap_err().contains("position 1"));
+        let tap = LogprobTap::new(0);
+        tap.push(entry(-0.1));
+        assert!(teacher_nll_from_logprobs(&tap, &[1, 2]).is_err());
+        tap.push(entry(-0.1));
+        tap.push(entry(-0.2));
+        assert!(teacher_nll_from_logprobs(&tap, &[1, 2]).is_err());
     }
 
     #[test]
