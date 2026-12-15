@@ -2,6 +2,7 @@
 //! through each drain. Other schedules recycle them before the head.
 use super::*;
 use crate::engine::insight::direct::{DirectStep, DirectTaps, TapNames, View};
+use crate::engine::insight::direct::observer::{Model as Observed, Observer, Source};
 use g2cf_exec::arena::Span;
 
 pub(super) struct Taps {
@@ -69,7 +70,13 @@ impl Taps {
         let query = rows.query.map(view).transpose()?;
         let hidden = rows.hidden.map(view).transpose()?;
         model.lease.verify()?;
-        let active = plan.bind(session, verified, keys.as_slice())?;
+        let source = model.programs.observer.as_ref().map(|(allocation, planes)| Source {
+            model: Observed::Routed,
+            allocation: *allocation,
+            planes: planes.clone(),
+            max_rows: 1,
+        });
+        let active = plan.bind(session, verified, keys.as_slice(), source)?;
         Ok(Self {
             active,
             query,
@@ -77,7 +84,14 @@ impl Taps {
         })
     }
 
+    pub(super) fn observer(&mut self) -> Option<&mut Observer> {
+        self.active.observer.as_mut()
+    }
+
     pub(super) fn begin(&mut self, request: &Request) -> Result<()> {
+        if let Some(observer) = self.observer() {
+            observer.begin(request.prompt.len());
+        }
         self.active
             .begin_request(0, request.params.insight.clone())?;
         Ok(())

@@ -479,6 +479,7 @@ mod tests {
         watchdog: Option<(u64, u64)>,                                     // elements, stride
         recorder: Option<Recorder>,
         steer: Option<Steer>,
+        observer: Option<(u32, u32, Vec<u64>)>,
         role: u32,
         checked: usize,
     }
@@ -511,6 +512,59 @@ mod tests {
                 && u64::from(lo) % fw::WIN_SPAN <= fw::WIN_SPAN - len
         }
 
+        fn obs_config(&mut self, mode: u32, layers: u32, rows: u32) -> u32 {
+            self.observer = None;
+            let (width, alignment) = match mode {
+                fw::OBS_ROUTES if rows == 1 => (64, 4),
+                fw::OBS_DENSE if (1..=fw::OBS_ROWS).contains(&rows) => (2 * u64::from(fw::OBS_CHANNELS), 32),
+                _ => return fw::REFUSED_ARG,
+            };
+            if !(1..=fw::OBS_LAYERS).contains(&layers) {
+                return fw::REFUSED_ARG;
+            }
+            let mut bases = vec![];
+            for i in 0..layers as usize {
+                let base = u64::from(self.param(2*i)) | u64::from(self.param(2*i+1)) << 32;
+                for r in 0..rows {
+                    let at = base.wrapping_add(u64::from(r * fw::OBS_STRIDE));
+                    if at % alignment != 0 || !Self::addr_ok(at as u32, (at >> 32) as u32, width) {
+                        return fw::REFUSED_ARG;
+                    }
+                }
+                bases.push(base);
+            }
+            self.observer = Some((mode, rows, bases));
+            fw::OK
+        }
+
+        fn obs_step(&mut self, rows: u32, first: u32) -> (u32, u32) {
+            let Some((mode, max, bases)) = &self.observer else { return (fw::REFUSED_STATE, 0) };
+            if !(1..=*max).contains(&rows) || (first != 0 && (first != 1 || rows != 1 || *max < 2)) {
+                return (fw::REFUSED_ARG, 0);
+            }
+            let mut out = vec![];
+            let mut bad = 0;
+            for &base in bases {
+                for r in first..first+rows {
+                    let at = WIN0 + (base + u64::from(r * fw::OBS_STRIDE)) % fw::WIN_SPAN;
+                    if *mode == fw::OBS_ROUTES {
+                        for slot in 0..8 {
+                            let a = self.word(at + 4*slot);
+                            if !(65536..=65791).contains(&a) || a != self.word(at + 4*slot + 32) { bad += 1; }
+                            out.push(a as u8);
+                        }
+                    } else {
+                        let peak = self.bytes(at, 2 * fw::OBS_CHANNELS as usize)
+                            .chunks_exact(2).map(|v| u16::from_le_bytes([v[0],v[1]]) & 0x7fff).max().unwrap();
+                        out.extend(peak.to_le_bytes());
+                    }
+                }
+            }
+            out.resize(out.len().next_multiple_of(4), 0);
+            self.put_bytes(DCCM + fw::RESULT_OFF, &out);
+            (fw::OK, bad)
+        }
+
         /// One request: `(status, extra)` and the result words it leaves.
         fn request(&mut self, kind: u32, a0: u32, a1: u32, a2: u32, a3: u32) -> (u32, u32) {
             match kind {
@@ -524,6 +578,7 @@ mod tests {
                     self.watchdog = None;
                     self.recorder = None;
                     self.steer = None;
+                    self.observer = None;
                     (fw::OK, 0)
                 }
                 fw::REQ_RADAR_CONFIG | fw::REQ_RADAR_CHUNK | fw::REQ_RADAR_SCORE if self.role != fw::ROLE_RADAR => {
@@ -531,6 +586,9 @@ mod tests {
                 }
                 fw::REQ_PROBE_CONFIG | fw::REQ_PROBE_STEP if self.role != fw::ROLE_PROBES => (fw::REFUSED_ROLE, 0),
                 fw::REQ_WD_CONFIG | fw::REQ_WD_SCAN if self.role != fw::ROLE_WATCHDOG => (fw::REFUSED_ROLE, 0),
+                fw::REQ_OBS_CONFIG | fw::REQ_OBS_STEP if self.role != fw::ROLE_OBSERVER => (fw::REFUSED_ROLE, 0),
+                fw::REQ_OBS_CONFIG => (self.obs_config(a0, a1, a2), 0),
+                fw::REQ_OBS_STEP => self.obs_step(a0, a1),
                 fw::REQ_WD_CONFIG => (self.wd_config(a0, a1), 0),
                 fw::REQ_WD_SCAN => self.wd_scan(a0),
                 fw::REQ_FR_START | fw::REQ_FR_READ if self.role != fw::ROLE_RECORDER => (fw::REFUSED_ROLE, 0),
@@ -1001,7 +1059,7 @@ mod tests {
     fn run_scenario(name: &str) -> usize {
         let path = format!("{}/../firmware/nic-core/check/{name}", env!("CARGO_MANIFEST_DIR"));
         let text = std::fs::read_to_string(&path).expect("read scenario");
-        let mut m = Machine { mem: BTreeMap::new(), radar: None, probes: None, watchdog: None, recorder: None, steer: None, role: fw::ROLE_IDLE, checked: 0 };
+        let mut m = Machine { mem: BTreeMap::new(), radar: None, probes: None, watchdog: None, recorder: None, steer: None, observer: None, role: fw::ROLE_IDLE, checked: 0 };
         for (ln, line) in text.lines().enumerate() {
             let f: Vec<&str> = line.split_whitespace().collect();
             match f.first().copied() {
@@ -1012,6 +1070,7 @@ mod tests {
                         fw::ARC_WATCHDOG => fw::ROLE_WATCHDOG,
                         fw::ARC_RECORDER => fw::ROLE_RECORDER,
                         fw::ARC_PATCHER => fw::ROLE_PATCHER,
+                        fw::ARC_OBSERVER => fw::ROLE_OBSERVER,
                         _ => fw::ROLE_IDLE,
                     }
                 }
@@ -1074,6 +1133,11 @@ mod tests {
     #[test]
     fn the_model_passes_the_idle_scenario() {
         assert!(run_scenario("scenario_idle.txt") >= 11);
+    }
+
+    #[test]
+    fn observer_scenario() {
+        assert!(run_scenario("scenario_observer.txt") >= 30);
     }
 
     #[test]

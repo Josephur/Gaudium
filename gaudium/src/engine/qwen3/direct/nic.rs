@@ -14,7 +14,9 @@ use crate::{
     nic::{insight::InsightTap, layout as fw, start::check_image},
     synapse::scal_fw::STOCK_DIR,
 };
+use crate::engine::insight::direct::observer::{Model, Observer, Source};
 use g2cf_exec::{
+    arena::Span,
     firmware::{Plan, Role},
     runtime::{
         custom,
@@ -37,6 +39,7 @@ fn profile(path: &Path) -> Result<(Plan, Release)> {
     let nic = read(path, fw::IMAGE_BYTES as usize)?;
     check_image(&nic)?;
     let id = Release::identify(sha256(&nic))?;
+    id.check_requested()?;
     let selection = id.stock_mme()?;
     let plan = selection.verify(|role, name| {
         if role == Role::NicScaleUp {
@@ -99,6 +102,20 @@ impl Fields {
         Ok(Some((self.slab, all.subspan(f.offset, n)?)))
     }
 }
+// TODO(rusty-bends-overhaul): The maximum-width target outputs all
+// belong to disjoint work slots. State, aliases and weights are excluded.
+pub(super) fn observer_planes(l: &Layout, slab: Span) -> Result<Vec<Span>> {
+    let bytes = u64::from(fw::OBS_ROWS) * u64::from(fw::OBS_STRIDE);
+    (0..64).map(|layer| {
+        let key = format!("L{layer}_out");
+        let f = l.fields.get(&key).ok_or_else(|| format!("missing Direct output {key}"))?;
+        if f.offset < l.state_end || f.bytes != bytes {
+            return Err(format!("unexpected Direct dense output {key}").into());
+        }
+        Ok(slab.subspan(f.offset, bytes)?)
+    }).collect()
+}
+
 pub(super) struct Hooks {
     fields: Fields,
     inner: DirectTaps,
@@ -110,14 +127,26 @@ impl Hooks {
         arcs: &VerifiedArcs,
         slab: ResidentBuffer,
         plan: DirectPlan,
+        fp8: bool,
     ) -> Result<Self> {
         let fields = Fields {
             names: plan.names().clone(),
             slab,
         };
         let keys = fields.view(l, &fields.names.kcache, KV_CHUNK * 1024 * 2)?;
-        let inner = plan.bind(s, arcs, keys.as_slice())?;
+        let source = if crate::nic::options::get().observatory {
+            Some(Source {
+                model: Model::Dense { fp8 },
+                allocation: slab,
+                planes: observer_planes(l, slab.span())?,
+                max_rows: fw::OBS_ROWS,
+            })
+        } else { None };
+        let inner = plan.bind(s, arcs, keys.as_slice(), source)?;
         Ok(Self { fields, inner })
+    }
+    pub(super) fn observer(&mut self) -> Option<&mut Observer> {
+        self.inner.observer.as_mut()
     }
     pub(super) fn begin(&mut self, tap: Option<InsightTap>) -> Result<()> {
         self.inner.begin_request(0, tap)?;
@@ -132,14 +161,21 @@ impl Hooks {
         pos: usize,
         t: u32,
         count: usize,
+        odd: bool,
     ) -> Result<()> {
         let (valid, rows) = committed(pos, t, count)?;
         let query = self
             .fields
             .view(l, &self.fields.names.query, 12288 * u64::from(t))?;
-        let hidden = self
-            .fields
-            .view(l, &self.fields.names.hidden, 10240 * u64::from(t))?;
+        let hidden = if let Some(k) = self.fields.names.hidden.as_deref() {
+            let slab = self.fields.slab;
+            let bytes = u64::from(fw::OBS_STRIDE) * u64::from(t);
+            let span = l.bind(slab.span(), t, odd)?.part(k, bytes)?;
+            if span.address() - slab.address() < l.state_end {
+                return Err("Direct hidden tap overlaps weights or state".into());
+            }
+            Some((slab, span))
+        } else { None };
         self.inner.step(
             s,
             DirectStep {

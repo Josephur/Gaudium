@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="description" content="Explore Direct inference steps, expert routes, activation samples and Gaudi 2 submission timing.">
+<title>Gaudium / Observatory</title>
+<link rel="icon" href="./img/mark.svg" type="image/svg+xml">
+<link rel="preload" href="./vendor/fonts/jetbrains-mono-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="./css/observatory.css">
+<script type="module" src="./js/observatory/app.js"></script>
+</head>
+<body>
+<main id="observatory">
+  <header>
+    <h1><svg viewBox="0 0 54 26" aria-hidden="true"><path d="M1 15h7l4-8 7 17L28 2l7 20 5-12 4 5h9" /></svg><span>Gaudium <em>/</em> Observatory</span></h1>
+    <nav aria-label="Capture">
+      <button id="source" aria-label="Choose source" aria-haspopup="dialog"><i></i><span id="source-label">Loading</span><b data-icon="down"></b></button>
+      <button id="pause" aria-label="Pause" title="Pause or resume (Space)"><b data-icon="pause"></b><span>Pause</span></button>
+      <button id="open" aria-label="Open trace" title="Open JSON or JSON Lines"><b data-icon="file"></b><span>Open trace</span></button>
+      <input type="file" id="file" accept=".json,.jsonl,.ndjson,application/json" hidden>
+      <button id="save" aria-label="Export trace" title="Export this run"><b data-icon="export"></b><span>Export</span></button>
+      <button id="help" aria-label="About the measurements" class="bare" title="Measurements and shortcuts"><b data-icon="info"></b></button>
+    </nav>
+  </header>
+  <div class="summary">
+    <div class="model">
+      <label><strong id="model-name">Direct</strong><b data-icon="down"></b><select id="run" aria-label="Choose captured run"></select></label>
+      <span id="precision">Gaudi 2</span>
+    </div>
+    <div><b data-icon="layers"></b><span>Step</span><strong id="step">—</strong></div>
+    <div title="Committed decode tokens per second across the displayed steps"><b data-icon="speed"></b><span>Throughput</span><strong id="tps">—</strong></div>
+    <div title="Time between consecutive prediction readouts"><b data-icon="bars"></b><span>Latency</span><strong id="latency">—</strong></div>
+    <div title="Time to the first token, including prefill"><b data-icon="clock"></b><span>TTFT</span><strong id="ttft">—</strong></div>
+  </div>
+  <section class="workspace" aria-label="Inference explorer">
+    <section id="stage" aria-label="3D view">
+      <canvas id="universe" tabindex="0" aria-label="Orbit by dragging. Select a layer with the up and down arrows or by clicking the stack."></canvas>
+      <div id="annotations" aria-hidden="true"></div>
+      <div id="stage-top">
+        <div class="switch" role="group" aria-label="View">
+          <button id="flow" aria-pressed="true">Token flow</button>
+          <button id="chip" aria-pressed="false">Gaudi 2</button>
+        </div>
+        <span id="projection" hidden>Logical layout</span>
+      </div>
+      <div class="camera" role="group" aria-label="Camera">
+        <button id="orbit" aria-pressed="false" title="Auto orbit"><b data-icon="orbit"></b>Orbit</button>
+        <button id="reset" title="Reset camera (R)" aria-label="Reset view"><b data-icon="reset"></b><span>Reset view</span></button>
+        <div class="zoom">
+          <button id="minus" aria-label="Zoom out"><b data-icon="minus"></b></button>
+          <output id="scale">100%</output>
+          <button id="plus" aria-label="Zoom in"><b data-icon="plus"></b></button>
+        </div>
+        <button id="expand" aria-label="Fullscreen" title="Fullscreen (F)"><b data-icon="expand"></b><span>Fullscreen</span></button>
+      </div>
+      <button id="renderer" class="bare" aria-label="Rendering details" title="Rendering details"></button>
+      <span id="gap" hidden></span>
+    </section>
+    <aside id="inspector" class="glass" aria-label="Inspector">
+      <div class="heading">
+        <h2 id="focus">Layer</h2>
+        <button id="prev-layer" aria-label="Previous layer" title="Previous (↑)"><b data-icon="left"></b>Prev</button>
+        <button id="next-layer" aria-label="Next layer" title="Next (↓)">Next<b data-icon="right"></b></button>
+      </div>
+      <div id="inspect-body"></div>
+    </aside>
+  </section>
+  <section class="timeline glass" aria-labelledby="timeline-title">
+    <div class="timeline-head">
+      <h2 id="timeline-title">Step timeline</h2>
+      <span id="time-step"></span>
+      <span>Wall <strong id="wall"></strong></span>
+      <span title="Target program submission through completion, including waits">Target <strong id="target-time"></strong></span>
+      <span title="Drafter program submission through completion"><i class="key purple"></i>Draft <strong id="draft-time"></strong></span>
+      <span title="Wall time outside measured submissions, including transfers and host work">Outside <strong id="outside"></strong></span>
+      <button id="breakdown" class="bare" aria-label="Analyze decode timing" title="Timing breakdown and slowest steps"><b data-icon="inspect"></b><span>Analyze</span></button>
+      <button id="chart-mode" class="bare" aria-label="Switch timeline metric" title="Switch between wall time and committed tokens"><b data-icon="bars"></b><span>Latency</span><b data-icon="swap"></b></button>
+    </div>
+    <div class="plot">
+      <canvas id="chart" aria-hidden="true"></canvas>
+      <input type="range" id="scrub" aria-label="Scrub through steps" min="0" max="0" value="0">
+      <div id="playhead"></div><div id="tip" hidden></div>
+    </div>
+    <div class="transport">
+      <div class="controls">
+        <button id="first" aria-label="First step" title="First step (Home)"><b data-icon="first"></b></button>
+        <button id="prev" aria-label="Previous step" title="Previous step (←)"><b data-icon="back"></b></button>
+        <button id="play" aria-label="Play replay" title="Play or pause (Space)"><b data-icon="play"></b></button>
+        <button id="next" aria-label="Next step" title="Next step (→)"><b data-icon="forward"></b></button>
+        <button id="last" aria-label="Last step" title="Last step (End)"><b data-icon="last"></b></button>
+      </div>
+      <button id="replay" class="bare" title="Play the capture from the beginning">Replay</button>
+      <label class="speed"><span>Speed</span>
+        <select id="speed" aria-label="Replay speed">
+          <option value="1">1 step/s</option>
+          <option value="4" selected>4 steps/s</option>
+          <option value="12">12 steps/s</option>
+          <option value="30">30 steps/s</option>
+          <option value="0">Recorded</option>
+        </select>
+      </label>
+      <div class="legend"><span><i class="key"></i><span id="metric">Step duration</span></span><span><i class="marker"></i>Playhead</span><span id="coverage"></span></div>
+    </div>
+  </section>
+</main>
+<div id="notice" role="status" hidden></div>
+<dialog id="dialog" aria-labelledby="dialog-title">
+  <div class="heading"><h2 id="dialog-title"></h2><button class="bare" id="dismiss" aria-label="Close"><b data-icon="close"></b></button></div>
+  <div id="details"></div>
+</dialog>
+<noscript>Enable JavaScript to explore captures.</noscript>
+</body>
+</html>

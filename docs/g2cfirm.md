@@ -353,7 +353,10 @@ This opt-in path uses the SDK's stock scheduler. It authenticates the
 Gaudium scale-up image at boot and leaves the scale-out slot stock.
 Ordinary Direct-SCAL runs keep both stock slots. A private deployment
 alone selects read-only discovery. Qwen4's token schedule can also run
-Context Radar and Mind Reader after discovery. Use Wave for recording,
+Context Radar and Mind Reader after discovery. For a single asynchronous
+collector on the token plan or Direct DSpine, see the
+[inference observatory](observatory.md). Its observer image covers all
+three features. Use Wave for recording,
 steering, live weight changes and the circuit breaker.
 
 Set `PROFILE` to a new absolute directory beneath a private, trusted
@@ -394,7 +397,7 @@ release, the running state, canary, expected role and ARC number in both
 samples. It rejects missing heartbeat progress, any prior requests or
 configuration, a changed boot timestamp and nonzero fault registers.
 
-For active readouts, request either feature or both before the mode.
+For synchronous readouts, request radar, probes or both before the mode.
 Use a fresh external lease and the Reports image. Supply a probe file
 trained for the model's layer and all four residual streams, with 8192
 BF16 values per row on Qwen4-35B-A3B. A mismatched probe file fails a
@@ -417,7 +420,7 @@ python3 tools/nic_insight/check_stream.py --url "http://127.0.0.1:$PORT" \
   --model q4 --precision bf16 --lines 12 --max-tokens 16
 ```
 
-Readouts are opt-in. They add synchronous work after decode drains.
+Radar and probes add synchronous work after decode drains.
 The first prediction comes from prefill. Each subsequent step reads the
 previous generated token. Radar needs a complete summary chunk and at
 least two chunks for visible heat variation. The NIC reads committed

@@ -1,11 +1,12 @@
-//! Optional synchronous Radar and Mind Reader for a single leased DAG owner.
+//! Radar, Mind Reader and the optional observer share one leased DAG owner.
 //!
 //! Every view is a named, drained tensor of the current step. A producer
 //! must preserve it until step() returns, including the complete accepted
 //! KV prefix. The firmware owns the reductions. The host stages query
-//! and hidden rows, while the NIC reads the live HBM keys in place. No private worker or SCAL stream
-//! outlives a request. The asynchronous Wave path remains independent.
+//! and hidden rows, while the NIC reads the live HBM keys in place. The
+//! observer samples retained HBM asynchronously and drains at request end.
 pub(crate) mod profile;
+pub(crate) mod observer;
 pub(crate) use profile::VerifiedArcs;
 
 use super::{
@@ -49,12 +50,13 @@ pub(crate) struct DirectPlan {
     max_ctx: u64,
     lanes: u64,
     names: TapNames,
+    observe: bool,
     radar: Option<RadarPick>,
     probes: Option<Arc<ProbeSet>>,
     layout: Layout,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct Layout {
     query_row: u64,
     hidden_row: u64,
@@ -131,9 +133,9 @@ impl DirectPlan {
     ) -> Result<Option<Self>, String> {
         let o = options::get();
         if o.asks_steer() || o.watchdog || o.recorder || o.capture_dir.is_some() {
-            return Err("Direct NIC taps support only context radar and mind reader".into());
+            return Err("Direct NIC taps support only context radar, mind reader and observatory".into());
         }
-        if !o.any() {
+        if !o.any() && !o.observatory {
             return Ok(None);
         }
         if !(1..=fw::MAX_CHUNKS).contains(&lanes)
@@ -142,10 +144,12 @@ impl DirectPlan {
         {
             return Err("invalid Direct NIC lane or context geometry".into());
         }
-        let Some(w) = super::want(&model, max_ctx, lanes, Cores::all(), probes_file, None)? else {
-            return Ok(None);
+        let (radar, probes) = match super::want(&model, max_ctx, lanes, Cores::all(), probes_file, None)? {
+            Some(w) => (w.radar, w.probes),
+            None if o.observatory => (None, None),
+            None => return Ok(None),
         };
-        Self::from_selection(model, max_ctx, lanes, w.radar, w.probes).map(Some)
+        Self::from_selection(model, max_ctx, lanes, radar, probes, o.observatory).map(Some)
     }
 
     fn from_selection(
@@ -154,18 +158,24 @@ impl DirectPlan {
         lanes: u64,
         radar: Option<RadarPick>,
         probes: Option<Arc<ProbeSet>>,
+        observe: bool,
     ) -> Result<Self, String> {
         let names = TapNames {
             query: radar.map(|r| (model.query_name)(r.unit)),
             kcache: radar.map(|r| (model.kcache_name)(r.unit)),
             hidden: probes.as_ref().map(|p| (model.hidden_name)(p.layer)),
         };
-        let layout = Layout::new(&model, radar, probes.as_deref())?;
+        let layout = if observe && radar.is_none() && probes.is_none() {
+            Layout::default() // Observer reads retained planes in place.
+        } else {
+            Layout::new(&model, radar, probes.as_deref())?
+        };
         Ok(Self {
             model,
             max_ctx,
             lanes,
             names,
+            observe,
             radar,
             probes,
             layout,
@@ -177,7 +187,7 @@ impl DirectPlan {
     }
 
     pub(crate) fn hbm_bytes(&self) -> u64 {
-        v::nc_window_room(self.layout.bytes)
+        if self.layout.bytes == 0 { 0 } else { v::nc_window_room(self.layout.bytes) }
     }
 
     // TODO(rusty-bends-overhaul): Each lane owns a complete, disjoint
@@ -211,8 +221,12 @@ impl DirectPlan {
         session: &mut DagSession,
         verified: &VerifiedArcs,
         keys: &[View],
+        source: Option<observer::Source>,
     ) -> Result<DirectTaps, String> {
-        verified.take(self.radar.is_some(), self.probes.is_some())?;
+        if source.is_some() != self.observe {
+            return Err("missing or unexpected Direct observer binding".into());
+        }
+        verified.take(self.radar.is_some(), self.probes.is_some(), source.is_some())?;
         self.check_keys(&keys.iter().map(|v| v.1).collect::<Vec<_>>())?;
         let segments = session.hbm_segments();
         for &(allocation, span) in keys {
@@ -222,6 +236,21 @@ impl DirectPlan {
         }
         let fd = crate::synapse::flight_recorder::find_device_fd()
             .ok_or("Direct NIC taps require exactly one open accelerator")?;
+        let observer = source.map(|src| src.open(session, fd)).transpose()?;
+        let mut active = DirectTaps {
+            observer,
+            radar: None,
+            probes: None,
+            workspace: None,
+            layout: self.layout,
+            lanes: (0..self.lanes).map(|_| Lane::default()).collect(),
+            keys: keys.to_vec(),
+            max_ctx: self.max_ctx,
+            failed: false,
+        };
+        if self.layout.bytes == 0 {
+            return Ok(active);
+        }
         let buffer = session
             .alloc_hbm(self.hbm_bytes())
             .map_err(|e| e.to_string())?;
@@ -277,20 +306,14 @@ impl DirectPlan {
             self.lanes,
             buffer.bytes()
         );
-        Ok(DirectTaps {
-            radar,
-            probes,
-            workspace: Workspace {
-                buffer,
-                offset: offset + self.layout.staging,
-                bytes: self.layout.bytes - self.layout.staging,
-            },
-            layout: self.layout,
-            lanes: (0..self.lanes).map(|_| Lane::default()).collect(),
-            keys: keys.to_vec(),
-            max_ctx: self.max_ctx,
-            failed: false,
-        })
+        active.radar = radar;
+        active.probes = probes;
+        active.workspace = Some(Workspace {
+            buffer,
+            offset: offset + self.layout.staging,
+            bytes: self.layout.bytes - self.layout.staging,
+        });
+        Ok(active)
     }
 }
 
@@ -352,7 +375,8 @@ impl Workspace {
 pub(crate) struct DirectTaps {
     radar: Option<(DirectLink, RadarGeometry)>,
     probes: Option<(DirectLink, ProbeSetup, Arc<ProbeSet>)>,
-    workspace: Workspace,
+    pub(crate) observer: Option<observer::Observer>,
+    workspace: Option<Workspace>,
     layout: Layout,
     lanes: Vec<Lane>,
     keys: Vec<View>,
@@ -476,7 +500,7 @@ impl DirectTaps {
                 return Err("short Direct NIC summary table".into());
             }
             if need > 0 {
-                let addr = self.workspace.stage(session, query)?;
+                let addr = self.workspace.as_ref().ok_or("missing Direct NIC workspace")?.stage(session, query)?;
                 if lane.summarised == 0 {
                     // Let the SDK verify the session ID of the complete HBM
                     // handle before giving the NIC any of its key addresses.
@@ -519,7 +543,7 @@ impl DirectTaps {
             }
         }
         if let (Some((link, setup, set)), Some(hidden)) = (&mut self.probes, s.hidden) {
-            let addr = self.workspace.stage(session, hidden)?;
+            let addr = self.workspace.as_ref().ok_or("missing Direct NIC workspace")?.stage(session, hidden)?;
             let (raw, ack) = setup.step(&mut link.0, addr, self.layout.hidden_row, s.rows)?;
             let values = products(set, raw, s.rows.len())?;
             pending.push(Item::Probes(ProbeFrame {
@@ -539,10 +563,12 @@ impl DirectTaps {
         Ok(())
     }
 
-    /// Both mailboxes must settle before the DAG releases user memory.
+    /// All mailboxes must settle before the DAG releases user memory.
     pub(crate) fn close(mut self) -> Result<(), String> {
+        let observer = self.observer.as_mut().map(observer::Observer::close).transpose();
         let radar = self.radar.as_mut().map(|v| v.0.close()).transpose();
         let probes = self.probes.as_mut().map(|v| v.0.close()).transpose();
+        observer?;
         radar?;
         probes?;
         eprintln!("[gaudium] Direct-SCAL NIC taps stopped");

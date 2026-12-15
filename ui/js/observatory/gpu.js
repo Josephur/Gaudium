@@ -1,0 +1,254 @@
+import * as shader from './shaders.js';
+import { at } from './geometry.js';
+import { bf16 } from './trace.js';
+
+function compile(gl, vertex, fragment) {
+  const p = gl.createProgram();
+  const parts = [vertex,fragment].map((source, i) => {
+    const s = gl.createShader(i ? gl.FRAGMENT_SHADER : gl.VERTEX_SHADER);
+    gl.shaderSource(s, source);
+    gl.compileShader(s);
+    gl.attachShader(p, s);
+    return s;
+  });
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+    throw new Error(parts.map(s => gl.getShaderInfoLog(s)).join(' ') + gl.getProgramInfoLog(p));
+  }
+  for (const s of parts) gl.deleteShader(s);
+  const locations = Object.create(null);
+  for (let i = 0; i < gl.getProgramParameter(p,gl.ACTIVE_UNIFORMS); i++) {
+    const {name} = gl.getActiveUniform(p, i);
+    locations[name.split('[')[0]] = gl.getUniformLocation(p, name);
+  }
+  return () => { gl.useProgram(p); return locations; };
+}
+
+function target(gl, w, h) {
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, w, h);
+  const fb = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+    throw new Error('Could not allocate scene textures');
+  }
+  return {tex, fb, w, h};
+}
+
+function lights(f, layer, array) {
+  const ids = f.routes?.[layer];
+  const row = ids ?? f.bf16_peaks?.[layer] ?? [];
+  for (let i = 0; i < row.length; i++) {
+    if (ids) {
+      array[i*3] = ((row[i] & 15) - 7.5) / 8;
+      array[i*3+1] = (7.5 - (row[i] >> 4)) / 8;
+      array[i*3+2] = .94;
+    } else {
+      const y = bf16(row[i]);
+      array[i*3] = -.45 + i%2*.36;
+      array[i*3+1] = 1. - (2*i+1)/row.length;
+      array[i*3+2] = y == null ? 0 : Math.min(1, .24 + Math.log2(1+y)/5);
+    }
+  }
+  return row.length;
+}
+
+// The scene is one instanced draw, plus cached beams and two downsampled
+// bloom passes. Scrubbing only changes the small mark buffer and uniforms.
+export function gpu(canvas) {
+  const gl = canvas.getContext('webgl2', {
+    premultipliedAlpha: true, alpha: true, antialias: false, depth: false,
+    stencil: false, preserveDrawingBuffer: false, powerPreference: 'high-performance',
+  });
+  if (!gl) throw new Error('WebGL 2 unavailable');
+  const ext = gl.getExtension('WEBGL_debug_renderer_info');
+  const device = gl.getParameter(ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER);
+  const software = /swiftshader|llvmpipe|software|lavapipe|basic render/i.test(device);
+  const limit = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+  const ground = compile(gl, shader.screen, shader.floor);
+  const glass = compile(gl, shader.window, shader.glass);
+  const beam = compile(gl, shader.beam, shader.thread);
+  const sparks = compile(gl, shader.spark, shader.mote);
+  const blur = compile(gl, shader.screen, shader.blur);
+  const blend = compile(gl, shader.screen, shader.compose);
+  const vao = gl.createVertexArray();
+  const buf = gl.createBuffer();
+  gl.bindVertexArray(vao);
+  gl.bindBuffer(gl.ARRAY_BUFFER,buf);
+  for (let i = 0; i < 5; i++) {
+    gl.enableVertexAttribArray(i);
+    gl.vertexAttribPointer(i, i === 4 ? 4 : 3, gl.FLOAT, false, 64, i*12);
+    gl.vertexAttribDivisor(i,1);
+  }
+  gl.bindVertexArray(null);
+  const instances = new Float32Array(256*16);
+  const marks = new Float32Array(16*3);
+  let image, temp, bloom, density;
+  gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
+  function size(cam, ratio) {
+    density = Math.min(ratio,limit/Math.max(cam.w,cam.h));
+    const w = Math.max(1, Math.round(cam.w*density)), h = Math.max(1,Math.round(cam.h*density));
+    if (image && w === image.w && h === image.h) return;
+    for (const t of [image,temp,bloom]) if (t) {
+      gl.deleteTexture(t.tex); gl.deleteFramebuffer(t.fb);
+    }
+    canvas.width = w;
+    canvas.height = h;
+    const div = Math.max(3, Math.round(density*4));
+    image = target(gl,w,h);
+    temp = target(gl,Math.ceil(w/div),Math.ceil(h/div));
+    bloom = target(gl,temp.w,temp.h);
+  }
+  function bind(t) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, t?.fb ?? null);
+    gl.viewport(0,0,t?.w ?? image.w,t?.h ?? image.h);
+  }
+  function texture(unit, t) {
+    gl.activeTexture(gl.TEXTURE0 + unit);
+    gl.bindTexture(gl.TEXTURE_2D,t.tex);
+  }
+  function camera(u, cam) {
+    gl.uniformMatrix3fv(u.axes,false,cam.matrix);
+    gl.uniform4f(u.lens,cam.w,cam.h,cam.scale,cam.y);
+    gl.uniform1f(u.distanceToEye,cam.distance);
+    gl.uniform1f(u.density,density);
+  }
+  function path(u, scene, time) {
+    const { selected: p, lanes, committed } = scene;
+    gl.uniform1f(u.time,time);
+    gl.uniform1f(u.lanes,lanes);
+    gl.uniform1f(u.committed,committed);
+    gl.uniform3f(u.anchor,p.u[0]*.78,0,p.u[2]*.78);
+    gl.uniform1f(u.height,p.v[1]);
+    gl.uniform1f(u.selected,p.t);
+  }
+  function panels(scene, cam) {
+    let count = 0;
+    function put(c, u, v, p, material) {
+      const i = count++ * 16;
+      instances.set(c,i); instances.set(u,i+3);
+      instances.set(v,i+6); instances.set(p.color,i+9);
+      instances[i+12] = material;
+      instances[i+13] = +p.selected;
+      instances[i+14] = p.end ? 1 : 0;
+      instances[i+15] = p.t ?? 0;
+    }
+    if (!scene.chip) for (const p of scene.faces) {
+      const c = at(p,0,-1);
+      c[1] -= .66;
+      put(c,[p.u[0]*1.65,0,p.u[2]*1.65],[0,.66,0],p,1);
+    }
+    // The board's backplane precedes its packages. Draw the chosen wafer
+    // last so a narrow viewing angle cannot hide the selection.
+    const sorted = scene.faces.slice().sort((a,b) => {
+      if (scene.chip) {
+        if ((a.id < 0) !== (b.id < 0)) return a.id < 0 ? -1 : 1;
+      } else if (a.selected !== b.selected) return a.selected ? 1 : -1;
+      return cam.depth(a.c)-cam.depth(b.c);
+    });
+    for (const p of sorted) {
+      put(p.c,p.u,p.v,p,p.material);
+      // A wafer seen edge-on still has a luminous edge. The vertex shader
+      // clips this thin strip once the face covers enough pixels.
+      if (!scene.chip) put(p.c,p.u,p.v,p,5);
+    }
+    const u = glass();
+    gl.uniform1f(u.clarity,Math.min(1, .18 + cam.scale/114) * (scene.faces.length === 64 ? .79 : 1));
+    camera(u,cam);
+    gl.bindVertexArray(vao);
+    gl.bufferData(gl.ARRAY_BUFFER,instances,gl.DYNAMIC_DRAW,0,count*16);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,count);
+    gl.bindVertexArray(null);
+  }
+  function cache(scene,cam) {
+    bind(image);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.enable(gl.BLEND);
+    const g = ground();
+    gl.uniform1f(g.aspect,cam.w/cam.h);
+    gl.uniform1f(g.horizon,scene.chip ? .43 : .49);
+    gl.drawArrays(gl.TRIANGLES,0,3);
+    panels(scene,cam);
+    if (!scene.chip && scene.lanes) {
+      const u = beam();
+      camera(u,cam);
+      path(u,scene,0);
+      // Keep a faint common filament for every row. Only the dynamic
+      // lights emphasize committed rows. No recache on acceptance changes.
+      gl.uniform1f(u.committed,scene.lanes === 16 ? 0 : scene.lanes);
+      gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,514,scene.lanes);
+    }
+    gl.disable(gl.BLEND);
+    const u = blur();
+    bind(temp);
+    texture(0,image);
+    gl.uniform2f(u.stride,1/temp.w,0);
+    gl.drawArrays(gl.TRIANGLES,0,3);
+    bind(bloom);
+    texture(0,temp);
+    gl.uniform2f(u.stride,0,1/temp.h);
+    gl.drawArrays(gl.TRIANGLES,0,3);
+  }
+  function render(scene, cam, f, time, ratio, dirty) {
+    if (gl.isContextLost()) return;
+    if (dirty || !image) {
+      size(cam,ratio);
+      cache(scene,cam);
+    }
+    bind(null);
+    const u = blend();
+    texture(1,bloom);
+    texture(0,image);
+    gl.uniform1i(u.bloom,1);
+    gl.drawArrays(gl.TRIANGLES,0,3);
+    if (!scene.lanes) return;
+    const s = sparks(), p = scene.selected;
+    camera(s,cam);
+    gl.enable(gl.BLEND);
+    if (scene.chip) {
+      gl.uniform3fv(s.focusPoint,scene.beacon.c);
+      gl.uniform1f(s.time,time);
+      gl.uniform1i(s.kind,4);
+      gl.drawArrays(gl.POINTS,0,1);
+    } else {
+      path(s,scene,time);
+      gl.uniform1i(s.kind,0);
+      gl.drawArraysInstanced(gl.POINTS,0,software ? 105 : 163,scene.lanes);
+      gl.uniform1i(s.kind,1);
+      gl.drawArrays(gl.POINTS,0,scene.lanes);
+      gl.uniform1i(s.kind,2);
+      gl.drawArrays(gl.POINTS,0,2);
+      const length = lights(f,p.id,marks);
+      gl.uniform1i(s.kind,3);
+      gl.uniform3fv(s.marks,marks);
+      gl.uniform3fv(s.focusPoint,p.c);
+      gl.uniform3fv(s.basisU,p.u);
+      gl.uniform3fv(s.basisV,p.v);
+      gl.drawArrays(gl.POINTS,0,length);
+    }
+    gl.disable(gl.BLEND);
+  }
+  // Bound render-ahead. During a slow camera move coalesce input into
+  // the next frame instead of queueing increasingly stale poses. A zero
+  // timeout only tests a fence from a previous browser frame.
+  const fences = [];
+  function ready() {
+    if (fences.length < 3 || gl.isContextLost()) return true;
+    const fence = fences[0];
+    if (gl.clientWaitSync(fence,0,0) === gl.TIMEOUT_EXPIRED) return false;
+    fences.shift();
+    gl.deleteSync(fence);
+    return true;
+  }
+  function submit(...args) {
+    render(...args);
+    const fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE,0);
+    if (fence) fences.push(fence);
+  }
+  return { device, software, ready, render:submit, name: 'WebGL 2' };
+}

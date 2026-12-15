@@ -1,0 +1,321 @@
+import { at, banks, board, camera, hit, stack } from './geometry.js';
+import { gpu } from './gpu.js';
+import { fallback } from './fallback.js';
+import { clamp } from './trace.js';
+
+const $ = id => document.getElementById(id);
+const defaults = chip => ({yaw: chip ? .43 : .18, pitch: chip ? .69 : .22, zoom: 1});
+const move = (el, x, y, transform = '') => {
+  el.style.transform = 'translate3d('+x.toFixed(1)+'px,'+y.toFixed(1)+'px,0)'+transform;
+};
+
+function annotate(scene) {
+  const labels = $('annotations');
+  labels.replaceChildren();
+  function make(cls, text = '') {
+    const el = document.createElement('span');
+    el.className = cls;
+    el.textContent = text;
+    labels.append(el);
+    return el;
+  }
+  if (scene.chip) {
+    const nodes = banks.map((b,i) => {
+      const el = make('chip-label' + (scene.index === i ? ' chosen' : ''), b.label);
+      el.style.color = b.color;
+      const items = scene.blocks.filter(p => p.id === i);
+      const point = items[i === 1 ? 1 : i === 2 ? 1 : i === 3 ? 7 : 0].c;
+      return { el,point };
+    });
+    return cam => {
+      for (const {el,point} of nodes) move(el,...cam.project(point),' translate(-50%,-50%)');
+    };
+  }
+  const p = scene.selected;
+  const line = make('leader'), pin = make('pin','Layer '+p.id);
+  const last = scene.faces.length - 1;
+  const stride = scene.faces.length === 40 ? 4 : 8;
+  const ticks = scene.faces.filter(o => !(o.id%stride) || o.id === last).map(o =>
+    ({p:o, el:make('tick'+(o.id === p.id ? ' chosen' : ''),o.id || 'L0')}));
+  return cam => {
+    const [x,y] = cam.project(at(p,-.55,1.035));
+    const top = cam.w < 520 || x < 255 ? 75 : 43;
+    const px = clamp(x + (x < cam.w - 130 ? 67 : -67),56,cam.w-56);
+    const py = clamp(y - cam.h*.092,top,cam.h-100);
+    const dx = px-x + (px>x ? -32 : 32), dy = py-y;
+    move(pin,px,py,' translate(-50%,-100%)');
+    line.style.width = Math.hypot(dx,dy).toFixed(1)+'px';
+    move(line,x,y,' rotate('+Math.atan2(dy,dx)+'rad)');
+    let prev = -Infinity;
+    for (const {el,p} of ticks) {
+      const [tx] = cam.project(p.c);
+      el.hidden = tx < prev+24 || tx < 10 || tx > cam.w-10;
+      if (!el.hidden) {
+        move(el,tx,cam.h - clamp(cam.h*.161,76,112),' translateX(-50%)');
+        prev = tx;
+      }
+    }
+  };
+}
+
+export function stage(pick, notify) {
+  let canvas = $('universe');
+  const motion = matchMedia('(prefers-reduced-motion: reduce)');
+  let backend, scene, frame, updateLabels, cam, layout, key;
+  let pose = defaults(false), goal = {...pose};
+  let paused = false, orbit = false, lost = false, visible = true;
+  let dirty = true, pending = 0, prevTime = 0, time = 1.5, orbitAngle = 0;
+  let lastRatio = 0, missedAt = -Infinity, pressureUntil = 0;
+  let waiting = false;
+  let quality = 'Auto', cap = 1.75, load = 1, fps = 0, clock = 0, frames = 0, good = 0;
+  const pointers = new Map();
+  const stats = $('renderer');
+  const invalidate = () => { dirty = true; schedule(); };
+  const status = () => {
+    stats.textContent = lost ? 'Restoring…' : backend.name + (backend.software && backend.name !== 'Canvas 2D' ? ' · SW' : '');
+    stats.dataset.mode = backend.name;
+  };
+  function schedule() {
+    if (!pending && frame && visible && !lost && !document.hidden) pending = requestAnimationFrame(draw);
+  }
+  function setOrbit(enabled) {
+    orbit = enabled;
+    clock = 0;
+    orbitAngle = 0;
+    $('orbit').setAttribute('aria-pressed',String(enabled));
+    schedule();
+  }
+  function reset() {
+    setOrbit(false);
+    goal = defaults(!!scene?.chip);
+    $('scale').value = '100%';
+    invalidate();
+  }
+  function zoom(factor) {
+    goal.zoom = clamp(goal.zoom*factor,.55,2.75);
+    $('scale').value = Math.round(goal.zoom*100)+'%';
+    schedule();
+  }
+  function resolution(w,h,moving = false) {
+    const native = clamp(devicePixelRatio || 1,1.2,2);
+    const ratio = quality === 'Crisp' ? Math.max(native,1.65) :
+      quality === 'Economy' ? .85 : Math.min(native,cap);
+    if (quality === 'Auto' && backend.software) {
+      const still = !moving && (paused || waiting || motion.matches || !scene.lanes);
+      const budget = still ? 1450000 : (moving ? 430000 : 860000)*load;
+      return Math.min(native, moving ? 1 : 1.25, Math.sqrt(budget/(w*h)));
+    }
+    return Math.min(ratio, Math.sqrt(4300000/(w*h)));
+  }
+  function monitor(now, animate) {
+    if (!animate) { clock = frames = 0; return; }
+    if (!clock) { clock = now; frames = 0; return; }
+    frames++;
+    if (now-clock < 1200) return;
+    fps = Math.round(frames*1000/(now-clock));
+    clock = now;
+    frames = 0;
+    if (quality !== 'Auto') return;
+    // Hysteresis prevents a resize loop on intermediate displays. Leave
+    // labels and the inspector at native CSS resolution throughout.
+    const old = cap, oldLoad = load;
+    if (fps < 54) {
+      // Bound the area separately on a software rasterizer, including on
+      // a high-DPI screen where a scale cap alone may have no effect.
+      if (backend.software) load = Math.max(.43,load*(fps < 42 ? .69 : .86));
+      else cap = Math.max(.65,Math.min(cap,lastRatio)-.18);
+      good = 0;
+    } else if (fps >= 58) {
+      if (++good >= 4) {
+        load = Math.min(1,load+.12);
+        cap = Math.min(1.75,cap+.1);
+        good = 0;
+      }
+    } else good = 0;
+    if (old !== cap || oldLoad !== load) invalidate();
+  }
+  function draw(now) {
+    pending = 0;
+    if (lost || !visible || document.hidden || !frame) return;
+    if (backend.ready && !backend.ready()) {
+      // A slow compositor can keep all three buffers occupied. Leave room
+      // for the scene before repainting the much less time-sensitive text.
+      if (now-missedAt < 450) pressureUntil = now+6000;
+      missedAt = now;
+      schedule();
+      return;
+    }
+    const dt = Math.min(.075,Math.max(0,(now-prevTime)/1000));
+    prevTime = now;
+    const animate = scene.lanes > 0 && !motion.matches && !paused && !waiting && backend.name !== 'Canvas 2D';
+    if (animate) time += dt;
+    if (orbit) {
+      orbitAngle += dt*.46;
+      goal.yaw = (scene.chip ? .43 : .18) + (scene.chip ? .83 : .28)*Math.sin(orbitAngle);
+      goal.pitch = (scene.chip ? .69 : .22) + .12*Math.sin(orbitAngle*1.5);
+    }
+    let moving = false;
+    const ease = motion.matches ? 1 : 1-Math.exp(-18*dt);
+    for (const k of ['yaw','pitch','zoom']) {
+      const delta = goal[k]-pose[k];
+      if (delta !== 0) dirty = true;
+      if (Math.abs(delta) < .0004 || motion.matches) pose[k] = goal[k];
+      else { pose[k] += delta*ease; moving = true; }
+    }
+    const {w,h} = layout;
+    const ratio = resolution(w,h,moving || orbit);
+    dirty ||= ratio !== lastRatio;
+    lastRatio = ratio;
+    if (dirty) {
+      cam = camera(w,h,pose.yaw,pose.pitch,pose.zoom,scene.chip);
+      updateLabels(cam);
+    }
+    try {
+      backend.render(scene,cam,frame,time,ratio,dirty);
+      dirty = false;
+    } catch (e) {
+      if (backend.name === 'Canvas 2D') throw e;
+      switchToCanvas(e);
+    }
+    monitor(now,animate || orbit);
+    if (animate || orbit || moving) schedule();
+  }
+  function build() {
+    const {chip,index} = scene;
+    if (chip) {
+      Object.assign(scene,board(index));
+      scene.beacon = scene.blocks.find(p => p.id === 0);
+    } else {
+      scene.faces = stack(frame.layers,index,layout.w/layout.h);
+      scene.selected = scene.faces[index];
+      scene.blocks = scene.faces;
+    }
+    updateLabels = annotate(scene);
+    invalidate();
+  }
+  function show(f,chip,index) {
+    const changed = scene?.chip !== chip;
+    frame = f;
+    const lanes = f.sample === 'ok' ? (f.routes ? 8 : f.rows) : 0;
+    const committed = f.routes ? lanes : f.committed;
+    const next = [chip,index,f.layers,lanes,backend.name === 'Canvas 2D' ? committed : 0].join('/');
+    if (key !== next) {
+      key = next;
+      scene = { chip,index,lanes,committed };
+      if (changed) {
+        reset();
+        pose = {...goal};
+      }
+      build();
+    }
+    scene.committed = committed;
+    schedule();
+  }
+  function attach() {
+    let start, dragged = false;
+    const span = () => {
+      const [a,b] = pointers.values();
+      return Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY);
+    };
+    canvas.addEventListener('pointerdown',e => {
+      if (e.button !== 0) return;
+      canvas.setPointerCapture(e.pointerId);
+      pointers.set(e.pointerId,e);
+      setOrbit(false);
+      dragged = pointers.size > 1;
+      start = e;
+    });
+    canvas.addEventListener('pointermove',e => {
+      const prev = pointers.get(e.pointerId);
+      if (!prev) return;
+      const before = pointers.size === 2 ? span() : 0;
+      pointers.set(e.pointerId,e);
+      if (before) { zoom(span()/before); return; }
+      if (Math.hypot(e.clientX-start.clientX,e.clientY-start.clientY) > 4) dragged = true;
+      if (!dragged) return;
+      goal.yaw = clamp(goal.yaw + (e.clientX-prev.clientX)*.004,-1.28,1.28);
+      goal.pitch = clamp(goal.pitch + (e.clientY-prev.clientY)*.004,scene?.chip ? .16 : -.75,1.39);
+      schedule();
+    });
+    canvas.addEventListener('pointerup',e => {
+      pointers.delete(e.pointerId);
+      if (dragged || !cam || !scene || pointers.size) return;
+      const r = canvas.getBoundingClientRect();
+      const id = hit(scene.blocks,cam,e.clientX-r.left,e.clientY-r.top);
+      if (id != null) pick(id);
+    });
+    for (const event of ['pointercancel','lostpointercapture']) {
+      canvas.addEventListener(event,e => pointers.delete(e.pointerId));
+    }
+    canvas.addEventListener('wheel',e => {
+      if (e.ctrlKey) return;
+      e.preventDefault();
+      zoom(Math.exp(clamp(-e.deltaY*.0015,-.25,.25)));
+    },{ passive:false });
+    canvas.addEventListener('dblclick',reset);
+    canvas.addEventListener('webglcontextlost',e => {
+      e.preventDefault();
+      lost = true;
+      status();
+    });
+    canvas.addEventListener('webglcontextrestored',() => {
+      lost = false;
+      init();
+      invalidate();
+    });
+  }
+  function switchToCanvas(e) {
+    if (e.message !== 'WebGL 2 unavailable') console.warn('Scene fallback',e);
+    const copy = canvas.cloneNode(false);
+    canvas.replaceWith(copy);
+    canvas = copy;
+    attach();
+    backend = fallback(canvas);
+    status();
+    invalidate();
+  }
+  function init() {
+    try { backend = gpu(canvas); }
+    catch (e) { switchToCanvas(e); }
+    status();
+  }
+  function resize() {
+    const r = $('stage').getBoundingClientRect();
+    layout = {w:Math.max(1,r.width),h:Math.max(1,r.height)};
+    if (scene) build();
+  }
+  resize();
+  new ResizeObserver(resize).observe($('stage'));
+  new IntersectionObserver(([entry]) => {
+    visible = entry.isIntersecting;
+    if (visible) { clock = 0; invalidate(); }
+  }).observe($('stage'));
+  document.addEventListener('visibilitychange',() => { clock = 0; schedule(); });
+  motion.addEventListener('change',schedule);
+  $('plus').onclick = () => zoom(1.15);
+  $('minus').onclick = () => zoom(1/1.15);
+  $('reset').onclick = reset;
+  $('orbit').onclick = () => setOrbit(!orbit);
+  $('expand').onclick = async () => {
+    try {
+      if (document.fullscreenElement) await document.exitFullscreen();
+      else await $('observatory').requestFullscreen();
+    } catch { notify('Fullscreen is unavailable in this browser'); }
+  };
+  attach();
+  init();
+  return {
+    show, reset,
+    congested: now => now < pressureUntil,
+    waiting(value) {
+      if (waiting === value) return;
+      waiting = value;
+      clock = 0;
+      schedule();
+    },
+    pause(value) { paused = value; clock = 0; if (value) setOrbit(false); schedule(); },
+    quality(value) { quality = value; cap = 1.75; load = 1; good = clock = 0; invalidate(); },
+    info: () => ({name:backend.name,device:backend.device,software:backend.software,quality,
+      size:canvas.width+' × '+canvas.height, fps, reduced:motion.matches}),
+  };
+}

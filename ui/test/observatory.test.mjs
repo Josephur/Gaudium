@@ -1,0 +1,161 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import {
+  bf16, frame, layerCounts, livePlayback, LIVE_PAGE_MS, MAX_FRAMES, ordered, parseTrace, SCHEMA, split,
+  timing, windowFor,
+} from '../js/observatory/trace.js';
+import { banks, board, camera, hit, stack } from '../js/observatory/geometry.js';
+import { scale } from '../js/observatory/timeline.js';
+
+const replay = readFileSync(new URL('../observatory/replay.json', import.meta.url), 'utf8');
+const frames = parseTrace(replay);
+const moe = windowFor(frames, 'moe-replay');
+const dense = windowFor(frames, 'dense-replay');
+
+test('both Direct captures use the same frames for HTTP, JSON export and JSON Lines', () => {
+  assert.deepEqual(frames, JSON.parse(replay).frames);
+  const window = frames.slice(0, 4);
+  assert.deepEqual(parseTrace(JSON.stringify({schema:SCHEMA, frames:window, next:4})), window);
+  assert.deepEqual(parseTrace(window.map(f => JSON.stringify(f)).join('\n')+'\n'), window);
+  assert.deepEqual(parseTrace(JSON.stringify(window)), window);
+  assert.deepEqual(parseTrace(JSON.stringify(window[0])), [window[0]]);
+  assert.deepEqual(frame({...window[0], prompt_text:'ignored'}), window[0]);
+  const prefill = windowFor(window.slice(0,1));
+  assert.equal(prefill.tps, null);
+  assert.equal(prefill.p95, null);
+  assert.equal(prefill.count, 0);
+  assert.equal(prefill.frames[0].phase, 'prefill');
+  for (const data of [moe, dense]) {
+    assert.equal(data.committed, 191);
+    assert.equal(data.valid, data.count);
+    assert.equal(data.gaps, 0);
+    assert.equal(data.frames[0].step, 1);
+    assert.equal(data.all[0].wall_us, data.frames[0].ttft_us);
+    assert.equal(data.tps, 191e6/data.frames.reduce((a, f) => a+f.wall_us, 0));
+    const t = timing(data);
+    assert.equal(t.wall, t.draft+t.target+t.outside);
+    assert.ok(t.wall > 0 && t.read > 0 && data.p50 <= data.p95);
+    assert.equal(t.slowest.length, 5);
+    assert.equal(t.slowest[0].f.wall_us, Math.max(...data.frames.map(f => f.wall_us)));
+    assert.equal(t.slowest[0].f, data.frames[t.slowest[0].index]);
+    assert.ok(t.slowest[0].f.wall_us >= data.p95);
+  }
+  assert.equal(moe.al, 1);
+  assert.equal(dense.al, 191/15);
+});
+
+test('one routed step carries eight distinct expert slots per layer', () => {
+  assert.equal(moe.count, 191);
+  for (let i=0; i<40; i++) {
+    const {counts, distinct, sampled} = layerCounts(moe.frames, i);
+    assert.equal(counts.length, 256);
+    assert.equal(sampled, 191);
+    assert.equal(counts.reduce((a,b) => a+b, 0), 191*8);
+    assert.equal(distinct, new Set(moe.frames.flatMap(f => f.routes[i])).size);
+  }
+  const f = moe.frames[0];
+  const single = layerCounts([f], 2).counts;
+  assert.deepEqual([...single.keys()].filter(i => single[i]),
+    [...f.routes[2]].sort((a,b) => a-b));
+  for (const records of [[], [{}], [f, f], [f, {...moe.frames[1], precision:'FP8'}]]) {
+    assert.throws(() => parseTrace(JSON.stringify(records)));
+  }
+  for (const v of [3.5, -1, 256, null, f.routes[0][1]]) {
+    const bad = structuredClone(f);
+    bad.routes[0][0] = v;
+    assert.throws(() => frame(bad));
+  }
+  assert.throws(() => parseTrace(JSON.stringify({schema:'v2', frames:[f]})));
+  assert.throws(() => parseTrace(JSON.stringify(Array(MAX_FRAMES+1).fill(null))));
+  assert.throws(() => parseTrace(''));
+  assert.throws(() => ordered([moe.frames[1], f]));
+  assert.throws(() => ordered([{...f, dropped:2}, moe.frames[1]]));
+});
+
+test('gaps count once and late rows retain wall time without fabricated expert data', () => {
+  const {routes, ...rest} = moe.frames[2];
+  const missing = frame({...rest, sample:'late'});
+  const data = windowFor([moe.all[0], missing, moe.frames[4]]);
+  assert.equal(data.count, 2);
+  assert.equal(data.valid, 1);
+  assert.equal(data.gaps, 3);
+  assert.equal(timing(data).status.get('late'), 1);
+  assert.equal(data.tps, 2e6/(missing.wall_us+moe.frames[4].wall_us));
+  assert.equal(layerCounts(data.frames, 2).sampled, 1);
+  assert.equal(windowFor([missing, moe.frames[4]]).gaps, 1);
+  assert.equal(split({...missing, wall_us:1}).outside, null);
+  for (const edit of [{sample:'ok'}, {routes}, {bf16_peaks:null}, {rows:8}, {committed:1.5},
+    {step:-1}, {backend:'unknown'}, {arc:50}, {run:'<invalid>'}, {target:{}}, {wall_us:2**48}]) {
+    assert.throws(() => frame({...missing, ...edit}));
+  }
+  assert.throws(() => frame({...moe.all[0], committed:2}));
+});
+
+test('dense peaks retain uncommitted columns and distinguish nonfinite BF16 magnitudes', () => {
+  const f = dense.frames.at(-1);
+  assert.equal(f.bf16_peaks.length, 64);
+  assert.ok(f.committed < f.rows);
+  assert.equal(f.bf16_peaks[12].length, f.rows);
+  for (const [bits, value] of [[0,0], [1,2**-133], [128,2**-126], [0x3f80,1],
+    [0x4020,2.5], [0x7f80,null], [0x7fff,null]]) assert.equal(bf16(bits), value);
+  const bad = structuredClone(f);
+  bad.bf16_peaks[0][0] = 0x8000;
+  assert.throws(() => frame(bad));
+  for (const edit of [{layers:16}, {rows:8}, {channels:15}, {committed:17}, {routes:[]}]) {
+    assert.throws(() => frame({...f, ...edit}));
+  }
+});
+
+test('timeline tick bounds enclose flat, narrow and varied captures', () => {
+  for (const values of [[0], [6730, 6754], [123, 42001], [1,2,3,4,7,8,16]]) {
+    for (const tokens of [true, false]) {
+      const {begin, end, ticks, inc} = scale(values, tokens);
+      assert.ok(begin <= Math.min(...values) && end >= Math.max(...values));
+      assert.ok(inc >= 1 && ticks > 0 && end > begin);
+      if (tokens) assert.equal(begin, 0);
+    }
+  }
+});
+
+test('projected centers select the same layer or logical resource on both renderers', () => {
+  for (const [w,h] of [[1120,610], [360,315]]) {
+    for (const n of [40,64]) {
+      const cam = camera(w,h,.18,.22,1,false);
+      const items = stack(n,n/2,w/h);
+      assert.equal(items.filter(i=>i.selected).length, 1);
+      for (const p of items) assert.equal(hit(items,cam,...cam.project(p.c)), p.id);
+      assert.equal(hit(items,cam,-2,-2), null);
+    }
+    const cam = camera(w,h,.43,.69,1,true);
+    const {blocks} = board(2);
+    assert.deepEqual(banks.map((_,i) => blocks.filter(p => p.id===i).length), [1,4,24,8,1]);
+    for (const p of blocks) assert.equal(hit(blocks,cam,...cam.project(p.c)), p.id);
+  }
+});
+
+test('the spike replay has the same routes and 48,723 µs outside submit on its slowest step', () => {
+  const spikes = windowFor(frames, 'moe-spikes');
+  const fast = timing(moe), slow = timing(spikes);
+  assert.equal(slow.slowest[0].f.step, 107);
+  assert.equal(slow.slowest[0].outside, 48723);
+  assert.deepEqual(moe.frames.map(f => f.routes), spikes.frames.map(f => f.routes));
+  assert.equal(slow.host, null);
+  assert.equal(fast.host.upload_us, moe.frames.reduce((sum,f) => sum + f.host.upload_us, 0));
+  assert.ok(fast.outside >= Object.values(fast.host).reduce((a,b) => a+b));
+  assert.throws(() => frame({...moe.frames[0], host:{readout_us:1}}));
+});
+
+test('live playback follows recorded readouts, skips gaps and catches up within one poll', () => {
+  const steps = [0,7000,13000,50000,52000].map((elapsed_us,step) => ({run:'a',elapsed_us,step}));
+  const quick = livePlayback(steps,steps[1]);
+  assert.deepEqual([0,5,6,35,43,55].map(quick), [1,1,2,2,3,4]);
+  const slow = livePlayback([...steps,{run:'a',step:10,elapsed_us:640000}],steps[0]);
+  assert.equal(slow(0), 4);
+  assert.equal(slow(LIVE_PAGE_MS-1), 4);
+  assert.equal(slow(LIVE_PAGE_MS), 5);
+  const switched = livePlayback(steps.slice(1),{run:'other',elapsed_us:200000});
+  assert.equal(switched(0), 0);
+  assert.equal(switched(Infinity), 3);
+  assert.equal(livePlayback(steps.slice(-1),steps[4])(0), 0);
+});

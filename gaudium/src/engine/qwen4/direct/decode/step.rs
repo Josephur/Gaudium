@@ -36,6 +36,7 @@ pub(in crate::engine::qwen4::direct) fn admit(prompt: &[i32], p: &GenParams) -> 
 
 #[derive(Default)]
 struct Timing {
+    observation: Option<crate::engine::insight::direct::observer::Reports>,
     token: bool,
     trace: profile::Trace,
     programs: u64,
@@ -69,6 +70,9 @@ impl Timing {
                     r.mme_patched, r.mme_skipped, r.mme_passthrough
                 )
                 .into());
+            }
+            if let Some(stats) = &mut self.observation {
+                stats.add(r);
             }
             self.bell += r.doorbell;
             self.drain += r.submit_to_drain;
@@ -168,7 +172,9 @@ impl Model<'_> {
         id: i32,
         predict: bool,
         timing: &mut Timing,
+        observer: Option<&crate::engine::insight::direct::observer::Observer>,
     ) -> Result<()> {
+        let preparing = observer.map(|_| Instant::now());
         self.lease.verify()?;
         if position >= KV_CHUNK as usize || !valid_id(id) {
             return Err("invalid direct Qwen4 cursor or token".into());
@@ -178,13 +184,22 @@ impl Model<'_> {
             .1
             .lookup_bf16_bytes(ctx, &[id], &mut ple)?;
         super::super::finite(&[&ple])?;
+        let uploading = preparing.map(|_| Instant::now());
         self.row("L1_ple_emb")?.upload(session, &ple)?;
         self.row("ids")?.upload(session, &id.to_le_bytes())?;
         self.row("cursor")?
             .upload(session, &(position as i32).to_le_bytes())?;
+        if let (Some(stats), Some(begin), Some(upload)) = (&mut timing.observation, preparing, uploading) {
+            stats.prepare += upload.duration_since(begin);
+            stats.upload += upload.elapsed();
+        }
         let jobs: Vec<_> = self.programs.sequence(position % 2 != 0, predict).collect();
+        // PLE, IDs and cursor live outside the route arena. Keep the
+        // previous observation valid through all three input uploads.
+        if let Some(obs) = observer { obs.invalidate(None); }
         let (reports, elapsed) = timing.trace.submit(session, &jobs, self.streamed)?;
         timing.add(&reports, elapsed, predict)?;
+        if let Some(obs) = observer { obs.sample(1, false); }
         ctx.advance(&[id]);
         Ok(())
     }
@@ -345,6 +360,7 @@ impl Model<'_> {
             .begin_request(r.prompt.len() as u64, &report.method, "");
         let mut ctx = PleContext::new(&self.ple.cfg);
         let timing = |prefill| Timing {
+            observation: self.programs.observer.is_some().then(Default::default),
             token: self.programs.token(),
             trace: profile::Trace::new(windows, request, prefill),
             ..Timing::default()
@@ -393,6 +409,7 @@ impl Model<'_> {
                     id,
                     last && !budget.is_exhausted() && self.save.is_none(),
                     &mut prefill,
+                    None,
                 )
                 .map_err(|e| format!("direct prefill {position}: {e}"))?;
                 cache.capture(session, &reuse, position as u64 + 1, self.lease)?;
@@ -434,9 +451,11 @@ impl Model<'_> {
             }
             if let Some(&id) = report.generated_tokens.last() {
                 let position = r.prompt.len() + report.generated_tokens.len() - 1;
-                self.step(session, &mut ctx, position, id, true, &mut decode)
+                let observer = taps.as_deref_mut().and_then(taps::Taps::observer);
+                self.step(session, &mut ctx, position, id, true, &mut decode, observer.as_deref())
                     .map_err(|e| format!("direct decode {position}: {e}"))?;
             }
+            let reading = decode.observation.as_ref().map(|_| Instant::now());
             let next = self.emit(
                 session,
                 &r.params,
@@ -444,6 +463,21 @@ impl Model<'_> {
                 &mut picker,
                 capture.as_mut(),
             )?;
+            if let Some(observer) = taps.as_deref_mut().and_then(taps::Taps::observer) {
+                if let (Some(begin), Some(stats)) = (reading, &mut decode.observation) {
+                    if decode_start.is_some() {
+                        stats.readout += begin.elapsed();
+                    }
+                }
+                let (position, rows, stats) = if decode_start.is_none() {
+                    let reused = report.reused_tokens as usize;
+                    (reused, r.prompt.len().saturating_sub(reused) as u32, &mut prefill.observation)
+                } else {
+                    (r.prompt.len() + report.generated_tokens.len() - 1, 1, &mut decode.observation)
+                };
+                observer.commit(start.elapsed(), position, rows, 1, report.reused_tokens,
+                    std::mem::take(stats.as_mut().ok_or("missing observer counters")?), Default::default());
+            }
             if decode_start.is_none() {
                 let now = Instant::now();
                 decode_start = Some(now);

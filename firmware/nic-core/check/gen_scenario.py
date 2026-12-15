@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""gen_scenario.py <radar|probes|watchdog|recorder|patcher|idle> > scenario_<name>.txt
+"""gen_scenario.py <radar|probes|watchdog|recorder|patcher|observer|idle> > scenario_<name>.txt
 
 Writes one scenario file for the firmware checks (run_fwcheck.sh under Ghidra's emulator,
 run_simcheck.sh under QEMU; the same file for both). A scenario presets registers and memory,
@@ -25,6 +25,7 @@ MSB = 0x10016001
 OK, R_ARG, R_KIND, R_STATE, R_ROLE = 0, 1, 3, 4, 6
 PING, STOP, R_CONFIG, R_CHUNK, R_SCORE, P_CONFIG, P_STEP = 1, 2, 16, 17, 18, 32, 33
 W_CONFIG, W_SCAN = 48, 49
+O_CONFIG, O_STEP = 80, 81
 MAX_WD_ELEMS, WR_NONE = 0x80000, 0xFFFFFFFF
 FR_START, FR_READ = 50, 52
 FR_SM, FR_RING, FR_READ_MAX, FR_HEAD = 0xF4702000, 128, 31, 4
@@ -933,12 +934,65 @@ def scenario_patcher():
     w("writes")
 
 
+def scenario_observer():
+    w("# One read-only Direct observer. The check emulates window 0 at the same offset.")
+    header(49)
+    boot(6)
+    req(O_STEP, 1, 0, 0, 0, R_STATE)
+    req(W_SCAN, 1, 0, 0, 0, R_ROLE)
+    for mode, layers, rows in [(0, 1, 1), (1, 0, 1), (2, 65, 1), (1, 1, 2), (2, 1, 0), (2, 1, 17)]:
+        req(O_CONFIG, mode, layers, rows, 0, R_ARG)
+    for mode, lo, hi in [(1, 2, MSB), (1, 0xffffffc4, MSB), (1, 0, 0), (2, 4, MSB), (2, 0xffffffe0, MSB | 255)]:
+        params([lo, hi])
+        req(O_CONFIG, mode, 1, mode, 0, R_ARG)
+    req(O_STEP, 1, 0, 0, 0, R_STATE)
+    w("## Two distinct K=0 rows, canonical slots in both matrices")
+    params([0x50000104, MSB, 0x50000180, MSB])
+    req(O_CONFIG, 1, 2, 1, 0, OK)
+    params([0, 0])  # edits to the parameters cannot retarget reads
+    req(O_STEP, 2, 0, 0, 0, R_ARG)
+    req(O_STEP, 1, 1, 0, 0, R_ARG)
+    ids = [[0, 255, 1, 7, 128, 211, 39, 9], [33, 77, 88, 40, 0, 22, 8, 19]]
+    for offset, row in zip([0x104, 0x180], ids):
+        put_bytes(WIN0 + offset, b"".join(struct.pack("<I", i + 65536) for i in row * 2))
+    req(O_STEP, 1, 0, 0, 0, OK, 0)
+    expect_bytes(RESULT, bytes(ids[0] + ids[1]))
+    put_bytes(WIN0 + 0x104 + 32, struct.pack("<I", 65537))
+    for offset in (0, 32):
+        put_bytes(WIN0 + 0x180 + offset, bytes(4))
+    req(O_STEP, 1, 0, 0, 0, OK, 2)
+    w("## Dense BF16 peaks, signed inputs, non-finite and an odd sample count")
+    params([0x50001000, MSB])
+    req(O_CONFIG, 2, 1, 3, 0, OK)
+    peaks = [bf16(7), bf16(32), 0x7fc1]
+    for r, peak in enumerate(peaks):
+        row = [bf16(-1)] * 16
+        row[15 - r] = peak | 0x8000
+        put_bytes(WIN0 + 0x1000 + r * 10240, codes_bytes(row, 2))
+    req(O_STEP, 0, 0, 0, 0, R_ARG)
+    req(O_STEP, 4, 0, 0, 0, R_ARG)
+    req(O_STEP, 3, 0, 0, 0, OK, 0)
+    expect_bytes(RESULT, codes_bytes(peaks + [0], 2))
+    req(O_STEP, 1, 0, 0, 0, OK, 0)
+    expect_words(RESULT, [peaks[0]])
+    req(O_STEP, 1, 1, 0, 0, OK, 0)
+    expect_words(RESULT, [peaks[1]])
+    for n, first in [(1, 2), (1, 0xffffffff), (2, 1), (3, 1)]:
+        req(O_STEP, n, first, 0, 0, R_ARG)
+    req(STOP, 0, 0, 0, 0, OK)
+    req(O_STEP, 1, 0, 0, 0, R_STATE)
+    w("expectaux 0x80000160 0x5")
+    w("expectaux 0x80000164 0x%x" % MSB)
+    w("stores 1")
+    w("writes")
+
+
 def scenario_idle():
     w("# a core without a role (ARC 52), started with an address that is not a fence register:")
     w("# it writes nothing outside its own data memory and refuses every request but the ping.")
     header(52, hs=0xF4A0A2A4)
     boot(0, hs_done=False)
-    for kind in (STOP, R_CONFIG, R_CHUNK, R_SCORE, P_CONFIG, P_STEP, W_CONFIG, W_SCAN, FR_START, FR_READ, S_CONFIG, S_CTL, S_STEP):
+    for kind in (STOP, R_CONFIG, R_CHUNK, R_SCORE, P_CONFIG, P_STEP, W_CONFIG, W_SCAN, FR_START, FR_READ, S_CONFIG, S_CTL, S_STEP, O_CONFIG, O_STEP):
         req(kind, 0, 1, 1, 0, R_ROLE)
     w("req 3 0 %d" % R_KIND)
     for n in (0x80000160, 0x80000168):
@@ -950,5 +1004,5 @@ def scenario_idle():
 
 if __name__ == "__main__":
     {"radar": scenario_radar, "probes": scenario_probes, "watchdog": scenario_watchdog, "recorder": scenario_recorder,
-     "patcher": scenario_patcher, "idle": scenario_idle}[sys.argv[1]]()
+     "patcher": scenario_patcher, "observer": scenario_observer, "idle": scenario_idle}[sys.argv[1]]()
     print("\n".join(out))

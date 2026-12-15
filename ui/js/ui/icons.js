@@ -2,6 +2,7 @@
 import { html } from './h.js';
 
 const P = {
+  pulse: 'M1 13h4l2-6 3 12 4-16 3 15 2-7 1 2h3',
   plus: 'M12 5v14M5 12h14',
   search: 'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-4.2-4.2',
   menu: 'M4 7h16M4 12h16M4 17h16',

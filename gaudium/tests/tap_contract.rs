@@ -302,7 +302,7 @@ fn every_live_engine_runs_the_shared_taps_or_is_pending() {
             src.push_str(&text);
         }
         if module == "qwen3/direct/engine" {
-            // Direct DSpine observes just the committed rows after a drain.
+            // Radar and probes use the committed prefix in the active parity bank.
             // Check both the in-process owner and the queued transport.
             let dir = engine_dir.join("qwen3/direct");
             let nic = fs::read_to_string(dir.join("nic.rs")).expect("Direct DSpine binding");
@@ -311,7 +311,7 @@ fn every_live_engine_runs_the_shared_taps_or_is_pending() {
                 .expect("Direct DSpine transport");
             assert!(src.contains("runtime::run(") && src.contains("self.ready.tapped"));
             assert!(owner.contains("nic::Hooks::bind(") && owner.contains("nic::Hooks::close"));
-            assert!(owner.contains("t.begin(p.insight.clone())") && owner.contains("self.publish(pos, t, committed)"));
+            assert!(owner.contains("t.begin(p.insight.clone())") && owner.contains("self.publish(pos, t, committed, odd)"));
             assert!(nic.contains("DirectPlan::new(") && nic.contains("plan.bind("));
             assert!(nic.contains("self.inner.begin_request(") && nic.contains("self.inner.step("));
             assert!(nic.contains("committed(pos, t, count)") && nic.contains("rows: &rows"));

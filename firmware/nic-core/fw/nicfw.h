@@ -36,12 +36,14 @@
 #define NICFW_ARC_WATCHDOG     68
 #define NICFW_ARC_RECORDER     47
 #define NICFW_ARC_PATCHER      48
+#define NICFW_ARC_OBSERVER     49
 #define NICFW_ROLE_IDLE        0
 #define NICFW_ROLE_RADAR       1
 #define NICFW_ROLE_PROBES      2
 #define NICFW_ROLE_WATCHDOG    3
 #define NICFW_ROLE_RECORDER    4
 #define NICFW_ROLE_PATCHER     5
+#define NICFW_ROLE_OBSERVER    6
 
 /* start acknowledgement to the runtime: every engine core writes 1 to the address the runtime
  * left in aux SCRATCHPAD_0, a queue manager's fence register in config space (0xF4xxA2A0). */
@@ -67,6 +69,18 @@
 #define NICFW_REQ_STEER_CONFIG 64
 #define NICFW_REQ_STEER_CTL    65             /* a0 = lane (or every lane), a1 = mode, a2 = dose, a3 = flags */
 #define NICFW_REQ_STEER_STEP   66             /* a0 = rows, a1 = bytes from one row to the next, a2 = lane, a3 = flags */
+
+/* Observer config: a0 = mode, a1 = layers, a2 = maximum rows.
+ * PARAM = (lo, hi) pairs in layer order. Step: a0 = actual rows.
+ * The only outputs are in this ARC's DCCM. */
+#define NICFW_REQ_OBS_CONFIG   80
+#define NICFW_REQ_OBS_STEP     81
+#define NICFW_OBS_ROUTES       1
+#define NICFW_OBS_DENSE        2
+#define NICFW_OBS_LAYERS       64
+#define NICFW_OBS_ROWS         16
+#define NICFW_OBS_STRIDE       10240
+#define NICFW_OBS_CHANNELS     16
 
 /* answer status */
 #define NICFW_OK               0

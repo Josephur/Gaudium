@@ -177,6 +177,11 @@ fn token_program_joins_both_bodies_and_the_head_in_order() -> Result<()> {
             parts.extend(graph.lower_span(group, group + 1, odd, one)?.iter().map(kind));
         }
         let whole = graph.lower_span(0, GROUPS + 1, odd, route)?;
+        let planes = observer_planes(route, &whole)?;
+        assert_eq!(planes.len(), 40);
+        assert!(planes.iter().all(|p| p.bytes() == 64 && route.contains(*p)));
+        assert!(planes.windows(2).all(|p| !p[0].overlaps(p[1])));
+        assert!(observer_planes(route, &whole[..10]).is_err());
         assert_eq!(whole.len(), 1567);
         assert_eq!(whole.iter().map(kind).collect::<Vec<_>>(), parts);
         let body = graph.lower_span(0, GROUPS, odd, route)?;

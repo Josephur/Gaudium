@@ -31,6 +31,7 @@ pub(super) const REJECTED: u8 = 13;
 pub(super) const ERROR: u8 = 14;
 pub(super) const PREFILL: u8 = 15;
 pub(super) const OPEN_QUEUED: u8 = 16;
+pub(super) const OBSERVATION: u8 = 20;
 const MAX_TEXT: usize = 16 * 1024;
 pub(super) const VOCAB: usize = 248_320;
 pub(super) fn bad(why: &str) -> io::Error {
@@ -105,6 +106,22 @@ impl Link {
             return Err(bad("worker frame too long"));
         }
         Ok(n as usize)
+    }
+    pub(super) fn observations(&mut self) -> io::Result<()> {
+        if crate::nic::options::get().observatory {
+            for record in crate::observatory::forward() {
+                self.tag(OBSERVATION)?;
+                self.text(record.as_bytes())?;
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn observation(&mut self) -> io::Result<()> {
+        if !crate::nic::options::get().observatory {
+            return Err(bad("unrequested Direct observation"));
+        }
+        let frame = String::from_utf8(self.bytes()?).map_err(|_| bad("invalid observation"))?;
+        crate::observatory::publish(frame).map_err(bad)
     }
     pub(super) fn text(&mut self, bytes: &[u8]) -> io::Result<()> {
         if bytes.len() > MAX_TEXT {

@@ -1,6 +1,6 @@
 // End-to-end checks of the Web UI in a real headless browser against the real server, with no card.
 //
-//   node ui/e2e/run.mjs --gaudium <binary> --model-dir <Qwen3.5 / 3.8 checkpoint> [--chrome <binary>] [--keep]
+//   node ui/e2e/run.mjs --gaudium <binary> --model-dir <Qwen3.5 / 3.8 checkpoint> [--chrome <binary>] [--webgl] [--keep]
 //
 // Starts `gaudium --serve --mock-engine` (the card-free stand-in engine, which reads only the model's
 // config.json, tokenizer, chat template and image settings) on a free loopback port with this checkout's
@@ -16,6 +16,7 @@
 // reaches the engine; both chats are still listed after a reload and open with their messages. Exit status 0 when every check passed.
 
 import { spawn } from 'node:child_process';
+import { measureObservatory } from './observatory.mjs';
 import { mkdtempSync, readdirSync, existsSync, writeFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir, homedir } from 'node:os';
@@ -30,10 +31,11 @@ function args() {
   const v = process.argv.slice(2);
   for (let i = 0; i < v.length; i++) {
     if (v[i] === '--keep') a.keep = true;
+    else if (v[i] === '--webgl') a.webgl = true;
     else if (v[i].startsWith('--')) a[v[i].slice(2)] = v[++i];
   }
   if (!a.gaudium || !a['model-dir']) {
-    console.error('usage: node ui/e2e/run.mjs --gaudium <binary> --model-dir <dir> [--model <id>] [--chrome <binary>] [--keep]');
+    console.error('usage: node ui/e2e/run.mjs --gaudium <binary> --model-dir <dir> [--model <id>] [--chrome <binary>] [--webgl] [--keep]');
     process.exit(2);
   }
   a.model ??= 'Qwen3.8-27B';
@@ -189,7 +191,7 @@ async function main() {
       await sleep(300);
     }
     browser = spawn(chrome, ['--headless', '--remote-debugging-pipe', '--no-first-run', '--no-default-browser-check',
-      `--user-data-dir=${join(work, 'profile')}`, '--disable-gpu', '--no-sandbox', '--window-size=1280,900',
+      `--user-data-dir=${join(work, 'profile')}`, ...(a.webgl ? [] : ['--disable-gpu']), '--no-sandbox', '--window-size=1280,900',
       'about:blank'], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
     const cdp = new Cdp(browser);
     const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
@@ -313,6 +315,36 @@ async function main() {
       await page.until(`document.querySelector('.msg.user')?.textContent.includes('What time is it?')`, 'the tool chat');
       await open('Say hello.');
       await page.until(`document.querySelectorAll('.msg.assistant').length === 5 && document.querySelector('.msg.user').textContent.includes('Say hello.')`, 'the five replies of the second chat');
+    });
+
+    await check('the Direct observatory replays both hardware captures without a card', async () => {
+      const stream = await fetch(base + '/gaudium/observatory?view=report');
+      eq(stream.status, 200, 'report status');
+      const pageReport = await stream.json();
+      eq(pageReport.enabled, false, 'capture disabled on mock engine');
+      eq(pageReport.runs.length, 0, 'no invented live observations');
+      await page.send('Page.navigate', { url: base + '/ui/observatory.html' });
+      await page.until("document.querySelectorAll('.cell.on').length === 8", 'eight MoE routes');
+      eq(await page.eval("document.querySelector('#source-label').textContent"), 'Replay', 'capture source');
+      await page.eval("document.querySelector('#breakdown').click()");
+      eq(await page.eval("document.querySelectorAll('#outliers button').length"), 5, 'slow-step links');
+      await page.eval("document.querySelector('#outliers button').click()");
+      eq(await page.eval("document.querySelector('#dialog').open"), false, 'selection closes timing panel');
+      await page.eval("document.querySelector('#chip').click()");
+      eq(await page.eval("document.querySelectorAll('.bank').length"), 5, 'resource groups');
+      await page.eval("document.querySelector('#flow').click()");
+      await page.eval("document.querySelector('#run').selectedIndex = 1");
+      await page.eval("document.querySelector('#run').dispatchEvent(new Event('change'))");
+      await page.until("document.querySelector('#heat')?.height > 0", 'dense activation matrix');
+      eq(await page.eval("document.querySelector('#width').textContent"), '16', 'DSpine rows');
+    });
+
+    if (a.webgl) await check('bounded WebGL 2 rendering at recorded playback speed', async () => {
+      await page.send('Emulation.setDeviceMetricsOverride', {
+        mobile:false, width:1920, height:1080, deviceScaleFactor:1,
+      });
+      const result = await page.eval('('+measureObservatory.toString()+')()');
+      console.log('  WebGL frame completions', JSON.stringify(result));
     });
 
     await check('no script error on the page', async () => {

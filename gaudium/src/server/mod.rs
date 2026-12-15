@@ -888,7 +888,7 @@ impl AppState {
              \"engine_info\":{info},\"model_desc\":{desc},\
              \"build\":{},\"supports_inject\":false,\"mock_card\":false,\
              \"state\":{},\"ui\":{{\"root\":\"gaudium\",\"gaudium\":\"/\",\"llama\":null}},\
-             \"api\":{{\"events\":\"/gaudium/events\",\"live\":\"/gaudium/live\",\"waterfall\":\"/gaudium/waterfall\",\"engine\":\"/gaudium/engine\",\
+             \"api\":{{\"events\":\"/gaudium/events\",\"live\":\"/gaudium/live\",\"observatory\":\"/gaudium/observatory\",\"waterfall\":\"/gaudium/waterfall\",\"engine\":\"/gaudium/engine\",\
              \"count_tokens\":\"/gaudium/count_tokens\",\"version\":1}}}}",
             jq(&m.id),
             m.max_ctx,
@@ -3915,6 +3915,16 @@ fn handle_request(state: Arc<AppState>, mut stream: Conn, loopback: bool) {
         }
         ("POST", "/gaudium/engine") => handle_engine_action(&state, &req, &mut stream),
         ("POST", "/gaudium/patch") => handle_patch_control(&state, &req, &mut stream),
+        ("GET", "/gaudium/observatory") => {
+            let param = |key: &str| req.query.get(key).map(String::as_str);
+            match crate::observatory::snapshot(
+                param("since"), param("limit"), param("stream"),
+                param("view"), param("layer"), param("run"),
+            ) {
+                Ok(json) => write_json(&mut stream, 200, &json),
+                Err(msg) => write_error(&mut stream, 400, "invalid_request_error", msg),
+            }
+        }
         ("GET", "/gaudium/waterfall") => {
             let since = req.query.get("since").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
             let w = crate::synapse::waterfall::snapshot(since);
@@ -8444,6 +8454,7 @@ fn mime_type_for(path: &Path) -> &'static str {
         "json" | "webmanifest" => "application/json; charset=utf-8",
         "svg" => "image/svg+xml",
         "png" => "image/png",
+        "webp" => "image/webp",
         "ico" => "image/x-icon",
         "woff2" => "font/woff2",
         "woff" => "font/woff",
