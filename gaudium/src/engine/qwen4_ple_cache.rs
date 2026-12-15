@@ -276,9 +276,20 @@ impl HotCache {
             self.stats.ram_rejections += 1;
         }
     }
-    pub fn lookup(
+    #[cfg(test)]
+    fn lookup(
         &mut self,
         rows: &[u32],
+        read: impl Fn(u32, &mut [u8]) -> Result<(), String>,
+        promotion_limit: usize,
+    ) -> Result<Batch, String> {
+        self.lookup_prefetched(rows, |_| {}, read, promotion_limit)
+    }
+
+    pub fn lookup_prefetched(
+        &mut self,
+        rows: &[u32],
+        mut prefetch: impl FnMut(u32),
         read: impl Fn(u32, &mut [u8]) -> Result<(), String>,
         promotion_limit: usize,
     ) -> Result<Batch, String> {
@@ -291,7 +302,17 @@ impl HotCache {
             indices: Vec::with_capacity(rows.len()),
             uploads: Vec::new(),
         };
+        // Bound lookahead on large prefills. Probe without touching the clocks or sketch.
+        // A promotion or eviction can still change the actual hits within this window.
+        const WINDOW: usize = 128;
         for (k, &row) in rows.iter().enumerate() {
+            if k.is_multiple_of(WINDOW) {
+                for &r in rows[k..].iter().take(WINDOW) {
+                    if self.hbm.find(r).is_none() && self.ram.find(r).is_none() {
+                        prefetch(r);
+                    }
+                }
+            }
             let freq = self.sketch.record(row);
             let repeats = self.sketch.witnessed(row);
             if let Some(slot) = self.hbm.touch(row, self.step) {
@@ -375,6 +396,33 @@ mod tests {
         assert_eq!(s.estimate(8), 7);
         assert_eq!(s.halvings, 1);
     }
+    #[test]
+    fn prefetch_skips_both_tiers_and_preserves_promotions_across_windows() {
+        let mut plain = HotCache::new(4, 5).unwrap();
+        let mut ahead = HotCache::new(4, 5).unwrap();
+        for cache in [&mut plain, &mut ahead] {
+            cache.lookup(&[1, 1, 1, 2, 2], read, MAX_PROMOTIONS).unwrap();
+            assert!(cache.hbm.find(1).is_some() && cache.ram.find(2).is_some());
+        }
+        let mut advised = Vec::new();
+        let mut rows = vec![1, 2, 3];
+        rows.extend((0..400).map(|i| 3 + (i / 3) % 37));
+        for _ in 0..3 {
+            let a = plain.lookup(&rows, read, MAX_PROMOTIONS).unwrap();
+            let b = ahead
+                .lookup_prefetched(&rows, |r| advised.push(r), read, MAX_PROMOTIONS)
+                .unwrap();
+            assert_eq!(a.indices, b.indices);
+            assert_eq!(a.uploads, b.uploads);
+            assert_eq!(a.host, b.host);
+            assert_eq!(plain.stats.nvme_hits, ahead.stats.nvme_hits);
+            assert_eq!(plain.stats.ram_hits, ahead.stats.ram_hits);
+            assert_eq!(plain.stats.hbm_hits, ahead.stats.hbm_hits);
+        }
+        assert_eq!(advised[0], 3);
+        assert!(advised.contains(&39));
+    }
+
     #[test]
     fn multi_hit_eviction_and_step_pins() {
         let mut c = HotCache::new(1, 1).unwrap();

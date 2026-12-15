@@ -576,19 +576,39 @@ impl Qwen4Ple {
         self.head_dim * 2
     }
 
-    pub(super) fn read_cached_row(&self, row: u32, dst: &mut [u8]) -> Result<(), String> {
+    /// The on-disk span is twice as wide for an F32 checkpoint as for the BF16 cache.
+    fn cached_span(&self, row: u32) -> Result<(u64, usize, u64, usize), String> {
+        // TODO(rusty-bends-overhaul): advice and reads use the same complete row of an open shard.
         let (shard, local) = resolve_q4_ple_shard(row.into(), self.split_parts, self.shard_rows)?;
         let s = self.shards[shard as usize];
-        let width = self.head_dim * self.dtype.size() as usize;
+        if s.file >= self.files.len() {
+            return Err(format!("PLE row {row}: backing file is closed"));
+        }
+        let width = self.head_dim.checked_mul(self.dtype.size() as usize)
+            .filter(|&w| (1..=512).contains(&w))
+            .ok_or("PLE cache row wider than the conversion buffer")?;
+        let at = local.checked_mul(width as u64)
+            .and_then(|off| s.offset.checked_add(off))
+            .filter(|&off| off <= i64::MAX as u64 - width as u64)
+            .ok_or("PLE row offset overflow")?;
+        Ok((shard, s.file, at, width))
+    }
+
+    /// Start independent checkpoint misses together. The positioned read below remains
+    /// authoritative, including on filesystems that ignore the advice.
+    pub(super) fn prefetch_cached_row(&self, row: u32) {
+        if let Ok((_, file, at, width)) = self.cached_span(row) {
+            advise(&self.files[file], at, width as u64, FileAdvice::WillNeed);
+        }
+    }
+
+    pub(super) fn read_cached_row(&self, row: u32, dst: &mut [u8]) -> Result<(), String> {
+        let (shard, file, at, width) = self.cached_span(row)?;
+        if dst.len() != self.row_width() {
+            return Err(format!("PLE row {row}: expected {} output bytes, got {}", self.row_width(), dst.len()));
+        }
         let mut scratch = [0u8; 512];
-        self.read_row_bf16(
-            row.into(),
-            shard,
-            s.file,
-            s.offset + local * width as u64,
-            dst,
-            &mut scratch[..width],
-        )
+        self.read_row_bf16(row.into(), shard, file, at, dst, &mut scratch[..width])
     }
 
     /// Stream each validated range into bounded staging, preserving BF16 bit patterns.
@@ -1352,6 +1372,32 @@ mod tests {
     }
 
     #[test]
+    fn cached_spans_stay_in_the_shard_and_need_an_open_file() {
+        let mut cfg = tiny_cfg();
+        cfg.ple_embed_dim = cfg.ngram_heads() * 128;
+        for dtype in [RowDtype::F32, RowDtype::Bf16] {
+            let dir = temp_dir("span");
+            let store = write_checkpoint(&dir, &cfg, true, dtype);
+            let mut table = Qwen4Ple::open(&dir, &store, PREFIX, &cfg, 0).unwrap();
+            for (i, shard) in table.shards.iter().enumerate() {
+                let last = (i as u64 + 1) * table.shard_rows - 1;
+                let (part, file, at, n) = table.cached_span(last as u32).unwrap();
+                assert_eq!((part, file, n as u64), (i as u64, shard.file, 128 * dtype.size()));
+                assert_eq!(at + n as u64, shard.offset + table.shard_rows * n as u64);
+            }
+            assert!(table.cached_span(table.rows() as u32).is_err());
+            assert!(table.read_cached_row(0, &mut [0; 255]).is_err());
+            table.shards[0].offset = u64::MAX - 32;
+            assert!(table.cached_span(0).is_err());
+            assert!(table.cached_span(1).is_err());
+            table.close_backing();
+            table.prefetch_cached_row(0);
+            assert!(table.read_cached_row(0, &mut [0; 256]).is_err());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
     fn tiered_rows_match_flat_after_evictions_and_context_rollback() {
         use crate::engine::qwen4_ple_cache::{HotCache, ROW};
         let mut cfg = tiny_cfg();
@@ -1384,7 +1430,12 @@ mod tests {
                     .map(|n| n as u32)
                     .collect();
                 let batch = cache
-                    .lookup(&rows, |row, dst| source.read_cached_row(row, dst), 64)
+                    .lookup_prefetched(
+                        &rows,
+                        |row| source.prefetch_cached_row(row),
+                        |row, dst| source.read_cached_row(row, dst),
+                        64,
+                    )
                     .unwrap();
                 let mut expected = vec![0; rows.len() * ROW];
                 flat.lookup_bf16_bytes(&ctx, &ids, &mut expected).unwrap();
