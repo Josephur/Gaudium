@@ -22,6 +22,8 @@ pub(super) struct LaneLaunches {
     /// A run started and its first token, which its prefill made (no decode launch's), is still to
     /// come. (A reply resumed after its thinking budget runs a second time.)
     prefill_token_due: bool,
+    /// A second prefill or a forced marker splits this request's decode clock.
+    discontinuous: bool,
     /// Prompt tokens the generation's first run took over from a held prefix (`PromptCached`).
     prompt_cached: u64,
     /// Tokens covered so far: each run's prefill token and every launch's tokens.
@@ -36,6 +38,7 @@ impl LaneLaunches {
     /// Keep the completed launches, replacing the trimmed tail by the forced marker.
     pub fn resume_after_cut(&mut self, kept: u64) {
         self.gen_tokens = kept;
+        self.discontinuous = true;
     }
 
     /// A lane run of the generation started; `steps`: its decode launches will be reported.
@@ -46,6 +49,7 @@ impl LaneLaunches {
         self.steps = steps;
         self.prefill_token_due = true;
         if self.started.is_some() {
+            self.discontinuous = true;
             return None;
         }
         let now = Instant::now();
@@ -102,19 +106,68 @@ impl LaneLaunches {
         Some(self.event(LaunchKind::Step, now, (emitted, drafted, accepted)))
     }
 
-    /// The generation's totals and per-launch log, as an engine's reporter gives them for a
-    /// request it serves alone; `None` when the engine reported no launches.
-    pub fn summary(&self) -> Option<RequestSummary> {
-        self.steps.then(|| RequestSummary {
+    /// The request's own live rates. A card profile may cover several active lanes.
+    /// Only this lane's committed steps contribute to its window.
+    pub fn rates(&self, prompt_tokens: u64) -> Option<RequestSummary> {
+        if !self.steps {
+            return None;
+        }
+        let mut s = RequestSummary {
             phase: "decode".to_string(),
+            prompt_tokens: Some(prompt_tokens),
             gen_tokens: self.gen_tokens,
             launches: self.launches,
             drafted: self.drafted,
             accepted: self.accepted,
             ttft_ms: self.first.map(|_| self.ttft_ms),
-            log: self.log.clone(),
             ..RequestSummary::default()
-        })
+        };
+        if !self.discontinuous && self.first.is_some() {
+            self.fill_rates(&mut s);
+        }
+        Some(s)
+    }
+
+    fn fill_rates(&self, s: &mut RequestSummary) {
+        let Some(last) = self.log.last() else { return };
+        // Same window as live_report: retain the last sample at or before
+        // the five-second boundary, with at most 4096 endpoints including it.
+        // TODO(rusty-bends-overhaul): include each complete step after the left endpoint once.
+        let end = last.decode_ms;
+        let start = self
+            .log
+            .partition_point(|r| r.decode_ms <= end - 5000.0)
+            .max(self.log.len().saturating_sub(4095));
+        let (past, window) = self.log.split_at(start);
+        let dt = (end - past.last().map_or(0., |r| r.decode_ms)) as f64;
+        if dt <= 0. || window.is_empty() {
+            return;
+        }
+        let (mut tokens, mut drafted, mut accepted) = (0u64, 0u64, 0u64);
+        for r in window {
+            tokens += u64::from(r.emitted);
+            drafted += u64::from(r.drafted);
+            accepted += u64::from(r.accepted);
+        }
+        s.decode_tok_s = Some(tokens as f64 * 1000. / dt);
+        s.tok_per_launch = Some(tokens as f64 / window.len() as f64);
+        s.ms_per_launch = Some(dt / window.len() as f64);
+        if drafted > 0 {
+            s.accept_rate = Some(accepted as f64 / drafted as f64);
+        }
+        s.decode_tok_s_run = Some(self.gen_tokens.saturating_sub(1) as f64 * 1000. / end as f64);
+    }
+
+    /// Only a completed request has the engine's method and end-to-end decode clock.
+    /// Keep the per-step log for the reply's acceptance sequence.
+    pub fn summary(&self, rep: &crate::engine::GenReport) -> Option<RequestSummary> {
+        let mut s = self.rates(rep.prompt_tokens as u64)?;
+        s.method.clone_from(&rep.method);
+        s.log.clone_from(&self.log);
+        s.decode_tok_s_run =
+            (self.launches > 0 && rep.decode_ms > 0.0 && rep.decode_tok_s.is_finite())
+                .then_some(rep.decode_tok_s);
+        Some(s)
     }
 
     fn decode_ms(&self, now: Instant) -> f64 {
@@ -151,6 +204,84 @@ impl LaneLaunches {
 mod tests {
     use super::*;
 
+    fn with_log(rows: &[(f32, u16, u16, u16)]) -> LaneLaunches {
+        let mut lane = LaneLaunches::default();
+        lane.started(true);
+        lane.token();
+        for &(ms, emitted, drafted, accepted) in rows {
+            lane.step(u64::from(emitted), u64::from(drafted), u64::from(accepted));
+            lane.log.last_mut().unwrap().decode_ms = ms;
+        }
+        lane
+    }
+
+    #[test]
+    fn rolling_lane_rates_count_only_whole_launches_after_the_boundary() {
+        let lane =
+            with_log(&[(500., 4, 6, 3), (1250., 2, 3, 1), (2500., 3, 3, 2), (6250., 1, 1, 0)]);
+        let s = lane.rates(127).unwrap();
+        assert!(s.log.is_empty());
+        assert_eq!(s.prompt_tokens, Some(127));
+        assert_eq!((s.launches, s.gen_tokens), (4, 11));
+        assert_eq!(s.decode_tok_s, Some(0.8));
+        assert_eq!(s.decode_tok_s_run, Some(1.6));
+        assert_eq!(s.ms_per_launch, Some(2500.));
+        assert_eq!(s.tok_per_launch, Some(2.));
+        assert_eq!(s.accept_rate, Some(0.5));
+
+        // Between endpoints include the step straddling the window boundary.
+        let s = with_log(&[(100., 1, 0, 0), (1500., 1, 0, 0), (6100., 1, 0, 0)]).rates(1).unwrap();
+        assert_eq!(s.ms_per_launch, Some(3000.));
+        assert_eq!(s.tok_per_launch, Some(1.));
+        assert_eq!(s.accept_rate, None);
+    }
+
+    #[test]
+    fn lane_rate_window_caps_the_number_of_endpoints_including_its_origin() {
+        let mut rows = vec![(1., 2, 7, 1)];
+        rows.extend((2..=4096).map(|i| (i as f32, 1, 0, 0)));
+        let s = with_log(&rows).rates(1).unwrap();
+        assert_eq!(s.launches, 4096);
+        assert_eq!(s.accept_rate, None);
+        assert_eq!(s.tok_per_launch, Some(1.));
+        assert_eq!(s.decode_tok_s, Some(1000.));
+    }
+
+    #[test]
+    fn lane_final_uses_the_reply_clock_and_method_but_keeps_its_launch_log() {
+        let mut lane = with_log(&[(10., 3, 7, 2), (20., 1, 7, 0)]);
+        let rep = crate::engine::GenReport {
+            method: "dspine K=7".into(),
+            prompt_tokens: 233,
+            decode_ms: 25.,
+            decode_tok_s: 160.,
+            ..Default::default()
+        };
+        let s = lane.summary(&rep).unwrap();
+        assert_eq!(s.method, rep.method);
+        assert_eq!(s.prompt_tokens, Some(233));
+        assert_eq!(s.decode_tok_s_run, Some(160.));
+        assert_eq!(s.decode_tok_s, Some(200.));
+        assert_eq!(s.log, lane.log);
+        lane.resume_after_cut(2);
+        lane.started(true);
+        lane.token();
+        lane.step(1, 0, 0);
+        let s = lane.summary(&rep).unwrap();
+        assert_eq!(s.decode_tok_s_run, Some(160.));
+        assert!(s.decode_tok_s.is_none() && s.ms_per_launch.is_none() && s.accept_rate.is_none());
+        assert_eq!(s.log.len(), 3);
+    }
+
+    #[test]
+    fn no_lane_decode_rate_before_a_timed_launch() {
+        for lane in [with_log(&[]), with_log(&[(0., 1, 0, 0)])] {
+            let s = lane.summary(&crate::engine::GenReport::default()).unwrap();
+            assert!(s.decode_tok_s.is_none() && s.decode_tok_s_run.is_none());
+            assert!(s.ms_per_launch.is_none() && s.accept_rate.is_none());
+        }
+    }
+
     #[test]
     fn launches_cover_the_prefill_token_and_each_step_and_log_one_record_per_step() {
         let mut l = LaneLaunches::default();
@@ -164,7 +295,7 @@ mod tests {
         assert_eq!((a.kind, a.gen_tokens, a.launches, a.launch_emitted), (LaunchKind::Step, 4, 1, 3));
         let b = l.step(1, 7, 0).unwrap();
         assert_eq!((b.gen_tokens, b.launches, b.drafted, b.accepted), (5, 2, 14, 2));
-        let s = l.summary().unwrap();
+        let s = l.summary(&crate::engine::GenReport::default()).unwrap();
         assert_eq!(s.launches, 2);
         assert_eq!(super::super::readout::aseq(&s.log), "20");
         // a resumed run starts with a prefill token of its own (and no second prefill event)
@@ -197,7 +328,8 @@ mod tests {
         );
         assert!(l.token().is_none());
         assert!(l.step(2, 0, 0).is_none());
-        assert!(l.summary().is_none());
+        assert!(l.rates(32).is_none());
+        assert!(l.summary(&crate::engine::GenReport::default()).is_none());
     }
 
     #[test]

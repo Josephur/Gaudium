@@ -7288,7 +7288,7 @@ fn run_prompt(
                         ))
                     } else if lane_mode {
                         let prof = lane_profile.borrow().as_ref().and_then(|h| h.snapshot());
-                        let sum = lane_launches.borrow()[r].summary();
+                        let sum = lane_launches.borrow()[r].rates(n_prompt);
                         Some(readout::live_record_json(
                             "decode",
                             &method,
@@ -7700,7 +7700,7 @@ fn run_prompt(
     }
     // The reply's launches as its feed reported them: the engine's reporter, or (a lane) the
     // lane's launch events of the first generation.
-    let lane_summary = lane_launches.borrow()[0].summary();
+    let lane_summary = lane_launches.borrow()[0].summary(rep);
     let summary = live
         .as_ref()
         .and_then(|h| h.request_summary())

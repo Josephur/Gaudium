@@ -413,6 +413,14 @@ handles unnamed events never sees it, and a client that listens for it can tell 
 object, for a client that polls instead. `GET /models/sse` sends the model list (as `GET /v1/models`) on
 connect and again whenever it changes.
 
+For concurrent requests the live rates cover the reporting lane's completed
+decode launches over the last five seconds, including a launch that spans
+the boundary. The first token comes from prefill. A forced thinking-budget
+cut and a second prefill interrupt that window, so its rates are then null.
+The final event carries the engine's actual method and whole-request
+`decode_tok_s_run` when decode was timed. The card profile can include
+work for other lanes in the same launch.
+
 The Web UI is the main reader of this protocol: its readout (the live strip, the card state, the model
 panel, the X-ray view) is drawn from these events (`ui.md`).
 
