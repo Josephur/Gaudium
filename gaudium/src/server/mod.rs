@@ -7186,11 +7186,12 @@ fn run_prompt(
                 }
             }
             for &tok_id in toks {
-                // The repetition guard takes every token on its way into the reply. After its
-                // cut it keeps none: the rest of the launch is dropped (`lg_cut_absorbing`). A
-                // token that arrives after the generation ended (a stop string, the call limit)
-                // goes on as before, but the guard does not read it (`lg_reads`): a launch of one
-                // token never delivers it.
+                // TODO(rusty-bends-overhaul): keep through the token completing a stop or
+                // tool call, then discard the rest of this launch, including forced pieces.
+                // The logprobs tap above still consumes one entry per engine token.
+                if g.parser.stopped() {
+                    break;
+                }
                 let take = guards.borrow_mut()[r]
                     .as_mut()
                     .map(|x| x.token(tok_id, g.parser.stopped()));
@@ -7232,6 +7233,9 @@ fn run_prompt(
                 // a stop string, or the call limit: this generation ends here
                 if g.parser.stopped() {
                     group.flag(r).store(true, Ordering::Relaxed);
+                    if let Some(t) = insight_tap.as_ref().filter(|_| r == 0) {
+                        t.cut_run(kept.borrow()[r].len() as u64);
+                    }
                 }
                 let lp_entry = taps[r].as_ref().map(|_| {
                     let src = if forced {
@@ -7501,10 +7505,13 @@ fn run_prompt(
                 rep
             });
         }
-        // A reply the repetition guard cut reports the tokens it kept: the rest of the cut
-        // launch was dropped, so every decode method reports the same reply.
+        // The parser and repetition guard can both stop inside a multi-token launch.
+        // Return and bill only the prefix the same single-token decoder would have seen.
         for (r, report) in reports.iter_mut().enumerate() {
-            if let (Ok(rep), Some(_)) = (report, loop_cut(r)) {
+            if !gens[r].parser.stopped() && loop_cut(r).is_none() {
+                continue;
+            }
+            if let Ok(rep) = report {
                 rep.generated_tokens = kept.borrow()[r].clone();
                 set_token_rates(rep);
             }

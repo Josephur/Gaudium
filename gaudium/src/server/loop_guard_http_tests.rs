@@ -309,6 +309,39 @@ fn tokens_a_launch_delivers_after_the_reply_ended_never_trip_the_guard() {
     assert_eq!(at(&r, &["gaudium", "loop_guard", "period"]).as_u64(), Some(1));
 }
 
+/// Stop strings and completed tool calls can cut a speculative launch in the middle.
+/// Every serving mode should report the same IDs and usage as one token per launch.
+#[test]
+fn parser_stop_keeps_exactly_the_tokens_through_the_match() {
+    for (script, options, finish) in [
+        ("hm</think>\n\nab!xy!!!!!!!!!!!", r#""stop":["!xy"]"#.to_owned(), "stop"),
+        (
+            "</think>\n\n<tool_call>\n<function=now>\n</function>\n</tool_call>!!!!!!!!!!!!",
+            format!(r#"{TOOLS},"parallel_tool_calls":false"#),
+            "tool_calls",
+        ),
+    ] {
+        let mut reference = None;
+        for mode in [Mode::Single, Mode::LanesSerial, Mode::LanesBatched] {
+            for k in [1, 4, 16] {
+                let h = step_harness(ModelFamily::Qwen35Dense, mode, k);
+                h.script(script);
+                let (status, r) = h.chat(&format!(
+                    r#",{options},"gaudium_return_tokens":true,"gaudium_loop_guard":false"#
+                ));
+                assert_eq!(status, 200, "{}", r.dump());
+                assert_eq!(s(&r, &["choices", "0", "finish_reason"]), finish);
+                let ids = at(&r, &["gaudium", "tokens"]);
+                let n = ids.as_array().unwrap().len();
+                assert!(n > 0 && n < h.state.models[0].tokenizer.encode(script, true).len());
+                assert_eq!(at(&r, &["usage", "completion_tokens"]).as_u64(), Some(n as u64));
+                let expected = reference.get_or_insert_with(|| ids.dump());
+                assert_eq!(&ids.dump(), expected, "{mode:?} k={k} {finish}");
+            }
+        }
+    }
+}
+
 /// A reply that loops on the same tool call is cut like any other. As with every reply that ran
 /// out of tokens, the calls it already holds are reported, and the details say that the guard
 /// ended it.
