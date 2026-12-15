@@ -1314,7 +1314,10 @@ fn start_lane(eng: &mut Gemma4Engine, lane: usize, job: LaneJob) -> Result<Optio
     // `fail_start`), also the engine's during its prefill (the host's read of its first logits
     // row). A request refused above never had one.
     let breaker = crate::circuit_breaker::Breaker::begin();
-    if sampled {
+    // Neighbouring requests can switch the batch to the sampled graph at any step.
+    // TODO(rusty-bends-overhaul): every slot has its own request's parameters before
+    // the first launch, including F_GREEDY when reusing a previously sampled slot.
+    if can_sample {
         let d = dev_sample_params(&params, eng.spec.vocab);
         let (af, ai) = eng.lanes.as_ref().expect("lanes").samp_bufs[lane];
         let buf = eng.stage_io.as_mut_slice();
@@ -2308,27 +2311,17 @@ fn serve_loop(
         }
 
         let batch = eng.lanes.as_ref().expect("lanes").table.batch();
-        for sampled in [false, true] {
-            let group: Vec<usize> = batch
-                .iter()
-                .copied()
-                .filter(|&l| {
-                    runs[l]
-                        .as_ref()
-                        .is_some_and(|r| r.sampled == sampled && !r.done())
-                })
-                .collect();
-            if group.is_empty() {
-                continue;
-            }
-            if spec_active {
-                let one_group = batch.len() == group.len();
-                // (each launch that lands reports its own tokens to the live record:
-                // `apply_spec`)
-                spec_group_step(eng, runs, &group, sampled, waiting, one_group, &mut ahead)?;
-                report_steps(runs);
-                continue;
-            }
+        let group: Vec<usize> = batch
+            .iter()
+            .copied()
+            .filter(|&l| runs[l].as_ref().is_some_and(|r| !r.done()))
+            .collect();
+        let sampled = group.iter().any(|&l| runs[l].as_ref().is_some_and(|r| r.sampled));
+        if !group.is_empty() && spec_active {
+            let one_group = batch.len() == group.len();
+            spec_group_step(eng, runs, &group, sampled, waiting, one_group, &mut ahead)?;
+            report_steps(runs);
+        } else if !group.is_empty() {
             let (toks, tl) = k0_step(eng, &group, runs, sampled)?;
             let before = taps_before(eng, runs, &group);
             for (&lane, &tok) in group.iter().zip(&toks) {
@@ -2375,6 +2368,33 @@ fn serve_loop(
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn a_reused_greedy_slot_clears_sampling_cuts_and_draft_noise() {
+        use crate::sampler::{F_COUPLED, F_DTRUNC, F_GREEDY, F_MINP, F_TOPP};
+        let vocab = e2b().vocab;
+        let mut request = GenParams {
+            temperature: 0.75,
+            top_k: 40,
+            top_p: 0.9,
+            min_p: 0.02,
+            seed: 0x1234_5678_9abc_def0,
+            ..GenParams::default()
+        };
+        let first = dev_sample_params(&request, vocab);
+        assert_eq!(first.i[3], F_COUPLED | F_DTRUNC | F_MINP | F_TOPP);
+        assert_eq!(first.i[0], 40);
+        request.temperature = 0.0;
+        request.seed = 17;
+        let greedy = dev_sample_params(&request, vocab);
+        assert_eq!(&greedy.i[..4], &[0, 17, 0, F_GREEDY]);
+        assert_eq!(&greedy.f[2..4], &[1.0, 0.0]);
+        request.temperature = 0.75;
+        let next = dev_sample_params(&request, vocab);
+        assert_eq!(next.i[3], first.i[3]);
+        assert_eq!(&next.i[1..3], &[17, 0]);
+        assert_eq!(next.f, first.f);
+    }
 
     fn e2b() -> ModelSpec {
         crate::engine::gemma4::tests::e2b()
