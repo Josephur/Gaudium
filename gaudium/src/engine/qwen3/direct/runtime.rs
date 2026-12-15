@@ -802,7 +802,15 @@ impl Runner<'_> {
             } else if plain {
                 1
             } else {
-                let k = policy.choose(KV_CHUNK - pos as u64);
+                // The last drafter launch has drained, including on a restored prompt.
+                // Decide how many proposals to check before starting the next target step.
+                let room = KV_CHUNK - pos as u64;
+                let left = r.max_new.saturating_sub(report.generated_tokens.len());
+                let k = super::confidence::choose(&r.widths, room, left, |name, count| {
+                    self.lease.before_program()?;
+                    self.get(name, count)
+                })?
+                .unwrap_or_else(|| policy.choose(room));
                 if !r.widths.contains(&k) {
                     return Err("Direct width was not prepared".into());
                 }

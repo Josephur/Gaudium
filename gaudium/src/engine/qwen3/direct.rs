@@ -13,6 +13,7 @@ mod stream;
 type Error = Box<dyn std::error::Error>;
 type Result<T> = std::result::Result<T, Error>;
 mod catalog;
+mod confidence;
 mod image;
 mod nic;
 pub(crate) mod sampler;
