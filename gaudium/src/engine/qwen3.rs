@@ -3586,6 +3586,10 @@ impl Qwen3Engine {
         // Trunk weights: packed on this thread, copied into a pinned ring by a few threads and
         // handed to the DMA without waiting for it (`synapse/upload.rs`).
         let mut pack_s = 0.0f64;
+        // [dspine] a block drafter keys its host tables by samples of the BF16 `lm_head`: its
+        // upload takes them from the staged bytes, and the load reads the matrix once
+        let lm_heads_wanted = specdec.as_ref().and_then(|sd| sd.lm_heads_wanted(&spec));
+        let mut lm_heads = None;
         let up_threads = crate::synapse::upload::H2dStreamer::default_threads();
         let mut up = crate::synapse::upload::H2dStreamer::new(
             &dev,
@@ -3703,8 +3707,19 @@ impl Qwen3Engine {
                     data.len()
                 ));
             }
-            up.put(&data, addr)
-                .map_err(|e| format!("upload weight '{name}': {e}"))?;
+            match lm_heads_wanted {
+                // (bytes of the checkpoint's own mapping: the drafter gets the same slice)
+                Some((lm, step, width))
+                    if lm == name && matches!(data, std::borrow::Cow::Borrowed(_)) =>
+                {
+                    lm_heads = up
+                        .put_sampled(&data, addr, step, width)
+                        .map_err(|e| format!("upload weight '{name}': {e}"))?;
+                }
+                _ => up
+                    .put(&data, addr)
+                    .map_err(|e| format!("upload weight '{name}': {e}"))?,
+            }
             uploaded_bytes += expected;
         }
         let up_stats = up
@@ -3784,8 +3799,10 @@ impl Qwen3Engine {
                 &kv_addr,
                 &gdn_state,
                 pf_cursor,
+                lm_heads.as_ref(),
             )?;
         }
+        drop(lm_heads);
         let spec_finish_s = t_spec_fin.elapsed().as_secs_f64();
         // [lanes] every lane's share of the speculative runtime (context bounds start as loaded)
         let lane_bounds = match (lane_rt.as_mut(), specdec.as_ref()) {

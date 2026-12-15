@@ -2949,8 +2949,21 @@ impl SpecRuntime {
         Ok(())
     }
 
+    /// The trunk weight whose upload should keep chunk heads for [`Self::finish`] (a block
+    /// drafter's cache keys hash samples of the checkpoint's BF16 `lm_head`), with their grid.
+    pub(super) fn lm_heads_wanted(&self, spec: &ModelSpec) -> Option<(&'static str, usize, usize)> {
+        self.drafter.as_ref().map(|_| {
+            (
+                dspine::lm_heads_source(spec),
+                dspine::LM_HEADS_STEP,
+                dspine::LM_HEADS_WIDTH,
+            )
+        })
+    }
+
     /// Phase 3 (after the seal and the trunk upload): binds workspaces, uploads the tables and the
-    /// drafter, and pre-validates the launches of the eager recipes.
+    /// drafter, and pre-validates the launches of the eager recipes. `lm_heads`: the samples
+    /// [`Self::lm_heads_wanted`] asked the trunk upload for, when it took them.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn finish(
         &mut self,
@@ -2963,6 +2976,7 @@ impl SpecRuntime {
         kv_addr: &BTreeMap<String, (u64, u64)>,
         gdn_state: &BTreeMap<usize, GdnLayerState>,
         pf_cursor: u64,
+        lm_heads: Option<&crate::synapse::upload::ChunkHeads>,
     ) -> Result<(), String> {
         let n = (self.weight_specs["sp_depth"] / 4) as i32;
         let depth: Vec<u8> = (0..n).flat_map(|i| i.to_le_bytes()).collect();
@@ -2989,6 +3003,7 @@ impl SpecRuntime {
                 &pool,
                 self.lmax,
                 self.verbose,
+                lm_heads,
             )?;
             self.drafter = Some(d);
         }

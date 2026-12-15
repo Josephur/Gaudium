@@ -30,6 +30,7 @@ use super::super::*;
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use crate::json::{parse_json, JsonValue};
 use crate::synapse::recipe_cache::Sha256;
+use crate::synapse::upload::ChunkHeads;
 use crate::verified::{
     ds_ctx_rows, ds_draft_mapped, ds_draft_rows, ds_lookup_cut, ds_lookup_extends,
     ds_lookup_used, ds_lookup_valid, ds_ring_pick, ds_ring_rows, ds_step_rows_fit, ds_walk_whole,
@@ -623,6 +624,189 @@ fn bf16_lm_name(spec: &ModelSpec) -> &'static str {
     } else {
         "W_lm"
     }
+}
+
+/// The checkpoint's BF16 `lm_head` as the packer names it (`W_lm`, or the tied embedding table):
+/// the host source of the serial tables and of the draft readout's rows. When the trunk uploads
+/// that matrix as it is, its upload takes the samples ([`LM_HEADS_STEP`], [`LM_HEADS_WIDTH`]) the
+/// drafter's cache keys hash, and [`DSpine::finish`] does not read the matrix for them.
+pub fn lm_heads_source(spec: &ModelSpec) -> &'static str {
+    if spec.tie_word_embeddings {
+        "embed_table"
+    } else {
+        "W_lm"
+    }
+}
+
+/// The upload keeps enough bytes per chunk for both readout cache keys.
+pub const LM_HEADS_STEP: usize = 1 << 14;
+pub const LM_HEADS_WIDTH: usize = 64;
+// Each pair is (stride in bytes, bytes hashed at the start of each chunk).
+const TABLES_KEY_GRID: (usize, usize) = (1 << 16, 64);
+const FP8_KEY_GRID: (usize, usize) = (1 << 14, 32);
+const _: () = assert!(
+    TABLES_KEY_GRID.0.is_multiple_of(LM_HEADS_STEP)
+        && FP8_KEY_GRID.0.is_multiple_of(LM_HEADS_STEP)
+        && TABLES_KEY_GRID.1 <= LM_HEADS_WIDTH
+        && FP8_KEY_GRID.1 <= LM_HEADS_WIDTH
+);
+
+/// A repacked matrix needs its own key. An inconsistency on the original
+/// mapping means the trunk may already hold different weights. Stop the load
+/// before creating a cache entry or running even the first request.
+// TODO(rusty-bends-overhaul): only a complete sample of this slice can replace its key input.
+fn checked_readout_heads<'a>(
+    heads: &'a ChunkHeads,
+    matrix: &Cow<'_, [u8]>,
+) -> Result<Option<&'a ChunkHeads>, String> {
+    let Cow::Borrowed(bytes) = matrix else {
+        return Ok(None);
+    };
+    if heads.heads_of(bytes, LM_HEADS_STEP, LM_HEADS_WIDTH).is_none() {
+        return Ok(None);
+    }
+    if !heads.agrees_with(bytes, 16) {
+        return Err("DSpine readout upload disagrees with the checkpoint mapping".into());
+    }
+    Ok(Some(heads))
+}
+
+/// Updates `h` with the first `width` bytes of every `step`-byte chunk of `bytes`: from `heads`
+/// when they are samples of `bytes` itself (`ChunkHeads::heads_of`), else read from `bytes`. The
+/// hash input is the same either way.
+fn hash_chunk_heads(
+    h: &mut Sha256,
+    bytes: &[u8],
+    step: usize,
+    width: usize,
+    heads: Option<&ChunkHeads>,
+) {
+    match heads.and_then(|t| t.heads_of(bytes, step, width)) {
+        Some(sampled) => sampled.for_each(|head| h.update(head)),
+        None => {
+            for chunk in bytes.chunks(step) {
+                h.update(&chunk[..chunk.len().min(width)]);
+            }
+        }
+    }
+}
+
+/// Key of the cached serial tables: the drafter's dimensions `[hidden, vocab, code size, rank]`
+/// and samples of everything the tables are computed from.
+fn serial_tables_key(
+    dims: [u64; 4],
+    lm: &[u8],
+    lm_heads: Option<&ChunkHeads>,
+    cb: &[u8],
+    floats: [&[f32]; 3],
+) -> String {
+    let mut h = Sha256::new();
+    h.update_str("gaudium-dspine-serial-tables-v1");
+    for d in dims {
+        h.update_u64(d);
+    }
+    for (bytes, heads) in [(lm, lm_heads), (cb, None)] {
+        h.update_u64(bytes.len() as u64);
+        hash_chunk_heads(&mut h, bytes, TABLES_KEY_GRID.0, TABLES_KEY_GRID.1, heads);
+    }
+    for f in floats {
+        for x in f.iter().step_by(17) {
+            h.update(&x.to_le_bytes());
+        }
+    }
+    h.finalize_hex()
+}
+
+/// Key of the cached FP8 form of the BF16 matrix `src` (`n` rows of `k`) named `name`.
+fn fp8_cache_key(name: &str, src: &[u8], n: usize, k: usize, heads: Option<&ChunkHeads>) -> String {
+    let mut h = Sha256::new();
+    h.update_str("gaudium-dspine-fp8-v1");
+    h.update_u64(n as u64);
+    h.update_u64(k as u64);
+    hash_chunk_heads(&mut h, src, FP8_KEY_GRID.0, FP8_KEY_GRID.1, heads);
+    format!("{name}-{}", &h.finalize_hex()[..16])
+}
+
+/// The FP8 codes of one drafter matrix: the cache file's mapping, or bytes built at this load.
+enum Fp8Codes {
+    Mapped(crate::safetensors::MappedShard),
+    Built(Vec<u8>),
+}
+
+impl Fp8Codes {
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Fp8Codes::Mapped(m) => m.as_bytes(),
+            Fp8Codes::Built(v) => v,
+        }
+    }
+}
+
+/// Quantises the BF16 matrix `src` (`n` rows of `k`) per row, through the cache directory `dir`:
+/// the codes, one power-of-two scale per row, and `true` when they came from the cache.
+/// `heads`: samples of an uploaded slice, used for the key when `src` is that slice.
+fn fp8_through_cache(
+    dir: Option<&Path>,
+    name: &str,
+    src: &[u8],
+    n: usize,
+    k: usize,
+    heads: Option<&ChunkHeads>,
+) -> (Fp8Codes, Vec<f32>, bool) {
+    let key = fp8_cache_key(name, src, n, k, heads);
+    if let Some(dir) = dir {
+        // cached codes are mapped, not read: their only copy is the one into the upload's
+        // staging memory (and the kernel is told the whole file is about to be read)
+        if let Ok(Some((map, sc))) = crate::fp8::cache_map_fp8(dir, &key, n, k) {
+            crate::safetensors::advise_willneed(map.as_bytes());
+            return (Fp8Codes::Mapped(map), sc, true);
+        }
+        if let Ok(Some((w8, sc))) = crate::fp8::cache_load_fp8(dir, &key, n, k) {
+            return (Fp8Codes::Built(w8), sc, true);
+        }
+    }
+    let w: Vec<u16> = src
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
+        .collect();
+    let threads = std::thread::available_parallelism().map_or(4, |t| t.get().min(16));
+    let (w8, sc, _) = crate::fp8::quantize_rows_bf16(&w, n, k, threads);
+    if let Some(dir) = dir {
+        // best effort: a read-only model directory only costs the quantisation at each load
+        let _ = crate::fp8::cache_store_fp8(dir, &key, &w8, &sc);
+    }
+    (Fp8Codes::Built(w8), sc, false)
+}
+
+/// The rows `ids` of the matrix `full` (rows of `row` bytes), in that order: `full` itself, not
+/// a copy, when `ids` names every row of it in its own order (a full-vocabulary readout).
+// TODO(rusty-bends-overhaul): result == concat(full[id * row..][..row] for id in ids), always.
+fn draft_rows_of<'a>(
+    full: Cow<'a, [u8]>,
+    ids: &[i32],
+    row: usize,
+) -> Result<Cow<'a, [u8]>, String> {
+    if row == 0 || !full.len().is_multiple_of(row) {
+        return Err("dspine: invalid output matrix row size".into());
+    }
+    let rows = full.len() / row;
+    if ids.len() == rows && ids.iter().enumerate().all(|(i, &id)| usize::try_from(id) == Ok(i)) {
+        return Ok(full);
+    }
+    let len = ids.len().checked_mul(row).ok_or("dspine: readout size overflow")?;
+    let mut dst = Vec::new();
+    dst.try_reserve_exact(len).map_err(|e| format!("dspine: readout allocation: {e}"))?;
+    for &id in ids {
+        let index = usize::try_from(id)
+            .ok()
+            .filter(|&i| i < rows)
+            .ok_or_else(|| format!("dspine: readout id {id} outside {rows} rows"))?;
+        let o = index * row;
+        dst.extend_from_slice(&full[o..o + row]);
+    }
+    Ok(Cow::Owned(dst))
 }
 
 pub fn is_drafter_weight(name: &str) -> bool {
@@ -2309,8 +2493,8 @@ impl DSpine {
                 let v = if n.ends_with("_cs") { a.cs() } else { a.sa() };
                 return Ok(Cow::Owned(v.to_le_bytes().to_vec()));
             }
-            "ds_TG" => return Ok(Cow::Borrowed(&tables.tg)),
-            "ds_TSV" => return Ok(Cow::Borrowed(&tables.tsv)),
+            "ds_TG" => return Ok(Cow::Borrowed(tables.tg())),
+            "ds_TSV" => return Ok(Cow::Borrowed(tables.tsv())),
             "ds_PW" => {
                 let mut out = Vec::with_capacity((3 * r * cs * 2) as usize);
                 for k in ["gate.weight", "predecessor_gate.weight", "prev.weight"] {
@@ -2443,9 +2627,17 @@ impl DSpine {
         pool: &BTreeMap<String, u64>,
         lmax: u64,
         verbose: bool,
+        lm_heads: Option<&ChunkHeads>,
     ) -> Result<(), String> {
         let t0 = Instant::now();
-        let tables = self.serial_tables(spec, packer, cache_dir, verbose)?;
+        let lm_heads = match lm_heads {
+            Some(h) => {
+                let lm = packer.pack_weight(lm_heads_source(spec))?;
+                checked_readout_heads(h, &lm)?
+            }
+            None => None,
+        };
+        let tables = self.serial_tables(spec, packer, cache_dir, verbose, lm_heads)?;
         let t_tab = t0.elapsed().as_secs_f64();
         let mut uploaded = 0u64;
         // scales of the FP8 matrices quantised so far (`<W>_f8` sorts before `<W>_f8s`)
@@ -2455,25 +2647,30 @@ impl DSpine {
             if !is_drafter_weight(name) {
                 continue;
             }
+            // (FP8 codes mapped from the cache stay mapped until this weight is uploaded)
+            let codes: Fp8Codes;
             let data: Cow<'_, [u8]> = match name.as_str() {
                 "ds_W_lmd" | "ds_dv_ids" | "ds_W_lmd_f8" => {
                     let ids = super::mtp::draft_vocab_ids(spec, self.cfg.nvd);
                     if name == "ds_dv_ids" {
                         Cow::Owned(ids.iter().flat_map(|i| i.to_le_bytes()).collect())
                     } else {
-                        let full = packer.pack_weight(if spec.tie_word_embeddings {
-                            "embed_table"
-                        } else {
-                            "W_lm"
-                        })?;
-                        let row = (spec.hidden * 2) as usize;
-                        let mut dst = Vec::with_capacity(ids.len() * row);
-                        for id in ids {
-                            let o = id as usize * row;
-                            dst.extend_from_slice(&full[o..o + row]);
+                        let full = packer.pack_weight(lm_heads_source(spec))?;
+                        let row = usize::try_from(spec.hidden)
+                            .ok()
+                            .and_then(|h| h.checked_mul(2))
+                            .ok_or("dspine: invalid BF16 row size")?;
+                        let dst = draft_rows_of(full, &ids, row)?;
+                        if verbose {
+                            eprintln!(
+                                "[gaudium] dspine: readout rows {}, upload samples {}, mapped tables {}",
+                                if matches!(dst, Cow::Borrowed(_)) { "borrowed" } else { "owned" },
+                                lm_heads.is_some(),
+                                tables.map.is_some(),
+                            );
                         }
                         if name == "ds_W_lmd" {
-                            Cow::Owned(dst)
+                            dst
                         } else {
                             // the FP8 readout: one power-of-two scale per draft row
                             let (w8, sc, hit) = self.fp8_quantise(
@@ -2481,6 +2678,7 @@ impl DSpine {
                                 &dst,
                                 self.cfg.nvd as usize,
                                 spec.hidden as usize,
+                                lm_heads,
                             );
                             if hit {
                                 f8_hit += 1;
@@ -2488,7 +2686,8 @@ impl DSpine {
                                 f8_built += 1;
                             }
                             f8_scales.insert(name.clone(), sc);
-                            Cow::Owned(w8)
+                            codes = w8;
+                            Cow::Borrowed(codes.as_bytes())
                         }
                     }
                 }
@@ -2516,7 +2715,8 @@ impl DSpine {
                             f8_built += 1;
                         }
                         f8_scales.insert(n.to_string(), sc);
-                        Cow::Owned(w8)
+                        codes = w8;
+                        Cow::Borrowed(codes.as_bytes())
                     }
                     None => self.pack(n, lmax, &tables)?,
                 },
@@ -2589,7 +2789,7 @@ impl DSpine {
         name: &str,
         lmax: u64,
         tables: &SerialTables,
-    ) -> Result<(Vec<u8>, Vec<f32>, bool), String> {
+    ) -> Result<(Fp8Codes, Vec<f32>, bool), String> {
         let src = self.pack(name, lmax, tables)?;
         let suffix = drafter_layer_suffix(name).unwrap_or("");
         let (hid, inter) = (self.cfg.hidden, self.cfg.intermediate);
@@ -2602,43 +2802,19 @@ impl DSpine {
             "W_down" => (hid, inter),
             _ => return Err(format!("dspine: '{name}' is not an FP8 matrix")),
         };
-        Ok(self.fp8_quantise(name, &src, n as usize, k as usize))
+        Ok(self.fp8_quantise(name, &src, n as usize, k as usize, None))
     }
 
-    /// Quantises the BF16 matrix `src` (`n` rows of `k`) per row, through the cache directory.
+    /// [`fp8_through_cache`] with this drafter's cache directory.
     fn fp8_quantise(
         &self,
         name: &str,
         src: &[u8],
         n: usize,
         k: usize,
-    ) -> (Vec<u8>, Vec<f32>, bool) {
-        let mut h = Sha256::new();
-        h.update_str("gaudium-dspine-fp8-v1");
-        h.update_u64(n as u64);
-        h.update_u64(k as u64);
-        for chunk in src.chunks(1 << 14) {
-            h.update(&chunk[..chunk.len().min(32)]);
-        }
-        let key = format!("{name}-{}", &h.finalize_hex()[..16]);
-        if let Some(dir) = &self.f8_dir {
-            if let Ok(Some((w8, sc))) = crate::fp8::cache_load_fp8(dir, &key, n, k) {
-                return (w8, sc, true);
-            }
-        }
-        let w: Vec<u16> = src
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&c| u16::from_le_bytes(c))
-            .collect();
-        let threads = std::thread::available_parallelism().map_or(4, |t| t.get().min(16));
-        let (w8, sc, _) = crate::fp8::quantize_rows_bf16(&w, n, k, threads);
-        if let Some(dir) = &self.f8_dir {
-            // best effort: a read-only model directory only costs the quantisation at each load
-            let _ = crate::fp8::cache_store_fp8(dir, &key, &w8, &sc);
-        }
-        (w8, sc, false)
+        heads: Option<&ChunkHeads>,
+    ) -> (Fp8Codes, Vec<f32>, bool) {
+        fp8_through_cache(self.f8_dir.as_deref(), name, src, n, k, heads)
     }
 
     /// TG / TSV: a fixed function of the checkpoint and the target's `lm_head`, computed on the
@@ -2649,15 +2825,12 @@ impl DSpine {
         packer: &WeightPacker<'_>,
         cache_dir: Option<&Path>,
         verbose: bool,
+        lm_heads: Option<&ChunkHeads>,
     ) -> Result<SerialTables, String> {
         let c = &self.cfg;
         let (hid, vocab, cs, r) = (c.hidden, c.vocab, c.code_size, c.rank);
         let b = "selected_prefix_bridge.";
-        let lm = packer.pack_weight(if spec.tie_word_embeddings {
-            "embed_table"
-        } else {
-            "W_lm"
-        })?;
+        let lm = packer.pack_weight(lm_heads_source(spec))?;
         let cb = self.need(&format!("{b}codebook"), &[vocab, cs])?;
         let nw = self.f32s("norm.weight", &[hid])?;
         let fw = self.f32s(&format!("{b}feature_write_weights"), &[c.nl as u64, hid, r])?;
@@ -2665,34 +2838,14 @@ impl DSpine {
         let mut pv = self.f32s(&format!("{b}predecessor_gate.weight"), &[r, cs])?;
         pv.extend(self.f32s(&format!("{b}prev.weight"), &[r, cs])?);
 
-        let mut h = Sha256::new();
-        h.update_str("gaudium-dspine-serial-tables-v1");
-        for d in [hid, vocab, cs, r] {
-            h.update_u64(d);
-        }
-        for bytes in [&lm[..], cb] {
-            h.update_u64(bytes.len() as u64);
-            for chunk in bytes.chunks(1 << 16) {
-                h.update(&chunk[..chunk.len().min(64)]);
-            }
-        }
-        for f in [&nw[..], w_last, &pv[..]] {
-            for x in f.iter().step_by(17) {
-                h.update(&x.to_le_bytes());
-            }
-        }
-        let key = h.finalize_hex();
+        let key = serial_tables_key([hid, vocab, cs, r], &lm, lm_heads, cb, [&nw[..], w_last, &pv[..]]);
         let (tg_bytes, tsv_bytes) = ((vocab * r * 2) as usize, (vocab * 2 * r * 2) as usize);
         let path = cache_dir.map(|d| d.join(format!("dspine-tables-{}.bin", &key[..24])));
-        if let Some(p) = &path {
-            if let Ok(data) = std::fs::read(p) {
-                if data.len() == tg_bytes + tsv_bytes {
-                    let tsv = data[tg_bytes..].to_vec();
-                    let mut tg = data;
-                    tg.truncate(tg_bytes);
-                    return Ok(SerialTables { tg, tsv });
-                }
-            }
+        if let Some(t) = path
+            .as_deref()
+            .and_then(|p| SerialTables::cached(p, tg_bytes, tsv_bytes))
+        {
+            return Ok(t);
         }
         let (tg, tsv) = build_serial_tables(
             &lm,
@@ -2720,7 +2873,7 @@ impl DSpine {
                 }
             }
         }
-        Ok(SerialTables { tg, tsv })
+        Ok(SerialTables::built(tg, tsv))
     }
 
     /// Launches the context pass for the prefill tile of `tile_len` rows at position `pos` (taps
@@ -2974,8 +3127,63 @@ impl DSpine {
 
 /// Device bytes of the serial-refinement tables: `tg` = `[V][R]`, `tsv` = `[V][2R]` (bf16).
 pub struct SerialTables {
+    /// The cached file `[tg][tsv]`, mapped (`None`: built at this load, in `tg` and `tsv`).
+    map: Option<crate::safetensors::MappedShard>,
+    tg_bytes: usize,
     tg: Vec<u8>,
     tsv: Vec<u8>,
+}
+
+impl SerialTables {
+    fn built(tg: Vec<u8>, tsv: Vec<u8>) -> Self {
+        Self {
+            map: None,
+            tg_bytes: tg.len(),
+            tg,
+            tsv,
+        }
+    }
+
+    /// Map a complete cache entry for upload. Where mappings are unavailable,
+    /// read the same bytes into owned storage to avoid rebuilding the tables.
+    fn cached(path: &Path, tg_bytes: usize, tsv_bytes: usize) -> Option<Self> {
+        let len = tg_bytes.checked_add(tsv_bytes)?;
+        if std::fs::metadata(path).ok()?.len() != len as u64 {
+            return None;
+        }
+        if let Ok(map) = crate::safetensors::MappedShard::open(path) {
+            if map.as_bytes().len() != len {
+                return None;
+            }
+            crate::safetensors::advise_willneed(map.as_bytes());
+            return Some(Self {
+                map: Some(map),
+                tg_bytes,
+                tg: Vec::new(),
+                tsv: Vec::new(),
+            });
+        }
+        let mut tg = std::fs::read(path).ok()?;
+        if tg.len() != len {
+            return None;
+        }
+        let tsv = tg.split_off(tg_bytes);
+        Some(Self::built(tg, tsv))
+    }
+
+    fn tg(&self) -> &[u8] {
+        match &self.map {
+            Some(m) => &m.as_bytes()[..self.tg_bytes],
+            None => &self.tg,
+        }
+    }
+
+    fn tsv(&self) -> &[u8] {
+        match &self.map {
+            Some(m) => &m.as_bytes()[self.tg_bytes..],
+            None => &self.tsv,
+        }
+    }
 }
 
 /// bf16 round trip used at the tables' storage points.
@@ -3191,6 +3399,234 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    /// `ChunkHeads` of `bytes` as an upload that stages `piece` bytes at a time takes them.
+    fn heads_as_uploaded(bytes: &[u8], piece: usize) -> ChunkHeads {
+        let mut t = ChunkHeads::new(bytes, LM_HEADS_STEP, LM_HEADS_WIDTH);
+        for (i, c) in bytes.chunks(piece).enumerate() {
+            t.feed(bytes[i * piece..].as_ptr(), c);
+        }
+        assert!(t.complete());
+        t
+    }
+
+    #[test]
+    fn readout_samples_distinguish_another_matrix_from_a_changed_mapping() {
+        let mut weights = vec![42u8; LM_HEADS_STEP * 35 + 2];
+        let heads = heads_as_uploaded(&weights, 4000);
+        let original = Cow::Borrowed(weights.as_slice());
+        assert!(checked_readout_heads(&heads, &original).unwrap().is_some());
+        let other = weights.clone();
+        assert!(checked_readout_heads(&heads, &Cow::Borrowed(&other)).unwrap().is_none());
+        assert!(checked_readout_heads(&heads, &Cow::Owned(other)).unwrap().is_none());
+        // No allocation change, just the first byte of the last partial chunk.
+        weights[35 * LM_HEADS_STEP] ^= 1;
+        assert!(checked_readout_heads(&heads, &Cow::Borrowed(&weights)).is_err());
+    }
+
+    #[test]
+    fn cache_keys_from_upload_samples_are_the_keys_read_from_the_matrix() {
+        // the keys as they were computed before the samples existed, line for line
+        fn tables_key_read(dims: [u64; 4], lm: &[u8], cb: &[u8], floats: [&[f32]; 3]) -> String {
+            let mut h = Sha256::new();
+            h.update_str("gaudium-dspine-serial-tables-v1");
+            for d in dims {
+                h.update_u64(d);
+            }
+            for bytes in [lm, cb] {
+                h.update_u64(bytes.len() as u64);
+                for chunk in bytes.chunks(1 << 16) {
+                    h.update(&chunk[..chunk.len().min(64)]);
+                }
+            }
+            for f in floats {
+                for x in f.iter().step_by(17) {
+                    h.update(&x.to_le_bytes());
+                }
+            }
+            h.finalize_hex()
+        }
+        fn fp8_key_read(name: &str, src: &[u8], n: usize, k: usize) -> String {
+            let mut h = Sha256::new();
+            h.update_str("gaudium-dspine-fp8-v1");
+            h.update_u64(n as u64);
+            h.update_u64(k as u64);
+            for chunk in src.chunks(1 << 14) {
+                h.update(&chunk[..chunk.len().min(32)]);
+            }
+            format!("{name}-{}", &h.finalize_hex()[..16])
+        }
+        let bytes = |n: usize, seed: usize| -> Vec<u8> {
+            (0..n)
+                .map(|i| ((i + seed).wrapping_mul(2654435761) >> 9) as u8)
+                .collect()
+        };
+        let dims = [48u64, 1000, 96, 8];
+        let cb = bytes(96_000, 5);
+        let fl: Vec<f32> = (0..300).map(|i| i as f32 * 0.37 - 5.0).collect();
+        let floats = [&fl[..48], &fl[48..200], &fl[200..]];
+        // lengths that end on and off both grids, and one shorter than a sample
+        for n in [
+            0usize,
+            17,
+            1 << 14,
+            (1 << 16) + 40,
+            3 * (1 << 16),
+            5 * (1 << 16) + (1 << 14) + 31,
+            1000 * 48 * 2,
+        ] {
+            let lm = bytes(n, 1);
+            let (rows, k) = (n / 96, 48);
+            let t_read = tables_key_read(dims, &lm, &cb, floats);
+            let f_read = fp8_key_read("ds_W_lmd", &lm, rows, k);
+            assert_eq!(serial_tables_key(dims, &lm, None, &cb, floats), t_read);
+            assert_eq!(fp8_cache_key("ds_W_lmd", &lm, rows, k, None), f_read);
+            for piece in [1usize << 12, 100_003, 1 << 20] {
+                let heads = heads_as_uploaded(&lm, piece);
+                // (both keys take the samples: neither reads the matrix)
+                for (step, width) in [TABLES_KEY_GRID, FP8_KEY_GRID] {
+                    assert!(heads.heads_of(&lm, step, width).is_some(), "n {n} grid {step}/{width}");
+                }
+                assert_eq!(serial_tables_key(dims, &lm, Some(&heads), &cb, floats), t_read, "n {n}");
+                assert_eq!(fp8_cache_key("ds_W_lmd", &lm, rows, k, Some(&heads)), f_read, "n {n}");
+                // samples of another slice are not used: a different matrix, its own key
+                let other = bytes(n, 2);
+                assert_eq!(
+                    serial_tables_key(dims, &other, Some(&heads), &cb, floats),
+                    tables_key_read(dims, &other, &cb, floats)
+                );
+                assert_eq!(
+                    fp8_cache_key("ds_W_lmd", &other, rows, k, Some(&heads)),
+                    fp8_key_read("ds_W_lmd", &other, rows, k)
+                );
+            }
+        }
+        // (and the keys do tell two matrices apart)
+        let (a, b) = (bytes(1 << 17, 1), bytes(1 << 17, 2));
+        assert_ne!(fp8_key_read("x", &a, 1, 1), fp8_key_read("x", &b, 1, 1));
+    }
+
+    #[test]
+    fn cached_fp8_codes_are_mapped_and_equal_the_codes_built_and_read() {
+        let dir = std::env::temp_dir().join(format!("gaudium-dsf8-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (n, k) = (64usize, 96usize);
+        let src: Vec<u8> = (0..n * k)
+            .flat_map(|i| f32_to_bf16_rne(((i * 37 % 199) as f32 - 99.0) / 64.0).to_le_bytes())
+            .collect();
+        // no cache directory: built at every load
+        let (plain, plain_sc, hit) = fp8_through_cache(None, "D0_W_up", &src, n, k, None);
+        assert!(!hit && matches!(plain, Fp8Codes::Built(_)) && plain.as_bytes().len() == n * k);
+        // first load: built and stored; later loads: the stored file, mapped
+        let (built, built_sc, hit) = fp8_through_cache(Some(&dir), "D0_W_up", &src, n, k, None);
+        assert!(!hit && matches!(built, Fp8Codes::Built(_)));
+        assert_eq!((built.as_bytes(), &built_sc), (plain.as_bytes(), &plain_sc));
+        let heads = heads_as_uploaded(&src, 1000);
+        for h in [None, Some(&heads)] {
+            let (codes, sc, hit) = fp8_through_cache(Some(&dir), "D0_W_up", &src, n, k, h);
+            assert!(hit && matches!(codes, Fp8Codes::Mapped(_)));
+            assert_eq!((codes.as_bytes(), &sc), (plain.as_bytes(), &plain_sc));
+        }
+        // the mapped codes are the file the plain reader returns, under the key read from `src`
+        let key = fp8_cache_key("D0_W_up", &src, n, k, None);
+        let (read, read_sc) = crate::fp8::cache_load_fp8(&dir, &key, n, k).unwrap().unwrap();
+        assert_eq!((&read[..], &read_sc), (plain.as_bytes(), &plain_sc));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        // another matrix under the same name has its own entry
+        let mut other = src.clone();
+        other[1] ^= 0x40;
+        let (_, _, hit) = fp8_through_cache(Some(&dir), "D0_W_up", &other, n, k, None);
+        assert!(!hit);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4);
+        // a file too small to map is still read
+        let tiny: Vec<u8> = [1.0f32, -2.0, 0.5].iter().flat_map(|&x| f32_to_bf16_rne(x).to_le_bytes()).collect();
+        let (t0, t0_sc, hit) = fp8_through_cache(Some(&dir), "tiny", &tiny, 1, 3, None);
+        assert!(!hit);
+        let (t1, t1_sc, hit) = fp8_through_cache(Some(&dir), "tiny", &tiny, 1, 3, None);
+        assert!(hit && matches!(t1, Fp8Codes::Built(_)));
+        assert_eq!((t1.as_bytes(), &t1_sc), (t0.as_bytes(), &t0_sc));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_serial_tables_are_mapped_and_split_where_the_built_ones_are() {
+        let dir = std::env::temp_dir().join(format!("gaudium-dstab-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tg, tsv): (Vec<u8>, Vec<u8>) = ((0..40u8).collect(), (100..180u8).collect());
+        let built = SerialTables::built(tg.clone(), tsv.clone());
+        assert_eq!((built.tg(), built.tsv()), (&tg[..], &tsv[..]));
+        // the file as a load stores it
+        let path = dir.join("dspine-tables-test.bin");
+        std::fs::write(&path, [&tg[..], &tsv[..]].concat()).unwrap();
+        let cached = SerialTables::cached(&path, tg.len(), tsv.len()).expect("cached");
+        assert!(cached.map.is_some());
+        assert_eq!((cached.tg(), cached.tsv()), (&tg[..], &tsv[..]));
+        // a file of another size (other dimensions, a short write) is not the tables
+        assert!(SerialTables::cached(&path, tg.len(), tsv.len() + 1).is_none());
+        assert!(SerialTables::cached(&path, tg.len() - 1, tsv.len()).is_none());
+        // a file too small to map is read
+        std::fs::write(&path, [1u8, 2, 3]).unwrap();
+        let small = SerialTables::cached(&path, 1, 2).expect("read");
+        assert!(small.map.is_none());
+        assert_eq!((small.tg(), small.tsv()), (&[1u8][..], &[2u8, 3][..]));
+        assert!(SerialTables::cached(&path, 2, 2).is_none());
+        assert!(SerialTables::cached(&dir.join("absent.bin"), tg.len(), tsv.len()).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_full_vocabulary_readout_reads_the_matrix_itself_and_a_subset_a_copy() {
+        let mut spec = target_27b();
+        spec.vocab = 1024;
+        let row = 6usize;
+        let full: Vec<u8> = (0..spec.vocab as usize * row).map(|i| (i * 7 % 251) as u8).collect();
+        let gathered = |ids: &[i32]| -> Vec<u8> {
+            let mut dst = Vec::with_capacity(ids.len() * row);
+            for &id in ids {
+                let o = id as usize * row;
+                dst.extend_from_slice(&full[o..o + row]);
+            }
+            dst
+        };
+        for (bad, size) in [(-1, row), (1024, row), (0, 0), (0, row + 1)] {
+            assert!(draft_rows_of(Cow::Borrowed(&full[..]), &[bad], size).is_err());
+        }
+        let rows_of = |ids: &[i32]| draft_rows_of(Cow::Borrowed(&full[..]), ids, row).unwrap();
+        // every row in id order (control tokens far below the end, or none): the matrix itself
+        for eos in [vec![], vec![7], vec![500, 600], vec![896]] {
+            spec.eos_token_ids = eos.clone();
+            let ids = super::super::mtp::draft_vocab_ids(&spec, spec.vocab);
+            assert_eq!(ids, (0..1024).collect::<Vec<i32>>(), "{eos:?}");
+            let rows = rows_of(&ids);
+            assert!(matches!(rows, Cow::Borrowed(_)));
+            assert_eq!((rows.as_ptr(), rows.len()), (full.as_ptr(), full.len()));
+        }
+        // a control block that would run past the last id repeats the last row: a copy
+        spec.eos_token_ids = vec![1000];
+        let ids = super::super::mtp::draft_vocab_ids(&spec, spec.vocab);
+        assert_eq!((ids[895], ids[896], ids[1023]), (895, 1000, 1023));
+        assert_eq!(ids.iter().filter(|&&i| i == 1023).count(), 105);
+        let rows = rows_of(&ids);
+        assert!(matches!(rows, Cow::Owned(_)));
+        assert_eq!(rows, gathered(&ids));
+        // a subset (lowest ids, then the control block), a prefix, one row out of place
+        spec.eos_token_ids = vec![900];
+        let sub = super::super::mtp::draft_vocab_ids(&spec, 512);
+        assert_eq!((sub.len(), sub[383], sub[384]), (512, 383, 900));
+        let prefix: Vec<i32> = (0..512).collect();
+        let mut swapped: Vec<i32> = (0..1024).collect();
+        swapped.swap(1022, 1023);
+        for ids in [&sub, &prefix, &swapped] {
+            let rows = rows_of(ids);
+            assert!(matches!(rows, Cow::Owned(_)));
+            assert_eq!(rows, gathered(ids));
+        }
+        // an owned matrix (produced on read) is handed on, not copied
+        let rows = draft_rows_of(Cow::Owned(full.clone()), &(0..1024).collect::<Vec<i32>>(), row)
+            .unwrap();
+        assert!(matches!(rows, Cow::Owned(_)));
+        assert_eq!(rows, full);
     }
 
     #[test]
