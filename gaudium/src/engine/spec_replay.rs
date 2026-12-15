@@ -203,7 +203,8 @@ pub(super) fn append_linear_layer_replay(
 /// on its own rows, its lane's single states, update buffers and first-step cursor (`spfx[j]`
 /// names them, `rp_first[j]` is the lane's cursor tensor); every slot's conv prep and gate, then
 /// every slot's recurrence, then the output norm and gate of every row at once. `slots[j]` = the
-/// previous step's accepted row of slot `j`, `cursors[j]` its cursor.
+/// previous step's accepted row of slot `j`, `cursors[j]` its cursor. In a pair with a
+/// plain slot, only the first slot has replay inputs. The last row uses the K=0 state.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_gdn_replay_slots(
     gb: &mut GraphBuilder,
@@ -235,14 +236,19 @@ pub(crate) fn append_gdn_replay_slots(
     let qkvzs = split_bf16(gb, qkvz, spec.gdn_qkvz_dim(), "qkvz");
     let bas = split_bf16(gb, ba, spec.gdn_ba_dim(), "ba");
 
-    // 1. every slot's conv prep and gate (the key rows and the decays are the lane's update
+    // TODO(rusty-bends-overhaul): the only non-replay suffix is one K=0 row in slot 1.
+    let paired = slots.len() != widths.len();
+    assert!(!paired || (slots.len() == 1 && matches!(widths, [v, 1] if *v > 1)));
+    let replay_rows = &widths[..slots.len()];
+
+    // 1. each replay slot's conv prep and gate (the key rows and the decays are the lane's update
     // buffers of this step)
     let conv_w = gb.get_or_add_persistent_tensor(format!("{wpfx}conv_w"), f32t, &[qkv, 4]);
     let conv_b = gb.get_or_add_persistent_tensor(format!("{wpfx}conv_b"), f32t, &[qkv]);
     let a_log = gb.get_or_add_persistent_tensor(format!("{wpfx}A_log"), f32t, &[hvp]);
     let dt_bias = gb.get_or_add_persistent_tensor(format!("{wpfx}dt_bias"), f32t, &[hvp]);
     let mut rows_s = Vec::with_capacity(widths.len());
-    for (j, &t) in widths.iter().enumerate() {
+    for (j, &t) in replay_rows.iter().enumerate() {
         let sp = &spfx[j];
         let cs_in = gb.add_persistent_tensor(format!("{sp}cs_in"), f32t, &[qkv, 3, ns]);
         let cs_out = gb.add_persistent_tensor(format!("{sp}cs_out"), f32t, &[qkv, 3]);
@@ -269,10 +275,10 @@ pub(crate) fn append_gdn_replay_slots(
         rows_s.push((q, k, v, eg, beta));
     }
 
-    // 2. every slot's recurrence: the previous step's accepted rows replayed onto the state it
+    // 2. each replay slot's recurrence: the previous step's accepted rows replayed onto the state it
     // started from, then this step's rows
     let mut os = Vec::with_capacity(widths.len());
-    for (j, &t) in widths.iter().enumerate() {
+    for (j, &t) in replay_rows.iter().enumerate() {
         let sp = &spfx[j];
         let (q, k, v, eg, beta) = rows_s[j];
         let s_in = gb.add_persistent_tensor(format!("{sp}S_in"), f32t, &[64, 256, hv]);
@@ -290,6 +296,13 @@ pub(crate) fn append_gdn_replay_slots(
             &u32_params(&[0u32]),
         );
         os.push(o);
+    }
+
+    if paired {
+        // Write the plain slot's next state, then normalise all rows together. This
+        // retains the calibrated FP8 cast site of the existing output projection.
+        let zero = gb.get_or_add_persistent_tensor("zero_slot", SynDataType::Int32, &[1]);
+        os.push(append_gdn_recurrence(gb, spec, qkvzs[1], bas[1], zero, wpfx, &spfx[1], 1));
     }
 
     // 3. the output norm and gate of every row

@@ -15,6 +15,10 @@
 //! Every slot runs exactly the nodes of the single-stream step on its own rows (same shapes, same
 //! kernels): its tokens are the verify argmax (or sampled) chain of its own request, so each
 //! stream equals its single-stream `K = 0` stream whatever the drafts are.
+//!
+//! In a DSpine pair with one plain request the last slot has just one row. It shares the
+//! projections with the verify rows but keeps the plain step's own state transition. Only
+//! the first slot feeds the accept node and the drafter.
 
 use super::*;
 use crate::engine::qwen3::lanes_rt::slot_pfx;
@@ -148,6 +152,11 @@ pub fn build_batched_spec_step_graph_with_rope(
         gb.record_kernel_elf_hash(k, h);
     }
     let b = ts.len() as u64;
+    // TODO(rusty-bends-overhaul): only slot 0 in [verify rows, 1] owns speculative state.
+    let paired = matches!(draft, LaneDraft::DSpine(_))
+        && gdn_replay
+        && matches!(ts, [verify, 1] if *verify > 1);
+    let speculative = if paired { 1 } else { b };
     let t_max = ts.iter().copied().max().unwrap_or(1);
     let hid = spec.hidden;
     let rows = dspine::packed_rows(ts);
@@ -187,12 +196,12 @@ pub fn build_batched_spec_step_graph_with_rope(
             gb.add_persistent_tensor(format!("{}cursor", slot_pfx(j)), SynDataType::Int32, &[1])
         })
         .collect();
-    let a_in: Vec<TensorId> = (0..b)
+    let a_in: Vec<TensorId> = (0..speculative)
         .map(|j| gb.add_persistent_tensor(format!("{}a_in", slot_pfx(j)), SynDataType::Int32, &[1]))
         .collect();
     // replay form: per slot, its lane's first-step cursor (the first step replays nothing)
     let rp_first: Vec<TensorId> = if gdn_replay {
-        (0..b)
+        (0..speculative)
             .map(|j| gb.add_persistent_tensor(format!("{}rp_first", slot_pfx(j)), SynDataType::Int32, &[1]))
             .collect()
     } else {
@@ -308,8 +317,8 @@ pub fn build_batched_spec_step_graph_with_rope(
     // the chain tables, at the widest slot's rows (a narrower slot's kernels read their first rows)
     let parent = gb.get_or_add_persistent_tensor("sp_parent", SynDataType::Int32, &[t_max]);
     let depth = gb.get_or_add_persistent_tensor("sp_depth", SynDataType::Int32, &[t_max]);
-    let mut draft_slots = Vec::with_capacity(b as usize);
-    for j in 0..b as usize {
+    let mut draft_slots = Vec::with_capacity(speculative as usize);
+    for j in 0..speculative as usize {
         let sp = slot_pfx(j as u64);
         let a_out = gb.add_persistent_tensor(format!("{sp}a_out"), SynDataType::Int32, &[1]);
         let cursor_out = gb.add_persistent_tensor(format!("{sp}cursor_out"), SynDataType::Int32, &[1]);
@@ -335,7 +344,13 @@ pub fn build_batched_spec_step_graph_with_rope(
     // the drafter over every slot at once: its context pass over all verify rows and the next
     // blocks side by side (each drafter weight read once per step); per slot only its context
     // caches, its block attention and its walk
-    let taps: Vec<TensorId> = draft.taps().iter().map(|&l| layer_out[l]).collect();
+    let taps: Vec<TensorId> = draft.taps().iter().enumerate().map(|(i, &l)| {
+        if paired {
+            split_groups(&mut gb, layer_out[l], SynDataType::Bf16, hid, ts, &format!("pair_tap_{i}"))[0]
+        } else {
+            layer_out[l]
+        }
+    }).collect();
     match draft {
         LaneDraft::DSpine(dc) => dspine::append_step_drafter_slots(
             &mut gb, "", spec, dc, &taps, &draft_slots, depth, lmax, sampled,
@@ -510,6 +525,44 @@ mod tests {
             assert!(two.by_phase(Phase::Other as usize) < 0.001 * two.total());
             // a wider slot writes more checkpoint state than a narrow one
             assert!(st(&sp(&[16, 8])) > st(&two));
+        }
+    }
+
+    #[test]
+    fn dspine_and_plain_slots_keep_separate_state_and_only_verify_drafts_in_slot_zero() {
+        let mut spec = target_27b();
+        spec.fp8_weights = true;
+        let dc = dspine::DSpineCfg::from_json(dspine::tests::CFG_27B).unwrap();
+        let draft = LaneDraft::DSpine(dc);
+        let hashes = [(replay::GDNR_ELF.to_owned(), "r".to_owned())];
+        for width in [8, 16] {
+            for sampled in [false, true] {
+                let g = build_batched_spec_step_graph_with_rope(
+                    &spec, 8192, 1, &[width, 1], 16, &draft, &hashes, sampled, true,
+                );
+                let views = g.node_io_views();
+                let count = |op: &str| views.iter().filter(|n| n.guid == op).count();
+                assert_eq!(count("gaudium_gdn_f32r"), 48);
+                assert_eq!(count("gaudium_gdn_f32"), 48);
+                assert_eq!(count("gaudium_accept_t"), 1);
+                assert_eq!(count("gaudium_ds_score"), 1);
+                assert_eq!(count("gaudium_samp_bmax"), if sampled { 2 } else { 0 });
+                let specs = g.persistent_tensor_specs();
+                let dims = |name: &str| specs.iter().find(|t| t.0 == name).map(|t| t.2.clone());
+                assert_eq!(dims("logits"), Some(vec![spec.vocab, width + 1]));
+                assert_eq!(dims("s1_tokens"), Some(vec![1, 1]));
+                assert_eq!(dims("s0_emitted"), Some(vec![width]));
+                assert_eq!(dims("s1_emitted"), None);
+                assert_eq!(dims("s0_L0_S_base"), Some(vec![64, 256, 48]));
+                assert_eq!(dims("s1_L0_S_out"), Some(vec![64, 256, 48]));
+                assert_eq!(dims("s1_L0_S_base"), None);
+                assert_eq!(dims("s1_a_in"), None);
+                assert_eq!(dims("s1_df_ids_blk"), None);
+                assert_eq!(dims("s1_L0_cs_in"), Some(vec![spec.gdn_qkv_dim(), 3, 1]));
+                assert_eq!(dims("s0_L0_cs_in"), Some(vec![spec.gdn_qkv_dim(), 3, 16]));
+                assert!(dims("s1_rope_c").is_some() && dims("s0_rope_c").is_some());
+                assert_eq!(dims("s1_samp_i").is_some(), sampled);
+            }
         }
     }
 

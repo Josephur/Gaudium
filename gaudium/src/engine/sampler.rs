@@ -23,8 +23,8 @@
 //! ```
 //!
 //! Request parameters are device tensors (`samp_f` f32 `{8}`, `samp_i` i32 `{8}`), so no sampler
-//! setting compiles anything. Greedy requests never run these graphs: they keep the vendor
-//! argmax recipes, unchanged.
+//! setting compiles anything. Greedy-only batches keep the vendor argmax recipes. In a
+//! mixed batch the greedy slots use `F_GREEDY` to get the same picks without noise.
 
 use crate::synapse::ffi::SynDataType;
 use crate::synapse::graph::{GraphBuilder, TensorId};

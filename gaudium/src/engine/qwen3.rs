@@ -1801,13 +1801,10 @@ pub(crate) fn append_linear_proj(
     (qkvz, ba)
 }
 
-/// The recurrence of a Gated DeltaNet layer over `t` rows: the causal conv (its state `cs_in` ->
-/// `cs_out`), the gates, the gated delta rule (state `S_in` -> `S_out`, both read and written at
-/// checkpoint slot `slot`) and the gated norm -> `core {hv * dl, t}`. `wpfx` names the layer's
-/// weights; `spfx` the core's own tensors and nodes (the states among them): the layer's prefix
-/// for one stream, one prefix per lane in a batched step.
+/// The plain DeltaNet state transition, before the output norm and gate. Keeping the
+/// unnormalised rows lets a K=0 slot join the replay slots for their common projection.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn append_gdn_core(
+pub(crate) fn append_gdn_recurrence(
     gb: &mut GraphBuilder,
     spec: &ModelSpec,
     qkvz: TensorId,
@@ -1873,7 +1870,29 @@ pub(crate) fn append_gdn_core(
         &[o, s_out, s_ckpt],
         &zero_flag,
     );
+    o
+}
 
+/// The recurrence of a Gated DeltaNet layer over `t` rows: the causal conv (its state `cs_in` ->
+/// `cs_out`), the gates, the gated delta rule (state `S_in` -> `S_out`, both read and written at
+/// checkpoint slot `slot`) and the gated norm -> `core {hv * dl, t}`. `wpfx` names the layer's
+/// weights; `spfx` the core's own tensors and nodes (the states among them): the layer's prefix
+/// for one stream, one prefix per lane in a batched step.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn append_gdn_core(
+    gb: &mut GraphBuilder,
+    spec: &ModelSpec,
+    qkvz: TensorId,
+    ba: TensorId,
+    slot: TensorId,
+    wpfx: &str,
+    spfx: &str,
+    t: u64,
+) -> TensorId {
+    let hv = spec.gdn_v_heads;
+    let dl = spec.gdn_v_dim;
+    let o = append_gdn_recurrence(gb, spec, qkvz, ba, slot, wpfx, spfx, t);
+    let zero_flag = u32_params(&[0u32]);
     let norm_w =
         gb.get_or_add_persistent_tensor(format!("{wpfx}norm_w"), SynDataType::Float, &[dl]);
     if can_fuse_gdn_post_fp8(gb, spec, spfx, wpfx) {

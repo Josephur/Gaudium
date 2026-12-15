@@ -25,6 +25,8 @@
 //!   verified `ln_slot_fits` before every launch;
 //! - the readout: the argmax per column, or (`g_qwen_sbstep_*`) per slot the on-card sampler
 //!   with that lane's own parameters (`s{j}_samp_f` / `s{j}_samp_i`) at the slot's sequence index.
+//!   One sampled slot selects the sampler graph for the batch. A greedy neighbour uses
+//!   `F_GREEDY` there, with no cuts or noise and the same lowest-id tie break as argmax.
 //!
 //! Exactness: a slot's column goes through the same nodes as the single-stream step's one column;
 //! what has to hold is that a GEMM's result for a column does not depend on how many columns the
@@ -398,6 +400,26 @@ impl LaneFamily {
         }
     }
 
+    /// Keep the pair in the first bucket of a two-lane DSpine deployment. Other
+    /// shapes use the independent launches, including during a chunk transition.
+    fn pairs_plain(&self, n: usize) -> bool {
+        n == 2 && matches!(self, Self::Spec(g)
+            if matches!(g.draft, spec::lanes::LaneDraft::DSpine(_))
+                && matches!(g.narrow, 8 | 16) && matches!(g.wide, 8 | 16)
+                && spec::replay::enabled(&g.hashes))
+    }
+
+    fn planned_rows(&self, n: usize, b: u64, nch: u64) -> Vec<Vec<u64>> {
+        let mut rows = self.slot_rows(b);
+        if b == 2 && nch == 1 && self.pairs_plain(n) {
+            for mut shape in self.slot_rows(1) {
+                shape.push(1);
+                rows.push(shape);
+            }
+        }
+        rows
+    }
+
     /// Is this tensor bound to a slot's lane?
     fn bound(&self, name: &str) -> bool {
         match self {
@@ -583,7 +605,7 @@ fn compile_family_chunks(
     for &samp in families {
         for &nch in buckets {
             for b in 1..=n as u64 {
-                for ts in family.slot_rows(b) {
+                for ts in family.planned_rows(n, b, nch) {
                     let key = (ts, nch, samp);
                     if !eager.iter().any(|(k, _)| k == &key) {
                         keys.push(key);
@@ -877,7 +899,7 @@ fn recipe_keys(
     for &samp in families {
         for &nch in &chunks {
             for b in 1..=n as u64 {
-                for ts in family.slot_rows(b) {
+                for ts in family.planned_rows(n, b, nch) {
                     keys.push((ts, nch, samp));
                 }
             }
@@ -1170,6 +1192,9 @@ impl WidthCosts {
 #[derive(Debug, Default)]
 struct StepTiming {
     launches: u64,
+    paired: u64,
+    paired_16: u64,
+    pair_fallbacks: u64,
     /// Before the launch: the slot table, the recipe and its prepared bindings, the inputs.
     before_ms: f64,
     /// From the launch to the end of its sync: the device.
@@ -1205,8 +1230,16 @@ impl StepTiming {
         let n = self.launches;
         let line = (n > 0).then(|| {
             let per = |ms: f64| ms / n as f64;
+            let pairs = if self.paired + self.pair_fallbacks > 0 {
+                format!(
+                    ", {} shared DSpine and K=0 launches ({} at 8 rows, {} at 16 rows, {} rounds run separately)",
+                    self.paired, self.paired - self.paired_16, self.paired_16, self.pair_fallbacks
+                )
+            } else {
+                String::new()
+            };
             format!(
-                "[gaudium] lanes: {n} batched launches: per launch {:.2} ms before the launch, {:.2} ms on the device, {:.2} ms reading back, {:.2} ms between launches",
+                "[gaudium] lanes: {n} batched launches: per launch {:.2} ms before the launch, {:.2} ms on the device, {:.2} ms reading back, {:.2} ms between launches{pairs}",
                 per(self.before_ms),
                 per(self.device_ms),
                 per(self.after_ms),
@@ -1934,6 +1967,21 @@ fn k0_on_card_sampled(sampled: bool, host_picked: bool) -> bool {
     crate::core::lanes::k0_on_card_sampled(sampled, host_picked)
 }
 
+/// A lane can join a sampled batch at any step. Reinstall its parameters at admission even
+/// after a sampled request gave the lane back. A host pick replaces the device's token.
+// TODO(rusty-bends-overhaul): a greedy slot retains neither noise nor a coupled walk on reuse.
+fn lane_sampler_params(
+    params: &Qwen3GenParams,
+    host_picked: bool,
+    vocab: u64,
+) -> crate::sampler::DevSampleParams {
+    if host_picked {
+        crate::sampler::SampleParams::default().to_dev(vocab)
+    } else {
+        samp_rt::dev_params(params, vocab)
+    }
+}
+
 /// Resolves whether a prefill failure (`run_prefill`, `commit_host_picked`, or `lp_rt::row_now`)
 /// or a `K = 0` decode host-pick failure (`k0_group_step`) aborts the lane session
 /// (`ends_session == true`) or stays local to failing and releasing only that lane (`false`),
@@ -2049,14 +2097,15 @@ fn start_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
             return Ok(None);
         }
     }
-    // the lane's sampler parameters, read by its slot of an on-card sampled step
-    if k0_on_card_sampled(sampled, host_picked) {
+    // The only lane allowed to use these buffers is the one being admitted. Prepared
+    // launches bind them by lane even when the width policy changes slot order.
+    if eng.lanes.as_ref().is_some_and(|rt| if uses_spec { rt.sampled } else { rt.k0_sampled }) {
         if eng.dev.is_undrained() || eng.stage_io.len() < 96 {
             let msg = "qwen3 lanes: device or staging buffer unavailable after an unconfirmed drain".to_string();
             fail(eng, &mut out, msg.clone(), None);
             return Err(msg);
         }
-        let d = samp_rt::dev_params(&params, eng.spec.vocab);
+        let d = lane_sampler_params(&params, host_picked, eng.spec.vocab);
         let (af, ai) = eng.lanes.as_ref().expect("lanes").samp_bufs[lane];
         let buf = eng.stage_io.as_mut_slice();
         for (i, v) in d.f.iter().enumerate() {
@@ -2548,6 +2597,10 @@ fn prepare(
     let per_lane_rope = rt.per_lane_rope();
     let (family, recipes, _) = rt.step_tables(use_spec);
     let spec_family = matches!(family, LaneFamily::Spec(_));
+    let paired = spec_family && matches!(key.0.as_slice(), [t, 1] if *t > 1);
+    if paired && (!family.pairs_plain(rt.n) || key.1 != 1 || lanes.len() != 2 || lanes[0] == lanes[1]) {
+        return Err("invalid DSpine and K=0 slot assignment".into());
+    }
     let replay = matches!(family, LaneFamily::Spec(g) if spec::replay::enabled(&g.hashes));
     for (j, (&lane, &p)) in lanes.iter().zip(parities).enumerate() {
         let sp = slot_pfx(j as u64);
@@ -2572,7 +2625,7 @@ fn prepare(
         for (name, &(addr, _)) in kv {
             pool.insert(format!("{sp}{name}"), addr);
         }
-        if spec_family {
+        if spec_family && !(paired && j == 1) {
             // the lane's step buffers alternate by parity: read `p`, write `q`
             let own = |name: &str| -> u64 {
                 if rt.active == lane {
@@ -2640,6 +2693,11 @@ fn prepare(
                 }
             }
         } else {
+            if paired {
+                // TODO(rusty-bends-overhaul): exactly one plain slot owns this scalar I/O.
+                pool.insert(format!("{sp}ids"), rt.io_ids);
+                pool.insert(format!("{sp}tokens"), rt.io_tokens);
+            }
             pool.insert(format!("{sp}cursor"), rt.io_cursor[j]);
             for (&l, st) in gdn {
                 pool.insert(format!("{sp}L{l}_S_in"), st.s[p]);
@@ -2665,8 +2723,8 @@ fn prepare(
     Ok(())
 }
 
-/// One batched `K = 0` step of `lanes` (all of one readout kind): every lane's next token from
-/// the card (`argmax` or on-card sampler), and the launch as the step taps counted it.
+/// One batched `K = 0` step of `lanes`. A sampled launch can also carry greedy lanes.
+/// Returns the card's next tokens and the launch as the step taps counted it.
 fn step(
     eng: &mut Qwen3Engine,
     lanes: &[usize],
@@ -2802,7 +2860,24 @@ fn k0_group_step(
     k0_sampled: bool,
 ) -> Result<(), String> {
     let (toks, tl) = step(eng, group, runs, k0_sampled)?;
-    let b = group.len() as u64;
+    let (taps, _) = land_k0(eng, runs, group, toks, 0)?;
+    ins_rt::step_slots(eng, ins_rt::Path::Batched, tl, &taps, &slot_pfx)
+}
+
+/// The K=0 rows are at the end of the packed logit matrix. A regular K=0 launch
+/// has no preceding rows. Host penalties and logprobs use the original BF16 row.
+fn land_k0(
+    eng: &mut Qwen3Engine,
+    runs: &mut [Option<Run>],
+    group: &[usize],
+    toks: Vec<i32>,
+    preceding: u64,
+) -> Result<(Vec<ins_rt::SlotStep>, u64), String> {
+    if group.len() != toks.len() {
+        return Err("K=0 readout must return one token per plain slot".into());
+    }
+    let b = group.len() as u64 + preceding;
+    let mut committed = 0;
     let vocab = eng.spec.vocab;
     let mut logits_base: Option<u64> = None;
     // step taps: each slot's one row, reported once every slot's token is known
@@ -2832,8 +2907,9 @@ fn k0_group_step(
             continue;
         }
         let picked = if slot_needs_host_pick(host_picked, want_logprobs) {
-            let (off, vocab_bytes) = logits_col_span(j as u64, b, vocab).ok_or_else(|| {
-                format!("batched step: logits column {j}/{b} (vocab {vocab}) out of bounds")
+            let row = preceding + j as u64;
+            let (off, vocab_bytes) = logits_col_span(row, b, vocab).ok_or_else(|| {
+                format!("batched step: logits column {row}/{b} (vocab {vocab}) out of bounds")
             })?;
             let base = match logits_base {
                 Some(addr) => addr,
@@ -2888,6 +2964,7 @@ fn k0_group_step(
                 }
                 // step taps: the slot's row, if its token was handed over
                 let now = run.generated.len();
+                committed += u64::from(now > handing.had);
                 if ins_rt::reads(eng, lane) {
                     taps[j].out = handing.out(now, &[tok]);
                 }
@@ -2925,7 +3002,7 @@ fn k0_group_step(
             }
         }
     }
-    ins_rt::step_slots(eng, ins_rt::Path::Batched, tl, &taps, &slot_pfx)
+    Ok((taps, committed))
 }
 
 /// Before every batched launch: the device-trace windows of `--profile-steps` (by the count of
@@ -2980,8 +3057,8 @@ fn lane_traffic(eng: &Qwen3Engine, key: &StepKey, use_spec: bool) -> crate::live
     crate::engine::qwen3_traffic::lane_step(&eng.spec, &gb, &key.0, key.1)
 }
 
-/// Launches a batched speculative step of `lanes` (`(lane, rows)`, widest first; all of one
-/// readout kind) whose slots read state parity `parities[j]` at a cursor of at most
+/// Launches a batched speculative step of `lanes` (`(lane, rows)`, widest first, optional
+/// plain slot last) whose slots read state parity `parities[j]` at a cursor of at most
 /// `cursors[j]` (the slot table is checked for those rows).
 fn spec_launch(
     eng: &mut Qwen3Engine,
@@ -3092,8 +3169,14 @@ fn spec_collect(eng: &mut Qwen3Engine, l: &LaneLaunch) -> Result<Vec<Vec<i32>>, 
         }
     }
     let synced = Instant::now();
+    let paired = matches!(l.lanes.as_slice(), [(_, t), (_, 1)] if *t > 1);
     let mut out = Vec::with_capacity(l.lanes.len());
     for (&(lane, t), &p) in l.lanes.iter().zip(&l.parities) {
+        if paired && t == 1 {
+            let addr = eng.lanes.as_ref().expect("lanes").io_tokens;
+            out.push(spec::read_i32s(eng, addr, 1)?);
+            continue;
+        }
         let name = format!("sp_emit{p}");
         let addr = {
             let rt = eng.lanes.as_ref().expect("lanes");
@@ -3107,6 +3190,12 @@ fn spec_collect(eng: &mut Qwen3Engine, l: &LaneLaunch) -> Result<Vec<Vec<i32>>, 
     }
     let rt = eng.lanes.as_mut().expect("lanes");
     rt.timing.end(l.t0, l.launched, synced);
+    // This step only ran one drafter, so it cannot train the two-drafter cost model.
+    if paired {
+        rt.timing.paired += 1;
+        rt.timing.paired_16 += u64::from(l.lanes[0].1 == 16);
+        return Ok(out);
+    }
     // the launch's own device time, for the lanes' width choices
     if let Some((a, b)) = rt.events.get(l.event) {
         if let Ok(ns) = crate::synapse::device::DeviceEvent::elapsed_ns(a, b) {
@@ -3127,7 +3216,74 @@ fn spec_collect(eng: &mut Qwen3Engine, l: &LaneLaunch) -> Result<Vec<Vec<i32>>, 
     Ok(out)
 }
 
-/// One step of the speculative lanes `group` (all of one readout kind), and the next one queued
+/// TODO(rusty-bends-overhaul): both write ranges fit their own lane and the one-chunk recipe.
+fn pair_fits(verify: u64, rows: u64, plain: u64, max_ctx: u64, chunks: u64) -> bool {
+    matches!(rows, 8 | 16)
+        && verify < KV_CHUNK && plain < KV_CHUNK
+        && spec_batched(verify, rows, max_ctx) && plain < max_ctx
+        && slot_fits(verify, rows, 1, KV_CHUNK, chunks)
+        && slot_fits(plain, 1, 1, KV_CHUNK, chunks)
+}
+
+/// One DSpine request and one K=0 request. The previous launch has already landed.
+/// Always collect this step before staging the next plain token, including a host pick.
+fn pair_step(
+    eng: &mut Qwen3Engine,
+    runs: &mut [Option<Run>],
+    s: usize,
+    k: usize,
+) -> Result<bool, String> {
+    let rt = eng.lanes.as_ref().expect("lanes");
+    let verify = runs[s].as_ref().expect("decoding speculative lane");
+    let plain = runs[k].as_ref().expect("decoding K=0 lane");
+    let sampled = verify.sampled || k0_on_card_sampled(plain.sampled, plain.host_picked);
+    if !rt.family.pairs_plain(rt.n) {
+        return Ok(false);
+    }
+    let fits = |rows| pair_fits(verify.cursor, rows, plain.cursor, eng.max_ctx, eng.max_chunks);
+    if (sampled && !(rt.sampled && rt.k0_sampled)) || !fits(rt.family.rows().0) {
+        eng.lanes.as_mut().expect("lanes").timing.pair_fallbacks += 1;
+        return Ok(false);
+    }
+    let rows = lane_rows_of(eng, &[s], runs, sampled, &|_| verify.cursor)[0].1;
+    if !fits(rows) {
+        eng.lanes.as_mut().expect("lanes").timing.pair_fallbacks += 1;
+        return Ok(false);
+    }
+    let cursors = [verify.cursor, plain.cursor];
+    let parities = [verify.parity, plain.parity];
+    let off = crate::core::lanes::stage_cursor(2, 1) as usize;
+    let buf = eng.stage_io.as_mut_slice();
+    if off < 4 || off + 4 > buf.len() {
+        return Err("paired step: insufficient cursor staging space".into());
+    }
+    buf[..4].copy_from_slice(&plain.cur_tok.to_le_bytes());
+    buf[off..off + 4].copy_from_slice(&(plain.cursor as i32).to_le_bytes());
+    eng.dev.copy_h2d_pinned_batch_sync(&eng.stage_io, &[(0, 4, rt.io_ids), (off, 4, rt.io_cursor[1])])
+        .map_err(|e| format!("write paired K=0 token and cursor: {e}"))?;
+    let launch = spec_launch(eng, &[(s, rows), (k, 1)], &cursors, &parities, sampled)?;
+    let out = spec_collect(eng, &launch)?;
+    let before = tap_before(eng, runs, s);
+    let (mut taps, committed) = land_k0(eng, runs, &[k], out[1].clone(), rows)?;
+    apply_spec(eng, runs, vec![(s, rows, out[0].clone())], Some(&launch.key()), committed)?;
+    taps.insert(0, ins_rt::SlotStep {
+        lane: s,
+        trows: rows,
+        out: tap_after(runs, s, before, &out[0]),
+    });
+    ins_rt::step_slots(eng, ins_rt::Path::Batched, launch.tl, &taps, &slot_pfx)?;
+    Ok(true)
+}
+
+/// Every verify row can yield one token. When every lane could finish inside the launch
+/// already in flight, collect it first to avoid running a whole extra trunk and drafter.
+/// This only defers a launch. A short acceptance continues from the collected state.
+// TODO(rusty-bends-overhaul): a hold changes only launch order and cannot end a request.
+fn another_step_needed(mut slots: impl Iterator<Item = (u64, u64)>) -> bool {
+    slots.any(|(remaining, rows)| remaining > rows)
+}
+
+/// One step of the speculative lanes `group` (one readout graph), and the next one queued
 /// ahead of it when the verified rule allows (`waiting`: a request waits for a lane; `one_group`:
 /// the group is every decoding lane): a launch queued in the previous call (`ahead`) is this step
 /// when it has exactly this group's lanes. A lane whose request ended in a step drops the step queued
@@ -3158,9 +3314,13 @@ fn spec_group_step(
             .iter()
             .map(|&(l, t)| (l, runs[l].as_ref().expect("a decoding lane runs").cursor + t))
             .collect();
-        let next = if crate::core::lanes::queue_ahead(
+        let need_next = another_step_needed(a.lanes.iter().map(|&(l, t)| {
+            (runs[l].as_ref().expect("a decoding lane runs").budget.remaining(), t)
+        }));
+        let next = if need_next && crate::core::lanes::queue_ahead(
             waiting,
-            one_group && lanes_a == lanes_g,
+            // Land a pending launch on its original readout before changing recipes.
+            one_group && lanes_a == lanes_g && a.sampled == sampled,
             bound.values().all(|&c| spec_batched(c, narrow, max_ctx)),
         ) {
             let lanes = a.lanes.iter().map(|&(l, _)| l).collect::<Vec<_>>();
@@ -3184,6 +3344,7 @@ fn spec_group_step(
             runs,
             a.lanes.iter().zip(&em).map(|(&(l, t), e)| (l, t, e.clone())).collect(),
             Some(&a.key()),
+            0,
         )?;
         report_spec(eng, runs, &a, &em, &before)?;
         if let Some(b) = next {
@@ -3199,7 +3360,7 @@ fn spec_group_step(
                     .filter(|((l, _), _)| runs[*l].as_ref().is_some_and(|r| !r.done()))
                     .map(|(&(l, t), e)| (l, t, e.clone()))
                     .collect();
-                apply_spec(eng, runs, live, Some(&b.key()))?;
+                apply_spec(eng, runs, live, Some(&b.key()), 0)?;
                 report_spec(eng, runs, &b, &em, &before)?;
             } else {
                 *ahead = Some(b);
@@ -3242,7 +3403,7 @@ fn spec_group_step(
         emitted.push((lane, 1, em.clone()));
         singles.push((lane, tl, before, em));
     }
-    apply_spec(eng, runs, emitted, launched.as_ref().map(|(a, _, _)| a.key()).as_ref())?;
+    apply_spec(eng, runs, emitted, launched.as_ref().map(|(a, _, _)| a.key()).as_ref(), 0)?;
     // step taps: reported once the lanes have taken the tokens
     if let Some((a, em, before)) = &launched {
         report_spec(eng, runs, a, em, before)?;
@@ -3264,9 +3425,10 @@ fn apply_spec(
     runs: &mut [Option<Run>],
     emitted: Vec<(usize, u64, Vec<i32>)>,
     launched: Option<&StepKey>,
+    plain_emitted: u64,
 ) -> Result<(), String> {
     // the launch's totals over its lanes, for the live record (report-only)
-    let (mut live_emitted, mut live_drafted, mut live_kept, mut landed) = (0u64, 0u64, 0u64, false);
+    let (mut live_emitted, mut live_drafted, mut live_kept, mut landed) = (plain_emitted, 0u64, 0u64, false);
     for (lane, rows, em) in emitted {
         landed = true;
         let run = runs[lane].as_mut().expect("a decoding lane runs");
@@ -3603,7 +3765,7 @@ fn serve_loop(
                     .filter(|((l, _), _)| runs[*l].as_ref().is_some_and(|r| !r.done()))
                     .map(|(&(l, t), e)| (l, t, e.clone()))
                     .collect();
-                apply_spec(eng, runs, live, Some(&a.key()))?;
+                apply_spec(eng, runs, live, Some(&a.key()), 0)?;
                 report_spec(eng, runs, &a, &em, &before)?;
             }
         }
@@ -3615,37 +3777,25 @@ fn serve_loop(
             .copied()
             .filter(|&l| runs[l].as_ref().is_some_and(|r| !r.done()))
             .collect();
-        for sampled in [false, true] {
-            let group: Vec<usize> = spec_live
-                .iter()
-                .copied()
-                .filter(|&l| runs[l].as_ref().is_some_and(|r| r.sampled == sampled))
-                .collect();
-            if group.is_empty() {
-                continue;
-            }
-            // the next step may be queued ahead while this one runs (its inputs are on the
-            // device already): one group of speculative lanes, no K=0 lanes, nothing waiting
-            let one_group = k0_batch.is_empty() && spec_live.len() == group.len();
-            // (each launch that lands reports its own tokens to the live record: `apply_spec`)
-            spec_group_step(eng, runs, &group, sampled, waiting, one_group, &mut ahead)?;
+        let paired = match (spec_live.as_slice(), k0_batch.as_slice()) {
+            ([s], [k]) if ahead.is_none() => pair_step(eng, runs, *s, *k)?,
+            _ => false,
+        };
+        if !paired && !spec_live.is_empty() {
+            // The sampled graph reads independent flags per slot. DSpine's coupled walk
+            // also falls back to its ordinary greedy walk when F_COUPLED is clear.
+            let sampled = spec_live.iter().any(|&l| runs[l].as_ref().is_some_and(|r| r.sampled));
+            spec_group_step(eng, runs, &spec_live, sampled, waiting, k0_batch.is_empty(), &mut ahead)?;
+        }
+        if !spec_live.is_empty() {
             report_steps(runs);
         }
-        for k0_sampled in [false, true] {
-            let group: Vec<usize> = k0_batch
-                .iter()
-                .copied()
-                .filter(|&l| {
-                    runs[l]
-                        .as_ref()
-                        .is_some_and(|r| k0_on_card_sampled(r.sampled, r.host_picked) == k0_sampled && !r.done())
-                })
-                .collect();
-            if group.is_empty() {
-                continue;
-            }
-            k0_group_step(eng, runs, &group, k0_sampled)?;
-            eng.live.step(group.len() as u64, 0, 0);
+        if !paired && !k0_batch.is_empty() {
+            let sampled = k0_batch.iter().any(|&l| {
+                runs[l].as_ref().is_some_and(|r| k0_on_card_sampled(r.sampled, r.host_picked))
+            });
+            k0_group_step(eng, runs, &k0_batch, sampled)?;
+            eng.live.step(k0_batch.len() as u64, 0, 0);
             report_steps(runs);
         }
 
@@ -3673,6 +3823,91 @@ mod tests {
     use super::*;
 
     use crate::verified::LaneState;
+
+    #[test]
+    fn collect_before_issuing_a_discardable_final_step() {
+        for rows in [2, 4, 8, 16] {
+            for left in 1..=rows {
+                assert!(!another_step_needed([(left, rows)].into_iter()));
+                assert!(!another_step_needed([(left, rows), (8, 8)].into_iter()));
+            }
+            // A partial acceptance leaves a live request. The budget test alone never
+            // marks it done and a second lane can still keep the pipeline occupied.
+            assert!(another_step_needed([(1, rows), (rows + 1, rows)].into_iter()));
+            assert!(another_step_needed([(rows + 1, rows), (1, rows)].into_iter()));
+        }
+    }
+
+    #[test]
+    fn mixed_readout_resets_noise_and_coupling_on_lane_reuse() {
+        use crate::sampler::{F_COUPLED, F_GREEDY};
+        let mut p = Qwen3GenParams {
+            temperature: 0.7, coupled: true, top_k: 50, top_p: 0.95, seed: 12345, ..Default::default()
+        };
+        let sampled = lane_sampler_params(&p, false, 248_320);
+        assert_ne!(sampled.i[3] & F_COUPLED, 0);
+        assert_eq!(sampled.i[3] & F_GREEDY, 0);
+        assert_eq!(sampled.i[1], 12345);
+        // A host pick keeps its original settings on the host. Its device token is discarded.
+        assert_eq!(lane_sampler_params(&p, true, 248_320).i[3], F_GREEDY);
+        p.temperature = 0.0;
+        let greedy = lane_sampler_params(&p, false, 248_320);
+        assert_eq!(greedy.i[3], F_GREEDY);
+        assert_eq!(greedy.i[0], 0);
+    }
+
+    #[test]
+    fn greedy_slots_in_a_sampled_batch_take_the_first_tie_and_keep_the_greedy_walk() {
+        use crate::fp8::f32_to_bf16_rne;
+        use crate::sampler::{ds_cwalk, sample_row, SampleParams};
+        let mut row = vec![f32_to_bf16_rne(-3.0); 4096];
+        for id in [3073, 1024, 127] {
+            row[id] = f32_to_bf16_rne(-0.5);
+        }
+        let scores: Vec<f32> = (0..5 * 16 * 16).map(|i| (i % 5) as f32).collect();
+        let ids: Vec<i32> = (1000..1000 + 6 * 16).collect();
+        let plain = SampleParams::default().to_dev(4096);
+        let walk = ds_cwalk(&scores, &ids, &[1.0; 5], 5, &plain, 0);
+        for seed in [0, 111, u64::MAX] {
+            let p = Qwen3GenParams {
+                seed, coupled: true, temperature: 0.0, draft_trunc: true, top_k: 20,
+                top_p: 0.8, min_p: 0.05, ..Default::default()
+            };
+            let greedy = lane_sampler_params(&p, false, 4096);
+            for pos in [0, 1, 262_000] {
+                for search in [false, true] {
+                    assert_eq!(sample_row(&row, &greedy, 0, pos, search).token, 127);
+                }
+                assert_eq!(ds_cwalk(&scores, &ids, &[1.0; 5], 5, &greedy, pos), walk);
+            }
+        }
+    }
+
+    #[test]
+    fn sampled_dspine_reads_only_the_assigned_slots_sampler_parameters() {
+        use spec::dspine::{tests::CFG_27B, DSpineCfg};
+        let draft = spec::lanes::LaneDraft::DSpine(DSpineCfg::from_json(CFG_27B).unwrap());
+        let hashes = [(spec::replay::GDNR_ELF.to_owned(), "test".to_owned())];
+        for ts in [[16, 8], [8, 1]] {
+            let step = spec::lanes::build_batched_spec_step_graph(
+                &qwen38_27b_spec(), 8192, 1, &ts, 16, &draft, &hashes, true,
+            );
+            let views = step.node_io_views();
+            for guid in ["gaudium_samp_gumbel", "gaudium_ds_cwalk"] {
+                let mut used = [0, 0];
+                for node in views.iter().filter(|v| v.guid == guid) {
+                    let mut params = node.inputs.iter().filter(|x| {
+                        x.name.ends_with("samp_f") || x.name.ends_with("samp_i")
+                    }).map(|x| slot_bound(x.name).unwrap().0);
+                    let slot = params.next().expect("per-slot sampler parameters");
+                    assert!(params.all(|s| s == slot));
+                    used[slot] += 1;
+                }
+                let plain = ts[1] == 1 && guid == "gaudium_ds_cwalk";
+                assert_eq!(used, [1, usize::from(!plain)], "{ts:?}, {guid}");
+            }
+        }
+    }
 
     fn lane(state: LaneState, offer: u64, held: u64, kept: &[u64]) -> ForkOffer {
         ForkOffer {
@@ -4294,6 +4529,130 @@ mod tests {
         assert_eq!(logits_col_span(0, 0, vocab), None);
         assert_eq!(logits_col_span(0, batch, 0), None);
         assert_eq!(logits_col_span(0, u64::MAX / 2, 4), None);
+    }
+
+    #[test]
+    fn paired_dspine_honours_chunk_context_and_logit_bounds() {
+        let vocab = 248_320;
+        for rows in [8, 16] {
+            let last = KV_CHUNK - rows;
+            assert!(pair_fits(last, rows, KV_CHUNK - 1, KV_CHUNK, 1));
+            assert!(!pair_fits(last, rows, KV_CHUNK - 1, KV_CHUNK, 0));
+            assert!(!pair_fits(last + 1, rows, 0, 2 * KV_CHUNK, 2));
+            assert!(!pair_fits(0, rows, KV_CHUNK, 2 * KV_CHUNK, 2));
+            assert!(!pair_fits(0, rows, 37, 37, 1));
+            assert!(!pair_fits(1, rows, 0, rows, 1));
+            assert!(!pair_fits(u64::MAX, rows, 0, KV_CHUNK, 1));
+            assert!(!pair_fits(0, rows, u64::MAX, KV_CHUNK, 1));
+            let end = logits_col_span(rows, rows + 1, vocab).unwrap();
+            assert_eq!(end, (rows * vocab * 2, (2 * vocab) as usize));
+            assert_eq!(logits_col_span(rows + 1, rows + 1, vocab), None);
+        }
+        for rows in [0, 1, 2, 4, 32, u64::MAX] {
+            assert!(!pair_fits(0, rows, 0, KV_CHUNK, 1));
+        }
+    }
+
+    #[test]
+    fn paired_dspine_uses_only_storage_in_the_two_lane_plan() {
+        let mut model = qwen38_27b_spec();
+        model.fp8_weights = true;
+        let hashes = vec![(spec::replay::GDNR_ELF.to_owned(), "test".to_owned())];
+        let dc = spec::dspine::DSpineCfg::from_json(spec::dspine::tests::CFG_27B).unwrap();
+        let graph = spec::lanes::SpecLaneGraph {
+            lmax: 8192,
+            ns: 16,
+            narrow: 8,
+            wide: 16,
+            draft: spec::lanes::LaneDraft::DSpine(dc),
+            per_lane_rope: true,
+            hashes: hashes.clone(),
+            samp_hashes: hashes,
+        };
+        let plain = LaneFamily::K0 {
+            hashes: vec![],
+            per_lane_rope: true,
+        };
+        let family = LaneFamily::Spec(graph.clone());
+        assert!(!plain.pairs_plain(2));
+        assert_eq!(family.planned_rows(2, 2, 2), graph.slot_rows(2));
+        assert_eq!(family.planned_rows(4, 2, 1), graph.slot_rows(2));
+        assert_eq!(family.planned_rows(2, 1, 1), graph.slot_rows(1));
+        let mut expected = graph.slot_rows(2);
+        expected.extend([vec![8, 1], vec![16, 1]]);
+        assert_eq!(family.planned_rows(2, 2, 1), expected);
+        let mut no_replay = graph.clone();
+        no_replay.hashes.clear();
+        assert!(!LaneFamily::Spec(no_replay).pairs_plain(2));
+        for width in [2, 4, 8, 16, 32] {
+            let mut fixed = graph.clone();
+            fixed.narrow = width;
+            fixed.wide = width;
+            let shapes = LaneFamily::Spec(fixed).planned_rows(2, 2, 1);
+            assert_eq!(shapes.contains(&vec![width, 1]), matches!(width, 8 | 16));
+        }
+        let (plan, _) = LanePlan::collect_buffers(
+            2, &model, graph.lmax, 2, &family, true, Some((&plain, true)), &is_weight_or_table,
+        );
+        let mut largest = BTreeMap::new();
+        for (fam, ts) in [(&family, vec![16, 16]), (&plain, vec![1, 1])] {
+            let widest = fam.graph(&model, graph.lmax, &(ts, 2, true));
+            for (name, ty, _, bytes) in widest.persistent_tensor_specs() {
+                let entry = largest.entry(name.clone()).or_insert((ty, bytes));
+                assert_eq!(entry.0, ty, "{name}");
+                entry.1 = entry.1.max(bytes);
+            }
+        }
+        for width in [8, 16] {
+            for sampled in [false, true] {
+                let step = family.graph(&model, graph.lmax, &(vec![width, 1], 1, sampled));
+                let plain_step = plain.graph(&model, graph.lmax, &(vec![1, 1], 1, sampled));
+                let normal = family.graph(&model, graph.lmax, &(vec![width, width], 1, sampled));
+                // FP8 scale sites are part of the checkpoint's calibration contract.
+                let sites = |g: &GraphBuilder| g.persistent_tensor_specs().into_iter()
+                    .map(|p| p.0)
+                    .filter(|n| n.ends_with("_cs") || n.ends_with("_sa"))
+                    .collect::<std::collections::BTreeSet<_>>();
+                let original = sites(&normal);
+                assert!(!original.is_empty());
+                assert_eq!(sites(&step), original);
+                // The projection inputs are split out of differently sized GEMMs. The
+                // ordinary lane's recurrent kernels must still see the exact same ABI.
+                let recurrence = |g: &GraphBuilder| {
+                    g.node_io_views().into_iter()
+                        .filter(|n| n.name.starts_with("s1_")
+                            && matches!(n.guid, "gaudium_gdn_prep" | "gaudium_gdn_gate" | "gaudium_gdn_f32"))
+                        .map(|n| {
+                            let shape = n.inputs.iter().chain(&n.outputs)
+                                .map(|x| (x.dims.to_vec(), x.bytes, x.persistent.then(|| x.name.to_owned())))
+                                .collect::<Vec<_>>();
+                            (n.name.to_owned(), (n.guid.to_owned(), g.node_params(n.name).unwrap().to_vec(), n.inputs.len(), shape))
+                        }).collect::<BTreeMap<_, _>>()
+                };
+                let expected = recurrence(&plain_step);
+                assert_eq!(expected.len(), 48 * 3);
+                assert_eq!(recurrence(&step), expected);
+                for (name, ty, _, bytes) in step.persistent_tensor_specs() {
+                    let &(planned_ty, capacity) = largest.get(&name)
+                        .unwrap_or_else(|| panic!("unplanned paired tensor {name}"));
+                    assert_eq!(ty, planned_ty, "{name}");
+                    assert!(bytes <= capacity, "{name} needs {bytes} bytes, planned {capacity}");
+                    if matches!(name.as_str(), "s1_ids" | "s1_tokens") {
+                        assert_eq!(bytes, 4);
+                    } else if name == crate::engine::sampler::SAMP_RSEL {
+                        // The shared readout row selector is zeroed once at engine load.
+                        assert_eq!(bytes, 4);
+                    } else if (name.starts_with("s1_") && slot_bound(&name).is_some())
+                        || (!name.starts_with("s1_") && family.bound(&name))
+                        || is_weight_or_table(&name)
+                    {
+                        continue;
+                    } else {
+                        assert!(plan.get(&name).is_some_and(|&n| n >= bytes), "scratch {name}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
