@@ -482,6 +482,10 @@ per-model activation scales and the corresponding packed weight cache.
 The BF16 target uses a BF16 drafter. Both paths can verify 7 or 15 drafts.
 They share the 4096-position allocation and expose a 3968-token budget.
 The server reserves the rest for the last verification step.
+Direct DSpine verifies host-selected tokens, including constrained JSON,
+tool arguments and sampling penalties. The response reports the DSpine
+method for these requests. Set `gaudium_method` to `"0"` to disable drafting
+for a request.
 
 For a private NIC deployment, stage the Gaudium image alongside stock
 compute firmware. Use a fresh directory separate from the Qwen4 profile.

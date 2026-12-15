@@ -1228,8 +1228,13 @@ impl AppState {
         self.comparison.as_ref().is_some_and(|owner| owner.direct_alias(&self.models[idx].id))
     }
 
-    fn offers_ghosts(&self,idx:usize)->bool{
-        self.cfg.ghost_drafts&&(!self.is_direct(idx)||self.comparison.as_ref().is_some_and(|c|c.preview_alias(&self.models[idx].id)))
+    fn offers_ghosts(&self, idx: usize) -> bool {
+        self.cfg.ghost_drafts
+            && (!self.is_direct(idx)
+                || self
+                    .comparison
+                    .as_ref()
+                    .is_some_and(|c| c.dspine_worker(&self.models[idx].id)))
     }
 
     fn props_json(&self, idx: usize, include_router: bool) -> String {
@@ -6394,10 +6399,17 @@ fn run_prompt(
         );
         return;
     }
+    // Direct DSpine verifies the host's choice against the proposed ID.
+    // Preserve explicit K=0 and the other engines' host-pick fallback.
+    let host_requires_plain = penalised
+        && !state
+            .comparison
+            .as_ref()
+            .is_some_and(|c| c.verifies_host_picks(&m.id));
     let uses_spec = crate::core::lanes::slot_uses_spec_req(
         spec_off,
         drafter.is_some(),
-        penalised,
+        host_requires_plain,
         drafter.is_some_and(|d| d.samples),
         !is_greedy,
         lp_top.is_some(),

@@ -15,9 +15,17 @@ pub(super) enum Comparison {
 }
 
 impl Comparison {
-    pub(super) fn preview_alias(&self,id:&str)->bool{
-        matches!(self,Self::Aliases(routes) if matches!(routes.get(id),Some(aliases::Route::DSpine{..})))
+    pub(super) fn dspine_worker(&self, id: &str) -> bool {
+        matches!(self, Self::Aliases(routes) if matches!(routes.get(id), Some(aliases::Route::DSpine { .. })))
     }
+
+    // Both DSpine owners compare each proposal with the actual target pick,
+    // including a grammar or penalty applied on the host. Only the worker
+    // forwards live draft previews to the parent.
+    pub(super) fn verifies_host_picks(&self, id: &str) -> bool {
+        matches!(self, Self::DSpine { .. }) || self.dspine_worker(id)
+    }
+
     pub(super) fn direct_alias(&self, id: &str) -> bool {
         !matches!(self, Self::WaveSteps) && self.selects(id)
     }
@@ -265,6 +273,45 @@ pub fn run_direct_server(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn host_picks_keep_the_direct_dspine_method_only_on_the_selected_route() {
+        use super::{aliases::Route, Comparison};
+        let single = Comparison::DSpine {
+            h6: "coefficients".into(),
+            nic: None,
+            resident_bytes: 1,
+        };
+        assert!(single.verifies_host_picks("standalone"));
+        assert!(!single.dspine_worker("standalone"));
+        let routed = Comparison::Aliases(
+            [
+                (
+                    "draft".into(),
+                    Route::DSpine {
+                        h6: "coefficients".into(),
+                        profile: "stock".into(),
+                        bytes: 1,
+                        images: true,
+                    },
+                ),
+                (
+                    "token".into(),
+                    Route::Qwen4 {
+                        h6: "coefficients".into(),
+                        profile: "reports".into(),
+                        bytes: 1,
+                    },
+                ),
+            ]
+            .into(),
+        );
+        assert!(routed.verifies_host_picks("draft"));
+        assert!(routed.dspine_worker("draft"));
+        assert!(!routed.verifies_host_picks("token"));
+        assert!(!routed.verifies_host_picks("wave"));
+        assert!(!Comparison::WaveSteps.verifies_host_picks("draft"));
+    }
+
     #[test]
     fn one_row_wave_uses_its_own_recipes_and_no_direct_controls() {
         for flag in ["--q4-step-prefill", "--cache-dir"] {
