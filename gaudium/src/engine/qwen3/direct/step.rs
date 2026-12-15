@@ -3,13 +3,13 @@
 mod order;
 mod windows;
 mod z_split;
-use super::cast_shape;
 use super::{
     abi::{Bound, Program, Slot, Texts},
     layout::Views,
     product::{Dense, Format},
     Result,
 };
+use super::{cast_shape, DRAFT_PREFIX};
 use crate::synapse::{
     ffi::SynDataType as Ty,
     graph::{GraphBuilder, NodeId, NodeIoView, TensorId, TensorView},
@@ -302,6 +302,16 @@ impl Lower<'_> {
                 return Err("unqualified offset RMS norm".into());
             }
         }
+        if self.v.shortlist && n.guid == "gaudium_df_topk1" {
+            // TODO(rusty-bends-overhaul): the top-k reader and its only producer
+            // have the same tight row stride, including the final proposal.
+            let arg = args.first_mut().ok_or("missing proposal logits")?;
+            if arg.name != "blk_logits" || arg.dims != [248320, 16] || n.name != "blk_topk1" {
+                return Err("unexpected draft readout".into());
+            }
+            arg.dims[0] = DRAFT_PREFIX;
+            arg.span = arg.span.subspan(0, 2 * 16 * u64::from(DRAFT_PREFIX))?;
+        }
         if self.v.short && n.guid == "gaudium_attn_softmax_chunk" {
             for i in [0, 2] {
                 let a = &mut args[i];
@@ -366,6 +376,26 @@ impl Lower<'_> {
         } else {
             c
         };
+        // TODO(rusty-bends-overhaul): limit only the proposal projection.
+        // All target rows, including verification, still use the full head.
+        let small = self.v.shortlist && y.name == "blk_logits";
+        let (cols, b, raw, c) = if small {
+            if (m, k, cols, batches) != (16, 5120, 248320, 1)
+                || (quant && (n.name != "blk_logits_gemm8" || w.name != "ds_W_lmd_f8"))
+                || (!quant && (n.name != "blk_logits_gemm" || w.name != "W_lm"))
+            {
+                return Err(format!("unexpected draft head {:?} {:?}", w.name, y.name).into());
+            }
+            let bytes_per_weight = if quant { 1 } else { 2 };
+            (
+                DRAFT_PREFIX,
+                b.subspan(0, bytes_per_weight * 5120 * u64::from(DRAFT_PREFIX))?,
+                raw.subspan(0, 2 * 16 * u64::from(DRAFT_PREFIX))?,
+                c.subspan(0, 2 * 16 * u64::from(DRAFT_PREFIX))?,
+            )
+        } else {
+            (cols, b, raw, c)
+        };
         let d = Dense {
             kind,
             m,
@@ -389,6 +419,11 @@ impl Lower<'_> {
             }
             use Element::Bf16;
             let table = self.v.resolve(&format!("#table.{}", w.name))?;
+            let table = if small {
+                table.subspan(0, 2 * u64::from(DRAFT_PREFIX))?
+            } else {
+                table
+            };
             self.kernel(
                 "scale",
                 &[],
@@ -476,6 +511,9 @@ pub(super) struct Compiled {
     pub physical: u32,
 }
 impl Section {
+    pub(super) fn is_readout(&self) -> bool {
+        matches!(self.name.as_str(), "blk_logits_gemm8" | "blk_logits_gemm") && self.tiles() > 0
+    }
     pub(super) fn len(&self) -> usize {
         self.calls.len()
     }
@@ -561,6 +599,22 @@ pub(super) fn lower(
     if target {
         l.split = z_split::Bindings::checked(&nodes, v.t, &counts)?;
     }
+    if v.shortlist {
+        let mut writers = nodes
+            .iter()
+            .flat_map(|n| &n.outputs)
+            .filter(|y| y.name == "blk_logits");
+        let logits = writers.next().ok_or("missing proposal logits")?;
+        if !matches!(v.t, 8 | 16)
+            || writers.next().is_some()
+            || counts.get(&logits.id) != Some(&1)
+            || !nodes.iter().any(|n| {
+                n.guid == "gaudium_df_topk1" && n.inputs.first().is_some_and(|x| x.id == logits.id)
+            })
+        {
+            return Err("unexpected proposal logits usage".into());
+        }
+    }
     for (j, n) in nodes.iter().enumerate() {
         if j < bounds.len() {
             continue;
@@ -597,7 +651,10 @@ pub(super) fn lower(
         } else {
             false
         };
-        let cut = boundary
+        let is_readout =
+            matches!(v.t, 8 | 16) && matches!(n.name, "blk_logits_gemm8" | "blk_logits_gemm");
+        let cut = is_readout
+            || boundary
             || (visual && j == 1)
             || n.name == "ctx_concat"
             || (v.t == 1 && n.name == "logits_gemm")

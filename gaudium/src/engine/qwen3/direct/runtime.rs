@@ -39,6 +39,11 @@ enum RunPart {
     Block,
     Prompt(bool),
 }
+struct DraftHeads {
+    full: Compiled,
+    shortlist: Compiled,
+}
+
 pub(super) struct Runner<'a> {
     pub s: &'a mut DagSession,
     live: &'a crate::live_report::LiveReporter,
@@ -50,6 +55,8 @@ pub(super) struct Runner<'a> {
     sampled: BTreeMap<u32, Compiled>,
     clear: super::clear::Reset,
     cache: Option<super::snapshot::Cache>,
+    // (verified rows, parity) -> full and shortlisted proposal heads.
+    readouts: BTreeMap<(u32, bool), DraftHeads>,
     images: Option<Images>,
     hooks: Option<&'a mut nic::Hooks>,
 }
@@ -267,13 +274,38 @@ impl Runner<'_> {
 }
 
 impl Runner<'_> {
-    fn next(&mut self, verify: Option<u32>, odd: bool, anchor: u32) -> Result<Vec<u32>> {
+    fn next(
+        &mut self,
+        verify: Option<u32>,
+        odd: bool,
+        anchor: u32,
+        shortlist: bool,
+    ) -> Result<Vec<u32>> {
         if let Some(width) = verify {
             self.part(width, odd, RunPart::Draft, 0)?;
         } else {
             // Both prefill and restore already populated the drafter's context.
             // Only the proposal block remains to run for the new anchor.
             self.part(16, odd, RunPart::Block, 0)?;
+        }
+        let choices = self
+            .readouts
+            .get(&(verify.unwrap_or(16), odd))
+            .ok_or("missing draft head")?;
+        let head = if shortlist {
+            &choices.shortlist
+        } else {
+            &choices.full
+        };
+        self.lease.before_program()?;
+        let totals = self.s.run(&head.program)?;
+        if (
+            totals.mme_patched,
+            totals.mme_skipped,
+            totals.mme_passthrough,
+        ) != (0, 0, head.physical)
+        {
+            return Err("invalid head totals".into());
         }
         let next = self.get("next_ids", 16)?;
         if next.len() != 16 || next[0] != anchor || next.iter().any(|&id| id >= V) {
@@ -290,6 +322,12 @@ impl Runner<'_> {
         for p in self.sampled.values() {
             self.lease.verify()?;
             self.s.verify_program(&p.program)?;
+        }
+        for choices in self.readouts.values() {
+            for head in [&choices.full, &choices.shortlist] {
+                self.lease.before_program()?;
+                self.s.verify_program(&head.program)?;
+            }
         }
         for parts in self.code.values() {
             for p in parts {
@@ -321,6 +359,27 @@ impl Runner<'_> {
             return Err("invalid Direct logit row".into());
         }
         Ok(row)
+    }
+}
+
+// Shortlist the proposal head when recent ordinary tokens have all been in
+// its contiguous prefix. Special chat and vision markers are not evidence
+// about the language being generated. An excluded token simply misses the
+// draft and is emitted by the full target.
+pub(super) fn use_shortlist(prompt: &[u32], reply: &[i32]) -> bool {
+    const FIRST_SPECIAL: u32 = 248_044;
+    let outside = |id| (super::DRAFT_PREFIX..FIRST_SPECIAL).contains(&id);
+    !prompt.iter().rev().take(96).any(|&v| outside(v))
+        && !reply.iter().rev().take(32).any(|&v| outside(v as u32))
+}
+
+// TODO(rusty-bends-overhaul): pad only the last tile. The width is independent
+// of reuse and parity, and all three sizes have both slot orders and KV views.
+pub(super) fn prompt_width(remaining: usize) -> usize {
+    match remaining {
+        1..=64 => 64,
+        65..=128 => 128,
+        _ => 256,
     }
 }
 
@@ -423,6 +482,7 @@ pub(super) fn run(
         s.install_h6(&tables)?;
         let mut lib = step::Library::new();
         let mut programs = vec![];
+        let mut readout_parts = vec![];
         let mut samples = vec![];
         for (w, g) in gs {
             if matches!(w, 1 | 8 | 16) {
@@ -440,12 +500,35 @@ pub(super) fn run(
             }
             for odd in [false, true] {
                 for short in [false, true] {
-                    if w == 64 && (!short || odd) {
-                        continue;
-                    }
                     let mut views = layout.bind(slab.span(), w, odd)?;
                     views.short = short;
-                    let parts = step::lower(&g, views, &mut lib, &cfg.kernels_dir, host.is_some())?;
+                    let mut parts =
+                        step::lower(&g, views, &mut lib, &cfg.kernels_dir, host.is_some())?;
+                    if matches!(w, 8 | 16) {
+                        let full = parts.pop().ok_or("missing readout")?;
+                        if !full.is_readout() {
+                            return Err("missing full projection".into());
+                        }
+                        // The block is called with zero input offset, hence uses the short graph.
+                        if short {
+                            views.shortlist = true;
+                            let mut alt =
+                                step::lower(&g, views, &mut lib, &cfg.kernels_dir, host.is_some())?;
+                            let slim = alt.pop().ok_or("missing small projection")?;
+                            if !slim.is_readout()
+                                || slim.len() != full.len()
+                                || slim.tiles() + 6 != full.tiles()
+                                || alt.len() != parts.len()
+                                || !alt
+                                    .iter()
+                                    .zip(&parts)
+                                    .all(|(u, v)| u.tiles() == v.tiles() && u.len() == v.len())
+                            {
+                                return Err("head selectivity failed".into());
+                            }
+                            readout_parts.push(((w, odd), full, slim));
+                        }
+                    }
                     programs.push(((w, odd, short), parts));
                 }
             }
@@ -453,6 +536,17 @@ pub(super) fn run(
         lease.before_program()?;
         let kernels = lib.stage(&mut s)?;
         let mut code = BTreeMap::new();
+        let mut readouts = BTreeMap::new();
+        for (key, full, shortlist) in readout_parts {
+            lease.before_program()?;
+            let full = full.build(&mut s, &kernels)?;
+            lease.before_program()?;
+            let shortlist = shortlist.build(&mut s, &kernels)?;
+            readouts.insert(key, DraftHeads { full, shortlist });
+        }
+        if readouts.len() != 4 {
+            return Err("missing drafter readout".into());
+        }
         let mut sampled = BTreeMap::new();
         for (w, part) in samples {
             lease.before_program()?;
@@ -489,6 +583,7 @@ pub(super) fn run(
             code,
             cost: Default::default(),
             sampled,
+            readouts,
             clear,
             cache,
             images: None,
@@ -703,11 +798,7 @@ impl Runner<'_> {
             let w = if cached {
                 1
             } else if prefill {
-                match prompt - pos {
-                    1..=64 if pos == 0 => 64,
-                    1..=128 => 128,
-                    _ => 256,
-                }
+                prompt_width(prompt - pos)
             } else if plain {
                 1
             } else {
@@ -943,13 +1034,14 @@ impl Runner<'_> {
                 continue;
             }
             let anchor = votes[committed - 1];
+            let shortlist = !plain && use_shortlist(&r.prompt, &report.generated_tokens);
             if prefill && !plain {
                 previous = 0;
                 self.put("tokens", &[anchor])?;
                 self.put("a_out", &[0])?;
                 self.put("cursor_out", &[pos as u32])?;
                 self.put("sp_rp_first", &[pos as u32])?;
-                next = self.next(None, odd, anchor)?;
+                next = self.next(None, odd, anchor, shortlist)?;
             } else if plain {
                 next = vec![anchor];
             } else {
@@ -962,7 +1054,7 @@ impl Runner<'_> {
                     self.put("a_out", &[previous])?;
                     self.put("cursor_out", &[pos as u32])?;
                 }
-                next = self.next(Some(t), odd, anchor)?;
+                next = self.next(Some(t), odd, anchor, shortlist)?;
             }
             odd = !odd;
         }

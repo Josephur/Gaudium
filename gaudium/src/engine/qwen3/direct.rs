@@ -1,4 +1,8 @@
 //! Synchronous Direct target and speculative programs for the dense engine.
+// A contiguous prefix allows one of the two proposal heads to use a
+// shorter read of the same weight bank. The target vocabulary never shrinks.
+const DRAFT_PREFIX: u32 = 98_304;
+
 mod abi;
 mod checkpoint;
 mod clear;

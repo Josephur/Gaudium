@@ -334,6 +334,7 @@ impl Layout {
             t,
             odd,
             short: false,
+            shortlist: false,
         })
     }
 }
@@ -344,6 +345,8 @@ pub(super) struct Views<'a> {
     pub t: u32,
     pub odd: bool,
     pub short: bool,
+    /// Only the draft projection and its top-k consumer may use this prefix.
+    pub shortlist: bool,
 }
 impl Views<'_> {
     pub(super) fn resolve(self, name: &str) -> Result<Span> {

@@ -512,6 +512,12 @@ pub(super) static CATALOG: &[Entry] = &[
             Input(Bf16)=>[248320,16],Output(F32)=>[64,32,16],Output(I32)=>[64,32,16]),
     },
     Entry {
+        guid: "gaudium_df_topk1",
+        params: &[],
+        program: signature!("df_topk1_gaudi2.o",DF_TOPK1_PIN,space([512,1,1,1,1],[32,1,1,1,1]),[32,768],
+            Input(Bf16)=>[98304,16],Output(F32)=>[64,32,16],Output(I32)=>[64,32,16]),
+    },
+    Entry {
         guid: "gaudium_df_topk2",
         params: &[],
         program: signature!("df_topk2_gaudi2.o",DF_TOPK2_PIN,space([16,1,1,1,1],[1,1,1,1,1]),[32],
@@ -894,6 +900,12 @@ pub(super) static CATALOG: &[Entry] = &[
         params: &[],
         program: signature!("direct_chscale_gaudi2.o",DIRECT_CHSCALE_PIN,space([1940,1,1,1,1],[97,1,1,1,1]),[16],
             Input(Bf16)=>[248320,16],Input(Bf16)=>[248320],Output(Bf16)=>[248320,16]),
+    },
+    Entry {
+        guid: "scale",
+        params: &[],
+        program: signature!("direct_chscale_gaudi2.o",DIRECT_CHSCALE_PIN,space([768,1,1,1,1],[32,1,1,1,1]),[16],
+            Input(Bf16)=>[98304,16],Input(Bf16)=>[98304],Output(Bf16)=>[98304,16]),
     },
     Entry {
         guid: "silu_fwd_bf16",

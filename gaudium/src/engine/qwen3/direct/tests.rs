@@ -134,10 +134,21 @@ fn authenticated_lowering_for_both_precisions_and_image_handoffs() -> Result<()>
             for odd in [false, true] {
                 let views = l.bind(slab, t, odd)?;
                 let text = step::lower(&g, views, &mut lib, dir.as_ref(), false)?;
+                if matches!(t, 8 | 16) {
+                    let mut narrow = views;
+                    narrow.shortlist = true;
+                    let small = step::lower(&g, narrow, &mut lib, dir.as_ref(), false)?;
+                    let a = text.last().unwrap();
+                    let b = small.last().unwrap();
+                    assert!(a.is_readout() && b.is_readout());
+                    assert_eq!(a.tiles(), b.tiles() + 6);
+                }
                 let vision = step::lower(&g, views, &mut lib, dir.as_ref(), true)?;
                 assert_eq!(
                     text.len(),
-                    2 + usize::from(t == 16) + 15 * usize::from(t >= 64)
+                    2 + usize::from(t == 16)
+                        + usize::from(t == 8 || t == 16)
+                        + 15 * usize::from(t >= 64)
                 );
                 assert_eq!(vision.len(), text.len() + 1);
                 assert_eq!(vision[0].len(), 1);
@@ -218,4 +229,35 @@ fn host_choice_uses_committed_index_and_the_original_target_row() {
     let f = &report.forks[0];
     assert_eq!((f.pos, f.engine_token, f.forced_token), (0, 2, 3));
     assert_eq!((f.engine_logit, f.forced_logit), (2., 0.5));
+}
+
+#[test]
+fn prompt_width_covers_only_last_partial_tile() {
+    for rem in 1..=4096 {
+        let w = runtime::prompt_width(rem);
+        assert!([64, 128, 256].contains(&w));
+        if rem <= 256 {
+            assert!(rem <= w && (w == 64 || w / 2 < rem));
+        } else {
+            assert_eq!(w, 256);
+        }
+    }
+}
+
+#[test]
+fn shortlist_is_request_local_and_only_tracks_recent_ordinary_tokens() {
+    use runtime::use_shortlist;
+    assert!(use_shortlist(&[DRAFT_PREFIX - 1, 248_044], &[248_077]));
+    assert!(!use_shortlist(&[DRAFT_PREFIX], &[]));
+    assert!(!use_shortlist(&[], &[248_043]));
+    let mut prompt = vec![DRAFT_PREFIX];
+    prompt.extend([3; 95]);
+    assert!(!use_shortlist(&prompt, &[]));
+    prompt.push(3);
+    assert!(use_shortlist(&prompt, &[]));
+    let mut reply = vec![DRAFT_PREFIX as i32];
+    reply.extend([4; 31]);
+    assert!(!use_shortlist(&prompt, &reply));
+    reply.push(4);
+    assert!(use_shortlist(&prompt, &reply));
 }
