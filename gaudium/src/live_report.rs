@@ -456,12 +456,23 @@ pub(crate) struct WeightUpload<'a> {
 
 impl WeightUpload<'_> {
     pub(crate) fn completed(&mut self, len: usize) {
-        if len == 0 {
+        self.completed_through(self.bytes.saturating_add(len as u64));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn confirmed_bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// A synchronized stream marker covers the bytes submitted before it.
+    /// Seeing the same marker twice is not new work.
+    pub(crate) fn completed_through(&mut self, bytes: u64) {
+        if bytes <= self.bytes {
             return;
         }
         note_progress();
         let old_gib = self.bytes >> 30;
-        self.bytes = self.bytes.saturating_add(len as u64);
+        self.bytes = bytes;
         let gib = self.bytes >> 30;
         if gib != old_gib {
             self.live.set_phase("loading", format!("uploaded {gib} GiB of weights"));
@@ -550,28 +561,41 @@ impl LiveReporter {
         Self::in_dir_with_shm(dir, "gaudium-rust", "v0.1", "engine", heartbeat, false, lock, None)
     }
 
-    /// Only used by device engines. Explicit reporters, tests and off-card planners
-    /// never inherit the machine dashboard. The link grants no card-lock authority.
-    pub(crate) fn for_device(
-        device: Option<&crate::synapse::device::HpuDevice>,
-        model: &Path,
-    ) -> Self {
-        if device.is_none() {
-            return Self::disabled();
-        }
-        Self::for_active_device(model)
-    }
-
-    /// Direct workers start this after verifying their grant, before opening SCAL.
-    pub(crate) fn for_active_device(model: &Path) -> Self {
+    /// Start the PID's only writer before the driver can show an active context.
+    /// This runs after grant checks and gives no card-lock authority.
+    pub(crate) fn for_device_open() -> Self {
         let site = Path::new("/etc/gaudium-live");
         let live = if site.is_symlink() && site.is_dir() {
             Self::device_in(site, live_dir_from_env(), true)
         } else {
             Self::from_env("gaudium-rust", env!("CARGO_PKG_VERSION"), "engine", true)
         };
-        live.set_model(model.file_name().and_then(|s| s.to_str()).unwrap_or("gaudium-model"));
-        live.set_phase("loading", "preparing recipes");
+        live.set_phase("loading", "opening device");
+        live
+    }
+
+    fn preparing(&self, model: &Path) {
+        self.set_model(model.file_name().and_then(|s| s.to_str()).unwrap_or("gaudium-model"));
+        self.set_phase("loading", "preparing recipes");
+    }
+
+    /// Keep the device writer across acquisition, model load and teardown.
+    /// Recipe-only builds have no device and must not publish a record.
+    pub(crate) fn for_device(
+        device: Option<&crate::synapse::device::HpuDevice>,
+        model: &Path,
+    ) -> Arc<Self> {
+        let Some(dev) = device else {
+            return Arc::new(Self::disabled());
+        };
+        dev.live.preparing(model);
+        Arc::clone(&dev.live)
+    }
+
+    /// Direct workers start this after verifying their grant, before opening SCAL.
+    pub(crate) fn for_active_device(model: &Path) -> Self {
+        let live = Self::for_device_open();
+        live.preparing(model);
         live
     }
 
@@ -2388,6 +2412,27 @@ mod tests {
     }
 
     #[test]
+    fn model_load_reuses_the_opening_writer_through_device_release() {
+        use crate::synapse::device::tests::{mock_api, mock_device};
+        let dir = env::temp_dir().join(format!("gaudium_open_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut dev = mock_device(mock_api(), 0);
+        dev.live = Arc::new(LiveReporter::in_dir(&dir, "gaudium-rust", "test", "engine", false));
+        dev.live.set_phase("loading", "opening device");
+        let path = dev.live.path().unwrap().to_owned();
+        let record = read_record(&path);
+        assert_eq!(record.get("notes").unwrap().as_str(), Some("opening device"));
+        let model = LiveReporter::for_device(Some(&dev), Path::new("models/example"));
+        assert!(Arc::ptr_eq(&dev.live, &model));
+        assert_eq!(read_record(&path).get("model").unwrap().as_str(), Some("example"));
+        drop(model);
+        assert!(path.is_file());
+        drop(dev);
+        assert!(!path.exists());
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn device_owner_reports_completed_weight_chunks_and_retires_its_record() {
         let dir = env::temp_dir().join(format!("gaudium_upload_{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -2405,6 +2450,8 @@ mod tests {
         let r = read_record(&path);
         assert_eq!(r.get("phase").unwrap().as_str(), Some("loading"));
         assert_eq!(r.get("notes").unwrap().as_str(), Some("uploaded 1 GiB of weights"));
+        progress.completed_through((1 << 30) - 1);
+        assert_eq!(progress.confirmed_bytes(), 1 << 30);
         progress.completed(2 << 30);
         let r = read_record(&path);
         assert_eq!(r.get("notes").unwrap().as_str(), Some("uploaded 3 GiB of weights"));

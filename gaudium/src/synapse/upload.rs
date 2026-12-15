@@ -58,6 +58,10 @@ pub struct H2dStreamer<'d> {
     ring: Vec<PinnedBuf>,
     /// Completion marker of the last transfer queued from each ring buffer.
     events: Vec<DeviceEvent>,
+    // Cumulative payload at each recorded event, excluding alignment gaps.
+    // The busy flags alone determine when pinned memory is reusable.
+    recorded_bytes: Vec<u64>,
+    progress: crate::live_report::WeightUpload<'d>,
     busy: Vec<bool>,
     cur: usize,
     fill: usize,
@@ -206,6 +210,8 @@ impl<'d> H2dStreamer<'d> {
             dev,
             ring,
             events,
+            recorded_bytes: vec![0; bufs],
+            progress: dev.live.weight_upload(),
             busy: vec![false; bufs],
             cur: 0,
             fill: 0,
@@ -401,6 +407,7 @@ impl<'d> H2dStreamer<'d> {
             let rec = unsafe { self.events[self.cur].record(self.dev.h2d_stream()) };
             self.record_op(rec.is_ok());
             rec?;
+            self.recorded_bytes[self.cur] = self.stats.bytes;
         }
         self.cur = (self.cur + 1) % self.ring.len();
         self.fill = 0;
@@ -411,6 +418,7 @@ impl<'d> H2dStreamer<'d> {
             sync?;
             self.stats.wait_s += t0.elapsed().as_secs_f64();
             self.busy[self.cur] = false;
+            self.progress.completed_through(self.recorded_bytes[self.cur]);
         }
         Ok(())
     }
@@ -419,6 +427,7 @@ impl<'d> H2dStreamer<'d> {
     pub fn finish(mut self) -> Result<UploadStats, SynapseError> {
         self.drain()?;
         self.check_unpoisoned()?;
+        self.progress.completed_through(self.stats.bytes);
         Ok(self.stats)
     }
 
@@ -956,6 +965,26 @@ mod tests {
     }
 
     #[test]
+    fn upload_progress_follows_confirmed_markers_across_ring_wrap() {
+        use crate::synapse::device::tests::{mock_api, mock_device, MockLog, MOCK};
+
+        MOCK.with(|m| *m.borrow_mut() = MockLog::default());
+        let dev = mock_device(mock_api(), 0);
+        let mut s = H2dStreamer::new(&dev, 2, 4096, 1).unwrap();
+        let mut submitted = 0;
+        let mut confirmed = 0;
+        for bytes in [11, 17, 4096, 23] {
+            s.put(&vec![0xabu8; bytes], 0x1000).unwrap();
+            assert_eq!(s.progress.confirmed_bytes(), confirmed);
+            s.advance().unwrap();
+            confirmed = submitted;
+            submitted += bytes as u64;
+            assert_eq!(s.progress.confirmed_bytes(), confirmed);
+        }
+        assert_eq!(s.finish().unwrap().bytes, submitted);
+    }
+
+    #[test]
     fn streamer_drain_failure_leaks_busy_buffers_and_marks_undrained() {
         use crate::synapse::device::tests::{mock_api, mock_device, MockLog, MOCK};
 
@@ -1013,6 +1042,7 @@ mod tests {
         s3.put(&[0x11u8; 4096], 0x3000).unwrap();
         s3.put(&[0x22u8; 4096], 0x4000).unwrap();
         assert!(s3.put(&[0x33u8; 64], 0x5000).is_err());
+        assert_eq!(s3.progress.confirmed_bytes(), 0);
         assert!(matches!(
             s3.put(&[0x44u8; 64], 0x6000),
             Err(SynapseError::Guard(_))

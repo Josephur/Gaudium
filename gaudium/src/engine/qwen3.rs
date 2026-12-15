@@ -2226,7 +2226,7 @@ pub struct Qwen3Engine {
     park: Option<park_tier::ParkTier>,
     /// Print recipe / timing diagnostics (`Qwen3Config::verbose`).
     verbose: bool,
-    live: LiveReporter,
+    live: Arc<LiveReporter>,
     // Speculative decoding runtime (owns recipes: must drop before `dev`)
     specdec: Option<spec::SpecRuntime>,
     /// Step taps (`--context-radar`, `--tap-capture`); its threads talk to NIC cores the device

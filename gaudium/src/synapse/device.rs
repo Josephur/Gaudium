@@ -94,6 +94,7 @@ pub struct HbmCopyStats {
 
 /// Checked Gaudi 2 device handle enforcing Bend 2 lifecycle & `AllocGuard` invariants.
 pub struct HpuDevice {
+    pub(crate) live: Arc<crate::live_report::LiveReporter>,
     api: Arc<SynapseApi>,
     guard: DeviceGuard,
     dev_id: SynDeviceId,
@@ -157,6 +158,8 @@ impl HpuDevice {
             eprintln!("[preflight] WARN: {warn}");
         }
 
+        // Keep the opening PID visible even while acquisition and firmware startup block.
+        let live = Arc::new(crate::live_report::LiveReporter::for_device_open());
         let teardown_slot = teardown_err.unwrap_or_else(|| Arc::new(std::sync::Mutex::new(None)));
         let mut guard = DeviceGuard::new();
         // SAFETY: First Synapse lifecycle call.
@@ -284,6 +287,7 @@ impl HpuDevice {
         // the cores the runtime just started with the engine's firmware; off unless the flag was given
         let nic = crate::nic::cores::start_for_device();
         let mut device = Self {
+            live,
             api,
             guard,
             dev_id,
@@ -2064,6 +2068,7 @@ pub(crate) mod tests {
         guard.transition(DevEvent::EvDevAcquire).unwrap();
         guard.transition(DevEvent::EvStreamsCreate).unwrap();
         HpuDevice {
+            live: Arc::new(crate::live_report::LiveReporter::disabled()),
             api,
             guard,
             dev_id: 0,
