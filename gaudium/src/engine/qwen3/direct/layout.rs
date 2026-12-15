@@ -6,6 +6,9 @@ use crate::synapse::graph::{GraphBuilder, TensorView};
 use g2cf_exec::arena::{Span, CACHE_LINE};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(super) const LAYERS: usize = 64;
+pub(super) const SECTION_LAYERS: usize = 4;
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum Life {
     Weight,
@@ -27,6 +30,8 @@ pub(super) struct Field {
 #[derive(Default)]
 pub(super) struct Layout {
     pool: BTreeMap<String, String>,
+    // Aliases into the physical step workspace, live only during prefill.
+    prompt: BTreeMap<String, Field>,
     pub(super) constants: BTreeMap<String, Feed>,
     pub(super) fields: BTreeMap<String, Field>,
     pub(super) weight_bytes: u64,
@@ -36,6 +41,9 @@ pub(super) struct Layout {
 }
 #[derive(Default)]
 struct Declare {
+    // Every prompt width must use the same mapping for a given name.
+    // None records an unpooled value, distinct from a name not yet seen.
+    placement: BTreeMap<String, Option<String>>,
     layout: Layout,
     sizes: BTreeMap<String, (Life, u64)>,
 }
@@ -102,30 +110,41 @@ pub(super) fn layer(name: &str) -> Option<usize> {
         .0
         .parse::<usize>()
         .ok()
-        .filter(|&l| l < 64)
+        .filter(|&l| l < LAYERS)
 }
 pub(super) fn section(name: &str) -> Option<usize> {
-    layer(name).map(|l| l / 4)
+    layer(name).map(|l| l / SECTION_LAYERS)
 }
 impl Declare {
+    // TODO(rusty-bends-overhaul): resolving a prompt tensor by name alone
+    // must never move a live value into a recycled slot at another width.
+    fn place(&mut self, name: &str, slot: Option<&str>) -> Result<()> {
+        use std::collections::btree_map::Entry;
+        match self.placement.entry(name.to_owned()) {
+            Entry::Vacant(e) => {
+                e.insert(slot.map(str::to_owned));
+            }
+            Entry::Occupied(e) if e.get().as_deref() != slot => {
+                return Err(format!("inconsistent prompt placement for {name}").into());
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     // TODO(rusty-bends-overhaul): only intermediate rows with all users
     // inside the same layer may reuse a drained block's scratch.
     fn work(&mut self, t: u32, name: &str, bytes: u64, outer: bool) -> Result<()> {
-        let unscaled = name.strip_prefix("#raw.").unwrap_or(name);
-        if t >= 64 && !outer {
-            if let Some(id) = layer(unscaled) {
+        if t >= 64 {
+            let unscaled = name.strip_prefix("#raw.").unwrap_or(name);
+            if let Some(id) = layer(unscaled).filter(|_| !outer) {
                 let kind = if unscaled == name { "pf" } else { "pfr" };
-                let nick = format!("#{kind}.{}.{}", id % 4, unscaled.split_once('_').unwrap().1);
-                if self
-                    .layout
-                    .pool
-                    .insert(name.into(), nick.clone())
-                    .is_some_and(|n| n != nick)
-                {
-                    return Err(format!("duplicate scratch {name}").into());
-                }
-                return self.field(&nick, Life::Work, bytes);
+                let suffix = unscaled.split_once('_').ok_or("invalid layer name")?.1;
+                let tag = format!("#{kind}.{}.{suffix}", id % SECTION_LAYERS);
+                self.place(name, Some(&tag))?;
+                return self.field(&tag, Life::Work, bytes);
             }
+            self.place(name, None)?;
         }
         self.field(name, Life::Work, bytes)
     }
@@ -171,6 +190,35 @@ impl Declare {
                     .map(|a| a.name)
             })
             .collect();
+        // TODO(rusty-bends-overhaul): forward activations can rotate through a
+        // distinct pool when all uses are in or adjacent to the named layer.
+        // Fused add+norm writes the next layer's input in the preceding layer.
+        // Four layers per drained section plus both neighbours fit in eight.
+        let mut relay = BTreeSet::new();
+        if t >= 64 {
+            for n in &nodes {
+                if let Some(l) = layer(n.name) {
+                    for v in &n.outputs {
+                        if layer(v.name).is_some_and(|home| home == l || home == l + 1)
+                            && outer.contains(v.name)
+                            && !launch_input(v.name)
+                        {
+                            relay.insert(v.name);
+                        }
+                    }
+                }
+            }
+            for n in &nodes {
+                for v in n.inputs.iter().chain(&n.outputs) {
+                    if relay.contains(v.name) {
+                        let home = layer(v.name).ok_or("relay layer")?;
+                        if !layer(n.name).is_some_and(|l| l.abs_diff(home) <= 1) {
+                            relay.remove(v.name);
+                        }
+                    }
+                }
+            }
+        }
         let mut seen = BTreeSet::new();
         let mut names = BTreeSet::new();
         for n in &nodes {
@@ -181,16 +229,27 @@ impl Declare {
                 if !names.insert(v.name) {
                     return Err(format!("repeated slot name {}", v.name).into());
                 }
-                if let Some(k) = slot(v.name, t, false) {
+                let state = slot(v.name, t, false);
+                let external = !written.contains(&v.id) && !launch_input(v.name);
+                if t >= 64 && (state.is_some() || external || kv(v.name)) {
+                    self.place(v.name, None)?;
+                }
+                if let Some(k) = state {
                     self.field(&k, Life::State, v.bytes)?;
                     self.field(&slot(v.name, t, true).unwrap(), Life::State, v.bytes)?;
-                } else if !written.contains(&v.id) && !launch_input(v.name) {
+                } else if external {
                     if !v.persistent {
                         return Err(format!("unexpected external {}", v.name).into());
                     }
                     self.constant(v.name, v.bytes, Feed::Plain)?;
                 } else if kv(v.name) {
                     self.field(v.name, Life::State, v.bytes)?;
+                } else if relay.contains(v.name) {
+                    let idx = layer(v.name).ok_or("bad relay name")? % (2 * SECTION_LAYERS);
+                    let suffix = v.name.split_once('_').ok_or("invalid relay")?.1;
+                    let tag = format!("#relay.{idx}.{suffix}");
+                    self.place(v.name, Some(&tag))?;
+                    self.field(&tag, Life::Work, v.bytes)?;
                 } else {
                     self.work(t, v.name, v.bytes, outer.contains(v.name))?;
                 }
@@ -245,6 +304,21 @@ impl Declare {
     }
 }
 
+// TODO(rusty-bends-overhaul): all physical allocations and each mutually
+// exclusive set of views form aligned partitions without holes or overflow.
+fn reserve(map: &mut BTreeMap<String, Field>, end: &mut u64, name: &str, bytes: u64) -> Result<()> {
+    if bytes == 0 || !end.is_multiple_of(CACHE_LINE) || map.contains_key(name) {
+        return Err(format!("invalid or duplicate Direct field {name}").into());
+    }
+    let offset = *end;
+    *end = offset
+        .checked_add(bytes)
+        .and_then(|b| b.checked_next_multiple_of(CACHE_LINE))
+        .ok_or("address overflow")?;
+    map.insert(name.to_owned(), Field { offset, bytes });
+    Ok(())
+}
+
 // TODO(rusty-bends-overhaul): scratch allocations are disjoint across
 // activations of one graph. Views from other widths are dead until drain.
 // S and convolution rows swap on completed steps, never on token position.
@@ -261,8 +335,25 @@ impl Layout {
                 d.inspect(*t, &super::sampler::graph(*t))?;
             }
         }
+        // TODO(rusty-bends-overhaul): two T256 prompt tiles use opposite
+        // halves of the existing local layer pool. Keep separate cross-layer
+        // tensors. The depth grid is immutable, and stored once at reset.
+        if let Some((_, g)) = graphs.iter().find(|(t, _)| *t == 256) {
+            let mut extra = Declare::default();
+            extra.inspect(256, g)?;
+            for (name, (life, len)) in extra.sizes {
+                if life == Life::Work && separate_for_late_tile(&name) {
+                    d.field(&format!("#late.{name}"), Life::Work, len)?;
+                }
+            }
+        }
         let mut a = d.layout;
-        for group in [Life::Weight, Life::State, Life::Work] {
+        a.pool = d
+            .placement
+            .into_iter()
+            .filter_map(|(name, slot)| slot.map(|s| (name, s)))
+            .collect();
+        for group in [Life::Weight, Life::State] {
             for (name, &(kind, bytes)) in &d.sizes {
                 if kind != group {
                     continue;
@@ -270,23 +361,38 @@ impl Layout {
                 if group == Life::State && kv(name) {
                     a.kv_bytes = a.kv_bytes.checked_add(bytes).ok_or("KV overflow")?;
                 }
-                a.fields.insert(
-                    name.clone(),
-                    Field {
-                        offset: a.bytes,
-                        bytes,
-                    },
-                );
-                a.bytes = a
-                    .bytes
-                    .checked_add(bytes)
-                    .and_then(|b| b.checked_next_multiple_of(CACHE_LINE))
-                    .ok_or("address overflow")?;
+                reserve(&mut a.fields, &mut a.bytes, name, bytes)?;
             }
-            match group {
-                Life::Weight => a.weight_bytes = a.bytes,
-                Life::State => a.state_end = a.bytes,
-                Life::Work => {}
+            if group == Life::Weight {
+                a.weight_bytes = a.bytes;
+            } else {
+                a.state_end = a.bytes;
+            }
+        }
+        // TODO(rusty-bends-overhaul): a pooled layer temporary always resolves
+        // through the prompt map at T>=64. Only those exact decoder buffers
+        // can back that map. No live input, KV, state, drafter context or
+        // readout crosses the synchronous prefill-to-decode boundary here.
+        let slots: BTreeSet<_> = a.pool.values().collect();
+        for name in a.pool.keys() {
+            if let Some(&(Life::Work, bytes)) = d.sizes.get(name) {
+                reserve(&mut a.fields, &mut a.bytes, name, bytes)?;
+            }
+        }
+        let mut prompt_end = a.state_end;
+        for name in &slots {
+            let Some(&(Life::Work, bytes)) = d.sizes.get(*name) else {
+                return Err(format!("invalid prefill slot {name}").into());
+            };
+            reserve(&mut a.prompt, &mut prompt_end, name, bytes)?;
+        }
+        if prompt_end > a.bytes {
+            let extra = prompt_end - a.bytes;
+            reserve(&mut a.fields, &mut a.bytes, "#prefill_extension", extra)?;
+        }
+        for (name, &(kind, bytes)) in &d.sizes {
+            if kind == Life::Work && !a.pool.contains_key(name) && !slots.contains(name) {
+                reserve(&mut a.fields, &mut a.bytes, name, bytes)?;
             }
         }
         if cache {
@@ -334,6 +440,7 @@ impl Layout {
             t,
             odd,
             short: false,
+            pair: false,
             shortlist: false,
         })
     }
@@ -345,22 +452,37 @@ pub(super) struct Views<'a> {
     pub t: u32,
     pub odd: bool,
     pub short: bool,
+    /// The second of two overlapping tiles needs private cross-layer scratch.
+    pub pair: bool,
     /// Only the draft projection and its top-k consumer may use this prefix.
     pub shortlist: bool,
 }
+fn separate_for_late_tile(name: &str) -> bool {
+    !name.starts_with("#pf.") && !name.starts_with("#pfr.") && name != "sp_depth"
+}
 impl Views<'_> {
     pub(super) fn resolve(self, name: &str) -> Result<Span> {
-        let name = if self.t >= 64 {
-            self.layout.pool.get(name).map_or(name, String::as_str)
-        } else {
-            name
-        };
+        let pooled = self.layout.pool.get(name).filter(|_| self.t >= 64);
         let n = slot(name, self.t, self.odd);
-        let f = self
-            .layout
-            .fields
-            .get(n.as_deref().unwrap_or(name))
+        let (name, map) = match pooled {
+            Some(k) => (k.as_str(), &self.layout.prompt),
+            None => (n.as_deref().unwrap_or(name), &self.layout.fields),
+        };
+        let f = map
+            .get(name)
             .ok_or_else(|| Error::from(format!("absent field {name}")))?;
+        let f = if self.pair
+            && self.odd
+            && separate_for_late_tile(name)
+            && f.offset >= self.layout.state_end
+        {
+            self.layout
+                .fields
+                .get(&format!("#late.{name}"))
+                .ok_or_else(|| format!("missing late prompt field {name}"))?
+        } else {
+            f
+        };
         Ok(self.slab.subspan(f.offset, f.bytes)?)
     }
     pub(super) fn part(self, name: &str, n: u64) -> Result<Span> {
@@ -395,6 +517,69 @@ mod tests {
                     assert_ne!(Some(y), slot(&format!("L42_{r}"), next, a));
                 }
                 assert!(slot("L0_cs_out", t, a).is_none());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl Layout {
+    pub(super) fn pooled(&self, name: &str) -> Option<&str> {
+        self.pool.get(name).map(String::as_str)
+    }
+}
+
+#[cfg(test)]
+mod scratch_tests {
+    use super::*;
+    #[test]
+    fn prompt_names_cannot_change_lifetimes_across_widths() -> Result<()> {
+        let mut d = Declare::default();
+        d.work(8, "L0_act", 128, true)?;
+        d.work(64, "L0_act", 1024, false)?;
+        d.work(256, "L0_act", 4096, false)?;
+        assert!(d.work(128, "L0_act", 2048, true).is_err());
+        assert!(d.place("L0_act", Some("#relay.0.act")).is_err());
+        d.work(256, "L0_carry", 4096, true)?;
+        assert!(d.work(128, "L0_carry", 2048, false).is_err());
+        d.place("L3_S_out", None)?;
+        assert!(d.place("L3_S_out", Some("#pf.3.S_out")).is_err());
+        Ok(())
+    }
+    #[test]
+    fn partitions_reject_overflow_duplicate_and_empty_spans() {
+        let mut parts = BTreeMap::new();
+        let mut pos = 0;
+        reserve(&mut parts, &mut pos, "small", 7).unwrap();
+        assert_eq!(pos, CACHE_LINE);
+        assert!(reserve(&mut parts, &mut pos, "small", 300).is_err());
+        assert!(reserve(&mut parts, &mut pos, "empty", 0).is_err());
+        assert!(reserve(&mut parts, &mut pos, "large", u64::MAX).is_err());
+        assert!(reserve(&mut parts, &mut pos, "overflow", u64::MAX - CACHE_LINE).is_err());
+        assert_eq!(parts.len(), 1);
+        assert_eq!(pos, CACHE_LINE);
+        pos += 1;
+        assert!(reserve(&mut parts, &mut pos, "unaligned", 1).is_err());
+    }
+}
+#[cfg(test)]
+impl Layout {
+    pub(super) fn check_overlay(&self) {
+        let mut spans = self.prompt.values().collect::<Vec<_>>();
+        spans.sort_by_key(|f| f.offset);
+        let mut end = self.state_end;
+        for f in spans {
+            assert!(f.bytes > 0);
+            assert_eq!(f.offset, end);
+            end = (end + f.bytes).next_multiple_of(CACHE_LINE);
+        }
+        assert!(end > self.state_end && end <= self.bytes);
+        for (name, f) in &self.fields {
+            if f.offset >= self.state_end && f.offset < end {
+                assert!(
+                    self.pool.contains_key(name) || name == "#prefill_extension",
+                    "{name} in prefill address range"
+                );
             }
         }
     }

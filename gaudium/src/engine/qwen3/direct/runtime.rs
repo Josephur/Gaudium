@@ -5,7 +5,7 @@ use super::{
     image::{self, Images},
     layout::Layout,
     nic,
-    step::{self, Compiled},
+    step::{self, stagger, Compiled},
     stream::Weights,
     Result, KV_CHUNK,
 };
@@ -31,6 +31,21 @@ use std::{
 
 const V: u32 = 248320;
 const MAX: u32 = 4096;
+const ROWS: usize = stagger::ROWS;
+
+// TODO(rusty-bends-overhaul): both padded tiles must fit, with the same
+// per-tile widths and input state parity as the serial prompt path.
+pub(super) fn pair_len(pos: usize, prompt: usize, odd: bool, images: bool) -> Option<usize> {
+    if odd || images || pos > MAX as usize - 2 * ROWS || prompt > MAX as usize {
+        return None;
+    }
+    let remaining = prompt.checked_sub(pos)?;
+    if remaining <= ROWS || prompt_width(remaining - ROWS) != ROWS {
+        return None;
+    }
+    Some(remaining.min(2 * ROWS))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RunPart {
     Target,
@@ -50,6 +65,7 @@ pub(super) struct Runner<'a> {
     pub slab: ResidentBuffer,
     pub layout: &'a Layout,
     pub lease: &'a Lease,
+    paired: Vec<Compiled>,
     code: BTreeMap<(u32, bool, bool), Vec<Compiled>>,
     cost: crate::tree::TreeCost,
     sampled: BTreeMap<u32, Compiled>,
@@ -115,6 +131,47 @@ impl Runner<'_> {
         }
         Ok(())
     }
+    // TODO(rusty-bends-overhaul): the leading tile is full. The second's
+    // row count excludes padding. Both context passes run in order or neither
+    // runs at K=0, and the next tile reads the original state bank.
+    fn paired_prompt(&mut self, pos: usize, ids: &[u32], spine: bool) -> Result<()> {
+        if self.paired.len() != stagger::STAGES
+            || pair_len(
+                pos,
+                pos.saturating_add(ids.len()),
+                false,
+                self.images.is_some(),
+            ) != Some(ids.len())
+            || ids.iter().any(|&id| id >= V)
+        {
+            return Err("bad paired prompt".into());
+        }
+        self.lease.before_program()?;
+        self.put("ids", &ids[..ROWS])?;
+        self.put("cursor", &[pos as u32])?;
+        self.put("pf_rows", &[0, ROWS as u32])?;
+        let mut tail = [0; ROWS];
+        let valid = ids.len() - ROWS;
+        tail[..valid].copy_from_slice(&ids[ROWS..]);
+        self.put("#late.ids", &tail)?;
+        self.put("#late.cursor", &[(pos + ROWS) as u32])?;
+        self.put("#late.pf_rows", &[0, valid as u32])?;
+
+        let count = if spine {
+            stagger::STAGES
+        } else {
+            stagger::TARGET
+        };
+        for p in &self.paired[..count] {
+            self.lease.before_program()?;
+            let r = self.s.run(&p.program)?;
+            if (r.mme_patched, r.mme_skipped, r.mme_passthrough) != (0, 0, p.physical) {
+                return Err("invalid paired prompt completions".into());
+            }
+        }
+        Ok(())
+    }
+
     fn checked(&self, name: &str, n: u64) -> Result<u64> {
         let f = self
             .layout
@@ -227,16 +284,35 @@ impl Runner<'_> {
         self.put("cursor", &[pos])?;
         self.put("pf_rows", &[0, rows as u32])?;
         self.part(w, odd, RunPart::Prompt(spine), pos)?;
-        let mut votes = vec![0; ids.len()];
+        self.prompt_votes(w, odd, rows, last, false)
+    }
+    // Only the final valid hidden row feeds the one-row readout. Its bank
+    // also holds the cached readout when the next request reuses this prefix.
+    fn prompt_votes(
+        &mut self,
+        w: u32,
+        odd: bool,
+        rows: usize,
+        last: bool,
+        late: bool,
+    ) -> Result<Vec<u32>> {
+        if rows == 0 || rows > w as usize || (late && (w != ROWS as u32 || !odd)) {
+            return Err("invalid prompt readout".into());
+        }
+        let mut votes = vec![0; w as usize];
         if last {
             // TODO(rusty-bends-overhaul): only the final valid target state reaches
             // the ordinary single-row readout, after all its consumers drain.
-            let from = self.checked("h_final", u64::from(w) * 10240)?;
-            if rows > 1 {
+            let from = self.checked(
+                if late { "#late.h_final" } else { "h_final" },
+                u64::from(w) * 10240,
+            )?;
+            if rows > 1 || late {
                 let row =
                     self.s
                         .download_range(self.slab, from + (rows as u64 - 1) * 10240, 10240)?;
-                self.s.upload_range(self.slab, from, &row)?;
+                self.s
+                    .upload_range(self.slab, self.checked("h_final", 10240)?, &row)?;
             }
             self.part(1, odd, RunPart::Head, 0)?;
             let id = self.get("tokens", 1)?[0];
@@ -318,6 +394,10 @@ impl Runner<'_> {
         self.clear.verify(self.s)?;
         if let Some(cache) = &self.cache {
             cache.verify(self.s)?;
+        }
+        for p in &self.paired {
+            self.lease.before_program()?;
+            self.s.verify_program(&p.program)?;
         }
         for p in self.sampled.values() {
             self.lease.verify()?;
@@ -481,10 +561,19 @@ pub(super) fn run(
         let slab = s.alloc_hbm(layout.bytes)?;
         s.install_h6(&tables)?;
         let mut lib = step::Library::new();
+        let mut prompt_stages = None;
         let mut programs = vec![];
         let mut readout_parts = vec![];
         let mut samples = vec![];
         for (w, g) in gs {
+            if w == ROWS as u32 {
+                prompt_stages = Some(stagger::sections(
+                    &g,
+                    layout.bind(slab.span(), w, false)?,
+                    &mut lib,
+                    &cfg.kernels_dir,
+                )?);
+            }
             if matches!(w, 1 | 8 | 16) {
                 let mut parts = step::lower(
                     &super::sampler::graph(w),
@@ -566,6 +655,14 @@ pub(super) fn run(
             }
             code.insert((w, odd, short), list);
         }
+        let mut paired = Vec::with_capacity(stagger::STAGES);
+        for stage in prompt_stages.ok_or("missing paired prompt sections")? {
+            lease.before_program()?;
+            let code = stage
+                .prepare(&mut s, &kernels)
+                .map_err(|e| format!("paired stage {}: {e}", paired.len()))?;
+            paired.push(code);
+        }
         if let Some(plan) = taps {
             lease.before_program()?;
             hooks = Some(nic::Hooks::bind(&layout, &mut s, &arcs, slab, plan)?);
@@ -581,6 +678,7 @@ pub(super) fn run(
             slab,
             layout: &layout,
             code,
+            paired,
             cost: Default::default(),
             sampled,
             readouts,
@@ -826,6 +924,19 @@ impl Runner<'_> {
                 report.stopped_by_cancel = true;
                 break;
             }
+            let pair = if prefill && !cached {
+                pair_len(pos, prompt, odd, self.images.is_some())
+            } else {
+                None
+            };
+            if let Some(rows) = pair {
+                self.paired_prompt(pos, &r.prompt[pos..pos + rows], !plain)?;
+                // Continue from the second tile's logical input position. The
+                // shared prefill exit still commits it, caches and emits once.
+                pos += ROWS;
+                odd = true;
+                self.put("cursor", &[pos as u32])?;
+            }
             let covered = if prefill { (prompt - pos).min(w) } else { w };
             let mut ids = [0u32; 256];
             if prefill {
@@ -854,14 +965,18 @@ impl Runner<'_> {
                 }
                 vote
             } else if prefill {
-                let ans = self.prompt(
-                    &ids[..w],
-                    pos as u32,
-                    odd,
-                    covered,
-                    pos + covered == prompt,
-                    !plain,
-                )?;
+                let ans = if pair.is_some() {
+                    self.prompt_votes(t, odd, covered, pos + covered == prompt, true)?
+                } else {
+                    self.prompt(
+                        &ids[..w],
+                        pos as u32,
+                        odd,
+                        covered,
+                        pos + covered == prompt,
+                        !plain,
+                    )?
+                };
                 if pos + covered == prompt && reuse_allowed {
                     if let Some(cache) = self.cache.as_mut() {
                         self.lease.before_program()?;

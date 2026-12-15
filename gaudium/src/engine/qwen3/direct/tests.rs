@@ -50,6 +50,7 @@ fn slab_owns_all_views_in_both_precisions() {
         let (s, d) = model(fp8);
         let gs = graphs(&s, &d);
         let mut l = layout::Layout::build(&gs).unwrap();
+        l.check_overlay();
         let mut fields: Vec<_> = l.fields.iter().collect();
         fields.sort_by_key(|(_, f)| f.offset);
         let mut end = 0;
@@ -131,6 +132,11 @@ fn authenticated_lowering_for_both_precisions_and_image_handoffs() -> Result<()>
             assert_eq!(banks[0].tiles(), 0);
         }
         for (t, g) in gs {
+            if t == 256 {
+                let stages =
+                    step::stagger::sections(&g, l.bind(slab, 256, false)?, &mut lib, dir.as_ref())?;
+                assert_eq!(stages.len(), step::stagger::STAGES);
+            }
             for odd in [false, true] {
                 let views = l.bind(slab, t, odd)?;
                 let text = step::lower(&g, views, &mut lib, dir.as_ref(), false)?;
@@ -260,4 +266,142 @@ fn shortlist_is_request_local_and_only_tracks_recent_ordinary_tokens() {
     assert!(!use_shortlist(&prompt, &reply));
     reply.push(4);
     assert!(use_shortlist(&prompt, &reply));
+}
+
+#[test]
+fn overlapping_tiles_are_disjoint_and_use_successive_state() -> Result<()> {
+    for fp8 in [false, true] {
+        let (s, d) = model(fp8);
+        let gs = graphs(&s, &d);
+        let l = layout::Layout::plan(&gs, true)?;
+        let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
+        let g = &gs.iter().find(|(n, _)| *n == 256).unwrap().1;
+        let mut early = l.bind(slab, 256, false)?;
+        early.pair = true;
+        let mut late = l.bind(slab, 256, true)?;
+        late.pair = true;
+        let mut ops = vec![vec![]; 32];
+        let mut external = std::collections::BTreeSet::new();
+        for node in g.node_io_views() {
+            if node.name == "ctx_concat" {
+                break;
+            }
+            let Some(layer) = layout::layer(node.name) else {
+                assert_eq!(node.name, "embed");
+                continue;
+            };
+            let group = layer / (layout::SECTION_LAYERS / 2);
+            for (write, v) in node
+                .inputs
+                .iter()
+                .map(|v| (false, v))
+                .chain(node.outputs.iter().map(|v| (true, v)))
+            {
+                let x = early.tensor(v)?;
+                let y = late.tensor(v)?;
+                if x == y && write {
+                    assert!(
+                        l.pooled(v.name).is_some() || layout::kv(v.name),
+                        "reused {}",
+                        v.name
+                    );
+                }
+                assert!(x.address() >= slab.address() && y.address() >= slab.address());
+                if x.address() < slab.address() + l.weight_bytes {
+                    assert_eq!(x, y);
+                    assert!(!write);
+                }
+                if write && v.name.ends_with("_S_out") {
+                    assert_eq!(x, late.part(&v.name.replace("_S_out", "_S_in"), v.bytes)?);
+                    assert_eq!(y, early.part(&v.name.replace("_S_out", "_S_in"), v.bytes)?);
+                    external.insert(layer);
+                }
+                if write && v.name.ends_with("_cs_out") {
+                    assert_eq!(x, late.part(&v.name.replace("_cs_out", "_cs_in"), v.bytes)?);
+                    assert_eq!(
+                        y,
+                        early.part(&v.name.replace("_cs_out", "_cs_in"), v.bytes)?
+                    );
+                }
+                ops[group].push((x, y, write, v.name.to_string()));
+            }
+        }
+        assert_eq!(external.len(), 48);
+        for pair in ops.windows(2) {
+            for &(a, _, wa, ref na) in &pair[1] {
+                for &(_, b, wb, ref nb) in &pair[0] {
+                    assert!(!(wa || wb) || !a.overlaps(b), "{na} aliases {nb}");
+                }
+            }
+        }
+        let cleared = clear::reset_end(&l, l.bytes)? - l.weight_bytes;
+        assert!(cleared <= 128 * (32 << 20));
+        for n in ["x0", "cursor", "ids", "pf_rows", "h_final"] {
+            assert!(!early.resolve(n)?.overlaps(late.resolve(n)?));
+        }
+        assert_eq!(early.resolve("sp_depth")?, late.resolve("sp_depth")?);
+        assert!(l.fields["#late.h_final"].bytes >= 256 * 10240);
+        assert!(l.fields["h_final"].bytes >= 256 * 10240);
+        assert_eq!(l.fields["#late.h_final"].bytes, l.fields["h_final"].bytes);
+    }
+    Ok(())
+}
+
+#[test]
+fn each_relay_has_one_owner_per_segment() -> Result<()> {
+    use std::collections::BTreeMap;
+    for fp8 in [true, false] {
+        let (s, dc) = model(fp8);
+        let gs = graphs(&s, &dc);
+        let l = layout::Layout::plan(&gs, true)?;
+        let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
+        for (w, g) in gs.iter().filter(|(w, _)| *w >= 64) {
+            for odd in [true, false] {
+                let mut v = l.bind(slab, *w, odd)?;
+                v.pair = true;
+                let mut uses = BTreeMap::new();
+                let mut names = std::collections::BTreeSet::new();
+                for n in g.node_io_views() {
+                    for t in n.inputs.iter().chain(&n.outputs) {
+                        let Some(field) = l.pooled(t.name).filter(|s| s.starts_with("#relay."))
+                        else {
+                            continue;
+                        };
+                        let here = layout::layer(n.name).ok_or("use outside target")?;
+                        let home = layout::layer(t.name).ok_or("invalid output")?;
+                        assert!(here.abs_diff(home) <= 1);
+                        let a = v.tensor(t)?;
+                        let note = (field, here / layout::SECTION_LAYERS);
+                        let owner = uses.entry(note).or_insert(t.name);
+                        assert_eq!(*owner, t.name);
+                        names.insert(t.name);
+                        if odd {
+                            let mut early = v;
+                            early.odd = false;
+                            assert!(!a.overlaps(early.tensor(t)?));
+                        }
+                    }
+                }
+                assert!(!names.is_empty());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn only_overlapping_full_width_text_prompts_pair() {
+    use runtime::pair_len;
+    assert_eq!(pair_len(0, 384, false, false), None);
+    assert_eq!(pair_len(0, 385, false, false), Some(385));
+    assert_eq!(pair_len(0, 512, false, false), Some(512));
+    assert_eq!(pair_len(0, 513, false, false), Some(512));
+    assert_eq!(pair_len(50, 519, false, false), Some(469));
+    assert_eq!(pair_len(50, 519, true, false), None);
+    assert_eq!(pair_len(50, 519, false, true), None);
+    assert_eq!(pair_len(3584, 4096, false, false), Some(512));
+    assert_eq!(pair_len(3585, 4096, false, false), None);
+    assert_eq!(pair_len(3584, 4097, false, false), None);
+    assert_eq!(pair_len(100, 99, false, false), None);
+    assert_eq!(pair_len(usize::MAX, usize::MAX, false, false), None);
 }

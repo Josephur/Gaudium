@@ -1,6 +1,7 @@
 //! Lower the actual target/verify graph. A step swaps recurrent banks
 //! only after its last synchronous drain.
 mod order;
+pub(super) mod stagger;
 mod windows;
 mod z_split;
 use super::{
@@ -505,6 +506,8 @@ pub(super) struct Section {
     name: String,
     calls: Vec<Call>,
     edges: Vec<(usize, usize)>,
+    // Estimated microseconds, in original call order, for paired prompt scheduling only.
+    cost: Vec<u32>,
 }
 pub(super) struct Compiled {
     pub program: PreparedDag,
@@ -520,27 +523,28 @@ impl Section {
     pub(super) fn tiles(&self) -> u32 {
         self.calls.iter().map(Call::tiles).sum()
     }
+    fn ordered(&self, b: &DagBinder<'_>, lib: &Ready<'_>) -> Result<Vec<Node>> {
+        let mut nodes = self
+            .calls
+            .iter()
+            .map(|c| {
+                Ok(Node {
+                    op: c.work(b, lib)?,
+                    after: vec![],
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for &(a, i) in &self.edges {
+            nodes[i].after.push(a)
+        }
+        let inferred = b
+            .with_tiled_dependencies(nodes)
+            .map_err(|e| format!("edges: {e}"))?;
+        self.order.apply(b, inferred)
+    }
     pub(super) fn build(&self, s: &mut DagSession, lib: &Ready<'_>) -> Result<Compiled> {
         let prog = s
-            .prepare_tiled_windows(|b| {
-                let mut nodes = self
-                    .calls
-                    .iter()
-                    .map(|c| {
-                        Ok(Node {
-                            op: c.work(b, lib)?,
-                            after: vec![],
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                for &(a, i) in &self.edges {
-                    nodes[i].after.push(a)
-                }
-                let inferred = b
-                    .with_tiled_dependencies(nodes)
-                    .map_err(|e| format!("edges: {e}"))?;
-                self.order.apply(b, inferred)
-            })
+            .prepare_tiled_windows(|b| self.ordered(b, lib))
             .map_err(|e| {
                 format!(
                     "preparing {} ({} ops, {} physical): {e}",
@@ -635,11 +639,13 @@ pub(super) fn lower(
         // TODO(rusty-bends-overhaul): an image replaces the gathered
         // embeddings after the first drain. Drafting observes committed
         // target choices after the last target window has drained.
+        let grouping = if v.pair {
+            stagger::group
+        } else {
+            super::layout::section
+        };
         let boundary = if v.t >= 64 && j > 0 {
-            match (
-                super::layout::section(nodes[j - 1].name),
-                super::layout::section(n.name),
-            ) {
+            match (grouping(nodes[j - 1].name), grouping(n.name)) {
                 (Some(a), Some(b)) => {
                     if b < a || b > a + 1 {
                         return Err("prompt dependency order".into());
@@ -665,6 +671,7 @@ pub(super) fn lower(
                 name: nodes[first].name.into(),
                 calls: std::mem::take(&mut l.calls),
                 edges: vec![],
+                cost: vec![],
             });
             first = j;
         }
@@ -766,6 +773,7 @@ pub(super) fn lower(
             name: nodes[first].name.into(),
             calls: l.calls,
             edges: vec![],
+            cost: vec![],
         });
     }
     for &(NodeId(a), NodeId(b)) in deps {
@@ -797,8 +805,14 @@ pub(super) fn lower(
             assert_eq!(audited, l.split.ids.len());
         }
     }
-    for part in &parts {
-        l.lib.remember(part)?;
+    if v.pair {
+        stagger::estimate(&mut parts, &nodes, &bounds)?;
+    } else {
+        // The staggered plan repeats the ordinary T256 kernels. Count that
+        // width once so splitting it does not change decode window placement.
+        for part in &parts {
+            l.lib.remember(part)?;
+        }
     }
     Ok(parts)
 }
