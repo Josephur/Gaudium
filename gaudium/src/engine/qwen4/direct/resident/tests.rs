@@ -83,6 +83,7 @@ fn both_parities_cover_every_decode_operation_and_route() -> Result<()> {
             let mut start = None;
             for w in work {
                 match w {
+                    Work::Parallel(..) => panic!("unexpected parallel projection in control"),
                     Work::Dense(g) => {
                         match dense(g)? {
                             Operation::Gemm(_) => ops[0] += 1,
@@ -166,6 +167,7 @@ fn token_program_joins_both_bodies_and_the_head_in_order() -> Result<()> {
         assert!(graph.lower_span(group, end, false, storage).is_err());
     }
     let kind = |w: &Work| match w {
+        Work::Parallel(..) => panic!("unexpected parallel projection in control"),
         Work::Dense(_) => 0,
         Work::Attention(_) => 1,
         Work::Tpc(..) => 2,
@@ -190,6 +192,7 @@ fn token_program_joins_both_bodies_and_the_head_in_order() -> Result<()> {
         let mut wds = 0;
         for w in &whole {
             match w {
+                Work::Parallel(..) => panic!("unexpected parallel projection in control"),
                 Work::Dense(g) => wds += g.tile_count(),
                 Work::Attention(g) => wds += g.tile_count(),
                 Work::Tpc(..) => {}

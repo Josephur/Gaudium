@@ -1,6 +1,6 @@
 //! T=1 prefill and decode use exactly the same resident layer plans. The
 //! prediction head runs only on the last prompt row and generated rows.
-use super::super::resident::{GROUPS, LAYERS, STOCK_WDS, WIDTH};
+use super::super::resident::{GROUPS, LAYERS, STOCK_WDS, TOKEN_WDS, WIDTH};
 use super::super::v5::head;
 use super::*;
 use crate::engine::qwen4::pick::Picker;
@@ -53,7 +53,7 @@ impl Timing {
         let routed = 16 * WIDTH as u32;
         let groups = GROUPS + usize::from(predict);
         let expect: Vec<(u32, u32)> = if self.token {
-            let stock = STOCK_WDS[..groups].iter().sum();
+            let stock = TOKEN_WDS[..groups].iter().sum();
             vec![(routed * GROUPS as u32, stock)]
         } else {
             (0..groups)
@@ -626,7 +626,9 @@ mod tests {
             token: true,
             ..Timing::default()
         };
-        for (stock, predict) in [(773, false), (837, true)] {
+        for (stock, predict) in [(653, false), (717, true)] {
+            whole.mme_passthrough = stock + 120;
+            assert!(token.add(&[whole], Duration::ZERO, predict).is_err());
             whole.mme_passthrough = stock;
             assert!(token.add(&[whole], Duration::ZERO, predict).is_ok());
             assert!(token.add(&[whole], Duration::ZERO, !predict).is_err());

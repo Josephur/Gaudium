@@ -19,6 +19,8 @@ use g2cf_exec::{
 use g2cf_mme_desc::{Fp32Gemm, Gemm, Input, PairedReduction};
 use std::{collections::BTreeMap, path::Path};
 
+mod token;
+
 pub(super) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub(super) const LAYERS: usize = 40;
 // Each group has at least one recurrent layer. Two expert runs and
@@ -28,6 +30,14 @@ pub(super) const GROUPS: usize = LAYERS / WIDTH;
 // One fixed, audited layout per parity. The first group also runs PLE.
 // Includes the second WD of each paired reduction and excludes routed WDs.
 pub(super) const STOCK_WDS: [u32; GROUPS + 1] = [388, 385, 64];
+// Each token layer shares the two HC projections with their injection
+// scalars and the router projection with its gate. Each pair costs one WD.
+const PAIRS_PER_LAYER: u32 = 3;
+pub(super) const TOKEN_WDS: [u32; GROUPS + 1] = [
+    STOCK_WDS[0] - WIDTH as u32 * PAIRS_PER_LAYER,
+    STOCK_WDS[1] - WIDTH as u32 * PAIRS_PER_LAYER,
+    STOCK_WDS[2],
+];
 const _: () = assert!(WIDTH >= 2 && LAYERS.is_multiple_of(WIDTH) && 3 * WIDTH <= 64);
 const ROUTE_BYTES: u64 = 2 * EXPERTS as u64 * 4;
 const ROUTE_SPACE: u64 = WIDTH as u64 * 64 * 4;
@@ -104,6 +114,7 @@ impl Objects {
 
 enum Work {
     Dense(Gemm),
+    Parallel(Gemm, Gemm),
     Attention(Fp32Gemm),
     Tpc(Program, Vec<Tensor>, Vec<u32>),
     Compact {
@@ -143,7 +154,7 @@ impl Work {
 
     fn bind(&self, binder: &DagBinder<'_>, ready: &Ready<'_>) -> Result<Operation> {
         Ok(match self {
-            Self::Dense(g) => dense(*g)?,
+            Self::Dense(g) | Self::Parallel(g, _) => dense(*g)?,
             Self::Attention(g) => Operation::Fp32(*g),
             Self::Tpc(p, tensors, scalars) => {
                 let &(staged, kernel) = ready.get(p.file).ok_or("missing staged kernel")?;
@@ -348,6 +359,11 @@ impl<'a> Graph<'a> {
         })
     }
 
+    #[cfg(test)]
+    fn lower_span(&self, group: usize, end: usize, odd: bool, storage: Span) -> Result<Vec<Work>> {
+        self.lower(group, end, odd, storage, false)
+    }
+
     // TODO(rusty-bends-overhaul): The firmware cursor advances once per WD,
     // including both halves of a paired reduction. Every publisher writes
     // exactly the next 16 route words. All other words remain zero.
@@ -355,7 +371,14 @@ impl<'a> Graph<'a> {
     // the first body can continue into the head.
     // TODO(rusty-bends-overhaul): A joined span keeps the node order, route
     // cursor and publications of its groups lowered one after another.
-    fn lower_span(&self, group: usize, end: usize, odd: bool, storage: Span) -> Result<Vec<Work>> {
+    fn lower(
+        &self,
+        group: usize,
+        end: usize,
+        odd: bool,
+        storage: Span,
+        token: bool,
+    ) -> Result<Vec<Work>> {
         if end <= group || end > GROUPS + 1 || (end > GROUPS && group != 0 && group != GROUPS) {
             return Err("invalid group span".into());
         }
@@ -368,6 +391,7 @@ impl<'a> Graph<'a> {
         let mut slots = 0;
         let mut views = 0;
         let mut cursor = 0u64;
+        let mut joined = 0;
         let mut pending = None;
         for name in self.plan.levels[group..end].iter().flatten() {
             let n = &self.nodes[name.as_str()];
@@ -394,6 +418,10 @@ impl<'a> Graph<'a> {
                         cursor += 4;
                     } else {
                         let gemm = t.bind(self.bindings.tensor(&t.weight, false)?, None)?;
+                        if token && token::join(&mut ops, gemm)? {
+                            joined += 1;
+                            continue;
+                        }
                         cursor += 4 * u64::from(gemm.tile_count());
                         ops.push(Work::Dense(gemm));
                     }
@@ -410,6 +438,12 @@ impl<'a> Graph<'a> {
             } else {
                 let publication = if n.guid == "gaudium_moe_wave_plan" {
                     let layer = group * WIDTH + slots / (2 * EXPERTS);
+                    if token && joined != PAIRS_PER_LAYER {
+                        return Err(format!(
+                            "layer {layer} expected {PAIRS_PER_LAYER} parallel products, got {joined}"
+                        ).into());
+                    }
+                    joined = 0;
                     if pending.is_some() || name != &format!("L{layer}_mw_plan") {
                         return Err("invalid Compact route producer".into());
                     }
@@ -423,10 +457,15 @@ impl<'a> Graph<'a> {
             }
         }
         let layers = WIDTH * (end.min(GROUPS) - group.min(GROUPS));
-        let stock = STOCK_WDS[group..end].iter().map(|&n| u64::from(n)).sum::<u64>();
+        let counts = if token { TOKEN_WDS } else { STOCK_WDS };
+        let stock = counts[group..end]
+            .iter()
+            .map(|&n| u64::from(n))
+            .sum::<u64>();
         if cursor != stock * 4 + layers as u64 * ROUTE_BYTES
             || slots != 2 * EXPERTS * layers
             || views != 38 * layers
+            || joined != 0
             || pending.is_some()
             || cursor > storage.bytes()
         {
@@ -453,7 +492,7 @@ fn route_bytes(group: usize, end: usize) -> u64 {
 /// TODO(rusty-bends-overhaul): Each contiguous matrix group has disjoint
 /// writes and no internal data dependencies, including through reshapes.
 fn dependencies(ops: &[Work]) -> Vec<Vec<usize>> {
-    let matrix = |op: &Work| matches!(op, Work::Dense(_) | Work::Attention(_));
+    let matrix = |op: &Work| matches!(op, Work::Dense(_) | Work::Parallel(..) | Work::Attention(_));
     let mut edges = Vec::with_capacity(ops.len());
     let mut previous = 0..0;
     for group in ops.chunk_by(|a, b| matrix(a) && matrix(b)) {
@@ -540,8 +579,18 @@ impl Programs {
         schedule: Schedule,
     ) -> Result<Self> {
         let token = schedule == Schedule::Token;
+        let packing = if token {
+            token::pack(&g, kernels)?
+        } else {
+            Vec::new()
+        };
+        let entries = token::stage(session, kernels, &packing)?;
         let mut ready = Ready::new();
         for (&file, k) in kernels {
+            if let Some((slot, entry)) = entries.get(file) {
+                ready.insert(file, (*slot, entry));
+                continue;
+            }
             ready.insert(
                 file,
                 (
@@ -582,8 +631,8 @@ impl Programs {
                     .alloc_compact_routes(route_bytes(group, end))
                     .map_err(|e| format!("allocate group {group} routes: {e}"))?,
             };
-            let ops = g
-                .lower_span(group, end, odd, storage.span())
+            let mut ops = g
+                .lower(group, end, odd, storage.span(), token)
                 .map_err(|e| format!("lower group {group}, odd {odd}: {e}"))?;
             if group == 0 && end == GROUPS + 1 && crate::nic::options::get().observatory {
                 let planes = observer_planes(storage.span(), &ops)?;
@@ -599,26 +648,24 @@ impl Programs {
                 })
                 .map_err(|e| format!("initialize group {group} routes, odd {odd}: {e}"))?;
             }
-            let bindings = |binder: &DagBinder<'_>| {
-                ops.iter()
-                    .zip(dependencies(&ops))
-                    .map(|(op, after)| {
-                        Ok(Node {
-                            op: op.bind(binder, &ready)?,
-                            after,
-                        })
-                    })
-                    .collect()
+            let pairs = if token {
+                token::order(&mut ops)
+            } else {
+                Vec::new()
             };
+            let bindings = |binder: &DagBinder<'_>| token::bind(&ops, binder, &ready, &pairs);
             let prepared = if group < GROUPS {
-                // Every lowering gets the same ordered nodes and dependencies.
-                // Never remove a state, route or cache edge to create a pair.
                 match schedule {
                     Schedule::Windowed => session.prepare_windowed(bindings),
                     Schedule::Fused => session.prepare_fused(bindings),
                     Schedule::TpcTrains => session.prepare_tpc_trains(bindings),
                     Schedule::Independent => session.prepare_independent(bindings),
-                    Schedule::Token => session.prepare_mixed_pipeline(bindings),
+                    Schedule::Token => session.prepare_parallel_gemms(|binder| {
+                        let companions = token::companions(&ops);
+                        let nodes =
+                            binder.with_parallel_dependencies(bindings(binder)?, &companions)?;
+                        Ok((nodes, companions))
+                    }),
                 }
             } else if token {
                 session.prepare_mixed_pipeline(bindings)
@@ -632,6 +679,15 @@ impl Programs {
             let windows = prepared.window_increments();
             if !valid_windows(&windows, prepared.increments()) {
                 return Err(format!("invalid completion windows in group {group}").into());
+            }
+            if token && !odd && group == 0 && end == GROUPS + 1 {
+                eprintln!(
+                    "[gaudium] Direct-SCAL token: {} TPC windows for {} kernels, {} independent pairs, {} shared projections",
+                    packing.len(),
+                    entries.len(),
+                    pairs.len(),
+                    token::companions(&ops).len()
+                );
             }
             if !odd {
                 eprintln!(
