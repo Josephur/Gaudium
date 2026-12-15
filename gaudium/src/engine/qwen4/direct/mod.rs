@@ -7,7 +7,7 @@ pub(crate) mod capture;
 mod combine;
 mod dag;
 mod decode;
-mod device;
+pub(crate) mod device;
 mod experts;
 mod hc;
 mod hot;
@@ -19,6 +19,9 @@ mod resident;
 mod sequence;
 mod v5;
 mod weights;
+pub(crate) mod worker;
+#[doc(hidden)]
+pub use worker::{serve_worker,serve_dspine_worker};
 
 /// Pinned BF16 decode kernel and its single, validated launch contract.
 #[derive(Clone, Copy)]

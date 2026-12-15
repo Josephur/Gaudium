@@ -474,6 +474,17 @@ fn open_direct(path: &Path) -> Option<std::fs::File> {
         .ok()
 }
 
+/// Use the same cold-mapping rule for a synchronous Direct-SCAL upload.
+/// Only the checked handle and the source byte offset leave this module.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn cold_mapping(bytes:&[u8])->Option<(std::fs::File,u64)>{
+    if bytes.len()<DIRECT_MIN_BYTES || std::env::var(DIRECT_ENV).is_ok_and(|v|v.trim()=="0")
+        || resident_fraction(bytes)>=DIRECT_RESIDENT_MAX{return None}
+    let (path,offset,identity)=mapped_backing(bytes)?;
+    let file=open_direct(&path)?;
+    identity.covers(&file,offset,bytes.len()).then_some((file,offset))
+}
+
 #[cfg(unix)]
 unsafe extern "C" {
     fn mincore(addr: *mut std::ffi::c_void, length: usize, vec: *mut u8) -> i32;

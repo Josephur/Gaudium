@@ -1,12 +1,14 @@
 # Running Gaudium with G2CFirm
 
-The engine currently has three ways to run work on Gaudi 2. Choose one per
-process. Keep the installed images in place. A later process starts a new
-device context and authenticates its own images.
+Each device owner runs one backend. A server can offer several backends under
+different model IDs. It closes the previous owner before starting the next
+one. Each Direct worker authenticates its own images in a fresh process.
+Keep the installed images in place.
 
 | Entry point | Execution and firmware | Coverage |
 | --- | --- | --- |
 | Ordinary `--serve` and `--generate` | Wave MME or MME passthrough, with the existing scheduler and optional Gaudium NIC firmware | Normal model loading, drafting, concurrent requests and server features |
+| `--generate --q3-direct` and `--serve --q3-direct` | Direct-SCAL with the stock compute profile and optional Gaudium NIC firmware | Qwen3.8-27B, BF16 or FP8, DSpine or K = 0, one lane, context 4096, host vision |
 | `--generate --q4-direct` and `--serve --q4-direct` | Direct-SCAL, with the Compact MME or the requested G2R1 reader | BF16 Qwen4-35B-A3B, one text request at a time, K = 0, context 4096 |
 | `--q4-v5-experts` and `--q4-v5-readout` | V5 owner with a separate scheduler, MME, TPC and eDMA image set | Numerical qualification of the eight-expert group and full output head from private captures |
 
@@ -244,11 +246,10 @@ for sampling, penalties, constraints and log probabilities. Simple
 greedy generation reads the winning token. A request whose grammar and
 token bans leave no valid continuation fails independently.
 
-Start with `--serve` and omit the ordinary global runtime flags.
-Recipe flags, drafters, the internal card queue and active NIC services
-are unavailable here. For a read-only NIC profile, use the environment
-and extra option below. A client may disconnect mid-stream. SIGTERM
-asks the active request to stop between completed rows. Wait for the
+Start with `--serve` unless requesting the optional NIC taps described
+below. Recipe flags, drafters and the internal card queue are unavailable
+here. Use the same profile and lease for the entire server process.
+A client may disconnect mid-stream. SIGTERM asks the active request to stop between completed rows. Wait for the
 server to report card release and exit successfully before releasing
 the lease. A failed close prevents the server from reusing the device.
 
@@ -346,13 +347,14 @@ pieces and rejected pieces for previews sent on their own or with the
 previous step. Preview pieces never add to the output count. Test resumed
 thinking and streams with several choices separately.
 
-### Read-only NIC discovery on Direct-SCAL
+### NIC discovery and readouts on Direct-SCAL
 
 This opt-in path uses the SDK's stock scheduler. It authenticates the
 Gaudium scale-up image at boot and leaves the scale-out slot stock.
-Ordinary Direct-SCAL runs keep both stock slots. Use the Wave path above
-for radar, probes, recording, steering, live weight changes and the
-circuit breaker. The Direct owner never sends a NIC command.
+Ordinary Direct-SCAL runs keep both stock slots. A private deployment
+alone selects read-only discovery. Qwen4's token schedule can also run
+Context Radar and Mind Reader after discovery. Use Wave for recording,
+steering, live weight changes and the circuit breaker.
 
 Set `PROFILE` to a new absolute directory beneath a private, trusted
 parent outside the checkout. Use a pinned standalone MME and one of the
@@ -391,8 +393,140 @@ For each physical ARC in the selected cluster the owner checks the
 release, the running state, canary, expected role and ARC number in both
 samples. It rejects missing heartbeat progress, any prior requests or
 configuration, a changed boot timestamp and nonzero fault registers.
-Exercise active roles with the separate Wave driver and check its
-teardown logs.
+
+For active readouts, request either feature or both before the mode.
+Use a fresh external lease and the Reports image. Supply a probe file
+trained for the model's layer and all four residual streams, with 8192
+BF16 values per row on Qwen4-35B-A3B. A mismatched probe file fails a
+single-model load. Keep `--nic-firmware` and `--no-comm-layer` for Wave.
+
+```sh
+with_profile gaudium --context-radar --mind-reader "$PROBES" --serve \
+  --q4-direct "$H6" --q4-direct-g2r1 reports --q4-direct-plan token \
+  --q4-direct-nic "$PROFILE" --model "q4=$MODEL" --kernels "$KERNELS" \
+  --precision q4=bf16 --max-ctx 4096 --host 127.0.0.1 --port "$PORT" --no-vision
+```
+
+From another shell, check actual readouts on a synthetic prompt. This
+compares token IDs against a second greedy stream that declines the taps.
+For radar alone, omit `--mind-reader "$PROBES"` from startup and add
+`--expect radar` to the checker.
+
+```sh
+python3 tools/nic_insight/check_stream.py --url "http://127.0.0.1:$PORT" \
+  --model q4 --precision bf16 --lines 12 --max-tokens 16
+```
+
+Readouts are opt-in. They add synchronous work after decode drains.
+The first prediction comes from prefill. Each subsequent step reads the
+previous generated token. Radar needs a complete summary chunk and at
+least two chunks for visible heat variation. The NIC reads committed
+keys in place. The owner stages the retained query and hidden rows in
+private HBM until each command is acknowledged. On a failed request,
+the owner stops and waits for outstanding reads to settle before
+releasing the allocation. Keep the card lease until teardown finishes.
+
+### Serving a Direct alias alongside Wave
+
+Keep every existing Wave `--model` entry. Add a separate text-only
+Qwen4 alias and select **its served ID** with `--q4-direct-model`.
+The selection is independent of the model directory. Requests for the
+original ID still use Wave even when both IDs share a checkpoint.
+The single-model Direct command above continues to work without the
+alias selector.
+
+Keep the usual Wave environment and options on the server. Stage the
+private Reports and NIC profile as above. Give the service a verified
+H6 file or an open, inherited descriptor that remains readable for
+the service's lifetime. The following example uses a queue-managed
+service and two aliases. The queue tool and state directory must be
+available to the service. An externally leased service can instead
+keep its existing grant for its whole lifetime.
+
+```sh
+gaudium --no-comm-layer --nic-firmware "$NIC" --mme-firmware "$WAVE_MME" \
+  --context-radar --mind-reader "$WAVE_PROBES" --mind-reader "q4-direct=$Q4_PROBES" \
+  --serve --model "ordinary=$WAVE_MODEL" --model "q4-direct=$MODEL" \
+  --kernels "$KERNELS" --card-queue "$QUEUE_TOOL" --card-queue-dir "$QUEUE_DIR" \
+  --card-owner "$OWNER" --host 127.0.0.1 --port "$PORT" --lazy \
+  --model-ctx q4-direct=4096 --parallel q4-direct=1 --model-vision q4-direct=off \
+  --precision q4-direct=bf16 --q4-direct-model q4-direct --q4-direct "$H6" \
+  --q4-direct-g2r1 reports --q4-direct-plan token --q4-direct-nic "$PROFILE"
+```
+
+The selected ID needs the BF16 Qwen4-35B-A3B checkpoint, one lane,
+4096 positions and no drafter, vision, steering or weight patches. Its
+prefix slots are disabled. Recipe preparation and ghost drafts stay
+on the Wave models. Radar and probes are optional. An explicit probe
+file for this ID overrides the default. Check the stream as above with
+`--model q4-direct`. A request without `gaudium_insight` incurs no
+readout work. Sampling, constrained picking and log probabilities
+require a full logits row over the private socket on each generation step.
+
+The one public server serializes model changes. It closes the previous
+owner, checks the grant and starts a fresh child for a selected ID.
+Only the child has the Direct image paths. It has no listening port.
+Before reusing the card, the server waits for confirmed teardown and
+process exit. A missing close receipt or an abnormal exit blocks reuse.
+An unsuccessful Direct load never silently changes the requested backend.
+To keep serving on Wave, use an original alias following a clean close.
+Remove the additional model, its options and its Direct selectors to
+return to the prior Wave-only command.
+
+### Qwen3.8 Direct DSpine
+
+Use a matching dense Qwen3.8-27B checkpoint and a 16-row DSpine drafter.
+The target keeps a BF16 readout and KV, with recurrent state in FP32.
+The FP8 target selects the FP8 drafter and draft readout. Supply the
+per-model activation scales and the corresponding packed weight cache.
+The BF16 target uses a BF16 drafter. Both paths can verify 7 or 15 drafts.
+They share the 4096-position allocation and expose a 3968-token budget.
+The server reserves the rest for the last verification step.
+
+For a private NIC deployment, stage the Gaudium image alongside stock
+compute firmware. Use a fresh directory separate from the Qwen4 profile.
+
+```sh
+gaudium --q3-nic-profile stage "$NIC" "$DS_PROFILE"
+(
+    unset HABANA_SCAL_DEBUG_BIN_PATH
+    export HABANA_SHIM_DISABLE=1
+    export SCAL_CFG_OVERRIDE_PATH="$DS_PROFILE/config.json"
+    export HABANA_SCAL_BIN_PATH="$DS_PROFILE/images"
+    gaudium --q3-nic-profile preflight "$DS_PROFILE"
+)
+```
+
+For a queued server, keep its Wave configuration, set `--context-radar`
+and the desired `--mind-reader` probe files, and include these arguments.
+Use the same H6 source for the lifetime of the server. The parent passes
+the appropriate profile to each Direct worker. Leave the Wave environment
+on the parent.
+
+```sh
+--q3-direct "$H6" --q3-direct-nic "$DS_PROFILE" \
+--model "ds-fp8=$FP8_MODEL" --q3-direct-model ds-fp8 \
+--model-ctx ds-fp8=4096 --parallel ds-fp8=1 --model-vision ds-fp8=host \
+--precision ds-fp8=fp8 --draft-model "ds-fp8=$DSPINE" \
+--fp8-act "ds-fp8=$ACT_SCALES" --fp8-cache "ds-fp8=$FP8_CACHE" \
+--model "ds-bf16=$BF16_MODEL" --q3-direct-model ds-bf16 \
+--model-ctx ds-bf16=4096 --parallel ds-bf16=1 --model-vision ds-bf16=host \
+--precision ds-bf16=bf16 --draft-model "ds-bf16=$DSPINE"
+```
+
+Place the preferred ID first in the model list for a cold start. Requests
+without a model select the resident model when one is loaded. Explicit
+model IDs take precedence. Use `--model-vision id=off` for text-only
+deployments. Select a Wave ID for longer contexts, concurrent lanes,
+prefix reuse, steering or live weight changes.
+
+To check a release, send a greedy and a fixed-seed sampled request to each
+Direct ID. Repeat with `"gaudium_method":"0"` and compare the generated
+token IDs at the same precision. Also check that the DSpine run proposed
+and accepted actual drafts. Set `gaudium_insight` to false to check the
+same input without NIC readouts. With previews enabled, count only the
+committed output tokens. Radar and probe rows correspond to committed
+inputs, so a 40-token reply can have 39 probe rows.
 
 ### V5 qualification
 

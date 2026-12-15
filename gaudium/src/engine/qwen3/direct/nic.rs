@@ -1,0 +1,210 @@
+//! Optional guarded NICs. Keep the scheduler, MME, compute workers and
+//! scale-out NICs stock. Discovery runs before allocating any model memory.
+use super::{layout::Layout, ModelSpec, Result, KV_CHUNK};
+use crate::{
+    core::kv_cache::KvDtype,
+    engine::{
+        insight::direct::{
+            profile::{Release, NAME},
+            DirectPlan, DirectStep, DirectTaps, TapNames, VerifiedArcs, View,
+        },
+        qwen3::tap_model,
+        qwen4::direct::device::Lease,
+    },
+    nic::{insight::InsightTap, layout as fw, start::check_image},
+    synapse::scal_fw::STOCK_DIR,
+};
+use g2cf_exec::{
+    firmware::{Plan, Role},
+    runtime::{
+        custom,
+        dag::{DagConfig, DagSession, ResidentBuffer},
+    },
+};
+use g2cf_proto::crypto::sha256;
+use std::{fs::File, io::Read, path::Path};
+fn read(path: &Path, len: usize) -> std::io::Result<Vec<u8>> {
+    let mut data = vec![];
+    File::open(path)?
+        .take(len as u64 + 1)
+        .read_to_end(&mut data)?;
+    if data.len() != len {
+        return Err(std::io::Error::other("wrong worker length"));
+    }
+    Ok(data)
+}
+fn profile(path: &Path) -> Result<(Plan, Release)> {
+    let nic = read(path, fw::IMAGE_BYTES as usize)?;
+    check_image(&nic)?;
+    let id = Release::identify(sha256(&nic))?;
+    let selection = id.stock_mme()?;
+    let plan = selection.verify(|role, name| {
+        if role == Role::NicScaleUp {
+            return Ok(nic.clone());
+        }
+        let image = selection.image(role).map_err(std::io::Error::other)?;
+        read(&Path::new(STOCK_DIR).join(name), image.size())
+    })?;
+    Ok((plan, id))
+}
+pub(super) fn open(
+    root: &Path,
+    cfg: DagConfig,
+    lease: &Lease,
+    verified: &VerifiedArcs,
+) -> Result<DagSession> {
+    let (plan, release) = profile(&root.join("images").join(NAME))?;
+    let active = plan.check_deployment(root, Path::new(STOCK_DIR))?;
+    if custom::dag_preflight(&active)?.is_some() {
+        return Err("expected the stock MME".into());
+    }
+    lease.verify()?;
+    // SAFETY: The process owns one leased context. Only our pinned scale-up
+    // image differs. It boots idle and keeps the stock status protocol.
+    // A physical ID and role must be confirmed twice before any commands.
+    let session = unsafe {
+        custom::open_dag(&active, cfg, None, |entry| {
+            if entry.image.sha256() != release.hash()? {
+                return Err("NIC image changed".into());
+            }
+            verified.confirmed(&entry)?;
+            Ok(())
+        })?
+    };
+    eprintln!("DSNIC verified {release:?} on stock MME");
+    Ok(session)
+}
+
+pub(super) fn plan(model: &ModelSpec, probes: Option<&Path>) -> Result<Option<DirectPlan>> {
+    Ok(DirectPlan::new(
+        tap_model(model, KvDtype::KvBf16),
+        KV_CHUNK,
+        1,
+        probes,
+    )?)
+}
+
+struct Fields {
+    names: TapNames,
+    slab: ResidentBuffer,
+}
+impl Fields {
+    fn view(&self, l: &Layout, name: &Option<String>, n: u64) -> Result<Option<View>> {
+        let Some(k) = name else { return Ok(None) };
+        let f = l.fields.get(k).ok_or_else(|| format!("unbound tap {k}"))?;
+        let all = self.slab.span();
+        if f.offset < l.weight_bytes || n > f.bytes || n == 0 {
+            return Err(format!("invalid tap view {k}").into());
+        }
+        Ok(Some((self.slab, all.subspan(f.offset, n)?)))
+    }
+}
+pub(super) struct Hooks {
+    fields: Fields,
+    inner: DirectTaps,
+}
+impl Hooks {
+    pub(super) fn bind(
+        l: &Layout,
+        s: &mut DagSession,
+        arcs: &VerifiedArcs,
+        slab: ResidentBuffer,
+        plan: DirectPlan,
+    ) -> Result<Self> {
+        let fields = Fields {
+            names: plan.names().clone(),
+            slab,
+        };
+        let keys = fields.view(l, &fields.names.kcache, KV_CHUNK * 1024 * 2)?;
+        let inner = plan.bind(s, arcs, keys.as_slice())?;
+        Ok(Self { fields, inner })
+    }
+    pub(super) fn begin(&mut self, tap: Option<InsightTap>) -> Result<()> {
+        self.inner.begin_request(0, tap)?;
+        Ok(())
+    }
+    // TODO(rusty-bends-overhaul): publish just the committed input rows.
+    // The final proposed suffix may be rejected or cut by the token limit.
+    pub(super) fn step(
+        &mut self,
+        l: &Layout,
+        s: &mut DagSession,
+        pos: usize,
+        t: u32,
+        count: usize,
+    ) -> Result<()> {
+        let (valid, rows) = committed(pos, t, count)?;
+        let query = self
+            .fields
+            .view(l, &self.fields.names.query, 12288 * u64::from(t))?;
+        let hidden = self
+            .fields
+            .view(l, &self.fields.names.hidden, 10240 * u64::from(t))?;
+        self.inner.step(
+            s,
+            DirectStep {
+                lane: 0,
+                valid,
+                trows: u64::from(t),
+                rows: &rows,
+                query,
+                hidden,
+            },
+        )?;
+        Ok(())
+    }
+    pub(super) fn close(self) -> Result<()> {
+        self.inner.close()?;
+        Ok(())
+    }
+}
+fn committed(pos: usize, t: u32, count: usize) -> Result<(u64, Vec<u32>)> {
+    if !matches!(t, 1 | 8 | 16)
+        || count == 0
+        || count > t as usize
+        || pos
+            .checked_add(t as usize)
+            .is_none_or(|n| n as u64 > KV_CHUNK)
+    {
+        return Err("invalid tap cursor, width or accepted prefix".into());
+    }
+    Ok(((pos + count) as u64, (0..count as u32).collect()))
+}
+#[test]
+fn only_committed_rows() {
+    for t in [1, 8, 16] {
+        for n in 1..=t {
+            assert_eq!(
+                committed(17, t, n as usize).unwrap(),
+                (17 + u64::from(n), (0..n).collect())
+            );
+        }
+        assert!(committed(17, t, 0).is_err() && committed(17, t, t as usize + 1).is_err());
+        assert!(
+            committed(usize::MAX, t, 1).is_err()
+                && committed(KV_CHUNK as usize + 1 - t as usize, t, 1).is_err()
+        );
+    }
+}
+
+pub(crate) fn preflight(root: &Path) -> std::result::Result<(), String> {
+    let (plan, _) = profile(&root.join("images").join(NAME)).map_err(|e| e.to_string())?;
+    plan.check_deployment(root, Path::new(STOCK_DIR))
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+/// Build or verify a private, process-local stock compute profile.
+pub fn nic_profile(args: &[String]) -> std::result::Result<(), String> {
+    match args {
+        [op, src, dest] if op == "stage" => {
+            let (plan, release) = profile(Path::new(src)).map_err(|e| e.to_string())?;
+            plan.stage(Path::new(dest), Path::new(STOCK_DIR))
+                .map_err(|e| e.to_string())?;
+            preflight(Path::new(dest))?;
+            eprintln!("[gaudium] staged stock MME, guarded NIC {release:?}");
+            Ok(())
+        }
+        [op, dest] if op == "preflight" => preflight(Path::new(dest)),
+        _ => Err("use --q3-nic-profile stage <nic> <dir> or preflight <dir>".into()),
+    }
+}

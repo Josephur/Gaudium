@@ -92,7 +92,7 @@ mod penalty_fields;
 mod proxy;
 mod recipe_prepare;
 mod direct;
-pub use direct::{run_direct_server, run_step_server};
+pub use direct::{run_alias_server, run_direct_server, run_dspine_server, run_routed_server, run_step_server, DirectAliases};
 mod media_lease;
 pub use recipe_prepare::RecipePreparation;
 use recipe_prepare::{
@@ -1224,6 +1224,14 @@ impl AppState {
         out
     }
 
+    fn is_direct(&self, idx: usize) -> bool {
+        self.comparison.as_ref().is_some_and(|owner| owner.direct_alias(&self.models[idx].id))
+    }
+
+    fn offers_ghosts(&self,idx:usize)->bool{
+        self.cfg.ghost_drafts&&(!self.is_direct(idx)||self.comparison.as_ref().is_some_and(|c|c.preview_alias(&self.models[idx].id)))
+    }
+
     fn props_json(&self, idx: usize, include_router: bool) -> String {
         let m = &self.models[idx];
         let speculative = self.run_facts(idx).drafter.is_some();
@@ -1323,7 +1331,7 @@ impl AppState {
         weight_control::props(self, idx, &mut out);
         out.push_str(&insight::props_member(self.insight_off(idx).as_deref(), &self.models[idx].id, self.models[idx].spec.family));
         // (only a server started with --ghost-drafts says so: nothing is added without it)
-        out.push_str(&ghost::props_member(self.cfg.ghost_drafts));
+        out.push_str(&ghost::props_member(self.offers_ghosts(idx)));
         // what this model is and how it runs (the same description the event stream carries)
         out.push_str(&format!(
             ",\"model_desc\":{}",
@@ -1377,8 +1385,25 @@ impl AppState {
         prepare_cancelled: &dyn Fn() -> bool,
     ) -> Result<(), String> {
         self.ensure_loaded_using(target_idx, force_unpark, wait_cancelled, prepare_cancelled, |cfg| {
-            if let Some(direct::Comparison::Direct(direct)) = &self.comparison {
-                return direct.load(cfg);
+            if let Some(selected) = &self.comparison {
+                let id = &self.models[target_idx].id;
+                match selected {
+                    direct::Comparison::Direct(owner) => return owner.load(cfg),
+                    direct::Comparison::DSpine {h6,nic,..} => {
+                        #[cfg(all(target_os="linux",target_arch="x86_64"))]
+                        return crate::engine::qwen3::direct::load(cfg,h6,nic.as_deref(),cfg.vision_max_patches>0);
+                        #[cfg(not(all(target_os="linux",target_arch="x86_64")))]
+                        {let _=(h6,nic);return Err("--q3-direct requires Linux x86-64".into())}
+                    }
+                    direct::Comparison::Aliases(routes) => {
+                        if let Some(owner) = routes.get(id) {
+                            // The existing card_op guard already retired the old
+                            // owner and checked the grant before reaching here.
+                            return owner.load(cfg, self.card.as_deref().map(|queue| queue.config()));
+                        }
+                    }
+                    direct::Comparison::WaveSteps => {}
+                }
             }
             match self.cfg.mock_engine {
                 Some(tok_s) => crate::engine::mock::MockEngine::load(cfg, tok_s)
@@ -1545,6 +1570,11 @@ impl AppState {
         let (mut qcfg, drafter_dir) = engine_config_of(&self.cfg, &m.id, &m.dir, m.max_ctx);
         qcfg.q4_step_prefill = matches!(self.comparison, Some(direct::Comparison::WaveSteps));
         qcfg.host_cache = self.host_cache.clone();
+        if let Some(direct::Comparison::Aliases(routes)) = &self.comparison {
+            if let Some(route) = routes.get(&m.id) {
+                route.configure(&mut qcfg);
+            }
+        }
 
         // what this load leaves off of the features on the NIC cores (`nic::options::decide`)
         crate::nic::options::begin_load();
@@ -1565,7 +1595,14 @@ impl AppState {
                 return Err(self.finish_failed_load(e, td, "load failed"));
             }
         };
-        let jobs = match self.cfg.recipe_preparation {
+        // A Direct worker has no Synapse recipes. The setting remains
+        // unchanged for every Wave model, including the same checkpoint.
+        let preparation = if self.is_direct(target_idx) {
+            RecipePreparation::OnDemand
+        } else {
+            self.cfg.recipe_preparation
+        };
+        let jobs = match preparation {
             RecipePreparation::OnDemand => VecDeque::new(),
             RecipePreparation::Idle => eng.decode_recipes().into_iter().map(Into::into).collect(),
             RecipePreparation::Eager => {
@@ -2656,11 +2693,17 @@ fn engine_config_of(
 /// kernels do not reach, or whose smallest device-memory plan is larger than the card's whole
 /// user HBM (`card_hbm`, `None` when no card is visible), refuses the start with the numbers.
 /// A model whose configuration cannot be planned here is left to its load, which reports it.
-fn launch_checks(cfg: &ServerConfig, card_hbm: Option<u64>) -> Result<(), String> {
+fn launch_checks(cfg: &ServerConfig, card_hbm: Option<u64>, selection: Option<&direct::Comparison>) -> Result<(), String> {
     use crate::engine::LaunchCheck;
     // (the engine decides the NIC-core features as the server it starts in does)
     crate::nic::options::set_several_models(serves_several_models(cfg));
     for entry in &cfg.models {
+        if let Some(direct::Comparison::Aliases(routes)) = selection {
+            if let Some(owner) = routes.get(&entry.id) {
+                owner.check_memory(&entry.id, card_hbm)?;
+                continue;
+            }
+        }
         let max_ctx = served_max_ctx(cfg, &entry.id, &entry.dir);
         let (qcfg, _) = engine_config_of(cfg, &entry.id, &entry.dir, max_ctx);
         match crate::engine::launch_check(&qcfg, card_hbm) {
@@ -3070,14 +3113,18 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
         let card_hbm = crate::media::probe::probe_hw_media()
             .map(|p| p.dram_size_bytes)
             .filter(|&b| b > 0);
-        if let Some(direct::Comparison::Direct(owner)) = &comparison {
-            let planned = owner.resident_bytes;
+        let resident = match &comparison {
+            Some(direct::Comparison::Direct(owner)) => Some(owner.resident_bytes),
+            Some(direct::Comparison::DSpine {resident_bytes,..}) => Some(*resident_bytes),
+            _ => None,
+        };
+        if let Some(planned) = resident {
             if let Some(capacity) = card_hbm.filter(|&n| n < planned) {
                 return Err(format!("Direct-SCAL needs {planned} HBM bytes, card has {capacity}"));
             }
             eprintln!("[server] Direct-SCAL resident allocation {planned} bytes including SDK reservations");
         } else {
-            launch_checks(&cfg, card_hbm)?;
+            launch_checks(&cfg, card_hbm, comparison.as_ref())?;
         }
     }
 
@@ -5975,7 +6022,8 @@ fn run_chat(
     // CPU media can be prepared before admission. A hardware decoder must
     // borrow the resident context, so only probe sizes in that case. Never
     // supply an unbound decoder to a pixel-producing pass.
-    let device_media = !prompt.media.is_empty() && m.vision.as_ref().is_some_and(|serve| {
+    // A Direct worker has no resident decoder context in the parent.
+    let device_media = !state.is_direct(idx) && !prompt.media.is_empty() && m.vision.as_ref().is_some_and(|serve| {
         crate::vision::media::needs_card_decode(&prompt.media, serve, &state.media)
     });
     let pass = if device_media {
@@ -6817,9 +6865,9 @@ fn run_prompt(
         seed: choices::choice_seed(seed, r as u64),
         logprobs: taps[r].clone(),
         insight: insight_tap.clone().filter(|_| r == 0),
-        // Neither comparison owner exposes steering. An actual steering
-        // request was rejected by steer_ask before loading the engine.
-        steer: state.comparison.is_none().then(|| steer[r].clone()),
+        // A separate Direct alias must not change another model's steering.
+        steer: (!state.comparison.as_ref().is_some_and(|s| s.selects(&state.models[idx].id)))
+            .then(|| steer[r].clone()),
         ..params.clone()
     };
 
@@ -6991,7 +7039,7 @@ fn run_prompt(
     // Ghost drafts (`ghost.rs`): on a server that offers them, for a request that asks, when the
     // reply is one streamed chat choice the engine reports its launches for.
     let ghost_on = crate::verified::ghost_on(
-        state.cfg.ghost_drafts,
+        state.offers_ghosts(idx),
         ghost::asked(val),
         stream_mode && matches!(api, Api::Chat) && n_out == 1 && live.is_some(),
     );

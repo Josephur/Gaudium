@@ -13,7 +13,7 @@ fn valid_id(id: i32) -> bool {
 
 // TODO(rusty-bends-overhaul): Prompt, forced and predicted IDs are in the
 // embedding table. Cursor 4096 and out-of-range IDs never reach device code.
-pub(super) fn admit(prompt: &[i32], p: &GenParams) -> Reply<SequenceBudget> {
+pub(in crate::engine::qwen4::direct) fn admit(prompt: &[i32], p: &GenParams) -> Reply<SequenceBudget> {
     if prompt.is_empty()
         || !prompt
             .iter()
@@ -24,11 +24,10 @@ pub(super) fn admit(prompt: &[i32], p: &GenParams) -> Reply<SequenceBudget> {
     }
     if p.spec_k.is_some_and(|k| k != 0)
         || p.force_draft_k.is_some()
-        || p.insight.is_some()
         || p.steer.is_some()
         || p.ghost.is_some()
     {
-        return Err("direct Qwen4 supports BF16 K=0 text without step taps".into());
+        return Err("direct Qwen4 supports BF16 K=0 text without steering or ghost drafts".into());
     }
     super::validate_sampler(p)?;
     SequenceBudget::admit(prompt.len() as u64, Some(p.max_new), KV_CHUNK)
@@ -234,7 +233,8 @@ impl Model<'_> {
         let forced = params.force_tokens.as_ref().and_then(|f| f.get(pos));
         let trace = forced.is_some() && self.verbose;
         let sample = params.temperature > 0.0 || params.host_picked();
-        let mut row = if sample
+        let remote = self.remote.filter(|host| host.needs_row());
+        let mut row = if sample || remote.is_some()
             || params.logprobs.is_some()
             || params.sample_check
             || forced.is_some()
@@ -274,6 +274,12 @@ impl Model<'_> {
         } else {
             None
         };
+        // A routed service retains its grammar, sampling and logprob state
+        // in the HTTP process. Send the original row before any masking.
+        if let Some(host) = remote {
+            let row = row.as_deref().ok_or("missing Direct host row")?;
+            return host.pick(predicted, row)?.ok_or_else(|| PickRejected("host rejected the row".into()).into());
+        }
         // Check the device argmax against the original row before applying
         // any mask. The same input row keys the Wave and Direct samplers.
         let picked = if sample {
@@ -303,8 +309,12 @@ impl Model<'_> {
         windows: &[ProfileWindow],
         request: u64,
         cache: &mut cache::Cache,
+        mut taps: Option<&mut taps::Taps>,
     ) -> Result<GenReport> {
         let mut budget = admit(&r.prompt, &r.params)?;
+        if let Some(taps) = taps.as_mut() {
+            taps.begin(r)?;
+        }
         let mut capture = self.readout.map(|_| head::Capture::default());
         if capture.is_some()
             && (request != 0
@@ -387,6 +397,12 @@ impl Model<'_> {
                 .map_err(|e| format!("direct prefill {position}: {e}"))?;
                 cache.capture(session, &reuse, position as u64 + 1, self.lease)?;
                 self.live.prefill_progress(position as u64 + 1);
+                if let Some(host) = self.remote {
+                    let completed = position as u64 + 1;
+                    if completed.is_multiple_of(32) && host.cancelled(completed)? {
+                        r.cancel.store(true, Ordering::Relaxed);
+                    }
+                }
             }
             if let Some(archive) = &self.save {
                 // Capture immediately after the body drains. Use the same
@@ -434,6 +450,12 @@ impl Model<'_> {
                 self.live
                     .first_token(Some((now - start).as_secs_f64() * 1000.), 1);
             } else {
+                // The first prediction is prefill. A subsequent step reads
+                // generated token i and supplies its row, as on Wave.
+                if let Some(taps) = taps.as_mut().filter(|_| r.params.insight.is_some()) {
+                    self.lease.verify()?;
+                    taps.step(session, (r.prompt.len() + report.generated_tokens.len()) as u64)?;
+                }
                 self.live
                     .step_with(1, 0, 0, readout::step_key(1, false), || {
                         readout::step(self.spec, KV_CHUNK, 1)

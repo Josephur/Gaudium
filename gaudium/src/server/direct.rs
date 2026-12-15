@@ -1,12 +1,33 @@
-//! Matched externally leased Qwen4 owners behind the ordinary HTTP server.
+//! Matched externally leased Direct owners behind the ordinary HTTP server.
 //! All requests use the same admission, tokenizer, queue and response code.
 use super::{GenEngine, Qwen3Config, ServerConfig, KV_CHUNK};
 use crate::engine::fp8_graph::WeightPrecision;
 use std::path::PathBuf;
 
+mod aliases;
+pub use aliases::{run_alias_server, run_routed_server, DirectAliases};
+
 pub(super) enum Comparison {
+    Aliases(aliases::Routes),
     Direct(Direct),
+    DSpine { h6: PathBuf, nic: Option<PathBuf>, resident_bytes: u64 },
     WaveSteps,
+}
+
+impl Comparison {
+    pub(super) fn preview_alias(&self,id:&str)->bool{
+        matches!(self,Self::Aliases(routes) if matches!(routes.get(id),Some(aliases::Route::DSpine{..})))
+    }
+    pub(super) fn direct_alias(&self, id: &str) -> bool {
+        !matches!(self, Self::WaveSteps) && self.selects(id)
+    }
+
+    pub(super) fn selects(&self, id: &str) -> bool {
+        match self {
+            Self::Aliases(routes) => routes.contains_key(id),
+            Self::WaveSteps | Self::Direct(_) | Self::DSpine { .. } => true,
+        }
+    }
 }
 
 pub(super) struct Direct {
@@ -224,11 +245,15 @@ pub fn run_direct_server(
     };
     let owner = Direct {
         h6,
-        nic,
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         options,
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        resident_bytes: options.serving_bytes(&spec, slots)?,
+        resident_bytes: options.serving_bytes(
+            &spec, slots,
+            crate::nic::options::get().probes_for(Some(&model.id)).as_deref(),
+            nic.is_some(),
+        )?,
+        nic,
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         resident_bytes: 0,
     };
@@ -293,4 +318,43 @@ mod tests {
             assert!(super::allowed(f), "{f}");
         }
     }
+}
+
+/// Single externally leased Direct model. The host image tower and CPU
+/// decoder share no Synapse runtime with the SCAL owner.
+pub fn run_dspine_server(
+    mut cfg: ServerConfig, flags: &[&str], h6: PathBuf, nic: Option<PathBuf>,
+) -> Result<(), String> {
+    if let Some(flag)=flags.iter().find(|flag| !shared(flag) && !matches!(**flag,
+        "--q3-direct" | "--q3-direct-nic" | "--draft-model" | "--draft-k" | "--draft-fp8"
+        | "--fp8-act" | "--fp8-cache" | "--cache-dir" | "--vision-host" | "--vision-host-mb"
+        | "--model-vision" | "--vision-max-patches" | "--vision-max-tokens"
+    )){
+        return Err(format!("--serve --q3-direct does not support {flag}"))
+    }
+    let [model]=cfg.models.as_slice() else{
+        return Err("--serve --q3-direct needs one Qwen3.8-27B model".into())
+    };
+    if cfg.max_ctx!=KV_CHUNK || cfg.parallel!=1 || cfg.card_queue.is_some()||cfg.mock_engine.is_some()||
+        cfg.turn_prefill||cfg.ghost_drafts||cfg.embeddings||cfg.per_model.iter().any(|(key,o)|{
+            key!=&model.id||o.own_mtp||o.parallel.is_some_and(|v|v!=1)||o.max_ctx.is_some_and(|v|v!=KV_CHUNK)
+                ||o.vision_device==Some(crate::verified::VisDevice::VisCard)
+        }){
+        return Err("--serve --q3-direct requires an external lease, context 4096, one lane and host vision".into())
+    }
+    cfg.vision_host=true;
+    cfg.audio_max_tokens=0;
+    cfg.vdec.mode=crate::verified::VdecMode::VdecModeCpu;
+    cfg.vdec.hbm_bps=0;
+    cfg.prefix_slots=0;
+    cfg.cache_ram_bytes=Some(0);
+    cfg.recipe_preparation=super::RecipePreparation::OnDemand;
+    let qcfg=super::engine_config_of(&cfg,&model.id,&model.dir,KV_CHUNK).0;
+    #[cfg(all(target_os="linux",target_arch="x86_64"))]
+    {
+        let resident_bytes=crate::engine::qwen3::direct::serving_bytes(&qcfg,nic.is_some())?;
+        super::run_server_with(cfg,Some(Comparison::DSpine{h6,nic,resident_bytes}))
+    }
+    #[cfg(not(all(target_os="linux",target_arch="x86_64")))]
+    {let _=(qcfg,h6,nic);Err("--q3-direct requires Linux x86-64".into())}
 }

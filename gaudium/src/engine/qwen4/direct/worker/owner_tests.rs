@@ -1,0 +1,327 @@
+//! No device, runtime libraries, model files, external queue or listening socket.
+//! Re-exec this exact unit test with one private socket for the owner endpoint.
+use super::*;
+use crate::{
+    engine::qwen4::tests::spec_35b,
+    nic::insight::{Item, ProbeFrame, RadarFrame},
+};
+
+struct TestDecode {
+    remote: Arc<Remote>,
+    spec: ModelSpec,
+}
+
+impl GenEngine for TestDecode {
+    fn spec(&self) -> &ModelSpec {
+        &self.spec
+    }
+    fn max_ctx(&self) -> u64 {
+        4096
+    }
+    fn hbm_bytes(&self) -> [u64; 5] {
+        [1, 2, 3, 4, 5]
+    }
+    fn generate_cancellable(
+        &mut self,
+        prompt: &[i32],
+        p: &GenParams,
+        cancel: Option<&AtomicBool>,
+        on_token: &mut dyn FnMut(i32),
+    ) -> Result<GenReport, String> {
+        if prompt == [101] {
+            return Err("rejected before execution".into());
+        }
+        let mut r = GenReport {
+            prompt_tokens: prompt.len(),
+            ..Default::default()
+        };
+        if self.remote.cancelled(prompt.len() as u64).unwrap() {
+            r.stopped_by_cancel = true;
+            return Ok(r);
+        }
+        for pos in 0..p.max_new {
+            if cancel.unwrap().load(Ordering::Acquire) {
+                r.stopped_by_cancel = true;
+                break;
+            }
+            let id = if self.remote.needs_row() {
+                let mut row = vec![0; VOCAB];
+                row[10] = 0x4080;
+                self.remote
+                    .pick(10, &row)
+                    .unwrap()
+                    .ok_or("host picker error")?
+            } else {
+                10 + pos as i32
+            };
+            if pos > 0 {
+                if let Some(t) = &p.insight {
+                    let base = t.base();
+                    let step = pos - 1;
+                    let gen_from = base + step;
+                    t.push(Item::Radar(RadarFrame {
+                        step,
+                        gen_from,
+                        gen_to: gen_from + 1,
+                        chunk_tokens: 32,
+                        scores: vec![1, -3, 9],
+                        exp: -3,
+                        core_us: 17.,
+                    }));
+                    t.push(Item::Probes(ProbeFrame {
+                        step,
+                        base,
+                        gen_from,
+                        values: vec![vec![-1., step as f32]],
+                        core_us: 33.,
+                    }));
+                }
+            }
+            r.generated_tokens.push(id);
+            on_token(id);
+        }
+        r.launches = r.generated_tokens.len().saturating_sub(1) as u64;
+        Ok(r)
+    }
+}
+
+#[test]
+fn protocol_peer() {
+    let Ok(mode) = std::env::var("DIRECT_OWNER_TEST") else {
+        return;
+    };
+    let socket = UnixStream::from(io::stdin().as_fd().try_clone_to_owned().unwrap());
+    let remote = Arc::new(Remote {
+        wire: Mutex::new(Link::new(socket).unwrap()),
+        rows: AtomicBool::new(false),
+        previews: AtomicBool::new(false),
+        queue_member: None,
+    });
+    let mut engine = TestDecode {
+        remote: remote.clone(),
+        spec: spec_35b(),
+    };
+    remote.serve(&mut engine).unwrap();
+    drop(engine);
+    if mode == "normal" {
+        remote.link().unwrap().respond(CLOSED).unwrap();
+    }
+}
+
+fn test_worker(mode: &str) -> Worker {
+    let (parent, socket) = UnixStream::pair().unwrap();
+    parent
+        .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+        .unwrap();
+    let mut link = Link::new(parent).unwrap();
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            concat!(module_path!(), "::protocol_peer")
+                .strip_prefix("gaudium::")
+                .unwrap(),
+        ])
+        .env("DIRECT_OWNER_TEST", mode)
+        .stdin(Stdio::from(OwnedFd::from(socket)))
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    assert_eq!(link.code().unwrap(), READY);
+    let ledger = std::array::from_fn(|_| link.recv().unwrap());
+    assert_eq!(ledger, [1, 2, 3, 4, 5]);
+    assert_eq!(link.recv().unwrap(), VERSION);
+    Worker {
+        ds: None,
+        child,
+        link,
+        spec: spec_35b(),
+        state: State::Idle,
+        ledger,
+        live: LiveReporter::in_memory("test", "test", "test"),
+        teardown: Teardown::default(),
+    }
+}
+
+#[test]
+fn real_socket_reuses_the_owner_for_radar_probes_plain_generation_and_cancellation() {
+    let mut engine = test_worker("normal");
+    let tap = InsightTap::new();
+    tap.set_base(11);
+    let mut p = GenParams {
+        max_new: 3,
+        insight: Some(tap.clone()),
+        ..Default::default()
+    };
+    let mut streamed = Vec::new();
+    let r = engine
+        .generate_cancellable(&[1], &p, None, &mut |id| streamed.push(id))
+        .unwrap();
+    assert_eq!(r.generated_tokens, streamed);
+    assert_eq!(r.generated_tokens, [10, 11, 12]);
+    let items = tap.drain();
+    assert_eq!(items.len(), 4);
+    assert!(
+        matches!(&items[0],Item::Radar(f) if f.gen_from==11 && f.exp==-3 && f.scores==[1,-3,9])
+    );
+    assert!(
+        matches!(&items[3],Item::Probes(f) if f.base==11 && f.gen_from==12 && f.values[0]==[-1.,1.])
+    );
+    p.insight = None;
+    let normal = engine
+        .generate_cancellable(&[1], &p, None, &mut |_| {})
+        .unwrap();
+    assert_eq!(r.generated_tokens, normal.generated_tokens);
+    assert!(tap.drain().is_empty());
+    assert!(engine
+        .generate_cancellable(&[101], &p, None, &mut |_| {})
+        .is_err());
+    assert!(!engine.is_poisoned());
+    let stop = AtomicBool::new(false);
+    let r = engine
+        .generate_cancellable(&[1], &p, Some(&stop), &mut |_| {
+            stop.store(true, Ordering::Release)
+        })
+        .unwrap();
+    assert!(r.stopped_by_cancel);
+    assert_eq!(r.generated_tokens, [10]);
+    let r = engine
+        .generate_cancellable(&[1], &p, Some(&stop), &mut |_| panic!("cancelled"))
+        .unwrap();
+    assert!(r.stopped_by_cancel && r.generated_tokens.is_empty());
+    let td = engine.teardown_status().unwrap();
+    drop(engine);
+    assert_eq!(*td.lock().unwrap(), None);
+}
+
+#[test]
+fn parent_applies_forcing_and_logprobs_before_handing_a_token_back() {
+    let mut engine = test_worker("normal");
+    let lp = crate::logprobs::LogprobTap::new(1);
+    let p = GenParams {
+        max_new: 2,
+        force_tokens: Some(vec![8, 9]),
+        logprobs: Some(lp.clone()),
+        ..Default::default()
+    };
+    let r = engine
+        .generate_cancellable(&[1], &p, None, &mut |_| {})
+        .unwrap();
+    assert_eq!(r.generated_tokens, [8, 9]);
+    assert_eq!(r.forks.len(), 2);
+    assert!(lp.pop().is_some() && lp.pop().is_some() && lp.pop().is_none());
+}
+
+#[test]
+fn absence_of_a_clean_close_blocks_reuse_even_on_zero_exit() {
+    let engine = test_worker("missing");
+    let td = engine.teardown_status().unwrap();
+    drop(engine);
+    assert!(td
+        .lock()
+        .unwrap()
+        .as_deref()
+        .unwrap()
+        .contains("receipt=false"));
+}
+
+#[test]
+fn reject_unbounded_frames_invalid_offsets_and_unowned_tokens() {
+    let (a, b) = UnixStream::pair().unwrap();
+    let (mut src, mut dst) = (Link::new(a).unwrap(), Link::new(b).unwrap());
+    src.send(u64::MAX).unwrap();
+    src.send(VOCAB as u64).unwrap();
+    src.send(4).unwrap();
+    src.flush().unwrap();
+    assert!(dst.recv_ids(4096).is_err());
+    assert!(dst.id().is_err());
+    assert!(dst.recv_frame(RADAR, 0, 2).is_err());
+}
+
+#[test]
+fn profile_and_filters_are_process_local() {
+    let before = std::env::var_os("SCAL_CFG_OVERRIDE_PATH");
+    let profile = Path::new("/private/mock-profile");
+    let cmd = command(profile);
+    let vars: std::collections::BTreeMap<_, _> = cmd
+        .get_envs()
+        .map(|(k, v)| (k.to_string_lossy().into_owned(), v.unwrap().to_owned()))
+        .collect();
+    assert_eq!(vars["SCAL_CFG_OVERRIDE_PATH"], profile.join("config.json"));
+    assert_eq!(vars["HABANA_SCAL_BIN_PATH"], profile.join("images"));
+    assert_eq!(vars["HABANA_SHIM_DISABLE"], "1");
+    assert!(!vars.contains_key("HABANA_SCAL_DEBUG_BIN_PATH"));
+    assert_eq!(before, std::env::var_os("SCAL_CFG_OVERRIDE_PATH"));
+}
+
+// The queue flag is process-wide. Exercise each mode in its own child so
+// the test neither changes the parent's reporter policy nor uses a live queue.
+#[test]
+fn reporter_peer() {
+    let Some(dir) = std::env::var_os("DIRECT_REPORTER_TEST") else {
+        return;
+    };
+    let socket = UnixStream::from(io::stdin().as_fd().try_clone_to_owned().unwrap());
+    let mut wire = Link::new(socket).unwrap();
+    let remote = Remote {
+        queue_member: read_open(&mut wire).unwrap(),
+        wire: Mutex::new(wire),
+        rows: AtomicBool::new(false),
+        previews: AtomicBool::new(false),
+    };
+    remote.inherit_queue_membership();
+    let live = LiveReporter::from_env("gaudium", "test", "engine", false);
+    live.set_model("direct-test");
+    live.set_phase("idle", "ready");
+    let file = Path::new(&dir)
+        .join("live")
+        .join(format!("worker.{}.json", std::process::id()));
+    assert!(std::fs::read_to_string(&file)
+        .unwrap()
+        .contains("direct-test"));
+    drop(live);
+    assert!(!file.exists());
+}
+
+#[test]
+fn worker_reports_live_but_only_external_leases_update_the_holder() {
+    use std::fs;
+    let root = std::env::temp_dir().join(format!("direct-reporter-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let dir = root.join("live");
+    fs::create_dir(&dir).unwrap();
+    fs::write(root.join(".meta"), b"").unwrap();
+    let original = "owner=test-worker\nnote=queue ticket\nprogress=queue status\n";
+    for tag in [OPEN_QUEUED, OPEN] {
+        fs::write(root.join("holder"), original).unwrap();
+        let (parent, socket) = UnixStream::pair().unwrap();
+        let mut link = Link::new(parent).unwrap();
+        link.tag(tag).unwrap();
+        link.send(VERSION).unwrap();
+        link.flush().unwrap();
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                concat!(module_path!(), "::reporter_peer")
+                    .strip_prefix("gaudium::")
+                    .unwrap(),
+            ])
+            .env_clear()
+            .env("DIRECT_REPORTER_TEST", &root)
+            .env("GAUDI_CARDLOCK_DIR", &root)
+            .env("GAUDI_CARD_OWNER", "test-worker")
+            .env("GAUDI_LIVE_DIR", &dir)
+            .env("GAUDI_LIVE_TAG", "worker")
+            .env("GAUDI_CARD_NO_HBM_REPORT", "1")
+            .stdin(Stdio::from(OwnedFd::from(socket)))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let current = fs::read_to_string(root.join("holder")).unwrap();
+        if tag == OPEN_QUEUED {
+            assert_eq!(current, original);
+        } else {
+            assert!(current.contains("direct-test"), "{current}");
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
+}

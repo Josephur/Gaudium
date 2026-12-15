@@ -9,7 +9,7 @@
 //! 2. A described family's `TapModel` is refused by `TapModel::check` (tensor names, head shape,
 //!    hidden rows), or a family is both described and listed as pending.
 //! 3. A live engine (`impl GenEngine for ...` under `src/engine/`, excluding `mock.rs` and test
-//!    modules) neither runs the shared taps (`insight::Taps`) nor is listed as pending, or a
+//!    modules) neither runs the shared taps (`insight::Taps` or `insight::direct::DirectTaps`) nor is listed as pending, or a
 //!    pending engine does not refuse a feature through `options::untapped_engine`.
 
 use std::collections::BTreeSet;
@@ -301,9 +301,45 @@ fn every_live_engine_runs_the_shared_taps_or_is_pending() {
                 .unwrap_or_else(|e| panic!("live engine `{module}`: read {}: {e}", child_path.display()));
             src.push_str(&text);
         }
-        if matches!(module.as_str(), "embed" | "qwen4/direct/decode") {
-            // Embedding has no decode step. Direct-SCAL has no NIC taps in its
-            // CLI-only row programs. Both must reject requests for these features.
+        if module == "qwen3/direct/engine" {
+            // Direct DSpine observes just the committed rows after a drain.
+            // Check both the in-process owner and the queued transport.
+            let dir = engine_dir.join("qwen3/direct");
+            let nic = fs::read_to_string(dir.join("nic.rs")).expect("Direct DSpine binding");
+            let owner = fs::read_to_string(dir.join("runtime.rs")).expect("Direct DSpine owner");
+            let link = fs::read_to_string(engine_dir.join("qwen4/direct/worker/dspine.rs"))
+                .expect("Direct DSpine transport");
+            assert!(src.contains("runtime::run(") && src.contains("self.ready.tapped"));
+            assert!(owner.contains("nic::Hooks::bind(") && owner.contains("nic::Hooks::close"));
+            assert!(owner.contains("t.begin(p.insight.clone())") && owner.contains("self.publish(pos, t, committed)"));
+            assert!(nic.contains("DirectPlan::new(") && nic.contains("plan.bind("));
+            assert!(nic.contains("self.inner.begin_request(") && nic.contains("self.inner.step("));
+            assert!(nic.contains("committed(pos, t, count)") && nic.contains("rows: &rows"));
+            assert!(nic.contains("self.inner.close("));
+            assert!(owner.contains("c.block(") && link.contains("tap.push(frame)"));
+            continue;
+        }
+        if module == "qwen4/direct/worker" {
+            let owner = fs::read_to_string(engine_dir.join(module).join("owner.rs")).expect("Direct worker");
+            assert!(src.contains("DirectPlan::new(") && src.contains("tap.push(w.recv_frame("));
+            assert!(owner.contains("load_with_transport(") && owner.contains("w.frames("));
+            continue;
+        }
+        if module == "qwen4/direct/decode" {
+            // Direct owns the same feature selection and a synchronous bridge.
+            // Check the model owner, retained views and decode loop together.
+            let dir = engine_dir.join(module);
+            let taps = fs::read_to_string(dir.join("taps.rs")).expect("Direct tap binding");
+            let step = fs::read_to_string(dir.join("step.rs")).expect("Direct decode step");
+            assert!(src.contains("DirectPlan::new(") && src.contains("Schedule::Token"));
+            assert!(src.contains("taps::Taps::bind(") && src.contains("taps::Taps::close"));
+            assert!(taps.contains("insight::direct::") && taps.contains("DirectTaps"));
+            assert!(taps.contains(".begin_request(") && taps.contains("DirectStep {"));
+            assert!(step.contains("taps.begin(") && step.contains("taps.step("));
+            continue;
+        }
+        if module == "embed" {
+            // Embedding has no decode step and must reject these features.
             assert!(
                 src.contains("nic::options::untapped_reason"),
                 "live engine `{module}` ({}) has no decode taps and must reject NIC tap flags via nic::options::untapped_reason",

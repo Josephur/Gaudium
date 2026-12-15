@@ -317,14 +317,54 @@ fn map_block(fd: c_int, addr: u64) -> Result<(*mut u32, u64), String> {
     map_hw_block(fd, addr, fw::DCCM_BYTES)
 }
 
-fn open_core(fd: c_int, arc: u32, role: u32) -> Result<CoreLink, String> {
+fn map_core(fd: c_int, arc: u32, role: u32) -> Result<CoreLink, String> {
     let addr = dccm_block(arc).ok_or_else(|| format!("ARC {arc} is not a NIC core"))?;
     let (base, bytes) = map_block(fd, addr)?;
     let mut c = CoreLink { base, bytes, seq: 0, state: v::NcCore::NcOff, arc, role, trouble: None };
     // the mailbox may hold the sequence number of an earlier session of this process
     c.seq = c.blk(block::ACK_SEQ);
+    Ok(c)
+}
+
+fn open_core(fd: c_int, arc: u32, role: u32) -> Result<CoreLink, String> {
+    let mut c = map_core(fd, arc, role)?;
     c.verify(role)?;
     Ok(c)
+}
+
+/// An out-of-band mailbox of a leased, authenticated Direct-SCAL owner.
+/// No thread or mapping survives the owning DAG. A late acknowledgement
+/// is a failed operation even when the core eventually retires it.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) struct DirectLink(pub(crate) CoreLink);
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl DirectLink {
+    pub(crate) fn open(fd: c_int, arc: u32, role: u32) -> Result<Self, String> {
+        let mut link = Self(map_core(fd, arc, role)?);
+        link.0.verify(role)?;
+        Ok(link)
+    }
+
+    // TODO(rusty-bends-overhaul): Never release the DAG while an ARC can
+    // still read a supplied address, including on a timeout or unwind.
+    pub(crate) fn close(&mut self) -> Result<(), String> {
+        if !self.0.quiet() && !self.0.stop(QUIET_WAIT) {
+            eprintln!("[gaudium] waiting for NIC ARC {} to retire its request before Direct teardown", self.0.arc);
+            while !self.0.stop(QUIET_WAIT) {}
+        }
+        match &self.0.trouble {
+            Some(reason) => Err(format!("NIC ARC {}: {reason}", self.0.arc)),
+            None => Ok(()),
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl Drop for DirectLink {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
 }
 
 /// Finds the engine's firmware on the cores with a role, for a device just opened, when

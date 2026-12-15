@@ -291,7 +291,8 @@ fn print_usage() {
          \x20                       both images. V1 images and prefill keep V1 routing.\n\
          \x20                       With --serve, applies only to Qwen4-35B-A3B models. At least\n\
          \x20                       one must be configured. Other families keep their usual path.\n\
-         \x20 --context-radar       Opt-in (default: off; needs --nic-firmware). One NIC core keeps\n\
+         \x20 --context-radar       Off by default. On Wave, use --nic-firmware. On Direct, use\n\
+         \x20                       --q3-direct-nic or --q4-direct-nic. One NIC core keeps\n\
          \x20                       a summary of every chunk of the context (the summed keys of one\n\
          \x20                       attention layer) and, for each decode step, scores the step's\n\
          \x20                       queries against every summary. A request that asks\n\
@@ -319,7 +320,8 @@ fn print_usage() {
          \x20                       (on Inkling 2: a global application of the looped trunk;\n\
          \x20                       default: the one nearest to four fifths of the depth)\n\
          \x20 --mind-reader <probes file> | <model id>=<probes file>\n\
-         \x20                       Opt-in (default: off; needs --nic-firmware). One NIC core runs\n\
+         \x20                       Off by default. On Wave, use --nic-firmware. On Direct, use\n\
+         \x20                       --q3-direct-nic or --q4-direct-nic. One NIC core runs\n\
          \x20                       the file's linear probes on the hidden state of every generated\n\
          \x20                       token (the output rows of the layer the file names). A request\n\
          \x20                       that asks (\"gaudium_insight\": true) gets the values on its\n\
@@ -1105,12 +1107,25 @@ fn print_usage() {
          \x20                       other families: the model's own template, reasoning off with --no-think)\n\
          \x20 --no-think            Disable thinking block (with --chat)\n\
          \x20 --system <text>       System prompt (with --chat)\n\
+         \x20 --q3-direct <H6>      Direct-SCAL DSpine for Qwen3.8-27B on Linux x86-64.\n\
+         \x20                       Supply H6, --draft-model, one lane and context 4096.\n\
+         \x20                       BF16 or FP8 with a matching drafter and BF16 KV and head.\n\
+         \x20                       Uses the host image tower and a single external card lease.\n\
+         \x20 --q3-direct-model <id> With --serve, select this exact DSpine alias. Repeat for\n\
+         \x20                       BF16 and FP8. Set --model-ctx id=4096 --parallel id=1,\n\
+         \x20                       --draft-model id=path and --model-vision id=host or off.\n\
+         \x20                       Requires --q3-direct and a staged --q3-direct-nic profile.\n\
+         \x20 --q3-nic-profile stage <nic> <dir>  Stage a guarded NIC with stock compute.\n\
+         \x20 --q3-nic-profile preflight <dir>    Verify a staged profile offline.\n\
+         \x20                       --q3-direct-worker is an internal socket entry point.\n\
+         \x20 --q3-direct-nic <dir> Optional staged Direct NIC profile for --context-radar\n\
+         \x20                       and --mind-reader. Otherwise uses stock NICs.\n\
          \x20 --q4-direct <H6>      Experimental --generate or --serve on Linux x86-64. Qwen4 BF16,\n\
          \x20                       K=0 text, one lane, --max-ctx 4096 (3968 usable tokens).\n\
          \x20                       Greedy uses the card argmax. Positive temperatures use the\n\
          \x20                       host sampler with --seed, --top-k, --top-p and --min-p.\n\
          \x20                       Requires gaudi-card, verified H6 and the Compact MME SCAL patch.\n\
-         \x20                       Start with --generate or --serve and omit global runtime flags.\n\
+         \x20                       Omit global runtime flags except the optional NIC taps below.\n\
          \x20                       Direct serving takes one Qwen4-35B-A3B model, an external\n\
          \x20                       card lease and text input only. No draft or recipe options.\n\
          \x20                       Direct prefix reuse is off by default. --prefix-cache 1..16\n\
@@ -1122,9 +1137,18 @@ fn print_usage() {
          \x20 --q4-direct-g2r1 <parallel|reports>  With --q4-direct, require a pinned G2R1 MME\n\
          \x20                       image on both cores. Use parallel MMIO (needs two CPUs) or\n\
          \x20                       guarded reports. The original Compact image is the default.\n\
+         \x20 --q4-direct-model <id> With --serve, select a separate BF16 text alias.\n\
+         \x20                       Other models stay on Wave. Repeat for more IDs.\n\
+         \x20                       Use one lane, context 4096, no vision or drafter,\n\
+         \x20                       Reports, token and an absolute --q4-direct-nic profile.\n\
+         \x20                       --q4-direct-worker is an internal socket entry point.\n\
          \x20 --q4-direct-nic <dir> With --q4-direct, verify the staged scale-up NICs at boot.\n\
-         \x20                       Read-only. Requires the matching --q4-nic-profile directory,\n\
-         \x20                       process-local SCAL paths and Compact or Reports MME reader.\n\
+         \x20                       Discovery only unless a tap is requested. Requires a staged\n\
+         \x20                       --q4-nic-profile directory and its process-local SCAL paths.\n\
+         \x20                       For active readouts use --q4-direct-plan token and put\n\
+         \x20                       --context-radar or --mind-reader <file> before --generate or\n\
+         \x20                       --serve. The probe file must fit the model. No --nic-firmware\n\
+         \x20                       or --no-comm-layer on Direct. Readouts add synchronous work.\n\
          \x20 --q4-direct-plan <name>  With --q4-direct, choose the body schedule from windowed\n\
          \x20                       (default), fused, tpc-trains, independent or token. The\n\
          \x20                       shared prediction head uses the grouped schedule, except\n\
@@ -1980,7 +2004,7 @@ fn write_prompt_ids(
     Ok(())
 }
 
-fn run_generate(args: &[String]) -> Result<(), String> {
+fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     let mut model_dir: Option<PathBuf> = env::var_os("GAUDIUM_MODEL").map(PathBuf::from);
     let mut kernels_dir: Option<PathBuf> = env::var_os("GAUDIUM_KERNELS").map(PathBuf::from);
     let mut prompt: Option<String> = None;
@@ -2074,6 +2098,8 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let mut layer_skip_sched: Option<String> = None;
     let mut direct_h6: Option<PathBuf> = None;
     let mut direct_nic = None;
+    let mut q3_h6: Option<PathBuf> = None;
+    let mut q3_nic: Option<PathBuf> = None;
     let mut direct_g2r1 = None;
     let mut direct_plan = None;
     let mut save_readout = None;
@@ -2094,6 +2120,13 @@ fn run_generate(args: &[String]) -> Result<(), String> {
         generation_flags.push(flag);
         match flag {
             "--generate" => {}
+            "--q3-direct" | "--q3-direct-nic" => {
+                let slot = if flag == "--q3-direct" { &mut q3_h6 } else { &mut q3_nic };
+                let path = PathBuf::from(next_val(&mut i, flag)?);
+                if path.as_os_str().is_empty() || (flag == "--q3-direct-nic" && !path.is_absolute()) || slot.replace(path).is_some() {
+                    return Err(format!("{flag} requires one path and the NIC directory must be absolute"));
+                }
+            }
             "--q4-step-prefill" => {
                 if std::mem::replace(&mut step_prefill, true) {
                     return Err("duplicate --q4-step-prefill".into());
@@ -2606,6 +2639,11 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     {
         return Err("--q4-save-readout needs --q4-direct-plan token and one unforced greedy request of 1..128 tokens".into());
     }
+    // Check the parsed selector too. A prompt or system message can itself
+    // be spelled like a flag, so the pre-staging scan is insufficient here.
+    if direct_h6.is_some() && (!direct_front || !args.first().is_some_and(|s| s == "--generate")) {
+        return Err("--q4-direct requires --generate first without global runtime options except radar and mind reader".into());
+    }
     if direct_h6.is_none() && direct_nic.is_some() {
         return Err("--q4-direct-nic requires --q4-direct".into());
     }
@@ -2616,17 +2654,24 @@ fn run_generate(args: &[String]) -> Result<(), String> {
         || save_prefill.is_some()
         || resume_prefill.is_some()
         || step_prefill;
+    if q3_nic.is_some() && q3_h6.is_none() {
+        return Err("--q3-direct-nic requires --q3-direct".into());
+    }
+    if q3_h6.is_some() {
+        if direct_comparison || !direct_front || !args.first().is_some_and(|a| a == "--generate") {
+            return Err("--q3-direct requires --generate first, with only optional NIC taps and no other backend".into());
+        }
+        if build_cache || !profile_windows.is_empty() || audio_max_tokens.is_some_and(|n| n != 0) {
+            return Err("Direct DSpine does not build recipes, profile Synapse steps or accept audio".into());
+        }
+        vision_host = true;
+    }
     if direct_comparison {
         if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
             return Err("Qwen4 direct comparisons require Linux x86-64".into());
         }
         if resume_prefill.is_some() && profile_windows.iter().any(|w| w.prefill) {
             return Err("restored prefixes have no prefill steps to profile".into());
-        }
-        if direct_h6.is_some() && env::args().nth(1).as_deref() != Some("--generate") {
-            return Err(
-                "--q4-direct requires --generate first without global runtime options".into(),
-            );
         }
         check_direct_options(&generation_flags, params.temperature, precision, max_ctx)?;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -3137,7 +3182,12 @@ fn run_generate(args: &[String]) -> Result<(), String> {
 
     // Stop requests (SIGINT/SIGTERM) end generation between synced launches, never mid-launch.
     gaudium::signals::install();
-    let mut engine: Box<dyn GenEngine> = if let Some(h6) = direct_h6.as_deref() {
+    let mut engine: Box<dyn GenEngine> = if let Some(h6) = q3_h6.as_deref() {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        { gaudium::engine::qwen3::direct::load(&cfg, h6, q3_nic.as_deref(), cfg.vision_max_patches > 0)? }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        { let _ = h6; return Err("--q3-direct requires Linux x86-64".into()); }
+    } else if let Some(h6) = direct_h6.as_deref() {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
             gaudium::engine::qwen4::direct::load_with_profile(
@@ -3539,7 +3589,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
         after_ids.as_deref(),
         gaudium::signals::term_flag(),
     )?;
-    if direct_h6.is_some() {
+    if direct_h6.is_some() || q3_h6.is_some() {
         let status = engine
             .teardown_status()
             .ok_or("missing Direct-SCAL teardown status")?;
@@ -4274,12 +4324,16 @@ fn run_make_cert(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn run_serve(args: &[String]) -> Result<(), String> {
+fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
     let mut step_prefill = false;
     let mut direct_h6 = None;
     let mut direct_nic = None;
+    let mut q3_h6: Option<PathBuf> = None;
+    let mut q3_nic: Option<PathBuf> = None;
     let mut direct_reader = None;
     let mut direct_plan = None;
+    let mut q3_models = Vec::new();
+    let mut direct_models = Vec::new();
     let mut serve_flags = Vec::new();
     let mut host = env::var("GAUDIUM_SERVE_HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
     let mut port: u16 = env::var("GAUDIUM_SERVE_PORT")
@@ -4396,11 +4450,20 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         serve_flags.push(flag);
         match flag {
             "--serve" => {}
+            "--q3-direct" | "--q3-direct-nic" => {
+                let slot = if flag == "--q3-direct" { &mut q3_h6 } else { &mut q3_nic };
+                let path = PathBuf::from(next_val(&mut i, flag)?);
+                if path.as_os_str().is_empty() || (flag == "--q3-direct-nic" && !path.is_absolute()) || slot.replace(path).is_some() {
+                    return Err(format!("{flag} requires one path and the NIC directory must be absolute"));
+                }
+            }
             "--q4-step-prefill" => {
                 if std::mem::replace(&mut step_prefill, true) {
                     return Err("duplicate --q4-step-prefill".into());
                 }
             }
+            "--q3-direct-model" => q3_models.push(next_val(&mut i, flag)?),
+            "--q4-direct-model" => direct_models.push(next_val(&mut i, flag)?),
             "--q4-direct" | "--q4-direct-nic" | "--q4-direct-plan" | "--q4-direct-g2r1" => {
                 let slot = match flag {
                     "--q4-direct" => &mut direct_h6,
@@ -5029,7 +5092,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             }
         }
     }
-    if direct_h6.is_none() && (direct_nic.is_some() || direct_plan.is_some() || direct_reader.is_some()) {
+    if direct_h6.is_none() && (!direct_models.is_empty() || direct_nic.is_some() || direct_plan.is_some() || direct_reader.is_some()) {
         return Err("Direct-SCAL server options require --q4-direct".into());
     }
     // the mock engine (`--mock-engine`) runs no kernel
@@ -5201,7 +5264,44 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         switch_hold_secs,
     };
     gaudium::weight_patch::options().validate_server(&cfg.models, cfg.mock_engine.is_some(), build_cache)?;
+    if q3_nic.is_some() && q3_h6.is_none() {
+        return Err("--q3-direct-nic requires --q3-direct".into());
+    }
+    if !q3_models.is_empty() || !direct_models.is_empty() {
+        if !serve_flags.contains(&"--serve") || build_cache || step_prefill {
+            return Err("Direct aliases require --serve without recipe builds or step comparisons".into());
+        }
+        if q3_h6.is_some() == q3_models.is_empty() {
+            return Err("Use --q3-direct and --q3-direct-model together for routed service".into());
+        }
+        if direct_h6.is_some() == direct_models.is_empty() {
+            return Err("Use --q4-direct and --q4-direct-model together for routed service".into());
+        }
+        return gaudium::server::run_routed_server(
+            cfg,
+            q3_h6.map(|h6| gaudium::server::DirectAliases { ids: &q3_models, h6, profile: q3_nic }),
+            direct_h6.map(|h6| gaudium::server::DirectAliases {
+                ids: &direct_models,
+                h6: PathBuf::from(h6),
+                profile: direct_nic.map(PathBuf::from),
+            }),
+            direct_reader.as_deref(),
+            direct_plan.as_deref(),
+        );
+    }
+    if let Some(h6) = q3_h6 {
+        if build_cache || step_prefill || direct_h6.is_some() || !direct_front || !args.first().is_some_and(|a| a == "--serve") {
+            return Err("--q3-direct requires --serve first, with only optional NIC taps and no other backend".into());
+        }
+        return gaudium::server::run_dspine_server(cfg, &serve_flags, h6, q3_nic);
+    }
     if let Some(h6) = direct_h6 {
+        if !args.first().is_some_and(|s| s == "--serve") {
+            return Err("--q4-direct requires --serve first after any tap flags".into());
+        }
+        if !direct_front {
+            return Err("--q4-direct requires --serve without global runtime options except radar and mind reader".into());
+        }
         return gaudium::server::run_direct_server(
             cfg, &serve_flags, PathBuf::from(h6), direct_nic.map(PathBuf::from),
             direct_reader.as_deref(), direct_plan.as_deref(),
@@ -5368,6 +5468,25 @@ fn main() {
     }
 
     let mut args: Vec<String> = env::args().collect();
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if args.len() == 2 && matches!(args[1].as_str(),"--q4-direct-worker"|"--q3-direct-worker") {
+        gaudium::signals::install();
+        let entry=if args[1]=="--q3-direct-worker"{gaudium::engine::qwen4::direct::serve_dspine_worker}
+            else {gaudium::engine::qwen4::direct::serve_worker};
+        if let Err(e) = entry() {
+            eprintln!("Direct worker: {e}");
+            process::exit(2);
+        }
+        return;
+    }
+    if args.get(1).is_some_and(|a| a == "--q3-nic-profile") {
+        #[cfg(all(target_os = "linux",target_arch = "x86_64"))]
+        let result=gaudium::engine::qwen3::direct::nic_profile(&args[2..]);
+        #[cfg(not(all(target_os = "linux",target_arch = "x86_64")))]
+        let result:Result<(),String>=Err("Direct NIC profiles require Linux x86-64".into());
+        if let Err(e)=result{eprintln!("FAIL: {e}");process::exit(2)}
+        return
+    }
     if args.get(1).is_some_and(|a| a == "--q4-nic-profile") {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let result = gaudium::signals::run_direct_command(|| {
@@ -5427,6 +5546,7 @@ fn main() {
     // argument, such as a prompt that reads like the flag, is ever taken for it
     // `--no-comm-layer` and the `--flight-recorder` options, in any order
     let original_count = args.len();
+    let mut direct_tap_args = 0;
     let mut comm_layer_off = false;
     let mut placement_dir = None;
     let mut busy_wait = None;
@@ -5443,8 +5563,16 @@ fn main() {
             comm_layer_off = true;
             continue;
         }
+        let before = args.len();
+        let direct_tap = matches!(args.get(1).map(String::as_str),
+            Some("--context-radar" | "--context-radar-layer" | "--mind-reader"));
         match patches.take_one(&mut args).and_then(|taken| if taken { Ok(true) } else { nic_options.take_one(&mut args) }) {
-            Ok(true) => continue,
+            Ok(true) => {
+                if direct_tap {
+                    direct_tap_args += before - args.len();
+                }
+                continue;
+            }
             Ok(false) => {}
             Err(e) => {
                 eprintln!("FAIL: {e}");
@@ -5523,13 +5651,28 @@ fn main() {
             }
         }
     }
-    // Reject front options before installing any Wave image or NIC controls.
-    if args.get(1).is_some_and(|a| a == "--serve")
-        && args.len() != original_count
-        && args.iter().any(|a| a == "--q4-direct")
+    // Direct taps use only the independently authenticated deployment.
+    // Reject any other front option before staging a Wave image or controls.
+    let direct_front = args.len() + direct_tap_args == original_count;
+    let mode = args.get(1).map(String::as_str);
+    // Only an explicitly routed service owns Wave controls as well. Its
+    // Direct workers have an independent environment and fresh loader.
+    let routed = mode == Some("--serve")
+        && args.iter().any(|a| matches!(a.as_str(), "--q4-direct-model" | "--q3-direct-model"));
+    if !routed && matches!(mode, Some("--serve" | "--generate"))
+        && args.windows(2).any(|pair| {
+            matches!(pair[1].as_str(), "--q4-direct" | "--q3-direct")
+                && !(mode == Some("--generate") && matches!(pair[0].as_str(), "--prompt" | "--system"))
+        })
     {
-        eprintln!("FAIL: Direct-SCAL requires --serve first without global runtime options");
-        process::exit(2);
+        if !direct_front {
+            eprintln!("FAIL: Direct-SCAL requires --generate or --serve without global runtime options except radar and mind reader");
+            process::exit(2);
+        }
+        if direct_tap_args > 0 && !args.iter().any(|a| matches!(a.as_str(), "--q4-direct-nic" | "--q3-direct-nic")) {
+            eprintln!("FAIL: Direct NIC taps require --q4-direct-nic and --q4-direct-plan token");
+            process::exit(2);
+        }
     }
     if (env::var_os("GAUDIUM_Q4_CAPTURE_W12").is_some() || env::var_os("GAUDIUM_Q4_CAPTURE_HOT").is_some())
         && (!cfg!(all(target_os = "linux", target_arch = "x86_64"))
@@ -5828,14 +5971,14 @@ fn main() {
             .iter()
             .any(|a| a == "--generate" || a == "--build-cache")
     {
-        if let Err(e) = run_generate(&args[1..]) {
+        if let Err(e) = run_generate(&args[1..], direct_front) {
             eprintln!("GENERATE FAIL: {e}");
             process::exit(1);
         }
         return;
     }
     if args.iter().any(|a| a == "--serve") {
-        if let Err(e) = run_serve(&args[1..]) {
+        if let Err(e) = run_serve(&args[1..], direct_front) {
             eprintln!("SERVE FAIL: {e}");
             process::exit(1);
         }

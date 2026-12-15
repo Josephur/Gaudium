@@ -2612,22 +2612,19 @@ impl DSpine {
         Ok(ws)
     }
 
-    /// After the seal: uploads the drafter weights and serial tables and prepares its launches.
-    /// `pool` = every address a drafter recipe may bind (target weights + this module's buffers).
+    /// Stream each packed tensor while its store and serial tables are alive.
+    /// The caller finishes reading the bytes before returning.
     #[allow(clippy::too_many_arguments)]
-    pub fn finish(
+    pub(crate) fn stream_weights(
         &mut self,
-        dev: &HpuDevice,
         spec: &ModelSpec,
         packer: &WeightPacker<'_>,
-        stage: &mut PinnedBuf,
         cache_dir: Option<&Path>,
         weight_specs: &BTreeMap<String, u64>,
-        addr: &BTreeMap<String, u64>,
-        pool: &BTreeMap<String, u64>,
         lmax: u64,
         verbose: bool,
         lm_heads: Option<&ChunkHeads>,
+        mut send: impl FnMut(&str, &[u8]) -> Result<(), String>,
     ) -> Result<(), String> {
         let t0 = Instant::now();
         let lm_heads = match lm_heads {
@@ -2727,8 +2724,7 @@ impl DSpine {
                     data.len()
                 ));
             }
-            dev.upload_h2d_chunked(&data, addr[name], stage)
-                .map_err(|e| format!("upload drafter weight '{name}': {e}"))?;
+            send(name, &data)?;
             uploaded += bytes;
         }
         self.close_store();
@@ -2746,6 +2742,32 @@ impl DSpine {
                 );
             }
         }
+        Ok(())
+    }
+
+    /// After the seal: uploads the drafter weights and serial tables and prepares its launches.
+    /// `pool` = every address a drafter recipe may bind (target weights + this module's buffers).
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish(
+        &mut self,
+        dev: &HpuDevice,
+        spec: &ModelSpec,
+        packer: &WeightPacker<'_>,
+        stage: &mut PinnedBuf,
+        cache_dir: Option<&Path>,
+        weight_specs: &BTreeMap<String, u64>,
+        addr: &BTreeMap<String, u64>,
+        pool: &BTreeMap<String, u64>,
+        lmax: u64,
+        verbose: bool,
+        lm_heads: Option<&ChunkHeads>,
+    ) -> Result<(), String> {
+        self.stream_weights(
+            spec, packer, cache_dir, weight_specs, lmax, verbose, lm_heads, |name, data| {
+                dev.upload_h2d_chunked(data, addr[name], stage)
+                    .map_err(|e| format!("upload drafter weight '{name}': {e}"))
+            },
+        )?;
         self.pool = pool.clone();
         // The tap buffers start as zeros: a full-tile context pass over a short tile must only
         // ever read finite rows (see `launch_ctx`).
@@ -3216,7 +3238,7 @@ pub(crate) mod tests {
       "sliding_window": 8192, "vocab_size": 248320
     }"#;
 
-    fn target_27b() -> ModelSpec {
+    pub(crate) fn target_27b() -> ModelSpec {
         ModelSpec::from_config_json(
             r#"{"architectures": ["Qwen3_5ForConditionalGeneration"], "model_type": "qwen3_5",
               "text_config": {"model_type": "qwen3_5_text", "hidden_size": 5120,

@@ -480,6 +480,9 @@ pub fn tap_model(spec: &ModelSpec, kv_dtype: crate::core::kv_cache::KvDtype) -> 
 }
 #[path = "spec.rs"]
 pub mod spec;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod direct;
 // [moe hook] routed-form prefill: the routed-experts recipe of a tile
 #[path = "moe_rt.rs"]
 mod moe_rt;

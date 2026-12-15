@@ -286,7 +286,8 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         both images. V1 images and prefill keep V1 routing.
                         With --serve, applies only to Qwen4-35B-A3B models. At least
                         one must be configured. Other families keep their usual path.
-  --context-radar       Opt-in (default: off; needs --nic-firmware). One NIC core keeps
+  --context-radar       Off by default. On Wave, use --nic-firmware. On Direct, use
+                        --q3-direct-nic or --q4-direct-nic. One NIC core keeps
                         a summary of every chunk of the context (the summed keys of one
                         attention layer) and, for each decode step, scores the step's
                         queries against every summary. A request that asks
@@ -314,7 +315,8 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         (on Inkling 2: a global application of the looped trunk;
                         default: the one nearest to four fifths of the depth)
   --mind-reader <probes file> | <model id>=<probes file>
-                        Opt-in (default: off; needs --nic-firmware). One NIC core runs
+                        Off by default. On Wave, use --nic-firmware. On Direct, use
+                        --q3-direct-nic or --q4-direct-nic. One NIC core runs
                         the file's linear probes on the hidden state of every generated
                         token (the output rows of the layer the file names). A request
                         that asks ("gaudium_insight": true) gets the values on its
@@ -1100,12 +1102,25 @@ Generate options:
                         other families: the model's own template, reasoning off with --no-think)
   --no-think            Disable thinking block (with --chat)
   --system <text>       System prompt (with --chat)
+  --q3-direct <H6>      Direct-SCAL DSpine for Qwen3.8-27B on Linux x86-64.
+                        Supply H6, --draft-model, one lane and context 4096.
+                        BF16 or FP8 with a matching drafter and BF16 KV and head.
+                        Uses the host image tower and a single external card lease.
+  --q3-direct-model <id> With --serve, select this exact DSpine alias. Repeat for
+                        BF16 and FP8. Set --model-ctx id=4096 --parallel id=1,
+                        --draft-model id=path and --model-vision id=host or off.
+                        Requires --q3-direct and a staged --q3-direct-nic profile.
+  --q3-nic-profile stage <nic> <dir>  Stage a guarded NIC with stock compute.
+  --q3-nic-profile preflight <dir>    Verify a staged profile offline.
+                        --q3-direct-worker is an internal socket entry point.
+  --q3-direct-nic <dir> Optional staged Direct NIC profile for --context-radar
+                        and --mind-reader. Otherwise uses stock NICs.
   --q4-direct <H6>      Experimental --generate or --serve on Linux x86-64. Qwen4 BF16,
                         K=0 text, one lane, --max-ctx 4096 (3968 usable tokens).
                         Greedy uses the card argmax. Positive temperatures use the
                         host sampler with --seed, --top-k, --top-p and --min-p.
                         Requires gaudi-card, verified H6 and the Compact MME SCAL patch.
-                        Start with --generate or --serve and omit global runtime flags.
+                        Omit global runtime flags except the optional NIC taps below.
                         Direct serving takes one Qwen4-35B-A3B model, an external
                         card lease and text input only. No draft or recipe options.
                         Direct prefix reuse is off by default. --prefix-cache 1..16
@@ -1117,9 +1132,18 @@ Generate options:
   --q4-direct-g2r1 <parallel|reports>  With --q4-direct, require a pinned G2R1 MME
                         image on both cores. Use parallel MMIO (needs two CPUs) or
                         guarded reports. The original Compact image is the default.
+  --q4-direct-model <id> With --serve, select a separate BF16 text alias.
+                        Other models stay on Wave. Repeat for more IDs.
+                        Use one lane, context 4096, no vision or drafter,
+                        Reports, token and an absolute --q4-direct-nic profile.
+                        --q4-direct-worker is an internal socket entry point.
   --q4-direct-nic <dir> With --q4-direct, verify the staged scale-up NICs at boot.
-                        Read-only. Requires the matching --q4-nic-profile directory,
-                        process-local SCAL paths and Compact or Reports MME reader.
+                        Discovery only unless a tap is requested. Requires a staged
+                        --q4-nic-profile directory and its process-local SCAL paths.
+                        For active readouts use --q4-direct-plan token and put
+                        --context-radar or --mind-reader <file> before --generate or
+                        --serve. The probe file must fit the model. No --nic-firmware
+                        or --no-comm-layer on Direct. Readouts add synchronous work.
   --q4-direct-plan <name>  With --q4-direct, choose the body schedule from windowed
                         (default), fused, tpc-trains, independent or token. The
                         shared prediction head uses the grouped schedule, except
