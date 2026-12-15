@@ -64,6 +64,25 @@ width still has to fit the launch. Keep the same lane count, draft
 model and NIC feature flags when preparing the recipe cache offline.
 The NIC watchdog can change which tensors a recipe has to expose.
 
+For a cold-start check, give each build a new `--cache-dir`. Run the
+server command with `--build-cache` first, then start it with the same
+options and cache directory under its own lease. Check the first request
+with `--verbose` before doing warmups. Separate the load log from the
+prefill breakdown when counting recipes compiled during a request.
+
+- Qwen4 prepares narrow prefill tiles for the first chunk and the largest
+  chunked attention bucket reachable by a prompt. Extra KV positions
+  reserved for drafting do not extend that prompt limit. The PLE gather
+  recipes depend on available memory and can still compile at load.
+- A prompt-free Inkling 2 build prepares padded text tails for the first
+  chunk. For a 128-row tile, these have 8, 16, 32 and 64 rows. A build
+  with explicit prompts uses their tile sizes.
+
+Other attention buckets or unpadded end-of-context shapes can still compile
+on first use. Keep the same weight and KV formats when comparing replies.
+Check `kv_cache` on [loaded generation slots](server.md) when testing
+Qwen3.8 with BF16, FP8 or mixed-width caches.
+
 The engine checks the pinned digest, ABI, capabilities and advancing
 heartbeats of **both** MME cores before sending bucket commands. The
 Compact and Reports images have different expected capability words.

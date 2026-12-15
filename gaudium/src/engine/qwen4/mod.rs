@@ -120,6 +120,18 @@ pub(super) fn mib(b: u64) -> f64 {
     b as f64 / (1u64 << 20) as f64
 }
 
+/// Prepare narrow prefill tiles for short prompts and for the widest chunked
+/// bucket a prompt can reach. Drafter slack can make the KV allocation larger
+/// than the prompt limit. Other buckets compile on demand.
+// TODO(rusty-bends-overhaul): both buckets are reachable within max_ctx and bounded by nch.
+fn offcard_tail_buckets(max_ctx: u64, nch: u64) -> (u64, Option<u64>) {
+    use crate::verified::q4_qsa_active_chunks;
+    let first = q4_qsa_active_chunks(1, KV_CHUNK, nch);
+    let end = max_ctx.min(Q4_QSA_CHUNKED_MAX_CHUNKS * KV_CHUNK);
+    let last = q4_qsa_active_chunks(end, KV_CHUNK, nch);
+    (first, (last != first).then_some(last))
+}
+
 /// Splits `n` prompt rows into prefill tiles via `verified::q4_prefill_step`: up to `max_tile`
 /// rows below the chunked-QSA boundary (`Q4_QSA_CHUNKED_MAX_CHUNKS * KV_CHUNK`), and up to
 /// `max_tile` rows past it as well — outer tiles stay wide so MoE, GDN, PLE, and dense
@@ -3360,34 +3372,34 @@ impl Qwen4Engine {
             }
         }
         if plan_only {
-            // Warm the remaining active-chunk buckets of the primary prefill tile so long prompts
-            // hit the recipe cache across every `q4_qsa_bucket` rung (1, 2, 4, 8, nch).
+            let compile_qsa = |t, bkt| {
+                // Size sub-tiles from the planned C = nch graph, as in `ensure_qsa_bucket`.
+                let gb = build_q4_prefill_qsa_layer_graph_mode(
+                    &spec,
+                    t,
+                    bkt * KV_CHUNK,
+                    bkt,
+                    q4_active_ctx(nch, lmax),
+                    keep_cal,
+                    mme_wave,
+                    &elf_hashes,
+                );
+                compile(&gb, &format!("full-attention layer T={t} C{bkt}"))
+            };
+            // The widest tile covers every active-chunk bucket.
             for bkt in [2u64, 8u64] {
                 if bkt <= nch && !full_tile.qsa.contains_key(&bkt) {
-                    // sub-tiles sized from the planned C = nch graph, as `ensure_qsa_bucket` builds it
-                    let gb = build_q4_prefill_qsa_layer_graph_mode(
-                        &spec,
-                        prefill_tile,
-                        bkt * KV_CHUNK,
-                        bkt,
-                        q4_active_ctx(nch, lmax),
-                        keep_cal,
-                        mme_wave,
-                        &elf_hashes,
-                    );
-                    let r = compile(&gb, &format!("full-attention layer C{bkt}"))?;
-                    max_ws = max_ws.max(r.ws_size);
+                    max_ws = max_ws.max(compile_qsa(prefill_tile, bkt)?.ws_size);
                 }
             }
-            // the narrower tiles a prompt tail runs, so a later load finds every recipe cached
-            let qsa_nch_init = nch.min(Q4_QSA_CHUNKED_MAX_CHUNKS);
+            let (first, extra) = offcard_tail_buckets(max_ctx, nch);
             for &t in Q4_TILE_LADDER.iter().filter(|&&t| t < prefill_tile) {
                 let r = TileGraphs::build_mode(
                     &spec,
                     t,
                     lmax,
                     nch,
-                    qsa_nch_init,
+                    first,
                     !ple_layers.is_empty(),
                     df2.is_some(),
                     mtp_cfg.is_some() || mtp_gate,
@@ -3398,6 +3410,9 @@ impl Qwen4Engine {
                 )
                 .compile(&api, &cache, &driver_version, cfg.verbose || plan_only)?;
                 max_ws = max_ws.max(r.max_ws());
+                if let Some(bkt) = extra {
+                    max_ws = max_ws.max(compile_qsa(t, bkt)?.ws_size);
+                }
                 if let Some(d) = df2.as_ref() {
                     let ctx = dflash2::build_ctx_graph(&spec, &d.cfg, t, lmax, &elf_hashes)
                         .compile(Arc::clone(&api), &cache, &driver_version)
@@ -6415,6 +6430,79 @@ mod tests {
         // today's ladder: 100 rows run as 64 + 32 + 4
         assert_eq!(decompose_prefill_tiles(100, 64).unwrap(), vec![64, 32, 4]);
         assert_eq!(decompose_prefill_tiles(7, 64).unwrap(), vec![4, 1, 1, 1]);
+    }
+
+    #[test]
+    fn offcard_tail_buckets_follow_prompt_lengths_even_with_drafter_slack() {
+        use crate::verified::q4_qsa_active_chunks as active;
+        for chunks in 1..=64 {
+            for nch in [chunks, chunks + 1] {
+                let (first, extra) = offcard_tail_buckets(chunks * KV_CHUNK, nch);
+                assert_eq!(first, 1);
+                let reachable = (1..=chunks)
+                    .map(|c| active(c * KV_CHUNK, KV_CHUNK, nch))
+                    .filter(|&n| n <= Q4_QSA_CHUNKED_MAX_CHUNKS);
+                assert_eq!(extra.unwrap_or(first), reachable.max().unwrap());
+                assert_ne!(extra, Some(first));
+            }
+        }
+        assert_eq!(offcard_tail_buckets(KV_CHUNK, 2), (1, None));
+        assert_eq!(offcard_tail_buckets(2 * KV_CHUNK, 3), (1, Some(2)));
+        assert_eq!(offcard_tail_buckets(62 * KV_CHUNK, 63), (1, Some(4)));
+    }
+
+    /// A one-chunk prompt with MTP has two chunks of positions. Its cache
+    /// entries must match the graphs that `ensure_tile` builds on demand.
+    #[test]
+    fn offcard_narrow_tiles_match_the_recipe_a_first_chunk_tail_launches() {
+        let spec = spec_35b();
+        let (max_ctx, lmax, nch) = (KV_CHUNK, 2 * KV_CHUNK, 2u64);
+        let init = nch.min(Q4_QSA_CHUNKED_MAX_CHUNKS);
+        let (first, extra) = offcard_tail_buckets(max_ctx, nch);
+        assert_eq!((first, extra), (1, None));
+        let tile = |t: u64, qsa_nch: u64| {
+            TileGraphs::build_mode(
+                &spec,
+                t,
+                lmax,
+                nch,
+                qsa_nch,
+                true,
+                false,
+                true,
+                false,
+                false,
+                true,
+                &[],
+            )
+        };
+        for &t in Q4_TILE_LADDER.iter().filter(|&&t| t < Q4_MAX_PREFILL_TILE) {
+            let built = tile(t, first);
+            for end in [t, KV_CHUNK] {
+                let run = tile(t, crate::verified::q4_qsa_active_chunks(end, KV_CHUNK, nch));
+                assert_eq!(
+                    built.qsa.recipe_name(),
+                    run.qsa.recipe_name(),
+                    "T={t} end={end}"
+                );
+                assert_eq!(
+                    built.qsa.fingerprint("1.24.2"),
+                    run.qsa.fingerprint("1.24.2"),
+                    "T={t} end={end}"
+                );
+            }
+            // what the build compiled before: the load's initial bucket, which no prompt of this
+            // context runs a narrower tile at
+            assert_ne!(
+                built.qsa.recipe_name(),
+                tile(t, init).qsa.recipe_name(),
+                "T={t}"
+            );
+        }
+        let name = |t: u64| tile(t, first).qsa.recipe_name().to_owned();
+        assert_eq!(name(1), "g_q4_pf_qsa_qchk_T1_C1_mmew");
+        assert_eq!(name(32), "g_q4_pf_qsa_qchk_T32_C1_mmew");
+        assert_eq!(name(128), "g_q4_pf_qsa_qchk_T128_C1");
     }
 
     /// End of the step-input layout `upload_step_inputs_*` writes: each piece starts on an
