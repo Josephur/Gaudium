@@ -63,6 +63,9 @@ impl Dense {
     // TODO(rusty-bends-overhaul): batch slices partition all views and all
     // products emit one complete reduction per output, including the tail.
     pub(super) fn products(self, buffers: [Span; 3]) -> Result<Vec<Operation>> {
+        self.for_prefix(buffers, false)
+    }
+    pub(super) fn for_prefix(self, buffers: [Span; 3], short: bool) -> Result<Vec<Operation>> {
         let bytes = self.bytes()?;
         for (index, b) in buffers.iter().enumerate() {
             if !b.address().is_multiple_of(CACHE_LINE)
@@ -73,6 +76,26 @@ impl Dense {
                     format!("invalid input or result {index} of {self:?} at {buffers:?}").into(),
                 );
             }
+        }
+        // TODO(rusty-bends-overhaul): preserve the full K/V batch stride. Only
+        // intermediate scores and probabilities are packed by active width.
+        if short && matches!(self.kind, Format::Scores | Format::Values) && self.batches == 4 {
+            let mut op = self;
+            match (op.kind, op.k, op.n) {
+                (Format::Scores, 256, 4096) => op.n = 512,
+                (Format::Values, 4096, 256) => op.k = 512,
+                _ => return Err(format!("unexpected attention shape {self:?}").into()),
+            }
+            op.batches = 1;
+            let sizes = op.bytes()?;
+            let mut out = Vec::new();
+            for i in 0..4u64 {
+                let batch = |j: usize| {
+                    buffers[j].subspan(i * if j == 1 { bytes[1] } else { sizes[j] }, sizes[j])
+                };
+                out.extend(op.products([batch(0)?, batch(1)?, batch(2)?])?);
+            }
+            return Ok(out);
         }
         let mut out = vec![];
         for i in 0..self.batches {
@@ -105,7 +128,8 @@ impl Dense {
                         bf(b, pitch),
                         Fp32Matrix::new(c.address(), c.bytes(), n),
                     )?;
-                    if r.tile_count() > 64 {
+                    let r = r.with_tall_rows().unwrap_or(r);
+                    if r.tile_count() > 64 && !(m == 1536 && r.tile_count() == 96) {
                         return Err("too many attention descriptors".into());
                     }
                     out.push(Operation::Fp32(r));
@@ -118,7 +142,10 @@ impl Dense {
                                 columns: u32|
                      -> Result<Operation> {
                         let p = if kind == Format::Quant {
-                            if k > 8192 || columns == 248320 {
+                            if k > 8192
+                                || columns == 248320
+                                || (rows >= 128 && k >= 4096 && columns.is_multiple_of(512))
+                            {
                                 Gemm::fp8_143_long_nk(
                                     rows,
                                     k,
@@ -150,14 +177,29 @@ impl Dense {
                         } else {
                             Gemm::bf16(rows, k, columns, bf(a, k), bf(b, columns), bf(c, columns))?
                         };
+                        let p = if rows >= 128 {
+                            p.with_tall_nk().ok_or("no tall path for this product")?
+                        } else {
+                            p
+                        };
                         if p.tile_count() > 64
+                            && !(rows == 256 && columns == 17408 && p.tile_count() == 68)
                             && !(columns == 248320 && k == 5120 && p.tile_count() == 243)
                         {
                             return Err("projection did not fit a list".into());
                         }
                         Ok(Operation::Gemm(p))
                     };
-                    out.push(make(a, b, c, m, n)?);
+                    // TODO(rusty-bends-overhaul): splits keep full K and share B.
+                    if m >= 128 && n == 128 && k == 5120 {
+                        for i in 0..u64::from(m / 64) {
+                            let x = bytes[0] / u64::from(m / 64);
+                            let y = bytes[2] / u64::from(m / 64);
+                            out.push(make(a.subspan(i * x, x)?, b, c.subspan(i * y, y)?, 64, n)?);
+                        }
+                    } else {
+                        out.push(make(a, b, c, m, n)?);
+                    }
                 }
             }
         }

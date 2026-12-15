@@ -26,8 +26,10 @@ pub(super) fn upload(
     hbm: ResidentBuffer,
     sram: ResidentBuffer,
     lease: &Lease,
+    live: &crate::live_report::LiveReporter,
 ) -> Result<()> {
     lease.verify()?;
+    let mut progress = live.weight_upload();
     stream(
         plan,
         token,
@@ -46,6 +48,7 @@ pub(super) fn upload(
             session
                 .upload_range(buffer, offset, data)
                 .map_err(|e| format!("upload {name} at byte {offset}: {e}"))?;
+            progress.completed(data.len());
 
             // Sample both ends of each physical bank, including expert 255 and
             // the short final vocabulary tile. Small constants are checked in full.

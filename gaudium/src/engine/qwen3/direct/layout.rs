@@ -26,6 +26,7 @@ pub(super) struct Field {
 
 #[derive(Default)]
 pub(super) struct Layout {
+    pool: BTreeMap<String, String>,
     pub(super) constants: BTreeMap<String, Feed>,
     pub(super) fields: BTreeMap<String, Field>,
     pub(super) weight_bytes: u64,
@@ -47,8 +48,8 @@ fn parity(name: &str, t: u32) -> Option<(&str, bool)> {
         "S_in" => ("s", false),
         "S_base" | "S_out" => ("s", true),
         "cs_in" => ("cs", false),
-        "cs_out" if t == 1 => ("cs", true),
-        "cs_ckpt" if t > 1 => ("cs", true),
+        "cs_out" if matches!(t, 1 | 64 | 128 | 256) => ("cs", true),
+        "cs_ckpt" if matches!(t, 8 | 16) => ("cs", true),
         "rpk_in" => ("rpk", false),
         "rpd_in" => ("rpd", false),
         "rpg_in" => ("rpg", false),
@@ -74,7 +75,19 @@ fn slot(name: &str, t: u32, odd: bool) -> Option<String> {
 fn launch_input(name: &str) -> bool {
     matches!(
         name,
-        "ids" | "cursor" | "a_in" | "sp_rp_first" | "sp_depth" | "sp_parent" | "zero_slot"
+        "ids"
+            | "cursor"
+            | "a_in"
+            | "sp_rp_first"
+            | "sp_depth"
+            | "sp_parent"
+            | "zero_slot"
+            | "pf_rows"
+            | "samp_f"
+            | "samp_i"
+            | "samp_rsel"
+            | "samp_pos0"
+            | "logits"
     )
 }
 pub(super) fn kv(name: &str) -> bool {
@@ -83,16 +96,49 @@ pub(super) fn kv(name: &str) -> bool {
         .any(|k| name.ends_with(k))
 }
 
+pub(super) fn layer(name: &str) -> Option<usize> {
+    name.strip_prefix('L')?
+        .split_once('_')?
+        .0
+        .parse::<usize>()
+        .ok()
+        .filter(|&l| l < 64)
+}
+pub(super) fn section(name: &str) -> Option<usize> {
+    layer(name).map(|l| l / 4)
+}
 impl Declare {
+    // TODO(rusty-bends-overhaul): only intermediate rows with all users
+    // inside the same layer may reuse a drained block's scratch.
+    fn work(&mut self, t: u32, name: &str, bytes: u64, outer: bool) -> Result<()> {
+        let unscaled = name.strip_prefix("#raw.").unwrap_or(name);
+        if t >= 64 && !outer {
+            if let Some(id) = layer(unscaled) {
+                let kind = if unscaled == name { "pf" } else { "pfr" };
+                let nick = format!("#{kind}.{}.{}", id % 4, unscaled.split_once('_').unwrap().1);
+                if self
+                    .layout
+                    .pool
+                    .insert(name.into(), nick.clone())
+                    .is_some_and(|n| n != nick)
+                {
+                    return Err(format!("duplicate scratch {name}").into());
+                }
+                return self.field(&nick, Life::Work, bytes);
+            }
+        }
+        self.field(name, Life::Work, bytes)
+    }
     fn field(&mut self, name: &str, life: Life, bytes: u64) -> Result<()> {
         if bytes == 0 {
             return Err("empty Direct slot".into());
         }
         let (old, cap) = self.sizes.entry(name.to_string()).or_insert((life, bytes));
         if *old != life || (life == Life::Weight && *cap != bytes) {
-            return Err(
-                format!("inconsistent binding for {name} {old:?} {cap} / {life:?} {bytes}").into(),
-            );
+            return Err(format!(
+                "inconsistent binding for {name} {old:?} {cap} / {life:?} {bytes}"
+            )
+            .into());
         }
         *cap = (*cap).max(bytes);
         Ok(())
@@ -115,6 +161,16 @@ impl Declare {
             .iter()
             .flat_map(|n| n.outputs.iter().map(|v| v.id))
             .collect();
+        let outer: BTreeSet<_> = nodes
+            .iter()
+            .flat_map(|n| {
+                n.inputs
+                    .iter()
+                    .chain(&n.outputs)
+                    .filter(move |a| layer(a.name) != layer(n.name))
+                    .map(|a| a.name)
+            })
+            .collect();
         let mut seen = BTreeSet::new();
         let mut names = BTreeSet::new();
         for n in &nodes {
@@ -136,7 +192,7 @@ impl Declare {
                 } else if kv(v.name) {
                     self.field(v.name, Life::State, v.bytes)?;
                 } else {
-                    self.field(v.name, Life::Work, v.bytes)?;
+                    self.work(t, v.name, v.bytes, outer.contains(v.name))?;
                 }
             }
             if n.guid == "fp8_gemm_bf16" {
@@ -149,7 +205,12 @@ impl Declare {
                 if b.dims != [channels] || a.dims != [1] {
                     return Err("misaligned per-channel table".into());
                 }
-                self.field(&format!("#raw.{}", v.name), Life::Work, v.bytes)?;
+                self.work(
+                    t,
+                    &format!("#raw.{}", v.name),
+                    v.bytes,
+                    layer(v.name) != layer(n.name),
+                )?;
                 self.constant(
                     &format!("#table.{}", w.name),
                     channels * 2,
@@ -188,10 +249,17 @@ impl Declare {
 // activations of one graph. Views from other widths are dead until drain.
 // S and convolution rows swap on completed steps, never on token position.
 impl Layout {
+    #[cfg(test)]
     pub(super) fn build(graphs: &[(u32, GraphBuilder)]) -> Result<Self> {
+        Self::plan(graphs, false)
+    }
+    pub(super) fn plan(graphs: &[(u32, GraphBuilder)], cache: bool) -> Result<Self> {
         let mut d = Declare::default();
         for (t, g) in graphs {
             d.inspect(*t, g)?;
+            if matches!(*t, 1 | 8 | 16) {
+                d.inspect(*t, &super::sampler::graph(*t))?;
+            }
         }
         let mut a = d.layout;
         for group in [Life::Weight, Life::State, Life::Work] {
@@ -221,6 +289,25 @@ impl Layout {
                 Life::Work => {}
             }
         }
+        if cache {
+            let bytes = super::snapshot::size(&a)?;
+            if a.fields
+                .insert(
+                    super::snapshot::BACKUP.into(),
+                    Field {
+                        offset: a.bytes,
+                        bytes,
+                    },
+                )
+                .is_some()
+            {
+                return Err("reserved cache name".into());
+            }
+            a.bytes = a
+                .bytes
+                .checked_add(bytes)
+                .ok_or("prefix reservation overflow")?;
+        }
         a.bytes = a
             .bytes
             .checked_next_multiple_of(4096)
@@ -237,7 +324,7 @@ impl Layout {
     pub(super) fn bind(&self, slab: Span, t: u32, odd: bool) -> Result<Views<'_>> {
         if slab.bytes() < self.bytes
             || !slab.address().is_multiple_of(CACHE_LINE)
-            || !matches!(t, 1 | 8 | 16)
+            || !matches!(t, 1 | 8 | 16 | 64 | 128 | 256)
         {
             return Err("invalid Qwen3 arena or step width".into());
         }
@@ -246,6 +333,7 @@ impl Layout {
             slab,
             t,
             odd,
+            short: false,
         })
     }
 }
@@ -255,9 +343,15 @@ pub(super) struct Views<'a> {
     pub slab: Span,
     pub t: u32,
     pub odd: bool,
+    pub short: bool,
 }
 impl Views<'_> {
     pub(super) fn resolve(self, name: &str) -> Result<Span> {
+        let name = if self.t >= 64 {
+            self.layout.pool.get(name).map_or(name, String::as_str)
+        } else {
+            name
+        };
         let n = slot(name, self.t, self.odd);
         let f = self
             .layout

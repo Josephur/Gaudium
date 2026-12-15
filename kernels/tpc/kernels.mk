@@ -795,4 +795,4 @@ KERNEL_OBJS += $(KDIR)/moe_wave_plan_gaudi2.o $(KDIR)/moe_wave_swiglu_gaudi2.o \
 $(KDIR)/libgaudium_mme.so: $(GLUE_SRC)/mme_glue.cpp $(GLUE_SRC)/elf_record.inc | $(KDIR)
 	$(CXX) -O2 -std=c++17 -fPIC -shared -I$(HABANA_INC) $< -o $@
 # Direct-SCAL target, DSpine and drafter programs (no graph compiler glue).
-$(foreach k,direct_embed direct_silu direct_wave_plan direct_df_add direct_df_embed direct_df_mul direct_ds_taps direct_chscale,$(eval $(call Q4X_RULE,$(k))))
+$(foreach k,direct_embed direct_silu direct_wave_plan direct_df_add direct_df_embed direct_df_mul direct_ds_taps direct_chscale direct_swiglu,$(eval $(call Q4X_RULE,$(k))))

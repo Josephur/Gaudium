@@ -5,7 +5,7 @@ use g2cf_exec::{
     arena::{Span, CACHE_LINE},
     kernel::Kernel,
     packets::PacketError,
-    runtime::dag::{DagBinder, DagSession, StagedKernel},
+    runtime::dag::{DagBinder, StagedKernel},
     tpc::{Authenticated, Cache, Element, IndexSpace, KernelSpec, Launch, Operand, Tensor},
 };
 use std::{collections::BTreeMap, path::Path};
@@ -142,8 +142,8 @@ pub(super) use signature;
 
 pub(super) type Slot = usize;
 pub(super) struct Texts {
-    programs: Vec<Program>,
-    files: BTreeMap<&'static str, Vec<u8>>,
+    pub(super) programs: Vec<Program>,
+    pub(super) files: BTreeMap<&'static str, Vec<u8>>,
     slots: BTreeMap<(&'static str, usize), Slot>,
 }
 pub(super) struct Bound<'k> {
@@ -185,20 +185,18 @@ impl Texts {
         self.slots.insert(key, slot);
         Ok(slot)
     }
-    pub(super) fn stage(&self, s: &mut DagSession) -> Result<Bound<'_>> {
+    pub(super) fn stage<'a>(
+        &'a self,
+        mut register: impl FnMut(
+            Program,
+            Authenticated<'a>,
+        ) -> Result<(StagedKernel, Authenticated<'a>)>,
+    ) -> Result<Bound<'a>> {
         let mut code = vec![];
         let mut handles = vec![];
-        let mut images = BTreeMap::new();
         for &p in &self.programs {
             let k = p.authenticate(&self.files[p.file])?;
-            let h = match images.get(p.file) {
-                Some(&h) => h,
-                None => {
-                    let h = s.stage_kernel(&k)?;
-                    images.insert(p.file, h);
-                    h
-                }
-            };
+            let (h, k) = register(p, k)?;
             code.push(k);
             handles.push(h);
         }

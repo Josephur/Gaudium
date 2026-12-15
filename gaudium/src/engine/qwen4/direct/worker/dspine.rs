@@ -1,5 +1,5 @@
 //! One socket exchange per committed DSpine block. The parent owns the
-//! sampler, grammar, log-probability sinks and the queue grant. The child
+//! host-only samplers, grammar, log probabilities and queue grant. The child
 //! owns the host vision tower, all SCAL memory and the NIC completion rings.
 use super::*;
 use crate::{
@@ -85,6 +85,7 @@ impl Client {
             }
         }
         w.tag(cfg.no_cache as u8)?;
+        w.tag((cfg.prefix_slots > 0) as u8)?;
         w.tag(self.vision.is_some() as u8)?;
         w.send(cfg.vision_host_budget_bytes)?;
         w.ids(&self.widths.iter().map(|&x| x as i32).collect::<Vec<_>>())
@@ -130,6 +131,7 @@ pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<bool
         *slot = w.flag()?.then(|| w.recv_path()).transpose()?;
     }
     cfg.no_cache = w.flag()?;
+    cfg.prefix_slots = u64::from(w.flag()?);
     let images = w.flag()?;
     cfg.vision_host_budget_bytes = w.recv()?;
     let ks = w.recv_ids(2)?;
@@ -226,6 +228,8 @@ fn send_report(w: &mut Link, r: &GenReport, vision: Option<VisionReport>) -> io:
         r.launches,
         r.drafted,
         r.draft_accepted,
+        r.reused_tokens,
+        r.prefix_common,
         r.accept_per_pos.len() as u64,
     ] {
         w.send(n)?;
@@ -265,6 +269,11 @@ fn recv_report(w: &mut Link, r: &mut GenReport, steps: u64) -> io::Result<Option
     r.launches = w.recv()?;
     r.drafted = w.recv()?;
     r.draft_accepted = w.recv()?;
+    r.reused_tokens = w.recv()?;
+    r.prefix_common = w.recv()?;
+    if r.reused_tokens > r.prefix_common || r.prefix_common > r.prompt_tokens as u64 {
+        return Err(bad("invalid reused length"));
+    }
     let rows = w.count(MAX_WIDTH - 1)?;
     for _ in 0..rows {
         let x = w.real()?;
@@ -301,6 +310,14 @@ fn recv_report(w: &mut Link, r: &mut GenReport, steps: u64) -> io::Result<Option
 }
 
 impl Remote {
+    pub(crate) fn prompt_progress(&self, done: u64, reused: u64) -> io::Result<bool> {
+        let mut w = self.link()?;
+        w.tag(PREFILL)?;
+        w.send(done)?;
+        w.send(reused)?;
+        w.flush()?;
+        w.cancelled()
+    }
     // Already available as the next verification inputs. Sending the
     // preview never asks the parent for an ID and never reads the device.
     pub(crate) fn preview(&self, inputs: &[u32]) -> io::Result<()> {
@@ -349,7 +366,29 @@ impl Remote {
             let max_new = w.recv()?;
             let stop_on_eos = w.flag()?;
             let extra_eos_ids = w.recv_ids(VOCAB)?;
-            self.rows.store(w.flag()?, Ordering::Release);
+            let cache_prompt = w.flag()?;
+            let rows = w.flag()?;
+            self.rows.store(rows, Ordering::Release);
+            let mut sampler = GenParams::default();
+            if w.flag()? {
+                let mut float = || -> io::Result<f32> {
+                    Ok(f32::from_bits(
+                        w.recv()?.try_into().map_err(|_| bad("bad float"))?,
+                    ))
+                };
+                sampler.temperature = float()?;
+                sampler.top_p = float()?;
+                sampler.min_p = float()?;
+                sampler.top_k = w.recv()?;
+                sampler.seed = w.recv()?;
+                sampler.coupled = w.flag()?;
+                sampler.draft_trunc = w.flag()?;
+                if rows || !ds::sampler::supported(&sampler) {
+                    return Err(bad("unsupported sampling request"));
+                }
+            } else {
+                sampler.temperature = 0.;
+            }
             self.previews.store(w.flag()?, Ordering::Release);
             let insight = w.flag()?.then(InsightTap::new);
             let base = w.recv()?;
@@ -368,10 +407,10 @@ impl Remote {
                 stop_on_eos,
                 extra_eos_ids,
                 insight,
-                cache_prompt: false,
+                cache_prompt,
                 non_speculative: pin == 0,
                 spec_k: (pin == 7 || pin == 15).then_some(pin),
-                ..Default::default()
+                ..sampler
             };
             // The SCAL thread performs the synchronous grouped send. There
             // must be no concurrent reader on this socket while it does so.
@@ -467,7 +506,8 @@ impl Client {
         emit: &mut dyn FnMut(i32),
     ) -> io::Result<(Result<GenReport, String>, State)> {
         let mut reader = ds::Readout::new(p, prompt.len(), VOCAB as u64);
-        let rows = reader.needs_logits();
+        let sampled = ds::sampler::supported(p);
+        let rows = reader.needs_logits() && !sampled;
         let base = p.insight.as_ref().map_or(0, InsightTap::base);
         let mut r = GenReport {
             prompt_tokens: prompt.len(),
@@ -479,7 +519,18 @@ impl Client {
         w.send(p.max_new)?;
         w.tag(p.stop_on_eos as u8)?;
         w.ids(&p.extra_eos_ids)?;
+        w.tag(p.cache_prompt as u8)?;
         w.tag(rows as u8)?;
+        w.tag(sampled as u8)?;
+        if sampled {
+            for x in [p.temperature, p.top_p, p.min_p] {
+                w.send(u64::from(x.to_bits()))?;
+            }
+            w.send(p.top_k)?;
+            w.send(p.seed)?;
+            w.tag(p.coupled as u8)?;
+            w.tag(p.draft_trunc as u8)?;
+        }
         w.tag((p.ghost.is_some() && pin != 0) as u8)?;
         w.tag(p.insight.is_some() as u8)?;
         w.send(base)?;
@@ -491,11 +542,23 @@ impl Client {
         let mut step = 0;
         let mut total_drafted = 0;
         let mut preview_width = None;
+        let mut progress = None;
         loop {
             let pos = r.generated_tokens.len();
             match w.code()? {
-                PREFILL => {
+                PREFILL if pos == 0 => {
+                    // TODO(rusty-bends-overhaul): cached rows are a fixed prefix of
+                    // every monotonically advancing progress event in this job.
                     let n = w.count(prompt.len())?;
+                    let cached = w.count(n)?;
+                    if let Some((done, reused)) = progress {
+                        if done > n || cached != reused {
+                            return Err(bad("inconsistent Direct prefill progress"));
+                        }
+                    } else if cached > 0 {
+                        live.set_cached(cached as u64);
+                    }
+                    progress = Some((n, cached));
                     live.prefill_progress(n as u64);
                     w.respond(control())?;
                 }
@@ -617,6 +680,9 @@ impl Client {
                 }
                 DONE if rejected.is_none() && picked.is_empty() => {
                     self.last = recv_report(w, &mut r, step)?;
+                    if progress.is_some_and(|(_, cached)| r.reused_tokens != cached as u64) {
+                        return Err(bad("Direct prefix reuse disagrees with prefill"));
+                    }
                     if r.drafted != total_drafted {
                         return Err(bad("DSpine drafted count disagrees with blocks"));
                     }
@@ -680,8 +746,16 @@ mod tests {
         let events = Arc::new(Mutex::new(Vec::new()));
         let live = LiveReporter::in_memory("test", "0", "ds");
         let observed = events.clone();
+        let observed_progress = Arc::new(Mutex::new(Vec::new()));
+        let prefill = observed_progress.clone();
         live.profile_handle()
             .set_launch_sink(Some(Box::new(move |ev| {
+                if ev.kind == crate::live_report::LaunchKind::Prefill {
+                    prefill
+                        .lock()
+                        .unwrap()
+                        .push((ev.prefill_pos, ev.prompt_cached));
+                }
                 observed.lock().unwrap().push((
                     ev.gen_tokens,
                     ev.launch_drafted,
@@ -695,15 +769,26 @@ mod tests {
             assert_eq!(w.recv().unwrap(), 6);
             let _ = w.flag().unwrap();
             assert!(w.recv_ids(VOCAB).unwrap().is_empty());
+            assert!(w.flag().unwrap()); // allow prefix reuse
             assert!(!w.flag().unwrap()); // no host picks
+            assert!(!w.flag().unwrap()); // greedy, no sampler parameters
             assert!(w.flag().unwrap()); // previews
             assert!(!w.flag().unwrap()); // no taps
             assert_eq!(w.recv().unwrap(), 0);
             assert_eq!(w.recv().unwrap(), u64::MAX);
             assert_eq!(w.recv().unwrap(), 0);
             assert!(!w.flag().unwrap());
+            w.tag(PREFILL).unwrap();
+            w.send(1).unwrap();
+            w.send(1).unwrap();
+            w.flush().unwrap();
+            assert!(!w.cancelled().unwrap());
+            assert_eq!(observed_progress.lock().unwrap().as_slice(), &[(1, 1)]);
             let mut r = GenReport {
                 method: "DSpine".into(),
+                prefix_common: 1,
+                reused_tokens: 1,
+                prompt_tokens: 1,
                 ..Default::default()
             };
             for (k, ids) in [(0, &[1][..]), (7, &[2, 3, 4][..]), (15, &[5, 6][..])] {
@@ -731,7 +816,7 @@ mod tests {
             send_report(&mut w, &r, None).unwrap();
             assert_eq!(
                 &*events.lock().unwrap(),
-                &[(1, 0, 0), (4, 7, 2), (6, 15, 1)]
+                &[(0, 0, 0), (1, 0, 0), (4, 7, 2), (6, 15, 1)]
             );
         });
         let mut client = Client {
@@ -748,6 +833,8 @@ mod tests {
         let tap = crate::ghost::GhostTap::new(move |d| tx.send((d.width, d.ids.clone())).unwrap());
         let p = GenParams {
             max_new: 6,
+            temperature: 0.,
+            cache_prompt: true,
             ghost: Some(tap),
             ..Default::default()
         };

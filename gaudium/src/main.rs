@@ -1111,6 +1111,8 @@ fn print_usage() {
          \x20                       Supply H6, --draft-model, one lane and context 4096.\n\
          \x20                       BF16 or FP8 with a matching drafter and BF16 KV and head.\n\
          \x20                       Uses the host image tower and a single external card lease.\n\
+         \x20                       In --serve, a positive --prefix-cache keeps one complete\n\
+         \x20                       text prompt in HBM. Use --prefix-cache 0 to disable reuse.\n\
          \x20 --q3-direct-model <id> With --serve, select this exact DSpine alias. Repeat for\n\
          \x20                       BF16 and FP8. Set --model-ctx id=4096 --parallel id=1,\n\
          \x20                       --draft-model id=path and --model-vision id=host or off.\n\

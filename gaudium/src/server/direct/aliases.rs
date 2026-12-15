@@ -204,7 +204,7 @@ fn host_tower(own: &mut super::super::ModelRunOptions, enabled: bool) -> Result<
 // No Wave cache state or precision override crosses into a fresh DSpine owner.
 // The worker derives drafter precision from this alias's own target.
 fn configure_dspine(cfg: &mut Qwen3Config) {
-    cfg.prefix_slots = 0;
+    cfg.prefix_slots = cfg.prefix_slots.min(1);
     cfg.prefix_ram_reservation = Some(0);
     cfg.host_cache = None;
     cfg.step.draft_fp8 = None;
@@ -495,7 +495,7 @@ mod tests {
             assert_eq!(c.step.draft_fp8, Some(false));
             q3.configure(&mut c);
             q3.configure(&mut c);
-            assert_eq!(c.prefix_slots, 0);
+            assert_eq!(c.prefix_slots, 1);
             assert_eq!(c.prefix_ram_reservation, Some(0));
             assert!(c.step.draft_fp8.is_none());
             assert!(c.precision == precision);

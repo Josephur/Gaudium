@@ -633,6 +633,12 @@ fn run(
     let nic_bytes = load.taps.as_ref().map_or(0, DirectPlan::hbm_bytes);
     let config = allocation(&plan, layout, nic_bytes)?;
     let mem_report = memory_plan(&plan, config, layout, nic_bytes)?;
+    if let Some(remote) = &load.remote {
+        remote.inherit_queue_membership();
+    }
+    // The device can already be open while the SDK initializes its queues.
+    let live = crate::live_report::LiveReporter::for_active_device(model_dir);
+    live.set_phase("loading", "opening Direct-SCAL");
     let verified = VerifiedArcs::default();
     let mut session = match load.nic.as_deref() {
         Some(root) => super::nic_profile::open(root, load.options.reader, config, &lease, &verified),
@@ -655,10 +661,6 @@ fn run(
                 load.options.streamed()
             );
         }
-        if let Some(remote) = &load.remote {
-            remote.inherit_queue_membership();
-        }
-        let live = crate::live_report::LiveReporter::for_active_device(model_dir);
         live.set_phase("loading", "preparing Direct-SCAL programs");
         mem_report.log_plan();
         mem_report.publish_live(&live);
@@ -715,7 +717,7 @@ fn run(
             session.total_command_pages() - session.free_command_pages(), start.elapsed().as_secs_f64()
         );
         live.set_phase("loading", "uploading Direct-SCAL weights");
-        weights::upload(&plan, token, &store, &spec, &mut session, hbm, sram, &lease)?;
+        weights::upload(&plan, token, &store, &spec, &mut session, hbm, sram, &lease, &live)?;
         // Match the Synapse control's logical byte estimate. This includes
         // SRAM hits and is not a hardware HBM counter.
         live.prime_launch(readout::step_key(1, false), || {
@@ -787,6 +789,7 @@ fn run(
         cache.verify(&mut session)?;
         owner.programs.verify(&mut session)
     })();
+    live.set_phase("closing", "releasing Direct-SCAL");
     let outcome = match taps.map(taps::Taps::close).transpose() {
         Ok(_) => outcome,
         Err(e) => Err(failed_close(&load.teardown, format!("Direct NIC close: {e}")).into()),

@@ -447,7 +447,33 @@ pub struct LiveReporter {
     heartbeat: Option<JoinHandle<()>>,
 }
 
+/// Report completed copies to the stall monitor, and update the visible
+/// total once per GiB. A heartbeat alone never advances this counter.
+pub(crate) struct WeightUpload<'a> {
+    live: &'a LiveReporter,
+    bytes: u64,
+}
+
+impl WeightUpload<'_> {
+    pub(crate) fn completed(&mut self, len: usize) {
+        if len == 0 {
+            return;
+        }
+        note_progress();
+        let old_gib = self.bytes >> 30;
+        self.bytes = self.bytes.saturating_add(len as u64);
+        let gib = self.bytes >> 30;
+        if gib != old_gib {
+            self.live.set_phase("loading", format!("uploaded {gib} GiB of weights"));
+        }
+    }
+}
+
 impl LiveReporter {
+    pub(crate) fn weight_upload(&self) -> WeightUpload<'_> {
+        WeightUpload { live: self, bytes: 0 }
+    }
+
     /// Creates a reporter configured from `GAUDI_LIVE*` environment variables.
     /// Returns a no-op reporter if `GAUDI_LIVE=0` or no existing live directory is configured.
     pub fn from_env(
@@ -536,7 +562,7 @@ impl LiveReporter {
         Self::for_active_device(model)
     }
 
-    /// Also used by the direct engine after acquiring its SCAL device and card grant.
+    /// Direct workers start this after verifying their grant, before opening SCAL.
     pub(crate) fn for_active_device(model: &Path) -> Self {
         let site = Path::new("/etc/gaudium-live");
         let live = if site.is_symlink() && site.is_dir() {
@@ -2359,6 +2385,32 @@ mod tests {
 
     fn read_record(path: &Path) -> json::JsonValue {
         json::parse_json(&fs::read_to_string(path).unwrap()).expect("valid JSON record")
+    }
+
+    #[test]
+    fn device_owner_reports_completed_weight_chunks_and_retires_its_record() {
+        let dir = env::temp_dir().join(format!("gaudium_upload_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let live = LiveReporter::in_dir(&dir, "gaudium-rust", "test", "engine", false);
+        let path = live.path().unwrap().to_owned();
+        live.set_phase("loading", "opening Direct-SCAL");
+        let mut progress = live.weight_upload();
+        progress.completed(0);
+        progress.completed((1 << 30) - 1);
+        let r = read_record(&path);
+        assert_eq!(r.get("source").unwrap().as_str(), Some("engine"));
+        assert_eq!(r.get("pid").unwrap().as_f64(), Some(std::process::id() as f64));
+        assert_eq!(r.get("notes").unwrap().as_str(), Some("opening Direct-SCAL"));
+        progress.completed(1);
+        let r = read_record(&path);
+        assert_eq!(r.get("phase").unwrap().as_str(), Some("loading"));
+        assert_eq!(r.get("notes").unwrap().as_str(), Some("uploaded 1 GiB of weights"));
+        progress.completed(2 << 30);
+        let r = read_record(&path);
+        assert_eq!(r.get("notes").unwrap().as_str(), Some("uploaded 3 GiB of weights"));
+        drop(live);
+        assert!(!path.exists());
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]

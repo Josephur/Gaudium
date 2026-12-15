@@ -16,6 +16,35 @@ fn model(fp8: bool) -> (ModelSpec, DSpineCfg) {
 }
 
 #[test]
+fn resident_prefix_is_an_optional_terminal_allocation() -> Result<()> {
+    for fp8 in [false, true] {
+        let (s, d) = model(fp8);
+        let gs = graphs(&s, &d);
+        let uncached = layout::Layout::plan(&gs, false)?;
+        let mut l = layout::Layout::plan(&gs, true)?;
+        let saved = &l.fields[snapshot::BACKUP];
+        assert_eq!(saved.offset.next_multiple_of(4096), uncached.bytes);
+        assert_eq!(saved.bytes, l.state_end - l.weight_bytes + s.hidden * 2);
+        assert_eq!(l.bytes, (saved.offset + saved.bytes).next_multiple_of(4096));
+        for (name, f) in &uncached.fields {
+            let same = &l.fields[name];
+            assert_eq!((f.offset, f.bytes), (same.offset, same.bytes));
+            assert!(same.offset + same.bytes <= saved.offset);
+        }
+        let (_, expected) = runtime::memory(&l, 0)?;
+        let report = engine::report(&l, 0, expected)?;
+        assert_eq!(report.part_bytes("resident prefix"), saved.bytes);
+        assert_eq!(report.totals(), expected);
+        assert_eq!(clear::reset_end(&l, l.bytes)?, saved.offset);
+        assert_eq!(clear::reset_end(&uncached, uncached.bytes)?, uncached.bytes);
+        assert!(clear::reset_end(&l, uncached.bytes).is_err());
+        l.fields.get_mut(snapshot::BACKUP).unwrap().bytes -= CACHE_LINE;
+        assert!(clear::reset_end(&l, l.bytes).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn slab_owns_all_views_in_both_precisions() {
     for fp8 in [false, true] {
         let (s, d) = model(fp8);
@@ -93,12 +122,23 @@ fn authenticated_lowering_for_both_precisions_and_image_handoffs() -> Result<()>
         let l = layout::Layout::build(&gs)?;
         let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
         let mut lib = step::Library::new();
+        for t in [1, 8, 16] {
+            let g = super::sampler::graph(t);
+            let v = l.bind(slab, t, false)?;
+            let banks = step::lower(&g, v, &mut lib, dir.as_ref(), false)?;
+            assert_eq!(banks.len(), 1);
+            assert_eq!(banks[0].len(), 20);
+            assert_eq!(banks[0].tiles(), 0);
+        }
         for (t, g) in gs {
             for odd in [false, true] {
                 let views = l.bind(slab, t, odd)?;
                 let text = step::lower(&g, views, &mut lib, dir.as_ref(), false)?;
                 let vision = step::lower(&g, views, &mut lib, dir.as_ref(), true)?;
-                assert_eq!(text.len(), 1 + usize::from(t > 1));
+                assert_eq!(
+                    text.len(),
+                    2 + usize::from(t == 16) + 15 * usize::from(t >= 64)
+                );
                 assert_eq!(vision.len(), text.len() + 1);
                 assert_eq!(vision[0].len(), 1);
                 assert_eq!(vision[0].tiles(), 0);

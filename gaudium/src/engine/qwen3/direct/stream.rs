@@ -96,6 +96,7 @@ fn encode(clones: impl Iterator<Item = f32>) -> Result<Vec<u8>> {
 }
 
 pub(super) struct Weights<'a> {
+    pub live: &'a crate::live_report::LiveReporter,
     pub model: &'a Path,
     pub draft: &'a Path,
     pub act: &'a Path,
@@ -104,6 +105,7 @@ pub(super) struct Weights<'a> {
     pub verbose: bool,
 }
 struct Uploader<'a> {
+    progress: crate::live_report::WeightUpload<'a>,
     lease: &'a crate::engine::qwen4::direct::device::Lease,
     layout: &'a Layout,
     slab: ResidentBuffer,
@@ -171,7 +173,9 @@ impl Uploader<'_> {
             self.lease.before_program()?;
             self.session
                 .upload_range(self.slab, cursor, chunk)
-                .map_err(|e| format!("upload {name} at {cursor}: {e}").into())
+                .map_err(|e| format!("upload {name} at {cursor}: {e}"))?;
+            self.progress.completed(chunk.len());
+            Ok(())
         })
     }
     // TODO(rusty-bends-overhaul): the two projections occupy one whole
@@ -278,6 +282,7 @@ impl Weights<'_> {
         packer.ext = Some(&ext);
         let ropes = packer.build_rope_tables(KV_CHUNK as usize);
         let mut up = Uploader {
+            progress: self.live.weight_upload(),
             lease,
             layout: l,
             slab,
@@ -337,6 +342,8 @@ impl Weights<'_> {
                 begin.elapsed().as_secs_f64()
             );
         }
+        self.live
+            .set_phase("loading", "preparing the DSpine drafter");
         draft.stream_weights(
             spec,
             &packer,

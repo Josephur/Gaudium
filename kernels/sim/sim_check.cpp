@@ -109,7 +109,7 @@ static std::string g_kdir;
 static unsigned int g_cycles = 0;
 static std::string g_note;   // what a passing case measured, printed beside its result
 static std::string simulate(Glue& glue, const char* guid, std::vector<Buf*> ins, std::vector<Buf*> outs,
-                            std::vector<uint32_t> node_params = {}, const char* expected_elf = nullptr, bool lookup = false, unsigned direct_points = 0) {
+                            std::vector<uint32_t> node_params = {}, const char* expected_elf = nullptr, bool lookup = false, unsigned direct_points = 0, unsigned direct_rows = 0) {
     std::vector<Tensor> in_t, out_t;
     for (Buf* b : ins) in_t.push_back(gc_tensor(*b));
     for (Buf* b : outs) out_t.push_back(gc_tensor(*b));
@@ -152,7 +152,7 @@ static std::string simulate(Glue& glue, const char* guid, std::vector<Buf*> ins,
     }
     if (direct_points) {
         // Direct-SCAL programs have no graph compiler glue. As in the resident
-        // runtime, use a single axis and full tensor descriptors.
+        // runtime, describe the index space and pass full tensor views.
         FILE* f = fopen((g_kdir + "/" + guid + "_gaudi2.o").c_str(), "rb");
         if (!f) return "missing direct kernel ELF";
         const size_t n = fread(elf.data(), 1, elf.size(), f);
@@ -160,7 +160,8 @@ static std::string simulate(Glue& glue, const char* guid, std::vector<Buf*> ins,
         fclose(f);
         if (!valid) return "invalid direct kernel ELF size";
         k.kernel.elfSize = static_cast<uint32_t>(n);
-        k.indexSpaceRank = 1;
+        k.indexSpaceRank = direct_rows ? 2 : 1;
+        if (direct_rows) k.indexSpaceGeometry[1] = direct_rows;
         k.indexSpaceGeometry[0] = direct_points;
         if (node_params.size() > sizeof(k.kernel.scalarParams) / sizeof(k.kernel.scalarParams[0]))
             return "too many Direct-SCAL scalar arguments";
@@ -985,6 +986,56 @@ static std::string case_direct_silu(Glue& g) {
     return "";
 }
 
+// Compare the fused TPC program against the separate SiLU and all the
+// original BF16 rounding points. Sweep inside the 1-4-3 range and past
+// both clipping limits. All activation scales are common to every row.
+static std::string case_direct_swiglu(Glue& g) {
+    std::mt19937 rng(7821);
+    constexpr unsigned width = 17408;
+    for (const unsigned rows : {1u, 8u, 16u, 128u}) {
+        const unsigned h = rows == 128 ? 1024 : width;
+        Buf gate(DATA_BF16, {h, rows}), up(DATA_BF16, {h, rows});
+        Buf a(DATA_BF16, {h}), b(DATA_BF16, {h}), scale(DATA_BF16, {1024});
+        Buf inp(DATA_BF16, {h * rows}), act(DATA_BF16, {h * rows});
+        Buf got(DATA_F8_143, {h, rows});
+        auto power = [&rng]() { return f32_to_bf16(std::ldexp(1.0f, int(rng() % 10) - 5)); };
+        for (unsigned j = 0; j < h; ++j) {
+            a.bf16()[j] = power();
+            b.bf16()[j] = power();
+        }
+        for (unsigned j = 0; j < got.count(); ++j) {
+            auto sample = [&rng]() { return f32_to_bf16((int(rng() % 4097) - 2048) / 512.0f); };
+            gate.bf16()[j] = sample();
+            up.bf16()[j] = sample();
+            inp.bf16()[j] = f32_to_bf16(bf16_to_f32(gate.bf16()[j]) * bf16_to_f32(a.bf16()[j % h]));
+        }
+        std::string e = simulate(g, "direct_silu", {&inp}, {&act}, {}, nullptr, false, h * rows / 128);
+        if (!e.empty()) return e;
+        const float q = rows == 1 ? 0.0625f : rows == 8 ? 2.0f : 16.0f;
+        std::fill_n(scale.bf16(), scale.count(), f32_to_bf16(q));
+        e = simulate(g, "direct_swiglu", {&gate, &up, &a, &b, &scale}, {&got}, {}, nullptr, false, h / 256, rows);
+        if (!e.empty()) return e;
+        for (unsigned j = 0; j < got.count(); ++j) {
+            float u = round_bf16(bf16_to_f32(up.bf16()[j]) * bf16_to_f32(b.bf16()[j % h]));
+            float want = round_bf16(round_bf16(bf16_to_f32(act.bf16()[j]) * u) * q);
+            // 0x77 is the largest finite code of the clipped product format.
+            unsigned lo = 0, hi = 0x77;
+            while (lo + 1 < hi) {
+                unsigned mid = (lo + hi) / 2;
+                if (e4m3_to_f32(mid) < std::fabs(want)) lo = mid;
+                else hi = mid;
+            }
+            float halfway = (e4m3_to_f32(lo) + e4m3_to_f32(hi)) * 0.5f;
+            unsigned code = std::fabs(want) < halfway || (std::fabs(want) == halfway && !(lo & 1)) ? lo : hi;
+            if (want < 0) code |= 128;
+            if (got.bytes[j] != code && ((got.bytes[j] | code) & 127))
+                return "scaled SwiGLU mismatch (" + std::to_string(got.bytes[j]) + " vs " + std::to_string(code) + ") at row " + std::to_string(j / h) + ", channel " + std::to_string(j % h);
+        }
+    }
+    g_note = "two channel tables, rounded SiLU and product, clipped FP8";
+    return "";
+}
+
 static std::string case_direct_embed(Glue& g) {
     Buf table(DATA_BF16, {2048, 2}), id(DATA_I32, {1}), r(DATA_BF16, {8192, 1});
     for (unsigned i = 0; i < table.count(); ++i) table.bf16()[i] = i + 1;
@@ -1033,6 +1084,7 @@ static std::string case_direct_wave_plan(Glue& g) {
 
 static const Case CASES[] = {
     {"direct_silu", case_direct_silu},
+    {"direct_swiglu", case_direct_swiglu},
     {"direct_embed", case_direct_embed},
     {"direct_wave", case_direct_wave_plan},
     {"wave_plan", [](Glue& g) { return case_wave_plan(g, false); }},

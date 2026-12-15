@@ -1,6 +1,7 @@
 //! One fresh SCAL process for the lifetime of a selected resident alias.
-//! The parent retains the HTTP server, queue, tokenizer, grammar and sampler.
-//! A private socket carries token IDs, requested readouts and host-pick rows.
+//! The parent owns HTTP, queue admission, tokenization and constrained sampling.
+//! A private socket carries token IDs, prefill progress and requested readouts.
+//! DSpine workers can sample ordinary requests on the device.
 //! Wave never sees the child's image overrides. The worker cannot open HTTP.
 mod dspine;
 mod link;
@@ -36,7 +37,7 @@ use std::{
 pub(crate) use owner::Remote;
 pub use owner::{serve_dspine_worker, serve_worker};
 type Teardown = Arc<Mutex<Option<String>>>;
-const VERSION: u64 = u64::from_le_bytes(*b"G4OWNER2");
+const VERSION: u64 = u64::from_le_bytes(*b"G4OWNER5");
 const H6: &str = "/proc/self/fd/1";
 
 fn command(profile: &Path) -> Command {

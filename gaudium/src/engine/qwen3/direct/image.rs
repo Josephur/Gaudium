@@ -91,7 +91,7 @@ impl Images {
     // TODO(rusty-bends-overhaul): only the intersection with this launch is
     // replaced, and no source or destination range can reach an adjacent row.
     pub(super) fn overlap(&self, pos: u32, t: u32) -> Result<Vec<Replacement>> {
-        if !matches!(t, 1 | 8 | 16) || u64::from(pos) + u64::from(t) > KV_CHUNK {
+        if !matches!(t, 1 | 8 | 16 | 64 | 128 | 256) || u64::from(pos) + u64::from(t) > KV_CHUNK {
             return Err("invalid visual step".into());
         }
         let mut result = Vec::new();

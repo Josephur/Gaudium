@@ -34,7 +34,6 @@ pub(super) type Reply<T> = std::result::Result<T, String>;
 type Teardown = Arc<Mutex<Option<String>>>;
 
 pub(super) struct Load {
-    pub live: Arc<LiveReporter>,
     pub remote: Option<Arc<crate::engine::qwen4::direct::worker::Remote>>,
     pub cfg: EngineConfig,
     pub draft: PathBuf,
@@ -47,6 +46,7 @@ pub(super) struct Load {
 }
 
 pub(super) struct Prepared {
+    pub profile: ProfileHandle,
     pub ledger: [u64; 5],
     pub tapped: bool,
 }
@@ -67,7 +67,6 @@ pub(super) struct Request {
 }
 
 struct Engine {
-    live: Arc<LiveReporter>,
     model: ModelSpec,
     vision: Option<VisionSpec>,
     pending: Vec<PreparedImage>,
@@ -95,7 +94,7 @@ fn admit(cfg: &EngineConfig) -> Reply<(&Path, Vec<u64>)> {
         || !matches!(cfg.lm_head, LmHeadPrecision::Bf16)
         || cfg.fp8_calibrate
         || cfg.kv_calibrate
-        || cfg.prefix_slots != 0
+        || cfg.prefix_slots > 1
         || cfg.weight_patch.is_some()
         || !cfg.live_patches.is_empty()
         || cfg.steer_file.is_some()
@@ -103,7 +102,7 @@ fn admit(cfg: &EngineConfig) -> Reply<(&Path, Vec<u64>)> {
         || cfg.q4_save_prefill.is_some()
         || cfg.q4_resume_prefill.is_some()
     {
-        return Err("Direct Qwen3.8 needs one lane, context 4096, BF16 KV and readout, without state reuse, calibration, steering or patches".into());
+        return Err("Direct Qwen3.8 needs one lane, context 4096, BF16 KV and readout, with at most one resident prefix and without calibration, steering or patches".into());
     }
     let Some(setup) = cfg.spec.as_ref() else {
         return Err("Direct Qwen3.8 needs a DSpine checkpoint".into());
@@ -200,7 +199,9 @@ pub(super) fn report(
         } else {
             (
                 CatScratch,
-                if draft {
+                if name == super::snapshot::BACKUP {
+                    "resident prefix"
+                } else if draft {
                     "DSpine workspace"
                 } else {
                     "step workspace"
@@ -300,13 +301,7 @@ pub(crate) fn load_with_transport(
         .then(|| VisionSpec::from_model_dir(&cfg.model_dir))
         .transpose()?;
     let teardown = cfg.teardown_err.clone().unwrap_or_default();
-    let live = Arc::new(LiveReporter::in_memory(
-        "gaudium",
-        env!("CARGO_PKG_VERSION"),
-        "Qwen3.8 Direct-SCAL",
-    ));
     let load = Load {
-        live: live.clone(),
         remote,
         cfg: cfg.clone(),
         draft: draft.to_path_buf(),
@@ -336,7 +331,6 @@ pub(crate) fn load_with_transport(
         });
     };
     Ok(Box::new(Engine {
-        live,
         model,
         vision,
         pending: vec![],
@@ -411,7 +405,7 @@ impl GenEngine for Engine {
         self.ready.ledger
     }
     fn live_profile(&self) -> Option<ProfileHandle> {
-        Some(self.live.profile_handle())
+        Some(self.ready.profile.clone())
     }
     fn is_poisoned(&self) -> bool {
         self.tx.is_none()
