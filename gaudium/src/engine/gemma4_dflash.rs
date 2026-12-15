@@ -79,6 +79,23 @@ pub(in super::super) fn is_state(name: &str) -> bool {
     layer_suffix(name).is_some_and(|(_, what)| LAYER_STATE.contains(&what))
 }
 
+/// Partially written block buffers, separate from the drafter's context state.
+pub(in super::super) fn is_block_cache(name: &str) -> bool {
+    matches!(layer_suffix(name), Some((_, "kblk" | "vblk")))
+}
+
+/// Attention prep writes only the block rows. The GEMMs read all 128 rows, including
+/// masked values with zero probability. Keep their zero-filled padding out of workspace.
+// TODO(rusty-bends-overhaul): each partially written block owns its entire buffer across launches.
+fn block_caches(gb: &mut GraphBuilder, prefix: &str) -> (TensorId, TensorId) {
+    let shape = [D_DH, 128, D_NKV];
+    let k = gb.add_persistent_tensor(format!("{prefix}kblk"), SynDataType::Bf16, &shape);
+    let v = gb.add_persistent_tensor(format!("{prefix}vblk"), SynDataType::Bf16, &shape);
+    gb.mark_kept(k);
+    gb.mark_kept(v);
+    (k, v)
+}
+
 /// The checkpoint contract read from `<draft dir>/config.json`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct G4DFlash {
@@ -398,8 +415,7 @@ fn append_layer(
     let qn_w = gb.get_or_add_persistent_tensor(format!("{lp}qn_w"), f32t, &[D_DH]);
     let kn_w = gb.get_or_add_persistent_tensor(format!("{lp}kn_w"), f32t, &[D_DH]);
     let qb = gb.add_persistent_tensor(format!("{lp}qb"), bf, &[D_DH, r4, D_NKV]);
-    let kblk = gb.add_persistent_tensor(format!("{lp}kblk"), bf, &[D_DH, 128, D_NKV]);
-    let vblk = gb.add_persistent_tensor(format!("{lp}vblk"), bf, &[D_DH, 128, D_NKV]);
+    let (kblk, vblk) = block_caches(gb, &lp);
     gb.add_node(
         "gaudium_df_attn_prep",
         format!("{lp}attn_prep"),
@@ -701,8 +717,7 @@ fn append_layer_batched(
         let sp = format!("s{j}_");
         let slp = format!("{sp}{lp}");
         let qb = gb.add_intermediate(format!("{slp}qb"), bf, &[D_DH, r4, D_NKV]);
-        let kblk = gb.add_intermediate(format!("{slp}kblk"), bf, &[D_DH, 128, D_NKV]);
-        let vblk = gb.add_intermediate(format!("{slp}vblk"), bf, &[D_DH, 128, D_NKV]);
+        let (kblk, vblk) = block_caches(gb, &slp);
         gb.add_node(
             "gaudium_df_attn_prep",
             format!("{slp}attn_prep"),
@@ -1029,7 +1044,10 @@ mod tests {
             assert!(is_weight(n) && !is_state(n), "{n}");
         }
         for n in ["D0_kring", "D3_vring", "D4_kcache", "D4_vcache"] {
-            assert!(is_state(n) && !is_weight(n), "{n}");
+            assert!(is_state(n) && !is_weight(n) && !is_block_cache(n), "{n}");
+        }
+        for n in ["D0_kblk", "D4_vblk"] {
+            assert!(is_block_cache(n) && !is_state(n) && !is_weight(n), "{n}");
         }
         for n in [
             "D0_h",

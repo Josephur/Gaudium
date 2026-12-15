@@ -44,12 +44,18 @@ pub fn batched_step_name(b: u64, nch: u64, sampled: bool) -> String {
     )
 }
 
+fn slot_tensor(name: &str) -> Option<(usize, &str)> {
+    let (slot, own) = name.strip_prefix('s')?.split_once('_')?;
+    Some((slot.parse().ok()?, own))
+}
+
+fn is_slot_block_cache(name: &str) -> bool {
+    slot_tensor(name).is_some_and(|(_, own)| spec::dflash::is_block_cache(own))
+}
+
 /// Whether `name` is a slot-owned tensor bound per active lane (`(slot, bare_name)`).
 pub fn slot_bound(name: &str) -> Option<(usize, &str)> {
-    let rest = name.strip_prefix('s')?;
-    let sep = rest.find('_')?;
-    let j: usize = rest[..sep].parse().ok()?;
-    let own = &rest[sep + 1..];
+    let (j, own) = slot_tensor(name)?;
     let lane_owned = matches!(
         own,
         "ids" | "next_ids" | "cursor" | "cursor_out" | "emitted" | "samp_f" | "samp_i"
@@ -821,6 +827,8 @@ pub(super) struct G4LaneRt {
     pub steer_cells: Vec<u64>,
     pub samp_rsel: Option<u64>,
     pub base: BTreeMap<String, u64>,
+    /// Address and size of each block buffer to zero at load, including slot zero.
+    block_caches: Vec<(u64, u64)>,
     pub family: G4LaneFamily,
     pub sampled: bool,
     pub recipes: HashMap<G4StepKey, CompiledRecipe>,
@@ -895,6 +903,13 @@ impl G4LaneRt {
         }
         // step taps: each buffer a core reads is placed in its room, in one window
         crate::engine::insight::place(&specs.tap_lens, &mut base).map_err(|e| format!("lanes: {e}"))?;
+        // TODO(rusty-bends-overhaul): zero exactly the planned range of each batched block.
+        let block_caches = specs
+            .act_specs
+            .iter()
+            .filter(|(name, _)| is_slot_block_cache(name))
+            .map(|(name, &bytes)| (base[name], bytes))
+            .collect();
         if let Some(rsel) = samp_rsel {
             base.insert(sg::SAMP_RSEL.to_string(), rsel);
         }
@@ -910,6 +925,7 @@ impl G4LaneRt {
             steer_cells,
             samp_rsel,
             base,
+            block_caches,
             family: specs.family,
             sampled: specs.sampled,
             recipes: plan.eager.into_iter().collect(),
@@ -965,6 +981,10 @@ impl G4LaneRt {
         if let Some(rsel) = self.samp_rsel {
             dev.zero_hbm_chunked(rsel, IO_SCALAR, stage)
                 .map_err(|e| format!("zero samp_rsel: {e}"))?;
+        }
+        for &(addr, bytes) in &self.block_caches {
+            dev.zero_hbm_chunked(addr, bytes, stage)
+                .map_err(|e| format!("zero drafter block cache: {e}"))?;
         }
         Ok(())
     }
@@ -2637,7 +2657,21 @@ mod tests {
     }
 
     #[test]
-    fn batched_dflash_12b_keeps_target_and_drafter_state_with_zero_persistent_acts() {
+    fn block_cache_slots_are_distinct_from_lane_state() {
+        for n in ["s0_D0_kblk", "s15_D4_vblk"] {
+            assert!(is_slot_block_cache(n));
+            assert!(slot_bound(n).is_none());
+        }
+        for n in [
+            "s1_D2_kring", "s0_D0_kcache", "D3_vblk", "s_D0_kblk",
+            "s0_D_vblk", "s3_D0_kblk_tmp", "s0_L0_vblk",
+        ] {
+            assert!(!is_slot_block_cache(n), "{n}");
+        }
+    }
+
+    #[test]
+    fn batched_dflash_12b_keeps_target_and_drafter_state_and_block_caches() {
         let spec_12 = b12();
         let d = G4Dims::from_spec(&spec_12, 256, G4NormMode::Row).unwrap();
         let sc = dflash_cfg_12b(&d);
@@ -2645,14 +2679,31 @@ mod tests {
         for sampled in [false, true] {
             let gb = spec::build_batched_spec_step_graph(&d, &sc, 8192, 2, 3, 8, 7, sampled, &[]);
             assert!(gb.persistent_reuse_off());
-            assert_eq!(unexpected_persistent(&gb), Vec::<String>::new());
             let kept = gb.kept_names();
-            // 48 target layers * 2 + 5 dflash layers * 2 = 106 kept tensors per slot.
-            assert_eq!(kept.len(), 3 * (48 * 2 + 5 * 2));
+            // The only persistent activations are the block caches of each slot's drafter layers
+            // (5 layers * 2), kept: the prep writes 8 of their 128 rows and the GEMM reads all.
+            let blk = unexpected_persistent(&gb);
+            assert_eq!(blk.len(), 3 * 5 * 2);
+            assert!(blk.iter().all(|n| is_slot_block_cache(n) && kept.contains(n)), "{blk:?}");
+            // 48 target layers * 2 + 5 dflash layers * (2 state + 2 block) = 116 kept per slot.
+            assert_eq!(kept.len(), 3 * (48 * 2 + 5 * 2 + 5 * 2));
             for j in 0..3 {
                 assert!(kept.contains(&format!("s{j}_D0_kring")));
                 assert!(kept.contains(&format!("s{j}_D4_kcache")));
+                assert!(kept.contains(&format!("s{j}_D0_kblk")));
+                assert!(kept.contains(&format!("s{j}_D4_vblk")));
             }
+            let caches = crate::engine::qwen3::spec::dspine::tests::assert_partial_caches_kept(&gb);
+            assert!(caches >= blk.len());
+            let mut bytes_per_slot = [0; 3];
+            for (name, _, dims, bytes) in gb.persistent_tensor_specs() {
+                if is_slot_block_cache(&name) {
+                    assert_eq!(dims, [128, 128, 8]);
+                    assert_eq!(bytes, 256 * 1024);
+                    bytes_per_slot[slot_tensor(&name).unwrap().0] += bytes;
+                }
+            }
+            assert_eq!(bytes_per_slot, [5 * 2 * 256 * 1024; 3]);
             let guids: Vec<&str> = gb.node_io_views().iter().map(|n| n.guid).collect();
             assert!(guids.contains(&"gaudium_ga_dfctxr"));
             assert!(guids.contains(&"gaudium_df_ctx"));
@@ -2662,7 +2713,7 @@ mod tests {
     }
 
     #[test]
-    fn steered_batched_steps_bind_a_cell_per_slot_and_keep_no_activation() {
+    fn steered_batched_steps_bind_one_cell_per_slot_and_keep_only_block_caches() {
         let mut d = G4Dims::from_spec(&b12(), 256, G4NormMode::Row).unwrap();
         d.steer = Some(steer_rt::G4SteerAt { layer: 30, elf: Vec::new() });
         let sc = dflash_cfg_12b(&d);
@@ -2674,7 +2725,7 @@ mod tests {
             assert_eq!(unexpected_persistent(&k0), Vec::<String>::new());
             assert_eq!(cells(&k0).len(), b as usize);
             let gb = spec::build_batched_spec_step_graph(&d, &sc, 8192, 2, b, 8, 7, false, &[]);
-            assert_eq!(unexpected_persistent(&gb), Vec::<String>::new());
+            assert!(unexpected_persistent(&gb).iter().all(|n| is_slot_block_cache(n)));
             let mut got = cells(&gb);
             got.sort();
             let mut want: Vec<String> = (0..b).map(|j| format!("s{j}_{}", steer_rt::STEER_DOSE)).collect();

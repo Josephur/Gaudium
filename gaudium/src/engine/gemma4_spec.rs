@@ -1328,8 +1328,8 @@ fn append_batched_assist_pass(
 }
 
 /// Batched Gemma 4 speculative step (`g_g4{v|df}_[s]B{b}_T{t}_D{kd}_C{nch}`) for `b` active
-/// lanes of `t` verify rows each, producing `kd` drafts per slot. Internal activations live in
-/// intermediate workspace; all target and DFlash slot KV/rings are marked kept (`set_noreuse`).
+/// lanes of `t` verify rows each, producing `kd` drafts per slot. Keep the target and drafter
+/// caches, including DFlash block buffers. Other activations use the intermediate workspace.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_batched_spec_step_graph(
     d: &G4Dims,
@@ -3047,6 +3047,21 @@ mod tests {
             build_block0_graph(&d, &sc, 8192, 1, 5),
             dflash::build_ctx_graph(&d, sc_dflash(&sc), 52, 8192, 4096, &[]),
         ];
+        // The first block and both verify widths need all five pairs of padded buffers.
+        for g in &others[..3] {
+            let kept = g.kept_names();
+            let mut count = 0;
+            for (name, _, dims, bytes) in g.persistent_tensor_specs() {
+                if dflash::is_block_cache(&name) {
+                    assert!(kept.contains(&name), "{}: {name}", g.recipe_name());
+                    assert_eq!(dims, [128, 128, 8]);
+                    assert_eq!(bytes, 256 * 1024);
+                    count += 1;
+                }
+            }
+            assert_eq!(count, 10);
+            assert!(g.persistent_reuse_off());
+        }
         for g in &others {
             for (name, _, _, b) in g.persistent_tensor_specs() {
                 assert!(bound.get(&name).is_some_and(|&m| b <= m), "{name}");
