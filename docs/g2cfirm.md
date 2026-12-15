@@ -484,6 +484,9 @@ copies. The parent continues to report per-request progress to clients.
 
 ### Qwen3.8 Direct DSpine
 
+See the [one-lane DSpine and K=0 measurements](measurements/qwen38-direct/README.md)
+for latency, throughput, memory and quality across the two backends.
+
 Use a matching dense Qwen3.8-27B checkpoint and a 16-row DSpine drafter.
 The target keeps a BF16 readout and KV, with recurrent state in FP32.
 The FP8 target selects the FP8 drafter and draft readout. Supply the
@@ -553,7 +556,7 @@ Place the preferred ID first in the model list for a cold start. Requests
 without a model select the resident model when one is loaded. Explicit
 model IDs take precedence. Use `--model-vision id=off` for text-only
 deployments. Select a Wave ID for longer contexts, concurrent lanes,
-multiple prefix checkpoints, steering or live weight changes.
+independent prefix slots for several prompts, steering or live weight changes.
 
 To check a release, send a greedy and a fixed-seed sampled request to each
 Direct ID. Repeat with `"gaudium_method":"0"` and compare the generated
