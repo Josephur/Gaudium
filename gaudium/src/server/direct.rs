@@ -96,7 +96,11 @@ fn allowed(flag: &str) -> bool {
     shared(flag)
         || matches!(
             flag,
-            "--q4-direct" | "--q4-direct-g2r1" | "--q4-direct-plan" | "--q4-direct-nic"
+            "--q4-direct"
+                | "--q4-direct-g2r1"
+                | "--q4-direct-plan"
+                | "--q4-direct-nic"
+                | "--prefix-cache"
         )
 }
 
@@ -211,17 +215,25 @@ pub fn run_direct_server(
         return Err("--serve --q4-direct requires the Qwen4-35B-A3B BF16 checkpoint".into());
     }
     spec.moe_routed = true;
+    // Existing Direct comparisons start from zero state unless explicitly
+    // requested. Never inherit the service's regular multi-model default.
+    let slots = if flags.contains(&"--prefix-cache") {
+        cfg.prefix_slots
+    } else {
+        0
+    };
     let owner = Direct {
         h6,
         nic,
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         options,
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        resident_bytes: options.serving_bytes(&spec)?,
+        resident_bytes: options.serving_bytes(&spec, slots)?,
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         resident_bytes: 0,
     };
     text_only(&mut cfg);
+    cfg.prefix_slots = slots;
     cfg.no_cache = true;
     super::run_server_with(cfg, Some(Comparison::Direct(owner)))
 }
@@ -259,7 +271,6 @@ mod tests {
             "--vision-host",
             "--draft-model",
             "--kv-cache",
-            "--prefix-cache",
             "--profile-steps",
             "--xray",
             "--new-feature",
@@ -272,6 +283,7 @@ mod tests {
             "--q4-direct-nic",
             "--q4-direct-plan",
             "--q4-direct-g2r1",
+            "--prefix-cache",
             "--tls-cert",
             "--api-key",
             "--a2ui",

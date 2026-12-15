@@ -302,6 +302,7 @@ impl Model<'_> {
         r: &Request,
         windows: &[ProfileWindow],
         request: u64,
+        cache: &mut cache::Cache,
     ) -> Result<GenReport> {
         let mut budget = admit(&r.prompt, &r.params)?;
         let mut capture = self.readout.map(|_| head::Capture::default());
@@ -342,7 +343,16 @@ impl Model<'_> {
         let mut decode = timing(false);
         let cancelled = || r.cancel.load(Ordering::Relaxed) || crate::signals::term_requested();
         let start = Instant::now();
-        self.reset(session)?;
+        let reuse = cache.begin(session, r, self.lease)?;
+        report.prefix_common = reuse.lcp;
+        report.reused_tokens = reuse.resume;
+        if reuse.resume == 0 {
+            self.reset(session)?;
+        } else {
+            self.verify_environment(session)?;
+            ctx.advance(&r.prompt[..reuse.resume as usize]);
+            self.live.set_cached(reuse.resume);
+        }
         if let Some(archive) = &self.resume {
             // TODO(rusty-bends-overhaul): The next input state is chosen by
             // the number of logical rows, independent of the source tile count.
@@ -360,7 +370,7 @@ impl Model<'_> {
                 self.programs.readout(session)?;
             }
         } else {
-            for (position, &id) in r.prompt.iter().enumerate() {
+            for (position, &id) in r.prompt.iter().enumerate().skip(reuse.resume as usize) {
                 if cancelled() {
                     report.stopped_by_cancel = true;
                     return Ok(report);
@@ -375,6 +385,7 @@ impl Model<'_> {
                     &mut prefill,
                 )
                 .map_err(|e| format!("direct prefill {position}: {e}"))?;
+                cache.capture(session, &reuse, position as u64 + 1, self.lease)?;
                 self.live.prefill_progress(position as u64 + 1);
             }
             if let Some(archive) = &self.save {

@@ -1,5 +1,6 @@
 //! One Direct-SCAL context per engine. The worker owns every SCAL handle
 //! from open through drain and close, including when a caller disconnects.
+mod cache;
 mod profile;
 mod step;
 use super::{
@@ -107,6 +108,8 @@ impl Request {
 }
 
 struct Load {
+    prefix_slots: u64,
+    stats: cache::Stats,
     teardown: Teardown,
     model: PathBuf,
     nic: Option<PathBuf>,
@@ -121,6 +124,7 @@ struct Load {
 }
 
 struct Engine {
+    stats: cache::Stats,
     spec: ModelSpec,
     ledger: Ledger,
     profile: ProfileHandle,
@@ -172,6 +176,11 @@ pub fn load_with_profile(
         return Err("give a single prefill archive to restore".into());
     }
     let resume = resume.or(cfg.q4_resume_prefill.as_deref());
+    if cfg.prefix_slots != 0
+        && (resume.is_some() || cfg.q4_save_prefill.is_some() || readout.is_some())
+    {
+        return Err("run Direct prefix reuse separately from state or readout captures".into());
+    }
     if cfg.q4_save_prefill.is_some() && (readout.is_some() || resume.is_some()) {
         return Err("save prefill, restore prefill and readout capture are separate runs".into());
     }
@@ -202,7 +211,10 @@ pub fn load_with_profile(
     let (commands, rx) = mpsc::sync_channel(0);
     let (tx, started) = mpsc::sync_channel(1);
     let teardown = cfg.teardown_err.clone().unwrap_or_default();
+    let stats = cache::Stats::default();
     let load = Load {
+        prefix_slots: cfg.prefix_slots,
+        stats: stats.clone(),
         teardown: teardown.clone(),
         model: cfg.model_dir.clone(),
         nic: nic.map(Path::to_owned),
@@ -228,6 +240,7 @@ pub fn load_with_profile(
             .unwrap_or_else(|| "direct owner closed before load".to_owned()));
     };
     Ok(Box::new(Engine {
+        stats,
         spec,
         ledger,
         profile,
@@ -246,6 +259,9 @@ impl GenEngine for Engine {
     }
     fn hbm_bytes(&self) -> Ledger {
         self.ledger
+    }
+    fn prefix_stats(&self) -> Option<crate::engine::qwen3::prefix_cache::PrefixStats> {
+        *self.stats.lock().unwrap_or_else(|e| e.into_inner())
     }
     fn live_profile(&self) -> Option<ProfileHandle> {
         Some(self.profile.clone())
@@ -357,11 +373,13 @@ struct Model<'a> {
 const SETUP: u64 = 3 * 4096;
 const COMPACT: u64 = 3 << 20;
 
-fn allocation(plan: &DecodePlan) -> Result<DagConfig> {
+fn allocation(plan: &DecodePlan, cache: cache::Layout) -> Result<DagConfig> {
     Ok(DagConfig {
         hbm_bytes: plan
             .storage
             .bytes()
+            .checked_add(cache.total)
+            .ok_or("Direct HBM budget overflow")?
             .checked_next_multiple_of(4096)
             .ok_or("HBM plan overflow")?,
         shared_bytes: SHARED,
@@ -370,14 +388,15 @@ fn allocation(plan: &DecodePlan) -> Result<DagConfig> {
 
 impl super::Options {
     /// Check the same resident plan as the worker without opening a device.
-    pub(crate) fn serving_bytes(self, spec: &ModelSpec) -> Reply<u64> {
+    pub(crate) fn serving_bytes(self, spec: &ModelSpec, slots: u64) -> Reply<u64> {
         let (plan, _) = if self.schedule == Schedule::Token {
             DecodePlan::token(spec)?
         } else {
             DecodePlan::resident(spec)?
         };
-        let report = allocation(&plan)
-            .and_then(|config| memory_plan(&plan, config))
+        let cache = cache::Layout::new(&plan, slots).map_err(|e| e.to_string())?;
+        let report = allocation(&plan, cache)
+            .and_then(|config| memory_plan(&plan, config, cache))
             .map_err(|e| e.to_string())?;
         // TODO(rusty-bends-overhaul): The five disjoint classes, including
         // page padding and SDK reservations, fit the reported capacity.
@@ -392,15 +411,23 @@ impl super::Options {
 fn memory_plan(
     plan: &DecodePlan,
     config: DagConfig,
+    cache: cache::Layout,
 ) -> Result<crate::engine::mem_report::MemReport> {
-    use crate::verified::HbmCat::CatOther;
+    use crate::verified::HbmCat::{CatCheckpoints, CatOther};
     let s = &plan.storage;
     let mut report = s.report();
     // TODO(rusty-bends-overhaul): Slab intervals and SDK reservations cover the total allocation once.
     let padding = config
         .hbm_bytes
         .checked_sub(s.bytes())
+        .and_then(|p| p.checked_sub(cache.total))
         .ok_or("short HBM allocation")?;
+    report.add(
+        CatCheckpoints,
+        "prefix-cache",
+        "Direct prompt states",
+        cache.total,
+    );
     for (part, name, bytes) in [
         ("model", "page padding", padding),
         ("SCAL", "commands and kernels", config.shared_bytes),
@@ -413,7 +440,14 @@ fn memory_plan(
     report.set_source("SCAL", "Direct-SCAL resident session");
     let extra = SETUP + H6_BYTES + COMPACT + config.shared_bytes;
     if !report.matches_plan(config.hbm_bytes + extra)
-        || report.totals() != [s.weights, s.kv, s.recurrent, s.step_io, padding + extra]
+        || report.totals()
+            != [
+                s.weights,
+                s.kv,
+                s.recurrent + cache.total,
+                s.step_io,
+                padding + extra,
+            ]
         || !report.unclassified().is_empty()
     {
         return Err(format!(
@@ -548,8 +582,9 @@ fn run(
         .read_to_end(&mut bytes)?;
     let coefficients = Coefficients::verify(H6_VERSION, &bytes)?;
     let (_exclusive, lease) = Lease::acquire()?;
-    let config = allocation(&plan)?;
-    let mem_report = memory_plan(&plan, config)?;
+    let layout = cache::Layout::new(&plan, load.prefix_slots)?;
+    let config = allocation(&plan, layout)?;
+    let mem_report = memory_plan(&plan, config, layout)?;
     let mut session = match load.nic.as_deref() {
         Some(root) => super::nic_profile::open(root, load.options.reader, config, &lease),
         None => load.options.reader.open(config),
@@ -580,6 +615,14 @@ fn run(
         let hbm = session
             .alloc_hbm(plan.storage.bytes())
             .map_err(|e| format!("allocate model HBM: {e}"))?;
+        let mut cache = layout.prepare(&mut session, hbm, plan.storage.weights, &lease)?;
+        if let Some(stats) = cache.stats() {
+            eprintln!(
+                "[gaudium] Direct-SCAL prefix cache: {} positions, {} bytes each",
+                stats.slots, stats.slot_bytes
+            );
+            *load.stats.lock().unwrap_or_else(|e| e.into_inner()) = Some(stats);
+        }
         let sram = session
             .alloc_sram(SRAM_BYTES)
             .map_err(|e| format!("allocate model SRAM: {e}"))?;
@@ -609,6 +652,7 @@ fn run(
         programs
             .verify(&mut session)
             .map_err(|e| format!("verify resident commands: {e}"))?;
+        cache.verify(&mut session)?;
         let hot = plan.hot.values().map(|s| s.bytes()).sum::<u64>();
         eprintln!(
             "[gaudium] Direct-SCAL prepared both parities, {} kernels, {} HBM bytes, SRAM {hot} hot + {} scratch, {} command pages, {:.3}s",
@@ -647,7 +691,17 @@ fn run(
             .send((mem_report.totals(), live.profile_handle()))
             .map_err(|_| "direct load cancelled")?;
         for (idx, request) in requests.into_iter().enumerate() {
-            let done = owner.generate(&mut session, &request, &load.profile, idx as u64);
+            let done = owner.generate(
+                &mut session,
+                &request,
+                &load.profile,
+                idx as u64,
+                &mut cache,
+            );
+            cache.end(&request.prompt, &done);
+            if let Some(stats) = cache.stats() {
+                *load.stats.lock().unwrap_or_else(|e| e.into_inner()) = Some(stats);
+            }
             live.end_request_with(match &done {
                 Ok(r) if r.stopped_by_cancel => "cancelled",
                 Ok(_) => "done",
@@ -672,6 +726,7 @@ fn run(
             }
         }
         owner.verify_environment(&mut session)?;
+        cache.verify(&mut session)?;
         owner.programs.verify(&mut session)
     })();
     if let Err(e) = session.close() {
@@ -719,6 +774,7 @@ fn direct_launches_wait_for_token_delivery_and_observe_cancellation() {
         Ok(())
     });
     let mut engine = Engine {
+        stats: cache::Stats::default(),
         spec: crate::engine::qwen4::tests::spec_35b(),
         ledger: [0; 5],
         profile,
@@ -767,6 +823,7 @@ fn a_host_rejection_keeps_the_owner_but_a_device_failure_retires_it() {
     });
     let teardown = Teardown::default();
     let mut engine = Engine {
+        stats: cache::Stats::default(),
         spec: crate::engine::qwen4::tests::spec_35b(),
         ledger: [0; 5],
         profile: crate::live_report::LiveReporter::disabled().profile_handle(),
@@ -825,13 +882,13 @@ fn direct_model_memory_matches_the_resident_allocation() {
         hbm_bytes: plan.storage.bytes().next_multiple_of(4096),
         shared_bytes: SHARED,
     };
-    let report = memory_plan(&plan, config).unwrap();
+    let report = memory_plan(&plan, config, cache::Layout::default()).unwrap();
     assert_eq!(
         report.totals(),
         [70_069_836_416, 96_993_280, 198_475_776, 384, 54_309_888]
     );
     config.hbm_bytes = plan.storage.bytes() - 1;
-    assert!(memory_plan(&plan, config).is_err());
+    assert!(memory_plan(&plan, config, cache::Layout::default()).is_err());
 }
 
 #[cfg(test)]
@@ -845,16 +902,36 @@ fn token_layout_moves_fourteen_gathers_into_the_reported_step_buffers() {
             hbm_bytes: plan.storage.bytes().next_multiple_of(4096),
             shared_bytes: SHARED,
         };
-        memory_plan(plan, config).unwrap().totals()
+        memory_plan(plan, config, cache::Layout::default())
+            .unwrap()
+            .totals()
     };
     let (old, new) = (totals(&base), totals(&plan));
     use super::Options;
     assert_eq!(
-        Options::default().serving_bytes(&spec).unwrap(),
+        Options::default().serving_bytes(&spec, 0).unwrap(),
         old.iter().sum::<u64>()
     );
     let token = Options::parse(Some("reports"), Some("token")).unwrap();
-    assert_eq!(token.serving_bytes(&spec).unwrap(), new.iter().sum::<u64>());
+    assert_eq!(
+        token.serving_bytes(&spec, 0).unwrap(),
+        new.iter().sum::<u64>()
+    );
+    let layout = cache::Layout::new(&plan, 4).unwrap();
+    let cfg = allocation(&plan, layout).unwrap();
+    let with = memory_plan(&plan, cfg, layout).unwrap().totals();
+    assert_eq!(with[2], new[2] + layout.total);
+    assert_eq!(
+        token.serving_bytes(&spec, 4).unwrap(),
+        with.iter().sum::<u64>()
+    );
+    assert!(token.serving_bytes(&spec, 17).is_err());
+    assert!(memory_plan(
+        &plan,
+        allocation(&plan, cache::Layout::default()).unwrap(),
+        layout
+    )
+    .is_err());
     assert_eq!(new[..3], old[..3]);
     assert_eq!(new[3], old[3] + 14 * 2_228_224);
 }

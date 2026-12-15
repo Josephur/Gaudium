@@ -1113,6 +1113,10 @@ fn print_usage() {
          \x20                       Start with --generate or --serve and omit global runtime flags.\n\
          \x20                       Direct serving takes one Qwen4-35B-A3B model, an external\n\
          \x20                       card lease and text input only. No draft or recipe options.\n\
+         \x20                       Direct prefix reuse is off by default. --prefix-cache 1..16\n\
+         \x20                       keeps prompt states on the card (about 219 MiB per position).\n\
+         \x20                       Use cache_prompt: false for a fresh prefill. Run archive and\n\
+         \x20                       readout capture jobs separately from prefix reuse.\n\
          \x20                       For --generate, --profile-steps records rows. Its TSV gives\n\
          \x20                       QMAN program boundaries. Supply a new path for each trace.\n\
          \x20 --q4-direct-g2r1 <parallel|reports>  With --q4-direct, require a pinned G2R1 MME\n\
@@ -1913,6 +1917,7 @@ fn check_direct_options(
     for &name in flags {
         match name {
             "--q4-direct-g2r1" | "--q4-direct-plan" | "--q4-direct-nic" | "--q4-save-readout" if direct => {}
+            "--prefix-cache" if direct && !save && !resume && !flags.contains(&"--q4-save-readout") => {}
             "--seed" if direct || save || resume || steps => {}
             "--top-p" | "--top-k" | "--min-p" | "--sampling" if (direct || resume || steps) && !save => {}
             "--cache-dir" | "--no-cache" | "--ple-tier" if (save || resume || steps) && !direct => {}

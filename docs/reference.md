@@ -1108,6 +1108,10 @@ Generate options:
                         Start with --generate or --serve and omit global runtime flags.
                         Direct serving takes one Qwen4-35B-A3B model, an external
                         card lease and text input only. No draft or recipe options.
+                        Direct prefix reuse is off by default. --prefix-cache 1..16
+                        keeps prompt states on the card (about 219 MiB per position).
+                        Use cache_prompt: false for a fresh prefill. Run archive and
+                        readout capture jobs separately from prefix reuse.
                         For --generate, --profile-steps records rows. Its TSV gives
                         QMAN program boundaries. Supply a new path for each trace.
   --q4-direct-g2r1 <parallel|reports>  With --q4-direct, require a pinned G2R1 MME

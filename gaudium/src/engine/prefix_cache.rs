@@ -142,6 +142,9 @@ pub struct PrefixStats {
 #[derive(Debug)]
 pub struct PrefixCache {
     tile: u64,
+    /// A single-row K=0 engine uses the same graph at every input position.
+    /// It can re-evaluate just the final prompt row to produce the first token.
+    one_row_tail: bool,
     slots: Vec<Slot>,
     /// Prompt whose prefill wrote the K/V rows now on the device.
     held: Vec<i32>,
@@ -216,6 +219,7 @@ impl PrefixCache {
         let n = if supported && tile > 0 { slots } else { 0 };
         Self {
             tile,
+            one_row_tail: false,
             slots: vec![
                 Slot {
                     state: PcSlot::PcEmpty,
@@ -242,6 +246,14 @@ impl PrefixCache {
     /// An engine without prefix reuse.
     pub fn off() -> Self {
         Self::new(0, 0, 0, false, 0)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn single_row(slots: u64, slot_bytes: u64) -> Self {
+        Self {
+            one_row_tail: true,
+            ..Self::new(1, slots, slot_bytes, true, 0)
+        }
     }
 
     pub fn enabled(&self) -> bool {
@@ -399,7 +411,13 @@ impl PrefixCache {
 
         // the positions this request keeps: the ladder behind its anchor, each into the slot
         // the verified order picks
-        let anchor = pc_anchor_tiles(p, tile);
+        // TODO(rusty-bends-overhaul): A T=1 K=0 snapshot may retain through
+        // row P-2. Strict prefix matching still leaves the final row to run.
+        let anchor = if self.one_row_tail {
+            p.saturating_sub(1)
+        } else {
+            pc_anchor_tiles(p, tile)
+        };
         let mut captures: Vec<(u64, usize)> = Vec::new();
         for rank in 0..self.slots.len() as u64 {
             let k = pc_ladder_tiles(anchor, rank);
