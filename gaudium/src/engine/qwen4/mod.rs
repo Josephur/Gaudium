@@ -4120,23 +4120,6 @@ impl Qwen4Engine {
         let mut tiles = HashMap::new();
         tiles.insert(prefill_tile, full_tile);
         let hbm_bytes = mem_report.totals();
-        if cfg.verbose {
-            let prec_desc = if spec.fp8_weights {
-                "FP8"
-            } else if spec.fp8_moe_experts {
-                "HYBRID-MOE-FP8"
-            } else {
-                "BF16"
-            };
-            eprintln!(
-                "[gaudium] Qwen4Engine ready in {:.1}s: {prec_desc} ({}) {} layers ({} full attention), PLE layers {:?}, max_ctx={max_ctx}, prefill tile {prefill_tile}",
-                t_start.elapsed().as_secs_f64(),
-                if spec.moe_routed { "routed MoE" } else { "dense MoE" },
-                spec.n_layers,
-                layers_of(&spec, &ple_layers, LayerSet::Full).len(),
-                ple_layers
-            );
-        }
         // the dashboard's byte models of every decode launch and prefill tile, built now rather
         // than inside the first request's timed launches, where they would also inflate the
         // first timings of each verify width (nothing when the live record is off)
@@ -4234,8 +4217,7 @@ impl Qwen4Engine {
             None => None,
         };
         let vocab = spec.vocab;
-        live.set_phase("idle", "ready");
-        Ok(Q4Done::Engine(Box::new(Self {
+        let mut engine = Box::new(Self {
             insight: insight_rt,
             breaker: None,
             tap_kv_bytes,
@@ -4277,7 +4259,27 @@ impl Qwen4Engine {
             _arenas: arenas,
             dev: dev_slot.take().expect("device opened"),
             api,
-        })))
+        });
+        lanes::prepare_pairs(&mut engine)?;
+        if cfg.verbose {
+            let prec_desc = if engine.spec.fp8_weights {
+                "FP8"
+            } else if engine.spec.fp8_moe_experts {
+                "HYBRID-MOE-FP8"
+            } else {
+                "BF16"
+            };
+            eprintln!(
+                "[gaudium] Qwen4Engine ready in {:.1}s: {prec_desc} ({}) {} layers ({} full attention), PLE layers {:?}, max_ctx={max_ctx}, prefill tile {prefill_tile}",
+                t_start.elapsed().as_secs_f64(),
+                if engine.spec.moe_routed { "routed MoE" } else { "dense MoE" },
+                engine.spec.n_layers,
+                layers_of(&engine.spec, &engine.ple_layers, LayerSet::Full).len(),
+                engine.ple_layers
+            );
+        }
+        engine.live.set_phase("idle", "ready");
+        Ok(Q4Done::Engine(engine))
     }
 
     pub(super) fn is_poisoned(&self) -> bool {
