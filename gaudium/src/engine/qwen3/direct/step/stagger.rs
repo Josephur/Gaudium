@@ -93,7 +93,7 @@ pub(in super::super) fn sections(
     lib: &mut Library,
     dir: &Path,
 ) -> Result<Vec<Stage>> {
-    if v.t != ROWS as u32 || v.short || v.odd || v.shortlist {
+    if v.t != ROWS as u32 || v.odd || v.shortlist {
         return Err("bad paired prompt views".into());
     }
     v.pair = true;
@@ -282,6 +282,18 @@ fn interleave(b: &DagBinder<'_>, parts: [&Section; 2], lib: &Ready<'_>) -> Resul
     Ok(checked)
 }
 impl Stage {
+    // Only QK and PV use FP32 products in the paired target. The other
+    // stages, including both embeddings and the two draft context updates,
+    // can use the same full-length program at every position.
+    pub(in super::super) fn has_attention(&self) -> bool {
+        std::iter::once(&self.0).chain(&self.1).any(|section| {
+            section
+                .calls
+                .iter()
+                .any(|c| matches!(c, Call::Project(Operation::Fp32(_))))
+        })
+    }
+
     pub(in super::super) fn prepare(self, s: &mut DagSession, lib: &Ready<'_>) -> Result<Compiled> {
         let Stage(a, right) = self;
         let Some(b) = right else {

@@ -50,6 +50,7 @@ struct Copies {
 }
 pub(super) struct Cache {
     finished: [Copies; 2],
+    history: Copies,
     points: Vec<Copies>,
     saved: Saved,
     pending: [usize; MARKS],
@@ -182,12 +183,16 @@ fn mapping(l: &Layout, slab: Span) -> Result<Mapping> {
         let mut pos = 0;
         let mut spans = Vec::with_capacity(2 * GDN_LAYERS);
         let view = l.bind(slab, stagger::ROWS as u32, odd)?;
-        for layer in 0..LAYERS {
-            if (layer + 1) % 4 == 0 {
-                continue;
+        // The model arena places layers in tensor-name order, which may
+        // differ from numeric order. Save and restore a bank in the same
+        // physical order, without copying gaps belonging to other banks.
+        for (label, n) in [("S_out", RECURRENT), ("cs_out", CONV)] {
+            let mut sources = vec![];
+            for layer in (0..LAYERS).filter(|i| (i + 1) % 4 != 0) {
+                sources.push(view.part(&format!("L{layer}_{label}"), n)?);
             }
-            for (label, n) in [("S_out", RECURRENT), ("cs_out", CONV)] {
-                let a = view.part(&format!("L{layer}_{label}"), n)?;
+            sources.sort_by_key(|a| a.address());
+            for a in sources {
                 if a.address() < slab.address() + l.weight_bytes
                     || a.address() + n > slab.address() + l.state_end
                 {
@@ -211,16 +216,77 @@ fn mapping(l: &Layout, slab: Span) -> Result<Mapping> {
     })
 }
 
-fn prepare(
-    s: &mut DagSession,
-    frame: &[(Span, Span)],
-    history: &[(Span, Span)],
-    finished: bool,
-) -> Result<Copies> {
+// TODO(rusty-bends-overhaul): both sides of a rectangular transfer must
+// enumerate the original spans exactly, including the last row. Padding
+// between layers remains owned by the other state and is never copied.
+fn rectangle(slab: Span, rows: &[(Span, Span)], width: u64, restore: bool) -> Result<EdmaTransfer> {
+    if rows.len() != GDN_LAYERS || !matches!(width, RECURRENT | CONV) {
+        return Err("bad checkpoint height or width".into());
+    }
+    let extent = |dst: bool| -> Result<(Span, u32)> {
+        let row = |i: usize| if dst { rows[i].1 } else { rows[i].0 };
+        let base = row(0).address();
+        let pitch = row(1)
+            .address()
+            .checked_sub(base)
+            .ok_or("reversed layers")?;
+        if pitch < width {
+            return Err("overlapping checkpoint rows".into());
+        }
+        let size = pitch
+            .checked_mul((GDN_LAYERS - 1) as u64)
+            .and_then(|n| n.checked_add(width))
+            .ok_or("checkpoint stride overflow")?;
+        let region = slab.subspan(
+            base.checked_sub(slab.address()).ok_or("outside state")?,
+            size,
+        )?;
+        for i in 0..GDN_LAYERS {
+            if region.subspan(i as u64 * pitch, width)? != row(i) {
+                return Err(format!("nonuniform checkpoint row {i} at width {width}").into());
+            }
+        }
+        Ok((region, pitch.try_into()?))
+    };
+    let (a, from) = extent(restore)?;
+    let (b, to) = extent(!restore)?;
+    Ok(EdmaTransfer::pitched(
+        a,
+        b,
+        GDN_LAYERS as u32,
+        width.try_into()?,
+        [from, to],
+        Element::Bf16,
+    )?)
+}
+
+fn frame_programs(s: &mut DagSession, slab: Span, frame: &[(Span, Span)]) -> Result<Copies> {
+    if frame.len() != 2 * GDN_LAYERS {
+        return Err("missing recurrent state".into());
+    }
+    let (state, conv) = frame.split_at(GDN_LAYERS);
+    // The two outer spans can overlap even though the individual rows
+    // cannot. Drain each copy separately before submitting the other.
+    let mut make = |restore| -> Result<Vec<PreparedDag>> {
+        // The enclosing ranges overlap, so drain each before the next.
+        let mut programs = Vec::with_capacity(2);
+        for (rows, width) in [(state, RECURRENT), (conv, CONV)] {
+            let op = Operation::Edma(rectangle(slab, rows, width, restore)?);
+            let pg = s.prepare(|_| Ok(vec![Node { op, after: vec![] }]))?;
+            s.verify_program(&pg)?;
+            programs.push(pg);
+        }
+        Ok(programs)
+    };
+    Ok(Copies {
+        backup: make(false)?,
+        restore: make(true)?,
+    })
+}
+
+fn prepare_history(s: &mut DagSession, moves: &[(Span, Span)]) -> Result<Copies> {
     let mut make = |restore: bool| -> Result<Vec<PreparedDag>> {
-        let kv = if restore || finished { history } else { &[] };
         let mut batches = vec![];
-        let moves = frame.iter().chain(kv).copied().collect::<Vec<_>>();
         // TODO(rusty-bends-overhaul): no window exceeds the validated reset
         // copy budget. Every batch drains before the next one can execute.
         for block in moves.chunks(COPY_LIMIT) {
@@ -266,17 +332,19 @@ impl Cache {
             return Ok(None);
         }
         let m = mapping(l, slab)?;
+        let history = prepare_history(s, &m.history)?;
         let finished = [
-            prepare(s, &m.layers[0], &m.history, true)?,
-            prepare(s, &m.layers[1], &m.history, true)?,
+            frame_programs(s, slab, &m.layers[0])?,
+            frame_programs(s, slab, &m.layers[1])?,
         ];
         let points = m
             .marks
             .iter()
-            .map(|frame| prepare(s, frame, &m.history, false))
+            .map(|frame| frame_programs(s, slab, frame))
             .collect::<Result<Vec<_>>>()?;
         Ok(Some(Self {
             finished,
+            history,
             points,
             saved: Saved::default(),
             pending: [0; MARKS],
@@ -296,6 +364,7 @@ impl Cache {
                 None => &self.finished[r.odd as usize],
             };
             copy_batches(s, lease, &entry.restore)?;
+            copy_batches(s, lease, &self.history.restore)?;
         }
         self.pending = self.saved.marks.map(|n| if n <= r.rows { n } else { 0 });
         Ok(r)
@@ -324,6 +393,7 @@ impl Cache {
     ) -> Result<()> {
         self.saved = Saved::default();
         copy_batches(s, lease, &self.finished[odd as usize].backup)?;
+        copy_batches(s, lease, &self.history.backup)?;
         self.saved = Saved {
             ids: ids.into(),
             odd,
@@ -333,7 +403,12 @@ impl Cache {
         Ok(())
     }
     pub(super) fn verify(&self, s: &mut DagSession) -> Result<()> {
-        for entry in self.finished.iter().chain(&self.points) {
+        for entry in self
+            .finished
+            .iter()
+            .chain(&self.points)
+            .chain([&self.history])
+        {
             for pg in entry.backup.iter().chain(&entry.restore) {
                 s.verify_program(pg)?;
             }
@@ -436,8 +511,48 @@ mod tests {
             let m = mapping(&l, a)?;
             assert_eq!(m.marks.len(), 3);
             let backup = a.subspan(l.fields[BACKUP].offset, l.fields[BACKUP].bytes)?;
+            // The same named tensor must use the same backup offset in
+            // either parity. Intermediate saves always use the odd bank.
+            for (label, n) in [("S_out", RECURRENT), ("cs_out", CONV)] {
+                for i in (0..LAYERS).filter(|i| (i + 1) % 4 != 0) {
+                    let name = format!("L{i}_{label}");
+                    let mut offsets = Vec::new();
+                    for odd in [false, true] {
+                        let src = l.bind(a, stagger::ROWS as u32, odd)?.part(&name, n)?;
+                        let find = |pairs: &[(Span, Span)]| {
+                            pairs.iter().find(|p| p.0 == src).unwrap().1.address()
+                        };
+                        let offset = find(&m.layers[odd as usize]);
+                        offsets.push(offset);
+                        if odd {
+                            for (j, mark) in m.marks.iter().enumerate() {
+                                assert_eq!(find(mark), offset + (1 + j as u64) * FRAME);
+                            }
+                        }
+                    }
+                    assert_eq!(offsets[0], offsets[1]);
+                }
+            }
             let mut save = vec![];
             for frame in m.marks.iter().chain(&m.layers) {
+                for (part, n) in frame.chunks_exact(GDN_LAYERS).zip([RECURRENT, CONV]) {
+                    for reverse in [false, true] {
+                        assert_eq!(
+                            rectangle(a, part, n, reverse)?.bytes(),
+                            n * GDN_LAYERS as u64
+                        );
+                        let mut bad = part.to_vec();
+                        bad.swap(0, 1);
+                        assert!(rectangle(a, &bad, n, reverse).is_err());
+                        bad = part.to_vec();
+                        bad[GDN_LAYERS - 1].0 = bad[0].0;
+                        assert!(rectangle(a, &bad, n, reverse).is_err());
+                        assert!(rectangle(a, &bad[1..], n, reverse).is_err());
+                        bad = part.to_vec();
+                        bad[1].1 = bad[0].1;
+                        assert!(rectangle(a, &bad, n, reverse).is_err());
+                    }
+                }
                 let mut active = vec![];
                 for &(src, dst) in frame.iter().chain(&m.history) {
                     assert!(!src.overlaps(backup));

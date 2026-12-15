@@ -191,9 +191,16 @@ fn authenticated_lowering_for_both_precisions_and_image_handoffs() -> Result<()>
         }
         for (t, g) in gs {
             if t == 256 {
-                let stages =
-                    step::stagger::sections(&g, l.bind(slab, 256, false)?, &mut lib, dir.as_ref())?;
-                assert_eq!(stages.len(), step::stagger::STAGES);
+                for short in [false, true] {
+                    let mut v = l.bind(slab, 256, false)?;
+                    v.short = short;
+                    let stages = step::stagger::sections(&g, v, &mut lib, dir.as_ref())?;
+                    assert_eq!(stages.len(), step::stagger::STAGES);
+                    assert_eq!(
+                        stages.iter().filter(|s| s.has_attention()).count(),
+                        2 * (layout::LAYERS / 4)
+                    );
+                }
             }
             for odd in [false, true] {
                 let views = l.bind(slab, t, odd)?;
@@ -449,7 +456,13 @@ fn each_relay_has_one_owner_per_segment() -> Result<()> {
 
 #[test]
 fn only_overlapping_full_width_text_prompts_pair() {
-    use runtime::pair_len;
+    use runtime::{pair_len, short_pair};
+    assert!(short_pair(0));
+    for pos in [1, 128, 256, 512, 3584, usize::MAX] {
+        assert!(!short_pair(pos));
+    }
+    // A partial second tile still consumes a full 256-row descriptor.
+    assert_eq!(pair_len(1, 510, false, false), Some(509));
     assert_eq!(pair_len(0, 384, false, false), None);
     assert_eq!(pair_len(0, 385, false, false), Some(385));
     assert_eq!(pair_len(0, 512, false, false), Some(512));

@@ -49,6 +49,12 @@ pub(super) fn pair_len(pos: usize, prompt: usize, odd: bool, images: bool) -> Op
     Some(remaining.min(2 * ROWS))
 }
 
+// TODO(rusty-bends-overhaul): the second tile's masked padding also
+// has to fit in the short QK and PV views.
+pub(super) fn short_pair(pos: usize) -> bool {
+    pos.checked_add(2 * ROWS).is_some_and(|end| end <= 512)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RunPart {
     Target,
@@ -68,7 +74,8 @@ pub(super) struct Runner<'a> {
     pub slab: ResidentBuffer,
     pub layout: &'a Layout,
     pub lease: &'a Lease,
-    paired: Vec<Compiled>,
+    // Full program plus a short variant only for stages with attention.
+    paired: Vec<(Compiled, Option<Compiled>)>,
     code: BTreeMap<(u32, bool, bool), Vec<Compiled>>,
     cost: crate::tree::TreeCost,
     sampled: BTreeMap<u32, Compiled>,
@@ -174,7 +181,9 @@ impl Runner<'_> {
         } else {
             stagger::TARGET
         };
-        for (index, p) in self.paired[..count].iter().enumerate() {
+        let short = short_pair(pos);
+        for (index, (full, early)) in self.paired[..count].iter().enumerate() {
+            let p = early.as_ref().filter(|_| short).unwrap_or(full);
             self.lease.before_program()?;
             let r = self.s.run(&p.program)?;
             if let Some(stats) = &mut self.reports {
@@ -441,7 +450,11 @@ impl Runner<'_> {
         if let Some(cache) = &self.cache {
             cache.verify(self.s)?;
         }
-        for p in &self.paired {
+        for p in self
+            .paired
+            .iter()
+            .flat_map(|(full, early)| std::iter::once(full).chain(early))
+        {
             self.lease.before_program()?;
             self.s.verify_program(&p.program)?;
         }
@@ -612,12 +625,14 @@ pub(super) fn run(
         let mut samples = vec![];
         for (w, g) in gs {
             if w == ROWS as u32 {
-                prompt_stages = Some(stagger::sections(
-                    &g,
-                    layout.bind(slab.span(), w, false)?,
-                    &mut lib,
-                    &cfg.kernels_dir,
-                )?);
+                let mut v = layout.bind(slab.span(), w, false)?;
+                let full = stagger::sections(&g, v, &mut lib, &cfg.kernels_dir)?;
+                v.short = true;
+                let early = stagger::sections(&g, v, &mut lib, &cfg.kernels_dir)?;
+                if full.len() != stagger::STAGES || early.len() != full.len() {
+                    return Err("incomplete paired prompt".into());
+                }
+                prompt_stages = Some((full, early));
             }
             if matches!(w, 1 | 8 | 16) {
                 let mut parts = step::lower(
@@ -700,13 +715,21 @@ pub(super) fn run(
             }
             code.insert((w, odd, short), list);
         }
+        let (full, early) = prompt_stages.ok_or("missing paired prompt sections")?;
         let mut paired = Vec::with_capacity(stagger::STAGES);
-        for stage in prompt_stages.ok_or("missing paired prompt sections")? {
-            lease.before_program()?;
-            let code = stage
-                .prepare(&mut s, &kernels)
-                .map_err(|e| format!("paired stage {}: {e}", paired.len()))?;
-            paired.push(code);
+        for (index, (a, b)) in full.into_iter().zip(early).enumerate() {
+            if a.has_attention() != b.has_attention() {
+                return Err("mismatched paired attention stages".into());
+            }
+            let mut prepare = |stage: stagger::Stage| -> Result<Compiled> {
+                lease.before_program()?;
+                stage
+                    .prepare(&mut s, &kernels)
+                    .map_err(|e| format!("paired stage {index}: {e}").into())
+            };
+            let regular = prepare(a)?;
+            let compact = b.has_attention().then(|| prepare(b)).transpose()?;
+            paired.push((regular, compact));
         }
         if let Some(plan) = taps {
             lease.before_program()?;
@@ -723,6 +746,12 @@ pub(super) fn run(
         let clear = super::clear::Reset::build(&mut s, slab, &layout)?;
         lease.before_program()?;
         let cache = super::snapshot::Cache::build(&mut s, &layout, slab.span())?;
+        if cfg.verbose {
+            eprintln!(
+                "[gaudium] Direct DSpine command pages free after load: {}",
+                s.free_command_pages()
+            );
+        }
         let mut runner = Runner {
             live: &live,
             s: &mut s,
