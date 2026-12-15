@@ -2,6 +2,7 @@
 //! only after its last synchronous drain.
 mod order;
 mod windows;
+mod z_split;
 use super::cast_shape;
 use super::{
     abi::{Bound, Program, Slot, Texts},
@@ -158,6 +159,7 @@ struct Lower<'a> {
     lib: &'a mut Library,
     dir: &'a Path,
     v: Views<'a>,
+    split: z_split::Bindings,
     calls: Vec<Call>,
 }
 impl Lower<'_> {
@@ -286,6 +288,7 @@ impl Lower<'_> {
                 name: v.name,
             });
         }
+        self.split.view(n, &mut args, self.v.t)?;
         // The target input norm consumes the pre-rounded coefficient.
         // Drafter RMS norms consume their original, unbiased weights.
         if n.guid == "rms_norm_fwd_bf16" && (n.name == "L0_h_norm" || params.last() == Some(&256)) {
@@ -308,35 +311,6 @@ impl Lower<'_> {
                 a.dims[0] = 512;
                 a.span = a.span.subspan(0, a.span.bytes() / 4096 * 512)?;
             }
-        }
-        if n.guid == "gaudium_gdn_post" && self.v.t >= 64 && args[0].dims == [128, 48, self.v.t] {
-            // TODO(rusty-bends-overhaul): preserve the row stride, split before
-            // indexing the two-head local norm scratch in this decode kernel.
-            let count = u64::from(self.v.t / 16);
-            for row in 0..count {
-                let mut tile = vec![];
-                for (i, a) in args.iter().enumerate() {
-                    let mut dims = a.dims.clone();
-                    let span = if i == 2 {
-                        a.span
-                    } else {
-                        if dims.last() != Some(&self.v.t) {
-                            return Err("post width".into());
-                        }
-                        *dims.last_mut().unwrap() = 16;
-                        let len = a.span.bytes() / count;
-                        a.span.subspan(len * row, len)?
-                    };
-                    tile.push(Arg {
-                        dims,
-                        span,
-                        elem: a.elem,
-                        name: a.name,
-                    });
-                }
-                self.kernel(n.guid, params, &tile)?;
-            }
-            return Ok(());
         }
         self.kernel(n.guid, params, &args)
     }
@@ -399,9 +373,12 @@ impl Lower<'_> {
             n: cols,
             batches,
         };
-        let ops = d
-            .for_prefix([a, b, raw], self.v.short)
-            .map_err(|e| format!("{d:?}: {e}"))?;
+        let ops = if self.split.ids.contains(&y.id) {
+            z_split::project(d, [a, b, raw])?
+        } else {
+            d.for_prefix([a, b, raw], self.v.short)
+                .map_err(|e| format!("{d:?}: {e}"))?
+        };
         self.calls.extend(ops.into_iter().map(Call::Project));
         if quant {
             if scales
@@ -569,6 +546,7 @@ pub(super) fn lower(
         lib,
         dir,
         v,
+        split: z_split::Bindings::default(),
         calls: vec![],
     };
     let mut parts = vec![];
@@ -579,6 +557,10 @@ pub(super) fn lower(
         *counts.entry(x.id).or_insert(0usize) += 1;
     }
 
+    let target = nodes.first().is_some_and(|n| n.guid != "gaudium_samp_bmax");
+    if target {
+        l.split = z_split::Bindings::checked(&nodes, v.t, &counts)?;
+    }
     for (j, n) in nodes.iter().enumerate() {
         if j < bounds.len() {
             continue;
@@ -747,8 +729,16 @@ pub(super) fn lower(
             return Err(format!("oversized section {} {}", p.name, p.len()).into());
         }
     }
-    if nodes.first().is_some_and(|n| n.guid != "gaudium_samp_bmax") {
-        order::schedule_gates(&nodes, &bounds, &mut parts, v.t)?;
+    if target {
+        order::schedule_gates(&nodes, &bounds, &mut parts, v.t, !l.split.ids.is_empty())?;
+        #[cfg(test)]
+        {
+            let mut audited = 0;
+            for section in &parts {
+                audited += z_split::audit(section, l.lib, v.t)?;
+            }
+            assert_eq!(audited, l.split.ids.len());
+        }
     }
     for part in &parts {
         l.lib.remember(part)?;

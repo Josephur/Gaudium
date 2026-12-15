@@ -989,6 +989,43 @@ static std::string case_direct_silu(Glue& g) {
 // Compare the fused TPC program against the separate SiLU and all the
 // original BF16 rounding points. Sweep inside the 1-4-3 range and past
 // both clipping limits. All activation scales are common to every row.
+// Two heads in a single index-space box. The other 46 heads are guard
+// columns. Compare each prompt block with the original decode arithmetic.
+static std::string case_direct_z(Glue& g) {
+    std::mt19937 rng(824);
+    std::uniform_real_distribution<float> value(-17.5f, 17.5f);
+    Buf norm(DATA_F32, {128});
+    for (size_t j = 0; j < norm.count(); ++j) norm.f32()[j] = value(rng) * 0.1f;
+    for (const unsigned rows : {1u, 8u, 16u, 64u, 128u, 256u}) {
+        const unsigned part = std::min(16u, rows);
+        Buf hidden(DATA_F32, {128, 48, rows}), z(DATA_BF16, {6144, rows});
+        Buf out(DATA_BF16, {6144, rows}), ref(DATA_BF16, {6144, rows});
+        std::fill(out.bytes.begin(), out.bytes.end(), 0x5a);
+        for (unsigned begin = 0; begin < rows; begin += part) {
+            Buf h(DATA_F32, {128, 48, part}), qkvz(DATA_BF16, {16384, part});
+            Buf block(DATA_BF16, {6144, part});
+            std::fill(block.bytes.begin(), block.bytes.end(), 0x5a);
+            for (size_t j = 0; j < h.count(); ++j) h.f32()[j] = j % 37 ? value(rng) : 0.0f;
+            for (size_t j = 0; j < qkvz.count(); ++j) qkvz.bf16()[j] = f32_to_bf16(value(rng));
+            memcpy(hidden.f32() + begin * 6144, h.f32(), h.bytes.size());
+            for (unsigned t = 0; t < part; ++t) {
+                memcpy(z.bf16() + (begin + t) * 6144, qkvz.bf16() + t * 16384 + 10240, 6144 * 2);
+            }
+            auto e = simulate(g, "gdn_postd", {&h, &qkvz, &norm}, {&block}, {part, 0}, nullptr, false, 2);
+            if (!e.empty()) return e;
+            memcpy(ref.bf16() + begin * 6144, block.bf16(), block.bytes.size());
+        }
+        const char* kernel = rows > 16 ? "gdn_postdpz" : "gdn_postdz";
+        auto e = simulate(g, kernel, {&hidden, &z, &norm}, {&out}, {rows, 0}, nullptr, false, 2);
+        if (!e.empty()) return e;
+        if (out.bytes != ref.bytes) return "split Z mismatch at T=" + std::to_string(rows);
+        for (size_t j = 0; j < out.count(); ++j) {
+            if (j % 6144 >= 256 && out.bf16()[j] != 0x5a5a) return "split Z overwrote an adjacent head";
+        }
+    }
+    return "";
+}
+
 static std::string case_direct_swiglu(Glue& g) {
     std::mt19937 rng(7821);
     constexpr unsigned width = 17408;
@@ -1084,6 +1121,7 @@ static std::string case_direct_wave_plan(Glue& g) {
 
 static const Case CASES[] = {
     {"direct_silu", case_direct_silu},
+    {"direct_z", case_direct_z},
     {"direct_swiglu", case_direct_swiglu},
     {"direct_embed", case_direct_embed},
     {"direct_wave", case_direct_wave_plan},

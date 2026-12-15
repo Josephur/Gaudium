@@ -1,29 +1,36 @@
 //! Start the narrow BA projection first. Its gate can then run while
 //! the accelerator computes the much larger QKVZ projection.
+//! With separate Z, the recurrence can start once QKV and the gate are ready.
 //! A prompt block uses one BA product per group of up to 64 rows.
 use super::{DagBinder, Node, NodeIoView, Result, Section};
 #[derive(Default)]
 pub(super) struct GateOrder {
     // Each run stores old section-local offsets in their new order.
-    runs: Vec<(usize, &'static [usize])>,
+    pub(super) runs: Vec<(usize, &'static [usize])>,
 }
+pub(super) const SIDE_Z2: &[usize] = &[2, 3, 0, 1, 5, 4];
+pub(super) const SIDE_Z4: &[usize] = &[2, 3, 4, 5, 0, 1, 7, 6];
 const SIDE2_Q: &[usize] = &[2, 3, 0, 5, 1, 4];
 const SIDE2_B: &[usize] = &[1, 2, 0, 4, 3];
 const SIDE4_Q: &[usize] = &[2, 3, 4, 5, 0, 7, 1, 6];
 const SIDE4_B: &[usize] = &[1, 2, 3, 4, 0, 6, 5];
 const SIDE_Q: &[usize] = &[2, 0, 4, 1, 3]; // BA, QKVZ, gate, scale, prep
+pub(super) const SIDE_Z: &[usize] = &[2, 0, 1, 4, 3]; // BA, QKV, Z, gate, prep
 const SIDE_B: &[usize] = &[1, 0, 3, 2]; // BA, QKVZ, gate, prep
 impl GateOrder {
     // TODO(rusty-bends-overhaul): disjoint, forward-only permutations
     // preserve every inferred tensor and explicit control dependency.
-    fn inverse(&self, len: usize) -> Result<Vec<usize>> {
+    pub(super) fn inverse(&self, len: usize) -> Result<Vec<usize>> {
         let mut dest = (0..len).collect::<Vec<_>>();
         let mut end = 0;
         for &(start, pattern) in &self.runs {
             if start < end
                 || start > len
                 || pattern.len() > len - start
-                || ![SIDE_Q, SIDE_B, SIDE2_Q, SIDE2_B, SIDE4_Q, SIDE4_B].contains(&pattern)
+                || ![
+                    SIDE_Q, SIDE_B, SIDE2_Q, SIDE2_B, SIDE4_Q, SIDE4_B, SIDE_Z, SIDE_Z2, SIDE_Z4,
+                ]
+                .contains(&pattern)
             {
                 return Err("invalid order range".into());
             }
@@ -63,6 +70,11 @@ impl GateOrder {
         if again.iter().zip(&edges).any(|(n, e)| n.after != *e) {
             return Err("order changed dataflow".into());
         }
+        for &(start, pat) in &self.runs {
+            if [SIDE_Z, SIDE_Z2, SIDE_Z4].contains(&pat) {
+                super::z_split::validate_edges(&again, start + (pat.len() - 5))?;
+            }
+        }
         Ok(again)
     }
 }
@@ -72,6 +84,7 @@ pub(super) fn schedule_gates(
     bounds: &[(usize, std::ops::Range<usize>)],
     sections: &mut [Section],
     width: u32,
+    packed: bool,
 ) -> Result<()> {
     let mut layers = 0;
     for (i, n) in nodes.iter().enumerate() {
@@ -89,7 +102,7 @@ pub(super) fn schedule_gates(
         }
         let q = n.guid == "fp8_gemm_bf16";
         let mm = if q { "fp8_gemm_bf16" } else { "gemm" };
-        let count = 1 + usize::from(q);
+        let count = 1 + usize::from(q) + usize::from(packed);
         let (p, first) = &bounds[i];
         let mut next = first.start;
         let mut check = |j: usize, end: &str, guid: &str, calls: usize| -> Result<()> {
@@ -114,6 +127,25 @@ pub(super) fn schedule_gates(
         layers += 1;
         let perm = match (slices, q) {
             (1, true) => SIDE_Q,
+            (1 | 2 | 4, false) if packed => {
+                check(
+                    4,
+                    "gdn",
+                    if width == 1 || width >= 64 {
+                        "gaudium_gdn_f32"
+                    } else {
+                        "gaudium_gdn_f32r"
+                    },
+                    1,
+                )?;
+                check(5, "gdn_post", "gaudium_gdn_post", 1)?;
+                match slices {
+                    1 => SIDE_Z,
+                    2 => SIDE_Z2,
+                    4 => SIDE_Z4,
+                    _ => unreachable!(),
+                }
+            }
             (1, false) => SIDE_B,
             (2, true) => SIDE2_Q,
             (2, false) => SIDE2_B,
@@ -137,7 +169,9 @@ mod tests {
     use super::*;
     #[test]
     fn only_disjoint_gate_moves_are_allowed() {
-        for pattern in [SIDE_Q, SIDE_B, SIDE2_Q, SIDE2_B, SIDE4_Q, SIDE4_B] {
+        for pattern in [
+            SIDE_Q, SIDE_B, SIDE2_Q, SIDE2_B, SIDE4_Q, SIDE4_B, SIDE_Z, SIDE_Z2, SIDE_Z4,
+        ] {
             let mut schedule = GateOrder {
                 runs: vec![(1, pattern)],
             };

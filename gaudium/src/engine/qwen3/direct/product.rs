@@ -144,6 +144,10 @@ impl Dense {
                         let p = if kind == Format::Quant {
                             if k > 8192
                                 || columns == 248320
+                                || (rows <= 16
+                                    && k >= 4096
+                                    && columns >= 2048
+                                    && columns.is_multiple_of(512))
                                 || (rows >= 128 && k >= 4096 && columns.is_multiple_of(512))
                             {
                                 Gemm::fp8_143_long_nk(
@@ -180,7 +184,8 @@ impl Dense {
                         let p = if rows >= 128 {
                             p.with_tall_nk().ok_or("no tall path for this product")?
                         } else {
-                            p
+                            // TODO(rusty-bends-overhaul): this changes only N traversal, never K or the view strides.
+                            p.with_repeated_nk(32768).unwrap_or(p)
                         };
                         if p.tile_count() > 64
                             && !(rows == 256 && columns == 17408 && p.tile_count() == 68)
@@ -248,6 +253,13 @@ mod tests {
                     for op in ops {
                         let Operation::Gemm(g) = op else { panic!() };
                         assert_eq!(g.dimensions()[1], k);
+                        if k == 5120 && n == 248320 {
+                            assert_eq!(g.tile_count(), 9);
+                        } else if n >= 2048 && !(m == 16 && k == 25600) {
+                            assert_eq!(g.tile_count(), 1);
+                        } else if m == 16 && k == 25600 {
+                            assert_eq!(g.tile_count(), 5);
+                        }
                         let [a, b, c] = g.matrix_spans();
                         for (part, (at, sz)) in v.into_iter().zip([a, b, c]) {
                             assert!(

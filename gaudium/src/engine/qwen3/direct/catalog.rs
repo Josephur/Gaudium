@@ -44,6 +44,8 @@ const GDN_F32V_PIN:[u8;48]=pin("962fb6d8ddf1122c8217d73aa7b32667763477a6fc63c0bf
 const GDN_F32S_PIN:[u8;48]=pin("1dd71af6021f61519ca13deacee913ec947311939c616073067117a5787212f9007a59c8367dd09f697ab7e72361dbeb");
 const GDN_GATE_PIN:[u8;48]=pin("6f544cadf9be6c74a00dc1f56e7a7f19dcf5aa6d22d6f870acbb21b85f6a60dd0b7733c17b90a00ec2816d4e3c758c03");
 const GDN_POSTD_FP8_PIN:[u8;48]=pin("89879bf762abc91e72ba43d633a6ad0f82d700937c03a6cce67f3a204fe2dbf2589d1f9e39279ed4fa72dd2eb03765cd");
+const GDN_POSTDZ_PIN:[u8;48]=pin("e8d83f081dbf70199f3d3713e8290d6f8d28950aec28d76dfe1f30114c8f1f079e3a230ff6406edb25bf36327da891f9");
+const GDN_PROMPT_PIN:[u8;48]=pin("ace181fe4f8cdf78bf3ee53848c834890545139b83c0ec1826e3eabc1a070a14f8b243bd51b6f8264217c99779700d1f");
 const GDN_POSTD_PIN:[u8;48]=pin("bec672981c27dbb04c98164f8abffc6eea7937eeae609561f41e4ae251b22ea4e6f811be177cfa173bd6757d6beb03de");
 const GDN_PREPSD_PIN:[u8;48]=pin("e3561f51ff345cd10557b30d7c06fafd3766c4911a6a1d0662e751ef3c6ab77b5190f473a6a8af562f7ff3476554bf0c");
 
@@ -155,11 +157,24 @@ macro_rules! prompt_contracts {
         program: signature!("gdn_gate_gaudi2.o",GDN_GATE_PIN,space([1,1,1,1,1],[1,1,1,1,1]),[$t],
             Input(Bf16)=>[128,$t],Input(F32)=>[64],Input(F32)=>[64],Output(F32)=>[64,$t],Output(F32)=>[64,$t]),
     },
+    // TODO(rusty-bends-overhaul): each complete group of 32 rows reuses its own bounded scratch.
+    Entry {
+        guid: "gaudium_gdn_post",
+        params: &[0],
+        program: signature!("gdn_postdpz_gaudi2.o",GDN_PROMPT_PIN,space([48,1,1,1,1],[2,1,1,1,1]),[$t,0],
+            Input(F32)=>[128,48,$t],Input(Bf16)=>[6144,$t],Input(F32)=>[128],Output(Bf16)=>[6144,$t]),
+    },
     Entry {
         guid: "gaudium_gdn_post_fp8",
         params: &[0],
         program: signature!("gdn_postd_fp8_gaudi2.o",GDN_POSTD_FP8_PIN,space([24,1,1,1,1],[1,1,1,1,1]),[$t,0],
             Input(F32)=>[128,48,$t],Input(Bf16)=>[16384,$t],Input(F32)=>[128],Input(F32)=>[1],Output(Fp8_143)=>[6144,$t]),
+    },
+    Entry {
+        guid: "gaudium_gdn_prep",
+        params: &[0],
+        program: signature!("gdn_prepsd_gaudi2.o",GDN_PREPSD_PIN,space([80,1,1,1,1],[4,1,1,1,1]),[$t,0],
+            Input(Bf16)=>[10240,$t],Input(F32)=>[10240,4],Input(F32)=>[10240,3,1],Input(F32)=>[10240],Input(I32)=>[2],Output(F32)=>[128,48,$t],Output(F32)=>[128,48,$t],Output(F32)=>[128,48,$t],Output(F32)=>[10240,3],Output(F32)=>[10240,3,1]),
     },
     Entry {
         guid: "gaudium_gdn_prep",
@@ -639,6 +654,42 @@ pub(super) static CATALOG: &[Entry] = &[
         params: &[],
         program: signature!("gdn_gate_gaudi2.o",GDN_GATE_PIN,space([1,1,1,1,1],[1,1,1,1,1]),[16],
             Input(Bf16)=>[128,16],Input(F32)=>[64],Input(F32)=>[64],Output(F32)=>[64,16],Output(F32)=>[64,16]),
+    },
+    Entry {
+        guid: "gaudium_gdn_post",
+        params: &[0],
+        program: signature!("gdn_postdz_gaudi2.o",GDN_POSTDZ_PIN,space([48,1,1,1,1],[2,1,1,1,1]),[1,0],
+            Input(F32)=>[128,48,1],Input(Bf16)=>[6144,1],Input(F32)=>[128],Output(Bf16)=>[6144,1]),
+    },
+    Entry {
+        guid: "gaudium_gdn_post",
+        params: &[0],
+        program: signature!("gdn_postdz_gaudi2.o",GDN_POSTDZ_PIN,space([48,1,1,1,1],[2,1,1,1,1]),[8,0],
+            Input(F32)=>[128,48,8],Input(Bf16)=>[6144,8],Input(F32)=>[128],Output(Bf16)=>[6144,8]),
+    },
+    Entry {
+        guid: "gaudium_gdn_post",
+        params: &[0],
+        program: signature!("gdn_postdz_gaudi2.o",GDN_POSTDZ_PIN,space([48,1,1,1,1],[2,1,1,1,1]),[16,0],
+            Input(F32)=>[128,48,16],Input(Bf16)=>[6144,16],Input(F32)=>[128],Output(Bf16)=>[6144,16]),
+    },
+    Entry {
+        guid: "gaudium_gdn_prep",
+        params: &[0],
+        program: signature!("gdn_prepsd_gaudi2.o",GDN_PREPSD_PIN,space([80,1,1,1,1],[4,1,1,1,1]),[1,0],
+            Input(Bf16)=>[10240,1],Input(F32)=>[10240,4],Input(F32)=>[10240,3,1],Input(F32)=>[10240],Input(I32)=>[1],Output(F32)=>[128,48,1],Output(F32)=>[128,48,1],Output(F32)=>[128,48,1],Output(F32)=>[10240,3],Output(F32)=>[10240,3,1]),
+    },
+    Entry {
+        guid: "gaudium_gdn_prep",
+        params: &[18],
+        program: signature!("gdn_prepsd_gaudi2.o",GDN_PREPSD_PIN,space([80,1,1,1,1],[4,1,1,1,1]),[8,18],
+            Input(Bf16)=>[10240,8],Input(F32)=>[10240,4],Input(F32)=>[10240,3,16],Input(F32)=>[10240],Input(I32)=>[1],Output(F32)=>[128,48,8],Output(F32)=>[128,48,8],Output(F32)=>[128,48,8],Output(F32)=>[10240,3],Output(F32)=>[10240,3,8]),
+    },
+    Entry {
+        guid: "gaudium_gdn_prep",
+        params: &[18],
+        program: signature!("gdn_prepsd_gaudi2.o",GDN_PREPSD_PIN,space([80,1,1,1,1],[4,1,1,1,1]),[16,18],
+            Input(Bf16)=>[10240,16],Input(F32)=>[10240,4],Input(F32)=>[10240,3,16],Input(F32)=>[10240],Input(I32)=>[1],Output(F32)=>[128,48,16],Output(F32)=>[128,48,16],Output(F32)=>[128,48,16],Output(F32)=>[10240,3],Output(F32)=>[10240,3,16]),
     },
     Entry {
         guid: "gaudium_gdn_post",

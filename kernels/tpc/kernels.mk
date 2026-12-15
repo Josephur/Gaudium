@@ -110,6 +110,10 @@ $(KDIR)/gdn_prepsd_gaudi2.o: $(TPC_SRC)/gdn_prep_dec_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DSLOT -x c++ -c $(notdir $<) -o $@
 $(KDIR)/gdn_postd_gaudi2.o: $(TPC_SRC)/gdn_post_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DDECODE -x c++ -c $(notdir $<) -o $@
+$(KDIR)/gdn_postdz_gaudi2.o: $(TPC_SRC)/gdn_post_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DDECODE -DGDN_PACKED_Z -x c++ -c $(notdir $<) -o $@
+$(KDIR)/gdn_postdpz_gaudi2.o: $(TPC_SRC)/gdn_post_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DDECODE -DGDN_PROMPT -DGDN_PACKED_Z -x c++ -c $(notdir $<) -o $@
 $(KDIR)/gdn_f32s_gaudi2.o: $(TPC_SRC)/gdn_f32_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DSLOT -x c++ -c $(notdir $<) -o $@
 $(KDIR)/gdn_preps_gaudi2.o: $(TPC_SRC)/gdn_prep_gaudi2.c | $(KDIR)
@@ -275,6 +279,8 @@ KERNEL_OBJS := $(KDIR)/gdn_f32_gaudi2.o \
   $(KDIR)/gdn_prepd_gaudi2.o \
   $(KDIR)/gdn_prepsd_gaudi2.o \
   $(KDIR)/gdn_postd_gaudi2.o \
+  $(KDIR)/gdn_postdz_gaudi2.o \
+  $(KDIR)/gdn_postdpz_gaudi2.o \
   $(KDIR)/gdn_f32s_gaudi2.o \
   $(KDIR)/gdn_preps_gaudi2.o \
   $(KDIR)/gdn_relayouts_gaudi2.o \
