@@ -66,7 +66,7 @@ pub struct StepDtypes {
     pub matrix: Option<SynDataType>,
     /// The readout matrix (`lm_head`, or the tied embedding table).
     pub head: Option<SynDataType>,
-    /// Attention key / value caches (`None`: the model has no full-attention layer).
+    /// Attention keys (`None` for no full attention). The values differ for k8v4.
     pub kv: Option<SynDataType>,
     /// Recurrent state of the linear-attention layers (`None`: the model has none).
     pub state: Option<SynDataType>,

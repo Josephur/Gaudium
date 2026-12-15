@@ -3860,6 +3860,41 @@ fn lane_harness_family(n: usize, family: ModelFamily) -> Harness {
     Harness { state, ..h }
 }
 
+#[test]
+fn slots_and_description_distinguish_kv_cache_with_identical_weights() {
+    use crate::verified::KvDtype::{KvBf16, KvFp8, KvK8v4};
+
+    let h = lane_harness(2);
+    let mut facts = h.state.run_facts(0);
+    let planned = json::parse_json(&h.state.slots_json()).unwrap();
+    assert_eq!(at(&planned, &["0", "loaded"]).as_bool(), Some(false));
+    assert_eq!(s(&planned, &["0", "kv_cache"]), "bf16");
+    facts.from_engine = true;
+    facts.fp8_weights = true;
+    for (dtype, flag, label) in [
+        (KvK8v4, "k8v4", "FP8 K / INT4 V"),
+        (KvFp8, "fp8", "FP8"),
+        (KvBf16, "bf16", "BF16"),
+    ] {
+        facts.kv_dtype = dtype;
+        h.state.slot.lock().unwrap().facts = Some(facts.clone());
+        let (status, props) = h.get("/props");
+        assert_eq!(status, 200);
+        let props = json::parse_json(&props).unwrap();
+        assert_eq!(s(&props, &["model_desc", "precision", "kv"]), label);
+        let (status, slots) = h.get("/slots");
+        assert_eq!(status, 200);
+        let slots = json::parse_json(&slots).unwrap();
+        let lanes = slots.as_array().unwrap();
+        assert_eq!(lanes.len(), 2);
+        for lane in lanes {
+            assert_eq!(lane.get("loaded").and_then(|v| v.as_bool()), Some(true));
+            assert_eq!(s(lane, &["precision"]), "fp8");
+            assert_eq!(s(lane, &["kv_cache"]), flag);
+        }
+    }
+}
+
 /// A model served with lanes: concurrent requests go through the model's lane session (here an
 /// engine without batched steps, which runs them one at a time), each gets its own reply, the
 /// lanes are advertised, and the session gives the engine back when nothing is left.

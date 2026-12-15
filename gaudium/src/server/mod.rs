@@ -1105,6 +1105,8 @@ impl AppState {
         let m = &self.models[idx];
         let facts = self.run_facts(idx);
         let (greedy, sampled, _, _) = readout::method_set(facts.drafter.as_ref());
+        let kv_cache = (!m.is_embedding && m.spec.n_full_attention_layers() > 0)
+            .then(|| crate::core::kv_cache::kv_dtype_name(facts.kv_dtype));
         let view = if m.lanes > 1 {
             self.lanes.view(idx)
         } else {
@@ -1141,6 +1143,9 @@ impl AppState {
                 jq(&sampled),
                 facts.from_engine,
             ));
+            if let Some(name) = kv_cache {
+                out.push_str(&format!(",\"kv_cache\":{}", jq(name)));
+            }
             if let Some(v) = v.filter(|v| v.job.is_some()) {
                 out.push_str(&format!(
                     ",\"job\":{},\"prompt_tokens\":{},\"reused_tokens\":{},\"generated\":{}",

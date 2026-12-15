@@ -338,6 +338,10 @@ separate, opt-in engine feature: it ends a request with an error, and can nudge 
 
 ## 8. Models and the engine
 
+- `GET /slots` reports weight precision in `precision`. Generation models with full attention
+  also report the trunk cache format in `kv_cache` (`bf16`, `fp8` or `k8v4`). Check `loaded`
+  to distinguish the resident engine from a planned configuration. For `k8v4` the model
+  description shows `FP8 K / INT4 V` in `precision.kv`.
 - `GET /v1/models` lists every served model in both list shapes at once (`object: "list"` with
   `data[]`, and `has_more` / `first_id` / `last_id` of the Messages shape; `limit`, `after_id`,
   `before_id` page it). Each entry carries `id`, `object`, `type`, `created`, `created_at`,
