@@ -373,7 +373,7 @@ pub fn run_dspine_server(
     mut cfg: ServerConfig, flags: &[&str], h6: PathBuf, nic: Option<PathBuf>,
 ) -> Result<(), String> {
     if let Some(flag)=flags.iter().find(|flag| !shared(flag) && !matches!(**flag,
-        "--q3-direct" | "--q3-direct-nic" | "--draft-model" | "--draft-k" | "--draft-fp8"
+        "--q3-direct" | "--q3-direct-nic" | "--prefix-cache" | "--draft-model" | "--draft-k" | "--draft-fp8"
         | "--fp8-act" | "--fp8-cache" | "--cache-dir" | "--vision-host" | "--vision-host-mb"
         | "--model-vision" | "--vision-max-patches" | "--vision-max-tokens"
     )){
@@ -393,7 +393,7 @@ pub fn run_dspine_server(
     cfg.audio_max_tokens=0;
     cfg.vdec.mode=crate::verified::VdecMode::VdecModeCpu;
     cfg.vdec.hbm_bps=0;
-    cfg.prefix_slots=0;
+    cfg.prefix_slots=cfg.prefix_slots.min(1);
     cfg.cache_ram_bytes=Some(0);
     cfg.recipe_preparation=super::RecipePreparation::OnDemand;
     let qcfg=super::engine_config_of(&cfg,&model.id,&model.dir,KV_CHUNK).0;

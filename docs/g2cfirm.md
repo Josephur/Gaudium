@@ -476,6 +476,12 @@ To keep serving on Wave, use an original alias following a clean close.
 Remove the additional model, its options and its Direct selectors to
 return to the prior Wave-only command.
 
+The HTTP parent owns the queue ticket. Each Direct worker publishes
+its own engine record before opening SCAL and keeps it until the
+device closes. On a dashboard, match the worker PID during model
+loading and generation. Weight upload progress counts completed
+copies. The parent continues to report per-request progress to clients.
+
 ### Qwen3.8 Direct DSpine
 
 Use a matching dense Qwen3.8-27B checkpoint and a 16-row DSpine drafter.
@@ -485,10 +491,23 @@ per-model activation scales and the corresponding packed weight cache.
 The BF16 target uses a BF16 drafter. Both paths can verify 7 or 15 drafts.
 They share the 4096-position allocation and expose a 3968-token budget.
 The server reserves the rest for the last verification step.
-Direct DSpine verifies host-selected tokens, including constrained JSON,
-tool arguments and sampling penalties. The response reports the DSpine
-method for these requests. Set `gaudium_method` to `"0"` to disable drafting
-for a request.
+
+Prompt processing uses 64, 128 or 256 rows at a time. A final partial
+tile advances the state only by the number of valid prompt tokens.
+Both DSpine and K=0 use this path. Ordinary seeded sampling runs on
+the card. For constrained JSON, tool arguments, penalties or log
+probabilities, the host reads the required target rows. DSpine still
+verifies the selected tokens. Set `gaudium_method` to `"0"` to disable
+drafting for one request.
+
+With `--serve`, a positive `--prefix-cache` reserves one HBM slot per
+resident Direct DSpine model. The slot holds the full state at the end
+of the last eligible text prompt. A repeat reuses this state. A longer
+prompt can resume there if it starts with the same token IDs and the
+remaining tiles fit. A shorter common prefix requires a fresh prefill.
+An entry saved by K=0 lacks the draft context, so a subsequent DSpine
+request recomputes it. Images and requests with `cache_prompt: false`
+bypass the slot. Use `--prefix-cache 0` to skip the allocation.
 
 For a private NIC deployment, stage the Gaudium image alongside stock
 compute firmware. Use a fresh directory separate from the Qwen4 profile.
@@ -525,7 +544,7 @@ Place the preferred ID first in the model list for a cold start. Requests
 without a model select the resident model when one is loaded. Explicit
 model IDs take precedence. Use `--model-vision id=off` for text-only
 deployments. Select a Wave ID for longer contexts, concurrent lanes,
-prefix reuse, steering or live weight changes.
+multiple prefix checkpoints, steering or live weight changes.
 
 To check a release, send a greedy and a fixed-seed sampled request to each
 Direct ID. Repeat with `"gaudium_method":"0"` and compare the generated

@@ -569,7 +569,7 @@ pub struct Qwen3EmbedEngine {
     stage_io: PinnedBuf,
     hbm_bytes: [u64; 5],
     dev: HpuDevice,
-    live: crate::live_report::LiveReporter,
+    live: Arc<crate::live_report::LiveReporter>,
 }
 
 // SAFETY: `HpuDevice`, `CompiledRecipe`, and `PinnedBuf` are exclusively owned by this engine

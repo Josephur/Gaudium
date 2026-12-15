@@ -1,15 +1,22 @@
 //! Synchronous Direct target and speculative programs for the dense engine.
+// A contiguous prefix allows one of the two proposal heads to use a
+// shorter read of the same weight bank. The target vocabulary never shrinks.
+const DRAFT_PREFIX: u32 = 98_304;
+
 mod abi;
 mod checkpoint;
 mod clear;
 mod layout;
 mod product;
+mod snapshot;
 mod stream;
 type Error = Box<dyn std::error::Error>;
 type Result<T> = std::result::Result<T, Error>;
 mod catalog;
+mod confidence;
 mod image;
 mod nic;
+pub(crate) mod sampler;
 mod step;
 use super::{ModelSpec, KV_CHUNK};
 use crate::engine::qwen3::spec::{self, dspine::DSpineCfg};
@@ -25,7 +32,48 @@ fn graphs(s: &ModelSpec, dc: &DSpineCfg) -> Vec<(u32, GraphBuilder)> {
             spec::build_spec_step_graph(s, KV_CHUNK, 1, w.into(), 16, Some(dc), &hs),
         ));
     }
+    for t in [64, 128, 256] {
+        graphs.push((t, prompt_graph(s, dc, t.into())));
+    }
     graphs
+}
+
+fn prompt_graph(s: &ModelSpec, dc: &DSpineCfg, rows: u64) -> GraphBuilder {
+    use crate::synapse::ffi::SynDataType::{Bf16, Float, Int32};
+
+    let mut g = GraphBuilder::new("direct_prompt".to_owned());
+    let table = g.add_persistent_tensor("embed_table", Bf16, &[s.hidden, s.vocab]);
+    let ids = g.add_persistent_tensor("ids", Int32, &[rows]);
+    let cursor = g.add_persistent_tensor("cursor", Int32, &[1]);
+    let c = g.add_persistent_tensor("rope_c", Float, &[128, KV_CHUNK]);
+    let r = g.add_persistent_tensor("rope_s", Float, &[128, KV_CHUNK]);
+    let slot = g.add_persistent_tensor("pf_rows", Int32, &[2]);
+    let mut x = g.add_persistent_tensor("x0", Bf16, &[s.hidden, rows]);
+    g.op_gather_bf16("embed", table, ids, x, 1);
+    let mut norm = None;
+    let mut taps = Vec::new();
+    for l in 0..s.n_layers as usize {
+        let lp = format!("L{l}_");
+        let (wn, hn) = if l + 1 == s.n_layers as usize {
+            ("w_final".to_string(), "h_final".to_string())
+        } else {
+            (format!("L{}_w_in", l + 1), format!("L{}_h", l + 1))
+        };
+        let next = Some((wn.as_str(), hn.as_str()));
+        (x, norm) = if s.is_full_attention_layer(l) {
+            super::append_attn_layer(&mut g, s, x, norm, cursor, c, r, &lp, rows, 1, true, next)
+        } else {
+            super::append_linear_layer(&mut g, s, x, norm, slot, &lp, rows, true, next)
+        };
+        taps.push(x);
+    }
+    let hs = dc.taps.iter().map(|&l| taps[l]).collect::<Vec<_>>();
+    let depth = g.add_persistent_tensor("sp_depth", Int32, &[rows]);
+    let fix = g.add_persistent_tensor("df_nofix", Int32, &[2]);
+    let rc = g.add_persistent_tensor("rope128_c", Float, &[128, KV_CHUNK + 256]);
+    let rs = g.add_persistent_tensor("rope128_s", Float, &[128, KV_CHUNK + 256]);
+    spec::dspine::append_ctx_pass(&mut g, dc, &hs, rows, cursor, depth, fix, rc, rs, KV_CHUNK);
+    g
 }
 const LANES: [u32; 5] = [4096, 2048, 1024, 512, 256];
 const TPC_ENGINES: u32 = 24;

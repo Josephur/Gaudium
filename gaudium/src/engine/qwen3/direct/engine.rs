@@ -94,7 +94,7 @@ fn admit(cfg: &EngineConfig) -> Reply<(&Path, Vec<u64>)> {
         || !matches!(cfg.lm_head, LmHeadPrecision::Bf16)
         || cfg.fp8_calibrate
         || cfg.kv_calibrate
-        || cfg.prefix_slots != 0
+        || cfg.prefix_slots > 1
         || cfg.weight_patch.is_some()
         || !cfg.live_patches.is_empty()
         || cfg.steer_file.is_some()
@@ -102,7 +102,7 @@ fn admit(cfg: &EngineConfig) -> Reply<(&Path, Vec<u64>)> {
         || cfg.q4_save_prefill.is_some()
         || cfg.q4_resume_prefill.is_some()
     {
-        return Err("Direct Qwen3.8 needs one lane, context 4096, BF16 KV and readout, without state reuse, calibration, steering or patches".into());
+        return Err("Direct Qwen3.8 needs one lane, context 4096, BF16 KV and readout, with at most one resident prefix and without calibration, steering or patches".into());
     }
     let Some(setup) = cfg.spec.as_ref() else {
         return Err("Direct Qwen3.8 needs a DSpine checkpoint".into());
@@ -199,7 +199,9 @@ pub(super) fn report(
         } else {
             (
                 CatScratch,
-                if draft {
+                if name == super::snapshot::BACKUP {
+                    "resident prefix"
+                } else if draft {
                     "DSpine workspace"
                 } else {
                     "step workspace"

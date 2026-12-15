@@ -2212,7 +2212,7 @@ pub struct Qwen4Engine {
     /// Device-trace windows (`--profile-steps`).
     prof: Option<prof::Q4ProfRt>,
     /// The live record the dashboard reads (load phases, HBM ledger, request and launch stats).
-    pub(super) live: LiveReporter,
+    pub(super) live: Arc<LiveReporter>,
     pub(super) drain_failed: bool,
     lanes: Option<lanes::Q4LaneRt>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

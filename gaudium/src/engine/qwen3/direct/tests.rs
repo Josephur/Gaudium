@@ -16,11 +16,41 @@ fn model(fp8: bool) -> (ModelSpec, DSpineCfg) {
 }
 
 #[test]
+fn resident_prefix_is_an_optional_terminal_allocation() -> Result<()> {
+    for fp8 in [false, true] {
+        let (s, d) = model(fp8);
+        let gs = graphs(&s, &d);
+        let uncached = layout::Layout::plan(&gs, false)?;
+        let mut l = layout::Layout::plan(&gs, true)?;
+        let saved = &l.fields[snapshot::BACKUP];
+        assert_eq!(saved.offset.next_multiple_of(4096), uncached.bytes);
+        assert_eq!(saved.bytes, l.state_end - l.weight_bytes + s.hidden * 2);
+        assert_eq!(l.bytes, (saved.offset + saved.bytes).next_multiple_of(4096));
+        for (name, f) in &uncached.fields {
+            let same = &l.fields[name];
+            assert_eq!((f.offset, f.bytes), (same.offset, same.bytes));
+            assert!(same.offset + same.bytes <= saved.offset);
+        }
+        let (_, expected) = runtime::memory(&l, 0)?;
+        let report = engine::report(&l, 0, expected)?;
+        assert_eq!(report.part_bytes("resident prefix"), saved.bytes);
+        assert_eq!(report.totals(), expected);
+        assert_eq!(clear::reset_end(&l, l.bytes)?, saved.offset);
+        assert_eq!(clear::reset_end(&uncached, uncached.bytes)?, uncached.bytes);
+        assert!(clear::reset_end(&l, uncached.bytes).is_err());
+        l.fields.get_mut(snapshot::BACKUP).unwrap().bytes -= CACHE_LINE;
+        assert!(clear::reset_end(&l, l.bytes).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn slab_owns_all_views_in_both_precisions() {
     for fp8 in [false, true] {
         let (s, d) = model(fp8);
         let gs = graphs(&s, &d);
         let mut l = layout::Layout::build(&gs).unwrap();
+        l.check_overlay();
         let mut fields: Vec<_> = l.fields.iter().collect();
         fields.sort_by_key(|(_, f)| f.offset);
         let mut end = 0;
@@ -61,7 +91,19 @@ fn slab_owns_all_views_in_both_precisions() {
             .backing();
         let planes = nic::observer_planes(&l, slab).unwrap();
         assert_eq!(planes.len(), 64);
-        for (t, g) in &gs {
+        for (i, plane) in planes.iter().enumerate() {
+            assert_eq!(plane.bytes(), 16 * 10240);
+            assert!(planes[..i].iter().all(|p| !p.overlaps(*plane)));
+        }
+        let original = l.fields["L1_out"].clone();
+        for bad in [10240, 15 * 10240, 17 * 10240, 256 * 10240 - 128] {
+            l.fields.get_mut("L1_out").unwrap().bytes = bad;
+            assert!(nic::observer_planes(&l, slab).is_err());
+        }
+        l.fields.insert("L1_out".to_owned(), original);
+        // Only completed decode rows are published. Prompt values can
+        // occupy a pooled slot, and are tested separately below.
+        for (t, g) in gs.iter().filter(|(t, _)| *t <= 16) {
             let mut seen = [false; 64];
             for node in g.node_io_views() {
                 for tensor in &node.outputs {
@@ -71,8 +113,10 @@ fn slab_owns_all_views_in_both_precisions() {
                             seen[i] = true;
                             assert_eq!(tensor.bytes, 10240 * u64::from(*t));
                             for odd in [false, true] {
-                                assert_eq!(l.bind(slab, *t, odd).unwrap().tensor(tensor).unwrap(),
-                                    p.subspan(0, tensor.bytes).unwrap());
+                                assert_eq!(
+                                    l.bind(slab, *t, odd).unwrap().tensor(tensor).unwrap(),
+                                    p.subspan(0, tensor.bytes).unwrap()
+                                );
                             }
                         }
                     }
@@ -81,15 +125,22 @@ fn slab_owns_all_views_in_both_precisions() {
             assert!(seen.iter().all(|x| *x));
         }
         l.split_k0 = true;
-        for (t, g) in &gs {
+        for (t, g) in gs.iter().filter(|(t, _)| *t <= 16) {
             for odd in [false, true] {
                 let view = l.bind(slab, *t, odd).unwrap();
                 let shift = if *t == 1 && odd { 10240 } else { 0 };
                 for node in g.node_io_views() {
                     for v in node.inputs.iter().chain(&node.outputs) {
-                        if let Some(i) = v.name.strip_prefix('L').and_then(|n| n.strip_suffix("_out"))
-                            .and_then(|n| n.parse::<usize>().ok()) {
-                            assert_eq!(view.tensor(v).unwrap(), planes[i].subspan(shift,v.bytes).unwrap());
+                        if let Some(i) = v
+                            .name
+                            .strip_prefix('L')
+                            .and_then(|n| n.strip_suffix("_out"))
+                            .and_then(|n| n.parse::<usize>().ok())
+                        {
+                            assert_eq!(
+                                view.tensor(v).unwrap(),
+                                planes[i].subspan(shift, v.bytes).unwrap()
+                            );
                         }
                     }
                 }
@@ -130,12 +181,39 @@ fn authenticated_lowering_for_both_precisions_and_image_handoffs() -> Result<()>
         l.split_k0 = true;
         let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
         let mut lib = step::Library::new();
+        for t in [1, 8, 16] {
+            let g = super::sampler::graph(t);
+            let v = l.bind(slab, t, false)?;
+            let banks = step::lower(&g, v, &mut lib, dir.as_ref(), false)?;
+            assert_eq!(banks.len(), 1);
+            assert_eq!(banks[0].len(), 20);
+            assert_eq!(banks[0].tiles(), 0);
+        }
         for (t, g) in gs {
+            if t == 256 {
+                let stages =
+                    step::stagger::sections(&g, l.bind(slab, 256, false)?, &mut lib, dir.as_ref())?;
+                assert_eq!(stages.len(), step::stagger::STAGES);
+            }
             for odd in [false, true] {
                 let views = l.bind(slab, t, odd)?;
                 let text = step::lower(&g, views, &mut lib, dir.as_ref(), false)?;
+                if matches!(t, 8 | 16) {
+                    let mut narrow = views;
+                    narrow.shortlist = true;
+                    let small = step::lower(&g, narrow, &mut lib, dir.as_ref(), false)?;
+                    let a = text.last().unwrap();
+                    let b = small.last().unwrap();
+                    assert!(a.is_readout() && b.is_readout());
+                    assert_eq!(a.tiles(), b.tiles() + 6);
+                }
                 let vision = step::lower(&g, views, &mut lib, dir.as_ref(), true)?;
-                assert_eq!(text.len(), 1 + usize::from(t > 1));
+                assert_eq!(
+                    text.len(),
+                    2 + usize::from(t == 16)
+                        + usize::from(t == 8 || t == 16)
+                        + 15 * usize::from(t >= 64)
+                );
                 assert_eq!(vision.len(), text.len() + 1);
                 assert_eq!(vision[0].len(), 1);
                 assert_eq!(vision[0].tiles(), 0);
@@ -215,4 +293,173 @@ fn host_choice_uses_committed_index_and_the_original_target_row() {
     let f = &report.forks[0];
     assert_eq!((f.pos, f.engine_token, f.forced_token), (0, 2, 3));
     assert_eq!((f.engine_logit, f.forced_logit), (2., 0.5));
+}
+
+#[test]
+fn prompt_width_covers_only_last_partial_tile() {
+    for rem in 1..=4096 {
+        let w = runtime::prompt_width(rem);
+        assert!([64, 128, 256].contains(&w));
+        if rem <= 256 {
+            assert!(rem <= w && (w == 64 || w / 2 < rem));
+        } else {
+            assert_eq!(w, 256);
+        }
+    }
+}
+
+#[test]
+fn shortlist_is_request_local_and_only_tracks_recent_ordinary_tokens() {
+    use runtime::use_shortlist;
+    assert!(use_shortlist(&[DRAFT_PREFIX - 1, 248_044], &[248_077]));
+    assert!(!use_shortlist(&[DRAFT_PREFIX], &[]));
+    assert!(!use_shortlist(&[], &[248_043]));
+    let mut prompt = vec![DRAFT_PREFIX];
+    prompt.extend([3; 95]);
+    assert!(!use_shortlist(&prompt, &[]));
+    prompt.push(3);
+    assert!(use_shortlist(&prompt, &[]));
+    let mut reply = vec![DRAFT_PREFIX as i32];
+    reply.extend([4; 31]);
+    assert!(!use_shortlist(&prompt, &reply));
+    reply.push(4);
+    assert!(use_shortlist(&prompt, &reply));
+}
+
+#[test]
+fn overlapping_tiles_are_disjoint_and_use_successive_state() -> Result<()> {
+    for fp8 in [false, true] {
+        let (s, d) = model(fp8);
+        let gs = graphs(&s, &d);
+        let l = layout::Layout::plan(&gs, true)?;
+        let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
+        let g = &gs.iter().find(|(n, _)| *n == 256).unwrap().1;
+        let mut early = l.bind(slab, 256, false)?;
+        early.pair = true;
+        let mut late = l.bind(slab, 256, true)?;
+        late.pair = true;
+        let mut ops = vec![vec![]; 32];
+        let mut external = std::collections::BTreeSet::new();
+        for node in g.node_io_views() {
+            if node.name == "ctx_concat" {
+                break;
+            }
+            let Some(layer) = layout::layer(node.name) else {
+                assert_eq!(node.name, "embed");
+                continue;
+            };
+            let group = layer / (layout::SECTION_LAYERS / 2);
+            for (write, v) in node
+                .inputs
+                .iter()
+                .map(|v| (false, v))
+                .chain(node.outputs.iter().map(|v| (true, v)))
+            {
+                let x = early.tensor(v)?;
+                let y = late.tensor(v)?;
+                if x == y && write {
+                    assert!(
+                        l.pooled(v.name).is_some() || layout::kv(v.name),
+                        "reused {}",
+                        v.name
+                    );
+                }
+                assert!(x.address() >= slab.address() && y.address() >= slab.address());
+                if x.address() < slab.address() + l.weight_bytes {
+                    assert_eq!(x, y);
+                    assert!(!write);
+                }
+                if write && v.name.ends_with("_S_out") {
+                    assert_eq!(x, late.part(&v.name.replace("_S_out", "_S_in"), v.bytes)?);
+                    assert_eq!(y, early.part(&v.name.replace("_S_out", "_S_in"), v.bytes)?);
+                    external.insert(layer);
+                }
+                if write && v.name.ends_with("_cs_out") {
+                    assert_eq!(x, late.part(&v.name.replace("_cs_out", "_cs_in"), v.bytes)?);
+                    assert_eq!(
+                        y,
+                        early.part(&v.name.replace("_cs_out", "_cs_in"), v.bytes)?
+                    );
+                }
+                ops[group].push((x, y, write, v.name.to_string()));
+            }
+        }
+        assert_eq!(external.len(), 48);
+        for pair in ops.windows(2) {
+            for &(a, _, wa, ref na) in &pair[1] {
+                for &(_, b, wb, ref nb) in &pair[0] {
+                    assert!(!(wa || wb) || !a.overlaps(b), "{na} aliases {nb}");
+                }
+            }
+        }
+        let cleared = clear::reset_end(&l, l.bytes)? - l.weight_bytes;
+        assert!(cleared <= 128 * (32 << 20));
+        for n in ["x0", "cursor", "ids", "pf_rows", "h_final"] {
+            assert!(!early.resolve(n)?.overlaps(late.resolve(n)?));
+        }
+        assert_eq!(early.resolve("sp_depth")?, late.resolve("sp_depth")?);
+        assert!(l.fields["#late.h_final"].bytes >= 256 * 10240);
+        assert!(l.fields["h_final"].bytes >= 256 * 10240);
+        assert_eq!(l.fields["#late.h_final"].bytes, l.fields["h_final"].bytes);
+    }
+    Ok(())
+}
+
+#[test]
+fn each_relay_has_one_owner_per_segment() -> Result<()> {
+    use std::collections::BTreeMap;
+    for fp8 in [true, false] {
+        let (s, dc) = model(fp8);
+        let gs = graphs(&s, &dc);
+        let l = layout::Layout::plan(&gs, true)?;
+        let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
+        for (w, g) in gs.iter().filter(|(w, _)| *w >= 64) {
+            for odd in [true, false] {
+                let mut v = l.bind(slab, *w, odd)?;
+                v.pair = true;
+                let mut uses = BTreeMap::new();
+                let mut names = std::collections::BTreeSet::new();
+                for n in g.node_io_views() {
+                    for t in n.inputs.iter().chain(&n.outputs) {
+                        let Some(field) = l.pooled(t.name).filter(|s| s.starts_with("#relay."))
+                        else {
+                            continue;
+                        };
+                        let here = layout::layer(n.name).ok_or("use outside target")?;
+                        let home = layout::layer(t.name).ok_or("invalid output")?;
+                        assert!(here.abs_diff(home) <= 1);
+                        let a = v.tensor(t)?;
+                        let note = (field, here / layout::SECTION_LAYERS);
+                        let owner = uses.entry(note).or_insert(t.name);
+                        assert_eq!(*owner, t.name);
+                        names.insert(t.name);
+                        if odd {
+                            let mut early = v;
+                            early.odd = false;
+                            assert!(!a.overlaps(early.tensor(t)?));
+                        }
+                    }
+                }
+                assert!(!names.is_empty());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn only_overlapping_full_width_text_prompts_pair() {
+    use runtime::pair_len;
+    assert_eq!(pair_len(0, 384, false, false), None);
+    assert_eq!(pair_len(0, 385, false, false), Some(385));
+    assert_eq!(pair_len(0, 512, false, false), Some(512));
+    assert_eq!(pair_len(0, 513, false, false), Some(512));
+    assert_eq!(pair_len(50, 519, false, false), Some(469));
+    assert_eq!(pair_len(50, 519, true, false), None);
+    assert_eq!(pair_len(50, 519, false, true), None);
+    assert_eq!(pair_len(3584, 4096, false, false), Some(512));
+    assert_eq!(pair_len(3585, 4096, false, false), None);
+    assert_eq!(pair_len(3584, 4097, false, false), None);
+    assert_eq!(pair_len(100, 99, false, false), None);
+    assert_eq!(pair_len(usize::MAX, usize::MAX, false, false), None);
 }
