@@ -245,6 +245,13 @@ to the [Wave row budget](g2cfirm.md#wave-mme-and-nic) for the configured lane co
 With BF16 experts and `--parallel 16`, a three-token draft uses four rows
 per lane, filling all 64 rows when all sixteen lanes are active.
 
+Under `--serve`, `--draft-k` sets the widths of DSpine drafters. Omit it
+when serving only MTP, DFlash2 or assistant models. Both startup and
+`--serve --build-cache` reject a width list if no served model uses DSpine.
+On a mixed server the other drafters keep their engine defaults. To compare
+explicit MTP widths on a model that supports them, use
+`--generate --spec mtp --draft-k` with `--compare-k0`.
+
 The `hello` event names the labels the resident model runs (`methods.greedy`, `methods.sampled`,
 `methods.loaded`) and those that only run greedy (`methods.greedy_only`); each model entry's `meta`
 names its greedy and sampled labels. A request may ask for one with

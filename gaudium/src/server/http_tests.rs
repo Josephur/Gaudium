@@ -2425,6 +2425,54 @@ fn served_engine_configuration_follows_the_server_options() {
     assert!(build_cache(&cfg, &["nope".to_string()]).is_err());
 }
 
+#[test]
+fn server_draft_widths_require_a_served_dspine_model() {
+    let mut cfg = harness().state.cfg.clone();
+    let target = ModelSpecEntry {
+        id: "target".into(),
+        dir: PathBuf::from("/models/Target"),
+    };
+    cfg.models = vec![target.clone()];
+    cfg.per_model = vec![(
+        target.id.clone(),
+        ModelRunOptions {
+            own_mtp: true,
+            ..Default::default()
+        },
+    )];
+    assert!(check_draft_k_target(&cfg).is_ok());
+    cfg.draft_k = vec![3];
+    let message = check_draft_k_target(&cfg).unwrap_err();
+    assert!(message.contains("--draft-k") && message.contains("DSpine"));
+    assert_eq!(build_cache(&cfg, &[]).unwrap_err(), message);
+    assert_eq!(run_server(cfg.clone()).unwrap_err(), message);
+
+    cfg.per_model[0].1 = ModelRunOptions::default();
+    assert!(check_draft_k_target(&cfg).is_err());
+    for name in ["Target-DFlash2", "Target-assistant"] {
+        cfg.per_model[0].1.draft_model = Some(PathBuf::from(name));
+        assert!(check_draft_k_target(&cfg).is_err(), "{name}");
+    }
+
+    // A DSpine option for a model outside the service cannot consume the flag.
+    let other = ModelSpecEntry {
+        id: "other".into(),
+        dir: PathBuf::from("/models/Other"),
+    };
+    cfg.per_model.push((
+        other.id.clone(),
+        ModelRunOptions {
+            draft_model: Some(PathBuf::from("/models/Other-DSpine-b16")),
+            ..Default::default()
+        },
+    ));
+    assert!(check_draft_k_target(&cfg).is_err());
+    cfg.models.push(other.clone());
+    assert!(check_draft_k_target(&cfg).is_ok());
+    assert_eq!(planned_drafter_of(&cfg, &other.id).unwrap().2, [3]);
+    assert_eq!(planned_drafter_of(&cfg, &target.id).unwrap().2, [4]);
+}
+
 /// The host-RAM tier as a client sees it: where a request's reused rows came from and what was
 /// copied for it, the store and the engine's measured rates in `/props`, and the two moments
 /// the server gives the engine for its saves (after a response, before a release).

@@ -201,7 +201,7 @@ pub struct ServerConfig {
     pub xray: bool,
     /// Per-model options keyed by served model id.
     pub per_model: Vec<(String, ModelRunOptions)>,
-    /// Draft widths for models with a drafter (one value = fixed, several = adaptive).
+    /// DSpine draft widths (one value = fixed, several = adaptive).
     pub draft_k: Vec<u64>,
     /// DSpine draft options of the command line (`StepOpts::set_draft_option`); each DSpine
     /// model takes those it can (`StepOpts::apply_draft_options`).
@@ -1954,6 +1954,20 @@ fn planned_drafter_of(
     Some((Some(dir.clone()), kind, draft_k))
 }
 
+/// Check the entire serving configuration even when an offline build
+/// selects only a subset of models. MTP and block drafters own their widths.
+fn check_draft_k_target(cfg: &ServerConfig) -> Result<(), String> {
+    if cfg.draft_k.is_empty()
+        || cfg
+            .models
+            .iter()
+            .any(|m| matches!(planned_drafter_of(cfg, &m.id), Some((_, "dspine", _))))
+    {
+        return Ok(());
+    }
+    Err("--draft-k under --serve requires a DSpine drafter. Omit it to use the engine defaults for MTP, DFlash2 or an assistant checkpoint.".into())
+}
+
 /// The speculative method of a planned drafter ([`planned_drafter_of`]): what a load runs, and
 /// what the lane rule judges.
 fn planned_method(
@@ -2715,6 +2729,7 @@ pub fn build_cache(cfg: &ServerConfig, only: &[String]) -> Result<(), String> {
             "--build-cache-only '{id}': no --model with that id"
         ));
     }
+    check_draft_k_target(cfg)?;
     check_bucket_targets(cfg)?;
     let cache = server_recipe_cache(cfg);
     if !cache.is_enabled() && crate::synapse::placement::dir().is_none() {
@@ -2838,6 +2853,7 @@ fn run_server_with(cfg: ServerConfig, comparison: Option<direct::Comparison>) ->
     if cfg.models.is_empty() {
         return Err("at least one --model <dir> is required for --serve".into());
     }
+    check_draft_k_target(&cfg)?;
     check_bucket_targets(&cfg)?;
     let cache = server_recipe_cache(&cfg);
     validate_recipe_preparation(

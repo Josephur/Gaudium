@@ -716,6 +716,8 @@ Serve options:
                         matrix's bytes; its K=0 stream is its own and the reference of
                         its drafter; see --lm-head under generate)
   --draft-k <N[,N..]>   DSpine drafts verified per launch (default: 7,15 adaptive)
+                        Requires a served DSpine model. MTP, DFlash2 and assistant
+                        models keep their engine defaults on mixed servers.
   --draft-gate <p> / --draft-gate-cut <p> / --draft-block <N> / --draft-lookup <L> /
   --draft-lookup-match <N> / --draft-lookup-branch <off|cut|root> /
   --draft-lookup-branch-min <N> / --draft-lookup-branch-low <N> /

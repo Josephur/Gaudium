@@ -721,6 +721,8 @@ fn print_usage() {
          \x20                       matrix's bytes; its K=0 stream is its own and the reference of\n\
          \x20                       its drafter; see --lm-head under generate)\n\
          \x20 --draft-k <N[,N..]>   DSpine drafts verified per launch (default: 7,15 adaptive)\n\
+         \x20                       Requires a served DSpine model. MTP, DFlash2 and assistant\n\
+         \x20                       models keep their engine defaults on mixed servers.\n\
          \x20 --draft-gate <p> / --draft-gate-cut <p> / --draft-block <N> / --draft-lookup <L> /\n\
          \x20 --draft-lookup-match <N> / --draft-lookup-branch <off|cut|root> /\n\
          \x20 --draft-lookup-branch-min <N> / --draft-lookup-branch-low <N> /\n\
