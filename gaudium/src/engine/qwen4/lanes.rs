@@ -1809,8 +1809,14 @@ fn begin_lane(
         None => None,
     };
 
-    if sampled {
-        let d = eng.dev_params(&params);
+    // A K=0 request can share a launch with sampled neighbours. Overwrite the lane's
+    // previous seed and flags even for an argmax request. Host picks replace this token.
+    if can_sample && !use_spec {
+        let d = if params.host_picked() {
+            crate::sampler::SampleParams::default().to_dev(eng.vocab)
+        } else {
+            eng.dev_params(&params)
+        };
         let (af, ai) = eng.lanes.as_ref().expect("lanes").samp_bufs[lane];
         let buf = eng.stage_io.as_mut_slice();
         if buf.len() < super::IO_ALIGN + 32 {
@@ -3593,19 +3599,13 @@ fn serve_loop(
                 let t_step = Instant::now();
                 // no step is queued ahead while a lane prefills: its next tile waits for it
                 let hold = crate::core::lanes::ahead_held(waiting, !prefilling.is_empty());
-                // Partition active decoding lanes by execution kind:
-                // 1) speculative greedy lanes (`use_spec = true, sampled = false`)
-                // 2) non-speculative greedy lanes (`use_spec = false, sampled = false`)
-                // 3) non-speculative sampled lanes (`use_spec = false, sampled = true`)
-                for (use_spec, sampled) in [(true, false), (false, false), (false, true)] {
+                // Speculation is greedy here. All K=0 lanes can share the trunk because
+                // the sampled readout honours each lane's own F_GREEDY flag.
+                for use_spec in [true, false] {
                     let group: Vec<usize> = batch
                         .iter()
                         .copied()
-                        .filter(|&l| {
-                            runs[l].as_ref().is_some_and(|r| {
-                                r.use_spec == use_spec && r.sampled == sampled && !r.done()
-                            })
-                        })
+                        .filter(|&l| runs[l].as_ref().is_some_and(|r| r.use_spec == use_spec && !r.done()))
                         .collect();
                     if group.is_empty() {
                         continue;
@@ -3617,6 +3617,7 @@ fn serve_loop(
                         spec_group_step(eng, runs, &group, hold, one_group, &mut ahead)?;
                         report_steps(runs);
                     } else {
+                        let sampled = group.iter().any(|&l| runs[l].as_ref().is_some_and(|r| r.sampled));
                         let (toks, tl) = step_k0(eng, &group, runs, sampled)?;
                         land_k0(eng, runs, &group, toks, tl)?;
                         report_steps(runs);
