@@ -2,7 +2,7 @@ use super::*;
 use crate::engine::{GenParams, GenReport};
 use g2cf_exec::arena::{Arena, CACHE_LINE};
 
-fn model(fp8: bool) -> (ModelSpec, DSpineCfg) {
+pub(super) fn model(fp8: bool) -> (ModelSpec, DSpineCfg) {
     use spec::dspine::tests::{target_27b, CFG_27B};
     let mut s = target_27b();
     s.fp8_weights = fp8;

@@ -922,9 +922,8 @@ impl Runner<'_> {
         let mut odd = false;
         let reuse_allowed = p.cache_prompt && r.images.is_empty() && self.images.is_none();
         if reuse_allowed {
-            if let Some(cache) = self.cache.as_ref() {
-                self.lease.before_program()?;
-                let found = cache.resume(self.s, &r.prompt, !plain)?;
+            if let Some(cache) = self.cache.as_mut() {
+                let found = cache.resume(self.s, self.lease, &r.prompt, !plain)?;
                 report.prefix_common = found.common as u64;
                 report.reused_tokens = found.rows as u64;
                 if found.rows > 0 {
@@ -1038,10 +1037,13 @@ impl Runner<'_> {
                         !plain,
                     )?
                 };
-                if pos + covered == prompt && reuse_allowed {
+                if reuse_allowed {
                     if let Some(cache) = self.cache.as_mut() {
-                        self.lease.before_program()?;
-                        cache.save(self.s, &r.prompt, odd, !plain)?;
+                        if pos + covered == prompt {
+                            cache.save(self.s, self.lease, &r.prompt, odd, !plain)?;
+                        } else if pair.is_some() {
+                            cache.checkpoint(self.s, self.lease, pos + covered, odd)?;
+                        }
                     }
                 }
                 ans
