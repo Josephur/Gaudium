@@ -106,8 +106,8 @@ fn row_programs_accept_only_the_batched_graph_operands() {
 
             // One complete round. No TPC receives more than one box.
             let (members, width) = match (n.kind, r) {
-                (Kind::Mix, 32) => (8, 8),
-                (_, 32) => (4, 4),
+                (Kind::Mix, 32 | 64) => (8, 8),
+                (_, 32 | 64) => (4, 4),
                 (Kind::Mix, 8) => (8, 4),
                 (Kind::Mix, 4) => (8, 2),
                 (Kind::Mix, _) => (8, 1),
@@ -117,7 +117,7 @@ fn row_programs_accept_only_the_batched_graph_operands() {
             let mut space = ONE;
             space.grid[..2].copy_from_slice(&[members, r]);
             space.box_size[0] = width;
-            space.box_size[1] = if r == 32 { 2 } else { 1 };
+            space.box_size[1] = r.div_ceil(16);
             assert_eq!(p.space, space);
             assert!(members / width * r.div_ceil(space.box_size[1]) <= 24);
 
@@ -229,7 +229,7 @@ fn reservations_keep_every_last_row_vector_in_bounds() {
         // Whole-vector rows need no padding. Short rows keep one vector.
         assert_eq!(reserve([8192, r], 8192), 16384 * u64::from(r));
         assert_eq!(reserve([2048, r], 2048), 4096 * u64::from(r));
-        assert_eq!(reserve([4, r], 4), 512);
+        assert_eq!(reserve([4, r], 4), if r == 64 { 768 } else { 512 });
         assert_eq!(reserve([4, r], INJECTION_PITCH), 256 * u64::from(r));
         for (dims, pitch) in [([4, r], 4), ([4, r], INJECTION_PITCH), ([2048, r], 2048)] {
             let last = 2 * u64::from(r - 1) * u64::from(pitch);
