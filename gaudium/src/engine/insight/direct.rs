@@ -182,6 +182,10 @@ impl DirectPlan {
         })
     }
 
+    pub(crate) fn observes(&self) -> bool {
+        self.observe
+    }
+
     pub(crate) fn names(&self) -> &TapNames {
         &self.names
     }

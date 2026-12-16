@@ -1234,7 +1234,7 @@ impl AppState {
                 || self
                     .comparison
                     .as_ref()
-                    .is_some_and(|c| c.dspine_worker(&self.models[idx].id)))
+                    .is_some_and(|c| c.preview_worker(&self.models[idx].id)))
     }
 
     fn props_json(&self, idx: usize, include_router: bool) -> String {

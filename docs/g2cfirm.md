@@ -458,14 +458,26 @@ gaudium --no-comm-layer --nic-firmware "$NIC" --mme-firmware "$WAVE_MME" \
   --q4-direct-g2r1 reports --q4-direct-plan token --q4-direct-nic "$PROFILE"
 ```
 
-The selected ID needs the BF16 Qwen4-35B-A3B checkpoint, one lane,
-4096 positions and no drafter, vision, steering or weight patches. Its
-prefix slots are disabled. Recipe preparation and ghost drafts stay
-on the Wave models. Radar and probes are optional. An explicit probe
-file for this ID overrides the default. Check the stream as above with
-`--model q4-direct`. A request without `gaudium_insight` incurs no
-readout work. Sampling, constrained picking and log probabilities
-require a full logits row over the private socket on each generation step.
+The selected ID needs the BF16 Qwen4-35B-A3B checkpoint, one lane and
+4096 positions. Keep vision, steering and weight patches off. The example
+runs one target row per decode step. To serve [DFlash2](measurements/qwen4-direct-dflash2/README.md)
+on this ID, add `--draft-model "q4-direct=$DRAFT"`, where `DRAFT` is the
+matching BF16 DFlash2 checkpoint. To offer both paths, give the second
+model its own ID and repeat the per-ID options and `--q4-direct-model`.
+Only the ID with the draft checkpoint uses DFlash2.
+
+* Greedy requests can preview drafts with `gaudium_ghost`. The verifier
+  chooses 1, 3 or 7 proposals per step. The worker commits only the
+  matching prefix and the next target token, respecting EOS and the
+  remaining output budget.
+* Sampling, host constraints and log probabilities use K=0. The worker
+  sends the current target logits row to the parent for each pick.
+  A DFlash2 ID uses batched prefill even at K=0. Prefix reuse is disabled
+  for that ID because its drafter has an additional context ring.
+* Radar and probes are optional. A probe file for this ID overrides the
+  default. Check the stream as above with `--model q4-direct`. Turning off
+  `gaudium_insight` skips both readouts. The [Observatory](observatory.md)
+  has its own capture setting.
 
 The one public server serializes model changes. It closes the previous
 owner, checks the grant and starts a fresh child for a selected ID.

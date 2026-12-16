@@ -1,5 +1,5 @@
 //! Optional DFlash2 owner for the BF16 Reports token schedule.
-use super::super::multi::live::Setup;
+use super::super::multi::live::{Setup, Taps};
 use super::*;
 use crate::{core::budget::SequenceBudget, engine::qwen3::spec::SpecMethod};
 
@@ -38,7 +38,7 @@ pub(super) fn validate(
         || options.reader != Reader::G2r1Reports
         || options.schedule != Schedule::Token
     {
-        return Err("Direct DFlash2 needs standalone --generate, --q4-direct-plan token and --q4-direct-g2r1 reports without prefix cache, captures, NIC taps or profiling".into());
+        return Err("Direct DFlash2 needs --q4-direct-plan token and --q4-direct-g2r1 reports without prefix cache, captures or profiling. Use a routed alias for NIC taps".into());
     }
     Ok(Some(Config {
         root: draft_model.clone(),
@@ -46,13 +46,39 @@ pub(super) fn validate(
     }))
 }
 
-pub(super) fn admit(prompt: &[i32], p: &GenParams, k: usize) -> Reply<(usize, SequenceBudget)> {
+pub(in crate::engine::qwen4::direct) fn dflash_plan(
+    options: super::super::Options,
+    cfg: &EngineConfig,
+    spec: &ModelSpec,
+    taps: Option<&DirectPlan>,
+) -> Reply<(PathBuf, crate::engine::mem_report::MemReport)> {
+    let plan = validate(cfg, options, false)?.ok_or("missing DFlash2 model")?;
+    if plan.pinned.is_some() {
+        return Err("Direct serving chooses DFlash2 width per request".into());
+    }
+    // The parent validates the very same graphs and reservations as the child.
+    let setup =
+        Setup::build(spec, &cfg.kernels_dir, &plan.root, taps).map_err(|e| e.to_string())?;
+    Ok((plan.root, setup.report))
+}
+
+#[cfg(test)]
+fn admit(prompt: &[i32], p: &GenParams, k: usize) -> Reply<(usize, SequenceBudget)> {
+    admit_for(prompt, p, k, false)
+}
+
+pub(super) fn admit_for(
+    prompt: &[i32],
+    p: &GenParams,
+    k: usize,
+    remote: bool,
+) -> Reply<(usize, SequenceBudget)> {
     if p.temperature != 0.0
         || p.force_tokens.is_some()
         || p.host_picked()
         || p.logprobs.is_some()
         || p.sample_check
-        || p.insight.is_some()
+        || (!remote && p.insight.is_some())
         || p.ghost.is_some()
         || p.steer.is_some()
     {
@@ -62,6 +88,22 @@ pub(super) fn admit(prompt: &[i32], p: &GenParams, k: usize) -> Reply<(usize, Se
     base.force_draft_k = None;
     base.spec_k = None;
     let budget = step::admit(prompt, &base)?;
+    if remote {
+        // TODO(rusty-bends-overhaul): only the parent may pick from a row.
+        // It uses the one-row replay continuation and never speculative rows.
+        if p.force_draft_k.is_some() || p.k0_plain || (p.non_speculative && p.spec_k.is_some()) {
+            return Err("incompatible DFlash2 worker controls".into());
+        }
+        let pin = if p.non_speculative {
+            0
+        } else {
+            p.spec_k.unwrap_or(k as u64)
+        };
+        if !matches!(pin, 0 | 1 | 3 | 7) || pin > k as u64 {
+            return Err("invalid Direct DFlash2 worker width".into());
+        }
+        return Ok((pin as usize, budget));
+    }
     let width = if p.non_speculative || p.k0_plain || p.spec_k == Some(0) {
         0
     } else {
@@ -82,7 +124,7 @@ pub(super) fn run(
     requests: Receiver<Request>,
 ) -> Result<()> {
     let root = &load.model;
-    let setup = Setup::build(&spec, &load.kernels, &cfg.root)?;
+    let setup = Setup::build(&spec, &load.kernels, &cfg.root, load.taps.as_ref())?;
     let store = SafetensorsStore::open(root)?;
     let json = crate::json::parse_json(&std::fs::read_to_string(root.join("config.json"))?)?;
     let ple = HostPle::open(
@@ -101,10 +143,26 @@ pub(super) fn run(
         .take(H6_BYTES + 1)
         .read_to_end(&mut bytes)?;
     let coefficients = Coefficients::verify(H6_VERSION, &bytes)?;
-    let (_exclusive, lease) = Lease::acquire_for(None)?;
+    let remote = load.remote.as_deref();
+    let (_exclusive, lease) = Lease::acquire_for(remote.and_then(|r| r.queue_member))?;
+    if let Some(r) = remote {
+        r.inherit_queue_membership();
+    }
     let live = crate::live_report::LiveReporter::for_active_device(root);
     live.set_phase("loading", "opening Direct-SCAL DFlash2");
-    let mut session = load.options.reader.open(setup.config)?;
+    let verified = VerifiedArcs::default();
+    let mut session = match load.nic.as_deref() {
+        Some(profile) => super::super::nic_profile::open(
+            profile,
+            load.options.reader,
+            setup.config,
+            &lease,
+            &verified,
+        ),
+        None => load.options.reader.open(setup.config),
+    }?;
+    // Retire observers before closing the SDK on all return and unwind paths.
+    let mut taps = None;
     let outcome = (|| -> Result<()> {
         lease.verify()?;
         load.options.reader.configure(&mut session, load.verbose)?;
@@ -114,12 +172,25 @@ pub(super) fn run(
         session.install_h6(&coefficients)?;
         let mut owner = setup.load(&mut session, &lease, &live, &ple, &store, &spec)?;
         owner.verify()?;
+        taps = load
+            .taps
+            .map(|plan| owner.bind_taps(plan, &verified, &load.kernels))
+            .transpose()?;
+        lease.verify()?;
         live.set_phase("idle", "Direct DFlash2 ready");
         ready
             .send((setup.report.totals(), live.profile_handle()))
             .map_err(|_| "Direct load cancelled")?;
         for request in requests {
-            let (k, budget) = admit(&request.prompt, &request.params, cfg.max_k())?;
+            let (k, budget) = admit_for(
+                &request.prompt,
+                &request.params,
+                cfg.max_k(),
+                remote.is_some(),
+            )?;
+            if k != 0 && remote.is_some_and(|r| r.needs_row()) {
+                return Err("host pick requires Direct K=0".into());
+            }
             let done = owner.generate(
                 &request.prompt,
                 &request.params,
@@ -129,9 +200,14 @@ pub(super) fn run(
                     && request.params.force_draft_k.is_none()
                     && request.params.spec_k.is_none(),
                 budget,
+                remote,
+                taps.as_mut(),
                 || request.cancel.load(Ordering::Relaxed) || crate::signals::term_requested(),
                 |id| request.token(id),
             );
+            if let Some(t) = taps.as_mut() {
+                t.finish()?;
+            }
             live.end_request_with(match &done {
                 Ok(r) if r.stopped_by_cancel => "cancelled",
                 Ok(_) => "done",
@@ -142,6 +218,13 @@ pub(super) fn run(
                     let _ = request.reply.send(Ok(Event::Complete(Box::new(report))));
                 }
                 Err(e) => {
+                    if e.is::<PickRejected>() {
+                        // A rejected host pick follows a complete drain. The
+                        // next request starts with fresh state, even after EOS.
+                        owner.verify()?;
+                        let _ = request.reply.send(Ok(Event::Rejected(e.to_string())));
+                        continue;
+                    }
                     let _ = request.reply.send(Err(e.to_string()));
                     return Err(e);
                 }
@@ -150,6 +233,10 @@ pub(super) fn run(
         owner.verify()
     })();
     live.set_phase("closing", "releasing Direct-SCAL DFlash2");
+    let outcome = match taps.map(Taps::close).transpose() {
+        Ok(_) => outcome,
+        Err(e) => Err(failed_close(&load.teardown, format!("Direct NIC close: {e}")).into()),
+    };
     if let Err(e) = session.close() {
         let message = match outcome {
             Ok(()) => format!("Direct-SCAL close: {e}"),
@@ -163,6 +250,24 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn worker_accepts_only_loaded_widths_and_exclusive_fallback() {
+        let mut p = GenParams::default();
+        for k in [1, 3, 7] {
+            p.spec_k = Some(k);
+            assert_eq!(admit_for(&[11], &p, 7, true).unwrap().0, k as usize);
+        }
+        p.non_speculative = true;
+        assert!(admit_for(&[11], &p, 7, true).is_err());
+        p.spec_k = None;
+        assert_eq!(admit_for(&[11], &p, 7, true).unwrap().0, 0);
+        p.non_speculative = false;
+        for k in [2, 4, 8, 15, u64::MAX] {
+            p.spec_k = Some(k);
+            assert!(admit_for(&[11], &p, 7, true).is_err());
+        }
+    }
+
     #[test]
     fn pinning_a_width_excludes_the_adaptive_policy_and_sweeps() {
         assert_eq!(pinned_width(&[]).unwrap(), None);

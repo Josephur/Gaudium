@@ -176,6 +176,13 @@ fn run(ds: bool) -> io::Result<()> {
         probes_file,
         ..Default::default()
     });
+    let kind = if ds {
+        Some(dspine::Kind::DSpine)
+    } else if w.flag()? {
+        Some(dspine::Kind::DFlash2)
+    } else {
+        None
+    };
     let remote = Arc::new(Remote {
         wire: Mutex::new(w),
         rows: AtomicBool::new(false),
@@ -198,6 +205,15 @@ fn run(ds: bool) -> io::Result<()> {
             Some(remote.clone()),
         )
     } else {
+        if kind == Some(dspine::Kind::DFlash2) {
+            use crate::engine::qwen3::spec::{SpecConfig, SpecMethod};
+            cfg.spec = Some(SpecConfig {
+                method: SpecMethod::DFlash2 {
+                    draft_model: remote.link()?.recv_path()?,
+                },
+                draft_k: vec![],
+            });
+        }
         let options = Options::parse(Some("reports"), Some("token")).map_err(|e| bad(&e))?;
         decode::load_with_transport(
             &cfg,
@@ -211,8 +227,8 @@ fn run(ds: bool) -> io::Result<()> {
     };
     let outcome = match loaded {
         Ok(mut engine) => {
-            let result = if ds {
-                remote.serve_dspine(engine.as_mut())
+            let result = if let Some(kind) = kind {
+                remote.serve_blocks(engine.as_mut(), kind)
             } else {
                 remote.serve(engine.as_mut())
             };

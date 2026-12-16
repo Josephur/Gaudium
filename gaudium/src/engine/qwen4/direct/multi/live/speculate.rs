@@ -245,6 +245,9 @@ impl Device {
             return Err("stop between draft launches".into());
         }
         let r = s.s.run(&p.dag)?;
+        if let Some((_, draft)) = &mut s.counters {
+            draft.add(&r);
+        }
         if (r.mme_passthrough, r.mme_patched, r.mme_skipped) != (p.stock, 0, 0) {
             return Err(format!(
                 "draft dispatch reports {}/{}/{} expected {}",
