@@ -239,7 +239,10 @@ whether the request samples:
 | `T<tree>` | MTP draft tree (`--tree`) |
 | `<kind>:<K,...>` | another drafter kind with its widths |
 
-Qwen4 DFlash2 uses `df-ap` for adaptive greedy decoding and `0` for sampling.
+Qwen4 DFlash2 uses `df-ap` for adaptive greedy decoding. The
+[Direct DFlash2 worker](g2cfirm.md) also verifies ordinary sampled requests.
+A sampled request on the greedy-only path uses `0`. Constraints, penalties
+and log probabilities on the Direct DFlash2 worker also select `0`.
 When `--mme-buckets-v2` is active, the server limits the automatic draft widths
 to the [Wave row budget](g2cfirm.md#wave-mme-and-nic) for the configured lane count.
 With BF16 experts and `--parallel 16`, a three-token draft uses four rows

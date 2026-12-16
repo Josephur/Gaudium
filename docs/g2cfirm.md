@@ -466,12 +466,16 @@ matching BF16 DFlash2 checkpoint. To offer both paths, give the second
 model its own ID and repeat the per-ID options and `--q4-direct-model`.
 Only the ID with the draft checkpoint uses DFlash2.
 
-* Greedy requests can preview drafts with `gaudium_ghost`. The verifier
+* Greedy and sampled requests can preview drafts with `gaudium_ghost`. The verifier
   chooses 1, 3 or 7 proposals per step. The worker commits only the
   matching prefix and the next target token, respecting EOS and the
   remaining output budget.
-* Sampling, host constraints and log probabilities use K=0. The worker
-  sends the current target logits row to the parent for each pick.
+* For [seeded sampling](measurements/qwen4-direct-sampling/README.md),
+  the parent picks from one verified target row at a time. Each pick
+  uses the same seed and position as K=0. A mismatch ends the block.
+  Only committed rows advance the lane and feed optional readouts.
+* Penalties, grammars, forced tokens and log probabilities use K=0.
+  Set `gaudium_method` to `"0"` to disable speculation explicitly.
   A DFlash2 ID uses batched prefill even at K=0. Prefix reuse is disabled
   for that ID because its drafter has an additional context ring.
 * Radar and probes are optional. A probe file for this ID overrides the

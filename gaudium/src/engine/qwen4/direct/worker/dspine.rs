@@ -140,7 +140,7 @@ impl Client {
                 "dspine"
             },
             draft_k: self.widths.clone(),
-            samples: self.kind == Kind::DSpine,
+            samples: true,
             tree: None,
             drafter_matrix: Some(if self.fp8 {
                 SynDataType::Fp8_143
@@ -443,9 +443,7 @@ impl Remote {
                 t.set_base(base)
             }
             let pin = w.recv()?;
-            if (!matches!(pin, 0 | u64::MAX) && !kind.supports(pin))
-                || (kind == Kind::DFlash2 && rows && pin != 0)
-            {
+            if !matches!(pin, 0 | u64::MAX) && !kind.supports(pin) {
                 return Err(bad("invalid Direct block width"));
             }
             let images = recv_images(&mut w, engine.vision_spec(), prompt.len())?;
@@ -783,7 +781,10 @@ impl Client {
                 }
                 DONE if rejected.is_none() && picked.is_empty() => {
                     self.last = recv_report(w, &mut r, step)?;
-                    if self.kind == Kind::DFlash2 && (p.temperature > 0.0 || p.host_picked()) {
+                    if self.kind == Kind::DFlash2
+                        && pin == 0
+                        && (p.temperature > 0.0 || p.host_picked())
+                    {
                         r.method = format!("K=0 BF16 Direct-SCAL host T={:.2}", p.temperature);
                     }
                     if progress.is_some_and(|(_, cached)| r.reused_tokens != cached as u64) {
@@ -815,16 +816,21 @@ fn q4_needs_row(p: &GenParams) -> bool {
     p.temperature > 0. || p.host_picked() || p.logprobs.is_some() || p.force_tokens.is_some()
 }
 
-// TODO(rusty-bends-overhaul): Qwen4 has a greedy verifier. All other
-// readouts consume one full target row in the parent at the input position.
+// TODO(rusty-bends-overhaul): ordinary seeded sampling can verify a block
+// in order. Never advance grammar, penalties or forced-token state past a pick.
 fn dflash_widths(prompt: &[i32], p: &GenParams) -> Result<(Vec<u64>, usize), String> {
     if p.sample_check || matches!((p.spec_k, p.force_draft_k), (Some(x), Some(y)) if x != y) {
         return Err("unsupported sample check or conflicting Direct DFlash2 widths".into());
     }
     let pin = p.force_draft_k.or(p.spec_k);
-    let plain = q4_needs_row(p) || p.non_speculative || p.k0_plain || pin == Some(0);
+    let plain = p.host_picked()
+        || p.logprobs.is_some()
+        || p.force_tokens.is_some()
+        || p.non_speculative
+        || p.k0_plain
+        || pin == Some(0);
     if pin.is_some_and(|k| k != 0 && (plain || !Kind::DFlash2.supports(k))) {
-        return Err("Direct DFlash2 needs a greedy request at K=1, 3 or 7".into());
+        return Err("Direct DFlash2 needs an unconstrained request at K=1, 3 or 7".into());
     }
     let mut base = p.clone();
     base.ghost = None;
@@ -846,7 +852,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dflash_admission_keeps_every_parent_pick_on_k0() {
+    fn dflash_admission_verifies_sampling_but_keeps_constraints_on_k0() {
         let mut p = GenParams::default();
         assert_eq!(dflash_widths(&[3], &p).unwrap().0, [1, 3, 7]);
         for k in [1, 3, 7] {
@@ -859,8 +865,17 @@ mod tests {
             assert!(!Kind::DFlash2.valid_block(1, k, k, k + 2));
         }
         p.temperature = 0.6;
-        assert!(dflash_widths(&[3], &p).is_err());
+        assert!(q4_needs_row(&p));
+        assert_eq!(dflash_widths(&[3], &p).unwrap().0, [7]);
         p.spec_k = None;
+        assert_eq!(dflash_widths(&[3], &p).unwrap().0, [1, 3, 7]);
+        p.non_speculative = true;
+        assert!(dflash_widths(&[3], &p).unwrap().0.is_empty());
+        p.non_speculative = false;
+        p.spec_k = Some(0);
+        assert!(dflash_widths(&[3], &p).unwrap().0.is_empty());
+        p.spec_k = None;
+        p.force_tokens = Some(vec![4]);
         assert!(dflash_widths(&[3], &p).unwrap().0.is_empty());
         p.temperature = 0.;
         p.force_tokens = Some(vec![5]);

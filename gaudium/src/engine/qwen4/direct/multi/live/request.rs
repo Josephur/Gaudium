@@ -55,6 +55,43 @@ fn logits_row(logits: Span, t: usize, row: usize) -> Result<Span> {
     Ok(logits.subspan(row as u64 * bytes, bytes)?)
 }
 
+impl Reply {
+    fn replace(&mut self, row: usize, id: i32) {
+        self.repicked |= self.tokens[row] != id;
+        self.tokens[row] = id;
+    }
+
+    // TODO(rusty-bends-overhaul): request exactly one choice per commit.
+    // Row i+1 is valid only if the chosen token for row i matches its input.
+    // Stop before reading another row on a mismatch, EOS, budget or cancel.
+    fn verify(
+        &mut self,
+        block: &[i32],
+        mut choose: impl FnMut(usize, i32) -> Result<Option<(i32, bool)>>,
+    ) -> Result<usize> {
+        if self.tokens.len() != block.len()
+            || self.count == 0
+            || self.count > block.len()
+            || self.tokens[..self.count - 1] != block[1..self.count]
+        {
+            return Err("invalid DFlash2 verify prefix".into());
+        }
+        let mut n = 0;
+        for i in 0..block.len() {
+            let Some((id, stop)) = choose(i, self.tokens[i])? else {
+                break;
+            };
+            self.replace(i, id);
+            n += 1;
+            if stop || block.get(n) != Some(&id) {
+                break;
+            }
+        }
+        self.count = n;
+        Ok(n)
+    }
+}
+
 impl Session<'_, '_> {
     fn pick(
         &mut self,
@@ -108,18 +145,23 @@ impl Resident<'_, '_> {
         mut token: impl FnMut(i32) -> std::result::Result<(), String>,
     ) -> Result<GenReport> {
         let s = &mut self.session;
+        let host = remote.is_some_and(Remote::needs_row);
         let mut report = GenReport {
             prompt_tokens: prompt.len(),
             method: if k == 0 {
-                if remote.is_some_and(Remote::needs_row) {
+                if host {
                     "K=0 BF16 Direct-SCAL host readout".into()
                 } else {
                     "K=0 BF16 Direct-SCAL greedy".into()
                 }
-            } else if adaptive {
-                "dflash2 K=1,3,7 BF16 Direct-SCAL greedy".into()
             } else {
-                format!("dflash2 K={k} BF16 Direct-SCAL greedy")
+                let mode = if host { "sampled" } else { "greedy" };
+                let widths = if adaptive {
+                    "1,3,7".to_owned()
+                } else {
+                    k.to_string()
+                };
+                format!("dflash2 K={widths} BF16 Direct-SCAL {mode}")
             },
             ..GenReport::default()
         };
@@ -151,7 +193,7 @@ impl Resident<'_, '_> {
             }
             let (input, n) = prompt_block(prompt, lane.pos)?;
             let last = lane.pos + n == prompt.len();
-            let r = s.step(&lane, &input)?;
+            let mut r = s.step(&lane, &input)?;
             let committed = lane.pos + n;
             s.live.prefill_progress(committed as u64);
             if cancelled() || progress(committed)? {
@@ -163,6 +205,7 @@ impl Resident<'_, '_> {
             } else {
                 r.tokens[n - 1]
             };
+            r.replace(n - 1, anchor);
             if k > 0
                 && (!last
                     || (budget.remaining() > 1
@@ -231,7 +274,7 @@ impl Resident<'_, '_> {
                 report.stopped_by_cancel = true;
                 break;
             }
-            let r = match ready.take() {
+            let mut r = match ready.take() {
                 Some(verified) => verified,
                 None => {
                     prepare(s, &lane, &mut next, &report, budget.remaining())?;
@@ -243,31 +286,20 @@ impl Resident<'_, '_> {
             };
             let block = next.as_slice();
             let t = block.len();
-            if r.count == 0 || r.count > t || r.tokens[..r.count - 1] != block[1..r.count] {
-                return Err("invalid DFlash2 verify prefix".into());
-            }
-            let mut n = 0;
-            for &id in &r.tokens[..r.count] {
+            let n = r.verify(block, |row, predicted| {
                 if cancelled() {
                     report.stopped_by_cancel = true;
-                    break;
+                    return Ok(None);
                 }
-                let id = if t == 1 {
-                    s.pick(remote, id, t, lane.odd, 0)?
-                } else {
-                    id
-                };
+                let id = s.pick(remote, predicted, t, lane.odd, row)?;
                 report.generated_tokens.push(id);
                 budget.record_emitted(1);
-                n += 1;
                 if remote.is_none() {
                     token(id)?;
                 }
                 report.stopped_by_eos = eos(params, self.spec, id);
-                if report.stopped_by_eos || budget.is_exhausted() {
-                    break;
-                }
-            }
+                Ok(Some((id, report.stopped_by_eos || budget.is_exhausted())))
+            })?;
             if n == 0 {
                 break;
             }
@@ -363,6 +395,67 @@ impl Resident<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sampling_can_shorten_or_extend_the_greedy_prefix_without_extra_draws() -> Result<()> {
+        for t in [1, 2, 4, 8] {
+            let block = (0..t as i32).collect::<Vec<_>>();
+            for greedy in 1..=t {
+                let mut tokens = (1..=t as i32).collect::<Vec<_>>();
+                tokens[greedy - 1] = 400;
+                for accepted in 1..=t {
+                    for limit in 1..=t {
+                        let mut reply = Reply {
+                            tokens: tokens.clone(),
+                            count: greedy,
+                            repicked: false,
+                        };
+                        let mut picks = Vec::new();
+                        let n = reply.verify(&block, |row, predicted| {
+                            assert_eq!(row, picks.len());
+                            assert_eq!(predicted, tokens[row]);
+                            let id = if row + 1 == accepted {
+                                500
+                            } else {
+                                block[row + 1]
+                            };
+                            picks.push(id);
+                            Ok(Some((id, row + 1 == limit)))
+                        })?;
+                        assert_eq!(n, accepted.min(limit));
+                        assert_eq!(reply.count, n);
+                        assert_eq!(reply.tokens[..n], picks);
+                        assert_eq!(reply.repicked, picks != tokens[..n]);
+                        assert_eq!(reply.tokens[..n - 1], block[1..n]);
+                        assert_eq!(reply.tokens[n..], tokens[n..]);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_or_invalid_target_never_consumes_the_next_pick() -> Result<()> {
+        let mut reply = Reply {
+            tokens: vec![20, 30, 40, 50],
+            count: 4,
+            repicked: false,
+        };
+        let block = [10, 20, 30, 40];
+        assert!(reply.verify(&block[..3], |_, _| unreachable!()).is_err());
+        assert!(reply
+            .verify(&[10, 20, 31, 40], |_, _| unreachable!())
+            .is_err());
+        let n = reply.verify(&block, |row, id| match row {
+            0 => Ok(Some((id, false))),
+            1 => Ok(None),
+            _ => unreachable!(),
+        })?;
+        assert_eq!(n, 1);
+        assert!(!reply.repicked);
+        Ok(())
+    }
+
     #[test]
     fn logit_rows_end_at_the_last_real_token() -> Result<()> {
         let h = Arena::hbm(0x1001_6000_0000_0000, 2 * VOCAB as u64 * 32)?.backing();

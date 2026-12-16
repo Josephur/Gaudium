@@ -19,7 +19,7 @@ impl Comparison {
         matches!(self, Self::Aliases(routes) if matches!(routes.get(id), Some(aliases::Route::DSpine { .. })))
     }
 
-    // A DFlash2 worker can preview a greedy verification block without
+    // A DFlash2 worker can preview a greedy or sampled block without
     // accepting a grammar or penalty inside that block.
     pub(super) fn preview_worker(&self, id: &str) -> bool {
         matches!(self, Self::Aliases(routes) if matches!(routes.get(id),
