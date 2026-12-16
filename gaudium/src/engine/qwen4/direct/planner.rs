@@ -2,12 +2,14 @@
 //! nodes whose predecessors have completed. Storage can be reused only after
 //! completing the last consuming level. No streams or physical buffers here.
 mod attention;
+mod rows;
 mod storage;
 use super::super::{graphs, is_q4_weight_or_table, ModelFamily, ModelSpec, KV_CHUNK};
 use super::resident::{GROUPS, LAYERS, WIDTH};
 use crate::synapse::ffi::SynDataType;
 use crate::synapse::graph::{GraphBuilder, NodeId, NodeIoView, TensorId, TensorView};
 pub use attention::Attention;
+pub use rows::{Dense, Layout, RowsBindings, RowsPlan, RING, WIDTHS};
 use g2cf_exec::arena::{Arena, Span, CACHE_LINE, SRAM_BYTES};
 use g2cf_mme_desc::{Bf16Matrix, Gemm, K, N};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -300,6 +302,7 @@ fn lifetimes<'a>(
     nodes: &[NodeIoView<'a>],
     order: &Schedule,
     links: &Links,
+    tensor_limit: u64,
 ) -> Result<Vec<Block<'a>>> {
     let mut uses = BTreeMap::new();
     for (i, node) in nodes.iter().enumerate() {
@@ -310,7 +313,7 @@ fn lifetimes<'a>(
             .chain(&node.outputs)
             .filter(|t| !t.persistent || matches!(t.name, "L1_ple_emb" | "logits"))
         {
-            if t.bytes == 0 || t.bytes > SRAM_BYTES {
+            if t.bytes == 0 || t.bytes > tensor_limit {
                 return Err(format!("invalid scratch tensor {}", t.name));
             }
             let x = uses.entry(t.id).or_insert((t.name, t.bytes, l, l));
@@ -529,7 +532,7 @@ fn compile(g: &GraphBuilder, resident: bool, token: bool) -> Result<DecodePlan> 
         order
     };
     let mut arena = Arena::sram(SRAM_BYTES).map_err(|e| e.to_string())?;
-    let mut blocks = lifetimes(&nodes, &order, &links)?;
+    let mut blocks = lifetimes(&nodes, &order, &links, SRAM_BYTES)?;
     let mut scratch_bytes = place(&mut blocks, arena.remaining())?;
     // The hot prefix is chosen against the per-group scratch in every layout.
     let reserve = scratch_bytes;

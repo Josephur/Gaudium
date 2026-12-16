@@ -123,5 +123,7 @@ pub(super) fn contract(guid: &str) -> Option<Program> {
     })
 }
 
+pub(super) mod rows;
+
 #[cfg(test)]
 mod tests;

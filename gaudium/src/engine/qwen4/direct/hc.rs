@@ -584,6 +584,8 @@ pub(super) fn run(
     Ok(())
 }
 
+pub(super) mod rows;
+
 #[cfg(test)]
 mod tests {
     use super::*;

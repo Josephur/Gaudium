@@ -12,8 +12,17 @@ pub struct Attention {
 
 impl Attention {
     pub(super) fn from_graph(node: &NodeIoView<'_>, shape: &Shape) -> Result<Option<Self>> {
+        Self::from_graph_rows(node, shape, 1)
+    }
+
+    /// The same three products when a step packs `rows` target rows.
+    pub(super) fn from_graph_rows(
+        node: &NodeIoView<'_>,
+        shape: &Shape,
+        rows: u64,
+    ) -> Result<Option<Self>> {
         let [a, b, c] = [&node.inputs[0], &node.inputs[1], &node.outputs[0]];
-        if !supported(shape)
+        if width(shape) != Some(rows)
             || a.persistent
             || c.persistent
             || b.persistent != (shape.batch == 1)
@@ -40,7 +49,7 @@ impl Attention {
     // TODO(rusty-bends-overhaul): Batch planes partition three disjoint tensors without a transpose copy or reduction split.
     pub(in super::super) fn bind(&self, buffers: [Span; 3]) -> Result<Vec<Fp32Gemm>> {
         let [a, b, c] = buffers;
-        if !supported(&self.shape)
+        if width(&self.shape).is_none()
             || buffers.map(|s| s.bytes()) != self.sizes()
             || a.overlaps(b)
             || a.overlaps(c)
@@ -80,12 +89,19 @@ impl Attention {
     }
 }
 
-fn supported(s: &Shape) -> bool {
-    s.output == "f32"
-        && matches!(
-            (s.batch, s.m, s.k, s.n, s.transpose_b),
-            (1, 4, 128, 1024, true) | (2, 8, 256, 2176, true) | (2, 8, 2176, 256, false)
-        )
+// TODO(rusty-bends-overhaul): Packed rows widen the indexer product in M and add
+// one plane per row and KV head to the gathered products. Each plane keeps the
+// one-row M, K and N.
+fn width(s: &Shape) -> Option<u64> {
+    if s.output != "f32" {
+        return None;
+    }
+    let rows = match (s.m, s.k, s.n, s.transpose_b) {
+        (m, 128, 1024, true) if s.batch == 1 && m.is_multiple_of(4) => m / 4,
+        (8, 256, 2176, true) | (8, 2176, 256, false) if s.batch.is_multiple_of(2) => s.batch / 2,
+        _ => return None,
+    };
+    super::WIDTHS.contains(&rows).then_some(rows)
 }
 
 impl Bindings<'_> {

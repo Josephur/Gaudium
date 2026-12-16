@@ -1135,7 +1135,12 @@ fn print_usage() {
          \x20                       observatory. With no taps, just verify the profile.\n\
          \x20                       Without a profile, use stock NICs.\n\
          \x20 --q4-direct <H6>      Experimental --generate or --serve on Linux x86-64. Qwen4 BF16,\n\
-         \x20                       K=0 text, one lane, --max-ctx 4096 (3968 usable tokens).\n\
+         \x20                       text, one lane, --max-ctx 4096 (3968 usable tokens). Default K=0.\n\
+         \x20                       Greedy --generate also supports --spec dflash2 --draft-model DIR\n\
+         \x20                       with --q4-direct-g2r1 reports and --q4-direct-plan token.\n\
+         \x20                       DFlash2 picks K=1, 3 or 7 per step. Pin one with --draft-k.\n\
+         \x20                       Use --compare-k0 to check IDs. DFlash2 requires prefix caching,\n\
+         \x20                       NIC taps, captures and profiling to be disabled.\n\
          \x20                       Greedy uses the card argmax. Positive temperatures use the\n\
          \x20                       host sampler with --seed, --top-k, --top-p and --min-p.\n\
          \x20                       Requires gaudi-card, verified H6 and the Compact MME SCAL patch.\n\
@@ -1968,6 +1973,24 @@ fn check_direct_options(
     ctx: u64,
 ) -> Result<(), String> {
     let direct = flags.contains(&"--q4-direct");
+    let verify = direct && flags.contains(&"--spec");
+    if verify {
+        if !flags.contains(&"--draft-model") {
+            return Err("Direct Qwen4 speculation needs --spec dflash2 --draft-model DIR".into());
+        }
+        let incompatible = flags.iter().any(|f| {
+            matches!(
+                *f,
+                "--q4-direct-nic" | "--prefix-cache" | "--q4-save-prefill"
+                    | "--q4-resume-prefill" | "--q4-save-readout" | "--profile-steps"
+                    | "--force-tokens-file" | "--sample-check" | "--sampling"
+                    | "--top-k" | "--top-p" | "--min-p"
+            )
+        });
+        if temperature != 0.0 || incompatible {
+            return Err("Direct DFlash2 requires standalone greedy generation without captures, taps or a prefix cache".into());
+        }
+    }
     let save = flags.contains(&"--q4-save-prefill");
     let resume = flags.contains(&"--q4-resume-prefill");
     let steps = flags.contains(&"--q4-step-prefill");
@@ -1982,6 +2005,7 @@ fn check_direct_options(
     }
     for &name in flags {
         match name {
+            "--spec" | "--draft-model" | "--draft-k" | "--compare-k0" if verify => {}
             "--q4-direct-g2r1" | "--q4-direct-plan" | "--q4-direct-nic" | "--q4-save-readout" if direct => {}
             "--prefix-cache" if direct && !save && !resume && !flags.contains(&"--q4-save-readout") => {}
             "--seed" if direct || save || resume || steps => {}
@@ -2715,6 +2739,9 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
         }
         if resume_prefill.is_some() && profile_windows.iter().any(|w| w.prefill) {
             return Err("restored prefixes have no prefill steps to profile".into());
+        }
+        if direct_h6.is_some() && spec_method.as_deref().is_some_and(|m| m != "dflash2") {
+            return Err("Direct Qwen4 speculation supports only --spec dflash2".into());
         }
         check_direct_options(&generation_flags, params.temperature, precision, max_ctx)?;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -6151,6 +6178,21 @@ mod tests {
         let save = "--q4-save-prefill";
         let resume = "--q4-resume-prefill";
         let direct = "--q4-direct";
+        let verify = [direct, "--spec", "--draft-model", "--draft-k", "--compare-k0"];
+        assert!(check(&verify, 0., Bf16, 4096).is_ok());
+        assert!(check(&verify, 0.25, Bf16, 4096).is_err());
+        assert!(check(&[direct, "--spec"], 0., Bf16, 4096).is_err());
+        for flag in ["--draft-model", "--draft-k", "--compare-k0"] {
+            assert!(check(&[direct, flag], 0., Bf16, 4096).is_err());
+        }
+        for flag in ["--prefix-cache", "--q4-direct-nic", "--q4-save-readout", "--image",
+            "--profile-steps", "--sampling", "--top-p", "--force-tokens-file"]
+        {
+            let mut disallowed = verify.to_vec();
+            disallowed.push(flag);
+            assert!(check(&disallowed, 0., Bf16, 4096).is_err(), "{flag}");
+        }
+
         let steps = "--q4-step-prefill";
         assert!(check(&[steps, save, "--seed"], 0., Bf16, 4096).is_ok());
         assert!(check(&[steps, "--sampling", "--cache-dir"], 0.7, Bf16, 4096).is_ok());

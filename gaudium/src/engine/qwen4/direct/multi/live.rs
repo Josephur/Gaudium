@@ -1,0 +1,481 @@
+mod confidence;
+mod request;
+mod reset;
+mod speculate;
+use super::super::planner::WIDTHS;
+use super::*;
+use crate::{
+    engine::{
+        mem_report::MemReport,
+        qwen4::{HostPle, KV_CHUNK},
+        qwen4_ple::PleContext,
+        ModelSpec,
+    },
+    live_report::LiveReporter,
+    safetensors::SafetensorsStore,
+};
+use g2cf_exec::{runtime::dag::DagConfig, tpc::H6_BYTES};
+use std::time::Instant;
+
+const VOCAB: usize = 248320;
+
+struct Pair<'a> {
+    plan: &'a RowsPlan,
+    bindings: RowsBindings<'a>,
+    programs: [PreparedDag; 2],
+    _storage: ResidentBuffer,
+    stock: u32,
+    widths: rows::Rows,
+}
+#[derive(Clone, Copy)]
+struct Buffers {
+    model: ResidentBuffer,
+    scratch: ResidentBuffer,
+    ids: ResidentBuffer,
+}
+impl Buffers {
+    fn owner(self, part: Span) -> Result<(ResidentBuffer, u64)> {
+        for s in [self.model, self.scratch, self.ids] {
+            if s.span().contains(part) {
+                return Ok((s, part.address() - s.address()));
+            }
+        }
+        Err("unowned tensor".into())
+    }
+    fn put(self, s: &mut DagSession, part: Span, bytes: &[u8]) -> Result<()> {
+        let (b, at) = self.owner(part)?;
+        if part.bytes() != bytes.len() as u64 {
+            return Err(format!(
+                "unexpected transfer length {} want {}",
+                bytes.len(),
+                part.bytes()
+            )
+            .into());
+        }
+        s.upload_range(b, at, bytes)
+    }
+    fn read(self, s: &mut DagSession, part: Span) -> Result<Vec<u8>> {
+        let (b, at) = self.owner(part)?;
+        s.download_range(b, at, part.bytes())
+    }
+}
+impl<'a> Pair<'a> {
+    fn build(
+        s: &mut DagSession,
+        lease: &Lease,
+        buf: Buffers,
+        p: &'a RowsPlan,
+        auth: &Auth<'_>,
+    ) -> Result<Self> {
+        let t = p.rows;
+        let width = rows::Rows::new(t.min(8).try_into()?)?;
+        let mut set = Active::new();
+        let storage = s.alloc_compact_routes(ROUTES)?;
+        let bind = || p.bind(buf.model.span(), buf.scratch.span());
+        let seq = Bound {
+            p,
+            b: bind()?,
+            odd: false,
+            id_lines: buf.ids.span().subspan(0, line_bytes(t))?,
+        }
+        .lower(storage.span())?;
+        let layout = window::pack(&seq.ops, auth)?;
+        let entries = window::entries(&layout, auth)?;
+        let mut slots = BTreeMap::new();
+        for (&name, k) in auth {
+            lease.verify()?;
+            let (handle, entry) = if let Some((index, entry)) = entries.get(name) {
+                let handle = if let Some(&h) = slots.get(index) {
+                    h
+                } else {
+                    let h = s.stage_kernel(entry)?;
+                    slots.insert(*index, h);
+                    h
+                };
+                (handle, entry)
+            } else {
+                (s.stage_kernel(k)?, k)
+            };
+            set.insert(name, (handle, entry));
+        }
+        let mut pairs = vec![];
+        let mut counts = None;
+        for odd in [false, true] {
+            lease.verify()?;
+            let b = Bound {
+                p,
+                b: bind()?,
+                odd,
+                id_lines: buf.ids.span().subspan(0, line_bytes(t))?,
+            };
+            let seq = b.lower(storage.span())?;
+            let curr = (seq.stock, seq.published);
+            if counts.as_ref().is_some_and(|c| c != &curr) {
+                return Err("route offset drift".into());
+            }
+            counts = Some(curr);
+            // TODO(rusty-bends-overhaul): stock positions are cleared and checked
+            // before either parity can be selected or any kernel reaches hardware.
+            let clear = vec![0; storage.bytes() as usize];
+            s.upload(storage, &clear)?;
+            if s.download(storage)? != clear {
+                return Err("route init drift".into());
+            }
+            let mut mandatory = edges(&seq.ops);
+            // TODO(rusty-bends-overhaul): use only validated, declared data edges
+            // for pure operations. Keep each route publication, gather, train,
+            // partial activation and reduction under its original controls.
+            for (i, deps) in mandatory.iter_mut().enumerate() {
+                if !seq.labels[i].contains("_mw_")
+                    && !deps.iter().any(|&j| seq.labels[j].contains("_mw_"))
+                {
+                    deps.clear();
+                }
+            }
+            let dag = s
+                .prepare_tiled_mixed_pipeline(|binder| {
+                    let operations = seq
+                        .ops
+                        .iter()
+                        .zip(mandatory)
+                        .enumerate()
+                        .map(|(i, (op, after))| {
+                            Ok(Node {
+                                op: op
+                                    .bind(binder, &set)
+                                    .map_err(|e| format!("node {i}: {e}"))?,
+                                after,
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let nodes = binder.with_tiled_dependencies(operations)?;
+                    Ok(nodes)
+                })
+                .map_err(|e| format!("prepare T{t} odd={odd}: {e}"))?;
+            let wins = dag.window_increments();
+            if !dag.uses_compact_mme()
+                || wins.is_empty()
+                || wins.iter().any(|&n| n == 0 || n >= 128)
+                || wins.iter().sum::<u32>() != dag.increments()
+            {
+                return Err(format!("unexpected completion plan T{t}: {wins:?}").into());
+            }
+            s.verify_program(&dag)?;
+            pairs.push(dag);
+        }
+        let (stock, _) = counts.ok_or("no resident programs")?;
+        Ok(Self {
+            plan: p,
+            bindings: bind()?,
+            programs: pairs.try_into().map_err(|_| "missing program parity")?,
+            _storage: storage,
+            stock,
+            widths: width,
+        })
+    }
+    fn verify(&self, s: &mut DagSession) -> Result<()> {
+        for dag in &self.programs {
+            s.verify_program(dag)?;
+        }
+        Ok(())
+    }
+}
+struct Session<'s, 'p> {
+    live: &'s crate::live_report::LiveReporter,
+    s: &'s mut DagSession,
+    lease: &'s Lease,
+    buf: Buffers,
+    ple: &'s HostPle,
+    pairs: Vec<Pair<'p>>,
+}
+fn control(value: usize) -> Result<[u8; 4]> {
+    Ok(i32::try_from(value)?.to_le_bytes())
+}
+fn ids(data: &[i32]) -> Vec<u8> {
+    data.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+fn words(data: &[u8]) -> Result<Vec<i32>> {
+    let (a, b) = data.as_chunks::<4>();
+    if !b.is_empty() {
+        return Err("truncated word data".into());
+    }
+    Ok(a.iter().copied().map(i32::from_le_bytes).collect())
+}
+#[derive(Debug)]
+struct Reply {
+    tokens: Vec<i32>,
+    count: usize,
+}
+struct Lane {
+    pos: usize,
+    odd: bool,
+    prev: usize,
+    slot: usize,
+    ctx: PleContext,
+}
+impl Lane {
+    // TODO(rusty-bends-overhaul): only committed inputs advance PLE and
+    // cursor. The previous step's row, never the proposal width, selects state.
+    fn advance(&mut self, t: &[i32], count: usize) -> Result<()> {
+        if count == 0
+            || count > t.len()
+            || self
+                .pos
+                .checked_add(count)
+                .is_none_or(|p| p > KV_CHUNK as usize)
+        {
+            return Err("invalid committed prefix".into());
+        }
+        self.ctx.advance(&t[..count]);
+        self.pos += count;
+        self.slot = count - 1;
+        self.prev = t.len();
+        self.odd = !self.odd;
+        Ok(())
+    }
+}
+impl Session<'_, '_> {
+    fn verify(&mut self) -> Result<()> {
+        self.lease.verify()?;
+        if std::fs::read_to_string("/proc/self/maps")?.contains("libSynapse.so") {
+            return Err("Synapse mapped".into());
+        }
+        for p in &self.pairs {
+            p.verify(self.s)?;
+        }
+        Ok(())
+    }
+    fn step(&mut self, l: &Lane, input: &[i32]) -> Result<Reply> {
+        self.lease.verify()?;
+        if crate::signals::term_requested() {
+            return Err("stop requested between steps".into());
+        }
+        let t = input.len();
+        let pair = self
+            .pairs
+            .iter()
+            .find(|p| p.plan.rows == t as u64)
+            .ok_or("width unavailable")?;
+        if input.iter().any(|&i| !(0..248320).contains(&i))
+            || l.slot >= l.prev
+            || l.pos.checked_add(t).is_none_or(|v| v > 4096)
+        {
+            return Err("invalid state cursor or token".into());
+        }
+        let span = |n: &str| pair.bindings.tensor(n, l.odd);
+        let mut ple = vec![0; 4096 * t];
+        self.ple.tables[0]
+            .1
+            .lookup_bf16_bytes(&l.ctx, input, &mut ple)?;
+        super::super::finite(&[&ple])?;
+        self.buf.put(self.s, span("L1_ple_emb")?, &ple)?;
+        self.buf.put(self.s, span("ids")?, &ids(input))?;
+        if t > 1 {
+            let mut id_lines = vec![0; t * CACHE_LINE as usize];
+            for (line, id) in id_lines.chunks_exact_mut(CACHE_LINE as usize).zip(input) {
+                line[..4].copy_from_slice(&id.to_le_bytes());
+            }
+            self.s.upload_range(self.buf.ids, 0, &id_lines)?;
+        }
+        self.buf.put(self.s, span("cursor")?, &control(l.pos)?)?;
+        self.buf.put(self.s, span("a_in")?, &control(l.slot)?)?;
+        self.lease.verify()?;
+        let r = self.s.run(&pair.programs[usize::from(l.odd)])?;
+        if r.mme_passthrough != pair.stock
+            || !rows::counters(
+                pair.widths,
+                (LAYERS * t.div_ceil(8)) as u32,
+                r.mme_patched.into(),
+                r.mme_skipped.into(),
+            )
+        {
+            return Err(format!(
+                "T{t} step routing {}/{}/{} expected stock={}",
+                r.mme_patched, r.mme_skipped, r.mme_passthrough, pair.stock
+            )
+            .into());
+        }
+        self.lease.verify()?;
+        let tokens = words(&self.buf.read(self.s, span("tokens")?)?)?;
+        if tokens.len() != t || tokens.iter().any(|x| !(0..248320).contains(x)) {
+            return Err(format!("invalid row readout {tokens:?}").into());
+        }
+        let count = 1 + tokens
+            .iter()
+            .zip(&input[1..])
+            .take_while(|(a, b)| a == b)
+            .count();
+        Ok(Reply { tokens, count })
+    }
+}
+
+/// Host plans are immutable. All widths must use the same checkpoint
+/// layout before the owner is allowed to open the card.
+pub(in crate::engine::qwen4::direct) struct Setup {
+    plans: Vec<RowsPlan>,
+    libraries: Vec<Library>,
+    draft: speculate::Plans,
+    scratch: u64,
+    pub(in crate::engine::qwen4::direct) config: DagConfig,
+    pub(in crate::engine::qwen4::direct) report: MemReport,
+}
+impl Setup {
+    pub(in crate::engine::qwen4::direct) fn build(
+        spec: &ModelSpec,
+        pins: &Path,
+        dir: &Path,
+    ) -> Result<Self> {
+        use super::super::decode::{COMPACT, SETUP};
+        use crate::verified::HbmCat::*;
+        let plans = WIDTHS
+            .into_iter()
+            .map(|t| RowsPlan::build(spec, t))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let layout = &plans[0].layout;
+        let banks = packed::catalog(&plans[0])?;
+        for p in &plans[1..] {
+            if p.layout != *layout || packed::catalog(p)? != banks {
+                return Err("incompatible target layouts".into());
+            }
+        }
+        let libraries = plans
+            .iter()
+            .map(|p| proof(p, pins))
+            .collect::<Result<Vec<_>>>()?;
+        let draft = speculate::Plans::create(dir, pins, spec, &plans)?;
+        let [weights, state, temp] = draft.memory();
+        let scratch = plans
+            .iter()
+            .map(|p| p.scratch_bytes)
+            .max()
+            .ok_or("missing target widths")?;
+        let ids = line_bytes(super::super::planner::RING);
+        // TODO(rusty-bends-overhaul): reserved model, largest target step,
+        // draft and zero storage cover each allocation once, including page rounding.
+        let used = [
+            layout.bytes(),
+            scratch,
+            weights,
+            state,
+            temp,
+            ids,
+            reset::BYTES,
+        ]
+        .into_iter()
+        .try_fold(0u64, u64::checked_add)
+        .ok_or("Direct HBM overflow")?;
+        let hbm_bytes = used
+            .checked_add(4096)
+            .and_then(|b| b.checked_next_multiple_of(4096))
+            .ok_or("Direct alignment overflow")?;
+        let config = DagConfig {
+            hbm_bytes,
+            shared_bytes: 64 << 20,
+        }
+        .validate()?;
+        let mut report = MemReport::new();
+        for (cat, part, label, bytes) in [
+            (CatWeights, "target", "weights and tables", layout.weights),
+            (CatKv, "target", "attention caches", layout.kv),
+            (CatCheckpoints, "target", "replay state", layout.recurrent),
+            (CatScratch, "target", "step I/O", layout.step_io),
+            (CatScratch, "target", "reusable activations", scratch),
+            (CatScratch, "target", "token and route staging", ids),
+            (CatWeights, "DFlash2", "weights and vocabulary", weights),
+            (CatCheckpoints, "DFlash2", "context and block state", state),
+            (CatScratch, "DFlash2", "activations and residual taps", temp),
+            (CatOther, "reset", "zero source", reset::BYTES),
+            (CatOther, "model", "page padding", config.hbm_bytes - used),
+            (
+                CatOther,
+                "SCAL",
+                "commands and kernels",
+                config.shared_bytes,
+            ),
+            (CatOther, "SCAL", "setup pages", SETUP),
+            (CatOther, "SCAL", "H6 coefficients", H6_BYTES),
+            (CatOther, "SCAL", "Compact tables", COMPACT),
+        ] {
+            report.add(cat, part, label, bytes)
+        }
+        report.set_source("SCAL", "Direct-SCAL DFlash2");
+        if !report.matches_plan(config.hbm_bytes + config.shared_bytes + SETUP + H6_BYTES + COMPACT)
+            || !report.unclassified().is_empty()
+        {
+            return Err("incomplete Direct DFlash2 memory plan".into());
+        }
+        Ok(Self {
+            plans,
+            libraries,
+            draft,
+            scratch,
+            config,
+            report,
+        })
+    }
+
+    pub(in crate::engine::qwen4::direct) fn load<'a, 'b>(
+        &'b self,
+        s: &'a mut DagSession,
+        lease: &'a Lease,
+        live: &'a LiveReporter,
+        ple: &'a HostPle,
+        store: &SafetensorsStore,
+        spec: &'a ModelSpec,
+    ) -> Result<Resident<'a, 'b>> {
+        lease.verify()?;
+        let cap = self.plans[0].layout.bytes();
+        if !s.has_compact_mme() || s.hbm_max_alloc() < cap {
+            return Err("Direct DFlash2 needs one contiguous model segment".into());
+        }
+        let buf = Buffers {
+            model: s.alloc_hbm(cap)?,
+            scratch: s.alloc_hbm(self.scratch)?,
+            ids: s.alloc_hbm(line_bytes(super::super::planner::RING))?,
+        };
+        let mut pairs = vec![];
+        for (p, lib) in self.plans.iter().zip(&self.libraries) {
+            let auth = lib.authenticate(rows::Rows::new(p.rows.min(8).try_into()?)?)?;
+            pairs.push(Pair::build(s, lease, buf, p, &auth)?);
+        }
+        let mut session = Session {
+            live,
+            s,
+            lease,
+            buf,
+            ple,
+            pairs,
+        };
+        let draft = self.draft.prepare(&mut session)?;
+        session.verify()?;
+        packed::upload(
+            &self.plans[0],
+            &session.pairs[0].bindings,
+            store,
+            spec,
+            session.s,
+            buf.model,
+            lease,
+            live,
+        )?;
+        live.set_notes("loading DFlash2 weights");
+        self.draft.load(&mut session, &draft, spec, store)?;
+        let model = Resident {
+            session,
+            draft,
+            spec,
+        };
+        Ok(model)
+    }
+}
+pub(in crate::engine::qwen4::direct) struct Resident<'a, 'b> {
+    session: Session<'a, 'b>,
+    draft: speculate::Device,
+    spec: &'a ModelSpec,
+}
+impl Resident<'_, '_> {
+    pub(in crate::engine::qwen4::direct) fn verify(&mut self) -> Result<()> {
+        self.session.verify()?;
+        self.draft.verify(&mut self.session)
+    }
+}
