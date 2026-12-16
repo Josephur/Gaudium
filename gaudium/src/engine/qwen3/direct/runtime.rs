@@ -1253,7 +1253,7 @@ impl Runner<'_> {
                         self.lease.verify()?;
                         let delivery = h.stage(self.layout, self.s, pos, t, committed, odd)?;
                         if remote.is_some()
-                            && delivery.probes()
+                            && delivery.pending()
                             && !report.stopped_by_eos
                             && !report.stopped_by_cancel
                             && first_output + outputs.len() < r.max_new

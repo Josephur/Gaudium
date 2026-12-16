@@ -108,3 +108,56 @@ matched across builds on 6,720 generated token positions, all 3,792 probe
 rows, Radar values, draft previews and committed counts. The Qwen4 check
 included 2,748 expert-route samples. Qwen3.8 compared 1,896 FP8 and
 1,800 BF16 activation summaries. No device resets occurred.
+
+## Overlapping Radar scoring
+
+Only the summary update needs live keys. Once that finishes, the NIC
+can score a private query against the summary and then read the hidden
+rows. Both copies fit side by side in the existing workspace at these
+widths. Their reads can proceed during one successor step. A size check
+keeps the sequential path for larger combined inputs. Image, model,
+context, sampling settings, precision and memory are unchanged.
+
+This second experiment used the six prompts above. The control ran the
+probes alongside decode and scored Radar first (`0ac5f736`). The candidate
+overlapped both readouts. Each build ran twice. We paired the runs by
+prompt, pass and position, using saved controls collected before the
+candidate runs. Independent runs with both features off help bound timing
+drift. Percentages are medians of the paired changes in throughput.
+The last two columns sum step time outside target and draft submissions
+over each reply, then take the median.
+
+| Model | Faster replies | Decode gain | Client gain | Decode change with both off | Control ms | Both overlapped ms |
+|---|---:|---:|---:|---:|---:|---:|
+| Qwen4 BF16 | 24/24 | +4.77% | +2.82% | +0.01% | 35.25 | 21.67 |
+| Qwen3.8 FP8 | 24/24 | +6.95% | +5.15% | +0.00% | 33.10 | 14.83 |
+| Qwen3.8 BF16 | 24/24 | +5.05% | +3.77% | -0.01% | 34.48 | 17.95 |
+
+The table below includes the K=0 warmup controls and uses the same
+units and logical traffic estimates as the first experiment.
+
+| Model | Readouts | Overlap | Decode tok/s | Wall tok/s | Client tok/s | ms/step | Emitted/step | TTFT ms | Prefill tok/s | Est. GB/s | % peak |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Qwen4 BF16 | On | Probes | 259.78 | 163.40 | 163.06 | 11.93 | 3.04 | 207.90 | 915 | 949 | 38.8% |
+| Qwen4 BF16 | On | Both | 272.21 | 167.85 | 167.49 | 11.37 | 3.04 | 207.81 | 916 | 996 | 40.6% |
+| Qwen4 BF16 | Off | Probes | 280.02 | 170.14 | 169.78 | 11.07 | 3.04 | 207.94 | 916 | 1018 | 41.5% |
+| Qwen4 BF16 | Off | Both | 280.10 | 170.16 | 169.79 | 11.07 | 3.04 | 207.88 | 916 | 1018 | 41.5% |
+| Qwen4 BF16 | K=0, on | Probes | 134.67 | 101.23 | 94.68 | 7.43 | 1.00 | 204.72 | 932 | 896 | 36.6% |
+| Qwen4 BF16 | K=0, on | Both | 138.50 | 101.84 | 94.94 | 7.22 | 1.00 | 205.33 | 928 | 921 | 37.6% |
+| Qwen3.8 FP8 | On | Probes | 281.64 | 218.41 | 217.90 | 20.79 | 5.86 | 67.91 | 3097 | 1419 | 57.9% |
+| Qwen3.8 FP8 | On | Both | 301.31 | 229.86 | 229.26 | 19.45 | 5.86 | 67.91 | 3097 | 1517 | 61.9% |
+| Qwen3.8 FP8 | Off | Probes | 314.75 | 237.86 | 236.66 | 18.62 | 5.86 | 67.90 | 3098 | 1584 | 64.7% |
+| Qwen3.8 FP8 | Off | Both | 314.66 | 237.91 | 236.68 | 18.62 | 5.86 | 67.88 | 3099 | 1584 | 64.7% |
+| Qwen3.8 FP8 | K=0, on | Probes | 66.63 | 63.84 | 62.61 | 15.01 | 1.00 | 67.62 | 3118 | 1795 | 73.3% |
+| Qwen3.8 FP8 | K=0, on | Both | 68.40 | 65.43 | 64.24 | 14.62 | 1.00 | 67.63 | 3121 | 1842 | 75.2% |
+| Qwen3.8 BF16 | On | Probes | 224.63 | 172.77 | 172.44 | 31.52 | 7.18 | 82.78 | 2512 | 1774 | 72.4% |
+| Qwen3.8 BF16 | On | Both | 235.98 | 179.28 | 178.90 | 30.21 | 7.18 | 82.79 | 2512 | 1851 | 75.5% |
+| Qwen3.8 BF16 | Off | Probes | 250.98 | 187.81 | 187.06 | 28.48 | 7.18 | 82.75 | 2512 | 1964 | 80.2% |
+| Qwen3.8 BF16 | Off | Both | 250.88 | 187.76 | 187.03 | 28.49 | 7.18 | 82.76 | 2512 | 1963 | 80.1% |
+| Qwen3.8 BF16 | K=0, on | Probes | 40.84 | 39.67 | 39.07 | 24.48 | 1.00 | 82.33 | 2527 | 2094 | 85.5% |
+| Qwen3.8 BF16 | K=0, on | Both | 41.47 | 40.26 | 39.68 | 24.12 | 1.00 | 82.36 | 2527 | 2126 | 86.8% |
+
+The two builds agreed on the 6,720 generated IDs per model and precision
+including warmups, all Radar scores, probe values, draft previews and
+committed counts. Active speculative step and acceptance totals matched
+the first experiment. All owners closed with unchanged reset counters.

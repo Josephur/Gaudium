@@ -2,8 +2,8 @@
 //!
 //! Every view is a named, drained tensor of the current step. A producer
 //! preserves the planes and the committed KV prefix through staging.
-//! The NIC reads live keys and reduces the staged query in that interval.
-//! Afterwards the probe reader owns a separate copy of the hidden rows.
+//! Only the summary update reads live keys. Scores and probes can use
+//! independent private row copies while the model computes the next step.
 //! The observer samples retained HBM asynchronously and drains at request end.
 pub(crate) mod profile;
 pub(crate) mod observer;
@@ -355,13 +355,25 @@ struct Workspace {
 impl Workspace {
     // TODO(rusty-bends-overhaul): The SDK checks both handles against the
     // active owner. The private plane is reused only after an acknowledgement.
-    fn stage(&self, session: &mut DagSession, (allocation, span): View) -> Result<u64, String> {
+    fn stage(
+        &self,
+        session: &mut DagSession,
+        (allocation, span): View,
+        at: u64,
+    ) -> Result<u64, String> {
         if !allocation.span().contains(span)
             || span.overlaps(self.buffer.span())
-            || span.bytes() > self.bytes
+            || !at.is_multiple_of(CACHE_LINE)
+            || at
+                .checked_add(span.bytes())
+                .is_none_or(|end| end > self.bytes)
         {
             return Err("unowned Direct NIC activation".into());
         }
+        let offset = self
+            .offset
+            .checked_add(at)
+            .ok_or("NIC stage offset overflow")?;
         let data = session
             .download_range(
                 allocation,
@@ -370,15 +382,64 @@ impl Workspace {
             )
             .map_err(|e| e.to_string())?;
         session
-            .upload_range(self.buffer, self.offset, &data)
+            .upload_range(self.buffer, offset, &data)
             .map_err(|e| e.to_string())?;
-        Ok(self.buffer.address() + self.offset)
+        Ok(self.buffer.address() + offset)
+    }
+}
+
+// TODO(rusty-bends-overhaul): Keep the private query immutable until Radar
+// acknowledges it. With very wide rows, finish scoring before reusing offset
+// zero for the hidden plane. No second reservation is needed.
+fn hidden_offset(capacity: u64, query: u64, hidden: u64) -> Option<u64> {
+    let start = query.checked_next_multiple_of(CACHE_LINE)?;
+    (start.checked_add(hidden)? <= capacity).then_some(start)
+}
+
+struct Query {
+    address: u64,
+    trows: u64,
+    first: u64,
+    need: u64,
+}
+
+impl Query {
+    fn score(
+        self,
+        link: &mut DirectLink,
+        frame: &Staged,
+        step: u64,
+        chunk_tokens: u64,
+    ) -> Result<Item, String> {
+        let (scores, exp, ack) = wire::radar_score(
+            &mut link.0,
+            self.address,
+            self.trows,
+            &frame.rows,
+            self.first + self.need,
+        )?;
+        let scores = scores
+            .get(self.first as usize..)
+            .filter(|r| r.len() == self.need as usize && !r.contains(&i32::MIN))
+            .ok_or("incomplete Direct NIC scores")?
+            .to_vec();
+        Ok(Item::Radar(RadarFrame {
+            step,
+            gen_from: frame.gen_from,
+            gen_to: frame.gen_to,
+            chunk_tokens,
+            scores,
+            exp,
+            core_us: core_us(ack.value)?,
+        }))
     }
 }
 
 struct Staged {
     frames: Vec<Item>,
-    probe: Option<(u64, Vec<u32>)>,
+    query: Option<Query>,
+    rows: Vec<u32>,
+    probe: Option<u64>,
     base: u64,
     gen_from: u64,
     gen_to: u64,
@@ -395,8 +456,10 @@ pub(crate) struct Delivery<'a> {
 }
 
 impl Delivery<'_> {
-    pub(crate) fn probes(&self) -> bool {
-        self.staged.as_ref().is_some_and(|s| s.probe.is_some())
+    pub(crate) fn pending(&self) -> bool {
+        self.staged
+            .as_ref()
+            .is_some_and(|s| s.query.is_some() || s.probe.is_some())
     }
 
     pub(crate) fn observer(&mut self) -> Option<&mut observer::Observer> {
@@ -513,9 +576,9 @@ impl DirectTaps {
         why
     }
 
-    // TODO(rusty-bends-overhaul): all reads of the key cache and query
-    // are acknowledged before returning. The borrowed owner prevents a
-    // second staging write until the probe reader has settled or retired.
+    // TODO(rusty-bends-overhaul): all live KV reads finish here. The borrowed
+    // owner pins the summary table and both private planes until all pending
+    // readers have acknowledged or the session has been retired.
     pub(crate) fn stage(
         &mut self,
         session: &mut DagSession,
@@ -525,16 +588,28 @@ impl DirectTaps {
             return Err("Direct NIC taps retired after failure".into());
         }
         let lane = step.lane;
-        let staged = self.collect(session, step).map_err(|why| self.retire(lane, why))?;
-        Ok(Delivery { owner: self, lane, staged })
+        let staged = self
+            .collect(session, step)
+            .map_err(|why| self.retire(lane, why))?;
+        Ok(Delivery {
+            owner: self,
+            lane,
+            staged,
+        })
     }
 
-    fn collect(&mut self, session: &mut DagSession, s: DirectStep<'_>) -> Result<Option<Staged>, String> {
+    fn collect(
+        &mut self,
+        session: &mut DagSession,
+        s: DirectStep<'_>,
+    ) -> Result<Option<Staged>, String> {
         let lane = self
             .lanes
             .get_mut(s.lane)
             .ok_or("invalid Direct NIC lane")?;
-        let Some(tap) = &lane.tap else { return Ok(None) };
+        let Some(tap) = &lane.tap else {
+            return Ok(None);
+        };
         validate_rows(s.trows, s.rows, lane.valid, s.valid, self.max_ctx)?;
         check_plane(s.query, self.layout.query_row, s.trows, &self.keys)?;
         check_plane(s.hidden, self.layout.hidden_row, s.trows, &self.keys)?;
@@ -550,7 +625,17 @@ impl DirectTaps {
         let gen_to = gen_from
             .checked_add(s.rows.len() as u64)
             .ok_or("Direct NIC token count overflow")?;
-        let mut pending = Vec::with_capacity(2);
+        let mut pending = Staged {
+            frames: Vec::with_capacity(2),
+            query: None,
+            probe: None,
+            rows: s.rows.to_vec(),
+            base,
+            gen_from,
+            gen_to,
+            valid: s.valid,
+        };
+        let mut hidden_at = 0;
         if let (Some((link, geo)), Some(query)) = (&mut self.radar, s.query) {
             let need = v::rd_ready(s.valid, geo.chunk_tokens);
             let per = geo.per_lane();
@@ -558,7 +643,11 @@ impl DirectTaps {
                 return Err("short Direct NIC summary table".into());
             }
             if need > 0 {
-                let addr = self.workspace.as_ref().ok_or("missing Direct NIC workspace")?.stage(session, query)?;
+                let workspace = self
+                    .workspace
+                    .as_ref()
+                    .ok_or("missing Direct NIC workspace")?;
+                let addr = workspace.stage(session, query, 0)?;
                 if lane.summarised == 0 {
                     // Let the SDK verify the session ID of the complete HBM
                     // handle before giving the NIC any of its key addresses.
@@ -582,38 +671,53 @@ impl DirectTaps {
                 }
                 lane.summarised = need;
                 let first = v::rd_lane_chunk(s.lane as u64, per, 0);
-                let (scores, exp, ack) =
-                    wire::radar_score(&mut link.0, addr, s.trows, s.rows, first + need)?;
-                let scores = scores
-                    .get(first as usize..)
-                    .filter(|r| r.len() == need as usize && !r.contains(&i32::MIN))
-                    .ok_or("incomplete Direct NIC scores")?
-                    .to_vec();
-                pending.push(Item::Radar(RadarFrame {
-                    step: lane.step,
-                    gen_from,
-                    gen_to,
-                    chunk_tokens: geo.chunk_tokens,
-                    scores,
-                    exp,
-                    core_us: core_us(ack.value)?,
-                }));
+                let task = Query {
+                    address: addr,
+                    trows: s.trows,
+                    first,
+                    need,
+                };
+                let bytes = s.hidden.map_or(0, |(_, span)| span.bytes());
+                if let Some(at) = hidden_offset(workspace.bytes, query.1.bytes(), bytes) {
+                    hidden_at = at;
+                    pending.query = Some(task);
+                } else {
+                    let frame = task.score(link, &pending, lane.step, geo.chunk_tokens)?;
+                    pending.frames.push(frame);
+                }
             }
         }
-        let probe = if let (Some(_), Some(hidden)) = (&self.probes, s.hidden) {
-            let addr = self.workspace.as_ref().ok_or("missing Direct NIC workspace")?.stage(session, hidden)?;
-            Some((addr, s.rows.to_vec()))
-        } else {
-            None
-        };
-        Ok(Some(Staged { frames: pending, probe, base, gen_from, gen_to, valid: s.valid }))
+        if let (Some(_), Some(hidden)) = (&self.probes, s.hidden) {
+            pending.probe = Some(
+                self.workspace
+                    .as_ref()
+                    .ok_or("missing Direct NIC workspace")?
+                    .stage(session, hidden, hidden_at)?,
+            );
+        }
+        Ok(Some(pending))
     }
 
     fn publish(&mut self, index: usize, staged: Staged) -> Result<(), String> {
         let lane = &mut self.lanes[index];
         let tap = lane.tap.as_ref().ok_or("missing staged Direct tap")?;
-        let Staged { mut frames, probe, base, gen_from, gen_to, valid } = staged;
-        if let Some((addr, rows)) = probe {
+        let mut staged = staged;
+        if let Some(task) = staged.query.take() {
+            let (link, geo) = self.radar.as_mut().ok_or("missing staged Direct radar")?;
+            let frame = task.score(link, &staged, lane.step, geo.chunk_tokens)?;
+            staged.frames.push(frame);
+        }
+        let Staged {
+            mut frames,
+            rows,
+            probe,
+            base,
+            gen_from,
+            gen_to,
+            valid,
+            ..
+        } = staged;
+        if let Some(addr) = probe {
             let (link, setup, set) = self.probes.as_mut().ok_or("missing staged Direct probes")?;
             let (raw, ack) = setup.step(&mut link.0, addr, self.layout.hidden_row, &rows)?;
             let values = products(set, raw, rows.len())?;

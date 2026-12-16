@@ -421,14 +421,18 @@ python3 tools/nic_insight/check_stream.py --url "http://127.0.0.1:$PORT" \
   --model q4 --precision bf16 --lines 12 --max-tokens 16
 ```
 
-Radar and probes add synchronous work after decode drains.
 The first prediction comes from prefill. Each subsequent step reads the
 previous generated token. Radar needs a complete summary chunk and at
 least two chunks for visible heat variation. The NIC reads committed
-keys in place. The owner stages the retained query and hidden rows in
-private HBM until each command is acknowledged. On a failed request,
-the owner stops and waits for outstanding reads to settle before
-releasing the allocation. Keep the card lease until teardown finishes.
+keys in place before the owner can advance the cache. The owner keeps
+the query and hidden rows in private HBM until acknowledgment.
+
+The Direct server can [run Radar scoring and probe evaluation alongside
+the next step](measurements/direct-readouts/README.md#overlapping-radar-scoring).
+If both copies do not fit together, Radar finishes before the hidden
+rows reuse the space. On failure, the owner waits for outstanding reads
+to settle before releasing the allocation. Keep the card lease until
+teardown finishes.
 
 ### Serving a Direct alias alongside Wave
 
