@@ -1254,7 +1254,9 @@ impl CardQueue {
             "--lease",
             &lease,
             "--note",
-            "chat server: a request waits for the card",
+            // The queue tool keeps this note on the holder through loading,
+            // generation and idle periods. Its ticket already shows who waits.
+            "inference server",
         ]);
         // the grant itself is the first heartbeat: a server that dies before it renews is seen
         c.env("GAUDI_CARD_BEAT", "1");
@@ -1759,6 +1761,7 @@ esac
             fs::read_dir(d.join("queue")).unwrap().count() == 1
         });
         assert!(calls(&d).contains("--priority"), "{}", calls(&d));
+        assert!(calls(&d).contains("--note inference server "));
         // the tool works on the directory the server reads, whatever the environment says
         assert!(
             calls(&d).contains(&format!("[{}]", d.display())),
