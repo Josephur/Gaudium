@@ -1,5 +1,5 @@
 //! Only this process loads SCAL for the selected alias. Finish each
-//! handoff before the next pick, preview or readout. The DFlash2 worker
+//! handoff before the next pick, preview or readout. A decode worker
 //! may compute one successor while the previous probe copy is read.
 use super::*;
 use std::sync::MutexGuard;

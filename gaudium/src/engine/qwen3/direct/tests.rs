@@ -253,6 +253,36 @@ fn never_accept_after_first_disagreement() {
 }
 
 #[test]
+fn drained_successor_requires_the_exact_cursor_parity_and_width() {
+    for rows in [1, 8, 16] {
+        let allowed: &[u64] = if rows == 1 { &[] } else { &[7, 15] };
+        let other: &[u64] = if rows == 16 { &[7] } else { &[15] };
+        let end = 4096 - rows;
+        for odd in [false, true] {
+            let block = || runtime::VerifiedBlock {
+                pos: end,
+                odd,
+                inputs: vec![4; rows],
+                votes: vec![5; rows],
+            };
+            assert_eq!(
+                block().consume(end, odd, allowed).unwrap(),
+                (vec![4; rows], vec![5; rows])
+            );
+            assert!(block().consume(end, !odd, allowed).is_err());
+            assert!(block().consume(end - 1, odd, allowed).is_err());
+            assert!(block().consume(end, odd, other).is_err());
+            let mut short = block();
+            short.inputs.pop();
+            assert!(short.consume(end, odd, allowed).is_err());
+            let mut overflow = block();
+            overflow.pos += 1;
+            assert!(overflow.consume(end + 1, odd, allowed).is_err());
+        }
+    }
+}
+
+#[test]
 fn mixed_widths_reserve_the_last_rejected_suffix() {
     let mut p = GenParams {
         max_new: 16,

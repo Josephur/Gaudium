@@ -7,7 +7,7 @@ use crate::{
     engine::{
         insight::direct::{
             profile::{Release, NAME},
-            DirectPlan, DirectStep, DirectTaps, TapNames, VerifiedArcs, View,
+            Delivery, DirectPlan, DirectStep, DirectTaps, TapNames, VerifiedArcs, View,
         },
         qwen3::tap_model,
         qwen4::direct::device::Lease,
@@ -111,6 +111,11 @@ pub(super) fn observer_planes(l: &Layout, slab: Span) -> Result<Vec<Span>> {
 }
 
 pub(super) struct Hooks {
+    pub observer: Option<Observer>,
+    pub readouts: Readouts,
+}
+
+pub(super) struct Readouts {
     fields: Fields,
     inner: DirectTaps,
 }
@@ -138,19 +143,30 @@ impl Hooks {
         } else {
             None
         };
-        let inner = plan.bind(s, arcs, keys.as_slice(), source)?;
-        Ok(Self { fields, inner })
+        // Keep activation tickets on the target owner. The delivery thread
+        // only needs the staged rows and its own NIC links.
+        let mut inner = plan.bind(s, arcs, keys.as_slice(), source)?;
+        let observer = inner.observer.take();
+        Ok(Self {
+            observer,
+            readouts: Readouts { fields, inner },
+        })
     }
-    pub(super) fn observer(&mut self) -> Option<&mut Observer> {
-        self.inner.observer.as_mut()
+    pub(super) fn close(mut self) -> Result<()> {
+        self.readouts.inner.observer = self.observer;
+        self.readouts.inner.close()?;
+        Ok(())
     }
+}
+
+impl Readouts {
     pub(super) fn begin(&mut self, tap: Option<InsightTap>) -> Result<()> {
         self.inner.begin_request(0, tap)?;
         Ok(())
     }
     // TODO(rusty-bends-overhaul): publish just the committed input rows.
     // The final proposed suffix may be rejected or cut by the token limit.
-    pub(super) fn step(
+    pub(super) fn stage(
         &mut self,
         l: &Layout,
         s: &mut DagSession,
@@ -158,7 +174,7 @@ impl Hooks {
         t: u32,
         count: usize,
         odd: bool,
-    ) -> Result<()> {
+    ) -> Result<Delivery<'_>> {
         let (valid, rows) = committed(pos, t, count)?;
         let query = self
             .fields
@@ -174,7 +190,7 @@ impl Hooks {
         } else {
             None
         };
-        self.inner.step(
+        Ok(self.inner.stage(
             s,
             DirectStep {
                 lane: 0,
@@ -184,12 +200,7 @@ impl Hooks {
                 query,
                 hidden,
             },
-        )?;
-        Ok(())
-    }
-    pub(super) fn close(self) -> Result<()> {
-        self.inner.close()?;
-        Ok(())
+        )?)
     }
 }
 fn committed(pos: usize, t: u32, count: usize) -> Result<(u64, Vec<u32>)> {

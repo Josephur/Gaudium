@@ -3,6 +3,7 @@
 //! A private socket carries token IDs, prefill progress and requested readouts.
 //! DSpine workers can sample ordinary requests on the device.
 //! Wave never sees the child's image overrides. The worker cannot open HTTP.
+mod delivery;
 mod dspine;
 mod link;
 pub(crate) use dspine::{preflight_dspine, start_dspine};

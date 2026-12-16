@@ -84,7 +84,7 @@ pub(super) struct Runner<'a> {
     // (verified rows, parity) -> full and shortlisted proposal heads.
     readouts: BTreeMap<(u32, bool), DraftHeads>,
     images: Option<Images>,
-    hooks: Option<&'a mut nic::Hooks>,
+    observer: Option<&'a mut Observer>,
     reports: Option<[Reports; 2]>,
 }
 fn raw(xs: &[u32]) -> Vec<u8> {
@@ -95,17 +95,6 @@ impl Runner<'_> {
         self.reports.as_ref().map(|_| Instant::now())
     }
 
-    fn observer(&mut self) -> Option<&mut Observer> {
-        self.hooks.as_deref_mut().and_then(nic::Hooks::observer)
-    }
-
-    fn publish(&mut self, pos: usize, w: u32, count: usize, odd: bool) -> Result<()> {
-        if let Some(h) = self.hooks.as_mut() {
-            self.lease.verify()?;
-            h.step(self.layout, self.s, pos, w, count, odd)?;
-        }
-        Ok(())
-    }
     fn install_images(
         &mut self,
         model: &super::ModelSpec,
@@ -378,11 +367,11 @@ impl Runner<'_> {
             stats[0].upload += start.elapsed();
         }
         let bank = (w == 1 && self.layout.split_k0).then_some(odd);
-        if let Some(observer) = self.observer() {
+        if let Some(observer) = self.observer.as_deref_mut() {
             observer.invalidate(bank);
         }
         self.part(w, odd, RunPart::Target, pos)?;
-        if let Some(observer) = self.observer() {
+        if let Some(observer) = self.observer.as_deref_mut() {
             observer.sample(w, bank.unwrap_or(false));
         }
         let reading = self.measure();
@@ -752,6 +741,10 @@ pub(super) fn run(
                 s.free_command_pages()
             );
         }
+        let (observer, mut taps) = match hooks.as_mut() {
+            Some(h) => (h.observer.as_mut(), Some(&mut h.readouts)),
+            None => (None, None),
+        };
         let mut runner = Runner {
             live: &live,
             s: &mut s,
@@ -766,7 +759,7 @@ pub(super) fn run(
             clear,
             cache,
             images: None,
-            hooks: hooks.as_mut(),
+            observer,
             reports: None,
         };
         runner.verify()?;
@@ -789,7 +782,7 @@ pub(super) fn run(
             .send(Prepared {
                 profile: live.profile_handle(),
                 ledger,
-                tapped: runner.hooks.is_some(),
+                tapped: taps.is_some(),
             })
             .map_err(|_| "Direct load cancelled")?;
         for request in requests {
@@ -803,8 +796,8 @@ pub(super) fn run(
                     "DSpine"
                 },
             );
-            let result = runner.request(&load, host.as_mut(), request);
-            if let Some(observer) = runner.observer() {
+            let result = runner.request(&load, host.as_mut(), request, taps.as_deref_mut());
+            if let Some(observer) = runner.observer.as_deref_mut() {
                 observer.finish()?;
             }
             live.end_request_with(match &result {
@@ -853,6 +846,40 @@ pub(super) fn accept(ids: &[u32], predictions: &[u32]) -> Result<usize> {
         .take_while(|(a, b)| a == b)
         .count())
 }
+/// A fully drained target. Its rows have not been sampled or accepted yet.
+pub(super) struct VerifiedBlock {
+    pub pos: usize,
+    pub odd: bool,
+    pub inputs: Vec<u32>,
+    pub votes: Vec<u32>,
+}
+impl VerifiedBlock {
+    // TODO(rusty-bends-overhaul): the proposal and its drained verification
+    // move together to the next cursor and opposite step parity, exactly once.
+    pub(super) fn consume(
+        self,
+        pos: usize,
+        odd: bool,
+        widths: &[u64],
+    ) -> Result<(Vec<u32>, Vec<u32>)> {
+        let w = self.votes.len();
+        if self.pos != pos
+            || self.odd != odd
+            || self.inputs.len() != w
+            || !matches!(w, 1 | 8 | 16)
+            || (if widths.is_empty() {
+                w != 1
+            } else {
+                !widths.contains(&(w as u64 - 1))
+            })
+            || pos > MAX as usize - w
+        {
+            return Err("Direct successor does not match its verification".into());
+        }
+        Ok((self.inputs, self.votes))
+    }
+}
+
 fn stopped(flag: &std::sync::atomic::AtomicBool) -> bool {
     signals::term_requested() || flag.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -861,7 +888,13 @@ fn done(report: GenReport, vision: Option<VisionReport>) -> Event {
 }
 
 impl Runner<'_> {
-    fn request(&mut self, load: &Load, host: Option<&mut HostVision>, r: Request) -> Result<Event> {
+    fn request(
+        &mut self,
+        load: &Load,
+        host: Option<&mut HostVision>,
+        r: Request,
+        mut readouts: Option<&mut nic::Readouts>,
+    ) -> Result<Event> {
         use super::{readout::Readout, spec::WidthPolicy};
         let start = Instant::now();
         let p = &r.params;
@@ -896,10 +929,10 @@ impl Runner<'_> {
             report.stopped_by_cancel = cancelled();
             return Ok(done(report, vision));
         }
-        if let Some(t) = self.hooks.as_mut() {
+        if let Some(t) = readouts.as_mut() {
             t.begin(p.insight.clone())?
         }
-        if let Some(observer) = self.observer() {
+        if let Some(observer) = self.observer.as_deref_mut() {
             observer.begin(prompt);
             self.reports = Some(Default::default());
         }
@@ -974,6 +1007,29 @@ impl Runner<'_> {
         let mut tested = [0u64; 15];
         let mut accepted = [0u64; 15];
 
+        let choose = |owner: &mut Self,
+                      pos: usize,
+                      generated: usize,
+                      policy: &WidthPolicy|
+         -> Result<usize> {
+            if plain {
+                return Ok(1);
+            }
+            // The last drafter launch has drained, including on a restored prompt.
+            // Decide how many proposals to check before starting the next target step.
+            let room = KV_CHUNK - pos as u64;
+            let left = r.max_new.saturating_sub(generated);
+            let k = super::confidence::choose(&r.widths, room, left, |name, count| {
+                owner.lease.before_program()?;
+                owner.get(name, count)
+            })?
+            .unwrap_or_else(|| policy.choose(room));
+            if !r.widths.contains(&k) {
+                return Err("Direct width was not prepared".into());
+            }
+            Ok(k as usize + 1)
+        };
+        let mut ready: Option<VerifiedBlock> = None;
         let mut step_start = Instant::now();
         while report.generated_tokens.len() < r.max_new {
             if cancelled() {
@@ -982,26 +1038,24 @@ impl Runner<'_> {
             }
             let prefill = pos < prompt;
             let cached = prefill && report.reused_tokens == prompt as u64;
+            let drained = if let Some(block) = ready.take() {
+                if prefill {
+                    return Err("unexpected verification during prefill".into());
+                }
+                let (inputs, target) = block.consume(pos, odd, &r.widths)?;
+                next = inputs;
+                Some(target)
+            } else {
+                None
+            };
             let w = if cached {
                 1
             } else if prefill {
                 prompt_width(prompt - pos)
-            } else if plain {
-                1
+            } else if let Some(verified) = &drained {
+                verified.len()
             } else {
-                // The last drafter launch has drained, including on a restored prompt.
-                // Decide how many proposals to check before starting the next target step.
-                let room = KV_CHUNK - pos as u64;
-                let left = r.max_new.saturating_sub(report.generated_tokens.len());
-                let k = super::confidence::choose(&r.widths, room, left, |name, count| {
-                    self.lease.before_program()?;
-                    self.get(name, count)
-                })?
-                .unwrap_or_else(|| policy.choose(room));
-                if !r.widths.contains(&k) {
-                    return Err("Direct width was not prepared".into());
-                }
-                k as usize + 1
+                choose(self, pos, report.generated_tokens.len(), &policy)?
             };
             if prefill
                 && !cached
@@ -1034,7 +1088,7 @@ impl Runner<'_> {
                 ids[..w].copy_from_slice(&next[..w]);
             }
             let t = w as u32;
-            if !prefill && !plain {
+            if !prefill && !plain && drained.is_none() {
                 if let Some(c) = remote {
                     c.preview(&ids[..w])?;
                 } else if p.ghost.is_some() {
@@ -1076,6 +1130,8 @@ impl Runner<'_> {
                     }
                 }
                 ans
+            } else if let Some(verified) = drained {
+                verified
             } else {
                 self.launch(&ids[..w], pos as u32, odd, previous)?
             };
@@ -1091,6 +1147,8 @@ impl Runner<'_> {
                 }
             }
             let mut committed = if prefill { covered } else { 0 };
+            let mut pending = None;
+            let first_output = report.generated_tokens.len();
             let mut outputs = Vec::with_capacity(w);
             if !prefill || pos + covered == prompt {
                 let mut reading = self.measure();
@@ -1191,11 +1249,24 @@ impl Runner<'_> {
                     if !plain && committed > accept(&ids[..w], &votes)? {
                         return Err("accepted a rejected proposal".into());
                     }
-                    self.publish(pos, t, committed, odd)?;
+                    if let Some(h) = readouts.as_deref_mut() {
+                        self.lease.verify()?;
+                        let delivery = h.stage(self.layout, self.s, pos, t, committed, odd)?;
+                        if remote.is_some()
+                            && delivery.probes()
+                            && !report.stopped_by_eos
+                            && !report.stopped_by_cancel
+                            && first_output + outputs.len() < r.max_new
+                        {
+                            pending = Some(delivery);
+                        } else {
+                            delivery.finish()?;
+                        }
+                    }
                 }
                 if let Some(stats) = &mut self.reports {
                     let [target, draft] = std::mem::take(stats);
-                    if let Some(observer) = self.observer() {
+                    if let Some(observer) = self.observer.as_deref_mut() {
                         let (position, rows) = if prefill {
                             (0, prompt as u32)
                         } else {
@@ -1212,7 +1283,6 @@ impl Runner<'_> {
                         );
                     }
                 }
-                let first_output = report.generated_tokens.len();
                 for item in outputs {
                     if let (Some(lp), Some(tap)) = (item.probabilities, &p.logprobs) {
                         tap.push(lp)
@@ -1224,9 +1294,9 @@ impl Runner<'_> {
                             .map_err(|_| "Direct token receiver closed")?;
                     }
                 }
-                // The grouped readouts and committed tokens travel together,
-                // once per drain. The child never queues past a cancellation.
-                if let Some(c) = remote {
+                // Defer only a probe-backed block with a successor. Final
+                // frames and every prefill response stay synchronous.
+                if let Some(c) = remote.filter(|_| pending.is_none()) {
                     let drafted = if prefill { 0 } else { w as u64 - 1 };
                     if c.block(
                         &report.generated_tokens[first_output..],
@@ -1269,7 +1339,7 @@ impl Runner<'_> {
             {
                 break;
             }
-            if cancelled() {
+            if pending.is_none() && cancelled() {
                 report.stopped_by_cancel = true;
                 break;
             }
@@ -1280,30 +1350,70 @@ impl Runner<'_> {
             }
             let anchor = votes[committed - 1];
             let shortlist = !plain && use_shortlist(&r.prompt, &report.generated_tokens);
-            if prefill && !plain {
-                previous = 0;
-                self.put("tokens", &[anchor])?;
-                self.put("a_out", &[0])?;
-                self.put("cursor_out", &[pos as u32])?;
-                self.put("sp_rp_first", &[pos as u32])?;
-                next = self.next(None, odd, anchor, shortlist)?;
-            } else if plain {
-                next = vec![anchor];
-            } else {
-                previous = (committed - 1) as u32;
-                // Teacher-forced prefill and host sampling can override the
-                // graph's greedy accept. Replace the complete handoff before
-                // running the drafter. Replay uses step parity, not position.
-                if needs_logits || device_sample {
-                    let uploading = self.measure();
-                    self.put("tokens", &votes)?;
-                    self.put("a_out", &[previous])?;
-                    self.put("cursor_out", &[pos as u32])?;
-                    if let (Some(begin), Some(stats)) = (uploading, &mut self.reports) {
-                        stats[1].upload += begin.elapsed();
+            previous = if prefill { 0 } else { (committed - 1) as u32 };
+            let advance = |owner: &mut Self| -> Result<Vec<u32>> {
+                if prefill && !plain {
+                    owner.put("tokens", &[anchor])?;
+                    owner.put("a_out", &[0])?;
+                    owner.put("cursor_out", &[pos as u32])?;
+                    owner.put("sp_rp_first", &[pos as u32])?;
+                    owner.next(None, odd, anchor, shortlist)
+                } else if plain {
+                    Ok(vec![anchor])
+                } else {
+                    // Teacher-forced prefill and host sampling can override the
+                    // graph's greedy accept. Replace the complete handoff before
+                    // running the drafter. Replay uses step parity, not position.
+                    if needs_logits || device_sample {
+                        let uploading = owner.measure();
+                        owner.put("tokens", &votes)?;
+                        owner.put("a_out", &[previous])?;
+                        owner.put("cursor_out", &[pos as u32])?;
+                        if let (Some(begin), Some(stats)) = (uploading, &mut owner.reports) {
+                            stats[1].upload += begin.elapsed();
+                        }
                     }
+                    owner.next(Some(t), odd, anchor, shortlist)
                 }
-                next = self.next(Some(t), odd, anchor, shortlist)?;
+            };
+            if let Some(delivery) = pending {
+                let host = remote.ok_or("missing Direct readout owner")?;
+                let computed = host.while_delivering(
+                    delivery,
+                    &report.generated_tokens[first_output..],
+                    t as u64 - 1,
+                    p.insight.as_ref(),
+                    |preview| {
+                        if cancelled() {
+                            return Ok(None);
+                        }
+                        let mut inputs = advance(self)?;
+                        let width = choose(self, pos, report.generated_tokens.len(), &policy)?;
+                        if inputs.len() < width {
+                            return Err("short Direct proposal".into());
+                        }
+                        inputs.truncate(width);
+                        if width > 1 && preview.send(inputs.clone()).is_err() {
+                            return Ok(None);
+                        }
+                        // No socket access, token pick, acceptance or state
+                        // publication until the previous block has its ACK.
+                        let votes = self.launch(&inputs, pos as u32, !odd, previous)?;
+                        Ok(Some(VerifiedBlock {
+                            pos,
+                            odd: !odd,
+                            inputs,
+                            votes,
+                        }))
+                    },
+                )?;
+                ready = computed.flatten();
+                if ready.is_none() {
+                    report.stopped_by_cancel = true;
+                    break;
+                }
+            } else {
+                next = advance(self)?;
             }
             odd = !odd;
         }
