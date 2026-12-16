@@ -76,7 +76,22 @@ pub(super) fn estimate(
         // A fused call has several source nodes. Charge it only once.
         let part = &mut parts[*i];
         for j in range.clone() {
-            let us = cost(n.name, n.guid, part.calls[j].tiles());
+            // The native graph splits one 312 us group across 36
+            // operations. These weights affect queue ordering only.
+            let us = if n.guid == "gaudium_gdn_f32" && range.len() > 1 {
+                match &part.calls[j] {
+                    Call::Project(Operation::DenseF32(p)) => {
+                        if p.count() > 48 {
+                            12
+                        } else {
+                            5
+                        }
+                    }
+                    _ => 8,
+                }
+            } else {
+                cost(n.name, n.guid, part.calls[j].tiles())
+            };
             part.cost[j] = part.cost[j].max(us);
         }
     }
@@ -87,13 +102,25 @@ pub(in super::super) struct Stage(Section, Option<Section>);
 
 // TODO(rusty-bends-overhaul): both input streams retain their section order,
 // with exactly one full drain between writers of the same layer's state.
+#[cfg(test)]
 pub(in super::super) fn sections(
     g: &GraphBuilder,
-    mut v: Views<'_>,
+    v: Views<'_>,
     lib: &mut Library,
     dir: &Path,
 ) -> Result<Vec<Stage>> {
-    if v.t != ROWS as u32 || v.odd || v.shortlist {
+    let right = v.native;
+    paired(g, v, right, lib, dir)
+}
+
+pub(in super::super) fn paired(
+    g: &GraphBuilder,
+    mut v: Views<'_>,
+    right: Option<Span>,
+    lib: &mut Library,
+    dir: &Path,
+) -> Result<Vec<Stage>> {
+    if v.t != ROWS as u32 || v.odd || v.shortlist || (right.is_some() && v.native != right) {
         return Err("bad paired prompt views".into());
     }
     v.pair = true;
@@ -101,6 +128,7 @@ pub(in super::super) fn sections(
     // Only text-only requests can use this interleave.
     let lhs = lower(g, v, lib, dir, true)?;
     v.odd = true;
+    v.native = right;
     let rhs = lower(g, v, lib, dir, true)?;
     for p in [&lhs, &rhs] {
         if p.len() != GROUPS + 2 || p[0].name != "embed" || p[GROUPS + 1].name != "ctx_concat" {
@@ -282,7 +310,7 @@ fn interleave(b: &DagBinder<'_>, parts: [&Section; 2], lib: &Ready<'_>) -> Resul
     Ok(checked)
 }
 impl Stage {
-    // Only QK and PV use FP32 products in the paired target. The other
+    // Only QK and PV use Operation::Fp32 in the paired target. The other
     // stages, including both embeddings and the two draft context updates,
     // can use the same full-length program at every position.
     pub(in super::super) fn has_attention(&self) -> bool {

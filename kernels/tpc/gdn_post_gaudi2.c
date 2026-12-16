@@ -16,6 +16,12 @@
 #else
 #define GDN_Z_BASE GDN_QKV
 #endif
+// The Direct batch stores 64 rows for each head before the next head.
+#ifdef GDN_BATCHED
+#define POST_COORD(h, t) {0, (t) & 63, (h), (t) >> 6, 0}
+#else
+#define POST_COORD(h, t) {0, (h), (t), 0, 0}
+#endif
 // gaudium_gdn_post: gated RMSNorm per value head and re-layout to the bf16 {6144, T} row the out_proj GEMM reads.
 //   core[h] = rmsnorm(o[h]) * w * silu(z[h]),  z[h] = channels 10240 + 128h .. of qkvz
 //  in0 o f32 {128, 48, T}   in1 qkvz bf16 {16384, T}   in2 norm_w f32 {128}   out0 core bf16 {6144, T}   scalar: T, flags
@@ -74,7 +80,7 @@ void main(tensor o, tensor qkvz, tensor norm_w, tensor core, int T, int flags)
                 const int h = h0 + p;
 #pragma nounroll
                 for (int t = tb; t < te; ++t) {
-                    int5 oc = {0, h, t, 0, 0};
+                    int5 oc = POST_COORD(h, t);
                     float64 oa = v_f32_ld_tnsr_b(oc, o); oc[0] = 64; float64 ob = v_f32_ld_tnsr_b(oc, o);
                     float64 ss = REDUCE64(oa * oa + ob * ob, P8, P4, P2, P1);
                     RV[p * 16 + (t - tb)] = v_rsqrt_f32(ss * inv_n + eps);
@@ -82,7 +88,7 @@ void main(tensor o, tensor qkvz, tensor norm_w, tensor core, int T, int flags)
             }
 #pragma nounroll
             for (int t = tb; t < te; ++t) {
-                int5 oc0 = {0, h0, t, 0, 0};
+                int5 oc0 = POST_COORD(h0, t);
                 float64 oa0 = v_f32_ld_tnsr_b(oc0, o); oc0[0] = 64; float64 ob0 = v_f32_ld_tnsr_b(oc0, o);
                 float64 r0 = RV[t - tb];
                 int5 zc0 = {GDN_Z_BASE + 128 * h0, t, 0, 0, 0};
@@ -94,7 +100,7 @@ void main(tensor o, tensor qkvz, tensor norm_w, tensor core, int T, int flags)
             }
 #pragma nounroll
             for (int t = tb; t < te; ++t) {
-                int5 oc1 = {0, h1, t, 0, 0};
+                int5 oc1 = POST_COORD(h1, t);
                 float64 oa1 = v_f32_ld_tnsr_b(oc1, o); oc1[0] = 64; float64 ob1 = v_f32_ld_tnsr_b(oc1, o);
                 float64 r1 = RV[16 + (t - tb)];
                 int5 zc1 = {GDN_Z_BASE + 128 * h1, t, 0, 0, 0};
@@ -122,14 +128,14 @@ void main(tensor o, tensor qkvz, tensor norm_w, tensor core, int T, int flags)
         for (int tb = 0; tb < T; tb += 32) {
 #pragma nounroll
             for (int t = tb; t < tb + 32; ++t) {
-                int5 oc = {0, h, t, 0, 0};
+                int5 oc = POST_COORD(h, t);
                 float64 oa = v_f32_ld_tnsr_b(oc, o); oc[0] = 64; float64 ob = v_f32_ld_tnsr_b(oc, o);
                 float64 ss = REDUCE64(oa * oa + ob * ob, P8, P4, P2, P1);
                 RV[t - tb] = v_rsqrt_f32(ss * inv_n + eps);
             }
 #pragma nounroll
             for (int t = tb; t < tb + 32; ++t) {
-                int5 oc = {0, h, t, 0, 0};
+                int5 oc = POST_COORD(h, t);
                 float64 oa = v_f32_ld_tnsr_b(oc, o); oc[0] = 64; float64 ob = v_f32_ld_tnsr_b(oc, o);
                 float64 r = RV[t - tb];
                 int5 zc = {GDN_Z_BASE + 128 * h, t, 0, 0, 0};
@@ -149,7 +155,7 @@ void main(tensor o, tensor qkvz, tensor norm_w, tensor core, int T, int flags)
         for (int h = hb; h < he; ++h)
 #pragma nounroll
         for (int t = 0; t < T; ++t) {
-            int5 oc = {0, h, t, 0, 0};
+            int5 oc = POST_COORD(h, t);
             float64 oa = v_f32_ld_tnsr_b(oc, o); oc[0] = 64; float64 ob = v_f32_ld_tnsr_b(oc, o);
             float64 ss = REDUCE64(oa * oa + ob * ob, P8, P4, P2, P1);
             RV[(h - hb) * T + t] = v_rsqrt_f32(ss * inv_n + eps);
@@ -157,7 +163,7 @@ void main(tensor o, tensor qkvz, tensor norm_w, tensor core, int T, int flags)
         for (int h = hb; h < he; ++h)
 #pragma nounroll
         for (int t = 0; t < T; ++t) {
-            int5 oc = {0, h, t, 0, 0};
+            int5 oc = POST_COORD(h, t);
             float64 oa = v_f32_ld_tnsr_b(oc, o); oc[0] = 64; float64 ob = v_f32_ld_tnsr_b(oc, o);
             float64 r = RV[(h - hb) * T + t];
             int5 zc = {GDN_Z_BASE + 128 * h, t, 0, 0, 0};

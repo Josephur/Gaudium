@@ -185,7 +185,7 @@ fn check_local<'a>(start: usize, get: impl Fn(usize) -> &'a [usize]) -> Result<(
 }
 
 #[cfg(test)]
-pub(super) fn audit(section: &Section, lib: &Library, t: u32) -> Result<usize> {
+pub(super) fn audit(section: &Section, lib: &Library, t: u32, native: bool) -> Result<usize> {
     use Operand::{Input, Output};
     let order = section.order.inverse(section.len())?;
     let mut count = 0;
@@ -194,6 +194,48 @@ pub(super) fn audit(section: &Section, lib: &Library, t: u32) -> Result<usize> {
             continue;
         }
         let base = start + pat.len() - 5;
+        if native {
+            // Audit the actual input ranges even though the serial seven-node
+            // path has been replaced. chunk::validate also checks transitive
+            // dependencies after lowering to hardware operations.
+            let call =
+                |new: usize| &section.calls[order.iter().position(|&i| i == base + new).unwrap()];
+            let mut outputs = Vec::new();
+            for (i, n, kernel, file, input) in [
+                (1, QKV, 4, "gdn_batch_prep_gaudi2.o", 0),
+                (
+                    2,
+                    Z,
+                    5 + 20 + 4 * (t / 64) as usize,
+                    "gdn_batch_post_gaudi2.o",
+                    1,
+                ),
+            ] {
+                let Call::Project(Operation::Gemm(g)) = call(i) else {
+                    panic!("missing split projection")
+                };
+                assert_eq!(g.dimensions(), [t, HIDDEN, n]);
+                assert_eq!(g.tile_count(), tiles(t, n));
+                let [a, b, c] = g.matrix_spans();
+                let Call::Kernel(slot, args) = call(kernel) else {
+                    panic!("missing split consumer")
+                };
+                assert_eq!(lib.texts.programs[*slot].file, file);
+                let view = &args[input];
+                assert_eq!(view.size, [n, t, 1, 1, 1]);
+                assert_eq!((view.stride[0], view.stride[1]), (1, n));
+                assert_eq!((view.buffer.address(), view.buffer.bytes()), c);
+                outputs.push((a, b, c));
+            }
+            let [(a, b, c), (x, y, z)] = outputs.as_slice() else {
+                unreachable!()
+            };
+            assert_eq!(a, x);
+            assert_eq!(b.0 + b.1, y.0);
+            assert_eq!(c.0 + c.1, z.0);
+            count += 1;
+            continue;
+        }
         let mut reads = [const { Vec::new() }; 7];
         let mut writes = [const { Vec::new() }; 7];
         let mut after = [const { Vec::new() }; 7];

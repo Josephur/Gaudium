@@ -47,7 +47,44 @@ static inline float64 softplus(float64 x) {
 #define EXPA(a) EXPD(a)
 #define EXPG(g) ({ float64 _g = (g); v_f32_sel_less_f32_b(_g, -87.f, 0.f, EXPD(_g)); })
 #endif
-#ifdef CHUNK
+#ifdef GDN_BATCHED
+// The caller sets the slot to [0, valid]. Padding is an identity step.
+void main(tensor ba, tensor A_log, tensor dt_bias, tensor slot, tensor gb, int T)
+{
+    const int5 idx = get_index_space_offset();
+    const int5 isz = get_index_space_size();
+    int5 c = {0, 0, 0, 0, 0};
+    float64 A = v_f32_ld_tnsr_b(c, A_log);
+    float64 dtb = v_f32_ld_tnsr_b(c, dt_bias);
+    float64 negA = -EXPA(A);
+    int5 one = {1,0,0,0,0};
+    const int valid = s_i32_ld_g(gen_addr(one, slot));
+    for (int j = idx[0]; j < idx[0] + isz[0]; ++j) {
+        const int end = (j+1) * 64;
+#pragma nounroll
+        for (int t = j * 64; t < end; ++t) {
+            int5 bc = {0,t,0,0,0};
+            float64 be = 0.f;
+            if (t < valid && t < T) {
+                float128 f = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(bc, ba));
+                be = v_sigmoid_f32(f.v1);
+            }
+            bc[0] = 64;
+            v_f32_st_tnsr(bc, gb, be);
+        }
+        float64 G = 0.f;
+#pragma nounroll
+        for (int t = j * 64; t < end; ++t) {
+            int5 bc = {0,t,0,0,0};
+            if (t < valid && t < T) {
+                float128 f = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(bc, ba));
+                G = G + negA * softplus(f.v2 + dtb);
+            }
+            v_f32_st_tnsr(bc, gb, G);
+        }
+    }
+}
+#elif defined(CHUNK)
 // CHUNK variant (prefill on the MME): out0 gb f32 {128, Tp}, Tp = NCH*C >= T: lanes 0..63 = G[t] = sum of the
 // log decays g over the rows of t's chunk up to t (restarted every C rows), lanes 64..127 = beta[t]; pad rows t >= T get
 // G = G of the last real row of that chunk and beta = 0 (identity rows: they contribute nothing to the chunk).
