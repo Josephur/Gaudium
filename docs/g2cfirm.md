@@ -142,7 +142,8 @@ gaudium --generate --q4-direct "$H6" --q4-direct-g2r1 reports \
   --seed 0 --prompt-file "$PROMPT" --max-new 128 --dump-tokens
 ```
 
-The single token program uses one submission. With Reports, `windowed`
+The [single token program](measurements/qwen4-direct-token/README.md)
+uses one submission. With Reports, `windowed`
 and `tpc-trains` use `run_sequence_streamed`. Rows requested with
 `--profile-steps` use traced submissions. Check the unprofiled rows
 after the trace too. A sampled request reads the complete BF16 logits
