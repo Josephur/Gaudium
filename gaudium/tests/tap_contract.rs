@@ -311,11 +311,13 @@ fn every_live_engine_runs_the_shared_taps_or_is_pending() {
                 .expect("Direct DSpine transport");
             assert!(src.contains("runtime::run(") && src.contains("self.ready.tapped"));
             assert!(owner.contains("nic::Hooks::bind(") && owner.contains("nic::Hooks::close"));
-            assert!(owner.contains("t.begin(p.insight.clone())") && owner.contains("self.publish(pos, t, committed, odd)"));
+            assert!(owner.contains("t.begin(p.insight.clone())"));
+            assert!(owner.contains("h.stage(self.layout, self.s, pos, t, committed, odd)"));
+            assert!(owner.contains("delivery.finish()") && owner.contains("host.while_delivering("));
             assert!(nic.contains("DirectPlan::new(") && nic.contains("plan.bind("));
-            assert!(nic.contains("self.inner.begin_request(") && nic.contains("self.inner.step("));
+            assert!(nic.contains("self.inner.begin_request(") && nic.contains("self.inner.stage("));
             assert!(nic.contains("committed(pos, t, count)") && nic.contains("rows: &rows"));
-            assert!(nic.contains("self.inner.close("));
+            assert!(nic.contains("self.readouts.inner.close("));
             assert!(owner.contains("c.block(") && link.contains("tap.push(frame)"));
             continue;
         }
@@ -323,6 +325,16 @@ fn every_live_engine_runs_the_shared_taps_or_is_pending() {
             let owner = fs::read_to_string(engine_dir.join(module).join("owner.rs")).expect("Direct worker");
             assert!(src.contains("DirectPlan::new(") && src.contains("tap.push(w.recv_frame("));
             assert!(owner.contains("load_with_transport(") && owner.contains("w.frames("));
+            let delivery = fs::read_to_string(engine_dir.join(module).join("delivery.rs"))
+                .expect("Direct readout delivery");
+            let (_, after_probe) = delivery.split_once("pending.finish()?")
+                .expect("finish staged probes before handing off the block");
+            assert!(after_probe.contains("self.block(ids, drafted, insight)"));
+            let live = engine_dir.join("qwen4/direct/multi/live");
+            let taps = fs::read_to_string(live.join("taps.rs")).expect("DFlash2 taps");
+            let request = fs::read_to_string(live.join("request.rs")).expect("DFlash2 owner");
+            assert!(taps.contains("self.active.stage(") && taps.contains("delivery.settle()"));
+            assert!(request.contains("host.while_delivering(") && request.contains("host.block("));
             continue;
         }
         if module == "qwen4/direct/decode" {
