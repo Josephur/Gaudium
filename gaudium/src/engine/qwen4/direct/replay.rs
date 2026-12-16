@@ -1,7 +1,8 @@
-//! Qwen4-35B-A3B, 1, 2, 4, 8 or 32 BF16 rows in the replay form, one
+//! Qwen4-35B-A3B, 1, 2, 4, 8, 32 or 64 BF16 rows in the replay form, one
 //! 4096-token KV chunk. The sequence kernels are the objects of the one-row
 //! path with the row count as scalar word 0, except the recurrence
-//! (`gaudium_gdn_f32r`) and the chain accept. Slots follow graphs.rs.
+//! (`gaudium_gdn_f32r`), chain accept and the 64-row post kernel.
+//! Slots follow graphs.rs.
 //!
 //! The owner keeps `cursor + rows <= 4096`, `a_in` below the previous
 //! step's row count and `sp_rp_first` at the cursor of the first replay
@@ -30,12 +31,16 @@ const fn slices(rows: u32) -> u32 {
     if rows < 2 {
         24
     } else {
-        48 / rows
+        if rows > 48 {
+            1
+        } else {
+            48 / rows
+        }
     }
 }
 
 // GC scalar order and index spaces come from gdn_glue.cpp and st_glue.cpp
-// (f32r). The rings hold 32 rows at every width. Outputs cover the rows
+// (f32r). The rings hold 64 rows at every width. Outputs cover the rows
 // of this step only.
 macro_rules! width {
     ($rows:literal) => {
@@ -48,7 +53,7 @@ macro_rules! width {
                     boxes([64, 1], [4, 1]), [$rows, 2 | 16],
                     Input(Bf16) => [12288, $rows],
                     Input(F32) => [8192, 4],
-                    Input(F32) => [8192, 3, 32],
+                    Input(F32) => [8192, 3, 64],
                     Input(F32) => [8192],
                     Input(I32) => [1],
                     Output(F32) => [128, 32, $rows],
@@ -80,9 +85,9 @@ macro_rules! width {
                     Input(F32) => [128, 32, $rows],
                     Input(F32) => [64, $rows],
                     Input(F32) => [64, $rows],
-                    Input(F32) => [128, 32, 32],
-                    Input(F32) => [64, 8, 32, 32],
-                    Input(F32) => [64, 32],
+                    Input(F32) => [128, 32, 64],
+                    Input(F32) => [64, 8, 32, 64],
+                    Input(F32) => [64, 64],
                     Input(I32) => [1],
                     Input(I32) => [1],
                     Input(I32) => [1],
@@ -90,6 +95,18 @@ macro_rules! width {
                     Output(F32) => [64, 256, 32],
                     Output(F32) => [64, 8, 32, $rows],
                 ),
+                // TODO(rusty-bends-overhaul): the inverse RMS scratch has 32 entries.
+                // Only the prompt build splits a full head into two such panels.
+                "gaudium_gdn_post" if $rows == 64 => program!(
+                    "gdn_postdp_k16r2s_gaudi2.o",
+                    "d97bb140807e126f0216296389550e8299ec1b4e4a15046e50a042dd97f38f94236c5415f73086c28b4e44ec2b35f6a3",
+                    boxes([32, 1], [2, 1]), [$rows, 1 << 10], // sigmoid gate
+                    Input(F32) => [128, 32, $rows],
+                    Input(Bf16) => [12288, $rows],
+                    Input(F32) => [128],
+                    Output(Bf16) => [4096, $rows],
+                ),
+                // One stream of one row per point.
                 "gaudium_gdn_post" => program!(
                     "gdn_postd_k16r2s_gaudi2.o",
                     "69f218cdde89803062c96b190494495d834f1bf3d51359956d730e72117da8acb4891d32fcf505c6788812d4fc166bcb",
@@ -103,7 +120,7 @@ macro_rules! width {
                 "gaudium_ple_gate" => program!(
                     "ple_gate_gaudi2.o",
                     "eff13bcb965110e7ebd0db86b5760dff9e6f047466e8baac1a5a26f2f952043011c1bf4cef5854624a1d68520b0130f6",
-                    boxes([4, $rows], [if $rows==32 {4} else if $rows==8 {2} else {1}, if $rows==32 {2} else {1}]), [2048, 0x3cb5_04f3], // HID, 1/sqrtf(HID)
+                    boxes([4, $rows], [if $rows>=32 {4} else if $rows==8 {2} else {1}, ($rows as u32).div_ceil(16)]), [2048, 0x3cb5_04f3], // HID, 1/sqrtf(HID)
                     Input(Bf16) => [8192, $rows],
                     Input(Bf16) => [8192, $rows],
                     Input(Bf16) => [2048, $rows],
@@ -117,7 +134,7 @@ macro_rules! width {
                     Input(Bf16) => [8192, $rows],
                     Input(Bf16) => [8192, $rows],
                     Input(Bf16) => [8192, $rows],
-                    Input(F32) => [8192, 9, 32],
+                    Input(F32) => [8192, 9, 64],
                     Input(F32) => [8192, 4], // The four convolution taps have no replay dimension.
                     Input(I32) => [1],
                     Output(Bf16) => [8192, $rows],
@@ -146,7 +163,7 @@ macro_rules! width {
                 "gaudium_qsa_prep" => program!(
                     "qsa_prep_gaudi2.o",
                     "75bcff449f9a8487c5eb6823abefc3ba359e476ec76d7bbb3bcdcd2575148eca3619fb46f2515dfff7a143ff6b0e9e7a",
-                    boxes([$rows, 1], [if $rows==32 {2} else {1}, 1]), [0],
+                    boxes([$rows, 1], [($rows as u32).div_ceil(16), 1]), [0],
                     Input(Bf16) => [640, $rows],
                     Input(F32) => [128],
                     Input(F32) => [128],
@@ -160,7 +177,7 @@ macro_rules! width {
                 "gaudium_qsa_score" => program!(
                     "qsa_score_gaudi2.o",
                     "1696a72d95a419567cabd8a74a42dacde2a4e58bb70769f753f32ee83c077f51ebc223a3221c52974df4ce6abc81b165",
-                    boxes([1, $rows], [1, if $rows==32 {2} else {1}]), [0, 0, 512],
+                    boxes([1, $rows], [1, ($rows as u32).div_ceil(16)]), [0, 0, 512],
                     Input(F32) => [1024, 4 * $rows],
                     Input(I32) => [1],
                     Input(I32) => [1],
@@ -169,19 +186,18 @@ macro_rules! width {
                 "gaudium_qsa_select" => program!(
                     "qsa_selectb_gaudi2.o",
                     "10f92e20150c98c988c8752c6e6197846af6f52683fda81cd1442825e4f09af3c38ac7aacc83936aa735bfc6c6ed6b4d",
-                    boxes([$rows, 1], [if $rows==32 {2} else {1}, 1]), [0, 0, 512],
+                    boxes([$rows, 1], [($rows as u32).div_ceil(16), 1]), [0, 0, 512],
                     Input(F32) => [1024, $rows],
                     Input(I32) => [1],
                     Input(I32) => [1],
                     Output(I32) => [64, 2, $rows],
                     Output(I32) => [64, 1, $rows],
                 ),
-                // 24 boxes at every width: each holds one rank slice of one
-                // row, of two rows, or of two of the four rows.
+                // Each box holds a whole rank slice for one, two or four rows.
                 "gaudium_qsa_gather" => program!(
                     "qsa_gather_gaudi2.o",
                     "a623d324db52d974fd99809fca86ea24a5b3a727005d6c84a5692d52a00b72ff40cd585b851d7b6047a359dde3e991b4",
-                    boxes([$rows, slices($rows)], [($rows * slices($rows) + 23) / 24, 1]),
+                    boxes([$rows, slices($rows)], [($rows * slices($rows)).div_ceil(24).next_power_of_two(), 1]),
                     [$rows, 0, 512, slices($rows), 12],
                     Input(Bf16) => [256, 8 * $rows, 2],
                     Input(Bf16) => [256, 4096, 2],
@@ -250,6 +266,7 @@ pub(super) fn contract(guid: &str, rows: u64) -> Option<Program> {
         4 => width!(4)(guid),
         8 => width!(8)(guid),
         32 => width!(32)(guid),
+        64 => width!(64)(guid),
         _ => None,
     }
 }

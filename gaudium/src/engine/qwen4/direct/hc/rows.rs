@@ -44,9 +44,11 @@ impl Kind {
             // Eight 256-channel members by four rows exceed 24 single boxes.
             (Self::Mix, 4) => grid([8, 4], 2),
             (Self::Mix, 32) => super::super::replay::boxes([8, 32], [8, 2]),
+            (Self::Mix, 64) => super::super::replay::boxes([8, 64], [8, 4]),
             (Self::Mix, 8) => grid([8, 8], 4),
             (Self::Mix, r) => grid([8, r], 1),
             (_, 32) => super::super::replay::boxes([4, 32], [4, 2]),
+            (_, 64) => super::super::replay::boxes([4, 64], [4, 4]),
             (_, 8) => grid([4, 8], 2),
             (_, r) => grid([4, r], 1),
         }
@@ -86,14 +88,17 @@ impl Kind {
         let validate: ValidateArgs = match (self, rows.get()) {
             (Self::Norm, 2) => |a, s, g| Kind::Norm.row_check(Rows::TWO, a, s, g),
             (Self::Norm, 32) => |a, s, g| Kind::Norm.row_check(Rows::THIRTY_TWO, a, s, g),
+            (Self::Norm, 64) => |a, s, g| Kind::Norm.row_check(Rows::SIXTY_FOUR, a, s, g),
             (Self::Norm, 8) => |a, s, g| Kind::Norm.row_check(Rows::EIGHT, a, s, g),
             (Self::Norm, _) => |a, s, g| Kind::Norm.row_check(Rows::FOUR, a, s, g),
             (Self::Combine, 2) => |a, s, g| Kind::Combine.row_check(Rows::TWO, a, s, g),
             (Self::Combine, 32) => |a, s, g| Kind::Combine.row_check(Rows::THIRTY_TWO, a, s, g),
+            (Self::Combine, 64) => |a, s, g| Kind::Combine.row_check(Rows::SIXTY_FOUR, a, s, g),
             (Self::Combine, 8) => |a, s, g| Kind::Combine.row_check(Rows::EIGHT, a, s, g),
             (Self::Combine, _) => |a, s, g| Kind::Combine.row_check(Rows::FOUR, a, s, g),
             (Self::Mix, 2) => |a, s, g| Kind::Mix.row_check(Rows::TWO, a, s, g),
             (Self::Mix, 32) => |a, s, g| Kind::Mix.row_check(Rows::THIRTY_TWO, a, s, g),
+            (Self::Mix, 64) => |a, s, g| Kind::Mix.row_check(Rows::SIXTY_FOUR, a, s, g),
             (Self::Mix, 8) => |a, s, g| Kind::Mix.row_check(Rows::EIGHT, a, s, g),
             (Self::Mix, _) => |a, s, g| Kind::Mix.row_check(Rows::FOUR, a, s, g),
         };

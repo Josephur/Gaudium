@@ -143,7 +143,7 @@ fn run_options_are_planned_as_the_engines_plan_them() {
         let c = bare(options).unwrap();
         (c.lmax(), c.config().nvd, c.config().ring)
     };
-    // Direct-SCAL uses one KV chunk and 32-row prompt passes.
+    // Direct-SCAL uses one KV chunk and prompt passes of up to 64 rows.
     assert_eq!(run(Options::direct()), (4096, DV, 2432));
     assert_eq!(run(Options::direct().full_linear()), (4096, 0, 0));
     // A served engine of 4096 tokens with prefill tiles of 2048 rows: the

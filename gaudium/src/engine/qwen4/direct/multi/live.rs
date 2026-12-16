@@ -22,13 +22,18 @@ pub(in crate::engine::qwen4::direct) use taps::Taps;
 
 const VOCAB: usize = 248320;
 
+struct Part {
+    program: PreparedDag,
+    stock: u32,
+    batches: u32,
+}
+
 struct Pair<'a> {
     plan: &'a RowsPlan,
     bindings: RowsBindings<'a>,
-    programs: [PreparedDag; 2],
+    programs: [Vec<Part>; 2],
     storage: ResidentBuffer,
     published: Vec<u32>,
-    stock: u32,
     widths: rows::Rows,
 }
 #[derive(Clone, Copy)]
@@ -113,7 +118,7 @@ impl<'a> Pair<'a> {
                 id_lines: buf.ids.span().subspan(0, line_bytes(t))?,
             };
             let seq = b.lower(storage.span())?;
-            let curr = (seq.stock, seq.published);
+            let curr = (seq.stock, seq.published.clone());
             if counts.as_ref().is_some_and(|c| c != &curr) {
                 return Err("route offset drift".into());
             }
@@ -125,62 +130,68 @@ impl<'a> Pair<'a> {
             if s.download(storage)? != clear {
                 return Err("route init drift".into());
             }
-            let mut mandatory = edges(&seq.ops);
-            // TODO(rusty-bends-overhaul): use only validated, declared data edges
-            // for pure operations. Keep each route publication, gather, train,
-            // partial activation and reduction under its original controls.
-            for (i, deps) in mandatory.iter_mut().enumerate() {
-                if !seq.labels[i].contains("_mw_")
-                    && !deps.iter().any(|&j| seq.labels[j].contains("_mw_"))
-                {
-                    deps.clear();
-                }
-            }
-            let dag = s
-                .prepare_tiled_mixed_pipeline(|binder| {
-                    let operations = seq
-                        .ops
-                        .iter()
-                        .zip(mandatory)
-                        .enumerate()
-                        .map(|(i, (op, after))| {
-                            Ok(Node {
-                                op: op
-                                    .bind(binder, &set)
-                                    .map_err(|e| format!("node {i}: {e}"))?,
-                                after,
+            let mut parts = vec![];
+            for section in seq.sections(t)? {
+                let mandatory = section.controls();
+                let dag = s
+                    .prepare_tiled_mixed_pipeline(|binder| {
+                        let operations = section
+                            .ops
+                            .iter()
+                            .zip(mandatory)
+                            .enumerate()
+                            .map(|(i, (op, after))| {
+                                Ok(Node {
+                                    op: op
+                                        .bind(binder, &set)
+                                        .map_err(|e| format!("node {i}: {e}"))?,
+                                    after,
+                                })
                             })
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    let nodes = binder.with_tiled_dependencies(operations)?;
-                    Ok(nodes)
-                })
-                .map_err(|e| format!("prepare T{t} odd={odd}: {e}"))?;
-            let wins = dag.window_increments();
-            if !dag.uses_compact_mme()
-                || wins.is_empty()
-                || wins.iter().any(|&n| n == 0 || n >= 128)
-                || wins.iter().sum::<u32>() != dag.increments()
-            {
-                return Err(format!("unexpected completion plan T{t}: {wins:?}").into());
+                            .collect::<Result<Vec<_>>>()?;
+                        let nodes = binder
+                            .with_tiled_dependencies(operations)
+                            .map_err(|e| format!("dependencies: {e}"))?;
+                        Ok(nodes)
+                    })
+                    .map_err(|e| {
+                        format!(
+                            "prepare T{t} odd={odd} part {} ({} nodes, {} pages available): {e}",
+                            parts.len(),
+                            section.ops.len(),
+                            s.free_command_pages()
+                        )
+                    })?;
+                let wins = dag.window_increments();
+                if !dag.uses_compact_mme()
+                    || wins.is_empty()
+                    || wins.iter().any(|&n| n == 0 || n >= 128)
+                    || wins.iter().sum::<u32>() != dag.increments()
+                {
+                    return Err(format!("unexpected completion plan T{t}: {wins:?}").into());
+                }
+                s.verify_program(&dag)?;
+                parts.push(Part {
+                    program: dag,
+                    stock: section.ops.iter().map(Work::stock).sum(),
+                    batches: section.layers * route_batches(t) as u32,
+                });
             }
-            s.verify_program(&dag)?;
-            pairs.push(dag);
+            pairs.push(parts);
         }
-        let (stock, published) = counts.ok_or("no resident programs")?;
+        let (_, published) = counts.ok_or("no resident programs")?;
         Ok(Self {
             plan: p,
             bindings: bind()?,
             programs: pairs.try_into().map_err(|_| "missing program parity")?,
             storage,
             published,
-            stock,
             widths: width,
         })
     }
     fn verify(&self, s: &mut DagSession) -> Result<()> {
-        for dag in &self.programs {
-            s.verify_program(dag)?;
+        for part in self.programs.iter().flatten() {
+            s.verify_program(&part.program)?;
         }
         Ok(())
     }
@@ -289,22 +300,27 @@ impl Session<'_, '_> {
         self.buf.put(self.s, span("a_in")?, &control(l.slot)?)?;
         self.lease.verify()?;
         let uploaded = prepared.map(|_| Instant::now());
-        let r = self.s.run(&pair.programs[usize::from(l.odd)])?;
-        if r.mme_passthrough != pair.stock
-            || !rows::counters(
-                pair.widths,
-                (LAYERS * t.div_ceil(8)) as u32,
-                r.mme_patched.into(),
-                r.mme_skipped.into(),
-            )
-        {
-            return Err(format!(
-                "T{t} step routing {}/{}/{} expected stock={}",
-                r.mme_patched, r.mme_skipped, r.mme_passthrough, pair.stock
-            )
-            .into());
+        for part in &pair.programs[usize::from(l.odd)] {
+            let r = self.s.run(&part.program)?;
+            if r.mme_passthrough != part.stock
+                || !rows::counters(
+                    pair.widths,
+                    part.batches,
+                    r.mme_patched.into(),
+                    r.mme_skipped.into(),
+                )
+            {
+                return Err(format!(
+                    "T{t} step routing {}/{}/{} expected stock={}",
+                    r.mme_patched, r.mme_skipped, r.mme_passthrough, part.stock
+                )
+                .into());
+            }
+            if let Some((stats, _)) = &mut self.counters {
+                stats.add(&r);
+            }
+            self.lease.verify()?;
         }
-        self.lease.verify()?;
         let readback = uploaded.map(|_| Instant::now());
         let tokens = words(&self.buf.read(self.s, span("tokens")?)?)?;
         if tokens.len() != t || tokens.iter().any(|x| !(0..248320).contains(x)) {
@@ -318,7 +334,6 @@ impl Session<'_, '_> {
         if let (Some((stats, _)), Some(start), Some(prepared), Some(uploaded), Some(readback)) =
             (&mut self.counters, start, prepared, uploaded, readback)
         {
-            stats.add(&r);
             stats.prepare += prepared - start;
             stats.upload += uploaded - prepared;
             stats.readout += readback.elapsed();
