@@ -155,12 +155,14 @@ impl Profile {
     // TODO(rusty-bends-overhaul): bill paged attention across all 16
     // attention layers and both recurrent banks exactly once. The 512
     // prompt views share the mandatory first-tile programs. Keep them
-    // together even when running with a smaller command pool.
+    // together even when running with a smaller command pool. The long
+    // FP8 plans include split recurrent kernels for single and paired
+    // 256-row tiles. Their code windows are shared across these plans.
     fn long_choices(self, budget: u64) -> Result<Vec<Choice>> {
         use Group::*;
         let (commands, windows, pages) = match (self.fp8, self.images) {
-            (true, false) => (15146, 34, [1426, 3490, 2480, 1548, 1444, 1452, 1452, 1299]),
-            (true, true) => (15150, 34, [1412, 3488, 2480, 1548, 1430, 1440, 1440, 1299]),
+            (true, false) => (15225, 38, [1426, 3490, 2467, 1639, 1444, 1452, 1452, 1285]),
+            (true, true) => (15229, 38, [1412, 3488, 2467, 1639, 1430, 1440, 1440, 1285]),
             (false, false) => (16409, 31, [1258, 4288, 3952, 2498, 1286, 1288, 0, 0]),
             (false, true) => (16415, 31, [1256, 4288, 3952, 2498, 1284, 1286, 0, 0]),
         };
@@ -255,8 +257,8 @@ mod tests {
         for p in profiles() {
             let all = p.for_context(true)?;
             let expected = match (p.fp8, p.images) {
-                (true, false) => 29799,
-                (true, true) => 29749,
+                (true, false) => 29942,
+                (true, true) => 29892,
                 (false, false) => 31041,
                 (false, true) => 31041,
             };
@@ -264,6 +266,10 @@ mod tests {
             assert_eq!(
                 last.plan.footprint().command_pages,
                 expected - if p.prefix { 0 } else { 62 }
+            );
+            assert_eq!(
+                last.plan.footprint().kernel_windows,
+                if p.fp8 { 38 } else { 31 }
             );
             assert_eq!(last.coverage.mask(), if p.fp8 { 0xff } else { 0x5f });
             assert!(all

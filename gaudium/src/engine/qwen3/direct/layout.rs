@@ -30,6 +30,8 @@ pub(super) struct Field {
 #[derive(Default)]
 pub(super) struct Layout {
     pub(super) split_k0: bool,
+    /// Geometry of the separately allocated prompt recurrence workspace.
+    pub(super) recurrence: super::step::chunk::Scratch,
     pool: BTreeMap<String, String>,
     // Aliases into the physical step workspace, live only during prefill.
     prompt: BTreeMap<String, Field>,
@@ -388,6 +390,7 @@ impl Layout {
             }
         }
         let mut a = d.layout;
+        a.recurrence = super::step::chunk::Scratch::plan(long, graphs)?;
         a.pool = d
             .placement
             .into_iter()

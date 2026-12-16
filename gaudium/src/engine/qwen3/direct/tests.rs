@@ -90,10 +90,10 @@ fn slab_owns_all_views_in_both_precisions() {
         let (base, ledger) = runtime::memory(&l, 0, command_plan).unwrap();
         let (nic, more) = runtime::memory(&l, 1_918_976, command_plan).unwrap();
         assert_eq!(&ledger[..4], &more[..4]);
-        assert_eq!(base.hbm_bytes, l.bytes + step::chunk::STORAGE);
+        assert_eq!(base.hbm_bytes, l.bytes + l.recurrence.bytes());
         assert_eq!(
             nic.hbm_bytes,
-            (l.bytes + step::chunk::STORAGE + 1_918_976).next_multiple_of(4096)
+            (l.bytes + l.recurrence.bytes() + 1_918_976).next_multiple_of(4096)
         );
         assert_eq!(more[4] - ledger[4], nic.hbm_bytes - base.hbm_bytes);
         for (extra, expected) in [(0, ledger), (1_918_976, more)] {
@@ -101,7 +101,7 @@ fn slab_owns_all_views_in_both_precisions() {
             assert!(parts.unclassified().is_empty());
             assert_eq!(
                 parts.part_bytes("FP32 prompt recurrence"),
-                step::chunk::STORAGE
+                l.recurrence.bytes()
             );
             assert_eq!(parts.totals(), expected);
             assert_eq!(parts.part_bytes("NIC readouts"), extra);
@@ -237,7 +237,7 @@ fn authenticated_lowering_for_both_precisions_and_image_handoffs() -> Result<()>
                     let stages = step::stagger::sections(&g, v, &mut lib, dir.as_ref())?;
                     assert_eq!(stages.len(), step::stagger::STAGES);
                     let work =
-                        Arena::hbm(slab.address() + l.bytes, step::chunk::STORAGE)?.backing();
+                        Arena::hbm(slab.address() + l.bytes, l.recurrence.bytes())?.backing();
                     assert!(
                         step::stagger::paired(&g, v, Some(work), &mut lib, dir.as_ref()).is_err()
                     );
@@ -261,7 +261,7 @@ fn authenticated_lowering_for_both_precisions_and_image_handoffs() -> Result<()>
                 if t >= 64 {
                     let mut fast = views;
                     fast.native =
-                        Some(Arena::hbm(slab.address() + l.bytes, step::chunk::STORAGE)?.backing());
+                        Some(Arena::hbm(slab.address() + l.bytes, l.recurrence.bytes())?.backing());
                     for attention in [Full, Early] {
                         fast.attention = attention;
                         for vis in [false, true] {
@@ -620,6 +620,51 @@ fn full_context_preserves_draft_window_and_prefix() -> Result<()> {
 }
 
 #[test]
+fn only_long_fp8_reserves_the_split_prompt_scratch() -> Result<()> {
+    use step::chunk::Scratch;
+    for fp8 in [false, true] {
+        for long in [false, true] {
+            let (s, mut d) = model(fp8);
+            if long {
+                plan_context(&mut d, LONG)?;
+            }
+            let gs = graphs(&s, &d);
+            let l = layout::Layout::plan(&gs, true)?;
+            assert_eq!(l.long(), long);
+            let expected = if fp8 && long {
+                Scratch::Split
+            } else {
+                Scratch::Native
+            };
+            assert_eq!(l.recurrence, expected);
+            let plan = commands::Profile {
+                fp8,
+                prefix: true,
+                images: true,
+            }
+            .for_context(long)?
+            .last()
+            .ok_or("no command plan")?
+            .plan;
+            for extra in [0, 1_918_976] {
+                let (cfg, ledger) = runtime::memory(&l, extra, plan)?;
+                assert_eq!(
+                    cfg.hbm_bytes,
+                    (l.bytes + extra + expected.bytes()).next_multiple_of(4096)
+                );
+                let report = engine::report(&l, extra, ledger, plan)?;
+                assert_eq!(
+                    report.part_bytes("FP32 prompt recurrence"),
+                    expected.bytes()
+                );
+                assert_eq!(report.totals(), ledger);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires the pinned Direct DSpine objects in GAUDIUM_KERNELS, no card"]
 fn full_context_authenticated_lowering() -> Result<()> {
     let dir = std::env::var("GAUDIUM_KERNELS")?;
@@ -634,7 +679,7 @@ fn full_context_authenticated_lowering() -> Result<()> {
         let _plan = step::pages::Plan::new(&l, slab, &mut lib, dir.as_ref(), fp8)?;
         for (t, g) in gs {
             if t == 256 {
-                let native = Arena::hbm(slab.address() + l.bytes, step::chunk::STORAGE)?.backing();
+                let native = Arena::hbm(slab.address() + l.bytes, l.recurrence.bytes())?.backing();
                 for attention in [
                     commands::Attention::Full,
                     commands::Attention::Early,
@@ -664,7 +709,7 @@ fn full_context_authenticated_lowering() -> Result<()> {
                         fp8,
                     )?);
                     v.native =
-                        Some(Arena::hbm(slab.address() + l.bytes, step::chunk::STORAGE)?.backing());
+                        Some(Arena::hbm(slab.address() + l.bytes, l.recurrence.bytes())?.backing());
                 }
                 let parts = step::lower(&g, v, &mut lib, dir.as_ref(), true)?;
                 assert!(!parts.is_empty());

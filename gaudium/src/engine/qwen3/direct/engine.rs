@@ -244,12 +244,12 @@ pub(super) fn report(
         CatScratch,
         "FP32 prompt recurrence",
         "C64 workspace",
-        super::step::chunk::STORAGE,
+        l.recurrence.bytes(),
     );
     let raw = l
         .bytes
         .checked_add(extra)
-        .and_then(|b| b.checked_add(super::step::chunk::STORAGE))
+        .and_then(|b| b.checked_add(l.recurrence.bytes()))
         .ok_or("Direct HBM sum overflow")?;
     let full = raw
         .checked_next_multiple_of(4096)
