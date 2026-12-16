@@ -20,7 +20,7 @@ use g2cf_exec::{
     firmware::{Plan, Role},
     runtime::{
         custom,
-        dag::{DagConfig, DagSession, ResidentBuffer},
+        dag::{DagSession, ResidentBuffer, StockCommandPlan},
     },
 };
 use g2cf_proto::crypto::sha256;
@@ -52,7 +52,8 @@ fn profile(path: &Path) -> Result<(Plan, Release)> {
 }
 pub(super) fn open(
     root: &Path,
-    cfg: DagConfig,
+    hbm_bytes: u64,
+    offers: &[StockCommandPlan],
     lease: &Lease,
     verified: &VerifiedArcs,
 ) -> Result<DagSession> {
@@ -66,7 +67,7 @@ pub(super) fn open(
     // image differs. It boots idle and keeps the stock status protocol.
     // A physical ID and role must be confirmed twice before any commands.
     let session = unsafe {
-        custom::open_dag(&active, cfg, None, |entry| {
+        custom::open_stock_dag_planned(&active, hbm_bytes, offers, |entry| {
             if entry.image.sha256() != release.hash()? {
                 return Err("NIC image changed".into());
             }

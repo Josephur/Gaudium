@@ -524,8 +524,18 @@ the second has at least 224 valid rows. Both use the serial recurrence
 below that threshold. A trailing single tile uses the serial recurrence.
 Images use only single tiles. Padding never advances the token position.
 
-Rebuild the kernel package with the executable. This path needs the
-new prompt kernels and the stock MME command allocation of 96 MiB.
+Rebuild the kernel package with the executable. Direct DSpine sizes
+command memory at model load. It first reserves a complete 4,096-position
+path, then selects whole sets of shorter attention programs that fit
+the available stock MME pool. A shorter program reads less of the KV
+cache. The worker uses the narrowest available program that covers the
+entire step, including its padded rows. A smaller pool therefore has
+the same context limit.
+
+The budget includes kernel code, alignment and setup. Allocation stops
+when the selected programs fit, up to 128 MiB including setup. Verbose
+startup logs show the selected set and page counts. The parent checks
+the worker's itemized allocation against its preflight estimates.
 The Qwen4 Compact and Reports profiles keep their 64 MiB limit.
 
 Ordinary seeded sampling runs on the card. For constrained JSON, tool arguments, penalties or log

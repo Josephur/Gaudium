@@ -1,6 +1,6 @@
 //! Dense projections and QK/PV products. The checkpoint stays in [N,K].
 //! Use the full packed readout and let the scheduler partition its tiles.
-use super::{Error, Result};
+use super::{commands::Attention, Error, Result};
 use g2cf_exec::{
     arena::{Span, CACHE_LINE},
     packets::dag::Operation,
@@ -63,9 +63,13 @@ impl Dense {
     // TODO(rusty-bends-overhaul): batch slices partition all views and all
     // products emit one complete reduction per output, including the tail.
     pub(super) fn products(self, buffers: [Span; 3]) -> Result<Vec<Operation>> {
-        self.for_prefix(buffers, false)
+        self.for_prefix(buffers, Attention::Full)
     }
-    pub(super) fn for_prefix(self, buffers: [Span; 3], short: bool) -> Result<Vec<Operation>> {
+    pub(super) fn for_prefix(
+        self,
+        buffers: [Span; 3],
+        attention: Attention,
+    ) -> Result<Vec<Operation>> {
         let bytes = self.bytes()?;
         for (index, b) in buffers.iter().enumerate() {
             if !b.address().is_multiple_of(CACHE_LINE)
@@ -79,11 +83,14 @@ impl Dense {
         }
         // TODO(rusty-bends-overhaul): preserve the full K/V batch stride. Only
         // intermediate scores and probabilities are packed by active width.
-        if short && matches!(self.kind, Format::Scores | Format::Values) && self.batches == 4 {
+        if attention != Attention::Full
+            && matches!(self.kind, Format::Scores | Format::Values)
+            && self.batches == 4
+        {
             let mut op = self;
             match (op.kind, op.k, op.n) {
-                (Format::Scores, 256, 4096) => op.n = 512,
-                (Format::Values, 4096, 256) => op.k = 512,
+                (Format::Scores, 256, 4096) => op.n = attention.width(),
+                (Format::Values, 4096, 256) => op.k = attention.width(),
                 _ => return Err(format!("unexpected attention shape {self:?}").into()),
             }
             op.batches = 1;
@@ -277,6 +284,54 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn attention_keeps_kv_stride_and_packs_only_the_active_view() -> Result<()> {
+        use Attention::{Early, Full, K1, K2, K3};
+        for t in [1, 8, 16, 64, 128, 256] {
+            for view in [Early, K1, K2, K3, Full] {
+                for (kind, k, n) in [(Format::Scores, 256, 4096), (Format::Values, 4096, 256)] {
+                    let m = t * 6;
+                    let d = Dense {
+                        kind,
+                        m,
+                        k,
+                        n,
+                        batches: 4,
+                    };
+                    let data = reserve(d);
+                    let ops = d.for_prefix(data, view)?;
+                    assert_eq!(ops.len(), 4);
+                    let (k, n, layout, pitch) = if kind == Format::Scores {
+                        (256, view.width(), BLayout::Nk, 256)
+                    } else {
+                        (view.width(), 256, BLayout::Kn, 256)
+                    };
+                    let a_bytes = 2 * u64::from(m * k);
+                    let b_bytes = 2 * u64::from(k * n);
+                    let c_bytes = 4 * u64::from(m * n);
+                    for (i, op) in ops.iter().enumerate() {
+                        let Operation::Fp32(product) = op else {
+                            panic!("expected FP32")
+                        };
+                        let i = i as u64;
+                        assert_eq!(product.dimensions(), [m, k, n]);
+                        assert_eq!(product.b_layout(), layout);
+                        assert_eq!(product.row_strides(), [k, pitch, n]);
+                        assert_eq!(
+                            product.matrix_spans(),
+                            [
+                                (data[0].address() + i * a_bytes, a_bytes),
+                                (data[1].address() + i * (2 << 20), b_bytes),
+                                (data[2].address() + i * c_bytes, c_bytes),
+                            ]
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn each_kv_group_has_its_own_f32_output() {
         for t in [1, 8, 16] {

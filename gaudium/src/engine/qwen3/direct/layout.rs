@@ -454,7 +454,7 @@ impl Layout {
             slab,
             t,
             odd,
-            short: false,
+            attention: super::commands::Attention::Full,
             pair: false,
             shortlist: false,
             native: None,
@@ -467,7 +467,7 @@ pub(super) struct Views<'a> {
     pub slab: Span,
     pub t: u32,
     pub odd: bool,
-    pub short: bool,
+    pub attention: super::commands::Attention,
     /// The second of two overlapping tiles needs private cross-layer scratch.
     pub pair: bool,
     /// Only the draft projection and its top-k consumer may use this prefix.

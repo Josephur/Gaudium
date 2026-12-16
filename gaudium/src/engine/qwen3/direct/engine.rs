@@ -161,6 +161,7 @@ pub(super) fn report(
     l: &super::layout::Layout,
     extra: u64,
     ledger: [u64; 5],
+    plan: g2cf_exec::runtime::dag::StockCommandPlan,
 ) -> super::Result<MemReport> {
     use crate::verified::HbmCat::*;
     let mut r = MemReport::new();
@@ -257,9 +258,14 @@ pub(super) fn report(
         CatOther,
         "SCAL command memory",
         "commands",
-        runtime::SHARED_BYTES,
+        plan.shared_bytes(),
     );
-    r.add(CatOther, "SCAL setup", "setup", runtime::SETUP_BYTES);
+    r.add(
+        CatOther,
+        "SCAL setup",
+        "setup",
+        plan.allocation_bytes() - plan.shared_bytes(),
+    );
     r.add(
         CatOther,
         "H6 coefficients",
@@ -276,12 +282,22 @@ pub(super) fn report(
     Ok(r)
 }
 
-pub(crate) fn serving_plan(cfg: &EngineConfig, nic: bool) -> Reply<MemReport> {
+pub(crate) fn serving_plans(
+    cfg: &EngineConfig,
+    nic: bool,
+    images: Option<bool>,
+) -> Reply<Vec<MemReport>> {
     let (_, _, model, dc) = descriptor(cfg)?;
-    runtime::plan(cfg, &model, &dc, nic).map_err(|e| e.to_string())
+    runtime::plans(cfg, &model, &dc, nic, images).map_err(|e| e.to_string())
 }
 pub fn serving_bytes(cfg: &EngineConfig, nic: bool) -> Reply<u64> {
-    Ok(serving_plan(cfg, nic)?.total_bytes())
+    // Reserve the largest admissible plan for queue admission. The child
+    // reports exactly the allocation actually selected under the lease.
+    Ok(serving_plans(cfg, nic, None)?
+        .iter()
+        .map(|p| p.total_bytes())
+        .max()
+        .ok_or("missing Direct plans")?)
 }
 
 pub(super) fn publish(report: &MemReport, live: &LiveReporter) {
