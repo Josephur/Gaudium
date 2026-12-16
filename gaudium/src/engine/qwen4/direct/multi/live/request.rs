@@ -1,5 +1,6 @@
 //! One committed stream. Proposal rows may run ahead of the cursor, but
 //! only the exact accepted prefix can reach the callback or the PLE history.
+use super::super::super::{decode::PickRejected, worker::Remote};
 use super::*;
 use crate::{
     core::budget::SequenceBudget,
@@ -44,7 +45,56 @@ fn width(k: usize, pos: usize) -> usize {
     }
 }
 
+// TODO(rusty-bends-overhaul): select the final real input row of a
+// padded prompt, then only row zero of the plain replay continuation.
+fn logits_row(logits: Span, t: usize, row: usize) -> Result<Span> {
+    let bytes = 2 * VOCAB as u64;
+    if !WIDTHS.contains(&(t as u64)) || row >= t || logits.bytes() != bytes * t as u64 {
+        return Err("invalid Direct logits plane".into());
+    }
+    Ok(logits.subspan(row as u64 * bytes, bytes)?)
+}
+
+impl Session<'_, '_> {
+    fn pick(
+        &mut self,
+        remote: Option<&Remote>,
+        predicted: i32,
+        t: usize,
+        odd: bool,
+        row: usize,
+    ) -> Result<i32> {
+        let Some(host) = remote.filter(|r| r.needs_row()) else {
+            return Ok(predicted);
+        };
+        self.lease.verify()?;
+        let p = self
+            .pairs
+            .iter()
+            .find(|p| p.plan.rows == t as u64)
+            .ok_or("missing readout width")?;
+        let logits = logits_row(p.bindings.tensor("logits", odd)?, t, row)?;
+        let bytes = self.buf.read(self.s, logits)?;
+        super::super::super::finite(&[&bytes])?;
+        let scores: Vec<_> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .collect();
+        let token = host
+            .pick(predicted, &scores)?
+            .ok_or_else(|| PickRejected("host rejected Direct row".into()))?;
+        if !(0..VOCAB as i32).contains(&token) {
+            return Err("bad host pick".into());
+        }
+        Ok(token)
+    }
+}
+
 impl Resident<'_, '_> {
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::engine::qwen4::direct) fn generate(
         &mut self,
         prompt: &[i32],
@@ -52,6 +102,8 @@ impl Resident<'_, '_> {
         k: usize,
         adaptive: bool,
         mut budget: SequenceBudget,
+        remote: Option<&Remote>,
+        mut taps: Option<&mut Taps>,
         mut cancelled: impl FnMut() -> bool,
         mut token: impl FnMut(i32) -> std::result::Result<(), String>,
     ) -> Result<GenReport> {
@@ -59,7 +111,11 @@ impl Resident<'_, '_> {
         let mut report = GenReport {
             prompt_tokens: prompt.len(),
             method: if k == 0 {
-                "K=0 BF16 Direct-SCAL greedy".into()
+                if remote.is_some_and(Remote::needs_row) {
+                    "K=0 BF16 Direct-SCAL host readout".into()
+                } else {
+                    "K=0 BF16 Direct-SCAL greedy".into()
+                }
             } else if adaptive {
                 "dflash2 K=1,3,7 BF16 Direct-SCAL greedy".into()
             } else {
@@ -70,7 +126,17 @@ impl Resident<'_, '_> {
         s.live
             .begin_request(prompt.len() as u64, &report.method, "");
         let start = Instant::now();
-        if cancelled() {
+        if let Some(tap) = taps.as_deref_mut() {
+            tap.begin(s, prompt.len(), params)?;
+        }
+        let progress = |n: usize| -> Result<bool> {
+            Ok(if let Some(r) = remote {
+                r.prompt_progress(n as u64, 0)?
+            } else {
+                false
+            })
+        };
+        if cancelled() || progress(0)? {
             report.stopped_by_cancel = true;
             return Ok(report);
         }
@@ -86,13 +152,17 @@ impl Resident<'_, '_> {
             let (input, n) = prompt_block(prompt, lane.pos)?;
             let last = lane.pos + n == prompt.len();
             let r = s.step(&lane, &input)?;
-            let anchor = r.tokens[n - 1];
             let committed = lane.pos + n;
             s.live.prefill_progress(committed as u64);
-            if cancelled() {
+            if cancelled() || progress(committed)? {
                 report.stopped_by_cancel = true;
                 return Ok(report);
             }
+            let anchor = if last && !budget.is_exhausted() {
+                s.pick(remote, r.tokens[n - 1], input.len(), lane.odd, n - 1)?
+            } else {
+                r.tokens[n - 1]
+            };
             if k > 0
                 && (!last
                     || (budget.remaining() > 1
@@ -110,7 +180,14 @@ impl Resident<'_, '_> {
                 report.generated_tokens.push(anchor);
                 report.stopped_by_eos = eos(params, self.spec, anchor);
                 budget.record_emitted(1);
-                token(anchor)?;
+                if let Some(tap) = taps.as_deref_mut() {
+                    tap.commit(s, start, 0, prompt.len(), 1)?;
+                }
+                if let Some(r) = remote {
+                    report.stopped_by_cancel = r.block(&[anchor], 0, params.insight.as_ref())?;
+                } else {
+                    token(anchor)?;
+                }
             }
         }
         let first = Instant::now();
@@ -119,7 +196,7 @@ impl Resident<'_, '_> {
         if !report.generated_tokens.is_empty() {
             s.live.first_token(Some(report.ttft_ms), 1);
         }
-        while !budget.is_exhausted() && !report.stopped_by_eos {
+        while !budget.is_exhausted() && !report.stopped_by_eos && !report.stopped_by_cancel {
             if cancelled() {
                 report.stopped_by_cancel = true;
                 break;
@@ -146,6 +223,9 @@ impl Resident<'_, '_> {
                 return Err("invalid DFlash2 anchor or cursor".into());
             }
             let block = &next[..t];
+            if let Some(host) = remote.filter(|_| t > 1) {
+                host.preview(&block.iter().map(|&id| id as u32).collect::<Vec<_>>())?;
+            }
             let r = s.step(&lane, block)?;
             if r.count == 0 || r.count > t || r.tokens[..r.count - 1] != block[1..r.count] {
                 return Err("invalid DFlash2 verify prefix".into());
@@ -156,10 +236,17 @@ impl Resident<'_, '_> {
                     report.stopped_by_cancel = true;
                     break;
                 }
+                let id = if t == 1 {
+                    s.pick(remote, id, t, lane.odd, 0)?
+                } else {
+                    id
+                };
                 report.generated_tokens.push(id);
                 budget.record_emitted(1);
                 n += 1;
-                token(id)?;
+                if remote.is_none() {
+                    token(id)?;
+                }
                 report.stopped_by_eos = eos(params, self.spec, id);
                 if report.stopped_by_eos || budget.is_exhausted() {
                     break;
@@ -178,6 +265,18 @@ impl Resident<'_, '_> {
                 for v in &mut hits[..n - 1] {
                     *v += 1;
                 }
+            }
+            if let Some(tap) = taps.as_deref_mut() {
+                tap.step(s, lane.pos, t, n)?;
+                tap.commit(s, start, lane.pos, t, n)?;
+            }
+            if let Some(host) = remote {
+                let begin = report.generated_tokens.len() - n;
+                report.stopped_by_cancel |= host.block(
+                    &report.generated_tokens[begin..],
+                    (t - 1) as u64,
+                    params.insight.as_ref(),
+                )?;
             }
             s.live.step(n as u64, (t - 1) as u64, (n - 1) as u64);
             if report.stopped_by_cancel || report.stopped_by_eos || budget.is_exhausted() {
@@ -220,6 +319,23 @@ impl Resident<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn logit_rows_end_at_the_last_real_token() -> Result<()> {
+        let h = Arena::hbm(0x1001_6000_0000_0000, 2 * VOCAB as u64 * 32)?.backing();
+        for t in WIDTHS {
+            let bytes = 2 * VOCAB as u64;
+            let logits = h.subspan(0, bytes * t)?;
+            for row in 0..t as usize {
+                let slice = logits_row(logits, t as usize, row)?;
+                assert_eq!(slice.address(), h.address() + bytes * row as u64);
+                assert_eq!(slice.bytes(), bytes);
+            }
+            assert!(logits_row(logits, t as usize, t as usize).is_err());
+            assert!(logits_row(logits, t as usize, usize::MAX).is_err());
+        }
+        assert!(logits_row(h, 2, 0).is_err());
+        Ok(())
+    }
     #[test]
     fn prompt_padding_and_terminal_replay_fit_the_plan() {
         for len in (1..=65).chain(4032..=4096) {

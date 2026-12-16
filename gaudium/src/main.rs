@@ -1158,8 +1158,11 @@ fn print_usage() {
          \x20                       guarded reports. The original Compact image is the default.\n\
          \x20 --q4-direct-model <id> With --serve, select a separate BF16 text alias.\n\
          \x20                       Other models stay on Wave. Repeat for more IDs.\n\
-         \x20                       Use one lane, context 4096, no vision or drafter,\n\
+         \x20                       Use one lane, context 4096, no vision,\n\
          \x20                       Reports, token and an absolute --q4-direct-nic profile.\n\
+         \x20                       Add --draft-model <id>=<dir> for adaptive DFlash2 on greedy\n\
+         \x20                       requests (K=1,3,7). Sampling, logprobs and host picks use\n\
+         \x20                       K=0. A DFlash2 alias does not cache prompt prefixes.\n\
          \x20                       --q4-direct-worker is an internal socket entry point.\n\
          \x20 --q4-direct-nic <dir> With --q4-direct, verify the staged scale-up NICs at boot.\n\
          \x20                       Discovery only unless a tap is requested. Requires a staged\n\

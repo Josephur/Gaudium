@@ -19,9 +19,16 @@ impl Comparison {
         matches!(self, Self::Aliases(routes) if matches!(routes.get(id), Some(aliases::Route::DSpine { .. })))
     }
 
+    // A DFlash2 worker can preview a greedy verification block without
+    // accepting a grammar or penalty inside that block.
+    pub(super) fn preview_worker(&self, id: &str) -> bool {
+        matches!(self, Self::Aliases(routes) if matches!(routes.get(id),
+            Some(aliases::Route::DSpine { .. } | aliases::Route::Qwen4 { dflash: true, .. })))
+    }
+
     // Both DSpine owners compare each proposal with the actual target pick,
-    // including a grammar or penalty applied on the host. Only the worker
-    // forwards live draft previews to the parent.
+    // including a grammar or penalty applied on the host. The DFlash2
+    // worker serves those requests from the target alone.
     pub(super) fn verifies_host_picks(&self, id: &str) -> bool {
         matches!(self, Self::DSpine { .. }) || self.dspine_worker(id)
     }
@@ -295,8 +302,18 @@ mod tests {
                     },
                 ),
                 (
+                    "dflash".into(),
+                    Route::Qwen4 {
+                        dflash: true,
+                        h6: "coefficients".into(),
+                        profile: "reports".into(),
+                        bytes: 1,
+                    },
+                ),
+                (
                     "token".into(),
                     Route::Qwen4 {
+                        dflash: false,
                         h6: "coefficients".into(),
                         profile: "reports".into(),
                         bytes: 1,
@@ -307,6 +324,11 @@ mod tests {
         );
         assert!(routed.verifies_host_picks("draft"));
         assert!(routed.dspine_worker("draft"));
+        assert!(routed.preview_worker("draft"));
+        assert!(routed.preview_worker("dflash"));
+        assert!(!routed.verifies_host_picks("dflash"));
+        assert!(!routed.preview_worker("token"));
+        assert!(!routed.preview_worker("wave"));
         assert!(!routed.verifies_host_picks("token"));
         assert!(!routed.verifies_host_picks("wave"));
         assert!(!Comparison::WaveSteps.verifies_host_picks("draft"));

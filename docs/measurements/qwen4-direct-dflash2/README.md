@@ -127,3 +127,44 @@ Wave planned 93.06 GiB and reached 66.88 GiB RSS. All twelve processes
 exited successfully with no device reset. One held-out process had a final
 health sample after the device allocation was released. That sample is
 excluded from active-clock checks.
+
+## HTTP serving check
+
+Use a [routed Direct alias](../../g2cfirm.md#serving-a-direct-alias-alongside-wave)
+with a DFlash2 checkpoint. The following three requests exercised a
+single server with the same BF16 settings, a 208-token chat prompt and
+40 greedy output tokens. The prompt contained twelve numbered freight
+records and asked for a summary of the first eight. Observatory was on.
+The active request also asked for draft previews, Context Radar and
+seven Mind Reader probes. Prefix reuse was off throughout.
+
+| Request | Decode tok/s | Wall tok/s | ms/step | Tokens/step | TTFT ms | Prefill tok/s |
+|---|---:|---:|---:|---:|---:|---:|
+| K=0 | 141.53 | 79.61 | 7.066 | 1.0 | 226.86 | 916.93 |
+| Adaptive | 332.30 | 114.76 | 11.736 | 3.9 | 231.20 | 899.73 |
+| Adaptive with readouts | 235.75 | 100.88 | 16.543 | 3.9 | 231.09 | 900.38 |
+
+These are single functional checks. Wall rate divides all 40 tokens
+by server TTFT plus decode time and excludes admission and model load.
+Decode rate counts 39 tokens after the first. The Direct reservation
+was 72.27 GiB including the SDK. Both adaptive replies recorded 20,946
+patched and 13,614 skipped expert descriptors and nine in-loop drafts.
+That gives 120.93 GB of logical reads by the estimate above. The rates
+were 1,030 GB/s (42.1% of peak) with readouts off and 731 GB/s (29.8%)
+with them on. K=0 gave 941 GB/s (38.4%). Physical traffic was unavailable.
+For comparisons across workloads, use the repeated trials above.
+
+All three replies had the same IDs. Both adaptive requests accepted
+29 of 44 proposals in ten launches. The active stream settled all ten
+previews, delivered ten Radar frames and reported all 39 committed
+decode rows to Mind Reader. The Observatory routing record describes
+the first input row of each launch. The extra rows do not contribute
+expert IDs to that record.
+
+Seventeen token-array prompts from 1 through 3,944 positions also
+matched K=0. Seeded sampling and log probabilities used K=0 and matched
+their explicit target controls. Disconnects during prefill and after a
+draft preview each allowed a clean subsequent request. The same server
+switched to Qwen3.8 DSpine with host vision in both FP8 and BF16. Each
+precision matched its own K=0 on two color fixtures and a text request,
+with and without Radar and Mind Reader.

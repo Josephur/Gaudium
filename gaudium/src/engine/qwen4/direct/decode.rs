@@ -1,8 +1,9 @@
 //! One Direct-SCAL context per engine. The worker owns every SCAL handle
 //! from open through drain and close, including when a caller disconnects.
 mod cache;
-mod speculative;
 mod profile;
+mod speculative;
+pub(super) use speculative::dflash_plan;
 pub(super) mod step;
 mod taps;
 use crate::engine::insight::direct::{DirectPlan, VerifiedArcs};
@@ -50,7 +51,7 @@ fn failed_close(status: &Teardown, reason: String) -> String {
 /// Only a host picker rejection after a completed row is request-local.
 /// Device, ledger, lease and readback failures must close the owner.
 #[derive(Debug)]
-struct PickRejected(String);
+pub(super) struct PickRejected(pub(super) String);
 
 impl std::fmt::Display for PickRejected {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -228,7 +229,7 @@ pub(super) fn load_with_transport(
     let draft = speculative::validate(
         cfg,
         options,
-        remote.is_some() || nic.is_some() || tapped || readout.is_some() || resume.is_some(),
+        readout.is_some() || resume.is_some() || (remote.is_none() && (nic.is_some() || tapped)),
     )?;
     let draft_k = draft.as_ref().map(speculative::Config::max_k);
     crate::signals::register_direct()?;
@@ -315,7 +316,7 @@ impl GenEngine for Engine {
         on_token: &mut dyn FnMut(i32),
     ) -> Reply<GenReport> {
         if let Some(k) = self.draft_k {
-            speculative::admit(prompt, params, k)?;
+            speculative::admit_for(prompt, params, k, self.remote)?;
         } else {
             step::admit(prompt, params)?;
         }
@@ -440,6 +441,17 @@ impl super::Options {
             return Err("Direct NIC taps require --q4-direct-nic and --q4-direct-plan token".into());
         }
         DirectPlan::new(super::super::insight::tap_model(spec), KV_CHUNK, 1, probes)
+    }
+
+    /// Validate the exact per-alias DFlash2 reservation before queue admission.
+    pub(crate) fn dflash_bytes(self, spec: &ModelSpec, cfg: &EngineConfig) -> Reply<u64> {
+        let taps = self.tap_plan(spec, cfg.probes_file.as_deref(), true)?;
+        let (_, report) = dflash_plan(self, cfg, spec, taps.as_ref())?;
+        report
+            .totals()
+            .into_iter()
+            .try_fold(0u64, u64::checked_add)
+            .ok_or_else(|| "Direct DFlash2 serving allocation overflow".into())
     }
 
     /// Check the same resident plan as the worker without opening a device.
