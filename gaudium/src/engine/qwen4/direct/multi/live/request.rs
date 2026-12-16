@@ -7,6 +7,42 @@ use crate::{
     engine::{GenParams, GenReport},
 };
 
+use std::sync::mpsc::{channel, Sender};
+
+// TODO(rusty-bends-overhaul): only the compute owner touches the DAG.
+// The reader publishes its pending block first and waits for the parent's
+// acknowledgment before sending a new preview. At most one drained result
+// can be discarded, and no reader outlives the step or its staging buffer.
+fn while_delivering<T>(
+    deliver: impl FnOnce() -> std::result::Result<bool, String> + Send,
+    preview: impl FnOnce(&[u32]) -> std::io::Result<()> + Send,
+    compute: impl FnOnce(&Sender<Vec<u32>>) -> Result<T>,
+) -> Result<Option<T>> {
+    std::thread::scope(|scope| {
+        let (send, receive) = channel::<Vec<u32>>();
+        let reader = std::thread::Builder::new()
+            .name("direct-probes".into())
+            .spawn_scoped(scope, move || -> std::result::Result<bool, String> {
+                if deliver()? {
+                    return Ok(true);
+                }
+                if let Ok(ids) = receive.recv() {
+                    preview(&ids).map_err(|e| e.to_string())?;
+                }
+                Ok(false)
+            })?;
+        // Unblock a waiting reader on K=0 and also when the drafter
+        // fails. Always join before propagating either error.
+        let result = compute(&send);
+        drop(send);
+        let stop = reader
+            .join()
+            .map_err(|_| "Direct readout thread panicked")??;
+        let result = result?;
+        Ok((!stop).then_some(result))
+    })
+}
+
 fn eos(p: &GenParams, spec: &ModelSpec, id: i32) -> bool {
     p.stop_on_eos && (spec.eos_token_ids.contains(&id) || p.extra_eos_ids.contains(&id))
 }
@@ -196,15 +232,15 @@ impl Resident<'_, '_> {
         if !report.generated_tokens.is_empty() {
             s.live.first_token(Some(report.ttft_ms), 1);
         }
-        while !budget.is_exhausted() && !report.stopped_by_eos && !report.stopped_by_cancel {
-            if cancelled() {
-                report.stopped_by_cancel = true;
-                break;
-            }
+        let prepare = |s: &mut Session<'_, '_>,
+                       lane: &Lane,
+                       next: &mut Vec<i32>,
+                       report: &GenReport,
+                       remaining: u64|
+         -> Result<()> {
             let max = width(k, lane.pos);
             let t = if adaptive && max > 1 {
-                self.draft
-                    .choose(s, lane.prev, budget.remaining().try_into()?)?
+                self.draft.choose(s, lane.prev, remaining.try_into()?)?
             } else {
                 max
             };
@@ -222,11 +258,27 @@ impl Resident<'_, '_> {
             {
                 return Err("invalid DFlash2 anchor or cursor".into());
             }
-            let block = &next[..t];
-            if let Some(host) = remote.filter(|_| t > 1) {
-                host.preview(&block.iter().map(|&id| id as u32).collect::<Vec<_>>())?;
+            next.truncate(t);
+            Ok(())
+        };
+        let mut ready = None;
+        while !budget.is_exhausted() && !report.stopped_by_eos && !report.stopped_by_cancel {
+            if cancelled() {
+                report.stopped_by_cancel = true;
+                break;
             }
-            let r = s.step(&lane, block)?;
+            let r = match ready.take() {
+                Some(verified) => verified,
+                None => {
+                    prepare(s, &lane, &mut next, &report, budget.remaining())?;
+                    if let Some(host) = remote.filter(|_| next.len() > 1) {
+                        host.preview(&next.iter().map(|&id| id as u32).collect::<Vec<_>>())?;
+                    }
+                    s.step(&lane, &next)?
+                }
+            };
+            let block = next.as_slice();
+            let t = block.len();
             if r.count == 0 || r.count > t || r.tokens[..r.count - 1] != block[1..r.count] {
                 return Err("invalid DFlash2 verify prefix".into());
             }
@@ -266,34 +318,68 @@ impl Resident<'_, '_> {
                     *v += 1;
                 }
             }
-            if let Some(tap) = taps.as_deref_mut() {
-                tap.step(s, lane.pos, t, n)?;
-                tap.commit(s, start, lane.pos, t, n)?;
-            }
-            if let Some(host) = remote {
-                let begin = report.generated_tokens.len() - n;
-                report.stopped_by_cancel |= host.block(
-                    &report.generated_tokens[begin..],
-                    (t - 1) as u64,
-                    params.insight.as_ref(),
-                )?;
-            }
-            s.live.step(n as u64, (t - 1) as u64, (n - 1) as u64);
-            if report.stopped_by_cancel || report.stopped_by_eos || budget.is_exhausted() {
-                break;
-            }
-            if cancelled() {
-                report.stopped_by_cancel = true;
-                break;
-            }
-            // Every emitted row will index the next request-local state.
-            let proposed = if width(k, lane.pos + n) > 1 {
-                self.draft.propose(s, &lane, &r, n, false, false)?
+            let last = report.stopped_by_cancel || report.stopped_by_eos || budget.is_exhausted();
+            let ids = &report.generated_tokens[report.generated_tokens.len() - n..];
+            let drafted = (t - 1) as u64;
+            let insight = params.insight.as_ref();
+            let work = if let Some(tap) = taps.as_deref_mut() {
+                tap.step(s, lane.pos, t, n, start, !last && remote.is_some())?
             } else {
-                Vec::new()
+                None
             };
-            lane.advance(block, n)?;
-            next = proposed;
+            s.live.step(n as u64, drafted, (n - 1) as u64);
+            let advance = |s: &mut Session<'_, '_>, lane: &mut Lane| -> Result<Vec<i32>> {
+                let proposed = if width(k, lane.pos + n) > 1 {
+                    self.draft.propose(s, lane, &r, n, false, false)?
+                } else {
+                    Vec::new()
+                };
+                lane.advance(block, n)?;
+                Ok(proposed)
+            };
+            if let Some(pending) = work {
+                let host = remote.ok_or("missing readout owner")?;
+                let computed = while_delivering(
+                    move || {
+                        pending.finish()?;
+                        host.block(ids, drafted, insight).map_err(|e| e.to_string())
+                    },
+                    |inputs| host.preview(inputs),
+                    |preview| {
+                        let mut inputs = advance(s, &mut lane)?;
+                        prepare(s, &lane, &mut inputs, &report, budget.remaining())?;
+                        if inputs.len() > 1 {
+                            // A dropped receiver means the parent stopped.
+                            if preview
+                                .send(inputs.iter().map(|&i| i as u32).collect())
+                                .is_err()
+                            {
+                                return Ok(None);
+                            }
+                        }
+                        let verified = s.step(&lane, &inputs)?;
+                        Ok(Some((inputs, verified)))
+                    },
+                )?;
+                let Some((inputs, verified)) = computed.flatten() else {
+                    report.stopped_by_cancel = true;
+                    break;
+                };
+                next = inputs;
+                ready = Some(verified);
+            } else {
+                if let Some(host) = remote {
+                    report.stopped_by_cancel |= host.block(ids, drafted, insight)?;
+                }
+                if last || report.stopped_by_cancel {
+                    break;
+                }
+                if cancelled() {
+                    report.stopped_by_cancel = true;
+                    break;
+                }
+                next = advance(s, &mut lane)?;
+            }
         }
         let steps = report.launches as f64;
         let count = report.generated_tokens.len().saturating_sub(1);
@@ -319,6 +405,83 @@ impl Resident<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn overlap_orders_the_ack_and_preview_and_drains_before_the_next_block() -> Result<()> {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering::SeqCst},
+            Barrier,
+        };
+        let phase = AtomicUsize::new(0);
+        let ready = Barrier::new(2);
+        let result = while_delivering(
+            || {
+                ready.wait();
+                assert_eq!(phase.swap(2, SeqCst), 1);
+                Ok(false)
+            },
+            |inputs| {
+                assert_eq!(inputs, [10, 11]);
+                assert_eq!(phase.swap(3, SeqCst), 2);
+                Ok(())
+            },
+            |tx| {
+                tx.send(vec![10, 11])?;
+                assert_eq!(phase.swap(1, SeqCst), 0);
+                ready.wait();
+                Ok(42)
+            },
+        )?;
+        assert_eq!(phase.load(SeqCst), 3);
+        assert_eq!(result, Some(42));
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_discards_the_successor_and_suppresses_its_preview() -> Result<()> {
+        use std::sync::Barrier;
+        let queued = Barrier::new(2);
+        let result = while_delivering(
+            || {
+                queued.wait();
+                Ok(true)
+            },
+            |_| panic!("unacknowledged preview"),
+            |tx| {
+                tx.send(vec![8, 9])?;
+                queued.wait();
+                Ok(123)
+            },
+        )?;
+        assert_eq!(result, None);
+        Ok(())
+    }
+
+    #[test]
+    fn reader_and_compute_failures_propagate_even_at_cancel_or_no_preview() {
+        let unwritten = |_: &[u32]| panic!("no preview on K=0");
+        assert_eq!(
+            while_delivering(|| Ok(false), unwritten, |_| Ok(8)).unwrap(),
+            Some(8)
+        );
+        for stop in [false, true] {
+            let err = while_delivering::<()>(|| Ok(stop), unwritten, |_| Err("compute".into()))
+                .unwrap_err();
+            assert_eq!(err.to_string(), "compute");
+        }
+        let err = while_delivering(|| Err("probe".into()), unwritten, |_| Ok(42)).unwrap_err();
+        assert_eq!(err.to_string(), "probe");
+        let err = while_delivering(
+            || Ok(false),
+            |_| Err(std::io::Error::other("preview")),
+            |tx| {
+                tx.send(vec![1, 2])?;
+                Ok(1)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "preview");
+    }
+
     #[test]
     fn logit_rows_end_at_the_last_real_token() -> Result<()> {
         let h = Arena::hbm(0x1001_6000_0000_0000, 2 * VOCAB as u64 * 32)?.backing();
