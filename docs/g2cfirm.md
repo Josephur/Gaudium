@@ -508,11 +508,25 @@ The BF16 target uses a BF16 drafter. Both paths can verify 7 or 15 drafts.
 They share the 4096-position allocation and expose a 3968-token budget.
 The server reserves the rest for the last verification step.
 
-Both DSpine and K=0 process prompts in tiles of 64, 128 or 256 rows.
+DSpine and K=0 share the same prompt calculation. Direct divides the
+prompt into tiles of 64, 128 or 256 rows. An unpaired first tile of
+128 or 256 rows with at least three quarters of its rows filled
+uses [batched FP32 matrix products](measurements/direct-prompt/README.md).
+These operate on all 48 DeltaNet heads in 64-row chunks. The state
+updates run in order. The change in rounding can affect subsequent
+tokens compared with the earlier serial calculation.
+
 On long text prompts, Direct can start the second 256-row tile while
-the first is still moving through the layers. Each layer finishes the
-earlier tile before it reads that state for the next tile. Images use
-the sequential path. Padding never advances the token position.
+the first is still moving through the layers. In FP8, the first tile
+of a pair uses batched products. The second does too when at least 192
+of its rows are valid. In BF16, both tiles use batched products when
+the second has at least 224 valid rows. Both use the serial recurrence
+below that threshold. A trailing single tile uses the serial recurrence.
+Images use only single tiles. Padding never advances the token position.
+
+Rebuild the kernel package with the executable. This path needs the
+new prompt kernels and the stock MME command allocation of 96 MiB.
+The Qwen4 Compact and Reports profiles keep their 64 MiB limit.
 
 Ordinary seeded sampling runs on the card. For constrained JSON, tool arguments, penalties or log
 probabilities, the host reads the required target rows. DSpine still
@@ -523,11 +537,13 @@ With `--serve`, a positive `--prefix-cache` reserves one HBM slot per
 resident Direct DSpine model. The slot holds the full state at the end
 of the last eligible text prompt. A repeat reuses this state. A longer
 prompt can resume there if it starts with the same token IDs and the
-remaining tiles fit. For edits to an earlier prompt, the same allocation
-can also hold three intermediate states at 512-token boundaries. Direct
-resumes from the latest available boundary shared by both prompts and
-processes the changed ending. At least one fresh row must follow an
-intermediate state to produce the first prediction. The server reports
+remaining tiles fit. An extension can change which tiles use batched
+arithmetic. Direct reuses a prefix only if the new prompt would have
+computed the same state from scratch. The slot can also hold three
+intermediate states at 512-token boundaries. If the last state is
+incompatible or the prompt was edited, Direct resumes from the latest
+shared boundary it still holds, or starts over. At least one fresh row
+must follow an intermediate state to produce the first prediction. The server reports
 the number of reused tokens in its progress and timing events.
 
 An entry saved by K=0 lacks the draft context, so a subsequent DSpine
