@@ -1,6 +1,6 @@
 //! The pinned shapes consumed by one Qwen3.8 dense lane. Each row count,
 //! replay mode and post-projection table is a separate launch contract.
-use super::abi::{pin, signature, space, Program};
+use super::abi::{self, pin, signature, space, Program};
 use g2cf_exec::tpc::{
     Element::*,
     Operand::{Input, Output},
@@ -259,10 +259,13 @@ static PROMPT_GRIDS: &[&[Entry]] = &[
     prompt_contracts!(256u32),
 ];
 
+mod paged;
+
 pub(super) fn entries() -> impl Iterator<Item = &'static Entry> {
     CATALOG
         .iter()
         .chain(PROMPT_GRIDS.iter().flat_map(|grid| grid.iter()))
+        .chain(paged::entries())
 }
 
 pub(super) static CATALOG: &[Entry] = &[

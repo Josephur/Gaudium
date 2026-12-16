@@ -115,7 +115,20 @@ fn tiles(m: u32, n: u32) -> u32 {
         _ => 0,
     }
 }
-pub(super) fn project(d: Dense, [a, b, c]: [Span; 3]) -> Result<Vec<Operation>> {
+#[cfg(test)]
+fn project(d: Dense, spans: [Span; 3]) -> Result<Vec<Operation>> {
+    project_at(d, spans, false)
+}
+
+fn issued(m: u32, n: u32, local: bool) -> u32 {
+    if local {
+        n.div_ceil(8192)
+    } else {
+        tiles(m, n)
+    }
+}
+
+pub(super) fn project_at(d: Dense, [a, b, c]: [Span; 3], local: bool) -> Result<Vec<Operation>> {
     if d.kind != Format::Bf16
         || d.k != HIDDEN
         || d.n != TOTAL
@@ -124,22 +137,27 @@ pub(super) fn project(d: Dense, [a, b, c]: [Span; 3]) -> Result<Vec<Operation>> 
     {
         return Err("invalid projection group".into());
     }
+    let input = if local { Input::Sram } else { Input::Hbm };
     // Validate the whole original extent and aliases first.
-    let original = d.products([a, b, c])?;
+    let original = d.for_location([a, b, c], super::super::commands::Attention::Full, input)?;
     let [Operation::Gemm(g)] = original.as_slice() else {
         return Err("invalid projection tiles".into());
     };
-    if g.tile_count() != tiles(d.m, d.n) {
+    if g.tile_count() != issued(d.m, d.n, local) {
         return Err("unexpected original descriptor geometry".into());
     }
     let mut parts = Vec::with_capacity(2);
     for (z, width) in [(false, QKV), (true, Z)] {
         let s = Dense { n: width, ..d };
-        let mut ops = s.products([a, split_span(b, d.k, z)?, split_span(c, d.m, z)?])?;
+        let mut ops = s.for_location(
+            [a, split_span(b, d.k, z)?, split_span(c, d.m, z)?],
+            super::super::commands::Attention::Full,
+            input,
+        )?;
         let [Operation::Gemm(p)] = ops.as_slice() else {
             return Err("unexpected split product".into());
         };
-        if p.tile_count() != tiles(d.m, width) {
+        if p.tile_count() != issued(d.m, width, local) {
             return Err("unexpected split descriptor geometry".into());
         }
         parts.append(&mut ops);
@@ -185,7 +203,13 @@ fn check_local<'a>(start: usize, get: impl Fn(usize) -> &'a [usize]) -> Result<(
 }
 
 #[cfg(test)]
-pub(super) fn audit(section: &Section, lib: &Library, t: u32, native: bool) -> Result<usize> {
+pub(super) fn audit(
+    section: &Section,
+    lib: &Library,
+    t: u32,
+    native: bool,
+    local: bool,
+) -> Result<usize> {
     use Operand::{Input, Output};
     let order = section.order.inverse(section.len())?;
     let mut count = 0;
@@ -215,7 +239,7 @@ pub(super) fn audit(section: &Section, lib: &Library, t: u32, native: bool) -> R
                     panic!("missing split projection")
                 };
                 assert_eq!(g.dimensions(), [t, HIDDEN, n]);
-                assert_eq!(g.tile_count(), tiles(t, n));
+                assert_eq!(g.tile_count(), issued(t, n, local));
                 let [a, b, c] = g.matrix_spans();
                 let Call::Kernel(slot, args) = call(kernel) else {
                     panic!("missing split consumer")
@@ -252,7 +276,7 @@ pub(super) fn audit(section: &Section, lib: &Library, t: u32, native: bool) -> R
                     if i == 1 || i == 2 {
                         let n = if i == 1 { QKV } else { Z };
                         assert_eq!(g.dimensions(), [t, HIDDEN, n]);
-                        assert_eq!(g.tile_count(), tiles(t, n));
+                        assert_eq!(g.tile_count(), issued(t, n, local));
                         assert_eq!(c.1, u64::from(t * n) * 2);
                         assert_eq!(b.1, u64::from(HIDDEN * n) * 2);
                     }

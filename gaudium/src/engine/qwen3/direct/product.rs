@@ -16,6 +16,14 @@ pub(super) enum Format {
     Partial,
 }
 
+/// Keep the short-context plan and its measured command budget independent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Input {
+    Hbm,
+    PagedHbm,
+    Sram,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Dense {
     pub(super) kind: Format,
@@ -37,6 +45,46 @@ fn bf(b: Span, pitch: u32) -> Bf16Matrix {
 }
 fn fp(b: Span, pitch: u32) -> Fp8Matrix {
     Fp8Matrix::new(b.address(), b.bytes(), pitch, 7)
+}
+
+// The sliding draft cache exceeds the single reduction limit. The
+// split adds one BF16 rounding to proposals only. Target verification
+// is independent and always uses the unsplit, full attention result.
+// TODO(rusty-bends-overhaul): both inner ranges partition one head and
+// the pitched A view of each range ends inside the same head.
+pub(super) fn draft_values(a: Span, b: Span, out: [Span; 2]) -> Result<Vec<Operation>> {
+    const R: u64 = super::RING;
+    let views = [a, b, out[0], out[1]];
+    if [
+        64 * R * 2 * 8,
+        128 * R * 2 * 8,
+        64 * 128 * 2 * 8,
+        64 * 128 * 2 * 8,
+    ] != views.map(|x| x.bytes())
+        || views
+            .iter()
+            .enumerate()
+            .any(|(i, x)| views[..i].iter().any(|y| y.overlaps(*x)))
+    {
+        return Err("invalid draft value spans".into());
+    }
+    let mut ops = vec![];
+    for h in 0..8 {
+        for (off, k, dst) in [(0, 8192, out[0]), (8192, R - 8192, out[1])] {
+            let x = a.subspan((h * 64 * R + off) * 2, (63 * R + k) * 2)?;
+            let w = b.subspan((h * R + off) * 128 * 2, k * 128 * 2)?;
+            let y = dst.subspan(h * 64 * 128 * 2, 64 * 128 * 2)?;
+            ops.push(Operation::Gemm(Gemm::bf16(
+                64,
+                k as u32,
+                128,
+                bf(x, R as u32),
+                bf(w, 128),
+                bf(y, 128),
+            )?));
+        }
+    }
+    Ok(ops)
 }
 
 impl Dense {
@@ -70,6 +118,26 @@ impl Dense {
         buffers: [Span; 3],
         attention: Attention,
     ) -> Result<Vec<Operation>> {
+        self.for_location(buffers, attention, Input::Hbm)
+    }
+    pub(super) fn for_location(
+        self,
+        buffers: [Span; 3],
+        attention: Attention,
+        input: Input,
+    ) -> Result<Vec<Operation>> {
+        let local = input == Input::Sram;
+        if local
+            && !(self.m == 256
+                && self.batches == 1
+                && matches!(
+                    (self.k, self.n),
+                    (17408 | 6144, 5120)
+                        | (5120, 17408 | 16384 | 12288 | 10240 | 6144 | 1024 | 128)
+                ))
+        {
+            return Err(format!("unqualified SRAM projection {self:?}").into());
+        }
         let bytes = self.bytes()?;
         for (index, b) in buffers.iter().enumerate() {
             if !b.address().is_multiple_of(CACHE_LINE)
@@ -148,7 +216,35 @@ impl Dense {
                                 rows: u32,
                                 columns: u32|
                      -> Result<Operation> {
-                        let p = if kind == Format::Quant {
+                        // TODO(rusty-bends-overhaul): retain A across full-K column walks
+                        // only for the checked 256-row FP8 projections in HBM.
+                        let panel = match input {
+                            Input::Hbm => false,
+                            Input::Sram => columns != 128,
+                            Input::PagedHbm => matches!(
+                                (kind, rows, k, columns),
+                                (Format::Quant, 256, 5120, 12288 | 16384 | 17408)
+                            ),
+                        };
+                        let p = if panel && kind == Format::Bf16 {
+                            Gemm::bf16_panel_nk(
+                                rows,
+                                k,
+                                columns,
+                                bf(a, k),
+                                bf(b, k),
+                                bf(c, columns),
+                            )?
+                        } else if panel {
+                            Gemm::fp8_143_panel_nk(
+                                rows,
+                                k,
+                                columns,
+                                fp(a, k),
+                                fp(b, k),
+                                bf(c, columns),
+                            )?
+                        } else if kind == Format::Quant {
                             if k > 8192
                                 || columns == 248320
                                 || (rows <= 16
@@ -188,7 +284,10 @@ impl Dense {
                         } else {
                             Gemm::bf16(rows, k, columns, bf(a, k), bf(b, columns), bf(c, columns))?
                         };
-                        let p = if rows >= 128 {
+                        let p = if panel {
+                            p.with_panel_walk(256, 8192, !local)
+                                .ok_or("no projection panel")?
+                        } else if rows >= 128 {
                             p.with_tall_nk().ok_or("no tall path for this product")?
                         } else {
                             // TODO(rusty-bends-overhaul): this changes only N traversal, never K or the view strides.
@@ -228,6 +327,27 @@ mod tests {
         d.bytes()
             .unwrap()
             .map(|v| ar.persistent(v * u64::from(d.batches), CACHE_LINE).unwrap())
+    }
+    #[test]
+    fn short_prompt_keeps_its_original_projection_schedule() -> Result<()> {
+        for (n, tiles) in [(12288, 24), (16384, 32), (17408, 34)] {
+            let d = Dense {
+                kind: Format::Quant,
+                m: 256,
+                k: 5120,
+                n,
+                batches: 1,
+            };
+            let spans = reserve(d);
+            for (input, expected) in [(Input::Hbm, tiles), (Input::PagedHbm, n.div_ceil(8192))] {
+                let ops = d.for_location(spans, Attention::Full, input)?;
+                let [Operation::Gemm(g)] = ops.as_slice() else {
+                    panic!("expected one complete reduction")
+                };
+                assert_eq!(g.tile_count(), expected);
+            }
+        }
+        Ok(())
     }
     #[test]
     fn full_reductions_of_the_dense_target() {

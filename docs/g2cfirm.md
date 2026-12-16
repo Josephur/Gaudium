@@ -8,7 +8,7 @@ Keep the installed images in place.
 | Entry point | Execution and firmware | Coverage |
 | --- | --- | --- |
 | Ordinary `--serve` and `--generate` | Wave MME or MME passthrough, with the existing scheduler and optional Gaudium NIC firmware | Normal model loading, drafting, concurrent requests and server features |
-| `--generate --q3-direct` and `--serve --q3-direct` | Direct-SCAL with the stock compute profile and optional Gaudium NIC firmware | Qwen3.8-27B, BF16 or FP8, DSpine or K = 0, one lane, context 4096, host vision |
+| `--generate --q3-direct` and `--serve --q3-direct` | Direct-SCAL with the stock compute profile and optional Gaudium NIC firmware | Qwen3.8-27B, BF16 or FP8, DSpine or K = 0, one lane, context 4096 or 262144, host vision |
 | `--generate --q4-direct` and `--serve --q4-direct` | Direct-SCAL, with the Compact MME or the requested G2R1 reader | BF16 Qwen4-35B-A3B, one text request at a time, K = 0, context 4096 |
 | `--q4-v5-experts` and `--q4-v5-readout` | V5 owner with a separate scheduler, MME, TPC and eDMA image set | Numerical qualification of the eight-expert group and full output head from private captures |
 
@@ -499,14 +499,37 @@ copies. The parent continues to report per-request progress to clients.
 
 See the [one-lane DSpine and K=0 measurements](measurements/qwen38-direct/README.md)
 for latency, throughput, memory and quality across the two backends.
+The [long-context measurements](measurements/direct-long-context/README.md)
+include fresh prompts at four lengths and the early stopping procedure.
 
 Use a matching dense Qwen3.8-27B checkpoint and a 16-row DSpine drafter.
 The target keeps a BF16 readout and KV, with recurrent state in FP32.
 The FP8 target selects the FP8 drafter and draft readout. Supply the
 per-model activation scales and the corresponding packed weight cache.
 The BF16 target uses a BF16 drafter. Both paths can verify 7 or 15 drafts.
-They share the 4096-position allocation and expose a 3968-token budget.
-The server reserves the rest for the last verification step.
+Choose `--max-ctx 262144` for the full checkpoint or `--max-ctx 4096`
+for a smaller allocation. The server reserves 128 positions for verification.
+The prompt and reply together can use 262,016 or 3,968 tokens respectively.
+Visual tokens count towards the same limit. Both sizes support the host
+vision tower, seeded sampling, draft previews and optional NIC readouts.
+
+The full target keeps 16 GiB of keys and values in HBM. Each of its
+16 attention layers has 64 pages of 4,096 positions. After the first
+page, each query reads the entire causal prefix in groups of four pages.
+The reduction combines the partial values using their maxima and sums.
+A shared workspace holds partial results and row statistics while each
+layer runs. Wider prompt and decode programs read the KV pages in place.
+For 64- and 128-row prompt tails the engine stages one group at a time.
+
+Both precisions store BF16 keys and values. Beyond the first page, the
+FP8 target's prompt path scales queries before the score product, keeps
+BF16 scores and converts probabilities and a temporary copy of values
+to FP8 for the value product. BF16 weights use FP32 scores and a BF16
+value product. Both accumulate page results in FP32. Decode and
+verification always use the FP32 score path. These prompt arithmetic
+choices can change a generated sequence relative to other backends.
+The drafter uses its own 8,192-position sliding window. It proposes
+tokens while the target still verifies against the entire prefix.
 
 DSpine and K=0 share the same prompt calculation. Direct divides the
 prompt into tiles of 64, 128 or 256 rows. An unpaired first tile of
@@ -516,17 +539,21 @@ These operate on all 48 DeltaNet heads in 64-row chunks. The state
 updates run in order. The change in rounding can affect subsequent
 tokens compared with the earlier serial calculation.
 
-On long text prompts, Direct can start the second 256-row tile while
-the first is still moving through the layers. In FP8, the first tile
+Within the first 4,096 text positions, Direct can start a second
+256-row tile while the first is still moving through the layers. In FP8, the first tile
 of a pair uses batched products. The second does too when at least 192
 of its rows are valid. In BF16, both tiles use batched products when
 the second has at least 224 valid rows. Both use the serial recurrence
-below that threshold. A trailing single tile uses the serial recurrence.
-Images use only single tiles. Padding never advances the token position.
+below that threshold. Images and positions beyond the first page use
+single tiles. In the 262,144-position configuration, single 256-row tiles
+using the full attention view run the 48-head batched recurrence and
+reuse SRAM for projection inputs after each layer drains. The remaining
+trailing tiles use the serial recurrence. Padding never advances the
+token position.
 
 Rebuild the kernel package with the executable. Direct DSpine sizes
-command memory at model load. It first reserves a complete 4,096-position
-path, then selects whole sets of shorter attention programs that fit
+command memory at model load. It first reserves every program needed
+for the selected context, then chooses sets of shorter attention programs that fit
 the available stock MME pool. A shorter program reads less of the KV
 cache. The worker uses the narrowest available program that covers the
 entire step, including its padded rows. A smaller pool therefore has
@@ -558,7 +585,15 @@ the number of reused tokens in its progress and timing events.
 
 An entry saved by K=0 lacks the draft context, so a subsequent DSpine
 request recomputes it. Images and requests with `cache_prompt: false`
-bypass the slot. Use `--prefix-cache 0` to skip the allocation.
+bypass the slot. In the full-context layout the target reuses the
+prefix in place. A request that overwrites any part of the saved prefix
+invalidates it before writing, including an image or uncached request.
+Use `--prefix-cache 0` to skip the allocation.
+
+With Radar active, the NIC can summarize completed key chunks while
+the engine works on the next prompt tile. Only complete, acknowledged
+chunks inside a restored prefix survive a cache hit. Every request gets
+fresh query scores and Mind Reader rows.
 
 For a private NIC deployment, stage the Gaudium image alongside stock
 compute firmware. Use a fresh directory separate from the Qwen4 profile.
@@ -583,19 +618,19 @@ on the parent.
 ```sh
 --q3-direct "$H6" --q3-direct-nic "$DS_PROFILE" \
 --model "ds-fp8=$FP8_MODEL" --q3-direct-model ds-fp8 \
---model-ctx ds-fp8=4096 --parallel ds-fp8=1 --model-vision ds-fp8=host \
+--model-ctx ds-fp8=262144 --parallel ds-fp8=1 --model-vision ds-fp8=host \
 --precision ds-fp8=fp8 --draft-model "ds-fp8=$DSPINE" \
 --fp8-act "ds-fp8=$ACT_SCALES" --fp8-cache "ds-fp8=$FP8_CACHE" \
 --model "ds-bf16=$BF16_MODEL" --q3-direct-model ds-bf16 \
---model-ctx ds-bf16=4096 --parallel ds-bf16=1 --model-vision ds-bf16=host \
+--model-ctx ds-bf16=262144 --parallel ds-bf16=1 --model-vision ds-bf16=host \
 --precision ds-bf16=bf16 --draft-model "ds-bf16=$DSPINE"
 ```
 
 Place the preferred ID first in the model list for a cold start. Requests
 without a model select the resident model when one is loaded. Explicit
 model IDs take precedence. Use `--model-vision id=off` for text-only
-deployments. Select a Wave ID for longer contexts, concurrent lanes,
-independent prefix slots for several prompts, steering or live weight changes.
+deployments. Select a Wave ID for concurrent lanes, independent prefix
+slots for several prompts, steering or live weight changes.
 
 To check a release, send a greedy and a fixed-seed sampled request to each
 Direct ID. Repeat with `"gaudium_method":"0"` and compare the generated
@@ -604,6 +639,26 @@ and accepted actual drafts. Set `gaudium_insight` to false to check the
 same input without NIC readouts. With previews enabled, count only the
 committed output tokens. Radar and probe rows correspond to committed
 inputs, so a 40-token reply can have 39 probe rows.
+
+To compare two builds, run the [prefill check](../tools/bench/direct_prefill.py)
+once per build with the same model settings. For example, from the
+repository root with the FP8 alias above, use
+
+```sh
+python3 tools/bench/direct_prefill.py --server "$BASE" --model ds-fp8 \
+    --insight --output baseline.jsonl
+python3 tools/bench/direct_prefill.py --server "$BASE" --model ds-fp8 \
+    --insight --output candidate.jsonl --reference baseline.jsonl
+```
+
+The check uses fresh prompts with three codes placed near the start,
+middle and end. It tests 8,192, 32,768, 131,072 and 261,984 input
+tokens, leaving 32 for the reply and 128 for verification. With a
+reference, it compares elapsed prefill times at matching input positions.
+After 8,192 tokens a regression over 8% that persists for 2,048 more
+tokens closes the response and stops the series. A completed miss or
+regression also stops the next size. Partial measurements never count as
+completed prompts. Use `--slack` to change the allowed fraction.
 
 ### V5 qualification
 

@@ -6,6 +6,7 @@ use crate::{
     engine::{
         fp8_graph::WeightPrecision,
         insight::direct::DirectPlan,
+        mem_report::MemReport,
         qwen3::{
             self, direct as ds,
             spec::{readout::SpecInfo, SpecConfig, SpecMethod},
@@ -16,7 +17,7 @@ use crate::{
 };
 use std::{collections::VecDeque, path::PathBuf};
 
-const MAX_CTX: usize = 4096;
+const MAX_CTX: usize = qwen3::DIRECT_LONG_CTX as usize;
 const MAX_WIDTH: usize = 16;
 const BLOCK: u8 = 17;
 const END: u8 = 18;
@@ -50,12 +51,21 @@ impl Kind {
 
 pub(super) struct Client {
     pub(super) kind: Kind,
+    pub(super) max_ctx: u64,
     fp8: bool,
     widths: Vec<u64>,
     draft: PathBuf,
     pub(super) vision: Option<VisionSpec>,
     pending: Vec<PreparedImage>,
     pub(super) last: Option<VisionReport>,
+}
+
+// Search all valid pool sizes before diagnosing an accounting failure.
+// matches_plan asserts for a single fixed allocation in debug builds.
+fn allocated_plan(plans: &[MemReport], ledger: [u64; 5], total: u64) -> Option<&MemReport> {
+    plans
+        .iter()
+        .find(|p| p.total_bytes() == total && p.totals() == ledger)
 }
 
 pub(crate) fn preflight_dspine(h6: &Path, profile: &Path) -> Result<(), String> {
@@ -86,6 +96,7 @@ pub(crate) fn start_dspine(
     let plans = ds::serving_plans(cfg, true, Some(images))?;
     let client = Client {
         kind: Kind::DSpine,
+        max_ctx: cfg.max_ctx,
         fp8: model.fp8_weights,
         widths,
         draft: draft.to_owned(),
@@ -97,9 +108,7 @@ pub(crate) fn start_dspine(
     // TODO(rusty-bends-overhaul): accept only an exact itemized match
     // for one whole program set previously admitted by the parent.
     let total = worker.total()?;
-    let expected = plans
-        .iter()
-        .find(|p| p.matches_plan(total) && worker.ledger == p.totals())
+    let expected = allocated_plan(&plans, worker.ledger, total)
         .ok_or("Direct DSpine worker memory disagrees with preflight")?;
     expected.log_plan();
     expected.publish_live(&worker.live);
@@ -110,6 +119,7 @@ impl Client {
     pub(super) fn dflash(draft: &Path) -> Self {
         Self {
             kind: Kind::DFlash2,
+            max_ctx: super::super::super::KV_CHUNK,
             fp8: false,
             widths: vec![1, 3, 7],
             draft: draft.to_owned(),
@@ -123,6 +133,7 @@ impl Client {
         if self.kind == Kind::DFlash2 {
             return Ok(());
         }
+        w.send(self.max_ctx)?;
         w.tag(self.fp8 as u8)?;
         for path in [&cfg.fp8_act, &cfg.fp8_cache, &cfg.cache_dir] {
             w.tag(path.is_some() as u8)?;
@@ -157,7 +168,7 @@ impl Client {
         self.pending.clear();
         if !images.is_empty() {
             let vs = self.vision.as_ref().ok_or("Direct vision disabled")?;
-            let mut remaining = MAX_CTX;
+            let mut remaining = self.max_ctx as usize;
             for im in &images {
                 let size = checked_image(vs, im, &mut remaining).map_err(|e| e.to_string())?;
                 if size != im.pixels.len() {
@@ -172,6 +183,10 @@ impl Client {
 
 pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<bool> {
     let draft_model = w.recv_path()?;
+    cfg.max_ctx = w.recv()?;
+    if !qwen3::direct_context_supported(cfg.max_ctx) {
+        return Err(bad("invalid Direct context"));
+    }
     cfg.precision = if w.flag()? {
         WeightPrecision::Fp8
     } else {
@@ -413,7 +428,7 @@ impl Remote {
                 GENERATE => (),
                 _ => return Err(bad("unknown Direct block command")),
             }
-            let prompt = w.recv_ids(MAX_CTX)?;
+            let prompt = w.recv_ids(engine.max_ctx() as usize)?;
             let max_new = w.recv()?;
             let stop_on_eos = w.flag()?;
             let extra_eos_ids = w.recv_ids(VOCAB)?;
@@ -518,7 +533,7 @@ impl Client {
         }
         crate::engine::qwen4::direct::validate_sampler(p)?;
         let (widths, limit) = match self.kind {
-            Kind::DSpine => ds::request_widths(&self.widths, prompt.len(), p)?,
+            Kind::DSpine => ds::request_widths(self.max_ctx, &self.widths, prompt.len(), p)?,
             Kind::DFlash2 => dflash_widths(prompt, p)?,
         };
         let pin = match widths.as_slice() {
@@ -850,6 +865,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn memory_search_skips_smaller_pools_and_checks_the_full_ledger() {
+        use crate::verified::HbmCat::{CatOther, CatScratch};
+        let plans = [1, 4].map(|pages| {
+            let mut r = MemReport::new();
+            r.add(CatScratch, "step", "values", 4096);
+            r.add(CatOther, "commands", "pool", pages * 4096);
+            r
+        });
+        let ledger = plans[1].totals();
+        assert!(allocated_plan(&plans, ledger, 20480).is_some());
+        assert!(allocated_plan(&plans, ledger, 8192).is_none());
+        let mut different = ledger;
+        different.swap(3, 4);
+        assert!(allocated_plan(&plans, different, 20480).is_none());
+    }
+
+    #[test]
     fn dflash_admission_keeps_every_parent_pick_on_k0() {
         let mut p = GenParams::default();
         assert_eq!(dflash_widths(&[3], &p).unwrap().0, [1, 3, 7]);
@@ -978,6 +1010,7 @@ mod tests {
         });
         let mut client = Client {
             kind: Kind::DSpine,
+            max_ctx: 4096,
             fp8: true,
             widths: vec![15, 7],
             draft: PathBuf::new(),

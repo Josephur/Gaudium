@@ -73,8 +73,9 @@ fn both_qk_precisions_match_the_live_planes_and_own_separate_lane_caches() {
             (51, 256, 512)
         );
         assert_eq!(radar_shape(&m).elem, elem as usize);
-        let plan = DirectPlan::from_selection(m, 131072, 2, Some(radar), Some(Arc::new(probes())), false)
-            .unwrap();
+        let plan =
+            DirectPlan::from_selection(m, 131072, 2, Some(radar), Some(Arc::new(probes())), false)
+                .unwrap();
         assert_eq!(plan.names().query.as_deref(), Some("L51_qb"));
         assert_eq!(plan.names().kcache.as_deref(), Some("L51_kcache"));
         assert_eq!(plan.layout.query_row, 4 * 6 * 256 * elem);
@@ -143,4 +144,22 @@ fn reject_missing_cycles_partial_results_and_nonfinite_products() {
     assert!(products(&set, vec![vec![4, 5]], 1).is_err());
     set.probes[0].unit = f64::MAX;
     assert!(products(&set, vec![vec![4]], 1).is_err());
+}
+
+#[test]
+fn only_acknowledged_whole_key_chunks_survive_resume() {
+    for done in 0..=8 {
+        for prefix in [0, 1, 63, 64, 65, 127, 128, 511, 512] {
+            let keep = retained_chunks(done, prefix, 64, 8).unwrap();
+            assert_eq!(keep, done.min(prefix / 64));
+            assert_eq!(
+                completed_range(keep, prefix, 64, 8).unwrap(),
+                keep..prefix / 64
+            );
+        }
+    }
+    assert!(completed_range(1, 63, 64, 8).is_err());
+    assert!(completed_range(0, 256, 0, 8).is_err());
+    assert!(completed_range(0, 576, 64, 8).is_err());
+    assert!(retained_chunks(9, 64, 64, 8).is_err());
 }

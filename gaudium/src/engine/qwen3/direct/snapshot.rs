@@ -19,7 +19,7 @@ const PIECE: u64 = 32 << 20;
 
 pub(super) fn size(l: &Layout) -> Result<u64> {
     l.state_end
-        .checked_sub(l.weight_bytes)
+        .checked_sub(l.weight_bytes + l.pinned_kv)
         .and_then(|n| n.checked_add(HIDDEN))
         .filter(|n| n.is_multiple_of(128) && *n > HIDDEN)
         .ok_or_else(|| "bad Direct prefix extent".into())
@@ -39,6 +39,7 @@ const FRAME: u64 = GDN_LAYERS as u64 * (RECURRENT + CONV);
 
 #[derive(Default)]
 struct Saved {
+    long: bool,
     ids: Vec<u32>,
     odd: bool,
     spine: bool,
@@ -63,11 +64,30 @@ pub(super) struct Resume {
 }
 
 impl Saved {
+    // TODO(rusty-bends-overhaul): a long request may only keep its in-place
+    // KV index while the entire saved prefix lies below the next write.
+    fn retain_before(&mut self, next_write: usize) {
+        if self.long && next_write < self.ids.len() {
+            *self = Self {
+                long: true,
+                ..Self::default()
+            };
+        }
+    }
+
+    fn limit(&self) -> usize {
+        if self.long {
+            super::LONG as usize
+        } else {
+            KV_CHUNK as usize
+        }
+    }
+
     // TODO(rusty-bends-overhaul): clear the old prompt's index before
     // writing any part of its frame. The new index remains private until
     // the final KV and recurrent copies have completed.
     fn claim_frame(&mut self, end: usize, odd: bool) -> Option<usize> {
-        if !odd || end == 0 || !end.is_multiple_of(INTERVAL) || end >= KV_CHUNK as usize {
+        if !odd || end == 0 || !end.is_multiple_of(INTERVAL) || end >= self.limit() {
             return None;
         }
         let i = (end / INTERVAL - 1) % MARKS;
@@ -91,7 +111,7 @@ impl Saved {
             common,
             point: None,
         };
-        if common == 0 || (spine && !self.spine) || prompt.len() > KV_CHUNK as usize {
+        if common == 0 || (spine && !self.spine) || prompt.len() > self.limit() {
             return miss;
         }
         // TODO(rusty-bends-overhaul): a restored prefix must have used the
@@ -100,14 +120,16 @@ impl Saved {
         // Otherwise resume from the last complete pair, or start over.
         let compatible = common == prompt.len()
             || (common.is_multiple_of(INTERVAL) && self.odd)
-            || super::runtime::batched_prefix(common, fp8)
-                == super::runtime::batched_prefix(prompt.len(), fp8);
+            // Long prompts can resume on a complete pair or at the exact
+            // end only. A new tail could change a partial tile's recurrence.
+            || (!self.long && super::runtime::batched_prefix(common, fp8)
+                == super::runtime::batched_prefix(prompt.len(), fp8));
         if common == self.ids.len() && compatible {
             let mut pos = common;
             while pos < prompt.len() {
                 pos += super::runtime::prompt_width(prompt.len() - pos);
             }
-            if pos <= KV_CHUNK as usize {
+            if pos <= self.limit() {
                 return Resume {
                     rows: common,
                     odd: self.odd,
@@ -120,7 +142,12 @@ impl Saved {
             .iter()
             .copied()
             .enumerate()
-            .filter(|(_, n)| *n > 0 && *n <= common && *n < prompt.len())
+            .filter(|(_, n)| {
+                *n > 0
+                    && *n <= common
+                    && *n < prompt.len()
+                    && (!self.long || self.ids.len() - n <= MARKS * INTERVAL)
+            })
             .max_by_key(|(_, n)| *n)
             .map(|(i, rows)| Resume {
                 rows,
@@ -163,10 +190,19 @@ fn mapping(l: &Layout, slab: Span) -> Result<Mapping> {
             return Err("prefix KV range".into());
         }
         if name.ends_with("cache") {
-            if f.bytes != KV_CHUNK * 1024 * 2 {
-                return Err("linear prefix KV required".into());
-            }
             count += 1;
+            if l.long() && name.starts_with('L') {
+                if f.bytes != super::LONG * 2048
+                    || f.offset + f.bytes > l.weight_bytes + l.pinned_kv
+                {
+                    return Err("invalid in-place prefix bank".into());
+                }
+                continue;
+            }
+            let rows = if l.long() { super::RING } else { KV_CHUNK };
+            if f.bytes != rows * 2048 {
+                return Err("unexpected prefix KV height".into());
+            }
         }
         history.push((
             slab.subspan(f.offset, f.bytes)?,
@@ -354,9 +390,17 @@ impl Cache {
             finished,
             history,
             points,
-            saved: Saved::default(),
+            saved: Saved {
+                long: l.long(),
+                ..Saved::default()
+            },
             pending: [0; MARKS],
         }))
+    }
+    // TODO(rusty-bends-overhaul): retire the in-place KV index *before*
+    // any writer, including an uncached or interrupted image request.
+    pub(super) fn retire(&mut self) {
+        self.saved.retain_before(0);
     }
     pub(super) fn resume(
         &mut self,
@@ -376,6 +420,7 @@ impl Cache {
             copy_batches(s, lease, &self.history.restore)?;
         }
         self.pending = self.saved.marks.map(|n| if n <= r.rows { n } else { 0 });
+        self.saved.retain_before(r.rows);
         Ok(r)
     }
     pub(super) fn checkpoint(
@@ -400,10 +445,14 @@ impl Cache {
         odd: bool,
         spine: bool,
     ) -> Result<()> {
-        self.saved = Saved::default();
+        self.saved = Saved {
+            long: self.saved.long,
+            ..Saved::default()
+        };
         copy_batches(s, lease, &self.finished[odd as usize].backup)?;
         copy_batches(s, lease, &self.history.backup)?;
         self.saved = Saved {
+            long: self.saved.long,
             ids: ids.into(),
             odd,
             spine,
@@ -430,6 +479,28 @@ impl Cache {
 mod tests {
     use super::*;
     #[test]
+    fn long_kv_survives_repeated_hits_until_the_first_overwrite() {
+        let mut x = Saved {
+            long: true,
+            ids: vec![42; 20_619],
+            odd: false,
+            spine: true,
+            marks: [19_456, 19_968, 20_480],
+        };
+        for spine in [true, false, true] {
+            let hit = x.match_prompt(&vec![42; 20_619], spine, false);
+            assert_eq!(hit.rows, 20_619);
+            x.retain_before(hit.rows);
+        }
+        let shorter = x.match_prompt(&vec![42; 20_618], true, false);
+        assert_eq!(shorter.rows, 20_480);
+        x.retain_before(shorter.rows);
+        assert!(x.ids.is_empty());
+        assert_eq!(x.marks, [0; MARKS]);
+        assert!(x.long);
+    }
+
+    #[test]
     fn interrupted_write_never_relabels_the_old_entry() {
         let mut saved = Saved {
             ids: vec![77; 1800],
@@ -452,6 +523,7 @@ mod tests {
     #[test]
     fn exact_prefix_and_suffix_bounds() {
         let mut x = Saved {
+            long: false,
             ids: vec![17; 385],
             odd: true,
             spine: false,
@@ -482,6 +554,7 @@ mod tests {
             (991, 992, 512),
         ] {
             let saved = Saved {
+                long: false,
                 ids: vec![7; n],
                 odd: n != 256,
                 spine: true,
@@ -512,6 +585,7 @@ mod tests {
             (2049, 2560, 2048),
         ] {
             let mut s = Saved {
+                long: false,
                 ids: vec![7; length],
                 odd: length % INTERVAL == 0 || length % INTERVAL > stagger::ROWS,
                 spine: true,
@@ -532,6 +606,7 @@ mod tests {
     #[test]
     fn partial_hit_requires_an_earlier_usable_exact_prefix() {
         let mut x = Saved {
+            long: false,
             ids: vec![3; 2121],
             odd: false,
             spine: true,

@@ -349,18 +349,18 @@ fn drained_successor_requires_the_exact_cursor_parity_and_width() {
                 votes: vec![5; rows],
             };
             assert_eq!(
-                block().consume(end, odd, allowed).unwrap(),
+                block().consume(end, odd, allowed, KV_CHUNK).unwrap(),
                 (vec![4; rows], vec![5; rows])
             );
-            assert!(block().consume(end, !odd, allowed).is_err());
-            assert!(block().consume(end - 1, odd, allowed).is_err());
-            assert!(block().consume(end, odd, other).is_err());
+            assert!(block().consume(end, !odd, allowed, KV_CHUNK).is_err());
+            assert!(block().consume(end - 1, odd, allowed, KV_CHUNK).is_err());
+            assert!(block().consume(end, odd, other, KV_CHUNK).is_err());
             let mut short = block();
             short.inputs.pop();
-            assert!(short.consume(end, odd, allowed).is_err());
+            assert!(short.consume(end, odd, allowed, KV_CHUNK).is_err());
             let mut overflow = block();
             overflow.pos += 1;
-            assert!(overflow.consume(end + 1, odd, allowed).is_err());
+            assert!(overflow.consume(end + 1, odd, allowed, KV_CHUNK).is_err());
         }
     }
 }
@@ -371,7 +371,7 @@ fn mixed_widths_reserve_the_last_rejected_suffix() {
         max_new: 16,
         ..Default::default()
     };
-    let run = |p: &GenParams, n| request_widths(&[15, 7], n, p);
+    let run = |p: &GenParams, n| request_widths(KV_CHUNK, &[15, 7], n, p);
     // The server's sequence budget reserves 128 rows already. Every
     // admitted full-length reply can still verify the widest draft.
     let limit = crate::core::budget::advertised_served_ctx(4096) as usize;
@@ -380,10 +380,10 @@ fn mixed_widths_reserve_the_last_rejected_suffix() {
     assert!(run(&p, limit).is_err());
     assert!(run(&p, 0).is_err());
     assert_eq!(
-        request_widths(&[129, 7], limit - 1, &p).unwrap(),
+        request_widths(KV_CHUNK, &[129, 7], limit - 1, &p).unwrap(),
         (vec![7], 1)
     );
-    assert!(request_widths(&[129], limit - 1, &p).is_err());
+    assert!(request_widths(KV_CHUNK, &[129], limit - 1, &p).is_err());
     p.spec_k = Some(0);
     assert_eq!(run(&p, limit - 1).unwrap(), (vec![], 1));
     p.spec_k = Some(15);
@@ -588,4 +588,88 @@ fn only_overlapping_full_width_text_prompts_pair() {
     assert_eq!(pair_len(3584, 4097, false, false), None);
     assert_eq!(pair_len(100, 99, false, false), None);
     assert_eq!(pair_len(usize::MAX, usize::MAX, false, false), None);
+}
+
+#[test]
+fn full_context_preserves_draft_window_and_prefix() -> Result<()> {
+    assert!(!supported_context(LONG + 1));
+    assert!(!supported_context(0));
+    assert!(supported_context(KV_CHUNK));
+    assert!(supported_context(LONG));
+    for fp8 in [true, false] {
+        let (s, mut d) = model(fp8);
+        plan_context(&mut d, LONG)?;
+        assert_eq!(d.ring, RING);
+        let gs = graphs(&s, &d);
+        let l = layout::Layout::plan(&gs, true)?;
+        assert_eq!(l.pinned_kv, 16 << 30);
+        assert!(l.fields[snapshot::BACKUP].bytes < 2 << 30);
+        assert_eq!(l.fields["L63_vcache"].bytes, 512 << 20);
+        assert_eq!(l.fields["rope_c"].bytes, LONG * 128 * 4);
+        assert_eq!(l.fields["D4_kcache"].bytes, RING * 2048);
+        assert!(l.bytes < 91 << 30);
+        let mut p = GenParams::default();
+        p.max_new = 1;
+        let edge = crate::core::budget::advertised_served_ctx(LONG) as usize;
+        assert!(request_widths(LONG, &[15, 7], edge - 1, &p).is_ok());
+        assert!(request_widths(LONG, &[15, 7], edge, &p).is_err());
+        d.window = 4096;
+        assert!(plan_context(&mut d, LONG).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the pinned Direct DSpine objects in GAUDIUM_KERNELS, no card"]
+fn full_context_authenticated_lowering() -> Result<()> {
+    let dir = std::env::var("GAUDIUM_KERNELS")?;
+    for fp8 in [true, false] {
+        let (s, mut d) = model(fp8);
+        plan_context(&mut d, LONG)?;
+        let gs = graphs(&s, &d);
+        let mut l = layout::Layout::plan(&gs, true)?;
+        l.split_k0 = true;
+        let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
+        let mut lib = step::Library::new();
+        let _plan = step::pages::Plan::new(&l, slab, &mut lib, dir.as_ref(), fp8)?;
+        for (t, g) in gs {
+            if t == 256 {
+                let native = Arena::hbm(slab.address() + l.bytes, step::chunk::STORAGE)?.backing();
+                for attention in [
+                    commands::Attention::Full,
+                    commands::Attention::Early,
+                    commands::Attention::K2,
+                ] {
+                    for both in [false, true] {
+                        let mut v = l.bind(slab, t, false)?;
+                        v.attention = attention;
+                        v.native = (fp8 || both).then_some(native);
+                        let paired = step::stagger::paired(
+                            &g,
+                            v,
+                            both.then_some(native),
+                            &mut lib,
+                            dir.as_ref(),
+                        )?;
+                        assert_eq!(paired.len(), step::stagger::STAGES);
+                    }
+                }
+            }
+            for odd in [false, true] {
+                let mut v = l.bind(slab, t, odd)?;
+                if t == 256 {
+                    let mut memory = Arena::sram(g2cf_exec::arena::SRAM_BYTES)?;
+                    v.local = Some(layout::Local::new(
+                        memory.persistent(layout::Local::bytes(fp8), 128)?,
+                        fp8,
+                    )?);
+                    v.native =
+                        Some(Arena::hbm(slab.address() + l.bytes, step::chunk::STORAGE)?.backing());
+                }
+                let parts = step::lower(&g, v, &mut lib, dir.as_ref(), true)?;
+                assert!(!parts.is_empty());
+            }
+        }
+    }
+    Ok(())
 }

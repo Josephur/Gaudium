@@ -4,7 +4,7 @@
 use super::{
     runtime,
     spec::{readout::SpecInfo, SpecMethod},
-    DSpineCfg, ModelSpec, KV_CHUNK,
+    DSpineCfg, ModelSpec,
 };
 use crate::{
     engine::mem_report::MemReport,
@@ -67,6 +67,7 @@ pub(super) struct Request {
 }
 
 struct Engine {
+    max_ctx: u64,
     model: ModelSpec,
     vision: Option<VisionSpec>,
     pending: Vec<PreparedImage>,
@@ -88,7 +89,7 @@ pub(super) fn record_failure(teardown: &Teardown, why: &str) {
 // TODO(rusty-bends-overhaul): only the qualified dense model and matching
 // draft block can select a replay program. Refuse unrepresented options.
 fn admit(cfg: &EngineConfig) -> Reply<(&Path, Vec<u64>)> {
-    if cfg.max_ctx != KV_CHUNK
+    if !super::supported_context(cfg.max_ctx)
         || cfg.lanes != 1
         || !matches!(cfg.kv_dtype, KvDtype::KvBf16)
         || !matches!(cfg.lm_head, LmHeadPrecision::Bf16)
@@ -102,7 +103,7 @@ fn admit(cfg: &EngineConfig) -> Reply<(&Path, Vec<u64>)> {
         || cfg.q4_save_prefill.is_some()
         || cfg.q4_resume_prefill.is_some()
     {
-        return Err("Direct Qwen3.8 needs one lane, context 4096, BF16 KV and readout, with at most one resident prefix and without calibration, steering or patches".into());
+        return Err("Direct Qwen3.8 needs one lane, context 4096 or 262144, BF16 KV and readout, with at most one resident prefix and without calibration, steering or patches".into());
     }
     let Some(setup) = cfg.spec.as_ref() else {
         return Err("Direct Qwen3.8 needs a DSpine checkpoint".into());
@@ -151,7 +152,7 @@ pub(crate) fn descriptor(cfg: &EngineConfig) -> Reply<(&Path, Vec<u64>, ModelSpe
     dc.fp8 = fp8;
     dc.fp8_head = fp8;
     dc.nvd = if fp8 { model.vocab } else { 0 };
-    dc.plan_context(KV_CHUNK, 16, true);
+    super::plan_context(&mut dc, cfg.max_ctx)?;
     dc.check_target(&model)?;
     Ok((draft, widths, model, dc))
 }
@@ -354,6 +355,7 @@ pub(crate) fn load_with_transport(
         });
     };
     Ok(Box::new(Engine {
+        max_ctx: cfg.max_ctx,
         model,
         vision,
         pending: vec![],
@@ -382,12 +384,13 @@ impl Drop for Engine {
 // TODO(rusty-bends-overhaul): a padded verify window and its rejected
 // suffix stay inside the linear KV allocation, including at the last step.
 pub(crate) fn request_widths(
+    max_ctx: u64,
     choices: &[u64],
     prompt: usize,
     p: &GenParams,
 ) -> Reply<(Vec<u64>, usize)> {
     let budget =
-        crate::core::budget::SequenceBudget::admit(prompt as u64, Some(p.max_new), KV_CHUNK)
+        crate::core::budget::SequenceBudget::admit(prompt as u64, Some(p.max_new), max_ctx)
             .map_err(|e| format!("Direct sequence budget: {e:?}"))?;
     if p.sample_check || p.steer.is_some() {
         return Err(
@@ -410,7 +413,7 @@ pub(crate) fn request_widths(
         choices.to_vec()
     };
     let used = budget.prompt_len() + budget.max_new();
-    allowed.retain(|&k| used.saturating_add(k) <= KV_CHUNK);
+    allowed.retain(|&k| used.saturating_add(k) <= max_ctx);
     if !plain && allowed.is_empty() {
         return Err("no Direct verify window fits the requested context, select K=0 or reserve the draft suffix".into());
     }
@@ -422,7 +425,7 @@ impl GenEngine for Engine {
         &self.model
     }
     fn max_ctx(&self) -> u64 {
-        KV_CHUNK
+        self.max_ctx
     }
     fn hbm_bytes(&self) -> [u64; 5] {
         self.ready.ledger
@@ -486,7 +489,7 @@ impl GenEngine for Engine {
             return Err("the Direct NIC profile has no active taps".into());
         }
         crate::engine::qwen4::direct::validate_sampler(p)?;
-        let (widths, max_new) = request_widths(&self.widths, prompt.len(), p)?;
+        let (widths, max_new) = request_widths(self.max_ctx, &self.widths, prompt.len(), p)?;
         let stopped = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
         let stop = Arc::new(AtomicBool::new(stopped()));
         let (reply, events) = mpsc::sync_channel(1);

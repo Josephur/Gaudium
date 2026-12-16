@@ -1,4 +1,4 @@
-//! Complete resident program sets for the fixed 4,096-position lane.
+//! Resident program sets for a single Direct lane.
 //! Start with every operation and parity available through the full view.
 //! Smaller attention views are shortcuts with the same KV allocation.
 use super::Result;
@@ -145,6 +145,42 @@ impl Profile {
         std::array::from_fn(|i| (order[i], pages[i]))
     }
 
+    pub(super) fn for_context(self, paged: bool) -> Result<Vec<Choice>> {
+        if !paged {
+            return self.choices();
+        }
+        self.long_choices(u64::MAX)
+    }
+
+    // TODO(rusty-bends-overhaul): bill paged attention across all 16
+    // attention layers and both recurrent banks exactly once. The 512
+    // prompt views share the mandatory first-tile programs. Keep them
+    // together even when running with a smaller command pool.
+    fn long_choices(self, budget: u64) -> Result<Vec<Choice>> {
+        use Group::*;
+        let (commands, windows, pages) = match (self.fp8, self.images) {
+            (true, false) => (15146, 34, [1426, 3490, 2480, 1548, 1444, 1452, 1452, 1299]),
+            (true, true) => (15150, 34, [1412, 3488, 2480, 1548, 1430, 1440, 1440, 1299]),
+            (false, false) => (16409, 31, [1258, 4288, 3952, 2498, 1286, 1288, 0, 0]),
+            (false, true) => (16415, 31, [1256, 4288, 3952, 2498, 1284, 1286, 0, 0]),
+        };
+        let [decode, prompt, pairs, paired, one, two, three, tail] = pages;
+        let required = CommandFootprint {
+            command_pages: commands + prompt + if self.prefix { 62 } else { 0 },
+            kernel_windows: windows,
+        };
+        let groups = [
+            (Decode, decode),
+            (Pairs, pairs),
+            (Paired2K, paired),
+            (Decode1K, one),
+            (Decode2K, two),
+            (Decode3K, three),
+            (Tail2K, tail),
+        ];
+        Self::select(required, Coverage(Prompt.bit()), &groups, budget)
+    }
+
     pub(super) fn choices(self) -> Result<Vec<Choice>> {
         self.choices_with_budget(u64::MAX)
     }
@@ -155,16 +191,28 @@ impl Profile {
     // is the cheapest skipped group plus the prefix it saw. At that boundary
     // at least one more important group fits and the allocation grows strictly.
     fn choices_with_budget(self, budget: u64) -> Result<Vec<Choice>> {
-        let base = StockCommandPlan::new(self.required(), budget)?;
+        Self::select(self.required(), Coverage::default(), &self.groups(), budget)
+    }
+
+    fn select(
+        required: CommandFootprint,
+        initial: Coverage,
+        groups: &[(Group, usize)],
+        budget: u64,
+    ) -> Result<Vec<Choice>> {
+        let base = StockCommandPlan::new(required, budget)?;
         let mut selections = Vec::new();
         let mut available = base.allocation_bytes();
         loop {
             let mut choice = Choice {
-                coverage: Coverage::default(),
+                coverage: initial,
                 plan: base,
             };
             let mut next = None;
-            for (group, pages) in self.groups() {
+            for &(group, pages) in groups {
+                if pages == 0 {
+                    continue;
+                }
                 let mut plan = choice.plan;
                 if !plan.try_include(CommandFootprint {
                     command_pages: pages,
@@ -202,6 +250,40 @@ mod tests {
         })
     }
 
+    #[test]
+    fn long_pool_fits_whole_sets_and_stops_at_the_measured_total() -> Result<()> {
+        for p in profiles() {
+            let all = p.for_context(true)?;
+            let expected = match (p.fp8, p.images) {
+                (true, false) => 29799,
+                (true, true) => 29749,
+                (false, false) => 31041,
+                (false, true) => 31041,
+            };
+            let last = all.last().unwrap();
+            assert_eq!(
+                last.plan.footprint().command_pages,
+                expected - if p.prefix { 0 } else { 62 }
+            );
+            assert_eq!(last.coverage.mask(), if p.fp8 { 0xff } else { 0x5f });
+            assert!(all
+                .windows(2)
+                .all(|w| w[0].plan.allocation_bytes() < w[1].plan.allocation_bytes()));
+            for c in &all {
+                let bytes = c.plan.allocation_bytes();
+                assert!(bytes <= 128 << 20);
+                assert!(c.coverage.includes(256, Attention::Full));
+                assert!(c.coverage.includes(256, Attention::Early));
+                assert_eq!(p.long_choices(bytes)?.last().unwrap().coverage, c.coverage);
+                assert!(p.long_choices(bytes - 1).map_or(true, |smaller| smaller
+                    .last()
+                    .unwrap()
+                    .coverage
+                    != c.coverage));
+            }
+        }
+        Ok(())
+    }
     #[test]
     fn full_inventory_matches_the_measured_command_pages() -> Result<()> {
         for p in profiles() {

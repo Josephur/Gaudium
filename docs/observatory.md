@@ -63,8 +63,8 @@ rows and `moe-spikes` shows three long steps. All three ran on one Gaudi 2.
 
 ## Capture on one card
 
-Both supported targets use Direct-SCAL with one lane and a 4096-position
-allocation. Use the [Direct setup and lease rules](g2cfirm.md). The
+Both supported targets use Direct-SCAL with one lane. Qwen4 uses
+4,096 positions. Qwen3.8 DSpine supports 4,096 or 262,144 positions. Use the [Direct setup and lease rules](g2cfirm.md). The
 observatory requires the observer release of the
 [Gaudium NIC firmware](../firmware/nic-core/README.md). Its full SHA-256 is
 `33ba639103de244b938a6d4ec81a0fa372cbd0ae325bbebe19c9fdc84def3130`.
