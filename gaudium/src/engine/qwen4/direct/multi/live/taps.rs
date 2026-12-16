@@ -3,7 +3,7 @@
 use super::*;
 use crate::engine::insight::direct::{
     observer::{Model as Observed, Source},
-    DirectStep, DirectTaps, TapNames, VerifiedArcs, View,
+    Delivery, DirectStep, DirectTaps, TapNames, VerifiedArcs, View,
 };
 use g2cf_exec::tpc::{
     Element::U32,
@@ -219,7 +219,9 @@ impl Taps {
         pos: usize,
         t: usize,
         n: usize,
-    ) -> Result<()> {
+        start: Instant,
+        overlap: bool,
+    ) -> Result<Option<Delivery<'_>>> {
         let i = WIDTHS
             .iter()
             .position(|&width| width == t as u64)
@@ -230,7 +232,7 @@ impl Taps {
         s.lease.verify()?;
         let (query, hidden) = self.rows[i];
         let rows = (0..n as u32).collect::<Vec<_>>();
-        self.active.step(
+        let mut delivery = self.active.stage(
             s.s,
             DirectStep {
                 lane: 0,
@@ -241,12 +243,12 @@ impl Taps {
                 hidden,
             },
         )?;
+        let defer = overlap && delivery.probes();
+        if !defer {
+            delivery.settle()?;
+        }
         if let Some(projection) = &self.projections {
-            let observer = self
-                .active
-                .observer
-                .as_ref()
-                .ok_or("missing route observer")?;
+            let observer = delivery.observer().ok_or("missing route observer")?;
             s.lease.verify()?;
             observer.invalidate(None);
             let r = s.s.run(&projection.programs[i])?;
@@ -257,7 +259,10 @@ impl Taps {
             }
             observer.sample(1, false);
         }
-        Ok(())
+        // Capture exactly this step's counters before any lookahead. An
+        // overlapped readout can still be in flight at the next submission.
+        Self::record(delivery.observer(), s, start, pos, t, n)?;
+        Ok(defer.then_some(delivery))
     }
     pub(super) fn commit(
         &mut self,
@@ -267,7 +272,18 @@ impl Taps {
         t: usize,
         n: usize,
     ) -> Result<()> {
-        if let Some(obs) = &mut self.active.observer {
+        Self::record(self.active.observer.as_mut(), s, start, pos, t, n)
+    }
+
+    fn record(
+        observer: Option<&mut crate::engine::insight::direct::observer::Observer>,
+        s: &mut Session<'_, '_>,
+        start: Instant,
+        pos: usize,
+        t: usize,
+        n: usize,
+    ) -> Result<()> {
+        if let Some(obs) = observer {
             let (target, draft) = std::mem::take(
                 s.counters
                     .as_mut()

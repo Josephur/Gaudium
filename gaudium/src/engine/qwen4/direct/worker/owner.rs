@@ -1,5 +1,6 @@
-//! Only this process loads SCAL for the selected alias. At each drain,
-//! finish the handoff to the HTTP owner before the next row may start.
+//! Only this process loads SCAL for the selected alias. Finish each
+//! handoff before the next pick, preview or readout. The DFlash2 worker
+//! may compute one successor while the previous probe copy is read.
 use super::*;
 use std::sync::MutexGuard;
 
