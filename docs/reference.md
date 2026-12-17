@@ -1074,6 +1074,10 @@ Qwen prefill environment variables:
                         logit ties, s16 > 0 is not token-identical to s16=0.
   GAUDIUM_VERIFY_S16    Opt-in half-width (BF16 scores, 128-lane EXP16) decode/verify
                         attention core (1 = enable on BF16 KV layers; default off).
+  GAUDIUM_DIRECT_ROW_SPLIT  0 = issue every row-wise step of a 512-row Qwen3.8 Direct
+                        FP8 prompt tile whole. Default on: projections, recurrence
+                        output norm and gate, SwiGLU and residual norms run as two
+                        256-row halves so TPC and MME work overlap (token-identical).
 
 Gemma 4 environment variables:
   GAUDIUM_G4_NORM       Layer RMS-norm node: row | tile | vendor (default: row; FP8 and

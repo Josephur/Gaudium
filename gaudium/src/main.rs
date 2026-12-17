@@ -1079,6 +1079,10 @@ fn print_usage() {
          \x20                       logit ties, s16 > 0 is not token-identical to s16=0.\n\
          \x20 GAUDIUM_VERIFY_S16    Opt-in half-width (BF16 scores, 128-lane EXP16) decode/verify\n\
          \x20                       attention core (1 = enable on BF16 KV layers; default off).\n\
+         \x20 GAUDIUM_DIRECT_ROW_SPLIT  0 = issue every row-wise step of a 512-row Qwen3.8 Direct\n\
+         \x20                       FP8 prompt tile whole. Default on: projections, recurrence\n\
+         \x20                       output norm and gate, SwiGLU and residual norms run as two\n\
+         \x20                       256-row halves so TPC and MME work overlap (token-identical).\n\
          \n\
          Gemma 4 environment variables:\n\
          \x20 GAUDIUM_G4_NORM       Layer RMS-norm node: row | tile | vendor (default: row; FP8 and\n\

@@ -7,6 +7,8 @@ use super::{DagBinder, Node, NodeIoView, Result, Section};
 pub(super) struct GateOrder {
     // Each run stores old section-local offsets in their new order.
     pub(super) runs: Vec<(usize, &'static [usize])>,
+    // The recurrence output norm and gate run as two 256-row halves.
+    pub(super) halves: bool,
 }
 pub(super) const SIDE_Z2: &[usize] = &[2, 3, 0, 1, 5, 4];
 pub(super) const SIDE_Z4: &[usize] = &[2, 3, 4, 5, 0, 1, 7, 6];
@@ -78,7 +80,7 @@ impl GateOrder {
             // the recurrence after this run is still exactly that.
             if pat == SIDE8_SPLIT && mode != super::chunk::Seed::Base {
                 let half = mode == super::chunk::Seed::SeededHalf;
-                super::chunk::validate_seeded(&again, start + pat.len(), half)?;
+                super::chunk::validate_seeded(&again, start + pat.len(), half, self.halves)?;
             }
             if [SIDE_Z, SIDE_Z2, SIDE_Z4].contains(&pat) {
                 let offset = start + (pat.len() - 5);
@@ -103,6 +105,7 @@ pub(super) fn schedule_gates(
     width: u32,
     packed: bool,
     native: bool,
+    halves: bool,
 ) -> Result<()> {
     let mut layers = 0;
     for (i, n) in nodes.iter().enumerate() {
@@ -173,7 +176,8 @@ pub(super) fn schedule_gates(
                 // the two split output stages.
                 if super::chunk::seed_mode() != super::chunk::Seed::Base {
                     check(4, "gdn", "gaudium_gdn_f32", super::chunk::recurrence_calls(8, true))?;
-                    check(5, "gdn_post", "gaudium_gdn_post_fp8", 2)?;
+                    // Norm and gate, once per 256-row half when halved.
+                    check(5, "gdn_post", "gaudium_gdn_post_fp8", if halves { 4 } else { 2 })?;
                 }
                 SIDE8_SPLIT
             }
@@ -183,6 +187,7 @@ pub(super) fn schedule_gates(
             _ => return Err("bad BA slices".into()),
         };
         sections[*p].order.runs.push((first.start, perm));
+        sections[*p].order.halves = halves;
     }
     if layers != 48 {
         return Err(format!("expected 48 DeltaNet layers, got {layers}").into());
@@ -203,6 +208,7 @@ mod tests {
         ] {
             let mut schedule = GateOrder {
                 runs: vec![(1, pattern)],
+                halves: false,
             };
             let end = 1 + pattern.len();
             assert!(schedule.inverse(end - 1).is_err());
@@ -215,7 +221,8 @@ mod tests {
             assert!(schedule.inverse(2 * end).is_err());
         }
         assert!(GateOrder {
-            runs: vec![(0, &[1, 1])]
+            runs: vec![(0, &[1, 1])],
+            halves: false,
         }
         .inverse(2)
         .is_err());

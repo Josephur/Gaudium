@@ -62,6 +62,8 @@ fn command(profile: &Path) -> Command {
         "GAUDI_LIVE",
         "GAUDI_LIVE_DIR",
         "GAUDI_LIVE_TAG",
+        // Opt-out of the Qwen3 Direct 512-row prompt row split.
+        "GAUDIUM_DIRECT_ROW_SPLIT",
         crate::synapse::upload::DIRECT_ENV,
     ] {
         if let Some(value) = std::env::var_os(key) {

@@ -515,6 +515,22 @@ impl Lower<'_> {
             "gaudium_gdn_gate" => self.cp(by_n!(gate, n, 0, 0), &[a[0], a[1], a[2], slot, gb]),
             "gaudium_gdn_post" => self.cp(by_n!(post, n, 0, 0), &[all_x, a[1], a[2], a[3]]),
             "gaudium_gdn_post_fp8" => {
+                if split && n == 8 && self.halves() {
+                    // Two 256-row post calls on the chunk halves 0..4 and
+                    // 4..8, with the 256-row programs of a T256 tile. Every
+                    // row and head is normalized and gated by the same code,
+                    // and the projection of rows 0..256 can start on the MME
+                    // while the TPC posts rows 256..512.
+                    let rat = separate(m << 20, 3 * m << 18)?;
+                    let (norm, gate) = split_post();
+                    let half = |s: Span, h: u64| s.subspan(h * (s.bytes() / 2), s.bytes() / 2);
+                    for h in 0..2 {
+                        let (x, r) = (half(all_x, h)?, half(rat, h)?);
+                        self.cp(norm, &[x, r])?;
+                        self.cp(gate, &[x, half(a[1], h)?, a[2], a[3], r, half(a[4], h)?])?;
+                    }
+                    return Ok(());
+                }
                 if split {
                     let rat=separate(m<<20,3*m<<18)?;
                     let (norm,gate)=if n==8 {double_post()}else{split_post()};
@@ -741,7 +757,13 @@ fn step_of(op: &Operation) -> Step {
     }
 }
 // The seeded recurrence followed by its two split output stages.
+#[cfg(test)]
 fn seeded_steps(n: u32, half: bool) -> Vec<Step> {
+    seeded_steps_with(n, half, false)
+}
+/// With `halves`, the output norm and gate run once per 256-row half:
+/// ratios and gate of rows 0..256, then of rows 256..512.
+fn seeded_steps_with(n: u32, half: bool, halves: bool) -> Vec<Step> {
     use Step::*;
     let b = 48 * n;
     let mut s = vec![Plain(n), Tpc, Plain(b), Plain(b), Tpc, Tpc];
@@ -755,15 +777,31 @@ fn seeded_steps(n: u32, half: bool) -> Vec<Step> {
     }
     // State out, then the split output ratios and the gated FP8 output.
     s.extend([Tpc, Tpc, Tpc]);
+    if halves {
+        s.extend([Tpc, Tpc]);
+    }
     s
 }
 // TODO(rusty-bends-overhaul): after ordering, the coeff GQ0 store precedes
 // the AX update; each X update follows AX, the CX seed and the previous
-// state; its delta follows it; both output stages, which read all X,
-// follow every X update; and the state out follows the last FMA.
+// state; its delta follows it; both output stages follow every X update
+// they read (all X, or the four chunks of their half when halved); and the
+// state out follows the last FMA.
+#[cfg(test)]
 fn check_seeded(steps: &[Step], after: &[&[usize]], start: usize, half: bool) -> Result<()> {
+    check_seeded_with(steps, after, start, half, false)
+}
+// With `halves`, each half's ratios and gate follow the X updates of the
+// four chunks that half reads (rows 0..256 are chunks 0..4).
+fn check_seeded_with(
+    steps: &[Step],
+    after: &[&[usize]],
+    start: usize,
+    half: bool,
+    halves: bool,
+) -> Result<()> {
     let n = 8u32;
-    let want = seeded_steps(n, half);
+    let want = seeded_steps_with(n, half, halves);
     if steps != want.as_slice() || after.len() != want.len() || want.len() > 64 {
         return Err(format!("unexpected seeded recurrence {steps:?}").into());
     }
@@ -787,13 +825,14 @@ fn check_seeded(steps: &[Step], after: &[&[usize]], start: usize, half: bool) ->
         && (0..n).all(|j| {
             let x = 18 + 3 * j;
             let state = if j == 0 { 1 } else { x - 1 };
+            let stage = if halves && j >= n / 2 { out + 2 } else { out };
             has(cx, x)
                 && has(ax, x)
                 && has(state, x)
                 && has(x, x + 1)
                 && has(x + 1, x + 2)
-                && has(x, out + 1)
-                && has(x, out + 2)
+                && has(x, stage + 1)
+                && has(x, stage + 2)
         })
         && has(out - 1, out);
     if !ok {
@@ -802,14 +841,19 @@ fn check_seeded(steps: &[Step], after: &[&[usize]], start: usize, half: bool) ->
     Ok(())
 }
 /// Check the seeded T512 recurrence of a split layer starting at `start`.
-pub(super) fn validate_seeded(nodes: &[super::Node], start: usize, half: bool) -> Result<()> {
-    let len = seeded_steps(8, half).len();
+pub(super) fn validate_seeded(
+    nodes: &[super::Node],
+    start: usize,
+    half: bool,
+    halves: bool,
+) -> Result<()> {
+    let len = seeded_steps_with(8, half, halves).len();
     let group = nodes
         .get(start..start + len)
         .ok_or("truncated seeded recurrence")?;
     let steps = group.iter().map(|n| step_of(&n.op)).collect::<Vec<_>>();
     let after = group.iter().map(|n| n.after.as_slice()).collect::<Vec<_>>();
-    check_seeded(&steps, &after, start, half)
+    check_seeded_with(&steps, &after, start, half, halves)
 }
 
 #[cfg(test)]

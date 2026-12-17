@@ -173,12 +173,13 @@ fn match_program(id: &str, params: &[u32], args: &[Arg<'_>]) -> Result<Program> 
 /// Row-split pipelining of 512-row paged FP8 prompt tiles (on by default).
 /// `GAUDIUM_DIRECT_ROW_SPLIT=0` keeps every row-wise step whole.
 ///
-/// The projections after attention or the recurrence, the SwiGLU block and
-/// the fused residual norms are row-wise. Each one is issued as two 256-row
+/// The recurrence output norm and gate, the projections after attention or
+/// the recurrence, the SwiGLU block and the fused residual norms are
+/// row-wise. Each one is issued as two 256-row
 /// halves on disjoint row ranges, so the inferred tensor edges let the TPC
 /// work of one half run under the MME work of the other. Every row is
 /// computed by the same kernel and the same panel walk as before, so the
-/// stored values do not change.
+/// stored values do not change. The Direct worker receives this setting.
 pub(super) fn row_split() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -186,6 +187,15 @@ pub(super) fn row_split() -> bool {
             .map(|v| v.trim() != "0")
             .unwrap_or(true)
     })
+}
+
+/// A 512-row paged FP8 prompt tile whose row-wise steps are halved.
+fn halves(v: &Views<'_>) -> bool {
+    row_split()
+        && v.t == 512
+        && v.layout.long()
+        && !v.pair
+        && v.attention == super::commands::Attention::Full
 }
 
 /// The `h`-th 256-row half of every `[width, t]` operand. Other operands
@@ -230,11 +240,7 @@ impl Lower<'_> {
     // private to this chain. Preserve the original rounding after each op.
     /// A 512-row paged FP8 prompt tile whose row-wise steps can be halved.
     fn halves(&self) -> bool {
-        row_split()
-            && self.v.t == 512
-            && self.v.layout.long()
-            && !self.v.pair
-            && self.v.attention == super::commands::Attention::Full
+        halves(&self.v)
     }
     /// Emit the products of one 256-row half of a 512-row FP8 projection.
     fn half_gemm(&mut self, d: Dense, a: Span, b: Span, raw: Span, h: u64) -> Result<()> {
@@ -1216,6 +1222,7 @@ pub(super) fn lower(
             v.t,
             !l.split.ids.is_empty(),
             v.native.is_some(),
+            halves(&v),
         )?;
         #[cfg(test)]
         {
