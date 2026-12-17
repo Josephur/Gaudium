@@ -21,6 +21,10 @@ pub(super) enum Format {
 pub(super) enum Input {
     Hbm,
     PagedHbm,
+    /// One 256-row half of a split 512-row paged FP8 projection. It keeps
+    /// the full-tile panel walk so each output row is reduced exactly as in
+    /// the unsplit 512-row product.
+    PagedHalf,
     Sram,
 }
 
@@ -239,6 +243,11 @@ impl Dense {
                             (Format::Quant, 256, 5120, 12288 | 16384 | 17408)
                                 | (Format::Quant, 512, 5120, 1024 | 12288 | 16384 | 17408)
                                 | (Format::Quant, 512, 6144 | 17408, 5120)
+                        ),
+                        Input::PagedHalf => matches!(
+                            (kind, rows, k, columns),
+                            (Format::Quant, 256, 5120, 17408)
+                                | (Format::Quant, 256, 6144 | 17408, 5120)
                         ),
                     };
                     let make = |a: Span,

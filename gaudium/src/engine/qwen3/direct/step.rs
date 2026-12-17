@@ -170,6 +170,52 @@ fn match_program(id: &str, params: &[u32], args: &[Arg<'_>]) -> Result<Program> 
     )
     .into())
 }
+/// Row-split pipelining of 512-row paged FP8 prompt tiles (on by default).
+/// `GAUDIUM_DIRECT_ROW_SPLIT=0` keeps every row-wise step whole.
+///
+/// The projections after attention or the recurrence, the SwiGLU block and
+/// the fused residual norms are row-wise. Each one is issued as two 256-row
+/// halves on disjoint row ranges, so the inferred tensor edges let the TPC
+/// work of one half run under the MME work of the other. Every row is
+/// computed by the same kernel and the same panel walk as before, so the
+/// stored values do not change.
+pub(super) fn row_split() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("GAUDIUM_DIRECT_ROW_SPLIT")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true)
+    })
+}
+
+/// The `h`-th 256-row half of every `[width, t]` operand. Other operands
+/// (per-column tables and scalars) are shared by both halves.
+fn half_args<'b>(args: &[Arg<'b>], t: u32, h: u64) -> Result<Vec<Arg<'b>>> {
+    args.iter()
+        .map(|a| {
+            if a.dims.len() == 2 && a.dims[1] == t {
+                let bytes = a.span.bytes() / 2;
+                if a.span.bytes() % 2 != 0 || bytes % 128 != 0 {
+                    return Err(format!("unaligned row half of {}", a.name).into());
+                }
+                Ok(Arg {
+                    elem: a.elem,
+                    dims: vec![a.dims[0], t / 2],
+                    span: a.span.subspan(h * bytes, bytes)?,
+                    name: a.name,
+                })
+            } else {
+                Ok(Arg {
+                    elem: a.elem,
+                    dims: a.dims.clone(),
+                    span: a.span,
+                    name: a.name,
+                })
+            }
+        })
+        .collect()
+}
+
 struct Lower<'a> {
     g: &'a GraphBuilder,
     lib: &'a mut Library,
@@ -182,7 +228,97 @@ impl Lower<'_> {
     // TODO(rusty-bends-overhaul): a fused quantizer only consumes the two
     // bare products of this layer. All replaced BF16 temporaries must be
     // private to this chain. Preserve the original rounding after each op.
+    /// A 512-row paged FP8 prompt tile whose row-wise steps can be halved.
+    fn halves(&self) -> bool {
+        row_split()
+            && self.v.t == 512
+            && self.v.layout.long()
+            && !self.v.pair
+            && self.v.attention == super::commands::Attention::Full
+    }
+    /// Emit the products of one 256-row half of a 512-row FP8 projection.
+    fn half_gemm(&mut self, d: Dense, a: Span, b: Span, raw: Span, h: u64) -> Result<()> {
+        if d.kind != Format::Quant || d.m != 512 || d.batches != 1 {
+            return Err(format!("unsplittable projection {d:?}").into());
+        }
+        let half = Dense { m: 256, ..d };
+        let rows_in = 256 * u64::from(d.k);
+        let rows_out = 2 * 256 * u64::from(d.n);
+        if a.bytes() != 2 * rows_in || raw.bytes() != 2 * rows_out {
+            return Err(format!("unexpected split projection buffers {d:?}").into());
+        }
+        // A half of an SRAM activation stays in SRAM, with the same panel walk.
+        let input = if self.v.local.is_some_and(|s| s.area_contains(a)) {
+            Input::Sram
+        } else {
+            Input::PagedHalf
+        };
+        let ops = half
+            .for_location(
+                [a.subspan(h * rows_in, rows_in)?, b, raw.subspan(h * rows_out, rows_out)?],
+                self.v.attention,
+                input,
+            )
+            .map_err(|e| format!("{half:?} half {h}: {e}"))?;
+        self.calls.extend(ops.into_iter().map(Call::Project));
+        Ok(())
+    }
+    /// The SwiGLU block of a 512-row tile as two interleaved 256-row halves:
+    /// gate, up and SwiGLU of rows 0..256, then the same for rows 256..512.
+    fn swiglu_halves(
+        &mut self,
+        group: &[NodeIoView<'_>],
+        counts: &BTreeMap<usize, usize>,
+        params: &[u32],
+    ) -> Result<()> {
+        let mut gemms = vec![];
+        for item in &group[..2] {
+            let ([x, w, scales @ ..], [y]) = (item.inputs.as_slice(), item.outputs.as_slice())
+            else {
+                return Err("projection arity".into());
+            };
+            let (k, m, batches) = shape(x)?;
+            let (cols, r, count) = shape(y)?;
+            if item.guid != "fp8_gemm_bf16"
+                || params != [256, 0]
+                || scales.len() != 2
+                || element(self.g, x)? != Element::Fp8_143
+                || element(self.g, w)? != Element::Fp8_143
+                || element(self.g, y)? != Element::Bf16
+                || (k, cols, m, r, batches, count) != (5120, 17408, 512, 512, 1, 1)
+                || shape(w)? != (k, cols, 1)
+            {
+                return Err(format!("unsplittable SwiGLU projection {}", item.name).into());
+            }
+            let d = Dense {
+                kind: Format::Quant,
+                m,
+                k,
+                n: cols,
+                batches,
+            };
+            let raw = self.v.part(&format!("#raw.{}", y.name), y.bytes)?;
+            gemms.push((d, self.v.tensor(x)?, self.v.tensor(w)?, raw));
+        }
+        let args = self.swiglu_args(group, counts)?;
+        for h in 0..2 {
+            for &(d, a, b, raw) in &gemms {
+                self.half_gemm(d, a, b, raw, h)?;
+            }
+            let half = half_args(&args, 512, h)?;
+            self.kernel("direct_scaled_swiglu", &[], &half)?;
+        }
+        Ok(())
+    }
     fn swiglu(&mut self, group: &[NodeIoView<'_>], counts: &BTreeMap<usize, usize>) -> Result<()> {
+        let args = self.swiglu_args(group, counts)?;
+        self.kernel("direct_scaled_swiglu", &[], &args)
+    }
+    fn swiglu_args<'n>(
+        &self,
+        group: &[NodeIoView<'n>],
+        counts: &BTreeMap<usize, usize>,
+    ) -> Result<Vec<Arg<'n>>> {
         let [gate, up, silu, mul, cast] = group else {
             return Err("short swiglu group".into());
         };
@@ -256,7 +392,7 @@ impl Lower<'_> {
             span: self.v.tensor(out)?,
             name: out.name,
         });
-        self.kernel("direct_scaled_swiglu", &[], &args)
+        Ok(args)
     }
 
     fn kernel(&mut self, id: &str, params: &[u32], args: &[Arg<'_>]) -> Result<()> {
@@ -372,6 +508,12 @@ impl Lower<'_> {
                 return self.expand_chunk(slab, n.name, n.guid, params, &args);
             }
         }
+        if self.halves() && n.guid == "gaudium_fused_add_norm_fp8" && params == [512] {
+            for h in 0..2 {
+                self.kernel(n.guid, &[256], &half_args(&args, 512, h)?)?;
+            }
+            return Ok(());
+        }
         self.kernel(n.guid, params, &args)
     }
     fn matrix(&mut self, n: &NodeIoView<'_>, params: &[u32]) -> Result<()> {
@@ -480,6 +622,54 @@ impl Lower<'_> {
             n: cols,
             batches,
         };
+        if quant
+            && !small
+            && self.halves()
+            && (m, batches) == (512, 1)
+            && matches!((k, cols), (6144 | 17408, 5120))
+            && !self.split.ids.contains(&y.id)
+        {
+            if scales
+                .iter()
+                .any(|v| element(self.g, v).ok() != Some(Element::F32))
+            {
+                return Err("invalid scale dtype".into());
+            }
+            let table = self.v.resolve(&format!("#table.{}", w.name))?;
+            let rows = 2 * 256 * u64::from(cols);
+            if c.bytes() != 2 * rows {
+                return Err(format!("unexpected split projection output {}", y.name).into());
+            }
+            for h in 0..2u64 {
+                self.half_gemm(d, a, b, raw, h)?;
+                use Element::Bf16;
+                self.kernel(
+                    "scale",
+                    &[],
+                    &[
+                        Arg {
+                            elem: Operand::Input(Bf16),
+                            dims: vec![cols, 256],
+                            span: raw.subspan(h * rows, rows)?,
+                            name: "raw",
+                        },
+                        Arg {
+                            elem: Operand::Input(Bf16),
+                            dims: vec![cols],
+                            span: table,
+                            name: "scales",
+                        },
+                        Arg {
+                            elem: Operand::Output(Bf16),
+                            dims: vec![cols, 256],
+                            span: c.subspan(h * rows, rows)?,
+                            name: y.name,
+                        },
+                    ],
+                )?;
+            }
+            return Ok(());
+        }
         let local = self.v.local.is_some_and(|s| s.area_contains(a));
         let ops = if self.split.ids.contains(&y.id) {
             z_split::project_at(d, [a, b, raw], local)?
@@ -906,6 +1096,9 @@ pub(super) fn lower(
             .iter()
             .enumerate()
             {
+                if l.halves() {
+                    break;
+                }
                 let item = &group[i];
                 let p = g.node_attributes(NodeId(j + i));
                 if item.guid != *id
@@ -929,6 +1122,32 @@ pub(super) fn lower(
                         return Err("unrecognized projection lowering".into());
                     }
                 }
+            }
+            if l.halves() {
+                for (i, (end, id)) in [
+                    ("gate_gemm", "fp8_gemm_bf16"),
+                    ("up_gemm", "fp8_gemm_bf16"),
+                    ("silu", "silu_fwd_bf16"),
+                    ("mul", "mult_fwd_bf16"),
+                    ("m_cast", "convert_to_fp8_bf16"),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    let p = g.node_attributes(NodeId(j + i));
+                    if group[i].guid != *id
+                        || group[i].name != format!("{prefix}{end}")
+                        || (i >= 2 && (p.iter().any(|&a| a != 0) || p.len() > 4))
+                        || (i == 1 && g.node_attributes(NodeId(j)) != p)
+                    {
+                        return Err(format!("unexpected split activation {}", group[i].name).into());
+                    }
+                }
+                l.swiglu_halves(group, &counts, &params)?;
+                for _ in 0..5 {
+                    bounds.push((parts.len(), start..l.calls.len()));
+                }
+                continue;
             }
             l.swiglu(group, &counts)?;
             for i in [0, 1, 2, 2, 2] {
