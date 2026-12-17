@@ -521,7 +521,7 @@ impl Lower<'_> {
                     // row and head is normalized and gated by the same code,
                     // and the projection of rows 0..256 can start on the MME
                     // while the TPC posts rows 256..512.
-                    let rat = separate(m << 20, 3 * m << 18)?;
+                    let rat = separate(m << 20, (3 * m) << 18)?;
                     let (norm, gate) = split_post();
                     let half = |s: Span, h: u64| s.subspan(h * (s.bytes() / 2), s.bytes() / 2);
                     for h in 0..2 {
