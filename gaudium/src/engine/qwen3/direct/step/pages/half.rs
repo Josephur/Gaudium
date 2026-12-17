@@ -26,8 +26,8 @@ impl Scratch {
                 let a = part(self.query, HEADS, h)?;
                 let b = part(self.k, N * HEADS, i)?;
                 let c = part(scores, N * HEADS, i)?;
-                let qk = Gemm::bf16_nk(m, 256, 4096, bf(a, 256), bf(b, 256), bf(c, 4096))?
-                    .with_row_block(512)
+                let qk = Gemm::bf16_nk(m, 256, 4096, bf(a, 256), bf(b, 256), bf(c, 4096))?;
+                let qk = if t >= 256 { qk.with_row_loop() } else { qk.with_row_block(512) }
                     .ok_or("score rows")?;
                 calls.push(Call::Project(Operation::Gemm(qk)));
             }
@@ -50,8 +50,8 @@ impl Scratch {
             let v = part(packed, N * HEADS, i)?;
             let y = part(self.partial, N * HEADS, i)?;
             let c = Fp32Matrix::new(y.address(), y.bytes(), 256);
-            let pv = Fp32Gemm::fp8_143(m, 4096, 256, BLayout::Kn, fp(p, 4096), fp(v, 256), c)?
-                .with_split_rows()
+            let pv = Fp32Gemm::fp8_143(m, 4096, 256, BLayout::Kn, fp(p, 4096), fp(v, 256), c)?;
+            let pv = if t >= 256 { pv.with_split_loop(true) } else { pv.with_split_rows() }
                 .ok_or("value rows")?;
             calls.push(Call::Project(Operation::Fp32(pv)));
         }

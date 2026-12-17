@@ -40,6 +40,8 @@ pub(super) struct Layout {
     pub(super) kv_bytes: u64,
     pub(super) state_end: u64,
     pub(super) bytes: u64,
+    // Widest prompt tile of any lowered graph, 0 without prompt graphs.
+    pub(super) prompt_rows: u32,
 }
 #[derive(Default)]
 struct Declare {
@@ -58,7 +60,7 @@ fn parity(name: &str, t: u32) -> Option<(&str, bool)> {
         "S_in" => ("s", false),
         "S_base" | "S_out" => ("s", true),
         "cs_in" => ("cs", false),
-        "cs_out" if matches!(t, 1 | 64 | 128 | 256) => ("cs", true),
+        "cs_out" if matches!(t, 1 | 64 | 128 | 256 | 512) => ("cs", true),
         "cs_ckpt" if matches!(t, 8 | 16) => ("cs", true),
         "rpk_in" => ("rpk", false),
         "rpd_in" => ("rpd", false),
@@ -333,8 +335,10 @@ impl Layout {
         let f = self.fields.get(name).ok_or("missing Direct output")?;
         let row = u64::from(OBS_STRIDE);
         let bytes = u64::from(OBS_ROWS) * row;
-        let tile = super::step::stagger::ROWS as u64 * row;
-        if f.offset < self.state_end || ![bytes, tile].contains(&f.bytes) {
+        // TODO(rusty-bends-overhaul): a tapped layer output is a full-width
+        // field of the widest prompt tile. Any other output is the decode plane.
+        let tile = u64::from(self.prompt_rows) * row;
+        if f.offset < self.state_end || tile < bytes || ![bytes, tile].contains(&f.bytes) {
             return Err(format!("invalid dense output {name}").into());
         }
         Ok(slab.subspan(f.offset, f.bytes)?.subspan(0, bytes)?)
@@ -388,6 +392,12 @@ impl Layout {
             }
         }
         let mut a = d.layout;
+        a.prompt_rows = graphs
+            .iter()
+            .map(|(t, _)| *t)
+            .filter(|&t| t >= 64)
+            .max()
+            .unwrap_or(0);
         a.pool = d
             .placement
             .into_iter()
@@ -457,7 +467,7 @@ impl Layout {
                 &mut a.fields,
                 &mut a.bytes,
                 "#attention",
-                super::step::pages::BYTES,
+                super::step::pages::bytes(a.prompt_rows),
             )?;
         }
         if cache {
@@ -495,7 +505,7 @@ impl Layout {
     pub(super) fn bind(&self, slab: Span, t: u32, odd: bool) -> Result<Views<'_>> {
         if slab.bytes() < self.bytes
             || !slab.address().is_multiple_of(CACHE_LINE)
-            || !matches!(t, 1 | 8 | 16 | 64 | 128 | 256)
+            || !matches!(t, 1 | 8 | 16 | 64 | 128 | 256 | 512)
         {
             return Err("invalid Qwen3 arena or step width".into());
         }
@@ -533,11 +543,12 @@ pub(super) struct Views<'a> {
 pub(super) struct Local {
     area: Span,
     fp8: bool,
+    rows: u64,
 }
 impl Local {
     pub(super) const fn bytes(fp8: bool) -> u64 {
         if fp8 {
-            7 << 20
+            14 << 20
         } else {
             19 << 20
         }
@@ -546,10 +557,18 @@ impl Local {
         if area.bytes() != Self::bytes(fp8) || !area.address().is_multiple_of(128) {
             return Err("invalid prompt SRAM extent".into());
         }
-        Ok(Self { area, fp8 })
+        Ok(Self { area, fp8, rows:256 })
     }
     // TODO(rusty-bends-overhaul): one writer and a complete last
     // read before the same physical slice is assigned to the next layer.
+    // TODO(rusty-bends-overhaul): every site of a tile fits the bank.
+    pub(super) fn rows(mut self, t: u32) -> Result<Self> {
+        if !(t == 256 || (t == 512 && self.fp8)) {
+            return Err(format!("unqualified prompt SRAM tile T{t}").into());
+        }
+        self.rows = t.into();
+        Ok(self)
+    }
     pub(super) fn sites(self) -> usize {
         if self.fp8 {
             2
@@ -572,7 +591,7 @@ impl Local {
             (false, "m") | (true, "m_xq") => (6144 + 5120, 17408),
             _ => return Ok(None),
         };
-        let pitch = if self.fp8 { 256 } else { 512 };
+        let pitch = self.rows * if self.fp8 {1} else {2};
         Ok(Some(self.area.subspan(base * pitch, width * pitch)?))
     }
 }
@@ -628,7 +647,7 @@ impl Views<'_> {
     pub(super) fn tensor(self, v: &TensorView<'_>) -> Result<Span> {
         if let Some(bank) = self.local {
             if let Some(local) = bank.input(v.name)? {
-                if self.pair || self.t != 256 || local.bytes() != v.bytes {
+                if self.pair || !matches!(self.t,256|512) || local.bytes() != v.bytes {
                     return Err(format!("bad SRAM binding {}", v.name).into());
                 }
                 return Ok(local);

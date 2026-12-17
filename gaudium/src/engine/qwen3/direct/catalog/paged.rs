@@ -22,8 +22,8 @@ macro_rules! ring {
     Entry {
         guid: "gaudium_ds_ctxr",
         params: &[],
-        program: signature!("ds_ctxr_gaudi2.o",DS_CTXR_PIN,space([8,1,1,1,1],[1,1,1,1,1 ]),[$t,10240],
-            Input(Bf16)=>[1024,$t],Input(Bf16)=>[1024,$t],Input(F32)=>[128],Input(F32)=>[128,262400],Input(F32)=>[128,262400],Input(I32)=>[1],Input(I32)=>[$t],Input(I32)=>[2],Output(Bf16)=>[128,10240,8],Output(Bf16)=>[128,10240,8]),
+        program: signature!("ds_ctxr_gaudi2.o",DS_CTXR_PIN,space([8,1,1,1,1],[1,1,1,1,1 ]),[$t,10496],
+            Input(Bf16)=>[1024,$t],Input(Bf16)=>[1024,$t],Input(F32)=>[128],Input(F32)=>[128,262400],Input(F32)=>[128,262400],Input(I32)=>[1],Input(I32)=>[$t],Input(I32)=>[2],Output(Bf16)=>[128,10496,8],Output(Bf16)=>[128,10496,8]),
     }
     };
 }
@@ -66,6 +66,7 @@ static HALF: &[Entry] = &[
     qs!(64),
     qs!(128),
     qs!(256),
+    qs!(512),
     half!(64, 0),
     half!(64, 4096),
     half!(64, 8192),
@@ -75,9 +76,13 @@ static HALF: &[Entry] = &[
     half!(128, 8192),
     half!(128, 12288),
     half!(256, 0),
+    half!(512, 0),
     half!(256, 4096),
+    half!(512, 4096),
     half!(256, 8192),
+    half!(512, 8192),
     half!(256, 12288),
+    half!(512, 12288),
 ];
 
 static ROWS: &[Entry] = &[
@@ -87,11 +92,13 @@ static ROWS: &[Entry] = &[
     page!(64),
     page!(128),
     page!(256),
+    page!(512),
     ring!(8),
     ring!(16),
     ring!(64),
     ring!(128),
     ring!(256),
+    ring!(512),
     Entry {
         guid: "gaudium_df_attn_prep",
         params: &[],
@@ -101,8 +108,8 @@ static ROWS: &[Entry] = &[
     Entry {
         guid: "gaudium_ds_softr",
         params: &[16, 8192],
-        program: signature!("ds_softr_gaudi2.o",DS_SOFTR_PIN,space([512,1,1,1,1],[32,1,1,1,1]),[16,10240,8192],
-            Input(F32)=>[10240,64,8],Input(F32)=>[128,64,8],Input(I32)=>[1],Input(I32)=>[2],Output(Bf16)=>[10240,64,8],Output(Bf16)=>[128,64,8]),
+        program: signature!("ds_softr_gaudi2.o",DS_SOFTR_PIN,space([512,1,1,1,1],[32,1,1,1,1]),[16,10496,8192],
+            Input(F32)=>[10496,64,8],Input(F32)=>[128,64,8],Input(I32)=>[1],Input(I32)=>[2],Output(Bf16)=>[10496,64,8],Output(Bf16)=>[128,64,8]),
     },
 ];
 
@@ -144,8 +151,11 @@ static PROMPT: &[Entry] = &[
     prompt_page!(128, 32, 8192),
     prompt_page!(128, 32, 12288),
     prompt_page!(256, 64, 4096),
+    prompt_page!(512, 128, 4096),
     prompt_page!(256, 64, 8192),
+    prompt_page!(512, 128, 8192),
     prompt_page!(256, 64, 12288),
+    prompt_page!(512, 128, 12288),
 ];
 
 macro_rules! groups {
@@ -185,6 +195,7 @@ static GROUPS: &[&[Entry]] = &[
     groups!(64, 16),
     groups!(128, 32),
     groups!(256, 64),
+    groups!(512, 128),
 ];
 
 pub(super) fn entries() -> impl Iterator<Item = &'static Entry> {

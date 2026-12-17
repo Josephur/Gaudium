@@ -159,7 +159,7 @@ pub(super) struct Runner<'a> {
 // consumes the live state of the preceding tile, including after an image.
 // The same valid-row bound and parity apply to speculative and plain runs.
 fn batched_stream(long: bool, width: u32, view: Attention) -> bool {
-    long && width == 256 && view == Attention::Full
+    long && matches!(width,256|512) && view == Attention::Full
 }
 
 fn raw(xs: &[u32]) -> Vec<u8> {
@@ -204,7 +204,8 @@ impl Runner<'_> {
             } else {
                 8
             };
-            self.put("sp_depth", &(0..256).collect::<Vec<_>>())?;
+            // The drafter context pass of the widest prompt tile reads every depth.
+            self.put("sp_depth", &(0..self.layout.prompt_rows).collect::<Vec<_>>())?;
             self.put(
                 "sp_parent",
                 &(0..width)
@@ -311,6 +312,16 @@ impl Runner<'_> {
         }
         let paged =
             end > super::KV_CHUNK && matches!(which, RunPart::Target | RunPart::Prompt { .. });
+        // TODO(rusty-bends-overhaul): a 512-row tile is an aligned prompt
+        // tile past the first KV chunk. Its attention always runs on pages.
+        if w == 512
+            && !(paged
+                && matches!(which, RunPart::Prompt { batched: false, .. })
+                && u64::from(pos) >= super::KV_CHUNK
+                && pos.is_multiple_of(512))
+        {
+            return Err(format!("invalid 512-row prompt tile at {pos}").into());
+        }
         let view = if end > super::KV_CHUNK {
             Attention::Full
         } else {
@@ -330,7 +341,7 @@ impl Runner<'_> {
             1 => 0,
             8 => block_sections,
             16 => block_sections + 1,
-            64 | 128 | 256 => 1,
+            64 | 128 | 256 | 512 => 1,
             _ => return Err("unsupported program".into()),
         };
         let count = program
@@ -340,7 +351,7 @@ impl Runner<'_> {
         let parts = match (which, w) {
             (RunPart::Target, 1 | 8 | 16) => &program[..count],
             (RunPart::Draft, 8 | 16) => &program[count..],
-            (RunPart::Prompt { spine, .. }, 64 | 128 | 256) => {
+            (RunPart::Prompt { spine, .. }, 64 | 128 | 256 | 512) => {
                 &program[..count + usize::from(spine)]
             }
             (RunPart::Block, 16) => &program[count + 1..],
@@ -421,9 +432,10 @@ impl Runner<'_> {
         spine: bool,
     ) -> Result<Vec<u32>> {
         let w = u32::try_from(ids.len())?;
-        if !matches!(w, 64 | 128 | 256)
+        if !matches!(w, 64 | 128 | 256 | 512)
             || !(1..=ids.len()).contains(&rows)
             || (!last && rows != ids.len())
+            || (w == 512 && rows != 512)
             || pos > self.layout.context() as u32 - w
             || ids.iter().any(|&id| id >= V)
         {
@@ -651,10 +663,11 @@ pub(super) fn memory(
     extra: u64,
     plan: StockCommandPlan,
 ) -> Result<(DagConfig, [u64; 5])> {
+    let native = step::chunk::storage(l.prompt_rows);
     let room = l
         .bytes
         .checked_add(extra)
-        .and_then(|b| b.checked_add(step::chunk::STORAGE))
+        .and_then(|b| b.checked_add(native))
         .and_then(|b| b.checked_next_multiple_of(4096))
         .ok_or("Direct NIC size overflow")?;
     let cfg = DagConfig {
@@ -674,14 +687,14 @@ pub(super) fn memory(
     let scratch = l
         .bytes
         .checked_sub(l.state_end)
-        .and_then(|b| b.checked_add(step::chunk::STORAGE))
+        .and_then(|b| b.checked_add(native))
         .ok_or("bad Direct scratch size")?;
     let ledger = [
         l.weight_bytes,
         l.kv_bytes,
         state,
         scratch,
-        cfg.hbm_bytes - l.bytes - step::chunk::STORAGE + reserved,
+        cfg.hbm_bytes - l.bytes - native + reserved,
     ];
     if ledger.iter().sum::<u64>() != room + reserved {
         return Err("Direct HBM accounting mismatch".into());
@@ -759,9 +772,9 @@ pub(super) fn run(
         super::engine::publish(&report, &live);
         s.set_completion_spin_limit(Duration::from_millis(10))?;
         let slab = s.alloc_hbm(layout.bytes)?;
-        let scratch = s.alloc_hbm(step::chunk::STORAGE)?;
+        let scratch = s.alloc_hbm(step::chunk::storage(layout.prompt_rows))?;
         lease.before_program()?;
-        s.upload_range(scratch, 0, &step::chunk::identity())?;
+        s.upload_range(scratch, 0, &step::chunk::identity(layout.prompt_rows))?;
         lease.before_program()?;
         s.install_h6(&tables)?;
         let mut lib = step::Library::new();
@@ -840,6 +853,7 @@ pub(super) fn run(
                 ] {
                     // Lower both original views to preserve kernel packing, the
                     // mandatory fresh native prompts and both draft heads.
+                    if w==512 && view!=Attention::Full {continue;}
                     let keep = coverage.includes(w, view);
                     let original = matches!(view, Attention::Full | Attention::Early);
                     if !keep && !original {
@@ -847,8 +861,8 @@ pub(super) fn run(
                     }
                     let mut views = layout.bind(slab.span(), w, odd)?;
                     views.attention = view;
-                    if w == 256 && view == Attention::Full {
-                        views.local = local;
+                    if matches!(w,256|512) && view == Attention::Full {
+                        views.local = local.map(|l| l.rows(w)).transpose()?;
                     }
                     if batched_stream(layout.long(), w, view) {
                         views.native = Some(scratch.span());
@@ -1409,7 +1423,17 @@ impl Runner<'_> {
             let w = if cached {
                 1
             } else if prefill {
-                prompt_width(prompt - pos)
+                // TODO(rusty-bends-overhaul): a 512-row tile is lowered only
+                // for long FP8 and starts aligned past the first KV chunk.
+                if self.layout.prompt_rows == 512
+                    && pos as u64 >= super::KV_CHUNK
+                    && pos.is_multiple_of(512)
+                    && prompt - pos >= 512
+                {
+                    512
+                } else {
+                    prompt_width(prompt - pos)
+                }
             } else if let Some(verified) = &drained {
                 verified.len()
             } else {
@@ -1453,7 +1477,7 @@ impl Runner<'_> {
                 self.put("cursor", &[pos as u32])?;
             }
             let covered = if prefill { (prompt - pos).min(w) } else { w };
-            let mut ids = [0u32; 256];
+            let mut ids = [0u32; 512];
             if prefill {
                 ids[..covered].copy_from_slice(&r.prompt[pos..pos + covered]);
             } else {

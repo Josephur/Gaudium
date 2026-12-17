@@ -257,6 +257,7 @@ static PROMPT_GRIDS: &[&[Entry]] = &[
     prompt_contracts!(64u32),
     prompt_contracts!(128u32),
     prompt_contracts!(256u32),
+    prompt_contracts!(512u32),
 ];
 
 mod paged;

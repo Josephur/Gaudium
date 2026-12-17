@@ -686,7 +686,7 @@ pub(super) fn lower(
     let nodes = g.node_io_views();
     if let Some(bank) = v.local {
         if v.pair
-            || v.t != 256
+            || !matches!(v.t,256|512)
             || v.attention != super::commands::Attention::Full
             || !v.layout.long()
         {

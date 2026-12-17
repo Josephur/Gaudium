@@ -16,7 +16,7 @@ const ROWS: u64 = N * KV_CHUNK;
 const GROUPS: u64 = LONG / ROWS;
 const BANK: u64 = ROWS * 2048;
 const LINE: u64 = 128;
-const WIDTHS: [u32; 6] = [1, 8, 16, 64, 128, 256];
+const WIDTHS: [u32; 7] = [1, 8, 16, 64, 128, 256, 512];
 // Per group: Q, O, scores, probabilities, partial values, max/sum.
 // Per active group retain only partial values and statistics.
 const fn required(t: u64) -> u64 {
@@ -30,7 +30,12 @@ const fn required(t: u64) -> u64 {
         + score / 2
         + (GROUPS + 1) * N * (out + out / 2)
 }
-pub(in super::super) const BYTES: u64 = required(256);
+/// Workspace of a long layout whose widest prompt tile has `rows` rows.
+// TODO(rusty-bends-overhaul): only a layout with a 512-row prompt tile
+// reserves its workspace. Every narrower layout keeps the 256-row extent.
+pub(in super::super) const fn bytes(rows: u32) -> u64 {
+    required(if rows > 256 { 512 } else { 256 })
+}
 
 pub(super) fn layer(name: &str) -> Option<usize> {
     let l = name
@@ -87,7 +92,11 @@ impl Scratch {
     // TODO(rusty-bends-overhaul): all concurrently used spans are disjoint.
     // Different widths share one slab only across synchronous drains.
     fn new(area: Span, t: u32) -> Result<Self> {
-        if !WIDTHS.contains(&t) || area.bytes() != BYTES || !area.address().is_multiple_of(LINE) {
+        if !WIDTHS.contains(&t)
+            || ![bytes(256), bytes(512)].contains(&area.bytes())
+            || required(t.into()) > area.bytes()
+            || !area.address().is_multiple_of(LINE)
+        {
             return Err("bad Direct paged workspace".into());
         }
         let mut end = 0;
@@ -158,7 +167,13 @@ impl Scratch {
             if !ops.is_empty() {
                 return Err("paged projection split".into());
             }
-            let y = if t < 16 || (t == 16 && dense.kind != Format::Scores) {
+            let y = if t >= 256 {
+                if dense.kind == Format::Scores {
+                    x.with_row_loop().ok_or("score rows")?
+                } else {
+                    x.with_split_loop(false).ok_or("value rows")?
+                }
+            } else if t < 16 || (t == 16 && dense.kind != Format::Scores) {
                 x
             } else if dense.kind == Format::Scores {
                 x.with_row_block(512).ok_or("score rows")?
@@ -343,14 +358,21 @@ impl Plan {
             .get("#attention")
             .ok_or("no long attention scratch")?;
         let area = slab.subspan(field.offset, field.bytes)?;
-        if !l.long() || field.offset < l.state_end {
+        if !l.long()
+            || field.offset < l.state_end
+            || field.bytes != bytes(l.prompt_rows)
+            || (l.prompt_rows > 256 && !fp8)
+        {
             return Err("invalid long context slab".into());
         }
         let mut jobs = BTreeMap::new();
         for t in WIDTHS {
+            if t > l.prompt_rows.max(256) {
+                continue;
+            }
             let x = Scratch::new(area, t)?;
             let half = fp8 && t >= 64;
-            let resident = matches!(t, 1 | 8 | 16 | 256);
+            let resident = matches!(t, 1 | 8 | 16 | 256 | 512);
             if !resident {
                 jobs.insert(
                     Key::Group(t),
@@ -510,7 +532,7 @@ impl Bank<Compiled> {
         };
         issue(Key::Query(layer, t))?;
         for g in 0..groups {
-            if matches!(t, 1 | 8 | 16 | 256) {
+            if matches!(t, 1 | 8 | 16 | 256 | 512) {
                 issue(Key::Resident(layer, t, g))?;
                 continue;
             }
@@ -545,7 +567,8 @@ mod tests {
                     assert_eq!(count(end - t + 1, t)?, group + 1);
                 }
             }
-            assert!(required(t.into()) <= BYTES);
+            assert!(required(t.into()) <= bytes(512));
+            assert_eq!(required(t.into()) <= bytes(256), t <= 256);
         }
         assert!(count(0, 2).is_err());
         assert!(count(u32::MAX, 1).is_err());

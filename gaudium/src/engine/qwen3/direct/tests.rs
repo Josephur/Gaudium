@@ -90,10 +90,10 @@ fn slab_owns_all_views_in_both_precisions() {
         let (base, ledger) = runtime::memory(&l, 0, command_plan).unwrap();
         let (nic, more) = runtime::memory(&l, 1_918_976, command_plan).unwrap();
         assert_eq!(&ledger[..4], &more[..4]);
-        assert_eq!(base.hbm_bytes, l.bytes + step::chunk::STORAGE);
+        assert_eq!(base.hbm_bytes, l.bytes + step::chunk::storage(l.prompt_rows));
         assert_eq!(
             nic.hbm_bytes,
-            (l.bytes + step::chunk::STORAGE + 1_918_976).next_multiple_of(4096)
+            (l.bytes + step::chunk::storage(l.prompt_rows) + 1_918_976).next_multiple_of(4096)
         );
         assert_eq!(more[4] - ledger[4], nic.hbm_bytes - base.hbm_bytes);
         for (extra, expected) in [(0, ledger), (1_918_976, more)] {
@@ -101,7 +101,7 @@ fn slab_owns_all_views_in_both_precisions() {
             assert!(parts.unclassified().is_empty());
             assert_eq!(
                 parts.part_bytes("FP32 prompt recurrence"),
-                step::chunk::STORAGE
+                step::chunk::storage(l.prompt_rows)
             );
             assert_eq!(parts.totals(), expected);
             assert_eq!(parts.part_bytes("NIC readouts"), extra);
@@ -237,7 +237,7 @@ fn authenticated_lowering_for_both_precisions_and_image_handoffs() -> Result<()>
                     let stages = step::stagger::sections(&g, v, &mut lib, dir.as_ref())?;
                     assert_eq!(stages.len(), step::stagger::STAGES);
                     let work =
-                        Arena::hbm(slab.address() + l.bytes, step::chunk::STORAGE)?.backing();
+                        Arena::hbm(slab.address() + l.bytes, step::chunk::storage(l.prompt_rows))?.backing();
                     assert!(
                         step::stagger::paired(&g, v, Some(work), &mut lib, dir.as_ref()).is_err()
                     );
@@ -261,7 +261,7 @@ fn authenticated_lowering_for_both_precisions_and_image_handoffs() -> Result<()>
                 if t >= 64 {
                     let mut fast = views;
                     fast.native =
-                        Some(Arena::hbm(slab.address() + l.bytes, step::chunk::STORAGE)?.backing());
+                        Some(Arena::hbm(slab.address() + l.bytes, step::chunk::storage(l.prompt_rows))?.backing());
                     for attention in [Full, Early] {
                         fast.attention = attention;
                         for vis in [false, true] {
@@ -634,7 +634,7 @@ fn full_context_authenticated_lowering() -> Result<()> {
         let _plan = step::pages::Plan::new(&l, slab, &mut lib, dir.as_ref(), fp8)?;
         for (t, g) in gs {
             if t == 256 {
-                let native = Arena::hbm(slab.address() + l.bytes, step::chunk::STORAGE)?.backing();
+                let native = Arena::hbm(slab.address() + l.bytes, step::chunk::storage(l.prompt_rows))?.backing();
                 for attention in [
                     commands::Attention::Full,
                     commands::Attention::Early,
@@ -657,14 +657,14 @@ fn full_context_authenticated_lowering() -> Result<()> {
             }
             for odd in [false, true] {
                 let mut v = l.bind(slab, t, odd)?;
-                if t == 256 {
+                if matches!(t,256|512) {
                     let mut memory = Arena::sram(g2cf_exec::arena::SRAM_BYTES)?;
                     v.local = Some(layout::Local::new(
                         memory.persistent(layout::Local::bytes(fp8), 128)?,
                         fp8,
-                    )?);
+                    )?.rows(t)?);
                     v.native =
-                        Some(Arena::hbm(slab.address() + l.bytes, step::chunk::STORAGE)?.backing());
+                        Some(Arena::hbm(slab.address() + l.bytes, step::chunk::storage(l.prompt_rows))?.backing());
                 }
                 let parts = step::lower(&g, v, &mut lib, dir.as_ref(), true)?;
                 assert!(!parts.is_empty());

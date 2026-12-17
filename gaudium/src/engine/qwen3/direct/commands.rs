@@ -166,8 +166,8 @@ impl Profile {
         };
         let [decode, prompt, pairs, paired, one, two, three, tail] = pages;
         let required = CommandFootprint {
-            command_pages: commands + prompt + if self.prefix { 62 } else { 0 },
-            kernel_windows: windows,
+            command_pages: commands + if self.fp8 { 6800 } else {0} + prompt + if self.prefix { 62 } else { 0 },
+            kernel_windows: windows + if self.fp8 {9}else{0},
         };
         let groups = [
             (Decode, decode),
