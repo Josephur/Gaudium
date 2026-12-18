@@ -73,10 +73,26 @@ fn same_ticket(holder:&str, parent:Option<u32>)->bool{
     pid>0 && pids.next().and_then(|s|s.parse::<u32>().ok())==Some(pid) && pids.next().is_none()
 }
 
+// The expiry of a granted record, which `granted` requires to be unique.
+fn expiry(record: &str) -> Option<u64> {
+    record
+        .lines()
+        .find_map(|l| l.strip_prefix("lease_until="))
+        .and_then(|s| s.parse().ok())
+}
+
+// A granted record read this recently stands for the holder file between
+// programs. Its expiry is still compared with the clock on every check, so
+// only a changed owner, ticket or stuck mark can take this long to be seen.
+// Reading the file costs about 5 us, against programs of 0.2 to 2 ms.
+const REREAD: Duration = Duration::from_millis(5);
+
 pub(crate) struct Lease {
     parent: Option<u32>,
     owner: String,
     holder: PathBuf,
+    // When the last granted record was read, and its expiry.
+    last: std::sync::Mutex<Option<(Instant, u64)>>,
 }
 
 impl Lease {
@@ -100,6 +116,7 @@ impl Lease {
                     .ok_or("Direct SCAL requires GAUDI_CARDLOCK_DIR")?,
             )
             .join("holder"),
+            last: std::sync::Mutex::new(None),
         };
         if let Some(reason) = crate::live_report::card_lock_refusal() {
             return Err(reason);
@@ -118,14 +135,22 @@ impl Lease {
     }
 
     pub(crate) fn verify(&self) -> Result<()> {
-        let record = std::fs::read_to_string(&self.holder).map_err(error)?;
+        let mut last = self.last.lock().map_err(error)?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(error)?
             .as_secs();
+        if let Some((at, until)) = *last {
+            if until >= now && at.elapsed() < REREAD {
+                return Ok(());
+            }
+        }
+        *last = None;
+        let record = std::fs::read_to_string(&self.holder).map_err(error)?;
         if !granted(&record, &self.owner, now) || !same_ticket(&record,self.parent) {
             return Err("Direct SCAL requires an active gaudi-card grant".into());
         }
+        *last = expiry(&record).map(|until| (Instant::now(), until));
         Ok(())
     }
 }
@@ -788,6 +813,35 @@ mod tests {
         for bad in ["stuck=1", "owner=one", "owner=two", "lease_until=99"] {
             assert!(!granted(&format!("{holder}{bad}"), "one", 10));
         }
+    }
+
+    #[test]
+    fn a_recent_grant_stands_in_for_the_holder_file() {
+        let dir = std::env::temp_dir().join(format!("gaudium-lease-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let holder = dir.join("holder");
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let lease = Lease {
+            parent: Some(13),
+            owner: "one".into(),
+            holder: holder.clone(),
+            last: std::sync::Mutex::new(None),
+        };
+        std::fs::write(&holder, format!("owner=one\npid=13\nlease_until={}\n", now + 600)).unwrap();
+        lease.verify().unwrap();
+        // A revoked grant is read again once the reuse interval has passed.
+        std::fs::write(&holder, format!("owner=one\npid=13\nlease_until={}\nstuck=1\n", now + 600))
+            .unwrap();
+        std::thread::sleep(REREAD);
+        assert!(lease.verify().is_err());
+        assert!(lease.last.lock().unwrap().is_none());
+        // A grant that has expired is refused without reading the file.
+        std::fs::write(&holder, format!("owner=one\npid=13\nlease_until={}\n", now + 600)).unwrap();
+        lease.verify().unwrap();
+        *lease.last.lock().unwrap() = Some((Instant::now(), now - 1));
+        std::fs::remove_file(&holder).unwrap();
+        assert!(lease.verify().is_err());
+        std::fs::remove_dir(&dir).unwrap();
     }
 
     #[test]

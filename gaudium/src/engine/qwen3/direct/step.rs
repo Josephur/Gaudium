@@ -1,9 +1,11 @@
 //! Lower the actual target/verify graph. A step swaps recurrent banks
 //! only after its last synchronous drain.
 pub(super) mod chunk;
+mod list;
 mod order;
 pub(super) mod pages;
 pub(super) mod stagger;
+pub(super) mod tall;
 mod windows;
 mod z_split;
 use super::{
@@ -170,21 +172,182 @@ fn match_program(id: &str, params: &[u32], args: &[Arg<'_>]) -> Result<Program> 
     )
     .into())
 }
+/// Row-split pipelining of 512-row paged FP8 prompt tiles (on by default).
+/// `GAUDIUM_DIRECT_ROW_SPLIT=0` keeps every row-wise step whole.
+///
+/// The recurrence output norm and gate, the projections after attention or
+/// the recurrence, the SwiGLU block and the fused residual norms are
+/// row-wise. Each one is issued as two 256-row
+/// halves on disjoint row ranges, so the inferred tensor edges let the TPC
+/// work of one half run under the MME work of the other. Every row is
+/// computed by the same kernel and the same panel walk as before, so the
+/// stored values do not change. The Direct worker receives this setting.
+/// Calls of the shortest list-scheduled section of one 512-row tile.
+const LIST_MIN: usize = 16;
+/// Reissue every call of each 512-row DeltaNet layer section in the
+/// order a list schedule of estimated durations expects to finish first.
+/// Engines still run their own calls in issue order and the SDK must infer
+/// exactly the same dependencies, so every stored value is unchanged.
+/// Measured 3.4 to 3.7% faster at 8K and 32K. On by default;
+/// `GAUDIUM_DIRECT_LIST_ORDER=0` restores the fixed order. The Direct
+/// worker receives this setting.
+pub(super) fn list_order() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("GAUDIUM_DIRECT_LIST_ORDER")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true)
+    })
+}
+
+pub(super) fn row_split() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("GAUDIUM_DIRECT_ROW_SPLIT")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true)
+    })
+}
+
+/// A 512-row paged FP8 prompt tile whose row-wise steps are halved.
+fn halves(v: &Views<'_>) -> bool {
+    row_split() && v.t == 512 && v.layout.long() && v.attention == super::commands::Attention::Full
+}
+
+/// The `h`-th 256-row half of every `[width, t]` operand. Other operands
+/// (per-column tables and scalars) are shared by both halves.
+fn half_args<'b>(args: &[Arg<'b>], t: u32, h: u64) -> Result<Vec<Arg<'b>>> {
+    args.iter()
+        .map(|a| {
+            if a.dims.len() == 2 && a.dims[1] == t {
+                let bytes = a.span.bytes() / 2;
+                if a.span.bytes() % 2 != 0 || bytes % 128 != 0 {
+                    return Err(format!("unaligned row half of {}", a.name).into());
+                }
+                Ok(Arg {
+                    elem: a.elem,
+                    dims: vec![a.dims[0], t / 2],
+                    span: a.span.subspan(h * bytes, bytes)?,
+                    name: a.name,
+                })
+            } else {
+                Ok(Arg {
+                    elem: a.elem,
+                    dims: a.dims.clone(),
+                    span: a.span,
+                    name: a.name,
+                })
+            }
+        })
+        .collect()
+}
+
 struct Lower<'a> {
     g: &'a GraphBuilder,
     lib: &'a mut Library,
     dir: &'a Path,
     v: Views<'a>,
     split: z_split::Bindings,
-    /// Long FP8 T256 tiles lower DeltaNet prep and output as two stages each.
-    gdn_split: bool,
     calls: Vec<Call>,
 }
 impl Lower<'_> {
     // TODO(rusty-bends-overhaul): a fused quantizer only consumes the two
     // bare products of this layer. All replaced BF16 temporaries must be
     // private to this chain. Preserve the original rounding after each op.
+    /// A 512-row paged FP8 prompt tile whose row-wise steps can be halved.
+    fn halves(&self) -> bool {
+        halves(&self.v)
+    }
+    /// A halved tile whose recurrence lowers natively in eight chunks. Its
+    /// QKVZ projection, scale and convolution prep also run as two 256-row
+    /// halves, so the TPC prepares rows 0..256 under the MME product of
+    /// rows 256..512.
+    fn front_halves(&self) -> bool {
+        self.halves() && self.v.native.is_some() && self.split.ids.is_empty()
+    }
+    /// Emit the products of one 256-row half of a 512-row FP8 projection.
+    fn half_gemm(&mut self, d: Dense, a: Span, b: Span, raw: Span, h: u64) -> Result<()> {
+        if d.kind != Format::Quant || d.m != 512 || d.batches != 1 {
+            return Err(format!("unsplittable projection {d:?}").into());
+        }
+        let half = Dense { m: 256, ..d };
+        let rows_in = 256 * u64::from(d.k);
+        let rows_out = 2 * 256 * u64::from(d.n);
+        if a.bytes() != 2 * rows_in || raw.bytes() != 2 * rows_out {
+            return Err(format!("unexpected split projection buffers {d:?}").into());
+        }
+        // A half of an SRAM activation stays in SRAM, with the same panel walk.
+        let input = if self.v.local.is_some_and(|s| s.area_contains(a)) {
+            Input::Sram
+        } else {
+            Input::PagedHalf
+        };
+        let ops = half
+            .for_location(
+                [a.subspan(h * rows_in, rows_in)?, b, raw.subspan(h * rows_out, rows_out)?],
+                self.v.attention,
+                input,
+            )
+            .map_err(|e| format!("{half:?} half {h}: {e}"))?;
+        self.calls.extend(ops.into_iter().map(Call::Project));
+        Ok(())
+    }
+    /// The SwiGLU block of a 512-row tile as two interleaved 256-row halves:
+    /// gate, up and SwiGLU of rows 0..256, then the same for rows 256..512.
+    fn swiglu_halves(
+        &mut self,
+        group: &[NodeIoView<'_>],
+        counts: &BTreeMap<usize, usize>,
+        params: &[u32],
+    ) -> Result<()> {
+        let mut gemms = vec![];
+        for item in &group[..2] {
+            let ([x, w, scales @ ..], [y]) = (item.inputs.as_slice(), item.outputs.as_slice())
+            else {
+                return Err("projection arity".into());
+            };
+            let (k, m, batches) = shape(x)?;
+            let (cols, r, count) = shape(y)?;
+            if item.guid != "fp8_gemm_bf16"
+                || params != [256, 0]
+                || scales.len() != 2
+                || element(self.g, x)? != Element::Fp8_143
+                || element(self.g, w)? != Element::Fp8_143
+                || element(self.g, y)? != Element::Bf16
+                || (k, cols, m, r, batches, count) != (5120, 17408, 512, 512, 1, 1)
+                || shape(w)? != (k, cols, 1)
+            {
+                return Err(format!("unsplittable SwiGLU projection {}", item.name).into());
+            }
+            let d = Dense {
+                kind: Format::Quant,
+                m,
+                k,
+                n: cols,
+                batches,
+            };
+            let raw = self.v.part(&format!("#raw.{}", y.name), y.bytes)?;
+            gemms.push((d, self.v.tensor(x)?, self.v.tensor(w)?, raw));
+        }
+        let args = self.swiglu_args(group, counts)?;
+        for h in 0..2 {
+            for &(d, a, b, raw) in &gemms {
+                self.half_gemm(d, a, b, raw, h)?;
+            }
+            let half = half_args(&args, 512, h)?;
+            self.kernel("direct_scaled_swiglu", &[], &half)?;
+        }
+        Ok(())
+    }
     fn swiglu(&mut self, group: &[NodeIoView<'_>], counts: &BTreeMap<usize, usize>) -> Result<()> {
+        let args = self.swiglu_args(group, counts)?;
+        self.kernel("direct_scaled_swiglu", &[], &args)
+    }
+    fn swiglu_args<'n>(
+        &self,
+        group: &[NodeIoView<'n>],
+        counts: &BTreeMap<usize, usize>,
+    ) -> Result<Vec<Arg<'n>>> {
         let [gate, up, silu, mul, cast] = group else {
             return Err("short swiglu group".into());
         };
@@ -258,7 +421,7 @@ impl Lower<'_> {
             span: self.v.tensor(out)?,
             name: out.name,
         });
-        self.kernel("direct_scaled_swiglu", &[], &args)
+        Ok(args)
     }
 
     fn kernel(&mut self, id: &str, params: &[u32], args: &[Arg<'_>]) -> Result<()> {
@@ -308,8 +471,9 @@ impl Lower<'_> {
         }
         // TODO(rusty-bends-overhaul): the query stays a single page. Only
         // the two target stores address the complete absolute KV extent.
+        let mut id = n.guid;
         if self.v.layout.long() && n.guid == "gaudium_attn_prep" {
-            let [.., k, v] = args.as_mut_slice() else {
+            let [.., q, k, v] = args.as_mut_slice() else {
                 return Err("missing target KV".into());
             };
             for a in [k, v] {
@@ -321,6 +485,16 @@ impl Lower<'_> {
                 }
                 a.dims[2] = 256;
                 a.span = self.v.part(a.name, super::LONG * 2048)?;
+            }
+            // Paired 512-row tiles with attention glue: the prep stores the
+            // scaled queries straight into the attention workspace.
+            if self.v.pair && self.v.t == 512 && pages::tall_glue() && pages::fused_query() {
+                let query = pages::query(self.v.layout, self.v.slab)?;
+                if q.dims != [256, 6 * 512, 4] || q.span.bytes() != query.bytes() || !q.name.ends_with("_qb") {
+                    return Err("invalid paired attention query".into());
+                }
+                q.span = query;
+                id = "gaudium_attn_prepq";
             }
         }
         self.split.view(n, &mut args, self.v.t)?;
@@ -374,7 +548,14 @@ impl Lower<'_> {
                 return self.expand_chunk(slab, n.name, n.guid, params, &args);
             }
         }
-        self.kernel(n.guid, params, &args)
+        if self.halves() && n.guid == "gaudium_fused_add_norm_fp8" && params == [512] {
+            for h in 0..2 {
+                let half = half_args(&args, 512, h)?;
+                self.kernel(n.guid, &[256], &half)?;
+            }
+            return Ok(());
+        }
+        self.kernel(id, params, &args)
     }
     fn matrix(&mut self, n: &NodeIoView<'_>, params: &[u32]) -> Result<()> {
         let ([x, w, scales @ ..], [y]) = (n.inputs.as_slice(), n.outputs.as_slice()) else {
@@ -482,6 +663,55 @@ impl Lower<'_> {
             n: cols,
             batches,
         };
+        let front = self.front_halves() && n.name.ends_with("_qkvz_gemm");
+        if quant
+            && !small
+            && self.halves()
+            && (m, batches) == (512, 1)
+            && (matches!((k, cols), (6144 | 17408, 5120)) || (front && (k, cols) == (5120, 16384)))
+            && !self.split.ids.contains(&y.id)
+        {
+            if scales
+                .iter()
+                .any(|v| element(self.g, v).ok() != Some(Element::F32))
+            {
+                return Err("invalid scale dtype".into());
+            }
+            let table = self.v.resolve(&format!("#table.{}", w.name))?;
+            let rows = 2 * 256 * u64::from(cols);
+            if c.bytes() != 2 * rows {
+                return Err(format!("unexpected split projection output {}", y.name).into());
+            }
+            for h in 0..2u64 {
+                self.half_gemm(d, a, b, raw, h)?;
+                use Element::Bf16;
+                self.kernel(
+                    "scale",
+                    &[],
+                    &[
+                        Arg {
+                            elem: Operand::Input(Bf16),
+                            dims: vec![cols, 256],
+                            span: raw.subspan(h * rows, rows)?,
+                            name: "raw",
+                        },
+                        Arg {
+                            elem: Operand::Input(Bf16),
+                            dims: vec![cols],
+                            span: table,
+                            name: "scales",
+                        },
+                        Arg {
+                            elem: Operand::Output(Bf16),
+                            dims: vec![cols, 256],
+                            span: c.subspan(h * rows, rows)?,
+                            name: y.name,
+                        },
+                    ],
+                )?;
+            }
+            return Ok(());
+        }
         let local = self.v.local.is_some_and(|s| s.area_contains(a));
         let ops = if self.split.ids.contains(&y.id) {
             z_split::project_at(d, [a, b, raw], local)?
@@ -592,13 +822,20 @@ pub(super) struct Section {
     name: String,
     calls: Vec<Call>,
     edges: Vec<(usize, usize)>,
-    // Estimated microseconds, in original call order, for paired prompt scheduling only.
+    // Scratch that later calls rewrite in order. Every earlier view of a
+    // rewritten slot must be an ancestor through `edges` (never inferred).
+    reuse: Vec<Span>,
+    // Estimated microseconds, in original call order, for paired prompt
+    // scheduling. Tenths of a microsecond for a list-scheduled section.
     cost: Vec<u32>,
+    // Reissue the whole section in an estimated best order (list.rs).
+    list: bool,
 }
 pub(super) struct Compiled {
     pub program: PreparedDag,
     pub physical: u32,
     pub page: Option<usize>,
+    pub name: String,
 }
 impl Section {
     // TODO(rusty-bends-overhaul): compare every input to ordered() before
@@ -606,8 +843,10 @@ impl Section {
     // and session. A slot then identifies code, grid and scalar values.
     pub(super) fn identical(&self, other: &Self) -> bool {
         self.name == other.name
+            && self.list == other.list
             && self.order.runs == other.order.runs
             && self.edges == other.edges
+            && self.reuse == other.reuse
             && self.cost == other.cost
             && self.calls.len() == other.calls.len()
             && self
@@ -634,13 +873,18 @@ impl Section {
     pub(super) fn is_readout(&self) -> bool {
         matches!(self.name.as_str(), "blk_logits_gemm8" | "blk_logits_gemm") && self.tiles() > 0
     }
+    #[cfg(test)]
+    pub(super) fn name(&self) -> &str {
+        &self.name
+    }
     pub(super) fn len(&self) -> usize {
         self.calls.len()
     }
     pub(super) fn tiles(&self) -> u32 {
         self.calls.iter().map(Call::tiles).sum()
     }
-    fn ordered(&self, b: &DagBinder<'_>, lib: &Ready<'_>) -> Result<Vec<Node>> {
+    // The calls in gate order with their inferred edges.
+    fn gated(&self, b: &DagBinder<'_>, lib: &Ready<'_>) -> Result<Vec<Node>> {
         let mut nodes = self
             .calls
             .iter()
@@ -655,13 +899,29 @@ impl Section {
             nodes[i].after.push(a)
         }
         let inferred = b
-            .with_tiled_dependencies(nodes)
+            .with_tiled_reuse(nodes, &self.reuse)
             .map_err(|e| format!("edges: {e}"))?;
         self.order.apply(b, inferred)
     }
+    // List estimates following the calls through the gate order.
+    fn gated_times(&self) -> Result<Vec<u32>> {
+        let dest = self.order.inverse(self.len())?;
+        let mut time = vec![0; self.len()];
+        for (old, &new) in dest.iter().enumerate() {
+            time[new] = *self.cost.get(old).ok_or("missing list estimate")?;
+        }
+        Ok(time)
+    }
+    fn ordered(&self, b: &DagBinder<'_>, lib: &Ready<'_>) -> Result<Vec<Node>> {
+        let nodes = self.gated(b, lib)?;
+        if !self.list {
+            return Ok(nodes);
+        }
+        list::schedule(b, nodes, &self.gated_times()?)
+    }
     pub(super) fn build(&self, s: &mut DagSession, lib: &Ready<'_>) -> Result<Compiled> {
         let prog = s
-            .prepare_tiled_windows(|b| self.ordered(b, lib))
+            .prepare_tiled_windows_reusing(&self.reuse, |b| self.ordered(b, lib))
             .map_err(|e| {
                 format!(
                     "preparing {} ({} ops, {} physical): {e}",
@@ -675,6 +935,7 @@ impl Section {
             program: prog,
             physical: self.tiles(),
             page: pages::layer(&self.name),
+            name: self.name.clone(),
         })
     }
 }
@@ -687,8 +948,8 @@ pub(super) fn lower(
 ) -> Result<Vec<Section>> {
     let nodes = g.node_io_views();
     if let Some(bank) = v.local {
-        if v.pair
-            || v.t != 256
+        if (v.pair && v.t != 512)
+            || !matches!(v.t,256|512)
             || v.attention != super::commands::Attention::Full
             || !v.layout.long()
         {
@@ -753,7 +1014,6 @@ pub(super) fn lower(
         dir,
         v,
         split: z_split::Bindings::default(),
-        gdn_split: false,
         calls: vec![],
     };
     let mut parts = vec![];
@@ -768,8 +1028,6 @@ pub(super) fn lower(
     if target {
         l.split = z_split::Bindings::checked(&nodes, v.t, &counts)?;
     }
-    // A target without separate Z has all 48 QKVZ projections in FP8.
-    l.gdn_split = chunk::admit(&v, target && l.split.ids.is_empty())?;
     if v.shortlist {
         let mut writers = nodes
             .iter()
@@ -806,7 +1064,7 @@ pub(super) fn lower(
         // TODO(rusty-bends-overhaul): an image replaces the gathered
         // embeddings after the first drain. Drafting observes committed
         // target choices after the last target window has drained.
-        let grouping = if v.local.is_some() {
+        let grouping = if v.local.is_some() || (v.pair && v.t == 512) {
             super::layout::layer
         } else if v.pair {
             stagger::group
@@ -831,7 +1089,9 @@ pub(super) fn lower(
         // A long target can replace just QK through combine with a
         // sequence over the populated cache pages. Drain before either
         // boundary so no consumer sees a partially accumulated result.
-        let paged = v.layout.long() && !v.pair && v.attention == super::commands::Attention::Full;
+        let paged = v.layout.long()
+            && (!v.pair || v.t == 512)
+            && v.attention == super::commands::Attention::Full;
         let attention = paged
             && (pages::layer(n.name).is_some()
                 || n.name.starts_with('L') && n.name.ends_with("_attn_post"));
@@ -853,7 +1113,9 @@ pub(super) fn lower(
                 name: nodes[first].name.into(),
                 calls: std::mem::take(&mut l.calls),
                 edges: vec![],
+                reuse: vec![],
                 cost: vec![],
+                list: false,
             });
             first = j;
         }
@@ -911,6 +1173,9 @@ pub(super) fn lower(
             .iter()
             .enumerate()
             {
+                if l.halves() {
+                    break;
+                }
                 let item = &group[i];
                 let p = g.node_attributes(NodeId(j + i));
                 if item.guid != *id
@@ -935,6 +1200,32 @@ pub(super) fn lower(
                     }
                 }
             }
+            if l.halves() {
+                for (i, (end, id)) in [
+                    ("gate_gemm", "fp8_gemm_bf16"),
+                    ("up_gemm", "fp8_gemm_bf16"),
+                    ("silu", "silu_fwd_bf16"),
+                    ("mul", "mult_fwd_bf16"),
+                    ("m_cast", "convert_to_fp8_bf16"),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    let p = g.node_attributes(NodeId(j + i));
+                    if group[i].guid != *id
+                        || group[i].name != format!("{prefix}{end}")
+                        || (i >= 2 && (p.iter().any(|&a| a != 0) || p.len() > 4))
+                        || (i == 1 && g.node_attributes(NodeId(j)) != p)
+                    {
+                        return Err(format!("unexpected split activation {}", group[i].name).into());
+                    }
+                }
+                l.swiglu_halves(group, &counts, &params)?;
+                for _ in 0..5 {
+                    bounds.push((parts.len(), start..l.calls.len()));
+                }
+                continue;
+            }
             l.swiglu(group, &counts)?;
             for i in [0, 1, 2, 2, 2] {
                 bounds.push((parts.len(), start + i..start + i + 1));
@@ -955,7 +1246,9 @@ pub(super) fn lower(
             name: nodes[first].name.into(),
             calls: l.calls,
             edges: vec![],
+            reuse: vec![],
             cost: vec![],
+            list: false,
         });
     }
     for &(NodeId(a), NodeId(b)) in deps {
@@ -971,7 +1264,11 @@ pub(super) fn lower(
             }
         }
     }
-    if v.layout.long() && !v.pair && v.attention == super::commands::Attention::Full && target {
+    if v.layout.long()
+        && (!v.pair || v.t == 512)
+        && v.attention == super::commands::Attention::Full
+        && target
+    {
         pages::check_boundaries(&parts)?;
     }
     for p in &parts {
@@ -1002,8 +1299,16 @@ pub(super) fn lower(
             v.t,
             !l.split.ids.is_empty(),
             v.native.is_some(),
-            l.gdn_split,
+            halves(&v),
         )?;
+        // A 512-row DeltaNet layer is one section of about a hundred
+        // calls, and an attention layer's output projection and MLP
+        // one of 19. Reissue each in an estimated best order.
+        if list_order() && halves(&v) {
+            // Two paired tiles merge any two sections, so estimate all.
+            let min = if v.pair { 1 } else { LIST_MIN };
+            list::estimate(&mut parts, &nodes, &bounds, &l.lib.texts, min)?;
+        }
         #[cfg(test)]
         {
             let mut audited = 0;
@@ -1014,7 +1319,12 @@ pub(super) fn lower(
             assert_eq!(audited, l.split.ids.len());
         }
     }
-    if v.pair {
+    if v.pair && v.t == 512 {
+        // The later tile repeats the 512-row kernels with list estimates.
+        if !parts.iter().all(|p| p.list && p.cost.len() == p.len()) {
+            return Err("paired 512-row tile needs list estimates".into());
+        }
+    } else if v.pair {
         stagger::estimate(&mut parts, &nodes, &bounds)?;
     } else {
         // The staggered plan repeats the ordinary T256 kernels. Count that
@@ -1040,7 +1350,9 @@ mod command_identity {
             order: GateOrder::default(),
             calls: vec![Call::Kernel(0, vec![tensor]), Call::Kernel(slot, vec![t])],
             edges: vec![(0, 1)],
+            reuse: vec![],
             cost: vec![5, 6],
+            list: false,
         };
         let a = section(1, tensor);
         assert!(a.identical(&section(1, tensor)));

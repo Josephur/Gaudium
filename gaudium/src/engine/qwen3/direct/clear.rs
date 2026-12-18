@@ -9,14 +9,19 @@ use g2cf_exec::{
 };
 
 const TILE: u64 = 32 << 20;
-pub(super) const LONG_TILE: u64 = 28 << 20;
+// The long layout keeps attention probabilities in SRAM, so its zero tile
+// is small and the reset runs as several programs.
+pub(super) const LONG_TILE: u64 = 8 << 20;
 const LINE: u64 = 128;
 // Each independent eDMA copy consumes a completion. Keep the same
 // margin below the strict dispatch limit as the prefix snapshots.
 const INIT_WINDOW: u64 = 32 * LONG_TILE;
+// Copies per reset program, below the completion depth (128 copies are
+// refused; 117 were the previous single-program maximum).
+const COPIES: u64 = 96;
 
 pub(super) struct Reset {
-    program: PreparedDag,
+    programs: Vec<PreparedDag>,
     _zero: ResidentBuffer,
 }
 
@@ -30,7 +35,7 @@ fn ranges(bytes: u64, first: u64, tile: u64) -> Result<Vec<(u64, u64)>> {
         return Err("invalid Direct reset extent".into());
     }
     let count = (bytes - first).div_ceil(tile);
-    if count > 128 {
+    if count > COPIES {
         return Err("Direct reset program exceeds its window".into());
     }
     let mut spans = Vec::with_capacity(count as usize);
@@ -83,7 +88,6 @@ impl Reset {
             return Err("invalid Direct reset range".into());
         }
         let tile = if layout.long() { LONG_TILE } else { TILE };
-        let spans = ranges(mutable_end, first, tile)?;
         let zero = s.alloc_sram(tile)?;
         s.upload(zero, &vec![0; tile as usize])?;
         // Initialise future KV rows once. Every later request rewrites
@@ -98,10 +102,20 @@ impl Reset {
             s.release(init)?;
             lo = hi;
         }
-        let program = Self::prepare(s, slab, zero, spans)
-            .map_err(|e| format!("Direct mutable reset: {e}"))?;
+        if first >= mutable_end {
+            return Err("invalid Direct reset extent".into());
+        }
+        let mut programs = vec![];
+        let mut lo = first;
+        while lo < mutable_end {
+            let hi = mutable_end.min(lo + COPIES * tile);
+            let program = Self::prepare(s, slab, zero, ranges(hi, lo, tile)?)
+                .map_err(|e| format!("Direct mutable reset [{lo},{hi}): {e}"))?;
+            programs.push(program);
+            lo = hi;
+        }
         Ok(Self {
-            program,
+            programs,
             _zero: zero,
         })
     }
@@ -127,12 +141,17 @@ impl Reset {
         Ok(program)
     }
 
-    pub(super) fn run(&self, s: &mut DagSession) -> Result<()> {
-        s.run(&self.program)?;
+    pub(super) fn run(&self, s: &mut DagSession, lease: &Lease) -> Result<()> {
+        for program in &self.programs {
+            lease.before_program()?;
+            s.run(program)?;
+        }
         Ok(())
     }
     pub(super) fn verify(&self, s: &mut DagSession) -> Result<()> {
-        s.verify_program(&self.program)?;
+        for program in &self.programs {
+            s.verify_program(program)?;
+        }
         Ok(())
     }
 }
@@ -165,7 +184,7 @@ mod tests {
                 TILE,
                 TILE + LINE,
                 58 * TILE - LINE,
-                128 * TILE,
+                COPIES * TILE,
             ] {
                 let spans = ranges(prefix + n, prefix, TILE).unwrap();
                 assert_eq!(spans.len() as u64, n.div_ceil(TILE));
@@ -184,7 +203,7 @@ mod tests {
             (LINE, LINE),
             (TILE, 1),
             (TILE + 1, LINE),
-            (129 * TILE, LINE),
+            ((COPIES + 1) * TILE, LINE),
             (u64::MAX, LINE),
         ] {
             assert!(ranges(bytes, first, TILE).is_err());

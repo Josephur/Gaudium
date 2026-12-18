@@ -21,6 +21,10 @@ pub(super) enum Format {
 pub(super) enum Input {
     Hbm,
     PagedHbm,
+    /// One 256-row half of a split 512-row paged FP8 projection. It keeps
+    /// the full-tile panel walk so each output row is reduced exactly as in
+    /// the unsplit 512-row product.
+    PagedHalf,
     Sram,
 }
 
@@ -96,7 +100,15 @@ impl Dense {
             n,
             batches,
         } = self;
-        if [m, k, n, batches].contains(&0) || m > 2048 || k > 32768 || n > 248320 || batches > 128 {
+        // TODO(rusty-bends-overhaul): only the six-head QK and PV of one
+        // 512-row prompt tile exceed the 2048-row single-list limit.
+        let tall = matches!(kind, Format::Scores | Format::Values) && m == 6 * 512;
+        if [m, k, n, batches].contains(&0)
+            || (m > 2048 && !tall)
+            || k > 32768
+            || n > 248320
+            || batches > 128
+        {
             return Err(format!("unsupported dimensions {self:?}").into());
         }
         let input = if kind == Format::Quant { 1 } else { 2 };
@@ -128,7 +140,7 @@ impl Dense {
     ) -> Result<Vec<Operation>> {
         let local = input == Input::Sram;
         if local
-            && !(self.m == 256
+            && !(matches!(self.m,256|512)
                 && self.batches == 1
                 && matches!(
                     (self.k, self.n),
@@ -203,29 +215,48 @@ impl Dense {
                         bf(b, pitch),
                         Fp32Matrix::new(c.address(), c.bytes(), n),
                     )?;
-                    let r = r.with_tall_rows().unwrap_or(r);
+                    // TODO(rusty-bends-overhaul): a 3072-row product is one
+                    // looped descriptor over complete 512-row blocks.
+                    let r = if m > 2048 {
+                        if kind == Format::Scores {
+                            r.with_row_loop()
+                        } else {
+                            r.with_split_loop(false)
+                        }
+                        .ok_or("no row loop for this attention product")?
+                    } else {
+                        r.with_tall_rows().unwrap_or(r)
+                    };
                     if r.tile_count() > 64 && !(m == 1536 && r.tile_count() == 96) {
                         return Err("too many attention descriptors".into());
                     }
                     out.push(Operation::Fp32(r));
                 }
                 Format::Bf16 | Format::Quant => {
+                    // TODO(rusty-bends-overhaul): retain A across full-K column walks
+                    // only for the checked 256- and 512-row FP8 projections.
+                    let is_panel = |rows: u32, columns: u32| match input {
+                        Input::Hbm => false,
+                        Input::Sram => columns != 128,
+                        Input::PagedHbm => matches!(
+                            (kind, rows, k, columns),
+                            (Format::Quant, 256, 5120, 12288 | 16384 | 17408)
+                                | (Format::Quant, 512, 5120, 1024 | 12288 | 16384 | 17408)
+                                | (Format::Quant, 512, 6144 | 17408, 5120)
+                        ),
+                        Input::PagedHalf => matches!(
+                            (kind, rows, k, columns),
+                            (Format::Quant, 256, 5120, 16384 | 17408)
+                                | (Format::Quant, 256, 6144 | 17408, 5120)
+                        ),
+                    };
                     let make = |a: Span,
                                 b: Span,
                                 c: Span,
                                 rows: u32,
                                 columns: u32|
                      -> Result<Operation> {
-                        // TODO(rusty-bends-overhaul): retain A across full-K column walks
-                        // only for the checked 256-row FP8 projections in HBM.
-                        let panel = match input {
-                            Input::Hbm => false,
-                            Input::Sram => columns != 128,
-                            Input::PagedHbm => matches!(
-                                (kind, rows, k, columns),
-                                (Format::Quant, 256, 5120, 12288 | 16384 | 17408)
-                            ),
-                        };
+                        let panel = is_panel(rows, columns);
                         let p = if panel && kind == Format::Bf16 {
                             Gemm::bf16_panel_nk(
                                 rows,
@@ -285,7 +316,7 @@ impl Dense {
                             Gemm::bf16(rows, k, columns, bf(a, k), bf(b, columns), bf(c, columns))?
                         };
                         let p = if panel {
-                            p.with_panel_walk(256, 8192, !local)
+                            p.with_panel_walk(rows,if rows==512 {columns.max(1024)} else {8192}, !local && k<=5120)
                                 .ok_or("no projection panel")?
                         } else if rows >= 128 {
                             p.with_tall_nk().ok_or("no tall path for this product")?
@@ -302,11 +333,21 @@ impl Dense {
                         Ok(Operation::Gemm(p))
                     };
                     // TODO(rusty-bends-overhaul): splits keep full K and share B.
-                    if m >= 128 && n == 128 && k == 5120 {
-                        for i in 0..u64::from(m / 64) {
-                            let x = bytes[0] / u64::from(m / 64);
-                            let y = bytes[2] / u64::from(m / 64);
-                            out.push(make(a.subspan(i * x, x)?, b, c.subspan(i * y, y)?, 64, n)?);
+                    // Each row block is a complete reduction of its own rows.
+                    let rows = if m >= 128 && n == 128 && k == 5120 {
+                        64
+                    } else if m == 512 && !is_panel(m, n) {
+                        // Only the 256-row tall path is qualified off the panel.
+                        256
+                    } else {
+                        m
+                    };
+                    if rows != m {
+                        let parts = u64::from(m / rows);
+                        let x = bytes[0] / parts;
+                        let y = bytes[2] / parts;
+                        for i in 0..parts {
+                            out.push(make(a.subspan(i * x, x)?, b, c.subspan(i * y, y)?, rows, n)?);
                         }
                     } else {
                         out.push(make(a, b, c, m, n)?);
@@ -449,6 +490,39 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn wide_prompt_attention_is_one_loop_per_kv_group() -> Result<()> {
+        for (kind, k, n) in [(Format::Scores, 256, 4096), (Format::Values, 4096, 256)] {
+            let d = Dense {
+                kind,
+                m: 3072,
+                k,
+                n,
+                batches: 4,
+            };
+            let ops = d.products(reserve(d))?;
+            assert_eq!(ops.len(), 4);
+            for op in &ops {
+                let Operation::Fp32(p) = op else {
+                    panic!("expected FP32")
+                };
+                assert_eq!((p.dimensions(), p.tile_count()), ([3072, k, n], 1));
+            }
+            for m in [2560, 3584] {
+                assert!(Dense { m, ..d }.bytes().is_err());
+            }
+        }
+        let wide = Dense {
+            kind: Format::Bf16,
+            m: 3072,
+            k: 5120,
+            n: 5120,
+            batches: 1,
+        };
+        assert!(wide.bytes().is_err());
         Ok(())
     }
 

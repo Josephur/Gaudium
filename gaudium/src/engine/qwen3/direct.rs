@@ -25,7 +25,7 @@ use crate::synapse::graph::GraphBuilder;
 // The 27B checkpoint's native RoPE limit. Each attention page is four
 // 4,096-row KV heads. The draft is a sliding-window model.
 use super::{direct_context_supported as supported_context, DIRECT_LONG_CTX as LONG};
-const RING: u64 = 10_240;
+const RING: u64 = 10_496;
 
 // TODO(rusty-bends-overhaul): a ring retains the draft window, three
 // 512-row prefix marks, a pending prompt tile and the softmax guard.
@@ -33,7 +33,7 @@ fn plan_context(dc: &mut DSpineCfg, n: u64) -> std::result::Result<(), String> {
     if !supported_context(n) {
         return Err("unsupported Direct Qwen3.8 context".into());
     }
-    dc.plan_context(n, if n == LONG { 3 * 512 + 256 } else { 16 }, true);
+    dc.plan_context(n, if n == LONG { 3 * 512 + 512 } else { 16 }, true);
     if (n == LONG && (dc.window != 8192 || dc.ring != RING)) || (n == KV_CHUNK && dc.ring != 0) {
         return Err("incompatible Direct DSpine window".into());
     }
@@ -61,6 +61,9 @@ fn graphs(s: &ModelSpec, dc: &DSpineCfg) -> Vec<(u32, GraphBuilder)> {
     }
     for t in [64, 128, 256] {
         graphs.push((t, prompt_graph(s, dc, t.into())));
+    }
+    if context(dc)==LONG && s.fp8_weights {
+        graphs.push((512, prompt_graph(s,dc,512)));
     }
     graphs
 }

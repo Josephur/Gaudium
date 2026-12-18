@@ -507,6 +507,8 @@ See the [one-lane DSpine and K=0 measurements](measurements/qwen38-direct/README
 for latency, throughput, memory and quality across the two backends.
 The [long-context measurements](measurements/direct-long-context/README.md)
 include fresh prompts at four lengths and the early stopping procedure.
+The [512-row prompt tile measurements](measurements/direct-prompt-tiles/README.md)
+cover the current FP8 prompt path, its accuracy and its memory.
 
 Use a matching dense Qwen3.8-27B checkpoint and a 16-row DSpine drafter.
 The target keeps a BF16 readout and KV, with recurrent state in FP32.
@@ -527,20 +529,33 @@ A shared workspace holds partial results and row statistics while each
 layer runs. Wider prompt and decode programs read the KV pages in place.
 For 64- and 128-row prompt tails the engine stages one group at a time.
 
-Both precisions store BF16 keys and values. Beyond the first page, the
-FP8 target's prompt path scales queries before the score product, keeps
-BF16 scores and converts probabilities and a temporary copy of values
-to FP8 for the value product. BF16 weights use FP32 scores and a BF16
-value product. Both accumulate page results in FP32. Decode and
-verification always use the FP32 score path. These prompt arithmetic
-choices can change a generated sequence relative to other backends.
-The drafter uses its own 8,192-position sliding window. It proposes
-tokens while the target still verifies against the entire prefix.
+Both precisions store BF16 keys and values. Beyond the first page, and
+in every 512-row tile, the FP8 target's prompt path scales queries
+before the score product, keeps BF16 scores and converts probabilities
+and values to FP8 for the value product. It keeps a 4 GiB FP8 copy of
+the values, so a 512-row tile converts only its own rows. BF16 weights
+use FP32 scores and a BF16 value product. Both accumulate page results
+in FP32. Decode and verification always use the FP32 score path. These
+prompt arithmetic choices can change a generated sequence relative to
+other backends. The drafter uses its own 8,192-position sliding window.
+It proposes tokens while the target still verifies against the entire
+prefix.
 
-DSpine and K=0 share the same prompt calculation. Direct divides the
-prompt into tiles of 64, 128 or 256 rows. An unpaired first tile of
-128 or 256 rows with at least three quarters of its rows filled
-uses [batched FP32 matrix products](measurements/direct-prompt/README.md).
+DSpine and K=0 share the same prompt calculation. At 262,144 positions
+the FP8 target processes every full, aligned block of 512 prompt rows
+as one tile, from the first row and also with images. Two consecutive
+full tiles run one layer apart. The rest of the prompt uses the smaller
+tiles below, so lengths that are not a multiple of 512 take slightly
+longer. Rounding differs from 256-row tiles and can change the wording
+of a long reply. `GAUDIUM_DIRECT_EARLY_TILES=0` restores 256-row tiles
+for the first 4,096 rows and is slower. See the
+[speed, accuracy and memory results](measurements/direct-prompt-tiles/README.md).
+
+Otherwise Direct divides the prompt into tiles of 64, 128 or 256 rows.
+This covers BF16, the 4,096-position configuration and the last rows of
+an FP8 prompt. An unpaired first tile of 128 or 256 rows with at least
+three quarters of its rows filled uses
+[batched FP32 matrix products](measurements/direct-prompt/README.md).
 These operate on all 48 DeltaNet heads in 64-row chunks. The state
 updates run in order. The change in rounding can affect subsequent
 tokens compared with the earlier serial calculation.

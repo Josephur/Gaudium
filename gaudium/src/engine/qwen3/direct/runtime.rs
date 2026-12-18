@@ -38,6 +38,36 @@ const V: u32 = 248320;
 const MAX: u32 = 4096;
 const ROWS: usize = stagger::ROWS;
 
+/// 512-row paged prompt tiles from the first prompt row (on by default).
+/// `GAUDIUM_DIRECT_EARLY_TILES=0` keeps the 256-row pairs and the one-page
+/// attention section for the first 4,096 prompt rows.
+///
+/// A 512-row FP8 tile computes its attention with the paged programs, which
+/// run only the pages its rows reach: one page anywhere in the first 4K.
+/// The paired path spends several times longer per key there. Tiles start
+/// at multiples of 512 and stay full. Shorter remainders keep the 256-, 128-
+/// and 64-row paths. Image rows replace a tile's gathered embeddings before
+/// its next program, so a request with images uses the same tiles. Rounding
+/// differs from the 256-row path, so FP8 streams are not token-identical
+/// between the two settings. The Direct worker receives this setting.
+pub(super) fn early_tiles() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("GAUDIUM_DIRECT_EARLY_TILES")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true)
+    })
+}
+
+// A full, aligned 512-row prompt tile at `pos`, for a layout lowered with
+// 512-row tiles. Past the first KV chunk this is the only 512-row case.
+pub(super) fn tall_tile(rows: u32, pos: usize, prompt: usize, early: bool) -> bool {
+    rows == 512
+        && (early || pos as u64 >= super::KV_CHUNK)
+        && pos.is_multiple_of(512)
+        && prompt.saturating_sub(pos) >= 512
+}
+
 // TODO(rusty-bends-overhaul): both padded tiles must fit, with the same
 // per-tile widths and input state parity as the serial prompt path.
 pub(super) fn pair_len(pos: usize, prompt: usize, odd: bool, images: bool) -> Option<usize> {
@@ -145,6 +175,10 @@ pub(super) struct Runner<'a> {
     batched: BTreeMap<u32, Vec<Rc<Compiled>>>,
     code: BTreeMap<(u32, bool, Attention), Vec<Rc<Compiled>>>,
     pages: Option<step::pages::Bank<Compiled>>,
+    // Two 512-row prompt tiles, one layer apart (step/tall.rs).
+    tall: Option<Vec<step::tall::Step>>,
+    // Their sections carry each layer's query and fold (step/pages.rs).
+    glue: bool,
     cost: crate::tree::TreeCost,
     sampled: BTreeMap<u32, Compiled>,
     clear: super::clear::Reset,
@@ -154,12 +188,73 @@ pub(super) struct Runner<'a> {
     images: Option<Images>,
     observer: Option<&'a mut Observer>,
     reports: Option<[Reports; 2]>,
+    // The conversions of the retained FP8 values in this request.
+    values8_done: step::pages::Values8,
+    // Rows of the drafter's context rings (0 = linear caches).
+    draft_ring: u64,
+    // Prompt positions below this bound need no drafter context in this
+    // request: later prompt rows overwrite their ring slots.
+    draft_skip: usize,
 }
 // TODO(rusty-bends-overhaul): a complete group of four 64-row solves
 // consumes the live state of the preceding tile, including after an image.
 // The same valid-row bound and parity apply to speculative and plain runs.
 fn batched_stream(long: bool, width: u32, view: Attention) -> bool {
-    long && width == 256 && view == Attention::Full
+    long && matches!(width,256|512) && view == Attention::Full
+}
+
+// Two full 512-row FP8 prompt tiles run one layer apart. Both tiles use
+// the list-scheduled, row-split lowering.
+fn tall_pairs(long: bool, fp8: bool) -> bool {
+    long && fp8 && super::layout::pair512() && step::list_order() && step::row_split()
+}
+
+// Whether a program gathers a tile's embeddings: alone for a single tile or
+// the first of two, beside the first tile's next section for the second.
+fn gathers(program: &str) -> bool {
+    program.rsplit('+').next() == Some("embed")
+}
+
+// TODO(rusty-bends-overhaul): the program that gathered these rows has
+// drained, and no program that reads them has started.
+fn place_images(
+    s: &mut DagSession,
+    slab: ResidentBuffer,
+    layout: &Layout,
+    images: &Images,
+    field: &str,
+    pos: u32,
+    rows: u32,
+) -> Result<()> {
+    let dst = layout
+        .fields
+        .get(field)
+        .ok_or("missing embedding activation")?;
+    if dst.bytes < 10240 * u64::from(rows) || dst.offset < layout.weight_bytes {
+        return Err("invalid embedding activation".into());
+    }
+    for r in images.overlap(pos, rows, layout.context())? {
+        s.upload_range(slab, dst.offset + r.offset, &images.content[r.bytes])?;
+    }
+    Ok(())
+}
+
+/// GAUDIUM_DIRECT_DRAFT_SKIP=0 computes the drafter context of every
+/// paired 512-row prompt tile. Default on: a tile whose ring rows a later
+/// tile of the same prompt overwrites skips it (token-identical).
+fn draft_skip() -> bool {
+    std::env::var("GAUDIUM_DIRECT_DRAFT_SKIP").map_or(true, |v| v.trim() != "0")
+}
+
+/// GAUDIUM_DIRECT_SOB_AUDIT=N: after each program the host reads only the
+/// sync counters that program signals, reads all eight every N programs
+/// (default 64) and before any result is read back. 0 restores the full
+/// read after every program.
+fn sob_audit() -> Option<std::num::NonZeroU32> {
+    match std::env::var("GAUDIUM_DIRECT_SOB_AUDIT") {
+        Ok(v) => v.trim().parse().ok().and_then(std::num::NonZeroU32::new),
+        Err(_) => std::num::NonZeroU32::new(64),
+    }
 }
 
 fn raw(xs: &[u32]) -> Vec<u8> {
@@ -194,8 +289,9 @@ impl Runner<'_> {
     // TODO(rusty-bends-overhaul): reset parity banks and draft state. Long
     // target KV rows always have an authenticated prefix or a fresh writer.
     fn reset(&mut self) -> Result<()> {
-        self.lease.before_program()?;
-        self.clear.run(self.s)?;
+        self.clear.run(self.s, self.lease)?;
+        // Restored or rewritten rows are converted again by the next tile.
+        self.values8_done = step::pages::Values8::default();
         if self.code.contains_key(&(8, false, Attention::Full))
             || self.code.contains_key(&(16, false, Attention::Full))
         {
@@ -204,7 +300,8 @@ impl Runner<'_> {
             } else {
                 8
             };
-            self.put("sp_depth", &(0..256).collect::<Vec<_>>())?;
+            // The drafter context pass of the widest prompt tile reads every depth.
+            self.put("sp_depth", &(0..self.layout.prompt_rows).collect::<Vec<_>>())?;
             self.put(
                 "sp_parent",
                 &(0..width)
@@ -277,6 +374,129 @@ impl Runner<'_> {
         Ok(())
     }
 
+    // Two full 512-row tiles at an even parity, the second one layer behind.
+    // The first tile's state is the second's input, and the second leaves
+    // the original state bank for the next tile, as two serial tiles do.
+    fn paired_tall(&mut self, pos: usize, ids: &[u32], spine: bool) -> Result<()> {
+        const T: usize = 512;
+        let count = match &self.tall {
+            Some(steps) if steps.len() > 2 => steps.len() - if spine { 0 } else { 2 },
+            _ => return Err("unprepared paired 512-row tiles".into()),
+        };
+        if ids.len() != 2 * T
+            || !pos.is_multiple_of(T)
+            || (pos + 2 * T) as u64 > self.layout.context()
+            || ids.iter().any(|&id| id >= V)
+        {
+            return Err("bad paired 512-row tiles".into());
+        }
+        self.lease.before_program()?;
+        self.put("ids", &ids[..T])?;
+        self.put("cursor", &[pos as u32])?;
+        self.put("pf_rows", &[0, T as u32])?;
+        self.put("#late.ids", &ids[T..])?;
+        self.put("#late.cursor", &[(pos + T) as u32])?;
+        self.put("#late.pf_rows", &[0, T as u32])?;
+        let values8 = step::pages::values8_bytes(self.layout) > 0;
+        let draft_skip = self.draft_skip;
+        let Self {
+            s,
+            lease,
+            slab,
+            tall,
+            glue,
+            pages,
+            reports,
+            values8_done,
+            images,
+            layout,
+            ..
+        } = self;
+        let glue = *glue;
+        // Image rows go into each tile right after its gather drains.
+        let mut tiles = [("x0", pos), ("#late.x0", pos + T)].into_iter();
+        // Each tile's query programs convert its rows (or page) and any
+        // earlier ones not yet complete in the retained FP8 values.
+        let ranges = values8.then(|| values8_done.pair(pos as u32));
+        let steps = tall.as_ref().ok_or("unprepared paired 512-row tiles")?;
+        let pages = pages.as_ref().ok_or("missing attention pages")?;
+        let mut cursors = None;
+        if glue {
+            // The query work inside each tile's sections reads its own row
+            // range slot, or both read the second tile's page range, which
+            // holds the first's. All go up with the first tile's cursors.
+            lease.before_program()?;
+            let range = match ranges.as_ref() {
+                Some(r) if step::pages::value_rows() => &r[..],
+                Some(r) => &r[1..],
+                None => &[][..],
+            };
+            pages.cursors(s, *slab, pos as u32, T as u32, range)?;
+            cursors = Some(pos as u32);
+        }
+        for (index, step) in steps[..count].iter().enumerate() {
+            // The last two steps are the drafter contexts of the two tiles.
+            if let Some(tile) = (index + 2).checked_sub(steps.len()) {
+                if !matches!(step, step::tall::Step::Run(cmd) if cmd.name == "ctx_concat") {
+                    return Err("paired 512-row tiles end without drafter contexts".into());
+                }
+                if pos + T * (tile + 1) <= draft_skip {
+                    continue;
+                }
+            }
+            // Both tiles' page programs read one cursor table. With device
+            // cursors each tile's query work writes it first.
+            let mut at = 0;
+            if let &step::tall::Step::Pages { late, .. } = step {
+                at = (pos + T * usize::from(late)) as u32;
+                if glue && step::pages::device_cursors() {
+                    cursors = Some(at);
+                }
+                if cursors != Some(at) {
+                    lease.before_program()?;
+                    let range = match ranges.as_ref() {
+                        Some(r) if !glue => &r[usize::from(late)..=usize::from(late)],
+                        _ => &[][..],
+                    };
+                    pages.cursors(s, *slab, at, T as u32, range)?;
+                    cursors = Some(at);
+                }
+            }
+            let draft = spine && index + 2 >= steps.len();
+            let mut submit = |cmd: &Compiled| -> Result<()> {
+                lease.before_program()?;
+                let r = s.run(&cmd.program)?;
+                if let Some(stats) = reports.as_mut() {
+                    stats[usize::from(draft)].add(&r);
+                }
+                if (r.mme_patched, r.mme_skipped, r.mme_passthrough) != (0, 0, cmd.physical) {
+                    return Err(format!(
+                        "invalid paired 512-row completions in {}: {} vs {}",
+                        cmd.name, r.mme_passthrough, cmd.physical
+                    )
+                    .into());
+                }
+                Ok(())
+            };
+            match step {
+                step::tall::Step::Run(cmd) => submit(cmd)?,
+                &step::tall::Step::Pages { layer, late } => {
+                    pages.visit(layer, at, T as u32, late, glue, &mut submit)?
+                }
+            }
+            if let (Some(img), step::tall::Step::Run(cmd)) = (images.as_ref(), step) {
+                if gathers(&cmd.name) {
+                    let (field, at) = tiles.next().ok_or("repeated embedding gather")?;
+                    place_images(s, *slab, layout, img, field, at as u32, T as u32)?;
+                }
+            }
+        }
+        if images.is_some() && tiles.next().is_some() {
+            return Err("paired 512-row tiles without both embedding gathers".into());
+        }
+        Ok(())
+    }
+
     fn checked(&self, name: &str, n: u64) -> Result<u64> {
         let f = self
             .layout
@@ -293,6 +513,8 @@ impl Runner<'_> {
         self.s.upload_range(self.slab, off, &raw(v))
     }
     fn read(&mut self, name: &str, bytes: u64) -> Result<Vec<u8>> {
+        // Every program behind this result has had its full counter check.
+        self.s.audit_sobs()?;
         self.s
             .download_range(self.slab, self.checked(name, bytes)?, bytes)
     }
@@ -309,9 +531,20 @@ impl Runner<'_> {
         if end > self.layout.context() {
             return Err("Direct attention past context".into());
         }
-        let paged =
-            end > super::KV_CHUNK && matches!(which, RunPart::Target | RunPart::Prompt { .. });
-        let view = if end > super::KV_CHUNK {
+        // A 512-row tile always attends on pages, also inside the first chunk.
+        let paged = (end > super::KV_CHUNK || w == 512)
+            && matches!(which, RunPart::Target | RunPart::Prompt { .. });
+        // TODO(rusty-bends-overhaul): a 512-row tile is an aligned prompt
+        // tile, past the first KV chunk unless early tiles are enabled.
+        if w == 512
+            && !(paged
+                && matches!(which, RunPart::Prompt { batched: false, .. })
+                && (early_tiles() || u64::from(pos) >= super::KV_CHUNK)
+                && pos.is_multiple_of(512))
+        {
+            return Err(format!("invalid 512-row prompt tile at {pos}").into());
+        }
+        let view = if end > super::KV_CHUNK || w == 512 {
             Attention::Full
         } else {
             Attention::select(pos, w, |v| self.code.contains_key(&(w, odd, v)))?
@@ -330,7 +563,7 @@ impl Runner<'_> {
             1 => 0,
             8 => block_sections,
             16 => block_sections + 1,
-            64 | 128 | 256 => 1,
+            64 | 128 | 256 | 512 => 1,
             _ => return Err("unsupported program".into()),
         };
         let count = program
@@ -340,7 +573,7 @@ impl Runner<'_> {
         let parts = match (which, w) {
             (RunPart::Target, 1 | 8 | 16) => &program[..count],
             (RunPart::Draft, 8 | 16) => &program[count..],
-            (RunPart::Prompt { spine, .. }, 64 | 128 | 256) => {
+            (RunPart::Prompt { spine, .. }, 64 | 128 | 256 | 512) => {
                 &program[..count + usize::from(spine)]
             }
             (RunPart::Block, 16) => &program[count + 1..],
@@ -352,10 +585,10 @@ impl Runner<'_> {
         };
         if paged {
             self.lease.before_program()?;
-            self.pages
-                .as_ref()
-                .ok_or("missing attention pages")?
-                .cursors(self.s, self.slab, pos, w)?;
+            let pages = self.pages.as_ref().ok_or("missing attention pages")?;
+            let range = (w == 512 && step::pages::values8_bytes(self.layout) > 0)
+                .then(|| self.values8_done.single(pos));
+            pages.cursors(self.s, self.slab, pos, w, range.as_slice())?;
         }
         for (index, buf) in parts.iter().enumerate() {
             let draft = matches!(which, RunPart::Draft | RunPart::Block)
@@ -383,27 +616,13 @@ impl Runner<'_> {
                 self.pages
                     .as_ref()
                     .ok_or("missing attention pages")?
-                    .visit(layer, pos, w, submit)?;
+                    .visit(layer, pos, w, false, false, submit)?;
             } else {
                 submit(buf)?;
             }
             if matches!(which, RunPart::Target | RunPart::Prompt { .. }) && index == 0 {
                 if let Some(img) = &self.images {
-                    let dst = self
-                        .layout
-                        .fields
-                        .get("x0")
-                        .ok_or("missing embedding activation")?;
-                    if dst.bytes < 10240 * u64::from(w) || dst.offset < self.layout.weight_bytes {
-                        return Err("invalid embedding activation".into());
-                    }
-                    for r in img.overlap(pos, w, self.layout.context())? {
-                        self.s.upload_range(
-                            self.slab,
-                            dst.offset + r.offset,
-                            &img.content[r.bytes],
-                        )?;
-                    }
+                    place_images(self.s, self.slab, self.layout, img, "x0", pos, w)?;
                 }
             }
         }
@@ -421,9 +640,10 @@ impl Runner<'_> {
         spine: bool,
     ) -> Result<Vec<u32>> {
         let w = u32::try_from(ids.len())?;
-        if !matches!(w, 64 | 128 | 256)
+        if !matches!(w, 64 | 128 | 256 | 512)
             || !(1..=ids.len()).contains(&rows)
             || (!last && rows != ids.len())
+            || (w == 512 && rows != 512)
             || pos > self.layout.context() as u32 - w
             || ids.iter().any(|&id| id >= V)
         {
@@ -446,7 +666,7 @@ impl Runner<'_> {
         last: bool,
         late: bool,
     ) -> Result<Vec<u32>> {
-        if rows == 0 || rows > w as usize || (late && (w != ROWS as u32 || !odd)) {
+        if rows == 0 || rows > w as usize || (late && (!matches!(w, 256 | 512) || !odd)) {
             return Err("invalid prompt readout".into());
         }
         let mut votes = vec![0; w as usize];
@@ -608,6 +828,7 @@ impl Runner<'_> {
         }
         let stride = u64::from(V) * 2;
         let offset = self.checked("logits", stride * u64::from(w))? + index as u64 * stride;
+        self.s.audit_sobs()?;
         let bytes = self.s.download_range(self.slab, offset, stride)?;
         let row: Vec<u16> = bytes
             .as_chunks::<2>()
@@ -651,10 +872,14 @@ pub(super) fn memory(
     extra: u64,
     plan: StockCommandPlan,
 ) -> Result<(DagConfig, [u64; 5])> {
+    let native = step::chunk::storage(l.prompt_rows);
+    // Retained FP8 attention values, outside the layout's slab.
+    let values8 = step::pages::values8_bytes(l);
     let room = l
         .bytes
         .checked_add(extra)
-        .and_then(|b| b.checked_add(l.recurrence.bytes()))
+        .and_then(|b| b.checked_add(native))
+        .and_then(|b| b.checked_add(values8))
         .and_then(|b| b.checked_next_multiple_of(4096))
         .ok_or("Direct NIC size overflow")?;
     let cfg = DagConfig {
@@ -674,14 +899,15 @@ pub(super) fn memory(
     let scratch = l
         .bytes
         .checked_sub(l.state_end)
-        .and_then(|b| b.checked_add(l.recurrence.bytes()))
+        .and_then(|b| b.checked_add(native))
+        .and_then(|b| b.checked_add(values8))
         .ok_or("bad Direct scratch size")?;
     let ledger = [
         l.weight_bytes,
         l.kv_bytes,
         state,
         scratch,
-        cfg.hbm_bytes - l.bytes - l.recurrence.bytes() + reserved,
+        cfg.hbm_bytes - l.bytes - native - values8 + reserved,
     ];
     if ledger.iter().sum::<u64>() != room + reserved {
         return Err("Direct HBM accounting mismatch".into());
@@ -758,10 +984,17 @@ pub(super) fn run(
         let report = super::engine::report(&layout, extra, ledger, choice.plan)?;
         super::engine::publish(&report, &live);
         s.set_completion_spin_limit(Duration::from_millis(10))?;
+        if let Some(n) = sob_audit() {
+            s.set_sob_audit_interval(Some(n))?;
+        }
         let slab = s.alloc_hbm(layout.bytes)?;
-        let scratch = s.alloc_hbm(layout.recurrence.bytes())?;
+        let scratch = s.alloc_hbm(step::chunk::storage(layout.prompt_rows))?;
+        let values8 = match step::pages::values8_bytes(&layout) {
+            0 => None,
+            n => Some(s.alloc_hbm(n)?.span()),
+        };
         lease.before_program()?;
-        s.upload_range(scratch, 0, &step::chunk::identity())?;
+        s.upload_range(scratch, 0, &step::chunk::identity(layout.prompt_rows))?;
         lease.before_program()?;
         s.install_h6(&tables)?;
         let mut lib = step::Library::new();
@@ -781,7 +1014,23 @@ pub(super) fn run(
         } else {
             None
         };
+        // Probability slots of the 512-row attention pipeline.
+        let prob_sram = if layout.long() && layout.prompt_rows > 256 && step::pages::sram_prob() {
+            let bytes = step::pages::PROB_SRAM;
+            if s.sram_remaining() < bytes + super::clear::LONG_TILE {
+                return Err("Direct attention probabilities and zero tile exceed SRAM".into());
+            }
+            let buf = s.alloc_sram_aligned(bytes, 128)?;
+            if cfg.verbose {
+                eprintln!("[gaudium] attention SRAM remaining {}", s.sram_remaining());
+            }
+            Some(buf.span())
+        } else {
+            None
+        };
         let mut prompt_stages = Vec::new();
+        let mut tall_stages = None;
+        let mut glue = false;
         let mut programs = vec![];
         let mut readout_parts = vec![];
         let mut samples = vec![];
@@ -817,6 +1066,43 @@ pub(super) fn run(
                     prompt_stages.push((kind, full, early, middle));
                 }
             }
+            if w == 512 && tall_pairs(layout.long(), load.model.fp8_weights) {
+                // Both tiles repeat the full-view 512-row lowering. The later
+                // one keeps private activations and reads its projection
+                // inputs from memory, since one bank of SRAM holds one tile.
+                let mut a = layout.bind(slab.span(), w, false)?;
+                a.pair = true;
+                a.local = local.map(|l| l.rows(w)).transpose()?;
+                if batched_stream(layout.long(), w, Attention::Full) {
+                    a.native = Some(scratch.span());
+                }
+                let b = super::layout::Views {
+                    odd: true,
+                    local: None,
+                    ..a
+                };
+                let mut first = lib.alternative(|lib| {
+                    step::lower(&g, a, lib, &cfg.kernels_dir, host.is_some())
+                })?;
+                let mut second = lib.alternative(|lib| {
+                    step::lower(&g, b, lib, &cfg.kernels_dir, host.is_some())
+                })?;
+                if step::pages::tall_glue() {
+                    for (parts, v) in [(&mut first, a), (&mut second, b)] {
+                        let calls = step::pages::glue(
+                            &layout,
+                            v,
+                            &mut lib,
+                            &cfg.kernels_dir,
+                            prob_sram,
+                            values8,
+                        )?;
+                        step::tall::attach(parts, calls)?;
+                    }
+                    glue = true;
+                }
+                tall_stages = Some(step::tall::plan(first, second)?);
+            }
             if matches!(w, 1 | 8 | 16) {
                 let mut parts = step::lower(
                     &super::sampler::graph(w),
@@ -840,6 +1126,7 @@ pub(super) fn run(
                 ] {
                     // Lower both original views to preserve kernel packing, the
                     // mandatory fresh native prompts and both draft heads.
+                    if w==512 && view!=Attention::Full {continue;}
                     let keep = coverage.includes(w, view);
                     let original = matches!(view, Attention::Full | Attention::Early);
                     if !keep && !original {
@@ -847,8 +1134,8 @@ pub(super) fn run(
                     }
                     let mut views = layout.bind(slab.span(), w, odd)?;
                     views.attention = view;
-                    if w == 256 && view == Attention::Full {
-                        views.local = local;
+                    if matches!(w,256|512) && view == Attention::Full {
+                        views.local = local.map(|l| l.rows(w)).transpose()?;
                     }
                     if batched_stream(layout.long(), w, view) {
                         views.native = Some(scratch.span());
@@ -908,6 +1195,8 @@ pub(super) fn run(
                     &mut lib,
                     &cfg.kernels_dir,
                     load.model.fp8_weights,
+                    prob_sram,
+                    values8,
                 )
             })
             .transpose()?;
@@ -1034,6 +1323,32 @@ pub(super) fn run(
         if paired.len() != 2 || batched.len() != 2 {
             return Err("missing prompt program".into());
         }
+        let tall = match tall_stages {
+            Some(stages) => {
+                let before = s.free_command_pages();
+                if cfg.verbose {
+                    eprintln!("[gaudium] Direct paired T512, {} stages, {before} free pages", stages.len());
+                }
+                let mut steps = Vec::with_capacity(stages.len());
+                for (index, stage) in stages.into_iter().enumerate() {
+                    lease.before_program()?;
+                    steps.extend(
+                        stage
+                            .prepare(&mut s, &kernels)
+                            .map_err(|e| format!("paired 512-row stage {index}: {e}"))?,
+                    );
+                }
+                if cfg.verbose {
+                    eprintln!(
+                        "[gaudium] Direct paired T512, stages={}, pages={}",
+                        steps.len(),
+                        before - s.free_command_pages()
+                    );
+                }
+                Some(steps)
+            }
+            None => None,
+        };
         if let Some(plan) = taps {
             lease.before_program()?;
             hooks = Some(nic::Hooks::bind(
@@ -1073,6 +1388,8 @@ pub(super) fn run(
             slab,
             layout: &layout,
             pages,
+            tall,
+            glue,
             code,
             fp8: load.model.fp8_weights,
             paired,
@@ -1085,6 +1402,9 @@ pub(super) fn run(
             images: None,
             observer,
             reports: None,
+            values8_done: step::pages::Values8::default(),
+            draft_ring: load.dc.ring,
+            draft_skip: 0,
         };
         runner.verify()?;
         let act = fp8_pack::act_path_of(cfg);
@@ -1242,6 +1562,15 @@ impl Runner<'_> {
         let p = &r.params;
         let prompt = r.prompt.len();
         let plain = r.widths.is_empty();
+        // A drafter context pass writes ring slots (position mod ring rows).
+        // Every slot of a pass that ends a full ring before the prompt does
+        // is written again by a later pass of this prompt, so the final ring
+        // and every read of it are unchanged.
+        self.draft_skip = match self.draft_ring {
+            0 => 0,
+            _ if !draft_skip() => 0,
+            ring => prompt.saturating_sub(ring as usize),
+        };
         let label = if load.model.fp8_weights {
             "FP8"
         } else {
@@ -1409,7 +1738,14 @@ impl Runner<'_> {
             let w = if cached {
                 1
             } else if prefill {
-                prompt_width(prompt - pos)
+                // TODO(rusty-bends-overhaul): a 512-row tile is lowered only
+                // for long FP8 and starts aligned, past the first KV chunk
+                // unless early tiles are enabled.
+                if tall_tile(self.layout.prompt_rows, pos, prompt, early_tiles()) {
+                    512
+                } else {
+                    prompt_width(prompt - pos)
+                }
             } else if let Some(verified) = &drained {
                 verified.len()
             } else {
@@ -1425,13 +1761,22 @@ impl Runner<'_> {
                 report.stopped_by_cancel = true;
                 break;
             }
-            // The first KV page uses exactly the original paired prompt
-            // schedule. Later layers need the tiled attention handoff.
-            let pair = if prefill && !cached {
+            // Short or unaligned rows of the first KV page, and every row of
+            // it without early tiles, use the original paired schedule. A
+            // 512-row tile never pairs.
+            let pair = if prefill && !cached && w != 512 {
                 pair_len(pos, prompt.min(MAX as usize), odd, self.images.is_some())
             } else {
                 None
             };
+            // Two full 512-row tiles from an even parity run one layer apart.
+            let tall_pair = prefill
+                && !cached
+                && w == 512
+                && !odd
+                && self.tall.is_some()
+                && prompt - pos >= 1024
+                && tall_tile(self.layout.prompt_rows, pos + 512, prompt, early_tiles());
             let mut previous_keys = if prefill && !cached && pos != 0 && self.layout.long() {
                 if let Some(tap) = readouts.as_deref_mut() {
                     self.lease.before_program()?;
@@ -1451,9 +1796,16 @@ impl Runner<'_> {
                 pos += ROWS;
                 odd = true;
                 self.put("cursor", &[pos as u32])?;
+            } else if tall_pair {
+                overlap_radar(previous_keys.take(), || {
+                    self.paired_tall(pos, &r.prompt[pos..pos + 1024], !plain)
+                })?;
+                pos += 512;
+                odd = true;
+                self.put("cursor", &[pos as u32])?;
             }
             let covered = if prefill { (prompt - pos).min(w) } else { w };
-            let mut ids = [0u32; 256];
+            let mut ids = [0u32; 512];
             if prefill {
                 ids[..covered].copy_from_slice(&r.prompt[pos..pos + covered]);
             } else {
@@ -1480,7 +1832,7 @@ impl Runner<'_> {
                 }
                 vote
             } else if prefill {
-                let ans = if pair.is_some() {
+                let ans = if pair.is_some() || tall_pair {
                     self.prompt_votes(t, odd, covered, pos + covered == prompt, true)?
                 } else {
                     overlap_radar(previous_keys.take(), || {
@@ -1498,7 +1850,7 @@ impl Runner<'_> {
                     if let Some(cache) = self.cache.as_mut() {
                         if pos + covered == prompt {
                             cache.save(self.s, self.lease, &r.prompt, odd, !plain)?;
-                        } else if pair.is_some() || self.layout.long() {
+                        } else if pair.is_some() || tall_pair || self.layout.long() {
                             cache.checkpoint(self.s, self.lease, pos + covered, odd)?;
                         }
                     }
@@ -1869,6 +2221,32 @@ pub(super) fn plans(
 #[cfg(test)]
 mod prompt_tests {
     use super::*;
+    #[test]
+    fn only_programs_that_gather_embeddings_take_image_rows() {
+        // A single tile and the first of two gather alone. The second
+        // gathers beside the first's next section, or alone after it when
+        // the two do not encode together.
+        for name in ["embed", "L0_h_norm+embed"] {
+            assert!(gathers(name), "{name}");
+        }
+        for name in ["L0_h_norm", "L1_qkvz_gemm+L0_h_norm", "embed+L0_h_norm", "ctx_concat", ""] {
+            assert!(!gathers(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn image_rows_fit_the_embeddings_of_both_paired_tiles() -> Result<()> {
+        let (s, mut d) = super::super::tests::model(true);
+        super::super::plan_context(&mut d, super::super::LONG)?;
+        let l = Layout::plan(&graphs(&s, &d), true)?;
+        let [a, b] = ["x0", "#late.x0"].map(|n| &l.fields[n]);
+        for f in [a, b] {
+            assert!(f.bytes >= 512 * 10240 && f.offset >= l.weight_bytes);
+        }
+        assert!(a.offset + a.bytes <= b.offset || b.offset + b.bytes <= a.offset);
+        Ok(())
+    }
+
     #[test]
     fn native_stream_preserves_short_programs_and_decode() {
         for long in [true, false] {

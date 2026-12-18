@@ -3,6 +3,7 @@
 //! independently and retains the checkpoint's sliding window.
 use super::*;
 
+const ATTN_PREPRQ_PIN: [u8; 48] = pin("b8a79fc2e2852f1d62a4d2768fb23afdd88250a02c5b426cc83758f826ce9ba4551d8e0f0b533df246d48fc549c0ebf2");
 const DS_CTXR_PIN: [u8; 48] = pin("67a4d8a838ad407ac1c6741f30ed712dac0c872aa554ae45701c56dc01faeda1ff76d4125ef914afba369c7da4c7420b");
 const DS_SOFTR_PIN: [u8; 48] = pin("179969571b8e7e8b37cdb24c75c6bf9640278c038ca106d58b8a8e1c7cdd8e28192a3796492a1f1fbf04180ae33b8bcc");
 
@@ -15,6 +16,25 @@ macro_rules! page {
             Input(Bf16)=>[12288,$t],Input(Bf16)=>[1024,$t],Input(Bf16)=>[1024,$t],Input(F32)=>[256],Input(F32)=>[256],Input(F32)=>[128,262144],Input(F32)=>[128,262144],Input(I32)=>[1],Output(Bf16)=>[256,6 * $t,4],Output(Bf16)=>[256,4096,256],Output(Bf16)=>[256,4096,256]),
     }
     };
+    // Paired 512-row prompt tiles: the same, with the queries then scaled
+    // as gaudium_attn_qs16 scales them, for the attention workspace.
+    (query $t:literal) => {
+    Entry {
+        guid: "gaudium_attn_prepq",
+        params: &[0],
+        program: signature!("attn_preprq_gaudi2.o",ATTN_PREPRQ_PIN,space([28,$t,1,1,1],[28,u32::div_ceil($t, 24),1,1,1]),[$t,0,1,4096],
+            Input(Bf16)=>[12288,$t],Input(Bf16)=>[1024,$t],Input(Bf16)=>[1024,$t],Input(F32)=>[256],Input(F32)=>[256],Input(F32)=>[128,262144],Input(F32)=>[128,262144],Input(I32)=>[1],Output(Bf16)=>[256,6 * $t,4],Output(Bf16)=>[256,4096,256],Output(Bf16)=>[256,4096,256]),
+    }
+    };
+    // Prompt tiles: every TPC takes a block of rows of all 28 head points.
+    (rows $t:literal) => {
+    Entry {
+        guid: "gaudium_attn_prep",
+        params: &[0],
+        program: signature!("attn_prepr_gaudi2.o",ATTN_PREPR_PIN,space([28,$t,1,1,1],[28,u32::div_ceil($t, 24),1,1,1]),[$t,0,1,4096],
+            Input(Bf16)=>[12288,$t],Input(Bf16)=>[1024,$t],Input(Bf16)=>[1024,$t],Input(F32)=>[256],Input(F32)=>[256],Input(F32)=>[128,262144],Input(F32)=>[128,262144],Input(I32)=>[1],Output(Bf16)=>[256,6 * $t,4],Output(Bf16)=>[256,4096,256],Output(Bf16)=>[256,4096,256]),
+    }
+    };
 }
 
 macro_rules! ring {
@@ -22,14 +42,14 @@ macro_rules! ring {
     Entry {
         guid: "gaudium_ds_ctxr",
         params: &[],
-        program: signature!("ds_ctxr_gaudi2.o",DS_CTXR_PIN,space([8,1,1,1,1],[1,1,1,1,1 ]),[$t,10240],
-            Input(Bf16)=>[1024,$t],Input(Bf16)=>[1024,$t],Input(F32)=>[128],Input(F32)=>[128,262400],Input(F32)=>[128,262400],Input(I32)=>[1],Input(I32)=>[$t],Input(I32)=>[2],Output(Bf16)=>[128,10240,8],Output(Bf16)=>[128,10240,8]),
+        program: signature!("ds_ctxr_gaudi2.o",DS_CTXR_PIN,space([8,1,1,1,1],[1,1,1,1,1 ]),[$t,10496],
+            Input(Bf16)=>[1024,$t],Input(Bf16)=>[1024,$t],Input(F32)=>[128],Input(F32)=>[128,262400],Input(F32)=>[128,262400],Input(I32)=>[1],Input(I32)=>[$t],Input(I32)=>[2],Output(Bf16)=>[128,10496,8],Output(Bf16)=>[128,10496,8]),
     }
     };
 }
 
 const QS_PIN: [u8; 48]=pin("fb45eecc15db16bbefacfbddbe2f15d40af629bffe81d56c43894e0dfe4a2153cb22e9cdd7ab167df368399d9f82fc60");
-const SOFT16_PIN: [u8; 48]=pin("6fccdadbdc720bf5f32d1900032285bfedb7bda8a92d13cf7f321468da9157df6a6f51b477d15f4517240344593b506c");
+const SOFT16_PIN: [u8; 48]=pin("ebe09028ecf5e99d72e710814caeb4c055f521b1eb88b2592850b05e83ddefd86942302d3ff872c4c07e17dd6f4925b0");
 
 macro_rules! half {
     ($t:literal, $base:literal) => {
@@ -40,6 +60,49 @@ macro_rules! half {
                 space([6 * $t,4,1,1,1],[$t/4,4,1,1,1]),[$t,1,0,$base],
                 Input(Bf16)=>[4096,6 * $t,4],Input(I32)=>[1],
                 Output(Fp8_143)=>[4096,6 * $t,4],Output(F32)=>[64,2,6 * $t,4]),
+        }
+    }
+}
+// Half the query heads of one head of a page: three heads of 512 rows in
+// 64-row boxes, one per TPC.
+macro_rules! head_half {
+    ($t:literal, $base:literal) => {
+        Entry {
+            guid: "gaudium_attn_softmax16",
+            params: &[$t, 1, 0, $base, 1],
+            program: signature!("attn_softmax16poly_gaudi2.o",SOFT16_PIN,
+                space([3 * $t,1,1,1,1],[$t/8,1,1,1,1]),[$t,1,0,$base],
+                Input(Bf16)=>[4096,3 * $t,1],Input(I32)=>[1],
+                Output(Fp8_143)=>[4096,3 * $t,1],Output(F32)=>[64,2,3 * $t,1]),
+        }
+    }
+}
+const SOFT16C_PIN: [u8; 48]=pin("45f0844ec29f8d1299f3e76254049920fd42fbefa4f9f825d359fba808870bcde55c2084239dfe8ba621073a0bd9a54f");
+// The same half head with compact statistics (-DCSTAT build): one vector
+// holds the maximum of the 64 rows of a block, two more hold their sums.
+// Only the compact folds read this layout.
+macro_rules! head_half_c {
+    ($t:literal, $base:literal) => {
+        Entry {
+            guid: "gaudium_attn_softmax16c",
+            params: &[$t, 1, 0, $base, 1],
+            program: signature!("attn_softmax16pc_gaudi2.o",SOFT16C_PIN,
+                space([3 * $t,1,1,1,1],[$t/8,1,1,1,1]),[$t,1,0,$base],
+                Input(Bf16)=>[4096,3 * $t,1],Input(I32)=>[1],
+                Output(Fp8_143)=>[4096,3 * $t,1],Output(F32)=>[64,2,3 * $t,1]),
+        }
+    }
+}
+// One head of a page, for the head-streamed prompt programs.
+macro_rules! head {
+    ($t:literal, $base:literal) => {
+        Entry {
+            guid: "gaudium_attn_softmax16",
+            params: &[$t, 1, 0, $base, 1],
+            program: signature!("attn_softmax16poly_gaudi2.o",SOFT16_PIN,
+                space([6 * $t,1,1,1,1],[$t/4,1,1,1,1]),[$t,1,0,$base],
+                Input(Bf16)=>[4096,6 * $t,1],Input(I32)=>[1],
+                Output(Fp8_143)=>[4096,6 * $t,1],Output(F32)=>[64,2,6 * $t,1]),
         }
     }
 }
@@ -55,17 +118,127 @@ macro_rules! qs {
     }
 }
 const VN8_PIN: [u8; 48]=pin("ef4e0b7d59db09c308d4c732ad8bf4ae0b1eebd036769605c25f635a9d4eb7cd3d5f3d44b69fb0a1017a127e28fe424e");
+// The V pages of a whole group, or of the first one to three pages of a
+// prompt tile's last group.
+macro_rules! vnat8 {
+    ($b:literal) => {
+        Entry {
+            guid: "gaudium_attn_vnat8",
+            params: &[],
+            program: signature!("attn_vnat8_gaudi2.o",VN8_PIN,
+                space([256,$b,1,1,1],[11,$b,1,1,1]),[0x3f800000],
+                Input(Bf16)=>[256,4096,$b],Output(Fp8_143)=>[256,4096,$b]),
+        }
+    };
+}
+const VN8P_PIN: [u8; 48]=pin("7de476fe70a5c4caa06fe9aef6afd3d34eeae11d325c448642339297fdeb57bc0c5405dde3fe82933cfb3635cbca2f71");
+// Pages range[0] through range[1] of a layer's whole V cache into its
+// retained FP8 copy, in the order of the per-program conversion.
+macro_rules! vnat8_pages {
+    () => {
+        Entry {
+            guid: "gaudium_attn_vnat8p",
+            params: &[],
+            program: signature!("attn_vnat8p_gaudi2.o",VN8P_PIN,
+                space([256,4,1,1,1],[11,4,1,1,1]),[0x3f800000,4],
+                Input(Bf16)=>[256,4096,256],Input(I32)=>[2],Output(Fp8_143)=>[256,4096,256]),
+        }
+    };
+}
+const VN8R_PIN: [u8; 48]=pin("19afaaa8199d6535d1ee4f6b3b4d2613a44ba5369d441bda9014d00056f2ce25f98738bb70b6f5ef4978b943bb800998");
+// The whole 512-row steps holding rows range[2 slot] up to range[2 slot + 1]
+// of a layer's V cache into its retained FP8 copy, in the order of the
+// per-program conversion. The index space covers one step's 32 blocks and
+// the heads.
+macro_rules! vnat8_rows {
+    ($slot:literal) => {
+        Entry {
+            guid: "gaudium_attn_vnat8r",
+            params: &[$slot],
+            program: signature!("attn_vnat8r_gaudi2.o",VN8R_PIN,
+                space([32,4,1,1,1],[3,2,1,1,1]),[0x3f800000,4,$slot],
+                Input(Bf16)=>[256,4096,256],Input(I32)=>[4],Output(Fp8_143)=>[256,4096,256]),
+        }
+    };
+}
+const CURSORS_PIN: [u8; 48]=pin("2457deeb283cea0536f5af41683e3d4827424503335caad7fa46cb9caec81689bef1b0dbcc07f6eccfab118037dba64c");
+// A paired 512-row tile's group cursors from its first row position: word 0
+// of line g is the position less g groups of 16384 key rows.
+macro_rules! cursors {
+    () => {
+        Entry {
+            guid: "gaudium_attn_cursors",
+            params: &[],
+            program: signature!("attn_cursors_gaudi2.o",CURSORS_PIN,
+                space([1,1,1,1,1],[1,1,1,1,1]),[16384],
+                Input(I32)=>[1],Output(I32)=>[32,16]),
+        }
+    };
+}
+const STAGE_PIN: [u8; 48]=pin("d1095931bdfd5733c0e170f72dd870b4c6c09288997c428c0e7a27d685f4aef467323a2016fcc41cc06ab6afda9854af");
+// A paired 512-row tile's diagonal page, staged for the layer-independent
+// diagonal programs when the tile starts fewer than `limit` keys into it:
+// the keys and retained FP8 values some row sees, and the page cursor.
+macro_rules! stage {
+    ($limit:literal) => {
+        Entry {
+            guid: "gaudium_attn_stage",
+            params: &[$limit],
+            program: signature!("attn_stage_gaudi2.o",STAGE_PIN,
+                space([24,1,1,1,1],[1,1,1,1,1]),[512,24,$limit],
+                Input(I32)=>[1],Input(Bf16)=>[256,4096,256],Input(Fp8_143)=>[256,4096,256],
+                Output(Bf16)=>[256,4096,4],Output(Fp8_143)=>[256,4096,4],Output(I32)=>[32]),
+        }
+    };
+}
+// The compact half-head softmax over the `u` keys of a staged diagonal
+// page; its cursor is the staged page's, so its base is 0. The kernel
+// takes its column count from the scores.
+macro_rules! head_half_cd {
+    ($u:literal) => {
+        Entry {
+            guid: "gaudium_attn_softmax16c",
+            params: &[512, 1, 0, 0, 1],
+            program: signature!("attn_softmax16pc_gaudi2.o",SOFT16C_PIN,
+                space([1536,1,1,1,1],[64,1,1,1,1]),[512,1,0,0],
+                Input(Bf16)=>[$u,1536,1],Input(I32)=>[1],
+                Output(Fp8_143)=>[$u,1536,1],Output(F32)=>[64,2,1536,1]),
+        }
+    }
+}
+// The same over both halves of one head, for the diagonal programs whose
+// four heads' scores fit the SRAM area. The last parameter tells it from
+// the half of twice the keys, which has the same bytes.
+macro_rules! head_cd {
+    ($u:literal) => {
+        Entry {
+            guid: "gaudium_attn_softmax16c",
+            params: &[512, 1, 0, 0, 2],
+            program: signature!("attn_softmax16pc_gaudi2.o",SOFT16C_PIN,
+                space([3072,1,1,1,1],[128,1,1,1,1]),[512,1,0,0],
+                Input(Bf16)=>[$u,3072,1],Input(I32)=>[1],
+                Output(Fp8_143)=>[$u,3072,1],Output(F32)=>[64,2,3072,1]),
+        }
+    }
+}
 static HALF: &[Entry] = &[
-    Entry {
-        guid: "gaudium_attn_vnat8",
-        params: &[],
-        program: signature!("attn_vnat8_gaudi2.o",VN8_PIN,
-            space([256,16,1,1,1],[11,16,1,1,1]),[0x3f800000],
-            Input(Bf16)=>[256,4096,16],Output(Fp8_143)=>[256,4096,16]),
-    },
+    cursors!(),
+    stage!(2048),
+    head_half_cd!(1536),
+    head_half_cd!(2048),
+    head_cd!(512),
+    head_cd!(1024),
+    vnat8!(16),
+    vnat8_pages!(),
+    vnat8_rows!(0),
+    vnat8_rows!(1),
+    vnat8!(4),
+    vnat8!(8),
+    vnat8!(12),
     qs!(64),
     qs!(128),
     qs!(256),
+    qs!(512),
     half!(64, 0),
     half!(64, 4096),
     half!(64, 8192),
@@ -75,23 +248,46 @@ static HALF: &[Entry] = &[
     half!(128, 8192),
     half!(128, 12288),
     half!(256, 0),
+    half!(512, 0),
     half!(256, 4096),
+    half!(512, 4096),
     half!(256, 8192),
+    half!(512, 8192),
     half!(256, 12288),
+    half!(512, 12288),
+    head!(256, 0),
+    head!(256, 4096),
+    head!(256, 8192),
+    head!(256, 12288),
+    head!(512, 0),
+    head!(512, 4096),
+    head!(512, 8192),
+    head!(512, 12288),
+    head_half!(512, 0),
+    head_half!(512, 4096),
+    head_half!(512, 8192),
+    head_half!(512, 12288),
+    head_half_c!(512, 0),
+    head_half_c!(512, 4096),
+    head_half_c!(512, 8192),
+    head_half_c!(512, 12288),
 ];
 
 static ROWS: &[Entry] = &[
     page!(1),
     page!(8),
     page!(16),
-    page!(64),
-    page!(128),
-    page!(256),
+    page!(rows 64),
+    page!(rows 128),
+    page!(rows 256),
+    page!(rows 512),
+    page!(query 512),
     ring!(8),
     ring!(16),
     ring!(64),
     ring!(128),
     ring!(256),
+    ring!(512),
     Entry {
         guid: "gaudium_df_attn_prep",
         params: &[],
@@ -101,8 +297,8 @@ static ROWS: &[Entry] = &[
     Entry {
         guid: "gaudium_ds_softr",
         params: &[16, 8192],
-        program: signature!("ds_softr_gaudi2.o",DS_SOFTR_PIN,space([512,1,1,1,1],[32,1,1,1,1]),[16,10240,8192],
-            Input(F32)=>[10240,64,8],Input(F32)=>[128,64,8],Input(I32)=>[1],Input(I32)=>[2],Output(Bf16)=>[10240,64,8],Output(Bf16)=>[128,64,8]),
+        program: signature!("ds_softr_gaudi2.o",DS_SOFTR_PIN,space([512,1,1,1,1],[32,1,1,1,1]),[16,10496,8192],
+            Input(F32)=>[10496,64,8],Input(F32)=>[128,64,8],Input(I32)=>[1],Input(I32)=>[2],Output(Bf16)=>[10496,64,8],Output(Bf16)=>[128,64,8]),
     },
 ];
 
@@ -144,8 +340,11 @@ static PROMPT: &[Entry] = &[
     prompt_page!(128, 32, 8192),
     prompt_page!(128, 32, 12288),
     prompt_page!(256, 64, 4096),
+    prompt_page!(512, 128, 4096),
     prompt_page!(256, 64, 8192),
+    prompt_page!(512, 128, 8192),
     prompt_page!(256, 64, 12288),
+    prompt_page!(512, 128, 12288),
 ];
 
 macro_rules! groups {
@@ -185,6 +384,144 @@ static GROUPS: &[&[Entry]] = &[
     groups!(64, 16),
     groups!(128, 32),
     groups!(256, 64),
+    groups!(512, 128),
+];
+
+// A prompt tile whose last group stops after one to three pages folds a
+// page count that is not a multiple of four. One page uses the prompt
+// contract's identical single-chunk entry.
+macro_rules! partial_folds {
+    ($t:literal, $tile:literal) => {
+        &[
+            combine!($t, $tile, 2),
+            combine!($t, $tile, 3),
+            combine!($t, $tile, 5),
+            combine!($t, $tile, 6),
+            combine!($t, $tile, 7),
+            combine!($t, $tile, 9),
+            combine!($t, $tile, 10),
+            combine!($t, $tile, 11),
+            combine!($t, $tile, 13),
+            combine!($t, $tile, 14),
+            combine!($t, $tile, 15),
+            combine!($t, $tile, 17),
+            combine!($t, $tile, 18),
+            combine!($t, $tile, 19),
+            combine!($t, $tile, 21),
+            combine!($t, $tile, 22),
+            combine!($t, $tile, 23),
+            combine!($t, $tile, 25),
+            combine!($t, $tile, 26),
+            combine!($t, $tile, 27),
+            combine!($t, $tile, 29),
+            combine!($t, $tile, 30),
+            combine!($t, $tile, 31),
+            combine!($t, $tile, 33),
+            combine!($t, $tile, 34),
+            combine!($t, $tile, 35),
+            combine!($t, $tile, 37),
+            combine!($t, $tile, 38),
+            combine!($t, $tile, 39),
+            combine!($t, $tile, 41),
+            combine!($t, $tile, 42),
+            combine!($t, $tile, 43),
+            combine!($t, $tile, 45),
+            combine!($t, $tile, 46),
+            combine!($t, $tile, 47),
+            combine!($t, $tile, 49),
+            combine!($t, $tile, 50),
+            combine!($t, $tile, 51),
+            combine!($t, $tile, 53),
+            combine!($t, $tile, 54),
+            combine!($t, $tile, 55),
+            combine!($t, $tile, 57),
+            combine!($t, $tile, 58),
+            combine!($t, $tile, 59),
+            combine!($t, $tile, 61),
+            combine!($t, $tile, 62),
+            combine!($t, $tile, 63),
+        ]
+    };
+}
+static PARTIAL: &[&[Entry]] = &[partial_folds!(256, 64), partial_folds!(512, 128)];
+
+// The fold of a 256- or 512-row paged prompt tile runs two rows at a time
+// (the -DROW_PAIR build of the same source). Each row keeps its own
+// accumulators and the chunk order of the one-row loop, so every output is
+// bit-identical. Node parameter 1 selects this build.
+macro_rules! row_pairs {
+    ($t:literal, $tile:literal, $($n:literal),+) => {
+        &[$(Entry {
+            guid: "gaudium_attn_combine",
+            params: &[$n, 2],
+            program: signature!("attn_combine_pair_gaudi2.o",ATTN_COMBINE_PAIR_PIN,
+                space([6 * $t,4,1,1,1],[$tile,4,1,1,1]),[$n],
+                Input(F32)=>[256,6 * $t,4 * $n],Input(F32)=>[64,2,6 * $t,4 * $n],
+                Output(F32)=>[256,6 * $t,4]),
+        }),+]
+    };
+}
+const ATTN_COMBINE_PAIRC_PIN: [u8; 48] = pin("15584169b0b069840dd03ca85169c952e7ff3e73cc810332f60dd6d00dc094c03d815b61443d0f11314e5709e42a5be6");
+// The 512-row fold of compact statistics (-DCSTAT build, node parameter 3).
+// Every output is bit-identical to the plain fold for scores without NaN.
+macro_rules! row_pairs_c {
+    ($t:literal, $tile:literal, $($n:literal),+) => {
+        &[$(Entry {
+            guid: "gaudium_attn_combine",
+            params: &[$n, 3],
+            program: signature!("attn_combine_pairc_gaudi2.o",ATTN_COMBINE_PAIRC_PIN,
+                space([6 * $t,4,1,1,1],[$tile,4,1,1,1]),[$n],
+                Input(F32)=>[256,6 * $t,4 * $n],Input(F32)=>[64,2,6 * $t,4 * $n],
+                Output(F32)=>[256,6 * $t,4]),
+        }),+]
+    };
+}
+const ATTN_COMBINE_DYNC_PIN: [u8; 48] = pin("214ade973d58f672f8c7abba67859ddc9a6ec9cda23ef7423a3c2210d1357ba443dafa233f1a817a4f401adc90c32a3d");
+const ATTN_COMBINE_DYN_PIN: [u8; 48] = pin("151df96cb71c60a7a37be1149c706cf3f3e1c3085c0e7d147c3fd9fc9983e5dc1d224dd77d8f15a3eb3abd247467a1e7");
+// The same fold for a paired 512-row prompt tile, issued inside the section
+// that consumes its output (-DDYNCH build). Its chunk count comes from the
+// tile cursor, ceil((cursor + 512) / 4096), so one program serves every
+// position. Rows, chunks and accumulation order match the static fold.
+static FOLD: &[Entry] = &[
+    Entry {
+        guid: "gaudium_attn_combine_dyn",
+        params: &[512, 12],
+        program: signature!("attn_combine_dyn_gaudi2.o",ATTN_COMBINE_DYN_PIN,
+            space([3072,4,1,1,1],[128,4,1,1,1]),[512, 12],
+            Input(F32)=>[256,3072,256],Input(F32)=>[64,2,3072,256],Input(I32)=>[1],
+            Output(F32)=>[256,3072,4]),
+    },
+    // The same fold of compact statistics (-DCSTAT build).
+    Entry {
+        guid: "gaudium_attn_combine_dync",
+        params: &[512, 12],
+        program: signature!("attn_combine_dync_gaudi2.o",ATTN_COMBINE_DYNC_PIN,
+            space([3072,4,1,1,1],[128,4,1,1,1]),[512, 12],
+            Input(F32)=>[256,3072,256],Input(F32)=>[64,2,3072,256],Input(I32)=>[1],
+            Output(F32)=>[256,3072,4]),
+    },
+];
+const ATTN_COMBINE_DYNCT_PIN: [u8; 48] = pin("91e8ce543bc10e9c1f9396240be976b8b44d9f60c61fb35d7be887c31735483681e4cd9dbbe20bfb307f66999d45be93");
+// The compact fold of a paired tile whose diagonal page was staged when it
+// starts fewer than `limit` keys into that page (-DDTAIL build): that page
+// is read from the last slot, after the others, in the same order.
+macro_rules! fold_tail {
+    ($limit:literal) => {
+        Entry {
+            guid: "gaudium_attn_combine_dynct",
+            params: &[512, 12, $limit],
+            program: signature!("attn_combine_dynct_gaudi2.o",ATTN_COMBINE_DYNCT_PIN,
+                space([3072,4,1,1,1],[128,4,1,1,1]),[512, 12, $limit],
+                Input(F32)=>[256,3072,256],Input(F32)=>[64,2,3072,256],Input(I32)=>[1],
+                Output(F32)=>[256,3072,4]),
+        }
+    };
+}
+static TAILS: &[Entry] = &[fold_tail!(1536), fold_tail!(2048), fold_tail!(2560), fold_tail!(3072), fold_tail!(4096)];
+static PAIRS: &[&[Entry]] = &[
+    row_pairs!(256, 64, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64),
+    row_pairs!(512, 128, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64),
+    row_pairs_c!(512, 128, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64),
 ];
 
 pub(super) fn entries() -> impl Iterator<Item = &'static Entry> {
@@ -192,4 +529,8 @@ pub(super) fn entries() -> impl Iterator<Item = &'static Entry> {
         .chain(HALF)
         .chain(PROMPT)
         .chain(GROUPS.iter().flat_map(|g| g.iter()))
+        .chain(PARTIAL.iter().flat_map(|g| g.iter()))
+        .chain(PAIRS.iter().flat_map(|g| g.iter()))
+        .chain(FOLD)
+        .chain(TAILS)
 }
