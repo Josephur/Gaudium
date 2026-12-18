@@ -2,7 +2,7 @@
 //! per-channel weight tables, vocabulary map, and serial table cache.
 use super::{
     layout::{Feed, Layout},
-    Error, ModelSpec, Result, KV_CHUNK,
+    Error, ModelSpec, Result,
 };
 use crate::engine::{
     fp8_pack::ExtPacker,
@@ -262,7 +262,7 @@ impl Weights<'_> {
             ..StepOpts::default()
         };
         let conf = draft.configure(spec, self.draft, &opt)?;
-        draft.cfg.plan_context(KV_CHUNK, 16, true);
+        super::plan_context(&mut draft.cfg, l.context())?;
         if draft.cfg.fp8 != spec.fp8_weights
             || draft.cfg.fp8_head != spec.fp8_weights
             || draft.cfg.nvd != if spec.fp8_weights { spec.vocab } else { 0 }
@@ -280,7 +280,7 @@ impl Weights<'_> {
         let ext = ExtPacker::new(&store, spec, scales, self.quant.map(Path::to_path_buf));
         let mut packer = WeightPacker::new(&store, spec);
         packer.ext = Some(&ext);
-        let ropes = packer.build_rope_tables(KV_CHUNK as usize);
+        let ropes = packer.build_rope_tables(l.context() as usize);
         let mut up = Uploader {
             progress: self.live.weight_upload(),
             lease,
@@ -349,7 +349,7 @@ impl Weights<'_> {
             &packer,
             self.cache,
             &weights,
-            KV_CHUNK,
+            l.context(),
             self.verbose,
             heads.as_ref(),
             |name, data| up.put(name, data).map_err(|e| e.to_string()),

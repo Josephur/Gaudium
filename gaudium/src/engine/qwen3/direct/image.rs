@@ -1,6 +1,6 @@
 //! Per-request image rows, shared by plain decode and speculative prefill.
 //! No token IDs or rows of the permanent embedding table are rewritten.
-use super::{Result, KV_CHUNK};
+use super::Result;
 use crate::{
     model_spec::ModelSpec,
     vision::{
@@ -59,7 +59,7 @@ impl Images {
         grids: &[(usize, usize)],
     ) -> Result<PromptLayout> {
         if ids.is_empty()
-            || ids.len() > KV_CHUNK as usize
+            || ids.len() > super::LONG as usize
             || model.out_hidden != 5120
             || model.merge != 2
             || grids.is_empty()
@@ -90,8 +90,11 @@ impl Images {
     }
     // TODO(rusty-bends-overhaul): only the intersection with this launch is
     // replaced, and no source or destination range can reach an adjacent row.
-    pub(super) fn overlap(&self, pos: u32, t: u32) -> Result<Vec<Replacement>> {
-        if !matches!(t, 1 | 8 | 16 | 64 | 128 | 256) || u64::from(pos) + u64::from(t) > KV_CHUNK {
+    pub(super) fn overlap(&self, pos: u32, t: u32, limit: u64) -> Result<Vec<Replacement>> {
+        if !matches!(t, 1 | 8 | 16 | 64 | 128 | 256)
+            || u64::from(pos) + u64::from(t) > limit
+            || !super::supported_context(limit)
+        {
             return Err("invalid visual step".into());
         }
         let mut result = Vec::new();
@@ -122,8 +125,10 @@ pub(super) fn positions(
     s: &ModelSpec,
     vs: &VisionSpec,
     images: Option<&Images>,
+    limit: u64,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
-    if s.rotary_dim != 64
+    if !super::supported_context(limit)
+        || s.rotary_dim != 64
         || s.head_dim != 256
         || vs.mrope_section.iter().sum::<u64>() != s.rotary_dim / 2
     {
@@ -134,7 +139,7 @@ pub(super) fn positions(
         s.rotary_dim as usize,
         vs.mrope_section,
         0,
-        KV_CHUNK as usize,
+        limit as usize,
         |slot, section| images.map_or(slot as i64, |v| v.layout.position(slot, section)),
     ))
 }
@@ -171,7 +176,7 @@ mod tests {
         for t in [1, 8, 16] {
             for pos in 0..32 {
                 let mut tags = [None; 16];
-                for r in v.overlap(pos, t).unwrap() {
+                for r in v.overlap(pos, t, 4096).unwrap() {
                     assert_eq!(r.offset as usize % ROW, 0);
                     for (k, i) in (r.bytes.start / ROW..r.bytes.end / ROW).enumerate() {
                         let dst = k + r.offset as usize / ROW;
@@ -191,8 +196,8 @@ mod tests {
                 }
             }
         }
-        assert!(v.overlap(4090, 8).is_err());
-        assert!(v.overlap(0, 4).is_err());
+        assert!(v.overlap(4090, 8, 4096).is_err());
+        assert!(v.overlap(0, 4, 4096).is_err());
     }
     #[test]
     fn reject_short_and_nonfinite_inputs() {

@@ -20,6 +20,16 @@ fn resident_prefix_is_an_optional_terminal_allocation() -> Result<()> {
     for fp8 in [false, true] {
         let (s, d) = model(fp8);
         let gs = graphs(&s, &d);
+        let command_plan = commands::Profile {
+            fp8,
+            prefix: true,
+            images: true,
+        }
+        .choices()
+        .unwrap()
+        .last()
+        .unwrap()
+        .plan;
         let uncached = layout::Layout::plan(&gs, false)?;
         let mut l = layout::Layout::plan(&gs, true)?;
         let saved = &l.fields[snapshot::BACKUP];
@@ -31,8 +41,8 @@ fn resident_prefix_is_an_optional_terminal_allocation() -> Result<()> {
             assert_eq!((f.offset, f.bytes), (same.offset, same.bytes));
             assert!(same.offset + same.bytes <= saved.offset);
         }
-        let (_, expected) = runtime::memory(&l, 0)?;
-        let report = engine::report(&l, 0, expected)?;
+        let (_, expected) = runtime::memory(&l, 0, command_plan)?;
+        let report = engine::report(&l, 0, expected, command_plan)?;
         assert_eq!(report.part_bytes("resident prefix"), saved.bytes);
         assert_eq!(report.totals(), expected);
         assert_eq!(clear::reset_end(&l, l.bytes)?, saved.offset);
@@ -49,6 +59,16 @@ fn slab_owns_all_views_in_both_precisions() {
     for fp8 in [false, true] {
         let (s, d) = model(fp8);
         let gs = graphs(&s, &d);
+        let command_plan = commands::Profile {
+            fp8,
+            prefix: true,
+            images: true,
+        }
+        .choices()
+        .unwrap()
+        .last()
+        .unwrap()
+        .plan;
         let mut l = layout::Layout::build(&gs).unwrap();
         l.check_overlay();
         let mut fields: Vec<_> = l.fields.iter().collect();
@@ -67,15 +87,22 @@ fn slab_owns_all_views_in_both_precisions() {
             );
         }
         assert!(end <= l.bytes);
-        let (base, ledger) = runtime::memory(&l, 0).unwrap();
-        let (nic, more) = runtime::memory(&l, 1_918_976).unwrap();
+        let (base, ledger) = runtime::memory(&l, 0, command_plan).unwrap();
+        let (nic, more) = runtime::memory(&l, 1_918_976, command_plan).unwrap();
         assert_eq!(&ledger[..4], &more[..4]);
-        assert_eq!(base.hbm_bytes, l.bytes);
-        assert_eq!(nic.hbm_bytes, (l.bytes + 1_918_976).next_multiple_of(4096));
+        assert_eq!(base.hbm_bytes, l.bytes + l.recurrence.bytes());
+        assert_eq!(
+            nic.hbm_bytes,
+            (l.bytes + l.recurrence.bytes() + 1_918_976).next_multiple_of(4096)
+        );
         assert_eq!(more[4] - ledger[4], nic.hbm_bytes - base.hbm_bytes);
         for (extra, expected) in [(0, ledger), (1_918_976, more)] {
-            let parts = engine::report(&l, extra, expected).unwrap();
+            let parts = engine::report(&l, extra, expected, command_plan).unwrap();
             assert!(parts.unclassified().is_empty());
+            assert_eq!(
+                parts.part_bytes("FP32 prompt recurrence"),
+                l.recurrence.bytes()
+            );
             assert_eq!(parts.totals(), expected);
             assert_eq!(parts.part_bytes("NIC readouts"), extra);
             assert!(parts.part_bytes("DSpine weights") > 0);
@@ -83,7 +110,7 @@ fn slab_owns_all_views_in_both_precisions() {
             for category in 0..expected.len() {
                 let mut wrong = expected;
                 wrong[category] += 1;
-                assert!(engine::report(&l, extra, wrong).is_err());
+                assert!(engine::report(&l, extra, wrong, command_plan).is_err());
             }
         }
         let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)
@@ -164,9 +191,9 @@ fn slab_owns_all_views_in_both_precisions() {
                 }
             }
         }
-        assert!(runtime::memory(&l, u64::MAX).is_err());
+        assert!(runtime::memory(&l, u64::MAX, command_plan).is_err());
         l.state_end = l.bytes + 1;
-        assert!(runtime::memory(&l, 0).is_err());
+        assert!(runtime::memory(&l, 0, command_plan).is_err());
     }
 }
 
@@ -189,13 +216,40 @@ fn authenticated_lowering_for_both_precisions_and_image_handoffs() -> Result<()>
             assert_eq!(banks[0].len(), 20);
             assert_eq!(banks[0].tiles(), 0);
         }
+        use commands::Attention::{Early, Full, K1, K2, K3};
         for (t, g) in gs {
+            if t <= 16 {
+                for attention in [Early, K1, K2, K3] {
+                    for odd in [false, true] {
+                        let mut v = l.bind(slab, t, odd)?;
+                        v.attention = attention;
+                        let parts =
+                            lib.alternative(|l| step::lower(&g, v, l, dir.as_ref(), true))?;
+                        assert!(!parts.is_empty());
+                        assert!(parts.iter().all(|p| p.identical(p)));
+                    }
+                }
+            }
             if t == 256 {
-                for short in [false, true] {
+                for attention in [Full, Early, K2] {
                     let mut v = l.bind(slab, 256, false)?;
-                    v.short = short;
+                    v.attention = attention;
                     let stages = step::stagger::sections(&g, v, &mut lib, dir.as_ref())?;
                     assert_eq!(stages.len(), step::stagger::STAGES);
+                    let work =
+                        Arena::hbm(slab.address() + l.bytes, l.recurrence.bytes())?.backing();
+                    assert!(
+                        step::stagger::paired(&g, v, Some(work), &mut lib, dir.as_ref()).is_err()
+                    );
+                    v.native = Some(work);
+                    for rhs in [None, Some(work)] {
+                        let native = step::stagger::paired(&g, v, rhs, &mut lib, dir.as_ref())?;
+                        assert_eq!(native.len(), stages.len());
+                        assert!(native
+                            .iter()
+                            .zip(&stages)
+                            .all(|(a, b)| a.has_attention() == b.has_attention()));
+                    }
                     assert_eq!(
                         stages.iter().filter(|s| s.has_attention()).count(),
                         2 * (layout::LAYERS / 4)
@@ -204,6 +258,35 @@ fn authenticated_lowering_for_both_precisions_and_image_handoffs() -> Result<()>
             }
             for odd in [false, true] {
                 let views = l.bind(slab, t, odd)?;
+                if t >= 64 {
+                    let mut fast = views;
+                    fast.native =
+                        Some(Arena::hbm(slab.address() + l.bytes, l.recurrence.bytes())?.backing());
+                    for attention in [Full, Early] {
+                        fast.attention = attention;
+                        for vis in [false, true] {
+                            let parts = step::lower(&g, fast, &mut lib, dir.as_ref(), vis)?;
+                            let slow = step::lower(
+                                &g,
+                                super::layout::Views { attention, ..views },
+                                &mut lib,
+                                dir.as_ref(),
+                                vis,
+                            )?;
+                            let size = |l: &[step::Section]| {
+                                (
+                                    l.iter().map(|p| p.len()).sum::<usize>(),
+                                    l.iter().map(|p| p.tiles()).sum::<u32>(),
+                                )
+                            };
+                            assert_eq!(
+                                size(&parts).0,
+                                size(&slow).0 + 48 * (19 + 4 * t as usize / 64)
+                            );
+                            assert_eq!(size(&parts).1, size(&slow).1 + 48 * (12 + 2 * t / 64));
+                        }
+                    }
+                }
                 let text = step::lower(&g, views, &mut lib, dir.as_ref(), false)?;
                 if matches!(t, 8 | 16) {
                     let mut narrow = views;
@@ -266,18 +349,18 @@ fn drained_successor_requires_the_exact_cursor_parity_and_width() {
                 votes: vec![5; rows],
             };
             assert_eq!(
-                block().consume(end, odd, allowed).unwrap(),
+                block().consume(end, odd, allowed, KV_CHUNK).unwrap(),
                 (vec![4; rows], vec![5; rows])
             );
-            assert!(block().consume(end, !odd, allowed).is_err());
-            assert!(block().consume(end - 1, odd, allowed).is_err());
-            assert!(block().consume(end, odd, other).is_err());
+            assert!(block().consume(end, !odd, allowed, KV_CHUNK).is_err());
+            assert!(block().consume(end - 1, odd, allowed, KV_CHUNK).is_err());
+            assert!(block().consume(end, odd, other, KV_CHUNK).is_err());
             let mut short = block();
             short.inputs.pop();
-            assert!(short.consume(end, odd, allowed).is_err());
+            assert!(short.consume(end, odd, allowed, KV_CHUNK).is_err());
             let mut overflow = block();
             overflow.pos += 1;
-            assert!(overflow.consume(end + 1, odd, allowed).is_err());
+            assert!(overflow.consume(end + 1, odd, allowed, KV_CHUNK).is_err());
         }
     }
 }
@@ -288,7 +371,7 @@ fn mixed_widths_reserve_the_last_rejected_suffix() {
         max_new: 16,
         ..Default::default()
     };
-    let run = |p: &GenParams, n| request_widths(&[15, 7], n, p);
+    let run = |p: &GenParams, n| request_widths(KV_CHUNK, &[15, 7], n, p);
     // The server's sequence budget reserves 128 rows already. Every
     // admitted full-length reply can still verify the widest draft.
     let limit = crate::core::budget::advertised_served_ctx(4096) as usize;
@@ -297,10 +380,10 @@ fn mixed_widths_reserve_the_last_rejected_suffix() {
     assert!(run(&p, limit).is_err());
     assert!(run(&p, 0).is_err());
     assert_eq!(
-        request_widths(&[129, 7], limit - 1, &p).unwrap(),
+        request_widths(KV_CHUNK, &[129, 7], limit - 1, &p).unwrap(),
         (vec![7], 1)
     );
-    assert!(request_widths(&[129], limit - 1, &p).is_err());
+    assert!(request_widths(KV_CHUNK, &[129], limit - 1, &p).is_err());
     p.spec_k = Some(0);
     assert_eq!(run(&p, limit - 1).unwrap(), (vec![], 1));
     p.spec_k = Some(15);
@@ -505,4 +588,133 @@ fn only_overlapping_full_width_text_prompts_pair() {
     assert_eq!(pair_len(3584, 4097, false, false), None);
     assert_eq!(pair_len(100, 99, false, false), None);
     assert_eq!(pair_len(usize::MAX, usize::MAX, false, false), None);
+}
+
+#[test]
+fn full_context_preserves_draft_window_and_prefix() -> Result<()> {
+    assert!(!supported_context(LONG + 1));
+    assert!(!supported_context(0));
+    assert!(supported_context(KV_CHUNK));
+    assert!(supported_context(LONG));
+    for fp8 in [true, false] {
+        let (s, mut d) = model(fp8);
+        plan_context(&mut d, LONG)?;
+        assert_eq!(d.ring, RING);
+        let gs = graphs(&s, &d);
+        let l = layout::Layout::plan(&gs, true)?;
+        assert_eq!(l.pinned_kv, 16 << 30);
+        assert!(l.fields[snapshot::BACKUP].bytes < 2 << 30);
+        assert_eq!(l.fields["L63_vcache"].bytes, 512 << 20);
+        assert_eq!(l.fields["rope_c"].bytes, LONG * 128 * 4);
+        assert_eq!(l.fields["D4_kcache"].bytes, RING * 2048);
+        assert!(l.bytes < 91 << 30);
+        let mut p = GenParams::default();
+        p.max_new = 1;
+        let edge = crate::core::budget::advertised_served_ctx(LONG) as usize;
+        assert!(request_widths(LONG, &[15, 7], edge - 1, &p).is_ok());
+        assert!(request_widths(LONG, &[15, 7], edge, &p).is_err());
+        d.window = 4096;
+        assert!(plan_context(&mut d, LONG).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn only_long_fp8_reserves_the_split_prompt_scratch() -> Result<()> {
+    use step::chunk::Scratch;
+    for fp8 in [false, true] {
+        for long in [false, true] {
+            let (s, mut d) = model(fp8);
+            if long {
+                plan_context(&mut d, LONG)?;
+            }
+            let gs = graphs(&s, &d);
+            let l = layout::Layout::plan(&gs, true)?;
+            assert_eq!(l.long(), long);
+            let expected = if fp8 && long {
+                Scratch::Split
+            } else {
+                Scratch::Native
+            };
+            assert_eq!(l.recurrence, expected);
+            let plan = commands::Profile {
+                fp8,
+                prefix: true,
+                images: true,
+            }
+            .for_context(long)?
+            .last()
+            .ok_or("no command plan")?
+            .plan;
+            for extra in [0, 1_918_976] {
+                let (cfg, ledger) = runtime::memory(&l, extra, plan)?;
+                assert_eq!(
+                    cfg.hbm_bytes,
+                    (l.bytes + extra + expected.bytes()).next_multiple_of(4096)
+                );
+                let report = engine::report(&l, extra, ledger, plan)?;
+                assert_eq!(
+                    report.part_bytes("FP32 prompt recurrence"),
+                    expected.bytes()
+                );
+                assert_eq!(report.totals(), ledger);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the pinned Direct DSpine objects in GAUDIUM_KERNELS, no card"]
+fn full_context_authenticated_lowering() -> Result<()> {
+    let dir = std::env::var("GAUDIUM_KERNELS")?;
+    for fp8 in [true, false] {
+        let (s, mut d) = model(fp8);
+        plan_context(&mut d, LONG)?;
+        let gs = graphs(&s, &d);
+        let mut l = layout::Layout::plan(&gs, true)?;
+        l.split_k0 = true;
+        let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
+        let mut lib = step::Library::new();
+        let _plan = step::pages::Plan::new(&l, slab, &mut lib, dir.as_ref(), fp8)?;
+        for (t, g) in gs {
+            if t == 256 {
+                let native = Arena::hbm(slab.address() + l.bytes, l.recurrence.bytes())?.backing();
+                for attention in [
+                    commands::Attention::Full,
+                    commands::Attention::Early,
+                    commands::Attention::K2,
+                ] {
+                    for both in [false, true] {
+                        let mut v = l.bind(slab, t, false)?;
+                        v.attention = attention;
+                        v.native = (fp8 || both).then_some(native);
+                        let paired = step::stagger::paired(
+                            &g,
+                            v,
+                            both.then_some(native),
+                            &mut lib,
+                            dir.as_ref(),
+                        )?;
+                        assert_eq!(paired.len(), step::stagger::STAGES);
+                    }
+                }
+            }
+            for odd in [false, true] {
+                let mut v = l.bind(slab, t, odd)?;
+                if t == 256 {
+                    let mut memory = Arena::sram(g2cf_exec::arena::SRAM_BYTES)?;
+                    v.local = Some(layout::Local::new(
+                        memory.persistent(layout::Local::bytes(fp8), 128)?,
+                        fp8,
+                    )?);
+                    v.native =
+                        Some(Arena::hbm(slab.address() + l.bytes, l.recurrence.bytes())?.backing());
+                }
+                let parts = step::lower(&g, v, &mut lib, dir.as_ref(), true)?;
+                assert!(!parts.is_empty());
+            }
+        }
+    }
+    Ok(())
 }

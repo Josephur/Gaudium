@@ -108,6 +108,7 @@ Never rely on memory or GPU analogies for MME geometry, descriptor registers, TP
    - Vision regression checks (`--vision-suite`) when vision is enabled;
    - Zero NaNs, zero ECC errors, zero MMU/RAZWI faults.
 3. **Measure before claiming:** Always report exact model, precision (dense weights, MoE weights, `lm_head`, KV, recurrent state, drafter), concurrency (`B`), context length, prefill (`TTFT` / `tok/s`), decode (`tok/s` decode + wall E2E, `ms/cycle`, `AL`), achieved HBM `GB/s`, and full error output on failures.
+4. **Test the full context range.** Screen performance changes at shorter lengths first. End a clearly losing experiment early, drain the card and record the partial result. For qualification of a winning candidate, run separate fresh requests at 8,192, 32,768, 131,072 and 262,144 tokens (8K, 32K, 128K and 256K). Where the model limit or reply reserve prevents a target length, test the closest supported length and report the actual input count, output reserve and limiting factor. Check retrieval near the start, middle and end. Match inputs and settings across comparisons. Keep cached replays and progress samples separate from uncached prefill measurements.
 
 ---
 

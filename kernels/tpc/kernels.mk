@@ -170,6 +170,8 @@ $(KDIR)/attn_softmax16_gaudi2.o: $(TPC_SRC)/attn_softmax16_gaudi2.c $(TPC_SRC)/a
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/attn_softmax16p8_gaudi2.o: $(TPC_SRC)/attn_softmax16_gaudi2.c $(TPC_SRC)/attn_softmax16_coeffs.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DPF8 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/attn_softmax16poly_gaudi2.o: $(TPC_SRC)/attn_softmax16_gaudi2.c $(TPC_SRC)/attn_softmax16_coeffs.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DPF8 -DPOLY8 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/attn_softmax16i_gaudi2.o: $(TPC_SRC)/attn_softmax16_gaudi2.c $(TPC_SRC)/attn_softmax16_coeffs.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DVPERM_OUT -x c++ -c $(notdir $<) -o $@
 $(KDIR)/attn_vnat_gaudi2.o: $(TPC_SRC)/attn_vnat_gaudi2.c | $(KDIR)
@@ -305,7 +307,7 @@ KERNEL_OBJS := $(KDIR)/gdn_f32_gaudi2.o \
   $(KDIR)/attn_softmax_chunkx_gaudi2.o \
 $(KDIR)/attn_softmax_chunkx4_gaudi2.o \
 $(KDIR)/attn_softmax_chunkx5_gaudi2.o \
-$(KDIR)/attn_softmax16_gaudi2.o $(KDIR)/attn_softmax16p8_gaudi2.o $(KDIR)/attn_softmax16i_gaudi2.o $(KDIR)/attn_vnat_gaudi2.o $(KDIR)/attn_vnat8_gaudi2.o $(KDIR)/attn_vappend8_gaudi2.o $(KDIR)/attn_qs16_gaudi2.o \
+$(KDIR)/attn_softmax16_gaudi2.o $(KDIR)/attn_softmax16p8_gaudi2.o $(KDIR)/attn_softmax16poly_gaudi2.o $(KDIR)/attn_softmax16i_gaudi2.o $(KDIR)/attn_vnat_gaudi2.o $(KDIR)/attn_vnat8_gaudi2.o $(KDIR)/attn_vappend8_gaudi2.o $(KDIR)/attn_qs16_gaudi2.o \
 $(KDIR)/gdn_prepa_gaudi2.o \
 $(KDIR)/gdn_prepb_gaudi2.o \
 $(KDIR)/gdn_posta_gaudi2.o \
@@ -804,3 +806,29 @@ $(KDIR)/libgaudium_mme.so: $(GLUE_SRC)/mme_glue.cpp $(GLUE_SRC)/elf_record.inc |
 $(foreach k,direct_embed direct_silu direct_wave_plan direct_df_add direct_df_embed direct_df_mul direct_ds_taps direct_chscale direct_swiglu,$(eval $(call Q4X_RULE,$(k))))
 $(foreach k,direct_q4_taps direct_rows_plan direct_rows_plan8 direct_rows_group direct_rows_copy direct_rows_observe direct_df_cast direct_df_dvmap direct_df_fold_sum,$(eval $(call Q4X_RULE,$(k))))
 $(KDIR)/direct_df_cast_gaudi2.o $(KDIR)/direct_df_fold_sum_gaudi2.o: $(TPC_SRC)/direct_df_lanes.h
+
+# Direct Qwen3.8 FP32 prompt chunks. The solve and relayout objects are shared.
+$(KDIR)/gdn_batch_prep_gaudi2.o: $(TPC_SRC)/gdn_prep_dec_gaudi2.c $(TPC_SRC)/gdn_shape.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DSLOT -DGDN_BATCHED -x c++ -c $(notdir $<) -o $@
+$(KDIR)/gdn_batch_gate_gaudi2.o: $(TPC_SRC)/gdn_gate_gaudi2.c $(TPC_SRC)/gdn_shape.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DGDN_BATCHED -x c++ -c $(notdir $<) -o $@
+$(KDIR)/gdn_batch_coeff_gaudi2.o: $(TPC_SRC)/gdn_chunk_gaudi2.c $(TPC_SRC)/gdn_shape.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DGDN_BATCHED -x c++ -c $(notdir $<) -o $@
+$(KDIR)/gdn_batch_post_gaudi2.o: $(TPC_SRC)/gdn_post_gaudi2.c $(TPC_SRC)/gdn_shape.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DDECODE -DGDN_PROMPT -DGDN_PACKED_Z -DGDN_BATCHED -x c++ -c $(notdir $<) -o $@
+$(KDIR)/gdn_batch_post_fp8_gaudi2.o: $(TPC_SRC)/gdn_post_gaudi2.c $(TPC_SRC)/gdn_shape.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DDECODE -DFP8_OUT -DGDN_BATCHED -x c++ -c $(notdir $<) -o $@
+$(KDIR)/direct_f32_add_gaudi2.o: $(TPC_SRC)/direct_f32_add_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/direct_f32_state_gaudi2.o: $(TPC_SRC)/direct_f32_state_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+# The FP8 tile at T = 256 splits its prep and its post by special-function table. The conv phase reads the valid row count on the
+# card (gdn_prepa_gaudi2.c -DGDN_VALID_ROWS); gdn_prepb_gaudi2.o and gdn_posta_gaudi2.o run as built above.
+$(KDIR)/direct_prompt_prepa_gaudi2.o: $(TPC_SRC)/gdn_prepa_gaudi2.c $(TPC_SRC)/gdn_shape.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DGDN_VALID_ROWS -x c++ -c $(notdir $<) -o $@
+$(KDIR)/direct_prompt_postb_gaudi2.o: $(TPC_SRC)/direct_prompt_postb_gaudi2.c $(TPC_SRC)/gdn_shape.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+DIRECT_GDN_BATCH := gdn_batch_prep_gaudi2 gdn_batch_gate_gaudi2 gdn_batch_coeff_gaudi2 gdn_batch_post_gaudi2 gdn_batch_post_fp8_gaudi2 direct_f32_add_gaudi2 direct_f32_state_gaudi2 \
+  direct_prompt_prepa_gaudi2 direct_prompt_postb_gaudi2
+KERNEL_OBJS += $(addprefix $(KDIR)/,$(addsuffix .o,$(DIRECT_GDN_BATCH)))
+KERNEL_ASMS += $(addprefix $(KDIR)/,$(addsuffix .asm,$(DIRECT_GDN_BATCH)))

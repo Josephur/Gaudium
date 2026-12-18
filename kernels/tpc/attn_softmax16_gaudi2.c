@@ -10,7 +10,8 @@
 //                              V chunks (gaudium_attn_vnat), not the V cache with its interleaved rows
 //  out1 stats f32 {64, 2, R, B} [lane][0] = m in natural units (row-chunk max x ln 2 / 512), [lane][1] = s (sum of the row's P as
 //                              stored): the format of gaudium_attn_softmax_chunk, so gaudium_attn_combine takes both kinds of chunk
-// The exp of a bf16 difference. The FP8-P build looks up the same BF16 polynomial result:
+// The FP8-P path may look up the BF16 polynomial results. POLY8 evaluates
+// the same two rounded MACs directly and keeps the session LUT unchanged.
 //   d = x - m (bf16; exact near the maximum, where the two exponents agree)
 //   t = rint(d) as int16, SATURATING: d below -64 octaves gives t = -32768, i.e. P = 2^-64 (the clamp costs no operation).
 //       z = t >> 9 (floor, the octave), f = t & 511
@@ -29,7 +30,7 @@
 // one int16 add on the exponent. The PV GEMM reads V / 2 as FP8 (V's calibrated maxima reach 122.5), so its partials are 64 x the
 // true ones and the sum is written as 64 x: the combine's division cancels the factor. A stored P has 4 significant bits (half an
 // ulp is 3 to 6 %); P below 2^-16 of the row maximum rounds to a subnormal or 0. s is the sum of the bf16 values before the FP8
-// rounding. Measured: no faster than the bf16 P (the softmax, not P's bytes, bounds the core); kept as the record.
+// rounding. All paths use the same per-chunk reduction layout.
 // index space 2-D: dim0 = R, dim1 = B.   scalars: T, nch, coff, pbase (key position of the node's first chunk)
 #define WRA MkWrA(0b11, 0b11, 0b11, 0b11)
 #define MOVDG_ALL(a, s0, s1, s2, s3, inc) v_f32_mov_dual_group_all_b((a), 0xFFFFFFFF, s0, s1, s2, s3, WRA, (inc))
@@ -77,7 +78,7 @@ static inline bfloat128 vperm_bf16(bfloat128 a, uchar256 pswap, uchar256 pint)
 #else
 #define S16_D(x_, m_) v_bf16_sub_b((x_), (m_))
 #endif
-#ifdef PF8
+#if defined(PF8) && !defined(POLY8)
 // Each table word holds two BF16 mantissas. LOOKUP uses the low eight bits of t;
 // the ninth bit selects fractions 256..511 from the high half of the word.
 #define S16_MANTISSA(t_, q_) \
@@ -98,12 +99,12 @@ __local__ bfloat128 XP[128];   // four rows: one pair in its exp sweep, one pair
     v_bf16_form_fp_num_ie_b((char256)_z, _q, _q, SW_ADD_BIAS); })
 
 void main(tensor scores, tensor cursor, tensor P, tensor stats,
-#ifdef PF8
+#if defined(PF8) && !defined(POLY8)
           tensor mantissas,
 #endif
           int T, int nch, int coff, int pbase)
 {
-#ifdef PF8
+#if defined(PF8) && !defined(POLY8)
     set_lut_256(mantissas);
 #endif
     const int5 idx = get_index_space_offset();
@@ -166,7 +167,7 @@ void main(tensor scores, tensor cursor, tensor P, tensor stats,
                 const bfloat128 mbA = TO16(mfA), mbB = TO16(mfB);
                 float128 aA, bA, aB, bB; aA.v1 = 0.f; aA.v2 = 0.f; bA = aA; aB = aA; bB = aA;
                 if (row + 3 < row1) {   // the next pair's sweep 1 inside this pair's sweep 2
-#ifdef PF8
+#if defined(PF8) && !defined(POLY8)
                     const int nx = xb;      // consume each staged group before its slots supply the next pair
 #else
                     const int nx = xb ^ 64;
@@ -174,7 +175,7 @@ void main(tensor scores, tensor cursor, tensor P, tensor stats,
                     int5 cA = {0, row + 2, b, 0, 0}, cB = {0, row + 3, b, 0, 0};
                     bfloat128 nA0 = -3.0e38f, nA1 = -3.0e38f, nB0 = -3.0e38f, nB1 = -3.0e38f;
                     for (int j = 0; j < C; j += 512) {
-#ifdef PF8
+#if defined(PF8) && !defined(POLY8)
                         S16_E4(xb, mbA, aA, bA, row, j)
                         S16_L4(nx, nA0, nA1, cA, j)
                         S16_E4(xb + 32, mbB, aB, bB, row + 1, j)

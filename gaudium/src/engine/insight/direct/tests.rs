@@ -147,6 +147,24 @@ fn reject_missing_cycles_partial_results_and_nonfinite_products() {
 }
 
 #[test]
+fn only_acknowledged_whole_key_chunks_survive_resume() {
+    for done in 0..=8 {
+        for prefix in [0, 1, 63, 64, 65, 127, 128, 511, 512] {
+            let keep = retained_chunks(done, prefix, 64, 8).unwrap();
+            assert_eq!(keep, done.min(prefix / 64));
+            assert_eq!(
+                completed_range(keep, prefix, 64, 8).unwrap(),
+                keep..prefix / 64
+            );
+        }
+    }
+    assert!(completed_range(1, 63, 64, 8).is_err());
+    assert!(completed_range(0, 256, 0, 8).is_err());
+    assert!(completed_range(0, 576, 64, 8).is_err());
+    assert!(retained_chunks(9, 64, 64, 8).is_err());
+}
+
+#[test]
 fn query_and_hidden_copies_fit_without_reusing_pending_bytes() {
     for dtype in [KvBf16, KvFp8] {
         let model = example(dtype);

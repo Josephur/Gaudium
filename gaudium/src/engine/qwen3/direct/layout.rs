@@ -30,12 +30,15 @@ pub(super) struct Field {
 #[derive(Default)]
 pub(super) struct Layout {
     pub(super) split_k0: bool,
+    /// Geometry of the separately allocated prompt recurrence workspace.
+    pub(super) recurrence: super::step::chunk::Scratch,
     pool: BTreeMap<String, String>,
     // Aliases into the physical step workspace, live only during prefill.
     prompt: BTreeMap<String, Field>,
     pub(super) constants: BTreeMap<String, Feed>,
     pub(super) fields: BTreeMap<String, Field>,
     pub(super) weight_bytes: u64,
+    pub(super) pinned_kv: u64,
     pub(super) kv_bytes: u64,
     pub(super) state_end: u64,
     pub(super) bytes: u64,
@@ -342,6 +345,18 @@ impl Layout {
     pub(super) fn build(graphs: &[(u32, GraphBuilder)]) -> Result<Self> {
         Self::plan(graphs, false)
     }
+    pub(super) fn long(&self) -> bool {
+        self.pinned_kv != 0
+    }
+
+    pub(super) fn context(&self) -> u64 {
+        if self.long() {
+            super::LONG
+        } else {
+            super::KV_CHUNK
+        }
+    }
+
     pub(super) fn plan(graphs: &[(u32, GraphBuilder)], cache: bool) -> Result<Self> {
         let mut d = Declare::default();
         for (t, g) in graphs {
@@ -362,13 +377,43 @@ impl Layout {
                 }
             }
         }
+        let long = d.sizes.get("rope_c") == Some(&(Life::Weight, 128 * 4 * super::LONG));
+        if long {
+            for i in 0..5 {
+                for part in 0..2 {
+                    d.field(
+                        &format!("#draft_pv.{i}.{part}"),
+                        Life::Work,
+                        64 * 128 * 8 * 2,
+                    )?;
+                }
+            }
+        }
         let mut a = d.layout;
+        a.recurrence = super::step::chunk::Scratch::plan(long, graphs)?;
         a.pool = d
             .placement
             .into_iter()
             .filter_map(|(name, slot)| slot.map(|s| (name, s)))
             .collect();
         for group in [Life::Weight, Life::State] {
+            // TODO(rusty-bends-overhaul): every target KV bank is a complete
+            // number of pages. Keep these disjoint, contiguous, after weights
+            // and before the mutable portion saved by the prefix owner.
+            if group == Life::State && long {
+                let extent = super::LONG * 2048;
+                for i in (3..LAYERS).step_by(4) {
+                    for suffix in ["kcache", "vcache"] {
+                        let name = format!("L{i}_{suffix}");
+                        if d.sizes.remove(&name) != Some((Life::State, super::KV_CHUNK * 2048)) {
+                            return Err(format!("missing Direct KV page for {name}").into());
+                        }
+                        reserve(&mut a.fields, &mut a.bytes, &name, extent)?;
+                    }
+                }
+                a.pinned_kv = a.bytes - a.weight_bytes;
+                a.kv_bytes = a.pinned_kv;
+            }
             for (name, &(kind, bytes)) in &d.sizes {
                 if kind != group {
                     continue;
@@ -409,6 +454,14 @@ impl Layout {
             if kind == Life::Work && !a.pool.contains_key(name) && !slots.contains(name) {
                 reserve(&mut a.fields, &mut a.bytes, name, bytes)?;
             }
+        }
+        if long {
+            reserve(
+                &mut a.fields,
+                &mut a.bytes,
+                "#attention",
+                super::step::pages::BYTES,
+            )?;
         }
         if cache {
             let bytes = super::snapshot::size(&a)?;
@@ -454,9 +507,11 @@ impl Layout {
             slab,
             t,
             odd,
-            short: false,
+            attention: super::commands::Attention::Full,
             pair: false,
             shortlist: false,
+            native: None,
+            local: None,
         })
     }
 }
@@ -466,11 +521,63 @@ pub(super) struct Views<'a> {
     pub slab: Span,
     pub t: u32,
     pub odd: bool,
-    pub short: bool,
+    pub attention: super::commands::Attention,
     /// The second of two overlapping tiles needs private cross-layer scratch.
     pub pair: bool,
     /// Only the draft projection and its top-k consumer may use this prefix.
     pub shortlist: bool,
+    /// Optional shared workspace for the 64-row FP32 recurrence.
+    pub native: Option<Span>,
+    pub local: Option<Local>,
+}
+/// Only the sequential full-width T256 run uses these activations.
+/// No other layer can start until the previous layer has drained.
+#[derive(Clone, Copy)]
+pub(super) struct Local {
+    area: Span,
+    fp8: bool,
+}
+impl Local {
+    pub(super) const fn bytes(fp8: bool) -> u64 {
+        if fp8 {
+            7 << 20
+        } else {
+            19 << 20
+        }
+    }
+    pub(super) fn new(area: Span, fp8: bool) -> Result<Self> {
+        if area.bytes() != Self::bytes(fp8) || !area.address().is_multiple_of(128) {
+            return Err("invalid prompt SRAM extent".into());
+        }
+        Ok(Self { area, fp8 })
+    }
+    // TODO(rusty-bends-overhaul): one writer and a complete last
+    // read before the same physical slice is assigned to the next layer.
+    pub(super) fn sites(self) -> usize {
+        if self.fp8 {
+            2
+        } else {
+            4
+        }
+    }
+    pub(super) fn area_contains(self, x: Span) -> bool {
+        self.area.contains(x)
+    }
+    pub(super) fn input(self, name: &str) -> Result<Option<Span>> {
+        let Some(index) = layer(name) else {
+            return Ok(None);
+        };
+        let suffix = name.split_once('_').ok_or("missing activation suffix")?.1;
+        let (base, width) = match (self.fp8, suffix) {
+            (false, "core") | (true, "core_xq") => (0, 6144),
+            (false, "h2") => (6144, 5120),
+            (false, "h") => (28672 + (index as u64 % 2) * 5120, 5120),
+            (false, "m") | (true, "m_xq") => (6144 + 5120, 17408),
+            _ => return Ok(None),
+        };
+        let pitch = if self.fp8 { 256 } else { 512 };
+        Ok(Some(self.area.subspan(base * pitch, width * pitch)?))
+    }
 }
 fn separate_for_late_tile(name: &str) -> bool {
     !name.starts_with("#pf.") && !name.starts_with("#pfr.") && name != "sp_depth"
@@ -522,6 +629,14 @@ impl Views<'_> {
             .map_err(|e| format!("view {name}, {n} bytes: {e}").into())
     }
     pub(super) fn tensor(self, v: &TensorView<'_>) -> Result<Span> {
+        if let Some(bank) = self.local {
+            if let Some(local) = bank.input(v.name)? {
+                if self.pair || self.t != 256 || local.bytes() != v.bytes {
+                    return Err(format!("bad SRAM binding {}", v.name).into());
+                }
+                return Ok(local);
+            }
+        }
         self.part(v.name, v.bytes)
     }
 }
@@ -613,5 +728,48 @@ impl Layout {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod local_tests {
+    use super::*;
+    use g2cf_exec::arena::Arena;
+
+    #[test]
+    fn local_inputs_are_disjoint_until_their_last_reader() -> Result<()> {
+        for fp8 in [false, true] {
+            let mut a = Arena::sram(48 << 20)?;
+            let bytes = Local::bytes(fp8);
+            let span = a.persistent(bytes + 128, CACHE_LINE)?;
+            let bank = Local::new(span.subspan(0, bytes)?, fp8)?;
+            assert!(Local::new(span, fp8).is_err());
+            assert!(Local::new(span.subspan(1, bytes)?, fp8).is_err());
+            assert!(!bank.area_contains(span.subspan(bytes - 128, 256)?));
+            for name in ["L64_h", "L0_w", "L0_kcache", "D1_h", "L0_core_cat"] {
+                assert!(bank.input(name)?.is_none());
+            }
+            let suffixes: &[(&str, u64)] = if fp8 {
+                &[("core_xq", 6144), ("m_xq", 17408)]
+            } else {
+                &[("core", 6144), ("h", 5120), ("h2", 5120), ("m", 17408)]
+            };
+            assert_eq!(bank.sites(), suffixes.len());
+            for layer in 0..LAYERS {
+                let mut live = Vec::<Span>::new();
+                for &(suffix, width) in suffixes {
+                    let view = bank.input(&format!("L{layer}_{suffix}"))?.unwrap();
+                    assert!(bank.area_contains(view));
+                    assert_eq!(view.bytes(), width * 256 * if fp8 { 1 } else { 2 });
+                    assert!(live.iter().all(|x| !x.overlaps(view)));
+                    live.push(view);
+                }
+                if !fp8 && layer + 1 < LAYERS {
+                    let next = bank.input(&format!("L{}_h", layer + 1))?.unwrap();
+                    assert!(live.iter().all(|x| !x.overlaps(next)));
+                }
+            }
+        }
+        Ok(())
     }
 }

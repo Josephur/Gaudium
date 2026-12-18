@@ -1114,14 +1114,15 @@ Generate options:
   --no-think            Disable thinking block (with --chat)
   --system <text>       System prompt (with --chat)
   --q3-direct <H6>      Direct-SCAL DSpine for Qwen3.8-27B on Linux x86-64.
-                        Supply H6, --draft-model, one lane and context 4096.
+                        Supply H6, --draft-model and one lane. Context 4096 or 262144.
                         BF16 or FP8 with a matching drafter and BF16 KV and head.
                         Uses the host image tower and a single external card lease.
                         In --serve, a positive --prefix-cache keeps one complete
                         text prompt in HBM. Use --prefix-cache 0 to disable reuse.
   --q3-direct-model <id> With --serve, select this exact DSpine alias. Repeat for
-                        BF16 and FP8. Set --model-ctx id=4096 --parallel id=1,
-                        --draft-model id=path and --model-vision id=host or off.
+                        BF16 and FP8. Set --model-ctx id=262144 (or 4096),
+                        --parallel id=1 and --draft-model id=path. Select
+                        --model-vision id=host or off.
                         Requires --q3-direct and a staged --q3-direct-nic profile.
   --q3-nic-profile stage <nic> <dir>  Stage a guarded NIC with stock compute.
   --q3-nic-profile preflight <dir>    Verify a staged profile offline.

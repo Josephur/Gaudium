@@ -1,6 +1,6 @@
 //! Optional guarded NICs. Keep the scheduler, MME, compute workers and
 //! scale-out NICs stock. Discovery runs before allocating any model memory.
-use super::{layout::Layout, ModelSpec, Result, KV_CHUNK};
+use super::{layout::Layout, ModelSpec, Result};
 use crate::engine::insight::direct::observer::{Model, Observer, Source};
 use crate::{
     core::kv_cache::KvDtype,
@@ -20,7 +20,7 @@ use g2cf_exec::{
     firmware::{Plan, Role},
     runtime::{
         custom,
-        dag::{DagConfig, DagSession, ResidentBuffer},
+        dag::{DagSession, ResidentBuffer, StockCommandPlan},
     },
 };
 use g2cf_proto::crypto::sha256;
@@ -52,7 +52,8 @@ fn profile(path: &Path) -> Result<(Plan, Release)> {
 }
 pub(super) fn open(
     root: &Path,
-    cfg: DagConfig,
+    hbm_bytes: u64,
+    offers: &[StockCommandPlan],
     lease: &Lease,
     verified: &VerifiedArcs,
 ) -> Result<DagSession> {
@@ -66,7 +67,7 @@ pub(super) fn open(
     // image differs. It boots idle and keeps the stock status protocol.
     // A physical ID and role must be confirmed twice before any commands.
     let session = unsafe {
-        custom::open_dag(&active, cfg, None, |entry| {
+        custom::open_stock_dag_planned(&active, hbm_bytes, offers, |entry| {
             if entry.image.sha256() != release.hash()? {
                 return Err("NIC image changed".into());
             }
@@ -78,10 +79,14 @@ pub(super) fn open(
     Ok(session)
 }
 
-pub(super) fn plan(model: &ModelSpec, probes: Option<&Path>) -> Result<Option<DirectPlan>> {
+pub(super) fn plan(
+    model: &ModelSpec,
+    probes: Option<&Path>,
+    limit: u64,
+) -> Result<Option<DirectPlan>> {
     Ok(DirectPlan::new(
         tap_model(model, KvDtype::KvBf16),
-        KV_CHUNK,
+        limit,
         1,
         probes,
     )?)
@@ -132,7 +137,7 @@ impl Hooks {
             names: plan.names().clone(),
             slab,
         };
-        let keys = fields.view(l, &fields.names.kcache, KV_CHUNK * 1024 * 2)?;
+        let keys = fields.view(l, &fields.names.kcache, l.context() * 1024 * 2)?;
         let source = if crate::nic::options::get().observatory {
             Some(Source {
                 model: Model::Dense { fp8 },
@@ -160,8 +165,16 @@ impl Hooks {
 }
 
 impl Readouts {
-    pub(super) fn begin(&mut self, tap: Option<InsightTap>) -> Result<()> {
-        self.inner.begin_request(0, tap)?;
+    pub(super) fn previous<'a>(
+        &'a mut self,
+        session: &mut DagSession,
+        pos: usize,
+    ) -> Result<Option<impl FnOnce() -> std::result::Result<(), String> + Send + 'a>> {
+        Ok(self.inner.completed_keys(session, 0, pos.try_into()?)?)
+    }
+
+    pub(super) fn begin(&mut self, tap: Option<InsightTap>, retained: u64) -> Result<()> {
+        self.inner.begin_with_keys(0, tap, retained)?;
         Ok(())
     }
     // TODO(rusty-bends-overhaul): publish just the committed input rows.
@@ -175,7 +188,7 @@ impl Readouts {
         count: usize,
         odd: bool,
     ) -> Result<Delivery<'_>> {
-        let (valid, rows) = committed(pos, t, count)?;
+        let (valid, rows) = committed(l.context(), pos, t, count)?;
         let query = self
             .fields
             .view(l, &self.fields.names.query, 12288 * u64::from(t))?;
@@ -203,13 +216,11 @@ impl Readouts {
         )?)
     }
 }
-fn committed(pos: usize, t: u32, count: usize) -> Result<(u64, Vec<u32>)> {
+fn committed(limit: u64, pos: usize, t: u32, count: usize) -> Result<(u64, Vec<u32>)> {
     if !matches!(t, 1 | 8 | 16)
         || count == 0
         || count > t as usize
-        || pos
-            .checked_add(t as usize)
-            .is_none_or(|n| n as u64 > KV_CHUNK)
+        || pos.checked_add(t as usize).is_none_or(|n| n as u64 > limit)
     {
         return Err("invalid tap cursor, width or accepted prefix".into());
     }
@@ -220,14 +231,23 @@ fn only_committed_rows() {
     for t in [1, 8, 16] {
         for n in 1..=t {
             assert_eq!(
-                committed(17, t, n as usize).unwrap(),
+                committed(super::KV_CHUNK, 17, t, n as usize).unwrap(),
                 (17 + u64::from(n), (0..n).collect())
             );
         }
-        assert!(committed(17, t, 0).is_err() && committed(17, t, t as usize + 1).is_err());
         assert!(
-            committed(usize::MAX, t, 1).is_err()
-                && committed(KV_CHUNK as usize + 1 - t as usize, t, 1).is_err()
+            committed(super::KV_CHUNK, 17, t, 0).is_err()
+                && committed(super::KV_CHUNK, 17, t, t as usize + 1).is_err()
+        );
+        assert!(
+            committed(super::KV_CHUNK, usize::MAX, t, 1).is_err()
+                && committed(
+                    super::KV_CHUNK,
+                    super::KV_CHUNK as usize + 1 - t as usize,
+                    t,
+                    1
+                )
+                .is_err()
         );
     }
 }
