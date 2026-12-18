@@ -1,0 +1,430 @@
+//! Complete resident program sets for the fixed 4,096-position lane.
+//! Start with every operation and parity available through the full view.
+//! Smaller attention views are shortcuts with the same KV allocation.
+use super::Result;
+use g2cf_exec::runtime::dag::{CommandFootprint, StockCommandPlan};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Attention {
+    Early,
+    K1,
+    K2,
+    K3,
+    Full,
+}
+impl Attention {
+    pub(super) const fn width(self) -> u32 {
+        match self {
+            Self::Early => 512,
+            Self::K1 => 1024,
+            Self::K2 => 2048,
+            Self::K3 => 3072,
+            Self::Full => 4096,
+        }
+    }
+    // A lookup never silently drops the full graph. Padding and rejected
+    // draft rows touch the same packed buffers as useful positions.
+    pub(super) fn select(pos: u32, rows: u32, present: impl Fn(Self) -> bool) -> Result<Self> {
+        let end = pos.checked_add(rows).ok_or("attention extent overflow")?;
+        if rows == 0 || end > Self::Full.width() {
+            return Err("attention extent outside the KV cache".into());
+        }
+        Ok([Self::Early, Self::K1, Self::K2, Self::K3]
+            .into_iter()
+            .find(|v| end <= v.width() && present(*v))
+            .unwrap_or(Self::Full))
+    }
+}
+
+/// Optional groups, in order of bit position in the diagnostic mask.
+#[derive(Clone, Copy)]
+pub(super) enum Group {
+    Decode,
+    Prompt,
+    Pairs,
+    Decode1K,
+    Decode2K,
+    Decode3K,
+    Paired2K,
+    Tail2K,
+}
+
+impl Group {
+    fn bit(self) -> u16 {
+        1 << self as u16
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Coverage(u16);
+
+impl Coverage {
+    pub(super) fn has(self, group: Group) -> bool {
+        self.0 & group.bit() != 0
+    }
+
+    pub(super) fn mask(self) -> u16 {
+        self.0
+    }
+
+    pub(super) fn includes(self, width: u32, view: Attention) -> bool {
+        let decode = matches!(width, 1 | 8 | 16);
+        match view {
+            Attention::Full => true,
+            Attention::Early => self.has(if decode { Group::Decode } else { Group::Prompt }),
+            Attention::K1 => decode && self.has(Group::Decode1K),
+            Attention::K2 => decode && self.has(Group::Decode2K),
+            Attention::K3 => decode && self.has(Group::Decode3K),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Choice {
+    pub coverage: Coverage,
+    pub plan: StockCommandPlan,
+}
+
+impl Choice {
+    pub(super) fn verify(self, actual: CommandFootprint) -> Result<()> {
+        let max = self.plan.footprint();
+        if actual.command_pages > max.command_pages || actual.kernel_windows > max.kernel_windows {
+            return Err(
+                format!("Direct command demand changed: {actual:?} exceeds {max:?}").into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Only choices which change the prepared list inventory affect the bill.
+/// The host tower needs a separate embedding gather so callers can replace
+/// its rows. Text-only programs can issue that gather with the next work.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Profile {
+    pub fp8: bool,
+    pub prefix: bool,
+    pub images: bool,
+}
+
+impl Profile {
+    // TODO(rusty-bends-overhaul): remeasure both parities if the pinned kernels,
+    // section boundaries or packet encoding change. Count shared sections
+    // once. The SDK bills the code windows, alignment and setup pages.
+    // Include the full view of every operation, both draft heads, samplers,
+    // reset, probes and the native prompt path before optional short views.
+    // Partial BF16 pairs use two serial tiles. The full, early and
+    // middle views cost 1694, 1549 and 1662 pages respectively.
+    fn required(self) -> CommandFootprint {
+        let commands = match (self.fp8, self.images) {
+            (true, true) => 12988,
+            (true, false) => 12998,
+            (false, true) => 12206,
+            (false, false) => 12202,
+        };
+        CommandFootprint {
+            command_pages: commands + if self.prefix { 126 } else { 0 },
+            kernel_windows: if self.fp8 { 28 } else { 29 },
+        }
+    }
+
+    // Priority is independent of bit position. Keep the original short
+    // paths first. Rows in each column are whole resident alternatives.
+    // The paired programs do not depend on any single-view shortcut.
+    fn groups(self) -> [(Group, usize); 8] {
+        use Group::*;
+        let pages = match (self.fp8, self.images) {
+            (true, true) => [1412, 4384, 4392, 2484, 1430, 1440, 1440, 2133],
+            (true, false) => [1426, 4388, 4392, 2484, 1444, 1452, 1452, 2133],
+            (false, true) => [1256, 4288, 3952, 2498, 1280, 1286, 1286, 1662],
+            (false, false) => [1258, 4288, 3952, 2498, 1282, 1288, 1288, 1662],
+        };
+        let order = [
+            Decode, Prompt, Pairs, Paired2K, Decode1K, Decode2K, Decode3K, Tail2K,
+        ];
+        std::array::from_fn(|i| (order[i], pages[i]))
+    }
+
+    pub(super) fn choices(self) -> Result<Vec<Choice>> {
+        self.choices_with_budget(u64::MAX)
+    }
+
+    // TODO(rusty-bends-overhaul): offer only complete sets. At a given budget,
+    // take whole groups in priority order. A smaller group can use the gap
+    // before a large one fits. The next budget where this decision can change
+    // is the cheapest skipped group plus the prefix it saw. At that boundary
+    // at least one more important group fits and the allocation grows strictly.
+    fn choices_with_budget(self, budget: u64) -> Result<Vec<Choice>> {
+        let base = StockCommandPlan::new(self.required(), budget)?;
+        let mut selections = Vec::new();
+        let mut available = base.allocation_bytes();
+        loop {
+            let mut choice = Choice {
+                coverage: Coverage::default(),
+                plan: base,
+            };
+            let mut next = None;
+            for (group, pages) in self.groups() {
+                let mut plan = choice.plan;
+                if !plan.try_include(CommandFootprint {
+                    command_pages: pages,
+                    kernel_windows: 0,
+                })? {
+                    continue;
+                }
+                let bytes = plan.allocation_bytes();
+                if bytes <= available {
+                    choice.plan = plan;
+                    choice.coverage.0 |= group.bit();
+                } else {
+                    next = Some(next.map_or(bytes, |n: u64| n.min(bytes)));
+                }
+            }
+            if choice.plan.allocation_bytes() != available {
+                return Err("inconsistent Direct command sizing".into());
+            }
+            selections.push(choice);
+            let Some(bytes) = next else { break };
+            available = bytes;
+        }
+        Ok(selections)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profiles() -> impl Iterator<Item = Profile> {
+        (0..8).map(|mask| Profile {
+            fp8: mask & 1 != 0,
+            prefix: mask & 2 != 0,
+            images: mask & 4 != 0,
+        })
+    }
+
+    #[test]
+    fn full_inventory_matches_the_measured_command_pages() -> Result<()> {
+        for p in profiles() {
+            let with_prefix = match (p.fp8, p.images) {
+                (true, true) => 32229,
+                (true, false) => 32295,
+                (false, true) => 29840,
+                (false, false) => 29844,
+            };
+            let pages = with_prefix - if p.prefix { 0 } else { 126 };
+            let max = p.choices()?.pop().unwrap().plan.footprint();
+            assert_eq!(max.command_pages, pages);
+            assert_eq!(max.kernel_windows, if p.fp8 { 28 } else { 29 });
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prefix_pages_are_billed_exactly_once() -> Result<()> {
+        for p in profiles().filter(|v| v.prefix) {
+            let uncached = Profile { prefix: false, ..p };
+            let a = p.choices()?;
+            let b = uncached.choices()?;
+            assert_eq!(a.len(), b.len());
+            assert!(p.required().command_pages > uncached.required().command_pages);
+            let prefix =
+                (p.required().command_pages - uncached.required().command_pages) as u64 * 4096;
+            for (cached, plain) in a.iter().zip(&b) {
+                assert_eq!(cached.coverage, plain.coverage);
+                assert_eq!(
+                    cached.plan.footprint().kernel_windows,
+                    plain.plan.footprint().kernel_windows
+                );
+                assert_eq!(
+                    cached.plan.allocation_bytes(),
+                    plain.plan.allocation_bytes() + prefix
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn small_pool_exact_fit_saturation_and_plan_identity() -> Result<()> {
+        for profile in profiles() {
+            let all = profile.choices()?;
+            let offers = all.iter().map(|a| a.plan).collect::<Vec<_>>();
+            for (i, choice) in all.iter().enumerate() {
+                let bytes = choice.plan.allocation_bytes();
+                let fit = profile.choices_with_budget(bytes)?;
+                assert_eq!(fit.len(), i + 1);
+                assert_eq!(fit.last().unwrap().coverage, choice.coverage);
+                assert_eq!(
+                    StockCommandPlan::select(&offers, bytes)?.shared_bytes(),
+                    choice.plan.shared_bytes()
+                );
+                if i == 0 {
+                    assert!(profile.choices_with_budget(bytes - 1).is_err());
+                    assert!(StockCommandPlan::select(&offers, bytes - 1).is_err());
+                } else {
+                    assert_eq!(profile.choices_with_budget(bytes - 1)?.len(), i);
+                    assert_eq!(StockCommandPlan::select(&offers, bytes - 1)?, offers[i - 1]);
+                }
+                let actual = choice.plan.footprint();
+                choice.verify(actual)?;
+                assert!(choice
+                    .verify(CommandFootprint {
+                        command_pages: actual.command_pages + 1,
+                        ..actual
+                    })
+                    .is_err());
+                assert!(choice
+                    .verify(CommandFootprint {
+                        kernel_windows: actual.kernel_windows + 1,
+                        ..actual
+                    })
+                    .is_err());
+                for width in [1, 8, 16, 64, 128, 256] {
+                    assert!(choice.coverage.includes(width, Attention::Full));
+                }
+            }
+            let max = offers.last().unwrap();
+            assert_eq!(*max, StockCommandPlan::select(&offers, u64::MAX)?);
+            assert!(max.shared_bytes() <= g2cf_exec::runtime::dag::MAX_STOCK_SHARED_BYTES);
+            assert!(profile.choices_with_budget(0).is_err());
+            assert!(profile.choices_with_budget(8192).is_err());
+            let mut plan = *max;
+            assert!(plan
+                .try_include(CommandFootprint {
+                    command_pages: usize::MAX,
+                    kernel_windows: 0
+                })
+                .is_err());
+            assert_eq!(plan, *max);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn whole_tile_must_fit_in_an_installed_view() -> Result<()> {
+        use Attention::*;
+        for (view, next) in [(Early, K1), (K1, K2), (K2, K3), (K3, Full)] {
+            for size in [1, 8, 16] {
+                assert_eq!(
+                    Attention::select(view.width() - size, size, |_| true)?,
+                    view
+                );
+                assert_eq!(
+                    Attention::select(view.width() - size + 1, size, |_| true)?,
+                    next
+                );
+                assert_eq!(
+                    Attention::select(view.width() - size, size, |_| false)?,
+                    Full
+                );
+            }
+        }
+        assert_eq!(Attention::select(501, 16, |v| v == K2)?, K2);
+        assert_eq!(Attention::select(4080, 16, |_| true)?, Full);
+        for at in [4081, u32::MAX] {
+            assert!(Attention::select(at, 16, |_| true).is_err());
+        }
+        assert!(Attention::select(0, 0, |_| true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn every_pool_size_matches_the_first_complete_set_in_priority_order() -> Result<()> {
+        for profile in profiles() {
+            let all = profile.choices()?;
+            let offers = all.iter().map(|c| c.plan).collect::<Vec<_>>();
+            let need = profile.required();
+            let min = need.command_pages + need.kernel_windows * 16 + 15 + 2;
+            let ceiling = g2cf_exec::runtime::dag::MAX_STOCK_SHARED_BYTES as usize / 4096 + 2;
+            assert_eq!(offers[0].allocation_bytes(), (min as u64) * 4096);
+            let mut covered = 0;
+            let mut skipped_large = false;
+            for pages in min..=ceiling {
+                let mut spare = pages - min;
+                let mut expected = 0;
+                let mut missed = false;
+                for (group, cost) in profile.groups() {
+                    if cost <= spare {
+                        spare -= cost;
+                        expected |= group.bit();
+                        skipped_large |= missed;
+                    } else {
+                        missed = true;
+                    }
+                }
+                let plan = StockCommandPlan::select(&offers, (pages as u64) * 4096)?;
+                let actual = all.iter().find(|c| c.plan == plan).unwrap().coverage;
+                assert_eq!(actual.mask(), expected);
+                assert_eq!(plan.allocation_bytes(), ((pages - spare) as u64) * 4096);
+                covered |= expected;
+            }
+            assert!(skipped_large);
+            assert_eq!(covered, (1 << profile.groups().len()) - 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_sets_never_select_an_absent_view() -> Result<()> {
+        for raw in 0..1u16 << 8 {
+            let set = Coverage(raw);
+            for size in [1, 8, 16, 64, 128, 256] {
+                for end in [512, 513, 1024, 1025, 2048, 2049, 3072, 3073, 4096] {
+                    let chosen = Attention::select(end - size, size, |a| set.includes(size, a))?;
+                    let mut expected = 4096;
+                    let early = if size <= 16 { 1 } else { 2 };
+                    for (n, bit) in [(512, early), (1024, 8), (2048, 16), (3072, 32)] {
+                        if end <= n && (size <= 16 || n == 512) && raw & bit != 0 {
+                            expected = n;
+                            break;
+                        }
+                    }
+                    assert_eq!(chosen.width(), expected);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn budget_stops_at_useful_work_and_keeps_common_views() -> Result<()> {
+        for profile in profiles() {
+            let choices = profile.choices()?;
+            let offers: Vec<_> = choices.iter().map(|v| v.plan).collect();
+            // Stock capacity is a ceiling, never a target allocation.
+            let largest = choices.last().unwrap();
+            let full = (1u16 << profile.groups().len()) - 1;
+            assert_eq!(largest.coverage.mask(), full);
+            assert!(largest.plan.allocation_bytes() < 128 << 20);
+            for limit in [128, 256, 512] {
+                let end = StockCommandPlan::select(&offers, limit << 20)?;
+                assert_eq!(end, largest.plan);
+                assert_eq!(
+                    profile
+                        .choices_with_budget(limit << 20)?
+                        .last()
+                        .unwrap()
+                        .plan,
+                    end
+                );
+            }
+            // At 96 MiB all three original short paths still fit. With
+            // only the minimum budget each operation uses its full view.
+            let coverage = |mb: u64| -> Result<Coverage> {
+                let p = StockCommandPlan::select(&offers, mb << 20)?;
+                Ok(choices.iter().find(|c| c.plan == p).unwrap().coverage)
+            };
+            let original = coverage(96)?;
+            for group in [Group::Decode, Group::Prompt, Group::Pairs] {
+                assert!(original.has(group));
+            }
+            let sparse = choices.first().unwrap().coverage;
+            assert_eq!(sparse.mask(), 0);
+            assert_eq!(
+                Attention::select(0, 16, |v| sparse.includes(16, v))?,
+                Attention::Full
+            );
+        }
+        Ok(())
+    }
+}

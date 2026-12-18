@@ -83,7 +83,7 @@ pub(crate) fn start_dspine(
     )?
     .ok_or("a Direct DSpine alias needs active Radar, Mind Reader or Observatory")?;
     let taps = (plan.names().query.is_some(), plan.names().hidden.is_some());
-    let expected = ds::serving_plan(cfg, true)?;
+    let plans = ds::serving_plans(cfg, true, Some(images))?;
     let client = Client {
         kind: Kind::DSpine,
         fp8: model.fp8_weights,
@@ -94,9 +94,13 @@ pub(crate) fn start_dspine(
         last: None,
     };
     let worker = spawn(cfg, model, h6, profile, lease, taps, Some(client))?;
-    if !expected.matches_plan(worker.total()?) || worker.ledger != expected.totals() {
-        return Err("Direct DSpine worker memory disagrees with preflight".into());
-    }
+    // TODO(rusty-bends-overhaul): accept only an exact itemized match
+    // for one whole program set previously admitted by the parent.
+    let total = worker.total()?;
+    let expected = plans
+        .iter()
+        .find(|p| p.matches_plan(total) && worker.ledger == p.totals())
+        .ok_or("Direct DSpine worker memory disagrees with preflight")?;
     expected.log_plan();
     expected.publish_live(&worker.live);
     Ok(Box::new(worker))

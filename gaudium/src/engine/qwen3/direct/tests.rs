@@ -20,6 +20,16 @@ fn resident_prefix_is_an_optional_terminal_allocation() -> Result<()> {
     for fp8 in [false, true] {
         let (s, d) = model(fp8);
         let gs = graphs(&s, &d);
+        let command_plan = commands::Profile {
+            fp8,
+            prefix: true,
+            images: true,
+        }
+        .choices()
+        .unwrap()
+        .last()
+        .unwrap()
+        .plan;
         let uncached = layout::Layout::plan(&gs, false)?;
         let mut l = layout::Layout::plan(&gs, true)?;
         let saved = &l.fields[snapshot::BACKUP];
@@ -31,8 +41,8 @@ fn resident_prefix_is_an_optional_terminal_allocation() -> Result<()> {
             assert_eq!((f.offset, f.bytes), (same.offset, same.bytes));
             assert!(same.offset + same.bytes <= saved.offset);
         }
-        let (_, expected) = runtime::memory(&l, 0)?;
-        let report = engine::report(&l, 0, expected)?;
+        let (_, expected) = runtime::memory(&l, 0, command_plan)?;
+        let report = engine::report(&l, 0, expected, command_plan)?;
         assert_eq!(report.part_bytes("resident prefix"), saved.bytes);
         assert_eq!(report.totals(), expected);
         assert_eq!(clear::reset_end(&l, l.bytes)?, saved.offset);
@@ -49,6 +59,16 @@ fn slab_owns_all_views_in_both_precisions() {
     for fp8 in [false, true] {
         let (s, d) = model(fp8);
         let gs = graphs(&s, &d);
+        let command_plan = commands::Profile {
+            fp8,
+            prefix: true,
+            images: true,
+        }
+        .choices()
+        .unwrap()
+        .last()
+        .unwrap()
+        .plan;
         let mut l = layout::Layout::build(&gs).unwrap();
         l.check_overlay();
         let mut fields: Vec<_> = l.fields.iter().collect();
@@ -67,8 +87,8 @@ fn slab_owns_all_views_in_both_precisions() {
             );
         }
         assert!(end <= l.bytes);
-        let (base, ledger) = runtime::memory(&l, 0).unwrap();
-        let (nic, more) = runtime::memory(&l, 1_918_976).unwrap();
+        let (base, ledger) = runtime::memory(&l, 0, command_plan).unwrap();
+        let (nic, more) = runtime::memory(&l, 1_918_976, command_plan).unwrap();
         assert_eq!(&ledger[..4], &more[..4]);
         assert_eq!(base.hbm_bytes, l.bytes + step::chunk::STORAGE);
         assert_eq!(
@@ -77,7 +97,7 @@ fn slab_owns_all_views_in_both_precisions() {
         );
         assert_eq!(more[4] - ledger[4], nic.hbm_bytes - base.hbm_bytes);
         for (extra, expected) in [(0, ledger), (1_918_976, more)] {
-            let parts = engine::report(&l, extra, expected).unwrap();
+            let parts = engine::report(&l, extra, expected, command_plan).unwrap();
             assert!(parts.unclassified().is_empty());
             assert_eq!(
                 parts.part_bytes("FP32 prompt recurrence"),
@@ -90,7 +110,7 @@ fn slab_owns_all_views_in_both_precisions() {
             for category in 0..expected.len() {
                 let mut wrong = expected;
                 wrong[category] += 1;
-                assert!(engine::report(&l, extra, wrong).is_err());
+                assert!(engine::report(&l, extra, wrong, command_plan).is_err());
             }
         }
         let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)
@@ -171,9 +191,9 @@ fn slab_owns_all_views_in_both_precisions() {
                 }
             }
         }
-        assert!(runtime::memory(&l, u64::MAX).is_err());
+        assert!(runtime::memory(&l, u64::MAX, command_plan).is_err());
         l.state_end = l.bytes + 1;
-        assert!(runtime::memory(&l, 0).is_err());
+        assert!(runtime::memory(&l, 0, command_plan).is_err());
     }
 }
 
@@ -196,11 +216,24 @@ fn authenticated_lowering_for_both_precisions_and_image_handoffs() -> Result<()>
             assert_eq!(banks[0].len(), 20);
             assert_eq!(banks[0].tiles(), 0);
         }
+        use commands::Attention::{Early, Full, K1, K2, K3};
         for (t, g) in gs {
+            if t <= 16 {
+                for attention in [Early, K1, K2, K3] {
+                    for odd in [false, true] {
+                        let mut v = l.bind(slab, t, odd)?;
+                        v.attention = attention;
+                        let parts =
+                            lib.alternative(|l| step::lower(&g, v, l, dir.as_ref(), true))?;
+                        assert!(!parts.is_empty());
+                        assert!(parts.iter().all(|p| p.identical(p)));
+                    }
+                }
+            }
             if t == 256 {
-                for short in [false, true] {
+                for attention in [Full, Early, K2] {
                     let mut v = l.bind(slab, 256, false)?;
-                    v.short = short;
+                    v.attention = attention;
                     let stages = step::stagger::sections(&g, v, &mut lib, dir.as_ref())?;
                     assert_eq!(stages.len(), step::stagger::STAGES);
                     let work =
@@ -229,13 +262,13 @@ fn authenticated_lowering_for_both_precisions_and_image_handoffs() -> Result<()>
                     let mut fast = views;
                     fast.native =
                         Some(Arena::hbm(slab.address() + l.bytes, step::chunk::STORAGE)?.backing());
-                    for short in [false, true] {
-                        fast.short = short;
+                    for attention in [Full, Early] {
+                        fast.attention = attention;
                         for vis in [false, true] {
                             let parts = step::lower(&g, fast, &mut lib, dir.as_ref(), vis)?;
                             let slow = step::lower(
                                 &g,
-                                super::layout::Views { short, ..views },
+                                super::layout::Views { attention, ..views },
                                 &mut lib,
                                 dir.as_ref(),
                                 vis,

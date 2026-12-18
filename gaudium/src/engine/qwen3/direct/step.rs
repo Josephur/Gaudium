@@ -52,6 +52,18 @@ impl Library {
             casts: BTreeMap::new(),
         }
     }
+    // Keep the packing profile of the original full and early programs.
+    // Alternative context lengths reuse those kernels. Giving every
+    // alternative another vote changes window layout for all requests.
+    pub(super) fn alternative<T>(
+        &mut self,
+        lower: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let n = self.visits.len();
+        let result = lower(self);
+        self.visits.truncate(n);
+        result
+    }
     fn cast(&mut self, lanes: u32) -> Result<()> {
         if let std::collections::btree_map::Entry::Vacant(e) = self.casts.entry(lanes) {
             let p = Plan {
@@ -315,14 +327,19 @@ impl Lower<'_> {
             arg.dims[0] = DRAFT_PREFIX;
             arg.span = arg.span.subspan(0, 2 * 16 * u64::from(DRAFT_PREFIX))?;
         }
-        if self.v.short && n.guid == "gaudium_attn_softmax_chunk" {
+        if self.v.attention != super::commands::Attention::Full
+            && n.guid == "gaudium_attn_softmax_chunk"
+        {
+            let width = self.v.attention.width();
             for i in [0, 2] {
                 let a = &mut args[i];
                 if a.dims[0] != 4096 || a.dims[2] != 4 {
                     return Err("unexpected softmax shape".into());
                 }
-                a.dims[0] = 512;
-                a.span = a.span.subspan(0, a.span.bytes() / 4096 * 512)?;
+                a.dims[0] = width;
+                a.span = a
+                    .span
+                    .subspan(0, a.span.bytes() / 4096 * u64::from(width))?;
             }
         }
         if let Some(slab) = self.v.native {
@@ -421,7 +438,7 @@ impl Lower<'_> {
         let ops = if self.split.ids.contains(&y.id) {
             z_split::project(d, [a, b, raw])?
         } else {
-            d.for_prefix([a, b, raw], self.v.short)
+            d.for_prefix([a, b, raw], self.v.attention)
                 .map_err(|e| format!("{d:?}: {e}"))?
         };
         self.calls.extend(ops.into_iter().map(Call::Project));
@@ -528,6 +545,36 @@ pub(super) struct Compiled {
     pub physical: u32,
 }
 impl Section {
+    // TODO(rusty-bends-overhaul): compare every input to ordered() before
+    // sharing a prepared section. Callers use a single immutable library
+    // and session. A slot then identifies code, grid and scalar values.
+    pub(super) fn identical(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.order.runs == other.order.runs
+            && self.edges == other.edges
+            && self.cost == other.cost
+            && self.calls.len() == other.calls.len()
+            && self
+                .calls
+                .iter()
+                .zip(&other.calls)
+                .all(|(a, b)| match (a, b) {
+                    (Call::Project(Operation::Gemm(x)), Call::Project(Operation::Gemm(y))) => {
+                        x == y
+                    }
+                    (Call::Project(Operation::Fp32(x)), Call::Project(Operation::Fp32(y))) => {
+                        x == y
+                    }
+                    (
+                        Call::Project(Operation::DenseF32(x)),
+                        Call::Project(Operation::DenseF32(y)),
+                    ) => x == y,
+                    (Call::Cast(n, i, t), Call::Cast(m, j, u)) => n == m && i == j && t == u,
+                    (Call::Kernel(k, t), Call::Kernel(l, u)) => k == l && t == u,
+                    _ => false,
+                })
+    }
+
     pub(super) fn is_readout(&self) -> bool {
         matches!(self.name.as_str(), "blk_logits_gemm8" | "blk_logits_gemm") && self.tiles() > 0
     }
@@ -836,4 +883,40 @@ pub(super) fn lower(
         }
     }
     Ok(parts)
+}
+
+#[cfg(test)]
+mod command_identity {
+    use super::*;
+    use g2cf_exec::arena::Arena;
+
+    #[test]
+    fn share_only_when_calls_and_control_match() -> Result<()> {
+        let buf = Arena::hbm(0x1001_6000_8000_0000, 4096)?.backing();
+        let tensor = Tensor::dense(buf.subspan(0, 128)?, &[32])?;
+        let section = |slot, t| Section {
+            name: "test".into(),
+            order: GateOrder::default(),
+            calls: vec![Call::Kernel(0, vec![tensor]), Call::Kernel(slot, vec![t])],
+            edges: vec![(0, 1)],
+            cost: vec![5, 6],
+        };
+        let a = section(1, tensor);
+        assert!(a.identical(&section(1, tensor)));
+        assert!(!a.identical(&section(2, tensor)));
+        let shifted = Tensor::dense(buf.subspan(128, 128)?, &[32])?;
+        assert!(!a.identical(&section(1, shifted)));
+        let reshaped = Tensor::dense(tensor.buffer, &[8, 4])?;
+        assert!(!a.identical(&section(1, reshaped)));
+        let mut changed = section(1, tensor);
+        changed.edges.clear();
+        assert!(!a.identical(&changed));
+        changed = section(1, tensor);
+        changed.order.runs.push((0, &[1, 0]));
+        assert!(!a.identical(&changed));
+        changed = section(1, tensor);
+        changed.cost[1] += 1;
+        assert!(!a.identical(&changed));
+        Ok(())
+    }
 }

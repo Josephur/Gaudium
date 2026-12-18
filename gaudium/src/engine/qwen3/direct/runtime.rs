@@ -1,6 +1,7 @@
 //! A single target owner. No launch can cross a synchronous section
 //! boundary, and a refusal stops the run before launching more work.
 use super::{
+    commands::{self, Attention, Group},
     graphs,
     image::{self, Images},
     layout::Layout,
@@ -21,7 +22,7 @@ use crate::{
     vision::{host_vit::HostVision, VisionReport},
 };
 use g2cf_exec::{
-    runtime::dag::{DagConfig, DagSession, ResidentBuffer},
+    runtime::dag::{DagConfig, DagSession, ResidentBuffer, StockCommandPlan},
     tpc::{Coefficients, H6_BYTES, H6_VERSION},
 };
 use std::sync::mpsc::{Receiver, SyncSender};
@@ -29,6 +30,7 @@ use std::{
     collections::BTreeMap,
     fs,
     io::Read,
+    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -122,6 +124,7 @@ pub(super) fn batched_prefix(rows: usize, fp8: bool) -> usize {
 struct PairStage {
     full: Compiled,
     early: Option<Compiled>,
+    middle: Option<Compiled>,
 }
 
 struct DraftHeads {
@@ -135,11 +138,11 @@ pub(super) struct Runner<'a> {
     pub slab: ResidentBuffer,
     pub layout: &'a Layout,
     pub lease: &'a Lease,
-    // Full program plus a short variant only for stages with attention.
+    // Only paired stages with attention need alternative views.
     paired: BTreeMap<Pair, Vec<PairStage>>,
     fp8: bool,
-    batched: BTreeMap<u32, Vec<Compiled>>,
-    code: BTreeMap<(u32, bool, bool), Vec<Compiled>>,
+    batched: BTreeMap<u32, Vec<Rc<Compiled>>>,
+    code: BTreeMap<(u32, bool, Attention), Vec<Rc<Compiled>>>,
     cost: crate::tree::TreeCost,
     sampled: BTreeMap<u32, Compiled>,
     clear: super::clear::Reset,
@@ -184,9 +187,10 @@ impl Runner<'_> {
     fn reset(&mut self) -> Result<()> {
         self.lease.before_program()?;
         self.clear.run(self.s)?;
-        if self.code.contains_key(&(8, false, false)) || self.code.contains_key(&(16, false, false))
+        if self.code.contains_key(&(8, false, Attention::Full))
+            || self.code.contains_key(&(16, false, Attention::Full))
         {
-            let width = if self.code.contains_key(&(16, false, false)) {
+            let width = if self.code.contains_key(&(16, false, Attention::Full)) {
                 16
             } else {
                 8
@@ -235,8 +239,23 @@ impl Runner<'_> {
             stagger::TARGET
         };
         let short = short_pair(pos);
-        for (index, PairStage { full, early }) in self.paired[&kind][..count].iter().enumerate() {
-            let p = early.as_ref().filter(|_| short).unwrap_or(full);
+        let within_middle = pos
+            .checked_add(2 * ROWS)
+            .is_some_and(|end| end <= Attention::K2.width() as usize);
+        for (
+            index,
+            PairStage {
+                full,
+                early,
+                middle,
+            },
+        ) in self.paired[&kind][..count].iter().enumerate()
+        {
+            let p = early
+                .as_ref()
+                .filter(|_| short)
+                .or_else(|| middle.as_ref().filter(|_| within_middle))
+                .unwrap_or(full);
             self.lease.before_program()?;
             let r = self.s.run(&p.program)?;
             if let Some(stats) = &mut self.reports {
@@ -277,15 +296,14 @@ impl Runner<'_> {
     fn part(&mut self, w: u32, odd: bool, which: RunPart, pos: u32) -> Result<()> {
         // TODO(rusty-bends-overhaul): the entire submitted tile fits the
         // selected capacity, including rejected and padded suffix rows.
-        let short = pos.checked_add(w).is_some_and(|end| end <= 512)
-            && self.code.contains_key(&(w, odd, true));
+        let view = Attention::select(pos, w, |v| self.code.contains_key(&(w, odd, v)))?;
         let program = if matches!(which, RunPart::Prompt { batched: true, .. }) {
-            if pos != 0 || odd || !short {
+            if pos != 0 || odd || w > Attention::Early.width() {
                 return Err("invalid starting state for batched prompt".into());
             }
             self.batched.get(&w)
         } else {
-            self.code.get(&(w, odd, short))
+            self.code.get(&(w, odd, view))
         }
         .ok_or("unprepared program")?;
         let draft_parts = match w {
@@ -515,7 +533,7 @@ impl Runner<'_> {
             .paired
             .values()
             .flatten()
-            .flat_map(|p| std::iter::once(&p.full).chain(&p.early))
+            .flat_map(|p| std::iter::once(&p.full).chain(&p.early).chain(&p.middle))
         {
             self.lease.before_program()?;
             self.s.verify_program(&p.program)?;
@@ -587,9 +605,11 @@ pub(super) fn prompt_width(remaining: usize) -> usize {
 // The stock owner reserves two setup pages in addition to the command
 // arena and one H6 coefficient table. All model allocations precede serving.
 // TODO(rusty-bends-overhaul): account for every byte including page padding.
-pub(super) const SHARED_BYTES: u64 = 96 << 20;
-pub(super) const SETUP_BYTES: u64 = 2 * 4096;
-pub(super) fn memory(l: &Layout, extra: u64) -> Result<(DagConfig, [u64; 5])> {
+pub(super) fn memory(
+    l: &Layout,
+    extra: u64,
+    plan: StockCommandPlan,
+) -> Result<(DagConfig, [u64; 5])> {
     let room = l
         .bytes
         .checked_add(extra)
@@ -598,7 +618,7 @@ pub(super) fn memory(l: &Layout, extra: u64) -> Result<(DagConfig, [u64; 5])> {
         .ok_or("Direct NIC size overflow")?;
     let cfg = DagConfig {
         hbm_bytes: room,
-        shared_bytes: SHARED_BYTES,
+        shared_bytes: plan.shared_bytes(),
     }
     .validate()?;
     let state = l
@@ -606,7 +626,10 @@ pub(super) fn memory(l: &Layout, extra: u64) -> Result<(DagConfig, [u64; 5])> {
         .checked_sub(l.weight_bytes)
         .and_then(|b| b.checked_sub(l.kv_bytes))
         .ok_or("bad Direct state size")?;
-    let reserved = cfg.shared_bytes + SETUP_BYTES + H6_BYTES;
+    let reserved = plan
+        .allocation_bytes()
+        .checked_add(H6_BYTES)
+        .ok_or("shared budget overflow")?;
     let scratch = l
         .bytes
         .checked_sub(l.state_end)
@@ -643,9 +666,15 @@ pub(super) fn run(
     let taps = nic::plan(&load.model, cfg.probes_file.as_deref())?;
     require_profile(taps.is_some(), load.nic.is_some())?;
     let extra = taps.as_ref().map_or(0, DirectPlan::hbm_bytes);
-    let (config, ledger) = memory(&layout, extra)?;
-
-    let report = super::engine::report(&layout, extra, ledger)?;
+    let choices = commands::Profile {
+        fp8: load.model.fp8_weights,
+        prefix: cfg.prefix_slots != 0,
+        images: load.vision.is_some(),
+    }
+    .choices()?;
+    let offers = choices.iter().map(|c| c.plan).collect::<Vec<_>>();
+    let largest = *offers.last().ok_or("no Direct command plans")?;
+    let (config, _) = memory(&layout, extra, largest)?;
     let mut host = load
         .vision
         .as_ref()
@@ -668,17 +697,25 @@ pub(super) fn run(
     live.set_phase("loading", "opening Direct DSpine");
     let arcs = VerifiedArcs::default();
     let mut s = match &load.nic {
-        Some(path) => nic::open(path, config, &lease, &arcs)?,
-        None => DagSession::open_stock_sram(config)?,
+        Some(path) => nic::open(path, config.hbm_bytes, &offers, &lease, &arcs)?,
+        None => DagSession::open_stock_sram_planned(config.hbm_bytes, &offers)?,
     };
     live.set_phase("loading", "preparing Direct DSpine programs");
-    super::engine::publish(&report, &live);
     let mut hooks = None;
     let work = (|| -> Result<()> {
         lease.verify()?;
         if s.has_compact_mme() || fs::read_to_string("/proc/self/maps")?.contains("libSynapse.so") {
             return Err("Direct DSpine needs an isolated stock MME owner".into());
         }
+        let choice = choices
+            .iter()
+            .find(|c| c.plan.shared_bytes() == s.shared_bytes())
+            .copied()
+            .ok_or("unrecognized Direct command capacity")?;
+        let coverage = choice.coverage;
+        let (_, ledger) = memory(&layout, extra, choice.plan)?;
+        let report = super::engine::report(&layout, extra, ledger, choice.plan)?;
+        super::engine::publish(&report, &live);
         s.set_completion_spin_limit(Duration::from_millis(10))?;
         let slab = s.alloc_hbm(layout.bytes)?;
         let scratch = s.alloc_hbm(step::chunk::STORAGE)?;
@@ -699,12 +736,28 @@ pub(super) fn run(
                     v.native = (kind != Pair::Serial).then_some(scratch.span());
                     let second = (kind == Pair::Both).then_some(scratch.span());
                     let full = stagger::paired(&g, v, second, &mut lib, &cfg.kernels_dir)?;
-                    v.short = true;
+                    v.attention = Attention::Early;
                     let early = stagger::paired(&g, v, second, &mut lib, &cfg.kernels_dir)?;
                     if full.len() != stagger::STAGES || early.len() != full.len() {
                         return Err("incomplete paired prompt".into());
                     }
-                    prompt_stages.push((kind, full, early));
+                    let needed = match kind {
+                        Pair::First | Pair::Serial => Group::Tail2K,
+                        Pair::Both => Group::Paired2K,
+                    };
+                    let middle = if coverage.has(needed) {
+                        v.attention = Attention::K2;
+                        let m = lib.alternative(|lib| {
+                            stagger::paired(&g, v, second, lib, &cfg.kernels_dir)
+                        })?;
+                        if m.len() != full.len() {
+                            return Err("missing paired prompt stage".into());
+                        }
+                        Some(m.into_iter())
+                    } else {
+                        None
+                    };
+                    prompt_stages.push((kind, full, early, middle));
                 }
             }
             if matches!(w, 1 | 8 | 16) {
@@ -721,18 +774,37 @@ pub(super) fn run(
                 samples.push((w, parts.pop().unwrap()));
             }
             for odd in [false, true] {
-                for short in [false, true] {
+                for view in [
+                    Attention::Full,
+                    Attention::Early,
+                    Attention::K1,
+                    Attention::K2,
+                    Attention::K3,
+                ] {
+                    // Lower both original views to preserve kernel packing, the
+                    // mandatory fresh native prompts and both draft heads.
+                    let keep = coverage.includes(w, view);
+                    let original = matches!(view, Attention::Full | Attention::Early);
+                    if !keep && !original {
+                        continue;
+                    }
                     let mut views = layout.bind(slab.span(), w, odd)?;
-                    views.short = short;
-                    let mut parts =
-                        step::lower(&g, views, &mut lib, &cfg.kernels_dir, host.is_some())?;
+                    views.attention = view;
+                    let lower = |lib: &mut step::Library| {
+                        step::lower(&g, views, lib, &cfg.kernels_dir, host.is_some())
+                    };
+                    let mut parts = if original {
+                        lower(&mut lib)?
+                    } else {
+                        lib.alternative(lower)?
+                    };
                     if matches!(w, 8 | 16) {
                         let full = parts.pop().ok_or("missing readout")?;
                         if !full.is_readout() {
                             return Err("missing full projection".into());
                         }
                         // The block is called with zero input offset, hence uses the short graph.
-                        if short {
+                        if view == Attention::Early {
                             views.shortlist = true;
                             let mut alt =
                                 step::lower(&g, views, &mut lib, &cfg.kernels_dir, host.is_some())?;
@@ -751,12 +823,14 @@ pub(super) fn run(
                             readout_parts.push(((w, odd), full, slim));
                         }
                     }
-                    programs.push(((w, odd, short), false, parts));
-                    if matches!(w, 128 | 256) && short && !odd {
+                    if keep {
+                        programs.push(((w, odd, view), false, parts));
+                    }
+                    if matches!(w, 128 | 256) && view == Attention::Early && !odd {
                         views.native = Some(scratch.span());
                         let fast =
                             step::lower(&g, views, &mut lib, &cfg.kernels_dir, host.is_some())?;
-                        programs.push(((w, odd, short), true, fast));
+                        programs.push(((w, odd, view), true, fast));
                     }
                 }
             }
@@ -781,11 +855,18 @@ pub(super) fn run(
             sampled.insert(w, part.build(&mut s, &kernels)?);
         }
         let mut batched = BTreeMap::new();
-        for ((w, odd, short), native, parts) in programs {
+        // Only this synchronous owner may run the shared programs. All
+        // sections here refer to the same staged kernels and data arena.
+        let mut bank: Vec<(&step::Section, Rc<Compiled>)> = Vec::new();
+        for &((w, odd, view), native, ref parts) in &programs {
             let before = s.free_command_pages();
             let mut list = vec![];
             for p in parts {
                 lease.before_program()?;
+                if let Some((_, program)) = bank.iter().find(|(earlier, _)| p.identical(earlier)) {
+                    list.push(Rc::clone(program));
+                    continue;
+                }
                 let prepared = p.build(&mut s, &kernels).map_err(|e| {
                     format!("T{w} parity {} section {}: {e}", u8::from(odd), list.len())
                 })?;
@@ -799,22 +880,23 @@ pub(super) fn run(
                         prepared.program.window_increments()
                     );
                 }
+                let prepared = Rc::new(prepared);
+                bank.push((p, Rc::clone(&prepared)));
                 list.push(prepared);
             }
             if cfg.verbose {
-                eprintln!(
-                    "[gaudium] Direct program T{w}, odd={odd}, short={short}, batched={native}, pages={}",
-                    before - s.free_command_pages()
-                );
+                eprintln!("[gaudium] Direct program T{w}, odd={odd}, attention={view:?}, batched={native}, pages={}", before-s.free_command_pages());
             }
             if native {
                 batched.insert(w, list);
             } else {
-                code.insert((w, odd, short), list);
+                code.insert((w, odd, view), list);
             }
         }
         let mut paired = BTreeMap::new();
-        for (kind, full, early) in prompt_stages {
+        drop(bank);
+        drop(programs);
+        for (kind, full, early, mut middle) in prompt_stages {
             let before = s.free_command_pages();
             let mut stages = Vec::with_capacity(stagger::STAGES);
             for (index, (a, b)) in full.into_iter().zip(early).enumerate() {
@@ -827,16 +909,39 @@ pub(super) fn run(
                         .prepare(&mut s, &kernels)
                         .map_err(|e| format!("paired stage {index}: {e}").into())
                 };
+                let mid = if let Some(seq) = &mut middle {
+                    let m = seq.next().ok_or("missing middle stage")?;
+                    if m.has_attention() != a.has_attention() {
+                        return Err("mismatched middle attention".into());
+                    }
+                    m.has_attention().then(|| prepare(m)).transpose()?
+                } else {
+                    None
+                };
                 let regular = prepare(a)?;
-                let compact = b.has_attention().then(|| prepare(b)).transpose()?;
+                let compact = (coverage.has(Group::Pairs) && b.has_attention())
+                    .then(|| prepare(b))
+                    .transpose()?;
                 stages.push(PairStage {
                     full: regular,
                     early: compact,
+                    middle: mid,
                 });
             }
             if cfg.verbose {
+                let full: usize = stages.iter().map(|p| p.full.program.command_pages()).sum();
+                let early: usize = stages
+                    .iter()
+                    .flat_map(|p| &p.early)
+                    .map(|p| p.program.command_pages())
+                    .sum();
+                let middle: usize = stages
+                    .iter()
+                    .flat_map(|p| &p.middle)
+                    .map(|p| p.program.command_pages())
+                    .sum();
                 eprintln!(
-                    "[gaudium] Direct paired {kind:?}, pages={}",
+                    "[gaudium] Direct paired {kind:?}, pages={}, full={full}, early={early}, middle={middle}",
                     before - s.free_command_pages()
                 );
             }
@@ -859,8 +964,14 @@ pub(super) fn run(
         lease.before_program()?;
         let clear = super::clear::Reset::build(&mut s, slab, &layout)?;
         lease.before_program()?;
+        let before_cache = s.free_command_pages();
         let cache = super::snapshot::Cache::build(&mut s, &layout, slab.span())?;
+        let actual = s.command_footprint();
+        choice.verify(actual)?;
         if cfg.verbose {
+            eprintln!("[gaudium] Direct command plan {:03x}, arena={} bytes, command_pages={} code_windows={} allocation={} bytes, prefix_pages={}", coverage.mask(),
+                s.shared_bytes(),actual.command_pages,actual.kernel_windows,choice.plan.allocation_bytes(),
+                before_cache-s.free_command_pages());
             eprintln!(
                 "[gaudium] Direct DSpine command pages free after load: {}",
                 s.free_command_pages()
@@ -1581,17 +1692,38 @@ fn require_profile(planned: bool, profile: bool) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn plan(
+pub(super) fn plans(
     cfg: &crate::engine::EngineConfig,
     model: &super::ModelSpec,
     dc: &super::DSpineCfg,
     profile: bool,
-) -> Result<crate::engine::mem_report::MemReport> {
+    images: Option<bool>,
+) -> Result<Vec<crate::engine::mem_report::MemReport>> {
     let layout = Layout::plan(&graphs(model, dc), cfg.prefix_slots != 0)?;
     let taps = nic::plan(model, cfg.probes_file.as_deref())?;
     require_profile(taps.is_some(), profile)?;
     let extra = taps.as_ref().map_or(0, |p| p.hbm_bytes());
-    super::engine::report(&layout, extra, memory(&layout, extra)?.1)
+    // Before alias selection reserve the maximum across both modes.
+    // At worker binding admit only the configured embedding layout.
+    let mut choices = Vec::new();
+    for visual in [false, true] {
+        if images.is_some_and(|value| value != visual) {
+            continue;
+        }
+        let p = commands::Profile {
+            fp8: model.fp8_weights,
+            prefix: cfg.prefix_slots != 0,
+            images: visual,
+        };
+        choices.extend(p.choices()?);
+    }
+    choices
+        .into_iter()
+        .map(|choice| {
+            let (_, ledger) = memory(&layout, extra, choice.plan)?;
+            super::engine::report(&layout, extra, ledger, choice.plan)
+        })
+        .collect()
 }
 
 #[cfg(test)]
