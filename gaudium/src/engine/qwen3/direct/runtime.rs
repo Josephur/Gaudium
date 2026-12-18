@@ -10,7 +10,7 @@ use super::{
     Result, KV_CHUNK,
 };
 use super::{Event, Load, Prepared, Request};
-use crate::engine::insight::direct::VerifiedArcs;
+use crate::engine::insight::direct::{observer::{Observer, Reports}, VerifiedArcs};
 use crate::engine::qwen4::direct::device::Lease;
 use crate::{
     engine::GenReport,
@@ -33,6 +33,7 @@ const V: u32 = 248320;
 const MAX: u32 = 4096;
 pub(super) struct Runner<'a> {
     pub s: &'a mut DagSession,
+    live: &'a crate::live_report::LiveReporter,
     pub slab: ResidentBuffer,
     pub layout: &'a Layout,
     pub lease: &'a Lease,
@@ -40,15 +41,24 @@ pub(super) struct Runner<'a> {
     clear: super::clear::Reset,
     images: Option<Images>,
     hooks: Option<&'a mut nic::Hooks>,
+    reports: Option<[Reports; 2]>,
 }
 fn raw(xs: &[u32]) -> Vec<u8> {
     xs.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 impl Runner<'_> {
-    fn publish(&mut self, pos: usize, w: u32, count: usize) -> Result<()> {
+    fn measure(&self) -> Option<Instant> {
+        self.reports.as_ref().map(|_| Instant::now())
+    }
+
+    fn observer(&mut self) -> Option<&mut Observer> {
+        self.hooks.as_deref_mut().and_then(nic::Hooks::observer)
+    }
+
+    fn publish(&mut self, pos: usize, w: u32, count: usize, odd: bool) -> Result<()> {
         if let Some(h) = self.hooks.as_mut() {
             self.lease.verify()?;
-            h.step(self.layout, self.s, pos, w, count)?;
+            h.step(self.layout, self.s, pos, w, count, odd)?;
         }
         Ok(())
     }
@@ -132,8 +142,15 @@ impl Runner<'_> {
             &program[..count]
         };
         for (index, buf) in parts.iter().enumerate() {
+            let preparing = self.measure();
             self.lease.before_program()?;
+            if let (Some(start), Some(stats)) = (preparing, &mut self.reports) {
+                stats[usize::from(draft)].prepare += start.elapsed();
+            }
             let r = self.s.run(&buf.program)?;
+            if let Some(stats) = &mut self.reports {
+                stats[usize::from(draft)].add(&r);
+            }
             if (r.mme_patched, r.mme_skipped, r.mme_passthrough) != (0, 0, buf.physical) {
                 return Err(format!(
                     "invalid physical MME total {} vs {}",
@@ -166,7 +183,7 @@ impl Runner<'_> {
     }
     // TODO(rusty-bends-overhaul): each supplied ID indexes the full
     // embedding, and even rejected suffix rows have a valid KV position.
-    fn launch(&mut self, ids: &[u32], pos: u32, odd: bool, previous: u32) -> Result<Vec<u32>> {
+    fn launch(&mut self, ids: &[u32], pos: u32, odd: bool, previous: u32, prefill: bool) -> Result<Vec<u32>> {
         let w = u32::try_from(ids.len())?;
         if !matches!(w, 1 | 8 | 16)
             || pos > MAX - w
@@ -176,13 +193,28 @@ impl Runner<'_> {
         {
             return Err(format!("invalid cursor/extent at {pos}/{w}/{previous}").into());
         }
+        let uploading = self.measure();
         self.put("ids", ids)?;
         self.put("cursor", &[pos])?;
         if w > 1 {
             self.put("a_in", &[previous])?;
         }
+        if let (Some(start), Some(stats)) = (uploading, &mut self.reports) {
+            stats[0].upload += start.elapsed();
+        }
+        let bank = (w == 1 && self.layout.split_k0).then_some(odd);
+        if !prefill {
+            if let Some(observer) = self.observer() { observer.invalidate(bank); }
+        }
         self.part(w, odd, false, pos)?;
+        if !prefill {
+            if let Some(observer) = self.observer() { observer.sample(w, bank.unwrap_or(false)); }
+        }
+        let reading = self.measure();
         let tokens = self.get("tokens", w)?;
+        if let (Some(start), Some(stats)) = (reading, &mut self.reports) {
+            stats[0].readout += start.elapsed();
+        }
         if tokens.iter().any(|&v| v >= V) {
             return Err(format!("invalid token at {pos}/{w} {tokens:?}").into());
         }
@@ -193,7 +225,11 @@ impl Runner<'_> {
 impl Runner<'_> {
     fn next(&mut self, w: u32, odd: bool, anchor: u32) -> Result<Vec<u32>> {
         self.part(w, odd, true, 0)?;
+        let reading = self.measure();
         let next = self.get("next_ids", 16)?;
+        if let (Some(start), Some(stats)) = (reading, &mut self.reports) {
+            stats[1].readout += start.elapsed();
+        }
         if next.len() != 16 || next[0] != anchor || next.iter().any(|&id| id >= V) {
             return Err(format!("invalid drafter result: anchor {anchor}, ids {next:?}").into());
         }
@@ -287,11 +323,10 @@ pub(super) fn run(
         .read_to_end(&mut h)?;
     let tables = Coefficients::verify(H6_VERSION, &h)?;
     let gs = graphs(&load.model, &load.dc);
-    let layout = Layout::build(&gs)?;
+    let mut layout = Layout::build(&gs)?;
+    layout.split_k0 = crate::nic::options::get().observatory;
     let taps = nic::plan(&load.model, cfg.probes_file.as_deref())?;
-    if taps.is_some() != load.nic.is_some() {
-        return Err("enable Radar or Mind Reader together with a staged Direct NIC profile".into());
-    }
+    require_profile(taps.is_some(), load.nic.is_some())?;
     let extra = taps.as_ref().map_or(0, DirectPlan::hbm_bytes);
     let (config, ledger) = memory(&layout, extra)?;
     let report = super::engine::report(&layout, extra, ledger)?;
@@ -311,11 +346,16 @@ pub(super) fn run(
     if let Some(remote) = &load.remote {
         remote.inherit_queue_membership()
     }
+    // Publish in the card owner. The alias parent cannot report a worker's progress.
+    let live = crate::live_report::LiveReporter::for_active_device(&cfg.model_dir);
+    live.set_phase("loading", "opening Direct DSpine");
     let arcs = VerifiedArcs::default();
     let mut s = match &load.nic {
         Some(path) => nic::open(path, config, &lease, &arcs)?,
         None => DagSession::open_stock_sram(config)?,
     };
+    live.set_phase("loading", "preparing Direct DSpine programs");
+    super::engine::publish(&report, &live);
     let mut hooks = None;
     let work = (|| -> Result<()> {
         lease.verify()?;
@@ -353,11 +393,12 @@ pub(super) fn run(
         }
         if let Some(plan) = taps {
             lease.before_program()?;
-            hooks = Some(nic::Hooks::bind(&layout, &mut s, &arcs, slab, plan)?);
+            hooks = Some(nic::Hooks::bind(&layout, &mut s, &arcs, slab, plan, load.model.fp8_weights)?);
         }
         lease.before_program()?;
         let clear = super::clear::Reset::build(&mut s, slab, layout.bytes, layout.weight_bytes)?;
         let mut runner = Runner {
+            live: &live,
             s: &mut s,
             lease: &lease,
             slab,
@@ -366,11 +407,14 @@ pub(super) fn run(
             clear,
             images: None,
             hooks: hooks.as_mut(),
+            reports: None,
         };
         runner.verify()?;
         let act = fp8_pack::act_path_of(cfg);
         let quant = fp8_pack::cache_dir_of(cfg);
+        live.set_phase("loading", "uploading Direct DSpine weights");
         Weights {
+            live: &live,
             model: &cfg.model_dir,
             draft: &load.draft,
             act: &act,
@@ -380,19 +424,17 @@ pub(super) fn run(
         }
         .upload(runner.s, slab, &layout, &load.model, &lease)?;
         lease.before_program()?;
-        if load.remote.is_none() {
-            super::engine::publish(&report, &load.live);
-        }
+        live.set_phase("idle", "ready");
         started
             .send(Prepared {
+                profile: live.profile_handle(),
                 ledger,
                 tapped: runner.hooks.is_some(),
             })
             .map_err(|_| "Direct load cancelled")?;
         for request in requests {
             let reply = request.reply.clone();
-            if load.remote.is_none() {
-                load.live.begin_request(
+            live.begin_request(
                     request.prompt.len() as u64,
                     "Qwen3.8 Direct-SCAL",
                     if request.widths.is_empty() {
@@ -401,15 +443,13 @@ pub(super) fn run(
                         "DSpine"
                     },
                 );
-            }
             let result = runner.request(&load, host.as_mut(), request);
-            if load.remote.is_none() {
-                load.live.end_request_with(match &result {
+            if let Some(observer) = runner.observer() { observer.finish()?; }
+            live.end_request_with(match &result {
                     Ok(Event::Done(r, _)) if r.stopped_by_cancel => "cancelled",
                     Ok(Event::Done(_, _)) => "done",
                     _ => "error",
                 });
-            }
             match result {
                 Ok(event) => {
                     let _ = reply.send(Ok(event));
@@ -424,6 +464,7 @@ pub(super) fn run(
     })();
     // No command or readout may outlive any of its tensor bindings.
     let retired = hooks.map(nic::Hooks::close).transpose();
+    live.set_phase("closing", "releasing Direct DSpine");
     let close = s.close();
     if retired.is_err() || close.is_err() {
         let why = format!(
@@ -494,6 +535,10 @@ impl Runner<'_> {
         }
         if let Some(t) = self.hooks.as_mut() {
             t.begin(p.insight.clone())?
+        }
+        if let Some(observer) = self.observer() {
+            observer.begin(prompt);
+            self.reports = Some(Default::default());
         }
         if let Some(vs) = &load.vision {
             let images = if r.images.is_empty() {
@@ -585,13 +630,14 @@ impl Runner<'_> {
                         .map_err(|_| "Direct preview receiver closed")?;
                 }
             }
-            let mut votes = self.launch(&ids[..w], pos as u32, odd, previous)?;
-            if prefill && remote.is_none() {
-                load.live.prefill_progress((pos + covered) as u64);
+            let mut votes = self.launch(&ids[..w], pos as u32, odd, previous, prefill)?;
+            if prefill {
+                self.live.prefill_progress((pos + covered) as u64);
             }
             let mut committed = if prefill { covered } else { 0 };
             let mut outputs = Vec::with_capacity(w);
             if !prefill || pos + covered == prompt {
+                let reading = self.measure();
                 let first = if prefill { covered - 1 } else { 0 };
                 for i in first..covered {
                     if cancelled() {
@@ -644,6 +690,9 @@ impl Runner<'_> {
                         break;
                     }
                 }
+                if let (Some(begin), Some(stats)) = (reading, &mut self.reports) {
+                    stats[0].readout += begin.elapsed();
+                }
                 if outputs.is_empty() && report.stopped_by_cancel {
                     break;
                 }
@@ -651,7 +700,14 @@ impl Runner<'_> {
                     if !plain && committed > accept(&ids[..w], &votes)? {
                         return Err("accepted a rejected proposal".into());
                     }
-                    self.publish(pos, t, committed)?;
+                    self.publish(pos, t, committed, odd)?;
+                }
+                if let Some(stats) = &mut self.reports {
+                    let [target, draft] = std::mem::take(stats);
+                    if let Some(observer) = self.observer() {
+                        let (position, rows) = if prefill { (0, prompt as u32) } else { (pos, t) };
+                        observer.commit(start.elapsed(), position, rows, outputs.len(), 0, target, draft);
+                    }
                 }
                 let first_output = report.generated_tokens.len();
                 for item in outputs {
@@ -680,18 +736,13 @@ impl Runner<'_> {
                 if prefill {
                     let now = Instant::now();
                     report.ttft_ms = (now - start).as_secs_f64() * 1000.;
-                    if remote.is_none() {
-                        load.live.first_token(Some(report.ttft_ms), 1);
-                    }
+                    self.live.first_token(Some(report.ttft_ms), 1);
                     report.prefill_tok_s = prompt as f64 / (now - start).as_secs_f64();
                     decode = Some(now);
                     step_start = now;
                 } else {
                     report.launches += 1;
-                    if remote.is_none() {
-                        load.live
-                            .step(committed as u64, w as u64 - 1, committed as u64 - 1);
-                    }
+                    self.live.step(committed as u64, w as u64 - 1, committed as u64 - 1);
                     if !plain {
                         let a = committed - 1;
                         report.drafted += w as u64 - 1;
@@ -727,9 +778,13 @@ impl Runner<'_> {
                 // graph's greedy accept. Replace the complete handoff before
                 // running the drafter. Replay uses step parity, not position.
                 if prefill || needs_logits {
+                    let uploading = self.measure();
                     self.put("tokens", &votes)?;
                     self.put("a_out", &[previous])?;
                     self.put("cursor_out", &[pos as u32])?;
+                    if let (Some(begin), Some(stats)) = (uploading, &mut self.reports) {
+                        stats[1].upload += begin.elapsed();
+                    }
                 }
                 next = self.next(t, odd, anchor)?;
             }
@@ -756,6 +811,16 @@ impl Runner<'_> {
     }
 }
 
+// An explicitly staged, authenticated profile may stay idle for a
+// same-firmware control run. Requested taps still require an active plan.
+fn require_profile(planned: bool, profile: bool) -> Result<()> {
+    let options = crate::nic::options::get();
+    if planned != profile && (planned || options.observatory || options.any()) {
+        return Err("enable Radar, Mind Reader or Observatory together with a staged Direct NIC profile".into());
+    }
+    Ok(())
+}
+
 pub(super) fn plan(
     cfg: &crate::engine::EngineConfig,
     model: &super::ModelSpec,
@@ -764,9 +829,7 @@ pub(super) fn plan(
 ) -> Result<crate::engine::mem_report::MemReport> {
     let layout = Layout::build(&graphs(model, dc))?;
     let taps = nic::plan(model, cfg.probes_file.as_deref())?;
-    if taps.is_some() != profile {
-        return Err("enable Radar or Mind Reader together with a staged Direct NIC profile".into());
-    }
+    require_profile(taps.is_some(), profile)?;
     let extra = taps.as_ref().map_or(0, |p| p.hbm_bytes());
     super::engine::report(&layout, extra, memory(&layout, extra)?.1)
 }

@@ -375,3 +375,33 @@ fn a_worker_never_starts_with_ordinary_standard_input() {
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("Direct worker:"));
 }
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn observatory_refuses_missing_profiles_and_incompatible_modes_before_open() {
+    for (args, expected) in [
+        (vec!["--observatory", "--serve", "--q4-direct", "missing"], "Direct NIC taps require --q4-direct-nic"),
+        (vec!["--observatory-trace", "capture", "--generate", "--q3-direct", "missing"], "Direct NIC taps require --q3-direct-nic"),
+        (vec!["--observatory", "--generate"], "use --observatory before --serve"),
+        (vec!["--observatory-trace", "capture", "--serve"], "use --observatory before --serve"),
+        (vec!["--observatory", "--serve", "--model", "test=missing", "--kernels", "missing"], "Observatory requires Direct"),
+        (vec!["--observatory-trace", "capture", "--generate", "--model", "missing", "--prompt", "test", "--kernels", "missing"], "Observatory requires Direct"),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_gaudium")).args(&args).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains(expected), "{args:?} {err}");
+    }
+}
+
+#[test]
+fn observatory_report_reads_a_browser_export_without_opening_the_card() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ui/observatory/replay.json");
+    let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+        .arg("--observatory-report").arg(path).arg("20").output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let report = gaudium::json::parse_json(std::str::from_utf8(&out.stdout).unwrap()).unwrap();
+    assert_eq!(report.get("schema").unwrap().as_str(), Some("gaudium.observatory.report.v1"));
+    for run in report.get("runs").unwrap().as_array().unwrap() {
+        assert_eq!(run.get("layer_filter").unwrap().as_u64(), Some(20));
+    }
+}

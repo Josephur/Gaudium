@@ -256,7 +256,7 @@ pub fn run_routed_server(
     let options = crate::nic::options::get();
     if options.watchdog || options.recorder || options.capture_dir.is_some() || options.asks_steer()
     {
-        return Err("Direct aliases support only context radar and mind reader on the NICs".into());
+        return Err("Direct aliases support context radar, mind reader and observatory on the NICs".into());
     }
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     {

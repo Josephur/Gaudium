@@ -474,6 +474,28 @@ fn valid_windows(windows: &[u32], total: u32) -> bool {
         && windows.iter().try_fold(0u32, |acc, &n| acc.checked_add(n)) == Some(total)
 }
 
+// TODO(rusty-bends-overhaul): Each pair belongs to a single router in
+// layer order, with no intervening passthrough slots in its 64 bytes.
+fn observer_planes(storage: Span, ops: &[Work]) -> Result<Vec<Span>> {
+    let mut slots = ops.iter().filter_map(|op| match op {
+        Work::Compact { routes, .. } => Some(*routes),
+        _ => None,
+    });
+    let mut planes = Vec::with_capacity(LAYERS);
+    for _ in 0..LAYERS {
+        let w12 = slots.next().ok_or("missing W12 routes")?;
+        let w3 = slots.next().ok_or("missing W3 routes")?;
+        let offset = w12.address().checked_sub(storage.address()).ok_or("route outside storage")?;
+        let both = storage.subspan(offset, ROUTE_BYTES)?;
+        if w12 != both.subspan(0,32)? || w3 != both.subspan(32,32)? {
+            return Err("incomplete Direct route pair".into());
+        }
+        planes.push(both);
+    }
+    if slots.next().is_some() { return Err("extra Direct route pair".into()); }
+    Ok(planes)
+}
+
 /// Each group runs at one state parity. The read-only head uses the
 /// final residual and is shared by both parities. The token schedule
 /// joins both groups into one body for a row that predicts nothing, and
@@ -483,6 +505,7 @@ pub(super) struct Programs {
     body: [Vec<PreparedDag>; 2],
     head: PreparedDag,
     token: Option<[PreparedDag; 2]>,
+    pub(super) observer: Option<(ResidentBuffer, Vec<Span>)>,
 }
 
 impl Programs {
@@ -546,6 +569,7 @@ impl Programs {
         };
         // Both parities of the token program publish the same routes at the
         // same cursor, so they can share one route span and one run table.
+        let mut observer = None;
         let mut prepare = |group: usize,
                            end: usize,
                            odd: bool,
@@ -561,6 +585,13 @@ impl Programs {
             let ops = g
                 .lower_span(group, end, odd, storage.span())
                 .map_err(|e| format!("lower group {group}, odd {odd}: {e}"))?;
+            if group == 0 && end == GROUPS + 1 && crate::nic::options::get().observatory {
+                let planes = observer_planes(storage.span(), &ops)?;
+                if odd && observer.as_ref() != Some(&(storage, planes.clone())) {
+                    return Err("Direct observer route plane changed with state parity".into());
+                }
+                observer = Some((storage, planes));
+            }
             if group < GROUPS {
                 initialize_routes(storage.bytes(), |empty| {
                     session.upload(storage, empty)?;
@@ -633,6 +664,7 @@ impl Programs {
         };
         Ok(Self {
             resume_norm,
+            observer,
             body,
             head,
             token,

@@ -414,7 +414,8 @@ fn allocation(plan: &DecodePlan, cache: cache::Layout, nic_bytes: u64) -> Result
 
 impl super::Options {
     fn tap_plan(self, spec: &ModelSpec, probes: Option<&Path>, profile: bool) -> Reply<Option<DirectPlan>> {
-        if !crate::nic::options::get().any() {
+        let opt = crate::nic::options::get();
+        if !opt.any() && !opt.observatory {
             return Ok(None);
         }
         if !profile || self.schedule != Schedule::Token {
@@ -756,6 +757,9 @@ fn run(
                 &mut cache,
                 taps.as_mut(),
             );
+            if let Some(observer) = taps.as_mut().and_then(taps::Taps::observer) {
+                observer.finish()?;
+            }
             cache.end(&request.prompt, &done);
             if let Some(stats) = cache.stats() {
                 *load.stats.lock().unwrap_or_else(|e| e.into_inner()) = Some(stats);

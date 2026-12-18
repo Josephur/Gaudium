@@ -36,7 +36,7 @@ use std::{
 pub(crate) use owner::Remote;
 pub use owner::{serve_dspine_worker, serve_worker};
 type Teardown = Arc<Mutex<Option<String>>>;
-const VERSION: u64 = u64::from_le_bytes(*b"G4OWNER2");
+const VERSION: u64 = u64::from_le_bytes(*b"G4OWNER3");
 const H6: &str = "/proc/self/fd/1";
 
 fn command(profile: &Path) -> Command {
@@ -198,6 +198,7 @@ fn spawn(
         w.path(&cfg.kernels_dir)?;
         w.path(profile)?;
         w.tag(cfg.verbose as u8)?;
+        w.tag(options::get().observatory as u8)?;
         w.tag(radar as u8)?;
         w.send(options::get().radar_layer.unwrap_or(u64::MAX))?;
         w.tag(probes as u8)?;
@@ -401,6 +402,7 @@ impl Worker {
             let pos = r.generated_tokens.len();
             let tag = w.code()?;
             match tag {
+                OBSERVATION => w.observation()?,
                 PREFILL => {
                     let n = w.recv()?;
                     if n > prompt.len() as u64 {

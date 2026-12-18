@@ -11,11 +11,14 @@ communication they are idle. The engine can load this image on them (`gaudium --
 | 46 | probes | multiplies rows of probe weights with hidden-state rows (`docs/mind-reader.md`) |
 | 47 | recorder | follows the compute sync manager's launch counters, one record per launch (`docs/flight-recorder.md`) |
 | 48 | patcher | multiplies hidden-state rows with one steering direction per layer, runs the dose rule on the products and keeps each lane's dose in a control table in device memory (`docs/steering.md`) |
+| 49 | observer | reads retained Direct route slots or activation samples for the [inference observatory](../../docs/observatory.md) |
 | 68 | watchdog | counts the NaNs and infinities in rows of a step's buffer (`docs/circuit-breaker.md`) |
-| 49..67 | none | answers the runtime's start handshake and idles |
+| 50..67 | none | answers the runtime's start handshake and idles |
 
 The runtime loads one image per engine cluster, so all 24 cores get the same image; a core reads its
-ARC number and takes its role from it.
+ARC number and takes its role from it. Direct authenticates the staged scale-up
+image and leaves the scale-out slot stock. Only ARC 49 services observatory
+requests. The observer does no HBM writes and needs no extra HBM allocation.
 
 No built image is in the repository. Build it, run both checks, then hand the `.bin` to the engine.
 
@@ -29,7 +32,7 @@ No built image is in the repository. Build it, run both checks, then hand the `.
 | `fw/link.ld`, `fw/pack.py` | memory layout; the container the runtime loads (header, data-memory image, code image) |
 | `build.sh` | compiles, packs and audits the listing |
 | `check/gen_scenario.py` | writes the scenario files from an integer model of the firmware written independently of `main.c` |
-| `check/scenario_*.txt` | the six scenarios: the radar core, the probe core, the recorder core, the patcher core, the watchdog core, a core without a role |
+| `check/scenario_*.txt` | seven scenarios covering the six roles and one idle core |
 | `check/run_fwcheck.sh`, `check/ArcFwCheck.java` | runs a scenario in Ghidra's p-code emulator |
 | `check/run_simcheck.sh`, `check/gen_gdb.py` | runs the same scenario under QEMU's ARCv2 model, driven by gdb |
 
@@ -61,8 +64,8 @@ QEMU_ARC=<qemu-system-arc> ARC_GNU_BIN=<toolchain>/bin check/run_simcheck.sh che
 ```
 
 and the same for `scenario_probes.txt`, `scenario_recorder.txt`, `scenario_patcher.txt`,
-`scenario_watchdog.txt` and `scenario_idle.txt`: twelve runs, each ending in `FWCHECK PASS` /
-`SIMCHECK PASS`. With `NIC_FW_OUT` set, both scripts read the image from that directory. The Ghidra check
+`scenario_watchdog.txt`, `scenario_observer.txt` and `scenario_idle.txt`. All fourteen runs must end in
+`FWCHECK PASS` or `SIMCHECK PASS`. With `NIC_FW_OUT` set, both scripts read the image from that directory. The Ghidra check
 needs the community ARCv2 language module; QEMU needs an ARC system
 emulator (the one in the Zephyr SDK host tools was used, `-M arc-sim -cpu archs`).
 
@@ -72,6 +75,7 @@ with a channel wrap, scores with a chunk that has no summary, probe products wit
 inputs, the watchdog's counts of NaNs and infinities in either half of a word and in an odd last element, the
 patcher's products and sums of squares, every step of its dose rule (fire, ramp, hold, release, manual, off,
 a request's start), a prompt reading on either side of its threshold, every word of its control table after each update, and
+the observer's matched route slots, missing or mismatched projections, BF16 magnitudes, both single-row banks and
 every refusal (wrong role, no configuration, each argument out of range, an address outside the
 process's device memory, an odd address, a buffer across a window's end). The expected values come from
 `check/gen_scenario.py`'s own integer model, so a scenario also checks the firmware's arithmetic bit for bit.
@@ -79,7 +83,7 @@ The engine's model (`gaudium/src/nic/twin.rs`) is tested against the same files,
 compares a card's answers with that model at real shapes.
 
 Regenerate the scenarios after a layout change: `python3 check/gen_scenario.py radar > check/scenario_radar.txt`
-(and `probes`, `recorder`, `patcher`, `watchdog`, `idle`).
+(and `probes`, `recorder`, `patcher`, `watchdog`, `observer`, `idle`).
 
 ### Emulator limits
 

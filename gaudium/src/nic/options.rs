@@ -19,6 +19,8 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::verified as v;
 
+pub const OBSERVATORY_FLAG: &str = "--observatory";
+pub const TRACE_FLAG: &str = "--observatory-trace";
 pub const RADAR_FLAG: &str = "--context-radar";
 pub const RADAR_LAYER_FLAG: &str = "--context-radar-layer";
 pub const PROBES_FLAG: &str = "--mind-reader";
@@ -40,6 +42,9 @@ pub fn capture_file_name(load: u64) -> String {
 /// What the options asked for.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Options {
+    /// Direct only. Keep this separate from the graph taps in any().
+    pub observatory: bool,
+    pub trace: Option<PathBuf>,
     pub radar: bool,
     pub radar_layer: Option<u64>,
     /// The probes file of the mind reader for every model no file of its own is named for.
@@ -135,6 +140,14 @@ impl FrontOptions {
         let Some(name) = args.get(1).cloned() else {
             return Ok(false);
         };
+        if name == OBSERVATORY_FLAG {
+            if self.o.observatory {
+                return Err("choose one observatory mode".into());
+            }
+            self.o.observatory = true;
+            args.remove(1);
+            return Ok(true);
+        }
         if name == RADAR_FLAG {
             self.o.radar = true;
             args.remove(1);
@@ -145,7 +158,7 @@ impl FrontOptions {
             args.remove(1);
             return Ok(true);
         }
-        if ![RADAR_LAYER_FLAG, PROBES_FLAG, STEER_FLAG, CAPTURE_FLAG, CAPTURE_TENSORS_FLAG].contains(&name.as_str()) {
+        if ![TRACE_FLAG, RADAR_LAYER_FLAG, PROBES_FLAG, STEER_FLAG, CAPTURE_FLAG, CAPTURE_TENSORS_FLAG].contains(&name.as_str()) {
             return Ok(false);
         }
         let value = match args.get(2) {
@@ -153,6 +166,13 @@ impl FrontOptions {
             _ => return Err(format!("{name} needs a value")),
         };
         match name.as_str() {
+            TRACE_FLAG => {
+                if self.o.observatory {
+                    return Err("choose one observatory mode and one output path".into());
+                }
+                self.o.trace = Some(PathBuf::from(value));
+                self.o.observatory = true;
+            }
             RADAR_LAYER_FLAG => {
                 self.o.radar_layer = Some(
                     value
@@ -401,6 +421,19 @@ mod tests {
         let mut f = FrontOptions::default();
         while f.take_one(&mut a)? {}
         Ok((f.finish()?, a))
+    }
+
+    #[test]
+    fn observatory_only_taps_direct() {
+        let (o, rest) = take_all(v(&["gaudium", TRACE_FLAG, "out", "--generate"])).unwrap();
+        assert!(o.observatory && !o.any());
+        assert_eq!(rest, v(&["gaudium", "--generate"]));
+        assert!(take_all(v(&["gaudium", TRACE_FLAG, "a", TRACE_FLAG, "b"])).is_err());
+        assert!(take_all(v(&["gaudium", TRACE_FLAG, "--generate"])).is_err());
+        assert!(take_all(v(&["gaudium", TRACE_FLAG, "a", OBSERVATORY_FLAG])).is_err());
+        assert!(take_all(v(&["gaudium", OBSERVATORY_FLAG, TRACE_FLAG, "a"])).is_err());
+        let (o, _) = take_all(v(&["gaudium", OBSERVATORY_FLAG, "--serve"])).unwrap();
+        assert!(o.observatory && o.trace.is_none());
     }
 
     #[test]

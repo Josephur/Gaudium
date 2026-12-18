@@ -78,6 +78,7 @@ pub const ROUTES: &[Route] = &[
     route("POST", "/gaudium/engine", Admin),
     route("POST", "/gaudium/patch", Admin),
     route("GET", "/gaudium/live", Status),
+    route("GET", "/gaudium/observatory", Status),
     route("GET", "/gaudium/waterfall", Status),
     route("GET", "/gaudium/events", Status),
     route("GET", "/slots", Status),

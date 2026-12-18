@@ -291,6 +291,17 @@ fn print_usage() {
          \x20                       both images. V1 images and prefill keep V1 routing.\n\
          \x20                       With --serve, applies only to Qwen4-35B-A3B models. At least\n\
          \x20                       one must be configured. Other families keep their usual path.\n\
+         \x20 --observatory         Before --serve, publish a bounded Direct step stream to the\n\
+         \x20                       status API at /gaudium/observatory and /ui/observatory.html.\n\
+         \x20                       Use one NIC ARC for all layers. Requires the observer image in each\n\
+         \x20                       Direct profile. See docs/observatory.md. Off by default.\n\
+         \x20 --observatory-report <file|-> [layer]\n\
+         \x20                       Summarize a Direct trace, JSON export or stream page as JSON.\n\
+         \x20                       Accepts stdin (-) and an optional zero-based layer. No device.\n\
+         \x20 --observatory-trace <file>\n\
+         \x20                       Before --generate, write the same Direct records as JSON Lines to\n\
+         \x20                       a new private file. Includes routes or sampled activation peaks.\n\
+         \x20                       Requires --q3-direct-nic or the Qwen4 token plan with --q4-direct-nic.\n\
          \x20 --context-radar       Off by default. On Wave, use --nic-firmware. On Direct, use\n\
          \x20                       --q3-direct-nic or --q4-direct-nic. One NIC core keeps\n\
          \x20                       a summary of every chunk of the context (the summed keys of one\n\
@@ -1118,8 +1129,9 @@ fn print_usage() {
          \x20 --q3-nic-profile stage <nic> <dir>  Stage a guarded NIC with stock compute.\n\
          \x20 --q3-nic-profile preflight <dir>    Verify a staged profile offline.\n\
          \x20                       --q3-direct-worker is an internal socket entry point.\n\
-         \x20 --q3-direct-nic <dir> Optional staged Direct NIC profile for --context-radar\n\
-         \x20                       and --mind-reader. Otherwise uses stock NICs.\n\
+         \x20 --q3-direct-nic <dir> Staged Direct NIC profile for radar, mind reader or\n\
+         \x20                       observatory. With no taps, just verify the profile.\n\
+         \x20                       Without a profile, use stock NICs.\n\
          \x20 --q4-direct <H6>      Experimental --generate or --serve on Linux x86-64. Qwen4 BF16,\n\
          \x20                       K=0 text, one lane, --max-ctx 4096 (3968 usable tokens).\n\
          \x20                       Greedy uses the card argmax. Positive temperatures use the\n\
@@ -1146,9 +1158,10 @@ fn print_usage() {
          \x20                       Discovery only unless a tap is requested. Requires a staged\n\
          \x20                       --q4-nic-profile directory and its process-local SCAL paths.\n\
          \x20                       For active readouts use --q4-direct-plan token and put\n\
-         \x20                       --context-radar or --mind-reader <file> before --generate or\n\
-         \x20                       --serve. The probe file must fit the model. No --nic-firmware\n\
-         \x20                       or --no-comm-layer on Direct. Readouts add synchronous work.\n\
+         \x20                       the requested Direct taps before --generate or --serve.\n\
+         \x20                       Radar and mind reader add synchronous work. The observatory\n\
+         \x20                       reads asynchronously. No --nic-firmware or --no-comm-layer\n\
+         \x20                       on a standalone Direct owner.\n\
          \x20 --q4-direct-plan <name>  With --q4-direct, choose the body schedule from windowed\n\
          \x20                       (default), fused, tpc-trains, independent or token. The\n\
          \x20                       shared prediction head uses the grouped schedule, except\n\
@@ -2642,7 +2655,7 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     // Check the parsed selector too. A prompt or system message can itself
     // be spelled like a flag, so the pre-staging scan is insufficient here.
     if direct_h6.is_some() && (!direct_front || !args.first().is_some_and(|s| s == "--generate")) {
-        return Err("--q4-direct requires --generate first without global runtime options except radar and mind reader".into());
+        return Err("--q4-direct requires --generate first without global runtime options except Direct NIC taps".into());
     }
     if direct_h6.is_none() && direct_nic.is_some() {
         return Err("--q4-direct-nic requires --q4-direct".into());
@@ -2654,6 +2667,7 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
         || save_prefill.is_some()
         || resume_prefill.is_some()
         || step_prefill;
+    gaudium::observatory::validate_targets(direct_h6.is_some(), direct_nic.is_some(), q3_h6.is_some(), q3_nic.is_some())?;
     if q3_nic.is_some() && q3_h6.is_none() {
         return Err("--q3-direct-nic requires --q3-direct".into());
     }
@@ -5264,6 +5278,7 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
         switch_hold_secs,
     };
     gaudium::weight_patch::options().validate_server(&cfg.models, cfg.mock_engine.is_some(), build_cache)?;
+    gaudium::observatory::validate_targets(direct_h6.is_some(), direct_nic.is_some(), q3_h6.is_some(), q3_nic.is_some())?;
     if q3_nic.is_some() && q3_h6.is_none() {
         return Err("--q3-direct-nic requires --q3-direct".into());
     }
@@ -5300,7 +5315,7 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
             return Err("--q4-direct requires --serve first after any tap flags".into());
         }
         if !direct_front {
-            return Err("--q4-direct requires --serve without global runtime options except radar and mind reader".into());
+            return Err("--q4-direct requires --serve without global runtime options except Direct NIC taps".into());
         }
         return gaudium::server::run_direct_server(
             cfg, &serve_flags, PathBuf::from(h6), direct_nic.map(PathBuf::from),
@@ -5479,6 +5494,16 @@ fn main() {
         }
         return;
     }
+    if args.get(1).is_some_and(|a| a == "--observatory-report") {
+        match gaudium::observatory::report_file(&args[2..]) {
+            Ok(report) => println!("{report}"),
+            Err(e) => {
+                eprintln!("FAIL: {e}");
+                process::exit(2);
+            }
+        }
+        return;
+    }
     if args.get(1).is_some_and(|a| a == "--q3-nic-profile") {
         #[cfg(all(target_os = "linux",target_arch = "x86_64"))]
         let result=gaudium::engine::qwen3::direct::nic_profile(&args[2..]);
@@ -5565,7 +5590,7 @@ fn main() {
         }
         let before = args.len();
         let direct_tap = matches!(args.get(1).map(String::as_str),
-            Some("--context-radar" | "--context-radar-layer" | "--mind-reader"));
+            Some("--context-radar" | "--context-radar-layer" | "--mind-reader" | "--observatory" | "--observatory-trace"));
         match patches.take_one(&mut args).and_then(|taken| if taken { Ok(true) } else { nic_options.take_one(&mut args) }) {
             Ok(true) => {
                 if direct_tap {
@@ -5666,11 +5691,15 @@ fn main() {
         })
     {
         if !direct_front {
-            eprintln!("FAIL: Direct-SCAL requires --generate or --serve without global runtime options except radar and mind reader");
+            eprintln!("FAIL: Direct-SCAL requires --generate or --serve without global runtime options except Direct NIC taps");
             process::exit(2);
         }
         if direct_tap_args > 0 && !args.iter().any(|a| matches!(a.as_str(), "--q4-direct-nic" | "--q3-direct-nic")) {
-            eprintln!("FAIL: Direct NIC taps require --q4-direct-nic and --q4-direct-plan token");
+            if args.iter().any(|a| a == "--q4-direct") {
+                eprintln!("FAIL: Direct NIC taps require --q4-direct-nic and --q4-direct-plan token");
+            } else {
+                eprintln!("FAIL: Direct NIC taps require --q3-direct-nic");
+            }
             process::exit(2);
         }
     }
@@ -5742,6 +5771,10 @@ fn main() {
     }
     match nic_options.finish() {
         Ok(mut o) => {
+            if o.observatory && !matches!((mode, o.trace.is_some()), (Some("--serve"), false) | (Some("--generate"), true)) {
+                eprintln!("FAIL: use --observatory before --serve or --observatory-trace <file> before --generate");
+                process::exit(2);
+            }
             if o.recorder && nic_firmware.is_none() {
                 eprintln!(
                     "FAIL: {} needs {} <image> (and --no-comm-layer)",

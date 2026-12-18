@@ -170,7 +170,7 @@ impl CoreLink {
             return Err(self.fail(v::NcEvent::NcTrouble, format!("request {kind} was refused with status {status}")));
         }
         self.step(match kind {
-            fw::REQ_RADAR_CONFIG | fw::REQ_PROBE_CONFIG | fw::REQ_WD_CONFIG | fw::REQ_FR_START | fw::REQ_STEER_CONFIG => v::NcEvent::NcConfigOk,
+            fw::REQ_RADAR_CONFIG | fw::REQ_PROBE_CONFIG | fw::REQ_WD_CONFIG | fw::REQ_FR_START | fw::REQ_STEER_CONFIG | fw::REQ_OBS_CONFIG => v::NcEvent::NcConfigOk,
             _ => v::NcEvent::NcAnswer,
         });
         Ok(Ack { value: self.blk(block::ACK_VALUE), extra: self.blk(block::ACK_EXTRA) })
@@ -251,13 +251,14 @@ fn ask_of(kind: u32) -> Option<v::NcAsk> {
     match kind {
         fw::REQ_PING => Some(v::NcAsk::NcAskPing),
         fw::REQ_STOP => Some(v::NcAsk::NcAskStop),
-        fw::REQ_RADAR_CONFIG | fw::REQ_PROBE_CONFIG | fw::REQ_WD_CONFIG | fw::REQ_FR_START | fw::REQ_STEER_CONFIG => Some(v::NcAsk::NcAskConfig),
+        fw::REQ_RADAR_CONFIG | fw::REQ_PROBE_CONFIG | fw::REQ_WD_CONFIG | fw::REQ_FR_START | fw::REQ_STEER_CONFIG | fw::REQ_OBS_CONFIG => Some(v::NcAsk::NcAskConfig),
         fw::REQ_RADAR_CHUNK
         | fw::REQ_RADAR_SCORE
         | fw::REQ_PROBE_STEP
         | fw::REQ_WD_SCAN
         | fw::REQ_FR_READ
         | fw::REQ_STEER_CTL
+        | fw::REQ_OBS_STEP
         | fw::REQ_STEER_STEP => Some(v::NcAsk::NcAskWork),
         _ => None,
     }
@@ -499,7 +500,7 @@ mod tests {
     fn work_is_refused_before_a_configuration_and_unknown_requests_always() {
         let mut mem = vec![0u32; (fw::DCCM_BYTES / 4) as usize];
         let mut c = fake(&mut mem);
-        for kind in [fw::REQ_RADAR_CHUNK, fw::REQ_RADAR_SCORE, fw::REQ_PROBE_STEP, fw::REQ_WD_SCAN, fw::REQ_FR_READ, fw::REQ_STEER_CTL, fw::REQ_STEER_STEP, 99] {
+        for kind in [fw::REQ_RADAR_CHUNK, fw::REQ_RADAR_SCORE, fw::REQ_PROBE_STEP, fw::REQ_WD_SCAN, fw::REQ_FR_READ, fw::REQ_STEER_CTL, fw::REQ_STEER_STEP, fw::REQ_OBS_STEP, 99] {
             assert!(c.request(kind, [0; 4], &[], Duration::from_millis(5)).is_err());
         }
         // nothing was written, and the core is still in use

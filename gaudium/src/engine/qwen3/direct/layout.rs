@@ -26,6 +26,7 @@ pub(super) struct Field {
 
 #[derive(Default)]
 pub(super) struct Layout {
+    pub(super) split_k0: bool,
     pub(super) constants: BTreeMap<String, Feed>,
     pub(super) fields: BTreeMap<String, Field>,
     pub(super) weight_bytes: u64,
@@ -264,7 +265,21 @@ impl Views<'_> {
             .fields
             .get(n.as_deref().unwrap_or(name))
             .ok_or_else(|| Error::from(format!("absent field {name}")))?;
-        Ok(self.slab.subspan(f.offset, f.bytes)?)
+        let whole = self.slab.subspan(f.offset, f.bytes)?;
+        // TODO(rusty-bends-overhaul): Alternate only the 64 named K=0
+        // activations. All producers, consumers and taps resolve the same
+        // row of the existing T16 scratch. Never move state or weights.
+        if self.layout.split_k0 && self.t == 1 &&
+            name.strip_prefix('L').and_then(|s| s.strip_suffix("_out"))
+                .and_then(|s| s.parse::<usize>().ok()).is_some_and(|i| i < 64)
+        {
+            let row = u64::from(crate::nic::layout::OBS_STRIDE);
+            if f.offset < self.layout.state_end || f.bytes != row * 16 {
+                return Err(format!("invalid split Direct activation {name}").into());
+            }
+            return Ok(whole.subspan(u64::from(self.odd) * row, row)?);
+        }
+        Ok(whole)
     }
     pub(super) fn part(self, name: &str, n: u64) -> Result<Span> {
         self.resolve(name)?

@@ -54,7 +54,7 @@ pub(crate) fn start_dspine(
         1,
         cfg.probes_file.as_deref(),
     )?
-    .ok_or("a Direct DSpine alias needs active Radar or Mind Reader")?;
+    .ok_or("a Direct DSpine alias needs active Radar, Mind Reader or Observatory")?;
     let taps = (plan.names().query.is_some(), plan.names().hidden.is_some());
     let expected = ds::serving_plan(cfg, true)?;
     let client = Client {
@@ -322,6 +322,7 @@ impl Remote {
             return Err(bad("invalid committed block"));
         }
         let mut w = self.link()?;
+        w.observations()?;
         w.tag(BLOCK)?;
         w.send(drafted)?;
         w.ids(ids)?;
@@ -379,6 +380,7 @@ impl Remote {
                 engine.generate_cancellable(&prompt, &params, Some(&cancel), &mut |_| {})
             });
             w = self.link()?;
+            w.observations()?;
             match result {
                 Ok(r) => send_report(&mut w, &r, engine.last_vision_report())?,
                 Err(reason) if engine.is_poisoned() => {
@@ -494,6 +496,7 @@ impl Client {
         loop {
             let pos = r.generated_tokens.len();
             match w.code()? {
+                OBSERVATION => w.observation()?,
                 PREFILL => {
                     let n = w.count(prompt.len())?;
                     live.prefill_progress(n as u64);

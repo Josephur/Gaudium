@@ -167,6 +167,8 @@ variable; [`docs/mcp-proxy-https.md`](docs/mcp-proxy-https.md) covers the MCP pr
 Only one process may open the card at a time. The
 [G2CFirm guide](docs/g2cfirm.md) covers image selection, Direct-SCAL
 generation and serving, saved prompts and separate V5 qualification.
+The [inference observatory](docs/observatory.md) exposes Direct steps to agents
+and replays the same captures in a WebGL 2 viewer.
 
 ## Contributing
 

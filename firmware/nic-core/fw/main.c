@@ -918,6 +918,104 @@ static u32 steer_step(u32 rows, u32 stride, u32 lane, u32 flags, u32 *extra)
     return NICFW_OK;
 }
 
+/* Read-only Direct observer. The owner binds retained, single-assignment HBM views once.
+ * Keep a private copy so writes to PARAM cannot redirect a configured reader. */
+#define O_CFG ((volatile u32 *)WORK)
+static u32 obs_config(u32 mode, u32 layers, u32 rows)
+{
+    u32 i, lo, hi, end;
+    PB->configured = 0;
+    if (layers == 0 || layers > NICFW_OBS_LAYERS) return NICFW_REFUSED_ARG;
+    if (mode == NICFW_OBS_ROUTES) {
+        if (rows != 1) return NICFW_REFUSED_ARG;
+    } else if (mode == NICFW_OBS_DENSE) {
+        if (rows == 0 || rows > NICFW_OBS_ROWS) return NICFW_REFUSED_ARG;
+    } else return NICFW_REFUSED_ARG;
+
+    for (i = 0; i < 2u * layers; i += 2) {
+        lo = PARAM[i];
+        hi = PARAM[i+1];
+        if ((hi & NICFW_WIN_MSB_MASK) != NICFW_WIN_MSB_BITS) return NICFW_REFUSED_ARG;
+        if (mode == NICFW_OBS_ROUTES) {
+            if ((lo & 3u) || (lo & (NICFW_WIN_SPAN - 1u)) > NICFW_WIN_SPAN - 64u) return NICFW_REFUSED_ARG;
+        } else {
+            /* Each aligned 32-byte sample fits one window. Successive rows may differ. */
+            if (lo & 31u) return NICFW_REFUSED_ARG;
+            end = lo + (rows - 1u) * NICFW_OBS_STRIDE;
+            KEEP(end); /* force a register result instead of add.f 0 */
+            if (end < lo && ((hi + 1u) & NICFW_WIN_MSB_MASK) != NICFW_WIN_MSB_BITS) return NICFW_REFUSED_ARG;
+        }
+        O_CFG[3+i] = lo;
+        O_CFG[4+i] = hi;
+    }
+    O_CFG[0] = mode;
+    O_CFG[1] = layers;
+    O_CFG[2] = rows;
+    PB->configured = 1;
+    return NICFW_OK;
+}
+
+static u32 obs_step(u32 rows, u32 first, u32 *extra)
+{
+    u32 i, j, r, lo, hi, st, p, a, b, peak, word = 0, index = 0;
+    u32 mapped = 0, page = 0, mode, layers, n;
+    if (!PB->configured) return NICFW_REFUSED_STATE;
+    /* Single-row dense runs alternate between rows 0 and 1. Both rows
+     * were checked at bind time. A routed projection has no second row. */
+    if (rows == 0 || rows > O_CFG[2] || first > 1u ||
+        (first && (rows != 1u || O_CFG[2] < 2u))) return NICFW_REFUSED_ARG;
+    mode = O_CFG[0];
+    layers = O_CFG[1];
+    n = mode == NICFW_OBS_ROUTES ? 64u : 2u * NICFW_OBS_CHANNELS;
+    /* The first win_set invalidates cache lines that might contain a previous step.
+     * Only the checked row is read even when several rows share a mapping. */
+    for (i = 0; i < layers; ++i) {
+        lo = O_CFG[3+2*i];
+        hi = O_CFG[4+2*i];
+        if (first) {
+            lo += NICFW_OBS_STRIDE;
+            if (lo < NICFW_OBS_STRIDE) ++hi;
+        }
+        for (r = 0; r < rows; ++r) {
+            if (mapped != hi || page != lo >> 28) {
+                st = win_set(0, lo, hi, n);
+                if (st != NICFW_OK) return st;
+                mapped = hi;
+                page = lo >> 28;
+            }
+            p = NICFW_WIN0_BASE + (lo & (NICFW_WIN_SPAN - 1u));
+            if (mode == NICFW_OBS_ROUTES) {
+                /* Two projections of one row. Preserve router order, reject missing
+                 * counts and disagreement. Never use a device value as an address. */
+                const volatile u32 *q = (const volatile u32 *)p;
+                for (j = 0; j < 8; ++j) {
+                    a = q[j];
+                    b = q[j+8];
+                    if ((a >> 8) != 0x100u || a != b) *extra = *extra + 1u;
+                    word = (word >> 8) | (a << 24);
+                    if ((j & 3u) == 3u) RESULT[index++] = word;
+                }
+            } else {
+                /* BF16 magnitude bits sort unsigned. Inf/NaN survive the maximum.
+                 * Two adjacent (layer,row) samples per word, low half first. */
+                const volatile u16 *q = (const volatile u16 *)p;
+                peak = 0;
+                for (j = 0; j < NICFW_OBS_CHANNELS; ++j) {
+                    a = q[j] & 0x7fffu;
+                    if (a > peak) { peak = a; KEEP(peak); }
+                }
+                if (index & 1u) RESULT[index >> 1] = word | (peak << 16);
+                else word = peak;
+                ++index;
+                lo += NICFW_OBS_STRIDE;
+                if (lo < NICFW_OBS_STRIDE) ++hi;
+            }
+        }
+    }
+    if (index & 1u) RESULT[index >> 1] = word;
+    return NICFW_OK;
+}
+
 /* ---------------------------------------------------------------------------------------------
  * mailbox
  * ------------------------------------------------------------------------------------------- */
@@ -965,6 +1063,10 @@ static void serve(u32 seq)
         st = role != NICFW_ROLE_PATCHER ? NICFW_REFUSED_ROLE : steer_ctl(a0, a1, PB->req_a2, PB->req_a3, &extra);
     } else if (kind == NICFW_REQ_STEER_STEP) {
         st = role != NICFW_ROLE_PATCHER ? NICFW_REFUSED_ROLE : steer_step(a0, a1, PB->req_a2, PB->req_a3, &extra);
+    } else if (kind == NICFW_REQ_OBS_CONFIG) {
+        st = role != NICFW_ROLE_OBSERVER ? NICFW_REFUSED_ROLE : obs_config(a0, a1, PB->req_a2);
+    } else if (kind == NICFW_REQ_OBS_STEP) {
+        st = role != NICFW_ROLE_OBSERVER ? NICFW_REFUSED_ROLE : obs_step(a0, a1, &extra);
     } else {
         st = NICFW_REFUSED_KIND;
     }
@@ -993,6 +1095,7 @@ int main(void)
              : arc == NICFW_ARC_WATCHDOG ? NICFW_ROLE_WATCHDOG
              : arc == NICFW_ARC_RECORDER ? NICFW_ROLE_RECORDER
              : arc == NICFW_ARC_PATCHER ? NICFW_ROLE_PATCHER
+             : arc == NICFW_ARC_OBSERVER ? NICFW_ROLE_OBSERVER
              : NICFW_ROLE_IDLE;
     PB->configured = 0;
     PB->saturated = 0;

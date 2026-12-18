@@ -40,6 +40,17 @@ pub const REQ_STEER_CONFIG: u32 = 64;
 pub const REQ_STEER_CTL: u32 = 65;
 pub const REQ_STEER_STEP: u32 = 66;
 
+pub const ARC_OBSERVER: u32 = 49;
+pub const ROLE_OBSERVER: u32 = 6;
+pub const REQ_OBS_CONFIG: u32 = 80;
+pub const REQ_OBS_STEP: u32 = 81;
+pub const OBS_ROUTES: u32 = 1;
+pub const OBS_DENSE: u32 = 2;
+pub const OBS_LAYERS: u32 = 64;
+pub const OBS_ROWS: u32 = 16;
+pub const OBS_STRIDE: u32 = 10240;
+pub const OBS_CHANNELS: u32 = 16;
+
 pub const OK: u32 = 0;
 pub const REFUSED_ARG: u32 = 1;
 pub const REFUSED_KIND: u32 = 3;
@@ -316,6 +327,16 @@ mod tests {
             ("NICFW_FRS_FIRST", FRS_FIRST as u64),
             ("NICFW_FRS_COUNT", FRS_COUNT as u64),
             ("NICFW_FRS_PASSES", FRS_PASSES as u64),
+            ("NICFW_ARC_OBSERVER", ARC_OBSERVER as u64),
+            ("NICFW_ROLE_OBSERVER", ROLE_OBSERVER as u64),
+            ("NICFW_REQ_OBS_CONFIG", REQ_OBS_CONFIG as u64),
+            ("NICFW_REQ_OBS_STEP", REQ_OBS_STEP as u64),
+            ("NICFW_OBS_ROUTES", OBS_ROUTES as u64),
+            ("NICFW_OBS_DENSE", OBS_DENSE as u64),
+            ("NICFW_OBS_LAYERS", OBS_LAYERS as u64),
+            ("NICFW_OBS_ROWS", OBS_ROWS as u64),
+            ("NICFW_OBS_STRIDE", OBS_STRIDE as u64),
+            ("NICFW_OBS_CHANNELS", OBS_CHANNELS as u64),
             ("NICFW_ARC_PATCHER", ARC_PATCHER as u64),
             ("NICFW_ROLE_PATCHER", ROLE_PATCHER as u64),
             ("NICFW_REQ_STEER_CONFIG", REQ_STEER_CONFIG as u64),

@@ -59,6 +59,42 @@ fn slab_owns_all_views_in_both_precisions() {
         let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)
             .unwrap()
             .backing();
+        let planes = nic::observer_planes(&l, slab).unwrap();
+        assert_eq!(planes.len(), 64);
+        for (t, g) in &gs {
+            let mut seen = [false; 64];
+            for node in g.node_io_views() {
+                for tensor in &node.outputs {
+                    for (i, p) in planes.iter().enumerate() {
+                        if tensor.name == format!("L{i}_out") {
+                            assert!(!seen[i]);
+                            seen[i] = true;
+                            assert_eq!(tensor.bytes, 10240 * u64::from(*t));
+                            for odd in [false, true] {
+                                assert_eq!(l.bind(slab, *t, odd).unwrap().tensor(tensor).unwrap(),
+                                    p.subspan(0, tensor.bytes).unwrap());
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(seen.iter().all(|x| *x));
+        }
+        l.split_k0 = true;
+        for (t, g) in &gs {
+            for odd in [false, true] {
+                let view = l.bind(slab, *t, odd).unwrap();
+                let shift = if *t == 1 && odd { 10240 } else { 0 };
+                for node in g.node_io_views() {
+                    for v in node.inputs.iter().chain(&node.outputs) {
+                        if let Some(i) = v.name.strip_prefix('L').and_then(|n| n.strip_suffix("_out"))
+                            .and_then(|n| n.parse::<usize>().ok()) {
+                            assert_eq!(view.tensor(v).unwrap(), planes[i].subspan(shift,v.bytes).unwrap());
+                        }
+                    }
+                }
+            }
+        }
         assert!(l.bind(slab, 2, false).is_err());
         assert!(l
             .bind(slab.subspan(0, l.bytes - 128).unwrap(), 8, true)
@@ -90,7 +126,8 @@ fn authenticated_lowering_for_both_precisions_and_image_handoffs() -> Result<()>
     for fp8 in [false, true] {
         let (s, d) = model(fp8);
         let gs = graphs(&s, &d);
-        let l = layout::Layout::build(&gs)?;
+        let mut l = layout::Layout::build(&gs)?;
+        l.split_k0 = true;
         let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
         let mut lib = step::Library::new();
         for (t, g) in gs {

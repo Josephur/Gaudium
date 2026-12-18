@@ -50,6 +50,7 @@ impl Profile {
         let nic_bytes = read(nic_path, fw::IMAGE_BYTES as usize)?;
         check_image(&nic_bytes)?;
         let nic = Release::identify(sha256(&nic_bytes))?;
+        nic.check_requested()?;
         let hash = sha256(&mme_bytes);
         let mme = [MmeImage::Reports, MmeImage::Compact, MmeImage::SramB]
             .into_iter()
@@ -97,7 +98,7 @@ impl Profile {
         let count = Cell::new(0);
         let active = Cell::new(0);
         // SAFETY: A fresh leased process selected a pinned, private full-SRAM
-        // deployment. Both admitted NIC releases poll their own mailbox until
+        // deployment. All admitted NIC releases poll their own mailbox until
         // commanded. Discovery reads only the prefix. The session owner
         // retires any opted-in taps before close, including on unwind.
         let session = unsafe {
@@ -238,7 +239,7 @@ mod tests {
 
     #[test]
     fn release_pins_constrain_the_cluster_and_each_discovery_field() -> Result<()> {
-        for release in [Release::RadarProbes, Release::FiveRoles] {
+        for release in [Release::RadarProbes, Release::FiveRoles, Release::Observer] {
             let mut hash = release.hash()?;
             assert_eq!(Release::identify(hash)?, release);
             hash[31] ^= 1;
@@ -279,7 +280,7 @@ mod tests {
 
     #[test]
     fn both_observations_must_be_clean_and_consistent() -> Result<()> {
-        for release in [Release::RadarProbes, Release::FiveRoles] {
+        for release in [Release::RadarProbes, Release::FiveRoles, Release::Observer] {
             let mut active = Vec::new();
             for arc in 45..=68 {
                 let role = release.role(arc)?;
@@ -310,8 +311,12 @@ mod tests {
                 }
             }
             let mut expected = vec![(45, 1), (46, 2)];
-            if release == Release::FiveRoles {
-                expected.extend([(47, 4), (48, 5), (68, 3)]);
+            if release != Release::RadarProbes {
+                expected.extend([(47, 4), (48, 5)]);
+                if release == Release::Observer {
+                    expected.push((49, 6));
+                }
+                expected.push((68, 3));
             }
             assert_eq!(active, expected);
             assert!(release.role(44).is_err() && release.role(69).is_err());

@@ -1,0 +1,350 @@
+# Direct inference observatory
+
+Use the same capture to find a slow step from an agent, inspect its expert
+IDs or activation samples in the browser, and compare two runs. The collector
+is opt-in. The reader needs no device, SDK session or card lease.
+
+## Start with the bundled captures
+
+Build the usual Rust binary and run this from the repository root.
+
+```sh
+gaudium --observatory-report ui/observatory/replay.json 20
+```
+
+Open `/ui/observatory.html` or choose **Observatory** in the chat
+sidebar. Both pages share the same `ui/` folder. The server uses
+`--ui-dir`, then `GAUDIUM_UI_DIR`, then a `ui/` directory in its working
+directory. It reads the files on each request. Edit or replace the served
+assets and refresh the tab. This needs no binary rebuild or server restart.
+
+Live collection is built into `gaudium` and **off by default**. Pass
+`--observatory` before `--serve` to enable it with a supported Direct
+profile. With collection off, the viewer can still open traces and
+replays. The agent endpoint returns `enabled: false` and no records.
+
+The viewer opens the bundled card captures and checks for a live stream
+on that server. The source menu lets you switch back to the replays.
+Pick a run from the model menu.
+`moe-replay` shows steady routed decode, `dense-replay` shows speculative
+rows and `moe-spikes` shows three long steps. All three ran on one Gaudi 2.
+
+* **Token flow** shows a sheet per decoder layer. Select one with the mouse
+  or the up and down arrows. On a routed step the matrix maps expert ID
+  `16 × row + column` to the corresponding cell. Hover for the count in the
+  selected layer across this window. The eight buttons preserve slot order.
+  On a dense step, select a row and layer in the heat map. Dim columns show
+  the uncommitted suffix. Color encodes the logarithm of the sampled peak.
+* **Gaudi 2** groups the device resources logically. The NIC beacon identifies
+  the collector. Choose a resource to see the available program-level evidence.
+  Physical positions, bus traffic and execution times cannot be read from
+  the drawing. The flowing lights use illustrative paths and speeds.
+* **Analyze** pauses the window. Inspect the wall-time split, median and
+  nearest-rank p95. Toggle the step number for host totals. Select a slow
+  step to move the playhead to its sample. An amber bar flags an unavailable
+  sample or a gap. On very long windows the plot preserves each pixel
+  column's maximum. Scrubbing still selects individual records.
+* Drag to orbit, pinch or scroll to zoom, press **R** to reset, **F** for
+  fullscreen and **Space** to pause. Left and right move one step. **Recorded**
+  uses the measured intervals and can advance multiple steps per display refresh.
+  The renderer button shows the active device, drawing size, frame rate and
+  quality settings. WebGL 2 uses instancing, cached geometry and bloom, a
+  bounded number of frames in flight and adaptive resolution. The browser
+  chooses the actual GPU or software driver. Without WebGL 2 the viewer uses
+  Canvas 2D. Reduced motion starts replays paused.
+* **Export** saves the selected run in the current window. Open or drop JSON
+  and JSON Lines files locally. The viewer does not upload files. The live
+  browser history retains 512 records across runs. A paused follower resumes
+  from its last server cursor. Replaying a live snapshot detaches it.
+  On connection the viewer opens at the latest step. It then paces each
+  batch at recorded readout times with up to 350 ms of playback buffering.
+  Reduced motion goes straight to the newest step. Every received frame
+  remains available to scrub within the history limit.
+
+## Capture on one card
+
+Both supported targets use Direct-SCAL with one lane and a 4096-position
+allocation. Use the [Direct setup and lease rules](g2cfirm.md). The
+observatory requires the observer release of the
+[Gaudium NIC firmware](../firmware/nic-core/README.md). Its full SHA-256 is
+`33ba639103de244b938a6d4ec81a0fa372cbd0ae325bbebe19c9fdc84def3130`.
+The engine still accepts the older pinned images for their existing features.
+Restage the profile before requesting the observer. Leave the installed
+firmware untouched.
+
+Set `NIC` to the checked image and `H6` to the verified coefficient source.
+Stage each required profile in its own new private absolute directory.
+For Qwen4, `MME` must be the pinned Reports image. Direct DSpine uses stock
+compute firmware. The setup and preflight commands run off the card.
+
+```sh
+direct_profile() (
+    profile=$1
+    shift
+    unset HABANA_SCAL_DEBUG_BIN_PATH
+    export HABANA_SHIM_DISABLE=1
+    export HABANA_SCAL_BIN_PATH="$profile/images"
+    export SCAL_CFG_OVERRIDE_PATH="$profile/config.json"
+    "$@"
+)
+
+gaudium --q4-nic-profile stage "$MME" "$NIC" "$Q4_PROFILE"
+direct_profile "$Q4_PROFILE" gaudium --q4-nic-profile preflight "$Q4_PROFILE"
+
+gaudium --q3-nic-profile stage "$NIC" "$DS_PROFILE"
+direct_profile "$DS_PROFILE" gaudium --q3-nic-profile preflight "$DS_PROFILE"
+```
+
+Run **one** of the following in an exclusive card lease. Keep the lease
+and the private profile until the owner has drained and closed. Set the
+model and kernel paths to the matching Direct assets. Place the capture
+flag before the mode. A trace path must be new. The engine creates the
+file with owner-only permissions.
+
+```sh
+direct_profile "$Q4_PROFILE" gaudium --observatory-trace "$TRACE" --generate \
+  --model "$Q4_MODEL" --kernels "$KERNELS" --precision bf16 --max-ctx 4096 \
+  --q4-direct "$H6" --q4-direct-g2r1 reports --q4-direct-plan token \
+  --q4-direct-nic "$Q4_PROFILE" --prompt 'Explain merge sort.' \
+  --chat --no-think --temperature 0 --max-new 128
+```
+
+```sh
+direct_profile "$DS_PROFILE" gaudium --observatory --serve \
+  --model "dense=$DS_MODEL" --draft-model "dense=$DSPINE" --draft-k 15 \
+  --kernels "$KERNELS" --precision dense=bf16 --max-ctx 4096 --parallel 1 \
+  --q3-direct "$H6" --q3-direct-nic "$DS_PROFILE" --no-vision \
+  --ui-dir "$UI" --host 127.0.0.1 --port "$PORT"
+```
+
+Either target supports both modes. For [mixed servers](g2cfirm.md), give
+each Direct alias its matching staged profile and use `--observatory` before
+`--serve`. Only Direct workers publish these frames. The parent serves
+the stream while workers forward completed observations over their existing
+private link. Leave the profile environment to the worker. A standalone
+Direct server needs the process-local profile paths shown above.
+
+Capture applies to **all Direct requests in the process**. It does not
+depend on a client asking for insights. The status API follows the server's
+authentication policy. Restrict access to trusted operators, especially on
+a shared server. The records omit prompt text, token IDs, logits, raw
+activation vectors and addresses. Lengths, timings, expert IDs and activation
+statistics remain sensitive. Keep traces private. Only the small bundled
+captures from a synthetic workload are intended for distribution.
+
+## Agent interface
+
+`GET /gaudium/observatory` returns JSON with `Cache-Control: no-store`.
+Read the newest page for a quick diagnosis. For a complete capture, save
+the initial `stream` and `latest` before starting a request. Poll with that
+stream and the previous `next` as `since`. Catch up while `next < latest`.
+The reader never opens the card. In the examples `BASE` is the server
+origin and `AUTH` is the appropriate authorization header.
+
+```sh
+curl -fsS -H "$AUTH" "$BASE/gaudium/observatory?view=report&run=latest&limit=256"
+curl -fsS -H "$AUTH" "$BASE/gaudium/observatory?stream=$STREAM&since=$CURSOR&limit=256"
+curl -fsS -H "$AUTH" "$BASE/gaudium/observatory?run=$RUN&limit=256" |
+  gaudium --observatory-report - 20
+gaudium --observatory-report "$TRACE"
+```
+
+| Parameter | Behavior |
+|---|---|
+| `view` | `frames` by default, or `report` for an on-demand reduction |
+| `limit` | Records scanned, 1 to 256, default 128 |
+| `since` | Exclusive unsigned cursor. Omit for the newest page. `0` starts at the oldest retained record and reports any expired prefix. |
+| `stream` | Send the last stream ID with the cursor. A changed stream or future cursor resets to a new newest page. |
+| `run` | Optional exact run ID or `latest` for the last run in **this page**. Applied after pagination. Unmatched records still advance the cursor. |
+| `layer` | Report only. A zero-based index in each selected run. Use `run` to select a dense model for layers 40 through 63 in a mixed window. |
+
+Both views include `enabled`, `stream`, `capacity`, `latest`, `next`, `lost`
+and `reset`. A restart invalidates a previous cursor. A slow reader can
+miss `lost` records from the fixed 256-record ring. Count that separately
+from producer drops. `enabled: false` means the server was started without
+the feature. A page can have no matches, even when the cursor advances.
+For continuous analysis, page unfiltered frames, group by `run`, and
+deduplicate by `(run, step)`. Switching alias workers does not reset the
+parent's cursor. Keep client-side snapshots bounded.
+
+### Frame format
+
+The envelope and each frame carry `schema = gaudium.observatory.v1`.
+A CLI trace is one frame per line. The viewer also accepts a frame, an
+array or a `frames` envelope. File readers accept up to 4,096 frames and
+32 MiB. Slice longer files at line boundaries. Captures are ordered per
+run. Step zero is aggregate prefill and includes the first prediction.
+The decode axis starts at one. A window may start partway through a run.
+
+| Field | Meaning |
+|---|---|
+| `run`, `step`, `phase` | Opaque request identifier, step number and `prefill` or `decode` |
+| `backend`, `model`, `precision`, `layers` | Direct target and weight precision. See the model details below. |
+| `prompt`, `reused` | Prompt length and positions reused by the owner |
+| `position`, `rows`, `committed` | First input position, program width and committed predictions. Prefill reports uncached prompt length and one prediction. Dense speculative suffixes can be rejected. |
+| `wall_us`, `elapsed_us`, `ttft_us` | Monotonic host intervals. Time since the previous prediction readout, time since request start and time to first readout. The first wall interval equals TTFT. |
+| `target` and `draft` | Per-step sums of `runs`, `submit_us`, `doorbell_ns`, `increments`, `patched`, `skipped` and `passthrough`. The last three count descriptors per reporting MME ARC. |
+| `host` | Optional disjoint decode measurements outside submissions. `prepare_us` covers lease checks and Qwen4 position-dependent embedding work. `upload_us` covers input staging calls. `readout_us` covers token or candidate reads and selection, including logits and host selection when applicable. |
+| `arc`, `sample_us`, `arc_ticks` | Collector ID, asynchronous worker request through readback, and raw uncalibrated ARC ticks. No extra wall time should be added for this overlap. |
+| `sample`, `dropped` | Sample status and cumulative producer record loss in this run |
+| `routes` | Qwen4 only, `[40][8]` unsigned expert IDs in retained projection order. Present for `ok` decode steps only. |
+| `channels`, `bf16_peaks` | Dense only, 16 channels and `[64][rows]` unsigned BF16 magnitude bits. Present for `ok` decode steps only. |
+
+One completed drain precedes each sample. `prefill` has no layer sample.
+`late` means a buffer could have been reused, `busy` means the read could
+not be queued, `invalid` means the payload failed checks, and `fault`
+means the collector could not complete its command. An unavailable sample
+has no layer payload. Keep its timing record. Gaps in step numbers indicate
+missing records. Never fill gaps by repeating a previous sample.
+
+### Report format
+
+`gaudium.observatory.report.v1` returns `runs` in encounter order. Each
+run contains the window bounds, status counts, missing steps, cumulative
+drops, TTFT, committed decode tokens, tokens per step, decode throughput,
+wall p50 and p95, median NIC interval, totals, the largest wall-time bucket
+and up to five slowest steps. The optional layer selects just the routing
+or activation statistics. Timings remain whole-step measurements.
+
+* `decode_tok_s` divides captured committed decode tokens by captured
+  decode wall time. `recorded_e2e_tok_s` includes the first prediction
+  and is available only from prefill through a contiguous prefix. It can
+  describe an in-flight run. HTTP queueing, transport and final flush are
+  outside that clock.
+* `totals_us` partitions wall time into target submission, draft submission
+  and the remainder. The draft is charged to the step that consumes it.
+  Each submit-to-drain interval includes waits. Doorbell time is nested.
+  `host_us` subdivides time outside submissions into `prepare`, `upload`,
+  `readout` and `remaining`. The remainder includes dispatch overhead,
+  output delivery and any other work or waits. Missing measurements or
+  inconsistent subtractions return `null`.
+* `routing` counts distinct layer and expert pairs, the most frequent
+  pairs and reuse across consecutive valid steps. A selected layer adds
+  the 256-entry `counts_by_expert` histogram. There is no reuse comparison
+  across a gap. IDs reveal routing, without router scores, weights or
+  shared-expert gate values.
+* `activation` separates committed from uncommitted samples and counts
+  nonfinite results for both. Its largest finite committed peak includes
+  step, layer and zero-based row. Each cell samples only the **first 16**
+  channels of the layer output. Decode finite values by placing the bits
+  in the high half of a float32 word. Values at or above `0x7f80` flag
+  a nonfinite channel. A clean sample cannot certify every channel.
+
+The queue and host counters cannot establish physical MME or TPC busy
+time, execution overlap, zero-engine bubbles, stalls, active HBM bytes
+or achieved bandwidth. `physical_activity` and `hbm_bytes` stay `null`.
+That requires independently calibrated device events with matching run
+and dispatch identities. See [the physical event request](https://github.com/Josephur/G2CFirm/issues/14).
+
+
+## Collection and ownership
+
+The feature assigns **one** scale-up NIC ARC, physical ID 49. It uses
+the existing Direct session, without allocating extra HBM or adding
+instructions to the compute program. A host thread owns the mailbox,
+checks responses and serializes frames. Serving, report reduction and
+rendering run on the host or in the client. The browser never controls
+the NIC. The other NIC services are independent opt-ins.
+
+1. Verify the pinned profile, image digest, live identity, role and
+   mailbox before issuing commands. Resolve every layer from the owning
+   program. Check allocation ownership, length, alignment, disjointness
+   and each sampled range against the address window. The NIC reads
+   completed HBM rows and returns packed results in its own DCCM.
+2. For Qwen4-35B-A3B, use the one-token Reports plan. For each layer
+   check both compact projection lists for agreement before packing
+   eight unique slot IDs. Reject the entire sample on a bad pair. These
+   retained lists do not preserve scores. A union of several tokens'
+   experts would lose the per-token assignment.
+3. For Qwen3.8-27B, read one BF16 magnitude per row per layer, preserving
+   nonfinite indications. With collection enabled, a one-row program
+   alternates between two rows of its existing 16-row output allocation.
+   Both the producers and all consumers use the matching binding. An
+   eight- or sixteen-row program owns the whole range.
+4. After the normal target drain, enqueue a read without waiting. Before
+   the next overwrite, advance the affected row generation. Accept a
+   response only if the generation stayed current through acknowledgment.
+   A bounded 16-message queue favors inference when the collector falls
+   behind. A saturated producer preserves the last step number and loss
+   count. Flush at the request boundary and join before releasing the
+   session. A trace file on slow storage can increase the final flush time.
+
+See the [firmware checks](../firmware/nic-core/README.md), the
+[retained row reader](../gaudium/src/engine/insight/direct/observer.rs)
+and the [report reducer](../gaudium/src/observatory/report.rs).
+
+## Single-card controls
+
+Tier A measurements on one Gaudi 2 HL-225. Each pair used the same
+release binary, staged firmware and input with collection off and on.
+The client polled the frames endpoint every 50 ms in both arms. One
+lane, context allocation 4096, no prompt reuse, greedy chat, thinking
+off, seed 42, 160 generated tokens. The first request warmed the model.
+Each entry is a median over the following four requests. Rates use
+159 tokens after the first readout for decode and all 160 for the
+prompt-plus-decode wall rate, excluding HTTP transport. These short
+runs measure collection cost on this workload. They do not establish a
+general performance guarantee.
+
+| Direct target | Capture | Decode tok/s | Wall tok/s | ms/step | AL | TTFT ms | Prefill tok/s | HBM plan GiB |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Qwen4-35B-A3B | Off | 147.315 | 113.307 | 6.788 | 1.000 | 332.715 | 141.262 | 65.61 |
+| Qwen4-35B-A3B | On | 147.185 | 113.139 | 6.794 | 1.000 | 333.910 | 140.757 | 65.61 |
+| Qwen3.8-27B | Off | 172.226 | 156.739 | 32.972 | 5.679 | 97.605 | 368.834 | 56.33 |
+| Qwen3.8-27B | On | 172.190 | 156.707 | 32.979 | 5.679 | 97.615 | 368.796 | 56.33 |
+
+Both targets used BF16 weights, head and KV with FP32 recurrent state.
+Qwen4 used BF16 experts, K=0, a 47-token prompt and 1,024 planned buffers.
+Qwen3.8 used a 36-token prompt, a BF16 DSpine drafter with K=15 after
+K=0 warmup and 3,020 planned buffers. The user message was “Give a short
+Python implementation of a topological sort with a cycle check, including
+one test and an explanation of complexity.”
+
+* All five response messages per target matched their controls by hash.
+  All 795 routed steps and 271 dense steps, including warmup, had valid
+  observations. There were no dropped frames or changes in the reset counter.
+  Median decode throughput changed by −0.088% and −0.021% respectively.
+* In warm Qwen4 frames the median target submission took 6.675 ms,
+  time outside submissions 0.117 ms and asynchronous collection 0.162 ms.
+  For dense decode the corresponding medians were 29.011 ms target,
+  3.725 ms draft, 0.184 ms outside and 1.824 ms collection. Medians are
+  calculated independently. Physical engine timing and achieved HBM GB/s
+  were unavailable in both arms.
+* Separate 192-token greedy CLI checks matched token IDs between dense
+  K=0, K=7 and K=15 within BF16, and between K=0 and K=15 within FP8.
+  Matching by position and layer also gave identical sampled peak bits
+  across all 12,224 committed cells per comparison. FP8 used the matching
+  FP8 draft path, BF16 head and KV, and FP32 recurrent state.
+* The bundled CLI replays use a different prompt from the server controls.
+  Compare `moe-replay` with `moe-spikes`. All 61,120 route IDs match
+  exactly across the two captures. In the latter run, step 107 took
+  55.395 ms with 6.672 ms in target submission and 48.723 ms outside
+  submissions. Investigate the latter interval first. That capture
+  predates the detailed host timers and cannot identify the exact cause.
+
+## Verify rendering
+
+From the repository root, run the mock server browser checks with a
+matching local model directory. No device or firmware is needed.
+
+```sh
+node ui/e2e/run.mjs --gaudium "$BINARY" --model-dir "$DS_MODEL" --webgl
+```
+
+The optional `--webgl` check leaves graphics enabled and requires
+WebGL 2. It reports the renderer string, drawing size, retired frames per
+second and maximum outstanding fences for token flow, orbit, Gaudi 2 and
+dense playback. It uses a 1920 × 1080 viewport at recorded replay speed.
+The drawing size covers the 3D scene and adapts to load. The test checks
+progress, fence retirement, API errors, the three-frame bound and the
+paused playhead. Completion rate depends on the renderer and does not
+measure physical monitor scanout. Check the reported driver before
+attributing results to hardware.
+
+The scene uses one instanced pass for the plates, caches the glow and
+reflections, and animates particles with shaders. Camera changes rebuild
+the cache. If the driver falls behind, the playhead and animation keep
+moving while the inspector and its highlighted sample update together
+at a lower rate. Pause or scrub to read an individual step. The scene
+stops animating while hidden and freezes on the last live observation
+when no new samples arrive. Dragging and zooming remain available.

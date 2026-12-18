@@ -43,6 +43,7 @@ impl Remote {
     }
     fn deliver(&self, id: i32, tap: Option<&InsightTap>) -> io::Result<bool> {
         let mut w = self.link()?;
+        w.observations()?;
         if let Some(tap) = tap {
             w.frames(tap)?;
         }
@@ -105,6 +106,7 @@ impl Remote {
                 return Err(e);
             }
             w = self.link()?;
+            w.observations()?;
             match result {
                 Ok(r) => {
                     w.tag(DONE)?;
@@ -163,10 +165,12 @@ fn run(ds: bool) -> io::Result<()> {
     let kernels = w.recv_path()?;
     let profile = w.recv_path()?;
     let verbose = w.flag()?;
+    let observatory = w.flag()?;
     let radar = w.flag()?;
     let layer = w.recv()?;
     let probes_file = w.flag()?.then(|| w.recv_path()).transpose()?;
     options::configure(options::Options {
+        observatory,
         radar,
         radar_layer: (radar && layer != u64::MAX).then_some(layer),
         probes_file,

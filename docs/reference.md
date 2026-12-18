@@ -286,6 +286,17 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         both images. V1 images and prefill keep V1 routing.
                         With --serve, applies only to Qwen4-35B-A3B models. At least
                         one must be configured. Other families keep their usual path.
+  --observatory         Before --serve, publish a bounded Direct step stream to the
+                        status API at /gaudium/observatory and /ui/observatory.html.
+                        Use one NIC ARC for all layers. Requires the observer image in each
+                        Direct profile. See docs/observatory.md. Off by default.
+  --observatory-report <file|-> [layer]
+                        Summarize a Direct trace, JSON export or stream page as JSON.
+                        Accepts stdin (-) and an optional zero-based layer. No device.
+  --observatory-trace <file>
+                        Before --generate, write the same Direct records as JSON Lines to
+                        a new private file. Includes routes or sampled activation peaks.
+                        Requires --q3-direct-nic or the Qwen4 token plan with --q4-direct-nic.
   --context-radar       Off by default. On Wave, use --nic-firmware. On Direct, use
                         --q3-direct-nic or --q4-direct-nic. One NIC core keeps
                         a summary of every chunk of the context (the summed keys of one
@@ -1113,8 +1124,9 @@ Generate options:
   --q3-nic-profile stage <nic> <dir>  Stage a guarded NIC with stock compute.
   --q3-nic-profile preflight <dir>    Verify a staged profile offline.
                         --q3-direct-worker is an internal socket entry point.
-  --q3-direct-nic <dir> Optional staged Direct NIC profile for --context-radar
-                        and --mind-reader. Otherwise uses stock NICs.
+  --q3-direct-nic <dir> Staged Direct NIC profile for radar, mind reader or
+                        observatory. With no taps, just verify the profile.
+                        Without a profile, use stock NICs.
   --q4-direct <H6>      Experimental --generate or --serve on Linux x86-64. Qwen4 BF16,
                         K=0 text, one lane, --max-ctx 4096 (3968 usable tokens).
                         Greedy uses the card argmax. Positive temperatures use the
@@ -1141,9 +1153,10 @@ Generate options:
                         Discovery only unless a tap is requested. Requires a staged
                         --q4-nic-profile directory and its process-local SCAL paths.
                         For active readouts use --q4-direct-plan token and put
-                        --context-radar or --mind-reader <file> before --generate or
-                        --serve. The probe file must fit the model. No --nic-firmware
-                        or --no-comm-layer on Direct. Readouts add synchronous work.
+                        the requested Direct taps before --generate or --serve.
+                        Radar and mind reader add synchronous work. The observatory
+                        reads asynchronously. No --nic-firmware or --no-comm-layer
+                        on a standalone Direct owner.
   --q4-direct-plan <name>  With --q4-direct, choose the body schedule from windowed
                         (default), fused, tpc-trains, independent or token. The
                         shared prediction head uses the grouped schedule, except

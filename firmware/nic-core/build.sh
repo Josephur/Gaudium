@@ -56,6 +56,8 @@ DIS="$OUT/$NAME.plain.dis"
 # atomics, floating point, 64-bit pairs, vector forms, the multiply-accumulate family, zero-overhead loops,
 # and the forms Ghidra's ARCv2 module emulates wrongly (README "Emulator limits")
 if grep -E "\s(llock|scond|ex|fadd|fsub|fmul|fdiv|fsmadd|ldd\.di|std|ldd|vadd2|vsub2|dmpy[a-z]*|qmpy[a-z]*|mac[a-z]*|dmac[a-z]*|lp|lp[a-z]+|mpy_s|mpyw_s|mpyuw_s|sub3|sub3_s|btst_s|xbfu|xbfu\.f|ld[bh]_s\.x|lsr\.f|asr\.f|asl\.f|min|max|abs|abs_s|min\.f|max\.f)\s" "$DIS"; then echo "FAIL: forbidden instruction"; exit 1; fi
+# Ghidra cannot write the discard operand of a flag-only addition.
+if grep -P "\tadd\.f\s+0," "$DIS"; then echo "FAIL: flag-only add"; exit 1; fi
 # a 16-bit shift by a register count (the checks run asr_s r,r,r as a logical shift)
 if grep -P "\tasr_s\tr[0-9]+,r[0-9]+,r[0-9]+" "$DIS"; then echo "FAIL: 16-bit arithmetic shift by a register"; exit 1; fi
 # no conditionally executed instruction in a delay slot, and no delay slots at all

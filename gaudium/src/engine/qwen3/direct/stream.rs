@@ -96,6 +96,7 @@ fn encode(clones: impl Iterator<Item = f32>) -> Result<Vec<u8>> {
 }
 
 pub(super) struct Weights<'a> {
+    pub live: &'a crate::live_report::LiveReporter,
     pub model: &'a Path,
     pub draft: &'a Path,
     pub act: &'a Path,
@@ -104,6 +105,8 @@ pub(super) struct Weights<'a> {
     pub verbose: bool,
 }
 struct Uploader<'a> {
+    live: &'a crate::live_report::LiveReporter,
+    completed: u64,
     lease: &'a crate::engine::qwen4::direct::device::Lease,
     layout: &'a Layout,
     slab: ResidentBuffer,
@@ -171,7 +174,14 @@ impl Uploader<'_> {
             self.lease.before_program()?;
             self.session
                 .upload_range(self.slab, cursor, chunk)
-                .map_err(|e| format!("upload {name} at {cursor}: {e}").into())
+                .map_err(|e| format!("upload {name} at {cursor}: {e}"))?;
+            crate::live_report::note_progress();
+            let gib = self.completed >> 30;
+            self.completed += chunk.len() as u64;
+            if self.completed >> 30 != gib {
+                self.live.set_phase("loading", format!("uploaded {} GiB of weights", self.completed >> 30));
+            }
+            Ok(())
         })
     }
     // TODO(rusty-bends-overhaul): the two projections occupy one whole
@@ -278,6 +288,8 @@ impl Weights<'_> {
         packer.ext = Some(&ext);
         let ropes = packer.build_rope_tables(KV_CHUNK as usize);
         let mut up = Uploader {
+            live: self.live,
+            completed: 0,
             lease,
             layout: l,
             slab,

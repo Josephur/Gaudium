@@ -36,6 +36,7 @@ pub mod model_spec;
 pub mod model_text;
 pub mod moe_cache;
 pub mod nic;
+pub mod observatory;
 pub mod pdf;
 pub mod prefix_park;
 pub mod proto;

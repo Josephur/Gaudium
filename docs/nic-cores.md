@@ -1,5 +1,9 @@
 # Work on the idle NIC cores (`--nic-firmware`)
 
+For Direct, use the staged profiles in the [inference observatory guide](observatory.md).
+The observer role on ARC 49 reads one bounded sample per decode step across all layers.
+The `--nic-firmware` path below remains separate.
+
 A Gaudi 2 has 24 NIC ports, each with its own small processor (an ARC core at about 976 MHz with 32 KiB of
 data memory). On one card that serves a model they do nothing. `--nic-firmware <image>` loads the engine's own
 firmware on them for the life of the process, so that features can compute on them beside the model:
