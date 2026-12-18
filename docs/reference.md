@@ -1074,6 +1074,90 @@ Qwen prefill environment variables:
                         logit ties, s16 > 0 is not token-identical to s16=0.
   GAUDIUM_VERIFY_S16    Opt-in half-width (BF16 scores, 128-lane EXP16) decode/verify
                         attention core (1 = enable on BF16 KV layers; default off).
+  GAUDIUM_DIRECT_ROW_SPLIT  0 = issue every row-wise step of a 512-row Qwen3.8 Direct
+                        FP8 prompt tile whole. Default on: projections, recurrence
+                        output norm and gate, SwiGLU and residual norms run as two
+                        256-row halves so TPC and MME work overlap (token-identical).
+  GAUDIUM_DIRECT_EARLY_TILES  0 = run the first 4,096 rows of a Qwen3.8 Direct FP8
+                        prompt as 256-row pairs (256-row tiles with images). Default on:
+                        aligned 512-row tiles from row 0, whose paged attention runs only
+                        the KV pages they reach. Rounding differs between the two, so
+                        long FP8 replies can be worded differently (not token-identical).
+                        In tests both were equally close to BF16. 0 adds up to 0.2 s per
+                        prompt and is only needed to reproduce older FP8 replies.
+  GAUDIUM_DIRECT_LIST_ORDER  0 = issue the calls of each 512-row Qwen3.8 Direct FP8
+                        DeltaNet layer in their fixed order. Default on: the order a list
+                        schedule of estimated durations expects to finish first
+                        (token-identical).
+  GAUDIUM_DIRECT_PAIR512  0 = run one 512-row Qwen3.8 Direct FP8 prompt tile at a time.
+                        Default on: two tiles run one layer apart, each pair of layers as
+                        one program (token-identical).
+  GAUDIUM_DIRECT_PAIR512_ORDER  list = list schedule both paired layers' calls together.
+                        Default: each layer keeps its own order and the two engine queues
+                        are merged (token-identical either way).
+  GAUDIUM_DIRECT_PAIR512_SCORE  0 = merge the two tiles' engine queues by the earliest
+                        finish without dispatch barriers. Default on: more merges are
+                        scored with the barrier after every 64 matrix descriptors (only
+                        the issue order changes; token-identical).
+  GAUDIUM_DIRECT_SEED_ROUNDS  0 = add the identity in each series round after the GDN
+                        solve on the TPC. Default on: each round's product is added to an
+                        identity block in memory (token-identical).
+  GAUDIUM_DIRECT_SEED_HALF  0 = reduce each DeltaNet delta product over all 128 rows.
+                        Default on: it skips the 64 rows the coeff kernel stores as
+                        zero (token-identical).
+  GAUDIUM_DIRECT_KH_GRAMS  0 = compute the DeltaNet K·Kᵀ and Q·Kᵀ products once per value
+                        head. Default on: once per key head, which every value head of
+                        that key head reads (token-identical).
+  GAUDIUM_DIRECT_SRAM_PROB  0 = store the long-context attention probabilities of
+                        512-row prompt tiles in HBM. Default on: two alternating SRAM
+                        slots hold them between softmax and the value product
+                        (token-identical).
+  GAUDIUM_DIRECT_SRAM_SCORES  0 = keep the BF16 attention scores of 512-row prompt
+                        tiles in HBM. Default on (with SRAM_PROB and FP8_VALUES): the
+                        two SRAM slots hold the scores instead, each head's attention
+                        runs as two halves of three query heads, and the probabilities
+                        go to HBM; 512 more command pages (token-identical).
+  GAUDIUM_DIRECT_DRAFT_SKIP  0 = compute the drafter context of every paired
+                        512-row prompt tile. Default on: a tile whose drafter ring rows
+                        a later tile of the same prompt overwrites skips that pass
+                        (token-identical).
+  GAUDIUM_DIRECT_SOB_AUDIT  N = after each Direct program read only the sync
+                        counters it signals, and all eight every N programs and
+                        before any result is read back. Default 64; 0 = read all
+                        eight after every program (token-identical).
+  GAUDIUM_DIRECT_FP8_VALUES  0 = convert the V pages of every long-context attention
+                        program of a 512-row prompt tile to FP8 again. Default on: a
+                        4 GiB FP8 copy of the attention V caches is kept, and each tile
+                        converts only the pages it changed (token-identical).
+  GAUDIUM_DIRECT_VALUE_ROWS  0 = convert the whole page of each 512-row prompt tile
+                        in the FP8 copy of the attention V caches. Default on (with
+                        FP8_VALUES): each tile converts only its own rows, and a page's
+                        other rows once, when a tile first reaches it (token-identical).
+  GAUDIUM_DIRECT_QUERY_FUSE  0 = scale the queries of paired 512-row prompt tiles
+                        in a pass of their own after each attention prep. Default on
+                        (with TALL_GLUE): the prep scales them and stores them in the
+                        attention workspace itself (token-identical).
+  GAUDIUM_DIRECT_CSTAT  0 = store one maximum and one sum vector per row in the
+                        softmax statistics of 512-row prompt attention. Default on
+                        (with SRAM_SCORES): three vectors per 64-row block, which the
+                        folds read instead (bit-identical unless a score is NaN).
+  GAUDIUM_DIRECT_DEVICE_CURSORS  0 = upload the page cursors of paired 512-row
+                        prompt tiles from the host before each tile's attention
+                        pages. Default on (with TALL_GLUE): each tile's query work
+                        writes them on the card (token-identical).
+  GAUDIUM_DIRECT_DIAGONAL  0 = run the whole last page of every paired 512-row
+                        prompt tile. Default on (with TALL_GLUE and CSTAT): a tile
+                        that starts fewer than 2048 keys into its last page copies
+                        that page's visible keys and values aside and attends to
+                        those only (token-identical).
+  GAUDIUM_DIRECT_TALL_GLUE  0 = run the query scaling, fold and output copy of each
+                        attention layer of paired 512-row prompt tiles as programs
+                        of their own. Default on: the sections around the layer's
+                        pages carry them (token-identical).
+  GAUDIUM_DIRECT_QK_AHEAD  0 = start every 4-page attention program of a 512-row
+                        prompt tile with its own first score product. Default on:
+                        the previous program of the tile computes it while its last
+                        softmax runs (token-identical).
 
 Gemma 4 environment variables:
   GAUDIUM_G4_NORM       Layer RMS-norm node: row | tile | vendor (default: row; FP8 and

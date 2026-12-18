@@ -175,12 +175,35 @@ fn times(s: &Section) -> Result<Vec<u32>> {
 /// Each independent tile contributes one ready queue per compute engine.
 /// Within a queue we preserve the reference issue order. Cross-engine inputs
 /// have to be produced before a call can leave its queue.
-struct Job {
-    engine: usize,
-    after: Vec<usize>,
-    time: u32,
+pub(super) struct Job {
+    pub(super) engine: usize,
+    pub(super) after: Vec<usize>,
+    pub(super) time: u32,
 }
-fn order(work: &[Job], queues: &[Vec<usize>; 4]) -> Result<Vec<usize>> {
+/// The merge with the earliest finish in a two-engine model without
+/// dispatch barriers. Try earliest start and small critical-path
+/// priorities (percent), with an optional head start for either tile
+/// (tenths of a microsecond), independent of prompt data.
+pub(super) fn order(work: &[Job], queues: &[Vec<usize>; 4]) -> Result<Vec<usize>> {
+    let mut best = u32::MAX;
+    let mut chosen = vec![];
+    for (finish, ord) in orders(work, queues, &[0, 3, 7, 15], &[0, -25, 25, -100, 100])? {
+        if finish < best {
+            best = finish;
+            chosen = ord;
+        }
+    }
+    Ok(chosen)
+}
+
+/// Every earliest-start merge of the engine queues, one per priority and
+/// head start, each with the later of its two last completions.
+pub(super) fn orders(
+    work: &[Job],
+    queues: &[Vec<usize>; 4],
+    priorities: &[i64],
+    biases: &[i64],
+) -> Result<Vec<(u32, Vec<usize>)>> {
     use std::cmp::Reverse;
     let mut tail = work.iter().map(|j| j.time).collect::<Vec<_>>();
     for (k, job) in work.iter().enumerate().rev() {
@@ -199,13 +222,9 @@ fn order(work: &[Job], queues: &[Vec<usize>; 4]) -> Result<Vec<usize>> {
             );
         }
     }
-    // Try earliest start and small critical-path priorities (percent),
-    // with an optional head start for either tile (microseconds). Score by
-    // the later of the two last completions, independent of prompt data.
-    let mut best = u32::MAX;
-    let mut chosen = vec![];
-    for priority in [0, 3, 7, 15] {
-        for bias in [0, -25, 25, -100, 100] {
+    let mut out = Vec::with_capacity(priorities.len() * biases.len());
+    for &priority in priorities {
+        for &bias in biases {
             let mut ready = [0usize; 4];
             let mut done = vec![0u32; work.len()];
             let mut free = [0u32; 2];
@@ -241,15 +260,11 @@ fn order(work: &[Job], queues: &[Vec<usize>; 4]) -> Result<Vec<usize>> {
                 ready[q] += 1;
                 ord.push((start, k));
             }
-            let finish = free[0].max(free[1]);
-            if finish < best {
-                best = finish;
-                ord.sort_unstable();
-                chosen = ord.into_iter().map(|x| x.1).collect();
-            }
+            ord.sort_unstable();
+            out.push((free[0].max(free[1]), ord.into_iter().map(|x| x.1).collect()));
         }
     }
-    Ok(chosen)
+    Ok(out)
 }
 // TODO(rusty-bends-overhaul): move every operation and edge once. If a
 // shared view induces even one new dependency, refuse the entire program.
@@ -333,6 +348,7 @@ impl Stage {
             program: p,
             physical: a.tiles() + b.tiles(),
             page: None,
+            name: format!("{}+{}", a.name, b.name),
         })
     }
 }

@@ -244,12 +244,18 @@ pub(super) fn report(
         CatScratch,
         "FP32 prompt recurrence",
         "C64 workspace",
-        l.recurrence.bytes(),
+        super::step::chunk::storage(l.prompt_rows),
     );
+    // Retained FP8 copy of the attention V caches for long prompts.
+    let values8 = super::step::pages::values8_bytes(l);
+    if values8 > 0 {
+        r.add(CatScratch, "FP8 attention values", "values8", values8);
+    }
     let raw = l
         .bytes
         .checked_add(extra)
-        .and_then(|b| b.checked_add(l.recurrence.bytes()))
+        .and_then(|b| b.checked_add(super::step::chunk::storage(l.prompt_rows)))
+        .and_then(|b| b.checked_add(values8))
         .ok_or("Direct HBM sum overflow")?;
     let full = raw
         .checked_next_multiple_of(4096)

@@ -37,8 +37,8 @@ impl Bank {
 fn checked(text: [u8; 48]) -> bool {
     const PINS:&[[u8;48]]=&[
         pin("4687379d1cd6af4690daef8586c17d6ff0b80c1361271578cd08f372f8a611dd455ca9ef7d205924a193a68c2db89d45"),
-        pin("fc3fbb03d2eb5d236f75401e14ebbfc46afcc97d7a45678eb5cc5accecea24fbd1153f43976ec1882eb1bfc9c484cabe"),
-        pin("ef482de931563fec7d32a3df60f3e1f33275a9252e9cbf84ef50f694ad6bca87bf2de53a14a654f5e1e43f481905de1c"),
+        pin("e3017ee882dadcc6c067c33119f506fbcdec2f42c7aacf364064b50559f8e83608349e432f6754071d3b2f7aedc74c22"),
+        pin("a4b193b16bce4a9ee1e990b19830fd7775c701844ebb4db6535543367ec25013f3b1c534feb4526bd881c8b46d171e87"),
         pin("7182392e70ef66bfa9ca88068e017a8394fda0af144706325a3607727417dd89bef6f2e3cc207960541046f1922d955a"),
         pin("5064c6b4ad906792520bb75a06dbf96591be8e5e7695e8a8438da4b2d1f85740ca85305fe845a9c88ef7845d3facd6f0"),
         pin("03d583defd28277747dd4aae1d49c0b24802a225a06d21424e687ec20439cfbbed64a549856bde04b808263f76542fb8"),
@@ -53,7 +53,7 @@ fn checked(text: [u8; 48]) -> bool {
         pin("1ab33abc82b2424e0702c39621a2b144ddd035a585a9cda2a0b210b53b92cae8f074de096468dca87bb6d0071a8aaab8"),
         pin("90f44fd35632e484f7dd21726d99d60445e0f754c1ac80ca64346124a58bc2e040ed2aa63c15180c7e3a31c3f4ee9ca7"),
         pin("dd56b5d0630084a7b20f930fdf552900183a6b6e39ddef126b4990ea9ebc0f44f8dd87dac6b2a9e00865100694149951"),
-        pin("f435e465dc68f68cc44b341e79f008d07c1b943e239461b739915db7a49054bdc301afa3dfffd194ae8060141e7d3070"),
+        pin("a0b08a7521498eb5716d4b5bbbab5c177ba5403e349026a33b014f6bd1b0e4f2ff27cd127f139f525197cc6aca79c2db"),
         pin("16d49ab0209ccb98965f7732fd15980c4c6d3b50bc68238f47372f47f5327671f83681b64b889e0bd1d24d9a91d90d3d"),
         pin("f5e4497ecdbf9f854aba49249b7def6875f543492c9fe7e78d2572926c99baae5e7eb730140df400e3a7dccfb1ff794f"),
         pin("b6aabfe3c9ecaf8ebfa32402c4961d420252ca4c74b1f4ec4b34f5447bd631eb98f8421e606a32b1717f4992d1663cb9"),
@@ -110,6 +110,27 @@ impl Library {
             self.visits.push(list);
         }
         Ok(())
+    }
+    /// The kernels that take code windows once staged, as `stage` places
+    /// them: the members of each shared window, then every other text.
+    #[cfg(test)]
+    pub(in super::super) fn window_kernels(&self) -> Result<Vec<Vec<String>>> {
+        let bank = self.pack_windows()?;
+        let mut windows = vec![vec![]; bank.windows.len()];
+        let mut single = BTreeMap::new();
+        let texts = self.texts.programs.iter().map(|p| (Member::Elf(p.spec.text_sha384), p.file.to_string()));
+        let casts = self.casts.keys().map(|&l| (Member::Cast(l), format!("cast of {l} lanes")));
+        for (key, name) in texts.chain(casts) {
+            let list = match bank.slot.get(&key) {
+                Some(&i) => &mut windows[i],
+                None => single.entry(key).or_default(),
+            };
+            if !list.contains(&name) {
+                list.push(name);
+            }
+        }
+        windows.extend(single.into_values());
+        Ok(windows)
     }
     pub(super) fn pack_windows(&self) -> Result<Bank> {
         let mut kernels = BTreeMap::new();

@@ -90,10 +90,10 @@ fn slab_owns_all_views_in_both_precisions() {
         let (base, ledger) = runtime::memory(&l, 0, command_plan).unwrap();
         let (nic, more) = runtime::memory(&l, 1_918_976, command_plan).unwrap();
         assert_eq!(&ledger[..4], &more[..4]);
-        assert_eq!(base.hbm_bytes, l.bytes + l.recurrence.bytes());
+        assert_eq!(base.hbm_bytes, l.bytes + step::chunk::storage(l.prompt_rows));
         assert_eq!(
             nic.hbm_bytes,
-            (l.bytes + l.recurrence.bytes() + 1_918_976).next_multiple_of(4096)
+            (l.bytes + step::chunk::storage(l.prompt_rows) + 1_918_976).next_multiple_of(4096)
         );
         assert_eq!(more[4] - ledger[4], nic.hbm_bytes - base.hbm_bytes);
         for (extra, expected) in [(0, ledger), (1_918_976, more)] {
@@ -101,7 +101,7 @@ fn slab_owns_all_views_in_both_precisions() {
             assert!(parts.unclassified().is_empty());
             assert_eq!(
                 parts.part_bytes("FP32 prompt recurrence"),
-                l.recurrence.bytes()
+                step::chunk::storage(l.prompt_rows)
             );
             assert_eq!(parts.totals(), expected);
             assert_eq!(parts.part_bytes("NIC readouts"), extra);
@@ -237,7 +237,7 @@ fn authenticated_lowering_for_both_precisions_and_image_handoffs() -> Result<()>
                     let stages = step::stagger::sections(&g, v, &mut lib, dir.as_ref())?;
                     assert_eq!(stages.len(), step::stagger::STAGES);
                     let work =
-                        Arena::hbm(slab.address() + l.bytes, l.recurrence.bytes())?.backing();
+                        Arena::hbm(slab.address() + l.bytes, step::chunk::storage(l.prompt_rows))?.backing();
                     assert!(
                         step::stagger::paired(&g, v, Some(work), &mut lib, dir.as_ref()).is_err()
                     );
@@ -261,7 +261,7 @@ fn authenticated_lowering_for_both_precisions_and_image_handoffs() -> Result<()>
                 if t >= 64 {
                     let mut fast = views;
                     fast.native =
-                        Some(Arena::hbm(slab.address() + l.bytes, l.recurrence.bytes())?.backing());
+                        Some(Arena::hbm(slab.address() + l.bytes, step::chunk::storage(l.prompt_rows))?.backing());
                     for attention in [Full, Early] {
                         fast.attention = attention;
                         for vis in [false, true] {
@@ -619,48 +619,117 @@ fn full_context_preserves_draft_window_and_prefix() -> Result<()> {
     Ok(())
 }
 
+/// Every program a load prepares, lowered in the runtime's order, must fit
+/// the code windows its command plan bills. A missing window refuses the
+/// whole load, so this covers both precisions, the long and the one-page
+/// context, and requests with and without images.
 #[test]
-fn only_long_fp8_reserves_the_split_prompt_scratch() -> Result<()> {
-    use step::chunk::Scratch;
-    for fp8 in [false, true] {
-        for long in [false, true] {
-            let (s, mut d) = model(fp8);
-            if long {
-                plan_context(&mut d, LONG)?;
+#[ignore = "requires the pinned Direct DSpine objects in GAUDIUM_KERNELS, no card"]
+fn every_staged_kernel_has_a_billed_window() -> Result<()> {
+    use commands::{Attention, Group};
+    let dir = std::env::var("GAUDIUM_KERNELS")?;
+    let dir: &std::path::Path = dir.as_ref();
+    let mut short = vec![];
+    for (fp8, long, images) in (0..8).map(|m| (m & 1 == 0, m & 2 == 0, m & 4 == 0)) {
+        let (s, mut d) = model(fp8);
+        if long {
+            plan_context(&mut d, LONG)?;
+        }
+        let gs = graphs(&s, &d);
+        let l = layout::Layout::plan(&gs, true)?;
+        assert_eq!(l.long(), long);
+        let choice = *commands::Profile { fp8, prefix: true, images }.for_context(long)?.last().unwrap();
+        let coverage = choice.coverage;
+        let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
+        let scratch = Arena::hbm(slab.address() + l.bytes, step::chunk::storage(l.prompt_rows))?.backing();
+        let mut sram = Arena::sram(g2cf_exec::arena::SRAM_BYTES)?;
+        let local = long
+            .then(|| layout::Local::new(sram.persistent(layout::Local::bytes(fp8), 128)?, fp8))
+            .transpose()?;
+        let tall = l.prompt_rows > 256;
+        let prob = (tall && step::pages::sram_prob())
+            .then(|| sram.persistent(step::pages::PROB_SRAM, 128))
+            .transpose()?;
+        let n = step::pages::values8_bytes(&l);
+        let values8 = (n > 0)
+            .then(|| Arena::hbm((scratch.address() + scratch.bytes()).next_multiple_of(1 << 21), n))
+            .transpose()?
+            .map(|a| a.backing());
+        let mut lib = step::Library::new();
+        for (w, g) in &gs {
+            let w = *w;
+            if w == 256 {
+                for (first, second) in [(fp8, false), (true, true)] {
+                    let mut v = l.bind(slab, w, false)?;
+                    v.native = first.then_some(scratch);
+                    let second = second.then_some(scratch);
+                    step::stagger::paired(g, v, second, &mut lib, dir)?;
+                    v.attention = Attention::Early;
+                    step::stagger::paired(g, v, second, &mut lib, dir)?;
+                    if coverage.has(if second.is_some() { Group::Paired2K } else { Group::Tail2K }) {
+                        v.attention = Attention::K2;
+                        lib.alternative(|lib| step::stagger::paired(g, v, second, lib, dir))?;
+                    }
+                }
             }
-            let gs = graphs(&s, &d);
-            let l = layout::Layout::plan(&gs, true)?;
-            assert_eq!(l.long(), long);
-            let expected = if fp8 && long {
-                Scratch::Split
-            } else {
-                Scratch::Native
-            };
-            assert_eq!(l.recurrence, expected);
-            let plan = commands::Profile {
-                fp8,
-                prefix: true,
-                images: true,
+            if w == 512 {
+                let mut a = l.bind(slab, w, false)?;
+                a.pair = true;
+                a.local = local.map(|l| l.rows(w)).transpose()?;
+                a.native = Some(scratch);
+                let b = layout::Views { odd: true, local: None, ..a };
+                for v in [a, b] {
+                    lib.alternative(|lib| step::lower(g, v, lib, dir, images))?;
+                }
+                for v in [a, b] {
+                    step::pages::glue(&l, v, &mut lib, dir, prob, values8)?;
+                }
             }
-            .for_context(long)?
-            .last()
-            .ok_or("no command plan")?
-            .plan;
-            for extra in [0, 1_918_976] {
-                let (cfg, ledger) = runtime::memory(&l, extra, plan)?;
-                assert_eq!(
-                    cfg.hbm_bytes,
-                    (l.bytes + extra + expected.bytes()).next_multiple_of(4096)
-                );
-                let report = engine::report(&l, extra, ledger, plan)?;
-                assert_eq!(
-                    report.part_bytes("FP32 prompt recurrence"),
-                    expected.bytes()
-                );
-                assert_eq!(report.totals(), ledger);
+            if matches!(w, 1 | 8 | 16) {
+                step::lower(&sampler::graph(w), l.bind(slab, w, false)?, &mut lib, dir, false)?;
+            }
+            for odd in [false, true] {
+                for view in [Attention::Full, Attention::Early, Attention::K1, Attention::K2, Attention::K3] {
+                    let original = matches!(view, Attention::Full | Attention::Early);
+                    if (w == 512 && view != Attention::Full) || !(original || coverage.includes(w, view)) {
+                        continue;
+                    }
+                    let mut v = l.bind(slab, w, odd)?;
+                    v.attention = view;
+                    if matches!(w, 256 | 512) && view == Attention::Full {
+                        v.local = local.map(|l| l.rows(w)).transpose()?;
+                        v.native = long.then_some(scratch);
+                    }
+                    if original {
+                        step::lower(g, v, &mut lib, dir, images)?;
+                    } else {
+                        lib.alternative(|lib| step::lower(g, v, lib, dir, images))?;
+                    }
+                    if matches!(w, 8 | 16) && view == Attention::Early {
+                        v.shortlist = true;
+                        step::lower(g, v, &mut lib, dir, images)?;
+                    }
+                    if matches!(w, 128 | 256) && view == Attention::Early && !odd {
+                        v.native = Some(scratch);
+                        step::lower(g, v, &mut lib, dir, images)?;
+                    }
+                }
             }
         }
+        if long {
+            step::pages::Plan::new(&l, slab, &mut lib, dir, fp8, prob, values8)?;
+        }
+        let windows = lib.window_kernels()?;
+        let billed = choice.plan.footprint().kernel_windows;
+        eprintln!("fp8={fp8} long={long} images={images}: {} of {billed} windows", windows.len());
+        for w in &windows {
+            eprintln!("  {}", w.join(" "));
+        }
+        if windows.len() > billed {
+            short.push(format!("fp8={fp8} long={long} images={images}: {billed} billed for {windows:#?}"));
+        }
     }
+    assert!(short.is_empty(), "{}", short.join("\n"));
     Ok(())
 }
 
@@ -676,10 +745,32 @@ fn full_context_authenticated_lowering() -> Result<()> {
         l.split_k0 = true;
         let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
         let mut lib = step::Library::new();
-        let _plan = step::pages::Plan::new(&l, slab, &mut lib, dir.as_ref(), fp8)?;
+        let _plan = step::pages::Plan::new(&l, slab, &mut lib, dir.as_ref(), fp8, None, None)?;
+        // Probability slots in SRAM after the prompt activations.
+        let sram = Arena::sram(48 << 20)?
+            .backing()
+            .subspan(14 << 20, step::pages::PROB_SRAM)?;
+        // And the retained FP8 values after the slab.
+        let v8 = step::pages::values8_bytes(&l);
+        let values8 = (v8 > 0 && fp8)
+            .then(|| Arena::hbm(slab.address() + l.bytes.next_multiple_of(1 << 21), v8))
+            .transpose()?
+            .map(|a| a.backing());
+        if fp8 {
+            let plan = step::pages::Plan::new(&l, slab, &mut lib, dir.as_ref(), fp8, Some(sram), values8)?;
+            // Every value product of a 512-row resident program reads the
+            // retained FP8 values, never the per-program conversion area.
+            if let Some(v) = values8 {
+                let reads = plan.value_reads(512);
+                assert!(!reads.is_empty());
+                for (a, n) in reads {
+                    assert!(a >= v.address() && a + n <= v.address() + v.bytes(), "{a:#x}+{n}");
+                }
+            }
+        }
         for (t, g) in gs {
             if t == 256 {
-                let native = Arena::hbm(slab.address() + l.bytes, l.recurrence.bytes())?.backing();
+                let native = Arena::hbm(slab.address() + l.bytes, step::chunk::storage(l.prompt_rows))?.backing();
                 for attention in [
                     commands::Attention::Full,
                     commands::Attention::Early,
@@ -702,19 +793,66 @@ fn full_context_authenticated_lowering() -> Result<()> {
             }
             for odd in [false, true] {
                 let mut v = l.bind(slab, t, odd)?;
-                if t == 256 {
+                if matches!(t,256|512) {
                     let mut memory = Arena::sram(g2cf_exec::arena::SRAM_BYTES)?;
                     v.local = Some(layout::Local::new(
                         memory.persistent(layout::Local::bytes(fp8), 128)?,
                         fp8,
-                    )?);
+                    )?.rows(t)?);
                     v.native =
-                        Some(Arena::hbm(slab.address() + l.bytes, l.recurrence.bytes())?.backing());
+                        Some(Arena::hbm(slab.address() + l.bytes, step::chunk::storage(l.prompt_rows))?.backing());
                 }
                 let parts = step::lower(&g, v, &mut lib, dir.as_ref(), true)?;
                 assert!(!parts.is_empty());
+            }
+            // Two paired 512-row tiles with their attention glue, as the
+            // runtime prepares them.
+            if fp8 && t == 512 && layout::pair512() && step::pages::tall_glue() {
+                let mut memory = Arena::sram(g2cf_exec::arena::SRAM_BYTES)?;
+                let mut a = l.bind(slab, t, false)?;
+                a.pair = true;
+                a.local = Some(
+                    layout::Local::new(memory.persistent(layout::Local::bytes(fp8), 128)?, fp8)?
+                        .rows(t)?,
+                );
+                a.native =
+                    Some(Arena::hbm(slab.address() + l.bytes, step::chunk::storage(l.prompt_rows))?.backing());
+                let b = layout::Views {
+                    odd: true,
+                    local: None,
+                    ..a
+                };
+                let mut tiles = vec![];
+                for v in [a, b] {
+                    let mut parts = step::lower(&g, v, &mut lib, dir.as_ref(), true)?;
+                    let calls = parts.iter().map(|p| p.len()).sum::<usize>();
+                    let glue = step::pages::glue(&l, v, &mut lib, dir.as_ref(), Some(sram), values8)?;
+                    assert_eq!(glue.len(), 16);
+                    step::tall::attach(&mut parts, glue)?;
+                    // Query scaling (unless the prep does it), page
+                    // conversion, page cursors, the staged diagonal page
+                    // and fold per layer.
+                    let scaling = usize::from(!step::pages::fused_query());
+                    let cursors = usize::from(step::pages::device_cursors());
+                    let diagonal = usize::from(step::pages::diagonal_pages() && values8.is_some());
+                    let added = 16 * (1 + scaling + cursors + usize::from(values8.is_some()) + diagonal);
+                    assert_eq!(parts.iter().map(|p| p.len()).sum::<usize>(), calls + added);
+                    tiles.push(parts);
+                }
+                let second = tiles.pop().unwrap();
+                let first = tiles.pop().unwrap();
+                // With vision each tile gathers its embeddings alone, so
+                // image rows can replace them before their first reader.
+                for tile in [&first, &second] {
+                    assert_eq!((tile[0].name(), tile[0].len()), ("embed", 1));
+                }
+                assert!(step::tall::plan(first, second)?.len() > 32);
+                // Glue for an unpaired tile is refused.
+                assert!(step::pages::glue(&l, l.bind(slab, t, false)?, &mut lib, dir.as_ref(), Some(sram), values8)
+                    .is_err());
             }
         }
     }
     Ok(())
 }
+

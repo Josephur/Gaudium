@@ -255,6 +255,121 @@ void main(tensor qg, tensor k, tensor v, tensor qn_w, tensor kn_w, tensor rope_c
         }
 #endif
     }
+#elif defined(ROWSPACE)
+#if defined(K8V4) || defined(KV8) || defined(FRESH) || defined(TREE) || defined(PACKED)
+#error "attn_prep -DROWSPACE: plain or PREFILL_QS16 build only"
+#endif
+#ifdef PREFILL_QS16
+    // Then the queries of gaudium_attn_qs16, from the rounded values it reads.
+#define RS_QS(qa_, qb_) {                                                                                         \
+        float128 xa = v_convert_bf16_to_f32_all_b(qa_), xb = v_convert_bf16_to_f32_all_b(qb_);                   \
+        xa.v1 = xa.v1 * 738.6598609351492f; xa.v2 = xa.v2 * 738.6598609351492f;                                  \
+        xb.v1 = xb.v1 * 738.6598609351492f; xb.v2 = xb.v2 * 738.6598609351492f;                                  \
+        qa_ = v_convert_f32_to_bf16_all_b(xa); qb_ = v_convert_f32_to_bf16_all_b(xb);                            \
+    }
+#else
+#define RS_QS(qa_, qb_)
+#endif
+    // Index space {head points, rows}: a box owns its rows of every head point it covers. Both weight sets load once and the
+    // RoPE rows once per row. Heads go RS_U at a time so their independent norm chains overlap. Per head and row the arithmetic
+    // is the plain build's, operation for operation.
+    float64 qw1, qw2, qw3, qw4, kw1, kw2, kw3, kw4;
+    {
+        int5 wc = {0, 0, 0, 0, 0};
+        qw1 = v_f32_ld_tnsr_b(wc, qn_w); kw1 = v_f32_ld_tnsr_b(wc, kn_w); wc[0] = 64;
+        qw2 = v_f32_ld_tnsr_b(wc, qn_w); kw2 = v_f32_ld_tnsr_b(wc, kn_w); wc[0] = 128;
+        qw3 = v_f32_ld_tnsr_b(wc, qn_w); kw3 = v_f32_ld_tnsr_b(wc, kn_w); wc[0] = 192;
+        qw4 = v_f32_ld_tnsr_b(wc, qn_w); kw4 = v_f32_ld_tnsr_b(wc, kn_w);
+    }
+    const int h0 = idx[0], h1 = idx[0] + isz[0];
+    const int t1 = idx[1] + isz[1] < T ? idx[1] + isz[1] : T;
+#ifndef RS_U
+#define RS_U 4
+#endif
+#define RS_NORM(x_, h_, a_, b_, w1_, w2_, w3_, w4_) {                                                             \
+        int5 xc = {256 * (h_), t, 0, 0, 0};                                                                      \
+        a_ = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(xc, x_)); xc[0] = 256 * (h_) + 128;                    \
+        b_ = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(xc, x_));                                              \
+        float64 ss = REDUCE64(a_.v1 * a_.v1 + a_.v2 * a_.v2 + b_.v1 * b_.v1 + b_.v2 * b_.v2, P8, P4, P2, P1);  \
+        float64 r = v_rsqrt_f32(ss * inv_n + eps);                                                               \
+        a_.v1 = a_.v1 * r * w1_; a_.v2 = a_.v2 * r * w2_; b_.v1 = b_.v1 * r * w3_; b_.v2 = b_.v2 * r * w4_;   \
+        a_.v1 = ROPE(a_.v1, C1, S1); a_.v2 = ROPE(a_.v2, C2, S2);                                                \
+    }
+    for (int t = idx[1]; t < t1; ++t) {
+        const int pos = cur + t, kslot = pos;
+        int5 rc = {0, pos, 0, 0, 0};
+        const float64 C1 = v_f32_ld_tnsr_b(rc, rope_c), S1 = v_f32_ld_tnsr_b(rc, rope_s);
+        rc[0] = 64;
+        const float64 C2 = v_f32_ld_tnsr_b(rc, rope_c), S2 = v_f32_ld_tnsr_b(rc, rope_s);
+        const int chk = kslot / C, pin = kslot - chk * C;
+        int i = h0;
+        for (; i < h1 && i < ATT_NH; ) {
+            const int n = (h1 < ATT_NH ? h1 : ATT_NH) - i >= RS_U ? RS_U : 1;
+            if (n == RS_U) {
+                bfloat128 qa[RS_U], qb2[RS_U];
+#pragma unroll
+                for (int u = 0; u < RS_U; ++u) {
+                    float128 a, b;
+                    RS_NORM(qg, i + u, a, b, qw1, qw2, qw3, qw4)
+                    a.v1 = a.v1 * qscale; a.v2 = a.v2 * qscale; b.v1 = b.v1 * qscale; b.v2 = b.v2 * qscale;
+                    qa[u] = v_convert_f32_to_bf16_all_b(a); qb2[u] = v_convert_f32_to_bf16_all_b(b);
+                    RS_QS(qa[u], qb2[u])
+                }
+                for (int ch = 0; ch < nch; ++ch) {
+#pragma unroll
+                    for (int u = 0; u < RS_U; ++u) {
+                        int5 oc = {0, ((i + u) % ATT_GQ) * T + t, ch * ATT_NKV + ((i + u) / ATT_GQ), 0, 0};
+                        v_bf16_st_tnsr(oc, qb, qa[u]); oc[0] = 128; v_bf16_st_tnsr(oc, qb, qb2[u]);
+                    }
+                }
+            } else {
+                float128 a, b;
+                RS_NORM(qg, i, a, b, qw1, qw2, qw3, qw4)
+                a.v1 = a.v1 * qscale; a.v2 = a.v2 * qscale; b.v1 = b.v1 * qscale; b.v2 = b.v2 * qscale;
+                bfloat128 qa = v_convert_f32_to_bf16_all_b(a), qb2 = v_convert_f32_to_bf16_all_b(b);
+                RS_QS(qa, qb2)
+                for (int ch = 0; ch < nch; ++ch) {
+                    int5 oc = {0, (i % ATT_GQ) * T + t, ch * ATT_NKV + (i / ATT_GQ), 0, 0};
+                    v_bf16_st_tnsr(oc, qb, qa); oc[0] = 128; v_bf16_st_tnsr(oc, qb, qb2);
+                }
+            }
+            i += n;
+        }
+        for (; i < h1; ) {
+            const int n = h1 - i >= RS_U ? RS_U : 1;
+            if (n == RS_U) {
+                bfloat128 ka[RS_U], kb[RS_U], va[RS_U], vb[RS_U];
+#pragma unroll
+                for (int u = 0; u < RS_U; ++u) {
+                    const int h = i + u - ATT_NH;
+                    float128 a, b;
+                    RS_NORM(k, h, a, b, kw1, kw2, kw3, kw4)
+                    ka[u] = v_convert_f32_to_bf16_all_b(a); kb[u] = v_convert_f32_to_bf16_all_b(b);
+                    int5 vc = {256 * h, t, 0, 0, 0};
+                    va[u] = v_bf16_ld_tnsr_b(vc, v); vc[0] = 256 * h + 128; vb[u] = v_bf16_ld_tnsr_b(vc, v);
+                }
+#pragma unroll
+                for (int u = 0; u < RS_U; ++u) {
+                    const int h = i + u - ATT_NH;
+                    int5 kc = {0, pin, chk * ATT_NKV + h, 0, 0};
+                    v_bf16_st_tnsr(kc, kcache, ka[u]); kc[0] = 128; v_bf16_st_tnsr(kc, kcache, kb[u]);
+                    int5 vo = {0, VPERM(pin), chk * ATT_NKV + h, 0, 0};
+                    v_bf16_st_tnsr(vo, vcache, va[u]); vo[0] = 128; v_bf16_st_tnsr(vo, vcache, vb[u]);
+                }
+            } else {
+                const int h = i - ATT_NH;
+                float128 a, b;
+                RS_NORM(k, h, a, b, kw1, kw2, kw3, kw4)
+                int5 vc = {256 * h, t, 0, 0, 0};
+                bfloat128 v1 = v_bf16_ld_tnsr_b(vc, v); vc[0] = 256 * h + 128; bfloat128 v2 = v_bf16_ld_tnsr_b(vc, v);
+                int5 kc = {0, pin, chk * ATT_NKV + h, 0, 0};
+                v_bf16_st_tnsr(kc, kcache, v_convert_f32_to_bf16_all_b(a)); kc[0] = 128; v_bf16_st_tnsr(kc, kcache, v_convert_f32_to_bf16_all_b(b));
+                int5 vo = {0, VPERM(pin), chk * ATT_NKV + h, 0, 0};
+                v_bf16_st_tnsr(vo, vcache, v1); vo[0] = 128; v_bf16_st_tnsr(vo, vcache, v2);
+            }
+            i += n;
+        }
+    }
 #else
     for (int i = idx[0]; i < idx[0] + isz[0]; ++i) {
         const int is_q = (i < ATT_NH);
