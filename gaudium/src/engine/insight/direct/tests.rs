@@ -163,3 +163,35 @@ fn only_acknowledged_whole_key_chunks_survive_resume() {
     assert!(completed_range(0, 576, 64, 8).is_err());
     assert!(retained_chunks(9, 64, 64, 8).is_err());
 }
+
+#[test]
+fn query_and_hidden_copies_fit_without_reusing_pending_bytes() {
+    for dtype in [KvBf16, KvFp8] {
+        let model = example(dtype);
+        let query = model.nkv * model.gq * model.dh * kv_cache::elem_bytes(model.kv_dtype);
+        let hidden = model.hidden_stride;
+        let budget = query.max(hidden) * fw::MAX_STEP_ROWS;
+        for n in 1..=fw::MAX_STEP_ROWS {
+            let (q, h) = (n * query, n * hidden);
+            let at = hidden_offset(budget, q, h);
+            if n <= 16 {
+                assert!(at.is_some());
+            }
+            if let Some(offset) = at {
+                assert_eq!(offset % CACHE_LINE, 0);
+                assert!(q <= offset && offset + h <= budget);
+            } else {
+                assert!(q.next_multiple_of(CACHE_LINE) + h > budget);
+            }
+        }
+        assert_eq!(hidden_offset(budget, 0, budget), Some(0));
+        assert_eq!(hidden_offset(budget, budget, 0), Some(budget));
+        assert_eq!(hidden_offset(budget, budget, 1), None);
+    }
+    assert_eq!(
+        hidden_offset(3 * CACHE_LINE, CACHE_LINE + 1, CACHE_LINE),
+        Some(2 * CACHE_LINE)
+    );
+    assert_eq!(hidden_offset(u64::MAX, u64::MAX, 1), None);
+    assert_eq!(hidden_offset(u64::MAX, CACHE_LINE, u64::MAX), None);
+}

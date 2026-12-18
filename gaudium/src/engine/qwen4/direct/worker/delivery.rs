@@ -1,4 +1,4 @@
-//! A worker can verify the successor while the previous block's probes
+//! A worker can verify the successor while the previous block's readouts
 //! run on staged rows. The parent alone decides when to display proposals.
 use super::{InsightTap, Remote};
 use crate::engine::insight::direct::Delivery;
@@ -38,7 +38,7 @@ fn while_delivering<T>(
     std::thread::scope(|scope| {
         let (send, receive) = channel::<Vec<u32>>();
         let reader = std::thread::Builder::new()
-            .name("direct-probes".into())
+            .name("direct-readouts".into())
             .spawn_scoped(scope, move || -> std::result::Result<bool, String> {
                 if deliver()? {
                     return Ok(true);
