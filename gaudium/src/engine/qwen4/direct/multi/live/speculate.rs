@@ -270,9 +270,14 @@ impl Device {
         if r.tokens.len() != t || n == 0 || n > t || l.pos + t > 4096 || (!prime && r.count != n) {
             return Err("invalid draft cursor".into());
         }
-        if prime {
-            // The prompt's next anchor comes from its last valid row. It
-            // is independent of how many prompt IDs the model predicted.
+        // TODO(rusty-bends-overhaul): both draft kernels must see the last
+        // committed choice and its exact acceptance index. The worker has
+        // drained the verifier, including its greedy accept, before rebinding.
+        if r.repicked {
+            s.lease.verify()?;
+            s.buf.put(s.s, v.at("tokens")?, &ids(&r.tokens))?;
+        }
+        if prime || r.repicked {
             s.buf.put(s.s, v.at("a_out")?, &control(n - 1)?)?;
             s.buf.put(s.s, v.at("cursor_out")?, &control(l.pos + n)?)?;
         }
