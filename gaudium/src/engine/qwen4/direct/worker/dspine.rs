@@ -1,4 +1,4 @@
-//! One socket exchange per committed DSpine block. The parent owns the
+//! One socket exchange per committed DSpine or DFlash2 block. The parent owns the
 //! host-only samplers, grammar, log probabilities and queue grant. The child
 //! owns the host vision tower, all SCAL memory and the NIC completion rings.
 use super::*;
@@ -22,7 +22,34 @@ const BLOCK: u8 = 17;
 const END: u8 = 18;
 const PREVIEW: u8 = 19;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    DSpine,
+    DFlash2,
+}
+
+impl Kind {
+    fn supports(self, k: u64) -> bool {
+        match self {
+            Self::DSpine => matches!(k, 7 | 15),
+            Self::DFlash2 => matches!(k, 1 | 3 | 7),
+        }
+    }
+
+    // TODO(rusty-bends-overhaul): the first token consumes the last prompt
+    // row. Every later block stays within this owner's admitted draft set.
+    fn valid_block(self, pos: usize, pin: u64, drafted: u64, emitted: u64) -> bool {
+        if pos == 0 || pin == 0 {
+            return drafted == 0 && emitted == 1;
+        }
+        self.supports(drafted)
+            && (pin == u64::MAX || pin == drafted)
+            && (1..=drafted + 1).contains(&emitted)
+    }
+}
+
 pub(super) struct Client {
+    pub(super) kind: Kind,
     fp8: bool,
     widths: Vec<u64>,
     draft: PathBuf,
@@ -58,6 +85,7 @@ pub(crate) fn start_dspine(
     let taps = (plan.names().query.is_some(), plan.names().hidden.is_some());
     let expected = ds::serving_plan(cfg, true)?;
     let client = Client {
+        kind: Kind::DSpine,
         fp8: model.fp8_weights,
         widths,
         draft: draft.to_owned(),
@@ -75,8 +103,22 @@ pub(crate) fn start_dspine(
 }
 
 impl Client {
+    pub(super) fn dflash(draft: &Path) -> Self {
+        Self {
+            kind: Kind::DFlash2,
+            fp8: false,
+            widths: vec![1, 3, 7],
+            draft: draft.to_owned(),
+            vision: None,
+            pending: Vec::new(),
+            last: None,
+        }
+    }
     pub(super) fn open(&self, w: &mut Link, cfg: &EngineConfig) -> io::Result<()> {
         w.path(&self.draft)?;
+        if self.kind == Kind::DFlash2 {
+            return Ok(());
+        }
         w.tag(self.fp8 as u8)?;
         for path in [&cfg.fp8_act, &cfg.fp8_cache, &cfg.cache_dir] {
             w.tag(path.is_some() as u8)?;
@@ -92,9 +134,13 @@ impl Client {
     }
     pub(super) fn spec_info(&self) -> SpecInfo {
         SpecInfo {
-            method: "dspine",
+            method: if self.kind == Kind::DFlash2 {
+                "dflash2"
+            } else {
+                "dspine"
+            },
             draft_k: self.widths.clone(),
-            samples: true,
+            samples: self.kind == Kind::DSpine,
             tree: None,
             drafter_matrix: Some(if self.fp8 {
                 SynDataType::Fp8_143
@@ -257,7 +303,7 @@ fn send_report(w: &mut Link, r: &GenReport, vision: Option<VisionReport>) -> io:
 }
 fn recv_report(w: &mut Link, r: &mut GenReport, steps: u64) -> io::Result<Option<VisionReport>> {
     if w.recv_ids(MAX_CTX)? != r.generated_tokens {
-        return Err(bad("DSpine final IDs disagree"));
+        return Err(bad("Direct final IDs disagree"));
     }
     r.method = w.reason()?;
     r.ttft_ms = w.real()?;
@@ -278,7 +324,7 @@ fn recv_report(w: &mut Link, r: &mut GenReport, steps: u64) -> io::Result<Option
     for _ in 0..rows {
         let x = w.real()?;
         if x > 1. {
-            return Err(bad("invalid DSpine acceptance rate"));
+            return Err(bad("invalid Direct acceptance rate"));
         }
         r.accept_per_pos.push(x)
     }
@@ -349,7 +395,7 @@ impl Remote {
         w.respond(END)?;
         w.cancelled()
     }
-    pub(super) fn serve_dspine(&self, engine: &mut dyn GenEngine) -> io::Result<()> {
+    pub(super) fn serve_blocks(&self, engine: &mut dyn GenEngine, kind: Kind) -> io::Result<()> {
         let mut w = self.link()?;
         w.tag(READY)?;
         for n in engine.hbm_bytes() {
@@ -361,7 +407,7 @@ impl Remote {
             match w.code()? {
                 CLOSE => return Ok(()),
                 GENERATE => (),
-                _ => return Err(bad("unknown Direct DSpine command")),
+                _ => return Err(bad("unknown Direct block command")),
             }
             let prompt = w.recv_ids(MAX_CTX)?;
             let max_new = w.recv()?;
@@ -384,7 +430,7 @@ impl Remote {
                 sampler.seed = w.recv()?;
                 sampler.coupled = w.flag()?;
                 sampler.draft_trunc = w.flag()?;
-                if rows || !ds::sampler::supported(&sampler) {
+                if kind != Kind::DSpine || rows || !ds::sampler::supported(&sampler) {
                     return Err(bad("unsupported sampling request"));
                 }
             } else {
@@ -397,8 +443,10 @@ impl Remote {
                 t.set_base(base)
             }
             let pin = w.recv()?;
-            if !matches!(pin, 0 | 7 | 15 | u64::MAX) {
-                return Err(bad("invalid DSpine request width"));
+            if (!matches!(pin, 0 | u64::MAX) && !kind.supports(pin))
+                || (kind == Kind::DFlash2 && rows && pin != 0)
+            {
+                return Err(bad("invalid Direct block width"));
             }
             let images = recv_images(&mut w, engine.vision_spec(), prompt.len())?;
             let cancel = AtomicBool::new(w.flag()?);
@@ -410,12 +458,19 @@ impl Remote {
                 insight,
                 cache_prompt,
                 non_speculative: pin == 0,
-                spec_k: (pin == 7 || pin == 15).then_some(pin),
+                spec_k: kind.supports(pin).then_some(pin),
                 ..sampler
             };
             // The SCAL thread performs the synchronous grouped send. There
             // must be no concurrent reader on this socket while it does so.
-            let result = engine.set_request_images(images).and_then(|_| {
+            // DSpine must clear images on a return to text. The Qwen4
+            // text worker has no image setter, even for an empty request.
+            let media = match kind {
+                Kind::DSpine => engine.set_request_images(images),
+                Kind::DFlash2 if images.is_empty() => Ok(()),
+                Kind::DFlash2 => return Err(bad("images on a text worker")),
+            };
+            let result = media.and_then(|_| {
                 engine.generate_cancellable(&prompt, &params, Some(&cancel), &mut |_| {})
             });
             w = self.link()?;
@@ -455,10 +510,13 @@ impl Client {
                 .chain(p.force_tokens.iter().flatten())
                 .any(|&id| id < 0 || id as usize >= VOCAB)
         {
-            return Err("Direct DSpine needs a nonempty prompt and valid token IDs".into());
+            return Err("Direct worker needs a nonempty prompt and valid token IDs".into());
         }
         crate::engine::qwen4::direct::validate_sampler(p)?;
-        let (widths, limit) = ds::request_widths(&self.widths, prompt.len(), p)?;
+        let (widths, limit) = match self.kind {
+            Kind::DSpine => ds::request_widths(&self.widths, prompt.len(), p)?,
+            Kind::DFlash2 => dflash_widths(prompt, p)?,
+        };
         let pin = match widths.as_slice() {
             [] => 0,
             [k] => *k,
@@ -467,8 +525,18 @@ impl Client {
         *state = State::Busy;
         live.begin_request(
             prompt.len() as u64,
-            "Qwen3.8 Direct-SCAL",
-            if pin == 0 { "K=0" } else { "DSpine" },
+            if self.kind == Kind::DFlash2 {
+                "Qwen4 Direct-SCAL"
+            } else {
+                "Qwen3.8 Direct-SCAL"
+            },
+            if pin == 0 {
+                "K=0"
+            } else if self.kind == Kind::DFlash2 {
+                "DFlash2"
+            } else {
+                "DSpine"
+            },
         );
         let stop = || {
             if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) || crate::signals::term_requested()
@@ -489,7 +557,7 @@ impl Client {
                 t.no_readout("Direct worker failed")
             }
         }
-        let (reply, next) = result.map_err(|e| format!("Direct DSpine protocol: {e}"))?;
+        let (reply, next) = result.map_err(|e| format!("Direct block protocol: {e}"))?;
         *state = next;
         reply
     }
@@ -507,9 +575,14 @@ impl Client {
         control: &dyn Fn() -> u8,
         emit: &mut dyn FnMut(i32),
     ) -> io::Result<(Result<GenReport, String>, State)> {
-        let mut reader = ds::Readout::new(p, prompt.len(), VOCAB as u64);
-        let sampled = ds::sampler::supported(p);
-        let rows = reader.needs_logits() && !sampled;
+        let sampled = self.kind == Kind::DSpine && ds::sampler::supported(p);
+        let mut reader =
+            (self.kind == Kind::DSpine).then(|| ds::Readout::new(p, prompt.len(), VOCAB as u64));
+        let mut q4 = (self.kind == Kind::DFlash2).then(|| Picker::begin(p, prompt.len()));
+        let rows = reader
+            .as_ref()
+            .map_or_else(|| q4_needs_row(p), ds::Readout::needs_logits)
+            && !sampled;
         let base = p.insight.as_ref().map_or(0, InsightTap::base);
         let mut r = GenReport {
             prompt_tokens: prompt.len(),
@@ -575,16 +648,16 @@ impl Client {
                     let tap = p
                         .ghost
                         .as_ref()
-                        .ok_or_else(|| bad("unsolicited DSpine preview"))?;
+                        .ok_or_else(|| bad("unsolicited Direct preview"))?;
                     let inputs = w.recv_ids(MAX_WIDTH)?;
                     // TODO(rusty-bends-overhaul): a preview is a whole verify block
                     // beginning at the last committed token of this request.
                     let k = inputs.len().saturating_sub(1) as u64;
-                    if !valid_block(pos, pin, k, 1)
+                    if !self.kind.valid_block(pos, pin, k, 1)
                         || inputs.first() != r.generated_tokens.last()
                         || inputs.iter().any(|&i| i < 0 || i as usize >= VOCAB)
                     {
-                        return Err(bad("invalid DSpine preview"));
+                        return Err(bad("invalid Direct preview"));
                     }
                     tap.preview_inputs(&inputs, (limit - pos) as u64);
                     preview_width = Some(k);
@@ -596,17 +669,44 @@ impl Client {
                     if i >= limit {
                         return Err(bad("Direct host pick beyond budget"));
                     }
-                    let next = reader.pick(
-                        &mut r,
-                        i,
-                        (prompt.len() + i) as u32,
-                        greedy as u32,
-                        &mut row,
-                    );
+                    let next = if let Some(reader) = &mut reader {
+                        reader
+                            .pick(
+                                &mut r,
+                                i,
+                                (prompt.len() + i) as u32,
+                                greedy as u32,
+                                &mut row,
+                            )
+                            .map(|pick| (pick.token, pick.probabilities))
+                    } else {
+                        // Qwen4 draws at the input cursor. Its picker separately
+                        // advances penalties and grammar at the output position.
+                        let picker = q4.as_mut().ok_or_else(|| bad("missing Qwen4 picker"))?;
+                        let id = if p.host_picked() || p.temperature > 0. {
+                            picker.pick(p, &mut row, (prompt.len() + i - 1) as u64)
+                        } else {
+                            Ok(greedy)
+                        };
+                        id.map(|id| {
+                            (
+                                record_pick(
+                                    p,
+                                    VOCAB as u64,
+                                    i,
+                                    id,
+                                    Some(&row),
+                                    &mut r.forks,
+                                    false,
+                                ),
+                                None,
+                            )
+                        })
+                    };
                     match next {
                         Ok(choice) => {
                             w.tag(TOKEN)?;
-                            w.send(choice.token as u64)?;
+                            w.send(choice.0 as u64)?;
                             w.flush()?;
                             picked.push_back(choice);
                         }
@@ -625,9 +725,9 @@ impl Client {
                         && pin != 0
                         && preview_width.take() != Some(drafted)
                     {
-                        return Err(bad("DSpine preview disagrees with verified width"));
+                        return Err(bad("Direct preview disagrees with verified width"));
                     }
-                    if !valid_block(pos, pin, drafted, emitted)
+                    if !self.kind.valid_block(pos, pin, drafted, emitted)
                         || pos + ids.len() > limit
                         || ids.iter().any(|&i| i < 0 || i as usize >= VOCAB)
                         || rows && picked.len() != ids.len()
@@ -643,11 +743,11 @@ impl Client {
                         let bit = match code {
                             RADAR => 1,
                             PROBES => 2,
-                            _ => return Err(bad("unknown DSpine frame")),
+                            _ => return Err(bad("unknown Direct block frame")),
                         };
                         let Some(tap) = p.insight.as_ref().filter(|_| pos > 0 && seen & bit == 0)
                         else {
-                            return Err(bad("unsolicited DSpine frame"));
+                            return Err(bad("unsolicited Direct block frame"));
                         };
                         seen |= bit;
                         let frame =
@@ -663,9 +763,9 @@ impl Client {
                         if rows {
                             let pick = picked
                                 .pop_front()
-                                .filter(|q| q.token == id)
+                                .filter(|q| q.0 == id)
                                 .ok_or_else(|| bad("target pick disagrees with worker"))?;
-                            if let (Some(lp), Some(tap)) = (pick.probabilities, &p.logprobs) {
+                            if let (Some(lp), Some(tap)) = (pick.1, &p.logprobs) {
                                 tap.push(lp)
                             }
                         }
@@ -683,11 +783,14 @@ impl Client {
                 }
                 DONE if rejected.is_none() && picked.is_empty() => {
                     self.last = recv_report(w, &mut r, step)?;
+                    if self.kind == Kind::DFlash2 && (p.temperature > 0.0 || p.host_picked()) {
+                        r.method = format!("K=0 BF16 Direct-SCAL host T={:.2}", p.temperature);
+                    }
                     if progress.is_some_and(|(_, cached)| r.reused_tokens != cached as u64) {
                         return Err(bad("Direct prefix reuse disagrees with prefill"));
                     }
                     if r.drafted != total_drafted {
-                        return Err(bad("DSpine drafted count disagrees with blocks"));
+                        return Err(bad("Direct drafted count disagrees with blocks"));
                     }
                     return Ok((Ok(r), State::Idle));
                 }
@@ -702,21 +805,40 @@ impl Client {
                         },
                     ));
                 }
-                _ => return Err(bad("unexpected Direct DSpine worker response")),
+                _ => return Err(bad("unexpected Direct block worker response")),
             }
         }
     }
 }
 
-// TODO(rusty-bends-overhaul): the first ID is the prefill pick. Each
-// subsequent launch emits its anchor and a prefix of the offered drafts.
-fn valid_block(pos: usize, pin: u64, drafted: u64, emitted: u64) -> bool {
-    if pos == 0 || pin == 0 {
-        return drafted == 0 && emitted == 1;
+fn q4_needs_row(p: &GenParams) -> bool {
+    p.temperature > 0. || p.host_picked() || p.logprobs.is_some() || p.force_tokens.is_some()
+}
+
+// TODO(rusty-bends-overhaul): Qwen4 has a greedy verifier. All other
+// readouts consume one full target row in the parent at the input position.
+fn dflash_widths(prompt: &[i32], p: &GenParams) -> Result<(Vec<u64>, usize), String> {
+    if p.sample_check || matches!((p.spec_k, p.force_draft_k), (Some(x), Some(y)) if x != y) {
+        return Err("unsupported sample check or conflicting Direct DFlash2 widths".into());
     }
-    matches!(drafted, 7 | 15)
-        && (pin == u64::MAX || pin == drafted)
-        && (1..=drafted + 1).contains(&emitted)
+    let pin = p.force_draft_k.or(p.spec_k);
+    let plain = q4_needs_row(p) || p.non_speculative || p.k0_plain || pin == Some(0);
+    if pin.is_some_and(|k| k != 0 && (plain || !Kind::DFlash2.supports(k))) {
+        return Err("Direct DFlash2 needs a greedy request at K=1, 3 or 7".into());
+    }
+    let mut base = p.clone();
+    base.ghost = None;
+    base.spec_k = None;
+    base.force_draft_k = None;
+    let budget = decode::step::admit(prompt, &base)?;
+    let widths = if plain {
+        vec![]
+    } else if let Some(k) = pin {
+        vec![k]
+    } else {
+        vec![1, 3, 7]
+    };
+    Ok((widths, budget.max_new() as usize))
 }
 
 #[cfg(test)]
@@ -724,11 +846,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dflash_admission_keeps_every_parent_pick_on_k0() {
+        let mut p = GenParams::default();
+        assert_eq!(dflash_widths(&[3], &p).unwrap().0, [1, 3, 7]);
+        for k in [1, 3, 7] {
+            p.spec_k = Some(k);
+            assert_eq!(dflash_widths(&[3], &p).unwrap().0, [k]);
+            for n in 1..=k + 1 {
+                assert!(Kind::DFlash2.valid_block(1, k, k, n));
+                assert!(Kind::DFlash2.valid_block(1, u64::MAX, k, n));
+            }
+            assert!(!Kind::DFlash2.valid_block(1, k, k, k + 2));
+        }
+        p.temperature = 0.6;
+        assert!(dflash_widths(&[3], &p).is_err());
+        p.spec_k = None;
+        assert!(dflash_widths(&[3], &p).unwrap().0.is_empty());
+        p.temperature = 0.;
+        p.force_tokens = Some(vec![5]);
+        assert!(dflash_widths(&[3], &p).unwrap().0.is_empty());
+        p.force_tokens = None;
+        for k in [2, 4, 8, 15, u64::MAX] {
+            p.spec_k = Some(k);
+            assert!(dflash_widths(&[3], &p).is_err());
+            assert!(!Kind::DFlash2.valid_block(1, u64::MAX, k, 1));
+        }
+    }
+
+    #[test]
     fn only_a_matching_offer_can_commit_a_prefix() {
-        assert!(valid_block(0, 7, 0, 1));
-        assert!(valid_block(1, 0, 0, 1));
-        assert!(valid_block(1, 7, 7, 8));
-        assert!(valid_block(2, u64::MAX, 15, 16));
+        assert!(Kind::DSpine.valid_block(0, 7, 0, 1));
+        assert!(Kind::DSpine.valid_block(1, 0, 0, 1));
+        assert!(Kind::DSpine.valid_block(1, 7, 7, 8));
+        assert!(Kind::DSpine.valid_block(2, u64::MAX, 15, 16));
         for (pos, pin, k, n) in [
             (0, 15, 15, 1),
             (0, 15, 0, 2),
@@ -739,7 +889,7 @@ mod tests {
             (1, u64::MAX, 8, 3),
             (1, u64::MAX, u64::MAX, 1),
         ] {
-            assert!(!valid_block(pos, pin, k, n));
+            assert!(!Kind::DSpine.valid_block(pos, pin, k, n));
         }
     }
 
@@ -823,6 +973,7 @@ mod tests {
             );
         });
         let mut client = Client {
+            kind: Kind::DSpine,
             fp8: true,
             widths: vec![15, 7],
             draft: PathBuf::new(),

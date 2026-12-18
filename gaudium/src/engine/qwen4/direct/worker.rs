@@ -37,7 +37,7 @@ use std::{
 pub(crate) use owner::Remote;
 pub use owner::{serve_dspine_worker, serve_worker};
 type Teardown = Arc<Mutex<Option<String>>>;
-const VERSION: u64 = u64::from_le_bytes(*b"G4OWNER6");
+const VERSION: u64 = u64::from_le_bytes(*b"G4OWNER7");
 const H6: &str = "/proc/self/fd/1";
 
 fn command(profile: &Path) -> Command {
@@ -118,7 +118,7 @@ pub(crate) fn start(
     profile: &Path,
     lease: Option<(&str, &Path)>,
 ) -> Result<Box<dyn GenEngine>, String> {
-    use crate::engine::insight::direct::DirectPlan;
+    use crate::engine::{insight::direct::DirectPlan, mem_report::MemReport};
     let mut spec = crate::engine::model_spec(&cfg.model_dir)?;
     if !crate::engine::mme_moe::v2_model(&spec) || spec.fp8_quantized {
         return Err("Direct worker requires a BF16 Qwen4-35B-A3B model".into());
@@ -132,11 +132,17 @@ pub(crate) fn start(
         1,
         cfg.probes_file.as_deref(),
     )?;
-    let mem_report: crate::engine::mem_report::MemReport =
-        Options::parse(Some("reports"), Some("token"))?.serving_plan(&spec, 0, plan.as_ref())?;
+    let options = Options::parse(Some("reports"), Some("token"))?;
+    let (mem_report, client): (MemReport, Option<dspine::Client>) = match &cfg.spec {
+        Some(_) => {
+            let (draft, report) = decode::dflash_plan(options, cfg, &spec, plan.as_ref())?;
+            (report, Some(dspine::Client::dflash(&draft)))
+        }
+        None => (options.serving_plan(&spec, 0, plan.as_ref())?, None),
+    };
     let radar = plan.as_ref().is_some_and(|p| p.names().query.is_some());
     let probes = plan.as_ref().is_some_and(|p| p.names().hidden.is_some());
-    let worker = spawn(cfg, spec, h6, profile, lease, (radar, probes), None)?;
+    let worker = spawn(cfg, spec, h6, profile, lease, (radar, probes), client)?;
     let total = worker.total()?;
     if mem_report.totals() != worker.ledger || !mem_report.matches_plan(total) {
         return Err("Direct worker memory plan changed after preflight".into());
@@ -156,7 +162,8 @@ fn spawn(
     ds: Option<dspine::Client>,
 ) -> Result<Worker, String> {
     let (radar, probes) = taps;
-    let (entry, label) = if ds.is_some() {
+    let q3 = ds.as_ref().is_some_and(|c| c.kind == dspine::Kind::DSpine);
+    let (entry, label) = if q3 {
         ("--q3-direct-worker", "q3-direct")
     } else {
         ("--q4-direct-worker", "q4-direct")
@@ -209,6 +216,9 @@ fn spawn(
                     .as_deref()
                     .ok_or_else(|| bad("missing probe file"))?,
             )?;
+        }
+        if !q3 {
+            w.tag(worker.ds.is_some() as u8)?;
         }
         if let Some(ds) = worker.ds.as_ref() {
             ds.open(w, cfg)?

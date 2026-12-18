@@ -1153,8 +1153,11 @@ Generate options:
                         guarded reports. The original Compact image is the default.
   --q4-direct-model <id> With --serve, select a separate BF16 text alias.
                         Other models stay on Wave. Repeat for more IDs.
-                        Use one lane, context 4096, no vision or drafter,
+                        Use one lane, context 4096, no vision,
                         Reports, token and an absolute --q4-direct-nic profile.
+                        Add --draft-model <id>=<dir> for adaptive DFlash2 on greedy
+                        requests (K=1,3,7). Sampling, logprobs and host picks use
+                        K=0. A DFlash2 alias does not cache prompt prefixes.
                         --q4-direct-worker is an internal socket entry point.
   --q4-direct-nic <dir> With --q4-direct, verify the staged scale-up NICs at boot.
                         Discovery only unless a tap is requested. Requires a staged

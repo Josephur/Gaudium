@@ -187,7 +187,7 @@ The decode axis starts at one. A window may start partway through a run.
 | `host` | Optional disjoint decode measurements outside submissions. `prepare_us` covers lease checks and Qwen4 position-dependent embedding work. `upload_us` covers input staging calls. `readout_us` covers token or candidate reads and selection, including logits and host selection when applicable. |
 | `arc`, `sample_us`, `arc_ticks` | Collector ID, asynchronous worker request through readback, and raw uncalibrated ARC ticks. No extra wall time should be added for this overlap. |
 | `sample`, `dropped` | Sample status and cumulative producer record loss in this run |
-| `routes` | Qwen4 only, `[40][8]` unsigned expert IDs in retained projection order. Present for `ok` decode steps only. |
+| `routes` | Qwen4 only, `[40][8]` unsigned expert IDs in retained projection order. Present for `ok` decode steps only. For DFlash2 these describe the first input row of the step. |
 | `channels`, `bf16_peaks` | Dense only, 16 channels and `[64][rows]` unsigned BF16 magnitude bits. Present for `ok` decode steps only. |
 
 One completed drain precedes each sample. `prefill` has no layer sample.
@@ -251,11 +251,13 @@ the NIC. The other NIC services are independent opt-ins.
    program. Check allocation ownership, length, alignment, disjointness
    and each sampled range against the address window. The NIC reads
    completed HBM rows and returns packed results in its own DCCM.
-2. For Qwen4-35B-A3B, use the one-token Reports plan. For each layer
-   check both compact projection lists for agreement before packing
-   eight unique slot IDs. Reject the entire sample on a bad pair. These
-   retained lists do not preserve scores. A union of several tokens'
-   experts would lose the per-token assignment.
+2. For Qwen4-35B-A3B, check both compact projection lists for agreement
+   before packing eight unique expert IDs per layer. The Direct DFlash2
+   worker projects just the first row after the target drains. The router
+   opens slots in first-seen order, so the first eight are always that
+   row's choices. Later rows can reuse those experts or open more slots.
+   Reject the entire sample on a bad pair. The observation contains no
+   scores and says nothing about the additional rows' expert choices.
 3. For Qwen3.8-27B, read one BF16 magnitude per row per layer, preserving
    nonfinite indications. With collection enabled, a one-row program
    alternates between two rows of its existing 16-row output allocation.

@@ -24,6 +24,7 @@ pub(in crate::server) enum Route {
         images: bool,
     },
     Qwen4 {
+        dflash: bool,
         h6: PathBuf,
         profile: PathBuf,
         bytes: u64,
@@ -53,6 +54,8 @@ impl Route {
     pub(in crate::server) fn configure(&self, cfg: &mut Qwen3Config) {
         if matches!(self, Self::DSpine { .. }) {
             configure_dspine(cfg);
+        } else if matches!(self, Self::Qwen4 { dflash: true, .. }) {
+            configure_dflash(cfg);
         }
     }
 
@@ -85,8 +88,16 @@ impl Route {
                     Err("Direct workers require Linux x86-64".into())
                 }
             }
-            Self::Qwen4 { h6, profile, .. } => {
+            Self::Qwen4 {
+                h6,
+                profile,
+                dflash,
+                ..
+            } => {
                 validate_options(cfg)?;
+                if *dflash != cfg.spec.is_some() {
+                    return Err("Direct DFlash2 configuration changed after admission".into());
+                }
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 {
                     let lease = grant.map(|g| (g.owner.as_str(), g.dir.as_path()));
@@ -137,13 +148,25 @@ fn select_families<'a>(
     Ok(())
 }
 
+fn configure_dflash(cfg: &mut Qwen3Config) {
+    // The token-only snapshots do not contain the draft context ring.
+    cfg.prefix_slots = 0;
+    cfg.prefix_ram_reservation = Some(0);
+    cfg.host_cache = None;
+}
+
 fn validate_options(cfg: &Qwen3Config) -> Result<(), String> {
     use crate::engine::lm_head::LmHeadPrecision;
     use crate::verified::{IkMoeForm, KvDtype};
     if cfg.max_ctx != KV_CHUNK
         || cfg.lanes != 1
         || !matches!(cfg.precision, WeightPrecision::Bf16 | WeightPrecision::Auto)
-        || cfg.spec.is_some()
+        || cfg.spec.as_ref().is_some_and(|s| {
+            !matches!(
+                s.method,
+                crate::engine::qwen3::spec::SpecMethod::DFlash2 { .. }
+            ) || !s.draft_k.is_empty()
+        })
         || cfg.vision_max_patches != 0
         || cfg.audio_max_tokens != 0
         || cfg.embed_mode
@@ -160,7 +183,7 @@ fn validate_options(cfg: &Qwen3Config) -> Result<(), String> {
         || cfg.moe_cache_host_mb != 0
         || !matches!(cfg.moe_form, IkMoeForm::IkMoeAuto | IkMoeForm::IkMoeRouted)
     {
-        return Err("Direct Qwen4 needs BF16 text, context 4096, one lane, K=0, no vision, weight patches, steering or expert cache".into());
+        return Err("Direct Qwen4 needs BF16 text, context 4096, one lane, K=0 or adaptive DFlash2, no vision, weight patches, steering or expert cache".into());
     }
     Ok(())
 }
@@ -256,7 +279,9 @@ pub fn run_routed_server(
     let options = crate::nic::options::get();
     if options.watchdog || options.recorder || options.capture_dir.is_some() || options.asks_steer()
     {
-        return Err("Direct aliases support context radar, mind reader and observatory on the NICs".into());
+        return Err(
+            "Direct aliases support context radar, mind reader and observatory on the NICs".into(),
+        );
     }
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     {
@@ -338,28 +363,37 @@ pub fn run_routed_server(
                 if own.and_then(|o| o.max_ctx).unwrap_or(cfg.max_ctx) != KV_CHUNK
                     || own.and_then(|o| o.parallel).unwrap_or(cfg.parallel) != 1
                     || own.is_some_and(|o| {
-                        o.draft_model.is_some()
-                            || o.own_mtp
+                        o.own_mtp
                             || o.ple_tier.is_some()
                             || o.vision_device.is_some()
                             || o.pooling.is_some()
                             || o.embed_batch.is_some()
                     })
                 {
-                    return Err(format!("Direct alias {id} requires context 4096, one lane, no drafter, vision or embedding options"));
+                    return Err(format!("Direct alias {id} requires context 4096, one lane, no MTP, vision or embedding options"));
                 }
                 let ctx = served_max_ctx(&cfg, id, &entry.dir);
                 let mut spec = crate::engine::model_spec(&entry.dir)?;
                 if !crate::engine::mme_moe::v2_model(&spec) || spec.fp8_quantized {
                     return Err(format!("Direct alias {id} requires Qwen4-35B-A3B BF16"));
                 }
-                let (qcfg, _) = engine_config_of(&cfg, id, &entry.dir, ctx);
+                let (mut qcfg, _) = engine_config_of(&cfg, id, &entry.dir, ctx);
                 validate_options(&qcfg).map_err(|e| format!("Direct alias {id}: {e}"))?;
                 spec.moe_routed = true;
-                let bytes = options.serving_bytes(&spec, 0, qcfg.probes_file.as_deref(), true)?;
+                let requested = own.is_some_and(|o| o.draft_model.is_some());
+                if requested != qcfg.spec.is_some() {
+                    return Err(format!("Direct alias {id} requires an explicit matching DFlash2 profile for speculation"));
+                }
+                let bytes = if requested {
+                    configure_dflash(&mut qcfg);
+                    options.dflash_bytes(&spec, &qcfg)?
+                } else {
+                    options.serving_bytes(&spec, 0, qcfg.probes_file.as_deref(), true)?
+                };
                 routes.insert(
                     id.clone(),
                     Route::Qwen4 {
+                        dflash: requested,
                         h6: h6.clone(),
                         profile: profile.clone(),
                         bytes,
@@ -401,6 +435,7 @@ mod tests {
         let routes = Comparison::Aliases(Routes::from([(
             "q4-direct".to_owned(),
             Route::Qwen4 {
+                dflash: false,
                 h6: "unused-h6".into(),
                 profile: "unused-profile".into(),
                 bytes: 1,
@@ -432,6 +467,46 @@ mod tests {
             mutate(&mut c);
             assert!(validate_options(&c).is_err());
         }
+    }
+
+    #[test]
+    fn direct_dflash_profile_leaves_token_and_dspine_settings_untouched() {
+        use crate::engine::qwen3::spec::{SpecConfig, SpecMethod};
+        let mut c = Qwen3Config::new("model".into(), "kernels".into());
+        c.prefix_slots = 3;
+        let q4 = Route::Qwen4 {
+            dflash: false,
+            h6: "h".into(),
+            profile: "nic".into(),
+            bytes: 16,
+        };
+        q4.configure(&mut c);
+        assert_eq!(c.prefix_slots, 3);
+        let q4 = Route::Qwen4 {
+            dflash: true,
+            h6: "h".into(),
+            profile: "nic".into(),
+            bytes: 16,
+        };
+        c.spec = Some(SpecConfig {
+            method: SpecMethod::DFlash2 {
+                draft_model: "draft".into(),
+            },
+            draft_k: vec![],
+        });
+        validate_options(&c).unwrap();
+        q4.configure(&mut c);
+        assert_eq!(c.prefix_slots, 0);
+        assert_eq!(c.prefix_ram_reservation, Some(0));
+        c.spec.as_mut().unwrap().draft_k = vec![7];
+        assert!(validate_options(&c).is_err());
+        c.spec = Some(SpecConfig {
+            method: SpecMethod::DSpine {
+                draft_model: "draft".into(),
+            },
+            draft_k: vec![],
+        });
+        assert!(validate_options(&c).is_err());
     }
 
     #[test]
@@ -471,6 +546,7 @@ mod tests {
     #[test]
     fn dspine_cache_settings_are_local_and_repeatable() {
         let q4 = Route::Qwen4 {
+            dflash: false,
             h6: "h6".into(),
             profile: "q4".into(),
             bytes: 9,

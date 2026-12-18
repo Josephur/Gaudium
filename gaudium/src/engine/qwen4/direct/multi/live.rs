@@ -2,8 +2,10 @@ mod confidence;
 mod request;
 mod reset;
 mod speculate;
+mod taps;
 use super::super::planner::WIDTHS;
 use super::*;
+use crate::engine::insight::direct::{observer::Reports, DirectPlan};
 use crate::{
     engine::{
         mem_report::MemReport,
@@ -16,6 +18,7 @@ use crate::{
 };
 use g2cf_exec::{runtime::dag::DagConfig, tpc::H6_BYTES};
 use std::time::Instant;
+pub(in crate::engine::qwen4::direct) use taps::Taps;
 
 const VOCAB: usize = 248320;
 
@@ -23,7 +26,8 @@ struct Pair<'a> {
     plan: &'a RowsPlan,
     bindings: RowsBindings<'a>,
     programs: [PreparedDag; 2],
-    _storage: ResidentBuffer,
+    storage: ResidentBuffer,
+    published: Vec<u32>,
     stock: u32,
     widths: rows::Rows,
 }
@@ -163,12 +167,13 @@ impl<'a> Pair<'a> {
             s.verify_program(&dag)?;
             pairs.push(dag);
         }
-        let (stock, _) = counts.ok_or("no resident programs")?;
+        let (stock, published) = counts.ok_or("no resident programs")?;
         Ok(Self {
             plan: p,
             bindings: bind()?,
             programs: pairs.try_into().map_err(|_| "missing program parity")?,
-            _storage: storage,
+            storage,
+            published,
             stock,
             widths: width,
         })
@@ -187,6 +192,7 @@ struct Session<'s, 'p> {
     buf: Buffers,
     ple: &'s HostPle,
     pairs: Vec<Pair<'p>>,
+    counters: Option<(Reports, Reports)>,
 }
 fn control(value: usize) -> Result<[u8; 4]> {
     Ok(i32::try_from(value)?.to_le_bytes())
@@ -263,11 +269,13 @@ impl Session<'_, '_> {
             return Err("invalid state cursor or token".into());
         }
         let span = |n: &str| pair.bindings.tensor(n, l.odd);
+        let start = self.counters.map(|_| Instant::now());
         let mut ple = vec![0; 4096 * t];
         self.ple.tables[0]
             .1
             .lookup_bf16_bytes(&l.ctx, input, &mut ple)?;
         super::super::finite(&[&ple])?;
+        let prepared = start.map(|_| Instant::now());
         self.buf.put(self.s, span("L1_ple_emb")?, &ple)?;
         self.buf.put(self.s, span("ids")?, &ids(input))?;
         if t > 1 {
@@ -280,6 +288,7 @@ impl Session<'_, '_> {
         self.buf.put(self.s, span("cursor")?, &control(l.pos)?)?;
         self.buf.put(self.s, span("a_in")?, &control(l.slot)?)?;
         self.lease.verify()?;
+        let uploaded = prepared.map(|_| Instant::now());
         let r = self.s.run(&pair.programs[usize::from(l.odd)])?;
         if r.mme_passthrough != pair.stock
             || !rows::counters(
@@ -296,6 +305,7 @@ impl Session<'_, '_> {
             .into());
         }
         self.lease.verify()?;
+        let readback = uploaded.map(|_| Instant::now());
         let tokens = words(&self.buf.read(self.s, span("tokens")?)?)?;
         if tokens.len() != t || tokens.iter().any(|x| !(0..248320).contains(x)) {
             return Err(format!("invalid row readout {tokens:?}").into());
@@ -305,6 +315,14 @@ impl Session<'_, '_> {
             .zip(&input[1..])
             .take_while(|(a, b)| a == b)
             .count();
+        if let (Some((stats, _)), Some(start), Some(prepared), Some(uploaded), Some(readback)) =
+            (&mut self.counters, start, prepared, uploaded, readback)
+        {
+            stats.add(&r);
+            stats.prepare += prepared - start;
+            stats.upload += uploaded - prepared;
+            stats.readout += readback.elapsed();
+        }
         Ok(Reply { tokens, count })
     }
 }
@@ -324,6 +342,7 @@ impl Setup {
         spec: &ModelSpec,
         pins: &Path,
         dir: &Path,
+        taps: Option<&DirectPlan>,
     ) -> Result<Self> {
         use super::super::decode::{COMPACT, SETUP};
         use crate::verified::HbmCat::*;
@@ -352,7 +371,16 @@ impl Setup {
         let ids = line_bytes(super::super::planner::RING);
         // TODO(rusty-bends-overhaul): reserved model, largest target step,
         // draft and zero storage cover each allocation once, including page rounding.
+        let nic = taps.map_or(0, DirectPlan::hbm_bytes);
+        let projection = if taps.is_some_and(DirectPlan::observes) {
+            taps::check_object(pins)?;
+            taps::BYTES
+        } else {
+            0
+        };
         let used = [
+            nic,
+            projection,
             layout.bytes(),
             scratch,
             weights,
@@ -384,6 +412,13 @@ impl Setup {
             (CatWeights, "DFlash2", "weights and vocabulary", weights),
             (CatCheckpoints, "DFlash2", "context and block state", state),
             (CatScratch, "DFlash2", "activations and residual taps", temp),
+            (CatOther, "NIC", "attention and probe staging", nic),
+            (
+                CatOther,
+                "NIC",
+                "verified route planes and offsets",
+                projection,
+            ),
             (CatOther, "reset", "zero source", reset::BYTES),
             (CatOther, "model", "page padding", config.hbm_bytes - used),
             (
@@ -445,6 +480,7 @@ impl Setup {
             buf,
             ple,
             pairs,
+            counters: None,
         };
         let draft = self.draft.prepare(&mut session)?;
         session.verify()?;
