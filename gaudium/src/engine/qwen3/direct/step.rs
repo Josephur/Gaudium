@@ -2,13 +2,14 @@
 //! only after its last synchronous drain.
 pub(super) mod chunk;
 mod order;
+pub(super) mod pages;
 pub(super) mod stagger;
 mod windows;
 mod z_split;
 use super::{
     abi::{self, Bound, Program, Slot, Texts},
     layout::Views,
-    product::{Dense, Format},
+    product::{Dense, Format, Input},
     Result,
 };
 use super::{cast_shape, DRAFT_PREFIX};
@@ -303,6 +304,23 @@ impl Lower<'_> {
                 name: v.name,
             });
         }
+        // TODO(rusty-bends-overhaul): the query stays a single page. Only
+        // the two target stores address the complete absolute KV extent.
+        if self.v.layout.long() && n.guid == "gaudium_attn_prep" {
+            let [.., k, v] = args.as_mut_slice() else {
+                return Err("missing target KV".into());
+            };
+            for a in [k, v] {
+                if a.dims != [256, 4096, 4]
+                    || !a.name.starts_with('L')
+                    || !super::layout::kv(a.name)
+                {
+                    return Err("invalid paged attention output".into());
+                }
+                a.dims[2] = 256;
+                a.span = self.v.part(a.name, super::LONG * 2048)?;
+            }
+        }
         self.split.view(n, &mut args, self.v.t)?;
         // The target input norm consumes the pre-rounded coefficient.
         // Drafter RMS norms consume their original, unbiased weights.
@@ -403,6 +421,33 @@ impl Lower<'_> {
         let a = self.v.tensor(x)?;
         let b = self.v.tensor(w)?;
         let c = self.v.tensor(y)?;
+        if self.v.layout.long() && kind == Format::Partial && u64::from(k) == super::RING {
+            if (m, cols, batches) != (64, 128, 8) {
+                return Err("unqualified DSpine ring reduction".into());
+            }
+            let layer = (0..5)
+                .find(|i| n.name == format!("D{i}_pv_ctx"))
+                .ok_or_else(|| format!("unexpected draft PV {}", n.name))?;
+            let dst = |i| self.v.part(&format!("#draft_pv.{layer}.{i}"), y.bytes);
+            let (left, right) = (dst(0)?, dst(1)?);
+            let ops = super::product::draft_values(a, b, [left, right])?;
+            self.calls.extend(ops.into_iter().map(Call::Project));
+            let arg = |elem, span| Arg {
+                elem,
+                span,
+                dims: vec![65536],
+                name: "ring PV",
+            };
+            return self.kernel(
+                "add_fwd_bf16",
+                &[],
+                &[
+                    arg(Operand::Input(Element::Bf16), left),
+                    arg(Operand::Input(Element::Bf16), right),
+                    arg(Operand::Output(Element::Bf16), c),
+                ],
+            );
+        }
         let raw = if quant {
             self.v.part(&format!("#raw.{}", y.name), y.bytes)?
         } else {
@@ -435,10 +480,18 @@ impl Lower<'_> {
             n: cols,
             batches,
         };
+        let local = self.v.local.is_some_and(|s| s.area_contains(a));
         let ops = if self.split.ids.contains(&y.id) {
-            z_split::project(d, [a, b, raw])?
+            z_split::project_at(d, [a, b, raw], local)?
         } else {
-            d.for_prefix([a, b, raw], self.v.attention)
+            let input = if local {
+                Input::Sram
+            } else if self.v.layout.long() {
+                Input::PagedHbm
+            } else {
+                Input::Hbm
+            };
+            d.for_location([a, b, raw], self.v.attention, input)
                 .map_err(|e| format!("{d:?}: {e}"))?
         };
         self.calls.extend(ops.into_iter().map(Call::Project));
@@ -543,6 +596,7 @@ pub(super) struct Section {
 pub(super) struct Compiled {
     pub program: PreparedDag,
     pub physical: u32,
+    pub page: Option<usize>,
 }
 impl Section {
     // TODO(rusty-bends-overhaul): compare every input to ordered() before
@@ -618,6 +672,7 @@ impl Section {
         Ok(Compiled {
             program: prog,
             physical: self.tiles(),
+            page: pages::layer(&self.name),
         })
     }
 }
@@ -629,6 +684,52 @@ pub(super) fn lower(
     visual: bool,
 ) -> Result<Vec<Section>> {
     let nodes = g.node_io_views();
+    if let Some(bank) = v.local {
+        if v.pair
+            || v.t != 256
+            || v.attention != super::commands::Attention::Full
+            || !v.layout.long()
+        {
+            return Err("invalid SRAM program".into());
+        }
+        let mut produced = BTreeSet::new();
+        for node in &nodes {
+            for (write, items) in [(false, &node.inputs), (true, &node.outputs)] {
+                for tensor in items {
+                    if bank.input(tensor.name)?.is_none() {
+                        continue;
+                    }
+                    let layer =
+                        super::layout::layer(node.name).ok_or("activation outside target")?;
+                    let owner =
+                        super::layout::layer(tensor.name).ok_or("activation missing layer")?;
+                    // h0 has a standalone norm. Each later h is produced
+                    // by the previous layer and lives through the next cut.
+                    let producer = if write && tensor.name.ends_with("_h") {
+                        owner.saturating_sub(1)
+                    } else {
+                        owner
+                    };
+                    if layer != producer
+                        || if write {
+                            !produced.insert(tensor.id)
+                        } else {
+                            !produced.contains(&tensor.id)
+                        }
+                    {
+                        return Err(format!(
+                            "nonlocal SRAM activation {} at {}",
+                            tensor.name, node.name
+                        )
+                        .into());
+                    }
+                }
+            }
+        }
+        if produced.len() != super::layout::LAYERS * bank.sites() {
+            return Err(format!("wrong number of local projections: {}", produced.len()).into());
+        }
+    }
     let deps = g.direct_dependencies()?;
     if visual
         && !nodes.first().is_some_and(|n| {
@@ -700,7 +801,9 @@ pub(super) fn lower(
         // TODO(rusty-bends-overhaul): an image replaces the gathered
         // embeddings after the first drain. Drafting observes committed
         // target choices after the last target window has drained.
-        let grouping = if v.pair {
+        let grouping = if v.local.is_some() {
+            super::layout::layer
+        } else if v.pair {
             stagger::group
         } else {
             super::layout::section
@@ -720,7 +823,20 @@ pub(super) fn lower(
         };
         let is_readout =
             matches!(v.t, 8 | 16) && matches!(n.name, "blk_logits_gemm8" | "blk_logits_gemm");
-        let cut = is_readout
+        // A long target can replace just QK through combine with a
+        // sequence over the populated cache pages. Drain before either
+        // boundary so no consumer sees a partially accumulated result.
+        let paged = v.layout.long() && !v.pair && v.attention == super::commands::Attention::Full;
+        let attention = paged
+            && (pages::layer(n.name).is_some()
+                || n.name.starts_with('L') && n.name.ends_with("_attn_post"));
+        // The ring's probability tensor has a dense writer and two
+        // strided readers. The SDK only accepts a single matching layout
+        // within one program. Complete the writer before either slice.
+        let ring_pv = v.layout.long() && n.name.starts_with('D') && n.name.ends_with("_pv_ctx");
+        let cut = ring_pv
+            || attention
+            || is_readout
             || boundary
             || (visual && j == 1)
             || n.name == "ctx_concat"
@@ -850,9 +966,27 @@ pub(super) fn lower(
             }
         }
     }
+    if v.layout.long() && !v.pair && v.attention == super::commands::Attention::Full && target {
+        pages::check_boundaries(&parts)?;
+    }
     for p in &parts {
         if !(1..=4096).contains(&p.len()) {
             return Err(format!("oversized section {} {}", p.name, p.len()).into());
+        }
+    }
+    // TODO(rusty-bends-overhaul): the block starts at df_ids for T16.
+    // The five ring cuts occur strictly after the start of the block.
+    if target && v.layout.long() && matches!(v.t, 8 | 16) {
+        let first = parts
+            .len()
+            .checked_sub(if v.t == 16 { 8 } else { 7 })
+            .ok_or("missing draft sections")?;
+        let draft = &parts[first..];
+        if draft[0].name != "ctx_concat"
+            || (v.t == 16 && draft[1].name != "df_ids")
+            || (0..5).any(|i| draft[draft.len() - 6 + i].name != format!("D{i}_pv_ctx"))
+        {
+            return Err("unexpected DSpine ring section order".into());
         }
     }
     if target {
@@ -868,7 +1002,8 @@ pub(super) fn lower(
         {
             let mut audited = 0;
             for section in &parts {
-                audited += z_split::audit(section, l.lib, v.t, v.native.is_some())?;
+                audited +=
+                    z_split::audit(section, l.lib, v.t, v.native.is_some(), v.local.is_some())?;
             }
             assert_eq!(audited, l.split.ids.len());
         }

@@ -8,7 +8,7 @@ use super::{
     nic,
     step::{self, stagger, Compiled},
     stream::Weights,
-    Result, KV_CHUNK,
+    Result,
 };
 use super::{Event, Load, Prepared, Request};
 use crate::engine::insight::direct::{
@@ -102,6 +102,7 @@ impl Pair {
 /// pair is batched. The last partial pair can have one or two serial tiles.
 /// A single batched tile is prepared only at the start of the prompt.
 pub(super) fn batched_prefix(rows: usize, fp8: bool) -> usize {
+    let rows = rows.min(MAX as usize);
     let start = rows / (2 * ROWS) * (2 * ROWS);
     let remaining = rows - start;
     if let Some(n) = pair_len(start, rows, false, false) {
@@ -143,6 +144,7 @@ pub(super) struct Runner<'a> {
     fp8: bool,
     batched: BTreeMap<u32, Vec<Rc<Compiled>>>,
     code: BTreeMap<(u32, bool, Attention), Vec<Rc<Compiled>>>,
+    pages: Option<step::pages::Bank<Compiled>>,
     cost: crate::tree::TreeCost,
     sampled: BTreeMap<u32, Compiled>,
     clear: super::clear::Reset,
@@ -153,6 +155,13 @@ pub(super) struct Runner<'a> {
     observer: Option<&'a mut Observer>,
     reports: Option<[Reports; 2]>,
 }
+// TODO(rusty-bends-overhaul): a complete group of four 64-row solves
+// consumes the live state of the preceding tile, including after an image.
+// The same valid-row bound and parity apply to speculative and plain runs.
+fn batched_stream(long: bool, width: u32, view: Attention) -> bool {
+    long && width == 256 && view == Attention::Full
+}
+
 fn raw(xs: &[u32]) -> Vec<u8> {
     xs.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
@@ -170,7 +179,7 @@ impl Runner<'_> {
         if self.images.is_none() && images.is_none() {
             return Ok(());
         }
-        let (cos, sin) = image::positions(model, vs, images.as_ref())?;
+        let (cos, sin) = image::positions(model, vs, images.as_ref(), self.layout.context())?;
         for (name, data) in [("rope_c", cos), ("rope_s", sin)] {
             let f = self.layout.fields.get(name).ok_or("missing rotary table")?;
             if f.bytes != data.len() as u64 || f.offset + f.bytes > self.layout.weight_bytes {
@@ -182,8 +191,8 @@ impl Runner<'_> {
         self.images = images;
         Ok(())
     }
-    // TODO(rusty-bends-overhaul): reset both parity banks, KV and draft
-    // rings before row zero. No historic row may survive a model request.
+    // TODO(rusty-bends-overhaul): reset parity banks and draft state. Long
+    // target KV rows always have an authenticated prefix or a fresh writer.
     fn reset(&mut self) -> Result<()> {
         self.lease.before_program()?;
         self.clear.run(self.s)?;
@@ -296,7 +305,17 @@ impl Runner<'_> {
     fn part(&mut self, w: u32, odd: bool, which: RunPart, pos: u32) -> Result<()> {
         // TODO(rusty-bends-overhaul): the entire submitted tile fits the
         // selected capacity, including rejected and padded suffix rows.
-        let view = Attention::select(pos, w, |v| self.code.contains_key(&(w, odd, v)))?;
+        let end = u64::from(pos) + u64::from(w);
+        if end > self.layout.context() {
+            return Err("Direct attention past context".into());
+        }
+        let paged =
+            end > super::KV_CHUNK && matches!(which, RunPart::Target | RunPart::Prompt { .. });
+        let view = if end > super::KV_CHUNK {
+            Attention::Full
+        } else {
+            Attention::select(pos, w, |v| self.code.contains_key(&(w, odd, v)))?
+        };
         let program = if matches!(which, RunPart::Prompt { batched: true, .. }) {
             if pos != 0 || odd || w > Attention::Early.width() {
                 return Err("invalid starting state for batched prompt".into());
@@ -306,10 +325,11 @@ impl Runner<'_> {
             self.code.get(&(w, odd, view))
         }
         .ok_or("unprepared program")?;
+        let block_sections = if self.layout.long() { 6 } else { 1 };
         let draft_parts = match w {
             1 => 0,
-            8 => 1,
-            16 => 2,
+            8 => block_sections,
+            16 => block_sections + 1,
             64 | 128 | 256 => 1,
             _ => return Err("unsupported program".into()),
         };
@@ -323,32 +343,50 @@ impl Runner<'_> {
             (RunPart::Prompt { spine, .. }, 64 | 128 | 256) => {
                 &program[..count + usize::from(spine)]
             }
-            (RunPart::Head, 1) | (RunPart::Block, 16) => program
+            (RunPart::Block, 16) => &program[count + 1..],
+            (RunPart::Head, 1) => program
                 .last_chunk::<1>()
                 .ok_or("missing suffix")?
                 .as_slice(),
             _ => return Err("invalid phase".into()),
         };
+        if paged {
+            self.lease.before_program()?;
+            self.pages
+                .as_ref()
+                .ok_or("missing attention pages")?
+                .cursors(self.s, self.slab, pos, w)?;
+        }
         for (index, buf) in parts.iter().enumerate() {
             let draft = matches!(which, RunPart::Draft | RunPart::Block)
                 || (matches!(which, RunPart::Prompt { spine: true, .. }) && index == count);
-            let preparing = self.measure();
-            self.lease.before_program()?;
-            if let (Some(start), Some(stats)) = (preparing, &mut self.reports) {
-                stats[usize::from(draft)].prepare += start.elapsed();
+            let mut submit = |cmd: &Compiled| -> Result<()> {
+                let preparing = self.reports.as_ref().map(|_| Instant::now());
+                self.lease.before_program()?;
+                if let (Some(start), Some(stats)) = (preparing, &mut self.reports) {
+                    stats[usize::from(draft)].prepare += start.elapsed();
+                }
+                let r = self.s.run(&cmd.program)?;
+                if let Some(stats) = &mut self.reports {
+                    stats[usize::from(draft)].add(&r);
+                }
+                if (r.mme_patched, r.mme_skipped, r.mme_passthrough) != (0, 0, cmd.physical) {
+                    return Err(format!(
+                        "invalid physical MME total {} vs {}",
+                        r.mme_passthrough, cmd.physical
+                    )
+                    .into());
+                }
+                Ok(())
+            };
+            if let Some(layer) = buf.page.filter(|_| paged) {
+                self.pages
+                    .as_ref()
+                    .ok_or("missing attention pages")?
+                    .visit(layer, pos, w, submit)?;
+            } else {
+                submit(buf)?;
             }
-            let r = self.s.run(&buf.program)?;
-            if let Some(stats) = &mut self.reports {
-                stats[usize::from(draft)].add(&r);
-            }
-            if (r.mme_patched, r.mme_skipped, r.mme_passthrough) != (0, 0, buf.physical) {
-                return Err(format!(
-                    "invalid physical MME total {} vs {}",
-                    r.mme_passthrough, buf.physical
-                )
-                .into());
-            }
-
             if matches!(which, RunPart::Target | RunPart::Prompt { .. }) && index == 0 {
                 if let Some(img) = &self.images {
                     let dst = self
@@ -359,7 +397,7 @@ impl Runner<'_> {
                     if dst.bytes < 10240 * u64::from(w) || dst.offset < self.layout.weight_bytes {
                         return Err("invalid embedding activation".into());
                     }
-                    for r in img.overlap(pos, w)? {
+                    for r in img.overlap(pos, w, self.layout.context())? {
                         self.s.upload_range(
                             self.slab,
                             dst.offset + r.offset,
@@ -386,7 +424,7 @@ impl Runner<'_> {
         if !matches!(w, 64 | 128 | 256)
             || !(1..=ids.len()).contains(&rows)
             || (!last && rows != ids.len())
-            || pos > MAX - w
+            || pos > self.layout.context() as u32 - w
             || ids.iter().any(|&id| id >= V)
         {
             return Err("prompt tile out of bounds".into());
@@ -440,7 +478,7 @@ impl Runner<'_> {
     fn launch(&mut self, ids: &[u32], pos: u32, odd: bool, previous: u32) -> Result<Vec<u32>> {
         let w = u32::try_from(ids.len())?;
         if !matches!(w, 1 | 8 | 16)
-            || pos > MAX - w
+            || pos > self.layout.context() as u32 - w
             || ids.iter().any(|&x| x >= V)
             || previous >= 16
             || previous > pos
@@ -526,6 +564,9 @@ impl Runner<'_> {
     fn verify(&mut self) -> Result<()> {
         self.lease.verify()?;
         self.clear.verify(self.s)?;
+        if let Some(p) = &self.pages {
+            p.verify(self.s, self.lease)?;
+        }
         if let Some(cache) = &self.cache {
             cache.verify(self.s)?;
         }
@@ -663,7 +704,7 @@ pub(super) fn run(
     let gs = graphs(&load.model, &load.dc);
     let mut layout = Layout::plan(&gs, cfg.prefix_slots != 0)?;
     layout.split_k0 = crate::nic::options::get().observatory;
-    let taps = nic::plan(&load.model, cfg.probes_file.as_deref())?;
+    let taps = nic::plan(&load.model, cfg.probes_file.as_deref(), cfg.max_ctx)?;
     require_profile(taps.is_some(), load.nic.is_some())?;
     let extra = taps.as_ref().map_or(0, DirectPlan::hbm_bytes);
     let choices = commands::Profile {
@@ -671,7 +712,7 @@ pub(super) fn run(
         prefix: cfg.prefix_slots != 0,
         images: load.vision.is_some(),
     }
-    .choices()?;
+    .for_context(layout.long())?;
     let offers = choices.iter().map(|c| c.plan).collect::<Vec<_>>();
     let largest = *offers.last().ok_or("no Direct command plans")?;
     let (config, _) = memory(&layout, extra, largest)?;
@@ -724,6 +765,22 @@ pub(super) fn run(
         lease.before_program()?;
         s.install_h6(&tables)?;
         let mut lib = step::Library::new();
+        let local = if layout.long() {
+            let bytes = super::layout::Local::bytes(load.model.fp8_weights);
+            if s.sram_remaining() < bytes + super::clear::LONG_TILE {
+                return Err("Direct prompt and zero tile exceed SRAM".into());
+            }
+            let buf = s.alloc_sram_aligned(bytes, 128)?;
+            if cfg.verbose {
+                eprintln!("[gaudium] prompt SRAM remaining {}", s.sram_remaining());
+            }
+            Some(super::layout::Local::new(
+                buf.span(),
+                load.model.fp8_weights,
+            )?)
+        } else {
+            None
+        };
         let mut prompt_stages = Vec::new();
         let mut programs = vec![];
         let mut readout_parts = vec![];
@@ -790,6 +847,12 @@ pub(super) fn run(
                     }
                     let mut views = layout.bind(slab.span(), w, odd)?;
                     views.attention = view;
+                    if w == 256 && view == Attention::Full {
+                        views.local = local;
+                    }
+                    if batched_stream(layout.long(), w, view) {
+                        views.native = Some(scratch.span());
+                    }
                     let lower = |lib: &mut step::Library| {
                         step::lower(&g, views, lib, &cfg.kernels_dir, host.is_some())
                     };
@@ -836,7 +899,28 @@ pub(super) fn run(
             }
         }
         lease.before_program()?;
+        let long_plan = layout
+            .long()
+            .then(|| {
+                step::pages::Plan::new(
+                    &layout,
+                    slab.span(),
+                    &mut lib,
+                    &cfg.kernels_dir,
+                    load.model.fp8_weights,
+                )
+            })
+            .transpose()?;
         let kernels = lib.stage(&mut s)?;
+        let pages = long_plan
+            .map(|p| p.prepare(&mut s, &kernels, &lease))
+            .transpose()?;
+        if pages.is_some() && cfg.verbose {
+            eprintln!(
+                "[gaudium] Direct long attention programs: {:?}",
+                s.command_footprint()
+            );
+        }
         let mut code = BTreeMap::new();
         let mut readouts = BTreeMap::new();
         for (key, full, shortlist) in readout_parts {
@@ -962,10 +1046,11 @@ pub(super) fn run(
             )?);
         }
         lease.before_program()?;
-        let clear = super::clear::Reset::build(&mut s, slab, &layout)?;
+        let clear = super::clear::Reset::build(&mut s, slab, &layout, &lease)?;
         lease.before_program()?;
         let before_cache = s.free_command_pages();
-        let cache = super::snapshot::Cache::build(&mut s, &layout, slab.span())?;
+        let cache = super::snapshot::Cache::build(&mut s, &layout, slab.span())
+            .map_err(|e| format!("Direct prefix programs: {e}"))?;
         let actual = s.command_footprint();
         choice.verify(actual)?;
         if cfg.verbose {
@@ -987,6 +1072,7 @@ pub(super) fn run(
             lease: &lease,
             slab,
             layout: &layout,
+            pages,
             code,
             fp8: load.model.fp8_weights,
             paired,
@@ -1099,6 +1185,7 @@ impl VerifiedBlock {
         pos: usize,
         odd: bool,
         widths: &[u64],
+        limit: u64,
     ) -> Result<(Vec<u32>, Vec<u32>)> {
         let w = self.votes.len();
         if self.pos != pos
@@ -1110,7 +1197,7 @@ impl VerifiedBlock {
             } else {
                 !widths.contains(&(w as u64 - 1))
             })
-            || pos > MAX as usize - w
+            || pos.checked_add(w).is_none_or(|end| end as u64 > limit)
         {
             return Err("Direct successor does not match its verification".into());
         }
@@ -1123,6 +1210,23 @@ fn stopped(flag: &std::sync::atomic::AtomicBool) -> bool {
 }
 fn done(report: GenReport, vision: Option<VisionReport>) -> Event {
     Event::Done(Box::new(report), vision)
+}
+
+// TODO(rusty-bends-overhaul): only overlap a drained prefix with a
+// strictly later tile. Join before publishing, cancellation or reuse.
+fn overlap_radar<R>(
+    old: Option<impl FnOnce() -> std::result::Result<(), String> + Send>,
+    issue: impl FnOnce() -> Result<R>,
+) -> Result<R> {
+    let Some(task) = old else { return issue() };
+    std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new()
+            .name("prefill-radar".into())
+            .spawn_scoped(scope, task)?;
+        let tile = issue();
+        worker.join().map_err(|_| "prefill radar thread failed")??;
+        tile
+    })
 }
 
 impl Runner<'_> {
@@ -1167,9 +1271,6 @@ impl Runner<'_> {
             report.stopped_by_cancel = cancelled();
             return Ok(done(report, vision));
         }
-        if let Some(t) = readouts.as_mut() {
-            t.begin(p.insight.clone())?
-        }
         if let Some(observer) = self.observer.as_deref_mut() {
             observer.begin(prompt);
             self.reports = Some(Default::default());
@@ -1193,7 +1294,7 @@ impl Runner<'_> {
                     patches: r.images.iter().map(|i| (i.grid_h * i.grid_w) as u64).sum(),
                     image_tokens: im.layout.image_tokens() as u64,
                     encode_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                    rope_rows: KV_CHUNK,
+                    rope_rows: self.layout.context(),
                     rope_delta: im.layout.delta,
                     ..Default::default()
                 });
@@ -1236,6 +1337,21 @@ impl Runner<'_> {
                 }
             }
         }
+        if !reuse_allowed {
+            if let Some(cache) = &mut self.cache {
+                cache.retire();
+            }
+        }
+        if let Some(t) = readouts.as_mut() {
+            // The paged cache retains exactly this prefix at its old
+            // addresses. Other caches can rebind the same storage.
+            let retained = if self.layout.long() {
+                report.reused_tokens
+            } else {
+                0
+            };
+            t.begin(p.insight.clone(), retained)?;
+        }
         if report.reused_tokens != 0 {
             self.live.set_cached(report.reused_tokens);
         }
@@ -1255,7 +1371,11 @@ impl Runner<'_> {
             }
             // The last drafter launch has drained, including on a restored prompt.
             // Decide how many proposals to check before starting the next target step.
-            let room = KV_CHUNK - pos as u64;
+            let room = owner
+                .layout
+                .context()
+                .checked_sub(pos as u64)
+                .ok_or("Direct cursor overflow")?;
             let left = r.max_new.saturating_sub(generated);
             let k = super::confidence::choose(&r.widths, room, left, |name, count| {
                 owner.lease.before_program()?;
@@ -1280,7 +1400,7 @@ impl Runner<'_> {
                 if prefill {
                     return Err("unexpected verification during prefill".into());
                 }
-                let (inputs, target) = block.consume(pos, odd, &r.widths)?;
+                let (inputs, target) = block.consume(pos, odd, &r.widths, self.layout.context())?;
                 next = inputs;
                 Some(target)
             } else {
@@ -1305,13 +1425,27 @@ impl Runner<'_> {
                 report.stopped_by_cancel = true;
                 break;
             }
+            // The first KV page uses exactly the original paired prompt
+            // schedule. Later layers need the tiled attention handoff.
             let pair = if prefill && !cached {
-                pair_len(pos, prompt, odd, self.images.is_some())
+                pair_len(pos, prompt.min(MAX as usize), odd, self.images.is_some())
+            } else {
+                None
+            };
+            let mut previous_keys = if prefill && !cached && pos != 0 && self.layout.long() {
+                if let Some(tap) = readouts.as_deref_mut() {
+                    self.lease.before_program()?;
+                    tap.previous(self.s, pos)?
+                } else {
+                    None
+                }
             } else {
                 None
             };
             if let Some(rows) = pair {
-                self.paired_prompt(pos, &r.prompt[pos..pos + rows], !plain)?;
+                overlap_radar(previous_keys.take(), || {
+                    self.paired_prompt(pos, &r.prompt[pos..pos + rows], !plain)
+                })?;
                 // Continue from the second tile's logical input position. The
                 // shared prefill exit still commits it, caches and emits once.
                 pos += ROWS;
@@ -1349,20 +1483,22 @@ impl Runner<'_> {
                 let ans = if pair.is_some() {
                     self.prompt_votes(t, odd, covered, pos + covered == prompt, true)?
                 } else {
-                    self.prompt(
-                        &ids[..w],
-                        pos as u32,
-                        odd,
-                        covered,
-                        pos + covered == prompt,
-                        !plain,
-                    )?
+                    overlap_radar(previous_keys.take(), || {
+                        self.prompt(
+                            &ids[..w],
+                            pos as u32,
+                            odd,
+                            covered,
+                            pos + covered == prompt,
+                            !plain,
+                        )
+                    })?
                 };
                 if reuse_allowed {
                     if let Some(cache) = self.cache.as_mut() {
                         if pos + covered == prompt {
                             cache.save(self.s, self.lease, &r.prompt, odd, !plain)?;
-                        } else if pair.is_some() {
+                        } else if pair.is_some() || self.layout.long() {
                             cache.checkpoint(self.s, self.lease, pos + covered, odd)?;
                         }
                     }
@@ -1373,6 +1509,7 @@ impl Runner<'_> {
             } else {
                 self.launch(&ids[..w], pos as u32, odd, previous)?
             };
+            drop(previous_keys);
             if prefill {
                 self.live.prefill_progress((pos + covered) as u64);
                 if let Some(c) = remote {
@@ -1394,7 +1531,10 @@ impl Runner<'_> {
                 if device_sample {
                     let width = if prefill { 1 } else { t };
                     let base = pos + first + 1;
-                    if base > MAX as usize || base + (width as usize) - 1 > MAX as usize {
+                    if base
+                        .checked_add(width as usize - 1)
+                        .is_none_or(|n| n as u64 > self.layout.context())
+                    {
                         return Err("sample cursor".into());
                     }
                     self.put("samp_pos0", &[base as u32])?;
@@ -1700,7 +1840,7 @@ pub(super) fn plans(
     images: Option<bool>,
 ) -> Result<Vec<crate::engine::mem_report::MemReport>> {
     let layout = Layout::plan(&graphs(model, dc), cfg.prefix_slots != 0)?;
-    let taps = nic::plan(model, cfg.probes_file.as_deref())?;
+    let taps = nic::plan(model, cfg.probes_file.as_deref(), cfg.max_ctx)?;
     require_profile(taps.is_some(), profile)?;
     let extra = taps.as_ref().map_or(0, |p| p.hbm_bytes());
     // Before alias selection reserve the maximum across both modes.
@@ -1715,7 +1855,7 @@ pub(super) fn plans(
             prefix: cfg.prefix_slots != 0,
             images: visual,
         };
-        choices.extend(p.choices()?);
+        choices.extend(p.for_context(cfg.max_ctx == super::LONG)?);
     }
     choices
         .into_iter()
@@ -1729,6 +1869,26 @@ pub(super) fn plans(
 #[cfg(test)]
 mod prompt_tests {
     use super::*;
+    #[test]
+    fn native_stream_preserves_short_programs_and_decode() {
+        for long in [true, false] {
+            for t in [1, 8, 16, 64, 128, 256] {
+                for view in [
+                    Attention::Full,
+                    Attention::Early,
+                    Attention::K1,
+                    Attention::K2,
+                    Attention::K3,
+                ] {
+                    assert_eq!(
+                        batched_stream(long, t, view),
+                        long && t == 256 && view.width() == 4096
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn batched_prefix_follows_the_executed_plan() {
         for fp8 in [false, true] {

@@ -300,7 +300,9 @@ impl GenEngine for Worker {
         &self.spec
     }
     fn max_ctx(&self) -> u64 {
-        super::super::KV_CHUNK
+        self.ds
+            .as_ref()
+            .map_or(super::super::KV_CHUNK, |client| client.max_ctx)
     }
     fn hbm_bytes(&self) -> [u64; 5] {
         self.ledger

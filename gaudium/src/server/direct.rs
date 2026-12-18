@@ -404,12 +404,12 @@ pub fn run_dspine_server(
     let [model]=cfg.models.as_slice() else{
         return Err("--serve --q3-direct needs one Qwen3.8-27B model".into())
     };
-    if cfg.max_ctx!=KV_CHUNK || cfg.parallel!=1 || cfg.card_queue.is_some()||cfg.mock_engine.is_some()||
+    if !crate::engine::qwen3::direct_context_supported(cfg.max_ctx) || cfg.parallel!=1 || cfg.card_queue.is_some()||cfg.mock_engine.is_some()||
         cfg.turn_prefill||cfg.ghost_drafts||cfg.embeddings||cfg.per_model.iter().any(|(key,o)|{
-            key!=&model.id||o.own_mtp||o.parallel.is_some_and(|v|v!=1)||o.max_ctx.is_some_and(|v|v!=KV_CHUNK)
+            key!=&model.id||o.own_mtp||o.parallel.is_some_and(|v|v!=1)||o.max_ctx.is_some_and(|v|v!=cfg.max_ctx)
                 ||o.vision_device==Some(crate::verified::VisDevice::VisCard)
         }){
-        return Err("--serve --q3-direct requires an external lease, context 4096, one lane and host vision".into())
+        return Err("--serve --q3-direct requires an external lease, context 4096 or 262144, one lane and host vision".into())
     }
     cfg.vision_host=true;
     cfg.audio_max_tokens=0;
@@ -418,7 +418,7 @@ pub fn run_dspine_server(
     cfg.prefix_slots=cfg.prefix_slots.min(1);
     cfg.cache_ram_bytes=Some(0);
     cfg.recipe_preparation=super::RecipePreparation::OnDemand;
-    let qcfg=super::engine_config_of(&cfg,&model.id,&model.dir,KV_CHUNK).0;
+    let qcfg=super::engine_config_of(&cfg,&model.id,&model.dir,cfg.max_ctx).0;
     #[cfg(all(target_os="linux",target_arch="x86_64"))]
     {
         let resident_bytes=crate::engine::qwen3::direct::serving_bytes(&qcfg,nic.is_some())?;

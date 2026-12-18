@@ -22,15 +22,41 @@ mod step;
 use super::{ModelSpec, KV_CHUNK};
 use crate::engine::qwen3::spec::{self, dspine::DSpineCfg};
 use crate::synapse::graph::GraphBuilder;
+// The 27B checkpoint's native RoPE limit. Each attention page is four
+// 4,096-row KV heads. The draft is a sliding-window model.
+use super::{direct_context_supported as supported_context, DIRECT_LONG_CTX as LONG};
+const RING: u64 = 10_240;
+
+// TODO(rusty-bends-overhaul): a ring retains the draft window, three
+// 512-row prefix marks, a pending prompt tile and the softmax guard.
+fn plan_context(dc: &mut DSpineCfg, n: u64) -> std::result::Result<(), String> {
+    if !supported_context(n) {
+        return Err("unsupported Direct Qwen3.8 context".into());
+    }
+    dc.plan_context(n, if n == LONG { 3 * 512 + 256 } else { 16 }, true);
+    if (n == LONG && (dc.window != 8192 || dc.ring != RING)) || (n == KV_CHUNK && dc.ring != 0) {
+        return Err("incompatible Direct DSpine window".into());
+    }
+    Ok(())
+}
+
+fn context(dc: &DSpineCfg) -> u64 {
+    if dc.ring == RING {
+        LONG
+    } else {
+        KV_CHUNK
+    }
+}
+
 fn graphs(s: &ModelSpec, dc: &DSpineCfg) -> Vec<(u32, GraphBuilder)> {
     // Select the replay nodes by their registered kind. Each ELF is
     // authenticated separately against the Direct catalog before use.
     let hs = [(spec::replay::GDNR_ELF.to_string(), String::new())];
-    let mut graphs = vec![(1, super::build_decode_step_graph(s, KV_CHUNK, 1, &hs))];
+    let mut graphs = vec![(1, super::build_decode_step_graph(s, context(dc), 1, &hs))];
     for w in [8, 16] {
         graphs.push((
             w,
-            spec::build_spec_step_graph(s, KV_CHUNK, 1, w.into(), 16, Some(dc), &hs),
+            spec::build_spec_step_graph(s, context(dc), 1, w.into(), 16, Some(dc), &hs),
         ));
     }
     for t in [64, 128, 256] {
@@ -46,8 +72,8 @@ fn prompt_graph(s: &ModelSpec, dc: &DSpineCfg, rows: u64) -> GraphBuilder {
     let table = g.add_persistent_tensor("embed_table", Bf16, &[s.hidden, s.vocab]);
     let ids = g.add_persistent_tensor("ids", Int32, &[rows]);
     let cursor = g.add_persistent_tensor("cursor", Int32, &[1]);
-    let c = g.add_persistent_tensor("rope_c", Float, &[128, KV_CHUNK]);
-    let r = g.add_persistent_tensor("rope_s", Float, &[128, KV_CHUNK]);
+    let c = g.add_persistent_tensor("rope_c", Float, &[128, context(dc)]);
+    let r = g.add_persistent_tensor("rope_s", Float, &[128, context(dc)]);
     let slot = g.add_persistent_tensor("pf_rows", Int32, &[2]);
     let mut x = g.add_persistent_tensor("x0", Bf16, &[s.hidden, rows]);
     g.op_gather_bf16("embed", table, ids, x, 1);
@@ -71,9 +97,20 @@ fn prompt_graph(s: &ModelSpec, dc: &DSpineCfg, rows: u64) -> GraphBuilder {
     let hs = dc.taps.iter().map(|&l| taps[l]).collect::<Vec<_>>();
     let depth = g.add_persistent_tensor("sp_depth", Int32, &[rows]);
     let fix = g.add_persistent_tensor("df_nofix", Int32, &[2]);
-    let rc = g.add_persistent_tensor("rope128_c", Float, &[128, KV_CHUNK + 256]);
-    let rs = g.add_persistent_tensor("rope128_s", Float, &[128, KV_CHUNK + 256]);
-    spec::dspine::append_ctx_pass(&mut g, dc, &hs, rows, cursor, depth, fix, rc, rs, KV_CHUNK);
+    let rc = g.add_persistent_tensor("rope128_c", Float, &[128, context(dc) + 256]);
+    let rs = g.add_persistent_tensor("rope128_s", Float, &[128, context(dc) + 256]);
+    spec::dspine::append_ctx_pass(
+        &mut g,
+        dc,
+        &hs,
+        rows,
+        cursor,
+        depth,
+        fix,
+        rc,
+        rs,
+        context(dc),
+    );
     g
 }
 const LANES: [u32; 5] = [4096, 2048, 1024, 512, 256];

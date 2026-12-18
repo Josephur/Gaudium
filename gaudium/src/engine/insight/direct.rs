@@ -5,8 +5,8 @@
 //! The NIC reads live keys and reduces the staged query in that interval.
 //! Afterwards the probe reader owns a separate copy of the hidden rows.
 //! The observer samples retained HBM asynchronously and drains at request end.
-pub(crate) mod profile;
 pub(crate) mod observer;
+pub(crate) mod profile;
 pub(crate) use profile::VerifiedArcs;
 
 use super::{
@@ -133,7 +133,9 @@ impl DirectPlan {
     ) -> Result<Option<Self>, String> {
         let o = options::get();
         if o.asks_steer() || o.watchdog || o.recorder || o.capture_dir.is_some() {
-            return Err("Direct NIC taps support only context radar, mind reader and observatory".into());
+            return Err(
+                "Direct NIC taps support only context radar, mind reader and observatory".into(),
+            );
         }
         if !o.any() && !o.observatory {
             return Ok(None);
@@ -144,11 +146,12 @@ impl DirectPlan {
         {
             return Err("invalid Direct NIC lane or context geometry".into());
         }
-        let (radar, probes) = match super::want(&model, max_ctx, lanes, Cores::all(), probes_file, None)? {
-            Some(w) => (w.radar, w.probes),
-            None if o.observatory => (None, None),
-            None => return Ok(None),
-        };
+        let (radar, probes) =
+            match super::want(&model, max_ctx, lanes, Cores::all(), probes_file, None)? {
+                Some(w) => (w.radar, w.probes),
+                None if o.observatory => (None, None),
+                None => return Ok(None),
+            };
         Self::from_selection(model, max_ctx, lanes, radar, probes, o.observatory).map(Some)
     }
 
@@ -191,7 +194,11 @@ impl DirectPlan {
     }
 
     pub(crate) fn hbm_bytes(&self) -> u64 {
-        if self.layout.bytes == 0 { 0 } else { v::nc_window_room(self.layout.bytes) }
+        if self.layout.bytes == 0 {
+            0
+        } else {
+            v::nc_window_room(self.layout.bytes)
+        }
     }
 
     // TODO(rusty-bends-overhaul): Each lane owns a complete, disjoint
@@ -230,7 +237,11 @@ impl DirectPlan {
         if source.is_some() != self.observe {
             return Err("missing or unexpected Direct observer binding".into());
         }
-        verified.take(self.radar.is_some(), self.probes.is_some(), source.is_some())?;
+        verified.take(
+            self.radar.is_some(),
+            self.probes.is_some(),
+            source.is_some(),
+        )?;
         self.check_keys(&keys.iter().map(|v| v.1).collect::<Vec<_>>())?;
         let segments = session.hbm_segments();
         for &(allocation, span) in keys {
@@ -477,19 +488,127 @@ fn check_plane(
     }
 }
 
+// TODO(rusty-bends-overhaul): one completed, disjoint range of whole key
+// chunks. An ACK advances the watermark before a later score can see it.
+fn completed_range(
+    done: u64,
+    valid: u64,
+    size: u64,
+    cap: u64,
+) -> Result<std::ops::Range<u64>, String> {
+    let end = v::rd_ready(valid, size);
+    if size == 0 || done > end || end > cap {
+        return Err("invalid Direct NIC key prefix".into());
+    }
+    Ok(done..end)
+}
+
+// TODO(rusty-bends-overhaul): a resumed lane can retain at most the
+// acknowledged whole chunks of the exact in-place prefix. In particular,
+// discard every chunk touching a suffix that may be overwritten.
+fn retained_chunks(done: u64, reused: u64, size: u64, cap: u64) -> Result<u64, String> {
+    let ready = completed_range(0, reused, size, cap)?.end;
+    if done > cap {
+        return Err("invalid Direct NIC watermark".into());
+    }
+    Ok(done.min(ready))
+}
+
+fn summarize(
+    link: &mut DirectLink,
+    geo: &RadarGeometry,
+    lane: usize,
+    range: std::ops::Range<u64>,
+) -> Result<(), String> {
+    for chunk in range {
+        let pieces = geo
+            .chunk_pieces(lane, chunk)
+            .ok_or("invalid Direct NIC key pieces")?;
+        if pieces.is_empty() || pieces.len() as u64 > fw::MAX_PIECES {
+            return Err("Direct NIC key chunk exceeds piece limit".into());
+        }
+        wire::radar_chunk(
+            &mut link.0,
+            v::rd_lane_chunk(lane as u64, geo.per_lane(), chunk),
+            &pieces,
+        )?;
+    }
+    Ok(())
+}
+
 impl DirectTaps {
-    /// Call even on an opt-out. Rebuild summaries from the owned final
-    /// prefix after a restore or a model switch, never from another job.
+    // This borrows only the readout owner. The session stays on the
+    // inference thread and the caller can append to the disjoint suffix.
+    pub(crate) fn completed_keys<'a>(
+        &'a mut self,
+        session: &mut DagSession,
+        lane: usize,
+        valid: u64,
+    ) -> Result<Option<impl FnOnce() -> Result<(), String> + Send + 'a>, String> {
+        if self.failed || valid > self.max_ctx {
+            return Err("invalid Direct NIC prefix".into());
+        }
+        let state = self.lanes.get(lane).ok_or("invalid Direct NIC lane")?;
+        let Some((_, geo)) = &self.radar else {
+            return Ok(None);
+        };
+        if state.tap.is_none() {
+            return Ok(None);
+        }
+        let range = completed_range(state.summarised, valid, geo.chunk_tokens, geo.per_lane())?;
+        if range.is_empty() {
+            return Ok(None);
+        }
+        if range.start == 0 {
+            let (buffer, span) = self.keys[lane];
+            session
+                .download_range(buffer, span.address() - buffer.address(), 4)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(Some(move || {
+            let (link, geo) = self.radar.as_mut().ok_or("missing Direct radar link")?;
+            let end = range.end;
+            if let Err(e) = summarize(link, geo, lane, range) {
+                return Err(self.retire(lane, e));
+            }
+            self.lanes[lane].summarised = end;
+            Ok(())
+        }))
+    }
+    /// Call even on an opt-out. A new request normally has no verified keys.
     pub(crate) fn begin_request(
         &mut self,
         lane: usize,
         tap: Option<InsightTap>,
     ) -> Result<(), String> {
+        self.begin_with_keys(lane, tap, 0)
+    }
+
+    /// The caller has restored exactly 'reused' rows of this lane in
+    /// place. Keep their key summaries. A new job always owns fresh
+    /// scores, query rows, probes, counters and delivery handles.
+    pub(crate) fn begin_with_keys(
+        &mut self,
+        lane: usize,
+        tap: Option<InsightTap>,
+        reused: u64,
+    ) -> Result<(), String> {
         if self.failed {
             return Err("Direct NIC taps retired after failure".into());
         }
-        *self.lanes.get_mut(lane).ok_or("invalid Direct NIC lane")? = Lane {
+        if reused > self.max_ctx {
+            return Err("invalid Direct NIC restore length".into());
+        }
+        let state = self.lanes.get_mut(lane).ok_or("invalid Direct NIC lane")?;
+        let summarised = match &self.radar {
+            Some((_, geo)) if reused != 0 => {
+                retained_chunks(state.summarised, reused, geo.chunk_tokens, geo.per_lane())?
+            }
+            _ => 0,
+        };
+        *state = Lane {
             tap,
+            summarised,
             ..Lane::default()
         };
         Ok(())
@@ -525,16 +644,28 @@ impl DirectTaps {
             return Err("Direct NIC taps retired after failure".into());
         }
         let lane = step.lane;
-        let staged = self.collect(session, step).map_err(|why| self.retire(lane, why))?;
-        Ok(Delivery { owner: self, lane, staged })
+        let staged = self
+            .collect(session, step)
+            .map_err(|why| self.retire(lane, why))?;
+        Ok(Delivery {
+            owner: self,
+            lane,
+            staged,
+        })
     }
 
-    fn collect(&mut self, session: &mut DagSession, s: DirectStep<'_>) -> Result<Option<Staged>, String> {
+    fn collect(
+        &mut self,
+        session: &mut DagSession,
+        s: DirectStep<'_>,
+    ) -> Result<Option<Staged>, String> {
         let lane = self
             .lanes
             .get_mut(s.lane)
             .ok_or("invalid Direct NIC lane")?;
-        let Some(tap) = &lane.tap else { return Ok(None) };
+        let Some(tap) = &lane.tap else {
+            return Ok(None);
+        };
         validate_rows(s.trows, s.rows, lane.valid, s.valid, self.max_ctx)?;
         check_plane(s.query, self.layout.query_row, s.trows, &self.keys)?;
         check_plane(s.hidden, self.layout.hidden_row, s.trows, &self.keys)?;
@@ -558,7 +689,11 @@ impl DirectTaps {
                 return Err("short Direct NIC summary table".into());
             }
             if need > 0 {
-                let addr = self.workspace.as_ref().ok_or("missing Direct NIC workspace")?.stage(session, query)?;
+                let addr = self
+                    .workspace
+                    .as_ref()
+                    .ok_or("missing Direct NIC workspace")?
+                    .stage(session, query)?;
                 if lane.summarised == 0 {
                     // Let the SDK verify the session ID of the complete HBM
                     // handle before giving the NIC any of its key addresses.
@@ -567,19 +702,8 @@ impl DirectTaps {
                         .download_range(buffer, span.address() - buffer.address(), 4)
                         .map_err(|e| e.to_string())?;
                 }
-                for chunk in lane.summarised..need {
-                    let pieces = geo
-                        .chunk_pieces(s.lane, chunk)
-                        .ok_or("invalid Direct NIC key pieces")?;
-                    if pieces.is_empty() || pieces.len() as u64 > fw::MAX_PIECES {
-                        return Err("Direct NIC key chunk exceeds piece limit".into());
-                    }
-                    wire::radar_chunk(
-                        &mut link.0,
-                        v::rd_lane_chunk(s.lane as u64, per, chunk),
-                        &pieces,
-                    )?;
-                }
+                let range = completed_range(lane.summarised, s.valid, geo.chunk_tokens, per)?;
+                summarize(link, geo, s.lane, range)?;
                 lane.summarised = need;
                 let first = v::rd_lane_chunk(s.lane as u64, per, 0);
                 let (scores, exp, ack) =
@@ -601,18 +725,36 @@ impl DirectTaps {
             }
         }
         let probe = if let (Some(_), Some(hidden)) = (&self.probes, s.hidden) {
-            let addr = self.workspace.as_ref().ok_or("missing Direct NIC workspace")?.stage(session, hidden)?;
+            let addr = self
+                .workspace
+                .as_ref()
+                .ok_or("missing Direct NIC workspace")?
+                .stage(session, hidden)?;
             Some((addr, s.rows.to_vec()))
         } else {
             None
         };
-        Ok(Some(Staged { frames: pending, probe, base, gen_from, gen_to, valid: s.valid }))
+        Ok(Some(Staged {
+            frames: pending,
+            probe,
+            base,
+            gen_from,
+            gen_to,
+            valid: s.valid,
+        }))
     }
 
     fn publish(&mut self, index: usize, staged: Staged) -> Result<(), String> {
         let lane = &mut self.lanes[index];
         let tap = lane.tap.as_ref().ok_or("missing staged Direct tap")?;
-        let Staged { mut frames, probe, base, gen_from, gen_to, valid } = staged;
+        let Staged {
+            mut frames,
+            probe,
+            base,
+            gen_from,
+            gen_to,
+            valid,
+        } = staged;
         if let Some((addr, rows)) = probe {
             let (link, setup, set) = self.probes.as_mut().ok_or("missing staged Direct probes")?;
             let (raw, ack) = setup.step(&mut link.0, addr, self.layout.hidden_row, &rows)?;
@@ -636,7 +778,11 @@ impl DirectTaps {
 
     /// All mailboxes must settle before the DAG releases user memory.
     pub(crate) fn close(mut self) -> Result<(), String> {
-        let observer = self.observer.as_mut().map(observer::Observer::close).transpose();
+        let observer = self
+            .observer
+            .as_mut()
+            .map(observer::Observer::close)
+            .transpose();
         let radar = self.radar.as_mut().map(|v| v.0.close()).transpose();
         let probes = self.probes.as_mut().map(|v| v.0.close()).transpose();
         observer?;

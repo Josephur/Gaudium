@@ -1119,14 +1119,15 @@ fn print_usage() {
          \x20 --no-think            Disable thinking block (with --chat)\n\
          \x20 --system <text>       System prompt (with --chat)\n\
          \x20 --q3-direct <H6>      Direct-SCAL DSpine for Qwen3.8-27B on Linux x86-64.\n\
-         \x20                       Supply H6, --draft-model, one lane and context 4096.\n\
+         \x20                       Supply H6, --draft-model and one lane. Context 4096 or 262144.\n\
          \x20                       BF16 or FP8 with a matching drafter and BF16 KV and head.\n\
          \x20                       Uses the host image tower and a single external card lease.\n\
          \x20                       In --serve, a positive --prefix-cache keeps one complete\n\
          \x20                       text prompt in HBM. Use --prefix-cache 0 to disable reuse.\n\
          \x20 --q3-direct-model <id> With --serve, select this exact DSpine alias. Repeat for\n\
-         \x20                       BF16 and FP8. Set --model-ctx id=4096 --parallel id=1,\n\
-         \x20                       --draft-model id=path and --model-vision id=host or off.\n\
+         \x20                       BF16 and FP8. Set --model-ctx id=262144 (or 4096),\n\
+         \x20                       --parallel id=1 and --draft-model id=path. Select\n\
+         \x20                       --model-vision id=host or off.\n\
          \x20                       Requires --q3-direct and a staged --q3-direct-nic profile.\n\
          \x20 --q3-nic-profile stage <nic> <dir>  Stage a guarded NIC with stock compute.\n\
          \x20 --q3-nic-profile preflight <dir>    Verify a staged profile offline.\n\

@@ -332,6 +332,7 @@ impl Stage {
         Ok(Compiled {
             program: p,
             physical: a.tiles() + b.tiles(),
+            page: None,
         })
     }
 }
