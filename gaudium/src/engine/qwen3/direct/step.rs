@@ -1,11 +1,12 @@
 //! Lower the actual target/verify graph. A step swaps recurrent banks
 //! only after its last synchronous drain.
+pub(super) mod chunk;
 mod order;
 pub(super) mod stagger;
 mod windows;
 mod z_split;
 use super::{
-    abi::{Bound, Program, Slot, Texts},
+    abi::{self, Bound, Program, Slot, Texts},
     layout::Views,
     product::{Dense, Format},
     Result,
@@ -109,6 +110,7 @@ impl Call {
     }
     fn tiles(&self) -> u32 {
         match self {
+            Self::Project(Operation::DenseF32(_)) => 1,
             Self::Project(Operation::Gemm(g)) => g.tile_count(),
             Self::Project(Operation::Fp32(g)) => g.tile_count(),
             _ => 0,
@@ -321,6 +323,18 @@ impl Lower<'_> {
                 }
                 a.dims[0] = 512;
                 a.span = a.span.subspan(0, a.span.bytes() / 4096 * 512)?;
+            }
+        }
+        if let Some(slab) = self.v.native {
+            if matches!(
+                n.guid,
+                "gaudium_gdn_prep"
+                    | "gaudium_gdn_gate"
+                    | "gaudium_gdn_f32"
+                    | "gaudium_gdn_post"
+                    | "gaudium_gdn_post_fp8"
+            ) {
+                return self.expand_chunk(slab, n.name, n.guid, params, &args);
             }
         }
         self.kernel(n.guid, params, &args)
@@ -795,12 +809,19 @@ pub(super) fn lower(
         }
     }
     if target {
-        order::schedule_gates(&nodes, &bounds, &mut parts, v.t, !l.split.ids.is_empty())?;
+        order::schedule_gates(
+            &nodes,
+            &bounds,
+            &mut parts,
+            v.t,
+            !l.split.ids.is_empty(),
+            v.native.is_some(),
+        )?;
         #[cfg(test)]
         {
             let mut audited = 0;
             for section in &parts {
-                audited += z_split::audit(section, l.lib, v.t)?;
+                audited += z_split::audit(section, l.lib, v.t, v.native.is_some())?;
             }
             assert_eq!(audited, l.split.ids.len());
         }

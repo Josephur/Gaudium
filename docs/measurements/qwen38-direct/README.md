@@ -5,6 +5,9 @@ and DSpine-b16. These measurements cover short prompts, streamed generation,
 and a warm model with prefix reuse disabled. They exclude model loading.
 The timed build is `d7ecf7ed` with G2CFirm-SDK `6181e1fd`.
 
+For the later prompt algorithm, including longer prompts and cache reuse,
+see [the batched FP32 comparison](../direct-prompt/README.md).
+
 ## How to read the comparison
 
 * **Wave** uses the serving default. With calibrated draft scales available,

@@ -70,12 +70,19 @@ fn slab_owns_all_views_in_both_precisions() {
         let (base, ledger) = runtime::memory(&l, 0).unwrap();
         let (nic, more) = runtime::memory(&l, 1_918_976).unwrap();
         assert_eq!(&ledger[..4], &more[..4]);
-        assert_eq!(base.hbm_bytes, l.bytes);
-        assert_eq!(nic.hbm_bytes, (l.bytes + 1_918_976).next_multiple_of(4096));
+        assert_eq!(base.hbm_bytes, l.bytes + step::chunk::STORAGE);
+        assert_eq!(
+            nic.hbm_bytes,
+            (l.bytes + step::chunk::STORAGE + 1_918_976).next_multiple_of(4096)
+        );
         assert_eq!(more[4] - ledger[4], nic.hbm_bytes - base.hbm_bytes);
         for (extra, expected) in [(0, ledger), (1_918_976, more)] {
             let parts = engine::report(&l, extra, expected).unwrap();
             assert!(parts.unclassified().is_empty());
+            assert_eq!(
+                parts.part_bytes("FP32 prompt recurrence"),
+                step::chunk::STORAGE
+            );
             assert_eq!(parts.totals(), expected);
             assert_eq!(parts.part_bytes("NIC readouts"), extra);
             assert!(parts.part_bytes("DSpine weights") > 0);
@@ -196,6 +203,20 @@ fn authenticated_lowering_for_both_precisions_and_image_handoffs() -> Result<()>
                     v.short = short;
                     let stages = step::stagger::sections(&g, v, &mut lib, dir.as_ref())?;
                     assert_eq!(stages.len(), step::stagger::STAGES);
+                    let work =
+                        Arena::hbm(slab.address() + l.bytes, step::chunk::STORAGE)?.backing();
+                    assert!(
+                        step::stagger::paired(&g, v, Some(work), &mut lib, dir.as_ref()).is_err()
+                    );
+                    v.native = Some(work);
+                    for rhs in [None, Some(work)] {
+                        let native = step::stagger::paired(&g, v, rhs, &mut lib, dir.as_ref())?;
+                        assert_eq!(native.len(), stages.len());
+                        assert!(native
+                            .iter()
+                            .zip(&stages)
+                            .all(|(a, b)| a.has_attention() == b.has_attention()));
+                    }
                     assert_eq!(
                         stages.iter().filter(|s| s.has_attention()).count(),
                         2 * (layout::LAYERS / 4)
@@ -204,6 +225,35 @@ fn authenticated_lowering_for_both_precisions_and_image_handoffs() -> Result<()>
             }
             for odd in [false, true] {
                 let views = l.bind(slab, t, odd)?;
+                if t >= 64 {
+                    let mut fast = views;
+                    fast.native =
+                        Some(Arena::hbm(slab.address() + l.bytes, step::chunk::STORAGE)?.backing());
+                    for short in [false, true] {
+                        fast.short = short;
+                        for vis in [false, true] {
+                            let parts = step::lower(&g, fast, &mut lib, dir.as_ref(), vis)?;
+                            let slow = step::lower(
+                                &g,
+                                super::layout::Views { short, ..views },
+                                &mut lib,
+                                dir.as_ref(),
+                                vis,
+                            )?;
+                            let size = |l: &[step::Section]| {
+                                (
+                                    l.iter().map(|p| p.len()).sum::<usize>(),
+                                    l.iter().map(|p| p.tiles()).sum::<u32>(),
+                                )
+                            };
+                            assert_eq!(
+                                size(&parts).0,
+                                size(&slow).0 + 48 * (19 + 4 * t as usize / 64)
+                            );
+                            assert_eq!(size(&parts).1, size(&slow).1 + 48 * (12 + 2 * t / 64));
+                        }
+                    }
+                }
                 let text = step::lower(&g, views, &mut lib, dir.as_ref(), false)?;
                 if matches!(t, 8 | 16) {
                     let mut narrow = views;

@@ -72,7 +72,15 @@ impl GateOrder {
         }
         for &(start, pat) in &self.runs {
             if [SIDE_Z, SIDE_Z2, SIDE_Z4].contains(&pat) {
-                super::z_split::validate_edges(&again, start + (pat.len() - 5))?;
+                let offset = start + (pat.len() - 5);
+                if matches!(
+                    again.get(offset + 5).map(|n| &n.op),
+                    Some(super::Operation::DenseF32(_))
+                ) {
+                    super::chunk::validate(&again, offset)?;
+                } else {
+                    super::z_split::validate_edges(&again, offset)?;
+                }
             }
         }
         Ok(again)
@@ -85,6 +93,7 @@ pub(super) fn schedule_gates(
     sections: &mut [Section],
     width: u32,
     packed: bool,
+    native: bool,
 ) -> Result<()> {
     let mut layers = 0;
     for (i, n) in nodes.iter().enumerate() {
@@ -136,7 +145,7 @@ pub(super) fn schedule_gates(
                     } else {
                         "gaudium_gdn_f32r"
                     },
-                    1,
+                    if native { 20 + 4 * slices } else { 1 },
                 )?;
                 check(5, "gdn_post", "gaudium_gdn_post", 1)?;
                 match slices {

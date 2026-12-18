@@ -63,7 +63,13 @@ void main(tensor gbT, tensor KK, tensor QK, tensor q, tensor k,
 
     for (int i = idx[0]; i < idx[0] + isz[0]; ++i) {
         const int h = i % HV, j = i / HV;
+#ifdef GDN_BATCHED
+        // The identity times the transposed gates produces a stack of
+        // independent [128, 64] matrices, one for each chunk.
+        int5 gc = {0, h, j, 0, 0};
+#else
         int5 gc = {j * C, h, 0, 0, 0};
+#endif
         const float64 G = v_f32_ld_tnsr_b(gc, gbT);
         gc[1] = 64 + h;
         const float64 B = v_f32_ld_tnsr_b(gc, gbT);

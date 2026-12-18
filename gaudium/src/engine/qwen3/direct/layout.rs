@@ -457,6 +457,7 @@ impl Layout {
             short: false,
             pair: false,
             shortlist: false,
+            native: None,
         })
     }
 }
@@ -471,6 +472,8 @@ pub(super) struct Views<'a> {
     pub pair: bool,
     /// Only the draft projection and its top-k consumer may use this prefix.
     pub shortlist: bool,
+    /// Optional shared workspace for the 64-row FP32 recurrence.
+    pub native: Option<Span>,
 }
 fn separate_for_late_tile(name: &str) -> bool {
     !name.starts_with("#pf.") && !name.starts_with("#pfr.") && name != "sp_depth"

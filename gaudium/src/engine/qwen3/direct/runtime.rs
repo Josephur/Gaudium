@@ -61,8 +61,69 @@ enum RunPart {
     Draft,
     Head,
     Block,
-    Prompt(bool),
+    Prompt { spine: bool, batched: bool },
 }
+// TODO(rusty-bends-overhaul): batching only changes the prompt recurrence.
+// Every filled tile must use the same arithmetic for K=0 and DSpine. Running
+// the padded 64-row solve on sparse tiles is slower than the serial scan.
+pub(super) fn batch_prompt(pos: u32, odd: bool, width: u32, rows: usize) -> bool {
+    pos == 0
+        && !odd
+        && matches!(width, 128 | 256)
+        && (width as usize * 3 / 4..=width as usize).contains(&rows)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Pair {
+    Serial,
+    First,
+    Both,
+}
+
+impl Pair {
+    // TODO(rusty-bends-overhaul): the two prepared pairs per precision
+    // cover every dispatch. Each serial suffix follows all batched rows.
+    // The first batched tile alone pays off only for FP8. BF16 crosses
+    // over near 460 rows. Leave a margin until the tail is 7/8 full.
+    fn for_rows(rows: usize, fp8: bool) -> Self {
+        if fp8 && rows < ROWS + 3 * ROWS / 4 {
+            Self::First
+        } else if !fp8 && rows < ROWS + 7 * ROWS / 8 {
+            Self::Serial
+        } else {
+            Self::Both
+        }
+    }
+}
+
+/// End of the leading batched recurrence for a fresh text prompt. Each full
+/// pair is batched. The last partial pair can have one or two serial tiles.
+/// A single batched tile is prepared only at the start of the prompt.
+pub(super) fn batched_prefix(rows: usize, fp8: bool) -> usize {
+    let start = rows / (2 * ROWS) * (2 * ROWS);
+    let remaining = rows - start;
+    if let Some(n) = pair_len(start, rows, false, false) {
+        return start
+            + match Pair::for_rows(n, fp8) {
+                Pair::Serial => 0,
+                Pair::First => ROWS,
+                Pair::Both => n,
+            };
+    }
+    let width = prompt_width(remaining);
+    let valid = width.min(remaining);
+    if start == 0 && batch_prompt(0, false, width as u32, valid) {
+        valid
+    } else {
+        start
+    }
+}
+
+struct PairStage {
+    full: Compiled,
+    early: Option<Compiled>,
+}
+
 struct DraftHeads {
     full: Compiled,
     shortlist: Compiled,
@@ -75,7 +136,9 @@ pub(super) struct Runner<'a> {
     pub layout: &'a Layout,
     pub lease: &'a Lease,
     // Full program plus a short variant only for stages with attention.
-    paired: Vec<(Compiled, Option<Compiled>)>,
+    paired: BTreeMap<Pair, Vec<PairStage>>,
+    fp8: bool,
+    batched: BTreeMap<u32, Vec<Compiled>>,
     code: BTreeMap<(u32, bool, bool), Vec<Compiled>>,
     cost: crate::tree::TreeCost,
     sampled: BTreeMap<u32, Compiled>,
@@ -143,7 +206,8 @@ impl Runner<'_> {
     // row count excludes padding. Both context passes run in order or neither
     // runs at K=0, and the next tile reads the original state bank.
     fn paired_prompt(&mut self, pos: usize, ids: &[u32], spine: bool) -> Result<()> {
-        if self.paired.len() != stagger::STAGES
+        let kind = Pair::for_rows(ids.len(), self.fp8);
+        if self.paired.get(&kind).map(Vec::len) != Some(stagger::STAGES)
             || pair_len(
                 pos,
                 pos.saturating_add(ids.len()),
@@ -171,7 +235,7 @@ impl Runner<'_> {
             stagger::TARGET
         };
         let short = short_pair(pos);
-        for (index, (full, early)) in self.paired[..count].iter().enumerate() {
+        for (index, PairStage { full, early }) in self.paired[&kind][..count].iter().enumerate() {
             let p = early.as_ref().filter(|_| short).unwrap_or(full);
             self.lease.before_program()?;
             let r = self.s.run(&p.program)?;
@@ -215,10 +279,15 @@ impl Runner<'_> {
         // selected capacity, including rejected and padded suffix rows.
         let short = pos.checked_add(w).is_some_and(|end| end <= 512)
             && self.code.contains_key(&(w, odd, true));
-        let program = self
-            .code
-            .get(&(w, odd, short))
-            .ok_or("unprepared program")?;
+        let program = if matches!(which, RunPart::Prompt { batched: true, .. }) {
+            if pos != 0 || odd || !short {
+                return Err("invalid starting state for batched prompt".into());
+            }
+            self.batched.get(&w)
+        } else {
+            self.code.get(&(w, odd, short))
+        }
+        .ok_or("unprepared program")?;
         let draft_parts = match w {
             1 => 0,
             8 => 1,
@@ -233,7 +302,9 @@ impl Runner<'_> {
         let parts = match (which, w) {
             (RunPart::Target, 1 | 8 | 16) => &program[..count],
             (RunPart::Draft, 8 | 16) => &program[count..],
-            (RunPart::Prompt(spine), 64 | 128 | 256) => &program[..count + usize::from(spine)],
+            (RunPart::Prompt { spine, .. }, 64 | 128 | 256) => {
+                &program[..count + usize::from(spine)]
+            }
             (RunPart::Head, 1) | (RunPart::Block, 16) => program
                 .last_chunk::<1>()
                 .ok_or("missing suffix")?
@@ -242,7 +313,7 @@ impl Runner<'_> {
         };
         for (index, buf) in parts.iter().enumerate() {
             let draft = matches!(which, RunPart::Draft | RunPart::Block)
-                || (matches!(which, RunPart::Prompt(true)) && index == count);
+                || (matches!(which, RunPart::Prompt { spine: true, .. }) && index == count);
             let preparing = self.measure();
             self.lease.before_program()?;
             if let (Some(start), Some(stats)) = (preparing, &mut self.reports) {
@@ -260,7 +331,7 @@ impl Runner<'_> {
                 .into());
             }
 
-            if matches!(which, RunPart::Target | RunPart::Prompt(_)) && index == 0 {
+            if matches!(which, RunPart::Target | RunPart::Prompt { .. }) && index == 0 {
                 if let Some(img) = &self.images {
                     let dst = self
                         .layout
@@ -305,7 +376,8 @@ impl Runner<'_> {
         self.put("ids", ids)?;
         self.put("cursor", &[pos])?;
         self.put("pf_rows", &[0, rows as u32])?;
-        self.part(w, odd, RunPart::Prompt(spine), pos)?;
+        let batched = batch_prompt(pos, odd, w, rows);
+        self.part(w, odd, RunPart::Prompt { spine, batched }, pos)?;
         self.prompt_votes(w, odd, rows, last, false)
     }
     // Only the final valid hidden row feeds the one-row readout. Its bank
@@ -441,8 +513,9 @@ impl Runner<'_> {
         }
         for p in self
             .paired
-            .iter()
-            .flat_map(|(full, early)| std::iter::once(full).chain(early))
+            .values()
+            .flatten()
+            .flat_map(|p| std::iter::once(&p.full).chain(&p.early))
         {
             self.lease.before_program()?;
             self.s.verify_program(&p.program)?;
@@ -457,7 +530,7 @@ impl Runner<'_> {
                 self.s.verify_program(&head.program)?;
             }
         }
-        for parts in self.code.values() {
+        for parts in self.code.values().chain(self.batched.values()) {
             for p in parts {
                 self.lease.verify()?;
                 self.s.verify_program(&p.program)?;
@@ -514,12 +587,13 @@ pub(super) fn prompt_width(remaining: usize) -> usize {
 // The stock owner reserves two setup pages in addition to the command
 // arena and one H6 coefficient table. All model allocations precede serving.
 // TODO(rusty-bends-overhaul): account for every byte including page padding.
-pub(super) const SHARED_BYTES: u64 = 64 << 20;
+pub(super) const SHARED_BYTES: u64 = 96 << 20;
 pub(super) const SETUP_BYTES: u64 = 2 * 4096;
 pub(super) fn memory(l: &Layout, extra: u64) -> Result<(DagConfig, [u64; 5])> {
     let room = l
         .bytes
         .checked_add(extra)
+        .and_then(|b| b.checked_add(step::chunk::STORAGE))
         .and_then(|b| b.checked_next_multiple_of(4096))
         .ok_or("Direct NIC size overflow")?;
     let cfg = DagConfig {
@@ -536,13 +610,14 @@ pub(super) fn memory(l: &Layout, extra: u64) -> Result<(DagConfig, [u64; 5])> {
     let scratch = l
         .bytes
         .checked_sub(l.state_end)
+        .and_then(|b| b.checked_add(step::chunk::STORAGE))
         .ok_or("bad Direct scratch size")?;
     let ledger = [
         l.weight_bytes,
         l.kv_bytes,
         state,
         scratch,
-        cfg.hbm_bytes - l.bytes + reserved,
+        cfg.hbm_bytes - l.bytes - step::chunk::STORAGE + reserved,
     ];
     if ledger.iter().sum::<u64>() != room + reserved {
         return Err("Direct HBM accounting mismatch".into());
@@ -606,22 +681,31 @@ pub(super) fn run(
         }
         s.set_completion_spin_limit(Duration::from_millis(10))?;
         let slab = s.alloc_hbm(layout.bytes)?;
+        let scratch = s.alloc_hbm(step::chunk::STORAGE)?;
+        lease.before_program()?;
+        s.upload_range(scratch, 0, &step::chunk::identity())?;
+        lease.before_program()?;
         s.install_h6(&tables)?;
         let mut lib = step::Library::new();
-        let mut prompt_stages = None;
+        let mut prompt_stages = Vec::new();
         let mut programs = vec![];
         let mut readout_parts = vec![];
         let mut samples = vec![];
         for (w, g) in gs {
             if w == ROWS as u32 {
-                let mut v = layout.bind(slab.span(), w, false)?;
-                let full = stagger::sections(&g, v, &mut lib, &cfg.kernels_dir)?;
-                v.short = true;
-                let early = stagger::sections(&g, v, &mut lib, &cfg.kernels_dir)?;
-                if full.len() != stagger::STAGES || early.len() != full.len() {
-                    return Err("incomplete paired prompt".into());
+                let partial = Pair::for_rows(ROWS + 1, load.model.fp8_weights);
+                for kind in [partial, Pair::Both] {
+                    let mut v = layout.bind(slab.span(), w, false)?;
+                    v.native = (kind != Pair::Serial).then_some(scratch.span());
+                    let second = (kind == Pair::Both).then_some(scratch.span());
+                    let full = stagger::paired(&g, v, second, &mut lib, &cfg.kernels_dir)?;
+                    v.short = true;
+                    let early = stagger::paired(&g, v, second, &mut lib, &cfg.kernels_dir)?;
+                    if full.len() != stagger::STAGES || early.len() != full.len() {
+                        return Err("incomplete paired prompt".into());
+                    }
+                    prompt_stages.push((kind, full, early));
                 }
-                prompt_stages = Some((full, early));
             }
             if matches!(w, 1 | 8 | 16) {
                 let mut parts = step::lower(
@@ -667,7 +751,13 @@ pub(super) fn run(
                             readout_parts.push(((w, odd), full, slim));
                         }
                     }
-                    programs.push(((w, odd, short), parts));
+                    programs.push(((w, odd, short), false, parts));
+                    if matches!(w, 128 | 256) && short && !odd {
+                        views.native = Some(scratch.span());
+                        let fast =
+                            step::lower(&g, views, &mut lib, &cfg.kernels_dir, host.is_some())?;
+                        programs.push(((w, odd, short), true, fast));
+                    }
                 }
             }
         }
@@ -690,7 +780,9 @@ pub(super) fn run(
             lease.before_program()?;
             sampled.insert(w, part.build(&mut s, &kernels)?);
         }
-        for ((w, odd, short), parts) in programs {
+        let mut batched = BTreeMap::new();
+        for ((w, odd, short), native, parts) in programs {
+            let before = s.free_command_pages();
             let mut list = vec![];
             for p in parts {
                 lease.before_program()?;
@@ -698,27 +790,60 @@ pub(super) fn run(
                     format!("T{w} parity {} section {}: {e}", u8::from(odd), list.len())
                 })?;
                 if cfg.verbose {
-                    eprintln!("[gaudium] Direct T{w} parity {} section {}: {} nodes, {} MME descriptors, {:?} credits",u8::from(odd),list.len(),p.len(),p.tiles(),prepared.program.window_increments());
+                    eprintln!(
+                        "[gaudium] Direct T{w} parity {} section {}: {} nodes, {} MME descriptors, {:?} credits",
+                        u8::from(odd),
+                        list.len(),
+                        p.len(),
+                        p.tiles(),
+                        prepared.program.window_increments()
+                    );
                 }
                 list.push(prepared);
             }
-            code.insert((w, odd, short), list);
-        }
-        let (full, early) = prompt_stages.ok_or("missing paired prompt sections")?;
-        let mut paired = Vec::with_capacity(stagger::STAGES);
-        for (index, (a, b)) in full.into_iter().zip(early).enumerate() {
-            if a.has_attention() != b.has_attention() {
-                return Err("mismatched paired attention stages".into());
+            if cfg.verbose {
+                eprintln!(
+                    "[gaudium] Direct program T{w}, odd={odd}, short={short}, batched={native}, pages={}",
+                    before - s.free_command_pages()
+                );
             }
-            let mut prepare = |stage: stagger::Stage| -> Result<Compiled> {
-                lease.before_program()?;
-                stage
-                    .prepare(&mut s, &kernels)
-                    .map_err(|e| format!("paired stage {index}: {e}").into())
-            };
-            let regular = prepare(a)?;
-            let compact = b.has_attention().then(|| prepare(b)).transpose()?;
-            paired.push((regular, compact));
+            if native {
+                batched.insert(w, list);
+            } else {
+                code.insert((w, odd, short), list);
+            }
+        }
+        let mut paired = BTreeMap::new();
+        for (kind, full, early) in prompt_stages {
+            let before = s.free_command_pages();
+            let mut stages = Vec::with_capacity(stagger::STAGES);
+            for (index, (a, b)) in full.into_iter().zip(early).enumerate() {
+                if a.has_attention() != b.has_attention() {
+                    return Err("mismatched paired attention stages".into());
+                }
+                let mut prepare = |stage: stagger::Stage| -> Result<Compiled> {
+                    lease.before_program()?;
+                    stage
+                        .prepare(&mut s, &kernels)
+                        .map_err(|e| format!("paired stage {index}: {e}").into())
+                };
+                let regular = prepare(a)?;
+                let compact = b.has_attention().then(|| prepare(b)).transpose()?;
+                stages.push(PairStage {
+                    full: regular,
+                    early: compact,
+                });
+            }
+            if cfg.verbose {
+                eprintln!(
+                    "[gaudium] Direct paired {kind:?}, pages={}",
+                    before - s.free_command_pages()
+                );
+            }
+            paired.insert(kind, stages);
+        }
+        if paired.len() != 2 || batched.len() != 2 {
+            return Err("missing prompt program".into());
         }
         if let Some(plan) = taps {
             lease.before_program()?;
@@ -752,7 +877,9 @@ pub(super) fn run(
             slab,
             layout: &layout,
             code,
+            fp8: load.model.fp8_weights,
             paired,
+            batched,
             cost: Default::default(),
             sampled,
             readouts,
@@ -985,7 +1112,7 @@ impl Runner<'_> {
         let reuse_allowed = p.cache_prompt && r.images.is_empty() && self.images.is_none();
         if reuse_allowed {
             if let Some(cache) = self.cache.as_mut() {
-                let found = cache.resume(self.s, self.lease, &r.prompt, !plain)?;
+                let found = cache.resume(self.s, self.lease, &r.prompt, !plain, self.fp8)?;
                 report.prefix_common = found.common as u64;
                 report.reused_tokens = found.rows as u64;
                 if found.rows > 0 {
@@ -1465,4 +1592,71 @@ pub(super) fn plan(
     require_profile(taps.is_some(), profile)?;
     let extra = taps.as_ref().map_or(0, |p| p.hbm_bytes());
     super::engine::report(&layout, extra, memory(&layout, extra)?.1)
+}
+
+#[cfg(test)]
+mod prompt_tests {
+    use super::*;
+    #[test]
+    fn batched_prefix_follows_the_executed_plan() {
+        for fp8 in [false, true] {
+            for n in 1..=MAX as usize {
+                let mut i = 0;
+                let mut parity = false;
+                let mut end = 0;
+                while i < n {
+                    if let Some(rows) = pair_len(i, n, parity, false) {
+                        assert_eq!(i, end);
+                        end += match Pair::for_rows(rows, fp8) {
+                            Pair::Serial => 0,
+                            Pair::First => ROWS,
+                            Pair::Both => rows,
+                        };
+                        i += rows;
+                    } else {
+                        let width = prompt_width(n - i);
+                        let rows = width.min(n - i);
+                        if batch_prompt(i as u32, parity, width as u32, rows) {
+                            assert_eq!(i, end);
+                            end += rows;
+                        }
+                        parity = !parity;
+                        i += rows;
+                    }
+                }
+                assert_eq!(batched_prefix(n, fp8), end, "prompt {n}, fp8={fp8}");
+            }
+        }
+    }
+
+    #[test]
+    fn batch_selection_never_consumes_an_unplanned_view() {
+        for w in [1u32, 8, 16, 64, 128, 256] {
+            for rows in 0..=w as usize + 1 {
+                for pos in [0, 1, 128, 256, 512] {
+                    for odd in [false, true] {
+                        let expected = pos == 0
+                            && !odd
+                            && match w {
+                                128 => (96..=128).contains(&rows),
+                                256 => (192..=256).contains(&rows),
+                                _ => false,
+                            };
+                        assert_eq!(batch_prompt(pos, odd, w, rows), expected);
+                    }
+                }
+            }
+        }
+        for n in 385..=512 {
+            assert_eq!(pair_len(0, n, false, false), Some(n));
+            assert_eq!(
+                Pair::for_rows(n, true),
+                if n < 448 { Pair::First } else { Pair::Both }
+            );
+            assert_eq!(
+                Pair::for_rows(n, false),
+                if n < 480 { Pair::Serial } else { Pair::Both }
+            );
+        }
+    }
 }

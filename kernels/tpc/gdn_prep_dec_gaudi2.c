@@ -28,6 +28,16 @@ static inline uchar256 xor_pat(uchar256 l16, int s) {   // dest lane i <- source
 }
 static inline float64 silu(float64 x) { return x * v_sigmoid_f32(x); }
 
+// Direct prompt products consume [chunk, head, 64, 128] in row-major order.
+// Every other consumer retains the existing [time, head, 128] layout.
+#ifdef GDN_BATCHED
+#define PREP_COORD(h, t) {0, (t) & 63, (h), (t) >> 6, 0}
+#define PREP_HEAD 2
+#else
+#define PREP_COORD(h, t) {0, (h), (t), 0, 0}
+#define PREP_HEAD 1
+#endif
+
 // one row: conv over the taps (A3_/B3_ = x[-3], A2_/B2_ = x[-2], A1_/B1_ = x[-1], XF_ = the row's own input), SiLU, l2-norm, outputs, and the
 // row's conv-state checkpoint (x[-2], x[-1], x[row])
 #define PREP_ROW(T_, A3_, B3_, A2_, B2_, A1_, B1_, XF_) do { \
@@ -39,7 +49,7 @@ static inline float64 silu(float64 x) { return x * v_sigmoid_f32(x); }
             ya = v_f32_mac_b(w0a, A3_, ya); yb = v_f32_mac_b(w0b, B3_, yb); \
             ya = silu(ya); yb = silu(yb); \
             if (kind == 2) { \
-                int5 oc = {0, head, (T_), 0, 0}; \
+                int5 oc = PREP_COORD(head, T_); \
                 v_f32_st_tnsr(oc, v, ya); oc[0] = 64; v_f32_st_tnsr(oc, v, yb); \
             } else { /* q / k: the l2-norm (rsqrt table) waits for PREP_NORM, after every row's SiLU (sigmoid table) */ \
                 YV[2 * ((T_) & 15)] = ya; YV[2 * ((T_) & 15) + 1] = yb; \
@@ -66,9 +76,9 @@ __local__ float64 YV[32];   // 16 rows: a kernel that uses special functions has
                 int5 oc = {0, (kind == 0) ? T + (T_) : (T_), GDN_REP * head, 0, 0}; \
                 for (int rep = 0; rep < GDN_REP; ++rep) { oc[2] = GDN_REP * head + rep; oc[0] = 0; v_f32_st_tnsr(oc, q, ya); oc[0] = 64; v_f32_st_tnsr(oc, q, yb); } \
             } else { \
-                int5 oc = {0, GDN_REP * head, (T_), 0, 0}; \
+                int5 oc = PREP_COORD(GDN_REP * head, T_); \
                 for (int rep = 0; rep < GDN_REP; ++rep) { \
-                    oc[1] = GDN_REP * head + rep; \
+                    oc[PREP_HEAD] = GDN_REP * head + rep; \
                     if (kind == 0) { oc[0] = 0; v_f32_st_tnsr(oc, q, ya); oc[0] = 64; v_f32_st_tnsr(oc, q, yb); } \
                     else           { oc[0] = 0; v_f32_st_tnsr(oc, k, ya); oc[0] = 64; v_f32_st_tnsr(oc, k, yb); } \
                 } \
@@ -169,6 +179,32 @@ void main(tensor qkvz, tensor conv_w, tensor cs_in, tensor conv_b, tensor q, ten
             }
 #pragma nounroll
             for (int t = t0; t < t1 && kind != 2; ++t) PREP_NORM(t);
+        }
+#endif
+#ifdef GDN_BATCHED
+        // Only valid inputs advance convolution. Clear unused operands
+        // before the dense products read the whole last chunk.
+        for (int t = Te; t < T; ++t) {
+            const float64 z = 0.f;
+            if (kind == 2) {
+                int5 oc = PREP_COORD(head, t);
+                v_f32_st_tnsr(oc, v, z);
+                oc[0] = 64;
+                v_f32_st_tnsr(oc, v, z);
+            } else {
+                for (int rep = 0; rep < GDN_REP; ++rep) {
+                    int5 oc = PREP_COORD(GDN_REP * head + rep, t);
+                    if (kind == 0) {
+                        v_f32_st_tnsr(oc, q, z);
+                        oc[0] = 64;
+                        v_f32_st_tnsr(oc, q, z);
+                    } else {
+                        v_f32_st_tnsr(oc, k, z);
+                        oc[0] = 64;
+                        v_f32_st_tnsr(oc, k, z);
+                    }
+                }
+            }
         }
 #endif
         if (no_out) continue;

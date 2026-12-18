@@ -238,9 +238,16 @@ pub(super) fn report(
     // The tail of the workspace is page aligned before the NIC allocation.
     r.add(CatScratch, "alignment", "workspace page", l.bytes - end);
     r.add(CatOther, "NIC readouts", "insight", extra);
+    r.add(
+        CatScratch,
+        "FP32 prompt recurrence",
+        "C64 workspace",
+        super::step::chunk::STORAGE,
+    );
     let raw = l
         .bytes
         .checked_add(extra)
+        .and_then(|b| b.checked_add(super::step::chunk::STORAGE))
         .ok_or("Direct HBM sum overflow")?;
     let full = raw
         .checked_next_multiple_of(4096)
