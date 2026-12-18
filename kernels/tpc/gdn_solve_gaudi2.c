@@ -1,5 +1,4 @@
-// gdn_solve_g4x: private solve140 trial of gaudium_gdn_solve (275 snapshot, sha256 982696ca...), same ABI and outputs.
-// Not for the public SDK or Git.
+// Triangular solve of the DeltaNet recurrence over four 16-row diagonal blocks at once.
 //
 // The reference walks the 64 rows one at a time. Each row runs 16 MACs over all 64 lanes, but only the 16 lanes of the
 // row's own diagonal block carry the triangular solve. This variant computes the rows 16g + te of the four diagonal
