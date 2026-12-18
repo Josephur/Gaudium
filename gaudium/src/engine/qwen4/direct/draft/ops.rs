@@ -327,6 +327,7 @@ fn fold_sum(kernel: &Kernel, rows: u64) -> Result<Lowered, String> {
         4 => at!(4),
         8 => at!(8),
         32 => at!(32),
+        64 => at!(64),
         _ => return Err(refuse(kernel, "the step width has no pinned partition")),
     };
     Ok((program, flat(kernel, HIDDEN * rows), vec![]))
@@ -363,7 +364,7 @@ fn norm(kernel: &Kernel) -> Result<Lowered, String> {
     macro_rules! at {
         ($rows:literal) => {
             program!(
-                "ga_rmsnorm_gaudi2.o", NORM_PIN, grid([$rows, 1], if $rows==32 {2} else {1}), [EPSILON],
+                "ga_rmsnorm_gaudi2.o", NORM_PIN, grid([$rows, 1], ($rows as u32).div_ceil(16)), [EPSILON],
                 Input(Bf16) => [2048, $rows],
                 Input(Bf16) => [2048],
                 Output(Bf16) => [2048, $rows],
@@ -375,6 +376,7 @@ fn norm(kernel: &Kernel) -> Result<Lowered, String> {
         4 => at!(4),
         8 => at!(8),
         32 => at!(32),
+        64 => at!(64),
         _ => return Err(refuse(kernel, "the row count has no pinned partition")),
     };
     let views = vec![view(x, &shape), view(w, &[HIDDEN]), view(y, &shape)];

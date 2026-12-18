@@ -162,7 +162,7 @@ fn replay_contracts_match_the_graph_at_every_width_and_parity() {
             1 | 2 => 24,
             4 => 12,
             8 => 6,
-            32 => 1,
+            32 | 64 => 1,
             _ => unreachable!(),
         };
         assert_eq!(
@@ -217,8 +217,8 @@ fn replay_contracts_match_the_graph_at_every_width_and_parity() {
                 "gaudium_qsa_prep" | "gaudium_qsa_select" => ([rows, 1], rows.min(16)),
                 "gaudium_qsa_score" => ([1, rows], rows.min(16)),
                 "gaudium_qsa_gather" => (
-                    [rows, (48 / rows).min(24)],
-                    if rows == 32 { 16 } else { 24 },
+                    [rows, (48 / rows).clamp(1, 24)],
+                    if rows >= 32 { 16 } else { 24 },
                 ),
                 "gaudium_qsa_sp_softmax" => ([16 * rows, 1], 16),
                 "gaudium_qsa_sp_out" => ([8 * rows, 2], 16),
@@ -774,5 +774,20 @@ fn release_objects_authenticate_and_require_the_expected_vlm_mode() {
                 assert!(!launch.unwrap().small_vlm());
             }
         }
+    }
+}
+
+#[test]
+fn only_full_prompt_uses_the_two_panel_post_kernel() {
+    for t in [1, 2, 4, 8, 32, 64] {
+        let p = super::contract("gaudium_gdn_post", t).unwrap();
+        assert_eq!(
+            p.file,
+            if t == 64 {
+                "gdn_postdp_k16r2s_gaudi2.o"
+            } else {
+                "gdn_postd_k16r2s_gaudi2.o"
+            }
+        );
     }
 }
