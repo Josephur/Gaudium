@@ -2318,7 +2318,7 @@ pub struct Gemma4Engine {
     pf_ple: u64,
     pf_hfin: u64,
     hbm_bytes: [u64; 5],
-    live: LiveReporter,
+    live: Arc<LiveReporter>,
 
     // Image input (recipes and pinned memory: must drop before `dev`)
     vision: Option<vision::run::G4Vision>,

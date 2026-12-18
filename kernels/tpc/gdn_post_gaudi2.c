@@ -5,6 +5,17 @@
 #define GATE(z) ((z) * v_sigmoid_f32(z))
 #endif
 #include "gdn_shape.h"   // GDN_HK, GDN_REP, GDN_HV, GDN_QKV: compile-time head counts (issue #7); the defaults are Qwen3.8-27B's
+
+// Decode can receive just the dense Z projection. The ordinary object
+// still sees the original [Q K V Z] tensor and uses its original offset.
+#if defined(GDN_PACKED_Z)
+#if !defined(DECODE) || defined(FP8_OUT) || defined(GATE_SIGMOID)
+#error GDN_PACKED_Z requires the BF16 decode build
+#endif
+#define GDN_Z_BASE 0
+#else
+#define GDN_Z_BASE GDN_QKV
+#endif
 // gaudium_gdn_post: gated RMSNorm per value head and re-layout to the bf16 {6144, T} row the out_proj GEMM reads.
 //   core[h] = rmsnorm(o[h]) * w * silu(z[h]),  z[h] = channels 10240 + 128h .. of qkvz
 //  in0 o f32 {128, 48, T}   in1 qkvz bf16 {16384, T}   in2 norm_w f32 {128}   out0 core bf16 {6144, T}   scalar: T, flags
@@ -74,7 +85,7 @@ void main(tensor o, tensor qkvz, tensor norm_w, tensor core, int T, int flags)
                 int5 oc0 = {0, h0, t, 0, 0};
                 float64 oa0 = v_f32_ld_tnsr_b(oc0, o); oc0[0] = 64; float64 ob0 = v_f32_ld_tnsr_b(oc0, o);
                 float64 r0 = RV[t - tb];
-                int5 zc0 = {GDN_QKV + 128 * h0, t, 0, 0, 0};
+                int5 zc0 = {GDN_Z_BASE + 128 * h0, t, 0, 0, 0};
                 float128 z0 = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(zc0, qkvz));
                 float128 res0;
                 res0.v1 = (oa0 * r0) * wa * GATE(z0.v1);
@@ -86,7 +97,7 @@ void main(tensor o, tensor qkvz, tensor norm_w, tensor core, int T, int flags)
                 int5 oc1 = {0, h1, t, 0, 0};
                 float64 oa1 = v_f32_ld_tnsr_b(oc1, o); oc1[0] = 64; float64 ob1 = v_f32_ld_tnsr_b(oc1, o);
                 float64 r1 = RV[16 + (t - tb)];
-                int5 zc1 = {GDN_QKV + 128 * h1, t, 0, 0, 0};
+                int5 zc1 = {GDN_Z_BASE + 128 * h1, t, 0, 0, 0};
                 float128 z1 = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(zc1, qkvz));
                 float128 res1;
                 res1.v1 = (oa1 * r1) * wa * GATE(z1.v1);
@@ -103,6 +114,35 @@ void main(tensor o, tensor qkvz, tensor norm_w, tensor core, int T, int flags)
     // ONE special-function table at a time (2026-11-11, level-1 traces): rsqrt and sigmoid are LUT functions and a TPC holds one table;
     // alternating them per row cost this kernel 0.81 ms per 16-row step (0.13 with one table) plus ~8 us of idle time after the node.
     // Per group of heads: every row's rsqrt first (kept in local memory), then every row's gate. Same operations per element, bit-identical.
+#if defined(GDN_PROMPT)
+    // Direct prompt tiles contain 64, 128 or 256 rows. The final tile
+    // includes finite padding. Keep 32 inverse RMS values in local memory
+    // before switching from rsqrt to sigmoid for this group.
+    for (int h = idx[0]; h < idx[0] + isz[0]; ++h) {
+        for (int tb = 0; tb < T; tb += 32) {
+#pragma nounroll
+            for (int t = tb; t < tb + 32; ++t) {
+                int5 oc = {0, h, t, 0, 0};
+                float64 oa = v_f32_ld_tnsr_b(oc, o); oc[0] = 64; float64 ob = v_f32_ld_tnsr_b(oc, o);
+                float64 ss = REDUCE64(oa * oa + ob * ob, P8, P4, P2, P1);
+                RV[t - tb] = v_rsqrt_f32(ss * inv_n + eps);
+            }
+#pragma nounroll
+            for (int t = tb; t < tb + 32; ++t) {
+                int5 oc = {0, h, t, 0, 0};
+                float64 oa = v_f32_ld_tnsr_b(oc, o); oc[0] = 64; float64 ob = v_f32_ld_tnsr_b(oc, o);
+                float64 r = RV[t - tb];
+                int5 zc = {GDN_Z_BASE + 128 * h, t, 0, 0, 0};
+                float128 z = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(zc, qkvz));
+                float128 res;
+                res.v1 = (oa * r) * wa * GATE(z.v1);
+                res.v2 = (ob * r) * wb * GATE(z.v2);
+                int5 cc = {128 * h, t, 0, 0, 0};
+                v_bf16_st_tnsr(cc, core, v_convert_f32_to_bf16_all_b(res));
+            }
+        }
+    }
+#else
     const int HG = 32 / (T > 0 ? T : 1) > 0 ? 32 / (T > 0 ? T : 1) : 1;
     for (int hb = idx[0]; hb < idx[0] + isz[0]; hb += HG) {
         const int he = hb + HG < idx[0] + isz[0] ? hb + HG : idx[0] + isz[0];
@@ -120,7 +160,7 @@ void main(tensor o, tensor qkvz, tensor norm_w, tensor core, int T, int flags)
             int5 oc = {0, h, t, 0, 0};
             float64 oa = v_f32_ld_tnsr_b(oc, o); oc[0] = 64; float64 ob = v_f32_ld_tnsr_b(oc, o);
             float64 r = RV[(h - hb) * T + t];
-            int5 zc = {GDN_QKV + 128 * h, t, 0, 0, 0};
+            int5 zc = {GDN_Z_BASE + 128 * h, t, 0, 0, 0};
             float128 z = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(zc, qkvz));
             float128 res;
             res.v1 = (oa * r) * wa * GATE(z.v1);
@@ -129,6 +169,7 @@ void main(tensor o, tensor qkvz, tensor norm_w, tensor core, int T, int flags)
             v_bf16_st_tnsr(cc, core, v_convert_f32_to_bf16_all_b(res));
         }
     }
+#endif
 #else
     for (int h = idx[0]; h < idx[0] + isz[0]; ++h) {
 #ifndef DECODE
@@ -139,7 +180,7 @@ void main(tensor o, tensor qkvz, tensor norm_w, tensor core, int T, int flags)
             float64 oa = v_f32_ld_tnsr_b(oc, o); oc[0] = 64; float64 ob = v_f32_ld_tnsr_b(oc, o);
             float64 ss = REDUCE64(oa * oa + ob * ob, P8, P4, P2, P1);
             float64 r = v_rsqrt_f32(ss * inv_n + eps);
-            int5 zc = {GDN_QKV + 128 * h, t, 0, 0, 0};
+            int5 zc = {GDN_Z_BASE + 128 * h, t, 0, 0, 0};
             float128 z = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(zc, qkvz));
             float128 res;
             res.v1 = (oa * r) * wa * GATE(z.v1);

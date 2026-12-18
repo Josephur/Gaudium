@@ -1,6 +1,6 @@
 //! Clear the private state and workspace with stock compute eDMA. A read-only
 //! zero tile lives in SRAM, separate from every model and observation view.
-use super::Result;
+use super::{layout::Layout, snapshot, Result};
 use g2cf_exec::{
     packets::dag::{EdmaTransfer, Node, Operation},
     runtime::dag::{DagSession, PreparedDag, ResidentBuffer},
@@ -35,17 +35,32 @@ fn chunks(bytes: u64, first: u64) -> Result<Vec<(u64, u64)>> {
     Ok(spans)
 }
 
-impl Reset {
-    pub(super) fn build(
-        s: &mut DagSession,
-        slab: ResidentBuffer,
-        bytes: u64,
-        first: u64,
-    ) -> Result<Self> {
-        let spans = chunks(bytes, first)?;
-        if slab.bytes() != bytes {
-            return Err("reset slab size changed".into());
+// TODO(rusty-bends-overhaul): only an exact terminal backup and page
+// padding may survive a request outside the read-only weight span.
+pub(super) fn reset_end(layout: &Layout, capacity: u64) -> Result<u64> {
+    if layout.bytes != capacity {
+        return Err("reset slab size changed".into());
+    }
+    match layout.fields.get(snapshot::BACKUP) {
+        Some(f)
+            if f.offset >= layout.state_end
+                && f.bytes == snapshot::size(layout)?
+                && f.offset
+                    .checked_add(f.bytes)
+                    .and_then(|x| x.checked_next_multiple_of(4096))
+                    == Some(capacity) =>
+        {
+            Ok(f.offset)
         }
+        Some(_) => Err("invalid prefix backup range".into()),
+        None => Ok(capacity),
+    }
+}
+
+impl Reset {
+    pub(super) fn build(s: &mut DagSession, slab: ResidentBuffer, layout: &Layout) -> Result<Self> {
+        let bytes = reset_end(layout, slab.bytes())?;
+        let spans = chunks(bytes, layout.weight_bytes)?;
         let zero = s.alloc_sram(TILE)?;
         s.upload(zero, &vec![0; TILE as usize])?;
         let mut nodes = Vec::with_capacity(spans.len());

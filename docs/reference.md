@@ -1117,6 +1117,8 @@ Generate options:
                         Supply H6, --draft-model, one lane and context 4096.
                         BF16 or FP8 with a matching drafter and BF16 KV and head.
                         Uses the host image tower and a single external card lease.
+                        In --serve, a positive --prefix-cache keeps one complete
+                        text prompt in HBM. Use --prefix-cache 0 to disable reuse.
   --q3-direct-model <id> With --serve, select this exact DSpine alias. Repeat for
                         BF16 and FP8. Set --model-ctx id=4096 --parallel id=1,
                         --draft-model id=path and --model-vision id=host or off.

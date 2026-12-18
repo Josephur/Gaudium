@@ -2331,7 +2331,7 @@ pub struct Inkling2Engine {
     pf_cursor: u64,
     pf_hfin: u64,
     hbm_bytes: [u64; 5],
-    live: LiveReporter,
+    live: Arc<LiveReporter>,
 
     // Device handle (dropped LAST)
     dev: HpuDevice,

@@ -1,13 +1,16 @@
 //! Lower the actual target/verify graph. A step swaps recurrent banks
 //! only after its last synchronous drain.
-use super::cast_shape;
+mod order;
+pub(super) mod stagger;
+mod windows;
+mod z_split;
 use super::{
     abi::{Bound, Program, Slot, Texts},
-    catalog::CATALOG,
     layout::Views,
     product::{Dense, Format},
     Result,
 };
+use super::{cast_shape, DRAFT_PREFIX};
 use crate::synapse::{
     ffi::SynDataType as Ty,
     graph::{GraphBuilder, NodeId, NodeIoView, TensorId, TensorView},
@@ -22,13 +25,17 @@ use g2cf_exec::{
         Authenticated, Cache, Element, IndexSpace, Operand, Tensor,
     },
 };
+use order::GateOrder;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
+use windows::{Bank, Destination, Member};
 
 pub(super) struct Library {
     texts: Texts,
+    visits: Vec<Vec<(Member, u32)>>,
+    bank: Bank,
     casts: BTreeMap<u32, (Plan, Vec<u8>)>,
 }
 pub(super) struct Ready<'a> {
@@ -39,6 +46,8 @@ impl Library {
     pub(super) fn new() -> Self {
         Self {
             texts: Texts::new(),
+            visits: vec![],
+            bank: Bank::default(),
             casts: BTreeMap::new(),
         }
     }
@@ -57,12 +66,26 @@ impl Library {
         }
         Ok(())
     }
-    pub(super) fn stage(&self, s: &mut DagSession) -> Result<Ready<'_>> {
-        let texts = self.texts.stage(s)?;
+    pub(super) fn stage(&mut self, s: &mut DagSession) -> Result<Ready<'_>> {
+        self.bank = self.pack_windows()?;
+        let mut staged = BTreeMap::new();
+        let mut register = |slot: Destination, k: &Authenticated<'_>| -> Result<StagedKernel> {
+            if let Some(&h) = staged.get(&slot) {
+                return Ok(h);
+            }
+            let h = s.stage_kernel(k)?;
+            staged.insert(slot, h);
+            Ok(h)
+        };
+        let texts = self.texts.stage(|p, k| {
+            let (slot, k) = self.bank.resolve(Member::Elf(p.spec.text_sha384), k)?;
+            Ok((register(slot, &k)?, k))
+        })?;
         let mut casts = BTreeMap::new();
         for (&lanes, (p, code)) in &self.casts {
-            let k = p.authenticate(Kernel::binary(code)?)?;
-            let h = s.stage_kernel(&k)?;
+            let original = p.authenticate(Kernel::binary(code)?)?;
+            let (slot, k) = self.bank.resolve(Member::Cast(lanes), original)?;
+            let h = register(slot, &k)?;
             casts.insert(lanes, (k, h));
         }
         Ok(Ready { texts, casts })
@@ -108,15 +131,17 @@ fn element(g: &GraphBuilder, v: &TensorView<'_>) -> Result<Element> {
     })
 }
 fn match_program(id: &str, params: &[u32], args: &[Arg<'_>]) -> Result<Program> {
-    let mut found = CATALOG.iter().filter(|e| {
-        e.guid == id
-            && e.params == params
-            && e.program.sig.ops.len() == args.len()
-            && args
-                .iter()
-                .zip(e.program.sig.ops.iter().zip(e.program.sig.dims))
-                .all(|(a, (&op, dims))| a.elem == op && a.dims == *dims)
-    });
+    let mut found = super::catalog::entries()
+        .chain(super::sampler::entries())
+        .filter(|e| {
+            e.guid == id
+                && e.params == params
+                && e.program.sig.ops.len() == args.len()
+                && args
+                    .iter()
+                    .zip(e.program.sig.ops.iter().zip(e.program.sig.dims))
+                    .all(|(a, (&op, dims))| a.elem == op && a.dims == *dims)
+        });
     if let Some(p) = found.next() {
         if found.next().is_none() {
             return Ok(p.program);
@@ -135,9 +160,90 @@ struct Lower<'a> {
     lib: &'a mut Library,
     dir: &'a Path,
     v: Views<'a>,
+    split: z_split::Bindings,
     calls: Vec<Call>,
 }
 impl Lower<'_> {
+    // TODO(rusty-bends-overhaul): a fused quantizer only consumes the two
+    // bare products of this layer. All replaced BF16 temporaries must be
+    // private to this chain. Preserve the original rounding after each op.
+    fn swiglu(&mut self, group: &[NodeIoView<'_>], counts: &BTreeMap<usize, usize>) -> Result<()> {
+        let [gate, up, silu, mul, cast] = group else {
+            return Err("short swiglu group".into());
+        };
+        let t = self.v.t;
+        let width = 17408;
+        let ([g], [u], [a], [m], [out]) = (
+            gate.outputs.as_slice(),
+            up.outputs.as_slice(),
+            silu.outputs.as_slice(),
+            mul.outputs.as_slice(),
+            cast.outputs.as_slice(),
+        ) else {
+            return Err("unexpected swiglu outputs".into());
+        };
+        let ([gi], [p, q], [x, cs]) = (
+            silu.inputs.as_slice(),
+            mul.inputs.as_slice(),
+            cast.inputs.as_slice(),
+        ) else {
+            return Err("unexpected swiglu inputs".into());
+        };
+        if gi.id != g.id
+            || p.id != a.id
+            || q.id != u.id
+            || x.id != m.id
+            || [g, u, a, m].iter().any(|v| {
+                counts.get(&v.id) != Some(&1)
+                    || element(self.g, v).ok() != Some(Element::Bf16)
+                    || shape(v).ok() != Some((width, t, 1))
+            })
+            || element(self.g, cs)? != Element::F32
+            || cs.dims != [1]
+            || element(self.g, out)? != Element::Fp8_143
+            || shape(out)? != (width, t, 1)
+            || cast_shape(t, width)?.lanes != 1024
+        {
+            return Err(format!("changed swiglu geometry at {}", gate.name).into());
+        }
+        let span_g = self.v.part(&format!("#raw.{}", g.name), g.bytes)?;
+        let span_u = self.v.part(&format!("#raw.{}", u.name), u.bytes)?;
+        let mut args = Vec::new();
+        for (span, dims, name) in [
+            (span_g, vec![width, t], "gate"),
+            (span_u, vec![width, t], "up"),
+            (
+                self.v.resolve(&format!("#table.{}", gate.inputs[1].name))?,
+                vec![width],
+                "gs",
+            ),
+            (
+                self.v.resolve(&format!("#table.{}", up.inputs[1].name))?,
+                vec![width],
+                "us",
+            ),
+            (
+                self.v.resolve(&format!("#cast.{}", cs.name))?,
+                vec![1024],
+                "cast",
+            ),
+        ] {
+            args.push(Arg {
+                elem: Operand::Input(Element::Bf16),
+                dims,
+                span,
+                name,
+            });
+        }
+        args.push(Arg {
+            elem: Operand::Output(Element::Fp8_143),
+            dims: vec![width, t],
+            span: self.v.tensor(out)?,
+            name: out.name,
+        });
+        self.kernel("direct_scaled_swiglu", &[], &args)
+    }
+
     fn kernel(&mut self, id: &str, params: &[u32], args: &[Arg<'_>]) -> Result<()> {
         let p = match_program(id, params, args)?;
         let slot = self.lib.texts.load(p, self.dir)?;
@@ -183,6 +289,7 @@ impl Lower<'_> {
                 name: v.name,
             });
         }
+        self.split.view(n, &mut args, self.v.t)?;
         // The target input norm consumes the pre-rounded coefficient.
         // Drafter RMS norms consume their original, unbiased weights.
         if n.guid == "rms_norm_fwd_bf16" && (n.name == "L0_h_norm" || params.last() == Some(&256)) {
@@ -194,6 +301,26 @@ impl Lower<'_> {
                 || args[2].name != "L0_h"
             {
                 return Err("unqualified offset RMS norm".into());
+            }
+        }
+        if self.v.shortlist && n.guid == "gaudium_df_topk1" {
+            // TODO(rusty-bends-overhaul): the top-k reader and its only producer
+            // have the same tight row stride, including the final proposal.
+            let arg = args.first_mut().ok_or("missing proposal logits")?;
+            if arg.name != "blk_logits" || arg.dims != [248320, 16] || n.name != "blk_topk1" {
+                return Err("unexpected draft readout".into());
+            }
+            arg.dims[0] = DRAFT_PREFIX;
+            arg.span = arg.span.subspan(0, 2 * 16 * u64::from(DRAFT_PREFIX))?;
+        }
+        if self.v.short && n.guid == "gaudium_attn_softmax_chunk" {
+            for i in [0, 2] {
+                let a = &mut args[i];
+                if a.dims[0] != 4096 || a.dims[2] != 4 {
+                    return Err("unexpected softmax shape".into());
+                }
+                a.dims[0] = 512;
+                a.span = a.span.subspan(0, a.span.bytes() / 4096 * 512)?;
             }
         }
         self.kernel(n.guid, params, &args)
@@ -250,6 +377,26 @@ impl Lower<'_> {
         } else {
             c
         };
+        // TODO(rusty-bends-overhaul): limit only the proposal projection.
+        // All target rows, including verification, still use the full head.
+        let small = self.v.shortlist && y.name == "blk_logits";
+        let (cols, b, raw, c) = if small {
+            if (m, k, cols, batches) != (16, 5120, 248320, 1)
+                || (quant && (n.name != "blk_logits_gemm8" || w.name != "ds_W_lmd_f8"))
+                || (!quant && (n.name != "blk_logits_gemm" || w.name != "W_lm"))
+            {
+                return Err(format!("unexpected draft head {:?} {:?}", w.name, y.name).into());
+            }
+            let bytes_per_weight = if quant { 1 } else { 2 };
+            (
+                DRAFT_PREFIX,
+                b.subspan(0, bytes_per_weight * 5120 * u64::from(DRAFT_PREFIX))?,
+                raw.subspan(0, 2 * 16 * u64::from(DRAFT_PREFIX))?,
+                c.subspan(0, 2 * 16 * u64::from(DRAFT_PREFIX))?,
+            )
+        } else {
+            (cols, b, raw, c)
+        };
         let d = Dense {
             kind,
             m,
@@ -257,7 +404,12 @@ impl Lower<'_> {
             n: cols,
             batches,
         };
-        let ops = d.products([a, b, raw]).map_err(|e| format!("{d:?}: {e}"))?;
+        let ops = if self.split.ids.contains(&y.id) {
+            z_split::project(d, [a, b, raw])?
+        } else {
+            d.for_prefix([a, b, raw], self.v.short)
+                .map_err(|e| format!("{d:?}: {e}"))?
+        };
         self.calls.extend(ops.into_iter().map(Call::Project));
         if quant {
             if scales
@@ -268,6 +420,11 @@ impl Lower<'_> {
             }
             use Element::Bf16;
             let table = self.v.resolve(&format!("#table.{}", w.name))?;
+            let table = if small {
+                table.subspan(0, 2 * u64::from(DRAFT_PREFIX))?
+            } else {
+                table
+            };
             self.kernel(
                 "scale",
                 &[],
@@ -345,40 +502,49 @@ fn shape(v: &TensorView<'_>) -> Result<(u32, u32, u32)> {
 }
 
 pub(super) struct Section {
+    order: GateOrder,
     name: String,
     calls: Vec<Call>,
     edges: Vec<(usize, usize)>,
+    // Estimated microseconds, in original call order, for paired prompt scheduling only.
+    cost: Vec<u32>,
 }
 pub(super) struct Compiled {
     pub program: PreparedDag,
     pub physical: u32,
 }
 impl Section {
+    pub(super) fn is_readout(&self) -> bool {
+        matches!(self.name.as_str(), "blk_logits_gemm8" | "blk_logits_gemm") && self.tiles() > 0
+    }
     pub(super) fn len(&self) -> usize {
         self.calls.len()
     }
     pub(super) fn tiles(&self) -> u32 {
         self.calls.iter().map(Call::tiles).sum()
     }
+    fn ordered(&self, b: &DagBinder<'_>, lib: &Ready<'_>) -> Result<Vec<Node>> {
+        let mut nodes = self
+            .calls
+            .iter()
+            .map(|c| {
+                Ok(Node {
+                    op: c.work(b, lib)?,
+                    after: vec![],
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for &(a, i) in &self.edges {
+            nodes[i].after.push(a)
+        }
+        let inferred = b
+            .with_tiled_dependencies(nodes)
+            .map_err(|e| format!("edges: {e}"))?;
+        self.order.apply(b, inferred)
+    }
     pub(super) fn build(&self, s: &mut DagSession, lib: &Ready<'_>) -> Result<Compiled> {
         let prog = s
-            .prepare_tiled_windows(|b| {
-                let mut nodes = self
-                    .calls
-                    .iter()
-                    .map(|c| {
-                        Ok(Node {
-                            op: c.work(b, lib)?,
-                            after: vec![],
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                for &(a, i) in &self.edges {
-                    nodes[i].after.push(a)
-                }
-                b.with_tiled_dependencies(nodes)
-                    .map_err(|e| format!("edges: {e}").into())
-            })
+            .prepare_tiled_windows(|b| self.ordered(b, lib))
             .map_err(|e| {
                 format!(
                     "preparing {} ({} ops, {} physical): {e}",
@@ -422,12 +588,42 @@ pub(super) fn lower(
         lib,
         dir,
         v,
+        split: z_split::Bindings::default(),
         calls: vec![],
     };
     let mut parts = vec![];
     let mut bounds = vec![];
     let mut first = 0;
+    let mut counts = BTreeMap::new();
+    for x in nodes.iter().flat_map(|n| &n.inputs) {
+        *counts.entry(x.id).or_insert(0usize) += 1;
+    }
+
+    let target = nodes.first().is_some_and(|n| n.guid != "gaudium_samp_bmax");
+    if target {
+        l.split = z_split::Bindings::checked(&nodes, v.t, &counts)?;
+    }
+    if v.shortlist {
+        let mut writers = nodes
+            .iter()
+            .flat_map(|n| &n.outputs)
+            .filter(|y| y.name == "blk_logits");
+        let logits = writers.next().ok_or("missing proposal logits")?;
+        if !matches!(v.t, 8 | 16)
+            || writers.next().is_some()
+            || counts.get(&logits.id) != Some(&1)
+            || !nodes.iter().any(|n| {
+                n.guid == "gaudium_df_topk1" && n.inputs.first().is_some_and(|x| x.id == logits.id)
+            })
+        {
+            return Err("unexpected proposal logits usage".into());
+        }
+    }
     for (j, n) in nodes.iter().enumerate() {
+        if j < bounds.len() {
+            continue;
+        }
+
         if n.guid == "rms_norm_fwd_bf16" && n.outputs.iter().skip(1).any(|o| used.contains(&o.id)) {
             return Err("live inverse statistic".into());
         }
@@ -443,16 +639,126 @@ pub(super) fn lower(
         // TODO(rusty-bends-overhaul): an image replaces the gathered
         // embeddings after the first drain. Drafting observes committed
         // target choices after the last target window has drained.
-        let cut = (visual && j == 1) || n.name == "ctx_concat";
+        let grouping = if v.pair {
+            stagger::group
+        } else {
+            super::layout::section
+        };
+        let boundary = if v.t >= 64 && j > 0 {
+            match (grouping(nodes[j - 1].name), grouping(n.name)) {
+                (Some(a), Some(b)) => {
+                    if b < a || b > a + 1 {
+                        return Err("prompt dependency order".into());
+                    };
+                    a != b
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        let is_readout =
+            matches!(v.t, 8 | 16) && matches!(n.name, "blk_logits_gemm8" | "blk_logits_gemm");
+        let cut = is_readout
+            || boundary
+            || (visual && j == 1)
+            || n.name == "ctx_concat"
+            || (v.t == 1 && n.name == "logits_gemm")
+            || (v.t == 16 && n.name == "df_ids");
         if cut && !l.calls.is_empty() {
             parts.push(Section {
+                order: GateOrder::default(),
                 name: nodes[first].name.into(),
                 calls: std::mem::take(&mut l.calls),
                 edges: vec![],
+                cost: vec![],
             });
             first = j;
         }
         let start = l.calls.len();
+        // TODO(rusty-bends-overhaul): the only read of the BF16 output
+        // is the immediately following cast, using this layer's scalar.
+        if n.guid == "gaudium_gdn_post"
+            && matches!(v.t, 8 | 16)
+            && nodes
+                .get(j + 1)
+                .is_some_and(|c| c.guid == "convert_to_fp8_bf16")
+        {
+            let cast = &nodes[j + 1];
+            let ([input, scale], [intermediate], [out]) = (
+                cast.inputs.as_slice(),
+                n.outputs.as_slice(),
+                cast.outputs.as_slice(),
+            ) else {
+                return Err("unexpected gdn-cast signature".into());
+            };
+            if input.id != intermediate.id
+                || counts.get(&input.id) != Some(&1)
+                || input.dims != out.dims
+                || element(g, input)? != Element::Bf16
+                || element(g, out)? != Element::Fp8_143
+                || g.node_attributes(NodeId(j + 1)) != [0; 4]
+                || params.as_slice() != [0]
+            {
+                return Err(format!("unexpected gdn-post output {}", n.name).into());
+            }
+            let mut fused = n.clone();
+            fused.guid = "gaudium_gdn_post_fp8";
+            fused.inputs.push(scale.clone());
+            fused.outputs = cast.outputs.clone();
+            l.ordinary(&fused, &params)?;
+            if l.calls.len() != start + 1 {
+                return Err("gdn-post lowering".into());
+            }
+            bounds.extend([
+                (parts.len(), start..start + 1),
+                (parts.len(), start..start + 1),
+            ]);
+            continue;
+        }
+        if n.guid == "fp8_gemm_bf16" && n.name.starts_with('L') && n.name.ends_with("_gate_gemm") {
+            let prefix = n.name.strip_suffix("gate_gemm").unwrap();
+            let group = nodes.get(j..j + 5).ok_or("short activation section")?;
+            for (i, (end, id)) in [
+                ("gate_gemm", "fp8_gemm_bf16"),
+                ("up_gemm", "fp8_gemm_bf16"),
+                ("silu", "silu_fwd_bf16"),
+                ("mul", "mult_fwd_bf16"),
+                ("m_cast", "convert_to_fp8_bf16"),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let item = &group[i];
+                let p = g.node_attributes(NodeId(j + i));
+                if item.guid != *id
+                    || item.name != format!("{prefix}{end}")
+                    || (i >= 2 && (p.iter().any(|&a| a != 0) || p.len() > 4))
+                {
+                    return Err(format!(
+                        "unexpected activation {} {} {:?}",
+                        item.name, item.guid, p
+                    )
+                    .into());
+                }
+                if i < 2 {
+                    if g.node_attributes(NodeId(j)) != p {
+                        return Err("unexpected projection attributes".into());
+                    }
+                    l.matrix(item, &params)?;
+                    if !matches!(l.calls.pop(), Some(Call::Kernel(..)))
+                        || l.calls.len() != start + i + 1
+                    {
+                        return Err("unrecognized projection lowering".into());
+                    }
+                }
+            }
+            l.swiglu(group, &counts)?;
+            for i in [0, 1, 2, 2, 2] {
+                bounds.push((parts.len(), start + i..start + i + 1));
+            }
+            continue;
+        }
         let r = match n.guid {
             "gemm" | "batch_gemm" | "fp8_gemm_bf16" => l.matrix(n, &params),
             "convert_to_fp8_bf16" => l.convert(n, &params),
@@ -463,9 +769,11 @@ pub(super) fn lower(
     }
     if !l.calls.is_empty() {
         parts.push(Section {
+            order: GateOrder::default(),
             name: nodes[first].name.into(),
             calls: l.calls,
             edges: vec![],
+            cost: vec![],
         });
     }
     for &(NodeId(a), NodeId(b)) in deps {
@@ -473,7 +781,7 @@ pub(super) fn lower(
         if ia > ib || a == b {
             return Err(format!("backwards explicit dependency {a}->{b}").into());
         }
-        if ia == ib {
+        if ia == ib && sa != sb {
             for dest in sb.clone() {
                 for src in sa.clone() {
                     parts[*ia].edges.push((src, dest))
@@ -484,6 +792,26 @@ pub(super) fn lower(
     for p in &parts {
         if !(1..=4096).contains(&p.len()) {
             return Err(format!("oversized section {} {}", p.name, p.len()).into());
+        }
+    }
+    if target {
+        order::schedule_gates(&nodes, &bounds, &mut parts, v.t, !l.split.ids.is_empty())?;
+        #[cfg(test)]
+        {
+            let mut audited = 0;
+            for section in &parts {
+                audited += z_split::audit(section, l.lib, v.t)?;
+            }
+            assert_eq!(audited, l.split.ids.len());
+        }
+    }
+    if v.pair {
+        stagger::estimate(&mut parts, &nodes, &bounds)?;
+    } else {
+        // The staggered plan repeats the ordinary T256 kernels. Count that
+        // width once so splitting it does not change decode window placement.
+        for part in &parts {
+            l.lib.remember(part)?;
         }
     }
     Ok(parts)

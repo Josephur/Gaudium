@@ -5,12 +5,15 @@ use super::{
     image::{self, Images},
     layout::Layout,
     nic,
-    step::{self, Compiled},
+    step::{self, stagger, Compiled},
     stream::Weights,
     Result, KV_CHUNK,
 };
 use super::{Event, Load, Prepared, Request};
-use crate::engine::insight::direct::{observer::{Observer, Reports}, VerifiedArcs};
+use crate::engine::insight::direct::{
+    observer::{Observer, Reports},
+    VerifiedArcs,
+};
 use crate::engine::qwen4::direct::device::Lease;
 use crate::{
     engine::GenReport,
@@ -31,14 +34,55 @@ use std::{
 
 const V: u32 = 248320;
 const MAX: u32 = 4096;
+const ROWS: usize = stagger::ROWS;
+
+// TODO(rusty-bends-overhaul): both padded tiles must fit, with the same
+// per-tile widths and input state parity as the serial prompt path.
+pub(super) fn pair_len(pos: usize, prompt: usize, odd: bool, images: bool) -> Option<usize> {
+    if odd || images || pos > MAX as usize - 2 * ROWS || prompt > MAX as usize {
+        return None;
+    }
+    let remaining = prompt.checked_sub(pos)?;
+    if remaining <= ROWS || prompt_width(remaining - ROWS) != ROWS {
+        return None;
+    }
+    Some(remaining.min(2 * ROWS))
+}
+
+// TODO(rusty-bends-overhaul): the second tile's masked padding also
+// has to fit in the short QK and PV views.
+pub(super) fn short_pair(pos: usize) -> bool {
+    pos.checked_add(2 * ROWS).is_some_and(|end| end <= 512)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunPart {
+    Target,
+    Draft,
+    Head,
+    Block,
+    Prompt(bool),
+}
+struct DraftHeads {
+    full: Compiled,
+    shortlist: Compiled,
+}
+
 pub(super) struct Runner<'a> {
     pub s: &'a mut DagSession,
     live: &'a crate::live_report::LiveReporter,
     pub slab: ResidentBuffer,
     pub layout: &'a Layout,
     pub lease: &'a Lease,
-    code: BTreeMap<(u32, bool), Vec<Compiled>>,
+    // Full program plus a short variant only for stages with attention.
+    paired: Vec<(Compiled, Option<Compiled>)>,
+    code: BTreeMap<(u32, bool, bool), Vec<Compiled>>,
+    cost: crate::tree::TreeCost,
+    sampled: BTreeMap<u32, Compiled>,
     clear: super::clear::Reset,
+    cache: Option<super::snapshot::Cache>,
+    // (verified rows, parity) -> full and shortlisted proposal heads.
+    readouts: BTreeMap<(u32, bool), DraftHeads>,
     images: Option<Images>,
     hooks: Option<&'a mut nic::Hooks>,
     reports: Option<[Reports; 2]>,
@@ -88,13 +132,14 @@ impl Runner<'_> {
     fn reset(&mut self) -> Result<()> {
         self.lease.before_program()?;
         self.clear.run(self.s)?;
-        if self.code.contains_key(&(8, false)) || self.code.contains_key(&(16, false)) {
-            let width = if self.code.contains_key(&(16, false)) {
+        if self.code.contains_key(&(8, false, false)) || self.code.contains_key(&(16, false, false))
+        {
+            let width = if self.code.contains_key(&(16, false, false)) {
                 16
             } else {
                 8
             };
-            self.put("sp_depth", &(0..width).collect::<Vec<_>>())?;
+            self.put("sp_depth", &(0..256).collect::<Vec<_>>())?;
             self.put(
                 "sp_parent",
                 &(0..width)
@@ -105,6 +150,52 @@ impl Runner<'_> {
         }
         Ok(())
     }
+    // TODO(rusty-bends-overhaul): the leading tile is full. The second's
+    // row count excludes padding. Both context passes run in order or neither
+    // runs at K=0, and the next tile reads the original state bank.
+    fn paired_prompt(&mut self, pos: usize, ids: &[u32], spine: bool) -> Result<()> {
+        if self.paired.len() != stagger::STAGES
+            || pair_len(
+                pos,
+                pos.saturating_add(ids.len()),
+                false,
+                self.images.is_some(),
+            ) != Some(ids.len())
+            || ids.iter().any(|&id| id >= V)
+        {
+            return Err("bad paired prompt".into());
+        }
+        self.lease.before_program()?;
+        self.put("ids", &ids[..ROWS])?;
+        self.put("cursor", &[pos as u32])?;
+        self.put("pf_rows", &[0, ROWS as u32])?;
+        let mut tail = [0; ROWS];
+        let valid = ids.len() - ROWS;
+        tail[..valid].copy_from_slice(&ids[ROWS..]);
+        self.put("#late.ids", &tail)?;
+        self.put("#late.cursor", &[(pos + ROWS) as u32])?;
+        self.put("#late.pf_rows", &[0, valid as u32])?;
+
+        let count = if spine {
+            stagger::STAGES
+        } else {
+            stagger::TARGET
+        };
+        let short = short_pair(pos);
+        for (index, (full, early)) in self.paired[..count].iter().enumerate() {
+            let p = early.as_ref().filter(|_| short).unwrap_or(full);
+            self.lease.before_program()?;
+            let r = self.s.run(&p.program)?;
+            if let Some(stats) = &mut self.reports {
+                stats[usize::from(index >= stagger::TARGET)].add(&r);
+            }
+            if (r.mme_patched, r.mme_skipped, r.mme_passthrough) != (0, 0, p.physical) {
+                return Err("invalid paired prompt completions".into());
+            }
+        }
+        Ok(())
+    }
+
     fn checked(&self, name: &str, n: u64) -> Result<u64> {
         let f = self
             .layout
@@ -130,18 +221,39 @@ impl Runner<'_> {
             .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
             .collect())
     }
-    fn part(&mut self, w: u32, odd: bool, draft: bool, pos: u32) -> Result<()> {
-        let program = self.code.get(&(w, odd)).ok_or("unprepared program")?;
-        if w == 1 && draft {
-            return Err("no single-row drafter".into());
-        }
-        let count = program.len() - usize::from(w > 1);
-        let parts = if draft {
-            &program[count..]
-        } else {
-            &program[..count]
+    fn part(&mut self, w: u32, odd: bool, which: RunPart, pos: u32) -> Result<()> {
+        // TODO(rusty-bends-overhaul): the entire submitted tile fits the
+        // selected capacity, including rejected and padded suffix rows.
+        let short = pos.checked_add(w).is_some_and(|end| end <= 512)
+            && self.code.contains_key(&(w, odd, true));
+        let program = self
+            .code
+            .get(&(w, odd, short))
+            .ok_or("unprepared program")?;
+        let draft_parts = match w {
+            1 => 0,
+            8 => 1,
+            16 => 2,
+            64 | 128 | 256 => 1,
+            _ => return Err("unsupported program".into()),
+        };
+        let count = program
+            .len()
+            .checked_sub(draft_parts)
+            .ok_or("missing sections")?;
+        let parts = match (which, w) {
+            (RunPart::Target, 1 | 8 | 16) => &program[..count],
+            (RunPart::Draft, 8 | 16) => &program[count..],
+            (RunPart::Prompt(spine), 64 | 128 | 256) => &program[..count + usize::from(spine)],
+            (RunPart::Head, 1) | (RunPart::Block, 16) => program
+                .last_chunk::<1>()
+                .ok_or("missing suffix")?
+                .as_slice(),
+            _ => return Err("invalid phase".into()),
         };
         for (index, buf) in parts.iter().enumerate() {
+            let draft = matches!(which, RunPart::Draft | RunPart::Block)
+                || (matches!(which, RunPart::Prompt(true)) && index == count);
             let preparing = self.measure();
             self.lease.before_program()?;
             if let (Some(start), Some(stats)) = (preparing, &mut self.reports) {
@@ -159,7 +271,7 @@ impl Runner<'_> {
                 .into());
             }
 
-            if !draft && index == 0 {
+            if matches!(which, RunPart::Target | RunPart::Prompt(_)) && index == 0 {
                 if let Some(img) = &self.images {
                     let dst = self
                         .layout
@@ -181,9 +293,72 @@ impl Runner<'_> {
         }
         Ok(())
     }
+    // TODO(rusty-bends-overhaul): recurrent state advances only through the
+    // valid prefix. All rows in a tile have distinct in-bounds KV slots.
+    fn prompt(
+        &mut self,
+        ids: &[u32],
+        pos: u32,
+        odd: bool,
+        rows: usize,
+        last: bool,
+        spine: bool,
+    ) -> Result<Vec<u32>> {
+        let w = u32::try_from(ids.len())?;
+        if !matches!(w, 64 | 128 | 256)
+            || !(1..=ids.len()).contains(&rows)
+            || (!last && rows != ids.len())
+            || pos > MAX - w
+            || ids.iter().any(|&id| id >= V)
+        {
+            return Err("prompt tile out of bounds".into());
+        }
+        self.put("ids", ids)?;
+        self.put("cursor", &[pos])?;
+        self.put("pf_rows", &[0, rows as u32])?;
+        self.part(w, odd, RunPart::Prompt(spine), pos)?;
+        self.prompt_votes(w, odd, rows, last, false)
+    }
+    // Only the final valid hidden row feeds the one-row readout. Its bank
+    // also holds the cached readout when the next request reuses this prefix.
+    fn prompt_votes(
+        &mut self,
+        w: u32,
+        odd: bool,
+        rows: usize,
+        last: bool,
+        late: bool,
+    ) -> Result<Vec<u32>> {
+        if rows == 0 || rows > w as usize || (late && (w != ROWS as u32 || !odd)) {
+            return Err("invalid prompt readout".into());
+        }
+        let mut votes = vec![0; w as usize];
+        if last {
+            // TODO(rusty-bends-overhaul): only the final valid target state reaches
+            // the ordinary single-row readout, after all its consumers drain.
+            let from = self.checked(
+                if late { "#late.h_final" } else { "h_final" },
+                u64::from(w) * 10240,
+            )?;
+            if rows > 1 || late {
+                let row =
+                    self.s
+                        .download_range(self.slab, from + (rows as u64 - 1) * 10240, 10240)?;
+                self.s
+                    .upload_range(self.slab, self.checked("h_final", 10240)?, &row)?;
+            }
+            self.part(1, odd, RunPart::Head, 0)?;
+            let id = self.get("tokens", 1)?[0];
+            if id >= V {
+                return Err("invalid prefill vote".into());
+            }
+            votes[rows - 1] = id;
+        }
+        Ok(votes)
+    }
     // TODO(rusty-bends-overhaul): each supplied ID indexes the full
     // embedding, and even rejected suffix rows have a valid KV position.
-    fn launch(&mut self, ids: &[u32], pos: u32, odd: bool, previous: u32, prefill: bool) -> Result<Vec<u32>> {
+    fn launch(&mut self, ids: &[u32], pos: u32, odd: bool, previous: u32) -> Result<Vec<u32>> {
         let w = u32::try_from(ids.len())?;
         if !matches!(w, 1 | 8 | 16)
             || pos > MAX - w
@@ -203,12 +378,12 @@ impl Runner<'_> {
             stats[0].upload += start.elapsed();
         }
         let bank = (w == 1 && self.layout.split_k0).then_some(odd);
-        if !prefill {
-            if let Some(observer) = self.observer() { observer.invalidate(bank); }
+        if let Some(observer) = self.observer() {
+            observer.invalidate(bank);
         }
-        self.part(w, odd, false, pos)?;
-        if !prefill {
-            if let Some(observer) = self.observer() { observer.sample(w, bank.unwrap_or(false)); }
+        self.part(w, odd, RunPart::Target, pos)?;
+        if let Some(observer) = self.observer() {
+            observer.sample(w, bank.unwrap_or(false));
         }
         let reading = self.measure();
         let tokens = self.get("tokens", w)?;
@@ -223,8 +398,42 @@ impl Runner<'_> {
 }
 
 impl Runner<'_> {
-    fn next(&mut self, w: u32, odd: bool, anchor: u32) -> Result<Vec<u32>> {
-        self.part(w, odd, true, 0)?;
+    fn next(
+        &mut self,
+        verify: Option<u32>,
+        odd: bool,
+        anchor: u32,
+        shortlist: bool,
+    ) -> Result<Vec<u32>> {
+        if let Some(width) = verify {
+            self.part(width, odd, RunPart::Draft, 0)?;
+        } else {
+            // Both prefill and restore already populated the drafter's context.
+            // Only the proposal block remains to run for the new anchor.
+            self.part(16, odd, RunPart::Block, 0)?;
+        }
+        let choices = self
+            .readouts
+            .get(&(verify.unwrap_or(16), odd))
+            .ok_or("missing draft head")?;
+        let head = if shortlist {
+            &choices.shortlist
+        } else {
+            &choices.full
+        };
+        self.lease.before_program()?;
+        let totals = self.s.run(&head.program)?;
+        if let Some(stats) = &mut self.reports {
+            stats[1].add(&totals);
+        }
+        if (
+            totals.mme_patched,
+            totals.mme_skipped,
+            totals.mme_passthrough,
+        ) != (0, 0, head.physical)
+        {
+            return Err("invalid head totals".into());
+        }
         let reading = self.measure();
         let next = self.get("next_ids", 16)?;
         if let (Some(start), Some(stats)) = (reading, &mut self.reports) {
@@ -238,6 +447,27 @@ impl Runner<'_> {
     fn verify(&mut self) -> Result<()> {
         self.lease.verify()?;
         self.clear.verify(self.s)?;
+        if let Some(cache) = &self.cache {
+            cache.verify(self.s)?;
+        }
+        for p in self
+            .paired
+            .iter()
+            .flat_map(|(full, early)| std::iter::once(full).chain(early))
+        {
+            self.lease.before_program()?;
+            self.s.verify_program(&p.program)?;
+        }
+        for p in self.sampled.values() {
+            self.lease.verify()?;
+            self.s.verify_program(&p.program)?;
+        }
+        for choices in self.readouts.values() {
+            for head in [&choices.full, &choices.shortlist] {
+                self.lease.before_program()?;
+                self.s.verify_program(&head.program)?;
+            }
+        }
         for parts in self.code.values() {
             for p in parts {
                 self.lease.verify()?;
@@ -268,6 +498,27 @@ impl Runner<'_> {
             return Err("invalid Direct logit row".into());
         }
         Ok(row)
+    }
+}
+
+// Shortlist the proposal head when recent ordinary tokens have all been in
+// its contiguous prefix. Special chat and vision markers are not evidence
+// about the language being generated. An excluded token simply misses the
+// draft and is emitted by the full target.
+pub(super) fn use_shortlist(prompt: &[u32], reply: &[i32]) -> bool {
+    const FIRST_SPECIAL: u32 = 248_044;
+    let outside = |id| (super::DRAFT_PREFIX..FIRST_SPECIAL).contains(&id);
+    !prompt.iter().rev().take(96).any(|&v| outside(v))
+        && !reply.iter().rev().take(32).any(|&v| outside(v as u32))
+}
+
+// TODO(rusty-bends-overhaul): pad only the last tile. The width is independent
+// of reuse and parity, and all three sizes have both slot orders and KV views.
+pub(super) fn prompt_width(remaining: usize) -> usize {
+    match remaining {
+        1..=64 => 64,
+        65..=128 => 128,
+        _ => 256,
     }
 }
 
@@ -323,12 +574,13 @@ pub(super) fn run(
         .read_to_end(&mut h)?;
     let tables = Coefficients::verify(H6_VERSION, &h)?;
     let gs = graphs(&load.model, &load.dc);
-    let mut layout = Layout::build(&gs)?;
+    let mut layout = Layout::plan(&gs, cfg.prefix_slots != 0)?;
     layout.split_k0 = crate::nic::options::get().observatory;
     let taps = nic::plan(&load.model, cfg.probes_file.as_deref())?;
     require_profile(taps.is_some(), load.nic.is_some())?;
     let extra = taps.as_ref().map_or(0, DirectPlan::hbm_bytes);
     let (config, ledger) = memory(&layout, extra)?;
+
     let report = super::engine::report(&layout, extra, ledger)?;
     let mut host = load
         .vision
@@ -346,7 +598,8 @@ pub(super) fn run(
     if let Some(remote) = &load.remote {
         remote.inherit_queue_membership()
     }
-    // Publish in the card owner. The alias parent cannot report a worker's progress.
+    // SCAL can hold the device for several seconds before open returns.
+    // This worker owns the grant. The HTTP parent keeps its UI profile.
     let live = crate::live_report::LiveReporter::for_active_device(&cfg.model_dir);
     live.set_phase("loading", "opening Direct DSpine");
     let arcs = VerifiedArcs::default();
@@ -366,18 +619,89 @@ pub(super) fn run(
         let slab = s.alloc_hbm(layout.bytes)?;
         s.install_h6(&tables)?;
         let mut lib = step::Library::new();
+        let mut prompt_stages = None;
         let mut programs = vec![];
+        let mut readout_parts = vec![];
+        let mut samples = vec![];
         for (w, g) in gs {
+            if w == ROWS as u32 {
+                let mut v = layout.bind(slab.span(), w, false)?;
+                let full = stagger::sections(&g, v, &mut lib, &cfg.kernels_dir)?;
+                v.short = true;
+                let early = stagger::sections(&g, v, &mut lib, &cfg.kernels_dir)?;
+                if full.len() != stagger::STAGES || early.len() != full.len() {
+                    return Err("incomplete paired prompt".into());
+                }
+                prompt_stages = Some((full, early));
+            }
+            if matches!(w, 1 | 8 | 16) {
+                let mut parts = step::lower(
+                    &super::sampler::graph(w),
+                    layout.bind(slab.span(), w, false)?,
+                    &mut lib,
+                    &cfg.kernels_dir,
+                    false,
+                )?;
+                if parts.len() != 1 || parts[0].len() != 20 {
+                    return Err("sample graph changed".into());
+                }
+                samples.push((w, parts.pop().unwrap()));
+            }
             for odd in [false, true] {
-                let views = layout.bind(slab.span(), w, odd)?;
-                let parts = step::lower(&g, views, &mut lib, &cfg.kernels_dir, host.is_some())?;
-                programs.push(((w, odd), parts));
+                for short in [false, true] {
+                    let mut views = layout.bind(slab.span(), w, odd)?;
+                    views.short = short;
+                    let mut parts =
+                        step::lower(&g, views, &mut lib, &cfg.kernels_dir, host.is_some())?;
+                    if matches!(w, 8 | 16) {
+                        let full = parts.pop().ok_or("missing readout")?;
+                        if !full.is_readout() {
+                            return Err("missing full projection".into());
+                        }
+                        // The block is called with zero input offset, hence uses the short graph.
+                        if short {
+                            views.shortlist = true;
+                            let mut alt =
+                                step::lower(&g, views, &mut lib, &cfg.kernels_dir, host.is_some())?;
+                            let slim = alt.pop().ok_or("missing small projection")?;
+                            if !slim.is_readout()
+                                || slim.len() != full.len()
+                                || slim.tiles() + 6 != full.tiles()
+                                || alt.len() != parts.len()
+                                || !alt
+                                    .iter()
+                                    .zip(&parts)
+                                    .all(|(u, v)| u.tiles() == v.tiles() && u.len() == v.len())
+                            {
+                                return Err("head selectivity failed".into());
+                            }
+                            readout_parts.push(((w, odd), full, slim));
+                        }
+                    }
+                    programs.push(((w, odd, short), parts));
+                }
             }
         }
         lease.before_program()?;
         let kernels = lib.stage(&mut s)?;
         let mut code = BTreeMap::new();
-        for ((w, odd), parts) in programs {
+        let mut readouts = BTreeMap::new();
+        for (key, full, shortlist) in readout_parts {
+            lease.before_program()?;
+            let full = full.build(&mut s, &kernels)?;
+            lease.before_program()?;
+            let shortlist = shortlist.build(&mut s, &kernels)?;
+            readouts.insert(key, DraftHeads { full, shortlist });
+        }
+        if readouts.len() != 4 {
+            return Err("missing drafter readout".into());
+        }
+        let mut sampled = BTreeMap::new();
+        for (w, part) in samples {
+            lease.before_program()?;
+            sampled.insert(w, part.build(&mut s, &kernels)?);
+        }
+        for ((w, odd, short), parts) in programs {
             let mut list = vec![];
             for p in parts {
                 lease.before_program()?;
@@ -389,14 +713,45 @@ pub(super) fn run(
                 }
                 list.push(prepared);
             }
-            code.insert((w, odd), list);
+            code.insert((w, odd, short), list);
+        }
+        let (full, early) = prompt_stages.ok_or("missing paired prompt sections")?;
+        let mut paired = Vec::with_capacity(stagger::STAGES);
+        for (index, (a, b)) in full.into_iter().zip(early).enumerate() {
+            if a.has_attention() != b.has_attention() {
+                return Err("mismatched paired attention stages".into());
+            }
+            let mut prepare = |stage: stagger::Stage| -> Result<Compiled> {
+                lease.before_program()?;
+                stage
+                    .prepare(&mut s, &kernels)
+                    .map_err(|e| format!("paired stage {index}: {e}").into())
+            };
+            let regular = prepare(a)?;
+            let compact = b.has_attention().then(|| prepare(b)).transpose()?;
+            paired.push((regular, compact));
         }
         if let Some(plan) = taps {
             lease.before_program()?;
-            hooks = Some(nic::Hooks::bind(&layout, &mut s, &arcs, slab, plan, load.model.fp8_weights)?);
+            hooks = Some(nic::Hooks::bind(
+                &layout,
+                &mut s,
+                &arcs,
+                slab,
+                plan,
+                load.model.fp8_weights,
+            )?);
         }
         lease.before_program()?;
-        let clear = super::clear::Reset::build(&mut s, slab, layout.bytes, layout.weight_bytes)?;
+        let clear = super::clear::Reset::build(&mut s, slab, &layout)?;
+        lease.before_program()?;
+        let cache = super::snapshot::Cache::build(&mut s, &layout, slab.span())?;
+        if cfg.verbose {
+            eprintln!(
+                "[gaudium] Direct DSpine command pages free after load: {}",
+                s.free_command_pages()
+            );
+        }
         let mut runner = Runner {
             live: &live,
             s: &mut s,
@@ -404,7 +759,12 @@ pub(super) fn run(
             slab,
             layout: &layout,
             code,
+            paired,
+            cost: Default::default(),
+            sampled,
+            readouts,
             clear,
+            cache,
             images: None,
             hooks: hooks.as_mut(),
             reports: None,
@@ -435,21 +795,23 @@ pub(super) fn run(
         for request in requests {
             let reply = request.reply.clone();
             live.begin_request(
-                    request.prompt.len() as u64,
-                    "Qwen3.8 Direct-SCAL",
-                    if request.widths.is_empty() {
-                        "K=0"
-                    } else {
-                        "DSpine"
-                    },
-                );
+                request.prompt.len() as u64,
+                "Qwen3.8 Direct-SCAL",
+                if request.widths.is_empty() {
+                    "K=0"
+                } else {
+                    "DSpine"
+                },
+            );
             let result = runner.request(&load, host.as_mut(), request);
-            if let Some(observer) = runner.observer() { observer.finish()?; }
+            if let Some(observer) = runner.observer() {
+                observer.finish()?;
+            }
             live.end_request_with(match &result {
-                    Ok(Event::Done(r, _)) if r.stopped_by_cancel => "cancelled",
-                    Ok(Event::Done(_, _)) => "done",
-                    _ => "error",
-                });
+                Ok(Event::Done(r, _)) if r.stopped_by_cancel => "cancelled",
+                Ok(Event::Done(_, _)) => "done",
+                _ => "error",
+            });
             match result {
                 Ok(event) => {
                     let _ = reply.send(Ok(event));
@@ -463,6 +825,7 @@ pub(super) fn run(
         runner.verify()
     })();
     // No command or readout may outlive any of its tensor bindings.
+    live.set_phase("closing", "releasing Direct DSpine");
     let retired = hooks.map(nic::Hooks::close).transpose();
     live.set_phase("closing", "releasing Direct DSpine");
     let close = s.close();
@@ -574,16 +937,43 @@ impl Runner<'_> {
         self.reset()?;
         let mut reader = Readout::new(p, prompt, load.model.vocab);
         let remote = load.remote.as_deref();
-        let needs_logits = remote.map_or_else(|| reader.needs_logits(), |c| c.needs_row());
-        let mut policy = WidthPolicy::new(&r.widths);
+        let device_sample = super::sampler::supported(p) && !remote.is_some_and(|c| c.needs_row());
+        let needs_logits =
+            !device_sample && remote.map_or_else(|| reader.needs_logits(), |c| c.needs_row());
+        if device_sample {
+            let d = crate::engine::qwen3::samp_rt::dev_params(p, load.model.vocab);
+            self.put("samp_f", &d.f.map(f32::to_bits))?;
+            self.put("samp_i", &d.i.map(|i| i as u32))?;
+            self.put("samp_rsel", &[0])?;
+        }
+        let mut policy = WidthPolicy::with_cost(&r.widths, self.cost.clone());
         let mut pos = 0usize;
         let mut odd = false;
+        let reuse_allowed = p.cache_prompt && r.images.is_empty() && self.images.is_none();
+        if reuse_allowed {
+            if let Some(cache) = self.cache.as_mut() {
+                let found = cache.resume(self.s, self.lease, &r.prompt, !plain)?;
+                report.prefix_common = found.common as u64;
+                report.reused_tokens = found.rows as u64;
+                if found.rows > 0 {
+                    pos = found.rows.min(prompt - 1);
+                    odd = if found.rows == prompt {
+                        found.odd
+                    } else {
+                        !found.odd
+                    };
+                }
+            }
+        }
+        if report.reused_tokens != 0 {
+            self.live.set_cached(report.reused_tokens);
+        }
         let mut previous = 0;
         let mut next = vec![];
         let mut decode = None;
         let mut tested = [0u64; 15];
         let mut accepted = [0u64; 15];
-        let max_width = r.widths.first().copied().unwrap_or(0) as usize;
+
         let mut step_start = Instant::now();
         while report.generated_tokens.len() < r.max_new {
             if cancelled() {
@@ -591,28 +981,53 @@ impl Runner<'_> {
                 break;
             }
             let prefill = pos < prompt;
-            let w = if plain {
+            let cached = prefill && report.reused_tokens == prompt as u64;
+            let w = if cached {
                 1
             } else if prefill {
-                max_width + 1
+                prompt_width(prompt - pos)
+            } else if plain {
+                1
             } else {
-                let k = policy.choose(KV_CHUNK - pos as u64);
+                // The last drafter launch has drained, including on a restored prompt.
+                // Decide how many proposals to check before starting the next target step.
+                let room = KV_CHUNK - pos as u64;
+                let left = r.max_new.saturating_sub(report.generated_tokens.len());
+                let k = super::confidence::choose(&r.widths, room, left, |name, count| {
+                    self.lease.before_program()?;
+                    self.get(name, count)
+                })?
+                .unwrap_or_else(|| policy.choose(room));
                 if !r.widths.contains(&k) {
                     return Err("Direct width was not prepared".into());
                 }
                 k as usize + 1
             };
             if prefill
+                && !cached
                 && remote
-                    .map(|c| c.cancelled(pos as u64))
+                    .map(|c| c.prompt_progress(pos as u64, report.reused_tokens))
                     .transpose()?
                     .unwrap_or(false)
             {
                 report.stopped_by_cancel = true;
                 break;
             }
+            let pair = if prefill && !cached {
+                pair_len(pos, prompt, odd, self.images.is_some())
+            } else {
+                None
+            };
+            if let Some(rows) = pair {
+                self.paired_prompt(pos, &r.prompt[pos..pos + rows], !plain)?;
+                // Continue from the second tile's logical input position. The
+                // shared prefill exit still commits it, caches and emits once.
+                pos += ROWS;
+                odd = true;
+                self.put("cursor", &[pos as u32])?;
+            }
             let covered = if prefill { (prompt - pos).min(w) } else { w };
-            let mut ids = [0u32; 16];
+            let mut ids = [0u32; 256];
             if prefill {
                 ids[..covered].copy_from_slice(&r.prompt[pos..pos + covered]);
             } else {
@@ -630,15 +1045,82 @@ impl Runner<'_> {
                         .map_err(|_| "Direct preview receiver closed")?;
                 }
             }
-            let mut votes = self.launch(&ids[..w], pos as u32, odd, previous, prefill)?;
+            let mut votes = if cached {
+                self.put("cursor", &[pos as u32])?;
+                self.part(1, odd, RunPart::Head, 0)?;
+                let vote = self.get("tokens", 1)?;
+                if vote[0] >= V {
+                    return Err("invalid cached prediction".into());
+                }
+                vote
+            } else if prefill {
+                let ans = if pair.is_some() {
+                    self.prompt_votes(t, odd, covered, pos + covered == prompt, true)?
+                } else {
+                    self.prompt(
+                        &ids[..w],
+                        pos as u32,
+                        odd,
+                        covered,
+                        pos + covered == prompt,
+                        !plain,
+                    )?
+                };
+                if reuse_allowed {
+                    if let Some(cache) = self.cache.as_mut() {
+                        if pos + covered == prompt {
+                            cache.save(self.s, self.lease, &r.prompt, odd, !plain)?;
+                        } else if pair.is_some() {
+                            cache.checkpoint(self.s, self.lease, pos + covered, odd)?;
+                        }
+                    }
+                }
+                ans
+            } else {
+                self.launch(&ids[..w], pos as u32, odd, previous)?
+            };
             if prefill {
                 self.live.prefill_progress((pos + covered) as u64);
+                if let Some(c) = remote {
+                    if pos + covered == prompt
+                        && c.prompt_progress(prompt as u64, report.reused_tokens)?
+                    {
+                        report.stopped_by_cancel = true;
+                        break;
+                    }
+                }
             }
             let mut committed = if prefill { covered } else { 0 };
             let mut outputs = Vec::with_capacity(w);
             if !prefill || pos + covered == prompt {
-                let reading = self.measure();
+                let mut reading = self.measure();
                 let first = if prefill { covered - 1 } else { 0 };
+                if device_sample {
+                    let width = if prefill { 1 } else { t };
+                    let base = pos + first + 1;
+                    if base > MAX as usize || base + (width as usize) - 1 > MAX as usize {
+                        return Err("sample cursor".into());
+                    }
+                    self.put("samp_pos0", &[base as u32])?;
+                    let program = self.sampled.get(&width).ok_or("missing sampler graph")?;
+                    self.lease.before_program()?;
+                    if let (Some(begin), Some(stats)) = (reading, &mut self.reports) {
+                        stats[0].prepare += begin.elapsed();
+                    }
+                    let rr = self.s.run(&program.program)?;
+                    if let Some(stats) = &mut self.reports {
+                        stats[0].add(&rr);
+                    }
+                    reading = self.measure();
+                    if (rr.mme_patched, rr.mme_skipped, rr.mme_passthrough) != (0, 0, 0) {
+                        return Err("sampler counts".into());
+                    }
+                    let ids = self.get("tokens", width)?;
+                    if ids.iter().any(|&i| i >= V) {
+                        return Err("invalid sampling result".into());
+                    }
+                    votes[first..covered].copy_from_slice(&ids);
+                }
                 for i in first..covered {
                     if cancelled() {
                         report.stopped_by_cancel = true;
@@ -648,12 +1130,21 @@ impl Runner<'_> {
                         break;
                     }
                     let mut logits = if needs_logits {
-                        self.logits(t, i)?
+                        if prefill {
+                            self.logits(1, 0)?
+                        } else {
+                            self.logits(t, i)?
+                        }
                     } else {
                         vec![]
                     };
                     let index = report.generated_tokens.len() + outputs.len();
-                    let choice = if let Some(c) = remote.filter(|_| needs_logits) {
+                    let choice = if device_sample {
+                        super::readout::Choice {
+                            token: votes[i] as i32,
+                            probabilities: None,
+                        }
+                    } else if let Some(c) = remote.filter(|_| needs_logits) {
                         let Some(token) = c.pick(votes[i] as i32, &logits)? else {
                             return Ok(Event::Rejected("Direct host selection refused".into()));
                         };
@@ -705,8 +1196,20 @@ impl Runner<'_> {
                 if let Some(stats) = &mut self.reports {
                     let [target, draft] = std::mem::take(stats);
                     if let Some(observer) = self.observer() {
-                        let (position, rows) = if prefill { (0, prompt as u32) } else { (pos, t) };
-                        observer.commit(start.elapsed(), position, rows, outputs.len(), 0, target, draft);
+                        let (position, rows) = if prefill {
+                            (0, prompt as u32)
+                        } else {
+                            (pos, t)
+                        };
+                        observer.commit(
+                            start.elapsed(),
+                            position,
+                            rows,
+                            outputs.len(),
+                            if prefill { report.reused_tokens } else { 0 },
+                            target,
+                            draft,
+                        );
                     }
                 }
                 let first_output = report.generated_tokens.len();
@@ -737,12 +1240,14 @@ impl Runner<'_> {
                     let now = Instant::now();
                     report.ttft_ms = (now - start).as_secs_f64() * 1000.;
                     self.live.first_token(Some(report.ttft_ms), 1);
-                    report.prefill_tok_s = prompt as f64 / (now - start).as_secs_f64();
+                    report.prefill_tok_s =
+                        (prompt as u64 - report.reused_tokens) as f64 / (now - start).as_secs_f64();
                     decode = Some(now);
                     step_start = now;
                 } else {
                     report.launches += 1;
-                    self.live.step(committed as u64, w as u64 - 1, committed as u64 - 1);
+                    self.live
+                        .step(committed as u64, w as u64 - 1, committed as u64 - 1);
                     if !plain {
                         let a = committed - 1;
                         report.drafted += w as u64 - 1;
@@ -769,15 +1274,27 @@ impl Runner<'_> {
                 break;
             }
             pos += committed;
+            if prefill && pos < prompt {
+                odd = !odd;
+                continue;
+            }
             let anchor = votes[committed - 1];
-            if plain {
+            let shortlist = !plain && use_shortlist(&r.prompt, &report.generated_tokens);
+            if prefill && !plain {
+                previous = 0;
+                self.put("tokens", &[anchor])?;
+                self.put("a_out", &[0])?;
+                self.put("cursor_out", &[pos as u32])?;
+                self.put("sp_rp_first", &[pos as u32])?;
+                next = self.next(None, odd, anchor, shortlist)?;
+            } else if plain {
                 next = vec![anchor];
             } else {
                 previous = (committed - 1) as u32;
                 // Teacher-forced prefill and host sampling can override the
                 // graph's greedy accept. Replace the complete handoff before
                 // running the drafter. Replay uses step parity, not position.
-                if prefill || needs_logits {
+                if needs_logits || device_sample {
                     let uploading = self.measure();
                     self.put("tokens", &votes)?;
                     self.put("a_out", &[previous])?;
@@ -786,7 +1303,7 @@ impl Runner<'_> {
                         stats[1].upload += begin.elapsed();
                     }
                 }
-                next = self.next(t, odd, anchor)?;
+                next = self.next(Some(t), odd, anchor, shortlist)?;
             }
             odd = !odd;
         }
@@ -800,6 +1317,9 @@ impl Runner<'_> {
                     report.decode_tok_s = emitted * 1000. / report.decode_ms
                 }
             }
+        }
+        if !plain && !report.stopped_by_cancel {
+            self.cost = policy.into_cost();
         }
         report.accept_per_pos = accepted
             .iter()
@@ -816,7 +1336,10 @@ impl Runner<'_> {
 fn require_profile(planned: bool, profile: bool) -> Result<()> {
     let options = crate::nic::options::get();
     if planned != profile && (planned || options.observatory || options.any()) {
-        return Err("enable Radar, Mind Reader or Observatory together with a staged Direct NIC profile".into());
+        return Err(
+            "enable Radar, Mind Reader or Observatory together with a staged Direct NIC profile"
+                .into(),
+        );
     }
     Ok(())
 }
@@ -827,7 +1350,7 @@ pub(super) fn plan(
     dc: &super::DSpineCfg,
     profile: bool,
 ) -> Result<crate::engine::mem_report::MemReport> {
-    let layout = Layout::build(&graphs(model, dc))?;
+    let layout = Layout::plan(&graphs(model, dc), cfg.prefix_slots != 0)?;
     let taps = nic::plan(model, cfg.probes_file.as_deref())?;
     require_profile(taps.is_some(), profile)?;
     let extra = taps.as_ref().map_or(0, |p| p.hbm_bytes());

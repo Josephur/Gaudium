@@ -1,6 +1,7 @@
 //! Optional guarded NICs. Keep the scheduler, MME, compute workers and
 //! scale-out NICs stock. Discovery runs before allocating any model memory.
 use super::{layout::Layout, ModelSpec, Result, KV_CHUNK};
+use crate::engine::insight::direct::observer::{Model, Observer, Source};
 use crate::{
     core::kv_cache::KvDtype,
     engine::{
@@ -14,7 +15,6 @@ use crate::{
     nic::{insight::InsightTap, layout as fw, start::check_image},
     synapse::scal_fw::STOCK_DIR,
 };
-use crate::engine::insight::direct::observer::{Model, Observer, Source};
 use g2cf_exec::{
     arena::Span,
     firmware::{Plan, Role},
@@ -105,15 +105,9 @@ impl Fields {
 // TODO(rusty-bends-overhaul): The maximum-width target outputs all
 // belong to disjoint work slots. State, aliases and weights are excluded.
 pub(super) fn observer_planes(l: &Layout, slab: Span) -> Result<Vec<Span>> {
-    let bytes = u64::from(fw::OBS_ROWS) * u64::from(fw::OBS_STRIDE);
-    (0..64).map(|layer| {
-        let key = format!("L{layer}_out");
-        let f = l.fields.get(&key).ok_or_else(|| format!("missing Direct output {key}"))?;
-        if f.offset < l.state_end || f.bytes != bytes {
-            return Err(format!("unexpected Direct dense output {key}").into());
-        }
-        Ok(slab.subspan(f.offset, bytes)?)
-    }).collect()
+    (0..super::layout::LAYERS)
+        .map(|layer| l.decode_plane(slab, &format!("L{layer}_out")))
+        .collect()
 }
 
 pub(super) struct Hooks {
@@ -141,7 +135,9 @@ impl Hooks {
                 planes: observer_planes(l, slab.span())?,
                 max_rows: fw::OBS_ROWS,
             })
-        } else { None };
+        } else {
+            None
+        };
         let inner = plan.bind(s, arcs, keys.as_slice(), source)?;
         Ok(Self { fields, inner })
     }
@@ -175,7 +171,9 @@ impl Hooks {
                 return Err("Direct hidden tap overlaps weights or state".into());
             }
             Some((slab, span))
-        } else { None };
+        } else {
+            None
+        };
         self.inner.step(
             s,
             DirectStep {
