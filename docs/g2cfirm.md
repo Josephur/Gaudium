@@ -472,8 +472,10 @@ Only the ID with the draft checkpoint uses DFlash2.
   remaining output budget.
 * Sampling, host constraints and log probabilities use K=0. The worker
   sends the current target logits row to the parent for each pick.
-  A DFlash2 ID uses batched prefill even at K=0. Prefix reuse is disabled
-  for that ID because its drafter has an additional context ring.
+  A DFlash2 ID uses [batched prefill](measurements/qwen4-direct-prompt/README.md)
+  even at K=0. The largest prompt pass covers 64 rows. Shorter tails
+  use smaller passes when that costs less. Prefix reuse is disabled for
+  that ID because its drafter has an additional context ring.
 * Radar and probes are optional. A probe file for this ID overrides the
   default. Check the stream as above with `--model q4-direct`. Turning off
   `gaudium_insight` skips both readouts. The [Observatory](observatory.md)

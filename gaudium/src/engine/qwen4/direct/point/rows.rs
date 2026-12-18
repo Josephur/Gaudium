@@ -30,8 +30,14 @@ impl Rows {
     pub(in crate::engine::qwen4::direct) const FOUR: Self = Self(4);
     pub(in crate::engine::qwen4::direct) const EIGHT: Self = Self(8);
     pub(in crate::engine::qwen4::direct) const THIRTY_TWO: Self = Self(32);
-    pub(in crate::engine::qwen4::direct) const ALL: [Self; 4] =
-        [Self::TWO, Self::FOUR, Self::EIGHT, Self::THIRTY_TWO];
+    pub(in crate::engine::qwen4::direct) const SIXTY_FOUR: Self = Self(64);
+    pub(in crate::engine::qwen4::direct) const ALL: [Self; 5] = [
+        Self::TWO,
+        Self::FOUR,
+        Self::EIGHT,
+        Self::THIRTY_TWO,
+        Self::SIXTY_FOUR,
+    ];
 
     // TODO(rusty-bends-overhaul): Only the admitted widths have a checked contract. Every other count is refused.
     pub(in crate::engine::qwen4::direct) fn new(rows: u64) -> Result<Self, String> {
@@ -40,6 +46,7 @@ impl Rows {
             4 => Ok(Self::FOUR),
             8 => Ok(Self::EIGHT),
             32 => Ok(Self::THIRTY_TWO),
+            64 => Ok(Self::SIXTY_FOUR),
             1 => Err("one row uses the single-token contracts".into()),
             _ => Err(format!("no direct contract for {rows} token rows")),
         }
@@ -106,6 +113,11 @@ pub(in crate::engine::qwen4::direct) fn contract(guid: &str, rows: Rows) -> Opti
             Input(Bf16) => [8192, 1],
             Output(Bf16) => [8192, 1],
         ),
+        ("silu_fwd_bf16", 64) => rows!(
+            one, grid([128, 1], 8), [],
+            Input(Bf16) => [16384, 1],
+            Output(Bf16) => [16384, 1],
+        ),
         ("gaudium_moe_act", 2) => rows!(
             one, grid([1, 2], 1), [512, 256],
             Input(Bf16) => [512, 2],
@@ -134,6 +146,13 @@ pub(in crate::engine::qwen4::direct) fn contract(guid: &str, rows: Rows) -> Opti
             Input(F32) => [192, 2, 32],
             Output(Bf16) => [512, 32],
         ),
+        ("gaudium_moe_act", 64) => rows!(
+            one, super::super::replay::boxes([1,64],[1,4]), [512, 256],
+            Input(Bf16) => [512, 64],
+            Input(Bf16) => [512, 64],
+            Input(F32) => [192, 2, 64],
+            Output(Bf16) => [512, 64],
+        ),
         ("argmax_fwd_bf16", 2) => rows!(
             one, grid([2, 1], 1), [],
             Input(Bf16) => [248320, 2],
@@ -153,6 +172,11 @@ pub(in crate::engine::qwen4::direct) fn contract(guid: &str, rows: Rows) -> Opti
             one, grid([32, 1], 2), [],
             Input(Bf16) => [248320, 32],
             Output(I32) => [1, 32],
+        ),
+        ("argmax_fwd_bf16", 64) => rows!(
+            one, grid([64, 1], 4), [],
+            Input(Bf16) => [248320, 64],
+            Output(I32) => [1, 64],
         ),
         _ => None,
     }

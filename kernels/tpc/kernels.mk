@@ -470,6 +470,8 @@ $(foreach sh,$(GDN_SHAPES),$(foreach k,$(GDN_VARIANT_KERNELS),$(eval $(call SHAP
 GDN_SIG_SHAPES := k16r3s:16:3 k16r2s:16:2
 GDN_SIG_KERNELS := gdn_post:gdn_post_gaudi2.c:-DGATE_SIGMOID gdn_postd:gdn_post_gaudi2.c:-DDECODE+-DGATE_SIGMOID gdn_post2:gdn_post2_gaudi2.c:-DGATE_SIGMOID gdn_postb:gdn_postb_gaudi2.c:-DGATE_SIGMOID
 $(foreach sh,$(GDN_SIG_SHAPES),$(foreach k,$(GDN_SIG_KERNELS),$(eval $(call SHAPE_VARIANT_RULE,$(word 1,$(subst :, ,$(k))),$(word 2,$(subst :, ,$(k))),$(word 3,$(subst :, ,$(k))),$(word 1,$(subst :, ,$(sh))),-DGDN_HK=$(word 2,$(subst :, ,$(sh))) -DGDN_REP=$(word 3,$(subst :, ,$(sh)))))))
+# Qwen4 Direct prefill visits two 32-row panels per value head.
+$(eval $(call SHAPE_VARIANT_RULE,gdn_postdp,gdn_post_gaudi2.c,-DDECODE+-DGATE_SIGMOID+-DGDN_PROMPT,k16r2s,-DGDN_HK=16 -DGDN_REP=2))
 $(foreach sh,$(ATT_SHAPES),$(foreach k,$(ATT_VARIANT_KERNELS),$(eval $(call SHAPE_VARIANT_RULE,$(word 1,$(subst :, ,$(k))),$(word 2,$(subst :, ,$(k))),$(word 3,$(subst :, ,$(k))),$(word 1,$(subst :, ,$(sh))),-DATT_NKV=$(word 2,$(subst :, ,$(sh))) -DATT_GQ=$(word 3,$(subst :, ,$(sh)))))))
 
 # ---- 128-channel attention heads (plain Qwen3: Qwen3-8B; GUIDs gaudium_attn128_*): attn_shape.h with ATT_DH=128 (one 128-lane row per

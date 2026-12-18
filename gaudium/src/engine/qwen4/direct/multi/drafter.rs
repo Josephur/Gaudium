@@ -72,6 +72,7 @@ fn taps_program(t: u64) -> Result<Program> {
         4 => fixed!(4),
         8 => fixed!(8),
         32 => fixed!(32),
+        64 => fixed!(64),
         _ => return Err("unsupported tap width".into()),
     })
 }
@@ -393,7 +394,7 @@ fn published_widths_bind_and_authenticate_taps_context_and_readout() -> Result<(
     cfg.plan_context(LMAX, 64, true);
     let dir = std::path::PathBuf::from(std::env::var("GAUDIUM_KERNELS")?);
     let mut images = Images::default();
-    for rows in [32, 8, 4, 2] {
+    for rows in [64, 32, 8, 4, 2] {
         let target = RowsPlan::build(&spec, rows)?;
         let plan = DraftPlan::build(&spec, &cfg, Geometry { rows, lmax: LMAX })?;
         images.audit(&plan, &target, Mode::Context, &dir)?;

@@ -32,9 +32,19 @@ const TEXT:&str="a0aca04e085280b1fbba07d82d218c608961645225ae08a70ed8216615e9ccd
 
 const TEXT8:&str="f9b28c31f41a5d339889c05352f9e6e6c4039baee34aeeefb330a4c77647d67f5d4698f16700f1f4d8e2027c0a3b3eae";
 // TODO(rusty-bends-overhaul): one ID line per row, followed by 40 disjoint expert regions.
+const fn route_batches(t: u64) -> u64 {
+    // TODO(rusty-bends-overhaul): 512 assignments across D <= 256 experts
+    // need at most D + (512-D)/8 slots. Five lists cover the 288-slot peak.
+    if t == 64 {
+        5
+    } else {
+        t.div_ceil(8)
+    }
+}
+
 const fn line_bytes(t: u64) -> u64 {
     if t >= 8 {
-        t * CACHE_LINE + 512 * LAYERS as u64 * (t / 8)
+        t * CACHE_LINE + 512 * LAYERS as u64 * route_batches(t)
     } else {
         t * CACHE_LINE
     }
@@ -78,7 +88,7 @@ fn route(t: u64) -> Option<Program> {
                     &[8, $n],
                 ],
                 &[8, 1],
-                abi::grid([$n, 1], if $n == 32 { 2 } else { 1 }),
+                abi::grid([$n, 1], ($n as u32).div_ceil(16)),
             );
             ABI.program(p.file, p.spec.text_sha384, |a, s, g| ABI.check(a, s, g))
         }};
@@ -89,6 +99,7 @@ fn route(t: u64) -> Option<Program> {
         4 => Some(row!(4)),
         8 => Some(row!(8)),
         32 => Some(row!(32)),
+        64 => Some(row!(64)),
         _ => None,
     }
 }
@@ -396,7 +407,7 @@ impl Bound<'_> {
         let mut labels = vec![];
         let mut cursor = 0u32;
         let mut published = vec![];
-        let batches = t.div_ceil(8) as u32;
+        let batches = route_batches(t) as u32;
         let mut dense: BTreeMap<_, _> = self.p.dense.iter().map(|d| (d.node.as_str(), d)).collect();
         let mut attn: BTreeSet<_> = self.p.attention.keys().map(String::as_str).collect();
         let mut active = None;
@@ -469,9 +480,10 @@ impl Bound<'_> {
                             || w3 != w12
                             || n.guid != "gaudium_moe_mcomb"
                         {
-                            return Err(
-                                format!("missing expert slots w12={w12} w3={w3} width={t}").into()
-                            );
+                            return Err(format!(
+                                "missing expert slots w12={w12} w3={w3} width={t}"
+                            )
+                            .into());
                         }
                         active = None;
                     } else if n.guid == "gemm" {
@@ -542,13 +554,21 @@ impl Bound<'_> {
                         )?);
                     }
                     expected_split = Some(format!("{prefix}_joint_split"));
-                } else if (t, d.shape.k, d.shape.n) == (32, 4096, 2048) {
+                } else if t >= 32 && (d.shape.k, d.shape.n) == (4096, 2048) {
                     // TODO(rusty-bends-overhaul): split rows only, retaining the same
                     // reduction for each row and disjoint full-width stores.
-                    for j in 0..2 {
+                    for j in 0..t / 16 {
                         let a = self.t(a)?.subspan(j * 16 * 4096 * 2, 16 * 4096 * 2)?;
                         let c = self.t(c)?.subspan(j * 16 * 2048 * 2, 16 * 2048 * 2)?;
                         ops.push(Self::projection(a, self.b.bank(b)?, c, 16, 4096, 2048)?);
+                    }
+                } else if (t, d.shape.k, d.shape.n) == (64, 2048, 248320) {
+                    // TODO(rusty-bends-overhaul): two disjoint sets of 32
+                    // rows each keep the readout within a single 64-WD list.
+                    for j in 0..2 {
+                        let a = self.t(a)?.subspan(j * 32 * 2048 * 2, 32 * 2048 * 2)?;
+                        let c = self.t(c)?.subspan(j * 32 * 248320 * 2, 32 * 248320 * 2)?;
+                        ops.push(Self::projection(a, self.b.bank(b)?, c, 32, 2048, 248320)?);
                     }
                 } else {
                     ops.push(self.project(a, b, c, d.shape.k, d.shape.n)?);
@@ -609,12 +629,108 @@ fn edges(ops: &[Work]) -> Vec<Vec<usize>> {
     }
     edges
 }
+struct Section<'a> {
+    ops: &'a [Work],
+    labels: &'a [String],
+    layers: u32,
+}
+
+impl Sequence {
+    // TODO(rusty-bends-overhaul): both halves of the 64-row graph have
+    // complete expert groups. Preserve physical route offsets in the shared
+    // plane. The second launch starts only after the first drains.
+    fn sections(&self, t: u64) -> Result<Vec<Section<'_>>> {
+        let n = self.ops.len();
+        let split = if t == 64 {
+            Some(
+                self.labels
+                    .iter()
+                    .position(|s| s.starts_with("L20_"))
+                    .ok_or("missing layer 20 boundary")?,
+            )
+        } else {
+            None
+        };
+        let mut start = 0;
+        let mut groups = Vec::new();
+        let mut word = 0;
+        let mut layer = 0;
+        for end in split.into_iter().chain([n]) {
+            if end <= start || end - start > 4096 {
+                return Err("invalid target section size".into());
+            }
+            let ops = &self.ops[start..end];
+            let mut routed = 0;
+            let launches = route_batches(t) * 2;
+            for op in ops {
+                if matches!(op, Work::Routed(..)) {
+                    if routed % launches == 0 {
+                        if self.published.get(layer) != Some(&word) {
+                            return Err("target section cuts an expert group".into());
+                        }
+                        layer += 1;
+                    }
+                    routed += 1;
+                }
+                word = word.checked_add(op.wds()).ok_or("route overflow")?;
+            }
+            let layers = if split.is_some() { LAYERS / 2 } else { LAYERS };
+            if routed != layers as u64 * launches {
+                return Err("incomplete target section".into());
+            }
+            groups.push(Section {
+                ops,
+                labels: &self.labels[start..end],
+                layers: layers as u32,
+            });
+            start = end;
+        }
+        Ok(groups)
+    }
+}
+
+impl Section<'_> {
+    fn controls(&self) -> Vec<Vec<usize>> {
+        let mut mandatory = edges(self.ops);
+        // Keep explicit order through the route publishers and each expert
+        // group. Other data edges are inferred by the SDK for each launch.
+        for (i, deps) in mandatory.iter_mut().enumerate() {
+            if !self.labels[i].contains("_mw_")
+                && !deps.iter().any(|&j| self.labels[j].contains("_mw_"))
+            {
+                deps.clear();
+            }
+        }
+        // TODO(rusty-bends-overhaul): 128 independent planes feed a single
+        // reader. Chain waves of 32 to keep the reader's direct predecessors
+        // within the DAG limit of 64, without changing any reduction.
+        let mut start = 0;
+        for g in self.ops.chunk_by(|a, b| {
+            matches!(
+                (a, b),
+                (
+                    Work::Matrix(Operation::Fp32(_)),
+                    Work::Matrix(Operation::Fp32(_))
+                )
+            )
+        }) {
+            if g.len() > 64 {
+                for i in start + 32..start + g.len() {
+                    mandatory[i].push(i - 32);
+                }
+            }
+            start += g.len();
+        }
+        mandatory
+    }
+}
+
 fn proof(p: &RowsPlan, dir: &Path) -> Result<Library> {
-    let a = Arena::hbm(0x1001_6000_0000_0000, 90 << 30)?.backing();
+    let a = Arena::hbm(0x1001_6000_0000_0000, 100 << 30)?.backing();
     let model = a.subspan(0, p.layout.bytes())?;
     let scratch = a.subspan(80 << 30, p.scratch_bytes)?;
-    let id_lines = a.subspan(87 << 30, line_bytes(p.rows))?;
-    let storage = a.subspan(88 << 30, ROUTES)?;
+    let id_lines = a.subspan(98 << 30, line_bytes(p.rows))?;
+    let storage = a.subspan(99 << 30, ROUTES)?;
     let build = |odd| {
         Bound {
             p,
@@ -641,50 +757,108 @@ fn proof(p: &RowsPlan, dir: &Path) -> Result<Library> {
 mod tests {
     use super::*;
     #[test]
-    fn prompt_attention_reduces_all_32_rows_once() {
-        let spec = crate::engine::qwen4::tests::spec_35b();
-        let p = RowsPlan::build(&spec, 32).unwrap();
-        let arena = Arena::hbm(0x1001_6000_0000_0000, 90 << 30)
-            .unwrap()
-            .backing();
-        let model = arena.subspan(0, p.layout.bytes()).unwrap();
-        let scratch = arena.subspan(80 << 30, p.scratch_bytes).unwrap();
-        let id_lines = arena.subspan(87 << 30, line_bytes(32)).unwrap();
-        let storage = arena.subspan(88 << 30, ROUTES).unwrap();
-        for odd in [false, true] {
-            let bound = Bound {
-                p: &p,
-                b: p.bind(model, scratch).unwrap(),
-                odd,
-                id_lines,
-            };
-            let sequence = bound.lower(storage).unwrap();
-            let mut products = 0;
-            for d in p.dense.iter().filter(|d| d.node.ends_with("_attn_gemm")) {
-                let [a, b, c] = &d.operands;
-                let a = bound.t(a).unwrap();
-                let b = bound.b.bank(b).unwrap();
-                let c = bound.t(c).unwrap();
-                for j in 0..2 {
-                    let name = format!("{}_{j}", d.node);
-                    let i = sequence
-                        .labels
+    fn prompt_attention_reduces_all_rows_once() {
+        for t in [32, 64] {
+            let spec = crate::engine::qwen4::tests::spec_35b();
+            let p = RowsPlan::build(&spec, t).unwrap();
+            let arena = Arena::hbm(0x1001_6000_0000_0000, 100 << 30)
+                .unwrap()
+                .backing();
+            let model = arena.subspan(0, p.layout.bytes()).unwrap();
+            let scratch = arena.subspan(80 << 30, p.scratch_bytes).unwrap();
+            let id_lines = arena.subspan(98 << 30, line_bytes(t)).unwrap();
+            let storage = arena.subspan(99 << 30, ROUTES).unwrap();
+            for odd in [false, true] {
+                let bound = Bound {
+                    p: &p,
+                    b: p.bind(model, scratch).unwrap(),
+                    odd,
+                    id_lines,
+                };
+                let sequence = bound.lower(storage).unwrap();
+                let sections = sequence.sections(t).unwrap();
+                assert_eq!(sections.len(), if t == 64 { 2 } else { 1 });
+                assert_eq!(
+                    sections.iter().map(|s| s.ops.len()).sum::<usize>(),
+                    sequence.ops.len()
+                );
+                assert_eq!(
+                    sections
                         .iter()
-                        .position(|label| *label == name)
-                        .unwrap();
-                    let Work::Matrix(Operation::Reduction(g)) = &sequence.ops[i] else {
-                        panic!("unpaired {name}")
-                    };
-                    assert_eq!(g.dimensions(), [16, 4096, 2048]);
-                    let half = |s: Span| (s.address() + j * s.bytes() / 2, s.bytes() / 2);
-                    assert_eq!(
-                        g.matrix_spans(),
-                        [half(a), (b.address(), b.bytes()), half(c)]
-                    );
-                    products += 1;
+                        .map(|s| s.ops.iter().map(Work::wds).sum::<u32>())
+                        .sum::<u32>(),
+                    sequence.ops.iter().map(Work::wds).sum::<u32>()
+                );
+                for s in sections {
+                    let deps = s.controls();
+                    assert!(s.ops.len() <= 4096);
+                    assert!(deps.iter().all(|v| v.len() <= 64));
+                    for (i, g) in s.ops.iter().enumerate() {
+                        if !matches!(g, Work::Matrix(Operation::Fp32(_))) {
+                            continue;
+                        }
+                        if i >= 32
+                            && s.ops[i - 32..i]
+                                .iter()
+                                .all(|x| matches!(x, Work::Matrix(Operation::Fp32(_))))
+                            && t == 64
+                        {
+                            assert!(deps[i].contains(&(i - 32)));
+                        }
+                    }
+                }
+                let mut products = 0;
+                for d in p.dense.iter().filter(|d| d.node.ends_with("_attn_gemm")) {
+                    let [a, b, c] = &d.operands;
+                    let a = bound.t(a).unwrap();
+                    let b = bound.b.bank(b).unwrap();
+                    let c = bound.t(c).unwrap();
+                    let parts = t / 16;
+                    for j in 0..parts {
+                        let name = format!("{}_{j}", d.node);
+                        let i = sequence
+                            .labels
+                            .iter()
+                            .position(|label| *label == name)
+                            .unwrap();
+                        let Work::Matrix(Operation::Reduction(g)) = &sequence.ops[i] else {
+                            panic!("unpaired {name}")
+                        };
+                        assert_eq!(g.dimensions(), [16, 4096, 2048]);
+                        let half =
+                            |s: Span| (s.address() + j * s.bytes() / parts, s.bytes() / parts);
+                        assert_eq!(
+                            g.matrix_spans(),
+                            [half(a), (b.address(), b.bytes()), half(c)]
+                        );
+                        products += 1;
+                    }
+                }
+                assert_eq!(products, t as usize / 16 * LAYERS);
+                if t == 64 {
+                    let d = p.dense.iter().find(|d| d.shape.n == 248320).unwrap();
+                    let [a, b, c] = &d.operands;
+                    let b = bound.b.bank(b).unwrap();
+                    for part in 0..2 {
+                        let name = format!("{}_{part}", d.node);
+                        let i = sequence.labels.iter().position(|x| *x == name).unwrap();
+                        let Work::Matrix(Operation::Gemm(g)) = sequence.ops[i] else {
+                            panic!("missing output projection")
+                        };
+                        let half = |s: Span| (s.address() + part * s.bytes() / 2, s.bytes() / 2);
+                        assert_eq!(g.dimensions(), [32, 2048, 248320]);
+                        assert_eq!(g.tile_count(), 61);
+                        assert_eq!(
+                            g.matrix_spans(),
+                            [
+                                half(bound.t(a).unwrap()),
+                                (b.address(), b.bytes()),
+                                half(bound.t(c).unwrap())
+                            ]
+                        );
+                    }
                 }
             }
-            assert_eq!(products, 2 * LAYERS);
         }
     }
     #[test]
@@ -694,7 +868,7 @@ mod tests {
         let mut results = vec![];
         let r = std::env::var("GAUDIUM_KERNELS").unwrap();
         let one = RowsPlan::build(&spec, 1).unwrap();
-        for t in [1, 2, 4, 8, 32] {
+        for t in [1, 2, 4, 8, 32, 64] {
             let p = RowsPlan::build(&spec, t).unwrap();
             assert_eq!(p.layout, one.layout);
             let res = proof(&p, Path::new(&r));
