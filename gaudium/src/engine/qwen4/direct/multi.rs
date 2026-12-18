@@ -1,0 +1,713 @@
+//! Single-lane BF16 Qwen4 replay. Keep the width programs independent
+//! in the command arena and share only the model and activation bindings.
+use super::{
+    abi,
+    device::Lease,
+    experts, hc,
+    planner::{RowsBindings, RowsPlan},
+    point, replay,
+    resident::Result,
+    rows,
+    weights::packed,
+    Program,
+};
+use crate::engine::qwen4::split_layer;
+use crate::synapse::graph::{NodeIoView, TensorView};
+use g2cf_exec::{
+    arena::{Arena, Span, CACHE_LINE},
+    kernel::Kernel,
+    packets::dag::{CompactTrain, Node, Operation},
+    runtime::dag::{DagBinder, DagSession, PreparedDag, ResidentBuffer, StagedKernel},
+    tpc::{Authenticated, Cache, Tensor},
+};
+use g2cf_mme_desc::{Bf16Matrix, Gemm, PairedReduction};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
+
+const LAYERS: usize = 40;
+const ROUTES: u64 = 128 << 10;
+const TEXT:&str="a0aca04e085280b1fbba07d82d218c608961645225ae08a70ed8216615e9ccda80856493b0b70ddcb0fdf766a945069c";
+
+const TEXT8:&str="f9b28c31f41a5d339889c05352f9e6e6c4039baee34aeeefb330a4c77647d67f5d4698f16700f1f4d8e2027c0a3b3eae";
+// TODO(rusty-bends-overhaul): one ID line per row, followed by 40 disjoint expert regions.
+const fn line_bytes(t: u64) -> u64 {
+    if t >= 8 {
+        t * CACHE_LINE + 512 * LAYERS as u64 * (t / 8)
+    } else {
+        t * CACHE_LINE
+    }
+}
+fn publisher(t: u32) -> Program {
+    let mut p = point::contract("gaudium_moe_wave_plan").unwrap();
+    p.file = if t == 8 { rows::PLAN8 } else { rows::PLAN };
+    p.spec.validate = rows::validate_plan;
+    p.spec.text_sha384 = if t == 8 {
+        abi::pin(TEXT8)
+    } else {
+        abi::pin(TEXT)
+    };
+    p
+}
+fn route(t: u64) -> Option<Program> {
+    use g2cf_exec::tpc::{
+        Element::{Bf16, F32, I32},
+        Operand::{Input, Output},
+    };
+    let p = point::contract("gaudium_moe_route")?;
+    macro_rules! row {
+        ($n:literal) => {{
+            const ABI: abi::Signature = abi::Signature::new(
+                &[
+                    Input(Bf16),
+                    Input(Bf16),
+                    Output(I32),
+                    Output(F32),
+                    Output(Bf16),
+                    Output(F32),
+                    Output(Bf16),
+                ],
+                &[
+                    &[256, $n],
+                    &[1, $n],
+                    &[8, $n],
+                    &[8, $n],
+                    &[256, $n],
+                    &[192, 2, $n],
+                    &[8, $n],
+                ],
+                &[8, 1],
+                abi::grid([$n, 1], if $n == 32 { 2 } else { 1 }),
+            );
+            ABI.program(p.file, p.spec.text_sha384, |a, s, g| ABI.check(a, s, g))
+        }};
+    }
+    match t {
+        1 => Some(p),
+        2 => Some(row!(2)),
+        4 => Some(row!(4)),
+        8 => Some(row!(8)),
+        32 => Some(row!(32)),
+        _ => None,
+    }
+}
+fn contract(guid: &str, t: u64) -> Option<Program> {
+    if let Some(p) = replay::contract(guid, t) {
+        return Some(p);
+    }
+    if guid == "gaudium_moe_route" {
+        return route(t);
+    }
+    if t == 1 {
+        return point::contract(guid).or_else(|| hc::contract(guid));
+    }
+    let r = point::rows::Rows::new(t).ok()?;
+    point::rows::contract(guid, r).or_else(|| hc::rows::contract(guid, r))
+}
+
+enum Work {
+    Matrix(Operation),
+    Kernel(Program, Vec<Tensor>, Vec<u32>),
+    Routed(CompactTrain, u32),
+}
+impl Work {
+    fn kernel(p: Program, args: Vec<Tensor>, offset: Option<u32>) -> Result<Self> {
+        let scalars = match (p.file, offset) {
+            (rows::PLAN | rows::PLAN8 | group::COPY, Some(v)) => vec![v],
+            (rows::PLAN | rows::PLAN8 | group::COPY, None) | (_, Some(_)) => {
+                return Err("invalid route publication".into())
+            }
+            _ => p.scalars.to_vec(),
+        };
+        (p.spec.validate)(&args, &scalars, &p.space).map_err(|e| {
+            format!(
+                "{}: {e}, tensors={:?}",
+                p.file,
+                args.iter()
+                    .map(|a| (&a.size, a.buffer.bytes()))
+                    .collect::<Vec<_>>()
+            )
+        })?;
+        Ok(Self::Kernel(p, args, scalars))
+    }
+    fn stock(&self) -> u32 {
+        match self {
+            Self::Matrix(Operation::Gemm(m)) => m.tile_count(),
+            Self::Matrix(Operation::Fp32(m)) => m.tile_count(),
+            Self::Matrix(Operation::Reduction(_)) => 2,
+            Self::Matrix(_) => unreachable!(),
+            _ => 0,
+        }
+    }
+    fn wds(&self) -> u32 {
+        if let Self::Routed(_, n) = self {
+            *n
+        } else {
+            self.stock()
+        }
+    }
+    fn bind(&self, binder: &DagBinder<'_>, set: &Active<'_>) -> Result<Operation> {
+        match self {
+            Self::Matrix(op) => Ok(op.clone()),
+            Self::Kernel(p, args, scalars) => {
+                let (handle, k) = set.get(p.file).ok_or("unstaged kernel")?;
+                Ok(Operation::Tpc(
+                    binder
+                        .tpc_launch(*handle, k, args, scalars, p.space, Cache::Prefetch)
+                        .map_err(|e| format!("{} activation: {e}", p.file))?,
+                ))
+            }
+            Self::Routed(train, _) => Ok(Operation::CompactMme(train.clone())),
+        }
+    }
+}
+
+struct Image(Program, Vec<u8>);
+struct Library(BTreeMap<&'static str, Image>);
+type Auth<'a> = BTreeMap<&'static str, Authenticated<'a>>;
+type Active<'a> = BTreeMap<&'static str, (StagedKernel, &'a Authenticated<'a>)>;
+impl Library {
+    fn load(ops: &[Work], dir: &Path) -> Result<Self> {
+        let mut out = BTreeMap::new();
+        for w in ops {
+            if let Work::Kernel(p, _, _) = w {
+                let image = match out.entry(p.file) {
+                    std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(e) => {
+                        e.insert(Image(*p, experts::object(dir, p.file)?))
+                    }
+                };
+                if image.0.spec.text_sha384 != p.spec.text_sha384
+                    || image.0.spec.operands != p.spec.operands
+                    || image.0.space != p.space
+                    || image.0.scalars != p.scalars
+                {
+                    return Err(format!("inconsistent kernel contract {}", p.file).into());
+                }
+            }
+        }
+        Ok(Self(out))
+    }
+    fn authenticate(&self, width: rows::Rows) -> Result<Auth<'_>> {
+        let mut out = BTreeMap::new();
+        for (&name, Image(p, bytes)) in &self.0 {
+            let k = if name == group::COPY {
+                p.spec
+                    .authenticate_u32_slice(Kernel::elf(bytes, ".text")?, group::SLICE)
+                    .map_err(|e| format!("full row publisher: {e}"))?
+            } else if matches!(name, rows::PLAN | rows::PLAN8) {
+                if (name == rows::PLAN8) != (width.get() == 8) {
+                    return Err("wrong publisher width".into());
+                }
+                p.spec
+                    .authenticate_u32_slice(Kernel::elf(bytes, ".text")?, width.slice())
+                    .map_err(|e| format!("row publisher: {e}"))?
+            } else {
+                experts::checked(bytes, name, p.spec)?
+            };
+            if k.needs_h6() != k.small_vlm() {
+                return Err(format!("unexpected H6 use {name}").into());
+            }
+            out.insert(name, k);
+        }
+        Ok(out)
+    }
+}
+
+struct Bound<'a> {
+    p: &'a RowsPlan,
+    b: RowsBindings<'a>,
+    odd: bool,
+    id_lines: Span,
+}
+
+impl Bound<'_> {
+    fn t(&self, name: &str) -> Result<Span> {
+        Ok(self.b.tensor(name, self.odd)?)
+    }
+    fn tensor(&self, t: &TensorView<'_>, flat: bool) -> Result<Tensor> {
+        let s = self.t(t.name)?;
+        if s.bytes() != t.bytes || !s.address().is_multiple_of(CACHE_LINE) {
+            return Err(format!("invalid {} activation", t.name).into());
+        }
+        let dims = if flat {
+            vec![u32::try_from(t.bytes / 2)?, 1]
+        } else {
+            t.dims
+                .iter()
+                .map(|&v| u32::try_from(v))
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        Ok(Tensor::dense(s, &dims)?)
+    }
+    fn kernel(&self, n: &NodeIoView<'_>) -> Result<Work> {
+        let p = contract(n.guid, self.p.rows)
+            .ok_or_else(|| format!("no binding for {} ({})", n.name, n.guid))?;
+        let args = n
+            .inputs
+            .iter()
+            .chain(&n.outputs)
+            .map(|t| self.tensor(t, n.guid == "silu_fwd_bf16"))
+            .collect::<Result<Vec<_>>>()?;
+        Work::kernel(p, args, None)
+    }
+    fn embedding(&self, n: &NodeIoView<'_>, out: &mut Vec<Work>) -> Result<()> {
+        let table = self.b.bank("embed_table")?;
+        let residual = self.t("R0")?;
+        if n.inputs.len() != 2 || n.inputs[0].name != "embed_table" || n.inputs[1].name != "ids" {
+            return Err("unexpected token lookup".into());
+        }
+        if self.p.rows == 1 {
+            out.push(Work::kernel(
+                point::contract(n.guid).ok_or("embedding")?,
+                vec![
+                    Tensor::dense(table, &[2048, 248320])?,
+                    Tensor::dense(self.t("ids")?, &[1])?,
+                    Tensor::dense(residual, &[8192, 1])?,
+                ],
+                None,
+            )?);
+        } else {
+            let count = point::rows::Rows::new(self.p.rows)?;
+            let (p, views) = point::rows::embed(
+                count,
+                table,
+                self.id_lines.subspan(0, self.p.rows * CACHE_LINE)?,
+                residual,
+            )?;
+            for args in views {
+                out.push(Work::kernel(p, args.into(), None)?);
+            }
+        }
+        Ok(())
+    }
+    // TODO(rusty-bends-overhaul): a single GEMM owns every N tile of one
+    // projection. The K reduction explicitly consumes two consecutive WDs.
+    fn project(&self, a: &str, b: &str, c: &str, k: u64, n: u64) -> Result<Work> {
+        let (a, b, c) = (self.t(a)?, self.b.bank(b)?, self.t(c)?);
+        Self::projection(a, b, c, self.p.rows, k, n)
+    }
+    fn projection(a: Span, b: Span, c: Span, t: u64, k: u64, n: u64) -> Result<Work> {
+        if (a.bytes(), b.bytes(), c.bytes()) != (2 * t * k, 2 * k * n, 2 * t * n) {
+            return Err("incorrect dense operand extent".into());
+        }
+        let matrix = |s: Span, pitch: u64| -> Result<Bf16Matrix> {
+            Ok(Bf16Matrix::new(s.address(), s.bytes(), pitch.try_into()?))
+        };
+        let g = Gemm::bf16(
+            t.try_into()?,
+            k.try_into()?,
+            n.try_into()?,
+            matrix(a, k)?,
+            matrix(b, n)?,
+            matrix(c, n)?,
+        )
+        .map_err(|e| format!("M{t} K{k} N{n}: {e:?}"))?;
+        let op = if (k, n) == (4096, 2048) {
+            Operation::Reduction(PairedReduction::bf16(g).ok_or("invalid reduction layout")?)
+        } else {
+            Operation::Gemm(g)
+        };
+        Ok(Work::Matrix(op))
+    }
+    fn experts(&self, l: usize, storage: Span, offset: u64) -> Result<Vec<Work>> {
+        let key = |s: &str| format!("L{l}_{s}");
+        let t = |s: &str| self.t(&key(s));
+        if self.p.rows > 8 {
+            return self.grouped(l, storage, offset);
+        }
+        let layer = rows::Layer {
+            rid: t("rid")?,
+            rw: t("rw")?,
+            x: t("h2")?,
+            add: t("mo")?,
+            out: t("mlp_sr")?,
+            pos: t("mw_pos")?,
+            count: t("mw_scnt")?,
+            xg: t("mw_xg2")?,
+            gu: t("mw_GU")?,
+            act: t("mw_ACT")?,
+            yb: t("mw_yb2")?,
+            w12: self.b.bank(&key("EW12"))?,
+            w3: self.b.bank(&key("EW3"))?,
+        };
+        let width = rows::Rows::new(self.p.rows.min(8).try_into()?)?;
+        if l >= LAYERS {
+            return Err("bad expert layer".into());
+        }
+        // Only the 8-row pass uses two publishers for a single train pair.
+        let mirror = if width.get() == 8 {
+            Some(
+                self.id_lines
+                    .subspan(self.p.rows * CACHE_LINE + l as u64 * 512, 512)?,
+            )
+        } else {
+            None
+        };
+        let t = u64::from(width.get());
+        let positions = u64::from(width.positions());
+        let layer = rows::Layer {
+            rid: layer.rid.subspan(0, t * 32)?,
+            rw: layer.rw.subspan(0, t * 32)?,
+            x: layer.x.subspan(0, t * 4096)?,
+            add: layer.add.subspan(0, t * 4096)?,
+            out: layer.out.subspan(0, t * 4096)?,
+            pos: layer.pos.subspan(0, t * 32)?,
+            count: layer.count.subspan(0, t * 32)?,
+            xg: layer.xg.subspan(0, positions * 4096)?,
+            gu: layer.gu.subspan(0, positions * 2048)?,
+            act: layer.act.subspan(0, positions * 1024)?,
+            yb: layer.yb.subspan(0, positions * 4096)?,
+            ..layer
+        };
+        let steps = rows::lower_with_mirror(width, &layer, storage, offset, mirror)
+            .map_err(|e| format!("layer {l} routing: {e}"))?;
+        steps
+            .into_iter()
+            .map(|step| match step {
+                rows::Step::Publish(a, v) => Work::kernel(publisher(width.get()), a, Some(v)),
+                rows::Step::Tpc(p, a) => Work::kernel(p, a, None),
+                rows::Step::Compact(train) => Ok(Work::Routed(train, width.slots())),
+            })
+            .collect()
+    }
+}
+
+struct Sequence {
+    labels: Vec<String>,
+    ops: Vec<Work>,
+    stock: u32,
+    published: Vec<u32>,
+}
+impl Bound<'_> {
+    // TODO(rusty-bends-overhaul): one word per physical MME descriptor.
+    // A route publisher replaces precisely one contiguous expert subgraph.
+    fn lower(&self, storage: Span) -> Result<Sequence> {
+        let t = self.p.rows;
+        let width = rows::Rows::new(t.min(8).try_into()?)?;
+        if storage.bytes() != ROUTES
+            || self.id_lines.bytes() != line_bytes(t)
+            || !storage.address().is_multiple_of(CACHE_LINE)
+        {
+            return Err("unaligned row plan".into());
+        }
+        let mut ops = vec![];
+        let mut labels = vec![];
+        let mut cursor = 0u32;
+        let mut published = vec![];
+        let batches = t.div_ceil(8) as u32;
+        let mut dense: BTreeMap<_, _> = self.p.dense.iter().map(|d| (d.node.as_str(), d)).collect();
+        let mut attn: BTreeSet<_> = self.p.attention.keys().map(String::as_str).collect();
+        let mut active = None;
+        let mut w12 = 0;
+        let mut w3 = 0;
+        let mut expected_split = None;
+        let mut ready = BTreeSet::new();
+        let nodes = self.p.graph.node_io_views();
+        for n in &nodes {
+            if let Some(x) = expected_split.take() {
+                if n.name != x
+                    || n.guid != "split"
+                    || n.outputs.len() != 2
+                    || n.outputs[0].dims != [256, t]
+                    || n.outputs[1].dims != [4, t]
+                {
+                    return Err(format!("no projection split at {}", n.name).into());
+                }
+                continue;
+            }
+            if let Some((layer, op)) = split_layer(n.name) {
+                if let Some(suffix) = op.strip_prefix("mw_") {
+                    let l = usize::try_from(layer)?;
+                    if suffix == "plan" {
+                        if l != published.len()
+                            || active.is_some()
+                            || n.guid != "gaudium_moe_wave_plan"
+                        {
+                            return Err("bad layer order".into());
+                        }
+                        let set = self.experts(l, storage, 4 * u64::from(cursor))?;
+                        if set.iter().map(Work::wds).sum::<u32>() != batches * width.words() {
+                            return Err("incomplete route".into());
+                        }
+                        published.push(cursor);
+                        if t > 8 {
+                            for s in ["group", "gather"] {
+                                labels.push(format!("L{l}_mw_{s}"));
+                            }
+                            for batch in 0..batches {
+                                for s in ["pa", "pb", "W12", "swiglu", "W3"] {
+                                    labels.push(format!("L{l}_mw_{batch}_{s}"));
+                                }
+                            }
+                            labels.push(format!("L{l}_mw_combine"));
+                        } else {
+                            for batch in 0..batches {
+                                labels.push(format!("L{l}_mw_{batch}_plan"));
+                                if t >= 8 {
+                                    labels.push(format!("L{l}_mw_{batch}_duplicate"));
+                                }
+                                for s in ["gather", "W12", "swiglu", "W3", "combine"] {
+                                    labels.push(format!("L{l}_mw_{batch}_{s}"));
+                                }
+                            }
+                        }
+                        ops.extend(set);
+                        cursor = cursor
+                            .checked_add(batches * width.words())
+                            .ok_or("compact offset")?;
+                        active = Some(l);
+                        w12 = 0;
+                        w3 = 0;
+                    }
+                    if active != Some(l) {
+                        return Err(format!("unexpected expert operation {}", n.name).into());
+                    }
+                    if suffix == "comb" {
+                        if w12 != batches * width.slots()
+                            || w3 != w12
+                            || n.guid != "gaudium_moe_mcomb"
+                        {
+                            return Err(
+                                format!("missing expert slots w12={w12} w3={w3} width={t}").into()
+                            );
+                        }
+                        active = None;
+                    } else if n.guid == "gemm" {
+                        let field = |name: &str, index: u32| {
+                            if batches == 1 {
+                                format!("{name}_{index}")
+                            } else {
+                                format!(
+                                    "w{}_{name}_{}",
+                                    index / width.slots(),
+                                    index % width.slots()
+                                )
+                            }
+                        };
+                        if suffix == field("w12", w12) {
+                            w12 += 1;
+                        } else if suffix == field("w3", w3) {
+                            w3 += 1;
+                        } else {
+                            return Err(format!("bad slot {suffix}").into());
+                        }
+                    } else if !matches!(
+                        n.guid,
+                        "gaudium_moe_wave_plan"
+                            | "gaudium_moe_mgather"
+                            | "gaudium_moe_wave_swiglu"
+                            | "concat"
+                            | "reshape"
+                            | "split"
+                    ) {
+                        return Err(format!("unexpected expert guid {}", n.guid).into());
+                    }
+                    continue;
+                }
+            }
+            if active.is_some() {
+                return Err(format!("interleaved operation {}", n.name).into());
+            }
+            let start = ops.len();
+            if n.name == "embed" {
+                self.embedding(n, &mut ops)?;
+            } else if n.name == "hc_expand" {
+                if n.guid != "concat"
+                    || n.inputs.len() != 4
+                    || n.inputs.iter().any(|i| i.name != "x0")
+                    || n.outputs.len() != 1
+                    || n.outputs[0].name != "R0"
+                {
+                    return Err("unexpected embedding expansion".into());
+                }
+            } else if let Some(d) = dense.remove(n.name) {
+                let [a, b, c] = &d.operands;
+                if let Some(prefix) = b.strip_suffix("_W_dn_inj") {
+                    if d.shape.n != 260
+                        || d.shape.k != 8192
+                        || !prefix.ends_with("_ahc")
+                        || c != &format!("{prefix}_joint_y")
+                    {
+                        return Err("unknown injection form".into());
+                    }
+                    for (key, n) in [("dn", 256), ("inj", 4)] {
+                        ops.push(self.project(
+                            a,
+                            &format!("{prefix}_W_{key}"),
+                            &format!("{prefix}_{key}"),
+                            8192,
+                            n,
+                        )?);
+                    }
+                    expected_split = Some(format!("{prefix}_joint_split"));
+                } else if (t, d.shape.k, d.shape.n) == (32, 4096, 2048) {
+                    // TODO(rusty-bends-overhaul): split rows only, retaining the same
+                    // reduction for each row and disjoint full-width stores.
+                    for j in 0..2 {
+                        let a = self.t(a)?.subspan(j * 16 * 4096 * 2, 16 * 4096 * 2)?;
+                        let c = self.t(c)?.subspan(j * 16 * 2048 * 2, 16 * 2048 * 2)?;
+                        ops.push(Self::projection(a, self.b.bank(b)?, c, 16, 4096, 2048)?);
+                    }
+                } else {
+                    ops.push(self.project(a, b, c, d.shape.k, d.shape.n)?);
+                }
+            } else if attn.remove(n.name) {
+                for m in self.b.attention(n.name)? {
+                    ops.push(Work::Matrix(Operation::Fp32(m)));
+                }
+            } else {
+                ops.push(self.kernel(n).map_err(|e| format!("{}: {e}", n.name))?);
+            }
+            if !ready.insert(n.name) {
+                return Err("duplicate operation".into());
+            }
+            for j in 0..ops.len() - start {
+                labels.push(if ops.len() == start + 1 {
+                    n.name.to_owned()
+                } else {
+                    format!("{}_{}", n.name, j)
+                });
+            }
+            for op in &ops[start..] {
+                cursor = cursor.checked_add(op.wds()).ok_or("stock offset")?;
+            }
+        }
+        let stock = ops.iter().map(Work::stock).sum();
+        if published.len() != LAYERS
+            || active.is_some()
+            || !dense.is_empty()
+            || !attn.is_empty()
+            || expected_split.is_some()
+            || cursor != width.body_words(stock, batches * LAYERS as u32)
+            || u64::from(cursor) * 4 > storage.bytes()
+        {
+            return Err("incomplete row lowering".into());
+        }
+        if labels.len() != ops.len() {
+            return Err("node labels".into());
+        }
+        Ok(Sequence {
+            ops,
+            stock,
+            published,
+            labels,
+        })
+    }
+}
+
+// TODO(rusty-bends-overhaul): matrix groups are independent within a level.
+// The pinned SDK verifies all accesses, including overlapping producers.
+fn edges(ops: &[Work]) -> Vec<Vec<usize>> {
+    let mut edges = Vec::with_capacity(ops.len());
+    let mut previous = 0..0;
+    for g in ops.chunk_by(|a, b| matches!(a, Work::Matrix(_)) && matches!(b, Work::Matrix(_))) {
+        let start = edges.len();
+        edges.extend(g.iter().map(|_| previous.clone().collect()));
+        previous = start..edges.len();
+    }
+    edges
+}
+fn proof(p: &RowsPlan, dir: &Path) -> Result<Library> {
+    let a = Arena::hbm(0x1001_6000_0000_0000, 90 << 30)?.backing();
+    let model = a.subspan(0, p.layout.bytes())?;
+    let scratch = a.subspan(80 << 30, p.scratch_bytes)?;
+    let id_lines = a.subspan(87 << 30, line_bytes(p.rows))?;
+    let storage = a.subspan(88 << 30, ROUTES)?;
+    let build = |odd| {
+        Bound {
+            p,
+            b: p.bind(model, scratch)?,
+            odd,
+            id_lines,
+        }
+        .lower(storage)
+    };
+    let first = build(false)?;
+    let second = build(true)?;
+    if first.published != second.published
+        || first.stock != second.stock
+        || edges(&first.ops) != edges(&second.ops)
+    {
+        return Err("parity changes the schedule".into());
+    }
+    packed::catalog(p)?;
+    let lib = Library::load(&first.ops, dir)?;
+    lib.authenticate(rows::Rows::new(p.rows.min(8).try_into()?)?)?;
+    Ok(lib)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn prompt_attention_reduces_all_32_rows_once() {
+        let spec = crate::engine::qwen4::tests::spec_35b();
+        let p = RowsPlan::build(&spec, 32).unwrap();
+        let arena = Arena::hbm(0x1001_6000_0000_0000, 90 << 30)
+            .unwrap()
+            .backing();
+        let model = arena.subspan(0, p.layout.bytes()).unwrap();
+        let scratch = arena.subspan(80 << 30, p.scratch_bytes).unwrap();
+        let id_lines = arena.subspan(87 << 30, line_bytes(32)).unwrap();
+        let storage = arena.subspan(88 << 30, ROUTES).unwrap();
+        for odd in [false, true] {
+            let bound = Bound {
+                p: &p,
+                b: p.bind(model, scratch).unwrap(),
+                odd,
+                id_lines,
+            };
+            let sequence = bound.lower(storage).unwrap();
+            let mut products = 0;
+            for d in p.dense.iter().filter(|d| d.node.ends_with("_attn_gemm")) {
+                let [a, b, c] = &d.operands;
+                let a = bound.t(a).unwrap();
+                let b = bound.b.bank(b).unwrap();
+                let c = bound.t(c).unwrap();
+                for j in 0..2 {
+                    let name = format!("{}_{j}", d.node);
+                    let i = sequence
+                        .labels
+                        .iter()
+                        .position(|label| *label == name)
+                        .unwrap();
+                    let Work::Matrix(Operation::Reduction(g)) = &sequence.ops[i] else {
+                        panic!("unpaired {name}")
+                    };
+                    assert_eq!(g.dimensions(), [16, 4096, 2048]);
+                    let half = |s: Span| (s.address() + j * s.bytes() / 2, s.bytes() / 2);
+                    assert_eq!(
+                        g.matrix_spans(),
+                        [half(a), (b.address(), b.bytes()), half(c)]
+                    );
+                    products += 1;
+                }
+            }
+            assert_eq!(products, 2 * LAYERS);
+        }
+    }
+    #[test]
+    #[ignore = "authenticates the release objects in GAUDIUM_KERNELS"]
+    fn all_widths_and_both_parities_bind() {
+        let spec = crate::engine::qwen4::tests::spec_35b();
+        let mut results = vec![];
+        let r = std::env::var("GAUDIUM_KERNELS").unwrap();
+        let one = RowsPlan::build(&spec, 1).unwrap();
+        for t in [1, 2, 4, 8, 32] {
+            let p = RowsPlan::build(&spec, t).unwrap();
+            assert_eq!(p.layout, one.layout);
+            let res = proof(&p, Path::new(&r));
+            if let Err(e) = res {
+                eprintln!("ERROR T{t}: {e}");
+                results.push(t);
+            }
+        }
+        assert!(results.is_empty(), "{results:?}");
+    }
+}
+
+mod drafter;
+mod group;
+pub(super) mod live;
+mod window;

@@ -1,6 +1,7 @@
 //! One Direct-SCAL context per engine. The worker owns every SCAL handle
 //! from open through drain and close, including when a caller disconnects.
 mod cache;
+mod speculative;
 mod profile;
 pub(super) mod step;
 mod taps;
@@ -130,6 +131,7 @@ struct Load {
 struct Engine {
     remote: bool,
     tapped: bool,
+    draft_k: Option<usize>,
     stats: cache::Stats,
     spec: ModelSpec,
     ledger: Ledger,
@@ -213,17 +215,22 @@ pub(super) fn load_with_transport(
         }
     }
     if cfg.max_ctx != KV_CHUNK
-        || cfg.spec.is_some()
         || !cfg.live_patches.is_empty()
         || cfg.lanes != 1
         || !matches!(cfg.precision, WeightPrecision::Bf16 | WeightPrecision::Auto)
     {
-        return Err("--q4-direct requires BF16, one lane, K=0 and context 4096".into());
+        return Err("--q4-direct requires BF16, one lane and context 4096".into());
     }
     let mut spec = crate::engine::model_spec(&cfg.model_dir)?;
     spec.moe_routed = true;
     let taps = options.tap_plan(&spec, cfg.probes_file.as_deref(), nic.is_some())?;
     let tapped = taps.is_some();
+    let draft = speculative::validate(
+        cfg,
+        options,
+        remote.is_some() || nic.is_some() || tapped || readout.is_some() || resume.is_some(),
+    )?;
+    let draft_k = draft.as_ref().map(speculative::Config::max_k);
     crate::signals::register_direct()?;
     let (commands, rx) = mpsc::sync_channel(0);
     let (tx, started) = mpsc::sync_channel(1);
@@ -249,7 +256,13 @@ pub(super) fn load_with_transport(
     let config = spec.clone();
     let worker = thread::Builder::new()
         .name("q4-direct".to_owned())
-        .spawn(move || run(config, load, tx, rx).map_err(|e| e.to_string()))
+        .spawn(move || {
+            match draft {
+                Some(df) => speculative::run(config, load, df, tx, rx),
+                None => run(config, load, tx, rx),
+            }
+            .map_err(|e| e.to_string())
+        })
         .map_err(|e| e.to_string())?;
     let Ok((ledger, profile)) = started.recv() else {
         return Err(worker
@@ -261,6 +274,7 @@ pub(super) fn load_with_transport(
     Ok(Box::new(Engine {
         remote: synchronous,
         tapped,
+        draft_k,
         stats,
         spec,
         ledger,
@@ -300,7 +314,11 @@ impl GenEngine for Engine {
         cancel: Option<&AtomicBool>,
         on_token: &mut dyn FnMut(i32),
     ) -> Reply<GenReport> {
-        step::admit(prompt, params)?;
+        if let Some(k) = self.draft_k {
+            speculative::admit(prompt, params, k)?;
+        } else {
+            step::admit(prompt, params)?;
+        }
         if params.insight.is_some() && !self.tapped {
             return Err("Direct NIC readouts were not enabled for this model".into());
         }
@@ -395,8 +413,8 @@ struct Model<'a> {
 
 // Pinned SDK DagSession Compact mode reserves three setup pages in shared
 // HBM in addition to user commands. The host DMA staging pool is separate.
-const SETUP: u64 = 3 * 4096;
-const COMPACT: u64 = 3 << 20;
+pub(super) const SETUP: u64 = 3 * 4096;
+pub(super) const COMPACT: u64 = 3 << 20;
 
 fn allocation(plan: &DecodePlan, cache: cache::Layout, nic_bytes: u64) -> Result<DagConfig> {
     Ok(DagConfig {
@@ -519,7 +537,7 @@ impl Reader {
 
     // TODO(rusty-bends-overhaul): Only one reader can own each drained
     // snapshot. Explicit G2R1 modes never retry or fall back on failure.
-    fn configure(self, session: &mut DagSession, verbose: bool) -> Result<()> {
+    pub(super) fn configure(self, session: &mut DagSession, verbose: bool) -> Result<()> {
         match self {
             Self::Compact => {
                 configure_readback(|enable| session.set_parallel_mme_readback(enable), verbose)?
@@ -845,6 +863,7 @@ fn direct_launches_wait_for_token_delivery_and_observe_cancellation() {
     let mut engine = Engine {
         remote: false,
         tapped: false,
+        draft_k: None,
         stats: cache::Stats::default(),
         spec: crate::engine::qwen4::tests::spec_35b(),
         ledger: [0; 5],
@@ -896,6 +915,7 @@ fn a_host_rejection_keeps_the_owner_but_a_device_failure_retires_it() {
     let mut engine = Engine {
         remote: false,
         tapped: false,
+        draft_k: None,
         stats: cache::Stats::default(),
         spec: crate::engine::qwen4::tests::spec_35b(),
         ledger: [0; 5],

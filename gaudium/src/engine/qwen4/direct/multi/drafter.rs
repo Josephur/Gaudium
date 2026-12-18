@@ -1,0 +1,403 @@
+//! DFlash2 sees only the rows of a completed target program. No drafter
+//! temporary or cache aliases a target output.
+use super::super::draft::{self, DraftPlan, Geometry, Layout};
+use super::*;
+use crate::engine::{qwen3::spec::dflash2::DFlash2Cfg, ModelSpec};
+use g2cf_exec::tpc::{
+    Element::Bf16,
+    Operand::{Input, Output},
+};
+const LMAX: u64 = 4096;
+const NV: u64 = 98304;
+const LAYERS_OF_INTEREST: [usize; 5] = [19, 23, 27, 31, 35];
+const TAPS: &str = "direct_q4_taps_gaudi2.o";
+const PIN:&str="46a3f3aa579ad711ef8a55717883251050e3a2e4f869bddc1d299d0e1cde9726f32b1972ee7e1feb0d89e7c3b06685ae";
+pub(super) fn config(model: &ModelSpec, root: &Path) -> Result<DFlash2Cfg> {
+    let mut dc = DFlash2Cfg::from_json(&std::fs::read_to_string(root.join("config.json"))?)?;
+    dc.nvd = NV;
+    dc.plan_context(LMAX, 64, true);
+    dc.check_target(model)?;
+    if dc.taps != LAYERS_OF_INTEREST
+        || dc.window != 2048
+        || dc.ring == 0
+        || dc.ctx_rows(LMAX) > LMAX
+    {
+        return Err(format!(
+            "unexpected taps, attention window or context ring {:?} {} {}",
+            dc.taps,
+            dc.window,
+            dc.ctx_rows(LMAX)
+        )
+        .into());
+    }
+    Ok(dc)
+}
+
+fn taps_program(t: u64) -> Result<Program> {
+    macro_rules! fixed {
+        ($t:literal) => {{
+            const ABI: abi::Signature = abi::Signature::new(
+                &[
+                    Input(Bf16),
+                    Input(Bf16),
+                    Input(Bf16),
+                    Input(Bf16),
+                    Input(Bf16),
+                    Output(Bf16),
+                    Output(Bf16),
+                    Output(Bf16),
+                    Output(Bf16),
+                    Output(Bf16),
+                ],
+                &[
+                    &[8192, $t],
+                    &[8192, $t],
+                    &[8192, $t],
+                    &[8192, $t],
+                    &[8192, $t],
+                    &[2048, $t],
+                    &[2048, $t],
+                    &[2048, $t],
+                    &[2048, $t],
+                    &[2048, $t],
+                ],
+                &[$t],
+                abi::grid([16, 1], 1),
+            );
+            ABI.program(TAPS, abi::pin(PIN), |a, s, g| ABI.check(a, s, g))
+        }};
+    }
+    Ok(match t {
+        2 => fixed!(2),
+        4 => fixed!(4),
+        8 => fixed!(8),
+        32 => fixed!(32),
+        _ => return Err("unsupported tap width".into()),
+    })
+}
+#[derive(Clone, Copy)]
+pub(super) struct Carve {
+    pub slab: Span,
+    pub whole: Span,
+    pub taps: Span,
+}
+fn tap_bytes(t: u64) -> u64 {
+    2048 * t * 2
+}
+struct Connected<'a> {
+    b: draft::Bindings<'a>,
+    taps: Work,
+}
+fn exact(s: Span, n: u64) -> Result<Span> {
+    if s.bytes() != n || !s.address().is_multiple_of(CACHE_LINE) {
+        return Err(format!("expected {n} bytes on own line, got {s:?}").into());
+    }
+    Ok(s)
+}
+// TODO(rusty-bends-overhaul): two verifier parities expose the same read-only
+// rows. No part of the drafter's writable slab overlaps the target arenas.
+fn connect<'a>(
+    plan: &'a DraftPlan,
+    verify: &RowsBindings<'_>,
+    mem: Carve,
+) -> Result<Connected<'a>> {
+    let t = plan.geometry.rows;
+    let mut handoff = BTreeMap::new();
+    let get = |name: &str| -> Result<Span> {
+        let x = verify.tensor(name, false)?;
+        if x != verify.tensor(name, true)? {
+            return Err(format!("unexpected parity {name}").into());
+        }
+        Ok(x)
+    };
+    let mut args = vec![];
+    for l in LAYERS_OF_INTEREST {
+        let src = exact(get(&format!("L{l}_R_out"))?, 4 * tap_bytes(t))?;
+        if [mem.slab, mem.whole, mem.taps]
+            .iter()
+            .any(|m| m.overlaps(src))
+        {
+            return Err("drafter overlaps taps".into());
+        }
+        args.push(Tensor::dense(src, &[8192, t as u32])?);
+    }
+    for i in 0..5 {
+        let target = mem.taps.subspan(i * tap_bytes(t), tap_bytes(t))?;
+        args.push(Tensor::dense(target, &[2048, t as u32])?);
+        handoff.insert(format!("df_tap_{i}"), target);
+    }
+    let taps = Work::kernel(taps_program(t)?, args, None)?;
+    for (name, &n) in plan.inputs.iter().chain(&plan.shared) {
+        if handoff.contains_key(name) {
+            continue;
+        }
+        let s = match name.as_str() {
+            "sp_depth" | "tokens" | "cursor" | "a_out" | "cursor_out" => get(name)?,
+            "embed_table" => verify.bank(name)?,
+            _ => return Err(format!("unexpected target requirement {name}").into()),
+        };
+        handoff.insert(name.clone(), exact(s, n)?);
+    }
+    let fixed = exact(mem.slab, plan.storage.bytes())?;
+    let tmp = mem.whole.subspan(0, plan.scratch_bytes(Layout::Whole))?;
+    let b = plan.bind(fixed, tmp, Layout::Whole, &handoff)?;
+    Ok(Connected { b, taps })
+}
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Mode {
+    Taps,
+    Context,
+    Full,
+}
+struct Step {
+    ops: Vec<(Work, Vec<usize>)>,
+    stock: u32,
+}
+fn as_kernel(k: &draft::Kernel, g: Geometry) -> Result<Program> {
+    // The two families have disjoint audited contracts. Unknown names,
+    // scalars and dimensions are never admitted as a generic launch.
+    if let Some(p) = draft::custom::contract(k, g)? {
+        return Ok(p);
+    }
+    Err(format!("missing Direct contract {} {}", k.node, k.guid).into())
+}
+fn kernel_work(k: &draft::Kernel, g: Geometry, b: &draft::Bindings<'_>) -> Result<Work> {
+    if let Some(launch) = draft::ops::launch(k, g)? {
+        let tensors = launch.tensors(b)?;
+        if draft::custom::contract(k, g)?.is_some() {
+            return Err("ambiguous contract".into());
+        }
+        return Work::kernel(launch.program, tensors, None);
+    }
+    let p = as_kernel(k, g)?;
+    let args = k
+        .inputs
+        .iter()
+        .chain(&k.outputs)
+        .map(|o| -> Result<Tensor> {
+            let dims = o
+                .dims
+                .iter()
+                .map(|&v| v.try_into())
+                .collect::<std::result::Result<Vec<u32>, _>>()?;
+            let d = o
+                .dims
+                .iter()
+                .try_fold(o.element.bytes(), |s, &n| s.checked_mul(n))
+                .ok_or("drafter tensor overflow")?;
+            let part = exact(b.tensor(&o.name)?, d)?;
+            Ok(Tensor::dense(part, &dims)?)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Work::kernel(p, args, None).map_err(|e| format!("drafter {} {}: {e}", k.guid, k.node).into())
+}
+impl Step {
+    // TODO(rusty-bends-overhaul): every visible level completes after every
+    // predecessor. A shortened prefix must still publish all five K/V planes.
+    fn lower(plan: &DraftPlan, b: Connected<'_>, mode: Mode) -> Result<Self> {
+        let mut ops = vec![(b.taps, vec![])];
+        let mut before = 0..1;
+        let mut caches = 0;
+        let mut nodes = 0;
+        let mut seen = BTreeSet::new();
+        if mode != Mode::Taps {
+            draft::ops::section(plan)?;
+            for layer in &plan.levels {
+                let start = ops.len();
+                for node in layer {
+                    if mode == Mode::Context && !node.starts_with("ctx_") {
+                        continue;
+                    }
+                    if !seen.insert(node.as_str()) {
+                        return Err(format!("duplicate draft node {node}").into());
+                    }
+                    let mut add = |value| ops.push((value, before.clone().collect::<Vec<_>>()));
+                    nodes += 1;
+                    match (
+                        plan.kernels.iter().find(|k| k.node == *node),
+                        plan.products.iter().find(|x| x.node == *node),
+                    ) {
+                        (Some(k), None) => {
+                            if k.guid == "gaudium_ds_ctxr" {
+                                caches += 1;
+                            }
+                            add(kernel_work(k, plan.geometry, &b.b)?);
+                        }
+                        (None, Some(v)) => match b.b.product(v)? {
+                            draft::Bound::Bf16(gs) => {
+                                for g in gs {
+                                    add(Work::Matrix(Operation::Gemm(g)))
+                                }
+                            }
+                            draft::Bound::Fp32(gs) => {
+                                for g in gs {
+                                    add(Work::Matrix(Operation::Fp32(g)))
+                                }
+                            }
+                        },
+                        _ => return Err(format!("no unique work for {node}").into()),
+                    }
+                }
+                if ops.len() > start {
+                    before = start..ops.len();
+                }
+            }
+            let count = if mode == Mode::Context {
+                18
+            } else {
+                plan.kernels.len() + plan.products.len()
+            };
+            if nodes != count || caches != 5 {
+                return Err(format!("draft coverage {nodes}/{count}, {caches} caches").into());
+            }
+        }
+        let stock = ops.iter().map(|(w, _)| w.stock()).sum();
+        Ok(Self { ops, stock })
+    }
+    fn prove(&self, images: &mut Images, pins: &Path) -> Result<()> {
+        for (i, (op, after)) in self.ops.iter().enumerate() {
+            if after.iter().any(|&j| j >= i) {
+                return Err("unresolved predecessor".into());
+            }
+            if let Work::Kernel(p, _, _) = op {
+                if !images.0.contains_key(p.file) {
+                    images.0.insert(p.file, experts::object(pins, p.file)?);
+                }
+                images.check(p)?;
+            }
+        }
+        Ok(())
+    }
+}
+#[derive(Default)]
+pub(super) struct Images(BTreeMap<&'static str, Vec<u8>>);
+impl Images {
+    fn check(&self, p: &Program) -> Result<Authenticated<'_>> {
+        let bytes = self
+            .0
+            .get(p.file)
+            .ok_or_else(|| format!("missing verified image {}", p.file))?;
+        let k = experts::checked(bytes, p.file, p.spec)?;
+        if k.needs_h6() != k.small_vlm() {
+            return Err(format!("inconsistent H6 for {}", p.file).into());
+        }
+        Ok(k)
+    }
+    pub(super) fn audit(
+        &mut self,
+        p: &DraftPlan,
+        v: &RowsPlan,
+        mode: Mode,
+        pins: &Path,
+    ) -> Result<()> {
+        let a = Arena::hbm(0x1001_6000_0000_0000, 90 << 30)?.backing();
+        let target = v.bind(
+            a.subspan(0, v.layout.bytes())?,
+            a.subspan(80 << 30, v.scratch_bytes)?,
+        )?;
+        let mem = Carve {
+            slab: a.subspan(73 << 30, p.storage.bytes())?,
+            whole: a.subspan(77 << 30, p.scratch_bytes(Layout::Whole))?,
+            taps: a.subspan(78 << 30, 5 * tap_bytes(v.rows))?,
+        };
+        let step = Step::lower(p, connect(p, &target, mem)?, mode)?;
+        step.prove(self, pins)?;
+        Ok(())
+    }
+}
+pub(super) struct ProgramSet {
+    pub dag: PreparedDag,
+    pub stock: u32,
+}
+pub(super) type Handles = BTreeMap<&'static str, StagedKernel>;
+pub(super) fn prepare(
+    s: &mut DagSession,
+    images: &Images,
+    handles: &mut Handles,
+    p: &DraftPlan,
+    verify: &RowsBindings<'_>,
+    mem: Carve,
+    mode: Mode,
+) -> Result<ProgramSet> {
+    let step = Step::lower(p, connect(p, verify, mem)?, mode)?;
+    let stock = step.stock;
+    for (op, _) in &step.ops {
+        if let Work::Kernel(p, _, _) = op {
+            let k = images.check(p)?;
+            if !handles.contains_key(p.file) {
+                handles.insert(
+                    p.file,
+                    s.stage_kernel(&k)
+                        .map_err(|e| format!("draft stage {}: {e}", p.file))?,
+                );
+            }
+        }
+    }
+    let dag = s.prepare_tiled_mixed_pipeline(|binder| {
+        step.ops
+            .into_iter()
+            .enumerate()
+            .map(|(i, (w, after))| {
+                let op = match w {
+                    Work::Matrix(op) => op,
+                    Work::Kernel(p, args, params) => {
+                        let k = images.check(&p)?;
+                        let handle = handles.get(p.file).ok_or("missing drafter kernel")?;
+                        Operation::Tpc(
+                            binder
+                                .tpc_launch(*handle, &k, &args, &params, p.space, Cache::Prefetch)
+                                .map_err(|e| format!("draft operation {i} {}: {e}", p.file))?,
+                        )
+                    }
+                    Work::Routed(_, _) => return Err("unexpected routed drafter work".into()),
+                };
+                Ok(Node { op, after })
+            })
+            .collect()
+    })?;
+    if dag.uses_compact_mme() {
+        return Err("unexpected drafter table".into());
+    }
+    s.verify_program(&dag)?;
+    Ok(ProgramSet { dag, stock })
+}
+pub(super) fn buffers(
+    p: &DraftPlan,
+    v: &RowsBindings<'_>,
+    mem: Carve,
+) -> Result<BTreeMap<String, Span>> {
+    let b = connect(p, v, mem)?.b;
+    let mut out = BTreeMap::new();
+    for n in p
+        .inputs
+        .keys()
+        .map(String::as_str)
+        .chain(p.storage.tensors().map(|(name, _)| name))
+        .chain(p.scratch.keys().map(String::as_str))
+    {
+        out.insert(n.to_string(), b.tensor(n)?);
+    }
+    for l in LAYERS_OF_INTEREST {
+        let name = format!("L{l}_R_out");
+        out.insert(name.clone(), v.tensor(&name, false)?);
+    }
+    Ok(out)
+}
+#[cfg(test)]
+#[test]
+#[ignore = "authenticates the release objects in GAUDIUM_KERNELS"]
+fn published_widths_bind_and_authenticate_taps_context_and_readout() -> Result<()> {
+    let spec = crate::engine::qwen4::tests::spec_35b();
+    let mut cfg = crate::engine::qwen4::tests::drafter_cfg();
+    cfg.nvd = NV;
+    cfg.plan_context(LMAX, 64, true);
+    let dir = std::path::PathBuf::from(std::env::var("GAUDIUM_KERNELS")?);
+    let mut images = Images::default();
+    for rows in [32, 8, 4, 2] {
+        let target = RowsPlan::build(&spec, rows)?;
+        let plan = DraftPlan::build(&spec, &cfg, Geometry { rows, lmax: LMAX })?;
+        images.audit(&plan, &target, Mode::Context, &dir)?;
+        images.audit(&plan, &target, Mode::Full, &dir)?;
+    }
+    Ok(())
+}

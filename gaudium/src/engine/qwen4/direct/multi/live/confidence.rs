@@ -1,0 +1,95 @@
+//! Use the drafter's own seven transitions to choose how many rows to
+//! verify. Neither the decision nor its estimates supply an output token.
+use super::Result;
+
+const TOP: usize = 16;
+const STEPS: usize = 7;
+const EDGES: usize = TOP * TOP;
+const TABLE: usize = EDGES * STEPS;
+
+// Median costs in microseconds, including the proposal pass. The temperature
+// calibrates the 16-way probabilities of the candidate selector, independent
+// of the user's sampling temperature. See the Direct DFlash2 measurements.
+const COST: [(usize, f64); 3] = [(2, 8820.), (4, 10310.), (8, 13410.)];
+const SCALE: f32 = 1.4;
+
+// TODO(rusty-bends-overhaul): the walk starts with the anchor, follows the
+// first maximum at each edge, and only selects an available verify width.
+// The budget clips expected emissions, never the target's acceptance test.
+pub(super) fn choose(bytes: &[u8], left: usize) -> Result<usize> {
+    if bytes.len() != TABLE * 4 || left == 0 {
+        return Err("invalid DFlash2 score table or remaining budget".into());
+    }
+    let mut prev = 0;
+    // A match at depth i helps only if every earlier draft matched. Sum
+    // prefix survival probabilities and count the guaranteed target token.
+    let mut survive = 1.;
+    let mut tokens = 1.;
+    let (mut width, mut best_rate) = (2, 0.);
+    for (i, group) in bytes.chunks_exact(EDGES * 4).enumerate() {
+        let start = prev * TOP * 4;
+        let row = &group[start..start + TOP * 4];
+        let mut scores = [0f32; TOP];
+        let mut top = f32::NEG_INFINITY;
+        for (j, word) in row.chunks_exact(4).enumerate() {
+            let score = f32::from_le_bytes(word.try_into()?);
+            if !score.is_finite() {
+                return Err("non-finite DFlash2 candidate score".into());
+            }
+            if score > top {
+                top = score;
+                prev = j;
+            }
+            scores[j] = score;
+        }
+        let sum = scores
+            .iter()
+            .map(|v| ((*v - top) / SCALE).exp())
+            .sum::<f32>();
+        survive /= f64::from(sum);
+        if i + 1 < left {
+            tokens += survive;
+        }
+        if let Some((t, cost)) = COST.iter().find(|(t, _)| *t == i + 2) {
+            let rate = tokens / cost;
+            if rate > best_rate {
+                width = *t;
+                best_rate = rate;
+            }
+        }
+    }
+    Ok(width)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn bytes(scores: &[f32]) -> Vec<u8> {
+        scores.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+    #[test]
+    fn selection_follows_only_the_greedy_chain_and_stops_at_the_budget() {
+        let mut scores = vec![0.; TABLE];
+        assert_eq!(choose(&bytes(&scores), 99).unwrap(), 2);
+        for i in 0..3 {
+            scores[i * EDGES + i * TOP + i + 1] = 30.;
+        }
+        assert_eq!(choose(&bytes(&scores), 99).unwrap(), 4);
+        for i in 3..STEPS {
+            scores[i * EDGES + i * TOP + i + 1] = 30.;
+        }
+        let data = bytes(&scores);
+        assert_eq!(choose(&data, 99).unwrap(), 8);
+        assert_eq!(choose(&data, 4).unwrap(), 4);
+        assert_eq!(choose(&data, 2).unwrap(), 2);
+        assert_eq!(choose(&data, 1).unwrap(), 2);
+        assert!(choose(&data, 0).is_err());
+        assert!(choose(&data[4..], 99).is_err());
+        scores[0] = 30.; // Tie goes left into a flat row, not into the strong branch.
+        assert_eq!(choose(&bytes(&scores), 99).unwrap(), 2);
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            scores[EDGES] = v;
+            assert!(choose(&bytes(&scores), 99).is_err());
+        }
+    }
+}

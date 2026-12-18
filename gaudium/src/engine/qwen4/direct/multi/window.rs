@@ -1,0 +1,181 @@
+//! Instruction grouping for a single fully bound target width.
+use super::*;
+use g2cf_exec::tpc::{KernelWindow, WindowPacking};
+
+const REVIEWED: &[(&str,[u8;48])]=&[
+    ("accept_t_gaudi2.o",abi::pin("4687379d1cd6af4690daef8586c17d6ff0b80c1361271578cd08f372f8a611dd455ca9ef7d205924a193a68c2db89d45")),
+("attn_post_f32_g2q8_gaudi2.o",abi::pin("cbcf6544252939a7aea78611f32393bce553ade229470fe43cd5d2fe8684c20b1c545def48342c0c05b5b3c8bc9271a1")),
+("attn_prep_g2q8_gaudi2.o",abi::pin("b0aee66178ded6d4ce0f48772a9747e5ecc51ee9afb01a4c52a562fa771d1259d706b27eceef6c7fa65e94a7723ee6ee")),
+("df_attn_prep_g2q8_gaudi2.o",abi::pin("beb4f4342fcd2b48fdbfdd3297d73fbaed5dc06c1df66bee1ad28a24f874032ae7afa9fdfe02dd29e7ccb359659fb2b1")),
+("df_conv_gaudi2.o",abi::pin("ba586edf02547e9146d3e0b22e87361be18a1dda88ee61a8d8d974f9da98039ff6208e42ac7e7e96b1a5e383cf06930b")),
+("df_ctx_gaudi2.o",abi::pin("2c544ef32307d00f474bfa1955571d6f0949beb60ca81d2e1b5e978746bd50a3b6b1b67a0d54d7e8f581cf4c8253faf2")),
+("df_ids_gaudi2.o",abi::pin("943dbaafa851ec38a2a43bedd089f8da37c950cb40222cd5be5976bb573588d827cafcccb3a66a2a5970f809313340f3")),
+("df_next_gaudi2.o",abi::pin("c5156e9ee59fe3375671b27c9a3c5da76dd976403a54d3b3680bd3803ae5ea34e4dc4e91e9112cd7dd487748ec906391")),
+("df_post_g2q8_gaudi2.o",abi::pin("2f1b8cc6c4b1b6fce03b9ddf9e0124f2c5d76dca04f9957982ecdff03e2349c8fa6daa900720b039b71f36d3bc129172")),
+("df_score_gaudi2.o",abi::pin("e42ffc994401261e43c96efd57139a310d705a221f539c91d06477be6a430c66364a3db0ba4d9e9e159e0d4b31d653da")),
+("df_topk1_gaudi2.o",abi::pin("1ab33abc82b2424e0702c39621a2b144ddd035a585a9cda2a0b210b53b92cae8f074de096468dca87bb6d0071a8aaab8")),
+("df_topk2_gaudi2.o",abi::pin("90f44fd35632e484f7dd21726d99d60445e0f754c1ac80ca64346124a58bc2e040ed2aa63c15180c7e3a31c3f4ee9ca7")),
+("df_walk_gaudi2.o",abi::pin("dd56b5d0630084a7b20f930fdf552900183a6b6e39ddef126b4990ea9ebc0f44f8dd87dac6b2a9e00865100694149951")),
+("direct_df_add_gaudi2.o",abi::pin("16d49ab0209ccb98965f7732fd15980c4c6d3b50bc68238f47372f47f5327671f83681b64b889e0bd1d24d9a91d90d3d")),
+("direct_df_cast_gaudi2.o",abi::pin("5540fba62054fd1f16cd7fb8cc03d27d6f343749d32861dbf925220a96903fa8b2a03fdb884beb786b6f47c099735e6f")),
+("direct_df_dvmap_gaudi2.o",abi::pin("8ce60d4fda3cacc86c493f3d6b2db3b58d94dcc0a49296387f9cda7f2e29ca36179bec1f69c4f4ae9f98b77fa4195313")),
+("direct_df_embed_gaudi2.o",abi::pin("f5e4497ecdbf9f854aba49249b7def6875f543492c9fe7e78d2572926c99baae5e7eb730140df400e3a7dccfb1ff794f")),
+("direct_df_fold_sum_gaudi2.o",abi::pin("d1799d9f281433d26f4f3ca1d7ffd7da0f91032c911f2b9246e6165d467d77e7d62e4b8d827ed98b1fab5d6eda828520")),
+("direct_df_mul_gaudi2.o",abi::pin("b6aabfe3c9ecaf8ebfa32402c4961d420252ca4c74b1f4ec4b34f5447bd631eb98f8421e606a32b1717f4992d1663cb9")),
+("direct_embed_gaudi2.o",abi::pin("bc27a1393a2b2d7051d00215e46c78b3c0e893919f002de0854bae302aed4a7ebbb9e7f97248201e361675fe9e9a317d")),
+("direct_q4_taps_gaudi2.o",abi::pin("46a3f3aa579ad711ef8a55717883251050e3a2e4f869bddc1d299d0e1cde9726f32b1972ee7e1feb0d89e7c3b06685ae")),
+("direct_rows_plan8_gaudi2.o",abi::pin("f9b28c31f41a5d339889c05352f9e6e6c4039baee34aeeefb330a4c77647d67f5d4698f16700f1f4d8e2027c0a3b3eae")),
+("direct_rows_plan_gaudi2.o",abi::pin("a0aca04e085280b1fbba07d82d218c608961645225ae08a70ed8216615e9ccda80856493b0b70ddcb0fdf766a945069c")),
+("direct_silu_gaudi2.o",abi::pin("22a0fb90dda7325eac362797a87549a84d97bf114720cea60118adac832b741ed73527abc9c6512e73d955ba8887e8e5")),
+("direct_wave_plan_gaudi2.o",abi::pin("95845a76afcba4641e4c2082e1824a3662bc0476002765ab42548c2cee2a0d69c914b6430d3e25a193da962ce749061f")),
+("ds_ctxr_gaudi2.o",abi::pin("67a4d8a838ad407ac1c6741f30ed712dac0c872aa554ae45701c56dc01faeda1ff76d4125ef914afba369c7da4c7420b")),
+("ds_softmax_gaudi2.o",abi::pin("97320d1ce18e2045de693cd0a7d6bc267f5a1fd855979c1074ca901fd8ee4bed0f356af5ac3c58a4bc304b33f678ed86")),
+("ds_softr_gaudi2.o",abi::pin("179969571b8e7e8b37cdb24c75c6bf9640278c038ca106d58b8a8e1c7cdd8e28192a3796492a1f1fbf04180ae33b8bcc")),
+("ga_argmax_gaudi2.o",abi::pin("4239fad17da1f63faa088212d7c8e70e0821a12220f489f53ea5de0197f3f788383791373426793d715f7f9e71870ac7")),
+("ga_rmsnorm_gaudi2.o",abi::pin("e7cdcda1e4e4f4e10512235a939cd204a83e28a9dbcd7a79ac88aa8305476d0ac884fbb3af7c0db25e74b8e9477c1161")),
+("gdn_f32r_gaudi2.o",abi::pin("8a82c40d7f92b99648dff28d657efe46e450a4b1091159017d6cb8c57ba182087481f647eec859729fbc28343befd19b")),
+("gdn_gate_gaudi2.o",abi::pin("6f544cadf9be6c74a00dc1f56e7a7f19dcf5aa6d22d6f870acbb21b85f6a60dd0b7733c17b90a00ec2816d4e3c758c03")),
+("gdn_postd_k16r2s_gaudi2.o",abi::pin("69f218cdde89803062c96b190494495d834f1bf3d51359956d730e72117da8acb4891d32fcf505c6788812d4fc166bcb")),
+("gdn_prepsd_k16r2_gaudi2.o",abi::pin("07d477acb8b40fd1c7e128605ab4accf178b8d0455fc7e0edc413b3de7eb948cf1d65d917476def7255609bcb71de7e4")),
+("hc_comb_norm_gaudi2.o",abi::pin("b8b924bc7c9f7449425cbdb21b3e839a5388713efda02fe553c154db20490619b8ec840874918bd66c252c7bc22145bf")),
+("hc_mix_gaudi2.o",abi::pin("74eb6291999772a2318a5744fd1935eb6c9d2293d264a2d9a3cd36ea37c53fd43a7fd2a19ca82d7c03d751582f9cd150")),
+("hc_norm_gaudi2.o",abi::pin("1e12d106dd238d94c42ac9c2eb84be1d89e7646e7cd9210c515b178b139f2c654529bd34f0ea3f9a9b9414dfe21b0b0d")),
+("moe_act_gaudi2.o",abi::pin("d5196a5458272b725ea8f970d58120f7abc07db47bb7d0e500c936a6afe622b203be848b3c19fd301cc3d87975ee811f")),
+("moe_mcomb_gaudi2.o",abi::pin("82720268f6f68894b58c7081af2c11ebfbf282be413f8ab9408ed7e20bd8d9b593ee2b08b0f8c4612844058f306fd465")),
+("moe_mgather_gaudi2.o",abi::pin("f895ad1cad77fb941a6c286c30519f5096d8e808caa7a57f134403d49b4a393ac10c44e1be6d7b23144b941920684d45")),
+("moe_routesg_gaudi2.o",abi::pin("607c92bfbc5205c66fad3b780253328825f5740cf94c3bda9a91f562d89f210c341ad40cc77c713bf011cd8fd726ec38")),
+("moe_wave_swiglu_gaudi2.o",abi::pin("f490163041f267ea3cd9bb6826a28a72ca685c5a0f9c2d1a2a2cfff47f06a1a12ca0bbb0857efbd8c36b23b710ee0486")),
+("ple_conv_gaudi2.o",abi::pin("420a65b3b8616e2a0bccba0620cbe3acb52dbcdb8587186986cd098a96945a19767acd0cef22cbc6295c521f73e323fd")),
+("ple_gate_gaudi2.o",abi::pin("eff13bcb965110e7ebd0db86b5760dff9e6f047466e8baac1a5a26f2f952043011c1bf4cef5854624a1d68520b0130f6")),
+("qsa_gather_gaudi2.o",abi::pin("a623d324db52d974fd99809fca86ea24a5b3a727005d6c84a5692d52a00b72ff40cd585b851d7b6047a359dde3e991b4")),
+("qsa_prep_gaudi2.o",abi::pin("75bcff449f9a8487c5eb6823abefc3ba359e476ec76d7bbb3bcdcd2575148eca3619fb46f2515dfff7a143ff6b0e9e7a")),
+("qsa_score_gaudi2.o",abi::pin("1696a72d95a419567cabd8a74a42dacde2a4e58bb70769f753f32ee83c077f51ebc223a3221c52974df4ce6abc81b165")),
+("qsa_selectb_gaudi2.o",abi::pin("10f92e20150c98c988c8752c6e6197846af6f52683fda81cd1442825e4f09af3c38ac7aacc83936aa735bfc6c6ed6b4d")),
+("qsa_sp_out_gaudi2.o",abi::pin("961747b6eb6d55ff62f9098bb49c8e50a119f0ba31251bed086c6005da892ae1244724d7a41694f49ad6b397404cfb5d")),
+("qsa_sp_softmax_gaudi2.o",abi::pin("3e0f641edc9e3b7618d6474eed70afe5b2ea58ea8add36687aefc22fc8c5f7277f1be290a726361ba370e52475bc30f0")),
+];
+
+pub(super) struct Placement {
+    members: Vec<&'static str>,
+    packed: KernelWindow,
+}
+
+// TODO(rusty-bends-overhaul): authentication is checked against the linked
+// image and the entry preserves the original grid, operands and lookup mode.
+pub(super) fn pack(ops: &[Work], auth: &Auth<'_>) -> Result<Vec<Placement>> {
+    let names = auth
+        .keys()
+        .copied()
+        .filter(|&s| !matches!(s, group::GROUP | group::COPY))
+        .collect::<Vec<_>>();
+    let kernels = names.iter().map(|n| &auth[n]).collect::<Vec<_>>();
+    let mut visits = vec![];
+    for op in ops {
+        if let Work::Kernel(p, _, _) = op {
+            if matches!(p.file, group::GROUP | group::COPY) {
+                continue;
+            }
+            let idx = names
+                .binary_search(&p.file)
+                .map_err(|_| "missing program")?;
+            if !REVIEWED.contains(&(p.file, p.spec.text_sha384)) {
+                return Err(format!("unreviewed text {}", p.file).into());
+            }
+            let n = p
+                .space
+                .grid
+                .into_iter()
+                .zip(p.space.box_size)
+                .try_fold(1u32, |w, (a, b)| {
+                    (b > 0 && a >= b)
+                        .then(|| w.checked_mul(a.div_ceil(b)))
+                        .flatten()
+                })
+                .ok_or("empty TPC grid")?;
+            if p.space.first_tpc != 0 || n > 24 {
+                return Err("worker range not covered".into());
+            }
+            visits.push((idx, n));
+        }
+    }
+    let mut result = vec![];
+    for (members, packed) in KernelWindow::pack(&kernels, &[&visits], WindowPacking::Mixed32)? {
+        result.push(Placement {
+            members: members.into_iter().map(|i| names[i]).collect(),
+            packed,
+        });
+    }
+    Ok(result)
+}
+
+pub(super) fn entries<'a>(
+    plan: &'a [Placement],
+    auth: &'a Auth<'a>,
+) -> Result<BTreeMap<&'static str, (usize, Authenticated<'a>)>> {
+    let mut shared = BTreeMap::new();
+    for (i, p) in plan.iter().enumerate() {
+        for &name in &p.members {
+            let k = &auth[name];
+            let entry = p.packed.entry(k)?;
+            if entry.small_vlm() != k.small_vlm() || shared.insert(name, (i, entry)).is_some() {
+                return Err("bad TPC window".into());
+            }
+        }
+    }
+    Ok(shared)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    #[ignore = "authenticates the release objects in GAUDIUM_KERNELS"]
+    fn packed_entry_accepts_the_measured_step_on_both_parities() {
+        let spec = crate::engine::qwen4::tests::spec_35b();
+        let r = std::env::var("GAUDIUM_KERNELS").unwrap();
+        let a = Arena::hbm(0x1001_6000_0000_0000, 90 << 30)
+            .unwrap()
+            .backing();
+        for t in [1, 2, 4, 8, 32] {
+            let p = RowsPlan::build(&spec, t).unwrap();
+            let lib = proof(&p, Path::new(&r)).unwrap();
+            let auth = lib
+                .authenticate(rows::Rows::new(t.min(8) as u32).unwrap())
+                .unwrap();
+            let model = a.subspan(0, p.layout.bytes()).unwrap();
+            let scratch = a.subspan(80 << 30, p.scratch_bytes).unwrap();
+            let id_lines = a.subspan(87 << 30, line_bytes(t)).unwrap();
+            let storage = a.subspan(88 << 30, ROUTES).unwrap();
+            let mut last = None;
+            for odd in [false, true] {
+                let mut seq = Bound {
+                    p: &p,
+                    b: p.bind(model, scratch).unwrap(),
+                    odd,
+                    id_lines,
+                }
+                .lower(storage)
+                .unwrap();
+                let plan = pack(&seq.ops, &auth).unwrap();
+                let map = entries(&plan, &auth).unwrap();
+                let members = plan.iter().map(|p| p.members.clone()).collect::<Vec<_>>();
+                if let Some(prev) = last.replace(members.clone()) {
+                    assert_eq!(prev, members)
+                }
+                eprintln!(
+                    "window t={t} odd={odd} grouped={}/{} windows={}",
+                    map.len(),
+                    auth.len(),
+                    plan.len()
+                );
+                assert!(map.len() > plan.len() + 8);
+                if let Some(Work::Kernel(p, _, _)) =
+                    seq.ops.iter_mut().find(|x| matches!(x, Work::Kernel(..)))
+                {
+                    p.spec.text_sha384[0] ^= 255;
+                }
+                assert!(pack(&seq.ops, &auth).is_err());
+            }
+        }
+    }
+}

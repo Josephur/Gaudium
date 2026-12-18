@@ -342,3 +342,5 @@ fn stream(
 
 #[cfg(test)]
 mod tests;
+
+pub(super) mod packed;

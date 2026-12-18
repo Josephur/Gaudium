@@ -514,3 +514,8 @@ mod tests {
         assert!(validate(&[0; ROW], &src.repeat(EXPERTS), &[0; EXPERTS * OUT]).is_err());
     }
 }
+
+mod draft;
+mod replay;
+mod rows;
+mod multi;

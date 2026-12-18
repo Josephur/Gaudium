@@ -1130,7 +1130,12 @@ Generate options:
                         observatory. With no taps, just verify the profile.
                         Without a profile, use stock NICs.
   --q4-direct <H6>      Experimental --generate or --serve on Linux x86-64. Qwen4 BF16,
-                        K=0 text, one lane, --max-ctx 4096 (3968 usable tokens).
+                        text, one lane, --max-ctx 4096 (3968 usable tokens). Default K=0.
+                        Greedy --generate also supports --spec dflash2 --draft-model DIR
+                        with --q4-direct-g2r1 reports and --q4-direct-plan token.
+                        DFlash2 picks K=1, 3 or 7 per step. Pin one with --draft-k.
+                        Use --compare-k0 to check IDs. DFlash2 requires prefix caching,
+                        NIC taps, captures and profiling to be disabled.
                         Greedy uses the card argmax. Positive temperatures use the
                         host sampler with --seed, --top-k, --top-p and --min-p.
                         Requires gaudi-card, verified H6 and the Compact MME SCAL patch.

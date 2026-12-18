@@ -1231,7 +1231,7 @@ impl DFlash2 {
     }
 
     /// Device bytes of one drafter weight tensor.
-    fn pack(&self, name: &str, lmax: u64) -> Result<Cow<'_, [u8]>, String> {
+    pub(crate) fn pack(&self, name: &str, lmax: u64) -> Result<Cow<'_, [u8]>, String> {
         let c = &self.cfg;
         let (hid, inter, vocab) = (c.hidden, c.intermediate, c.vocab);
         let raw = |n: &str, shape: &[u64]| self.need(n, shape);
@@ -1367,18 +1367,45 @@ impl DFlash2 {
         if self.cfg.nvd == 0 {
             return Ok(());
         }
-        let ids = super::mtp::draft_vocab_ids(spec, self.cfg.nvd);
+        let rows = self.draft_vocab_rows(spec, full)?;
+        dev.upload_h2d_chunked(&rows, addr[DV_HEAD], stage)
+            .map_err(|e| format!("upload {DV_HEAD}: {e}"))?;
+        dev.upload_h2d_chunked(&self.draft_vocab_table(spec), addr[DV_IDS], stage)
+            .map_err(|e| format!("upload {DV_IDS}: {e}"))
+    }
+
+    /// Host bytes of [`DV_HEAD`]: the draft vocabulary's rows of the BF16 readout matrix `full`
+    /// (`[vocab, hidden]`), in the order of [`super::mtp::draft_vocab_ids`].
+    pub(crate) fn draft_vocab_rows(
+        &self,
+        spec: &ModelSpec,
+        full: &[u8],
+    ) -> Result<Vec<u8>, String> {
         let row = (spec.hidden * 2) as usize;
+        if full.len() as u64 != spec.vocab * spec.hidden * 2 {
+            return Err(format!(
+                "draft vocabulary: the readout matrix has {} bytes, a BF16 [{}, {}] has {}",
+                full.len(),
+                spec.vocab,
+                spec.hidden,
+                spec.vocab * spec.hidden * 2
+            ));
+        }
+        let ids = super::mtp::draft_vocab_ids(spec, self.cfg.nvd);
         let mut rows = Vec::with_capacity(ids.len() * row);
         for &id in &ids {
             let o = id as usize * row;
             rows.extend_from_slice(&full[o..o + row]);
         }
-        dev.upload_h2d_chunked(&rows, addr[DV_HEAD], stage)
-            .map_err(|e| format!("upload {DV_HEAD}: {e}"))?;
-        let idb: Vec<u8> = ids.iter().flat_map(|i| i.to_le_bytes()).collect();
-        dev.upload_h2d_chunked(&idb, addr[DV_IDS], stage)
-            .map_err(|e| format!("upload {DV_IDS}: {e}"))
+        Ok(rows)
+    }
+
+    /// Host bytes of [`DV_IDS`]: the token id of every row of the draft vocabulary.
+    pub(crate) fn draft_vocab_table(&self, spec: &ModelSpec) -> Vec<u8> {
+        super::mtp::draft_vocab_ids(spec, self.cfg.nvd)
+            .iter()
+            .flat_map(|i| i.to_le_bytes())
+            .collect()
     }
 
     /// After the seal: uploads the drafter weights and prepares its launches.
@@ -1592,6 +1619,15 @@ impl DFlash2 {
         }
         cur.ctx_floor = std::mem::replace(&mut self.ctx_floor, next.ctx_floor);
         next.ctx_floor = -1;
+    }
+
+    /// A drafter over tensors held in memory, for host tests of its packing.
+    #[cfg(test)]
+    pub(crate) fn for_test_store(cfg: DFlash2Cfg, store: SafetensorsStore) -> Self {
+        Self {
+            store: Some(store),
+            ..Self::for_test_pool(cfg, BTreeMap::new(), -1)
+        }
     }
 
     #[cfg(test)]
