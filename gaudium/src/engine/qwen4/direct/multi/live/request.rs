@@ -196,15 +196,15 @@ impl Resident<'_, '_> {
         if !report.generated_tokens.is_empty() {
             s.live.first_token(Some(report.ttft_ms), 1);
         }
-        while !budget.is_exhausted() && !report.stopped_by_eos && !report.stopped_by_cancel {
-            if cancelled() {
-                report.stopped_by_cancel = true;
-                break;
-            }
+        let prepare = |s: &mut Session<'_, '_>,
+                       lane: &Lane,
+                       next: &mut Vec<i32>,
+                       report: &GenReport,
+                       remaining: u64|
+         -> Result<()> {
             let max = width(k, lane.pos);
             let t = if adaptive && max > 1 {
-                self.draft
-                    .choose(s, lane.prev, budget.remaining().try_into()?)?
+                self.draft.choose(s, lane.prev, remaining.try_into()?)?
             } else {
                 max
             };
@@ -222,11 +222,27 @@ impl Resident<'_, '_> {
             {
                 return Err("invalid DFlash2 anchor or cursor".into());
             }
-            let block = &next[..t];
-            if let Some(host) = remote.filter(|_| t > 1) {
-                host.preview(&block.iter().map(|&id| id as u32).collect::<Vec<_>>())?;
+            next.truncate(t);
+            Ok(())
+        };
+        let mut ready = None;
+        while !budget.is_exhausted() && !report.stopped_by_eos && !report.stopped_by_cancel {
+            if cancelled() {
+                report.stopped_by_cancel = true;
+                break;
             }
-            let r = s.step(&lane, block)?;
+            let r = match ready.take() {
+                Some(verified) => verified,
+                None => {
+                    prepare(s, &lane, &mut next, &report, budget.remaining())?;
+                    if let Some(host) = remote.filter(|_| next.len() > 1) {
+                        host.preview(&next.iter().map(|&id| id as u32).collect::<Vec<_>>())?;
+                    }
+                    s.step(&lane, &next)?
+                }
+            };
+            let block = next.as_slice();
+            let t = block.len();
             if r.count == 0 || r.count > t || r.tokens[..r.count - 1] != block[1..r.count] {
                 return Err("invalid DFlash2 verify prefix".into());
             }
@@ -266,34 +282,62 @@ impl Resident<'_, '_> {
                     *v += 1;
                 }
             }
-            if let Some(tap) = taps.as_deref_mut() {
-                tap.step(s, lane.pos, t, n)?;
-                tap.commit(s, start, lane.pos, t, n)?;
-            }
-            if let Some(host) = remote {
-                let begin = report.generated_tokens.len() - n;
-                report.stopped_by_cancel |= host.block(
-                    &report.generated_tokens[begin..],
-                    (t - 1) as u64,
-                    params.insight.as_ref(),
-                )?;
-            }
-            s.live.step(n as u64, (t - 1) as u64, (n - 1) as u64);
-            if report.stopped_by_cancel || report.stopped_by_eos || budget.is_exhausted() {
-                break;
-            }
-            if cancelled() {
-                report.stopped_by_cancel = true;
-                break;
-            }
-            // Every emitted row will index the next request-local state.
-            let proposed = if width(k, lane.pos + n) > 1 {
-                self.draft.propose(s, &lane, &r, n, false, false)?
+            let last = report.stopped_by_cancel || report.stopped_by_eos || budget.is_exhausted();
+            let ids = &report.generated_tokens[report.generated_tokens.len() - n..];
+            let drafted = (t - 1) as u64;
+            let insight = params.insight.as_ref();
+            let work = if let Some(tap) = taps.as_deref_mut() {
+                tap.step(s, lane.pos, t, n, start, !last && remote.is_some())?
             } else {
-                Vec::new()
+                None
             };
-            lane.advance(block, n)?;
-            next = proposed;
+            s.live.step(n as u64, drafted, (n - 1) as u64);
+            let advance = |s: &mut Session<'_, '_>, lane: &mut Lane| -> Result<Vec<i32>> {
+                let proposed = if width(k, lane.pos + n) > 1 {
+                    self.draft.propose(s, lane, &r, n, false, false)?
+                } else {
+                    Vec::new()
+                };
+                lane.advance(block, n)?;
+                Ok(proposed)
+            };
+            if let Some(pending) = work {
+                let host = remote.ok_or("missing readout owner")?;
+                let computed =
+                    host.while_delivering(pending, ids, drafted, insight, |preview| {
+                        let mut inputs = advance(s, &mut lane)?;
+                        prepare(s, &lane, &mut inputs, &report, budget.remaining())?;
+                        if inputs.len() > 1 {
+                            // A dropped receiver means the parent stopped.
+                            if preview
+                                .send(inputs.iter().map(|&i| i as u32).collect())
+                                .is_err()
+                            {
+                                return Ok(None);
+                            }
+                        }
+                        let verified = s.step(&lane, &inputs)?;
+                        Ok(Some((inputs, verified)))
+                    })?;
+                let Some((inputs, verified)) = computed.flatten() else {
+                    report.stopped_by_cancel = true;
+                    break;
+                };
+                next = inputs;
+                ready = Some(verified);
+            } else {
+                if let Some(host) = remote {
+                    report.stopped_by_cancel |= host.block(ids, drafted, insight)?;
+                }
+                if last || report.stopped_by_cancel {
+                    break;
+                }
+                if cancelled() {
+                    report.stopped_by_cancel = true;
+                    break;
+                }
+                next = advance(s, &mut lane)?;
+            }
         }
         let steps = report.launches as f64;
         let count = report.generated_tokens.len().saturating_sub(1);

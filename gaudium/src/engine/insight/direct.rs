@@ -1,10 +1,10 @@
 //! Radar, Mind Reader and the optional observer share one leased DAG owner.
 //!
 //! Every view is a named, drained tensor of the current step. A producer
-//! must preserve it until step() returns, including the complete accepted
-//! KV prefix. The firmware owns the reductions. The host stages query
-//! and hidden rows, while the NIC reads the live HBM keys in place. The
-//! observer samples retained HBM asynchronously and drains at request end.
+//! preserves the planes and the committed KV prefix through staging.
+//! The NIC reads live keys and reduces the staged query in that interval.
+//! Afterwards the probe reader owns a separate copy of the hidden rows.
+//! The observer samples retained HBM asynchronously and drains at request end.
 pub(crate) mod profile;
 pub(crate) mod observer;
 pub(crate) use profile::VerifiedArcs;
@@ -376,6 +376,47 @@ impl Workspace {
     }
 }
 
+struct Staged {
+    frames: Vec<Item>,
+    probe: Option<(u64, Vec<u32>)>,
+    base: u64,
+    gen_from: u64,
+    gen_to: u64,
+    valid: u64,
+}
+
+/// A single NIC slot, pinned until completion. This handle has no session
+/// or access to mutable model state. Nothing is enqueued by moving it.
+#[must_use = "settle the readout before publishing its tokens"]
+pub(crate) struct Delivery<'a> {
+    owner: &'a mut DirectTaps,
+    lane: usize,
+    staged: Option<Staged>,
+}
+
+impl Delivery<'_> {
+    pub(crate) fn probes(&self) -> bool {
+        self.staged.as_ref().is_some_and(|s| s.probe.is_some())
+    }
+
+    pub(crate) fn observer(&mut self) -> Option<&mut observer::Observer> {
+        self.owner.observer.as_mut()
+    }
+
+    pub(crate) fn finish(mut self) -> Result<(), String> {
+        self.settle()
+    }
+
+    pub(crate) fn settle(&mut self) -> Result<(), String> {
+        if let Some(staged) = self.staged.take() {
+            if let Err(why) = self.owner.publish(self.lane, staged) {
+                return Err(self.owner.retire(self.lane, why));
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct DirectTaps {
     radar: Option<(DirectLink, RadarGeometry)>,
     probes: Option<(DirectLink, ProbeSetup, Arc<ProbeSet>)>,
@@ -461,26 +502,39 @@ impl DirectTaps {
         session: &mut DagSession,
         step: DirectStep<'_>,
     ) -> Result<(), String> {
+        self.stage(session, step)?.finish()
+    }
+
+    fn retire(&mut self, lane: usize, why: String) -> String {
+        self.failed = true;
+        if let Some(tap) = self.lanes.get(lane).and_then(|l| l.tap.as_ref()) {
+            tap.no_readout(&why);
+        }
+        why
+    }
+
+    // TODO(rusty-bends-overhaul): all reads of the key cache and query
+    // are acknowledged before returning. The borrowed owner prevents a
+    // second staging write until the probe reader has settled or retired.
+    pub(crate) fn stage(
+        &mut self,
+        session: &mut DagSession,
+        step: DirectStep<'_>,
+    ) -> Result<Delivery<'_>, String> {
         if self.failed {
             return Err("Direct NIC taps retired after failure".into());
         }
         let lane = step.lane;
-        let result = self.collect(session, step);
-        if let Err(why) = &result {
-            self.failed = true;
-            if let Some(tap) = self.lanes.get(lane).and_then(|l| l.tap.as_ref()) {
-                tap.no_readout(why);
-            }
-        }
-        result
+        let staged = self.collect(session, step).map_err(|why| self.retire(lane, why))?;
+        Ok(Delivery { owner: self, lane, staged })
     }
 
-    fn collect(&mut self, session: &mut DagSession, s: DirectStep<'_>) -> Result<(), String> {
+    fn collect(&mut self, session: &mut DagSession, s: DirectStep<'_>) -> Result<Option<Staged>, String> {
         let lane = self
             .lanes
             .get_mut(s.lane)
             .ok_or("invalid Direct NIC lane")?;
-        let Some(tap) = &lane.tap else { return Ok(()) };
+        let Some(tap) = &lane.tap else { return Ok(None) };
         validate_rows(s.trows, s.rows, lane.valid, s.valid, self.max_ctx)?;
         check_plane(s.query, self.layout.query_row, s.trows, &self.keys)?;
         check_plane(s.hidden, self.layout.hidden_row, s.trows, &self.keys)?;
@@ -546,11 +600,24 @@ impl DirectTaps {
                 }));
             }
         }
-        if let (Some((link, setup, set)), Some(hidden)) = (&mut self.probes, s.hidden) {
+        let probe = if let (Some(_), Some(hidden)) = (&self.probes, s.hidden) {
             let addr = self.workspace.as_ref().ok_or("missing Direct NIC workspace")?.stage(session, hidden)?;
-            let (raw, ack) = setup.step(&mut link.0, addr, self.layout.hidden_row, s.rows)?;
-            let values = products(set, raw, s.rows.len())?;
-            pending.push(Item::Probes(ProbeFrame {
+            Some((addr, s.rows.to_vec()))
+        } else {
+            None
+        };
+        Ok(Some(Staged { frames: pending, probe, base, gen_from, gen_to, valid: s.valid }))
+    }
+
+    fn publish(&mut self, index: usize, staged: Staged) -> Result<(), String> {
+        let lane = &mut self.lanes[index];
+        let tap = lane.tap.as_ref().ok_or("missing staged Direct tap")?;
+        let Staged { mut frames, probe, base, gen_from, gen_to, valid } = staged;
+        if let Some((addr, rows)) = probe {
+            let (link, setup, set) = self.probes.as_mut().ok_or("missing staged Direct probes")?;
+            let (raw, ack) = setup.step(&mut link.0, addr, self.layout.hidden_row, &rows)?;
+            let values = products(set, raw, rows.len())?;
+            frames.push(Item::Probes(ProbeFrame {
                 step: lane.step,
                 base,
                 gen_from,
@@ -558,11 +625,11 @@ impl DirectTaps {
                 core_us: core_us(ack.value)?,
             }));
         }
-        for frame in pending {
+        for frame in frames {
             tap.push(frame);
         }
         lane.emitted = gen_to - base;
-        lane.valid = s.valid;
+        lane.valid = valid;
         lane.step += 1;
         Ok(())
     }
