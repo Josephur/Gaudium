@@ -222,6 +222,8 @@ fn words(data: &[u8]) -> Result<Vec<i32>> {
 struct Reply {
     tokens: Vec<i32>,
     count: usize,
+    /// The chosen prefix differs from the greedy tokens still on the device.
+    repicked: bool,
 }
 struct Lane {
     pos: usize,
@@ -338,7 +340,11 @@ impl Session<'_, '_> {
             stats.upload += uploaded - prepared;
             stats.readout += readback.elapsed();
         }
-        Ok(Reply { tokens, count })
+        Ok(Reply {
+            tokens,
+            count,
+            repicked: false,
+        })
     }
 }
 

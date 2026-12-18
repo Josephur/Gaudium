@@ -89,8 +89,8 @@ pub(super) fn admit_for(
     base.spec_k = None;
     let budget = step::admit(prompt, &base)?;
     if remote {
-        // TODO(rusty-bends-overhaul): only the parent may pick from a row.
-        // It uses the one-row replay continuation and never speculative rows.
+        // TODO(rusty-bends-overhaul): the parent owns the sampling parameters.
+        // A worker receives a width and asks for one target pick per committed row.
         if p.force_draft_k.is_some() || p.k0_plain || (p.non_speculative && p.spec_k.is_some()) {
             return Err("incompatible DFlash2 worker controls".into());
         }
@@ -188,9 +188,6 @@ pub(super) fn run(
                 cfg.max_k(),
                 remote.is_some(),
             )?;
-            if k != 0 && remote.is_some_and(|r| r.needs_row()) {
-                return Err("host pick requires Direct K=0".into());
-            }
             let done = owner.generate(
                 &request.prompt,
                 &request.params,
