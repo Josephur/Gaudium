@@ -1,0 +1,377 @@
+//! Firmware selection must fail before opening a device. These process tests
+//! intentionally use no model, driver, firmware or hardware.
+
+use std::process::Command;
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn comparison_servers_reject_incompatible_options_before_model_or_card_access() {
+    let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+        .args([
+            "--mme-firmware",
+            "missing",
+            "--serve",
+            "--q4-direct",
+            "missing",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("without global runtime options"));
+
+    for (args, message) in [
+        (
+            vec!["--q4-direct", "x", "--q4-step-prefill"],
+            "does not support --q4-step-prefill",
+        ),
+        (
+            vec!["--q4-step-prefill", "--q4-step-prefill"],
+            "duplicate --q4-step-prefill",
+        ),
+        (
+            vec!["--q4-step-prefill", "--parallel", "2"],
+            "one lane",
+        ),
+        (
+            vec!["--q4-step-prefill", "--max-ctx", "8192"],
+            "context 4096",
+        ),
+        (
+            vec!["--q4-step-prefill", "--draft-model", "test=mtp"],
+            "does not support --draft-model",
+        ),
+        (
+            vec!["--q4-step-prefill", "--precision", "test=fp8"],
+            "requires BF16",
+        ),
+        (
+            vec!["--q4-step-prefill", "--model", "other=elsewhere"],
+            "requires one Qwen4",
+        ),
+        (
+            vec!["--q4-step-prefill"],
+            "requires --mme-firmware and --mme-buckets-v2",
+        ),
+        (
+            vec!["--q4-direct-nic", "/unused"],
+            "server options require --q4-direct",
+        ),
+        (
+            vec!["--q4-direct-plan", "token"],
+            "server options require --q4-direct",
+        ),
+        (
+            vec!["--q4-direct", "x", "--q4-direct", "x"],
+            "duplicate --q4-direct",
+        ),
+        (
+            vec!["--q4-direct", "x", "--draft-model", "test=none"],
+            "does not support --draft-model",
+        ),
+        (vec!["--q4-direct", "x", "--parallel", "2"], "one lane"),
+        (
+            vec!["--q4-direct", "x", "--max-ctx", "8192"],
+            "context 4096",
+        ),
+        (
+            vec!["--q4-direct", "x", "--precision", "test=fp8"],
+            "requires BF16",
+        ),
+        (
+            vec!["--q4-direct", "x", "--model", "other=elsewhere"],
+            "requires one Qwen4",
+        ),
+        (
+            vec!["--q4-direct", "x", "--mock-engine"],
+            "does not support --mock-engine",
+        ),
+        (
+            vec!["--q4-direct", "x", "--q4-direct-plan", "token"],
+            "needs --q4-direct-g2r1 reports",
+        ),
+        (vec!["--q4-direct", "absent-h6"], "needs an H6 file"),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+            .args([
+                "--serve",
+                "--model",
+                "test=absent",
+                "--kernels",
+                "absent",
+                "--max-ctx",
+                "4096",
+            ])
+            .args(&args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && stderr.contains(message),
+            "{args:?} {stderr}"
+        );
+    }
+}
+
+#[test]
+fn debug_search_path_cannot_override_a_staged_mme_image() {
+    for path in ["", "alternate-images"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+            .env("HABANA_SCAL_DEBUG_BIN_PATH", path)
+            .args([
+                "--mme-firmware",
+                "missing-image",
+                "--inspect-model",
+                "missing-model",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("unset HABANA_SCAL_DEBUG_BIN_PATH"),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn buckets_cannot_silently_use_stock_firmware() {
+    let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+        .args(["--mme-buckets-v2", "--inspect-model", "missing-model"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--mme-buckets-v2 requires --mme-firmware"),
+        "{stderr}"
+    );
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn direct_nic_discovery_is_explicit_and_cannot_start_via_wave() {
+    for (args, message) in [
+        (
+            vec!["--q4-nic-profile", "probe", "dir"],
+            "see --help for --q4-nic-profile",
+        ),
+        (
+            vec!["--generate", "--q4-direct-nic", "relative"],
+            "--q4-direct-nic requires one absolute deployment directory",
+        ),
+        (
+            vec![
+                "--generate",
+                "--model",
+                "missing-model",
+                "--kernels",
+                "missing-kernels",
+                "--prompt",
+                "test",
+                "--q4-direct-nic",
+                "/unused",
+            ],
+            "--q4-direct-nic requires --q4-direct",
+        ),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && stderr.contains(message),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn direct_active_taps_need_a_private_profile_and_refuse_wave_controls() {
+    for mode in ["--serve", "--generate"] {
+        for (front, expected) in [
+            (
+                vec!["--context-radar"],
+                "Direct NIC taps require --q4-direct-nic",
+            ),
+            (
+                vec!["--mind-reader", "missing"],
+                "Direct NIC taps require --q4-direct-nic",
+            ),
+            (
+                vec!["--context-radar", "--nic-firmware", "missing"],
+                "without global runtime options",
+            ),
+            (
+                vec!["--no-comm-layer", "--context-radar"],
+                "without global runtime options",
+            ),
+            (vec!["--steer", "missing"], "without global runtime options"),
+        ] {
+            let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+                .args(&front)
+                .args([mode, "--q4-direct", "missing"])
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(2));
+            assert!(stderr.contains(expected), "{front:?} {mode}: {stderr}");
+        }
+    }
+}
+
+#[test]
+fn wave_prompt_and_system_values_are_not_direct_selectors() {
+    for flag in ["--prompt", "--system"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+            .args([
+                "--no-comm-layer",
+                "--generate",
+                flag,
+                "--q4-direct",
+                "--invalid-test-argument",
+            ])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("unknown argument '--invalid-test-argument'"),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn direct_radar_passes_only_the_serving_and_generation_tap_options() {
+    let binary = env!("CARGO_BIN_EXE_gaudium");
+    let profile = std::env::current_dir().unwrap();
+    for (mode, args, expected) in [
+        (
+            "--serve",
+            vec![
+                "--model",
+                "q4=missing",
+                "--precision",
+                "q4=bf16",
+                "--no-vision",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "8099",
+            ],
+            "needs an H6 file",
+        ),
+        (
+            "--generate",
+            vec![
+                "--model",
+                "missing-q4-nic-test",
+                "--precision",
+                "bf16",
+                "--chat",
+                "--no-think",
+                "--temperature",
+                "0",
+                "--seed",
+                "0",
+                "--max-new",
+                "16",
+                "--prompt",
+                "synthetic",
+                "--dump-tokens",
+            ],
+            "missing-q4-nic-test has no tokenizer",
+        ),
+    ] {
+        let out = Command::new(binary)
+            .args([
+                "--context-radar",
+                "--context-radar-layer",
+                "31",
+                mode,
+                "--q4-direct-g2r1",
+                "reports",
+                "--q4-direct-plan",
+                "token",
+                "--q4-direct-nic",
+            ])
+            .arg(&profile)
+            .args(["--kernels", "missing", "--max-ctx", "4096"])
+            .args(args)
+            .args(["--q4-direct", "absent-h6"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && stderr.contains(expected),
+            "{mode}: {stderr}"
+        );
+    }
+
+    let out = Command::new(binary)
+        .args([
+            "--no-comm-layer",
+            "--model",
+            "missing",
+            "--generate",
+            "--q4-direct",
+            "missing",
+            "--kernels",
+            "missing",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("requires --generate first"), "{stderr}");
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn explicit_alias_accepts_wave_settings_and_refuses_bad_selections_before_open() {
+    let profile = std::env::current_dir().unwrap();
+    for flags in [["--ghost-drafts", "--serve"], ["--serve", "--ghost-drafts"]] {
+        for (ids, why) in [
+            (vec!["q4-direct"], "needs an H6 file"),
+            (vec!["missing"], "unknown or repeated"),
+            (vec!["q4-direct", "q4-direct"], "unknown or repeated"),
+            (vec!["wave", "q4-direct"], "alongside at least one Wave model"),
+        ] {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_gaudium"));
+            command
+                .args(["--no-comm-layer", "--context-radar"])
+                .args(flags)
+                .args([
+                    "--model", "wave=missing", "--model", "q4-direct=missing",
+                    "--parallel", "2", "--max-ctx", "262144", "--prepare-recipes", "idle",
+                    "--lazy", "--model-ctx", "q4-direct=4096", "--parallel", "q4-direct=1",
+                    "--model-vision", "q4-direct=off", "--precision", "q4-direct=bf16",
+                    "--q4-direct-g2r1", "reports", "--q4-direct-plan", "token", "--q4-direct-nic",
+                ])
+                .arg(&profile);
+            for id in ids {
+                command.args(["--q4-direct-model", id]);
+            }
+            let out = command
+                .args(["--kernels", "missing", "--q4-direct", "missing-h6-alias-test"])
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success() && stderr.contains(why), "{stderr}");
+        }
+    }
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn a_worker_never_starts_with_ordinary_standard_input() {
+    let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+        .arg("--q4-direct-worker")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Direct worker:"));
+}

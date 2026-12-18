@@ -6,6 +6,11 @@ API, the live event stream the Web UI draws from, and the Web UI itself (`ui.md`
 `gaudium --help` (copied in `reference.md`). This page describes what goes over the wire; the code is in
 `gaudium/src/server/`.
 
+For the experimental [Direct-SCAL server](g2cfirm.md#serving-qwen4-text),
+use one BF16 Qwen4-35B-A3B checkpoint. Clients share one generation lane
+under an external card lease. The ordinary server still supports multiple
+models, drafters, media and active NIC services.
+
 ## 1. Requests, the API key and errors
 
 - One request per connection (`Connection: close`); bodies are JSON unless stated. `OPTIONS` gets `204`
@@ -79,9 +84,32 @@ waits in the card's turn queue while the server parks the resident model and loa
 or a PDF, inline, as a Files API `file_id`, or by URL through the MCP proxy's outbound rules). A PDF is
 reduced to its text layer (`server/documents.rs`).
 
-**Audio:** no served engine takes audio input yet, so an `input_audio` (or `audio`, `audio_url`) part is
-refused with a 400, and `/props` `modalities.audio` is false. The Web UI converts a clip to 16 kHz mono
-16-bit WAV before it sends it, for a model that offers audio.
+On Qwen4-MoE, a request with penalties, `logit_bias`, structured output, strict tools
+or `logprobs` runs at K = 0. Other lanes can keep using their drafter. Each request
+has its own generated-token counts and grammar. A masked request scores the adjusted
+logits, including the first token. Asking only for log probabilities preserves the
+sampler's chosen token. If a mask leaves no valid continuation, the request ends
+with an error and its lane is released. The batched K = 0 recipe reserves one BF16
+vocabulary row per slot and copies only requested rows back to the host.
+
+**Audio.** Check `modalities.audio` in `/props` before sending a clip. The
+[Gemma 4 audio guide](gemma4-audio.md) covers WAV input on E2B, E4B and
+12B with the image path loaded. The Web UI sends 16 kHz mono 16-bit WAV. Set
+`--audio-max-tokens 0` to turn off audio input. An unsupported audio request
+receives HTTP 400.
+
+**Compressed media.** Prompt counting and admission inspect image and
+video sizes without opening a compute device. CPU images, animations and
+frame lists can be prepared while waiting for the card. An MP4 video
+requires a supported model and the hardware decoder. With `--vdec auto`,
+JPEG stays on the CPU. `--vdec gaudi2` also permits hardware decode of
+eligible baseline JPEGs.
+
+The decoder borrows the resident model's Synapse device under the same
+lock used for inference and release. The server checks that the decoded
+inputs still have the admitted prompt IDs and tower dimensions. With
+`--parallel`, the request returns its decode turn before joining the
+model's lanes. Direct-SCAL serving is text-only.
 
 Defaults come from the model's `generation_config.json`. With no `seed` a sampled request takes one from
 the clock; the reply's `gaudium.sampling.seed` names it, so a run can be repeated. A request that names
@@ -186,6 +214,10 @@ counts the same launches as the digits),
 `tool_calls`, `ignored` (section 1) and `sampling` (`greedy`, `temperature`, `top_k`, `top_p`, `min_p`,
 `seed`; `seed` is `null` for a greedy request). Further sections appear when they apply: 7.5 to 7.9.
 
+When a thinking budget forces a close, the stream carries the launch and draft totals over
+to the answer. The reply token count includes the forced marker and the first token of the
+resumed run. Neither is a decode launch, so the final object omits `aseq` for a forced cut.
+
 ### 7.3 Greedy and sampled requests
 
 A request is greedy when its temperature is 0 (or `top_k` 1). Every default method is token-identical to
@@ -206,6 +238,19 @@ whether the request samples:
 | `<K>`, `adaptive` | the model's own MTP head, chain of K drafts or adaptive K |
 | `T<tree>` | MTP draft tree (`--tree`) |
 | `<kind>:<K,...>` | another drafter kind with its widths |
+
+Qwen4 DFlash2 uses `df-ap` for adaptive greedy decoding and `0` for sampling.
+When `--mme-buckets-v2` is active, the server limits the automatic draft widths
+to the [Wave row budget](g2cfirm.md#wave-mme-and-nic) for the configured lane count.
+With BF16 experts and `--parallel 16`, a three-token draft uses four rows
+per lane, filling all 64 rows when all sixteen lanes are active.
+
+Under `--serve`, `--draft-k` sets the widths of DSpine drafters. Omit it
+when serving only MTP, DFlash2 or assistant models. Both startup and
+`--serve --build-cache` reject a width list if no served model uses DSpine.
+On a mixed server the other drafters keep their engine defaults. To compare
+explicit MTP widths on a model that supports them, use
+`--generate --spec mtp --draft-k` with `--compare-k0`.
 
 The `hello` event names the labels the resident model runs (`methods.greedy`, `methods.sampled`,
 `methods.loaded`) and those that only run greedy (`methods.greedy_only`); each model entry's `meta`
@@ -293,6 +338,10 @@ separate, opt-in engine feature: it ends a request with an error, and can nudge 
 
 ## 8. Models and the engine
 
+- `GET /slots` reports weight precision in `precision`. Generation models with full attention
+  also report the trunk cache format in `kv_cache` (`bf16`, `fp8` or `k8v4`). Check `loaded`
+  to distinguish the resident engine from a planned configuration. For `k8v4` the model
+  description shows `FP8 K / INT4 V` in `precision.kv`.
 - `GET /v1/models` lists every served model in both list shapes at once (`object: "list"` with
   `data[]`, and `has_more` / `first_id` / `last_id` of the Messages shape; `limit`, `after_id`,
   `before_id` page it). Each entry carries `id`, `object`, `type`, `created`, `created_at`,
@@ -363,6 +412,14 @@ handles unnamed events never sees it, and a client that listens for it can tell 
 `GET /gaudium/live` answers the latest snapshot (the last `hello`, `engine`, `request` and `live`) in one
 object, for a client that polls instead. `GET /models/sse` sends the model list (as `GET /v1/models`) on
 connect and again whenever it changes.
+
+For concurrent requests the live rates cover the reporting lane's completed
+decode launches over the last five seconds, including a launch that spans
+the boundary. The first token comes from prefill. A forced thinking-budget
+cut and a second prefill interrupt that window, so its rates are then null.
+The final event carries the engine's actual method and whole-request
+`decode_tok_s_run` when decode was timed. The card profile can include
+work for other lanes in the same launch.
 
 The Web UI is the main reader of this protocol: its readout (the live strip, the card state, the model
 panel, the X-ray view) is drawn from these events (`ui.md`).

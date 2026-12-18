@@ -3407,6 +3407,14 @@ impl Gemma4Engine {
             dev.zero_hbm_chunked(addr, bytes, &stage_zero)
                 .map_err(|e| format!("zero K/V state: {e}"))?;
         }
+        // The first DFlash block uses the single-request graph even with multiple lanes.
+        // TODO(rusty-bends-overhaul): zero each block's planned extent before its first partial write.
+        for (name, &bytes) in &plan.step_acts {
+            if spec::dflash::is_block_cache(name) {
+                dev.zero_hbm_chunked(step_act_addr[name], bytes, &stage_zero)
+                    .map_err(|e| format!("zero drafter block cache {name}: {e}"))?;
+            }
+        }
         if let Some(rt) = lane_rt.as_ref() {
             rt.zero_inactive(&dev, &stage_zero)?;
         }
@@ -3703,6 +3711,10 @@ impl Gemma4Engine {
             tree: None,
             drafter_matrix: None,
         })
+    }
+
+    pub(super) fn synapse_device_id(&self) -> u32 {
+        self.dev.device_id()
     }
 
     /// Exact HBM ledger bytes `[weights, global K/V caches, sliding rings, scratch, workspace]`.

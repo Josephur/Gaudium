@@ -269,6 +269,20 @@ pub fn pick_masked(
     seq_pos: u32,
     mask: Option<&crate::grammar::constraint::Mask>,
 ) -> Result<i32, String> {
+    pick_masked_at(p, st, logits, dev, seq_pos, seq_pos, mask)
+}
+
+/// Some samplers key the random stream by the input row that predicts a
+/// token. The ledger always counts up to the output token's sequence index.
+pub(crate) fn pick_masked_at(
+    p: &Penalties,
+    st: &PenaltyState,
+    logits: &mut [u16],
+    dev: &DevSampleParams,
+    seq_pos: u32,
+    noise_pos: u32,
+    mask: Option<&crate::grammar::constraint::Mask>,
+) -> Result<i32, String> {
     // the request's ids, bounded again by the row actually read back
     let vocab = verified::pen_emit_vocab(logits.len() as u64, p.vocab);
     if !verified::pen_counts_match(st.total, seq_pos as u64, st.prompt_len) {
@@ -295,7 +309,7 @@ pub fn pick_masked(
             "the penalised logits row holds a non-finite value at token {i} (sequence index {seq_pos}): the penalties overflowed or the row was not finite"
         ));
     }
-    let tok = sample_row(logits, dev, 0, seq_pos, true).token;
+    let tok = sample_row(logits, dev, 0, noise_pos, true).token;
     let class = match logits.get(tok as usize) {
         // a -inf pick is the sampler's fallback over a row with nothing left to pick
         Some(&BF16_NEG_INF) | None => PenBias::PbBan,

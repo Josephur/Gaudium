@@ -2,6 +2,41 @@ use super::*;
 use crate::engine::qwen4::{direct::planner::DecodePlan, tests::spec_35b};
 
 #[test]
+fn step_prefill_requires_one_persistent_final_row_in_the_wave_plan() -> Result<()> {
+    use crate::engine::qwen4::{EngineConfig, Q4LoadGraphs, Q4LoadMode};
+    let spec = spec_35b();
+    let mut graphs = Q4LoadGraphs::build(
+        &spec,
+        &[2],
+        Some((&[2], 2048)),
+        64,
+        4096,
+        1,
+        true,
+        false,
+        false,
+        false,
+        true,
+        Q4LoadMode::Plain,
+        &[],
+        &[RESIDUAL.into()],
+    )?;
+    let mut cfg = EngineConfig::new(PathBuf::new(), PathBuf::new());
+    cfg.q4_step_prefill = true;
+    let open = |cfg: &EngineConfig| WavePrefill::open(cfg, &graphs.step_g, &graphs.plan);
+    assert!(matches!(open(&cfg)?, WavePrefill::Steps(None)));
+    cfg.q4_resume_prefill = Some(PathBuf::new());
+    assert!(open(&cfg).is_err());
+    cfg.q4_resume_prefill = None;
+    cfg.prefill = Some("tile=1".into());
+    assert!(open(&cfg).is_err());
+    assert!(check_step_residual(&graphs.head_g, &graphs.plan).is_err());
+    *graphs.plan.scratch.get_mut(RESIDUAL).unwrap() -= 1;
+    assert!(check_step_residual(&graphs.step_g, &graphs.plan).is_err());
+    Ok(())
+}
+
+#[test]
 fn only_live_rows_are_transferred_in_logical_order() {
     let mut v: Vec<_> = (0..4096).map(v_row).collect();
     v.sort_unstable();
@@ -60,6 +95,56 @@ fn private_dir(test: &str) -> PathBuf {
 }
 
 #[test]
+fn wave_restore_validates_capacity_parity_and_exclusive_destinations() -> Result<()> {
+    let dir = private_dir("wave");
+    fs::create_dir(&dir)?;
+    fs::write(dir.join("config.json"), b"{}")?;
+    let (_, graph) = DecodePlan::resident(&spec_35b())?;
+    let archive = Archive::open(&dir.join("saved"), &dir, &graph, true)?;
+    let mut plan = Q4Plan::default();
+    plan.add_model_graph(&graph);
+    assert!(archive.check_wave_plan(&plan).is_err());
+    plan.scratch.insert("R_in".into(), LAST_BYTES as u64);
+    archive.check_wave_plan(&plan)?;
+    let mut small = plan.clone();
+    *small.kv.values_mut().next().unwrap() -= 1;
+    assert!(archive.check_wave_plan(&small).is_err());
+    let mut small = plan.clone();
+    *small.pairs.values_mut().next().unwrap() -= 1;
+    assert!(archive.check_wave_plan(&small).is_err());
+
+    let mut next = 0x1000_0000_0000u64;
+    let mut addrs = Addrs::assign(&plan, &mut |_, bytes| {
+        let base = next;
+        next += bytes.next_multiple_of(128);
+        Ok(base)
+    })?;
+    let even = archive.wave_targets(&addrs, false)?;
+    let odd = archive.wave_targets(&addrs, true)?;
+    assert_eq!(even.len(), 102);
+    assert_eq!(even[RESIDUAL], addrs.scratch("R_in")?);
+    assert_eq!(even[RESIDUAL], odd[RESIDUAL]);
+    for (name, pair) in &addrs.pairs {
+        let key = format!("{name}_in");
+        assert_eq!(even[key.as_str()], pair[0]);
+        assert_eq!(odd[key.as_str()], pair[1]);
+    }
+    for name in addrs.kv.keys() {
+        assert_eq!(even[name.as_str()], odd[name.as_str()]);
+    }
+    let a = addrs.pairs.values().next().unwrap()[0];
+    for bad in [a, 0, a + 3, u64::MAX - 127] {
+        addrs.scratch.insert("R_in".into(), bad);
+        assert!(archive.wave_targets(&addrs, false).is_err());
+        assert!(archive.wave_targets(&addrs, true).is_err());
+    }
+    addrs.scratch.remove("R_in");
+    assert!(archive.wave_targets(&addrs, false).is_err());
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
 fn archive_is_bound_to_prompt_checkpoint_and_actual_state_views() {
     let dir = private_dir("model");
     let (plan, graph) = DecodePlan::resident(&spec_35b()).unwrap();
@@ -74,6 +159,7 @@ fn archive_is_bound_to_prompt_checkpoint_and_actual_state_views() {
         .unwrap()
         .backing();
     let view = plan.bind_storage(hbm).unwrap();
+    archive.check_bindings(&view).unwrap();
     assert_eq!(archive.fields.len(), 102);
     for field in &archive.fields {
         let even = view.tensor(&field.name, false).unwrap();
@@ -108,6 +194,38 @@ fn archive_is_bound_to_prompt_checkpoint_and_actual_state_views() {
 }
 
 #[test]
+fn token_resume_preserves_every_live_field_through_the_separate_head() -> Result<()> {
+    let dir = private_dir("token");
+    fs::create_dir(&dir)?;
+    fs::write(dir.join("config.json"), b"{}")?;
+    let (plan, graph) = DecodePlan::token(&spec_35b())?;
+    let mut archive = Archive::open(&dir.join("saved"), &dir, &graph, true)?;
+    let hbm = g2cf_exec::arena::Arena::hbm(0x1001_6000_0000_0000, plan.storage.bytes())?.backing();
+    let view = plan.bind_storage(hbm)?;
+    assert_eq!(archive.fields.len(), 102);
+    archive.check_bindings(&view)?;
+    let last = &mut archive.fields[0];
+    assert_eq!(last.name, RESIDUAL);
+    last.bytes -= 2;
+    assert!(archive.check_bindings(&view).is_err());
+    archive.fields[0].bytes = LAST_BYTES;
+    for name in ["F_xn", "F_hc_norm_w"] {
+        archive.fields[0].name = name.into();
+        assert!(archive.check_bindings(&view).is_err());
+    }
+    archive.fields[0].name = RESIDUAL.into();
+    archive.fields[1].kind = Kind::Last;
+    assert!(archive.check_bindings(&view).is_err());
+    archive.fields[1].kind = Kind::State;
+    archive.check_bindings(&view)?;
+    archive.fields[2].name = archive.fields[1].name.clone();
+    archive.fields[2].bytes = archive.fields[1].bytes;
+    assert!(archive.check_bindings(&view).is_err());
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
 fn malformed_or_nonfinite_state_never_reaches_an_upload() {
     let dir = private_dir("checks");
     fs::create_dir(&dir).unwrap();
@@ -139,6 +257,27 @@ fn malformed_or_nonfinite_state_never_reaches_an_upload() {
         data
     };
     let good = encode(0x3f80, 1.0);
+    let save = |state: f32| {
+        archive.save_state(&prompt, |name, offset, dst| {
+            assert_eq!(offset, 0);
+            match name {
+                "row" => dst.copy_from_slice(&0x3f80u16.to_le_bytes()),
+                "state" => dst.copy_from_slice(&state.to_le_bytes()),
+                _ => panic!("unexpected field"),
+            }
+            Ok(())
+        })
+    };
+    assert!(save(f32::NAN).is_err());
+    assert!(!path.exists());
+    assert!(archive
+        .save_state(&prompt, |_, _, _| Err("read failed".into()))
+        .is_err());
+    assert!(!path.exists());
+    save(1.0).unwrap();
+    assert!(save(2.0).is_err());
+    assert_eq!(fs::read(&path).unwrap(), good);
+    assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
     let mut bad_header = good.clone();
     bad_header[0] ^= 1;
     let mut bad_state = good.clone();

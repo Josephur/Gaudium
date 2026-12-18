@@ -1,6 +1,6 @@
-//! Audio clips of a request, for the models with audio input (the Gemma 4 E sizes): what a
-//! served model takes, the clips decoded and turned into the frontend's features on the
-//! request's own thread, and the prompt's placeholder runs.
+//! Audio clips for Gemma 4 E2B, E4B and 12B. The request thread checks
+//! the model's budget, prepares log-mel features or raw frames and expands
+//! placeholder runs in the prompt.
 //!
 //! A clip arrives as a WAV file (base64 or a data URL, `chat.rs`); the template writes one
 //! `<|audio|>` per clip, which becomes the processor's run (begin marker, one placeholder per

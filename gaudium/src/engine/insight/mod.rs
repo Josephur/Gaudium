@@ -32,6 +32,9 @@
 //! breaker: a readout reaches the request whose buffers the core read, and no other. A loop that
 //! cannot give a readout for a step says why on the request's tap ([`Taps::no_readout`]).
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) mod direct;
+
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path as FsPath;

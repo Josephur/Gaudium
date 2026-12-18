@@ -58,7 +58,7 @@ use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::model_text::ModelText;
 use crate::tokenizer::{StreamDecoder, Tokenizer};
 use crate::verified::{BackendState, CsState, ReqEvent};
-use crate::vision::media::{MediaCounts, RequestMedia, VisionServe};
+use crate::vision::media::{DecodePass, MediaCounts, RequestMedia, VisionServe};
 use crate::vision::VisionSpec;
 
 mod a2ui;
@@ -91,6 +91,9 @@ mod turn_prefill;
 mod penalty_fields;
 mod proxy;
 mod recipe_prepare;
+mod direct;
+pub use direct::{run_alias_server, run_direct_server, run_dspine_server, run_routed_server, run_step_server, DirectAliases};
+mod media_lease;
 pub use recipe_prepare::RecipePreparation;
 use recipe_prepare::{
     reclaim_recipe_staging, server_recipe_cache, spawn_idle_recipe_worker,
@@ -198,7 +201,7 @@ pub struct ServerConfig {
     pub xray: bool,
     /// Per-model options keyed by served model id.
     pub per_model: Vec<(String, ModelRunOptions)>,
-    /// Draft widths for models with a drafter (one value = fixed, several = adaptive).
+    /// DSpine draft widths (one value = fixed, several = adaptive).
     pub draft_k: Vec<u64>,
     /// DSpine draft options of the command line (`StepOpts::set_draft_option`); each DSpine
     /// model takes those it can (`StepOpts::apply_draft_options`).
@@ -585,6 +588,7 @@ impl EventHub {
 }
 
 struct AppState {
+    comparison: Option<direct::Comparison>,
     cfg: ServerConfig,
     models: Vec<RegisteredModel>,
     slot: Mutex<EngineSlot>,
@@ -766,6 +770,12 @@ impl AppState {
                 let is_q4_mtp = m.spec.family == ModelFamily::Qwen4Moe && kind == "mtp";
                 if is_q4_dflash {
                     ks = crate::engine::qwen4::Q4_DEFAULT_WIDTHS.to_vec();
+                    crate::engine::qwen4::fit_wave_defaults(
+                        &mut ks,
+                        m.lanes,
+                        fp8_moe_experts,
+                        crate::mme::start::started().is_some_and(|s| s.buckets_requested),
+                    );
                 } else if is_q4_mtp {
                     ks = crate::engine::qwen4::Q4_MTP_DEFAULT_WIDTHS.to_vec();
                 }
@@ -1095,6 +1105,8 @@ impl AppState {
         let m = &self.models[idx];
         let facts = self.run_facts(idx);
         let (greedy, sampled, _, _) = readout::method_set(facts.drafter.as_ref());
+        let kv_cache = (!m.is_embedding && m.spec.n_full_attention_layers() > 0)
+            .then(|| crate::core::kv_cache::kv_dtype_name(facts.kv_dtype));
         let view = if m.lanes > 1 {
             self.lanes.view(idx)
         } else {
@@ -1131,6 +1143,9 @@ impl AppState {
                 jq(&sampled),
                 facts.from_engine,
             ));
+            if let Some(name) = kv_cache {
+                out.push_str(&format!(",\"kv_cache\":{}", jq(name)));
+            }
             if let Some(v) = v.filter(|v| v.job.is_some()) {
                 out.push_str(&format!(
                     ",\"job\":{},\"prompt_tokens\":{},\"reused_tokens\":{},\"generated\":{}",
@@ -1207,6 +1222,19 @@ impl AppState {
         }
         out.push('}');
         out
+    }
+
+    fn is_direct(&self, idx: usize) -> bool {
+        self.comparison.as_ref().is_some_and(|owner| owner.direct_alias(&self.models[idx].id))
+    }
+
+    fn offers_ghosts(&self, idx: usize) -> bool {
+        self.cfg.ghost_drafts
+            && (!self.is_direct(idx)
+                || self
+                    .comparison
+                    .as_ref()
+                    .is_some_and(|c| c.dspine_worker(&self.models[idx].id)))
     }
 
     fn props_json(&self, idx: usize, include_router: bool) -> String {
@@ -1308,7 +1336,7 @@ impl AppState {
         weight_control::props(self, idx, &mut out);
         out.push_str(&insight::props_member(self.insight_off(idx).as_deref(), &self.models[idx].id, self.models[idx].spec.family));
         // (only a server started with --ghost-drafts says so: nothing is added without it)
-        out.push_str(&ghost::props_member(self.cfg.ghost_drafts));
+        out.push_str(&ghost::props_member(self.offers_ghosts(idx)));
         // what this model is and how it runs (the same description the event stream carries)
         out.push_str(&format!(
             ",\"model_desc\":{}",
@@ -1362,6 +1390,26 @@ impl AppState {
         prepare_cancelled: &dyn Fn() -> bool,
     ) -> Result<(), String> {
         self.ensure_loaded_using(target_idx, force_unpark, wait_cancelled, prepare_cancelled, |cfg| {
+            if let Some(selected) = &self.comparison {
+                let id = &self.models[target_idx].id;
+                match selected {
+                    direct::Comparison::Direct(owner) => return owner.load(cfg),
+                    direct::Comparison::DSpine {h6,nic,..} => {
+                        #[cfg(all(target_os="linux",target_arch="x86_64"))]
+                        return crate::engine::qwen3::direct::load(cfg,h6,nic.as_deref(),cfg.vision_max_patches>0);
+                        #[cfg(not(all(target_os="linux",target_arch="x86_64")))]
+                        {let _=(h6,nic);return Err("--q3-direct requires Linux x86-64".into())}
+                    }
+                    direct::Comparison::Aliases(routes) => {
+                        if let Some(owner) = routes.get(id) {
+                            // The existing card_op guard already retired the old
+                            // owner and checked the grant before reaching here.
+                            return owner.load(cfg, self.card.as_deref().map(|queue| queue.config()));
+                        }
+                    }
+                    direct::Comparison::WaveSteps => {}
+                }
+            }
             match self.cfg.mock_engine {
                 Some(tok_s) => crate::engine::mock::MockEngine::load(cfg, tok_s)
                     .map(|e| Box::new(e) as Box<dyn GenEngine>),
@@ -1422,6 +1470,12 @@ impl AppState {
                 }
             }
             let op = self.card_op.lock().unwrap();
+            // The comparison lease ends with this process. A client or admin
+            // request waiting on the operation lock must not reopen the
+            // device after shutdown has parked its owner.
+            if self.comparison.is_some() && crate::signals::term_requested() {
+                return Err("Qwen4 comparison server is shutting down".into());
+            }
             if self.card.as_ref().map_or(true, |cq| cq.has_turn()) {
                 break op;
             }
@@ -1519,7 +1573,13 @@ impl AppState {
         let m = &self.models[target_idx];
         let t0 = Instant::now();
         let (mut qcfg, drafter_dir) = engine_config_of(&self.cfg, &m.id, &m.dir, m.max_ctx);
+        qcfg.q4_step_prefill = matches!(self.comparison, Some(direct::Comparison::WaveSteps));
         qcfg.host_cache = self.host_cache.clone();
+        if let Some(direct::Comparison::Aliases(routes)) = &self.comparison {
+            if let Some(route) = routes.get(&m.id) {
+                route.configure(&mut qcfg);
+            }
+        }
 
         // what this load leaves off of the features on the NIC cores (`nic::options::decide`)
         crate::nic::options::begin_load();
@@ -1540,7 +1600,14 @@ impl AppState {
                 return Err(self.finish_failed_load(e, td, "load failed"));
             }
         };
-        let jobs = match self.cfg.recipe_preparation {
+        // A Direct worker has no Synapse recipes. The setting remains
+        // unchanged for every Wave model, including the same checkpoint.
+        let preparation = if self.is_direct(target_idx) {
+            RecipePreparation::OnDemand
+        } else {
+            self.cfg.recipe_preparation
+        };
+        let jobs = match preparation {
             RecipePreparation::OnDemand => VecDeque::new(),
             RecipePreparation::Idle => eng.decode_recipes().into_iter().map(Into::into).collect(),
             RecipePreparation::Eager => {
@@ -1932,6 +1999,20 @@ fn planned_drafter_of(
         ("dspine", vec![7, 15])
     };
     Some((Some(dir.clone()), kind, draft_k))
+}
+
+/// Check the entire serving configuration even when an offline build
+/// selects only a subset of models. MTP and block drafters own their widths.
+fn check_draft_k_target(cfg: &ServerConfig) -> Result<(), String> {
+    if cfg.draft_k.is_empty()
+        || cfg
+            .models
+            .iter()
+            .any(|m| matches!(planned_drafter_of(cfg, &m.id), Some((_, "dspine", _))))
+    {
+        return Ok(());
+    }
+    Err("--draft-k under --serve requires a DSpine drafter. Omit it to use the engine defaults for MTP, DFlash2 or an assistant checkpoint.".into())
 }
 
 /// The speculative method of a planned drafter ([`planned_drafter_of`]): what a load runs, and
@@ -2617,11 +2698,17 @@ fn engine_config_of(
 /// kernels do not reach, or whose smallest device-memory plan is larger than the card's whole
 /// user HBM (`card_hbm`, `None` when no card is visible), refuses the start with the numbers.
 /// A model whose configuration cannot be planned here is left to its load, which reports it.
-fn launch_checks(cfg: &ServerConfig, card_hbm: Option<u64>) -> Result<(), String> {
+fn launch_checks(cfg: &ServerConfig, card_hbm: Option<u64>, selection: Option<&direct::Comparison>) -> Result<(), String> {
     use crate::engine::LaunchCheck;
     // (the engine decides the NIC-core features as the server it starts in does)
     crate::nic::options::set_several_models(serves_several_models(cfg));
     for entry in &cfg.models {
+        if let Some(direct::Comparison::Aliases(routes)) = selection {
+            if let Some(owner) = routes.get(&entry.id) {
+                owner.check_memory(&entry.id, card_hbm)?;
+                continue;
+            }
+        }
         let max_ctx = served_max_ctx(cfg, &entry.id, &entry.dir);
         let (qcfg, _) = engine_config_of(cfg, &entry.id, &entry.dir, max_ctx);
         match crate::engine::launch_check(&qcfg, card_hbm) {
@@ -2695,6 +2782,7 @@ pub fn build_cache(cfg: &ServerConfig, only: &[String]) -> Result<(), String> {
             "--build-cache-only '{id}': no --model with that id"
         ));
     }
+    check_draft_k_target(cfg)?;
     check_bucket_targets(cfg)?;
     let cache = server_recipe_cache(cfg);
     if !cache.is_enabled() && crate::synapse::placement::dir().is_none() {
@@ -2811,9 +2899,14 @@ fn log_cert_expiry(cert: &Path) {
 const ACCEPT_WAIT_MS: i32 = 200;
 
 pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
+    run_server_with(cfg, None)
+}
+
+fn run_server_with(cfg: ServerConfig, comparison: Option<direct::Comparison>) -> Result<(), String> {
     if cfg.models.is_empty() {
         return Err("at least one --model <dir> is required for --serve".into());
     }
+    check_draft_k_target(&cfg)?;
     check_bucket_targets(&cfg)?;
     let cache = server_recipe_cache(&cfg);
     validate_recipe_preparation(
@@ -3025,7 +3118,19 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
         let card_hbm = crate::media::probe::probe_hw_media()
             .map(|p| p.dram_size_bytes)
             .filter(|&b| b > 0);
-        launch_checks(&cfg, card_hbm)?;
+        let resident = match &comparison {
+            Some(direct::Comparison::Direct(owner)) => Some(owner.resident_bytes),
+            Some(direct::Comparison::DSpine {resident_bytes,..}) => Some(*resident_bytes),
+            _ => None,
+        };
+        if let Some(planned) = resident {
+            if let Some(capacity) = card_hbm.filter(|&n| n < planned) {
+                return Err(format!("Direct-SCAL needs {planned} HBM bytes, card has {capacity}"));
+            }
+            eprintln!("[server] Direct-SCAL resident allocation {planned} bytes including SDK reservations");
+        } else {
+            launch_checks(&cfg, card_hbm, comparison.as_ref())?;
+        }
     }
 
     let host_cache = host_cache_of(&cfg)?;
@@ -3065,6 +3170,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
     // several models, and fails the load of a server of one (`nic::options::decide`)
     crate::nic::options::set_several_models(serves_several_models(&cfg));
     let state = Arc::new(AppState {
+        comparison,
         cfg: cfg.clone(),
         models,
         slot: Mutex::new(EngineSlot {
@@ -3322,9 +3428,12 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
     if let Some(worker) = recipe_worker {
         let _ = worker.join();
     }
-    let _ = state.park(false, "server shutdown");
+    let released = state.park(false, "server shutdown");
     if let Some(cq) = &state.card {
         cq.shutdown();
+    }
+    if state.comparison.is_some() {
+        released?;
     }
     Ok(())
 }
@@ -4392,7 +4501,8 @@ fn handle_count_tokens(state: &AppState, req: &HttpRequest, stream: &mut Conn) {
         }
     };
     // image and video sizes come from the files' headers: no pixels are decoded for a count
-    let (ids, media, clips) = match tokenize_prompt_with_media(m, &prompt, false, Some(&state.media)) {
+    let pass = DecodePass::Routed(&state.media);
+    let (ids, media, clips) = match tokenize_prompt_with_media(m, &prompt, false, Some(pass)) {
         Ok(x) => x,
         Err(e) => {
             write_error(stream, 400, "invalid_request_error", &e);
@@ -5252,7 +5362,7 @@ fn tokenize_prompt_with_media(
     m: &RegisteredModel,
     prompt: &ChatPrompt,
     with_pixels: bool,
-    media_rt: Option<&Mutex<crate::media::MediaRuntime>>,
+    media_rt: Option<DecodePass<'_>>,
 ) -> Result<(Vec<i32>, Option<RequestMedia>, Vec<crate::audio::ClipFeatures>), String> {
     // audio clips: decoded here (their features are small), their runs written into the text
     let audio_refs: Vec<&crate::vision::media::MediaRef> = prompt.media.iter().filter(|r| r.is_audio()).collect();
@@ -5285,7 +5395,7 @@ fn tokenize_prompt_with_media(
             "this model takes no images or videos (text only)".to_string()
         });
     };
-    let media = RequestMedia::prepare_with_media(&visual, serve, with_pixels, media_rt)?;
+    let media = RequestMedia::prepare_pass(&visual, serve, with_pixels, media_rt)?;
     let text = media.expand_text(&text)?;
     let ids = media.expand_ids(&m.tokenizer.encode(&text, true), &serve.spec)?;
     Ok((ids, Some(media), clips))
@@ -5301,7 +5411,7 @@ fn tokenize_segments(
     audio_refs: &[&crate::vision::media::MediaRef],
     visual: &[crate::vision::media::MediaRef],
     with_pixels: bool,
-    media_rt: Option<&Mutex<crate::media::MediaRuntime>>,
+    media_rt: Option<DecodePass<'_>>,
 ) -> Result<(Vec<i32>, Option<RequestMedia>, Vec<crate::audio::ClipFeatures>), String> {
     let mut segs = segs.to_vec();
     let clips = if audio_refs.is_empty() {
@@ -5328,7 +5438,7 @@ fn tokenize_segments(
             "this model takes no images or videos (text only)".to_string()
         });
     };
-    let media = RequestMedia::prepare_with_media(visual, serve, with_pixels, media_rt)?;
+    let media = RequestMedia::prepare_pass(visual, serve, with_pixels, media_rt)?;
     expand_control_segments(&mut segs, |t| media.expand_text(t))?;
     let ids = media.expand_ids(&encode(&segs), &serve.spec)?;
     Ok((ids, Some(media), clips))
@@ -5488,7 +5598,7 @@ fn handle_messages_count(state: &AppState, req: &HttpRequest, stream: &mut Conn)
                 )));
             }
             let p = prepare_prompt(state.cfg.a2ui, m, &t.chat)?;
-            Ok(tokenize_prompt_with_media(m, &p, false, Some(&state.media))
+            Ok(tokenize_prompt_with_media(m, &p, false, Some(DecodePass::Routed(&state.media)))
                 .map(|(ids, _, _)| ids.len())?)
         });
     match rendered {
@@ -5914,10 +6024,20 @@ fn run_chat(
         }
     };
     ignored.extend(prompt.ignored.iter().cloned());
-    // Images and videos are decoded and prepared here, on the request's own thread, before the
-    // request waits for the card.
+    // CPU media can be prepared before admission. A hardware decoder must
+    // borrow the resident context, so only probe sizes in that case. Never
+    // supply an unbound decoder to a pixel-producing pass.
+    // A Direct worker has no resident decoder context in the parent.
+    let device_media = !state.is_direct(idx) && !prompt.media.is_empty() && m.vision.as_ref().is_some_and(|serve| {
+        crate::vision::media::needs_card_decode(&prompt.media, serve, &state.media)
+    });
+    let pass = if device_media {
+        DecodePass::Routed(&state.media)
+    } else {
+        DecodePass::Cpu(&state.media)
+    };
     let (prompt_ids, media, audio) =
-        match tokenize_prompt_with_media(m, &prompt, true, Some(&state.media)) {
+        match tokenize_prompt_with_media(m, &prompt, !device_media, Some(pass)) {
         Ok(x) => x,
         Err(e) => {
             refuse(api, stream, begun.as_ref(), 400, "invalid_request_error", &e);
@@ -5940,6 +6060,7 @@ fn run_chat(
             prompt,
             ids: prompt_ids,
             media,
+            device_media,
             audio,
             req_max,
             ignored,
@@ -6013,6 +6134,7 @@ fn handle_completions(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Con
             prompt,
             ids,
             media: None,
+            device_media: false,
             audio: Vec::new(),
             req_max: creq.max_tokens,
             ignored: creq.ignored,
@@ -6031,6 +6153,8 @@ struct PreparedPrompt {
     /// The prompt's token ids, and its prepared images and videos.
     ids: Vec<i32>,
     media: Option<RequestMedia>,
+    /// Sizes only until the model owns the card and lends the decoder its device.
+    device_media: bool,
     /// The prompt's audio clips (their frontend features), in prompt order.
     audio: Vec<crate::audio::ClipFeatures>,
     /// The generation limit the request names (`None`: none).
@@ -6054,7 +6178,8 @@ fn run_prompt(
         idx,
         prompt,
         ids: prompt_ids,
-        media,
+        mut media,
+        device_media,
         audio,
         req_max,
         mut ignored,
@@ -6063,7 +6188,7 @@ fn run_prompt(
     // a later round of a reply with server-side tools writes on the stream its first round began
     let begun = rounds.as_deref().and_then(|r| r.sink.clone());
     let media_counts: MediaCounts = media.as_ref().map(|md| md.counts()).unwrap_or_default();
-    let media_host_ms = media.as_ref().map_or(0.0, |md| md.host_ms);
+    let mut media_host_ms = media.as_ref().map_or(0.0, |md| md.host_ms);
     let n_images = media_counts.images + media_counts.videos;
     let n_prompt = prompt_ids.len() as u64;
     let stream_mode = val.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -6274,10 +6399,17 @@ fn run_prompt(
         );
         return;
     }
+    // Direct DSpine verifies the host's choice against the proposed ID.
+    // Preserve explicit K=0 and the other engines' host-pick fallback.
+    let host_requires_plain = penalised
+        && !state
+            .comparison
+            .as_ref()
+            .is_some_and(|c| c.verifies_host_picks(&m.id));
     let uses_spec = crate::core::lanes::slot_uses_spec_req(
         spec_off,
         drafter.is_some(),
-        penalised,
+        host_requires_plain,
         drafter.is_some_and(|d| d.samples),
         !is_greedy,
         lp_top.is_some(),
@@ -6565,7 +6697,10 @@ fn run_prompt(
     // One turn covers the model load and the generation, so no request for another model can swap the card
     // between them; a request for the model already on the card may go ahead of older ones (TurnQueue).
     // A request cancelled while it waits leaves the queue (`None`).
-    let turn = (!lane_mode)
+    // A lane session owns the turn during inference. If decoding needs
+    // hardware, take a short turn first and return it before joining lanes.
+    let needs_turn = !lane_mode || device_media;
+    let mut turn = needs_turn
         .then(|| {
             state.turns.acquire_unless(
                 idx,
@@ -6642,8 +6777,20 @@ fn run_prompt(
         }
         request_cancelled() || peer.as_ref().is_some_and(Conn::peer_closed)
     };
-    if let Err(e) = (!lane_mode)
-        .then(|| state.ensure_loaded_with(idx, false, &gave_up, &request_cancelled))
+    if let Err(e) = needs_turn
+        .then(|| -> Result<(), String> {
+            if turn.is_none() {
+                return Err("request lost its card turn".into());
+            }
+            state.ensure_loaded_with(idx, false, &gave_up, &request_cancelled)?;
+            if device_media && !request_cancelled() {
+                let sized = media.as_ref().ok_or("missing media sizes at admission")?;
+                let pixels = state.decode_on_resident(idx, &prompt, &prompt_ids, sized)?;
+                media_host_ms += pixels.host_ms;
+                media = Some(pixels);
+            }
+            Ok(())
+        })
         .unwrap_or(Ok(()))
     {
         // a request cancelled while the server waited for the card ends as cancelled
@@ -6671,6 +6818,9 @@ fn run_prompt(
         return;
     }
 
+    if lane_mode {
+        drop(turn.take());
+    }
     // A half-close after sending the HTTP request still permits a reply.
     if request_cancelled() {
         drop(turn);
@@ -6727,7 +6877,9 @@ fn run_prompt(
         seed: choices::choice_seed(seed, r as u64),
         logprobs: taps[r].clone(),
         insight: insight_tap.clone().filter(|_| r == 0),
-        steer: Some(steer[r].clone()),
+        // A separate Direct alias must not change another model's steering.
+        steer: (!state.comparison.as_ref().is_some_and(|s| s.selects(&state.models[idx].id)))
+            .then(|| steer[r].clone()),
         ..params.clone()
     };
 
@@ -6899,7 +7051,7 @@ fn run_prompt(
     // Ghost drafts (`ghost.rs`): on a server that offers them, for a request that asks, when the
     // reply is one streamed chat choice the engine reports its launches for.
     let ghost_on = crate::verified::ghost_on(
-        state.cfg.ghost_drafts,
+        state.offers_ghosts(idx),
         ghost::asked(val),
         stream_mode && matches!(api, Api::Chat) && n_out == 1 && live.is_some(),
     );
@@ -7074,6 +7226,8 @@ fn run_prompt(
                         // The engine stops this generation; what runs next runs under a fresh
                         // flag, which a cancel of the request reaches like the old one.
                         think_cut.set(Some(step));
+                        let marker = if step == ThinkStep::Close { think_close_ids.len() } else { 0 };
+                        outs[0].lock().unwrap().cut_thinking(marker as u64);
                         // the readouts of this run end with the tokens kept so far: the rest of
                         // the step's rows are of tokens that are dropped here
                         if let Some(t) = insight_tap.as_ref().filter(|_| r == 0) {
@@ -7092,11 +7246,12 @@ fn run_prompt(
                 }
             }
             for &tok_id in toks {
-                // The repetition guard takes every token on its way into the reply. After its
-                // cut it keeps none: the rest of the launch is dropped (`lg_cut_absorbing`). A
-                // token that arrives after the generation ended (a stop string, the call limit)
-                // goes on as before, but the guard does not read it (`lg_reads`): a launch of one
-                // token never delivers it.
+                // TODO(rusty-bends-overhaul): keep through the token completing a stop or
+                // tool call, then discard the rest of this launch, including forced pieces.
+                // The logprobs tap above still consumes one entry per engine token.
+                if g.parser.stopped() {
+                    break;
+                }
                 let take = guards.borrow_mut()[r]
                     .as_mut()
                     .map(|x| x.token(tok_id, g.parser.stopped()));
@@ -7138,6 +7293,9 @@ fn run_prompt(
                 // a stop string, or the call limit: this generation ends here
                 if g.parser.stopped() {
                     group.flag(r).store(true, Ordering::Relaxed);
+                    if let Some(t) = insight_tap.as_ref().filter(|_| r == 0) {
+                        t.cut_run(kept.borrow()[r].len() as u64);
+                    }
                 }
                 let lp_entry = taps[r].as_ref().map(|_| {
                     let src = if forced {
@@ -7190,7 +7348,7 @@ fn run_prompt(
                         ))
                     } else if lane_mode {
                         let prof = lane_profile.borrow().as_ref().and_then(|h| h.snapshot());
-                        let sum = lane_launches.borrow()[r].summary();
+                        let sum = lane_launches.borrow()[r].rates(n_prompt);
                         Some(readout::live_record_json(
                             "decode",
                             &method,
@@ -7375,6 +7533,10 @@ fn run_prompt(
                         ..run_params(0)
                     };
                     think_cut.set(None);
+                    outs[0].lock().unwrap().resume_thinking(!lane_mode);
+                    if lane_mode {
+                        lane_launches.borrow_mut()[0].resume_after_cut(kept.borrow()[0].len() as u64);
+                    }
                     // the readouts of the resumed run number its tokens after the kept ones
                     if let Some(t) = params2.insight.as_ref() {
                         t.set_base(kept.borrow()[0].len() as u64);
@@ -7403,10 +7565,13 @@ fn run_prompt(
                 rep
             });
         }
-        // A reply the repetition guard cut reports the tokens it kept: the rest of the cut
-        // launch was dropped, so every decode method reports the same reply.
+        // The parser and repetition guard can both stop inside a multi-token launch.
+        // Return and bill only the prefix the same single-token decoder would have seen.
         for (r, report) in reports.iter_mut().enumerate() {
-            if let (Ok(rep), Some(_)) = (report, loop_cut(r)) {
+            if !gens[r].parser.stopped() && loop_cut(r).is_none() {
+                continue;
+            }
+            if let Ok(rep) = report {
                 rep.generated_tokens = kept.borrow()[r].clone();
                 set_token_rates(rep);
             }
@@ -7595,7 +7760,7 @@ fn run_prompt(
     }
     // The reply's launches as its feed reported them: the engine's reporter, or (a lane) the
     // lane's launch events of the first generation.
-    let lane_summary = lane_launches.borrow()[0].summary();
+    let lane_summary = lane_launches.borrow()[0].summary(rep);
     let summary = live
         .as_ref()
         .and_then(|h| h.request_summary())
@@ -7697,7 +7862,10 @@ fn run_prompt(
             ));
         }
     }
-    if let Some(sum) = summary.as_ref().filter(|s| !s.log.is_empty()) {
+    // A forced marker and the second prefill cannot be encoded as ordinary
+    // decode launches. Never present the last generation's log as the full reply.
+    let cut = think_cut.get().is_some() || think.borrow().as_ref().is_some_and(ThinkBudget::forced);
+    if let Some(sum) = summary.as_ref().filter(|s| !cut && !s.log.is_empty()) {
         details.push_str(&format!(",\"aseq\":{}", jq(&readout::aseq(&sum.log))));
     }
     if let Some(sec) = readout::spec_section_json(&timings) {

@@ -44,12 +44,18 @@ pub fn batched_step_name(b: u64, nch: u64, sampled: bool) -> String {
     )
 }
 
+fn slot_tensor(name: &str) -> Option<(usize, &str)> {
+    let (slot, own) = name.strip_prefix('s')?.split_once('_')?;
+    Some((slot.parse().ok()?, own))
+}
+
+fn is_slot_block_cache(name: &str) -> bool {
+    slot_tensor(name).is_some_and(|(_, own)| spec::dflash::is_block_cache(own))
+}
+
 /// Whether `name` is a slot-owned tensor bound per active lane (`(slot, bare_name)`).
 pub fn slot_bound(name: &str) -> Option<(usize, &str)> {
-    let rest = name.strip_prefix('s')?;
-    let sep = rest.find('_')?;
-    let j: usize = rest[..sep].parse().ok()?;
-    let own = &rest[sep + 1..];
+    let (j, own) = slot_tensor(name)?;
     let lane_owned = matches!(
         own,
         "ids" | "next_ids" | "cursor" | "cursor_out" | "emitted" | "samp_f" | "samp_i"
@@ -821,6 +827,8 @@ pub(super) struct G4LaneRt {
     pub steer_cells: Vec<u64>,
     pub samp_rsel: Option<u64>,
     pub base: BTreeMap<String, u64>,
+    /// Address and size of each block buffer to zero at load, including slot zero.
+    block_caches: Vec<(u64, u64)>,
     pub family: G4LaneFamily,
     pub sampled: bool,
     pub recipes: HashMap<G4StepKey, CompiledRecipe>,
@@ -895,6 +903,13 @@ impl G4LaneRt {
         }
         // step taps: each buffer a core reads is placed in its room, in one window
         crate::engine::insight::place(&specs.tap_lens, &mut base).map_err(|e| format!("lanes: {e}"))?;
+        // TODO(rusty-bends-overhaul): zero exactly the planned range of each batched block.
+        let block_caches = specs
+            .act_specs
+            .iter()
+            .filter(|(name, _)| is_slot_block_cache(name))
+            .map(|(name, &bytes)| (base[name], bytes))
+            .collect();
         if let Some(rsel) = samp_rsel {
             base.insert(sg::SAMP_RSEL.to_string(), rsel);
         }
@@ -910,6 +925,7 @@ impl G4LaneRt {
             steer_cells,
             samp_rsel,
             base,
+            block_caches,
             family: specs.family,
             sampled: specs.sampled,
             recipes: plan.eager.into_iter().collect(),
@@ -965,6 +981,10 @@ impl G4LaneRt {
         if let Some(rsel) = self.samp_rsel {
             dev.zero_hbm_chunked(rsel, IO_SCALAR, stage)
                 .map_err(|e| format!("zero samp_rsel: {e}"))?;
+        }
+        for &(addr, bytes) in &self.block_caches {
+            dev.zero_hbm_chunked(addr, bytes, stage)
+                .map_err(|e| format!("zero drafter block cache: {e}"))?;
         }
         Ok(())
     }
@@ -1294,7 +1314,10 @@ fn start_lane(eng: &mut Gemma4Engine, lane: usize, job: LaneJob) -> Result<Optio
     // `fail_start`), also the engine's during its prefill (the host's read of its first logits
     // row). A request refused above never had one.
     let breaker = crate::circuit_breaker::Breaker::begin();
-    if sampled {
+    // Neighbouring requests can switch the batch to the sampled graph at any step.
+    // TODO(rusty-bends-overhaul): every slot has its own request's parameters before
+    // the first launch, including F_GREEDY when reusing a previously sampled slot.
+    if can_sample {
         let d = dev_sample_params(&params, eng.spec.vocab);
         let (af, ai) = eng.lanes.as_ref().expect("lanes").samp_bufs[lane];
         let buf = eng.stage_io.as_mut_slice();
@@ -2288,27 +2311,17 @@ fn serve_loop(
         }
 
         let batch = eng.lanes.as_ref().expect("lanes").table.batch();
-        for sampled in [false, true] {
-            let group: Vec<usize> = batch
-                .iter()
-                .copied()
-                .filter(|&l| {
-                    runs[l]
-                        .as_ref()
-                        .is_some_and(|r| r.sampled == sampled && !r.done())
-                })
-                .collect();
-            if group.is_empty() {
-                continue;
-            }
-            if spec_active {
-                let one_group = batch.len() == group.len();
-                // (each launch that lands reports its own tokens to the live record:
-                // `apply_spec`)
-                spec_group_step(eng, runs, &group, sampled, waiting, one_group, &mut ahead)?;
-                report_steps(runs);
-                continue;
-            }
+        let group: Vec<usize> = batch
+            .iter()
+            .copied()
+            .filter(|&l| runs[l].as_ref().is_some_and(|r| !r.done()))
+            .collect();
+        let sampled = group.iter().any(|&l| runs[l].as_ref().is_some_and(|r| r.sampled));
+        if !group.is_empty() && spec_active {
+            let one_group = batch.len() == group.len();
+            spec_group_step(eng, runs, &group, sampled, waiting, one_group, &mut ahead)?;
+            report_steps(runs);
+        } else if !group.is_empty() {
             let (toks, tl) = k0_step(eng, &group, runs, sampled)?;
             let before = taps_before(eng, runs, &group);
             for (&lane, &tok) in group.iter().zip(&toks) {
@@ -2355,6 +2368,33 @@ fn serve_loop(
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn a_reused_greedy_slot_clears_sampling_cuts_and_draft_noise() {
+        use crate::sampler::{F_COUPLED, F_DTRUNC, F_GREEDY, F_MINP, F_TOPP};
+        let vocab = e2b().vocab;
+        let mut request = GenParams {
+            temperature: 0.75,
+            top_k: 40,
+            top_p: 0.9,
+            min_p: 0.02,
+            seed: 0x1234_5678_9abc_def0,
+            ..GenParams::default()
+        };
+        let first = dev_sample_params(&request, vocab);
+        assert_eq!(first.i[3], F_COUPLED | F_DTRUNC | F_MINP | F_TOPP);
+        assert_eq!(first.i[0], 40);
+        request.temperature = 0.0;
+        request.seed = 17;
+        let greedy = dev_sample_params(&request, vocab);
+        assert_eq!(&greedy.i[..4], &[0, 17, 0, F_GREEDY]);
+        assert_eq!(&greedy.f[2..4], &[1.0, 0.0]);
+        request.temperature = 0.75;
+        let next = dev_sample_params(&request, vocab);
+        assert_eq!(next.i[3], first.i[3]);
+        assert_eq!(&next.i[1..3], &[17, 0]);
+        assert_eq!(next.f, first.f);
+    }
 
     fn e2b() -> ModelSpec {
         crate::engine::gemma4::tests::e2b()
@@ -2637,7 +2677,21 @@ mod tests {
     }
 
     #[test]
-    fn batched_dflash_12b_keeps_target_and_drafter_state_with_zero_persistent_acts() {
+    fn block_cache_slots_are_distinct_from_lane_state() {
+        for n in ["s0_D0_kblk", "s15_D4_vblk"] {
+            assert!(is_slot_block_cache(n));
+            assert!(slot_bound(n).is_none());
+        }
+        for n in [
+            "s1_D2_kring", "s0_D0_kcache", "D3_vblk", "s_D0_kblk",
+            "s0_D_vblk", "s3_D0_kblk_tmp", "s0_L0_vblk",
+        ] {
+            assert!(!is_slot_block_cache(n), "{n}");
+        }
+    }
+
+    #[test]
+    fn batched_dflash_12b_keeps_target_and_drafter_state_and_block_caches() {
         let spec_12 = b12();
         let d = G4Dims::from_spec(&spec_12, 256, G4NormMode::Row).unwrap();
         let sc = dflash_cfg_12b(&d);
@@ -2645,14 +2699,31 @@ mod tests {
         for sampled in [false, true] {
             let gb = spec::build_batched_spec_step_graph(&d, &sc, 8192, 2, 3, 8, 7, sampled, &[]);
             assert!(gb.persistent_reuse_off());
-            assert_eq!(unexpected_persistent(&gb), Vec::<String>::new());
             let kept = gb.kept_names();
-            // 48 target layers * 2 + 5 dflash layers * 2 = 106 kept tensors per slot.
-            assert_eq!(kept.len(), 3 * (48 * 2 + 5 * 2));
+            // The only persistent activations are the block caches of each slot's drafter layers
+            // (5 layers * 2), kept: the prep writes 8 of their 128 rows and the GEMM reads all.
+            let blk = unexpected_persistent(&gb);
+            assert_eq!(blk.len(), 3 * 5 * 2);
+            assert!(blk.iter().all(|n| is_slot_block_cache(n) && kept.contains(n)), "{blk:?}");
+            // 48 target layers * 2 + 5 dflash layers * (2 state + 2 block) = 116 kept per slot.
+            assert_eq!(kept.len(), 3 * (48 * 2 + 5 * 2 + 5 * 2));
             for j in 0..3 {
                 assert!(kept.contains(&format!("s{j}_D0_kring")));
                 assert!(kept.contains(&format!("s{j}_D4_kcache")));
+                assert!(kept.contains(&format!("s{j}_D0_kblk")));
+                assert!(kept.contains(&format!("s{j}_D4_vblk")));
             }
+            let caches = crate::engine::qwen3::spec::dspine::tests::assert_partial_caches_kept(&gb);
+            assert!(caches >= blk.len());
+            let mut bytes_per_slot = [0; 3];
+            for (name, _, dims, bytes) in gb.persistent_tensor_specs() {
+                if is_slot_block_cache(&name) {
+                    assert_eq!(dims, [128, 128, 8]);
+                    assert_eq!(bytes, 256 * 1024);
+                    bytes_per_slot[slot_tensor(&name).unwrap().0] += bytes;
+                }
+            }
+            assert_eq!(bytes_per_slot, [5 * 2 * 256 * 1024; 3]);
             let guids: Vec<&str> = gb.node_io_views().iter().map(|n| n.guid).collect();
             assert!(guids.contains(&"gaudium_ga_dfctxr"));
             assert!(guids.contains(&"gaudium_df_ctx"));
@@ -2662,7 +2733,7 @@ mod tests {
     }
 
     #[test]
-    fn steered_batched_steps_bind_a_cell_per_slot_and_keep_no_activation() {
+    fn steered_batched_steps_bind_one_cell_per_slot_and_keep_only_block_caches() {
         let mut d = G4Dims::from_spec(&b12(), 256, G4NormMode::Row).unwrap();
         d.steer = Some(steer_rt::G4SteerAt { layer: 30, elf: Vec::new() });
         let sc = dflash_cfg_12b(&d);
@@ -2674,7 +2745,7 @@ mod tests {
             assert_eq!(unexpected_persistent(&k0), Vec::<String>::new());
             assert_eq!(cells(&k0).len(), b as usize);
             let gb = spec::build_batched_spec_step_graph(&d, &sc, 8192, 2, b, 8, 7, false, &[]);
-            assert_eq!(unexpected_persistent(&gb), Vec::<String>::new());
+            assert!(unexpected_persistent(&gb).iter().all(|n| is_slot_block_cache(n)));
             let mut got = cells(&gb);
             got.sort();
             let mut want: Vec<String> = (0..b).map(|j| format!("s{j}_{}", steer_rt::STEER_DOSE)).collect();

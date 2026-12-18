@@ -69,8 +69,11 @@ const STAGE_BUF_BYTES: usize = 64 * 1024 * 1024;
 pub struct Qwen3Config {
     /// Host prefix-store reservation carried into the PLE placement plan.
     pub prefix_ram_reservation: Option<u64>,
-    /// Explicit, private prompt state for standalone Qwen4 Direct-SCAL comparisons.
+    /// Private prompt state for standalone Qwen4 decode comparisons.
     pub q4_save_prefill: Option<PathBuf>,
+    pub q4_resume_prefill: Option<PathBuf>,
+    /// Use the Wave K=0 graph for each prompt token in a standalone comparison.
+    pub q4_step_prefill: bool,
     /// The mixed server has a separate Qwen4 target for --mme-buckets-v2.
     pub mixed_bucket_server: bool,
     pub ple_tier: Option<crate::engine::qwen4_ple_tier::PleTier>,
@@ -183,6 +186,8 @@ impl Qwen3Config {
         Self {
             prefix_ram_reservation: None,
             q4_save_prefill: None,
+            q4_resume_prefill: None,
+            q4_step_prefill: false,
             mixed_bucket_server: false,
             ple_tier: None,
             model_dir,
@@ -475,6 +480,9 @@ pub fn tap_model(spec: &ModelSpec, kv_dtype: crate::core::kv_cache::KvDtype) -> 
 }
 #[path = "spec.rs"]
 pub mod spec;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod direct;
 // [moe hook] routed-form prefill: the routed-experts recipe of a tile
 #[path = "moe_rt.rs"]
 mod moe_rt;
@@ -1796,13 +1804,10 @@ pub(crate) fn append_linear_proj(
     (qkvz, ba)
 }
 
-/// The recurrence of a Gated DeltaNet layer over `t` rows: the causal conv (its state `cs_in` ->
-/// `cs_out`), the gates, the gated delta rule (state `S_in` -> `S_out`, both read and written at
-/// checkpoint slot `slot`) and the gated norm -> `core {hv * dl, t}`. `wpfx` names the layer's
-/// weights; `spfx` the core's own tensors and nodes (the states among them): the layer's prefix
-/// for one stream, one prefix per lane in a batched step.
+/// The plain DeltaNet state transition, before the output norm and gate. Keeping the
+/// unnormalised rows lets a K=0 slot join the replay slots for their common projection.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn append_gdn_core(
+pub(crate) fn append_gdn_recurrence(
     gb: &mut GraphBuilder,
     spec: &ModelSpec,
     qkvz: TensorId,
@@ -1868,7 +1873,29 @@ pub(crate) fn append_gdn_core(
         &[o, s_out, s_ckpt],
         &zero_flag,
     );
+    o
+}
 
+/// The recurrence of a Gated DeltaNet layer over `t` rows: the causal conv (its state `cs_in` ->
+/// `cs_out`), the gates, the gated delta rule (state `S_in` -> `S_out`, both read and written at
+/// checkpoint slot `slot`) and the gated norm -> `core {hv * dl, t}`. `wpfx` names the layer's
+/// weights; `spfx` the core's own tensors and nodes (the states among them): the layer's prefix
+/// for one stream, one prefix per lane in a batched step.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn append_gdn_core(
+    gb: &mut GraphBuilder,
+    spec: &ModelSpec,
+    qkvz: TensorId,
+    ba: TensorId,
+    slot: TensorId,
+    wpfx: &str,
+    spfx: &str,
+    t: u64,
+) -> TensorId {
+    let hv = spec.gdn_v_heads;
+    let dl = spec.gdn_v_dim;
+    let o = append_gdn_recurrence(gb, spec, qkvz, ba, slot, wpfx, spfx, t);
+    let zero_flag = u32_params(&[0u32]);
     let norm_w =
         gb.get_or_add_persistent_tensor(format!("{wpfx}norm_w"), SynDataType::Float, &[dl]);
     if can_fuse_gdn_post_fp8(gb, spec, spfx, wpfx) {
@@ -3562,6 +3589,10 @@ impl Qwen3Engine {
         // Trunk weights: packed on this thread, copied into a pinned ring by a few threads and
         // handed to the DMA without waiting for it (`synapse/upload.rs`).
         let mut pack_s = 0.0f64;
+        // [dspine] a block drafter keys its host tables by samples of the BF16 `lm_head`: its
+        // upload takes them from the staged bytes, and the load reads the matrix once
+        let lm_heads_wanted = specdec.as_ref().and_then(|sd| sd.lm_heads_wanted(&spec));
+        let mut lm_heads = None;
         let up_threads = crate::synapse::upload::H2dStreamer::default_threads();
         let mut up = crate::synapse::upload::H2dStreamer::new(
             &dev,
@@ -3679,8 +3710,19 @@ impl Qwen3Engine {
                     data.len()
                 ));
             }
-            up.put(&data, addr)
-                .map_err(|e| format!("upload weight '{name}': {e}"))?;
+            match lm_heads_wanted {
+                // (bytes of the checkpoint's own mapping: the drafter gets the same slice)
+                Some((lm, step, width))
+                    if lm == name && matches!(data, std::borrow::Cow::Borrowed(_)) =>
+                {
+                    lm_heads = up
+                        .put_sampled(&data, addr, step, width)
+                        .map_err(|e| format!("upload weight '{name}': {e}"))?;
+                }
+                _ => up
+                    .put(&data, addr)
+                    .map_err(|e| format!("upload weight '{name}': {e}"))?,
+            }
             uploaded_bytes += expected;
         }
         let up_stats = up
@@ -3760,8 +3802,10 @@ impl Qwen3Engine {
                 &kv_addr,
                 &gdn_state,
                 pf_cursor,
+                lm_heads.as_ref(),
             )?;
         }
+        drop(lm_heads);
         let spec_finish_s = t_spec_fin.elapsed().as_secs_f64();
         // [lanes] every lane's share of the speculative runtime (context bounds start as loaded)
         let lane_bounds = match (lane_rt.as_mut(), specdec.as_ref()) {
@@ -4094,6 +4138,10 @@ impl Qwen3Engine {
     /// Reader of this engine's measured live `profile` block.
     pub fn live_profile(&self) -> crate::live_report::ProfileHandle {
         self.live.profile_handle()
+    }
+
+    pub(super) fn synapse_device_id(&self) -> u32 {
+        self.dev.device_id()
     }
 
     /// Exact 5-category HBM ledger bytes `[weights, kv, state, scratch, workspace]`.

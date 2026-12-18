@@ -1,7 +1,9 @@
 //! T=1 prefill and decode use exactly the same resident layer plans. The
 //! prediction head runs only on the last prompt row and generated rows.
 use super::super::resident::{GROUPS, LAYERS, STOCK_WDS, WIDTH};
+use super::super::v5::head;
 use super::*;
+use crate::engine::qwen4::pick::Picker;
 use crate::{core::budget::SequenceBudget, engine::qwen4_ple::PleContext};
 use g2cf_exec::runtime::dag::RunReport;
 
@@ -11,7 +13,7 @@ fn valid_id(id: i32) -> bool {
 
 // TODO(rusty-bends-overhaul): Prompt, forced and predicted IDs are in the
 // embedding table. Cursor 4096 and out-of-range IDs never reach device code.
-pub(super) fn admit(prompt: &[i32], p: &GenParams) -> Reply<SequenceBudget> {
+pub(in crate::engine::qwen4::direct) fn admit(prompt: &[i32], p: &GenParams) -> Reply<SequenceBudget> {
     if prompt.is_empty()
         || !prompt
             .iter()
@@ -20,16 +22,14 @@ pub(super) fn admit(prompt: &[i32], p: &GenParams) -> Reply<SequenceBudget> {
     {
         return Err("direct Qwen4 needs nonempty input and token IDs in 0..248320".into());
     }
-    if p.temperature != 0.0
-        || p.host_picked()
-        || p.spec_k.is_some()
+    if p.spec_k.is_some_and(|k| k != 0)
         || p.force_draft_k.is_some()
-        || p.insight.is_some()
         || p.steer.is_some()
         || p.ghost.is_some()
     {
-        return Err("direct Qwen4 supports greedy BF16 K=0 text only".into());
+        return Err("direct Qwen4 supports BF16 K=0 text without steering or ghost drafts".into());
     }
+    super::validate_sampler(p)?;
     SequenceBudget::admit(prompt.len() as u64, Some(p.max_new), KV_CHUNK)
         .map_err(|e| format!("direct Qwen4 sequence budget: {e:?}"))
 }
@@ -84,6 +84,21 @@ struct Row {
     offset: u64,
     bytes: u64,
 }
+// TODO(rusty-bends-overhaul): A Direct export is wholly within the named
+// field on this parity. An offset cannot wrap into a neighbouring field.
+fn export_offset(base: u64, bytes: u64, offset: u64, count: u64) -> Result<u64> {
+    if count == 0 || offset > bytes || count > bytes - offset {
+        return Err("invalid Direct prefill read extent".into());
+    }
+    let start = base
+        .checked_add(offset)
+        .ok_or("Direct prefill offset overflow")?;
+    start
+        .checked_add(count)
+        .ok_or("Direct prefill end overflow")?;
+    Ok(start)
+}
+
 impl Row {
     fn upload(&self, session: &mut DagSession, bytes: &[u8]) -> Result<()> {
         if bytes.len() as u64 != self.bytes {
@@ -168,10 +183,37 @@ impl Model<'_> {
         self.row("cursor")?
             .upload(session, &(position as i32).to_le_bytes())?;
         let jobs: Vec<_> = self.programs.sequence(position % 2 != 0, predict).collect();
-        let (reports, elapsed) = timing.trace.submit(session, &jobs)?;
+        let (reports, elapsed) = timing.trace.submit(session, &jobs, self.streamed)?;
         timing.add(&reports, elapsed, predict)?;
         ctx.advance(&[id]);
         Ok(())
+    }
+
+    // TODO(rusty-bends-overhaul): only the complete, single-assignment
+    // token program retains the head input after the final drain.
+    fn read_hidden(&self, session: &mut DagSession) -> Result<Vec<u8>> {
+        let mut tiles = self
+            .plan
+            .tiles
+            .iter()
+            .filter(|t| t.node == "logits_gemm" && t.column == 0);
+        let t = tiles.next().ok_or("missing Direct readout tile")?;
+        let base = self.sram.span();
+        if !self.programs.token()
+            || tiles.next().is_some()
+            || t.second.is_some()
+            || t.routed_slot.is_some()
+            || t.input.overlaps(t.output)
+            || !base.contains(t.input)
+            || t.input.bytes() != 2 * HIDDEN as u64
+        {
+            return Err("invalid Direct readout span".into());
+        }
+        session.download_range(
+            self.sram,
+            t.input.address() - base.address(),
+            t.input.bytes(),
+        )
     }
 
     fn emit(
@@ -179,6 +221,8 @@ impl Model<'_> {
         session: &mut DagSession,
         params: &GenParams,
         report: &mut GenReport,
+        picker: &mut Picker,
+        capture: Option<&mut head::Capture>,
     ) -> Result<i32> {
         let token = self.row("tokens")?.read(session)?;
         let predicted = i32::from_le_bytes(token.try_into().map_err(|_| "invalid argmax output")?);
@@ -188,7 +232,14 @@ impl Model<'_> {
         let pos = report.generated_tokens.len();
         let forced = params.force_tokens.as_ref().and_then(|f| f.get(pos));
         let trace = forced.is_some() && self.verbose;
-        let row = if params.logprobs.is_some() || params.sample_check || forced.is_some() {
+        let sample = params.temperature > 0.0 || params.host_picked();
+        let remote = self.remote.filter(|host| host.needs_row());
+        let mut row = if sample || remote.is_some()
+            || params.logprobs.is_some()
+            || params.sample_check
+            || forced.is_some()
+            || capture.is_some()
+        {
             let raw = self.row("logits")?.read(session)?;
             if raw.len() != VOCAB as usize * 2 {
                 return Err("invalid direct logits extent".into());
@@ -201,7 +252,7 @@ impl Model<'_> {
                 .copied()
                 .map(u16::from_le_bytes)
                 .collect();
-            if params.sample_check {
+            if params.sample_check || capture.is_some() {
                 let mut top = 0;
                 for (i, &v) in values.iter().enumerate().skip(1) {
                     if crate::fp8::bf16_to_f32(v) > crate::fp8::bf16_to_f32(values[top]) {
@@ -216,15 +267,35 @@ impl Model<'_> {
                     .into());
                 }
             }
+            if let Some(c) = capture {
+                c.push(predicted, &raw, &self.read_hidden(session)?)?;
+            }
             Some(values)
         } else {
             None
+        };
+        // A routed service retains its grammar, sampling and logprob state
+        // in the HTTP process. Send the original row before any masking.
+        if let Some(host) = remote {
+            let row = row.as_deref().ok_or("missing Direct host row")?;
+            return host.pick(predicted, row)?.ok_or_else(|| PickRejected("host rejected the row".into()).into());
+        }
+        // Check the device argmax against the original row before applying
+        // any mask. The same input row keys the Wave and Direct samplers.
+        let picked = if sample {
+            let input = report.prompt_tokens + pos - 1;
+            let values = row.as_deref_mut().ok_or("missing Direct sampling row")?;
+            picker
+                .pick(params, values, input as u64)
+                .map_err(PickRejected)?
+        } else {
+            predicted
         };
         Ok(super::super::super::record_pick(
             params,
             VOCAB,
             pos,
-            predicted,
+            picked,
             row.as_deref(),
             &mut report.forks,
             trace,
@@ -237,11 +308,34 @@ impl Model<'_> {
         r: &Request,
         windows: &[ProfileWindow],
         request: u64,
+        cache: &mut cache::Cache,
+        mut taps: Option<&mut taps::Taps>,
     ) -> Result<GenReport> {
         let mut budget = admit(&r.prompt, &r.params)?;
+        if let Some(taps) = taps.as_mut() {
+            taps.begin(r)?;
+        }
+        let mut capture = self.readout.map(|_| head::Capture::default());
+        if capture.is_some()
+            && (request != 0
+                || !self.programs.token()
+                || !matches!(budget.max_new(), 1..=128)
+                || r.params.temperature != 0.0
+                || r.params.host_picked()
+                || r.params.force_tokens.is_some())
+        {
+            return Err(
+                "readout capture requires one unforced greedy request of 1..128 tokens".into(),
+            );
+        }
+        let mut picker = Picker::begin(&r.params, r.prompt.len());
         let mut report = GenReport {
             prompt_tokens: r.prompt.len(),
-            method: "K=0 BF16 Direct-SCAL greedy".into(),
+            method: if r.params.host_picked() || r.params.temperature > 0.0 {
+                format!("K=0 BF16 Direct-SCAL host T={:.2}", r.params.temperature)
+            } else {
+                "K=0 BF16 Direct-SCAL greedy".into()
+            },
             ..Default::default()
         };
         if self.resume.is_some() {
@@ -259,7 +353,16 @@ impl Model<'_> {
         let mut decode = timing(false);
         let cancelled = || r.cancel.load(Ordering::Relaxed) || crate::signals::term_requested();
         let start = Instant::now();
-        self.reset(session)?;
+        let reuse = cache.begin(session, r, self.lease)?;
+        report.prefix_common = reuse.lcp;
+        report.reused_tokens = reuse.resume;
+        if reuse.resume == 0 {
+            self.reset(session)?;
+        } else {
+            self.verify_environment(session)?;
+            ctx.advance(&r.prompt[..reuse.resume as usize]);
+            self.live.set_cached(reuse.resume);
+        }
         if let Some(archive) = &self.resume {
             // TODO(rusty-bends-overhaul): The next input state is chosen by
             // the number of logical rows, independent of the source tile count.
@@ -277,7 +380,7 @@ impl Model<'_> {
                 self.programs.readout(session)?;
             }
         } else {
-            for (position, &id) in r.prompt.iter().enumerate() {
+            for (position, &id) in r.prompt.iter().enumerate().skip(reuse.resume as usize) {
                 if cancelled() {
                     report.stopped_by_cancel = true;
                     return Ok(report);
@@ -288,11 +391,39 @@ impl Model<'_> {
                     &mut ctx,
                     position,
                     id,
-                    last && !budget.is_exhausted(),
+                    last && !budget.is_exhausted() && self.save.is_none(),
                     &mut prefill,
                 )
                 .map_err(|e| format!("direct prefill {position}: {e}"))?;
+                cache.capture(session, &reuse, position as u64 + 1, self.lease)?;
                 self.live.prefill_progress(position as u64 + 1);
+                if let Some(host) = self.remote {
+                    let completed = position as u64 + 1;
+                    if completed.is_multiple_of(32) && host.cancelled(completed)? {
+                        r.cancel.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+            if let Some(archive) = &self.save {
+                // Capture immediately after the body drains. Use the same
+                // read-only normalization and head as an archive resume.
+                let odd = r.prompt.len() % 2 == 1;
+                archive.save_state(&r.prompt, |name, offset, dst| {
+                    self.lease.verify()?;
+                    let field = self.slot(name, odd)?;
+                    let len = dst.len() as u64;
+                    let start = export_offset(field.offset, field.bytes, offset as u64, len)?;
+                    let data = session.download_range(field.buffer, start, len)?;
+                    if data.len() != dst.len() {
+                        return Err("short Direct prefill read".into());
+                    }
+                    dst.copy_from_slice(&data);
+                    Ok(())
+                })?;
+                if !budget.is_exhausted() && !cancelled() {
+                    self.lease.verify()?;
+                    self.programs.readout(session)?;
+                }
             }
         }
         let mut decode_start = None;
@@ -306,13 +437,25 @@ impl Model<'_> {
                 self.step(session, &mut ctx, position, id, true, &mut decode)
                     .map_err(|e| format!("direct decode {position}: {e}"))?;
             }
-            let next = self.emit(session, &r.params, &mut report)?;
+            let next = self.emit(
+                session,
+                &r.params,
+                &mut report,
+                &mut picker,
+                capture.as_mut(),
+            )?;
             if decode_start.is_none() {
                 let now = Instant::now();
                 decode_start = Some(now);
                 self.live
                     .first_token(Some((now - start).as_secs_f64() * 1000.), 1);
             } else {
+                // The first prediction is prefill. A subsequent step reads
+                // generated token i and supplies its row, as on Wave.
+                if let Some(taps) = taps.as_mut().filter(|_| r.params.insight.is_some()) {
+                    self.lease.verify()?;
+                    taps.step(session, (r.prompt.len() + report.generated_tokens.len()) as u64)?;
+                }
                 self.live
                     .step_with(1, 0, 0, readout::step_key(1, false), || {
                         readout::step(self.spec, KV_CHUNK, 1)
@@ -320,9 +463,7 @@ impl Model<'_> {
             }
             budget.record_emitted(1);
             report.generated_tokens.push(next);
-            r.reply
-                .send(Ok(Event::Token(next)))
-                .map_err(|_| "direct request closed")?;
+            r.token(next)?;
             if r.params.stop_on_eos
                 && (self.spec.eos_token_ids.contains(&next)
                     || r.params.extra_eos_ids.contains(&next))
@@ -360,6 +501,11 @@ impl Model<'_> {
         self.verify_environment(session)?;
         prefill.trace.finish()?;
         decode.trace.finish()?;
+        if let (Some(path), Some(rows)) = (self.readout, capture) {
+            if !report.stopped_by_cancel {
+                rows.save(path, &report.generated_tokens)?;
+            }
+        }
         Ok(report)
     }
 }
@@ -367,6 +513,20 @@ impl Model<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefill_reads_end_at_the_field_boundary() {
+        assert_eq!(export_offset(4096, 1024, 512, 512).unwrap(), 4608);
+        for (base, length, off, size) in [
+            (4096, 1024, 513, 512),
+            (0, 16, 0, 0),
+            (0, 16, u64::MAX, 8),
+            (u64::MAX - 7, 32, 8, 8),
+            (u64::MAX - 7, 32, 0, 8),
+        ] {
+            assert!(export_offset(base, length, off, size).is_err());
+        }
+    }
 
     #[test]
     fn direct_bounds_precede_embedding_or_state_access() {
@@ -381,7 +541,32 @@ mod tests {
         assert!(admit(&[0], &p).is_err());
         p.force_tokens = None;
         p.temperature = 0.5;
+        assert!(admit(&[0], &p).is_ok());
+        p.temperature = f32::NAN;
         assert!(admit(&[0], &p).is_err());
+        p.temperature = -1.0;
+        assert!(admit(&[0], &p).is_err());
+        p.temperature = 1.0;
+        p.top_p = 1.01;
+        assert!(admit(&[0], &p).is_err());
+        p.top_p = 0.9;
+        p.min_p = -0.01;
+        assert!(admit(&[0], &p).is_err());
+        p.min_p = 0.05;
+        p.spec_k = Some(0);
+        assert!(admit(&[0], &p).is_ok());
+        p.spec_k = Some(1);
+        assert!(admit(&[0], &p).is_err());
+    }
+
+    #[test]
+    fn picker_rejections_cannot_be_confused_with_failed_device_checks() {
+        let rejected: Box<dyn std::error::Error> = PickRejected("no token".into()).into();
+        assert!(rejected.is::<PickRejected>());
+        assert_eq!(rejected.to_string(), "no token");
+        // Matching the message alone cannot permit another request.
+        let failed: Box<dyn std::error::Error> = rejected.to_string().into();
+        assert!(!failed.is::<PickRejected>());
     }
 
     #[test]

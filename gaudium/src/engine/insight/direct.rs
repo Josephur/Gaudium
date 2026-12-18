@@ -1,0 +1,573 @@
+//! Optional synchronous Radar and Mind Reader for a single leased DAG owner.
+//!
+//! Every view is a named, drained tensor of the current step. A producer
+//! must preserve it until step() returns, including the complete accepted
+//! KV prefix. The firmware owns the reductions. The host stages query
+//! and hidden rows, while the NIC reads the live HBM keys in place. No private worker or SCAL stream
+//! outlives a request. The asynchronous Wave path remains independent.
+pub(crate) mod profile;
+pub(crate) use profile::VerifiedArcs;
+
+use super::{
+    fw, kv_cache, options, selftest, v, Cores, ProbeSet, ProbeSetup, RadarGeometry, RadarPick,
+    RadarSetup, RadarShape, TapModel,
+};
+use crate::nic::{
+    cores::DirectLink,
+    insight::{InsightTap, Item, ProbeFrame, RadarFrame},
+    wire,
+};
+use g2cf_exec::{
+    arena::{Span, CACHE_LINE},
+    runtime::dag::{DagSession, ResidentBuffer},
+};
+use std::{path::Path, sync::Arc};
+
+pub(crate) type View = (ResidentBuffer, Span);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TapNames {
+    pub(crate) query: Option<String>,
+    pub(crate) kcache: Option<String>,
+    pub(crate) hidden: Option<String>,
+}
+
+/// The rows belong to a single lane, in the order delivered to the caller.
+/// valid counts final KV positions, excluding rejected or future rows.
+pub(crate) struct DirectStep<'a> {
+    pub(crate) lane: usize,
+    pub(crate) valid: u64,
+    pub(crate) trows: u64,
+    pub(crate) rows: &'a [u32],
+    pub(crate) query: Option<View>,
+    pub(crate) hidden: Option<View>,
+}
+
+#[derive(Debug)]
+pub(crate) struct DirectPlan {
+    model: TapModel,
+    max_ctx: u64,
+    lanes: u64,
+    names: TapNames,
+    radar: Option<RadarPick>,
+    probes: Option<Arc<ProbeSet>>,
+    layout: Layout,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Layout {
+    query_row: u64,
+    hidden_row: u64,
+    weights: u64,
+    staging: u64,
+    bytes: u64,
+}
+
+impl Layout {
+    // TODO(rusty-bends-overhaul): Summary, probe and staging intervals
+    // are disjoint. The alternative placement fits a single ARC window.
+    fn new(
+        model: &TapModel,
+        radar: Option<RadarPick>,
+        probes: Option<&ProbeSet>,
+    ) -> Result<Self, String> {
+        let (summary, query_row) = if let Some(pick) = radar {
+            super::radar_reads(model)?;
+            let row = v::rd_row_bytes(model.nkv, model.dh, fw::EXP_PAD);
+            (
+                pick.cap() * row,
+                model.nkv * model.gq * model.dh * kv_cache::elem_bytes(model.kv_dtype),
+            )
+        } else {
+            (0, 0)
+        };
+        let (weight_bytes, hidden_row) = match probes {
+            Some(p) => (p.hidden * p.probes.len() as u64, model.hidden_stride),
+            None => (0, 0),
+        };
+        let weights = summary.next_multiple_of(CACHE_LINE);
+        let staging = weights + weight_bytes.next_multiple_of(CACHE_LINE);
+        let bytes = query_row
+            .max(hidden_row)
+            .checked_mul(fw::MAX_STEP_ROWS)
+            .and_then(|n| staging.checked_add(n))
+            .and_then(|n| n.checked_next_multiple_of(CACHE_LINE))
+            .filter(|&n| n > staging && n <= fw::WIN_SPAN / 2)
+            .ok_or("invalid Direct NIC workspace")?;
+        Ok(Self {
+            query_row,
+            hidden_row,
+            weights,
+            staging,
+            bytes,
+        })
+    }
+
+    fn window(self, allocation: Span) -> Result<Span, String> {
+        if !wire::in_device_range(allocation.address(), allocation.bytes())
+            || !allocation.address().is_multiple_of(CACHE_LINE)
+            || allocation.bytes() != v::nc_window_room(self.bytes)
+        {
+            return Err("invalid Direct NIC allocation".into());
+        }
+        let addr = v::nc_window_place(allocation.address(), self.bytes, fw::WIN_SPAN);
+        if !v::nc_in_window(addr, self.bytes, fw::WIN_SPAN) {
+            return Err("Direct NIC allocation crossed an ARC window".into());
+        }
+        allocation
+            .subspan(addr - allocation.address(), self.bytes)
+            .map_err(|e| e.to_string())
+    }
+}
+
+impl DirectPlan {
+    /// Use the same active model and feature decisions as Wave. The caller
+    /// must also enforce the backend's profile, schedule and lease policy.
+    pub(crate) fn new(
+        model: TapModel,
+        max_ctx: u64,
+        lanes: u64,
+        probes_file: Option<&Path>,
+    ) -> Result<Option<Self>, String> {
+        let o = options::get();
+        if o.asks_steer() || o.watchdog || o.recorder || o.capture_dir.is_some() {
+            return Err("Direct NIC taps support only context radar and mind reader".into());
+        }
+        if !o.any() {
+            return Ok(None);
+        }
+        if !(1..=fw::MAX_CHUNKS).contains(&lanes)
+            || !(1..=u32::MAX as u64).contains(&max_ctx)
+            || !(1..=u32::MAX as u64).contains(&model.kv_chunk)
+        {
+            return Err("invalid Direct NIC lane or context geometry".into());
+        }
+        let Some(w) = super::want(&model, max_ctx, lanes, Cores::all(), probes_file, None)? else {
+            return Ok(None);
+        };
+        Self::from_selection(model, max_ctx, lanes, w.radar, w.probes).map(Some)
+    }
+
+    fn from_selection(
+        model: TapModel,
+        max_ctx: u64,
+        lanes: u64,
+        radar: Option<RadarPick>,
+        probes: Option<Arc<ProbeSet>>,
+    ) -> Result<Self, String> {
+        let names = TapNames {
+            query: radar.map(|r| (model.query_name)(r.unit)),
+            kcache: radar.map(|r| (model.kcache_name)(r.unit)),
+            hidden: probes.as_ref().map(|p| (model.hidden_name)(p.layer)),
+        };
+        let layout = Layout::new(&model, radar, probes.as_deref())?;
+        Ok(Self {
+            model,
+            max_ctx,
+            lanes,
+            names,
+            radar,
+            probes,
+            layout,
+        })
+    }
+
+    pub(crate) fn names(&self) -> &TapNames {
+        &self.names
+    }
+
+    pub(crate) fn hbm_bytes(&self) -> u64 {
+        v::nc_window_room(self.layout.bytes)
+    }
+
+    // TODO(rusty-bends-overhaul): Each lane owns a complete, disjoint
+    // cache for this layer, including the padding of its last KV chunk.
+    fn check_keys(&self, keys: &[Span]) -> Result<(), String> {
+        let count = if self.radar.is_some() { self.lanes } else { 0 };
+        if keys.len() as u64 != count {
+            return Err("wrong Direct NIC key-cache count".into());
+        }
+        for (i, &key) in keys.iter().enumerate() {
+            let m = &self.model;
+            let bytes = self.max_ctx.next_multiple_of(m.kv_chunk)
+                * m.nkv
+                * m.dh
+                * kv_cache::elem_bytes(m.kv_dtype);
+            if !wire::in_device_range(key.address(), key.bytes())
+                || key.bytes() != bytes
+                || !key.address().is_multiple_of(4)
+                || keys[..i].iter().any(|&other| other.overlaps(key))
+            {
+                return Err(format!("invalid Direct NIC key cache for lane {i}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// After authenticated discovery, on the owning thread. One cache
+    /// view per lane in lane order, or none for a probes-only plan.
+    pub(crate) fn bind(
+        self,
+        session: &mut DagSession,
+        verified: &VerifiedArcs,
+        keys: &[View],
+    ) -> Result<DirectTaps, String> {
+        verified.take(self.radar.is_some(), self.probes.is_some())?;
+        self.check_keys(&keys.iter().map(|v| v.1).collect::<Vec<_>>())?;
+        let segments = session.hbm_segments();
+        for &(allocation, span) in keys {
+            if !allocation.span().contains(span) || !segments.iter().any(|s| s.contains(span)) {
+                return Err("Direct NIC key cache is outside the owner".into());
+            }
+        }
+        let fd = crate::synapse::flight_recorder::find_device_fd()
+            .ok_or("Direct NIC taps require exactly one open accelerator")?;
+        let buffer = session
+            .alloc_hbm(self.hbm_bytes())
+            .map_err(|e| e.to_string())?;
+        let window = self.layout.window(buffer.span())?;
+        if keys.iter().any(|k| k.1.overlaps(buffer.span())) {
+            return Err("Direct NIC key cache aliases workspace".into());
+        }
+        let offset = window.address() - buffer.address();
+        let radar = if let Some(pick) = self.radar {
+            let geo = RadarGeometry {
+                layer: pick.unit,
+                setup: RadarSetup {
+                    shape: radar_shape(&self.model),
+                    cap: pick.cap(),
+                    sum_addr: window.address(),
+                },
+                chunk_tokens: pick.chunk_tokens,
+                kv_chunk: self.model.kv_chunk,
+                kcaches: keys.iter().map(|(_, s)| (s.address(), s.bytes())).collect(),
+            };
+            let mut link = DirectLink::open(fd, fw::ARC_RADAR, fw::ROLE_RADAR)?;
+            geo.setup.configure(&mut link.0)?;
+            Some((link, geo))
+        } else {
+            None
+        };
+        let probes = if let Some(set) = self.probes {
+            let setup = ProbeSetup {
+                probes: set.probes.len() as u64,
+                hidden: set.hidden,
+                x_base: set.x_base,
+                w_addr: window.address() + self.layout.weights,
+            };
+            let weights = set.weight_bytes();
+            if weights.len() as u64 != setup.w_bytes()
+                || setup.w_bytes() > self.layout.staging - self.layout.weights
+            {
+                return Err("Direct NIC probe weights do not fit".into());
+            }
+            session
+                .upload_range(buffer, offset + self.layout.weights, &weights)
+                .map_err(|e| e.to_string())?;
+            let mut link = DirectLink::open(fd, fw::ARC_PROBES, fw::ROLE_PROBES)?;
+            setup.configure(&mut link.0)?;
+            Some((link, setup, set))
+        } else {
+            None
+        };
+        eprintln!(
+            "[gaudium] Direct-SCAL NIC configured for radar={:?} probes={:?}, {} lanes, {} bytes",
+            self.names.query,
+            self.names.hidden,
+            self.lanes,
+            buffer.bytes()
+        );
+        Ok(DirectTaps {
+            radar,
+            probes,
+            workspace: Workspace {
+                buffer,
+                offset: offset + self.layout.staging,
+                bytes: self.layout.bytes - self.layout.staging,
+            },
+            layout: self.layout,
+            lanes: (0..self.lanes).map(|_| Lane::default()).collect(),
+            keys: keys.to_vec(),
+            max_ctx: self.max_ctx,
+            failed: false,
+        })
+    }
+}
+
+fn radar_shape(m: &TapModel) -> RadarShape {
+    RadarShape {
+        nkv: m.nkv as usize,
+        dh: m.dh as usize,
+        elem: kv_cache::elem_bytes(m.kv_dtype) as usize,
+        gq: m.gq as usize,
+        k_base: 122,
+        hx: vec![0; m.nkv as usize],
+        lut: if v::kv_uses_fp8_qk(m.kv_dtype) {
+            selftest::fp8_lut()
+        } else {
+            vec![0; 256]
+        },
+    }
+}
+
+#[derive(Default)]
+struct Lane {
+    tap: Option<InsightTap>,
+    step: u64,
+    valid: u64,
+    emitted: u64,
+    summarised: u64,
+}
+
+struct Workspace {
+    buffer: ResidentBuffer,
+    offset: u64,
+    bytes: u64,
+}
+
+impl Workspace {
+    // TODO(rusty-bends-overhaul): The SDK checks both handles against the
+    // active owner. The private plane is reused only after an acknowledgement.
+    fn stage(&self, session: &mut DagSession, (allocation, span): View) -> Result<u64, String> {
+        if !allocation.span().contains(span)
+            || span.overlaps(self.buffer.span())
+            || span.bytes() > self.bytes
+        {
+            return Err("unowned Direct NIC activation".into());
+        }
+        let data = session
+            .download_range(
+                allocation,
+                span.address() - allocation.address(),
+                span.bytes(),
+            )
+            .map_err(|e| e.to_string())?;
+        session
+            .upload_range(self.buffer, self.offset, &data)
+            .map_err(|e| e.to_string())?;
+        Ok(self.buffer.address() + self.offset)
+    }
+}
+
+pub(crate) struct DirectTaps {
+    radar: Option<(DirectLink, RadarGeometry)>,
+    probes: Option<(DirectLink, ProbeSetup, Arc<ProbeSet>)>,
+    workspace: Workspace,
+    layout: Layout,
+    lanes: Vec<Lane>,
+    keys: Vec<View>,
+    max_ctx: u64,
+    failed: bool,
+}
+
+fn core_us(cycles: u32) -> Result<f32, String> {
+    if cycles == 0 {
+        return Err("Direct NIC returned zero elapsed cycles".into());
+    }
+    Ok((f64::from(cycles) / selftest::CORE_HZ * 1e6) as f32)
+}
+
+// TODO(rusty-bends-overhaul): Only committed rows from this step are read,
+// and only complete chunks of the new monotonic KV prefix are summarised.
+fn validate_rows(
+    trows: u64,
+    rows: &[u32],
+    previous: u64,
+    valid: u64,
+    max_ctx: u64,
+) -> Result<(), String> {
+    if !(1..=fw::MAX_STEP_ROWS).contains(&trows)
+        || rows.is_empty()
+        || rows.len() as u64 > fw::MAX_ROWS
+        || rows.iter().any(|&r| u64::from(r) >= trows)
+        || rows.windows(2).any(|r| r[0] >= r[1])
+        || valid > max_ctx
+        || valid.saturating_sub(previous) < rows.len() as u64
+    {
+        return Err("invalid Direct NIC rows or committed KV prefix".into());
+    }
+    Ok(())
+}
+
+fn check_plane(
+    plane: Option<View>,
+    row_bytes: u64,
+    trows: u64,
+    keys: &[View],
+) -> Result<(), String> {
+    match plane {
+        None if row_bytes == 0 => Ok(()),
+        Some((buffer, span))
+            if span.bytes() == row_bytes * trows
+                && buffer.span().contains(span)
+                && keys.iter().all(|k| !span.overlaps(k.1)) =>
+        {
+            Ok(())
+        }
+        _ => Err("Direct NIC activation is absent, aliased or the wrong size".into()),
+    }
+}
+
+impl DirectTaps {
+    /// Call even on an opt-out. Rebuild summaries from the owned final
+    /// prefix after a restore or a model switch, never from another job.
+    pub(crate) fn begin_request(
+        &mut self,
+        lane: usize,
+        tap: Option<InsightTap>,
+    ) -> Result<(), String> {
+        if self.failed {
+            return Err("Direct NIC taps retired after failure".into());
+        }
+        *self.lanes.get_mut(lane).ok_or("invalid Direct NIC lane")? = Lane {
+            tap,
+            ..Lane::default()
+        };
+        Ok(())
+    }
+
+    /// Called after the producer drain and before the next overwrite.
+    /// A failure retires the session. No fabricated or partial frames.
+    pub(crate) fn step(
+        &mut self,
+        session: &mut DagSession,
+        step: DirectStep<'_>,
+    ) -> Result<(), String> {
+        if self.failed {
+            return Err("Direct NIC taps retired after failure".into());
+        }
+        let lane = step.lane;
+        let result = self.collect(session, step);
+        if let Err(why) = &result {
+            self.failed = true;
+            if let Some(tap) = self.lanes.get(lane).and_then(|l| l.tap.as_ref()) {
+                tap.no_readout(why);
+            }
+        }
+        result
+    }
+
+    fn collect(&mut self, session: &mut DagSession, s: DirectStep<'_>) -> Result<(), String> {
+        let lane = self
+            .lanes
+            .get_mut(s.lane)
+            .ok_or("invalid Direct NIC lane")?;
+        let Some(tap) = &lane.tap else { return Ok(()) };
+        validate_rows(s.trows, s.rows, lane.valid, s.valid, self.max_ctx)?;
+        check_plane(s.query, self.layout.query_row, s.trows, &self.keys)?;
+        check_plane(s.hidden, self.layout.hidden_row, s.trows, &self.keys)?;
+        if let (Some(q), Some(h)) = (s.query, s.hidden) {
+            if q.1.overlaps(h.1) {
+                return Err("Direct NIC query and hidden views overlap".into());
+            }
+        }
+        let base = tap.base();
+        let gen_from = base
+            .checked_add(lane.emitted)
+            .ok_or("Direct NIC token offset overflow")?;
+        let gen_to = gen_from
+            .checked_add(s.rows.len() as u64)
+            .ok_or("Direct NIC token count overflow")?;
+        let mut pending = Vec::with_capacity(2);
+        if let (Some((link, geo)), Some(query)) = (&mut self.radar, s.query) {
+            let need = v::rd_ready(s.valid, geo.chunk_tokens);
+            let per = geo.per_lane();
+            if need > per {
+                return Err("short Direct NIC summary table".into());
+            }
+            if need > 0 {
+                let addr = self.workspace.stage(session, query)?;
+                if lane.summarised == 0 {
+                    // Let the SDK verify the session ID of the complete HBM
+                    // handle before giving the NIC any of its key addresses.
+                    let (buffer, span) = self.keys[s.lane];
+                    session
+                        .download_range(buffer, span.address() - buffer.address(), 4)
+                        .map_err(|e| e.to_string())?;
+                }
+                for chunk in lane.summarised..need {
+                    let pieces = geo
+                        .chunk_pieces(s.lane, chunk)
+                        .ok_or("invalid Direct NIC key pieces")?;
+                    if pieces.is_empty() || pieces.len() as u64 > fw::MAX_PIECES {
+                        return Err("Direct NIC key chunk exceeds piece limit".into());
+                    }
+                    wire::radar_chunk(
+                        &mut link.0,
+                        v::rd_lane_chunk(s.lane as u64, per, chunk),
+                        &pieces,
+                    )?;
+                }
+                lane.summarised = need;
+                let first = v::rd_lane_chunk(s.lane as u64, per, 0);
+                let (scores, exp, ack) =
+                    wire::radar_score(&mut link.0, addr, s.trows, s.rows, first + need)?;
+                let scores = scores
+                    .get(first as usize..)
+                    .filter(|r| r.len() == need as usize && !r.contains(&i32::MIN))
+                    .ok_or("incomplete Direct NIC scores")?
+                    .to_vec();
+                pending.push(Item::Radar(RadarFrame {
+                    step: lane.step,
+                    gen_from,
+                    gen_to,
+                    chunk_tokens: geo.chunk_tokens,
+                    scores,
+                    exp,
+                    core_us: core_us(ack.value)?,
+                }));
+            }
+        }
+        if let (Some((link, setup, set)), Some(hidden)) = (&mut self.probes, s.hidden) {
+            let addr = self.workspace.stage(session, hidden)?;
+            let (raw, ack) = setup.step(&mut link.0, addr, self.layout.hidden_row, s.rows)?;
+            let values = products(set, raw, s.rows.len())?;
+            pending.push(Item::Probes(ProbeFrame {
+                step: lane.step,
+                base,
+                gen_from,
+                values,
+                core_us: core_us(ack.value)?,
+            }));
+        }
+        for frame in pending {
+            tap.push(frame);
+        }
+        lane.emitted = gen_to - base;
+        lane.valid = s.valid;
+        lane.step += 1;
+        Ok(())
+    }
+
+    /// Both mailboxes must settle before the DAG releases user memory.
+    pub(crate) fn close(mut self) -> Result<(), String> {
+        let radar = self.radar.as_mut().map(|v| v.0.close()).transpose();
+        let probes = self.probes.as_mut().map(|v| v.0.close()).transpose();
+        radar?;
+        probes?;
+        eprintln!("[gaudium] Direct-SCAL NIC taps stopped");
+        Ok(())
+    }
+}
+
+fn products(set: &ProbeSet, raw: Vec<Vec<i32>>, rows: usize) -> Result<Vec<Vec<f32>>, String> {
+    if raw.len() != rows || raw.iter().any(|r| r.len() != set.probes.len()) {
+        return Err("incomplete Direct NIC probe products".into());
+    }
+    let values: Vec<Vec<_>> = raw
+        .iter()
+        .map(|row| {
+            row.iter()
+                .enumerate()
+                .map(|(p, &x)| set.value(p, x))
+                .collect()
+        })
+        .collect();
+    if !values.iter().flatten().all(|v| v.is_finite()) {
+        return Err("non-finite Direct NIC probe value".into());
+    }
+    Ok(values)
+}
+
+#[cfg(test)]
+mod tests;

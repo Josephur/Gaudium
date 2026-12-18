@@ -75,6 +75,41 @@ impl Storage {
         self.state.len()
     }
 
+    /// Cache all K/V and indexer rows, then the two parities of each
+    /// recurrent state. No weights, transient checkpoints or step I/O.
+    // TODO(rusty-bends-overhaul): The complete persistent state is one
+    // aligned interval from the end of the weights to the last pair.
+    pub(in super::super) fn prefix_bytes(&self) -> Result<u64> {
+        let mut end = self
+            .weights
+            .checked_add(self.kv)
+            .ok_or("cache size overflow")?;
+        if self.kv == 0 || self.state.is_empty() || !self.weights.is_multiple_of(CACHE_LINE) {
+            return Err("missing Direct prefix state".into());
+        }
+        for pair in self.state.values() {
+            for region in pair {
+                if region.offset != end || region.bytes == 0 {
+                    return Err("noncontiguous Direct prefix state".into());
+                }
+                end = end
+                    .checked_add(region.bytes)
+                    .and_then(|x| x.checked_next_multiple_of(CACHE_LINE))
+                    .ok_or("Direct state pair overflow")?;
+            }
+        }
+        if end
+            > self
+                .bytes
+                .checked_sub(self.step_io)
+                .ok_or("invalid Direct cache limit")?
+            || !end.is_multiple_of(CACHE_LINE)
+        {
+            return Err("Direct prefix extends into scratch".into());
+        }
+        Ok(end - self.weights)
+    }
+
     /// Physical HBM weights only. Consumed halves and hot parameters have no allocation here.
     pub(in super::super) fn weight_names(&self) -> impl Iterator<Item = &str> {
         self.fixed

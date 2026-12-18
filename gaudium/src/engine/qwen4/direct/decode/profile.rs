@@ -20,6 +20,15 @@ fn includes(w: &ProfileWindow, step: u64) -> bool {
     (w.first..=w.last).contains(&step)
 }
 
+// TODO(rusty-bends-overhaul): Reserve one of 128 credits. Only the separate
+// cursor reset can contribute an increment beyond the immutable program.
+fn valid_credits(submissions: u32, peak: u32, expected: u32, seen: u32) -> bool {
+    (1..=expected).contains(&submissions)
+        && (1..128).contains(&peak)
+        && peak <= expected
+        && seen.checked_sub(expected).is_some_and(|extra| extra <= 1)
+}
+
 impl Trace {
     pub(super) fn new(windows: &[ProfileWindow], request: u64, prefill: bool) -> Self {
         Self {
@@ -36,6 +45,7 @@ impl Trace {
         &mut self,
         session: &mut DagSession,
         jobs: &[&PreparedDag],
+        streamed: bool,
     ) -> Result<(Vec<RunReport>, Duration)> {
         let step = self.next;
         self.next += 1;
@@ -45,6 +55,28 @@ impl Trace {
             let reports = trace.runs.iter().map(|r| r.report).collect();
             self.rows.push((step, trace));
             Ok((reports, wall))
+        } else if streamed {
+            let start = Instant::now();
+            let execution = session.run_sequence_streamed(jobs)?;
+            // The SDK drains before changing programs. Never retry a partially
+            // executed sequence, as that would advance recurrent state twice.
+            if execution.runs.len() != jobs.len() || jobs.is_empty() {
+                return Err("incomplete streamed Direct-SCAL sequence".into());
+            }
+            let mut reports = Vec::with_capacity(jobs.len());
+            for (i, (run, program)) in execution.runs.into_iter().zip(jobs).enumerate() {
+                let stats = run.host.streaming.ok_or("missing Direct-SCAL stream report")?;
+                if !valid_credits(
+                    stats.submissions,
+                    stats.peak_credits,
+                    program.increments(),
+                    run.report.compute_increments,
+                ) {
+                    return Err(format!("invalid stream credits at row {step}, program {i}").into());
+                }
+                reports.push(run.report);
+            }
+            Ok((reports, start.elapsed()))
         } else {
             let start = Instant::now();
             Ok((session.run_sequence(jobs)?, start.elapsed()))
@@ -130,6 +162,25 @@ impl Trace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn credits_cover_only_the_program_and_optional_cursor_reset() {
+        assert!(valid_credits(1, 53, 53, 53));
+        assert!(valid_credits(7, 127, 222, 223));
+        for (n, peak, expected, seen) in [
+            (0, 1, 1, 1),
+            (2, 1, 1, 1),
+            (1, 0, 1, 1),
+            (1, 2, 1, 1),
+            (1, 128, 128, 128),
+            (1, 1, 0, 0),
+            (1, 1, 2, 1),
+            (1, 1, 1, 3),
+            (1, 1, u32::MAX, 0),
+        ] {
+            assert!(!valid_credits(n, peak, expected, seen));
+        }
+    }
+
     #[test]
     fn windows_select_rows_of_one_request_and_phase() {
         let windows = [

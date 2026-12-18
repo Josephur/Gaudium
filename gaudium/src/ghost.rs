@@ -1,11 +1,10 @@
 //! Ghost drafts (`--ghost-drafts`): the drafts a speculative step verifies, handed to the server
 //! while the step runs, so a streamed reply that asked can show them ahead of its text.
 //!
-//! This is observation only. The engine reads the step's block of ids back after the step that
-//! wrote them has completed (a read on the copy stream, beside the launch that reads them), and
-//! nothing it reads goes back to the card: the tokens a request generates are the same with
-//! ghost drafts on or off. Which rows it reads is decided by the verified core
-//! (`verified/ghost.bend`, [`rows`]).
+//! This is observation only. The engine uses the host's verify inputs when available, or
+//! reads the finished block on the copy stream beside the launch that reads it. The readout
+//! never feeds back into generation. The verified core (`verified/ghost.bend`, [`rows`])
+//! bounds the rows shown.
 
 use std::sync::Arc;
 
@@ -24,8 +23,8 @@ pub struct GhostDraft {
 }
 
 /// A request's ghost-draft readout: the engine calls it once per speculative step whose drafts
-/// it read, on its own thread, between the step's tokens and its report (or right after the
-/// step's launch).
+/// it read, on its own thread, either around launch or between the preceding step's tokens
+/// and its report.
 #[derive(Clone)]
 pub struct GhostTap {
     sink: Arc<dyn Fn(&GhostDraft) + Send + Sync>,
@@ -46,6 +45,20 @@ impl GhostTap {
 
     pub fn emit(&self, d: &GhostDraft) {
         (self.sink)(d)
+    }
+
+    /// Preview a linear verify step with no report pending. `inputs` is the exact host
+    /// slice for this launch, including the anchor and excluding unused block capacity.
+    pub(crate) fn preview_inputs(&self, inputs: &[i32], room: u64) {
+        let width = inputs.len().saturating_sub(1) as u64;
+        let count = rows(width, width, room, inputs.len() as u64) as usize;
+        if count > 0 {
+            self.emit(&GhostDraft {
+                ids: inputs[1..=count].to_vec(),
+                width,
+                before_report: false,
+            });
+        }
     }
 }
 
@@ -71,6 +84,34 @@ mod tests {
         assert_eq!(rows(15, 15, 100, 8), 7);
         assert_eq!(rows(0, 15, 100, 16), 0);
         assert_eq!(rows(7, 7, 7, 0), 0);
+    }
+
+    #[test]
+    fn host_preview_skips_the_anchor_and_preserves_verify_width_on_a_short_tail() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tap = GhostTap::new(move |d| tx.send(d.clone()).unwrap());
+        let block = [90, 11, 12, 13, 14];
+        tap.preview_inputs(&block[..3], 9);
+        tap.preview_inputs(&block, 1);
+        for (width, ids) in [(2, vec![11, 12]), (4, vec![11])] {
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                GhostDraft {
+                    ids,
+                    width,
+                    before_report: false,
+                }
+            );
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn host_preview_sends_nothing_without_drafts_or_room() {
+        let tap = GhostTap::new(|_| panic!("unexpected preview"));
+        tap.preview_inputs(&[], 10);
+        tap.preview_inputs(&[90], 10);
+        tap.preview_inputs(&[90, 11], 0);
     }
 
     #[test]

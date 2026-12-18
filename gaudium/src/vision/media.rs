@@ -3,8 +3,8 @@
 //!
 //! - An **image** is one file. It is decoded (`vision::decode`), turned by its EXIF
 //!   orientation, and prepared by the image processor (`preprocess::prepare_image`).
-//! - A **video** is its frames: an animated image file (GIF, WebP) or a list of image files
-//!   with the frames' rate or times. The server decodes no video container. The frames the
+//! - A **video** can be an animation (GIF, WebP), a list of image files with their rate or
+//!   timestamps, or an MP4 stream supported by the hardware decoder. The frames the
 //!   model is shown are sampled the way the checkpoint's video processor samples them (its
 //!   frames per second, between its fewest and most frames), resized under one pixel budget for
 //!   the whole video, and grouped into temporal patches. In the prompt each temporal patch is a
@@ -384,21 +384,33 @@ fn check_tower_fit(img: &PreparedImage, serve: &VisionServe) -> Result<(), Strin
     }
 }
 
+type MediaPool = std::sync::Mutex<crate::media::MediaRuntime>;
+
+/// An early CPU request may share the pool while a different request
+/// owns the resident device. Only the owner can use hardware routing.
+#[derive(Clone, Copy)]
+pub(crate) enum DecodePass<'a> {
+    Cpu(&'a MediaPool),
+    Routed(&'a MediaPool),
+}
+
 fn prepare_one_image(
     bytes: &[u8],
     serve: &VisionServe,
     with_pixels: bool,
-    media_rt: Option<&std::sync::Mutex<crate::media::MediaRuntime>>,
+    decoder: Option<DecodePass<'_>>,
 ) -> Result<PreparedImage, String> {
     let (rgb, width, height) = if with_pixels {
-        let rgb = if let Some(rt_mu) = media_rt {
-            let mut rt = rt_mu.lock().unwrap();
-            let frame = rt
-                .decode_still_image(bytes, &serve.decode_limits())
-                .map_err(|e| match e {
-                    crate::media::MediaError::Decode(msg) => msg,
-                    other => other.to_string(),
-                })?;
+        let rgb = if let Some(pass) = decoder {
+            let limits = serve.decode_limits();
+            let frame = match pass {
+                DecodePass::Cpu(rt) => rt.lock().unwrap().decode_cpu_still(bytes, &limits),
+                DecodePass::Routed(rt) => rt.lock().unwrap().decode_still_image(bytes, &limits),
+            }
+            .map_err(|e| match e {
+                crate::media::MediaError::Decode(msg) => msg,
+                other => other.to_string(),
+            })?;
             let w = frame.surface.width as usize;
             let h = frame.surface.height as usize;
             let pixels = frame.into_rgb8()?;
@@ -433,6 +445,38 @@ fn is_mp4_container(bytes: &[u8]) -> bool {
         && !at(8, b"heic")
         && !at(8, b"heix")
         && !at(8, b"mif1")
+}
+
+/// Only inspect input bytes and capabilities here. A server must already
+/// hold its card turn before asking for pixels from the hardware decoder.
+pub(crate) fn needs_card_decode(
+    refs: &[MediaRef],
+    serve: &VisionServe,
+    runtime: &std::sync::Mutex<crate::media::MediaRuntime>,
+) -> bool {
+    use crate::{core::vdec::is_hw_route, media::inspect_jpeg_for_vdec};
+    let allow_jpeg = {
+        let rt = runtime.lock().unwrap();
+        if !rt.hw_backend_available() {
+            return false;
+        }
+        crate::verified::vdec_mode_codec_allowed(
+            rt.config.mode,
+            crate::verified::VdecCodec::VdecCodecJpegBaseline,
+        )
+    };
+    refs.iter().any(|item| match item {
+        MediaRef::Animation(url) => {
+            inline_bytes(url, &serve.limits).is_ok_and(|bytes| is_mp4_container(&bytes))
+        }
+        MediaRef::Image(url) if allow_jpeg => inline_bytes(url, &serve.limits)
+            .ok()
+            .and_then(|bytes| inspect_jpeg_for_vdec(&bytes))
+            .is_some_and(|(codec, w, h)| {
+                is_hw_route(runtime.lock().unwrap().route_vdec(codec, w, h))
+            }),
+        _ => false,
+    })
 }
 
 /// Where a video's frames come from, after the request's references are resolved.
@@ -673,6 +717,19 @@ impl RequestMedia {
         with_pixels: bool,
         media_rt: Option<&std::sync::Mutex<crate::media::MediaRuntime>>,
     ) -> Result<Self, String> {
+        Self::prepare_pass(refs, serve, with_pixels, media_rt.map(DecodePass::Routed))
+    }
+
+    pub(crate) fn prepare_pass(
+        refs: &[MediaRef],
+        serve: &VisionServe,
+        with_pixels: bool,
+        decoder: Option<DecodePass<'_>>,
+    ) -> Result<Self, String> {
+        let media_rt = match decoder {
+            Some(DecodePass::Routed(rt)) => Some(rt),
+            _ => None,
+        };
         let t0 = Instant::now();
         serve.limits.check_count(refs.len())?;
         let mut rows = EmbRows::new(serve.max_tokens);
@@ -692,7 +749,7 @@ impl RequestMedia {
                     let named = |e: String| format!("image {n_img}: {e}");
                     let bytes = inline_bytes(url, &serve.limits).map_err(named)?;
                     let img =
-                        prepare_one_image(&bytes, serve, with_pixels, media_rt).map_err(named)?;
+                        prepare_one_image(&bytes, serve, with_pixels, decoder).map_err(named)?;
                     take(
                         &mut rows,
                         grid_tokens(img.grid_h, img.grid_w, serve.spec.merge),
@@ -761,6 +818,28 @@ impl RequestMedia {
 
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
+    }
+
+    /// The sizing pass and the pixel pass must describe the same tower
+    /// inputs in the same order, even when their total token counts agree.
+    pub(crate) fn matches_pixels(&self, decoded: &Self) -> bool {
+        let layout = |p: &PreparedImage| {
+            (p.src_width, p.src_height, p.width, p.height, p.grid_h, p.grid_w, p.row_len, p.merge)
+        };
+        self.counts() == decoded.counts()
+            && self.items.iter().zip(&decoded.items).all(|(a, b)| match (a, b) {
+                (MediaItem::Image(_), MediaItem::Image(_)) => true,
+                (MediaItem::Video(x), MediaItem::Video(y)) => {
+                    x.frames_total == y.frames_total
+                        && x.frames_kept == y.frames_kept
+                        && x.patches.len() == y.patches.len()
+                        && x.times == y.times
+                }
+                _ => false,
+            })
+            && self.inputs().zip(decoded.inputs()).all(|((a, _), (b, _))| {
+                a.pixels.is_empty() && !b.pixels.is_empty() && layout(a) == layout(b)
+            })
     }
 
     /// The tower inputs in prompt order: an image, or each temporal patch of a video.

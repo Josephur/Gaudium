@@ -999,8 +999,7 @@ pub fn translate_with(body: &JsonValue, known: &[JsonValue]) -> R<Translated> {
             "auto" => chat.push(("tool_choice", s("auto"))),
             "none" => chat.push(("tool_choice", s("none"))),
             ty @ ("any" | "tool") => {
-                // the MCP servers' tools are listed later: they count for "any"
-                if !have_tools && (ty == "tool" || mcp.is_empty()) {
+                if !have_tools && mcp.is_empty() {
                     return bad(format!(
                         "tool_choice: type '{ty}' needs a non-empty 'tools' list"
                     ));
@@ -1009,7 +1008,16 @@ pub fn translate_with(body: &JsonValue, known: &[JsonValue]) -> R<Translated> {
                     chat.push(("tool_choice", s("required")));
                 } else {
                     let name = text_of(&tc, "name", "tool_choice")?;
-                    if !tool_names.iter().any(|n| n == name) {
+                    // A declared MCP server lists its tools after admission. Defer only
+                    // a possible model-facing name. Both counting and generation use
+                    // chat::tool_setup to check the exact offered list after discovery.
+                    let pending = mcp.iter().any(|server| {
+                        name.strip_prefix(&model_name(&server.name, ""))
+                            .is_some_and(|tool| {
+                                !tool.is_empty() && model_name(&server.name, tool) == name
+                            })
+                    });
+                    if !pending && !tool_names.iter().any(|n| n == name) {
                         return bad(format!("tool_choice: the tool '{name}' is not in 'tools'"));
                     }
                     chat.push((

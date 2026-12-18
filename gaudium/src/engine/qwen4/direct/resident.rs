@@ -517,9 +517,6 @@ impl Programs {
         schedule: Schedule,
     ) -> Result<Self> {
         let token = schedule == Schedule::Token;
-        if token && resume {
-            return Err("the token schedule does not restore a saved prefill".into());
-        }
         let mut ready = Ready::new();
         for (&file, k) in kernels {
             ready.insert(
@@ -621,6 +618,8 @@ impl Programs {
             body[0].push(prepare(group, group + width, false, None)?.0);
             body[1].push(prepare(group, group + width, true, None)?.0);
         }
+        // On a restored prompt, run normalization and this read-only head
+        // once. The first joined token program consumes the selected ID.
         let head = prepare(GROUPS, GROUPS + 1, false, None)?.0;
         let token = if token {
             let (even, routes) = prepare(0, GROUPS + 1, false, None)?;

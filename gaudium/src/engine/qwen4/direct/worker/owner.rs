@@ -1,0 +1,247 @@
+//! Only this process loads SCAL for the selected alias. At each drain,
+//! finish the handoff to the HTTP owner before the next row may start.
+use super::*;
+use std::sync::MutexGuard;
+
+pub(crate) struct Remote {
+    wire: Mutex<Link>,
+    pub(super) rows: AtomicBool,
+    pub(super) previews: AtomicBool,
+    pub(crate) queue_member: Option<u32>,
+}
+
+impl Remote {
+    // TODO(rusty-bends-overhaul): A server-managed ticket belongs to the queue
+    // tool. Restore this process-local policy after checking the lease, before
+    // the reporter's first write. External leases retain normal progress notes.
+    pub(crate) fn inherit_queue_membership(&self) {
+        if self.queue_member.is_some() {
+            crate::live_report::set_queue_member();
+        }
+    }
+    pub(super) fn link(&self) -> io::Result<MutexGuard<'_, Link>> {
+        self.wire.lock().map_err(|_| bad("Direct link poisoned"))
+    }
+    pub(crate) fn needs_row(&self) -> bool {
+        self.rows.load(Ordering::Acquire)
+    }
+    pub(crate) fn pick(&self, predicted: i32, row: &[u16]) -> io::Result<Option<i32>> {
+        let mut w = self.link()?;
+        w.row(predicted, row)?;
+        match w.code()? {
+            TOKEN => Ok(Some(w.id()?)),
+            REJECTED => Ok(None),
+            _ => Err(bad("missing Direct host pick")),
+        }
+    }
+    pub(crate) fn cancelled(&self, n: u64) -> io::Result<bool> {
+        let mut w = self.link()?;
+        w.tag(PREFILL)?;
+        w.send(n)?;
+        w.flush()?;
+        w.cancelled()
+    }
+    fn deliver(&self, id: i32, tap: Option<&InsightTap>) -> io::Result<bool> {
+        let mut w = self.link()?;
+        if let Some(tap) = tap {
+            w.frames(tap)?;
+        }
+        w.tag(TOKEN)?;
+        w.send(id as u64)?;
+        w.flush()?;
+        w.cancelled()
+    }
+    fn serve(&self, engine: &mut dyn GenEngine) -> io::Result<()> {
+        let mut w = self.link()?;
+        w.tag(READY)?;
+        for n in engine.hbm_bytes() {
+            w.send(n)?;
+        }
+        w.send(VERSION)?;
+        w.flush()?;
+        loop {
+            match w.code()? {
+                CLOSE => return Ok(()),
+                GENERATE => (),
+                _ => return Err(bad("unknown Direct command")),
+            }
+            let prompt = w.recv_ids(super::super::super::KV_CHUNK as usize)?;
+            let max_new = w.recv()?;
+            let stop_on_eos = w.flag()?;
+            let extra_eos_ids = w.recv_ids(VOCAB)?;
+            self.rows.store(w.flag()?, Ordering::Release);
+            let sample_check = w.flag()?;
+            let insight = w.flag()?.then(InsightTap::new);
+            let base = w.recv()?;
+            if let Some(tap) = &insight {
+                tap.set_base(base);
+            }
+            let cancel = AtomicBool::new(w.flag()?);
+            drop(w);
+            let params = GenParams {
+                max_new,
+                stop_on_eos,
+                extra_eos_ids,
+                sample_check,
+                insight,
+                cache_prompt: false,
+                ..Default::default()
+            };
+            let mut error = None;
+            let result = engine.generate_cancellable(
+                &prompt,
+                &params,
+                Some(&cancel),
+                &mut |token| match self.deliver(token, params.insight.as_ref()) {
+                    Ok(false) => (),
+                    Ok(true) => cancel.store(true, Ordering::Relaxed),
+                    Err(e) => {
+                        cancel.store(true, Ordering::Relaxed);
+                        error = Some(e);
+                    }
+                },
+            );
+            if let Some(e) = error {
+                return Err(e);
+            }
+            w = self.link()?;
+            match result {
+                Ok(r) => {
+                    w.tag(DONE)?;
+                    w.ids(&r.generated_tokens)?;
+                    for f in [
+                        r.ttft_ms,
+                        r.prefill_tok_s,
+                        r.decode_ms,
+                        r.decode_tok_s,
+                        r.ms_per_step,
+                        r.tokens_per_launch,
+                    ] {
+                        w.send(f.to_bits())?;
+                    }
+                    w.send(r.launches)?;
+                    w.send(r.sample_check_rows)?;
+                    w.tag(r.stopped_by_eos as u8)?;
+                    w.tag(r.stopped_by_cancel as u8)?;
+                    w.flush()?;
+                }
+                Err(reason) if engine.is_poisoned() => {
+                    w.error(ERROR, &reason)?;
+                    return Ok(());
+                }
+                Err(reason) => w.error(REJECTED, &reason)?,
+            }
+        }
+    }
+}
+
+fn read_open(w: &mut Link) -> io::Result<Option<u32>> {
+    let kind = w.code()?;
+    if !matches!(kind, OPEN | OPEN_QUEUED) || w.recv()? != VERSION {
+        return Err(bad("Direct worker requires a private parent socket"));
+    }
+    if kind == OPEN {
+        return Ok(None);
+    }
+    // Pin the actual spawning process, in the same PID namespace as the
+    // queue command. Never use the worker PID or an inherited owner name.
+    let status = std::fs::read_to_string("/proc/self/status")?;
+    let parent = status
+        .lines()
+        .find_map(|s| s.strip_prefix("PPid:"))
+        .and_then(|p| p.trim().parse::<u32>().ok())
+        .filter(|&p| p > 0)
+        .ok_or_else(|| bad("Direct queue parent is unavailable"))?;
+    Ok(Some(parent))
+}
+
+fn run(ds: bool) -> io::Result<()> {
+    let socket = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
+    let mut w = Link::new(socket)?;
+    let queue_member = read_open(&mut w)?;
+    let model = w.recv_path()?;
+    let kernels = w.recv_path()?;
+    let profile = w.recv_path()?;
+    let verbose = w.flag()?;
+    let radar = w.flag()?;
+    let layer = w.recv()?;
+    let probes_file = w.flag()?.then(|| w.recv_path()).transpose()?;
+    options::configure(options::Options {
+        radar,
+        radar_layer: (radar && layer != u64::MAX).then_some(layer),
+        probes_file,
+        ..Default::default()
+    });
+    let remote = Arc::new(Remote {
+        wire: Mutex::new(w),
+        rows: AtomicBool::new(false),
+        previews: AtomicBool::new(false),
+        queue_member,
+    });
+    let teardown = Teardown::default();
+    let mut cfg = EngineConfig::new(model, kernels);
+    cfg.teardown_err = Some(teardown.clone());
+    cfg.precision = crate::engine::fp8_graph::WeightPrecision::Bf16;
+    cfg.verbose = verbose;
+    cfg.prefix_slots = 0;
+    let loaded = if ds {
+        let images = dspine::configure(&mut *remote.link()?, &mut cfg)?;
+        crate::engine::qwen3::direct::load_with_transport(
+            &cfg,
+            Path::new(H6),
+            Some(&profile),
+            images,
+            Some(remote.clone()),
+        )
+    } else {
+        let options = Options::parse(Some("reports"), Some("token")).map_err(|e| bad(&e))?;
+        decode::load_with_transport(
+            &cfg,
+            Path::new(H6),
+            None,
+            options,
+            None,
+            Some(&profile),
+            Some(remote.clone()),
+        )
+    };
+    let outcome = match loaded {
+        Ok(mut engine) => {
+            let result = if ds {
+                remote.serve_dspine(engine.as_mut())
+            } else {
+                remote.serve(engine.as_mut())
+            };
+            drop(engine);
+            result
+        }
+        Err(error) => remote.link()?.error(ERROR, &error),
+    };
+    // TODO(rusty-bends-overhaul): A receipt is valid only after the owner
+    // joined, both mailboxes retired and the device and loader closed.
+    outcome?;
+    if let Some(reason) = teardown
+        .lock()
+        .map_err(|_| bad("poisoned Direct teardown"))?
+        .take()
+    {
+        return Err(bad(&reason));
+    }
+    g2cf_exec::runtime::signal_restore_status().map_err(bad)?;
+    remote.link()?.respond(CLOSED)?;
+    Ok(())
+}
+
+#[doc(hidden)]
+pub fn serve_worker() -> Result<(), String> {
+    run(false).map_err(|e| e.to_string())
+}
+
+#[doc(hidden)]
+pub fn serve_dspine_worker() -> Result<(), String> {
+    run(true).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+#[path = "owner_tests.rs"]
+mod tests;

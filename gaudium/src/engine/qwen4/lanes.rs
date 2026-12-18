@@ -98,6 +98,8 @@ fn is_batched_io_global(name: &str) -> bool {
 pub(super) enum Q4StepKind {
     K0 { b: u64, sampled: bool },
     Spec { widths: Vec<u64>, replay: bool },
+    /// Greedy DFlash2 verification at slot 0, one device-sampled row at slot 1.
+    DFlashPlain { width: u64 },
 }
 
 /// Key identifying a compiled batched step recipe.
@@ -150,6 +152,35 @@ pub(super) struct Q4LaneFamily {
 }
 
 impl Q4LaneFamily {
+    // TODO(rusty-bends-overhaul): only a planned BF16 replay width can share a launch
+    // with a plain row. Context radar reads each slot's separate query tensor.
+    fn pairs_plain(&self, n: usize, sampled: bool) -> bool {
+        n == 2
+            && sampled
+            && self.mme_wave
+            && self.replay
+            && !self.fp8
+            && !self.fp8_moe
+            && self.lm_head == crate::engine::lm_head::LmHeadPrecision::Bf16
+            && self.tapped.iter().all(|name| name.ends_with("_qb"))
+            && matches!(&self.draft, Some(Q4LaneDraftCfg::DFlash2 { cfg, mtp_gate: false })
+                if cfg.block == 8)
+    }
+
+    fn pair_keys(&self, spec: &ModelSpec, n: usize, sampled: bool) -> Vec<Q4StepKey> {
+        if !self.pairs_plain(n, sampled) {
+            return Vec::new();
+        }
+        let Some(Q4LaneDraftCfg::DFlash2 { cfg, .. }) = &self.draft else {
+            return Vec::new();
+        };
+        self.ks.iter()
+            .filter_map(|k| k.checked_add(1))
+            .filter(|&w| super::graphs::q4_df2_plain_ok(spec, cfg, w))
+            .map(|width| (Q4StepKind::DFlashPlain { width }, 1))
+            .collect()
+    }
+
     pub fn rows(&self) -> (u64, u64) {
         if self.ks.is_empty() {
             (1, 1)
@@ -206,6 +237,7 @@ impl Q4LaneFamily {
 
     pub fn name(&self, key: &Q4StepKey) -> String {
         match &key.0 {
+            Q4StepKind::DFlashPlain { width } => super::graphs::q4_df2_plain_step_name(*width),
             Q4StepKind::K0 { b, sampled } => q4_batched_step_name_prec(
                 *b,
                 key.1,
@@ -264,6 +296,14 @@ impl Q4LaneFamily {
     ) -> GraphBuilder {
         let nch = key.1;
         match &key.0 {
+            Q4StepKind::DFlashPlain { width } => {
+                let Some(Q4LaneDraftCfg::DFlash2 { cfg, mtp_gate: false }) = &self.draft else {
+                    unreachable!("a paired step requires DFlash2 without the MTP gate")
+                };
+                super::graphs::build_q4_df2_plain_step(
+                    spec, cfg, lmax, *width, self.gdn_fast, self.mme_wave, elf_hashes,
+                )
+            }
             Q4StepKind::K0 { b, sampled } => build_q4_batched_decode_step_graph_mode(
                 spec,
                 lmax,
@@ -642,12 +682,19 @@ impl Q4LanePlan {
         )
         .ok_or("qwen4 lanes: df_nofix extra bytes overflow u64")?;
 
-        let resident_keys = recipe_keys(&family, n, max_chunks, sampled, false);
+        // Shared steps are first-bucket recipes. Plan their workspace up front and
+        // keep them resident so a new neighbour cannot trigger a compile in decode.
+        let keys_for = |all| {
+            let mut keys = recipe_keys(&family, n, max_chunks, sampled, all);
+            keys.extend(family.pair_keys(spec, n, sampled));
+            keys
+        };
+        let resident_keys = keys_for(false);
         // Inspect every cached `.recipe` when cache is enabled so `max_ws` covers non-resident
         // buckets/mixed-width steps already on disk, while only compiling missing non-resident keys
         // during `--build-cache` (`compile_all`) and leaving other uncached buckets lazy.
         let scan_all = compile_all || eff_cache.is_enabled();
-        let all_keys = scan_all.then(|| recipe_keys(&family, n, max_chunks, sampled, true));
+        let all_keys = scan_all.then(|| keys_for(true));
         let keys = all_keys.as_deref().unwrap_or(&resident_keys);
 
         let t0 = Instant::now();
@@ -764,6 +811,7 @@ fn collect_step_act_specs(
                 || crate::engine::mme_moe::is_mme_wave_ctrl_tensor(&name)
                 || crate::engine::sampler::is_sampler_param(&name)
                 || is_q4_slot_bound(&name)
+                || (matches!(key.0, Q4StepKind::DFlashPlain { .. }) && name == "s1_tokens")
                 || is_batched_io_global(&name)
             {
                 continue;
@@ -802,6 +850,9 @@ fn collect_step_act_specs(
                 nch,
             ))?;
         }
+    }
+    for key in family.pair_keys(spec, n, sampled) {
+        inspect(key)?;
     }
     Ok(act_specs)
 }
@@ -904,6 +955,7 @@ impl Q4LaneRt {
                 Q4StepKind::Spec { widths, .. } => {
                     crate::engine::DecodeRecipe::Lane(widths, nch, false)
                 }
+                Q4StepKind::DFlashPlain { .. } => unreachable!("resident pair"),
             })
             .collect()
     }
@@ -1259,6 +1311,7 @@ pub(super) fn activate(eng: &mut Qwen4Engine, lane: usize) {
 #[derive(Debug, Default)]
 struct StepTiming {
     launches: u64,
+    shared: [u64; 3],
     before_ms: f64,
     device_ms: f64,
     after_ms: f64,
@@ -1281,12 +1334,17 @@ impl StepTiming {
         let n = self.launches;
         let line = (n > 0).then(|| {
             let per = |ms: f64| ms / n as f64;
-            format!(
+            let mut line = format!(
                 "[gaudium] qwen4 lanes: {n} batched launches: {:.2} ms before, {:.2} ms device, {:.2} ms after",
                 per(self.before_ms),
                 per(self.device_ms),
                 per(self.after_ms),
-            )
+            );
+            let [a, b, c] = self.shared;
+            if a + b + c > 0 {
+                line.push_str(&format!(", shared DFlash2 and K=0 launches at 2/4/8 rows: {a}/{b}/{c}"));
+            }
+            line
         });
         *self = Self::default();
         line
@@ -1338,6 +1396,8 @@ impl WidthCosts {
 struct Run {
     id: u64,
     params: GenParams,
+    picker: super::pick::Picker,
+    pick_error: Option<String>,
     cancel: Arc<AtomicBool>,
     out: Box<dyn FnMut(LaneOut) + Send>,
     exclusive: bool,
@@ -1375,11 +1435,30 @@ struct Run {
 
 impl Run {
     fn done(&self) -> bool {
-        crate::core::lanes::run_done(
-            self.stopped_by_eos,
-            self.stopped_by_cancel,
-            self.budget.remaining(),
-        )
+        self.pick_error.is_some()
+            || crate::core::lanes::run_done(
+                self.stopped_by_eos,
+                self.stopped_by_cancel,
+                self.budget.remaining(),
+            )
+    }
+
+    /// A logits-only tap preserves the device's own token. Masked requests
+    /// select and score the token from the adjusted row at this lane's cursor.
+    fn pick_row(&mut self, row: &mut [u16], device_token: i32) -> Result<i32, String> {
+        crate::circuit_breaker::check_row(self.breaker.as_deref(), row, self.cursor)?;
+        let token = if self.params.host_picked() {
+            self.picker.pick(&self.params, row, self.cursor)?
+        } else {
+            device_token
+        };
+        if let Some(tap) = &self.params.logprobs {
+            let settings = super::sample_settings(row.len() as u64, &self.params);
+            tap.push(crate::logprobs::row_logprobs_u16(
+                row, &settings, token, tap.top,
+            ));
+        }
+        Ok(token)
     }
 
     fn advance(&mut self, emitted: u64, rows: u64) {
@@ -1460,6 +1539,7 @@ fn lane_traffic(eng: &Qwen4Engine, key: &Q4StepKey) -> crate::live_profile::Traf
     let rows: Vec<u64> = match &key.0 {
         Q4StepKind::K0 { b, .. } => vec![1; *b as usize],
         Q4StepKind::Spec { widths, .. } => widths.clone(),
+        Q4StepKind::DFlashPlain { width } => vec![*width, 1],
     };
     super::readout::lane_step(&eng.spec, &gb, &rows, key.1)
 }
@@ -1720,27 +1800,17 @@ fn begin_lane(
     if audio.is_some_and(|clips| !clips.is_empty()) {
         return fail_host_start(eng, lane, breaker.as_ref(), exclusive, &mut out, "this model has no audio input".into());
     }
-    if !crate::verified::pen_path_allowed(params.host_picked(), false) {
+    if params.force_tokens.is_some() || params.sample_check {
         return fail_host_start(
             eng,
             lane,
             breaker.as_ref(),
             exclusive,
             &mut out,
-            "sampling penalties, logit_bias and structured output are not applied in a lane: serve the model without --parallel to use them".into(),
+            "force_tokens and sample_check are not supported in parallel lanes (--parallel above 1)".into(),
         );
     }
-    if params.logprobs.is_some() || params.force_tokens.is_some() || params.sample_check {
-        return fail_host_start(
-            eng,
-            lane,
-            breaker.as_ref(),
-            exclusive,
-            &mut out,
-            "logprobs, force_tokens and sample_check are not supported in parallel lanes (--parallel above 1)".into(),
-        );
-    }
-    let sampled = params.temperature > 0.0;
+    let sampled = params.temperature > 0.0 && !params.host_picked();
     let can_sample = eng.lanes.as_ref().is_some_and(|rt| rt.sampled);
     if !crate::verified::sampling_request_admitted(can_sample, sampled) {
         return fail_host_start(
@@ -1769,8 +1839,10 @@ fn begin_lane(
 
     let use_spec = eng.spec_rt.as_ref().is_some_and(|sr| {
         crate::verified::q4_spec_path(
-            crate::verified::spec_request_runs_drafter(sr.on, params.non_speculative)
-                && crate::circuit_breaker::fast_paths_kept(),
+            crate::verified::spec_request_runs_drafter(
+                sr.on,
+                params.non_speculative || params.host_picked(),
+            ) && crate::circuit_breaker::fast_paths_kept(),
             !sampled,
             params.logprobs.is_some(),
             params.force_tokens.is_some(),
@@ -1796,8 +1868,14 @@ fn begin_lane(
         None => None,
     };
 
-    if sampled {
-        let d = eng.dev_params(&params);
+    // A K=0 request can share a launch with sampled neighbours. Overwrite the lane's
+    // previous seed and flags even for an argmax request. Host picks replace this token.
+    if can_sample && !use_spec {
+        let d = if params.host_picked() {
+            crate::sampler::SampleParams::default().to_dev(eng.vocab)
+        } else {
+            eng.dev_params(&params)
+        };
         let (af, ai) = eng.lanes.as_ref().expect("lanes").samp_bufs[lane];
         let buf = eng.stage_io.as_mut_slice();
         if buf.len() < super::IO_ALIGN + 32 {
@@ -1958,6 +2036,8 @@ fn finish_prefill(
 
     let mut run = Run {
         id,
+        picker: super::pick::Picker::begin(&params, prompt.len()),
+        pick_error: None,
         params,
         cancel: Arc::clone(&cancel),
         out,
@@ -2000,10 +2080,11 @@ fn finish_prefill(
             let mut forks = Vec::new();
             // (the host's logits row of a sampled first token goes through the lane's breaker)
             eng.breaker = run.breaker.clone();
-            let picked = eng.pick(&run.params, run.prompt_len - 1);
+            let picked = eng
+                .pick(&run.params, run.prompt_len - 1, &mut run.picker)
+                .and_then(|picked| eng.emit(&run.params, 0, picked, &mut forks));
             eng.breaker = None;
-            let picked = picked?;
-            let first = eng.emit(&run.params, 0, picked, &mut forks)?;
+            let first = picked?;
             let ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
             let pf_ms = (ttft_ms - run.ttft_recipe_ms).max(1e-9);
             run.ttft_ms = ttft_ms;
@@ -2129,9 +2210,11 @@ fn end_lane(eng: &mut Qwen4Engine, lane: usize, mut run: Run) {
     activate(eng, lane);
     // a request its circuit breaker ended fails with the breaker's reason
     let tap_res = super::insight::end_request(eng, lane);
-    if run.broken() || tap_res.is_err() {
+    if run.broken() || run.pick_error.is_some() || tap_res.is_err() {
         let why = if run.broken() {
             run.breaker.as_ref().and_then(|b| b.why()).unwrap_or_else(|| "circuit breaker".into())
+        } else if let Some(reason) = run.pick_error.take() {
+            reason
         } else {
             tap_res.err().unwrap_or_default()
         };
@@ -2257,6 +2340,7 @@ fn step_key_rows(key: &Q4StepKey) -> u64 {
     match &key.0 {
         Q4StepKind::K0 { b, .. } => *b,
         Q4StepKind::Spec { widths, .. } => widths.iter().copied().sum(),
+        Q4StepKind::DFlashPlain { width } => *width + 1,
     }
 }
 
@@ -2267,6 +2351,12 @@ fn prepare(
     parities: &[usize],
     tap_slot: u64,
 ) -> Result<(), String> {
+    // TODO(rusty-bends-overhaul): a plain slot uses a distinct lane's recurrent
+    // state and cursor, and only the K=0 IO reserved for this launch.
+    let paired = matches!(key.0, Q4StepKind::DFlashPlain { .. });
+    if paired && (key.1 != 1 || lanes.len() != 2 || lanes[0] == lanes[1] || parities.len() != 2) {
+        return Err("qwen4 lanes: invalid DFlash2 and plain slot bindings".into());
+    }
     let lk = launch_key(key, lanes, parities, tap_slot);
     if eng
         .lanes
@@ -2297,14 +2387,14 @@ fn prepare(
             );
         }
     }
-    let is_spec = matches!(key.0, Q4StepKind::Spec { .. });
-    let is_replay = matches!(key.0, Q4StepKind::Spec { replay: true, .. });
     let multi_prefix = match &key.0 {
-        Q4StepKind::K0 { .. } => true,
+        Q4StepKind::K0 { .. } | Q4StepKind::DFlashPlain { .. } => true,
         Q4StepKind::Spec { widths, .. } => widths.len() > 1,
     };
 
     for (j, (&lane, &p)) in lanes.iter().zip(parities).enumerate() {
+        let is_spec = matches!(key.0, Q4StepKind::Spec { .. }) || (paired && j == 0);
+        let is_replay = matches!(key.0, Q4StepKind::Spec { replay: true, .. }) || (paired && j == 0);
         let sp = if multi_prefix {
             slot_pfx(j as u64)
         } else {
@@ -2410,6 +2500,10 @@ fn prepare(
                 pool.insert(rp_name, ckpts["sp_rp_first"]);
             }
         } else {
+            if paired {
+                pool.insert(format!("{sp}ids"), rt.io_ids);
+                pool.insert(format!("{sp}tokens"), rt.io_tokens);
+            }
             pool.insert(format!("{sp}samp_f"), rt.samp_bufs[lane].0);
             pool.insert(format!("{sp}samp_i"), rt.samp_bufs[lane].1);
         }
@@ -2429,6 +2523,38 @@ fn prepare(
         rt.launches.clear();
     }
     rt.launches.insert(lk, prepared);
+    Ok(())
+}
+
+/// Check the optional joint recipes before reporting readiness. This registers
+/// each Wave template after the ordinary verify steps and prepares bindings
+/// without a token launch or a turn of the tap ring. An upload or audit failure
+/// must fail the load while the engine still owns its normal drain path.
+pub(super) fn prepare_pairs(eng: &mut Qwen4Engine) -> Result<(), String> {
+    let Some(rt) = eng.lanes.as_ref() else { return Ok(()) };
+    let keys = rt.family.pair_keys(&eng.spec, rt.n, rt.sampled);
+    if keys.is_empty() {
+        if eng.verbose && matches!(rt.family.draft, Some(Q4LaneDraftCfg::DFlash2 { .. })) {
+            eprintln!("[gaudium] qwen4 lanes: DFlash2 and plain steps run separately for this configuration");
+        }
+        return Ok(());
+    }
+    // TODO(rusty-bends-overhaul): for each resident width, both orientations
+    // cover both lanes' verify/plain bindings at both recurrent parities.
+    for key in &keys {
+        if !eng.lanes.as_ref().expect("lanes").recipes.contains_key(key) {
+            return Err(format!("qwen4: missing resident shared recipe {key:?}"));
+        }
+        for order in [[0, 1], [1, 0]] {
+            for p in [0, 1] {
+                prepare(eng, key, &order, &[p, p], 0)
+                    .map_err(|e| format!("qwen4: prepare shared recipe {key:?}: {e}"))?;
+            }
+        }
+    }
+    if eng.verbose {
+        eprintln!("[gaudium] qwen4 lanes: prepared {} shared DFlash2 and K=0 recipes", keys.len());
+    }
     Ok(())
 }
 
@@ -2458,6 +2584,66 @@ fn upload_batched_inputs(
     }
     dev.enqueue_h2d_compute_batch(stage_io, &extra_xfers)
         .map_err(|e| format!("qwen4 lanes: enqueue batched step inputs H2D: {e}"))
+}
+
+/// Stage K=0 tokens and cursors ahead of any PLE rows. For a shared launch
+/// the cursor slice starts at graph slot 1, independently of the lane order.
+fn stage_plain_rows(
+    stage_io: &mut PinnedBuf,
+    lanes: &[usize],
+    runs: &[Option<Run>],
+    io_ids: u64,
+    io_cursor: &[u64],
+) -> Result<(Vec<(usize, usize, u64)>, usize), String> {
+    if lanes.is_empty() || lanes.len() > io_cursor.len() {
+        return Err("qwen4 lanes: missing plain cursor storage".into());
+    }
+    let mut xfers = Vec::with_capacity(lanes.len() + 1);
+    let align_u64 = u64::try_from(super::IO_ALIGN)
+        .map_err(|_| "qwen4 lanes: IO_ALIGN overflow".to_string())?;
+    let off = {
+        let buf = stage_io.as_mut_slice();
+        let buf_len_u64 = u64::try_from(buf.len())
+            .map_err(|_| "qwen4 lanes: staging buffer length exceeds u64".to_string())?;
+        let ids_bytes = lanes.len() * 4;
+        let ids_bytes_u64 = u64::try_from(ids_bytes)
+            .map_err(|_| "qwen4 lanes: batched token id byte size overflow".to_string())?;
+        // Reserve `[0..off)` for `enqueue_d2h_compute` output tokens via the verified staging
+        // helpers so H2D and D2H ranges remain disjoint on the compute stream.
+        if !crate::core::qwen4::ple_stage_fits(0, ids_bytes_u64, align_u64, buf_len_u64) {
+            return Err("qwen4 lanes: staging buffer too small for K=0 D2H output span".into());
+        }
+        let mut off_u64 = crate::core::qwen4::ple_stage_next_off(0, ids_bytes_u64, align_u64)
+            .ok_or("qwen4 lanes: K=0 D2H reservation offset overflow")?;
+        if !crate::core::qwen4::ple_stage_fits(off_u64, ids_bytes_u64, align_u64, buf_len_u64) {
+            return Err("qwen4 lanes: staging buffer too small for batched K=0 ids".into());
+        }
+        let ids_off = usize::try_from(off_u64)
+            .map_err(|_| "qwen4 lanes: K=0 ids offset exceeds host usize".to_string())?;
+        for (j, &lane) in lanes.iter().enumerate() {
+            let tok = runs[lane].as_ref().expect("decoding lane").cur_tok;
+            let s = ids_off + j * 4;
+            buf[s..s + 4].copy_from_slice(&tok.to_le_bytes());
+        }
+        xfers.push((ids_off, ids_bytes, io_ids));
+        off_u64 = crate::core::qwen4::ple_stage_next_off(off_u64, ids_bytes_u64, align_u64)
+            .ok_or("qwen4 lanes: K=0 ids next offset overflow")?;
+        for (j, &lane) in lanes.iter().enumerate() {
+            if !crate::core::qwen4::ple_stage_fits(off_u64, 4, align_u64, buf_len_u64) {
+                return Err("qwen4 lanes: staging buffer too small for K=0 cursor".into());
+            }
+            let cur_off = usize::try_from(off_u64)
+                .map_err(|_| "qwen4 lanes: K=0 cursor offset exceeds host usize".to_string())?;
+            let cur = runs[lane].as_ref().expect("decoding lane").cursor as i32;
+            buf[cur_off..cur_off + 4].copy_from_slice(&cur.to_le_bytes());
+            xfers.push((cur_off, 4, io_cursor[j]));
+            off_u64 = crate::core::qwen4::ple_stage_next_off(off_u64, 4, align_u64)
+                .ok_or("qwen4 lanes: K=0 cursor next offset overflow")?;
+        }
+        usize::try_from(off_u64)
+            .map_err(|_| "qwen4 lanes: K=0 staging offset exceeds host usize".to_string())?
+    };
+    Ok((xfers, off))
 }
 
 fn step_k0(
@@ -2502,51 +2688,9 @@ fn step_k0(
             rt.act_addr.clone(),
         )
     };
-    let mut xfers = Vec::with_capacity(lanes.len() + 1);
-    let align_u64 = u64::try_from(super::IO_ALIGN)
-        .map_err(|_| "qwen4 lanes: IO_ALIGN overflow".to_string())?;
-    let off = {
-        let buf = eng.stage_io.as_mut_slice();
-        let buf_len_u64 = u64::try_from(buf.len())
-            .map_err(|_| "qwen4 lanes: staging buffer length exceeds u64".to_string())?;
-        let ids_bytes = lanes.len() * 4;
-        let ids_bytes_u64 = u64::try_from(ids_bytes)
-            .map_err(|_| "qwen4 lanes: batched token id byte size overflow".to_string())?;
-        // Reserve `[0..off)` for `enqueue_d2h_compute` output tokens via the verified staging
-        // helpers so H2D and D2H ranges remain disjoint on the compute stream.
-        if !crate::core::qwen4::ple_stage_fits(0, ids_bytes_u64, align_u64, buf_len_u64) {
-            return Err("qwen4 lanes: staging buffer too small for K=0 D2H output span".into());
-        }
-        let mut off_u64 = crate::core::qwen4::ple_stage_next_off(0, ids_bytes_u64, align_u64)
-            .ok_or("qwen4 lanes: K=0 D2H reservation offset overflow")?;
-        if !crate::core::qwen4::ple_stage_fits(off_u64, ids_bytes_u64, align_u64, buf_len_u64) {
-            return Err("qwen4 lanes: staging buffer too small for batched K=0 ids".into());
-        }
-        let ids_off = usize::try_from(off_u64)
-            .map_err(|_| "qwen4 lanes: K=0 ids offset exceeds host usize".to_string())?;
-        for (j, &lane) in lanes.iter().enumerate() {
-            let tok = runs[lane].as_ref().expect("decoding lane").cur_tok;
-            let s = ids_off + j * 4;
-            buf[s..s + 4].copy_from_slice(&tok.to_le_bytes());
-        }
-        xfers.push((ids_off, ids_bytes, io_ids));
-        off_u64 = crate::core::qwen4::ple_stage_next_off(off_u64, ids_bytes_u64, align_u64)
-            .ok_or("qwen4 lanes: K=0 ids next offset overflow")?;
-        for (j, &lane) in lanes.iter().enumerate() {
-            if !crate::core::qwen4::ple_stage_fits(off_u64, 4, align_u64, buf_len_u64) {
-                return Err("qwen4 lanes: staging buffer too small for K=0 cursor".into());
-            }
-            let cur_off = usize::try_from(off_u64)
-                .map_err(|_| "qwen4 lanes: K=0 cursor offset exceeds host usize".to_string())?;
-            let cur = runs[lane].as_ref().expect("decoding lane").cursor as i32;
-            buf[cur_off..cur_off + 4].copy_from_slice(&cur.to_le_bytes());
-            xfers.push((cur_off, 4, io_cursor[j]));
-            off_u64 = crate::core::qwen4::ple_stage_next_off(off_u64, 4, align_u64)
-                .ok_or("qwen4 lanes: K=0 cursor next offset overflow")?;
-        }
-        usize::try_from(off_u64)
-            .map_err(|_| "qwen4 lanes: K=0 staging offset exceeds host usize".to_string())?
-    };
+    let (xfers, off) = stage_plain_rows(
+        &mut eng.stage_io, lanes, runs, io_ids, &io_cursor,
+    )?;
     let tok_vecs: Vec<[i32; 1]> = lanes
         .iter()
         .map(|&l| [runs[l].as_ref().expect("decoding lane").cur_tok])
@@ -2575,6 +2719,9 @@ fn step_k0(
     }
 
     let lk = launch_key(&key, lanes, &parities, tl.slot);
+    if let Some(p) = eng.prof.as_mut() {
+        p.before_lane(&eng.dev)?;
+    }
     // the live record's mark of this launch, with its byte model (report-only)
     eng.live
         .launch_begin_with(lane_traffic_key(&key), || lane_traffic(eng, &key));
@@ -2628,22 +2775,74 @@ fn tap_after(runs: &[Option<Run>], lane: usize, before: Option<Handing>, em: &[i
     before.and_then(|h| h.out(runs[lane].as_ref().map_or(h.had, |r| r.generated.len()), em))
 }
 
+// TODO(rusty-bends-overhaul): a K=0 slot reads one contiguous BF16 column in
+// the planned [vocab, batch] tensor, within both address and staging bounds.
+fn logits_read(
+    base: u64,
+    j: usize,
+    b: usize,
+    vocab: u64,
+    staging: usize,
+) -> Result<(u64, usize), String> {
+    let (off, bytes) = crate::core::lanes::logits_col_span(j as u64, b as u64, vocab)
+        .ok_or_else(|| format!("Qwen4 logits column {j}/{b} outside batch or size overflow"))?;
+    let addr = base.checked_add(off).ok_or("Qwen4 logits address overflow")?;
+    if addr.checked_add(bytes as u64).is_none() || bytes > staging {
+        return Err("Qwen4 logits row exceeds address space or staging buffer".into());
+    }
+    Ok((addr, bytes))
+}
+
+fn read_logits(eng: &mut Qwen4Engine, j: usize, b: usize) -> Result<Vec<u16>, String> {
+    let base = *eng
+        .lanes
+        .as_ref()
+        .expect("lanes")
+        .act_addr
+        .get("logits")
+        .ok_or("Qwen4 K=0 missing persistent logits")?;
+    let (addr, bytes) = logits_read(base, j, b, eng.vocab, eng.stage_io.len())?;
+    eng.dev
+        .copy_d2h_pinned_sync(addr, &mut eng.stage_io, bytes)
+        .map_err(|e| format!("read Qwen4 logits column {j}/{b}: {e}"))?;
+    Ok(eng.stage_io.as_slice()[..bytes]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
+        .collect())
+}
+
 /// Takes the tokens of a collected batched `K = 0` launch `tl` (`toks[j]`: lane `lanes[j]`'s)
 /// and reports each slot's row to the step taps, once the lanes have handed them over.
 fn land_k0(
     eng: &mut Qwen4Engine,
     runs: &mut [Option<Run>],
     lanes: &[usize],
-    toks: &[i32],
+    mut toks: Vec<i32>,
     tl: crate::engine::insight::Launch,
 ) -> Result<(), String> {
     let before: Vec<Option<Handing>> = lanes.iter().map(|&l| tap_before(eng, runs, l)).collect();
-    for (&lane, &tok) in lanes.iter().zip(toks) {
+    for (j, (&lane, tok)) in lanes.iter().zip(&mut toks).enumerate() {
         let run = runs[lane].as_mut().expect("decoding lane");
-        run.advance(1, 1);
         run.observe_cancel();
+        if !run.done()
+            && crate::core::lanes::slot_needs_host_pick(
+                run.params.host_picked(),
+                run.params.logprobs.is_some(),
+            )
+        {
+            // Transport failure is a batch error. An empty grammar or a banned
+            // pick ends only this request, without exposing the device fallback.
+            let mut row = read_logits(eng, j, lanes.len())?;
+            match run.pick_row(&mut row, *tok) {
+                Ok(id) => *tok = id,
+                Err(e) => run.pick_error = Some(e),
+            }
+        }
+        run.advance(1, 1);
         if !run.done() {
-            run.emit(tok);
+            run.emit(*tok);
         }
         if run.done() {
             eng.lanes
@@ -2660,7 +2859,7 @@ fn land_k0(
         // step taps: each slot's one row (slot `j` is lane `lanes[j]`, its row `j`)
         let slots: Vec<SlotStep> = lanes
             .iter()
-            .zip(toks)
+            .zip(&toks)
             .zip(before)
             .map(|((&lane, &tok), b)| SlotStep { lane, trows: 1, out: tap_after(runs, lane, b, &[tok]) })
             .collect();
@@ -2853,12 +3052,35 @@ fn lane_rows_of(
     out
 }
 
+/// A shared step is chosen only by the caller that checked both lanes.
+/// Widths alone cannot select it because a
+/// speculative slot may be planned with a single row near the context end.
+// TODO(rusty-bends-overhaul): a launch is a shared step if and only if
+// `paired_step` asked for one, and then it has a 2/4/8 verify slot and one row.
+fn launch_kind(lanes: &[(usize, u64)], replay: bool, paired: bool) -> Result<Q4StepKind, String> {
+    if !paired {
+        return Ok(Q4StepKind::Spec {
+            widths: lanes.iter().map(|&(_, t)| t).collect(),
+            replay,
+        });
+    }
+    match lanes {
+        &[(s, width @ (2 | 4 | 8)), (k, 1)] if replay && s != k => {
+            Ok(Q4StepKind::DFlashPlain { width })
+        }
+        _ => Err(format!(
+            "qwen4 shared step: needs one verify slot of 2, 4 or 8 rows and one plain row, got {lanes:?}"
+        )),
+    }
+}
+
 fn spec_launch(
     eng: &mut Qwen4Engine,
     lanes: &[(usize, u64)],
     runs: &[Option<Run>],
     cursors: &[u64],
     parities: &[usize],
+    paired: bool,
 ) -> Result<LaneLaunch, String> {
     let t0 = eng.lanes.as_ref().expect("lanes").timing.begin();
     let slots: Vec<(u64, u64)> = lanes.iter().zip(cursors).map(|(&(_, t), &c)| (c, t)).collect();
@@ -2874,26 +3096,32 @@ fn spec_launch(
         }
     }
     let replay = eng.lanes.as_ref().expect("lanes").family.replay;
-    let key: Q4StepKey = (
-        Q4StepKind::Spec {
-            widths: lanes.iter().map(|&(_, t)| t).collect(),
-            replay,
-        },
-        nch,
-    );
+    let kind = launch_kind(lanes, replay, paired)?;
+    let key: Q4StepKey = (kind, nch);
     ensure_recipe(eng, &key)?;
     let ids: Vec<usize> = lanes.iter().map(|&(l, _)| l).collect();
     // [taps] counted before it is submitted
     let tl = super::insight::launch_lanes(eng);
     prepare(eng, &key, &ids, parities, tl.slot)?;
 
-    if eng.ple.is_some() {
-        let act_addr = eng.lanes.as_ref().expect("lanes").act_addr.clone();
+    if eng.ple.is_some() || paired {
+        let rt = eng.lanes.as_ref().expect("lanes");
+        let (xfers, off) = if paired {
+            stage_plain_rows(&mut eng.stage_io, &ids[1..], runs, rt.io_ids, &rt.io_cursor[1..])?
+        } else {
+            (Vec::new(), 0)
+        };
+        let act_addr = rt.act_addr.clone();
         let ple_slots: Vec<(&[i32], Option<&PleContext>)> = lanes
             .iter()
             .map(|&(l, w)| {
                 let r = runs[l].as_ref().expect("decoding lane");
-                (&r.spec_ids[..w as usize], r.ple_ctx.as_ref())
+                let tokens = if paired && w == 1 {
+                    std::slice::from_ref(&r.cur_tok)
+                } else {
+                    &r.spec_ids[..w as usize]
+                };
+                (tokens, r.ple_ctx.as_ref())
             })
             .collect();
         upload_batched_inputs(
@@ -2902,13 +3130,16 @@ fn spec_launch(
             eng.ple.as_mut(),
             &act_addr,
             &ple_slots,
-            Vec::new(),
-            0,
+            xfers,
+            off,
         )?;
     }
 
     let lk = launch_key(&key, &ids, parities, tl.slot);
     let total_rows: u64 = lanes.iter().map(|&(_, w)| w).sum();
+    if let Some(p) = eng.prof.as_mut() {
+        p.before_lane(&eng.dev)?;
+    }
     let rt = eng.lanes.as_mut().expect("lanes");
     if let Some(mme_rt) = eng.mme_wave.as_mut() {
         mme_rt.arm_monolithic(
@@ -2979,6 +3210,15 @@ fn spec_collect(
     };
     let mut out = Vec::with_capacity(l.lanes.len());
     for (&(lane, t), &p) in l.lanes.iter().zip(&l.parities) {
+        if t == 1 && matches!(l.key.0, Q4StepKind::DFlashPlain { .. }) {
+            let src = eng.lanes.as_ref().expect("lanes").io_tokens;
+            let emitted = read_lane_i32s(eng, src, 1)?;
+            if !u64::try_from(emitted[0]).is_ok_and(|tok| tok < eng.vocab) {
+                return Err("qwen4: sampled ID outside the vocabulary".into());
+            }
+            out.push(CollectedSlot { lane, rows: 1, emitted, a_out: None, next_ids: None, agree: None });
+            continue;
+        }
         let q = crate::core::qwen4::lane_parity_step(true, p as u64) as usize;
         let (emit_addr, a_addr, ids_addr, gate_addr) = {
             let sb = &eng.lanes.as_ref().expect("lanes").bufs[lane].spec_step_bufs;
@@ -3025,6 +3265,15 @@ fn spec_collect(
 
     let rt = eng.lanes.as_mut().expect("lanes");
     rt.timing.end(l.t0, l.launched, synced);
+    if let Q4StepKind::DFlashPlain { width } = l.key.0 {
+        let index = match width {
+            2 => 0,
+            4 => 1,
+            8 => 2,
+            _ => return Err("qwen4: unplanned DFlash2 width".into()),
+        };
+        rt.timing.shared[index] += 1;
+    }
     let mut step_ms = None;
     if let Some((a, b)) = rt.events.get(l.event) {
         if let Ok(ns) = DeviceEvent::elapsed_ns(a, b) {
@@ -3088,7 +3337,12 @@ fn apply_spec(
             let a = slot.a_out.unwrap_or((n_emit as u64).saturating_sub(1));
             let adv = crate::core::qwen4::ple_advance(a, rows)
                 .ok_or("qwen4 lanes: ple_advance on zero-row slot")? as usize;
-            ctx.advance(&run.spec_ids[..adv]);
+            if rows == 1 && matches!(launched.key.0, Q4StepKind::DFlashPlain { .. }) {
+                // A plain slot consumes its input token. It owns no draft block.
+                ctx.advance(std::slice::from_ref(&run.cur_tok));
+            } else {
+                ctx.advance(&run.spec_ids[..adv]);
+            }
         }
         if let Some(next) = slot.next_ids {
             run.spec_ids = next;
@@ -3160,6 +3414,55 @@ fn group_has_live_gate(has_gate: bool, lanes: &[usize], runs: &[Option<Run>]) ->
                 .as_ref()
                 .is_some_and(|r| r.params.spec_k.or(r.params.force_draft_k).is_none())
         })
+}
+
+/// TODO(rusty-bends-overhaul): the whole verify block and the sampled row
+/// must fit the same resident first bucket, including at exact chunk ends.
+fn pair_fits(verify: u64, width: u64, plain: u64, lmax: u64, chunks: u64) -> bool {
+    matches!(width, 2 | 4 | 8)
+        && verify.checked_add(width).is_some_and(|end| end <= lmax.min(KV_CHUNK))
+        && plain < lmax.min(KV_CHUNK)
+        && slot_fits(verify, width, 1, KV_CHUNK, chunks)
+        && slot_fits(plain, 1, 1, KV_CHUNK, chunks)
+}
+
+/// Try one synchronous share. Every refusal precedes staging or updating a lane;
+/// the plain lane keeps its own sampler and never reads slot zero's draft state.
+fn paired_step(
+    eng: &mut Qwen4Engine,
+    runs: &mut [Option<Run>],
+    batch: &[usize],
+) -> Result<bool, String> {
+    let &[a, b] = batch else {
+        return Ok(false);
+    };
+    let rt = eng.lanes.as_ref().expect("lanes");
+    if !rt.family.pairs_plain(rt.n, rt.sampled) || a == b {
+        return Ok(false);
+    }
+    let (s, k) = if runs[a].as_ref().is_some_and(|r| r.use_spec) { (a, b) } else { (b, a) };
+    let verify = runs[s].as_ref().expect("decoding speculative lane");
+    let plain = runs[k].as_ref().expect("decoding plain lane");
+    if !verify.use_spec || verify.sampled || plain.use_spec || !plain.sampled
+        || plain.params.host_picked() || plain.params.logprobs.is_some()
+        || verify.done() || plain.done()
+    {
+        return Ok(false);
+    }
+    let planned = lane_rows_of(eng, &[s], runs, &|_| verify.cursor, None);
+    let &[(_, width)] = planned.as_slice() else {
+        return Ok(false);
+    };
+    if !pair_fits(verify.cursor, width, plain.cursor, eng.lmax, eng.nch)
+        || !rt.recipes.contains_key(&(Q4StepKind::DFlashPlain { width }, 1))
+    {
+        return Ok(false);
+    }
+    let cursors = [verify.cursor, plain.cursor];
+    let parities = [verify.parity, plain.parity];
+    let launch = spec_launch(eng, &[(s, width), (k, 1)], runs, &cursors, &parities, true)?;
+    land_spec(eng, runs, &launch, false)?;
+    Ok(true)
 }
 
 fn spec_group_step(
@@ -3245,7 +3548,7 @@ fn spec_group_step(
                         crate::core::qwen4::lane_parity_step(true, p as u64) as usize
                     })
                     .collect();
-                Some(spec_launch(eng, &with_rows, runs, &cursors, &parities)?)
+                Some(spec_launch(eng, &with_rows, runs, &cursors, &parities, false)?)
             } else {
                 None
             }
@@ -3286,7 +3589,7 @@ fn spec_group_step(
             .map(|&(l, _)| runs[l].as_ref().expect("decoding lane").cursor)
             .collect();
         let parities: Vec<usize> = with_rows.iter().map(|&(l, _)| parity(runs, l)).collect();
-        let a = spec_launch(eng, &with_rows, runs, &cursors, &parities)?;
+        let a = spec_launch(eng, &with_rows, runs, &cursors, &parities, false)?;
         let has_live_gate = group_has_live_gate(has_gate, &launched_lanes, runs);
         if !needs_step_fence
             && crate::core::qwen4::queue_ahead_ok(has_ple, has_live_gate)
@@ -3301,7 +3604,7 @@ fn spec_group_step(
         // Fallback single-row step via batched K=0 for any lane within `narrow - 1` of `lmax`.
         let (toks, tl) = step_k0(eng, &tail, runs, false)?;
         // (its launch, marked by `step_k0`, reported to the live record by `land_k0`)
-        land_k0(eng, runs, &tail, &toks, tl)?;
+            land_k0(eng, runs, &tail, toks, tl)?;
     }
     Ok(())
 }
@@ -3523,33 +3826,32 @@ fn serve_loop(
                 let t_step = Instant::now();
                 // no step is queued ahead while a lane prefills: its next tile waits for it
                 let hold = crate::core::lanes::ahead_held(waiting, !prefilling.is_empty());
-                // Partition active decoding lanes by execution kind:
-                // 1) speculative greedy lanes (`use_spec = true, sampled = false`)
-                // 2) non-speculative greedy lanes (`use_spec = false, sampled = false`)
-                // 3) non-speculative sampled lanes (`use_spec = false, sampled = true`)
-                for (use_spec, sampled) in [(true, false), (false, false), (false, true)] {
-                    let group: Vec<usize> = batch
-                        .iter()
-                        .copied()
-                        .filter(|&l| {
-                            runs[l].as_ref().is_some_and(|r| {
-                                r.use_spec == use_spec && r.sampled == sampled && !r.done()
-                            })
-                        })
-                        .collect();
-                    if group.is_empty() {
-                        continue;
-                    }
-                    if use_spec {
-                        let one_group = batch.len() == group.len();
-                        // (each launch that lands reports its own tokens to the live record:
-                        // `apply_spec`)
-                        spec_group_step(eng, runs, &group, hold, one_group, &mut ahead)?;
-                        report_steps(runs);
-                    } else {
-                        let (toks, tl) = step_k0(eng, &group, runs, sampled)?;
-                        land_k0(eng, runs, &group, &toks, tl)?;
-                        report_steps(runs);
+                // Speculation is greedy here. All K=0 lanes can share the trunk because
+                // the sampled readout honours each lane's own F_GREEDY flag.
+                if ahead.is_none() && paired_step(eng, runs, &batch)? {
+                    report_steps(runs);
+                } else {
+                    for use_spec in [true, false] {
+                        let group: Vec<usize> = batch
+                            .iter()
+                            .copied()
+                            .filter(|&l| runs[l].as_ref().is_some_and(|r| r.use_spec == use_spec && !r.done()))
+                            .collect();
+                        if group.is_empty() {
+                            continue;
+                        }
+                        if use_spec {
+                            let one_group = batch.len() == group.len();
+                            // (each launch that lands reports its own tokens to the live record:
+                            // `apply_spec`)
+                            spec_group_step(eng, runs, &group, hold, one_group, &mut ahead)?;
+                            report_steps(runs);
+                        } else {
+                            let sampled = group.iter().any(|&l| runs[l].as_ref().is_some_and(|r| r.sampled));
+                            let (toks, tl) = step_k0(eng, &group, runs, sampled)?;
+                            land_k0(eng, runs, &group, toks, tl)?;
+                            report_steps(runs);
+                        }
                     }
                 }
                 sched.step_ended(micros_since(t_step));
@@ -3615,6 +3917,11 @@ pub(super) fn serve(eng: &mut Qwen4Engine, feed: &mut dyn LaneFeed) -> Result<()
     if let Some(line) = eng.lanes.as_mut().expect("lanes").timing.report() {
         if eng.verbose {
             eprintln!("{line}");
+        }
+    }
+    if !eng.is_poisoned() {
+        if let Some(p) = eng.prof.as_mut() {
+            res = res.and(p.end_lanes(&eng.dev));
         }
     }
     if let Err(e) = &res {
@@ -3702,7 +4009,7 @@ mod tests {
     use super::super::graphs::{
         build_q4_decode_step_graph, build_q4_head_t1_graph, q4_active_ctx, qwen4_required_elfs_for,
     };
-    use super::super::tests::{drafter_cfg, spec_35b_mtp};
+    use super::super::tests::{drafter_cfg, spec_35b, spec_35b_mtp};
     use super::super::{
         check_options, classify, gib, planned_bytes, served_lanes, validated_ple_layers, Q4Plan,
         TileGraphs, HBM_HEADROOM_BYTES,
@@ -3739,6 +4046,76 @@ mod tests {
             draft,
             tapped: Vec::new(),
         }
+    }
+
+    #[test]
+    fn shared_q4_step_is_first_bucket_only_and_obeys_the_active_widths() {
+        let mut family = test_family(false, Some(Q4LaneDraftCfg::DFlash2 {
+            cfg: drafter_cfg(),
+            mtp_gate: false,
+        }), vec![1, 3, 7], true);
+        assert!(!family.pairs_plain(2, true));
+        family.mme_wave = true;
+        assert!(family.pairs_plain(2, true));
+        assert!(!family.pairs_plain(2, false));
+        assert!(!family.pairs_plain(1, true));
+        assert!(!family.pairs_plain(3, true));
+        family.tapped = vec!["L31_qb".into(), "s0_L31_qb".into(), "s1_L31_qb".into()];
+        assert!(family.pairs_plain(2, true));
+        {
+            let keys = family.pair_keys(&spec_35b(), 2, true);
+            for width in [2, 4, 8] {
+                let kind = Q4StepKind::DFlashPlain { width };
+                assert!(keys.contains(&(kind.clone(), 1)));
+                assert!(!keys.contains(&(kind.clone(), 2)));
+                assert_eq!(step_key_rows(&(kind, 1)), width + 1);
+                let last = KV_CHUNK - width;
+                assert!(pair_fits(last, width, KV_CHUNK - 1, KV_CHUNK * 2, 2));
+                assert!(!pair_fits(last + 1, width, 0, KV_CHUNK * 2, 2));
+                assert!(!pair_fits(0, width, KV_CHUNK, KV_CHUNK * 2, 2));
+                assert!(!pair_fits(last, width, 1, KV_CHUNK - 1, 2));
+                assert!(!pair_fits(u64::MAX, width, 0, KV_CHUNK, 1));
+            }
+        }
+        assert!(!pair_fits(0, 1, 0, KV_CHUNK, 1));
+        // The launch kind follows the caller, never the widths: two speculative
+        // slots of which the second has one row stay a speculative step.
+        for replay in [false, true] {
+            assert_eq!(
+                launch_kind(&[(0, 4), (1, 1)], replay, false),
+                Ok(Q4StepKind::Spec { widths: vec![4, 1], replay })
+            );
+        }
+        for width in [2, 4, 8] {
+            assert_eq!(
+                launch_kind(&[(1, width), (0, 1)], true, true),
+                Ok(Q4StepKind::DFlashPlain { width })
+            );
+        }
+        assert!(launch_kind(&[(0, 4), (1, 1)], false, true).is_err());
+        for lanes in [
+            &[(0, 4)][..],
+            &[(1, 4), (1, 1)],
+            &[(0, 4), (1, 2)],
+            &[(0, 1), (1, 1)],
+            &[(0, 3), (1, 1)],
+            &[(0, 4), (1, 1), (2, 1)],
+        ] {
+            assert!(launch_kind(lanes, true, true).is_err());
+        }
+        family.tapped.push("L31_R_out".into());
+        assert!(!family.pairs_plain(2, true));
+        family.tapped.clear();
+        family.fp8_moe = true;
+        assert!(!family.pairs_plain(2, true));
+        family.fp8_moe = false;
+        family.replay = false;
+        assert!(!family.pairs_plain(2, true));
+        family.replay = true;
+        family.draft = Some(Q4LaneDraftCfg::DFlash2 { cfg: drafter_cfg(), mtp_gate: true });
+        assert!(!family.pairs_plain(2, true));
+        family.draft = None;
+        assert!(!family.pairs_plain(2, true));
     }
 
     fn plan_family_specs(
@@ -4081,6 +4458,12 @@ mod tests {
             let g_samp = build_q4_batched_decode_step_graph_with(&spec, lmax, 1, b, true, true, &[]);
             assert_unique_names(&g_samp);
             assert_eq!(g_samp.recipe_name(), format!("g_q4_sbstep_B{b}_C1"));
+            for graph in [&g_c1, &g_c2, &g_samp] {
+                let logits = graph.persistent_tensor_specs().into_iter()
+                    .find(|s| s.0 == "logits").expect("K=0 readout");
+                assert_eq!(logits.2, [spec.vocab, b]);
+                assert_eq!(logits.3, spec.vocab * b * 2);
+            }
             let specs_s: BTreeSet<String> = g_samp
                 .persistent_tensor_specs()
                 .into_iter()
@@ -4752,9 +5135,50 @@ mod tests {
         assert!(validate_pinned_k(&[2, 8], 4).is_err());
     }
 
+    #[test]
+    fn readout_only_admits_a_complete_staged_column() {
+        assert_eq!(logits_read(1024, 2, 3, 8, 16).unwrap(), (1056, 16));
+        assert!(logits_read(1024, 3, 3, 8, 16).is_err());
+        assert!(logits_read(1024, 2, 3, 8, 15).is_err());
+        assert!(logits_read(1024, 0, 3, 0, 16).is_err());
+        assert!(logits_read(u64::MAX - 31, 2, 3, 8, 16).is_err());
+        assert!(logits_read(u64::MAX - 47, 2, 3, 8, 16).is_err());
+    }
+
+    #[test]
+    fn readout_errors_and_logprob_taps_are_request_local() {
+        use crate::sampler_penalty::{Bias, Penalties, TokenMask};
+
+        let mut masked = dummy_run(0);
+        let mut plain = dummy_run(1);
+        let first = crate::logprobs::LogprobTap::new(2);
+        let second = crate::logprobs::LogprobTap::new(2);
+        masked.params.logprobs = Some(first.clone());
+        plain.params.logprobs = Some(second.clone());
+        masked.params.penalties = Penalties {
+            bias: TokenMask::new(vec![(0, Bias::Ban)]),
+            ..Penalties::for_vocab(2)
+        };
+        masked.cursor = masked.prompt_len - 1;
+        let row = [0x4000, 0x3f80];
+        assert_eq!(masked.pick_row(&mut row.clone(), 0).unwrap(), 1);
+        assert_eq!(first.pop().unwrap().token, 1);
+        assert!(second.pop().is_none());
+        masked.cursor += 1;
+        masked.params.penalties.bias = TokenMask::new(vec![(0, Bias::Ban), (1, Bias::Ban)]);
+        masked.pick_error = masked.pick_row(&mut row.clone(), 0).err();
+        assert!(masked.done());
+        assert!(first.pop().is_none());
+        assert_eq!(plain.pick_row(&mut row.clone(), 1).unwrap(), 1);
+        assert_eq!(second.pop().unwrap().token, 1);
+        assert!(!plain.done());
+    }
+
     fn dummy_run(parity: usize) -> Run {
         Run {
             id: 0,
+            picker: crate::engine::qwen4::pick::Picker::begin(&GenParams::default(), 4),
+            pick_error: None,
             params: GenParams::default(),
             cancel: Arc::new(AtomicBool::new(false)),
             out: Box::new(|_| {}),
@@ -5001,6 +5425,8 @@ mod tests {
     fn live_mtp_gate_blocks_queue_ahead_and_other_bytes_catches_overflow() {
         let make_run = |spec_k: Option<u64>| Run {
             id: 0,
+            picker: crate::engine::qwen4::pick::Picker::begin(&GenParams::default(), 4),
+            pick_error: None,
             params: GenParams {
                 spec_k,
                 ..GenParams::default()

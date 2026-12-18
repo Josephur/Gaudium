@@ -89,8 +89,9 @@ impl Tier {
             }
         }
         if let Some(cache) = &mut self.hot {
-            return cache.lookup(
+            return cache.lookup_prefetched(
                 &rows,
+                |r| table.prefetch_cached_row(r),
                 |r, dst| table.read_cached_row(r, dst),
                 promotion_limit,
             );

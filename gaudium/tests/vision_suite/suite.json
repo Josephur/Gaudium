@@ -65,7 +65,7 @@
     {
       "name": "qwen4-35b-a3b-bf16",
       "model": "Qwen4-35B-A3B",
-      "args": ["--precision", "bf16"],
+      "args": ["--precision", "bf16", "--max-new", "256"],
       "methods": [
         {"name": "k0", "args": []},
         {"name": "dflash2", "args": ["--spec", "dflash2", "--draft-model", "{models}/Qwen4-35B-A3B-Dflash2"]},

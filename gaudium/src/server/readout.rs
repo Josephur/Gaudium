@@ -287,7 +287,13 @@ fn precision_json(spec: &ModelSpec, facts: &RunFacts, dt: Option<&StepDtypes>) -
     }
     let mut out = format!("{{\"weights\":{}", jq(&weights));
     if let Some(kv) = dt.and_then(|d| d.kv) {
-        out.push_str(&format!(",\"kv\":{}", jq(dtype_label(kv))));
+        // StepDtypes samples the key tensor. With k8v4 the values are packed separately.
+        let label = if crate::verified::kv_is_k8v4(facts.kv_dtype) {
+            "FP8 K / INT4 V"
+        } else {
+            dtype_label(kv)
+        };
+        out.push_str(&format!(",\"kv\":{}", jq(label)));
     }
     if let Some(st) = dt.and_then(|d| d.state) {
         out.push_str(&format!(",\"state\":{}", jq(dtype_label(st))));

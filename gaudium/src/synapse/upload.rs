@@ -67,6 +67,121 @@ pub struct H2dStreamer<'d> {
     /// Direct reads are possible: enabled, and the ring is block-aligned.
     direct: bool,
     direct_files: HashMap<PathBuf, Option<Arc<std::fs::File>>>,
+    /// Chunk heads of the slice [`Self::put_sampled`] is staging now.
+    tap: Option<ChunkHeads>,
+}
+
+/// The first bytes of every chunk of one uploaded slice, taken from the staging ring as the
+/// upload fills it.
+///
+/// Some host tables are keyed by a hash over such samples of a matrix the load uploads anyway.
+/// Taking them here costs one small copy per chunk; taking them from the mapping afterwards costs
+/// a page fault per chunk and, for a matrix the upload read with direct I/O, a second read of the
+/// drive. The samples stand for a slice only when [`Self::heads_of`] accepts it: the same
+/// address and length as the uploaded one, every byte of it staged once and in order.
+pub struct ChunkHeads {
+    /// Address and length of the sampled slice.
+    src: (usize, usize),
+    step: usize,
+    width: usize,
+    /// Chunk `i`'s head at `[i * width..]`.
+    heads: Vec<u8>,
+    /// Bytes of the slice staged so far (the pieces arrive in order, each byte once).
+    next: usize,
+    ok: bool,
+}
+
+impl ChunkHeads {
+    /// For `src` in chunks of `step` bytes, `width` bytes each (`0 < width <= step`).
+    pub(crate) fn new(src: &[u8], step: usize, width: usize) -> Self {
+        let ok = width > 0 && width <= step;
+        // Each chunk contributes at most its own length, including the final partial chunk.
+        let bytes = if ok {
+            src.len() / step * width + (src.len() % step).min(width)
+        } else {
+            0
+        };
+        Self {
+            src: (src.as_ptr() as usize, src.len()),
+            step,
+            width,
+            heads: vec![0u8; bytes],
+            next: 0,
+            ok,
+        }
+    }
+
+    /// `staged` = the ring's copy of the piece of the slice that starts at `piece`.
+    // TODO(rusty-bends-overhaul): complete() only after the pieces covered [0, len) exactly once,
+    // in order; every head byte then equals the slice's byte at the same offset.
+    pub(crate) fn feed(&mut self, piece: *const u8, staged: &[u8]) {
+        let off = (piece as usize).wrapping_sub(self.src.0);
+        let in_order = off == self.next
+            && off
+                .checked_add(staged.len())
+                .is_some_and(|end| end <= self.src.1);
+        if !self.ok || !in_order {
+            self.ok = false;
+            return;
+        }
+        let end = off + staged.len();
+        let mut i = off / self.step;
+        while i * self.step < end {
+            let c0 = i * self.step;
+            let (lo, hi) = (c0.max(off), (c0 + self.width).min(end));
+            if lo < hi {
+                self.heads[i * self.width + (lo - c0)..i * self.width + (hi - c0)]
+                    .copy_from_slice(&staged[lo - off..hi - off]);
+            }
+            i += 1;
+        }
+        self.next = end;
+    }
+
+    /// Every byte of the slice was staged, once and in order.
+    pub fn complete(&self) -> bool {
+        self.ok && self.next == self.src.1
+    }
+
+    /// `bytes[c * step..][..width]` (shorter at the end of `bytes`) for every chunk `c` of
+    /// `bytes.chunks(step)`, in order, without reading `bytes`. `None` unless `bytes` is the
+    /// sampled slice itself (address and length), the samples are complete and they hold this
+    /// grid (`step` a multiple of the sampled step, `width` no more than the sampled width):
+    /// the caller then reads `bytes`.
+    pub fn heads_of(
+        &self,
+        bytes: &[u8],
+        step: usize,
+        width: usize,
+    ) -> Option<impl Iterator<Item = &[u8]>> {
+        let same = (bytes.as_ptr() as usize, bytes.len()) == self.src;
+        if !same || !self.complete() || width == 0 || width > self.width {
+            return None;
+        }
+        if step == 0 || !step.is_multiple_of(self.step) {
+            return None;
+        }
+        let (len, every, w) = (self.src.1, step / self.step, self.width);
+        Some((0..len.div_ceil(step)).map(move |c| {
+            let at = c * every * w;
+            &self.heads[at..at + width.min(len - c * step)]
+        }))
+    }
+
+    /// Reads `probes` chunks of `bytes`, evenly spread and the last one included, and compares
+    /// them with the samples: a check of the whole path (file, offsets, order) that costs a
+    /// handful of pages.
+    pub fn agrees_with(&self, bytes: &[u8], probes: usize) -> bool {
+        let Some(heads) = self.heads_of(bytes, self.step, self.width) else {
+            return false;
+        };
+        let chunks = bytes.len().div_ceil(self.step);
+        let every = chunks.div_ceil(probes.max(1)).max(1);
+        heads.enumerate().all(|(c, head)| {
+            let at = c * self.step;
+            (c % every != 0 && c + 1 != chunks) || head == &bytes[at..at + head.len()]
+        })
+    }
 }
 
 impl<'d> H2dStreamer<'d> {
@@ -99,6 +214,7 @@ impl<'d> H2dStreamer<'d> {
             poisoned: false,
             direct: aligned && enabled && O_DIRECT.is_some(),
             direct_files: HashMap::new(),
+            tap: None,
         })
     }
 
@@ -138,9 +254,11 @@ impl<'d> H2dStreamer<'d> {
             && src.len() >= DIRECT_MIN_BYTES
             && resident_fraction(src) < DIRECT_RESIDENT_MAX
         {
-            if let Some((path, file_off)) = mapped_file_region(src) {
+            if let Some((path, file_off, backing)) = mapped_backing(src) {
                 if let Some(file) = self.direct_file(&path) {
-                    return self.put_direct(&file, file_off, src, dst_hbm);
+                    if backing.covers(&file, file_off, src.len()) {
+                        return self.put_direct(&file, file_off, src, dst_hbm);
+                    }
                 }
             }
         }
@@ -149,6 +267,23 @@ impl<'d> H2dStreamer<'d> {
             crate::safetensors::advise_willneed(src);
         }
         self.put_copy(src, dst_hbm)
+    }
+
+    /// [`Self::put`] that also keeps the first `width` bytes of every `step`-byte chunk of `src`
+    /// as staged (whichever way each piece reached the ring). The transfers are those of
+    /// [`Self::put`]. `None`: the samples are not complete, and the caller reads `src` itself.
+    pub(crate) fn put_sampled(
+        &mut self,
+        src: &[u8],
+        dst_hbm: u64,
+        step: usize,
+        width: usize,
+    ) -> Result<Option<ChunkHeads>, SynapseError> {
+        self.tap = Some(ChunkHeads::new(src, step, width));
+        let res = self.put(src, dst_hbm);
+        let tap = self.tap.take();
+        res?;
+        Ok(tap.filter(ChunkHeads::complete))
     }
 
     /// The file behind `path` opened for direct I/O (`None`: not possible; remembered).
@@ -202,6 +337,9 @@ impl<'d> H2dStreamer<'d> {
                 self.stats.copy_s += t0.elapsed().as_secs_f64();
                 self.direct = false;
             }
+            if let Some(tap) = self.tap.as_mut() {
+                tap.feed(src[at..].as_ptr(), dst);
+            }
             self.dev
                 .enqueue_h2d_pinned(&self.ring[self.cur], fill, n, dst_hbm + at as u64)?;
             self.busy[self.cur] = true;
@@ -240,6 +378,9 @@ impl<'d> H2dStreamer<'d> {
             let dst = &mut self.ring[self.cur].as_mut_slice()[fill..fill + n];
             copy_parallel(&src[off..off + n], dst, self.threads);
             self.stats.copy_s += t0.elapsed().as_secs_f64();
+            if let Some(tap) = self.tap.as_mut() {
+                tap.feed(src[off..].as_ptr(), dst);
+            }
             self.dev
                 .enqueue_h2d_pinned(&self.ring[self.cur], fill, n, dst_hbm + off as u64)?;
             self.busy[self.cur] = true;
@@ -333,6 +474,17 @@ fn open_direct(path: &Path) -> Option<std::fs::File> {
         .ok()
 }
 
+/// Use the same cold-mapping rule for a synchronous Direct-SCAL upload.
+/// Only the checked handle and the source byte offset leave this module.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn cold_mapping(bytes:&[u8])->Option<(std::fs::File,u64)>{
+    if bytes.len()<DIRECT_MIN_BYTES || std::env::var(DIRECT_ENV).is_ok_and(|v|v.trim()=="0")
+        || resident_fraction(bytes)>=DIRECT_RESIDENT_MAX{return None}
+    let (path,offset,identity)=mapped_backing(bytes)?;
+    let file=open_direct(&path)?;
+    identity.covers(&file,offset,bytes.len()).then_some((file,offset))
+}
+
 #[cfg(unix)]
 unsafe extern "C" {
     fn mincore(addr: *mut std::ffi::c_void, length: usize, vec: *mut u8) -> i32;
@@ -363,13 +515,49 @@ pub fn resident_fraction(bytes: &[u8]) -> f64 {
     vec.iter().filter(|&&b| b & 1 != 0).count() as f64 / pages as f64
 }
 
-/// One line of `/proc/self/maps`: `(start, end, file offset, path)` of a file-backed mapping.
-fn parse_maps_line(line: &str) -> Option<(usize, usize, u64, &str)> {
+/// A checkpoint or cache path may have been replaced since the mapping or
+/// direct file was opened. Compare the actual handles before bypassing the map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Backing {
+    device: u64,
+    inode: u64,
+}
+
+impl Backing {
+    fn parse(device: &str, inode: &str) -> Option<Self> {
+        let (major, minor) = device.split_once(':')?;
+        let major = u64::from_str_radix(major, 16).ok()?;
+        let minor = u64::from_str_radix(minor, 16).ok()?;
+        let inode = inode.parse().ok()?;
+        if major > 0xfff || minor > 0xfffff || inode == 0 {
+            return None;
+        }
+        // Linux stat(2) encodes the 12-bit major between the two halves
+        // of the minor. /proc/self/maps prints the two numbers separately.
+        let device = (major << 8) | (minor & 255) | ((minor >> 8) << 20);
+        Some(Self { device, inode })
+    }
+
+    // TODO(rusty-bends-overhaul): only a descriptor for the mapped file
+    // covering the whole requested range may supply a direct read.
+    fn covers(self, file: &std::fs::File, offset: u64, len: usize) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        file.metadata().is_ok_and(|m| {
+            m.dev() == self.device
+                && m.ino() == self.inode
+                && offset
+                    .checked_add(len as u64)
+                    .is_some_and(|end| end <= m.len())
+        })
+    }
+}
+
+fn parse_maps_line(line: &str) -> Option<(usize, usize, u64, &str, Backing)> {
     let mut it = line.splitn(6, ' ');
-    let (range, _perms, offset, _dev, inode) =
+    let (range, _perms, offset, dev, inode) =
         (it.next()?, it.next()?, it.next()?, it.next()?, it.next()?);
     let path = it.next()?.trim_start();
-    if inode == "0" || !path.starts_with('/') {
+    if !path.starts_with('/') || path.ends_with(" (deleted)") {
         return None;
     }
     let (a, b) = range.split_once('-')?;
@@ -378,21 +566,26 @@ fn parse_maps_line(line: &str) -> Option<(usize, usize, u64, &str)> {
         usize::from_str_radix(b, 16).ok()?,
         u64::from_str_radix(offset, 16).ok()?,
         path,
+        Backing::parse(dev, inode)?,
     ))
 }
 
 /// The file region a mapped slice shows: `(path, file offset of bytes[0])`. `None` when the
 /// slice is not wholly inside one file-backed mapping of this process.
 pub fn mapped_file_region(bytes: &[u8]) -> Option<(PathBuf, u64)> {
-    let (lo, hi) = (
-        bytes.as_ptr() as usize,
-        bytes.as_ptr() as usize + bytes.len(),
-    );
+    mapped_backing(bytes).map(|(path, offset, _)| (path, offset))
+}
+
+fn mapped_backing(bytes: &[u8]) -> Option<(PathBuf, u64, Backing)> {
+    let lo = bytes.as_ptr() as usize;
+    let hi = lo.checked_add(bytes.len())?;
     let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
     maps.lines()
         .filter_map(parse_maps_line)
-        .find_map(|(a, b, off, path)| {
-            (a <= lo && hi <= b).then(|| (PathBuf::from(path), off + (lo - a) as u64))
+        .find_map(|(a, b, off, path, backing)| {
+            let delta = lo.checked_sub(a)?;
+            (hi <= b).then_some(())?;
+            Some((PathBuf::from(path), off.checked_add(delta as u64)?, backing))
         })
 }
 
@@ -464,7 +657,11 @@ mod tests {
                 0x7f10_a000_0000,
                 0x7f10_a400_0000,
                 0x1000,
-                "/data/model/L0_W_up.w8"
+                "/data/model/L0_W_up.w8",
+                Backing {
+                    device: 0x10302,
+                    inode: 5242881
+                },
             ))
         );
         // anonymous memory, special regions and malformed lines are not files
@@ -472,6 +669,9 @@ mod tests {
             "7f10a4000000-7f10a4021000 rw-p 00000000 00:00 0 ",
             "7ffc1a2b3000-7ffc1a2d4000 rw-p 00000000 00:00 0                          [stack]",
             "garbage",
+            "7f10a0000000-7f10a4000000 r--p 00001000 103:02 99 /data/model (deleted)",
+            "7f10a0000000-7f10a4000000 r--p 00001000 000:100000 99 /data/model",
+            "7f10a0000000-7f10a4000000 r--p 00001000 1000:12 99 /data/model",
         ] {
             assert_eq!(parse_maps_line(l), None, "{l}");
         }
@@ -491,6 +691,18 @@ mod tests {
         let (found, off) = mapped_file_region(&bytes[BLOCK + 5..]).expect("file-backed");
         assert_eq!(found.file_name(), path.file_name());
         assert_eq!(off, (BLOCK + 5) as u64);
+        let (_, _, backing) = mapped_backing(bytes).expect("mapped file identity");
+        let original = std::fs::File::open(&path).unwrap();
+        assert!(backing.covers(&original, 0, bytes.len()));
+        assert!(!backing.covers(&original, 1, bytes.len()));
+        assert!(!backing.covers(&original, u64::MAX, 2));
+        let other = dir.join("different");
+        std::fs::write(&other, &data).unwrap();
+        assert!(!backing.covers(&std::fs::File::open(&other).unwrap(), 0, bytes.len()));
+        assert_eq!(
+            Backing::parse("103:abcde", "11").unwrap().device,
+            0xabc1_03de
+        );
         // heap memory has no file behind it; touched pages are resident
         let heap = vec![1u8; 3 * BLOCK];
         assert!(mapped_file_region(&heap).is_none());
@@ -509,6 +721,9 @@ mod tests {
         // a read past the end of the file reports failure instead of leaving a hole
         let mut past = vec![0u8; 2 * BLOCK];
         assert!(!read_file_parallel(&file, (n - BLOCK) as u64, &mut past, 1));
+        std::fs::rename(&other, &path).unwrap();
+        assert!(mapped_backing(bytes).is_none());
+        assert!(!backing.covers(&std::fs::File::open(&path).unwrap(), 0, bytes.len()));
         drop(map);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -526,6 +741,218 @@ mod tests {
         let mut small = vec![0u8; 100];
         copy_parallel(&src[..100], &mut small, 4);
         assert_eq!(small, &src[..100]);
+    }
+
+    /// The definition: the first `width` bytes of every `step`-byte chunk.
+    fn heads_read(bytes: &[u8], step: usize, width: usize) -> Vec<&[u8]> {
+        bytes
+            .chunks(step)
+            .map(|c| &c[..c.len().min(width)])
+            .collect()
+    }
+
+    fn pattern(n: usize) -> Vec<u8> {
+        (0..n)
+            .map(|i| (i.wrapping_mul(2654435761) >> 7) as u8)
+            .collect()
+    }
+
+    #[test]
+    fn a_short_final_sample_needs_only_the_remaining_bytes() {
+        let data = [4, 5, 6];
+        let mut tap = ChunkHeads::new(&data, usize::MAX, usize::MAX);
+        tap.feed(data.as_ptr(), &data);
+        assert!(tap.complete());
+        assert_eq!(tap.heads, data);
+        assert!(tap.agrees_with(&data, 1));
+    }
+
+    #[test]
+    fn chunk_heads_are_the_chunk_prefixes_however_the_slice_is_split() {
+        let (step, width) = (64usize, 8usize);
+        for n in [0usize, 1, 7, 8, 63, 64, 65, 71, 72, 640, 645, 4096 + 3] {
+            let data = pattern(n);
+            for piece in [1usize, 3, 8, 61, 64, 67, 200, 5000] {
+                let mut t = ChunkHeads::new(&data, step, width);
+                assert_eq!(t.complete(), n == 0);
+                for (i, c) in data.chunks(piece).enumerate() {
+                    // (the staged copy lives elsewhere: only its bytes are read)
+                    t.feed(data[i * piece..].as_ptr(), &c.to_vec());
+                }
+                assert!(t.complete(), "n {n} piece {piece}");
+                // its own grid and every grid it holds
+                for (s2, w2) in [(64, 8), (64, 5), (128, 8), (256, 1), (64 * 7, 3)] {
+                    let got: Vec<&[u8]> = t.heads_of(&data, s2, w2).unwrap().collect();
+                    assert_eq!(
+                        got,
+                        heads_read(&data, s2, w2),
+                        "n {n} piece {piece} grid {s2}/{w2}"
+                    );
+                }
+                assert!(t.agrees_with(&data, 4));
+                // grids it does not hold
+                for (s2, w2) in [(32, 8), (96, 8), (64, 9), (64, 0), (0, 8)] {
+                    assert!(t.heads_of(&data, s2, w2).is_none());
+                }
+                // the same bytes elsewhere, a part of the slice, a longer slice: not the slice
+                let copy = data.clone();
+                assert!(n == 0 || t.heads_of(&copy, step, width).is_none());
+                if n > 1 {
+                    assert!(t.heads_of(&data[1..], step, width).is_none());
+                    assert!(t.heads_of(&data[..n - 1], step, width).is_none());
+                }
+            }
+        }
+        // the real grid: 64 bytes every 16 KiB serve 64 every 64 KiB and 32 every 16 KiB
+        let data = pattern(5 * (1 << 16) + 12_345);
+        let mut t = ChunkHeads::new(&data, 1 << 14, 64);
+        for (i, c) in data.chunks(100_003).enumerate() {
+            t.feed(data[i * 100_003..].as_ptr(), c);
+        }
+        for (s2, w2) in [(1usize << 16, 64usize), (1 << 14, 32)] {
+            let got: Vec<&[u8]> = t.heads_of(&data, s2, w2).unwrap().collect();
+            assert_eq!(got, heads_read(&data, s2, w2));
+        }
+    }
+
+    #[test]
+    fn chunk_heads_of_a_slice_not_staged_once_in_order_are_refused() {
+        let data = pattern(1000);
+        let feed = |pieces: &[(usize, usize)]| {
+            let mut t = ChunkHeads::new(&data, 64, 8);
+            for &(at, n) in pieces {
+                t.feed(data[at..].as_ptr(), &data[at..at + n]);
+            }
+            t
+        };
+        assert!(feed(&[(0, 400), (400, 600)]).complete());
+        for bad in [
+            &[(0, 400)][..],                 // short
+            &[(0, 400), (500, 500)],         // a gap
+            &[(0, 400), (300, 700)],         // an overlap
+            &[(400, 600), (0, 400)],         // out of order
+            &[(0, 400), (400, 600), (0, 0)], // a piece after the end, back at the start
+            &[(0, 1000), (0, 1000)],         // twice
+        ] {
+            let t = feed(bad);
+            assert!(!t.complete(), "{bad:?}");
+            assert!(t.heads_of(&data, 64, 8).is_none(), "{bad:?}");
+            assert!(!t.agrees_with(&data, 4), "{bad:?}");
+        }
+        // a piece that runs past the slice, a piece of other memory
+        let mut t = ChunkHeads::new(&data[..500], 64, 8);
+        t.feed(data.as_ptr(), &data[..600]);
+        assert!(!t.complete());
+        let other = pattern(1000);
+        let mut t = ChunkHeads::new(&data, 64, 8);
+        t.feed(other.as_ptr(), &other);
+        assert!(!t.complete());
+        // a width the chunks cannot hold
+        for (s2, w2) in [(64usize, 0usize), (64, 65), (0, 0)] {
+            let mut t = ChunkHeads::new(&data, s2, w2);
+            t.feed(data.as_ptr(), &data);
+            assert!(!t.complete());
+        }
+        // samples that do not read back from the slice are caught by the spot check
+        let mut wrong = data.clone();
+        wrong[960] ^= 1; // first byte of the last chunk
+        let mut t = ChunkHeads::new(&data, 64, 8);
+        t.feed(data.as_ptr(), &wrong);
+        assert!(t.complete() && !t.agrees_with(&data, 1));
+    }
+
+    #[test]
+    fn a_sampled_put_takes_the_heads_on_every_path_and_queues_the_same_transfers() {
+        use crate::synapse::device::tests::{mock_api, mock_device, MockLog, MOCK};
+
+        let dir = std::env::temp_dir().join(format!("gaudium-heads-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // the slice starts and ends inside a block, and spans several ring buffers
+        let (lead, n) = (BLOCK + 123, 9 * BLOCK + 777);
+        let data = pattern(lead + n + 55);
+        let path = dir.join("blob.bin");
+        std::fs::write(&path, &data).unwrap();
+        // a file whose reads come up short part of the way through the slice
+        let short = dir.join("short.bin");
+        std::fs::write(&short, &data[..lead + 5 * BLOCK]).unwrap();
+        let map = crate::safetensors::MappedShard::open(&path).unwrap();
+        let src = &map.as_bytes()[lead..lead + n];
+        let (step, width) = (BLOCK / 4, 64usize);
+        let want = heads_read(&data[lead..lead + n], step, width);
+
+        let api = mock_api();
+        let fresh = || {
+            MOCK.with(|m| *m.borrow_mut() = MockLog::default());
+            mock_device(Arc::clone(&api), 0)
+        };
+        for threads in [1usize, 3] {
+            // the copy path, plain and sampled: the same transfers
+            let dev = fresh();
+            let mut plain = H2dStreamer::new(&dev, 2, 2 * BLOCK, threads).unwrap();
+            plain.put(src, 0x1000).unwrap();
+            let plain = plain.finish().unwrap();
+            drop(dev);
+            let dev = fresh();
+            let mut s = H2dStreamer::new(&dev, 2, 2 * BLOCK, threads).unwrap();
+            s.put(&data[..77], 0x10).unwrap(); // (the ring is part-filled when the slice arrives)
+            let heads = s
+                .put_sampled(src, 0x1000, step, width)
+                .unwrap()
+                .expect("complete");
+            assert!(s.tap.is_none());
+            let got: Vec<&[u8]> = heads.heads_of(src, step, width).unwrap().collect();
+            assert_eq!(got, want, "copy, threads {threads}");
+            assert!(heads.agrees_with(src, 16));
+            let st = s.finish().unwrap();
+            assert_eq!((st.bytes, st.direct_bytes), (plain.bytes + 77, 0));
+            drop(dev);
+
+            // the direct path (a plain open: the test directory may not support direct I/O):
+            // head and tail from the mapping, whole blocks from the file
+            let dev = fresh();
+            let mut plain = H2dStreamer::new(&dev, 2, 2 * BLOCK, threads).unwrap();
+            let file = std::fs::File::open(&path).unwrap();
+            plain.direct = true;
+            plain.put_direct(&file, lead as u64, src, 0x1000).unwrap();
+            let plain = plain.finish().unwrap();
+            drop(dev);
+            let dev = fresh();
+            let mut s = H2dStreamer::new(&dev, 2, 2 * BLOCK, threads).unwrap();
+            s.direct = true;
+            s.tap = Some(ChunkHeads::new(src, step, width));
+            s.put_direct(&file, lead as u64, src, 0x1000).unwrap();
+            assert!(s.direct);
+            let heads = s.tap.take().unwrap();
+            assert!(heads.complete());
+            let got: Vec<&[u8]> = heads.heads_of(src, step, width).unwrap().collect();
+            assert_eq!(got, want, "direct, threads {threads}");
+            let st = s.finish().unwrap();
+            assert_eq!(
+                (st.bytes, st.transfers, st.direct_bytes),
+                (plain.bytes, plain.transfers, plain.direct_bytes)
+            );
+            assert_eq!(st.direct_bytes, (8 * BLOCK) as u64);
+            drop(dev);
+
+            // a direct read that fails part of the way: the rest comes from the mapping
+            let dev = fresh();
+            let mut s = H2dStreamer::new(&dev, 2, 2 * BLOCK, threads).unwrap();
+            s.direct = true;
+            s.tap = Some(ChunkHeads::new(src, step, width));
+            let file = std::fs::File::open(&short).unwrap();
+            s.put_direct(&file, lead as u64, src, 0x1000).unwrap();
+            assert!(!s.direct);
+            let heads = s.tap.take().unwrap();
+            assert!(heads.complete());
+            let got: Vec<&[u8]> = heads.heads_of(src, step, width).unwrap().collect();
+            assert_eq!(got, want, "fallback, threads {threads}");
+            let st = s.finish().unwrap();
+            assert_eq!(st.bytes, n as u64);
+            assert!(st.direct_bytes > 0 && st.direct_bytes < (8 * BLOCK) as u64);
+            drop(dev);
+        }
+        drop(map);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

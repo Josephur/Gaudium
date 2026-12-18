@@ -544,6 +544,15 @@ pub fn greedy_step_ahead_allowed(switch: bool, forced: bool, plain: bool, rechec
     step_ahead_allowed_for(switch, false, false, forced, plain, recheck)
 }
 
+/// A server cache build has no prompt from which to infer the padded tail widths.
+// TODO(rusty-bends-overhaul): enumerate all padded tail widths below the planned tile.
+fn ik_tail_tiles(prefill_tile: u64) -> std::collections::BTreeSet<u64> {
+    (1..prefill_tile)
+        .map(|rows| ik_tile_rows(rows, prefill_tile, IK_CHUNK))
+        .filter(|&t| t < prefill_tile)
+        .collect()
+}
+
 pub fn step_bucket(need: u64, max_chunks: u64) -> u64 {
     crate::engine::gemma4::step_bucket(need, max_chunks)
 }
@@ -3202,7 +3211,18 @@ impl Inkling2Engine {
                 }
                 let tiles_vec: Vec<u64> = tiles.iter().copied().collect();
                 let kinds = dims.kinds();
-                for &t in &tiles_vec {
+                // Add first-chunk text tails only to a prompt-free build. Vision uses the
+                // original tiles. Prompt-specific builds still cover their actual widths.
+                if reqs.is_empty() {
+                    tiles.extend(ik_tail_tiles(prefill_tile));
+                }
+                let first = step_bucket(1, max_chunks);
+                for &t in &tiles {
+                    let active = if reqs.is_empty() && t < prefill_tile {
+                        std::slice::from_ref(&first)
+                    } else {
+                        &buckets[..]
+                    };
                     compile_only(
                         build_embed_graph(&dims, t, &elf_hashes),
                         &format!("embed T={t}"),
@@ -3218,7 +3238,7 @@ impl Inkling2Engine {
                                 &format!("prefill {} T={t}", kind.tag()),
                             )?;
                         } else {
-                            for &b in &buckets {
+                            for &b in active {
                                 compile_only(
                                     try_build_app_graph(&dims, kind, t, max_ctx, b, &elf_hashes)?,
                                     &format!("prefill {} T={t} C={b}", kind.tag()),
@@ -3263,7 +3283,7 @@ impl Inkling2Engine {
                     }
                 }
                 if let Some((ref g, _)) = mtp_geo {
-                    let mut ctx_rows: Vec<u64> = tiles_vec.clone();
+                    let mut ctx_rows: Vec<u64> = tiles.into_iter().collect();
                     ctx_rows.push(spec_rows);
                     ctx_rows.sort_unstable();
                     ctx_rows.dedup();
@@ -4241,6 +4261,10 @@ impl Inkling2Engine {
 
     pub fn live_profile(&self) -> crate::live_report::ProfileHandle {
         self.live.profile_handle()
+    }
+
+    pub(super) fn synapse_device_id(&self) -> u32 {
+        self.dev.device_id()
     }
 
     /// Exact 5-category HBM ledger bytes `[weights, global KV, rings, activations, workspace]`.
@@ -6051,6 +6075,52 @@ mod tests {
         assert!(!step_ahead_allowed_for(true, true, true, true, false, false));
         assert!(!step_ahead_allowed_for(true, true, true, false, true, false));
         assert!(!step_ahead_allowed_for(true, true, true, false, false, true));
+    }
+
+    #[test]
+    fn prompt_free_build_covers_the_padded_inkling_tail_widths() {
+        for tile in [IK_MIN_PREFILL_TILE, 16, 32, 64, 128, IK_MAX_PREFILL_TILE] {
+            let tails = ik_tail_tiles(tile);
+            assert!(tails.iter().all(|&t| t >= IK_MIN_PREFILL_TILE && t < tile));
+            for left in 1..=2 * tile {
+                let t = ik_tile_rows(ik_tile_take(left, tile), tile, IK_CHUNK);
+                assert!(
+                    t == tile || tails.contains(&t),
+                    "tile={tile} left={left} t={t}"
+                );
+            }
+        }
+        assert_eq!(
+            ik_tail_tiles(128).into_iter().collect::<Vec<_>>(),
+            [8, 16, 32, 64]
+        );
+    }
+
+    #[test]
+    fn inkling_text_tail_recipes_match_the_first_chunk() {
+        let dims = IkDims::from_spec(&mini(), 128).unwrap();
+        for max_chunks in [1, 2, 8, 32, 64] {
+            let buckets = crate::engine::gemma4::recipes::step_buckets(max_chunks);
+            assert_eq!(buckets[0], step_bucket(1, max_chunks));
+        }
+        let max_ctx = 2 * IK_CHUNK;
+        for t in ik_tail_tiles(128) {
+            for kind in dims.kinds() {
+                let b = if kind.sliding { 0 } else { 1 };
+                let built = try_build_app_graph(&dims, kind, t, max_ctx, b, &[]).unwrap();
+                let run = try_build_app_graph(
+                    &dims,
+                    kind,
+                    t,
+                    max_ctx,
+                    step_bucket(t.div_ceil(IK_CHUNK), 2),
+                    &[],
+                )
+                .unwrap();
+                assert_eq!(built.recipe_name(), run.recipe_name());
+                assert_eq!(built.fingerprint("test"), run.fingerprint("test"));
+            }
+        }
     }
 
     pub(super) fn mini() -> ModelSpec {

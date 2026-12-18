@@ -95,6 +95,20 @@ Usage:
   gaudium --q4-direct-dag <capture> <kernels>
                                             Compare one resident expert graph with four
                                             stages using the same BF16 expert capture.
+  gaudium --q4-nic-profile stage <mme-image> <nic-image> <new-dir>
+                          preflight <dir> | probe <dir> <H6>
+                        Stage a private stock-scheduler profile or verify its
+                        process-local SCAL settings offline. Only probe opens
+                        the leased card for NIC discovery and segmented HBM.
+  gaudium --q4-v5-experts <hbm|sram> <capture> <kernels>
+                                            Check one BF16 expert layer and its sum on
+                                            the separate V5 scheduler. Requires a lease,
+                                            combined.json and the matching four-image
+                                            V5 Compact or V5 SRAM B set. Never uses G2R1.
+  gaudium --q4-v5-readout <capture> <model> <kernels>
+                                            Verify full BF16 output rows and greedy IDs
+                                            with a separate V5 Compact lease and the
+                                            same checkpoint as --q4-save-readout.
   gaudium --q4-direct-hot <capture> <model>
                                             Check Qwen4 projections and attention from
                                             a capture with the same checkpoint and lease.
@@ -135,7 +149,10 @@ Usage:
                                             speculative method of the suite file with its
                                             fixed images (gaudium/tests/vision_suite), one
                                             --generate process per row, one after another
-                                            (this process never opens the card)
+                                            (this process never opens the card). Each row
+                                            restages the selected MME and NIC firmware
+                                            and rechecks it on live runs. Pass Qwen4-only
+                                            options only to a Qwen4 subset (--only).
   gaudium --trim-cache --cache-max-gb <N> [options]
                                             Remove the least recently used recipes of the
                                             recipe cache until it fits N GiB (host only;
@@ -253,7 +270,8 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         /gaudi2/cores/engine_clusters/1 are appended to
                         SCAL_CFG_OVERRIDE_PATH (composes cleanly with --nic-firmware and
                         existing pool patches; conflicting edits on that cluster are
-                        refused). Starts in MODE_PASSTHROUGH and restores MODE_PASSTHROUGH
+                        refused). Both live cores must verify before any model loads.
+                        Starts in MODE_PASSTHROUGH and restores MODE_PASSTHROUGH
                         on device teardown. On eligible BF16 and FP8 Qwen4-MoE models
                         (when libgaudium_mme.so is present and max decode batch <= 64),
                         requires CAP_WAIT_VIRT_TPC_SOB (refusing older images lacking
@@ -263,11 +281,13 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
   --mme-buckets-v2      Experimental Qwen4-35B-A3B variable-height Wave MME decode for
                         2 through 16 rows. Requires --mme-firmware. The authenticated
                         V2 image and both live cores must support CAP_INDIRECT_V2.
-                        Compact runs require the pinned CAP_COMPACT_BUCKETS image
-                        and both live cores. V1 images and prefill keep V1 routing.
+                        Compact runs accept pinned Compact and Reports images with
+                        matching live capabilities on both cores. Wave uses MMIO on
+                        both images. V1 images and prefill keep V1 routing.
                         With --serve, applies only to Qwen4-35B-A3B models. At least
                         one must be configured. Other families keep their usual path.
-  --context-radar       Opt-in (default: off; needs --nic-firmware). One NIC core keeps
+  --context-radar       Off by default. On Wave, use --nic-firmware. On Direct, use
+                        --q3-direct-nic or --q4-direct-nic. One NIC core keeps
                         a summary of every chunk of the context (the summed keys of one
                         attention layer) and, for each decode step, scores the step's
                         queries against every summary. A request that asks
@@ -295,7 +315,8 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         (on Inkling 2: a global application of the looped trunk;
                         default: the one nearest to four fifths of the depth)
   --mind-reader <probes file> | <model id>=<probes file>
-                        Opt-in (default: off; needs --nic-firmware). One NIC core runs
+                        Off by default. On Wave, use --nic-firmware. On Direct, use
+                        --q3-direct-nic or --q4-direct-nic. One NIC core runs
                         the file's linear probes on the hidden state of every generated
                         token (the output rows of the layer the file names). A request
                         that asks ("gaudium_insight": true) gets the values on its
@@ -697,6 +718,8 @@ Serve options:
                         matrix's bytes; its K=0 stream is its own and the reference of
                         its drafter; see --lm-head under generate)
   --draft-k <N[,N..]>   DSpine drafts verified per launch (default: 7,15 adaptive)
+                        Requires a served DSpine model. MTP, DFlash2 and assistant
+                        models keep their engine defaults on mixed servers.
   --draft-gate <p> / --draft-gate-cut <p> / --draft-block <N> / --draft-lookup <L> /
   --draft-lookup-match <N> / --draft-lookup-branch <off|cut|root> /
   --draft-lookup-branch-min <N> / --draft-lookup-branch-low <N> /
@@ -1002,6 +1025,8 @@ SDK environment variables the engine reads and completes:
   HABANA_SCAL_BIN_PATH / HABANA_PLUGINS_LIB_PATH
                         Left as set; when unset, set to the SDK's usual directories if
                         those exist
+  HABANA_SCAL_DEBUG_BIN_PATH
+                        Must be unset for --mme-firmware and Direct-SCAL image checks
   HABANA_PROFILE        The SDK profiler's settings. --profile-steps sets its own when
                         this is unset
 SDK environment variables the engine sets only with --no-comm-layer (left as they are
@@ -1077,25 +1102,71 @@ Generate options:
                         other families: the model's own template, reasoning off with --no-think)
   --no-think            Disable thinking block (with --chat)
   --system <text>       System prompt (with --chat)
-  --q4-direct <H6>      Experimental --generate only, Linux x86-64. Qwen4-35B-A3B BF16,
-                        greedy K=0 text, one lane, --max-ctx 4096 (3968 usable tokens).
+  --q3-direct <H6>      Direct-SCAL DSpine for Qwen3.8-27B on Linux x86-64.
+                        Supply H6, --draft-model, one lane and context 4096.
+                        BF16 or FP8 with a matching drafter and BF16 KV and head.
+                        Uses the host image tower and a single external card lease.
+  --q3-direct-model <id> With --serve, select this exact DSpine alias. Repeat for
+                        BF16 and FP8. Set --model-ctx id=4096 --parallel id=1,
+                        --draft-model id=path and --model-vision id=host or off.
+                        Requires --q3-direct and a staged --q3-direct-nic profile.
+  --q3-nic-profile stage <nic> <dir>  Stage a guarded NIC with stock compute.
+  --q3-nic-profile preflight <dir>    Verify a staged profile offline.
+                        --q3-direct-worker is an internal socket entry point.
+  --q3-direct-nic <dir> Optional staged Direct NIC profile for --context-radar
+                        and --mind-reader. Otherwise uses stock NICs.
+  --q4-direct <H6>      Experimental --generate or --serve on Linux x86-64. Qwen4 BF16,
+                        K=0 text, one lane, --max-ctx 4096 (3968 usable tokens).
+                        Greedy uses the card argmax. Positive temperatures use the
+                        host sampler with --seed, --top-k, --top-p and --min-p.
                         Requires gaudi-card, verified H6 and the Compact MME SCAL patch.
-                        Start with --generate and omit Synapse and firmware flags.
-                        --profile-steps counts rows here. Its TSV gives host times and
+                        Omit global runtime flags except the optional NIC taps below.
+                        Direct serving takes one Qwen4-35B-A3B model, an external
+                        card lease and text input only. No draft or recipe options.
+                        Direct prefix reuse is off by default. --prefix-cache 1..16
+                        keeps prompt states on the card (about 219 MiB per position).
+                        Use cache_prompt: false for a fresh prefill. Run archive and
+                        readout capture jobs separately from prefix reuse.
+                        For --generate, --profile-steps records rows. Its TSV gives
                         QMAN program boundaries. Supply a new path for each trace.
   --q4-direct-g2r1 <parallel|reports>  With --q4-direct, require a pinned G2R1 MME
                         image on both cores. Use parallel MMIO (needs two CPUs) or
                         guarded reports. The original Compact image is the default.
+  --q4-direct-model <id> With --serve, select a separate BF16 text alias.
+                        Other models stay on Wave. Repeat for more IDs.
+                        Use one lane, context 4096, no vision or drafter,
+                        Reports, token and an absolute --q4-direct-nic profile.
+                        --q4-direct-worker is an internal socket entry point.
+  --q4-direct-nic <dir> With --q4-direct, verify the staged scale-up NICs at boot.
+                        Discovery only unless a tap is requested. Requires a staged
+                        --q4-nic-profile directory and its process-local SCAL paths.
+                        For active readouts use --q4-direct-plan token and put
+                        --context-radar or --mind-reader <file> before --generate or
+                        --serve. The probe file must fit the model. No --nic-firmware
+                        or --no-comm-layer on Direct. Readouts add synchronous work.
   --q4-direct-plan <name>  With --q4-direct, choose the body schedule from windowed
                         (default), fused, tpc-trains, independent or token. The
                         shared prediction head uses the grouped schedule, except
                         that token runs both bodies and the head as one program
-                        per predicted token. It needs --q4-direct-g2r1 reports and
-                        cannot resume a saved prefill.
-  --q4-save-prefill <new-dir>  Save private BF16 Qwen4-35B-A3B Wave MME text state for
-                        local decode comparisons, K=0, context 4096. One file per prompt.
-  --q4-resume-prefill <dir>  With --q4-direct, restore matching prompt and checkpoint
-                        state. Use only trusted local files. The head runs again.
+                        per predicted token. It needs --q4-direct-g2r1 reports.
+                        With a saved prompt, the first prediction uses only the head.
+                        With reports, windowed and tpc-trains stream within credits.
+                        Rows selected by --profile-steps use the traced submission.
+  --q4-save-readout <new-file>  With --q4-direct-plan token, save private hidden
+                        rows, full logit digests and argmax IDs for --q4-v5-readout.
+                        One greedy request with --max-new 1..128. Exclude capture
+                        runs from timings. Never publish or commit these files.
+  --q4-save-prefill <new-dir>  Save private BF16 Qwen4-35B-A3B prompt state from Wave
+                        or Direct-SCAL. Greedy K=0, context 4096. One file per prompt.
+                        Use distinct prompts and exclude captures from timing runs.
+  --q4-step-prefill     Compare Wave to Direct by running each text prompt token through
+                        the full Wave decode graph. BF16 Qwen4-35B-A3B, K=0, context 4096.
+                        --generate can also save the state with --q4-save-prefill.
+                        --serve accepts one text lane without prefix reuse. Both use
+                        --mme-buckets-v2 and are slower than ordinary tiled prefill.
+  --q4-resume-prefill <dir>  Restore matching BF16 text state on Wave MME or Direct-SCAL,
+                        K=0, context 4096. Use only trusted local files. Both paths
+                        rerun the prediction head. Exclude restores from prefill rates.
   --max-new <N>         Maximum tokens to generate (default: 64)
   --max-ctx <N>         Context capacity, multiple of 4096 (default: 4096)
   --temperature <F>     Sampling temperature; 0 = greedy (default: 0.0)
@@ -1165,7 +1236,9 @@ Generate options:
                         750, one 30 s clip; 0: no audio input); the encoder's buffers
                         are planned for the longest clip it allows
   --dump-audio-emb <p>  Write the audio clips' soft tokens (tokens x hidden, raw BF16)
-  --dump-prompt-ids     Print the final prompt token IDs to stderr and continue
+  --dump-prompt-ids     Print each expanded prompt's IDs to stderr in request order,
+                        once per input before repeats and sampler sweeps. The final
+                        text-only follow-up has its own AFTER_PROMPT_IDS line.
   --repeat <N>          Run the same request N times in one process (warm timings)
   --after-ids-file <p>  Then run a text-only request with these prompt token IDs, once
                         per sampler setting (checks that an image request leaves no

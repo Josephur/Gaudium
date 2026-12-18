@@ -7,6 +7,11 @@ is this code, is it reasoning, which language, was the model unsure of what came
 
 Opt-in and off by default. Without the flag nothing changes: no extra buffer, the same tokens, the same speed.
 
+For Qwen4 Direct-SCAL, follow the [NIC profile and active readout
+example](g2cfirm.md#nic-discovery-and-readouts-on-direct-scal). It uses
+the Reports token schedule and adds synchronous work. For Wave, use
+the process flags below.
+
 ```
 gaudium --no-comm-layer --nic-firmware eng_gaudium_nic.bin --mind-reader probes.json --serve ...
 gaudium --no-comm-layer --nic-firmware eng_gaudium_nic.bin --mind-reader probes.json --generate ...   # prints a summary per request

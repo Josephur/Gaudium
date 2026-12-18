@@ -647,6 +647,79 @@ pub fn child_args(
     Ok(a)
 }
 
+/// Restage the parent's checked copies in each process. Inheriting the
+/// composed SCAL environment alone would skip authentication and leave
+/// recipe selection unaware of the active engines.
+// TODO(rusty-bends-overhaul): Reapply a selected cluster only once per
+// child. A cached recipe and its later live run use the same graph options.
+fn row_runtime(
+    nic: Option<&Path>,
+    mme: Option<(&Path, bool)>,
+    taps: &crate::nic::options::Options,
+    model: &str,
+    row: usize,
+    wait_us: u64,
+    live: bool,
+) -> Result<Vec<String>, String> {
+    use crate::{mme, nic, synapse};
+    let mut args = Vec::new();
+    let image = |dir: &Path, name: &str| {
+        dir.join(format!("{name}.bin"))
+            .into_os_string()
+            .into_string()
+            .map_err(|_| "vision-suite firmware path is not UTF-8".to_string())
+    };
+    if let Some(dir) = nic {
+        args.push(synapse::comm_layer::FLAG.into());
+        args.extend([
+            nic::start::FLAG.into(),
+            image(dir, nic::layout::IMAGE_NAME)?,
+        ]);
+    }
+    if let Some((dir, buckets)) = mme {
+        args.extend([
+            mme::start::FLAG.into(),
+            image(dir, mme::layout::IMAGE_NAME)?,
+        ]);
+        if buckets {
+            args.push("--mme-buckets-v2".into());
+        }
+    }
+    if live && wait_us != 0 {
+        args.extend([synapse::wait_poll::FLAG.into(), wait_us.to_string()]);
+    }
+    if live && taps.recorder {
+        args.push(nic::options::RECORDER_FLAG.into());
+    }
+    if taps.radar {
+        args.push(nic::options::RADAR_FLAG.into());
+        if let Some(layer) = taps.radar_layer {
+            args.extend([nic::options::RADAR_LAYER_FLAG.into(), layer.to_string()]);
+        }
+    }
+    for (flag, path) in [
+        (nic::options::PROBES_FLAG, taps.probes_for(Some(model))),
+        (
+            nic::options::STEER_FLAG,
+            taps.steer_for(Some(model)).map(|s| s.path),
+        ),
+    ] {
+        if let Some(path) = path {
+            args.extend([flag.into(), path.display().to_string()]);
+        }
+    }
+    if let Some(dir) = &taps.capture_dir {
+        let path = dir.join(format!("row-{row}"));
+        args.extend([
+            nic::options::CAPTURE_FLAG.into(),
+            path.display().to_string(),
+            nic::options::CAPTURE_TENSORS_FLAG.into(),
+            taps.capture_tensors.join(","),
+        ]);
+    }
+    Ok(args)
+}
+
 /// Sends SIGTERM (a stop between synced launches; never SIGKILL, which could leave launches
 /// queued on the card).
 #[allow(unsafe_code)]
@@ -670,7 +743,8 @@ fn run_child(exe: &Path, args: &[String], row_dir: &Path) -> Result<Option<i32>,
     std::fs::write(row_dir.join("command.txt"), args.join("\n") + "\n")
         .map_err(|e| format!("write command: {e}"))?;
     let mut cmd = Command::new(exe);
-    // a row runs without `--mme-firmware` or `--nic-firmware`: restore in reverse prepare order
+    // Undo the parent's patches in reverse order. Each child validates
+    // its own images and composes each requested override exactly once.
     crate::mme::start::restore_for_child(&mut cmd);
     crate::nic::start::restore_for_child(&mut cmd);
     let mut child = cmd
@@ -810,6 +884,15 @@ pub fn run(opts: &SuiteOptions) -> Result<bool, String> {
         // `child_args` puts the model after `--generate --model`; taken before any option is
         // put in front of the mode
         let model_path = args[2].clone();
+        let front = row_runtime(
+            crate::nic::start::started().map(|s| s.dir.as_path()),
+            crate::mme::start::started().map(|s| (s.dir.as_path(), s.buckets_requested)),
+            crate::nic::options::get(),
+            &row.name,
+            i + 1,
+            crate::synapse::wait_poll::budget_us(),
+            !opts.build_cache,
+        )?;
         if opts.build_cache {
             args[0] = "--build-cache".into();
         } else {
@@ -819,6 +902,7 @@ pub fn run(opts: &SuiteOptions) -> Result<bool, String> {
             // `--circuit-breaker` given to the suite: each row's process watches its requests
             args.splice(0..0, crate::circuit_breaker::child_options());
         }
+        args.splice(0..0, front);
         eprintln!("[vision-suite] {}/{}: {} / {} ...", i + 1, rows.len(), row.name, method.name);
         let t0 = Instant::now();
         let exit = run_child(&exe, &args, &row_dir)?;
@@ -912,6 +996,82 @@ pub fn run(opts: &SuiteOptions) -> Result<bool, String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn firmware_images_and_taps_reach_both_build_and_live_rows() {
+        let taps = crate::nic::options::Options {
+            recorder: true,
+            radar: true,
+            radar_layer: Some(3),
+            probes_file: Some("fallback".into()),
+            probes_by_model: vec![("small".into(), "own".into())],
+            steer_by_model: vec![("large".into(), "direction".into())],
+            capture_dir: Some("readings".into()),
+            capture_tensors: vec!["L3_out".into(), "L7_out".into()],
+            ..Default::default()
+        };
+        let front = |name, live| {
+            row_runtime(
+                Some(Path::new("nic-copy")),
+                Some((Path::new("mme-copy"), true)),
+                &taps,
+                name,
+                2,
+                123,
+                live,
+            )
+            .unwrap()
+        };
+        let images = [
+            "--no-comm-layer",
+            "--nic-firmware",
+            "nic-copy/eng_gaudium_nic.bin",
+            "--mme-firmware",
+            "mme-copy/eng_g2cf_mme.bin",
+            "--mme-buckets-v2",
+        ];
+        let mut small = images.to_vec();
+        small.extend([
+            "--context-radar",
+            "--context-radar-layer",
+            "3",
+            "--mind-reader",
+            "own",
+            "--tap-capture",
+            "readings/row-2",
+            "--tap-capture-tensors",
+            "L3_out,L7_out",
+        ]);
+        assert_eq!(front("small", false), small);
+        small.splice(
+            images.len()..images.len(),
+            ["--busy-wait", "123", "--flight-recorder-nic"],
+        );
+        assert_eq!(front("small", true), small);
+        let large = front("large", true);
+        assert!(large
+            .windows(4)
+            .any(|a| a == ["--mind-reader", "fallback", "--steer", "direction"]));
+    }
+
+    #[test]
+    fn suite_default_leaves_images_untouched_and_mme_can_run_alone() {
+        let taps = crate::nic::options::Options::default();
+        assert!(row_runtime(None, None, &taps, "small", 1, 0, true)
+            .unwrap()
+            .is_empty());
+        let args = row_runtime(
+            None,
+            Some((Path::new("mme"), false)),
+            &taps,
+            "large",
+            1,
+            0,
+            true,
+        )
+        .unwrap();
+        assert_eq!(args, ["--mme-firmware", "mme/eng_g2cf_mme.bin"]);
+    }
+
     fn tracked_suite() -> Suite {
         let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vision_suite/suite.json");
         Suite::load(&p).unwrap()
@@ -952,6 +1112,16 @@ mod tests {
             // only the draft tree may fork (opt-in)
             for k in &m.methods {
                 assert_eq!(k.opt_in(), k.name == "mtp-tree", "{}", k.name);
+                if m.model == "Qwen4-35B-A3B" {
+                    // The BF16 Wave shapes answer needs 222 tokens including EOS.
+                    let opts = SuiteOptions {
+                        models_dir: Some(PathBuf::from("/models")),
+                        ..Default::default()
+                    };
+                    let args = child_args(&s, &opts, m, k, Path::new("/out/r")).unwrap();
+                    let budget = args.windows(2).rfind(|w| w[0] == "--max-new").unwrap();
+                    assert!(budget[1].parse::<usize>().unwrap() >= 222, "{}", k.name);
+                }
             }
         }
         // a case whose second image span crosses the first 512-row prefill tile (and the MTP

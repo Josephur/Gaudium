@@ -247,15 +247,14 @@ fn image_ref(p: &JsonValue) -> Result<MediaRef, String> {
         .ok_or_else(|| "an image content part needs image_url.url (a data: URL)".to_string())
 }
 
-/// A video part's reference. A video is its frames (the server decodes no video container):
-/// `{"frames": [<data URL> | {"url": ..} ..], "fps": F | "timestamps": [seconds ..]}` (a bare
-/// list is the frames), or one animated image as a data URL (a string or `{url}`), under the
-/// part's `video`, `input_video` or `video_url` key.
+/// A video can be an animated image or MP4 data URL, a bare list of frames, or
+/// `{"frames": [<data URL> | {"url": ..} ..], "fps": F | "timestamps": [seconds ..]}`.
+/// Media preparation checks the container and available decoder.
 fn video_ref(p: &JsonValue) -> Result<MediaRef, String> {
     let v = ["video", "input_video", "video_url"]
         .iter()
         .find_map(|k| p.get(k))
-        .ok_or("a video content part needs 'video' (its frames) or 'video_url' (an animated image as a data: URL)")?;
+        .ok_or("a video content part needs 'video', 'input_video' or 'video_url'")?;
     let list = match v {
         JsonValue::Array(a) => Some(a.as_slice()),
         _ => v.get("frames").and_then(JsonValue::as_array),
@@ -264,7 +263,8 @@ fn video_ref(p: &JsonValue) -> Result<MediaRef, String> {
         return media_url(v)
             .map(|u| MediaRef::Animation(u.to_string()))
             .ok_or_else(|| {
-                "a video must be a list of frames, {\"frames\": [...]}, or a data: URL of an animated image".to_string()
+                "a video needs a list of frames, {\"frames\": [...]}, or an animation or MP4 data URL"
+                    .to_string()
             });
     };
     if list.is_empty() {

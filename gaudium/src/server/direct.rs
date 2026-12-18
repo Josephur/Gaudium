@@ -1,0 +1,407 @@
+//! Matched externally leased Direct owners behind the ordinary HTTP server.
+//! All requests use the same admission, tokenizer, queue and response code.
+use super::{GenEngine, Qwen3Config, ServerConfig, KV_CHUNK};
+use crate::engine::fp8_graph::WeightPrecision;
+use std::path::PathBuf;
+
+mod aliases;
+pub use aliases::{run_alias_server, run_routed_server, DirectAliases};
+
+pub(super) enum Comparison {
+    Aliases(aliases::Routes),
+    Direct(Direct),
+    DSpine { h6: PathBuf, nic: Option<PathBuf>, resident_bytes: u64 },
+    WaveSteps,
+}
+
+impl Comparison {
+    pub(super) fn dspine_worker(&self, id: &str) -> bool {
+        matches!(self, Self::Aliases(routes) if matches!(routes.get(id), Some(aliases::Route::DSpine { .. })))
+    }
+
+    // Both DSpine owners compare each proposal with the actual target pick,
+    // including a grammar or penalty applied on the host. Only the worker
+    // forwards live draft previews to the parent.
+    pub(super) fn verifies_host_picks(&self, id: &str) -> bool {
+        matches!(self, Self::DSpine { .. }) || self.dspine_worker(id)
+    }
+
+    pub(super) fn direct_alias(&self, id: &str) -> bool {
+        !matches!(self, Self::WaveSteps) && self.selects(id)
+    }
+
+    pub(super) fn selects(&self, id: &str) -> bool {
+        match self {
+            Self::Aliases(routes) => routes.contains_key(id),
+            Self::WaveSteps | Self::Direct(_) | Self::DSpine { .. } => true,
+        }
+    }
+}
+
+pub(super) struct Direct {
+    h6: PathBuf,
+    nic: Option<PathBuf>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    options: crate::engine::qwen4::direct::Options,
+    pub(super) resident_bytes: u64,
+}
+
+impl Direct {
+    pub(super) fn load(&self, cfg: &Qwen3Config) -> Result<Box<dyn GenEngine>, String> {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            crate::engine::qwen4::direct::load_with_profile(
+                cfg,
+                &self.h6,
+                None,
+                self.options,
+                None,
+                self.nic.as_deref(),
+            )
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        {
+            let _ = (cfg, &self.h6, &self.nic);
+            Err("--q4-direct requires Linux x86-64".into())
+        }
+    }
+}
+
+// Keep endpoint options shared. A hardware, model or recipe switch needs
+// explicit support before either comparison process may accept it.
+fn shared(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--serve"
+            | "--host"
+            | "--port"
+            | "--model"
+            | "--kernels"
+            | "--ui-dir"
+            | "--max-ctx"
+            | "--model-ctx"
+            | "--parallel"
+            | "--precision"
+            | "--no-cache"
+            | "--no-vision"
+            | "--lazy"
+            | "--verbose"
+            | "--idle-park"
+            | "--api-key"
+            | "--loop-guard"
+            | "--response-store"
+            | "--response-store-mb"
+            | "--max-choices"
+            | "--tls-cert"
+            | "--tls-key"
+            | "--tls-http"
+            | "--hsts-max-age"
+            | "--a2ui"
+            | "--a2ui-prompt"
+            | "--effort-levels"
+            | "--debug-endpoints"
+            | "--mcp-proxy"
+            | "--mcp-proxy-allow"
+            | "--mcp-proxy-allow-private"
+            | "--mcp-proxy-ca"
+            | "--mcp-proxy-max-mb"
+            | "--mcp-proxy-timeout"
+            | "--server-name"
+            | "--pdf-max-mb"
+            | "--pdf-max-pages"
+            | "--pdf-max-inflate-mb"
+            | "--pdf-max-heap-mb"
+            | "--pdf-max-docs"
+            | "--pdf-max-forms"
+            | "--pdf-max-work"
+            | "--files-dir"
+            | "--files-quota-gb"
+            | "--files-max-mb"
+            | "--files-max-count"
+    )
+}
+
+fn allowed(flag: &str) -> bool {
+    shared(flag)
+        || matches!(
+            flag,
+            "--q4-direct"
+                | "--q4-direct-g2r1"
+                | "--q4-direct-plan"
+                | "--q4-direct-nic"
+                | "--prefix-cache"
+        )
+}
+
+fn allowed_step(flag: &str) -> bool {
+    shared(flag) || matches!(flag, "--q4-step-prefill" | "--cache-dir")
+}
+
+fn check_server(
+    cfg: &ServerConfig,
+    flags: &[&str],
+    mode: &str,
+    supports: fn(&str) -> bool,
+) -> Result<(), String> {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return Err(format!("{mode} requires Linux x86-64"));
+    }
+    if let Some(flag) = flags.iter().find(|f| !supports(f)) {
+        return Err(format!("--serve {mode} does not support {flag}"));
+    }
+    let [model] = cfg.models.as_slice() else {
+        return Err(format!("--serve {mode} requires one Qwen4-35B-A3B model"));
+    };
+    if cfg.max_ctx != KV_CHUNK
+        || cfg.parallel != 1
+        || cfg.card_queue.is_some()
+        || cfg.mock_engine.is_some()
+        || cfg.ghost_drafts
+        || cfg.turn_prefill
+        || cfg.embeddings
+        || cfg.per_model.iter().any(|(id, opts)| {
+            id != &model.id
+                || opts.parallel.is_some_and(|n| n != 1)
+                || opts.max_ctx.is_some_and(|n| n != KV_CHUNK)
+                || opts.own_mtp
+                || opts.draft_model.is_some()
+                || !matches!(
+                    opts.precision,
+                    None | Some(WeightPrecision::Bf16 | WeightPrecision::Auto)
+                )
+        })
+    {
+        return Err(format!(
+            "--serve {mode} requires BF16, K=0, one lane, context 4096 and an external lease"
+        ));
+    }
+    Ok(())
+}
+
+fn text_only(cfg: &mut ServerConfig) {
+    cfg.vision = false;
+    // Opening the hardware codec would also load libSynapse in a Direct owner.
+    cfg.vdec.mode = crate::verified::VdecMode::VdecModeCpu;
+    cfg.vdec.hbm_bps = 0;
+    cfg.cache_ram_bytes = Some(0);
+    cfg.prefix_slots = 0;
+    cfg.recipe_preparation = super::RecipePreparation::OnDemand;
+}
+
+/// Use the ordinary Wave engine, running its K=0 graph on every prompt row.
+/// Disable all prefix reuse so each request can be compared with Direct-SCAL.
+pub fn run_step_server(mut cfg: ServerConfig, flags: &[&str]) -> Result<(), String> {
+    check_server(&cfg, flags, "--q4-step-prefill", allowed_step)?;
+    if !crate::mme::start::started().is_some_and(|s| s.is_v2() && s.buckets_requested) {
+        return Err("--serve --q4-step-prefill requires --mme-firmware and --mme-buckets-v2".into());
+    }
+    let model = &cfg.models[0];
+    let spec = crate::engine::model_spec(&model.dir)?;
+    if !crate::engine::mme_moe::v2_model(&spec) || spec.fp8_quantized {
+        return Err("--serve --q4-step-prefill requires the Qwen4-35B-A3B BF16 checkpoint".into());
+    }
+    let id = Some(model.id.as_str());
+    let patches = crate::weight_patch::options();
+    let nic = crate::nic::options::get();
+    if patches.for_model(id).is_some()
+        || !patches.live_for(&model.id).is_empty()
+        || nic.probes_for(id).is_some()
+        || nic.steer_for(id).is_some()
+    {
+        return Err("--q4-step-prefill requires unmodified weights and no probes or steering".into());
+    }
+    text_only(&mut cfg);
+    super::run_server_with(cfg, Some(Comparison::WaveSteps))
+}
+
+/// Run a single Qwen4 text server inside an existing external card lease.
+pub fn run_direct_server(
+    mut cfg: ServerConfig,
+    flags: &[&str],
+    h6: PathBuf,
+    nic: Option<PathBuf>,
+    reader: Option<&str>,
+    schedule: Option<&str>,
+) -> Result<(), String> {
+    check_server(&cfg, flags, "--q4-direct", allowed)?;
+    let model = &cfg.models[0];
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let options = crate::engine::qwen4::direct::Options::parse(reader, schedule)?;
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let _ = (reader, schedule);
+    if !h6.is_file()
+        || nic
+            .as_ref()
+            .is_some_and(|p| !p.is_absolute() || !p.is_dir())
+    {
+        return Err(
+            "--serve --q4-direct needs an H6 file and an absolute directory for any NIC profile"
+                .into(),
+        );
+    }
+    let mut spec = crate::engine::model_spec(&model.dir)?;
+    if !crate::engine::mme_moe::v2_model(&spec) || spec.fp8_quantized {
+        return Err("--serve --q4-direct requires the Qwen4-35B-A3B BF16 checkpoint".into());
+    }
+    spec.moe_routed = true;
+    // Existing Direct comparisons start from zero state unless explicitly
+    // requested. Never inherit the service's regular multi-model default.
+    let slots = if flags.contains(&"--prefix-cache") {
+        cfg.prefix_slots
+    } else {
+        0
+    };
+    let owner = Direct {
+        h6,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        options,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        resident_bytes: options.serving_bytes(
+            &spec, slots,
+            crate::nic::options::get().probes_for(Some(&model.id)).as_deref(),
+            nic.is_some(),
+        )?,
+        nic,
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        resident_bytes: 0,
+    };
+    text_only(&mut cfg);
+    cfg.prefix_slots = slots;
+    cfg.no_cache = true;
+    super::run_server_with(cfg, Some(Comparison::Direct(owner)))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn host_picks_keep_the_direct_dspine_method_only_on_the_selected_route() {
+        use super::{aliases::Route, Comparison};
+        let single = Comparison::DSpine {
+            h6: "coefficients".into(),
+            nic: None,
+            resident_bytes: 1,
+        };
+        assert!(single.verifies_host_picks("standalone"));
+        assert!(!single.dspine_worker("standalone"));
+        let routed = Comparison::Aliases(
+            [
+                (
+                    "draft".into(),
+                    Route::DSpine {
+                        h6: "coefficients".into(),
+                        profile: "stock".into(),
+                        bytes: 1,
+                        images: true,
+                    },
+                ),
+                (
+                    "token".into(),
+                    Route::Qwen4 {
+                        h6: "coefficients".into(),
+                        profile: "reports".into(),
+                        bytes: 1,
+                    },
+                ),
+            ]
+            .into(),
+        );
+        assert!(routed.verifies_host_picks("draft"));
+        assert!(routed.dspine_worker("draft"));
+        assert!(!routed.verifies_host_picks("token"));
+        assert!(!routed.verifies_host_picks("wave"));
+        assert!(!Comparison::WaveSteps.verifies_host_picks("draft"));
+    }
+
+    #[test]
+    fn one_row_wave_uses_its_own_recipes_and_no_direct_controls() {
+        for flag in ["--q4-step-prefill", "--cache-dir"] {
+            assert!(super::allowed_step(flag));
+            assert!(!super::allowed(flag));
+        }
+        for flag in [
+            "--q4-direct",
+            "--q4-direct-g2r1",
+            "--q4-direct-plan",
+            "--q4-direct-nic",
+            "--prefix-cache",
+            "--turn-prefill",
+            "--draft-model",
+            "--build-cache",
+            "--model-vision",
+        ] {
+            assert!(!super::allowed_step(flag));
+        }
+    }
+
+    #[test]
+    fn direct_options_reject_unwired_modes() {
+        for f in [
+            "--mock-engine",
+            "--cache-dir",
+            "--turn-prefill",
+            "--card-queue",
+            "--vision-host",
+            "--draft-model",
+            "--kv-cache",
+            "--profile-steps",
+            "--xray",
+            "--new-feature",
+        ] {
+            assert!(!super::allowed(f), "{f}");
+        }
+        for f in [
+            "--model",
+            "--q4-direct",
+            "--q4-direct-nic",
+            "--q4-direct-plan",
+            "--q4-direct-g2r1",
+            "--prefix-cache",
+            "--tls-cert",
+            "--api-key",
+            "--a2ui",
+            "--mcp-proxy",
+            "--no-vision",
+        ] {
+            assert!(super::allowed(f), "{f}");
+        }
+    }
+}
+
+/// Single externally leased Direct model. The host image tower and CPU
+/// decoder share no Synapse runtime with the SCAL owner.
+pub fn run_dspine_server(
+    mut cfg: ServerConfig, flags: &[&str], h6: PathBuf, nic: Option<PathBuf>,
+) -> Result<(), String> {
+    if let Some(flag)=flags.iter().find(|flag| !shared(flag) && !matches!(**flag,
+        "--q3-direct" | "--q3-direct-nic" | "--draft-model" | "--draft-k" | "--draft-fp8"
+        | "--fp8-act" | "--fp8-cache" | "--cache-dir" | "--vision-host" | "--vision-host-mb"
+        | "--model-vision" | "--vision-max-patches" | "--vision-max-tokens"
+    )){
+        return Err(format!("--serve --q3-direct does not support {flag}"))
+    }
+    let [model]=cfg.models.as_slice() else{
+        return Err("--serve --q3-direct needs one Qwen3.8-27B model".into())
+    };
+    if cfg.max_ctx!=KV_CHUNK || cfg.parallel!=1 || cfg.card_queue.is_some()||cfg.mock_engine.is_some()||
+        cfg.turn_prefill||cfg.ghost_drafts||cfg.embeddings||cfg.per_model.iter().any(|(key,o)|{
+            key!=&model.id||o.own_mtp||o.parallel.is_some_and(|v|v!=1)||o.max_ctx.is_some_and(|v|v!=KV_CHUNK)
+                ||o.vision_device==Some(crate::verified::VisDevice::VisCard)
+        }){
+        return Err("--serve --q3-direct requires an external lease, context 4096, one lane and host vision".into())
+    }
+    cfg.vision_host=true;
+    cfg.audio_max_tokens=0;
+    cfg.vdec.mode=crate::verified::VdecMode::VdecModeCpu;
+    cfg.vdec.hbm_bps=0;
+    cfg.prefix_slots=0;
+    cfg.cache_ram_bytes=Some(0);
+    cfg.recipe_preparation=super::RecipePreparation::OnDemand;
+    let qcfg=super::engine_config_of(&cfg,&model.id,&model.dir,KV_CHUNK).0;
+    #[cfg(all(target_os="linux",target_arch="x86_64"))]
+    {
+        let resident_bytes=crate::engine::qwen3::direct::serving_bytes(&qcfg,nic.is_some())?;
+        super::run_server_with(cfg,Some(Comparison::DSpine{h6,nic,resident_bytes}))
+    }
+    #[cfg(not(all(target_os="linux",target_arch="x86_64")))]
+    {let _=(qcfg,h6,nic);Err("--q3-direct requires Linux x86-64".into())}
+}

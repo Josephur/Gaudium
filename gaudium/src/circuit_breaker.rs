@@ -223,13 +223,17 @@ pub fn fast_paths_kept() -> bool {
     v::cb_fast_paths_kept(CONFIG.get().is_some_and(|c| c.nudges > 0))
 }
 
-/// The front options that give a child engine process (a `--vision-suite` row) this breaker:
-/// its host part (a row's process gets no NIC firmware).
+/// Pass the breaker settings to each vision row. A NIC scan uses that
+/// child's independently staged image.
 pub fn child_options() -> Vec<String> {
-    let Some(c) = CONFIG.get() else {
-        return Vec::new();
-    };
+    CONFIG.get().map_or_else(Vec::new, row_options)
+}
+
+fn row_options(c: &Config) -> Vec<String> {
     let mut out = vec![FLAG.to_string(), REPEAT_FLAG.into(), c.cycles.to_string(), SPAN_FLAG.into(), c.span.to_string(), NUDGES_FLAG.into(), c.nudges.to_string()];
+    if c.nic {
+        out.push(NIC_FLAG.into());
+    }
     if let Some(p) = &c.snapshot {
         out.push(SNAPSHOT_FLAG.into());
         out.push(p.display().to_string());
@@ -538,6 +542,18 @@ mod tests {
 
     fn cfg(cycles: u64, span: u64, nudges: u64) -> Config {
         Config { nic: false, cycles, span, nudges, snapshot: None }
+    }
+
+    #[test]
+    fn vision_row_keeps_the_selected_breaker_and_snapshot() {
+        for nic in [false, true] {
+            let config = Config { nic, snapshot: Some("trace.json".into()), ..cfg(4, 32, 2) };
+            let mut argv = vec!["gaudium".to_string()];
+            argv.extend(row_options(&config));
+            let (parsed, rest) = take_all(argv).unwrap();
+            assert_eq!(parsed, Some(config));
+            assert_eq!(rest, ["gaudium"]);
+        }
     }
 
     fn v(a: &[&str]) -> Vec<String> {

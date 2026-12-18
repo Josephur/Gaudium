@@ -1363,6 +1363,14 @@ impl ProfileHandle {
         }
     }
 
+    /// An engine with a separate owner thread must order launch callbacks
+    /// with token delivery while a consumer is listening.
+    pub(crate) fn has_launch_sink(&self) -> bool {
+        self.shared
+            .as_ref()
+            .is_some_and(|s| s.sink.lock().unwrap().is_some())
+    }
+
     /// The current (or last) request's totals, rolling rates and per-launch log.
     pub fn request_summary(&self) -> Option<RequestSummary> {
         self.summary(true)

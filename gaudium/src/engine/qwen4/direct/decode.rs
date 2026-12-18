@@ -1,7 +1,10 @@
 //! One Direct-SCAL context per engine. The worker owns every SCAL handle
 //! from open through drain and close, including when a caller disconnects.
+mod cache;
 mod profile;
-mod step;
+pub(super) mod step;
+mod taps;
+use crate::engine::insight::direct::{DirectPlan, VerifiedArcs};
 use super::{
     super::{readout, HostPle, KV_CHUNK},
     device::Lease,
@@ -12,6 +15,7 @@ use super::{
 };
 use crate::{
     engine::{fp8_graph::WeightPrecision, EngineConfig, GenEngine, GenParams, GenReport},
+    live_report::ProfileHandle,
     model_spec::ModelSpec,
     safetensors::SafetensorsStore,
     synapse::profiler::ProfileWindow,
@@ -35,14 +39,49 @@ use std::{
 };
 
 type Reply<T> = std::result::Result<T, String>;
+type Teardown = Arc<Mutex<Option<String>>>;
+
+fn failed_close(status: &Teardown, reason: String) -> String {
+    *status.lock().unwrap_or_else(|p| p.into_inner()) = Some(reason.clone());
+    reason
+}
+
+/// Only a host picker rejection after a completed row is request-local.
+/// Device, ledger, lease and readback failures must close the owner.
+#[derive(Debug)]
+struct PickRejected(String);
+
+impl std::fmt::Display for PickRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for PickRejected {}
+
 type Ledger = [u64; 5];
 const SHARED: u64 = 48 << 20;
 const VOCAB: u64 = 248_320;
 const HIDDEN: usize = 2048;
 
+/// Reject unusable sampler settings before loading the model or starting a
+/// request. The BF16 logits readout uses the same sampler as Wave.
+pub fn validate_sampler(p: &GenParams) -> Reply<()> {
+    if !p.temperature.is_finite()
+        || p.temperature < 0.0
+        || (p.temperature > 0.0 && !p.temperature.recip().is_finite())
+        || !(0.0..=1.0).contains(&p.top_p)
+        || !(0.0..=1.0).contains(&p.min_p)
+    {
+        return Err("invalid Direct sampler temperature, top_p or min_p".into());
+    }
+    Ok(())
+}
+
 enum Event {
     Token(i32),
     Complete(Box<GenReport>),
+    Rejected(String),
 }
 
 struct Request {
@@ -50,24 +89,54 @@ struct Request {
     params: GenParams,
     cancel: Arc<AtomicBool>,
     reply: SyncSender<Reply<Event>>,
+    delivered: Option<Receiver<()>>,
+}
+
+impl Request {
+    fn token(&self, id: i32) -> Reply<()> {
+        self.reply
+            .send(Ok(Event::Token(id)))
+            .map_err(|_| "direct request closed")?;
+        // The device work has drained. A writer must consume this token before the
+        // owner's next step can advance its cumulative counters. A dropped caller
+        // disconnects the channel, including when the token callback unwinds.
+        if let Some(delivered) = &self.delivered {
+            delivered
+                .recv()
+                .map_err(|_| "direct token receiver closed")?;
+        }
+        Ok(())
+    }
 }
 
 struct Load {
+    remote: Option<Arc<super::worker::Remote>>,
+    taps: Option<DirectPlan>,
+    prefix_slots: u64,
+    stats: cache::Stats,
+    teardown: Teardown,
     model: PathBuf,
+    nic: Option<PathBuf>,
+    readout: Option<PathBuf>,
     kernels: PathBuf,
     h6: PathBuf,
     resume: Option<PathBuf>,
+    save: Option<PathBuf>,
     verbose: bool,
     profile: Vec<ProfileWindow>,
     options: super::Options,
 }
 
 struct Engine {
+    remote: bool,
+    tapped: bool,
+    stats: cache::Stats,
     spec: ModelSpec,
     ledger: Ledger,
+    profile: ProfileHandle,
     requests: Option<SyncSender<Request>>,
     worker: Option<JoinHandle<Reply<()>>>,
-    teardown: Arc<Mutex<Option<String>>>,
+    teardown: Teardown,
 }
 
 /// The opt-in generation backend. Keep the program set private to the same
@@ -83,13 +152,68 @@ pub fn load_with_options(
     resume: Option<&Path>,
     options: super::Options,
 ) -> Reply<Box<dyn GenEngine>> {
-    crate::nic::options::untapped_reason(
-        "Qwen4 Direct-SCAL",
-        "the standalone resident programs have no NIC tap outputs",
-    )?;
+    load_with_readout(cfg, h6, resume, options, None)
+}
+
+/// Optionally export one token-program request for a separate V5 process.
+pub fn load_with_readout(
+    cfg: &EngineConfig,
+    h6: &Path,
+    resume: Option<&Path>,
+    options: super::Options,
+    readout: Option<&Path>,
+) -> Reply<Box<dyn GenEngine>> {
+    load_with_profile(cfg, h6, resume, options, readout, None)
+}
+
+/// A private NIC deployment alone enables read-only discovery. Taps opt in separately.
+pub fn load_with_profile(
+    cfg: &EngineConfig,
+    h6: &Path,
+    resume: Option<&Path>,
+    options: super::Options,
+    readout: Option<&Path>,
+    nic: Option<&Path>,
+) -> Reply<Box<dyn GenEngine>> {
+    load_with_transport(cfg, h6, resume, options, readout, nic, None)
+}
+
+pub(super) fn load_with_transport(
+    cfg: &EngineConfig,
+    h6: &Path,
+    resume: Option<&Path>,
+    options: super::Options,
+    readout: Option<&Path>,
+    nic: Option<&Path>,
+    remote: Option<Arc<super::worker::Remote>>,
+) -> Reply<Box<dyn GenEngine>> {
+    let synchronous = remote.is_some();
+    if cfg.q4_step_prefill {
+        return Err("--q4-step-prefill requires Wave MME".into());
+    }
+    if cfg.q4_resume_prefill.is_some() && resume.is_some() {
+        return Err("give a single prefill archive to restore".into());
+    }
+    let resume = resume.or(cfg.q4_resume_prefill.as_deref());
+    if cfg.prefix_slots != 0
+        && (resume.is_some() || cfg.q4_save_prefill.is_some() || readout.is_some())
+    {
+        return Err("run Direct prefix reuse separately from state or readout captures".into());
+    }
+    if cfg.q4_save_prefill.is_some() && (readout.is_some() || resume.is_some()) {
+        return Err("save prefill, restore prefill and readout capture are separate runs".into());
+    }
+    if let Some(path) = readout {
+        if options.schedule != Schedule::Token
+            || resume.is_some()
+            || path.as_os_str().is_empty()
+            || path.try_exists().map_err(|e| e.to_string())?
+        {
+            return Err("a readout capture needs a new file and the Direct token schedule".into());
+        }
+    }
     if cfg.max_ctx != KV_CHUNK
         || cfg.spec.is_some()
-        || cfg.q4_save_prefill.is_some()
         || !cfg.live_patches.is_empty()
         || cfg.lanes != 1
         || !matches!(cfg.precision, WeightPrecision::Bf16 | WeightPrecision::Auto)
@@ -98,14 +222,27 @@ pub fn load_with_options(
     }
     let mut spec = crate::engine::model_spec(&cfg.model_dir)?;
     spec.moe_routed = true;
+    let taps = options.tap_plan(&spec, cfg.probes_file.as_deref(), nic.is_some())?;
+    let tapped = taps.is_some();
+    crate::signals::register_direct()?;
     let (commands, rx) = mpsc::sync_channel(0);
     let (tx, started) = mpsc::sync_channel(1);
+    let teardown = cfg.teardown_err.clone().unwrap_or_default();
+    let stats = cache::Stats::default();
     let load = Load {
+        remote,
+        taps,
+        prefix_slots: cfg.prefix_slots,
+        stats: stats.clone(),
+        teardown: teardown.clone(),
         model: cfg.model_dir.clone(),
+        nic: nic.map(Path::to_owned),
+        readout: readout.map(Path::to_owned),
         kernels: cfg.kernels_dir.clone(),
         verbose: cfg.verbose,
         h6: h6.to_path_buf(),
         resume: resume.map(Path::to_owned),
+        save: cfg.q4_save_prefill.clone(),
         profile: cfg.step.profile.clone(),
         options,
     };
@@ -114,19 +251,23 @@ pub fn load_with_options(
         .name("q4-direct".to_owned())
         .spawn(move || run(config, load, tx, rx).map_err(|e| e.to_string()))
         .map_err(|e| e.to_string())?;
-    let Ok(ledger) = started.recv() else {
+    let Ok((ledger, profile)) = started.recv() else {
         return Err(worker
             .join()
-            .map_err(|_| "direct owner panicked at load")?
+            .map_err(|_| failed_close(&teardown, "direct owner panicked at load".into()))?
             .err()
             .unwrap_or_else(|| "direct owner closed before load".to_owned()));
     };
     Ok(Box::new(Engine {
+        remote: synchronous,
+        tapped,
+        stats,
         spec,
         ledger,
+        profile,
         requests: Some(commands),
         worker: Some(worker),
-        teardown: Arc::new(Mutex::new(None)),
+        teardown,
     }))
 }
 
@@ -140,8 +281,17 @@ impl GenEngine for Engine {
     fn hbm_bytes(&self) -> Ledger {
         self.ledger
     }
-    fn teardown_status(&self) -> Option<Arc<Mutex<Option<String>>>> {
+    fn prefix_stats(&self) -> Option<crate::engine::qwen3::prefix_cache::PrefixStats> {
+        *self.stats.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn live_profile(&self) -> Option<ProfileHandle> {
+        Some(self.profile.clone())
+    }
+    fn teardown_status(&self) -> Option<Teardown> {
         Some(self.teardown.clone())
+    }
+    fn is_poisoned(&self) -> bool {
+        self.requests.is_none()
     }
     fn generate_cancellable(
         &mut self,
@@ -151,11 +301,22 @@ impl GenEngine for Engine {
         on_token: &mut dyn FnMut(i32),
     ) -> Reply<GenReport> {
         step::admit(prompt, params)?;
+        if params.insight.is_some() && !self.tapped {
+            return Err("Direct NIC readouts were not enabled for this model".into());
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let cancelled = || cancel.is_some_and(|b| b.load(Ordering::Relaxed));
         stop.store(cancelled(), Ordering::Relaxed);
         let (reply, events) = mpsc::sync_channel(1);
-        self.requests
+        // Keep the usual pipelined handoff when there is no per-launch writer.
+        let (ack, delivered) = if self.remote || self.profile.has_launch_sink() {
+            let (tx, rx) = mpsc::sync_channel(1);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        if self
+            .requests
             .as_ref()
             .ok_or("closed direct engine")?
             .send(Request {
@@ -163,18 +324,38 @@ impl GenEngine for Engine {
                 params: params.clone(),
                 cancel: stop.clone(),
                 reply,
+                delivered,
             })
-            .map_err(|_| "direct owner unavailable")?;
+            .is_err()
+        {
+            self.requests.take();
+            return Err("direct owner unavailable".into());
+        }
         loop {
             if cancelled() {
                 stop.store(true, Ordering::Relaxed);
             }
             match events.recv_timeout(Duration::from_millis(20)) {
-                Ok(Ok(Event::Token(id))) => on_token(id),
+                Ok(Ok(Event::Token(id))) => {
+                    on_token(id);
+                    if let Some(ack) = &ack {
+                        if cancelled() {
+                            stop.store(true, Ordering::Relaxed);
+                        }
+                        let _ = ack.send(());
+                    }
+                }
                 Ok(Ok(Event::Complete(report))) => return Ok(*report),
-                Ok(Err(e)) => return Err(e),
+                Ok(Ok(Event::Rejected(e))) => return Err(e),
+                Ok(Err(e)) => {
+                    self.requests.take();
+                    return Err(e);
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(_) => return Err("direct owner exited during generation".into()),
+                Err(_) => {
+                    self.requests.take();
+                    return Err("direct owner exited during generation".into());
+                }
             }
         }
     }
@@ -189,17 +370,21 @@ impl Drop for Engine {
                 .unwrap_or_else(|_| Err("direct owner panicked".into()))
             {
                 eprintln!("[gaudium] Direct-SCAL shutdown error: {e}");
-                *self.teardown.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
+                failed_close(&self.teardown, e);
             }
         }
     }
 }
 
 struct Model<'a> {
+    remote: Option<&'a super::worker::Remote>,
     plan: &'a DecodePlan,
+    readout: Option<&'a Path>,
     live: &'a crate::live_report::LiveReporter,
     programs: Programs,
+    streamed: bool,
     resume: Option<super::prefix::Archive>,
+    save: Option<super::prefix::Archive>,
     hbm: ResidentBuffer,
     sram: ResidentBuffer,
     ple: HostPle,
@@ -213,20 +398,85 @@ struct Model<'a> {
 const SETUP: u64 = 3 * 4096;
 const COMPACT: u64 = 3 << 20;
 
+fn allocation(plan: &DecodePlan, cache: cache::Layout, nic_bytes: u64) -> Result<DagConfig> {
+    Ok(DagConfig {
+        hbm_bytes: plan
+            .storage
+            .bytes()
+            .checked_add(cache.total)
+            .and_then(|n| n.checked_add(nic_bytes))
+            .ok_or("Direct HBM budget overflow")?
+            .checked_next_multiple_of(4096)
+            .ok_or("HBM plan overflow")?,
+        shared_bytes: SHARED,
+    })
+}
+
+impl super::Options {
+    fn tap_plan(self, spec: &ModelSpec, probes: Option<&Path>, profile: bool) -> Reply<Option<DirectPlan>> {
+        if !crate::nic::options::get().any() {
+            return Ok(None);
+        }
+        if !profile || self.schedule != Schedule::Token {
+            return Err("Direct NIC taps require --q4-direct-nic and --q4-direct-plan token".into());
+        }
+        DirectPlan::new(super::super::insight::tap_model(spec), KV_CHUNK, 1, probes)
+    }
+
+    /// Check the same resident plan as the worker without opening a device.
+    pub(crate) fn serving_bytes(self, spec: &ModelSpec, slots: u64, probes: Option<&Path>, profile: bool) -> Reply<u64> {
+        let taps = self.tap_plan(spec, probes, profile)?;
+        let report = self.serving_plan(spec, slots, taps.as_ref())?;
+        // TODO(rusty-bends-overhaul): The five disjoint classes, including
+        // page padding and SDK reservations, fit the reported capacity.
+        report
+            .totals()
+            .into_iter()
+            .try_fold(0u64, u64::checked_add)
+            .ok_or_else(|| "Direct-SCAL serving allocation overflow".into())
+    }
+
+    pub(super) fn serving_plan(self, spec:&ModelSpec, slots:u64, taps:Option<&DirectPlan>)
+        -> Reply<crate::engine::mem_report::MemReport>
+    {
+        let nic_bytes = taps.map_or(0, DirectPlan::hbm_bytes);
+        let (plan, _) = if self.schedule == Schedule::Token {
+            DecodePlan::token(spec)?
+        } else {
+            DecodePlan::resident(spec)?
+        };
+        let cache = cache::Layout::new(&plan, slots).map_err(|e| e.to_string())?;
+        allocation(&plan, cache, nic_bytes)
+            .and_then(|config| memory_plan(&plan, config, cache, nic_bytes))
+            .map_err(|e| e.to_string())
+    }
+}
+
 fn memory_plan(
     plan: &DecodePlan,
     config: DagConfig,
+    cache: cache::Layout,
+    nic_bytes: u64,
 ) -> Result<crate::engine::mem_report::MemReport> {
-    use crate::verified::HbmCat::CatOther;
+    use crate::verified::HbmCat::{CatCheckpoints, CatOther};
     let s = &plan.storage;
     let mut report = s.report();
     // TODO(rusty-bends-overhaul): Slab intervals and SDK reservations cover the total allocation once.
     let padding = config
         .hbm_bytes
         .checked_sub(s.bytes())
+        .and_then(|p| p.checked_sub(cache.total))
+        .and_then(|p| p.checked_sub(nic_bytes))
         .ok_or("short HBM allocation")?;
+    report.add(
+        CatCheckpoints,
+        "prefix-cache",
+        "Direct prompt states",
+        cache.total,
+    );
     for (part, name, bytes) in [
         ("model", "page padding", padding),
+        ("NIC", "Direct readouts", nic_bytes),
         ("SCAL", "commands and kernels", config.shared_bytes),
         ("SCAL", "setup pages", SETUP),
         ("SCAL", "H6 coefficients", H6_BYTES),
@@ -237,7 +487,14 @@ fn memory_plan(
     report.set_source("SCAL", "Direct-SCAL resident session");
     let extra = SETUP + H6_BYTES + COMPACT + config.shared_bytes;
     if !report.matches_plan(config.hbm_bytes + extra)
-        || report.totals() != [s.weights, s.kv, s.recurrent, s.step_io, padding + extra]
+        || report.totals()
+            != [
+                s.weights,
+                s.kv,
+                s.recurrent + cache.total,
+                s.step_io,
+                padding + extra + nic_bytes,
+            ]
         || !report.unclassified().is_empty()
     {
         return Err(format!(
@@ -329,16 +586,13 @@ fn configure_readback(mut set: impl FnMut(bool) -> Result<()>, verbose: bool) ->
 fn run(
     spec: ModelSpec,
     load: Load,
-    ready: SyncSender<Ledger>,
+    ready: SyncSender<(Ledger, ProfileHandle)>,
     requests: Receiver<Request>,
 ) -> Result<()> {
     let model_dir = load.model.as_path();
     let kernels = load.kernels.as_path();
     let start = Instant::now();
     let token = load.options.schedule == Schedule::Token;
-    if token && load.resume.is_some() {
-        return Err("--q4-direct-plan token does not support --q4-resume-prefill".into());
-    }
     let (plan, g) = if token {
         DecodePlan::token(&spec)?
     } else {
@@ -348,6 +602,11 @@ fn run(
         .resume
         .as_ref()
         .map(|dir| super::prefix::Archive::open(dir, model_dir, &g, false))
+        .transpose()?;
+    let save = load
+        .save
+        .as_ref()
+        .map(|dir| super::prefix::Archive::open(dir, model_dir, &g, true))
         .transpose()?;
     let store = SafetensorsStore::open(model_dir)?;
     let root = crate::json::parse_json(&std::fs::read_to_string(model_dir.join("config.json"))?)?;
@@ -369,18 +628,19 @@ fn run(
         .take(H6_BYTES + 1)
         .read_to_end(&mut bytes)?;
     let coefficients = Coefficients::verify(H6_VERSION, &bytes)?;
-    let (_exclusive, lease) = Lease::acquire()?;
-    let hbm_bytes = plan
-        .storage
-        .bytes()
-        .checked_next_multiple_of(4096)
-        .ok_or("HBM plan overflow")?;
-    let config = DagConfig {
-        hbm_bytes,
-        shared_bytes: SHARED,
-    };
-    let mem_report = memory_plan(&plan, config)?;
-    let mut session = load.options.reader.open(config)?;
+    let (_exclusive, lease) = Lease::acquire_for(load.remote.as_ref().and_then(|r|r.queue_member))?;
+    let layout = cache::Layout::new(&plan, load.prefix_slots)?;
+    let nic_bytes = load.taps.as_ref().map_or(0, DirectPlan::hbm_bytes);
+    let config = allocation(&plan, layout, nic_bytes)?;
+    let mem_report = memory_plan(&plan, config, layout, nic_bytes)?;
+    let verified = VerifiedArcs::default();
+    let mut session = match load.nic.as_deref() {
+        Some(root) => super::nic_profile::open(root, load.options.reader, config, &lease, &verified),
+        None => load.options.reader.open(config),
+    }?;
+    // The guard is declared after the session, so the mailbox retires
+    // before the SDK closes on any early return or unwind.
+    let mut taps = None;
     let outcome = (|| -> Result<()> {
         lease.verify()?;
         load.options.reader.configure(&mut session, load.verbose)?;
@@ -389,9 +649,14 @@ fn run(
         }
         if load.verbose {
             eprintln!(
-                "[gaudium] Direct-SCAL reader={:?} schedule={:?}",
-                load.options.reader, load.options.schedule
+                "[gaudium] Direct-SCAL reader={:?} schedule={:?} streamed={}",
+                load.options.reader,
+                load.options.schedule,
+                load.options.streamed()
             );
+        }
+        if let Some(remote) = &load.remote {
+            remote.inherit_queue_membership();
         }
         let live = crate::live_report::LiveReporter::for_active_device(model_dir);
         live.set_phase("loading", "preparing Direct-SCAL programs");
@@ -405,11 +670,22 @@ fn run(
         let hbm = session
             .alloc_hbm(plan.storage.bytes())
             .map_err(|e| format!("allocate model HBM: {e}"))?;
+        let mut cache = layout.prepare(&mut session, hbm, plan.storage.weights, &lease)?;
+        if let Some(stats) = cache.stats() {
+            eprintln!(
+                "[gaudium] Direct-SCAL prefix cache: {} positions, {} bytes each",
+                stats.slots, stats.slot_bytes
+            );
+            *load.stats.lock().unwrap_or_else(|e| e.into_inner()) = Some(stats);
+        }
         let sram = session
             .alloc_sram(SRAM_BYTES)
             .map_err(|e| format!("allocate model SRAM: {e}"))?;
         if sram.span() != Arena::sram(SRAM_BYTES)?.backing() {
             return Err("unexpected Direct-SCAL SRAM mapping".into());
+        }
+        if let Some(archive) = resume.as_ref().or(save.as_ref()) {
+            archive.check_bindings(&plan.bind_storage(hbm.span())?)?;
         }
         session
             .install_h6(&coefficients)
@@ -421,7 +697,7 @@ fn run(
             &authenticated,
             &mut session,
             &lease,
-            resume.is_some(),
+            resume.is_some() || save.is_some(),
             load.options.schedule,
         )
         .map_err(|e| format!("prepare resident programs: {e}"))?;
@@ -431,6 +707,7 @@ fn run(
         programs
             .verify(&mut session)
             .map_err(|e| format!("verify resident commands: {e}"))?;
+        cache.verify(&mut session)?;
         let hot = plan.hot.values().map(|s| s.bytes()).sum::<u64>();
         eprintln!(
             "[gaudium] Direct-SCAL prepared both parities, {} kernels, {} HBM bytes, SRAM {hot} hot + {} scratch, {} command pages, {:.3}s",
@@ -445,10 +722,14 @@ fn run(
             readout::step(&spec, KV_CHUNK, 1)
         });
         let owner = Model {
+            remote: load.remote.as_deref(),
             plan: &plan,
+            readout: load.readout.as_deref(),
             live: &live,
             programs,
+            streamed: load.options.streamed(),
             resume,
+            save,
             hbm,
             sram,
             ple,
@@ -457,16 +738,28 @@ fn run(
             verbose: load.verbose,
         };
         owner.verify_environment(&mut session)?;
+        taps = load.taps.map(|p| taps::Taps::bind(p, &owner, &mut session, &verified)).transpose()?;
         eprintln!(
             "[gaudium] Qwen4-35B-A3B BF16 Direct-SCAL ready in {:.3}s, no libSynapse.so",
             start.elapsed().as_secs_f64()
         );
         live.set_phase("idle", "ready");
         ready
-            .send(mem_report.totals())
+            .send((mem_report.totals(), live.profile_handle()))
             .map_err(|_| "direct load cancelled")?;
         for (idx, request) in requests.into_iter().enumerate() {
-            let done = owner.generate(&mut session, &request, &load.profile, idx as u64);
+            let done = owner.generate(
+                &mut session,
+                &request,
+                &load.profile,
+                idx as u64,
+                &mut cache,
+                taps.as_mut(),
+            );
+            cache.end(&request.prompt, &done);
+            if let Some(stats) = cache.stats() {
+                *load.stats.lock().unwrap_or_else(|e| e.into_inner()) = Some(stats);
+            }
             live.end_request_with(match &done {
                 Ok(r) if r.stopped_by_cancel => "cancelled",
                 Ok(_) => "done",
@@ -477,6 +770,13 @@ fn run(
                     let _ = request.reply.send(Ok(Event::Complete(Box::new(report))));
                 }
                 Err(err) => {
+                    // TODO(rusty-bends-overhaul): A host-only failure leaves
+                    // no pending work. The next request resets all state.
+                    if err.is::<PickRejected>() {
+                        owner.verify_environment(&mut session)?;
+                        let _ = request.reply.send(Ok(Event::Rejected(err.to_string())));
+                        continue;
+                    }
                     let message = err.to_string();
                     let _ = request.reply.send(Err(message));
                     return Err(err);
@@ -484,17 +784,132 @@ fn run(
             }
         }
         owner.verify_environment(&mut session)?;
+        cache.verify(&mut session)?;
         owner.programs.verify(&mut session)
     })();
-    let closed = session.close();
-    if let Err(e) = closed {
-        return Err(match outcome {
+    let outcome = match taps.map(taps::Taps::close).transpose() {
+        Ok(_) => outcome,
+        Err(e) => Err(failed_close(&load.teardown, format!("Direct NIC close: {e}")).into()),
+    };
+    if let Err(e) = session.close() {
+        // The load can fail before there is an Engine to drop. In either
+        // case the server must suppress further card acquisition on failure.
+        let reason = match outcome {
             Ok(()) => format!("Direct-SCAL close: {e}"),
             Err(problem) => format!("{problem}, Direct-SCAL close: {e}"),
-        }
-        .into());
+        };
+        return Err(failed_close(&load.teardown, reason).into());
     }
     outcome
+}
+
+#[cfg(test)]
+#[test]
+fn direct_launches_wait_for_token_delivery_and_observe_cancellation() {
+    let live = crate::live_report::LiveReporter::in_memory("gaudium", "test", "engine");
+    let profile = live.profile_handle();
+    let (commands, rx) = mpsc::sync_channel::<Request>(0);
+    let worker = thread::spawn(move || {
+        let r = rx.recv().unwrap();
+        assert!(r.delivered.is_some());
+        live.begin_request(1, "K=0", "");
+        live.first_token(Some(1.0), 1);
+        r.token(10)?;
+        assert!(!r.cancel.load(Ordering::Relaxed));
+        live.step(1, 0, 0);
+        r.token(20)?;
+        assert!(r.cancel.load(Ordering::Relaxed));
+        live.end_request_with("cancelled");
+        let report = GenReport {
+            generated_tokens: vec![10, 20],
+            launches: 1,
+            stopped_by_cancel: true,
+            ..GenReport::default()
+        };
+        r.reply.send(Ok(Event::Complete(Box::new(report)))).unwrap();
+        let next = rx.recv().unwrap();
+        assert!(next.delivered.is_none());
+        next.token(30)?;
+        next.reply
+            .send(Ok(Event::Complete(Box::default())))
+            .unwrap();
+        Ok(())
+    });
+    let mut engine = Engine {
+        remote: false,
+        tapped: false,
+        stats: cache::Stats::default(),
+        spec: crate::engine::qwen4::tests::spec_35b(),
+        ledger: [0; 5],
+        profile,
+        requests: Some(commands),
+        worker: Some(worker),
+        teardown: Teardown::default(),
+    };
+    let handle = engine.live_profile().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let feed = seen.clone();
+    handle.set_launch_sink(Some(Box::new(move |ev| {
+        if ev.gen_tokens != 0 {
+            feed.lock().unwrap().push(ev.gen_tokens as i32);
+        }
+    })));
+    let cancel = AtomicBool::new(false);
+    let params = GenParams::default();
+    let report = engine
+        .generate_cancellable(&[1], &params, Some(&cancel), &mut |id| {
+            seen.lock().unwrap().push(id);
+            cancel.store(id == 20, Ordering::Relaxed);
+        })
+        .unwrap();
+    assert!(report.stopped_by_cancel);
+    assert_eq!(handle.request_summary().unwrap().launches, 1);
+    handle.set_launch_sink(None);
+    engine
+        .generate_cancellable(&[1], &params, None, &mut |id| seen.lock().unwrap().push(id))
+        .unwrap();
+    assert_eq!(*seen.lock().unwrap(), [1, 10, 2, 20, 30]);
+}
+
+#[cfg(test)]
+#[test]
+fn a_host_rejection_keeps_the_owner_but_a_device_failure_retires_it() {
+    let (commands, rx) = mpsc::sync_channel::<Request>(0);
+    let worker = thread::spawn(move || {
+        let a = rx.recv().unwrap();
+        assert!(a.delivered.is_none());
+        a.reply
+            .send(Ok(Event::Rejected("no candidate".into())))
+            .unwrap();
+        let b = rx.recv().unwrap();
+        b.reply.send(Err("failed drain".into())).unwrap();
+        Err("failed drain".into())
+    });
+    let teardown = Teardown::default();
+    let mut engine = Engine {
+        remote: false,
+        tapped: false,
+        stats: cache::Stats::default(),
+        spec: crate::engine::qwen4::tests::spec_35b(),
+        ledger: [0; 5],
+        profile: crate::live_report::LiveReporter::disabled().profile_handle(),
+        requests: Some(commands),
+        worker: Some(worker),
+        teardown: teardown.clone(),
+    };
+    let request = |engine: &mut Engine| {
+        engine
+            .generate_cancellable(&[1], &GenParams::default(), None, &mut |_| {})
+            .err()
+            .unwrap()
+    };
+    assert_eq!(request(&mut engine), "no candidate");
+    assert!(!engine.is_poisoned());
+    assert_eq!(request(&mut engine), "failed drain");
+    assert!(engine.is_poisoned());
+    assert_eq!(request(&mut engine), "closed direct engine");
+    drop(engine);
+    assert_eq!(teardown.lock().unwrap().as_deref(), Some("failed drain"));
 }
 
 #[cfg(test)]
@@ -533,13 +948,13 @@ fn direct_model_memory_matches_the_resident_allocation() {
         hbm_bytes: plan.storage.bytes().next_multiple_of(4096),
         shared_bytes: SHARED,
     };
-    let report = memory_plan(&plan, config).unwrap();
+    let report = memory_plan(&plan, config, cache::Layout::default(), 0).unwrap();
     assert_eq!(
         report.totals(),
         [70_069_836_416, 96_993_280, 198_475_776, 384, 54_309_888]
     );
     config.hbm_bytes = plan.storage.bytes() - 1;
-    assert!(memory_plan(&plan, config).is_err());
+    assert!(memory_plan(&plan, config, cache::Layout::default(), 0).is_err());
 }
 
 #[cfg(test)]
@@ -553,9 +968,37 @@ fn token_layout_moves_fourteen_gathers_into_the_reported_step_buffers() {
             hbm_bytes: plan.storage.bytes().next_multiple_of(4096),
             shared_bytes: SHARED,
         };
-        memory_plan(plan, config).unwrap().totals()
+        memory_plan(plan, config, cache::Layout::default(), 0)
+            .unwrap()
+            .totals()
     };
     let (old, new) = (totals(&base), totals(&plan));
+    use super::Options;
+    assert_eq!(
+        Options::default().serving_bytes(&spec, 0, None, false).unwrap(),
+        old.iter().sum::<u64>()
+    );
+    let token = Options::parse(Some("reports"), Some("token")).unwrap();
+    assert_eq!(
+        token.serving_bytes(&spec, 0, None, false).unwrap(),
+        new.iter().sum::<u64>()
+    );
+    let layout = cache::Layout::new(&plan, 4).unwrap();
+    let cfg = allocation(&plan, layout, 0).unwrap();
+    let with = memory_plan(&plan, cfg, layout, 0).unwrap().totals();
+    assert_eq!(with[2], new[2] + layout.total);
+    assert_eq!(
+        token.serving_bytes(&spec, 4, None, false).unwrap(),
+        with.iter().sum::<u64>()
+    );
+    assert!(token.serving_bytes(&spec, 17, None, false).is_err());
+    assert!(memory_plan(
+        &plan,
+        allocation(&plan, cache::Layout::default(), 0).unwrap(),
+        layout,
+        0
+    )
+    .is_err());
     assert_eq!(new[..3], old[..3]);
     assert_eq!(new[3], old[3] + 14 * 2_228_224);
 }

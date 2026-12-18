@@ -32,6 +32,13 @@ when all of these hold:
 - **no state left behind**: the text request after the images gives the tokens it gave before
   them, under every sampler setting.
 
+Qwen4-35B-A3B uses a 256-token response budget for every method, including
+the K=0 reference. Its greedy shapes answer reached EOS at token 222 on
+the BF16 Wave path. The suite's 48-token default cut off the description
+before the colors appeared. The shorter run matched the first 48 IDs on
+both the deployed and Reports MME images. The prompts, expected words and
+identity checks are shared with the other rows.
+
 The verdict itself is verified code (`gaudium/verified/vision_suite.bend`): no fork passes a
 default method, an untraced fork or a missing report never passes, a diverged run passes an
 opt-in method only when its replay completed, traced the first divergence and found only ties,
@@ -70,6 +77,32 @@ gaudium/tests/vision_suite/suite.json` sends the same image cases to a running s
 references come from one request at a time (`--write-ref`, best against a `--parallel 1` K=0
 server), then every case runs beside the other prompts at each concurrency (`--check`). A case
 fails when its stream differs from its reference or its answer lacks the case's expected words.
+
+## Running with G2CFirm
+
+Use the same global firmware flags for the cache build and the live run.
+The parent checks and stages its selections, then gives each child the
+original SCAL environment and the paths to the checked copies. Each row
+stages its own images and authenticates the live cores before loading the
+model. Check the row's `stderr.txt` for the expected image digests and
+core capabilities. See the [G2CFirm guide](g2cfirm.md) for the profiles.
+
+For a Qwen4 DFlash2 row, run the following command under an exclusive
+card lease. Use a new output directory for each run.
+
+```sh
+gaudium --no-comm-layer --nic-firmware "$NIC" --mme-firmware "$MME" \
+  --mme-buckets-v2 --vision-suite gaudium/tests/vision_suite/suite.json \
+  --only qwen4-35b-a3b-bf16/dflash2 --models "$MODELS" --kernels "$KERNELS" \
+  --cache-dir "$CACHE" --out "$RESULTS"
+```
+
+Add `--build-cache` for an offline build. For other families, omit the
+Qwen4-only `--mme-buckets-v2`. The live row also inherits the wait budget,
+NIC recorder and circuit breaker selections. Radar, probes, steering and
+tap capture follow the recipe into both modes. Model-specific probes and
+steering files use the suite's model name. Each capture directory gets a
+numbered subdirectory per selected row. Keep all output private.
 
 ## Adding a model family or a drafter
 

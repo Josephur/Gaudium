@@ -1,0 +1,607 @@
+# Running Gaudium with G2CFirm
+
+Each device owner runs one backend. A server can offer several backends under
+different model IDs. It closes the previous owner before starting the next
+one. Each Direct worker authenticates its own images in a fresh process.
+Keep the installed images in place.
+
+| Entry point | Execution and firmware | Coverage |
+| --- | --- | --- |
+| Ordinary `--serve` and `--generate` | Wave MME or MME passthrough, with the existing scheduler and optional Gaudium NIC firmware | Normal model loading, drafting, concurrent requests and server features |
+| `--generate --q3-direct` and `--serve --q3-direct` | Direct-SCAL with the stock compute profile and optional Gaudium NIC firmware | Qwen3.8-27B, BF16 or FP8, DSpine or K = 0, one lane, context 4096, host vision |
+| `--generate --q4-direct` and `--serve --q4-direct` | Direct-SCAL, with the Compact MME or the requested G2R1 reader | BF16 Qwen4-35B-A3B, one text request at a time, K = 0, context 4096 |
+| `--q4-v5-experts` and `--q4-v5-readout` | V5 owner with a separate scheduler, MME, TPC and eDMA image set | Numerical qualification of the eight-expert group and full output head from private captures |
+
+V5 does not yet run the whole model. The SDK at `85e73a57` bounds the program
+owner's shared region to 256 MiB. The Direct token plan needs over 65 GiB.
+A full migration needs a way to bind the model bank and persistent state
+across programs, plus model-level tests for each scheduler and NIC combination.
+The normal serving path remains available.
+
+## Loading and isolation
+
+- Keep `g2cf-proto`, `g2cf-mme-desc` and `g2cf-exec` on one revision and
+  update `Cargo.lock` with them. Run `cargo check --locked --all-targets`
+  and `cargo test --locked` from `gaudium`. Include the examples with
+  `cargo test --locked --all-targets`. Save the control binary
+  before rebuilding. Changing the host crates and changing the MME image
+  need separate measurements.
+- Verify both the delivery and Stage 5 manifests first. Use the SCAL configuration and
+  image set prepared for the same SDK revision. Use absolute paths.
+  Set `HABANA_SHIM_DISABLE=1` in the child and remove
+  `HABANA_SCAL_DEBUG_BIN_PATH` from its environment.
+- Start each profile in an empty image directory. Since `91bcb70b` the SDK requires
+  updated PDMA and network eDMA workers. The loader checks their digests
+  even when the names and ABI match. On a digest error, check the entire
+  delivery and stage the profile again. Keep the control installation
+  intact. Gaudium's Wave NIC transport and Direct discovery do not require
+  the optional network copy workers.
+- Leave `pdma-add` out of these runs. An interrupted reduction can leave
+  the device in a mode that ordinary copy workers do not clear. If that
+  happens, the hardware owner must check recovery before card reuse.
+- Use a separate exclusive `gaudi-card` grant for each live process.
+  Direct execution checks `GAUDI_CARD_OWNER` and `GAUDI_CARDLOCK_DIR`.
+  Wait for the previous owner to drain and the driver to finish teardown.
+  Keep all image overrides process local.
+- Captures and prompt state are private. Use new paths outside the
+  checkout, restrict access, and delete them when the comparison is done.
+  Expert captures contain checkpoint bytes. Readout captures contain
+  activations, token IDs and full-row digests. Neither format contains
+  reusable device addresses.
+
+### Wave MME and NIC
+
+Pass the standalone MME image with `--mme-firmware`. For Qwen4 Wave
+execution, also pass `--mme-buckets-v2`. On a single-model generation
+command this second option is specific to Qwen4. Other model families
+can load the same image in passthrough mode. With a multi-model server,
+the request's model and engine determine whether to use Wave.
+
+For Qwen4 DFlash2, each active lane verifies the draft and one target
+row. With `--mme-buckets-v2` the BF16 expert path accepts up to 64 rows
+per launch. With a block of eight, the automatic draft widths are 1, 3
+and 7 through eight lanes, then 1 and 3 for nine through sixteen lanes.
+FP8 experts support all three widths through sixteen lanes. An explicit
+width still has to fit the launch. Keep the same lane count, draft
+model and NIC feature flags when preparing the recipe cache offline.
+The NIC watchdog can change which tensors a recipe has to expose.
+
+For a cold-start check, give each build a new `--cache-dir`. Run the
+server command with `--build-cache` first, then start it with the same
+options and cache directory under its own lease. Check the first request
+with `--verbose` before doing warmups. Separate the load log from the
+prefill breakdown when counting recipes compiled during a request.
+
+- Qwen4 prepares narrow prefill tiles for the first chunk and the largest
+  chunked attention bucket reachable by a prompt. Extra KV positions
+  reserved for drafting do not extend that prompt limit. The PLE gather
+  recipes depend on available memory and can still compile at load.
+- A prompt-free Inkling 2 build prepares padded text tails for the first
+  chunk. For a 128-row tile, these have 8, 16, 32 and 64 rows. A build
+  with explicit prompts uses their tile sizes.
+
+Other attention buckets or unpadded end-of-context shapes can still compile
+on first use. Keep the same weight and KV formats when comparing replies.
+Check `kv_cache` on [loaded generation slots](server.md) when testing
+Qwen3.8 with BF16, FP8 or mixed-width caches.
+
+The engine checks the pinned digest, ABI, capabilities and advancing
+heartbeats of **both** MME cores before sending bucket commands. The
+Compact and Reports images have different expected capability words.
+Reports can run the existing MMIO protocol. Selecting its image alone
+does not enable a G2R1 report reader or switch the scheduler.
+
+The existing `--nic-firmware` option stays independent. Confirm the NIC
+role set before requesting radar, probes, a flight recorder or the
+circuit breaker. Run `--mme-selftest` and `--nic-selftest` under separate
+leases. Check the authenticated roles and the device health after exit.
+Do not infer that an unselected role has passed a test.
+
+### Media and image checks
+
+Wave serving uses the [resident device for compressed media](server.md).
+Check token counts and reject an over-budget request while the model is
+parked. Then submit a supported MP4 as the first request. Compare its
+tokens to K = 0 on the same model, request text concurrently and retry
+after disconnecting a stream. Verify the decoder selected in the logs.
+Test frame lists and software-decoded images separately.
+
+The SDK's [Queue 0 image API](https://github.com/Josephur/G2CFirm-SDK/tree/85e73a57932d8a5c06ec956d5baa628f02e89210/crates/g2cf-exec#whole-image-rotation)
+requires its own process. Run `g2cf-rot image-sweep` offline, then run
+the matching preflight with the process-local image set and override.
+Acquire a fresh exclusive lease for each live check after the inference
+owner exits.
+
+| Image set | Override | Offline preflight | Live coverage |
+| --- | --- | --- | --- |
+| `rot-stock` | `rot.json` | `g2cf-rot --queue-preflight` | EXIF 6 and 8 in one pass, EXIF 3 in two |
+| `rot-axes` | `rot-axes.json` | `g2cf-rot --axes-preflight` | EXIF 1 through 8 in one pass with `with_axes_queue` |
+
+For a Gaudium comparison, use the same decoded RGB8 buffer for both
+paths. Compare `Queue::rotate` to `vision::decode::apply_orientation`
+for each supported orientation. Check the output dimensions and every channel. Include
+non-square images and padded strides. Check `ImagePlan::jobs` against
+`Queue::remaining_jobs` before submitting. Compare default batching to
+`set_transfer_batching(false)` on a fresh queue, set before reading its
+budget. The server continues to apply orientation on the host.
+
+The SDK JPEG pilot runs in simulation. A native Y8 comparison requires a
+decoder that delivers a packed grayscale frame directly. Record RGB
+channel extraction, luma-plane selection and software fallback separately.
+
+### Direct-SCAL
+
+Use the MME-only SCAL configuration for `SCAL_CFG_OVERRIDE_PATH` and the
+matching image directory for `HABANA_SCAL_BIN_PATH`. The Reports reader
+requires its own image. Supply the verified H6 coefficients separately.
+
+```sh
+gaudium --generate --q4-direct "$H6" --q4-direct-g2r1 reports \
+  --q4-direct-plan token --model "$MODEL" --kernels "$KERNELS" \
+  --precision bf16 --max-ctx 4096 --chat --no-think --temperature 0 \
+  --seed 0 --prompt-file "$PROMPT" --max-new 128 --dump-tokens
+```
+
+The single token program uses one submission. With Reports, `windowed`
+and `tpc-trains` use `run_sequence_streamed`. Rows requested with
+`--profile-steps` use traced submissions. Check the unprofiled rows
+after the trace too. A sampled request reads the complete BF16 logits
+row back to the host. The greedy path still reads just the selected
+token unless a diagnostic, teacher-forcing or logprob request needs more.
+
+When serving, Direct exposes its prefill progress and per-token launch
+feed to the HTTP writer. The owner finishes each device step before
+passing the token to the writer. It waits for the callback before
+reporting a later launch when a listener is attached. This also lets
+a disconnect observed by the callback cancel the next step. Inspect
+`timings.launches`, `gaudium.steps` and `gaudium.aseq` on an ordinary
+single-choice reply. Each K = 0 launch after the first token adds
+one zero to `aseq`. The CLI keeps its buffered token channel when
+there is no listener.
+
+### Isolating prefill from decode
+
+Use `--q4-save-prefill` with greedy BF16 text generation on Wave MME or
+Direct. Use `--q4-resume-prefill` in a new process on either backend.
+Both need Qwen4-35B-A3B, K = 0, a single lane and context 4,096. Keep the
+checkpoint, prompt IDs and sampling parameters fixed. Save each distinct
+prompt once per directory. Use a separate directory per source backend.
+
+For example, append `--q4-save-prefill "$STATE"` to the Direct command
+above. After it releases its lease, rerun the same prompt on Wave with a
+fresh lease and its usual runtime environment.
+
+```sh
+gaudium --mme-firmware "$MME" --mme-buckets-v2 --generate \
+  --model "$MODEL" --kernels "$KERNELS" --precision bf16 --max-ctx 4096 \
+  --chat --no-think --temperature 0 --seed 0 --prompt-file "$PROMPT" \
+  --max-new 128 --dump-tokens --q4-resume-prefill "$STATE"
+```
+
+Only restore trusted, private files. The archive carries the last
+residual, recurrent state and live cache rows. Each backend verifies the
+archive and computes the first prediction again. Compare all generated
+IDs, starting with that prediction. Repeat in the opposite direction
+and compare each resumed run to the backend that wrote the archive.
+This separates a difference in the two prefill paths from a difference
+in subsequent generation. Measure native latency in fresh runs without
+either option. Capture and restore include host transfers and file I/O.
+
+For an offline greedy comparison, enable `--dump-prompt-ids` and
+`--dump-tokens` on both processes and capture their standard error.
+After checking both exit statuses, pass the Wave log first regardless
+of which process wrote the state. Set `--prompts` to the number of
+distinct prompts in each run.
+
+```sh
+python3 tools/quality/check_direct.py --prompts 1 wave.log direct.log
+```
+
+Add `--sample-check` to both single-lane K = 0 commands for a diagnostic
+run. Wave and Direct compare the device prediction with a host argmax
+over the raw logits before applying any masks or forced token. Confirm
+one checked row per generated token and zero mismatches. Keep these
+full-row transfers out of throughput measurements.
+
+### Comparing independent prompts
+
+For a second comparison, process the same text independently on each
+backend. On Wave, add `--q4-step-prefill` to use the entire K = 0
+decode graph for each prompt token. This includes the prediction head.
+The final launch supplies both the residual and the first prediction.
+The ordinary `--prefill tile=1` still uses separate layer recipes and a
+separate readout. It answers a different question.
+
+Enable `--verbose --sample-check --dump-prompt-ids --dump-tokens` and
+`--q4-save-prefill` on **both** processes. Give each command a different
+new directory to create. Omit `--q4-resume-prefill` on both. After
+successful exit, pass the two logs and the expected number of prompts.
+
+```sh
+python3 tools/quality/check_direct.py --fresh 1 wave.log direct.log
+```
+
+The checker requires one Wave launch per input token and compares the
+input IDs, the checksum covering the checkpoint identity, prompt and
+packed state, all generated IDs and both host argmax checks. It rejects
+restored or forced requests. Keep the logs private even after deleting
+the state files. Use regular tiled Wave prefill for normal serving and
+time each backend with its native prompt processing separately.
+
+### Serving Qwen4 text
+
+With the same external lease, process environment and G2R1 Reports
+image set as the generation example, start an isolated server on an
+unused loopback port. Keep the lease for the whole process lifetime.
+
+```sh
+gaudium --serve --q4-direct "$H6" --q4-direct-g2r1 reports \
+  --q4-direct-plan token --model "q4=$MODEL" --kernels "$KERNELS" \
+  --max-ctx 4096 --host 127.0.0.1 --port "$PORT" --no-vision
+```
+
+Concurrent clients queue for one lane. Every request starts with fresh
+state and runs its own prefill. The engine reads the full logits row
+for sampling, penalties, constraints and log probabilities. Simple
+greedy generation reads the winning token. A request whose grammar and
+token bans leave no valid continuation fails independently.
+
+Start with `--serve` unless requesting the optional NIC taps described
+below. Recipe flags, drafters and the internal card queue are unavailable
+here. Use the same profile and lease for the entire server process.
+A client may disconnect mid-stream. SIGTERM asks the active request to stop between completed rows. Wait for the
+server to report card release and exit successfully before releasing
+the lease. A failed close prevents the server from reusing the device.
+
+The CLI registers `signals::reassert` with the SDK before using SCAL.
+The SDK calls it after loader and device operations, including failures.
+The callback preserves the stop flag and restores ignored SIGPIPE.
+Normal server startup calls `signals::install` once. Calling it again in
+the callback would clear a pending shutdown. Synapse and media operations
+outside the SDK retain their own handler restoration.
+
+Library users should call `gaudium::signals::register_direct()` before
+their first SCAL operation. Repeated calls reuse the registration. A
+conflicting hook or an earlier callback failure fails startup. This is a
+post-call hook. A signal arriving inside a vendor call can still reach
+that library's handler.
+
+Standalone probes and replays install handlers before preflight. V5
+finishes the active program before honoring a stop. The stock expert
+replays call SCAL directly through function pointers and restore the
+handlers after those calls. The SDK manages the higher-level sessions.
+
+#### Compare the two HTTP paths
+
+After the Direct server has closed and released its lease, start a Wave
+server under a new lease with the same model alias, tokenizer and serving
+options. Use a fresh environment without Direct's SCAL overrides. Select
+the same MME image and leave the NICs on stock for the first comparison.
+
+```sh
+gaudium --no-comm-layer --mme-firmware "$MME" --mme-buckets-v2 \
+  --serve --q4-step-prefill --model "q4=$MODEL" --kernels "$KERNELS" \
+  --max-ctx 4096 --host 127.0.0.1 --port "$PORT" --no-vision
+```
+
+This diagnostic uses the full Wave decode graph for every prompt token.
+Both servers start each request from scratch, serialize queued clients and
+use one BF16 text model with no drafter. The Wave process may use its
+recipe cache. Prefix reuse, steering, probes and weight patches are
+unavailable during the comparison.
+
+Request `gaudium_return_tokens` on both servers. Compare every choice,
+including tools and constrained replies. Check the final stream event
+against its saved response and count the token list once. For seeded
+sampling, repeat a seed after an intervening request. Compare log
+probabilities and the text-only response formats separately. Remove
+`--q4-step-prefill` to restore full-speed tiled Wave prefill.
+
+Keep a private directory per run. Save each JSON request as
+`name.request.json` and its reply as `name.json`, using the same name
+in both directories. For a streaming chat or completion, save the raw
+`data:` lines, including `[DONE]`, in `name.sse` and the final JSON
+event in `name.json`. Preserve all frames for multiple choices. The
+final event has the finish reason of the last choice and the returned
+IDs of every choice. Use nonstreaming requests for Messages and
+Responses. Check the directories offline from the repository root.
+
+```sh
+python3 tools/quality/check_serving.py "$CONTROL" "$CANDIDATE"
+```
+
+The checker compares the requests, model names, every choice's IDs,
+text, tool functions, log probabilities and embedding vectors. It
+reconstructs streamed content even if the chunk boundaries differ.
+`returned_ids` includes the primary array and all additional choices.
+`stream_ids_rechecked` counts the IDs verified again against the wire.
+Messages and Responses count as text checks. Timings, cache hits and
+generated request IDs can vary across runs.
+
+To test streaming against nonstreaming replies, repeat each request
+with the same seed and generation options. Name the two cases
+`name-ref` and `name-sse`. For example, the second case has
+`name-sse.request.json`, `name-sse.json` and `name-sse.sse`.
+
+```sh
+python3 tools/quality/check_serving.py --stream-pairs "$CONTROL" "$CANDIDATE"
+```
+
+With this option each case needs both forms. A single directory also
+works. The checker assembles tool arguments by call index, keeps each
+choice's reasoning and content in order and checks one log probability
+per generated token when requested. It compares both chat and text
+completion formats. A plain request and a streaming request each
+count once. Rechecking a final stream event adds no output tokens.
+
+For single-choice streams that expose complete launch timings, also run
+
+```sh
+python3 tools/quality/check_serving.py --check-steps "$CANDIDATE"
+```
+
+Use uninterrupted replies and a prompt that produces visible draft pieces
+when testing `gaudium_ghost`. The checker reconciles each launch with the
+final `aseq` and token IDs. It checks draft width, remaining space, accepted
+pieces and rejected pieces for previews sent on their own or with the
+previous step. Preview pieces never add to the output count. Test resumed
+thinking and streams with several choices separately.
+
+### NIC discovery and readouts on Direct-SCAL
+
+This opt-in path uses the SDK's stock scheduler. It authenticates the
+Gaudium scale-up image at boot and leaves the scale-out slot stock.
+Ordinary Direct-SCAL runs keep both stock slots. A private deployment
+alone selects read-only discovery. Qwen4's token schedule can also run
+Context Radar and Mind Reader after discovery. Use Wave for recording,
+steering, live weight changes and the circuit breaker.
+
+Set `PROFILE` to a new absolute directory beneath a private, trusted
+parent outside the checkout. Use a pinned standalone MME and one of the
+Gaudium NIC releases accepted by the engine. Stage and verify without
+opening the card.
+
+```sh
+gaudium --q4-nic-profile stage "$MME" "$NIC" "$PROFILE"
+with_profile() (
+    unset HABANA_SCAL_DEBUG_BIN_PATH
+    export HABANA_SHIM_DISABLE=1
+    export SCAL_CFG_OVERRIDE_PATH="$PROFILE/config.json"
+    export HABANA_SCAL_BIN_PATH="$PROFILE/images"
+    "$@"
+)
+with_profile gaudium --q4-nic-profile preflight "$PROFILE"
+```
+
+In a fresh leased process, run the probe. It installs the verified H6
+table and checks both ends of four independent 8 MiB HBM segments.
+Release the lease before the next invocation.
+
+```sh
+with_profile gaudium --q4-nic-profile probe "$PROFILE" "$H6"
+```
+
+For real decoding, use a Reports profile with the token command above,
+prepend `with_profile` and pass `--q4-direct-nic "$PROFILE"`.
+A Compact profile accepts the original Compact reader. SRAM B is
+probe-only here. Each process reconstructs the plan from independently
+pinned digests and verifies the manifest, patch, image set, stock links
+and active paths. Keep the directory private and unchanged until the
+owner closes. Remove the private copy afterwards.
+
+For each physical ARC in the selected cluster the owner checks the
+release, the running state, canary, expected role and ARC number in both
+samples. It rejects missing heartbeat progress, any prior requests or
+configuration, a changed boot timestamp and nonzero fault registers.
+
+For active readouts, request either feature or both before the mode.
+Use a fresh external lease and the Reports image. Supply a probe file
+trained for the model's layer and all four residual streams, with 8192
+BF16 values per row on Qwen4-35B-A3B. A mismatched probe file fails a
+single-model load. Keep `--nic-firmware` and `--no-comm-layer` for Wave.
+
+```sh
+with_profile gaudium --context-radar --mind-reader "$PROBES" --serve \
+  --q4-direct "$H6" --q4-direct-g2r1 reports --q4-direct-plan token \
+  --q4-direct-nic "$PROFILE" --model "q4=$MODEL" --kernels "$KERNELS" \
+  --precision q4=bf16 --max-ctx 4096 --host 127.0.0.1 --port "$PORT" --no-vision
+```
+
+From another shell, check actual readouts on a synthetic prompt. This
+compares token IDs against a second greedy stream that declines the taps.
+For radar alone, omit `--mind-reader "$PROBES"` from startup and add
+`--expect radar` to the checker.
+
+```sh
+python3 tools/nic_insight/check_stream.py --url "http://127.0.0.1:$PORT" \
+  --model q4 --precision bf16 --lines 12 --max-tokens 16
+```
+
+Readouts are opt-in. They add synchronous work after decode drains.
+The first prediction comes from prefill. Each subsequent step reads the
+previous generated token. Radar needs a complete summary chunk and at
+least two chunks for visible heat variation. The NIC reads committed
+keys in place. The owner stages the retained query and hidden rows in
+private HBM until each command is acknowledged. On a failed request,
+the owner stops and waits for outstanding reads to settle before
+releasing the allocation. Keep the card lease until teardown finishes.
+
+### Serving a Direct alias alongside Wave
+
+Keep every existing Wave `--model` entry. Add a separate text-only
+Qwen4 alias and select **its served ID** with `--q4-direct-model`.
+The selection is independent of the model directory. Requests for the
+original ID still use Wave even when both IDs share a checkpoint.
+The single-model Direct command above continues to work without the
+alias selector.
+
+Keep the usual Wave environment and options on the server. Stage the
+private Reports and NIC profile as above. Give the service a verified
+H6 file or an open, inherited descriptor that remains readable for
+the service's lifetime. The following example uses a queue-managed
+service and two aliases. The queue tool and state directory must be
+available to the service. An externally leased service can instead
+keep its existing grant for its whole lifetime.
+
+```sh
+gaudium --no-comm-layer --nic-firmware "$NIC" --mme-firmware "$WAVE_MME" \
+  --context-radar --mind-reader "$WAVE_PROBES" --mind-reader "q4-direct=$Q4_PROBES" \
+  --serve --model "ordinary=$WAVE_MODEL" --model "q4-direct=$MODEL" \
+  --kernels "$KERNELS" --card-queue "$QUEUE_TOOL" --card-queue-dir "$QUEUE_DIR" \
+  --card-owner "$OWNER" --host 127.0.0.1 --port "$PORT" --lazy \
+  --model-ctx q4-direct=4096 --parallel q4-direct=1 --model-vision q4-direct=off \
+  --precision q4-direct=bf16 --q4-direct-model q4-direct --q4-direct "$H6" \
+  --q4-direct-g2r1 reports --q4-direct-plan token --q4-direct-nic "$PROFILE"
+```
+
+The selected ID needs the BF16 Qwen4-35B-A3B checkpoint, one lane,
+4096 positions and no drafter, vision, steering or weight patches. Its
+prefix slots are disabled. Recipe preparation and ghost drafts stay
+on the Wave models. Radar and probes are optional. An explicit probe
+file for this ID overrides the default. Check the stream as above with
+`--model q4-direct`. A request without `gaudium_insight` incurs no
+readout work. Sampling, constrained picking and log probabilities
+require a full logits row over the private socket on each generation step.
+
+The one public server serializes model changes. It closes the previous
+owner, checks the grant and starts a fresh child for a selected ID.
+Only the child has the Direct image paths. It has no listening port.
+Before reusing the card, the server waits for confirmed teardown and
+process exit. A missing close receipt or an abnormal exit blocks reuse.
+An unsuccessful Direct load never silently changes the requested backend.
+To keep serving on Wave, use an original alias following a clean close.
+Remove the additional model, its options and its Direct selectors to
+return to the prior Wave-only command.
+
+### Qwen3.8 Direct DSpine
+
+Use a matching dense Qwen3.8-27B checkpoint and a 16-row DSpine drafter.
+The target keeps a BF16 readout and KV, with recurrent state in FP32.
+The FP8 target selects the FP8 drafter and draft readout. Supply the
+per-model activation scales and the corresponding packed weight cache.
+The BF16 target uses a BF16 drafter. Both paths can verify 7 or 15 drafts.
+They share the 4096-position allocation and expose a 3968-token budget.
+The server reserves the rest for the last verification step.
+Direct DSpine verifies host-selected tokens, including constrained JSON,
+tool arguments and sampling penalties. The response reports the DSpine
+method for these requests. Set `gaudium_method` to `"0"` to disable drafting
+for a request.
+
+For a private NIC deployment, stage the Gaudium image alongside stock
+compute firmware. Use a fresh directory separate from the Qwen4 profile.
+
+```sh
+gaudium --q3-nic-profile stage "$NIC" "$DS_PROFILE"
+(
+    unset HABANA_SCAL_DEBUG_BIN_PATH
+    export HABANA_SHIM_DISABLE=1
+    export SCAL_CFG_OVERRIDE_PATH="$DS_PROFILE/config.json"
+    export HABANA_SCAL_BIN_PATH="$DS_PROFILE/images"
+    gaudium --q3-nic-profile preflight "$DS_PROFILE"
+)
+```
+
+For a queued server, keep its Wave configuration, set `--context-radar`
+and the desired `--mind-reader` probe files, and include these arguments.
+Use the same H6 source for the lifetime of the server. The parent passes
+the appropriate profile to each Direct worker. Leave the Wave environment
+on the parent.
+
+```sh
+--q3-direct "$H6" --q3-direct-nic "$DS_PROFILE" \
+--model "ds-fp8=$FP8_MODEL" --q3-direct-model ds-fp8 \
+--model-ctx ds-fp8=4096 --parallel ds-fp8=1 --model-vision ds-fp8=host \
+--precision ds-fp8=fp8 --draft-model "ds-fp8=$DSPINE" \
+--fp8-act "ds-fp8=$ACT_SCALES" --fp8-cache "ds-fp8=$FP8_CACHE" \
+--model "ds-bf16=$BF16_MODEL" --q3-direct-model ds-bf16 \
+--model-ctx ds-bf16=4096 --parallel ds-bf16=1 --model-vision ds-bf16=host \
+--precision ds-bf16=bf16 --draft-model "ds-bf16=$DSPINE"
+```
+
+Place the preferred ID first in the model list for a cold start. Requests
+without a model select the resident model when one is loaded. Explicit
+model IDs take precedence. Use `--model-vision id=off` for text-only
+deployments. Select a Wave ID for longer contexts, concurrent lanes,
+prefix reuse, steering or live weight changes.
+
+To check a release, send a greedy and a fixed-seed sampled request to each
+Direct ID. Repeat with `"gaudium_method":"0"` and compare the generated
+token IDs at the same precision. Also check that the DSpine run proposed
+and accepted actual drafts. Set `gaudium_insight` to false to check the
+same input without NIC readouts. With previews enabled, count only the
+committed output tokens. Radar and probe rows correspond to committed
+inputs, so a 40-token reply can have 39 probe rows.
+
+### V5 qualification
+
+Use the separate `combined.json` override and one complete, matching V5
+image set. Run the SDK preflight and the live audit for Compact, or the
+SRAM preflight and live SRAM probe for SRAM B. Release the card between
+live commands. The V5 commands take no Wave, NIC or G2R1 flags.
+
+1. Produce a layer-zero capture by setting `GAUDIUM_Q4_CAPTURE_W12` to
+   a new private file for one ordinary BF16 Wave `--generate` run
+   with no drafter. Generate at least two tokens so a decode step runs.
+2. In a fresh V5 Compact process, run
+   `gaudium --q4-v5-experts hbm "$EXPERTS" "$KERNELS"`.
+3. To check SRAM B, use its own four-image profile and run
+   `gaudium --q4-v5-experts sram "$EXPERTS" "$KERNELS"`.
+   The 32 MiB gate/up bank moves to SRAM. The 16 MiB down bank stays
+   in HBM. The two Compact trains, SwiGLU, shared-branch reduction and
+   gated eDMA feedback all run under one V5 owner. The test checks
+   intermediate and final bytes, untouched inputs, guards, weight banks,
+   feedback order and descriptor counts. Timing a repeated layer does
+   not measure autoregressive token generation.
+4. For the output head, add `--q4-save-readout "$ROWS"` to the Direct
+   token command above. Capture one unforced greedy request of 1 to 128
+   tokens. In a fresh V5 Compact process run
+   `gaudium --q4-v5-readout "$ROWS" "$MODEL" "$KERNELS"`.
+   The owner stages 60 full weight tiles and a final 2,560-column tile.
+   It checks a digest of every 248,320-entry BF16 row and runs Gaudium's
+   pinned argmax on the reconstructed rows. Timings with capture or
+   readback enabled must be excluded from throughput comparisons.
+
+## Comparing changes
+
+First compare the generated IDs for each prompt. For a pin comparison,
+keep the model, precision, prompt tokens, seed, context, schedule, wait
+policy, kernels and firmware fixed. Alternate order across fresh grants,
+warm both arms, and report decode time separately from prefill and load.
+The [offline checker](../tools/bench/q4_direct_pair.py) accepts four logs
+in ABBA order or eight in ABBA BAAB order. Use the [six prompt
+procedure](measurements/qwen4-wave-mme/direct-g2r1.md) twice in each
+process. Make each log after exit by joining the ARC check from stdout
+and the verbose records from stderr. Keep every run separate.
+
+The checker verifies both program parities, the reader and capabilities,
+the plan, and every output ID including warmups. For the token schedule
+it also checks the joined program and CPU spin settings. The second
+pass summary excludes the first prompt. Verify the actual inputs, image
+digests, lease and exit status separately. The memory report describes
+the allocation plan. Record host peak RSS separately. Older logs leave
+the streamed field unknown.
+
+For a drafter compare against K = 0 at the same precision and seed. Check
+that drafts actually ran and that some tokens were accepted. Compare
+embedding arrays directly, including the order of batched results.
+
+### Measuring reusable weights
+
+Use the same stock MME and TPC graph, real inputs, completion policy and
+output checks for every arm. First measure direct HBM. Warm each plan
+and alternate the measurement order. Leave entry tracing off during timing.
+Entry markers identify queue waits and cannot establish engine utilization.
+
+- For reuse **across calls**, `prepare_weight_placement` uses the measured
+  time of a fill and a resident call. Include the initial fill and any
+  refills after the weight changes. Compare total times over the same
+  number of calls, including the cost of the first use.
+- For reuse **within a call**, `prepare_weight_staging` uses the measured
+  duration of the whole graph. Include the eDMA copies on every invocation.
+  Check the selected plan against the original HBM output and guard regions.
+  Both selectors keep direct HBM on a tie.
+
+The Qwen4 token graph includes routed Compact operations and leaves less
+SRAM than even one 1 MiB router weight. Its existing placement stays in
+force. A crossover for one output-head tile only applies to that tile,
+graph and reuse count.

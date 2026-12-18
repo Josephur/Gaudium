@@ -439,6 +439,7 @@ fn harness_with(
         tier: Arc::clone(&tier),
     };
     let state = Arc::new(AppState {
+        comparison: None,
         card: None,
         cfg: ServerConfig {
             host: "127.0.0.1".into(),
@@ -1034,6 +1035,7 @@ fn model_harness_edit(
     edit(&mut model);
     let engine = h.state.slot.lock().unwrap().engine.take();
     let state = Arc::new(AppState {
+        comparison: None,
         card: None,
         cfg: server_cfg,
         models: vec![model],
@@ -1183,6 +1185,7 @@ fn media_harness(max_patches: u64, max_tokens: u64, audio: Option<audio_in::Audi
     };
     let engine = h.state.slot.lock().unwrap().engine.take();
     let state = Arc::new(AppState {
+        comparison: None,
         card: None,
         cfg: h.state.cfg.clone(),
         models: vec![model],
@@ -2420,6 +2423,54 @@ fn served_engine_configuration_follows_the_server_options() {
     // is compiled
     assert!(build_cache(&cfg, &[]).is_err());
     assert!(build_cache(&cfg, &["nope".to_string()]).is_err());
+}
+
+#[test]
+fn server_draft_widths_require_a_served_dspine_model() {
+    let mut cfg = harness().state.cfg.clone();
+    let target = ModelSpecEntry {
+        id: "target".into(),
+        dir: PathBuf::from("/models/Target"),
+    };
+    cfg.models = vec![target.clone()];
+    cfg.per_model = vec![(
+        target.id.clone(),
+        ModelRunOptions {
+            own_mtp: true,
+            ..Default::default()
+        },
+    )];
+    assert!(check_draft_k_target(&cfg).is_ok());
+    cfg.draft_k = vec![3];
+    let message = check_draft_k_target(&cfg).unwrap_err();
+    assert!(message.contains("--draft-k") && message.contains("DSpine"));
+    assert_eq!(build_cache(&cfg, &[]).unwrap_err(), message);
+    assert_eq!(run_server(cfg.clone()).unwrap_err(), message);
+
+    cfg.per_model[0].1 = ModelRunOptions::default();
+    assert!(check_draft_k_target(&cfg).is_err());
+    for name in ["Target-DFlash2", "Target-assistant"] {
+        cfg.per_model[0].1.draft_model = Some(PathBuf::from(name));
+        assert!(check_draft_k_target(&cfg).is_err(), "{name}");
+    }
+
+    // A DSpine option for a model outside the service cannot consume the flag.
+    let other = ModelSpecEntry {
+        id: "other".into(),
+        dir: PathBuf::from("/models/Other"),
+    };
+    cfg.per_model.push((
+        other.id.clone(),
+        ModelRunOptions {
+            draft_model: Some(PathBuf::from("/models/Other-DSpine-b16")),
+            ..Default::default()
+        },
+    ));
+    assert!(check_draft_k_target(&cfg).is_err());
+    cfg.models.push(other.clone());
+    assert!(check_draft_k_target(&cfg).is_ok());
+    assert_eq!(planned_drafter_of(&cfg, &other.id).unwrap().2, [3]);
+    assert_eq!(planned_drafter_of(&cfg, &target.id).unwrap().2, [4]);
 }
 
 /// The host-RAM tier as a client sees it: where a request's reused rows came from and what was
@@ -3753,6 +3804,7 @@ fn lane_harness_family(n: usize, family: ModelFamily) -> Harness {
     let mut cfg = h.state.cfg.clone();
     cfg.parallel = n as u64;
     let state = Arc::new(AppState {
+        comparison: None,
         card: None,
         cfg,
         models: vec![model],
@@ -3806,6 +3858,41 @@ fn lane_harness_family(n: usize, family: ModelFamily) -> Harness {
         files: None,
     });
     Harness { state, ..h }
+}
+
+#[test]
+fn slots_and_description_distinguish_kv_cache_with_identical_weights() {
+    use crate::verified::KvDtype::{KvBf16, KvFp8, KvK8v4};
+
+    let h = lane_harness(2);
+    let mut facts = h.state.run_facts(0);
+    let planned = json::parse_json(&h.state.slots_json()).unwrap();
+    assert_eq!(at(&planned, &["0", "loaded"]).as_bool(), Some(false));
+    assert_eq!(s(&planned, &["0", "kv_cache"]), "bf16");
+    facts.from_engine = true;
+    facts.fp8_weights = true;
+    for (dtype, flag, label) in [
+        (KvK8v4, "k8v4", "FP8 K / INT4 V"),
+        (KvFp8, "fp8", "FP8"),
+        (KvBf16, "bf16", "BF16"),
+    ] {
+        facts.kv_dtype = dtype;
+        h.state.slot.lock().unwrap().facts = Some(facts.clone());
+        let (status, props) = h.get("/props");
+        assert_eq!(status, 200);
+        let props = json::parse_json(&props).unwrap();
+        assert_eq!(s(&props, &["model_desc", "precision", "kv"]), label);
+        let (status, slots) = h.get("/slots");
+        assert_eq!(status, 200);
+        let slots = json::parse_json(&slots).unwrap();
+        let lanes = slots.as_array().unwrap();
+        assert_eq!(lanes.len(), 2);
+        for lane in lanes {
+            assert_eq!(lane.get("loaded").and_then(|v| v.as_bool()), Some(true));
+            assert_eq!(s(lane, &["precision"]), "fp8");
+            assert_eq!(s(lane, &["kv_cache"]), flag);
+        }
+    }
 }
 
 /// A model served with lanes: concurrent requests go through the model's lane session (here an
@@ -4103,6 +4190,7 @@ fn failed_eager_prepare_teardown_blocks_subsequent_opens() {
         switch_hold: Duration::ZERO,
     };
     let state = Arc::new(AppState {
+        comparison: None,
         card: None,
         cfg,
         models: vec![model],
@@ -4226,6 +4314,7 @@ fn failed_engine_drop_with_card_queue_keeps_lock_stuck_without_unlocking() {
         switch_hold: Duration::ZERO,
     };
     let state = Arc::new(AppState {
+        comparison: None,
         card: Some(Arc::clone(&q)),
         cfg: h.state.cfg.clone(),
         models: vec![model],
@@ -4555,11 +4644,11 @@ fn streamed_choices_carry_their_own_logprobs() {
     }
 }
 
-/// A lane model without lane logprob readout (`Qwen4Moe`) still refuses `logprobs` with one
+/// A lane model without lane logprob readout (`Gemma4`) still refuses `logprobs` with one
 /// choice and with several alike, before any generation runs.
 #[test]
 fn logprobs_on_an_unbacked_lane_model_are_refused_whatever_n() {
-    let h = lane_harness_family(3, ModelFamily::Qwen4Moe);
+    let h = lane_harness_family(3, ModelFamily::Gemma4);
     let before = h.prompts.lock().unwrap().len();
     for extra in [
         r#","logprobs":true"#,
@@ -4574,7 +4663,12 @@ fn logprobs_on_an_unbacked_lane_model_are_refused_whatever_n() {
 
 #[test]
 fn logprobs_on_a_qwen_lane_model_work_for_single_and_n_choices() {
-    let h = lane_harness(3);
+    for family in [ModelFamily::Qwen35Dense, ModelFamily::Qwen4Moe] {
+        check_lane_logprobs(lane_harness_family(3, family));
+    }
+}
+
+fn check_lane_logprobs(h: Harness) {
     let tok = Arc::clone(&h.state.models[0].tokenizer);
     let reply = "a</think>\n\nGreedy lane.";
     h.script(reply);
@@ -4605,7 +4699,12 @@ fn logprobs_on_a_qwen_lane_model_work_for_single_and_n_choices() {
 
 #[test]
 fn penalties_logit_bias_and_structured_output_run_through_a_qwen_lane_session() {
-    let h = lane_harness(3);
+    for family in [ModelFamily::Qwen35Dense, ModelFamily::Qwen4Moe] {
+        check_lane_sampling(lane_harness_family(3, family));
+    }
+}
+
+fn check_lane_sampling(h: Harness) {
     h.script("p={presence}</think>\n\nDone.");
     let (status, r) = h.chat(r#","temperature":0.8,"seed":4,"presence_penalty":0.5,"logit_bias":{"7":5}"#);
     assert_eq!(status, 200, "{}", r.dump());
@@ -4621,12 +4720,17 @@ fn penalties_logit_bias_and_structured_output_run_through_a_qwen_lane_session() 
     h.script("</think>\n\n{\"name\": \"Ada\"}");
     let (status, r) = h.chat(&format!(",{PERSON}"));
     assert_ne!(status, 200, "{}", r.dump());
+}
 
-    // Unbacked engine families served in lanes still refuse penalties and structured output
-    let h4 = lane_harness_family(3, ModelFamily::Qwen4Moe);
-    let (status, r) = h4.chat(r#","presence_penalty":0.5"#);
-    assert_eq!(status, 400, "{}", r.dump());
-    assert!(s(&r, &["error", "message"]).contains("--parallel"), "{}", r.dump());
+#[test]
+fn unbacked_lane_sampling_options_are_rejected_before_generation() {
+    let h = lane_harness_family(3, ModelFamily::Gemma4);
+    for extra in [r#","presence_penalty":0.5"#.to_owned(), format!(",{PERSON}")] {
+        let (status, r) = h.chat(&extra);
+        assert_eq!(status, 400, "{}", r.dump());
+        assert!(s(&r, &["error", "message"]).contains("--parallel"), "{}", r.dump());
+    }
+    assert!(h.prompts.lock().unwrap().is_empty());
 }
 
 // ------------------------------------------------------------------------------------------------

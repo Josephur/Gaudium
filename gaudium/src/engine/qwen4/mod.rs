@@ -51,7 +51,7 @@ use crate::live_report::LiveReporter;
 use crate::tree::TreeCost;
 use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::safetensors::SafetensorsStore;
-use crate::sampler::{sample_row, SampleParams};
+use crate::sampler::SampleParams;
 use crate::synapse::device::{CompileSession, HbmArena, HpuDevice, PinnedBuf};
 use crate::synapse::ffi::SynapseApi;
 use crate::synapse::graph::{CompiledRecipe, GraphBuilder, PreparedLaunch};
@@ -66,6 +66,7 @@ pub mod direct;
 mod ple_storage;
 pub mod mtp;
 pub mod packer;
+mod pick;
 mod prof;
 use crate::engine::qwen4_ple_cache::Batch as PleBatch;
 mod readout;
@@ -117,6 +118,18 @@ fn gib(b: u64) -> f64 {
 
 pub(super) fn mib(b: u64) -> f64 {
     b as f64 / (1u64 << 20) as f64
+}
+
+/// Prepare narrow prefill tiles for short prompts and for the widest chunked
+/// bucket a prompt can reach. Drafter slack can make the KV allocation larger
+/// than the prompt limit. Other buckets compile on demand.
+// TODO(rusty-bends-overhaul): both buckets are reachable within max_ctx and bounded by nch.
+fn offcard_tail_buckets(max_ctx: u64, nch: u64) -> (u64, Option<u64>) {
+    use crate::verified::q4_qsa_active_chunks;
+    let first = q4_qsa_active_chunks(1, KV_CHUNK, nch);
+    let end = max_ctx.min(Q4_QSA_CHUNKED_MAX_CHUNKS * KV_CHUNK);
+    let last = q4_qsa_active_chunks(end, KV_CHUNK, nch);
+    (first, (last != first).then_some(last))
 }
 
 /// Splits `n` prompt rows into prefill tiles via `verified::q4_prefill_step`: up to `max_tile`
@@ -205,6 +218,38 @@ fn sample_settings(vocab: u64, params: &GenParams) -> crate::sampler::DevSampleP
         draft_trunc: params.draft_trunc,
     }
     .to_dev(vocab)
+}
+
+/// A decode step is a token-producing launch after the prefill readout. The HTTP
+/// step count and throughput must use the same denominator as the live step feed.
+fn record_decode(report: &mut GenReport, steps: u64, tokens: u64, ms: f64) {
+    report.launches = steps;
+    report.decode_ms = ms;
+    if steps > 0 {
+        report.decode_tok_s = tokens as f64 / (ms / 1000.0).max(1e-9);
+        report.ms_per_step = ms / steps as f64;
+        report.tokens_per_launch = tokens as f64 / steps as f64;
+    }
+}
+
+/// Rank the unmodified vocabulary, resolving equal logits in token order.
+/// The raw card row must be finite before host penalties or grammar masks.
+fn sample_check_top(row: &[u16]) -> Result<(Vec<f32>, Vec<usize>), String> {
+    let logits: Vec<_> = row.iter().map(|&v| crate::fp8::bf16_to_f32(v)).collect();
+    if logits.is_empty() || logits.iter().any(|v| !v.is_finite()) {
+        return Err("qwen4 sample check needs a nonempty finite logits row".into());
+    }
+    let mut order: Vec<usize> = (0..logits.len()).collect();
+    let by_score = |&a: &usize, &b: &usize| {
+        // Signed zeros tie under the Direct host check's strict comparison.
+        logits[b].partial_cmp(&logits[a]).unwrap().then(a.cmp(&b))
+    };
+    if order.len() > 20 {
+        order.select_nth_unstable_by(19, by_score);
+        order.truncate(20);
+    }
+    order.sort_unstable_by(by_score);
+    Ok((logits, order))
 }
 
 /// Both BF16 backends record teacher-forced forks and log probabilities
@@ -2087,6 +2132,32 @@ fn spec_widths(draft_k: &[u64], block: u64) -> Result<Vec<u64>, String> {
 /// on a dense model (each row routes to its own experts), so a narrow width is in the set.
 pub(crate) const Q4_DEFAULT_WIDTHS: [u64; 3] = [1, 3, 7];
 
+fn wave_row_limit(fp8_moe: bool) -> u64 {
+    if fp8_moe {
+        mme_moe::WAVE_FP8_MAX_T
+    } else {
+        mme_moe::WAVE_BF16_MAX_T
+    }
+}
+
+/// A batched DFlash2 verifier also consumes one target row per active
+/// lane. Plan for every lane choosing the widest step at the same time.
+/// Only the automatic ladder may shrink. An explicit width still has to
+/// pass the normal full-model Wave eligibility check.
+pub(crate) fn fit_wave_defaults(
+    widths: &mut Vec<u64>,
+    lanes: usize,
+    fp8_moe: bool,
+    buckets_requested: bool,
+) {
+    if !buckets_requested {
+        return;
+    }
+    // TODO(rusty-bends-overhaul): every mixed batch has sum(k + 1) <= the Wave row cap.
+    let rows_per_lane = wave_row_limit(fp8_moe).checked_div(lanes as u64).unwrap_or(0);
+    widths.retain(|&k| k < rows_per_lane);
+}
+
 /// What a speculative decode did.
 #[derive(Debug, Default)]
 struct SpecRun {
@@ -2147,7 +2218,7 @@ pub struct Qwen4Engine {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     direct_capture: Option<direct::capture::Capture>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    save_prefill: Option<direct::prefix::Archive>,
+    prefill_comparison: Option<direct::prefix::WavePrefill>,
     mme_wave_enabled: bool,
     pub(super) mme_wave: Option<mme_moe::MmeWaveRuntime>,
     /// The step taps of the NIC-core features and the capture (`engine/insight/`), when a feature
@@ -2686,6 +2757,10 @@ impl Qwen4Engine {
             _ => None,
         };
         check_options(cfg)?;
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        if cfg.q4_step_prefill || cfg.q4_save_prefill.is_some() || cfg.q4_resume_prefill.is_some() {
+            return Err("Qwen4 prefill comparisons require Linux x86-64".into());
+        }
         let (mut spec, cfg_text) = load_spec(cfg)?;
         let fp8_act_table = resolve_q4_precision(cfg, &mut spec)?;
         let keep_cal = cfg.fp8_calibrate;
@@ -2854,8 +2929,25 @@ impl Qwen4Engine {
                 .all(|e| kenv.present_elfs.contains_key(*e))
             && kenv.step_glue_hash().is_some();
         let batched_sampled = n_lanes > 1 && have_samp;
+        let buckets_requested = crate::mme::start::started().is_some_and(|s| s.buckets_requested);
         let ks = match (&df2, &mtp_cfg) {
-            (Some(_), _) => spec_widths(cfg.spec.as_ref().map_or(&[][..], |s| &s.draft_k), block)?,
+            (Some(_), _) => {
+                let requested = cfg.spec.as_ref().map_or(&[][..], |s| &s.draft_k);
+                let mut widths = spec_widths(requested, block)?;
+                if requested.is_empty() {
+                    let before = widths.len();
+                    fit_wave_defaults(&mut widths, n_lanes, spec.has_fp8_moe(), buckets_requested);
+                    if widths.is_empty() {
+                        return Err(format!("no Qwen4 DFlash2 verify width fits {n_lanes} Wave lanes"));
+                    }
+                    if widths.len() != before {
+                        eprintln!(
+                            "[gaudium] qwen4: Wave row budget for {n_lanes} lanes selects DFlash2 widths {widths:?}"
+                        );
+                    }
+                }
+                widths
+            }
             (_, Some(m)) => m.widths.clone(),
             (None, None) => Vec::new(),
         };
@@ -2870,9 +2962,14 @@ impl Qwen4Engine {
             && mme_moe::mme_wave_model_eligible(&spec, true, keep_cal, max_decode_t);
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let direct_capture = direct::capture::Capture::request(cfg, &spec, mme_wave, run)?;
-        if crate::mme::start::started().is_some_and(|s| s.buckets_requested)
-            && (!mme_wave || !mme_moe::v2_model(&spec))
-        {
+        if buckets_requested && (!mme_wave || !mme_moe::v2_model(&spec)) {
+            let cap = wave_row_limit(spec.has_fp8_moe());
+            if max_decode_t > cap {
+                return Err(format!(
+                    "--mme-buckets-v2 needs {max_decode_t} verify rows for {n_lanes} lanes with \
+                     {max_verify_rows} rows each, above the Wave limit of {cap}. Reduce --parallel or --draft-k."
+                ));
+            }
             return Err("--mme-buckets-v2 requires Qwen4-35B-A3B with eligible Wave MME kernels".into());
         }
         if crate::mme::start::started().is_some() && !mme_wave {
@@ -2971,6 +3068,14 @@ impl Qwen4Engine {
                 Some(capture) => capture.expose(tapped),
                 None => tapped,
             };
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            let tapped = if cfg.q4_step_prefill {
+                let mut names = tapped;
+                names.push(direct::prefix::RESIDUAL.to_owned());
+                names
+            } else {
+                tapped
+            };
             let mut g = Q4LoadGraphs::build(
                 &spec,
                 &ple_layers,
@@ -3000,7 +3105,10 @@ impl Qwen4Engine {
         };
         let (mut built, mut tap_lens) = build_graphs(tap_want.as_ref())?;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        let save_prefill = if let Some(dir) = &cfg.q4_save_prefill {
+        let prefill_comparison = if cfg.q4_step_prefill
+            || cfg.q4_save_prefill.is_some()
+            || cfg.q4_resume_prefill.is_some()
+        {
             if !direct::capture::Capture::supported(cfg, &spec, mme_wave, run)
                 || cfg.max_ctx != KV_CHUNK
                 || spec.fp8_weights
@@ -3009,12 +3117,10 @@ impl Qwen4Engine {
                 || cfg.fp8_calibrate
                 || tap_want.is_some()
             {
-                return Err("--q4-save-prefill needs one unmodified BF16 Qwen4-35B-A3B Wave MME lane, K=0, context 4096 and no other captures".into());
+                return Err("prefill comparisons need one unmodified BF16 Qwen4-35B-A3B Wave MME lane, K=0, context 4096 and no other captures".into());
             }
-            Some(
-                direct::prefix::Archive::open(dir, &cfg.model_dir, &built.step_g, true)
-                    .map_err(|e| format!("create local prefill archive: {e}"))?,
-            )
+            Some(direct::prefix::WavePrefill::open(cfg, &built.step_g, &built.plan)
+                .map_err(|e| format!("prepare Wave prefill comparison: {e}"))?)
         } else {
             None
         };
@@ -3266,34 +3372,34 @@ impl Qwen4Engine {
             }
         }
         if plan_only {
-            // Warm the remaining active-chunk buckets of the primary prefill tile so long prompts
-            // hit the recipe cache across every `q4_qsa_bucket` rung (1, 2, 4, 8, nch).
+            let compile_qsa = |t, bkt| {
+                // Size sub-tiles from the planned C = nch graph, as in `ensure_qsa_bucket`.
+                let gb = build_q4_prefill_qsa_layer_graph_mode(
+                    &spec,
+                    t,
+                    bkt * KV_CHUNK,
+                    bkt,
+                    q4_active_ctx(nch, lmax),
+                    keep_cal,
+                    mme_wave,
+                    &elf_hashes,
+                );
+                compile(&gb, &format!("full-attention layer T={t} C{bkt}"))
+            };
+            // The widest tile covers every active-chunk bucket.
             for bkt in [2u64, 8u64] {
                 if bkt <= nch && !full_tile.qsa.contains_key(&bkt) {
-                    // sub-tiles sized from the planned C = nch graph, as `ensure_qsa_bucket` builds it
-                    let gb = build_q4_prefill_qsa_layer_graph_mode(
-                        &spec,
-                        prefill_tile,
-                        bkt * KV_CHUNK,
-                        bkt,
-                        q4_active_ctx(nch, lmax),
-                        keep_cal,
-                        mme_wave,
-                        &elf_hashes,
-                    );
-                    let r = compile(&gb, &format!("full-attention layer C{bkt}"))?;
-                    max_ws = max_ws.max(r.ws_size);
+                    max_ws = max_ws.max(compile_qsa(prefill_tile, bkt)?.ws_size);
                 }
             }
-            // the narrower tiles a prompt tail runs, so a later load finds every recipe cached
-            let qsa_nch_init = nch.min(Q4_QSA_CHUNKED_MAX_CHUNKS);
+            let (first, extra) = offcard_tail_buckets(max_ctx, nch);
             for &t in Q4_TILE_LADDER.iter().filter(|&&t| t < prefill_tile) {
                 let r = TileGraphs::build_mode(
                     &spec,
                     t,
                     lmax,
                     nch,
-                    qsa_nch_init,
+                    first,
                     !ple_layers.is_empty(),
                     df2.is_some(),
                     mtp_cfg.is_some() || mtp_gate,
@@ -3304,6 +3410,9 @@ impl Qwen4Engine {
                 )
                 .compile(&api, &cache, &driver_version, cfg.verbose || plan_only)?;
                 max_ws = max_ws.max(r.max_ws());
+                if let Some(bkt) = extra {
+                    max_ws = max_ws.max(compile_qsa(t, bkt)?.ws_size);
+                }
                 if let Some(d) = df2.as_ref() {
                     let ctx = dflash2::build_ctx_graph(&spec, &d.cfg, t, lmax, &elf_hashes)
                         .compile(Arc::clone(&api), &cache, &driver_version)
@@ -4011,23 +4120,6 @@ impl Qwen4Engine {
         let mut tiles = HashMap::new();
         tiles.insert(prefill_tile, full_tile);
         let hbm_bytes = mem_report.totals();
-        if cfg.verbose {
-            let prec_desc = if spec.fp8_weights {
-                "FP8"
-            } else if spec.fp8_moe_experts {
-                "HYBRID-MOE-FP8"
-            } else {
-                "BF16"
-            };
-            eprintln!(
-                "[gaudium] Qwen4Engine ready in {:.1}s: {prec_desc} ({}) {} layers ({} full attention), PLE layers {:?}, max_ctx={max_ctx}, prefill tile {prefill_tile}",
-                t_start.elapsed().as_secs_f64(),
-                if spec.moe_routed { "routed MoE" } else { "dense MoE" },
-                spec.n_layers,
-                layers_of(&spec, &ple_layers, LayerSet::Full).len(),
-                ple_layers
-            );
-        }
         // the dashboard's byte models of every decode launch and prefill tile, built now rather
         // than inside the first request's timed launches, where they would also inflate the
         // first timings of each verify width (nothing when the live record is off)
@@ -4125,8 +4217,7 @@ impl Qwen4Engine {
             None => None,
         };
         let vocab = spec.vocab;
-        live.set_phase("idle", "ready");
-        Ok(Q4Done::Engine(Box::new(Self {
+        let mut engine = Box::new(Self {
             insight: insight_rt,
             breaker: None,
             tap_kv_bytes,
@@ -4162,13 +4253,33 @@ impl Qwen4Engine {
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             direct_capture,
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-            save_prefill,
+            prefill_comparison,
             mme_wave_enabled: mme_wave,
             mme_wave: mme_wave_rt,
             _arenas: arenas,
             dev: dev_slot.take().expect("device opened"),
             api,
-        })))
+        });
+        lanes::prepare_pairs(&mut engine)?;
+        if cfg.verbose {
+            let prec_desc = if engine.spec.fp8_weights {
+                "FP8"
+            } else if engine.spec.fp8_moe_experts {
+                "HYBRID-MOE-FP8"
+            } else {
+                "BF16"
+            };
+            eprintln!(
+                "[gaudium] Qwen4Engine ready in {:.1}s: {prec_desc} ({}) {} layers ({} full attention), PLE layers {:?}, max_ctx={max_ctx}, prefill tile {prefill_tile}",
+                t_start.elapsed().as_secs_f64(),
+                if engine.spec.moe_routed { "routed MoE" } else { "dense MoE" },
+                engine.spec.n_layers,
+                layers_of(&engine.spec, &engine.ple_layers, LayerSet::Full).len(),
+                engine.ple_layers
+            );
+        }
+        engine.live.set_phase("idle", "ready");
+        Ok(Q4Done::Engine(engine))
     }
 
     pub(super) fn is_poisoned(&self) -> bool {
@@ -4550,30 +4661,34 @@ impl Qwen4Engine {
         sample_settings(self.vocab, params)
     }
 
-    /// The token after the row whose logits the last launch wrote: the device argmax, or a host
-    /// sample of the logits at sequence position `seq_pos`. Also returns the logits row when it
-    /// was read.
-    pub(super) fn pick(
+    fn card_argmax(&mut self) -> Result<i32, String> {
+        let a = self.addrs.scratch("tokens")?;
+        self.dev
+            .copy_d2h_pinned_sync(a, &mut self.stage_io, 4)
+            .map_err(|e| format!("read token D2H: {e}"))?;
+        let s = self.stage_io.as_slice();
+        Ok(i32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
+    /// Select from the last completed row using device argmax or the request's host
+    /// sampler. Return the adjusted row when the host reads it.
+    fn pick(
         &mut self,
         params: &GenParams,
         seq_pos: u64,
+        picker: &mut pick::Picker,
     ) -> Result<(i32, Option<Vec<u16>>), String> {
-        if params.temperature <= 0.0 {
-            let a = self.addrs.scratch("tokens")?;
-            self.dev
-                .copy_d2h_pinned_sync(a, &mut self.stage_io, 4)
-                .map_err(|e| format!("read token D2H: {e}"))?;
-            let s = self.stage_io.as_slice();
-            return Ok((i32::from_le_bytes([s[0], s[1], s[2], s[3]]), None));
+        if params.temperature <= 0.0 && !params.host_picked() {
+            return Ok((self.card_argmax()?, None));
         }
-        let bf16 = self.logits_row()?;
+        let mut bf16 = self.logits_row()?;
         // `--circuit-breaker`: every logits row the host reads is checked
         crate::circuit_breaker::check_row(self.breaker.as_deref(), &bf16, seq_pos)?;
-        let dev_sp = self.dev_params(params);
-        let token = sample_row(&bf16, &dev_sp, 0, seq_pos as u32, true).token as i32;
         if params.sample_check {
-            self.check_row(&bf16, params.temperature)?;
+            let card = self.card_argmax()?;
+            self.check_row(&bf16, card, params.temperature)?;
         }
+        let token = picker.pick(params, &mut bf16, seq_pos)?;
         Ok((token, Some(bf16)))
     }
 
@@ -4596,11 +4711,19 @@ impl Qwen4Engine {
         // `--verbose` under teacher forcing prints every position's top logits, for comparing a
         // forced run with a reference position by position
         let trace = self.verbose && forced.is_some();
-        let need_row =
-            trace || params.logprobs.is_some() || forced.is_some_and(|f| f != engine_tok);
+        let need_row = params.sample_check
+            || trace
+            || params.logprobs.is_some()
+            || forced.is_some_and(|f| f != engine_tok);
         if need_row && row.is_none() {
             let r = self.logits_row()?;
             crate::circuit_breaker::check_row(self.breaker.as_deref(), &r, gen_pos as u64)?;
+            // Greedy K=0 normally transfers just the device prediction.
+            // Verify that ID before teacher forcing can replace it. A host
+            // pick already checked the original row before modifying it.
+            if params.sample_check {
+                self.check_row(&r, engine_tok, params.temperature)?;
+            }
             row = Some(r);
         }
         Ok(record_pick(
@@ -4614,24 +4737,10 @@ impl Qwen4Engine {
         ))
     }
 
-    /// `--sample-check` on a sampled row: the card's argmax of the row against the host's argmax
-    /// of the logits read back (they must agree, or the host samples from other logits than the
-    /// card computed), and with `--verbose` the shape of the first rows' distribution.
-    fn check_row(&mut self, bf16: &[u16], temperature: f32) -> Result<(), String> {
-        let logits: Vec<f32> = bf16.iter().map(|&b| crate::fp8::bf16_to_f32(b)).collect();
-        let mut order: Vec<usize> = (0..logits.len()).collect();
-        let k = 20.min(order.len());
-        order.select_nth_unstable_by(k.saturating_sub(1), |&a, &b| {
-            logits[b].total_cmp(&logits[a]).then(a.cmp(&b))
-        });
-        order.truncate(k);
-        order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]).then(a.cmp(&b)));
-        let a = self.addrs.scratch("tokens")?;
-        self.dev
-            .copy_d2h_pinned_sync(a, &mut self.stage_io, 4)
-            .map_err(|e| format!("read token D2H: {e}"))?;
-        let s = self.stage_io.as_slice();
-        let card = i32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+    /// Check the device argmax against the unmodified row, before sampling
+    /// or teacher forcing. Verbose runs also show the first distributions.
+    fn check_row(&mut self, bf16: &[u16], card: i32, temperature: f32) -> Result<(), String> {
+        let (logits, order) = sample_check_top(bf16)?;
         self.check.0 += 1;
         if order.first().map(|&i| i as i32) != Some(card) {
             self.check.1 += 1;
@@ -5110,6 +5219,73 @@ impl Qwen4Engine {
         res
     }
 
+    /// A diagnostic reference with the same one-token graph at every prompt
+    /// position as at decode. The last launch already produced the prediction.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn prefill_steps(
+        &mut self,
+        prompt: &[i32],
+        ctx: &mut Option<PleContext>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(bool, f64, u64, bool, u64), String> {
+        if prompt.is_empty() || prompt.len() as u64 > self.max_ctx || self.mme_wave.is_none() {
+            return Err("invalid Wave step prefill request".into());
+        }
+        let residual = self.addrs.scratch(direct::prefix::RESIDUAL)?;
+        self.sync()?;
+        let mut parity = false;
+        let mut done = 0;
+        // TODO(rusty-bends-overhaul): Each completed prompt row advances
+        // PLE and state parity once. Drain before reusing staging or exiting.
+        for token in prompt.chunks_exact(1) {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                break;
+            }
+            let rows = match (&mut self.ple, ctx.as_mut()) {
+                (Some(p), Some(history)) => {
+                    let rows = p.prepare_rows(&[(token, history)])?;
+                    history.advance(token);
+                    rows
+                }
+                (None, None) => Vec::new(),
+                _ => return Err("inconsistent Wave step prefill history".into()),
+            };
+            self.upload_step_inputs_prefetched(token, done, &[], &rows)?;
+            if let Some(p) = self.prof.as_mut() {
+                p.before_launch(&self.dev, done, true)?;
+            }
+            self.launch_k0(parity)?;
+            self.sync()?;
+            parity = crate::verified::q4_next_parity(parity);
+            done += 1;
+            self.live.prefill_tile(done, 1, readout::step_key(1, false), || {
+                readout::step(&self.spec, self.lmax, self.nch)
+            });
+        }
+        self.disarm_mme_wave()?;
+        if let Some(p) = self.prof.as_mut() {
+            p.end_phase(&self.dev, done, true)?;
+        }
+        if self.verbose {
+            eprintln!("[gaudium] qwen4 step prefill: {done} prompt rows, {done} K=0 launches");
+        }
+        Ok((parity, 0., done, done != prompt.len() as u64, residual))
+    }
+
+    fn launch_k0(&mut self, parity: bool) -> Result<(), String> {
+        if let Some(mme_rt) = self.mme_wave.as_mut() {
+            mme_rt.arm_monolithic(
+                &self.dev,
+                &self.decode_step,
+                1,
+                self.spec.experts_per_tok,
+            )?;
+        }
+        self.decode_step
+            .launch_prepared(&self.dev, &self.decode_launches[usize::from(parity)])
+            .map_err(|e| format!("launch {}: {e}", self.decode_step.name))
+    }
+
     fn prefill_inner(
         &mut self,
         prompt: &[i32],
@@ -5118,7 +5294,37 @@ impl Qwen4Engine {
         drafter: bool,
         vis_layout: Option<&crate::vision::PromptLayout>,
     ) -> Result<(bool, f64, u64, bool, u64), String> {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if matches!(&self.prefill_comparison, Some(direct::prefix::WavePrefill::Steps(_))) {
+            if drafter || vis_layout.is_some() {
+                return Err("Wave step prefill requires K=0 text".into());
+            }
+            return self.prefill_steps(prompt, ctx, cancel);
+        }
         let mut st = self.prefill_begin(prompt.len(), drafter)?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(direct::prefix::WavePrefill::Resume(archive)) = &self.prefill_comparison {
+            if drafter || vis_layout.is_some() {
+                return Err("cannot restore non-text or speculative prompt state".into());
+            }
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                self.sync()?;
+                return Ok((false, 0., 0, true, 0));
+            }
+            // TODO(rusty-bends-overhaul): The archived state is logical.
+            // Bind every input on the same side used by the next decode.
+            st.parity = prompt.len() % 2 == 1;
+            st.tiles.clear();
+            st.pos = prompt.len();
+            let last = archive
+                .restore_wave(self, prompt, st.parity)
+                .map_err(|e| format!("restore Wave prefill: {e}"))?;
+            st.last = (last, 1);
+            if let Some(history) = ctx {
+                history.advance(prompt);
+            }
+            self.live.set_cached(prompt.len() as u64);
+        }
         while st.tiles_left() > 0 {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 self.sync()?;
@@ -5316,7 +5522,17 @@ impl Qwen4Engine {
             let (k, rows) = (ks[w], ks[w] as usize + 1);
             // the step's inputs: ids, cursor, the checkpoint row to resume from, PLE rows (the
             // n-gram context moves only past the rows the verify keeps)
-            self.enqueue_verify_inputs(&ids[..rows], cursor, a_in, ctx.as_ref())?;
+            let inputs = &ids[..rows];
+            if let Some(tap) = &params.ghost {
+                // The preceding step has drained and reported. Give the writer a copy
+                // before queueing any work, so a disconnect here can end the request.
+                tap.preview_inputs(inputs, budget.remaining());
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    run.stopped_by_cancel = true;
+                    break;
+                }
+            }
+            self.enqueue_verify_inputs(inputs, cursor, a_in, ctx.as_ref())?;
             if let Some(p) = self.prof.as_mut() {
                 p.before_launch(&self.dev, run.steps, false)?;
             }
@@ -5564,7 +5780,7 @@ impl Qwen4Engine {
         let use_spec = crate::verified::q4_spec_path(
             crate::verified::spec_request_runs_drafter(
                 self.spec_rt.as_ref().is_some_and(|s| s.on),
-                params.non_speculative,
+                params.non_speculative || params.host_picked(),
             ) && crate::circuit_breaker::fast_paths_kept(),
             params.temperature <= 0.0,
             params.logprobs.is_some(),
@@ -5643,9 +5859,6 @@ impl Qwen4Engine {
                 self.vocab
             ));
         }
-        if !crate::verified::pen_path_allowed(params.host_picked(), false) {
-            return Err("sampling penalties, logit_bias and structured output are not applied by the Qwen4-MoE engine yet".into());
-        }
         if let Some(&bad) = params
             .force_tokens
             .iter()
@@ -5696,7 +5909,7 @@ impl Qwen4Engine {
                 ..GenReport::default()
             });
         }
-        let (mut parity, tile_compile_ms, mut launches, cancelled, r_last) =
+        let (mut parity, tile_compile_ms, _prefill_launches, cancelled, r_last) =
             self.prefill(prompt_ids, &mut ctx, cancel, use_spec, vis_layout.as_ref())?;
         let compile_ms = vis_compile_ms + tile_compile_ms;
         let mut report = GenReport {
@@ -5707,11 +5920,10 @@ impl Qwen4Engine {
         };
         if cancelled {
             report.stopped_by_cancel = true;
-            report.launches = launches;
             return Ok(report);
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        if let Some(archive) = &self.save_prefill {
+        if let Some(archive) = self.prefill_comparison.as_ref().and_then(|p| p.writer()) {
             if vis_layout.is_some() || use_spec {
                 return Err("cannot export non-text or speculative prompt state".into());
             }
@@ -5720,21 +5932,28 @@ impl Qwen4Engine {
                 .map_err(|e| format!("save local prefill: {e}"))?;
         }
         let prompt_len = prompt_ids.len() as u64;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if matches!(&self.prefill_comparison, Some(direct::prefix::WavePrefill::Resume(_))) {
+            report.method.push_str(" (restored prefill)");
+            report.prefix_common = prompt_len;
+            report.reused_tokens = prompt_len;
+        }
         // the prompt's keys are in: the radar may summarise them
         insight::prefill_rows(self, insight::stream_lane(self), prompt_len);
         let mut forks = Vec::new();
+        let mut picker = pick::Picker::begin(params, prompt_ids.len());
         // a request with no tokens to emit (max_new 0) stops after the prefill
         let first = match budget.remaining() {
             0 => None,
             _ => {
-                let picked = self.pick(params, prompt_len - 1)?;
+                let picked = self.pick(params, prompt_len - 1, &mut picker)?;
                 Some(self.emit(params, 0, picked, &mut forks)?)
             }
         };
         let ttft_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
         let pf_ms = (ttft_ms - compile_ms).max(1e-9);
         report.ttft_ms = ttft_ms;
-        report.prefill_tok_s = prompt_len as f64 / (pf_ms / 1000.0);
+        report.prefill_tok_s = (prompt_len - report.reused_tokens) as f64 / (pf_ms / 1000.0);
 
         let mut generated = Vec::with_capacity(budget.max_new() as usize);
         let mut stopped_by_eos = false;
@@ -5771,7 +5990,6 @@ impl Qwen4Engine {
                 },
             )?;
             steps = run.steps;
-            launches += run.steps + 1;
             emitted_tokens = generated.len() as u64 - 1;
             stopped_by_eos = run.stopped_by_eos;
             stopped_by_cancel = run.stopped_by_cancel;
@@ -5797,9 +6015,10 @@ impl Qwen4Engine {
                 eprintln!("[gaudium] qwen4 {method} widths: {}", used.join(", "));
             }
         }
-        let fast_greedy_tok = (params.temperature <= 0.0 && params.logprobs.is_none())
-            .then(|| self.addrs.scratch("tokens"))
-            .transpose()?;
+        let fast_greedy_tok =
+            (params.temperature <= 0.0 && params.logprobs.is_none() && !params.host_picked())
+                .then(|| self.addrs.scratch("tokens"))
+                .transpose()?;
         let dec_ids_addr = self.addrs.scratch("ids")?;
         let dec_cur_addr = self.addrs.scratch("cursor")?;
         let dec_ple_addrs: Vec<u64> = match &self.ple {
@@ -5862,17 +6081,7 @@ impl Qwen4Engine {
             });
             // [taps] counted before it is submitted
             let tap_launch = insight::launch(self, parity);
-            if let Some(mme_rt) = self.mme_wave.as_mut() {
-                mme_rt.arm_monolithic(
-                    &self.dev,
-                    &self.decode_step,
-                    1,
-                    self.spec.experts_per_tok,
-                )?;
-            }
-            self.decode_step
-                .launch_prepared(&self.dev, &self.decode_launches[usize::from(parity)])
-                .map_err(|e| format!("launch {}: {e}", self.decode_step.name))?;
+            self.launch_k0(parity)?;
             if let Some(tok_addr) = fast_greedy_tok {
                 self.dev
                     .enqueue_d2h_compute(tok_addr, 4, &mut self.stage_io, 0)
@@ -5881,19 +6090,18 @@ impl Qwen4Engine {
             self.live.launch_submitted();
             self.sync()?;
             parity = crate::verified::q4_next_parity(parity);
-            launches += 1;
             steps += 1;
             // after a circuit breaker's nudge the host samples the row, hotter
             let nudges = self.breaker.as_ref().map_or(0, |b| b.nudges());
             let picked = if nudges > 0 {
                 let mut p = params.clone();
                 p.temperature = crate::circuit_breaker::nudged(p.temperature, 1.0, nudges).0;
-                self.pick(&p, cursor)?
+                self.pick(&p, cursor, &mut picker)?
             } else if fast_greedy_tok.is_some() {
                 let s = self.stage_io.as_slice();
                 (i32::from_le_bytes([s[0], s[1], s[2], s[3]]), None)
             } else {
-                self.pick(params, cursor)?
+                self.pick(params, cursor, &mut picker)?
             };
             let next = self.emit(params, generated.len(), picked, &mut forks)?;
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -5925,13 +6133,7 @@ impl Qwen4Engine {
             p.end_phase(&self.dev, steps, false)?;
         }
         let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
-        report.decode_ms = decode_ms;
-        if steps > 0 {
-            report.decode_tok_s = emitted_tokens as f64 / (decode_ms / 1000.0).max(1e-9);
-            report.ms_per_step = decode_ms / steps as f64;
-            report.tokens_per_launch = emitted_tokens as f64 / steps as f64;
-        }
-        report.launches = launches;
+        record_decode(&mut report, steps, emitted_tokens, decode_ms);
         report.stopped_by_eos = stopped_by_eos;
         report.stopped_by_cancel = stopped_by_cancel;
         report.generated_tokens = generated;
@@ -5974,6 +6176,10 @@ impl Qwen4Engine {
 }
 
 impl GenEngine for Qwen4Engine {
+    fn media_device_id(&self) -> Option<u32> {
+        Some(self.dev.device_id())
+    }
+
     fn decode_recipes(&self) -> Vec<super::DecodeRecipe> {
         Qwen4Engine::decode_recipes(self)
     }
@@ -6074,6 +6280,39 @@ mod tests {
     };
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn sample_check_uses_the_first_maximum_and_rejects_bad_rows() {
+        assert_eq!(sample_check_top(&[0x8000, 0]).unwrap().1, [0, 1]);
+        let mut row = [0x3f80; 25];
+        row[23] = 0x4000;
+        row[24] = 0x4000;
+        let (_, order) = sample_check_top(&row).unwrap();
+        assert_eq!(order, [23, 24].into_iter().chain(0..18).collect::<Vec<_>>());
+        for invalid in [0x7f80, 0xff80, 0x7fc1] {
+            assert!(sample_check_top(&[0, invalid]).is_err());
+        }
+        assert!(sample_check_top(&[]).is_err());
+    }
+
+    #[test]
+    fn decode_report_counts_only_steps_after_the_first_token() {
+        for (steps, tokens) in [(0, 0), (95, 95), (32, 95)] {
+            let mut report = GenReport {
+                prompt_tokens: 1519,
+                ..GenReport::default()
+            };
+            record_decode(&mut report, steps, tokens, 500.0);
+            assert_eq!(report.launches, steps);
+            assert_eq!(report.decode_tok_s, tokens as f64 * 2.0);
+            assert_eq!(report.tokens_per_launch, tokens as f64 / steps.max(1) as f64);
+            if steps == 0 {
+                assert_eq!(report.ms_per_step, 0.0);
+            } else {
+                assert_eq!(report.ms_per_step, 500.0 / steps as f64);
+            }
+        }
+    }
 
     #[test]
     fn forced_pick_keeps_the_engine_prediction_and_scores_the_emitted_id() {
@@ -6193,6 +6432,79 @@ mod tests {
         // today's ladder: 100 rows run as 64 + 32 + 4
         assert_eq!(decompose_prefill_tiles(100, 64).unwrap(), vec![64, 32, 4]);
         assert_eq!(decompose_prefill_tiles(7, 64).unwrap(), vec![4, 1, 1, 1]);
+    }
+
+    #[test]
+    fn offcard_tail_buckets_follow_prompt_lengths_even_with_drafter_slack() {
+        use crate::verified::q4_qsa_active_chunks as active;
+        for chunks in 1..=64 {
+            for nch in [chunks, chunks + 1] {
+                let (first, extra) = offcard_tail_buckets(chunks * KV_CHUNK, nch);
+                assert_eq!(first, 1);
+                let reachable = (1..=chunks)
+                    .map(|c| active(c * KV_CHUNK, KV_CHUNK, nch))
+                    .filter(|&n| n <= Q4_QSA_CHUNKED_MAX_CHUNKS);
+                assert_eq!(extra.unwrap_or(first), reachable.max().unwrap());
+                assert_ne!(extra, Some(first));
+            }
+        }
+        assert_eq!(offcard_tail_buckets(KV_CHUNK, 2), (1, None));
+        assert_eq!(offcard_tail_buckets(2 * KV_CHUNK, 3), (1, Some(2)));
+        assert_eq!(offcard_tail_buckets(62 * KV_CHUNK, 63), (1, Some(4)));
+    }
+
+    /// A one-chunk prompt with MTP has two chunks of positions. Its cache
+    /// entries must match the graphs that `ensure_tile` builds on demand.
+    #[test]
+    fn offcard_narrow_tiles_match_the_recipe_a_first_chunk_tail_launches() {
+        let spec = spec_35b();
+        let (max_ctx, lmax, nch) = (KV_CHUNK, 2 * KV_CHUNK, 2u64);
+        let init = nch.min(Q4_QSA_CHUNKED_MAX_CHUNKS);
+        let (first, extra) = offcard_tail_buckets(max_ctx, nch);
+        assert_eq!((first, extra), (1, None));
+        let tile = |t: u64, qsa_nch: u64| {
+            TileGraphs::build_mode(
+                &spec,
+                t,
+                lmax,
+                nch,
+                qsa_nch,
+                true,
+                false,
+                true,
+                false,
+                false,
+                true,
+                &[],
+            )
+        };
+        for &t in Q4_TILE_LADDER.iter().filter(|&&t| t < Q4_MAX_PREFILL_TILE) {
+            let built = tile(t, first);
+            for end in [t, KV_CHUNK] {
+                let run = tile(t, crate::verified::q4_qsa_active_chunks(end, KV_CHUNK, nch));
+                assert_eq!(
+                    built.qsa.recipe_name(),
+                    run.qsa.recipe_name(),
+                    "T={t} end={end}"
+                );
+                assert_eq!(
+                    built.qsa.fingerprint("1.24.2"),
+                    run.qsa.fingerprint("1.24.2"),
+                    "T={t} end={end}"
+                );
+            }
+            // what the build compiled before: the load's initial bucket, which no prompt of this
+            // context runs a narrower tile at
+            assert_ne!(
+                built.qsa.recipe_name(),
+                tile(t, init).qsa.recipe_name(),
+                "T={t}"
+            );
+        }
+        let name = |t: u64| tile(t, first).qsa.recipe_name().to_owned();
+        assert_eq!(name(1), "g_q4_pf_qsa_qchk_T1_C1_mmew");
+        assert_eq!(name(32), "g_q4_pf_qsa_qchk_T32_C1_mmew");
+        assert_eq!(name(128), "g_q4_pf_qsa_qchk_T128_C1");
     }
 
     /// End of the step-input layout `upload_step_inputs_*` writes: each piece starts on an
@@ -6747,6 +7059,36 @@ mod tests {
         assert!(spec_widths(&[8], 8).is_err());
         assert!(spec_widths(&[0, 3], 8).is_err());
         assert!(spec_widths(&[], 1).is_err());
+    }
+
+    #[test]
+    fn wave_dflash_defaults_fit_every_active_lane_and_the_block() {
+        for lanes in 1..=crate::engine::MAX_LANES as usize {
+            for block in [2, 4, 8, 16] {
+                for (fp8, buckets) in [(false, false), (true, true), (false, true)] {
+                    let mut ks = spec_widths(&[], block).unwrap();
+                    fit_wave_defaults(&mut ks, lanes, fp8, buckets);
+                    let mut expected = spec_widths(&[], block).unwrap();
+                    if buckets && !fp8 && lanes > 8 {
+                        expected.retain(|&k| k != 7);
+                    }
+                    assert_eq!(ks, expected, "block {block}, lanes {lanes}, FP8 {fp8}");
+                    if buckets {
+                        let mut spec = spec_35b();
+                        spec.fp8_weights = fp8;
+                        let rows = lanes as u64 * (*ks.last().unwrap() + 1);
+                        assert!(rows <= wave_row_limit(fp8));
+                        assert!(mme_moe::mme_wave_model_eligible(&spec, true, false, rows));
+                        assert!(mme_moe::wave_geometry(spec.experts_per_tok, rows, spec.n_experts).is_some());
+                    }
+                }
+            }
+        }
+        for invalid in [0, usize::MAX] {
+            let mut ks = Q4_DEFAULT_WIDTHS.to_vec();
+            fit_wave_defaults(&mut ks, invalid, false, true);
+            assert!(ks.is_empty());
+        }
     }
 
     #[test]

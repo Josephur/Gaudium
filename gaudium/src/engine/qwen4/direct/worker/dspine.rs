@@ -1,0 +1,772 @@
+//! One socket exchange per committed DSpine block. The parent owns the
+//! sampler, grammar, log-probability sinks and the queue grant. The child
+//! owns the host vision tower, all SCAL memory and the NIC completion rings.
+use super::*;
+use crate::{
+    engine::{
+        fp8_graph::WeightPrecision,
+        insight::direct::DirectPlan,
+        qwen3::{
+            self, direct as ds,
+            spec::{readout::SpecInfo, SpecConfig, SpecMethod},
+        },
+    },
+    synapse::ffi::SynDataType,
+    vision::{PreparedImage, VisionReport, VisionSpec},
+};
+use std::{collections::VecDeque, path::PathBuf};
+
+const MAX_CTX: usize = 4096;
+const MAX_WIDTH: usize = 16;
+const BLOCK: u8 = 17;
+const END: u8 = 18;
+const PREVIEW: u8 = 19;
+
+pub(super) struct Client {
+    fp8: bool,
+    widths: Vec<u64>,
+    draft: PathBuf,
+    pub(super) vision: Option<VisionSpec>,
+    pending: Vec<PreparedImage>,
+    pub(super) last: Option<VisionReport>,
+}
+
+pub(crate) fn preflight_dspine(h6: &Path, profile: &Path) -> Result<(), String> {
+    coefficients(h6)?;
+    ds::preflight(profile)
+}
+
+pub(crate) fn start_dspine(
+    cfg: &EngineConfig,
+    h6: &Path,
+    profile: &Path,
+    lease: Option<(&str, &Path)>,
+    images: bool,
+) -> Result<Box<dyn GenEngine>, String> {
+    preflight_dspine(h6, profile)?;
+    let (draft, widths, model, _) = ds::descriptor(cfg)?;
+    let vision = images
+        .then(|| VisionSpec::from_model_dir(&cfg.model_dir))
+        .transpose()?;
+    let plan = DirectPlan::new(
+        qwen3::tap_model(&model, cfg.kv_dtype),
+        cfg.max_ctx,
+        1,
+        cfg.probes_file.as_deref(),
+    )?
+    .ok_or("a Direct DSpine alias needs active Radar or Mind Reader")?;
+    let taps = (plan.names().query.is_some(), plan.names().hidden.is_some());
+    let expected = ds::serving_plan(cfg, true)?;
+    let client = Client {
+        fp8: model.fp8_weights,
+        widths,
+        draft: draft.to_owned(),
+        vision,
+        pending: vec![],
+        last: None,
+    };
+    let worker = spawn(cfg, model, h6, profile, lease, taps, Some(client))?;
+    if !expected.matches_plan(worker.total()?) || worker.ledger != expected.totals() {
+        return Err("Direct DSpine worker memory disagrees with preflight".into());
+    }
+    expected.log_plan();
+    expected.publish_live(&worker.live);
+    Ok(Box::new(worker))
+}
+
+impl Client {
+    pub(super) fn open(&self, w: &mut Link, cfg: &EngineConfig) -> io::Result<()> {
+        w.path(&self.draft)?;
+        w.tag(self.fp8 as u8)?;
+        for path in [&cfg.fp8_act, &cfg.fp8_cache, &cfg.cache_dir] {
+            w.tag(path.is_some() as u8)?;
+            if let Some(p) = path {
+                w.path(p)?
+            }
+        }
+        w.tag(cfg.no_cache as u8)?;
+        w.tag(self.vision.is_some() as u8)?;
+        w.send(cfg.vision_host_budget_bytes)?;
+        w.ids(&self.widths.iter().map(|&x| x as i32).collect::<Vec<_>>())
+    }
+    pub(super) fn spec_info(&self) -> SpecInfo {
+        SpecInfo {
+            method: "dspine",
+            draft_k: self.widths.clone(),
+            samples: true,
+            tree: None,
+            drafter_matrix: Some(if self.fp8 {
+                SynDataType::Fp8_143
+            } else {
+                SynDataType::Bf16
+            }),
+        }
+    }
+    pub(super) fn set_images(&mut self, images: Vec<PreparedImage>) -> Result<(), String> {
+        self.pending.clear();
+        if !images.is_empty() {
+            let vs = self.vision.as_ref().ok_or("Direct vision disabled")?;
+            let mut remaining = MAX_CTX;
+            for im in &images {
+                let size = checked_image(vs, im, &mut remaining).map_err(|e| e.to_string())?;
+                if size != im.pixels.len() {
+                    return Err("incomplete Direct image".into());
+                }
+            }
+        }
+        self.pending = images;
+        Ok(())
+    }
+}
+
+pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<bool> {
+    let draft_model = w.recv_path()?;
+    cfg.precision = if w.flag()? {
+        WeightPrecision::Fp8
+    } else {
+        WeightPrecision::Bf16
+    };
+    for slot in [&mut cfg.fp8_act, &mut cfg.fp8_cache, &mut cfg.cache_dir] {
+        *slot = w.flag()?.then(|| w.recv_path()).transpose()?;
+    }
+    cfg.no_cache = w.flag()?;
+    let images = w.flag()?;
+    cfg.vision_host_budget_bytes = w.recv()?;
+    let ks = w.recv_ids(2)?;
+    if !matches!(ks.as_slice(), [7] | [15] | [15, 7]) {
+        return Err(bad("invalid worker draft widths"));
+    }
+    cfg.spec = Some(SpecConfig {
+        method: SpecMethod::DSpine { draft_model },
+        draft_k: ks.into_iter().map(|x| x as u64).collect(),
+    });
+    Ok(images)
+}
+
+// TODO(rusty-bends-overhaul): only a complete patch grid at the configured
+// merge factor can fit the remaining image budget. Check before allocating.
+fn checked_image(vs: &VisionSpec, im: &PreparedImage, left: &mut usize) -> io::Result<usize> {
+    let p = vs.patch as usize;
+    let m = vs.merge as usize;
+    if p == 0
+        || m == 0
+        || im.src_width == 0
+        || im.src_height == 0
+        || im.width == 0
+        || im.height == 0
+        || im.grid_h.checked_mul(p) != Some(im.height)
+        || im.grid_w.checked_mul(p) != Some(im.width)
+        || im.grid_h % m != 0
+        || im.grid_w % m != 0
+        || im.merge != m
+        || im.row_len != vs.patch_row() as usize
+    {
+        return Err(bad("invalid Direct image shape"));
+    }
+    let n = im
+        .grid_h
+        .checked_mul(im.grid_w)
+        .ok_or_else(|| bad("image size overflow"))?;
+    *left = left
+        .checked_sub(n / m / m)
+        .ok_or_else(|| bad("image exceeds token budget"))?;
+    n.checked_mul(im.row_len)
+        .ok_or_else(|| bad("image data overflow"))
+}
+
+fn send_images(w: &mut Link, images: Vec<PreparedImage>) -> io::Result<()> {
+    w.send(images.len() as u64)?;
+    for im in images {
+        for n in [im.src_width, im.src_height, im.width, im.height] {
+            w.send(n as u64)?
+        }
+        w.pixels(&im.pixels)?;
+    }
+    Ok(())
+}
+fn recv_images(
+    w: &mut Link,
+    vs: Option<&VisionSpec>,
+    prompt: usize,
+) -> io::Result<Vec<PreparedImage>> {
+    let count = w.count(prompt.min(256))?;
+    let mut out = Vec::with_capacity(count);
+    let mut left = prompt;
+    for _ in 0..count {
+        let spec = vs.ok_or_else(|| bad("text model received images"))?;
+        let (sw, sh, rw, rh) = (
+            w.count(u32::MAX as usize)?,
+            w.count(u32::MAX as usize)?,
+            w.count(1 << 20)?,
+            w.count(1 << 20)?,
+        );
+        let mut im = PreparedImage::sized((sw, sh), rw, rh, spec);
+        let n = checked_image(spec, &im, &mut left)?;
+        im.pixels = w.recv_pixels(n)?;
+        out.push(im);
+    }
+    Ok(out)
+}
+
+fn send_report(w: &mut Link, r: &GenReport, vision: Option<VisionReport>) -> io::Result<()> {
+    w.tag(DONE)?;
+    w.ids(&r.generated_tokens)?;
+    w.text(r.method.as_bytes())?;
+    for f in [
+        r.ttft_ms,
+        r.prefill_tok_s,
+        r.decode_ms,
+        r.decode_tok_s,
+        r.ms_per_step,
+        r.tokens_per_launch,
+    ] {
+        w.send(f.to_bits())?;
+    }
+    for n in [
+        r.launches,
+        r.drafted,
+        r.draft_accepted,
+        r.accept_per_pos.len() as u64,
+    ] {
+        w.send(n)?;
+    }
+    for &f in &r.accept_per_pos {
+        w.send(f.to_bits())?
+    }
+    w.tag(r.stopped_by_eos as u8)?;
+    w.tag(r.stopped_by_cancel as u8)?;
+    w.tag(vision.is_some() as u8)?;
+    if let Some(v) = vision {
+        for n in [
+            v.images as u64,
+            v.patches,
+            v.image_tokens,
+            v.encode_ms.to_bits(),
+            v.rope_ms.to_bits(),
+            v.rope_rows,
+            v.rope_delta as u64,
+        ] {
+            w.send(n)?;
+        }
+    }
+    w.flush()
+}
+fn recv_report(w: &mut Link, r: &mut GenReport, steps: u64) -> io::Result<Option<VisionReport>> {
+    if w.recv_ids(MAX_CTX)? != r.generated_tokens {
+        return Err(bad("DSpine final IDs disagree"));
+    }
+    r.method = w.reason()?;
+    r.ttft_ms = w.real()?;
+    r.prefill_tok_s = w.real()?;
+    r.decode_ms = w.real()?;
+    r.decode_tok_s = w.real()?;
+    r.ms_per_step = w.real()?;
+    r.tokens_per_launch = w.real()?;
+    r.launches = w.recv()?;
+    r.drafted = w.recv()?;
+    r.draft_accepted = w.recv()?;
+    let rows = w.count(MAX_WIDTH - 1)?;
+    for _ in 0..rows {
+        let x = w.real()?;
+        if x > 1. {
+            return Err(bad("invalid DSpine acceptance rate"));
+        }
+        r.accept_per_pos.push(x)
+    }
+    r.stopped_by_eos = w.flag()?;
+    r.stopped_by_cancel = w.flag()?;
+    // TODO(rusty-bends-overhaul): all returned rows after the first are
+    // either target anchors or accepted proposals in the reported launches.
+    if r.launches != steps
+        || r.draft_accepted > r.drafted
+        || r.drafted > 15 * steps
+        || r.launches.checked_add(r.draft_accepted)
+            != Some(r.generated_tokens.len().saturating_sub(1) as u64)
+    {
+        return Err(bad("Direct block accounting mismatch"));
+    }
+    if !w.flag()? {
+        return Ok(None);
+    }
+    Ok(Some(VisionReport {
+        images: w.count(256)?,
+        patches: w.recv()?,
+        image_tokens: w.recv()?,
+        encode_ms: w.real()?,
+        rope_ms: w.real()?,
+        rope_rows: w.recv()?,
+        rope_delta: w.recv()? as i64,
+        ..Default::default()
+    }))
+}
+
+impl Remote {
+    // Already available as the next verification inputs. Sending the
+    // preview never asks the parent for an ID and never reads the device.
+    pub(crate) fn preview(&self, inputs: &[u32]) -> io::Result<()> {
+        if !self.previews.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut w = self.link()?;
+        w.tag(PREVIEW)?;
+        w.ids(&inputs.iter().map(|&id| id as i32).collect::<Vec<_>>())?;
+        w.flush()
+    }
+    pub(crate) fn block(
+        &self,
+        ids: &[i32],
+        drafted: u64,
+        tap: Option<&InsightTap>,
+    ) -> io::Result<bool> {
+        if !(1..=MAX_WIDTH).contains(&ids.len()) {
+            return Err(bad("invalid committed block"));
+        }
+        let mut w = self.link()?;
+        w.tag(BLOCK)?;
+        w.send(drafted)?;
+        w.ids(ids)?;
+        if let Some(tap) = tap {
+            w.send_frames(tap, true)?
+        }
+        w.respond(END)?;
+        w.cancelled()
+    }
+    pub(super) fn serve_dspine(&self, engine: &mut dyn GenEngine) -> io::Result<()> {
+        let mut w = self.link()?;
+        w.tag(READY)?;
+        for n in engine.hbm_bytes() {
+            w.send(n)?
+        }
+        w.send(VERSION)?;
+        w.flush()?;
+        loop {
+            match w.code()? {
+                CLOSE => return Ok(()),
+                GENERATE => (),
+                _ => return Err(bad("unknown Direct DSpine command")),
+            }
+            let prompt = w.recv_ids(MAX_CTX)?;
+            let max_new = w.recv()?;
+            let stop_on_eos = w.flag()?;
+            let extra_eos_ids = w.recv_ids(VOCAB)?;
+            self.rows.store(w.flag()?, Ordering::Release);
+            self.previews.store(w.flag()?, Ordering::Release);
+            let insight = w.flag()?.then(InsightTap::new);
+            let base = w.recv()?;
+            if let Some(t) = &insight {
+                t.set_base(base)
+            }
+            let pin = w.recv()?;
+            if !matches!(pin, 0 | 7 | 15 | u64::MAX) {
+                return Err(bad("invalid DSpine request width"));
+            }
+            let images = recv_images(&mut w, engine.vision_spec(), prompt.len())?;
+            let cancel = AtomicBool::new(w.flag()?);
+            drop(w);
+            let params = GenParams {
+                max_new,
+                stop_on_eos,
+                extra_eos_ids,
+                insight,
+                cache_prompt: false,
+                non_speculative: pin == 0,
+                spec_k: (pin == 7 || pin == 15).then_some(pin),
+                ..Default::default()
+            };
+            // The SCAL thread performs the synchronous grouped send. There
+            // must be no concurrent reader on this socket while it does so.
+            let result = engine.set_request_images(images).and_then(|_| {
+                engine.generate_cancellable(&prompt, &params, Some(&cancel), &mut |_| {})
+            });
+            w = self.link()?;
+            match result {
+                Ok(r) => send_report(&mut w, &r, engine.last_vision_report())?,
+                Err(reason) if engine.is_poisoned() => {
+                    w.error(ERROR, &reason)?;
+                    return Ok(());
+                }
+                Err(reason) => w.error(REJECTED, &reason)?,
+            }
+        }
+    }
+}
+
+impl Client {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn generate(
+        &mut self,
+        state: &mut State,
+        w: &mut Link,
+        live: &LiveReporter,
+        prompt: &[i32],
+        p: &GenParams,
+        cancel: Option<&AtomicBool>,
+        emit: &mut dyn FnMut(i32),
+    ) -> Result<GenReport, String> {
+        self.last = None;
+        let images = std::mem::take(&mut self.pending);
+        if *state != State::Idle {
+            return Err("Direct worker has retired".into());
+        }
+        if prompt.is_empty()
+            || prompt
+                .iter()
+                .chain(p.force_tokens.iter().flatten())
+                .any(|&id| id < 0 || id as usize >= VOCAB)
+        {
+            return Err("Direct DSpine needs a nonempty prompt and valid token IDs".into());
+        }
+        crate::engine::qwen4::direct::validate_sampler(p)?;
+        let (widths, limit) = ds::request_widths(&self.widths, prompt.len(), p)?;
+        let pin = match widths.as_slice() {
+            [] => 0,
+            [k] => *k,
+            _ => u64::MAX,
+        };
+        *state = State::Busy;
+        live.begin_request(
+            prompt.len() as u64,
+            "Qwen3.8 Direct-SCAL",
+            if pin == 0 { "K=0" } else { "DSpine" },
+        );
+        let stop = || {
+            if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) || crate::signals::term_requested()
+            {
+                CANCEL
+            } else {
+                CONTINUE
+            }
+        };
+        let result = self.exchange(w, live, prompt, p, images, limit, pin, &stop, emit);
+        live.end_request_with(match &result {
+            Ok((Ok(r), _)) if r.stopped_by_cancel => "cancelled",
+            Ok((Ok(_), _)) => "done",
+            _ => "error",
+        });
+        if !matches!(&result, Ok((_, State::Idle))) {
+            if let Some(t) = &p.insight {
+                t.no_readout("Direct worker failed")
+            }
+        }
+        let (reply, next) = result.map_err(|e| format!("Direct DSpine protocol: {e}"))?;
+        *state = next;
+        reply
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exchange(
+        &mut self,
+        w: &mut Link,
+        live: &LiveReporter,
+        prompt: &[i32],
+        p: &GenParams,
+        images: Vec<PreparedImage>,
+        limit: usize,
+        pin: u64,
+        control: &dyn Fn() -> u8,
+        emit: &mut dyn FnMut(i32),
+    ) -> io::Result<(Result<GenReport, String>, State)> {
+        let mut reader = ds::Readout::new(p, prompt.len(), VOCAB as u64);
+        let rows = reader.needs_logits();
+        let base = p.insight.as_ref().map_or(0, InsightTap::base);
+        let mut r = GenReport {
+            prompt_tokens: prompt.len(),
+            ..Default::default()
+        };
+        let start = Instant::now();
+        w.tag(GENERATE)?;
+        w.ids(prompt)?;
+        w.send(p.max_new)?;
+        w.tag(p.stop_on_eos as u8)?;
+        w.ids(&p.extra_eos_ids)?;
+        w.tag(rows as u8)?;
+        w.tag((p.ghost.is_some() && pin != 0) as u8)?;
+        w.tag(p.insight.is_some() as u8)?;
+        w.send(base)?;
+        w.send(pin)?;
+        send_images(w, images)?;
+        w.respond((control() == CANCEL) as u8)?;
+        let mut rejected = None;
+        let mut picked = VecDeque::new();
+        let mut step = 0;
+        let mut total_drafted = 0;
+        let mut preview_width = None;
+        loop {
+            let pos = r.generated_tokens.len();
+            match w.code()? {
+                PREFILL => {
+                    let n = w.count(prompt.len())?;
+                    live.prefill_progress(n as u64);
+                    w.respond(control())?;
+                }
+                PREVIEW
+                    if pos > 0
+                        && pos < limit
+                        && preview_width.is_none()
+                        && picked.is_empty()
+                        && pin != 0 =>
+                {
+                    let tap = p
+                        .ghost
+                        .as_ref()
+                        .ok_or_else(|| bad("unsolicited DSpine preview"))?;
+                    let inputs = w.recv_ids(MAX_WIDTH)?;
+                    // TODO(rusty-bends-overhaul): a preview is a whole verify block
+                    // beginning at the last committed token of this request.
+                    let k = inputs.len().saturating_sub(1) as u64;
+                    if !valid_block(pos, pin, k, 1)
+                        || inputs.first() != r.generated_tokens.last()
+                        || inputs.iter().any(|&i| i < 0 || i as usize >= VOCAB)
+                    {
+                        return Err(bad("invalid DSpine preview"));
+                    }
+                    tap.preview_inputs(&inputs, (limit - pos) as u64);
+                    preview_width = Some(k);
+                }
+                ROW if rows && rejected.is_none() && picked.len() < MAX_WIDTH => {
+                    let greedy = w.id()?;
+                    let mut row = w.recv_row()?;
+                    let i = pos + picked.len();
+                    if i >= limit {
+                        return Err(bad("Direct host pick beyond budget"));
+                    }
+                    let next = reader.pick(
+                        &mut r,
+                        i,
+                        (prompt.len() + i) as u32,
+                        greedy as u32,
+                        &mut row,
+                    );
+                    match next {
+                        Ok(choice) => {
+                            w.tag(TOKEN)?;
+                            w.send(choice.token as u64)?;
+                            w.flush()?;
+                            picked.push_back(choice);
+                        }
+                        Err(reason) => {
+                            rejected = Some(reason);
+                            w.respond(REJECTED)?;
+                        }
+                    }
+                }
+                BLOCK if rejected.is_none() => {
+                    let drafted = w.recv()?;
+                    let ids = w.recv_ids(MAX_WIDTH)?;
+                    let emitted = ids.len() as u64;
+                    if p.ghost.is_some()
+                        && pos > 0
+                        && pin != 0
+                        && preview_width.take() != Some(drafted)
+                    {
+                        return Err(bad("DSpine preview disagrees with verified width"));
+                    }
+                    if !valid_block(pos, pin, drafted, emitted)
+                        || pos + ids.len() > limit
+                        || ids.iter().any(|&i| i < 0 || i as usize >= VOCAB)
+                        || rows && picked.len() != ids.len()
+                    {
+                        return Err(bad("unexpected committed row count"));
+                    }
+                    let mut seen = 0;
+                    loop {
+                        let code = w.code()?;
+                        if code == END {
+                            break;
+                        }
+                        let bit = match code {
+                            RADAR => 1,
+                            PROBES => 2,
+                            _ => return Err(bad("unknown DSpine frame")),
+                        };
+                        let Some(tap) = p.insight.as_ref().filter(|_| pos > 0 && seen & bit == 0)
+                        else {
+                            return Err(bad("unsolicited DSpine frame"));
+                        };
+                        seen |= bit;
+                        let frame =
+                            w.receive(code, base, step, (pos - 1) as u64, ids.len(), true)?;
+                        tap.push(frame)
+                    }
+                    if pos == 0 {
+                        live.first_token(Some(start.elapsed().as_secs_f64() * 1000.), 1)
+                    } else {
+                        step += 1
+                    }
+                    for id in ids {
+                        if rows {
+                            let pick = picked
+                                .pop_front()
+                                .filter(|q| q.token == id)
+                                .ok_or_else(|| bad("target pick disagrees with worker"))?;
+                            if let (Some(lp), Some(tap)) = (pick.probabilities, &p.logprobs) {
+                                tap.push(lp)
+                            }
+                        }
+                        r.generated_tokens.push(id);
+                        emit(id)
+                    }
+                    // The stream commits all rows of one verified launch at once.
+                    // Publish after its probes and token callbacks, before the
+                    // next launch can replace the pending Radar map.
+                    if pos != 0 {
+                        total_drafted += drafted;
+                        live.step(emitted, drafted, emitted - 1);
+                    }
+                    w.respond(control())?;
+                }
+                DONE if rejected.is_none() && picked.is_empty() => {
+                    self.last = recv_report(w, &mut r, step)?;
+                    if r.drafted != total_drafted {
+                        return Err(bad("DSpine drafted count disagrees with blocks"));
+                    }
+                    return Ok((Ok(r), State::Idle));
+                }
+                code @ (REJECTED | ERROR) => {
+                    let why = w.reason()?;
+                    return Ok((
+                        Err(rejected.unwrap_or(why)),
+                        if code == ERROR {
+                            State::Closing
+                        } else {
+                            State::Idle
+                        },
+                    ));
+                }
+                _ => return Err(bad("unexpected Direct DSpine worker response")),
+            }
+        }
+    }
+}
+
+// TODO(rusty-bends-overhaul): the first ID is the prefill pick. Each
+// subsequent launch emits its anchor and a prefix of the offered drafts.
+fn valid_block(pos: usize, pin: u64, drafted: u64, emitted: u64) -> bool {
+    if pos == 0 || pin == 0 {
+        return drafted == 0 && emitted == 1;
+    }
+    matches!(drafted, 7 | 15)
+        && (pin == u64::MAX || pin == drafted)
+        && (1..=drafted + 1).contains(&emitted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_matching_offer_can_commit_a_prefix() {
+        assert!(valid_block(0, 7, 0, 1));
+        assert!(valid_block(1, 0, 0, 1));
+        assert!(valid_block(1, 7, 7, 8));
+        assert!(valid_block(2, u64::MAX, 15, 16));
+        for (pos, pin, k, n) in [
+            (0, 15, 15, 1),
+            (0, 15, 0, 2),
+            (1, 0, 7, 1),
+            (1, 7, 15, 1),
+            (1, 7, 7, 0),
+            (1, 7, 7, 9),
+            (1, u64::MAX, 8, 3),
+            (1, u64::MAX, u64::MAX, 1),
+        ] {
+            assert!(!valid_block(pos, pin, k, n));
+        }
+    }
+
+    #[test]
+    fn reports_each_block_before_acknowledging_the_next_launch() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let live = LiveReporter::in_memory("test", "0", "ds");
+        let observed = events.clone();
+        live.profile_handle()
+            .set_launch_sink(Some(Box::new(move |ev| {
+                observed.lock().unwrap().push((
+                    ev.gen_tokens,
+                    ev.launch_drafted,
+                    ev.launch_accepted,
+                ))
+            })));
+        let peer = std::thread::spawn(move || {
+            let mut w = Link::new(b).unwrap();
+            assert_eq!(w.code().unwrap(), GENERATE);
+            assert_eq!(w.recv_ids(MAX_CTX).unwrap(), [42]);
+            assert_eq!(w.recv().unwrap(), 6);
+            let _ = w.flag().unwrap();
+            assert!(w.recv_ids(VOCAB).unwrap().is_empty());
+            assert!(!w.flag().unwrap()); // no host picks
+            assert!(w.flag().unwrap()); // previews
+            assert!(!w.flag().unwrap()); // no taps
+            assert_eq!(w.recv().unwrap(), 0);
+            assert_eq!(w.recv().unwrap(), u64::MAX);
+            assert_eq!(w.recv().unwrap(), 0);
+            assert!(!w.flag().unwrap());
+            let mut r = GenReport {
+                method: "DSpine".into(),
+                ..Default::default()
+            };
+            for (k, ids) in [(0, &[1][..]), (7, &[2, 3, 4][..]), (15, &[5, 6][..])] {
+                if k != 0 {
+                    let mut inputs = vec![10; k as usize + 1];
+                    inputs[0] = *r.generated_tokens.last().unwrap();
+                    w.tag(PREVIEW).unwrap();
+                    w.ids(&inputs).unwrap();
+                    w.flush().unwrap();
+                }
+                w.tag(BLOCK).unwrap();
+                w.send(k).unwrap();
+                w.ids(ids).unwrap();
+                w.respond(END).unwrap();
+                assert!(!w.cancelled().unwrap());
+                r.generated_tokens.extend_from_slice(ids);
+                assert_eq!(
+                    events.lock().unwrap().last().copied(),
+                    Some((r.generated_tokens.len() as u64, k, ids.len() as u64 - 1))
+                );
+            }
+            r.drafted = 22;
+            r.launches = 2;
+            r.draft_accepted = 3;
+            send_report(&mut w, &r, None).unwrap();
+            assert_eq!(
+                &*events.lock().unwrap(),
+                &[(1, 0, 0), (4, 7, 2), (6, 15, 1)]
+            );
+        });
+        let mut client = Client {
+            fp8: true,
+            widths: vec![15, 7],
+            draft: PathBuf::new(),
+            vision: None,
+            pending: Vec::new(),
+            last: None,
+        };
+        let mut ids = Vec::new();
+        let mut state = State::Idle;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tap = crate::ghost::GhostTap::new(move |d| tx.send((d.width, d.ids.clone())).unwrap());
+        let p = GenParams {
+            max_new: 6,
+            ghost: Some(tap),
+            ..Default::default()
+        };
+        let result = client.generate(
+            &mut state,
+            &mut Link::new(a).unwrap(),
+            &live,
+            &[42],
+            &p,
+            None,
+            &mut |id| ids.push(id),
+        );
+        peer.join().unwrap();
+        assert_eq!(result.unwrap().generated_tokens, ids);
+        assert_eq!(ids, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [(7, vec![10; 5]), (15, vec![10; 2])]
+        );
+        assert!(state == State::Idle);
+    }
+}

@@ -1,0 +1,508 @@
+//! One fresh SCAL process for the lifetime of a selected resident alias.
+//! The parent retains the HTTP server, queue, tokenizer, grammar and sampler.
+//! A private socket carries token IDs, requested readouts and host-pick rows.
+//! Wave never sees the child's image overrides. The worker cannot open HTTP.
+mod dspine;
+mod link;
+pub(crate) use dspine::{preflight_dspine, start_dspine};
+mod owner;
+use super::{decode, Options};
+use crate::{
+    engine::{
+        qwen4::{pick::Picker, readout, record_pick},
+        EngineConfig, GenEngine, GenParams, GenReport,
+    },
+    live_report::{LiveReporter, ProfileHandle},
+    model_spec::ModelSpec,
+    nic::{insight::InsightTap, options},
+};
+use link::*;
+use std::{
+    fs::File,
+    io::{self, Read, Seek},
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::net::UnixStream,
+    },
+    path::Path,
+    process::{Child, Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::Instant,
+};
+
+pub(crate) use owner::Remote;
+pub use owner::{serve_dspine_worker, serve_worker};
+type Teardown = Arc<Mutex<Option<String>>>;
+const VERSION: u64 = u64::from_le_bytes(*b"G4OWNER2");
+const H6: &str = "/proc/self/fd/1";
+
+fn command(profile: &Path) -> Command {
+    // Executing this inode keeps both ends on the same protocol version.
+    // Only explicit child settings and loader/runtime prerequisites cross.
+    let mut command = Command::new("/proc/self/exe");
+    command.env_clear();
+    for key in [
+        "PATH",
+        "HOME",
+        "LANG",
+        "LC_ALL",
+        "LD_LIBRARY_PATH",
+        "HABANA_LOGS",
+        "HABANA_VISIBLE_DEVICES",
+        "LOG_LEVEL_ALL",
+        "LOG_LEVEL_SYN_API",
+        "LOG_LEVEL_SYN_STREAM",
+        "GAUDI_CARD_OWNER",
+        "GAUDI_CARDLOCK_DIR",
+        "GAUDI_LIVE",
+        "GAUDI_LIVE_DIR",
+        "GAUDI_LIVE_TAG",
+        crate::synapse::upload::DIRECT_ENV,
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    command
+        .env("HABANA_SHIM_DISABLE", "1")
+        .env("SCAL_CFG_OVERRIDE_PATH", profile.join("config.json"))
+        .env("HABANA_SCAL_BIN_PATH", profile.join("images"));
+    command
+}
+
+// TODO(rusty-bends-overhaul): Verify all immutable profile inputs and
+// the same H6 object that the child will inherit, before a card open.
+fn coefficients(path: &Path) -> Result<File, String> {
+    use g2cf_exec::tpc::{Coefficients, H6_BYTES, H6_VERSION};
+    let file = File::open(path).map_err(|e| format!("open Direct H6: {e}"))?;
+    if !file
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.len() == H6_BYTES)
+    {
+        return Err("invalid Direct H6 extent".into());
+    }
+    let mut bytes = Vec::new();
+    (&file)
+        .take(H6_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    Coefficients::verify(H6_VERSION, &bytes).map_err(|e| e.to_string())?;
+    (&file).rewind().map_err(|e| e.to_string())?;
+    Ok(file)
+}
+
+pub(crate) fn preflight(h6: &Path, profile: &Path) -> Result<(), String> {
+    coefficients(h6)?;
+    super::nic_profile::check_reports(profile).map_err(|e| e.to_string())?;
+    // SDK preflight loads SCAL libraries. Keep even this check out of Wave.
+    let status = command(profile)
+        .args(["--q4-nic-profile", "preflight"])
+        .arg(profile)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .status()
+        .map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err(format!("Direct worker profile preflight failed: {status}"));
+    }
+    Ok(())
+}
+
+pub(crate) fn start(
+    cfg: &EngineConfig,
+    h6: &Path,
+    profile: &Path,
+    lease: Option<(&str, &Path)>,
+) -> Result<Box<dyn GenEngine>, String> {
+    use crate::engine::insight::direct::DirectPlan;
+    let mut spec = crate::engine::model_spec(&cfg.model_dir)?;
+    if !crate::engine::mme_moe::v2_model(&spec) || spec.fp8_quantized {
+        return Err("Direct worker requires a BF16 Qwen4-35B-A3B model".into());
+    }
+    spec.moe_routed = true;
+    // Decide in the parent so per-alias declines appear in /props. Only
+    // the features selected for this model may be configured in the child.
+    let plan = DirectPlan::new(
+        crate::engine::qwen4::insight::tap_model(&spec),
+        cfg.max_ctx,
+        1,
+        cfg.probes_file.as_deref(),
+    )?;
+    let mem_report: crate::engine::mem_report::MemReport =
+        Options::parse(Some("reports"), Some("token"))?.serving_plan(&spec, 0, plan.as_ref())?;
+    let radar = plan.as_ref().is_some_and(|p| p.names().query.is_some());
+    let probes = plan.as_ref().is_some_and(|p| p.names().hidden.is_some());
+    let worker = spawn(cfg, spec, h6, profile, lease, (radar, probes), None)?;
+    let total = worker.total()?;
+    if mem_report.totals() != worker.ledger || !mem_report.matches_plan(total) {
+        return Err("Direct worker memory plan changed after preflight".into());
+    }
+    mem_report.log_plan();
+    mem_report.publish_live(&worker.live);
+    Ok(Box::new(worker))
+}
+
+fn spawn(
+    cfg: &EngineConfig,
+    spec: ModelSpec,
+    h6: &Path,
+    profile: &Path,
+    lease: Option<(&str, &Path)>,
+    taps: (bool, bool),
+    ds: Option<dspine::Client>,
+) -> Result<Worker, String> {
+    let (radar, probes) = taps;
+    let (entry, label) = if ds.is_some() {
+        ("--q3-direct-worker", "q3-direct")
+    } else {
+        ("--q4-direct-worker", "q4-direct")
+    };
+    let (parent, socket) = UnixStream::pair().map_err(|e| e.to_string())?;
+    let mut link = Link::new(parent).map_err(|e| e.to_string())?;
+    // fd 0 is a private full-duplex socket, fd 1 a *read-only* duplicated
+    // coefficient file. This supports the launcher's anonymous H6 memfd
+    // without copying it to disk. All diagnostics go to the service stderr.
+    let mut cmd = command(profile);
+    cmd.arg(entry)
+        .stdin(Stdio::from(OwnedFd::from(socket)))
+        .stdout(Stdio::from(coefficients(h6)?));
+    if let Some((owner, dir)) = lease {
+        if owner.is_empty() || !dir.is_absolute() {
+            return Err("invalid Direct queue grant".into());
+        }
+        cmd.env("GAUDI_CARD_OWNER", owner)
+            .env("GAUDI_CARDLOCK_DIR", dir);
+    }
+    link.tag(if lease.is_some() { OPEN_QUEUED } else { OPEN })
+        .and_then(|_| link.send(VERSION))
+        .map_err(|e| e.to_string())?;
+    let child = cmd.spawn().map_err(|e| e.to_string())?;
+    // Drop the parent's copies of the child descriptors before waiting.
+    drop(cmd);
+    let mut worker = Worker {
+        link,
+        child,
+        spec,
+        ledger: [0; 5],
+        teardown: cfg.teardown_err.clone().unwrap_or_default(),
+        live: LiveReporter::in_memory("gaudium", env!("CARGO_PKG_VERSION"), label),
+        ds,
+        state: State::Busy,
+    };
+    let w = &mut worker.link;
+    let init = (|| -> io::Result<Result<(), String>> {
+        w.path(&cfg.model_dir)?;
+        w.path(&cfg.kernels_dir)?;
+        w.path(profile)?;
+        w.tag(cfg.verbose as u8)?;
+        w.tag(radar as u8)?;
+        w.send(options::get().radar_layer.unwrap_or(u64::MAX))?;
+        w.tag(probes as u8)?;
+        if probes {
+            w.path(
+                cfg.probes_file
+                    .as_deref()
+                    .ok_or_else(|| bad("missing probe file"))?,
+            )?;
+        }
+        if let Some(ds) = worker.ds.as_ref() {
+            ds.open(w, cfg)?
+        }
+        w.flush()?;
+        match w.code()? {
+            READY => {
+                for n in &mut worker.ledger {
+                    *n = w.recv()?;
+                }
+                if w.recv()? != VERSION {
+                    return Err(bad("incompatible worker"));
+                }
+                worker.state = State::Idle;
+                Ok(Ok(()))
+            }
+            ERROR => {
+                let why = w.reason()?;
+                worker.state = State::Closing;
+                Ok(Err(why))
+            }
+            _ => Err(bad("Direct worker missing readiness")),
+        }
+    })();
+    init.map_err(|e| format!("start Direct worker: {e}"))??;
+    Ok(worker)
+}
+
+impl Worker {
+    fn total(&self) -> Result<u64, String> {
+        self.ledger
+            .iter()
+            .try_fold(0_u64, |n, v| n.checked_add(*v))
+            .ok_or_else(|| "Direct worker ledger overflow".to_string())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    Idle,
+    Busy,
+    Closing,
+}
+struct Worker {
+    ds: Option<dspine::Client>,
+    link: Link,
+    child: Child,
+    state: State,
+    spec: ModelSpec,
+    ledger: [u64; 5],
+    teardown: Teardown,
+    live: LiveReporter,
+}
+
+impl Drop for Worker {
+    // TODO(rusty-bends-overhaul): A failed exchange, missing close receipt
+    // or abnormal process exit quarantines this server's card before reuse.
+    // Never return the grant while the process can still touch the device.
+    fn drop(&mut self) {
+        let requested = match self.state {
+            State::Idle => self.link.respond(CLOSE).is_ok(),
+            State::Closing => true,
+            State::Busy => false,
+        };
+        let quiet = requested && self.link.code().is_ok_and(|c| c == CLOSED);
+        self.link.shutdown();
+        let result = self.child.wait();
+        if !quiet || !result.as_ref().is_ok_and(|s| s.success()) {
+            *self.teardown.lock().unwrap_or_else(|p| p.into_inner()) = Some(format!(
+                "Direct worker teardown unconfirmed (receipt={quiet}, exit={result:?})"
+            ));
+        }
+    }
+}
+
+impl GenEngine for Worker {
+    fn spec(&self) -> &ModelSpec {
+        &self.spec
+    }
+    fn max_ctx(&self) -> u64 {
+        super::super::KV_CHUNK
+    }
+    fn hbm_bytes(&self) -> [u64; 5] {
+        self.ledger
+    }
+    fn live_profile(&self) -> Option<ProfileHandle> {
+        Some(self.live.profile_handle())
+    }
+    fn teardown_status(&self) -> Option<Teardown> {
+        Some(self.teardown.clone())
+    }
+    fn is_poisoned(&self) -> bool {
+        self.state != State::Idle
+    }
+    fn spec_info(&self) -> Option<crate::engine::qwen3::spec::readout::SpecInfo> {
+        self.ds.as_ref().map(|ds| ds.spec_info())
+    }
+    fn vision_spec(&self) -> Option<&crate::vision::VisionSpec> {
+        self.ds.as_ref()?.vision.as_ref()
+    }
+    fn set_request_images(
+        &mut self,
+        images: Vec<crate::vision::PreparedImage>,
+    ) -> Result<(), String> {
+        if let Some(ds) = self.ds.as_mut() {
+            ds.set_images(images)
+        } else if images.is_empty() {
+            Ok(())
+        } else {
+            Err("Qwen4 Direct worker is text only".into())
+        }
+    }
+    fn last_vision_report(&self) -> Option<crate::vision::VisionReport> {
+        self.ds.as_ref()?.last.clone()
+    }
+    fn generate_cancellable(
+        &mut self,
+        prompt: &[i32],
+        params: &GenParams,
+        cancel: Option<&AtomicBool>,
+        on_token: &mut dyn FnMut(i32),
+    ) -> Result<GenReport, String> {
+        if let Some(ds) = self.ds.as_mut() {
+            return ds.generate(
+                &mut self.state,
+                &mut self.link,
+                &self.live,
+                prompt,
+                params,
+                cancel,
+                on_token,
+            );
+        }
+        decode::step::admit(prompt, params)?;
+        if self.state != State::Idle {
+            return Err("Direct worker retired".into());
+        }
+        self.state = State::Busy;
+        self.live
+            .begin_request(prompt.len() as u64, "Qwen4 Direct-SCAL", "K=0");
+        let result = self.exchange(prompt, params, cancel, on_token);
+        self.live.end_request_with(match &result {
+            Ok(Ok(r)) if r.stopped_by_cancel => "cancelled",
+            Ok(Ok(_)) => "done",
+            _ => "error",
+        });
+        if result.is_err() || self.state == State::Closing {
+            if let Some(tap) = &params.insight {
+                tap.no_readout("Direct worker failed");
+            }
+        }
+        result.map_err(|e| format!("Direct worker protocol: {e}"))?
+    }
+}
+
+impl Worker {
+    fn exchange(
+        &mut self,
+        prompt: &[i32],
+        p: &GenParams,
+        cancel: Option<&AtomicBool>,
+        on_token: &mut dyn FnMut(i32),
+    ) -> io::Result<Result<GenReport, String>> {
+        let cancelled = || {
+            cancel.is_some_and(|f| f.load(Ordering::Relaxed)) || crate::signals::term_requested()
+        };
+        let reply = || if cancelled() { CANCEL } else { CONTINUE };
+        let sampled = p.temperature > 0. || p.host_picked();
+        let needs_row = sampled || p.logprobs.is_some() || p.force_tokens.is_some();
+        let mut picker = Picker::begin(p, prompt.len());
+        let base = p.insight.as_ref().map_or(0, InsightTap::base);
+        let w = &mut self.link;
+        let start = Instant::now();
+        w.tag(GENERATE)?;
+        w.ids(prompt)?;
+        w.send(p.max_new)?;
+        w.tag(p.stop_on_eos as u8)?;
+        w.ids(&p.extra_eos_ids)?;
+        w.tag(needs_row as u8)?;
+        w.tag(p.sample_check as u8)?;
+        w.tag(p.insight.is_some() as u8)?;
+        w.send(base)?;
+        w.tag(cancelled() as u8)?;
+        w.flush()?;
+        let mut r = GenReport {
+            prompt_tokens: prompt.len(),
+            ..Default::default()
+        };
+        let mut rejection = None;
+        let mut picked = None;
+        loop {
+            let pos = r.generated_tokens.len();
+            let tag = w.code()?;
+            match tag {
+                PREFILL => {
+                    let n = w.recv()?;
+                    if n > prompt.len() as u64 {
+                        return Err(bad("invalid prefill progress"));
+                    }
+                    self.live.prefill_progress(n);
+                    w.respond(reply())?;
+                }
+                ROW if needs_row && picked.is_none() && rejection.is_none() => {
+                    let predicted = w.id()?;
+                    let mut row = w.recv_row()?;
+                    let next = if sampled {
+                        picker.pick(p, &mut row, (prompt.len() + pos - 1) as u64)
+                    } else {
+                        Ok(predicted)
+                    };
+                    match next {
+                        Ok(id) => {
+                            let id = record_pick(
+                                p,
+                                VOCAB as u64,
+                                pos,
+                                id,
+                                Some(&row),
+                                &mut r.forks,
+                                false,
+                            );
+                            picked = Some(id);
+                            w.tag(TOKEN)?;
+                            w.send(id as u64)?;
+                            w.flush()?;
+                        }
+                        Err(reason) => {
+                            rejection = Some(reason);
+                            w.respond(REJECTED)?;
+                        }
+                    }
+                }
+                RADAR | PROBES => {
+                    let tap = p
+                        .insight
+                        .as_ref()
+                        .ok_or_else(|| bad("unsolicited worker readout"))?;
+                    tap.push(w.recv_frame(tag, base, pos)?);
+                }
+                TOKEN => {
+                    let id = w.id()?;
+                    if pos as u64 >= p.max_new
+                        || (needs_row && picked.take() != Some(id))
+                        || rejection.is_some()
+                    {
+                        return Err(bad("Direct worker token mismatch"));
+                    }
+                    if pos == 0 {
+                        self.live
+                            .first_token(Some(start.elapsed().as_secs_f64() * 1000.), 1);
+                    } else {
+                        self.live
+                            .step_with(1, 0, 0, readout::step_key(1, false), || {
+                                readout::step(&self.spec, super::super::KV_CHUNK, 1)
+                            });
+                    }
+                    r.generated_tokens.push(id);
+                    on_token(id);
+                    w.respond(reply())?;
+                }
+                DONE if picked.is_none() && rejection.is_none() => {
+                    if w.recv_ids(super::super::KV_CHUNK as usize)? != r.generated_tokens {
+                        return Err(bad("Direct worker final IDs disagree"));
+                    }
+                    r.ttft_ms = w.real()?;
+                    r.prefill_tok_s = w.real()?;
+                    r.decode_ms = w.real()?;
+                    r.decode_tok_s = w.real()?;
+                    r.ms_per_step = w.real()?;
+                    r.tokens_per_launch = w.real()?;
+                    r.launches = w.recv()?;
+                    r.sample_check_rows = w.recv()?;
+                    r.stopped_by_eos = w.flag()?;
+                    r.stopped_by_cancel = w.flag()?;
+                    r.method = if sampled {
+                        format!("K=0 BF16 Direct-SCAL host T={:.2}", p.temperature)
+                    } else {
+                        "K=0 BF16 Direct-SCAL greedy".into()
+                    };
+                    if r.launches != pos.saturating_sub(1) as u64 {
+                        return Err(bad("Direct worker launch count mismatch"));
+                    }
+                    self.state = State::Idle;
+                    return Ok(Ok(r));
+                }
+                REJECTED | ERROR => {
+                    let why = w.reason()?;
+                    self.state = if tag == REJECTED {
+                        State::Idle
+                    } else {
+                        State::Closing
+                    };
+                    return Ok(Err(rejection.unwrap_or(why)));
+                }
+                _ => return Err(bad("unexpected Direct worker response")),
+            }
+        }
+    }
+}

@@ -287,10 +287,34 @@ pub struct Q4StepSlot {
     pub cursor: TensorId,
     /// Scalar GDN/PLE checkpoint or replay slot selector `{1}`.
     pub slot: TensorId,
-    /// Boundary cursor `{1}` for GDN replay (`None` = checkpoint / K=0 mode).
+    /// Boundary cursor `{1}` for GDN replay (`None` = checkpoint / K=0 mode; next to replay
+    /// slots, one plain K=0 row: [`q4_slot_state_form`]).
     pub rp_first: Option<TensorId>,
     /// Number of checkpoint/replay ring rows `ns` for this slot's GDN/PLE buffers.
     pub ns: u64,
+}
+
+/// Is any slot of this step in the GDN replay form?
+fn q4_step_replays(slots: &[Q4StepSlot]) -> bool {
+    slots.iter().any(|s| s.rp_first.is_some())
+}
+
+/// One slot's `(replay, write_ckpt)` GDN / PLE state form inside a step. A slot without a
+/// replay cursor in a replay step is an ordinary `K = 0` row: it keeps the plain step's single
+/// state (`S_in {.., 1}` -> `S_out`, `cs_in` -> `cs_out`, `ps_in` -> `ps_out`) and takes no
+/// replay ring and no per-row checkpoint. Every step whose slots agree gets its step's form back.
+// TODO(rusty-bends-overhaul): prove a plain slot has exactly one row and one state row, that it
+// reads and writes only its own lane's `K = 0` tensors, and that a step whose slots all agree
+// maps to `(step_replay, write_ckpt)` unchanged.
+fn q4_slot_state_form(step_replay: bool, write_ckpt: bool, sl: &Q4StepSlot) -> (bool, bool) {
+    let plain = step_replay && sl.rp_first.is_none();
+    assert!(
+        !plain || (sl.t == 1 && sl.ns == 1),
+        "a plain slot in a replay step is one K=0 row with one state row (t={}, ns={})",
+        sl.t,
+        sl.ns
+    );
+    (step_replay && !plain, write_ckpt && !plain)
 }
 
 /// Returns the 0-based PLE layer indices validated through `verified/qwen4.bend`.
@@ -875,8 +899,11 @@ pub fn append_ple_sublayer_slots(
     let rins = split_slot_cols(gb, r_in, SynDataType::Bf16, rw, &widths, &format!("{spfx}ple_rin_sp"), |j| {
         format!("{}{spfx}ple_rin", slots[j].pfx)
     });
+    let step_replay = q4_step_replays(slots);
     let mut r_outs = Vec::with_capacity(slots.len());
     for (j, sl) in slots.iter().enumerate() {
+        let (_, write_ckpt) = q4_slot_state_form(step_replay, write_ckpt, sl);
+        let flags = u32_params(&[u32::from(write_ckpt)]);
         let ssp = format!("{}{spfx}", sl.pfx);
         let ps_in =
             gb.add_persistent_tensor(format!("{ssp}ps_in"), SynDataType::Float, &[rw, hist, sl.ns]);
@@ -973,7 +1000,7 @@ fn append_q4_gdn_slots_cal(
     let hvp = spec.gdn_hvp();
     let sigmoid = spec.qwen4.as_ref().is_some_and(|q| q.output_gate_sigmoid);
     let t: u64 = slots.iter().map(|s| s.t).sum();
-    let replay = slots.iter().any(|s| s.rp_first.is_some());
+    let replay = q4_step_replays(slots);
 
     let qkvz = add_linear_bf16_interm(
         gb,
@@ -1125,6 +1152,7 @@ fn append_q4_gdn_slots_cal(
         // 1. Every slot's conv prep and gate (replay writes persistent `rpk_out` / `rpg_out`)
         let mut preps = Vec::with_capacity(slots.len());
         for (j, sl) in slots.iter().enumerate() {
+            let (replay, write_ckpt) = q4_slot_state_form(replay, write_ckpt, sl);
             let ssp = format!("{}{spfx}", sl.pfx);
             let st = sl.t;
             let ns = sl.ns;
@@ -1182,6 +1210,7 @@ fn append_q4_gdn_slots_cal(
         // 2. Every slot's GDN recurrence (`gaudium_gdn_f32r` for replay, `f32v`/`f32` otherwise)
         let mut os = Vec::with_capacity(slots.len());
         for (j, sl) in slots.iter().enumerate() {
+            let (replay, write_ckpt) = q4_slot_state_form(replay, write_ckpt, sl);
             let ssp = format!("{}{spfx}", sl.pfx);
             let st = sl.t;
             let ns = sl.ns;
@@ -3172,7 +3201,9 @@ pub fn build_q4_batched_decode_step_graph_mode(
         Some(xn) => append_hc_read_from_xn(&mut gb, xn, "F_hc_", "F_", hid, hc, lr, false, b),
         None => append_hc_read(&mut gb, r, "F_hc_", "F_", hid, hc, lr, false, b),
     };
-    let logits = crate::engine::lm_head::add_lm_head(&mut gb, spec, h_final, b, "logits", false);
+    // Only K=0 needs per-slot readout. The lane arena sizes this tensor for the
+    // largest admitted batch, even if it is the first recipe fetched lazily.
+    let logits = crate::engine::lm_head::add_lm_head(&mut gb, spec, h_final, b, "logits", true);
     let tokens = gb.add_persistent_tensor("tokens", SynDataType::Int32, &[1, b]);
     if sampled {
         let widths = vec![1u64; b as usize];
@@ -3583,6 +3614,188 @@ pub fn build_q4_spec_dflash2_step_graph_slots_mode(
     gb
 }
 
+/// Recipe name of [`build_q4_df2_plain_step`].
+pub(super) fn q4_df2_plain_step_name(width: u64) -> String {
+    format!("g_q4_df2_plain_T{width}_C1_mmew")
+}
+
+/// Can one launch carry a greedy DFlash2 verify of `width` rows and one plain `K = 0` row?
+// TODO(rusty-bends-overhaul): prove `width + 1` packed rows keep a BF16 Wave MME geometry, the
+// verify rows fit the drafter block (`width <= dc.block`, the slot's replay ring rows), and the
+// recipe name stays unique because every other precision is refused here.
+pub(super) fn q4_df2_plain_ok(spec: &ModelSpec, dc: &DFlash2Cfg, width: u64) -> bool {
+    matches!(width, 2 | 4 | 8)
+        && width <= dc.block
+        && !spec.fp8_weights
+        && !spec.fp8_moe_experts
+        && spec.lm_head == crate::engine::lm_head::LmHeadPrecision::Bf16
+        && crate::engine::mme_moe::mme_wave_bf16_eligible(spec, true, false, width + 1)
+}
+
+/// One launch for two lanes on the first KV chunk (`g_q4_df2_plain_T{width}_C1_mmew`, BF16 Wave
+/// MME): slot 0 is the greedy DFlash2 replay verify of `width` rows with its accept and its
+/// drafter, slot 1 one ordinary `K = 0` row read out by the on-card sampler. The trunk runs once
+/// over the `width + 1` packed rows, so every projection, routed-MoE wave and the readout matrix
+/// are read once instead of once per launch.
+///
+/// Slot 0 binds what a slot of `g_q4_spec_df2r_B2_*` binds (`s0_ids {width}`, `s0_cursor`,
+/// `s0_a_in`, `s0_rp_first`, replay rings of `dc.block` rows, `s0_a_out`, `s0_cursor_out`,
+/// `s0_emitted`, the `s0_` drafter state). Slot 1 binds what slot 1 of `g_q4_sbstep_B2_*` binds
+/// (`s1_cursor`, `zero_slot`, `s1_L*_{S,cs,ps}_{in,out}` and their one-row checkpoints, its KV
+/// and indexer caches, `s1_samp_f` / `s1_samp_i`), plus its own `s1_ids {1}` and
+/// `s1_tokens {1, 1}`. `L*_ple_emb` holds the `width + 1` rows, slot 0 first. The logits are not
+/// kept: no host pick, penalty, log-probability or tap reads this step.
+// TODO(rusty-bends-overhaul): prove slot 1's nodes equal the two-lane sampled `K = 0` step's
+// slot-1 nodes, slot 0's equal a replay verify slot's, the argmax reads exactly the verify
+// columns, and the accept and the drafter read no row of slot 1.
+pub(super) fn build_q4_df2_plain_step(
+    spec: &ModelSpec,
+    dc: &DFlash2Cfg,
+    lmax: u64,
+    width: u64,
+    gdn_fast: bool,
+    mme_wave: bool,
+    elf_hashes: &[(String, String)],
+) -> GraphBuilder {
+    assert!(
+        q4_df2_plain_ok(spec, dc, width),
+        "shared DFlash2 and K=0 step: BF16 Wave MME with 2, 4 or 8 verify rows only (width {width})"
+    );
+    let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
+    let hid = spec.hidden;
+    let hc = q4.hc_count;
+    let lr = q4.hc_lowrank;
+    let rw = hc_width(hc, hid);
+    let widths = [width, 1];
+    let total_rows = packed_rows(&widths);
+    let i32s = SynDataType::Int32;
+    let (vp, pp) = (slot_pfx(0), slot_pfx(1));
+
+    let mut gb = GraphBuilder::new(q4_df2_plain_step_name(width));
+    for (k, h) in elf_hashes {
+        gb.record_kernel_elf_hash(k, h);
+    }
+    gb.set_fp8_weights(spec.fp8_weights);
+    // As in other batched steps, the byte model describes the unfused MoE
+    // weights. Only the Wave form is eligible for compilation or execution.
+    gb.set_mme_wave(mme_wave);
+    let table =
+        gb.get_or_add_persistent_tensor("embed_table", SynDataType::Bf16, &[hid, spec.vocab]);
+    let rope_c = gb.get_or_add_persistent_tensor("rope_c", SynDataType::Float, &[128, lmax]);
+    let rope_s = gb.get_or_add_persistent_tensor("rope_s", SynDataType::Float, &[128, lmax]);
+
+    let ids = gb.add_persistent_tensor(format!("{vp}ids"), i32s, &[width]);
+    let cursor = gb.add_persistent_tensor(format!("{vp}cursor"), i32s, &[1]);
+    let a_in = gb.add_persistent_tensor(format!("{vp}a_in"), i32s, &[1]);
+    let rp_first = gb.get_or_add_persistent_tensor(format!("{vp}rp_first"), i32s, &[1]);
+    let plain_ids = gb.add_persistent_tensor(format!("{pp}ids"), i32s, &[1]);
+    let plain_cursor = gb.add_persistent_tensor(format!("{pp}cursor"), i32s, &[1]);
+    let zero_slot = gb.get_or_add_persistent_tensor("zero_slot", i32s, &[1]);
+    let slots = [
+        Q4StepSlot {
+            pfx: vp.clone(),
+            t: width,
+            cursor,
+            slot: a_in,
+            rp_first: Some(rp_first),
+            ns: dc.block,
+        },
+        Q4StepSlot {
+            pfx: pp.clone(),
+            t: 1,
+            cursor: plain_cursor,
+            slot: zero_slot,
+            rp_first: None,
+            ns: 1,
+        },
+    ];
+
+    let all_ids = gb.add_intermediate("sp_all_ids", i32s, &[total_rows]);
+    gb.op_concat("sp_ids_cat", &[ids, plain_ids], all_ids, 0);
+    let x0 = gb.add_intermediate("x0", SynDataType::Bf16, &[hid, total_rows]);
+    gb.op_gather_bf16("embed", table, all_ids, x0, 1);
+    let (layer_out, pending_xn) = append_q4_decoder_trunk_slots(
+        &mut gb, spec, x0, rope_c, rope_s, &slots, 1, lmax, true, gdn_fast,
+    );
+    let r = *layer_out.last().expect("at least one trunk layer");
+    gb.set_fp8_weights(false);
+    gb.set_mme_wave(false);
+    let (h_final, _) = match pending_xn {
+        Some(xn) => append_hc_read_from_xn(&mut gb, xn, "F_hc_", "F_", hid, hc, lr, false, total_rows),
+        None => append_hc_read(&mut gb, r, "F_hc_", "F_", hid, hc, lr, false, total_rows),
+    };
+    let logits =
+        crate::engine::lm_head::add_lm_head(&mut gb, spec, h_final, total_rows, "logits", false);
+    let cols = split_slot_cols(&mut gb, logits, SynDataType::Bf16, spec.vocab, &widths, "logits", |j| {
+        format!("{}logit_col", slot_pfx(j as u64))
+    });
+
+    // Slot 0 stays greedy: the argmax of its own columns feeds the accept and the drafter.
+    let tokens = gb.add_intermediate(format!("{vp}tok_col"), i32s, &[1, width]);
+    gb.op_argmax_bf16("argmax", cols[0], tokens, 0);
+    // Slot 1 is the two-lane sampled K=0 readout of its one column, at its own cursor.
+    let at = SamplerAt {
+        base: plain_cursor,
+        off: 0,
+        role: 0,
+    };
+    append_sampler_as(
+        &mut gb,
+        cols[1],
+        spec.vocab,
+        1,
+        &at,
+        &format!("{pp}tokens"),
+        &format!("{pp}samp_f"),
+        &format!("{pp}samp_i"),
+        None,
+    );
+
+    let parent = gb.get_or_add_persistent_tensor("sp_parent", i32s, &[width]);
+    let depth = gb.get_or_add_persistent_tensor("sp_depth", i32s, &[width]);
+    let a_out = gb.add_persistent_tensor(format!("{vp}a_out"), i32s, &[1]);
+    let cursor_out = gb.add_persistent_tensor(format!("{vp}cursor_out"), i32s, &[1]);
+    let emitted = gb.add_persistent_tensor(format!("{vp}emitted"), i32s, &[width]);
+    let fix_out = gb.add_intermediate(format!("{vp}fix_out"), i32s, &[2]);
+    gb.add_node(
+        "gaudium_accept_t",
+        format!("{vp}accept"),
+        &[ids, tokens, cursor, parent, depth],
+        &[a_out, cursor_out, emitted, fix_out],
+        &[],
+    );
+
+    // The drafter sees the verify rows only: the plain row is cut from each tap before its mean.
+    let taps: Vec<TensorId> = dc
+        .taps
+        .iter()
+        .enumerate()
+        .map(|(i, &l)| {
+            let own = split_slot_cols(
+                &mut gb,
+                layer_out[l],
+                SynDataType::Bf16,
+                rw,
+                &widths,
+                &format!("df_tap_rows_{i}"),
+                |j| format!("{}df_tap_rows_{i}", slot_pfx(j as u64)),
+            )[0];
+            append_hc_mean(&mut gb, own, &format!("df_tap_{i}"), false, &format!("dft{i}_"), hid, hc, width)
+        })
+        .collect();
+    let verify = StepSlot {
+        pfx: vp,
+        samp: Default::default(),
+        t: width,
+        cursor,
+        tokens,
+        a_out,
+        cursor_out,
+    };
+    dflash2::append_step_drafter_slots(&mut gb, spec, dc, &taps, &[verify], depth, lmax);
+    gb
+}
+
 /// Experimental DFlash2 speculative step with a 1-row native MTP gate (`mtp_gate_id {1}`).
 #[allow(clippy::too_many_arguments)]
 pub fn build_q4_spec_dflash2_mtp_gate_step_graph_with(
@@ -3681,4 +3894,364 @@ pub fn build_q4_spec_dflash2_mtp_gate_step_graph_slots_mode(
     }
 
     gb
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{drafter_cfg, spec_35b};
+    use super::*;
+    use crate::engine::sampler::SAMP_RSEL;
+    use crate::synapse::graph::TensorView;
+    use std::collections::BTreeMap;
+
+    const LMAX: u64 = 4096;
+
+    fn replay_hashes() -> Vec<(String, String)> {
+        vec![(spec_replay::GDNR_ELF.to_owned(), "r".to_owned())]
+    }
+
+    fn plain_step(width: u64, gdn_fast: bool) -> GraphBuilder {
+        build_q4_df2_plain_step(&spec_35b(), &drafter_cfg(), LMAX, width, gdn_fast, true, &replay_hashes())
+    }
+
+    /// The two-lane on-card sampled `K = 0` step on the first KV chunk (BF16 Wave MME).
+    fn k0_pair(gdn_fast: bool) -> GraphBuilder {
+        build_q4_batched_decode_step_graph_mode(
+            &spec_35b(), LMAX, 1, 2, gdn_fast, true, true, &replay_hashes(),
+        )
+    }
+
+    /// The replay DFlash2 verify step over `widths` on the first KV chunk (BF16 Wave MME).
+    fn verify_step(widths: &[u64], gdn_fast: bool) -> GraphBuilder {
+        let dc = drafter_cfg();
+        build_q4_spec_dflash2_step_graph_slots_mode(
+            &spec_35b(), &dc, LMAX, 1, widths, dc.block, gdn_fast, true, true, &replay_hashes(),
+        )
+    }
+
+    /// Persistent tensors as `name -> (dtype, dims)`.
+    fn persistent(g: &GraphBuilder) -> BTreeMap<String, (SynDataType, Vec<u64>)> {
+        g.persistent_tensor_specs().into_iter().map(|(n, dt, dims, _)| (n, (dt, dims))).collect()
+    }
+
+    type Io = Vec<(String, Vec<u64>, u64)>;
+    /// A node as `(kernel, params, inputs, outputs)`, each tensor as `(name, dims, bytes)`.
+    type Sig = (String, Vec<u8>, Io, Io);
+
+    fn io(ts: &[TensorView<'_>]) -> Io {
+        ts.iter().map(|t| (t.name.to_owned(), t.dims.to_vec(), t.bytes)).collect()
+    }
+
+    /// The nodes whose name passes `keep`, by name.
+    fn nodes(g: &GraphBuilder, keep: impl Fn(&str) -> bool) -> BTreeMap<String, Sig> {
+        let views = g.node_io_views();
+        let picked: Vec<_> = views.iter().filter(|n| keep(n.name)).collect();
+        let by_name: BTreeMap<String, Sig> = picked
+            .iter()
+            .map(|n| {
+                let params = g.node_params(n.name).expect("node").to_vec();
+                (n.name.to_owned(), (n.guid.to_owned(), params, io(&n.inputs), io(&n.outputs)))
+            })
+            .collect();
+        assert_eq!(by_name.len(), picked.len(), "node names are unique");
+        by_name
+    }
+
+    /// The nodes after `after` as sorted `(kernel, params, input dims, output dims)`: a section's
+    /// shape, whatever its tensors are called.
+    fn section_after(g: &GraphBuilder, after: &str, skip: impl Fn(&str) -> bool) -> Vec<(String, Vec<u8>, Vec<Vec<u64>>, Vec<Vec<u64>>)> {
+        let views = g.node_io_views();
+        let at = views.iter().position(|n| n.name == after).expect("section start");
+        let dims = |ts: &[TensorView<'_>]| ts.iter().map(|t| t.dims.to_vec()).collect::<Vec<_>>();
+        let mut out: Vec<_> = views[at + 1..]
+            .iter()
+            .filter(|n| !skip(n.name))
+            .map(|n| {
+                let params = g.node_params(n.name).expect("node").to_vec();
+                (n.guid.to_owned(), params, dims(&n.inputs), dims(&n.outputs))
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn slot_form(step_replay: bool, write_ckpt: bool, rp: bool, t: u64, ns: u64) -> (bool, bool) {
+        let mut gb = GraphBuilder::new("slot_form");
+        let x = gb.add_persistent_tensor("x", SynDataType::Int32, &[1]);
+        let sl = Q4StepSlot {
+            pfx: String::new(),
+            t,
+            cursor: x,
+            slot: x,
+            rp_first: rp.then_some(x),
+            ns,
+        };
+        q4_slot_state_form(step_replay, write_ckpt, &sl)
+    }
+
+    #[test]
+    fn slot_state_form_only_changes_a_plain_slot_of_a_replay_step() {
+        // Every existing step: its slots agree, so each keeps the step's own form.
+        for write_ckpt in [false, true] {
+            for (t, ns) in [(1, 1), (8, 8), (2, 8)] {
+                assert_eq!(slot_form(false, write_ckpt, false, t, ns), (false, write_ckpt));
+                assert_eq!(slot_form(true, write_ckpt, true, t, ns), (true, write_ckpt));
+            }
+            // The one new case: a K=0 row next to replay slots has no ring and no checkpoints.
+            assert_eq!(slot_form(true, write_ckpt, false, 1, 1), (false, false));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "one K=0 row")]
+    fn slot_state_form_refuses_a_wide_plain_slot() {
+        slot_form(true, true, false, 2, 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "one K=0 row")]
+    fn slot_state_form_refuses_a_plain_slot_with_a_state_ring() {
+        slot_form(true, true, false, 1, 8);
+    }
+
+    #[test]
+    fn df2_plain_step_is_refused_outside_bf16_wave_widths() {
+        let (spec, dc) = (spec_35b(), drafter_cfg());
+        for width in [2, 4, 8] {
+            assert!(q4_df2_plain_ok(&spec, &dc, width));
+            assert_eq!(q4_df2_plain_step_name(width), format!("g_q4_df2_plain_T{width}_C1_mmew"));
+        }
+        for width in [0, 1, 3, 6, 12, 16] {
+            assert!(!q4_df2_plain_ok(&spec, &dc, width), "width {width}");
+        }
+        let mut short = dc.clone();
+        short.block = 4;
+        assert!(q4_df2_plain_ok(&spec, &short, 4) && !q4_df2_plain_ok(&spec, &short, 8));
+        let mut fp8 = spec.clone();
+        fp8.fp8_weights = true;
+        fp8.fp8_moe_experts = true;
+        let mut hybrid = spec.clone();
+        hybrid.fp8_moe_experts = true;
+        let mut lm8 = spec.clone();
+        lm8.lm_head = crate::engine::lm_head::LmHeadPrecision::Fp8;
+        let mut dense = spec.clone();
+        dense.moe_routed = false;
+        for other in [&fp8, &hybrid, &lm8, &dense] {
+            assert!(!q4_df2_plain_ok(other, &dc, 8));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "BF16 Wave MME")]
+    fn df2_plain_step_builder_refuses_fp8() {
+        let mut fp8 = spec_35b();
+        fp8.fp8_weights = true;
+        fp8.fp8_moe_experts = true;
+        build_q4_df2_plain_step(&fp8, &drafter_cfg(), LMAX, 8, true, true, &replay_hashes());
+    }
+
+    #[test]
+    fn df2_plain_step_packs_three_five_or_nine_rows_through_one_trunk() {
+        let spec = spec_35b();
+        let q4 = spec.qwen4.as_ref().unwrap();
+        let gdn_layers = (0..spec.n_layers as usize).filter(|&l| !spec.is_full_attention_layer(l)).count();
+        let ple_layers = validated_ple_layers(&spec).unwrap().len();
+        // (verify rows, slot rows, slots per wave, waves, slots): nine rows need a second wave,
+        // like the ten rows of `g_q4_spec_df2r_B2_W8_2`
+        for (width, c, wave_slots, waves, total) in [(2, 3, 24, 1, 24), (4, 5, 40, 1, 40), (8, 9, 64, 2, 128)] {
+            let rows = width + 1;
+            let geom = crate::engine::mme_moe::wave_geometry(spec.experts_per_tok, rows, spec.n_experts)
+                .expect("wave geometry");
+            assert_eq!((geom.c, geom.wave_slots, geom.n_waves, geom.total_slots), (c, wave_slots, waves, total));
+            // what the staged bucket tables take (`mme_moe::buckets`): 2..=16 rows, at most two
+            // waves of 8..=64 slots in eights, and a slot for every route of every row
+            assert!((2..=16).contains(&geom.c) && geom.n_waves <= 2);
+            assert!((8..=64).contains(&geom.wave_slots) && geom.wave_slots % 8 == 0);
+            assert!(geom.total_slots >= spec.experts_per_tok * geom.c);
+            for gdn_fast in [false, true] {
+                let g = plain_step(width, gdn_fast);
+                assert_eq!(g.recipe_name(), format!("g_q4_df2_plain_T{width}_C1_mmew"));
+                let views = g.node_io_views();
+                let count = |op: &str| views.iter().filter(|n| n.guid == op).count();
+                let plans: Vec<_> = views.iter().filter(|n| n.guid == "gaudium_moe_wave_plan").collect();
+                assert_eq!(plans.len(), spec.n_layers as usize);
+                for p in &plans {
+                    assert_eq!(g.node_params(p.name).unwrap(), u32_params(&[spec.n_experts as u32, c as u32]));
+                    assert_eq!(p.inputs[0].dims, [spec.experts_per_tok, rows]);
+                    assert_eq!(p.outputs[2].dims, [total]);
+                }
+                assert_eq!(count("gaudium_moe_mgather"), spec.n_layers as usize);
+                assert_eq!(count("moe_bf16"), 0);
+                assert_eq!(count("gaudium_gdn_f32r"), gdn_layers);
+                let plain_gdn = if gdn_fast { "gaudium_gdn_f32v" } else { "gaudium_gdn_f32" };
+                assert_eq!(count(plain_gdn), gdn_layers);
+                assert_eq!(count("gaudium_gdn_f32") + count("gaudium_gdn_f32v"), gdn_layers);
+                assert_eq!(count("gaudium_ple_conv"), 2 * ple_layers);
+                assert_eq!(count("gaudium_accept_t"), 1);
+                assert_eq!(count("argmax_fwd_bf16"), 1);
+                assert_eq!(count("gaudium_samp_bmax"), 1);
+                assert_eq!(count("gaudium_samp_final"), 1);
+                assert_eq!(count("gaudium_df_ids"), 1);
+                let all: BTreeMap<_, _> =
+                    g.all_tensor_specs().into_iter().map(|(n, _, dims, _)| (n, dims)).collect();
+                assert_eq!(all["x0"], [spec.hidden, rows]);
+                assert_eq!(all["sp_all_ids"], [rows]);
+                assert_eq!(all["logits"], [spec.vocab, rows]);
+                for l in validated_ple_layers(&spec).unwrap() {
+                    assert_eq!(all[&format!("L{l}_ple_emb")], [q4.ple_embed_dim, rows]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn df2_plain_step_binds_a_verify_slot_and_a_k0_slot_and_nothing_else() {
+        let i32s = SynDataType::Int32;
+        for gdn_fast in [false, true] {
+            let k0 = persistent(&k0_pair(gdn_fast));
+            for width in [2, 4, 8] {
+                let got = persistent(&plain_step(width, gdn_fast));
+                let verify = persistent(&verify_step(&[width, width], gdn_fast));
+                let of = |m: &BTreeMap<String, (SynDataType, Vec<u64>)>, pfx: &str| -> BTreeMap<String, (SynDataType, Vec<u64>)> {
+                    m.iter().filter(|(n, _)| n.starts_with(pfx)).map(|(n, s)| (n.clone(), s.clone())).collect()
+                };
+                // slot 0: exactly a replay verify slot of the two-lane speculative step
+                assert_eq!(of(&got, "s0_"), of(&verify, "s0_"), "width {width}");
+                // slot 1: exactly slot 1 of the two-lane sampled K=0 step, plus its own scalar I/O
+                let mut plain = of(&k0, "s1_");
+                assert!(plain.insert("s1_ids".into(), (i32s, vec![1])).is_none());
+                assert!(plain.insert("s1_tokens".into(), (i32s, vec![1, 1])).is_none());
+                assert_eq!(of(&got, "s1_"), plain, "width {width}");
+                for (name, dims) in [("s1_samp_f", vec![8]), ("s1_samp_i", vec![8]), ("s1_cursor", vec![1])] {
+                    assert_eq!(got[name].1, dims);
+                }
+                // the rest: the verify step's shared tensors (weights, Wave MME sentinels, router
+                // and metadata, tables), with only the packed PLE rows one wider
+                let shared = |m: &BTreeMap<String, (SynDataType, Vec<u64>)>| -> BTreeMap<String, (SynDataType, Vec<u64>)> {
+                    m.iter()
+                        .filter(|(n, _)| !n.starts_with("s0_") && !n.starts_with("s1_"))
+                        .map(|(n, s)| (n.clone(), s.clone()))
+                        .collect()
+                };
+                let (mut mine, theirs) = (shared(&got), shared(&verify));
+                for (name, spec) in &theirs {
+                    if name.ends_with("_ple_emb") {
+                        assert_eq!(spec.1[1], 2 * width);
+                        assert_eq!(mine[name], (spec.0, vec![spec.1[0], width + 1]));
+                    } else {
+                        assert_eq!(&mine[name], spec, "{name}");
+                    }
+                }
+                mine.retain(|n, _| !theirs.contains_key(n));
+                // and the two tensors a K=0 slot adds, as the K=0 step has them
+                assert_eq!(mine.keys().map(String::as_str).collect::<Vec<_>>(), [SAMP_RSEL, "zero_slot"]);
+                for (name, spec) in &mine {
+                    assert_eq!(&k0[name], spec);
+                }
+                // no host readout of this step: the K=0 step's packed I/O and kept logits are gone
+                for gone in ["ids", "tokens", "logits", "s1_emitted", "s1_a_in", "s1_a_out", "s1_rp_first", "s1_next_ids"] {
+                    assert!(!got.contains_key(gone), "{gone}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn df2_plain_slot_one_runs_the_two_lane_sampled_k0_slot_nodes() {
+        for gdn_fast in [false, true] {
+            let want = nodes(&k0_pair(gdn_fast), |n| n.starts_with("s1_"));
+            // what has to match is in there: the state transition, the PLE conv, the sampler
+            for part in ["s1_L0_gdn_prep", "s1_L0_gdn_gate", "s1_L0_gdn", "s1_tokens_sgumbel", "s1_tokens_sfinal"] {
+                assert!(want.contains_key(part), "{part}");
+            }
+            assert!(want.keys().any(|n| n.ends_with("_ple_conv")));
+            assert!(want.keys().any(|n| n.ends_with("_attn_prep")));
+            for width in [2, 4, 8] {
+                let g = plain_step(width, gdn_fast);
+                let got = nodes(&g, |n| n.starts_with("s1_"));
+                assert_eq!(got.keys().collect::<Vec<_>>(), want.keys().collect::<Vec<_>>());
+                for (name, node) in &got {
+                    assert_eq!(node, &want[name], "{name} at width {width}");
+                }
+                // recurrence: the plain kernel on the lane's single state, no checkpoint rows
+                let gdn = &got["s1_L0_gdn"];
+                assert_eq!(gdn.0, if gdn_fast { "gaudium_gdn_f32v" } else { "gaudium_gdn_f32" });
+                assert_eq!(gdn.1, u32_params(&[0]));
+                assert_eq!(gdn.2[0].0, "s1_L0_S_in");
+                assert_eq!(gdn.2[6].0, "zero_slot");
+                assert_eq!(gdn.3[1].0, "s1_L0_S_out");
+                assert_eq!(gdn.3[2], ("s1_L0_S_ckpt".into(), vec![64, 256, spec_35b().gdn_v_heads, 1], gdn.3[2].2));
+                // sampler: the lane's own parameters at its own cursor, target role, offset 0
+                let gumbel = &got["s1_tokens_sgumbel"];
+                assert_eq!(gumbel.1, u32_params(&[0, 0, 1]));
+                let names: Vec<&str> = gumbel.2.iter().map(|t| t.0.as_str()).collect();
+                assert_eq!(names[..5], ["s1_logit_col", SAMP_RSEL, "s1_cursor", "s1_samp_f", "s1_samp_i"]);
+                assert_eq!(gumbel.2[0].1, [spec_35b().vocab, 1]);
+                assert_eq!(got["s1_tokens_sfinal"].3[0].0, "s1_tokens");
+            }
+        }
+    }
+
+    #[test]
+    fn df2_plain_slot_zero_stays_a_greedy_replay_verify_slot_and_alone_feeds_the_drafter() {
+        let (spec, dc) = (spec_35b(), drafter_cfg());
+        let rw = hc_width(spec.qwen4.as_ref().unwrap().hc_count, spec.hidden);
+        for gdn_fast in [false, true] {
+            for width in [2, 4, 8] {
+                let g = plain_step(width, gdn_fast);
+                // trunk and accept: slot 0 of the two-lane replay verify step, node for node
+                let trunk = |n: &str| n.starts_with("s0_L") || n == "s0_accept";
+                let got = nodes(&g, trunk);
+                let want = nodes(&verify_step(&[width, width], gdn_fast), trunk);
+                assert_eq!(got.keys().collect::<Vec<_>>(), want.keys().collect::<Vec<_>>());
+                for (name, node) in &got {
+                    assert_eq!(node, &want[name], "{name} at width {width}");
+                }
+                assert_eq!(got["s0_L0_gdn"].0, "gaudium_gdn_f32r");
+
+                // readout: the argmax of the verify columns only, no sampler on them
+                let views = g.node_io_views();
+                let argmax = views.iter().find(|n| n.guid == "argmax_fwd_bf16").unwrap();
+                assert_eq!((argmax.inputs[0].name, argmax.inputs[0].dims), ("s0_logit_col", &[spec.vocab, width][..]));
+                assert_eq!((argmax.outputs[0].name, argmax.outputs[0].dims), ("s0_tok_col", &[1, width][..]));
+                let solo = verify_step(&[width], gdn_fast);
+                let solo_argmax = solo.node_io_views().into_iter().find(|n| n.guid == "argmax_fwd_bf16").unwrap();
+                assert_eq!(g.node_params("argmax"), solo.node_params(solo_argmax.name));
+                assert_eq!(solo_argmax.inputs[0].dims, argmax.inputs[0].dims);
+                let split = views.iter().find(|n| n.name == "logits").unwrap();
+                assert_eq!(split.inputs[0].dims, [spec.vocab, width + 1]);
+                assert_eq!(split.outputs.iter().map(|t| t.name).collect::<Vec<_>>(), ["s0_logit_col", "s1_logit_col"]);
+                for n in views.iter().filter(|n| n.guid.starts_with("gaudium_samp_")) {
+                    assert!(n.name.starts_with("s1_tokens_"), "{}", n.name);
+                    assert!(n.inputs.iter().all(|t| !t.name.starts_with("s0_")), "{}", n.name);
+                }
+                for n in views.iter().filter(|n| matches!(n.guid, "gaudium_accept_t" | "gaudium_df_ids" | "gaudium_df_next")) {
+                    assert_eq!(n.inputs.iter().filter(|t| t.name == "s0_tok_col").count(), 1, "{}", n.name);
+                }
+
+                // drafter: the plain row is cut from every tap, and what follows the accept is
+                // the single-stream drafter section over `width` rows
+                let cut = |n: &str| n.starts_with("df_tap_rows_");
+                let cuts: Vec<_> = views.iter().filter(|n| cut(n.name)).collect();
+                assert_eq!(cuts.len(), dc.taps.len());
+                for n in &cuts {
+                    assert_eq!(n.inputs[0].dims, [rw, width + 1]);
+                    assert_eq!(n.outputs.iter().map(|t| t.dims.to_vec()).collect::<Vec<_>>(), [vec![rw, width], vec![rw, 1]]);
+                }
+                assert_eq!(
+                    section_after(&g, "s0_accept", cut),
+                    section_after(&solo, "accept", |_| false),
+                    "width {width}"
+                );
+                let at = views.iter().position(|n| n.name == "s0_accept").unwrap();
+                for n in &views[at + 1..] {
+                    assert!(n.inputs.iter().all(|t| !t.name.starts_with("s1_")), "{} reads slot 1", n.name);
+                }
+                let all: BTreeMap<_, _> = g.all_tensor_specs().into_iter().map(|(n, _, dims, _)| (n, dims)).collect();
+                for i in 0..dc.taps.len() {
+                    assert_eq!(all[&format!("df_tap_{i}")], [spec.hidden, width]);
+                }
+            }
+        }
+    }
 }

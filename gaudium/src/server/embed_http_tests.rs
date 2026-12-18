@@ -212,6 +212,7 @@ fn build_embed_harness(
 
     let n = reg.len();
     let state = Arc::new(AppState {
+        comparison: None,
         cfg,
         models: reg,
         slot: Mutex::new(EngineSlot {
@@ -495,6 +496,7 @@ fn props_slots_models_and_api_key_auth_reflect_per_model_batch_ctx_and_parallel(
     let slots = parsed(&slots_txt);
     assert_eq!(slots.as_array().unwrap().len(), 6);
     assert_eq!(at(&slots, &["0", "n_ctx"]).as_u64(), Some(512));
+    assert!(at(&slots, &["0"]).get("kv_cache").is_none());
 
     let (st, models_txt) = eh.h.exchange_with(
         "GET",

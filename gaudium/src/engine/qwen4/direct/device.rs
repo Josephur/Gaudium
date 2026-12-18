@@ -36,7 +36,7 @@ fn check(call: &str, status: i32) -> Result<()> {
 }
 
 static OPEN: AtomicBool = AtomicBool::new(false);
-pub(super) struct Exclusive;
+pub(crate) struct Exclusive;
 
 impl Drop for Exclusive {
     fn drop(&mut self) {
@@ -65,18 +65,35 @@ fn granted(record: &str, owner: &str, now: u64) -> bool {
             .any(|l| l.strip_prefix("stuck=").is_some_and(|s| !s.is_empty()))
 }
 
-pub(super) struct Lease {
+// TODO(rusty-bends-overhaul): a renewal may change the expiry, but a
+// replacement ticket with the same owner name belongs to a different PID.
+fn same_ticket(holder:&str, parent:Option<u32>)->bool{
+    let Some(pid)=parent else{return true};
+    let mut pids=holder.lines().filter_map(|l|l.strip_prefix("pid="));
+    pid>0 && pids.next().and_then(|s|s.parse::<u32>().ok())==Some(pid) && pids.next().is_none()
+}
+
+pub(crate) struct Lease {
+    parent: Option<u32>,
     owner: String,
     holder: PathBuf,
 }
 
 impl Lease {
     // TODO(rusty-bends-overhaul): All SCAL entry points hold this guard through final drain and context teardown.
-    pub(super) fn acquire() -> Result<(Exclusive, Self)> {
+    pub(crate) fn acquire() -> Result<(Exclusive, Self)> {
+        Self::acquire_for(None)
+    }
+
+    pub(crate) fn acquire_for(parent: Option<u32>) -> Result<(Exclusive, Self)> {
+        if crate::signals::term_requested() {
+            return Err("stop requested before Direct SCAL open".into());
+        }
         OPEN.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| "Direct SCAL already active")?;
         let exclusive = Exclusive;
         let lease = Lease {
+            parent,
             owner: std::env::var("GAUDI_CARD_OWNER").map_err(error)?,
             holder: PathBuf::from(
                 std::env::var_os("GAUDI_CARDLOCK_DIR")
@@ -90,13 +107,23 @@ impl Lease {
         lease.verify()?;
         Ok((exclusive, lease))
     }
-    pub(super) fn verify(&self) -> Result<()> {
+
+    // Only at a completed program boundary, never in the middle of a
+    // submission, its completion wait or owner teardown.
+    pub(crate) fn before_program(&self) -> Result<()> {
+        if crate::signals::term_requested() {
+            return Err("stop requested between Direct SCAL programs".into());
+        }
+        self.verify()
+    }
+
+    pub(crate) fn verify(&self) -> Result<()> {
         let record = std::fs::read_to_string(&self.holder).map_err(error)?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(error)?
             .as_secs();
-        if !granted(&record, &self.owner, now) {
+        if !granted(&record, &self.owner, now) || !same_ticket(&record,self.parent) {
             return Err("Direct SCAL requires an active gaudi-card grant".into());
         }
         Ok(())
@@ -191,6 +218,8 @@ impl Context {
         lease.verify()?;
         // SAFETY: granted isolated process, first Gaudi 2, no foreign context.
         let fd = unsafe { (api.hlthunk_open)(scal::HLTHUNK_DEVICE_GAUDI2, ptr::null()) };
+        // These raw calls bypass the SDK's session callbacks.
+        crate::signals::reassert();
         if fd < 0 {
             return Err(format!("Direct SCAL open returned {fd}"));
         }
@@ -210,15 +239,14 @@ impl Context {
             if (owner.api.hlthunk_get_device_name_from_fd)(fd) != scal::HLTHUNK_DEVICE_GAUDI2 {
                 return Err("Direct SCAL needs Gaudi 2".into());
             }
-            check(
-                "init",
-                (owner.api.scal_init)(
-                    fd,
-                    c":/default.json".as_ptr(),
-                    &mut handle,
-                    owner.sync.as_mut_ptr().cast(),
-                ),
-            )?;
+            let status = (owner.api.scal_init)(
+                fd,
+                c":/default.json".as_ptr(),
+                &mut handle,
+                owner.sync.as_mut_ptr().cast(),
+            );
+            crate::signals::reassert();
+            check("init", status)?;
         }
         if handle.is_null() {
             return Err("SCAL init returned no instance".into());
@@ -320,10 +348,12 @@ impl Context {
             }
             if !self.handle.is_null() {
                 (self.api.scal_destroy)(self.handle);
+                crate::signals::reassert();
                 self.handle = ptr::null_mut();
             }
             if self.fd >= 0 {
                 status = status.and(check("close", (self.api.hlthunk_close)(self.fd)));
+                crate::signals::reassert();
                 self.fd = -1;
             }
         }
@@ -736,6 +766,16 @@ mod tests {
         for n in [0, 2, 7, 9, 128] {
             assert!(completion_target(0, n).is_err());
         }
+    }
+
+    #[test]
+    fn queued_worker_must_keep_its_parent_ticket() {
+        for suffix in ["", "pid=3", "pid=0", "pid=bad", "pid=13\npid=13", "pid=13\npid=0"] {
+            let record=format!("owner=gaudium\nlease_until=99\n{suffix}");
+            assert!(!same_ticket(&record, Some(13)));
+            assert!(same_ticket(&record, None));
+        }
+        assert!(same_ticket("pid=13\nowner=x", Some(13)));
     }
 
     #[test]
