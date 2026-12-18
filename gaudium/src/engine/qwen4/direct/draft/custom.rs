@@ -185,6 +185,10 @@ macro_rules! per_width {
                 const $t: u32 = 32;
                 $launch
             }
+            64 => {
+                const $t: u32 = 64;
+                $launch
+            }
             // `contract` admits no other width.
             _ => {
                 const $t: u32 = 8;

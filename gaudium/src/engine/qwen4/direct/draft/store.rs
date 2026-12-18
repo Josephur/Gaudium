@@ -97,7 +97,7 @@ pub struct Options {
 }
 
 impl Options {
-    /// One KV chunk, 32-row prompt passes, rings and the default draft vocabulary.
+    /// One KV chunk, prompt passes of up to 64 rows, rings and the default draft vocabulary.
     pub const fn direct() -> Self {
         Self {
             lmax: KV_CHUNK,

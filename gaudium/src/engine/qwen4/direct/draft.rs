@@ -23,7 +23,7 @@ pub use lower::{Bindings, Bound, Layout};
 type Result<T> = std::result::Result<T, String>;
 
 /// Verify rows of a step this plan follows (the compact Wave widths).
-pub const WIDTHS: [u64; 4] = [2, 4, 8, 32];
+pub const WIDTHS: [u64; 5] = [2, 4, 8, 32, 64];
 /// The program that sums the FP32 parts of a folded product and rounds once.
 pub const FOLD_SUM: &str = "direct_df_fold_sum";
 /// Tensor descriptors of one TPC launch (`Gaudi2TpcDesc::c_max_tensors_nr`,
@@ -274,9 +274,11 @@ fn admit(spec: &ModelSpec, dc: &DFlash2Cfg, g: Geometry) -> Result<()> {
     if dc.lookup.rows != 0 {
         return Err("Direct DFlash2 drafter does not cover prompt-lookup rows".into());
     }
-    if !WIDTHS.contains(&g.rows) || (g.rows > dc.block && (g.rows != 32 || dc.block != 8)) {
+    if !WIDTHS.contains(&g.rows)
+        || (g.rows > dc.block && (!matches!(g.rows, 32 | 64) || dc.block != 8))
+    {
         return Err(format!(
-            "Direct DFlash2 drafter covers 2, 4 or 8 verify rows or 32 prompt rows, not {}",
+            "Direct DFlash2 drafter covers 2, 4 or 8 verify rows or 32 or 64 prompt rows, not {}",
             g.rows
         ));
     }

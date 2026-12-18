@@ -19,7 +19,7 @@ pub(super) const SLICE: U32Slice = U32Slice {
     words: 64,
 };
 fn width(t: u32) -> std::result::Result<(), PacketError> {
-    if t != 32 {
+    if !matches!(t, 32 | 64) {
         return Err(PacketError::Job);
     }
     Ok(())
@@ -36,8 +36,9 @@ fn validate_group(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Resul
     }
     rows::dense(id, &[8, t], 4)?;
     rows::dense(pos, &[8, t], 4)?;
-    rows::dense(words, &[8 * t], 4)?;
-    rows::dense(count, &[8 * t], 4)
+    let slots = route_batches(u64::from(t)) as u32 * 64;
+    rows::dense(words, &[slots], 4)?;
+    rows::dense(count, &[slots], 4)
 }
 fn validate_copy(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Result<(), PacketError> {
     let ([words, dst], [offset]) = (a, s) else {
@@ -64,7 +65,8 @@ fn check(
         return Err(PacketError::Job);
     }
     let row = |v: &Tensor| rows::dense(v, &[2048, t], 2);
-    let pool = |v: &Tensor| rows::dense(v, &[2048, 64 * t], 2);
+    let pooled = route_batches(u64::from(t)) as u32 * 64 * 8;
+    let pool = |v: &Tensor| rows::dense(v, &[2048, pooled], 2);
     let positions = |v: &Tensor| rows::dense(v, &[8, t], 4);
     match (a, combine) {
         ([x, pos, xg], false) => {
@@ -92,7 +94,7 @@ fn programs(t: u32) -> Result<[Program; 5]> {
     reduce.spec.validate = |a, s, g| check(a, s, g, true);
     Ok([
         Program {file:GROUP,scalars:&[],space:experts::ONE,
-            spec:KernelSpec{text_sha384:abi::pin("990207f295aa1217531f52ed5d742b501818efb8543ac4172479688b45f4b9d259ed316b73f475458958f3b8b71ab616"),
+            spec:KernelSpec{text_sha384:abi::pin("0a7eb4b5788b4bb6a2a093107782b8c2034672c80ecef505cfd20defa7c0b1ef01f64ce26fbadf8e16b65a80383516bd"),
               operands:&[Input(I32),Output(I32),Output(U32),Output(I32)],scalar_words:0,validate:validate_group}},
         Program {file:COPY,scalars:&[0],space:experts::ONE,
             spec:KernelSpec{text_sha384:abi::pin("940f85da1049a7e8f8096450054a1d0e43a83e2b8322ac49fab8d89dc7b28ee73d352e60f1bde343b0f217ed9c6175c8"),
@@ -110,19 +112,19 @@ impl Bound<'_> {
         }
         let t = u32::try_from(self.p.rows)?;
         let [plan, copy, gather, swiglu, combine] = programs(t)?;
-        let batches = u64::from(t / 8);
+        let batches = route_batches(self.p.rows);
         let dim = [2048, t];
         let ids = [8, t];
-        let all = [2048, 64 * t];
-        let slots = [8 * t];
+        let slots = [64 * batches as u32];
+        let all = [2048, 8 * slots[0]];
         let name = |s: &str| format!("L{l}_{s}");
         let tensor = |s: &str| self.t(&name(s));
         let bank = |s: &str| self.b.bank(&name(s));
         let pos = tensor("mw_pos")?;
-        let cnt = tensor("mw_scnt")?;
-        let xg = tensor("mw_xg2")?.subspan(0, 4096 * 64 * u64::from(t))?;
+        let cnt = tensor("mw_scnt")?.subspan(0, 256 * batches)?;
+        let xg = tensor("mw_xg2")?.subspan(0, 4096 * 512 * batches)?;
         let yb = tensor("mw_yb2")?.subspan(0, xg.bytes())?;
-        let ids_bytes = 32 * u64::from(t);
+        let ids_bytes = 256 * batches;
         let words = self.id_lines.subspan(
             self.p.rows * CACHE_LINE + l as u64 * batches * 512,
             ids_bytes,
@@ -230,10 +232,32 @@ mod tests {
         }
         assert!(validate_group(&inputs, &[0], &experts::ONE).is_err());
         assert!(validate_group(&inputs, &[], &row_grid(32)).is_err());
-        for t in [0, 1, 4, 8, 16, 31, 33, 64] {
+        for t in [0, 1, 4, 8, 16, 31, 33, 63, 65] {
             assert!(programs(t).is_err());
         }
         programs(32).unwrap();
+        programs(64).unwrap();
+    }
+
+    #[test]
+    fn five_lists_cover_the_worst_case_and_reject_the_wrong_word_count() {
+        let most = (1u64..=256).map(|d| d + (512 - d) / 8).max().unwrap();
+        assert_eq!(most, 288);
+        assert_eq!(route_batches(64), most.div_ceil(64));
+        let a = Arena::hbm(0x1001_6000_0000_0000, 8192).unwrap().backing();
+        let view =
+            |at, bytes, dim: &[u32]| Tensor::dense(a.subspan(at, bytes).unwrap(), dim).unwrap();
+        let mut args = [
+            view(0, 2048, &[8, 64]),
+            view(2048, 2048, &[8, 64]),
+            view(4096, 1280, &[320]),
+            view(6144, 1280, &[320]),
+        ];
+        validate_group(&args, &[], &experts::ONE).unwrap();
+        for slots in [256u32, 288, 319, 321, 512] {
+            args[2] = view(4096, 4 * u64::from(slots), &[slots]);
+            assert!(validate_group(&args, &[], &experts::ONE).is_err());
+        }
     }
 
     #[test]
