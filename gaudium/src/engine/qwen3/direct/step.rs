@@ -176,6 +176,8 @@ struct Lower<'a> {
     dir: &'a Path,
     v: Views<'a>,
     split: z_split::Bindings,
+    /// Long FP8 T256 tiles lower DeltaNet prep and output as two stages each.
+    gdn_split: bool,
     calls: Vec<Call>,
 }
 impl Lower<'_> {
@@ -751,6 +753,7 @@ pub(super) fn lower(
         dir,
         v,
         split: z_split::Bindings::default(),
+        gdn_split: false,
         calls: vec![],
     };
     let mut parts = vec![];
@@ -765,6 +768,8 @@ pub(super) fn lower(
     if target {
         l.split = z_split::Bindings::checked(&nodes, v.t, &counts)?;
     }
+    // A target without separate Z has all 48 QKVZ projections in FP8.
+    l.gdn_split = chunk::admit(&v, target && l.split.ids.is_empty())?;
     if v.shortlist {
         let mut writers = nodes
             .iter()
@@ -997,6 +1002,7 @@ pub(super) fn lower(
             v.t,
             !l.split.ids.is_empty(),
             v.native.is_some(),
+            l.gdn_split,
         )?;
         #[cfg(test)]
         {

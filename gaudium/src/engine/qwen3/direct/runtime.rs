@@ -654,7 +654,7 @@ pub(super) fn memory(
     let room = l
         .bytes
         .checked_add(extra)
-        .and_then(|b| b.checked_add(step::chunk::STORAGE))
+        .and_then(|b| b.checked_add(l.recurrence.bytes()))
         .and_then(|b| b.checked_next_multiple_of(4096))
         .ok_or("Direct NIC size overflow")?;
     let cfg = DagConfig {
@@ -674,14 +674,14 @@ pub(super) fn memory(
     let scratch = l
         .bytes
         .checked_sub(l.state_end)
-        .and_then(|b| b.checked_add(step::chunk::STORAGE))
+        .and_then(|b| b.checked_add(l.recurrence.bytes()))
         .ok_or("bad Direct scratch size")?;
     let ledger = [
         l.weight_bytes,
         l.kv_bytes,
         state,
         scratch,
-        cfg.hbm_bytes - l.bytes - step::chunk::STORAGE + reserved,
+        cfg.hbm_bytes - l.bytes - l.recurrence.bytes() + reserved,
     ];
     if ledger.iter().sum::<u64>() != room + reserved {
         return Err("Direct HBM accounting mismatch".into());
@@ -759,7 +759,7 @@ pub(super) fn run(
         super::engine::publish(&report, &live);
         s.set_completion_spin_limit(Duration::from_millis(10))?;
         let slab = s.alloc_hbm(layout.bytes)?;
-        let scratch = s.alloc_hbm(step::chunk::STORAGE)?;
+        let scratch = s.alloc_hbm(layout.recurrence.bytes())?;
         lease.before_program()?;
         s.upload_range(scratch, 0, &step::chunk::identity())?;
         lease.before_program()?;

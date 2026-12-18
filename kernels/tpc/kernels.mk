@@ -822,6 +822,13 @@ $(KDIR)/direct_f32_add_gaudi2.o: $(TPC_SRC)/direct_f32_add_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/direct_f32_state_gaudi2.o: $(TPC_SRC)/direct_f32_state_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
-DIRECT_GDN_BATCH := gdn_batch_prep_gaudi2 gdn_batch_gate_gaudi2 gdn_batch_coeff_gaudi2 gdn_batch_post_gaudi2 gdn_batch_post_fp8_gaudi2 direct_f32_add_gaudi2 direct_f32_state_gaudi2
+# The FP8 tile at T = 256 splits its prep and its post by special-function table. The conv phase reads the valid row count on the
+# card (gdn_prepa_gaudi2.c -DGDN_VALID_ROWS); gdn_prepb_gaudi2.o and gdn_posta_gaudi2.o run as built above.
+$(KDIR)/direct_prompt_prepa_gaudi2.o: $(TPC_SRC)/gdn_prepa_gaudi2.c $(TPC_SRC)/gdn_shape.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DGDN_VALID_ROWS -x c++ -c $(notdir $<) -o $@
+$(KDIR)/direct_prompt_postb_gaudi2.o: $(TPC_SRC)/direct_prompt_postb_gaudi2.c $(TPC_SRC)/gdn_shape.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+DIRECT_GDN_BATCH := gdn_batch_prep_gaudi2 gdn_batch_gate_gaudi2 gdn_batch_coeff_gaudi2 gdn_batch_post_gaudi2 gdn_batch_post_fp8_gaudi2 direct_f32_add_gaudi2 direct_f32_state_gaudi2 \
+  direct_prompt_prepa_gaudi2 direct_prompt_postb_gaudi2
 KERNEL_OBJS += $(addprefix $(KDIR)/,$(addsuffix .o,$(DIRECT_GDN_BATCH)))
 KERNEL_ASMS += $(addprefix $(KDIR)/,$(addsuffix .asm,$(DIRECT_GDN_BATCH)))
