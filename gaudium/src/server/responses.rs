@@ -1298,6 +1298,8 @@ pub struct Builder {
     id: String,
     model: String,
     created: u64,
+    // The store and the client can render the same response in different seconds.
+    completed_at: Option<u64>,
     temperature: f32,
     top_p: f32,
     seq: u64,
@@ -1323,6 +1325,7 @@ impl Builder {
             id: id.to_string(),
             model: model.to_string(),
             created,
+            completed_at: None,
             temperature,
             top_p,
             seq: 0,
@@ -1583,6 +1586,12 @@ impl Builder {
 
     /// Closes the open item as the response ends (`ending` sets its status).
     pub fn close(&mut self, ending: Ending) -> String {
+        self.close_at(ending, SystemTime::now())
+    }
+
+    fn close_at(&mut self, ending: Ending, now: SystemTime) -> String {
+        self.completed_at = (ending == Ending::Completed)
+            .then(|| now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()));
         self.close_item(ending.item_status())
     }
 
@@ -1616,14 +1625,10 @@ impl Builder {
         } else {
             (0..self.items.len()).map(|i| self.item_json(i)).collect()
         };
-        let completed_at = if in_progress || ending != Ending::Completed {
-            "null".to_string()
-        } else {
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs())
-                .to_string()
-        };
+        let completed_at = self
+            .completed_at
+            .filter(|_| !in_progress && ending == Ending::Completed)
+            .map_or_else(|| "null".to_string(), |t| t.to_string());
         let error = match error {
             Some(m) if !in_progress => {
                 format!("{{\"code\":\"server_error\",\"message\":{}}}", jq(m))
@@ -2060,6 +2065,22 @@ mod tests {
     }
 
     #[test]
+    fn completion_time_belongs_to_the_response_even_when_rendered_again() {
+        let mut b = Builder::new(Arc::new(Head::default()), "resp_x", "m", 7, 0.5, 1.0);
+        let render = |b: &Builder, in_progress| {
+            parse_json(&b.response(Ending::Completed, None, "null", true, "", in_progress)).unwrap()
+        };
+        assert_eq!(render(&b, true).get("completed_at"), Some(&JsonValue::Null));
+        b.close_at(
+            Ending::Completed,
+            UNIX_EPOCH + std::time::Duration::from_secs(11),
+        );
+        let stored = render(&b, false);
+        assert_eq!(stored.get("completed_at").unwrap().as_u64(), Some(11));
+        assert_eq!(render(&b, false), stored);
+    }
+
+    #[test]
     fn the_builder_streams_items_in_order_with_rising_sequence_numbers() {
         let mut b = Builder::new(Arc::new(Head::default()), "resp_x", "m", 7, 0.5, 1.0);
         let mut out = b.start();
@@ -2169,6 +2190,7 @@ mod tests {
         let r =
             parse_json(&b.response(Ending::Incomplete, None, "null", false, "", false)).unwrap();
         assert_eq!(r.get("status").unwrap().as_str(), Some("incomplete"));
+        assert_eq!(r.get("completed_at"), Some(&JsonValue::Null));
         assert_eq!(
             r.get("incomplete_details").unwrap().dump(),
             r#"{"reason":"max_output_tokens"}"#
