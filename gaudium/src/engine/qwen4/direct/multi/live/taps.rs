@@ -243,7 +243,7 @@ impl Taps {
                 hidden,
             },
         )?;
-        let defer = overlap && delivery.probes();
+        let defer = overlap && delivery.pending();
         if !defer {
             delivery.settle()?;
         }
