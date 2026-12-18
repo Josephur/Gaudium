@@ -50,15 +50,6 @@ fn one_model_layout_serves_the_plain_row_and_every_width() {
             p.sequence_bytes <= p.scratch_bytes && p.peak_bytes <= p.scratch_bytes + p.gather_bytes
         );
         assert!(p.layout.bytes() <= SLAB);
-        let offset = p.layout.gather_offset;
-        assert_eq!(p.layout.bytes() - offset, p.gather_bytes / p.rows * RING);
-        for (name, r) in &p.layout.fixed {
-            assert_eq!(r.offset >= offset, gather(name), "{name}");
-            assert!(r.offset >= offset || r.offset + r.bytes <= offset);
-        }
-        for r in p.layout.pairs.values().flatten() {
-            assert!(r.offset + r.bytes <= offset);
-        }
         let b = bind(p);
         // The slab and the model must be disjoint and aligned.
         let model = hbm().subspan(0, p.layout.bytes()).unwrap();
@@ -85,7 +76,7 @@ fn one_model_layout_serves_the_plain_row_and_every_width() {
         plain.storage.recurrent,
         plans[0].layout.bytes(),
     );
-    // Whole-step slabs: one and two rows fit on chip, the larger widths do not.
+    // Whole-step slabs: one and two rows fit on chip, the three larger widths do not.
     assert_eq!(
         sizes(|p| p.scratch_bytes),
         [
@@ -93,20 +84,12 @@ fn one_model_layout_serves_the_plain_row_and_every_width() {
             37_219_584,
             103_228_672,
             321_774_848,
-            4_054_627_584,
-            9_954_712_960
+            4_054_627_584
         ]
     );
     assert_eq!(
         sizes(|p| p.peak_bytes),
-        [
-            4_657_792,
-            9_307_648,
-            18_614_784,
-            37_229_312,
-            149_045_504,
-            298_091_008
-        ]
+        [4_657_792, 9_307_648, 18_614_784, 37_229_312, 149_045_504]
     );
     assert_eq!(
         sizes(|p| p.gather_bytes),
@@ -115,21 +98,20 @@ fn one_model_layout_serves_the_plain_row_and_every_width() {
             89_128_960,
             178_257_920,
             356_515_840,
-            1_426_063_360,
-            2_852_126_720
+            1_426_063_360
         ]
     );
     assert_eq!(
         plans.iter().map(RowsPlan::fits_sram).collect::<Vec<_>>(),
-        [true, true, false, false, false, false]
+        [true, true, false, false, false]
     );
-    // Sixty-four ring rows of keys, deltas and decays, and sixty-four checkpoint rows, per layer.
+    // Thirty-two ring rows of keys, deltas and decays, and thirty-two checkpoint rows, per layer.
     // The plain plan already includes the two one-row convolution histories.
     let convolution = 8192 * (30 * 3 + 9) * 4;
     let replay = 30 * (128 * 32 + 64 * 8 * 32 + 64) * 4;
     let extra = 2 * (RING - 1) * convolution + 2 * RING * replay + CACHE_LINE;
     assert_eq!(plans[0].layout.recurrent, plain.storage.recurrent + extra);
-    assert_eq!(plans[0].layout.recurrent, 922_779_776);
+    assert_eq!(plans[0].layout.recurrent, 557_383_808);
     assert_eq!(plain.storage.recurrent, 198_475_776);
 }
 
@@ -232,30 +214,19 @@ fn packed_rows_keep_the_one_row_weight_tiles_and_reduction() {
                 assert_eq!(wide.dimensions()[0] as u64, rows);
                 assert_eq!(wide.dimensions()[1..], first.dimensions()[1..]);
                 assert_eq!(wide.row_strides(), first.row_strides());
-                let [_, k, n] = wide.dimensions();
-                let short_walk = rows == 64 && k > 1024 && k <= 2048;
-                if short_walk {
-                    assert_eq!(wide.tile_count(), n.div_ceil(1024));
-                    assert_eq!(wide.matrix_spans()[1], first.matrix_spans()[1]);
-                } else {
-                    assert_eq!(wide.tile_count(), first.tile_count());
-                }
+                assert_eq!(wide.tile_count(), first.tile_count());
                 assert_eq!(
                     PairedReduction::bf16(wide).is_some(),
                     rows <= 16 && d.node.ends_with("_attn_gemm")
                 );
                 columns += u64::from(wide.dimensions()[2]);
-                // Compare like-for-like descriptor forms. T64 may cover
-                // N in more tiles, while retaining the same full K.
-                let descriptors_wide = descriptors(&wide, rows <= 16);
-                if short_walk {
-                    assert_eq!(descriptors_wide.len(), 2 * n.div_ceil(1024) as usize);
-                } else {
-                    all.extend(row_words(
-                        &descriptors_wide,
-                        &descriptors(&first, rows <= 16),
-                    ));
-                }
+                // A 32-row attention output is lowered as two reductions,
+                // never one reduction covering 32 rows. Compare the common
+                // descriptor forms here and check the two slices in multi.
+                all.extend(row_words(
+                    &descriptors(&wide, rows <= 16),
+                    &descriptors(&first, rows <= 16),
+                ));
                 if tile.second.is_none() {
                     // The plain plan binds exactly this K, N, stride and tile count.
                     let plain = tile.bind(bank, None).unwrap();

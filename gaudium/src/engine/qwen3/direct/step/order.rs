@@ -13,6 +13,8 @@ pub(super) const SIDE_Z4: &[usize] = &[2, 3, 4, 5, 0, 1, 7, 6];
 const SIDE2_Q: &[usize] = &[2, 3, 0, 5, 1, 4];
 const SIDE2_B: &[usize] = &[1, 2, 0, 4, 3];
 const SIDE4_Q: &[usize] = &[2, 3, 4, 5, 0, 7, 1, 6];
+// SIDE4_Q with the prep replaced by its two split stages, in that order.
+const SIDE4_SPLIT: &[usize] = &[2, 3, 4, 5, 0, 8, 1, 6, 7];
 const SIDE4_B: &[usize] = &[1, 2, 3, 4, 0, 6, 5];
 const SIDE_Q: &[usize] = &[2, 0, 4, 1, 3]; // BA, QKVZ, gate, scale, prep
 pub(super) const SIDE_Z: &[usize] = &[2, 0, 1, 4, 3]; // BA, QKV, Z, gate, prep
@@ -28,7 +30,16 @@ impl GateOrder {
                 || start > len
                 || pattern.len() > len - start
                 || ![
-                    SIDE_Q, SIDE_B, SIDE2_Q, SIDE2_B, SIDE4_Q, SIDE4_B, SIDE_Z, SIDE_Z2, SIDE_Z4,
+                    SIDE_Q,
+                    SIDE_B,
+                    SIDE2_Q,
+                    SIDE2_B,
+                    SIDE4_Q,
+                    SIDE4_SPLIT,
+                    SIDE4_B,
+                    SIDE_Z,
+                    SIDE_Z2,
+                    SIDE_Z4,
                 ]
                 .contains(&pattern)
             {
@@ -72,7 +83,15 @@ impl GateOrder {
         }
         for &(start, pat) in &self.runs {
             if [SIDE_Z, SIDE_Z2, SIDE_Z4].contains(&pat) {
-                super::z_split::validate_edges(&again, start + (pat.len() - 5))?;
+                let offset = start + (pat.len() - 5);
+                if matches!(
+                    again.get(offset + 5).map(|n| &n.op),
+                    Some(super::Operation::DenseF32(_))
+                ) {
+                    super::chunk::validate(&again, offset)?;
+                } else {
+                    super::z_split::validate_edges(&again, offset)?;
+                }
             }
         }
         Ok(again)
@@ -85,7 +104,14 @@ pub(super) fn schedule_gates(
     sections: &mut [Section],
     width: u32,
     packed: bool,
+    native: bool,
+    split: bool,
 ) -> Result<()> {
+    // TODO(rusty-bends-overhaul): split stages occur only in a native 256-row
+    // FP8 tile, and every one of its DeltaNet layers lowers both splits.
+    if split && (!native || packed || width != 256) {
+        return Err("split DeltaNet stages outside a native FP8 T256 tile".into());
+    }
     let mut layers = 0;
     for (i, n) in nodes.iter().enumerate() {
         let Some((layer, tail)) = n.name.split_once('_') else {
@@ -101,6 +127,9 @@ pub(super) fn schedule_gates(
             continue;
         }
         let q = n.guid == "fp8_gemm_bf16";
+        if split && !q {
+            return Err("split DeltaNet stages need FP8 QKVZ".into());
+        }
         let mm = if q { "fp8_gemm_bf16" } else { "gemm" };
         let count = 1 + usize::from(q) + usize::from(packed);
         let (p, first) = &bounds[i];
@@ -122,8 +151,14 @@ pub(super) fn schedule_gates(
         check(0, "qkvz_gemm", mm, count)?;
         let slices = (width as usize).div_ceil(64);
         check(1, "ba_gemm", "gemm", slices)?;
-        check(2, "gdn_prep", "gaudium_gdn_prep", 1)?;
+        check(2, "gdn_prep", "gaudium_gdn_prep", 1 + usize::from(split))?;
         check(3, "gdn_gate", "gaudium_gdn_gate", 1)?;
+        if split {
+            // Only the order of the first four nodes changes. Confirm the
+            // rest of the layer still lowers as one recurrence and two output stages.
+            check(4, "gdn", "gaudium_gdn_f32", 20 + 4 * slices)?;
+            check(5, "gdn_post", "gaudium_gdn_post_fp8", 2)?;
+        }
         layers += 1;
         let perm = match (slices, q) {
             (1, true) => SIDE_Q,
@@ -136,7 +171,7 @@ pub(super) fn schedule_gates(
                     } else {
                         "gaudium_gdn_f32r"
                     },
-                    1,
+                    if native { 20 + 4 * slices } else { 1 },
                 )?;
                 check(5, "gdn_post", "gaudium_gdn_post", 1)?;
                 match slices {
@@ -149,6 +184,7 @@ pub(super) fn schedule_gates(
             (1, false) => SIDE_B,
             (2, true) => SIDE2_Q,
             (2, false) => SIDE2_B,
+            (4, true) if split => SIDE4_SPLIT,
             (4, true) => SIDE4_Q,
             (4, false) => SIDE4_B,
             _ => return Err("bad BA slices".into()),
@@ -170,7 +206,16 @@ mod tests {
     #[test]
     fn only_disjoint_gate_moves_are_allowed() {
         for pattern in [
-            SIDE_Q, SIDE_B, SIDE2_Q, SIDE2_B, SIDE4_Q, SIDE4_B, SIDE_Z, SIDE_Z2, SIDE_Z4,
+            SIDE_Q,
+            SIDE_B,
+            SIDE2_Q,
+            SIDE2_B,
+            SIDE4_Q,
+            SIDE4_SPLIT,
+            SIDE4_B,
+            SIDE_Z,
+            SIDE_Z2,
+            SIDE_Z4,
         ] {
             let mut schedule = GateOrder {
                 runs: vec![(1, pattern)],
@@ -189,6 +234,33 @@ mod tests {
             runs: vec![(0, &[1, 1])]
         }
         .inverse(2)
+        .is_err());
+    }
+
+    #[test]
+    fn split_prep_keeps_the_fp8_issue_order() {
+        // QKVZ = 0..2, BA = 2..6, prep = 6, gate = 7. The split prep stages
+        // take the prep's single place, A before B. Nothing else moves.
+        let expanded = SIDE4_Q
+            .iter()
+            .flat_map(|&old| match old {
+                0..=5 => vec![old],
+                6 => vec![6, 7],
+                _ => vec![old + 1],
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(expanded, SIDE4_SPLIT);
+        let order = GateOrder {
+            runs: vec![(3, SIDE4_SPLIT)],
+        };
+        let dest = order.inverse(3 + SIDE4_SPLIT.len()).unwrap();
+        // Prep A precedes prep B, and the gate precedes both.
+        assert!(dest[3 + 6] < dest[3 + 7]);
+        assert!(dest[3 + 8] < dest[3 + 6]);
+        assert!(GateOrder {
+            runs: vec![(0, SIDE4_SPLIT)],
+        }
+        .inverse(SIDE4_SPLIT.len() - 1)
         .is_err());
     }
 }

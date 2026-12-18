@@ -19,7 +19,7 @@ const PIECE: u64 = 32 << 20;
 
 pub(super) fn size(l: &Layout) -> Result<u64> {
     l.state_end
-        .checked_sub(l.weight_bytes)
+        .checked_sub(l.weight_bytes + l.pinned_kv)
         .and_then(|n| n.checked_add(HIDDEN))
         .filter(|n| n.is_multiple_of(128) && *n > HIDDEN)
         .ok_or_else(|| "bad Direct prefix extent".into())
@@ -39,6 +39,7 @@ const FRAME: u64 = GDN_LAYERS as u64 * (RECURRENT + CONV);
 
 #[derive(Default)]
 struct Saved {
+    long: bool,
     ids: Vec<u32>,
     odd: bool,
     spine: bool,
@@ -63,11 +64,30 @@ pub(super) struct Resume {
 }
 
 impl Saved {
+    // TODO(rusty-bends-overhaul): a long request may only keep its in-place
+    // KV index while the entire saved prefix lies below the next write.
+    fn retain_before(&mut self, next_write: usize) {
+        if self.long && next_write < self.ids.len() {
+            *self = Self {
+                long: true,
+                ..Self::default()
+            };
+        }
+    }
+
+    fn limit(&self) -> usize {
+        if self.long {
+            super::LONG as usize
+        } else {
+            KV_CHUNK as usize
+        }
+    }
+
     // TODO(rusty-bends-overhaul): clear the old prompt's index before
     // writing any part of its frame. The new index remains private until
     // the final KV and recurrent copies have completed.
     fn claim_frame(&mut self, end: usize, odd: bool) -> Option<usize> {
-        if !odd || end == 0 || !end.is_multiple_of(INTERVAL) || end >= KV_CHUNK as usize {
+        if !odd || end == 0 || !end.is_multiple_of(INTERVAL) || end >= self.limit() {
             return None;
         }
         let i = (end / INTERVAL - 1) % MARKS;
@@ -78,7 +98,7 @@ impl Saved {
     // TODO(rusty-bends-overhaul): a checkpoint covers only a verified common
     // prefix with the required context. Earlier points have no logits row
     // so at least one fresh row must follow them.
-    fn match_prompt(&self, prompt: &[u32], spine: bool) -> Resume {
+    fn match_prompt(&self, prompt: &[u32], spine: bool, fp8: bool) -> Resume {
         let common = self
             .ids
             .iter()
@@ -91,15 +111,25 @@ impl Saved {
             common,
             point: None,
         };
-        if common == 0 || (spine && !self.spine) || prompt.len() > KV_CHUNK as usize {
+        if common == 0 || (spine && !self.spine) || prompt.len() > self.limit() {
             return miss;
         }
-        if common == self.ids.len() {
+        // TODO(rusty-bends-overhaul): a restored prefix must have used the
+        // same recurrence as a cold request. Every full pair is a safe
+        // boundary. Partial hits must leave only serial work in the suffix.
+        // Otherwise resume from the last complete pair, or start over.
+        let compatible = common == prompt.len()
+            || (common.is_multiple_of(INTERVAL) && self.odd)
+            // Long prompts can resume on a complete pair or at the exact
+            // end only. A new tail could change a partial tile's recurrence.
+            || (!self.long && super::runtime::batched_prefix(common, fp8)
+                == super::runtime::batched_prefix(prompt.len(), fp8));
+        if common == self.ids.len() && compatible {
             let mut pos = common;
             while pos < prompt.len() {
                 pos += super::runtime::prompt_width(prompt.len() - pos);
             }
-            if pos <= KV_CHUNK as usize {
+            if pos <= self.limit() {
                 return Resume {
                     rows: common,
                     odd: self.odd,
@@ -112,7 +142,12 @@ impl Saved {
             .iter()
             .copied()
             .enumerate()
-            .filter(|(_, n)| *n > 0 && *n <= common && *n < prompt.len())
+            .filter(|(_, n)| {
+                *n > 0
+                    && *n <= common
+                    && *n < prompt.len()
+                    && (!self.long || self.ids.len() - n <= MARKS * INTERVAL)
+            })
             .max_by_key(|(_, n)| *n)
             .map(|(i, rows)| Resume {
                 rows,
@@ -155,10 +190,19 @@ fn mapping(l: &Layout, slab: Span) -> Result<Mapping> {
             return Err("prefix KV range".into());
         }
         if name.ends_with("cache") {
-            if f.bytes != KV_CHUNK * 1024 * 2 {
-                return Err("linear prefix KV required".into());
-            }
             count += 1;
+            if l.long() && name.starts_with('L') {
+                if f.bytes != super::LONG * 2048
+                    || f.offset + f.bytes > l.weight_bytes + l.pinned_kv
+                {
+                    return Err("invalid in-place prefix bank".into());
+                }
+                continue;
+            }
+            let rows = if l.long() { super::RING } else { KV_CHUNK };
+            if f.bytes != rows * 2048 {
+                return Err("unexpected prefix KV height".into());
+            }
         }
         history.push((
             slab.subspan(f.offset, f.bytes)?,
@@ -346,9 +390,17 @@ impl Cache {
             finished,
             history,
             points,
-            saved: Saved::default(),
+            saved: Saved {
+                long: l.long(),
+                ..Saved::default()
+            },
             pending: [0; MARKS],
         }))
+    }
+    // TODO(rusty-bends-overhaul): retire the in-place KV index *before*
+    // any writer, including an uncached or interrupted image request.
+    pub(super) fn retire(&mut self) {
+        self.saved.retain_before(0);
     }
     pub(super) fn resume(
         &mut self,
@@ -356,8 +408,9 @@ impl Cache {
         lease: &Lease,
         ids: &[u32],
         spine: bool,
+        fp8: bool,
     ) -> Result<Resume> {
-        let r = self.saved.match_prompt(ids, spine);
+        let r = self.saved.match_prompt(ids, spine, fp8);
         if r.rows > 0 {
             let entry = match r.point {
                 Some(i) => &self.points[i],
@@ -367,6 +420,7 @@ impl Cache {
             copy_batches(s, lease, &self.history.restore)?;
         }
         self.pending = self.saved.marks.map(|n| if n <= r.rows { n } else { 0 });
+        self.saved.retain_before(r.rows);
         Ok(r)
     }
     pub(super) fn checkpoint(
@@ -391,10 +445,14 @@ impl Cache {
         odd: bool,
         spine: bool,
     ) -> Result<()> {
-        self.saved = Saved::default();
+        self.saved = Saved {
+            long: self.saved.long,
+            ..Saved::default()
+        };
         copy_batches(s, lease, &self.finished[odd as usize].backup)?;
         copy_batches(s, lease, &self.history.backup)?;
         self.saved = Saved {
+            long: self.saved.long,
             ids: ids.into(),
             odd,
             spine,
@@ -421,6 +479,28 @@ impl Cache {
 mod tests {
     use super::*;
     #[test]
+    fn long_kv_survives_repeated_hits_until_the_first_overwrite() {
+        let mut x = Saved {
+            long: true,
+            ids: vec![42; 20_619],
+            odd: false,
+            spine: true,
+            marks: [19_456, 19_968, 20_480],
+        };
+        for spine in [true, false, true] {
+            let hit = x.match_prompt(&vec![42; 20_619], spine, false);
+            assert_eq!(hit.rows, 20_619);
+            x.retain_before(hit.rows);
+        }
+        let shorter = x.match_prompt(&vec![42; 20_618], true, false);
+        assert_eq!(shorter.rows, 20_480);
+        x.retain_before(shorter.rows);
+        assert!(x.ids.is_empty());
+        assert_eq!(x.marks, [0; MARKS]);
+        assert!(x.long);
+    }
+
+    #[test]
     fn interrupted_write_never_relabels_the_old_entry() {
         let mut saved = Saved {
             ids: vec![77; 1800],
@@ -435,34 +515,98 @@ mod tests {
         assert_eq!(saved.marks, [512, 1024, 1536]);
         // Simulate cancellation after reclaiming the 1,536-row frame.
         assert_eq!(saved.claim_frame(3072, true), Some(2));
-        assert_eq!(saved.match_prompt(&vec![77; 1600], true).rows, 1024);
-        assert_eq!(saved.match_prompt(&saved.ids, true).rows, 1800);
+        assert_eq!(saved.match_prompt(&vec![77; 1600], true, true).rows, 1024);
+        assert_eq!(saved.match_prompt(&saved.ids, true, true).rows, 1800);
         assert_eq!(saved.marks, [512, 1024, 0]);
     }
 
     #[test]
     fn exact_prefix_and_suffix_bounds() {
         let mut x = Saved {
+            long: false,
             ids: vec![17; 385],
             odd: true,
             spine: false,
             marks: [0; MARKS],
         };
-        assert_eq!(x.match_prompt(&[17; 385], true).rows, 0);
-        assert_eq!(x.match_prompt(&[17; 385], false).rows, 385);
-        assert_eq!(x.match_prompt(&[17; 384], false).rows, 0);
+        assert_eq!(x.match_prompt(&[17; 385], true, true).rows, 0);
+        assert_eq!(x.match_prompt(&[17; 385], false, true).rows, 385);
+        assert_eq!(x.match_prompt(&[17; 384], false, true).rows, 0);
         x.spine = true;
-        assert_eq!(x.match_prompt(&[17; 640], true).rows, 385);
-        assert_eq!(x.match_prompt(&[17; 4095], false).rows, 0);
-        assert!(x.match_prompt(&[17; 900], false).odd);
+        assert_eq!(x.match_prompt(&[17; 416], true, true).rows, 385);
+        assert_eq!(x.match_prompt(&[17; 640], true, true).rows, 0);
+        assert_eq!(x.match_prompt(&[17; 4095], false, true).rows, 0);
+        assert!(x.match_prompt(&[17; 416], false, true).odd);
         x.ids[300] = 18;
-        let m = x.match_prompt(&[17; 500], false);
+        let m = x.match_prompt(&[17; 500], false, true);
         assert_eq!((m.common, m.rows), (300, 0));
+    }
+
+    #[test]
+    fn bf16_partial_pairs_never_restore_the_wrong_arithmetic() {
+        for (n, total, want) in [
+            (256, 385, 0),
+            (385, 479, 385),
+            (479, 480, 0),
+            (480, 511, 0),
+            (512, 897, 512),
+            (897, 991, 897),
+            (991, 992, 512),
+        ] {
+            let saved = Saved {
+                long: false,
+                ids: vec![7; n],
+                odd: n != 256,
+                spine: true,
+                marks: [if n > INTERVAL { INTERVAL } else { 0 }, 0, 0],
+            };
+            for spine in [false, true] {
+                let hit = saved.match_prompt(&vec![7; total], spine, false);
+                assert_eq!(hit.rows, want, "BF16 extension {n} to {total}");
+                assert_eq!(saved.match_prompt(&saved.ids, spine, false).rows, n);
+            }
+        }
+    }
+
+    #[test]
+    fn extensions_cannot_cross_a_change_of_recurrence() {
+        for (length, total, want) in [
+            (68, 95, 68),
+            (95, 96, 0),
+            (128, 161, 0),
+            (161, 191, 161),
+            (192, 256, 0),
+            (256, 385, 256),
+            (416, 448, 0),
+            (448, 512, 0),
+            (512, 1024, 512),
+            (721, 1025, 512),
+            (1024, 1025, 1024),
+            (2049, 2560, 2048),
+        ] {
+            let mut s = Saved {
+                long: false,
+                ids: vec![7; length],
+                odd: length % INTERVAL == 0 || length % INTERVAL > stagger::ROWS,
+                spine: true,
+                marks: [0; MARKS],
+            };
+            if length > INTERVAL {
+                s.marks[0] = (length - 1) / INTERVAL * INTERVAL;
+            }
+            for spine in [false, true] {
+                let hit = s.match_prompt(&vec![7; total], spine, true);
+                assert_eq!(hit.rows, want, "extension {length} to {total}");
+                assert_eq!(hit.common, length);
+                assert_eq!(s.match_prompt(&s.ids, spine, true).rows, length);
+            }
+        }
     }
 
     #[test]
     fn partial_hit_requires_an_earlier_usable_exact_prefix() {
         let mut x = Saved {
+            long: false,
             ids: vec![3; 2121],
             odd: false,
             spine: true,
@@ -481,7 +625,7 @@ mod tests {
         ] {
             let mut r = vec![3; 2387];
             r[common] = 4;
-            let a = x.match_prompt(&r, true);
+            let a = x.match_prompt(&r, true, true);
             assert_eq!(a.rows, expected);
             assert_eq!(a.common, common);
             assert_eq!(a.odd, expected > 0 && expected != 2121);
@@ -494,11 +638,11 @@ mod tests {
             (2121, 2121),
             (4097, 0),
         ] {
-            assert_eq!(x.match_prompt(&vec![3; n], false).rows, want);
+            assert_eq!(x.match_prompt(&vec![3; n], false, true).rows, want);
         }
         x.spine = false;
-        assert_eq!(x.match_prompt(&vec![3; 2100], true).rows, 0);
-        assert_eq!(x.match_prompt(&vec![3; 2100], false).rows, 2048);
+        assert_eq!(x.match_prompt(&vec![3; 2100], true, true).rows, 0);
+        assert_eq!(x.match_prompt(&vec![3; 2100], false, true).rows, 2048);
     }
     #[test]
     fn distinct_prefix_frames_fit_inside_the_existing_backup() -> Result<()> {

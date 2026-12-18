@@ -10,23 +10,16 @@ pub(super) struct Reset {
     zero: ResidentBuffer,
 }
 
-// The initial clear also covers the target workspace and all fixed gather
-// outputs. Every later request starts with the mutable prefix, fresh input
-// IDs and all three drafter regions.
-fn ranges(buffers: Buffers, weights: u64, offset: u64, draft: [Span; 3]) -> Result<Vec<Span>> {
-    let model = buffers.model.span();
-    if weights == 0
-        || weights >= offset
-        || offset >= model.bytes()
-        || !weights.is_multiple_of(CACHE_LINE)
-    {
-        return Err("invalid target reset boundary".into());
+fn ranges(buffers: Buffers, weights: u64, draft: [Span; 3]) -> Result<Vec<Span>> {
+    if weights == 0 || weights >= buffers.model.bytes() || !weights.is_multiple_of(CACHE_LINE) {
+        return Err("invalid target weight boundary".into());
     }
-    let state = model.subspan(weights, offset - weights)?;
-    let gathers = model.subspan(offset, model.bytes() - offset)?;
-    let mut spans = vec![state, buffers.ids.span()];
+    let tail = buffers
+        .model
+        .span()
+        .subspan(weights, buffers.model.bytes() - weights)?;
+    let mut spans = vec![tail, buffers.scratch.span(), buffers.ids.span()];
     spans.extend(draft);
-    spans.extend([buffers.scratch.span(), gathers]);
     Ok(spans)
 }
 
@@ -59,24 +52,14 @@ fn split(zero: Span, spans: &[Span]) -> Result<Vec<(Span, Span)>> {
     }
     Ok(plan)
 }
-// TODO(rusty-bends-overhaul): only whole scratch and gathered K/V
-// planes can skip the per-request clear. The gather rewrites every slot
-// including padding. The original K/V caches and replay rings always reset.
-fn partition(plan: &[(Span, Span)], once: &[Span]) -> Result<usize> {
-    let initial = |dst: Span| once.iter().any(|s| s.contains(dst));
-    let regular = plan.partition_point(|&(_, dst)| !initial(dst));
+// TODO(rusty-bends-overhaul): target scratch holds only temporary activations.
+// Producers overwrite live rows before use. Keep KV, replay, I/O and all
+// drafter buffers in the per-request prefix even when the width changes.
+fn partition(plan: &mut [(Span, Span)], scratch: Span) -> Result<usize> {
+    plan.sort_by_key(|&(_, dst)| scratch.contains(dst));
+    let regular = plan.partition_point(|&(_, dst)| !scratch.contains(dst));
     if regular == 0
-        || once.is_empty()
-        || plan[..regular].iter().any(|&(_, d)| initial(d))
-        || plan[regular..].iter().any(|&(_, d)| !initial(d))
-        || once.iter().any(|s| {
-            plan[regular..]
-                .iter()
-                .filter(|(_, d)| s.contains(*d))
-                .map(|(_, d)| d.bytes())
-                .sum::<u64>()
-                != s.bytes()
-        })
+        || plan[regular..].iter().map(|&(_, d)| d.bytes()).sum::<u64>() != scratch.bytes()
     {
         return Err("invalid per-request clear spans".into());
     }
@@ -94,8 +77,7 @@ impl Reset {
                 return Err("unowned draft reset region".into());
             }
         }
-        let layout = &s.pairs[0].plan.layout;
-        let spans = ranges(s.buf, layout.weights, layout.gather_offset, draft)?;
+        let spans = ranges(s.buf, s.pairs[0].plan.layout.weights, draft)?;
         s.lease.verify()?;
         let zero = s.s.alloc_hbm(BYTES)?;
         if s.buf.model.span().overlaps(zero.span())
@@ -103,8 +85,8 @@ impl Reset {
         {
             return Err("reset source overlaps persistent storage".into());
         }
-        let plan = split(zero.span(), &spans)?;
-        let regular = partition(&plan, &spans[spans.len() - 2..])?;
+        let mut plan = split(zero.span(), &spans)?;
+        let regular = partition(&mut plan, s.buf.scratch.span())?;
         let mut dags = Vec::with_capacity(plan.len());
         for &(src, dst) in &plan {
             let copy = EdmaTransfer::linear(src, dst, dst.bytes().try_into()?, Element::U32)?;
@@ -201,24 +183,19 @@ mod tests {
     }
 
     #[test]
-    fn only_complete_scratch_and_gather_planes_are_load_only() {
+    fn only_complete_target_scratch_is_load_only() {
         let whole = Arena::hbm(0x1001_6000_0000_0000, 8192).unwrap().backing();
         let zero = whole.subspan(0, 512).unwrap();
         let state = whole.subspan(512, 1152).unwrap();
         let scratch = whole.subspan(1664, 2176).unwrap();
         let io = whole.subspan(3840, 128).unwrap();
         let draft = whole.subspan(3968, 1536).unwrap();
-        let gathers = whole.subspan(5504, 1664).unwrap();
-        let mut plan = split(zero, &[state, io, draft, scratch, gathers]).unwrap();
-        let once = [scratch, gathers];
-        let count = partition(&plan, &once).unwrap();
+        let mut plan = split(zero, &[state, scratch, io, draft]).unwrap();
+        let count = partition(&mut plan, scratch).unwrap();
         assert_eq!(&plan[..count], split(zero, &[state, io, draft]).unwrap());
-        assert_eq!(&plan[count..], split(zero, &once).unwrap());
-        assert!(partition(&plan, &[scratch]).is_err());
-        assert!(partition(&plan, &[]).is_err());
-        assert!(partition(&plan[..plan.len() - 1], &once).is_err());
-        assert!(partition(&plan[count..], &once).is_err());
-        plan.swap(count, 1);
-        assert!(partition(&plan, &once).is_err());
+        assert_eq!(&plan[count..], split(zero, &[scratch]).unwrap());
+        assert!(partition(&mut plan, whole.subspan(1664, 2304 + 128).unwrap()).is_err());
+        assert!(partition(&mut plan[..count], scratch).is_err());
+        assert!(partition(&mut split(zero, &[scratch]).unwrap(), scratch).is_err());
     }
 }

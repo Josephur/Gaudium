@@ -58,6 +58,13 @@ mod vision_hooks;
 
 /// KV cache chunk length (matches `CHUNK = 4096` in `attn_prep_gaudi2.c`).
 pub const KV_CHUNK: u64 = 4096;
+
+/// The two Direct layouts have different pinned tensor and draft-cache shapes.
+/// Keep this admission check available to server preflight on every platform.
+pub(crate) const DIRECT_LONG_CTX: u64 = 262_144;
+pub(crate) fn direct_context_supported(n: u64) -> bool {
+    matches!(n, KV_CHUNK | DIRECT_LONG_CTX)
+}
 /// Maximum prefill tile width pre-planned into the activation scratch arena.
 pub const MAX_PREFILL_TILE: u64 = prefill::TILE_MAX;
 /// Minimum pre-planned shared workspace bytes so lazily compiled remainder tiles never need HBM allocs.

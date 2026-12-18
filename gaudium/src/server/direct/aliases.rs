@@ -234,7 +234,7 @@ fn configure_dspine(cfg: &mut Qwen3Config) {
 }
 
 fn validate_dspine(cfg: &Qwen3Config) -> Result<(), String> {
-    if cfg.max_ctx != KV_CHUNK
+    if !crate::engine::qwen3::direct_context_supported(cfg.max_ctx)
         || cfg.lanes != 1
         || cfg.embed_mode
         || cfg.audio_max_tokens != 0
@@ -244,7 +244,7 @@ fn validate_dspine(cfg: &Qwen3Config) -> Result<(), String> {
         || (cfg.vision_max_patches > 0 && cfg.vision_device != crate::verified::VisDevice::VisHost)
     {
         return Err(
-            "Direct DSpine requires one lane, context 4096 and host or disabled vision".into(),
+            "Direct DSpine requires one lane, context 4096 or 262144 and host or disabled vision".into(),
         );
     }
     Ok(())
@@ -312,11 +312,11 @@ pub fn run_routed_server(
                     .find(|(k, _)| k == id)
                     .map(|(_, o)| o)
                     .ok_or_else(|| format!("Direct alias {id} needs --draft-model {id}=<path>"))?;
-                if own.max_ctx.unwrap_or(cfg.max_ctx) != KV_CHUNK
+                if !crate::engine::qwen3::direct_context_supported(own.max_ctx.unwrap_or(cfg.max_ctx))
                     || own.parallel.unwrap_or(cfg.parallel) != 1
                 {
                     return Err(format!(
-                        "Direct alias {id} requires context 4096 and one lane"
+                        "Direct alias {id} requires context 4096 or 262144 and one lane"
                     ));
                 }
                 host_tower(own, cfg.vision).map_err(|e| format!("Direct alias {id} {e}"))?;
@@ -541,6 +541,19 @@ mod tests {
         host_tower(&mut own, true).unwrap();
         assert!(own.vision_device.is_none());
         assert_eq!(own.vision_patches, Some(0));
+    }
+
+    #[test]
+    fn only_direct_dspine_can_select_the_full_context() {
+        let mut cfg = Qwen3Config::new("model".into(), "kernels".into());
+        for (ctx, ok) in [(4096, true), (8192, false), (262_144, true), (262_145, false)] {
+            cfg.max_ctx = ctx;
+            assert_eq!(validate_dspine(&cfg).is_ok(), ok);
+        }
+        cfg.max_ctx = 262_144;
+        assert!(validate_options(&cfg).is_err());
+        cfg.lanes = 2;
+        assert!(validate_dspine(&cfg).is_err());
     }
 
     #[test]

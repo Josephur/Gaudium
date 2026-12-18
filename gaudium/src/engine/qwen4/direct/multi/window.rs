@@ -55,14 +55,6 @@ const REVIEWED: &[(&str,[u8;48])]=&[
 ("qsa_sp_softmax_gaudi2.o",abi::pin("3e0f641edc9e3b7618d6474eed70afe5b2ea58ea8add36687aefc22fc8c5f7277f1be290a726361ba370e52475bc30f0")),
 ];
 
-// The prompt post kernel is authenticated and staged as a standalone text.
-fn standalone(name: &str) -> bool {
-    matches!(
-        name,
-        group::GROUP | group::COPY | "gdn_postdp_k16r2s_gaudi2.o"
-    )
-}
-
 pub(super) struct Placement {
     members: Vec<&'static str>,
     packed: KernelWindow,
@@ -74,13 +66,13 @@ pub(super) fn pack(ops: &[Work], auth: &Auth<'_>) -> Result<Vec<Placement>> {
     let names = auth
         .keys()
         .copied()
-        .filter(|&s| !standalone(s))
+        .filter(|&s| !matches!(s, group::GROUP | group::COPY))
         .collect::<Vec<_>>();
     let kernels = names.iter().map(|n| &auth[n]).collect::<Vec<_>>();
     let mut visits = vec![];
     for op in ops {
         if let Work::Kernel(p, _, _) = op {
-            if standalone(p.file) {
+            if matches!(p.file, group::GROUP | group::COPY) {
                 continue;
             }
             let idx = names
@@ -141,10 +133,10 @@ mod tests {
     fn packed_entry_accepts_the_measured_step_on_both_parities() {
         let spec = crate::engine::qwen4::tests::spec_35b();
         let r = std::env::var("GAUDIUM_KERNELS").unwrap();
-        let a = Arena::hbm(0x1001_6000_0000_0000, 100 << 30)
+        let a = Arena::hbm(0x1001_6000_0000_0000, 90 << 30)
             .unwrap()
             .backing();
-        for t in [1, 2, 4, 8, 32, 64] {
+        for t in [1, 2, 4, 8, 32] {
             let p = RowsPlan::build(&spec, t).unwrap();
             let lib = proof(&p, Path::new(&r)).unwrap();
             let auth = lib
@@ -152,8 +144,8 @@ mod tests {
                 .unwrap();
             let model = a.subspan(0, p.layout.bytes()).unwrap();
             let scratch = a.subspan(80 << 30, p.scratch_bytes).unwrap();
-            let id_lines = a.subspan(98 << 30, line_bytes(t)).unwrap();
-            let storage = a.subspan(99 << 30, ROUTES).unwrap();
+            let id_lines = a.subspan(87 << 30, line_bytes(t)).unwrap();
+            let storage = a.subspan(88 << 30, ROUTES).unwrap();
             let mut last = None;
             for odd in [false, true] {
                 let mut seq = Bound {

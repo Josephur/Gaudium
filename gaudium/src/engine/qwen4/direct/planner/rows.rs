@@ -1,4 +1,4 @@
-//! Host-only layout of one replay-form target step of 1, 2, 4, 8, 32 or 64 packed rows.
+//! Host-only layout of one replay-form target step of 1, 2, 4 or 8 packed rows.
 //! The graph is the engine's own speculative trunk: `gaudium_gdn_f32r`
 //! replays the rows the previous step accepted, PLE and the convolution
 //! state resume from the checkpoint row named by `a_in`, and attention
@@ -22,9 +22,9 @@ use g2cf_mme_desc::{Bf16Matrix, Fp32Gemm, Gemm};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Rows of every replay ring and checkpoint pair, shared by all widths.
-pub const RING: u64 = 64;
+pub const RING: u64 = 32;
 /// Packed target rows of one step. One row is the replay form of a plain token.
-pub const WIDTHS: [u64; 6] = [1, 2, 4, 8, 32, 64];
+pub const WIDTHS: [u64; 5] = [1, 2, 4, 8, 32];
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 struct Region {
@@ -42,8 +42,6 @@ pub struct Layout {
     /// Both sides of every state and replay pair, then the one-row checkpoints.
     pub recurrent: u64,
     pub step_io: u64,
-    /// The final fixed regions are QSA gather outputs, overwritten before use.
-    pub(in super::super) gather_offset: u64,
     bytes: u64,
 }
 
@@ -269,9 +267,6 @@ impl RowsPlan {
         layout.fixed(src.ckpts)?;
         layout.recurrent = layout.bytes - start;
         layout.step_io = layout.fixed(src.scratch)?;
-        // TODO(rusty-bends-overhaul): exactly the K/V gather planes follow
-        // this boundary. The pinned gather writes even the unused slots.
-        layout.gather_offset = layout.bytes;
         layout.step_io += layout.fixed(moved)?;
 
         let mut plan = Self {

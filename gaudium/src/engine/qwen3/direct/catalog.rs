@@ -1,6 +1,6 @@
 //! The pinned shapes consumed by one Qwen3.8 dense lane. Each row count,
 //! replay mode and post-projection table is a separate launch contract.
-use super::abi::{pin, signature, space, Program};
+use super::abi::{self, pin, signature, space, Program};
 use g2cf_exec::tpc::{
     Element::*,
     Operand::{Input, Output},
@@ -53,6 +53,22 @@ pub(super) struct Entry {
     pub guid: &'static str,
     pub params: &'static [u32],
     pub program: Program,
+}
+
+// TODO(rusty-bends-overhaul): each softmax contract pins the same text,
+// launch grid and accumulator extent. Only the packed QK and PV operands
+// and the active-width scalar change. The KV allocation stays fixed.
+macro_rules! attention {
+    ($t:expr, $tile:expr, $width:literal) => {
+        Entry {
+            guid: "gaudium_attn_softmax_chunk",
+            params: &[$t, 1, 0, 0, 1, 0],
+            program: signature!("attn_softmax_chunkx_gaudi2.o",ATTN_SOFTMAX_CHUNKX_PIN,
+                space([6 * $t,4,1,1,1],[$tile,4,1,1,1]),[$t,1,$width,0,0,0],
+                Input(F32)=>[$width,6 * $t,4],Input(I32)=>[1],
+                Output(Bf16)=>[$width,6 * $t,4],Output(F32)=>[64,2,6 * $t,4]),
+        }
+    };
 }
 
 // Each instantiation defines static signatures. A runtime width cannot
@@ -109,18 +125,9 @@ macro_rules! prompt_contracts {
         program: signature!("attn_prep_gaudi2.o",ATTN_PREP_PIN,space([28,1,1,1,1],[2,1,1,1,1]),[$t,0,1,4096],
             Input(Bf16)=>[12288,$t],Input(Bf16)=>[1024,$t],Input(Bf16)=>[1024,$t],Input(F32)=>[256],Input(F32)=>[256],Input(F32)=>[128,4096],Input(F32)=>[128,4096],Input(I32)=>[1],Output(Bf16)=>[256,6 * $t,4],Output(Bf16)=>[256,4096,4],Output(Bf16)=>[256,4096,4]),
     },
-    Entry {
-        guid: "gaudium_attn_softmax_chunk",
-        params: &[$t, 1, 0, 0, 1, 0],
-        program: signature!("attn_softmax_chunkx_gaudi2.o",ATTN_SOFTMAX_CHUNKX_PIN,space([6 * $t,4,1,1,1],[$t / 4,4,1,1,1]),[$t,1,512,0,0,0],
-            Input(F32)=>[512,6 * $t,4],Input(I32)=>[1],Output(Bf16)=>[512,6 * $t,4],Output(F32)=>[64,2,6 * $t,4]),
-    },
-    Entry {
-        guid: "gaudium_attn_softmax_chunk",
-        params: &[$t, 1, 0, 0, 1, 0],
-        program: signature!("attn_softmax_chunkx_gaudi2.o",ATTN_SOFTMAX_CHUNKX_PIN,space([6 * $t,4,1,1,1],[$t / 4,4,1,1,1]),[$t,1,4096,0,0,0],
-            Input(F32)=>[4096,6 * $t,4],Input(I32)=>[1],Output(Bf16)=>[4096,6 * $t,4],Output(F32)=>[64,2,6 * $t,4]),
-    },
+    attention!($t, $t / 4, 512),
+    attention!($t, $t / 4, 2048),
+    attention!($t, $t / 4, 4096),
     Entry {
         guid: "gaudium_df_ctx",
         params: &[],
@@ -252,10 +259,13 @@ static PROMPT_GRIDS: &[&[Entry]] = &[
     prompt_contracts!(256u32),
 ];
 
+mod paged;
+
 pub(super) fn entries() -> impl Iterator<Item = &'static Entry> {
     CATALOG
         .iter()
         .chain(PROMPT_GRIDS.iter().flat_map(|grid| grid.iter()))
+        .chain(paged::entries())
 }
 
 pub(super) static CATALOG: &[Entry] = &[
@@ -421,42 +431,21 @@ pub(super) static CATALOG: &[Entry] = &[
         program: signature!("attn_prep_gaudi2.o",ATTN_PREP_PIN,space([28,1,1,1,1],[2,1,1,1,1]),[16,0,1,4096],
             Input(Bf16)=>[12288,16],Input(Bf16)=>[1024,16],Input(Bf16)=>[1024,16],Input(F32)=>[256],Input(F32)=>[256],Input(F32)=>[128,4096],Input(F32)=>[128,4096],Input(I32)=>[1],Output(Bf16)=>[256,96,4],Output(Bf16)=>[256,4096,4],Output(Bf16)=>[256,4096,4]),
     },
-    Entry {
-        guid: "gaudium_attn_softmax_chunk",
-        params: &[1, 1, 0, 0, 1, 0],
-        program: signature!("attn_softmax_chunkx_gaudi2.o",ATTN_SOFTMAX_CHUNKX_PIN,space([6,4,1,1,1],[1,1,1,1,1]),[1,1,512,0,0,0],
-            Input(F32)=>[512,6,4],Input(I32)=>[1],Output(Bf16)=>[512,6,4],Output(F32)=>[64,2,6,4]),
-    },
-    Entry {
-        guid: "gaudium_attn_softmax_chunk",
-        params: &[1, 1, 0, 0, 1, 0],
-        program: signature!("attn_softmax_chunkx_gaudi2.o",ATTN_SOFTMAX_CHUNKX_PIN,space([6,4,1,1,1],[1,1,1,1,1]),[1,1,4096,0,0,0],
-            Input(F32)=>[4096,6,4],Input(I32)=>[1],Output(Bf16)=>[4096,6,4],Output(F32)=>[64,2,6,4]),
-    },
-    Entry {
-        guid: "gaudium_attn_softmax_chunk",
-        params: &[8, 1, 0, 0, 1, 0],
-        program: signature!("attn_softmax_chunkx_gaudi2.o",ATTN_SOFTMAX_CHUNKX_PIN,space([48,4,1,1,1],[2,4,1,1,1]),[8,1,512,0,0,0],
-            Input(F32)=>[512,48,4],Input(I32)=>[1],Output(Bf16)=>[512,48,4],Output(F32)=>[64,2,48,4]),
-    },
-    Entry {
-        guid: "gaudium_attn_softmax_chunk",
-        params: &[8, 1, 0, 0, 1, 0],
-        program: signature!("attn_softmax_chunkx_gaudi2.o",ATTN_SOFTMAX_CHUNKX_PIN,space([48,4,1,1,1],[2,4,1,1,1]),[8,1,4096,0,0,0],
-            Input(F32)=>[4096,48,4],Input(I32)=>[1],Output(Bf16)=>[4096,48,4],Output(F32)=>[64,2,48,4]),
-    },
-    Entry {
-        guid: "gaudium_attn_softmax_chunk",
-        params: &[16, 1, 0, 0, 1, 0],
-        program: signature!("attn_softmax_chunkx_gaudi2.o",ATTN_SOFTMAX_CHUNKX_PIN,space([96,4,1,1,1],[4,4,1,1,1]),[16,1,512,0,0,0],
-            Input(F32)=>[512,96,4],Input(I32)=>[1],Output(Bf16)=>[512,96,4],Output(F32)=>[64,2,96,4]),
-    },
-    Entry {
-        guid: "gaudium_attn_softmax_chunk",
-        params: &[16, 1, 0, 0, 1, 0],
-        program: signature!("attn_softmax_chunkx_gaudi2.o",ATTN_SOFTMAX_CHUNKX_PIN,space([96,4,1,1,1],[4,4,1,1,1]),[16,1,4096,0,0,0],
-            Input(F32)=>[4096,96,4],Input(I32)=>[1],Output(Bf16)=>[4096,96,4],Output(F32)=>[64,2,96,4]),
-    },
+    attention!(1, 1, 512),
+    attention!(1, 1, 1024),
+    attention!(1, 1, 2048),
+    attention!(1, 1, 3072),
+    attention!(1, 1, 4096),
+    attention!(8, 2, 512),
+    attention!(8, 2, 1024),
+    attention!(8, 2, 2048),
+    attention!(8, 2, 3072),
+    attention!(8, 2, 4096),
+    attention!(16, 4, 512),
+    attention!(16, 4, 1024),
+    attention!(16, 4, 2048),
+    attention!(16, 4, 3072),
+    attention!(16, 4, 4096),
     Entry {
         guid: "gaudium_df_attn_prep",
         params: &[],

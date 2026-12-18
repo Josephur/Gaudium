@@ -311,12 +311,16 @@ fn every_live_engine_runs_the_shared_taps_or_is_pending() {
                 .expect("Direct DSpine transport");
             assert!(src.contains("runtime::run(") && src.contains("self.ready.tapped"));
             assert!(owner.contains("nic::Hooks::bind(") && owner.contains("nic::Hooks::close"));
-            assert!(owner.contains("t.begin(p.insight.clone())"));
+            // Only a paged cache can retain Radar summaries at the same addresses.
+            assert!(owner.contains("let retained = if self.layout.long()"));
+            assert!(owner.contains("t.begin(p.insight.clone(), retained)"));
+            assert!(owner.contains("tap.previous(self.s, pos)?") && owner.contains("overlap_radar(previous_keys.take()"));
             assert!(owner.contains("h.stage(self.layout, self.s, pos, t, committed, odd)"));
             assert!(owner.contains("delivery.finish()") && owner.contains("host.while_delivering("));
             assert!(nic.contains("DirectPlan::new(") && nic.contains("plan.bind("));
-            assert!(nic.contains("self.inner.begin_request(") && nic.contains("self.inner.stage("));
-            assert!(nic.contains("committed(pos, t, count)") && nic.contains("rows: &rows"));
+            assert!(nic.contains("self.inner.begin_with_keys(0, tap, retained)"));
+            assert!(nic.contains("self.inner.completed_keys(") && nic.contains("self.inner.stage("));
+            assert!(nic.contains("committed(l.context(), pos, t, count)") && nic.contains("rows: &rows"));
             assert!(nic.contains("self.readouts.inner.close("));
             assert!(owner.contains("c.block(") && link.contains("tap.push(frame)"));
             continue;

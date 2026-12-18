@@ -254,7 +254,7 @@ fn the_long_context_projection_is_folded_over_the_taps() {
             let part = b.tensor(&sums[i]).unwrap();
             assert_eq!(c, (part.address(), part.bytes()));
             assert_eq!(plan.dimensions(), [rows as u32, 2048, 2048]);
-            assert_eq!(plan.tile_count(), if rows == 64 { 2 } else { 1 });
+            assert_eq!(plan.tile_count(), 1);
         }
     }
 }

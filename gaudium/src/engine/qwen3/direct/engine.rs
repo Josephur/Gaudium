@@ -4,7 +4,7 @@
 use super::{
     runtime,
     spec::{readout::SpecInfo, SpecMethod},
-    DSpineCfg, ModelSpec, KV_CHUNK,
+    DSpineCfg, ModelSpec,
 };
 use crate::{
     engine::mem_report::MemReport,
@@ -67,6 +67,7 @@ pub(super) struct Request {
 }
 
 struct Engine {
+    max_ctx: u64,
     model: ModelSpec,
     vision: Option<VisionSpec>,
     pending: Vec<PreparedImage>,
@@ -88,7 +89,7 @@ pub(super) fn record_failure(teardown: &Teardown, why: &str) {
 // TODO(rusty-bends-overhaul): only the qualified dense model and matching
 // draft block can select a replay program. Refuse unrepresented options.
 fn admit(cfg: &EngineConfig) -> Reply<(&Path, Vec<u64>)> {
-    if cfg.max_ctx != KV_CHUNK
+    if !super::supported_context(cfg.max_ctx)
         || cfg.lanes != 1
         || !matches!(cfg.kv_dtype, KvDtype::KvBf16)
         || !matches!(cfg.lm_head, LmHeadPrecision::Bf16)
@@ -102,7 +103,7 @@ fn admit(cfg: &EngineConfig) -> Reply<(&Path, Vec<u64>)> {
         || cfg.q4_save_prefill.is_some()
         || cfg.q4_resume_prefill.is_some()
     {
-        return Err("Direct Qwen3.8 needs one lane, context 4096, BF16 KV and readout, with at most one resident prefix and without calibration, steering or patches".into());
+        return Err("Direct Qwen3.8 needs one lane, context 4096 or 262144, BF16 KV and readout, with at most one resident prefix and without calibration, steering or patches".into());
     }
     let Some(setup) = cfg.spec.as_ref() else {
         return Err("Direct Qwen3.8 needs a DSpine checkpoint".into());
@@ -151,7 +152,7 @@ pub(crate) fn descriptor(cfg: &EngineConfig) -> Reply<(&Path, Vec<u64>, ModelSpe
     dc.fp8 = fp8;
     dc.fp8_head = fp8;
     dc.nvd = if fp8 { model.vocab } else { 0 };
-    dc.plan_context(KV_CHUNK, 16, true);
+    super::plan_context(&mut dc, cfg.max_ctx)?;
     dc.check_target(&model)?;
     Ok((draft, widths, model, dc))
 }
@@ -161,6 +162,7 @@ pub(super) fn report(
     l: &super::layout::Layout,
     extra: u64,
     ledger: [u64; 5],
+    plan: g2cf_exec::runtime::dag::StockCommandPlan,
 ) -> super::Result<MemReport> {
     use crate::verified::HbmCat::*;
     let mut r = MemReport::new();
@@ -238,9 +240,16 @@ pub(super) fn report(
     // The tail of the workspace is page aligned before the NIC allocation.
     r.add(CatScratch, "alignment", "workspace page", l.bytes - end);
     r.add(CatOther, "NIC readouts", "insight", extra);
+    r.add(
+        CatScratch,
+        "FP32 prompt recurrence",
+        "C64 workspace",
+        l.recurrence.bytes(),
+    );
     let raw = l
         .bytes
         .checked_add(extra)
+        .and_then(|b| b.checked_add(l.recurrence.bytes()))
         .ok_or("Direct HBM sum overflow")?;
     let full = raw
         .checked_next_multiple_of(4096)
@@ -250,9 +259,14 @@ pub(super) fn report(
         CatOther,
         "SCAL command memory",
         "commands",
-        runtime::SHARED_BYTES,
+        plan.shared_bytes(),
     );
-    r.add(CatOther, "SCAL setup", "setup", runtime::SETUP_BYTES);
+    r.add(
+        CatOther,
+        "SCAL setup",
+        "setup",
+        plan.allocation_bytes() - plan.shared_bytes(),
+    );
     r.add(
         CatOther,
         "H6 coefficients",
@@ -269,12 +283,22 @@ pub(super) fn report(
     Ok(r)
 }
 
-pub(crate) fn serving_plan(cfg: &EngineConfig, nic: bool) -> Reply<MemReport> {
+pub(crate) fn serving_plans(
+    cfg: &EngineConfig,
+    nic: bool,
+    images: Option<bool>,
+) -> Reply<Vec<MemReport>> {
     let (_, _, model, dc) = descriptor(cfg)?;
-    runtime::plan(cfg, &model, &dc, nic).map_err(|e| e.to_string())
+    runtime::plans(cfg, &model, &dc, nic, images).map_err(|e| e.to_string())
 }
 pub fn serving_bytes(cfg: &EngineConfig, nic: bool) -> Reply<u64> {
-    Ok(serving_plan(cfg, nic)?.total_bytes())
+    // Reserve the largest admissible plan for queue admission. The child
+    // reports exactly the allocation actually selected under the lease.
+    Ok(serving_plans(cfg, nic, None)?
+        .iter()
+        .map(|p| p.total_bytes())
+        .max()
+        .ok_or("missing Direct plans")?)
 }
 
 pub(super) fn publish(report: &MemReport, live: &LiveReporter) {
@@ -331,6 +355,7 @@ pub(crate) fn load_with_transport(
         });
     };
     Ok(Box::new(Engine {
+        max_ctx: cfg.max_ctx,
         model,
         vision,
         pending: vec![],
@@ -359,12 +384,13 @@ impl Drop for Engine {
 // TODO(rusty-bends-overhaul): a padded verify window and its rejected
 // suffix stay inside the linear KV allocation, including at the last step.
 pub(crate) fn request_widths(
+    max_ctx: u64,
     choices: &[u64],
     prompt: usize,
     p: &GenParams,
 ) -> Reply<(Vec<u64>, usize)> {
     let budget =
-        crate::core::budget::SequenceBudget::admit(prompt as u64, Some(p.max_new), KV_CHUNK)
+        crate::core::budget::SequenceBudget::admit(prompt as u64, Some(p.max_new), max_ctx)
             .map_err(|e| format!("Direct sequence budget: {e:?}"))?;
     if p.sample_check || p.steer.is_some() {
         return Err(
@@ -387,7 +413,7 @@ pub(crate) fn request_widths(
         choices.to_vec()
     };
     let used = budget.prompt_len() + budget.max_new();
-    allowed.retain(|&k| used.saturating_add(k) <= KV_CHUNK);
+    allowed.retain(|&k| used.saturating_add(k) <= max_ctx);
     if !plain && allowed.is_empty() {
         return Err("no Direct verify window fits the requested context, select K=0 or reserve the draft suffix".into());
     }
@@ -399,7 +425,7 @@ impl GenEngine for Engine {
         &self.model
     }
     fn max_ctx(&self) -> u64 {
-        KV_CHUNK
+        self.max_ctx
     }
     fn hbm_bytes(&self) -> [u64; 5] {
         self.ready.ledger
@@ -463,7 +489,7 @@ impl GenEngine for Engine {
             return Err("the Direct NIC profile has no active taps".into());
         }
         crate::engine::qwen4::direct::validate_sampler(p)?;
-        let (widths, max_new) = request_widths(&self.widths, prompt.len(), p)?;
+        let (widths, max_new) = request_widths(self.max_ctx, &self.widths, prompt.len(), p)?;
         let stopped = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
         let stop = Arc::new(AtomicBool::new(stopped()));
         let (reply, events) = mpsc::sync_channel(1);

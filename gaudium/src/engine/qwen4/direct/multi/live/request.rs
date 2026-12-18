@@ -19,14 +19,11 @@ fn prompt_block(prompt: &[i32], pos: usize) -> Result<(Vec<i32>, usize)> {
     }
     let left = prompt.len() - pos;
     // Two 8-row passes cost less than one 32-row pass on a short tail.
-    // A 32-row tile and one remaining pass also beat a padded 64-row
-    // tile. Beyond 40 rows that tail would take at least two passes.
     // The smallest plan with a drafter context pass covers two rows.
     let rows = match left {
         1..=2 => 2,
         3..=4 => 4,
         5..=16 => 8,
-        17..=40 => 32,
         _ => super::super::super::planner::RING as usize,
     };
     if pos + rows > KV_CHUNK as usize {
@@ -368,7 +365,7 @@ mod tests {
     use super::*;
     #[test]
     fn logit_rows_end_at_the_last_real_token() -> Result<()> {
-        let h = Arena::hbm(0x1001_6000_0000_0000, 2 * VOCAB as u64 * 64)?.backing();
+        let h = Arena::hbm(0x1001_6000_0000_0000, 2 * VOCAB as u64 * 32)?.backing();
         for t in WIDTHS {
             let bytes = 2 * VOCAB as u64;
             let logits = h.subspan(0, bytes * t)?;
@@ -393,9 +390,7 @@ mod tests {
                 let remaining = len - cursor;
                 assert_eq!(
                     b.len(),
-                    if remaining > 40 {
-                        64
-                    } else if remaining > 16 {
+                    if remaining > 16 {
                         32
                     } else {
                         remaining.next_power_of_two().clamp(2, 8)

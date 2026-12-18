@@ -6,9 +6,6 @@ end it won four of five and eight of twelve. The calibration set favors
 Direct more strongly than the held-out set. Its longer prompts also show
 a first-token penalty.
 
-See [the later 64-row prompt comparison](../qwen4-direct-prompt/README.md)
-for the change in time to first token and memory use.
-
 ## What ran
 
 The same executable ran both paths. Qwen4-35B-A3B used BF16 dense weights,
