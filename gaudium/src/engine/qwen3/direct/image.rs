@@ -91,7 +91,7 @@ impl Images {
     // TODO(rusty-bends-overhaul): only the intersection with this launch is
     // replaced, and no source or destination range can reach an adjacent row.
     pub(super) fn overlap(&self, pos: u32, t: u32, limit: u64) -> Result<Vec<Replacement>> {
-        if !matches!(t, 1 | 8 | 16 | 64 | 128 | 256)
+        if !matches!(t, 1 | 8 | 16 | 64 | 128 | 256 | 512)
             || u64::from(pos) + u64::from(t) > limit
             || !super::supported_context(limit)
         {
@@ -198,6 +198,52 @@ mod tests {
         }
         assert!(v.overlap(4090, 8, 4096).is_err());
         assert!(v.overlap(0, 4, 4096).is_err());
+    }
+    #[test]
+    fn every_prompt_tile_width_places_each_image_row_once() {
+        // One image inside a 512-row tile past the first KV chunk, one that
+        // crosses two tile boundaries, and one that ends the prompt.
+        let spans = [(4_100, 40), (4_600, 1_100), (6_100, 44)];
+        let total: usize = spans.iter().map(|s| s.1).sum();
+        let mut row = 0;
+        let layout = PromptLayout {
+            pos3: vec![[0; 3]; 6_144],
+            spans: spans
+                .iter()
+                .map(|&(start, len)| {
+                    row += len;
+                    ImageSpan {
+                        start,
+                        len,
+                        rows: 1,
+                        cols: len,
+                        emb_row: row - len,
+                    }
+                })
+                .collect(),
+            delta: 0,
+        };
+        let v = Images::verified(layout, vec![0; ROW * total]).unwrap();
+        for t in [64usize, 128, 256, 512] {
+            let mut seen = vec![None; 6_144];
+            for pos in (0..6_144).step_by(t) {
+                for r in v.overlap(pos as u32, t as u32, super::super::LONG).unwrap() {
+                    assert_eq!((r.offset as usize % ROW, r.bytes.len() % ROW), (0, 0));
+                    assert!(r.offset as usize + r.bytes.len() <= t * ROW);
+                    for (k, i) in (r.bytes.start / ROW..r.bytes.end / ROW).enumerate() {
+                        let at = pos + r.offset as usize / ROW + k;
+                        assert!(seen[at].replace(i).is_none(), "T{t} row {at}");
+                    }
+                }
+            }
+            let mut next = 0;
+            for (at, got) in seen.iter().enumerate() {
+                let inside = spans.iter().any(|&(s, n)| (s..s + n).contains(&at));
+                assert_eq!(*got, inside.then_some(next), "T{t} row {at}");
+                next += usize::from(inside);
+            }
+            assert_eq!(next, total);
+        }
     }
     #[test]
     fn reject_short_and_nonfinite_inputs() {

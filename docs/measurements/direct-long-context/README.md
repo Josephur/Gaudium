@@ -1,5 +1,8 @@
 # Qwen3.8-27B Direct at 262,144 positions
 
+A later build processes FP8 prompts about 1.8 times as fast as the one
+measured here. See [FP8 prompts in 512-row tiles](../direct-prompt-tiles/README.md).
+
 Processing a fresh 261,984-token prompt took **126.90 seconds in FP8**
 and **221.89 seconds in BF16**. The first Direct implementation at
 this context size needed 341.53 and 357.21 seconds respectively. All

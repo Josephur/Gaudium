@@ -79,6 +79,13 @@ impl Coverage {
     }
 }
 
+// Command pages of the paired 512-row prompt stages: 1807 to 1867 measured
+// with attention glue, depending on where the fold list places each fold.
+const TALL_PAGES: usize = 2350;
+// Command pages of the staged diagonal attention programs: at most eight
+// one-page programs of three pages each.
+const DIAGONAL_PAGES: usize = 32;
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Choice {
     pub coverage: Coverage,
@@ -109,7 +116,9 @@ pub(super) struct Profile {
 
 impl Profile {
     // TODO(rusty-bends-overhaul): remeasure both parities if the pinned kernels,
-    // section boundaries or packet encoding change. Count shared sections
+    // section boundaries or packet encoding change. The kernel-backed test
+    // `every_staged_kernel_has_a_billed_window` counts the windows of every
+    // configuration without a card. Count shared sections
     // once. The SDK bills the code windows, alignment and setup pages.
     // Include the full view of every operation, both draft heads, samplers,
     // reset, probes and the native prompt path before optional short views.
@@ -118,13 +127,13 @@ impl Profile {
     fn required(self) -> CommandFootprint {
         let commands = match (self.fp8, self.images) {
             (true, true) => 12988,
-            (true, false) => 12998,
+            (true, false) => 13000,
             (false, true) => 12206,
             (false, false) => 12202,
         };
         CommandFootprint {
             command_pages: commands + if self.prefix { 126 } else { 0 },
-            kernel_windows: if self.fp8 { 28 } else { 29 },
+            kernel_windows: if self.fp8 { 31 } else { 30 },
         }
     }
 
@@ -135,7 +144,7 @@ impl Profile {
         use Group::*;
         let pages = match (self.fp8, self.images) {
             (true, true) => [1412, 4384, 4392, 2484, 1430, 1440, 1440, 2133],
-            (true, false) => [1426, 4388, 4392, 2484, 1444, 1452, 1452, 2133],
+            (true, false) => [1428, 4388, 4392, 2484, 1446, 1454, 1454, 2133],
             (false, true) => [1256, 4288, 3952, 2498, 1280, 1286, 1286, 1662],
             (false, false) => [1258, 4288, 3952, 2498, 1282, 1288, 1288, 1662],
         };
@@ -159,15 +168,66 @@ impl Profile {
     fn long_choices(self, budget: u64) -> Result<Vec<Choice>> {
         use Group::*;
         let (commands, windows, pages) = match (self.fp8, self.images) {
-            (true, false) => (15146, 34, [1426, 3490, 2480, 1548, 1444, 1452, 1452, 1299]),
-            (true, true) => (15150, 34, [1412, 3488, 2480, 1548, 1430, 1440, 1440, 1299]),
-            (false, false) => (16409, 31, [1258, 4288, 3952, 2498, 1286, 1288, 0, 0]),
-            (false, true) => (16415, 31, [1256, 4288, 3952, 2498, 1284, 1286, 0, 0]),
+            // The FP8 512-row prompt sets include 240 pages each for the
+            // two head groups of every seeded recurrence chain, and 50 each
+            // for the halved QKVZ projection and prep.
+            (true, false) => (15246, 34, [1426, 3970, 2480, 1548, 1444, 1452, 1452, 1299]),
+            (true, true) => (15250, 34, [1412, 3968, 2480, 1548, 1430, 1440, 1440, 1299]),
+            // BF16 windows include the row-parallel prompt prep and the
+            // paired page fold, which FP8 counts in its 9 below.
+            (false, false) => (16409, 33, [1258, 4288, 3952, 2498, 1286, 1288, 0, 0]),
+            (false, true) => (16415, 33, [1256, 4288, 3952, 2498, 1284, 1286, 0, 0]),
         };
         let [decode, prompt, pairs, paired, one, two, three, tail] = pages;
+        // Paired 512-row tiles add their own joint programs.
+        let tall = if self.fp8 && super::layout::pair512() { TALL_PAGES } else { 0 };
+        // Per-key-head products add their prep and coeff kernels.
+        let kh = if self.fp8 && super::step::chunk::kh_grams() { 2 } else { 0 };
+        // Retained FP8 attention values add their page conversion kernel.
+        let extra = usize::from(self.fp8 && super::step::pages::fp8_values());
+        // Paired tiles with attention glue fold inside their sections.
+        let extra = extra
+            + usize::from(self.fp8 && super::layout::pair512() && super::step::pages::tall_glue());
+        // Their prep with the query scale is one more kernel; the narrower
+        // tiles keep the plain prep and the separate scale.
+        let extra = extra
+            + usize::from(
+                self.fp8
+                    && super::layout::pair512()
+                    && super::step::pages::tall_glue()
+                    && super::step::pages::fused_query(),
+            );
+        // Their query work writes the page cursors with one more kernel.
+        let extra = extra
+            + usize::from(
+                self.fp8 && super::layout::pair512() && super::step::pages::device_cursors(),
+            );
+        // Compact statistics add the split softmax and the 512-row fold;
+        // the paired fold replaces its plain build.
+        let extra = extra + 2 * usize::from(self.fp8 && super::step::pages::cstat());
+        // Staged diagonal pages add the copy kernel; their fold replaces the
+        // paired one and their softmax is the split one.
+        let diagonal = self.fp8 && super::layout::pair512() && super::step::pages::diagonal_pages();
+        let extra = extra + usize::from(diagonal);
+        // Score halves in SRAM add descriptors to the 512-row attention jobs.
+        let split = if self.fp8
+            && super::step::pages::sram_prob()
+            && super::step::pages::fp8_values()
+            && super::step::pages::sram_scores()
+        {
+            super::step::pages::SPLIT_PAGES
+        } else {
+            0
+        };
         let required = CommandFootprint {
-            command_pages: commands + if self.fp8 { 6800 } else {0} + prompt + if self.prefix { 62 } else { 0 },
-            kernel_windows: windows + if self.fp8 {9}else{0},
+            command_pages: commands
+                + if self.fp8 { 6800 } else { 0 }
+                + prompt
+                + tall
+                + split
+                + if diagonal { DIAGONAL_PAGES } else { 0 }
+                + if self.prefix { 62 } else { 0 },
+            kernel_windows: windows + if self.fp8 {9}else{0} + kh + extra,
         };
         let groups = [
             (Decode, decode),
@@ -250,22 +310,35 @@ mod tests {
         })
     }
 
+    /// The sets a one-page context prepares in the whole 128 MiB arena.
+    /// Only a text-only FP8 load with a resident prefix is too large for
+    /// all of them: it leaves out the last one, so a partial second tile
+    /// of a prompt up to 2,048 rows uses the full view.
+    fn fitting(p: Profile) -> u16 {
+        let full = (1 << p.groups().len()) - 1;
+        if p.fp8 && p.prefix && !p.images {
+            full & !Group::Tail2K.bit()
+        } else {
+            full
+        }
+    }
+
     #[test]
     fn long_pool_fits_whole_sets_and_stops_at_the_measured_total() -> Result<()> {
         for p in profiles() {
             let all = p.for_context(true)?;
-            let expected = match (p.fp8, p.images) {
-                (true, false) => 29799,
-                (true, true) => 29749,
-                (false, false) => 31041,
-                (false, true) => 31041,
+            // The FP8 prompt programs of paired 512-row tiles leave room in
+            // the 128 MiB arena for some of the short-context views only.
+            let (pages, mask) = match (p.fp8, p.prefix, p.images) {
+                (true, false, false) => (31884, 0x43),
+                (true, true, false) => (31842, 0x0b),
+                (true, false, true) => (31872, 0x43),
+                (true, true, true) => (31816, 0x0b),
+                (false, prefix, _) => (31041 - if prefix { 0 } else { 62 }, 0x5f),
             };
             let last = all.last().unwrap();
-            assert_eq!(
-                last.plan.footprint().command_pages,
-                expected - if p.prefix { 0 } else { 62 }
-            );
-            assert_eq!(last.coverage.mask(), if p.fp8 { 0xff } else { 0x5f });
+            assert_eq!(last.plan.footprint().command_pages, pages);
+            assert_eq!(last.coverage.mask(), mask);
             assert!(all
                 .windows(2)
                 .all(|w| w[0].plan.allocation_bytes() < w[1].plan.allocation_bytes()));
@@ -289,14 +362,15 @@ mod tests {
         for p in profiles() {
             let with_prefix = match (p.fp8, p.images) {
                 (true, true) => 32229,
-                (true, false) => 32295,
+                (true, false) if p.prefix => 30172,
+                (true, false) => 30172 + 2133,
                 (false, true) => 29840,
                 (false, false) => 29844,
             };
             let pages = with_prefix - if p.prefix { 0 } else { 126 };
             let max = p.choices()?.pop().unwrap().plan.footprint();
             assert_eq!(max.command_pages, pages);
-            assert_eq!(max.kernel_windows, if p.fp8 { 28 } else { 29 });
+            assert_eq!(max.kernel_windows, if p.fp8 { 31 } else { 30 });
         }
         Ok(())
     }
@@ -307,7 +381,9 @@ mod tests {
             let uncached = Profile { prefix: false, ..p };
             let a = p.choices()?;
             let b = uncached.choices()?;
-            assert_eq!(a.len(), b.len());
+            // The prefix takes the room of the last set in one profile.
+            let cut = usize::from(fitting(p) != fitting(uncached));
+            assert_eq!(a.len() + cut, b.len());
             assert!(p.required().command_pages > uncached.required().command_pages);
             let prefix =
                 (p.required().command_pages - uncached.required().command_pages) as u64 * 4096;
@@ -441,7 +517,7 @@ mod tests {
                 covered |= expected;
             }
             assert!(skipped_large);
-            assert_eq!(covered, (1 << profile.groups().len()) - 1);
+            assert_eq!(covered, fitting(profile));
         }
         Ok(())
     }
@@ -475,8 +551,7 @@ mod tests {
             let offers: Vec<_> = choices.iter().map(|v| v.plan).collect();
             // Stock capacity is a ceiling, never a target allocation.
             let largest = choices.last().unwrap();
-            let full = (1u16 << profile.groups().len()) - 1;
-            assert_eq!(largest.coverage.mask(), full);
+            assert_eq!(largest.coverage.mask(), fitting(profile));
             assert!(largest.plan.allocation_bytes() < 128 << 20);
             for limit in [128, 256, 512] {
                 let end = StockCommandPlan::select(&offers, limit << 20)?;

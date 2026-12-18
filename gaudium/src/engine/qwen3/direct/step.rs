@@ -1,9 +1,11 @@
 //! Lower the actual target/verify graph. A step swaps recurrent banks
 //! only after its last synchronous drain.
 pub(super) mod chunk;
+mod list;
 mod order;
 pub(super) mod pages;
 pub(super) mod stagger;
+pub(super) mod tall;
 mod windows;
 mod z_split;
 use super::{
@@ -180,6 +182,24 @@ fn match_program(id: &str, params: &[u32], args: &[Arg<'_>]) -> Result<Program> 
 /// work of one half run under the MME work of the other. Every row is
 /// computed by the same kernel and the same panel walk as before, so the
 /// stored values do not change. The Direct worker receives this setting.
+/// Calls of the shortest list-scheduled section of one 512-row tile.
+const LIST_MIN: usize = 16;
+/// Reissue every call of each 512-row DeltaNet layer section in the
+/// order a list schedule of estimated durations expects to finish first.
+/// Engines still run their own calls in issue order and the SDK must infer
+/// exactly the same dependencies, so every stored value is unchanged.
+/// Measured 3.4 to 3.7% faster at 8K and 32K. On by default;
+/// `GAUDIUM_DIRECT_LIST_ORDER=0` restores the fixed order. The Direct
+/// worker receives this setting.
+pub(super) fn list_order() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("GAUDIUM_DIRECT_LIST_ORDER")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true)
+    })
+}
+
 pub(super) fn row_split() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -191,11 +211,7 @@ pub(super) fn row_split() -> bool {
 
 /// A 512-row paged FP8 prompt tile whose row-wise steps are halved.
 fn halves(v: &Views<'_>) -> bool {
-    row_split()
-        && v.t == 512
-        && v.layout.long()
-        && !v.pair
-        && v.attention == super::commands::Attention::Full
+    row_split() && v.t == 512 && v.layout.long() && v.attention == super::commands::Attention::Full
 }
 
 /// The `h`-th 256-row half of every `[width, t]` operand. Other operands
@@ -241,6 +257,13 @@ impl Lower<'_> {
     /// A 512-row paged FP8 prompt tile whose row-wise steps can be halved.
     fn halves(&self) -> bool {
         halves(&self.v)
+    }
+    /// A halved tile whose recurrence lowers natively in eight chunks. Its
+    /// QKVZ projection, scale and convolution prep also run as two 256-row
+    /// halves, so the TPC prepares rows 0..256 under the MME product of
+    /// rows 256..512.
+    fn front_halves(&self) -> bool {
+        self.halves() && self.v.native.is_some() && self.split.ids.is_empty()
     }
     /// Emit the products of one 256-row half of a 512-row FP8 projection.
     fn half_gemm(&mut self, d: Dense, a: Span, b: Span, raw: Span, h: u64) -> Result<()> {
@@ -448,8 +471,9 @@ impl Lower<'_> {
         }
         // TODO(rusty-bends-overhaul): the query stays a single page. Only
         // the two target stores address the complete absolute KV extent.
+        let mut id = n.guid;
         if self.v.layout.long() && n.guid == "gaudium_attn_prep" {
-            let [.., k, v] = args.as_mut_slice() else {
+            let [.., q, k, v] = args.as_mut_slice() else {
                 return Err("missing target KV".into());
             };
             for a in [k, v] {
@@ -461,6 +485,16 @@ impl Lower<'_> {
                 }
                 a.dims[2] = 256;
                 a.span = self.v.part(a.name, super::LONG * 2048)?;
+            }
+            // Paired 512-row tiles with attention glue: the prep stores the
+            // scaled queries straight into the attention workspace.
+            if self.v.pair && self.v.t == 512 && pages::tall_glue() && pages::fused_query() {
+                let query = pages::query(self.v.layout, self.v.slab)?;
+                if q.dims != [256, 6 * 512, 4] || q.span.bytes() != query.bytes() || !q.name.ends_with("_qb") {
+                    return Err("invalid paired attention query".into());
+                }
+                q.span = query;
+                id = "gaudium_attn_prepq";
             }
         }
         self.split.view(n, &mut args, self.v.t)?;
@@ -516,11 +550,12 @@ impl Lower<'_> {
         }
         if self.halves() && n.guid == "gaudium_fused_add_norm_fp8" && params == [512] {
             for h in 0..2 {
-                self.kernel(n.guid, &[256], &half_args(&args, 512, h)?)?;
+                let half = half_args(&args, 512, h)?;
+                self.kernel(n.guid, &[256], &half)?;
             }
             return Ok(());
         }
-        self.kernel(n.guid, params, &args)
+        self.kernel(id, params, &args)
     }
     fn matrix(&mut self, n: &NodeIoView<'_>, params: &[u32]) -> Result<()> {
         let ([x, w, scales @ ..], [y]) = (n.inputs.as_slice(), n.outputs.as_slice()) else {
@@ -628,11 +663,12 @@ impl Lower<'_> {
             n: cols,
             batches,
         };
+        let front = self.front_halves() && n.name.ends_with("_qkvz_gemm");
         if quant
             && !small
             && self.halves()
             && (m, batches) == (512, 1)
-            && matches!((k, cols), (6144 | 17408, 5120))
+            && (matches!((k, cols), (6144 | 17408, 5120)) || (front && (k, cols) == (5120, 16384)))
             && !self.split.ids.contains(&y.id)
         {
             if scales
@@ -786,13 +822,20 @@ pub(super) struct Section {
     name: String,
     calls: Vec<Call>,
     edges: Vec<(usize, usize)>,
-    // Estimated microseconds, in original call order, for paired prompt scheduling only.
+    // Scratch that later calls rewrite in order. Every earlier view of a
+    // rewritten slot must be an ancestor through `edges` (never inferred).
+    reuse: Vec<Span>,
+    // Estimated microseconds, in original call order, for paired prompt
+    // scheduling. Tenths of a microsecond for a list-scheduled section.
     cost: Vec<u32>,
+    // Reissue the whole section in an estimated best order (list.rs).
+    list: bool,
 }
 pub(super) struct Compiled {
     pub program: PreparedDag,
     pub physical: u32,
     pub page: Option<usize>,
+    pub name: String,
 }
 impl Section {
     // TODO(rusty-bends-overhaul): compare every input to ordered() before
@@ -800,8 +843,10 @@ impl Section {
     // and session. A slot then identifies code, grid and scalar values.
     pub(super) fn identical(&self, other: &Self) -> bool {
         self.name == other.name
+            && self.list == other.list
             && self.order.runs == other.order.runs
             && self.edges == other.edges
+            && self.reuse == other.reuse
             && self.cost == other.cost
             && self.calls.len() == other.calls.len()
             && self
@@ -828,13 +873,18 @@ impl Section {
     pub(super) fn is_readout(&self) -> bool {
         matches!(self.name.as_str(), "blk_logits_gemm8" | "blk_logits_gemm") && self.tiles() > 0
     }
+    #[cfg(test)]
+    pub(super) fn name(&self) -> &str {
+        &self.name
+    }
     pub(super) fn len(&self) -> usize {
         self.calls.len()
     }
     pub(super) fn tiles(&self) -> u32 {
         self.calls.iter().map(Call::tiles).sum()
     }
-    fn ordered(&self, b: &DagBinder<'_>, lib: &Ready<'_>) -> Result<Vec<Node>> {
+    // The calls in gate order with their inferred edges.
+    fn gated(&self, b: &DagBinder<'_>, lib: &Ready<'_>) -> Result<Vec<Node>> {
         let mut nodes = self
             .calls
             .iter()
@@ -849,13 +899,29 @@ impl Section {
             nodes[i].after.push(a)
         }
         let inferred = b
-            .with_tiled_dependencies(nodes)
+            .with_tiled_reuse(nodes, &self.reuse)
             .map_err(|e| format!("edges: {e}"))?;
         self.order.apply(b, inferred)
     }
+    // List estimates following the calls through the gate order.
+    fn gated_times(&self) -> Result<Vec<u32>> {
+        let dest = self.order.inverse(self.len())?;
+        let mut time = vec![0; self.len()];
+        for (old, &new) in dest.iter().enumerate() {
+            time[new] = *self.cost.get(old).ok_or("missing list estimate")?;
+        }
+        Ok(time)
+    }
+    fn ordered(&self, b: &DagBinder<'_>, lib: &Ready<'_>) -> Result<Vec<Node>> {
+        let nodes = self.gated(b, lib)?;
+        if !self.list {
+            return Ok(nodes);
+        }
+        list::schedule(b, nodes, &self.gated_times()?)
+    }
     pub(super) fn build(&self, s: &mut DagSession, lib: &Ready<'_>) -> Result<Compiled> {
         let prog = s
-            .prepare_tiled_windows(|b| self.ordered(b, lib))
+            .prepare_tiled_windows_reusing(&self.reuse, |b| self.ordered(b, lib))
             .map_err(|e| {
                 format!(
                     "preparing {} ({} ops, {} physical): {e}",
@@ -869,6 +935,7 @@ impl Section {
             program: prog,
             physical: self.tiles(),
             page: pages::layer(&self.name),
+            name: self.name.clone(),
         })
     }
 }
@@ -881,7 +948,7 @@ pub(super) fn lower(
 ) -> Result<Vec<Section>> {
     let nodes = g.node_io_views();
     if let Some(bank) = v.local {
-        if v.pair
+        if (v.pair && v.t != 512)
             || !matches!(v.t,256|512)
             || v.attention != super::commands::Attention::Full
             || !v.layout.long()
@@ -997,7 +1064,7 @@ pub(super) fn lower(
         // TODO(rusty-bends-overhaul): an image replaces the gathered
         // embeddings after the first drain. Drafting observes committed
         // target choices after the last target window has drained.
-        let grouping = if v.local.is_some() {
+        let grouping = if v.local.is_some() || (v.pair && v.t == 512) {
             super::layout::layer
         } else if v.pair {
             stagger::group
@@ -1022,7 +1089,9 @@ pub(super) fn lower(
         // A long target can replace just QK through combine with a
         // sequence over the populated cache pages. Drain before either
         // boundary so no consumer sees a partially accumulated result.
-        let paged = v.layout.long() && !v.pair && v.attention == super::commands::Attention::Full;
+        let paged = v.layout.long()
+            && (!v.pair || v.t == 512)
+            && v.attention == super::commands::Attention::Full;
         let attention = paged
             && (pages::layer(n.name).is_some()
                 || n.name.starts_with('L') && n.name.ends_with("_attn_post"));
@@ -1044,7 +1113,9 @@ pub(super) fn lower(
                 name: nodes[first].name.into(),
                 calls: std::mem::take(&mut l.calls),
                 edges: vec![],
+                reuse: vec![],
                 cost: vec![],
+                list: false,
             });
             first = j;
         }
@@ -1175,7 +1246,9 @@ pub(super) fn lower(
             name: nodes[first].name.into(),
             calls: l.calls,
             edges: vec![],
+            reuse: vec![],
             cost: vec![],
+            list: false,
         });
     }
     for &(NodeId(a), NodeId(b)) in deps {
@@ -1191,7 +1264,11 @@ pub(super) fn lower(
             }
         }
     }
-    if v.layout.long() && !v.pair && v.attention == super::commands::Attention::Full && target {
+    if v.layout.long()
+        && (!v.pair || v.t == 512)
+        && v.attention == super::commands::Attention::Full
+        && target
+    {
         pages::check_boundaries(&parts)?;
     }
     for p in &parts {
@@ -1224,6 +1301,14 @@ pub(super) fn lower(
             v.native.is_some(),
             halves(&v),
         )?;
+        // A 512-row DeltaNet layer is one section of about a hundred
+        // calls, and an attention layer's output projection and MLP
+        // one of 19. Reissue each in an estimated best order.
+        if list_order() && halves(&v) {
+            // Two paired tiles merge any two sections, so estimate all.
+            let min = if v.pair { 1 } else { LIST_MIN };
+            list::estimate(&mut parts, &nodes, &bounds, &l.lib.texts, min)?;
+        }
         #[cfg(test)]
         {
             let mut audited = 0;
@@ -1234,7 +1319,12 @@ pub(super) fn lower(
             assert_eq!(audited, l.split.ids.len());
         }
     }
-    if v.pair {
+    if v.pair && v.t == 512 {
+        // The later tile repeats the 512-row kernels with list estimates.
+        if !parts.iter().all(|p| p.list && p.cost.len() == p.len()) {
+            return Err("paired 512-row tile needs list estimates".into());
+        }
+    } else if v.pair {
         stagger::estimate(&mut parts, &nodes, &bounds)?;
     } else {
         // The staggered plan repeats the ordinary T256 kernels. Count that
@@ -1260,7 +1350,9 @@ mod command_identity {
             order: GateOrder::default(),
             calls: vec![Call::Kernel(0, vec![tensor]), Call::Kernel(slot, vec![t])],
             edges: vec![(0, 1)],
+            reuse: vec![],
             cost: vec![5, 6],
+            list: false,
         };
         let a = section(1, tensor);
         assert!(a.identical(&section(1, tensor)));

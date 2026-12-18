@@ -23,8 +23,10 @@ pub(crate) enum Seed {
     /// then eight disjoint X updates add AX·S to it.
     Seeded,
     /// Seeded, and every delta product reduces only physical K rows 64..127
-    /// of AK. Exact only if AK rows 0..63 are zero and X is finite, which
-    /// nothing here proves. Measurement only.
+    /// of AK. The pinned coeff kernel stores AK rows 0..63 as +0, so for
+    /// finite X each delta keeps the full product's value (an exact zero
+    /// may change sign). Measured 0.71% faster at 8K and 0.58% at 32K with
+    /// identical tokens.
     SeededHalf,
 }
 pub(crate) const SEED: Seed = Seed::Seeded;
@@ -38,7 +40,18 @@ pub(super) fn seed_mode() -> Seed {
     if let Some(s) = FORCED.with(|f| f.get()) {
         return s;
     }
-    SEED
+    // Each delta product reduces only the AK rows the coeff kernel does not
+    // store as +0. On by default; GAUDIUM_DIRECT_SEED_HALF=0 reduces all
+    // 128 rows.
+    static HALF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let half = *HALF.get_or_init(|| {
+        !std::env::var("GAUDIUM_DIRECT_SEED_HALF").is_ok_and(|v| v.trim() == "0")
+    });
+    if SEED == Seed::Seeded && half {
+        Seed::SeededHalf
+    } else {
+        SEED
+    }
 }
 /// Lower `f` as if SEED were `mode`, on this test thread only.
 #[cfg(test)]
@@ -46,6 +59,69 @@ pub(super) fn with_seed<T>(mode: Seed, f: impl FnOnce() -> T) -> T {
     let old = FORCED.with(|c| c.replace(Some(mode)));
     let out = f();
     FORCED.with(|c| c.set(old));
+    out
+}
+#[cfg(test)]
+thread_local! {
+    static ROUNDS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+/// Seeded rounds: each of the three series rounds after the solve adds its
+/// product to an identity block in memory, one FP32 add per element, which
+/// stores the value the separate TPC addition of the identity stored. The
+/// series then runs on the MME without three TPC hops. The solve stores its
+/// identity in the first seed and one launch stores the other two. Only a
+/// seeded recurrence uses it. On by default;
+/// `GAUDIUM_DIRECT_SEED_ROUNDS=0` restores the TPC additions. The Direct
+/// worker receives this setting.
+pub(super) fn seed_rounds() -> bool {
+    #[cfg(test)]
+    if let Some(r) = ROUNDS.with(|f| f.get()) {
+        return r;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("GAUDIUM_DIRECT_SEED_ROUNDS")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true)
+    })
+}
+/// Lower `f` as if seeded rounds were `on`, on this test thread only.
+#[cfg(test)]
+pub(super) fn with_rounds<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    let old = ROUNDS.with(|c| c.replace(Some(on)));
+    let out = f();
+    ROUNDS.with(|c| c.set(old));
+    out
+}
+#[cfg(test)]
+thread_local! {
+    static KH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+/// Per-key-head products: the prep stores q once per key head, and k once
+/// per key head beside its value-head copies, so K·Kᵀ and Q·Kᵀ cover the
+/// 16 key heads instead of 48 identical value-head copies. The coeff
+/// kernel reads value head h's products, q and k at key head h / 3, the
+/// values it read before. Only a seeded recurrence uses it. On by
+/// default; `GAUDIUM_DIRECT_KH_GRAMS=0` restores the value-head products.
+/// The Direct worker receives this setting.
+pub(in crate::engine::qwen3::direct) fn kh_grams() -> bool {
+    #[cfg(test)]
+    if let Some(r) = KH.with(|f| f.get()) {
+        return r;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("GAUDIUM_DIRECT_KH_GRAMS")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true)
+    })
+}
+/// Lower `f` as if per-key-head products were `on`, on this test thread only.
+#[cfg(test)]
+pub(super) fn with_kh<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    let old = KH.with(|c| c.replace(Some(on)));
+    let out = f();
+    KH.with(|c| c.set(old));
     out
 }
 // TODO(rusty-bends-overhaul): only a split long FP8 512-row tile (eight
@@ -58,14 +134,19 @@ pub(super) const fn admit(mode: Seed, chunks: u32, split: bool, rows: u32, fp8: 
     }
 }
 /// Calls of one lowered recurrence with `chunks` 64-row chunks. A seeded
-/// recurrence drops the AX addition and one addition per X block.
-pub(super) const fn recurrence_calls(chunks: usize, seeded: bool) -> usize {
+/// recurrence drops the AX addition and one addition per X block, and
+/// updates each chunk as two head groups of three calls. Seeded rounds
+/// replace three additions by one identity launch.
+pub(super) const fn recurrence_calls(chunks: usize, seeded: bool, rounds: bool) -> usize {
     if seeded {
-        19 + 3 * chunks
+        let fixed = if rounds { 18 } else { 19 };
+        fixed + 3 * CHAIN_GROUPS * chunks
     } else {
         20 + 4 * chunks
     }
 }
+/// Head groups of each seeded chunk update.
+const CHAIN_GROUPS: usize = (48 / GROUP_HEADS) as usize;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Sel {
     Plain,
@@ -81,8 +162,56 @@ fn select(op: DenseF32Batch, sel: Sel) -> Result<DenseF32Batch> {
     })
 }
 const CP_COEFF: [u8; 48] = pin(
-    "3c89bcd446bb59cb7a3d2cdc2189e48a10fe7042cdcf6429409afd90590ab4f1c89e2a33624d8090229ff7fff8ff55d3",
+    "8113148b3a1a466b9ae3bc0960cd85484164639f577d0754a1d9a0a21fd2a9807e64f33a81fbfc773c2ab55707e3c765",
 );
+// The -DCOEFF_KH and -DPREPB_KH builds of the coeff and prepb kernels.
+const CP_COEFF_KH: [u8; 48] = pin(
+    "45e66330fc8d197d62edbc1c1ebdac441fdbfeca7241911e414106fd43fbf5b455a1ad47dc5a191f830c67119eb0ad6f",
+);
+const CP_PREPB_KH: [u8; 48] = pin(
+    "beacfc818315281ca53e3bac5169686ad48f8fb739944a73130d6f8b3ef54680312c9046715b0db3e01ab7e0deee2870",
+);
+/// The eight-chunk coeff kernel that reads K·Kᵀ, Q·Kᵀ, q and k of value
+/// head h at key head h / 3. Its outputs keep the value-head layout.
+fn coeff_kh() -> Program {
+    signature!(
+        "gdn_coeffkh_gaudi2.o", CP_COEFF_KH,
+        space([384, 1, 1, 1, 1], [16, 1, 1, 1, 1]), [64, 48],
+        Input(F32) => [64, 128, 8],
+        Input(F32) => [64, 64, 16, 8],
+        Input(F32) => [64, 64, 16, 8],
+        Input(F32) => [128, 64, 16, 8],
+        Input(F32) => [128, 64, 16, 8],
+        Output(F32) => [64, 128, 48, 8],
+        Output(F32) => [64, 64, 48, 8],
+        Output(F32) => [64, 2, 48, 8],
+        Output(F32) => [128, 128, 48, 8],
+        Output(F32) => [128, 128, 48, 8],
+        Output(F32) => [1, 1, 48, 8],
+    )
+}
+/// The prepb of `n` (4 or 8) chunks that stores q once per key head, and k
+/// once per key head and once per value head.
+fn prepb_kh(n: u32) -> Result<Program> {
+    Ok(match n {
+        4 => signature!("gdn_prepbkh_gaudi2.o", CP_PREPB_KH,
+            space([32, 4, 1, 1, 1], [6, 1, 1, 1, 1]), [256, 64, 64],
+            Input(F32) => [128, 256, 32],
+            Output(F32) => [128, 64, 16, 4], Output(F32) => [128, 64, 16, 4], Output(F32) => [128, 64, 48, 4],
+        ),
+        8 => signature!("gdn_prepbkh_gaudi2.o", CP_PREPB_KH,
+            space([32, 8, 1, 1, 1], [6, 2, 1, 1, 1]), [512, 64, 64],
+            Input(F32) => [128, 512, 32],
+            Output(F32) => [128, 64, 16, 8], Output(F32) => [128, 64, 16, 8], Output(F32) => [128, 64, 48, 8],
+        ),
+        _ => return Err("unexpected prep chunk count".into()),
+    })
+}
+/// The per-key-head q and k a prep stores in its q operand, in this order.
+fn kh_operands(q: Span) -> Result<(Span, Span)> {
+    let third = q.bytes() / 3;
+    Ok((q.subspan(0, third)?, q.subspan(third, third)?))
+}
 const CP_GATE: [u8; 48] = pin(
     "539bf13394bf3964b9f132641b114191dda49f2b1cf44fe928d4a2789ee136c0124eb1b1c0e80f2e007e9681a142bc8a",
 );
@@ -99,7 +228,7 @@ const CP_STATE: [u8; 48] = pin(
     "792eff2b76d87e3b1083c8c6583c97372f86b6c83a1ace927935a292b7dbf2256fca57c9a73280e67c5cd88ce31d61b6",
 );
 const CP_SOLVE: [u8; 48] = pin(
-    "08558056a2990158bed56630d86f9bf73acfcb30703e5fc31e65bf87494daa47c5153f1af1e8a96630708a3a0cace7e9",
+    "fea72f6864227195a6f9ebc7374cd6c94d604b7b9ecfa54c14a4b9498adac06f3e0908aa2c041e768aca5d7d013f1296",
 );
 const CP_FMA: [u8; 48] = pin(
     "2191f84cac6caab23542a48f386f8f847e7697779688f84ba5a0876be3a5435fcaf73b8f1cc59062ac1578203d2897cb",
@@ -217,6 +346,20 @@ macro_rules! solve {
         )
     };
 }
+// Identity seeds of the second and third series rounds.
+const CP_UNIT: [u8; 48] = pin(
+    "07b2a7f90a7d558f7c8fab69558ea22a85eb577eccac36d8ba1e427cc67a949ed296f54588f12188785b6271ae8bd9f3",
+);
+macro_rules! unit {
+    ($n:literal, $t:literal, $d:literal, $j:literal, $v:literal) => {
+        signature!(
+            "gdn_unit_gaudi2.o", CP_UNIT,
+            space([48*$n, 1, 1, 1, 1], [2*$n, 1, 1, 1, 1]), [48],
+            Output(F32) => [64, 64, 48, $n],
+            Output(F32) => [64, 64, 48, $n],
+        )
+    };
+}
 macro_rules! fma {
     ($n:literal, $t:literal, $d:literal, $j:literal, $v:literal) => {
         signature!(
@@ -228,6 +371,47 @@ macro_rules! fma {
             Output(F32) => [64, 256, 48],
         )
     };
+}
+// The same state update for one 24-head group, one head per TPC. Each
+// group binds the whole eight-chunk gate table as [1, 1, 24, 16], whose
+// entry (h, w) is gate h + 24w: chunk j of group g reads entry w = 2j + g.
+macro_rules! fma24 {
+    ($w:literal) => {
+        signature!(
+            "direct_f32_state_gaudi2.o", CP_FMA,
+            space([24, 1, 1, 1, 1], [1, 1, 1, 1, 1]), [$w],
+            Input(F32) => [64, 256, 24],
+            Input(F32) => [1, 1, 24, 16],
+            Input(F32) => [64, 256, 24],
+            Output(F32) => [64, 256, 24],
+        )
+    };
+}
+/// Heads per state-update group of a seeded eight-chunk recurrence.
+const GROUP_HEADS: u32 = 24;
+fn fma_group(chunk: u32, group: u32) -> Result<Program> {
+    if group >= 48 / GROUP_HEADS {
+        return Err("invalid head group".into());
+    }
+    Ok(match 2 * chunk + group {
+        0 => fma24!(0),
+        1 => fma24!(1),
+        2 => fma24!(2),
+        3 => fma24!(3),
+        4 => fma24!(4),
+        5 => fma24!(5),
+        6 => fma24!(6),
+        7 => fma24!(7),
+        8 => fma24!(8),
+        9 => fma24!(9),
+        10 => fma24!(10),
+        11 => fma24!(11),
+        12 => fma24!(12),
+        13 => fma24!(13),
+        14 => fma24!(14),
+        15 => fma24!(15),
+        _ => return Err("invalid chunk".into()),
+    })
 }
 macro_rules! add {
     ($n:literal, $t:literal, $d:literal, $j:literal, $v:literal) => {
@@ -245,7 +429,7 @@ const STRIPE: u64 = 48 * 128 * 128 * 4;
 // The largest layout, including interleaved gate storage, uses 185959168 bytes.
 
 fn split_prep()->(Program,Program){
-    let a=signature!("direct_prompt_prepa_gaudi2.o",pin("92f30221dd465d10f35e9d021a5eb117b93155a02b7bca5362b2764573aed1519c2399425009968bd77a8cfbbb6373e1"),
+    let a=signature!("direct_prompt_prepa_gaudi2.o",pin("22b642824d491a7a08c03ee5b0dd2899e589ea829d831108db7a6ea06fdbb9c29e95d4168fa02b618bf671f8befac2f9"),
         space([80,4,1,1,1],[14,1,1,1,1]),[256,64<<16,64],
         Input(Bf16)=>[16384,256],
         Input(F32)=>[10240,4], Input(F32)=>[10240,3,1],
@@ -253,7 +437,7 @@ fn split_prep()->(Program,Program){
         Output(F32)=>[128,256,32], Output(F32)=>[128,64,48,4],
         Output(F32)=>[10240,3], Output(F32)=>[10240,3,1],
     );
-    let b=signature!("gdn_prepb_gaudi2.o",pin("62a75f9546c2f9ad687c308b8e4a7c1f998ade22b340ec3c6d2a3f4ce4c49662a9255353afebd39e6ffb9c7e2d2ac0de"),
+    let b=signature!("gdn_prepb_gaudi2.o",pin("cd60a1c5693e7ae823c0d747fdc85e98c879c13e58d6c3975aba9302913fd5a4f402b504d03d6a27fd2c2f45dc08068d"),
         space([32,4,1,1,1],[6,1,1,1,1]),[256,64,64],
         Input(F32)=>[128,256,32],
         Output(F32)=>[128,64,48,4], Output(F32)=>[128,64,48,4],
@@ -261,11 +445,11 @@ fn split_prep()->(Program,Program){
     (a,b)
 }
 fn split_post()->(Program,Program){
-    let a=signature!("gdn_posta_gaudi2.o",pin("980fb54f47724749e52e3d2d8ebe468e2668ba7dfa9248c51542dce2768f8eb25934cf7c7ca52a84068587346cec692e"),
+    let a=signature!("gdn_posta_gaudi2.o",pin("496663bfdb1383e353808562721a0d9989a973e5d19dee398c2e084175e9d3607f6e0470e032a73d7fa5475c46f60c2d"),
         space([48,4,1,1,1],[8,1,1,1,1]),[256,64,64],
         Input(F32)=>[128,128,48,4], Output(F32)=>[64,256,48],
     );
-    let b=signature!("direct_prompt_postb_gaudi2.o",pin("2514a8242db9fbfe08053ad520da5a3ccc29a0f4ca0af79a05ee2b1f5332c7226a5b24e93dc4e56acbeaa74e6a8316b4"),
+    let b=signature!("direct_prompt_postb_gaudi2.o",pin("9b27fdb2e3c77998aa03b8d2fa9601bc2151458240aba909b53683575078b4720986be8bc4ec57419a3468faaef6213a"),
         space([24,1,1,1,1],[1,1,1,1,1]),[256],
         Input(F32)=>[128,128,48,4], Input(Bf16)=>[16384,256],
         Input(F32)=>[128], Input(F32)=>[1], Input(F32)=>[64,256,48],
@@ -274,7 +458,7 @@ fn split_post()->(Program,Program){
     (a,b)
 }
 fn double_prep()->(Program,Program){
-    let a=signature!("direct_prompt_prepa_gaudi2.o",pin("92f30221dd465d10f35e9d021a5eb117b93155a02b7bca5362b2764573aed1519c2399425009968bd77a8cfbbb6373e1"),
+    let a=signature!("direct_prompt_prepa_gaudi2.o",pin("22b642824d491a7a08c03ee5b0dd2899e589ea829d831108db7a6ea06fdbb9c29e95d4168fa02b618bf671f8befac2f9"),
         space([80,8,1,1,1],[14,2,1,1,1]),[512,64<<16,64],
         Input(Bf16)=>[16384,512],
         Input(F32)=>[10240,4], Input(F32)=>[10240,3,1],
@@ -282,7 +466,7 @@ fn double_prep()->(Program,Program){
         Output(F32)=>[128,512,32], Output(F32)=>[128,64,48,8],
         Output(F32)=>[10240,3], Output(F32)=>[10240,3,1],
     );
-    let b=signature!("gdn_prepb_gaudi2.o",pin("62a75f9546c2f9ad687c308b8e4a7c1f998ade22b340ec3c6d2a3f4ce4c49662a9255353afebd39e6ffb9c7e2d2ac0de"),
+    let b=signature!("gdn_prepb_gaudi2.o",pin("cd60a1c5693e7ae823c0d747fdc85e98c879c13e58d6c3975aba9302913fd5a4f402b504d03d6a27fd2c2f45dc08068d"),
         space([32,8,1,1,1],[6,2,1,1,1]),[512,64,64],
         Input(F32)=>[128,512,32],
         Output(F32)=>[128,64,48,8], Output(F32)=>[128,64,48,8],
@@ -290,11 +474,11 @@ fn double_prep()->(Program,Program){
     (a,b)
 }
 fn double_post()->(Program,Program){
-    let a=signature!("gdn_posta_gaudi2.o",pin("980fb54f47724749e52e3d2d8ebe468e2668ba7dfa9248c51542dce2768f8eb25934cf7c7ca52a84068587346cec692e"),
+    let a=signature!("gdn_posta_gaudi2.o",pin("496663bfdb1383e353808562721a0d9989a973e5d19dee398c2e084175e9d3607f6e0470e032a73d7fa5475c46f60c2d"),
         space([48,8,1,1,1],[8,2,1,1,1]),[512,64,64],
         Input(F32)=>[128,128,48,8], Output(F32)=>[64,512,48],
     );
-    let b=signature!("direct_prompt_postb_gaudi2.o",pin("2514a8242db9fbfe08053ad520da5a3ccc29a0f4ca0af79a05ee2b1f5332c7226a5b24e93dc4e56acbeaa74e6a8316b4"),
+    let b=signature!("direct_prompt_postb_gaudi2.o",pin("9b27fdb2e3c77998aa03b8d2fa9601bc2151458240aba909b53683575078b4720986be8bc4ec57419a3468faaef6213a"),
         space([24,1,1,1,1],[1,1,1,1,1]),[512],
         Input(F32)=>[128,128,48,8], Input(Bf16)=>[16384,512],
         Input(F32)=>[128], Input(F32)=>[1], Input(F32)=>[64,512,48],
@@ -303,6 +487,8 @@ fn double_post()->(Program,Program){
     (a,b)
 }
 const ID: u64 = 128 * 128 * 4;
+/// Bytes of the eight-chunk recurrence scratch, from the gate tables on.
+const SCRATCH8: u64 = 368_772_608;
 // TODO(rusty-bends-overhaul): a stage holds the main workspace of the widest
 // native tile, then the split prep and post tail. Narrower layouts keep the
 // original four-chunk footprint. Every tile has at most `chunks` chunks.
@@ -462,6 +648,19 @@ impl Lower<'_> {
         self.calls.push(Call::Project(Operation::DenseF32(op)));
         Ok(())
     }
+    /// Whether the DeltaNet recurrence of the layer whose node names start
+    /// with `prefix` reads FP8 core input.
+    fn fp8_core(&self, prefix: Option<&str>) -> bool {
+        prefix
+            .and_then(|p| self.g.find_tensor(&format!("{p}core_xq")))
+            .is_some_and(|id| self.g.tensor_dtype(id) == crate::synapse::ffi::SynDataType::Fp8_143)
+    }
+    /// Whether that layer's recurrence uses per-key-head products. Its prep
+    /// and its recurrence both decide with this.
+    fn kh_layer(&self, prefix: Option<&str>, n: u32, split: bool) -> bool {
+        let seeded = admit(seed_mode(), n, split, self.v.t, self.fp8_core(prefix)) != Seed::Base;
+        seeded && kh_grams()
+    }
     fn plus(&mut self, x: Span, y: Span, z: Span) -> Result<()> {
         self.cp(add_op(z.bytes())?, &[x, y, z])
     }
@@ -473,7 +672,7 @@ impl Lower<'_> {
         params: &[u32],
         args: &[Arg<'_>],
     ) -> Result<()> {
-        if (self.v.pair && self.v.t != 256) || ![64, 128, 256, 512].contains(&self.v.t) {
+        if (self.v.pair && !matches!(self.v.t, 256 | 512)) || ![64, 128, 256, 512].contains(&self.v.t) {
             return Err("unsupported FP32 tile".into());
         }
         let n = self.v.t / 64;
@@ -494,15 +693,66 @@ impl Lower<'_> {
             }
             Ok(full.subspan(c * ID + work(c) * (layer % 4) as u64 + end + offset, bytes)?)
         };
+        // The eight-chunk recurrence scratch ends at SCRATCH8, before the
+        // split tail. Halved prep keeps its convolution carry in that gap.
+        let spare = |offset: u64, bytes: u64| -> Result<Span> {
+            let start = SCRATCH8 + offset;
+            if c != 8 || !offset.is_multiple_of(128) || start + bytes > end {
+                return Err("spare scratch overflow".into());
+            }
+            Ok(full.subspan(c * ID + work(c) * (layer % 4) as u64 + start, bytes)?)
+        };
         match guid {
             "gaudium_gdn_prep" => {
                 if a[4] != slot {
                     return Err("prefill convolution must use valid rows".into());
                 }
+                if split && n == 8 && self.front_halves() {
+                    // Rows 0..256, then rows 256..512, each through the
+                    // 256-row programs. The first half stores its last three
+                    // input rows (the 256-row program's convolution state)
+                    // in `carry`, which the second half reads as its history.
+                    // These are the F32 conversions the 512-row program reads
+                    // from the input there, so every row is computed alike.
+                    let y = separate(0, m << 20)?;
+                    let (conv, norm) = split_prep();
+                    let half = |s: Span, h: u64| s.subspan(h * (s.bytes() / 2), s.bytes() / 2);
+                    let state = a[2].bytes();
+                    if state != 10240 * 3 * 4 || a[8].bytes() != state || a[9].bytes() != state {
+                        return Err("unexpected convolution state".into());
+                    }
+                    let carry = spare(0, state)?;
+                    let unused = spare(state, state)?;
+                    let kh = self.kh_layer(name.strip_suffix("gdn_prep"), n, split);
+                    let (q16, k16) = kh_operands(a[5])?;
+                    for h in 0..2 {
+                        let (from, to, ckpt) = if h == 0 {
+                            (a[2], carry, unused)
+                        } else {
+                            (carry, a[8], a[9])
+                        };
+                        let yh = half(y, h)?;
+                        let v = half(a[7], h)?;
+                        self.cp(
+                            conv,
+                            &[half(a[0], h)?, a[1], from, a[3], slot, yh, v, to, ckpt],
+                        )?;
+                        if kh {
+                            self.cp(prepb_kh(4)?, &[yh, half(q16, h)?, half(k16, h)?, half(a[6], h)?])?;
+                        } else {
+                            self.cp(norm, &[yh, half(a[5], h)?, half(a[6], h)?])?;
+                        }
+                    }
+                    return Ok(());
+                }
                 if split {
                     let y=separate(0,m<<20)?;
                     let (conv,norm)=if n==8 {double_prep()}else{split_prep()};
                     self.cp(conv,&[a[0],a[1],a[2],a[3],slot,y,a[7],a[8],a[9]])?;
+                    if self.kh_layer(name.strip_suffix("gdn_prep"), n, split) {
+                        let (q16, k16) = kh_operands(a[5])?;
+                        return self.cp(prepb_kh(n)?, &[y, q16, k16, a[6]]);
+                    }
                     return self.cp(norm,&[y,a[5],a[6]]);
                 }
                 let program = match args[0].dims[0] {
@@ -544,12 +794,7 @@ impl Lower<'_> {
                     return Err("prefill state must use valid rows".into());
                 }
                 // Seeded modes keep the workspace layout. Unused spans stay reserved.
-                let fp8 = name
-                    .strip_suffix("gdn")
-                    .and_then(|p| self.g.find_tensor(&format!("{p}core_xq")))
-                    .is_some_and(|id| {
-                        self.g.tensor_dtype(id) == crate::synapse::ffi::SynDataType::Fp8_143
-                    });
+                let fp8 = self.fp8_core(name.strip_suffix("gdn"));
                 let seed = admit(seed_mode(), n, split, self.v.t, fp8);
                 let seeded = seed != Seed::Base;
                 let half = if seed == Seed::SeededHalf {
@@ -602,17 +847,41 @@ impl Lower<'_> {
                 let batch = n * 48;
                 self.mm(n, [128, 128, 64], false, true, id, gb, gbt)?;
                 self.cp(by_n!(statein, n, 0, 0), &[a[0], start])?;
-                for (x, z) in [(k, kk), (q, qk)] {
-                    self.mm(batch, [64, 128, 64], false, true, x, k, z)?;
+                if self.kh_layer(name.strip_suffix("gdn"), n, split) {
+                    // The prep stored q and k per key head in the q operand.
+                    let (q16, k16) = kh_operands(q)?;
+                    let (kk16, qk16) = (kk.subspan(0, kk.bytes() / 3)?, qk.subspan(0, qk.bytes() / 3)?);
+                    for (x, z) in [(k16, kk16), (q16, qk16)] {
+                        self.mm(n * 16, [64, 128, 64], false, true, x, k16, z)?;
+                    }
+                    self.cp(coeff_kh(), &[gbt, kk16, qk16, q16, k16, m3, an, gb2, gq0, ak, gl])?;
+                } else {
+                    for (x, z) in [(k, kk), (q, qk)] {
+                        self.mm(batch, [64, 128, 64], false, true, x, k, z)?;
+                    }
+                    self.cp(
+                        by_n!(coeff, n, 0, 0),
+                        &[gbt, kk, qk, q, k, m3, an, gb2, gq0, ak, gl],
+                    )?;
                 }
-                self.cp(
-                    by_n!(coeff, n, 0, 0),
-                    &[gbt, kk, qk, q, k, m3, an, gb2, gq0, ak, gl],
-                )?;
-                self.cp(by_n!(solve, n, 0, 0), &[an, gb2, d0n, dn, dg, lp, unit])?;
-                for (x, b, z, finish) in [(d0n, lp, y, n1), (y, n1, y2, n2), (y, n2, y3, n3)] {
-                    self.mm(batch, [64, 64, 64], false, false, x, b, z)?;
-                    self.plus(z, unit, finish)?;
+                // Seeded rounds: the solve stores its identity in N1 and
+                // one launch stores it in N2 and N3. Each round adds its
+                // product to its seed, as the TPC addition of the
+                // identity did: N1 = I + Y, N2 = I + Y·N1, N3 = I + Y·N2.
+                let rounds = seeded && seed_rounds();
+                let id = if rounds { n1 } else { unit };
+                self.cp(by_n!(solve, n, 0, 0), &[an, gb2, d0n, dn, dg, lp, id])?;
+                if rounds {
+                    self.cp(by_n!(unit, n, 0, 0), &[n2, n3])?;
+                    self.mm(batch, [64, 64, 64], false, false, d0n, lp, y)?;
+                    for (x, b, finish) in [(d0n, lp, n1), (y, n1, n2), (y, n2, n3)] {
+                        self.mm_with(batch, [64, 64, 64], false, false, x, b, finish, Sel::Add)?;
+                    }
+                } else {
+                    for (x, b, z, finish) in [(d0n, lp, y, n1), (y, n1, y2, n2), (y, n2, y3, n3)] {
+                        self.mm(batch, [64, 64, 64], false, false, x, b, z)?;
+                        self.plus(z, unit, finish)?;
+                    }
                 }
                 for (i, o, x, b, z) in [
                     (64, 64, n3, dn, mun),
@@ -641,8 +910,44 @@ impl Lower<'_> {
                     let delta = take(STRIPE)?;
                     let next = take(STRIPE)?;
                     if seeded {
-                        // X_j = CX_j + AX_j·S, one disjoint update of the CX seed.
-                        self.mm_with(48, [128; 3], false, false, slice(ax)?, prev, x, Sel::Add)?;
+                        // Heads are independent in every product and in the
+                        // state update. Two 24-head groups let one group's
+                        // update run on the TPC while the MME computes the
+                        // other group's products. Each stored value is the
+                        // one the 48-head operations store.
+                        let groups = u64::from(48 / GROUP_HEADS);
+                        let part = |s: Span, g: u64| s.subspan(g * STRIPE / groups, STRIPE / groups);
+                        for g in 0..groups {
+                            let (xg, dg) = (part(x, g)?, part(delta, g)?);
+                            // X_j = CX_j + AX_j·S, one disjoint update of the CX seed.
+                            self.mm_with(
+                                GROUP_HEADS,
+                                [128; 3],
+                                false,
+                                false,
+                                part(slice(ax)?, g)?,
+                                part(prev, g)?,
+                                xg,
+                                Sel::Add,
+                            )?;
+                            // Never combined with an update: delta is a fresh store.
+                            self.mm_with(
+                                GROUP_HEADS,
+                                [128; 3],
+                                true,
+                                false,
+                                part(slice(ak)?, g)?,
+                                xg,
+                                dg,
+                                half,
+                            )?;
+                        }
+                        for g in 0..groups {
+                            let op = fma_group(j, g as u32)?;
+                            self.cp(op, &[part(prev, g)?, gl, part(delta, g)?, part(next, g)?])?;
+                        }
+                        prev = next;
+                        continue;
                     } else {
                         self.mm(48, [128; 3], false, false, slice(ax)?, prev, pred)?;
                         self.plus(pred, slice(cx)?, x)?;
@@ -673,7 +978,7 @@ impl Lower<'_> {
                     1 => 48_849_152,
                     2 => 94_552_448,
                     4 => 185_959_168,
-                    8 => 368_772_608,
+                    8 => SCRATCH8,
                     _ => return Err("bad chunk count".into()),
                 };
                 if occupied > end || occupied != bound {
@@ -766,14 +1071,27 @@ fn seeded_steps(n: u32, half: bool) -> Vec<Step> {
 fn seeded_steps_with(n: u32, half: bool, halves: bool) -> Vec<Step> {
     use Step::*;
     let b = 48 * n;
-    let mut s = vec![Plain(n), Tpc, Plain(b), Plain(b), Tpc, Tpc];
-    for _ in 0..3 {
-        s.extend([Plain(b), Tpc]);
+    let mut s = vec![Plain(n), Tpc];
+    // K·Kᵀ and Q·Kᵀ cover the 16 key heads with per-key-head products.
+    let gram = if kh_grams() { 16 * n } else { b };
+    s.extend([Plain(gram), Plain(gram), Tpc, Tpc]);
+    if seed_rounds() {
+        // The N2 and N3 seeds, Y, then the three round updates.
+        s.extend([Tpc, Plain(b), Update(b), Update(b), Update(b)]);
+    } else {
+        for _ in 0..3 {
+            s.extend([Plain(b), Tpc]);
+        }
     }
     // MUN, MW, M2, UN, the CX seed, then the AX update of the GQ0 seed.
     s.extend([Plain(b), Plain(b), Plain(b), Plain(b), Plain(b), Update(b)]);
+    // Per chunk: both groups' X update and delta, then both state updates.
+    let g = GROUP_HEADS;
     for _ in 0..n {
-        s.extend([Update(48), if half { Upper(48) } else { Plain(48) }, Tpc]);
+        for _ in 0..CHAIN_GROUPS {
+            s.extend([Update(g), if half { Upper(g) } else { Plain(g) }]);
+        }
+        s.extend([Tpc; CHAIN_GROUPS]);
     }
     // State out, then the split output ratios and the gated FP8 output.
     s.extend([Tpc, Tpc, Tpc]);
@@ -783,14 +1101,10 @@ fn seeded_steps_with(n: u32, half: bool, halves: bool) -> Vec<Step> {
     s
 }
 // TODO(rusty-bends-overhaul): after ordering, the coeff GQ0 store precedes
-// the AX update; each X update follows AX, the CX seed and the previous
-// state; its delta follows it; both output stages follow every X update
-// they read (all X, or the four chunks of their half when halved); and the
-// state out follows the last FMA.
-#[cfg(test)]
-fn check_seeded(steps: &[Step], after: &[&[usize]], start: usize, half: bool) -> Result<()> {
-    check_seeded_with(steps, after, start, half, false)
-}
+// the AX update; each group's X update follows AX, the CX seed and its
+// previous state; its delta follows it; both output stages follow every X
+// update they read (all X, or the four chunks of their half when halved);
+// and the state out follows the last FMA of each group.
 // With `halves`, each half's ratios and gate follow the X updates of the
 // four chunks that half reads (rows 0..256 are chunks 0..4).
 fn check_seeded_with(
@@ -802,10 +1116,10 @@ fn check_seeded_with(
 ) -> Result<()> {
     let n = 8u32;
     let want = seeded_steps_with(n, half, halves);
-    if steps != want.as_slice() || after.len() != want.len() || want.len() > 64 {
+    if steps != want.as_slice() || after.len() != want.len() || want.len() > 128 {
         return Err(format!("unexpected seeded recurrence {steps:?}").into());
     }
-    let mut paths = vec![0u64; want.len()];
+    let mut paths = vec![0u128; want.len()];
     for (i, edges) in after.iter().enumerate() {
         for &p in *edges {
             if p >= start + i {
@@ -818,27 +1132,59 @@ fn check_seeded_with(
         }
     }
     let has = |a: usize, b: usize| paths[b] & (1 << a) != 0;
-    let n = n as usize;
-    let (coeff, m2, cx, ax, out) = (4, 14, 16, 17, 18 + 3 * n);
-    let ok = has(coeff, ax)
-        && has(m2, ax)
+    let (n, g) = (n as usize, CHAIN_GROUPS);
+    let m = marks(seed_rounds());
+    let chain = |j: usize, h: usize| chain_at(m.first, j, h);
+    let out = chain(n, 0).0;
+    let ok = has(m.coeff, m.ax)
+        && has(m.m2, m.ax)
         && (0..n).all(|j| {
-            let x = 18 + 3 * j;
-            let state = if j == 0 { 1 } else { x - 1 };
             let stage = if halves && j >= n / 2 { out + 2 } else { out };
-            has(cx, x)
-                && has(ax, x)
-                && has(state, x)
-                && has(x, x + 1)
-                && has(x + 1, x + 2)
-                && has(x, stage + 1)
-                && has(x, stage + 2)
+            (0..g).all(|h| {
+                let (x, d, s) = chain(j, h);
+                let state = if j == 0 { 1 } else { chain(j - 1, h).2 };
+                has(m.cx, x)
+                    && has(m.ax, x)
+                    && has(state, x)
+                    && has(x, d)
+                    && has(d, s)
+                    && has(x, stage + 1)
+                    && has(x, stage + 2)
+            })
         })
-        && has(out - 1, out);
+        && (0..g).all(|h| has(chain(n - 1, h).2, out));
     if !ok {
         return Err(format!("bad seeded recurrence path {after:?}").into());
     }
     Ok(())
+}
+/// Offsets in a seeded recurrence of the coeff call, M2 product, CX seed
+/// and AX update, and of the first chunk-loop call.
+#[derive(Clone, Copy)]
+struct Marks {
+    coeff: usize,
+    m2: usize,
+    cx: usize,
+    ax: usize,
+    first: usize,
+}
+/// Seeded rounds issue one call fewer before the chunk loop.
+const fn marks(rounds: bool) -> Marks {
+    let r = rounds as usize;
+    Marks {
+        coeff: 4,
+        m2: 14 - r,
+        cx: 16 - r,
+        ax: 17 - r,
+        first: 18 - r,
+    }
+}
+/// Seeded recurrence offsets of chunk `j`, head group `h`: its X update,
+/// its delta and its state update, for a chunk loop starting at `first`.
+/// Chunk `n` starts at the state out.
+const fn chain_at(first: usize, j: usize, h: usize) -> (usize, usize, usize) {
+    let base = first + 3 * CHAIN_GROUPS * j;
+    (base + 2 * h, base + 2 * h + 1, base + 2 * CHAIN_GROUPS + h)
 }
 /// Check the seeded T512 recurrence of a split layer starting at `start`.
 pub(super) fn validate_seeded(
@@ -1115,10 +1461,18 @@ mod seeded_tests {
             }
         }
         assert_eq!(with_seed(Seed::SeededHalf, seed_mode), Seed::SeededHalf);
-        assert_eq!(seed_mode(), SEED);
-        assert_eq!((recurrence_calls(8, false), recurrence_calls(8, true)), (52, 43));
-        for half in [false, true] {
-            assert_eq!(seeded_steps(8, half).len(), recurrence_calls(8, true) + 2);
+        // Half products are the default; GAUDIUM_DIRECT_SEED_HALF=0 opts out.
+        let full = std::env::var("GAUDIUM_DIRECT_SEED_HALF").is_ok_and(|v| v.trim() == "0");
+        assert_eq!(seed_mode(), if full { SEED } else { Seed::SeededHalf });
+        assert_eq!((recurrence_calls(8, false, false), recurrence_calls(8, true, false)), (52, 67));
+        assert_eq!(recurrence_calls(8, true, true), 66);
+        for rounds in [false, true] {
+            with_rounds(rounds, || {
+                for half in [false, true] {
+                    let len = seeded_steps(8, half).len();
+                    assert_eq!(len, recurrence_calls(8, true, rounds) + 2);
+                }
+            });
         }
         // Selections on the exact recurrence views, and their envelopes.
         let slab = Arena::hbm(0x1001_6000_8000_0000, 64 * STRIPE)?.backing();
@@ -1169,7 +1523,7 @@ mod seeded_tests {
             let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
             let full = Arena::hbm(slab.address() + l.bytes, storage(l.prompt_rows))?.backing();
             let mut lib = Library::new();
-            let _plan = pages::Plan::new(&l, slab, &mut lib, dir, fp8)?;
+            let _plan = pages::Plan::new(&l, slab, &mut lib, dir, fp8, None, None)?;
             for (t, g) in &gs {
                 let t = *t;
                 if t < 64 {
@@ -1186,43 +1540,52 @@ mod seeded_tests {
                 v.native = Some(full);
                 let base = with_seed(Seed::Base, || lower(g, v, &mut lib, dir, true))?;
                 assert!(selected(&base).is_empty());
-                for mode in [Seed::Seeded, Seed::SeededHalf] {
-                    let parts = with_seed(mode, || lower(g, v, &mut lib, dir, true))?;
-                    if t != 512 {
-                        // Not selected: the same sections, calls and costs.
-                        assert_eq!(parts.len(), base.len());
-                        assert!(parts.iter().zip(&base).all(|(a, b)| a.identical(b)), "{t}");
-                        continue;
-                    }
-                    assert!(fp8);
-                    seen += 1;
-                    check_t512(&lib, &base, &parts, full, mode == Seed::SeededHalf)?;
+                for (mode, rounds, kh) in [
+                    (Seed::Seeded, false, true),
+                    (Seed::Seeded, true, true),
+                    (Seed::SeededHalf, true, true),
+                    (Seed::Seeded, true, false),
+                    (Seed::SeededHalf, true, false),
+                ] {
+                    with_kh(kh, || with_rounds(rounds, || -> Result<()> {
+                        let parts = with_seed(mode, || lower(g, v, &mut lib, dir, true))?;
+                        if t != 512 {
+                            // Not selected: the same sections, calls and costs.
+                            assert_eq!(parts.len(), base.len());
+                            assert!(parts.iter().zip(&base).all(|(a, b)| a.identical(b)), "{t}");
+                            return Ok(());
+                        }
+                        assert!(fp8);
+                        seen += 1;
+                        check_t512(&lib, &base, &parts, full, mode == Seed::SeededHalf)
+                    }))?;
                 }
             }
         }
-        assert_eq!(seen, 2);
+        assert_eq!(seen, 5);
         Ok(())
     }
 
-    fn check_t512(
-        lib: &Library,
-        base: &[Section],
-        parts: &[Section],
-        full: Span,
-        half: bool,
-    ) -> Result<()> {
+    fn check_t512(lib: &Library, base: &[Section], parts: &[Section], full: Span, half: bool) -> Result<()> {
         let layers = 48;
-        // Same sections and MME work. Nine TPC additions fewer per layer.
+        // Same sections. Nine TPC additions fewer per layer, and each chunk
+        // updates two head groups: eight more state updates and sixteen
+        // more (half-size) products per layer. Seeded rounds replace the
+        // three series additions by one identity launch and one more
+        // product, and update three more seeds.
+        let r = usize::from(seed_rounds());
         assert_eq!(parts.len(), base.len());
         let calls = |p: &[Section]| p.iter().map(Section::len).sum::<usize>();
         let tiles = |p: &[Section]| p.iter().map(Section::tiles).sum::<u32>();
-        assert_eq!(calls(parts) + 9 * layers, calls(base));
-        assert_eq!(tiles(parts), tiles(base));
-        assert_eq!(adds(lib, parts) + 9 * layers, adds(lib, base));
-        assert_eq!(adds(lib, parts), 3 * layers);
-        let mut want = BTreeMap::from([(Step::Update(384), layers), (Step::Update(48), 8 * layers)]);
+        assert_eq!(calls(parts), calls(base) + (15 - r) * layers);
+        assert_eq!(tiles(parts), tiles(base) + (16 + r as u32) * layers as u32);
+        assert_eq!(adds(lib, parts) + (9 + 3 * r) * layers, adds(lib, base));
+        assert_eq!(adds(lib, parts), (3 - 3 * r) * layers);
+        let g = GROUP_HEADS;
+        let ax = (Step::Update(384), (1 + 3 * r) * layers);
+        let mut want = BTreeMap::from([ax, (Step::Update(g), 16 * layers)]);
         if half {
-            want.insert(Step::Upper(48), 8 * layers);
+            want.insert(Step::Upper(g), 16 * layers);
         }
         assert_eq!(selected(parts), want);
         let mut groups = 0;
@@ -1241,21 +1604,33 @@ mod seeded_tests {
                 .order
                 .runs
                 .iter()
-                .filter(|(_, pat)| *pat == super::super::order::SIDE8_SPLIT)
+                .filter(|(_, pat)| {
+                    [super::super::order::SIDE8_SPLIT, super::super::order::SIDE8_HALVES].contains(pat)
+                })
                 .map(|(s, pat)| s + pat.len())
                 .collect::<Vec<_>>();
             assert_eq!(starts, runs);
+            // A halved tile also halves its QKVZ projection and prep.
+            let front = if p.order.halves {
+                super::super::order::SIDE8_HALVES
+            } else {
+                super::super::order::SIDE8_SPLIT
+            };
+            assert!(p.order.runs.iter().all(|(_, pat)| *pat == front));
+            // The output stages run once per 256-row half when halved.
+            let halves = p.order.halves;
             for &start in &starts {
                 groups += 1;
-                let len = seeded_steps(8, half).len();
+                let len = seeded_steps_with(8, half, halves).len();
                 let refs = after[start..start + len]
                     .iter()
                     .map(Vec::as_slice)
                     .collect::<Vec<_>>();
-                check_seeded(&steps[start..start + len], &refs, start, half)?;
+                check_seeded_with(&steps[start..start + len], &refs, start, half, halves)?;
                 let c = |i: usize| &p.calls[seq[start + i]];
-                coverage(&c, full)?;
-                cuts(&steps[start..start + len], &after[start..start + len], start, half);
+                coverage(&c, full, halves)?;
+                let (steps, after) = (&steps[start..start + len], &after[start..start + len]);
+                cuts(steps, after, start, half, halves);
             }
         }
         assert_eq!(groups, layers);
@@ -1263,54 +1638,92 @@ mod seeded_tests {
     }
 
     // Every seed and its updates tile exactly the regions their readers use.
-    fn coverage<'a>(c: &impl Fn(usize) -> &'a Call, full: Span) -> Result<()> {
+    fn coverage<'a>(c: &impl Fn(usize) -> &'a Call, full: Span, halves: bool) -> Result<()> {
         let n = 8;
-        let out = 18 + 3 * n;
-        let all_x = product(c(16)).matrix_spans()[2];
+        let m = marks(seed_rounds());
+        let chain = |j: usize, h: usize| chain_at(m.first, j, h);
+        let out = chain(n, 0).0;
+        // One CX seed and one AX update over all eight chunks.
+        let cx = product(c(m.cx));
+        assert!(!cx.adds_to_output());
+        let all_x = cx.matrix_spans()[2];
         assert_eq!(all_x.1, 8 * STRIPE);
         assert!(within(all_x, r(full)));
         // AX updates exactly the GQ0 output of coeff, a dense FP32 TPC store.
-        let ax = product(c(17));
+        let ax = product(c(m.ax));
         assert!(ax.adds_to_output());
-        let gq0 = r(tensors(c(4))[8].buffer);
-        assert_eq!(ax.matrix_spans()[2], gq0);
+        let gq0 = r(tensors(c(m.coeff))[8].buffer);
         assert_eq!(gq0.1, 8 * STRIPE);
-        for j in 0..n {
-            let x = 18 + 3 * j;
-            let up = product(c(x));
-            let [a, _, z] = up.matrix_spans();
-            assert!(up.adds_to_output());
-            assert_eq!(z, (all_x.0 + STRIPE * j as u64, STRIPE));
-            assert_eq!(a, (gq0.0 + STRIPE * j as u64, STRIPE));
-            let delta = product(c(x + 1));
-            assert!(delta.transposes_a() && !delta.adds_to_output());
-            assert_eq!(delta.matrix_spans()[1], z);
+        assert_eq!(ax.matrix_spans()[2], gq0);
+        if kh_grams() {
+            // K·Kᵀ and Q·Kᵀ store exactly the key-head products coeff
+            // reads, from the key-head q and k it reads.
+            let (kk, qk) = (product(c(2)), product(c(3)));
+            let t = tensors(c(m.coeff));
+            assert_eq!((kk.count(), qk.count()), (16 * n as u32, 16 * n as u32));
+            assert_eq!(kk.matrix_spans()[2], r(t[1].buffer));
+            assert_eq!(qk.matrix_spans()[2], r(t[2].buffer));
+            assert_eq!(qk.matrix_spans()[0], r(t[3].buffer));
+            for k in [kk.matrix_spans()[0], kk.matrix_spans()[1], qk.matrix_spans()[1]] {
+                assert_eq!(k, r(t[4].buffer));
+            }
+            assert_eq!(t[3].buffer.address() + t[3].buffer.bytes(), t[4].buffer.address());
         }
-        // Both output stages read all X, written by the seed and its updates.
-        for o in [out + 1, out + 2] {
-            assert_eq!(r(tensors(c(o))[0].buffer), all_x);
+        let width = STRIPE / CHAIN_GROUPS as u64;
+        for j in 0..n {
+            for h in 0..CHAIN_GROUPS {
+                let (x, d, _) = chain(j, h);
+                let at = STRIPE * j as u64 + width * h as u64;
+                let up = product(c(x));
+                let [a, _, z] = up.matrix_spans();
+                assert!(up.adds_to_output());
+                assert_eq!(z, (all_x.0 + at, width));
+                assert_eq!(a, (gq0.0 + at, width));
+                let delta = product(c(d));
+                assert!(delta.transposes_a() && !delta.adds_to_output());
+                assert_eq!(delta.matrix_spans()[1], z);
+            }
+        }
+        // Both output stages read all X, written by the seed and its
+        // updates; when halved, each pair reads the X of its four chunks.
+        if halves {
+            for h in 0..2 {
+                let rows = (all_x.0 + h as u64 * all_x.1 / 2, all_x.1 / 2);
+                for o in [out + 1 + 2 * h, out + 2 + 2 * h] {
+                    assert_eq!(r(tensors(c(o))[0].buffer), rows);
+                }
+            }
+        } else {
+            for o in [out + 1, out + 2] {
+                assert_eq!(r(tensors(c(o))[0].buffer), all_x);
+            }
         }
         Ok(())
     }
 
     // Each required order is checked. Removing it is refused.
-    fn cuts(steps: &[Step], after: &[Vec<usize>], start: usize, half: bool) {
+    fn cuts(steps: &[Step], after: &[Vec<usize>], start: usize, half: bool, halves: bool) {
         let n = 8;
-        let out = 18 + 3 * n;
+        let m = marks(seed_rounds());
+        let chain = |j: usize, h: usize| chain_at(m.first, j, h);
+        let out = chain(n, 0).0;
+        let first = chain(0, 0).0;
         let check = |a: &[Vec<usize>], s: &[Step]| {
             let refs = a.iter().map(Vec::as_slice).collect::<Vec<_>>();
-            check_seeded(s, &refs, start, half)
+            check_seeded_with(s, &refs, start, half, halves)
         };
         assert!(check(after, steps).is_ok());
-        for node in [17, 18, 18 + 3 * 5, out, out + 1, out + 2] {
+        let stages = if halves { 4 } else { 2 };
+        let nodes = [m.ax, first, chain(5, 1).0, chain(3, 1).2, out];
+        for node in nodes.into_iter().chain((1..=stages).map(|k| out + k)) {
             let mut cut = after.to_vec();
             cut[node].retain(|&p| p < start);
             assert!(check(&cut, steps).is_err(), "{node}");
         }
         let mut reversed = after.to_vec();
-        reversed[18].push(start + 18);
+        reversed[first].push(start + first);
         assert!(check(&reversed, steps).is_err());
-        for i in [16, 17, 18, 19, out] {
+        for i in [m.cx, m.ax, first, first + 1, chain(2, 1).0, out] {
             let mut changed = steps.to_vec();
             changed[i] = match changed[i] {
                 Step::Plain(c) => Step::Update(c),
@@ -1321,7 +1734,7 @@ mod seeded_tests {
             assert!(check(after, &changed).is_err(), "{i}");
         }
         assert!(check(&after[..after.len() - 1], &steps[..steps.len() - 1]).is_err());
-        let other = seeded_steps(8, !half);
+        let other = seeded_steps_with(8, !half, halves);
         assert!(check(after, &other).is_err());
     }
 }

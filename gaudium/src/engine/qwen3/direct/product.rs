@@ -246,7 +246,7 @@ impl Dense {
                         ),
                         Input::PagedHalf => matches!(
                             (kind, rows, k, columns),
-                            (Format::Quant, 256, 5120, 17408)
+                            (Format::Quant, 256, 5120, 16384 | 17408)
                                 | (Format::Quant, 256, 6144 | 17408, 5120)
                         ),
                     };

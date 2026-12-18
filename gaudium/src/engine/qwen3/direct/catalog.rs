@@ -7,13 +7,16 @@ use g2cf_exec::tpc::{
 };
 
 const ACCEPT_T_PIN:[u8;48]=pin("4687379d1cd6af4690daef8586c17d6ff0b80c1361271578cd08f372f8a611dd455ca9ef7d205924a193a68c2db89d45");
-const ADD_NORM_FP8_PIN:[u8;48]=pin("fc3fbb03d2eb5d236f75401e14ebbfc46afcc97d7a45678eb5cc5accecea24fbd1153f43976ec1882eb1bfc9c484cabe");
-const ADD_NORM_FP8Y_PIN:[u8;48]=pin("ef482de931563fec7d32a3df60f3e1f33275a9252e9cbf84ef50f694ad6bca87bf2de53a14a654f5e1e43f481905de1c");
+const ADD_NORM_FP8_PIN:[u8;48]=pin("e3017ee882dadcc6c067c33119f506fbcdec2f42c7aacf364064b50559f8e83608349e432f6754071d3b2f7aedc74c22");
+const ADD_NORM_FP8Y_PIN:[u8;48]=pin("a4b193b16bce4a9ee1e990b19830fd7775c701844ebb4db6535543367ec25013f3b1c534feb4526bd881c8b46d171e87");
 const ADD_NORM_PIN:[u8;48]=pin("7182392e70ef66bfa9ca88068e017a8394fda0af144706325a3607727417dd89bef6f2e3cc207960541046f1922d955a");
 const ATTN_COMBINEX_PIN:[u8;48]=pin("5064c6b4ad906792520bb75a06dbf96591be8e5e7695e8a8438da4b2d1f85740ca85305fe845a9c88ef7845d3facd6f0");
+const ATTN_COMBINE_PAIR_PIN:[u8;48]=pin("3ea6ef4ed1eb083fcdeabe5b23f10c4d642814af7524f00d51e38a171354d8b9ab6cdf0c0d7de15d70bb68e6ebe6e046");
 const ATTN_POST_F32_FP8_PIN:[u8;48]=pin("03d583defd28277747dd4aae1d49c0b24802a225a06d21424e687ec20439cfbbed64a549856bde04b808263f76542fb8");
 const ATTN_POST_F32_PIN:[u8;48]=pin("5b22baf82c03d6598c2d4ead2ca1a741eb693820a3c21948e3439ffee7693606fdbbe8650dc8d32170871f83c827e128");
 const ATTN_PREP_PIN:[u8;48]=pin("29b93d4862ef2f686b620a8681a56ebfa00b05c9ebe37a00b1f353592d41cb5967288ba3f4823c39217d70ddb7754378");
+// Prompt rows: every TPC takes a block of rows of all 28 head points.
+const ATTN_PREPR_PIN:[u8;48]=pin("ecf9bddc555901172e6925eca1460131acd7ac88a7e256c4a62d3ec2c5548c104b547f60a252bd41f2657f9819a6537c");
 const ATTN_SOFTMAX_CHUNKX_PIN:[u8;48]=pin("b6ba598921e917a7cff9da93f7aa86927833eada1935a775d27f1080256d5099236345119537f7517f2bedf77d450bfb");
 const DF_ATTN_PREP_PIN:[u8;48]=pin("99ed7852bf1900f10836d191d37f854fb8d948df4ebb89bbc15b2b67370ef8d431ba54881bb53199a0bc0e8be22e39e0");
 const DF_CTX_PIN:[u8;48]=pin("2c544ef32307d00f474bfa1955571d6f0949beb60ca81d2e1b5e978746bd50a3b6b1b67a0d54d7e8f581cf4c8253faf2");
@@ -23,8 +26,8 @@ const DF_POST_PIN:[u8;48]=pin("6bbd2afc23d057ba31f99c2373fbfa6f5c6fa35dcbb81b90d
 const DF_TOPK1_PIN:[u8;48]=pin("1ab33abc82b2424e0702c39621a2b144ddd035a585a9cda2a0b210b53b92cae8f074de096468dca87bb6d0071a8aaab8");
 const DF_TOPK2_PIN:[u8;48]=pin("90f44fd35632e484f7dd21726d99d60445e0f754c1ac80ca64346124a58bc2e040ed2aa63c15180c7e3a31c3f4ee9ca7");
 const DF_WALK_PIN:[u8;48]=pin("dd56b5d0630084a7b20f930fdf552900183a6b6e39ddef126b4990ea9ebc0f44f8dd87dac6b2a9e00865100694149951");
-const DIRECT_SWI_PIN:[u8;48]=pin("a131186ebbbf6b792ba091b01dccaea53ea526ac76195778a6934c4854b1dc16c1bdd538224c1956cf1ff7d403ecefaf");
-const DIRECT_CHSCALE_PIN:[u8;48]=pin("f435e465dc68f68cc44b341e79f008d07c1b943e239461b739915db7a49054bdc301afa3dfffd194ae8060141e7d3070");
+const DIRECT_SWI_PIN:[u8;48]=pin("7b61736b36c88d5528802d295fd6a02cda3c171e30a5bc325d5a79c0fa9d3ff4debf735cc599302dc4a9460ae595e78d");
+const DIRECT_CHSCALE_PIN:[u8;48]=pin("a0b08a7521498eb5716d4b5bbbab5c177ba5403e349026a33b014f6bd1b0e4f2ff27cd127f139f525197cc6aca79c2db");
 const DIRECT_DF_ADD_PIN:[u8;48]=pin("16d49ab0209ccb98965f7732fd15980c4c6d3b50bc68238f47372f47f5327671f83681b64b889e0bd1d24d9a91d90d3d");
 const DIRECT_DF_EMBED_PIN:[u8;48]=pin("f5e4497ecdbf9f854aba49249b7def6875f543492c9fe7e78d2572926c99baae5e7eb730140df400e3a7dccfb1ff794f");
 const DIRECT_DF_MUL_PIN:[u8;48]=pin("b6aabfe3c9ecaf8ebfa32402c4961d420252ca4c74b1f4ec4b34f5447bd631eb98f8421e606a32b1717f4992d1663cb9");
@@ -122,7 +125,7 @@ macro_rules! prompt_contracts {
     Entry {
         guid: "gaudium_attn_prep",
         params: &[0],
-        program: signature!("attn_prep_gaudi2.o",ATTN_PREP_PIN,space([28,1,1,1,1],[2,1,1,1,1]),[$t,0,1,4096],
+        program: signature!("attn_prepr_gaudi2.o",ATTN_PREPR_PIN,space([28,$t,1,1,1],[28,$t.div_ceil(24),1,1,1]),[$t,0,1,4096],
             Input(Bf16)=>[12288,$t],Input(Bf16)=>[1024,$t],Input(Bf16)=>[1024,$t],Input(F32)=>[256],Input(F32)=>[256],Input(F32)=>[128,4096],Input(F32)=>[128,4096],Input(I32)=>[1],Output(Bf16)=>[256,6 * $t,4],Output(Bf16)=>[256,4096,4],Output(Bf16)=>[256,4096,4]),
     },
     attention!($t, $t / 4, 512),
@@ -916,3 +919,36 @@ pub(super) static CATALOG: &[Entry] = &[
             Input(Bf16)=>[278528],Output(Bf16)=>[278528]),
     },
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // A graph node resolves only when exactly one entry has its GUID,
+    // parameters, operand kinds and shapes. Paged views resolve by first
+    // match, so a new paged contract must not duplicate any of them.
+    #[test]
+    fn paged_contracts_never_make_a_graph_node_ambiguous() {
+        let key = |e: &Entry| {
+            (
+                e.guid,
+                e.params.to_vec(),
+                format!("{:?}", e.program.sig.ops),
+                e.program.sig.dims.iter().map(|d| d.to_vec()).collect::<Vec<_>>(),
+            )
+        };
+        let graph = CATALOG
+            .iter()
+            .chain(PROMPT_GRIDS.iter().flat_map(|grid| grid.iter()))
+            .map(key)
+            .collect::<Vec<_>>();
+        for e in paged::entries() {
+            let k = key(e);
+            assert!(
+                !graph.contains(&k),
+                "paged contract duplicates {} {:?}",
+                e.guid,
+                e.params
+            );
+        }
+    }
+}

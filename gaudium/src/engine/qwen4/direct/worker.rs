@@ -64,6 +64,46 @@ fn command(profile: &Path) -> Command {
         "GAUDI_LIVE_TAG",
         // Opt-out of the Qwen3 Direct 512-row prompt row split.
         "GAUDIUM_DIRECT_ROW_SPLIT",
+        // Opt-out of Qwen3 Direct 512-row prompt tiles in the first 4K.
+        "GAUDIUM_DIRECT_EARLY_TILES",
+        // List schedule of each Qwen3 Direct 512-row DeltaNet layer (default on; 0 restores the fixed order).
+        "GAUDIUM_DIRECT_LIST_ORDER",
+        // Two Qwen3 Direct 512-row prompt tiles one layer apart (default on; 0 runs one tile at a time).
+        "GAUDIUM_DIRECT_PAIR512",
+        // Their joint order: list = list schedule both layers' calls together.
+        "GAUDIUM_DIRECT_PAIR512_ORDER",
+        // Merges of the two tiles' queues scored with dispatch barriers (default on; 0 keeps the plain merge).
+        "GAUDIUM_DIRECT_PAIR512_SCORE",
+        // Identity seeds of the Qwen3 Direct series rounds (default on; 0 restores the TPC additions).
+        "GAUDIUM_DIRECT_SEED_ROUNDS",
+        // Half-row delta products of the seeded recurrence (default on; 0 reduces all rows).
+        "GAUDIUM_DIRECT_SEED_HALF",
+        // Per-key-head K·Kᵀ and Q·Kᵀ of the seeded recurrence (default on; 0 restores value-head products).
+        "GAUDIUM_DIRECT_KH_GRAMS",
+        // Attention probabilities of the 512-row pipeline in SRAM (default on; 0 keeps them in HBM).
+        "GAUDIUM_DIRECT_SRAM_PROB",
+        // Attention scores in those SRAM slots, in halves of three query heads (default on; 0 opts out).
+        "GAUDIUM_DIRECT_SRAM_SCORES",
+        // Retained FP8 copy of the attention V cache for 512-row tiles (default on; 0 converts per program).
+        "GAUDIUM_DIRECT_FP8_VALUES",
+        // Each 512-row tile converts only its own rows of that copy (default on; 0 converts its whole page).
+        "GAUDIUM_DIRECT_VALUE_ROWS",
+        // Sync counters read after each program: only the signaled ones, all eight every N (default 64; 0 = all).
+        "GAUDIUM_DIRECT_SOB_AUDIT",
+        // Drafter contexts of prompt tiles whose ring rows the prompt overwrites are skipped (default on; 0 runs all).
+        "GAUDIUM_DIRECT_DRAFT_SKIP",
+        // Paired 512-row tiles carry each attention layer's query and fold in their own sections (default on).
+        "GAUDIUM_DIRECT_TALL_GLUE",
+        // Their attention prep scales the queries into the attention workspace itself (default on; 0 runs a separate pass).
+        "GAUDIUM_DIRECT_QUERY_FUSE",
+        // The split 512-row attention pipeline stores compact softmax statistics (default on; 0 keeps one vector per row).
+        "GAUDIUM_DIRECT_CSTAT",
+        // Paired 512-row tiles write their page cursors on the card (default on; 0 uploads them).
+        "GAUDIUM_DIRECT_DEVICE_CURSORS",
+        // A paired 512-row tile near the start of its last page attends to that page's visible keys only (default on; 0 runs the full page).
+        "GAUDIUM_DIRECT_DIAGONAL",
+        // Each 512-row attention group job starts with scores the previous job computed (default on).
+        "GAUDIUM_DIRECT_QK_AHEAD",
         crate::synapse::upload::DIRECT_ENV,
     ] {
         if let Some(value) = std::env::var_os(key) {
