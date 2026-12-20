@@ -38,6 +38,7 @@ const MAX_PROMPT_ROWS: usize = 64;
 const MAX_REPLAYS: usize = 32;
 const DRIFT_SAMPLES: u64 = 512;
 const CHECKPOINT_EVERY: Duration = Duration::from_secs(30);
+const SHUTDOWN_TRAIN_BUDGET: Duration = Duration::from_millis(250);
 
 /// Shared by the live runtime and the device-free recipe builder.
 pub fn check_seed(cfg: &EngineConfig) -> Result<(), String> {
@@ -622,6 +623,37 @@ impl Runtime {
     }
     pub fn save(&self) -> Result<(), String> {
         self.shared.save()
+    }
+    /// Called once after the server has released its device. An idle-only
+    /// learner may still be waiting for the quiet period after the last
+    /// reply. Finish short bursts here without replay, generation or an exam.
+    pub(crate) fn finish_server(&self) -> Result<(), String> {
+        let sh = &self.shared;
+        sh.halt.store(true, Ordering::Release);
+        self.wake();
+        let start = Instant::now();
+        // Enter train even when the queue looks empty. The worker could
+        // have popped the final batch and still hold the progress lock.
+        // TODO(rusty-bends-overhaul): consume only permitted examples from
+        // the current epoch, stopping at the next validation boundary.
+        while sh.foreground.load(Ordering::Acquire) == 0
+            && sh.ring.enabled.load(Ordering::Acquire)
+            && start.elapsed() < SHUTDOWN_TRAIN_BUDGET
+        {
+            match sh.train() {
+                Ok(0) => break,
+                Ok(_) => (),
+                Err(e) => {
+                    sh.fault(&e);
+                    break;
+                }
+            }
+        }
+        let remaining = sh.ring.len();
+        if remaining != 0 {
+            eprintln!("[DFusion] discarding {remaining} untrained examples on shutdown");
+        }
+        self.save()
     }
     /// Call as soon as any foreground request enters the queue.
     pub fn interrupt(&self) {
@@ -2048,6 +2080,73 @@ mod tests {
             rt.control("modes", Some("paused")).unwrap();
         }
         assert_eq!(sh.ring.dropped.load(Ordering::Acquire), 0);
+    }
+    #[test]
+    fn server_shutdown_finishes_the_last_idle_reply_before_the_quiet_period() {
+        for teacher_only in [false, true] {
+            let lab = Lab::new();
+            let mut o = lab.options("idle");
+            o.idle_after = Duration::from_secs(3600);
+            let rt = lab.owner(o.clone(), teacher_only);
+            let tap = Tap::new(
+                None,
+                Some(rt.observation(0, None, true)),
+                0,
+                History::default(),
+            );
+            tap.seed_labels(&[17; 64]);
+            assert_eq!(rt.shared.ring.len(), 63);
+            rt.save().unwrap();
+            assert_eq!(rt.shared.progress.lock().unwrap().state.steps, 0);
+            rt.finish_server().unwrap();
+            assert_eq!(rt.shared.ring.len(), 0);
+            drop(rt);
+            let reopened = lab.runtime(o);
+            let p = reopened.shared.progress.lock().unwrap();
+            assert_eq!((p.state.steps, p.state.trials, p.state.lessons), (63, 0, 0));
+            assert_eq!(reopened.shared.ring.len(), 0);
+        }
+    }
+    #[test]
+    fn server_shutdown_respects_opt_out_and_the_verification_boundary() {
+        for (action, value, expected) in [
+            ("modes", "paused", 0),
+            ("modes", "disabled", 0),
+            ("lock", "frozen", 0),
+            ("modes", "autonomous", 0),
+            ("modes", "idle", 11),
+        ] {
+            let lab = Lab::new();
+            let mut o = lab.options("idle");
+            o.interval = 11;
+            let rt = lab.runtime(o.clone());
+            run(&rt, &mut Teacher::default());
+            assert_eq!(rt.shared.ring.len(), 23);
+            rt.control(action, Some(value)).unwrap();
+            rt.finish_server().unwrap();
+            assert_eq!(rt.shared.ring.len(), if expected == 11 { 12 } else { 0 });
+            drop(rt);
+            let reopened = lab.runtime(o);
+            let p = reopened.shared.progress.lock().unwrap();
+            assert_eq!(
+                (p.state.steps, p.state.trials, p.state.lessons),
+                (expected, 0, 0)
+            );
+            assert_eq!(reopened.shared.ring.len(), 0);
+        }
+    }
+    #[test]
+    fn shutdown_never_updates_the_head_under_review_or_during_a_request() {
+        for assessing in [false, true] {
+            let lab = Lab::new();
+            let rt = lab.runtime(lab.options("idle"));
+            run(&rt, &mut Teacher::default());
+            let _request = (!assessing).then(|| rt.foreground());
+            rt.shared.progress.lock().unwrap().assessing = assessing;
+            rt.finish_server().unwrap();
+            let p = rt.shared.progress.lock().unwrap();
+            assert_eq!((p.state.steps, rt.shared.ring.len()), (0, 23));
+        }
     }
     #[test]
     fn independent_modes_checkpoint_across_runs_without_persisting_samples() {

@@ -361,3 +361,37 @@ owners performed no speculative validation or deployment.
 | Qwen3.8-27B | 32/32 | 42/42, 42/42 | 334 | 51.40 |
 | Qwen4-35B-A3B | 32/32 | 42/42, 42/42 | 447 | 66.30 |
 | Muse-Glimmer-1.5-30B | 32/32 | 42/42, 42/42 | 866 | 52.19 |
+
+### Resume a teacher on one lane
+
+We copied each two-lane file, reopened it on a single BF16 verifier lane
+with the same model and set `--dfusion-lock open`. The two-lane tests had
+frozen their files at the end. The first exam ran before any new training.
+It used the example counts above and the settings in the short training
+run, with 256-token cases for Muse Glimmer. Each run passed all six held-out
+label checks. The detector had permission to use the prompt and output.
+
+A greedy code request and a sampled prose request then matched all 64 IDs
+of their respective K=0 controls. We used `--dfusion-source both` and
+stopped each server immediately after the prose reply. The last column
+comes from `--dfusion-inspect` in a separate process after shutdown.
+
+| Target | Steps at first exam | Steps at stop | Queued examples | Steps on disk |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen3.8 BF16 | 334 | 434 | 99 | 533 |
+| Qwen4 BF16 | 447 | 558 | 110 | 668 |
+| Muse Glimmer BF16 | 866 | 1,106 | 239 | 1,345 |
+
+The previous shutdown path saved 434 and 558 examples in the same Qwen3.8
+and Qwen4 runs. The new path finished the pending examples on the CPU.
+No shutdown run started an additional lesson or trial.
+
+Qwen3.8 kept its candidate inactive. It reached 1.564× target wall speed
+on code but 0.973× on prose. Qwen4 measured 34.45% acceptance on code.
+It had fewer than 64 proposals on prose, so the prose score stayed blank
+and the candidate stayed inactive. Muse Glimmer promoted a rank-8 candidate at
+the test minimum of 1.0×. Its category wall speed ratios were 1.059× and
+1.006×, with acceptance of 5.53% and 2.63%. A result this close to 1.0×
+is sensitive to timing noise. These short checks establish that a seed
+can move between owners and reach a real verifier. They do not establish
+that it will reach particular acceptance goals.

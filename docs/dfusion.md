@@ -538,8 +538,14 @@ belong to the running process.
 The writer holds an exclusive side-file lock. A save uses a private temporary file,
 sync and atomic replacement. Automatic saves run approximately every 30 seconds when
 dirty, after completed validations and at normal shutdown. Allow disk space for both
-old and new files during replacement. Unconsumed examples and unfinished evaluation
-cases do not survive a restart. A checksum protects the checkpoint. The base-model
+old and new files during replacement. A manual save records completed updates.
+On graceful server shutdown, after releasing the device, the learner has 250 ms
+to start additional CPU batches from the permitted queue. It stops at the next
+validation boundary. Shutdown never starts a replay, lesson or evaluation.
+Pause or disable learning first to discard pending examples. Unconsumed
+examples and unfinished evaluation cases do not survive a restart.
+
+A checksum protects the checkpoint. The base-model
 binding uses configuration and tokenizer data, the shard manifest and sampled weight
 ranges. It cannot detect every change inside large weight files.
 

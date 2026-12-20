@@ -3480,7 +3480,12 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
     }
     let released = state.park(false, "server shutdown");
     if let Some((_, runtime)) = &state.dfusion {
-        if let Err(e) = runtime.save() {
+        let checkpoint = if released.is_ok() {
+            runtime.finish_server()
+        } else {
+            runtime.save()
+        };
+        if let Err(e) = checkpoint {
             eprintln!("[server] DFusion shutdown checkpoint failed: {e}");
         }
     }
