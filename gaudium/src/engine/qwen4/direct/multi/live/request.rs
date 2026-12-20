@@ -280,13 +280,18 @@ impl Resident<'_, '_> {
                 && (!last
                     || (budget.remaining() > 1
                         && !eos(params, self.spec, anchor)
-                        && width(k, committed, lane.limit) > 1)))
+                        && width(k, committed, lane.limit) > 1
+                        && !cancelled())))
             {
                 next = draft.propose(s, &lane, &r, n, true, !last)?;
             }
             lane.advance(&input, n)?;
             if last && !budget.is_exhausted() {
-                if cancelled() {
+                // TODO(rusty-bends-overhaul): a successful host ROW needs one
+                // matching BLOCK before DONE, even if shutdown intervenes.
+                // A local draw or a greedy worker has no pending host pick.
+                let stopping = cancelled();
+                if stopping && reader.remote.is_none() {
                     report.stopped_by_cancel = true;
                     return Ok(report);
                 }
@@ -297,7 +302,8 @@ impl Resident<'_, '_> {
                     tap.commit(s, start, 0, prompt.len(), 1)?;
                 }
                 if let Some(r) = remote {
-                    report.stopped_by_cancel = r.block(&[anchor], 0, params.insight.as_ref())?;
+                    let stop = r.block(&[anchor], 0, params.insight.as_ref())?;
+                    report.stopped_by_cancel = stopping || stop;
                 } else {
                     if let Some(tap) = fusion.filter(|_| flash.is_some()) {
                         tap.committed(&[anchor], 0);

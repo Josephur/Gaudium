@@ -1489,6 +1489,8 @@ mod tests {
     #[derive(Clone, Copy, PartialEq, Debug)]
     enum Fault {
         None,
+        CancelAfterPick,
+        UncommittedPick,
         Unsolicited,
         Height,
         Twice,
@@ -1511,6 +1513,7 @@ mod tests {
         delayed: bool,
     ) -> (Result<GenReport, String>, State, Vec<i32>) {
         let (a, b) = UnixStream::pair().unwrap();
+        let sampled = matches!(fault, Fault::CancelAfterPick | Fault::UncommittedPick);
         let live = LiveReporter::in_memory("test", "0", "ds");
         let peer = std::thread::spawn(move || -> io::Result<()> {
             let mut w = Link::new(b)?;
@@ -1520,7 +1523,7 @@ mod tests {
             let _ = w.flag()?;
             assert!(w.recv_ids(VOCAB)?.is_empty());
             assert!(w.flag()?);
-            assert!(!w.flag()?);
+            assert_eq!(w.flag()?, sampled);
             assert!(!w.flag()?);
             assert_eq!(w.flag()?, hot); // previews only with a verified chain
             assert!(!w.flag()?);
@@ -1541,6 +1544,23 @@ mod tests {
                 assert!(!w.cancelled()?);
                 Ok(())
             };
+            if sampled {
+                let mut scores = vec![0; VOCAB];
+                scores[1] = 0x42c8; // BF16 100, one unambiguous draw
+                w.row(1, &scores)?;
+                assert_eq!(w.code()?, TOKEN);
+                assert_eq!(w.id()?, 1);
+                if fault == Fault::UncommittedPick {
+                    return send_report(
+                        &mut w,
+                        &GenReport {
+                            stopped_by_cancel: true,
+                            ..Default::default()
+                        },
+                        None,
+                    );
+                }
+            }
             block(&mut w, 0, &[1])?;
             let mut r = GenReport {
                 method: "dfusion seed".into(),
@@ -1548,6 +1568,10 @@ mod tests {
                 generated_tokens: vec![1],
                 ..Default::default()
             };
+            if sampled {
+                r.stopped_by_cancel = true;
+                return send_report(&mut w, &r, None);
+            }
             if !hot {
                 if fault == Fault::Unsolicited {
                     w.tag(SEED)?;
@@ -1642,7 +1666,7 @@ mod tests {
         };
         let p = GenParams {
             max_new: 6,
-            temperature: 0.,
+            temperature: if sampled { 0.6 } else { 0. },
             cache_prompt: true,
             ghost: Some(ghost),
             dfusion: hot.then_some(tap),
@@ -1671,6 +1695,22 @@ mod tests {
             }
         }
         (result, state, ids)
+    }
+
+    #[test]
+    fn a_cancelled_qwen4_seed_must_account_for_its_first_host_pick() {
+        for hot in [false, true] {
+            let exchange = |fault| seed_owner_exchange(Kind::DFlash2, fault, hot, false);
+            let (result, state, ids) = exchange(Fault::CancelAfterPick);
+            let report = result.unwrap();
+            assert!(state == State::Idle && report.stopped_by_cancel);
+            assert_eq!(report.generated_tokens, [1]);
+            assert_eq!(ids, [1]);
+            assert_eq!((report.launches, report.drafted), (0, 0));
+            let (result, state, ids) = exchange(Fault::UncommittedPick);
+            assert!(result.is_err() && state != State::Idle);
+            assert!(ids.is_empty());
+        }
     }
 
     #[test]
