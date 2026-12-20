@@ -95,6 +95,32 @@ fn pinned(k: &Kernel, rows: u64) -> Pinned {
 }
 
 #[test]
+fn long_rings_require_both_padded_rotations_at_the_exact_context() {
+    for limit in [8192, 12288, 262144, 1048576] {
+        let mut dc = drafter_cfg();
+        dc.nvd = DV;
+        dc.plan_context(limit, 64, true);
+        let geometry = Geometry { rows: 8, lmax: limit };
+        let p = DraftPlan::build(&spec_35b(), &dc, geometry).unwrap();
+        let (_, views) = launches(&p, Layout::Whole);
+        let mut seen = 0;
+        for mut v in views {
+            let pr = v.program;
+            let validate = |args: &[Tensor]| (pr.spec.validate)(args, pr.scalars, &pr.space);
+            validate(&v.args).unwrap();
+            let Some(slot) = pinned(v.kernel, 8).rotary() else { continue };
+            seen += 1;
+            assert!(contract(v.kernel, Geometry { rows: 8, lmax: POSITIONS }).is_err());
+            let first = v.args[slot];
+            assert_eq!(first.buffer.bytes(), (limit + 256) * 128 * 4);
+            v.args[slot] = Tensor::dense(first.buffer.subspan(0, 4352 * 128 * 4).unwrap(), &[128, 4352]).unwrap();
+            assert!(validate(&v.args).is_err());
+        }
+        assert!(seen >= 2);
+    }
+}
+
+#[test]
 fn every_custom_launch_of_the_actual_plans_binds_to_its_pinned_program() {
     for (rows, nvd, ring) in STEPS {
         let p = plan(rows, nvd, ring);
@@ -321,7 +347,8 @@ fn refuses_every_node_that_differs_from_its_pinned_launch() {
                 g(1),
                 g(3),
                 g(16),
-                Geometry { rows, lmax: 8192 },
+                Geometry { rows, lmax: 8193 },
+                Geometry { rows, lmax: 1_052_672 },
                 Geometry { rows, lmax: 0 },
             ] {
                 assert!(contract(k, geometry).is_err(), "{}", k.node);

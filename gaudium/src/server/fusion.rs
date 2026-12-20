@@ -38,8 +38,8 @@ pub(super) fn open(
     let (idx, m) = matches
         .next()
         .ok_or("DFusion needs one served model. Select it with --dfusion-model ID")?;
-    if matches.next().is_some() || m.lanes != 1 || m.is_embedding || cfg.mock_engine.is_some() {
-        return Err("DFusion needs one unambiguous, single-lane text model".into());
+    if matches.next().is_some() || m.is_embedding || cfg.mock_engine.is_some() {
+        return Err("DFusion needs one unambiguous generation model".into());
     }
     let (mut target, _) = engine_config_of(cfg, &m.id, &m.dir, m.max_ctx);
     if let Some(Comparison::Aliases(routes)) = comparison {
@@ -47,9 +47,18 @@ pub(super) fn open(
             route.configure(&mut target)
         }
     }
-    let direct = comparison.is_some_and(|c| c.verifies_host_picks(&m.id));
+    let direct = comparison.is_some_and(|c| c.direct_alias(&m.id));
     if !direct && comparison.is_some_and(|c| c.selects(&m.id)) {
         return Err("DFusion cannot use this Direct profile".into());
+    }
+    if m.lanes > 1 {
+        if !direct || target.spec.is_some() || target.lanes != m.lanes as u64 {
+            return Err(
+                "Parallel DFusion needs a native Direct K=0 batch owner without a draft checkpoint"
+                    .into(),
+            );
+        }
+        eprintln!("[server] DFusion training from Direct K=0 lanes. Resume on one lane to measure acceptance, validate and deploy the learned seed.");
     }
     let (flag, release) = release_policy(cfg);
     if options.modes.autonomous && release != 0 {
@@ -77,18 +86,19 @@ impl AppState {
         idx: usize,
         val: &'r json::JsonValue,
         media: bool,
-    ) -> Result<(Option<&'s Runtime>, Option<&'r str>), &'static str> {
+    ) -> Result<(Option<&'s Runtime>, crate::dfusion::Request<'r>), &'static str> {
+        // A Direct owner can verify the reply without ever replaying the
+        // image placeholders or retaining any part of the media prompt.
+        let text_only = media && !self.is_direct(idx);
         let runtime = match val.get("gaudium_dfusion") {
             Some(v) if v.as_bool() == Some(false) => None,
             Some(v) if v.as_bool() != Some(true) || self.fusion_for(idx).is_none() => {
                 return Err("gaudium_dfusion needs a boolean and a configured model");
             }
-            Some(_) if media => return Err("DFusion requires a text-only request"),
-            None if media => None,
+            Some(_) if text_only => return Err("DFusion requires a text-only request"),
+            None if text_only => None,
             _ => self.fusion_for(idx),
         };
-        // A media prompt can contain placeholders outside the text
-        // vocabulary. Keep the entire request off the learning path.
         let category = match val.get("gaudium_dfusion_category") {
             None => None,
             Some(value) => Some(
@@ -98,7 +108,7 @@ impl AppState {
                     .ok_or("unknown DFusion category for this model or request")?,
             ),
         };
-        Ok((runtime, category))
+        Ok((runtime, crate::dfusion::Request { category, media }))
     }
     pub(super) fn interrupt_fusion(&self) {
         if let Some((_, f)) = &self.dfusion {

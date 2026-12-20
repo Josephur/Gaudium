@@ -21,13 +21,14 @@ What the engine does today:
   from GGUF files for Qwen3.5 / 3.8 and Inkling 2.
 - Speculative decoding with several drafter kinds (DSpine, a DFlash2 block drafter, a model's
   own MTP head or assistant drafter), always token-identical to the non-speculative run.
-- [DFusion](docs/dfusion.md) can learn a small proposal head from verified text on one
-  selected model. It supports on-device verification, local checkpoints, idle training
-  and opt-in synthetic lessons. The target weights stay frozen.
+- [DFusion](docs/dfusion.md) learns a small proposal head from verified tokens on one
+  selected model. Direct Qwen3.8, Qwen4 and Muse Glimmer can start from the target
+  alone or use a matching drafter. Training supports local checkpoints, passive and
+  idle updates, and opt-in synthetic lessons. The target weights stay frozen.
 - Image input for vision-language checkpoints, also under the speculative methods that
   passed the vision regression suite ([`docs/vision-suite.md`](docs/vision-suite.md)).
-- Long contexts (up to 256K on the models that support it), planned against HBM at load
-  time: a context that does not fit is refused at start with the exact shortfall.
+- Long contexts with up to 1,048,576 positions on single-lane Direct Qwen4 and
+  Muse Glimmer. The engine checks the device memory plan before loading.
 - An FP8 K/V cache for the Qwen3.5 / 3.8 hybrids (`--kv-cache fp8`, scale tables from
   `--kv-calibrate`): half the K/V bytes per position, so a longer context fits.
 - An opt-in FP8 readout matrix for the untied Qwen3-family models running FP8 weights

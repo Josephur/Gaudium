@@ -1,18 +1,23 @@
-//! Qwen4-35B-A3B, 1, 2, 4, 8, 32 or 64 BF16 rows in the replay form, one
-//! 4096-token KV chunk. The sequence kernels are the objects of the one-row
-//! path with the row count as scalar word 0, except the recurrence
-//! (`gaudium_gdn_f32r`), chain accept and the 64-row post kernel.
-//! Slots follow graphs.rs.
+//! Qwen4-35B-A3B, 1, 2, 4, 8, 32 or 64 BF16 rows in the replay form, over
+//! 1 through 256 KV chunks of 4096 tokens. The sequence kernels are the
+//! objects of the one-row path with the row count as scalar word 0, except
+//! the recurrence (`gaudium_gdn_f32r`), chain accept and the 64-row post
+//! kernel. Slots follow graphs.rs.
 //!
-//! The owner keeps `cursor + rows <= 4096`, `a_in` below the previous
+//! The owner keeps `cursor + rows <= context`, `a_in` below the previous
 //! step's row count and `sp_rp_first` at the cursor of the first replay
 //! step. It alternates the state parity once per step and keeps the four
 //! attention caches live. Tensor descriptors cannot check data.
 use super::{abi::program, experts::ONE, Program};
-use g2cf_exec::tpc::{
-    Element::{Bf16, F32, I32},
-    IndexSpace,
-    Operand::{Input, Output},
+use g2cf_exec::{
+    arena::CACHE_LINE,
+    packets::PacketError,
+    tpc::{
+        Element::{Bf16, F32, I32},
+        IndexSpace, Operand,
+        Operand::{Input, Output},
+        Tensor,
+    },
 };
 
 // TODO(rusty-bends-overhaul): Whole boxes cover every point once in a single SDK round.
@@ -269,6 +274,228 @@ pub(super) fn contract(guid: &str, rows: u64) -> Option<Program> {
         64 => width!(64)(guid),
         _ => None,
     }
+}
+
+const CHUNK: u32 = 4096;
+// Four tokens per indexer block.
+const BLOCKS: u32 = CHUNK / 4;
+const MAX_CHUNKS: u32 = 256;
+
+/// The score grid of `rows` packed rows over `chunks` KV chunks. A point
+/// scores the 1024 blocks of one chunk for one row.
+// TODO(rusty-bends-overhaul): The boxes cover every (chunk, row) point once
+// in a single round of at most 24. Only the last box of the chunk axis is short.
+pub(super) fn score_space(chunks: u32, rows: u32) -> IndexSpace {
+    let height = rows.div_ceil(16);
+    let columns = 24 / rows.div_ceil(height);
+    IndexSpace {
+        grid: [chunks, rows, 1, 1, 1],
+        box_size: [chunks.div_ceil(columns), height, 1, 1, 1],
+        ..ONE
+    }
+}
+
+/// The attention kernels whose views follow the context.
+#[derive(Clone, Copy)]
+enum Chunked {
+    Prep,
+    Index,
+    Score,
+    Select,
+    Gather,
+}
+
+impl Chunked {
+    fn of(guid: &str) -> Option<Self> {
+        Some(match guid {
+            "gaudium_attn_prep" => Self::Prep,
+            "gaudium_qsa_prep" => Self::Index,
+            "gaudium_qsa_score" => Self::Score,
+            "gaudium_qsa_select" => Self::Select,
+            "gaudium_qsa_gather" => Self::Gather,
+            _ => return None,
+        })
+    }
+
+    fn guid(self) -> &'static str {
+        match self {
+            Self::Prep => "gaudium_attn_prep",
+            Self::Index => "gaudium_qsa_prep",
+            Self::Score => "gaudium_qsa_score",
+            Self::Select => "gaudium_qsa_select",
+            Self::Gather => "gaudium_qsa_gather",
+        }
+    }
+
+    // The K cache, the indexer key cache or the block scores name the chunks.
+    fn chunks(self, args: &[Tensor]) -> Option<u32> {
+        let (index, axis, units) = match self {
+            Self::Prep => (9, 2, 2),
+            Self::Index => (7, 1, CHUNK),
+            Self::Score | Self::Select => (0, 0, BLOCKS),
+            Self::Gather => (1, 2, 2),
+        };
+        let extent = args.get(index)?.size[axis];
+        let chunks = extent / units;
+        (extent.is_multiple_of(units) && (1..=MAX_CHUNKS).contains(&chunks)).then_some(chunks)
+    }
+}
+
+/// Whether the arguments of a replay kernel span exactly `max_ctx` positions.
+/// A kernel without cache-shaped views spans any context.
+// TODO(rusty-bends-overhaul): a validator can only see its arguments. The
+// lowering also holds them to the context of its plan.
+pub(super) fn spans(guid: &str, args: &[Tensor], max_ctx: u64) -> bool {
+    Chunked::of(guid).is_none_or(|op| {
+        op.chunks(args)
+            .is_some_and(|chunks| u64::from(chunks) * u64::from(CHUNK) == max_ctx)
+    })
+}
+
+// TODO(rusty-bends-overhaul): Each view is exactly dense, aligned and of its
+// operand's element size. Score and select bind one cursor to both words.
+fn views(args: &[Tensor], operands: &[Operand], dims: &[&[u32]]) -> Result<(), PacketError> {
+    if args.len() != operands.len() || args.len() != dims.len() {
+        return Err(PacketError::Job);
+    }
+    for ((arg, op), dims) in args.iter().zip(operands).zip(dims) {
+        let bytes = match op {
+            Input(Bf16) | Output(Bf16) => 2,
+            Input(I32 | F32) | Output(I32 | F32) => 4,
+            _ => return Err(PacketError::Job),
+        };
+        if !arg.buffer.address().is_multiple_of(CACHE_LINE)
+            || *arg != Tensor::dense(arg.buffer, dims)?
+            || arg.buffer.bytes() != bytes * dims.iter().copied().map(u64::from).product::<u64>()
+        {
+            return Err(PacketError::Job);
+        }
+    }
+    if matches!(operands, [Input(F32), Input(I32), Input(I32), ..]) && args[1] != args[2] {
+        return Err(PacketError::Job);
+    }
+    Ok(())
+}
+
+// The SDK takes a plain function pointer, so the chunk count comes from one
+// cache-shaped argument and every other view must agree with it. The query
+// block stays compact (attn_prep scalar word 2 is one chunk): the kernels
+// find the cache chunk from the cursor. Only the caches, the rotary tables,
+// the block scores and the selection masks grow.
+// TODO(rusty-bends-overhaul): The pinned scalars and grids are those of the
+// one-chunk contract, except the score grid, which covers every chunk once.
+fn chunked<const R: u32>(
+    op: Chunked,
+    args: &[Tensor],
+    scalars: &[u32],
+    space: &IndexSpace,
+) -> Result<(), PacketError> {
+    use Chunked::*;
+    let chunks = op.chunks(args).ok_or(PacketError::Job)?;
+    let pinned = contract(op.guid(), R.into()).ok_or(PacketError::Job)?;
+    let grid = if matches!(op, Score) {
+        score_space(chunks, R)
+    } else {
+        pinned.space
+    };
+    if scalars != pinned.scalars || *space != grid {
+        return Err(PacketError::Job);
+    }
+    let ctx = chunks * CHUNK;
+    let blocks = chunks * BLOCKS;
+    let rope = &[128, ctx][..];
+    let cache = &[256, CHUNK, 2 * chunks][..];
+    let query = &[256, 8 * R, 2][..];
+    let bitmap = &[64, blocks.div_ceil(2048), R][..];
+    let gathered = &[256, 2176, 2 * R][..];
+    let check = |dims: &[&[u32]]| views(args, pinned.spec.operands, dims);
+    match op {
+        Prep => check(&[
+            &[8192, R],
+            &[512, R],
+            &[512, R],
+            &[256],
+            &[256],
+            rope,
+            rope,
+            &[1],
+            query,
+            cache,
+            cache,
+        ]),
+        Index => check(&[
+            &[640, R],
+            &[128],
+            &[128],
+            rope,
+            rope,
+            &[1],
+            &[128, 4 * R],
+            &[128, ctx],
+            &[128, blocks],
+        ]),
+        Score => check(&[&[blocks, 4 * R], &[1], &[1], &[blocks, R]]),
+        Select => check(&[
+            &[blocks, R],
+            &[1],
+            &[1],
+            &[64, ctx / 2048, R],
+            bitmap,
+        ]),
+        Gather => check(&[
+            query,
+            cache,
+            cache,
+            bitmap,
+            &[1],
+            &[256, 8, 2 * R],
+            gathered,
+            gathered,
+        ]),
+    }
+}
+
+fn extend<const R: u32>(guid: &str, chunks: u32, mut p: Program) -> Program {
+    use Chunked::*;
+    let Some(op) = Chunked::of(guid) else {
+        return p;
+    };
+    p.spec.validate = match op {
+        Prep => |a, s, g| chunked::<R>(Prep, a, s, g),
+        Index => |a, s, g| chunked::<R>(Index, a, s, g),
+        Score => {
+            p.space = score_space(chunks, R);
+            |a, s, g| chunked::<R>(Score, a, s, g)
+        }
+        Select => |a, s, g| chunked::<R>(Select, a, s, g),
+        Gather => |a, s, g| chunked::<R>(Gather, a, s, g),
+    };
+    p
+}
+
+/// The pinned program of a sequence node in a step of `rows` packed rows
+/// over `max_ctx` positions. One chunk is exactly [`contract`]. More chunks
+/// keep every object, pin and scalar word and widen the cache-shaped views.
+// TODO(rusty-bends-overhaul): Only whole chunks within the selection
+// kernel's block range have a contract.
+pub(super) fn contract_ctx(guid: &str, rows: u64, max_ctx: u64) -> Option<Program> {
+    let chunks = u32::try_from(max_ctx / u64::from(CHUNK)).ok()?;
+    if !max_ctx.is_multiple_of(u64::from(CHUNK)) || !(1..=MAX_CHUNKS).contains(&chunks) {
+        return None;
+    }
+    let p = contract(guid, rows)?;
+    if chunks == 1 {
+        return Some(p);
+    }
+    Some(match rows {
+        1 => extend::<1>(guid, chunks, p),
+        2 => extend::<2>(guid, chunks, p),
+        4 => extend::<4>(guid, chunks, p),
+        8 => extend::<8>(guid, chunks, p),
+        32 => extend::<32>(guid, chunks, p),
+        64 => extend::<64>(guid, chunks, p),
+        _ => return None,
+    })
 }
 
 #[cfg(test)]

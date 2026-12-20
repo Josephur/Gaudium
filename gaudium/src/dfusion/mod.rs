@@ -3,11 +3,14 @@ mod adapter;
 mod checkpoint;
 mod config;
 mod curriculum;
+mod direct;
 mod evaluation;
 mod model;
 mod power;
 mod runtime;
 pub(crate) mod stream;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) use runtime::BatchTeacher;
 pub(crate) use runtime::Foreground;
 pub use runtime::{admit, check_seed, Runtime};
 pub use stream::Tap;
@@ -15,6 +18,23 @@ pub use stream::Tap;
 pub use checkpoint::{export, inspect};
 pub use config::{Arguments, Modes, Options};
 pub use model::Backend;
+
+/// Information shared by admission, label collection and generation.
+/// Media prompts may contain placeholders and never produce prompt labels.
+#[derive(Clone, Copy, Debug)]
+pub struct Request<'a> {
+    pub category: Option<&'a str>,
+    pub media: bool,
+}
+
+impl<'a> Request<'a> {
+    pub fn text(category: Option<&'a str>) -> Self {
+        Self {
+            category,
+            media: false,
+        }
+    }
+}
 
 /// Keep an unconfigured engine on its normal generation path.
 pub fn generate(
@@ -26,8 +46,30 @@ pub fn generate(
     cancel: Option<&std::sync::atomic::AtomicBool>,
     emit: &mut dyn FnMut(i32),
 ) -> Result<crate::engine::GenReport, String> {
+    generate_request(
+        runtime,
+        engine,
+        ids,
+        params,
+        Request::text(label),
+        cancel,
+        emit,
+    )
+}
+
+/// Media requests can contribute verified replies only. Their prompts
+/// can contain placeholders and never become text training examples.
+pub fn generate_request(
+    runtime: Option<&Runtime>,
+    engine: &mut dyn crate::engine::GenEngine,
+    ids: &[i32],
+    params: &crate::engine::GenParams,
+    request: Request<'_>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    emit: &mut dyn FnMut(i32),
+) -> Result<crate::engine::GenReport, String> {
     match runtime {
-        Some(r) => r.generate(engine, ids, params, label, cancel, emit),
+        Some(r) => r.generate_request(engine, ids, params, request, cancel, emit),
         None => engine.generate_cancellable(ids, params, cancel, emit),
     }
 }

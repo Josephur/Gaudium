@@ -12,8 +12,12 @@ fn valid_id(id: i32) -> bool {
 }
 
 // TODO(rusty-bends-overhaul): Prompt, forced and predicted IDs are in the
-// embedding table. Cursor 4096 and out-of-range IDs never reach device code.
+// embedding table. The configured cursor limit and invalid IDs never reach device code.
 pub(in crate::engine::qwen4::direct) fn admit(prompt: &[i32], p: &GenParams) -> Reply<SequenceBudget> {
+    admit_at(prompt, p, KV_CHUNK)
+}
+
+pub(in crate::engine::qwen4::direct) fn admit_at(prompt: &[i32], p: &GenParams, limit: u64) -> Reply<SequenceBudget> {
     if prompt.is_empty()
         || !prompt
             .iter()
@@ -30,7 +34,7 @@ pub(in crate::engine::qwen4::direct) fn admit(prompt: &[i32], p: &GenParams) -> 
         return Err("direct Qwen4 supports BF16 K=0 text without steering or ghost drafts".into());
     }
     super::validate_sampler(p)?;
-    SequenceBudget::admit(prompt.len() as u64, Some(p.max_new), KV_CHUNK)
+    SequenceBudget::admit(prompt.len() as u64, Some(p.max_new), limit)
         .map_err(|e| format!("direct Qwen4 sequence budget: {e:?}"))
 }
 

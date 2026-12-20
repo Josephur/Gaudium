@@ -710,6 +710,30 @@ fn every_live_engine_wires_mem_report_into_load() {
             "live engine `{module}` ({}) does not log the itemised MemReport at load",
             src_path.display()
         );
+        // A routed batch worker checks the child's actual ledger against
+        // its plan. Only the device opener may publish that plan. Check
+        // both ends so the service cannot mask a missing child report.
+        let publisher = match module.as_str() {
+            "qwen3/direct/batch_worker" => Some(("qwen3/direct/batch.rs", "Q3BatchLaneServer::open_with_parent")),
+            "qwen4/direct/batch_worker" => Some(("qwen4/direct/multi/batch.rs", "Q4BatchLaneServer::open_with_parent")),
+            "muse_glimmer/direct/worker" => {
+                assert!(src.contains("super::engine::load_owner("));
+                let single = fs::read_to_string(engine_dir.join("muse_glimmer/direct/engine.rs")).unwrap();
+                assert!(single.contains("mem_report.publish_live(&live)"));
+                Some(("muse_glimmer/direct/batch.rs", "BatchLaneServer::load_with_parent"))
+            }
+            _ => None,
+        };
+        if let Some((batch, open)) = publisher {
+            assert!(src.contains(open), "{module} must open its batch owner");
+            assert!(src.contains("proxy.ledger == mem_report.totals()"), "{module} ledger unchecked");
+            let batch = fs::read_to_string(engine_dir.join(batch)).unwrap();
+            assert!(batch.contains("direct_owner::Owner::open("), "{module} must report in the opener");
+            let owner = fs::read_to_string(engine_dir.join("direct_owner.rs")).unwrap();
+            assert!(owner.contains("LiveReporter::for_active_device("));
+            assert!(owner.contains("report.publish_live(&live)"));
+            continue;
+        }
         assert!(
             src.contains("publish_live(")
                 || (src.contains("set_hbm_detail(")

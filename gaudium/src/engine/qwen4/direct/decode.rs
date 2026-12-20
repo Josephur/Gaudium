@@ -21,6 +21,7 @@ use crate::{
     model_spec::ModelSpec,
     safetensors::SafetensorsStore,
     synapse::profiler::ProfileWindow,
+    vision::{PreparedImage, VisionSpec, VisionReport},
 };
 use g2cf_exec::{
     arena::{Arena, SRAM_BYTES},
@@ -82,12 +83,14 @@ pub fn validate_sampler(p: &GenParams) -> Reply<()> {
 
 enum Event {
     Token(i32),
+    Vision(VisionReport),
     Complete(Box<GenReport>),
     Rejected(String),
 }
 
 struct Request {
     prompt: Vec<i32>,
+    images: Vec<PreparedImage>,
     params: GenParams,
     cancel: Arc<AtomicBool>,
     reply: SyncSender<Reply<Event>>,
@@ -112,6 +115,7 @@ impl Request {
 }
 
 struct Load {
+    vision: Option<(VisionSpec, u64)>,
     remote: Option<Arc<super::worker::Remote>>,
     taps: Option<DirectPlan>,
     prefix_slots: u64,
@@ -130,9 +134,14 @@ struct Load {
 }
 
 struct Engine {
+    vision: Option<VisionSpec>,
+    image_limits: (u64, u64),
+    pending: Vec<PreparedImage>,
+    last_vision: Option<VisionReport>,
     remote: bool,
     tapped: bool,
-    draft_k: Option<usize>,
+    draft: Option<crate::engine::qwen3::spec::readout::SpecInfo>,
+    max_ctx: u64,
     stats: cache::Stats,
     spec: ModelSpec,
     ledger: Ledger,
@@ -215,29 +224,45 @@ pub(super) fn load_with_transport(
             return Err("a readout capture needs a new file and the Direct token schedule".into());
         }
     }
-    if cfg.max_ctx != KV_CHUNK
+    if (cfg.max_ctx != KV_CHUNK && cfg.spec.is_none())
+        || !cfg.max_ctx.is_multiple_of(KV_CHUNK)
+        || !(KV_CHUNK..=1_048_576).contains(&cfg.max_ctx)
         || !cfg.live_patches.is_empty()
         || cfg.lanes != 1
         || !matches!(cfg.precision, WeightPrecision::Bf16 | WeightPrecision::Auto)
     {
-        return Err("--q4-direct requires BF16, one lane and context 4096".into());
+        return Err("--q4-direct needs BF16 and one lane. Use context 4096 or, with block verification, a multiple of 4096 up to 1048576".into());
     }
     let mut spec = crate::engine::model_spec(&cfg.model_dir)?;
     spec.moe_routed = true;
-    let taps = options.tap_plan(&spec, cfg.probes_file.as_deref(), nic.is_some())?;
+    let taps = options.tap_plan(&spec, cfg.probes_file.as_deref(), nic.is_some(), cfg.max_ctx)?;
     let tapped = taps.is_some();
     let draft = speculative::validate(
         cfg,
         options,
         readout.is_some() || resume.is_some() || (remote.is_none() && (nic.is_some() || tapped)),
     )?;
-    let draft_k = draft.as_ref().map(speculative::Config::max_k);
+    let info = draft.as_ref().map(speculative::Config::info);
+    let vision = if cfg.vision_max_patches > 0 {
+        if draft.is_none() || cfg.vision_device != crate::verified::VisDevice::VisHost {
+            return Err("Qwen4 Direct vision needs the block verifier and host vision".into());
+        }
+        let mut vs = VisionSpec::from_model_dir(&cfg.model_dir)?;
+        vs.gelu_bf16 = cfg.vision_gelu_bf16;
+        if vs.out_hidden != HIDDEN as u64 || vs.merge != 2 || vs.patch == 0
+            || spec.rotary_dim != 64 || vs.mrope_section.iter().sum::<u64>() != spec.rotary_dim / 2
+        {
+            return Err("incompatible Qwen4 Direct vision geometry".into());
+        }
+        Some(vs)
+    } else { None };
     crate::signals::register_direct()?;
     let (commands, rx) = mpsc::sync_channel(0);
     let (tx, started) = mpsc::sync_channel(1);
     let teardown = cfg.teardown_err.clone().unwrap_or_default();
     let stats = cache::Stats::default();
     let load = Load {
+        vision: vision.clone().map(|v| (v, cfg.vision_host_budget_bytes)),
         remote,
         taps,
         prefix_slots: cfg.prefix_slots,
@@ -274,8 +299,13 @@ pub(super) fn load_with_transport(
     };
     Ok(Box::new(Engine {
         remote: synchronous,
+        vision,
+        image_limits: (cfg.vision_max_patches, cfg.vision_max_tokens),
+        pending: Vec::new(),
+        last_vision: None,
         tapped,
-        draft_k,
+        draft: info,
+        max_ctx: cfg.max_ctx,
         stats,
         spec,
         ledger,
@@ -290,8 +320,11 @@ impl GenEngine for Engine {
     fn spec(&self) -> &ModelSpec {
         &self.spec
     }
+    fn spec_info(&self) -> Option<crate::engine::qwen3::spec::readout::SpecInfo> {
+        self.draft.clone()
+    }
     fn max_ctx(&self) -> u64 {
-        KV_CHUNK
+        self.max_ctx
     }
     fn hbm_bytes(&self) -> Ledger {
         self.ledger
@@ -308,6 +341,28 @@ impl GenEngine for Engine {
     fn is_poisoned(&self) -> bool {
         self.requests.is_none()
     }
+    fn vision_spec(&self) -> Option<&VisionSpec> {
+        self.vision.as_ref()
+    }
+    fn set_request_images(&mut self, images: Vec<PreparedImage>) -> Reply<()> {
+        self.pending.clear();
+        if !images.is_empty() {
+            let vs = self.vision.as_ref().ok_or("Qwen4 Direct vision is disabled")?;
+            let (max_patches, max_tokens) = self.image_limits;
+            let mut left = if max_tokens == 0 { self.max_ctx } else { max_tokens.min(self.max_ctx) } as usize;
+            for image in &images {
+                let n = super::worker::checked_image(vs, image, &mut left).map_err(|e| e.to_string())?;
+                if n != image.pixels.len() || image.n_patches() as u64 > max_patches {
+                    return Err("Direct image is incomplete or exceeds the patch budget".into());
+                }
+            }
+        }
+        self.pending = images;
+        Ok(())
+    }
+    fn last_vision_report(&self) -> Option<VisionReport> {
+        self.last_vision.clone()
+    }
     fn generate_cancellable(
         &mut self,
         prompt: &[i32],
@@ -315,8 +370,11 @@ impl GenEngine for Engine {
         cancel: Option<&AtomicBool>,
         on_token: &mut dyn FnMut(i32),
     ) -> Reply<GenReport> {
-        if let Some(k) = self.draft_k {
-            speculative::admit_for(prompt, params, k, self.remote)?;
+        self.last_vision = None;
+        let images = std::mem::take(&mut self.pending);
+        if let Some(info) = &self.draft {
+            let k = info.draft_k.first().copied().ok_or("empty Qwen4 verifier")?;
+            speculative::admit_for(prompt, params, k as usize, self.remote, self.max_ctx)?;
         } else {
             step::admit(prompt, params)?;
         }
@@ -340,6 +398,7 @@ impl GenEngine for Engine {
             .ok_or("closed direct engine")?
             .send(Request {
                 prompt: prompt.to_vec(),
+                images,
                 params: params.clone(),
                 cancel: stop.clone(),
                 reply,
@@ -364,6 +423,7 @@ impl GenEngine for Engine {
                         let _ = ack.send(());
                     }
                 }
+                Ok(Ok(Event::Vision(report))) => self.last_vision = Some(report),
                 Ok(Ok(Event::Complete(report))) => return Ok(*report),
                 Ok(Ok(Event::Rejected(e))) => return Err(e),
                 Ok(Err(e)) => {
@@ -432,7 +492,7 @@ fn allocation(plan: &DecodePlan, cache: cache::Layout, nic_bytes: u64) -> Result
 }
 
 impl super::Options {
-    fn tap_plan(self, spec: &ModelSpec, probes: Option<&Path>, profile: bool) -> Reply<Option<DirectPlan>> {
+    fn tap_plan(self, spec: &ModelSpec, probes: Option<&Path>, profile: bool, max_ctx: u64) -> Reply<Option<DirectPlan>> {
         let opt = crate::nic::options::get();
         if !opt.any() && !opt.observatory {
             return Ok(None);
@@ -440,12 +500,12 @@ impl super::Options {
         if !profile || self.schedule != Schedule::Token {
             return Err("Direct NIC taps require --q4-direct-nic and --q4-direct-plan token".into());
         }
-        DirectPlan::new(super::super::insight::tap_model(spec), KV_CHUNK, 1, probes)
+        DirectPlan::new(super::super::insight::tap_model(spec), max_ctx, 1, probes)
     }
 
     /// Validate the exact per-alias DFlash2 reservation before queue admission.
-    pub(crate) fn dflash_bytes(self, spec: &ModelSpec, cfg: &EngineConfig) -> Reply<u64> {
-        let taps = self.tap_plan(spec, cfg.probes_file.as_deref(), true)?;
+    pub(crate) fn dflash_bytes(self, spec: &ModelSpec, cfg: &EngineConfig, profile: bool) -> Reply<u64> {
+        let taps = self.tap_plan(spec, cfg.probes_file.as_deref(), profile, cfg.max_ctx)?;
         let (_, report) = dflash_plan(self, cfg, spec, taps.as_ref())?;
         report
             .totals()
@@ -456,7 +516,7 @@ impl super::Options {
 
     /// Check the same resident plan as the worker without opening a device.
     pub(crate) fn serving_bytes(self, spec: &ModelSpec, slots: u64, probes: Option<&Path>, profile: bool) -> Reply<u64> {
-        let taps = self.tap_plan(spec, probes, profile)?;
+        let taps = self.tap_plan(spec, probes, profile, KV_CHUNK)?;
         let report = self.serving_plan(spec, slots, taps.as_ref())?;
         // TODO(rusty-bends-overhaul): The five disjoint classes, including
         // page padding and SDK reservations, fit the reported capacity.
@@ -875,7 +935,12 @@ fn direct_launches_wait_for_token_delivery_and_observe_cancellation() {
     let mut engine = Engine {
         remote: false,
         tapped: false,
-        draft_k: None,
+        draft: None,
+        vision: None,
+        image_limits: (0,0),
+        pending: vec![],
+        last_vision: None,
+        max_ctx: KV_CHUNK,
         stats: cache::Stats::default(),
         spec: crate::engine::qwen4::tests::spec_35b(),
         ledger: [0; 5],
@@ -927,7 +992,12 @@ fn a_host_rejection_keeps_the_owner_but_a_device_failure_retires_it() {
     let mut engine = Engine {
         remote: false,
         tapped: false,
-        draft_k: None,
+        draft: None,
+        vision: None,
+        image_limits: (0,0),
+        pending: vec![],
+        last_vision: None,
+        max_ctx: KV_CHUNK,
         stats: cache::Stats::default(),
         spec: crate::engine::qwen4::tests::spec_35b(),
         ledger: [0; 5],

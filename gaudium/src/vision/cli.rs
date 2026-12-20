@@ -216,7 +216,13 @@ pub fn run_extra_requests(
             engine.set_request_images(imgs.to_vec())?;
         }
         engine.set_request_audio(audio.to_vec())?;
-        let r = crate::dfusion::generate(dfusion, engine, prompt_ids, params, None, Some(cancel), &mut |_| {})?;
+        let request = crate::dfusion::Request {
+            category: None,
+            media: images.is_some() || !audio.is_empty(),
+        };
+        let r = crate::dfusion::generate_request(
+            dfusion, engine, prompt_ids, params, request, Some(cancel), &mut |_| {},
+        )?;
         eprintln!("REPEAT{run} TOKENS: {:?}", r.generated_tokens);
         eprintln!("{}", timing_line(&format!("repeat {run}"), &r));
         if let Some(v) = engine.last_vision_report() {

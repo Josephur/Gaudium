@@ -74,6 +74,7 @@ test('the panel sends independent mode changes and hides training controls on ex
   function controls(state = {}, control = true) {
     const buttons = new Map();
     buttons.fields = new Map();
+    buttons.text = [];
     const info = { enabled: true, model: 'local', control, state: {
       backend: 'seed', modes: 'passive,idle', lock: 'fixed', phase: 'learning',
       goals: [{ category: 'code', target: 0.8, validated: 0.82, speedup: 1.5 }],
@@ -81,6 +82,7 @@ test('the panel sends independent mode changes and hides training controls on ex
     } };
     function visit(v) {
       if (Array.isArray(v)) return v.forEach(visit);
+      if (typeof v === 'string') return buttons.text.push(v);
       if (!v?.props) return;
       if (typeof v.type === 'function') return visit(v.type(v.props));
       if (v.type === 'button') buttons.set(v.props.children, v.props);
@@ -98,6 +100,13 @@ test('the panel sends independent mode changes and hides training controls on ex
   assert.equal(enabled.get('Roll back').disabled, false);
   assert.equal(controls({ rollback: true, rollback_rank_locked: true }).get('Roll back').disabled, true);
   assert.equal(enabled.get('Set goal').disabled, true);
+  const teacher = controls({ teacher_only: true, pending: true, active_rank: 8, width: 7 });
+  assert.ok(!teacher.has('Promote'));
+  assert.equal(teacher.get('Discard trial').disabled, false);
+  assert.equal(teacher.get('autonomous').disabled, false);
+  assert.match(teacher.text.join(''), /Seed training only · K=0/);
+  assert.match(teacher.text.join(''), /--parallel 1/);
+  assert.doesNotMatch(teacher.text.join(''), /live proposals|K=7 validation/);
   const editable = controls();
   const submit = editable.fields.get('form').onSubmit;
   const field = { valueAsNumber: 35.5, setCustomValidity(text) { this.hint = text; }, reportValidity() {} };

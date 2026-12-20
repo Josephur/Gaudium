@@ -6,10 +6,18 @@
 //! private Unix socket. Only token IDs and report scalars cross the boundary.
 //! The H6 coefficients travel as the child's stdout file descriptor, which
 //! supports the launcher's anonymous H6 memfd without copying it to disk.
+//!
+//! A one-lane child can run the block verifier (`fusion.rs`). The DFusion
+//! head and everything it has learned stay in the parent: the child sends
+//! fixed-size block frames, the parent answers them with the request's tap,
+//! and both ends check every block before they use it.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use super::batch::{BatchLaneServer, DirectLaneAdmit};
+use super::engine::{Engine, Host};
+use super::fusion::{self, Call, Mode, Pace, BLOCK};
 use crate::{
+    engine::qwen3::spec::{SpecConfig, SpecMethod},
     engine::{
         EngineConfig, FeedHead, GenEngine, GenParams, GenReport, LaneDone, LaneFeed, LaneJob,
         LaneOut, LaneSteps, LaneView,
@@ -19,7 +27,7 @@ use crate::{
 };
 use std::{
     fs::File,
-    io::{self, BufReader, BufWriter, Read, Write},
+    io::{self, BufRead, BufReader, BufWriter, Read, Write},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -27,13 +35,13 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 type Reply<T> = Result<T, String>;
 type Teardown = Arc<Mutex<Option<String>>>;
 
-const OPEN: u8 = 1;
+use crate::engine::direct_owner;
 const READY: u8 = 2;
 const GENERATE: u8 = 3;
 const TOKEN: u8 = 4;
@@ -45,7 +53,25 @@ const LANE_SESSION_START: u8 = 9;
 const LANE_STEP: u8 = 10;
 const LANE_STEP_RESULT: u8 = 11;
 const LANE_SESSION_END: u8 = 12;
-const VERSION: u64 = u64::from_le_bytes(*b"MGOWNER2");
+/// Parent to child, at any time during a one-lane request: stop at the next
+/// block or step boundary and report what was generated.
+const CANCEL: u8 = 13;
+/// Child to parent: the request failed, the worker is healthy.
+const REJECTED: u8 = 14;
+const F_ANCHOR: u8 = 15;
+const F_PROPOSE: u8 = 16;
+const F_COMMITTED: u8 = 17;
+const F_SEED_CHAIN: u8 = 18;
+const F_SEED_PROGRESS: u8 = 19;
+/// Parent to child: the block to verify, answering `F_PROPOSE` / `F_SEED_CHAIN`.
+const F_BLOCK: u8 = 20;
+/// Parent to child: the DFusion head refused the call.
+const F_FAIL: u8 = 21;
+const VERSION: u64 = u64::from_le_bytes(*b"MGOWNER4");
+/// Longest per-position acceptance list a report may carry.
+const MAX_ACCEPT_ROWS: usize = 64;
+/// Longest error text a DFusion refusal may carry.
+const MAX_FAIL_TEXT: usize = 1024;
 const H6_PATH: &str = "/proc/self/fd/1";
 
 fn bad(why: &str) -> io::Error {
@@ -125,10 +151,183 @@ impl Link {
         Ok(self.word::<1>()?[0])
     }
 
+    /// The next frame's tag, or `None` when none arrived within `timeout`.
+    /// Only the wait is timed: a frame's body is always read without one.
+    fn wait_code(&mut self, timeout: Duration) -> io::Result<Option<u8>> {
+        if self.read.buffer().is_empty() {
+            self.read.get_ref().set_read_timeout(Some(timeout))?;
+            let filled = self.read.fill_buf().map(|b| b.len());
+            self.read.get_ref().set_read_timeout(None)?;
+            match filled {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(_) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    return Ok(None)
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.code().map(Some)
+    }
+
+    /// The tag of a frame the peer already sent, without waiting and without
+    /// consuming it. `Err`: the peer closed the link.
+    fn peek_code(&mut self) -> io::Result<Option<u8>> {
+        if self.read.buffer().is_empty() {
+            // The flag is on the socket both halves share; this thread is
+            // the only user of either and restores it before any write.
+            self.read.get_ref().set_nonblocking(true)?;
+            let filled = self.read.fill_buf().map(|b| b.len());
+            self.read.get_ref().set_nonblocking(false)?;
+            match filled {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(_) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    return Ok(None)
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(self.read.buffer().first().copied())
+    }
+
+    fn send_block(&mut self, ids: &[i32; BLOCK]) -> io::Result<()> {
+        for &id in ids {
+            self.send_i32(id)?;
+        }
+        Ok(())
+    }
+
+    fn recv_block(&mut self) -> io::Result<[i32; BLOCK]> {
+        let mut ids = [0i32; BLOCK];
+        for id in &mut ids {
+            *id = self.recv_i32()?;
+        }
+        Ok(ids)
+    }
+
+    /// One DFusion call as a fixed-size frame.
+    fn send_call(&mut self, call: &Call) -> io::Result<()> {
+        match *call {
+            Call::Anchor => self.tag(F_ANCHOR),
+            Call::Propose { ids, step } => {
+                self.tag(F_PROPOSE)?;
+                self.send_u64(step)?;
+                self.send_block(&ids)
+            }
+            Call::Committed {
+                emitted,
+                drafted,
+                accepted,
+            } => {
+                self.tag(F_COMMITTED)?;
+                for n in [emitted, drafted, accepted] {
+                    self.send_u32(n as u32)?;
+                }
+                Ok(())
+            }
+            Call::SeedChain => self.tag(F_SEED_CHAIN),
+            Call::SeedProgress { proposed, accepted } => {
+                self.tag(F_SEED_PROGRESS)?;
+                self.send_u32(proposed as u32)?;
+                self.send_u32(accepted as u32)
+            }
+        }
+    }
+
+    // TODO(rusty-bends-overhaul): a call frame's counts never exceed one block.
+    fn recv_call(&mut self, code: u8) -> io::Result<Call> {
+        let count = |link: &mut Self| -> io::Result<usize> {
+            let n = link.recv_u32()? as usize;
+            if n > BLOCK {
+                return Err(bad("DFusion frame count exceeds a block"));
+            }
+            Ok(n)
+        };
+        Ok(match code {
+            F_ANCHOR => Call::Anchor,
+            F_PROPOSE => {
+                let step = self.recv_u64()?;
+                Call::Propose {
+                    ids: self.recv_block()?,
+                    step,
+                }
+            }
+            F_COMMITTED => Call::Committed {
+                emitted: count(self)?,
+                drafted: count(self)?,
+                accepted: count(self)?,
+            },
+            F_SEED_CHAIN => Call::SeedChain,
+            F_SEED_PROGRESS => Call::SeedProgress {
+                proposed: count(self)?,
+                accepted: count(self)?,
+            },
+            _ => return Err(bad("unknown DFusion frame")),
+        })
+    }
+
+    /// The per-request controls of a one-lane request, after its sampling
+    /// parameters: the `K = 0` opt-out, the width pins and the tap's pacing.
+    fn send_controls(&mut self, p: &GenParams, pace: Option<Pace>) -> io::Result<()> {
+        self.tag(u8::from(p.non_speculative))?;
+        self.send_u64(p.spec_k.unwrap_or(u64::MAX))?;
+        self.send_u64(p.force_draft_k.unwrap_or(u64::MAX))?;
+        match pace {
+            Some(pace) => {
+                self.tag(1)?;
+                self.send_u32(pace.stride)?;
+                self.tag(u8::from(pace.active))?;
+                self.send_u32(pace.limit)
+            }
+            None => self.tag(0),
+        }
+    }
+
+    fn recv_controls(&mut self, p: &mut GenParams) -> io::Result<Option<Pace>> {
+        let flag = |b: u8| match b {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(bad("invalid worker flag")),
+        };
+        let pin = |v: u64| (v != u64::MAX).then_some(v);
+        p.non_speculative = flag(self.code()?)?;
+        p.spec_k = pin(self.recv_u64()?);
+        p.force_draft_k = pin(self.recv_u64()?);
+        if !flag(self.code()?)? {
+            return Ok(None);
+        }
+        let stride = self.recv_u32()?;
+        let active = flag(self.code()?)?;
+        let limit = self.recv_u32()?;
+        if limit > 1_000_000 {
+            return Err(bad("invalid DFusion overhead limit"));
+        }
+        Ok(Some(Pace {
+            stride,
+            active,
+            limit,
+        }))
+    }
+
     fn send_params(&mut self, p: &GenParams) -> io::Result<()> {
         self.send_u64(p.max_new)?;
         self.send_f32(p.temperature)?;
         self.send_f32(p.top_p)?;
+        self.send_f32(p.min_p)?;
+        self.tag(u8::from(p.coupled) | (u8::from(p.draft_trunc) << 1))?;
         self.send_u64(p.top_k)?;
         self.send_u64(p.seed)?;
         self.tag(u8::from(p.stop_on_eos))?;
@@ -152,6 +351,11 @@ impl Link {
         let max_new = self.recv_u64()?;
         let temperature = self.recv_f32()?;
         let top_p = self.recv_f32()?;
+        let min_p = self.recv_f32()?;
+        let sampling = self.code()?;
+        if sampling > 3 {
+            return Err(bad("unknown sampler flags"));
+        }
         let top_k = self.recv_u64()?;
         let seed = self.recv_u64()?;
         let stop_on_eos = self.code()? != 0;
@@ -174,6 +378,9 @@ impl Link {
         params.max_new = max_new;
         params.temperature = temperature;
         params.top_p = top_p;
+        params.min_p = min_p;
+        params.coupled = sampling & 1 != 0;
+        params.draft_trunc = sampling & 2 != 0;
         params.top_k = top_k;
         params.seed = seed;
         params.stop_on_eos = stop_on_eos;
@@ -200,6 +407,13 @@ impl Link {
         self.send_u64(report.launches)?;
         self.send_f64(report.tokens_per_launch)?;
         self.send_text(&report.method)?;
+        self.send_u64(report.drafted)?;
+        self.send_u64(report.draft_accepted)?;
+        let rows = report.accept_per_pos.len().min(MAX_ACCEPT_ROWS);
+        self.send_u64(rows as u64)?;
+        for &rate in &report.accept_per_pos[..rows] {
+            self.send_f64(rate)?;
+        }
         Ok(())
     }
 
@@ -232,6 +446,15 @@ impl Link {
         report.launches = self.recv_u64()?;
         report.tokens_per_launch = self.recv_f64()?;
         report.method = self.recv_text()?;
+        report.drafted = self.recv_u64()?;
+        report.draft_accepted = self.recv_u64()?;
+        let rows = self.recv_u64()? as usize;
+        if rows > MAX_ACCEPT_ROWS || report.draft_accepted > report.drafted {
+            return Err(bad("worker acceptance report out of range"));
+        }
+        report.accept_per_pos = (0..rows)
+            .map(|_| self.recv_f64())
+            .collect::<io::Result<_>>()?;
         Ok(report)
     }
 }
@@ -245,61 +468,85 @@ struct Proxy {
     child: Child,
     spec: ModelSpec,
     vision_spec: Option<VisionSpec>,
+    limits: super::engine::ImageLimits,
     pending_images: Vec<PreparedImage>,
     max_ctx: u64,
     lanes: usize,
+    /// The block verifier the child loaded (one lane only).
+    mode: Mode,
     ledger: [u64; 5],
     teardown: Teardown,
     broken: bool,
 }
 
+/// Start the worker `cfg` describes. One lane may carry `cfg.spec`: the
+/// DFlash2 assistant drafter (`SpecMethod::DFlash2`) or the block verifier
+/// of a DFusion seed (`SpecMethod::DFusion`), both at `draft_k = [15]`.
 pub fn start(cfg: &EngineConfig, h6: &Path) -> Reply<Box<dyn GenEngine>> {
+    start_with_grant(cfg, h6, None)
+}
+
+pub(crate) fn start_with_grant(
+    cfg: &EngineConfig,
+    h6: &Path,
+    grant: direct_owner::Grant<'_>,
+) -> Reply<Box<dyn GenEngine>> {
     let spec = super::descriptor(cfg)?;
     let lanes = cfg.lanes.max(1);
+    let (mode, draft_dir) = super::engine::mode_of(cfg)?;
     let (mem_report, planned_total): (crate::engine::mem_report::MemReport, u64) = if lanes > 1 {
         super::batch::plan_report_batch(lanes as u32, cfg.max_ctx as u32)?
     } else {
-        super::engine::plan_report()?
+        super::engine::plan_report_for(mode.has_drafter())?
     };
     if !mem_report.matches_plan(planned_total) {
         return Err("Muse Glimmer Direct memory plan does not match its layout total".into());
     }
     mem_report.log_plan();
-    mem_report.publish_live(&crate::live_report::LiveReporter::for_active_device(&cfg.model_dir));
+    // Only the worker that actually owns the card publishes live progress.
     let h6_file = File::open(h6).map_err(|e| format!("open Direct H6: {e}"))?;
     let (parent, socket) = UnixStream::pair().map_err(|e| e.to_string())?;
     let link = Link::new(parent).map_err(|e| e.to_string())?;
-    let child = Command::new("/proc/self/exe")
+    let mut cmd = Command::new("/proc/self/exe");
+    direct_owner::stock_environment(&mut cmd)?;
+    let open = direct_owner::configure(&mut cmd, grant)?;
+    let child = cmd
         .arg("--mg-direct-worker")
         .stdin(Stdio::from(std::os::unix::io::OwnedFd::from(socket)))
         .stdout(Stdio::from(h6_file))
         .spawn()
         .map_err(|e| format!("spawn Muse Glimmer Direct worker: {e}"))?;
+    drop(cmd);
     let teardown: Teardown = cfg.teardown_err.clone().unwrap_or_default();
-    let vision_spec = if lanes == 1 {
-        super::super::vision::vision_spec(&spec)
-    } else {
-        None
-    };
+    let vision_spec = super::engine::image_spec(cfg, &spec);
     let mut proxy = Proxy {
         link,
         child,
         spec: spec.clone(),
+        limits: super::engine::ImageLimits::new(cfg, vision_spec.as_ref()),
         vision_spec,
         pending_images: Vec::new(),
         max_ctx: cfg.max_ctx,
         lanes: lanes as usize,
+        mode,
         ledger: [0; 5],
         teardown,
         broken: false,
     };
     let init = (|| -> io::Result<Reply<()>> {
-        proxy.link.tag(OPEN)?;
+        proxy.link.tag(open)?;
         proxy.link.send_u64(VERSION)?;
         proxy.link.send_path(&cfg.model_dir)?;
         proxy.link.send_path(&cfg.kernels_dir)?;
         proxy.link.send_u64(cfg.max_ctx)?;
         proxy.link.send_u64(lanes)?;
+        proxy.link.send_u64(cfg.vision_max_patches)?;
+        proxy.link.send_u64(cfg.vision_max_tokens)?;
+        proxy.link.tag(mode.code())?;
+        match &draft_dir {
+            Some(dir) => proxy.link.send_path(dir)?,
+            None => proxy.link.send_text("")?,
+        }
         proxy.link.flush()?;
         match proxy.link.code()? {
             READY => {
@@ -309,6 +556,13 @@ pub fn start(cfg: &EngineConfig, h6: &Path) -> Reply<Box<dyn GenEngine>> {
                 if proxy.link.recv_u64()? != VERSION {
                     return Ok(Err("incompatible Muse Glimmer Direct worker".into()));
                 }
+                // The child states what it loaded: never drive a block
+                // verifier the worker did not prepare.
+                if Mode::from_code(proxy.link.code()?) != Some(mode) {
+                    return Ok(Err(
+                        "Muse Glimmer Direct worker loaded a different block verifier".into(),
+                    ));
+                }
                 Ok(Ok(()))
             }
             ERROR => Ok(Err(proxy.link.recv_text()?)),
@@ -316,31 +570,24 @@ pub fn start(cfg: &EngineConfig, h6: &Path) -> Reply<Box<dyn GenEngine>> {
         }
     })();
     match init {
-        Ok(Ok(())) => Ok(Box::new(proxy)),
-        Ok(Err(e)) => {
-            let _ = proxy.child.kill();
-            Err(e)
-        }
-        Err(e) => {
-            let _ = proxy.child.kill();
-            Err(format!("start Muse Glimmer Direct worker: {e}"))
-        }
+        Ok(Ok(())) if proxy.ledger == mem_report.totals() => Ok(Box::new(proxy)),
+        Ok(Ok(())) => Err("Direct worker memory ledger differs from its plan".into()),
+        Ok(Err(e)) => Err(e),
+        Err(e) => Err(format!("start Muse Glimmer Direct worker: {e}")),
     }
 }
 
 impl Drop for Proxy {
     fn drop(&mut self) {
+        // A request left running by a broken link stops at its next boundary
+        // (an idle one-lane child skips the stale cancel), so the child can
+        // drain and close its device instead of being killed mid-launch.
+        if self.lanes == 1 {
+            let _ = self.link.tag(CANCEL);
+        }
         let _ = self.link.tag(CLOSE);
         let _ = self.link.flush();
-        for _ in 0..100 {
-            match self.child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-                Err(_) => return,
-            }
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        direct_owner::finish_child(&mut self.child, self.link.read.get_ref(), &self.teardown);
     }
 }
 
@@ -355,7 +602,11 @@ fn publish_views(
         .enumerate()
         .map(|(i, slot)| match slot {
             Some(job) => LaneView {
-                state: if generated[i] > 0 { "decode" } else { "prefill" },
+                state: if generated[i] > 0 {
+                    "decode"
+                } else {
+                    "prefill"
+                },
                 job: Some(job.id),
                 prompt_tokens: prompt_lens[i],
                 generated: generated[i],
@@ -384,17 +635,181 @@ fn fail_active(active: &mut [Option<LaneJob>], err: &str) {
     }
 }
 
+/// How the child ended a one-lane request.
+#[derive(Debug)]
+enum Ended {
+    Done(Box<GenReport>),
+    /// The request failed; the worker is healthy.
+    Rejected(String),
+    /// The worker reported a fatal error and is leaving.
+    Failed(String),
+}
+
+/// Parent side of one one-lane request: deliver its tokens, forward a
+/// cancel once, and answer the child's DFusion frames with the request's own
+/// tap. The learned head never leaves this process.
+// TODO(rusty-bends-overhaul): a child frame reaches the tap only when the request
+// carries one and the loaded verifier can send that frame; steps strictly increase.
+fn drive(
+    link: &mut Link,
+    tap: Option<&crate::dfusion::Tap>,
+    mode: Mode,
+    cancel: Option<&AtomicBool>,
+    on_token: &mut dyn FnMut(i32),
+) -> io::Result<Ended> {
+    let mut generated: Vec<i32> = Vec::new();
+    let mut cancel_sent = false;
+    let mut host_err: Option<String> = None;
+    let mut last_step: Option<u64> = None;
+    loop {
+        if !cancel_sent && (host_err.is_some() || cancel.is_some_and(|c| c.load(Ordering::Relaxed)))
+        {
+            link.tag(CANCEL)?;
+            link.flush()?;
+            cancel_sent = true;
+        }
+        let Some(code) = link.wait_code(Duration::from_millis(20))? else {
+            continue;
+        };
+        match code {
+            TOKEN => {
+                let id = link.recv_i32()?;
+                if !fusion::token_ok(id) {
+                    return Err(bad("worker token outside the vocabulary"));
+                }
+                generated.push(id);
+                on_token(id);
+            }
+            F_ANCHOR | F_PROPOSE | F_COMMITTED | F_SEED_CHAIN | F_SEED_PROGRESS => {
+                let call = link.recv_call(code)?;
+                let expected = match call {
+                    Call::SeedChain | Call::SeedProgress { .. } => mode == Mode::Seed,
+                    Call::Anchor | Call::Propose { .. } | Call::Committed { .. } => {
+                        mode == Mode::Assistant
+                    }
+                };
+                let tap = tap
+                    .filter(|_| expected)
+                    .ok_or_else(|| bad("unsolicited DFusion frame from the worker"))?;
+                if let Call::Propose { step, .. } = call {
+                    if last_step.is_some_and(|last| step <= last) {
+                        return Err(bad("DFusion steps out of order"));
+                    }
+                    last_step = Some(step);
+                }
+                let served = match &host_err {
+                    Some(_) => Err("the DFusion host already failed this request".to_string()),
+                    None => fusion::serve_tap(tap, call, &generated),
+                };
+                if call.answers() {
+                    match served {
+                        Ok(Some(block)) => {
+                            link.tag(F_BLOCK)?;
+                            link.send_block(&block)?;
+                        }
+                        Ok(None) => {
+                            link.tag(F_FAIL)?;
+                            link.send_text("the DFusion host returned no block")?;
+                        }
+                        Err(e) => {
+                            link.tag(F_FAIL)?;
+                            link.send_text(clip(&e, MAX_FAIL_TEXT))?;
+                        }
+                    }
+                    link.flush()?;
+                } else if let Err(e) = served {
+                    // No answer frame: cancel the request and fail it at its end.
+                    host_err.get_or_insert(e);
+                }
+            }
+            DONE => {
+                let report = link.recv_report(Some(generated))?;
+                return Ok(match host_err {
+                    Some(e) => Ended::Rejected(format!("Muse Glimmer DFusion: {e}")),
+                    None => Ended::Done(Box::new(report)),
+                });
+            }
+            REJECTED => return Ok(Ended::Rejected(link.recv_text()?)),
+            ERROR => return Ok(Ended::Failed(link.recv_text()?)),
+            _ => return Err(bad("unexpected Muse Glimmer Direct worker frame")),
+        }
+    }
+}
+
+/// `text` cut to at most `max` bytes on a character boundary.
+fn clip(text: &str, max: usize) -> &str {
+    let mut end = text.len().min(max);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+impl Proxy {
+    fn generate_one_lane(
+        &mut self,
+        prompt: &[i32],
+        p: &GenParams,
+        cancel: Option<&AtomicBool>,
+        on_token: &mut dyn FnMut(i32),
+    ) -> Reply<GenReport> {
+        let images = std::mem::take(&mut self.pending_images);
+        super::sample::Choice::new(p)?;
+        let pace = p.dfusion.as_ref().map(Pace::of);
+        let mode = self.mode;
+        let link = &mut self.link;
+        let run = (|| -> io::Result<Ended> {
+            link.tag(SET_IMAGES)?;
+            link.send_u64(images.len() as u64)?;
+            for img in &images {
+                link.send_u64(img.grid_h as u64)?;
+                link.send_u64(img.grid_w as u64)?;
+                link.send_u64(img.row_len as u64)?;
+                link.send_u64(img.merge as u64)?;
+                link.send_u64(img.width as u64)?;
+                link.send_u64(img.height as u64)?;
+                link.send_u64(img.pixels.len() as u64)?;
+                let bytes: Vec<u8> = img.pixels.iter().flat_map(|v| v.to_le_bytes()).collect();
+                link.write.write_all(&bytes)?;
+            }
+            link.tag(GENERATE)?;
+            link.send_u64(prompt.len() as u64)?;
+            for &t in prompt {
+                link.send_i32(t)?;
+            }
+            link.send_params(p)?;
+            link.send_controls(p, pace)?;
+            link.flush()?;
+            drive(link, p.dfusion.as_ref(), mode, cancel, on_token)
+        })();
+        match run {
+            Ok(Ended::Done(report)) => Ok(*report),
+            Ok(Ended::Rejected(e)) => Err(e),
+            Ok(Ended::Failed(e)) => {
+                self.broken = true;
+                Err(e)
+            }
+            Err(e) => {
+                self.broken = true;
+                Err(format!("Muse Glimmer Direct worker link: {e}"))
+            }
+        }
+    }
+}
+
 impl GenEngine for Proxy {
     fn spec(&self) -> &ModelSpec {
         &self.spec
+    }
+    fn spec_info(&self) -> Option<crate::engine::qwen3::spec::readout::SpecInfo> {
+        self.mode.info()
     }
     fn vision_spec(&self) -> Option<&VisionSpec> {
         self.vision_spec.as_ref()
     }
     fn set_request_images(&mut self, images: Vec<PreparedImage>) -> Reply<()> {
-        if self.vision_spec.is_none() && !images.is_empty() {
-            return Err("this Muse Glimmer Direct configuration has no vision tower".into());
-        }
+        self.pending_images.clear();
+        self.limits.validate(self.vision_spec.as_ref(), &images)?;
         self.pending_images = images;
         Ok(())
     }
@@ -423,23 +838,10 @@ impl GenEngine for Proxy {
         if self.broken {
             return Err("closed Muse Glimmer Direct worker".into());
         }
+        if self.lanes == 1 {
+            return self.generate_one_lane(prompt, p, cancel, on_token);
+        }
         let run = (|| -> io::Result<Reply<GenReport>> {
-            let images = std::mem::take(&mut self.pending_images);
-            if self.lanes == 1 {
-                self.link.tag(SET_IMAGES)?;
-                self.link.send_u64(images.len() as u64)?;
-                for img in &images {
-                    self.link.send_u64(img.grid_h as u64)?;
-                    self.link.send_u64(img.grid_w as u64)?;
-                    self.link.send_u64(img.row_len as u64)?;
-                    self.link.send_u64(img.merge as u64)?;
-                    self.link.send_u64(img.width as u64)?;
-                    self.link.send_u64(img.height as u64)?;
-                    self.link.send_u64(img.pixels.len() as u64)?;
-                    let bytes: Vec<u8> = img.pixels.iter().flat_map(|v| v.to_le_bytes()).collect();
-                    self.link.write.write_all(&bytes)?;
-                }
-            }
             self.link.tag(GENERATE)?;
             self.link.send_u64(prompt.len() as u64)?;
             for &t in prompt {
@@ -572,7 +974,10 @@ impl GenEngine for Proxy {
                                 })));
                                 continue;
                             }
-                            (job.out)(LaneOut::Started { lane: free_idx, steps: true });
+                            (job.out)(LaneOut::Started {
+                                lane: free_idx,
+                                steps: true,
+                            });
                             prompt_lens[free_idx] = job.prompt.len() as u64;
                             generated[free_idx] = 0;
                             lane_steps[free_idx] = LaneSteps::default();
@@ -626,7 +1031,11 @@ impl GenEngine for Proxy {
                 }
 
                 // Receive LANE_STEP_RESULT
-                match self.link.code().map_err(|e| format!("Direct worker lane step recv: {e}"))? {
+                match self
+                    .link
+                    .code()
+                    .map_err(|e| format!("Direct worker lane step recv: {e}"))?
+                {
                     LANE_STEP_RESULT => {
                         let n_toks = self.link.recv_u64().map_err(|e| e.to_string())? as usize;
                         for _ in 0..n_toks {
@@ -694,17 +1103,44 @@ pub fn serve_worker() -> Reply<()> {
 }
 
 fn serve(link: &mut Link) -> Reply<()> {
+    let parent =
+        direct_owner::parent(link.code().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let opened = (|| -> io::Result<Reply<(EngineConfig, PathBuf, u64)>> {
-        if link.code()? != OPEN || link.recv_u64()? != VERSION {
+        if link.recv_u64()? != VERSION {
             return Err(bad("bad Muse Glimmer Direct worker open frame"));
         }
         let model_dir = PathBuf::from(link.recv_text()?);
         let kernels_dir = PathBuf::from(link.recv_text()?);
         let max_ctx = link.recv_u64()?;
         let lanes = link.recv_u64()?.max(1);
+        let patches = link.recv_u64()?;
+        let tokens = link.recv_u64()?;
+        let mode = Mode::from_code(link.code()?)
+            .ok_or_else(|| bad("unknown Muse Glimmer Direct block verifier"))?;
+        let draft_dir = link.recv_text()?;
         let mut cfg = EngineConfig::new(model_dir, kernels_dir);
         cfg.max_ctx = max_ctx;
         cfg.lanes = lanes;
+        cfg.vision_max_patches = patches;
+        cfg.vision_max_tokens = tokens;
+        cfg.spec = match (mode, draft_dir.is_empty()) {
+            (Mode::Plain, true) => None,
+            (Mode::Seed, true) if lanes == 1 => Some(SpecConfig {
+                method: SpecMethod::DFusion,
+                draft_k: vec![fusion::WIDTH],
+            }),
+            (Mode::Assistant, false) if lanes == 1 => Some(SpecConfig {
+                method: SpecMethod::DFlash2 {
+                    draft_model: PathBuf::from(draft_dir),
+                },
+                draft_k: vec![fusion::WIDTH],
+            }),
+            _ => {
+                return Ok(Err(
+                    "inconsistent Muse Glimmer Direct worker open frame".into()
+                ))
+            }
+        };
         Ok(Ok((cfg, PathBuf::from(H6_PATH), lanes)))
     })();
     let (cfg, h6, lanes) = match opened {
@@ -719,7 +1155,8 @@ fn serve(link: &mut Link) -> Reply<()> {
     };
 
     if lanes > 1 {
-        let mut batch_srv = match BatchLaneServer::load(&cfg, &h6, lanes as u32) {
+        let mut batch_srv = match BatchLaneServer::load_with_parent(&cfg, &h6, lanes as u32, parent)
+        {
             Ok(s) => s,
             Err(e) => {
                 let _ = link.tag(ERROR);
@@ -735,6 +1172,7 @@ fn serve(link: &mut Link) -> Reply<()> {
                 link.send_u64(n)?;
             }
             link.send_u64(VERSION)?;
+            link.tag(Mode::Plain.code())?;
             link.flush()
         })();
         if let Err(e) = ready {
@@ -770,11 +1208,12 @@ fn serve(link: &mut Link) -> Reply<()> {
                 }
             }
         }
-        let _ = batch_srv.close();
-        return Ok(());
+        return batch_srv
+            .close()
+            .map_err(|e| format!("Muse Glimmer batch close: {e}"));
     }
 
-    let mut engine = match super::load(&cfg, &h6) {
+    let mut engine = match super::engine::load_owner(&cfg, &h6, parent) {
         Ok(engine) => engine,
         Err(e) => {
             let _ = link.tag(ERROR);
@@ -784,12 +1223,14 @@ fn serve(link: &mut Link) -> Reply<()> {
         }
     };
     let ledger = engine.hbm_bytes();
+    let mode = engine.mode();
     let ready = (|| -> io::Result<()> {
         link.tag(READY)?;
         for n in ledger {
             link.send_u64(n)?;
         }
         link.send_u64(VERSION)?;
+        link.tag(mode.code())?;
         link.flush()
     })();
     if let Err(e) = ready {
@@ -802,8 +1243,10 @@ fn serve(link: &mut Link) -> Reply<()> {
         };
         match code {
             CLOSE => break,
+            // A cancel that arrived after its request had already ended.
+            CANCEL => continue,
             SET_IMAGES => {
-                if let Err(e) = serve_images(link, engine.as_mut()) {
+                if let Err(e) = serve_images(link, &mut engine) {
                     let _ = link.tag(ERROR);
                     let _ = link.send_text(&e);
                     let _ = link.flush();
@@ -811,7 +1254,7 @@ fn serve(link: &mut Link) -> Reply<()> {
                 }
             }
             GENERATE => {
-                if let Err(e) = serve_one(link, engine.as_mut()) {
+                if let Err(e) = serve_one(link, &mut engine) {
                     let _ = link.tag(ERROR);
                     let _ = link.send_text(&e);
                     let _ = link.flush();
@@ -821,13 +1264,20 @@ fn serve(link: &mut Link) -> Reply<()> {
             _ => return Err("unexpected Muse Glimmer Direct worker frame".into()),
         }
     }
+    let status = engine.teardown_status();
     drop(engine);
+    if let Some(err) = status.and_then(|s| s.lock().unwrap_or_else(|p| p.into_inner()).take()) {
+        return Err(err);
+    }
     Ok(())
 }
 
 fn serve_batch_session(link: &mut Link, srv: &mut BatchLaneServer) -> Reply<()> {
     loop {
-        match link.code().map_err(|e| format!("batch session read: {e}"))? {
+        match link
+            .code()
+            .map_err(|e| format!("batch session read: {e}"))?
+        {
             LANE_SESSION_END => {
                 srv.clear_all();
                 link.tag(DONE)
@@ -915,10 +1365,11 @@ fn serve_one_batch(link: &mut Link, srv: &mut BatchLaneServer) -> Reply<()> {
     }
 }
 
-fn serve_images(link: &mut Link, engine: &mut dyn GenEngine) -> Reply<()> {
+fn serve_images(link: &mut Link, engine: &mut Engine) -> Reply<()> {
     let frame = (|| -> io::Result<Reply<Vec<PreparedImage>>> {
         let n = link.recv_u64()? as usize;
-        if n > 64 {
+        let mut left = engine.limits.tokens;
+        if n > left {
             return Err(bad("worker image count too large"));
         }
         let mut images = Vec::with_capacity(n);
@@ -930,16 +1381,7 @@ fn serve_images(link: &mut Link, engine: &mut dyn GenEngine) -> Reply<()> {
             let width = link.recv_u64()? as usize;
             let height = link.recv_u64()? as usize;
             let npx = link.recv_u64()? as usize;
-            if npx > (1 << 28) {
-                return Err(bad("worker image too large"));
-            }
-            let mut bytes = vec![0u8; npx * 2];
-            link.read.read_exact(&mut bytes)?;
-            let pixels: Vec<u16> = bytes
-                .chunks_exact(2)
-                .map(|p| u16::from_le_bytes([p[0], p[1]]))
-                .collect();
-            images.push(PreparedImage {
+            let mut image = PreparedImage {
                 src_width: width,
                 src_height: height,
                 width,
@@ -948,8 +1390,25 @@ fn serve_images(link: &mut Link, engine: &mut dyn GenEngine) -> Reply<()> {
                 grid_w,
                 row_len,
                 merge,
-                pixels,
-            });
+                pixels: Vec::new(),
+            };
+            if npx
+                != engine
+                    .limits
+                    .size(engine.vision_spec(), &image, &mut left)?
+            {
+                return Err(bad("inconsistent worker image data"));
+            }
+            let mut bytes = vec![0u8; npx * 2];
+            link.read.read_exact(&mut bytes)?;
+            image.pixels = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes)
+                .collect();
+            images.push(image);
         }
         Ok(Ok(images))
     })();
@@ -961,8 +1420,80 @@ fn serve_images(link: &mut Link, engine: &mut dyn GenEngine) -> Reply<()> {
     engine.set_request_images(images)
 }
 
-fn serve_one(link: &mut Link, engine: &mut dyn GenEngine) -> Reply<()> {
-    let frame = (|| -> io::Result<Reply<(Vec<i32>, GenParams)>> {
+/// The child's side of one request: tokens and DFusion calls go to the
+/// parent over the link, and the parent's cancel is read from it.
+struct LinkHost<'a> {
+    link: &'a mut Link,
+    stop: bool,
+    /// The link failed or lost framing: the worker leaves after this request.
+    broken: Option<String>,
+    polled: Instant,
+}
+
+impl LinkHost<'_> {
+    fn fail(&mut self, why: String) {
+        self.stop = true;
+        self.broken.get_or_insert(why);
+    }
+}
+
+impl Host for LinkHost<'_> {
+    fn token(&mut self, id: i32) {
+        if let Err(e) = send_token(self.link, id) {
+            self.fail(format!("Muse Glimmer Direct worker token: {e}"));
+        }
+    }
+
+    fn cancelled(&mut self) -> bool {
+        // At most one poll every 2 ms: a burst of block tokens is not delayed.
+        if !self.stop && self.polled.elapsed() >= Duration::from_millis(2) {
+            self.polled = Instant::now();
+            match self.link.peek_code() {
+                Ok(None) => {}
+                Ok(Some(CANCEL)) => {
+                    self.link.read.consume(1);
+                    self.stop = true;
+                }
+                Ok(Some(_)) => {
+                    self.fail("unexpected frame during a Muse Glimmer Direct request".into())
+                }
+                Err(e) => self.fail(format!("Muse Glimmer Direct worker link: {e}")),
+            }
+        }
+        self.stop
+    }
+
+    // TODO(rusty-bends-overhaul): only a block frame answers a call; the owner checks
+    // its anchor and vocabulary again before the card sees it.
+    fn fusion(&mut self, call: Call, _generated: &[i32]) -> Reply<Option<[i32; BLOCK]>> {
+        let asked = (|| -> io::Result<Reply<Option<[i32; BLOCK]>>> {
+            self.link.send_call(&call)?;
+            if !call.answers() {
+                return Ok(Ok(None));
+            }
+            self.link.flush()?;
+            loop {
+                match self.link.code()? {
+                    CANCEL => self.stop = true,
+                    F_BLOCK => return Ok(Ok(Some(self.link.recv_block()?))),
+                    F_FAIL => return Ok(Err(self.link.recv_text()?)),
+                    _ => return Err(bad("unexpected answer to a DFusion frame")),
+                }
+            }
+        })();
+        match asked {
+            Ok(answer) => answer,
+            Err(e) => {
+                let why = format!("Muse Glimmer Direct DFusion link: {e}");
+                self.fail(why.clone());
+                Err(why)
+            }
+        }
+    }
+}
+
+fn serve_one(link: &mut Link, engine: &mut Engine) -> Reply<()> {
+    let frame = (|| -> io::Result<_> {
         let n = link.recv_u64()? as usize;
         if n > (1 << 21) {
             return Err(bad("worker prompt too long"));
@@ -971,20 +1502,22 @@ fn serve_one(link: &mut Link, engine: &mut dyn GenEngine) -> Reply<()> {
         for _ in 0..n {
             prompt.push(link.recv_i32()?);
         }
-        let params = link.recv_params()?;
-        Ok(Ok((prompt, params)))
+        let mut params = link.recv_params()?;
+        let pace = link.recv_controls(&mut params)?;
+        Ok((prompt, params, pace))
     })();
-    let (prompt, params) = match frame {
-        Ok(Ok(v)) => v,
-        Ok(Err(e)) => return Err(e),
-        Err(e) => return Err(format!("Muse Glimmer Direct worker request: {e}")),
+    let (prompt, params, pace) =
+        frame.map_err(|e| format!("Muse Glimmer Direct worker request: {e}"))?;
+    let mut host = LinkHost {
+        link: &mut *link,
+        stop: false,
+        broken: None,
+        polled: Instant::now(),
     };
-    let stop = Arc::new(AtomicBool::new(false));
-    let result = engine.generate_cancellable(&prompt, &params, Some(&stop), &mut |id| {
-        if send_token(link, id).is_err() {
-            stop.store(true, Ordering::Relaxed);
-        }
-    });
+    let result = engine.generate_with(&prompt, &params, pace, &mut host);
+    if let Some(why) = host.broken.take() {
+        return Err(why);
+    }
     match result {
         Ok(report) => {
             let done = (|| -> io::Result<()> {
@@ -994,7 +1527,17 @@ fn serve_one(link: &mut Link, engine: &mut dyn GenEngine) -> Reply<()> {
             })();
             done.map_err(|e| format!("Muse Glimmer Direct worker reply: {e}"))
         }
-        Err(e) => Err(e),
+        // The owner thread is gone or its device failed: leave.
+        Err(e) if engine.is_poisoned() => Err(e),
+        // Only this request failed (budget, width pin, DFusion head).
+        Err(e) => {
+            let rejected = (|| -> io::Result<()> {
+                link.tag(REJECTED)?;
+                link.send_text(clip(&e, 1 << 16))?;
+                link.flush()
+            })();
+            rejected.map_err(|e| format!("Muse Glimmer Direct worker reply: {e}"))
+        }
     }
 }
 
@@ -1002,4 +1545,406 @@ fn send_token(link: &mut Link, id: i32) -> io::Result<()> {
     link.tag(TOKEN)?;
     link.send_i32(id)?;
     link.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dfusion::Tap;
+    use std::thread;
+
+    #[test]
+    fn sampled_worker_preserves_target_distribution_and_verifier_metadata() {
+        let (mut w, mut r) = pair();
+        let p = GenParams {
+            temperature: 0.7,
+            seed: 386,
+            top_p: 0.9,
+            min_p: 0.17,
+            top_k: 23,
+            coupled: true,
+            draft_trunc: false,
+            ..GenParams::default()
+        };
+        w.send_params(&p).unwrap();
+        w.flush().unwrap();
+        let got = r.recv_params().unwrap();
+        assert_eq!(
+            (got.seed, got.top_k, got.top_p, got.min_p, got.temperature),
+            (p.seed, p.top_k, p.top_p, p.min_p, p.temperature)
+        );
+        assert!(got.coupled && !got.draft_trunc);
+        assert!(Mode::Plain.info().is_none());
+        let seed = Mode::Seed.info().unwrap();
+        assert!(seed.samples && seed.drafter_matrix.is_none());
+        assert_eq!(seed.draft_k, [15]);
+        assert_eq!(Mode::Assistant.info().unwrap().method, "dflash2");
+    }
+
+    fn pair() -> (Link, Link) {
+        let (a, b) = UnixStream::pair().unwrap();
+        (Link::new(a).unwrap(), Link::new(b).unwrap())
+    }
+
+    fn child_host(link: &mut Link) -> LinkHost<'_> {
+        LinkHost {
+            link,
+            stop: false,
+            broken: None,
+            polled: Instant::now(),
+        }
+    }
+
+    fn done(link: &mut Link, report: &GenReport) {
+        link.tag(DONE).unwrap();
+        link.send_report(report, false).unwrap();
+        link.flush().unwrap();
+    }
+
+    fn report_of(tokens: &[i32]) -> GenReport {
+        GenReport {
+            generated_tokens: tokens.to_vec(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn reports_carry_acceptance_counts_across_the_link() {
+        let (mut a, mut b) = pair();
+        let mut r = report_of(&[3, 4, 5]);
+        r.prompt_tokens = 9;
+        r.launches = 2;
+        r.drafted = 30;
+        r.draft_accepted = 17;
+        r.accept_per_pos = vec![1.0, 0.5, 0.25];
+        r.method = "Direct-SCAL BF16 greedy + DFusion seed (block 16)".into();
+        r.stopped_by_cancel = true;
+        a.send_report(&r, true).unwrap();
+        a.flush().unwrap();
+        let got = b.recv_report(None).unwrap();
+        assert_eq!(got.generated_tokens, [3, 4, 5]);
+        assert_eq!((got.prompt_tokens, got.launches), (9, 2));
+        assert_eq!((got.drafted, got.draft_accepted), (30, 17));
+        assert_eq!(got.accept_per_pos, [1.0, 0.5, 0.25]);
+        assert_eq!(got.method, r.method);
+        assert!(got.stopped_by_cancel && !got.stopped_by_eos);
+        // More accepted than drafted, or an oversized list, is refused.
+        r.draft_accepted = 31;
+        a.send_report(&r, true).unwrap();
+        a.flush().unwrap();
+        assert!(b.recv_report(None).is_err());
+    }
+
+    #[test]
+    fn controls_and_call_frames_round_trip_and_stay_bounded() {
+        let (mut a, mut b) = pair();
+        let p = GenParams {
+            non_speculative: true,
+            spec_k: Some(15),
+            ..Default::default()
+        };
+        let pace = Pace {
+            stride: 8,
+            active: false,
+            limit: 10_000,
+        };
+        a.send_controls(&p, Some(pace)).unwrap();
+        a.send_controls(&GenParams::default(), None).unwrap();
+        a.flush().unwrap();
+        let mut got = GenParams::default();
+        assert_eq!(b.recv_controls(&mut got).unwrap(), Some(pace));
+        assert!(got.non_speculative);
+        assert_eq!((got.spec_k, got.force_draft_k), (Some(15), None));
+        let mut got = GenParams::default();
+        assert_eq!(b.recv_controls(&mut got).unwrap(), None);
+        assert!(!got.non_speculative && got.spec_k.is_none());
+
+        let ids: [i32; BLOCK] = std::array::from_fn(|i| 100 + i as i32);
+        let calls = [
+            Call::Anchor,
+            Call::Propose { ids, step: 7 },
+            Call::Committed {
+                emitted: 16,
+                drafted: 15,
+                accepted: 15,
+            },
+            Call::SeedChain,
+            Call::SeedProgress {
+                proposed: 15,
+                accepted: 3,
+            },
+        ];
+        for call in &calls {
+            a.send_call(call).unwrap();
+        }
+        a.flush().unwrap();
+        for call in &calls {
+            let code = b.code().unwrap();
+            assert_eq!(b.recv_call(code).unwrap(), *call);
+        }
+        // A count beyond one block, a bad flag or an oversized limit is refused.
+        a.tag(F_COMMITTED).unwrap();
+        a.send_u32(17).unwrap();
+        a.flush().unwrap();
+        let code = b.code().unwrap();
+        assert!(b.recv_call(code).is_err());
+        let (mut a, mut b) = pair();
+        a.tag(2).unwrap();
+        a.flush().unwrap();
+        assert!(b.recv_controls(&mut GenParams::default()).is_err());
+        let (mut a, mut b) = pair();
+        a.send_controls(
+            &GenParams::default(),
+            Some(Pace {
+                stride: 1,
+                active: false,
+                limit: 1_000_001,
+            }),
+        )
+        .unwrap();
+        a.flush().unwrap();
+        assert!(b.recv_controls(&mut GenParams::default()).is_err());
+        assert_eq!(clip("héllo", 2), "h");
+        assert_eq!(clip("abc", 8), "abc");
+    }
+
+    #[test]
+    fn the_parent_answers_assistant_frames_with_the_request_tap() {
+        let (mut parent, mut child) = pair();
+        let worker = thread::spawn(move || {
+            let mut host = child_host(&mut child);
+            host.token(40);
+            assert_eq!(host.fusion(Call::Anchor, &[]), Ok(None));
+            let mut ids = [41; BLOCK];
+            ids[0] = 40;
+            // A capture-only tap returns the drafter's block untouched.
+            assert_eq!(
+                host.fusion(Call::Propose { ids, step: 0 }, &[]),
+                Ok(Some(ids))
+            );
+            for t in [41, 41, 77] {
+                host.token(t);
+            }
+            let commit = Call::Committed {
+                emitted: 3,
+                drafted: 15,
+                accepted: 2,
+            };
+            assert_eq!(host.fusion(commit, &[]), Ok(None));
+            assert!(host.broken.is_none() && !host.stop);
+            done(&mut child, &report_of(&[40, 41, 41, 77]));
+        });
+        let tap = Tap::new(None, None, 1, Default::default());
+        let mut seen = Vec::new();
+        let ended = drive(&mut parent, Some(&tap), Mode::Assistant, None, &mut |t| {
+            seen.push(t)
+        })
+        .unwrap();
+        worker.join().unwrap();
+        let Ended::Done(report) = ended else {
+            panic!("{ended:?}");
+        };
+        assert_eq!(report.generated_tokens, [40, 41, 41, 77]);
+        assert_eq!(seen, [40, 41, 41, 77]);
+        // The learned state lives here: the parent's tap saw the block.
+        assert_eq!(tap.observed().frames, 1);
+    }
+
+    #[test]
+    fn a_seed_block_comes_from_the_parents_promoted_head() {
+        let (mut parent, mut child) = pair();
+        let worker = thread::spawn(move || {
+            let mut host = child_host(&mut child);
+            host.token(40);
+            let block = host.fusion(Call::SeedChain, &[]).unwrap().unwrap();
+            assert_eq!(block[0], 40);
+            assert!(block.iter().all(|&t| fusion::token_ok(t)));
+            host.token(55);
+            let progress = Call::SeedProgress {
+                proposed: 15,
+                accepted: 0,
+            };
+            assert_eq!(host.fusion(progress, &[]), Ok(None));
+            done(&mut child, &report_of(&[40, 55]));
+        });
+        let tap = Tap::untrained_seed();
+        let ended = drive(&mut parent, Some(&tap), Mode::Seed, None, &mut |_| {}).unwrap();
+        worker.join().unwrap();
+        assert!(matches!(ended, Ended::Done(r) if r.generated_tokens == [40, 55]));
+    }
+
+    #[test]
+    fn a_refused_block_fails_the_request_and_keeps_the_worker() {
+        let (mut parent, mut child) = pair();
+        let worker = thread::spawn(move || {
+            let mut host = child_host(&mut child);
+            host.token(40);
+            assert_eq!(host.fusion(Call::Anchor, &[]), Ok(None));
+            // The anchor of this block is not the last verified token.
+            let err = host
+                .fusion(
+                    Call::Propose {
+                        ids: [41; BLOCK],
+                        step: 0,
+                    },
+                    &[],
+                )
+                .unwrap_err();
+            assert!(err.contains("lost alignment"), "{err}");
+            assert!(host.broken.is_none(), "a refusal is not a link failure");
+            child.tag(REJECTED).unwrap();
+            child.send_text(&err).unwrap();
+            child.flush().unwrap();
+        });
+        let tap = Tap::new(None, None, 1, Default::default());
+        let ended = drive(&mut parent, Some(&tap), Mode::Assistant, None, &mut |_| {}).unwrap();
+        worker.join().unwrap();
+        assert!(matches!(ended, Ended::Rejected(e) if e.contains("lost alignment")));
+        assert_eq!(tap.observed().frames, 0);
+    }
+
+    #[test]
+    fn a_failed_notice_cancels_the_child_and_fails_the_request() {
+        let (mut parent, mut child) = pair();
+        let worker = thread::spawn(move || {
+            let mut host = child_host(&mut child);
+            host.token(40);
+            assert_eq!(host.fusion(Call::Anchor, &[]), Ok(None));
+            host.token(41);
+            // More tokens committed than the block emitted since the anchor.
+            let commit = Call::Committed {
+                emitted: 5,
+                drafted: 15,
+                accepted: 0,
+            };
+            assert_eq!(host.fusion(commit, &[]), Ok(None));
+            host.link.flush().unwrap();
+            while !host.cancelled() {
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(host.broken.is_none());
+            let mut r = report_of(&[40, 41]);
+            r.stopped_by_cancel = true;
+            done(&mut child, &r);
+        });
+        let tap = Tap::new(None, None, 1, Default::default());
+        let ended = drive(&mut parent, Some(&tap), Mode::Assistant, None, &mut |_| {}).unwrap();
+        worker.join().unwrap();
+        assert!(matches!(ended, Ended::Rejected(e) if e.contains("DFusion")));
+    }
+
+    #[test]
+    fn frames_the_request_did_not_ask_for_break_the_link() {
+        let tap = Tap::new(None, None, 1, Default::default());
+        let seed = Tap::untrained_seed();
+        let cases: [(Option<&Tap>, Mode, Call); 5] = [
+            (None, Mode::Assistant, Call::Anchor),
+            (Some(&tap), Mode::Plain, Call::Anchor),
+            (Some(&tap), Mode::Assistant, Call::SeedChain),
+            (
+                Some(&seed),
+                Mode::Seed,
+                Call::Propose {
+                    ids: [40; BLOCK],
+                    step: 0,
+                },
+            ),
+            (
+                Some(&seed),
+                Mode::Plain,
+                Call::SeedProgress {
+                    proposed: 0,
+                    accepted: 0,
+                },
+            ),
+        ];
+        for (tap, mode, call) in cases {
+            let (mut parent, mut child) = pair();
+            send_token(&mut child, 40).unwrap();
+            child.send_call(&call).unwrap();
+            child.flush().unwrap();
+            assert!(
+                drive(&mut parent, tap, mode, None, &mut |_| {}).is_err(),
+                "{call:?}"
+            );
+        }
+        // Proposal steps only move forward, and tokens stay in the vocabulary.
+        let (mut parent, mut child) = pair();
+        send_token(&mut child, 40).unwrap();
+        child.send_call(&Call::Anchor).unwrap();
+        let mut ids = [41; BLOCK];
+        ids[0] = 40;
+        child.send_call(&Call::Propose { ids, step: 3 }).unwrap();
+        child.send_call(&Call::Propose { ids, step: 3 }).unwrap();
+        child.flush().unwrap();
+        assert!(drive(&mut parent, Some(&tap), Mode::Assistant, None, &mut |_| {}).is_err());
+        let (mut parent, mut child) = pair();
+        send_token(&mut child, -1).unwrap();
+        assert!(drive(&mut parent, None, Mode::Plain, None, &mut |_| {}).is_err());
+        let (mut parent, child) = pair();
+        drop(child);
+        assert!(drive(&mut parent, None, Mode::Plain, None, &mut |_| {}).is_err());
+    }
+
+    #[test]
+    fn a_parent_cancel_ends_the_request_with_a_report() {
+        let (mut parent, mut child) = pair();
+        let worker = thread::spawn(move || {
+            let mut host = child_host(&mut child);
+            assert!(!host.cancelled());
+            host.token(40);
+            let mut polls = 0;
+            while !host.cancelled() {
+                thread::sleep(Duration::from_millis(1));
+                polls += 1;
+                assert!(polls < 5_000, "the cancel never arrived");
+            }
+            assert!(host.broken.is_none());
+            // The cancel byte was consumed: the link is at a frame boundary.
+            assert_eq!(host.link.peek_code().unwrap(), None);
+            let mut r = report_of(&[40]);
+            r.stopped_by_cancel = true;
+            done(&mut child, &r);
+        });
+        let cancel = AtomicBool::new(false);
+        let mut seen = 0;
+        let ended = drive(&mut parent, None, Mode::Plain, Some(&cancel), &mut |_| {
+            seen += 1;
+            cancel.store(true, Ordering::Relaxed);
+        })
+        .unwrap();
+        worker.join().unwrap();
+        assert_eq!(seen, 1);
+        assert!(
+            matches!(ended, Ended::Done(r) if r.stopped_by_cancel && r.generated_tokens == [40])
+        );
+    }
+
+    #[test]
+    fn a_cancel_inside_an_answer_wait_is_kept_and_a_closed_link_stops_the_child() {
+        let (mut parent, mut child) = pair();
+        // The cancel precedes the answer the child is waiting for.
+        parent.tag(CANCEL).unwrap();
+        parent.tag(F_BLOCK).unwrap();
+        parent.send_block(&[7; BLOCK]).unwrap();
+        parent.flush().unwrap();
+        let mut host = child_host(&mut child);
+        assert_eq!(host.fusion(Call::SeedChain, &[]), Ok(Some([7; BLOCK])));
+        assert!(host.stop && host.broken.is_none());
+        assert!(host.cancelled());
+
+        let (parent, mut child) = pair();
+        drop(parent);
+        let mut host = child_host(&mut child);
+        thread::sleep(Duration::from_millis(3));
+        assert!(host.cancelled());
+        assert!(host.broken.is_some());
+        // A frame other than a cancel during a request is a framing error.
+        let (mut parent, mut child) = pair();
+        parent.tag(GENERATE).unwrap();
+        parent.flush().unwrap();
+        let mut host = child_host(&mut child);
+        thread::sleep(Duration::from_millis(3));
+        assert!(host.cancelled() && host.broken.is_some());
+    }
 }

@@ -98,6 +98,10 @@ pub fn drafter_runs_with_vision(kind: Option<&str>, family: ModelFamily) -> bool
     use ModelFamily as F;
     vis_drafter_ok(match (kind, family) {
         (None, _) => VisDrafter::VdNone,
+        // The seed consumes only generated token IDs. Image rows remain
+        // private to the target's host-vision prefill.
+        (Some("dfusion"), F::Qwen35Dense | F::Qwen4Moe | F::MuseGlimmer) => VisDrafter::VdNone,
+        (Some("dflash2"), F::MuseGlimmer) => VisDrafter::VdBlock,
         // the kind is read off the drafter's directory name, so "dspine" is also what any other
         // drafter checkpoint is called: only the family DSpine passed the suite on counts as it
         (Some("dspine"), F::Qwen35Dense) => VisDrafter::VdDSpine,
@@ -274,6 +278,10 @@ mod tests {
             assert!(drafter_runs_with_vision(None, f));
             assert!(!drafter_runs_with_vision(Some("something new"), f));
         }
+        for family in [F::Qwen35Dense, F::Qwen4Moe, F::MuseGlimmer] {
+            assert!(drafter_runs_with_vision(Some("dfusion"), family));
+        }
+        assert!(drafter_runs_with_vision(Some("dflash2"), F::MuseGlimmer));
         assert!(drafter_runs_with_vision(Some("dspine"), F::Qwen35Dense));
         // a drafter directory named neither *dflash* nor *-assistant is called "dspine" by the
         // server; for another family it is not the DSpine drafter that passed the suite

@@ -241,7 +241,15 @@ fn reject_unbounded_frames_invalid_offsets_and_unowned_tokens() {
 fn profile_and_filters_are_process_local() {
     let before = std::env::var_os("SCAL_CFG_OVERRIDE_PATH");
     let profile = Path::new("/private/mock-profile");
-    let cmd = command(profile);
+    let plain = command(None);
+    for key in ["SCAL_CFG_OVERRIDE_PATH", "HABANA_SCAL_BIN_PATH"] {
+        let selected = plain
+            .get_envs()
+            .find(|(name, _)| *name == key)
+            .and_then(|(_, v)| v);
+        assert_eq!(selected, std::env::var_os(key).as_deref());
+    }
+    let cmd = command(Some(profile));
     let vars: std::collections::BTreeMap<_, _> = cmd
         .get_envs()
         .map(|(k, v)| (k.to_string_lossy().into_owned(), v.unwrap().to_owned()))

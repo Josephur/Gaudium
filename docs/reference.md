@@ -1020,6 +1020,10 @@ Engine environment variables:
                         whose reading is taken (BF16, before the projection) to
                         <dir>/rows-<n>.bf16, n counting from 0 (tools/steer/dimmer.py
                         reading makes a prompt reading from them)
+  GAUDIUM_DIRECT_STOCK_CONFIG  Absolute stock-sram.json path for stock Qwen3.8
+                        and Muse Glimmer server workers alongside Qwen4.
+                        Overrides the inherited SCAL patch and clears the private
+                        image path in those children only.
   GAUDIUM_MG_KERNELS    Directory of the Muse Glimmer Direct-SCAL TPC kernels
                         (mg_*_gaudi2.o). Overrides the default build/mg-kernels
                         lookup beside the binary.
@@ -1205,52 +1209,54 @@ Generate options:
                         other families: the model's own template, reasoning off with --no-think)
   --no-think            Disable thinking block (with --chat)
   --system <text>       System prompt (with --chat)
-  --q3-direct <H6>      Direct-SCAL DSpine for Qwen3.8-27B on Linux x86-64.
-                        Supply H6, --draft-model and one lane. Context 4096 or 262144.
-                        BF16 or FP8 with a matching drafter and BF16 KV and head.
-                        Uses the host image tower and a single external card lease.
+  --q3-direct <H6>      Direct-SCAL for Qwen3.8-27B on Linux x86-64.
+                        Use BF16 or FP8 with BF16 KV and head. A single lane
+                        supports context 4096 or 262144 and host vision.
+                        Supply a matching DSpine --draft-model, or omit it
+                        with --dfusion-file to learn a seed (K=7 or 15).
                         In --serve, a positive --prefix-cache keeps one complete
                         text prompt in HBM. Use --prefix-cache 0 to disable reuse.
-  --q3-direct-model <id> With --serve, select this exact DSpine alias. Repeat for
-                        BF16 and FP8. Set --model-ctx id=262144 (or 4096),
-                        --parallel id=1 and --draft-model id=path. Select
-                        --model-vision id=host or off.
-                        Requires --q3-direct and a staged --q3-direct-nic profile.
+  --q3-direct-model <id> With --serve, select a Direct Qwen3.8 alias by ID.
+                        Repeat for BF16 and FP8. Use --draft-model id=path for
+                        DSpine and --model-vision id=host or off. A staged
+                        --q3-direct-nic profile is needed for NIC taps only.
   --q3-nic-profile stage <nic> <dir>  Stage a guarded NIC with stock compute.
   --q3-nic-profile preflight <dir>    Verify a staged profile offline.
                         --q3-direct-worker is an internal socket entry point.
   --q3-direct-nic <dir> Staged Direct NIC profile for radar, mind reader or
                         observatory. With no taps, just verify the profile.
                         Without a profile, use stock NICs.
-  --q4-direct <H6>      Experimental --generate or --serve on Linux x86-64. Qwen4 BF16,
-                        text, one lane, --max-ctx 4096 (3968 usable tokens). Default K=0.
-                        Greedy --generate also supports --spec dflash2 --draft-model DIR
-                        with --q4-direct-g2r1 reports and --q4-direct-plan token.
-                        DFlash2 picks K=1, 3 or 7 per step. Pin one with --draft-k.
-                        Use --compare-k0 to check IDs. DFlash2 requires prefix caching,
-                        NIC taps, captures and profiling to be disabled.
-                        Greedy uses the card argmax. Positive temperatures use the
-                        host sampler with --seed, --top-k, --top-p and --min-p.
-                        Requires gaudi-card, verified H6 and the Compact MME SCAL patch.
-                        Omit global runtime flags except the optional NIC taps below.
-                        Direct serving takes one Qwen4-35B-A3B model, an external
-                        card lease and text input only. No draft or recipe options.
-                        Direct prefix reuse is off by default. --prefix-cache 1..16
-                        keeps prompt states on the card (about 219 MiB per position).
-                        Use cache_prompt: false for a fresh prefill. Run archive and
-                        readout capture jobs separately from prefix reuse.
+  --q4-direct <H6>      Direct-SCAL for Qwen4-35B-A3B BF16 on Linux x86-64.
+                        Plain --generate uses text at context 4096 by default.
+                        One-lane DFlash2 and DFusion runs support host vision
+                        and multiples of 4096 through 1048576, subject to HBM.
+                        With --dfusion-file, omit --draft-model to learn a seed.
+                        The verifier uses --q4-direct-g2r1 reports and
+                        --q4-direct-plan token (both default with DFusion).
+                        Use --spec dflash2 --draft-model DIR to run the external
+                        drafter. It adapts K=1, 3 or 7. Pin one with --draft-k
+                        under --generate. Check token IDs with --compare-k0.
+                        Greedy uses the card argmax. Positive temperatures use
+                        the host sampler with --seed, --top-k, --top-p and --min-p.
+                        Requires a card grant, verified H6 and staged MME images.
+                        Standalone block verification excludes prefix caching,
+                        NIC taps, captures and --profile-steps.
+                        Plain Direct prefix reuse is off by default. With
+                        --prefix-cache 1..16 a state uses about 219 MiB per slot.
+                        Use cache_prompt=false for a fresh prefill. Run archive
+                        and readout capture jobs separately from prefix reuse.
                         For --generate, --profile-steps records rows. Its TSV gives
                         QMAN program boundaries. Supply a new path for each trace.
   --q4-direct-g2r1 <parallel|reports>  With --q4-direct, require a pinned G2R1 MME
                         image on both cores. Use parallel MMIO (needs two CPUs) or
                         guarded reports. The original Compact image is the default.
-  --q4-direct-model <id> With --serve, select a separate BF16 text alias.
-                        Other models stay on Wave. Repeat for more IDs.
-                        Use one lane, context 4096, no vision,
-                        Reports, token and an absolute --q4-direct-nic profile.
-                        Add --draft-model <id>=<dir> for adaptive DFlash2 (K=1,3,7)
-                        on greedy or sampled requests. Constraints and logprobs use
-                        K=0. A DFlash2 alias does not cache prompt prefixes.
+  --q4-direct-model <id> With --serve, select a BF16 Direct alias. Repeat for more IDs.
+                        Use reports and token. Supply a staged --q4-direct-nic
+                        profile for NIC taps. On one lane, --draft-model id=dir
+                        selects adaptive DFlash2. With --dfusion-file and no
+                        external drafter the seed uses K=7 by default.
+                        Constraints and logprobs use K=0. The block verifier
+                        does not cache prompt prefixes.
                         --q4-direct-worker is an internal socket entry point.
                         --mg-direct-worker is an internal socket entry point.
   --q4-direct-nic <dir> With --q4-direct, verify the staged scale-up NICs at boot.
@@ -1270,18 +1276,15 @@ Generate options:
                         With reports, windowed and tpc-trains stream within credits.
                         Rows selected by --profile-steps use the traced submission.
   --mg-direct <H6>      Direct-SCAL for Muse-Glimmer-1.5-30B on Linux x86-64.
-                        BF16, text, one lane, greedy, context up to 1048576. With --generate,
-                        run the checkpoint given by --model. With --serve, pair with
-                        --mg-direct-model. Kernels come from GAUDIUM_MG_KERNELS or
-                        build/mg-kernels beside the binary.
-  --mg-dflash2 <dir>    With --mg-direct --generate, enable DFlash2 speculative
-                        decoding from this assistant checkpoint directory
-                        (Muse-Glimmer-1.5-30B-assistant). Greedy and lossless:
-                        output tokens are identical to the non-speculative run.
-  --mg-direct-model <id> With --serve, select this exact Muse Glimmer alias for
-                        --mg-direct. Repeat for more IDs. Each alias needs context
-                        at most 1048576, one lane, no draft or embedding options; host vision allowed.
-                        Requires --mg-direct and an external card lease.
+                        BF16, greedy or sampled, host vision, up to 1048576
+                        tokens on one lane. Kernels come from GAUDIUM_MG_KERNELS
+                        or build/mg-kernels beside the binary.
+  --mg-dflash2 <dir>    With --mg-direct --generate, use the matching assistant
+                        at K=15. With --dfusion-file, --draft-model is also
+                        accepted. Omit both to learn a seed with DFusion.
+  --mg-direct-model <id> With --serve, select a Direct Muse Glimmer alias.
+                        Repeat for more IDs. Use --draft-model id=dir for its
+                        assistant. Only one lane supports drafting and vision.
   --mg-direct-verify <model> <ref> <kernels> <H6>  Verify Muse Glimmer Direct-SCAL
                         kernels, layers and full-model logits against CPU references
                         (opens the leased card; no server).
@@ -1390,18 +1393,27 @@ Generate options:
                         state behind: its AFTER TOKENS lines must equal the tokens of
                         the same request on an engine that never saw an image)
   --after-prompt-file <p>  The same with a text prompt, formatted like --prompt
- DFusion (optional for --generate and --serve, one selected text model):
-  --dfusion-file <path>    Create or resume a private checkpoint. With --spec dspine
-                          use Qwen3.8-27B Direct. Use --spec dflash2 for one dense
-                          Qwen3-family Wave lane at K=7. Without a drafter, train a
-                          seed for a dense Qwen3-family Wave verifier (--spec dfusion).
-                          --build-cache --spec dfusion prepares this verifier offline
-                          without a checkpoint or other DFusion flags.
+ DFusion (optional for --generate, --serve and standalone Direct batches)
+  --dfusion-file <path>    Create or resume a private proposal head. Direct supports
+                          Qwen3.8-27B with DSpine, Qwen4-35B-A3B with DFlash2
+                          and Muse Glimmer with its DFlash2 assistant. Omit
+                          --draft-model to learn a seed from the target alone.
+                          One lane can verify and deploy proposals. Parallel
+                          Direct BF16 K=0 lanes can teach a seed from text.
+                          The three standalone Direct batch commands also teach
+                          at K=0. Each CLI drains examples and eligible lessons
+                          before close. Only input jobs go to the batch output.
+                          Resume with --parallel 1 for validation and use.
+                          For media requests, only verified replies can train.
+                          Use one file per target, precision and draft backend.
+                          A single served model needs only its Direct H6 flag.
+                          --build-cache --spec dfusion prepares a dense Qwen3
+                          recipe verifier offline without a checkpoint.
   --dfusion-model <id>     Select the served model (required for multiple models).
   --dfusion-modes <list>   passive,idle,autonomous in any combination, paused to
                           infer only or disabled to bypass. Default idle.
   --dfusion-threshold <p>  Accepted drafts / verified drafts at fixed K. Use one
-                          percentage (50% default) or code=80%,prose=30%.
+                          percentage (50% default) or code=90%,prose=25%.
   --dfusion-source <name>  assistant (default), prompts, both or synthetic only.
   --dfusion-ram <size>     Host training limit (default 64MiB). B, KiB, MiB, GiB.
   --dfusion-hbm <size>     Extra training HBM ceiling (host learner uses zero).

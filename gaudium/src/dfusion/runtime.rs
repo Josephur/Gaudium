@@ -5,9 +5,10 @@ use super::{
     checkpoint::{Binding, State, Store, EMPTY, LIMITED, SETTLED},
     config::{Discovery, Lock, Modes, Options, Promotion, MAX_GOALS},
     curriculum::{Curriculum, Prompt, Segments, LANGS, UNCLASSIFIED},
-    evaluation::{prompt_ids, Trial},
+    evaluation::{PromptFormat, Trial},
     model::{Backend, History, Model},
     stream::{Observation, Observed, Ring, Tap},
+    Request,
 };
 use crate::{
     engine::{qwen3::spec::SpecMethod, EngineConfig, GenEngine, GenParams, GenReport},
@@ -24,6 +25,12 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod batch;
+mod lanes;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) use batch::BatchTeacher;
 
 const DEFAULT_STRIDE: u32 = 8;
 const BATCH: usize = 8;
@@ -52,13 +59,19 @@ pub fn check_seed(cfg: &EngineConfig) -> Result<(), String> {
 /// The caller must run DFusion through exactly the backend selected at load.
 /// A different family or width requires a separate verifier integration.
 pub fn admit(o: &mut Options, cfg: &EngineConfig, direct: bool) -> Result<Backend, String> {
-    if cfg.lanes > 1
+    if cfg.lanes == 0
         || cfg.embed_mode
         || cfg.weight_patch.is_some()
         || !cfg.live_patches.is_empty()
         || cfg.steer_file.is_some()
     {
-        return Err("DFusion requires one text lane with stable, unpatched target weights".into());
+        return Err("DFusion requires stable, unpatched generation weights".into());
+    }
+    if cfg.lanes > 1 {
+        if direct && cfg.spec.is_none() {
+            return super::direct::admit_lanes(o, cfg);
+        }
+        return Err("Parallel DFusion requires a Direct K=0 batch owner".into());
     }
     let spec = cfg
         .spec
@@ -78,6 +91,7 @@ pub fn admit(o: &mut Options, cfg: &EngineConfig, direct: bool) -> Result<Backen
             #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
             Err("DFusion Direct DSpine requires Linux x86-64".into())
         }
+        SpecMethod::DFlash2 { .. } | SpecMethod::DFusion if direct => super::direct::admit(o, cfg),
         SpecMethod::DFlash2 { draft_model } if !direct => {
             let model = crate::engine::model_spec(&cfg.model_dir)?;
             if cfg.lanes != 1 || !matches!(model.family, ModelFamily::Qwen3 | ModelFamily::Qwen35Dense)
@@ -102,7 +116,7 @@ pub fn admit(o: &mut Options, cfg: &EngineConfig, direct: bool) -> Result<Backen
             Ok(Backend::Seed)
         }
         _ => Err(
-            "DFusion supports Qwen3.8-27B Direct DSpine or dense Qwen3-family Wave with DFlash2 or a seed. This drafter is not wired for training".into()
+            "DFusion needs a Direct seed, matching Direct DSpine or DFlash2, or a supported dense Wave verifier".into()
         ),
     }
 }
@@ -148,13 +162,15 @@ struct Shared {
     backend: Backend,
     course: Arc<Curriculum>,
     tokenizer: Arc<Tokenizer>,
+    format: PromptFormat,
     ring: Arc<Ring>,
     replays: Mutex<VecDeque<Replay>>,
     progress: Mutex<Progress>,
     modes: AtomicU8,
     last_user: Mutex<Instant>,
     foreground: AtomicUsize,
-    cancel: AtomicBool,
+    cancel: Arc<AtomicBool>,
+    teacher_only: bool,
     stride: AtomicU32,
     overhead_ppm: AtomicU64,
     version: AtomicU64,
@@ -232,7 +248,13 @@ impl Shared {
             return Ok(0);
         }
         let s = &mut p.state;
-        let remaining = self.options.interval.saturating_sub(s.steps - s.evaluated);
+        // A K=0 lane has no verifier. Preserve the evaluation cursor so
+        // the next single-lane owner will test all accumulated changes.
+        let remaining = if self.teacher_only {
+            BATCH as u64
+        } else {
+            self.options.interval.saturating_sub(s.steps - s.evaluated)
+        };
         if remaining == 0 {
             return Ok(0);
         }
@@ -411,8 +433,19 @@ impl Runtime {
         tok: Arc<Tokenizer>,
     ) -> Result<Self, String> {
         let kind = admit(&mut o, cfg, direct)?;
-        let draft = match &cfg.spec.as_ref().unwrap().method {
-            SpecMethod::DSpine { draft_model } | SpecMethod::DFlash2 { draft_model } => {
+        Self::bind(o, cfg, direct, tok, kind, cfg.lanes > 1)
+    }
+
+    fn bind(
+        o: Options,
+        cfg: &EngineConfig,
+        direct: bool,
+        tok: Arc<Tokenizer>,
+        kind: Backend,
+        teacher_only: bool,
+    ) -> Result<Self, String> {
+        let draft = match cfg.spec.as_ref().map(|s| &s.method) {
+            Some(SpecMethod::DSpine { draft_model } | SpecMethod::DFlash2 { draft_model }) => {
                 Some(draft_model.as_path())
             }
             _ => None,
@@ -428,7 +461,11 @@ impl Runtime {
             explicit => explicit,
         };
         // The final field identifies an independent draft readout, if any.
-        let readout = if kind == Backend::DFlash2 {
+        let readout = if direct && kind != Backend::DSpine {
+            // The Direct block layouts are fixed by the authenticated runner.
+            // Preserve the original signature of existing Direct DSpine files.
+            format!("Direct/{:?}/{}", model.family, kind.id())
+        } else if kind == Backend::DFlash2 {
             let n = cfg
                 .step
                 .draft_rows(model.vocab, crate::engine::qwen3::spec::mtp::DV_TAIL)?;
@@ -441,10 +478,22 @@ impl Runtime {
             cfg.lm_head, cfg.kv_dtype
         );
         let binding = Binding::new(&cfg.model_dir, draft, kind, vocab, &precision)?;
-        Self::create(o, binding, tok)
+        let format = PromptFormat::for_model(&cfg.model_dir, model.family)?;
+        Self::create_with_format(o, binding, tok, format, teacher_only)
     }
 
-    fn create(mut o: Options, binding: Binding, tok: Arc<Tokenizer>) -> Result<Self, String> {
+    #[cfg(test)]
+    fn create(o: Options, binding: Binding, tok: Arc<Tokenizer>) -> Result<Self, String> {
+        Self::create_with_format(o, binding, tok, PromptFormat::Default, false)
+    }
+
+    fn create_with_format(
+        mut o: Options,
+        binding: Binding,
+        tok: Arc<Tokenizer>,
+        format: PromptFormat,
+        teacher_only: bool,
+    ) -> Result<Self, String> {
         let kind = binding.kind;
         if let Some(sensor) = &o.sensor {
             sensor.watts()?;
@@ -458,6 +507,9 @@ impl Runtime {
             None
         };
         let (store, mut s) = Store::open(&o, binding)?;
+        if teacher_only && s.readonly {
+            return Err("DFusion batch teachers need a resumable seed checkpoint. Use a single verifier lane for an inference-only export".into());
+        }
         if !o.explicit_goals && !s.goals.is_empty() {
             o.goals = s.goals.clone()
         }
@@ -483,11 +535,12 @@ impl Runtime {
                 set_lock(&mut s, lock)?;
                 dirty = true;
             }
-            if s.goals_id != course.signature {
+            let signature = format.suite_id(course.signature);
+            if s.goals_id != signature {
                 // A staged score belongs to a particular suite and draft width.
                 s.pending = None;
                 s.reset_validation();
-                s.goals_id = course.signature;
+                s.goals_id = signature;
                 s.metrics.retain(|key, _| {
                     o.goals.contains_key(key)
                         || LANGS
@@ -496,7 +549,8 @@ impl Runtime {
                 });
                 dirty = true;
             }
-            if s.pending.is_some()
+            if !teacher_only
+                && s.pending.is_some()
                 && o.promotion == Promotion::Restart
                 && s.lock != Lock::Frozen
                 && !o.modes.disabled
@@ -517,6 +571,7 @@ impl Runtime {
             backend: kind,
             course,
             tokenizer: tok,
+            format,
             store,
             ring: Arc::new(Ring::new(bytes)?),
             replays: Mutex::new(VecDeque::new()),
@@ -530,7 +585,8 @@ impl Runtime {
             modes: AtomicU8::new(modes.bits()),
             last_user: Mutex::new(Instant::now()),
             foreground: AtomicUsize::new(0),
-            cancel: AtomicBool::new(false),
+            cancel: Arc::new(AtomicBool::new(false)),
+            teacher_only,
             stride: AtomicU32::new(DEFAULT_STRIDE),
             overhead_ppm: AtomicU64::new(0),
             version: AtomicU64::new(1),
@@ -625,15 +681,20 @@ impl Runtime {
                 // original group indices. A concurrent validation is cancelled
                 // below and cannot publish against a different set of goals.
                 p.state.goals.extend(changes);
-                p.state.goals_id = Curriculum::suite_id(
+                p.state.goals_id = sh.format.suite_id(Curriculum::suite_id(
                     &p.state.goals,
                     &sh.course.exams,
                     sh.options.width.unwrap_or(7),
-                );
+                ));
                 p.state.reset_validation();
                 p.recent.fill(Recent::default());
             }
             "lock" => set_lock(&mut p.state, Lock::parse(value.unwrap_or(""))?)?,
+            "promote" if sh.teacher_only => {
+                return Err(
+                    "resume DFusion on a single verifier lane to promote a candidate".into(),
+                );
+            }
             "promote" => p.state.promote()?,
             "rollback" => {
                 let rank = p
@@ -714,7 +775,7 @@ impl Runtime {
             .map_or("null".to_owned(), |x| quote_json(x));
         format!(
             concat!(
-                r#"{{"backend":"{}","modes":"{}","discovery":"{}","discovery_min":{},"#,
+                r#"{{"backend":"{}","teacher_only":{},"modes":"{}","discovery":"{}","discovery_min":{},"#,
                 r#""source":"{}","lock":"{}","phase":"{}","read_only":{},"#,
                 r#""rank":{},"active_rank":{},"max_rank":{},"steps":{},"updates":{},"learned":{},"#,
                 r#""misses":{},"lessons":{},"trials":{},"promotions":{},"pending":{},"pending_rank":{},"#,
@@ -726,6 +787,7 @@ impl Runtime {
                 r#""labelled":{},"detected":{},"unassigned":{},"specializations":[{}],"error":{}}}"#
             ),
             sh.backend.id(),
+            sh.teacher_only,
             sh.modes().name(),
             p.discovery.name(),
             o.discovery_min,
@@ -835,16 +897,23 @@ impl Runtime {
     }
     /// Used to label a request before it reaches the queue. A cold seed
     /// and a category routed to the target both run at K=0.
-    pub(crate) fn uses_drafter(&self, ids: &[i32], label: Option<&str>) -> bool {
+    pub(crate) fn uses_drafter(&self, ids: &[i32], request: Request<'_>) -> bool {
+        let Request {
+            category: label,
+            media,
+        } = request;
         let sh = &self.shared;
         let modes = sh.modes();
+        if sh.teacher_only {
+            return false;
+        }
         if modes.disabled {
             return sh.backend != Backend::Seed;
         }
         let (task, _) = self.request_group(
             ids,
             label.map(|name| sh.course.group(name)),
-            modes.passive || modes.idle,
+            (modes.passive || modes.idle) && !media,
         );
         let p = sh.progress.lock().unwrap();
         (sh.backend != Backend::Seed || p.state.active.is_some()) && !self.bypass(&p.state, task)
@@ -859,9 +928,9 @@ impl Runtime {
         }
         s.course.prompt_intent(&s.tokenizer, ids)
     }
-    /// The prompt queue holds only explicitly authorized, bounded slices
+    /// The replay queue holds only explicitly authorized, bounded slices
     /// for a later teacher-forced replay. No token IDs enter the journal.
-    fn enqueue_prompt(&self, ids: &[i32], task: u8, version: u64) {
+    fn enqueue_replay(&self, ids: &[i32], task: u8, version: u64) {
         let sh = &self.shared;
         let mut q = sh.replays.lock().unwrap();
         // The queue can stay enabled for synthetic lessons after live
@@ -884,8 +953,7 @@ impl Runtime {
         }
     }
 
-    /// A generation always pins one active head. The background learner
-    /// never receives a mutable reference to that revision.
+    /// Generate a text-only reply with this runtime.
     pub fn generate(
         &self,
         engine: &mut dyn GenEngine,
@@ -895,6 +963,24 @@ impl Runtime {
         cancel: Option<&AtomicBool>,
         emit: &mut dyn FnMut(i32),
     ) -> Result<GenReport, String> {
+        self.generate_request(engine, ids, params, Request::text(label), cancel, emit)
+    }
+
+    /// A generation always pins one active head. The background learner
+    /// never receives a mutable reference to that revision.
+    pub(super) fn generate_request(
+        &self,
+        engine: &mut dyn GenEngine,
+        ids: &[i32],
+        params: &GenParams,
+        request: Request<'_>,
+        cancel: Option<&AtomicBool>,
+        emit: &mut dyn FnMut(i32),
+    ) -> Result<GenReport, String> {
+        let Request {
+            category: label,
+            media,
+        } = request;
         let sh = &self.shared;
         let _guard = self.foreground();
         let o = &sh.options;
@@ -916,7 +1002,10 @@ impl Runtime {
         }
         let live = modes.passive || modes.idle;
         let explicit = label.map(|v| sh.course.group(v));
-        let (task, tasks) = self.request_group(ids, explicit, live);
+        // TODO(rusty-bends-overhaul): no media sentinel or image prompt ID
+        // can enter a prompt label, classifier, discovery pass or replay.
+        let prompts = !media && o.source.prompts();
+        let (task, tasks) = self.request_group(ids, explicit, live && !media);
         // Capture the ring epoch under the same lock as the permission
         // check. A mid-request mode change can revoke this tap, but cannot
         // enroll an old request in a newly authorized training session.
@@ -940,14 +1029,13 @@ impl Runtime {
             let observation = capture.then(|| self.observation(task, explicit, collect));
             let tap = Tap::new(s.active.clone(), observation, stride, History::default())
                 .with_limit((o.overhead * 1e6).round().max(1.) as u32);
-            let prompt_tap =
-                (sh.backend.uses_suffixes() && collect && o.source.prompts()).then(|| {
-                    let obs = self.observation(task, explicit, true);
-                    Tap::new(None, Some(obs), 0, History::default())
-                });
+            let prompt_tap = (sh.backend.uses_suffixes() && collect && prompts).then(|| {
+                let obs = self.observation(task, explicit, true);
+                Tap::new(None, Some(obs), 0, History::default())
+            });
             (tap, prompt_tap, capture, collect, skip, progress.discovery)
         };
-        let prompt_languages = if collect && discovery != Discovery::Off && o.source.prompts() {
+        let prompt_languages = if collect && discovery != Discovery::Off && prompts {
             let mut segments = Segments::default();
             segments.feed(&super::curriculum::prompt_tail(&sh.tokenizer, ids));
             segments.languages
@@ -956,10 +1044,15 @@ impl Runtime {
         };
         if let Some(prompt_tap) = prompt_tap {
             prompt_tap.seed_labels(&ids[ids.len().saturating_sub(4096)..]);
-        } else if collect && o.source.prompts() {
-            self.enqueue_prompt(ids, task, version)
+        } else if collect && prompts {
+            self.enqueue_replay(ids, task, version)
         }
-        if skip || seed && (!tap.active || p.temperature > 0. || p.host_picked()) {
+        let fallback = seed
+            && (p.temperature > 0. || p.host_picked())
+            && (!engine.spec_info().is_some_and(|info| info.samples)
+                || (p.host_picked()
+                    && engine.spec().family != crate::model_spec::ModelFamily::Qwen35Dense));
+        if skip || seed && (!tap.active || fallback) {
             p.non_speculative = true;
         } else if tap.active || capture && !seed {
             p.dfusion = Some(tap.clone());
@@ -970,6 +1063,11 @@ impl Runtime {
         if capture && version == sh.version.load(Ordering::Acquire) {
             if seed || (sh.backend == Backend::DFlash2 && r.drafted == 0) {
                 tap.seed_labels(&r.generated_tokens)
+            } else if sh.backend == Backend::DSpine && skip && collect && !r.stopped_by_cancel {
+                // A slow category bypasses the verifier in the foreground.
+                // Without a lattice it would stop getting any assistant-only
+                // examples. Reconstruct it from the reply at the next idle gap.
+                self.enqueue_replay(&r.generated_tokens, task, version);
             }
             let mut seen = tap.observed();
             // One language can be present in the prompt and the reply.
@@ -1104,6 +1202,27 @@ enum Job {
     Lesson,
 }
 
+/// A batch command can run synthetic lessons on its already-open device.
+/// It has no speculative verifier and must never receive a trial or replay.
+enum Target<'a> {
+    Engine(&'a mut dyn GenEngine),
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    Batch {
+        max_ctx: u64,
+        generate: &'a mut dyn FnMut(Vec<i32>, GenParams) -> Result<GenReport, String>,
+    },
+}
+
+impl Target<'_> {
+    fn max_ctx(&self) -> u64 {
+        match self {
+            Self::Engine(engine) => engine.max_ctx(),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            Self::Batch { max_ctx, .. } => *max_ctx,
+        }
+    }
+}
+
 impl Runtime {
     fn next(&self, closing: bool, lessons: bool) -> Option<Job> {
         let sh = &self.shared;
@@ -1128,7 +1247,7 @@ impl Runtime {
         let window = o.in_window(hour);
         let allowed = sh.usage.lock().unwrap().available(o.auto_time, o.energy);
         let autonomous = m.autonomous && window && allowed && (closing || sh.quiet(o.auto_after));
-        if p.state.steps - p.state.evaluated >= o.interval {
+        if !sh.teacher_only && p.state.steps - p.state.evaluated >= o.interval {
             return (window && allowed && (m.passive || m.idle || autonomous))
                 .then_some(Job::Validate);
         }
@@ -1154,11 +1273,16 @@ impl Runtime {
         self.shared.cancel.store(false, Ordering::Release);
     }
     pub fn run_idle(&self, eng: &mut dyn GenEngine) -> Result<bool, String> {
-        self.run_job(eng, false, true).map(|job| job.is_some())
+        self.run_job(&mut Target::Engine(eng), false, true)
+            .map(|job| job.is_some())
     }
     /// A short-lived CLI process drains admitted examples before releasing
     /// its engine. Without an explicit time budget it runs one synthetic job.
     pub fn finish_cli(&self, eng: &mut dyn GenEngine) -> Result<(), String> {
+        self.finish(&mut Target::Engine(eng))
+    }
+
+    fn finish(&self, eng: &mut Target<'_>) -> Result<(), String> {
         let mut lessons = true;
         while !crate::signals::term_requested() {
             let Some(job) = self.run_job(eng, true, lessons)? else {
@@ -1172,7 +1296,7 @@ impl Runtime {
     }
     fn run_job(
         &self,
-        eng: &mut dyn GenEngine,
+        eng: &mut Target<'_>,
         closing: bool,
         lessons: bool,
     ) -> Result<Option<Job>, String> {
@@ -1200,11 +1324,13 @@ impl Runtime {
             }
         }
         let start = Instant::now();
-        let result = match job {
-            Job::Train => self.drain(),
-            Job::Validate => self.validate(eng, version),
-            Job::Replay => self.replay(eng, version),
-            Job::Lesson => self.lesson(eng, version),
+        let result = match (job, &mut *eng) {
+            (Job::Train, _) => self.drain(),
+            (Job::Validate, Target::Engine(engine)) => self.validate(*engine, version),
+            (Job::Replay, Target::Engine(engine)) => self.replay(*engine, version),
+            (Job::Lesson, target) => self.lesson(target, version),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            (_, Target::Batch { .. }) => Err("a Direct batch teacher cannot verify drafts".into()),
         };
         // A completed validation unblocks foreground samples already in
         // the queue. Synthetic-only jobs can also make a checkpoint dirty.
@@ -1214,7 +1340,9 @@ impl Runtime {
             sh.usage.lock().unwrap().charge(start.elapsed(), after);
         }
         if let Err(e) = result {
-            if sh.cancel.load(Ordering::Acquire) && !eng.is_poisoned() {
+            if sh.cancel.load(Ordering::Acquire)
+                && matches!(eng, Target::Engine(e) if !e.is_poisoned())
+            {
                 return Ok(None);
             }
             sh.fault(&e);
@@ -1249,6 +1377,7 @@ impl Runtime {
         let complete = t.case(
             eng,
             &sh.tokenizer,
+            &sh.format,
             &sh.course,
             sh.options.width.unwrap_or(7),
             sh.options.source,
@@ -1294,7 +1423,7 @@ impl Runtime {
         eng.generate_cancellable(&item.ids[..1], &p, Some(&sh.cancel), &mut |_| {})?;
         self.drain()
     }
-    fn lesson(&self, eng: &mut dyn GenEngine, version: u64) -> Result<(), String> {
+    fn lesson(&self, eng: &mut Target<'_>, version: u64) -> Result<(), String> {
         let sh = &self.shared;
         let Prompt { group, text } = {
             let p = sh.progress.lock().unwrap();
@@ -1330,7 +1459,7 @@ impl Runtime {
                 .lesson(p.state.lessons, &priority, lang)
                 .ok_or("missing DFusion lessons")?
         };
-        let ids = prompt_ids(&sh.tokenizer, &text);
+        let ids = sh.format.encode(&sh.tokenizer, &text)?;
         if ids.is_empty() || ids.len() as u64 + 112 > eng.max_ctx() {
             return Err("DFusion lesson does not fit the model context".into());
         }
@@ -1352,7 +1481,12 @@ impl Runtime {
             extra_eos_ids: sh.tokenizer.token_id("<|im_end|>").into_iter().collect(),
             ..GenParams::default()
         };
-        let r = eng.generate_cancellable(&ids, &p, Some(&sh.cancel), &mut |_| {})?;
+        let r = match eng {
+            Target::Engine(e) if sh.teacher_only => lanes::lesson(*e, ids, p, sh.cancel.clone())?,
+            Target::Engine(e) => e.generate_cancellable(&ids, &p, Some(&sh.cancel), &mut |_| {})?,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            Target::Batch { generate, .. } => generate(ids, p)?,
+        };
         if r.stopped_by_cancel || version != sh.version.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -1413,7 +1547,13 @@ mod tests {
             args.finish().unwrap().unwrap()
         }
         fn runtime(&self, o: Options) -> Runtime {
-            Runtime::create(
+            self.owner(o, false)
+        }
+        fn owner(&self, o: Options, teacher_only: bool) -> Runtime {
+            self.try_owner(o, teacher_only).unwrap()
+        }
+        fn try_owner(&self, o: Options, teacher_only: bool) -> Result<Runtime, String> {
+            Runtime::create_with_format(
                 o,
                 Binding {
                     kind: Backend::Seed,
@@ -1421,8 +1561,9 @@ mod tests {
                     digest: [3; 32],
                 },
                 Arc::new(test_tokenizer(&[])),
+                PromptFormat::Default,
+                teacher_only,
             )
-            .unwrap()
         }
     }
     impl Drop for Lab {
@@ -1503,6 +1644,302 @@ mod tests {
             Ok(r)
         }
     }
+    #[test]
+    fn teachers_cannot_promote_pending_heads_or_use_inference_only_exports() {
+        let lab = Lab::new();
+        let mut o = lab.options("idle");
+        o.promotion = Promotion::Restart;
+        {
+            let rt = lab.runtime(o.clone());
+            let mut p = rt.shared.progress.lock().unwrap();
+            p.state.pending = Some(p.state.learner.clone());
+            rt.shared.dirty.store(true, Ordering::Release);
+        }
+        {
+            let rt = lab.owner(o.clone(), true);
+            assert!(rt.control("promote", None).is_err());
+            let p = rt.shared.progress.lock().unwrap();
+            assert!(p.state.active.is_none() && p.state.pending.is_some());
+        }
+        {
+            let rt = lab.runtime(o.clone());
+            assert!(rt.shared.progress.lock().unwrap().state.active.is_some());
+        }
+        let head = lab.0.join("seed.dfusion-head");
+        export(&o.file, &head).unwrap();
+        o.file = head;
+        assert!(lab
+            .try_owner(o.clone(), true)
+            .is_err_and(|e| e.contains("resumable")));
+        let rt = lab.runtime(o);
+        assert!(rt.shared.progress.lock().unwrap().state.readonly);
+    }
+
+    #[test]
+    fn lane_capture_is_per_choice_revocable_and_deferred_until_real_verification() {
+        use super::super::config::Source;
+        let lab = Lab::new();
+        let mut o = lab.options("idle");
+        o.interval = 3;
+        o.source = Source::Both;
+        let rt = lab.owner(o.clone(), true);
+        let ids = [3, 4, 5];
+        let reports = [
+            Ok(GenReport {
+                generated_tokens: vec![6, 7, 8],
+                ..Default::default()
+            }),
+            Err("rejected".into()),
+            Ok(GenReport {
+                generated_tokens: vec![9, 10, 11],
+                ..Default::default()
+            }),
+        ];
+        let stale = rt.lane_capture(&ids, Request::text(None)).unwrap();
+        rt.control("modes", Some("paused")).unwrap();
+        assert!(rt.lane_capture(&ids, Request::text(None)).is_none());
+        rt.control("modes", Some("idle")).unwrap();
+        stale.finish(&ids, &reports);
+        assert_eq!(rt.shared.ring.len(), 0);
+        rt.lane_capture(&ids, Request::text(None))
+            .unwrap()
+            .finish(&ids, &reports);
+        // One prompt and two independent replies. Never join their histories.
+        assert_eq!(rt.shared.ring.len(), 6);
+        rt.lane_capture(
+            &[-1; 3],
+            Request {
+                category: None,
+                media: true,
+            },
+        )
+        .unwrap()
+        .finish(&[-1; 3], &reports);
+        assert_eq!(rt.shared.ring.len(), 10);
+        assert!(!rt.uses_drafter(&ids, Request::text(None)));
+        let mut eng = Teacher::default();
+        rt.finish_cli(&mut eng).unwrap();
+        assert_eq!(eng.counter, 0);
+        {
+            let progress = rt.shared.progress.lock().unwrap();
+            assert_eq!(progress.state.steps, 10);
+            assert_eq!(progress.state.evaluated, 0);
+            assert_eq!(progress.state.trials, 0);
+            assert!(progress.state.active.is_none());
+        }
+        drop(rt);
+        let single = lab.runtime(o);
+        assert_eq!(single.next(true, false), Some(Job::Validate));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn standalone_batch_trains_and_drains_before_reopening_as_a_seed() {
+        let lab = Lab::new();
+        let mut o = lab.options("idle,autonomous");
+        o.interval = 2;
+        let batch = BatchTeacher {
+            runtime: lab.owner(o.clone(), true),
+            max_ctx: 4096,
+        };
+        let fg = batch.foreground();
+        let tail = batch.prompt(&[3; 5120], |x| x);
+        assert!(tail.is_empty(), "assistant-only source retained the prompt");
+        batch.observe(&tail, &[9, 11, 19]);
+        assert_eq!(batch.runtime.shared.ring.len(), 2);
+        drop(fg);
+        let mut steps = 0;
+        batch
+            .finish_steps(|first| {
+                steps += 1;
+                if steps == 1 {
+                    let (ids, p) = first.unwrap();
+                    assert!(!ids.is_empty() && p.non_speculative && p.dfusion.is_none());
+                    return Ok(vec![]);
+                }
+                assert!(first.is_none());
+                Ok(vec![(
+                    0,
+                    GenReport {
+                        generated_tokens: vec![17, 19, 23, 29],
+                        ..Default::default()
+                    },
+                )])
+            })
+            .unwrap();
+        assert_eq!(steps, 2);
+        drop(batch);
+        let single = lab.runtime(o);
+        let p = single.shared.progress.lock().unwrap();
+        assert_eq!((p.state.steps, p.state.lessons, p.state.trials), (5, 1, 0));
+        drop(p);
+        assert_eq!(single.next(true, false), Some(Job::Validate));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn standalone_batch_bounds_each_prompt_and_never_joins_replies() {
+        let lab = Lab::new();
+        let mut o = lab.options("idle");
+        o.source = super::super::config::Source::Both;
+        let batch = BatchTeacher {
+            runtime: lab.owner(o, true),
+            max_ctx: 8192,
+        };
+        let fg = batch.foreground();
+        let mut ids = vec![1u32; 4097];
+        ids[0] = 3;
+        let tail = batch.prompt(&ids, |x| x as i32);
+        assert_eq!(tail, vec![1; 4096]);
+        batch.observe(&tail, &[2, 3]);
+        assert_eq!(batch.runtime.shared.ring.len(), 4096);
+        drop(fg);
+        batch
+            .finish(|_, _| panic!("idle mode requested a lesson"))
+            .unwrap();
+        assert_eq!(batch.runtime.shared.ring.len(), 0);
+    }
+
+    #[test]
+    fn bypassed_dspine_learns_only_from_permitted_replies_at_idle() {
+        use super::super::config::Source;
+        for source in [
+            Source::Assistant,
+            Source::Both,
+            Source::Prompts,
+            Source::Synthetic,
+        ] {
+            let lab = Lab::new();
+            let mut o = lab.options("idle");
+            o.source = source;
+            let rt = Runtime::create_with_format(
+                o,
+                Binding {
+                    kind: Backend::DSpine,
+                    vocab: 256,
+                    digest: [7; 32],
+                },
+                Arc::new(test_tokenizer(&[])),
+                PromptFormat::Default,
+                false,
+            )
+            .unwrap();
+            rt.shared
+                .progress
+                .lock()
+                .unwrap()
+                .state
+                .metrics
+                .entry("all".into())
+                .or_default()
+                .bypass = true;
+            let mut eng = Teacher::default();
+            let mut p = GenParams {
+                max_new: 300,
+                ..Default::default()
+            };
+            let result = rt
+                .generate_request(
+                    &mut eng,
+                    &[-1, -2, 257],
+                    &p,
+                    Request {
+                        category: Some("all"),
+                        media: true,
+                    },
+                    None,
+                    &mut |_| {},
+                )
+                .unwrap();
+            assert_eq!(eng.plain, 1);
+            assert_eq!(eng.counter, 1);
+            {
+                let q = rt.shared.replays.lock().unwrap();
+                if source.responses() {
+                    assert_eq!(q.len(), 4);
+                    let tail = result.generated_tokens.rchunks(MAX_PROMPT_ROWS);
+                    for (replay, expected) in q.iter().zip(tail) {
+                        assert_eq!(replay.ids, expected);
+                    }
+                } else {
+                    assert!(q.is_empty());
+                }
+            }
+            rt.control("modes", Some("paused")).unwrap();
+            rt.control("modes", Some("idle")).unwrap();
+            p.non_speculative = true;
+            rt.generate(&mut eng, &[1, 2, 3], &p, None, None, &mut |_| {})
+                .unwrap();
+            assert!(rt.shared.replays.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn direct_media_prompts_are_never_replayed_or_classified() {
+        use super::super::config::Source;
+        for (source, expected) in [(Source::Prompts, 0), (Source::Both, 23)] {
+            let lab = Lab::new();
+            let mut o = lab.options("idle");
+            o.source = source;
+            o.discovery = Discovery::Suggest;
+            let rt = lab.runtime(o);
+            let mut eng = Teacher::default();
+            rt.generate_request(
+                &mut eng,
+                &[-1, -2, 257],
+                &GenParams {
+                    max_new: 24,
+                    ..Default::default()
+                },
+                Request {
+                    category: None,
+                    media: true,
+                },
+                None,
+                &mut |_| {},
+            )
+            .unwrap();
+            assert_eq!(rt.shared.ring.len(), expected);
+            assert!(rt.shared.replays.lock().unwrap().is_empty());
+            rt.finish_cli(&mut eng).unwrap();
+            assert_eq!(
+                rt.shared.progress.lock().unwrap().state.steps,
+                expected as u64
+            );
+        }
+    }
+
+    #[test]
+    fn checkpoint_binds_the_selected_tokenizer_and_its_special_tokens() {
+        let lab = Lab::new();
+        let root = &lab.0;
+        let id = || Binding::new(root, None, Backend::Seed, 256, "bf16");
+        fs::write(root.join("config.json"), "{}").unwrap();
+        fs::write(root.join("weights.safetensors"), b"weights").unwrap();
+        assert!(id().is_err());
+        let compat = root.join("tokenizer-compat");
+        fs::create_dir(&compat).unwrap();
+        fs::write(compat.join("tokenizer.json"), "fallback").unwrap();
+        let fallback = id().unwrap();
+        fs::write(root.join("tiktoken.model"), "ranks").unwrap();
+        let basic = id().unwrap();
+        assert_ne!(basic, fallback);
+        fs::write(compat.join("tokenizer.json"), "ignored").unwrap();
+        assert_eq!(id().unwrap(), basic);
+        fs::write(compat.join("tokenizer_config.json"), "specials").unwrap();
+        let extended = id().unwrap();
+        assert_ne!(extended, basic);
+        fs::write(root.join("tokenizer_config.json"), "primary").unwrap();
+        let primary = id().unwrap();
+        assert_ne!(primary, extended);
+        fs::write(root.join("tiktoken.model"), "other").unwrap();
+        assert_ne!(id().unwrap(), primary);
+        fs::write(root.join("tokenizer.json"), "own").unwrap();
+        let own = id().unwrap();
+        fs::write(root.join("tiktoken.model"), "unused").unwrap();
+        assert_eq!(id().unwrap(), own);
+    }
+
     fn run(rt: &Runtime, eng: &mut Teacher) -> GenReport {
         let mut emitted = Vec::new();
         let r = rt
@@ -1723,14 +2160,14 @@ mod tests {
         let rt = lab.runtime(o);
         let sh = &rt.shared;
         let version = sh.version.load(Ordering::Acquire);
-        rt.enqueue_prompt(&[1, 2, 3], 0, version);
+        rt.enqueue_replay(&[1, 2, 3], 0, version);
         assert_eq!(sh.replays.lock().unwrap().len(), 1);
         rt.control("modes", Some("autonomous")).unwrap();
         assert!(sh.ring.enabled.load(Ordering::Acquire));
-        rt.enqueue_prompt(&[4, 5, 6], 0, version);
+        rt.enqueue_replay(&[4, 5, 6], 0, version);
         assert!(sh.replays.lock().unwrap().is_empty());
         rt.control("modes", Some("idle")).unwrap();
-        rt.enqueue_prompt(&[4, 5, 6], 0, version);
+        rt.enqueue_replay(&[4, 5, 6], 0, version);
         assert!(sh.replays.lock().unwrap().is_empty());
     }
     #[test]
@@ -1780,7 +2217,7 @@ mod tests {
         let mut eng = Teacher::default();
         let o = lab.options("idle");
         let rt = lab.runtime(o.clone());
-        assert!(!rt.uses_drafter(&[], None));
+        assert!(!rt.uses_drafter(&[], Request::text(None)));
         let before = run(&rt, &mut eng);
         rt.finish_cli(&mut eng).unwrap();
         {
@@ -1789,7 +2226,7 @@ mod tests {
         }
         rt.control("promote", None).unwrap();
         rt.control("modes", Some("paused")).unwrap();
-        assert!(rt.uses_drafter(&[], None));
+        assert!(rt.uses_drafter(&[], Request::text(None)));
         let after = run(&rt, &mut eng);
         assert_eq!(after.generated_tokens, before.generated_tokens);
         assert!(after.draft_accepted > 0 && before.drafted == 0);

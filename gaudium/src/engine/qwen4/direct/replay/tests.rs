@@ -73,7 +73,7 @@ fn cases(plan: &RowsPlan) -> BTreeMap<String, (Program, Vec<Tensor>)> {
     let mut cases = BTreeMap::new();
     let mut count = 0;
     for node in graph.node_io_views() {
-        let Some(p) = contract(node.guid, plan.rows) else {
+        let Some(p) = contract_ctx(node.guid, plan.rows, plan.max_ctx) else {
             assert!(!sequence(node.guid), "missing {}", node.guid);
             continue;
         };
@@ -150,6 +150,174 @@ fn cases(plan: &RowsPlan) -> BTreeMap<String, (Program, Vec<Tensor>)> {
     cases
 }
 
+// A pinned program refuses a foreign object, a missing operand, any changed
+// scalar word and any view that is not exactly its dense, aligned extent.
+fn refuses(p: &Program, args: &[Tensor]) {
+    let check = p.spec.validate;
+    assert!(p
+        .spec
+        .authenticate(Kernel::binary(&[0; 32]).unwrap())
+        .is_err());
+    assert!(check(&args[1..], p.scalars, &p.space).is_err());
+    if !p.scalars.is_empty() {
+        assert!(check(args, &[], &p.space).is_err());
+    }
+    for i in 0..p.scalars.len() {
+        let mut changed = p.scalars.to_vec();
+        changed[i] ^= 1;
+        assert!(check(args, &changed, &p.space).is_err());
+    }
+    for i in 0..args.len() {
+        let mut wrong = args.to_vec();
+        for axis in 0..5 {
+            wrong[i].size[axis] += 1;
+            assert!(check(&wrong, p.scalars, &p.space).is_err());
+            wrong[i] = args[i];
+        }
+        wrong[i].stride[0] += 1;
+        assert!(check(&wrong, p.scalars, &p.space).is_err());
+        wrong[i] = args[i];
+        let b = args[i].buffer;
+        let extended = Arena::hbm(MODEL, b.bytes() + 1).unwrap().backing();
+        for buffer in [
+            b.subspan(0, b.bytes() - 1).unwrap(),
+            extended,
+            extended.subspan(1, b.bytes()).unwrap(),
+        ] {
+            wrong[i].buffer = buffer;
+            assert!(check(&wrong, p.scalars, &p.space).is_err());
+        }
+    }
+    let mut altered = [p.space; 6];
+    altered[0].base[0] += 1;
+    altered[1].grid[0] += 1;
+    altered[2].box_size[0] += 1;
+    altered[3].first_tpc += 1;
+    altered[4].grid[1] += 1;
+    altered[5].box_size[1] += 1;
+    for wrong in altered {
+        assert!(check(args, p.scalars, &wrong).is_err());
+    }
+}
+
+// The points of every dispatched box, as the SDK trims the last box of an axis.
+fn points(space: &IndexSpace) -> Vec<[u32; 2]> {
+    let [x, y, 1, 1, 1] = space.grid else {
+        panic!("unexpected grid")
+    };
+    let [w, h, 1, 1, 1] = space.box_size else {
+        panic!("unexpected box")
+    };
+    assert!(w >= 1 && w <= x && h >= 1 && h <= y);
+    assert!(x.div_ceil(w) * y.div_ceil(h) <= 24);
+    assert_eq!((space.base, space.first_tpc), ([0; 5], 0));
+    let mut all = vec![];
+    for bx in (0..x).step_by(w as usize) {
+        for by in (0..y).step_by(h as usize) {
+            for i in bx..(bx + w).min(x) {
+                all.extend((by..(by + h).min(y)).map(|j| [i, j]));
+            }
+        }
+    }
+    all
+}
+
+#[test]
+fn the_score_grid_covers_each_chunk_and_row_once() {
+    for rows in WIDTHS.map(|r| r as u32) {
+        let pinned = contract("gaudium_qsa_score", rows.into()).unwrap();
+        assert_eq!(score_space(1, rows), pinned.space);
+        for chunks in 1..=MAX_CHUNKS {
+            let p = contract_ctx("gaudium_qsa_score", rows.into(), u64::from(chunks) * 4096);
+            let space = p.unwrap().space;
+            assert_eq!(space, score_space(chunks, rows));
+            let mut seen = points(&space);
+            seen.sort_unstable();
+            let want: Vec<_> = (0..chunks)
+                .flat_map(|c| (0..rows).map(move |r| [c, r]))
+                .collect();
+            assert_eq!(seen, want, "T{rows} chunks {chunks}");
+        }
+    }
+    for guid in ["gaudium_qsa_score", "gaudium_attn_prep", "gaudium_gdn_f32r"] {
+        for ctx in [0, 1, 4095, 4097, 6144, 257 * 4096, u64::MAX] {
+            assert!(contract_ctx(guid, 8, ctx).is_none());
+        }
+        assert!(contract_ctx(guid, 3, 8192).is_none());
+        assert!(contract_ctx(guid, 16, 8192).is_none());
+    }
+}
+
+// The real graph of a long context binds the pinned objects of one chunk.
+// Only the cache-shaped views and the score grid follow the context.
+#[test]
+fn long_contexts_keep_the_pinned_objects_and_bind_every_chunk() {
+    let spec = spec_35b();
+    for (chunks, widths) in [
+        (2, &[1, 8, 64][..]),
+        // An odd chunk count: a short last score box and a partial mask word.
+        (33, &WIDTHS[..]),
+        (256, &[1, 8, 64][..]),
+    ] {
+        let ctx = chunks * 4096;
+        for &rows in widths {
+            let plan = RowsPlan::build_ctx(&spec, rows, ctx).unwrap();
+            let (c, r) = (chunks as u32, rows as u32);
+            let found = cases(&plan);
+            for (guid, (p, args)) in &found {
+                let one = contract(guid, rows).unwrap();
+                assert_eq!(
+                    (p.file, p.spec.text_sha384, p.scalars, p.spec.operands),
+                    (one.file, one.spec.text_sha384, one.scalars, one.spec.operands),
+                    "{guid}"
+                );
+                assert!(spans(guid, args, ctx));
+                let chunked = Chunked::of(guid).is_some();
+                assert_eq!(chunked, !spans(guid, args, ctx + 4096), "{guid}");
+                assert_eq!(chunked, !spans(guid, args, 4096), "{guid}");
+                // The one-chunk contract refuses the views of a longer context.
+                assert_eq!(
+                    (one.spec.validate)(args, one.scalars, &one.space).is_err(),
+                    chunked,
+                    "{guid}"
+                );
+                if guid == "gaudium_qsa_score" {
+                    assert_eq!(p.space, score_space(c, r));
+                    assert_eq!(points(&p.space).len() as u32, c * r);
+                } else {
+                    assert_eq!(p.space, one.space, "{guid}");
+                }
+                refuses(p, args);
+            }
+            let size = |guid: &str, i: usize| found[guid].1[i].size;
+            // A compact query block, whole caches, and a mask bit per block.
+            assert_eq!(found["gaudium_attn_prep"].0.scalars, [r, 0, 1, 4096]);
+            assert_eq!(size("gaudium_attn_prep", 8), [256, 8 * r, 2, 1, 1]);
+            assert_eq!(size("gaudium_attn_prep", 9), [256, 4096, 2 * c, 1, 1]);
+            assert_eq!(size("gaudium_attn_prep", 5), [128, 4096 * c, 1, 1, 1]);
+            assert_eq!(size("gaudium_qsa_prep", 8), [128, 1024 * c, 1, 1, 1]);
+            assert_eq!(size("gaudium_qsa_score", 0), [1024 * c, 4 * r, 1, 1, 1]);
+            // The two-output selection object ranks every block of the context.
+            let (select, args) = &found["gaudium_qsa_select"];
+            assert_eq!(select.file, "qsa_selectb_gaudi2.o");
+            assert_eq!(args.len(), 5);
+            assert!(u64::from(1024 * c) <= crate::engine::qwen4::graphs::QSA_SELECT_MAX_BLOCKS);
+            assert_eq!(args[3].size, [64, 2 * c, r, 1, 1]);
+            assert_eq!(args[4].size, [64, c.div_ceil(2), r, 1, 1]);
+            assert_eq!(size("gaudium_qsa_gather", 3), args[4].size);
+            assert_eq!(size("gaudium_qsa_gather", 6), [256, 2176, 2 * r, 1, 1]);
+            // A validator refuses consistent views of another context on its grid.
+            if chunks == 33 {
+                let other = RowsPlan::build_ctx(&spec, rows, 2 * 4096).unwrap();
+                let (short, args) = &cases(&other)["gaudium_qsa_score"];
+                let (long, _) = &found["gaudium_qsa_score"];
+                assert!((long.spec.validate)(args, long.scalars, &long.space).is_err());
+                assert!((long.spec.validate)(args, short.scalars, &short.space).is_ok());
+            }
+        }
+    }
+}
+
 #[test]
 fn replay_contracts_match_the_graph_at_every_width_and_parity() {
     assert!(contract("gaudium_gdn_f32r", 3).is_none());
@@ -176,38 +344,7 @@ fn replay_contracts_match_the_graph_at_every_width_and_parity() {
         assert!(cases["gaudium_accept_t"].0.scalars.is_empty());
         for (guid, (p, args)) in cases {
             let check = p.spec.validate;
-            assert!(p
-                .spec
-                .authenticate(Kernel::binary(&[0; 32]).unwrap())
-                .is_err());
-            assert!(check(&args[1..], p.scalars, &p.space).is_err());
-            if !p.scalars.is_empty() {
-                assert!(check(&args, &[], &p.space).is_err());
-            }
-            for i in 0..p.scalars.len() {
-                let mut changed = p.scalars.to_vec();
-                changed[i] ^= 1;
-                assert!(check(&args, &changed, &p.space).is_err());
-            }
-            for i in 0..args.len() {
-                let mut wrong = args.clone();
-                wrong[i].size[0] += 1;
-                assert!(check(&wrong, p.scalars, &p.space).is_err());
-                wrong[i] = args[i];
-                wrong[i].stride[0] += 1;
-                assert!(check(&wrong, p.scalars, &p.space).is_err());
-                wrong[i] = args[i];
-                let b = args[i].buffer;
-                let extended = Arena::hbm(MODEL, b.bytes() + 1).unwrap().backing();
-                for buffer in [
-                    b.subspan(0, b.bytes() - 1).unwrap(),
-                    extended,
-                    extended.subspan(1, b.bytes()).unwrap(),
-                ] {
-                    wrong[i].buffer = buffer;
-                    assert!(check(&wrong, p.scalars, &p.space).is_err());
-                }
-            }
+            refuses(&p, &args);
             // Independently check the index geometry returned by the glue.
             let (grid, boxes) = match guid.as_str() {
                 "gaudium_gdn_prep" | "gaudium_ple_conv" => ([64, 1], 16),
@@ -752,7 +889,10 @@ fn release_objects_authenticate_and_require_the_expected_vlm_mode() {
         .subspan(hbm.bytes() - KERNEL_BYTES, KERNEL_BYTES)
         .unwrap();
     let owned = [hbm, Arena::sram(SRAM_BYTES).unwrap().backing()];
-    for plan in plans() {
+    // The SDK also admits the long-context views and the short last score box.
+    let long = [(8, 33), (1, 256), (8, 256), (64, 256)]
+        .map(|(rows, chunks)| RowsPlan::build_ctx(&spec_35b(), rows, chunks * 4096).unwrap());
+    for plan in plans().into_iter().chain(long) {
         for (guid, (p, args)) in cases(&plan) {
             let data = experts::object(&dir, p.file).unwrap();
             let program = experts::checked(&data, p.file, p.spec).unwrap();

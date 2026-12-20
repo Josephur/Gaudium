@@ -740,18 +740,6 @@ pub(super) fn pf_softmax_short_full() -> Program {
     )
 }
 
-pub(super) fn softmax_short_full_rows() -> Program {
-    signature!(
-        "mg_softmax_gaudi2.o",
-        MG_SOFTMAX_PIN,
-        space([512, 1, 1, 1, 1], [32, 1, 1, 1, 1]),
-        [ROWS, 0, ATTN_SCALE_BITS, 0, 0],
-        Input(F32) => [SWA_RING, 256, N_KV_HEADS],
-        Input(I32) => [1],
-        Output(Bf16) => [SWA_RING, 256, N_KV_HEADS],
-    )
-}
-
 pub(super) fn pf_swa_attn_gate() -> Program {
     signature!(
         "mg_attn_gate_gaudi2.o",
@@ -778,54 +766,6 @@ macro_rules! pf_online_softmax_4k_prog {
             Output(F32) => [HEAD_DIM, PF_M_ATTN],
         )
     };
-}
-
-macro_rules! blk_online_softmax_4k_prog {
-    ($off:expr) => {
-        signature!(
-            "mg_online_softmax_4k_gaudi2.o",
-            MG_ONLINE_SOFTMAX_4K_PIN,
-            space([256, 1, 1, 1, 1], [11, 1, 1, 1, 1]),
-            [ROWS, ATTN_SCALE_BITS, $off],
-            Input(Bf16) => [4096, 256],
-            Input(I32) => [1],
-            Input(I32) => [64],
-            Output(Bf16) => [4096, 256],
-            Output(F32) => [HEAD_DIM, 256],
-        )
-    };
-}
-
-pub(super) fn blk_online_accum_4k_first() -> Program {
-    signature!(
-        "mg_online_accum_4k_gaudi2.o",
-        MG_ONLINE_ACCUM_4K_PIN,
-        space([512, 1, 1, 1, 1], [22, 1, 1, 1, 1]),
-        [256, 1],
-        Input(Bf16) => [HEAD_DIM, 256],
-        Input(Bf16) => [HEAD_DIM, 256],
-        Input(F32) => [HEAD_DIM, 256, N_KV_HEADS],
-        Input(F32) => [HEAD_DIM, 256, N_KV_HEADS],
-        Input(F32) => [HEAD_DIM, 256, N_KV_HEADS],
-        Output(F32) => [HEAD_DIM, 256, N_KV_HEADS],
-        Output(F32) => [HEAD_DIM, 256, N_KV_HEADS],
-    )
-}
-
-pub(super) fn blk_online_accum_4k_merge() -> Program {
-    signature!(
-        "mg_online_accum_4k_gaudi2.o",
-        MG_ONLINE_ACCUM_4K_PIN,
-        space([512, 1, 1, 1, 1], [22, 1, 1, 1, 1]),
-        [256, 0],
-        Input(Bf16) => [HEAD_DIM, 256],
-        Input(Bf16) => [HEAD_DIM, 256],
-        Input(F32) => [HEAD_DIM, 256, N_KV_HEADS],
-        Input(F32) => [HEAD_DIM, 256, N_KV_HEADS],
-        Input(F32) => [HEAD_DIM, 256, N_KV_HEADS],
-        Output(F32) => [HEAD_DIM, 256, N_KV_HEADS],
-        Output(F32) => [HEAD_DIM, 256, N_KV_HEADS],
-    )
 }
 
 pub(super) fn pf_online_accum_4k_first() -> Program {
@@ -1031,7 +971,6 @@ pub(super) struct Slots {
     pub(super) swa_stage: Slot,
     pub(super) short_stage: Slot,
     pub(super) pf_softmax_short_full: Slot,
-    pub(super) softmax_short_full_rows: Slot,
     pub(super) pf_swa_attn_gate: Slot,
     pub(super) argmax_rows: Slot,
     pub(super) pf_embed: Slot,
@@ -1046,9 +985,6 @@ pub(super) struct Slots {
     pub(super) pf_online_softmax_4k: [Slot; 4],
     pub(super) pf_online_accum_4k_first: Slot,
     pub(super) pf_online_accum_4k_merge: Slot,
-    pub(super) blk_online_softmax_4k: [Slot; 4],
-    pub(super) blk_online_accum_4k_first: Slot,
-    pub(super) blk_online_accum_4k_merge: Slot,
     #[allow(dead_code)]
     pub(super) pf_online_accum_first: Slot,
     #[allow(dead_code)]
@@ -1106,7 +1042,6 @@ impl Slots {
             swa_stage: texts.load(swa_stage(), dir)?,
             short_stage: texts.load(short_stage(), dir)?,
             pf_softmax_short_full: texts.load(pf_softmax_short_full(), dir)?,
-            softmax_short_full_rows: texts.load(softmax_short_full_rows(), dir)?,
             pf_swa_attn_gate: texts.load(pf_swa_attn_gate(), dir)?,
             argmax_rows: texts.load(argmax_rows(), dir)?,
             pf_embed: texts.load(pf_embed(), dir)?,
@@ -1125,14 +1060,6 @@ impl Slots {
             ],
             pf_online_accum_4k_first: texts.load(pf_online_accum_4k_first(), dir)?,
             pf_online_accum_4k_merge: texts.load(pf_online_accum_4k_merge(), dir)?,
-            blk_online_softmax_4k: [
-                texts.load(blk_online_softmax_4k_prog!(0), dir)?,
-                texts.load(blk_online_softmax_4k_prog!(4096), dir)?,
-                texts.load(blk_online_softmax_4k_prog!(8192), dir)?,
-                texts.load(blk_online_softmax_4k_prog!(12288), dir)?,
-            ],
-            blk_online_accum_4k_first: texts.load(blk_online_accum_4k_first(), dir)?,
-            blk_online_accum_4k_merge: texts.load(blk_online_accum_4k_merge(), dir)?,
             pf_online_accum_first: texts.load(pf_online_accum_first(), dir)?,
             pf_online_accum_merge: texts.load(pf_online_accum_merge(), dir)?,
             pf_attn_gate: texts.load(pf_attn_gate(), dir)?,

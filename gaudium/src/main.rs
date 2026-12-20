@@ -1025,6 +1025,10 @@ fn print_usage() {
          \x20                       whose reading is taken (BF16, before the projection) to\n\
          \x20                       <dir>/rows-<n>.bf16, n counting from 0 (tools/steer/dimmer.py\n\
          \x20                       reading makes a prompt reading from them)\n\
+         \x20 GAUDIUM_DIRECT_STOCK_CONFIG  Absolute stock-sram.json path for stock Qwen3.8\n\
+         \x20                       and Muse Glimmer server workers alongside Qwen4.\n\
+         \x20                       Overrides the inherited SCAL patch and clears the private\n\
+         \x20                       image path in those children only.\n\
          \x20 GAUDIUM_MG_KERNELS    Directory of the Muse Glimmer Direct-SCAL TPC kernels\n\
          \x20                       (mg_*_gaudi2.o). Overrides the default build/mg-kernels\n\
          \x20                       lookup beside the binary.\n\
@@ -1210,52 +1214,54 @@ fn print_usage() {
          \x20                       other families: the model's own template, reasoning off with --no-think)\n\
          \x20 --no-think            Disable thinking block (with --chat)\n\
          \x20 --system <text>       System prompt (with --chat)\n\
-         \x20 --q3-direct <H6>      Direct-SCAL DSpine for Qwen3.8-27B on Linux x86-64.\n\
-         \x20                       Supply H6, --draft-model and one lane. Context 4096 or 262144.\n\
-         \x20                       BF16 or FP8 with a matching drafter and BF16 KV and head.\n\
-         \x20                       Uses the host image tower and a single external card lease.\n\
+         \x20 --q3-direct <H6>      Direct-SCAL for Qwen3.8-27B on Linux x86-64.\n\
+         \x20                       Use BF16 or FP8 with BF16 KV and head. A single lane\n\
+         \x20                       supports context 4096 or 262144 and host vision.\n\
+         \x20                       Supply a matching DSpine --draft-model, or omit it\n\
+         \x20                       with --dfusion-file to learn a seed (K=7 or 15).\n\
          \x20                       In --serve, a positive --prefix-cache keeps one complete\n\
          \x20                       text prompt in HBM. Use --prefix-cache 0 to disable reuse.\n\
-         \x20 --q3-direct-model <id> With --serve, select this exact DSpine alias. Repeat for\n\
-         \x20                       BF16 and FP8. Set --model-ctx id=262144 (or 4096),\n\
-         \x20                       --parallel id=1 and --draft-model id=path. Select\n\
-         \x20                       --model-vision id=host or off.\n\
-         \x20                       Requires --q3-direct and a staged --q3-direct-nic profile.\n\
+         \x20 --q3-direct-model <id> With --serve, select a Direct Qwen3.8 alias by ID.\n\
+         \x20                       Repeat for BF16 and FP8. Use --draft-model id=path for\n\
+         \x20                       DSpine and --model-vision id=host or off. A staged\n\
+         \x20                       --q3-direct-nic profile is needed for NIC taps only.\n\
          \x20 --q3-nic-profile stage <nic> <dir>  Stage a guarded NIC with stock compute.\n\
          \x20 --q3-nic-profile preflight <dir>    Verify a staged profile offline.\n\
          \x20                       --q3-direct-worker is an internal socket entry point.\n\
          \x20 --q3-direct-nic <dir> Staged Direct NIC profile for radar, mind reader or\n\
          \x20                       observatory. With no taps, just verify the profile.\n\
          \x20                       Without a profile, use stock NICs.\n\
-         \x20 --q4-direct <H6>      Experimental --generate or --serve on Linux x86-64. Qwen4 BF16,\n\
-         \x20                       text, one lane, --max-ctx 4096 (3968 usable tokens). Default K=0.\n\
-         \x20                       Greedy --generate also supports --spec dflash2 --draft-model DIR\n\
-         \x20                       with --q4-direct-g2r1 reports and --q4-direct-plan token.\n\
-         \x20                       DFlash2 picks K=1, 3 or 7 per step. Pin one with --draft-k.\n\
-         \x20                       Use --compare-k0 to check IDs. DFlash2 requires prefix caching,\n\
-         \x20                       NIC taps, captures and profiling to be disabled.\n\
-         \x20                       Greedy uses the card argmax. Positive temperatures use the\n\
-         \x20                       host sampler with --seed, --top-k, --top-p and --min-p.\n\
-         \x20                       Requires gaudi-card, verified H6 and the Compact MME SCAL patch.\n\
-         \x20                       Omit global runtime flags except the optional NIC taps below.\n\
-         \x20                       Direct serving takes one Qwen4-35B-A3B model, an external\n\
-         \x20                       card lease and text input only. No draft or recipe options.\n\
-         \x20                       Direct prefix reuse is off by default. --prefix-cache 1..16\n\
-         \x20                       keeps prompt states on the card (about 219 MiB per position).\n\
-         \x20                       Use cache_prompt: false for a fresh prefill. Run archive and\n\
-         \x20                       readout capture jobs separately from prefix reuse.\n\
+         \x20 --q4-direct <H6>      Direct-SCAL for Qwen4-35B-A3B BF16 on Linux x86-64.\n\
+         \x20                       Plain --generate uses text at context 4096 by default.\n\
+         \x20                       One-lane DFlash2 and DFusion runs support host vision\n\
+         \x20                       and multiples of 4096 through 1048576, subject to HBM.\n\
+         \x20                       With --dfusion-file, omit --draft-model to learn a seed.\n\
+         \x20                       The verifier uses --q4-direct-g2r1 reports and\n\
+         \x20                       --q4-direct-plan token (both default with DFusion).\n\
+         \x20                       Use --spec dflash2 --draft-model DIR to run the external\n\
+         \x20                       drafter. It adapts K=1, 3 or 7. Pin one with --draft-k\n\
+         \x20                       under --generate. Check token IDs with --compare-k0.\n\
+         \x20                       Greedy uses the card argmax. Positive temperatures use\n\
+         \x20                       the host sampler with --seed, --top-k, --top-p and --min-p.\n\
+         \x20                       Requires a card grant, verified H6 and staged MME images.\n\
+         \x20                       Standalone block verification excludes prefix caching,\n\
+         \x20                       NIC taps, captures and --profile-steps.\n\
+         \x20                       Plain Direct prefix reuse is off by default. With\n\
+         \x20                       --prefix-cache 1..16 a state uses about 219 MiB per slot.\n\
+         \x20                       Use cache_prompt=false for a fresh prefill. Run archive\n\
+         \x20                       and readout capture jobs separately from prefix reuse.\n\
          \x20                       For --generate, --profile-steps records rows. Its TSV gives\n\
          \x20                       QMAN program boundaries. Supply a new path for each trace.\n\
          \x20 --q4-direct-g2r1 <parallel|reports>  With --q4-direct, require a pinned G2R1 MME\n\
          \x20                       image on both cores. Use parallel MMIO (needs two CPUs) or\n\
          \x20                       guarded reports. The original Compact image is the default.\n\
-         \x20 --q4-direct-model <id> With --serve, select a separate BF16 text alias.\n\
-         \x20                       Other models stay on Wave. Repeat for more IDs.\n\
-         \x20                       Use one lane, context 4096, no vision,\n\
-         \x20                       Reports, token and an absolute --q4-direct-nic profile.\n\
-         \x20                       Add --draft-model <id>=<dir> for adaptive DFlash2 (K=1,3,7)\n\
-         \x20                       on greedy or sampled requests. Constraints and logprobs use\n\
-         \x20                       K=0. A DFlash2 alias does not cache prompt prefixes.\n\
+         \x20 --q4-direct-model <id> With --serve, select a BF16 Direct alias. Repeat for more IDs.\n\
+         \x20                       Use reports and token. Supply a staged --q4-direct-nic\n\
+         \x20                       profile for NIC taps. On one lane, --draft-model id=dir\n\
+         \x20                       selects adaptive DFlash2. With --dfusion-file and no\n\
+         \x20                       external drafter the seed uses K=7 by default.\n\
+         \x20                       Constraints and logprobs use K=0. The block verifier\n\
+         \x20                       does not cache prompt prefixes.\n\
          \x20                       --q4-direct-worker is an internal socket entry point.\n\
          \x20                       --mg-direct-worker is an internal socket entry point.\n\
          \x20 --q4-direct-nic <dir> With --q4-direct, verify the staged scale-up NICs at boot.\n\
@@ -1275,18 +1281,15 @@ fn print_usage() {
          \x20                       With reports, windowed and tpc-trains stream within credits.\n\
          \x20                       Rows selected by --profile-steps use the traced submission.\n\
          \x20 --mg-direct <H6>      Direct-SCAL for Muse-Glimmer-1.5-30B on Linux x86-64.\n\
-         \x20                       BF16, text, one lane, greedy, context up to 1048576. With --generate,\n\
-         \x20                       run the checkpoint given by --model. With --serve, pair with\n\
-         \x20                       --mg-direct-model. Kernels come from GAUDIUM_MG_KERNELS or\n\
-         \x20                       build/mg-kernels beside the binary.\n\
-         \x20 --mg-dflash2 <dir>    With --mg-direct --generate, enable DFlash2 speculative\n\
-         \x20                       decoding from this assistant checkpoint directory\n\
-         \x20                       (Muse-Glimmer-1.5-30B-assistant). Greedy and lossless:\n\
-         \x20                       output tokens are identical to the non-speculative run.\n\
-         \x20 --mg-direct-model <id> With --serve, select this exact Muse Glimmer alias for\n\
-         \x20                       --mg-direct. Repeat for more IDs. Each alias needs context\n\
-         \x20                       at most 1048576, one lane, no draft or embedding options; host vision allowed.\n\
-         \x20                       Requires --mg-direct and an external card lease.\n\
+         \x20                       BF16, greedy or sampled, host vision, up to 1048576\n\
+         \x20                       tokens on one lane. Kernels come from GAUDIUM_MG_KERNELS\n\
+         \x20                       or build/mg-kernels beside the binary.\n\
+         \x20 --mg-dflash2 <dir>    With --mg-direct --generate, use the matching assistant\n\
+         \x20                       at K=15. With --dfusion-file, --draft-model is also\n\
+         \x20                       accepted. Omit both to learn a seed with DFusion.\n\
+         \x20 --mg-direct-model <id> With --serve, select a Direct Muse Glimmer alias.\n\
+         \x20                       Repeat for more IDs. Use --draft-model id=dir for its\n\
+         \x20                       assistant. Only one lane supports drafting and vision.\n\
          \x20 --mg-direct-verify <model> <ref> <kernels> <H6>  Verify Muse Glimmer Direct-SCAL\n\
          \x20                       kernels, layers and full-model logits against CPU references\n\
          \x20                       (opens the leased card; no server).\n\
@@ -1395,18 +1398,27 @@ fn print_usage() {
          \x20                       state behind: its AFTER TOKENS lines must equal the tokens of\n\
          \x20                       the same request on an engine that never saw an image)\n\
          \x20 --after-prompt-file <p>  The same with a text prompt, formatted like --prompt\n\
-         \x20DFusion (optional for --generate and --serve, one selected text model):\n\
-         \x20 --dfusion-file <path>    Create or resume a private checkpoint. With --spec dspine\n\
-         \x20                         use Qwen3.8-27B Direct. Use --spec dflash2 for one dense\n\
-         \x20                         Qwen3-family Wave lane at K=7. Without a drafter, train a\n\
-         \x20                         seed for a dense Qwen3-family Wave verifier (--spec dfusion).\n\
-         \x20                         --build-cache --spec dfusion prepares this verifier offline\n\
-         \x20                         without a checkpoint or other DFusion flags.\n\
+         \x20DFusion (optional for --generate, --serve and standalone Direct batches)\n\
+         \x20 --dfusion-file <path>    Create or resume a private proposal head. Direct supports\n\
+         \x20                         Qwen3.8-27B with DSpine, Qwen4-35B-A3B with DFlash2\n\
+         \x20                         and Muse Glimmer with its DFlash2 assistant. Omit\n\
+         \x20                         --draft-model to learn a seed from the target alone.\n\
+         \x20                         One lane can verify and deploy proposals. Parallel\n\
+         \x20                         Direct BF16 K=0 lanes can teach a seed from text.\n\
+         \x20                         The three standalone Direct batch commands also teach\n\
+         \x20                         at K=0. Each CLI drains examples and eligible lessons\n\
+         \x20                         before close. Only input jobs go to the batch output.\n\
+         \x20                         Resume with --parallel 1 for validation and use.\n\
+         \x20                         For media requests, only verified replies can train.\n\
+         \x20                         Use one file per target, precision and draft backend.\n\
+         \x20                         A single served model needs only its Direct H6 flag.\n\
+         \x20                         --build-cache --spec dfusion prepares a dense Qwen3\n\
+         \x20                         recipe verifier offline without a checkpoint.\n\
          \x20 --dfusion-model <id>     Select the served model (required for multiple models).\n\
          \x20 --dfusion-modes <list>   passive,idle,autonomous in any combination, paused to\n\
          \x20                         infer only or disabled to bypass. Default idle.\n\
          \x20 --dfusion-threshold <p>  Accepted drafts / verified drafts at fixed K. Use one\n\
-         \x20                         percentage (50% default) or code=80%,prose=30%.\n\
+         \x20                         percentage (50% default) or code=90%,prose=25%.\n\
          \x20 --dfusion-source <name>  assistant (default), prompts, both or synthetic only.\n\
          \x20 --dfusion-ram <size>     Host training limit (default 64MiB). B, KiB, MiB, GiB.\n\
          \x20 --dfusion-hbm <size>     Extra training HBM ceiling (host learner uses zero).\n\
@@ -2139,9 +2151,10 @@ fn check_direct_options(
     ctx: u64,
 ) -> Result<(), String> {
     let direct = flags.contains(&"--q4-direct");
-    let verify = direct && flags.contains(&"--spec");
+    let fusion = direct && flags.contains(&"--dfusion-file");
+    let verify = direct && (fusion || flags.contains(&"--spec"));
     if verify {
-        if !flags.contains(&"--draft-model") {
+        if !fusion && !flags.contains(&"--draft-model") {
             return Err("Direct Qwen4 speculation needs --spec dflash2 --draft-model DIR".into());
         }
         let incompatible = flags.iter().any(|f| {
@@ -2149,12 +2162,11 @@ fn check_direct_options(
                 *f,
                 "--q4-direct-nic" | "--prefix-cache" | "--q4-save-prefill"
                     | "--q4-resume-prefill" | "--q4-save-readout" | "--profile-steps"
-                    | "--force-tokens-file" | "--sample-check" | "--sampling"
-                    | "--top-k" | "--top-p" | "--min-p"
+                    | "--force-tokens-file" | "--sample-check"
             )
         });
-        if temperature != 0.0 || incompatible {
-            return Err("Direct DFlash2 requires standalone greedy generation without captures, taps or a prefix cache".into());
+        if incompatible {
+            return Err("Standalone Direct block verification requires generation without captures, taps or a prefix cache".into());
         }
     }
     let save = flags.contains(&"--q4-save-prefill");
@@ -2172,6 +2184,9 @@ fn check_direct_options(
     for &name in flags {
         match name {
             "--spec" | "--draft-model" | "--draft-k" | "--compare-k0" if verify => {}
+            "--dfusion-file" if fusion => {}
+            "--image" | "--image-raw" | "--vision-host" | "--vision-host-mb"
+            | "--vision-max-patches" if verify => {}
             "--q4-direct-g2r1" | "--q4-direct-plan" | "--q4-direct-nic" | "--q4-save-readout" if direct => {}
             "--prefix-cache" if direct && !save && !resume && !flags.contains(&"--q4-save-readout") => {}
             "--seed" if direct || save || resume || steps => {}
@@ -2213,10 +2228,10 @@ fn check_direct_options(
         || temperature < 0.0
         || (!direct && !resume && !steps && temperature != 0.0)
         || !matches!(precision, WeightPrecision::Bf16 | WeightPrecision::Auto)
-        || ctx != KV_CHUNK
+        || (ctx != KV_CHUNK && !(verify && ctx.is_multiple_of(KV_CHUNK) && (KV_CHUNK..=1_048_576).contains(&ctx)))
     {
         return Err(
-            "Qwen4 direct comparison requires BF16 text at context 4096, a finite nonnegative temperature, and greedy sampling when saving prefill".into(),
+            "Qwen4 Direct requires BF16, context 4096 (block verification accepts multiples up to 1048576), a finite nonnegative temperature and greedy saves".into(),
         );
     }
     Ok(())
@@ -2879,12 +2894,33 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     }
 
     let df_options = df_args.finish()?;
+    let direct_generation = q3_h6.is_some() || direct_h6.is_some() || mg_h6.is_some();
     if let Some(o) = &df_options {
         if o.model.is_some() || build_cache || embed_mode {
-            return Err("DFusion generation requires a text run. Use --dfusion-model only with --serve".into());
+            return Err("DFusion needs generation. Use --dfusion-model only with --serve".into());
+        }
+        if let Some(dir) = &mg_dflash2 {
+            if draft_model.replace(dir.clone()).is_some() {
+                return Err("choose one of --mg-dflash2 and --draft-model".into());
+            }
         }
         if spec_method.is_none() {
-            spec_method = Some("dfusion".to_owned());
+            let method = if draft_model.is_none() {
+                "dfusion"
+            } else if q3_h6.is_some() {
+                "dspine"
+            } else {
+                "dflash2"
+            };
+            spec_method = Some(method.to_owned());
+        }
+        if direct_h6.is_some() {
+            generation_flags.push("--dfusion-file");
+            direct_plan.get_or_insert_with(|| "token".to_owned());
+            direct_g2r1.get_or_insert_with(|| "reports".to_owned());
+        }
+        if mg_h6.is_some() {
+            mg_dflash2 = draft_model.clone();
         }
     }
     let model_dir =
@@ -2929,9 +2965,12 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
         if !direct_front || !args.first().is_some_and(|a| a == "--generate") {
             return Err("--mg-direct requires --generate first without global runtime options".into());
         }
-        if params.temperature != 0.0 || spec_method.is_some() {
-            return Err("Direct Muse Glimmer supports greedy decoding only (temperature 0, no --spec; use --mg-dflash2 <dir> for DFlash2)".into());
+        if spec_method.as_deref().is_some_and(|method|
+            df_options.is_none() || !matches!(method, "dfusion" | "dflash2"))
+        {
+            return Err("Direct Muse Glimmer accepts --mg-dflash2 for the assistant or --dfusion-file for a seed".into());
         }
+        vision_host = true;
         if max_ctx > 1_048_576 {
             return Err("Direct Muse Glimmer supports --max-ctx up to 1048576".into());
         }
@@ -2952,8 +2991,11 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
         if resume_prefill.is_some() && profile_windows.iter().any(|w| w.prefill) {
             return Err("restored prefixes have no prefill steps to profile".into());
         }
-        if direct_h6.is_some() && spec_method.as_deref().is_some_and(|m| m != "dflash2") {
-            return Err("Direct Qwen4 speculation supports only --spec dflash2".into());
+        if direct_h6.is_some() && spec_method.as_deref().is_some_and(|m| !matches!(m, "dflash2" | "dfusion")) {
+            return Err("Direct Qwen4 supports DFlash2 or a DFusion seed".into());
+        }
+        if direct_h6.is_some() && (!image_args.is_empty() || vision_max_patches > 0) {
+            vision_host = true;
         }
         check_direct_options(&generation_flags, params.temperature, precision, max_ctx)?;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -3277,8 +3319,8 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     }
     cfg.prefill = prefill_opts;
     let with_images: Vec<&gaudium::vision::cli::CliImages> = request_images.iter().flatten().collect();
-    if df_options.is_some() && (!with_images.is_empty() || !audio_clips.is_empty()) {
-        return Err("DFusion generation requires text-only inputs".into());
+    if df_options.is_some() && ((!direct_generation && !with_images.is_empty()) || !audio_clips.is_empty()) {
+        return Err("DFusion supports text generation and Direct host images".into());
     }
     if !with_images.is_empty() {
         gaudium::vision::cli::configure_requests(&with_images, &mut cfg, vision_max_patches);
@@ -3308,6 +3350,7 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
             || (method == "dflash2" && is_qwen4);
         if draft_k.is_empty() && !engine_widths {
             draft_k.push(match method.as_str() {
+                "dflash2" | "dfusion" if mg_h6.is_some() => 15,
                 "dflash2" | "dfusion" => 7,
                 "mtp" | "assistant" => 4,
                 "layerskip" => {
@@ -3471,7 +3514,7 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     }
 
     let dfusion = df_options.map(|opts| {
-        gaudium::dfusion::Runtime::open(opts, &cfg, q3_h6.is_some(), tok.clone())
+        gaudium::dfusion::Runtime::open(opts, &cfg, direct_generation, tok.clone())
     }).transpose()?;
     // Stop requests (SIGINT/SIGTERM) end generation between synced launches, never mid-launch.
     gaudium::signals::install();
@@ -3655,12 +3698,15 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
         // step taps (`--context-radar`, `--tap-capture`): this run's readout tap
         let (tapped, insight_tap, nll_tap) = tapped_params(params);
         let params = &tapped;
-        let mut report = gaudium::dfusion::generate(
+        let mut report = gaudium::dfusion::generate_request(
             dfusion.as_ref(),
             engine.as_mut(),
             prompt_ids,
             params,
-            None,
+            gaudium::dfusion::Request {
+                category: None,
+                media: request_images[prompt_idx].is_some() || (prompt_idx == 0 && !audio_clips.is_empty()),
+            },
             Some(gaudium::signals::term_flag()),
             &mut |id| {
                 if !tok.is_special(id) {
@@ -5604,6 +5650,23 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
     if q3_nic.is_some() && q3_h6.is_none() {
         return Err("--q3-direct-nic requires --q3-direct".into());
     }
+    // The standalone DFusion spelling selects the same isolated owner and
+    // request protocol as an explicitly routed alias, even without NIC taps.
+    if cfg.dfusion.is_some() && cfg.models.len() == 1
+        && q3_models.is_empty() && direct_models.is_empty() && mg_models.is_empty()
+    {
+        let id = &cfg.models[0].id;
+        match (q3_h6.is_some(), direct_h6.is_some(), mg_h6.is_some()) {
+            (true, false, false) => q3_models.push(id.clone()),
+            (false, true, false) => direct_models.push(id.clone()),
+            (false, false, true) => mg_models.push(id.clone()),
+            (false, false, false) => {}
+            _ => return Err("select one Direct backend per DFusion model".into()),
+        }
+    }
+    if mg_h6.is_some() && mg_models.is_empty() {
+        return Err("select the Muse Glimmer alias with --mg-direct-model".into());
+    }
     if !q3_models.is_empty() || !direct_models.is_empty() || !mg_models.is_empty() {
         if !serve_flags.contains(&"--serve") || build_cache || step_prefill {
             return Err("Direct aliases require --serve without recipe builds or step comparisons".into());
@@ -6503,19 +6566,34 @@ mod tests {
         let direct = "--q4-direct";
         let verify = [direct, "--spec", "--draft-model", "--draft-k", "--compare-k0"];
         assert!(check(&verify, 0., Bf16, 4096).is_ok());
-        assert!(check(&verify, 0.25, Bf16, 4096).is_err());
+        assert!(check(&verify, 0.25, Bf16, 4096).is_ok());
+        for flag in ["--sampling", "--top-p", "--top-k", "--min-p"] {
+            let mut sampled = verify.to_vec();
+            sampled.push(flag);
+            assert!(check(&sampled, 0.65, Bf16, 4096).is_ok());
+        }
         assert!(check(&[direct, "--spec"], 0., Bf16, 4096).is_err());
         for flag in ["--draft-model", "--draft-k", "--compare-k0"] {
             assert!(check(&[direct, flag], 0., Bf16, 4096).is_err());
         }
-        for flag in ["--prefix-cache", "--q4-direct-nic", "--q4-save-readout", "--image",
-            "--profile-steps", "--sampling", "--top-p", "--force-tokens-file"]
+        for flag in ["--prefix-cache", "--q4-direct-nic", "--q4-save-readout",
+            "--profile-steps", "--force-tokens-file"]
         {
             let mut disallowed = verify.to_vec();
             disallowed.push(flag);
             assert!(check(&disallowed, 0., Bf16, 4096).is_err(), "{flag}");
         }
 
+        for ctx in [4096, 8192, 262144, 1048576] {
+            for extra in [&[][..], &["--spec", "--draft-model"], &["--image", "--vision-host"]] {
+                let mut flags = vec![direct, "--dfusion-file", "--compare-k0"];
+                flags.extend_from_slice(extra);
+                assert!(check(&flags, 0., Bf16, ctx).is_ok());
+            }
+        }
+        for ctx in [0, 4097, 1_052_672, u64::MAX] {
+            assert!(check(&[direct, "--dfusion-file"], 0., Bf16, ctx).is_err());
+        }
         let steps = "--q4-step-prefill";
         assert!(check(&[steps, save, "--seed"], 0., Bf16, 4096).is_ok());
         assert!(check(&[steps, "--sampling", "--cache-dir"], 0.7, Bf16, 4096).is_ok());

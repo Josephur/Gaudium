@@ -121,9 +121,6 @@ pub(super) struct BlockScratch {
     pub(super) logits_out: Span,
     pub(super) taps_cat: Span,
     pub(super) argmax_out: Span,
-    pub(super) sram_4k_scores: [Span; 2],
-    pub(super) sram_4k_probs: [Span; 2],
-    pub(super) sram_4k_pv: [Span; 2],
 }
 
 impl BlockScratch {
@@ -427,6 +424,7 @@ impl ModelLayout {
         dummy.total_bytes.next_multiple_of(4096)
     }
 
+    #[cfg(test)]
     pub(super) fn build(base: u64, capacity: u64) -> Result<Self> {
         Self::build_draft(base, capacity, false)
     }
@@ -893,9 +891,6 @@ impl ModelLayout {
                 logits_out: b_logits_out,
                 taps_cat: b_taps_cat,
                 argmax_out: b_argmax_out,
-                sram_4k_scores: [b_argmax_out, b_argmax_out],
-                sram_4k_probs: [b_argmax_out, b_argmax_out],
-                sram_4k_pv: [b_argmax_out, b_argmax_out],
             },
             prefill: PrefillScratch {
                 tok_ids: pf_tok_ids,

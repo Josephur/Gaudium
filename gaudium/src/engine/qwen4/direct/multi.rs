@@ -253,8 +253,13 @@ impl Bound<'_> {
         Ok(Tensor::dense(s, &dims)?)
     }
     fn kernel(&self, n: &NodeIoView<'_>) -> Result<Work> {
+        let replay = !self.p.batched
+            && crate::core::lanes::slot_bound(n.name).is_none()
+            && replay::contract(n.guid, self.p.rows).is_some();
         let p = if crate::core::lanes::slot_bound(n.name).is_some() {
             super::sequence::contract_ctx(n.guid, self.p.max_ctx)
+        } else if replay {
+            replay::contract_ctx(n.guid, self.p.rows, self.p.max_ctx)
         } else {
             contract(n.guid, self.p.rows)
         }
@@ -265,6 +270,11 @@ impl Bound<'_> {
             .chain(&n.outputs)
             .map(|t| self.tensor(t, n.guid == "silu_fwd_bf16"))
             .collect::<Result<Vec<_>>>()?;
+        // TODO(rusty-bends-overhaul): a replay kernel binds the caches,
+        // tables and masks of the plan's own context and of no other.
+        if replay && !replay::spans(n.guid, &args, self.p.max_ctx) {
+            return Err(format!("{} does not span the planned context", n.name).into());
+        }
         Work::kernel(p, args, None)
     }
     fn embedding(&self, n: &NodeIoView<'_>, out: &mut Vec<Work>) -> Result<()> {
@@ -736,16 +746,38 @@ impl Section<'_> {
             }
             start += g.len();
         }
+        // TODO(rusty-bends-overhaul): the row panels of one indexer product
+        // run one after another, so one descriptor list of it is in flight.
+        for i in 1..self.labels.len() {
+            if panel(&self.labels[i]).is_some_and(|p| panel(&self.labels[i - 1]) == Some(p)) {
+                mandatory[i].push(i - 1);
+            }
+        }
         mandatory
     }
 }
 
+// The indexer product of a layer when its label names one of its row panels.
+fn panel(label: &str) -> Option<&str> {
+    let (product, index) = label.rsplit_once('_')?;
+    (product.ends_with("_qsa_dot") && index.bytes().all(|b| b.is_ascii_digit())).then_some(product)
+}
+
+// TODO(rusty-bends-overhaul): the model, the slab, the ID lines and the
+// route words are disjoint, aligned spans of one checked HBM range.
+fn storage(p: &RowsPlan) -> Result<[Span; 4]> {
+    let mut a = Arena::hbm(0x1001_6000_0000_0000, 160 << 30)?;
+    Ok([
+        a.persistent(p.layout.bytes(), CACHE_LINE)?,
+        a.persistent(p.scratch_bytes, CACHE_LINE)?,
+        a.persistent(line_bytes(p.rows), CACHE_LINE)?,
+        a.persistent(ROUTES, CACHE_LINE)?,
+    ])
+}
+
 fn proof(p: &RowsPlan, dir: &Path) -> Result<Library> {
-    let a = Arena::hbm(0x1001_6000_0000_0000, 100 << 30)?.backing();
-    let model = a.subspan(0, p.layout.bytes())?;
-    let scratch = a.subspan(80 << 30, p.scratch_bytes)?;
-    let id_lines = a.subspan(98 << 30, line_bytes(p.rows))?;
-    let storage = a.subspan(99 << 30, ROUTES)?;
+    // The proof needs no device memory: any disjoint spans show the schedule.
+    let [model, scratch, id_lines, storage] = storage(p)?;
     let build = |odd| {
         Bound {
             p,
@@ -771,6 +803,43 @@ fn proof(p: &RowsPlan, dir: &Path) -> Result<Library> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn batched_sparse_attention_binds_every_chunk_on_both_parities() {
+        let spec = crate::engine::qwen4::tests::spec_35b();
+        for ctx in [12288, 33 * 4096, 65 * 4096] {
+            let p = RowsPlan::build_batched_ctx(&spec, 2, ctx).unwrap();
+            let bytes = p.layout.bytes() + p.scratch_bytes + line_bytes(2) + ROUTES + (1 << 20);
+            let mut arena = Arena::hbm(0x1001_6000_0000_0000, bytes).unwrap();
+            let model = arena.persistent(p.layout.bytes(), CACHE_LINE).unwrap();
+            let scratch = arena.persistent(p.scratch_bytes, CACHE_LINE).unwrap();
+            let id_lines = arena.persistent(line_bytes(2), CACHE_LINE).unwrap();
+            let storage = arena.persistent(ROUTES, CACHE_LINE).unwrap();
+            for odd in [false, true] {
+                let bound = Bound { p: &p, b: p.bind(model, scratch).unwrap(), odd, id_lines };
+                let sequence = bound.lower(storage).unwrap();
+                let mut count = 0;
+                for work in &sequence.ops {
+                    let Work::Kernel(k, args, scalars) = work else { continue };
+                    if k.file == "qsa_score_gaudi2.o" {
+                        count += 1;
+                        assert_eq!(u64::from(k.space.grid[0]) * 4096, ctx);
+                    }
+                    if matches!(k.file, "attn_prep_g2q8_gaudi2.o" | "qsa_prep_gaudi2.o"
+                        | "qsa_score_gaudi2.o" | "qsa_selectb_gaudi2.o" | "qsa_gather_gaudi2.o") {
+                        let check = k.spec.validate;
+                        check(args, scalars, &k.space).unwrap();
+                        for idx in 0..args.len() {
+                            let mut bad = args.clone();
+                            bad[idx].size[0] += 1;
+                            assert!(check(&bad, scalars, &k.space).is_err(), "{} {idx}", k.file);
+                        }
+                    }
+                }
+                assert_eq!(count, 20);
+            }
+        }
+    }
+
     #[test]
     fn prompt_attention_reduces_all_rows_once() {
         for t in [32, 64] {
@@ -876,6 +945,135 @@ mod tests {
             }
         }
     }
+    // Every width of a long context lowers at both parities with the model
+    // regions and weight banks of the one-row plan of that context.
+    #[test]
+    fn long_contexts_score_every_chunk_in_single_descriptor_lists() {
+        let spec = crate::engine::qwen4::tests::spec_35b();
+        assert_eq!(panel("L3_qsa_dot_1"), Some("L3_qsa_dot"));
+        assert_eq!(panel("L3_qsa_dot"), None);
+        assert_eq!(panel("L3_qk_1"), None);
+        for (chunks, widths) in [
+            (2u32, &[64u64][..]),
+            // A short last score box, and two sections at 64 rows.
+            (33, &[1, 2, 4, 8, 32, 64][..]),
+            (256, &[1, 8, 32, 64][..]),
+        ] {
+            let ctx = u64::from(chunks) * 4096;
+            let one = RowsPlan::build_ctx(&spec, 1, ctx).unwrap();
+            let banks = packed::catalog(&one).unwrap();
+            for &t in widths {
+                let p = RowsPlan::build_ctx(&spec, t, ctx).unwrap();
+                assert_eq!(p.layout, one.layout);
+                assert_eq!(packed::catalog(&p).unwrap(), banks);
+                let [model, scratch, id_lines, storage] = storage(&p).unwrap();
+                let lists = (4 * t as u32).div_ceil(64) * (1024 * chunks).div_ceil(4096);
+                let mut schedule = None;
+                for odd in [false, true] {
+                    let bound = Bound {
+                        p: &p,
+                        b: p.bind(model, scratch).unwrap(),
+                        odd,
+                        id_lines,
+                    };
+                    // Both rotary tables are uploaded whole from the plan's context.
+                    for name in ["rope_c", "rope_s"] {
+                        assert_eq!(bound.b.bank(name).unwrap().bytes(), 128 * ctx * 4);
+                    }
+                    let sequence = bound.lower(storage).unwrap();
+                    let mut kernels = BTreeMap::new();
+                    let mut indexer = BTreeMap::new();
+                    for (label, op) in sequence.labels.iter().zip(&sequence.ops) {
+                        match op {
+                            Work::Kernel(k, args, scalars) => {
+                                *kernels.entry(k.file).or_insert(0) += 1;
+                                let size = |i: usize| args[i].size[..3].to_vec();
+                                let r = t as u32;
+                                match k.file {
+                                    "attn_prep_g2q8_gaudi2.o" => {
+                                        // One compact query block against every cache chunk.
+                                        assert_eq!(scalars, &[r, 0, 1, 4096]);
+                                        assert_eq!(size(8), [256, 8 * r, 2]);
+                                        assert_eq!(size(9), [256, 4096, 2 * chunks]);
+                                        assert_eq!(size(10), [256, 4096, 2 * chunks]);
+                                    }
+                                    "qsa_score_gaudi2.o" => {
+                                        assert_eq!(k.space, replay::score_space(chunks, r));
+                                        assert_eq!(k.space.grid, [chunks, r, 1, 1, 1]);
+                                        assert_eq!(size(0), [1024 * chunks, 4 * r, 1]);
+                                    }
+                                    "qsa_selectb_gaudi2.o" => {
+                                        assert_eq!(args.len(), 5);
+                                        assert_eq!(size(0), [1024 * chunks, r, 1]);
+                                        assert_eq!(size(4), [64, chunks.div_ceil(2), r]);
+                                    }
+                                    "qsa_gather_gaudi2.o" => {
+                                        assert_eq!(size(1), [256, 4096, 2 * chunks]);
+                                        assert_eq!(size(3), [64, chunks.div_ceil(2), r]);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            Work::Matrix(Operation::Fp32(m)) => {
+                                assert!(m.tile_count() <= 64, "{label}");
+                                if label.contains("_qsa_dot") {
+                                    let layer = split_layer(label).unwrap().0;
+                                    *indexer.entry(layer).or_insert(0) += m.tile_count();
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    for file in [
+                        "attn_prep_g2q8_gaudi2.o",
+                        "qsa_prep_gaudi2.o",
+                        "qsa_score_gaudi2.o",
+                        "qsa_selectb_gaudi2.o",
+                        "qsa_gather_gaudi2.o",
+                    ] {
+                        assert_eq!(kernels.get(file), Some(&10), "{file}");
+                    }
+                    // The one-output selection object never runs.
+                    assert!(!kernels.contains_key("qsa_select_gaudi2.o"));
+                    assert_eq!(indexer.len(), 10);
+                    assert!(indexer.values().all(|&tiles| tiles == lists));
+                    let sections = sequence.sections(&p).unwrap();
+                    assert_eq!(sections.len(), if t == 64 { 2 } else { 1 });
+                    let mut chained = 0;
+                    for s in &sections {
+                        let deps = s.controls();
+                        assert!(s.ops.len() <= 4096);
+                        assert!(deps.iter().all(|v| v.len() <= 64));
+                        for i in 0..s.labels.len() {
+                            let Some(product) = panel(&s.labels[i]) else {
+                                continue;
+                            };
+                            // Each later panel waits for the one before it.
+                            if s.labels[i].ends_with("_0") {
+                                assert!(deps[i].is_empty());
+                                let before = i.checked_sub(1).and_then(|j| panel(&s.labels[j]));
+                                assert_ne!(before, Some(product));
+                            } else {
+                                assert_eq!(panel(&s.labels[i - 1]), Some(product));
+                                assert_eq!(deps[i], [i - 1]);
+                                chained += 1;
+                            }
+                        }
+                    }
+                    assert_eq!(chained, 10 * (lists.div_ceil(64) - 1));
+                    let shape = (sequence.stock, sequence.published.clone(), edges(&sequence.ops));
+                    assert!(u64::from(sequence.stock) * 4 <= ROUTES);
+                    if let Some(previous) = schedule.replace(shape.clone()) {
+                        assert_eq!(previous, shape);
+                    }
+                }
+                eprintln!(
+                    "context {ctx} T{t}: indexer tiles {lists} per layer, stock words {}",
+                    schedule.unwrap().0
+                );
+            }
+        }
+    }
     #[test]
     #[ignore = "authenticates the release objects in GAUDIUM_KERNELS"]
     fn all_widths_and_both_parities_bind() {
@@ -890,6 +1088,18 @@ mod tests {
             if let Err(e) = res {
                 eprintln!("ERROR T{t}: {e}");
                 results.push(t);
+            }
+        }
+        // The longest context at the widths its memory admits, and a
+        // prompt-wide step over a context with a short last score box.
+        let narrow = [1, 2, 4, 8].map(|t| {
+            RowsPlan::build_ctx_capped(&spec, t, crate::engine::qwen4::direct::planner::MAX_CTX, 8)
+        });
+        for p in narrow.into_iter().chain([RowsPlan::build_ctx(&spec, 64, 33 * 4096)]) {
+            let p = p.unwrap();
+            if let Err(e) = proof(&p, Path::new(&r)) {
+                eprintln!("ERROR T{} at {}: {e}", p.rows, p.max_ctx);
+                results.push(p.rows);
             }
         }
         assert!(results.is_empty(), "{results:?}");

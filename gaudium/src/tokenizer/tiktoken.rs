@@ -93,17 +93,20 @@ fn added_tokens_of_config(config: &JsonValue) -> Result<Vec<(i32, String, bool)>
     Ok(out)
 }
 
+/// Resolve the companion special tokens the same way for tokenization
+/// and for a checkpoint bound to the vocabulary.
+pub(crate) fn config_of_dir(dir: &Path) -> Option<(&'static str, String)> {
+    ["tokenizer_config.json", "tokenizer-compat/tokenizer_config.json"]
+        .into_iter()
+        .find_map(|name| std::fs::read_to_string(dir.join(name)).ok().map(|s| (name, s)))
+}
+
 impl Tokenizer {
     /// Loads `tiktoken.model` of a model directory with the special tokens of the
     /// `tokenizer_config.json` beside it (or, without one, of `tokenizer-compat/`).
     pub fn from_tiktoken_dir(dir: &Path) -> Result<Self, TokenizerError> {
         let ranks = std::fs::read_to_string(dir.join(TIKTOKEN_FILE))?;
-        let config = [
-            dir.join("tokenizer_config.json"),
-            dir.join("tokenizer-compat").join("tokenizer_config.json"),
-        ]
-        .iter()
-        .find_map(|p| std::fs::read_to_string(p).ok());
+        let config = config_of_dir(dir).map(|(_, text)| text);
         Self::from_tiktoken_str(&ranks, config.as_deref())
     }
 

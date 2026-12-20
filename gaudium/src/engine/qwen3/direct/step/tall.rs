@@ -72,16 +72,27 @@ pub(in super::super) fn attach(
 }
 
 /// Stages of both tiles. The last two are the drafter contexts.
+#[cfg(test)]
 pub(in super::super) fn plan(a: Vec<Section>, b: Vec<Section>) -> Result<Vec<Stage>> {
+    plan_for(a, b, false)
+}
+
+// TODO(rusty-bends-overhaul): without drafter contexts every section of both
+// tiles is still placed exactly once, in the same order as with them.
+/// Stages of both tiles. A DFusion seed (`seed`) has no drafter contexts, so
+/// its last stage is the second tile's last target section.
+pub(in super::super) fn plan_for(a: Vec<Section>, b: Vec<Section>, seed: bool) -> Result<Vec<Stage>> {
+    let context = a.last().map(|s| s.name.as_str()) == Some("ctx_concat");
     if a.len() != b.len()
         || a.len() < 3
         || a.iter().zip(&b).any(|(x, y)| x.name != y.name)
-        || a.last().map(|s| s.name.as_str()) != Some("ctx_concat")
+        || context == seed
+        || a.iter().filter(|s| s.name == "ctx_concat").count() != usize::from(context)
         || a.first().map(|s| s.name.as_str()) != Some("embed")
     {
         return Err("mismatched paired 512-row tiles".into());
     }
-    let body = a.len() - 1;
+    let body = a.len() - usize::from(context);
     let mut a = a.into_iter().map(Some).collect::<Vec<_>>();
     let mut b = b.into_iter().map(Some).collect::<Vec<_>>();
     fn page(s: &Option<Section>) -> Result<Option<usize>> {
@@ -123,8 +134,10 @@ pub(in super::super) fn plan(a: Vec<Section>, b: Vec<Section>) -> Result<Vec<Sta
             j += 1;
         }
     }
-    out.push(Stage::Run(take(&mut a, body)?, None));
-    out.push(Stage::Run(take(&mut b, body)?, None));
+    if context {
+        out.push(Stage::Run(take(&mut a, body)?, None));
+        out.push(Stage::Run(take(&mut b, body)?, None));
+    }
     Ok(out)
 }
 
@@ -391,6 +404,25 @@ mod tests {
             "ctx_concat",
         ];
         assert_eq!(got, want);
+        // A seed's tiles end at the target. Every stage before the two
+        // drafter contexts is unchanged, and nothing follows them.
+        let seed = || {
+            let mut sections = tile();
+            sections.pop();
+            sections
+        };
+        assert_eq!(names(&plan_for(seed(), seed(), true)?), want[..want.len() - 2]);
+        // A drafter context in a seed, or its absence elsewhere, is refused.
+        assert!(plan_for(tile(), tile(), true).is_err());
+        assert!(plan_for(seed(), seed(), false).is_err());
+        assert!(plan(seed(), seed()).is_err());
+        assert!(plan_for(seed(), tile(), true).is_err());
+        let twice = || {
+            let mut sections = tile();
+            sections.insert(4, section("ctx_concat"));
+            sections
+        };
+        assert!(plan(twice(), twice()).is_err());
         Ok(())
     }
 }

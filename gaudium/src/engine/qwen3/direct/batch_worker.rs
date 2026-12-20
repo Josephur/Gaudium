@@ -25,7 +25,7 @@ use std::{
 type Reply<T> = Result<T, String>;
 type Teardown = Arc<Mutex<Option<String>>>;
 
-const OPEN: u8 = 1;
+use crate::engine::direct_owner;
 const READY: u8 = 2;
 const GENERATE: u8 = 3;
 const TOKEN: u8 = 4;
@@ -211,6 +211,14 @@ struct Proxy {
 }
 
 pub fn start(cfg: &EngineConfig, h6: &Path) -> Reply<Box<dyn GenEngine>> {
+    start_with_grant(cfg, h6, None)
+}
+
+pub(crate) fn start_with_grant(
+    cfg: &EngineConfig,
+    h6: &Path,
+    grant: direct_owner::Grant<'_>,
+) -> Reply<Box<dyn GenEngine>> {
     crate::nic::options::untapped_reason("Qwen3.8 Direct batch", "its step taps are not wired yet")?;
     let spec = crate::engine::model_spec(&cfg.model_dir)?;
     let lanes = cfg.lanes.max(1);
@@ -219,16 +227,19 @@ pub fn start(cfg: &EngineConfig, h6: &Path) -> Reply<Box<dyn GenEngine>> {
         return Err("Qwen3.8 Direct batch memory plan does not match layout total".into());
     }
     mem_report.log_plan();
-    mem_report.publish_live(&crate::live_report::LiveReporter::for_active_device(&cfg.model_dir));
     let h6_file = File::open(h6).map_err(|e| format!("open Direct H6: {e}"))?;
     let (parent, socket) = UnixStream::pair().map_err(|e| e.to_string())?;
     let link = Link::new(parent).map_err(|e| e.to_string())?;
-    let child = Command::new("/proc/self/exe")
+    let mut cmd = Command::new("/proc/self/exe");
+    direct_owner::stock_environment(&mut cmd)?;
+    let open = direct_owner::configure(&mut cmd, grant)?;
+    let child = cmd
         .arg("--q3-direct-batch-worker")
         .stdin(Stdio::from(std::os::unix::io::OwnedFd::from(socket)))
         .stdout(Stdio::from(h6_file))
         .spawn()
         .map_err(|e| format!("spawn Qwen3.8 Direct batch worker: {e}"))?;
+    drop(cmd);
     let teardown: Teardown = cfg.teardown_err.clone().unwrap_or_default();
     let mut proxy = Proxy {
         link,
@@ -241,7 +252,7 @@ pub fn start(cfg: &EngineConfig, h6: &Path) -> Reply<Box<dyn GenEngine>> {
         broken: false,
     };
     let init = (|| -> io::Result<Reply<()>> {
-        proxy.link.tag(OPEN)?;
+        proxy.link.tag(open)?;
         proxy.link.send_u64(VERSION)?;
         proxy.link.send_path(&cfg.model_dir)?;
         proxy.link.send_path(&cfg.kernels_dir)?;
@@ -263,13 +274,12 @@ pub fn start(cfg: &EngineConfig, h6: &Path) -> Reply<Box<dyn GenEngine>> {
         }
     })();
     match init {
-        Ok(Ok(())) => Ok(Box::new(proxy)),
+        Ok(Ok(())) if proxy.ledger == mem_report.totals() => Ok(Box::new(proxy)),
+        Ok(Ok(())) => Err("Direct worker memory ledger differs from its plan".into()),
         Ok(Err(e)) => {
-            let _ = proxy.child.kill();
             Err(e)
         }
         Err(e) => {
-            let _ = proxy.child.kill();
             Err(format!("start Qwen3.8 Direct batch worker: {e}"))
         }
     }
@@ -279,15 +289,7 @@ impl Drop for Proxy {
     fn drop(&mut self) {
         let _ = self.link.tag(CLOSE);
         let _ = self.link.flush();
-        for _ in 0..100 {
-            match self.child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-                Err(_) => return,
-            }
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        direct_owner::finish_child(&mut self.child, self.link.read.get_ref(), &self.teardown);
     }
 }
 
@@ -542,8 +544,10 @@ pub fn serve_worker() -> Reply<()> {
     let fd = unsafe { OwnedFd::from_raw_fd(0) };
     let socket = UnixStream::from(fd);
     let mut link = Link::new(socket).map_err(|e| e.to_string())?;
+    let parent = direct_owner::parent(link.code().map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
     let opened = (|| -> io::Result<Reply<(EngineConfig, PathBuf, u64)>> {
-        if link.code()? != OPEN || link.recv_u64()? != VERSION {
+        if link.recv_u64()? != VERSION {
             return Err(bad("bad Q3 Direct batch worker open frame"));
         }
         let model_dir = PathBuf::from(link.recv_text()?);
@@ -565,7 +569,7 @@ pub fn serve_worker() -> Reply<()> {
         }
         Err(e) => return Err(format!("Q3 Direct batch worker open: {e}")),
     };
-    let mut srv = match Q3BatchLaneServer::open(&cfg, &h6, lanes as u32) {
+    let mut srv = match Q3BatchLaneServer::open_with_parent(&cfg, &h6, lanes as u32, parent) {
         Ok(s) => s,
         Err(e) => {
             let _ = link.tag(ERROR);
@@ -616,8 +620,7 @@ pub fn serve_worker() -> Reply<()> {
             }
         }
     }
-    let _ = srv.close();
-    Ok(())
+    srv.close().map_err(|e| format!("Direct batch close: {e}"))
 }
 
 fn serve_session(link: &mut Link, srv: &mut Q3BatchLaneServer) -> Reply<()> {

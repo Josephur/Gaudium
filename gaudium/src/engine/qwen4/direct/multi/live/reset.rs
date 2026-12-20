@@ -12,8 +12,8 @@ pub(super) struct Reset {
 
 // The initial clear also covers the target workspace and all fixed gather
 // outputs. Every later request starts with the mutable prefix, fresh input
-// IDs and all three drafter regions.
-fn ranges(buffers: Buffers, weights: u64, offset: u64, draft: [Span; 3]) -> Result<Vec<Span>> {
+// IDs and any external drafter regions. A host seed owns no device memory.
+fn ranges<const N: usize>(buffers: Buffers, weights: u64, offset: u64, draft: [Span; N]) -> Result<Vec<Span>> {
     let model = buffers.model.span();
     if weights == 0
         || weights >= offset
@@ -84,10 +84,10 @@ fn partition(plan: &[(Span, Span)], once: &[Span]) -> Result<usize> {
 }
 
 impl Reset {
-    pub(super) fn new(
+    pub(super) fn new<const N: usize>(
         s: &mut Session<'_, '_>,
-        draft: [Span; 3],
-        areas: [ResidentBuffer; 3],
+        draft: [Span; N],
+        areas: [ResidentBuffer; N],
     ) -> Result<Self> {
         for (u, b) in draft.into_iter().zip(areas) {
             if !b.span().contains(u) {

@@ -33,12 +33,61 @@ use std::{
 pub(super) type Reply<T> = std::result::Result<T, String>;
 type Teardown = Arc<Mutex<Option<String>>>;
 
+/// Where a verify step's chain comes from.
+pub(super) enum Proposals {
+    /// The DSpine drafter's block, computed on the card.
+    DSpine { draft: PathBuf, dc: DSpineCfg },
+    /// A DFusion seed: the host's learned head supplies `width` proposals
+    /// per step. No drafter checkpoint, program, weight or cache is loaded.
+    Seed { width: u64 },
+}
+
+impl Proposals {
+    pub fn seed(&self) -> Option<u64> {
+        match self {
+            Self::Seed { width } => Some(*width),
+            Self::DSpine { .. } => None,
+        }
+    }
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Seed { .. } => "DFusion seed",
+            Self::DSpine { .. } => "DSpine",
+        }
+    }
+    /// The programs and their layout for `model` at context `ctx`.
+    pub fn layout(
+        &self,
+        model: &ModelSpec,
+        ctx: u64,
+        cache: bool,
+    ) -> super::Result<(
+        Vec<(u32, crate::synapse::graph::GraphBuilder)>,
+        super::layout::Layout,
+    )> {
+        match self {
+            Self::DSpine { dc, .. } => {
+                let gs = super::graphs(model, dc);
+                let layout = super::layout::Layout::plan(&gs, cache)?;
+                Ok((gs, layout))
+            }
+            Self::Seed { .. } => {
+                if !super::supported_context(ctx) {
+                    return Err("unsupported Direct Qwen3.8 context".into());
+                }
+                let gs = super::seed_graphs(model, ctx);
+                let layout = super::layout::Layout::plan_seed(&gs, cache)?;
+                Ok((gs, layout))
+            }
+        }
+    }
+}
+
 pub(super) struct Load {
     pub remote: Option<Arc<crate::engine::qwen4::direct::worker::Remote>>,
     pub cfg: EngineConfig,
-    pub draft: PathBuf,
+    pub proposals: Proposals,
     pub model: ModelSpec,
-    pub dc: DSpineCfg,
     pub vision: Option<VisionSpec>,
     pub h6: PathBuf,
     pub nic: Option<PathBuf>,
@@ -73,6 +122,8 @@ struct Engine {
     pending: Vec<PreparedImage>,
     last: Option<VisionReport>,
     widths: Vec<u64>,
+    // A DFusion seed verifier: `widths` is its one loaded width.
+    seed: bool,
     ready: Prepared,
     tx: Option<SyncSender<Request>>,
     owner: Option<JoinHandle<Reply<()>>>,
@@ -89,6 +140,26 @@ pub(super) fn record_failure(teardown: &Teardown, why: &str) {
 // TODO(rusty-bends-overhaul): only the qualified dense model and matching
 // draft block can select a replay program. Refuse unrepresented options.
 fn admit(cfg: &EngineConfig) -> Reply<(&Path, Vec<u64>)> {
+    admit_owner(cfg)?;
+    let Some(setup) = cfg.spec.as_ref() else {
+        return Err("Direct Qwen3.8 needs a DSpine checkpoint or a DFusion seed".into());
+    };
+    let SpecMethod::DSpine { draft_model } = &setup.method else {
+        return Err("Direct Qwen3.8 requires DSpine or a DFusion seed".into());
+    };
+    let mut widths = setup.draft_k.clone();
+    if widths.is_empty() {
+        widths = vec![15, 7]
+    }
+    widths.sort_unstable_by(|a, b| b.cmp(a));
+    if !matches!(widths.as_slice(), [15] | [7] | [15, 7]) {
+        return Err("Direct DSpine widths are 7 and 15".into());
+    }
+    Ok((draft_model, widths))
+}
+
+// The single-owner options, common to DSpine and a DFusion seed.
+fn admit_owner(cfg: &EngineConfig) -> Reply<()> {
     if !super::supported_context(cfg.max_ctx)
         || cfg.lanes != 1
         || !matches!(cfg.kv_dtype, KvDtype::KvBf16)
@@ -105,31 +176,64 @@ fn admit(cfg: &EngineConfig) -> Reply<(&Path, Vec<u64>)> {
     {
         return Err("Direct Qwen3.8 needs one lane, context 4096 or 262144, BF16 KV and readout, with at most one resident prefix and without calibration, steering or patches".into());
     }
-    let Some(setup) = cfg.spec.as_ref() else {
-        return Err("Direct Qwen3.8 needs a DSpine checkpoint".into());
-    };
-    let SpecMethod::DSpine { draft_model } = &setup.method else {
-        return Err("Direct Qwen3.8 requires DSpine".into());
-    };
-    let mut widths = setup.draft_k.clone();
-    if widths.is_empty() {
-        widths = vec![15, 7]
-    }
-    widths.sort_unstable_by(|a, b| b.cmp(a));
-    if !matches!(widths.as_slice(), [15] | [7] | [15, 7]) {
-        return Err("Direct DSpine widths are 7 and 15".into());
-    }
-    Ok((draft_model, widths))
+    Ok(())
 }
 
-pub(crate) fn descriptor(cfg: &EngineConfig) -> Reply<(&Path, Vec<u64>, ModelSpec, DSpineCfg)> {
-    let (draft, widths) = admit(cfg)?;
-    let mut model = crate::engine::model_spec(&cfg.model_dir)?;
+/// Whether the configuration selects the target-only DFusion seed verifier.
+fn seeded(cfg: &EngineConfig) -> bool {
+    matches!(
+        cfg.spec.as_ref().map(|s| &s.method),
+        Some(SpecMethod::DFusion)
+    )
+}
+
+// TODO(rusty-bends-overhaul): a seed verifies one fixed width, 7 or 15, on
+// the qualified dense target, and names no drafter checkpoint or option.
+fn seed(cfg: &EngineConfig) -> Reply<(u64, ModelSpec)> {
+    let width = seed_shape(cfg)?;
+    Ok((width, target(cfg, "DFusion seed")?))
+}
+
+// The seed's own options, before its checkpoint is read.
+pub(super) fn seed_shape(cfg: &EngineConfig) -> Reply<u64> {
+    admit_owner(cfg)?;
+    let Some(setup) = cfg.spec.as_ref().filter(|_| seeded(cfg)) else {
+        return Err("a Direct Qwen3.8 seed verifier needs the DFusion method".into());
+    };
+    let width = match setup.draft_k.as_slice() {
+        [] => 7,
+        [k @ (7 | 15)] => *k,
+        _ => return Err("a Direct Qwen3.8 DFusion seed verifies one width, 7 or 15".into()),
+    };
+    if cfg.step.draft_fp8.is_some() {
+        return Err("a Direct Qwen3.8 DFusion seed has no drafter precision".into());
+    }
+    Ok(width)
+}
+
+/// The width and target of the seed verifier this configuration selects.
+pub(crate) fn seed_descriptor(cfg: &EngineConfig) -> Reply<(u64, ModelSpec)> {
+    seed(cfg)
+}
+
+/// The fixed verify width of the target-only DFusion seed verifier this
+/// configuration selects: 7 unless the method pins 15. Fails for any other
+/// method, model, precision or owner option.
+pub fn seed_width(cfg: &EngineConfig) -> Reply<u64> {
+    seed(cfg).map(|(width, _)| width)
+}
+
+// The qualified dense target at the requested weight precision.
+fn target(cfg: &EngineConfig, what: &str) -> Reply<ModelSpec> {
+    qualify(crate::engine::model_spec(&cfg.model_dir)?, cfg, what)
+}
+
+pub(crate) fn qualify(mut model: ModelSpec, cfg: &EngineConfig, what: &str) -> Reply<ModelSpec> {
     let fp8 = match cfg.precision {
         WeightPrecision::Auto => model.fp8_quantized,
         WeightPrecision::Bf16 => false,
         WeightPrecision::Fp8 => true,
-        _ => return Err("Direct DSpine supports BF16 and FP8 weights".into()),
+        _ => return Err(format!("Direct {what} supports BF16 and FP8 weights")),
     };
     if !matches!(model.family, ModelFamily::Qwen35Dense)
         || (
@@ -142,9 +246,28 @@ pub(crate) fn descriptor(cfg: &EngineConfig) -> Reply<(&Path, Vec<u64>, ModelSpe
         ) != (5120, 64, 17408, 248320, 4, 256)
         || cfg.step.draft_fp8.is_some_and(|v| v != fp8)
     {
-        return Err("Direct DSpine needs Qwen3.8-27B and matching drafter precision".into());
+        return Err(format!(
+            "Direct {what} needs Qwen3.8-27B and matching drafter precision"
+        ));
     }
     model.fp8_weights = fp8;
+    Ok(model)
+}
+
+fn proposals(cfg: &EngineConfig) -> Reply<(Proposals, Vec<u64>, ModelSpec)> {
+    if seeded(cfg) {
+        let (width, model) = seed(cfg)?;
+        return Ok((Proposals::Seed { width }, vec![width], model));
+    }
+    let (draft, widths, model, dc) = descriptor(cfg)?;
+    let draft = draft.to_path_buf();
+    Ok((Proposals::DSpine { draft, dc }, widths, model))
+}
+
+pub(crate) fn descriptor(cfg: &EngineConfig) -> Reply<(&Path, Vec<u64>, ModelSpec, DSpineCfg)> {
+    let (draft, widths) = admit(cfg)?;
+    let model = target(cfg, "DSpine")?;
+    let fp8 = model.fp8_weights;
     let mut dc = DSpineCfg::from_json(
         &fs::read_to_string(draft.join("config.json"))
             .map_err(|e| format!("Direct drafter: {e}"))?,
@@ -178,6 +301,10 @@ pub(super) fn report(
             .checked_add(field.bytes)
             .ok_or("Direct memory span overflow")?;
         let draft = name.starts_with("df_") || name.starts_with("ds_");
+        // TODO(rusty-bends-overhaul): a seed plan reports no drafter byte.
+        if l.seed && super::layout::drafter_field(name) {
+            return Err("drafter storage in a DFusion seed plan".into());
+        }
         let (cat, part, boundary) = if field.offset < l.weight_bytes {
             (
                 CatWeights,
@@ -294,8 +421,8 @@ pub(crate) fn serving_plans(
     nic: bool,
     images: Option<bool>,
 ) -> Reply<Vec<MemReport>> {
-    let (_, _, model, dc) = descriptor(cfg)?;
-    runtime::plans(cfg, &model, &dc, nic, images).map_err(|e| e.to_string())
+    let (source, _, model) = proposals(cfg)?;
+    runtime::plans(cfg, &model, &source, nic, images).map_err(|e| e.to_string())
 }
 pub fn serving_bytes(cfg: &EngineConfig, nic: bool) -> Reply<u64> {
     // Reserve the largest admissible plan for queue admission. The child
@@ -326,7 +453,8 @@ pub(crate) fn load_with_transport(
     images: bool,
     remote: Option<Arc<crate::engine::qwen4::direct::worker::Remote>>,
 ) -> Reply<Box<dyn GenEngine>> {
-    let (draft, widths, model, dc) = descriptor(cfg)?;
+    let (source, widths, model) = proposals(cfg)?;
+    let seed = source.seed().is_some();
     let vision = images
         .then(|| VisionSpec::from_model_dir(&cfg.model_dir))
         .transpose()?;
@@ -334,9 +462,8 @@ pub(crate) fn load_with_transport(
     let load = Load {
         remote,
         cfg: cfg.clone(),
-        draft: draft.to_path_buf(),
+        proposals: source,
         model: model.clone(),
-        dc,
         vision: vision.clone(),
         h6: h6.to_owned(),
         nic: nic.map(Path::to_owned),
@@ -367,6 +494,7 @@ pub(crate) fn load_with_transport(
         pending: vec![],
         last: None,
         widths,
+        seed,
         ready,
         tx: Some(tx),
         owner: Some(owner),
@@ -426,6 +554,55 @@ pub(crate) fn request_widths(
     Ok((allowed, budget.max_new() as usize))
 }
 
+// TODO(rusty-bends-overhaul): a seed step runs only with an active learned
+// head and its one loaded width inside the context. Every other admitted
+// request is the target's own K=0, never a narrower or drafter-backed step.
+/// The verify widths of a request to a DFusion seed verifier loaded at
+/// `width`: that width when the request carries an active head, else none
+/// (true K=0). A non-zero pin is honoured or refused, never ignored.
+pub(crate) fn seed_request_widths(
+    max_ctx: u64,
+    width: u64,
+    prompt: usize,
+    p: &GenParams,
+) -> Reply<(Vec<u64>, usize)> {
+    let budget =
+        crate::core::budget::SequenceBudget::admit(prompt as u64, Some(p.max_new), max_ctx)
+            .map_err(|e| format!("Direct sequence budget: {e:?}"))?;
+    if p.sample_check || p.steer.is_some() {
+        return Err(
+            "a Direct DFusion seed uses target sampling without sampling checks or steering".into(),
+        );
+    }
+    if matches!((p.spec_k, p.force_draft_k), (Some(a), Some(b)) if a != b) {
+        return Err("conflicting Direct draft widths".into());
+    }
+    if !matches!(width, 7 | 15) {
+        return Err("invalid Direct DFusion seed width".into());
+    }
+    let pin = p.force_draft_k.or(p.spec_k).filter(|&k| k != 0);
+    let plain = p.non_speculative || p.k0_plain || p.force_draft_k.or(p.spec_k) == Some(0);
+    let max_new = budget.max_new() as usize;
+    if pin.is_some_and(|k| plain || k != width) {
+        return Err("request needs the loaded Direct DFusion seed width".into());
+    }
+    if plain {
+        return Ok((vec![], max_new));
+    }
+    let hot = p.dfusion.as_ref().is_some_and(|tap| tap.active);
+    let fits = (budget.prompt_len() + budget.max_new()).saturating_add(width) <= max_ctx;
+    match (hot, fits, pin) {
+        (true, true, _) => Ok((vec![width], max_new)),
+        (false, _, Some(_)) => Err("a DFusion verifier needs a promoted head or K=0".into()),
+        (true, false, Some(_)) => Err(
+            "no Direct verify window fits the requested context, select K=0 or reserve the draft suffix"
+                .into(),
+        ),
+        // A cold head, or a verify window past the context: the target alone.
+        _ => Ok((vec![], max_new)),
+    }
+}
+
 impl GenEngine for Engine {
     fn spec(&self) -> &ModelSpec {
         &self.model
@@ -447,11 +624,12 @@ impl GenEngine for Engine {
     }
     fn spec_info(&self) -> Option<SpecInfo> {
         Some(SpecInfo {
-            method: "dspine",
+            method: if self.seed { "dfusion" } else { "dspine" },
             draft_k: self.widths.clone(),
             samples: true,
             tree: None,
-            drafter_matrix: Some(if self.model.fp8_weights {
+            // A seed has no drafter checkpoint of its own.
+            drafter_matrix: (!self.seed).then_some(if self.model.fp8_weights {
                 SynDataType::Fp8_143
             } else {
                 SynDataType::Bf16
@@ -495,7 +673,11 @@ impl GenEngine for Engine {
             return Err("the Direct NIC profile has no active taps".into());
         }
         crate::engine::qwen4::direct::validate_sampler(p)?;
-        let (widths, max_new) = request_widths(self.max_ctx, &self.widths, prompt.len(), p)?;
+        let (widths, max_new) = match self.widths.as_slice() {
+            &[width] if self.seed => seed_request_widths(self.max_ctx, width, prompt.len(), p)?,
+            _ if self.seed => return Err("invalid Direct DFusion seed engine".into()),
+            choices => request_widths(self.max_ctx, choices, prompt.len(), p)?,
+        };
         let stopped = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
         let stop = Arc::new(AtomicBool::new(stopped()));
         let (reply, events) = mpsc::sync_channel(1);

@@ -2,7 +2,7 @@
 
 DFusion learns which tokens to propose while the target model continues to verify every
 token. It is opt-in. Supplying `--dfusion-file` creates or resumes one private checkpoint
-for one selected text model. All categories share one head.
+for one selected generation model. All categories share one head.
 
 See the [one-card measurements](measurements/dfusion/README.md) for passive overhead,
 how the promotion checks handled DSpine and DFlash2, and a seed trained on a fixed
@@ -10,85 +10,198 @@ JSON schema.
 
 ## Choose a starting point
 
-| Path | What learns | What the verifier runs |
-| --- | --- | --- |
-| Existing DSpine | A low-rank score adjustment over the 16 candidates at each position. It learns from the verified prefix and the first correction. | Qwen3.8-27B Direct, BF16 or FP8 with matching DSpine precision, one lane. |
-| Existing DFlash2 | A local prediction of recurring corrections to the seven proposed tokens, using the shared suffix predictor and low-rank scoring head. | Dense Qwen3-family Wave, Safetensors, one lane, K=7 without lookup rows. |
-| New drafter | A bounded suffix predictor with two frequent successors per bucket and a low-rank head. It starts without a draft checkpoint. | Dense Qwen3-family Wave, one fixed width of 1, 3, 7 or 15. Generation uses K=0 until a head earns promotion. |
+On Direct, use the generation model's normal H6 flag and add `--dfusion-file`.
+With a matching `--draft-model`, DFusion learns to improve that drafter's proposals.
+Omit the draft checkpoint to train a **seed**. A cold seed runs the target at K=0.
+The engine starts using its proposals only after a candidate passes validation and
+is promoted. A positive `steps` count means learning has started. A positive
+`active_rank` means there is a deployed head.
 
-The trainable coefficients and optimizer live on the CPU. The DSpine path reads its
-existing transition scores, candidate IDs and normalization factors. It leaves the
-pretrained transformer, its precision and the target weights unchanged. A candidate
-outside the shortlist counts as a miss. The seed path proposes from up to eight recent
-token IDs. It can be useful for recurring structure such as records with a common schema.
-It uses greedy speculation and falls back to K=0 for sampled or host-constrained
-requests. DFusion does not take a NIC engine or open a second device.
+| Direct target | Target weights | Single-lane context | With a draft checkpoint | Without one |
+| --- | --- | --- | --- | --- |
+| Qwen3.8-27B (`--q3-direct`) | BF16 or FP8 | 4,096 or 262,144 | Matching DSpine, K=7 or 15, or adaptive | Seed, K=7 or 15 |
+| Qwen4-35B-A3B (`--q4-direct`) | BF16 | Multiples of 4,096 through 1,048,576 | DFlash2, adaptive K=1, 3, 7 | Seed, K=1, 3 or 7 |
+| Muse-Glimmer-1.5-30B (`--mg-direct`) | BF16 | Up to 1,048,576 | Matching DFlash2 assistant, K=15 | Seed, K=15 |
 
-A DFusion export contains a compact proposal head. Training or exporting a full
-BF16 transformer drafter is a separate workflow. The project also has
-[offline draft training measurements](measurements/draft-distill-294/RESULTS.md)
-for experiments that save hidden states.
+The limits are context capacities. The engine reserves 128 positions. At
+1,048,576 positions, a 64-token response leaves room for 1,048,384 prompt tokens,
+including the image and chat template. The server's `POST /gaudium/count_tokens`
+checks the exact request without opening the card. The full device plan must
+fit available HBM. Use the supported
+checkpoint directories, BF16 KV and readout, stable weights and the Direct runtime
+for the selected family. A model supported only by another backend cannot run on
+Direct by selecting a different flag. Embedding-only models do not generate draft
+tokens.
 
-The DFlash2 path reads the original proposal IDs. It gives each original token a
-prior and learns alternatives from recurring continuations. A correction must win
-the learned score and have at least four counts with no competing successor in
-the longest available suffix bucket, covering at least two tokens. The verifier
-stays pipelined during passive capture. A deployed head can adjust proposals
-between steps, which requires waiting for the previous verification to finish.
-The promotion test charges it for that work. The original DFlash2 weights remain fixed.
+All three single-lane paths support greedy and seeded sampled requests, and host
+vision when the target has a tower. A request that needs a target-only readout
+can still run at K=0. A media prompt never enters a replay, classifier or the
+training buffer. With permission to learn from assistant text, the generated
+reply may still be used. Such a reply can describe private input.
 
-This release supports a single text lane and stable model weights. Other draft
-architectures and the Qwen4 Direct implementation need separate verifier hooks.
-Unsupported combinations fail during configuration. Normal generation without
-`--dfusion-file` does not start a learner.
+The trainable coefficients and optimizer live on the CPU. DFusion uses the
+existing device owner for target generation and verification. It needs no NIC
+engine, extra device context, or saved hidden states.
+
+* **DSpine** uses the drafter's shortlist of 16 candidates and their transition
+  scores. A low-rank adjustment learns from the verified prefix and first
+  correction. A label outside the shortlist counts as a miss.
+* **DFlash2** uses the proposed token IDs. Each original token has a prior.
+  A correction must win the learned score and have at least four counts with
+  no competing successor in the longest available suffix bucket, covering at
+  least two tokens. The target still verifies the resulting block.
+* **Seed** uses up to eight recent token IDs, two frequent successors per
+  bucket and a low-rank scoring head. This can help on recurring structures
+  such as records with a common schema.
+
+The target and any original drafter remain frozen. The export is a compact
+proposal head. Training a full BF16 transformer drafter is a separate workflow.
+See [offline draft training measurements](measurements/draft-distill-294/RESULTS.md).
 
 ## Start and resume
 
-For a new drafter, choose a directory only you can read and write. Set the model and
-kernel paths for your installation.
+Use a private writable directory. Set the model, kernel, H6 and optional draft
+paths for your installation. These examples assume the normal Direct card grant
+and device configuration. Qwen4 block verification uses the Reports MME images
+and token schedule. DFusion selects those options by default. A staged NIC
+profile is only needed for separate NIC features.
+
+For Qwen4 with DFlash2 and vision, a single served model can use the following
+configuration. It waits for quiet periods to train and has separate held-out
+acceptance goals for code and prose.
 
 ```sh
 gaudium --serve --host 127.0.0.1 --model "local=$MODEL" --kernels "$KERNELS" \
-  --max-ctx 4096 --parallel 1 --draft-k 3 --idle-park 0 \
-  --dfusion-file personal.dfusion --dfusion-modes idle,autonomous \
-  --dfusion-source synthetic --dfusion-threshold code=80%,prose=30% \
+  --q4-direct "$H6" --max-ctx 1048576 --parallel 1 --model-vision local=host \
+  --draft-model "local=$DRAFT" --prefix-cache 0 \
+  --dfusion-file personal.dfusion --dfusion-modes idle \
+  --dfusion-threshold code=90%,prose=25%
+```
+
+To start from the target alone, omit `--draft-model` and choose a **different**
+file, such as `seed.dfusion`. For Muse Glimmer, use `--mg-direct "$H6"` and the
+matching model and optional assistant directory. The standalone Muse Glimmer
+generator also accepts `--mg-dflash2 "$DRAFT"` in place of `--draft-model`.
+
+For a Qwen3.8 seed without any live text training, a dedicated server can generate
+its own lessons between 22:00 and 06:00 UTC, for up to four hours of background
+generation in this process.
+
+```sh
+gaudium --serve --host 127.0.0.1 --model "local=$MODEL" --kernels "$KERNELS" \
+  --q3-direct "$H6" --max-ctx 4096 --parallel 1 --no-vision --idle-park 0 \
+  --dfusion-file seed.dfusion --dfusion-modes autonomous \
+  --dfusion-source synthetic --dfusion-threshold code=90%,prose=25% \
   --dfusion-autonomous-after 2m --dfusion-window 22-6 --dfusion-time 4h
 ```
 
-This example trains only on synthetic material between 22:00 and 06:00 UTC, for up to
-four hours of background generation in this process. On a dedicated card,
-`--idle-park 0` keeps the model resident through the night, even after training
-ends. A parked model stays parked. For several served models, select one with
-`--dfusion-model local`. To prepare the seed verifier's recipes without a device, use
-`gaudium --build-cache --model "$MODEL" --kernels "$KERNELS" --max-ctx 4096 --spec dfusion --draft-k 3`.
-Use the same precision and cache options as the live run.
+On a dedicated card, `--idle-park 0` keeps the model resident even after training
+ends. A parked model stays parked. With a managed card queue, use the normal queue
+release controls. When serving multiple models, use `--dfusion-model local` and
+route the intended aliases with `--q3-direct-model`, `--q4-direct-model` or
+`--mg-direct-model`. Each ID must belong to its selected family. Use the same
+model ID for the draft path. On Direct the route selects the drafter type even
+when its directory has been renamed.
 
-For an existing drafter, keep the normal [Direct configuration](reference.md) including
-the stock SRAM configuration and H6 input. For example, on a system configured to run
-Direct with a matching FP8 checkpoint and drafter, a single text generation can collect
-examples and drain them before exit.
+For a server with Qwen4 and stock Direct aliases, keep Qwen4's MME settings in
+`SCAL_CFG_OVERRIDE_PATH` and `HABANA_SCAL_BIN_PATH`. Set
+`GAUDIUM_DIRECT_STOCK_CONFIG` to the absolute path of the SDK's
+`stock-sram.json`. Stock Qwen3.8 and Muse Glimmer workers use this patch and
+clear the private image path in their own processes. Explicitly staged
+profiles keep their own images and configuration. Each worker still verifies
+its inputs on open. Set `GAUDIUM_MG_KERNELS` if the Muse Glimmer kernels are
+outside the default build directory.
+
+For a standalone FP8 Qwen3.8 generation with DSpine, check token identity and
+drain the collected examples before exit.
 
 ```sh
 gaudium --generate --model "$MODEL" --kernels "$KERNELS" --max-ctx 4096 \
-  --precision fp8 --q3-direct "$H6" --spec dspine --draft-model "$DRAFT" --draft-k 7 \
+  --precision fp8 --q3-direct "$H6" --draft-model "$DRAFT" --draft-k 7 \
   --chat --no-think --prompt 'Write a Rust function that merges two sorted arrays.' \
   --max-new 256 --temperature 0 --compare-k0 \
-  --dfusion-file personal.dfusion --dfusion-modes passive,idle \
-  --dfusion-source assistant --dfusion-threshold code=80%,prose=30%
+  --dfusion-file dspine.dfusion --dfusion-modes passive,idle \
+  --dfusion-source assistant --dfusion-threshold code=90%,prose=25%
 ```
 
-For a Wave DFlash2 drafter, supply the matching draft checkpoint and keep K=7.
-For example, a synthetic-only practice run on a dense FP8 target can use
-the following command.
+Omit `--draft-k` to use the family defaults. A Qwen3.8 or Qwen4 seed defaults
+to K=7. A Muse Glimmer seed uses K=15. Direct Qwen4 DFlash2 serving selects
+width dynamically. Under `--generate` it can also pin a supported width.
+
+### Check a running server
+
+From the repository root, use the server's base URL without `/v1`. The
+[HTTP check](../tools/quality/check_dfusion.py) reads the selected model ID
+and sends synthetic code and sampled prose requests. It compares every
+returned token ID at K=0, with DFusion bypassed, and with DFusion enabled.
+The enabled requests can train the checkpoint. Use a disposable file if
+you want to keep test data out of a personal model.
 
 ```sh
-gaudium --generate --model "$MODEL" --kernels "$KERNELS" --max-ctx 4096 \
-  --precision fp8 --spec dflash2 --draft-model "$DRAFT" --draft-k 7 \
-  --chat --no-think --prompt 'Return a JSON array of three records with id and name.' \
-  --max-new 192 --temperature 0 --compare-k0 \
-  --dfusion-file records.dfusion --dfusion-modes autonomous \
-  --dfusion-source synthetic --dfusion-threshold json=70% --dfusion-time 10m
+python3 tools/quality/check_dfusion.py --base "$SERVER" --image
 ```
+
+Omit `--image` for text-only serving. Add `--wait-steps 60` to check for
+training progress when the configured source and modes permit it. Add
+`--require-proposals` for a drafter or a deployed seed that should be
+active on these tasks. Authentication can use `--api-key-env KEY_NAME`.
+The check reports visible characters separately because a short answer
+budget can expire before a reasoning model emits any visible text.
+
+For Muse Glimmer, try `--effort low --max-tokens 256`. When a template
+cannot disable reasoning, background lessons and exams use the lowest
+level the template supports. This leaves live requests under caller control.
+
+To test long prompts, start a server with `--prefix-cache 0`. The following
+check asks the server to count the full prompt, including the image and
+chat template, before generation. It puts three codes near 10%, 50% and
+90% of the text and requires all three in order in the visible reply.
+
+```sh
+python3 tools/quality/check_dfusion.py --base "$SERVER" --image \
+  --retrieval 8192 --compare-k0 --wait-steps 60
+```
+
+`--retrieval N` replaces the short checks with one uncached prompt of
+exactly N tokens. `--compare-k0` runs a second prefill to check token
+identity. Omit it for a single retrieval check. With Qwen4 at 1,048,576
+positions and a 64-token reply, try `--retrieval 1048384 --timeout 14400`.
+The timeout is per request in seconds. A full prefill can take much longer
+than a short request on a server configured for the same capacity.
+
+### Learn on parallel lanes
+
+The existing Direct BF16 text batch workers run at K=0. To collect verified
+training examples from several lanes, serve without a drafter, set
+`--parallel 2` or another supported lane count, and use a seed checkpoint.
+Each choice has its own history. A shared prompt is counted once. The runtime
+reports `teacher_only: true`, collects and trains, and can run autonomous
+lessons. It cannot measure speculative acceptance, validate, promote or
+deploy proposals on these lanes. Resume the same file with `--parallel 1`
+to validate and use the seed. A batch teacher needs a resumable seed file.
+It rejects inference-only exports, draft checkpoints and explicit vision.
+
+The standalone `--q3-direct-batch`, `--q4-direct-batch` and
+`--mg-direct-batch` commands can also teach a seed, even with one lane.
+Use the same target, precision and checkpoint when you switch between a
+batch command and a server. For example, given a JSONL file with one
+`{"id":"example","prompt_ids":[50,96,3037,785]}` request per line,
+you can run a batch and drain its verified replies into the seed.
+
+```sh
+gaudium --q3-direct-batch --model "$MODEL" --kernels "$KERNELS" --h6 "$H6" \
+  --lanes 2 --max-ctx 4096 --prompts requests.jsonl --out replies.jsonl \
+  --dfusion-file seed.dfusion --dfusion-source assistant --dfusion-modes idle
+```
+
+Use target-specific token IDs. Muse Glimmer uses `--prompts-jsonl` and
+`--out-jsonl`. Keep all output paths separate from the checkpoint. Batch
+commands append no synthetic requests to the result stream. With
+`--dfusion-modes idle,autonomous` and no explicit time limit, one eligible
+lesson can run after the queue drains. Use `--generate` or `--serve` with a
+single verifier lane for deployment.
+
+### Resume safely
 
 Use separate files for different backends, target weights, tokenizers or draft
 checkpoints. Reuse the same file and model to resume with a different mode. The file
@@ -98,11 +211,6 @@ custom lesson and exam files on subsequent runs. A change of evaluation suite,
 thresholds or width invalidates the old validation and staged candidate. Source
 permissions, modes and run budgets come from the current launch. An interrupted
 validation can be repeated from the last saved learning state.
-
-With `--serve`, pair the target and draft using the same model ID, for example
-`--model "local=$MODEL" --draft-model "local=$DRAFT"`. The server recognizes a
-DFlash2 checkpoint directory by `dflash` in its name. Omit `--draft-k` for this
-configuration. The server supplies K=7.
 
 ## Decide when to learn
 
@@ -127,8 +235,11 @@ by default. Use a time budget for a longer CLI session.
 **Data permissions are independent of modes.** The default source is `assistant`.
 Use `--dfusion-source prompts` for prompt tokens only, `both` for both sides, or
 `synthetic` to exclude live text. Live sources require passive or idle mode. Autonomous
-lessons have a separate switch. The DSpine prompt path replays short, bounded prompt
-slices through the verifier during quiet periods. For the seed and DFlash2, prompt
+lessons have a separate switch. DSpine can replay permitted prompt slices during
+quiet periods. When a slow category automatically switches to target-only
+generation, DSpine can also replay up to 256 tokens of the permitted reply so
+that learning can continue. An explicit request for method `0` skips collection.
+For the seed and DFlash2, prompt
 tokens train the host suffix predictor directly. Mode controls cannot grant additional
 source permissions. Assistant responses may quote prior context even with prompt
 learning off. Prefer synthetic-only learning on a shared server.
@@ -136,8 +247,9 @@ learning off. Prefer synthetic-only learning on a shared server.
 A client can set `"gaudium_dfusion": false` on a chat request to skip collection and
 the learned head, or `"gaudium_method": "0"` to request target-only generation.
 An explicit `"gaudium_dfusion_category": "code"` must match a configured goal.
-The server bypasses DFusion for media input. Explicit requests for DFusion on
-images, video or audio fail with an error.
+For a Direct media request these settings govern the verified text reply only.
+An explicit label can classify it without inspecting the prompt. Other runtimes
+continue to bypass media requests and reject explicit enrollment of media.
 
 ## Measure acceptance
 
@@ -162,7 +274,7 @@ has an accepted length of six. The two measurements answer different questions.
   category list, the live proposal counters `labelled`, `detected` and `unassigned`
   count each proposal once. These measure coverage. They cannot establish accuracy.
 * **Validated** acceptance uses explicitly labeled held-out prompts at a fixed width
-  (the smallest loaded width for an adaptive drafter). Each case runs greedy K=0,
+  (K=7 for adaptive Direct Qwen4 DFlash2, the smallest loaded K for DSpine). Each case runs greedy K=0,
   the incumbent and the candidate. A cold seed uses K=0 as its incumbent. Automatic
   mode also measures the previous head if rollback is available and the rank lock
   allows it. Prompts are uncached, run order rotates and every continuation must match K=0
@@ -387,8 +499,8 @@ verifier. It does not need its own training loop.
    its own bounds checks and adapter to the shared examples.
 3. Pin one head for the request. Preserve the verified anchor and hand off
    any replacement proposals before their verifier launch. Keep the ordinary
-   pipeline when only observing. The [Wave hook](../gaudium/src/engine/spec_dfusion.rs)
-   demonstrates the distinction between these two cases.
+   pipeline when only observing. See the [Direct worker](../gaudium/src/engine/qwen4/direct/worker/fusion.rs)
+   and [Muse Glimmer verifier](../gaudium/src/engine/muse_glimmer/direct/fusion.rs).
 4. Report the committed prefix and the first teacher correction once. Discard
    guesses after a wrong predecessor. Check short replies, cancellation, a
    partial final block, sampled generation and device-buffer handoff. Compare

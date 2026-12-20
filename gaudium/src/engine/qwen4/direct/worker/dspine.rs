@@ -18,13 +18,15 @@ use crate::{
 };
 use std::{collections::VecDeque, path::PathBuf};
 
-const MAX_CTX: usize = qwen3::DIRECT_LONG_CTX as usize;
+const MAX_CTX: usize = 1_048_576;
 const MAX_WIDTH: usize = 16;
 const BLOCK: u8 = 17;
 const END: u8 = 18;
 const PREVIEW: u8 = 19;
 const DFUSION: u8 = 21;
 const GENERATE_DFUSION: u8 = 22;
+// A seed verifier asks the parent's learned head for its next chain.
+const SEED: u8 = 23;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -58,6 +60,9 @@ pub(super) struct Client {
     fp8: bool,
     widths: Vec<u64>,
     draft: PathBuf,
+    // A DFusion seed verifier: no drafter checkpoint and one fixed width.
+    // The parent's learned head supplies every chain over the link.
+    seed: bool,
     pub(super) vision: Option<VisionSpec>,
     pending: Vec<PreparedImage>,
     pub(super) last: Option<VisionReport>,
@@ -79,12 +84,27 @@ pub(crate) fn preflight_dspine(h6: &Path, profile: &Path) -> Result<(), String> 
 pub(crate) fn start_dspine(
     cfg: &EngineConfig,
     h6: &Path,
-    profile: &Path,
+    profile: Option<&Path>,
     lease: Option<(&str, &Path)>,
     images: bool,
 ) -> Result<Box<dyn GenEngine>, String> {
-    preflight_dspine(h6, profile)?;
-    let (draft, widths, model, _) = ds::descriptor(cfg)?;
+    // Without a NIC profile the owner runs on stock engines with no taps.
+    match profile {
+        Some(profile) => preflight_dspine(h6, profile)?,
+        None => drop(coefficients(h6)?),
+    }
+    // A DFusion seed names no drafter: the child loads the target alone.
+    let seed = matches!(
+        cfg.spec.as_ref().map(|s| &s.method),
+        Some(SpecMethod::DFusion)
+    );
+    let (draft, widths, model) = if seed {
+        let (width, model) = ds::seed_descriptor(cfg)?;
+        (PathBuf::new(), vec![width], model)
+    } else {
+        let (draft, widths, model, _) = ds::descriptor(cfg)?;
+        (draft.to_owned(), widths, model)
+    };
     let vision = images
         .then(|| VisionSpec::from_model_dir(&cfg.model_dir))
         .transpose()?;
@@ -93,16 +113,20 @@ pub(crate) fn start_dspine(
         cfg.max_ctx,
         1,
         cfg.probes_file.as_deref(),
-    )?
-    .ok_or("a Direct DSpine alias needs active Radar, Mind Reader or Observatory")?;
-    let taps = (plan.names().query.is_some(), plan.names().hidden.is_some());
-    let plans = ds::serving_plans(cfg, true, Some(images))?;
+    )?;
+    // The plans below refuse taps without a profile, and an idle profile
+    // while a tap option is set.
+    let taps = plan.as_ref().map_or((false, false), |plan| {
+        (plan.names().query.is_some(), plan.names().hidden.is_some())
+    });
+    let plans = ds::serving_plans(cfg, profile.is_some(), Some(images))?;
     let client = Client {
         kind: Kind::DSpine,
         max_ctx: cfg.max_ctx,
         fp8: model.fp8_weights,
         widths,
-        draft: draft.to_owned(),
+        draft,
+        seed,
         vision,
         pending: vec![],
         last: None,
@@ -119,23 +143,37 @@ pub(crate) fn start_dspine(
 }
 
 impl Client {
-    pub(super) fn dflash(draft: &Path) -> Self {
-        Self {
+    pub(super) fn qwen4(cfg: &EngineConfig, draft: Option<PathBuf>) -> Result<Self, String> {
+        let seed = draft.is_none();
+        let widths = if seed {
+            let spec = cfg.spec.as_ref().ok_or("missing seed width")?;
+            match spec.draft_k.as_slice() {
+                [] => vec![7],
+                [k @ (1 | 3 | 7)] => vec![*k],
+                _ => return Err("invalid Qwen4 seed width".into()),
+            }
+        } else {
+            vec![7, 3, 1]
+        };
+        Ok(Self {
             kind: Kind::DFlash2,
-            max_ctx: super::super::super::KV_CHUNK,
+            max_ctx: cfg.max_ctx,
             fp8: false,
-            widths: vec![1, 3, 7],
-            draft: draft.to_owned(),
-            vision: None,
+            widths,
+            draft: draft.unwrap_or_default(),
+            seed,
+            vision: (cfg.vision_max_patches > 0)
+                .then(|| VisionSpec::from_model_dir(&cfg.model_dir))
+                .transpose()?,
             pending: Vec::new(),
             last: None,
-        }
+        })
     }
     pub(super) fn open(&self, w: &mut Link, cfg: &EngineConfig) -> io::Result<()> {
-        w.path(&self.draft)?;
         if self.kind == Kind::DFlash2 {
-            return Ok(());
+            return fusion::open(w, cfg);
         }
+        w.path(&self.draft)?;
         w.send(self.max_ctx)?;
         w.tag(self.fp8 as u8)?;
         for path in [&cfg.fp8_act, &cfg.fp8_cache, &cfg.cache_dir] {
@@ -148,11 +186,14 @@ impl Client {
         w.tag((cfg.prefix_slots > 0) as u8)?;
         w.tag(self.vision.is_some() as u8)?;
         w.send(cfg.vision_host_budget_bytes)?;
-        w.ids(&self.widths.iter().map(|&x| x as i32).collect::<Vec<_>>())
+        w.ids(&self.widths.iter().map(|&x| x as i32).collect::<Vec<_>>())?;
+        w.tag(self.seed as u8)
     }
     pub(super) fn spec_info(&self) -> SpecInfo {
         SpecInfo {
-            method: if self.kind == Kind::DFlash2 {
+            method: if self.seed {
+                "dfusion"
+            } else if self.kind == Kind::DFlash2 {
                 "dflash2"
             } else {
                 "dspine"
@@ -160,7 +201,8 @@ impl Client {
             draft_k: self.widths.clone(),
             samples: true,
             tree: None,
-            drafter_matrix: Some(if self.fp8 {
+            // A seed has no drafter checkpoint of its own.
+            drafter_matrix: (!self.seed).then_some(if self.fp8 {
                 SynDataType::Fp8_143
             } else {
                 SynDataType::Bf16
@@ -206,42 +248,21 @@ pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<bool
     if !matches!(ks.as_slice(), [7] | [15] | [15, 7]) {
         return Err(bad("invalid worker draft widths"));
     }
+    // TODO(rusty-bends-overhaul): a seed owner is opened with one width and
+    // no drafter path, and can never load a drafter checkpoint.
+    let method = if w.flag()? {
+        if ks.len() != 1 || !draft_model.as_os_str().is_empty() {
+            return Err(bad("invalid worker seed verifier"));
+        }
+        SpecMethod::DFusion
+    } else {
+        SpecMethod::DSpine { draft_model }
+    };
     cfg.spec = Some(SpecConfig {
-        method: SpecMethod::DSpine { draft_model },
+        method,
         draft_k: ks.into_iter().map(|x| x as u64).collect(),
     });
     Ok(images)
-}
-
-// TODO(rusty-bends-overhaul): only a complete patch grid at the configured
-// merge factor can fit the remaining image budget. Check before allocating.
-fn checked_image(vs: &VisionSpec, im: &PreparedImage, left: &mut usize) -> io::Result<usize> {
-    let p = vs.patch as usize;
-    let m = vs.merge as usize;
-    if p == 0
-        || m == 0
-        || im.src_width == 0
-        || im.src_height == 0
-        || im.width == 0
-        || im.height == 0
-        || im.grid_h.checked_mul(p) != Some(im.height)
-        || im.grid_w.checked_mul(p) != Some(im.width)
-        || im.grid_h % m != 0
-        || im.grid_w % m != 0
-        || im.merge != m
-        || im.row_len != vs.patch_row() as usize
-    {
-        return Err(bad("invalid Direct image shape"));
-    }
-    let n = im
-        .grid_h
-        .checked_mul(im.grid_w)
-        .ok_or_else(|| bad("image size overflow"))?;
-    *left = left
-        .checked_sub(n / m / m)
-        .ok_or_else(|| bad("image exceeds token budget"))?;
-    n.checked_mul(im.row_len)
-        .ok_or_else(|| bad("image data overflow"))
 }
 
 fn send_images(w: &mut Link, images: Vec<PreparedImage>) -> io::Result<()> {
@@ -324,7 +345,7 @@ fn send_report(w: &mut Link, r: &GenReport, vision: Option<VisionReport>) -> io:
     w.flush()
 }
 fn recv_report(w: &mut Link, r: &mut GenReport, steps: u64) -> io::Result<Option<VisionReport>> {
-    if w.recv_ids(MAX_CTX)? != r.generated_tokens {
+    if w.recv_ids(r.generated_tokens.len().min(MAX_CTX))? != r.generated_tokens {
         return Err(bad("Direct final IDs disagree"));
     }
     r.method = w.reason()?;
@@ -377,6 +398,26 @@ fn recv_report(w: &mut Link, r: &mut GenReport, steps: u64) -> io::Result<Option
     }))
 }
 
+fn request_seed(w: &mut Link, rows: usize) -> io::Result<Option<Vec<i32>>> {
+    if !(2..=MAX_WIDTH).contains(&rows) {
+        return Err(bad("invalid DFusion seed rows"));
+    }
+    w.tag(SEED)?;
+    w.send(rows as u64)?;
+    w.flush()?;
+    match w.code()? {
+        SEED => {
+            let ids = w.recv_ids(MAX_WIDTH)?;
+            if ids.len() != rows || ids.iter().any(|&id| id < 0 || id as usize >= VOCAB) {
+                return Err(bad("invalid DFusion seed chain"));
+            }
+            Ok(Some(ids))
+        }
+        REJECTED => Ok(None),
+        _ => Err(bad("unexpected DFusion seed response")),
+    }
+}
+
 impl Remote {
     pub(crate) fn dfusion(
         &self,
@@ -401,14 +442,24 @@ impl Remote {
         let adjusted = w.recv_words(MAX_WIDTH)?;
         // TODO(rusty-bends-overhaul): the parent may choose only members of
         // the corresponding candidate set and cannot replace the anchor.
-        if adjusted[0] != ids[0] || adjusted[1..].iter()
-            .zip(candidates.chunks_exact(MAX_WIDTH).skip(1))
-            .any(|(id, row)| *id as usize >= VOCAB || !row.contains(id))
+        if adjusted[0] != ids[0]
+            || adjusted[1..]
+                .iter()
+                .zip(candidates.as_chunks::<MAX_WIDTH>().0.iter().skip(1))
+                .any(|(id, row)| *id as usize >= VOCAB || !row.contains(id))
         {
             return Err(bad("invalid DFusion proposal"));
         }
         ids.copy_from_slice(&adjusted);
         Ok(())
+    }
+    // TODO(rusty-bends-overhaul): one bounded request per verify step. The
+    // answer has exactly the requested rows, all inside the vocabulary.
+    /// The next chain of a seed verifier, anchor first, from the parent's
+    /// learned head (`rows` includes the anchor). `None`: the parent refused,
+    /// and the request ends at this drained boundary.
+    pub(crate) fn seed(&self, rows: usize) -> io::Result<Option<Vec<i32>>> {
+        request_seed(&mut *self.link()?, rows)
     }
     pub(crate) fn prompt_progress(&self, done: u64, reused: u64) -> io::Result<bool> {
         let mut w = self.link()?;
@@ -457,11 +508,14 @@ impl Remote {
         }
         w.send(VERSION)?;
         w.flush()?;
+        let seed = engine
+            .spec_info()
+            .is_some_and(|info| info.method == "dfusion");
         loop {
             let capture = match w.code()? {
                 CLOSE => return Ok(()),
                 GENERATE => false,
-                GENERATE_DFUSION if kind == Kind::DSpine => true,
+                GENERATE_DFUSION => true,
                 _ => return Err(bad("unknown Direct block command")),
             };
             let prompt = w.recv_ids(engine.max_ctx() as usize)?;
@@ -504,7 +558,8 @@ impl Remote {
             if capture {
                 let stride = u32::try_from(w.recv()?).map_err(|_| bad("invalid capture stride"))?;
                 let active = w.flag()?;
-                if pin == 0 || stride == 0 && !active {
+                // A seed step runs only on the parent's promoted head.
+                if pin == 0 || stride == 0 && !active || seed && !active {
                     return Err(bad("invalid DFusion request"));
                 }
                 let ppm = w.count(40_000)? as u32;
@@ -525,13 +580,8 @@ impl Remote {
             };
             // The SCAL thread performs the synchronous grouped send. There
             // must be no concurrent reader on this socket while it does so.
-            // DSpine must clear images on a return to text. The Qwen4
-            // text worker has no image setter, even for an empty request.
-            let media = match kind {
-                Kind::DSpine => engine.set_request_images(images),
-                Kind::DFlash2 if images.is_empty() => Ok(()),
-                Kind::DFlash2 => return Err(bad("images on a text worker")),
-            };
+            // Clear all pending image inputs on the return to text.
+            let media = engine.set_request_images(images);
             let result = media.and_then(|_| {
                 engine.generate_cancellable(&prompt, &params, Some(&cancel), &mut |_| {})
             });
@@ -576,8 +626,27 @@ impl Client {
         }
         crate::engine::qwen4::direct::validate_sampler(p)?;
         let (widths, limit) = match self.kind {
+            Kind::DSpine if self.seed => match self.widths.as_slice() {
+                &[k] => ds::seed_request_widths(self.max_ctx, k, prompt.len(), p)?,
+                _ => return Err("invalid Direct DFusion seed worker".into()),
+            },
             Kind::DSpine => ds::request_widths(self.max_ctx, &self.widths, prompt.len(), p)?,
-            Kind::DFlash2 => dflash_widths(prompt, p)?,
+            Kind::DFlash2 => {
+                let (mut widths, limit) = dflash_widths_at(prompt, p, self.max_ctx)?;
+                if self.seed {
+                    if !p.dfusion.as_ref().is_some_and(|tap| tap.active) {
+                        widths.clear();
+                    } else if !widths.is_empty() {
+                        if !widths.contains(&self.widths[0]) {
+                            return Err(
+                                "requested width differs from the loaded DFusion seed".into()
+                            );
+                        }
+                        widths.clone_from(&self.widths);
+                    }
+                }
+                (widths, limit)
+            }
         };
         let pin = match widths.as_slice() {
             [] => 0,
@@ -594,6 +663,8 @@ impl Client {
             },
             if pin == 0 {
                 "K=0"
+            } else if self.seed {
+                "DFusion seed"
             } else if self.kind == Kind::DFlash2 {
                 "DFlash2"
             } else {
@@ -653,9 +724,13 @@ impl Client {
         let start = Instant::now();
         // Preserve the ordinary DSpine and DFlash2 wire format, including
         // observation of committed blocks without candidate readbacks.
-        let fusion = p.dfusion.as_ref().filter(|_| self.kind == Kind::DSpine && pin != 0);
+        let fusion = p.dfusion.as_ref().filter(|_| pin != 0);
         let capture = fusion.filter(|tap| tap.active || tap.stride != 0);
-        w.tag(if capture.is_some() { GENERATE_DFUSION } else { GENERATE })?;
+        w.tag(if capture.is_some() {
+            GENERATE_DFUSION
+        } else {
+            GENERATE
+        })?;
         w.ids(prompt)?;
         w.send(p.max_new)?;
         w.tag(p.stop_on_eos as u8)?;
@@ -689,14 +764,44 @@ impl Client {
         let mut total_drafted = 0;
         let mut preview_width = None;
         let mut received_lattice = false;
+        // The chain this parent supplied for the seed step now in flight.
+        let mut chain: Option<Vec<i32>> = None;
         let mut progress = None;
         loop {
             let pos = r.generated_tokens.len();
             match w.code()? {
                 OBSERVATION => w.observation()?,
-                DFUSION if pos > 0 && pos < limit && !received_lattice && picked.is_empty()
-                    && preview_width.is_none() && rejected.is_none() => {
-                    let tap = fusion.filter(|tap| tap.wants(step))
+                fusion::REFINE
+                    if !self.seed
+                        && self.kind == Kind::DFlash2
+                        && pos > 0
+                        && pos < limit
+                        && chain.is_none()
+                        && picked.is_empty()
+                        && preview_width.is_none()
+                        && rejected.is_none() =>
+                {
+                    let tap = capture.ok_or_else(|| bad("unsolicited DFusion refinement"))?;
+                    chain = Some(fusion::respond(
+                        w,
+                        tap,
+                        step,
+                        pin,
+                        r.generated_tokens.last(),
+                    )?);
+                }
+                DFUSION
+                    if self.kind == Kind::DSpine
+                        && !self.seed
+                        && pos > 0
+                        && pos < limit
+                        && !received_lattice
+                        && picked.is_empty()
+                        && preview_width.is_none()
+                        && rejected.is_none() =>
+                {
+                    let tap = fusion
+                        .filter(|tap| tap.wants(step))
                         .ok_or_else(|| bad("unsolicited DFusion lattice"))?;
                     let began = Instant::now();
                     let readout = std::time::Duration::from_nanos(w.recv()?);
@@ -710,6 +815,47 @@ impl Client {
                     w.flush()?;
                     tap.charge(readout.saturating_add(began.elapsed()));
                     received_lattice = true;
+                }
+                // TODO(rusty-bends-overhaul): one chain per verify step, built
+                // from the committed prefix, before any of its rows is picked.
+                SEED if self.seed
+                    && pin != 0
+                    && pos > 0
+                    && pos < limit
+                    && chain.is_none()
+                    && picked.is_empty()
+                    && preview_width.is_none()
+                    && rejected.is_none() =>
+                {
+                    let rows = w.count(MAX_WIDTH)?;
+                    if pin.checked_add(1) != Some(rows as u64) {
+                        return Err(bad("unexpected DFusion seed width"));
+                    }
+                    let proposed = fusion
+                        .filter(|tap| tap.active)
+                        .ok_or_else(|| "missing DFusion seed head".to_string())
+                        .and_then(|tap| tap.seed_chain(&r.generated_tokens, rows))
+                        .and_then(|ids| {
+                            if ids.len() != rows
+                                || ids.first() != r.generated_tokens.last()
+                                || ids.iter().any(|&id| id < 0 || id as usize >= VOCAB)
+                            {
+                                return Err("invalid DFusion seed chain".to_string());
+                            }
+                            Ok(ids)
+                        });
+                    match proposed {
+                        Ok(ids) => {
+                            w.tag(SEED)?;
+                            w.ids(&ids)?;
+                            w.flush()?;
+                            chain = Some(ids);
+                        }
+                        Err(reason) => {
+                            rejected = Some(reason);
+                            w.respond(REJECTED)?;
+                        }
+                    }
                 }
                 PREFILL if pos == 0 => {
                     // TODO(rusty-bends-overhaul): cached rows are a fixed prefix of
@@ -745,6 +891,7 @@ impl Client {
                     if !self.kind.valid_block(pos, pin, k, 1)
                         || inputs.first() != r.generated_tokens.last()
                         || inputs.iter().any(|&i| i < 0 || i as usize >= VOCAB)
+                        || ((self.seed || chain.is_some()) && chain.as_ref() != Some(&inputs))
                     {
                         return Err(bad("invalid Direct preview"));
                     }
@@ -809,19 +956,40 @@ impl Client {
                     let drafted = w.recv()?;
                     let ids = w.recv_ids(MAX_WIDTH)?;
                     let emitted = ids.len() as u64;
+                    // The last few context slots may only admit a T=1 fallback.
+                    let tail = self.kind == Kind::DFlash2
+                        && pin != 0
+                        && pos > 0
+                        && prompt.len() as u64 + pos as u64 - 1 + pin.min(7) >= self.max_ctx;
+                    let expected = if tail { 0 } else { pin };
                     if p.ghost.is_some()
                         && pos > 0
-                        && pin != 0
+                        && expected != 0
                         && preview_width.take() != Some(drafted)
                     {
                         return Err(bad("Direct preview disagrees with verified width"));
                     }
-                    if !self.kind.valid_block(pos, pin, drafted, emitted)
+                    if !self.kind.valid_block(pos, expected, drafted, emitted)
                         || pos + ids.len() > limit
                         || ids.iter().any(|&i| i < 0 || i as usize >= VOCAB)
                         || rows && picked.len() != ids.len()
                     {
                         return Err(bad("unexpected committed row count"));
+                    }
+                    // TODO(rusty-bends-overhaul): a seed owner verifies only the
+                    // chain this parent supplied. Each committed row before the
+                    // last is one of its accepted proposals, in order.
+                    let needs_chain = self.seed
+                        || self.kind == Kind::DFlash2 && capture.is_some_and(|tap| tap.active);
+                    if chain.is_some() || (needs_chain && pos > 0 && expected != 0) {
+                        let supplied = chain
+                            .take()
+                            .ok_or_else(|| bad("verified block without its DFusion proposals"))?;
+                        if supplied.len() as u64 != drafted + 1
+                            || supplied[1..ids.len()] != ids[..ids.len() - 1]
+                        {
+                            return Err(bad("verified block disagrees with its DFusion proposals"));
+                        }
                     }
                     let mut seen = 0;
                     loop {
@@ -862,7 +1030,16 @@ impl Client {
                         emit(id)
                     }
                     if let Some(tap) = fusion {
-                        tap.committed(&r.generated_tokens[pos..], drafted as usize);
+                        if !self.seed {
+                            tap.committed(&r.generated_tokens[pos..], drafted as usize);
+                        } else if pos > 0 {
+                            // The committed prefix is the only supervision.
+                            tap.seed_progress(
+                                &r.generated_tokens,
+                                drafted as usize,
+                                emitted as usize - 1,
+                            );
+                        }
                     }
                     received_lattice = false;
                     // The stream commits all rows of one verified launch at once.
@@ -913,7 +1090,15 @@ fn q4_needs_row(p: &GenParams) -> bool {
 
 // TODO(rusty-bends-overhaul): ordinary seeded sampling can verify a block
 // in order. Never advance grammar, penalties or forced-token state past a pick.
+#[cfg(test)]
 fn dflash_widths(prompt: &[i32], p: &GenParams) -> Result<(Vec<u64>, usize), String> {
+    dflash_widths_at(prompt, p, 4096)
+}
+fn dflash_widths_at(
+    prompt: &[i32],
+    p: &GenParams,
+    max_ctx: u64,
+) -> Result<(Vec<u64>, usize), String> {
     if p.sample_check || matches!((p.spec_k, p.force_draft_k), (Some(x), Some(y)) if x != y) {
         return Err("unsupported sample check or conflicting Direct DFlash2 widths".into());
     }
@@ -931,7 +1116,7 @@ fn dflash_widths(prompt: &[i32], p: &GenParams) -> Result<(Vec<u64>, usize), Str
     base.ghost = None;
     base.spec_k = None;
     base.force_draft_k = None;
-    let budget = decode::step::admit(prompt, &base)?;
+    let budget = decode::step::admit_at(prompt, &base, max_ctx)?;
     let widths = if plain {
         vec![]
     } else if let Some(k) = pin {
@@ -1091,7 +1276,8 @@ mod tests {
                     if capture {
                         let mut proposed = [10; MAX_WIDTH];
                         proposed[0] = *r.generated_tokens.last().unwrap() as u32;
-                        let candidates: Vec<u32> = (0..CANDIDATES).map(|i| (i % MAX_WIDTH) as u32).collect();
+                        let candidates: Vec<u32> =
+                            (0..CANDIDATES).map(|i| (i % MAX_WIDTH) as u32).collect();
                         w.tag(DFUSION).unwrap();
                         w.send(100).unwrap();
                         w.words(&proposed).unwrap();
@@ -1133,6 +1319,7 @@ mod tests {
             fp8: true,
             widths: vec![15, 7],
             draft: PathBuf::new(),
+            seed: false,
             vision: None,
             pending: Vec::new(),
             last: None,
@@ -1146,7 +1333,9 @@ mod tests {
             temperature: 0.,
             cache_prompt: true,
             ghost: Some(tap),
-            dfusion: capture.then(|| crate::dfusion::Tap::new(None, None, 1, Default::default()).with_limit(10_000)),
+            dfusion: capture.then(|| {
+                crate::dfusion::Tap::new(None, None, 1, Default::default()).with_limit(10_000)
+            }),
             ..Default::default()
         };
         let result = client.generate(
@@ -1169,5 +1358,276 @@ mod tests {
             [(7, vec![10; 5]), (15, vec![10; 2])]
         );
         assert!(state == State::Idle);
+    }
+
+    fn seed_client() -> Client {
+        Client {
+            kind: Kind::DSpine,
+            max_ctx: 4096,
+            fp8: false,
+            widths: vec![7],
+            draft: PathBuf::new(),
+            seed: true,
+            vision: None,
+            pending: Vec::new(),
+            last: None,
+        }
+    }
+
+    #[test]
+    fn a_seed_owner_opens_with_one_width_and_no_drafter() {
+        let round = |client: &Client| -> io::Result<EngineConfig> {
+            let (a, b) = UnixStream::pair().unwrap();
+            let mut w = Link::new(a).unwrap();
+            let cfg = EngineConfig::new("model".into(), "kernels".into());
+            client.open(&mut w, &cfg).unwrap();
+            w.flush().unwrap();
+            let mut child = EngineConfig::new("model".into(), "kernels".into());
+            configure(&mut Link::new(b).unwrap(), &mut child)?;
+            Ok(child)
+        };
+        let spec = round(&seed_client()).unwrap().spec.unwrap();
+        assert!(matches!(spec.method, SpecMethod::DFusion));
+        assert_eq!(spec.draft_k, [7]);
+        let info = seed_client().spec_info();
+        assert_eq!(
+            (info.method, info.draft_k, info.drafter_matrix),
+            ("dfusion", vec![7], None)
+        );
+        // The DSpine form is unchanged.
+        let mut dspine = seed_client();
+        dspine.seed = false;
+        dspine.draft = "draft".into();
+        dspine.widths = vec![15, 7];
+        let spec = round(&dspine).unwrap().spec.unwrap();
+        assert!(
+            matches!(&spec.method, SpecMethod::DSpine { draft_model } if draft_model == Path::new("draft"))
+        );
+        assert_eq!(spec.draft_k, [15, 7]);
+        assert_eq!(dspine.spec_info().method, "dspine");
+        assert!(dspine.spec_info().drafter_matrix.is_some());
+        // A seed never carries two widths or a drafter checkpoint.
+        let mut wrong = seed_client();
+        wrong.widths = vec![15, 7];
+        assert!(round(&wrong).is_err());
+        let mut wrong = seed_client();
+        wrong.draft = "draft".into();
+        assert!(round(&wrong).is_err());
+    }
+
+    #[test]
+    fn a_seed_owner_takes_exactly_the_requested_chain() {
+        let ask = |rows: usize, answer: &dyn Fn(&mut Link)| {
+            let (a, b) = UnixStream::pair().unwrap();
+            let mut parent = Link::new(b).unwrap();
+            answer(&mut parent);
+            parent.flush().unwrap();
+            let got = request_seed(&mut Link::new(a).unwrap(), rows);
+            if (2..=MAX_WIDTH).contains(&rows) {
+                assert_eq!(parent.code().unwrap(), SEED);
+                assert_eq!(parent.recv().unwrap(), rows as u64);
+            }
+            got
+        };
+        let chain = |ids: Vec<i32>| {
+            move |w: &mut Link| {
+                w.tag(SEED).unwrap();
+                w.ids(&ids).unwrap();
+            }
+        };
+        assert_eq!(ask(8, &chain(vec![3; 8])).unwrap(), Some(vec![3; 8]));
+        assert_eq!(
+            ask(16, &chain((0..16).collect())).unwrap(),
+            Some((0..16).collect())
+        );
+        assert_eq!(ask(2, &chain(vec![1, 2])).unwrap(), Some(vec![1, 2]));
+        assert_eq!(ask(8, &|w| w.tag(REJECTED).unwrap()).unwrap(), None);
+        // Wrong height, an ID outside the vocabulary, or any other frame.
+        assert!(ask(8, &chain(vec![3; 7])).is_err());
+        assert!(ask(8, &chain(vec![3; 16])).is_err());
+        assert!(ask(8, &chain(vec![-1; 8])).is_err());
+        assert!(ask(8, &chain(vec![VOCAB as i32; 8])).is_err());
+        assert!(ask(8, &|w| w.tag(TOKEN).unwrap()).is_err());
+        for rows in [0, 1, MAX_WIDTH + 1] {
+            assert!(ask(rows, &|_| ()).is_err());
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Fault {
+        None,
+        Unsolicited,
+        Height,
+        Twice,
+        Skipped,
+        Rewritten,
+        Preview,
+        Refused,
+    }
+
+    // The peer plays a seed owner: one chain request per verify step, then
+    // the committed block. The parent's head is untrained, so every chain
+    // repeats its anchor.
+    fn seed_round_trip(fault: Fault, hot: bool) -> (Result<GenReport, String>, State, Vec<i32>) {
+        let (a, b) = UnixStream::pair().unwrap();
+        let live = LiveReporter::in_memory("test", "0", "ds");
+        let peer = std::thread::spawn(move || -> io::Result<()> {
+            let mut w = Link::new(b)?;
+            assert_eq!(w.code()?, if hot { GENERATE_DFUSION } else { GENERATE });
+            assert_eq!(w.recv_ids(MAX_CTX)?, [42]);
+            assert_eq!(w.recv()?, 6);
+            let _ = w.flag()?;
+            assert!(w.recv_ids(VOCAB)?.is_empty());
+            assert!(w.flag()?);
+            assert!(!w.flag()?);
+            assert!(!w.flag()?);
+            assert_eq!(w.flag()?, hot); // previews only with a verified chain
+            assert!(!w.flag()?);
+            assert_eq!(w.recv()?, 0);
+            assert_eq!(w.recv()?, if hot { 7 } else { 0 });
+            if hot {
+                assert_eq!(w.recv()?, 0); // no capture stride
+                assert!(w.flag()?); // promoted head
+                assert_eq!(w.recv()?, 0);
+            }
+            assert_eq!(w.recv()?, 0);
+            assert!(!w.flag()?);
+            let block = |w: &mut Link, k: u64, ids: &[i32]| -> io::Result<()> {
+                w.tag(BLOCK)?;
+                w.send(k)?;
+                w.ids(ids)?;
+                w.respond(END)?;
+                assert!(!w.cancelled()?);
+                Ok(())
+            };
+            block(&mut w, 0, &[1])?;
+            let mut r = GenReport {
+                method: "dfusion seed".into(),
+                prompt_tokens: 1,
+                generated_tokens: vec![1],
+                ..Default::default()
+            };
+            if !hot {
+                if fault == Fault::Unsolicited {
+                    w.tag(SEED)?;
+                    w.send(8)?;
+                    w.flush()?;
+                    let _ = w.code();
+                    return Ok(());
+                }
+                for id in [2, 3] {
+                    block(&mut w, 0, &[id])?;
+                    r.generated_tokens.push(id);
+                    r.launches += 1;
+                }
+                return send_report(&mut w, &r, None);
+            }
+            if fault == Fault::Refused {
+                // A parent without a usable head refuses at the drained
+                // boundary. The owner rejects the request and stays up.
+                assert!(request_seed(&mut w, 8)?.is_none());
+                return w.error(REJECTED, "the DFusion seed head refused the request");
+            }
+            // Two accepted proposals and a correction, then a full miss.
+            for (step, ids) in [&[1, 1, 9][..], &[4][..]].into_iter().enumerate() {
+                let anchor = *r.generated_tokens.last().unwrap();
+                if fault != Fault::Skipped {
+                    let rows = if fault == Fault::Height { 16 } else { 8 };
+                    let chain =
+                        request_seed(&mut w, rows)?.expect("an untrained head still proposes");
+                    assert_eq!(chain, [anchor; 8]);
+                    if fault == Fault::Twice {
+                        request_seed(&mut w, 8)?;
+                    }
+                }
+                let mut inputs = vec![anchor; 8];
+                if fault == Fault::Preview {
+                    inputs[7] = 5;
+                }
+                w.tag(PREVIEW)?;
+                w.ids(&inputs)?;
+                w.flush()?;
+                let mut committed = ids.to_vec();
+                if fault == Fault::Rewritten && step == 0 {
+                    committed[0] = 7;
+                }
+                block(&mut w, 7, &committed)?;
+                r.generated_tokens.extend_from_slice(ids);
+                r.launches += 1;
+                r.drafted += 7;
+                r.draft_accepted += ids.len() as u64 - 1;
+            }
+            send_report(&mut w, &r, None)
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ghost = crate::ghost::GhostTap::new(move |d| tx.send(d.width).unwrap());
+        let tap = if fault == Fault::Refused {
+            // Promoted on the wire, but with no head behind it.
+            crate::dfusion::Tap::remote(0, true)
+        } else {
+            crate::dfusion::Tap::untrained_seed()
+        };
+        let p = GenParams {
+            max_new: 6,
+            temperature: 0.,
+            cache_prompt: true,
+            ghost: Some(ghost),
+            dfusion: hot.then_some(tap),
+            ..Default::default()
+        };
+        let mut ids = Vec::new();
+        let mut state = State::Idle;
+        let result = seed_client().generate(
+            &mut state,
+            &mut Link::new(a).unwrap(),
+            &live,
+            &[42],
+            &p,
+            None,
+            &mut |id| ids.push(id),
+        );
+        let _ = peer.join().unwrap();
+        if fault == Fault::None && hot {
+            assert_eq!(rx.try_iter().collect::<Vec<_>>(), [7, 7]);
+        }
+        (result, state, ids)
+    }
+
+    #[test]
+    fn the_parent_head_supplies_every_seed_chain_and_checks_its_block() {
+        let (result, state, ids) = seed_round_trip(Fault::None, true);
+        let r = result.unwrap();
+        assert!(state == State::Idle);
+        assert_eq!(ids, [1, 1, 1, 9, 4]);
+        assert_eq!(r.generated_tokens, ids);
+        assert_eq!((r.launches, r.drafted, r.draft_accepted), (2, 14, 2));
+        // Any departure from one chain per verified block ends the worker.
+        for fault in [
+            Fault::Height,
+            Fault::Twice,
+            Fault::Skipped,
+            Fault::Rewritten,
+            Fault::Preview,
+        ] {
+            let (result, state, _) = seed_round_trip(fault, true);
+            assert!(result.is_err(), "{fault:?}");
+            assert!(state != State::Idle, "{fault:?}");
+        }
+        // A head that cannot propose fails the request alone.
+        let (result, state, ids) = seed_round_trip(Fault::Refused, true);
+        assert_eq!(result.unwrap_err(), "missing DFusion seed state");
+        assert!(state == State::Idle);
+        assert_eq!(ids, [1]);
+    }
+
+    #[test]
+    fn a_cold_seed_request_is_plain_and_never_serves_a_chain() {
+        let (result, state, ids) = seed_round_trip(Fault::None, false);
+        let r = result.unwrap();
+        assert!(state == State::Idle);
+        assert_eq!(ids, [1, 2, 3]);
+        assert_eq!((r.launches, r.drafted, r.draft_accepted), (2, 0, 0));
+        let (result, state, _) = seed_round_trip(Fault::Unsolicited, false);
+        assert!(result.is_err() && state != State::Idle);
     }
 }

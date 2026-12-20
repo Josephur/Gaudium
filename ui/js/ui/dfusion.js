@@ -16,7 +16,7 @@ const hints = {
   autonomous: 'Generate lessons while the selected model is idle',
 };
 
-function Goal({ goal: g, act, editable, disabled }) {
+function Goal({ goal: g, act, editable, disabled, teacher }) {
   const seen = Number.isFinite(g.validated);
   const met = seen && g.validated >= g.target;
   function saveGoal(e) {
@@ -36,9 +36,9 @@ function Goal({ goal: g, act, editable, disabled }) {
     <div class=${cx('df-meter', met && 'met')} aria-hidden="true">
       <span style=${{ width: percent(g.validated || 0) }}></span><i style=${{ left: percent(g.target) }}></i>
     </div>
-    <div class="notice"><span>${percent(g.observed)} live · ${fmtInt(g.proposed)} proposals</span>
+    ${!teacher && html`<div class="notice"><span>${percent(g.observed)} live · ${fmtInt(g.proposed)} proposals</span>
       ${g.speedup != null ? html`<span>${g.speedup.toFixed(2)}× vs K=0${g.bypass ? ' · bypass' : ''}</span>` : null}
-    </div>
+    </div>`}
     ${g.candidate != null ? html`<div class="notice">Last candidate ${percent(g.candidate)} · ${g.candidate_speedup?.toFixed(2)}×</div>` : null}
     ${g.label_check && html`<div class="notice">${labelCheck(g.label_check)}</div>`}
     ${editable && html`<details class="df-edit">
@@ -49,7 +49,7 @@ function Goal({ goal: g, act, editable, disabled }) {
           defaultValue=${Number((g.target * 100).toPrecision(12))} required step="any" min="0" max="100" disabled=${disabled} />
         <span>%</span><button type="submit" class="chip" disabled=${disabled}>Set goal</button>
       </form>
-      <div class="notice">Changing a goal resets validation for all categories. The deployed head stays in use.</div>
+      <div class="notice">Changing a goal resets validation for all categories. Saved weights are preserved.</div>
     </details>`}
   </div>`;
 }
@@ -102,12 +102,13 @@ export function DFusionControls({ info, resident, busy, message, error, act }) {
     <div class="df-row"><h3 style="margin:0">DFusion</h3><span class="df-phase">${phase(s)}</span></div>
     <dl class="kv">
       <dt>model</dt><dd>${info.model}${resident && resident !== info.model ? ' · not resident' : ''}</dd>
-      <dt>head</dt><dd>${s.backend === 'seed' ? 'Host seed' : s.backend === 'dflash2' ? 'DFlash2' : 'DSpine'} · ${s.active_rank ? 'rank ' + s.active_rank : 'base'} · K=${s.width} validation</dd>
+      <dt>head</dt><dd>${s.teacher_only ? 'Seed training only · K=0' : html`
+        ${s.backend === 'seed' ? 'Host seed' : s.backend === 'dflash2' ? 'DFlash2' : 'DSpine'} · ${s.active_rank ? 'rank ' + s.active_rank : 'base'} · K=${s.width} validation`}</dd>
       ${!s.read_only ? html`
         <dt>training</dt><dd>rank ${s.rank} / ${s.max_rank} · ${fmtInt(s.steps)} examples</dd>
         <dt>source</dt><dd>${s.source} · ${fmtInt(s.lessons)} synthetic lessons</dd>
         <dt>validation</dt><dd>${fmtInt(s.trials)} trials · ${fmtInt(s.promotions)} promotions · ${fmtInt(s.auto_rollbacks ?? 0)} automatic rollbacks</dd>
-        ${s.goals[0]?.category !== 'all' && html`<dt>live proposals</dt><dd>${fmtInt(s.labelled ?? 0)} labeled · ${fmtInt(s.detected ?? 0)} detected · ${fmtInt(s.unassigned ?? 0)} unassigned</dd>`}
+        ${!s.teacher_only && s.goals[0]?.category !== 'all' && html`<dt>live proposals</dt><dd>${fmtInt(s.labelled ?? 0)} labeled · ${fmtInt(s.detected ?? 0)} detected · ${fmtInt(s.unassigned ?? 0)} unassigned</dd>`}
         <dt>buffer</dt><dd>${fmtInt(s.buffer)} / ${fmtInt(s.capacity)} · ${fmtInt(s.dropped)} dropped</dd>
         ${s.backend !== 'seed' && html`<dt>capture</dt><dd>${percent(s.capture_overhead)} last measured · stride ${s.stride}</dd>`}
         <dt>background</dt><dd>${fmtInt(Math.round(s.background_seconds))} s${s.background_wh != null ? ' · ' + s.background_wh.toFixed(3) + ' Wh estimated' : ''}</dd>
@@ -115,11 +116,12 @@ export function DFusionControls({ info, resident, busy, message, error, act }) {
       ` : null}
     </dl>
     ${s.read_only ? html`<p class="notice">Inference-only export</p>` : html`
+      ${s.teacher_only && html`<p class="notice">Batch lanes can train a seed. Reopen this checkpoint with <code>--parallel 1</code> to validate, promote and use it. Any scores shown are from earlier runs.</p>`}
       ${release && html`<p class="notice">${release}</p>`}
       ${s.budget_exhausted ? html`<p class="notice">Background generation budget used for this run.</p>`
         : s.power_wait && html`<p class="notice">Waiting for device power to drop.</p>`}
       ${s.goals.map((g) => html`<${Goal} key=${g.category + '/' + g.target} goal=${g}
-        act=${act} editable=${info.control} disabled=${!can || s.pending} />`)}
+        act=${act} editable=${info.control} disabled=${!can || s.pending} teacher=${s.teacher_only} />`)}
       ${s.pending && html`<p class="notice">Promote or discard the trial before editing goals.</p>`}
       ${s.specializations.length ? html`<p class="notice">Recurring work · ${s.specializations.map((d) => d.category + ' (' + d.requests + ')').join(', ')}</p>` : null}
       <div class="df-row" role="group" aria-label="Training modes">
@@ -145,8 +147,8 @@ export function DFusionControls({ info, resident, busy, message, error, act }) {
       <button class=${cx('chip', s.modes === 'paused' && 'on')} disabled=${!can} onClick=${() => act('modes', 'paused')}>Infer only</button>
       <button class=${cx('chip', s.modes === 'disabled' && 'on')} disabled=${!can} onClick=${() => act('modes', 'disabled')}>Bypass</button>
       ${!s.read_only && html`<button class="chip" disabled=${!can} onClick=${() => act('save')}>Save</button>`}
-      ${s.pending && html`<button class="chip" disabled=${!can || locked} onClick=${() => act('promote')}>Promote</button>
-        <button class="chip" disabled=${!can || locked} onClick=${() => act('discard')}>Discard trial</button>`}
+      ${s.pending && !s.teacher_only && html`<button class="chip" disabled=${!can || locked} onClick=${() => act('promote')}>Promote</button>`}
+      ${s.pending && html`<button class="chip" disabled=${!can || locked} onClick=${() => act('discard')}>Discard trial</button>`}
       ${s.rollback && html`<button class="chip" disabled=${!can || locked || !!s.rollback_rank_locked} onClick=${() => act('rollback')}>Roll back</button>`}
       ${['limited', 'settled', 'error'].includes(s.phase) && html`<button class="chip" disabled=${!can || locked} onClick=${() => act('resume')}>Resume learning</button>`}
     </div>

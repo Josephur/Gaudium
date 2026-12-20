@@ -13,8 +13,8 @@ fn eos(p: &GenParams, spec: &ModelSpec, id: i32) -> bool {
 
 // TODO(rusty-bends-overhaul): ragged prompt suffixes consume only their valid
 // prefix. The uncommitted tail and the replay checkpoint are replaced next step.
-fn prompt_block(prompt: &[i32], pos: usize) -> Result<(Vec<i32>, usize)> {
-    if pos >= prompt.len() || prompt.len() > KV_CHUNK as usize || !pos.is_multiple_of(8) {
+fn prompt_block(prompt: &[i32], pos: usize, limit: usize, largest: usize) -> Result<(Vec<i32>, usize)> {
+    if pos >= prompt.len() || prompt.len() > limit || !pos.is_multiple_of(8) || !matches!(largest, 8 | 64) {
         return Err("bad Direct prompt offset".into());
     }
     let left = prompt.len() - pos;
@@ -28,8 +28,11 @@ fn prompt_block(prompt: &[i32], pos: usize) -> Result<(Vec<i32>, usize)> {
         5..=16 => 8,
         17..=40 => 32,
         _ => super::super::super::planner::RING as usize,
-    };
-    if pos + rows > KV_CHUNK as usize {
+    }.min(largest);
+    // After an image tile the cursor can be only 8-aligned, even on
+    // engines supporting 64-row prefill. Never pad past the last chunk.
+    let rows = if rows > limit - pos && rows > 8 { 8 } else { rows };
+    if pos.checked_add(rows).is_none_or(|end| end > limit) {
         return Err("Direct prompt tile exceeds context".into());
     }
     let n = left.min(rows);
@@ -40,8 +43,8 @@ fn prompt_block(prompt: &[i32], pos: usize) -> Result<(Vec<i32>, usize)> {
 
 // The one-row replay form consumes the previous verify checkpoint even at
 // the final positions of a full context. Do not transition to the plain kernel.
-fn width(k: usize, pos: usize) -> usize {
-    if pos + k < KV_CHUNK as usize {
+fn width(k: usize, pos: usize, limit: usize) -> usize {
+    if pos.checked_add(k).is_some_and(|end| end < limit) {
         k + 1
     } else {
         1
@@ -95,18 +98,61 @@ impl Reply {
     }
 }
 
+// The process that owns the request owns its random draws. The standalone
+// runner uses the same input-position key as the K=0 reader and HTTP worker.
+struct Readout<'a> {
+    remote: Option<&'a Remote>,
+    local: Option<(crate::engine::qwen4::pick::Picker, &'a GenParams)>,
+    position: u64,
+}
+
+impl<'a> Readout<'a> {
+    fn new(remote: Option<&'a Remote>, p: &'a GenParams, prompt: usize) -> Self {
+        Self {
+            remote: remote.filter(|host| host.needs_row()),
+            local: (remote.is_none() && p.temperature > 0.).then(|| {
+                (crate::engine::qwen4::pick::Picker::begin(p, prompt), p)
+            }),
+            position: prompt.saturating_sub(1) as u64,
+        }
+    }
+
+    fn needs_row(&self) -> bool {
+        self.remote.is_some() || self.local.is_some()
+    }
+
+    // TODO(rusty-bends-overhaul): the sampler advances exactly once per
+    // emitted token, including a sampled mismatch that ends the draft block.
+    fn choose(&mut self, predicted: i32, scores: &mut [u16]) -> Result<i32> {
+        let token = if let Some(host) = self.remote {
+            host.pick(predicted, scores)?
+                .ok_or_else(|| PickRejected("host rejected Direct row".into()))?
+        } else if let Some((picker, params)) = self.local.as_mut() {
+            let id = picker.pick(params, scores, self.position).map_err(PickRejected)?;
+            self.position += 1;
+            id
+        } else {
+            predicted
+        };
+        if !(0..VOCAB as i32).contains(&token) {
+            return Err("bad host pick".into());
+        }
+        Ok(token)
+    }
+}
+
 impl Session<'_, '_> {
     fn pick(
         &mut self,
-        remote: Option<&Remote>,
+        reader: &mut Readout<'_>,
         predicted: i32,
         t: usize,
         odd: bool,
         row: usize,
     ) -> Result<i32> {
-        let Some(host) = remote.filter(|r| r.needs_row()) else {
+        if !reader.needs_row() {
             return Ok(predicted);
-        };
+        }
         self.lease.verify()?;
         let p = self
             .pairs
@@ -116,20 +162,14 @@ impl Session<'_, '_> {
         let logits = logits_row(p.bindings.tensor("logits", odd)?, t, row)?;
         let bytes = self.buf.read(self.s, logits)?;
         super::super::super::finite(&[&bytes])?;
-        let scores: Vec<_> = bytes
+        let mut scores: Vec<_> = bytes
             .as_chunks::<2>()
             .0
             .iter()
             .copied()
             .map(u16::from_le_bytes)
             .collect();
-        let token = host
-            .pick(predicted, &scores)?
-            .ok_or_else(|| PickRejected("host rejected Direct row".into()))?;
-        if !(0..VOCAB as i32).contains(&token) {
-            return Err("bad host pick".into());
-        }
-        Ok(token)
+        reader.choose(predicted, &mut scores)
     }
 }
 
@@ -138,17 +178,26 @@ impl Resident<'_, '_> {
     pub(in crate::engine::qwen4::direct) fn generate(
         &mut self,
         prompt: &[i32],
+        images: &[crate::vision::PreparedImage],
         params: &GenParams,
         k: usize,
         adaptive: bool,
         mut budget: SequenceBudget,
         remote: Option<&Remote>,
         mut taps: Option<&mut Taps>,
-        mut cancelled: impl FnMut() -> bool,
+        cancelled: impl Fn() -> bool + Sync,
         mut token: impl FnMut(i32) -> std::result::Result<(), String>,
     ) -> Result<GenReport> {
         let s = &mut self.session;
-        let host = remote.is_some_and(Remote::needs_row);
+        let mut reader = Readout::new(remote, params, prompt.len());
+        let host = reader.needs_row();
+        let flash = match &self.draft {
+            Proposer::Flash(device) => Some(device.as_ref()),
+            Proposer::Seed(_) => None,
+        };
+        let fusion = params.dfusion.as_ref();
+        let k = if flash.is_none() && !fusion.is_some_and(|tap| tap.active) { 0 } else { k };
+        let largest = s.pairs.last().ok_or("missing Direct replay plan")?.plan.rows as usize;
         let mut report = GenReport {
             prompt_tokens: prompt.len(),
             method: if k == 0 {
@@ -164,7 +213,8 @@ impl Resident<'_, '_> {
                 } else {
                     k.to_string()
                 };
-                format!("dflash2 K={widths} BF16 Direct-SCAL {mode}")
+                let source = if flash.is_some() { "dflash2" } else { "dfusion" };
+                format!("{source} K={widths} BF16 Direct-SCAL {mode}")
             },
             ..GenReport::default()
         };
@@ -185,6 +235,14 @@ impl Resident<'_, '_> {
             report.stopped_by_cancel = true;
             return Ok(report);
         }
+        if let Some(vision) = &mut self.vision {
+            if !vision.begin(s, self.spec, prompt, budget.max_new(), images, &cancelled)? {
+                report.stopped_by_cancel = true;
+                return Ok(report);
+            }
+        } else if !images.is_empty() {
+            return Err(PickRejected("Direct vision is disabled".into()).into());
+        }
         let mut lane = self.draft.fresh(s)?;
         let mut next = Vec::new();
         let mut hits = vec![0u64; k];
@@ -194,9 +252,18 @@ impl Resident<'_, '_> {
                 report.stopped_by_cancel = true;
                 return Ok(report);
             }
-            let (input, n) = prompt_block(prompt, lane.pos)?;
+            let (mut input, mut n) = prompt_block(prompt, lane.pos, lane.limit, largest)?;
+            let mut residual = None;
+            if let Some(tower) = self.vision.as_ref().filter(|t| t.overlaps(lane.pos, n)) {
+                n = image::ROWS.min(prompt.len() - lane.pos);
+                input = prompt[lane.pos..lane.pos+n].to_vec();
+                input.resize(image::ROWS, input[n-1]);
+                if tower.overlaps(lane.pos, n) {
+                    residual = Some(tower.residual(s, lane.pos, &input)?);
+                }
+            }
             let last = lane.pos + n == prompt.len();
-            let mut r = s.step(&lane, &input)?;
+            let mut r = s.step_with(&lane, &input, residual.as_deref())?;
             let committed = lane.pos + n;
             s.live.prefill_progress(committed as u64);
             if cancelled() || progress(committed)? {
@@ -204,18 +271,18 @@ impl Resident<'_, '_> {
                 return Ok(report);
             }
             let anchor = if last && !budget.is_exhausted() {
-                s.pick(remote, r.tokens[n - 1], input.len(), lane.odd, n - 1)?
+                s.pick(&mut reader, r.tokens[n - 1], input.len(), lane.odd, n - 1)?
             } else {
                 r.tokens[n - 1]
             };
             r.replace(n - 1, anchor);
-            if k > 0
+            if let Some(draft) = flash.filter(|_| k > 0
                 && (!last
                     || (budget.remaining() > 1
                         && !eos(params, self.spec, anchor)
-                        && width(k, committed) > 1))
+                        && width(k, committed, lane.limit) > 1)))
             {
-                next = self.draft.propose(s, &lane, &r, n, true, !last)?;
+                next = draft.propose(s, &lane, &r, n, true, !last)?;
             }
             lane.advance(&input, n)?;
             if last && !budget.is_exhausted() {
@@ -232,6 +299,9 @@ impl Resident<'_, '_> {
                 if let Some(r) = remote {
                     report.stopped_by_cancel = r.block(&[anchor], 0, params.insight.as_ref())?;
                 } else {
+                    if let Some(tap) = fusion.filter(|_| flash.is_some()) {
+                        tap.committed(&[anchor], 0);
+                    }
                     token(anchor)?;
                 }
             }
@@ -248,9 +318,9 @@ impl Resident<'_, '_> {
                        report: &GenReport,
                        remaining: u64|
          -> Result<()> {
-            let max = width(k, lane.pos);
+            let max = width(k, lane.pos, lane.limit);
             let t = if adaptive && max > 1 {
-                self.draft.choose(s, lane.prev, remaining.try_into()?)?
+                flash.ok_or("adaptive width needs draft scores")?.choose(s, lane.prev, remaining.try_into()?)?
             } else {
                 max
             };
@@ -261,14 +331,34 @@ impl Resident<'_, '_> {
             if t == 1 {
                 next.clear();
                 next.push(anchor);
+            } else if flash.is_none() {
+                let tap = fusion.filter(|tap| tap.active).ok_or("missing DFusion seed")?;
+                *next = if let Some(host) = remote {
+                    host.seed(t)?.ok_or_else(|| PickRejected("DFusion proposal request rejected".into()))?
+                } else {
+                    tap.seed_chain(&report.generated_tokens, t)?
+                };
+            } else {
+                next.truncate(t);
+                if let Some(tap) = fusion.filter(|tap| tap.due(report.launches)) {
+                    let start = Instant::now();
+                    if let Some(host) = remote {
+                        host.refine_block(next, report.launches)?;
+                    } else {
+                        tap.block_proposals(next, VOCAB as u32, report.launches)?;
+                    }
+                    tap.charge(start.elapsed());
+                }
             }
+            // TODO(rusty-bends-overhaul): no host-generated proposal may change the
+            // verified anchor, requested row count, vocabulary or cursor.
             if next.first() != Some(&anchor)
-                || next.len() < t
+                || next.len() != t
+                || next.iter().any(|&id| !(0..VOCAB as i32).contains(&id))
                 || lane.pos + 1 != prompt.len() + report.generated_tokens.len()
             {
-                return Err("invalid DFlash2 anchor or cursor".into());
+                return Err("invalid Direct proposal, anchor or cursor".into());
             }
-            next.truncate(t);
             Ok(())
         };
         let mut ready = None;
@@ -294,7 +384,7 @@ impl Resident<'_, '_> {
                     report.stopped_by_cancel = true;
                     return Ok(None);
                 }
-                let id = s.pick(remote, predicted, t, lane.odd, row)?;
+                let id = s.pick(&mut reader, predicted, t, lane.odd, row)?;
                 report.generated_tokens.push(id);
                 budget.record_emitted(1);
                 if remote.is_none() {
@@ -320,16 +410,25 @@ impl Resident<'_, '_> {
             let last = report.stopped_by_cancel || report.stopped_by_eos || budget.is_exhausted();
             let ids = &report.generated_tokens[report.generated_tokens.len() - n..];
             let drafted = (t - 1) as u64;
+            if let Some(tap) = fusion.filter(|_| remote.is_none()) {
+                if flash.is_some() {
+                    tap.committed(ids, t - 1);
+                } else {
+                    tap.seed_progress(&report.generated_tokens, t - 1, n - 1);
+                }
+            }
             let insight = params.insight.as_ref();
             let work = if let Some(tap) = taps.as_deref_mut() {
-                tap.step(s, lane.pos, t, n, start, !last && remote.is_some())?
+                // An active parent-side proposal requires the preceding commit
+                // acknowledgement before another worker round trip can begin.
+                tap.step(s, lane.pos, t, n, start, !last && remote.is_some() && fusion.is_none())?
             } else {
                 None
             };
             s.live.step(n as u64, drafted, (n - 1) as u64);
             let advance = |s: &mut Session<'_, '_>, lane: &mut Lane| -> Result<Vec<i32>> {
-                let proposed = if width(k, lane.pos + n) > 1 {
-                    self.draft.propose(s, lane, &r, n, false, false)?
+                let proposed = if let Some(draft) = flash.filter(|_| width(k, lane.pos + n, lane.limit) > 1) {
+                    draft.propose(s, lane, &r, n, false, false)?
                 } else {
                     Vec::new()
                 };
@@ -377,7 +476,7 @@ impl Resident<'_, '_> {
         let steps = report.launches as f64;
         let count = report.generated_tokens.len().saturating_sub(1);
         if count as u64 != report.launches + report.draft_accepted {
-            return Err("DFlash2 accounting drift".into());
+            return Err("Direct verification accounting drift".into());
         }
         if steps > 0. {
             report.decode_ms = first.elapsed().as_secs_f64() * 1000.;
@@ -398,6 +497,35 @@ impl Resident<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn standalone_draws_use_the_same_input_cursor_as_plain_decode() -> Result<()> {
+        let p = GenParams { temperature: 0.8, seed: 317, ..Default::default() };
+        let mut readout = Readout::new(None, &p, 13);
+        let mut plain = crate::engine::qwen4::pick::Picker::begin(&p, 13);
+        for input in 12..44 {
+            let mut row = [0x3f80u16; 32];
+            assert_eq!(readout.choose(0, &mut row)?, plain.pick(&p, &mut row, input)?);
+            assert_eq!(readout.position, input + 1);
+        }
+        assert!(!Readout::new(None, &GenParams::default(), 13).needs_row());
+        Ok(())
+    }
+
+    #[test]
+    fn image_tiles_can_leave_an_eight_aligned_tail_in_wide_prefill() {
+        for pos in (4096-64..4096).step_by(8) {
+            for end in pos+1..=4096 {
+                let mut cursor = pos;
+                while cursor < end {
+                    let (tile, valid) = prompt_block(&vec![1; end], cursor, 4096, 64).unwrap();
+                    assert!(cursor + tile.len() <= 4096 && valid > 0);
+                    cursor += valid;
+                }
+                assert_eq!(cursor, end);
+            }
+        }
+    }
+
     #[test]
     fn sampling_can_shorten_or_extend_the_greedy_prefix_without_extra_draws() -> Result<()> {
         for t in [1, 2, 4, 8] {
@@ -477,12 +605,32 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn long_replay_cannot_cross_a_physical_limit() {
+        for limit in [8192, 262144, 1048576] {
+            let ids: Vec<_> = (0..limit as i32).collect();
+            for count in 1..=16 {
+                let end = limit - 16 + count;
+                let (tile, n) = prompt_block(&ids[..end], limit - 16, limit, 8).unwrap();
+                assert_eq!(n, count.min(8));
+                assert_eq!(&tile[..n], &ids[limit-16..limit-16+n]);
+                assert!(tile.len() <= 8);
+                for k in [1, 3, 7] {
+                    let t = width(k, limit - count, limit);
+                    assert_eq!(t, if count > k { k + 1 } else { 1 });
+                }
+            }
+            assert!(prompt_block(&ids, 0, limit-1, 8).is_err());
+        }
+        assert_eq!(width(usize::MAX, 1, 4096), 1);
+    }
+
+    #[test]
     fn prompt_padding_and_terminal_replay_fit_the_plan() {
         for len in (1..=65).chain(4032..=4096) {
             let prompt: Vec<_> = (0..len as i32).collect();
             let mut cursor = 0;
             while cursor < len {
-                let (b, n) = prompt_block(&prompt, cursor).unwrap();
+                let (b, n) = prompt_block(&prompt, cursor, 4096, 64).unwrap();
                 let remaining = len - cursor;
                 assert_eq!(
                     b.len(),
@@ -502,12 +650,12 @@ mod tests {
             }
             assert_eq!(cursor, len);
         }
-        assert!(prompt_block(&[], 0).is_err());
-        assert!(prompt_block(&[0; 9], 1).is_err());
-        assert!(prompt_block(&[0; 4097], 0).is_err());
+        assert!(prompt_block(&[], 0, 4096, 64).is_err());
+        assert!(prompt_block(&[0; 9], 1, 4096, 64).is_err());
+        assert!(prompt_block(&[0; 4097], 0, 4096, 64).is_err());
         for k in [0, 1, 3, 7] {
             for p in 0..4096 {
-                let w = width(k, p);
+                let w = width(k, p, 4096);
                 assert!(p + w <= 4096);
                 assert_eq!(w, if p + k >= 4096 { 1 } else { 1 + k });
             }

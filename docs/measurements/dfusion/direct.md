@@ -1,0 +1,186 @@
+# DFusion on Direct
+
+The test for a working integration has three parts. The target must still
+choose the same tokens. Training must advance and survive a restart. A learned
+head must pass evaluation before the engine can use its proposals.
+
+## Startup and checkpoint compatibility
+
+With `--lazy`, one server configuration registered all three families. Each
+in turn was selected with `--dfusion-model` as a parallel teacher, a single
+target with a seed and a target with its own drafter. All nine configurations
+selected the expected training backend.
+
+Separate startup checks reopened the same seed at different lane counts and
+context capacities. Switching the target, weight precision or drafter was
+refused. A 4,096-position BF16 teacher plan fit at 2, 8, 16 and 32 lanes on
+all three targets. The 64-lane Qwen4 plan required 95.23 GiB, exceeding the
+93 GiB batch budget. The planner refused it before opening the card. These
+checks cover configuration and memory admission only.
+
+## Single-lane checks
+
+These runs used one Gaudi 2, one HTTP request at a time, 4,096 positions,
+BF16 KV and target readout, host vision, no prefix cache and a separate
+private checkpoint for each target, precision and proposal source. The
+trainable head and optimizer used the host. No NIC engine was needed.
+
+Each run first requested the target alone with `"gaudium_method":"0"`,
+then switched DFusion off for a request, then enabled it. The harness compared
+the token arrays from `"gaudium_return_tokens":true` directly. It
+checked greedy code, sampled prose, a greedy image reply, and the original
+text request again after the image. Sampling used temperature 0.6, top-k 30,
+top-p 0.92, min-p 0.07 and seed 91234. The [image](../../../gaudium/tests/data/vision/inkling2/img_200x120.png)
+was passed as a PNG with a question about its colors.
+
+| Target and drafter | Weight precision | Code | Sampled prose | Image | Text after image | Training examples | Held-out code / prose |
+| --- | --- | --- | --- | --- | --- | ---: | --- |
+| Qwen3.8-27B with DSpine | BF16 | 64/64 | 64/64 | 64/64 | 64/64 | 389 | 78.25% / 15.87% |
+| Qwen3.8-27B from a seed | BF16 | 64/64 | 64/64 | 64/64 | 64/64 | 557 | 2.97% / 0.68% |
+| Qwen3.8-27B with DSpine | FP8 | 64/64 | 64/64 | 64/64 | 64/64 | 425 | 67.14% / 16.56% |
+| Qwen3.8-27B from a seed | FP8 | 64/64 | 64/64 | 64/64 | 64/64 | 557 | 1.20% / 0.79% |
+| Qwen4-35B-A3B with DFlash2 | BF16 | 64/64 | 64/64 | 64/64 | 64/64 | 483 | 43.88% / 9.39% |
+| Qwen4-35B-A3B from a seed | BF16 | 64/64 | 64/64 | 64/64 | 64/64 | 601 | 0.47% / 0.15% |
+| Muse-Glimmer-1.5-30B from a seed | BF16 | 64/64 | 64/64 | 64/64 | 64/64 | 2,077 | 0.81% / 0.48% |
+
+The four fractions count token IDs matching K=0. The last column measures
+draft acceptance on the exam. A request can match K=0 perfectly even when
+almost all proposals are rejected. The example counts include DSpine misses.
+The 90% code and 25% prose goals are inputs to the promotion and settling
+policy. None of these short runs established that both goals were met.
+
+The Qwen3.8 BF16 seed passed the test setting of 1.0× on both categories
+(1.154× on code and 1.004× on prose) and was promoted at rank 8. The small
+prose margin is within typical timing noise. On a repeat of its training
+prompt, the seed got 55 of 56 proposals accepted, and all 64 emitted tokens
+matched the original target. This is why the engine uses separate exam
+prompts. A repeated prompt greatly overstates performance on new tasks.
+The inference-only export was 297,734 bytes.
+
+The Muse Glimmer seed resumed at 960 examples after reaching the first run's
+background time budget. It completed an additional trial and an autonomous
+lesson. The candidate ran at 0.908× and 0.869× K=0 on code and prose
+respectively, so the target kept generating on its own. After saving and
+freezing, all four comparisons also matched at 256 output tokens each.
+
+### Reproduce the short training run
+
+Start with the [Direct launch instructions](../../dfusion.md#start-and-resume)
+and a new file. For the checks above the server used the following settings
+from the repository root.
+
+```sh
+cases=docs/measurements/dfusion
+args=(
+  --dfusion-file "$RUN/short.dfusion" --dfusion-lock open
+  --dfusion-threshold code=90%,prose=25% --dfusion-modes idle
+  --dfusion-interval 320 --dfusion-min-speedup 1.0
+  --dfusion-source both --dfusion-idle-after 1s --dfusion-autonomous-after 1s
+  --dfusion-time 100s --dfusion-prompts "$cases/direct-practice.tsv"
+  --dfusion-eval "$cases/direct-exam.tsv"
+)
+```
+
+Pass `"${args[@]}"` to the server in Bash. The short timers, open rank lock and
+1.0 minimum speedup are test settings. They differ from the defaults.
+For Muse Glimmer the second run used a 768-example interval, a 180-second
+budget and low reasoning effort.
+The [practice](direct-practice.tsv) and [exam](direct-exam.tsv) prompts are
+synthetic. Some use closely related tasks. Three exam prompts per category
+are enough to exercise the controls but cannot predict everyday acceptance.
+
+The code request asked for a Rust function merging two sorted integer
+vectors, including tests for duplicates and empty inputs. The prose request
+asked for four paragraphs about a submerged city. The harness supplied
+explicit category labels. After the foreground checks it turned on
+`passive,idle,autonomous`, submitted another request during validation,
+waited for a complete trial and a lesson, paused, froze and saved. It then
+checked that a new request left the saved training counter unchanged.
+
+### Warm request measurements
+
+Each row is one greedy code request for 64 tokens after load. Decode rate
+counts the 63 tokens after prefill. End-to-end rate counts the entire reply
+and includes the local HTTP round trip. AL includes the target's correction
+or bonus token. The last column includes runtime reservations.
+
+| Target and proposal source | Prompt tokens | Prefill ms | Prefill tok/s | Decode tok/s | End-to-end tok/s | ms/step | AL | Accepted / proposed | HBM GiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen3.8 BF16 DSpine | 38 | 35.93 | 1,058 | 310.48 | 267.20 | 28.99 | 9.000 | 56 / 89 | 57.05 |
+| Qwen3.8 BF16 cold seed | 38 | 35.46 | 1,072 | 41.64 | 41.30 | 24.02 | 1.000 | 0 / 0 | 52.33 |
+| Qwen3.8 BF16 trained seed, repeated prompt | 38 | 35.45 | 1,072 | 311.59 | 252.45 | 25.27 | 7.875 | 55 / 56 | 52.33 |
+| Qwen3.8 FP8 DSpine | 38 | 26.68 | 1,424 | 460.69 | 389.97 | 19.54 | 9.000 | 56 / 89 | 34.38 |
+| Qwen3.8 FP8 cold seed | 38 | 26.11 | 1,456 | 66.87 | 66.05 | 14.95 | 1.000 | 0 / 0 | 29.84 |
+| Qwen4 BF16 DFlash2 | 49 | 53.38 | 918 | 293.54 | 238.06 | 11.30 | 3.316 | 44 / 79 | 79.43 |
+| Qwen4 BF16 cold seed | 49 | 52.28 | 937 | 147.18 | 132.99 | 6.79 | 1.000 | 0 / 0 | 78.28 |
+| Muse Glimmer BF16 seed before promotion | 178 | 177.78 | 1,001 | 35.20 | 32.51 | 28.41 | 1.000 | 0 / 0 | 67.01 |
+
+Timings and counts are card observations (tier A). Physical HBM traffic,
+engine overlap and bubble time were not collected. These functional checks
+do not establish a throughput improvement or a bound on latency.
+
+### Qwen4 long prompts with vision
+
+The single-lane BF16 Qwen4-35B-A3B server used DFlash2, adaptive width, host
+vision, 1,048,576 positions and a 93.56 GiB HBM plan. Each fresh request
+included a 77-token image, the chat template and three five-digit codes
+inserted near 10%, 50% and 90% of a synthetic log. The server counted the
+prompt before generation. All requests used greedy decoding, a 64-token
+output allowance and zero cached tokens. The trial used assistant-only
+capture, so the long prompt itself contributed no training examples.
+
+| Prompt tokens | Mode | Codes in order | Output tokens | Prefill s | Prefill tok/s | Decode tok/s | End-to-end tok/s | ms/step | AL | Accepted / proposed |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8,192 | K=0 | 3 | 18 | 17.64 | 464.4 | 92.57 | 0.142 | 10.80 | 1.000 | 0 / 0 |
+| 8,192 | DFusion | 3 | 18 | 17.43 | 470.1 | 189.69 | 1.027 | 14.94 | 2.833 | 11 / 22 |
+| 32,768 | K=0 | 3 | 18 | 67.65 | 484.4 | 85.89 | 0.265 | 11.64 | 1.000 | 0 / 0 |
+| 32,768 | DFusion | 3 | 18 | 67.87 | 482.8 | 131.15 | 0.265 | 18.52 | 2.429 | 10 / 21 |
+
+Both pairs matched on every output token and retrieved all three codes.
+The first K=0 request includes model loading in end-to-end time. The
+checkpoint learned four examples across the two enabled replies. No head
+had been promoted. Decode timings for these short answers are descriptive.
+
+Use the [retrieval check](../../dfusion.md#check-a-running-server) with
+`--image --retrieval 8192 --compare-k0` to repeat this type of check.
+Retrieval accuracy and exact token agreement are separate tests.
+
+## Muse Glimmer verifier regression
+
+With the assistant enabled and DFusion bypassed, the first code comparison
+diverged at zero-based token index 48. The old 16-row verifier rounded the
+normalized short-context probabilities before multiplying by the values. It
+also accumulated long contexts in 4K pages. The target-only decoder used
+16K chunks and normalized after accumulating values. The verifier now uses
+the same chunk schedule and order of operations as the target-only decoder.
+This applies to the native assistant and learned seeds.
+
+On the original greedy request, target-only generation took 1,790 ms for
+63 decode tokens. The old assistant path took 536 ms in 14 steps and gave
+different output. With the correction it took 667 ms in 15 steps and
+matched the target. The two runs used 4,096 and 32,768 positions
+respectively. The different outputs, step counts and capacities prevent a
+controlled speed comparison. Both assistant runs bypassed training.
+
+The 32,768-position check repeated the four 64-token comparisons and
+compared four more pairs of 173-token replies, including a sampled image
+request. Pairs with 2,041, 2,551, 16,376 and 16,435 prompt tokens tested
+the sliding-window and chunk boundaries. The assistant matched all
+target IDs. Those last four checks used the template's default reasoning
+effort and exhausted 64 tokens before producing any visible answer. They
+provide evidence of verifier agreement only.
+
+## Two-lane teacher checks
+
+The BF16 test used 4,096 positions and text requests with no draft
+checkpoint. It compared one greedy reply against K=0, ran two concurrent
+requests, and compared a two-choice sampled request with and without
+learning. Each sampled choice had its own token sequence. Each matched the
+corresponding bypassed choice. One autonomous lesson followed. The batch
+owners performed no speculative validation or deployment.
+
+| Target | Matched greedy tokens | Matched sampled tokens per choice | Training examples | HBM GiB |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen3.8-27B | 32/32 | 42/42, 42/42 | 334 | 51.40 |
+| Qwen4-35B-A3B | 32/32 | 42/42, 42/42 | 447 | 66.30 |
+| Muse-Glimmer-1.5-30B | 32/32 | 42/42, 42/42 | 866 | 52.19 |

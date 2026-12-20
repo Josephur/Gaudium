@@ -51,34 +51,47 @@ fn context(dc: &DSpineCfg) -> u64 {
 }
 
 fn graphs(s: &ModelSpec, dc: &DSpineCfg) -> Vec<(u32, GraphBuilder)> {
+    build_graphs(s, context(dc), Some(dc))
+}
+
+// TODO(rusty-bends-overhaul): a seed program set is the DSpine target with
+// every drafter node, weight and cache removed, and nothing else changed.
+/// The programs of a DFusion seed verifier. The host supplies each chain,
+/// so the decode, verify and prompt graphs are the target's alone. Both
+/// verify widths shape the layout: a tapped layer output stays 16 rows.
+fn seed_graphs(s: &ModelSpec, ctx: u64) -> Vec<(u32, GraphBuilder)> {
+    build_graphs(s, ctx, None)
+}
+
+fn build_graphs(s: &ModelSpec, ctx: u64, dc: Option<&DSpineCfg>) -> Vec<(u32, GraphBuilder)> {
     // Select the replay nodes by their registered kind. Each ELF is
     // authenticated separately against the Direct catalog before use.
     let hs = [(spec::replay::GDNR_ELF.to_string(), String::new())];
-    let mut graphs = vec![(1, super::build_decode_step_graph(s, context(dc), 1, &hs))];
+    let mut graphs = vec![(1, super::build_decode_step_graph(s, ctx, 1, &hs))];
     for w in [8, 16] {
         graphs.push((
             w,
-            spec::build_spec_step_graph(s, context(dc), 1, w.into(), 16, Some(dc), &hs),
+            spec::build_spec_step_graph(s, ctx, 1, w.into(), 16, dc, &hs),
         ));
     }
     for t in [64, 128, 256] {
-        graphs.push((t, prompt_graph(s, dc, t.into())));
+        graphs.push((t, prompt_tile(s, ctx, dc, t.into())));
     }
-    if context(dc)==LONG && s.fp8_weights {
-        graphs.push((512, prompt_graph(s,dc,512)));
+    if ctx == LONG && s.fp8_weights {
+        graphs.push((512, prompt_tile(s, ctx, dc, 512)));
     }
     graphs
 }
 
-fn prompt_graph(s: &ModelSpec, dc: &DSpineCfg, rows: u64) -> GraphBuilder {
+fn prompt_tile(s: &ModelSpec, ctx: u64, dc: Option<&DSpineCfg>, rows: u64) -> GraphBuilder {
     use crate::synapse::ffi::SynDataType::{Bf16, Float, Int32};
 
     let mut g = GraphBuilder::new("direct_prompt".to_owned());
     let table = g.add_persistent_tensor("embed_table", Bf16, &[s.hidden, s.vocab]);
     let ids = g.add_persistent_tensor("ids", Int32, &[rows]);
     let cursor = g.add_persistent_tensor("cursor", Int32, &[1]);
-    let c = g.add_persistent_tensor("rope_c", Float, &[128, context(dc)]);
-    let r = g.add_persistent_tensor("rope_s", Float, &[128, context(dc)]);
+    let c = g.add_persistent_tensor("rope_c", Float, &[128, ctx]);
+    let r = g.add_persistent_tensor("rope_s", Float, &[128, ctx]);
     let slot = g.add_persistent_tensor("pf_rows", Int32, &[2]);
     let mut x = g.add_persistent_tensor("x0", Bf16, &[s.hidden, rows]);
     g.op_gather_bf16("embed", table, ids, x, 1);
@@ -99,23 +112,14 @@ fn prompt_graph(s: &ModelSpec, dc: &DSpineCfg, rows: u64) -> GraphBuilder {
         };
         taps.push(x);
     }
+    // A seed has no drafter context: the tile ends at the target's last layer.
+    let Some(dc) = dc else { return g };
     let hs = dc.taps.iter().map(|&l| taps[l]).collect::<Vec<_>>();
     let depth = g.add_persistent_tensor("sp_depth", Int32, &[rows]);
     let fix = g.add_persistent_tensor("df_nofix", Int32, &[2]);
-    let rc = g.add_persistent_tensor("rope128_c", Float, &[128, context(dc) + 256]);
-    let rs = g.add_persistent_tensor("rope128_s", Float, &[128, context(dc) + 256]);
-    spec::dspine::append_ctx_pass(
-        &mut g,
-        dc,
-        &hs,
-        rows,
-        cursor,
-        depth,
-        fix,
-        rc,
-        rs,
-        context(dc),
-    );
+    let rc = g.add_persistent_tensor("rope128_c", Float, &[128, ctx + 256]);
+    let rs = g.add_persistent_tensor("rope128_s", Float, &[128, ctx + 256]);
+    spec::dspine::append_ctx_pass(&mut g, dc, &hs, rows, cursor, depth, fix, rc, rs, ctx);
     g
 }
 const LANES: [u32; 5] = [4096, 2048, 1024, 512, 256];
@@ -151,10 +155,14 @@ fn cast_shape(rows: u32, k: u32) -> Result<CastShape> {
 
 mod engine;
 mod runtime;
-pub use engine::{load, serving_bytes};
+pub use engine::{load, seed_width, serving_bytes};
+pub(crate) use engine::qualify as qualify_target;
 use engine::{Event, Load, Prepared, Request};
 mod readout;
-pub(crate) use engine::{descriptor, load_with_transport, request_widths, serving_plans};
+pub(crate) use engine::{
+    descriptor, load_with_transport, request_widths, seed_descriptor, seed_request_widths,
+    serving_plans,
+};
 pub use nic::nic_profile;
 pub(crate) use nic::preflight;
 pub(crate) use readout::Readout;

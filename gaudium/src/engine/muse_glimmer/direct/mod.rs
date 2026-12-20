@@ -1,4 +1,5 @@
-//! Direct-SCAL engine for Meta Muse Glimmer 1.5 30B (BF16, 1 lane, up to 1,048,576 context, greedy).
+//! Direct-SCAL engine for Meta Muse Glimmer 1.5 30B (BF16, 1 lane, up to 1,048,576 context, greedy or sampled).
+//! One lane can verify 16-row blocks drafted by the DFlash2 assistant or a DFusion seed.
 //! Uses stock `ea2502fe...` MME firmware via `g2cf-exec` with zero Synapse calls or fallback.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
@@ -6,15 +7,17 @@ mod abi;
 pub mod batch;
 mod catalog;
 mod engine;
+mod fusion;
 mod layout;
 mod product;
 mod runtime;
+mod sample;
 mod spec;
 mod verify;
 pub mod worker;
 
 #[allow(unused_imports)]
-pub use engine::{descriptor, load, load_spec, serving_bytes};
+pub use engine::{descriptor, load, load_spec, serving_bytes, serving_bytes_for};
 pub use verify::verify_stage3_and_4;
 
 pub(super) type Error = Box<dyn std::error::Error>;

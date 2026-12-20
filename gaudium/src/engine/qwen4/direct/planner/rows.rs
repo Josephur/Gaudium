@@ -6,7 +6,9 @@
 //!
 //! One model layout serves the plain one-row step and every width, so a
 //! width can change between steps and a plain row can hand its state to the
-//! first replay step. Nothing here submits work or owns a device buffer.
+//! first replay step. A context of more than one 4096-token KV chunk grows
+//! the caches, the rotary tables and the block scores, never a row-shaped
+//! region. Nothing here submits work or owns a device buffer.
 use super::{
     attention::Attention, connect, geometry, lifetimes, place, schedule, DecodePlan, Links,
     NodeIoView, Result, Shape, Span, Tile, CACHE_LINE,
@@ -18,13 +20,19 @@ use crate::engine::qwen4::{
 use crate::synapse::graph::GraphBuilder;
 use crate::verified::q4_pair_slot;
 use g2cf_exec::arena::SRAM_BYTES;
-use g2cf_mme_desc::{Bf16Matrix, Fp32Gemm, Gemm};
+use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix, Gemm};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Rows of every replay ring and checkpoint pair, shared by all widths.
 pub const RING: u64 = 64;
 /// Packed target rows of one step. One row is the replay form of a plain token.
 pub const WIDTHS: [u64; 6] = [1, 2, 4, 8, 32, 64];
+/// Largest replay context: 256 KV chunks of 4096 positions.
+pub const MAX_CTX: u64 = 1_048_576;
+// The selection kernel ranks every four-token block of the context in one row.
+const _: () = assert!(MAX_CTX / graphs::QSA_KERNEL_GROUP <= graphs::QSA_SELECT_MAX_BLOCKS);
+/// MME tiles of one launched product: a single descriptor list.
+pub(in super::super) const LIST_TILES: u32 = 64;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 struct Region {
@@ -116,13 +124,13 @@ pub struct RowsPlan {
     pub routed: usize,
 }
 
-fn step(spec: &ModelSpec, rows: u64) -> GraphBuilder {
+fn step(spec: &ModelSpec, rows: u64, ctx: u64) -> GraphBuilder {
     let mut gb = GraphBuilder::new(format!("direct_q4_replay_T{rows}"));
     graphs::append_q4_spec_trunk_verify_slots(
         &mut gb,
         spec,
-        KV_CHUNK,
-        1,
+        ctx,
+        ctx / KV_CHUNK,
         &[rows],
         RING,
         true,
@@ -190,10 +198,48 @@ impl RowsPlan {
     // TODO(rusty-bends-overhaul): Each width binds the same state pairs, caches
     // and controls, and its ring outputs are prefixes of RING rows.
     pub fn build(spec: &ModelSpec, rows: u64) -> Result<Self> {
+        Self::replay(spec, rows, KV_CHUNK, RING)
+    }
+
+    /// Plan the target rows of one step for `max_ctx` positions: a multiple
+    /// of 4096 from 4096 through [`MAX_CTX`]. Every width shares the model
+    /// regions of that context. The owner keeps `cursor + rows <= max_ctx`.
+    pub fn build_ctx(spec: &ModelSpec, rows: u64, max_ctx: u64) -> Result<Self> {
+        Self::replay(spec, rows, max_ctx, RING)
+    }
+
+    /// [`Self::build_ctx`] for an owner that runs no step wider than
+    /// `widest`. The K and V gather planes reserve `widest` rows, not
+    /// [`RING`]. Plans of different `widest` do not share a layout.
+    pub fn build_ctx_capped(
+        spec: &ModelSpec,
+        rows: u64,
+        max_ctx: u64,
+        widest: u64,
+    ) -> Result<Self> {
+        Self::replay(spec, rows, max_ctx, widest)
+    }
+
+    // TODO(rusty-bends-overhaul): The context is whole KV chunks within the
+    // kernels' block range, and every width up to `widest` binds the same
+    // state pairs, caches, tables and controls.
+    fn replay(spec: &ModelSpec, rows: u64, max_ctx: u64, widest: u64) -> Result<Self> {
         if !WIDTHS.contains(&rows) {
             return Err(format!("unsupported replay width {rows}"));
         }
+        if !WIDTHS.contains(&widest) || rows > widest {
+            return Err(format!(
+                "replay width {rows} exceeds the widest planned step {widest}"
+            ));
+        }
+        if !(KV_CHUNK..=MAX_CTX).contains(&max_ctx) || !max_ctx.is_multiple_of(KV_CHUNK) {
+            return Err(format!(
+                "unsupported Qwen4 Direct replay context {max_ctx} \
+                 (expected {KV_CHUNK}..={MAX_CTX}, a multiple of {KV_CHUNK})"
+            ));
+        }
         // The plain graph also checks the measured Qwen4 geometry.
+        // Its tensors are whole-row prefixes of the regions the steps size.
         let plain = DecodePlan::graph(spec)?;
         let mut src = Q4Plan {
             n_experts: 256,
@@ -202,7 +248,7 @@ impl RowsPlan {
         src.add_model_graph(&plain);
         let mut own = None;
         for width in WIDTHS {
-            let g = step(spec, width);
+            let g = step(spec, width, max_ctx);
             src.add_step_graph(&g);
             if width == rows {
                 own = Some(g);
@@ -219,12 +265,16 @@ impl RowsPlan {
             }
         }
         let order = schedule(&g, &nodes, &views)?;
-        // TODO(rusty-bends-overhaul): each gathered plane must fit the checked HBM scratch bound.
+        // TODO(rusty-bends-overhaul): each gathered plane and each indexer
+        // score plane (four FP32 heads per row and block) must fit the
+        // checked HBM scratch bound.
         let mut blocks = lifetimes(
             &nodes,
             &order,
             &links,
-            (256 * 2176 * 2 * 2 * rows).max(SRAM_BYTES),
+            (256 * 2176 * 2 * 2 * rows)
+                .max(4 * rows * max_ctx)
+                .max(SRAM_BYTES),
         )?;
         let peak_bytes = place(&mut blocks, u64::MAX / 2)?;
         // Without reuse a block keeps its bytes for the whole step. The
@@ -250,7 +300,7 @@ impl RowsPlan {
                 if *bytes != b.bytes
                     || !bytes.is_multiple_of(rows)
                     || moved
-                        .insert(name.to_string(), *bytes / rows * RING)
+                        .insert(name.to_string(), *bytes / rows * widest)
                         .is_some()
                 {
                     return Err(format!("unexpected cache gather {name}"));
@@ -298,7 +348,7 @@ impl RowsPlan {
 
         let mut plan = Self {
             rows,
-            max_ctx: KV_CHUNK,
+            max_ctx,
             batched: false,
             activations,
             sizes,
@@ -658,12 +708,69 @@ impl RowsBindings<'_> {
             .get(name)
             .ok_or("unknown attention product")?;
         let [a, b, c] = &op.operands;
-        op.bind([
+        let spans = [
             self.tensor(a, false)?,
             self.tensor(b, false)?,
             self.tensor(c, false)?,
-        ])
+        ];
+        let products = op.bind(spans)?;
+        match products.as_slice() {
+            [whole] if whole.tile_count() > LIST_TILES => panels(op, spans, whole),
+            _ => Ok(products),
+        }
     }
+}
+
+// TODO(rusty-bends-overhaul): Row panels partition A and C by whole row
+// blocks and share B. Every output row keeps its single full-K reduction,
+// the panels use exactly the tiles of the whole product, and no panel
+// exceeds one descriptor list.
+fn panels(op: &Attention, [a, b, c]: [Span; 3], whole: &Fp32Gemm) -> Result<Vec<Fp32Gemm>> {
+    let s = &op.shape;
+    let (m, k, n) = (s.m, s.k, s.n);
+    let blocks = u64::from(whole.row_tile_count());
+    let columns = u64::from(whole.tile_count()) / blocks.max(1);
+    let fit = u64::from(LIST_TILES) / columns.max(1);
+    if s.batch != 1
+        || !s.transpose_b
+        || blocks == 0
+        || !m.is_multiple_of(blocks)
+        || u64::from(whole.tile_count()) != blocks * columns
+        || fit == 0
+    {
+        return Err("indexer product does not split into whole row blocks".into());
+    }
+    let rows = m / blocks * fit;
+    let mut out = Vec::new();
+    let mut tiles = 0;
+    for first in (0..m).step_by(rows as usize) {
+        let rows = rows.min(m - first);
+        let a = a
+            .subspan(first * k * 2, rows * k * 2)
+            .map_err(|e| e.to_string())?;
+        let c = c
+            .subspan(first * n * 4, rows * n * 4)
+            .map_err(|e| e.to_string())?;
+        let g = Fp32Gemm::new(
+            rows as u32,
+            k as u32,
+            n as u32,
+            BLayout::Nk,
+            Bf16Matrix::new(a.address(), a.bytes(), k as u32),
+            Bf16Matrix::new(b.address(), b.bytes(), k as u32),
+            Fp32Matrix::new(c.address(), c.bytes(), n as u32),
+        )
+        .map_err(|e| e.to_string())?;
+        if g.tile_count() > LIST_TILES {
+            return Err("indexer panel exceeds one descriptor list".into());
+        }
+        tiles += g.tile_count();
+        out.push(g);
+    }
+    if tiles != whole.tile_count() {
+        return Err("indexer panels change the tile count".into());
+    }
+    Ok(out)
 }
 
 impl Tile {

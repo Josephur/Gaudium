@@ -24,11 +24,59 @@ const OUTPUT: u64 = 96;
 const MIN_PROPOSALS: u64 = 64;
 const MARGIN: f64 = 0.005;
 
-pub(crate) fn prompt_ids(tok: &Tokenizer, text: &str) -> Vec<i32> {
-    if tok.token_id("<|im_start|>").is_some() {
-        tok.encode(&format_qwen3_chat(text, None, false), true)
-    } else {
-        tok.encode(text, false)
+/// Background lessons and exams must use the same protocol as a chat
+/// request. In particular the Qwen4 tokenizer must keep user prose separate
+/// from control segments, and Muse uses its own recipient markers.
+pub(super) enum PromptFormat {
+    Default,
+    Qwen4,
+    Template(Box<crate::server::OneTurnTemplate>),
+}
+
+impl PromptFormat {
+    pub(super) fn for_model(
+        dir: &std::path::Path,
+        family: crate::model_spec::ModelFamily,
+    ) -> Result<Self, String> {
+        use crate::model_spec::ModelFamily;
+        if !matches!(family, ModelFamily::Qwen4Moe | ModelFamily::MuseGlimmer) {
+            return Ok(Self::Default);
+        }
+        let text = crate::model_text::ModelText::open(dir)?;
+        if text.uses_qwen4_protocol() {
+            return Ok(Self::Qwen4);
+        }
+        Ok(crate::server::OneTurnTemplate::load(&text)?
+            .map_or(Self::Default, |template| Self::Template(Box::new(template))))
+    }
+
+    pub(super) fn encode(&self, tok: &Tokenizer, text: &str) -> Result<Vec<i32>, String> {
+        match self {
+            Self::Qwen4 => crate::model_text::encode_qwen4_one_turn(tok, text, None, false),
+            Self::Template(t) => {
+                let prompt = t.render_effort(text, None, Some(t.brief_effort()))?;
+                Ok(tok.encode(&prompt, true))
+            }
+            Self::Default if tok.token_id("<|im_start|>").is_some() => {
+                Ok(tok.encode(&format_qwen3_chat(text, None, false), true))
+            }
+            Self::Default => Ok(tok.encode(text, false)),
+        }
+    }
+
+    /// A new effort level changes the exam. Preserve the signatures of
+    /// templates that already supported switching reasoning off.
+    pub(super) fn suite_id(&self, base: [u8; 32]) -> [u8; 32] {
+        if let Self::Template(t) = self {
+            let effort = t.brief_effort();
+            if effort != "none" {
+                let mut hash = crate::synapse::recipe_cache::Sha256::new();
+                hash.update(&base);
+                hash.update_str(effort);
+                return hash.finalize();
+            }
+        }
+        base
     }
 }
 
@@ -117,13 +165,14 @@ impl Trial {
         &mut self,
         eng: &mut dyn GenEngine,
         tok: &Tokenizer,
+        format: &PromptFormat,
         c: &Curriculum,
         width: u64,
         source: Source,
         cancel: &AtomicBool,
     ) -> Result<bool, String> {
         let case = &c.exams[self.index];
-        let prompt = prompt_ids(tok, &case.text);
+        let prompt = format.encode(tok, &case.text)?;
         if prompt.is_empty() || prompt.len() as u64 + OUTPUT + width + 1 > eng.max_ctx() {
             return Err("DFusion evaluation prompt does not fit the resident context".into());
         }
@@ -433,6 +482,38 @@ fn shrink(s: &mut State, o: &Options) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_exams_select_a_supported_effort_and_invalidate_default_effort_scores() {
+        use crate::model_spec::ModelFamily;
+        let dir = std::env::temp_dir().join(format!("gaudium-brief-exam-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("chat_template.jinja");
+        std::fs::write(
+            &path,
+            "{% set level = reasoning_effort | default('high', true) %}\
+             {% if level not in ['low', 'high'] %}{{ raise_exception('unknown level') }}{% endif %}\
+             {{ level }}:{{ messages[0].content }}",
+        )
+        .unwrap();
+        let format = PromptFormat::for_model(&dir, ModelFamily::MuseGlimmer).unwrap();
+        let PromptFormat::Template(t) = &format else {
+            panic!("missing recipient template")
+        };
+        assert_eq!(t.render("Hi", None, true).unwrap(), "high:Hi");
+        assert_eq!(
+            t.render_effort("Hi", None, Some(t.brief_effort())).unwrap(),
+            "low:Hi"
+        );
+        let base = [1; 32];
+        assert_ne!(format.suite_id(base), base);
+        assert_ne!(format.suite_id(base), format.suite_id([2; 32]));
+        std::fs::write(&path, "{{ enable_thinking }}:{{ messages[0].content }}").unwrap();
+        let off = PromptFormat::for_model(&dir, ModelFamily::MuseGlimmer).unwrap();
+        assert_eq!(off.suite_id(base), base);
+        assert_eq!(PromptFormat::Qwen4.suite_id(base), base);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     use crate::dfusion::{checkpoint::Binding, Arguments};
     fn setup() -> (State, Options, Curriculum) {
         let mut a = Arguments::default();

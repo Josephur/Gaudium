@@ -210,7 +210,10 @@ fn mapping(l: &Layout, slab: Span) -> Result<Mapping> {
         ));
         off = off.checked_add(f.bytes).ok_or("prefix history overflow")?;
     }
-    if count != 2 * (LAYERS / 4 + DRAFT_LAYERS) {
+    // TODO(rusty-bends-overhaul): a seed prefix holds every target cache and
+    // no drafter cache, so a seed and a K=0 request share one saved prefix.
+    let drafter = if l.seed { 0 } else { DRAFT_LAYERS };
+    if count != 2 * (LAYERS / 4 + drafter) {
         return Err("incomplete prefix KV".into());
     }
     let h = l.fields.get("h_final").ok_or("no prompt output")?;
@@ -726,5 +729,82 @@ mod tests {
             assert!(mapping(&l, a).is_err());
         }
         Ok(())
+    }
+
+    #[test]
+    fn a_seed_prefix_saves_every_target_cache_and_no_drafter_cache() -> Result<()> {
+        for fp8 in [false, true] {
+            for ctx in [KV_CHUNK, super::super::LONG] {
+                let (s, mut d) = super::super::tests::model(fp8);
+                super::super::plan_context(&mut d, ctx)?;
+                let gs = super::super::seed_graphs(&s, ctx);
+                let mut l = Layout::plan_seed(&gs, true)?;
+                let a = g2cf_exec::arena::Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
+                let m = mapping(&l, a)?;
+                assert_eq!(m.marks.len(), MARKS);
+                let backup = a.subspan(l.fields[BACKUP].offset, l.fields[BACKUP].bytes)?;
+                // Each saved range is live state outside the backup, and
+                // each copy is its own part of the backup.
+                let mut saved = vec![];
+                for (i, &(src, dst)) in m.layers[0]
+                    .iter()
+                    .chain(m.marks.iter().flatten())
+                    .chain(&m.history)
+                    .enumerate()
+                {
+                    assert!(!src.overlaps(backup), "{i}");
+                    assert!(
+                        dst.address() >= backup.address()
+                            && dst.address() + dst.bytes() <= backup.address() + backup.bytes()
+                    );
+                    assert_eq!(src.bytes(), dst.bytes());
+                    assert!(saved.iter().all(|&z| !dst.overlaps(z)), "{i}");
+                    saved.push(dst);
+                }
+                // A short prefix copies the target's eight cache pairs. A
+                // long one keeps them in place. Neither has a drafter cache.
+                let caches = l
+                    .fields
+                    .iter()
+                    .filter(|(name, _)| name.ends_with("cache"))
+                    .collect::<Vec<_>>();
+                assert_eq!(caches.len(), 2 * (LAYERS / 4));
+                assert!(caches.iter().all(|(name, _)| name.starts_with('L')));
+                let copied = m
+                    .history
+                    .iter()
+                    .filter(|(src, _)| caches.iter().any(|(_, f)| {
+                        src.address() == a.address() + f.offset && src.bytes() == f.bytes
+                    }))
+                    .count();
+                assert_eq!(copied, if ctx == KV_CHUNK { caches.len() } else { 0 });
+                // The same reservation serves a drafter-backed layout only
+                // with its five drafter cache pairs, and a seed only without.
+                let full = Layout::plan(&super::super::graphs(&s, &d), true)?;
+                let wide = g2cf_exec::arena::Arena::hbm(0x1001_6000_8000_0000, full.bytes)?.backing();
+                assert!(mapping(&full, wide).is_ok());
+                assert!(size(&l)? < size(&full)?);
+                l.seed = false;
+                assert!(mapping(&l, a).is_err());
+                let mut marked = Layout::plan(&super::super::graphs(&s, &d), true)?;
+                marked.seed = true;
+                assert!(mapping(&marked, wide).is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_seed_and_a_plain_request_share_one_saved_prefix() {
+        // A seed saves and resumes without a drafter context, as K=0 does.
+        let x = Saved {
+            long: false,
+            ids: vec![3; 600],
+            odd: true,
+            spine: false,
+            marks: [0; MARKS],
+        };
+        assert_eq!(x.match_prompt(&vec![3; 600], false, false).rows, 600);
+        assert_eq!(x.match_prompt(&vec![3; 600], true, false).rows, 0);
     }
 }

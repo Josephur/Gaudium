@@ -7,6 +7,9 @@ learning budget. The context allocation was 4,096 tokens unless otherwise stated
 Training added no HBM reservation or NIC workload. Speculative verification has its
 own memory plan. The target verifier determined the output in every run.
 
+See the [Direct model checks](direct.md) for Qwen3.8, Qwen4 and Muse Glimmer,
+including target-only startup, checkpoint compatibility and vision.
+
 ## Passive learning on Direct DSpine
 
 Qwen3.8-27B with FP8 weights and FP8 DSpine, BF16 head and KV, FP32 recurrent state,

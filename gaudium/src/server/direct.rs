@@ -296,7 +296,7 @@ mod tests {
                     "draft".into(),
                     Route::DSpine {
                         h6: "coefficients".into(),
-                        profile: "stock".into(),
+                        profile: Some("stock".into()),
                         bytes: 1,
                         images: true,
                     },
@@ -306,7 +306,7 @@ mod tests {
                     Route::Qwen4 {
                         dflash: true,
                         h6: "coefficients".into(),
-                        profile: "reports".into(),
+                        profile: Some("reports".into()),
                         bytes: 1,
                     },
                 ),
@@ -315,7 +315,7 @@ mod tests {
                     Route::Qwen4 {
                         dflash: false,
                         h6: "coefficients".into(),
-                        profile: "reports".into(),
+                        profile: Some("reports".into()),
                         bytes: 1,
                     },
                 ),

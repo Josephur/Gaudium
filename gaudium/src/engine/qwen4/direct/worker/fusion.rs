@@ -1,0 +1,215 @@
+//! Qwen4 Direct block transport. The child owns device state, the parent
+//! owns the checkpoint and any training samples. Only token IDs cross here.
+use super::*;
+use crate::engine::qwen3::spec::{SpecConfig, SpecMethod};
+use crate::verified::VisDevice;
+
+pub(super) const REFINE: u8 = 31;
+
+// TODO(rusty-bends-overhaul): both endpoints agree on one target context,
+// one seed width or an external model, and the same optional host tower.
+pub(super) fn open(w: &mut Link, cfg: &EngineConfig) -> io::Result<()> {
+    let spec = cfg
+        .spec
+        .as_ref()
+        .ok_or_else(|| bad("missing Direct verifier"))?;
+    w.send(cfg.max_ctx)?;
+    w.send(cfg.vision_max_patches)?;
+    w.send(cfg.vision_max_tokens)?;
+    w.send(cfg.vision_host_budget_bytes)?;
+    match &spec.method {
+        SpecMethod::DFlash2 { draft_model } => {
+            w.send(0)?;
+            w.path(draft_model)
+        }
+        SpecMethod::DFusion => w.send(spec.draft_k.first().copied().unwrap_or(7)),
+        _ => Err(bad("invalid Qwen4 Direct proposer")),
+    }
+}
+
+pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<()> {
+    let limit = w.recv()?;
+    if !(4096..=1_048_576).contains(&limit) || !limit.is_multiple_of(4096) {
+        return Err(bad("invalid Direct replay context"));
+    }
+    cfg.max_ctx = limit;
+    cfg.vision_max_patches = w.recv()?;
+    cfg.vision_max_tokens = w.recv()?;
+    if cfg.vision_max_patches > 0 {
+        cfg.vision_device = VisDevice::VisHost;
+    }
+    cfg.vision_host_budget_bytes = w.recv()?;
+    cfg.spec = Some(match w.recv()? {
+        0 => SpecConfig {
+            method: SpecMethod::DFlash2 {
+                draft_model: w.recv_path()?,
+            },
+            draft_k: vec![],
+        },
+        k @ (1 | 3 | 7) => SpecConfig {
+            method: SpecMethod::DFusion,
+            draft_k: vec![k],
+        },
+        _ => return Err(bad("invalid DFusion seed width")),
+    });
+    Ok(())
+}
+
+// TODO(rusty-bends-overhaul): a refinement frame can only describe the
+// next block. Both endpoints check the width, anchor and all IDs before use.
+fn valid(ids: &[i32], anchor: Option<&i32>, k: u64) -> bool {
+    matches!(ids.len(), 2 | 4 | 8)
+        && (k == u64::MAX || k == (ids.len() - 1) as u64)
+        && ids.first() == anchor
+        && ids.iter().all(|&id| id >= 0 && (id as usize) < VOCAB)
+}
+
+impl Remote {
+    pub(in crate::engine::qwen4::direct) fn refine_block(
+        &self,
+        ids: &mut [i32],
+        step: u64,
+    ) -> io::Result<()> {
+        if !valid(ids, ids.first(), u64::MAX) {
+            return Err(bad("invalid Qwen4 proposal"));
+        }
+        let mut w = self.link()?;
+        w.tag(REFINE)?;
+        w.send(step)?;
+        w.ids(ids)?;
+        w.flush()?;
+        match w.code()? {
+            REFINE => (),
+            ERROR => return Err(bad(&w.reason()?)),
+            _ => return Err(bad("missing Qwen4 DFusion reply")),
+        }
+        let next = w.recv_ids(ids.len())?;
+        if !valid(&next, ids.first(), (ids.len() - 1) as u64) {
+            return Err(bad("invalid Qwen4 DFusion reply"));
+        }
+        ids.copy_from_slice(&next);
+        Ok(())
+    }
+}
+
+pub(super) fn respond(
+    w: &mut Link,
+    tap: &crate::dfusion::Tap,
+    step: u64,
+    pin: u64,
+    anchor: Option<&i32>,
+) -> io::Result<Vec<i32>> {
+    let begin = Instant::now();
+    let requested = w.recv()?;
+    let mut ids = w.recv_ids(8)?;
+    if requested != step || !tap.wants(step) || !valid(&ids, anchor, pin) {
+        return Err(bad("out-of-order or invalid DFusion block"));
+    }
+    if let Err(why) = tap.block_proposals(&mut ids, VOCAB as u32, step) {
+        w.error(ERROR, &why)?;
+        return Err(bad(&why));
+    }
+    w.tag(REFINE)?;
+    w.ids(&ids)?;
+    w.flush()?;
+    tap.charge(begin.elapsed());
+    Ok(ids)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn socket() -> (Link, Link) {
+        let (a, b) = UnixStream::pair().unwrap();
+        (Link::new(a).unwrap(), Link::new(b).unwrap())
+    }
+
+    #[test]
+    fn opening_a_long_context_worker_preserves_vision_and_proposal_mode() -> io::Result<()> {
+        for k in [0, 1, 3, 7] {
+            let (mut parent, mut child) = socket();
+            let mut cfg = EngineConfig::new("model".into(), "kernels".into());
+            cfg.max_ctx = 1_048_576;
+            cfg.vision_max_patches = 8192;
+            cfg.vision_max_tokens = 1024;
+            cfg.vision_host_budget_bytes = 1 << 30;
+            cfg.spec = Some(if k == 0 {
+                SpecConfig {
+                    method: SpecMethod::DFlash2 {
+                        draft_model: "draft".into(),
+                    },
+                    draft_k: vec![],
+                }
+            } else {
+                SpecConfig {
+                    method: SpecMethod::DFusion,
+                    draft_k: vec![k],
+                }
+            });
+            open(&mut parent, &cfg)?;
+            parent.flush()?;
+            let mut worker = EngineConfig::new("model".into(), "kernels".into());
+            configure(&mut child, &mut worker)?;
+            assert_eq!(worker.max_ctx, cfg.max_ctx);
+            assert_eq!(worker.vision_max_patches, 8192);
+            assert_eq!(worker.vision_max_tokens, 1024);
+            assert_eq!(worker.vision_host_budget_bytes, 1 << 30);
+            assert_eq!(worker.vision_device, VisDevice::VisHost);
+            let spec = worker.spec.unwrap();
+            assert_eq!(spec.draft_k, cfg.spec.unwrap().draft_k);
+            match spec.method {
+                SpecMethod::DFusion => assert_ne!(k, 0),
+                SpecMethod::DFlash2 { draft_model } => {
+                    assert_eq!(draft_model, Path::new("draft"));
+                    assert_eq!(k, 0);
+                }
+                _ => panic!("wrong worker proposal source"),
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn adaptive_refinement_rejects_stale_frames_and_checks_the_committed_anchor() -> io::Result<()>
+    {
+        let (mut parent, mut child) = socket();
+        let tap = crate::dfusion::Tap::new(None, None, 1, Default::default());
+        tap.committed(&[17], 0);
+        for (step, t) in [8, 4, 2].into_iter().enumerate() {
+            let mut ids = vec![23; t];
+            ids[0] = 17;
+            child.send(step as u64)?;
+            child.ids(&ids)?;
+            child.flush()?;
+            assert_eq!(
+                respond(&mut parent, &tap, step as u64, u64::MAX, Some(&17))?,
+                ids
+            );
+            assert_eq!(child.code()?, REFINE);
+            assert_eq!(child.recv_ids(8)?, ids);
+            tap.committed(&[23, 17], t - 1);
+        }
+        child.send(1)?;
+        child.ids(&[17, 18])?;
+        child.flush()?;
+        assert!(respond(&mut parent, &tap, 3, 1, Some(&17)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn refined_inputs_preserve_the_anchor_and_fixed_or_adaptive_width() {
+        for t in 0..=17 {
+            let mut inputs = vec![111; t];
+            for k in [0, 1, 3, 7, u64::MAX] {
+                let ok = matches!(t, 2 | 4 | 8) && (k == u64::MAX || k + 1 == t as u64);
+                assert_eq!(valid(&inputs, Some(&111), k), ok);
+                assert!(!valid(&inputs, Some(&112), k));
+            }
+            if let Some(last) = inputs.last_mut() {
+                *last = VOCAB as i32;
+                assert!(!valid(&inputs, Some(&111), u64::MAX));
+            }
+        }
+    }
+}

@@ -7,26 +7,25 @@ use g2cf_exec::tpc::{
     Element::Bf16,
     Operand::{Input, Output},
 };
-const LMAX: u64 = 4096;
 const NV: u64 = 98304;
 const LAYERS_OF_INTEREST: [usize; 5] = [19, 23, 27, 31, 35];
 const TAPS: &str = "direct_q4_taps_gaudi2.o";
 const PIN:&str="46a3f3aa579ad711ef8a55717883251050e3a2e4f869bddc1d299d0e1cde9726f32b1972ee7e1feb0d89e7c3b06685ae";
-pub(super) fn config(model: &ModelSpec, root: &Path) -> Result<DFlash2Cfg> {
+pub(super) fn config(model: &ModelSpec, root: &Path, lmax: u64) -> Result<DFlash2Cfg> {
     let mut dc = DFlash2Cfg::from_json(&std::fs::read_to_string(root.join("config.json"))?)?;
     dc.nvd = NV;
-    dc.plan_context(LMAX, 64, true);
+    dc.plan_context(lmax, 64, true);
     dc.check_target(model)?;
     if dc.taps != LAYERS_OF_INTEREST
         || dc.window != 2048
         || dc.ring == 0
-        || dc.ctx_rows(LMAX) > LMAX
+        || dc.ctx_rows(lmax) > lmax
     {
         return Err(format!(
             "unexpected taps, attention window or context ring {:?} {} {}",
             dc.taps,
             dc.window,
-            dc.ctx_rows(LMAX)
+            dc.ctx_rows(lmax)
         )
         .into());
     }
@@ -291,15 +290,21 @@ impl Images {
         mode: Mode,
         pins: &Path,
     ) -> Result<()> {
-        let a = Arena::hbm(0x1001_6000_0000_0000, 90 << 30)?.backing();
+        // TODO(rusty-bends-overhaul): validate disjoint bindings for the
+        // actual cache and scratch sizes, even beyond the first KV chunk.
+        // The virtual proof arena allocates no device memory.
+        if v.max_ctx != p.geometry.lmax || v.rows != p.geometry.rows {
+            return Err("DFlash2 and target have different row or context geometry".into());
+        }
+        let mut a = Arena::hbm(0x1001_6000_0000_0000, 160 << 30)?;
         let target = v.bind(
-            a.subspan(0, v.layout.bytes())?,
-            a.subspan(80 << 30, v.scratch_bytes)?,
+            a.persistent(v.layout.bytes(), CACHE_LINE)?,
+            a.persistent(v.scratch_bytes, CACHE_LINE)?,
         )?;
         let mem = Carve {
-            slab: a.subspan(73 << 30, p.storage.bytes())?,
-            whole: a.subspan(77 << 30, p.scratch_bytes(Layout::Whole))?,
-            taps: a.subspan(78 << 30, 5 * tap_bytes(v.rows))?,
+            slab: a.persistent(p.storage.bytes(), CACHE_LINE)?,
+            whole: a.persistent(p.scratch_bytes(Layout::Whole), CACHE_LINE)?,
+            taps: a.persistent(5 * tap_bytes(v.rows), CACHE_LINE)?,
         };
         let step = Step::lower(p, connect(p, &target, mem)?, mode)?;
         step.prove(self, pins)?;
@@ -391,12 +396,15 @@ fn published_widths_bind_and_authenticate_taps_context_and_readout() -> Result<(
     let spec = crate::engine::qwen4::tests::spec_35b();
     let mut cfg = crate::engine::qwen4::tests::drafter_cfg();
     cfg.nvd = NV;
-    cfg.plan_context(LMAX, 64, true);
+    let short = crate::engine::qwen3::KV_CHUNK;
     let dir = std::path::PathBuf::from(std::env::var("GAUDIUM_KERNELS")?);
     let mut images = Images::default();
-    for rows in [64, 32, 8, 4, 2] {
-        let target = RowsPlan::build(&spec, rows)?;
-        let plan = DraftPlan::build(&spec, &cfg, Geometry { rows, lmax: LMAX })?;
+    for (rows, lmax) in [(64, short), (32, short), (8, short), (4, short), (2, short),
+                         (2, 1_048_576), (4, 1_048_576), (8, 1_048_576)] {
+        let widest = if lmax == short { 64 } else { 8 };
+        cfg.plan_context(lmax, 64, true);
+        let target = RowsPlan::build_ctx_capped(&spec, rows, lmax, widest)?;
+        let plan = DraftPlan::build(&spec, &cfg, Geometry { rows, lmax })?;
         images.audit(&plan, &target, Mode::Context, &dir)?;
         images.audit(&plan, &target, Mode::Full, &dir)?;
     }

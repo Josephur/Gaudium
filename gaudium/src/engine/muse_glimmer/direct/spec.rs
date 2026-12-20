@@ -38,7 +38,6 @@ use g2cf_exec::{
 use std::{
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
-    time::Instant,
 };
 
 type Nodes = Vec<Node>;
@@ -978,6 +977,75 @@ pub(super) struct DraftBlock {
     pub(super) argmax_path: [u32; DRAFT_K],
 }
 
+/// Every tensor the drafter upload reads, with the shape it must have.
+fn draft_tensor_shapes() -> Vec<(String, Vec<u64>)> {
+    let h = u64::from(HIDDEN);
+    let mut out = vec![
+        ("fc.weight".to_string(), vec![h, u64::from(DG_FC_IN)]),
+        ("hidden_norm.weight".to_string(), vec![h]),
+        ("norm.weight".to_string(), vec![h]),
+        (
+            "candidate_selector.hidden_projection.weight".to_string(),
+            vec![u64::from(SELECTOR_RANK), h],
+        ),
+        (
+            "candidate_selector.predecessor_codebook".to_string(),
+            vec![VOCAB as u64, u64::from(SELECTOR_RANK)],
+        ),
+        (
+            "candidate_selector.successor_codebook".to_string(),
+            vec![VOCAB as u64, u64::from(SELECTOR_RANK)],
+        ),
+    ];
+    for l in 0..DG_LAYERS {
+        for (suffix, shape) in [
+            ("input_layernorm.weight", vec![h]),
+            ("post_attention_layernorm.weight", vec![h]),
+            ("self_attn.q_proj.weight", vec![u64::from(DG_Q_DIM), h]),
+            ("self_attn.k_proj.weight", vec![u64::from(DG_KV_DIM), h]),
+            ("self_attn.v_proj.weight", vec![u64::from(DG_KV_DIM), h]),
+            ("self_attn.o_proj.weight", vec![h, u64::from(DG_Q_DIM)]),
+            ("self_attn.q_norm.weight", vec![u64::from(HEAD_DIM)]),
+            ("self_attn.k_norm.weight", vec![u64::from(HEAD_DIM)]),
+            ("mlp.gate_proj.weight", vec![u64::from(INTER), h]),
+            ("mlp.up_proj.weight", vec![u64::from(INTER), h]),
+            ("mlp.down_proj.weight", vec![h, u64::from(INTER)]),
+            ("attention_conv.kernel_projection.weight", vec![u64::from(DG_KP), h]),
+            ("mlp_conv.kernel_projection.weight", vec![u64::from(DG_KP), h]),
+            ("attention_conv.base_kernel", vec![2, 2, h]),
+            ("mlp_conv.base_kernel", vec![2, 2, h]),
+        ] {
+            out.push((format!("layers.{l}.{suffix}"), shape));
+        }
+    }
+    out
+}
+
+/// Check an assistant checkpoint's tensor headers without a device, so a
+/// wrong directory is refused before the target weights are uploaded.
+pub(super) fn check_draft_checkpoint(draft_dir: &Path) -> std::result::Result<(), String> {
+    if !draft_dir.is_dir() {
+        return Err(format!(
+            "DFlash2 drafter directory {} does not exist",
+            draft_dir.display()
+        ));
+    }
+    let store = SafetensorsStore::open(draft_dir)
+        .map_err(|e| format!("DFlash2 drafter {}: {e}", draft_dir.display()))?;
+    for (key, shape) in draft_tensor_shapes() {
+        let t = store
+            .get(&key)
+            .map_err(|e| format!("DFlash2 drafter {}: {e}", draft_dir.display()))?;
+        if t.dtype != "BF16" || t.shape != shape {
+            return Err(format!(
+                "DFlash2 drafter {key}: expected BF16 {shape:?}, found {} {:?}",
+                t.dtype, t.shape
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Run the fc + per-layer context-KV DAGs over the taps of the last block pass.
 pub(super) fn context_update(resident: &mut ResidentModel) -> Result<()> {
     let dd = resident
@@ -1067,6 +1135,12 @@ pub(super) fn draft_block(
         }
     });
 
+    // A row without 16 ordered logits (NaN) leaves a sentinel candidate: stop
+    // before it indexes a selector codebook or the embedding table.
+    // TODO(rusty-bends-overhaul): every candidate and the anchor index inside VOCAB.
+    if anchor as usize >= VOCAB || candidates.iter().flatten().any(|&c| c as usize >= VOCAB) {
+        return Err("DFlash2 drafter produced a logit row without 16 finite candidates".into());
+    }
     Ok(DraftBlock {
         path: host.select_path(anchor, &candidates, &unary, &gates),
         argmax_path: candidates.map(|row| row[0]),
@@ -1074,44 +1148,33 @@ pub(super) fn draft_block(
 }
 
 // ---------------------------------------------------------------------------
-// Speculative generation driver (greedy, lossless vs the K=0 target stream)
+// Block-verified generation (greedy, lossless vs the K=0 target stream)
 // ---------------------------------------------------------------------------
 
-pub(super) struct SpecOutcome {
-    pub(super) generated: Vec<i32>,
-    pub(super) cycles: u64,
-    pub(super) accepted: u64,
-    /// Cycles in which draft position `i` (`0..DRAFT_K`) was accepted.
-    pub(super) accepted_at_pos: [u64; DRAFT_K],
-    pub(super) prefill_ms: f64,
-    pub(super) decode_ms: f64,
-    pub(super) stopped_by_eos: bool,
-}
-
-#[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn run_spec_generation(
+/// Prefill for a request the device drafter will draft for: the target's
+/// prompt pass, with the drafter's context K/V fed from the last
+/// `SWA_RING` prompt rows. Returns the target pick after the prompt, or
+/// `None` when the request was cancelled first.
+pub(super) fn prefill_with_draft(
     resident: &mut ResidentModel,
-    host: &DraftHost,
     embeds: &EmbedRows,
     prompt: &[u32],
-    max_new: usize,
-    stop_on_eos: bool,
-    eos_ids: &[i32],
     stop: &AtomicBool,
     live: &crate::live_report::LiveReporter,
-    on_token: &mut dyn FnMut(i32),
-) -> Result<SpecOutcome> {
+    pick: super::sample::Choice,
+) -> Result<Option<u32>> {
     let rows = ROWS as usize;
-    if prompt.is_empty() || prompt.len() + max_new > MAX_CTX as usize {
-        return Err("speculative generation exceeds the 1048576 context".into());
+    if prompt.is_empty() || prompt.len() > MAX_CTX as usize {
+        return Err("speculative prefill exceeds the 1048576 context".into());
     }
-    let t_prefill = Instant::now();
-    // High-M (256-row) chunked prefill; falls back to 16-row block only near MAX_CTX boundary.
+    // High-M (512-row) chunked prefill; 16-row blocks only near the MAX_CTX boundary.
     let pf_rows = PREFILL_ROWS as usize;
     let mut pos = 0usize;
-    let mut first_tok = 0u32;
+    let mut first_tok = None;
     while pos < prompt.len() {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         if pos + pf_rows <= MAX_CTX as usize {
             let chunk = (prompt.len() - pos).min(pf_rows);
             let mut tokens = [0u32; PREFILL_ROWS as usize];
@@ -1128,7 +1191,7 @@ pub(super) fn run_spec_generation(
                 pf_context_update(resident)?;
             }
             if last {
-                first_tok = resident.prefill_readout_row(chunk - 1)?;
+                first_tok = Some(resident.prefill_readout_row(chunk - 1, pick, (pos + chunk - 1) as u32)?);
             }
             pos += chunk;
         } else {
@@ -1147,156 +1210,77 @@ pub(super) fn run_spec_generation(
                 context_update(resident)?;
             }
             if last {
-                let last_argmax = resident.block_argmax()?;
-                first_tok = last_argmax[chunk - 1];
+                first_tok = Some(if pick.sampled() {
+                    resident.pick_block_row(chunk - 1, pick, (pos + chunk - 1) as u32)?
+                } else {
+                    resident.block_argmax()?[chunk - 1]
+                });
             }
             pos += chunk;
         }
         live.prefill_progress(pos as u64);
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
     }
-    let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1e3;
-    let t_decode = Instant::now();
-    let mut generated: Vec<i32> = Vec::with_capacity(max_new);
-    let mut cycles = 0u64;
-    let mut accepted = 0u64;
-    let mut accepted_at_pos = [0u64; DRAFT_K];
-    let mut stopped_by_eos = false;
+    Ok(first_tok)
+}
 
-    let mut emit = |tok: u32,
-                    generated: &mut Vec<i32>,
-                    stopped_by_eos: &mut bool|
-     -> bool {
-        generated.push(tok as i32);
-        on_token(tok as i32);
-        if stop_on_eos && eos_ids.contains(&(tok as i32)) {
-            *stopped_by_eos = true;
-            return false;
+/// The resident model as the device side of block-verified decoding. With
+/// `host` the DFlash2 drafter proposes; without it the proposals come from
+/// the request's DFusion seed and the drafter calls are never made.
+pub(super) struct BlockTarget<'a> {
+    pub(super) resident: &'a mut ResidentModel,
+    pub(super) host: Option<&'a DraftHost>,
+    pub(super) pick: super::sample::Choice,
+}
+
+impl super::fusion::Target for BlockTarget<'_> {
+    fn draft(&mut self, anchor: u32, pos: u32) -> Result<[u32; DRAFT_K]> {
+        let host = self.host.ok_or("no device drafter is loaded")?;
+        let draft = draft_block(self.resident, host, anchor, pos)?;
+        if std::env::var_os("GAUDIUM_MG_DRAFT_DEBUG").is_some() && draft.path != draft.argmax_path {
+            eprintln!(
+                "[mg-draft] pos={pos} draft_argmax={:?} selector={:?}",
+                draft.argmax_path, draft.path,
+            );
         }
-        generated.len() < max_new
-    };
-
-    // First generated token from the prefill readout (last real prompt row).
-    let mut anchor = first_tok;
-    let mut anchor_pos = prompt.len() as u32;
-    live.first_token(Some(prefill_ms), 1);
-    if !emit(anchor, &mut generated, &mut stopped_by_eos) {
-        return Ok(SpecOutcome {
-            generated,
-            cycles,
-            accepted,
-            accepted_at_pos,
-            prefill_ms,
-            decode_ms: t_decode.elapsed().as_secs_f64() * 1e3,
-            stopped_by_eos,
-        });
+        Ok(draft.path)
     }
 
-    while generated.len() < max_new && !stopped_by_eos {
-        if stop.load(Ordering::Relaxed) {
-            break;
+    fn verify(&mut self, block: &[u32; ROWS as usize], pos: u32) -> Result<[u32; ROWS as usize]> {
+        // TODO(rusty-bends-overhaul): the 16 rows land at pos..pos+16 <= MAX_CTX and
+        // every token indexes inside the embedding table.
+        if pos > MAX_CTX - ROWS || block.iter().any(|&t| t as usize >= VOCAB) {
+            return Err("block outside the context or the vocabulary".into());
         }
-        if anchor_pos + ROWS <= MAX_CTX {
-            let t0 = Instant::now();
-            let draft = draft_block(resident, host, anchor, anchor_pos)?;
-            let t1 = Instant::now();
-            let mut verify_tokens = [0u32; ROWS as usize];
-            verify_tokens[0] = anchor;
-            verify_tokens[1..].copy_from_slice(&draft.path);
-            resident.block_pass(&verify_tokens, anchor_pos, true)?;
-            let t2 = Instant::now();
-            let vargmax = resident.block_argmax()?;
-            let t3 = Instant::now();
-            cycles += 1;
-            if std::env::var_os("GAUDIUM_MG_TIMING").is_some() && cycles <= 4 {
-                eprintln!(
-                    "[mg-timing] cycle {cycles}: draft={:.2}ms verify_dev={:.2}ms verify_argmax={:.2}ms",
-                    (t1 - t0).as_secs_f64() * 1e3,
-                    (t2 - t1).as_secs_f64() * 1e3,
-                    (t3 - t2).as_secs_f64() * 1e3,
-                );
+        self.resident.block_pass(block, pos, true)?;
+        if !self.pick.sampled() {
+            return self.resident.block_argmax();
+        }
+        // A mismatch ends the verified prefix. Later rows condition on
+        // rejected inputs and must never be sampled or learned from.
+        let mut picks = [0; ROWS as usize];
+        for (i, id) in picks.iter_mut().enumerate() {
+            *id = self.resident.pick_block_row(i, self.pick, pos + i as u32)?;
+            if block.get(i + 1) != Some(id) {
+                break;
             }
-            if std::env::var_os("GAUDIUM_MG_DRAFT_DEBUG").is_some() && cycles <= 6 {
-                let mut am = 0usize;
-                while am < DRAFT_K && vargmax[am] == draft.argmax_path[am] {
-                    am += 1;
-                }
-                eprintln!(
-                    "[mg-draft] cycle {cycles} anchor={anchor} pos={anchor_pos} argmax_prefix={am} \
-                     draft_argmax={:?} selector={:?} target={:?}",
-                    draft.argmax_path,
-                    draft.path,
-                    &vargmax[..DRAFT_K],
-                );
-            }
+        }
+        Ok(picks)
+    }
 
-            // Lossless greedy acceptance: row i's target argmax must equal draft[i] (0..15).
-            // Row `a` (always in 0..=15) supplies the correction or bonus token.
-            let mut a = 0usize;
-            while a < DRAFT_K && vargmax[a] == draft.path[a] {
-                a += 1;
-            }
-            accepted += a as u64;
-            for slot in accepted_at_pos.iter_mut().take(a) {
-                *slot += 1;
-            }
-            let before_emit = generated.len();
-            let mut alive = true;
-            for &tok in draft.path.iter().take(a) {
-                if !emit(tok, &mut generated, &mut stopped_by_eos) {
-                    alive = false;
-                    break;
-                }
-            }
-            if !alive || stopped_by_eos || generated.len() >= max_new {
-                let emitted = (generated.len() - before_emit) as u64;
-                live.step(emitted, DRAFT_K as u64, (a as u64).min(emitted));
-                break;
-            }
-            let bonus = vargmax[a];
-            let keep_going = emit(bonus, &mut generated, &mut stopped_by_eos);
-            let emitted = (generated.len() - before_emit) as u64;
-            live.step(emitted, DRAFT_K as u64, (a as u64).min(emitted));
-            if !keep_going {
-                break;
-            }
-            if stop.load(Ordering::Relaxed) || generated.len() >= max_new {
-                break;
-            }
-            anchor = bonus;
-            anchor_pos += a as u32 + 1;
-            // Feed the verify taps (rows `anchor_pos_old .. anchor_pos_old + 16`)
-            // into the drafter's SWA ring context KV before the next draft.
-            context_update(resident)?;
-        } else {
-            // Tail within the final <16 positions of MAX_CTX: finish with T=1 step_token.
-            if anchor_pos >= MAX_CTX {
-                break;
-            }
-            resident.step_token(anchor, anchor_pos, true)?;
-            let (next_tok, _) = resident.argmax_logits()?;
-            cycles += 1;
-            let keep_going = emit(next_tok, &mut generated, &mut stopped_by_eos);
-            live.step(1, 0, 0);
-            if !keep_going {
-                break;
-            }
-            anchor = next_tok;
-            anchor_pos += 1;
+    fn absorb(&mut self) -> Result<()> {
+        match self.host {
+            Some(_) => context_update(self.resident),
+            None => Ok(()),
         }
     }
 
-    Ok(SpecOutcome {
-        generated,
-        cycles,
-        accepted,
-        accepted_at_pos,
-        prefill_ms,
-        decode_ms: t_decode.elapsed().as_secs_f64() * 1e3,
-        stopped_by_eos,
-    })
+    fn step(&mut self, token: u32, pos: u32) -> Result<u32> {
+        if pos >= MAX_CTX || token as usize >= VOCAB {
+            return Err("step outside the context or the vocabulary".into());
+        }
+        self.resident.step_token(token, pos, true)?;
+        self.resident.pick_logits(self.pick, pos)
+    }
 }
 
 #[cfg(test)]
@@ -1389,6 +1373,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn draft_checkpoint_check_lists_every_uploaded_tensor_once() {
+        let shapes = draft_tensor_shapes();
+        assert_eq!(shapes.len(), 6 + DG_LAYERS * 15);
+        let mut names: Vec<&str> = shapes.iter().map(|(k, _)| k.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), shapes.len());
+        assert!(shapes.iter().all(|(_, s)| !s.is_empty() && s.iter().all(|&d| d > 0)));
+        let missing = std::env::temp_dir().join("gaudium-mg-no-such-drafter");
+        assert!(check_draft_checkpoint(&missing).unwrap_err().contains("does not exist"));
     }
 
     #[test]

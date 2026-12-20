@@ -1,6 +1,6 @@
-//! Qwen4-35B-A3B, one BF16 decode row, one 4096-token KV chunk. Slots
+//! Qwen4-35B-A3B, one BF16 decode row per lane. Slots
 //! follow graphs.rs in order, including unused K=0 checkpoint outputs.
-//! The owner must keep zero_slot at 0, cursor in 0..4096 and the four
+//! The owner must keep zero_slot at 0, cursor in 0..context and the four
 //! attention caches live across steps. Tensor descriptors cannot check data.
 use super::{
     abi::{grid, program},
@@ -191,62 +191,126 @@ pub(super) fn contract(guid: &str) -> Option<Program> {
     })
 }
 
-fn validate_ctx_tpc(
-    args: &[g2cf_exec::tpc::Tensor],
-    _scalars: &[u32],
-    _space: &g2cf_exec::tpc::IndexSpace,
-) -> Result<(), g2cf_exec::packets::PacketError> {
-    for arg in args {
-        if !arg.buffer.address().is_multiple_of(g2cf_exec::arena::CACHE_LINE)
-            || arg.buffer.bytes() == 0
-        {
-            return Err(g2cf_exec::packets::PacketError::Job);
-        }
-    }
-    Ok(())
+use g2cf_exec::{
+    packets::PacketError,
+    tpc::{IndexSpace, Tensor},
+};
+
+const CHUNK: u32 = 4096;
+const BLOCKS: u32 = CHUNK / 4;
+const MAX_CHUNKS: u32 = 256;
+
+// TODO(rusty-bends-overhaul): Each point covers 1024 disjoint block scores.
+// A final partial box is trimmed to the grid. At most 24 boxes are dispatched.
+fn score_space(chunks: u32) -> IndexSpace {
+    super::replay::score_space(chunks, 1)
 }
 
-/// Multi-chunk context-aware contract for Qwen4 Direct-SCAL (`lmax = 4096 * nch`, up to 1,048,576).
-pub(super) fn contract_ctx(guid: &str, lmax: u64) -> Option<Program> {
-    if lmax == 4096 {
-        return contract(guid);
+#[derive(Clone, Copy)]
+enum Attention {
+    Prep,
+    Index,
+    Score,
+    Select,
+    Gather,
+}
+
+// TODO(rusty-bends-overhaul): Only the caches, position tables, masks and
+// indexer grow. The query is compact even when many KV chunks are visible.
+fn validate_attention(
+    op: Attention,
+    args: &[Tensor],
+    scalars: &[u32],
+    space: &IndexSpace,
+) -> Result<(), PacketError> {
+    use Attention::*;
+    let (guid, index, axis, units) = match op {
+        Prep => ("gaudium_attn_prep", 9, 2, 2),
+        Index => ("gaudium_qsa_prep", 7, 1, CHUNK),
+        Score => ("gaudium_qsa_score", 0, 0, BLOCKS),
+        Select => ("gaudium_qsa_select", 0, 0, BLOCKS),
+        Gather => ("gaudium_qsa_gather", 1, 2, 2),
+    };
+    let chunks = args.get(index).ok_or(PacketError::Job)?.size[axis] / units;
+    if !(1..=MAX_CHUNKS).contains(&chunks) {
+        return Err(PacketError::Job);
     }
-    if !(4096..=1_048_576).contains(&lmax) || !lmax.is_multiple_of(4096) {
+    let pinned = contract(guid).ok_or(PacketError::Job)?;
+    let grid = if matches!(op, Score) {
+        score_space(chunks)
+    } else {
+        pinned.space
+    };
+    if scalars != pinned.scalars || *space != grid {
+        return Err(PacketError::Job);
+    }
+    let ctx = chunks * CHUNK;
+    let blocks = chunks * BLOCKS;
+    let rope = &[128, ctx][..];
+    let cache = &[256, CHUNK, 2 * chunks][..];
+    let query = &[256, 8, 2][..];
+    let bitmap = &[64, blocks.div_ceil(2048), 1][..];
+    let gathered = &[256, 2176, 2][..];
+    let check = |dims: &[&[u32]]| super::abi::check_views(args, pinned.spec.operands, dims);
+    match op {
+        Prep => check(&[
+            &[8192, 1],
+            &[512, 1],
+            &[512, 1],
+            &[256],
+            &[256],
+            rope,
+            rope,
+            &[1],
+            query,
+            cache,
+            cache,
+        ]),
+        Index => check(&[
+            &[640, 1],
+            &[128],
+            &[128],
+            rope,
+            rope,
+            &[1],
+            &[128, 4],
+            &[128, ctx],
+            &[128, blocks],
+        ]),
+        Score => check(&[&[blocks, 4], &[1], &[1], &[blocks, 1]]),
+        Select => check(&[
+            &[blocks, 1],
+            &[1],
+            &[1],
+            &[64, ctx.div_ceil(2048), 1],
+            bitmap,
+        ]),
+        Gather => check(&[query, cache, cache, bitmap, &[1], query, gathered, gathered]),
+    }
+}
+
+/// Bind the pinned single-row kernels to all 4K KV chunks in a lane.
+pub(super) fn contract_ctx(guid: &str, lmax: u64) -> Option<Program> {
+    let chunks = u32::try_from(lmax / u64::from(CHUNK)).ok()?;
+    if !(1..=MAX_CHUNKS).contains(&chunks) || !lmax.is_multiple_of(u64::from(CHUNK)) {
         return None;
     }
-    let nch = (lmax / 4096) as u32;
-    let base = contract(guid)?;
-    match guid {
-        "gaudium_attn_prep" => {
-            let scalars: &'static [u32] = Box::leak(Box::new([1u32, 0, nch, 4096]));
-            Some(Program {
-                file: base.file,
-                spec: g2cf_exec::tpc::KernelSpec {
-                    text_sha384: base.spec.text_sha384,
-                    operands: base.spec.operands,
-                    scalar_words: scalars.len(),
-                    validate: validate_ctx_tpc,
-                },
-                scalars,
-                space: base.space,
-            })
-        }
-        "gaudium_qsa_prep"
-        | "gaudium_qsa_score"
-        | "gaudium_qsa_select"
-        | "gaudium_qsa_gather" => Some(Program {
-            file: base.file,
-            spec: g2cf_exec::tpc::KernelSpec {
-                text_sha384: base.spec.text_sha384,
-                operands: base.spec.operands,
-                scalar_words: base.scalars.len(),
-                validate: validate_ctx_tpc,
-            },
-            scalars: base.scalars,
-            space: base.space,
-        }),
-        _ => Some(base),
+    let mut p = contract(guid)?;
+    if chunks > 1 {
+        use Attention::*;
+        p.spec.validate = match guid {
+            "gaudium_attn_prep" => |a, s, g| validate_attention(Prep, a, s, g),
+            "gaudium_qsa_prep" => |a, s, g| validate_attention(Index, a, s, g),
+            "gaudium_qsa_score" => {
+                p.space = score_space(chunks);
+                |a, s, g| validate_attention(Score, a, s, g)
+            }
+            "gaudium_qsa_select" => |a, s, g| validate_attention(Select, a, s, g),
+            "gaudium_qsa_gather" => |a, s, g| validate_attention(Gather, a, s, g),
+            _ => return Some(p),
+        };
     }
+    Some(p)
 }
 
 #[cfg(test)]

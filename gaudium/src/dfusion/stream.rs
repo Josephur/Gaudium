@@ -199,6 +199,17 @@ impl std::fmt::Debug for Tap {
     }
 }
 impl Tap {
+    /// Exercise the live proposal protocol before the first optimizer step.
+    #[cfg(test)]
+    pub(crate) fn untrained_seed() -> Self {
+        Self::new(
+            Some(Arc::new(Model::new(super::Backend::Seed, 4).unwrap())),
+            None,
+            0,
+            History::default(),
+        )
+    }
+
     pub(crate) fn new(
         model: Option<Arc<Model>>,
         observation: Option<Observation>,
@@ -425,7 +436,9 @@ impl Tap {
         vocab: u32,
         step: u64,
     ) -> Result<bool, String> {
-        if ids.len() != 8 || ids.iter().any(|&id| id < 0 || id as u32 >= vocab) {
+        // The first row is the verified anchor. Positions 0 through
+        // 30 fit the same adapter for any supported Direct block width.
+        if !(2..=32).contains(&ids.len()) || ids.iter().any(|&id| id < 0 || id as u32 >= vocab) {
             return Err("invalid DFusion block or vocabulary".into());
         }
         let mut run = self
@@ -441,8 +454,9 @@ impl Tap {
             && self.stride != 0
             && step.is_multiple_of(self.stride as u64);
         let mut history = run.history;
-        let mut drafts = [0; 7];
-        for (position, (&input, output)) in ids[1..].iter().zip(&mut drafts).enumerate() {
+        let mut storage = [0; 31];
+        let drafts = &mut storage[..ids.len() - 1];
+        for (position, (&input, output)) in ids[1..].iter().zip(drafts.iter_mut()).enumerate() {
             let proposed = input as u32;
             let next = match &run.model {
                 Some(model) => model.refine(history, position, proposed)?,
@@ -469,9 +483,9 @@ impl Tap {
             history.push(next);
         }
         run.stats.frames += 1;
-        let changed = ids[1..] != drafts;
+        let changed = ids[1..] != *drafts;
         if changed {
-            ids[1..].copy_from_slice(&drafts);
+            ids[1..].copy_from_slice(drafts);
         }
         Ok(changed)
     }
@@ -706,7 +720,7 @@ mod tests {
         deployed.block_committed(&[10], 0, 0);
         assert!(deployed.block_proposals(&mut ids, 100, 0).unwrap());
         assert_eq!(&ids[..4], &[10, 20, 30, 41]);
-        assert!(deployed.block_proposals(&mut ids[..7], 100, 1).is_err());
+        assert!(deployed.block_proposals(&mut ids[..1], 100, 1).is_err());
         ids[0] = 17;
         assert!(deployed.block_proposals(&mut ids, 100, 1).is_err());
         ids[0] = 10;
@@ -714,6 +728,25 @@ mod tests {
         assert!(deployed.block_proposals(&mut ids, 100, 1).is_err());
         ids[7] = 100;
         assert!(deployed.block_proposals(&mut ids, 100, 1).is_err());
+    }
+    #[test]
+    fn adaptive_blocks_never_label_unverified_suffixes() {
+        let (tap, ring) = sample();
+        tap.block_committed(&[9], 0, 0);
+        for (i, n) in [2, 4, 8, 16, 32].into_iter().enumerate() {
+            let anchor = 9 + i as i32;
+            let mut block = vec![4; n];
+            block[0] = anchor;
+            assert!(!tap.block_proposals(&mut block, 100, 0).unwrap());
+            assert_eq!(block[0], anchor);
+            tap.block_committed(&[anchor + 1], n - 1, 0);
+            let labels = ring.pop(32);
+            assert_eq!(labels.len(), 1);
+            assert_eq!(labels[0].target, (anchor + 1) as u32);
+            assert_eq!(labels[0].history.ids().last(), Some(&(anchor as u32)));
+        }
+        assert!(tap.block_proposals(&mut [14; 33], 100, 0).is_err());
+        assert!(tap.block_proposals(&mut [], 100, 0).is_err());
     }
     #[test]
     fn checked_shape_and_anchor_precede_any_change() {

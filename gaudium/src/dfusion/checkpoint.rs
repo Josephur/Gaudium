@@ -61,7 +61,24 @@ impl Binding {
 fn fingerprint(dir: &Path, h: &mut Sha256, target: bool) -> std::io::Result<()> {
     let mut files = vec!["config.json".to_owned()];
     if target {
-        files.push("tokenizer.json".into())
+        use crate::tokenizer::{tiktoken, tokenizer_file_of_dir, TokenizerFile};
+        // Keep the v1 digest unchanged for ordinary tokenizer.json models.
+        // A rank table also depends on its selected special-token dictionary.
+        match tokenizer_file_of_dir(dir) {
+            Some(TokenizerFile::Json(path)) => files.push(
+                path.strip_prefix(dir)
+                    .map_err(std::io::Error::other)?
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            Some(TokenizerFile::Tiktoken(_)) => {
+                files.push(tiktoken::TIKTOKEN_FILE.into());
+                if let Some((name, _)) = tiktoken::config_of_dir(dir) {
+                    files.push(name.into());
+                }
+            }
+            None => return Err(std::io::Error::other("no tokenizer for the target model")),
+        }
     }
     let mut shards = Vec::new();
     for entry in fs::read_dir(dir)? {

@@ -126,12 +126,17 @@ pub(in super::super) fn paired(
     v.pair = true;
     // The image-capable lowering places the embedding in its own section.
     // Only text-only requests can use this interleave.
+    // A seed tile has no drafter context: its last section is a layer group.
+    let contexts = usize::from(!v.layout.seed);
     let lhs = lower(g, v, lib, dir, true)?;
     v.odd = true;
     v.native = right;
     let rhs = lower(g, v, lib, dir, true)?;
     for p in [&lhs, &rhs] {
-        if p.len() != GROUPS + 2 || p[0].name != "embed" || p[GROUPS + 1].name != "ctx_concat" {
+        if p.len() != GROUPS + 1 + contexts
+            || p[0].name != "embed"
+            || p.get(GROUPS + 1).is_some_and(|s| s.name != "ctx_concat")
+        {
             return Err(format!(
                 "unexpected prompt section count or boundaries ({})",
                 p.len()
@@ -155,8 +160,13 @@ pub(in super::super) fn paired(
         out.push(Stage(pop(&mut a)?, Some(pop(&mut b)?)));
     }
     out.push(Stage(pop(&mut b)?, None));
-    out.push(Stage(pop(&mut a)?, None));
-    out.push(Stage(pop(&mut b)?, None));
+    for _ in 0..contexts {
+        out.push(Stage(pop(&mut a)?, None));
+        out.push(Stage(pop(&mut b)?, None));
+    }
+    if a.next().is_some() || b.next().is_some() || out.len() != TARGET + CONTEXTS * contexts {
+        return Err("unplaced prompt section".into());
+    }
     Ok(out)
 }
 

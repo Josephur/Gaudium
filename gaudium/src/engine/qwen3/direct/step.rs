@@ -1278,7 +1278,15 @@ pub(super) fn lower(
     }
     // TODO(rusty-bends-overhaul): the block starts at df_ids for T16.
     // The five ring cuts occur strictly after the start of the block.
-    if target && v.layout.long() && matches!(v.t, 8 | 16) {
+    // TODO(rusty-bends-overhaul): a seed program holds target sections only.
+    if target && v.layout.seed {
+        if parts
+            .iter()
+            .any(|p| p.is_readout() || super::layout::drafter_field(&p.name))
+        {
+            return Err("drafter section in a DFusion seed program".into());
+        }
+    } else if target && v.layout.long() && matches!(v.t, 8 | 16) {
         let first = parts
             .len()
             .checked_sub(if v.t == 16 { 8 } else { 7 })
