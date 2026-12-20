@@ -205,6 +205,18 @@ impl Seed {
         }
         row
     }
+
+    /// A verifier that can step one token at a time should not spend a
+    /// full block trying repeats of an unknown anchor. After the first
+    /// token, a common singleton (e.g. punctuation) is too weak a match.
+    fn supports(&self, history: &[u32]) -> bool {
+        Self::indices(history)
+            .skip(usize::from(history.len() > 1))
+            .any(|(index, tag)| {
+                let b = &self.0[index];
+                b.tag == tag && b.counts != [0, 0]
+            })
+    }
     /// For a pretrained block drafter, frequent punctuation at short
     /// orders can outweigh a good contextual proposal. Require repeated
     /// support in the longest available suffix and no competing successor
@@ -327,6 +339,14 @@ impl Model {
             proposal
         })
     }
+    pub(crate) fn supports(&self, history: History) -> Result<bool, String> {
+        let seed = self
+            .seed
+            .as_ref()
+            .ok_or("DFusion needs a seed model to draft")?;
+        Ok(seed.supports(history.ids()))
+    }
+
     pub(crate) fn propose(&self, mut history: History, ids: &mut [i32]) -> Result<(), String> {
         let seed = self
             .seed
@@ -395,6 +415,24 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_a_learned_suffix_justifies_a_verify_block() {
+        let mut seed = Seed(vec![Bucket::default(); BUCKETS]);
+        assert!(!seed.supports(&[]));
+        assert!(!seed.supports(&[1]));
+        seed.learn(&[1, 2], 3);
+        assert!(seed.supports(&[2]));
+        assert!(!seed.supports(&[4, 2]));
+        assert!(seed.supports(&[0, 1, 2]));
+        let (index, _) = Seed::indices(&[1, 2]).last().unwrap();
+        seed.0[index].tag ^= 1;
+        assert!(!seed.supports(&[1, 2]));
+        seed.learn(&[1, 2], 3);
+        seed.learn(&[1, 2], 4);
+        seed.learn(&[1, 2], 5);
+        assert!(!seed.supports(&[1, 2]));
+    }
+
     #[test]
     fn trained_seed_continues_a_verified_sequence() {
         let mut head = Model::new(Backend::Seed, 8).unwrap();

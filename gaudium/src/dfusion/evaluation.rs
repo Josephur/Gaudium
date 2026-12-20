@@ -305,12 +305,15 @@ impl Trial {
         if s.steps != self.step || s.readonly || s.lock == Lock::Frozen || s.pending.is_some() {
             return Err("stale or frozen DFusion trial".into());
         }
+        let may_abstain = self.seed && o.seed_can_skip;
         for t in &self.totals {
             if !t.plain.valid()
                 || !t.current.valid()
                 || !t.candidate.valid()
-                || t.candidate.proposed < MIN_PROPOSALS
-                || (!(self.seed && self.current.is_none()) && t.current.proposed < MIN_PROPOSALS)
+                || (!may_abstain
+                    && (t.candidate.proposed < MIN_PROPOSALS
+                        || (!(self.seed && self.current.is_none())
+                            && t.current.proposed < MIN_PROPOSALS)))
             {
                 return Err(format!("insufficient DFusion validation data (need {MIN_PROPOSALS} proposals per category and positive timings)"));
             }
@@ -319,24 +322,37 @@ impl Trial {
             s.metrics.entry(name.clone()).or_default().labels = *check;
         }
         let mut safe = true;
+        let mut covered = true;
         let mut gain = 0.;
         let mut current_met = true;
         let mut next_met = true;
         let mut cost = [0.; 3];
         let mut baseline = [0.; 3];
         for (((name, _), goal), t) in c.groups.iter().zip(&self.targets).zip(&self.totals) {
-            let (old, new) = (t.current.rate(), t.candidate.rate());
+            let data = s.metrics.entry(name.clone()).or_default();
+            // An unfamiliar suffix can legitimately produce no seed proposals.
+            // Keep the last reliable floor. A sparse exam cannot justify a
+            // promotion, more rank, or a declaration that the goal was met.
+            let enough = t.candidate.proposed >= MIN_PROPOSALS;
+            covered &= enough;
+            let measured = t.current.proposed >= MIN_PROPOSALS;
+            let cold = may_abstain && self.current.is_none();
+            if measured || self.current.is_none() {
+                data.validation = (!cold).then(|| t.current.rate());
+            }
+            let old = data.validation.unwrap_or(0.);
+            let new = t.candidate.rate();
             let (old_speed, new_speed) = (
                 t.plain.wall / t.current.wall,
                 t.plain.wall / t.candidate.wall,
             );
-            current_met &= old >= *goal && old_speed >= 1.;
-            next_met &= new >= *goal && new_speed >= 1.;
-            let data = s.metrics.entry(name.clone()).or_default();
-            data.validation = Some(old);
-            data.speed = Some(old_speed);
+            current_met &= measured && old >= *goal && old_speed >= 1.;
+            next_met &= enough && new >= *goal && new_speed >= 1.;
+            data.speed = (!cold).then_some(old_speed);
             data.bypass = old_speed < 1.;
-            data.candidate = Some(new);
+            data.candidate = enough.then_some(new);
+            // Wall time covers the entire exam, including plain steps. A
+            // timing with no acceptance score identifies a sparse trial.
             data.candidate_speed = Some(new_speed);
             gain += new.min(*goal) - old.min(*goal);
             // A protected category must remain above its floor, and no
@@ -365,7 +381,8 @@ impl Trial {
             .current
             .as_ref()
             .is_some_and(|m| self.candidate.adapter.rank() > m.adapter.rank());
-        let passes = safe
+        let passes = covered
+            && safe
             && worthwhile
             && (!larger || faster)
             && cost[2] * o.min_speedup <= cost[0]
@@ -415,7 +432,10 @@ impl Trial {
             if !shrink(s, o)? {
                 s.status = SETTLED;
             }
-        } else if !met && s.stalled >= patience(o.growth) && !grow(s, o)? && !shrink(s, o)? {
+        } else if !met
+            && s.stalled >= patience(o.growth)
+            && (!covered || (!grow(s, o)? && !shrink(s, o)?))
+        {
             s.status = LIMITED;
         }
         if s.status != EMPTY {
@@ -554,6 +574,74 @@ mod tests {
         }
         t.finish(s, c, o).unwrap();
     }
+    #[test]
+    fn sparse_seed_trials_continue_without_inventing_a_score_or_growing() {
+        let (mut s, mut o, c) = setup();
+        s.binding.kind = Backend::Seed;
+        o.seed_can_skip = true;
+        assert_ne!(Curriculum::new(&o).unwrap().signature, c.signature);
+        s.learner = Arc::new(Model::new(Backend::Seed, 8).unwrap());
+        let plain = Score {
+            proposed: 0,
+            ..score(0, 20.)
+        };
+        for _ in 0..patience(o.growth) {
+            s.steps += o.interval;
+            let mut t = Trial::new(&s, &c, o.promotion);
+            t.totals.fill(Comparison {
+                plain,
+                current: plain,
+                candidate: score(90, 10.),
+                ..Comparison::default()
+            });
+            t.totals[1].candidate = Score {
+                proposed: 7,
+                ..score(7, 8.)
+            };
+            t.finish(&mut s, &c, &o).unwrap();
+            assert_eq!(s.steps, s.evaluated);
+            assert_eq!(s.metrics["code"].candidate, Some(0.9));
+            assert_eq!(s.metrics["code"].validation, None);
+            assert_eq!(s.metrics["code"].speed, None);
+            assert_eq!(s.metrics["prose"].candidate, None);
+            assert_eq!(s.metrics["prose"].candidate_speed, Some(2.5));
+            assert_eq!(s.learner.adapter.rank(), 8);
+            assert!(s.active.is_none() && s.pending.is_none());
+        }
+        assert_eq!(s.status, LIMITED);
+    }
+
+    #[test]
+    fn rare_seed_matches_preserve_an_existing_floor_without_blocking_recovery() {
+        let (mut s, mut o, c) = setup();
+        s.binding.kind = Backend::Seed;
+        o.seed_can_skip = true;
+        assert_ne!(Curriculum::new(&o).unwrap().signature, c.signature);
+        s.learner = Arc::new(Model::new(Backend::Seed, 8).unwrap());
+        s.active = Some(s.learner.clone());
+        s.metrics.entry("code".into()).or_default().validation = Some(0.9);
+        for next in [79, 85] {
+            s.steps += o.interval;
+            let mut t = Trial::new(&s, &c, o.promotion);
+            t.totals.fill(Comparison {
+                plain: score(0, 20.),
+                current: Score {
+                    proposed: 0,
+                    ..score(0, 20.)
+                },
+                candidate: score(next, 10.),
+                ..Comparison::default()
+            });
+            t.finish(&mut s, &c, &o).unwrap();
+            if next < 80 {
+                assert_eq!(s.metrics["code"].validation, Some(0.9));
+                assert_eq!(s.promotions, 0);
+            }
+        }
+        assert_eq!(s.promotions, 1);
+        assert_eq!(s.metrics["code"].validation, Some(0.85));
+    }
+
     #[test]
     fn meeting_one_goal_does_not_buy_a_regression_in_another() {
         let (mut s, o, c) = setup();

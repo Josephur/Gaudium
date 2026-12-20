@@ -107,6 +107,12 @@ test('the panel sends independent mode changes and hides training controls on ex
   assert.match(teacher.text.join(''), /Seed training only · K=0/);
   assert.match(teacher.text.join(''), /--parallel 1/);
   assert.doesNotMatch(teacher.text.join(''), /live proposals|K=7 validation/);
+  const sparse = { category: 'code', target: 0.9, validated: null, candidate: null, candidate_speedup: 1.4 };
+  const notice = controls({ goals: [sparse] }).text.join('');
+  assert.match(notice, /Awaiting validation/);
+  assert.match(notice, /Too few proposals/);
+  assert.doesNotMatch(notice, /0% validated/);
+  assert.doesNotMatch(controls({ goals: [{ ...sparse, candidate: 0 }] }).text.join(''), /Too few proposals/);
   const editable = controls();
   const submit = editable.fields.get('form').onSubmit;
   const field = { valueAsNumber: 35.5, setCustomValidity(text) { this.hint = text; }, reportValidity() {} };

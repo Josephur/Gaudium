@@ -204,6 +204,8 @@ pub struct Options {
     pub(crate) exams: Option<PathBuf>,
     pub(crate) lr: f32,
     pub(crate) width: Option<u64>,
+    // The admitted verifier can run target-only steps on unknown seed suffixes.
+    pub(crate) seed_can_skip: bool,
 }
 
 fn amount(s: &str, allow_zero: bool) -> Result<usize, String> {
@@ -336,6 +338,7 @@ impl Arguments {
             exams: None,
             lr: 0.003,
             width: None,
+            seed_can_skip: false,
         };
         for (flag, v) in self.values {
             let err = || format!("invalid {flag} '{v}'");

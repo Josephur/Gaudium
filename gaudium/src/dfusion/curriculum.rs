@@ -291,7 +291,7 @@ impl Curriculum {
                 ));
             }
         }
-        let signature = Self::suite_id(&o.goals, &exams, o.width.unwrap_or(7));
+        let signature = Self::suite_id(&o.goals, &exams, o);
         Ok(Self {
             groups,
             lessons,
@@ -303,9 +303,14 @@ impl Curriculum {
     // Labels stay in the curriculum's original sorted order during a
     // run. Editing a percentage changes the validation binding exactly
     // as passing the same targets on the next command line would.
-    pub fn suite_id(goals: &BTreeMap<String, f64>, exams: &[Prompt], width: u64) -> [u8; 32] {
+    pub fn suite_id(goals: &BTreeMap<String, f64>, exams: &[Prompt], o: &Options) -> [u8; 32] {
         let mut h = Sha256::new();
-        h.update_u64(width);
+        h.update_u64(o.width.unwrap_or(7));
+        if o.seed_can_skip {
+            // A fixed-block exam cannot grade a policy that skips unknown
+            // suffixes. Preserve all other backends' saved validation.
+            h.update_str("seed-suffix-gate-v1");
+        }
         for (name, goal) in goals {
             h.update_str(name);
             h.update_u64(goal.to_bits());

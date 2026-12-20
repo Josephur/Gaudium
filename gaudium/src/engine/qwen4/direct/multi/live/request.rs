@@ -319,7 +319,7 @@ impl Resident<'_, '_> {
                        remaining: u64|
          -> Result<()> {
             let max = width(k, lane.pos, lane.limit);
-            let t = if adaptive && max > 1 {
+            let mut t = if adaptive && max > 1 {
                 flash.ok_or("adaptive width needs draft scores")?.choose(s, lane.prev, remaining.try_into()?)?
             } else {
                 max
@@ -336,8 +336,13 @@ impl Resident<'_, '_> {
                 *next = if let Some(host) = remote {
                     host.seed(t)?.ok_or_else(|| PickRejected("DFusion proposal request rejected".into()))?
                 } else {
-                    tap.seed_chain(&report.generated_tokens, t)?
+                    tap.seed_or_anchor(&report.generated_tokens, t)?
                 };
+                // The normal T=1 target step uses the same committed slot.
+                // Its token may make a longer learned suffix available again.
+                if next.len() == 1 {
+                    t = 1;
+                }
             } else {
                 next.truncate(t);
                 if let Some(tap) = fusion.filter(|tap| tap.due(report.launches)) {

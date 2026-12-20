@@ -126,6 +126,7 @@ struct Recent {
     accepted: u64,
     proposed: u64,
     low: u8,
+    unmatched: u64,
 }
 struct Progress {
     state: State,
@@ -684,10 +685,9 @@ impl Runtime {
                 p.state.goals_id = sh.format.suite_id(Curriculum::suite_id(
                     &p.state.goals,
                     &sh.course.exams,
-                    sh.options.width.unwrap_or(7),
+                    &sh.options,
                 ));
                 p.state.reset_validation();
-                p.recent.fill(Recent::default());
             }
             "lock" => set_lock(&mut p.state, Lock::parse(value.unwrap_or(""))?)?,
             "promote" if sh.teacher_only => {
@@ -738,6 +738,7 @@ impl Runtime {
         sh.ring.invalidate();
         sh.cancel.store(true, Ordering::Release);
         if !matches!(action, "modes" | "discovery") {
+            p.recent.fill(Recent::default());
             sh.dirty.store(true, Ordering::Release)
         }
         let updated = sh.update_capture(&p);
@@ -1070,6 +1071,9 @@ impl Runtime {
                 self.enqueue_replay(&r.generated_tokens, task, version);
             }
             let mut seen = tap.observed();
+            if r.stopped_by_cancel {
+                seen.unmatched.fill(0);
+            }
             // One language can be present in the prompt and the reply.
             // Count it at most once per request, independent of block count.
             seen.languages |= prompt_languages;
@@ -1148,17 +1152,32 @@ impl Runtime {
             .unassigned
             .saturating_add(u64::from(seen.unassigned));
         let mut drift = false;
+        let settled = p.state.status == SETTLED;
         for (i, (name, target)) in sh.course.groups.iter().enumerate() {
             let n = u64::from(seen.proposed[i]);
             if n == 0 {
+                // A settled seed can otherwise sleep forever on a new
+                // workload. Require two windows with no proposals in this
+                // category. One long reply can supply at most one window.
+                if settled && seen.unmatched[i] != 0 {
+                    let recent = &mut p.recent[i];
+                    recent.unmatched = recent
+                        .unmatched
+                        .saturating_add(u64::from(seen.unmatched[i]).min(DRIFT_SAMPLES));
+                    drift |= recent.unmatched >= 2 * DRIFT_SAMPLES;
+                }
                 continue;
             }
             let a = u64::from(seen.accepted[i]);
             let target = *p.state.goals.get(name).unwrap_or(target);
             let data = p.state.metrics.entry(name.clone()).or_default();
             data.observe(a, n);
+            if !settled {
+                continue;
+            }
             let floor = data.validation.unwrap_or(target).min(target);
             let recent = &mut p.recent[i];
+            recent.unmatched = 0;
             recent.accepted = recent.accepted.saturating_add(a);
             recent.proposed = recent.proposed.saturating_add(n);
             if recent.proposed >= DRIFT_SAMPLES {
@@ -1391,6 +1410,7 @@ impl Runtime {
             }
             p.assessing = false;
             t.finish(&mut p.state, &sh.course, &sh.options)?;
+            p.recent.fill(Recent::default());
             sh.update_capture(&p)?;
             sh.dirty.store(true, Ordering::Release);
             drop(p);
@@ -1578,6 +1598,7 @@ mod tests {
         plain: usize,
         drift: bool,
         interrupt: bool,
+        adaptive: bool,
     }
     impl GenEngine for Teacher {
         fn spec(&self) -> &ModelSpec {
@@ -1619,8 +1640,12 @@ mod tests {
                 if i != 0 {
                     r.launches += 1;
                     if let Some(tap) = &p.dfusion {
-                        let chain = tap.seed_chain(&r.generated_tokens, 8)?;
-                        r.drafted += 7;
+                        let chain = if self.adaptive {
+                            tap.seed_or_anchor(&r.generated_tokens, 8)?
+                        } else {
+                            tap.seed_chain(&r.generated_tokens, 8)?
+                        };
+                        r.drafted += (chain.len() - 1) as u64;
                         for (j, &id) in chain[1..].iter().enumerate() {
                             if i + j + 1 >= n || id != seq[(i + j) % seq.len()] as i32 {
                                 break;
@@ -2410,6 +2435,67 @@ mod tests {
         assert!(p.issue.is_some() && p.state.active.is_none());
         assert!(!rt.shared.ring.enabled.load(Ordering::Acquire));
     }
+    #[test]
+    fn a_settled_seed_wakes_on_persistent_missing_coverage_without_charging_rejections() {
+        let lab = Lab::new();
+        let mut options = lab.options("idle");
+        options.seed_can_skip = true;
+        options.goals = [("code".into(), 0.9), ("prose".into(), 0.25)].into();
+        let rt = lab.runtime(options);
+        let sh = &rt.shared;
+        {
+            let mut p = sh.progress.lock().unwrap();
+            p.state.active = Some(p.state.learner.clone());
+            p.state.status = SETTLED;
+            sh.update_capture(&p).unwrap();
+        }
+        let reply = |label: &str, n: u64, plain: bool| {
+            let params = GenParams {
+                max_new: n + 1,
+                non_speculative: plain,
+                ..GenParams::default()
+            };
+            let mut eng = Teacher {
+                adaptive: true,
+                ..Teacher::default()
+            };
+            let r = rt
+                .generate(&mut eng, &[200], &params, Some(label), None, &mut |_| {})
+                .unwrap();
+            assert_eq!(r.drafted, 0);
+            assert_eq!(r.launches, n);
+        };
+        // Even a very long answer is just one window. K=0, paused
+        // requests and a different category cannot supply a second one.
+        reply("code", 3 * DRIFT_SAMPLES, false);
+        reply("code", DRIFT_SAMPLES, true);
+        reply("prose", DRIFT_SAMPLES, false);
+        rt.control("modes", Some("paused")).unwrap();
+        reply("code", DRIFT_SAMPLES, false);
+        rt.control("modes", Some("idle")).unwrap();
+        reply("code", DRIFT_SAMPLES - 1, false);
+        assert!(!sh.ring.enabled.load(Ordering::Acquire));
+        // Any real proposal on this category breaks the run of skips.
+        let mut accepted = Observed::default();
+        accepted.proposed[0] = 7;
+        accepted.accepted[0] = 7;
+        rt.observe(
+            accepted,
+            Duration::from_secs(1),
+            sh.version.load(Ordering::Acquire),
+            false,
+        );
+        reply("code", DRIFT_SAMPLES, false);
+        assert!(!sh.ring.enabled.load(Ordering::Acquire));
+        reply("code", DRIFT_SAMPLES, false);
+        assert!(sh.ring.enabled.load(Ordering::Acquire));
+        assert_eq!(sh.ring.len(), 0);
+        let p = sh.progress.lock().unwrap();
+        let stats = &p.state.metrics["code"];
+        assert_eq!((stats.proposed, stats.accepted), (7, 7));
+        assert!(p.learning() && p.state.active.is_some());
+    }
+
     #[test]
     fn a_few_bad_drafts_cannot_reopen_a_settled_model() {
         let lab = Lab::new();

@@ -132,6 +132,8 @@ pub(crate) struct Observed {
     pub elapsed: Duration,
     pub accepted: [u32; MAX_GOALS],
     pub proposed: [u32; MAX_GOALS],
+    // Seed lookups that produced no block. Never count these as rejections.
+    pub unmatched: [u32; MAX_GOALS],
     pub frames: u64,
     pub unassigned: u32,
     pub labelled: u32,
@@ -202,12 +204,31 @@ impl Tap {
     /// Exercise the live proposal protocol before the first optimizer step.
     #[cfg(test)]
     pub(crate) fn untrained_seed() -> Self {
-        Self::new(
-            Some(Arc::new(Model::new(super::Backend::Seed, 4).unwrap())),
-            None,
-            0,
-            History::default(),
-        )
+        Self::test_seed(&[])
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_seed(examples: &[(&[u32], u32)]) -> Self {
+        let mut model = Model::new(super::Backend::Seed, 4).unwrap();
+        for &(tokens, target) in examples {
+            let mut history = History::default();
+            for &id in tokens {
+                history.push(id);
+            }
+            model
+                .learn(
+                    &Example {
+                        history,
+                        row: Row::default(),
+                        target,
+                        position: 0,
+                        group: 0,
+                    },
+                    0.01,
+                )
+                .unwrap();
+        }
+        Self::new(Some(Arc::new(model)), None, 0, History::default())
     }
 
     pub(crate) fn new(
@@ -278,10 +299,19 @@ impl Tap {
         }
     }
     pub(crate) fn seed_chain(&self, generated: &[i32], len: usize) -> Result<Vec<i32>, String> {
+        self.seed_rows(generated, len, false)
+    }
+    /// For an owner with interchangeable single-row and block programs.
+    /// An anchor on its own asks the target to choose one token. Try again
+    /// after that commit, even if the first part of the reply was unfamiliar.
+    pub(crate) fn seed_or_anchor(&self, generated: &[i32], len: usize) -> Result<Vec<i32>, String> {
+        self.seed_rows(generated, len, true)
+    }
+    fn seed_rows(&self, generated: &[i32], len: usize, adaptive: bool) -> Result<Vec<i32>, String> {
         if !(2..=32).contains(&len) {
             return Err("DFusion block must have 2 to 32 rows".into());
         }
-        let run = self
+        let mut run = self
             .run
             .as_ref()
             .ok_or("missing DFusion seed state")?
@@ -295,7 +325,19 @@ impl Tap {
         for &id in &generated[generated.len().saturating_sub(super::model::HISTORY)..] {
             h.push(id as u32)
         }
-        let mut out = vec![*generated.last().ok_or("DFusion needs an anchor")?; len];
+        let anchor = *generated.last().ok_or("DFusion needs an anchor")?;
+        if adaptive && !model.supports(h)? {
+            // A sleeping head sees no labels. Count actual lookups only,
+            // excluding K=0 requests, context tails and disabled capture.
+            if run.observation.as_ref().is_some_and(|o| !o.collect) {
+                let group = run.group() as usize;
+                if let Some(n) = run.stats.unmatched.get_mut(group) {
+                    *n = n.saturating_add(1);
+                }
+            }
+            return Ok(vec![anchor]);
+        }
+        let mut out = vec![anchor; len];
         model.propose(h, &mut out[1..])?;
         Ok(out)
     }

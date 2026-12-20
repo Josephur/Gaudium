@@ -40,6 +40,8 @@ function Goal({ goal: g, act, editable, disabled, teacher }) {
       ${g.speedup != null ? html`<span>${g.speedup.toFixed(2)}× vs K=0${g.bypass ? ' · bypass' : ''}</span>` : null}
     </div>`}
     ${g.candidate != null ? html`<div class="notice">Last candidate ${percent(g.candidate)} · ${g.candidate_speedup?.toFixed(2)}×</div>` : null}
+    ${!teacher && g.candidate == null && g.candidate_speedup != null && html`
+      <div class="notice">Too few proposals to score the last candidate. Check the practice and evaluation prompts for this category.</div>`}
     ${g.label_check && html`<div class="notice">${labelCheck(g.label_check)}</div>`}
     ${editable && html`<details class="df-edit">
       <summary>Edit ${g.category === 'all' ? 'overall' : g.category} goal</summary>

@@ -82,6 +82,7 @@ pub(super) fn admit(o: &mut Options, cfg: &EngineConfig) -> Result<Backend, Stri
         return Err("unsupported Direct DFusion proposal source".into());
     }
     o.set_width(&[k])?;
+    o.seed_can_skip = seed;
     Ok(if seed {
         Backend::Seed
     } else {
@@ -116,6 +117,8 @@ pub(super) fn admit_lanes(o: &mut Options, cfg: &EngineConfig) -> Result<Backend
         _ => return Err("unsupported Direct lane teacher".into()),
     }
     o.set_width(&[k])?;
+    // Share the single-lane verifier's evaluation signature on resume.
+    o.seed_can_skip = true;
     Ok(Backend::Seed)
 }
 

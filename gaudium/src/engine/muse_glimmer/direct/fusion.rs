@@ -173,7 +173,7 @@ pub(super) enum Call {
         drafted: usize,
         accepted: usize,
     },
-    /// Answer: the seed's block for the current end of the reply, anchor first.
+    /// A block starting with the committed anchor, or None for a plain step.
     SeedChain,
     /// The verifier committed tokens proposed by the seed.
     SeedProgress { proposed: usize, accepted: usize },
@@ -293,7 +293,11 @@ pub(super) fn serve_tap(
             if !tap.active {
                 return Err("a DFusion seed verifier needs a promoted head or K=0".into());
             }
-            let chain = tap.seed_chain(generated, BLOCK)?;
+            let chain = tap.seed_or_anchor(generated, BLOCK)?;
+            if chain == [anchor] && token_ok(anchor) {
+                tap.charge(began.elapsed());
+                return Ok(None);
+            }
             let block: [i32; BLOCK] = chain
                 .as_slice()
                 .try_into()
@@ -460,8 +464,20 @@ pub(super) fn decode(
         if pos >= MAX_CTX {
             break;
         }
-        if pos + ROWS > MAX_CTX {
-            // The last rows of the context cannot hold a block: plain steps.
+        let t0 = Instant::now();
+        let room = pos + ROWS <= MAX_CTX;
+        let seed = if room && plan.source == Source::Seed {
+            let answer = fusion.call(Call::SeedChain).map_err(Fail::Host)?;
+            if let Some(t) = &twin {
+                t.charge(t0.elapsed());
+            }
+            answer
+        } else {
+            None
+        };
+        // TODO(rusty-bends-overhaul): a plain step writes only the anchor
+        // row at the same cursor as verification and consumes no proposals.
+        if !room || (plan.source == Source::Seed && seed.is_none()) {
             let next = target.step(anchor, pos).map_err(Fail::device)?;
             if next as usize >= VOCAB {
                 return Err(Fail::Device("target token outside the vocabulary".into()));
@@ -491,38 +507,27 @@ pub(super) fn decode(
             continue;
         }
 
-        let t0 = Instant::now();
         let mut ids = [anchor as i32; BLOCK];
-        match plan.source {
-            Source::Seed => {
-                let answer = fusion
-                    .call(Call::SeedChain)
-                    .map_err(Fail::Host)?
-                    .ok_or_else(|| Fail::Host("DFusion seed returned no block".into()))?;
-                check_block(&answer, anchor as i32).map_err(Fail::Host)?;
-                ids = answer;
-                if let Some(t) = &twin {
-                    t.charge(t0.elapsed());
+        if let Some(answer) = seed {
+            check_block(&answer, anchor as i32).map_err(Fail::Host)?;
+            ids = answer;
+        } else {
+            let path = target.draft(anchor, pos).map_err(Fail::device)?;
+            for (slot, &tok) in ids[1..].iter_mut().zip(&path) {
+                if tok as usize >= VOCAB {
+                    return Err(Fail::Device("drafter token outside the vocabulary".into()));
                 }
+                *slot = tok as i32;
             }
-            Source::Assistant => {
-                let path = target.draft(anchor, pos).map_err(Fail::device)?;
-                for (slot, &tok) in ids[1..].iter_mut().zip(&path) {
-                    if tok as usize >= VOCAB {
-                        return Err(Fail::Device("drafter token outside the vocabulary".into()));
-                    }
-                    *slot = tok as i32;
-                }
-                if let Some(t) = twin.as_ref().filter(|t| t.due(step)) {
-                    let asked = Instant::now();
-                    let answer = fusion
-                        .call(Call::Propose { ids, step })
-                        .map_err(Fail::Host)?
-                        .ok_or_else(|| Fail::Host("DFusion tap returned no block".into()))?;
-                    check_answer(&ids, &answer, t.active).map_err(Fail::Host)?;
-                    ids = answer;
-                    t.charge(asked.elapsed());
-                }
+            if let Some(t) = twin.as_ref().filter(|t| t.due(step)) {
+                let asked = Instant::now();
+                let answer = fusion
+                    .call(Call::Propose { ids, step })
+                    .map_err(Fail::Host)?
+                    .ok_or_else(|| Fail::Host("DFusion tap returned no block".into()))?;
+                check_answer(&ids, &answer, t.active).map_err(Fail::Host)?;
+                ids = answer;
+                t.charge(asked.elapsed());
             }
         }
         let t1 = Instant::now();
@@ -1494,7 +1499,7 @@ mod tests {
     }
 
     #[test]
-    fn an_untrained_seed_head_costs_speed_never_tokens() {
+    fn a_seed_can_skip_then_verify_then_resume_plain_steps_without_reusing_rejected_kv() {
         /// The real tap, served as the request's thread would serve it.
         struct Real {
             tap: Tap,
@@ -1506,37 +1511,54 @@ mod tests {
             }
         }
         let prompt = [101u32, 102, 103, 104];
-        let mut pre = Toy::new(&prompt[..3]);
-        let first = pre.write(3, prompt[3]);
-        let mut toy = Toy {
-            kv: pre.kv,
-            ..Toy::new(&[])
-        };
-        let generated: Rc<RefCell<Vec<i32>>> = Rc::default();
-        let mut head = Real {
-            tap: Tap::untrained_seed(),
-            generated: generated.clone(),
-        };
-        let pace = Pace::of(&head.tap);
-        assert_eq!(
-            route(Mode::Seed, false, false, Some(pace)),
-            Route::Seed(pace)
-        );
-        let cancel = AtomicBool::new(false);
-        let stops = Stops::default();
-        let plan = Plan {
-            source: Source::Seed,
-            pace: Some(pace),
-            prompt_len: prompt.len(),
-            first,
-            max_new: 50,
-            stops: &stops,
-            cancel: &cancel,
-        };
-        let mut on_token = |t: i32| generated.borrow_mut().push(t);
-        let out = decode(&mut toy, &mut head, &plan, &live(), 1.0, &mut on_token).unwrap();
-        assert_eq!(out.generated, Toy::reference(&prompt, 50));
-        assert!(out.blocks >= 4 && out.drafted == out.blocks * WIDTH);
+        let reference = Toy::reference(&prompt, 50);
+        let first_pair = [reference[0] as u32, reference[1] as u32];
+        for trained in [false, true] {
+            let mut pre = Toy::new(&prompt[..3]);
+            let first = pre.write(3, prompt[3]);
+            let mut toy = Toy {
+                kv: pre.kv,
+                ..Toy::new(&[])
+            };
+            let generated: Rc<RefCell<Vec<i32>>> = Rc::default();
+            let mut head = Real {
+                tap: if trained {
+                    Tap::test_seed(&[(&first_pair, reference[2] as u32)])
+                } else {
+                    Tap::untrained_seed()
+                },
+                generated: generated.clone(),
+            };
+            let pace = Pace::of(&head.tap);
+            assert_eq!(
+                route(Mode::Seed, false, false, Some(pace)),
+                Route::Seed(pace)
+            );
+            let cancel = AtomicBool::new(false);
+            let stops = Stops::default();
+            let plan = Plan {
+                source: Source::Seed,
+                pace: Some(pace),
+                prompt_len: prompt.len(),
+                first,
+                max_new: 50,
+                stops: &stops,
+                cancel: &cancel,
+            };
+            let mut on_token = |t: i32| generated.borrow_mut().push(t);
+            let out = decode(&mut toy, &mut head, &plan, &live(), 1.0, &mut on_token).unwrap();
+            assert_eq!(out.generated, reference);
+            assert_eq!(out.blocks, u64::from(trained));
+            assert_eq!(out.drafted, out.blocks * WIDTH);
+            assert_eq!(out.launches, toy.steps as u64 + out.blocks);
+            assert_eq!(toy.drafts, 0);
+            if trained {
+                assert_eq!(toy.verifies[0].0, prompt.len() as u32 + 1);
+                assert!(out.accepted >= 1);
+            } else {
+                assert_eq!(toy.steps, 49);
+            }
+        }
     }
 
     #[test]

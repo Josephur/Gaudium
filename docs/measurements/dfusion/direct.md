@@ -72,7 +72,20 @@ prose margin is within typical timing noise. On a repeat of its training
 prompt, the seed got 55 of 56 proposals accepted, and all 64 emitted tokens
 matched the original target. This is why the engine uses separate exam
 prompts. A repeated prompt greatly overstates performance on new tasks.
-The inference-only export was 297,734 bytes.
+
+After a restart, the 297,734-byte inference-only export ran the learned
+Qwen3.8 head at K=7. All 96 token IDs matched K=0 on each of the four
+standard requests. The file was byte-identical before and after serving.
+On a new task asking for JSON records starting at ID 501, the same head
+accepted just 7 of 1,288 proposals. All 192 emitted tokens still matched the
+target. The warm target alone decoded at 41.63 tok/s and the export at
+41.41 tok/s. A pass on code and prose gives no assurance about JSON.
+
+The writable Qwen3.8 BF16 seed reopened at 557 examples. Each of Chat
+Completions, Messages, Responses, Completions and native completion produced
+the same 32 token IDs as its own K=0 control. Each opt-out left the example
+count unchanged and each opted-in request added 31 examples, reaching 712.
+The checks included streamed responses and HTTP 400 for invalid controls.
 
 The Muse Glimmer seed resumed at 960 examples after reaching the first run's
 background time budget. It completed an additional trial and an autonomous

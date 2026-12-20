@@ -67,7 +67,9 @@ const F_SEED_PROGRESS: u8 = 19;
 const F_BLOCK: u8 = 20;
 /// Parent to child: the DFusion head refused the call.
 const F_FAIL: u8 = 21;
-const VERSION: u64 = u64::from_le_bytes(*b"MGOWNER4");
+/// Explicit target-only step. Only a seed chain may receive this answer.
+const F_PLAIN: u8 = 22;
+const VERSION: u64 = u64::from_le_bytes(*b"MGOWNER5");
 /// Longest per-position acceptance list a report may carry.
 const MAX_ACCEPT_ROWS: usize = 64;
 /// Longest error text a DFusion refusal may carry.
@@ -707,6 +709,7 @@ fn drive(
                             link.tag(F_BLOCK)?;
                             link.send_block(&block)?;
                         }
+                        Ok(None) if call == Call::SeedChain => link.tag(F_PLAIN)?,
                         Ok(None) => {
                             link.tag(F_FAIL)?;
                             link.send_text("the DFusion host returned no block")?;
@@ -1463,8 +1466,8 @@ impl Host for LinkHost<'_> {
         self.stop
     }
 
-    // TODO(rusty-bends-overhaul): only a block frame answers a call; the owner checks
-    // its anchor and vocabulary again before the card sees it.
+    // TODO(rusty-bends-overhaul): only an explicit seed decision can skip
+    // verification. The owner checks every block's anchor and vocabulary.
     fn fusion(&mut self, call: Call, _generated: &[i32]) -> Reply<Option<[i32; BLOCK]>> {
         let asked = (|| -> io::Result<Reply<Option<[i32; BLOCK]>>> {
             self.link.send_call(&call)?;
@@ -1476,6 +1479,7 @@ impl Host for LinkHost<'_> {
                 match self.link.code()? {
                     CANCEL => self.stop = true,
                     F_BLOCK => return Ok(Ok(Some(self.link.recv_block()?))),
+                    F_PLAIN if call == Call::SeedChain => return Ok(Ok(None)),
                     F_FAIL => return Ok(Err(self.link.recv_text()?)),
                     _ => return Err(bad("unexpected answer to a DFusion frame")),
                 }
@@ -1755,9 +1759,21 @@ mod tests {
         let (mut parent, mut child) = pair();
         let worker = thread::spawn(move || {
             let mut host = child_host(&mut child);
+            host.token(39);
+            assert_eq!(host.fusion(Call::SeedChain, &[]), Ok(None));
             host.token(40);
+            assert_eq!(
+                host.fusion(
+                    Call::SeedProgress {
+                        proposed: 0,
+                        accepted: 0
+                    },
+                    &[]
+                ),
+                Ok(None)
+            );
             let block = host.fusion(Call::SeedChain, &[]).unwrap().unwrap();
-            assert_eq!(block[0], 40);
+            assert_eq!(block[..2], [40, 42]);
             assert!(block.iter().all(|&t| fusion::token_ok(t)));
             host.token(55);
             let progress = Call::SeedProgress {
@@ -1765,12 +1781,31 @@ mod tests {
                 accepted: 0,
             };
             assert_eq!(host.fusion(progress, &[]), Ok(None));
-            done(&mut child, &report_of(&[40, 55]));
+            assert_eq!(host.fusion(Call::SeedChain, &[]), Ok(None));
+            done(&mut child, &report_of(&[39, 40, 55]));
         });
-        let tap = Tap::untrained_seed();
+        let tap = Tap::test_seed(&[(&[39, 40], 42)]);
         let ended = drive(&mut parent, Some(&tap), Mode::Seed, None, &mut |_| {}).unwrap();
         worker.join().unwrap();
-        assert!(matches!(ended, Ended::Done(r) if r.generated_tokens == [40, 55]));
+        assert!(matches!(ended, Ended::Done(r) if r.generated_tokens == [39, 40, 55]));
+    }
+
+    #[test]
+    fn an_assistant_cannot_receive_a_seed_skip_frame() {
+        let (mut parent, mut child) = pair();
+        parent.tag(F_PLAIN).unwrap();
+        parent.flush().unwrap();
+        let mut host = child_host(&mut child);
+        assert!(host
+            .fusion(
+                Call::Propose {
+                    ids: [7; BLOCK],
+                    step: 0
+                },
+                &[]
+            )
+            .is_err());
+        assert!(host.broken.is_some());
     }
 
     #[test]

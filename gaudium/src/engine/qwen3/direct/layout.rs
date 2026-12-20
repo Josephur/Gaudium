@@ -736,9 +736,12 @@ mod tests {
     #[test]
     fn recurrent_rows_use_step_parity() {
         for a in [false, true] {
-            assert_eq!(slot("L0_S_out", 1, a), slot("L0_S_in", 8, !a));
-            assert_eq!(slot("L0_cs_out", 1, a), slot("L0_cs_in", 16, !a));
             for t in [8, 16] {
+                for (write, read) in [("L0_S_out", "L0_S_in"), ("L0_cs_out", "L0_cs_in")] {
+                    let state = slot(write, 1, a).unwrap();
+                    assert_eq!(Some(state.clone()), slot(read, t, !a));
+                    assert_ne!(Some(state), slot(read, t, a));
+                }
                 let next = 24 - t;
                 for (w, r) in [
                     ("S_base", "S_in"),

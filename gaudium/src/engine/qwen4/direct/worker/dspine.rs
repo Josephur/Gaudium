@@ -27,6 +27,9 @@ const DFUSION: u8 = 21;
 const GENERATE_DFUSION: u8 = 22;
 // A seed verifier asks the parent's learned head for its next chain.
 const SEED: u8 = 23;
+// The parent has no learned continuation. Echo only the verified anchor.
+// A truncated SEED frame must never be mistaken for this decision.
+const SEED_ANCHOR: u8 = 24;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -413,6 +416,7 @@ fn request_seed(w: &mut Link, rows: usize) -> io::Result<Option<Vec<i32>>> {
             }
             Ok(Some(ids))
         }
+        SEED_ANCHOR => Ok(Some(vec![w.id()?])),
         REJECTED => Ok(None),
         _ => Err(bad("unexpected DFusion seed response")),
     }
@@ -454,7 +458,8 @@ impl Remote {
         Ok(())
     }
     // TODO(rusty-bends-overhaul): one bounded request per verify step. The
-    // answer has exactly the requested rows, all inside the vocabulary.
+    // answer has exactly the requested rows or an explicit anchor-only
+    // decision. Only a verifier that supports switching can take the latter.
     /// The next chain of a seed verifier, anchor first, from the parent's
     /// learned head (`rows` includes the anchor). `None`: the parent refused,
     /// and the request ends at this drained boundary.
@@ -831,12 +836,22 @@ impl Client {
                     if pin.checked_add(1) != Some(rows as u64) {
                         return Err(bad("unexpected DFusion seed width"));
                     }
+                    // Qwen3's first verified block starts a replay chain.
+                    // Qwen4 can resume one-row decoding at any boundary.
+                    let can_skip = self.kind == Kind::DFlash2 || total_drafted == 0;
                     let proposed = fusion
                         .filter(|tap| tap.active)
                         .ok_or_else(|| "missing DFusion seed head".to_string())
-                        .and_then(|tap| tap.seed_chain(&r.generated_tokens, rows))
+                        .and_then(|tap| {
+                            if can_skip {
+                                tap.seed_or_anchor(&r.generated_tokens, rows)
+                            } else {
+                                tap.seed_chain(&r.generated_tokens, rows)
+                            }
+                        })
                         .and_then(|ids| {
-                            if ids.len() != rows
+                            let single = can_skip && ids.len() == 1;
+                            if (!single && ids.len() != rows)
                                 || ids.first() != r.generated_tokens.last()
                                 || ids.iter().any(|&id| id < 0 || id as usize >= VOCAB)
                             {
@@ -846,8 +861,13 @@ impl Client {
                         });
                     match proposed {
                         Ok(ids) => {
-                            w.tag(SEED)?;
-                            w.ids(&ids)?;
+                            if ids.len() == 1 {
+                                w.tag(SEED_ANCHOR)?;
+                                w.send(ids[0] as u64)?;
+                            } else {
+                                w.tag(SEED)?;
+                                w.ids(&ids)?;
+                            }
                             w.flush()?;
                             chain = Some(ids);
                         }
@@ -961,7 +981,11 @@ impl Client {
                         && pin != 0
                         && pos > 0
                         && prompt.len() as u64 + pos as u64 - 1 + pin.min(7) >= self.max_ctx;
-                    let expected = if tail { 0 } else { pin };
+                    // TODO(rusty-bends-overhaul): a single-row seed step
+                    // needs the parent's explicit decision, never a missing
+                    // preview, and can commit just one target token.
+                    let single = self.seed && chain.as_ref().is_some_and(|ids| ids.len() == 1);
+                    let expected = if tail || single { 0 } else { pin };
                     if p.ghost.is_some()
                         && pos > 0
                         && expected != 0
@@ -1442,6 +1466,15 @@ mod tests {
         );
         assert_eq!(ask(2, &chain(vec![1, 2])).unwrap(), Some(vec![1, 2]));
         assert_eq!(ask(8, &|w| w.tag(REJECTED).unwrap()).unwrap(), None);
+        let single = |id| {
+            move |w: &mut Link| {
+                w.tag(SEED_ANCHOR).unwrap();
+                w.send(id).unwrap();
+            }
+        };
+        assert_eq!(ask(8, &single(3)).unwrap(), Some(vec![3]));
+        assert!(ask(8, &single(VOCAB as u64)).is_err());
+        assert!(ask(8, &chain(vec![3])).is_err());
         // Wrong height, an ID outside the vocabulary, or any other frame.
         assert!(ask(8, &chain(vec![3; 7])).is_err());
         assert!(ask(8, &chain(vec![3; 16])).is_err());
@@ -1465,10 +1498,18 @@ mod tests {
         Refused,
     }
 
-    // The peer plays a seed owner: one chain request per verify step, then
-    // the committed block. The parent's head is untrained, so every chain
-    // repeats its anchor.
     fn seed_round_trip(fault: Fault, hot: bool) -> (Result<GenReport, String>, State, Vec<i32>) {
+        seed_owner_exchange(Kind::DSpine, fault, hot, false)
+    }
+
+    // The peer requests one chain before each step. The delayed test
+    // knows only [1, 2] -> 3, the immediate one starts with [1] -> 1.
+    fn seed_owner_exchange(
+        kind: Kind,
+        fault: Fault,
+        hot: bool,
+        delayed: bool,
+    ) -> (Result<GenReport, String>, State, Vec<i32>) {
         let (a, b) = UnixStream::pair().unwrap();
         let live = LiveReporter::in_memory("test", "0", "ds");
         let peer = std::thread::spawn(move || -> io::Result<()> {
@@ -1528,13 +1569,43 @@ mod tests {
                 assert!(request_seed(&mut w, 8)?.is_none());
                 return w.error(REJECTED, "the DFusion seed head refused the request");
             }
+            if delayed {
+                assert_eq!(request_seed(&mut w, 8)?.unwrap(), [1]);
+                if fault == Fault::Rewritten {
+                    return block(&mut w, 7, &[2]);
+                }
+                block(&mut w, 0, &[2])?;
+                let chain = request_seed(&mut w, 8)?.unwrap();
+                assert_eq!(chain.len(), 8);
+                assert_eq!(chain[..2], [2, 3]);
+                w.tag(PREVIEW)?;
+                w.ids(&chain)?;
+                w.flush()?;
+                block(&mut w, 7, &[3, 4])?;
+                let last = request_seed(&mut w, 8)?.unwrap();
+                let k = if kind == Kind::DFlash2 {
+                    assert_eq!(last, [4]);
+                    0
+                } else {
+                    assert_eq!(last, [4; 8]);
+                    w.tag(PREVIEW)?;
+                    w.ids(&last)?;
+                    w.flush()?;
+                    7
+                };
+                block(&mut w, k, &[5])?;
+                r.generated_tokens.extend([2, 3, 4, 5]);
+                r.launches = 3;
+                r.drafted = 7 + k;
+                r.draft_accepted = 1;
+                return send_report(&mut w, &r, None);
+            }
             // Two accepted proposals and a correction, then a full miss.
             for (step, ids) in [&[1, 1, 9][..], &[4][..]].into_iter().enumerate() {
                 let anchor = *r.generated_tokens.last().unwrap();
                 if fault != Fault::Skipped {
                     let rows = if fault == Fault::Height { 16 } else { 8 };
-                    let chain =
-                        request_seed(&mut w, rows)?.expect("an untrained head still proposes");
+                    let chain = request_seed(&mut w, rows)?.expect("expected a seed chain");
                     assert_eq!(chain, [anchor; 8]);
                     if fault == Fault::Twice {
                         request_seed(&mut w, 8)?;
@@ -1564,8 +1635,10 @@ mod tests {
         let tap = if fault == Fault::Refused {
             // Promoted on the wire, but with no head behind it.
             crate::dfusion::Tap::remote(0, true)
+        } else if delayed {
+            crate::dfusion::Tap::test_seed(&[(&[1, 2], 3)])
         } else {
-            crate::dfusion::Tap::untrained_seed()
+            crate::dfusion::Tap::test_seed(&[(&[1], 1)])
         };
         let p = GenParams {
             max_new: 6,
@@ -1577,7 +1650,9 @@ mod tests {
         };
         let mut ids = Vec::new();
         let mut state = State::Idle;
-        let result = seed_client().generate(
+        let mut client = seed_client();
+        client.kind = kind;
+        let result = client.generate(
             &mut state,
             &mut Link::new(a).unwrap(),
             &live,
@@ -1588,9 +1663,32 @@ mod tests {
         );
         let _ = peer.join().unwrap();
         if fault == Fault::None && hot {
-            assert_eq!(rx.try_iter().collect::<Vec<_>>(), [7, 7]);
+            let previews = rx.try_iter().collect::<Vec<_>>();
+            if kind == Kind::DFlash2 {
+                assert_eq!(previews, [7]);
+            } else {
+                assert_eq!(previews, [7, 7]);
+            }
         }
         (result, state, ids)
+    }
+
+    #[test]
+    fn a_seed_only_previews_and_counts_blocks_the_parent_actually_proposed() {
+        for (kind, total) in [(Kind::DFlash2, 7), (Kind::DSpine, 14)] {
+            let (result, state, ids) = seed_owner_exchange(kind, Fault::None, true, true);
+            let report = result.unwrap();
+            assert!(state == State::Idle);
+            assert_eq!(ids, [1, 2, 3, 4, 5]);
+            assert_eq!(report.generated_tokens, ids);
+            assert_eq!(
+                (report.launches, report.drafted, report.draft_accepted),
+                (3, total, 1)
+            );
+            let (result, state, ids) = seed_owner_exchange(kind, Fault::Rewritten, true, true);
+            assert!(result.is_err() && state != State::Idle);
+            assert_eq!(ids, [1]);
+        }
     }
 
     #[test]

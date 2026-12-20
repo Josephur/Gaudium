@@ -1029,24 +1029,35 @@ fn a_seed_request_is_the_loaded_width_or_true_k0() {
 fn a_seed_chain_keeps_the_anchor_the_width_and_the_vocabulary() {
     let chain: Vec<i32> = (5..21).collect();
     for rows in [8, 16] {
+        assert_eq!(runtime::seed_ids(&[5], 5, rows, false).unwrap(), [5]);
+        assert!(runtime::seed_ids(&[5], 5, rows, true).is_err());
+        assert!(runtime::seed_ids(&[6], 5, rows, false).is_err());
+        assert!(runtime::seed_ids(&[-1], u32::MAX, rows, false).is_err());
+        assert!(runtime::seed_ids(&[], 5, rows, false).is_err());
+        assert!(runtime::seed_ids(&[5, 6], 5, rows, false).is_err());
         assert_eq!(
-            runtime::seed_ids(&chain[..rows], 5, rows).unwrap(),
+            runtime::seed_ids(&chain[..rows], 5, rows, false).unwrap(),
+            runtime::seed_ids(&chain[..rows], 5, rows, true).unwrap()
+        );
+        assert_eq!(
+            runtime::seed_ids(&chain[..rows], 5, rows, true).unwrap(),
             (5..5 + rows as u32).collect::<Vec<_>>()
         );
-        assert!(runtime::seed_ids(&chain[..rows], 6, rows).is_err());
-        assert!(runtime::seed_ids(&chain[..rows - 1], 5, rows).is_err());
+        assert!(runtime::seed_ids(&chain[..rows], 6, rows, true).is_err());
+        assert!(runtime::seed_ids(&chain[..rows - 1], 5, rows, true).is_err());
         for bad in [-1, 248_320, i32::MAX] {
             let mut wrong = chain[..rows].to_vec();
             wrong[rows - 1] = bad;
-            assert!(runtime::seed_ids(&wrong, 5, rows).is_err());
+            assert!(runtime::seed_ids(&wrong, 5, rows, true).is_err());
         }
     }
-    assert!(runtime::seed_ids(&chain[..8], 5, 16).is_err());
+    assert!(runtime::seed_ids(&chain[..8], 5, 16, true).is_err());
     for rows in [0, 1, 2, 4, 7, 9, 15] {
-        assert!(runtime::seed_ids(&chain[..rows], 5, rows).is_err(), "{rows}");
+        assert!(runtime::seed_ids(&chain[..rows], 5, rows, true).is_err(), "{rows}");
+        assert!(runtime::seed_ids(&[5], 5, rows, false).is_err());
     }
     assert_eq!(
-        runtime::seed_ids(&[248_319; 8], 248_319, 8).unwrap(),
+        runtime::seed_ids(&[248_319; 8], 248_319, 8, true).unwrap(),
         [248_319; 8]
     );
 }

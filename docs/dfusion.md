@@ -54,6 +54,15 @@ engine, extra device context, or saved hidden states.
   bucket and a low-rank scoring head. This can help on recurring structures
   such as records with a common schema.
 
+On unfamiliar text a deployed seed can let the target take one step without
+proposing anything. After the first generated token it looks for at least
+a two-token match. Qwen4 and Muse Glimmer check again after each step.
+Qwen3.8 can wait for a match at the start of the reply. After its first
+block it keeps the selected width because each new block replays the
+preceding block's accepted updates to the recurrent state. Target-only
+steps can still supply training examples. They add nothing to the
+acceptance numerator or denominator.
+
 The target and any original drafter remain frozen. The export is a compact
 proposal head. Training a full BF16 transformer drafter is a separate workflow.
 See [offline draft training measurements](measurements/draft-distill-294/RESULTS.md).
@@ -150,7 +159,8 @@ python3 tools/quality/check_dfusion.py --base "$SERVER" --image
 Omit `--image` for text-only serving. Add `--wait-steps 60` to check for
 training progress when the configured source and modes permit it. Add
 `--require-proposals` for a drafter or a deployed seed that should be
-active on these tasks. Authentication can use `--api-key-env KEY_NAME`.
+active on these tasks. Omit it when testing a seed trained on a different
+workload. Authentication can use `--api-key-env KEY_NAME`.
 The check reports visible characters separately because a short answer
 budget can expire before a reasoning model emits any visible text.
 
@@ -298,13 +308,21 @@ has an accepted length of six. The two measurements answer different questions.
   output counts can overlap, so adding them together is not meaningful. For a
   category list, the live proposal counters `labelled`, `detected` and `unassigned`
   count each proposal once. These measure coverage. They cannot establish accuracy.
-* **Validated** acceptance uses explicitly labeled held-out prompts at a fixed width
-  (K=7 for adaptive Direct Qwen4 DFlash2, the smallest loaded K for DSpine). Each case runs greedy K=0,
+* **Validated** acceptance uses explicitly labeled held-out prompts at a fixed block
+  width (K=7 for adaptive Direct Qwen4 DFlash2, the smallest loaded K for DSpine).
+  Each case runs greedy K=0,
   the incumbent and the candidate. A cold seed uses K=0 as its incumbent. Automatic
   mode also measures the previous head if rollback is available and the rank lock
   allows it. Prompts are uncached, run order rotates and every continuation must match K=0
   token for token. A mismatch pauses training. Each category needs at least 64 verified
-  proposals. Daily chat statistics cannot declare success.
+  proposals. If a Direct seed proposes too few tokens, the candidate score for that
+  category stays blank. The panel explains why. The API returns a measured
+  `candidate_speedup` with a null `candidate` acceptance rate. A target without
+  a deployed seed also has no `validated` rate. Such a trial cannot promote
+  a candidate or justify increasing rank. The last reliable acceptance floor
+  for the deployed head still applies.
+  After repeated stalls, use more representative practice and exam prompts before
+  resuming. Daily chat statistics cannot declare success.
 
 **Check your labels.** After a completed validation, each named category shows how
 often the automatic detector agreed with its held-out labels. The detector receives
@@ -392,6 +410,13 @@ request's category is known and its width was not pinned. Two consecutive succes
 evaluations can put the learner to sleep. If a target stalls at its limits, the
 phase becomes `limited`, with the best head still available. A settled learner can
 wake after two low windows of at least 512 verified proposals apiece.
+
+A settled Direct seed can also wake if it stops finding matches. With live
+response learning enabled, it watches for 1,024 skipped lookups in one
+category without a proposal. Each reply contributes at most 512. A
+verified proposal in that category resets the count. Cancelled replies,
+requests forced to K=0 and paused collection add no skips. This check
+keeps the existing head in service while learning resumes.
 
 The default `--dfusion-lock first` fixes the rank on the first promotion. Use
 `fixed` to lock the rank immediately, `open` to allow changes again, or `frozen`

@@ -111,13 +111,17 @@ struct Load {
     teardown: Teardown,
 }
 
+// None answers a seed request with a one-row step. A failed or
+// disconnected head remains an error for every kind of call.
+type FusionAnswer = Reply<Option<[i32; BLOCK]>>;
+
 enum Event {
     Token(i32),
     Done(Box<GenReport>),
     /// The request failed; the engine is healthy.
     Rejected(String),
     /// A call into the request's DFusion head, with the channel of its answer.
-    Fusion(Call, Option<SyncSender<Reply<[i32; BLOCK]>>>),
+    Fusion(Call, Option<SyncSender<FusionAnswer>>),
 }
 
 struct Request {
@@ -550,7 +554,7 @@ impl fusion::Fusion for Wire<'_> {
         self.reply
             .send(Ok(Event::Fusion(call, Some(tx))))
             .map_err(gone)?;
-        rx.recv().map_err(gone)?.map(Some)
+        rx.recv().map_err(gone)?
     }
 }
 
@@ -979,9 +983,12 @@ fn pump(
                 };
                 match answer {
                     Some(tx) => {
-                        let block = served.and_then(|b| {
-                            b.ok_or_else(|| "the DFusion host returned no block".to_string())
-                        });
+                        let block = match served {
+                            Ok(None) if call != Call::SeedChain => {
+                                Err("the DFusion host returned no block".into())
+                            }
+                            result => result,
+                        };
                         let _ = tx.send(block);
                     }
                     None => {
@@ -1336,6 +1343,7 @@ mod tests {
         calls: Vec<(Call, Vec<i32>)>,
         cancel_after: Option<usize>,
         fail_on: Option<Call>,
+        skip: bool,
     }
 
     impl Host for Script {
@@ -1349,6 +1357,9 @@ mod tests {
             self.calls.push((call, generated.to_vec()));
             if self.fail_on == Some(call) {
                 return Err("scripted failure".into());
+            }
+            if self.skip {
+                return Ok(None);
             }
             Ok(match call {
                 Call::SeedChain => Some([*generated.last().unwrap(); BLOCK]),
@@ -1364,6 +1375,7 @@ mod tests {
             calls: Vec::new(),
             cancel_after: None,
             fail_on: None,
+            skip: false,
         }
     }
 
@@ -1400,6 +1412,32 @@ mod tests {
         let seen: Vec<&[i32]> = host.calls.iter().map(|(_, g)| g.as_slice()).collect();
         assert_eq!(seen, [&[5][..], &[5], &[5, 9, 9, 4], &[5, 9, 9, 4]]);
         assert!(!stop.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn only_a_seed_can_request_a_plain_step_over_the_owner_channel() {
+        let (reply, events) = mpsc::sync_channel::<Reply<Event>>(1);
+        let stop = AtomicBool::new(false);
+        let owner = thread::spawn(move || {
+            let mut wire = Wire { reply: &reply };
+            reply.send(Ok(Event::Token(5))).unwrap();
+            assert_eq!(wire.call(Call::SeedChain), Ok(None));
+            assert!(wire
+                .call(Call::Propose {
+                    ids: [5; BLOCK],
+                    step: 0
+                })
+                .is_err());
+            reply.send(Ok(Event::Done(Box::default()))).unwrap();
+        });
+        let mut host = script();
+        host.skip = true;
+        assert!(matches!(
+            pump(&events, &stop, true, &mut host),
+            Pumped::Done(_)
+        ));
+        owner.join().unwrap();
+        assert_eq!(host.tokens, [5]);
     }
 
     #[test]

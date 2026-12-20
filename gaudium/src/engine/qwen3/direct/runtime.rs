@@ -1545,10 +1545,11 @@ pub(super) fn accept(ids: &[u32], predictions: &[u32]) -> Result<usize> {
         .count())
 }
 // TODO(rusty-bends-overhaul): a seed chain starts at the committed anchor,
-// fills exactly the loaded verify rows and only indexes the vocabulary.
-pub(super) fn seed_ids(chain: &[i32], anchor: u32, rows: usize) -> Result<Vec<u32>> {
+// fills the loaded verify rows and only indexes the vocabulary. A single
+// row is legal only before any speculative step has left state to replay.
+pub(super) fn seed_ids(chain: &[i32], anchor: u32, rows: usize, replay: bool) -> Result<Vec<u32>> {
     if !matches!(rows, 8 | 16)
-        || chain.len() != rows
+        || (chain.len() != rows && (replay || chain.len() != 1))
         || chain[0] != anchor as i32
         || anchor >= V
         || chain.iter().any(|id| !(0..V as i32).contains(id))
@@ -1837,6 +1838,8 @@ impl Runner<'_> {
                 }
             } else if let Some(verified) = &drained {
                 verified.len()
+            } else if seeded && next.len() == 1 {
+                1
             } else {
                 choose(self, pos, report.generated_tokens.len(), &policy)?
             };
@@ -1901,7 +1904,7 @@ impl Runner<'_> {
                 ids[..w].copy_from_slice(&next[..w]);
             }
             let t = w as u32;
-            if !prefill && !plain && drained.is_none() {
+            if !prefill && w > 1 && drained.is_none() {
                 if let Some(c) = remote {
                     c.preview(&ids[..w])?;
                 } else if p.ghost.is_some() {
@@ -2065,7 +2068,7 @@ impl Runner<'_> {
                     break;
                 }
                 if !prefill {
-                    if !plain && committed > accept(&ids[..w], &votes)? {
+                    if w > 1 && committed > accept(&ids[..w], &votes)? {
                         return Err("accepted a rejected proposal".into());
                     }
                     if let Some(h) = readouts.as_deref_mut() {
@@ -2158,7 +2161,7 @@ impl Runner<'_> {
                     report.launches += 1;
                     self.live
                         .step(committed as u64, w as u64 - 1, committed as u64 - 1);
-                    if !plain {
+                    if w > 1 {
                         let a = committed - 1;
                         report.drafted += w as u64 - 1;
                         report.draft_accepted += a as u64;
@@ -2169,6 +2172,8 @@ impl Runner<'_> {
                             *x += 1
                         }
                         policy.observe(w as u64 - 1, a, step_start.elapsed().as_secs_f64() * 1000.);
+                    }
+                    if !plain {
                         step_start = Instant::now();
                     }
                 }
@@ -2275,25 +2280,30 @@ impl Runner<'_> {
                 }
             } else if seeded {
                 let rows = r.widths[0] as usize + 1;
-                if prefill {
-                    // The first verify step replays from the prompt's end.
-                    self.put("sp_rp_first", &[pos as u32])?;
-                }
+                // T=1 advances the full recurrent state. Once a block leaves
+                // a checkpoint plus accepted rows we must keep replaying.
+                let replay = report.drafted != 0;
                 // Every program has drained. The parent of an isolated owner
                 // holds the learned head, a local owner holds it itself.
                 let chain = match (remote, p.dfusion.as_ref()) {
                     (Some(c), _) => c
                         .seed(rows)?
                         .ok_or_else(|| "the DFusion seed head refused the request".to_string()),
+                    (None, Some(tap)) if !replay => tap.seed_or_anchor(&report.generated_tokens, rows),
                     (None, Some(tap)) => tap.seed_chain(&report.generated_tokens, rows),
                     (None, None) => Err("missing DFusion seed head".into()),
                 };
-                next = match chain.and_then(|c| seed_ids(&c, anchor, rows).map_err(|e| e.to_string()))
+                next = match chain.and_then(|c| seed_ids(&c, anchor, rows, replay).map_err(|e| e.to_string()))
                 {
                     Ok(ids) => ids,
                     // Nothing is in flight: refuse the request, keep the owner.
                     Err(reason) => return Ok(Event::Rejected(reason)),
                 };
+                if !replay && next.len() > 1 {
+                    // Skip replay exactly once at this cursor, even if the
+                    // reply started with one or more target-only steps.
+                    self.put("sp_rp_first", &[pos as u32])?;
+                }
             } else {
                 next = advance(self)?;
             }
