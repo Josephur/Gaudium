@@ -303,8 +303,13 @@ has an accepted length of six. The two measurements answer different questions.
   overlapping tasks such as `coding`, `analysis`, `math`, `technical`, `creative`,
   `conversation`, `transformation` or `agentic`. A streaming detector tracks output
   such as `code`, `code.rust`, `json`, `prose`, `tool`, `reasoning`, `markup` or
-  `math_expression`. It uses delimiters and syntax cues. It can misread unmarked
-  text, mixed blocks and languages. Ambiguous cases can remain unassigned. Task and
+  `math_expression`. The detector reads delimiters and syntax cues. It separates
+  Muse Glimmer's reasoning and tool recipients from visible content. A code fence
+  in a reasoning or tool message does not register a programming language. If no
+  goal covers that channel, its output can stay unassigned. To measure a whole
+  programming request, including its explanation, use `coding` with prompt
+  permission or supply an explicit request category. Use `code` to track code
+  segments. Unmarked text, mixed blocks and languages can be misclassified. Task and
   output counts can overlap, so adding them together is not meaningful. For a
   category list, the live proposal counters `labelled`, `detected` and `unassigned`
   count each proposal once. These measure coverage. They cannot establish accuracy.

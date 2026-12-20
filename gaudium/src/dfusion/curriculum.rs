@@ -25,6 +25,7 @@ pub(crate) const LANGS: [&str; 11] = [
 pub(crate) const UNCLASSIFIED: u8 = u8::MAX;
 pub(crate) const CASES: usize = 3;
 const LIMIT: usize = 128 * 1024;
+const SEGMENT_SUFFIX: usize = 40;
 
 #[derive(Debug, Clone)]
 pub(crate) struct Prompt {
@@ -339,7 +340,9 @@ impl Curriculum {
                 label = i as u8;
             }
         }
-        if label == UNCLASSIFIED {
+        // A request for code can contain reasoning and tool traffic. Let
+        // those channels abstain when the operator did not select them.
+        if label == UNCLASSIFIED && !matches!(category, "reasoning" | "tool") {
             task
         } else {
             label
@@ -374,7 +377,7 @@ impl Curriculum {
         let mut segment = Segments::default();
         let mut votes = [0usize; MAX_GOALS];
         for &id in answer {
-            let (kind, lang) = segment.feed(tok.token_bytes(id));
+            let (kind, lang) = segment.feed_token(tok, id);
             let group = self.most_specific(kind, lang, task);
             if group != UNCLASSIFIED {
                 votes[group as usize] += 1;
@@ -577,6 +580,7 @@ impl Curriculum {
 #[derive(Default)]
 pub(crate) struct Segments {
     tail: Vec<u8>,
+    recipient: Option<&'static str>,
     fenced: bool,
     language: Option<usize>,
     fence_kind: Option<&'static str>,
@@ -593,6 +597,51 @@ pub(crate) struct Segments {
     pub languages: u16,
 }
 impl Segments {
+    // The first recipient can follow the prompt directly. Subsequent
+    // messages start with a special token. Only tokenizer control IDs can
+    // change channels, so a quoted delimiter in source code is harmless.
+    pub fn feed_token(&mut self, tok: &Tokenizer, id: i32) -> (&'static str, Option<usize>) {
+        let bytes = tok.token_bytes(id);
+        if tok.is_special(id) {
+            match bytes {
+                b"<|start|>" => return self.begin(Some("other")),
+                b"<|eom|>" | b"<|eot|>" => return self.begin(None),
+                b"<|message|>" => {
+                    let header = self.tail.trim_ascii();
+                    let to = header
+                        .strip_prefix(b"assistant")
+                        .unwrap_or(header)
+                        .trim_ascii();
+                    let channel = match to.strip_prefix(b"to=").map(<[u8]>::trim_ascii) {
+                        Some(b"self") => Some("reasoning"),
+                        Some(b"user" | b"commentary") | None => None,
+                        Some(_) => Some("tool"),
+                    };
+                    return self.begin(channel);
+                }
+                _ => (),
+            }
+        }
+        if let Some(channel) = self.recipient {
+            if channel == "other" {
+                // Keep just the start of even a very long tool name.
+                let n = bytes.len().min(SEGMENT_SUFFIX - self.tail.len());
+                self.tail.extend_from_slice(&bytes[..n]);
+            }
+            return self.current();
+        }
+        self.feed(bytes)
+    }
+    fn begin(&mut self, recipient: Option<&'static str>) -> (&'static str, Option<usize>) {
+        self.tail.clear();
+        *self = Self {
+            recipient,
+            languages: self.languages,
+            tail: std::mem::take(&mut self.tail),
+            ..Self::default()
+        };
+        self.current()
+    }
     fn set_language(&mut self) {
         self.tail.make_ascii_lowercase();
         let lang = &self.tail[..];
@@ -644,13 +693,21 @@ impl Segments {
                 self.json_byte(b);
                 continue;
             }
-            if self.tail.len() == 40 {
+            if self.tail.len() == SEGMENT_SUFFIX {
                 self.tail.remove(0);
             }
             if self.start && b.is_ascii_whitespace() {
                 self.set_language();
             }
             self.tail.push(b);
+            if let Some(tag) = self.tag {
+                if (tag == "reasoning" && self.tail.ends_with(b"</think>"))
+                    || (tag == "tool" && self.tail.ends_with(b"</tool_call>"))
+                {
+                    self.begin(None);
+                }
+                continue;
+            }
             if self.tail.ends_with(b"```") {
                 self.fenced = !self.fenced;
                 self.start = self.fenced;
@@ -667,7 +724,9 @@ impl Segments {
             } else if self.tail.ends_with(b"<tool_call>") {
                 self.tag = Some("tool")
             } else if self.tail.ends_with(b"</think>") || self.tail.ends_with(b"</tool_call>") {
-                self.tag = None;
+                // The opening marker may have been in the prompt.
+                self.begin(None);
+                continue;
             }
             if self.tag.is_some() {
                 continue;
@@ -717,7 +776,7 @@ impl Segments {
                     b"SELECT ",
                 ]
                 .iter()
-                .any(|s| self.tail.starts_with(s))
+                .any(|s| self.tail.trim_ascii_start().starts_with(s))
                 {
                     self.plain_code = true
                 }
@@ -726,7 +785,9 @@ impl Segments {
         self.current()
     }
     pub fn current(&self) -> (&'static str, Option<usize>) {
-        if self.fenced {
+        if let Some(channel) = self.recipient {
+            (channel, None)
+        } else if self.fenced {
             (self.fence_kind.unwrap_or("code"), self.language)
         } else if let Some(tag) = self.tag {
             (tag, None)
@@ -749,6 +810,96 @@ impl Segments {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn framed_tokenizer() -> Tokenizer {
+        crate::tokenizer::test_tokenizer(&[
+            ("<|start|>", true),
+            ("<|message|>", true),
+            ("<|eom|>", true),
+            ("<|eot|>", true),
+        ])
+    }
+    #[test]
+    fn recipient_boundaries_isolate_output_and_language_discovery() {
+        let tok = framed_tokenizer();
+        let mut s = Segments::default();
+        let push = |s: &mut Segments, text: &str| {
+            for id in tok.encode(text, true) {
+                s.feed_token(&tok, id);
+            }
+            s.current()
+        };
+        assert_eq!(
+            push(&mut s, " to=self<|message|>```python\nprint(1)"),
+            ("reasoning", None)
+        );
+        assert_eq!(s.languages, 0);
+        assert_eq!(
+            push(&mut s, "<|eom|><|start|>assistant to=commentary").0,
+            "other"
+        );
+        assert_eq!(push(&mut s, "<|message|>Checking the details.").0, "prose");
+        let name = "x".repeat(512);
+        push(&mut s, &format!("<|eom|><|start|>assistant to={name}"));
+        assert!(s.tail.len() <= SEGMENT_SUFFIX);
+        assert_eq!(push(&mut s, "<|message|>{\"args\":\"```cpp\n").0, "tool");
+        assert_eq!(
+            push(
+                &mut s,
+                "<|eom|><|start|>assistant to=user<|message|>\n {\"id\":1"
+            )
+            .0,
+            "json"
+        );
+        assert_eq!(push(&mut s, "<|eot|>").0, "other");
+        assert_eq!(push(&mut s, " to=user<|message|>\n fn main() {}").0, "code");
+        assert_eq!(push(&mut s, "\n```rust\nfn f() {}"), ("code", Some(0)));
+        for id in tok.encode("<|eom|> to=self<|message|>", false) {
+            s.feed_token(&tok, id);
+        }
+        assert_eq!(s.current(), ("code", Some(0)));
+        push(&mut s, "<|eot|>");
+        assert_eq!(s.languages, 1);
+    }
+    #[test]
+    fn reasoning_and_tools_do_not_inherit_a_requested_output_format() {
+        let mut args = super::super::config::Arguments::default();
+        args.set("--dfusion-file", "labels.dfusion".into()).unwrap();
+        args.set(
+            "--dfusion-threshold",
+            "code=80%,prose=35%,coding=50%".into(),
+        )
+        .unwrap();
+        let c = Curriculum::new(&args.finish().unwrap().unwrap()).unwrap();
+        let tok = framed_tokenizer();
+        let prompt = tok.encode("Write a function in Rust", false);
+        for recipient in ["self", "ns.lookup"] {
+            let reply = tok.encode(
+                &format!(" to={recipient}<|message|>A long piece of text inside a separate channel.<|eom|>"),
+                true,
+            );
+            assert_eq!(
+                c.automatic_labels(&tok, &prompt, &reply, Source::Assistant),
+                0
+            );
+            assert_eq!(
+                c.automatic_labels(&tok, &prompt, &reply, Source::Both),
+                1 << c.group("coding")
+            );
+        }
+        let reply = tok.encode(" to=user<|message|>\n fn greet(who: &str) -> String { format!(\"hello {who}\") }<|eot|>", true);
+        assert_eq!(
+            c.automatic_labels(&tok, &[], &reply, Source::Assistant),
+            1 << c.group("code")
+        );
+        let mut s = Segments::default();
+        assert_eq!(s.feed(b"<think>```rust\nfn f() {}").0, "reasoning");
+        assert_eq!(s.feed(b"</think>\n{\"v\":").0, "json");
+        assert_eq!(s.languages, 0);
+        assert_eq!(
+            Segments::default().feed(b"</think>\n def start():").0,
+            "code"
+        );
+    }
     #[test]
     fn held_out_checks_cannot_supply_the_label_to_the_detector() {
         let mut args = super::super::config::Arguments::default();

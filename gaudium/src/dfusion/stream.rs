@@ -591,7 +591,7 @@ impl Run {
     }
     fn observe_token(&mut self, id: i32) {
         if let Some(o) = &self.observation {
-            self.segment.feed(o.tokenizer.token_bytes(id));
+            self.segment.feed_token(&o.tokenizer, id);
             self.stats.languages = self.segment.languages;
         }
         self.history.push(id as u32);
@@ -662,6 +662,50 @@ mod tests {
         assert_eq!(&seen.proposed[..2], &[3, 3]);
         assert_eq!(seen.languages, 1);
         assert_eq!(ring.len(), ids.len() - 1);
+    }
+    #[test]
+    fn verified_blocks_use_the_current_recipient_unless_explicitly_labelled() {
+        let tok = Arc::new(crate::tokenizer::test_tokenizer(&[
+            ("<|message|>", true),
+            ("<|eom|>", true),
+            ("<|start|>", true),
+        ]));
+        let mut args = Arguments::default();
+        args.set("--dfusion-file", "test.dfusion".into()).unwrap();
+        args.set("--dfusion-threshold", "code=80,reasoning=40,tool=30".into())
+            .unwrap();
+        let course = Arc::new(Curriculum::new(&args.finish().unwrap().unwrap()).unwrap());
+        let code = course.group("code");
+        for explicit in [None, Some(code)] {
+            let (tap, _) = sample();
+            {
+                let mut run = tap.run.as_ref().unwrap().lock().unwrap();
+                let o = run.observation.as_mut().unwrap();
+                o.course = course.clone();
+                o.tokenizer = tok.clone();
+                o.task = code;
+                o.explicit = explicit;
+            }
+            let mut ids = tok.encode(" to=self<|message|>", true);
+            tap.seed_progress(&ids, 0, 0);
+            ids.extend(tok.encode("plan<|eom|><|start|>assistant to=lookup<|message|>", true));
+            tap.seed_progress(&ids, 7, 2);
+            ids.extend(tok.encode(
+                "{}<|eom|><|start|>assistant to=user<|message|>fn f() ",
+                true,
+            ));
+            tap.seed_progress(&ids, 7, 3);
+            ids.extend(tok.encode("{}", true));
+            tap.seed_progress(&ids, 7, 1);
+            let stats = tap.observed();
+            let expected = if explicit.is_some() {
+                [6, 0, 0]
+            } else {
+                [1, 2, 3]
+            };
+            assert_eq!(&stats.accepted[..3], &expected);
+            assert_eq!(stats.proposed.iter().sum::<u32>(), 21);
+        }
     }
     #[test]
     fn correction_is_the_last_teacher_example() {

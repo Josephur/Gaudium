@@ -1079,7 +1079,10 @@ impl Runtime {
             seen.languages |= prompt_languages;
             // If no per-block observer ran, only a confidently assigned
             // request label can receive the aggregate acceptance counts.
-            if (task as usize) < MAX_GOALS && seen.proposed.iter().all(|&v| v == 0) {
+            if (task as usize) < MAX_GOALS
+                && seen.unassigned == 0
+                && seen.proposed.iter().all(|&v| v == 0)
+            {
                 seen.proposed[task as usize] = r.drafted.min(u32::MAX as u64) as u32;
                 seen.accepted[task as usize] = r.draft_accepted.min(u32::MAX as u64) as u32;
             }
