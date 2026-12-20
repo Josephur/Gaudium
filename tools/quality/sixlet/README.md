@@ -123,7 +123,11 @@ includes all prompt and generation steps. The first-token percentiles
 start at lane admission and exclude time waiting for a lane. Per-lane
 decode divides outputs after the first by summed lane decode time.
 Capture executable and weight digests separately. Matching command
-paths alone cannot authenticate those files.
+paths alone cannot authenticate those files. The digest and sampler
+arguments check consistency within the supplied logs. They cannot
+prove what a binary read or how it used the seed. Keep the digest,
+verification, argument line, batch messages and exit in execution
+order. Use the uniform one-panel runner and retain every batch message.
 
 Add `--queue-clock` to bound the median and 95th percentile time to
 the first prediction since the whole batch started. This applies to

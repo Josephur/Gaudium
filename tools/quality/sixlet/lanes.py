@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Compare saved Qwen4 K=0 CLI runs at different lane counts without inference."""
 import argparse
+from ctypes import c_float
 import hashlib
 import heapq
 import json
@@ -17,8 +18,9 @@ from screen import require, valid
 
 
 ROW = re.compile(r"lane=(?P<lane>\d+) " + b2.LANE)
-LAYOUT = re.compile(r"layout ready: lanes=(\d+) \(width=(\d+)\) max_ctx=4096 \(nch=1\) HBM=([\d.]+) GiB ")
-PANEL = re.compile(r"T(\d+) 40-layer Compact-MME DAGs ready ")
+LAYOUT = re.compile(r"layout ready: lanes=(\d+) \(width=(\d+)\) max_ctx=4096 \(nch=1\) HBM=([\d.]+) GiB "
+                    r"\(weights=\d+\.\d+ GiB, kv=\d+\.\d+ GiB, recurrent=\d+\.\d+ GiB, scratch=\d+\.\d+ MiB\)")
+PANEL = re.compile(r"T(\d+) 40-layer Compact-MME DAGs ready \(sections=\d+, free_pages=\d+\)")
 BATCH = "[q4-batch] "
 
 
@@ -37,6 +39,19 @@ def inputs(raw):
     return rows
 
 
+def unsigned(text):
+    require(re.fullmatch(r"\+?[0-9]+", text), "invalid unsigned argument")
+    value = int(text)
+    require(value < 2**64, "unsigned argument overflow")
+    return value
+
+
+def sampler_float(text):
+    require(re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", text),
+            "invalid sampler number")
+    return c_float(float(text)).value
+
+
 def settings(lines, digest):
     commands = [s for s in lines if s.startswith("--q4-direct-batch ")]
     require(len(commands) == 1, "record exactly one batch argument line")
@@ -52,18 +67,25 @@ def settings(lines, digest):
         require(value and (value is True or not value.startswith("--")), f"missing value for {flag}")
         options[flag] = value
     require(required <= options.keys() and options["--max-ctx"] == "4096", "incomplete 4K batch settings")
-    count = int(options.pop("--lanes"))
+    count = unsigned(options.pop("--lanes"))
     require(2 <= count <= 64, "expected 2..64 lanes")
     source = options.pop("--prompts")
     options.pop("--out")
-    require(lines.count(f"{digest}  {source}") == 1 and lines.count(f"{source}: OK") == 1,
+    checksums = [s for s in lines if re.fullmatch(r"[0-9A-Fa-f]{64} [ *]" + re.escape(source), s)]
+    checks = [s for s in lines if s.startswith(f"{source}: ")]
+    require(checksums == [f"{digest}  {source}"] and checks == [f"{source}: OK"],
             "missing or inconsistent input digest")
     statuses = [s.strip() for s in lines if s.lstrip().startswith("Exit status:")]
     require(statuses == ["Exit status: 0"], "missing or failed exit")
-    require(0 <= int(options["--seed"]) < 2**64 and int(options["--max-new"]) > 0 and
-            0 <= int(options.get("--top-k", 0)) <= 248320 and
-            0 < float(options.get("--top-p", 1)) <= 1 and
-            0 <= float(options["--temperature"]) < math.inf, "invalid sampler controls")
+    records = [i for i, line in enumerate(lines) if line.startswith(BATCH)]
+    end = next(i for i, line in enumerate(lines) if line.strip() == statuses[0])
+    require(records and lines.index(checksums[0]) < lines.index(checks[0]) < lines.index(commands[0])
+            < records[0] <= records[-1] < end, "out-of-order input, invocation or exit")
+    unsigned(options["--seed"])
+    unsigned(options.get("--top-k", "0"))
+    t = sampler_float(options["--temperature"])
+    require(unsigned(options["--max-new"]) > 0 and 0 <= sampler_float(options.get("--top-p", "1")) <= 1
+            and 0 <= t < math.inf and (not t or math.isfinite(c_float(1/t).value)), "invalid sampler controls")
     return count, options
 
 
@@ -100,12 +122,16 @@ def measure(raw, log, text, *, queue_clock=False):
         require(repeats.setdefault(signature, response) == response,
                 f"{q['id']}: identical prompt and seed yielded different results")
     records = [line[len(BATCH):] for line in lines if line.startswith(BATCH)]
-    layouts = [LAYOUT.match(v) for v in records if v.startswith("layout ready:")]
-    panels = [PANEL.match(v) for v in records if re.match(r"T\d+", v)]
-    require(len(layouts) == len(panels) == 1 and layouts[0] and panels[0], "expected one K=0 panel")
-    b, w, gib = layouts[0].groups()
+    layout = LAYOUT.fullmatch(records[0])
+    panel = PANEL.fullmatch(records[1]) if len(records) > 1 else None
+    require(layout and panel,
+            "expected a uniform layout and one K=0 panel")
+    i = 3 if len(records) > 2 and re.fullmatch(r"weights uploaded in [0-9]+\.[0-9]+s", records[2]) else 2
+    require(len(records) == i + len(order) + 1 and records[-1].startswith("DONE:") and
+            all(v.startswith("lane=") for v in records[i:-1]), "unexpected or out-of-order batch records")
+    b, w, gib = layout.groups()
     require(int(b) == lanes and lanes <= int(w) and int(w) in (2, 4, 8, 16, 32, 64) and
-            panels[0][1] == w and
+            panel[1] == w and
             0 < float(gib) <= 93, "unexpected batch shape or footprint")
     totals = [b2.parse(b2.K0_DONE, v) for v in records if v.startswith("DONE:")]
     timings = [b2.parse(ROW, v) for v in records if v.startswith("lane=")]

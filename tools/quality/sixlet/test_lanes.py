@@ -24,7 +24,8 @@ def example(b):
     lines = [f"{DIGEST}  requests.jsonl", "requests.jsonl: OK",
              f"--q4-direct-batch --model q4 --kernels k --lanes {b} --max-ctx 4096 --max-new 4 "
              "--seed 8842 --temperature 0.7 --top-k 32 --top-p .9 --prompts requests.jsonl --out answers.jsonl",
-             f"{lanes.BATCH}layout ready: lanes={b} (width={b}) max_ctx=4096 (nch=1) HBM=66.00 GiB (weights=65)",
+             f"{lanes.BATCH}layout ready: lanes={b} (width={b}) max_ctx=4096 (nch=1) HBM=66.00 GiB "
+             "(weights=65.00 GiB, kv=0.25 GiB, recurrent=0.50 GiB, scratch=256.0 MiB)",
              f"{lanes.BATCH}T{b} 40-layer Compact-MME DAGs ready (sections=1, free_pages=10)"]
     answers = []
     for slot, index in order:
@@ -117,6 +118,31 @@ class Lanes(unittest.TestCase):
         d = lanes.lane_clock.bounds(order, rows, 10)
         self.assertEqual(d["batch_first_p50_ms"], d["batch_first_p95_ms"])
         self.assertEqual(d["batch_first_p50_ms"], [7.9995, 10.05])
+
+    def test_invocation_and_batch_record_order(self):
+        log, out = example(4)
+        lines = log.splitlines()
+        digest, checked, command, layout, panel, *rest = lines
+        answer_rows, done, status = rest[:-2], rest[-2], rest[-1]
+        wrong = "0"*64 + "  requests.jsonl"
+        solo = panel.replace("T4 ", "solo lane-0 T4 ")
+        for bad in [lines[2:] + lines[:2], [wrong] + lines, [wrong.replace("  ", " *")] + lines,
+                    lines + ["requests.jsonl: FAILED"], [checked, digest] + lines[2:],
+                    [digest, checked, layout, command, panel] + rest,
+                    lines[:5] + [solo] + rest, lines[:4] + [panel + " extra"] + rest,
+                    lines[:3] + [layout + " mixed_slot_ctxs=[4096]"] + lines[4:],
+                    lines[:5] + [done] + answer_rows + [status], lines[:-2] + [status, done]]:
+            with self.subTest(lines=bad), self.assertRaises(ValueError):
+                lanes.measure(PROMPTS, "\n".join(bad), out, queue_clock=True)
+
+    def test_sampler_argument_ranges(self):
+        log, out = example(4)
+        lanes.measure(PROMPTS, log.replace("--top-p .9", "--top-p 0"), out)
+        for old, new in [("8842", "8_842"), ("8842", str(2**64)), ("0.7", "1e40"),
+                         ("0.7", "1e-40"), ("0.7", ".5_7"), ("--max-new 4", "--max-new 0"),
+                         ("--top-p .9", "--top-p 1.1"), ("--top-k 32", "--top-k -1")]:
+            with self.subTest(new=new), self.assertRaises(ValueError):
+                lanes.measure(PROMPTS, log.replace(old, new), out)
 
     def test_context_and_eos(self):
         q = [dict(id="full", prompt_ids=[1]*4096, max_new=8)]
