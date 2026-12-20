@@ -89,6 +89,35 @@ class Lanes(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "identical prompt"):
             lanes.measure(raw, log.replace(DIGEST, hashlib.sha256(raw).hexdigest()), jsonl(answers))
 
+    def test_batch_clock(self):
+        two, four = lanes.compare(PROMPTS, [example(2), example(4)], queue_clock=True)["runs"]
+        # At 10 ms/step the predictions occur on steps 2, 3, 4 and 5 vs 1, 1, 2 and 3.
+        # Admission timestamps alone do not determine the queue wait.
+        self.assertEqual(two["admitted_p50_ms"], four["admitted_p50_ms"])
+        self.assertEqual(two["batch_first_p50_ms"], [34.99925, 35.05075])
+        self.assertEqual(two["batch_first_p95_ms"], [49.9985, 50.05])
+        self.assertEqual(four["batch_first_p50_ms"], [14.9995, 20.05125])
+        self.assertEqual(four["batch_first_p95_ms"], [29.9995, 30.0505])
+        log, text = example(2)
+        for malformed in (log.replace("10.000 ", "10.00 "), log.replace("50.0ms", "50ms")):
+            with self.assertRaisesRegex(ValueError, "timer precision"):
+                lanes.measure(PROMPTS, malformed, text, queue_clock=True)
+
+    def test_impossible_timestamps(self):
+        # Both prompts predict on the same step. The later admission cannot
+        # have a larger elapsed time to the shared timestamp.
+        order = [(1, 0, "x"), (1, 1, "y")]
+        rows = [dict(lane=i, prompt=1, generated=1, decode_ms=0, ttft_ms=t)
+                for i, t in enumerate((5, 7))]
+        with self.assertRaisesRegex(ValueError, "inconsistent lane clocks"):
+            lanes.lane_clock.bounds(order, rows, 10)
+        rows[0]["ttft_ms"] = 8
+        with self.assertRaisesRegex(ValueError, "exceed batch wall"):
+            lanes.lane_clock.bounds(order, rows, 6)
+        d = lanes.lane_clock.bounds(order, rows, 10)
+        self.assertEqual(d["batch_first_p50_ms"], d["batch_first_p95_ms"])
+        self.assertEqual(d["batch_first_p50_ms"], [7.9995, 10.05])
+
     def test_context_and_eos(self):
         q = [dict(id="full", prompt_ids=[1]*4096, max_new=8)]
         y = {"full": dict(generated_ids=[248044], stopped_by_eos=False)}

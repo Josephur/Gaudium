@@ -12,6 +12,7 @@ import statistics
 import sys
 
 import b2
+import lane_clock
 from screen import require, valid
 
 
@@ -85,7 +86,7 @@ def replay(requests, outputs, lanes, no_eos):
     return sorted(pending)
 
 
-def measure(raw, log, text):
+def measure(raw, log, text, *, queue_clock=False):
     requests = inputs(raw)
     answers = b2.answers(requests, text)
     lines = log.splitlines()
@@ -133,15 +134,21 @@ def measure(raw, log, text):
                  wall_ms=wall, output_tps=1000*generated/wall,
                  admitted_p50_ms=statistics.median(ttft), admitted_p95_ms=ttft[math.ceil(.95*n)-1],
                  lane_decode_tps=1000*(generated-n)/dec if generated > n else None)
+    if queue_clock:
+        require(all(re.search(r"\b" + k + r"=\d+\.\d{3} ", v)
+                    for v in records if v.startswith("lane=") for k in ("ttft_ms", "decode_ms"))
+                and all(re.search(r" wall=\d+\.\dms ", v) for v in records if v.startswith("DONE:")),
+                "unexpected timer precision")
+        stats.update(lane_clock.bounds(order, timings, wall))
     return config, answers, stats
 
 
-def compare(raw, runs):
+def compare(raw, runs, *, queue_clock=False):
     require(len(runs) >= 2, "provide at least two runs")
     baseline = None
     stats = []
     for log, answers in runs:
-        config, results, row = measure(raw, log, answers)
+        config, results, row = measure(raw, log, answers, queue_clock=queue_clock)
         if baseline is None:
             baseline = config, results
         else:
@@ -157,10 +164,12 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--prompts", required=True, type=Path)
     p.add_argument("--run", action="append", nargs=2, type=Path, metavar=("LOG", "ANSWERS"), required=True)
+    p.add_argument("--queue-clock", action="store_true", help="bound time to first prediction since batch start")
     args = p.parse_args()
     try:
         report = compare(args.prompts.read_bytes(),
-                         [(a.read_text(encoding="utf-8"), b.read_text(encoding="utf-8")) for a, b in args.run])
+                         [(a.read_text(encoding="utf-8"), b.read_text(encoding="utf-8")) for a, b in args.run],
+                         queue_clock=args.queue_clock)
     except (OSError, ValueError) as e:
         sys.exit(str(e))
     print(json.dumps(report, indent=2, allow_nan=False))

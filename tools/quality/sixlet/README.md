@@ -124,3 +124,20 @@ start at lane admission and exclude time waiting for a lane. Per-lane
 decode divides outputs after the first by summed lane decode time.
 Capture executable and weight digests separately. Matching command
 paths alone cannot authenticate those files.
+
+Add `--queue-clock` to bound the median and 95th percentile time to
+the first prediction since the whole batch started. This applies to
+the closed FIFO runner with one input per active lane per step.
+The batch clock begins after model loading and prompt parsing. A
+request waits for a vacant lane before its own TTFT clock starts.
+Neither clock includes delivery over HTTP.
+
+For each step, admissions in lane order precede one shared prediction
+timestamp. Completions in lane order precede the next admissions.
+The checker constrains this sequence using the printed admission-to-first
+and first-to-completion durations (±0.0005 ms each) and the batch
+duration (±0.05 ms). It propagates lower bounds forward from batch start
+and backward from batch end. The two endpoints for each percentile
+are timing bounds for that one run. The median averages the middle pair
+for an even count and p95 uses nearest rank. A contradiction fails the
+check. Use original logs with the printed precision intact.
