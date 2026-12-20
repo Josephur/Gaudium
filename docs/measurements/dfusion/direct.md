@@ -66,6 +66,9 @@ draft acceptance on the exam. A request can match K=0 perfectly even when
 almost all proposals are rejected. The example counts include DSpine misses.
 The 90% code and 25% prose goals are inputs to the promotion and settling
 policy. None of these short runs established that both goals were met.
+These initial seed tests used fixed blocks and 96-token background cases.
+The current seeds can skip unfamiliar continuations. Muse Glimmer now has
+a longer allowance for reasoning. Both changes affect validation.
 
 The Qwen3.8 BF16 seed passed the test setting of 1.0× on both categories
 (1.154× on code and 1.004× on prose) and was promoted at rank 8. The small
@@ -207,6 +210,7 @@ four held-out prompts. The last column includes device reservations.
 | Qwen3.8 BF16 | 47.40% | 56 | 37.53 | 1,492 | 41.64 | 210.48 | 203.02 | 25.21 | 5.306 | 155 / 252 | 52.33 |
 | Qwen3.8 FP8 | 50.34% | 56 | 28.19 | 1,987 | 66.86 | 335.62 | 321.06 | 16.26 | 5.457 | 156 / 245 | 29.84 |
 | Qwen4 BF16 | 65.76% | 67 | 63.62 | 1,053 | 147.71 | 347.28 | 312.50 | 11.22 | 3.898 | 142 / 252 | 78.28 |
+| Muse Glimmer BF16 | 63.22% | 194 | 177.86 | 1,091 | 35.18 | 161.76 | 141.23 | 31.91 | 5.162 | 155 / 270 | 67.01 |
 
 The Qwen seeds each trained on 570 examples in six synthetic lessons.
 The first evaluation finished after 25.70 seconds of total background
@@ -214,6 +218,36 @@ generation for Qwen3.8 BF16, 16.02 seconds for Qwen3.8 FP8 and 8.35
 seconds for Qwen4 BF16. Each detector matched all four exam labels.
 Offline inspection of the Qwen3.8 BF16 seed confirmed a fixed rank of
 eight and 8,864 trainable coefficients.
+
+Muse Glimmer used low reasoning effort and up to 256 tokens per lesson
+and exam case. The checkpoint contained 765 examples after three lessons
+and the first trial. These took 58.47 seconds of background generation.
+The training interval was 512 examples for all four seeds. Each lesson
+can supply more examples than the remaining interval. The learner resumes
+with those examples after validation.
+
+### Checking what the detector saw
+
+In the original 96-token Muse Glimmer exam, the four JSON replies spent
+66 to 71 tokens on reasoning and nine on message framing. Only 16 to 21
+tokens described the requested records. The detector left all four
+unassigned. The updated detector excludes framing and unselected reasoning
+from the content vote. With 256 tokens for the same questions, 176 to 181
+tokens went to the answer. The detector matched all four labels. The
+acceptance scores use the supplied exam categories throughout. These
+cases measure a narrow, repeated format.
+
+For a separate check we sent all six [code and prose prompts](direct-exam.tsv)
+to K=0 at low effort. At 96 tokens, one code and one prose reply ended
+before producing any visible answer. At 256, all six produced visible
+content. The two previously empty answers contained 71 and 43 visible
+tokens respectively. A visible answer can still be incomplete.
+
+We also reopened copies of the original 96-token checkpoints without
+loading the target. Each exported head matched its own 297,734-byte export
+from before the restart, byte for byte. Rank and training counts stayed
+fixed. The three Qwen seeds kept their validation scores. Muse Glimmer cleared
+its old score because the new exam allows longer replies.
 
 ### Reusing the same trained head on unfamiliar replies
 
