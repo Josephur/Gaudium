@@ -164,6 +164,12 @@ workload. Authentication can use `--api-key-env KEY_NAME`.
 The check reports visible characters separately because a short answer
 budget can expire before a reasoning model emits any visible text.
 
+The check also reports pending examples and the increase in the server's
+drop counter. Add `--require-no-drops` to fail on any new loss, even if
+training advanced and all replies matched. Run this on a private server
+because the counter covers all traffic. Pair it with `--wait-steps` to
+verify progress. An inactive learner can have zero drops.
+
 To check streaming and request controls on all five generation APIs, use
 a private server with idle or passive learning, `--dfusion-source assistant`
 and no other traffic. This check can train the file. It uses short
@@ -188,7 +194,8 @@ with `--prefix-cache 0` and `--dfusion-modes passive`. Keep other requests
 off the server during the comparison.
 
 ```sh
-python3 tools/quality/check_dfusion.py --base "$SERVER" --pairs 8 --max-tokens 192
+python3 tools/quality/check_dfusion.py --base "$SERVER" --pairs 8 --max-tokens 192 \
+  --wait-steps 60 --require-no-drops
 ```
 
 For each task the tool checks K=0, bypass and enabled replies, then times
@@ -407,7 +414,11 @@ The engine keeps the serving head fixed for a whole request. A bounded host work
 updates a separate copy with a clipped, sparse optimizer. The verifier supplies the
 confirmed prefix and the correct next token. Guesses after a wrong predecessor
 are discarded. A full queue evicts the oldest sample and a busy queue can drop an
-incoming sample. The foreground never waits for space.
+incoming sample. The foreground never waits for space. When a K=0 reply arrives
+all at once, the seed stages at most 64 examples at a time and wakes the learner
+after at most 4,096 tokens or one queue capacity, whichever is smaller. This
+keeps a sleeping learner from competing for the queue midway through most replies.
+Check `buffer` for pending examples and `dropped` for lost ones.
 
 The worker sleeps when it has no work. Pausing, disabling, freezing or reaching a
 settled or limited state discards the examples still in the queue and releases its

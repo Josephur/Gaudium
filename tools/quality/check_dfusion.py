@@ -154,6 +154,16 @@ def compare_ids(reference, ids, name, mode):
         raise ValueError(f"{name} {mode} diverged from target at token index {first}")
 
 
+def check_buffer(start, end, args):
+    """Measure new losses independently of progress or proposal acceptance."""
+    before, after = start["dropped"], end["dropped"]
+    require(type(before) is int and type(after) is int and 0 <= before <= after,
+            "invalid or reset DFusion drop counter")
+    print(f"Training queue has {end['buffer']} pending examples, {after - before} dropped during check.")
+    if getattr(args, "require_no_drops", False):
+        require(after == before, f"DFusion dropped {after - before} training examples")
+
+
 def api_requests(limit):
     text = "Write an eight-line Rust function to print every third digit of pi."
     chat = dict(messages=[dict(role="user", content=text)], max_tokens=limit)
@@ -234,7 +244,7 @@ def check_apis(call, args, status, model, start):
         print(f"{path} matched {len(reference)} tokens, rejected invalid controls{progress}", flush=True)
     if args.require_proposals:
         require(total > 0, "enabled requests made no proposals")
-    current()
+    check_buffer(start, current(), args)
 
 
 def check(call, args):
@@ -319,6 +329,7 @@ def check(call, args):
             break
         require(time.monotonic() < deadline, "no training progress before the deadline")
         time.sleep(0.5)
+    check_buffer(start, end, args)
     result = "Retrieval passed." if args.retrieval else "Token IDs matched."
     if args.retrieval and args.compare_k0:
         result += " Token IDs matched."
@@ -349,6 +360,8 @@ def main():
     parser.add_argument("--wait-steps", type=float, default=0,
                         help="require training progress within this many seconds, per endpoint for --apis")
     parser.add_argument("--require-proposals", action="store_true")
+    parser.add_argument("--require-no-drops", action="store_true",
+                        help="fail if the server drops training examples during the check")
     args = parser.parse_args()
     if args.apis and (args.image or args.records or args.effort):
         parser.error("--apis uses short text requests with each API's default template")

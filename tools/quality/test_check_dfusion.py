@@ -25,7 +25,8 @@ class DFusionCheck(unittest.TestCase):
     def call(self, path, body=None):
         if path == "/gaudium/dfusion":
             self.assertIsNone(body)
-            state = dict(steps=len(self.requests), active_rank=0, teacher_only=self.teacher,
+            state = dict(steps=len(self.requests), buffer=0, dropped=0,
+                         active_rank=0, teacher_only=self.teacher,
                          backend="seed", trials=0, goals=[dict(category="code")], error=None)
             return dict(enabled=True, model="demo", state=state)
         self.assertEqual(path, "/v1/chat/completions")
@@ -65,6 +66,22 @@ class DFusionCheck(unittest.TestCase):
         self.change = 6
         with self.assertRaisesRegex(ValueError, "prose enabled.*index 1"):
             self.run_check()
+
+    def test_passive_progress_cannot_hide_dropped_training_examples(self):
+        self.args.wait_steps = 1
+        self.args.pairs = 2
+        def serve(path, body=None):
+            reply = self.call(path, body)
+            if body is None:
+                reply["state"]["dropped"] = 9 + (64 if self.requests else 0)
+            return reply
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            check(serve, self.args)
+        self.assertIn("64 dropped during check", log.getvalue())
+        self.requests.clear()
+        self.args.require_no_drops = True
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "dropped 64"):
+            check(serve, self.args)
 
     def test_record_schema_checks_sampling_without_labelling_the_image_as_json(self):
         self.args.records = True
@@ -179,7 +196,7 @@ class StreamingControls(unittest.TestCase):
                                     require_proposals=False)
         self.state = dict(backend="seed", teacher_only=False, steps=0,
                           active_rank=0, error=None, goals=[dict(category="code")],
-                          buffer=0, modes="idle", source="assistant", read_only=False, lock="open")
+                          buffer=0, dropped=0, modes="idle", source="assistant", read_only=False, lock="open")
         self.queries = []
         self.invalid = 0
         self.wrong_ids = False
@@ -234,6 +251,18 @@ class StreamingControls(unittest.TestCase):
         self.wrong_ids = True
         with self.assertRaisesRegex(ValueError, "bypass diverged.*index 1"):
             self.run_check()
+
+    def test_streaming_checks_count_only_new_drops(self):
+        self.args.require_no_drops = True
+        self.state["dropped"] = 23
+        self.run_check()
+        self.queries.clear()
+        def serve(path, body=None):
+            if body and body.get("gaudium_dfusion") is True:
+                self.state["dropped"] += 1
+            return self.call(path, body)
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "dropped 5"):
+            check(serve, self.args)
 
     def test_progress_needs_consent_and_synthetic_mode_still_allows_parity(self):
         self.state["source"] = "synthetic"

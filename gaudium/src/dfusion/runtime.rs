@@ -2082,6 +2082,35 @@ mod tests {
         assert_eq!(sh.ring.dropped.load(Ordering::Acquire), 0);
     }
     #[test]
+    fn passive_worker_receives_multi_chunk_seed_replies_in_full() {
+        let lab = Lab::new();
+        let mut options = lab.options("passive");
+        options.idle_after = Duration::ZERO;
+        let rt = lab.runtime(options);
+        let sh = &rt.shared;
+        // First let the worker start and consume a single block. Each
+        // subsequent reply wakes it from an empty queue.
+        let mut expected = 0;
+        for n in std::iter::once(9).chain([192; 18]) {
+            let tap = Tap::new(
+                None,
+                Some(rt.observation(0, None, true)),
+                0,
+                History::default(),
+            );
+            tap.seed_labels(&[17; 192][..n]);
+            expected += (n - 1) as u64;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while sh.progress.lock().unwrap().state.steps != expected {
+                assert_eq!(sh.ring.dropped.load(Ordering::Acquire), 0);
+                assert!(Instant::now() < deadline, "worker did not reach {expected}");
+                thread::park_timeout(Duration::from_millis(1));
+            }
+            assert_eq!(sh.ring.len(), 0);
+        }
+        assert_eq!(sh.ring.dropped.load(Ordering::Acquire), 0);
+    }
+    #[test]
     fn server_shutdown_finishes_the_last_idle_reply_before_the_quiet_period() {
         for teacher_only in [false, true] {
             let lab = Lab::new();

@@ -78,14 +78,17 @@ impl Ring {
     pub fn register_consumer(&self) {
         let _ = self.consumer.set(std::thread::current());
     }
-    fn push(&self, samples: &[Example], epoch: u64) {
+    /// Return the empty-to-ready edge. The producer notifies the learner
+    /// after publishing the rest of this bounded group.
+    #[must_use]
+    fn push(&self, samples: &[Example], epoch: u64) -> bool {
         if samples.is_empty() || !self.enabled.load(Ordering::Acquire) {
-            return;
+            return false;
         }
         if let Ok(mut queue) = self.items.try_lock() {
             if !self.enabled.load(Ordering::Relaxed) || self.epoch.load(Ordering::Acquire) != epoch
             {
-                return;
+                return false;
             }
             let wake = queue.is_empty();
             for &sample in samples {
@@ -96,17 +99,11 @@ impl Ring {
                 queue.push_back(sample);
             }
             self.queued.store(queue.len(), Ordering::Release);
-            drop(queue);
-            // A queued notification survives a race with park(). The
-            // worker rechecks its duty deadline after every wake.
-            if wake {
-                if let Some(consumer) = self.consumer.get() {
-                    consumer.unpark();
-                }
-            }
+            wake
         } else {
             self.dropped
                 .fetch_add(samples.len() as u64, Ordering::Relaxed);
+            false
         }
     }
     pub fn pop(&self, limit: usize) -> Vec<Example> {
@@ -350,29 +347,39 @@ impl Tap {
     pub(crate) fn seed_progress(&self, ids: &[i32], proposed: usize, accepted: usize) {
         let Some(cell) = &self.run else { return };
         let mut run = cell.lock().unwrap();
-        if run.observation.is_none() || ids.len() <= run.observed_tokens {
+        let Some(o) = &run.observation else { return };
+        if ids.len() <= run.observed_tokens {
             return;
         }
+        let collect = o.collect;
+        let burst = o.ring.capacity.min(4096);
         run.count(proposed, accepted);
-        let collect = run.observation.as_ref().is_some_and(|o| o.collect);
         run.pending.clear();
-        // Never allocate a completion-sized batch. A short host completion
-        // is published in one operation, as is a single verification block.
-        for chunk in ids[run.observed_tokens..].chunks(64) {
-            for &token in chunk {
-                if collect && !run.history.ids().is_empty() {
-                    let sample = Example {
-                        history: run.history,
-                        row: Row::default(),
-                        target: token as u32,
-                        position: 0,
-                        group: run.group(),
-                    };
-                    run.pending.push(sample);
+        // A K=0 reply can arrive all at once. Waking after the first
+        // chunk makes the consumer compete with the remaining try_locks.
+        // TODO(rusty-bends-overhaul): stage at most 64 labels and notify
+        // on any ready edge within min(capacity, 4096) input tokens.
+        for group in ids[run.observed_tokens..].chunks(burst) {
+            let mut wake = false;
+            for chunk in group.chunks(64) {
+                for &token in chunk {
+                    if collect && !run.history.ids().is_empty() {
+                        let sample = Example {
+                            history: run.history,
+                            row: Row::default(),
+                            target: token as u32,
+                            position: 0,
+                            group: run.group(),
+                        };
+                        run.pending.push(sample);
+                    }
+                    run.observe_token(token);
                 }
-                run.observe_token(token);
+                wake |= run.publish();
             }
-            run.publish();
+            if wake {
+                run.wake();
+            }
         }
         run.observed_tokens = ids.len();
     }
@@ -554,16 +561,30 @@ impl Tap {
             }
             run.observe_token(id);
         }
-        run.publish();
+        if run.publish() {
+            run.wake();
+        }
     }
 }
 impl Run {
-    fn publish(&mut self) {
-        if !self.pending.is_empty() {
-            if let Some(o) = &self.observation {
-                o.ring.push(&self.pending, self.epoch);
-            }
-            self.pending.clear();
+    #[must_use]
+    fn publish(&mut self) -> bool {
+        let wake = self
+            .observation
+            .as_ref()
+            .is_some_and(|o| o.ring.push(&self.pending, self.epoch));
+        self.pending.clear();
+        wake
+    }
+    fn wake(&self) {
+        // The notification survives a race with park(). The worker
+        // rechecks its duty deadline after every wake.
+        if let Some(consumer) = self
+            .observation
+            .as_ref()
+            .and_then(|o| o.ring.consumer.get())
+        {
+            consumer.unpark();
         }
     }
     fn count(&mut self, drafted: usize, accepted: usize) {
@@ -604,7 +625,10 @@ mod tests {
     use crate::dfusion::{Arguments, Backend};
 
     fn sample() -> (Tap, Arc<Ring>) {
-        let ring = Arc::new(Ring::new(10_000).unwrap());
+        sample_with_bytes(10_000)
+    }
+    fn sample_with_bytes(bytes: usize) -> (Tap, Arc<Ring>) {
+        let ring = Arc::new(Ring::new(bytes).unwrap());
         ring.set_enabled(true).unwrap();
         let mut a = Arguments::default();
         a.set("--dfusion-file", "test.dfusion".into()).unwrap();
@@ -873,6 +897,31 @@ mod tests {
         assert_eq!(ring.len(), 0);
     }
     #[test]
+    fn long_seed_tail_keeps_each_history_and_skips_already_verified_tokens() {
+        let ids = (0..4291).map(|i| 32 + i % 80).collect::<Vec<i32>>();
+        let (tap, ring) = sample_with_bytes(ids.len() * std::mem::size_of::<Example>());
+        tap.seed_progress(&ids[..3], 2, 1);
+        tap.seed_labels(&ids);
+        tap.seed_labels(&ids);
+        let labels = ring.pop(ids.len());
+        assert_eq!(labels.len(), ids.len() - 1);
+        for (pair, label) in ids.windows(2).zip(labels) {
+            assert_eq!(label.history.ids().last(), Some(&(pair[0] as u32)));
+            assert_eq!(label.target, pair[1] as u32);
+        }
+        assert_eq!(ring.dropped.load(Ordering::Acquire), 0);
+    }
+    #[test]
+    fn busy_queue_never_blocks_the_producer_or_replays_lost_chunks() {
+        let (tap, ring) = sample();
+        let busy = ring.items.lock().unwrap();
+        tap.seed_labels(&[1; 192]);
+        drop(busy);
+        assert_eq!(ring.dropped.load(Ordering::Acquire), 191);
+        tap.seed_labels(&[1; 193]);
+        assert_eq!(ring.len(), 1);
+    }
+    #[test]
     fn bounded_queue_drops_oldest_and_ignores_pushes_after_pause() {
         let ring = Ring::new(2 * std::mem::size_of::<Example>()).unwrap();
         let push = |target| {
@@ -887,11 +936,11 @@ mod tests {
                 0,
             )
         };
-        push(0);
+        assert!(!push(0));
         assert_eq!(ring.len(), 0);
         ring.set_enabled(true).unwrap();
         for i in 1..=3 {
-            push(i)
+            assert_eq!(push(i), i == 1);
         }
         assert_eq!(ring.dropped.load(Ordering::Acquire), 1);
         assert_eq!(ring.pop(1)[0].target, 2);
@@ -899,7 +948,7 @@ mod tests {
         assert_eq!(ring.items.lock().unwrap().capacity(), 0);
         ring.set_enabled(true).unwrap();
         assert!(ring.items.lock().unwrap().capacity() >= 2);
-        push(4); // stale epoch, even after reactivation
+        assert!(!push(4)); // stale epoch, even after reactivation
         assert_eq!(ring.len(), 0);
     }
 }
