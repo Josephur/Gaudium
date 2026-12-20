@@ -9,6 +9,8 @@ own memory plan. The target verifier determined the output in every run.
 
 See the [Direct model checks](direct.md) for Qwen3.8, Qwen4 and Muse Glimmer,
 including target-only startup, checkpoint compatibility and vision.
+The [Direct passive measurements](passive.md) compare reply times with and
+without learning on all eight profiles and check the five streaming APIs.
 
 ## Passive learning on Direct DSpine
 

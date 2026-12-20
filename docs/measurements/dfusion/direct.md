@@ -4,6 +4,10 @@ The test for a working integration has three parts. The target must still
 choose the same tokens. Training must advance and survive a restart. A learned
 head must pass evaluation before the engine can use its proposals.
 
+See the [passive learning measurements](passive.md) for paired reply
+times, acceptance, throughput and the five streaming API checks on each
+profile. They also cover a pause and resume while a request is waiting.
+
 ## Startup and checkpoint compatibility
 
 With `--lazy`, one server configuration registered all three families. Each

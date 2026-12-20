@@ -4,9 +4,10 @@ DFusion learns which tokens to propose while the target model continues to verif
 token. It is opt-in. Supplying `--dfusion-file` creates or resumes one private checkpoint
 for one selected generation model. All categories share one head.
 
-See the [one-card measurements](measurements/dfusion/README.md) for passive overhead,
-how the promotion checks handled DSpine and DFlash2, and a seed trained on a fixed
-JSON schema.
+See [passive learning on Direct](measurements/dfusion/passive.md) for measured
+overhead on each target with and without a drafter. The
+[one-card measurements](measurements/dfusion/README.md) cover promotion
+checks for DSpine and DFlash2 and a seed trained on a fixed JSON schema.
 
 ## Choose a starting point
 
