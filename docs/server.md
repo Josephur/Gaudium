@@ -278,6 +278,11 @@ state. `POST /gaudium/dfusion` accepts owner controls. Both follow the usual API
 Changing state requires a configured key or a loopback connection. Browser controls must
 use the same origin. See [DFusion controls](dfusion.md#control-a-running-server) for examples.
 
+Both `gaudium_dfusion` and `gaudium_dfusion_category` apply to chat,
+Messages, Responses, text completions and native `/completion` requests.
+Omit the category when setting `gaudium_dfusion` to `false`. Request
+settings only apply to that request.
+
 On Direct, a seed starts at K=0 until it passes validation. The base
 drafter can run immediately when one is supplied. A batch session with
 `teacher_only: true` trains a seed at K=0. Resume the same checkpoint

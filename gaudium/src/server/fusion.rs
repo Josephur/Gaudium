@@ -6,6 +6,22 @@ use super::{
 use crate::{dfusion::Runtime, json};
 use std::sync::atomic::Ordering;
 
+pub(super) const ENABLE_FIELD: &str = "gaudium_dfusion";
+pub(super) const CATEGORY_FIELD: &str = "gaudium_dfusion_category";
+
+/// Preserve the caller's opt-out and category on every round. Even an
+/// invalid value must reach the same check as a native chat request.
+pub(super) fn forward_controls(
+    body: &json::JsonValue,
+    chat: &mut Vec<(&str, json::JsonValue)>,
+) {
+    for name in [ENABLE_FIELD, CATEGORY_FIELD] {
+        if let Some(value) = body.get(name) {
+            chat.push((name, value.clone()));
+        }
+    }
+}
+
 pub(super) fn selected(cfg: &ServerConfig, id: &str) -> bool {
     cfg.dfusion.as_ref().is_some_and(|o| {
         o.model
@@ -90,7 +106,7 @@ impl AppState {
         // A Direct owner can verify the reply without ever replaying the
         // image placeholders or retaining any part of the media prompt.
         let text_only = media && !self.is_direct(idx);
-        let runtime = match val.get("gaudium_dfusion") {
+        let runtime = match val.get(ENABLE_FIELD) {
             Some(v) if v.as_bool() == Some(false) => None,
             Some(v) if v.as_bool() != Some(true) || self.fusion_for(idx).is_none() => {
                 return Err("gaudium_dfusion needs a boolean and a configured model");
@@ -99,7 +115,7 @@ impl AppState {
             None if text_only => None,
             _ => self.fusion_for(idx),
         };
-        let category = match val.get("gaudium_dfusion_category") {
+        let category = match val.get(CATEGORY_FIELD) {
             None => None,
             Some(value) => Some(
                 value

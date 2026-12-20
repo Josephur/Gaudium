@@ -91,6 +91,8 @@ const FIELDS: &[Field] = &[
     applied("coupled"),
     applied("draft_trunc"),
     applied("gaudium_method"),
+    applied(super::fusion::ENABLE_FIELD),
+    applied(super::fusion::CATEGORY_FIELD),
     applied("gaudium_a2ui"),
     applied("gaudium_insight"),
     applied("gaudium_steer"),

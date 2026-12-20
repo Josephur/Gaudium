@@ -1187,6 +1187,7 @@ pub fn translate_with(body: &JsonValue, known: &[JsonValue]) -> R<Translated> {
             }
         }
     }
+    super::fusion::forward_controls(body, &mut chat);
     Ok(Translated {
         chat: obj(chat),
         show_thinking,

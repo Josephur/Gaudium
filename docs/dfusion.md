@@ -265,9 +265,13 @@ tokens train the host suffix predictor directly. Mode controls cannot grant addi
 source permissions. Assistant responses may quote prior context even with prompt
 learning off. Prefer synthetic-only learning on a shared server.
 
-A client can set `"gaudium_dfusion": false` on a chat request to skip collection and
-the learned head, or `"gaudium_method": "0"` to request target-only generation.
+A client can set `"gaudium_dfusion": false` to skip collection and the learned
+head for one request. An existing drafter can still run. To use the target alone,
+send `"gaudium_method": "0"`. These controls work on `/v1/chat/completions`,
+`/v1/messages`, `/v1/responses`, `/v1/completions` and `/completion`.
 An explicit `"gaudium_dfusion_category": "code"` must match a configured goal.
+Leave the category out when opting out. A conflicting category or a non-boolean
+`gaudium_dfusion` returns HTTP 400 before generation.
 For a Direct media request these settings govern the verified text reply only.
 An explicit label can classify it without inspecting the prompt. Other runtimes
 continue to bypass media requests and reject explicit enrollment of media.

@@ -565,8 +565,7 @@ fn harness_with(
     }
 }
 
-#[test]
-fn dfusion_api_respects_admin_gate_labels_and_slot_ownership() {
+fn dfusion_harness() -> (Harness, std::path::PathBuf) {
     let mut h = harness();
     let path = "/gaudium/dfusion";
     assert_eq!(h.get(path), (200, r#"{"enabled":false}"#.into()));
@@ -607,6 +606,60 @@ fn dfusion_api_respects_admin_gate_labels_and_slot_ownership() {
     s.models[0].dir = dir.clone();
     s.cfg.vision = false;
     s.dfusion = fusion::open(&s.cfg, &s.models, None).unwrap();
+    (h, dir)
+}
+
+#[test]
+fn dfusion_request_controls_survive_every_generation_api() {
+    let (h, dir) = dfusion_harness();
+    let state = || {
+        let status = crate::json::parse_json(&h.get("/gaudium/dfusion").1).unwrap();
+        let s = status.get("state").unwrap();
+        let count = |k| s.get(k).unwrap().as_u64().unwrap();
+        (count("steps"), count("buffer"))
+    };
+    let chat = r#""max_tokens":80,"messages":[{"role":"user","content":"Hi"}]"#;
+    for (path, fields) in [
+        ("/v1/chat/completions", chat),
+        ("/v1/messages", chat),
+        ("/v1/responses", r#""input":"Hi","max_output_tokens":80"#),
+        ("/v1/completions", r#""prompt":"Hi","max_tokens":80"#),
+        ("/completion", r#""prompt":"Hi","n_predict":80"#),
+    ] {
+        let send = |controls: &str| h.post(path, &format!("{{{fields},{controls}}}"));
+        for invalid in [
+            r#""gaudium_dfusion_category":"absent""#,
+            r#""gaudium_dfusion":null"#,
+            r#""gaudium_dfusion":false,"gaudium_dfusion_category":"code""#,
+        ] {
+            let (code, reply) = send(invalid);
+            assert_eq!(code, 400, "{path} {invalid}: {reply}");
+        }
+        let (steps, pending) = state();
+        assert_eq!(pending, 0);
+        h.script("This reply must stay out of training.");
+        let (code, reply) = send(r#""gaudium_dfusion":false"#);
+        assert_eq!(code, 200, "{path}: {reply}");
+        assert!(!reply.contains("gaudium_dfusion"), "{path}: {reply}");
+        assert_eq!(state(), (steps, 0), "{path} collected a bypassed reply");
+        h.script("This reply can enter training.");
+        let (code, reply) = send(r#""gaudium_dfusion":true,"gaudium_dfusion_category":"prose""#);
+        assert_eq!(code, 200, "{path}: {reply}");
+        assert!(!reply.contains("gaudium_dfusion"), "{path}: {reply}");
+        await_recipe_case(path, || {
+            let (n, pending) = state();
+            n > steps && pending == 0
+        });
+    }
+    drop(h);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn dfusion_api_respects_admin_gate_labels_and_slot_ownership() {
+    let (mut h, dir) = dfusion_harness();
+    let path = "/gaudium/dfusion";
+    let s = &h.state;
     let ordinary = crate::json::parse_json("{}").unwrap();
     assert!(s.fusion_request(0, &ordinary, false).unwrap().0.is_some());
     assert!(s.fusion_request(0, &ordinary, true).unwrap().0.is_none());
