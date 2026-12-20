@@ -1,9 +1,23 @@
-//! `GenEngine` implementation for Muse Glimmer 1.5 30B Direct-SCAL (BF16, 1 lane, up to 1,048,576 ctx, greedy).
-use super::{default_kernels_dir, runtime::ResidentModel, HIDDEN, INTER, MAX_CTX, N_LAYERS, VOCAB};
+//! `GenEngine` implementation for Muse Glimmer 1.5 30B Direct-SCAL (BF16, 1 lane, up to 1,048,576 ctx, greedy or sampled).
+//!
+//! Besides the plain `K = 0` loop an engine can prepare the 16-row block
+//! verifier: with the DFlash2 assistant drafter on the card (`--mg-dflash2`),
+//! or without drafter weights for a learned DFusion seed. `fusion.rs` holds
+//! the decode loop and the host protocol of both.
 use super::super::vision::GlimmerVision;
 use super::runtime::EmbedRows;
+use super::{
+    default_kernels_dir,
+    fusion::{self, Call, Fail, Mode, Pace, Route, Source, Stops, BLOCK},
+    runtime::ResidentModel,
+    spec::DraftHost,
+    HIDDEN, INTER, MAX_CTX, N_LAYERS, VOCAB,
+};
 use crate::{
-    engine::{fp8_graph::WeightPrecision, lm_head::LmHeadPrecision, EngineConfig, GenEngine, GenParams, GenReport},
+    engine::{
+        fp8_graph::WeightPrecision, lm_head::LmHeadPrecision, qwen3::spec::SpecMethod,
+        EngineConfig, GenEngine, GenParams, GenReport,
+    },
     model_spec::{ModelFamily, ModelSpec},
     verified::KvDtype,
     vision::{preprocess::PreparedImage, VisionSpec},
@@ -12,7 +26,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, SyncSender},
+        mpsc::{self, Receiver, SyncSender},
         Arc, Mutex,
     },
     thread::{self, JoinHandle},
@@ -22,24 +36,67 @@ use std::{
 type Reply<T> = std::result::Result<T, String>;
 type Teardown = Arc<Mutex<Option<String>>>;
 
-/// Itemised HBM plan for the resident BF16 layout, built without a device so the
-/// routed worker's parent process can check, log and publish it before the child
-/// opens the card (AGENTS.md section 8). The child rebuilds the identical report
-/// from its resident layout at load.
-// TODO(rusty-bends-overhaul): prove plan totals equal the resident layout totals.
-pub(crate) fn plan_report() -> Reply<(crate::engine::mem_report::MemReport, u64)> {
-    let req = super::layout::ModelLayout::required_hbm_bytes();
-    let layout = super::layout::ModelLayout::build(0x1001_6000_8000_0000, req)
-        .map_err(|e| e.to_string())?;
+const PLAN_BASE: u64 = 0x1001_6000_8000_0000;
+use crate::engine::direct_owner::STOCK_RESERVE as SESSION_BYTES;
+
+fn layout_report(layout: &super::layout::ModelLayout) -> crate::engine::mem_report::MemReport {
     let mut mem_report = crate::engine::mem_report::MemReport::new();
-    mem_report.add(crate::verified::HbmCat::CatWeights, "target-weights", "bf16 weights", layout.weight_bytes);
-    mem_report.add(crate::verified::HbmCat::CatKv, "kv-target", "kv caches", layout.kv_bytes);
-    mem_report.add(crate::verified::HbmCat::CatScratch, "direct-scratch", "activations", layout.scratch_bytes + layout.block_bytes + layout.prefill_bytes);
+    mem_report.add(
+        crate::verified::HbmCat::CatWeights,
+        "target-weights",
+        "bf16 weights",
+        layout.weight_bytes,
+    );
+    mem_report.add(
+        crate::verified::HbmCat::CatKv,
+        "kv-target",
+        "kv caches",
+        layout.kv_bytes,
+    );
+    mem_report.add(
+        crate::verified::HbmCat::CatScratch,
+        "direct-scratch",
+        "activations",
+        layout.scratch_bytes + layout.block_bytes + layout.prefill_bytes,
+    );
+    if layout.draft_bytes > 0 {
+        mem_report.add(
+            crate::verified::HbmCat::CatWeights,
+            "draft-weights",
+            "DFlash2 drafter weights, KV and scratch",
+            layout.draft_bytes,
+        );
+    }
     let accounted = mem_report.total_bytes();
     if layout.total_bytes > accounted {
-        mem_report.add(crate::verified::HbmCat::CatOther, "layout", "alignment pad", layout.total_bytes - accounted);
+        mem_report.add(
+            crate::verified::HbmCat::CatOther,
+            "layout",
+            "alignment pad",
+            layout.total_bytes - accounted,
+        );
     }
-    Ok((mem_report, layout.total_bytes))
+    let padding = layout.total_bytes.next_multiple_of(4096) - layout.total_bytes;
+    mem_report.add(
+        crate::verified::HbmCat::CatOther,
+        "session",
+        "data reserve, commands, H6 and page padding",
+        SESSION_BYTES + padding,
+    );
+    mem_report
+}
+
+/// Itemised HBM plan for the resident BF16 layout, built without a device so the
+/// routed worker's parent process can check and log it before the child
+/// opens the card. The child publishes the identical report
+/// from its resident layout at load. `draft`: with the DFlash2 assistant drafter
+/// (a DFusion seed adds no HBM: the block verifier's scratch is in every layout).
+// TODO(rusty-bends-overhaul): prove plan totals equal the resident layout totals.
+pub(crate) fn plan_report_for(draft: bool) -> Reply<(crate::engine::mem_report::MemReport, u64)> {
+    let req = super::layout::ModelLayout::required_hbm_bytes_draft(draft);
+    let layout = super::layout::ModelLayout::build_draft(PLAN_BASE, req, draft)
+        .map_err(|e| e.to_string())?;
+    Ok((layout_report(&layout), req + SESSION_BYTES))
 }
 
 struct Load {
@@ -47,14 +104,24 @@ struct Load {
     kernels_dir: PathBuf,
     h6: PathBuf,
     spec: ModelSpec,
+    mode: Mode,
     draft_dir: Option<PathBuf>,
+    vision: bool,
+    parent: Option<u32>,
     teardown: Teardown,
 }
+
+// None answers a seed request with a one-row step. A failed or
+// disconnected head remains an error for every kind of call.
+type FusionAnswer = Reply<Option<[i32; BLOCK]>>;
 
 enum Event {
     Token(i32),
     Done(Box<GenReport>),
+    /// The request failed; the engine is healthy.
     Rejected(String),
+    /// A call into the request's DFusion head, with the channel of its answer.
+    Fusion(Call, Option<SyncSender<FusionAnswer>>),
 }
 
 struct Request {
@@ -64,14 +131,87 @@ struct Request {
     stop_on_eos: bool,
     extra_eos_ids: Vec<i32>,
     force_tokens: Option<Vec<i32>>,
+    route: Route,
+    pick: super::sample::Choice,
     stop: Arc<AtomicBool>,
     reply: SyncSender<Reply<Event>>,
 }
 
-struct Engine {
+/// What the thread that issued a request does for it while the owner thread
+/// drives the card: deliver tokens, report a cancel, and answer DFusion calls
+/// with the request's tap. `generated` is the reply so far.
+pub(super) trait Host {
+    fn token(&mut self, id: i32);
+    fn cancelled(&mut self) -> bool;
+    fn fusion(&mut self, call: Call, generated: &[i32]) -> Reply<Option<[i32; BLOCK]>>;
+}
+
+pub(super) fn image_spec(cfg: &EngineConfig, spec: &ModelSpec) -> Option<VisionSpec> {
+    if cfg.lanes == 1 && cfg.vision_max_patches > 0 {
+        super::super::vision::vision_spec(spec)
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ImageLimits {
+    patches: u64,
+    pub tokens: usize,
+}
+
+impl ImageLimits {
+    pub fn new(cfg: &EngineConfig, vision: Option<&VisionSpec>) -> Self {
+        let patches = cfg.vision_max_patches;
+        let merge = vision.map_or(1, |v| v.merge.max(1));
+        let tokens = match cfg.vision_max_tokens {
+            0 => patches / merge / merge,
+            n => n,
+        };
+        Self {
+            patches,
+            tokens: tokens.min(cfg.max_ctx).min(u64::from(MAX_CTX)) as usize,
+        }
+    }
+
+    // TODO(rusty-bends-overhaul): bound each patch grid and the sum of all
+    // merged rows before reading the corresponding pixel payload.
+    pub fn size(
+        &self,
+        vs: Option<&VisionSpec>,
+        image: &PreparedImage,
+        left: &mut usize,
+    ) -> std::io::Result<usize> {
+        use std::io::{Error, ErrorKind::InvalidData};
+        let vs =
+            vs.ok_or_else(|| Error::new(InvalidData, "Muse Glimmer Direct vision disabled"))?;
+        let count = crate::vision::preprocess::checked_direct_image(vs, image, left)?;
+        if image.n_patches() as u64 > self.patches || count > (1 << 28) {
+            return Err(Error::new(
+                InvalidData,
+                "Muse Glimmer image exceeds patch budget",
+            ));
+        }
+        Ok(count)
+    }
+
+    pub fn validate(&self, vs: Option<&VisionSpec>, images: &[PreparedImage]) -> Reply<()> {
+        let mut left = self.tokens;
+        for img in images {
+            if self.size(vs, img, &mut left).map_err(|e| e.to_string())? != img.pixels.len() {
+                return Err("incomplete Muse Glimmer image".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct Engine {
     max_ctx: u64,
     model: ModelSpec,
+    mode: Mode,
     vision_spec: Option<VisionSpec>,
+    pub(super) limits: ImageLimits,
     pending_images: Vec<PreparedImage>,
     ledger: [u64; 5],
     tx: Option<SyncSender<Request>>,
@@ -86,12 +226,46 @@ fn record_failure(teardown: &Teardown, why: &str) {
     }
 }
 
+/// The block verifier `cfg.spec` asks for, and the assistant checkpoint
+/// directory when the device drafter is part of it.
+// TODO(rusty-bends-overhaul): a drafter or seed is admitted only on one lane with the
+// single verified width, so no batched lane ever reaches the block path.
+pub(super) fn mode_of(cfg: &EngineConfig) -> Reply<(Mode, Option<PathBuf>)> {
+    let Some(sc) = cfg.spec.as_ref() else {
+        return Ok((Mode::Plain, None));
+    };
+    if cfg.lanes != 1 {
+        return Err(
+            "Direct Muse Glimmer runs its drafter and DFusion on one lane; batched lanes have no block verifier"
+                .into(),
+        );
+    }
+    // An empty width list selects the one width this verifier has.
+    if !sc.draft_k.is_empty() && sc.draft_k != [fusion::WIDTH] {
+        return Err(format!(
+            "Direct Muse Glimmer verifies fixed K={} blocks (got draft widths {:?})",
+            fusion::WIDTH,
+            sc.draft_k
+        ));
+    }
+    match &sc.method {
+        SpecMethod::DFusion => Ok((Mode::Seed, None)),
+        SpecMethod::DFlash2 { draft_model } => Ok((Mode::Assistant, Some(draft_model.clone()))),
+        _ => Err(format!(
+            "Direct Muse Glimmer supports its DFlash2 assistant drafter or a DFusion seed, not {}",
+            sc.method_name()
+        )),
+    }
+}
+
 pub fn descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
     if cfg.max_ctx > u64::from(MAX_CTX)
-        || cfg.lanes == 0 || cfg.lanes > 64 || (cfg.lanes > 1 && (!(512..=8_192).contains(&cfg.max_ctx) || cfg.max_ctx % 512 != 0))
+        || cfg.lanes == 0
+        || cfg.lanes > 64
+        || (cfg.lanes > 1
+            && (!(512..=8_192).contains(&cfg.max_ctx) || !cfg.max_ctx.is_multiple_of(512)))
         || !matches!(cfg.kv_dtype, KvDtype::KvBf16)
         || !matches!(cfg.lm_head, LmHeadPrecision::Bf16)
-        || cfg.spec.is_some()
         || cfg.fp8_calibrate
         || cfg.kv_calibrate
         || cfg.weight_patch.is_some()
@@ -99,10 +273,11 @@ pub fn descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
         || cfg.steer_file.is_some()
     {
         return Err(
-            "Direct Muse Glimmer supports BF16, 1 lane, max_ctx <= 1048576, greedy decoding, without drafter or patches"
+            "Direct Muse Glimmer supports BF16, max_ctx <= 1048576 on 1 lane (512..=8192 in lanes), without patches"
                 .into(),
         );
     }
+    let (_, draft_dir) = mode_of(cfg)?;
     let model = crate::engine::model_spec(&cfg.model_dir)?;
     if model.family != ModelFamily::MuseGlimmer
         || (
@@ -126,12 +301,12 @@ pub fn descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
     if matches!(cfg.precision, WeightPrecision::Fp8) {
         return Err("Direct Muse Glimmer currently supports BF16 weights only".into());
     }
+    if let Some(dir) = &draft_dir {
+        super::spec::check_draft_checkpoint(dir)?;
+    }
     // NIC step taps (radar, probes, observatory) are not wired for this engine yet:
     // refuse them cleanly instead of serving silently without them.
-    crate::nic::options::untapped_reason(
-        "Muse Glimmer Direct",
-        "its step taps are not wired yet",
-    )?;
+    crate::nic::options::untapped_reason("Muse Glimmer Direct", "its step taps are not wired yet")?;
     Ok(model)
 }
 
@@ -144,7 +319,10 @@ fn encode_request_images(
     prompt: &[u32],
     spec: &ModelSpec,
 ) -> Reply<EmbedRows> {
-    let mut out = EmbedRows { positions: Vec::new(), rows: Vec::new() };
+    let mut out = EmbedRows {
+        positions: Vec::new(),
+        rows: Vec::new(),
+    };
     if images.is_empty() {
         return Ok(out);
     }
@@ -195,68 +373,369 @@ fn encode_request_images(
     Ok(out)
 }
 
+/// The plain prefill: 512-row tiles, then `T = 1` rows where a tile no longer
+/// fits before `MAX_CTX`. Returns the target pick after the prompt when the
+/// last tile produced it; `None` when the request was cancelled first or the
+/// last row ran as a `T = 1` step (its logits are then on the card).
+fn prefill_plain(
+    resident: &mut ResidentModel,
+    prompt: &[u32],
+    embeds: &EmbedRows,
+    stop: &AtomicBool,
+    live: &crate::live_report::LiveReporter,
+    pick: super::sample::Choice,
+) -> Reply<Option<u32>> {
+    let prompt_len = prompt.len();
+    let pf_rows = super::PREFILL_ROWS as usize;
+    let mut pf_pos = 0usize;
+    let mut first_tok: Option<u32> = None;
+    while pf_pos < prompt_len {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        if pf_pos + pf_rows <= MAX_CTX as usize {
+            let chunk = (prompt_len - pf_pos).min(pf_rows);
+            let mut tokens = [0u32; super::PREFILL_ROWS as usize];
+            tokens[..chunk].copy_from_slice(&prompt[pf_pos..pf_pos + chunk]);
+            let last = pf_pos + chunk == prompt_len;
+            let mut chunk_embeds: Vec<(u32, &[u16])> = Vec::new();
+            for r in 0..chunk {
+                if let Some(row) = embeds.at((pf_pos + r) as u32) {
+                    chunk_embeds.push((r as u32, row));
+                }
+            }
+            resident
+                .prefill_chunk_256(&tokens, pf_pos as u32, &chunk_embeds)
+                .map_err(|e| format!("prefill-256 pos {pf_pos}: {e}"))?;
+            if last {
+                first_tok = Some(
+                    resident
+                        .prefill_readout_row(chunk - 1, pick, (pf_pos + chunk - 1) as u32)
+                        .map_err(|e| format!("prefill-256 readout: {e}"))?,
+                );
+            }
+            pf_pos += chunk;
+        } else {
+            let last = pf_pos + 1 == prompt_len;
+            resident
+                .step_token_embed(
+                    prompt[pf_pos],
+                    pf_pos as u32,
+                    last,
+                    embeds.at(pf_pos as u32),
+                )
+                .map_err(|e| format!("prefill pos {pf_pos}: {e}"))?;
+            pf_pos += 1;
+        }
+        live.prefill_progress(pf_pos as u64);
+    }
+    Ok(first_tok)
+}
+
+fn prefill_report(req: &Request, prefill_ms: f64, method: &str) -> GenReport {
+    GenReport {
+        prompt_tokens: req.prompt.len(),
+        ttft_ms: prefill_ms,
+        prefill_tok_s: if prefill_ms > 0.0 {
+            req.prompt.len() as f64 / (prefill_ms * 1e-3)
+        } else {
+            0.0
+        },
+        method: if req.pick.sampled() {
+            method.replace("greedy", "sampled")
+        } else {
+            method.to_owned()
+        },
+        ..GenReport::default()
+    }
+}
+
+// In both paths the first token is in TTFT. A launch cancelled before
+// delivery counts as work but never adds a token to the emitted prefix.
+fn decode_times(report: &mut GenReport, ms: f64) {
+    let n = report.generated_tokens.len().saturating_sub(1) as f64;
+    report.decode_ms = ms;
+    if ms > 0.0 {
+        report.decode_tok_s = n / (ms * 1e-3);
+    }
+    if report.launches > 0 {
+        report.ms_per_step = ms / report.launches as f64;
+        report.tokens_per_launch = n / report.launches as f64;
+    }
+}
+
+/// One request on the plain `K = 0` loop. An error is a device failure.
+fn serve_k0(
+    resident: &mut ResidentModel,
+    req: &Request,
+    embeds: &EmbedRows,
+    stops: &Stops,
+    live: &crate::live_report::LiveReporter,
+) -> Reply<GenReport> {
+    let prompt_len = req.prompt.len();
+    live.begin_request(prompt_len as u64, "Muse Glimmer Direct-SCAL", "K=0");
+    let t_prefill = Instant::now();
+    let prefill_first_tok =
+        prefill_plain(resident, &req.prompt, embeds, &req.stop, live, req.pick)?;
+    let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1e3;
+
+    let t_decode = Instant::now();
+    let mut generated = Vec::with_capacity(req.max_new);
+    let mut pos = prompt_len as u32;
+    let mut cancelled = req.stop.load(Ordering::Relaxed);
+    let mut stopped_by_eos = false;
+    let mut launches = 0u64;
+
+    for step in 0..req.max_new {
+        if req.stop.load(Ordering::Relaxed) {
+            cancelled = true;
+            break;
+        }
+        let next_tok = if let Some(forced) = req.force_tokens.as_ref().and_then(|v| v.get(step)) {
+            *forced as u32
+        } else if let (0, Some(first)) = (step, prefill_first_tok) {
+            first
+        } else {
+            resident
+                .pick_logits(req.pick, pos - 1)
+                .map_err(|e| format!("readout step {step}: {e}"))?
+        };
+        generated.push(next_tok as i32);
+        if step == 0 {
+            live.first_token(Some(prefill_ms), 1);
+        } else {
+            live.step(1, 0, 0);
+        }
+        if req.reply.send(Ok(Event::Token(next_tok as i32))).is_err() {
+            cancelled = true;
+            break;
+        }
+        if stops.hit(next_tok as i32) {
+            stopped_by_eos = true;
+            break;
+        }
+        if step + 1 < req.max_new {
+            resident
+                .step_token(next_tok, pos, true)
+                .map_err(|e| format!("decode pos {pos}: {e}"))?;
+            launches += 1;
+            pos += 1;
+        }
+    }
+    let decode_ms = t_decode.elapsed().as_secs_f64() * 1e3;
+
+    let mut report = prefill_report(req, prefill_ms, "Direct-SCAL BF16 greedy");
+    report.generated_tokens = generated;
+    report.stopped_by_eos = stopped_by_eos;
+    report.stopped_by_cancel = cancelled;
+    report.launches = launches;
+    decode_times(&mut report, decode_ms);
+    Ok(report)
+}
+
+/// The owner thread's end of the DFusion calls: each one travels to the
+/// request's thread in order with its tokens, and an answer comes back.
+struct Wire<'a> {
+    reply: &'a SyncSender<Reply<Event>>,
+}
+
+impl fusion::Fusion for Wire<'_> {
+    fn call(&mut self, call: Call) -> Reply<Option<[i32; BLOCK]>> {
+        fn gone<E>(_: E) -> String {
+            "the DFusion host left the request".to_string()
+        }
+        if !call.answers() {
+            self.reply
+                .send(Ok(Event::Fusion(call, None)))
+                .map_err(gone)?;
+            return Ok(None);
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.reply
+            .send(Ok(Event::Fusion(call, Some(tx))))
+            .map_err(gone)?;
+        rx.recv().map_err(gone)?
+    }
+}
+
+fn block_method(source: Source, pace: Option<Pace>) -> (&'static str, &'static str) {
+    match (source, pace.is_some_and(|p| p.active)) {
+        (Source::Seed, _) => (
+            "DFusion seed",
+            "Direct-SCAL BF16 greedy + DFusion seed (block 16)",
+        ),
+        (Source::Assistant, true) => (
+            "DFlash2 + DFusion",
+            "Direct-SCAL BF16 greedy + DFlash2 + DFusion (block 16)",
+        ),
+        (Source::Assistant, false) => ("DFlash2", "Direct-SCAL BF16 greedy + DFlash2 (block 16)"),
+    }
+}
+
+/// One request through the 16-row block verifier.
+#[allow(clippy::too_many_arguments)]
+fn serve_block(
+    resident: &mut ResidentModel,
+    host: Option<&DraftHost>,
+    source: Source,
+    pace: Option<Pace>,
+    req: &Request,
+    embeds: &EmbedRows,
+    stops: &Stops,
+    live: &crate::live_report::LiveReporter,
+) -> std::result::Result<GenReport, Fail> {
+    let device = |e: super::Error| Fail::Device(e.to_string());
+    let prompt_len = req.prompt.len();
+    let (notes, method) = block_method(source, pace);
+    live.begin_request(prompt_len as u64, "Muse Glimmer Direct-SCAL", notes);
+    let t_prefill = Instant::now();
+    let first = match source {
+        Source::Assistant => super::spec::prefill_with_draft(
+            resident,
+            embeds,
+            &req.prompt,
+            &req.stop,
+            live,
+            req.pick,
+        )
+        .map_err(|e| Fail::Device(format!("DFlash2 prefill: {e}")))?,
+        // A seed has no drafter context to feed: exactly the K=0 prefill.
+        Source::Seed => {
+            let first = prefill_plain(resident, &req.prompt, embeds, &req.stop, live, req.pick)
+                .map_err(Fail::Device)?;
+            if req.stop.load(Ordering::Relaxed) || req.max_new == 0 {
+                None
+            } else {
+                match first {
+                    Some(tok) => Some(tok),
+                    None => Some(
+                        resident
+                            .pick_logits(req.pick, (prompt_len - 1) as u32)
+                            .map_err(device)?,
+                    ),
+                }
+            }
+        }
+    };
+    let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1e3;
+
+    let mut report = prefill_report(req, prefill_ms, method);
+    let Some(first) = first else {
+        report.stopped_by_cancel = req.stop.load(Ordering::Relaxed);
+        return Ok(report);
+    };
+
+    let t_decode = Instant::now();
+    let mut sink = |tok: i32| {
+        if req.reply.send(Ok(Event::Token(tok))).is_err() {
+            req.stop.store(true, Ordering::Relaxed);
+        }
+    };
+    let plan = fusion::Plan {
+        source,
+        pace,
+        prompt_len,
+        first,
+        max_new: req.max_new,
+        stops,
+        cancel: &req.stop,
+    };
+    let out = fusion::decode(
+        &mut super::spec::BlockTarget {
+            resident,
+            host,
+            pick: req.pick,
+        },
+        &mut Wire { reply: &req.reply },
+        &plan,
+        live,
+        prefill_ms,
+        &mut sink,
+    )?;
+    let decode_ms = t_decode.elapsed().as_secs_f64() * 1e3;
+    report.generated_tokens = out.generated;
+    report.stopped_by_eos = out.stopped_by_eos;
+    report.stopped_by_cancel = out.stopped_by_cancel;
+    report.launches = out.launches;
+    decode_times(&mut report, decode_ms);
+    report.drafted = out.drafted;
+    report.draft_accepted = out.accepted;
+    report.accept_per_pos = if out.blocks > 0 {
+        out.accepted_at_pos
+            .iter()
+            .map(|&c| c as f64 / out.blocks as f64)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Ok(report)
+}
+
 fn owner_loop(load: Load, init: SyncSender<[u64; 5]>, rx: mpsc::Receiver<Request>) -> Reply<()> {
-    // Report from the process that opens the card (AGENTS.md section 6).
+    let (_exclusive, lease) = crate::engine::direct_owner::acquire(load.parent)?;
     let live = crate::live_report::LiveReporter::for_active_device(&load.model_dir);
-    let with_draft = load.draft_dir.is_some();
     live.set_phase("loading", "opening Muse Glimmer Direct");
-    let mut resident = ResidentModel::open_and_load_draft(
+    let mut resident = ResidentModel::open_and_load_mode(
         &load.model_dir,
         &load.kernels_dir,
         &load.h6,
         &load.spec,
-        with_draft,
+        load.mode.has_block(),
+        load.mode.has_drafter(),
         &live,
     )
     .map_err(|e| format!("Muse Glimmer Direct load: {e}"))?;
-    let vision = match load.spec.muse_glimmer.as_ref().and_then(|m| m.vision.as_ref()) {
-        Some(_) => {
+    let vision = match load
+        .spec
+        .muse_glimmer
+        .as_ref()
+        .and_then(|m| m.vision.as_ref())
+    {
+        Some(_) if load.vision => {
             live.set_phase("loading", "loading Muse Glimmer vision tower (host)");
-            Some(GlimmerVision::load(&load.model_dir).map_err(|e| format!("Muse Glimmer vision load: {e}"))?)
+            Some(
+                GlimmerVision::load(&load.model_dir)
+                    .map_err(|e| format!("Muse Glimmer vision load: {e}"))?,
+            )
         }
-        None => None,
+        _ => None,
     };
-    let draft_host = match &load.draft_dir {
-        Some(dir) => {
+    let draft_host = match (&load.draft_dir, load.mode.has_drafter()) {
+        (Some(dir), true) => {
             live.set_phase("loading", "uploading DFlash2 drafter weights");
             Some(
                 super::spec::upload_draft_weights(&mut resident, dir)
                     .map_err(|e| format!("Muse Glimmer DFlash2 load: {e}"))?,
             )
         }
-        None => None,
+        (None, true) => {
+            let _ = resident.close();
+            return Err("Muse Glimmer DFlash2 load: no assistant checkpoint directory".into());
+        }
+        _ => None,
     };
 
-    // Itemised HBM report from the resident layout (AGENTS.md section 8).
-    let mut mem_report = crate::engine::mem_report::MemReport::new();
-    mem_report.add(crate::verified::HbmCat::CatWeights, "target-weights", "bf16 weights", resident.layout.weight_bytes);
-    mem_report.add(crate::verified::HbmCat::CatKv, "kv-target", "kv caches", resident.layout.kv_bytes);
-    mem_report.add(crate::verified::HbmCat::CatScratch, "direct-scratch", "activations", resident.layout.scratch_bytes + resident.layout.block_bytes + resident.layout.prefill_bytes);
-    if resident.layout.draft_bytes > 0 {
-        mem_report.add(crate::verified::HbmCat::CatWeights, "draft-weights", "DFlash2 drafter weights, KV and scratch", resident.layout.draft_bytes);
+    // Publish the same totals that the proxy admitted before opening.
+    let mem_report = layout_report(&resident.layout);
+    if !mem_report.matches_plan(serving_bytes_mode(load.mode.has_drafter())) {
+        resident.close().map_err(|e| e.to_string())?;
+        return Err("resident Muse Glimmer memory plan changed during loading".into());
     }
-    let accounted = mem_report.total_bytes();
-    if resident.layout.total_bytes > accounted {
-        mem_report.add(crate::verified::HbmCat::CatOther, "layout", "alignment pad", resident.layout.total_bytes - accounted);
-    }
-    mem_report.matches_plan(resident.layout.total_bytes);
     mem_report.log_plan();
     mem_report.publish_live(&live);
     live.set_phase("idle", "ready");
 
-    let ledger = [
-        resident.layout.weight_bytes,
-        resident.layout.kv_bytes,
-        0,
-        resident.layout.scratch_bytes,
-        128 << 20,
-    ];
+    let ledger = mem_report.totals();
     if init.send(ledger).is_err() {
         let _ = resident.close();
         return Ok(());
     }
 
     while let Ok(req) = rx.recv() {
+        if let Err(e) = lease.before_program() {
+            let _ = req.reply.send(Err(e));
+            break;
+        }
         let prompt_len = req.prompt.len();
         let embeds = match encode_request_images(&vision, &req.images, &req.prompt, &load.spec) {
             Ok(e) => e,
@@ -266,241 +745,68 @@ fn owner_loop(load: Load, init: SyncSender<[u64; 5]>, rx: mpsc::Receiver<Request
             }
         };
         if prompt_len == 0 || prompt_len + req.max_new > MAX_CTX as usize {
-            let _ = req
-                .reply
-                .send(Ok(Event::Rejected("prompt + max_new exceeds 1048576 context".into())));
+            let _ = req.reply.send(Ok(Event::Rejected(
+                "prompt + max_new exceeds 1048576 context".into(),
+            )));
             continue;
         }
-
-        if let Some(host) = &draft_host {
-            if req.force_tokens.is_none() {
-                live.begin_request(prompt_len as u64, "Muse Glimmer Direct-SCAL", "DFlash2");
-                // DFlash2 speculative path: chunked block prefill + draft/verify cycles.
-                let mut eos: Vec<i32> = load.spec.eos_token_ids.clone();
-                eos.extend_from_slice(&req.extra_eos_ids);
-                let reply = req.reply.clone();
-                let mut sink = |tok: i32| {
-                    let _ = reply.send(Ok(Event::Token(tok)));
-                };
-                let outcome = super::spec::run_spec_generation(
-                    &mut resident,
-                    host,
-                    &embeds,
-                    &req.prompt,
-                    req.max_new,
-                    req.stop_on_eos,
-                    &eos,
-                    &req.stop,
-                    &live,
-                    &mut sink,
-                );
-                live.end_request_with(match &outcome {
-                    Ok(_) if req.stop.load(Ordering::Relaxed) => "cancelled",
-                    Ok(_) => "done",
-                    Err(_) => "error",
+        let stops = Stops {
+            stop_on_eos: req.stop_on_eos,
+            model: load.spec.eos_token_ids.clone(),
+            extra: req.extra_eos_ids.clone(),
+        };
+        let served = match (req.route, load.mode, &draft_host) {
+            (Route::K0, _, _) => {
+                serve_k0(&mut resident, &req, &embeds, &stops, &live).map_err(Fail::Device)
+            }
+            (Route::Seed(pace), Mode::Seed, _) => serve_block(
+                &mut resident,
+                None,
+                Source::Seed,
+                Some(pace),
+                &req,
+                &embeds,
+                &stops,
+                &live,
+            ),
+            (Route::Assistant(pace), Mode::Assistant, Some(host)) => serve_block(
+                &mut resident,
+                Some(host),
+                Source::Assistant,
+                pace,
+                &req,
+                &embeds,
+                &stops,
+                &live,
+            ),
+            _ => Err(Fail::Host(
+                "this Muse Glimmer Direct engine did not load that block verifier".into(),
+            )),
+        };
+        match served {
+            Ok(report) => {
+                live.end_request_with(if report.stopped_by_cancel {
+                    "cancelled"
+                } else {
+                    "done"
                 });
-                match outcome {
-                    Ok(out) => {
-                        let mut report = GenReport::default();
-                        report.prompt_tokens = prompt_len;
-                        report.generated_tokens = out.generated;
-                        report.ttft_ms = out.prefill_ms;
-                        report.prefill_tok_s = if out.prefill_ms > 0.0 {
-                            prompt_len as f64 / (out.prefill_ms * 1e-3)
-                        } else {
-                            0.0
-                        };
-                        report.decode_ms = out.decode_ms;
-                        let n = report.generated_tokens.len() as f64;
-                        report.decode_tok_s = if out.decode_ms > 0.0 {
-                            n / (out.decode_ms * 1e-3)
-                        } else {
-                            0.0
-                        };
-                        report.ms_per_step = if out.cycles > 0 {
-                            out.decode_ms / out.cycles as f64
-                        } else {
-                            0.0
-                        };
-                        report.stopped_by_eos = out.stopped_by_eos;
-                        report.stopped_by_cancel = req.stop.load(Ordering::Relaxed);
-                        report.launches = out.cycles;
-                        report.tokens_per_launch = if out.cycles > 0 {
-                            n / out.cycles as f64
-                        } else {
-                            0.0
-                        };
-                        report.drafted = out.cycles * super::DRAFT_K as u64;
-                        report.draft_accepted = out.accepted;
-                        report.accept_per_pos = if out.cycles > 0 {
-                            out.accepted_at_pos
-                                .iter()
-                                .map(|&c| c as f64 / out.cycles as f64)
-                                .collect()
-                        } else {
-                            Vec::new()
-                        };
-                        report.method =
-                            "Direct-SCAL BF16 greedy + DFlash2 (block 16)".to_string();
-                        let _ = req.reply.send(Ok(Event::Done(Box::new(report))));
-                        continue;
-                    }
-                    Err(e) => {
-                        let msg = format!("DFlash2 generation: {e}");
-                        record_failure(&load.teardown, &msg);
-                        let _ = req.reply.send(Err(msg));
-                        break;
-                    }
-                }
+                let _ = req.reply.send(Ok(Event::Done(Box::new(report))));
             }
-        }
-
-        live.begin_request(prompt_len as u64, "Muse Glimmer Direct-SCAL", "K=0");
-        let t_prefill = Instant::now();
-        let mut failed = None;
-        let pf_rows = super::PREFILL_ROWS as usize;
-        let mut pf_pos = 0usize;
-        let mut prefill_first_tok: Option<u32> = None;
-        while pf_pos < prompt_len {
-            if req.stop.load(Ordering::Relaxed) {
+            Err(Fail::Host(e)) => {
+                // Every launch is synchronous: nothing is in flight and the
+                // next request prefills from position 0. The engine stays up.
+                live.end_request_with("error");
+                let _ = req
+                    .reply
+                    .send(Ok(Event::Rejected(format!("Muse Glimmer DFusion: {e}"))));
+            }
+            Err(Fail::Device(e)) => {
+                live.end_request_with("error");
+                record_failure(&load.teardown, &e);
+                let _ = req.reply.send(Err(e));
                 break;
             }
-            if pf_pos + pf_rows <= MAX_CTX as usize {
-                let chunk = (prompt_len - pf_pos).min(pf_rows);
-                let mut tokens = [0u32; super::PREFILL_ROWS as usize];
-                tokens[..chunk].copy_from_slice(&req.prompt[pf_pos..pf_pos + chunk]);
-                let last = pf_pos + chunk == prompt_len;
-                let mut chunk_embeds: Vec<(u32, &[u16])> = Vec::new();
-                for r in 0..chunk {
-                    if let Some(row) = embeds.at((pf_pos + r) as u32) {
-                        chunk_embeds.push((r as u32, row));
-                    }
-                }
-                if let Err(e) = resident.prefill_chunk_256(&tokens, pf_pos as u32, &chunk_embeds) {
-                    failed = Some(format!("prefill-256 pos {pf_pos}: {e}"));
-                    break;
-                }
-                if last {
-                    match resident.prefill_readout_row(chunk - 1) {
-                        Ok(id) => prefill_first_tok = Some(id),
-                        Err(e) => {
-                            failed = Some(format!("prefill-256 readout: {e}"));
-                            break;
-                        }
-                    }
-                }
-                pf_pos += chunk;
-            } else {
-                let last = pf_pos + 1 == prompt_len;
-                if let Err(e) = resident.step_token_embed(
-                    req.prompt[pf_pos],
-                    pf_pos as u32,
-                    last,
-                    embeds.at(pf_pos as u32),
-                ) {
-                    failed = Some(format!("prefill pos {pf_pos}: {e}"));
-                    break;
-                }
-                pf_pos += 1;
-            }
-            live.prefill_progress(pf_pos as u64);
         }
-        let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1e3;
-        if let Some(err) = failed {
-            live.end_request_with("error");
-            record_failure(&load.teardown, &err);
-            let _ = req.reply.send(Err(err));
-            break;
-        }
-
-        let t_decode = Instant::now();
-        let mut generated = Vec::with_capacity(req.max_new);
-        let mut pos = prompt_len as u32;
-        let mut cancelled = req.stop.load(Ordering::Relaxed);
-        let mut stopped_by_eos = false;
-        let mut launches = 0u64;
-
-        for step in 0..req.max_new {
-            if req.stop.load(Ordering::Relaxed) {
-                cancelled = true;
-                break;
-            }
-            let next_tok = if let Some(forced) = req.force_tokens.as_ref().and_then(|v| v.get(step)) {
-                *forced as u32
-            } else if step == 0 && prefill_first_tok.is_some() {
-                prefill_first_tok.unwrap()
-            } else {
-                match resident.argmax_logits() {
-                    Ok((id, _)) => id,
-                    Err(e) => {
-                        let msg = format!("readout step {step}: {e}");
-                        record_failure(&load.teardown, &msg);
-                        let _ = req.reply.send(Err(msg));
-                        let _ = resident.close();
-                        return Ok(());
-                    }
-                }
-            };
-            generated.push(next_tok as i32);
-            if step == 0 {
-                live.first_token(Some(prefill_ms), 1);
-            } else {
-                live.step(1, 0, 0);
-            }
-            if req.reply.send(Ok(Event::Token(next_tok as i32))).is_err() {
-                cancelled = true;
-                break;
-            }
-            let is_eos = (req.stop_on_eos && load.spec.eos_token_ids.contains(&(next_tok as i32)))
-                || req.extra_eos_ids.contains(&(next_tok as i32));
-            if is_eos {
-                stopped_by_eos = true;
-                break;
-            }
-            if step + 1 < req.max_new {
-                if let Err(e) = resident.step_token(next_tok, pos, true) {
-                    let msg = format!("decode pos {pos}: {e}");
-                    record_failure(&load.teardown, &msg);
-                    let _ = req.reply.send(Err(msg));
-                    let _ = resident.close();
-                    return Ok(());
-                }
-                launches += 1;
-                pos += 1;
-            }
-        }
-        let decode_ms = t_decode.elapsed().as_secs_f64() * 1e3;
-        let prefill_tok_s = if prefill_ms > 0.0 {
-            prompt_len as f64 / (prefill_ms * 1e-3)
-        } else {
-            0.0
-        };
-        let decode_tok_s = if decode_ms > 0.0 && launches > 0 {
-            launches as f64 / (decode_ms * 1e-3)
-        } else {
-            0.0
-        };
-        let ms_per_step = if launches > 0 {
-            decode_ms / launches as f64
-        } else {
-            0.0
-        };
-
-        let mut report = GenReport::default();
-        report.prompt_tokens = prompt_len;
-        report.generated_tokens = generated;
-        report.ttft_ms = prefill_ms;
-        report.prefill_tok_s = prefill_tok_s;
-        report.decode_ms = decode_ms;
-        report.decode_tok_s = decode_tok_s;
-        report.ms_per_step = ms_per_step;
-        report.stopped_by_eos = stopped_by_eos;
-        report.stopped_by_cancel = cancelled;
-        report.launches = launches;
-        report.tokens_per_launch = if launches > 0 { 1.0 } else { 0.0 };
-        report.method = "Direct-SCAL BF16 greedy".to_string();
-        live.end_request_with(if cancelled { "cancelled" } else { "done" });
-        let _ = req.reply.send(Ok(Event::Done(Box::new(report))));
     }
 
     live.set_phase("closing", "releasing Muse Glimmer Direct");
@@ -510,16 +816,36 @@ fn owner_loop(load: Load, init: SyncSender<[u64; 5]>, rx: mpsc::Receiver<Request
     Ok(())
 }
 
-/// HBM bytes a served Muse Glimmer Direct owner reserves (layout + session headroom).
-pub fn serving_bytes() -> u64 {
-    super::layout::ModelLayout::required_hbm_bytes() + (160 << 20)
+fn serving_bytes_mode(draft: bool) -> u64 {
+    let layout = if draft {
+        super::layout::ModelLayout::required_hbm_bytes_draft(true)
+    } else {
+        super::layout::ModelLayout::required_hbm_bytes()
+    };
+    layout + SESSION_BYTES
 }
 
+/// HBM bytes a served Muse Glimmer Direct owner reserves (layout + session headroom)
+/// without a drafter.
+pub fn serving_bytes() -> u64 {
+    serving_bytes_mode(false)
+}
+
+/// HBM bytes the owner `cfg` describes reserves: the DFlash2 assistant drafter
+/// adds its weights, context K/V and scratch; a DFusion seed adds nothing.
+pub fn serving_bytes_for(cfg: &EngineConfig) -> Reply<u64> {
+    Ok(serving_bytes_mode(mode_of(cfg)?.0.has_drafter()))
+}
+
+/// Load the engine `cfg` describes: plain (`cfg.spec` unset), with the block
+/// verifier for a DFusion seed (`SpecMethod::DFusion`), or with the DFlash2
+/// assistant drafter (`SpecMethod::DFlash2`).
 pub fn load(cfg: &EngineConfig, h6: &Path) -> Reply<Box<dyn GenEngine>> {
-    load_impl(cfg, h6, None)
+    Ok(Box::new(load_owner(cfg, h6, None)?))
 }
 
 /// Load with the DFlash2 drafter (assistant checkpoint directory) enabled.
+/// `cfg.spec` is unset or names the same directory with `SpecMethod::DFlash2`.
 // TODO(rusty-bends-overhaul): spec acceptance must stay token-identical to K=0.
 pub fn load_spec(cfg: &EngineConfig, h6: &Path, draft_dir: &Path) -> Reply<Box<dyn GenEngine>> {
     if !draft_dir.is_dir() {
@@ -528,15 +854,35 @@ pub fn load_spec(cfg: &EngineConfig, h6: &Path, draft_dir: &Path) -> Reply<Box<d
             draft_dir.display()
         ));
     }
-    load_impl(cfg, h6, Some(draft_dir.to_path_buf()))
+    let mut cfg = cfg.clone();
+    match mode_of(&cfg)? {
+        (Mode::Plain, _) => {
+            cfg.spec = Some(crate::engine::qwen3::spec::SpecConfig {
+                method: SpecMethod::DFlash2 {
+                    draft_model: draft_dir.to_path_buf(),
+                },
+                draft_k: vec![fusion::WIDTH],
+            });
+        }
+        (Mode::Assistant, Some(dir)) if dir == draft_dir => {}
+        (Mode::Assistant, _) => {
+            return Err(
+                "the DFlash2 drafter directory differs from the engine configuration".into(),
+            );
+        }
+        (Mode::Seed, _) => {
+            return Err("a DFusion seed engine loads no drafter checkpoint".into());
+        }
+    }
+    load(&cfg, h6)
 }
 
-fn load_impl(
-    cfg: &EngineConfig,
-    h6: &Path,
-    draft_dir: Option<PathBuf>,
-) -> Reply<Box<dyn GenEngine>> {
+pub(super) fn load_owner(cfg: &EngineConfig, h6: &Path, parent: Option<u32>) -> Reply<Engine> {
     let spec = descriptor(cfg)?;
+    if cfg.lanes != 1 {
+        return Err("the Direct Muse Glimmer owner serves one lane".into());
+    }
+    let (mode, draft_dir) = mode_of(cfg)?;
     let kernels_dir = default_kernels_dir();
     let teardown = cfg.teardown_err.clone().unwrap_or_default();
     let load = Load {
@@ -544,7 +890,10 @@ fn load_impl(
         kernels_dir,
         h6: h6.to_path_buf(),
         spec: spec.clone(),
+        mode,
         draft_dir,
+        vision: cfg.vision_max_patches > 0,
+        parent,
         teardown: teardown.clone(),
     };
     crate::signals::register_direct()?;
@@ -565,17 +914,19 @@ fn load_impl(
             }
         });
     };
-    let vision_spec = super::super::vision::vision_spec(&spec);
-    Ok(Box::new(Engine {
+    let vision_spec = image_spec(cfg, &spec);
+    Ok(Engine {
         max_ctx: cfg.max_ctx.min(u64::from(MAX_CTX)),
         model: spec,
+        mode,
+        limits: ImageLimits::new(cfg, vision_spec.as_ref()),
         vision_spec,
         pending_images: Vec::new(),
         ledger,
         tx: Some(tx),
         owner: Some(owner),
         teardown,
-    }))
+    })
 }
 
 impl Drop for Engine {
@@ -591,9 +942,181 @@ impl Drop for Engine {
     }
 }
 
+/// How the owner's side of one request ended.
+enum Pumped {
+    Done(Box<GenReport>),
+    /// The request failed; the engine is healthy.
+    Rejected(String),
+    /// The owner is gone or its device failed.
+    Fatal(String),
+}
+
+/// Serve one request's events on the thread that issued it, until the owner
+/// reports its end. Tokens and DFusion calls arrive in one ordered stream, so
+/// `generated` always holds exactly the tokens a call refers to.
+// TODO(rusty-bends-overhaul): every DFusion call sees all and only the tokens the
+// verifier committed before it; a failed call cancels the request and fails it.
+fn pump(
+    events: &Receiver<Reply<Event>>,
+    stop: &AtomicBool,
+    track: bool,
+    host: &mut dyn Host,
+) -> Pumped {
+    let mut generated: Vec<i32> = Vec::new();
+    let mut host_err: Option<String> = None;
+    loop {
+        if host.cancelled() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        match events.recv_timeout(Duration::from_millis(10)) {
+            Ok(Ok(Event::Token(id))) => {
+                if track {
+                    generated.push(id);
+                }
+                host.token(id);
+            }
+            Ok(Ok(Event::Fusion(call, answer))) => {
+                let served = if host_err.is_some() {
+                    Err("the DFusion host already failed this request".to_string())
+                } else {
+                    host.fusion(call, &generated)
+                };
+                match answer {
+                    Some(tx) => {
+                        let block = match served {
+                            Ok(None) if call != Call::SeedChain => {
+                                Err("the DFusion host returned no block".into())
+                            }
+                            result => result,
+                        };
+                        let _ = tx.send(block);
+                    }
+                    None => {
+                        if let Err(e) = served {
+                            // No answer channel: end the request at its next
+                            // block boundary and fail it when the owner is done.
+                            host_err.get_or_insert(e);
+                            stop.store(true, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+            Ok(Ok(Event::Done(report))) => {
+                return match host_err {
+                    Some(e) => Pumped::Rejected(format!("Muse Glimmer DFusion: {e}")),
+                    None => Pumped::Done(report),
+                };
+            }
+            Ok(Ok(Event::Rejected(e))) => return Pumped::Rejected(e),
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Ok(Err(e)) => return Pumped::Fatal(e),
+            Err(_) => {
+                return Pumped::Fatal("Direct Muse Glimmer owner exited during generation".into())
+            }
+        }
+    }
+}
+
+/// The host of a request issued in this process: the request's own tap.
+struct TapHost<'a> {
+    tap: Option<&'a crate::dfusion::Tap>,
+    cancel: Option<&'a AtomicBool>,
+    on_token: &'a mut dyn FnMut(i32),
+}
+
+impl Host for TapHost<'_> {
+    fn token(&mut self, id: i32) {
+        (self.on_token)(id)
+    }
+    fn cancelled(&mut self) -> bool {
+        self.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+    }
+    fn fusion(&mut self, call: Call, generated: &[i32]) -> Reply<Option<[i32; BLOCK]>> {
+        let tap = self
+            .tap
+            .ok_or("a DFusion call reached a request without a tap")?;
+        fusion::serve_tap(tap, call, generated)
+    }
+}
+
+impl Engine {
+    pub(super) fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    /// Run one request. `pace` is the scalar part of the request's DFusion
+    /// tap; `host` receives the tokens and answers the DFusion calls.
+    pub(super) fn generate_with(
+        &mut self,
+        prompt: &[i32],
+        p: &GenParams,
+        pace: Option<Pace>,
+        host: &mut dyn Host,
+    ) -> Reply<GenReport> {
+        let images = std::mem::take(&mut self.pending_images);
+        // TODO(rusty-bends-overhaul): every prompt and forced token indexes inside the
+        // embedding table before it reaches the card.
+        if prompt.is_empty() || prompt.iter().any(|&t| !fusion::token_ok(t)) {
+            return Err(
+                "Direct Muse Glimmer needs a nonempty prompt with in-vocab token IDs".into(),
+            );
+        }
+        if p.force_tokens
+            .as_ref()
+            .is_some_and(|f| f.iter().any(|&t| !fusion::token_ok(t)))
+        {
+            return Err("Direct Muse Glimmer needs in-vocab forced token IDs".into());
+        }
+        let budget = crate::core::budget::SequenceBudget::admit(
+            prompt.len() as u64,
+            Some(p.max_new),
+            self.max_ctx,
+        )
+        .map_err(|e| format!("Direct Muse Glimmer sequence budget: {e:?}"))?;
+        let route = fusion::route(self.mode, p.non_speculative, p.force_tokens.is_some(), pace);
+        fusion::check_width(route, p.spec_k, p.force_draft_k)?;
+        let stop = Arc::new(AtomicBool::new(host.cancelled()));
+        let (reply, events) = mpsc::sync_channel(1);
+        let req = Request {
+            images,
+            prompt: prompt.iter().map(|&v| v as u32).collect(),
+            max_new: budget.max_new() as usize,
+            stop_on_eos: p.stop_on_eos,
+            extra_eos_ids: p.extra_eos_ids.clone(),
+            force_tokens: p.force_tokens.clone(),
+            route,
+            pick: super::sample::Choice::new(p)?,
+            stop: stop.clone(),
+            reply,
+        };
+        if self
+            .tx
+            .as_ref()
+            .ok_or("closed Direct Muse Glimmer owner")?
+            .send(req)
+            .is_err()
+        {
+            self.tx.take();
+            return Err("Direct Muse Glimmer owner unavailable".into());
+        }
+        let track = matches!(route, Route::Seed(_) | Route::Assistant(Some(_)));
+        match pump(&events, &stop, track, host) {
+            Pumped::Done(report) => Ok(*report),
+            Pumped::Rejected(e) => Err(e),
+            Pumped::Fatal(e) => {
+                self.tx.take();
+                Err(e)
+            }
+        }
+    }
+}
+
 impl GenEngine for Engine {
     fn spec(&self) -> &ModelSpec {
         &self.model
+    }
+    fn spec_info(&self) -> Option<crate::engine::qwen3::spec::readout::SpecInfo> {
+        self.mode.info()
     }
     fn max_ctx(&self) -> u64 {
         self.max_ctx
@@ -611,9 +1134,8 @@ impl GenEngine for Engine {
         self.vision_spec.as_ref()
     }
     fn set_request_images(&mut self, images: Vec<PreparedImage>) -> Reply<()> {
-        if self.vision_spec.is_none() && !images.is_empty() {
-            return Err("this Muse Glimmer checkpoint has no vision tower".into());
-        }
+        self.pending_images.clear();
+        self.limits.validate(self.vision_spec.as_ref(), &images)?;
         self.pending_images = images;
         Ok(())
     }
@@ -624,60 +1146,396 @@ impl GenEngine for Engine {
         cancel: Option<&AtomicBool>,
         on_token: &mut dyn FnMut(i32),
     ) -> Reply<GenReport> {
-        if prompt.is_empty()
-            || prompt
-                .iter()
-                .any(|&t| t < 0 || (t as usize) >= VOCAB)
-        {
-            return Err("Direct Muse Glimmer needs a nonempty prompt with in-vocab token IDs".into());
-        }
-        let budget = crate::core::budget::SequenceBudget::admit(
-            prompt.len() as u64,
-            Some(p.max_new),
-            self.max_ctx,
-        )
-        .map_err(|e| format!("Direct Muse Glimmer sequence budget: {e:?}"))?;
-        let stopped = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
-        let stop = Arc::new(AtomicBool::new(stopped()));
-        let (reply, events) = mpsc::sync_channel(1);
-        let req = Request {
-            images: std::mem::take(&mut self.pending_images),
-            prompt: prompt.iter().map(|&v| v as u32).collect(),
-            max_new: budget.max_new() as usize,
-            stop_on_eos: p.stop_on_eos,
-            extra_eos_ids: p.extra_eos_ids.clone(),
-            force_tokens: p.force_tokens.clone(),
-            stop: stop.clone(),
-            reply,
+        let pace = p.dfusion.as_ref().map(Pace::of);
+        let mut host = TapHost {
+            tap: p.dfusion.as_ref(),
+            cancel,
+            on_token,
         };
-        if self
-            .tx
-            .as_ref()
-            .ok_or("closed Direct Muse Glimmer owner")?
-            .send(req)
-            .is_err()
-        {
-            self.tx.take();
-            return Err("Direct Muse Glimmer owner unavailable".into());
+        self.generate_with(prompt, p, pace, &mut host)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::DRAFT_K;
+    use super::*;
+    use crate::engine::qwen3::spec::SpecConfig;
+    use fusion::Fusion;
+
+    #[test]
+    fn decode_metrics_count_only_delivered_tokens_after_prefill() {
+        for (tokens, launches, speed, al) in [
+            (0, 0, 0.0, 0.0),
+            (1, 1, 0.0, 0.0),
+            (3, 2, 20.0, 1.0),
+            (6, 2, 50.0, 2.5),
+        ] {
+            let mut report = GenReport {
+                generated_tokens: vec![1; tokens],
+                launches,
+                ..Default::default()
+            };
+            decode_times(&mut report, 100.0);
+            assert_eq!(report.decode_tok_s, speed);
+            assert_eq!(report.tokens_per_launch, al);
+            assert!(report.ms_per_step.is_finite());
         }
-        loop {
-            if stopped() {
-                stop.store(true, Ordering::Relaxed);
-            }
-            match events.recv_timeout(Duration::from_millis(10)) {
-                Ok(Ok(Event::Token(id))) => on_token(id),
-                Ok(Ok(Event::Done(report))) => return Ok(*report),
-                Ok(Ok(Event::Rejected(e))) => return Err(e),
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Ok(Err(e)) => {
-                    self.tx.take();
-                    return Err(e);
-                }
-                Err(_) => {
-                    self.tx.take();
-                    return Err("Direct Muse Glimmer owner exited during generation".into());
-                }
-            }
+    }
+
+    #[test]
+    fn direct_images_bound_grid_and_total_before_reading_pixels() {
+        let vs = crate::vision::test_util::qwen38_vision_spec();
+        let side = (vs.patch * vs.merge) as usize;
+        let mut image = PreparedImage::sized((side, side), side, side, &vs);
+        let mut c = cfg(1, None);
+        c.max_ctx = 10;
+        c.vision_max_patches = vs.merge * vs.merge;
+        let one = ImageLimits::new(&c, Some(&vs));
+        assert_eq!(one.tokens, 1);
+        assert!(one.validate(Some(&vs), &[image.clone()]).is_err());
+        image.pixels.resize(image.n_patches() * image.row_len, 0);
+        assert!(one.validate(None, &[image.clone()]).is_err());
+        assert!(one.validate(Some(&vs), &[image.clone()]).is_ok());
+        assert!(one
+            .validate(Some(&vs), &[image.clone(), image.clone()])
+            .is_err());
+        c.vision_max_tokens = 2;
+        let two = ImageLimits::new(&c, Some(&vs));
+        assert!(two
+            .validate(Some(&vs), &[image.clone(), image.clone()])
+            .is_ok());
+        let wide = PreparedImage::sized((side, side), 2 * side, side, &vs);
+        let mut left = 2;
+        assert!(two.size(Some(&vs), &wide, &mut left).is_err());
+        image.grid_w = usize::MAX;
+        assert!(two.validate(Some(&vs), &[image]).is_err());
+    }
+
+    fn cfg(lanes: u64, spec: Option<SpecConfig>) -> EngineConfig {
+        let mut cfg = EngineConfig::new(PathBuf::from("model"), PathBuf::from("kernels"));
+        cfg.lanes = lanes;
+        cfg.spec = spec;
+        cfg
+    }
+
+    fn spec(method: SpecMethod, draft_k: &[u64]) -> Option<SpecConfig> {
+        Some(SpecConfig {
+            method,
+            draft_k: draft_k.to_vec(),
+        })
+    }
+
+    #[test]
+    fn spec_configurations_map_to_modes_or_refuse_cleanly() {
+        assert_eq!(mode_of(&cfg(1, None)), Ok((Mode::Plain, None)));
+        assert_eq!(mode_of(&cfg(8, None)), Ok((Mode::Plain, None)));
+        assert_eq!(
+            mode_of(&cfg(1, spec(SpecMethod::DFusion, &[15]))),
+            Ok((Mode::Seed, None))
+        );
+        assert_eq!(
+            mode_of(&cfg(1, spec(SpecMethod::DFusion, &[]))),
+            Ok((Mode::Seed, None))
+        );
+        let dir = PathBuf::from("assistant");
+        let dflash2 = || SpecMethod::DFlash2 {
+            draft_model: dir.clone(),
+        };
+        assert_eq!(
+            mode_of(&cfg(1, spec(dflash2(), &[15]))),
+            Ok((Mode::Assistant, Some(dir.clone())))
+        );
+        // One lane, one width, and only the two wired proposal sources.
+        for bad in [
+            cfg(2, spec(SpecMethod::DFusion, &[15])),
+            cfg(8, spec(dflash2(), &[15])),
+            cfg(1, spec(SpecMethod::DFusion, &[7])),
+            cfg(1, spec(SpecMethod::DFusion, &[15, 7])),
+            cfg(1, spec(dflash2(), &[16])),
+            cfg(
+                1,
+                spec(
+                    SpecMethod::LayerSkip {
+                        schedule: String::new(),
+                    },
+                    &[15],
+                ),
+            ),
+            cfg(
+                1,
+                spec(
+                    SpecMethod::DSpine {
+                        draft_model: dir.clone(),
+                    },
+                    &[15],
+                ),
+            ),
+        ] {
+            assert!(mode_of(&bad).is_err());
+            assert!(descriptor(&bad).is_err());
+            assert!(serving_bytes_for(&bad).is_err());
         }
+    }
+
+    #[test]
+    fn serving_bytes_and_plans_account_for_the_drafter_only() {
+        let plain = serving_bytes();
+        assert_eq!(serving_bytes_for(&cfg(1, None)), Ok(plain));
+        // A seed reuses the block scratch every layout already holds.
+        assert_eq!(
+            serving_bytes_for(&cfg(1, spec(SpecMethod::DFusion, &[15]))),
+            Ok(plain)
+        );
+        let with_draft = serving_bytes_for(&cfg(
+            1,
+            spec(
+                SpecMethod::DFlash2 {
+                    draft_model: PathBuf::from("assistant"),
+                },
+                &[15],
+            ),
+        ))
+        .unwrap();
+        assert!(with_draft > plain + (4 << 30), "{with_draft} vs {plain}");
+        assert!(with_draft < 96 << 30);
+        for draft in [false, true] {
+            let (report, total) = plan_report_for(draft).unwrap();
+            assert_eq!(report.total_bytes(), total);
+            assert_eq!(total, serving_bytes_mode(draft));
+            let [_, _, _, scratch, reserve] = report.totals();
+            assert!(scratch > 0 && reserve >= SESSION_BYTES);
+        }
+        let (plain_plan, _) = plan_report_for(false).unwrap();
+        let (draft_plan, _) = plan_report_for(true).unwrap();
+        assert!(draft_plan.total_bytes() > plain_plan.total_bytes() + (4 << 30));
+    }
+
+    #[test]
+    fn method_labels_name_the_proposal_source() {
+        let active = Pace {
+            stride: 0,
+            active: true,
+            limit: 0,
+        };
+        let capture = Pace {
+            stride: 8,
+            active: false,
+            limit: 0,
+        };
+        assert!(block_method(Source::Seed, Some(active))
+            .1
+            .contains("DFusion seed"));
+        assert_eq!(
+            block_method(Source::Assistant, None),
+            block_method(Source::Assistant, Some(capture))
+        );
+        assert!(block_method(Source::Assistant, Some(active))
+            .1
+            .contains("DFlash2 + DFusion"));
+        assert!(block_method(Source::Assistant, None)
+            .1
+            .ends_with("DFlash2 (block 16)"));
+    }
+
+    struct Script {
+        tokens: Vec<i32>,
+        calls: Vec<(Call, Vec<i32>)>,
+        cancel_after: Option<usize>,
+        fail_on: Option<Call>,
+        skip: bool,
+    }
+
+    impl Host for Script {
+        fn token(&mut self, id: i32) {
+            self.tokens.push(id)
+        }
+        fn cancelled(&mut self) -> bool {
+            self.cancel_after.is_some_and(|n| self.tokens.len() >= n)
+        }
+        fn fusion(&mut self, call: Call, generated: &[i32]) -> Reply<Option<[i32; BLOCK]>> {
+            self.calls.push((call, generated.to_vec()));
+            if self.fail_on == Some(call) {
+                return Err("scripted failure".into());
+            }
+            if self.skip {
+                return Ok(None);
+            }
+            Ok(match call {
+                Call::SeedChain => Some([*generated.last().unwrap(); BLOCK]),
+                Call::Propose { ids, .. } => Some(ids),
+                _ => None,
+            })
+        }
+    }
+
+    fn script() -> Script {
+        Script {
+            tokens: Vec::new(),
+            calls: Vec::new(),
+            cancel_after: None,
+            fail_on: None,
+            skip: false,
+        }
+    }
+
+    #[test]
+    fn the_pump_orders_tokens_before_the_calls_that_refer_to_them() {
+        let (reply, events) = mpsc::sync_channel::<Reply<Event>>(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let owner = thread::spawn(move || {
+            let mut wire = Wire { reply: &reply };
+            reply.send(Ok(Event::Token(5))).unwrap();
+            assert_eq!(wire.call(Call::Anchor), Ok(None));
+            let mut ids = [9; BLOCK];
+            ids[0] = 5;
+            assert_eq!(wire.call(Call::Propose { ids, step: 0 }), Ok(Some(ids)));
+            for t in [9, 9, 4] {
+                reply.send(Ok(Event::Token(t))).unwrap();
+            }
+            let commit = Call::Committed {
+                emitted: 3,
+                drafted: DRAFT_K,
+                accepted: 2,
+            };
+            assert_eq!(wire.call(commit), Ok(None));
+            assert_eq!(wire.call(Call::SeedChain), Ok(Some([4; BLOCK])));
+            reply.send(Ok(Event::Done(Box::default()))).unwrap();
+        });
+        let mut host = script();
+        assert!(matches!(
+            pump(&events, &stop, true, &mut host),
+            Pumped::Done(_)
+        ));
+        owner.join().unwrap();
+        assert_eq!(host.tokens, [5, 9, 9, 4]);
+        let seen: Vec<&[i32]> = host.calls.iter().map(|(_, g)| g.as_slice()).collect();
+        assert_eq!(seen, [&[5][..], &[5], &[5, 9, 9, 4], &[5, 9, 9, 4]]);
+        assert!(!stop.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn only_a_seed_can_request_a_plain_step_over_the_owner_channel() {
+        let (reply, events) = mpsc::sync_channel::<Reply<Event>>(1);
+        let stop = AtomicBool::new(false);
+        let owner = thread::spawn(move || {
+            let mut wire = Wire { reply: &reply };
+            reply.send(Ok(Event::Token(5))).unwrap();
+            assert_eq!(wire.call(Call::SeedChain), Ok(None));
+            assert!(wire
+                .call(Call::Propose {
+                    ids: [5; BLOCK],
+                    step: 0
+                })
+                .is_err());
+            reply.send(Ok(Event::Done(Box::default()))).unwrap();
+        });
+        let mut host = script();
+        host.skip = true;
+        assert!(matches!(
+            pump(&events, &stop, true, &mut host),
+            Pumped::Done(_)
+        ));
+        owner.join().unwrap();
+        assert_eq!(host.tokens, [5]);
+    }
+
+    #[test]
+    fn a_failed_answer_reaches_the_owner_and_a_failed_notice_cancels_the_request() {
+        // An answering call: the owner receives the error and rejects the request.
+        let (reply, events) = mpsc::sync_channel::<Reply<Event>>(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let owner = thread::spawn(move || {
+            let mut wire = Wire { reply: &reply };
+            reply.send(Ok(Event::Token(5))).unwrap();
+            let err = wire.call(Call::SeedChain).unwrap_err();
+            reply.send(Ok(Event::Rejected(err))).unwrap();
+        });
+        let mut host = script();
+        host.fail_on = Some(Call::SeedChain);
+        assert!(
+            matches!(pump(&events, &stop, true, &mut host), Pumped::Rejected(e) if e.contains("scripted"))
+        );
+        owner.join().unwrap();
+
+        // A notice without an answer: the request is cancelled, then failed.
+        let (reply, events) = mpsc::sync_channel::<Reply<Event>>(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let seen_stop = stop.clone();
+        let notice = Call::SeedProgress {
+            proposed: DRAFT_K,
+            accepted: 0,
+        };
+        let owner = thread::spawn(move || {
+            let mut wire = Wire { reply: &reply };
+            reply.send(Ok(Event::Token(5))).unwrap();
+            assert_eq!(wire.call(notice), Ok(None));
+            // A later call is refused without reaching the failed host again.
+            assert!(wire.call(Call::SeedChain).is_err());
+            while !seen_stop.load(Ordering::Relaxed) {
+                thread::yield_now();
+            }
+            reply.send(Ok(Event::Done(Box::default()))).unwrap();
+        });
+        let mut host = script();
+        host.fail_on = Some(notice);
+        assert!(
+            matches!(pump(&events, &stop, true, &mut host), Pumped::Rejected(e) if e.contains("scripted"))
+        );
+        owner.join().unwrap();
+        assert_eq!(host.calls.len(), 1);
+
+        // The owner's own failures and its disappearance are fatal.
+        let (reply, events) = mpsc::sync_channel::<Reply<Event>>(1);
+        reply.send(Err("device".into())).unwrap();
+        assert!(
+            matches!(pump(&events, &stop, false, &mut script()), Pumped::Fatal(e) if e == "device")
+        );
+        drop(reply);
+        assert!(matches!(
+            pump(&events, &stop, false, &mut script()),
+            Pumped::Fatal(_)
+        ));
+    }
+
+    #[test]
+    fn a_host_cancel_sets_the_owner_stop_flag() {
+        let (reply, events) = mpsc::sync_channel::<Reply<Event>>(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let seen_stop = stop.clone();
+        let owner = thread::spawn(move || {
+            let mut sent = 0;
+            while !seen_stop.load(Ordering::Relaxed) {
+                reply.send(Ok(Event::Token(sent))).unwrap();
+                sent += 1;
+                assert!(sent < 10_000, "the cancel never arrived");
+            }
+            let report = GenReport {
+                stopped_by_cancel: true,
+                ..GenReport::default()
+            };
+            reply.send(Ok(Event::Done(Box::new(report)))).unwrap();
+        });
+        let mut host = script();
+        host.cancel_after = Some(3);
+        let Pumped::Done(report) = pump(&events, &stop, false, &mut host) else {
+            panic!("a cancelled request still reports");
+        };
+        owner.join().unwrap();
+        assert!(report.stopped_by_cancel && host.tokens.len() >= 3);
+    }
+
+    #[test]
+    fn a_wire_without_a_host_fails_instead_of_blocking() {
+        let (reply, events) = mpsc::sync_channel::<Reply<Event>>(1);
+        drop(events);
+        let mut wire = Wire { reply: &reply };
+        assert!(wire.call(Call::Anchor).is_err());
+        assert!(wire.call(Call::SeedChain).is_err());
+        // An answer channel dropped unanswered is an error too.
+        let (reply, events) = mpsc::sync_channel::<Reply<Event>>(1);
+        let dropper = thread::spawn(move || drop(events.recv().unwrap()));
+        assert!(Wire { reply: &reply }.call(Call::SeedChain).is_err());
+        dropper.join().unwrap();
     }
 }

@@ -736,12 +736,30 @@ fn every_staged_kernel_has_a_billed_window() -> Result<()> {
 #[test]
 #[ignore = "requires the pinned Direct DSpine objects in GAUDIUM_KERNELS, no card"]
 fn full_context_authenticated_lowering() -> Result<()> {
+    full_context_lowering(false)
+}
+
+// The same long-context lowering for a DFusion seed's target-only programs.
+#[test]
+#[ignore = "requires the pinned Direct DSpine objects in GAUDIUM_KERNELS, no card"]
+fn full_context_seed_lowering() -> Result<()> {
+    full_context_lowering(true)
+}
+
+fn full_context_lowering(seed: bool) -> Result<()> {
     let dir = std::env::var("GAUDIUM_KERNELS")?;
     for fp8 in [true, false] {
         let (s, mut d) = model(fp8);
         plan_context(&mut d, LONG)?;
-        let gs = graphs(&s, &d);
-        let mut l = layout::Layout::plan(&gs, true)?;
+        let (gs, mut l) = if seed {
+            let gs = seed_graphs(&s, LONG);
+            let l = layout::Layout::plan_seed(&gs, true)?;
+            (gs, l)
+        } else {
+            let gs = graphs(&s, &d);
+            let l = layout::Layout::plan(&gs, true)?;
+            (gs, l)
+        };
         l.split_k0 = true;
         let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
         let mut lib = step::Library::new();
@@ -787,7 +805,14 @@ fn full_context_authenticated_lowering() -> Result<()> {
                             &mut lib,
                             dir.as_ref(),
                         )?;
-                        assert_eq!(paired.len(), step::stagger::STAGES);
+                        assert_eq!(
+                            paired.len(),
+                            if seed {
+                                step::stagger::TARGET
+                            } else {
+                                step::stagger::STAGES
+                            }
+                        );
                     }
                 }
             }
@@ -804,6 +829,11 @@ fn full_context_authenticated_lowering() -> Result<()> {
                 }
                 let parts = step::lower(&g, v, &mut lib, dir.as_ref(), true)?;
                 assert!(!parts.is_empty());
+                let drafter = parts
+                    .iter()
+                    .filter(|p| p.is_readout() || layout::drafter_field(p.name()))
+                    .count();
+                assert_eq!(drafter == 0, seed || t == 1, "T{t}");
             }
             // Two paired 512-row tiles with their attention glue, as the
             // runtime prepares them.
@@ -846,7 +876,7 @@ fn full_context_authenticated_lowering() -> Result<()> {
                 for tile in [&first, &second] {
                     assert_eq!((tile[0].name(), tile[0].len()), ("embed", 1));
                 }
-                assert!(step::tall::plan(first, second)?.len() > 32);
+                assert!(step::tall::plan_for(first, second, seed)?.len() > 32);
                 // Glue for an unpaired tile is refused.
                 assert!(step::pages::glue(&l, l.bind(slab, t, false)?, &mut lib, dir.as_ref(), Some(sram), values8)
                     .is_err());
@@ -856,3 +886,406 @@ fn full_context_authenticated_lowering() -> Result<()> {
     Ok(())
 }
 
+// A DFusion seed verifier: the target's programs alone.
+
+fn seed_config(ctx: u64, widths: &[u64]) -> crate::engine::EngineConfig {
+    let mut cfg = crate::engine::EngineConfig::new("model".into(), "kernels".into());
+    cfg.max_ctx = ctx;
+    cfg.spec = Some(spec::SpecConfig {
+        method: spec::SpecMethod::DFusion,
+        draft_k: widths.to_vec(),
+    });
+    cfg
+}
+
+#[test]
+fn seed_admission_takes_one_fixed_width_and_no_drafter_option() {
+    use crate::engine::fp8_graph::WeightPrecision;
+    assert_eq!(engine::seed_shape(&seed_config(KV_CHUNK, &[])), Ok(7));
+    for ctx in [KV_CHUNK, LONG] {
+        for k in [7, 15] {
+            assert_eq!(engine::seed_shape(&seed_config(ctx, &[k])), Ok(k));
+        }
+    }
+    for widths in [&[0][..], &[1], &[3], &[8], &[16], &[15, 7], &[7, 7]] {
+        assert!(engine::seed_shape(&seed_config(KV_CHUNK, widths)).is_err());
+        // The public entry refuses the same shapes before it reads a checkpoint.
+        assert!(seed_width(&seed_config(KV_CHUNK, widths)).is_err());
+    }
+    let mut cfg = seed_config(KV_CHUNK, &[7]);
+    cfg.step.draft_fp8 = Some(true);
+    assert!(engine::seed_shape(&cfg).is_err());
+    assert!(engine::seed_shape(&seed_config(8192, &[7])).is_err());
+    cfg = seed_config(KV_CHUNK, &[7]);
+    cfg.lanes = 2;
+    assert!(engine::seed_shape(&cfg).is_err());
+    cfg = seed_config(KV_CHUNK, &[7]);
+    cfg.prefix_slots = 2;
+    assert!(engine::seed_shape(&cfg).is_err());
+    cfg.prefix_slots = 1;
+    assert_eq!(engine::seed_shape(&cfg), Ok(7));
+    // Any other method is not a seed, and a seed is not DSpine.
+    cfg.spec = None;
+    assert!(engine::seed_shape(&cfg).is_err());
+    cfg.spec = Some(spec::SpecConfig {
+        method: spec::SpecMethod::DSpine {
+            draft_model: "draft".into(),
+        },
+        draft_k: vec![7],
+    });
+    assert!(engine::seed_shape(&cfg).is_err());
+    assert!(engine::descriptor(&seed_config(KV_CHUNK, &[7])).is_err());
+    // Only the qualified dense target, at either supported precision.
+    let target = spec::dspine::tests::target_27b;
+    for (precision, fp8) in [(WeightPrecision::Bf16, false), (WeightPrecision::Fp8, true)] {
+        let mut cfg = seed_config(KV_CHUNK, &[15]);
+        cfg.precision = precision;
+        assert_eq!(
+            engine::qualify(target(), &cfg, "seed").unwrap().fp8_weights,
+            fp8
+        );
+    }
+    let mut other = target();
+    other.n_layers = 32;
+    assert!(engine::qualify(other, &seed_config(KV_CHUNK, &[7]), "seed").is_err());
+    let mut other = target();
+    other.vocab -= 1;
+    assert!(engine::qualify(other, &seed_config(KV_CHUNK, &[7]), "seed").is_err());
+}
+
+#[test]
+fn a_seed_request_is_the_loaded_width_or_true_k0() {
+    use crate::dfusion::Tap;
+    let widths = |p: &GenParams, prompt: usize| {
+        engine::seed_request_widths(KV_CHUNK, 7, prompt, p).map(|(w, _)| w)
+    };
+    let mut p = GenParams {
+        max_new: 32,
+        ..GenParams::default()
+    };
+    // No head, or a head that is not promoted: the target alone.
+    assert_eq!(widths(&p, 10), Ok(vec![]));
+    p.dfusion = Some(Tap::remote(1, false));
+    assert_eq!(widths(&p, 10), Ok(vec![]));
+    // A pinned width is honoured or refused, never ignored.
+    p.spec_k = Some(7);
+    assert!(widths(&p, 10).is_err());
+    p.dfusion = Some(Tap::remote(0, true));
+    assert_eq!(widths(&p, 10), Ok(vec![7]));
+    assert_eq!(
+        engine::seed_request_widths(KV_CHUNK, 7, 10, &p).unwrap().1,
+        32
+    );
+    p.spec_k = None;
+    assert_eq!(widths(&p, 10), Ok(vec![7]));
+    p.force_draft_k = Some(7);
+    assert_eq!(widths(&p, 10), Ok(vec![7]));
+    p.spec_k = Some(15);
+    assert!(widths(&p, 10).is_err());
+    p.spec_k = None;
+    for other in [1, 3, 8, 15, 16] {
+        p.force_draft_k = Some(other);
+        assert!(widths(&p, 10).is_err(), "{other}");
+    }
+    assert!(engine::seed_request_widths(KV_CHUNK, 15, 10, &p).is_err());
+    p.force_draft_k = Some(15);
+    assert_eq!(
+        engine::seed_request_widths(KV_CHUNK, 15, 10, &p).map(|(w, _)| w),
+        Ok(vec![15])
+    );
+    assert!(engine::seed_request_widths(KV_CHUNK, 8, 10, &p).is_err());
+    // Every bypass is K=0, and contradicts a non-zero pin.
+    p.force_draft_k = None;
+    for bypass in 0..3 {
+        let mut q = p.clone();
+        match bypass {
+            0 => q.non_speculative = true,
+            1 => q.k0_plain = true,
+            _ => q.spec_k = Some(0),
+        }
+        assert_eq!(widths(&q, 10), Ok(vec![]));
+        if bypass < 2 {
+            q.spec_k = Some(7);
+            assert!(widths(&q, 10).is_err());
+        }
+    }
+    // The sequence budget keeps the last step's verify rows in the context.
+    for ctx in [KV_CHUNK, LONG] {
+        for width in [7, 15] {
+            let mut prompt = ctx as usize;
+            while engine::seed_request_widths(ctx, width, prompt, &p).is_err() {
+                prompt -= 1;
+            }
+            let (ks, max_new) = engine::seed_request_widths(ctx, width, prompt, &p).unwrap();
+            assert_eq!(ks, [width]);
+            assert!(max_new >= 1 && (prompt + max_new) as u64 + width <= ctx);
+        }
+    }
+    p.sample_check = true;
+    assert!(widths(&p, 10).is_err());
+}
+
+#[test]
+fn a_seed_chain_keeps_the_anchor_the_width_and_the_vocabulary() {
+    let chain: Vec<i32> = (5..21).collect();
+    for rows in [8, 16] {
+        assert_eq!(runtime::seed_ids(&[5], 5, rows, false).unwrap(), [5]);
+        assert!(runtime::seed_ids(&[5], 5, rows, true).is_err());
+        assert!(runtime::seed_ids(&[6], 5, rows, false).is_err());
+        assert!(runtime::seed_ids(&[-1], u32::MAX, rows, false).is_err());
+        assert!(runtime::seed_ids(&[], 5, rows, false).is_err());
+        assert!(runtime::seed_ids(&[5, 6], 5, rows, false).is_err());
+        assert_eq!(
+            runtime::seed_ids(&chain[..rows], 5, rows, false).unwrap(),
+            runtime::seed_ids(&chain[..rows], 5, rows, true).unwrap()
+        );
+        assert_eq!(
+            runtime::seed_ids(&chain[..rows], 5, rows, true).unwrap(),
+            (5..5 + rows as u32).collect::<Vec<_>>()
+        );
+        assert!(runtime::seed_ids(&chain[..rows], 6, rows, true).is_err());
+        assert!(runtime::seed_ids(&chain[..rows - 1], 5, rows, true).is_err());
+        for bad in [-1, 248_320, i32::MAX] {
+            let mut wrong = chain[..rows].to_vec();
+            wrong[rows - 1] = bad;
+            assert!(runtime::seed_ids(&wrong, 5, rows, true).is_err());
+        }
+    }
+    assert!(runtime::seed_ids(&chain[..8], 5, 16, true).is_err());
+    for rows in [0, 1, 2, 4, 7, 9, 15] {
+        assert!(runtime::seed_ids(&chain[..rows], 5, rows, true).is_err(), "{rows}");
+        assert!(runtime::seed_ids(&[5], 5, rows, false).is_err());
+    }
+    assert_eq!(
+        runtime::seed_ids(&[248_319; 8], 248_319, 8, true).unwrap(),
+        [248_319; 8]
+    );
+}
+
+#[test]
+fn seed_layouts_hold_the_target_alone_in_every_supported_shape() -> Result<()> {
+    for fp8 in [false, true] {
+        for ctx in [KV_CHUNK, LONG] {
+            let (s, mut d) = model(fp8);
+            plan_context(&mut d, ctx)?;
+            let gs = seed_graphs(&s, ctx);
+            let mut widths = vec![1, 8, 16, 64, 128, 256];
+            if ctx == LONG && fp8 {
+                widths.push(512);
+            }
+            assert_eq!(gs.iter().map(|(t, _)| *t).collect::<Vec<_>>(), widths);
+            for cache in [false, true] {
+                let full = layout::Layout::plan(&graphs(&s, &d), cache)?;
+                let l = layout::Layout::plan_seed(&gs, cache)?;
+                assert!(l.seed && !full.seed);
+                assert_eq!((l.long(), l.context()), (ctx == LONG, ctx));
+                assert_eq!(l.prompt_rows, full.prompt_rows);
+                l.check_overlay();
+                // No drafter weight, cache, ring, table or workspace.
+                for name in l.fields.keys().chain(l.constants.keys()) {
+                    assert!(!layout::drafter_field(name), "{name}");
+                }
+                // Every target constant, and only those, at the same size.
+                for (name, feed) in &full.constants {
+                    assert_eq!(
+                        l.constants.get(name) == Some(feed),
+                        !layout::drafter_field(name),
+                        "{name}"
+                    );
+                }
+                assert!(l.constants.keys().all(|k| full.constants.contains_key(k)));
+                // The target packer alone uploads every one of them.
+                for name in l.constants.keys() {
+                    assert!(!spec::dspine::is_drafter_weight(name), "{name}");
+                }
+                let mut target_weights = 0;
+                let mut target_kv = 0;
+                for (name, f) in &full.fields {
+                    if layout::drafter_field(name) {
+                        continue;
+                    }
+                    if full.constants.contains_key(name) {
+                        assert_eq!(l.fields[name].bytes, f.bytes, "{name}");
+                        target_weights += f.bytes.next_multiple_of(CACHE_LINE);
+                    } else if layout::kv(name) {
+                        assert_eq!(l.fields[name].bytes, f.bytes, "{name}");
+                        target_kv += f.bytes;
+                    }
+                }
+                assert_eq!(l.weight_bytes, target_weights);
+                assert_eq!(l.kv_bytes, target_kv);
+                assert_eq!(l.pinned_kv, full.pinned_kv);
+                assert!(l.weight_bytes < full.weight_bytes && l.kv_bytes < full.kv_bytes);
+                assert!(l.bytes < full.bytes);
+                // The reported plan is the allocation, with no drafter part.
+                for images in [false, true] {
+                    let profile = commands::Profile {
+                        fp8,
+                        prefix: cache,
+                        images,
+                    };
+                    for choice in profile.for_context(ctx == LONG)? {
+                        for extra in [0, 1_918_976] {
+                            let (config, ledger) = runtime::memory(&l, extra, choice.plan)?;
+                            let (wide, _) = runtime::memory(&full, extra, choice.plan)?;
+                            assert!(config.hbm_bytes < wide.hbm_bytes);
+                            let report = engine::report(&l, extra, ledger, choice.plan)?;
+                            assert!(report.unclassified().is_empty());
+                            assert_eq!(report.totals(), ledger);
+                            assert_eq!(report.part_bytes("NIC readouts"), extra);
+                            for part in ["DSpine weights", "DSpine KV", "DSpine workspace"] {
+                                assert_eq!(report.part_bytes(part), 0, "{part}");
+                            }
+                            assert!(report.part_bytes("target weights") > 0);
+                            assert!(report.part_bytes("target KV") > 0);
+                            assert_eq!(
+                                report.part_bytes("resident prefix"),
+                                l.fields.get(snapshot::BACKUP).map_or(0, |f| f.bytes)
+                            );
+                            let mut wrong = ledger;
+                            wrong[0] += 1;
+                            assert!(engine::report(&l, extra, wrong, choice.plan).is_err());
+                        }
+                    }
+                }
+                let end = l.fields.get(snapshot::BACKUP).map_or(l.bytes, |f| f.offset);
+                assert_eq!(clear::reset_end(&l, l.bytes)?, end);
+                // Every tapped layer output keeps a 16-row decode plane.
+                let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
+                let planes = nic::observer_planes(&l, slab)?;
+                assert_eq!(planes.len(), 64);
+                for (i, plane) in planes.iter().enumerate() {
+                    assert_eq!(plane.bytes(), 16 * 10240);
+                    assert!(planes[..i].iter().all(|p| !p.overlaps(*plane)));
+                }
+                // The two layout kinds cannot stand in for each other.
+                assert!(layout::Layout::plan_seed(&graphs(&s, &d), cache).is_err());
+                let mut marked = layout::Layout::plan(&graphs(&s, &d), cache)?;
+                marked.seed = true;
+                let plan = profile_plan(fp8, cache);
+                let (_, ledger) = runtime::memory(&marked, 0, plan)?;
+                assert!(engine::report(&marked, 0, ledger, plan).is_err());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn profile_plan(fp8: bool, prefix: bool) -> g2cf_exec::runtime::dag::StockCommandPlan {
+    commands::Profile {
+        fp8,
+        prefix,
+        images: true,
+    }
+    .choices()
+    .unwrap()
+    .last()
+    .unwrap()
+    .plan
+}
+
+#[test]
+fn seed_graphs_are_the_target_nodes_of_the_drafter_graphs() -> Result<()> {
+    for fp8 in [false, true] {
+        for ctx in [KV_CHUNK, LONG] {
+            let (s, mut d) = model(fp8);
+            plan_context(&mut d, ctx)?;
+            for ((t, seed), (width, full)) in seed_graphs(&s, ctx).iter().zip(&graphs(&s, &d)) {
+                assert_eq!(t, width);
+                let (seed, full) = (seed.node_io_views(), full.node_io_views());
+                // The drafter is appended after the target, which a seed keeps whole.
+                assert!(seed.len() < full.len() || *t == 1, "T{t}");
+                for (a, b) in seed.iter().zip(&full) {
+                    assert_eq!((a.name, a.guid), (b.name, b.guid), "T{t}");
+                    let shape = |n: &crate::synapse::graph::NodeIoView<'_>| {
+                        n.inputs
+                            .iter()
+                            .chain(&n.outputs)
+                            .map(|v| (v.name.to_string(), v.dims.to_vec(), v.bytes))
+                            .collect::<Vec<_>>()
+                    };
+                    assert_eq!(shape(a), shape(b), "T{t} {}", a.name);
+                }
+                let last = seed.last().unwrap();
+                match *t {
+                    1 => assert_eq!(seed.len(), full.len()),
+                    8 | 16 => {
+                        assert_eq!((last.name, last.guid), ("accept", "gaudium_accept_t"));
+                        assert!(full[seed.len()..]
+                            .iter()
+                            .all(|n| n.name != "accept" && !n.name.starts_with('L')));
+                    }
+                    _ => {
+                        assert!(last.name.starts_with("L63_"), "{}", last.name);
+                        assert_eq!(full[seed.len()].name, "ctx_concat");
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the pinned Direct DSpine objects in GAUDIUM_KERNELS, no card"]
+fn seed_lowering_has_target_sections_only() -> Result<()> {
+    let dir = std::env::var("GAUDIUM_KERNELS")?;
+    use commands::Attention::{Early, Full};
+    for fp8 in [false, true] {
+        for ctx in [KV_CHUNK, LONG] {
+            let (s, mut d) = model(fp8);
+            plan_context(&mut d, ctx)?;
+            let gs = seed_graphs(&s, ctx);
+            let l = layout::Layout::plan_seed(&gs, true)?;
+            let full = layout::Layout::plan(&graphs(&s, &d), true)?;
+            let slab = Arena::hbm(0x1001_6000_8000_0000, full.bytes)?.backing();
+            let mut lib = step::Library::new();
+            let mut wide = step::Library::new();
+            for ((t, g), (_, reference)) in gs.iter().zip(&graphs(&s, &d)) {
+                let (t, attention) = (*t, if ctx == LONG || *t == 512 { Full } else { Early });
+                if t == 512 {
+                    // A lone 512-row tile lowers with its SRAM views in the
+                    // runner. Its paired stages are planned below.
+                    continue;
+                }
+                for odd in [false, true] {
+                    let mut v = l.bind(slab, t, odd)?;
+                    v.attention = attention;
+                    let parts = step::lower(g, v, &mut lib, dir.as_ref(), false)?;
+                    assert!(parts
+                        .iter()
+                        .all(|p| !p.is_readout() && !layout::drafter_field(p.name())));
+                    // The same target sections as the drafter-backed program.
+                    let mut w = full.bind(slab, t, odd)?;
+                    w.attention = attention;
+                    let mut dspine = step::lower(reference, w, &mut wide, dir.as_ref(), false)?;
+                    let drafter = dspine
+                        .iter()
+                        .position(|p| p.is_readout() || layout::drafter_field(p.name()))
+                        .unwrap_or(dspine.len());
+                    assert_eq!(drafter == dspine.len(), t == 1, "T{t}");
+                    dspine.truncate(drafter);
+                    assert_eq!(parts.len(), dspine.len(), "T{t}");
+                    for (a, b) in parts.iter().zip(&dspine) {
+                        assert_eq!((a.name(), a.len(), a.tiles()), (b.name(), b.len(), b.tiles()));
+                    }
+                    // A drafter graph cannot lower into a seed layout.
+                    if t != 1 {
+                        let mut marked = layout::Layout::plan(&graphs(&s, &d), true)?;
+                        marked.seed = true;
+                        let mut m = marked.bind(slab, t, odd)?;
+                        m.attention = attention;
+                        assert!(step::lower(reference, m, &mut wide, dir.as_ref(), false).is_err());
+                    }
+                }
+                if t == 256 {
+                    let mut v = l.bind(slab, 256, false)?;
+                    v.attention = attention;
+                    let stages = step::stagger::sections(g, v, &mut lib, dir.as_ref())?;
+                    assert_eq!(stages.len(), step::stagger::TARGET);
+                }
+            }
+        }
+    }
+    Ok(())
+}

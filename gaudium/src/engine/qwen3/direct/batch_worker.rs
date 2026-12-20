@@ -25,7 +25,7 @@ use std::{
 type Reply<T> = Result<T, String>;
 type Teardown = Arc<Mutex<Option<String>>>;
 
-const OPEN: u8 = 1;
+use crate::engine::direct_owner;
 const READY: u8 = 2;
 const GENERATE: u8 = 3;
 const TOKEN: u8 = 4;
@@ -36,7 +36,7 @@ const LANE_SESSION_START: u8 = 9;
 const LANE_STEP: u8 = 10;
 const LANE_STEP_RESULT: u8 = 11;
 const LANE_SESSION_END: u8 = 12;
-const VERSION: u64 = u64::from_le_bytes(*b"Q3BATCH1");
+const VERSION: u64 = u64::from_le_bytes(*b"Q3BDRAW1");
 const H6_PATH: &str = "/proc/self/fd/1";
 
 fn bad(why: &str) -> io::Error {
@@ -92,6 +92,8 @@ impl Link {
         self.send_u64(p.max_new)?;
         self.send_f32(p.temperature)?;
         self.send_f32(p.top_p)?;
+        self.send_f32(p.min_p)?;
+        self.tag(u8::from(p.coupled) | (u8::from(p.draft_trunc) << 1))?;
         self.send_u64(p.top_k)?;
         self.send_u64(p.seed)?;
         self.tag(u8::from(p.stop_on_eos))?;
@@ -115,6 +117,11 @@ impl Link {
         let max_new = self.recv_u64()?;
         let temperature = self.recv_f32()?;
         let top_p = self.recv_f32()?;
+        let min_p = self.recv_f32()?;
+        let sampling = self.code()?;
+        if sampling > 3 {
+            return Err(bad("unknown Direct sampler flags"));
+        }
         let top_k = self.recv_u64()?;
         let seed = self.recv_u64()?;
         let stop_on_eos = self.code()? != 0;
@@ -137,6 +144,9 @@ impl Link {
         params.max_new = max_new;
         params.temperature = temperature;
         params.top_p = top_p;
+        params.min_p = min_p;
+        params.coupled = sampling & 1 != 0;
+        params.draft_trunc = sampling & 2 != 0;
         params.top_k = top_k;
         params.seed = seed;
         params.stop_on_eos = stop_on_eos;
@@ -211,6 +221,14 @@ struct Proxy {
 }
 
 pub fn start(cfg: &EngineConfig, h6: &Path) -> Reply<Box<dyn GenEngine>> {
+    start_with_grant(cfg, h6, None)
+}
+
+pub(crate) fn start_with_grant(
+    cfg: &EngineConfig,
+    h6: &Path,
+    grant: direct_owner::Grant<'_>,
+) -> Reply<Box<dyn GenEngine>> {
     crate::nic::options::untapped_reason("Qwen3.8 Direct batch", "its step taps are not wired yet")?;
     let spec = crate::engine::model_spec(&cfg.model_dir)?;
     let lanes = cfg.lanes.max(1);
@@ -219,16 +237,19 @@ pub fn start(cfg: &EngineConfig, h6: &Path) -> Reply<Box<dyn GenEngine>> {
         return Err("Qwen3.8 Direct batch memory plan does not match layout total".into());
     }
     mem_report.log_plan();
-    mem_report.publish_live(&crate::live_report::LiveReporter::for_active_device(&cfg.model_dir));
     let h6_file = File::open(h6).map_err(|e| format!("open Direct H6: {e}"))?;
     let (parent, socket) = UnixStream::pair().map_err(|e| e.to_string())?;
     let link = Link::new(parent).map_err(|e| e.to_string())?;
-    let child = Command::new("/proc/self/exe")
+    let mut cmd = Command::new("/proc/self/exe");
+    direct_owner::stock_environment(&mut cmd)?;
+    let open = direct_owner::configure(&mut cmd, grant)?;
+    let child = cmd
         .arg("--q3-direct-batch-worker")
         .stdin(Stdio::from(std::os::unix::io::OwnedFd::from(socket)))
         .stdout(Stdio::from(h6_file))
         .spawn()
         .map_err(|e| format!("spawn Qwen3.8 Direct batch worker: {e}"))?;
+    drop(cmd);
     let teardown: Teardown = cfg.teardown_err.clone().unwrap_or_default();
     let mut proxy = Proxy {
         link,
@@ -241,7 +262,7 @@ pub fn start(cfg: &EngineConfig, h6: &Path) -> Reply<Box<dyn GenEngine>> {
         broken: false,
     };
     let init = (|| -> io::Result<Reply<()>> {
-        proxy.link.tag(OPEN)?;
+        proxy.link.tag(open)?;
         proxy.link.send_u64(VERSION)?;
         proxy.link.send_path(&cfg.model_dir)?;
         proxy.link.send_path(&cfg.kernels_dir)?;
@@ -263,13 +284,12 @@ pub fn start(cfg: &EngineConfig, h6: &Path) -> Reply<Box<dyn GenEngine>> {
         }
     })();
     match init {
-        Ok(Ok(())) => Ok(Box::new(proxy)),
+        Ok(Ok(())) if proxy.ledger == mem_report.totals() => Ok(Box::new(proxy)),
+        Ok(Ok(())) => Err("Direct worker memory ledger differs from its plan".into()),
         Ok(Err(e)) => {
-            let _ = proxy.child.kill();
             Err(e)
         }
         Err(e) => {
-            let _ = proxy.child.kill();
             Err(format!("start Qwen3.8 Direct batch worker: {e}"))
         }
     }
@@ -279,15 +299,7 @@ impl Drop for Proxy {
     fn drop(&mut self) {
         let _ = self.link.tag(CLOSE);
         let _ = self.link.flush();
-        for _ in 0..100 {
-            match self.child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-                Err(_) => return,
-            }
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        direct_owner::finish_child(&mut self.child, self.link.read.get_ref(), &self.teardown);
     }
 }
 
@@ -542,8 +554,10 @@ pub fn serve_worker() -> Reply<()> {
     let fd = unsafe { OwnedFd::from_raw_fd(0) };
     let socket = UnixStream::from(fd);
     let mut link = Link::new(socket).map_err(|e| e.to_string())?;
+    let parent = direct_owner::parent(link.code().map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
     let opened = (|| -> io::Result<Reply<(EngineConfig, PathBuf, u64)>> {
-        if link.code()? != OPEN || link.recv_u64()? != VERSION {
+        if link.recv_u64()? != VERSION {
             return Err(bad("bad Q3 Direct batch worker open frame"));
         }
         let model_dir = PathBuf::from(link.recv_text()?);
@@ -565,7 +579,7 @@ pub fn serve_worker() -> Reply<()> {
         }
         Err(e) => return Err(format!("Q3 Direct batch worker open: {e}")),
     };
-    let mut srv = match Q3BatchLaneServer::open(&cfg, &h6, lanes as u32) {
+    let mut srv = match Q3BatchLaneServer::open_with_parent(&cfg, &h6, lanes as u32, parent) {
         Ok(s) => s,
         Err(e) => {
             let _ = link.tag(ERROR);
@@ -616,8 +630,7 @@ pub fn serve_worker() -> Reply<()> {
             }
         }
     }
-    let _ = srv.close();
-    Ok(())
+    srv.close().map_err(|e| format!("Direct batch close: {e}"))
 }
 
 fn serve_session(link: &mut Link, srv: &mut Q3BatchLaneServer) -> Reply<()> {
@@ -691,4 +704,30 @@ fn serve_one(link: &mut Link, srv: &mut Q3BatchLaneServer) -> Reply<()> {
             return Ok(());
         }
     }
+}
+
+#[test]
+fn batch_wire_preserves_draw_settings() -> io::Result<()> {
+    let (sender, receiver) = UnixStream::pair()?;
+    let mut tx = Link::new(sender)?;
+    let mut rx = Link::new(receiver)?;
+    for (coupled, draft_trunc) in [(true, false), (false, true)] {
+        let p = GenParams {
+            temperature: 0.65,
+            top_k: 30,
+            top_p: 0.92,
+            min_p: 0.07,
+            seed: 0xbbaa_9988_7766_5544,
+            coupled,
+            draft_trunc,
+            ..Default::default()
+        };
+        tx.send_params(&p)?;
+        tx.flush()?;
+        let q = rx.recv_params()?;
+        assert_eq!((q.temperature, q.top_p, q.min_p), (p.temperature, p.top_p, p.min_p));
+        assert_eq!((q.seed, q.top_k), (p.seed, p.top_k));
+        assert_eq!((q.coupled, q.draft_trunc), (coupled, draft_trunc));
+    }
+    Ok(())
 }

@@ -1,4 +1,5 @@
 mod confidence;
+mod image;
 mod request;
 mod reset;
 mod speculate;
@@ -9,7 +10,7 @@ use crate::engine::insight::direct::{observer::Reports, DirectPlan};
 use crate::{
     engine::{
         mem_report::MemReport,
-        qwen4::{HostPle, KV_CHUNK},
+        qwen4::HostPle,
         qwen4_ple::PleContext,
         ModelSpec,
     },
@@ -32,6 +33,9 @@ pub(super) struct Pair<'a> {
     pub(super) plan: &'a RowsPlan,
     pub(super) bindings: RowsBindings<'a>,
     pub(super) programs: [Vec<Part>; 2],
+    // When vision is enabled, projected rows replace just the token
+    // gathers. Both paths share one target program per state parity.
+    lookup: [Option<PreparedDag>; 2],
     pub(super) storage: ResidentBuffer,
     pub(super) published: Vec<u32>,
     pub(super) widths: rows::Rows,
@@ -76,6 +80,17 @@ impl<'a> Pair<'a> {
         p: &'a RowsPlan,
         auth: &Auth<'_>,
     ) -> Result<Self> {
+        Self::with_vision(s, lease, buf, p, auth, false)
+    }
+
+    fn with_vision(
+        s: &mut DagSession,
+        lease: &Lease,
+        buf: Buffers,
+        p: &'a RowsPlan,
+        auth: &Auth<'_>,
+        vision: bool,
+    ) -> Result<Self> {
         let t = p.rows;
         let width = rows::Rows::new(t.min(8).try_into()?)?;
         let mut set = Active::new();
@@ -108,6 +123,7 @@ impl<'a> Pair<'a> {
             set.insert(name, (handle, entry));
         }
         let mut pairs = vec![];
+        let mut lookup = [None, None];
         let mut counts = None;
         for odd in [false, true] {
             lease.verify()?;
@@ -131,7 +147,21 @@ impl<'a> Pair<'a> {
                 return Err("route init drift".into());
             }
             let mut parts = vec![];
-            for section in seq.sections(p)? {
+            for mut section in seq.sections(p)? {
+                if vision && t == image::ROWS as u64 && parts.is_empty() {
+                    let prefix = image::split_lookup(&mut section, t)?;
+                    let dag = s.prepare_tiled_mixed_pipeline(|binder| {
+                        let nodes = prefix.iter().map(|op| {
+                            Ok(Node { op: op.bind(binder, &set)?, after: vec![] })
+                        }).collect::<Result<Vec<_>>>()?;
+                        binder.with_tiled_dependencies(nodes)
+                    }).map_err(|e| format!("prepare token gathers T{t} odd={odd}: {e}"))?;
+                    if dag.uses_compact_mme() || dag.increments() == 0 {
+                        return Err("invalid token gather prefix".into());
+                    }
+                    s.verify_program(&dag)?;
+                    lookup[usize::from(odd)] = Some(dag);
+                }
                 let mandatory = section.controls();
                 let dag = s
                     .prepare_tiled_mixed_pipeline(|binder| {
@@ -184,12 +214,16 @@ impl<'a> Pair<'a> {
             plan: p,
             bindings: bind()?,
             programs: pairs.try_into().map_err(|_| "missing program parity")?,
+            lookup,
             storage,
             published,
             widths: width,
         })
     }
     fn verify(&self, s: &mut DagSession) -> Result<()> {
+        for dag in self.lookup.iter().flatten() {
+            s.verify_program(dag)?;
+        }
         for part in self.programs.iter().flatten() {
             s.verify_program(&part.program)?;
         }
@@ -226,6 +260,7 @@ struct Reply {
     repicked: bool,
 }
 struct Lane {
+    limit: usize,
     pos: usize,
     odd: bool,
     prev: usize,
@@ -233,6 +268,14 @@ struct Lane {
     ctx: PleContext,
 }
 impl Lane {
+    fn new(s: &Session<'_, '_>) -> Self {
+        Self {
+            limit: s.pairs[0].plan.max_ctx as usize,
+            pos: 0, odd: false, prev: 1, slot: 0,
+            ctx: PleContext::new(&s.ple.cfg),
+        }
+    }
+
     // TODO(rusty-bends-overhaul): only committed inputs advance PLE and
     // cursor. The previous step's row, never the proposal width, selects state.
     fn advance(&mut self, t: &[i32], count: usize) -> Result<()> {
@@ -241,7 +284,7 @@ impl Lane {
             || self
                 .pos
                 .checked_add(count)
-                .is_none_or(|p| p > KV_CHUNK as usize)
+                .is_none_or(|p| p > self.limit)
         {
             return Err("invalid committed prefix".into());
         }
@@ -265,6 +308,9 @@ impl Session<'_, '_> {
         Ok(())
     }
     fn step(&mut self, l: &Lane, input: &[i32]) -> Result<Reply> {
+        self.step_with(l, input, None)
+    }
+    fn step_with(&mut self, l: &Lane, input: &[i32], residual: Option<&[u8]>) -> Result<Reply> {
         self.lease.verify()?;
         if crate::signals::term_requested() {
             return Err("stop requested between steps".into());
@@ -277,7 +323,8 @@ impl Session<'_, '_> {
             .ok_or("width unavailable")?;
         if input.iter().any(|&i| !(0..248320).contains(&i))
             || l.slot >= l.prev
-            || l.pos.checked_add(t).is_none_or(|v| v > 4096)
+            || l.limit as u64 != pair.plan.max_ctx
+            || l.pos.checked_add(t).is_none_or(|v| v > l.limit)
         {
             return Err("invalid state cursor or token".into());
         }
@@ -302,7 +349,27 @@ impl Session<'_, '_> {
         self.buf.put(self.s, span("a_in")?, &control(l.slot)?)?;
         self.lease.verify()?;
         let uploaded = prepared.map(|_| Instant::now());
-        for part in &pair.programs[usize::from(l.odd)] {
+        let parity = usize::from(l.odd);
+        // TODO(rusty-bends-overhaul): exactly one producer of the initial
+        // residual completes before the first layer can read it.
+        match (&pair.lookup[parity], residual) {
+            (None, Some(_)) => return Err("no image-input program".into()),
+            (None, None) => {}
+            (Some(_), Some(rows)) => self.buf.put(self.s, span("R0")?, rows)?,
+            (Some(prefix), None) => {
+                let r = self.s.run(prefix)?;
+                if r.compute_increments != prefix.increments()
+                    || (r.mme_passthrough, r.mme_patched, r.mme_skipped) != (0, 0, 0)
+                {
+                    return Err("invalid token gather completion".into());
+                }
+                if let Some((stats, _)) = &mut self.counters {
+                    stats.add(&r);
+                }
+                self.lease.verify()?;
+            }
+        }
+        for part in &pair.programs[parity] {
             let r = self.s.run(&part.program)?;
             if r.mme_passthrough != part.stock
                 || !rows::counters(
@@ -353,7 +420,7 @@ impl Session<'_, '_> {
 pub(in crate::engine::qwen4::direct) struct Setup {
     plans: Vec<RowsPlan>,
     libraries: Vec<Library>,
-    draft: speculate::Plans,
+    draft: Option<speculate::Plans>,
     scratch: u64,
     pub(in crate::engine::qwen4::direct) config: DagConfig,
     pub(in crate::engine::qwen4::direct) report: MemReport,
@@ -362,14 +429,19 @@ impl Setup {
     pub(in crate::engine::qwen4::direct) fn build(
         spec: &ModelSpec,
         pins: &Path,
-        dir: &Path,
+        dir: Option<&Path>,
+        max_ctx: u64,
         taps: Option<&DirectPlan>,
     ) -> Result<Self> {
         use super::super::decode::{COMPACT, SETUP};
         use crate::verified::HbmCat::*;
+        // A long session never launches wide prefill. Its K/V gathers need
+        // only as many rows as the largest verification step.
+        let widest = if max_ctx == super::super::super::KV_CHUNK { super::super::planner::RING } else { 8 };
         let plans = WIDTHS
             .into_iter()
-            .map(|t| RowsPlan::build(spec, t))
+            .filter(|&t| t <= widest)
+            .map(|t| RowsPlan::build_ctx_capped(spec, t, max_ctx, widest))
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let layout = &plans[0].layout;
         let banks = packed::catalog(&plans[0])?;
@@ -382,8 +454,8 @@ impl Setup {
             .iter()
             .map(|p| proof(p, pins))
             .collect::<Result<Vec<_>>>()?;
-        let draft = speculate::Plans::create(dir, pins, spec, &plans)?;
-        let [weights, state, temp] = draft.memory();
+        let draft = dir.map(|dir| speculate::Plans::create(dir, pins, spec, &plans)).transpose()?;
+        let [weights, state, temp] = draft.as_ref().map_or([0; 3], speculate::Plans::memory);
         let scratch = plans
             .iter()
             .map(|p| p.scratch_bytes)
@@ -419,9 +491,9 @@ impl Setup {
             .ok_or("Direct alignment overflow")?;
         let config = DagConfig {
             hbm_bytes,
-            shared_bytes: 64 << 20,
+            shared_bytes: g2cf_exec::runtime::dag::MAX_SHARED_BYTES,
         }
-        .validate()?;
+        .validate_compact()?;
         let mut report = MemReport::new();
         for (cat, part, label, bytes) in [
             (CatWeights, "target", "weights and tables", layout.weights),
@@ -454,11 +526,11 @@ impl Setup {
         ] {
             report.add(cat, part, label, bytes)
         }
-        report.set_source("SCAL", "Direct-SCAL DFlash2");
+        report.set_source("SCAL", if draft.is_some() { "Direct-SCAL DFlash2" } else { "Direct-SCAL DFusion" });
         if !report.matches_plan(config.hbm_bytes + config.shared_bytes + SETUP + H6_BYTES + COMPACT)
             || !report.unclassified().is_empty()
         {
-            return Err("incomplete Direct DFlash2 memory plan".into());
+            return Err("incomplete Direct verifier memory plan".into());
         }
         Ok(Self {
             plans,
@@ -478,11 +550,12 @@ impl Setup {
         ple: &'a HostPle,
         store: &SafetensorsStore,
         spec: &'a ModelSpec,
+        vision: Option<(crate::vision::VisionSpec, u64)>,
     ) -> Result<Resident<'a, 'b>> {
         lease.verify()?;
         let cap = self.plans[0].layout.bytes();
         if !s.has_compact_mme() || s.hbm_max_alloc() < cap {
-            return Err("Direct DFlash2 needs one contiguous model segment".into());
+            return Err("Direct verifier needs one contiguous model segment".into());
         }
         let buf = Buffers {
             model: s.alloc_hbm(cap)?,
@@ -492,7 +565,10 @@ impl Setup {
         let mut pairs = vec![];
         for (p, lib) in self.plans.iter().zip(&self.libraries) {
             let auth = lib.authenticate(rows::Rows::new(p.rows.min(8).try_into()?)?)?;
-            pairs.push(Pair::build(s, lease, buf, p, &auth)?);
+            pairs.push(
+                Pair::with_vision(s, lease, buf, p, &auth, vision.is_some())
+                    .map_err(|e| format!("Direct target T{} setup: {e}", p.rows))?,
+            );
         }
         let mut session = Session {
             live,
@@ -503,7 +579,15 @@ impl Setup {
             pairs,
             counters: None,
         };
-        let draft = self.draft.prepare(&mut session)?;
+        let draft = match &self.draft {
+            Some(plans) => Proposer::Flash(Box::new(
+                plans.prepare(&mut session).map_err(|e| format!("Direct DFlash2 setup: {e}"))?,
+            )),
+            None => Proposer::Seed(
+                reset::Reset::new(&mut session, [], [])
+                    .map_err(|e| format!("Direct target reset setup: {e}"))?,
+            ),
+        };
         session.verify()?;
         packed::upload(
             &self.plans[0],
@@ -515,9 +599,13 @@ impl Setup {
             lease,
             live,
         )?;
-        live.set_notes("loading DFlash2 weights");
-        self.draft.load(&mut session, &draft, spec, store)?;
+        if let (Some(plans), Proposer::Flash(device)) = (&self.draft, &draft) {
+            live.set_notes("loading DFlash2 weights");
+            plans.load(&mut session, device, spec, store)?;
+        }
+        let vision = vision.map(|(vs, budget)| image::Tower::load(store, vs, budget)).transpose()?;
         let model = Resident {
+            vision,
             session,
             draft,
             spec,
@@ -525,14 +613,42 @@ impl Setup {
         Ok(model)
     }
 }
+enum Proposer {
+    Flash(Box<speculate::Device>),
+    Seed(reset::Reset),
+}
+
+impl Proposer {
+    fn fresh(&self, s: &mut Session<'_, '_>) -> Result<Lane> {
+        match self {
+            Self::Flash(device) => device.fresh(s),
+            Self::Seed(reset) => {
+                reset.run(s)?;
+                Ok(Lane::new(s))
+            }
+        }
+    }
+}
+
 pub(in crate::engine::qwen4::direct) struct Resident<'a, 'b> {
     session: Session<'a, 'b>,
-    draft: speculate::Device,
+    draft: Proposer,
+    vision: Option<image::Tower>,
     spec: &'a ModelSpec,
 }
 impl Resident<'_, '_> {
+    pub(in crate::engine::qwen4::direct) fn finish_vision(&mut self) -> Result<Option<crate::vision::VisionReport>> {
+        match self.vision.as_mut() {
+            Some(tower) => tower.finish(&mut self.session, self.spec),
+            None => Ok(None),
+        }
+    }
+
     pub(in crate::engine::qwen4::direct) fn verify(&mut self) -> Result<()> {
         self.session.verify()?;
-        self.draft.verify(&mut self.session)
+        match &self.draft {
+            Proposer::Flash(device) => device.verify(&mut self.session),
+            Proposer::Seed(reset) => reset.verify(&mut self.session),
+        }
     }
 }

@@ -337,7 +337,8 @@ fn explicit_alias_accepts_wave_settings_and_refuses_bad_selections_before_open()
             (vec!["q4-direct"], "needs an H6 file"),
             (vec!["missing"], "unknown or repeated"),
             (vec!["q4-direct", "q4-direct"], "unknown or repeated"),
-            (vec!["wave", "q4-direct"], "alongside at least one Wave model"),
+            // An all-Direct service must reach the same H6 check.
+            (vec!["wave", "q4-direct"], "needs an H6 file"),
         ] {
             let mut command = Command::new(env!("CARGO_BIN_EXE_gaudium"));
             command
@@ -360,6 +361,29 @@ fn explicit_alias_accepts_wave_settings_and_refuses_bad_selections_before_open()
                 .unwrap();
             let stderr = String::from_utf8_lossy(&out.stderr);
             assert!(!out.status.success() && stderr.contains(why), "{stderr}");
+        }
+    }
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn standalone_dfusion_routes_every_direct_family_before_open() {
+    for direct in ["--q3-direct", "--q4-direct", "--mg-direct"] {
+        for draft in [false, true] {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_gaudium"));
+            cmd.args([
+                "--serve", "--lazy", "--model", "local=missing-target",
+                "--kernels", "missing", "--max-ctx", "4096",
+                "--dfusion-file", "missing-directory/test.dfusion",
+                "--dfusion-threshold", "code=90%,prose=25%",
+            ]);
+            if draft {
+                cmd.args(["--draft-model", "local=renamed-checkpoint"]);
+            }
+            let out = cmd.args([direct, "missing-h6-alias-test"]).output().unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{direct} draft={draft}");
+            assert!(stderr.contains(&format!("{direct}-model needs an H6 file")), "{stderr}");
         }
     }
 }

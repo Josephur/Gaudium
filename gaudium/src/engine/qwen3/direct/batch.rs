@@ -11,12 +11,13 @@ use crate::safetensors::SafetensorsStore;
 use g2cf_exec::{
     arena::{Arena, Span, CACHE_LINE},
     packets::dag::{Node, Operation},
-    runtime::dag::{DagConfig, DagSession, PreparedDag, ResidentBuffer, MAX_STOCK_SHARED_BYTES},
+    runtime::dag::{DagSession, PreparedDag, ResidentBuffer},
     tpc::{Coefficients, Element::*, Operand::{Input, Output}, H6_BYTES, H6_VERSION},
 };
 use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix, Gemm};
-use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use crate::dfusion::BatchTeacher;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -529,7 +530,7 @@ impl Q3BatchLayout {
 
 pub fn serving_bytes_batch(lanes: u32, max_ctx: u32) -> std::result::Result<u64, String> {
     let req = Q3BatchLayout::required_hbm_bytes(lanes, max_ctx).map_err(|e| e.to_string())?;
-    Ok(req + (160 << 20))
+    crate::engine::direct_owner::stock_total(req)
 }
 
 pub(crate) fn plan_report_batch(
@@ -567,11 +568,12 @@ pub(crate) fn plan_report_batch(
             layout.total_bytes - accounted,
         );
     }
-    Ok((mem_report, layout.total_bytes))
+    crate::engine::direct_owner::stock_report(mem_report, req)
 }
 
 pub struct Q3BatchEngine {
     session: DagSession,
+    owner: crate::engine::direct_owner::Owner,
     hbm: ResidentBuffer,
     layout: Q3BatchLayout,
     embed_dag: PreparedDag,
@@ -591,6 +593,17 @@ impl Q3BatchEngine {
         lanes: u32,
         max_ctx: u32,
     ) -> Result<Self> {
+        Self::open_with_parent(model_dir, kernels_dir, h6_path, lanes, max_ctx, None)
+    }
+
+    fn open_with_parent(
+        model_dir: &Path,
+        kernels_dir: &Path,
+        h6_path: &Path,
+        lanes: u32,
+        max_ctx: u32,
+        parent: Option<u32>,
+    ) -> Result<Self> {
         let spec = crate::engine::model_spec(model_dir)?;
         let eos_ids: Vec<u32> = spec.eos_token_ids.iter().filter_map(|&x| u32::try_from(x).ok()).collect();
 
@@ -609,10 +622,10 @@ impl Q3BatchEngine {
         }
 
         let req_bytes = Q3BatchLayout::required_hbm_bytes(lanes, max_ctx)?;
-        let mut session = DagSession::open_stock_sram(DagConfig {
-            hbm_bytes: req_bytes + (64 << 20),
-            shared_bytes: MAX_STOCK_SHARED_BYTES,
-        })?;
+        let (report, _) = plan_report_batch(lanes, max_ctx)?;
+        let owner = crate::engine::direct_owner::Owner::open(model_dir, lanes, &report, parent)?;
+        let cfg = crate::engine::direct_owner::stock_config(req_bytes)?;
+        let mut session = DagSession::open_stock_sram(cfg)?;
         if std::thread::available_parallelism().map_or(false, |n| n.get() >= 3) {
             let _ = session.set_completion_spin_limit(std::time::Duration::from_millis(10));
         }
@@ -924,6 +937,7 @@ impl Q3BatchEngine {
             session.free_command_pages()
         );
 
+        let mut uploaded = owner.live.weight_upload();
         let t_up = Instant::now();
         let store = SafetensorsStore::open(model_dir)?;
         let packer = WeightPacker::new(&store, &spec);
@@ -932,6 +946,7 @@ impl Q3BatchEngine {
         session.upload_range(hbm, layout.offset(layout.rope_s), &rs)?;
         session.upload_range(hbm, layout.offset(layout.zero_slot), &[0u8; 4])?;
         let mut upload = |name: &str, sp: Span| -> Result<()> {
+            owner.lease.before_program()?;
             let data = packer.pack_weight(name)?;
             if data.len() as u64 != sp.bytes() {
                 return Err(format!("weight {name} size mismatch: packed {} vs span {}", data.len(), sp.bytes()).into());
@@ -945,6 +960,7 @@ impl Q3BatchEngine {
             } else {
                 session.upload_range(hbm, layout.offset(sp), &data)?;
             }
+            uploaded.completed(data.len());
             Ok(())
         };
         upload("embed_table", layout.embed_table)?;
@@ -980,8 +996,10 @@ impl Q3BatchEngine {
         let zero_s = vec![0u8; (64u64 * 256 * u64::from(GDN_HV) * 4) as usize];
         let zero_cs = vec![0u8; (u64::from(QKV_DIM) * 3 * 4) as usize];
 
+        owner.live.set_phase("idle", "ready");
         let mut eng = Self {
             session,
+            owner,
             hbm,
             layout,
             embed_dag,
@@ -1012,6 +1030,7 @@ impl Q3BatchEngine {
     }
 
     pub fn step_batch(&mut self, tok_ids: &[u32], cursors: &[i32], need_logits: bool) -> Result<()> {
+        self.owner.lease.before_program()?;
         let b = self.layout.lanes as usize;
         assert_eq!(tok_ids.len(), b);
         assert_eq!(cursors.len(), b);
@@ -1055,6 +1074,10 @@ impl Q3BatchEngine {
     }
 
     pub fn sample_batch_per_lane(&mut self, specs: &[Q3SampleSpec]) -> Result<Vec<(usize, u32)>> {
+        self.draw_rows(specs)
+    }
+
+    fn draw_rows(&mut self, specs: &[impl crate::engine::direct_sampling::Row]) -> Result<Vec<(usize, u32)>> {
         let b = self.layout.lanes as usize;
         let v = VOCAB as usize;
         let raw = self.session.download_range(
@@ -1062,28 +1085,11 @@ impl Q3BatchEngine {
             self.layout.offset(self.layout.logits_out),
             (b * v * 2) as u64,
         )?;
-        let mut results = vec![(0usize, 0u32); specs.len()];
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(specs.len());
-            for sp in specs {
-                let row = &raw[sp.lane * v * 2..(sp.lane + 1) * v * 2];
-                let (lane, t, tk, tp, sd) = (sp.lane, sp.temperature, sp.top_k, sp.top_p, sp.seed);
-                handles.push(scope.spawn(move || (lane, sample_bf16_logits(row, t, tk, tp, sd))));
-            }
-            for (dst, h) in results.iter_mut().zip(handles) {
-                *dst = h.join().expect("q3 sample worker panicked");
-            }
-        });
-        Ok(results)
+        Ok(crate::engine::direct_sampling::sample(&raw, v, v, specs)?)
     }
 
     pub fn hbm_ledger(&self) -> [u64; 5] {
-        let mut ledger = [0u64; 5];
-        ledger[0] = self.layout.weight_bytes;
-        ledger[1] = self.layout.kv_bytes;
-        ledger[2] = self.layout.scratch_bytes;
-        ledger[4] = self.layout.total_bytes.saturating_sub(ledger[0] + ledger[1] + ledger[2]);
-        ledger
+        self.owner.ledger
     }
 
     pub fn close(mut self) -> Result<()> {
@@ -1098,77 +1104,7 @@ impl Q3BatchEngine {
     }
 }
 
-pub struct Q3SampleSpec {
-    pub lane: usize,
-    pub temperature: f32,
-    pub top_k: usize,
-    pub top_p: f32,
-    pub seed: u64,
-}
-
-fn xorshift64(mut x: u64) -> u64 {
-    if x == 0 {
-        x = 0x9e37_79b9_7f4a_7c15;
-    }
-    x ^= x >> 12;
-    x ^= x << 25;
-    x ^= x >> 27;
-    x.wrapping_mul(0x2545_f491_4f6c_dd1d)
-}
-
-fn sample_bf16_logits(row_bytes: &[u8], temperature: f32, top_k: usize, top_p: f32, seed: u64) -> u32 {
-    let inv_t = 1.0f32 / temperature.max(1e-6);
-    let mut max_v = f32::NEG_INFINITY;
-    let mut vals = Vec::with_capacity(VOCAB as usize);
-    for (i, pair) in row_bytes.chunks_exact(2).enumerate() {
-        let v = bf16_bits_to_f32(u16::from_le_bytes([pair[0], pair[1]]));
-        if v.is_finite() {
-            if v > max_v {
-                max_v = v;
-            }
-            vals.push((v, i as u32));
-        }
-    }
-    if vals.is_empty() {
-        return 0;
-    }
-    let cutoff = max_v - 20.0 * temperature;
-    vals.retain(|&(v, _)| v >= cutoff);
-    vals.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    if top_k > 0 && vals.len() > top_k {
-        vals.truncate(top_k);
-    }
-    let mut probs = Vec::with_capacity(vals.len());
-    let mut sum = 0.0f64;
-    for &(v, id) in &vals {
-        let p = f64::from(((v - max_v) * inv_t).exp());
-        sum += p;
-        probs.push((p, id));
-    }
-    if top_p > 0.0 && top_p < 1.0 && probs.len() > 1 {
-        let target = sum * f64::from(top_p);
-        let mut cum = 0.0f64;
-        let mut keep = probs.len();
-        for (i, &(p, _)) in probs.iter().enumerate() {
-            cum += p;
-            if cum >= target {
-                keep = i + 1;
-                break;
-            }
-        }
-        probs.truncate(keep);
-        sum = probs.iter().map(|&(p, _)| p).sum();
-    }
-    let r = (xorshift64(seed) >> 11) as f64 / ((1u64 << 53) as f64);
-    let mut target = r * sum;
-    for &(p, id) in &probs {
-        target -= p;
-        if target <= 0.0 {
-            return id;
-        }
-    }
-    probs[0].1
-}
+pub use crate::engine::direct_sampling::SampleSpec as Q3SampleSpec;
 
 pub struct Q3LaneAdmit {
     pub lane: usize,
@@ -1200,7 +1136,16 @@ pub struct Q3BatchLaneServer {
 
 impl Q3BatchLaneServer {
     pub fn open(cfg: &EngineConfig, h6: &Path, lanes: u32) -> std::result::Result<Self, String> {
-        let engine = Q3BatchEngine::open(&cfg.model_dir, &cfg.kernels_dir, h6, lanes, cfg.max_ctx as u32)
+        Self::open_with_parent(cfg, h6, lanes, None)
+    }
+
+    pub(crate) fn open_with_parent(
+        cfg: &crate::engine::EngineConfig,
+        h6: &Path,
+        lanes: u32,
+        parent: Option<u32>,
+    ) -> std::result::Result<Self, String> {
+        let engine = Q3BatchEngine::open_with_parent(&cfg.model_dir, &cfg.kernels_dir, h6, lanes, cfg.max_ctx as u32, parent)
             .map_err(|e| e.to_string())?;
         let eos_ids = engine.eos_ids.clone();
         let ledger = engine.hbm_ledger();
@@ -1218,6 +1163,7 @@ impl Q3BatchLaneServer {
     }
 
     pub fn clear_all(&mut self) {
+        self.engine.owner.clear();
         for s in &mut self.slots {
             *s = None;
         }
@@ -1233,11 +1179,13 @@ impl Q3BatchLaneServer {
         let mut dones = Vec::new();
         for &lane in cancels {
             if let Some(st) = self.slots.get_mut(lane).and_then(|s| s.take()) {
+                self.engine.owner.retire(lane);
                 dones.push((lane, Self::finish_report(&st, false, true)));
             }
         }
         for admit in admits {
             if admit.lane < b {
+                self.engine.owner.admit(admit.lane, admit.prompt.len());
                 self.engine.reset_lane(admit.lane)?;
                 let prompt: Vec<u32> = admit.prompt.into_iter().map(|t| t as u32).collect();
                 self.slots[admit.lane] = Some(ServerLane {
@@ -1273,6 +1221,7 @@ impl Q3BatchLaneServer {
             }
         }
         if producing.is_empty() && cursors.iter().all(|&c| c < 0) {
+            self.engine.owner.completed();
             return Ok(Q3LaneStepResult { tokens: Vec::new(), dones });
         }
         for &i in &producing {
@@ -1284,13 +1233,10 @@ impl Q3BatchLaneServer {
             if st.params.temperature <= 0.0 {
                 greedy_lanes.push(i);
             } else {
-                sample_specs.push(Q3SampleSpec {
-                    lane: i,
-                    temperature: st.params.temperature,
-                    top_k: st.params.top_k as usize,
-                    top_p: st.params.top_p,
-                    seed: st.params.seed ^ ((i as u64) << 32) ^ (st.pos as u64),
-                });
+                // Qwen3.8 uses the position of the token being predicted.
+                sample_specs.push(crate::engine::direct_sampling::Draw::new(
+                    i, st.pos + 1, &st.params,
+                )?);
             }
         }
 
@@ -1305,7 +1251,7 @@ impl Q3BatchLaneServer {
             }
         }
         if !sample_specs.is_empty() {
-            for (lane, tok) in self.engine.sample_batch_per_lane(&sample_specs)? {
+            for (lane, tok) in self.engine.draw_rows(&sample_specs)? {
                 picked[lane] = tok;
             }
         }
@@ -1317,6 +1263,7 @@ impl Q3BatchLaneServer {
             if let Some(st) = slot {
                 let produced = st.pos + 1 >= st.prompt.len();
                 st.pos += 1;
+                self.engine.owner.advanced(i, st.pos, now.duration_since(st.started));
                 if produced {
                     let gi = st.generated.len();
                     let tok = if let Some(forced) = st.params.force_tokens.as_ref().and_then(|f| f.get(gi)) {
@@ -1341,9 +1288,11 @@ impl Q3BatchLaneServer {
             }
             if let Some((eos, cancelled)) = finished {
                 let st = slot.take().unwrap();
+                self.engine.owner.retire(i);
                 dones.push((i, Self::finish_report(&st, eos, cancelled)));
             }
         }
+        self.engine.owner.completed();
         Ok(Q3LaneStepResult { tokens, dones })
     }
 
@@ -1382,22 +1331,12 @@ impl Q3BatchLaneServer {
     }
 }
 
-fn parse_jsonl_line(line: &str, idx: usize, default_max_new: u64) -> std::result::Result<(String, Vec<i32>, u64), String> {
-    let v = crate::json::parse_json(line).map_err(|e| format!("line {idx}: {e}"))?;
-    let id = v.get("id").and_then(|x| x.as_str()).map(String::from).unwrap_or_else(|| format!("req_{idx}"));
-    let arr = v
-        .get("prompt_ids")
-        .and_then(|x| x.as_array())
-        .ok_or_else(|| format!("line {idx}: missing prompt_ids"))?;
-    let mut ids = Vec::with_capacity(arr.len());
-    for item in arr {
-        ids.push(item.as_i64().ok_or_else(|| format!("line {idx}: non-int prompt_id"))? as i32);
-    }
-    let mn = v.get("max_new").and_then(|x| x.as_i64()).map(|n| n.max(1) as u64).unwrap_or(default_max_new);
-    Ok((id, ids, mn))
+pub fn run_cli(args: &[String]) -> std::result::Result<(), String> {
+    crate::signals::run_direct_command(|| run_guarded(args))
 }
 
-pub fn run_cli(args: &[String]) -> std::result::Result<(), String> {
+fn run_guarded(args: &[String]) -> std::result::Result<(), String> {
+    let mut df_args = crate::dfusion::Arguments::default();
     let mut model_dir: Option<PathBuf> = None;
     let mut kernels_dir: Option<PathBuf> = None;
     let mut h6_path: Option<PathBuf> = None;
@@ -1435,6 +1374,7 @@ pub fn run_cli(args: &[String]) -> std::result::Result<(), String> {
             "--top-p" => top_p = next(&mut i, a)?.parse().map_err(|e| format!("bad top-p: {e}"))?,
             "--seed" => seed = next(&mut i, a)?.parse().map_err(|e| format!("bad seed: {e}"))?,
             "--no-eos" => stop_on_eos = false,
+            flag if flag.starts_with("--dfusion-") => df_args.set(flag, next(&mut i, flag)?)?,
             _ => return Err(format!("unknown --q3-direct-batch option: {a}")),
         }
         i += 1;
@@ -1451,7 +1391,9 @@ pub fn run_cli(args: &[String]) -> std::result::Result<(), String> {
             if line.trim().is_empty() {
                 continue;
             }
-            reqs.push(parse_jsonl_line(&line, idx, max_new)?);
+            reqs.push(crate::engine::direct_owner::command::prompt(
+                &line, idx, max_new, VOCAB as u64, u64::from(max_ctx), None,
+            )?);
         }
     } else {
         for r in 0..lanes as usize {
@@ -1462,79 +1404,70 @@ pub fn run_cli(args: &[String]) -> std::result::Result<(), String> {
     let mut cfg = EngineConfig::new(model_dir, kernels_dir);
     cfg.max_ctx = u64::from(max_ctx);
     cfg.lanes = u64::from(lanes);
+    let teacher = BatchTeacher::open(df_args, &cfg, None)?;
     let mut srv = Q3BatchLaneServer::open(&cfg, &h6_path, lanes)?;
+    let run = (|| -> std::result::Result<(), String> {
+        let mut replies = crate::engine::direct_owner::command::Replies::new(
+            lanes as usize, teacher.as_ref(), out_path.as_deref(),
+        )?;
+        let foreground = teacher.as_ref().map(BatchTeacher::foreground);
+        let b = lanes as usize;
+        let mut queue = reqs.into_iter().enumerate();
+        let mut completed = 0usize;
+        let mut total_prompt = 0u64;
+        let mut total_gen = 0u64;
+        let mut steps = 0u64;
+        let t0 = Instant::now();
 
-    let mut out_file = match out_path {
-        Some(ref p) => Some(
-            OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(p)
-                .map_err(|e| format!("create {}: {e}", p.display()))?,
-        ),
-        None => None,
-    };
-
-    let b = lanes as usize;
-    let mut queue = reqs.into_iter().enumerate();
-    let mut lane_ids: Vec<Option<String>> = (0..b).map(|_| None).collect();
-    let mut completed = 0usize;
-    let mut total_prompt = 0u64;
-    let mut total_gen = 0u64;
-    let mut steps = 0u64;
-    let t0 = Instant::now();
-
-    loop {
-        let mut admits = Vec::new();
-        for lane in 0..b {
-            if lane_ids[lane].is_none() {
-                if let Some((idx, (id, prompt, mn))) = queue.next() {
-                    let mut p = GenParams::default();
-                    p.max_new = mn;
-                    p.temperature = temperature;
-                    p.top_k = top_k;
-                    p.top_p = top_p;
-                    p.seed = seed ^ ((idx as u64) << 16);
-                    p.stop_on_eos = stop_on_eos;
-                    lane_ids[lane] = Some(id);
-                    admits.push(Q3LaneAdmit { lane, prompt, params: p });
+        loop {
+            if crate::signals::term_requested() {
+                return Err("stop requested during Direct batch".into());
+            }
+            let mut admits = Vec::new();
+            for lane in 0..b {
+                if replies.vacant(lane) {
+                    if let Some((idx, (id, prompt, mn))) = queue.next() {
+                        let params = GenParams {
+                            max_new: mn, temperature, top_k, top_p, stop_on_eos,
+                            seed: seed ^ ((idx as u64) << 16),
+                            ..GenParams::default()
+                        };
+                        replies.assign(lane, id, &prompt)?;
+                        admits.push(Q3LaneAdmit { lane, prompt, params });
+                    }
                 }
             }
-        }
-        if lane_ids.iter().all(|s| s.is_none()) {
-            break;
-        }
-        let res = srv.step_lanes(admits, &[]).map_err(|e| e.to_string())?;
-        steps += 1;
-        for (lane, rep) in res.dones {
-            let id = lane_ids[lane].take().unwrap_or_default();
-            completed += 1;
-            total_prompt += rep.prompt_tokens as u64;
-            total_gen += rep.generated_tokens.len() as u64;
-            if let Some(f) = out_file.as_mut() {
-                let ids_str: Vec<String> = rep.generated_tokens.iter().map(|x| x.to_string()).collect();
-                writeln!(
-                    f,
-                    "{{\"id\":\"{}\",\"prompt_tokens\":{},\"generated_ids\":[{}],\"stopped_by_eos\":{}}}",
-                    id.replace('"', "\\\""),
-                    rep.prompt_tokens,
-                    ids_str.join(","),
-                    rep.stopped_by_eos,
-                )
-                .map_err(|e| e.to_string())?;
-                f.flush().map_err(|e| e.to_string())?;
+            if replies.empty() {
+                break;
+            }
+            let res = srv.step_lanes(admits, &[]).map_err(|e| e.to_string())?;
+            steps += 1;
+            for (lane, rep) in res.dones {
+                replies.complete(lane, &rep)?;
+                completed += 1;
+                total_prompt += rep.prompt_tokens as u64;
+                total_gen += rep.generated_tokens.len() as u64;
             }
         }
-    }
-    let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let gen_tps = total_gen as f64 / (wall_ms / 1000.0).max(1e-6);
-    let tot_tps = (total_prompt + total_gen) as f64 / (wall_ms / 1000.0).max(1e-6);
-    eprintln!(
-        "[q3-batch] DONE: completed={completed} steps={steps} ({:.2} ms/step) prompt_tok={total_prompt} gen_tok={total_gen} wall={wall_ms:.1}ms gen_tps={gen_tps:.1} tok/s total_tps={tot_tps:.1} tok/s",
-        wall_ms / steps.max(1) as f64
-    );
-    srv.close().map_err(|e| e.to_string())
+        let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let gen_tps = total_gen as f64 / (wall_ms / 1000.0).max(1e-6);
+        let tot_tps = (total_prompt + total_gen) as f64 / (wall_ms / 1000.0).max(1e-6);
+        eprintln!(
+            "[q3-batch] DONE: completed={completed} steps={steps} ({:.2} ms/step) prompt_tok={total_prompt} gen_tok={total_gen} wall={wall_ms:.1}ms gen_tps={gen_tps:.1} tok/s total_tps={tot_tps:.1} tok/s",
+            wall_ms / steps.max(1) as f64
+        );
+        drop(foreground);
+        if let Some(t) = &teacher {
+            t.finish_steps(|first| {
+                let admits = first.into_iter()
+                    .map(|(prompt, params)| Q3LaneAdmit { lane: 0, prompt, params })
+                    .collect();
+                srv.step_lanes(admits, &[]).map(|s| s.dones).map_err(|e| e.to_string())
+            })?;
+        }
+        Ok(())
+    })();
+    crate::engine::direct_owner::finish_command(run, srv.close())
 }
 
 #[cfg(test)]
@@ -1564,6 +1497,11 @@ mod tests {
     fn q3_batch_layouts_fit_in_96gb_hbm() {
         for (lanes, ctx) in [(8, 4096), (16, 4096), (32, 4096), (64, 4096), (16, 8192), (32, 8192)] {
             let req = Q3BatchLayout::required_hbm_bytes(lanes, ctx).unwrap();
+            let (report, total) = plan_report_batch(lanes, ctx).unwrap();
+            assert_eq!(total, serving_bytes_batch(lanes, ctx).unwrap());
+            assert!(report.matches_plan(total));
+            assert_eq!(total, req + crate::engine::direct_owner::STOCK_RESERVE);
+            assert!(report.totals()[3] > 0);
             assert!(
                 req < (92u64 << 30),
                 "lanes={lanes} ctx={ctx} needs {:.2} GiB",

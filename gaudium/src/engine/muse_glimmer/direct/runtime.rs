@@ -16,7 +16,7 @@ use g2cf_mme_desc::{Bf16Matrix, Gemm};
 use g2cf_exec::{
     arena::Span,
     packets::dag::{Node, Operation},
-    runtime::dag::{DagBinder, DagConfig, DagSession, PreparedDag, ResidentBuffer, MAX_STOCK_SHARED_BYTES},
+    runtime::dag::{DagBinder, DagSession, PreparedDag, ResidentBuffer},
     tpc::{Coefficients, H6_VERSION},
 };
 use std::path::Path;
@@ -320,8 +320,6 @@ pub(super) enum LayerPlan {
         post_a: PreparedDag,
         /// Post-attention + MLP reading final accumulator `B` (`accum.o[1]`).
         post_b: PreparedDag,
-        /// Fast short-context post-attention reading BF16 `ao_grouped` (`base + ROWS <= SWA_RING`).
-        post_short: Option<PreparedDag>,
     },
 }
 
@@ -334,20 +332,6 @@ impl LayerPlan {
         stage_dags: &'a [Vec<PreparedDag>],
         seq: &mut Vec<&'a PreparedDag>,
     ) {
-        self.append_with_short(active_chunks, false, shared, stage_dags, &[], None, seq);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn append_with_short<'a>(
-        &'a self,
-        active_chunks: usize,
-        use_short: bool,
-        shared: &'a SharedChunkDags,
-        stage_dags: &'a [Vec<PreparedDag>],
-        short_stage_dags: &'a [PreparedDag],
-        block_short: Option<&'a PreparedDag>,
-        seq: &mut Vec<&'a PreparedDag>,
-    ) {
         match self {
             LayerPlan::Swa(dag) => seq.push(dag),
             LayerPlan::Full {
@@ -355,17 +339,7 @@ impl LayerPlan {
                 pre,
                 post_a,
                 post_b,
-                post_short,
             } => {
-                if use_short {
-                    if let (Some(bs), Some(ps)) = (block_short, post_short.as_ref()) {
-                        seq.push(pre);
-                        seq.push(&short_stage_dags[*full_idx]);
-                        seq.push(bs);
-                        seq.push(ps);
-                        return;
-                    }
-                }
                 let stages = &stage_dags[*full_idx];
                 let n = active_chunks.clamp(1, stages.len());
                 seq.push(pre);
@@ -397,15 +371,11 @@ impl LayerPlan {
                 pre,
                 post_a,
                 post_b,
-                post_short,
                 ..
             } => {
                 let _ = session.release(pre);
                 let _ = session.release(post_a);
                 let _ = session.release(post_b);
-                if let Some(ps) = post_short {
-                    let _ = session.release(ps);
-                }
             }
         }
     }
@@ -413,6 +383,15 @@ impl LayerPlan {
 
 fn active_chunks_for(max_pos: u32) -> usize {
     ((max_pos / KV_CHUNK) as usize + 1).clamp(1, MAX_CHUNKS as usize)
+}
+
+// TODO(rusty-bends-overhaul): the last verified position is inside
+// the cache. Across a chunk boundary earlier rows see an empty, masked
+// next chunk and preserve their existing accumulator.
+fn verifier_chunks(base: u32) -> Result<usize> {
+    let last = base.checked_add(ROWS - 1).filter(|&p| p < MAX_CTX)
+        .ok_or("verifier block exceeds target context")?;
+    Ok(active_chunks_for(last))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1145,117 +1124,38 @@ fn build_block_full_post_nodes(
     Ok(nodes)
 }
 
-
-fn build_block_full_post_short_nodes(
-    b: &DagBinder<'_>,
+// A verifier row must use the same global attention arithmetic as
+// target-only generation. In particular, reducing unnormalized values and
+// then normalizing in FP32 is not interchangeable with a rounded BF16
+// probability matrix, even on the very first page.
+fn prepare_decode_layers(
+    session: &mut DagSession,
     bound: &Bound<'_>,
     slots: Slots,
     texts: &Texts,
     layout: &ModelLayout,
-    layer: usize,
-) -> Result<Vec<Node>> {
-    let ls = &layout.layers[layer];
-    let sc = &layout.block;
-    let (inp, mid, out) = sc.layer_io(layer);
-    let mut nodes: Vec<Node> = Vec::with_capacity(14);
-    let mut push = |op: Operation, after: Vec<usize>| -> usize {
-        let id = nodes.len();
-        nodes.push(Node { op, after });
-        id
-    };
-    let n_agate = {
-        let args = texts.programs[slots.attn_gate_rows].args(&[
-            sc.ao_grouped_all[layer],
-            sc.gate_buf,
-            sc.ao_flat,
-        ])?;
-        push(Operation::Tpc(bound.launch(b, slots.attn_gate_rows, &args)?), vec![])
-    };
-    let n_o = {
-        let ops = Dense::bf16_nk(ROWS, Q_DIM, HIDDEN).products([sc.ao_flat, ls.o_proj, sc.o_buf])?;
-        push(ops.into_iter().next().unwrap(), vec![n_agate])
-    };
-    let n_post_attn = {
-        let args = texts.programs[slots.post_norm_add_rows].args(&[
-            sc.o_buf,
-            ls.post_attn_norm,
-            inp,
-            mid,
-        ])?;
-        push(Operation::Tpc(bound.launch(b, slots.post_norm_add_rows, &args)?), vec![n_o])
-    };
-    let n_pre_ff = {
-        let args = texts.programs[slots.rmsnorm_rows].args(&[mid, ls.pre_ff_norm, sc.nrm_b])?;
-        push(Operation::Tpc(bound.launch(b, slots.rmsnorm_rows, &args)?), vec![n_post_attn])
-    };
-    let n_mgate = {
-        let ops = Dense::bf16_nk(ROWS, HIDDEN, INTER).products([sc.nrm_b, ls.mlp_gate, sc.mlp_gate])?;
-        push(ops.into_iter().next().unwrap(), vec![n_pre_ff])
-    };
-    let n_mup = {
-        let ops = Dense::bf16_nk(ROWS, HIDDEN, INTER).products([sc.nrm_b, ls.mlp_up, sc.mlp_up])?;
-        push(ops.into_iter().next().unwrap(), vec![n_pre_ff])
-    };
-    let n_swi = {
-        let args = texts.programs[slots.swiglu_rows].args(&[sc.mlp_gate, sc.mlp_up, sc.mlp_act])?;
-        push(Operation::Tpc(bound.launch(b, slots.swiglu_rows, &args)?), vec![n_mgate, n_mup])
-    };
-    let n_mdown = {
-        let ops = Dense::bf16_nk(ROWS, INTER, HIDDEN).products([sc.mlp_act, ls.mlp_down, sc.mlp_down])?;
-        push(ops.into_iter().next().unwrap(), vec![n_swi])
-    };
-    let n_post_ff = {
-        let args = texts.programs[slots.post_norm_add_rows].args(&[
-            sc.mlp_down,
-            ls.post_ff_norm,
-            mid,
-            out,
-        ])?;
-        push(Operation::Tpc(bound.launch(b, slots.post_norm_add_rows, &args)?), vec![n_mdown])
-    };
-    if let Some(tap_idx) = TAP_LAYERS.iter().position(|&l| l == layer) {
-        let slice_bytes = u64::from(HIDDEN) * u64::from(ROWS) * 2;
-        let dst = sc.taps_cat.subspan(tap_idx as u64 * slice_bytes, slice_bytes)?;
-        let args = texts.programs[slots.copy_rows].args(&[out, dst])?;
-        push(Operation::Tpc(bound.launch(b, slots.copy_rows, &args)?), vec![n_post_ff]);
+    block: bool,
+) -> Result<Vec<LayerPlan>> {
+    let mut plans = Vec::with_capacity(N_LAYERS);
+    let mut full_idx = 0;
+    for layer in 0..N_LAYERS {
+        if is_full_layer(layer) {
+            plans.push(prepare_full_layer_plan(
+                session, bound, slots, texts, layout, layer, full_idx, block,
+            )?);
+            full_idx += 1;
+        } else {
+            let dag = session.prepare_tiled_mixed_pipeline(|b| {
+                if block {
+                    build_block_layer_swa_nodes(b, bound, slots, texts, layout, layer)
+                } else {
+                    build_t1_swa_nodes(b, bound, slots, texts, layout, layer)
+                }
+            })?;
+            plans.push(LayerPlan::Swa(dag));
+        }
     }
-    Ok(nodes)
-}
-
-fn build_block_short_global_nodes(
-    b: &DagBinder<'_>,
-    bound: &Bound<'_>,
-    slots: Slots,
-    texts: &Texts,
-    layout: &ModelLayout,
-    layer: usize,
-) -> Result<Vec<Node>> {
-    let sc = &layout.block;
-    let pf = &layout.prefill;
-    let mut nodes: Vec<Node> = Vec::with_capacity(6);
-    let mut push = |op: Operation, after: Vec<usize>| -> usize {
-        let id = nodes.len();
-        nodes.push(Node { op, after });
-        id
-    };
-    let qk_ops = Dense::attn_scores(256, SWA_RING).products([sc.q_grouped, pf.stage_swa_k, sc.scores_swa_all[layer]])?;
-    let mut n_qk = Vec::with_capacity(qk_ops.len());
-    for op in qk_ops {
-        n_qk.push(push(op, vec![]));
-    }
-    let n_sm = {
-        let args = texts.programs[slots.softmax_short_full_rows].args(&[
-            sc.scores_swa_all[layer],
-            sc.cursor,
-            sc.probs_swa,
-        ])?;
-        push(Operation::Tpc(bound.launch(b, slots.softmax_short_full_rows, &args)?), n_qk)
-    };
-    let pv_ops = Dense::attn_values(256, SWA_RING).products([sc.probs_swa, pf.stage_swa_v, sc.ao_grouped_all[layer]])?;
-    for op in pv_ops {
-        push(op, vec![n_sm]);
-    }
-    Ok(nodes)
+    Ok(plans)
 }
 
 fn prepare_full_layer_plan(
@@ -1289,19 +1189,11 @@ fn prepare_full_layer_plan(
             build_t1_full_post_nodes(b, bound, slots, texts, layout, layer, 1)
         }
     })?;
-    let post_short = if block_mode {
-        Some(session.prepare_tiled_mixed_pipeline(|b| {
-            build_block_full_post_short_nodes(b, bound, slots, texts, layout, layer)
-        })?)
-    } else {
-        None
-    };
     Ok(LayerPlan::Full {
         full_idx,
         pre,
         post_a,
         post_b,
-        post_short,
     })
 }
 
@@ -1350,14 +1242,13 @@ pub(super) fn build_block_readout_nodes(
 }
 
 
-/// Fused windowed-streaming DAGs for 256-row prefill and short-context 16-row decode.
+/// Fused windowed-streaming DAGs for 512-row prefill.
 pub(super) struct PrefillDags {
     pub(super) embed_dag: PreparedDag,
     /// 13 groups: each fuses 3 in-place SWA layers (4g..4g+3, zero swa_stage) + Global layer 4g+3 pre.
     pub(super) pf_group_pre: Vec<PreparedDag>,
-    /// 13 short-context Global post DAGs (`base + 256 <= SWA_RING`): short_stage + 4x short_pair + post.
+    /// 13 short-context Global post DAGs (`base + PREFILL_ROWS <= SWA_RING`): short_stage + 4x short_pair + post.
     pub(super) pf_short_post: Vec<PreparedDag>,
-    /// 3 shared 16K-chunk DAGs (`first`, `merge_ab`, `merge_ba`), each fusing all 8 sub-blocks.
     /// Fused multi-page 4K SRAM FA2 DAGs for chunk 0 (`pages = 1..=4`, 1 call per 16K chunk).
     pub(super) pf_glb_first: [PreparedDag; 4],
     /// Fused 4-page 4K SRAM FA2 DAG for full 16K chunks `c >= 1` (starts in `b`, ends in `b`).
@@ -1367,17 +1258,6 @@ pub(super) struct PrefillDags {
     /// 13 long-context Global post DAGs fusing `gate_f32_{a,b}` + Global layer 4g+3 post.
     pub(super) pf_post_a: Vec<PreparedDag>,
     pub(super) pf_post_b: Vec<PreparedDag>,
-    /// Whole-model fused `T=16` short-context DAG (embed + 52 layers + readout + argmax) in 1 call.
-    pub(super) block_short_whole: Option<PreparedDag>,
-    /// 13 long-context `T=16` group DAGs (each fuses 3 SWA layers + Global layer 4g+3 pre).
-    pub(super) blk_group_pre: Vec<PreparedDag>,
-    /// 13 `T=16` Global post DAGs (post_a / post_b) for long-context decode.
-    pub(super) blk_post_a: Vec<PreparedDag>,
-    pub(super) blk_post_b: Vec<PreparedDag>,
-    /// Fused multi-page 4K SRAM FA2 DAGs for `T=16` long-context decode.
-    pub(super) blk_glb_first: Vec<PreparedDag>,
-    pub(super) blk_glb_merge4_bb: Option<PreparedDag>,
-    pub(super) blk_glb_merge_b: Vec<PreparedDag>,
 }
 
 impl PrefillDags {
@@ -1398,27 +1278,6 @@ impl PrefillDags {
         for d in self.pf_post_b.drain(..) {
             let _ = session.release(d);
         }
-        if let Some(d) = self.block_short_whole.take() {
-            let _ = session.release(d);
-        }
-        for d in self.blk_group_pre.drain(..) {
-            let _ = session.release(d);
-        }
-        for d in self.blk_post_a.drain(..) {
-            let _ = session.release(d);
-        }
-        for d in self.blk_post_b.drain(..) {
-            let _ = session.release(d);
-        }
-        for d in self.blk_glb_first.drain(..) {
-            let _ = session.release(d);
-        }
-        if let Some(d) = self.blk_glb_merge4_bb.take() {
-            let _ = session.release(d);
-        }
-        for d in self.blk_glb_merge_b.drain(..) {
-            let _ = session.release(d);
-        }
     }
 }
 
@@ -1430,18 +1289,6 @@ fn pf_scratch_reuse(layout: &ModelLayout) -> Vec<Span> {
         pf.stage_swa_k, pf.stage_swa_v,
         pf.probs_swa, pf.probs_swa_b, pf.probs_short_a, pf.probs_short_b,
         pf.o_buf, pf.mlp_gate, pf.mlp_up, pf.mlp_act, pf.mlp_down,
-    ]
-}
-
-fn block_scratch_reuse(layout: &ModelLayout) -> Vec<Span> {
-    let sc = &layout.block;
-    let pf = &layout.prefill;
-    vec![
-        sc.res_a, sc.res_b, sc.res_c, sc.nrm_a, sc.nrm_b,
-        sc.q_buf, sc.kv_buf, sc.gate_buf, sc.q_grouped,
-        sc.probs_swa,
-        sc.ao_flat, sc.o_buf, sc.mlp_gate, sc.mlp_up, sc.mlp_act, sc.mlp_down,
-        pf.stage_swa_k, pf.stage_swa_v,
     ]
 }
 
@@ -1718,118 +1565,12 @@ fn prepare_pf_glb_4k_multi_dag(
     }).map_err(|e| format!("pf_glb_4k_multi({num_pages},{is_chunk0}) prep: {e}"))?)
 }
 
-fn prepare_blk_glb_4k_multi_dag(
-    session: &mut DagSession,
-    bound: &Bound<'_>,
-    slots: Slots,
-    texts: &Texts,
-    layout: &ModelLayout,
-    num_pages: usize,
-    is_chunk0: bool,
-) -> Result<PreparedDag> {
-    const PAGE: u64 = 4096;
-    const M: u32 = 256;
-    let sc = &layout.block;
-    let pf = &layout.prefill;
-    let sc0 = sc.sram_4k_scores[0];
-    let sc1 = sc.sram_4k_scores[1];
-    let pr0 = sc.sram_4k_probs[0];
-    let pr1 = sc.sram_4k_probs[1];
-    let pv0 = sc.sram_4k_pv[0];
-    let pv1 = sc.sram_4k_pv[1];
-    let reuse = vec![
-        sc0, sc1, pr0, pr1, pv0, pv1,
-        sc.accum.o[0], sc.accum.ml[0], sc.accum.o[1], sc.accum.ml[1],
-    ];
-    let row_bytes = u64::from(HEAD_DIM) * 2;
-    let q_head_bytes = u64::from(M) * row_bytes;
-    let page_bytes = PAGE * row_bytes;
-    let ml_bytes = u64::from(M) * u64::from(HEAD_DIM) * 4 * 2; // 256 KiB per page
-    let ml_head_bytes = ml_bytes / 2;
-    let bf = |sp: Span, stride: u32| Bf16Matrix::new(sp.address(), sp.bytes(), stride);
-    let q_h0 = sc.q_grouped.subspan(0, q_head_bytes)?;
-    let q_h1 = sc.q_grouped.subspan(q_head_bytes, q_head_bytes)?;
-
-    Ok(session.prepare_tiled_windows_reusing(&reuse, |b| {
-        let mut nodes: Vec<Node> = Vec::with_capacity(num_pages * 7);
-        let mut prev_sm: [Option<usize>; 2] = [None, None];
-        let mut prev_pv: [Option<usize>; 2] = [None, None];
-        let mut prev_ac: Option<usize> = None;
-        for q in 0..num_pages {
-            let first_page = is_chunk0 && q == 0;
-            let acc_slot = if first_page {
-                slots.blk_online_accum_4k_first
-            } else {
-                slots.blk_online_accum_4k_merge
-            };
-            let (in_acc, out_acc) = if first_page {
-                (2usize, 0usize)
-            } else if is_chunk0 {
-                if q % 2 == 1 { (0, 1) } else { (1, 0) }
-            } else if q % 2 == 0 {
-                (1, 0)
-            } else {
-                (0, 1)
-            };
-            let k_h0 = layout.stage_k.subspan((q as u64 * PAGE) * row_bytes, page_bytes)?;
-            let k_h1 = layout.stage_k.subspan((u64::from(KV_CHUNK) + q as u64 * PAGE) * row_bytes, page_bytes)?;
-            let v_src = if q < 2 { layout.stage_v0 } else { layout.stage_v1 };
-            let vq = (q & 1) as u64;
-            let v_h0 = v_src.subspan((vq * PAGE) * row_bytes, page_bytes)?;
-            let v_h1 = v_src.subspan((u64::from(PV_CHUNK) + vq * PAGE) * row_bytes, page_bytes)?;
-            let sm_slot = slots.blk_online_softmax_4k[q];
-            let ml_full = pf.glb_ml_pool.subspan(q as u64 * ml_bytes, ml_bytes)?;
-            let ml_h0 = ml_full.subspan(0, ml_head_bytes)?;
-            let ml_h1 = ml_full.subspan(ml_head_bytes, ml_head_bytes)?;
-
-            let g0 = Gemm::bf16_nk(M, HEAD_DIM, PAGE as u32, bf(q_h0, HEAD_DIM), bf(k_h0, HEAD_DIM), bf(sc0, PAGE as u32))?;
-            let g0 = g0.with_row_block(256).unwrap_or(g0);
-            nodes.push(Node { op: Operation::Gemm(g0), after: prev_sm[0].into_iter().collect() });
-
-            let sm0_args = texts.programs[sm_slot].args(&[sc0, sc.cursor, layout.stage_cs, pr0, ml_h0])?;
-            let sm0_id = nodes.len();
-            nodes.push(Node { op: Operation::Tpc(bound.launch(b, sm_slot, &sm0_args)?), after: prev_pv[0].into_iter().collect() });
-            prev_sm[0] = Some(sm0_id);
-
-            let g1 = Gemm::bf16_nk(M, HEAD_DIM, PAGE as u32, bf(q_h1, HEAD_DIM), bf(k_h1, HEAD_DIM), bf(sc1, PAGE as u32))?;
-            let g1 = g1.with_row_block(256).unwrap_or(g1);
-            nodes.push(Node { op: Operation::Gemm(g1), after: prev_sm[1].into_iter().collect() });
-
-            let p0 = Gemm::bf16(M, PAGE as u32, HEAD_DIM, bf(pr0, PAGE as u32), bf(v_h0, HEAD_DIM), bf(pv0, HEAD_DIM))?;
-            let p0_id = nodes.len();
-            nodes.push(Node { op: Operation::Gemm(p0), after: prev_ac.into_iter().collect() });
-            prev_pv[0] = Some(p0_id);
-
-            let sm1_args = texts.programs[sm_slot].args(&[sc1, sc.cursor, layout.stage_cs, pr1, ml_h1])?;
-            let sm1_id = nodes.len();
-            nodes.push(Node { op: Operation::Tpc(bound.launch(b, sm_slot, &sm1_args)?), after: prev_pv[1].into_iter().collect() });
-            prev_sm[1] = Some(sm1_id);
-
-            let p1 = Gemm::bf16(M, PAGE as u32, HEAD_DIM, bf(pr1, PAGE as u32), bf(v_h1, HEAD_DIM), bf(pv1, HEAD_DIM))?;
-            let p1_id = nodes.len();
-            nodes.push(Node { op: Operation::Gemm(p1), after: prev_ac.into_iter().collect() });
-            prev_pv[1] = Some(p1_id);
-
-            let ac_args = texts.programs[acc_slot].args(&[
-                pv0, pv1, ml_full,
-                sc.accum.o[in_acc], sc.accum.ml[in_acc],
-                sc.accum.o[out_acc], sc.accum.ml[out_acc],
-            ])?;
-            let ac_id = nodes.len();
-            nodes.push(Node { op: Operation::Tpc(bound.launch(b, acc_slot, &ac_args)?), after: prev_ac.into_iter().collect() });
-            prev_ac = Some(ac_id);
-        }
-        Ok(b.with_tiled_reuse(nodes, &reuse).map_err(|e| format!("blk_glb_4k_multi({num_pages},{is_chunk0}) edges: {e}"))?)
-    }).map_err(|e| format!("blk_glb_4k_multi({num_pages},{is_chunk0}) prep: {e}"))?)
-}
-
 fn prepare_prefill_dags(
     session: &mut DagSession,
     bound: &Bound<'_>,
     slots: Slots,
     texts: &Texts,
     layout: &ModelLayout,
-    with_draft: bool,
 ) -> Result<PrefillDags> {
     let embed_dag = session.prepare(|b| build_pf_embed_nodes(b, bound, slots, texts, layout))?;
     let pf_reuse = pf_scratch_reuse(layout);
@@ -1860,7 +1601,7 @@ fn prepare_prefill_dags(
             Ok(b.with_tiled_reuse(nodes, &pf_reuse).map_err(|e| format!("pf_group_pre[{g}] edges: {e}"))?)
         }).map_err(|e| format!("pf_group_pre[{g}] prep: {e}"))?);
 
-        // Short-context Global post (base + 256 <= SWA_RING): short_stage + 8x 32-tok attention + post
+        // Short-context Global post (base + PREFILL_ROWS <= SWA_RING): short_stage + 8x 64-token attention + post
         let ls = &layout.layers[full_l];
         let pf = &layout.prefill;
         let k0 = ls.k_chunk(0)?;
@@ -1927,89 +1668,6 @@ fn prepare_prefill_dags(
         prepare_pf_glb_4k_multi_dag(session, bound, slots, texts, layout, 3, false)?,
     ];
 
-    // 3. Fused T=16 decode DAGs (whole-model short-context + 13 long-context groups)
-    let blk_reuse = block_scratch_reuse(layout);
-    let (block_short_whole, blk_group_pre, blk_post_a, blk_post_b, blk_glb_first, blk_glb_merge4_bb, blk_glb_merge_b) = if with_draft {
-        let whole = session.prepare_tiled_windows_reusing(&blk_reuse, |b| {
-            let mut nodes = build_block_embed_nodes(b, bound, slots, texts, layout)?;
-            for n in &mut nodes { n.after.clear(); }
-            let pf = &layout.prefill;
-            let mut prev_tail = nodes.len() - 1;
-            for l in 0..N_LAYERS {
-                let start = nodes.len();
-                if !is_full_layer(l) {
-                    nodes.extend(build_block_layer_swa_nodes(b, bound, slots, texts, layout, l)?);
-                } else {
-                    nodes.extend(build_block_full_pre_nodes(b, bound, slots, texts, layout, l)?);
-                    let ls = &layout.layers[l];
-                    let st_args = texts.programs[slots.short_stage].args(&[
-                        ls.k_chunk(0)?, ls.v_half_chunk(0)?, pf.stage_swa_k, pf.stage_swa_v,
-                    ])?;
-                    nodes.push(Node { op: Operation::Tpc(bound.launch(b, slots.short_stage, &st_args)?), after: vec![] });
-                    nodes.extend(build_block_short_global_nodes(b, bound, slots, texts, layout, l)?);
-                    nodes.extend(build_block_full_post_short_nodes(b, bound, slots, texts, layout, l)?);
-                }
-                for n in &mut nodes[start..] { n.after.clear(); }
-                nodes[start].after.push(prev_tail);
-                prev_tail = nodes.len() - 1;
-            }
-            let r_start = nodes.len();
-            nodes.extend(build_block_readout_nodes(b, bound, slots, texts, layout)?);
-            for n in &mut nodes[r_start..] { n.after.clear(); }
-            nodes[r_start].after.push(prev_tail);
-            Ok(b.with_tiled_reuse(nodes, &blk_reuse).map_err(|e| format!("block_short_whole edges: {e}"))?)
-        }).map_err(|e| format!("block_short_whole prep: {e}"))?;
-
-        let mut bg_pre = Vec::with_capacity(n_groups);
-        let mut bp_a = Vec::with_capacity(n_groups);
-        let mut bp_b = Vec::with_capacity(n_groups);
-        for g in 0..n_groups {
-            let base_l = 4 * g;
-            let full_l = base_l + 3;
-            bg_pre.push(session.prepare_tiled_windows_reusing(&blk_reuse, |b| {
-                let mut nodes = Vec::with_capacity(80);
-                let mut prev_tail: Option<usize> = None;
-                for l in base_l..full_l {
-                    let start = nodes.len();
-                    nodes.extend(build_block_layer_swa_nodes(b, bound, slots, texts, layout, l)?);
-                    for n in &mut nodes[start..] { n.after.clear(); }
-                    if let Some(t) = prev_tail { nodes[start].after.push(t); }
-                    prev_tail = Some(nodes.len() - 1);
-                }
-                let start = nodes.len();
-                nodes.extend(build_block_full_pre_nodes(b, bound, slots, texts, layout, full_l)?);
-                for n in &mut nodes[start..] { n.after.clear(); }
-                if let Some(t) = prev_tail { nodes[start].after.push(t); }
-                Ok(b.with_tiled_reuse(nodes, &blk_reuse).map_err(|e| format!("blk_group_pre[{g}] edges: {e}"))?)
-            }).map_err(|e| format!("blk_group_pre[{g}] prep: {e}"))?);
-            bp_a.push(session.prepare_tiled_windows_reusing(&blk_reuse, |b| {
-                let mut nodes = build_block_full_post_nodes(b, bound, slots, texts, layout, full_l, 0)?;
-                for n in &mut nodes { n.after.clear(); }
-                Ok(b.with_tiled_reuse(nodes, &blk_reuse)?)
-            })?);
-            bp_b.push(session.prepare_tiled_windows_reusing(&blk_reuse, |b| {
-                let mut nodes = build_block_full_post_nodes(b, bound, slots, texts, layout, full_l, 1)?;
-                for n in &mut nodes { n.after.clear(); }
-                Ok(b.with_tiled_reuse(nodes, &blk_reuse)?)
-            })?);
-        }
-        let bg_first = vec![
-            prepare_blk_glb_4k_multi_dag(session, bound, slots, texts, layout, 1, true)?,
-            prepare_blk_glb_4k_multi_dag(session, bound, slots, texts, layout, 2, true)?,
-            prepare_blk_glb_4k_multi_dag(session, bound, slots, texts, layout, 3, true)?,
-            prepare_blk_glb_4k_multi_dag(session, bound, slots, texts, layout, 4, true)?,
-        ];
-        let bg_merge4 = prepare_blk_glb_4k_multi_dag(session, bound, slots, texts, layout, 4, false)?;
-        let bg_merge_b = vec![
-            prepare_blk_glb_4k_multi_dag(session, bound, slots, texts, layout, 1, false)?,
-            prepare_blk_glb_4k_multi_dag(session, bound, slots, texts, layout, 2, false)?,
-            prepare_blk_glb_4k_multi_dag(session, bound, slots, texts, layout, 3, false)?,
-        ];
-        (Some(whole), bg_pre, bp_a, bp_b, bg_first, Some(bg_merge4), bg_merge_b)
-    } else {
-        (None, Vec::new(), Vec::new(), Vec::new(), Vec::new(), None, Vec::new())
-    };
-
     Ok(PrefillDags {
         embed_dag,
         pf_group_pre,
@@ -2019,13 +1677,6 @@ fn prepare_prefill_dags(
         pf_glb_merge_b,
         pf_post_a,
         pf_post_b,
-        block_short_whole,
-        blk_group_pre,
-        blk_post_a,
-        blk_post_b,
-        blk_glb_first,
-        blk_glb_merge4_bb,
-        blk_glb_merge_b,
     })
 }
 
@@ -2073,17 +1724,25 @@ impl ResidentModel {
         spec: &ModelSpec,
         live: &crate::live_report::LiveReporter,
     ) -> Result<Self> {
-        Self::open_and_load_draft(model_dir, kernels_dir, h6_path, spec, false, live)
+        Self::open_and_load_mode(model_dir, kernels_dir, h6_path, spec, false, false, live)
     }
 
-    pub(super) fn open_and_load_draft(
+    /// `with_block`: prepare the 16-row block verifier (its scratch is part of
+    /// every layout). `with_draft`: also lay out and prepare the DFlash2 drafter.
+    // TODO(rusty-bends-overhaul): prove a drafter is never prepared without the block
+    // verifier, and that the block programs touch no drafter span.
+    pub(super) fn open_and_load_mode(
         model_dir: &Path,
         kernels_dir: &Path,
         h6_path: &Path,
         spec: &ModelSpec,
+        with_block: bool,
         with_draft: bool,
         live: &crate::live_report::LiveReporter,
     ) -> Result<Self> {
+        if with_draft && !with_block {
+            return Err("the DFlash2 drafter needs the block verifier".into());
+        }
         let h6_bytes = load_h6(h6_path)?;
         let coeffs = Coefficients::verify(H6_VERSION, &h6_bytes)?;
 
@@ -2091,10 +1750,8 @@ impl ResidentModel {
         let slots = Slots::load_all(&mut texts, kernels_dir)?;
 
         let req_hbm = ModelLayout::required_hbm_bytes_draft(with_draft);
-        let mut session = DagSession::open_stock_sram(DagConfig {
-            hbm_bytes: req_hbm + (64 << 20),
-            shared_bytes: MAX_STOCK_SHARED_BYTES,
-        })?;
+        let config = crate::engine::direct_owner::stock_config(req_hbm)?;
+        let mut session = DagSession::open_stock_sram(config)?;
         if std::thread::available_parallelism().map_or(false, |n| n.get() >= 3) {
             let _ = session.set_completion_spin_limit(std::time::Duration::from_millis(10));
         }
@@ -2105,7 +1762,6 @@ impl ResidentModel {
         // Single 44.5 MiB SRAM pool aliased across disjoint DAGs:
         // - Dense T=512 A-operands: nrm_a (6.5M) + nrm_b (6.5M) + mlp_act (19.5M) + ao_flat_swa[0..3] (12.0M) = 44.5 MiB.
         // - Prefill 4K SRAM FA2 (disjoint DAG): BF16 scores (16M) + probs (16M) + pv (0.5M) = 32.5 MiB.
-        // - Decode T=16 4K SRAM FA2 (disjoint DAG): BF16 scores (4M) + probs (4M) + pv (0.125M) = 8.125 MiB.
         {
             let sz_nrm = layout.prefill.nrm_a.bytes();
             let sz_act = layout.prefill.mlp_act.bytes();
@@ -2141,20 +1797,6 @@ impl ResidentModel {
             layout.prefill.sram_4k_scores = [ptake(sz_sc4k)?, ptake(sz_sc4k)?];
             layout.prefill.sram_4k_probs = [ptake(sz_pr4k)?, ptake(sz_pr4k)?];
             layout.prefill.sram_4k_pv = [ptake(sz_pv4k)?, ptake(sz_pv4k)?];
-
-            // Alias SRAM[0..8.125 MiB] for T=16 decode 4K FA2
-            let sz_bsc = 256u64 * 4096 * 2;
-            let sz_bpr = 256u64 * 4096 * 2;
-            let sz_bpv = 256u64 * u64::from(HEAD_DIM) * 2;
-            let mut boff = 0u64;
-            let mut btake = |len: u64| -> Result<Span> {
-                let sp = sram.span().subspan(boff, len)?;
-                boff += len;
-                Ok(sp)
-            };
-            layout.block.sram_4k_scores = [btake(sz_bsc)?, btake(sz_bsc)?];
-            layout.block.sram_4k_probs = [btake(sz_bpr)?, btake(sz_bpr)?];
-            layout.block.sram_4k_pv = [btake(sz_bpv)?, btake(sz_bpv)?];
         }
 
         let bound = texts.stage(|_, k| {
@@ -2168,28 +1810,7 @@ impl ResidentModel {
         let embed_dag = session.prepare(|b| build_embed_nodes(b, &bound, slots, &texts, &layout))?;
         let readout_dag = session
             .prepare_tiled_mixed_pipeline(|b| build_readout_nodes(b, &bound, slots, &texts, &layout))?;
-        let mut layer_plans = Vec::with_capacity(N_LAYERS);
-        let mut full_idx = 0usize;
-        for l in 0..N_LAYERS {
-            if is_full_layer(l) {
-                layer_plans.push(prepare_full_layer_plan(
-                    &mut session,
-                    &bound,
-                    slots,
-                    &texts,
-                    &layout,
-                    l,
-                    full_idx,
-                    false,
-                )?);
-                full_idx += 1;
-            } else {
-                let dag = session.prepare_tiled_mixed_pipeline(|b| {
-                    build_t1_swa_nodes(b, &bound, slots, &texts, &layout, l)
-                })?;
-                layer_plans.push(LayerPlan::Swa(dag));
-            }
-        }
+        let layer_plans = prepare_decode_layers(&mut session, &bound, slots, &texts, &layout, false)?;
         let fp_t1 = session.command_footprint();
         eprintln!(
             "[mg-direct] T=1 + stage DAGs ready (cmd_pages={}, free_pages={}, kernels={})",
@@ -2197,13 +1818,15 @@ impl ResidentModel {
             session.free_command_pages(),
             fp_t1.kernel_windows
         );
-        let (shared_block, block_embed_dag, block_layer_plans, block_readout_dag) = if with_draft {
+        let (shared_block, block_embed_dag, block_layer_plans, block_readout_dag) = if with_block {
             let be = session
                 .prepare(|b| build_block_embed_nodes(b, &bound, slots, &texts, &layout))?;
             let br = session.prepare_tiled_mixed_pipeline(|b| {
                 build_block_readout_nodes(b, &bound, slots, &texts, &layout)
             })?;
-            (None, Some(be), Vec::new(), Some(br))
+            let shared = prepare_shared_chunk_dags(&mut session, &bound, slots, &texts, &layout, true)?;
+            let plans = prepare_decode_layers(&mut session, &bound, slots, &texts, &layout, true)?;
+            (Some(shared), Some(be), plans, Some(br))
         } else {
             (None, None, Vec::new(), None)
         };
@@ -2214,7 +1837,7 @@ impl ResidentModel {
             fp_blk.command_pages,
             session.free_command_pages()
         );
-        let prefill_dags = prepare_prefill_dags(&mut session, &bound, slots, &texts, &layout, with_draft)?;
+        let prefill_dags = prepare_prefill_dags(&mut session, &bound, slots, &texts, &layout)?;
         let fp_pf = session.command_footprint();
         eprintln!(
             "[mg-direct] prefill-512 DAGs ready (cmd_pages={}, free_pages={})",
@@ -2280,6 +1903,7 @@ impl ResidentModel {
         readout: bool,
         embeds: &[(u32, &[u16])],
     ) -> Result<()> {
+        let active = verifier_chunks(base)?;
         let sc = &self.layout.block;
         let mut ids = [0u8; ROWS as usize * 4];
         for (i, &t) in tokens.iter().enumerate() {
@@ -2307,50 +1931,18 @@ impl ResidentModel {
                 self.session.upload_range(self.hbm, off, &bytes)?;
             }
         }
-        let pfd = &self.prefill_dags;
-        if embeds.is_empty() && readout && base + ROWS <= SWA_RING {
-            if let Some(whole) = pfd.block_short_whole.as_ref() {
-                self.session.run_streamed(whole)?;
-                return Ok(());
-            }
-        }
+        let shared = self.shared_block.as_ref().ok_or("missing block attention plan")?;
+        let mut seq = Vec::with_capacity(N_LAYERS + 13 * (2 * active + 2) + 2);
         if embeds.is_empty() {
-            self.session.run_streamed(embed)?;
+            seq.push(embed);
         }
-        let active = active_chunks_for(base + ROWS - 1);
-        let total_pages = (base + ROWS).div_ceil(4096) as usize;
-        let bg_merge4 = pfd
-            .blk_glb_merge4_bb
-            .as_ref()
-            .ok_or("block 4K FA2 DAGs not prepared")?;
-        for g in 0..pfd.blk_group_pre.len() {
-            self.session.run_streamed(&pfd.blk_group_pre[g])?;
-            let stages = &self.stage_dags[g];
-            let n = active.clamp(1, stages.len());
-            for (c, stage) in stages[..n].iter().enumerate() {
-                self.session.run_streamed(stage)?;
-                let pages_in_chunk = total_pages.saturating_sub(c * 4).clamp(1, 4);
-                if c == 0 {
-                    self.session.run_streamed(&pfd.blk_glb_first[pages_in_chunk - 1])?;
-                } else if pages_in_chunk == 4 {
-                    self.session.run_streamed(bg_merge4)?;
-                } else {
-                    self.session.run_streamed(&pfd.blk_glb_merge_b[pages_in_chunk - 1])?;
-                }
-            }
-            if total_pages % 2 == 1 {
-                self.session.run_streamed(&pfd.blk_post_a[g])?;
-            } else {
-                self.session.run_streamed(&pfd.blk_post_b[g])?;
-            }
+        for plan in &self.block_layer_plans {
+            plan.append(active, shared, &self.stage_dags, &mut seq);
         }
         if readout {
-            let ro = self
-                .block_readout_dag
-                .as_ref()
-                .ok_or("block readout DAG not prepared (spec mode off)")?;
-            self.session.run_streamed(ro)?;
+            seq.push(self.block_readout_dag.as_ref().ok_or("missing block readout plan")?);
         }
+        self.session.run_sequence(&seq)?;
         Ok(())
     }
 
@@ -2456,14 +2048,35 @@ impl ResidentModel {
         Ok(())
     }
 
-    pub(super) fn prefill_readout_row(&mut self, row: usize) -> Result<u32> {
+    pub(super) fn prefill_readout_row(&mut self, row: usize, pick: super::sample::Choice, pos: u32) -> Result<u32> {
         let row_bytes = (HIDDEN as usize * 2) as u64;
         let src_off = self.layout.offset(self.layout.prefill.final_residual()) + row as u64 * row_bytes;
         let hidden = self.session.download_range(self.hbm, src_off, row_bytes)?;
         let dst_off = self.layout.offset(self.layout.scratch.final_residual());
         self.session.upload_range(self.hbm, dst_off, &hidden)?;
         self.session.run_sequence(&[&self.readout_dag])?;
-        Ok(self.argmax_logits()?.0)
+        self.pick_logits(pick, pos)
+    }
+
+    pub(super) fn pick_logits(&mut self, pick: super::sample::Choice, pos: u32) -> Result<u32> {
+        if !pick.sampled() {
+            return Ok(self.argmax_logits()?.0);
+        }
+        let off = self.layout.offset(self.layout.scratch.logits_out);
+        let raw = self.session.download_range(self.hbm, off, (VOCAB * 2) as u64)?;
+        pick.draw(&raw, pos)
+    }
+
+    // TODO(rusty-bends-overhaul): stride over whole padded rows, but
+    // only expose the vocabulary to the target sampler.
+    pub(super) fn pick_block_row(&mut self, row: usize, pick: super::sample::Choice, pos: u32) -> Result<u32> {
+        if row >= ROWS as usize {
+            return Err("Muse Glimmer target row exceeds block".into());
+        }
+        let off = self.layout.offset(self.layout.block.logits_out)
+            + row as u64 * u64::from(VOCAB_PAD) * 2;
+        let raw = self.session.download_range(self.hbm, off, (VOCAB * 2) as u64)?;
+        pick.draw(&raw, pos)
     }
 
     pub(super) fn block_logits_raw_from(&mut self, start_row: usize) -> Result<Vec<u8>> {
@@ -2581,5 +2194,23 @@ impl ResidentModel {
         }
         self.session.close()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod exact_tests {
+    use super::*;
+
+    #[test]
+    fn verifier_never_skips_a_visible_chunk_or_reads_beyond_the_target() {
+        for end in (KV_CHUNK..=MAX_CTX).step_by(KV_CHUNK as usize) {
+            let count = (end / KV_CHUNK) as usize;
+            assert_eq!(verifier_chunks(end - ROWS).unwrap(), count);
+            if end < MAX_CTX {
+                assert_eq!(verifier_chunks(end - ROWS + 1).unwrap(), count + 1);
+            }
+        }
+        assert!(verifier_chunks(MAX_CTX - ROWS + 1).is_err());
+        assert!(verifier_chunks(u32::MAX).is_err());
     }
 }

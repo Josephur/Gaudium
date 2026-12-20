@@ -249,6 +249,8 @@ impl Qwen3Config {
 
 #[derive(Debug, Clone)]
 pub struct Qwen3GenParams {
+    /// Private proposal callback for an admitted DFusion engine.
+    pub dfusion: Option<crate::dfusion::Tap>,
     pub max_new: u64,
     pub temperature: f32,
     pub top_p: f32,
@@ -331,6 +333,7 @@ impl Qwen3GenParams {
 impl Default for Qwen3GenParams {
     fn default() -> Self {
         Self {
+            dfusion: None,
             max_new: 64,
             temperature: 0.0,
             top_p: 1.0,
@@ -4794,7 +4797,7 @@ impl Qwen3Engine {
         let wprec = if self.spec.fp8_weights { "FP8" } else { "BF16" }; // [fp8 hook]
         let method_label = if penalised {
             k0_method_label(wprec, params)
-        } else if let Some(sd) = self.specdec.as_ref().filter(|_| params.recipe_drafter(true)) {
+        } else if let Some(sd) = self.specdec.as_ref().filter(|sd| params.recipe_drafter(sd.available(params))) {
             sd.method_label(params.temperature).replace(
                 " BF16 ",
                 if self.spec.fp8_weights {
@@ -5569,7 +5572,7 @@ impl Qwen3Engine {
         if params.recipe_drafter(
             self.specdec
                 .as_ref()
-                .is_some_and(|sd| params.temperature <= 0.0 || sd.handles_sampled()),
+                .is_some_and(|sd| sd.available(params) && (params.temperature <= 0.0 || sd.handles_sampled())),
         )
             // a circuit breaker with nudges keeps its requests in the plain loop
             && crate::circuit_breaker::fast_paths_kept()

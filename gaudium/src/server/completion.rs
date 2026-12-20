@@ -52,6 +52,8 @@ const APPLIED: &[&str] = &[
     "coupled",
     "draft_trunc",
     "gaudium_method",
+    super::fusion::ENABLE_FIELD,
+    super::fusion::CATEGORY_FIELD,
     "gaudium_return_tokens",
     "gaudium_loop_guard",
     // sampler penalties and the logit bias (the shared run parses them: `penalty_fields`)

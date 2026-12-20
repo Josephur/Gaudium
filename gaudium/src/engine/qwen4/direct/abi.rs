@@ -91,26 +91,36 @@ impl Signature {
         if args.len() != self.operands.len() || scalars != self.scalars || *space != self.space {
             return Err(PacketError::Job);
         }
-        for ((arg, op), dims) in args.iter().zip(self.operands).zip(self.dims) {
-            let bytes = match op {
-                Input(Bf16) | Output(Bf16) => 2,
-                Input(I32 | U32 | F32) | Output(I32 | U32 | F32) => 4,
-                _ => return Err(PacketError::Job),
-            };
-            if !arg.buffer.address().is_multiple_of(CACHE_LINE)
-                || *arg != Tensor::dense(arg.buffer, dims)?
-                || arg.buffer.bytes()
-                    != bytes * dims.iter().copied().map(u64::from).product::<u64>()
-            {
-                return Err(PacketError::Job);
-            }
-        }
-        // In mode 0 both score and select bind cursor_big to cursor.
-        if matches!(self.operands, [Input(F32), Input(I32), Input(I32), ..]) && args[1] != args[2] {
+        check_views(args, self.operands, self.dims)
+    }
+}
+
+pub(super) fn check_views(
+    args: &[Tensor],
+    operands: &[Operand],
+    dims: &[&[u32]],
+) -> Result<(), PacketError> {
+    if args.len() != operands.len() || args.len() != dims.len() {
+        return Err(PacketError::Job);
+    }
+    for ((arg, op), dims) in args.iter().zip(operands).zip(dims) {
+        let bytes = match op {
+            Input(Bf16) | Output(Bf16) => 2,
+            Input(I32 | U32 | F32) | Output(I32 | U32 | F32) => 4,
+            _ => return Err(PacketError::Job),
+        };
+        if !arg.buffer.address().is_multiple_of(CACHE_LINE)
+            || *arg != Tensor::dense(arg.buffer, dims)?
+            || arg.buffer.bytes() != bytes * dims.iter().copied().map(u64::from).product::<u64>()
+        {
             return Err(PacketError::Job);
         }
-        Ok(())
     }
+    // In mode 0 both score and select bind cursor_big to cursor.
+    if matches!(operands, [Input(F32), Input(I32), Input(I32), ..]) && args[1] != args[2] {
+        return Err(PacketError::Job);
+    }
+    Ok(())
 }
 
 // The SDK takes a plain function pointer. A local constant gives each

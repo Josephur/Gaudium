@@ -1,0 +1,333 @@
+//! Grant and progress for the process executing a Direct batch. A proxy
+//! cannot observe which prompt rows have actually finished on the device.
+
+use super::qwen4::direct::device::{Exclusive, Lease};
+use super::{mem_report::MemReport, LaneView};
+use crate::live_report::LiveReporter;
+use g2cf_exec::{
+    runtime::dag::{DagConfig, MAX_STOCK_SHARED_BYTES},
+    tpc::H6_BYTES,
+};
+use std::path::Path;
+use std::time::Duration;
+use std::{io, process::Command};
+
+pub(super) mod command;
+
+/// Always call close before returning a CLI error. Keep the original error
+/// as well if teardown reports a second failure.
+pub(super) fn finish_command(
+    run: Result<(), String>,
+    close: Result<(), impl std::fmt::Display>,
+) -> Result<(), String> {
+    match (run, close) {
+        (result, Ok(())) => result,
+        (Ok(()), Err(e)) => Err(format!("close Direct batch: {e}")),
+        (Err(first), Err(e)) => Err(format!("{first} (close Direct batch: {e})")),
+    }
+}
+
+// Pinned G2CFirm SDK, runtime/dag/session.rs (stock DagConfig). The
+// private coefficient buffer and two setup pages are outside both pools
+// requested by the caller. The data reserve is the runner's own headroom.
+const STOCK_HEADROOM: u64 = 64 << 20;
+pub(super) const STOCK_RESERVE: u64 = STOCK_HEADROOM + MAX_STOCK_SHARED_BYTES + 2 * 4096 + H6_BYTES;
+
+// TODO(rusty-bends-overhaul): the offline total and the live allocation
+// include exactly the same page-rounded layout, data reserve and SDK pools.
+pub(super) fn stock_config(bytes: u64) -> Result<DagConfig, String> {
+    DagConfig {
+        hbm_bytes: bytes
+            .checked_add(STOCK_HEADROOM)
+            .ok_or("Direct HBM size overflow")?,
+        shared_bytes: MAX_STOCK_SHARED_BYTES,
+    }
+    .validate()
+    .map_err(|e| e.to_string())
+}
+
+pub(super) fn stock_total(bytes: u64) -> Result<u64, String> {
+    stock_config(bytes)?;
+    bytes
+        .checked_add(STOCK_RESERVE)
+        .ok_or_else(|| "Direct HBM reservation overflow".into())
+}
+
+pub(super) fn stock_report(mut report: MemReport, bytes: u64) -> Result<(MemReport, u64), String> {
+    let total = stock_total(bytes)?;
+    let padding = bytes
+        .checked_sub(report.total_bytes())
+        .ok_or("Direct layout exceeds its arena")?;
+    report.add(
+        crate::verified::HbmCat::CatOther,
+        "session",
+        "data reserve, commands, H6 and page padding",
+        STOCK_RESERVE + padding,
+    );
+    Ok((report, total))
+}
+
+// TODO(rusty-bends-overhaul): socket loss, cancellation and setup errors
+// never release a grant while the opener could have work in flight.
+pub(super) fn finish_child(
+    child: &mut std::process::Child,
+    socket: &std::os::unix::net::UnixStream,
+    teardown: &std::sync::Mutex<Option<String>>,
+) {
+    // Unblock a peer waiting for a frame or a reader. Its own thread
+    // closes the session at a synchronous boundary before it exits.
+    let _ = socket.shutdown(std::net::Shutdown::Both);
+    let result = child.wait();
+    if !result.as_ref().is_ok_and(|status| status.success()) {
+        *teardown.lock().unwrap_or_else(|p| p.into_inner()) = Some(format!(
+            "Direct worker teardown unconfirmed (exit={result:?})"
+        ));
+    }
+}
+
+pub(crate) type Grant<'a> = Option<(&'a str, &'a Path)>;
+pub(crate) const OPEN: u8 = 1;
+pub(crate) const OPEN_QUEUED: u8 = 0xfe;
+
+/// The Qwen4 server can use a private MME image while its other aliases
+/// need the stock runtime. The SDK still validates the entire config on
+/// the child's normal open path, before acquiring a device context.
+pub(crate) fn stock_environment(cmd: &mut Command) -> Result<(), String> {
+    let path = std::env::var_os("GAUDIUM_DIRECT_STOCK_CONFIG");
+    apply_stock_config(cmd, path.as_deref().map(Path::new))
+}
+
+fn apply_stock_config(cmd: &mut Command, path: Option<&Path>) -> Result<(), String> {
+    if let Some(path) = path {
+        if !path.is_absolute() || !path.is_file() {
+            return Err(
+                "GAUDIUM_DIRECT_STOCK_CONFIG must name an absolute stock-sram.json file".into(),
+            );
+        }
+        cmd.env_remove("HABANA_SCAL_BIN_PATH")
+            .env("SCAL_CFG_OVERRIDE_PATH", path);
+    }
+    Ok(())
+}
+
+/// Keep the parent's environment immutable. Only an internally queued child
+/// receives overrides, and it must verify the actual parent's ticket.
+pub(crate) fn configure(cmd: &mut Command, grant: Grant<'_>) -> Result<u8, String> {
+    let Some((owner, dir)) = grant else {
+        return Ok(OPEN);
+    };
+    if owner.is_empty() || !dir.is_absolute() {
+        return Err("invalid Direct queue grant".into());
+    }
+    cmd.env("GAUDI_CARD_OWNER", owner)
+        .env("GAUDI_CARDLOCK_DIR", dir);
+    Ok(OPEN_QUEUED)
+}
+
+pub(crate) fn queue_parent() -> io::Result<u32> {
+    // The worker and the queue command share a PID namespace.
+    std::fs::read_to_string("/proc/self/status")?
+        .lines()
+        .find_map(|s| s.strip_prefix("PPid:"))
+        .and_then(|p| p.trim().parse::<u32>().ok())
+        .filter(|&p| p > 0)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Direct queue parent is unavailable",
+            )
+        })
+}
+
+pub(crate) fn parent(tag: u8) -> io::Result<Option<u32>> {
+    match tag {
+        OPEN => Ok(None),
+        OPEN_QUEUED => queue_parent().map(Some),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bad Direct worker open frame",
+        )),
+    }
+}
+
+pub(super) fn acquire(parent: Option<u32>) -> Result<(Exclusive, Lease), String> {
+    let guard = Lease::acquire_for(parent)?;
+    if parent.is_some() {
+        crate::live_report::set_queue_member();
+    }
+    Ok(guard)
+}
+
+// TODO(rusty-bends-overhaul): declare the owner after the session so its
+// exclusive grant and reporter outlive the last drain and session drop.
+pub(super) struct Owner {
+    pub lease: Lease,
+    pub live: LiveReporter,
+    pub ledger: [u64; 5],
+    lanes: Vec<LaneView>,
+    pending: u64,
+    active: bool,
+    _exclusive: Exclusive,
+}
+
+impl Owner {
+    pub fn open(
+        model: &Path,
+        lanes: u32,
+        report: &MemReport,
+        parent: Option<u32>,
+    ) -> Result<Self, String> {
+        let (exclusive, lease) = acquire(parent)?;
+        let live = LiveReporter::for_active_device(model);
+        live.set_phase("loading", "opening Direct batch");
+        report.publish_live(&live);
+        Ok(Self {
+            lease,
+            live,
+            ledger: report.totals(),
+            lanes: vec![LaneView::default(); lanes as usize],
+            pending: 0,
+            active: false,
+            _exclusive: exclusive,
+        })
+    }
+
+    pub fn admit(&mut self, lane: usize, prompt: usize) {
+        let alone = !self.lanes.iter().any(|l| l.busy);
+        self.live
+            .begin_lane(lane, prompt as u64, "Direct batch", alone);
+        self.lanes[lane] = LaneView {
+            busy: true,
+            state: "prefill",
+            prompt_tokens: prompt as u64,
+            ..LaneView::default()
+        };
+        self.active = true;
+    }
+
+    /// Called once per live lane after the collective step completes.
+    pub fn advanced(&mut self, lane: usize, pos: usize, elapsed: Duration) {
+        let row = &mut self.lanes[lane];
+        if pos as u64 <= row.prompt_tokens {
+            self.live.select_prefill_lane(lane);
+            self.live.prefill_progress(pos as u64);
+        }
+        if pos as u64 >= row.prompt_tokens {
+            row.state = "decode";
+            row.generated += 1;
+            if row.generated == 1 {
+                self.live.lane_first(elapsed.as_secs_f64() * 1000.0);
+            } else {
+                self.pending += 1;
+            }
+        }
+    }
+
+    pub fn retire(&mut self, lane: usize) {
+        self.lanes[lane] = LaneView::default();
+    }
+
+    pub fn completed(&mut self) {
+        if self.pending > 0 {
+            self.live.step(std::mem::take(&mut self.pending), 0, 0);
+        }
+        self.live.lane_view(&self.lanes);
+        if self.active && !self.lanes.iter().any(|l| l.busy) {
+            self.live.end_request();
+            self.active = false;
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.lanes.fill(LaneView::default());
+        self.completed();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jsonl_batch_ids_fit_the_target_before_conversion() {
+        for raw in ["[]", "[-1]", "[4]", "[4294967297]", "[0.5]", "[0, 1, 2]"] {
+            let line = format!(r#"{{"prompt_ids":{raw}}}"#);
+            assert!(command::prompt(&line, 0, 10, 4, 2, None).is_err());
+        }
+        let ok = command::prompt(r#"{"prompt_ids":[0, 3]}"#, 3, 10, 4, 2, None).unwrap();
+        assert_eq!(ok, ("req_3".to_string(), vec![0, 3], 10));
+    }
+
+    #[test]
+    fn batch_close_preserves_both_errors() {
+        let e = finish_command(Err("output".to_owned()), Err("teardown")).unwrap_err();
+        assert!(e.contains("output") && e.contains("teardown"));
+        assert!(finish_command(Ok(()), Err("close")).is_err());
+    }
+    use std::ffi::OsStr;
+
+    #[test]
+    fn stock_worker_overrides_only_its_own_private_image_and_patch() {
+        let mut cmd = Command::new("worker");
+        cmd.env("HABANA_SCAL_BIN_PATH", "images")
+            .env("SCAL_CFG_OVERRIDE_PATH", "other.json");
+        apply_stock_config(&mut cmd, None).unwrap();
+        let before: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
+        assert_eq!(
+            before[OsStr::new("HABANA_SCAL_BIN_PATH")],
+            Some(OsStr::new("images"))
+        );
+        assert_eq!(
+            before[OsStr::new("SCAL_CFG_OVERRIDE_PATH")],
+            Some(OsStr::new("other.json"))
+        );
+        assert!(apply_stock_config(&mut cmd, Some(Path::new("relative.json"))).is_err());
+        assert!(apply_stock_config(&mut cmd, Some(Path::new("/"))).is_err());
+        let path = std::env::current_exe().unwrap();
+        apply_stock_config(&mut cmd, Some(&path)).unwrap();
+        assert_eq!(
+            cmd.get_envs()
+                .find(|(k, _)| *k == "HABANA_SCAL_BIN_PATH")
+                .and_then(|(_, v)| v),
+            None
+        );
+        let config = cmd.get_envs().find(|(k, _)| *k == "SCAL_CFG_OVERRIDE_PATH");
+        assert_eq!(config.unwrap().1, Some(path.as_os_str()));
+    }
+
+    #[test]
+    fn stock_reservations_match_the_pinned_sdk() {
+        let bytes = 51 << 30;
+        let cfg = stock_config(bytes).unwrap();
+        let total = stock_total(bytes).unwrap();
+        assert_eq!(total, cfg.hbm_bytes + H6_BYTES + cfg.shared_bytes + 8192);
+        assert_eq!(total, bytes + (192 << 20) + H6_BYTES);
+        assert!(stock_config(bytes + 1).is_err());
+        assert!(stock_total(u64::MAX).is_err());
+    }
+
+    #[test]
+    fn distinguish_external_lease_from_parent_ticket() {
+        let mut cmd = Command::new("worker");
+        assert_eq!(configure(&mut cmd, None).unwrap(), OPEN);
+        assert_eq!(parent(OPEN).unwrap(), None);
+        assert_eq!(cmd.get_envs().count(), 0);
+        assert!(parent(0).is_err());
+        assert!(configure(&mut cmd, Some(("", Path::new("/queue")))).is_err());
+        assert!(configure(&mut cmd, Some(("alias", Path::new("queue")))).is_err());
+        let tag = configure(&mut cmd, Some(("alias", Path::new("/queue")))).unwrap();
+        assert_eq!(tag, OPEN_QUEUED);
+        assert!(parent(tag)
+            .unwrap()
+            .is_some_and(|p| p > 0 && p != std::process::id()));
+        let overrides: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
+        assert_eq!(
+            overrides[OsStr::new("GAUDI_CARD_OWNER")],
+            Some(OsStr::new("alias"))
+        );
+        assert_eq!(
+            overrides[OsStr::new("GAUDI_CARDLOCK_DIR")],
+            Some(OsStr::new("/queue"))
+        );
+    }
+}

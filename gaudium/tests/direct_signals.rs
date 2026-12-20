@@ -6,6 +6,48 @@ use gaudium::signals;
 use std::{fs, process::Command, sync::atomic::Ordering};
 
 #[test]
+fn batch_teachers_set_up_shutdown_before_parsing_dfusion() {
+    const CHILD: &str = "TEST_DFUSION_BATCH_SIGNAL_CHILD";
+    let Ok(family) = std::env::var(CHILD) else {
+        for family in ["q3", "q4", "mg"] {
+            let child = Command::new(std::env::current_exe().unwrap())
+                .env(CHILD, family)
+                .args([
+                    "--exact",
+                    "batch_teachers_set_up_shutdown_before_parsing_dfusion",
+                ])
+                .output()
+                .unwrap();
+            assert!(child.status.success(), "{family}: {child:?}");
+            assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+        }
+        return;
+    };
+    let args = ["--dfusion-file".to_owned()];
+    let error = match family.as_str() {
+        "q3" => gaudium::engine::qwen3::direct::batch::run_cli(&args),
+        "q4" => gaudium::engine::qwen4::direct::multi::batch::run_cli(&args),
+        "mg" => signals::run_direct_command(|| {
+            gaudium::engine::muse_glimmer::direct::batch::run_cli(&args).map_err(|e| e.to_string())
+        }),
+        _ => unreachable!(),
+    }
+    .unwrap_err();
+    assert!(
+        error.contains("missing value for --dfusion-file"),
+        "{error}"
+    );
+    assert!(!signals::term_requested());
+    unsafe extern "C" {
+        fn raise(sig: i32) -> i32;
+    }
+    // SAFETY: synchronous SIGTERM to this isolated Linux test process,
+    // after the CLI's handler was installed and before any device open.
+    assert_eq!(unsafe { raise(15) }, 0);
+    assert!(signals::term_requested());
+}
+
+#[test]
 fn a_failed_load_preserves_the_pending_stop_and_pipe_policy() {
     const CHILD: &str = "TEST_DIRECT_SIGNAL_CHILD";
     if std::env::var_os(CHILD).is_none() {

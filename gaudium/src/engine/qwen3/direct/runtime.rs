@@ -2,7 +2,6 @@
 //! boundary, and a refusal stops the run before launching more work.
 use super::{
     commands::{self, Attention, Group},
-    graphs,
     image::{self, Images},
     layout::Layout,
     nic,
@@ -300,8 +299,14 @@ impl Runner<'_> {
             } else {
                 8
             };
-            // The drafter context pass of the widest prompt tile reads every depth.
-            self.put("sp_depth", &(0..self.layout.prompt_rows).collect::<Vec<_>>())?;
+            // The drafter context pass of the widest prompt tile reads every
+            // depth. A seed has no such pass: only its verify rows read one.
+            let depths = if self.layout.seed {
+                16
+            } else {
+                self.layout.prompt_rows
+            };
+            self.put("sp_depth", &(0..depths).collect::<Vec<_>>())?;
             self.put(
                 "sp_parent",
                 &(0..width)
@@ -317,7 +322,14 @@ impl Runner<'_> {
     // runs at K=0, and the next tile reads the original state bank.
     fn paired_prompt(&mut self, pos: usize, ids: &[u32], spine: bool) -> Result<()> {
         let kind = Pair::for_rows(ids.len(), self.fp8);
-        if self.paired.get(&kind).map(Vec::len) != Some(stagger::STAGES)
+        // A seed's tiles end at the target: there is no context stage to run.
+        let stages = if self.layout.seed {
+            stagger::TARGET
+        } else {
+            stagger::STAGES
+        };
+        if self.paired.get(&kind).map(Vec::len) != Some(stages)
+            || (spine && self.layout.seed)
             || pair_len(
                 pos,
                 pos.saturating_add(ids.len()),
@@ -379,8 +391,13 @@ impl Runner<'_> {
     // the original state bank for the next tile, as two serial tiles do.
     fn paired_tall(&mut self, pos: usize, ids: &[u32], spine: bool) -> Result<()> {
         const T: usize = 512;
+        // A seed's steps hold no drafter context.
+        let contexts = if self.layout.seed { 0 } else { 2 };
         let count = match &self.tall {
-            Some(steps) if steps.len() > 2 => steps.len() - if spine { 0 } else { 2 },
+            Some(_) if spine && contexts == 0 => {
+                return Err("a DFusion seed has no drafter context".into())
+            }
+            Some(steps) if steps.len() > 2 => steps.len() - if spine { 0 } else { contexts },
             _ => return Err("unprepared paired 512-row tiles".into()),
         };
         if ids.len() != 2 * T
@@ -436,7 +453,7 @@ impl Runner<'_> {
         }
         for (index, step) in steps[..count].iter().enumerate() {
             // The last two steps are the drafter contexts of the two tiles.
-            if let Some(tile) = (index + 2).checked_sub(steps.len()) {
+            if let Some(tile) = (index + 2).checked_sub(steps.len()).filter(|_| contexts != 0) {
                 if !matches!(step, step::tall::Step::Run(cmd) if cmd.name == "ctx_concat") {
                     return Err("paired 512-row tiles end without drafter contexts".into());
                 }
@@ -558,8 +575,20 @@ impl Runner<'_> {
             self.code.get(&(w, odd, view))
         }
         .ok_or("unprepared program")?;
+        // TODO(rusty-bends-overhaul): every section of a seed program is a
+        // target section, and no drafter phase can select one.
+        let seed = self.layout.seed;
+        if seed
+            && matches!(
+                which,
+                RunPart::Draft | RunPart::Block | RunPart::Prompt { spine: true, .. }
+            )
+        {
+            return Err("a DFusion seed has no drafter program".into());
+        }
         let block_sections = if self.layout.long() { 6 } else { 1 };
         let draft_parts = match w {
+            1 | 8 | 16 | 64 | 128 | 256 | 512 if seed => 0,
             1 => 0,
             8 => block_sections,
             16 => block_sections + 1,
@@ -927,8 +956,18 @@ pub(super) fn run(
         .take(H6_BYTES + 1)
         .read_to_end(&mut h)?;
     let tables = Coefficients::verify(H6_VERSION, &h)?;
-    let gs = graphs(&load.model, &load.dc);
-    let mut layout = Layout::plan(&gs, cfg.prefix_slots != 0)?;
+    let source = load.proposals.name();
+    // A seed lowers its one loaded verify width (rows include the anchor).
+    let seed_rows = load.proposals.seed().map(|k| k as u32 + 1);
+    if seed_rows.is_some_and(|rows| !matches!(rows, 8 | 16)) {
+        return Err("invalid Direct DFusion seed width".into());
+    }
+    let (gs, mut layout) =
+        load.proposals
+            .layout(&load.model, cfg.max_ctx, cfg.prefix_slots != 0)?;
+    if layout.seed != seed_rows.is_some() || layout.context() != cfg.max_ctx {
+        return Err("Direct layout does not match its proposal source".into());
+    }
     layout.split_k0 = crate::nic::options::get().observatory;
     let taps = nic::plan(&load.model, cfg.probes_file.as_deref(), cfg.max_ctx)?;
     require_profile(taps.is_some(), load.nic.is_some())?;
@@ -961,18 +1000,18 @@ pub(super) fn run(
     // SCAL can hold the device for several seconds before open returns.
     // This worker owns the grant. The HTTP parent keeps its UI profile.
     let live = crate::live_report::LiveReporter::for_active_device(&cfg.model_dir);
-    live.set_phase("loading", "opening Direct DSpine");
+    live.set_phase("loading", format!("opening Direct {source}"));
     let arcs = VerifiedArcs::default();
     let mut s = match &load.nic {
         Some(path) => nic::open(path, config.hbm_bytes, &offers, &lease, &arcs)?,
         None => DagSession::open_stock_sram_planned(config.hbm_bytes, &offers)?,
     };
-    live.set_phase("loading", "preparing Direct DSpine programs");
+    live.set_phase("loading", format!("preparing Direct {source} programs"));
     let mut hooks = None;
     let work = (|| -> Result<()> {
         lease.verify()?;
         if s.has_compact_mme() || fs::read_to_string("/proc/self/maps")?.contains("libSynapse.so") {
-            return Err("Direct DSpine needs an isolated stock MME owner".into());
+            return Err(format!("Direct {source} needs an isolated stock MME owner").into());
         }
         let choice = choices
             .iter()
@@ -1034,7 +1073,16 @@ pub(super) fn run(
         let mut programs = vec![];
         let mut readout_parts = vec![];
         let mut samples = vec![];
+        let prompt_stages_each = if layout.seed {
+            stagger::TARGET
+        } else {
+            stagger::STAGES
+        };
         for (w, g) in gs {
+            // The other verify width only shapes a seed's layout.
+            if matches!(w, 8 | 16) && seed_rows.is_some_and(|rows| rows != w) {
+                continue;
+            }
             if w == ROWS as u32 {
                 let partial = Pair::for_rows(ROWS + 1, load.model.fp8_weights);
                 for kind in [partial, Pair::Both] {
@@ -1044,7 +1092,7 @@ pub(super) fn run(
                     let full = stagger::paired(&g, v, second, &mut lib, &cfg.kernels_dir)?;
                     v.attention = Attention::Early;
                     let early = stagger::paired(&g, v, second, &mut lib, &cfg.kernels_dir)?;
-                    if full.len() != stagger::STAGES || early.len() != full.len() {
+                    if full.len() != prompt_stages_each || early.len() != full.len() {
                         return Err("incomplete paired prompt".into());
                     }
                     let needed = match kind {
@@ -1101,7 +1149,7 @@ pub(super) fn run(
                     }
                     glue = true;
                 }
-                tall_stages = Some(step::tall::plan(first, second)?);
+                tall_stages = Some(step::tall::plan_for(first, second, layout.seed)?);
             }
             if matches!(w, 1 | 8 | 16) {
                 let mut parts = step::lower(
@@ -1148,7 +1196,7 @@ pub(super) fn run(
                     } else {
                         lib.alternative(lower)?
                     };
-                    if matches!(w, 8 | 16) {
+                    if matches!(w, 8 | 16) && !layout.seed {
                         let full = parts.pop().ok_or("missing readout")?;
                         if !full.is_readout() {
                             return Err("missing full projection".into());
@@ -1219,7 +1267,7 @@ pub(super) fn run(
             let shortlist = shortlist.build(&mut s, &kernels)?;
             readouts.insert(key, DraftHeads { full, shortlist });
         }
-        if readouts.len() != 4 {
+        if readouts.len() != if layout.seed { 0 } else { 4 } {
             return Err("missing drafter readout".into());
         }
         let mut sampled = BTreeMap::new();
@@ -1271,7 +1319,7 @@ pub(super) fn run(
         drop(programs);
         for (kind, full, early, mut middle) in prompt_stages {
             let before = s.free_command_pages();
-            let mut stages = Vec::with_capacity(stagger::STAGES);
+            let mut stages = Vec::with_capacity(prompt_stages_each);
             for (index, (a, b)) in full.into_iter().zip(early).enumerate() {
                 if a.has_attention() != b.has_attention() {
                     return Err("mismatched paired attention stages".into());
@@ -1373,7 +1421,7 @@ pub(super) fn run(
                 s.shared_bytes(),actual.command_pages,actual.kernel_windows,choice.plan.allocation_bytes(),
                 before_cache-s.free_command_pages());
             eprintln!(
-                "[gaudium] Direct DSpine command pages free after load: {}",
+                "[gaudium] Direct {source} command pages free after load: {}",
                 s.free_command_pages()
             );
         }
@@ -1403,17 +1451,23 @@ pub(super) fn run(
             observer,
             reports: None,
             values8_done: step::pages::Values8::default(),
-            draft_ring: load.dc.ring,
+            draft_ring: match &load.proposals {
+                super::engine::Proposals::DSpine { dc, .. } => dc.ring,
+                super::engine::Proposals::Seed { .. } => 0,
+            },
             draft_skip: 0,
         };
         runner.verify()?;
         let act = fp8_pack::act_path_of(cfg);
         let quant = fp8_pack::cache_dir_of(cfg);
-        live.set_phase("loading", "uploading Direct DSpine weights");
+        live.set_phase("loading", format!("uploading Direct {source} weights"));
         Weights {
             live: &live,
             model: &cfg.model_dir,
-            draft: &load.draft,
+            draft: match &load.proposals {
+                super::engine::Proposals::DSpine { draft, .. } => Some(draft.as_path()),
+                super::engine::Proposals::Seed { .. } => None,
+            },
             act: &act,
             quant: quant.as_deref(),
             cache: cfg.cache_dir.as_deref().filter(|_| !cfg.no_cache),
@@ -1437,7 +1491,7 @@ pub(super) fn run(
                 if request.widths.is_empty() {
                     "K=0"
                 } else {
-                    "DSpine"
+                    source
                 },
             );
             let result = runner.request(&load, host.as_mut(), request, taps.as_deref_mut());
@@ -1462,13 +1516,13 @@ pub(super) fn run(
         runner.verify()
     })();
     // No command or readout may outlive any of its tensor bindings.
-    live.set_phase("closing", "releasing Direct DSpine");
+    live.set_phase("closing", format!("retiring Direct {source} hooks"));
     let retired = hooks.map(nic::Hooks::close).transpose();
-    live.set_phase("closing", "releasing Direct DSpine");
+    live.set_phase("closing", format!("releasing Direct {source}"));
     let close = s.close();
     if retired.is_err() || close.is_err() {
         let why = format!(
-            "Direct DSpine teardown failed, NIC {retired:?}, owner {close:?}, request {work:?}"
+            "Direct {source} teardown failed, NIC {retired:?}, owner {close:?}, request {work:?}"
         );
         super::engine::record_failure(&load.teardown, &why);
         return Err(why.into());
@@ -1489,6 +1543,20 @@ pub(super) fn accept(ids: &[u32], predictions: &[u32]) -> Result<usize> {
         .zip(predictions)
         .take_while(|(a, b)| a == b)
         .count())
+}
+// TODO(rusty-bends-overhaul): a seed chain starts at the committed anchor,
+// fills the loaded verify rows and only indexes the vocabulary. A single
+// row is legal only before any speculative step has left state to replay.
+pub(super) fn seed_ids(chain: &[i32], anchor: u32, rows: usize, replay: bool) -> Result<Vec<u32>> {
+    if !matches!(rows, 8 | 16)
+        || (chain.len() != rows && (replay || chain.len() != 1))
+        || chain[0] != anchor as i32
+        || anchor >= V
+        || chain.iter().any(|id| !(0..V as i32).contains(id))
+    {
+        return Err(format!("invalid DFusion seed chain of {} rows", chain.len()).into());
+    }
+    Ok(chain.iter().map(|&id| id as u32).collect())
 }
 /// A fully drained target. Its rows have not been sampled or accepted yet.
 pub(super) struct VerifiedBlock {
@@ -1562,6 +1630,18 @@ impl Runner<'_> {
         let p = &r.params;
         let prompt = r.prompt.len();
         let plain = r.widths.is_empty();
+        // TODO(rusty-bends-overhaul): a seed request is the target's K=0 or
+        // verifies exactly the loaded width, with chains only from the head.
+        let seed_k = load.proposals.seed();
+        if self.layout.seed != seed_k.is_some()
+            || seed_k.is_some_and(|k| !plain && r.widths != [k])
+        {
+            return Err("Direct request does not match the loaded proposal source".into());
+        }
+        // A hot seed request. Its prompt, prefix and picks are those of K=0.
+        let seeded = seed_k.is_some() && !plain;
+        // Only DSpine keeps a drafter context alongside the prompt.
+        let spine = !plain && seed_k.is_none();
         // A drafter context pass writes ring slots (position mod ring rows).
         // Every slot of a pass that ends a full ring before the prompt does
         // is written again by a later pass of this prompt, so the final ring
@@ -1578,6 +1658,8 @@ impl Runner<'_> {
         };
         let method = if plain {
             format!("K=0 Direct {label}")
+        } else if seeded {
+            format!("dfusion seed K={} Direct {label}", r.widths[0])
         } else {
             format!(
                 "dspine K={} Direct {label}",
@@ -1653,7 +1735,7 @@ impl Runner<'_> {
         let reuse_allowed = p.cache_prompt && r.images.is_empty() && self.images.is_none();
         if reuse_allowed {
             if let Some(cache) = self.cache.as_mut() {
-                let found = cache.resume(self.s, self.lease, &r.prompt, !plain, self.fp8)?;
+                let found = cache.resume(self.s, self.lease, &r.prompt, spine, self.fp8)?;
                 report.prefix_common = found.common as u64;
                 report.reused_tokens = found.rows as u64;
                 if found.rows > 0 {
@@ -1697,6 +1779,14 @@ impl Runner<'_> {
          -> Result<usize> {
             if plain {
                 return Ok(1);
+            }
+            if seeded {
+                // One fixed width. Admission reserved its rows in the context.
+                let rows = r.widths[0] + 1;
+                if owner.layout.context().checked_sub(pos as u64) < Some(rows) {
+                    return Err("Direct seed window past the context".into());
+                }
+                return Ok(rows as usize);
             }
             // The last drafter launch has drained, including on a restored prompt.
             // Decide how many proposals to check before starting the next target step.
@@ -1748,6 +1838,8 @@ impl Runner<'_> {
                 }
             } else if let Some(verified) = &drained {
                 verified.len()
+            } else if seeded && next.len() == 1 {
+                1
             } else {
                 choose(self, pos, report.generated_tokens.len(), &policy)?
             };
@@ -1789,7 +1881,7 @@ impl Runner<'_> {
             };
             if let Some(rows) = pair {
                 overlap_radar(previous_keys.take(), || {
-                    self.paired_prompt(pos, &r.prompt[pos..pos + rows], !plain)
+                    self.paired_prompt(pos, &r.prompt[pos..pos + rows], spine)
                 })?;
                 // Continue from the second tile's logical input position. The
                 // shared prefill exit still commits it, caches and emits once.
@@ -1798,7 +1890,7 @@ impl Runner<'_> {
                 self.put("cursor", &[pos as u32])?;
             } else if tall_pair {
                 overlap_radar(previous_keys.take(), || {
-                    self.paired_tall(pos, &r.prompt[pos..pos + 1024], !plain)
+                    self.paired_tall(pos, &r.prompt[pos..pos + 1024], spine)
                 })?;
                 pos += 512;
                 odd = true;
@@ -1812,7 +1904,7 @@ impl Runner<'_> {
                 ids[..w].copy_from_slice(&next[..w]);
             }
             let t = w as u32;
-            if !prefill && !plain && drained.is_none() {
+            if !prefill && w > 1 && drained.is_none() {
                 if let Some(c) = remote {
                     c.preview(&ids[..w])?;
                 } else if p.ghost.is_some() {
@@ -1842,14 +1934,14 @@ impl Runner<'_> {
                             odd,
                             covered,
                             pos + covered == prompt,
-                            !plain,
+                            spine,
                         )
                     })?
                 };
                 if reuse_allowed {
                     if let Some(cache) = self.cache.as_mut() {
                         if pos + covered == prompt {
-                            cache.save(self.s, self.lease, &r.prompt, odd, !plain)?;
+                            cache.save(self.s, self.lease, &r.prompt, odd, spine)?;
                         } else if pair.is_some() || tall_pair || self.layout.long() {
                             cache.checkpoint(self.s, self.lease, pos + covered, odd)?;
                         }
@@ -1976,13 +2068,18 @@ impl Runner<'_> {
                     break;
                 }
                 if !prefill {
-                    if !plain && committed > accept(&ids[..w], &votes)? {
+                    if w > 1 && committed > accept(&ids[..w], &votes)? {
                         return Err("accepted a rejected proposal".into());
                     }
                     if let Some(h) = readouts.as_deref_mut() {
                         self.lease.verify()?;
                         let delivery = h.stage(self.layout, self.s, pos, t, committed, odd)?;
                         if remote.is_some()
+                            // A sampled successor needs its predecessor's ACK before
+                            // its synchronous candidate exchange on the same link.
+                            && !p.dfusion.as_ref().is_some_and(|tap| tap.wants(report.launches + 1))
+                            // Every seed chain is a synchronous exchange on that link.
+                            && !seeded
                             && delivery.pending()
                             && !report.stopped_by_eos
                             && !report.stopped_by_cancel
@@ -2024,6 +2121,22 @@ impl Runner<'_> {
                             .map_err(|_| "Direct token receiver closed")?;
                     }
                 }
+                if let Some(tap) = p.dfusion.as_ref().filter(|_| remote.is_none()) {
+                    if seed_k.is_none() {
+                        tap.committed(
+                            &report.generated_tokens[first_output..],
+                            if prefill { 0 } else { w - 1 },
+                        );
+                    } else if seeded && !prefill {
+                        // The committed prefix is the only supervision. The
+                        // runtime labels any K=0 completion after the run.
+                        tap.seed_progress(
+                            &report.generated_tokens,
+                            w - 1,
+                            committed.saturating_sub(1),
+                        );
+                    }
+                }
                 // Defer only a probe-backed block with a successor. Final
                 // frames and every prefill response stay synchronous.
                 if let Some(c) = remote.filter(|_| pending.is_none()) {
@@ -2048,7 +2161,7 @@ impl Runner<'_> {
                     report.launches += 1;
                     self.live
                         .step(committed as u64, w as u64 - 1, committed as u64 - 1);
-                    if !plain {
+                    if w > 1 {
                         let a = committed - 1;
                         report.drafted += w as u64 - 1;
                         report.draft_accepted += a as u64;
@@ -2059,6 +2172,8 @@ impl Runner<'_> {
                             *x += 1
                         }
                         policy.observe(w as u64 - 1, a, step_start.elapsed().as_secs_f64() * 1000.);
+                    }
+                    if !plain {
                         step_start = Instant::now();
                     }
                 }
@@ -2079,10 +2194,13 @@ impl Runner<'_> {
                 continue;
             }
             let anchor = votes[committed - 1];
-            let shortlist = !plain && use_shortlist(&r.prompt, &report.generated_tokens);
+            let shortlist = spine && use_shortlist(&r.prompt, &report.generated_tokens);
             previous = if prefill { 0 } else { (committed - 1) as u32 };
             let advance = |owner: &mut Self| -> Result<Vec<u32>> {
-                if prefill && !plain {
+                if seeded {
+                    return Err("a seed chain never comes from a drafter program".into());
+                }
+                let mut ids = if prefill && !plain {
                     owner.put("tokens", &[anchor])?;
                     owner.put("a_out", &[0])?;
                     owner.put("cursor_out", &[pos as u32])?;
@@ -2104,7 +2222,25 @@ impl Runner<'_> {
                         }
                     }
                     owner.next(Some(t), odd, anchor, shortlist)
+                }?;
+                if let Some(tap) = p.dfusion.as_ref().filter(|tap| !plain && tap.due(report.launches)) {
+                    use crate::dfusion::stream::{CANDIDATES, SCALES, SCORES};
+                    // The head has drained. Reuse its existing persistent outputs.
+                    // The next target launch consumes the usual verified anchor.
+                    let began = Instant::now();
+                    owner.lease.before_program()?;
+                    let cand = owner.get("blk_cand", CANDIDATES as u32)?;
+                    let scores = owner.get("blk_scores", SCORES as u32)?;
+                    let rms = owner.get("D4_brms", SCALES as u32)?;
+                    if let Some(c) = remote {
+                        c.dfusion(&mut ids, &cand, &scores, &rms, began.elapsed())?;
+                        tap.charge(began.elapsed());
+                    } else {
+                        tap.lattice(&mut ids, &cand, &scores, &rms, V, report.launches)?;
+                        tap.charge(began.elapsed());
+                    }
                 }
+                Ok(ids)
             };
             if let Some(delivery) = pending {
                 let host = remote.ok_or("missing Direct readout owner")?;
@@ -2141,6 +2277,32 @@ impl Runner<'_> {
                 if ready.is_none() {
                     report.stopped_by_cancel = true;
                     break;
+                }
+            } else if seeded {
+                let rows = r.widths[0] as usize + 1;
+                // T=1 advances the full recurrent state. Once a block leaves
+                // a checkpoint plus accepted rows we must keep replaying.
+                let replay = report.drafted != 0;
+                // Every program has drained. The parent of an isolated owner
+                // holds the learned head, a local owner holds it itself.
+                let chain = match (remote, p.dfusion.as_ref()) {
+                    (Some(c), _) => c
+                        .seed(rows)?
+                        .ok_or_else(|| "the DFusion seed head refused the request".to_string()),
+                    (None, Some(tap)) if !replay => tap.seed_or_anchor(&report.generated_tokens, rows),
+                    (None, Some(tap)) => tap.seed_chain(&report.generated_tokens, rows),
+                    (None, None) => Err("missing DFusion seed head".into()),
+                };
+                next = match chain.and_then(|c| seed_ids(&c, anchor, rows, replay).map_err(|e| e.to_string()))
+                {
+                    Ok(ids) => ids,
+                    // Nothing is in flight: refuse the request, keep the owner.
+                    Err(reason) => return Ok(Event::Rejected(reason)),
+                };
+                if !replay && next.len() > 1 {
+                    // Skip replay exactly once at this cursor, even if the
+                    // reply started with one or more target-only steps.
+                    self.put("sp_rp_first", &[pos as u32])?;
                 }
             } else {
                 next = advance(self)?;
@@ -2187,11 +2349,13 @@ fn require_profile(planned: bool, profile: bool) -> Result<()> {
 pub(super) fn plans(
     cfg: &crate::engine::EngineConfig,
     model: &super::ModelSpec,
-    dc: &super::DSpineCfg,
+    source: &super::engine::Proposals,
     profile: bool,
     images: Option<bool>,
 ) -> Result<Vec<crate::engine::mem_report::MemReport>> {
-    let layout = Layout::plan(&graphs(model, dc), cfg.prefix_slots != 0)?;
+    // A seed reserves the same command plans as DSpine: an upper bound of
+    // its smaller program set, allocated and reported in full.
+    let (_, layout) = source.layout(model, cfg.max_ctx, cfg.prefix_slots != 0)?;
     let taps = nic::plan(model, cfg.probes_file.as_deref(), cfg.max_ctx)?;
     require_profile(taps.is_some(), profile)?;
     let extra = taps.as_ref().map_or(0, |p| p.hbm_bytes());
@@ -2220,6 +2384,7 @@ pub(super) fn plans(
 
 #[cfg(test)]
 mod prompt_tests {
+    use super::super::graphs;
     use super::*;
     #[test]
     fn only_programs_that_gather_embeddings_take_image_rows() {

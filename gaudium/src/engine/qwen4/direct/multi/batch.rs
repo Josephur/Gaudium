@@ -5,14 +5,13 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use super::live::{Buffers, Pair};
-use super::{line_bytes, packed, rows, Bound, Lease, Library, Result, RowsPlan, ROUTES};
+use super::{line_bytes, packed, rows, Bound, Library, Result, RowsPlan, ROUTES};
 use crate::engine::{
     mem_report::MemReport,
     qwen4::{HostPle, KV_CHUNK},
     qwen4_ple::PleContext,
     EngineConfig, GenParams, GenReport,
 };
-use crate::live_report::LiveReporter;
 use crate::model_spec::ModelSpec;
 use crate::safetensors::SafetensorsStore;
 use g2cf_exec::{
@@ -20,8 +19,9 @@ use g2cf_exec::{
     runtime::dag::{DagConfig, DagSession, ResidentBuffer},
     tpc::{Coefficients, H6_BYTES, H6_VERSION},
 };
-use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use crate::dfusion::BatchTeacher;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -42,21 +42,33 @@ pub fn step_width_for_lanes(lanes: u32) -> std::result::Result<u64, String> {
 pub fn serving_bytes_batch(spec: &ModelSpec, lanes: u32, max_ctx: u64) -> std::result::Result<u64, String> {
     let t = step_width_for_lanes(lanes)?;
     let plan = RowsPlan::build_batched_ctx(spec, t, max_ctx)?;
-    let used = plan
-        .layout
-        .bytes()
-        .checked_add(plan.scratch_bytes)
-        .and_then(|v| v.checked_add(line_bytes(t)))
-        .and_then(|v| v.checked_add(ROUTES))
-        .ok_or("q4 batch HBM overflow")?;
-    let total = used.next_multiple_of(4096) + (160 << 20);
+    let (_, total) = batch_allocation(&plan)?;
     if total > (93u64 << 30) {
         return Err(format!(
-            "q4 direct batch (lanes={lanes}, width={t}, max_ctx={max_ctx}) needs {:.2} GiB HBM, exceeds 96 GiB card capacity",
+            "q4 direct batch (lanes={lanes}, width={t}, max_ctx={max_ctx}) needs {:.2} GiB HBM, exceeds the Direct batch budget of 93 GiB",
             total as f64 / (1u64 << 30) as f64
         ));
     }
     Ok(total)
+}
+
+// TODO(rusty-bends-overhaul): charge the requested data and shared arenas
+// plus the SDK's private regions exactly once. Routes live in the latter.
+fn batch_allocation(plan: &RowsPlan) -> std::result::Result<(DagConfig, u64), String> {
+    use super::super::decode::{COMPACT, SETUP};
+    let data = plan.layout.bytes()
+        .checked_add(plan.scratch_bytes)
+        .and_then(|v| v.checked_add(line_bytes(plan.rows)))
+        .and_then(|v| v.checked_add(16 << 20))
+        .and_then(|v| v.checked_next_multiple_of(4096))
+        .ok_or("q4 batch HBM overflow")?;
+    let cfg = DagConfig {
+        hbm_bytes: data,
+        shared_bytes: g2cf_exec::runtime::dag::MAX_SHARED_BYTES,
+    }.validate_compact().map_err(|e| e.to_string())?;
+    let total = data.checked_add(cfg.shared_bytes + SETUP + H6_BYTES + COMPACT)
+        .ok_or("q4 batch reservation overflow")?;
+    Ok((cfg, total))
 }
 
 pub(crate) fn plan_report_batch(
@@ -68,7 +80,7 @@ pub(crate) fn plan_report_batch(
     let plan = RowsPlan::build_batched_ctx(spec, t, max_ctx)?;
     let layout = &plan.layout;
     let ids = line_bytes(t);
-    let total = layout.bytes() + plan.scratch_bytes + ids;
+    let (_, total) = batch_allocation(&plan)?;
     let mut r = MemReport::new();
     r.add(
         crate::verified::HbmCat::CatWeights,
@@ -98,89 +110,15 @@ pub(crate) fn plan_report_batch(
     if total > accounted {
         r.add(
             crate::verified::HbmCat::CatOther,
-            "layout",
-            "alignment pad",
+            "session",
+            "data reserve, commands, H6, Compact tables and padding",
             total - accounted,
         );
     }
     Ok((r, total))
 }
 
-fn bf16_bits_to_f32(b: u16) -> f32 {
-    f32::from_bits(u32::from(b) << 16)
-}
-
-fn xorshift64(mut x: u64) -> u64 {
-    if x == 0 {
-        x = 0x9e37_79b9_7f4a_7c15;
-    }
-    x ^= x >> 12;
-    x ^= x << 25;
-    x ^= x >> 27;
-    x.wrapping_mul(0x2545_f491_4f6c_dd1d)
-}
-
-fn sample_bf16_logits(row_bytes: &[u8], temperature: f32, top_k: usize, top_p: f32, seed: u64) -> u32 {
-    let inv_t = 1.0f32 / temperature.max(1e-6);
-    let mut max_v = f32::NEG_INFINITY;
-    let mut vals = Vec::with_capacity(VOCAB);
-    for (i, pair) in row_bytes.chunks_exact(2).enumerate() {
-        let v = bf16_bits_to_f32(u16::from_le_bytes([pair[0], pair[1]]));
-        if v.is_finite() {
-            if v > max_v {
-                max_v = v;
-            }
-            vals.push((v, i as u32));
-        }
-    }
-    if vals.is_empty() {
-        return 0;
-    }
-    let cutoff = max_v - 20.0 * temperature;
-    vals.retain(|&(v, _)| v >= cutoff);
-    vals.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    if top_k > 0 && vals.len() > top_k {
-        vals.truncate(top_k);
-    }
-    let mut probs = Vec::with_capacity(vals.len());
-    let mut sum = 0.0f64;
-    for &(v, id) in &vals {
-        let p = f64::from(((v - max_v) * inv_t).exp());
-        sum += p;
-        probs.push((p, id));
-    }
-    if top_p > 0.0 && top_p < 1.0 && probs.len() > 1 {
-        let target = sum * f64::from(top_p);
-        let mut cum = 0.0f64;
-        let mut keep = probs.len();
-        for (i, &(p, _)) in probs.iter().enumerate() {
-            cum += p;
-            if cum >= target {
-                keep = i + 1;
-                break;
-            }
-        }
-        probs.truncate(keep);
-        sum = probs.iter().map(|&(p, _)| p).sum();
-    }
-    let r = (xorshift64(seed) >> 11) as f64 / ((1u64 << 53) as f64);
-    let mut target = r * sum;
-    for &(p, id) in &probs {
-        target -= p;
-        if target <= 0.0 {
-            return id;
-        }
-    }
-    probs[0].1
-}
-
-pub struct Q4SampleSpec {
-    pub lane: usize,
-    pub temperature: f32,
-    pub top_k: usize,
-    pub top_p: f32,
-    pub seed: u64,
-}
+pub use crate::engine::direct_sampling::SampleSpec as Q4SampleSpec;
 
 pub struct Q4LaneAdmit {
     pub lane: usize,
@@ -208,7 +146,7 @@ struct ServerLane {
 pub struct Q4BatchLaneServer {
     plan: Box<RowsPlan>,
     session: DagSession,
-    lease: Lease,
+    owner: crate::engine::direct_owner::Owner,
     buf: Buffers,
     ple: HostPle,
     // Holds PreparedDags + route storage for parity 0 and 1.
@@ -225,6 +163,15 @@ pub struct Q4BatchLaneServer {
 
 impl Q4BatchLaneServer {
     pub fn open(cfg: &EngineConfig, h6: &Path, lanes: u32) -> std::result::Result<Self, String> {
+        Self::open_with_parent(cfg, h6, lanes, None)
+    }
+
+    pub(crate) fn open_with_parent(
+        cfg: &crate::engine::EngineConfig,
+        h6: &Path,
+        lanes: u32,
+        parent: Option<u32>,
+    ) -> std::result::Result<Self, String> {
         let mut spec = crate::engine::model_spec(&cfg.model_dir)?;
         spec.moe_routed = true;
         let t = step_width_for_lanes(lanes)?;
@@ -283,16 +230,9 @@ impl Q4BatchLaneServer {
         )?
         .ok_or_else(|| "missing Direct-SCAL PLE table".to_string())?;
 
-        let used = plan.layout.bytes() + plan.scratch_bytes + line_bytes(t) + (16 << 20);
-        let hbm_bytes = used.next_multiple_of(4096);
-        let dcfg = DagConfig {
-            hbm_bytes,
-            shared_bytes: 64 << 20,
-        }
-        .validate()
-        .map_err(|e| e.to_string())?;
-
-        let (_guard, lease) = Lease::acquire_for(None).map_err(|e| e.to_string())?;
+        let (dcfg, _) = batch_allocation(&plan)?;
+        let (report, _) = plan_report_batch(&spec, lanes, max_ctx)?;
+        let owner = crate::engine::direct_owner::Owner::open(&cfg.model_dir, lanes, &report, parent)?;
         let mut session = DagSession::open_compact_mme_reports(dcfg)
             .or_else(|_| DagSession::open_compact_mme(dcfg))
             .map_err(|e| format!("open Compact MME SCAL: {e}"))?;
@@ -318,7 +258,7 @@ impl Q4BatchLaneServer {
 
         let widths = rows::Rows::new(t.min(8) as u32).map_err(|e| e.to_string())?;
         let auth = lib.authenticate(widths).map_err(|e| e.to_string())?;
-        let pair = Pair::build(&mut session, &lease, buf, &plan, &auth)
+        let pair = Pair::build(&mut session, &owner.lease, buf, &plan, &auth)
             .map_err(|e| format!("q4 batch build DAGs: {e}"))?;
         eprintln!(
             "[q4-batch] 40-layer Compact-MME DAGs ready (sections={}, free_pages={})",
@@ -327,9 +267,8 @@ impl Q4BatchLaneServer {
         );
 
         let t_up = Instant::now();
-        let live = LiveReporter::for_active_device(&cfg.model_dir);
         let bindings = plan.bind(buf.model.span(), buf.scratch.span())?;
-        packed::upload(&plan, &bindings, &store, &spec, &mut session, buf.model, &lease, &live)
+        packed::upload(&plan, &bindings, &store, &spec, &mut session, buf.model, &owner.lease, &owner.live)
             .map_err(|e| format!("q4 batch upload weights: {e}"))?;
         eprintln!("[q4-batch] weights uploaded in {:.2}s", t_up.elapsed().as_secs_f64());
 
@@ -344,13 +283,7 @@ impl Q4BatchLaneServer {
             off += len;
         }
 
-        let ledger = [
-            plan.layout.weights,
-            plan.layout.kv,
-            plan.layout.step_io + plan.scratch_bytes + line_bytes(t),
-            plan.layout.recurrent,
-            0,
-        ];
+        let ledger = owner.ledger;
         let eos_ids = spec.eos_token_ids.clone();
         let Pair {
             programs,
@@ -359,10 +292,11 @@ impl Q4BatchLaneServer {
             ..
         } = pair;
 
+        owner.live.set_phase("idle", "ready");
         Ok(Self {
             plan,
             session,
-            lease,
+            owner,
             buf,
             ple,
             programs,
@@ -382,6 +316,7 @@ impl Q4BatchLaneServer {
     }
 
     pub fn clear_all(&mut self) {
+        self.owner.clear();
         for s in &mut self.slots {
             *s = None;
         }
@@ -428,11 +363,13 @@ impl Q4BatchLaneServer {
         let mut dones = Vec::new();
         for &lane in cancels {
             if let Some(st) = self.slots.get_mut(lane).and_then(|s| s.take()) {
+                self.owner.retire(lane);
                 dones.push((lane, Self::finish_report(&st, false, true)));
             }
         }
         for admit in admits {
             if admit.lane < b {
+                self.owner.admit(admit.lane, admit.prompt.len());
                 self.reset_lane(admit.lane)?;
                 self.slots[admit.lane] = Some(ServerLane {
                     prompt: admit.prompt,
@@ -479,6 +416,7 @@ impl Q4BatchLaneServer {
             }
         }
         if !any_active {
+            self.owner.completed();
             return Ok(Q4LaneStepResult {
                 tokens: Vec::new(),
                 dones,
@@ -494,13 +432,9 @@ impl Q4BatchLaneServer {
             if st.params.temperature <= 0.0 {
                 greedy_lanes.push(i);
             } else {
-                sample_specs.push(Q4SampleSpec {
-                    lane: i,
-                    temperature: st.params.temperature,
-                    top_k: st.params.top_k as usize,
-                    top_p: st.params.top_p,
-                    seed: st.params.seed ^ ((i as u64) << 32) ^ (st.pos as u64),
-                });
+                sample_specs.push(crate::engine::direct_sampling::Draw::new(
+                    i, st.pos, &st.params,
+                )?);
             }
         }
 
@@ -530,7 +464,7 @@ impl Q4BatchLaneServer {
             )?;
         }
 
-        self.lease.verify()?;
+        self.owner.lease.verify()?;
         for part in &self.programs[usize::from(odd)] {
             let r = self.session.run(&part.program)?;
             if r.mme_passthrough != part.stock
@@ -559,19 +493,7 @@ impl Q4BatchLaneServer {
         }
         if !sample_specs.is_empty() {
             let raw = self.buf.read(&mut self.session, bindings.tensor("logits", odd)?)?;
-            let mut results = vec![(0usize, 0u32); sample_specs.len()];
-            std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(sample_specs.len());
-                for sp in &sample_specs {
-                    let row = &raw[sp.lane * VOCAB * 2..(sp.lane + 1) * VOCAB * 2];
-                    let (lane, temp, tk, tp, sd) =
-                        (sp.lane, sp.temperature, sp.top_k, sp.top_p, sp.seed);
-                    handles.push(scope.spawn(move || (lane, sample_bf16_logits(row, temp, tk, tp, sd))));
-                }
-                for (dst, h) in results.iter_mut().zip(handles) {
-                    *dst = h.join().expect("q4 sample worker panicked");
-                }
-            });
+            let results = crate::engine::direct_sampling::sample(&raw, VOCAB, VOCAB, &sample_specs)?;
             for (lane, tok) in results {
                 picked[lane] = tok as i32;
             }
@@ -584,6 +506,7 @@ impl Q4BatchLaneServer {
             if let Some(st) = self.slots[i].as_mut() {
                 let produced = st.pos + 1 >= st.prompt.len();
                 st.pos += 1;
+                self.owner.advanced(i, st.pos, now.duration_since(st.started));
                 if produced {
                     let gi = st.generated.len();
                     let tok = if let Some(forced) = st.params.force_tokens.as_ref().and_then(|f| f.get(gi)) {
@@ -607,9 +530,11 @@ impl Q4BatchLaneServer {
             }
             if let Some((eos, cancelled)) = finished {
                 let st = self.slots[i].take().unwrap();
+                self.owner.retire(i);
                 dones.push((i, Self::finish_report(&st, eos, cancelled)));
             }
         }
+        self.owner.completed();
         Ok(Q4LaneStepResult { tokens, dones })
     }
 
@@ -666,34 +591,12 @@ impl Q4BatchLaneServer {
     }
 }
 
-fn parse_jsonl_line(
-    line: &str,
-    idx: usize,
-    default_max_new: u64,
-) -> std::result::Result<(String, Vec<i32>, u64), String> {
-    let v = crate::json::parse_json(line).map_err(|e| format!("line {idx}: {e}"))?;
-    let id = v
-        .get("id")
-        .and_then(|x| x.as_str())
-        .map(String::from)
-        .unwrap_or_else(|| format!("req_{idx}"));
-    let arr = v
-        .get("prompt_ids")
-        .and_then(|x| x.as_array())
-        .ok_or_else(|| format!("line {idx}: missing prompt_ids"))?;
-    let mut ids = Vec::with_capacity(arr.len());
-    for item in arr {
-        ids.push(item.as_i64().ok_or_else(|| format!("line {idx}: non-int prompt_id"))? as i32);
-    }
-    let mn = v
-        .get("max_new")
-        .and_then(|x| x.as_i64())
-        .map(|n| n.max(1) as u64)
-        .unwrap_or(default_max_new);
-    Ok((id, ids, mn))
+pub fn run_cli(args: &[String]) -> std::result::Result<(), String> {
+    crate::signals::run_direct_command(|| run_guarded(args))
 }
 
-pub fn run_cli(args: &[String]) -> std::result::Result<(), String> {
+fn run_guarded(args: &[String]) -> std::result::Result<(), String> {
+    let mut df_args = crate::dfusion::Arguments::default();
     let mut model_dir: Option<PathBuf> = None;
     let mut kernels_dir: Option<PathBuf> = None;
     let mut h6_path: Option<PathBuf> = None;
@@ -737,6 +640,7 @@ pub fn run_cli(args: &[String]) -> std::result::Result<(), String> {
             "--top-p" => top_p = next(&mut i, a)?.parse().map_err(|e| format!("bad top-p: {e}"))?,
             "--seed" => seed = next(&mut i, a)?.parse().map_err(|e| format!("bad seed: {e}"))?,
             "--no-eos" => stop_on_eos = false,
+            flag if flag.starts_with("--dfusion-") => df_args.set(flag, next(&mut i, flag)?)?,
             _ => return Err(format!("unknown --q4-direct-batch option: {a}")),
         }
         i += 1;
@@ -753,7 +657,9 @@ pub fn run_cli(args: &[String]) -> std::result::Result<(), String> {
             if line.trim().is_empty() {
                 continue;
             }
-            reqs.push(parse_jsonl_line(&line, idx, max_new)?);
+            reqs.push(crate::engine::direct_owner::command::prompt(
+                &line, idx, max_new, VOCAB as u64, max_ctx, None,
+            )?);
         }
     } else {
         for r in 0..lanes as usize {
@@ -764,77 +670,82 @@ pub fn run_cli(args: &[String]) -> std::result::Result<(), String> {
     let mut cfg = EngineConfig::new(model_dir, kernels_dir);
     cfg.max_ctx = max_ctx;
     cfg.lanes = u64::from(lanes);
+    let teacher = BatchTeacher::open(df_args, &cfg, None)?;
     let mut srv = Q4BatchLaneServer::open(&cfg, &h6_path, lanes)?;
+    let run = (|| -> std::result::Result<(), String> {
+        let mut replies = crate::engine::direct_owner::command::Replies::new(
+            lanes as usize, teacher.as_ref(), out_path.as_deref(),
+        )?;
+        let foreground = teacher.as_ref().map(BatchTeacher::foreground);
+        let b = lanes as usize;
+        let mut queue = reqs.into_iter().enumerate();
+        let mut completed = 0usize;
+        let mut total_prompt = 0u64;
+        let mut total_gen = 0u64;
+        let mut steps = 0u64;
+        let t0 = Instant::now();
 
-    let mut out_file = match out_path {
-        Some(ref p) => Some(
-            OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(p)
-                .map_err(|e| format!("create {}: {e}", p.display()))?,
-        ),
-        None => None,
-    };
-
-    let b = lanes as usize;
-    let mut queue = reqs.into_iter().enumerate();
-    let mut lane_ids: Vec<Option<String>> = (0..b).map(|_| None).collect();
-    let mut completed = 0usize;
-    let mut total_prompt = 0u64;
-    let mut total_gen = 0u64;
-    let mut steps = 0u64;
-    let t0 = Instant::now();
-
-    loop {
-        let mut admits = Vec::new();
-        for lane in 0..b {
-            if lane_ids[lane].is_none() {
-                if let Some((idx, (id, prompt, mn))) = queue.next() {
-                    let mut p = GenParams::default();
-                    p.max_new = mn;
-                    p.temperature = temperature;
-                    p.top_k = top_k;
-                    p.top_p = top_p;
-                    p.seed = seed ^ ((idx as u64) << 16);
-                    p.stop_on_eos = stop_on_eos;
-                    lane_ids[lane] = Some(id);
-                    admits.push(Q4LaneAdmit { lane, prompt, params: p });
+        loop {
+            if crate::signals::term_requested() {
+                return Err("stop requested during Direct batch".into());
+            }
+            let mut admits = Vec::new();
+            for lane in 0..b {
+                if replies.vacant(lane) {
+                    if let Some((idx, (id, prompt, mn))) = queue.next() {
+                        let params = GenParams {
+                            max_new: mn, temperature, top_k, top_p, stop_on_eos,
+                            seed: seed ^ ((idx as u64) << 16),
+                            ..GenParams::default()
+                        };
+                        replies.assign(lane, id, &prompt)?;
+                        admits.push(Q4LaneAdmit { lane, prompt, params });
+                    }
                 }
             }
-        }
-        if lane_ids.iter().all(|s| s.is_none()) {
-            break;
-        }
-        let res = srv.step_lanes(admits, &[]).map_err(|e| e.to_string())?;
-        steps += 1;
-        for (lane, rep) in res.dones {
-            let id = lane_ids[lane].take().unwrap_or_default();
-            completed += 1;
-            total_prompt += rep.prompt_tokens as u64;
-            total_gen += rep.generated_tokens.len() as u64;
-            if let Some(f) = out_file.as_mut() {
-                let ids_str: Vec<String> = rep.generated_tokens.iter().map(|x| x.to_string()).collect();
-                writeln!(
-                    f,
-                    "{{\"id\":\"{}\",\"prompt_tokens\":{},\"generated_ids\":[{}],\"stopped_by_eos\":{}}}",
-                    id.replace('"', "\\\""),
-                    rep.prompt_tokens,
-                    ids_str.join(","),
-                    rep.stopped_by_eos,
-                )
-                .map_err(|e| e.to_string())?;
-                f.flush().map_err(|e| e.to_string())?;
+            if replies.empty() {
+                break;
+            }
+            let res = srv.step_lanes(admits, &[]).map_err(|e| e.to_string())?;
+            steps += 1;
+            for (lane, rep) in res.dones {
+                replies.complete(lane, &rep)?;
+                completed += 1;
+                total_prompt += rep.prompt_tokens as u64;
+                total_gen += rep.generated_tokens.len() as u64;
             }
         }
+        let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let gen_tps = total_gen as f64 / (wall_ms / 1000.0).max(1e-6);
+        let tot_tps = (total_prompt + total_gen) as f64 / (wall_ms / 1000.0).max(1e-6);
+        eprintln!(
+            "[q4-batch] DONE: completed={completed} steps={steps} ({:.2} ms/step) prompt_tok={total_prompt} gen_tok={total_gen} wall={wall_ms:.1}ms gen_tps={gen_tps:.1} tok/s total_tps={tot_tps:.1} tok/s",
+            wall_ms / steps.max(1) as f64
+        );
+        drop(foreground);
+        if let Some(t) = &teacher {
+            t.finish_steps(|first| {
+                let admits = first.into_iter()
+                    .map(|(prompt, params)| Q4LaneAdmit { lane: 0, prompt, params })
+                    .collect();
+                srv.step_lanes(admits, &[]).map(|s| s.dones).map_err(|e| e.to_string())
+            })?;
+        }
+        Ok(())
+    })();
+    crate::engine::direct_owner::finish_command(run, srv.close())
+}
+
+#[cfg(test)]
+#[test]
+fn verifier_lane_memory_includes_every_session_reservation() {
+    let spec = crate::engine::qwen4::tests::spec_35b();
+    for (lanes, ctx) in [(2, 4096), (3, 8192)] {
+        let (report, total) = plan_report_batch(&spec, lanes, ctx).unwrap();
+        assert_eq!(serving_bytes_batch(&spec, lanes, ctx).unwrap(), total);
+        assert!(report.matches_plan(total));
+        let [weights, kv, state, scratch, other] = report.totals();
+        assert!(weights > 0 && kv > 0 && state > 0 && scratch > 0);
+        assert!(other >= (80 << 20) + H6_BYTES);
     }
-    let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let gen_tps = total_gen as f64 / (wall_ms / 1000.0).max(1e-6);
-    let tot_tps = (total_prompt + total_gen) as f64 / (wall_ms / 1000.0).max(1e-6);
-    eprintln!(
-        "[q4-batch] DONE: completed={completed} steps={steps} ({:.2} ms/step) prompt_tok={total_prompt} gen_tok={total_gen} wall={wall_ms:.1}ms gen_tps={gen_tps:.1} tok/s total_tps={tot_tps:.1} tok/s",
-        wall_ms / steps.max(1) as f64
-    );
-    srv.close().map_err(|e| e.to_string())
 }

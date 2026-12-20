@@ -5,6 +5,10 @@ use std::sync::Arc;
 
 use crate::model_spec::{ModelFamily, ModelSpec};
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod direct_owner;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod direct_sampling;
 pub mod embed;
 pub mod fp8_graph;
 pub mod fp8_pack;

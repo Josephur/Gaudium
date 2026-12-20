@@ -33,13 +33,14 @@ impl Plans {
         spec: &ModelSpec,
         targets: &[RowsPlan],
     ) -> Result<Self> {
-        let ckpt = Checkpoint::open(dir, spec, Options::direct())?;
-        let reference = drafter::config(spec, dir)?;
+        let lmax = targets.first().ok_or("missing target plan")?.max_ctx;
+        let ckpt = Checkpoint::open(dir, spec, Options { lmax, ..Options::direct() })?;
+        let reference = drafter::config(spec, dir, lmax)?;
         let dc = ckpt.config();
         if dc.taps != reference.taps
             || dc.ring != reference.ring
             || dc.nvd != reference.nvd
-            || ckpt.lmax() != 4096
+            || ckpt.lmax() != lmax
             || dc.block != 8
             || dc.lookup.rows != 0
             || dc.ring != 2432
@@ -49,17 +50,16 @@ impl Plans {
         }
         let mut networks = Vec::new();
         let mut images = Images::default();
-        for &t in &WIDTHS[1..] {
-            let p = ckpt.plan(spec, t)?;
-            let target = targets
-                .iter()
-                .find(|v| v.rows == t)
-                .ok_or("no matching verifier")?;
+        for target in targets.iter().filter(|v| v.rows > 1) {
+            if target.max_ctx != lmax {
+                return Err("draft and verifier contexts differ".into());
+            }
+            let p = ckpt.plan(spec, target.rows)?;
             images.audit(&p, target, Mode::Full, pins)?;
             images.audit(&p, target, Mode::Context, pins)?;
             networks.push(p);
         }
-        let slab = networks[0].storage.bytes();
+        let slab = networks.first().ok_or("no draft widths")?.storage.bytes();
         if networks.iter().any(|p| p.storage != networks[0].storage) {
             return Err("incompatible DFlash2 matrix storage".into());
         }
@@ -107,8 +107,8 @@ impl Plans {
                 .ok_or("width drift")?
                 .bindings;
             let mut bind = |m| drafter::prepare(s.s, &self.images, &mut handles, p, v, mem, m);
-            let all = bind(Mode::Full)?;
-            let context = bind(Mode::Context)?;
+            let all = bind(Mode::Full).map_err(|e| format!("draft T{}: {e}", p.geometry.rows))?;
+            let context = bind(Mode::Context).map_err(|e| format!("context T{}: {e}", p.geometry.rows))?;
             let io = drafter::buffers(p, v, mem)?;
             widths.push(Width {
                 all,
@@ -118,7 +118,8 @@ impl Plans {
             });
         }
         let clear = self.networks[0].cleared(mem.slab)?;
-        let reset = reset::Reset::new(s, [clear, mem.whole, mem.taps], areas)?;
+        let reset = reset::Reset::new(s, [clear, mem.whole, mem.taps], areas)
+            .map_err(|e| format!("DFlash2 reset: {e}"))?;
         let dev = Device {
             areas,
             mem,
@@ -230,14 +231,7 @@ impl Device {
     // block state are finite even if this request never writes those rows.
     pub(super) fn fresh(&self, s: &mut Session<'_, '_>) -> Result<Lane> {
         self.reset.run(s)?;
-        let l = Lane {
-            pos: 0,
-            odd: false,
-            prev: 1,
-            slot: 0,
-            ctx: PleContext::new(&s.ple.cfg),
-        };
-        Ok(l)
+        Ok(Lane::new(s))
     }
     fn run(&self, s: &mut Session<'_, '_>, p: &ProgramSet) -> Result<()> {
         s.lease.verify()?;
@@ -267,7 +261,7 @@ impl Device {
         prime: bool,
     ) -> Result<()> {
         let t = v.rows;
-        if r.tokens.len() != t || n == 0 || n > t || l.pos + t > 4096 || (!prime && r.count != n) {
+        if r.tokens.len() != t || n == 0 || n > t || l.pos.checked_add(t).is_none_or(|end| end > l.limit) || (!prime && r.count != n) {
             return Err("invalid draft cursor".into());
         }
         // TODO(rusty-bends-overhaul): both draft kernels must see the last

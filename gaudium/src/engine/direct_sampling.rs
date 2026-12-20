@@ -1,0 +1,258 @@
+//! Temperature draws for continuous Direct batches. The physical lane
+//! locates a logit row. It never changes the request's random sequence.
+
+use super::GenParams;
+use crate::sampler::{sample_row, SampleParams};
+
+pub(super) struct Draw {
+    lane: usize,
+    position: u32,
+    params: SampleParams,
+}
+
+impl Draw {
+    // Qwen3.8 uses the predicted position. Qwen4 and Muse Glimmer draw
+    // at the input cursor, just as their single-request verifiers do.
+    pub(super) fn new(lane: usize, position: usize, p: &GenParams) -> Result<Self, String> {
+        if p.temperature <= 0.0
+            || !p.temperature.is_finite()
+            || !p.temperature.recip().is_finite()
+            || !(0.0..=1.0).contains(&p.top_p)
+            || !(0.0..=1.0).contains(&p.min_p)
+        {
+            return Err("invalid Direct batch sampling settings".into());
+        }
+        Ok(Self {
+            lane,
+            position: u32::try_from(position).map_err(|_| "Direct sample cursor overflow")?,
+            params: SampleParams {
+                temperature: p.temperature,
+                top_k: p.top_k,
+                top_p: p.top_p,
+                min_p: p.min_p,
+                seed: p.seed,
+                coupled: p.coupled,
+                draft_trunc: p.draft_trunc,
+            },
+        })
+    }
+}
+pub(super) trait Row: Sync {
+    fn lane(&self) -> usize;
+    fn pick(&self, row: &[u8]) -> Result<(usize, u32), String>;
+}
+
+impl Row for Draw {
+    fn lane(&self) -> usize {
+        self.lane
+    }
+    fn pick(&self, row: &[u8]) -> Result<(usize, u32), String> {
+        let logits: Vec<_> = row
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .collect();
+        if logits.iter().any(|x| x & 0x7f80 == 0x7f80) {
+            return Err("non-finite Direct batch logits".into());
+        }
+        let dev = self.params.to_dev(logits.len() as u64);
+        let choice = sample_row(&logits, &dev, 0, self.position, true);
+        Ok((self.lane, choice.token as u32))
+    }
+}
+
+// TODO(rusty-bends-overhaul): the lane selects exactly one complete BF16
+// vocabulary, excluding padding. Only request state can affect its draw.
+pub(super) fn sample(
+    raw: &[u8],
+    stride: usize,
+    vocab: usize,
+    requests: &[impl Row],
+) -> Result<Vec<(usize, u32)>, String> {
+    let bytes = stride
+        .checked_mul(2)
+        .ok_or("Direct sample stride overflow")?;
+    if vocab == 0
+        || vocab > stride
+        || !raw.len().is_multiple_of(bytes)
+        || requests.iter().any(|r| r.lane() >= raw.len() / bytes)
+    {
+        return Err("invalid Direct batch logit rows".into());
+    }
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(requests.len());
+        for request in requests {
+            let start = request.lane() * bytes;
+            let row = &raw[start..start + vocab * 2];
+            handles.push(scope.spawn(move || request.pick(row)));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().map_err(|_| "Direct sample thread failed")?)
+            .collect()
+    })
+}
+
+/// Low-level callers of sample_batch_per_lane provide a final random
+/// key for each row. Keep that separate from the request seed and cursor.
+pub struct SampleSpec {
+    pub lane: usize,
+    pub temperature: f32,
+    pub top_k: usize,
+    pub top_p: f32,
+    pub seed: u64,
+}
+
+fn xorshift64(mut x: u64) -> u64 {
+    if x == 0 {
+        x = 0x9e37_79b9_7f4a_7c15;
+    }
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+}
+
+fn sample_bf16_logits(
+    row_bytes: &[u8],
+    temperature: f32,
+    top_k: usize,
+    top_p: f32,
+    seed: u64,
+) -> u32 {
+    let inv_t = 1.0f32 / temperature.max(1e-6);
+    let mut max_v = f32::NEG_INFINITY;
+    let mut vals = Vec::with_capacity(row_bytes.len() / 2);
+    for (i, &pair) in row_bytes.as_chunks::<2>().0.iter().enumerate() {
+        let v = f32::from_bits(u32::from(u16::from_le_bytes(pair)) << 16);
+        if v.is_finite() {
+            if v > max_v {
+                max_v = v;
+            }
+            vals.push((v, i as u32));
+        }
+    }
+    if vals.is_empty() {
+        return 0;
+    }
+    let cutoff = max_v - 20.0 * temperature;
+    vals.retain(|&(v, _)| v >= cutoff);
+    vals.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    if top_k > 0 && vals.len() > top_k {
+        vals.truncate(top_k);
+    }
+    let mut probs = Vec::with_capacity(vals.len());
+    let mut sum = 0.0f64;
+    for &(v, id) in &vals {
+        let p = f64::from(((v - max_v) * inv_t).exp());
+        sum += p;
+        probs.push((p, id));
+    }
+    if top_p > 0.0 && top_p < 1.0 && probs.len() > 1 {
+        let target = sum * f64::from(top_p);
+        let mut cum = 0.0f64;
+        let mut keep = probs.len();
+        for (i, &(p, _)) in probs.iter().enumerate() {
+            cum += p;
+            if cum >= target {
+                keep = i + 1;
+                break;
+            }
+        }
+        probs.truncate(keep);
+        sum = probs.iter().map(|&(p, _)| p).sum();
+    }
+    let r = (xorshift64(seed) >> 11) as f64 / ((1u64 << 53) as f64);
+    let mut target = r * sum;
+    for &(p, id) in &probs {
+        target -= p;
+        if target <= 0.0 {
+            return id;
+        }
+    }
+    probs[0].1
+}
+
+impl Row for SampleSpec {
+    fn lane(&self) -> usize {
+        self.lane
+    }
+    fn pick(&self, row: &[u8]) -> Result<(usize, u32), String> {
+        Ok((
+            self.lane,
+            sample_bf16_logits(row, self.temperature, self.top_k, self.top_p, self.seed),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moving_a_choice_between_slots_keeps_its_serial_draw_and_ignores_padding() {
+        let p = GenParams {
+            temperature: 0.65,
+            top_k: 30,
+            top_p: 0.92,
+            min_p: 0.07,
+            seed: 0xaabb_ccdd_0000_7123,
+            ..Default::default()
+        };
+        let logits: Vec<u16> = (0..256).map(|i| 0x4000 - (i % 11)).collect();
+        let mut row: Vec<u8> = logits.iter().flat_map(|t| t.to_le_bytes()).collect();
+        row.extend_from_slice(&0x7fc0u16.to_le_bytes());
+        let mut raw = row.repeat(16);
+        raw[0..2].copy_from_slice(&0x7fc0u16.to_le_bytes());
+        let dev = crate::sampler::SampleParams {
+            temperature: p.temperature,
+            top_k: p.top_k,
+            top_p: p.top_p,
+            min_p: p.min_p,
+            seed: p.seed,
+            coupled: p.coupled,
+            draft_trunc: p.draft_trunc,
+        }
+        .to_dev(256);
+        let mut choices = std::collections::HashSet::new();
+        for pos in 35..43 {
+            let expected = sample_row(&logits, &dev, 0, pos as u32, true).token as u32;
+            choices.insert(expected);
+            let requests = [15, 1, 7].map(|i| Draw::new(i, pos, &p).unwrap());
+            let got = sample(&raw, 257, 256, &requests).unwrap();
+            assert_eq!(got, [(15, expected), (1, expected), (7, expected)]);
+        }
+        assert!(choices.len() > 1);
+        assert!(sample(&raw, 257, 256, &[Draw::new(0, 3, &p).unwrap()]).is_err());
+    }
+
+    #[test]
+    fn incomplete_rows_invalid_slots_and_overflow_are_refused() {
+        let p = GenParams {
+            temperature: 0.5,
+            ..Default::default()
+        };
+        let requests = [Draw::new(1, 0, &p).unwrap()];
+        for (bytes, stride, vocab) in [
+            (4, 0, 0),
+            (4, 1, 2),
+            (7, 2, 2),
+            (4, 2, 2),
+            (8, usize::MAX, 1),
+        ] {
+            assert!(sample(&vec![0; bytes], stride, vocab, &requests).is_err());
+        }
+        assert!(Draw::new(0, usize::MAX, &p).is_err());
+        assert!(Draw::new(
+            0,
+            1,
+            &GenParams {
+                min_p: f32::NAN,
+                ..p
+            }
+        )
+        .is_err());
+    }
+}

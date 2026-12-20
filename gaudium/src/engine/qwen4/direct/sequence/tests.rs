@@ -206,3 +206,51 @@ fn release_objects_authenticate_and_require_the_expected_vlm_mode() {
         }
     }
 }
+
+#[test]
+fn every_legal_context_scores_the_full_indexer_with_one_compact_query() {
+    for chunks in 1..=256u32 {
+        let ctx = u64::from(chunks) * 4096;
+        let score = contract_ctx("gaudium_qsa_score", ctx).unwrap();
+        let query = contract_ctx("gaudium_attn_prep", ctx).unwrap();
+        assert_eq!(query.scalars, &[1, 0, 1, 4096]);
+        assert_eq!(score.space.grid, [chunks, 1, 1, 1, 1]);
+        let width = score.space.box_size[0];
+        let boxes = chunks.div_ceil(width);
+        assert!(boxes <= 24);
+        let mut covered = 0;
+        for i in 0..boxes {
+            assert_eq!(covered, 1024 * i * width);
+            covered += 1024 * width.min(chunks - i * width);
+        }
+        assert_eq!(u64::from(covered), ctx / 4);
+        let tensor = |off, dims: &[u32]| {
+            let bytes = 4 * dims.iter().copied().map(u64::from).product::<u64>();
+            let span = Arena::hbm(MODEL + off, bytes).unwrap().backing();
+            Tensor::dense(span, dims).unwrap()
+        };
+        let cursor = tensor(0, &[1]);
+        let args = [
+            tensor(4096, &[covered, 4]),
+            cursor,
+            cursor,
+            tensor(8 << 20, &[covered, 1]),
+        ];
+        let check = score.spec.validate;
+        check(&args, score.scalars, &score.space).unwrap();
+        if chunks > 1 {
+            assert!(check(&args, score.scalars, &ONE).is_err());
+        }
+        let mut wrong = args;
+        wrong[2] = tensor(128, &[1]);
+        assert!(check(&wrong, score.scalars, &score.space).is_err());
+        wrong = args;
+        wrong[3].stride[1] += 1;
+        assert!(check(&wrong, score.scalars, &score.space).is_err());
+        assert!(check(&args, &[0, 0, 513], &score.space).is_err());
+        assert!(check(&args[..3], score.scalars, &score.space).is_err());
+    }
+    for ctx in [0, 4095, 4097, 12289, 1048576 + 4096, u64::MAX] {
+        assert!(contract_ctx("gaudium_qsa_score", ctx).is_none());
+    }
+}

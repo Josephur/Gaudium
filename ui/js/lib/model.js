@@ -49,8 +49,8 @@ const num = (x) => (typeof x === 'number' && isFinite(x) ? x : null);
 
 // The drafter families an engine has loaded, by name: 'mtp' (the model's own MTP head) and the external drafters. The name of a
 // family comes from the method label (stats.methodInfo); the description adds what only it knows (the MTP head's precision).
-const DRAFTER_NAME = { mtp: 'MTP head', dflash: 'DFlash', dflash2: 'DFlash2', dspine: 'DSpine' };
-const FAMILY_DRAFTERS = { df: ['dflash', 'dflash2'], ds: ['dspine'], mtp: ['mtp'] };
+const DRAFTER_NAME = { dfusion: 'DFusion seed', mtp: 'MTP head', dflash: 'DFlash', dflash2: 'DFlash2', dspine: 'DSpine' };
+const FAMILY_DRAFTERS = { fusion: ['dfusion'], df: ['dflash', 'dflash2'], ds: ['dspine'], mtp: ['mtp'] };
 export function drafterNames(desc) { return (desc.drafters || []).map((x) => DRAFTER_NAME[x] || x); }
 export function hasDrafter(desc, fam) {   // fam: 'df' | 'ds' | 'mtp' (stats.js families); unknown description: as before (all may exist)
   if (!desc.known) return true;

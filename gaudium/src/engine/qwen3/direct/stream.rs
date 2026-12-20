@@ -98,7 +98,9 @@ fn encode(clones: impl Iterator<Item = f32>) -> Result<Vec<u8>> {
 pub(super) struct Weights<'a> {
     pub live: &'a crate::live_report::LiveReporter,
     pub model: &'a Path,
-    pub draft: &'a Path,
+    /// The DSpine checkpoint. A DFusion seed has none and uploads the
+    /// target alone.
+    pub draft: Option<&'a Path>,
     pub act: &'a Path,
     pub quant: Option<&'a Path>,
     pub cache: Option<&'a Path>,
@@ -256,22 +258,31 @@ impl Weights<'_> {
     ) -> Result<()> {
         let begin = Instant::now();
         let store = SafetensorsStore::open(self.model)?;
-        let mut draft = DSpine::open(self.draft, spec)?;
-        let opt = StepOpts {
-            draft_fp8: Some(spec.fp8_weights),
-            ..StepOpts::default()
+        if self.draft.is_some() == l.seed {
+            return Err("Direct layout and drafter checkpoint disagree".into());
+        }
+        let mut draft = match self.draft {
+            Some(path) => {
+                let mut draft = DSpine::open(path, spec)?;
+                let opt = StepOpts {
+                    draft_fp8: Some(spec.fp8_weights),
+                    ..StepOpts::default()
+                };
+                let conf = draft.configure(spec, path, &opt)?;
+                super::plan_context(&mut draft.cfg, l.context())?;
+                if draft.cfg.fp8 != spec.fp8_weights
+                    || draft.cfg.fp8_head != spec.fp8_weights
+                    || draft.cfg.nvd != if spec.fp8_weights { spec.vocab } else { 0 }
+                {
+                    return Err("incompatible drafter precisions".into());
+                }
+                if self.verbose {
+                    eprintln!("[gaudium] Direct DSpine: {conf}");
+                }
+                Some(draft)
+            }
+            None => None,
         };
-        let conf = draft.configure(spec, self.draft, &opt)?;
-        super::plan_context(&mut draft.cfg, l.context())?;
-        if draft.cfg.fp8 != spec.fp8_weights
-            || draft.cfg.fp8_head != spec.fp8_weights
-            || draft.cfg.nvd != if spec.fp8_weights { spec.vocab } else { 0 }
-        {
-            return Err("incompatible drafter precisions".into());
-        }
-        if self.verbose {
-            eprintln!("[gaudium] Direct DSpine: {conf}");
-        }
         let scales = if spec.fp8_weights {
             crate::fp8::load_act_scales(self.act)?
         } else {
@@ -310,6 +321,10 @@ impl Weights<'_> {
         let mut heads = None;
         for name in weights.keys() {
             if dspine::is_drafter_weight(name) {
+                // TODO(rusty-bends-overhaul): a seed never reads a drafter weight.
+                if draft.is_none() {
+                    return Err(format!("drafter weight {name} in a DFusion seed layout").into());
+                }
                 continue;
             }
             if !spec.fp8_weights && name.ends_with("_W_qkvz") {
@@ -325,7 +340,10 @@ impl Weights<'_> {
                     .pack_weight(name)
                     .map_err(|e| format!("target weight {name}: {e}"))?,
             };
-            if name == dspine::lm_heads_source(spec) && matches!(data, Cow::Borrowed(_)) {
+            if draft.is_some()
+                && name == dspine::lm_heads_source(spec)
+                && matches!(data, Cow::Borrowed(_))
+            {
                 let mut tap = ChunkHeads::new(&data, dspine::LM_HEADS_STEP, dspine::LM_HEADS_WIDTH);
                 up.with_heads(name, &data, Some(&mut tap))?;
                 if tap.complete() {
@@ -342,18 +360,20 @@ impl Weights<'_> {
                 begin.elapsed().as_secs_f64()
             );
         }
-        self.live
-            .set_phase("loading", "preparing the DSpine drafter");
-        draft.stream_weights(
-            spec,
-            &packer,
-            self.cache,
-            &weights,
-            l.context(),
-            self.verbose,
-            heads.as_ref(),
-            |name, data| up.put(name, data).map_err(|e| e.to_string()),
-        )?;
+        if let Some(draft) = draft.as_mut() {
+            self.live
+                .set_phase("loading", "preparing the DSpine drafter");
+            draft.stream_weights(
+                spec,
+                &packer,
+                self.cache,
+                &weights,
+                l.context(),
+                self.verbose,
+                heads.as_ref(),
+                |name, data| up.put(name, data).map_err(|e| e.to_string()),
+            )?;
+        }
         up.derived()?;
         if self.verbose {
             eprintln!("[gaudium] Direct DSpine: complete bytes={} time={:.3} direct_bytes={} read_s={:.3} upload_s={:.3} read_fallback={}",up.written,begin.elapsed().as_secs_f64(),up.reader.read,up.reader.read_s,up.reader.upload_s,up.reader.failed);

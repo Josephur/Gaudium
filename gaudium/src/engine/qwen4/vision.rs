@@ -73,6 +73,7 @@ pub(super) fn plan_vision(
         SpecMethod::Assistant { .. } => "assistant",
         SpecMethod::LayerSkip { .. } => "layerskip",
         SpecMethod::Oracle { .. } | SpecMethod::OracleTree { .. } => "oracle",
+        SpecMethod::DFusion => "dfusion",
     });
     if !drafter_runs_with_vision(drafter_kind, spec.family) {
         return Err(format!(

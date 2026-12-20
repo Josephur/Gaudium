@@ -361,6 +361,41 @@ pub struct PreparedImage {
     pub pixels: Vec<u16>,
 }
 
+// TODO(rusty-bends-overhaul): only a complete patch grid at the configured
+// merge factor can fit the remaining image budget. Check before allocating.
+pub(crate) fn checked_direct_image(vs: &VisionSpec, im: &PreparedImage, left: &mut usize) -> std::io::Result<usize> {
+    let bad = |msg: &'static str| std::io::Error::new(std::io::ErrorKind::InvalidData, msg);
+    let p = vs.patch as usize;
+    let m = vs.merge as usize;
+    if p == 0
+        || m == 0
+        || im.src_width == 0
+        || im.src_height == 0
+        || im.width == 0
+        || im.height == 0
+        || im.grid_h.checked_mul(p) != Some(im.height)
+        || im.grid_w.checked_mul(p) != Some(im.width)
+        || !im.grid_h.is_multiple_of(m)
+        || !im.grid_w.is_multiple_of(m)
+        || im.merge != m
+        || im.row_len == 0
+        || vs.in_channels.checked_mul(vs.temporal)
+            .and_then(|v| v.checked_mul(vs.patch))
+            .and_then(|v| v.checked_mul(vs.patch)) != Some(im.row_len as u64)
+    {
+        return Err(bad("invalid Direct image shape"));
+    }
+    let n = im
+        .grid_h
+        .checked_mul(im.grid_w)
+        .ok_or_else(|| bad("image size overflow"))?;
+    let pixels = n.checked_mul(im.row_len).ok_or_else(|| bad("image data overflow"))?;
+    *left = left
+        .checked_sub(n / m / m)
+        .ok_or_else(|| bad("image exceeds token budget"))?;
+    Ok(pixels)
+}
+
 impl PreparedImage {
     /// The sizes of a tower input without its pixels (`pixels` is empty): enough to count
     /// tokens and lay a prompt out, not to encode.

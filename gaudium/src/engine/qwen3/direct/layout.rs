@@ -42,6 +42,8 @@ pub(super) struct Layout {
     pub(super) bytes: u64,
     // Widest prompt tile of any lowered graph, 0 without prompt graphs.
     pub(super) prompt_rows: u32,
+    // A DFusion seed verifier: target programs only, no drafter storage.
+    pub(super) seed: bool,
 }
 #[derive(Default)]
 struct Declare {
@@ -101,6 +103,26 @@ fn launch_input(name: &str) -> bool {
             | "samp_pos0"
             | "logits"
     )
+}
+/// Storage that only a drafter reads or writes: its weights, caches, rings,
+/// rotary tables, proposal block and readouts.
+pub(super) fn drafter_field(name: &str) -> bool {
+    let name = name
+        .strip_prefix("#table.")
+        .or_else(|| name.strip_prefix("#cast."))
+        .or_else(|| name.strip_prefix("#raw."))
+        .or_else(|| name.strip_prefix("#late."))
+        .unwrap_or(name);
+    name.starts_with("df_")
+        || name.starts_with("ds_")
+        || name.starts_with("blk_")
+        || name.starts_with("ctx_")
+        || name.starts_with("rope128_")
+        || name.starts_with("#draft_pv.")
+        || name == "next_ids"
+        || name
+            .strip_prefix('D')
+            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
 }
 pub(super) fn kv(name: &str) -> bool {
     ["_kcache", "_vcache", "_kblk", "_vblk"]
@@ -360,6 +382,17 @@ impl Layout {
     }
 
     pub(super) fn plan(graphs: &[(u32, GraphBuilder)], cache: bool) -> Result<Self> {
+        Self::plan_for(graphs, cache, false)
+    }
+
+    // TODO(rusty-bends-overhaul): a seed layout holds no drafter weight,
+    // cache, ring or workspace, and every other field keeps its DSpine rule.
+    /// The layout of a DFusion seed verifier's target-only graphs.
+    pub(super) fn plan_seed(graphs: &[(u32, GraphBuilder)], cache: bool) -> Result<Self> {
+        Self::plan_for(graphs, cache, true)
+    }
+
+    fn plan_for(graphs: &[(u32, GraphBuilder)], cache: bool, seed: bool) -> Result<Self> {
         let mut d = Declare::default();
         for (t, g) in graphs {
             d.inspect(*t, g)?;
@@ -394,7 +427,10 @@ impl Layout {
             }
         }
         let long = d.sizes.get("rope_c") == Some(&(Life::Weight, 128 * 4 * super::LONG));
-        if long {
+        if seed && d.sizes.keys().any(|name| drafter_field(name)) {
+            return Err("a DFusion seed layout cannot hold drafter storage".into());
+        }
+        if long && !seed {
             for i in 0..5 {
                 for part in 0..2 {
                     d.field(
@@ -406,6 +442,7 @@ impl Layout {
             }
         }
         let mut a = d.layout;
+        a.seed = seed;
         a.prompt_rows = graphs
             .iter()
             .map(|(t, _)| *t)
@@ -699,9 +736,12 @@ mod tests {
     #[test]
     fn recurrent_rows_use_step_parity() {
         for a in [false, true] {
-            assert_eq!(slot("L0_S_out", 1, a), slot("L0_S_in", 8, !a));
-            assert_eq!(slot("L0_cs_out", 1, a), slot("L0_cs_in", 16, !a));
             for t in [8, 16] {
+                for (write, read) in [("L0_S_out", "L0_S_in"), ("L0_cs_out", "L0_cs_in")] {
+                    let state = slot(write, 1, a).unwrap();
+                    assert_eq!(Some(state.clone()), slot(read, t, !a));
+                    assert_ne!(Some(state), slot(read, t, a));
+                }
                 let next = 24 - t;
                 for (w, r) in [
                     ("S_base", "S_in"),

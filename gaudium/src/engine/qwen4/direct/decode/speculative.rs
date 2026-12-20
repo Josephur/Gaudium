@@ -1,14 +1,23 @@
-//! Optional DFlash2 owner for the BF16 Reports token schedule.
+//! Optional DFlash2 or host seed owner for the BF16 Reports token schedule.
 use super::super::multi::live::{Setup, Taps};
 use super::*;
 use crate::{core::budget::SequenceBudget, engine::qwen3::spec::SpecMethod};
 
 pub(super) struct Config {
-    root: PathBuf,
+    root: Option<PathBuf>,
+    max_ctx: u64,
     pinned: Option<usize>,
 }
 
 impl Config {
+    pub(super) fn info(&self) -> crate::engine::qwen3::spec::readout::SpecInfo {
+        crate::engine::qwen3::spec::readout::SpecInfo {
+            method: if self.root.is_some() { "dflash2" } else { "dfusion" },
+            draft_k: self.pinned.map_or_else(|| vec![7, 3, 1], |k| vec![k as u64]),
+            samples: true, tree: None,
+            drafter_matrix: self.root.as_ref().map(|_| crate::synapse::ffi::SynDataType::Bf16),
+        }
+    }
     pub(super) fn max_k(&self) -> usize {
         self.pinned.unwrap_or(7)
     }
@@ -18,7 +27,7 @@ fn pinned_width(widths: &[u64]) -> Reply<Option<usize>> {
     match widths {
         [] => Ok(None),
         [n @ (1 | 3 | 7)] => Ok(Some(*n as usize)),
-        _ => Err("Direct DFlash2 takes one --draft-k of 1, 3 or 7".into()),
+        _ => Err("Direct Qwen4 takes one --draft-k of 1, 3 or 7".into()),
     }
 }
 
@@ -28,8 +37,10 @@ pub(super) fn validate(
     restricted: bool,
 ) -> Reply<Option<Config>> {
     let Some(s) = &cfg.spec else { return Ok(None) };
-    let SpecMethod::DFlash2 { draft_model } = &s.method else {
-        return Err("Direct Qwen4 supports only DFlash2 speculation".into());
+    let (root, pinned) = match &s.method {
+        SpecMethod::DFlash2 { draft_model } => (Some(draft_model.clone()), pinned_width(&s.draft_k)?),
+        SpecMethod::DFusion => (None, Some(pinned_width(&s.draft_k)?.unwrap_or(7))),
+        _ => return Err("Direct Qwen4 supports DFlash2 or a DFusion seed".into()),
     };
     if restricted
         || cfg.prefix_slots != 0
@@ -38,11 +49,12 @@ pub(super) fn validate(
         || options.reader != Reader::G2r1Reports
         || options.schedule != Schedule::Token
     {
-        return Err("Direct DFlash2 needs --q4-direct-plan token and --q4-direct-g2r1 reports without prefix cache, captures or profiling. Use a routed alias for NIC taps".into());
+        return Err("Direct block verification needs --q4-direct-plan token and --q4-direct-g2r1 reports without prefix cache, captures or profiling. Use a routed alias for NIC taps".into());
     }
     Ok(Some(Config {
-        root: draft_model.clone(),
-        pinned: pinned_width(&s.draft_k)?,
+        root,
+        max_ctx: cfg.max_ctx,
+        pinned,
     }))
 }
 
@@ -51,20 +63,20 @@ pub(in crate::engine::qwen4::direct) fn dflash_plan(
     cfg: &EngineConfig,
     spec: &ModelSpec,
     taps: Option<&DirectPlan>,
-) -> Reply<(PathBuf, crate::engine::mem_report::MemReport)> {
+) -> Reply<(Option<PathBuf>, crate::engine::mem_report::MemReport)> {
     let plan = validate(cfg, options, false)?.ok_or("missing DFlash2 model")?;
-    if plan.pinned.is_some() {
+    if plan.root.is_some() && plan.pinned.is_some() {
         return Err("Direct serving chooses DFlash2 width per request".into());
     }
     // The parent validates the very same graphs and reservations as the child.
     let setup =
-        Setup::build(spec, &cfg.kernels_dir, &plan.root, taps).map_err(|e| e.to_string())?;
+        Setup::build(spec, &cfg.kernels_dir, plan.root.as_deref(), plan.max_ctx, taps).map_err(|e| e.to_string())?;
     Ok((plan.root, setup.report))
 }
 
 #[cfg(test)]
 fn admit(prompt: &[i32], p: &GenParams, k: usize) -> Reply<(usize, SequenceBudget)> {
-    admit_for(prompt, p, k, false)
+    admit_for(prompt, p, k, false, KV_CHUNK)
 }
 
 pub(super) fn admit_for(
@@ -72,8 +84,9 @@ pub(super) fn admit_for(
     p: &GenParams,
     k: usize,
     remote: bool,
+    max_ctx: u64,
 ) -> Reply<(usize, SequenceBudget)> {
-    if p.temperature != 0.0
+    if (remote && p.temperature != 0.0)
         || p.force_tokens.is_some()
         || p.host_picked()
         || p.logprobs.is_some()
@@ -82,12 +95,12 @@ pub(super) fn admit_for(
         || p.ghost.is_some()
         || p.steer.is_some()
     {
-        return Err("Direct DFlash2 requires unforced greedy text without steering, sampling, penalties or diagnostics".into());
+        return Err("Direct block verification needs an unforced request without steering, penalties or diagnostics".into());
     }
     let mut base = p.clone();
     base.force_draft_k = None;
     base.spec_k = None;
-    let budget = step::admit(prompt, &base)?;
+    let budget = step::admit_at(prompt, &base, max_ctx)?;
     if remote {
         // TODO(rusty-bends-overhaul): the parent owns the sampling parameters.
         // A worker receives a width and asks for one target pick per committed row.
@@ -124,7 +137,7 @@ pub(super) fn run(
     requests: Receiver<Request>,
 ) -> Result<()> {
     let root = &load.model;
-    let setup = Setup::build(&spec, &load.kernels, &cfg.root, load.taps.as_ref())?;
+    let setup = Setup::build(&spec, &load.kernels, cfg.root.as_deref(), cfg.max_ctx, load.taps.as_ref())?;
     let store = SafetensorsStore::open(root)?;
     let json = crate::json::parse_json(&std::fs::read_to_string(root.join("config.json"))?)?;
     let ple = HostPle::open(
@@ -149,7 +162,7 @@ pub(super) fn run(
         r.inherit_queue_membership();
     }
     let live = crate::live_report::LiveReporter::for_active_device(root);
-    live.set_phase("loading", "opening Direct-SCAL DFlash2");
+    live.set_phase("loading", "opening Direct-SCAL block verifier");
     let verified = VerifiedArcs::default();
     let mut session = match load.nic.as_deref() {
         Some(profile) => super::super::nic_profile::open(
@@ -169,15 +182,15 @@ pub(super) fn run(
         configure_token(&mut session, load.verbose)?;
         setup.report.log_plan();
         setup.report.publish_live(&live);
-        session.install_h6(&coefficients)?;
-        let mut owner = setup.load(&mut session, &lease, &live, &ple, &store, &spec)?;
+        session.install_h6(&coefficients).map_err(|e| format!("Direct H6 install: {e}"))?;
+        let mut owner = setup.load(&mut session, &lease, &live, &ple, &store, &spec, load.vision)?;
         owner.verify()?;
         taps = load
             .taps
             .map(|plan| owner.bind_taps(plan, &verified, &load.kernels))
             .transpose()?;
         lease.verify()?;
-        live.set_phase("idle", "Direct DFlash2 ready");
+        live.set_phase("idle", "Direct block verifier ready");
         ready
             .send((setup.report.totals(), live.profile_handle()))
             .map_err(|_| "Direct load cancelled")?;
@@ -187,9 +200,11 @@ pub(super) fn run(
                 &request.params,
                 cfg.max_k(),
                 remote.is_some(),
+                cfg.max_ctx,
             )?;
             let done = owner.generate(
                 &request.prompt,
+                &request.images,
                 &request.params,
                 k,
                 cfg.pinned.is_none()
@@ -202,6 +217,7 @@ pub(super) fn run(
                 || request.cancel.load(Ordering::Relaxed) || crate::signals::term_requested(),
                 |id| request.token(id),
             );
+            let vision = owner.finish_vision()?;
             if let Some(t) = taps.as_mut() {
                 t.finish()?;
             }
@@ -212,6 +228,9 @@ pub(super) fn run(
             });
             match done {
                 Ok(report) => {
+                    if let Some(v) = vision {
+                        let _ = request.reply.send(Ok(Event::Vision(v)));
+                    }
                     let _ = request.reply.send(Ok(Event::Complete(Box::new(report))));
                 }
                 Err(e) => {
@@ -229,7 +248,7 @@ pub(super) fn run(
         }
         owner.verify()
     })();
-    live.set_phase("closing", "releasing Direct-SCAL DFlash2");
+    live.set_phase("closing", "releasing Direct-SCAL block verifier");
     let outcome = match taps.map(Taps::close).transpose() {
         Ok(_) => outcome,
         Err(e) => Err(failed_close(&load.teardown, format!("Direct NIC close: {e}")).into()),
@@ -252,16 +271,16 @@ mod tests {
         let mut p = GenParams::default();
         for k in [1, 3, 7] {
             p.spec_k = Some(k);
-            assert_eq!(admit_for(&[11], &p, 7, true).unwrap().0, k as usize);
+            assert_eq!(admit_for(&[11], &p, 7, true, KV_CHUNK).unwrap().0, k as usize);
         }
         p.non_speculative = true;
-        assert!(admit_for(&[11], &p, 7, true).is_err());
+        assert!(admit_for(&[11], &p, 7, true, KV_CHUNK).is_err());
         p.spec_k = None;
-        assert_eq!(admit_for(&[11], &p, 7, true).unwrap().0, 0);
+        assert_eq!(admit_for(&[11], &p, 7, true, KV_CHUNK).unwrap().0, 0);
         p.non_speculative = false;
         for k in [2, 4, 8, 15, u64::MAX] {
             p.spec_k = Some(k);
-            assert!(admit_for(&[11], &p, 7, true).is_err());
+            assert!(admit_for(&[11], &p, 7, true, KV_CHUNK).is_err());
         }
     }
 
@@ -288,6 +307,9 @@ mod tests {
         assert!(admit(&[2], &p, 3).is_err());
         p = params.clone();
         p.temperature = 0.7;
+        assert_eq!(admit(&[2], &p, 3).unwrap().0, 3);
+        assert!(admit_for(&[2], &p, 3, true, 4096).is_err());
+        p.temperature = f32::NAN;
         assert!(admit(&[2], &p, 3).is_err());
         p = params.clone();
         p.force_tokens = Some(vec![7]);

@@ -269,7 +269,7 @@ pub(super) fn spawn_idle_recipe_worker(
         .name("gaudium-idle-recipes".into())
         .spawn(move || {
             while !stopping() {
-                if !state.idle_recipe_tick(&stopping) {
+                if !state.idle_recipe_tick(&stopping) && !state.idle_fusion_tick(stopping()) {
                     thread::sleep(RECIPE_IDLE_POLL);
                 }
             }

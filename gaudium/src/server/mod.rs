@@ -91,6 +91,7 @@ mod turn_prefill;
 mod penalty_fields;
 mod proxy;
 mod recipe_prepare;
+mod fusion;
 mod direct;
 pub use direct::{run_alias_server, run_direct_server, run_dspine_server, run_routed_server, run_step_server, DirectAliases};
 mod media_lease;
@@ -160,6 +161,8 @@ pub struct ModelSpecEntry {
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
+    /// Optional, per-model background proposal training.
+    pub dfusion: Option<crate::dfusion::Options>,
     pub host: String,
     pub port: u16,
     pub models: Vec<ModelSpecEntry>,
@@ -286,6 +289,9 @@ const OWN_MTP_DRAFT_VOCAB: u64 = 98_304;
 /// Optional per-model run configuration (speculative drafter, FP8 tables).
 #[derive(Debug, Clone)]
 pub struct ModelRunOptions {
+    /// Filled once during Direct route admission. This also disambiguates
+    /// renamed assistant directories without opening files per request.
+    pub(crate) direct_family: Option<ModelFamily>,
     pub ple_tier: Option<crate::engine::qwen4_ple_tier::PleTier>,
     /// Drafter checkpoint: enables speculative decoding for this model.
     pub draft_model: Option<PathBuf>,
@@ -338,6 +344,7 @@ pub struct ModelRunOptions {
 impl Default for ModelRunOptions {
     fn default() -> Self {
         Self {
+            direct_family: None,
             ple_tier: None,
             draft_model: None,
             precision: None,
@@ -588,6 +595,7 @@ impl EventHub {
 }
 
 struct AppState {
+    dfusion: Option<(usize, crate::dfusion::Runtime)>,
     comparison: Option<direct::Comparison>,
     cfg: ServerConfig,
     models: Vec<RegisteredModel>,
@@ -768,7 +776,10 @@ impl AppState {
             drafter: self.planned_drafter(idx).map(|(dir, kind, mut ks)| {
                 let is_q4_dflash = m.spec.family == ModelFamily::Qwen4Moe && kind == "dflash2";
                 let is_q4_mtp = m.spec.family == ModelFamily::Qwen4Moe && kind == "mtp";
-                if is_q4_dflash {
+                let direct = self.is_direct(idx);
+                if is_q4_dflash && direct {
+                    ks = vec![7, 3, 1];
+                } else if is_q4_dflash {
                     ks = crate::engine::qwen4::Q4_DEFAULT_WIDTHS.to_vec();
                     crate::engine::qwen4::fit_wave_defaults(
                         &mut ks,
@@ -783,8 +794,11 @@ impl AppState {
                 DrafterFacts {
                     kind: kind.to_string(),
                     draft_k: ks,
-                    // Qwen4-MoE drafters currently verify greedy requests only (`q4_spec_path`)
-                    samples: !(is_q4_dflash || is_q4_mtp),
+                    samples: if direct {
+                        matches!(m.spec.family, ModelFamily::Qwen35Dense | ModelFamily::Qwen4Moe | ModelFamily::MuseGlimmer)
+                    } else {
+                        !(is_q4_dflash || is_q4_mtp || kind == "dfusion")
+                    },
                     tree: None,
                     matrix: None,
                     checkpoint: dir.as_deref().and_then(dir_name),
@@ -1797,6 +1811,7 @@ impl AppState {
 
     /// A card operation claims priority and stops a running turn prefill at its next tile.
     fn cancel_turn_prefill(&self) -> turn_prefill::TurnBlock<'_> {
+        self.interrupt_fusion();
         let _s = self.slot.lock().unwrap();
         turn_prefill::TurnBlock::claim(&self.turn, false)
     }
@@ -1852,6 +1867,7 @@ impl AppState {
     ) -> Result<(), String> {
         let _claim = {
             let _s = self.slot.lock().unwrap();
+            self.interrupt_fusion();
             turn_prefill::TurnBlock::claim(&self.turn, true)
         };
         let _op = self.card_op.lock().unwrap();
@@ -1976,13 +1992,34 @@ fn planned_drafter_of(
     cfg: &ServerConfig,
     id: &str,
 ) -> Option<(Option<PathBuf>, &'static str, Vec<u64>)> {
-    let (_, opts) = cfg.per_model.iter().find(|(k, _)| k == id)?;
+    let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
+    let family = own.and_then(|o| o.direct_family);
+    if fusion::selected(cfg, id) && !own.is_some_and(|o| o.own_mtp || o.draft_model.is_some()) {
+        // Direct batch workers emit K=0 labels. Keep their lane admission
+        // and advertised methods independent of the single-lane verifier.
+        if family.is_some() && own.and_then(|o| o.parallel).unwrap_or(cfg.parallel) > 1 {
+            return None;
+        }
+        let default = if family == Some(ModelFamily::MuseGlimmer) { 15 } else { 7 };
+        let widths = if cfg.draft_k.is_empty() { vec![default] } else { cfg.draft_k.clone() };
+        return Some((None, "dfusion", widths));
+    }
+    let opts = own?;
     if opts.own_mtp {
         let dir = cfg.models.iter().find(|m| m.id == id).map(|m| m.dir.as_path());
         let form = opts.moe_form.unwrap_or(crate::verified::IkMoeForm::IkMoeAuto);
         return Some((None, "mtp", vec![own_mtp_width(dir, form)]));
     }
     let dir = opts.draft_model.as_ref()?;
+    match family {
+        Some(ModelFamily::MuseGlimmer) => return Some((Some(dir.clone()), "dflash2", vec![15])),
+        Some(ModelFamily::Qwen4Moe) => return Some((Some(dir.clone()), "dflash2", vec![7])),
+        Some(ModelFamily::Qwen35Dense) => {
+            let widths = if cfg.draft_k.is_empty() { vec![7, 15] } else { cfg.draft_k.clone() };
+            return Some((Some(dir.clone()), "dspine", widths));
+        }
+        _ => {}
+    }
     let name = dir
         .file_name()
         .and_then(|n| n.to_str())
@@ -2008,11 +2045,11 @@ fn check_draft_k_target(cfg: &ServerConfig) -> Result<(), String> {
         || cfg
             .models
             .iter()
-            .any(|m| matches!(planned_drafter_of(cfg, &m.id), Some((_, "dspine", _))))
+            .any(|m| matches!(planned_drafter_of(cfg, &m.id), Some((_, "dspine" | "dfusion", _))))
     {
         return Ok(());
     }
-    Err("--draft-k under --serve requires a DSpine drafter. Omit it to use the engine defaults for MTP, DFlash2 or an assistant checkpoint.".into())
+    Err("--draft-k under --serve requires DSpine or a DFusion seed. Omit it for MTP, DFlash2 or an assistant checkpoint.".into())
 }
 
 /// The speculative method of a planned drafter ([`planned_drafter_of`]): what a load runs, and
@@ -2023,6 +2060,7 @@ fn planned_method(
 ) -> Option<crate::engine::qwen3::spec::SpecMethod> {
     use crate::engine::qwen3::spec::SpecMethod;
     Some(match (kind, dir) {
+        ("dfusion", None) => SpecMethod::DFusion,
         ("dflash2", Some(draft_model)) => SpecMethod::DFlash2 { draft_model },
         ("mtp", Some(draft_model)) => SpecMethod::Assistant { draft_model },
         ("mtp", None) => SpecMethod::Mtp {
@@ -2672,7 +2710,7 @@ fn engine_config_of(
                 ModelFamily::Gemma4 | ModelFamily::Inkling2 | ModelFamily::Qwen4Moe
             )
         });
-        let chain = qwen
+        let chain = qwen && !spec.as_ref().is_some_and(|s| s.family == ModelFamily::MuseGlimmer)
             && match &method {
                 SpecMethod::DFlash2 { .. } => true,
                 SpecMethod::Mtp { tree, .. } => tree.is_none(),
@@ -3179,7 +3217,9 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
     // a feature on the NIC cores that a model cannot take is off for that model on a server of
     // several models, and fails the load of a server of one (`nic::options::decide`)
     crate::nic::options::set_several_models(serves_several_models(&cfg));
+    let dfusion = fusion::open(&cfg, &models, comparison.as_ref())?;
     let state = Arc::new(AppState {
+        dfusion,
         comparison,
         cfg: cfg.clone(),
         models,
@@ -3268,7 +3308,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
         );
     }
 
-    let recipe_worker = if cfg.recipe_preparation == RecipePreparation::Idle {
+    let recipe_worker = if cfg.recipe_preparation == RecipePreparation::Idle || state.dfusion.is_some() {
         Some(spawn_idle_recipe_worker(Arc::clone(&state), crate::signals::term_requested)?)
     } else {
         None
@@ -3439,6 +3479,16 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
         let _ = worker.join();
     }
     let released = state.park(false, "server shutdown");
+    if let Some((_, runtime)) = &state.dfusion {
+        let checkpoint = if released.is_ok() {
+            runtime.finish_server()
+        } else {
+            runtime.save()
+        };
+        if let Err(e) = checkpoint {
+            eprintln!("[server] DFusion shutdown checkpoint failed: {e}");
+        }
+    }
     if let Some(cq) = &state.card {
         cq.shutdown();
     }
@@ -3924,6 +3974,8 @@ fn handle_request(state: Arc<AppState>, mut stream: Conn, loopback: bool) {
             write_json(&mut stream, 200, &state.engine_status_json(false));
         }
         ("POST", "/gaudium/engine") => handle_engine_action(&state, &req, &mut stream),
+        ("GET", "/gaudium/dfusion") => fusion::handle(&state, &req, loopback, &mut stream),
+        ("POST", "/gaudium/dfusion") => fusion::handle(&state, &req, loopback, &mut stream),
         ("POST", "/gaudium/patch") => handle_patch_control(&state, &req, &mut stream),
         ("GET", "/gaudium/observatory") => {
             let param = |key: &str| req.query.get(key).map(String::as_str);
@@ -4890,23 +4942,26 @@ impl TurnQueue {
 /// until it holds the card, and removed on any early exit (load error, client gone).
 struct WaitTicket<'a> {
     state: &'a AppState,
+    _foreground: Option<crate::dfusion::Foreground<'a>>,
     idx: usize,
     counted: bool,
 }
 
 impl<'a> WaitTicket<'a> {
     fn enter(state: &'a AppState, idx: usize) -> Self {
-        {
+        let foreground = {
             let mut s = state.slot.lock().unwrap();
             if let Some(w) = s.waiting.get_mut(idx) {
                 *w += 1;
             }
             // a running turn prefill gives way (set under the slot lock: `turn_prefill::run`)
             state.turn.cancel.store(true, Ordering::SeqCst);
-        }
+            state.dfusion.as_ref().map(|(_, f)| f.foreground())
+        };
         state.publish_engine_event();
         Self {
             state,
+            _foreground: foreground,
             idx,
             counted: true,
         }
@@ -5530,6 +5585,7 @@ enum DocShape {
 }
 
 fn handle_chat_completions(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Conn) {
+    let fusion_admission = state.fusion_admission();
     let body_str = String::from_utf8_lossy(&req.body);
     let Ok(mut val) = json::parse_json(&body_str) else {
         write_error(stream, 400, "invalid_request_error", "invalid JSON body");
@@ -5554,12 +5610,13 @@ fn handle_chat_completions(state: &Arc<AppState>, req: &HttpRequest, stream: &mu
         write_error(stream, 400, "invalid_request_error", &e);
         return;
     }
-    run_chat(state, &val, stream, Api::Chat, ignored, None);
+    run_chat(state, &val, stream, Api::Chat, ignored, fusion_admission, None);
 }
 
 /// `POST /v1/messages`: the request is translated into a chat request and runs on the chat path
 /// (a request with `mcp_servers` over the server-side tool loop, `tool_loop.rs`).
 fn handle_messages(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Conn) {
+    let fusion_admission = state.fusion_admission();
     let api = Api::Messages {
         show_thinking: true,
     };
@@ -5583,7 +5640,7 @@ fn handle_messages(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Conn) 
         Ok(t) => {
             let caller = state.proxy.caller(req, check_auth(&state.cfg, req));
             // the documents' notes come first, then the translation's
-            tool_loop::run_messages(state, caller, &val, t, ignored, stream);
+            tool_loop::run_messages(state, caller, &val, t, ignored, stream, fusion_admission);
         }
         Err(e) => api.error(stream, 400, "invalid_request_error", &e),
     }
@@ -5630,6 +5687,7 @@ fn handle_messages_count(state: &AppState, req: &HttpRequest, stream: &mut Conn)
 /// `POST /v1/responses`: the request is translated into a chat request and runs on the chat
 /// path; the response is kept in the response store unless it asks for `store: false`.
 fn handle_responses(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Conn) {
+    let fusion_admission = state.fusion_admission();
     let api = Api::Responses;
     let body_str = String::from_utf8_lossy(&req.body);
     let Ok(mut val) = json::parse_json(&body_str) else {
@@ -5672,7 +5730,7 @@ fn handle_responses(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Conn)
         store: &state.responses,
         id: &id,
     };
-    run_chat(state, &t.chat, stream, api, t.ignored, None);
+    run_chat(state, &t.chat, stream, api, t.ignored, fusion_admission, None);
 }
 
 /// A response's in-flight entry; dropping it ends the entry (`ResponseStore::end`), so its
@@ -6019,6 +6077,7 @@ fn run_chat(
     stream: &mut Conn,
     api: Api,
     mut ignored: Vec<String>,
+    fusion_admission: Option<u64>,
     rounds: Option<&mut tool_loop::Rounds>,
 ) {
     let t_arrival = Instant::now();
@@ -6076,6 +6135,7 @@ fn run_chat(
         api,
         PreparedPrompt {
             t_arrival,
+            fusion_admission,
             idx,
             prompt,
             ids: prompt_ids,
@@ -6092,6 +6152,7 @@ fn run_chat(
 /// `POST /completion` (`native`) and `POST /completions`, `/v1/completions`: the client's own
 /// prompt text or token ids, run on the chat path without a chat template.
 fn handle_completions(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Conn, native: bool) {
+    let fusion_admission = state.fusion_admission();
     let t_arrival = Instant::now();
     let api = Api::Completion { native };
     let body_str = String::from_utf8_lossy(&req.body);
@@ -6150,6 +6211,7 @@ fn handle_completions(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Con
         api,
         PreparedPrompt {
             t_arrival,
+            fusion_admission,
             idx,
             prompt,
             ids,
@@ -6167,6 +6229,8 @@ fn handle_completions(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Con
 struct PreparedPrompt {
     /// When the request arrived (its queue time starts here).
     t_arrival: Instant,
+    /// Original DFusion controls, including for a subsequent tool round.
+    fusion_admission: Option<u64>,
     /// The model it runs on.
     idx: usize,
     prompt: ChatPrompt,
@@ -6195,6 +6259,7 @@ fn run_prompt(
 ) {
     let PreparedPrompt {
         t_arrival,
+        fusion_admission,
         idx,
         prompt,
         ids: prompt_ids,
@@ -6207,6 +6272,14 @@ fn run_prompt(
     let m = &state.models[idx];
     // a later round of a reply with server-side tools writes on the stream its first round began
     let begun = rounds.as_deref().and_then(|r| r.sink.clone());
+    let has_media = media.is_some() || device_media || !audio.is_empty();
+    let (dfusion, fusion_request) = match state.fusion_request(idx, val, has_media, fusion_admission) {
+        Ok(selected) => selected,
+        Err(e) => {
+            refuse(api, stream, begun.as_ref(), 400, "invalid_request_error", e);
+            return;
+        }
+    };
     let media_counts: MediaCounts = media.as_ref().map(|md| md.counts()).unwrap_or_default();
     let mut media_host_ms = media.as_ref().map_or(0.0, |md| md.host_ms);
     let n_images = media_counts.images + media_counts.videos;
@@ -6426,9 +6499,13 @@ fn run_prompt(
             .comparison
             .as_ref()
             .is_some_and(|c| c.verifies_host_picks(&m.id));
+    let fusion_ready = dfusion.map_or_else(
+        || drafter.is_none_or(|d| d.kind != "dfusion"),
+        |runtime| runtime.uses_drafter(&prompt_ids, fusion_request),
+    );
     let uses_spec = crate::core::lanes::slot_uses_spec_req(
         spec_off,
-        drafter.is_some(),
+        drafter.is_some() && fusion_ready,
         host_requires_plain,
         drafter.is_some_and(|d| d.samples),
         !is_greedy,
@@ -6908,6 +6985,8 @@ fn run_prompt(
     // a reply resumed after its thinking budget, gives the engine the same images.
     let tower = media.map(|md| md.into_tower_inputs());
     let audio_clips = (!audio.is_empty()).then(|| audio.clone());
+    let lane_training = dfusion.filter(|_| lane_mode && !spec_off)
+        .and_then(|runtime| runtime.lane_capture(&prompt_ids, fusion_request));
     let mut lane_feed: Option<LaneEvents> = None;
     let mut _op = None;
     let (mut engine, hbm_bytes) = if lane_mode {
@@ -7441,9 +7520,10 @@ fn run_prompt(
                         None => params,
                     };
                     let rep = images_set.and_then(|()| {
-                        engine.generate_cancellable(prompt, params, Some(&flag), &mut |t| {
-                            on_token(r, t)
-                        })
+                        crate::dfusion::generate_request(
+                            dfusion, engine.as_mut(), prompt, params,
+                            fusion_request, Some(&flag), &mut |t| on_token(r, t),
+                        )
                     });
                     engine.release_vision_embeddings();
                     (rep, None)
@@ -7598,6 +7678,9 @@ fn run_prompt(
         }
         reports
     };
+    if let Some(training) = lane_training {
+        training.finish(&prompt_ids, &reports);
+    }
     for r in 0..runs {
         if let Some(cut) = loop_cut(r) {
             eprintln!(
@@ -8681,12 +8764,33 @@ impl OneTurnTemplate {
 
     /// The prompt of one user turn (after an optional system turn), with reasoning on or off.
     pub fn render(&self, user: &str, system: Option<&str>, think: bool) -> Result<String, String> {
+        self.render_effort(user, system, (!think).then_some("none"))
+    }
+
+    /// A short background response needs an explicit level when the template
+    /// ignores the thinking flag and cannot turn reasoning off.
+    pub(crate) fn brief_effort(&self) -> &'static str {
+        let form = self.0.effort_form;
+        if !form.reads_flag && !form.off_level {
+            if let Some(level) = self.0.effort.advertised().first() {
+                return level;
+            }
+        }
+        "none"
+    }
+
+    pub(crate) fn render_effort(
+        &self,
+        user: &str,
+        system: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<String, String> {
         let mut msgs = Vec::new();
         if let Some(sys) = system.filter(|s| !s.is_empty()) {
             msgs.push(format!("{{\"role\":\"system\",\"content\":{}}}", jq(sys)));
         }
         msgs.push(format!("{{\"role\":\"user\",\"content\":{}}}", jq(user)));
-        let effort = if think { "" } else { ",\"reasoning_effort\":\"none\"" };
+        let effort = effort.map_or_else(String::new, |level| format!(",\"reasoning_effort\":{}", jq(level)));
         let body = json::parse_json(&format!("{{\"messages\":[{}]{effort}}}", msgs.join(",")))
             .map_err(|e| e.to_string())?;
         chat::render_chat(&self.0, &body).map(|p| p.text)

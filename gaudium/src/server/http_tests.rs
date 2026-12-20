@@ -439,9 +439,11 @@ fn harness_with(
         tier: Arc::clone(&tier),
     };
     let state = Arc::new(AppState {
+        dfusion: None,
         comparison: None,
         card: None,
         cfg: ServerConfig {
+            dfusion: None,
             host: "127.0.0.1".into(),
             port: 0,
             models: Vec::new(),
@@ -561,6 +563,224 @@ fn harness_with(
         images,
         tier,
     }
+}
+
+fn dfusion_harness() -> (Harness, std::path::PathBuf) {
+    with_dfusion(harness())
+}
+
+fn with_dfusion(mut h: Harness) -> (Harness, std::path::PathBuf) {
+    let path = "/gaudium/dfusion";
+    assert_eq!(h.get(path), (200, r#"{"enabled":false}"#.into()));
+    assert_eq!(h.post(path, r#"{"action":"save"}"#).0, 409);
+    let dir = std::env::temp_dir().join(format!(
+        "dfusion-http-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let cfg = dir.join("config.json");
+    std::fs::write(cfg, HARNESS_CONFIG).unwrap();
+    std::fs::write(
+        dir.join("tokenizer.json"),
+        crate::tokenizer::test_tokenizer_json(&[]),
+    )
+    .unwrap();
+    std::fs::write(dir.join("model.safetensors"), b"test binding").unwrap();
+    let s = Arc::get_mut(&mut h.state).unwrap();
+    let mut args = crate::dfusion::Arguments::default();
+    for (flag, value) in [
+        (
+            "--dfusion-file",
+            dir.join("private.dfusion").display().to_string(),
+        ),
+        ("--dfusion-model", s.models[0].id.clone()),
+        ("--dfusion-threshold", "code=80,prose=30".into()),
+        ("--dfusion-modes", "idle".into()),
+        ("--dfusion-idle-after", "0s".into()),
+        ("--dfusion-autonomous-after", "0s".into()),
+    ] {
+        args.set(flag, value).unwrap();
+    }
+    s.cfg.dfusion = args.finish().unwrap();
+    s.models[0].dir = dir.clone();
+    s.cfg.vision = false;
+    s.dfusion = fusion::open(&s.cfg, &s.models, None).unwrap();
+    (h, dir)
+}
+
+#[test]
+fn dfusion_resume_cannot_enroll_a_request_already_waiting_for_the_card() {
+    let (h, dir) = dfusion_harness();
+    h.state.stream_heartbeat_ms.store(20, Ordering::Relaxed);
+    let path = "/gaudium/dfusion";
+    let mode = |value: &str| {
+        let (code, reply) = h.post(path, &format!(r#"{{"action":"modes","value":"{value}"}}"#));
+        assert_eq!(code, 200, "{reply}");
+    };
+    let trained = || {
+        let status = crate::json::parse_json(&h.get(path).1).unwrap();
+        let s = status.get("state").unwrap();
+        let count = |k| s.get(k).unwrap().as_u64().unwrap();
+        count("steps") + count("buffer")
+    };
+    let chat = "/v1/chat/completions";
+    let body = r#"{"stream":true,"messages":[{"role":"user","content":"Hi"}],"gaudium_dfusion":true,"gaudium_dfusion_category":"code","max_tokens":80}"#;
+    for initial in ["idle", "paused", "disabled", "autonomous"] {
+        mode(initial);
+        let turn = h.state.turns.acquire(0, || Some(0), TurnLimits::default);
+        h.script("This was already queued.");
+        let mut c = send_raw(&h.state, chat, body);
+        let mut raw = Vec::new();
+        read_until_count(&mut c, &mut raw, ": keep-alive\n\n", 2);
+        mode("paused");
+        mode("idle");
+        drop(turn);
+        c.read_to_end(&mut raw).unwrap();
+        let (status, _, reply) = split_response(&raw);
+        assert_eq!(status, 200, "{reply}");
+        assert!(collect_chat_stream(&reply).done, "{reply}");
+        assert_eq!(trained(), 0, "captured a request admitted in {initial}");
+    }
+    h.script("This request arrived after the resume.");
+    assert_eq!(h.post(chat, body).0, 200);
+    assert!(trained() > 0);
+    drop(h);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn dfusion_request_controls_survive_every_generation_api() {
+    let (h, dir) = dfusion_harness();
+    let state = || {
+        let status = crate::json::parse_json(&h.get("/gaudium/dfusion").1).unwrap();
+        let s = status.get("state").unwrap();
+        let count = |k| s.get(k).unwrap().as_u64().unwrap();
+        (count("steps"), count("buffer"))
+    };
+    let chat = r#""max_tokens":80,"messages":[{"role":"user","content":"Hi"}]"#;
+    for (path, fields) in [
+        ("/v1/chat/completions", chat),
+        ("/v1/messages", chat),
+        ("/v1/responses", r#""input":"Hi","max_output_tokens":80"#),
+        ("/v1/completions", r#""prompt":"Hi","max_tokens":80"#),
+        ("/completion", r#""prompt":"Hi","n_predict":80"#),
+    ] {
+        let send = |controls: &str| h.post(path, &format!("{{{fields},{controls}}}"));
+        for invalid in [
+            r#""gaudium_dfusion_category":"absent""#,
+            r#""gaudium_dfusion":null"#,
+            r#""gaudium_dfusion":false,"gaudium_dfusion_category":"code""#,
+        ] {
+            let (code, reply) = send(invalid);
+            assert_eq!(code, 400, "{path} {invalid}: {reply}");
+        }
+        let (steps, pending) = state();
+        assert_eq!(pending, 0);
+        h.script("This reply must stay out of training.");
+        let (code, reply) = send(r#""gaudium_dfusion":false"#);
+        assert_eq!(code, 200, "{path}: {reply}");
+        assert!(!reply.contains("gaudium_dfusion"), "{path}: {reply}");
+        assert_eq!(state(), (steps, 0), "{path} collected a bypassed reply");
+        h.script("This reply can enter training.");
+        let (code, reply) = send(r#""gaudium_dfusion":true,"gaudium_dfusion_category":"prose""#);
+        assert_eq!(code, 200, "{path}: {reply}");
+        assert!(!reply.contains("gaudium_dfusion"), "{path}: {reply}");
+        await_recipe_case(path, || {
+            let (n, pending) = state();
+            n > steps && pending == 0
+        });
+    }
+    drop(h);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn dfusion_api_respects_admin_gate_labels_and_slot_ownership() {
+    let (mut h, dir) = dfusion_harness();
+    let path = "/gaudium/dfusion";
+    let s = &h.state;
+    let ordinary = crate::json::parse_json("{}").unwrap();
+    let admission = s.fusion_admission();
+    assert!(s.fusion_request(0, &ordinary, false, admission).unwrap().0.is_some());
+    assert!(s.fusion_request(0, &ordinary, true, admission).unwrap().0.is_none());
+    let explicit = crate::json::parse_json(r#"{"gaudium_dfusion":true}"#).unwrap();
+    assert!(s.fusion_request(0, &explicit, true, admission).is_err());
+    let (status, body) = h.get(path);
+    assert_eq!(status, 200, "{body}");
+    assert!(!body.contains("private.dfusion"));
+    let status = crate::json::parse_json(&body).unwrap();
+    assert_eq!(status.get("release_policy").unwrap().as_str(), Some("--idle-park"));
+    assert_eq!(
+        status.get("state").unwrap().get("autonomous_after_s").unwrap().as_u64(),
+        Some(0)
+    );
+    assert_eq!(
+        h.post(
+            path,
+            r#"{"action":"modes","value":"paused","source":"both"}"#
+        )
+        .0,
+        400
+    );
+    assert_eq!(
+        h.post(path, r#"{"action":"modes","value":"idle,idle"}"#).0,
+        400
+    );
+    assert_eq!(
+        h.exchange_with(
+            "POST",
+            path,
+            "Sec-Fetch-Site: cross-site\r\n",
+            r#"{"action":"save"}"#
+        )
+        .0,
+        403
+    );
+    assert_eq!(h.post(path, r#"{"action":"lock","value":"fixed"}"#).0, 200);
+    assert_eq!(h.post(path, r#"{"action":"threshold","value":"new=75%"}"#).0, 400);
+    let (code, body) = h.post(path, r#"{"action":"threshold","value":"code=75%"}"#);
+    assert_eq!(code, 200, "{body}");
+    assert!(body.contains(r#""category":"code","target":0.75"#));
+    let (code, body) = h.post(path, r#"{"action":"discovery","value":"suggest"}"#);
+    assert_eq!(code, 200, "{body}");
+    assert!(body.contains(r#""discovery":"suggest""#));
+    let (code, body) = h.post(path, r#"{"action":"modes","value":"paused"}"#);
+    assert_eq!(code, 200, "{body}");
+    assert!(body.contains(r#""modes":"paused""#));
+    assert_eq!(
+        h.post(
+            "/v1/chat/completions",
+            r#"{"messages":[{"role":"user","content":"test"}],"gaudium_dfusion_category":"absent"}"#
+        )
+        .0,
+        400
+    );
+    assert!(!h.state.idle_fusion_tick(false));
+    assert!(h.state.slot.lock().unwrap().engine.is_some());
+    assert_eq!(
+        h.post(path, r#"{"action":"modes","value":"autonomous"}"#).0,
+        200
+    );
+    h.script("A synthetic lesson.");
+    let mut request = WaitTicket::enter(&h.state, 0);
+    assert!(!h.state.idle_fusion_tick(false));
+    request.leave(&mut h.state.slot.lock().unwrap());
+    // Even a bypassing chat retains priority between admission and exit.
+    assert!(!h.state.idle_fusion_tick(false));
+    drop(request);
+    assert!(!h.state.idle_fusion_tick(true));
+    assert!(h.state.idle_fusion_tick(false));
+    assert!(h.get(path).1.contains(r#""lessons":1"#));
+    assert!(h.state.slot.lock().unwrap().engine.is_some());
+    Arc::get_mut(&mut h.state).unwrap().cfg.api_key = Some("only-test".into());
+    assert_eq!(h.post(path, r#"{"action":"save"}"#).0, 401);
+    assert_eq!(h.get(path).0, 401);
+    drop(h);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 fn queue_recipes(state: &AppState, chunks: &[u64]) {
@@ -1035,6 +1255,7 @@ fn model_harness_edit(
     edit(&mut model);
     let engine = h.state.slot.lock().unwrap().engine.take();
     let state = Arc::new(AppState {
+        dfusion: None,
         comparison: None,
         card: None,
         cfg: server_cfg,
@@ -1185,6 +1406,7 @@ fn media_harness(max_patches: u64, max_tokens: u64, audio: Option<audio_in::Audi
     };
     let engine = h.state.slot.lock().unwrap().engine.take();
     let state = Arc::new(AppState {
+        dfusion: None,
         comparison: None,
         card: None,
         cfg: h.state.cfg.clone(),
@@ -2345,6 +2567,7 @@ fn served_engine_configuration_follows_the_server_options() {
     let mut own = ModelRunOptions::default();
     own.own_mtp = true;
     let cfg = ServerConfig {
+        dfusion: None,
         host: "127.0.0.1".into(),
         port: 0,
         models: Vec::new(),
@@ -2423,6 +2646,76 @@ fn served_engine_configuration_follows_the_server_options() {
     // is compiled
     assert!(build_cache(&cfg, &[]).is_err());
     assert!(build_cache(&cfg, &["nope".to_string()]).is_err());
+}
+
+#[test]
+fn direct_dfusion_routes_the_selected_alias_with_or_without_its_native_drafter() {
+    use crate::engine::fp8_graph::WeightPrecision::{Bf16, Fp8};
+    use crate::model_spec::ModelFamily::{MuseGlimmer, Qwen35Dense, Qwen4Moe};
+
+    let mut cfg = harness().state.cfg.clone();
+    let mut args = crate::dfusion::Arguments::default();
+    args.set("--dfusion-file", "local.dfusion".into()).unwrap();
+    args.set("--dfusion-model", "chosen".into()).unwrap();
+    args.set("--dfusion-threshold", "code=90%,prose=25%".into())
+        .unwrap();
+    cfg.dfusion = args.finish().unwrap();
+    cfg.models = ["chosen", "other"]
+        .map(|id| ModelSpecEntry {
+            id: id.into(),
+            dir: PathBuf::from(id),
+        })
+        .to_vec();
+    cfg.draft_k.clear();
+    cfg.parallel = 1;
+    for (family, precision, seed_k, native, widths) in [
+        (Qwen35Dense, Bf16, 7, "dspine", vec![7, 15]),
+        (Qwen35Dense, Fp8, 7, "dspine", vec![7, 15]),
+        (Qwen4Moe, Bf16, 7, "dflash2", vec![7]),
+        (MuseGlimmer, Bf16, 15, "dflash2", vec![15]),
+    ] {
+        let options = ModelRunOptions {
+            direct_family: Some(family),
+            precision: Some(precision),
+            ..Default::default()
+        };
+        cfg.per_model = vec![
+            ("chosen".into(), options.clone()),
+            ("other".into(), options),
+        ];
+        assert_eq!(
+            planned_drafter_of(&cfg, "chosen"),
+            Some((None, "dfusion", vec![seed_k]))
+        );
+        assert!(planned_drafter_of(&cfg, "other").is_none());
+
+        // The route determines the proposal source even if the basename
+        // suggests a different architecture or has no naming convention.
+        let draft = PathBuf::from(if native == "dspine" {
+            "renamed-assistant"
+        } else {
+            "renamed"
+        });
+        for (_, opts) in &mut cfg.per_model {
+            opts.draft_model = Some(draft.clone());
+        }
+        for id in ["chosen", "other"] {
+            assert_eq!(fusion::selected(&cfg, id), id == "chosen");
+            assert_eq!(
+                planned_drafter_of(&cfg, id),
+                Some((Some(draft.clone()), native, widths.clone()))
+            );
+        }
+
+        // K=0 batch teachers must not advertise a single-lane speculative method.
+        cfg.per_model[0].1.draft_model = None;
+        cfg.per_model[0].1.parallel = Some(2);
+        assert!(planned_drafter_of(&cfg, "chosen").is_none());
+        assert_eq!(
+            planned_drafter_of(&cfg, "other"),
+            Some((Some(draft), native, widths))
+        );
+    }
 }
 
 #[test]
@@ -3029,6 +3322,7 @@ fn vision_tower_follows_the_checkpoint_the_drafter_and_the_options() {
         o
     };
     let mut cfg = ServerConfig {
+        dfusion: None,
         host: "127.0.0.1".into(),
         port: 0,
         models: Vec::new(),
@@ -3804,6 +4098,7 @@ fn lane_harness_family(n: usize, family: ModelFamily) -> Harness {
     let mut cfg = h.state.cfg.clone();
     cfg.parallel = n as u64;
     let state = Arc::new(AppState {
+        dfusion: None,
         comparison: None,
         card: None,
         cfg,
@@ -4190,6 +4485,7 @@ fn failed_eager_prepare_teardown_blocks_subsequent_opens() {
         switch_hold: Duration::ZERO,
     };
     let state = Arc::new(AppState {
+        dfusion: None,
         comparison: None,
         card: None,
         cfg,
@@ -4314,6 +4610,7 @@ fn failed_engine_drop_with_card_queue_keeps_lock_stuck_without_unlocking() {
         switch_hold: Duration::ZERO,
     };
     let state = Arc::new(AppState {
+        dfusion: None,
         comparison: None,
         card: Some(Arc::clone(&q)),
         cfg: h.state.cfg.clone(),
@@ -5353,6 +5650,7 @@ fn inkling2_server_mtp_config_reflects_updated_block_and_defers_default_width_to
     own.own_mtp = true;
     own.moe_form = Some(crate::verified::IkMoeForm::IkMoeDense);
     let cfg = ServerConfig {
+        dfusion: None,
         host: "127.0.0.1".into(),
         port: 0,
         models: Vec::new(),
@@ -5478,6 +5776,7 @@ fn qwen4_moe_server_planning_defaults_routed_and_skips_chain_lookup() {
     let mut draft_step = crate::engine::step_opts::StepOpts::default();
     draft_step.draft_lookup = Some(4);
     let cfg = ServerConfig {
+        dfusion: None,
         host: "127.0.0.1".into(),
         port: 0,
         models: Vec::new(),
@@ -7615,6 +7914,7 @@ fn the_lane_rule_judges_the_method_a_load_runs() {
 fn served_lanes_for_gemma4_matches_engine_rules() {
     let g4_text = crate::engine::gemma4::tests::b31();
     let mut cfg = ServerConfig {
+        dfusion: None,
         host: "127.0.0.1".into(),
         port: 0,
         models: vec![ModelSpecEntry {
@@ -8098,6 +8398,7 @@ fn moe_parallel_lanes_defaults_vision_and_cache_tiers() {
     let large_mb = 40 * 1024;
     let small_mb = 8 * 1024;
     let cfg = ServerConfig {
+        dfusion: None,
         host: "127.0.0.1".into(),
         port: 0,
         models: Vec::new(),
@@ -8306,6 +8607,7 @@ fn inkling2_server_lanes_agree_with_engine_and_offcard_build() {
     assert!(crate::engine::has_offcard_build(ModelFamily::Inkling2));
 
     let mut cfg = ServerConfig {
+        dfusion: None,
         host: "127.0.0.1".into(),
         port: 0,
         models: Vec::new(),

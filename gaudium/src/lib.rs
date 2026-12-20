@@ -18,6 +18,7 @@ pub mod audio;
 pub mod cache_ram;
 pub mod circuit_breaker;
 pub mod core;
+pub mod dfusion;
 pub mod engine;
 pub mod fp8;
 pub mod ghost;

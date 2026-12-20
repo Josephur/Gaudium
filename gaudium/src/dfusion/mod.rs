@@ -1,0 +1,89 @@
+//! DFusion adapts proposals from verified output. The target remains frozen.
+mod adapter;
+mod checkpoint;
+mod config;
+mod curriculum;
+mod direct;
+mod evaluation;
+mod model;
+mod power;
+mod runtime;
+pub(crate) mod stream;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) use runtime::BatchTeacher;
+pub(crate) use runtime::Foreground;
+pub use runtime::{admit, check_seed, Runtime};
+pub use stream::Tap;
+
+pub use checkpoint::{export, inspect};
+pub use config::{Arguments, Modes, Options};
+pub use model::Backend;
+
+/// Information shared by admission, label collection and generation.
+/// Media prompts may contain placeholders and never produce prompt labels.
+#[derive(Clone, Copy, Debug)]
+pub struct Request<'a> {
+    pub category: Option<&'a str>,
+    pub media: bool,
+    // HTTP admits before tokenization or queueing. Direct callers enter
+    // generation immediately and use the current controls.
+    pub(crate) admission: Option<u64>,
+}
+
+impl<'a> Request<'a> {
+    pub fn text(category: Option<&'a str>) -> Self {
+        Self::new(category, false)
+    }
+
+    pub fn new(category: Option<&'a str>, media: bool) -> Self {
+        Self {
+            category,
+            media,
+            admission: None,
+        }
+    }
+
+    // TODO(rusty-bends-overhaul): a later control change may revoke an
+    // admission but can never enroll an older request in a new session.
+    fn current(self, version: u64) -> bool {
+        self.admission.is_none_or(|v| v == version)
+    }
+}
+
+/// Keep an unconfigured engine on its normal generation path.
+pub fn generate(
+    runtime: Option<&Runtime>,
+    engine: &mut dyn crate::engine::GenEngine,
+    ids: &[i32],
+    params: &crate::engine::GenParams,
+    label: Option<&str>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    emit: &mut dyn FnMut(i32),
+) -> Result<crate::engine::GenReport, String> {
+    generate_request(
+        runtime,
+        engine,
+        ids,
+        params,
+        Request::text(label),
+        cancel,
+        emit,
+    )
+}
+
+/// Media requests can contribute verified replies only. Their prompts
+/// can contain placeholders and never become text training examples.
+pub fn generate_request(
+    runtime: Option<&Runtime>,
+    engine: &mut dyn crate::engine::GenEngine,
+    ids: &[i32],
+    params: &crate::engine::GenParams,
+    request: Request<'_>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    emit: &mut dyn FnMut(i32),
+) -> Result<crate::engine::GenReport, String> {
+    match runtime {
+        Some(r) => r.generate_request(engine, ids, params, request, cancel, emit),
+        None => engine.generate_cancellable(ids, params, cancel, emit),
+    }
+}

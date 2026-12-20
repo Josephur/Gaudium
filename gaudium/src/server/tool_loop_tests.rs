@@ -300,6 +300,42 @@ fn named_mcp_choice_requires_an_offered_definition() {
 }
 
 #[test]
+fn dfusion_keeps_one_admission_across_all_server_tool_rounds() {
+    let mcp = McpServer::start();
+    let (h, dir) = with_dfusion(harness_with_proxy("127.0.0.1"));
+    let path = "/gaudium/dfusion";
+    assert_eq!(h.post(path, r#"{"action":"modes","value":"paused"}"#).0, 200);
+    let turn = h.state.turns.acquire(0, || Some(0), TurnLimits::default);
+    h.script(ROUND_CALL);
+    h.script(ROUND_END);
+    let mut client = send_raw(
+        &h.state,
+        "/v1/messages",
+        &format!(
+            r#"{{"max_tokens":256,{},"gaudium_dfusion":true,"messages":[{{"role":"user","content":"Time?"}}]}}"#,
+            servers(&mcp.url())
+        ),
+    );
+    await_recipe_case("the first round should wait for the card", || {
+        h.state.slot.lock().unwrap().waiting[0] != 0
+    });
+    assert_eq!(h.post(path, r#"{"action":"modes","value":"idle"}"#).0, 200);
+    drop(turn);
+    let mut raw = Vec::new();
+    client.read_to_end(&mut raw).unwrap();
+    let (status, _, reply) = split_response(&raw);
+    assert_eq!(status, 200, "{reply}");
+    let reply = json::parse_json(&reply).unwrap();
+    assert_eq!(at(&reply, &["gaudium_tool_loop", "rounds"]).as_u64(), Some(2));
+    let stats = json::parse_json(&h.get(path).1).unwrap();
+    for field in ["buffer", "steps", "dropped"] {
+        assert_eq!(at(&stats, &["state", field]).as_u64(), Some(0), "{field}");
+    }
+    drop(h);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn mcp_servers_run_server_side_and_the_reply_goes_on() {
     let mcp = McpServer::start();
     let h = harness_with_proxy("127.0.0.1");

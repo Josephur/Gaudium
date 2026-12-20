@@ -8,9 +8,15 @@ Keep the installed images in place.
 | Entry point | Execution and firmware | Coverage |
 | --- | --- | --- |
 | Ordinary `--serve` and `--generate` | Wave MME or MME passthrough, with the existing scheduler and optional Gaudium NIC firmware | Normal model loading, drafting, concurrent requests and server features |
-| `--generate --q3-direct` and `--serve --q3-direct` | Direct-SCAL with the stock compute profile and optional Gaudium NIC firmware | Qwen3.8-27B, BF16 or FP8, DSpine or K = 0, one lane, context 4096 or 262144, host vision |
-| `--generate --q4-direct` and `--serve --q4-direct` | Direct-SCAL, with the Compact MME or the requested G2R1 reader | BF16 Qwen4-35B-A3B, one text request at a time, K = 0, context 4096 |
+| `--generate --q3-direct` and `--serve --q3-direct` | Direct-SCAL with the stock compute profile and optional Gaudium NIC firmware | Qwen3.8-27B, BF16 or FP8, K=0, DSpine or a DFusion seed, context 4096 or 262144 and host vision on one lane |
+| `--generate --q4-direct` and `--serve --q4-direct` | Direct-SCAL with Compact MME or G2R1. Block verification uses Reports and the token plan. | BF16 Qwen4-35B-A3B. Plain K=0 supports 4096 text positions. DFlash2 or a DFusion seed supports host vision and up to 1048576 positions on one lane. |
+| `--generate --mg-direct` and `--serve --mg-direct` | Direct-SCAL with the stock compute profile | BF16 Muse-Glimmer-1.5-30B, K=0, matching assistant or DFusion seed, up to 1048576 positions and host vision on one lane |
 | `--q4-v5-experts` and `--q4-v5-readout` | V5 owner with a separate scheduler, MME, TPC and eDMA image set | Numerical qualification of the eight-expert group and full output head from private captures |
+
+[DFusion](dfusion.md) can adapt the matching drafter or learn a seed on
+each of these three Direct generation families. It uses the existing
+device owner and requires no NIC firmware. The [BF16 batch paths](dfusion.md#learn-on-parallel-lanes)
+can teach a seed at K=0. Reopen it on one lane to validate and deploy it.
 
 V5 does not yet run the whole model. The SDK at `85e73a57` bounds the program
 owner's shared region to 256 MiB. The Direct token plan needs over 65 GiB.
@@ -462,13 +468,18 @@ gaudium --no-comm-layer --nic-firmware "$NIC" --mme-firmware "$WAVE_MME" \
   --q4-direct-g2r1 reports --q4-direct-plan token --q4-direct-nic "$PROFILE"
 ```
 
-The selected ID needs the BF16 Qwen4-35B-A3B checkpoint, one lane and
-4096 positions. Keep vision, steering and weight patches off. The example
-runs one target row per decode step. To serve [DFlash2](measurements/qwen4-direct-dflash2/README.md)
+The example uses the BF16 Qwen4-35B-A3B checkpoint, one text lane and
+4096 positions. Keep steering and weight patches off. It runs one
+target row per decode step. To serve [DFlash2](measurements/qwen4-direct-dflash2/README.md)
 on this ID, add `--draft-model "q4-direct=$DRAFT"`, where `DRAFT` is the
 matching BF16 DFlash2 checkpoint. To offer both paths, give the second
 model its own ID and repeat the per-ID options and `--q4-direct-model`.
 Only the ID with the draft checkpoint uses DFlash2.
+
+With DFlash2 or a DFusion seed, this ID also supports
+`--model-vision q4-direct=host` and larger contexts in multiples of 4096.
+Check the [memory plan](measurements/dfusion/direct.md#startup-and-checkpoint-compatibility)
+before selecting the maximum.
 
 * Greedy and sampled requests can preview drafts with `gaudium_ghost`. The verifier
   chooses 1, 3 or 7 proposals per step. The worker commits only the
@@ -481,8 +492,8 @@ Only the ID with the draft checkpoint uses DFlash2.
 * Penalties, grammars, forced tokens and log probabilities use K=0.
   Set `gaudium_method` to `"0"` to disable speculation explicitly.
   A DFlash2 ID uses [batched prefill](measurements/qwen4-direct-prompt/README.md)
-  even at K=0. The largest prompt pass covers 64 rows. Shorter tails
-  use smaller passes when that costs less. Prefix reuse is disabled for
+  even at K=0. The available prompt widths depend on the context plan.
+  Prefix reuse is disabled for
   that ID because its drafter has an additional context ring.
 * Radar and probes are optional. A probe file for this ID overrides the
   default. Check the stream as above with `--model q4-direct`. Turning off

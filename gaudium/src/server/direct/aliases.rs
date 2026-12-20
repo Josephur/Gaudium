@@ -19,7 +19,7 @@ pub struct DirectAliases<'a> {
 pub(in crate::server) enum Route {
     DSpine {
         h6: PathBuf,
-        profile: PathBuf,
+        profile: Option<PathBuf>,
         bytes: u64,
         images: bool,
     },
@@ -30,7 +30,7 @@ pub(in crate::server) enum Route {
     Qwen4 {
         dflash: bool,
         h6: PathBuf,
-        profile: PathBuf,
+        profile: Option<PathBuf>,
         bytes: u64,
     },
     Q4Batch {
@@ -91,7 +91,7 @@ impl Route {
                     }
                     let lease = grant.map(|g| (g.owner.as_str(), g.dir.as_path()));
                     crate::engine::qwen4::direct::worker::start_dspine(
-                        cfg, h6, profile, lease, *images,
+                        cfg, h6, profile.as_deref(), lease, *images,
                     )
                 }
                 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -113,7 +113,7 @@ impl Route {
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 {
                     let lease = grant.map(|g| (g.owner.as_str(), g.dir.as_path()));
-                    crate::engine::qwen4::direct::worker::start(cfg, h6, profile, lease)
+                    crate::engine::qwen4::direct::worker::start(cfg, h6, profile.as_deref(), lease)
                 }
                 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
                 {
@@ -125,7 +125,9 @@ impl Route {
                 let _ = grant;
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 {
-                    crate::engine::qwen3::direct::batch_worker::start(cfg, h6)
+                    crate::engine::qwen3::direct::batch_worker::start_with_grant(
+                        cfg, h6, grant.map(|g| (g.owner.as_str(), g.dir.as_path())),
+                    )
                 }
                 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
                 {
@@ -137,7 +139,9 @@ impl Route {
                 let _ = grant;
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 {
-                    crate::engine::qwen4::direct::batch_worker::start(cfg, h6)
+                    crate::engine::qwen4::direct::batch_worker::start_with_grant(
+                        cfg, h6, grant.map(|g| (g.owner.as_str(), g.dir.as_path())),
+                    )
                 }
                 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
                 {
@@ -150,7 +154,9 @@ impl Route {
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 {
                     crate::engine::muse_glimmer::direct::descriptor(cfg)?;
-                    crate::engine::muse_glimmer::direct::worker::start(cfg, h6)
+                    crate::engine::muse_glimmer::direct::worker::start_with_grant(
+                        cfg, h6, grant.map(|g| (g.owner.as_str(), g.dir.as_path())),
+                    )
                 }
                 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
                 {
@@ -169,22 +175,11 @@ fn selected<'a>(models: impl Iterator<Item = &'a str>, requested: &[String]) -> 
     select_families(models, &[], requested, &[])
 }
 
-#[cfg(test)]
 fn select_families<'a>(
     models: impl Iterator<Item = &'a str>,
     q3: &[String],
     q4: &[String],
     mg: &[String],
-) -> Result<(), String> {
-    select_families_with(models, q3, q4, mg, false)
-}
-
-fn select_families_with<'a>(
-    models: impl Iterator<Item = &'a str>,
-    q3: &[String],
-    q4: &[String],
-    mg: &[String],
-    allow_standalone_q4: bool,
 ) -> Result<(), String> {
     let mut available = BTreeSet::new();
     for id in models {
@@ -200,13 +195,8 @@ fn select_families_with<'a>(
             }
         }
     }
-    if seen.is_empty()
-        || (!allow_standalone_q4 && q3.is_empty() && mg.is_empty() && seen.len() >= available.len())
-    {
-        return Err(
-            "--q4-direct-model needs a distinct Direct alias alongside at least one Wave model"
-                .into(),
-        );
+    if seen.is_empty() {
+        return Err("select at least one Direct alias".into());
     }
     Ok(())
 }
@@ -221,16 +211,20 @@ fn configure_dflash(cfg: &mut Qwen3Config) {
 fn validate_options(cfg: &Qwen3Config) -> Result<(), String> {
     use crate::engine::lm_head::LmHeadPrecision;
     use crate::verified::{IkMoeForm, KvDtype};
-    if cfg.max_ctx != KV_CHUNK
+    use crate::engine::qwen3::spec::SpecMethod;
+    if !(KV_CHUNK..=1_048_576).contains(&cfg.max_ctx)
+        || !cfg.max_ctx.is_multiple_of(KV_CHUNK)
         || cfg.lanes != 1
         || !matches!(cfg.precision, WeightPrecision::Bf16 | WeightPrecision::Auto)
-        || cfg.spec.as_ref().is_some_and(|s| {
-            !matches!(
-                s.method,
-                crate::engine::qwen3::spec::SpecMethod::DFlash2 { .. }
-            ) || !s.draft_k.is_empty()
-        })
-        || cfg.vision_max_patches != 0
+        || match &cfg.spec {
+            None => cfg.max_ctx != KV_CHUNK || cfg.vision_max_patches != 0,
+            Some(s) => match s.method {
+                SpecMethod::DFlash2 { .. } => !s.draft_k.is_empty(),
+                SpecMethod::DFusion => !matches!(s.draft_k.as_slice(), [] | [1 | 3 | 7]),
+                _ => true,
+            },
+        }
+        || (cfg.vision_max_patches > 0 && cfg.vision_device != crate::verified::VisDevice::VisHost)
         || cfg.audio_max_tokens != 0
         || cfg.embed_mode
         || cfg.weight_patch.is_some()
@@ -246,7 +240,7 @@ fn validate_options(cfg: &Qwen3Config) -> Result<(), String> {
         || cfg.moe_cache_host_mb != 0
         || !matches!(cfg.moe_form, IkMoeForm::IkMoeAuto | IkMoeForm::IkMoeRouted)
     {
-        return Err("Direct Qwen4 needs BF16 text, context 4096, one lane, K=0 or adaptive DFlash2, no vision, weight patches, steering or expert cache".into());
+        return Err("Direct Qwen4 needs one BF16 lane, no patches, steering or expert cache. Host images and contexts beyond 4096 require DFlash2 or a DFusion seed".into());
     }
     Ok(())
 }
@@ -271,16 +265,16 @@ pub fn run_alias_server(
 
 // Resolve the host tower before registration so metadata, memory planning,
 // tokenization and worker startup all see the same alias-specific settings.
-fn host_tower(own: &mut super::super::ModelRunOptions, enabled: bool) -> Result<(), String> {
+fn host_tower(own: &mut super::super::ModelRunOptions, enabled: bool, seed: bool) -> Result<(), String> {
     use crate::verified::VisDevice::{VisCard, VisHost};
-    if own.draft_model.is_none()
+    if (!seed && own.draft_model.is_none())
         || own.own_mtp
         || own.ple_tier.is_some()
         || own.pooling.is_some()
         || own.embed_batch.is_some()
         || own.vision_device == Some(VisCard)
     {
-        return Err("needs a DSpine drafter and host or disabled vision".into());
+        return Err("needs a matching drafter or DFusion seed and host or disabled vision".into());
     }
     if own.vision_patches != Some(0) && (enabled || own.vision_patches.is_some()) {
         own.vision_device = Some(VisHost);
@@ -322,21 +316,48 @@ pub fn run_routed_server(
     reader: Option<&str>,
     schedule: Option<&str>,
 ) -> Result<(), String> {
-    let all_q4_batched = q4.as_ref().is_some_and(|a| {
-        a.ids.iter().all(|id| {
-            let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
-            let par = own.and_then(|o| o.parallel).unwrap_or(cfg.parallel);
-            let ctx = own.and_then(|o| o.max_ctx).unwrap_or(cfg.max_ctx);
-            par > 1 || ctx > KV_CHUNK
-        })
-    });
-    select_families_with(
+    use crate::model_spec::ModelFamily;
+    select_families(
         cfg.models.iter().map(|m| m.id.as_str()),
         q3.as_ref().map_or(&[], |a| a.ids),
         q4.as_ref().map_or(&[], |a| a.ids),
         mg.as_ref().map_or(&[], |a| a.ids),
-        all_q4_batched,
     )?;
+    // Resolve the direct owner before reading the drafter or vision plan.
+    // A seed may be the only option supplied for a model.
+    for (aliases, family) in [
+        (q3.as_ref(), ModelFamily::Qwen35Dense),
+        (q4.as_ref(), ModelFamily::Qwen4Moe),
+        (mg.as_ref(), ModelFamily::MuseGlimmer),
+    ] {
+        let Some(aliases) = aliases else { continue };
+        if aliases.profile.as_ref().is_some_and(|p| !p.is_absolute() || !p.is_dir()) {
+            return Err("Direct NIC profile must be an absolute directory".into());
+        }
+        for id in aliases.ids {
+            let selected = super::super::fusion::selected(&cfg, id);
+            let i = cfg.per_model.iter().position(|(key, _)| key == id).unwrap_or_else(|| {
+                cfg.per_model.push((id.clone(), Default::default()));
+                cfg.per_model.len() - 1
+            });
+            let own = &mut cfg.per_model[i].1;
+            own.direct_family = Some(family);
+            if own.parallel.unwrap_or(cfg.parallel) == 1 {
+                if selected || own.draft_model.is_some() {
+                    host_tower(own, cfg.vision, selected).map_err(|e| format!("Direct alias {id} {e}"))?;
+                }
+            } else if selected {
+                if own.draft_model.is_some() || own.own_mtp || own.vision_patches.is_some_and(|n| n > 0)
+                    || own.vision_device.is_some()
+                {
+                    return Err(format!("Direct alias {id} uses text-only K=0 lane training. Use --parallel 1 for a drafter or vision"));
+                }
+                // The batch owner cannot encode images. Do not advertise an
+                // implicit tower even when other aliases serve vision.
+                own.vision_patches = Some(0);
+            }
+        }
+    }
     if cfg
         .card_queue
         .as_ref()
@@ -404,14 +425,10 @@ pub fn run_routed_server(
                     continue;
                 }
                 need_dspine_preflight = true;
-                let profile = profile
-                    .as_ref()
-                    .filter(|p| p.is_absolute() && p.is_dir())
-                    .ok_or("--q3-direct-model (1-lane DSpine) needs an absolute --q3-direct-nic profile directory")?
-                    .clone();
+                let profile = profile.clone();
                 let own = cfg
                     .per_model
-                    .iter_mut()
+                    .iter()
                     .find(|(k, _)| k == id)
                     .map(|(_, o)| o)
                     .ok_or_else(|| format!("Direct alias {id} needs --draft-model {id}=<path>"))?;
@@ -422,12 +439,14 @@ pub fn run_routed_server(
                         "Direct alias {id} requires context 4096 or 262144 and one lane"
                     ));
                 }
-                host_tower(own, cfg.vision).map_err(|e| format!("Direct alias {id} {e}"))?;
+                if own.draft_model.is_none() && !super::super::fusion::selected(&cfg, id) {
+                    return Err(format!("Direct alias {id} needs a DSpine model or a DFusion checkpoint"));
+                }
                 let ctx = served_max_ctx(&cfg, id, &entry.dir);
                 let (mut qcfg, _) = engine_config_of(&cfg, id, &entry.dir, ctx);
                 configure_dspine(&mut qcfg);
                 validate_dspine(&qcfg).map_err(|e| format!("Direct alias {id}: {e}"))?;
-                let bytes = crate::engine::qwen3::direct::serving_bytes(&qcfg, true)
+                let bytes = crate::engine::qwen3::direct::serving_bytes(&qcfg, profile.is_some())
                     .map_err(|e| format!("Direct alias {id}: {e}"))?;
                 let images = qcfg.vision_max_patches > 0;
                 routes.insert(
@@ -460,7 +479,9 @@ pub fn run_routed_server(
                 let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
                 let par = own.and_then(|o| o.parallel).unwrap_or(cfg.parallel);
                 let req_ctx = own.and_then(|o| o.max_ctx).unwrap_or(cfg.max_ctx);
-                if par > 1 || req_ctx > KV_CHUNK {
+                let fusion = super::super::fusion::selected(&cfg, id);
+                let requested = fusion || own.is_some_and(|o| o.draft_model.is_some());
+                if par > 1 || (req_ctx > KV_CHUNK && !requested) {
                     if par == 0
                         || par > 64
                         || !(KV_CHUNK..=1_048_576).contains(&req_ctx)
@@ -495,28 +516,28 @@ pub fn run_routed_server(
                     continue;
                 }
                 need_single_preflight = true;
+                // These settings are shared by all Qwen4 aliases. Choosing
+                // another learner must not change the Qwen4 launch policy.
+                let reader = reader.or(cfg.dfusion.as_ref().map(|_| "reports"));
+                let schedule = schedule.or(cfg.dfusion.as_ref().map(|_| "token"));
                 if reader != Some("reports") || schedule != Some("token") {
                     return Err(
                         "--q4-direct-model (1-lane) needs --q4-direct-g2r1 reports --q4-direct-plan token"
                             .into(),
                     );
                 }
-                let profile = profile
-                    .as_ref()
-                    .filter(|p| p.is_absolute() && p.is_dir())
-                    .ok_or("--q4-direct-model (1-lane) needs an absolute --q4-direct-nic profile directory")?
-                    .clone();
+                let profile = profile.clone();
                 let options = direct::Options::parse(reader, schedule)?;
-                if req_ctx != KV_CHUNK
+                if !(KV_CHUNK..=1_048_576).contains(&req_ctx) || !req_ctx.is_multiple_of(KV_CHUNK)
                     || own.is_some_and(|o| {
                         o.own_mtp
                             || o.ple_tier.is_some()
-                            || o.vision_device.is_some()
+                            || (o.vision_device.is_some() && !requested)
                             || o.pooling.is_some()
                             || o.embed_batch.is_some()
                     })
                 {
-                    return Err(format!("Direct alias {id} requires context 4096, one lane, no MTP, vision or embedding options"));
+                    return Err(format!("Direct alias {id} requires one lane at multiples of 4096 up to 1048576, no MTP or embeddings and host vision only with a verifier"));
                 }
                 let ctx = served_max_ctx(&cfg, id, &entry.dir);
                 let mut spec = crate::engine::model_spec(&entry.dir)?;
@@ -526,15 +547,14 @@ pub fn run_routed_server(
                 let (mut qcfg, _) = engine_config_of(&cfg, id, &entry.dir, ctx);
                 validate_options(&qcfg).map_err(|e| format!("Direct alias {id}: {e}"))?;
                 spec.moe_routed = true;
-                let requested = own.is_some_and(|o| o.draft_model.is_some());
                 if requested != qcfg.spec.is_some() {
-                    return Err(format!("Direct alias {id} requires an explicit matching DFlash2 profile for speculation"));
+                    return Err(format!("Direct alias {id} has inconsistent Direct verifier settings"));
                 }
                 let bytes = if requested {
                     configure_dflash(&mut qcfg);
-                    options.dflash_bytes(&spec, &qcfg)?
+                    options.dflash_bytes(&spec, &qcfg, profile.is_some())?
                 } else {
-                    options.serving_bytes(&spec, 0, qcfg.probes_file.as_deref(), true)?
+                    options.serving_bytes(&spec, 0, qcfg.probes_file.as_deref(), profile.is_some())?
                 };
                 routes.insert(
                     id.clone(),
@@ -569,14 +589,14 @@ pub fn run_routed_server(
                 let req_ctx = own.and_then(|o| o.max_ctx).unwrap_or(cfg.max_ctx);
                 let bad_common = own.is_some_and(|o| {
                     o.own_mtp
-                        || o.draft_model.is_some()
+                        || (par > 1 && o.draft_model.is_some())
                         || o.ple_tier.is_some()
                         || o.vision_device.is_some_and(|d| d != crate::verified::VisDevice::VisHost)
                         || o.pooling.is_some()
                         || o.embed_batch.is_some()
                 });
                 if par == 0 || par > 64 || bad_common {
-                    return Err(format!("Direct alias {id} requires 1..=64 lanes and no draft/MTP/embedding options"));
+                    return Err(format!("Direct alias {id} requires 1..=64 lanes, an optional single-lane assistant, no MTP or embedding options"));
                 }
                 if par == 1 && req_ctx > 1_048_576 {
                     return Err(format!("Direct alias {id} requires context at most 1048576 for 1 lane"));
@@ -592,7 +612,7 @@ pub fn run_routed_server(
                     crate::engine::muse_glimmer::direct::batch::serving_bytes_batch(par as u32, ctx as u32)
                         .map_err(|e| format!("Direct alias {id}: {e}"))?
                 } else {
-                    crate::engine::muse_glimmer::direct::serving_bytes()
+                    crate::engine::muse_glimmer::direct::serving_bytes_for(&qcfg)?
                 };
                 routes.insert(id.clone(), Route::Glimmer { h6: h6.clone(), bytes });
             }
@@ -618,7 +638,7 @@ mod tests {
         assert!(check(&[]).is_err());
         assert!(check(&["q4", "q4", "q4-direct"]).is_err());
         assert!(check(&["Q4"]).is_err());
-        assert!(check(&["q4", "q4-fp8", "q4-direct"]).is_err());
+        assert!(check(&["q4", "q4-fp8", "q4-direct"]).is_ok());
         assert!(selected(["a", "a"].into_iter(), &["a".into()]).is_err());
     }
 
@@ -630,7 +650,7 @@ mod tests {
             Route::Qwen4 {
                 dflash: false,
                 h6: "unused-h6".into(),
-                profile: "unused-profile".into(),
+                profile: Some("unused-profile".into()),
                 bytes: 1,
             },
         )]));
@@ -670,7 +690,7 @@ mod tests {
         let q4 = Route::Qwen4 {
             dflash: false,
             h6: "h".into(),
-            profile: "nic".into(),
+            profile: Some("nic".into()),
             bytes: 16,
         };
         q4.configure(&mut c);
@@ -678,7 +698,7 @@ mod tests {
         let q4 = Route::Qwen4 {
             dflash: true,
             h6: "h".into(),
-            profile: "nic".into(),
+            profile: Some("nic".into()),
             bytes: 16,
         };
         c.spec = Some(SpecConfig {
@@ -718,20 +738,20 @@ mod tests {
         use super::super::super::ModelRunOptions;
         use crate::verified::VisDevice::{VisCard, VisHost};
         let mut own = ModelRunOptions::default();
-        assert!(host_tower(&mut own, true).is_err());
+        assert!(host_tower(&mut own, true, false).is_err());
         own.draft_model = Some("draft".into());
-        host_tower(&mut own, false).unwrap();
+        host_tower(&mut own, false, false).unwrap();
         assert!(own.vision_device.is_none());
-        host_tower(&mut own, true).unwrap();
+        host_tower(&mut own, true, false).unwrap();
         assert!(own.vision_device == Some(VisHost));
         own.vision_patches = Some(2048);
-        host_tower(&mut own, false).unwrap();
+        host_tower(&mut own, false, false).unwrap();
         assert_eq!(own.vision_patches, Some(2048));
         own.vision_device = Some(VisCard);
-        assert!(host_tower(&mut own, true).is_err());
+        assert!(host_tower(&mut own, true, false).is_err());
         own.vision_patches = Some(0);
         own.vision_device = None;
-        host_tower(&mut own, true).unwrap();
+        host_tower(&mut own, true, false).unwrap();
         assert!(own.vision_device.is_none());
         assert_eq!(own.vision_patches, Some(0));
     }
@@ -754,12 +774,12 @@ mod tests {
         let q4 = Route::Qwen4 {
             dflash: false,
             h6: "h6".into(),
-            profile: "q4".into(),
+            profile: Some("q4".into()),
             bytes: 9,
         };
         let q3 = Route::DSpine {
             h6: "h6".into(),
-            profile: "q3".into(),
+            profile: Some("q3".into()),
             bytes: 11,
             images: true,
         };

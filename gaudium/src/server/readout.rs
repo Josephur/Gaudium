@@ -44,6 +44,7 @@ impl DrafterFacts {
     pub fn desc_name(&self) -> Option<&'static str> {
         match self.kind.as_str() {
             "dspine" => Some("dspine"),
+            "dfusion" => Some("dfusion"),
             "dflash2" => Some("dflash2"),
             "mtp" | "mtp-tree" => Some("mtp"),
             _ => None,

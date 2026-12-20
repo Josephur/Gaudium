@@ -331,3 +331,174 @@ fn attention_planes_keep_their_one_row_shape() {
         }
     }
 }
+
+fn long(chunks: u64) -> Vec<RowsPlan> {
+    WIDTHS
+        .iter()
+        .map(|&rows| RowsPlan::build_ctx(&spec_35b(), rows, chunks * KV_CHUNK).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_context_is_whole_chunks_and_one_chunk_is_the_original_plan() {
+    let spec = spec_35b();
+    for ctx in [0, 1, 4095, 4097, 6144, MAX_CTX + KV_CHUNK, u64::MAX] {
+        assert!(RowsPlan::build_ctx(&spec, 1, ctx).is_err(), "{ctx}");
+    }
+    assert!(RowsPlan::build_ctx(&spec, 3, 2 * KV_CHUNK).is_err());
+    for rows in [1, 64] {
+        let a = RowsPlan::build(&spec, rows).unwrap();
+        let b = RowsPlan::build_ctx(&spec, rows, KV_CHUNK).unwrap();
+        assert_eq!((a.max_ctx, b.max_ctx, b.batched), (KV_CHUNK, KV_CHUNK, false));
+        assert_eq!(a.layout, b.layout);
+        assert_eq!(
+            (a.scratch_bytes, a.sequence_bytes, a.peak_bytes, a.gather_bytes),
+            (b.scratch_bytes, b.sequence_bytes, b.peak_bytes, b.gather_bytes)
+        );
+        assert_eq!((&a.sizes, &a.plain, &a.activations), (&b.sizes, &b.plain, &b.activations));
+        assert_eq!((&a.attention, &a.dense, &a.shapes), (&b.attention, &b.dense, &b.shapes));
+    }
+}
+
+#[test]
+fn a_long_context_grows_only_the_caches_the_tables_and_the_block_scores() {
+    let base = RowsPlan::build(&spec_35b(), 1).unwrap();
+    let slabs: Vec<_> = plans().iter().map(|p| p.scratch_bytes).collect();
+    for chunks in [2, 33, 256] {
+        let ctx = chunks * KV_CHUNK;
+        let plans = long(chunks);
+        let l = &plans[0].layout;
+        // Per attention layer: K and V of two heads, an indexer key per
+        // token and one per four-token block.
+        let layer = 2 * (256 * KV_CHUNK * 2 * chunks * 2) + 128 * ctx * 2 + 128 * (ctx / 4) * 2;
+        assert_eq!(l.kv, 10 * layer);
+        // Both rotary tables hold every position.
+        assert_eq!(l.weights, base.layout.weights + 2 * 128 * (ctx - KV_CHUNK) * 4);
+        assert_eq!(
+            (l.recurrent, l.step_io),
+            (base.layout.recurrent, base.layout.step_io)
+        );
+        assert_eq!(l.bytes(), l.weights + l.kv + l.recurrent + l.step_io);
+        eprintln!(
+            "context {ctx}: model {} weights {} kv {} recurrent {} step {} slab {:?} leveled {:?}",
+            l.bytes(),
+            l.weights,
+            l.kv,
+            l.recurrent,
+            l.step_io,
+            plans.iter().map(|p| p.scratch_bytes).collect::<Vec<_>>(),
+            plans.iter().map(|p| p.peak_bytes).collect::<Vec<_>>(),
+        );
+        for (p, slab) in plans.iter().zip(&slabs) {
+            let rows = p.rows;
+            assert_eq!((p.max_ctx, &p.layout), (ctx, l));
+            assert_eq!(p.layout.pairs(), 30 * 5 + 1);
+            assert_eq!(
+                (
+                    p.attention.len(),
+                    p.dense.iter().filter(|d| d.sequence).count(),
+                    p.gather_bytes
+                ),
+                (30, 142, 44_564_480 * rows)
+            );
+            // Ten layers of FP32 scores of four heads, their sums, and one
+            // selection word per 32 tokens and per 32 blocks, for each row.
+            let grown = p.scratch_bytes - slab;
+            let scores = 10 * rows * (ctx - KV_CHUNK) * 5;
+            assert!(grown >= scores && grown <= scores * 21 / 20, "T{rows} {grown}");
+            // The graph keeps one node per kernel and layer at every context.
+            let nodes = p.graph.node_io_views();
+            for guid in [
+                "gaudium_attn_prep",
+                "gaudium_qsa_prep",
+                "gaudium_qsa_score",
+                "gaudium_qsa_select",
+                "gaudium_qsa_gather",
+            ] {
+                assert_eq!(nodes.iter().filter(|n| n.guid == guid).count(), 10, "{guid}");
+            }
+            let b = bind(p);
+            for (name, bytes) in [
+                ("rope_c", 128 * ctx * 4),
+                ("rope_s", 128 * ctx * 4),
+                ("L3_kcache", 256 * KV_CHUNK * 2 * chunks * 2),
+                ("L39_vcache", 256 * KV_CHUNK * 2 * chunks * 2),
+                ("L3_ikcache", 128 * ctx * 2),
+                ("L3_ibcache", 128 * (ctx / 4) * 2),
+            ] {
+                assert_eq!(b.tensor(name, false).unwrap().bytes(), bytes, "{name}");
+                assert_eq!(b.tensor(name, false), b.tensor(name, true), "{name}");
+            }
+            // The plain row binds the first chunk of the same regions.
+            assert_eq!(
+                b.plain("L3_kcache", false).unwrap().address(),
+                b.tensor("L3_kcache", false).unwrap().address()
+            );
+            for name in p.attention.keys().filter(|n| n.ends_with("_qsa_dot")) {
+                let [a, key, c] = &p.attention[name].operands;
+                let [a, key, c] = [a, key, c].map(|t| b.tensor(t, false).unwrap());
+                let panels = b.attention(name).unwrap();
+                // One tile per 64 score rows and 4096 blocks, in lists of at most 64.
+                let tiles = (4 * rows).div_ceil(64) * (ctx / 4).div_ceil(4096);
+                assert_eq!(
+                    panels.iter().map(|g| u64::from(g.tile_count())).sum::<u64>(),
+                    tiles
+                );
+                assert_eq!(panels.len() as u64, tiles.div_ceil(64), "T{rows}");
+                let mut at = [a.address(), c.address()];
+                for g in &panels {
+                    assert!(g.tile_count() <= LIST_TILES);
+                    let [m, k, n] = g.dimensions().map(u64::from);
+                    assert_eq!((k, n), (128, ctx / 4));
+                    assert_eq!(
+                        g.matrix_spans(),
+                        [
+                            (at[0], m * k * 2),
+                            (key.address(), key.bytes()),
+                            (at[1], m * n * 4)
+                        ]
+                    );
+                    at = [at[0] + m * k * 2, at[1] + m * n * 4];
+                }
+                // The panels cover every score row exactly once.
+                assert_eq!(at, [a.address() + a.bytes(), c.address() + c.bytes()]);
+            }
+        }
+    }
+}
+
+// At the longest context the model alone takes 92.9 GiB of the card's 95 GiB.
+// An owner of at most eight rows per step returns 2.3 GiB of gather planes.
+#[test]
+fn a_narrow_owner_reserves_narrow_gather_planes() {
+    let spec = spec_35b();
+    let wide = RowsPlan::build_ctx(&spec, 8, MAX_CTX).unwrap();
+    let [one, eight] =
+        [1, 8].map(|rows| RowsPlan::build_ctx_capped(&spec, rows, MAX_CTX, 8).unwrap());
+    assert_eq!(one.layout, eight.layout);
+    assert_ne!(wide.layout, eight.layout);
+    assert_eq!(
+        (eight.scratch_bytes, eight.gather_bytes, &eight.activations),
+        (wide.scratch_bytes, wide.gather_bytes, &wide.activations)
+    );
+    let planes = |p: &RowsPlan| p.layout.bytes() - p.layout.gather_offset;
+    assert_eq!((planes(&wide), planes(&eight)), (44_564_480 * RING, 44_564_480 * 8));
+    assert_eq!(wide.layout.bytes() - eight.layout.bytes(), 44_564_480 * (RING - 8));
+    assert_eq!(wide.layout.gather_offset, eight.layout.gather_offset);
+    assert_eq!(
+        (wide.layout.bytes(), eight.layout.bytes(), eight.scratch_bytes),
+        (99_765_554_048, 97_269_943_168, 752_612_608)
+    );
+    // The eight-row slab and the model fit the card with 3.7 GiB to spare.
+    assert!(eight.layout.bytes() + eight.scratch_bytes < (95 << 30) - (3 << 30));
+    for (rows, widest) in [(32, 8), (64, 32), (8, 3), (8, 16), (2, 1)] {
+        assert!(RowsPlan::build_ctx_capped(&spec, rows, MAX_CTX, widest).is_err());
+    }
+    let b = bind(&eight);
+    let model = hbm().subspan(0, eight.layout.bytes()).unwrap();
+    for name in ["L3_kg", "L39_vg"] {
+        let plane = b.tensor(name, false).unwrap();
+        assert!(model.contains(plane));
+        assert!(plane.address() >= model.address() + eight.layout.gather_offset);
+    }
+}

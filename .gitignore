@@ -49,6 +49,11 @@ dist/
 *.habana_recipe
 
 # --- Live runtime state, locks, logs & benchmark scratch ---
+*.dfusion
+*.dfusion.lock
+*.dfusion.tmp.*
+*.dfusion-head
+*.dfusion-head.tmp.*
 .cardlock/
 .logs/
 .serve/

@@ -1,7 +1,7 @@
 //! Pinned Direct contracts of the drafter's own TPC programs (`gaudium_df_*`,
 //! `gaudium_ds_*`) for Qwen4-35B-A3B-Dflash2: one lane, a block of 8 rows
-//! (7 drafts), 2, 4 or 8 verify rows and 4096 context positions, with
-//! linear context caches or rings of 2432 rows.
+//! (7 drafts), 2, 4 or 8 verify rows, plus 32 or 64 prompt rows. The
+//! 4096-position linear cache and 2432-row rings have separate contracts.
 //!
 //! A node gets a program only when two readings of it agree:
 //! - [`glue`] derives the object, the scalar words and the index space from
@@ -16,10 +16,10 @@
 //!
 //! A descriptor cannot check data. The step owner keeps these for every
 //! launch (the reach test replays them against the kernel sources):
-//! - `cursor` and `cursor_out` are in `0..=4096`. With linear caches
+//! - `cursor` and `cursor_out` are in `0..=lmax`. With linear caches
 //!   `cursor + rows <= 4096`: the context pass stores every verified row.
 //! - `sp_depth[t] < 256`, so `cursor + sp_depth[t]` stays inside the
-//!   rotation tables of `4096 + 256` rows.
+//!   rotation tables of `lmax + 256` rows.
 //! - `a_out < rows`: the anchor is `tokens[0, a_out]`.
 //! - `df_nofix` holds `{-1, -1}` (linear: no slot move) or `{floor, -1}`
 //!   (rings). A zeroed pair would admit slot 0 as a context key.
@@ -50,8 +50,12 @@ use g2cf_exec::{
 
 type Result<T> = std::result::Result<T, String>;
 
-/// Context positions of the pinned shapes.
+/// Context allocation unit and extent of the linear-only programs.
 const POSITIONS: u64 = 4096;
+fn valid_limit(lmax: u64) -> bool {
+    (POSITIONS..=1_048_576).contains(&lmax) && lmax.is_multiple_of(POSITIONS)
+}
+
 /// TPC cores one launch may partition its index space over.
 const CORES: u32 = 24;
 
@@ -130,7 +134,16 @@ impl Pinned {
         (self, validate)
     }
 
-    // TODO(rusty-bends-overhaul): A pinned program accepts only its exact dense views, scalar words and partition.
+    // The two ring-path programs read a pair of FP32 rotation tables.
+    // All other axes, operands, grids, objects and scalar words stay fixed.
+    fn rotary(&self) -> Option<usize> {
+        if self.file == ATTN_PREP.0 { Some(5) }
+        else if self.file == CTX_RING.0 { Some(3) }
+        else { None }
+    }
+
+    // TODO(rusty-bends-overhaul): the SDK sees two equally long, dense rotary
+    // views including the entire depth guard. The graph checks the exact limit.
     fn check(
         &self,
         args: &[Tensor],
@@ -140,7 +153,21 @@ impl Pinned {
         if args.len() != self.operands.len() || scalars != self.scalars || *space != self.space {
             return Err(PacketError::Job);
         }
-        for ((arg, op), dims) in args.iter().zip(self.operands).zip(self.dims) {
+        let rotary = self.rotary();
+        let extent = if let Some(first) = rotary {
+            let bytes = args[first].buffer.bytes();
+            let rows = bytes / (128 * 4);
+            if !bytes.is_multiple_of(128 * 4) || !valid_limit(rows.saturating_sub(256))
+                || bytes != args[first + 1].buffer.bytes()
+            {
+                return Err(PacketError::Job);
+            }
+            [128, rows as u32]
+        } else {
+            [0, 0]
+        };
+        for (i, ((arg, op), dims)) in args.iter().zip(self.operands).zip(self.dims).enumerate() {
+            let dims = if rotary.is_some_and(|first| (first..=first+1).contains(&i)) { &extent[..] } else { *dims };
             let (Input(element) | Output(element)) = *op;
             let elements: u64 = dims.iter().copied().map(u64::from).product();
             if !arg.buffer.address().is_multiple_of(CACHE_LINE)
@@ -559,7 +586,7 @@ fn select(k: &Kernel, read: &Glue, rows: u64) -> Result<(Pinned, ValidateArgs)> 
 }
 
 // TODO(rusty-bends-overhaul): A program is returned only when the node, its glue reading and the pinned launch agree in object, scalars, index space and every operand.
-fn agree(k: &Kernel, read: &Glue, pinned: &Pinned) -> Result<()> {
+fn agree(k: &Kernel, read: &Glue, pinned: &Pinned, lmax: u64) -> Result<()> {
     let s = pinned.space;
     let whole = s.base == [0; 5]
         && s.first_tpc == 0
@@ -592,7 +619,9 @@ fn agree(k: &Kernel, read: &Glue, pinned: &Pinned) -> Result<()> {
             "has another operand count than its pinned program",
         ));
     }
-    for (((input, t), op), dims) in have.zip(pinned.operands).zip(pinned.dims) {
+    let extent = [128, (lmax + 256) as u32];
+    for (i, (((input, t), op), dims)) in have.zip(pinned.operands).zip(pinned.dims).enumerate() {
+        let dims = if pinned.rotary().is_some_and(|first| (first..=first+1).contains(&i)) { &extent[..] } else { *dims };
         let element = match t.element {
             Kind::Bf16 => Bf16,
             Kind::F32 => F32,
@@ -637,18 +666,20 @@ pub(in crate::engine::qwen4::direct) fn contract(
     if !is_custom(&kernel.guid) {
         return Ok(None);
     }
-    if !WIDTHS.contains(&geometry.rows) || geometry.lmax != POSITIONS {
+    if !WIDTHS.contains(&geometry.rows) || !valid_limit(geometry.lmax)
+        || (geometry.lmax != POSITIONS && matches!(kernel.guid.as_str(), "gaudium_df_ctx" | "gaudium_ds_softmax"))
+    {
         return Err(refuse(
             kernel,
             format!(
-                "is pinned for 2, 4 or 8 verify rows at {POSITIONS} positions, not {} at {}",
+                "has unsupported Direct geometry {} at {}",
                 geometry.rows, geometry.lmax
             ),
         ));
     }
     let read = glue(kernel)?;
     let (pinned, validate) = select(kernel, &read, geometry.rows)?;
-    agree(kernel, &read, &pinned)?;
+    agree(kernel, &read, &pinned, geometry.lmax)?;
     Ok(Some(Program {
         file: pinned.file,
         spec: KernelSpec {

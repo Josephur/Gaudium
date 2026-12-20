@@ -5,6 +5,8 @@
 //! Wave never sees the child's image overrides. The worker cannot open HTTP.
 mod delivery;
 mod dspine;
+mod fusion;
+pub(super) use crate::vision::preprocess::checked_direct_image as checked_image;
 mod link;
 pub(crate) use dspine::{preflight_dspine, start_dspine};
 mod owner;
@@ -38,10 +40,10 @@ use std::{
 pub(crate) use owner::Remote;
 pub use owner::{serve_dspine_worker, serve_worker};
 type Teardown = Arc<Mutex<Option<String>>>;
-const VERSION: u64 = u64::from_le_bytes(*b"G4OWNER7");
+const VERSION: u64 = u64::from_le_bytes(*b"G4OWNER9");
 const H6: &str = "/proc/self/fd/1";
 
-fn command(profile: &Path) -> Command {
+fn command(profile: Option<&Path>) -> Command {
     // Executing this inode keeps both ends on the same protocol version.
     // Only explicit child settings and loader/runtime prerequisites cross.
     let mut command = Command::new("/proc/self/exe");
@@ -110,10 +112,21 @@ fn command(profile: &Path) -> Command {
             command.env(key, value);
         }
     }
-    command
-        .env("HABANA_SHIM_DISABLE", "1")
-        .env("SCAL_CFG_OVERRIDE_PATH", profile.join("config.json"))
-        .env("HABANA_SCAL_BIN_PATH", profile.join("images"));
+    command.env("HABANA_SHIM_DISABLE", "1");
+    if let Some(profile) = profile {
+        command
+            .env("SCAL_CFG_OVERRIDE_PATH", profile.join("config.json"))
+            .env("HABANA_SCAL_BIN_PATH", profile.join("images"));
+    } else {
+        // Standalone Direct deployments use the same pinned SDK inputs as
+        // --generate. The opener verifies the SCAL patch and firmware before
+        // device acquisition. A Qwen3 stock deployment takes no private images.
+        for key in ["SCAL_CFG_OVERRIDE_PATH", "HABANA_SCAL_BIN_PATH"] {
+            if let Some(path) = std::env::var_os(key) {
+                command.env(key, path);
+            }
+        }
+    }
     command
 }
 
@@ -142,7 +155,7 @@ pub(crate) fn preflight(h6: &Path, profile: &Path) -> Result<(), String> {
     coefficients(h6)?;
     super::nic_profile::check_reports(profile).map_err(|e| e.to_string())?;
     // SDK preflight loads SCAL libraries. Keep even this check out of Wave.
-    let status = command(profile)
+    let status = command(Some(profile))
         .args(["--q4-nic-profile", "preflight"])
         .arg(profile)
         .stdin(Stdio::null())
@@ -158,7 +171,7 @@ pub(crate) fn preflight(h6: &Path, profile: &Path) -> Result<(), String> {
 pub(crate) fn start(
     cfg: &EngineConfig,
     h6: &Path,
-    profile: &Path,
+    profile: Option<&Path>,
     lease: Option<(&str, &Path)>,
 ) -> Result<Box<dyn GenEngine>, String> {
     use crate::engine::{insight::direct::DirectPlan, mem_report::MemReport};
@@ -175,11 +188,14 @@ pub(crate) fn start(
         1,
         cfg.probes_file.as_deref(),
     )?;
+    if plan.is_some() && profile.is_none() {
+        return Err("Direct NIC observations require --q4-direct-nic".into());
+    }
     let options = Options::parse(Some("reports"), Some("token"))?;
     let (mem_report, client): (MemReport, Option<dspine::Client>) = match &cfg.spec {
         Some(_) => {
             let (draft, report) = decode::dflash_plan(options, cfg, &spec, plan.as_ref())?;
-            (report, Some(dspine::Client::dflash(&draft)))
+            (report, Some(dspine::Client::qwen4(cfg, draft)?))
         }
         None => (options.serving_plan(&spec, 0, plan.as_ref())?, None),
     };
@@ -199,7 +215,7 @@ fn spawn(
     cfg: &EngineConfig,
     spec: ModelSpec,
     h6: &Path,
-    profile: &Path,
+    profile: Option<&Path>,
     lease: Option<(&str, &Path)>,
     taps: (bool, bool),
     ds: Option<dspine::Client>,
@@ -217,16 +233,13 @@ fn spawn(
     // coefficient file. This supports the launcher's anonymous H6 memfd
     // without copying it to disk. All diagnostics go to the service stderr.
     let mut cmd = command(profile);
+    if q3 && profile.is_none() {
+        crate::engine::direct_owner::stock_environment(&mut cmd)?;
+    }
     cmd.arg(entry)
         .stdin(Stdio::from(OwnedFd::from(socket)))
         .stdout(Stdio::from(coefficients(h6)?));
-    if let Some((owner, dir)) = lease {
-        if owner.is_empty() || !dir.is_absolute() {
-            return Err("invalid Direct queue grant".into());
-        }
-        cmd.env("GAUDI_CARD_OWNER", owner)
-            .env("GAUDI_CARDLOCK_DIR", dir);
-    }
+    crate::engine::direct_owner::configure(&mut cmd, lease)?;
     link.tag(if lease.is_some() { OPEN_QUEUED } else { OPEN })
         .and_then(|_| link.send(VERSION))
         .map_err(|e| e.to_string())?;
@@ -247,7 +260,8 @@ fn spawn(
     let init = (|| -> io::Result<Result<(), String>> {
         w.path(&cfg.model_dir)?;
         w.path(&cfg.kernels_dir)?;
-        w.path(profile)?;
+        w.tag(profile.is_some() as u8)?;
+        if let Some(path) = profile { w.path(path)?; }
         w.tag(cfg.verbose as u8)?;
         w.tag(options::get().observatory as u8)?;
         w.tag(radar as u8)?;

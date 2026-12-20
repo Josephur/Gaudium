@@ -5,7 +5,7 @@
 // --drafter dflash, "DFlash2" for dflash2 and for an engine that does not say). One model per page: the app sets it from the hello.
 let DF_NAME = 'DFlash2';
 export function setDfName(name) { DF_NAME = name || 'DFlash2'; }
-export function familyName(fam) { return fam === 'df' ? DF_NAME : fam === 'ds' ? 'DSpine' : 'MTP'; }
+export function familyName(fam) { return fam === 'fusion' ? 'DFusion' : fam === 'df' ? DF_NAME : fam === 'ds' ? 'DSpine' : 'MTP'; }
 
 // Speculative method labels (the engine's run labels, docs/server.md 7.4) -> what a person recognises, and the drafter family
 // that colours a step: 'df' = DFlash or DFlash2 (familyName), 'ds' = DSpine, 'mtp' = MTP (chain, adaptive or tree). `auto` starts on
@@ -19,6 +19,10 @@ export function methodInfo(label) {
   const base = m.split('@')[0];
   if (!base) return { label: 'engine default', family: 'mtp', base: '' };
   if (/^(?:df|ds)?0p?$/.test(base)) return { label: PLAIN_DECODE, short: 'plain decode', family: base.startsWith('df') ? 'df' : base.startsWith('ds') ? 'ds' : 'mtp', plain: true, maxTok: 1, base };
+  if (/^dfusion:\d+$/.test(base)) {
+    const k = Number(base.slice(8));
+    return { label: 'DFusion seed · K=' + k, short: 'DFusion', family: 'fusion', maxTok: k + 1, base };
+  }
   if (base === 'auto') return { label: 'auto (DFlash2 → MTP tree)', short: 'auto', family: 'df', auto: true, maxTok: 8, base };
   if (/^ds-a/.test(base)) { const t = /\+L(\d+)/.exec(base); return { label: t ? `DSpine adaptive + ${t[1]} leaves` : 'DSpine adaptive', short: 'DSpine', family: 'ds', maxTok: 16, base }; }
   if (/^ds\d/.test(base)) { const k = parseInt(base.slice(2), 10), t = /\+L(\d+)/.exec(base); return { label: `DSpine K=${k}${t ? ` + ${t[1]} leaves` : ''}`, short: 'DSpine', family: 'ds', maxTok: k + 1, base }; }

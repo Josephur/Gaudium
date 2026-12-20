@@ -570,6 +570,12 @@ pub(super) fn handle_embeddings(state: &Arc<AppState>, req: &HttpRequest, stream
         done: tx,
     };
 
+    // Embeddings use their own queue, but have the same priority over
+    // background learning as chat. Do not send any input to the learner.
+    let _foreground = state.dfusion.as_ref().map(|(_, f)| {
+        let _slot = state.slot.lock().unwrap();
+        f.foreground()
+    });
     if state.embeds.submit(idx, job) {
         let st = Arc::clone(state);
         if let Err(e) = std::thread::Builder::new()

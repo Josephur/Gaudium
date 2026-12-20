@@ -146,16 +146,7 @@ fn read_open(w: &mut Link) -> io::Result<Option<u32>> {
     if kind == OPEN {
         return Ok(None);
     }
-    // Pin the actual spawning process, in the same PID namespace as the
-    // queue command. Never use the worker PID or an inherited owner name.
-    let status = std::fs::read_to_string("/proc/self/status")?;
-    let parent = status
-        .lines()
-        .find_map(|s| s.strip_prefix("PPid:"))
-        .and_then(|p| p.trim().parse::<u32>().ok())
-        .filter(|&p| p > 0)
-        .ok_or_else(|| bad("Direct queue parent is unavailable"))?;
-    Ok(Some(parent))
+    crate::engine::direct_owner::queue_parent().map(Some)
 }
 
 fn run(ds: bool) -> io::Result<()> {
@@ -164,7 +155,7 @@ fn run(ds: bool) -> io::Result<()> {
     let queue_member = read_open(&mut w)?;
     let model = w.recv_path()?;
     let kernels = w.recv_path()?;
-    let profile = w.recv_path()?;
+    let profile = w.flag()?.then(|| w.recv_path()).transpose()?;
     let verbose = w.flag()?;
     let observatory = w.flag()?;
     let radar = w.flag()?;
@@ -201,19 +192,13 @@ fn run(ds: bool) -> io::Result<()> {
         crate::engine::qwen3::direct::load_with_transport(
             &cfg,
             Path::new(H6),
-            Some(&profile),
+            profile.as_deref(),
             images,
             Some(remote.clone()),
         )
     } else {
         if kind == Some(dspine::Kind::DFlash2) {
-            use crate::engine::qwen3::spec::{SpecConfig, SpecMethod};
-            cfg.spec = Some(SpecConfig {
-                method: SpecMethod::DFlash2 {
-                    draft_model: remote.link()?.recv_path()?,
-                },
-                draft_k: vec![],
-            });
+            fusion::configure(&mut *remote.link()?, &mut cfg)?;
         }
         let options = Options::parse(Some("reports"), Some("token")).map_err(|e| bad(&e))?;
         decode::load_with_transport(
@@ -222,7 +207,7 @@ fn run(ds: bool) -> io::Result<()> {
             None,
             options,
             None,
-            Some(&profile),
+            profile.as_deref(),
             Some(remote.clone()),
         )
     };

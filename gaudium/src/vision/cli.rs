@@ -196,6 +196,7 @@ fn timing_line(tag: &str, r: &GenReport) -> String {
 /// tokens as `REPEAT<n> TOKENS:` / `AFTER TOKENS:` lines.
 pub fn run_extra_requests(
     engine: &mut dyn GenEngine,
+    dfusion: Option<&crate::dfusion::Runtime>,
     images: Option<&[PreparedImage]>,
     audio: &[crate::audio::ClipFeatures],
     prompt_ids: &[i32],
@@ -215,7 +216,10 @@ pub fn run_extra_requests(
             engine.set_request_images(imgs.to_vec())?;
         }
         engine.set_request_audio(audio.to_vec())?;
-        let r = engine.generate_cancellable(prompt_ids, params, Some(cancel), &mut |_| {})?;
+        let request = crate::dfusion::Request::new(None, images.is_some() || !audio.is_empty());
+        let r = crate::dfusion::generate_request(
+            dfusion, engine, prompt_ids, params, request, Some(cancel), &mut |_| {},
+        )?;
         eprintln!("REPEAT{run} TOKENS: {:?}", r.generated_tokens);
         eprintln!("{}", timing_line(&format!("repeat {run}"), &r));
         if let Some(v) = engine.last_vision_report() {
@@ -227,7 +231,7 @@ pub fn run_extra_requests(
             if cancel.load(Ordering::Relaxed) {
                 return Ok(());
             }
-            let r = engine.generate_cancellable(ids, p, Some(cancel), &mut |_| {})?;
+            let r = crate::dfusion::generate(dfusion, engine, ids, p, None, Some(cancel), &mut |_| {})?;
             eprintln!("AFTER TOKENS: {:?}", r.generated_tokens);
             let tag = match k {
                 0 => "text after image".to_string(),

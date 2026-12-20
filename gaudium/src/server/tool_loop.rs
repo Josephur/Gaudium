@@ -59,6 +59,8 @@ impl ToolOutput {
 
 /// What the rounds of one reply share (`run_chat` takes it for each round).
 pub(super) struct Rounds {
+    /// The client authorized collection once for this entire reply.
+    fusion_admission: Option<u64>,
     /// The reply's id: the one in its `message_start` (or its message), which every round goes by
     /// and the client cancels by.
     pub id: String,
@@ -291,6 +293,7 @@ pub(super) fn run_messages(
     mut t: Translated,
     before: Vec<String>,
     stream: &mut Conn,
+    fusion_admission: Option<u64>,
 ) {
     let api = Api::Messages {
         show_thinking: t.show_thinking,
@@ -304,7 +307,7 @@ pub(super) fn run_messages(
         Ok(true) => {}
         Ok(false) => {
             lead(&mut t);
-            run_chat(state, &t.chat, stream, api, t.ignored, None);
+            run_chat(state, &t.chat, stream, api, t.ignored, fusion_admission, None);
             return;
         }
         Err(e) => {
@@ -329,6 +332,7 @@ pub(super) fn run_messages(
         id: id.clone(),
     };
     let mut rounds = Rounds {
+        fusion_admission,
         id,
         cancel: Arc::clone(&cancel),
         sink: None,
@@ -451,6 +455,7 @@ fn run_loop(
             stream,
             api,
             ignored.clone(),
+            rounds.fusion_admission,
             Some(&mut rounds),
         );
         let Some(end) = rounds.end.take() else {

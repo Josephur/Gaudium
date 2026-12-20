@@ -105,6 +105,8 @@ const FIELDS: &[Field] = &[
     applied("coupled"),
     applied("draft_trunc"),
     applied("gaudium_method"),
+    applied(super::fusion::ENABLE_FIELD),
+    applied(super::fusion::CATEGORY_FIELD),
     applied("gaudium_a2ui"),
     applied("gaudium_return_tokens"),
     applied("gaudium_loop_guard"),
@@ -649,6 +651,7 @@ pub fn translate(
             chat.push((k, v.clone()));
         }
     }
+    super::fusion::forward_controls(body, &mut chat);
     // the chat path names its reply with the response id
     chat.push(("gaudium_response_id", s(id)));
     head.input = JsonValue::Array(items).dump();

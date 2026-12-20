@@ -226,7 +226,7 @@ impl Taps {
             .iter()
             .position(|&width| width == t as u64)
             .ok_or("unsupported DFlash2 readout width")?;
-        if n == 0 || n > t || pos.checked_add(t).is_none_or(|x| x > KV_CHUNK as usize) {
+        if n == 0 || n > t || pos.checked_add(t).is_none_or(|x| x > s.pairs[0].plan.max_ctx as usize) {
             return Err("bad DFlash2 readout prefix".into());
         }
         s.lease.verify()?;
