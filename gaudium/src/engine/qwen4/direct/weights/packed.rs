@@ -140,7 +140,7 @@ pub(in super::super) fn upload(
     let ext = ExtPacker::new(store, spec, Default::default(), None);
     let mut packer = Qwen4Packer::new(store, spec);
     packer.base.ext = Some(&ext);
-    let (cos, sin) = packer.build_rope_tables(KV_CHUNK as usize);
+    let (cos, sin) = packer.build_rope_tables(plan.max_ctx as usize);
     let mut tmp = vec![0u8; CHUNK];
     let mut names: Vec<_> = plan.layout.weights_iter().map(|p| p.0).collect();
     names.sort_unstable_by_key(|name| split_layer(name).map(|(l, _)| l));

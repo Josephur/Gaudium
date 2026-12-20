@@ -55,6 +55,10 @@ pub enum ImageProcessor {
     /// embedder of the unified form); otherwise one row per patch (y, x, channel) in pooling
     /// order, for the tower.
     Gemma4 { merged: bool },
+    /// Glimmer resize (aspect-kept grid of `patch * merge` cells under a merged-token cap),
+    /// patch rows in raster order laid out temporal, channel, y, x, normalised with the
+    /// checkpoint's own mean/std (the Muse Glimmer family, `engine::muse_glimmer::vision`).
+    Glimmer,
 }
 
 /// Vision tower geometry, special token IDs and image-processor settings of one checkpoint.
@@ -232,6 +236,12 @@ impl VisionSpec {
                 proc.as_deref(),
                 tok.as_deref(),
             );
+        }
+        if cfg.contains("\"model_type\": \"muse_glimmer\"") {
+            let spec = crate::model_spec::ModelSpec::from_config_file(dir.join("config.json"))
+                .map_err(|e| format!("config.json: {e}"))?;
+            return crate::engine::muse_glimmer::vision::vision_spec(&spec)
+                .ok_or_else(|| "config.json has no Muse Glimmer vision_config".to_string());
         }
         let mut s = Self::from_json(&cfg, pre.as_deref())?;
         if s.video_token_id >= 0 {

@@ -61,7 +61,10 @@ fn every_lane_engine_reports_its_requests_launches() {
         if code.contains("steps: false") {
             problems.push(format!("{name}: starts a lane request with `steps: false`"));
         }
-        if started && code.contains(".generate_cancellable(") && !code.contains("generate_in_lane(")
+        if started
+            && code.contains(".generate_cancellable(")
+            && !code.contains("generate_in_lane(")
+            && !code.contains("serve_lanes_serially(self, feed)")
         {
             problems.push(format!(
                 "{name}: runs a lane request with generate_cancellable outside generate_in_lane"

@@ -1,0 +1,455 @@
+//! Strict MME GEMM planner for Muse Glimmer 1.5 30B (BF16 weights in [N, K] checkpoint layout).
+//! Only accepts Muse Glimmer's verified dense and attention matrix shapes.
+use super::{
+    Error, Result, HEAD_DIM, HIDDEN, INTER, KV_CHUNK, N_KV_HEADS, PF_SWA_M_ATTN, PREFILL_ROWS,
+    PV_CHUNK, Q_DIM, SWA_RING, VOCAB_PAD,
+};
+use g2cf_exec::{
+    arena::{Span, CACHE_LINE},
+    packets::dag::Operation,
+};
+use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix, Gemm};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Format {
+    /// Dense BF16 projection with checkpoint weight B stored in `[N, K]`.
+    Bf16Nk,
+    /// DFlash2 drafter dense projection (same MME form, drafter shapes).
+    DraftNk,
+    /// Attention `Q @ K^T` -> F32 scores (`BLayout::Nk`).
+    Scores,
+    /// Attention `P @ V` -> BF16 context (`BLayout::Kn`).
+    Values,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Dense {
+    pub(super) kind: Format,
+    pub(super) m: u32,
+    pub(super) k: u32,
+    pub(super) n: u32,
+    pub(super) batches: u32,
+}
+
+fn size(x: u32, y: u32, elem: u32) -> Result<u64> {
+    u64::from(x)
+        .checked_mul(u64::from(y))
+        .and_then(|r| r.checked_mul(u64::from(elem)))
+        .ok_or_else(|| Error::from("Muse Glimmer projection extent overflow"))
+}
+
+fn bf(b: Span, pitch: u32) -> Bf16Matrix {
+    Bf16Matrix::new(b.address(), b.bytes(), pitch)
+}
+
+impl Dense {
+    pub(super) const fn bf16_nk(m: u32, k: u32, n: u32) -> Self {
+        Self {
+            kind: Format::Bf16Nk,
+            m,
+            k,
+            n,
+            batches: 1,
+        }
+    }
+
+    /// DFlash2 drafter dense projection (checkpoint `[N, K]` layout).
+    pub(super) const fn draft_nk(m: u32, k: u32, n: u32) -> Self {
+        Self {
+            kind: Format::DraftNk,
+            m,
+            k,
+            n,
+            batches: 1,
+        }
+    }
+
+    /// Drafter attention scores (`Q @ K^T` -> F32), 8 KV-head batches.
+    pub(super) const fn dg_attn_scores(m: u32, kv_len: u32) -> Self {
+        Self {
+            kind: Format::Scores,
+            m,
+            k: HEAD_DIM,
+            n: kv_len,
+            batches: super::DG_KV_HEADS,
+        }
+    }
+
+    /// Drafter attention values (`P @ V` -> BF16), 8 KV-head batches.
+    pub(super) const fn dg_attn_values(m: u32, kv_len: u32) -> Self {
+        Self {
+            kind: Format::Values,
+            m,
+            k: kv_len,
+            n: HEAD_DIM,
+            batches: super::DG_KV_HEADS,
+        }
+    }
+
+    pub(super) const fn attn_scores(m: u32, kv_len: u32) -> Self {
+        Self {
+            kind: Format::Scores,
+            m,
+            k: HEAD_DIM,
+            n: kv_len,
+            batches: N_KV_HEADS,
+        }
+    }
+
+    pub(super) const fn attn_values(m: u32, kv_len: u32) -> Self {
+        Self {
+            kind: Format::Values,
+            m,
+            k: kv_len,
+            n: HEAD_DIM,
+            batches: N_KV_HEADS,
+        }
+    }
+
+    fn validate_shape(self) -> Result<()> {
+        match self.kind {
+            Format::Bf16Nk => {
+                if self.batches != 1 || (!(1..=16).contains(&self.m) && self.m != PREFILL_ROWS) {
+                    return Err(format!("unsupported Muse Glimmer Bf16Nk shape {self:?}").into());
+                }
+                let ok = matches!(
+                    (self.k, self.n),
+                    (HIDDEN, Q_DIM)          // q_proj, gate_proj: [4096, 6656]
+                        | (HIDDEN, 512)      // kv_proj (packed k+v): [512, 6656]
+                        | (Q_DIM, HIDDEN)    // o_proj: [6656, 4096]
+                        | (HIDDEN, INTER)    // mlp.gate_proj, mlp.up_proj: [19968, 6656]
+                        | (INTER, HIDDEN)    // mlp.down_proj: [6656, 19968]
+                        | (HIDDEN, VOCAB_PAD) // lm_head (padded 202048 -> 202240): [202240, 6656]
+                );
+                if !ok {
+                    return Err(
+                        format!("unqualified Muse Glimmer dense matrix shape {self:?}").into(),
+                    );
+                }
+            }
+            Format::DraftNk => {
+                if self.batches != 1 || (!(1..=16).contains(&self.m) && self.m != PREFILL_ROWS) {
+                    return Err(format!("unsupported DFlash2 draft shape {self:?}").into());
+                }
+                let ok = matches!(
+                    (self.k, self.n),
+                    (super::DG_FC_IN, HIDDEN)     // fc: [6656, 33280]
+                        | (HIDDEN, super::DG_Q_DIM)   // q_proj: [4096, 6656]
+                        | (HIDDEN, super::DG_KV_DIM)  // k_proj, v_proj: [1024, 6656]
+                        | (super::DG_Q_DIM, HIDDEN)   // o_proj: [6656, 4096]
+                        | (HIDDEN, INTER)             // mlp.gate/up: [19968, 6656]
+                        | (INTER, HIDDEN)             // mlp.down: [6656, 19968]
+                        | (HIDDEN, super::DG_KP)      // conv kernel_projection: [1664, 6656]
+                        | (HIDDEN, VOCAB_PAD)         // shared lm_head readout
+                );
+                if !ok {
+                    return Err(format!("unqualified DFlash2 draft matrix shape {self:?}").into());
+                }
+            }
+            Format::Scores => {
+                if (self.batches != N_KV_HEADS && self.batches != super::DG_KV_HEADS)
+                    || self.k != HEAD_DIM
+                    || (self.n != KV_CHUNK && self.n != SWA_RING)
+                    || self.m == 0
+                    || !self.m.is_multiple_of(16)
+                    || self.m > PF_SWA_M_ATTN
+                {
+                    return Err(format!("unqualified Muse Glimmer Scores shape {self:?}").into());
+                }
+            }
+            Format::Values => {
+                if (self.batches != N_KV_HEADS && self.batches != super::DG_KV_HEADS)
+                    || (self.k != PV_CHUNK && self.k != SWA_RING)
+                    || self.n != HEAD_DIM
+                    || self.m == 0
+                    || !self.m.is_multiple_of(16)
+                    || self.m > PF_SWA_M_ATTN
+                {
+                    return Err(format!("unqualified Muse Glimmer Values shape {self:?}").into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn bytes(self) -> Result<[u64; 3]> {
+        self.validate_shape()?;
+        let c = match self.kind {
+            Format::Scores => size(self.m, self.n, 4)?,
+            Format::Values | Format::Bf16Nk | Format::DraftNk => size(self.m, self.n, 2)?,
+        };
+        Ok([size(self.m, self.k, 2)?, size(self.k, self.n, 2)?, c])
+    }
+
+    pub(super) fn products(self, buffers: [Span; 3]) -> Result<Vec<Operation>> {
+        let bytes = self.bytes()?;
+        for (idx, b) in buffers.iter().enumerate() {
+            if !b.address().is_multiple_of(CACHE_LINE)
+                || b.bytes() != bytes[idx] * u64::from(self.batches)
+                || buffers[..idx].iter().any(|v| v.overlaps(*b))
+            {
+                return Err(format!(
+                    "invalid Muse Glimmer operand {idx} for {self:?} at {buffers:?}"
+                )
+                .into());
+            }
+        }
+        let mut out = Vec::with_capacity(self.batches as usize);
+        for i in 0..self.batches {
+            let part = |j: usize| buffers[j].subspan(u64::from(i) * bytes[j], bytes[j]);
+            let [a, b, c] = [part(0)?, part(1)?, part(2)?];
+            match self.kind {
+                Format::Bf16Nk | Format::DraftNk => {
+                    let long = (self.k > 8192 || self.n.is_multiple_of(512))
+                        && (4096..=32768).contains(&self.k)
+                        && self.k.is_multiple_of(128);
+                    let g = if long {
+                        if self.m == PREFILL_ROWS {
+                            let panel = Gemm::bf16_panel_nk(
+                                self.m,
+                                self.k,
+                                self.n,
+                                bf(a, self.k),
+                                bf(b, self.k),
+                                bf(c, self.n),
+                            )?;
+                            let width = self.n.clamp(512, 32768);
+                            panel.with_panel_walk(PREFILL_ROWS, width, false).unwrap_or(panel)
+                        } else {
+                            let g = Gemm::bf16_long_nk(
+                                self.m,
+                                self.k,
+                                self.n,
+                                bf(a, self.k),
+                                bf(b, self.k),
+                                bf(c, self.n),
+                            )?;
+                            g.with_repeated_nk(32768).unwrap_or(g)
+                        }
+                    } else {
+                        Gemm::bf16(
+                            self.m,
+                            self.k,
+                            self.n,
+                            bf(a, self.k),
+                            bf(b, self.n),
+                            bf(c, self.n),
+                        )?
+                    };
+                    if g.tile_count() > 64 {
+                        return Err(format!(
+                            "Muse Glimmer GEMM {self:?} exceeded 64 tiles ({})",
+                            g.tile_count()
+                        )
+                        .into());
+                    }
+                    out.push(Operation::Gemm(g));
+                }
+                Format::Scores => {
+                    let g = Fp32Gemm::new(
+                        self.m,
+                        self.k,
+                        self.n,
+                        BLayout::Nk,
+                        bf(a, self.k),
+                        bf(b, self.k),
+                        Fp32Matrix::new(c.address(), c.bytes(), self.n),
+                    )?;
+                    let g = g.with_row_loop().or_else(|| g.with_tall_rows()).unwrap_or(g);
+                    out.push(Operation::Fp32(g));
+                }
+                Format::Values => {
+                    // Both SWA_RING (2560) and PV_CHUNK (8192) fit in a single MME BF16 GEMM.
+                    let g = Gemm::bf16(
+                        self.m,
+                        self.k,
+                        self.n,
+                        Bf16Matrix::new(a.address(), a.bytes(), self.k),
+                        Bf16Matrix::new(b.address(), b.bytes(), self.n),
+                        Bf16Matrix::new(c.address(), c.bytes(), self.n),
+                    )?;
+                    out.push(Operation::Gemm(g));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+pub(super) fn fc_products(
+    taps_cat: Span,
+    fc_slabs: Span,
+    partials: [Span; 5],
+) -> Result<Vec<Operation>> {
+    fc_products_rows(16, taps_cat, fc_slabs, partials)
+}
+
+pub(super) fn fc_products_rows(
+    m: u32,
+    taps_cat: Span,
+    fc_slabs: Span,
+    partials: [Span; 5],
+) -> Result<Vec<Operation>> {
+    let (k, n) = (HIDDEN, HIDDEN);
+    let a_slab = u64::from(m) * u64::from(k) * 2;
+    let b_slab = u64::from(n) * u64::from(k) * 2;
+    let c_slab = u64::from(m) * u64::from(n) * 2;
+    for s in [taps_cat, fc_slabs].into_iter().chain(partials) {
+        if !s.address().is_multiple_of(CACHE_LINE) {
+            return Err("fc operand is not cache-line aligned".into());
+        }
+    }
+    if taps_cat.bytes() != 5 * a_slab
+        || fc_slabs.bytes() != 5 * b_slab
+        || partials.iter().any(|c| c.bytes() != c_slab)
+    {
+        return Err("fc operand byte size mismatch".into());
+    }
+    let mut out = Vec::with_capacity(5);
+    for (i, c) in partials.into_iter().enumerate() {
+        let a_i = taps_cat.subspan(i as u64 * a_slab, a_slab)?;
+        let b_i = fc_slabs.subspan(i as u64 * b_slab, b_slab)?;
+        let g = if m == PREFILL_ROWS {
+            let panel = Gemm::bf16_panel_nk(m, k, n, bf(a_i, k), bf(b_i, k), bf(c, n))?;
+            panel.with_panel_walk(m, n, false).unwrap_or(panel)
+        } else {
+            let g = Gemm::bf16_long_nk(m, k, n, bf(a_i, k), bf(b_i, k), bf(c, n))?;
+            g.with_repeated_nk(32768).unwrap_or(g)
+        };
+        if g.tile_count() > 64 {
+            return Err("fc GEMM exceeded 64 tiles".into());
+        }
+        out.push(Operation::Gemm(g));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use g2cf_exec::arena::Arena;
+
+    fn reserve(d: Dense) -> [Span; 3] {
+        let mut ar = Arena::hbm(0x1001_6000_8000_0000, 8 << 30).unwrap();
+        d.bytes()
+            .unwrap()
+            .map(|v| ar.persistent(v * u64::from(d.batches), CACHE_LINE).unwrap())
+    }
+
+    #[test]
+    fn all_muse_glimmer_shapes_build_valid_mme_descriptors() {
+        for (k, n) in [
+            (HIDDEN, Q_DIM),
+            (HIDDEN, 512),
+            (Q_DIM, HIDDEN),
+            (HIDDEN, INTER),
+            (INTER, HIDDEN),
+            (HIDDEN, VOCAB_PAD),
+        ] {
+            let d = Dense::bf16_nk(1, k, n);
+            let spans = reserve(d);
+            let ops = d.products(spans).unwrap_or_else(|e| panic!("{d:?}: {e}"));
+            assert_eq!(ops.len(), 1);
+            let Operation::Gemm(g) = ops[0] else {
+                panic!("expected BF16 GEMM");
+            };
+            assert_eq!(g.dimensions(), [1, k, n]);
+            assert_eq!(g.b_layout(), BLayout::Nk);
+        }
+
+        let sc = Dense::attn_scores(16, KV_CHUNK);
+        let sc_ops = sc.products(reserve(sc)).unwrap();
+        assert_eq!(sc_ops.len(), 2);
+        assert!(sc_ops.iter().all(|o| matches!(o, Operation::Fp32(_))));
+
+        let pv = Dense::attn_values(16, PV_CHUNK);
+        let pv_ops = pv.products(reserve(pv)).unwrap();
+        assert_eq!(pv_ops.len(), N_KV_HEADS as usize);
+        assert!(pv_ops.iter().all(|o| matches!(o, Operation::Gemm(_))));
+
+        // Reject non-Muse-Glimmer shapes (e.g. Qwen's 5120x17408).
+        let bad = Dense::bf16_nk(1, 5120, 17408);
+        assert!(bad.bytes().is_err());
+    }
+
+    #[test]
+    fn block_and_draft_shapes_build_valid_mme_descriptors() {
+        for (k, n) in [
+            (HIDDEN, Q_DIM),
+            (HIDDEN, 512),
+            (Q_DIM, HIDDEN),
+            (HIDDEN, INTER),
+            (INTER, HIDDEN),
+            (HIDDEN, VOCAB_PAD),
+        ] {
+            let d = Dense::bf16_nk(16, k, n);
+            let ops = d.products(reserve(d)).unwrap_or_else(|e| panic!("{d:?}: {e}"));
+            assert_eq!(ops.len(), 1);
+        }
+        let sc_swa = Dense::attn_scores(256, SWA_RING);
+        assert_eq!(sc_swa.products(reserve(sc_swa)).unwrap().len(), 2);
+        let pv_swa = Dense::attn_values(256, SWA_RING);
+        assert_eq!(pv_swa.products(reserve(pv_swa)).unwrap().len(), 2);
+        let sc = Dense::attn_scores(256, KV_CHUNK);
+        assert_eq!(sc.products(reserve(sc)).unwrap().len(), 2);
+        let pv = Dense::attn_values(256, PV_CHUNK);
+        assert_eq!(pv.products(reserve(pv)).unwrap().len(), 2);
+        for (k, n) in [
+            (HIDDEN, super::super::DG_Q_DIM),
+            (HIDDEN, super::super::DG_KV_DIM),
+            (super::super::DG_Q_DIM, HIDDEN),
+            (HIDDEN, INTER),
+            (INTER, HIDDEN),
+            (HIDDEN, super::super::DG_KP),
+        ] {
+            let d = Dense::draft_nk(16, k, n);
+            let ops = d.products(reserve(d)).unwrap_or_else(|e| panic!("{d:?}: {e}"));
+            assert_eq!(ops.len(), 1);
+        }
+        let dsc = Dense::dg_attn_scores(64, SWA_RING);
+        assert_eq!(dsc.products(reserve(dsc)).unwrap().len(), 8);
+        let dpv = Dense::dg_attn_values(64, SWA_RING);
+        assert_eq!(dpv.products(reserve(dpv)).unwrap().len(), 8);
+        assert!(Dense::bf16_nk(16, super::super::DG_FC_IN, HIDDEN).bytes().is_err());
+        assert!(Dense::draft_nk(16, HIDDEN, 512).bytes().is_err());
+        let mut ar = Arena::hbm(0x1001_6000_8000_0000, 8 << 30).unwrap();
+        let a = ar
+            .persistent(u64::from(super::super::DG_FC_IN) * 16 * 2, CACHE_LINE)
+            .unwrap();
+        let b = ar
+            .persistent(u64::from(super::super::DG_FC_IN) * u64::from(HIDDEN) * 2, CACHE_LINE)
+            .unwrap();
+        let mut partials = Vec::new();
+        for _ in 0..5 {
+            partials.push(ar.persistent(u64::from(HIDDEN) * 16 * 2, CACHE_LINE).unwrap());
+        }
+        let ops = fc_products(a, b, partials.try_into().unwrap()).unwrap();
+        assert_eq!(ops.len(), 5);
+        assert!(ops.iter().all(|o| matches!(o, Operation::Gemm(_))));
+    }
+
+    #[test]
+    fn probe_chunk_tile_counts() {
+        let sc = Dense::attn_scores(256, KV_CHUNK);
+        let mut sc_tiles = 0;
+        for op in &sc.products(reserve(sc)).unwrap() {
+            if let Operation::Fp32(g) = op {
+                sc_tiles += g.tile_count();
+            }
+        }
+        let pv = Dense::attn_values(256, PV_CHUNK);
+        let mut pv_tiles = 0;
+        for op in &pv.products(reserve(pv)).unwrap() {
+            if let Operation::Gemm(g) = op {
+                pv_tiles += g.tile_count();
+            }
+        }
+        // One pair = 2 * 16K chunks = 2 * (sc_tiles + 2*pv_tiles + 2 TPC ops); must stay well below 128.
+        let pair_dispatches = 2 * (sc_tiles + 2 * pv_tiles + 2);
+        eprintln!("16K chunk tiles: sc={sc_tiles} pv_half={pv_tiles} pair_dispatches={pair_dispatches}");
+        assert!(
+            pair_dispatches < 120,
+            "pair dispatches {pair_dispatches} (sc={sc_tiles}, pv_half={pv_tiles}) too close to 128"
+        );
+    }
+}

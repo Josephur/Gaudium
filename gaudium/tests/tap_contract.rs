@@ -18,10 +18,10 @@ use std::path::Path;
 
 use gaudium::core::kv_cache::KvDtype;
 use gaudium::engine::insight::{self, Unit, PENDING};
-use gaudium::engine::{gemma4, inkling2, qwen3, qwen4};
+use gaudium::engine::{gemma4, inkling2, muse_glimmer, qwen3, qwen4};
 use gaudium::model_spec::{ModelFamily, ModelSpec};
 
-const ALL: [ModelFamily; 8] = [
+const ALL: [ModelFamily; 9] = [
     ModelFamily::Qwen3,
     ModelFamily::Qwen3Moe,
     ModelFamily::Qwen35Dense,
@@ -30,6 +30,7 @@ const ALL: [ModelFamily; 8] = [
     ModelFamily::Gemma4,
     ModelFamily::Gemma4Assistant,
     ModelFamily::Inkling2,
+    ModelFamily::MuseGlimmer,
 ];
 
 fn spec(json: &str) -> ModelSpec {
@@ -254,6 +255,13 @@ fn every_model_family_describes_its_step_taps_or_is_pending() {
                 assert!(insight::pending(family).is_none());
             }
             ModelFamily::Inkling2 => assert_described_inkling2("Inkling2", &inkling2_mini_spec()),
+            ModelFamily::MuseGlimmer => {
+                let s = spec(
+                    r#"{"architectures":["MuseGlimmerForConditionalGeneration"],"model_type":"muse_glimmer","text_config":{"model_type":"muse_glimmer_text","hidden_size":6656,"intermediate_size":19968,"vocab_size":202048,"num_hidden_layers":4,"num_attention_heads":32,"num_key_value_heads":2,"head_dim":128,"sliding_window":2048,"max_position_embeddings":1048576,"layer_types":["sliding_attention","sliding_attention","sliding_attention","full_attention"],"layer_rope_theta":[500000.0,500000.0,500000.0,0],"qk_scale_factor":3.87,"output_multiplier":0.19611613513818404,"final_logit_softcapping":20.0,"tie_word_embeddings":false}}"#,
+                );
+                let tm = muse_glimmer::tap_model(&s).expect("Muse Glimmer tap model");
+                assert_models("MuseGlimmer", family, &s, &[tm]);
+            }
         }
     }
     // the pending list names each family once and nothing that is described
@@ -270,6 +278,7 @@ fn pending_module(family: ModelFamily) -> &'static str {
         ModelFamily::Qwen4Moe => "qwen4",
         ModelFamily::Gemma4 | ModelFamily::Gemma4Assistant => "gemma4",
         ModelFamily::Inkling2 => "inkling2",
+        ModelFamily::MuseGlimmer => "muse_glimmer",
         ModelFamily::Qwen3 | ModelFamily::Qwen3Moe | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe => {
             "qwen3"
         }
@@ -359,6 +368,30 @@ fn every_live_engine_runs_the_shared_taps_or_is_pending() {
             assert!(
                 src.contains("nic::options::untapped_reason"),
                 "live engine `{module}` ({}) has no decode taps and must reject NIC tap flags via nic::options::untapped_reason",
+                src_path.display()
+            );
+            continue;
+        }
+        if module == "muse_glimmer/direct/worker" {
+            let owner = fs::read_to_string(engine_dir.join("muse_glimmer/direct/engine.rs"))
+                .expect("Direct Muse Glimmer owner");
+            assert!(src.contains("super::descriptor(cfg)?"));
+            assert!(owner.contains("nic::options::untapped_reason("));
+            continue;
+        }
+        if matches!(
+            module.as_str(),
+            "qwen3/direct/batch_worker" | "qwen4/direct/batch_worker"
+        ) {
+            assert!(src.contains("nic::options::untapped_reason("));
+            continue;
+        }
+        if module == "muse_glimmer/direct/engine" {
+            // Muse Glimmer Direct describes its taps but does not run them yet: it must
+            // reject NIC tap flags cleanly at load.
+            assert!(
+                src.contains("nic::options::untapped_reason"),
+                "live engine `{module}` ({}) does not run the shared taps yet and must reject NIC tap flags via nic::options::untapped_reason",
                 src_path.display()
             );
             continue;

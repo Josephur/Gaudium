@@ -778,9 +778,9 @@ Serve options:
                         options above: its largest image in patches on the card, off for
                         text only, or host (optional :N patch cap) to run the image path
                         on the host CPU from system RAM with zero HBM planned for vision
-                        (Qwen4-MoE and Qwen3.5 / 3.8; dynamic host working memory per
+                        (Qwen4-MoE, Qwen3.5 / 3.8 and Muse Glimmer; dynamic host working memory per
                         image, bounded by --vision-host-mb and available host RAM)
-  --vision-host         Run supported vision towers (Qwen4-MoE and Qwen3.5 / 3.8) on the
+  --vision-host         Run supported vision towers (Qwen4-MoE, Qwen3.5 / 3.8, Muse Glimmer) on the
                         host CPU by default with zero HBM reserved (overridden per model
                         by --model-vision)
   --vision-host-mb <N>  Host RAM budget in MiB for one host-vision image encode (default:
@@ -1020,6 +1020,14 @@ Engine environment variables:
                         whose reading is taken (BF16, before the projection) to
                         <dir>/rows-<n>.bf16, n counting from 0 (tools/steer/dimmer.py
                         reading makes a prompt reading from them)
+  GAUDIUM_MG_KERNELS    Directory of the Muse Glimmer Direct-SCAL TPC kernels
+                        (mg_*_gaudi2.o). Overrides the default build/mg-kernels
+                        lookup beside the binary.
+  GAUDIUM_MG_DRAFT_DEBUG Set (any value) = log per-cycle Muse Glimmer DFlash2
+                        draft/selector/target token comparisons to stderr.
+  GAUDIUM_MG_PF_PROF   Set (any value) to profile the first Muse Glimmer prefill tile.
+  GAUDIUM_MG_TIMING    Set (any value) to log timing for the first four Muse Glimmer
+                        DFlash2 cycles.
   GAUDIUM_SYNAPSE_LIB   The SynapseAI library to load, tried before
                         /usr/lib/habanalabs/libSynapse.so and the loader's search path
   GAUDIUM_<KERNEL>_ELF  One TPC kernel's ELF file, read by the graph-compiler glue. When
@@ -1244,6 +1252,7 @@ Generate options:
                         on greedy or sampled requests. Constraints and logprobs use
                         K=0. A DFlash2 alias does not cache prompt prefixes.
                         --q4-direct-worker is an internal socket entry point.
+                        --mg-direct-worker is an internal socket entry point.
   --q4-direct-nic <dir> With --q4-direct, verify the staged scale-up NICs at boot.
                         Discovery only unless a tap is requested. Requires a staged
                         --q4-nic-profile directory and its process-local SCAL paths.
@@ -1260,6 +1269,34 @@ Generate options:
                         With a saved prompt, the first prediction uses only the head.
                         With reports, windowed and tpc-trains stream within credits.
                         Rows selected by --profile-steps use the traced submission.
+  --mg-direct <H6>      Direct-SCAL for Muse-Glimmer-1.5-30B on Linux x86-64.
+                        BF16, text, one lane, greedy, context up to 1048576. With --generate,
+                        run the checkpoint given by --model. With --serve, pair with
+                        --mg-direct-model. Kernels come from GAUDIUM_MG_KERNELS or
+                        build/mg-kernels beside the binary.
+  --mg-dflash2 <dir>    With --mg-direct --generate, enable DFlash2 speculative
+                        decoding from this assistant checkpoint directory
+                        (Muse-Glimmer-1.5-30B-assistant). Greedy and lossless:
+                        output tokens are identical to the non-speculative run.
+  --mg-direct-model <id> With --serve, select this exact Muse Glimmer alias for
+                        --mg-direct. Repeat for more IDs. Each alias needs context
+                        at most 1048576, one lane, no draft or embedding options; host vision allowed.
+                        Requires --mg-direct and an external card lease.
+  --mg-direct-verify <model> <ref> <kernels> <H6>  Verify Muse Glimmer Direct-SCAL
+                        kernels, layers and full-model logits against CPU references
+                        (opens the leased card; no server).
+  --q3-direct-batch     Run standalone Qwen3.8 Direct-SCAL batched generation.
+  --q4-direct-batch     Run standalone Qwen4 Direct-SCAL batched generation.
+                        Both require --model <dir>, --kernels <dir> and --h6 <file>.
+                        Use --lanes <n> for concurrency, --prompts <file> for JSONL
+                        requests and --out <file> for JSONL results. Qwen4 also
+                        accepts --input and --output as aliases.
+  --mg-direct-batch     Run standalone Muse Glimmer Direct-SCAL batched generation
+                        with --model <dir> and --h6 <file>. Supply --prompts-jsonl
+                        <file> or --prompt-ids-file <file>. With a token ID file,
+                        --repeat-prompts <n> sets the request count (default: --lanes).
+                        Use --out-jsonl <file> to save results.
+  --q3-direct-batch-worker and --q4-direct-batch-worker are internal socket entry points.
   --q4-save-readout <new-file>  With --q4-direct-plan token, save private hidden
                         rows, full logit digests and argmax IDs for --q4-v5-readout.
                         One greedy request with --max-new 1..128. Exclude capture
@@ -1776,6 +1813,10 @@ or reads it to rewrite a file.
 | `GAUDIUM_QWEN_MOE_DIR` | `gguf::tests::qwen35_moe_gguf_matches_the_checkpoint` (`--ignored`, with `GAUDIUM_QWEN_MOE_GGUF`) | A checkpoint directory (BF16, or block-FP8) of the Qwen3.5 / 3.6 mixture-of-experts model in `GAUDIUM_QWEN_MOE_GGUF`. |
 | `GAUDIUM_QWEN_MOE_GGUF` | `gguf::tests::qwen35_moe_gguf_matches_the_checkpoint` (`--ignored`, with `GAUDIUM_QWEN_MOE_DIR`) | A BF16 GGUF file of a Qwen3.5 / 3.6 mixture-of-experts model: its model description must equal the checkpoint's, and every text tensor of the checkpoint must be in the GGUF store under its name and shape, equal (BF16) or within block-FP8 rounding (an FP8 checkpoint); routed experts are compared for the first, second and last expert of every layer. |
 | `GAUDIUM_QWEN4_DIR` | `model_text::qwen4_chat::tests::the_documented_example_encodes_to_the_reference_ids` (`--ignored`) | A Qwen4 model directory (its `tiktoken.model` and `tokenizer_config.json`): the documented chat example of the model's tokenizer notes must encode to the ids they list, a `<think>` in user text staying ordinary text. |
+| `GAUDIUM_MG_MODEL` | `engine::muse_glimmer::vision::tests::{encoder_matches_hf_reference,encoder_stages_match_hf}` (`--ignored`) | A Muse Glimmer checkpoint directory used by the ignored vision encoder reference tests. |
+| `GAUDIUM_MG_STAGE_PREFIX` | `engine::muse_glimmer::vision::tests::encoder_stages_match_hf` (`--ignored`) | Path prefix of stage-by-stage `.npy` reference dumps for the Muse Glimmer vision tower check. |
+| `GAUDIUM_MG_TEST_IMAGE` | `engine::muse_glimmer::vision::tests::{encoder_matches_hf_reference,encoder_stages_match_hf}` (`--ignored`) | Input test image path fed to the Muse Glimmer vision encoder reference tests. |
+| `GAUDIUM_MG_VISION_REF` | `engine::muse_glimmer::vision::tests::encoder_matches_hf_reference` (`--ignored`) | Path to the `.f32` reference output tensor from Hugging Face for the Muse Glimmer vision encoder. |
 | `GAUDIUM_UPDATE_REFERENCE` | `tests/reference_docs.rs` | `1` = rewrite the copy of the help text on this page from the binary instead of failing when it differs. |
 
 <!-- test-variables:end -->

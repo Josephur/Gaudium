@@ -699,6 +699,7 @@ pub fn apply_status(family: ModelFamily) -> ApplyStatus {
         ModelFamily::Qwen3 | ModelFamily::Qwen3Moe | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe => ApplyStatus { wired: false, why: KERNEL },
         ModelFamily::Qwen4Moe => ApplyStatus { wired: false, why: KERNEL },
         ModelFamily::Inkling2 => ApplyStatus { wired: false, why: KERNEL },
+        ModelFamily::MuseGlimmer => ApplyStatus { wired: false, why: KERNEL },
     }
 }
 

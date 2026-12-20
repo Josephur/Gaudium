@@ -880,3 +880,56 @@ $(KDIR)/direct_f32_state_gaudi2.o: $(TPC_SRC)/direct_f32_state_gaudi2.c | $(KDIR
 DIRECT_GDN_BATCH := gdn_batch_prep_gaudi2 gdn_batch_gate_gaudi2 gdn_batch_coeff_gaudi2 gdn_batch_post_gaudi2 gdn_batch_post_fp8_gaudi2 direct_f32_add_gaudi2 direct_f32_state_gaudi2
 KERNEL_OBJS += $(addprefix $(KDIR)/,$(addsuffix .o,$(DIRECT_GDN_BATCH)))
 KERNEL_ASMS += $(addprefix $(KDIR)/,$(addsuffix .asm,$(DIRECT_GDN_BATCH)))
+# ---- Muse Glimmer 1.5 Direct-SCAL TPC kernels (Direct-SCAL only, no Synapse glue)
+$(KDIR)/mg_embed_gaudi2.o: $(TPC_SRC)/mg_embed_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/mg_rmsnorm_gaudi2.o: $(TPC_SRC)/mg_rmsnorm_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/mg_post_norm_add_gaudi2.o: $(TPC_SRC)/mg_post_norm_add_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/mg_attn_prep_gaudi2.o: $(TPC_SRC)/mg_attn_prep_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/mg_softmax_gaudi2.o: $(TPC_SRC)/mg_softmax_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/mg_online_softmax_gaudi2.o: $(TPC_SRC)/mg_online_softmax_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/mg_online_accum_gaudi2.o $(KDIR)/mg_kv_stage_gaudi2.o: $(TPC_SRC)/mg_online_accum_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/mg_kv_stage_gaudi2.o: $(TPC_SRC)/mg_kv_stage_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/mg_swa_stage_gaudi2.o: $(TPC_SRC)/mg_swa_stage_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/mg_short_stage_gaudi2.o: $(TPC_SRC)/mg_short_stage_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/mg_argmax_gaudi2.o: $(TPC_SRC)/mg_argmax_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/mg_attn_gate_f32_gaudi2.o: $(TPC_SRC)/mg_attn_gate_f32_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/mg_attn_gate_gaudi2.o: $(TPC_SRC)/mg_attn_gate_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/mg_swiglu_bf16_gaudi2.o: $(TPC_SRC)/mg_swiglu_bf16_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/mg_logit_softcap_gaudi2.o: $(TPC_SRC)/mg_logit_softcap_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/mg_pv_reduce_gaudi2.o: $(TPC_SRC)/mg_pv_reduce_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/mg_copy_gaudi2.o: $(TPC_SRC)/mg_copy_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/dg_embed_gaudi2.o: $(TPC_SRC)/dg_embed_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/dg_attn_prep_gaudi2.o: $(TPC_SRC)/dg_attn_prep_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/dg_ctx_prep_gaudi2.o: $(TPC_SRC)/dg_ctx_prep_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/dg_ungroup_gaudi2.o: $(TPC_SRC)/dg_ungroup_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/dg_add_gaudi2.o: $(TPC_SRC)/dg_add_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/mg_repack_a_gaudi2.o: $(TPC_SRC)/mg_repack_a_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+KERNEL_OBJS += $(KDIR)/mg_embed_gaudi2.o $(KDIR)/mg_rmsnorm_gaudi2.o $(KDIR)/mg_post_norm_add_gaudi2.o \
+  $(KDIR)/mg_attn_prep_gaudi2.o $(KDIR)/mg_softmax_gaudi2.o $(KDIR)/mg_online_softmax_gaudi2.o $(KDIR)/mg_online_accum_gaudi2.o $(KDIR)/mg_attn_gate_gaudi2.o $(KDIR)/mg_attn_gate_f32_gaudi2.o \
+  $(KDIR)/mg_swiglu_bf16_gaudi2.o $(KDIR)/mg_logit_softcap_gaudi2.o $(KDIR)/mg_pv_reduce_gaudi2.o \
+  $(KDIR)/mg_repack_a_gaudi2.o $(KDIR)/mg_copy_gaudi2.o $(KDIR)/dg_embed_gaudi2.o \
+  $(KDIR)/dg_attn_prep_gaudi2.o $(KDIR)/dg_ctx_prep_gaudi2.o $(KDIR)/dg_ungroup_gaudi2.o \
+  $(KDIR)/dg_add_gaudi2.o

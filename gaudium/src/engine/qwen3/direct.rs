@@ -4,6 +4,8 @@
 const DRAFT_PREFIX: u32 = 98_304;
 
 mod abi;
+pub mod batch;
+pub mod batch_worker;
 mod checkpoint;
 mod clear;
 mod commands;

@@ -94,6 +94,8 @@ pub struct Dense {
 #[derive(Debug)]
 pub struct RowsPlan {
     pub rows: u64,
+    pub max_ctx: u64,
+    pub(in super::super) batched: bool,
     pub(in super::super) graph: GraphBuilder,
     activations: BTreeMap<String, Region>,
     sizes: BTreeMap<String, u64>,
@@ -161,6 +163,26 @@ fn sequence(node: &NodeIoView<'_>) -> bool {
     kernel.iter().any(|p| node.guid.starts_with(p))
         || matches!(node.guid, "gemm" | "batch_gemm")
             && split_layer(node.name).is_some_and(|(_, field)| product.contains(&field))
+}
+
+
+fn classify_slot_step(name: &str) -> (BufKind, String) {
+    if let Some((j, rest)) = crate::core::lanes::slot_bound(name) {
+        let pfx = format!("s{j}_");
+        // Batched decode slots run with write_ckpt = false (S_out/cs_out/ps_out are the live next state).
+        match classify(rest) {
+            BufKind::Pair { pair, side } => (
+                BufKind::Pair {
+                    pair: format!("{pfx}{pair}"),
+                    side,
+                },
+                format!("{pfx}{rest}"),
+            ),
+            kind => (kind, format!("{pfx}{rest}")),
+        }
+    } else {
+        classify_step(name)
+    }
 }
 
 impl RowsPlan {
@@ -276,6 +298,8 @@ impl RowsPlan {
 
         let mut plan = Self {
             rows,
+            max_ctx: KV_CHUNK,
+            batched: false,
             activations,
             sizes,
             plain: BTreeMap::new(),
@@ -316,6 +340,205 @@ impl RowsPlan {
                 plan.dense.push(Dense {
                     node: node.name.to_owned(),
                     operands: [a, b, c].map(|t| t.name.to_owned()),
+                    shape,
+                    sequence: sequence(node),
+                });
+            } else {
+                plan.routed += 1;
+            }
+        }
+        Ok(plan)
+    }
+
+    /// Plan a multi-lane K=0 batched decode step at 4096 context.
+    pub fn build_batched(spec: &ModelSpec, rows: u64) -> Result<Self> {
+        Self::build_batched_ctx(spec, rows, KV_CHUNK)
+    }
+
+    /// Plan a multi-lane K=0 batched decode step (`rows` in `{2, 4, 8, 32, 64}`,
+    /// `max_ctx` in `4096..=1_048_576` multiple of 4096, multi-chunk QSA `nch = max_ctx / 4096`).
+    pub fn build_batched_ctx(spec: &ModelSpec, rows: u64, max_ctx: u64) -> Result<Self> {
+        if !matches!(rows, 2 | 4 | 8 | 32 | 64) {
+            return Err(format!("unsupported batched Qwen4 width {rows} (expected 2, 4, 8, 32 or 64)"));
+        }
+        if !(KV_CHUNK..=1_048_576).contains(&max_ctx) || !max_ctx.is_multiple_of(KV_CHUNK) {
+            return Err(format!("unsupported Qwen4 Direct max_ctx {max_ctx} (expected 4096..=1048576, mult 4096)"));
+        }
+        let nch = max_ctx / KV_CHUNK;
+        let plain = DecodePlan::graph(spec)?;
+        let mut src = Q4Plan {
+            n_experts: 256,
+            ..Default::default()
+        };
+        src.add_model_graph(&plain);
+        let g = graphs::build_q4_batched_decode_step_graph_mode(
+            spec,
+            max_ctx,
+            nch,
+            rows,
+            true,
+            false,
+            true,
+            &[],
+        );
+        // Classify every persistent tensor of the batched graph, preserving `s{j}_` lane prefixes.
+        for (name, _, _, bytes) in g.persistent_tensor_specs() {
+            if crate::engine::mme_moe::is_mme_wave_ctrl_tensor(&name) {
+                continue;
+            }
+            if let Some(base) = crate::engine::mme_moe::mme_wave_sentinel_base(&name) {
+                src.add(base, bytes * src.n_experts.max(1));
+                continue;
+            }
+            match classify_slot_step(&name) {
+                (BufKind::Pair { pair, .. }, _) => {
+                    let e = src.pairs.entry(pair).or_insert(0);
+                    *e = (*e).max(bytes);
+                }
+                (BufKind::Ckpt, planned) => {
+                    let e = src.ckpts.entry(planned).or_insert(0);
+                    *e = (*e).max(bytes);
+                }
+                (BufKind::Kv, planned) => {
+                    let e = src.kv.entry(planned).or_insert(0);
+                    *e = (*e).max(bytes);
+                }
+                _ => {
+                    src.add(&name, bytes);
+                }
+            }
+        }
+        let rope_bytes = 128u64 * max_ctx * 4;
+        for rn in ["rope_c", "rope_s"] {
+            if let Some(v) = src.weights.get_mut(rn) {
+                *v = (*v).max(rope_bytes);
+            }
+        }
+        let nodes = g.node_io_views();
+        let mut links = Links::new();
+        let mut views = BTreeSet::new();
+        for (i, node) in nodes.iter().enumerate() {
+            if connect(&g, i, node, &mut links)? {
+                views.insert(i);
+            }
+        }
+        let order = schedule(&g, &nodes, &views)?;
+        let mut blocks = lifetimes(
+            &nodes,
+            &order,
+            &links,
+            (256 * 2176 * 2 * 2 * rows).max(max_ctx * 16).max(SRAM_BYTES),
+        )?;
+        let peak_bytes = place(&mut blocks, u64::MAX / 2)?;
+        let touched: BTreeSet<&str> = nodes
+            .iter()
+            .filter(|n| sequence(n))
+            .flat_map(|n| n.inputs.iter().chain(&n.outputs).map(|t| t.name))
+            .collect();
+        let mut moved = BTreeMap::new();
+        let mut sizes = BTreeMap::new();
+        let mut gather_bytes = 0u64;
+        let mut sequence_bytes = 0u64;
+        let mut kept = Vec::with_capacity(blocks.len());
+        for mut b in blocks {
+            b.first = 0;
+            b.last = order.levels.len();
+            if b.members.iter().any(|(name, _, _)| {
+                let rest = crate::core::lanes::slot_bound(name).map_or(*name, |(_, r)| r);
+                gather(rest)
+            }) {
+                let [(name, 0, bytes)] = b.members.as_slice() else {
+                    return Err("aliased cache gather in batched plan".into());
+                };
+                if *bytes != b.bytes || moved.insert((*name).to_string(), *bytes).is_some() {
+                    return Err(format!("unexpected batched cache gather {name}"));
+                }
+                sizes.insert((*name).to_string(), *bytes);
+                gather_bytes += *bytes;
+            } else {
+                if b.members.iter().any(|(name, _, _)| touched.contains(name)) {
+                    sequence_bytes += b.bytes.next_multiple_of(CACHE_LINE);
+                }
+                kept.push(b);
+            }
+        }
+        let scratch_bytes = place(&mut kept, u64::MAX / 2)?;
+        let mut activations = BTreeMap::new();
+        for b in &kept {
+            for &(name, off, bytes) in &b.members {
+                let r = Region {
+                    offset: b.offset + off,
+                    bytes,
+                };
+                if activations.insert(name.to_owned(), r).is_some() {
+                    return Err(format!("ambiguous batched tensor {name}"));
+                }
+            }
+        }
+        // Keep L1_ple_emb in model layout (fixed) so host uploads per-lane PLE embeddings each step.
+        let mut layout = Layout::default();
+        layout.weights = layout.fixed(src.weights)?;
+        layout.kv = layout.fixed(src.kv)?;
+        let start = layout.bytes;
+        for (name, bytes) in src.pairs {
+            let pair = [layout.reserve(bytes)?, layout.reserve(bytes)?];
+            layout.pairs.insert(name, pair);
+        }
+        layout.fixed(src.ckpts)?;
+        layout.recurrent = layout.bytes - start;
+        layout.step_io = layout.fixed(src.scratch)?;
+        layout.gather_offset = layout.bytes;
+        layout.step_io += layout.fixed(moved)?;
+
+        let mut plan = Self {
+            rows,
+            max_ctx,
+            batched: true,
+            activations,
+            sizes,
+            plain: BTreeMap::new(),
+            layout,
+            scratch_bytes,
+            sequence_bytes,
+            peak_bytes,
+            gather_bytes,
+            shapes: BTreeMap::new(),
+            attention: BTreeMap::new(),
+            dense: vec![],
+            routed: 0,
+            graph: g.clone(),
+        };
+        for (name, _, _, bytes) in g.persistent_tensor_specs() {
+            plan.sizes.insert(name, bytes);
+        }
+        for (name, _, _, bytes) in plain.persistent_tensor_specs() {
+            plan.plain.insert(name, bytes);
+        }
+        for (i, node) in nodes.iter().enumerate() {
+            if !matches!(node.guid, "gemm" | "batch_gemm") {
+                continue;
+            }
+            let shape = geometry(&g, i, node)?;
+            *plan.shapes.entry(shape.clone()).or_default() += 1;
+            let attn_rows = if crate::core::lanes::slot_bound(node.name).is_some() {
+                1
+            } else {
+                rows
+            };
+            if let Some(op) = Attention::from_graph_rows(node, &shape, attn_rows)? {
+                plan.attention.insert(node.name.to_owned(), op);
+                continue;
+            }
+            let [a, b_t, c] = [&node.inputs[0], &node.inputs[1], &node.outputs[0]];
+            if (shape.m, shape.batch, shape.transpose_b, shape.output) == (rows, 1, true, "bf16")
+                && b_t.persistent
+                && (is_q4_weight_or_table(b_t.name) || b_t.name.ends_with("_ahc_W_dn_inj"))
+                && (!a.persistent || a.name == "L1_ple_emb")
+                && (!c.persistent || c.name == "logits")
+            {
+                plan.dense.push(Dense {
+                    node: node.name.to_owned(),
+                    operands: [a, b_t, c].map(|t| t.name.to_owned()),
                     shape,
                     sequence: sequence(node),
                 });
@@ -406,7 +629,7 @@ impl RowsBindings<'_> {
             .sizes
             .get(name)
             .ok_or_else(|| format!("unknown direct tensor {name}"))?;
-        match classify_step(name) {
+        match classify_slot_step(name) {
             (BufKind::Pair { pair, side }, _) => self.pair(&pair, side, parity, bytes),
             (_, planned) => self.fixed(&planned, bytes),
         }
@@ -536,3 +759,4 @@ impl RowsBindings<'_> {
         self.region(r, r.bytes)
     }
 }
+

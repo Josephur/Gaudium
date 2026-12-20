@@ -364,6 +364,7 @@ const ALL_FAMILIES: &[ModelFamily] = &[
     ModelFamily::Gemma4,
     ModelFamily::Gemma4Assistant,
     ModelFamily::Inkling2,
+    ModelFamily::MuseGlimmer,
 ];
 
 #[test]
@@ -646,6 +647,23 @@ fn every_model_family_has_an_itemised_mem_report() {
                 assert!(report.part_bytes("target-gates") > 0);
                 assert!(report.part_bytes("rings") > 0);
                 assert!(report.part_bytes("conv-rings") > 0);
+                assert!(report.part_bytes("kv-target") > 0);
+                assert!(report.part_bytes("prefill-scratch") > 0);
+            }
+            ModelFamily::MuseGlimmer => {
+                let spec = ModelSpec::from_config_json(
+                    r#"{"architectures":["MuseGlimmerForConditionalGeneration"],"model_type":"muse_glimmer","text_config":{"model_type":"muse_glimmer_text","hidden_size":6656,"intermediate_size":19968,"vocab_size":202048,"num_hidden_layers":4,"num_attention_heads":32,"num_key_value_heads":2,"head_dim":128,"sliding_window":2048,"max_position_embeddings":1048576,"layer_types":["sliding_attention","sliding_attention","sliding_attention","full_attention"],"layer_rope_theta":[500000.0,500000.0,500000.0,0],"qk_scale_factor":3.87,"output_multiplier":0.19611613513818404,"final_logit_softcapping":20.0,"tie_word_embeddings":false}}"#,
+                )
+                .unwrap();
+                assert_eq!(spec.family, family);
+                let (report, total) =
+                    gaudium::engine::muse_glimmer::hbm_plan_report(&spec, 4096, 64).unwrap();
+                assert_complete_report("MuseGlimmer", &report, total);
+                assert!(report.part_bytes("target-embed") > 0);
+                assert!(report.part_bytes("target-lm-head") > 0);
+                assert!(report.part_bytes("target-attn") > 0);
+                assert!(report.part_bytes("target-mlp") > 0);
+                assert!(report.part_bytes("rings") > 0);
                 assert!(report.part_bytes("kv-target") > 0);
                 assert!(report.part_bytes("prefill-scratch") > 0);
             }

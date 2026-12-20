@@ -19,6 +19,7 @@ mod resident;
 mod sequence;
 mod v5;
 mod weights;
+pub mod batch_worker;
 pub(crate) mod worker;
 #[doc(hidden)]
 pub use worker::{serve_worker,serve_dspine_worker};
@@ -518,4 +519,4 @@ mod tests {
 mod draft;
 mod replay;
 mod rows;
-mod multi;
+pub mod multi;

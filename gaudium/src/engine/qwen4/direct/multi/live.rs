@@ -22,28 +22,28 @@ pub(in crate::engine::qwen4::direct) use taps::Taps;
 
 const VOCAB: usize = 248320;
 
-struct Part {
-    program: PreparedDag,
-    stock: u32,
-    batches: u32,
+pub(super) struct Part {
+    pub(super) program: PreparedDag,
+    pub(super) stock: u32,
+    pub(super) batches: u32,
 }
 
-struct Pair<'a> {
-    plan: &'a RowsPlan,
-    bindings: RowsBindings<'a>,
-    programs: [Vec<Part>; 2],
-    storage: ResidentBuffer,
-    published: Vec<u32>,
-    widths: rows::Rows,
+pub(super) struct Pair<'a> {
+    pub(super) plan: &'a RowsPlan,
+    pub(super) bindings: RowsBindings<'a>,
+    pub(super) programs: [Vec<Part>; 2],
+    pub(super) storage: ResidentBuffer,
+    pub(super) published: Vec<u32>,
+    pub(super) widths: rows::Rows,
 }
 #[derive(Clone, Copy)]
-struct Buffers {
-    model: ResidentBuffer,
-    scratch: ResidentBuffer,
-    ids: ResidentBuffer,
+pub(super) struct Buffers {
+    pub(super) model: ResidentBuffer,
+    pub(super) scratch: ResidentBuffer,
+    pub(super) ids: ResidentBuffer,
 }
 impl Buffers {
-    fn owner(self, part: Span) -> Result<(ResidentBuffer, u64)> {
+    pub(super) fn owner(self, part: Span) -> Result<(ResidentBuffer, u64)> {
         for s in [self.model, self.scratch, self.ids] {
             if s.span().contains(part) {
                 return Ok((s, part.address() - s.address()));
@@ -51,7 +51,7 @@ impl Buffers {
         }
         Err("unowned tensor".into())
     }
-    fn put(self, s: &mut DagSession, part: Span, bytes: &[u8]) -> Result<()> {
+    pub(super) fn put(self, s: &mut DagSession, part: Span, bytes: &[u8]) -> Result<()> {
         let (b, at) = self.owner(part)?;
         if part.bytes() != bytes.len() as u64 {
             return Err(format!(
@@ -63,13 +63,13 @@ impl Buffers {
         }
         s.upload_range(b, at, bytes)
     }
-    fn read(self, s: &mut DagSession, part: Span) -> Result<Vec<u8>> {
+    pub(super) fn read(self, s: &mut DagSession, part: Span) -> Result<Vec<u8>> {
         let (b, at) = self.owner(part)?;
         s.download_range(b, at, part.bytes())
     }
 }
 impl<'a> Pair<'a> {
-    fn build(
+    pub(super) fn build(
         s: &mut DagSession,
         lease: &Lease,
         buf: Buffers,
@@ -131,7 +131,7 @@ impl<'a> Pair<'a> {
                 return Err("route init drift".into());
             }
             let mut parts = vec![];
-            for section in seq.sections(t)? {
+            for section in seq.sections(p)? {
                 let mandatory = section.controls();
                 let dag = s
                     .prepare_tiled_mixed_pipeline(|binder| {

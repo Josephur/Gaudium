@@ -32,6 +32,9 @@ pub enum ModelFamily {
     Gemma4Assistant,
     /// Looped MoE decoder without rotary positions (`inkling2`, `inkling2_loop`).
     Inkling2,
+    /// Meta Muse Glimmer dense hybrid-SWA/NoPE multimodal transformer (`muse_glimmer`,
+    /// `MuseGlimmerForConditionalGeneration`).
+    MuseGlimmer,
 }
 
 /// Pooling strategy for embedding models.
@@ -180,6 +183,71 @@ pub struct Qwen4Spec {
     pub vision_end_token_id: i32,
 }
 
+/// Geometry of a Muse Glimmer ViT-G/14 perception encoder (`vision_config` of `config.json`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MuseGlimmerVisionSpec {
+    pub hidden_size: u64,
+    pub intermediate_size: u64,
+    pub num_attention_heads: u64,
+    pub num_hidden_layers: u64,
+    pub patch_size: u64,
+    pub patch_temporal: u64,
+    pub merge_size: u64,
+    pub pos_emb_height: u64,
+    pub pos_emb_width: u64,
+    pub use_ij_pos_encoding: bool,
+    pub video_compression_ratio: u64,
+    pub layer_norm_eps: f64,
+    pub rope_theta: f64,
+    pub layer_types: Vec<String>,
+}
+
+/// Geometry of a Muse Glimmer decoder and multimodal projector (`config.json`).
+///
+/// Exact `modeling_muse_glimmer.py` numerics:
+/// - Token embeddings are RMS-normalised after lookup.
+/// - All four per-layer norms multiply by `(1 + weight)`; the final norm uses `weight` alone.
+/// - Q and K are RMS-normalised without weights, then Q is multiplied by `qk_scale_factor` (`3.87`).
+/// - Attention output is multiplied by `sigmoid(gate_proj(x))` before `o_proj`.
+/// - Sliding layers (`2048` tokens) use RoPE; full layers use NoPE (`layer_rope_theta == 0`).
+/// - Logits are `cap * tanh(logits * output_multiplier / cap)` (`cap = 20.0`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MuseGlimmerSpec {
+    pub sliding_window: u64,
+    pub max_position_embeddings: u64,
+    /// Per-layer RoPE base (`> 0.0` on sliding layers, `0.0` on NoPE global layers).
+    pub layer_rope_theta: Vec<f64>,
+    pub qk_scale_factor: f64,
+    pub post_norm_eps: f64,
+    pub output_multiplier: f64,
+    pub final_logit_softcapping: f64,
+    pub bos_token_id: i32,
+    pub pad_token_id: i32,
+    pub image_token_id: i32,
+    pub video_token_id: i32,
+    pub out_hidden_size: u64,
+    pub projector_hidden_size: u64,
+    pub projector_hidden_act: String,
+    pub vision: Option<MuseGlimmerVisionSpec>,
+}
+
+impl MuseGlimmerSpec {
+    pub fn layer_uses_rope(&self, layer: usize) -> bool {
+        self.layer_rope_theta.get(layer).copied().unwrap_or(0.0) > 0.0
+    }
+
+    /// Per-layer RMSNorms (`input`, `post_attention`, `pre_feedforward`, `post_feedforward`) use
+    /// centered `(1 + weight)` scaling.
+    pub const fn layer_norm_plus1(&self) -> bool {
+        true
+    }
+
+    /// Final decoder RMSNorm (`model.language_model.norm.weight`) uses plain `weight` scaling.
+    pub const fn final_norm_plus1(&self) -> bool {
+        false
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelSpec {
     pub family: ModelFamily,
@@ -249,6 +317,7 @@ pub struct ModelSpec {
     pub gemma4: Option<Gemma4Spec>,
     pub inkling2: Option<Inkling2Spec>,
     pub qwen4: Option<Qwen4Spec>,
+    pub muse_glimmer: Option<MuseGlimmerSpec>,
     /// Model produces fixed-size sequence embeddings instead of next-token logits.
     pub is_embedding: bool,
     /// Sequence pooling mode for embedding checkpoints (`Last` by default).
@@ -395,6 +464,11 @@ impl ModelSpec {
             || text_model_type.starts_with("inkling2")
         {
             ModelFamily::Inkling2
+        } else if architecture.contains("MuseGlimmer")
+            || model_type == "muse_glimmer"
+            || text_model_type == "muse_glimmer_text"
+        {
+            ModelFamily::MuseGlimmer
         } else if architecture.contains("Gemma4Assistant") || model_type == "gemma4_assistant" {
             ModelFamily::Gemma4Assistant
         } else if architecture.contains("Gemma4")
@@ -486,7 +560,10 @@ impl ModelSpec {
         );
         let norm_plus1 = matches!(
             family,
-            ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe | ModelFamily::Qwen4Moe
+            ModelFamily::Qwen35Dense
+                | ModelFamily::Qwen35Moe
+                | ModelFamily::Qwen4Moe
+                | ModelFamily::MuseGlimmer
         );
         let mut eos_token_ids = Vec::new();
         for src in [tc.get("eos_token_id"), root.get("eos_token_id")]
@@ -682,6 +759,69 @@ impl ModelSpec {
             None
         };
 
+        let muse_glimmer = if family == ModelFamily::MuseGlimmer {
+            let layer_rope_theta: Vec<f64> = tc
+                .get("layer_rope_theta")
+                .and_then(JsonValue::as_array)
+                .map(|a| a.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect())
+                .unwrap_or_else(|| {
+                    layer_types
+                        .iter()
+                        .map(|t| if t == "sliding_attention" { rope_theta } else { 0.0 })
+                        .collect()
+                });
+            let vision = root
+                .get("vision_config")
+                .filter(|v| v.as_object().is_some())
+                .map(|vc| MuseGlimmerVisionSpec {
+                    hidden_size: u64_field(vc, "hidden_size"),
+                    intermediate_size: u64_field(vc, "intermediate_size"),
+                    num_attention_heads: u64_field(vc, "num_attention_heads"),
+                    num_hidden_layers: u64_field(vc, "num_hidden_layers"),
+                    patch_size: u64_field(vc, "patch_size"),
+                    patch_temporal: u64_field(vc, "patch_temporal").max(1),
+                    merge_size: u64_field(vc, "merge_size").max(1),
+                    pos_emb_height: u64_field(vc, "pos_emb_height"),
+                    pos_emb_width: u64_field(vc, "pos_emb_width"),
+                    use_ij_pos_encoding: bool_field(vc, "use_ij_pos_encoding", false),
+                    video_compression_ratio: u64_field(vc, "video_compression_ratio").max(1),
+                    layer_norm_eps: f64_field(vc, "layer_norm_eps", 1e-5),
+                    rope_theta: vc
+                        .get("rope_parameters")
+                        .and_then(|rp| rp.get("rope_theta"))
+                        .and_then(JsonValue::as_f64)
+                        .unwrap_or_else(|| f64_field(vc, "rope_theta", 10_000.0)),
+                    layer_types: vc
+                        .get("layer_types")
+                        .and_then(JsonValue::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .map(|x| x.as_str().unwrap_or("").to_owned())
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                });
+            Some(MuseGlimmerSpec {
+                sliding_window: u64_field(tc, "sliding_window"),
+                max_position_embeddings: u64_field(tc, "max_position_embeddings"),
+                layer_rope_theta,
+                qk_scale_factor: f64_field(tc, "qk_scale_factor", 1.0),
+                post_norm_eps: f64_field(tc, "post_norm_eps", 1e-8),
+                output_multiplier: f64_field(tc, "output_multiplier", 1.0),
+                final_logit_softcapping: f64_field(tc, "final_logit_softcapping", 0.0),
+                bos_token_id: i32_field(tc, "bos_token_id"),
+                pad_token_id: i32_field(tc, "pad_token_id"),
+                image_token_id: i32_field(&root, "image_token_id"),
+                video_token_id: i32_field(&root, "video_token_id"),
+                out_hidden_size: u64_field(&root, "out_hidden_size"),
+                projector_hidden_size: u64_field(&root, "projector_hidden_size"),
+                projector_hidden_act: str_field(&root, "projector_hidden_act").to_owned(),
+                vision,
+            })
+        } else {
+            None
+        };
+
         let has_vision = root
             .get("vision_config")
             .and_then(JsonValue::as_object)
@@ -830,6 +970,7 @@ impl ModelSpec {
             gemma4,
             inkling2,
             qwen4,
+            muse_glimmer,
             is_embedding,
             pooling,
         };
@@ -972,6 +1113,72 @@ impl ModelSpec {
                 })?;
                 crate::core::inkling2::validate_inkling2(self, ik)
                     .map_err(SpecError::InvalidDims)?;
+            }
+            ModelFamily::MuseGlimmer => {
+                // TODO(rusty-bends-overhaul): prove Muse Glimmer shape, SWA/NoPE layer schedule,
+                // and projector/vision geometry invariants when re-enabling Bend.
+                let mg = self.muse_glimmer.as_ref().ok_or_else(|| {
+                    SpecError::InvalidDims("Muse Glimmer spec without its geometry".into())
+                })?;
+                // TODO(rusty-bends-overhaul): extend verified hidden_dims_valid beyond the legacy
+                // 6144 hidden cap and 128-aligned vocab cap (Muse Glimmer 1.5 uses hidden=6656,
+                // vocab=202048 which is 64-aligned).
+                if self.hidden == 0 || !self.hidden.is_multiple_of(256) {
+                    return Err(SpecError::InvalidDims(format!(
+                        "Muse Glimmer hidden_size={} must be a positive multiple of 256",
+                        self.hidden
+                    )));
+                }
+                if self.vocab == 0 || !self.vocab.is_multiple_of(64) {
+                    return Err(SpecError::InvalidDims(format!(
+                        "Muse Glimmer vocab_size={} must be a positive multiple of 64",
+                        self.vocab
+                    )));
+                }
+                validate_gqa(self.n_heads, self.n_kv_heads, self.head_dim)
+                    .map_err(|e| SpecError::InvalidDims(format!("{e:?}")))?;
+                if self.intermediate == 0 || !self.intermediate.is_multiple_of(128) {
+                    return Err(SpecError::InvalidDims(format!(
+                        "Muse Glimmer intermediate_size={} must be a positive multiple of 128",
+                        self.intermediate
+                    )));
+                }
+                if self.layer_types.len() != self.n_layers as usize
+                    || mg.layer_rope_theta.len() != self.n_layers as usize
+                {
+                    return Err(SpecError::InvalidDims(
+                        "Muse Glimmer layer_types / layer_rope_theta length mismatch".into(),
+                    ));
+                }
+                if mg.sliding_window == 0 {
+                    return Err(SpecError::InvalidDims("Muse Glimmer sliding_window must be > 0".into()));
+                }
+                for (l, (lt, &theta)) in self
+                    .layer_types
+                    .iter()
+                    .zip(mg.layer_rope_theta.iter())
+                    .enumerate()
+                {
+                    match lt.as_str() {
+                        "sliding_attention" if theta > 0.0 => {}
+                        "full_attention" if theta == 0.0 => {}
+                        other => {
+                            return Err(SpecError::InvalidDims(format!(
+                                "Muse Glimmer layer {l}: unsupported layer_type={other:?} with layer_rope_theta={theta}"
+                            )));
+                        }
+                    }
+                }
+                if !(mg.qk_scale_factor > 0.0
+                    && mg.output_multiplier > 0.0
+                    && mg.final_logit_softcapping >= 0.0
+                    && mg.post_norm_eps > 0.0
+                    && self.rms_eps > 0.0)
+                {
+                    return Err(SpecError::InvalidDims(
+                        "Muse Glimmer scaling / softcap parameters out of range".into(),
+                    ));
+                }
             }
         }
         Ok(())
