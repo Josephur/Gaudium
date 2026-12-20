@@ -147,3 +147,40 @@ for an even count and p95 uses nearest rank. A contradiction fails the
 check. Use original logs with the printed precision intact.
 
 See [measured lane counts](../../../docs/measurements/qwen4-direct-token/batches.md) for the three workload comparisons.
+
+## Compare single-lane prefill
+
+[The prefill checker](prefill.py) compares two or more saved greedy
+`--q4-direct-batch --lanes 1` runs. Use the same log and prompt format as
+the lane comparison above. Keep the same model, prompt bytes, context,
+seed and stopping rules. Record a `--max-ctx` in whole 4,096-token chunks,
+up to 1,048,576. Supply `--temperature 0` and include the actual
+`--q4-prompt-128` or `--q4-prompt-256` switch if used. Save the program
+inventory, weight upload time, per-request timings and batch totals.
+
+```bash
+python3 -B "$src/test_prefill.py"
+python3 -B "$src/prefill.py" --prompts "$prompts" \
+    --run "$control_log" "$control_answers" --run "$wide_log" "$wide_answers"
+```
+
+Add `--allow-kernel-change` when the two programs require different kernel
+directories. The report includes both paths. Verify the checkpoint, build
+and kernel digests separately. Paths and logs alone cannot prove which
+bytes the device executed.
+
+The checker reconstructs the launch count by taking the widest complete
+prompt panel at each position. The last prompt position predicts the
+first output. Each later output takes a single-row step. It checks all
+output IDs, EOS decisions, repeated prompts, rates and the total step
+count. The reconstruction relies on the recorded program inventory and
+the greedy panel selection rule. It cannot prove individual dispatches.
+
+For a mixture of retrieval prompts and shorter tasks, the report splits
+the longest inputs from all shorter requests. Within each group it uses
+the median first-token time, total input tokens divided by total prefill
+time, and post-first tokens divided by total decode time. The group
+output rate uses summed request times. The scheduler rate uses the whole
+batch interval, excluding loading, file parsing and teardown. Grade
+retrieval and task accuracy separately. Matching outputs can include the
+same mistakes in every build.

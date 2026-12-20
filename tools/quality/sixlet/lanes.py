@@ -24,7 +24,7 @@ PANEL = re.compile(r"T(\d+) 40-layer Compact-MME DAGs ready \(sections=\d+, free
 BATCH = "[q4-batch] "
 
 
-def inputs(raw):
+def inputs(raw, ctx=b2.CTX):
     rows = b2.jsonl(raw.decode("utf-8"))
     names = set()
     for q in rows:
@@ -32,8 +32,8 @@ def inputs(raw):
                 "expected an explicit ID, prompt and limit per request")
         name = q["id"]
         require(type(name) is str and name and name not in names, "missing or duplicate request ID")
-        require(valid(q["prompt_ids"]) and len(q["prompt_ids"]) <= b2.CTX and
-                type(q["max_new"]) is int and 1 <= q["max_new"] <= b2.CTX, "invalid request bounds")
+        require(valid(q["prompt_ids"]) and len(q["prompt_ids"]) <= ctx and
+                type(q["max_new"]) is int and 1 <= q["max_new"] <= ctx, "invalid request bounds")
         names.add(name)
     require(rows, "empty prompt set")
     return rows
@@ -52,10 +52,10 @@ def sampler_float(text):
     return c_float(float(text)).value
 
 
-def settings(lines, digest):
+def invocation(lines, digest, *, switches=()):
     commands = [s for s in lines if s.startswith("--q4-direct-batch ")]
     require(len(commands) == 1, "record exactly one batch argument line")
-    flags = {"--h6", "--no-eos"}
+    flags = {"--h6", "--no-eos", *switches}
     required = {"--model", "--kernels", "--lanes", "--max-ctx", "--max-new",
                 "--seed", "--temperature", "--prompts", "--out"}
     allowed = required | flags | {"--top-k", "--top-p"}
@@ -66,9 +66,8 @@ def settings(lines, digest):
         value = True if flag in flags else next(args, "")
         require(value and (value is True or not value.startswith("--")), f"missing value for {flag}")
         options[flag] = value
-    require(required <= options.keys() and options["--max-ctx"] == "4096", "incomplete 4K batch settings")
+    require(required <= options.keys(), "incomplete batch settings")
     count = unsigned(options.pop("--lanes"))
-    require(2 <= count <= 64, "expected 2..64 lanes")
     source = options.pop("--prompts")
     options.pop("--out")
     checksums = [s for s in lines if re.fullmatch(r"[0-9A-Fa-f]{64} [ *]" + re.escape(source), s)]
@@ -86,6 +85,12 @@ def settings(lines, digest):
     t = sampler_float(options["--temperature"])
     require(unsigned(options["--max-new"]) > 0 and 0 <= sampler_float(options.get("--top-p", "1")) <= 1
             and 0 <= t < math.inf and (not t or math.isfinite(c_float(1/t).value)), "invalid sampler controls")
+    return count, options
+
+
+def settings(lines, digest):
+    count, options = invocation(lines, digest)
+    require(options["--max-ctx"] == "4096" and 2 <= count <= 64, "expected 2..64 lanes at 4K")
     return count, options
 
 
