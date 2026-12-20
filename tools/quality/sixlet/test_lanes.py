@@ -1,0 +1,110 @@
+"""Offline mutation tests for K=0 lane recycling and completion identity."""
+import hashlib
+import json
+import unittest
+
+import lanes
+
+
+def jsonl(rows):
+    return "".join(json.dumps(r) + "\n" for r in rows)
+
+
+ROWS = [dict(id=key, prompt_ids=list(range(1, n+1)), max_new=m)
+        for key, n, m in (("A", 2, 2), ("B", 3, 2), ("C", 1, 2), ("D", 1, 1))]
+PROMPTS = jsonl(ROWS).encode()
+DIGEST = hashlib.sha256(PROMPTS).hexdigest()
+
+
+def example(b):
+    # A and B own the first two lanes. With four lanes, D finishes first.
+    # With two, C and D replace A and B and both finish on step five.
+    order = {2: [(0, 0), (1, 1), (0, 2), (1, 3)], 4: [(3, 3), (2, 2), (0, 0), (1, 1)]}[b]
+    steps = {2: 5, 4: 4}[b]
+    lines = [f"{DIGEST}  requests.jsonl", "requests.jsonl: OK",
+             f"--q4-direct-batch --model q4 --kernels k --lanes {b} --max-ctx 4096 --max-new 4 "
+             "--seed 8842 --temperature 0.7 --top-k 32 --top-p .9 --prompts requests.jsonl --out answers.jsonl",
+             f"{lanes.BATCH}layout ready: lanes={b} (width={b}) max_ctx=4096 (nch=1) HBM=66.00 GiB (weights=65)",
+             f"{lanes.BATCH}T{b} 40-layer Compact-MME DAGs ready (sections=1, free_pages=10)"]
+    answers = []
+    for slot, index in order:
+        q = ROWS[index]
+        n, m = len(q["prompt_ids"]), q["max_new"]
+        ids = [7, 248046] if not index else [10+index]*m
+        answers.append(dict(id=q["id"], prompt_tokens=n, generated_ids=ids, stopped_by_eos=index == 0))
+        lines.append(f"{lanes.BATCH}lane={slot} prompt={n} generated={m} ttft_ms={10*n}.000 "
+                     f"prefill_tok_s=100.000 decode_ms={10*(m-1)}.000 decode_tok_s={100*(m-1)}.000")
+    lines.append(f"{lanes.BATCH}DONE: completed=4 steps={steps} (10.00 ms/step) prompt_tok=7 gen_tok=7 "
+                 f"wall={steps*10}.0ms gen_tps={700/steps:.1f} tok/s total_tps={1400/steps:.1f} tok/s")
+    lines.append("Exit status: 0")
+    return "\n".join(lines), jsonl(answers)
+
+
+class Lanes(unittest.TestCase):
+    def test_refill(self):
+        report = lanes.compare(PROMPTS, [example(2), example(4)])
+        self.assertTrue(report["identical"])
+        two, four = report["runs"]
+        self.assertEqual((two["refills"], two["steps"], two["eos"]), (2, 5, 1))
+        self.assertEqual((four["refills"], four["steps"], four["eos"]), (0, 4, 1))
+        self.assertEqual((two["lane_decode_tps"], four["lane_decode_tps"]), (100, 100))
+        self.assertEqual((two["output_tps"], four["output_tps"]), (140, 175))
+        self.assertEqual((two["admitted_p50_ms"], four["admitted_p95_ms"]), (15, 30))
+
+    def test_input_and_cli(self):
+        log, out = example(4)
+        for old, new in [(DIGEST, "0"*64), ("OK", "FAILED"), ("--seed 8842", "--seed 0"),
+                         ("--temperature 0.7", "--temperature 0"), ("--max-new 4", "--max-new 3"),
+                         ("--top-p .9", "--top-p nan"), ("--kernels k", "--kernels u"),
+                         ("--max-ctx 4096", "--max-ctx 8192"), ("--lanes 4", "--lanes 4 --lanes 4"),
+                         ("--model q4", "--model q4 --draft-k 3"), ("Exit status: 0", "Exit status: 5")]:
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                lanes.compare(PROMPTS, [example(2), (log.replace(old, new), out)])
+        with self.assertRaises(ValueError):
+            lanes.compare(PROMPTS, [example(2), example(2)])
+
+    def test_completion(self):
+        log, out = example(4)
+        for corrupted in [out.replace("248046", "31"), out.replace("[11, 11]", "[12, 11]"),
+                          out.replace("true", "false"), out.replace("[11, 11]", "[248044, 11]"),
+                          out.replace("[13]", "[true]"), out.replace('"C"', '"D"'),
+                          out.replace("[13]", "[248320]"), out + out, "\n".join(reversed(out.splitlines()))]:
+            with self.subTest(corrupted=corrupted), self.assertRaises(ValueError):
+                lanes.compare(PROMPTS, [example(2), (log, corrupted)])
+
+    def test_clocks(self):
+        log, out = example(4)
+        for old, new in [("lane=3", "lane=1"), ("T4 40-layer", "T2 40-layer"),
+                         ("steps=4", "steps=5"), ("175.0", "177.0"), ("10.000", "11.000"),
+                         ("prompt_tok=7", "prompt_tok=5"), ("40.0ms", "30.0ms")]:
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                lanes.measure(PROMPTS, log.replace(old, new), out)
+
+    def test_duplicated_prompt(self):
+        # Two different IDs with the very same prompt and limit.
+        raw = jsonl([ROWS[0], ROWS[1], dict(ROWS[2], prompt_ids=ROWS[0]["prompt_ids"]), ROWS[3]]).encode()
+        log, out = example(4)
+        answers = lanes.b2.jsonl(out)
+        answers[1]["prompt_tokens"] = 2
+        with self.assertRaisesRegex(ValueError, "identical prompt"):
+            lanes.measure(raw, log.replace(DIGEST, hashlib.sha256(raw).hexdigest()), jsonl(answers))
+
+    def test_context_and_eos(self):
+        q = [dict(id="full", prompt_ids=[1]*4096, max_new=8)]
+        y = {"full": dict(generated_ids=[248044], stopped_by_eos=False)}
+        self.assertEqual(lanes.replay(q, y, 2, True), [(4096, 0, "full")])
+        with self.assertRaises(ValueError):
+            lanes.replay(q, y, 2, False)
+        y["full"]["generated_ids"].append(4)
+        with self.assertRaises(ValueError):
+            lanes.replay(q, y, 2, True)
+
+    def test_malformed_prompts(self):
+        for rows in [[], ROWS*2, [dict(ROWS[0], max_new=True)], [dict(ROWS[0], prompt_ids=[-1])],
+                     [dict(ROWS[0], prompt_ids=[1]*4097)]]:
+            with self.assertRaises(ValueError):
+                lanes.inputs(jsonl(rows).encode())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -86,3 +86,41 @@ The comparator verifies labels, row order, byte counts, finiteness, top-1 counts
 **Why function calling and other free generations matter.** Teacher forcing always supplies the correct history. Lower mean PPL can coexist with a changed top prediction at a critical step. In free generation that choice changes subsequent inputs. A lost leading zero, wrong tool, dropped field or incorrect calculation can invalidate the result despite better mean likelihood. Review individual cases and retrieval separately from aggregate scores.
 
 Exit status 0 means the selected checks passed, 1 means a failed quality or identity gate, and 2 means invalid evidence or arguments. Keep generated inputs, dumps and logs outside the repository.
+
+## Compare K=0 lane counts
+
+Use [lanes.py](lanes.py) on saved single-panel Qwen4 Direct batch runs
+with 2–64 lanes and a 4,096-position context. Use the same BF16 model,
+kernel bundle, generation options and input bytes in all runs. Each
+JSONL request needs a unique string `id`, an array of `prompt_ids` and
+a positive `max_new`. The [two-lane short suite](b2.md) provides a small
+input that exercises lane reuse. The CLI must apply the same seed to
+each request. An input at position 4,095 can still produce one output.
+
+For each run, capture the following in one log.
+
+1. Save the output of `sha256sum "$prompts"` and verify that entry with
+   `sha256sum -c` against the file actually submitted to the engine.
+2. Log the shell-quoted, non-secret batch arguments on one line starting
+   with `--q4-direct-batch`. Include `--model`, `--kernels`, `--lanes`,
+   `--max-ctx 4096`, `--max-new`, `--seed`, `--temperature`, `--prompts`
+   and `--out`. Preserve any `--top-k`, `--top-p` or `--no-eos` setting.
+   Keep credentials and device grants out of the log.
+3. Capture the layout, program, lane and completion lines from the engine
+   and the exit status from GNU time in verbose mode. Save the actual
+   output JSONL in its original completion order.
+
+```bash
+python3 -B "$src/test_lanes.py"
+python3 -B "$src/lanes.py" --prompts "$prompts" \
+    --run "$small_log" "$small_answers" --run "$large_log" "$large_answers"
+```
+
+The checker reconstructs admissions from real prompt and output lengths.
+It checks refill order, EOS location, caps, total steps, timing and every
+output ID. It also compares repeated prompts within each run. Wall rate
+includes all prompt and generation steps. The first-token percentiles
+start at lane admission and exclude time waiting for a lane. Per-lane
+decode divides outputs after the first by summed lane decode time.
+Capture executable and weight digests separately. Matching command
+paths alone cannot authenticate those files.
