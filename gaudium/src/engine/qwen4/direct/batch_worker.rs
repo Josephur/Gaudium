@@ -5,7 +5,7 @@ use super::multi::batch::{Q4BatchLaneServer, Q4LaneAdmit};
 use crate::{
     engine::{
         EngineConfig, FeedHead, GenEngine, GenParams, GenReport, LaneDone, LaneFeed, LaneJob,
-        LaneOut, LaneView,
+        LaneOut, LaneSteps, LaneView,
     },
     model_spec::ModelSpec,
 };
@@ -211,10 +211,11 @@ struct Proxy {
 }
 
 pub fn start(cfg: &EngineConfig, h6: &Path) -> Reply<Box<dyn GenEngine>> {
+    crate::nic::options::untapped_reason("Qwen4 Direct batch", "its step taps are not wired yet")?;
     let mut spec = crate::engine::model_spec(&cfg.model_dir)?;
     spec.moe_routed = true;
     let lanes = cfg.lanes.max(1);
-    let (mem_report, planned_total) = super::multi::batch::plan_report_batch(&spec, lanes as u32, cfg.max_ctx)?;
+    let (mem_report, planned_total): (crate::engine::mem_report::MemReport, u64) = super::multi::batch::plan_report_batch(&spec, lanes as u32, cfg.max_ctx)?;
     if !mem_report.matches_plan(planned_total) {
         return Err("Qwen4 Direct batch memory plan does not match layout total".into());
     }
@@ -390,6 +391,7 @@ impl GenEngine for Proxy {
         let mut active: Vec<Option<LaneJob>> = (0..b).map(|_| None).collect();
         let mut prompt_lens = vec![0u64; b];
         let mut generated = vec![0u64; b];
+        let mut lane_steps = vec![LaneSteps::default(); b];
         let mut exclusive_active = false;
 
         let res = (|| -> Reply<()> {
@@ -441,9 +443,10 @@ impl GenEngine for Proxy {
                                 })));
                                 continue;
                             }
-                            (job.out)(LaneOut::Started { lane: free_idx, steps: false });
+                            (job.out)(LaneOut::Started { lane: free_idx, steps: true });
                             prompt_lens[free_idx] = job.prompt.len() as u64;
                             generated[free_idx] = 0;
+                            lane_steps[free_idx] = LaneSteps::default();
                             active[free_idx] = Some(job);
                             admit_indices.push(free_idx);
                             if exclusive {
@@ -496,6 +499,7 @@ impl GenEngine for Proxy {
                             if let Some(job) = active.get_mut(idx).and_then(|s| s.as_mut()) {
                                 generated[idx] += 1;
                                 (job.out)(LaneOut::Token(tok));
+                                lane_steps[idx].report(generated[idx], 0, 0, &mut job.out);
                             }
                         }
                         let n_dones = self.link.recv_u64().map_err(|e| e.to_string())? as usize;

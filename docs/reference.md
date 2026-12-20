@@ -1025,6 +1025,9 @@ Engine environment variables:
                         lookup beside the binary.
   GAUDIUM_MG_DRAFT_DEBUG Set (any value) = log per-cycle Muse Glimmer DFlash2
                         draft/selector/target token comparisons to stderr.
+  GAUDIUM_MG_PF_PROF   Set (any value) to profile the first Muse Glimmer prefill tile.
+  GAUDIUM_MG_TIMING    Set (any value) to log timing for the first four Muse Glimmer
+                        DFlash2 cycles.
   GAUDIUM_SYNAPSE_LIB   The SynapseAI library to load, tried before
                         /usr/lib/habanalabs/libSynapse.so and the loader's search path
   GAUDIUM_<KERNEL>_ELF  One TPC kernel's ELF file, read by the graph-compiler glue. When
@@ -1282,6 +1285,18 @@ Generate options:
   --mg-direct-verify <model> <ref> <kernels> <H6>  Verify Muse Glimmer Direct-SCAL
                         kernels, layers and full-model logits against CPU references
                         (opens the leased card; no server).
+  --q3-direct-batch     Run standalone Qwen3.8 Direct-SCAL batched generation.
+  --q4-direct-batch     Run standalone Qwen4 Direct-SCAL batched generation.
+                        Both require --model <dir>, --kernels <dir> and --h6 <file>.
+                        Use --lanes <n> for concurrency, --prompts <file> for JSONL
+                        requests and --out <file> for JSONL results. Qwen4 also
+                        accepts --input and --output as aliases.
+  --mg-direct-batch     Run standalone Muse Glimmer Direct-SCAL batched generation
+                        with --model <dir> and --h6 <file>. Supply --prompts-jsonl
+                        <file> or --prompt-ids-file <file>. With a token ID file,
+                        --repeat-prompts <n> sets the request count (default: --lanes).
+                        Use --out-jsonl <file> to save results.
+  --q3-direct-batch-worker and --q4-direct-batch-worker are internal socket entry points.
   --q4-save-readout <new-file>  With --q4-direct-plan token, save private hidden
                         rows, full logit digests and argmax IDs for --q4-v5-readout.
                         One greedy request with --max-new 1..128. Exclude capture

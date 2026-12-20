@@ -12,7 +12,7 @@ use super::batch::{BatchLaneServer, DirectLaneAdmit};
 use crate::{
     engine::{
         EngineConfig, FeedHead, GenEngine, GenParams, GenReport, LaneDone, LaneFeed, LaneJob,
-        LaneOut, LaneView,
+        LaneOut, LaneSteps, LaneView,
     },
     model_spec::ModelSpec,
     vision::{preprocess::PreparedImage, VisionSpec},
@@ -256,7 +256,7 @@ struct Proxy {
 pub fn start(cfg: &EngineConfig, h6: &Path) -> Reply<Box<dyn GenEngine>> {
     let spec = super::descriptor(cfg)?;
     let lanes = cfg.lanes.max(1);
-    let (mem_report, planned_total) = if lanes > 1 {
+    let (mem_report, planned_total): (crate::engine::mem_report::MemReport, u64) = if lanes > 1 {
         super::batch::plan_report_batch(lanes as u32, cfg.max_ctx as u32)?
     } else {
         super::engine::plan_report()?
@@ -494,6 +494,7 @@ impl GenEngine for Proxy {
         let mut active: Vec<Option<LaneJob>> = (0..b).map(|_| None).collect();
         let mut prompt_lens = vec![0u64; b];
         let mut generated = vec![0u64; b];
+        let mut lane_steps = vec![LaneSteps::default(); b];
         let mut exclusive_active = false;
 
         let res = (|| -> Reply<()> {
@@ -571,9 +572,10 @@ impl GenEngine for Proxy {
                                 })));
                                 continue;
                             }
-                            (job.out)(LaneOut::Started { lane: free_idx, steps: false });
+                            (job.out)(LaneOut::Started { lane: free_idx, steps: true });
                             prompt_lens[free_idx] = job.prompt.len() as u64;
                             generated[free_idx] = 0;
+                            lane_steps[free_idx] = LaneSteps::default();
                             active[free_idx] = Some(job);
                             admit_indices.push(free_idx);
                             if exclusive {
@@ -633,6 +635,7 @@ impl GenEngine for Proxy {
                             if let Some(job) = active.get_mut(idx).and_then(|s| s.as_mut()) {
                                 generated[idx] += 1;
                                 (job.out)(LaneOut::Token(tok));
+                                lane_steps[idx].report(generated[idx], 0, 0, &mut job.out);
                             }
                         }
                         let n_dones = self.link.recv_u64().map_err(|e| e.to_string())? as usize;

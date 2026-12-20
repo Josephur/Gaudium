@@ -1030,6 +1030,9 @@ fn print_usage() {
          \x20                       lookup beside the binary.\n\
          \x20 GAUDIUM_MG_DRAFT_DEBUG Set (any value) = log per-cycle Muse Glimmer DFlash2\n\
          \x20                       draft/selector/target token comparisons to stderr.\n\
+         \x20 GAUDIUM_MG_PF_PROF   Set (any value) to profile the first Muse Glimmer prefill tile.\n\
+         \x20 GAUDIUM_MG_TIMING    Set (any value) to log timing for the first four Muse Glimmer\n\
+         \x20                       DFlash2 cycles.\n\
          \x20 GAUDIUM_SYNAPSE_LIB   The SynapseAI library to load, tried before\n\
          \x20                       /usr/lib/habanalabs/libSynapse.so and the loader's search path\n\
          \x20 GAUDIUM_<KERNEL>_ELF  One TPC kernel's ELF file, read by the graph-compiler glue. When\n\
@@ -1287,6 +1290,18 @@ fn print_usage() {
          \x20 --mg-direct-verify <model> <ref> <kernels> <H6>  Verify Muse Glimmer Direct-SCAL\n\
          \x20                       kernels, layers and full-model logits against CPU references\n\
          \x20                       (opens the leased card; no server).\n\
+         \x20 --q3-direct-batch     Run standalone Qwen3.8 Direct-SCAL batched generation.\n\
+         \x20 --q4-direct-batch     Run standalone Qwen4 Direct-SCAL batched generation.\n\
+         \x20                       Both require --model <dir>, --kernels <dir> and --h6 <file>.\n\
+         \x20                       Use --lanes <n> for concurrency, --prompts <file> for JSONL\n\
+         \x20                       requests and --out <file> for JSONL results. Qwen4 also\n\
+         \x20                       accepts --input and --output as aliases.\n\
+         \x20 --mg-direct-batch     Run standalone Muse Glimmer Direct-SCAL batched generation\n\
+         \x20                       with --model <dir> and --h6 <file>. Supply --prompts-jsonl\n\
+         \x20                       <file> or --prompt-ids-file <file>. With a token ID file,\n\
+         \x20                       --repeat-prompts <n> sets the request count (default: --lanes).\n\
+         \x20                       Use --out-jsonl <file> to save results.\n\
+         \x20 --q3-direct-batch-worker and --q4-direct-batch-worker are internal socket entry points.\n\
          \x20 --q4-save-readout <new-file>  With --q4-direct-plan token, save private hidden\n\
          \x20                       rows, full logit digests and argmax IDs for --q4-v5-readout.\n\
          \x20                       One greedy request with --max-new 1..128. Exclude capture\n\

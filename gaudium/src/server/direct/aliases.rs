@@ -322,8 +322,8 @@ pub fn run_routed_server(
     reader: Option<&str>,
     schedule: Option<&str>,
 ) -> Result<(), String> {
-    let has_q4_batch = q4.as_ref().is_some_and(|a| {
-        a.ids.iter().any(|id| {
+    let all_q4_batched = q4.as_ref().is_some_and(|a| {
+        a.ids.iter().all(|id| {
             let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
             let par = own.and_then(|o| o.parallel).unwrap_or(cfg.parallel);
             let ctx = own.and_then(|o| o.max_ctx).unwrap_or(cfg.max_ctx);
@@ -335,7 +335,7 @@ pub fn run_routed_server(
         q3.as_ref().map_or(&[], |a| a.ids),
         q4.as_ref().map_or(&[], |a| a.ids),
         mg.as_ref().map_or(&[], |a| a.ids),
-        has_q4_batch,
+        all_q4_batched,
     )?;
     if cfg
         .card_queue

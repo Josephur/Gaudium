@@ -372,6 +372,20 @@ fn every_live_engine_runs_the_shared_taps_or_is_pending() {
             );
             continue;
         }
+        if module == "muse_glimmer/direct/worker" {
+            let owner = fs::read_to_string(engine_dir.join("muse_glimmer/direct/engine.rs"))
+                .expect("Direct Muse Glimmer owner");
+            assert!(src.contains("super::descriptor(cfg)?"));
+            assert!(owner.contains("nic::options::untapped_reason("));
+            continue;
+        }
+        if matches!(
+            module.as_str(),
+            "qwen3/direct/batch_worker" | "qwen4/direct/batch_worker"
+        ) {
+            assert!(src.contains("nic::options::untapped_reason("));
+            continue;
+        }
         if module == "muse_glimmer/direct/engine" {
             // Muse Glimmer Direct describes its taps but does not run them yet: it must
             // reject NIC tap flags cleanly at load.
