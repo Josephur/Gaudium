@@ -145,3 +145,5 @@ and backward from batch end. The two endpoints for each percentile
 are timing bounds for that one run. The median averages the middle pair
 for an even count and p95 uses nearest rank. A contradiction fails the
 check. Use original logs with the printed precision intact.
+
+See [measured lane counts](../../../docs/measurements/qwen4-direct-token/batches.md) for the three workload comparisons.
