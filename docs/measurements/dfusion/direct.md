@@ -205,11 +205,15 @@ four held-out prompts. The last column includes device reservations.
 | Target | Exam | Prompt tokens | Prefill ms | Prefill tok/s | Target decode tok/s | Seed decode tok/s | Seed end-to-end tok/s | Seed ms/step | AL | Accepted / proposed | HBM GiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Qwen3.8 BF16 | 47.40% | 56 | 37.53 | 1,492 | 41.64 | 210.48 | 203.02 | 25.21 | 5.306 | 155 / 252 | 52.33 |
+| Qwen3.8 FP8 | 50.34% | 56 | 28.19 | 1,987 | 66.86 | 335.62 | 321.06 | 16.26 | 5.457 | 156 / 245 | 29.84 |
+| Qwen4 BF16 | 65.76% | 67 | 63.62 | 1,053 | 147.71 | 347.28 | 312.50 | 11.22 | 3.898 | 142 / 252 | 78.28 |
 
-Qwen3.8 BF16 trained on 570 examples in six synthetic lessons and
-completed the first evaluation in 25.70 seconds of total background
-generation. The four exam labels matched the detector. Offline inspection
-confirmed a fixed rank of eight and 8,864 trainable coefficients.
+The Qwen seeds each trained on 570 examples in six synthetic lessons.
+The first evaluation finished after 25.70 seconds of total background
+generation for Qwen3.8 BF16, 16.02 seconds for Qwen3.8 FP8 and 8.35
+seconds for Qwen4 BF16. Each detector matched all four exam labels.
+Offline inspection of the Qwen3.8 BF16 seed confirmed a fixed rank of
+eight and 8,864 trainable coefficients.
 
 ### Reusing the same trained head on unfamiliar replies
 
@@ -228,11 +232,13 @@ times for the 67 tokens after prefill, excluding vision processing.
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Qwen3.8 FP8 | 0 / 469 | 1,077.94 | 1,002.20 | 0 / 0 | 1,003.12 | 1,002.48 |
 | Qwen4 BF16 | 0 / 469 | 820.08 | 473.94 | 0 / 0 | 456.48 | 493.19 |
+| Muse Glimmer BF16 | 3 / 960 | 2,262.15 | 1,903.55 | 2 / 15 | 1,857.97 | 1,903.84 |
 
 The trade-off depends on the reply. For the 192-token JSON probe, Qwen4
 fell from 381.89 to 336.93 decode tok/s when allowed to skip. The warm
 target alone ran at 146.63 tok/s after restart. Qwen3.8 FP8 went from
 335.52 to 335.33 tok/s, compared with 66.82 tok/s for the warm target.
+Muse Glimmer went from 141.56 to 111.40 tok/s with a 35.19 tok/s target.
 All 192 greedy IDs and all 68 IDs of a separate sampled prefix matched
 K=0 in both configurations.
 

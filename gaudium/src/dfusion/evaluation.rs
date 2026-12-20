@@ -21,6 +21,7 @@ use std::{
 };
 
 const OUTPUT: u64 = 96;
+const REASONING_OUTPUT: u64 = 256;
 const MIN_PROPOSALS: u64 = 64;
 const MARGIN: f64 = 0.005;
 
@@ -30,7 +31,10 @@ const MARGIN: f64 = 0.005;
 pub(super) enum PromptFormat {
     Default,
     Qwen4,
-    Template(Box<crate::server::OneTurnTemplate>),
+    Template {
+        template: Box<crate::server::OneTurnTemplate>,
+        exam_tokens: u64,
+    },
 }
 
 impl PromptFormat {
@@ -46,15 +50,21 @@ impl PromptFormat {
         if text.uses_qwen4_protocol() {
             return Ok(Self::Qwen4);
         }
-        Ok(crate::server::OneTurnTemplate::load(&text)?
-            .map_or(Self::Default, |template| Self::Template(Box::new(template))))
+        Ok(
+            crate::server::OneTurnTemplate::load(&text)?.map_or(Self::Default, |template| {
+                Self::Template {
+                    template: Box::new(template),
+                    exam_tokens: OUTPUT,
+                }
+            }),
+        )
     }
 
     pub(super) fn encode(&self, tok: &Tokenizer, text: &str) -> Result<Vec<i32>, String> {
         match self {
             Self::Qwen4 => crate::model_text::encode_qwen4_one_turn(tok, text, None, false),
-            Self::Template(t) => {
-                let prompt = t.render_effort(text, None, Some(t.brief_effort()))?;
+            Self::Template { template, .. } => {
+                let prompt = template.render_effort(text, None, Some(template.brief_effort()))?;
                 Ok(tok.encode(&prompt, true))
             }
             Self::Default if tok.token_id("<|im_start|>").is_some() => {
@@ -64,15 +74,64 @@ impl PromptFormat {
         }
     }
 
-    /// A new effort level changes the exam. Preserve the signatures of
+    // TODO(rusty-bends-overhaul): a longer response must fit the same
+    // prompt reserve as a foreground request. The original 96-token
+    // request still goes through each engine's ordinary length checks.
+    pub(super) fn output_for(&self, prompt_len: u64, max_ctx: u64) -> u64 {
+        if !matches!(self, Self::Template { template, .. } if template.brief_effort() != "none") {
+            return OUTPUT;
+        }
+        crate::core::budget::advertised_served_ctx(max_ctx)
+            .saturating_sub(prompt_len)
+            .clamp(OUTPUT, REASONING_OUTPUT)
+    }
+
+    /// Some chat templates require a reasoning preamble. On the original
+    /// 96-token budget entire cases could end before the visible answer.
+    /// Use a common allowance across the exam, including on small owners.
+    pub(super) fn plan_exam(
+        &mut self,
+        tok: &Tokenizer,
+        course: &Curriculum,
+        max_ctx: u64,
+    ) -> Result<(), String> {
+        let mut limit = self.output_for(0, max_ctx);
+        for prompt in &course.exams {
+            if limit == OUTPUT {
+                break;
+            }
+            let count = self.encode(tok, &prompt.text)?.len() as u64;
+            limit = limit.min(self.output_for(count, max_ctx));
+        }
+        if let Self::Template { exam_tokens, .. } = self {
+            *exam_tokens = limit;
+        }
+        Ok(())
+    }
+
+    fn exam_tokens(&self) -> u64 {
+        match self {
+            Self::Template { exam_tokens, .. } => *exam_tokens,
+            _ => OUTPUT,
+        }
+    }
+
+    /// Effort and response length affect the exam. Preserve the signatures of
     /// templates that already supported switching reasoning off.
     pub(super) fn suite_id(&self, base: [u8; 32]) -> [u8; 32] {
-        if let Self::Template(t) = self {
-            let effort = t.brief_effort();
+        if let Self::Template {
+            template,
+            exam_tokens,
+        } = self
+        {
+            let effort = template.brief_effort();
             if effort != "none" {
                 let mut hash = crate::synapse::recipe_cache::Sha256::new();
                 hash.update(&base);
                 hash.update_str(effort);
+                if *exam_tokens != OUTPUT {
+                    hash.update_u64(*exam_tokens);
+                }
                 return hash.finalize();
             }
         }
@@ -173,7 +232,8 @@ impl Trial {
     ) -> Result<bool, String> {
         let case = &c.exams[self.index];
         let prompt = format.encode(tok, &case.text)?;
-        if prompt.is_empty() || prompt.len() as u64 + OUTPUT + width + 1 > eng.max_ctx() {
+        let max_new = format.exam_tokens();
+        if prompt.is_empty() || prompt.len() as u64 + max_new + width + 1 > eng.max_ctx() {
             return Err("DFusion evaluation prompt does not fit the resident context".into());
         }
         let mut call =
@@ -182,7 +242,7 @@ impl Trial {
                     return Ok(None);
                 }
                 let p = GenParams {
-                    max_new: OUTPUT,
+                    max_new,
                     cache_prompt: false,
                     non_speculative: plain,
                     spec_k: (!plain).then_some(width),
@@ -516,8 +576,8 @@ mod tests {
              {{ level }}:{{ messages[0].content }}",
         )
         .unwrap();
-        let format = PromptFormat::for_model(&dir, ModelFamily::MuseGlimmer).unwrap();
-        let PromptFormat::Template(t) = &format else {
+        let mut format = PromptFormat::for_model(&dir, ModelFamily::MuseGlimmer).unwrap();
+        let PromptFormat::Template { template: t, .. } = &format else {
             panic!("missing recipient template")
         };
         assert_eq!(t.render("Hi", None, true).unwrap(), "high:Hi");
@@ -528,9 +588,37 @@ mod tests {
         let base = [1; 32];
         assert_ne!(format.suite_id(base), base);
         assert_ne!(format.suite_id(base), format.suite_id([2; 32]));
+        let previous = format.suite_id(base);
+        let tok = crate::tokenizer::test_tokenizer(&[]);
+        let (_, _, course) = setup();
+        let longest = course
+            .exams
+            .iter()
+            .map(|p| format.encode(&tok, &p.text).unwrap().len() as u64)
+            .max()
+            .unwrap();
+        let reserved = crate::core::budget::engine_ctx_reserve();
+        assert_eq!(format.output_for(u64::MAX, 1), OUTPUT);
+        format.plan_exam(&tok, &course, 4096).unwrap();
+        assert_eq!(format.exam_tokens(), REASONING_OUTPUT);
+        let longer = format.suite_id(base);
+        assert_ne!(longer, previous);
+        format.plan_exam(&tok, &course, 1_048_576).unwrap();
+        assert_eq!(format.suite_id(base), longer);
+        format
+            .plan_exam(&tok, &course, longest + reserved + 144)
+            .unwrap();
+        assert_eq!(format.exam_tokens(), 144);
+        assert_ne!(format.suite_id(base), longer);
+        format
+            .plan_exam(&tok, &course, longest + reserved + OUTPUT)
+            .unwrap();
+        assert_eq!(format.suite_id(base), previous);
         std::fs::write(&path, "{{ enable_thinking }}:{{ messages[0].content }}").unwrap();
         let off = PromptFormat::for_model(&dir, ModelFamily::MuseGlimmer).unwrap();
         assert_eq!(off.suite_id(base), base);
+        assert_eq!(off.output_for(1, 4096), OUTPUT);
+        assert_eq!(PromptFormat::Qwen4.output_for(1, 4096), OUTPUT);
         assert_eq!(PromptFormat::Qwen4.suite_id(base), base);
         std::fs::remove_dir_all(dir).unwrap();
     }

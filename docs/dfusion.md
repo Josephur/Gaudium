@@ -181,7 +181,11 @@ interval to isolate collection.
 
 For Muse Glimmer, try `--effort low --max-tokens 256`. When a template
 cannot disable reasoning, background lessons and exams use the lowest
-level the template supports. This leaves live requests under caller control.
+level the template supports and allow up to 256 output tokens, subject to
+the available context. The other templates use 96. All cases in an exam
+get the same limit. Changing that limit clears the old validation and staged
+promotion when you resume. The deployed head and training progress survive.
+Live requests keep the caller's settings.
 
 To test a seed on a recurring task, follow the
 [JSON seed exercise](measurements/dfusion/direct.md#train-a-seed-on-a-recurring-schema).
@@ -339,7 +343,11 @@ has an accepted length of six. The two measurements answer different questions.
 often the automatic detector agreed with its held-out labels. The detector receives
 the K=0 output without the label. In assistant or synthetic mode it uses only that
 reply. With `both` it can also use the prompt, and in prompt-only mode it sees
-only the prompt. A reply needs a majority of token votes for one primary category.
+only the prompt. A reply needs a majority of content tokens for one primary
+category. Role headers and control tokens abstain. Reasoning and tool content
+only vote when you select those categories. Unclassified visible text still
+counts toward the total, so a single line of code in a long paragraph cannot
+win by default. A response with no eligible content has no output label.
 An overlapping prompt task can independently match. Each case counts once as a
 match, a different label or unassigned. The API reports these as `label_check`
 with the source in effect during that trial. A single global goal skips this check.

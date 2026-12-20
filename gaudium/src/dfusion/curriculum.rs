@@ -354,8 +354,9 @@ impl Curriculum {
         self.intent(&String::from_utf8_lossy(&bytes))
     }
     /// Use the same intent overlays and output detector as a live request,
-    /// without handing either detector the expected label. Count one vote
-    /// per target token. No majority means no primary label for this case.
+    /// without handing either detector the expected label. Count content
+    /// tokens, including unclassified text. Framing and unrequested reasoning
+    /// or tool channels cannot outvote the visible answer.
     pub fn automatic_labels(
         &self,
         tok: &Tokenizer,
@@ -375,15 +376,32 @@ impl Curriculum {
             return labels;
         }
         let mut segment = Segments::default();
+        // The first role opener may have been supplied by the template.
+        if answer
+            .iter()
+            .copied()
+            .find(|&id| tok.is_special(id))
+            .is_some_and(|id| tok.token_bytes(id) == b"<|message|>")
+        {
+            segment.begin(Some("other"));
+        }
         let mut votes = [0usize; MAX_GOALS];
+        let mut eligible = 0;
         for &id in answer {
             let (kind, lang) = segment.feed_token(tok, id);
+            if tok.is_special(id)
+                || segment.recipient == Some("other")
+                || (matches!(kind, "reasoning" | "tool") && self.group(kind) == UNCLASSIFIED)
+            {
+                continue;
+            }
+            eligible += 1;
             let group = self.most_specific(kind, lang, task);
             if group != UNCLASSIFIED {
                 votes[group as usize] += 1;
             }
         }
-        if let Some(i) = votes.iter().position(|&n| n > answer.len() / 2) {
+        if let Some(i) = votes.iter().position(|&n| n > eligible / 2) {
             labels |= 1 << i;
         }
         labels
@@ -899,6 +917,67 @@ mod tests {
             Segments::default().feed(b"</think>\n def start():").0,
             "code"
         );
+    }
+    #[test]
+    fn a_long_unselected_channel_cannot_outvote_the_visible_reply() {
+        let mut args = super::super::config::Arguments::default();
+        args.set("--dfusion-file", "labels.dfusion".into()).unwrap();
+        args.set("--dfusion-threshold", "code=80,json=45".into())
+            .unwrap();
+        let c = Curriculum::new(&args.finish().unwrap().unwrap()).unwrap();
+        let tok = framed_tokenizer();
+        let hidden = format!(" to=self<|message|>{}", "planning ".repeat(20));
+        let visible = format!("{hidden}<|eom|><|start|>assistant to=user<|message|>");
+        let prompt = tok.encode("Write a function in Rust", false);
+        assert_eq!(
+            c.automatic_labels(&tok, &prompt, &tok.encode(&hidden, true), Source::Both),
+            0
+        );
+        let vote = |text: &str| {
+            c.automatic_labels(
+                &tok,
+                &[],
+                &tok.encode(&format!("{visible}{text}"), true),
+                Source::Synthetic,
+            )
+        };
+        assert_eq!(vote(""), 0);
+        assert_eq!(vote("A plain sentence about trees."), 0);
+        assert_eq!(vote(r#"[{"id":1,"name":"test"#), 1 << c.group("json"));
+        assert_eq!(vote("fn sum() -> i32 { 42 }"), 1 << c.group("code"));
+        // Unmarked prose still counts against the code majority.
+        assert_eq!(
+            vote("An explanation without any source code, then one line.\n```rust\nfn f() {}"),
+            0
+        );
+    }
+    #[test]
+    fn selected_reasoning_and_tool_channels_are_scored_on_their_own_content() {
+        let mut args = super::super::config::Arguments::default();
+        args.set("--dfusion-file", "labels.dfusion".into()).unwrap();
+        args.set("--dfusion-threshold", "code=80,reasoning=35,tool=60".into())
+            .unwrap();
+        let c = Curriculum::new(&args.finish().unwrap().unwrap()).unwrap();
+        let tok = framed_tokenizer();
+        for (recipient, label) in [("self", "reasoning"), ("my_long_function", "tool")] {
+            let reply = format!(" to={recipient}<|message|>a<|eom|>");
+            let ids = tok.encode(&reply, true);
+            assert_eq!(
+                c.automatic_labels(&tok, &[], &ids, Source::Assistant),
+                1 << c.group(label)
+            );
+            let empty = reply.replace(">a<", "><");
+            assert_eq!(
+                c.automatic_labels(&tok, &[], &tok.encode(&empty, true), Source::Assistant),
+                0
+            );
+            let longer =
+                format!("{reply}<|start|>assistant to=user<|message|>fn sum() -> i32 {{ 42 }}");
+            assert_eq!(
+                c.automatic_labels(&tok, &[], &tok.encode(&longer, true), Source::Assistant),
+                1 << c.group("code")
+            );
+        }
     }
     #[test]
     fn held_out_checks_cannot_supply_the_label_to_the_detector() {

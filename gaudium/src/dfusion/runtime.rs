@@ -480,20 +480,21 @@ impl Runtime {
         );
         let binding = Binding::new(&cfg.model_dir, draft, kind, vocab, &precision)?;
         let format = PromptFormat::for_model(&cfg.model_dir, model.family)?;
-        Self::create_with_format(o, binding, tok, format, teacher_only)
+        Self::create_with_format(o, binding, tok, format, teacher_only, cfg.max_ctx)
     }
 
     #[cfg(test)]
     fn create(o: Options, binding: Binding, tok: Arc<Tokenizer>) -> Result<Self, String> {
-        Self::create_with_format(o, binding, tok, PromptFormat::Default, false)
+        Self::create_with_format(o, binding, tok, PromptFormat::Default, false, 4096)
     }
 
     fn create_with_format(
         mut o: Options,
         binding: Binding,
         tok: Arc<Tokenizer>,
-        format: PromptFormat,
+        mut format: PromptFormat,
         teacher_only: bool,
+        max_ctx: u64,
     ) -> Result<Self, String> {
         let kind = binding.kind;
         if let Some(sensor) = &o.sensor {
@@ -528,6 +529,7 @@ impl Runtime {
         }
         let mut dirty = false;
         if !s.readonly {
+            format.plan_exam(&tok, &course, max_ctx)?;
             if s.goals != o.goals {
                 s.goals = o.goals.clone();
                 dirty = true;
@@ -1499,7 +1501,7 @@ impl Runtime {
         let p = GenParams {
             dfusion: (!seed).then(|| tap.clone()),
             non_speculative: seed,
-            max_new: 96,
+            max_new: sh.format.output_for(ids.len() as u64, eng.max_ctx()),
             cache_prompt: false,
             extra_eos_ids: sh.tokenizer.token_id("<|im_end|>").into_iter().collect(),
             ..GenParams::default()
@@ -1586,6 +1588,7 @@ mod tests {
                 Arc::new(test_tokenizer(&[])),
                 PromptFormat::Default,
                 teacher_only,
+                4096,
             )
         }
     }
@@ -1850,6 +1853,7 @@ mod tests {
                 Arc::new(test_tokenizer(&[])),
                 PromptFormat::Default,
                 false,
+                4096,
             )
             .unwrap();
             rt.shared
