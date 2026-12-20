@@ -13,7 +13,7 @@ class DFusionCheck(unittest.TestCase):
     def setUp(self):
         self.args = SimpleNamespace(model="demo", max_tokens=64, effort=None, image=True,
                                     wait_steps=0, require_proposals=False, retrieval=None,
-                                    compare_k0=False, pairs=0)
+                                    compare_k0=False, pairs=0, records=False)
         self.requests = []
         self.teacher = False
         self.change = None
@@ -62,6 +62,26 @@ class DFusionCheck(unittest.TestCase):
         self.change = 6
         with self.assertRaisesRegex(ValueError, "prose enabled.*index 1"):
             self.run_check()
+
+    def test_record_schema_checks_sampling_without_labelling_the_image_as_json(self):
+        self.args.records = True
+        def serve(path, body=None):
+            reply = self.call(path, body)
+            if not body:
+                reply["state"]["goals"] = [dict(category="json")]
+            return reply
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            check(serve, self.args)
+        self.assertEqual(len(self.requests), 12)
+        first, sampled, image, after = self.requests[2::3]
+        self.assertIn("501", first["messages"][0]["content"])
+        self.assertEqual(first["gaudium_dfusion_category"], "json")
+        self.assertEqual(sampled["gaudium_dfusion_category"], "json")
+        self.assertEqual(first["temperature"], 0)
+        self.assertGreater(sampled["temperature"], 0)
+        self.assertNotIn("gaudium_dfusion_category", image)
+        self.assertEqual(first, after)
 
     def test_alternating_latency_excludes_warmup_and_compares_every_token(self):
         self.args.image = False

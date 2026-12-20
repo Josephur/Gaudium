@@ -25,6 +25,9 @@ CODE = ("Write a compact Rust function to merge two sorted vectors of integers a
         "tests for duplicates and empty inputs. Return only Rust code.")
 PROSE = ("Write four vivid paragraphs about discovering a sleeping city under a lake. "
          "Describe the evening, the dive and the return at dawn.")
+RECORDS = ("Return a valid JSON array of ten records, with fields id (integer), status "
+           "(queued), enabled (false) and amount (zero). Start the ids at 501 and increment "
+           "by one. No commentary.")
 IMAGE = Path(__file__).resolve().parents[2] / "gaudium/tests/data/vision/inkling2/img_200x120.png"
 
 
@@ -36,12 +39,16 @@ def illustrated(text):
     ]
 
 
-def cases(image):
-    yield "code", CODE, False
-    yield "prose", PROSE, True
+def cases(image, records):
+    if records:
+        yield "json", RECORDS, False, "json"
+        yield "json_sample", RECORDS, True, "json"
+    else:
+        yield "code", CODE, False, "code"
+        yield "prose", PROSE, True, "prose"
     if image:
-        yield "image", illustrated("Describe this image. Which colors are visible?"), False
-        yield "after_image", CODE, False
+        yield "image", illustrated("Describe this image. Which colors are visible?"), False, "prose"
+        yield "after_image", RECORDS if records else CODE, False, "json" if records else "code"
 
 
 def retrieval(call, base, image, length):
@@ -126,8 +133,9 @@ def check(call, args):
     print(f"{model} backend={start['backend']} teacher_only={start['teacher_only']} "
           f"steps={start['steps']} active_rank={start['active_rank']}", flush=True)
     total = 0
-    tasks = [("retrieval", "", False)] if args.retrieval else cases(args.image)
-    for name, content, sample in tasks:
+    tasks = ([("retrieval", "", False, "retrieval")] if args.retrieval
+             else cases(args.image, args.records))
+    for name, content, sample, label in tasks:
         body = dict(model=model, messages=[dict(role="user", content=content)], stream=False,
                     max_tokens=args.max_tokens, gaudium_return_tokens=True, seed=91234,
                     temperature=0.6 if sample else 0)
@@ -137,7 +145,6 @@ def check(call, args):
             body.update(chat_template_kwargs=dict(enable_thinking=False))
         if sample:
             body.update(top_p=0.92, min_p=0.07, top_k=30)
-        label = "code" if name in ("code", "after_image") else "prose"
         on = dict(gaudium_dfusion=True)
         if label in labels:
             on["gaudium_dfusion_category"] = label
@@ -209,6 +216,8 @@ def main():
     parser.add_argument("--model", help="require this DFusion model ID")
     parser.add_argument("--api-key-env", help="environment variable holding the API key")
     parser.add_argument("--image", action="store_true", help="check the bundled PNG, then text again")
+    parser.add_argument("--records", action="store_true",
+                        help="try the JSON practice schema with a new starting ID, greedy and sampled")
     parser.add_argument("--effort", help="explicit reasoning effort, e.g. low for Muse Glimmer")
     parser.add_argument("--max-tokens", type=int, default=64)
     tests = parser.add_mutually_exclusive_group()
@@ -225,6 +234,8 @@ def main():
     args = parser.parse_args()
     if args.pairs < 0:
         parser.error("use a nonnegative number of pairs")
+    if args.records and args.retrieval:
+        parser.error("choose one of --records and --retrieval")
     if args.retrieval is not None and not 1024 <= args.retrieval <= 1_048_576:
         parser.error("retrieval length must be between 1,024 and 1,048,576 tokens")
     if args.compare_k0 and not args.retrieval:

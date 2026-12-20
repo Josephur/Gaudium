@@ -183,6 +183,12 @@ For Muse Glimmer, try `--effort low --max-tokens 256`. When a template
 cannot disable reasoning, background lessons and exams use the lowest
 level the template supports. This leaves live requests under caller control.
 
+To test a seed on a recurring task, follow the
+[JSON seed exercise](measurements/dfusion/direct.md#train-a-seed-on-a-recurring-schema).
+The `--records` check uses the same fields and a starting ID absent from the
+supplied practice and exam prompts. It compares greedy and sampled output
+tokens, including truncated replies. It does not validate JSON syntax.
+
 To test long prompts, start a server with `--prefix-cache 0`. The following
 check asks the server to count the full prompt, including the image and
 chat template, before generation. It puts three codes near 10%, 50% and

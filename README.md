@@ -16,7 +16,7 @@ streaming ghost drafts, skills, MCP tools and reviewed workspace edits.
 
 What the engine does today:
 
-- Runs the Qwen3, Qwen3.5 / 3.8, Qwen3.6 MoE and Qwen4 MoE models, Gemma 4 and Inkling 2
+- Runs the Qwen3, Qwen3.5 / 3.8, Qwen3.6 MoE and Qwen4 MoE models, Muse Glimmer, Gemma 4 and Inkling 2
   ([Supported models](#supported-models)), from Safetensors checkpoints in BF16 or FP8, and
   from GGUF files for Qwen3.5 / 3.8 and Inkling 2.
 - Speculative decoding with several drafter kinds (DSpine, a DFlash2 block drafter, a model's
@@ -67,11 +67,16 @@ What the engine does today:
 The engine reads a checkpoint's `config.json` (or a GGUF file's metadata) and picks the model
 family from it. The Checkpoints column names the ones the engine is developed and measured with.
 
+For Direct, see the [DFusion compatibility table](docs/dfusion.md#choose-a-starting-point)
+for the supported target weights, drafters, context sizes and seed options.
+Some combinations in the engine-wide list below require another backend.
+
 | Family | Checkpoints | Weights | Speculative decoding | Images | Several requests at once (`--parallel`) |
 |---|---|---|---|---|---|
 | Qwen3.5 / Qwen3.8 (hybrid DeltaNet + attention, dense) | Qwen3.8-27B | BF16, FP8 (also an FP8 K/V cache), GGUF | DSpine, DFlash2, own MTP head | yes, and video | yes (concurrent text and images with per-lane decode RoPE) |
 | Qwen3.6 MoE | Qwen3.6-35B-A3B | BF16, FP8, GGUF | own MTP head, DFlash2 | yes | yes: dense or routed form, text and images, K = 0, MTP head or DFlash2 (`--moe-lanes <id>=off` for one lane; a host-spilled expert cache stays at one lane) |
-| Qwen4 MoE | Qwen4-35B-A3B | BF16, FP8 | DFlash2 (optionally gated by the MTP head: `--mtp-gate`, or `GAUDIUM_MTP_GATE=1` for the server), own MTP head; greedy requests only | yes | yes: text and images, K = 0, MTP head, or DFlash2 (uncached experts only; BF16 card-verified, FP8 unit-tested) |
+| Qwen4 MoE | Qwen4-35B-A3B | BF16, FP8 | DFlash2 (optionally gated by the MTP head: `--mtp-gate`, or `GAUDIUM_MTP_GATE=1` for the server), own MTP head. Direct supports greedy and sampled DFlash2 on one BF16 lane. | yes | yes: text and images, K = 0, MTP head, or DFlash2 (uncached experts only; BF16 card-verified, FP8 unit-tested) |
+| Muse Glimmer | Muse-Glimmer-1.5-30B | BF16 | Direct DFlash2 assistant or DFusion seed on one lane | host vision on one lane | concurrent text at K = 0, including DFusion teacher mode |
 | Qwen3 (dense) | Qwen3-8B | BF16, FP8 | DSpine | no | yes |
 | Gemma 4 | E2B, E4B, 12B, 31B | BF16, FP8 | matching `-assistant` drafter or `DFlashDraftModel` via `--spec dflash2` | yes (no video), and audio on E2B / E4B / 12B | yes: K = 0, `-assistant`, or text-only DFlash (image and audio requests run exclusively; no cross-request prefix reuse) |
 | Inkling 2 | Inkling-2-Mini | BF16, FP8, GGUF | own block drafter (`--draft-model <id>=mtp`) | yes | yes: text and images, K = 0 or own MTP drafter (`--draft-model <id>=mtp`) |
@@ -86,7 +91,8 @@ Notes:
 - **Images with a drafter.** DSpine, the Qwen models' DFlash2 drafters and MTP heads,
   Inkling 2's own drafter and Gemma 4's `-assistant` drafter all run with image input. A model
   with any other drafter is served text only.
-- **Sampled requests on Qwen4 MoE.** They decode without the drafter (K = 0).
+- **Sampled requests on Qwen4 MoE.** Single-lane Direct can verify proposals
+  with the seeded host sampler. Other backends use K = 0 for sampled requests.
 - **More detail.** `gaudium --help` ([`docs/reference.md`](docs/reference.md)) has every option
   per family. `gaudium --inspect-model <dir|file.gguf>` checks a checkpoint without opening the
   card.

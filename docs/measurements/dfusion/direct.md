@@ -58,6 +58,7 @@ was passed as a PNG with a question about its colors.
 | Qwen3.8-27B from a seed | FP8 | 64/64 | 64/64 | 64/64 | 64/64 | 557 | 1.20% / 0.79% |
 | Qwen4-35B-A3B with DFlash2 | BF16 | 64/64 | 64/64 | 64/64 | 64/64 | 483 | 43.88% / 9.39% |
 | Qwen4-35B-A3B from a seed | BF16 | 64/64 | 64/64 | 64/64 | 64/64 | 601 | 0.47% / 0.15% |
+| Muse-Glimmer-1.5-30B with DFlash2 | BF16 | 64/64 | 64/64 | 64/64 | 64/64 | 1,043 | 18.93% / 8.69% |
 | Muse-Glimmer-1.5-30B from a seed | BF16 | 64/64 | 64/64 | 64/64 | 64/64 | 2,077 | 0.81% / 0.48% |
 
 The four fractions count token IDs matching K=0. The last column measures
@@ -93,6 +94,12 @@ lesson. The candidate ran at 0.908× and 0.869× K=0 on code and prose
 respectively, so the target kept generating on its own. After saving and
 freezing, all four comparisons also matched at 256 output tokens each.
 
+With the Muse Glimmer assistant, a foreground code request interrupted
+validation. All 64 tokens matched the target. The trial then finished
+and retained the original assistant. Offline inspection confirmed 1,043
+examples and three lessons. After freezing, the assistant also matched all
+four 256-token controls, including the image and the text request after it.
+
 ### Reproduce the short training run
 
 Start with the [Direct launch instructions](../../dfusion.md#start-and-resume)
@@ -113,8 +120,8 @@ args=(
 
 Pass `"${args[@]}"` to the server in Bash. The short timers, open rank lock and
 1.0 minimum speedup are test settings. They differ from the defaults.
-For Muse Glimmer the second run used a 768-example interval, a 180-second
-budget and low reasoning effort.
+For Muse Glimmer the resumed seed and the assistant used a 768-example
+interval, a 180-second budget and low reasoning effort.
 The [practice](direct-practice.tsv) and [exam](direct-exam.tsv) prompts are
 synthetic. Some use closely related tasks. Three exam prompts per category
 are enough to exercise the controls but cannot predict everyday acceptance.
@@ -143,13 +150,101 @@ or bonus token. The last column includes runtime reservations.
 | Qwen3.8 FP8 cold seed | 38 | 26.11 | 1,456 | 66.87 | 66.05 | 14.95 | 1.000 | 0 / 0 | 29.84 |
 | Qwen4 BF16 DFlash2 | 49 | 53.38 | 918 | 293.54 | 238.06 | 11.30 | 3.316 | 44 / 79 | 79.43 |
 | Qwen4 BF16 cold seed | 49 | 52.28 | 937 | 147.18 | 132.99 | 6.79 | 1.000 | 0 / 0 | 78.28 |
+| Muse Glimmer BF16 DFlash2 | 178 | 179.09 | 994 | 101.79 | 80.07 | 44.21 | 4.500 | 50 / 210 | 72.13 |
 | Muse Glimmer BF16 seed before promotion | 178 | 177.78 | 1,001 | 35.20 | 32.51 | 28.41 | 1.000 | 0 / 0 | 67.01 |
 
 Timings and counts are card observations (tier A). Physical HBM traffic,
 engine overlap and bubble time were not collected. These functional checks
 do not establish a throughput improvement or a bound on latency.
 
-### Qwen4 long prompts with vision
+## Train a seed on a recurring schema
+
+To try a short autonomous run, use a single-lane Direct server with no
+draft checkpoint and `--prefix-cache 0`. From the repository root, add the
+following options to the regular model, kernel and device flags. Use a fresh
+file in a private directory. The short timers are for this test.
+
+```sh
+cases=docs/measurements/dfusion
+args=(
+  --dfusion-file "$RUN/records.dfusion" --dfusion-threshold json=45%
+  --dfusion-modes autonomous --dfusion-source synthetic
+  --dfusion-prompts "$cases/practice.tsv" --dfusion-eval "$cases/exam.tsv"
+  --dfusion-interval 512 --dfusion-time 180s
+  --dfusion-idle-after 1s --dfusion-autonomous-after 1s --idle-park 0
+)
+```
+
+Pass `"${args[@]}"` to the server. The six [practice prompts](practice.tsv)
+and four [exam prompts](exam.tsv) ask for the same fields with different
+starting IDs. When the first trial finishes, pause training in the DFusion
+panel. Check for a positive `active_rank`. A rejected candidate leaves a
+cold seed running at K=0. Keep the rejection and inspect the per-category
+validation and speed figures before drawing a conclusion.
+
+Use the base URL without `/v1`. Add `--effort low` for Muse Glimmer and
+`--image` to include an unrelated image and a return to the text task.
+
+```sh
+python3 tools/quality/check_dfusion.py --base "$SERVER" --records \
+  --max-tokens 192 --require-proposals
+```
+
+The probe starts at ID 501. A strong result on this repeated schema gives
+little information about other JSON shapes, prose or programming tasks.
+
+### Results with a new seed
+
+Each test used a separate file, 4,096 positions, host vision and BF16 KV
+and readout. After the first promotion we paused learning and measured
+the seed and the warm target without prefix reuse. Both greedy and sampled
+192-token responses matched the corresponding K=0 controls. The table
+reports greedy performance. Acceptance in the exam column comes from the
+four held-out prompts. The last column includes device reservations.
+
+| Target | Exam | Prompt tokens | Prefill ms | Prefill tok/s | Target decode tok/s | Seed decode tok/s | Seed end-to-end tok/s | Seed ms/step | AL | Accepted / proposed | HBM GiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen3.8 BF16 | 47.40% | 56 | 37.53 | 1,492 | 41.64 | 210.48 | 203.02 | 25.21 | 5.306 | 155 / 252 | 52.33 |
+
+Qwen3.8 BF16 trained on 570 examples in six synthetic lessons and
+completed the first evaluation in 25.70 seconds of total background
+generation. The four exam labels matched the detector. Offline inspection
+confirmed a fixed rank of eight and 8,864 trainable coefficients.
+
+### Reusing the same trained head on unfamiliar replies
+
+The first version always verified a full block. Each target trained its own
+rank-8 seed on the six lessons, passing the promotion test at 570 examples.
+We then reopened the same files under the policy that can skip unfamiliar
+continuations. The weights and training counts stayed fixed. The validation
+scores cleared because changing the proposal policy changes the exam.
+
+The following checks used single-lane 4,096-position servers with host
+vision, BF16 KV and readout, no prefix reuse, and the same PNG as above.
+Each image answer matched all 68 target tokens. These are single decode
+times for the 67 tokens after prefill, excluding vision processing.
+
+| Target | Always draft, accepted / proposed | Always draft ms | K=0 ms in first run | Allow skips, accepted / proposed | Allow skips ms | K=0 ms after restart |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen3.8 FP8 | 0 / 469 | 1,077.94 | 1,002.20 | 0 / 0 | 1,003.12 | 1,002.48 |
+| Qwen4 BF16 | 0 / 469 | 820.08 | 473.94 | 0 / 0 | 456.48 | 493.19 |
+
+The trade-off depends on the reply. For the 192-token JSON probe, Qwen4
+fell from 381.89 to 336.93 decode tok/s when allowed to skip. The warm
+target alone ran at 146.63 tok/s after restart. Qwen3.8 FP8 went from
+335.52 to 335.33 tok/s, compared with 66.82 tok/s for the warm target.
+All 192 greedy IDs and all 68 IDs of a separate sampled prefix matched
+K=0 in both configurations.
+
+On a 96-token Rust reply, the FP8 seed still attempted 455 proposals
+and accepted three. Qwen3.8 keeps using block verification after the
+first match to replay its recurrent state. The request took 1,476 ms
+versus 1,448 ms with the seed bypassed. Qwen4 tried 14 proposals on its
+Rust reply, with none accepted. Both skipped drafting on the sampled
+96-token prose request. These observations cannot bound overhead on
+other inputs.
+
+## Qwen4 long prompts with vision
 
 The single-lane BF16 Qwen4-35B-A3B server used DFlash2, adaptive width, host
 vision, 1,048,576 positions and a 93.56 GiB HBM plan. Each fresh request
@@ -167,14 +262,21 @@ capture, so the long prompt itself contributed no training examples.
 | 32,768 | DFusion | 3 | 18 | 67.87 | 482.8 | 131.15 | 0.265 | 18.52 | 2.429 | 10 / 21 |
 | 131,072 | DFusion | 3 | 18 | 275.66 | 475.5 | 90.18 | 0.047 | 23.56 | 2.125 | 9 / 22 |
 | 262,144 | DFusion | 3 | 18 | 566.95 | 462.4 | 118.15 | 0.027 | 17.98 | 2.125 | 9 / 24 |
+| 1,048,384 | DFusion | 3 | 18 | 2,740.65 | 382.5 | 100.09 | 0.006 | 28.31 | 2.833 | 11 / 18 |
 
 The 8K and 32K pairs matched on every output token and retrieved all three
 codes. The longer requests check retrieval with DFusion enabled. The first
 K=0 request and each fresh server at 128K and above include model loading
 in end-to-end time. The checkpoint learned four examples across the two
-shorter enabled replies. It resumed at four for the 128K run and five for
-the 256K run, finishing at seven. No head had been promoted. Decode timings
-for these short answers are descriptive.
+shorter enabled replies. The three longer runs reopened the file at four,
+five and seven examples. Offline inspection after the last shutdown
+confirmed nine examples. No head had been promoted.
+
+At the maximum prompt length the response contained only the three codes,
+in order. The local HTTP request took 2,856.43 seconds including loading,
+with 169.84 ms of decode after prefill. This short reply took six launches.
+The 100.09 tok/s figure describes just the 17 tokens after the first token.
+There was no K=0 timing or token comparison at this length.
 
 Use the [retrieval check](../../dfusion.md#check-a-running-server) with
 `--image --retrieval 8192 --compare-k0` to repeat this type of check.
