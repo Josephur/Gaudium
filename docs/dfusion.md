@@ -164,6 +164,25 @@ workload. Authentication can use `--api-key-env KEY_NAME`.
 The check reports visible characters separately because a short answer
 budget can expire before a reasoning model emits any visible text.
 
+To check streaming and request controls on all five generation APIs, use
+a private server with idle or passive learning, `--dfusion-source assistant`
+and no other traffic. This check can train the file. It uses short
+synthetic text and the default template for each endpoint.
+
+```sh
+python3 tools/quality/check_dfusion.py --base "$SERVER" --apis \
+  --max-tokens 32 --wait-steps 60
+```
+
+Each endpoint gets its own target-only reference. The check compares
+both streamed replies against that reference and expects HTTP 400 for
+an invalid category, a non-boolean control and conflicting controls.
+With `--wait-steps`, the check also verifies that K=0 and opt-out leave
+the training queue and step count unchanged. It then waits up to the
+specified number of seconds per endpoint for the enabled request to
+advance training and empty the queue. Allow time for the configured
+idle delay. Omit `--wait-steps` for inference-only testing.
+
 To measure the cost of learning during generation, use a private server
 with `--prefix-cache 0` and `--dfusion-modes passive`. Keep other requests
 off the server during the comparison.

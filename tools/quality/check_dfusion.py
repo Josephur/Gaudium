@@ -118,6 +118,125 @@ def latency(name, pairs):
               f"(range {min(deltas):+.2f}% to {max(deltas):+.2f}%)")
 
 
+def streamed_result(response):
+    """Find the final telemetry frame, including the Responses API envelope."""
+    require(response.headers.get_content_type() == "text/event-stream", "expected an event stream")
+    result = None
+    for line in response:
+        if not line.startswith(b"data:"):
+            continue
+        data = line[5:].strip()
+        if not data or data == b"[DONE]":
+            continue
+        event = json.loads(data)
+        require(isinstance(event, dict) and not event.get("error")
+                and event.get("type") not in ("error", "response.failed"), "stream failed")
+        frame = event.get("response", event)
+        if isinstance(frame, dict) and "gaudium" in frame:
+            require(result is None, "multiple final token frames")
+            result = frame
+    require(result is not None, "missing final token frame")
+    return result
+
+
+def proposals(timings, name, mode, teacher_only):
+    n, k = timings["draft_n"], timings["draft_n_accepted"]
+    require(type(n) is int and type(k) is int and 0 <= k <= n, "invalid proposal counts")
+    if mode == "target" or teacher_only:
+        require(n == 0, f"{name} {mode} unexpectedly drafted tokens")
+    return n, k
+
+
+def compare_ids(reference, ids, name, mode):
+    if ids != reference:
+        first = next((i for i, pair in enumerate(zip(reference, ids))
+                      if pair[0] != pair[1]), min(len(reference), len(ids)))
+        raise ValueError(f"{name} {mode} diverged from target at token index {first}")
+
+
+def api_requests(limit):
+    text = "Write an eight-line Rust function to print every third digit of pi."
+    chat = dict(messages=[dict(role="user", content=text)], max_tokens=limit)
+    prompt = "Write a short Python function.\n\ndef sum_odd(xs):\n"
+    yield "/v1/chat/completions", chat
+    yield "/v1/messages", chat
+    yield "/v1/responses", dict(input=text, max_output_tokens=limit, store=False)
+    yield "/v1/completions", dict(prompt=prompt, max_tokens=limit)
+    yield "/completion", dict(prompt=prompt, n_predict=limit)
+
+
+def check_apis(call, args, status, model, start):
+    """Isolate each opt-out. Never change modes or source permissions."""
+    def current():
+        selected, state = status()
+        require(model == selected, "the selected model changed during the check")
+        return state
+
+    def drained(after=None):
+        deadline = time.monotonic() + args.wait_steps
+        while True:
+            state = current()
+            if not state["buffer"] and (after is None or state["steps"] > after):
+                return state
+            require(time.monotonic() < deadline, "training did not advance and drain before the deadline")
+            time.sleep(0.25)
+
+    labels = {g["category"] for g in start["goals"]}
+    require(labels, "missing DFusion goals")
+    on = dict(gaudium_dfusion=True)
+    if "code" in labels:
+        on["gaudium_dfusion_category"] = "code"
+    if args.wait_steps:
+        require(start["source"] in ("assistant", "both") and not start["read_only"]
+                and start["lock"] != "frozen"
+                and set(start["modes"].split(",")) <= {"passive", "idle"},
+                "progress checks need writable passive or idle training with assistant replies")
+    total = 0
+    for path, query in api_requests(args.max_tokens):
+        body = dict(query, model=model, temperature=0, seed=182, gaudium_return_tokens=True,
+                    stream=False)
+        before = drained()["steps"] if args.wait_steps else None
+        for fields in (dict(gaudium_dfusion_category="unknown category"), dict(gaudium_dfusion=None),
+                       dict(gaudium_dfusion=False, gaudium_dfusion_category=min(labels))):
+            try:
+                call(path, body | fields)
+            except urllib.error.HTTPError as exc:
+                with exc:
+                    require(exc.code == 400 and b"dfusion" in exc.read(1024).lower(),
+                            f"{path} expected a DFusion error, received HTTP {exc.code}")
+            else:
+                raise ValueError(f"{path} accepted an invalid DFusion control")
+        reference = None
+        for mode, flags in (("target", dict(gaudium_method="0")),
+                            ("bypass", dict(stream=True, gaudium_dfusion=False)),
+                            ("enabled", dict(stream=True, **on))):
+            reply = call(path, body | flags)
+            detail = reply["gaudium"]
+            require("gaudium_dfusion" not in str(detail.get("ignored", [])),
+                    f"{path} ignored DFusion controls")
+            ids = detail["tokens"]
+            require(isinstance(ids, list) and 0 < len(ids) <= args.max_tokens
+                    and all(type(i) is int and i >= 0 for i in ids), f"{path} invalid token IDs")
+            n, _ = proposals(reply["timings"], path, mode, start["teacher_only"])
+            if mode == "target":
+                reference = ids
+            else:
+                compare_ids(reference, ids, path, mode)
+            if mode == "enabled":
+                total += n
+            elif args.wait_steps:
+                state = current()
+                require(state["steps"] == before and state["buffer"] == 0,
+                        f"{path} {mode} unexpectedly contributed training examples")
+        progress = ""
+        if args.wait_steps:
+            progress = f", steps {before} -> {drained(before)['steps']}"
+        print(f"{path} matched {len(reference)} tokens, rejected invalid controls{progress}", flush=True)
+    if args.require_proposals:
+        require(total > 0, "enabled requests made no proposals")
+    current()
+
+
 def check(call, args):
     def status():
         data = call("/gaudium/dfusion")
@@ -132,6 +251,8 @@ def check(call, args):
     labels = {g["category"] for g in start["goals"]}
     print(f"{model} backend={start['backend']} teacher_only={start['teacher_only']} "
           f"steps={start['steps']} active_rank={start['active_rank']}", flush=True)
+    if getattr(args, "apis", False):
+        return check_apis(call, args, status, model, start)
     total = 0
     tasks = ([("retrieval", "", False, "retrieval")] if args.retrieval
              else cases(args.image, args.records))
@@ -161,18 +282,13 @@ def check(call, args):
             ids, = token_arrays(reply)
             require(len(ids) <= args.max_tokens, "reply exceeds the requested limit")
             t = reply["timings"]
-            n, k = t["draft_n"], t["draft_n_accepted"]
-            require(type(n) is int and type(k) is int and 0 <= k <= n, "invalid proposal counts")
-            if mode == "target" or start["teacher_only"]:
-                require(n == 0, f"{name} {mode} unexpectedly drafted tokens")
+            n, k = proposals(t, name, mode, start["teacher_only"])
             if mode == "enabled":
                 total += n
             if reference is None:
                 reference = ids
-            elif ids != reference:
-                first = next((i for i, pair in enumerate(zip(reference, ids))
-                              if pair[0] != pair[1]), min(len(reference), len(ids)))
-                raise ValueError(f"{name} {mode} diverged from target at token index {first}")
+            else:
+                compare_ids(reference, ids, name, mode)
             if index is not None:
                 require(t["cache_n"] == 0, "cached prefix detected. Use --prefix-cache 0")
                 ms = t["predicted_ms"]
@@ -221,6 +337,8 @@ def main():
     parser.add_argument("--effort", help="explicit reasoning effort, e.g. low for Muse Glimmer")
     parser.add_argument("--max-tokens", type=int, default=64)
     tests = parser.add_mutually_exclusive_group()
+    tests.add_argument("--apis", action="store_true",
+                       help="check streaming opt-in, opt-out and invalid controls on all generation APIs")
     tests.add_argument("--pairs", type=int, default=0, metavar="N",
                        help="time N uncached bypass/enabled pairs per case after warm-up")
     tests.add_argument("--retrieval", type=int, metavar="N",
@@ -229,9 +347,11 @@ def main():
                         help="also compare the retrieval reply with a target-only generation")
     parser.add_argument("--timeout", type=float, default=600, help="seconds per request")
     parser.add_argument("--wait-steps", type=float, default=0,
-                        help="require a higher step count within this many seconds after generation")
+                        help="require training progress within this many seconds, per endpoint for --apis")
     parser.add_argument("--require-proposals", action="store_true")
     args = parser.parse_args()
+    if args.apis and (args.image or args.records or args.effort):
+        parser.error("--apis uses short text requests with each API's default template")
     if args.pairs < 0:
         parser.error("use a nonnegative number of pairs")
     if args.records and args.retrieval:
@@ -255,6 +375,8 @@ def main():
         if args.api_key_env:
             req.add_unredirected_header("Authorization", "Bearer " + key)
         with urllib.request.urlopen(req, timeout=args.timeout) as response:
+            if body and body.get("stream"):
+                return streamed_result(response)
             return json.load(response)
 
     try:

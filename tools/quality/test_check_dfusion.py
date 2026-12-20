@@ -1,19 +1,22 @@
 """Exercise the DFusion HTTP check without a device or network."""
 
 import contextlib
+from email.message import Message
 import io
+import json
 import re
 from types import SimpleNamespace
 import unittest
+import urllib.error
 
-from check_dfusion import check
+from check_dfusion import check, streamed_result
 
 
 class DFusionCheck(unittest.TestCase):
     def setUp(self):
         self.args = SimpleNamespace(model="demo", max_tokens=64, effort=None, image=True,
                                     wait_steps=0, require_proposals=False, retrieval=None,
-                                    compare_k0=False, pairs=0, records=False)
+                                    compare_k0=False, pairs=0, records=False, apis=False)
         self.requests = []
         self.teacher = False
         self.change = None
@@ -168,3 +171,95 @@ class DFusionCheck(unittest.TestCase):
 
         with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "in order"):
             check(wrong_order, self.args)
+
+
+class StreamingControls(unittest.TestCase):
+    def setUp(self):
+        self.args = SimpleNamespace(model="demo", max_tokens=32, apis=True, wait_steps=1,
+                                    require_proposals=False)
+        self.state = dict(backend="seed", teacher_only=False, steps=0,
+                          active_rank=0, error=None, goals=[dict(category="code")],
+                          buffer=0, modes="idle", source="assistant", read_only=False, lock="open")
+        self.queries = []
+        self.invalid = 0
+        self.wrong_ids = False
+        self.train_on_bypass = False
+        self.wrong_status = False
+
+    def call(self, path, body=None):
+        if not body:
+            self.assertEqual(path, "/gaudium/dfusion")
+            return dict(model="demo", enabled=True, state=self.state.copy())
+        mode = body.get("gaudium_dfusion", "target")
+        if mode is None or body.get("gaudium_dfusion_category") == "unknown category" or (
+                mode is False and "gaudium_dfusion_category" in body):
+            self.invalid += 1
+            raise urllib.error.HTTPError(path, 500 if self.wrong_status else 400, "bad",
+                                         {}, io.BytesIO(b"invalid DFusion request"))
+        self.queries.append((path, body))
+        if (mode is True and self.state["source"] == "assistant") or (
+                mode is False and self.train_on_bypass):
+            self.state["steps"] += 1
+        ids = [1, 3] if self.wrong_ids and mode is False else [1, 2]
+        return dict(gaudium=dict(tokens=ids), timings=dict(draft_n=0, draft_n_accepted=0))
+
+    def run_check(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            check(self.call, self.args)
+
+    def test_each_generation_api_has_an_independent_control_and_two_streams(self):
+        self.run_check()
+        self.assertEqual((len(self.queries), self.invalid, self.state["steps"]), (15, 15, 5))
+        paths = ["/v1/chat/completions", "/v1/messages", "/v1/responses",
+                 "/v1/completions", "/completion"]
+        for i, path in enumerate(paths):
+            calls = self.queries[i * 3:i * 3 + 3]
+            self.assertEqual([p for p, _ in calls], [path] * 3)
+            base, off, on = [b for _, b in calls]
+            self.assertEqual([b["stream"] for _, b in calls], [False, True, True])
+            self.assertEqual(base["gaudium_method"], "0")
+            self.assertFalse(off["gaudium_dfusion"])
+            self.assertNotIn("gaudium_dfusion_category", off)
+            self.assertTrue(on["gaudium_dfusion"])
+            self.assertEqual(on["gaudium_dfusion_category"], "code")
+            key = {"/v1/responses": "max_output_tokens", "/completion": "n_predict"}
+            self.assertEqual(on[key.get(path, "max_tokens")], 32)
+        self.assertFalse(self.queries[6][1]["store"])
+
+    def test_catches_bypass_capture_and_wrong_ids(self):
+        self.train_on_bypass = True
+        with self.assertRaisesRegex(ValueError, "unexpectedly contributed"):
+            self.run_check()
+        self.train_on_bypass = False
+        self.wrong_ids = True
+        with self.assertRaisesRegex(ValueError, "bypass diverged.*index 1"):
+            self.run_check()
+
+    def test_progress_needs_consent_and_synthetic_mode_still_allows_parity(self):
+        self.state["source"] = "synthetic"
+        with self.assertRaisesRegex(ValueError, "progress checks"):
+            self.run_check()
+        self.assertFalse(self.queries)
+        self.args.wait_steps = 0
+        self.wrong_status = True
+        with self.assertRaisesRegex(ValueError, "HTTP 500"):
+            self.run_check()
+        self.wrong_status = False
+        self.run_check()
+        self.assertEqual(self.state["steps"], 0)
+
+    def test_stream_telemetry_must_occur_once_and_errors_cannot_hide_behind_it(self):
+        def stream(*events):
+            raw = b"event: message\n" + b"".join(
+                b"data: " + json.dumps(e).encode() + b"\n\n" for e in events)
+            body = io.BytesIO(raw + b"data: [DONE]\n\n")
+            body.headers = Message()
+            body.headers["Content-Type"] = "text/event-stream; charset=utf-8"
+            return body
+
+        result = dict(gaudium=dict(tokens=[1, 2]))
+        self.assertEqual(streamed_result(stream({}, result)), result)
+        self.assertEqual(streamed_result(stream(dict(response=result))), result)
+        for events in [({},), (result, result), (result, dict(type="response.failed"))]:
+            with self.assertRaises(ValueError):
+                streamed_result(stream(*events))
