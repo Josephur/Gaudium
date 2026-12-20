@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import random
 import re
+from statistics import median
 import time
 import urllib.error
 import urllib.request
@@ -85,6 +86,31 @@ def retrieval(call, base, image, length):
     raise ValueError(f"could not fit {length} tokens with this tokenizer")
 
 
+def variants(on, args):
+    target = ("target", dict(gaudium_method="0"))
+    bypass = ("bypass", dict(gaudium_dfusion=False))
+    enabled = ("enabled", on)
+    if not args.retrieval or args.compare_k0:
+        yield None, *target
+    if not args.retrieval:
+        yield None, *bypass
+    yield None, *enabled
+    for i in range(args.pairs):
+        for variant in ((enabled, bypass) if i % 2 else (bypass, enabled)):
+            yield i, *variant
+
+
+def latency(name, pairs):
+    """Compare requests next to one another so load and warm-up stay out."""
+    for metric in ("wall", "decode"):
+        off = [p["bypass"][metric] for p in pairs]
+        on = [p["enabled"][metric] for p in pairs]
+        deltas = [100 * (b / a - 1) for a, b in zip(off, on)]
+        print(f"{name} {metric} over {len(pairs)} pairs · bypass {median(off):.2f} ms, "
+              f"enabled {median(on):.2f} ms, median change {median(deltas):+.2f}% "
+              f"(range {min(deltas):+.2f}% to {max(deltas):+.2f}%)")
+
+
 def check(call, args):
     def status():
         data = call("/gaudium/dfusion")
@@ -115,15 +141,13 @@ def check(call, args):
         on = dict(gaudium_dfusion=True)
         if label in labels:
             on["gaudium_dfusion_category"] = label
-        variants = [("target", dict(gaudium_method="0")), ("bypass", dict(gaudium_dfusion=False)),
-                    ("enabled", on)]
         if args.retrieval:
             body, codes = retrieval(call, body, args.image, args.retrieval)
-            variants = [variants[0], variants[2]] if args.compare_k0 else [variants[2]]
             print(f"Prompt fits {args.retrieval:,} tokens. Checking codes at 10%, 50% and 90%.",
                   flush=True)
         reference = None
-        for mode, flags in variants:
+        pairs = []
+        for index, mode, flags in variants(on, args):
             then = time.monotonic()
             reply = call("/v1/chat/completions", body | flags)
             elapsed = time.monotonic() - then
@@ -142,6 +166,14 @@ def check(call, args):
                 first = next((i for i, pair in enumerate(zip(reference, ids))
                               if pair[0] != pair[1]), min(len(reference), len(ids)))
                 raise ValueError(f"{name} {mode} diverged from target at token index {first}")
+            if index is not None:
+                require(t["cache_n"] == 0, "cached prefix detected. Use --prefix-cache 0")
+                ms = t["predicted_ms"]
+                require(math.isfinite(ms) and ms > 0 and elapsed > 0, "missing decode or wall time")
+                if index == len(pairs):
+                    pairs.append({})
+                pairs[index][mode] = dict(wall=elapsed * 1000, decode=ms)
+                continue
             text = reply["choices"][0]["message"].get("content") or ""
             print(f"{name:12} {mode:7} {len(ids):4} tokens {len(text):4} visible chars "
                   f"{k:4}/{n:<4} accepted {elapsed * 1000:8.1f} ms", flush=True)
@@ -151,6 +183,8 @@ def check(call, args):
                 require(not t["cache_n"], "cached prefix detected. Use --prefix-cache 0")
                 require(re.findall(r"\b\d{5}\b", text) == list(map(str, codes)),
                         f"{mode} failed to return the three codes in order")
+        if pairs:
+            latency(name, pairs)
 
     if args.require_proposals:
         require(total > 0, "enabled requests made no proposals")
@@ -177,8 +211,11 @@ def main():
     parser.add_argument("--image", action="store_true", help="check the bundled PNG, then text again")
     parser.add_argument("--effort", help="explicit reasoning effort, e.g. low for Muse Glimmer")
     parser.add_argument("--max-tokens", type=int, default=64)
-    parser.add_argument("--retrieval", type=int, metavar="N",
-                        help="instead check three codes in one uncached N-token prompt")
+    tests = parser.add_mutually_exclusive_group()
+    tests.add_argument("--pairs", type=int, default=0, metavar="N",
+                       help="time N uncached bypass/enabled pairs per case after warm-up")
+    tests.add_argument("--retrieval", type=int, metavar="N",
+                       help="instead check three codes in one uncached N-token prompt")
     parser.add_argument("--compare-k0", action="store_true",
                         help="also compare the retrieval reply with a target-only generation")
     parser.add_argument("--timeout", type=float, default=600, help="seconds per request")
@@ -186,6 +223,8 @@ def main():
                         help="require a higher step count within this many seconds after generation")
     parser.add_argument("--require-proposals", action="store_true")
     args = parser.parse_args()
+    if args.pairs < 0:
+        parser.error("use a nonnegative number of pairs")
     if args.retrieval is not None and not 1024 <= args.retrieval <= 1_048_576:
         parser.error("retrieval length must be between 1,024 and 1,048,576 tokens")
     if args.compare_k0 and not args.retrieval:

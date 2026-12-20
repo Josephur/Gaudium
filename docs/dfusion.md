@@ -72,14 +72,20 @@ acceptance goals for code and prose.
 
 ```sh
 gaudium --serve --host 127.0.0.1 --model "local=$MODEL" --kernels "$KERNELS" \
-  --q4-direct "$H6" --max-ctx 1048576 --parallel 1 --model-vision local=host \
+  --q4-direct "$H6" --q4-direct-model local --q4-direct-g2r1 reports --q4-direct-plan token \
+  --max-ctx 1048576 --parallel 1 --model-vision local=host \
   --draft-model "local=$DRAFT" --prefix-cache 0 \
   --dfusion-file personal.dfusion --dfusion-modes idle \
   --dfusion-threshold code=90%,prose=25%
 ```
 
+With one model and a DFusion file, the engine can infer the Direct model ID
+and the Qwen4 block settings. Keeping them explicit also lets you remove the
+DFusion options to run the original drafter alone.
+
 To start from the target alone, omit `--draft-model` and choose a **different**
-file, such as `seed.dfusion`. For Muse Glimmer, use `--mg-direct "$H6"` and the
+file, such as `seed.dfusion`. For Muse Glimmer, replace the line of Qwen4
+options with `--mg-direct "$H6" --mg-direct-model local` and use the
 matching model and optional assistant directory. The standalone Muse Glimmer
 generator also accepts `--mg-dflash2 "$DRAFT"` in place of `--draft-model`.
 
@@ -147,6 +153,21 @@ training progress when the configured source and modes permit it. Add
 active on these tasks. Authentication can use `--api-key-env KEY_NAME`.
 The check reports visible characters separately because a short answer
 budget can expire before a reasoning model emits any visible text.
+
+To measure the cost of learning during generation, use a private server
+with `--prefix-cache 0` and `--dfusion-modes passive`. Keep other requests
+off the server during the comparison.
+
+```sh
+python3 tools/quality/check_dfusion.py --base "$SERVER" --pairs 8 --max-tokens 192
+```
+
+For each task the tool checks K=0, bypass and enabled replies, then times
+eight more bypass and enabled pairs in alternating order. It checks every
+token against the target. A positive median change means the enabled request
+took longer. The comparison includes both collection and any change in
+drafting caused by a deployed head. Use a fresh file and a long evaluation
+interval to isolate collection.
 
 For Muse Glimmer, try `--effort low --max-tokens 256`. When a template
 cannot disable reasoning, background lessons and exams use the lowest

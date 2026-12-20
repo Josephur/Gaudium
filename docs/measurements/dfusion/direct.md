@@ -18,6 +18,23 @@ all three targets. The 64-lane Qwen4 plan required 95.23 GiB, exceeding the
 93 GiB batch budget. The planner refused it before opening the card. These
 checks cover configuration and memory admission only.
 
+With one lane, host vision and no prefix cache, the planner admitted all
+eight of the following configurations at maximum capacity. The token counter
+fit the indicated input including the template and one image. The reply
+allowance and the engine's 128-position reserve fill the remaining space.
+The two HBM columns include the SDK reservations. They describe the whole
+engine, including the block verifier needed to evaluate a seed.
+
+| Target | Capacity | Prompt tokens | Image tokens | Reply allowance | Seed plan GiB | Native drafter plan GiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen3.8-27B BF16 | 262,144 | 261,952 | 77 | 64 | 69.56 | 74.75 |
+| Qwen3.8-27B FP8 | 262,144 | 261,952 | 77 | 64 | 53.84 | 58.91 |
+| Qwen4-35B-A3B BF16 | 1,048,576 | 1,048,384 | 77 | 64 | 91.42 | 93.56 |
+| Muse-Glimmer-1.5-30B BF16 | 1,048,576 | 1,048,192 | 40 | 256 | 67.01 | 72.13 |
+
+These are startup and request-budget checks. The card results below identify
+the lengths actually generated.
+
 ## Single-lane checks
 
 These runs used one Gaudi 2, one HTTP request at a time, 4,096 positions,
@@ -135,11 +152,16 @@ capture, so the long prompt itself contributed no training examples.
 | 8,192 | DFusion | 3 | 18 | 17.43 | 470.1 | 189.69 | 1.027 | 14.94 | 2.833 | 11 / 22 |
 | 32,768 | K=0 | 3 | 18 | 67.65 | 484.4 | 85.89 | 0.265 | 11.64 | 1.000 | 0 / 0 |
 | 32,768 | DFusion | 3 | 18 | 67.87 | 482.8 | 131.15 | 0.265 | 18.52 | 2.429 | 10 / 21 |
+| 131,072 | DFusion | 3 | 18 | 275.66 | 475.5 | 90.18 | 0.047 | 23.56 | 2.125 | 9 / 22 |
+| 262,144 | DFusion | 3 | 18 | 566.95 | 462.4 | 118.15 | 0.027 | 17.98 | 2.125 | 9 / 24 |
 
-Both pairs matched on every output token and retrieved all three codes.
-The first K=0 request includes model loading in end-to-end time. The
-checkpoint learned four examples across the two enabled replies. No head
-had been promoted. Decode timings for these short answers are descriptive.
+The 8K and 32K pairs matched on every output token and retrieved all three
+codes. The longer requests check retrieval with DFusion enabled. The first
+K=0 request and each fresh server at 128K and above include model loading
+in end-to-end time. The checkpoint learned four examples across the two
+shorter enabled replies. It resumed at four for the 128K run and five for
+the 256K run, finishing at seven. No head had been promoted. Decode timings
+for these short answers are descriptive.
 
 Use the [retrieval check](../../dfusion.md#check-a-running-server) with
 `--image --retrieval 8192 --compare-k0` to repeat this type of check.

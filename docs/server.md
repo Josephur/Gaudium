@@ -237,6 +237,7 @@ whether the request samples:
 | `0` | no drafter (K = 0), a greedy-only drafter on a sampled request, or a request that asked for no speculation |
 | `ds<K>p`, `ds-ap` | DSpine block drafts of width K, or adaptive widths |
 | `df<K>p`, `df-ap` | DFlash2 block drafts |
+| `dfusion:<K>` | A promoted DFusion seed using its fixed verifier width |
 | `<K>`, `adaptive` | the model's own MTP head, chain of K drafts or adaptive K |
 | `T<tree>` | MTP draft tree (`--tree`) |
 | `<kind>:<K,...>` | another drafter kind with its widths |
@@ -276,6 +277,13 @@ For models with [DFusion](dfusion.md), `GET /gaudium/dfusion` reports the curren
 state. `POST /gaudium/dfusion` accepts owner controls. Both follow the usual API key rules.
 Changing state requires a configured key or a loopback connection. Browser controls must
 use the same origin. See [DFusion controls](dfusion.md#control-a-running-server) for examples.
+
+On Direct, a seed starts at K=0 until it passes validation. The base
+drafter can run immediately when one is supplied. A batch session with
+`teacher_only: true` trains a seed at K=0. Resume the same checkpoint
+with `--parallel 1` to validate, promote and serve the learned head.
+Use the [HTTP check](dfusion.md#check-a-running-server) to compare the
+selected model's replies with target-only generation.
 
 ### 7.5 `spec`, `thinking`, `prefix`
 

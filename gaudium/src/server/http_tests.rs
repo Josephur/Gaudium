@@ -2552,6 +2552,76 @@ fn served_engine_configuration_follows_the_server_options() {
 }
 
 #[test]
+fn direct_dfusion_routes_the_selected_alias_with_or_without_its_native_drafter() {
+    use crate::engine::fp8_graph::WeightPrecision::{Bf16, Fp8};
+    use crate::model_spec::ModelFamily::{MuseGlimmer, Qwen35Dense, Qwen4Moe};
+
+    let mut cfg = harness().state.cfg.clone();
+    let mut args = crate::dfusion::Arguments::default();
+    args.set("--dfusion-file", "local.dfusion".into()).unwrap();
+    args.set("--dfusion-model", "chosen".into()).unwrap();
+    args.set("--dfusion-threshold", "code=90%,prose=25%".into())
+        .unwrap();
+    cfg.dfusion = args.finish().unwrap();
+    cfg.models = ["chosen", "other"]
+        .map(|id| ModelSpecEntry {
+            id: id.into(),
+            dir: PathBuf::from(id),
+        })
+        .to_vec();
+    cfg.draft_k.clear();
+    cfg.parallel = 1;
+    for (family, precision, seed_k, native, widths) in [
+        (Qwen35Dense, Bf16, 7, "dspine", vec![7, 15]),
+        (Qwen35Dense, Fp8, 7, "dspine", vec![7, 15]),
+        (Qwen4Moe, Bf16, 7, "dflash2", vec![7]),
+        (MuseGlimmer, Bf16, 15, "dflash2", vec![15]),
+    ] {
+        let options = ModelRunOptions {
+            direct_family: Some(family),
+            precision: Some(precision),
+            ..Default::default()
+        };
+        cfg.per_model = vec![
+            ("chosen".into(), options.clone()),
+            ("other".into(), options),
+        ];
+        assert_eq!(
+            planned_drafter_of(&cfg, "chosen"),
+            Some((None, "dfusion", vec![seed_k]))
+        );
+        assert!(planned_drafter_of(&cfg, "other").is_none());
+
+        // The route determines the proposal source even if the basename
+        // suggests a different architecture or has no naming convention.
+        let draft = PathBuf::from(if native == "dspine" {
+            "renamed-assistant"
+        } else {
+            "renamed"
+        });
+        for (_, opts) in &mut cfg.per_model {
+            opts.draft_model = Some(draft.clone());
+        }
+        for id in ["chosen", "other"] {
+            assert_eq!(fusion::selected(&cfg, id), id == "chosen");
+            assert_eq!(
+                planned_drafter_of(&cfg, id),
+                Some((Some(draft.clone()), native, widths.clone()))
+            );
+        }
+
+        // K=0 batch teachers must not advertise a single-lane speculative method.
+        cfg.per_model[0].1.draft_model = None;
+        cfg.per_model[0].1.parallel = Some(2);
+        assert!(planned_drafter_of(&cfg, "chosen").is_none());
+        assert_eq!(
+            planned_drafter_of(&cfg, "other"),
+            Some((Some(draft), native, widths))
+        );
+    }
+}
+
+#[test]
 fn server_draft_widths_require_a_served_dspine_model() {
     let mut cfg = harness().state.cfg.clone();
     let target = ModelSpecEntry {

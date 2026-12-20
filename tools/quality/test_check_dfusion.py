@@ -13,7 +13,7 @@ class DFusionCheck(unittest.TestCase):
     def setUp(self):
         self.args = SimpleNamespace(model="demo", max_tokens=64, effort=None, image=True,
                                     wait_steps=0, require_proposals=False, retrieval=None,
-                                    compare_k0=False)
+                                    compare_k0=False, pairs=0)
         self.requests = []
         self.teacher = False
         self.change = None
@@ -31,7 +31,8 @@ class DFusionCheck(unittest.TestCase):
         n = 0 if self.teacher or "gaudium_method" in body else 2
         return dict(gaudium=dict(tokens=ids), choices=[dict(index=0, message=dict(content="x"))],
                     usage=dict(prompt_tokens=3, completion_tokens=2, total_tokens=5),
-                    timings=dict(draft_n=n, draft_n_accepted=3 if self.bad_count else n))
+                    timings=dict(draft_n=n, draft_n_accepted=3 if self.bad_count else n, cache_n=0,
+                                 predicted_ms=102 if body.get("gaudium_dfusion") else 100))
 
     def run_check(self):
         with contextlib.redirect_stdout(io.StringIO()):
@@ -61,6 +62,31 @@ class DFusionCheck(unittest.TestCase):
         self.change = 6
         with self.assertRaisesRegex(ValueError, "prose enabled.*index 1"):
             self.run_check()
+
+    def test_alternating_latency_excludes_warmup_and_compares_every_token(self):
+        self.args.image = False
+        self.args.pairs = 2
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            check(self.call, self.args)
+        self.assertEqual(len(self.requests), 14)
+        self.assertEqual([r.get("gaudium_dfusion") for r in self.requests[:7]],
+                         [None, False, True, False, True, True, False])
+        self.assertIn("code decode over 2 pairs", log.getvalue())
+        self.assertIn("median change +2.00%", log.getvalue())
+        self.requests.clear()
+        self.change = 14
+        with self.assertRaisesRegex(ValueError, "prose bypass diverged"):
+            self.run_check()
+
+    def test_paired_latency_requires_cold_prefixes(self):
+        self.args.pairs = 1
+        def cached(path, body=None):
+            reply = self.call(path, body)
+            if body:
+                reply["timings"]["cache_n"] = 1
+            return reply
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "cached"):
+            check(cached, self.args)
 
     def test_target_only_counts_and_proposal_requirement(self):
         self.teacher = True
