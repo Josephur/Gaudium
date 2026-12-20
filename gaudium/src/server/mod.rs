@@ -91,6 +91,7 @@ mod turn_prefill;
 mod penalty_fields;
 mod proxy;
 mod recipe_prepare;
+mod fusion;
 mod direct;
 pub use direct::{run_alias_server, run_direct_server, run_dspine_server, run_routed_server, run_step_server, DirectAliases};
 mod media_lease;
@@ -160,6 +161,8 @@ pub struct ModelSpecEntry {
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
+    /// Optional, per-model background proposal training.
+    pub dfusion: Option<crate::dfusion::Options>,
     pub host: String,
     pub port: u16,
     pub models: Vec<ModelSpecEntry>,
@@ -588,6 +591,7 @@ impl EventHub {
 }
 
 struct AppState {
+    dfusion: Option<(usize, crate::dfusion::Runtime)>,
     comparison: Option<direct::Comparison>,
     cfg: ServerConfig,
     models: Vec<RegisteredModel>,
@@ -784,7 +788,7 @@ impl AppState {
                     kind: kind.to_string(),
                     draft_k: ks,
                     // Qwen4-MoE drafters currently verify greedy requests only (`q4_spec_path`)
-                    samples: !(is_q4_dflash || is_q4_mtp),
+                    samples: !(is_q4_dflash || is_q4_mtp || kind == "dfusion"),
                     tree: None,
                     matrix: None,
                     checkpoint: dir.as_deref().and_then(dir_name),
@@ -1797,6 +1801,7 @@ impl AppState {
 
     /// A card operation claims priority and stops a running turn prefill at its next tile.
     fn cancel_turn_prefill(&self) -> turn_prefill::TurnBlock<'_> {
+        self.interrupt_fusion();
         let _s = self.slot.lock().unwrap();
         turn_prefill::TurnBlock::claim(&self.turn, false)
     }
@@ -1852,6 +1857,7 @@ impl AppState {
     ) -> Result<(), String> {
         let _claim = {
             let _s = self.slot.lock().unwrap();
+            self.interrupt_fusion();
             turn_prefill::TurnBlock::claim(&self.turn, true)
         };
         let _op = self.card_op.lock().unwrap();
@@ -1976,6 +1982,12 @@ fn planned_drafter_of(
     cfg: &ServerConfig,
     id: &str,
 ) -> Option<(Option<PathBuf>, &'static str, Vec<u64>)> {
+    if fusion::selected(cfg, id) && !cfg.per_model.iter()
+        .any(|(key, o)| key == id && (o.own_mtp || o.draft_model.is_some()))
+    {
+        let widths = if cfg.draft_k.is_empty() { vec![7] } else { cfg.draft_k.clone() };
+        return Some((None, "dfusion", widths));
+    }
     let (_, opts) = cfg.per_model.iter().find(|(k, _)| k == id)?;
     if opts.own_mtp {
         let dir = cfg.models.iter().find(|m| m.id == id).map(|m| m.dir.as_path());
@@ -2008,7 +2020,7 @@ fn check_draft_k_target(cfg: &ServerConfig) -> Result<(), String> {
         || cfg
             .models
             .iter()
-            .any(|m| matches!(planned_drafter_of(cfg, &m.id), Some((_, "dspine", _))))
+            .any(|m| matches!(planned_drafter_of(cfg, &m.id), Some((_, "dspine" | "dfusion", _))))
     {
         return Ok(());
     }
@@ -2023,6 +2035,7 @@ fn planned_method(
 ) -> Option<crate::engine::qwen3::spec::SpecMethod> {
     use crate::engine::qwen3::spec::SpecMethod;
     Some(match (kind, dir) {
+        ("dfusion", None) => SpecMethod::DFusion,
         ("dflash2", Some(draft_model)) => SpecMethod::DFlash2 { draft_model },
         ("mtp", Some(draft_model)) => SpecMethod::Assistant { draft_model },
         ("mtp", None) => SpecMethod::Mtp {
@@ -3179,7 +3192,9 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
     // a feature on the NIC cores that a model cannot take is off for that model on a server of
     // several models, and fails the load of a server of one (`nic::options::decide`)
     crate::nic::options::set_several_models(serves_several_models(&cfg));
+    let dfusion = fusion::open(&cfg, &models, comparison.as_ref())?;
     let state = Arc::new(AppState {
+        dfusion,
         comparison,
         cfg: cfg.clone(),
         models,
@@ -3268,7 +3283,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
         );
     }
 
-    let recipe_worker = if cfg.recipe_preparation == RecipePreparation::Idle {
+    let recipe_worker = if cfg.recipe_preparation == RecipePreparation::Idle || state.dfusion.is_some() {
         Some(spawn_idle_recipe_worker(Arc::clone(&state), crate::signals::term_requested)?)
     } else {
         None
@@ -3439,6 +3454,11 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
         let _ = worker.join();
     }
     let released = state.park(false, "server shutdown");
+    if let Some((_, runtime)) = &state.dfusion {
+        if let Err(e) = runtime.save() {
+            eprintln!("[server] DFusion shutdown checkpoint failed: {e}");
+        }
+    }
     if let Some(cq) = &state.card {
         cq.shutdown();
     }
@@ -3924,6 +3944,8 @@ fn handle_request(state: Arc<AppState>, mut stream: Conn, loopback: bool) {
             write_json(&mut stream, 200, &state.engine_status_json(false));
         }
         ("POST", "/gaudium/engine") => handle_engine_action(&state, &req, &mut stream),
+        ("GET", "/gaudium/dfusion") => fusion::handle(&state, &req, loopback, &mut stream),
+        ("POST", "/gaudium/dfusion") => fusion::handle(&state, &req, loopback, &mut stream),
         ("POST", "/gaudium/patch") => handle_patch_control(&state, &req, &mut stream),
         ("GET", "/gaudium/observatory") => {
             let param = |key: &str| req.query.get(key).map(String::as_str);
@@ -4890,23 +4912,26 @@ impl TurnQueue {
 /// until it holds the card, and removed on any early exit (load error, client gone).
 struct WaitTicket<'a> {
     state: &'a AppState,
+    _foreground: Option<crate::dfusion::Foreground<'a>>,
     idx: usize,
     counted: bool,
 }
 
 impl<'a> WaitTicket<'a> {
     fn enter(state: &'a AppState, idx: usize) -> Self {
-        {
+        let foreground = {
             let mut s = state.slot.lock().unwrap();
             if let Some(w) = s.waiting.get_mut(idx) {
                 *w += 1;
             }
             // a running turn prefill gives way (set under the slot lock: `turn_prefill::run`)
             state.turn.cancel.store(true, Ordering::SeqCst);
-        }
+            state.dfusion.as_ref().map(|(_, f)| f.foreground())
+        };
         state.publish_engine_event();
         Self {
             state,
+            _foreground: foreground,
             idx,
             counted: true,
         }
@@ -6207,6 +6232,14 @@ fn run_prompt(
     let m = &state.models[idx];
     // a later round of a reply with server-side tools writes on the stream its first round began
     let begun = rounds.as_deref().and_then(|r| r.sink.clone());
+    let has_media = media.is_some() || device_media || !audio.is_empty();
+    let (dfusion, dfusion_category) = match state.fusion_request(idx, val, has_media) {
+        Ok(selected) => selected,
+        Err(e) => {
+            refuse(api, stream, begun.as_ref(), 400, "invalid_request_error", e);
+            return;
+        }
+    };
     let media_counts: MediaCounts = media.as_ref().map(|md| md.counts()).unwrap_or_default();
     let mut media_host_ms = media.as_ref().map_or(0.0, |md| md.host_ms);
     let n_images = media_counts.images + media_counts.videos;
@@ -6426,9 +6459,13 @@ fn run_prompt(
             .comparison
             .as_ref()
             .is_some_and(|c| c.verifies_host_picks(&m.id));
+    let fusion_ready = dfusion.map_or_else(
+        || drafter.is_none_or(|d| d.kind != "dfusion"),
+        |runtime| runtime.uses_drafter(&prompt_ids, dfusion_category),
+    );
     let uses_spec = crate::core::lanes::slot_uses_spec_req(
         spec_off,
-        drafter.is_some(),
+        drafter.is_some() && fusion_ready,
         host_requires_plain,
         drafter.is_some_and(|d| d.samples),
         !is_greedy,
@@ -7441,9 +7478,10 @@ fn run_prompt(
                         None => params,
                     };
                     let rep = images_set.and_then(|()| {
-                        engine.generate_cancellable(prompt, params, Some(&flag), &mut |t| {
-                            on_token(r, t)
-                        })
+                        crate::dfusion::generate(
+                            dfusion, engine.as_mut(), prompt, params,
+                            dfusion_category, Some(&flag), &mut |t| on_token(r, t),
+                        )
                     });
                     engine.release_vision_embeddings();
                     (rep, None)

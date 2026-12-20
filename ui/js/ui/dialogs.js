@@ -7,6 +7,7 @@ import { methodPickLabel } from '../lib/methods.js';
 import { placementOf, drafterNames } from '../lib/model.js';
 import { busyInfo } from '../lib/card.js';
 import { WaterfallPanel } from './readout.js';
+import { DFusionPanel } from './dfusion.js';
 import { uid } from '../lib/tree.js';
 import { ghostOffered } from '../lib/ghost.js';
 import { isFileWriteTool, mcpToolEnabled } from '../lib/mcp.js';
@@ -194,6 +195,7 @@ export function CardDialog({ engine, hello, live, waterfall, onClose, onAction, 
       <dt>policy</dt><dd>${e.hold ? 'holding' : `yield after ${e.idle_yield_s ?? 60} s idle when a job waits`}${e.admin_parked ? ' · parked by the admin' : ''}</dd>
       ${e.last_error ? html`<dt>last error</dt><dd style="color:var(--bad)">${e.last_error}</dd>` : null}
     </dl></div>
+    <${DFusionPanel} resident=${e.resident} />
     <div class="card-sec"><h3>Model</h3><dl class="kv">
       ${Array.isArray(e.models) && e.models.length > 1 ? html`<dt>switch</dt><dd style="display:flex;gap:6px;flex-wrap:wrap">${e.models.map((m) => html`<button class=${cx('chip', (m.id === e.resident || m.resident) && 'on')} onClick=${() => onAction('load', m.id)} title=${`Switch to ${m.id} (${m.state})`}>${m.id} · ${m.state}</button>`)}</dd>` : null}
       <dt>model</dt><dd>${(desc && desc.known && desc.name) || (hello && hello.model) || info.model || '–'}${desc && desc.arch ? html` <span class="notice">(${desc.arch}${desc.layers ? `, ${desc.layers} layers` : ''})</span>` : null}</dd>

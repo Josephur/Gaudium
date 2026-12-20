@@ -1395,6 +1395,47 @@ fn print_usage() {
          \x20                       state behind: its AFTER TOKENS lines must equal the tokens of\n\
          \x20                       the same request on an engine that never saw an image)\n\
          \x20 --after-prompt-file <p>  The same with a text prompt, formatted like --prompt\n\
+         \x20DFusion (optional for --generate and --serve, one selected text model):\n\
+         \x20 --dfusion-file <path>    Create or resume a private checkpoint. With --spec dspine\n\
+         \x20                         use Qwen3.8-27B Direct. Use --spec dflash2 for one dense\n\
+         \x20                         Qwen3-family Wave lane at K=7. Without a drafter, train a\n\
+         \x20                         seed for a dense Qwen3-family Wave verifier (--spec dfusion).\n\
+         \x20                         --build-cache --spec dfusion prepares this verifier offline\n\
+         \x20                         without a checkpoint or other DFusion flags.\n\
+         \x20 --dfusion-model <id>     Select the served model (required for multiple models).\n\
+         \x20 --dfusion-modes <list>   passive,idle,autonomous in any combination, paused to\n\
+         \x20                         infer only or disabled to bypass. Default idle.\n\
+         \x20 --dfusion-threshold <p>  Accepted drafts / verified drafts at fixed K. Use one\n\
+         \x20                         percentage (50% default) or code=80%,prose=30%.\n\
+         \x20 --dfusion-source <name>  assistant (default), prompts, both or synthetic only.\n\
+         \x20 --dfusion-ram <size>     Host training limit (default 64MiB). B, KiB, MiB, GiB.\n\
+         \x20 --dfusion-hbm <size>     Extra training HBM ceiling (host learner uses zero).\n\
+         \x20 --dfusion-max-size <n>   Learned inference head limit (default 16MiB).\n\
+         \x20 --dfusion-max-params <n> Maximum trainable coefficients (integer or K/M/B).\n\
+         \x20 --dfusion-min-speedup <x>  Minimum wall speedup over K=0 (default 1.05).\n\
+         \x20 --dfusion-overhead <p>   Capture and CPU duty target (default 1%, maximum 4%).\n\
+         \x20 --dfusion-idle-after <t> Wait before idle work (30s). Times take s, m or h.\n\
+         \x20 --dfusion-autonomous-after <t>  Quiet time before synthetic lessons (2m).\n\
+         \x20 --dfusion-time <t>       Background generation budget (CLI default one lesson).\n\
+         \x20 --dfusion-power <W>      Defer background calls at this measured device power.\n\
+         \x20 --dfusion-energy <Wh>    Estimated device energy for background calls per run.\n\
+         \x20 --dfusion-sensor <path>  Read integer mW:PATH or uW:PATH for either power limit.\n\
+         \x20 --dfusion-window <h-h>   UTC hours for background generation, e.g. 22-6.\n\
+         \x20 --dfusion-interval <n>   Verified training examples per validation (4096).\n\
+         \x20 --dfusion-rank <n>       Initial adapter rank (8).\n\
+         \x20 --dfusion-max-rank <n>   Rank ceiling (32, maximum 64).\n\
+         \x20 --dfusion-lr <x>         Initial learning rate (0.003).\n\
+         \x20 --dfusion-lock <policy>  first locks rank on first promotion (default), fixed\n\
+         \x20                         locks now, open permits resizing, frozen stops learning.\n\
+         \x20 --dfusion-growth <mode>  fixed, conservative, auto (default) or aggressive.\n\
+         \x20 --dfusion-shrink <mode>  on (default) or off. Respects the rank lock.\n\
+         \x20 --dfusion-promote <how>  auto (default), manual or restart after validation.\n\
+         \x20 --dfusion-discovery <m>  off (default), suggest or auto for recurring code.\n\
+         \x20 --dfusion-discovery-min <n>  Requests before a suggestion (default 5).\n\
+         \x20 --dfusion-prompts <tsv>  Training cases as category TAB prompt, one per line.\n\
+         \x20 --dfusion-eval <tsv>     Disjoint held-out cases, at least three per category.\n\
+         \x20 --dfusion-inspect <path> Print checkpoint metadata offline.\n\
+         \x20 --dfusion-export <path> <output>  Export the active head for inference only.\n\
          \x20 --spec <method>       Speculative decoding: dspine or dflash2 (on-card block drafters),\n\
          \x20                       mtp (the target's own MTP head, hybrid Qwen3.5/3.8, dense or\n\
          \x20                       mixture-of-experts, either --moe-form), assistant (a Gemma 4\n\
@@ -2299,6 +2340,7 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     let mut save_prefill = None;
     let mut resume_prefill = None;
     let mut step_prefill = false;
+    let mut df_args = gaudium::dfusion::Arguments::default();
     let mut generation_flags = Vec::new();
 
     let mut i = 0usize;
@@ -2310,6 +2352,11 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
                 .cloned()
                 .ok_or_else(|| format!("missing value for {name}"))
         };
+        if flag.starts_with("--dfusion-") {
+            df_args.set(flag, next_val(&mut i, flag)?)?;
+            i += 1;
+            continue;
+        }
         generation_flags.push(flag);
         match flag {
             "--generate" => {}
@@ -2831,6 +2878,15 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
         i += 1;
     }
 
+    let df_options = df_args.finish()?;
+    if let Some(o) = &df_options {
+        if o.model.is_some() || build_cache || embed_mode {
+            return Err("DFusion generation requires a text run. Use --dfusion-model only with --serve".into());
+        }
+        if spec_method.is_none() {
+            spec_method = Some("dfusion".to_owned());
+        }
+    }
     let model_dir =
         model_dir.ok_or_else(|| "missing --model <dir> (or GAUDIUM_MODEL env var)".to_string())?;
     let kernels_dir = kernels_dir
@@ -2918,7 +2974,7 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
 
     // the model's text resources: a checkpoint directory or a GGUF file
     let text = gaudium::model_text::ModelText::open(&model_dir)?;
-    let tok = text.tokenizer()?;
+    let tok = std::sync::Arc::new(text.tokenizer()?);
     let is_inkling2 = text
         .spec()
         .is_ok_and(|s| s.family == gaudium::model_spec::ModelFamily::Inkling2);
@@ -3221,6 +3277,9 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     }
     cfg.prefill = prefill_opts;
     let with_images: Vec<&gaudium::vision::cli::CliImages> = request_images.iter().flatten().collect();
+    if df_options.is_some() && (!with_images.is_empty() || !audio_clips.is_empty()) {
+        return Err("DFusion generation requires text-only inputs".into());
+    }
     if !with_images.is_empty() {
         gaudium::vision::cli::configure_requests(&with_images, &mut cfg, vision_max_patches);
         cfg.vision_gelu_bf16 = vision_gelu_bf16;
@@ -3249,7 +3308,7 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
             || (method == "dflash2" && is_qwen4);
         if draft_k.is_empty() && !engine_widths {
             draft_k.push(match method.as_str() {
-                "dflash2" => 7,
+                "dflash2" | "dfusion" => 7,
                 "mtp" | "assistant" => 4,
                 "layerskip" => {
                     let is_moe = gaudium::model_spec::ModelSpec::from_config_file(
@@ -3286,6 +3345,8 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
             return Err("--draft-vocab needs --spec mtp, dspine or dflash2".into());
         }
         let method = match method.as_str() {
+            "dfusion" if (df_options.is_some() || build_cache) && draft_model.is_none() => SpecMethod::DFusion,
+            "dfusion" => return Err("--spec dfusion requires --dfusion-file and no --draft-model".into()),
             "mtp" => SpecMethod::Mtp {
                 reference: if tree.is_some() {
                     known_streams()?.into_iter().map(|r| r.stream).collect()
@@ -3335,7 +3396,7 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
             }
             other => {
                 return Err(format!(
-                    "unknown --spec method '{other}' (dspine, dflash2, mtp, assistant, layerskip, oracle)"
+                    "unknown --spec method '{other}' (dspine, dfusion, dflash2, mtp, assistant, layerskip, oracle)"
                 ))
             }
         };
@@ -3381,6 +3442,9 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     // mixture-of-experts steps take tens of seconds each); without it, every recipe a load of
     // this configuration uses.
     if build_cache {
+        if cfg.spec.as_ref().is_some_and(|s| matches!(s.method, SpecMethod::DFusion)) {
+            gaudium::dfusion::check_seed(&cfg)?;
+        }
         if cfg.weight_patch.is_some() { return Err("--weight-patch requires a weight load".into()); }
         if !build_cache_chunks.is_empty() {
             return gaudium::engine::qwen3::build_cache(&cfg, &build_cache_chunks);
@@ -3406,6 +3470,9 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
         return Err("--build-cache-chunks needs --build-cache".into());
     }
 
+    let dfusion = df_options.map(|opts| {
+        gaudium::dfusion::Runtime::open(opts, &cfg, q3_h6.is_some(), tok.clone())
+    }).transpose()?;
     // Stop requests (SIGINT/SIGTERM) end generation between synced launches, never mid-launch.
     gaudium::signals::install();
     let mut engine: Box<dyn GenEngine> = if let Some(h6) = mg_h6.as_deref() {
@@ -3588,9 +3655,12 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
         // step taps (`--context-radar`, `--tap-capture`): this run's readout tap
         let (tapped, insight_tap, nll_tap) = tapped_params(params);
         let params = &tapped;
-        let mut report = engine.generate_cancellable(
+        let mut report = gaudium::dfusion::generate(
+            dfusion.as_ref(),
+            engine.as_mut(),
             prompt_ids,
             params,
+            None,
             Some(gaudium::signals::term_flag()),
             &mut |id| {
                 if !tok.is_special(id) {
@@ -3819,6 +3889,7 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     }
     gaudium::vision::cli::run_extra_requests(
         engine.as_mut(),
+        dfusion.as_ref(),
         vision_in.map(|v| v.images.as_slice()),
         &audio_clips,
         &all_prompts[0],
@@ -3827,6 +3898,10 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
         after_ids.as_deref(),
         gaudium::signals::term_flag(),
     )?;
+    if let Some(runtime) = &dfusion {
+        runtime.finish_cli(engine.as_mut())?;
+        eprintln!("[DFusion] {}", runtime.status());
+    }
     if direct_h6.is_some() || q3_h6.is_some() || mg_h6.is_some() {
         let status = engine
             .teardown_status()
@@ -4574,6 +4649,7 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
     let mut q3_models = Vec::new();
     let mut direct_models = Vec::new();
     let mut mg_models = Vec::new();
+    let mut df_args = gaudium::dfusion::Arguments::default();
     let mut serve_flags = Vec::new();
     let mut host = env::var("GAUDIUM_SERVE_HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
     let mut port: u16 = env::var("GAUDIUM_SERVE_PORT")
@@ -4687,6 +4763,11 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
                 .cloned()
                 .ok_or_else(|| format!("missing value for {name}"))
         };
+        if flag.starts_with("--dfusion-") {
+            df_args.set(flag, next_val(&mut i, flag)?)?;
+            i += 1;
+            continue;
+        }
         serve_flags.push(flag);
         match flag {
             "--serve" => {}
@@ -5459,7 +5540,12 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
         recheck_s: 15,
         tool,
     });
+    let dfusion = df_args.finish()?;
+    if dfusion.is_some() && (build_cache || mock_engine.is_some()) {
+        return Err("DFusion needs a live generation engine".into());
+    }
     let cfg = ServerConfig {
+        dfusion,
         host,
         port,
         models,
@@ -5733,6 +5819,18 @@ fn main() {
             else {gaudium::engine::qwen4::direct::serve_worker};
         if let Err(e) = entry() {
             eprintln!("Direct worker: {e}");
+            process::exit(2);
+        }
+        return;
+    }
+    if args.get(1).is_some_and(|a| matches!(a.as_str(), "--dfusion-inspect" | "--dfusion-export")) {
+        let result = match (&*args[1], &args[2..]) {
+            ("--dfusion-inspect", [src]) => gaudium::dfusion::inspect(Path::new(src)).map(|s| println!("{s}")),
+            ("--dfusion-export", [src, dst]) => gaudium::dfusion::export(Path::new(src), Path::new(dst)),
+            _ => Err("usage: --dfusion-inspect PATH or --dfusion-export PATH OUTPUT".into()),
+        };
+        if let Err(e) = result {
+            eprintln!("DFusion: {e}");
             process::exit(2);
         }
         return;

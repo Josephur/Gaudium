@@ -36,6 +36,8 @@
 use super::*;
 use crate::tree::{choose_shape, make_shape, TreeCost, TreeShape, TreeStats};
 
+#[path = "spec_dfusion.rs"]
+mod dfusion_wave;
 #[path = "dflash2.rs"]
 pub mod dflash2;
 #[path = "dspine.rs"]
@@ -83,6 +85,8 @@ pub struct OracleRequest {
 
 #[derive(Debug, Clone)]
 pub enum SpecMethod {
+    /// A request-pinned DFusion head supplies the chain on the host.
+    DFusion,
     /// Drafts come from a known token stream on the host (verify / accept / rollback test).
     Oracle { requests: Vec<OracleRequest> },
     /// The DSpine block drafter runs on the card inside the step recipe.
@@ -134,6 +138,7 @@ pub struct SpecConfig {
 impl SpecConfig {
     pub fn method_name(&self) -> &'static str {
         match self.method {
+            SpecMethod::DFusion => "dfusion",
             SpecMethod::Oracle { .. } => "oracle",
             SpecMethod::DSpine { .. } => "dspine",
             SpecMethod::DFlash2 { .. } => "dflash2",
@@ -1838,6 +1843,12 @@ impl SpecRuntime {
         (keys, self.sampled_steps)
     }
 
+    /// Seed verification is dormant for cold start, warmups and K=0 requests.
+    pub(super) fn available(&self, params: &Qwen3GenParams) -> bool {
+        !matches!(self.cfg.method, SpecMethod::DFusion)
+            || params.dfusion.as_ref().is_some_and(|tap| tap.active)
+    }
+
     /// Sampled requests run the speculative loop when this runtime has the sampled step family
     /// (a device drafter on chain steps, the sampler kernels present); with the host oracle or a
     /// draft tree they keep the non-speculative loop.
@@ -1973,7 +1984,7 @@ impl SpecRuntime {
         let mut extra: Vec<&str> = SPEC_VERIFY_ELFS.to_vec();
         let mut df2: Option<dflash2::DFlash2> = None;
         let drafter = match &cfg.method {
-            SpecMethod::Oracle { .. } => None,
+            SpecMethod::DFusion | SpecMethod::Oracle { .. } => None,
             SpecMethod::DFlash2 { draft_model } => {
                 let mut d = dflash2::DFlash2::open(draft_model, spec)?;
                 d.cfg.nvd = opts.draft_rows(spec.vocab, mtp::DV_TAIL)?;
@@ -3567,6 +3578,7 @@ pub(super) fn decode(
     let first_tok = *generated.last().expect("prefill produced the first token");
     let n0 = generated.len();
     let mut p = gdn_parity;
+    let df2_fusion = dfusion_wave::BlockTap::attach(eng, params, first_tok)?;
     // [step] MME verify rows: the prefill left blobs in state buffer `p`; the steps read the
     // matrix layout, converted into the other buffer (see `step_pool`)
     if let Some(vc) = eng.specdec.as_ref().and_then(|rt| rt.vmconv.as_ref()) {
@@ -3577,9 +3589,16 @@ pub(super) fn decode(
     let mut stopped_by_eos = false;
     let mut stopped_by_cancel = false;
 
-    let (widths, blk, addr_tokens, tok_addrs, is_ls, oracle) = {
+    let (widths, blk, addr_tokens, tok_addrs, is_ls, oracle, fusion) = {
         let rt = eng.specdec.as_mut().expect("spec runtime");
+        let fusion = if matches!(rt.cfg.method, SpecMethod::DFusion) {
+            Some(params.dfusion.as_ref().filter(|tap| tap.active)
+                .ok_or("a DFusion verifier needs a promoted head or K=0")?)
+        } else {
+            None
+        };
         let oracle = match &rt.cfg.method {
+            SpecMethod::DFusion => None,
             SpecMethod::Oracle { requests } => {
                 Some(requests.get(rt.request_idx).cloned().ok_or_else(|| {
                     format!("oracle drafter: no stream for request {}", rt.request_idx)
@@ -3604,6 +3623,7 @@ pub(super) fn decode(
             tok_addrs,
             is_ls,
             oracle,
+            fusion,
         )
     };
     if lp_rt::wanted(params) {
@@ -3666,6 +3686,8 @@ pub(super) fn decode(
     };
     let mut first_ids: Vec<i32> = if is_ls {
         Vec::new()
+    } else if let Some(tap) = fusion {
+        tap.seed_chain(generated, blk)?
     } else if let Some(o) = &oracle {
         oracle_ids(o, generated)
     } else if eng.specdec.as_ref().is_some_and(|rt| rt.mtp.is_some()) {
@@ -3691,6 +3713,13 @@ pub(super) fn decode(
             check_coupled_walk(eng, cursor as u32)?;
         }
         calibrate_drafter(eng)?;
+        if df2_fusion.is_some() && drafts.len() != dfusion_wave::K as usize {
+            return Err(format!(
+                "DFusion DFlash2: block0 returned {} drafts, expected {}",
+                drafts.len(),
+                dfusion_wave::K
+            ));
+        }
         let mut ids = vec![first_tok];
         ids.extend_from_slice(&drafts);
         // (rows past the block: the last draft again, as the lookup kernel fills them when it
@@ -3698,6 +3727,17 @@ pub(super) fn decode(
         let last = *ids.last().expect("the anchor");
         ids.resize(blk, last);
         ids
+    };
+    let df2_first_k = if let Some(block) = &df2_fusion {
+        let cancelled = is_cancelled();
+        stopped_by_cancel |= cancelled;
+        let width = dfusion_wave::first_step_k(
+            budget.remaining(), cancelled, eng.max_ctx, cursor, max_chunks, row_area,
+        );
+        block.first(&mut first_ids, first_tok, width)?;
+        width
+    } else {
+        None
     };
     // prompt-lookup rows: the request's token history up to the first step's root, on the card
     // (the buffer the first step reads; every step's lookup tail rewrites the whole history
@@ -3791,8 +3831,15 @@ pub(super) fn decode(
         ls_avail = first_k;
         first_ids = vec![first_tok; blk];
     } else {
-        let mut first_writes: Vec<(u64, &[i32])> =
-            vec![(a_addr, a0), (cur_addr, &cur0), (ids_addr, &first_ids)];
+        let mut first_writes: Vec<(u64, &[i32])> = vec![(a_addr, a0), (cur_addr, &cur0)];
+        if df2_fusion.is_some() {
+            if let Some(k0) = df2_first_k {
+                let write_len = dfusion_wave::write_len(k0, blk)?;
+                first_writes.push((ids_addr, &first_ids[..write_len]));
+            }
+        } else {
+            first_writes.push((ids_addr, &first_ids));
+        }
         if let Some(a) = cur0_addr {
             first_writes.push((a, &cur0));
         }
@@ -3819,11 +3866,12 @@ pub(super) fn decode(
         .as_ref()
         .and_then(|rt| rt.drafter.as_ref())
         .map_or((false, false), |d| (d.cfg.gate_fresh && !sampled, d.cfg.lookup_check));
-    let depth: usize = if oracle.is_some() || check || calibrating || gate_fresh || lookup_check {
-        1
-    } else {
-        2
-    };
+    // TODO(rusty-bends-overhaul): host proposals may be uploaded only after
+    // their predecessor has drained and its accepted prefix is known.
+    let depth = dfusion_wave::queue_depth(
+        fusion.is_some() || df2_fusion.as_ref().is_some_and(|d| d.active()),
+        oracle.is_some() || check || calibrating || gate_fresh || lookup_check,
+    );
     let mut lookup_stat = LookupCheckStat::default();
     let emit_addr = {
         let rt = eng.specdec.as_ref().unwrap();
@@ -3849,6 +3897,11 @@ pub(super) fn decode(
     struct Flight {
         k: u64,
         p: usize,
+        /// 0-based speculative step index of this launch.
+        step: u64,
+        /// Capture-only DFlash2 DFusion: true while this step's `sp_ids{p}` is still being
+        /// written by its predecessor and must be observed after that predecessor completes.
+        df2_pending: bool,
         /// [taps] the launch's number and the tap buffers it writes
         tl: ins_rt::Launch,
         launched: Instant,
@@ -3914,6 +3967,7 @@ pub(super) fn decode(
         [rt.addr["sp_a0"], rt.addr["sp_a1"]]
     };
     let mut flights: std::collections::VecDeque<Flight> = std::collections::VecDeque::new();
+    let mut next_step: u64 = 0;
     let mut last_done = Instant::now();
     // [step] completion-interval sums per verify width (verbose report)
     let mut width_ms: BTreeMap<u64, (f64, u64)> = BTreeMap::new();
@@ -3953,7 +4007,7 @@ pub(super) fn decode(
         while flights.len() < depth
             && crate::verified::spec_submit_ready(defer, !flights.is_empty())
         {
-            if is_cancelled() {
+            if stopped_by_cancel || is_cancelled() {
                 stopped_by_cancel = true;
                 break;
             }
@@ -4079,6 +4133,47 @@ pub(super) fn decode(
             } else {
                 0
             };
+            let step = next_step;
+            let df2_pending = if let Some(df2_f) = &df2_fusion {
+                if step == 0 {
+                    if df2_first_k != Some(k) {
+                        tryd!(Err::<(), String>(format!(
+                            "DFusion DFlash2: step 0 verify width changed ({df2_first_k:?} vs {k})"
+                        )));
+                    }
+                    false
+                } else if flights.is_empty() {
+                    // Predecessor step has already drained (depth == 1 active, or depth == 2 after
+                    // a pipeline stall), so sp_ids{p} is complete and safe to read (and rewrite if
+                    // active and changed) before launching this step.
+                    let expected_anchor = tryd!(generated
+                        .last()
+                        .copied()
+                        .ok_or_else(|| "DFusion DFlash2: missing last emitted token".to_string()));
+                    tryd!(dfusion_wave::handoff(
+                        eng,
+                        df2_f,
+                        ids_addrs[p],
+                        k,
+                        blk,
+                        expected_anchor,
+                        step,
+                        df2_f.active(),
+                    ));
+                    false
+                } else {
+                    if df2_f.active() {
+                        tryd!(Err::<(), String>(
+                            "DFusion DFlash2: active tap cannot enqueue ahead while a step is in flight"
+                                .to_string()
+                        ));
+                    }
+                    // Capture-only pipelined step: its producer is still writing sp_ids{p}.
+                    true
+                }
+            } else {
+                false
+            };
             let t_launch = Instant::now();
             // [taps] counted before it is submitted; with two launches in flight the second
             // pair of four writes the tapped tensors' other two buffers
@@ -4128,11 +4223,14 @@ pub(super) fn decode(
             flights.push_back(Flight {
                 k,
                 p,
+                step,
+                df2_pending,
                 tl,
                 launched: t_launch,
                 class,
                 bmin: branch.as_ref().map_or(0, |b| b.now),
             });
+            next_step += 1;
             mtp_avail = drafts_next; // what the step just enqueued leaves for the next one
             ls_avail = drafts_next;
             p ^= 1;
@@ -4304,9 +4402,70 @@ pub(super) fn decode(
             let cap = accept_cap(gate_on, gate_rows, nk);
             tryd!(ghost_out(eng, tap, ids_addrs[np], nk, cap, budget.remaining(), blk, true));
         }
+        // A circuit breaker may have suppressed part of this block inside
+        // on_token. The request will fail at settle(). Discard this block
+        // before publishing supervision, and let normal teardown drain ahead.
+        if params.dfusion.is_some() && eng.breaker.as_ref().is_some_and(|b| b.ended()) {
+            stopped_by_cancel = true;
+            break;
+        }
+        if let Some(tap) = fusion {
+            tap.seed_progress(generated, k as usize, a);
+        }
+        if let Some(df2_f) = &df2_fusion {
+            if f.df2_pending {
+                tryd!(Err::<(), String>(format!(
+                    "DFusion DFlash2: step {} completed without observing its proposal block",
+                    f.step
+                )));
+            }
+            let delivered = &emitted[..step_emitted as usize];
+            tryd!(df2_f.commit(delivered, k as usize, a));
+        }
         eng.live.step(step_emitted, k, a as u64);
         if stopped_by_eos || budget.remaining() == 0 {
             break;
+        }
+        if let Some(df2_f) = &df2_fusion {
+            let remaining_flights = flights.len();
+            if remaining_flights > 0 {
+                let (nk, np, nstep, need_observe) = {
+                    let next = flights.front().expect("non-empty flights");
+                    let need = tryd!(dfusion_wave::check_pipelined_next(
+                        df2_f.active(),
+                        remaining_flights,
+                        f.step,
+                        f.p,
+                        next.step,
+                        next.p,
+                        next.df2_pending,
+                    ));
+                    (next.k, next.p, next.step, need)
+                };
+                if need_observe {
+                    if is_cancelled() {
+                        stopped_by_cancel = true;
+                        break;
+                    }
+                    flights.front_mut().expect("non-empty flights").df2_pending = false;
+                    let expected_anchor = tryd!(generated
+                        .last()
+                        .copied()
+                        .ok_or_else(|| "DFusion DFlash2: missing last emitted token".to_string()));
+                    // Producer `f` has synchronized and committed, `next` only reads `sp_ids{np}`,
+                    // and the step that would overwrite `sp_ids{np}` has not been enqueued yet.
+                    tryd!(dfusion_wave::handoff(
+                        eng,
+                        df2_f,
+                        ids_addrs[np],
+                        nk,
+                        blk,
+                        expected_anchor,
+                        nstep,
+                        false,
+                    ));
+                }
+            }
         }
 
         cursor += n_emit as u64;
@@ -4322,7 +4481,11 @@ pub(super) fn decode(
                 &mut lookup_stat
             ));
         }
-        if let Some(o) = &oracle {
+        if let Some(tap) = fusion {
+            cur_ids = tryd!(tap.seed_chain(generated, blk));
+            let ids_addr = eng.specdec.as_ref().unwrap().addr[&format!("sp_ids{p}")];
+            tryd!(write_i32s(eng, &[(ids_addr, &cur_ids)]));
+        } else if let Some(o) = &oracle {
             // the next step's row 0 is the bonus token; its drafts are the known continuation
             cur_ids = oracle_ids(o, generated);
             let ids_addr = eng.specdec.as_ref().unwrap().addr[&format!("sp_ids{p}")];

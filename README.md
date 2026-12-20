@@ -21,6 +21,9 @@ What the engine does today:
   from GGUF files for Qwen3.5 / 3.8 and Inkling 2.
 - Speculative decoding with several drafter kinds (DSpine, a DFlash2 block drafter, a model's
   own MTP head or assistant drafter), always token-identical to the non-speculative run.
+- [DFusion](docs/dfusion.md) can learn a small proposal head from verified text on one
+  selected model. It supports on-device verification, local checkpoints, idle training
+  and opt-in synthetic lessons. The target weights stay frozen.
 - Image input for vision-language checkpoints, also under the speculative methods that
   passed the vision regression suite ([`docs/vision-suite.md`](docs/vision-suite.md)).
 - Long contexts (up to 256K on the models that support it), planned against HBM at load

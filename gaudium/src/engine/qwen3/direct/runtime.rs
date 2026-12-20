@@ -1983,6 +1983,9 @@ impl Runner<'_> {
                         self.lease.verify()?;
                         let delivery = h.stage(self.layout, self.s, pos, t, committed, odd)?;
                         if remote.is_some()
+                            // A sampled successor needs its predecessor's ACK before
+                            // its synchronous candidate exchange on the same link.
+                            && !p.dfusion.as_ref().is_some_and(|tap| tap.wants(report.launches + 1))
                             && delivery.pending()
                             && !report.stopped_by_eos
                             && !report.stopped_by_cancel
@@ -2023,6 +2026,12 @@ impl Runner<'_> {
                             .send(Ok(Event::Token(item.token)))
                             .map_err(|_| "Direct token receiver closed")?;
                     }
+                }
+                if let Some(tap) = p.dfusion.as_ref().filter(|_| remote.is_none()) {
+                    tap.committed(
+                        &report.generated_tokens[first_output..],
+                        if prefill { 0 } else { w - 1 },
+                    );
                 }
                 // Defer only a probe-backed block with a successor. Final
                 // frames and every prefill response stay synchronous.
@@ -2082,7 +2091,7 @@ impl Runner<'_> {
             let shortlist = !plain && use_shortlist(&r.prompt, &report.generated_tokens);
             previous = if prefill { 0 } else { (committed - 1) as u32 };
             let advance = |owner: &mut Self| -> Result<Vec<u32>> {
-                if prefill && !plain {
+                let mut ids = if prefill && !plain {
                     owner.put("tokens", &[anchor])?;
                     owner.put("a_out", &[0])?;
                     owner.put("cursor_out", &[pos as u32])?;
@@ -2104,7 +2113,25 @@ impl Runner<'_> {
                         }
                     }
                     owner.next(Some(t), odd, anchor, shortlist)
+                }?;
+                if let Some(tap) = p.dfusion.as_ref().filter(|tap| !plain && tap.due(report.launches)) {
+                    use crate::dfusion::stream::{CANDIDATES, SCALES, SCORES};
+                    // The head has drained. Reuse its existing persistent outputs.
+                    // The next target launch consumes the usual verified anchor.
+                    let began = Instant::now();
+                    owner.lease.before_program()?;
+                    let cand = owner.get("blk_cand", CANDIDATES as u32)?;
+                    let scores = owner.get("blk_scores", SCORES as u32)?;
+                    let rms = owner.get("D4_brms", SCALES as u32)?;
+                    if let Some(c) = remote {
+                        c.dfusion(&mut ids, &cand, &scores, &rms, began.elapsed())?;
+                        tap.charge(began.elapsed());
+                    } else {
+                        tap.lattice(&mut ids, &cand, &scores, &rms, V, report.launches)?;
+                        tap.charge(began.elapsed());
+                    }
                 }
+                Ok(ids)
             };
             if let Some(delivery) = pending {
                 let host = remote.ok_or("missing Direct readout owner")?;

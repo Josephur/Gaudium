@@ -24,6 +24,10 @@ async function getJson(path, opts = {}) {
 
 export const getProps = () => getJson('/props');
 export const getEngine = () => getJson('/gaudium/engine');
+export const getDFusion = () => getJson('/gaudium/dfusion');
+export const setDFusion = (action, value) => getJson('/gaudium/dfusion', {
+  method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, value }),
+});
 export const getUiInfo = () => getJson('/gaudium/ui');
 export const getLive = () => getJson('/gaudium/live');
 // the text of a run of positions of the last reply's context (the context radar's minimap; docs/context-radar.md)

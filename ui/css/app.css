@@ -462,6 +462,20 @@ a { color: var(--link); }
 .shortcuts kbd { font-family: var(--font-mono); font-size: var(--t-xs); border: 1px solid var(--line2); border-bottom-width: 2px; border-radius: 4px; padding: 1px 6px; background: var(--bg); margin-left: 3px; }
 .toast { position: fixed; left: 50%; transform: translateX(-50%); top: calc(64px + env(safe-area-inset-top, 0px));   /* under the top bar: at the bottom it covered the message box */
   background: var(--ink); color: var(--on-ink); padding: 8px 14px; border-radius: var(--r-s); font-size: var(--t-s); z-index: 60; box-shadow: var(--shadow); max-width: calc(100vw - 32px); }
+.dfusion .df-row { display: flex; gap: 5px 8px; flex-wrap: wrap; align-items: center; margin-block: 8px; }
+.dfusion .df-phase { margin-left: auto; color: var(--fg2); font-size: var(--t-s); }
+.dfusion .df-goal { display: grid; gap: 5px; padding-block: 8px; border-bottom: 1px solid var(--line); }
+.dfusion .df-goal > div { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px 8px; font-size: var(--t-s); font-variant-numeric: tabular-nums; }
+.dfusion .df-goal strong { overflow-wrap: anywhere; }
+.dfusion .df-edit { font-size: var(--t-s); color: var(--fg2); }
+.dfusion .df-edit summary { cursor: pointer; overflow-wrap: anywhere; }
+.dfusion .df-edit input { width: 7em; font-variant-numeric: tabular-nums; }
+.dfusion .df-meter { position: relative; display: block; height: 5px; border-radius: 3px; background: var(--line2); }
+.dfusion .df-meter span { display: block; height: 100%; background: var(--ds); border-radius: inherit; }
+.dfusion .df-meter i { position: absolute; top: -2px; width: 2px; height: 9px; background: var(--fg); }
+.dfusion .df-meter.met span { background: var(--ok); }
+.dfusion .df-row select { flex: 1 1 175px; width: auto; min-width: 0; font-size: var(--t-s); }
+.dfusion .df-error { color: var(--bad); overflow-wrap: anywhere; }
 .card-sec h3 { margin: 0 0 8px; font-size: var(--t-xs); text-transform: uppercase; letter-spacing: .1em; color: var(--muted); }
 .card-state { display: flex; align-items: center; gap: 10px; font-size: var(--t-l); font-weight: 600; }
 .wf-panel { display: grid; gap: 6px; padding-top: 6px; border-top: 1px solid var(--line); }

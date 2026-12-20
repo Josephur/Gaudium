@@ -1390,6 +1390,47 @@ Generate options:
                         state behind: its AFTER TOKENS lines must equal the tokens of
                         the same request on an engine that never saw an image)
   --after-prompt-file <p>  The same with a text prompt, formatted like --prompt
+ DFusion (optional for --generate and --serve, one selected text model):
+  --dfusion-file <path>    Create or resume a private checkpoint. With --spec dspine
+                          use Qwen3.8-27B Direct. Use --spec dflash2 for one dense
+                          Qwen3-family Wave lane at K=7. Without a drafter, train a
+                          seed for a dense Qwen3-family Wave verifier (--spec dfusion).
+                          --build-cache --spec dfusion prepares this verifier offline
+                          without a checkpoint or other DFusion flags.
+  --dfusion-model <id>     Select the served model (required for multiple models).
+  --dfusion-modes <list>   passive,idle,autonomous in any combination, paused to
+                          infer only or disabled to bypass. Default idle.
+  --dfusion-threshold <p>  Accepted drafts / verified drafts at fixed K. Use one
+                          percentage (50% default) or code=80%,prose=30%.
+  --dfusion-source <name>  assistant (default), prompts, both or synthetic only.
+  --dfusion-ram <size>     Host training limit (default 64MiB). B, KiB, MiB, GiB.
+  --dfusion-hbm <size>     Extra training HBM ceiling (host learner uses zero).
+  --dfusion-max-size <n>   Learned inference head limit (default 16MiB).
+  --dfusion-max-params <n> Maximum trainable coefficients (integer or K/M/B).
+  --dfusion-min-speedup <x>  Minimum wall speedup over K=0 (default 1.05).
+  --dfusion-overhead <p>   Capture and CPU duty target (default 1%, maximum 4%).
+  --dfusion-idle-after <t> Wait before idle work (30s). Times take s, m or h.
+  --dfusion-autonomous-after <t>  Quiet time before synthetic lessons (2m).
+  --dfusion-time <t>       Background generation budget (CLI default one lesson).
+  --dfusion-power <W>      Defer background calls at this measured device power.
+  --dfusion-energy <Wh>    Estimated device energy for background calls per run.
+  --dfusion-sensor <path>  Read integer mW:PATH or uW:PATH for either power limit.
+  --dfusion-window <h-h>   UTC hours for background generation, e.g. 22-6.
+  --dfusion-interval <n>   Verified training examples per validation (4096).
+  --dfusion-rank <n>       Initial adapter rank (8).
+  --dfusion-max-rank <n>   Rank ceiling (32, maximum 64).
+  --dfusion-lr <x>         Initial learning rate (0.003).
+  --dfusion-lock <policy>  first locks rank on first promotion (default), fixed
+                          locks now, open permits resizing, frozen stops learning.
+  --dfusion-growth <mode>  fixed, conservative, auto (default) or aggressive.
+  --dfusion-shrink <mode>  on (default) or off. Respects the rank lock.
+  --dfusion-promote <how>  auto (default), manual or restart after validation.
+  --dfusion-discovery <m>  off (default), suggest or auto for recurring code.
+  --dfusion-discovery-min <n>  Requests before a suggestion (default 5).
+  --dfusion-prompts <tsv>  Training cases as category TAB prompt, one per line.
+  --dfusion-eval <tsv>     Disjoint held-out cases, at least three per category.
+  --dfusion-inspect <path> Print checkpoint metadata offline.
+  --dfusion-export <path> <output>  Export the active head for inference only.
   --spec <method>       Speculative decoding: dspine or dflash2 (on-card block drafters),
                         mtp (the target's own MTP head, hybrid Qwen3.5/3.8, dense or
                         mixture-of-experts, either --moe-form), assistant (a Gemma 4

@@ -2,6 +2,7 @@
 //! host-only samplers, grammar, log probabilities and queue grant. The child
 //! owns the host vision tower, all SCAL memory and the NIC completion rings.
 use super::*;
+use crate::dfusion::stream::{CANDIDATES, SCALES, SCORES};
 use crate::{
     engine::{
         fp8_graph::WeightPrecision,
@@ -22,6 +23,8 @@ const MAX_WIDTH: usize = 16;
 const BLOCK: u8 = 17;
 const END: u8 = 18;
 const PREVIEW: u8 = 19;
+const DFUSION: u8 = 21;
+const GENERATE_DFUSION: u8 = 22;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -375,6 +378,38 @@ fn recv_report(w: &mut Link, r: &mut GenReport, steps: u64) -> io::Result<Option
 }
 
 impl Remote {
+    pub(crate) fn dfusion(
+        &self,
+        ids: &mut [u32],
+        candidates: &[u32],
+        scores: &[u32],
+        scales: &[u32],
+        readout: std::time::Duration,
+    ) -> io::Result<()> {
+        if (ids.len(), candidates.len(), scores.len(), scales.len())
+            != (MAX_WIDTH, CANDIDATES, SCORES, SCALES)
+        {
+            return Err(bad("invalid DFusion frame dimensions"));
+        }
+        let mut w = self.link()?;
+        w.tag(DFUSION)?;
+        w.send(readout.as_nanos().min(u64::MAX as u128) as u64)?;
+        for values in [&*ids, candidates, scores, scales] {
+            w.words(values)?;
+        }
+        w.flush()?;
+        let adjusted = w.recv_words(MAX_WIDTH)?;
+        // TODO(rusty-bends-overhaul): the parent may choose only members of
+        // the corresponding candidate set and cannot replace the anchor.
+        if adjusted[0] != ids[0] || adjusted[1..].iter()
+            .zip(candidates.chunks_exact(MAX_WIDTH).skip(1))
+            .any(|(id, row)| *id as usize >= VOCAB || !row.contains(id))
+        {
+            return Err(bad("invalid DFusion proposal"));
+        }
+        ids.copy_from_slice(&adjusted);
+        Ok(())
+    }
     pub(crate) fn prompt_progress(&self, done: u64, reused: u64) -> io::Result<bool> {
         let mut w = self.link()?;
         w.tag(PREFILL)?;
@@ -423,11 +458,12 @@ impl Remote {
         w.send(VERSION)?;
         w.flush()?;
         loop {
-            match w.code()? {
+            let capture = match w.code()? {
                 CLOSE => return Ok(()),
-                GENERATE => (),
+                GENERATE => false,
+                GENERATE_DFUSION if kind == Kind::DSpine => true,
                 _ => return Err(bad("unknown Direct block command")),
-            }
+            };
             let prompt = w.recv_ids(engine.max_ctx() as usize)?;
             let max_new = w.recv()?;
             let stop_on_eos = w.flag()?;
@@ -464,6 +500,15 @@ impl Remote {
             let pin = w.recv()?;
             if !matches!(pin, 0 | u64::MAX) && !kind.supports(pin) {
                 return Err(bad("invalid Direct block width"));
+            }
+            if capture {
+                let stride = u32::try_from(w.recv()?).map_err(|_| bad("invalid capture stride"))?;
+                let active = w.flag()?;
+                if pin == 0 || stride == 0 && !active {
+                    return Err(bad("invalid DFusion request"));
+                }
+                let ppm = w.count(40_000)? as u32;
+                sampler.dfusion = Some(crate::dfusion::Tap::remote(stride, active).with_limit(ppm));
             }
             let images = recv_images(&mut w, engine.vision_spec(), prompt.len())?;
             let cancel = AtomicBool::new(w.flag()?);
@@ -606,7 +651,11 @@ impl Client {
             ..Default::default()
         };
         let start = Instant::now();
-        w.tag(GENERATE)?;
+        // Preserve the ordinary DSpine and DFlash2 wire format, including
+        // observation of committed blocks without candidate readbacks.
+        let fusion = p.dfusion.as_ref().filter(|_| self.kind == Kind::DSpine && pin != 0);
+        let capture = fusion.filter(|tap| tap.active || tap.stride != 0);
+        w.tag(if capture.is_some() { GENERATE_DFUSION } else { GENERATE })?;
         w.ids(prompt)?;
         w.send(p.max_new)?;
         w.tag(p.stop_on_eos as u8)?;
@@ -627,6 +676,11 @@ impl Client {
         w.tag(p.insight.is_some() as u8)?;
         w.send(base)?;
         w.send(pin)?;
+        if let Some(tap) = capture {
+            w.send(u64::from(tap.stride))?;
+            w.tag(tap.active as u8)?;
+            w.send(u64::from(tap.limit()))?;
+        }
         send_images(w, images)?;
         w.respond((control() == CANCEL) as u8)?;
         let mut rejected = None;
@@ -634,11 +688,29 @@ impl Client {
         let mut step = 0;
         let mut total_drafted = 0;
         let mut preview_width = None;
+        let mut received_lattice = false;
         let mut progress = None;
         loop {
             let pos = r.generated_tokens.len();
             match w.code()? {
                 OBSERVATION => w.observation()?,
+                DFUSION if pos > 0 && pos < limit && !received_lattice && picked.is_empty()
+                    && preview_width.is_none() && rejected.is_none() => {
+                    let tap = fusion.filter(|tap| tap.wants(step))
+                        .ok_or_else(|| bad("unsolicited DFusion lattice"))?;
+                    let began = Instant::now();
+                    let readout = std::time::Duration::from_nanos(w.recv()?);
+                    let mut ids = w.recv_words(MAX_WIDTH)?;
+                    let candidates = w.recv_words(CANDIDATES)?;
+                    let scores = w.recv_words(SCORES)?;
+                    let scales = w.recv_words(SCALES)?;
+                    tap.lattice(&mut ids, &candidates, &scores, &scales, VOCAB as u32, step)
+                        .map_err(|_| bad("invalid DFusion lattice"))?;
+                    w.words(&ids)?;
+                    w.flush()?;
+                    tap.charge(readout.saturating_add(began.elapsed()));
+                    received_lattice = true;
+                }
                 PREFILL if pos == 0 => {
                     // TODO(rusty-bends-overhaul): cached rows are a fixed prefix of
                     // every monotonically advancing progress event in this job.
@@ -789,6 +861,10 @@ impl Client {
                         r.generated_tokens.push(id);
                         emit(id)
                     }
+                    if let Some(tap) = fusion {
+                        tap.committed(&r.generated_tokens[pos..], drafted as usize);
+                    }
+                    received_lattice = false;
                     // The stream commits all rows of one verified launch at once.
                     // Publish after its probes and token callbacks, before the
                     // next launch can replace the pending Radar map.
@@ -946,6 +1022,15 @@ mod tests {
 
     #[test]
     fn reports_each_block_before_acknowledging_the_next_launch() {
+        block_round_trip(false);
+    }
+
+    #[test]
+    fn dfusion_frames_keep_the_anchor_and_precede_the_matching_preview() {
+        block_round_trip(true);
+    }
+
+    fn block_round_trip(capture: bool) {
         let (a, b) = UnixStream::pair().unwrap();
         let events = Arc::new(Mutex::new(Vec::new()));
         let live = LiveReporter::in_memory("test", "0", "ds");
@@ -968,7 +1053,8 @@ mod tests {
             })));
         let peer = std::thread::spawn(move || {
             let mut w = Link::new(b).unwrap();
-            assert_eq!(w.code().unwrap(), GENERATE);
+            let command = if capture { GENERATE_DFUSION } else { GENERATE };
+            assert_eq!(w.code().unwrap(), command);
             assert_eq!(w.recv_ids(MAX_CTX).unwrap(), [42]);
             assert_eq!(w.recv().unwrap(), 6);
             let _ = w.flag().unwrap();
@@ -980,6 +1066,11 @@ mod tests {
             assert!(!w.flag().unwrap()); // no taps
             assert_eq!(w.recv().unwrap(), 0);
             assert_eq!(w.recv().unwrap(), u64::MAX);
+            if capture {
+                assert_eq!(w.recv().unwrap(), 1);
+                assert!(!w.flag().unwrap());
+                assert_eq!(w.recv().unwrap(), 10_000);
+            }
             assert_eq!(w.recv().unwrap(), 0);
             assert!(!w.flag().unwrap());
             w.tag(PREFILL).unwrap();
@@ -997,6 +1088,19 @@ mod tests {
             };
             for (k, ids) in [(0, &[1][..]), (7, &[2, 3, 4][..]), (15, &[5, 6][..])] {
                 if k != 0 {
+                    if capture {
+                        let mut proposed = [10; MAX_WIDTH];
+                        proposed[0] = *r.generated_tokens.last().unwrap() as u32;
+                        let candidates: Vec<u32> = (0..CANDIDATES).map(|i| (i % MAX_WIDTH) as u32).collect();
+                        w.tag(DFUSION).unwrap();
+                        w.send(100).unwrap();
+                        w.words(&proposed).unwrap();
+                        w.words(&candidates).unwrap();
+                        w.words(&[0; SCORES]).unwrap();
+                        w.words(&[1f32.to_bits(); SCALES]).unwrap();
+                        w.flush().unwrap();
+                        assert_eq!(w.recv_words(MAX_WIDTH).unwrap(), proposed);
+                    }
                     let mut inputs = vec![10; k as usize + 1];
                     inputs[0] = *r.generated_tokens.last().unwrap();
                     w.tag(PREVIEW).unwrap();
@@ -1042,6 +1146,7 @@ mod tests {
             temperature: 0.,
             cache_prompt: true,
             ghost: Some(tap),
+            dfusion: capture.then(|| crate::dfusion::Tap::new(None, None, 1, Default::default()).with_limit(10_000)),
             ..Default::default()
         };
         let result = client.generate(
@@ -1055,6 +1160,9 @@ mod tests {
         );
         peer.join().unwrap();
         assert_eq!(result.unwrap().generated_tokens, ids);
+        if let Some(tap) = &p.dfusion {
+            assert_eq!(tap.observed().frames, 2);
+        }
         assert_eq!(ids, [1, 2, 3, 4, 5, 6]);
         assert_eq!(
             rx.try_iter().collect::<Vec<_>>(),

@@ -123,6 +123,8 @@ Extensions:
 | `reasoning_format` | `"none"` leaves the reasoning in `content`; otherwise it goes to `reasoning_content` |
 | `thinking_budget_tokens` | cap on the reasoning span; when it is reached the end of thinking is forced and the answer follows |
 | `chat_template_kwargs` | extra variables for the chat template (e.g. `{"enable_thinking": false}`) |
+| `gaudium_dfusion` | Set to `false` to skip both learning and the trained head for this request. An existing base drafter can still run. |
+| `gaudium_dfusion_category` | A configured [DFusion](dfusion.md) label, such as `code.rust`. Does not grant permission to use the prompt. |
 | `continue_final_message`, `add_generation_prompt` | continue the last assistant message instead of opening a new turn |
 | `cache_prompt` | `false`: do not reuse the previous request's prompt rows (prefix reuse is on by default) |
 | `timings_per_token` | streamed chunks carry `timings` (default: on when streaming) |
@@ -269,6 +271,11 @@ is exact to, and its readout and stats report the method `0`. Every engine can d
 serves one request at a time, and in lanes the Qwen3 / Qwen3.5 / Qwen3.8, Qwen4-MoE and Inkling 2
 engines can (each lane chooses for itself). Gemma 4 in lanes runs every lane of a step with its
 drafter or none: it does not list `0` and refuses it with a 400.
+
+For models with [DFusion](dfusion.md), `GET /gaudium/dfusion` reports the current learning
+state. `POST /gaudium/dfusion` accepts owner controls. Both follow the usual API key rules.
+Changing state requires a configured key or a loopback connection. Browser controls must
+use the same origin. See [DFusion controls](dfusion.md#control-a-running-server) for examples.
 
 ### 7.5 `spec`, `thinking`, `prefix`
 

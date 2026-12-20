@@ -156,6 +156,16 @@ impl Link {
         }
         Ok(())
     }
+    // The sizes are fixed by the agreed DSpine shape, never by the sender.
+    pub(super) fn words(&mut self, words: &[u32]) -> io::Result<()> {
+        for value in words {
+            self.write.write_all(&value.to_le_bytes())?;
+        }
+        Ok(())
+    }
+    pub(super) fn recv_words(&mut self, len: usize) -> io::Result<Vec<u32>> {
+        (0..len).map(|_| Ok(u32::from_le_bytes(self.word()?))).collect()
+    }
     pub(super) fn recv_ids(&mut self, max: usize) -> io::Result<Vec<i32>> {
         (0..self.count(max)?)
             .map(|_| Ok(i32::from_le_bytes(self.word()?)))

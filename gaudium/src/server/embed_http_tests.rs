@@ -122,6 +122,7 @@ fn build_embed_harness(
     }
 
     let cfg = ServerConfig {
+        dfusion: None,
         host: "127.0.0.1".into(),
         port: 0,
         models: spec_entries,
@@ -212,6 +213,7 @@ fn build_embed_harness(
 
     let n = reg.len();
     let state = Arc::new(AppState {
+        dfusion: None,
         comparison: None,
         cfg,
         models: reg,

@@ -439,9 +439,11 @@ fn harness_with(
         tier: Arc::clone(&tier),
     };
     let state = Arc::new(AppState {
+        dfusion: None,
         comparison: None,
         card: None,
         cfg: ServerConfig {
+            dfusion: None,
             host: "127.0.0.1".into(),
             port: 0,
             models: Vec::new(),
@@ -561,6 +563,127 @@ fn harness_with(
         images,
         tier,
     }
+}
+
+#[test]
+fn dfusion_api_respects_admin_gate_labels_and_slot_ownership() {
+    let mut h = harness();
+    let path = "/gaudium/dfusion";
+    assert_eq!(h.get(path), (200, r#"{"enabled":false}"#.into()));
+    assert_eq!(h.post(path, r#"{"action":"save"}"#).0, 409);
+    let dir = std::env::temp_dir().join(format!(
+        "dfusion-http-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let cfg = dir.join("config.json");
+    std::fs::write(cfg, HARNESS_CONFIG).unwrap();
+    std::fs::write(
+        dir.join("tokenizer.json"),
+        crate::tokenizer::test_tokenizer_json(&[]),
+    )
+    .unwrap();
+    std::fs::write(dir.join("model.safetensors"), b"test binding").unwrap();
+    let s = Arc::get_mut(&mut h.state).unwrap();
+    let mut args = crate::dfusion::Arguments::default();
+    for (flag, value) in [
+        (
+            "--dfusion-file",
+            dir.join("private.dfusion").display().to_string(),
+        ),
+        ("--dfusion-model", s.models[0].id.clone()),
+        ("--dfusion-threshold", "code=80,prose=30".into()),
+        ("--dfusion-modes", "idle".into()),
+        ("--dfusion-idle-after", "0s".into()),
+        ("--dfusion-autonomous-after", "0s".into()),
+    ] {
+        args.set(flag, value).unwrap();
+    }
+    s.cfg.dfusion = args.finish().unwrap();
+    s.models[0].dir = dir.clone();
+    s.cfg.vision = false;
+    s.dfusion = fusion::open(&s.cfg, &s.models, None).unwrap();
+    let ordinary = crate::json::parse_json("{}").unwrap();
+    assert!(s.fusion_request(0, &ordinary, false).unwrap().0.is_some());
+    assert!(s.fusion_request(0, &ordinary, true).unwrap().0.is_none());
+    let explicit = crate::json::parse_json(r#"{"gaudium_dfusion":true}"#).unwrap();
+    assert!(s.fusion_request(0, &explicit, true).is_err());
+    let (status, body) = h.get(path);
+    assert_eq!(status, 200, "{body}");
+    assert!(!body.contains("private.dfusion"));
+    let status = crate::json::parse_json(&body).unwrap();
+    assert_eq!(status.get("release_policy").unwrap().as_str(), Some("--idle-park"));
+    assert_eq!(
+        status.get("state").unwrap().get("autonomous_after_s").unwrap().as_u64(),
+        Some(0)
+    );
+    assert_eq!(
+        h.post(
+            path,
+            r#"{"action":"modes","value":"paused","source":"both"}"#
+        )
+        .0,
+        400
+    );
+    assert_eq!(
+        h.post(path, r#"{"action":"modes","value":"idle,idle"}"#).0,
+        400
+    );
+    assert_eq!(
+        h.exchange_with(
+            "POST",
+            path,
+            "Sec-Fetch-Site: cross-site\r\n",
+            r#"{"action":"save"}"#
+        )
+        .0,
+        403
+    );
+    assert_eq!(h.post(path, r#"{"action":"lock","value":"fixed"}"#).0, 200);
+    assert_eq!(h.post(path, r#"{"action":"threshold","value":"new=75%"}"#).0, 400);
+    let (code, body) = h.post(path, r#"{"action":"threshold","value":"code=75%"}"#);
+    assert_eq!(code, 200, "{body}");
+    assert!(body.contains(r#""category":"code","target":0.75"#));
+    let (code, body) = h.post(path, r#"{"action":"discovery","value":"suggest"}"#);
+    assert_eq!(code, 200, "{body}");
+    assert!(body.contains(r#""discovery":"suggest""#));
+    let (code, body) = h.post(path, r#"{"action":"modes","value":"paused"}"#);
+    assert_eq!(code, 200, "{body}");
+    assert!(body.contains(r#""modes":"paused""#));
+    assert_eq!(
+        h.post(
+            "/v1/chat/completions",
+            r#"{"messages":[{"role":"user","content":"test"}],"gaudium_dfusion_category":"absent"}"#
+        )
+        .0,
+        400
+    );
+    assert!(!h.state.idle_fusion_tick(false));
+    assert!(h.state.slot.lock().unwrap().engine.is_some());
+    assert_eq!(
+        h.post(path, r#"{"action":"modes","value":"autonomous"}"#).0,
+        200
+    );
+    h.script("A synthetic lesson.");
+    let mut request = WaitTicket::enter(&h.state, 0);
+    assert!(!h.state.idle_fusion_tick(false));
+    request.leave(&mut h.state.slot.lock().unwrap());
+    // Even a bypassing chat retains priority between admission and exit.
+    assert!(!h.state.idle_fusion_tick(false));
+    drop(request);
+    assert!(!h.state.idle_fusion_tick(true));
+    assert!(h.state.idle_fusion_tick(false));
+    assert!(h.get(path).1.contains(r#""lessons":1"#));
+    assert!(h.state.slot.lock().unwrap().engine.is_some());
+    Arc::get_mut(&mut h.state).unwrap().cfg.api_key = Some("only-test".into());
+    assert_eq!(h.post(path, r#"{"action":"save"}"#).0, 401);
+    assert_eq!(h.get(path).0, 401);
+    drop(h);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 fn queue_recipes(state: &AppState, chunks: &[u64]) {
@@ -1035,6 +1158,7 @@ fn model_harness_edit(
     edit(&mut model);
     let engine = h.state.slot.lock().unwrap().engine.take();
     let state = Arc::new(AppState {
+        dfusion: None,
         comparison: None,
         card: None,
         cfg: server_cfg,
@@ -1185,6 +1309,7 @@ fn media_harness(max_patches: u64, max_tokens: u64, audio: Option<audio_in::Audi
     };
     let engine = h.state.slot.lock().unwrap().engine.take();
     let state = Arc::new(AppState {
+        dfusion: None,
         comparison: None,
         card: None,
         cfg: h.state.cfg.clone(),
@@ -2345,6 +2470,7 @@ fn served_engine_configuration_follows_the_server_options() {
     let mut own = ModelRunOptions::default();
     own.own_mtp = true;
     let cfg = ServerConfig {
+        dfusion: None,
         host: "127.0.0.1".into(),
         port: 0,
         models: Vec::new(),
@@ -3029,6 +3155,7 @@ fn vision_tower_follows_the_checkpoint_the_drafter_and_the_options() {
         o
     };
     let mut cfg = ServerConfig {
+        dfusion: None,
         host: "127.0.0.1".into(),
         port: 0,
         models: Vec::new(),
@@ -3804,6 +3931,7 @@ fn lane_harness_family(n: usize, family: ModelFamily) -> Harness {
     let mut cfg = h.state.cfg.clone();
     cfg.parallel = n as u64;
     let state = Arc::new(AppState {
+        dfusion: None,
         comparison: None,
         card: None,
         cfg,
@@ -4190,6 +4318,7 @@ fn failed_eager_prepare_teardown_blocks_subsequent_opens() {
         switch_hold: Duration::ZERO,
     };
     let state = Arc::new(AppState {
+        dfusion: None,
         comparison: None,
         card: None,
         cfg,
@@ -4314,6 +4443,7 @@ fn failed_engine_drop_with_card_queue_keeps_lock_stuck_without_unlocking() {
         switch_hold: Duration::ZERO,
     };
     let state = Arc::new(AppState {
+        dfusion: None,
         comparison: None,
         card: Some(Arc::clone(&q)),
         cfg: h.state.cfg.clone(),
@@ -5353,6 +5483,7 @@ fn inkling2_server_mtp_config_reflects_updated_block_and_defers_default_width_to
     own.own_mtp = true;
     own.moe_form = Some(crate::verified::IkMoeForm::IkMoeDense);
     let cfg = ServerConfig {
+        dfusion: None,
         host: "127.0.0.1".into(),
         port: 0,
         models: Vec::new(),
@@ -5478,6 +5609,7 @@ fn qwen4_moe_server_planning_defaults_routed_and_skips_chain_lookup() {
     let mut draft_step = crate::engine::step_opts::StepOpts::default();
     draft_step.draft_lookup = Some(4);
     let cfg = ServerConfig {
+        dfusion: None,
         host: "127.0.0.1".into(),
         port: 0,
         models: Vec::new(),
@@ -7615,6 +7747,7 @@ fn the_lane_rule_judges_the_method_a_load_runs() {
 fn served_lanes_for_gemma4_matches_engine_rules() {
     let g4_text = crate::engine::gemma4::tests::b31();
     let mut cfg = ServerConfig {
+        dfusion: None,
         host: "127.0.0.1".into(),
         port: 0,
         models: vec![ModelSpecEntry {
@@ -8098,6 +8231,7 @@ fn moe_parallel_lanes_defaults_vision_and_cache_tiers() {
     let large_mb = 40 * 1024;
     let small_mb = 8 * 1024;
     let cfg = ServerConfig {
+        dfusion: None,
         host: "127.0.0.1".into(),
         port: 0,
         models: Vec::new(),
@@ -8306,6 +8440,7 @@ fn inkling2_server_lanes_agree_with_engine_and_offcard_build() {
     assert!(crate::engine::has_offcard_build(ModelFamily::Inkling2));
 
     let mut cfg = ServerConfig {
+        dfusion: None,
         host: "127.0.0.1".into(),
         port: 0,
         models: Vec::new(),
