@@ -1203,6 +1203,8 @@ Qwen prefill environment variables:
                         Commit the FP32 state through the final real row of each
                         32- or 64-row prompt tile. Shorter tiles and speculative
                         steps keep replay. The default is 0.
+                        A routed server needs one DFlash2 Qwen4 Direct alias and
+                        refuses batch and long-context Qwen4 Direct aliases.
 
 Gemma 4 environment variables:
   GAUDIUM_G4_NORM       Layer RMS-norm node: row | tile | vendor (default: row; FP8 and

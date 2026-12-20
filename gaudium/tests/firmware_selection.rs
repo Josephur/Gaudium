@@ -330,6 +330,58 @@ fn direct_radar_passes_only_the_serving_and_generation_tap_options() {
 
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn prompt_commit_checks_parsed_selectors_and_each_lazy_alias() {
+    let command = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_gaudium"));
+        cmd.env("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT", "1");
+        cmd
+    };
+    let reject = |cmd: &mut Command, why: &str| {
+        let out = cmd.output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && stderr.contains(why), "{cmd:?}: {stderr}");
+    };
+    reject(
+        command().args([
+            "--generate", "--model", "absent", "--kernels", "absent",
+            "--prompt", "--q4-direct", "--system", "--draft-model",
+        ]),
+        "requires Qwen4 Direct DFlash2",
+    );
+    reject(
+        command().args([
+            "--serve", "--model", "q=absent", "--kernels", "absent",
+            "--q4-direct", "missing", "--draft-model", "q=none",
+        ]),
+        "requires routed Qwen4 Direct DFlash2",
+    );
+    for (extra, expected) in [
+        (vec!["--draft-model", "w=d"], "requires a Qwen4 Direct DFlash2 alias"),
+        (vec!["--draft-model", "a=d", "--parallel", "b=2"], "Direct alias b needs one lane"),
+        (vec!["--draft-model", "a=d", "--model-ctx", "b=8192"], "Direct alias b needs one lane"),
+        (
+            vec!["--draft-model", "a=d", "--draft-model", "b=d", "--model-ctx", "a=8192"],
+            "Direct alias a needs one lane",
+        ),
+        // Compatible selectors reach the deliberately absent deployment.
+        (vec!["--draft-model", "a=d", "--draft-model", "b=d"], "needs an H6 file"),
+        // A plain one-lane alias keeps replay beside a DFlash2 alias.
+        (vec!["--draft-model", "b=d"], "needs an H6 file"),
+    ] {
+        reject(
+            command().args([
+                "--serve", "--lazy", "--model", "w=missing", "--model", "a=missing",
+                "--model", "b=missing", "--parallel", "1", "--max-ctx", "4096",
+                "--q4-direct", "absent-h6", "--q4-direct-model", "a", "--q4-direct-model", "b",
+                "--q4-direct-g2r1", "reports", "--q4-direct-plan", "token", "--kernels", "absent",
+            ]).args(extra),
+            expected,
+        );
+    }
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn explicit_alias_accepts_wave_settings_and_refuses_bad_selections_before_open() {
     let profile = std::env::current_dir().unwrap();
     for flags in [["--ghost-drafts", "--serve"], ["--serve", "--ghost-drafts"]] {
