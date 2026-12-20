@@ -642,22 +642,24 @@ struct Section<'a> {
 }
 
 impl Sequence {
-    // TODO(rusty-bends-overhaul): both halves of the 64-row graph have
-    // complete expert groups. Preserve physical route offsets in the shared
-    // plane. The second launch starts only after the first drains.
-    fn sections(&self, t: u64) -> Result<Vec<Section<'_>>> {
+    // TODO(rusty-bends-overhaul): split only at layer boundaries so every
+    // section owns complete expert groups and preserves shared route offsets.
+    fn sections(&self, plan: &RowsPlan) -> Result<Vec<Section<'_>>> {
         let n = self.ops.len();
         let mut splits: Vec<(usize, usize)> = Vec::new();
-        if n > 2048 || t == 64 {
-            // Split on layer boundaries so every section has <= 2048 ops and complete expert groups.
-            let target_parts = if n > 2048 { (n / 1500).max(2) } else { 2 };
+        let split_batch = plan.batched && n > 2048;
+        if split_batch || plan.rows == 64 {
+            let target_parts = if split_batch { (n / 1500).max(2) } else { 2 };
             let step_l = LAYERS.div_ceil(target_parts).max(1);
             let mut cur_l = step_l;
             while cur_l < LAYERS {
                 let pfx = format!("L{cur_l}_");
-                if let Some(pos) = self.labels.iter().position(|s| s.starts_with(&pfx)) {
-                    splits.push((pos, cur_l));
-                }
+                let pos = self
+                    .labels
+                    .iter()
+                    .position(|s| s.starts_with(&pfx))
+                    .ok_or_else(|| format!("missing layer {cur_l} boundary"))?;
+                splits.push((pos, cur_l));
                 cur_l += step_l;
             }
         }
@@ -673,7 +675,7 @@ impl Sequence {
             }
             let ops = &self.ops[start..end];
             let mut routed = 0;
-            let launches = route_batches(t) * 2;
+            let launches = route_batches(plan.rows) * 2;
             for op in ops {
                 if matches!(op, Work::Routed(..)) {
                     if routed % launches == 0 {
@@ -789,7 +791,7 @@ mod tests {
                     id_lines,
                 };
                 let sequence = bound.lower(storage).unwrap();
-                let sections = sequence.sections(t).unwrap();
+                let sections = sequence.sections(&p).unwrap();
                 assert_eq!(sections.len(), if t == 64 { 2 } else { 1 });
                 assert_eq!(
                     sections.iter().map(|s| s.ops.len()).sum::<usize>(),

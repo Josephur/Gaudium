@@ -95,6 +95,7 @@ pub struct Dense {
 pub struct RowsPlan {
     pub rows: u64,
     pub max_ctx: u64,
+    pub(in super::super) batched: bool,
     pub(in super::super) graph: GraphBuilder,
     activations: BTreeMap<String, Region>,
     sizes: BTreeMap<String, u64>,
@@ -298,6 +299,7 @@ impl RowsPlan {
         let mut plan = Self {
             rows,
             max_ctx: KV_CHUNK,
+            batched: false,
             activations,
             sizes,
             plain: BTreeMap::new(),
@@ -491,6 +493,7 @@ impl RowsPlan {
         let mut plan = Self {
             rows,
             max_ctx,
+            batched: true,
             activations,
             sizes,
             plain: BTreeMap::new(),

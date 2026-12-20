@@ -131,7 +131,7 @@ impl<'a> Pair<'a> {
                 return Err("route init drift".into());
             }
             let mut parts = vec![];
-            for section in seq.sections(t)? {
+            for section in seq.sections(p)? {
                 let mandatory = section.controls();
                 let dag = s
                     .prepare_tiled_mixed_pipeline(|binder| {
