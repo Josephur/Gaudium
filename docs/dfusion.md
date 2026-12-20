@@ -312,6 +312,11 @@ only `--dfusion-file` defaults to `idle`.
 The last two modes stand alone. A queued request interrupts background generation at
 the engine's cancellation boundary. Chats on other models, requests that bypass
 DFusion and embeddings also keep the idle learner on hold until they finish.
+The server checks permission when it receives a generation request. Pausing
+and resuming collection cannot enroll a request already in the queue, another
+choice of the same reply or a later round of a server-side tool call. Send a
+new request after resuming to contribute examples.
+
 A CLI run drains admitted examples at the end
 without waiting for a server idle timer. With autonomous mode it generates one lesson
 by default. Use a time budget for a longer CLI session.

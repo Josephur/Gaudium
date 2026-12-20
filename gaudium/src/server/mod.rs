@@ -5585,6 +5585,7 @@ enum DocShape {
 }
 
 fn handle_chat_completions(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Conn) {
+    let fusion_admission = state.fusion_admission();
     let body_str = String::from_utf8_lossy(&req.body);
     let Ok(mut val) = json::parse_json(&body_str) else {
         write_error(stream, 400, "invalid_request_error", "invalid JSON body");
@@ -5609,12 +5610,13 @@ fn handle_chat_completions(state: &Arc<AppState>, req: &HttpRequest, stream: &mu
         write_error(stream, 400, "invalid_request_error", &e);
         return;
     }
-    run_chat(state, &val, stream, Api::Chat, ignored, None);
+    run_chat(state, &val, stream, Api::Chat, ignored, fusion_admission, None);
 }
 
 /// `POST /v1/messages`: the request is translated into a chat request and runs on the chat path
 /// (a request with `mcp_servers` over the server-side tool loop, `tool_loop.rs`).
 fn handle_messages(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Conn) {
+    let fusion_admission = state.fusion_admission();
     let api = Api::Messages {
         show_thinking: true,
     };
@@ -5638,7 +5640,7 @@ fn handle_messages(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Conn) 
         Ok(t) => {
             let caller = state.proxy.caller(req, check_auth(&state.cfg, req));
             // the documents' notes come first, then the translation's
-            tool_loop::run_messages(state, caller, &val, t, ignored, stream);
+            tool_loop::run_messages(state, caller, &val, t, ignored, stream, fusion_admission);
         }
         Err(e) => api.error(stream, 400, "invalid_request_error", &e),
     }
@@ -5685,6 +5687,7 @@ fn handle_messages_count(state: &AppState, req: &HttpRequest, stream: &mut Conn)
 /// `POST /v1/responses`: the request is translated into a chat request and runs on the chat
 /// path; the response is kept in the response store unless it asks for `store: false`.
 fn handle_responses(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Conn) {
+    let fusion_admission = state.fusion_admission();
     let api = Api::Responses;
     let body_str = String::from_utf8_lossy(&req.body);
     let Ok(mut val) = json::parse_json(&body_str) else {
@@ -5727,7 +5730,7 @@ fn handle_responses(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Conn)
         store: &state.responses,
         id: &id,
     };
-    run_chat(state, &t.chat, stream, api, t.ignored, None);
+    run_chat(state, &t.chat, stream, api, t.ignored, fusion_admission, None);
 }
 
 /// A response's in-flight entry; dropping it ends the entry (`ResponseStore::end`), so its
@@ -6074,6 +6077,7 @@ fn run_chat(
     stream: &mut Conn,
     api: Api,
     mut ignored: Vec<String>,
+    fusion_admission: Option<u64>,
     rounds: Option<&mut tool_loop::Rounds>,
 ) {
     let t_arrival = Instant::now();
@@ -6131,6 +6135,7 @@ fn run_chat(
         api,
         PreparedPrompt {
             t_arrival,
+            fusion_admission,
             idx,
             prompt,
             ids: prompt_ids,
@@ -6147,6 +6152,7 @@ fn run_chat(
 /// `POST /completion` (`native`) and `POST /completions`, `/v1/completions`: the client's own
 /// prompt text or token ids, run on the chat path without a chat template.
 fn handle_completions(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Conn, native: bool) {
+    let fusion_admission = state.fusion_admission();
     let t_arrival = Instant::now();
     let api = Api::Completion { native };
     let body_str = String::from_utf8_lossy(&req.body);
@@ -6205,6 +6211,7 @@ fn handle_completions(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Con
         api,
         PreparedPrompt {
             t_arrival,
+            fusion_admission,
             idx,
             prompt,
             ids,
@@ -6222,6 +6229,8 @@ fn handle_completions(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Con
 struct PreparedPrompt {
     /// When the request arrived (its queue time starts here).
     t_arrival: Instant,
+    /// Original DFusion controls, including for a subsequent tool round.
+    fusion_admission: Option<u64>,
     /// The model it runs on.
     idx: usize,
     prompt: ChatPrompt,
@@ -6250,6 +6259,7 @@ fn run_prompt(
 ) {
     let PreparedPrompt {
         t_arrival,
+        fusion_admission,
         idx,
         prompt,
         ids: prompt_ids,
@@ -6263,7 +6273,7 @@ fn run_prompt(
     // a later round of a reply with server-side tools writes on the stream its first round began
     let begun = rounds.as_deref().and_then(|r| r.sink.clone());
     let has_media = media.is_some() || device_media || !audio.is_empty();
-    let (dfusion, fusion_request) = match state.fusion_request(idx, val, has_media) {
+    let (dfusion, fusion_request) = match state.fusion_request(idx, val, has_media, fusion_admission) {
         Ok(selected) => selected,
         Err(e) => {
             refuse(api, stream, begun.as_ref(), 400, "invalid_request_error", e);

@@ -566,7 +566,10 @@ fn harness_with(
 }
 
 fn dfusion_harness() -> (Harness, std::path::PathBuf) {
-    let mut h = harness();
+    with_dfusion(harness())
+}
+
+fn with_dfusion(mut h: Harness) -> (Harness, std::path::PathBuf) {
     let path = "/gaudium/dfusion";
     assert_eq!(h.get(path), (200, r#"{"enabled":false}"#.into()));
     assert_eq!(h.post(path, r#"{"action":"save"}"#).0, 409);
@@ -607,6 +610,46 @@ fn dfusion_harness() -> (Harness, std::path::PathBuf) {
     s.cfg.vision = false;
     s.dfusion = fusion::open(&s.cfg, &s.models, None).unwrap();
     (h, dir)
+}
+
+#[test]
+fn dfusion_resume_cannot_enroll_a_request_already_waiting_for_the_card() {
+    let (h, dir) = dfusion_harness();
+    h.state.stream_heartbeat_ms.store(20, Ordering::Relaxed);
+    let path = "/gaudium/dfusion";
+    let mode = |value: &str| {
+        let (code, reply) = h.post(path, &format!(r#"{{"action":"modes","value":"{value}"}}"#));
+        assert_eq!(code, 200, "{reply}");
+    };
+    let trained = || {
+        let status = crate::json::parse_json(&h.get(path).1).unwrap();
+        let s = status.get("state").unwrap();
+        let count = |k| s.get(k).unwrap().as_u64().unwrap();
+        count("steps") + count("buffer")
+    };
+    let chat = "/v1/chat/completions";
+    let body = r#"{"stream":true,"messages":[{"role":"user","content":"Hi"}],"gaudium_dfusion":true,"gaudium_dfusion_category":"code","max_tokens":80}"#;
+    for initial in ["idle", "paused", "disabled", "autonomous"] {
+        mode(initial);
+        let turn = h.state.turns.acquire(0, || Some(0), TurnLimits::default);
+        h.script("This was already queued.");
+        let mut c = send_raw(&h.state, chat, body);
+        let mut raw = Vec::new();
+        read_until_count(&mut c, &mut raw, ": keep-alive\n\n", 2);
+        mode("paused");
+        mode("idle");
+        drop(turn);
+        c.read_to_end(&mut raw).unwrap();
+        let (status, _, reply) = split_response(&raw);
+        assert_eq!(status, 200, "{reply}");
+        assert!(collect_chat_stream(&reply).done, "{reply}");
+        assert_eq!(trained(), 0, "captured a request admitted in {initial}");
+    }
+    h.script("This request arrived after the resume.");
+    assert_eq!(h.post(chat, body).0, 200);
+    assert!(trained() > 0);
+    drop(h);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -661,10 +704,11 @@ fn dfusion_api_respects_admin_gate_labels_and_slot_ownership() {
     let path = "/gaudium/dfusion";
     let s = &h.state;
     let ordinary = crate::json::parse_json("{}").unwrap();
-    assert!(s.fusion_request(0, &ordinary, false).unwrap().0.is_some());
-    assert!(s.fusion_request(0, &ordinary, true).unwrap().0.is_none());
+    let admission = s.fusion_admission();
+    assert!(s.fusion_request(0, &ordinary, false, admission).unwrap().0.is_some());
+    assert!(s.fusion_request(0, &ordinary, true, admission).unwrap().0.is_none());
     let explicit = crate::json::parse_json(r#"{"gaudium_dfusion":true}"#).unwrap();
-    assert!(s.fusion_request(0, &explicit, true).is_err());
+    assert!(s.fusion_request(0, &explicit, true, admission).is_err());
     let (status, body) = h.get(path);
     assert_eq!(status, 200, "{body}");
     assert!(!body.contains("private.dfusion"));

@@ -930,13 +930,13 @@ impl Runtime {
             .and_then(|(name, _)| state.metrics.get(name))
             .is_some_and(|d| d.bypass)
     }
+    pub(crate) fn admission_version(&self) -> u64 {
+        self.shared.version.load(Ordering::Acquire)
+    }
+
     /// Used to label a request before it reaches the queue. A cold seed
     /// and a category routed to the target both run at K=0.
     pub(crate) fn uses_drafter(&self, ids: &[i32], request: Request<'_>) -> bool {
-        let Request {
-            category: label,
-            media,
-        } = request;
         let sh = &self.shared;
         let modes = sh.modes();
         if sh.teacher_only {
@@ -947,8 +947,10 @@ impl Runtime {
         }
         let (task, _) = self.request_group(
             ids,
-            label.map(|name| sh.course.group(name)),
-            (modes.passive || modes.idle) && !media,
+            request.category.map(|name| sh.course.group(name)),
+            (modes.passive || modes.idle)
+                && !request.media
+                && request.current(self.admission_version()),
         );
         let p = sh.progress.lock().unwrap();
         (sh.backend != Backend::Seed || p.state.active.is_some()) && !self.bypass(&p.state, task)
@@ -1015,6 +1017,7 @@ impl Runtime {
         let Request {
             category: label,
             media,
+            ..
         } = request;
         let sh = &self.shared;
         let _guard = self.foreground();
@@ -1035,7 +1038,7 @@ impl Runtime {
         if label.is_some_and(|name| !self.has_category(name)) {
             return Err("unknown DFusion category".into());
         }
-        let live = modes.passive || modes.idle;
+        let live = (modes.passive || modes.idle) && request.current(version);
         let explicit = label.map(|v| sh.course.group(v));
         // TODO(rusty-bends-overhaul): no media sentinel or image prompt ID
         // can enter a prompt label, classifier, discovery pass or replay.
@@ -1758,10 +1761,15 @@ mod tests {
                 ..Default::default()
             }),
         ];
-        let stale = rt.lane_capture(&ids, Request::text(None)).unwrap();
+        let queued = Request {
+            admission: Some(rt.admission_version()),
+            ..Request::text(None)
+        };
+        let stale = rt.lane_capture(&ids, queued).unwrap();
         rt.control("modes", Some("paused")).unwrap();
         assert!(rt.lane_capture(&ids, Request::text(None)).is_none());
         rt.control("modes", Some("idle")).unwrap();
+        assert!(rt.lane_capture(&ids, queued).is_none());
         stale.finish(&ids, &reports);
         assert_eq!(rt.shared.ring.len(), 0);
         rt.lane_capture(&ids, Request::text(None))
@@ -1769,15 +1777,9 @@ mod tests {
             .finish(&ids, &reports);
         // One prompt and two independent replies. Never join their histories.
         assert_eq!(rt.shared.ring.len(), 6);
-        rt.lane_capture(
-            &[-1; 3],
-            Request {
-                category: None,
-                media: true,
-            },
-        )
-        .unwrap()
-        .finish(&[-1; 3], &reports);
+        rt.lane_capture(&[-1; 3], Request::new(None, true))
+            .unwrap()
+            .finish(&[-1; 3], &reports);
         assert_eq!(rt.shared.ring.len(), 10);
         assert!(!rt.uses_drafter(&ids, Request::text(None)));
         let mut eng = Teacher::default();
@@ -1947,10 +1949,7 @@ mod tests {
                     &mut eng,
                     &[-1, -2, 257],
                     &p,
-                    Request {
-                        category: Some("all"),
-                        media: true,
-                    },
+                    Request::new(Some("all"), true),
                     None,
                     &mut |_| {},
                 )
@@ -1979,6 +1978,63 @@ mod tests {
     }
 
     #[test]
+    fn a_resumed_choice_cannot_replay_old_prompts_or_assistant_text() {
+        let lab = Lab::new();
+        let mut o = lab.options("idle");
+        o.source = super::super::config::Source::Both;
+        let rt = Runtime::create_with_format(
+            o,
+            Binding {
+                kind: Backend::DSpine,
+                vocab: 256,
+                digest: [7; 32],
+            },
+            Arc::new(test_tokenizer(&[])),
+            PromptFormat::Default,
+            false,
+            4096,
+        )
+        .unwrap();
+        rt.shared
+            .progress
+            .lock()
+            .unwrap()
+            .state
+            .metrics
+            .entry("all".into())
+            .or_default()
+            .bypass = true;
+        let admit = || Request {
+            admission: Some(rt.admission_version()),
+            ..Request::text(Some("all"))
+        };
+        let run = |request| {
+            let mut eng = Teacher::default();
+            rt.generate_request(
+                &mut eng,
+                &[4, 5, 6],
+                &GenParams {
+                    max_new: 12,
+                    ..Default::default()
+                },
+                request,
+                None,
+                &mut |_| {},
+            )
+            .unwrap();
+            assert_eq!(eng.plain, 1);
+            rt.shared.replays.lock().unwrap().len()
+        };
+        let request = admit();
+        rt.control("save", None).unwrap();
+        assert_eq!(run(request), 2);
+        rt.control("modes", Some("paused")).unwrap();
+        rt.control("modes", Some("idle")).unwrap();
+        assert_eq!(run(request), 0);
+        assert_eq!(run(admit()), 2);
+    }
+
+    #[test]
     fn direct_media_prompts_are_never_replayed_or_classified() {
         use super::super::config::Source;
         for (source, expected) in [(Source::Prompts, 0), (Source::Both, 23)] {
@@ -1995,10 +2051,7 @@ mod tests {
                     max_new: 24,
                     ..Default::default()
                 },
-                Request {
-                    category: None,
-                    media: true,
-                },
+                Request::new(None, true),
                 None,
                 &mut |_| {},
             )

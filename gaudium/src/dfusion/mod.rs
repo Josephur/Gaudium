@@ -25,14 +25,28 @@ pub use model::Backend;
 pub struct Request<'a> {
     pub category: Option<&'a str>,
     pub media: bool,
+    // HTTP admits before tokenization or queueing. Direct callers enter
+    // generation immediately and use the current controls.
+    pub(crate) admission: Option<u64>,
 }
 
 impl<'a> Request<'a> {
     pub fn text(category: Option<&'a str>) -> Self {
+        Self::new(category, false)
+    }
+
+    pub fn new(category: Option<&'a str>, media: bool) -> Self {
         Self {
             category,
-            media: false,
+            media,
+            admission: None,
         }
+    }
+
+    // TODO(rusty-bends-overhaul): a later control change may revoke an
+    // admission but can never enroll an older request in a new session.
+    fn current(self, version: u64) -> bool {
+        self.admission.is_none_or(|v| v == version)
     }
 }
 

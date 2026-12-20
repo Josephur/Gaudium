@@ -3703,10 +3703,10 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
             engine.as_mut(),
             prompt_ids,
             params,
-            gaudium::dfusion::Request {
-                category: None,
-                media: request_images[prompt_idx].is_some() || (prompt_idx == 0 && !audio_clips.is_empty()),
-            },
+            gaudium::dfusion::Request::new(
+                None,
+                request_images[prompt_idx].is_some() || (prompt_idx == 0 && !audio_clips.is_empty()),
+            ),
             Some(gaudium::signals::term_flag()),
             &mut |id| {
                 if !tok.is_special(id) {

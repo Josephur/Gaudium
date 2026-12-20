@@ -91,6 +91,11 @@ pub(super) fn open(
 }
 
 impl AppState {
+    // Take this once at HTTP admission, before expensive media preparation,
+    // tool discovery or a wait for the card. All choices reuse it.
+    pub(super) fn fusion_admission(&self) -> Option<u64> {
+        self.dfusion.as_ref().map(|(_, f)| f.admission_version())
+    }
     pub(super) fn fusion_for(&self, idx: usize) -> Option<&Runtime> {
         self.dfusion
             .as_ref()
@@ -102,6 +107,7 @@ impl AppState {
         idx: usize,
         val: &'r json::JsonValue,
         media: bool,
+        admission: Option<u64>,
     ) -> Result<(Option<&'s Runtime>, crate::dfusion::Request<'r>), &'static str> {
         // A Direct owner can verify the reply without ever replaying the
         // image placeholders or retaining any part of the media prompt.
@@ -124,7 +130,7 @@ impl AppState {
                     .ok_or("unknown DFusion category for this model or request")?,
             ),
         };
-        Ok((runtime, crate::dfusion::Request { category, media }))
+        Ok((runtime, crate::dfusion::Request { category, media, admission }))
     }
     pub(super) fn interrupt_fusion(&self) {
         if let Some((_, f)) = &self.dfusion {

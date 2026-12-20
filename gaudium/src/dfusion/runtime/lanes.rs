@@ -14,23 +14,20 @@ pub(crate) struct Capture<'a> {
 
 impl Runtime {
     pub(crate) fn lane_capture(&self, prompt: &[i32], request: Request<'_>) -> Option<Capture<'_>> {
-        let Request {
-            category: label,
-            media,
-        } = request;
         let sh = &self.shared;
-        let version = sh.version.load(Ordering::Acquire);
+        let version = self.admission_version();
         let modes = sh.modes();
-        let prompts = !media && sh.options.source.prompts();
+        let prompts = !request.media && sh.options.source.prompts();
         let responses = sh.options.source.responses();
         if !sh.teacher_only
+            || !request.current(version)
             || !(modes.passive || modes.idle)
             || !(prompts || responses)
             || !sh.progress.lock().unwrap().learning()
         {
             return None;
         }
-        let explicit = label.map(|s| sh.course.group(s));
+        let explicit = request.category.map(|s| sh.course.group(s));
         let (group, _) = self.request_group(prompt, explicit, prompts);
         Some(Capture {
             runtime: self,

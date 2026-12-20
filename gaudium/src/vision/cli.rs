@@ -216,10 +216,7 @@ pub fn run_extra_requests(
             engine.set_request_images(imgs.to_vec())?;
         }
         engine.set_request_audio(audio.to_vec())?;
-        let request = crate::dfusion::Request {
-            category: None,
-            media: images.is_some() || !audio.is_empty(),
-        };
+        let request = crate::dfusion::Request::new(None, images.is_some() || !audio.is_empty());
         let r = crate::dfusion::generate_request(
             dfusion, engine, prompt_ids, params, request, Some(cancel), &mut |_| {},
         )?;
