@@ -36,7 +36,7 @@ const LANE_SESSION_START: u8 = 9;
 const LANE_STEP: u8 = 10;
 const LANE_STEP_RESULT: u8 = 11;
 const LANE_SESSION_END: u8 = 12;
-const VERSION: u64 = u64::from_le_bytes(*b"Q4BATCH1");
+const VERSION: u64 = u64::from_le_bytes(*b"Q4BDRAW1");
 const H6_PATH: &str = "/proc/self/fd/1";
 
 fn bad(why: &str) -> io::Error {
@@ -92,6 +92,8 @@ impl Link {
         self.send_u64(p.max_new)?;
         self.send_f32(p.temperature)?;
         self.send_f32(p.top_p)?;
+        self.send_f32(p.min_p)?;
+        self.tag(u8::from(p.coupled) | (u8::from(p.draft_trunc) << 1))?;
         self.send_u64(p.top_k)?;
         self.send_u64(p.seed)?;
         self.tag(u8::from(p.stop_on_eos))?;
@@ -115,6 +117,11 @@ impl Link {
         let max_new = self.recv_u64()?;
         let temperature = self.recv_f32()?;
         let top_p = self.recv_f32()?;
+        let min_p = self.recv_f32()?;
+        let sampling = self.code()?;
+        if sampling > 3 {
+            return Err(bad("unknown Direct sampler flags"));
+        }
         let top_k = self.recv_u64()?;
         let seed = self.recv_u64()?;
         let stop_on_eos = self.code()? != 0;
@@ -137,6 +144,9 @@ impl Link {
         params.max_new = max_new;
         params.temperature = temperature;
         params.top_p = top_p;
+        params.min_p = min_p;
+        params.coupled = sampling & 1 != 0;
+        params.draft_trunc = sampling & 2 != 0;
         params.top_k = top_k;
         params.seed = seed;
         params.stop_on_eos = stop_on_eos;
@@ -694,4 +704,30 @@ fn serve_one(link: &mut Link, srv: &mut Q4BatchLaneServer) -> Reply<()> {
             return Ok(());
         }
     }
+}
+
+#[test]
+fn batch_wire_preserves_draw_settings() -> io::Result<()> {
+    let (sender, receiver) = UnixStream::pair()?;
+    let mut tx = Link::new(sender)?;
+    let mut rx = Link::new(receiver)?;
+    for (coupled, draft_trunc) in [(true, false), (false, true)] {
+        let p = GenParams {
+            temperature: 0.65,
+            top_k: 30,
+            top_p: 0.92,
+            min_p: 0.07,
+            seed: 0xbbaa_9988_7766_5544,
+            coupled,
+            draft_trunc,
+            ..Default::default()
+        };
+        tx.send_params(&p)?;
+        tx.flush()?;
+        let q = rx.recv_params()?;
+        assert_eq!((q.temperature, q.top_p, q.min_p), (p.temperature, p.top_p, p.min_p));
+        assert_eq!((q.seed, q.top_k), (p.seed, p.top_k));
+        assert_eq!((q.coupled, q.draft_trunc), (coupled, draft_trunc));
+    }
+    Ok(())
 }

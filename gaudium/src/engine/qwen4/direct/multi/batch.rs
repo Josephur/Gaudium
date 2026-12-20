@@ -118,81 +118,7 @@ pub(crate) fn plan_report_batch(
     Ok((r, total))
 }
 
-fn bf16_bits_to_f32(b: u16) -> f32 {
-    f32::from_bits(u32::from(b) << 16)
-}
-
-fn xorshift64(mut x: u64) -> u64 {
-    if x == 0 {
-        x = 0x9e37_79b9_7f4a_7c15;
-    }
-    x ^= x >> 12;
-    x ^= x << 25;
-    x ^= x >> 27;
-    x.wrapping_mul(0x2545_f491_4f6c_dd1d)
-}
-
-fn sample_bf16_logits(row_bytes: &[u8], temperature: f32, top_k: usize, top_p: f32, seed: u64) -> u32 {
-    let inv_t = 1.0f32 / temperature.max(1e-6);
-    let mut max_v = f32::NEG_INFINITY;
-    let mut vals = Vec::with_capacity(VOCAB);
-    for (i, pair) in row_bytes.chunks_exact(2).enumerate() {
-        let v = bf16_bits_to_f32(u16::from_le_bytes([pair[0], pair[1]]));
-        if v.is_finite() {
-            if v > max_v {
-                max_v = v;
-            }
-            vals.push((v, i as u32));
-        }
-    }
-    if vals.is_empty() {
-        return 0;
-    }
-    let cutoff = max_v - 20.0 * temperature;
-    vals.retain(|&(v, _)| v >= cutoff);
-    vals.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    if top_k > 0 && vals.len() > top_k {
-        vals.truncate(top_k);
-    }
-    let mut probs = Vec::with_capacity(vals.len());
-    let mut sum = 0.0f64;
-    for &(v, id) in &vals {
-        let p = f64::from(((v - max_v) * inv_t).exp());
-        sum += p;
-        probs.push((p, id));
-    }
-    if top_p > 0.0 && top_p < 1.0 && probs.len() > 1 {
-        let target = sum * f64::from(top_p);
-        let mut cum = 0.0f64;
-        let mut keep = probs.len();
-        for (i, &(p, _)) in probs.iter().enumerate() {
-            cum += p;
-            if cum >= target {
-                keep = i + 1;
-                break;
-            }
-        }
-        probs.truncate(keep);
-        sum = probs.iter().map(|&(p, _)| p).sum();
-    }
-    let r = (xorshift64(seed) >> 11) as f64 / ((1u64 << 53) as f64);
-    let mut target = r * sum;
-    for &(p, id) in &probs {
-        target -= p;
-        if target <= 0.0 {
-            return id;
-        }
-    }
-    probs[0].1
-}
-
-pub struct Q4SampleSpec {
-    pub lane: usize,
-    pub temperature: f32,
-    pub top_k: usize,
-    pub top_p: f32,
-    pub seed: u64,
-}
+pub use crate::engine::direct_sampling::SampleSpec as Q4SampleSpec;
 
 pub struct Q4LaneAdmit {
     pub lane: usize,
@@ -506,13 +432,9 @@ impl Q4BatchLaneServer {
             if st.params.temperature <= 0.0 {
                 greedy_lanes.push(i);
             } else {
-                sample_specs.push(Q4SampleSpec {
-                    lane: i,
-                    temperature: st.params.temperature,
-                    top_k: st.params.top_k as usize,
-                    top_p: st.params.top_p,
-                    seed: st.params.seed ^ ((i as u64) << 32) ^ (st.pos as u64),
-                });
+                sample_specs.push(crate::engine::direct_sampling::Draw::new(
+                    i, st.pos, &st.params,
+                )?);
             }
         }
 
@@ -571,19 +493,7 @@ impl Q4BatchLaneServer {
         }
         if !sample_specs.is_empty() {
             let raw = self.buf.read(&mut self.session, bindings.tensor("logits", odd)?)?;
-            let mut results = vec![(0usize, 0u32); sample_specs.len()];
-            std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(sample_specs.len());
-                for sp in &sample_specs {
-                    let row = &raw[sp.lane * VOCAB * 2..(sp.lane + 1) * VOCAB * 2];
-                    let (lane, temp, tk, tp, sd) =
-                        (sp.lane, sp.temperature, sp.top_k, sp.top_p, sp.seed);
-                    handles.push(scope.spawn(move || (lane, sample_bf16_logits(row, temp, tk, tp, sd))));
-                }
-                for (dst, h) in results.iter_mut().zip(handles) {
-                    *dst = h.join().expect("q4 sample worker panicked");
-                }
-            });
+            let results = crate::engine::direct_sampling::sample(&raw, VOCAB, VOCAB, &sample_specs)?;
             for (lane, tok) in results {
                 picked[lane] = tok as i32;
             }

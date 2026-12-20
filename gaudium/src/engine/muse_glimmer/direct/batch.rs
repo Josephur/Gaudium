@@ -6,7 +6,7 @@
 use super::{
     abi::{pin, space, Program, Sig, Texts},
     is_full_layer,
-    runtime::{bf16_bits_to_f32, f32_to_bf16_bits, load_h6},
+    runtime::{f32_to_bf16_bits, load_h6},
     default_kernels_dir, Result, ATTN_SCALE, HEAD_DIM, HIDDEN, INTER, KV_DIM, N_KV_HEADS, N_LAYERS,
     OUT_MULT, POST_NORM_EPS, QK_SCALE, Q_DIM, RMS_EPS, ROPE_THETA, SLIDING_WINDOW, SOFTCAP,
     SWA_RING, VOCAB, VOCAB_PAD,
@@ -847,27 +847,10 @@ impl BatchEngine {
         top_k: usize,
         top_p: f32,
     ) -> Result<Vec<(usize, u32)>> {
-        let b = self.layout.lanes as usize;
-        let vpad = VOCAB_PAD as usize;
-        let raw = self.session.download_range(
-            self.hbm,
-            self.layout.offset(self.layout.logits_out),
-            (b * vpad * 2) as u64,
-        )?;
-        let mut results = vec![(0usize, 0u32); lanes_to_sample.len()];
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(lanes_to_sample.len());
-            for &(lane, seed) in lanes_to_sample {
-                let row = &raw[lane * vpad * 2..lane * vpad * 2 + VOCAB * 2];
-                handles.push(scope.spawn(move || {
-                    (lane, sample_bf16_logits(row, temperature, top_k, top_p, seed))
-                }));
-            }
-            for (dst, h) in results.iter_mut().zip(handles) {
-                *dst = h.join().expect("sample worker panicked");
-            }
-        });
-        Ok(results)
+        let specs: Vec<_> = lanes_to_sample.iter().map(|&(lane, seed)| {
+            LaneSampleSpec { lane, temperature, top_k, top_p, seed }
+        }).collect();
+        self.sample_batch_per_lane(&specs)
     }
 
     pub fn close(mut self) -> Result<()> {
@@ -881,70 +864,7 @@ impl BatchEngine {
     }
 }
 
-fn xorshift64(mut x: u64) -> u64 {
-    if x == 0 {
-        x = 0x9e37_79b9_7f4a_7c15;
-    }
-    x ^= x >> 12;
-    x ^= x << 25;
-    x ^= x >> 27;
-    x.wrapping_mul(0x2545_f491_4f6c_dd1d)
-}
-
-fn sample_bf16_logits(row_bytes: &[u8], temperature: f32, top_k: usize, top_p: f32, seed: u64) -> u32 {
-    let inv_t = 1.0f32 / temperature.max(1e-6);
-    let mut max_v = f32::NEG_INFINITY;
-    let mut vals = Vec::with_capacity(VOCAB);
-    for (i, pair) in row_bytes.chunks_exact(2).enumerate() {
-        let v = bf16_bits_to_f32(u16::from_le_bytes([pair[0], pair[1]]));
-        if v.is_finite() {
-            if v > max_v {
-                max_v = v;
-            }
-            vals.push((v, i as u32));
-        }
-    }
-    if vals.is_empty() {
-        return 0;
-    }
-    // Filter out entries > 20 temperature-scaled units below max (negligible prob < 2e-9)
-    let cutoff = max_v - 20.0 * temperature;
-    vals.retain(|&(v, _)| v >= cutoff);
-    vals.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    if top_k > 0 && vals.len() > top_k {
-        vals.truncate(top_k);
-    }
-    let mut probs = Vec::with_capacity(vals.len());
-    let mut sum = 0.0f64;
-    for &(v, id) in &vals {
-        let p = f64::from(((v - max_v) * inv_t).exp());
-        sum += p;
-        probs.push((p, id));
-    }
-    if top_p > 0.0 && top_p < 1.0 && probs.len() > 1 {
-        let target = sum * f64::from(top_p);
-        let mut cum = 0.0f64;
-        let mut keep = probs.len();
-        for (i, &(p, _)) in probs.iter().enumerate() {
-            cum += p;
-            if cum >= target {
-                keep = i + 1;
-                break;
-            }
-        }
-        probs.truncate(keep);
-        sum = probs.iter().map(|&(p, _)| p).sum();
-    }
-    let r = (xorshift64(seed) >> 11) as f64 / ((1u64 << 53) as f64);
-    let mut target = r * sum;
-    for &(p, id) in &probs {
-        target -= p;
-        if target <= 0.0 {
-            return id;
-        }
-    }
-    probs[0].1
-}
+pub use crate::engine::direct_sampling::SampleSpec as LaneSampleSpec;
 
 pub fn serving_bytes_batch(lanes: u32, max_ctx: u32) -> std::result::Result<u64, String> {
     let req = BatchLayout::required_hbm_bytes(lanes, max_ctx).map_err(|e| e.to_string())?;
@@ -969,16 +889,12 @@ pub(crate) fn plan_report_batch(
     crate::engine::direct_owner::stock_report(mem_report, req)
 }
 
-pub struct LaneSampleSpec {
-    pub lane: usize,
-    pub temperature: f32,
-    pub top_k: usize,
-    pub top_p: f32,
-    pub seed: u64,
-}
-
 impl BatchEngine {
     pub fn sample_batch_per_lane(&mut self, specs: &[LaneSampleSpec]) -> Result<Vec<(usize, u32)>> {
+        self.draw_rows(specs)
+    }
+
+    fn draw_rows(&mut self, specs: &[impl crate::engine::direct_sampling::Row]) -> Result<Vec<(usize, u32)>> {
         let b = self.layout.lanes as usize;
         let vpad = VOCAB_PAD as usize;
         let raw = self.session.download_range(
@@ -986,23 +902,7 @@ impl BatchEngine {
             self.layout.offset(self.layout.logits_out),
             (b * vpad * 2) as u64,
         )?;
-        let mut results = vec![(0usize, 0u32); specs.len()];
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(specs.len());
-            for sp in specs {
-                let row = &raw[sp.lane * vpad * 2..sp.lane * vpad * 2 + VOCAB * 2];
-                let lane = sp.lane;
-                let t = sp.temperature;
-                let tk = sp.top_k;
-                let tp = sp.top_p;
-                let sd = sp.seed;
-                handles.push(scope.spawn(move || (lane, sample_bf16_logits(row, t, tk, tp, sd))));
-            }
-            for (dst, h) in results.iter_mut().zip(handles) {
-                *dst = h.join().expect("sample worker panicked");
-            }
-        });
-        Ok(results)
+        Ok(crate::engine::direct_sampling::sample(&raw, vpad, VOCAB, specs)?)
     }
 
     pub fn hbm_ledger(&self) -> [u64; 5] {
@@ -1148,13 +1048,9 @@ impl BatchLaneServer {
             if st.params.temperature <= 0.0 {
                 greedy_lanes.push(i);
             } else {
-                sample_specs.push(LaneSampleSpec {
-                    lane: i,
-                    temperature: st.params.temperature,
-                    top_k: st.params.top_k as usize,
-                    top_p: st.params.top_p,
-                    seed: st.params.seed ^ ((i as u64) << 32) ^ (st.pos as u64),
-                });
+                sample_specs.push(crate::engine::direct_sampling::Draw::new(
+                    i, st.pos, &st.params,
+                )?);
             }
         }
 
@@ -1169,7 +1065,7 @@ impl BatchLaneServer {
             }
         }
         if !sample_specs.is_empty() {
-            for (lane, tok) in self.engine.sample_batch_per_lane(&sample_specs)? {
+            for (lane, tok) in self.engine.draw_rows(&sample_specs)? {
                 picked[lane] = tok;
             }
         }
@@ -1292,7 +1188,7 @@ pub struct BatchResult {
 }
 
 struct ActiveLane {
-    req_idx: usize,
+    params: crate::engine::GenParams,
     started: Instant,
     prompt: BatchPrompt,
     generated: Vec<u32>,
@@ -1316,6 +1212,19 @@ pub fn run_continuous_batch(
     top_p: f32,
     seed: u64,
     stop_on_eos: bool,
+    on_done: impl FnMut(&BatchResult) -> Result<()>,
+) -> Result<BatchStats> {
+    let params = crate::engine::GenParams {
+        temperature, top_k: top_k as u64, top_p, min_p: 0., seed, stop_on_eos,
+        ..Default::default()
+    };
+    run_with_params(engine, prompts, &params, on_done)
+}
+
+fn run_with_params(
+    engine: &mut BatchEngine,
+    prompts: Vec<BatchPrompt>,
+    params: &crate::engine::GenParams,
     mut on_done: impl FnMut(&BatchResult) -> Result<()>,
 ) -> Result<BatchStats> {
     let b = engine.layout.lanes as usize;
@@ -1341,7 +1250,11 @@ pub fn run_continuous_batch(
                         engine.owner.admit(i, prompt.prompt_ids.len());
                         *slot = Some(ActiveLane {
                             started: Instant::now(),
-                            req_idx,
+                            // JSONL streams follow input order even when a slot is reused.
+                            params: crate::engine::GenParams {
+                                seed: params.seed ^ ((req_idx as u64) << 16),
+                                ..params.clone()
+                            },
                             prompt,
                             generated: Vec::new(),
                             pos: 0,
@@ -1356,32 +1269,34 @@ pub fn run_continuous_batch(
 
         let mut tok_ids = vec![0u32; b];
         let mut cursors = vec![-1i32; b];
-        let mut needs_sample: Vec<(usize, u64)> = Vec::new();
+        let mut need_logits = false;
+        let mut draws = Vec::new();
         for (i, slot) in slots.iter().enumerate() {
             if let Some(st) = slot {
                 cursors[i] = st.pos as i32;
                 if st.pos < st.prompt.prompt_ids.len() {
                     tok_ids[i] = st.prompt.prompt_ids[st.pos];
-                    if st.pos + 1 == st.prompt.prompt_ids.len() {
-                        needs_sample.push((i, seed ^ ((st.req_idx as u64) << 32) ^ (st.pos as u64)));
-                    }
                 } else {
                     tok_ids[i] = *st.generated.last().unwrap();
-                    needs_sample.push((i, seed ^ ((st.req_idx as u64) << 32) ^ (st.pos as u64)));
+                }
+                if st.pos + 1 >= st.prompt.prompt_ids.len() {
+                    need_logits = true;
+                    if st.params.temperature > 0.0 {
+                        draws.push(crate::engine::direct_sampling::Draw::new(i, st.pos, &st.params)?);
+                    }
                 }
             }
         }
 
-        let need_logits = !needs_sample.is_empty();
         engine.step_batch(&tok_ids, &cursors, need_logits)?;
         steps += 1;
 
         let next_toks: Vec<u32> = if !need_logits {
             vec![0u32; b]
-        } else if temperature <= 0.0 {
+        } else if draws.is_empty() {
             engine.argmax_batch()?
         } else {
-            let sampled = engine.sample_batch(&needs_sample, temperature, top_k, top_p)?;
+            let sampled = engine.draw_rows(&draws)?;
             let mut v = vec![0u32; b];
             for (lane, tok) in sampled {
                 v[lane] = tok;
@@ -1398,7 +1313,7 @@ pub fn run_continuous_batch(
                 if emitting {
                     let tok = next_toks[i];
                     st.generated.push(tok);
-                    let is_eos = stop_on_eos && eos.contains(&tok);
+                    let is_eos = st.params.stop_on_eos && eos.contains(&tok);
                     if is_eos || st.generated.len() >= st.prompt.max_new || st.pos >= max_ctx {
                         finished = Some(is_eos);
                     }
@@ -1601,14 +1516,10 @@ pub fn run_cli(args: &[String]) -> Result<()> {
                     max_new: params.max_new as usize,
                 };
                 let mut report = None;
-                run_continuous_batch(
+                run_with_params(
                     &mut engine,
                     vec![prompt],
-                    params.temperature,
-                    params.top_k as usize,
-                    params.top_p,
-                    params.seed,
-                    params.stop_on_eos,
+                    &params,
                     |r| {
                         report = Some(crate::engine::GenReport {
                             generated_tokens: r.generated_ids.iter().map(|&t| t as i32).collect(),
@@ -1714,8 +1625,9 @@ mod tests {
         set(&mut raw, 42, 10.0);
         set(&mut raw, 99, 9.5);
         set(&mut raw, 100, 1.0);
-        let a = sample_bf16_logits(&raw, 0.7, 2, 0.95, 12345);
-        let b = sample_bf16_logits(&raw, 0.7, 2, 0.95, 12345);
+        let specs = [LaneSampleSpec { lane: 0, temperature: 0.7, top_k: 2, top_p: 0.95, seed: 12345 }];
+        let draw = || crate::engine::direct_sampling::sample(&raw, VOCAB, VOCAB, &specs).unwrap()[0].1;
+        let (a, b) = (draw(), draw());
         assert_eq!(a, b);
         assert!(a == 42 || a == 99, "got {a}");
     }

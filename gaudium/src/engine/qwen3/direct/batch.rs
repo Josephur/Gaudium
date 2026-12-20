@@ -1074,6 +1074,10 @@ impl Q3BatchEngine {
     }
 
     pub fn sample_batch_per_lane(&mut self, specs: &[Q3SampleSpec]) -> Result<Vec<(usize, u32)>> {
+        self.draw_rows(specs)
+    }
+
+    fn draw_rows(&mut self, specs: &[impl crate::engine::direct_sampling::Row]) -> Result<Vec<(usize, u32)>> {
         let b = self.layout.lanes as usize;
         let v = VOCAB as usize;
         let raw = self.session.download_range(
@@ -1081,19 +1085,7 @@ impl Q3BatchEngine {
             self.layout.offset(self.layout.logits_out),
             (b * v * 2) as u64,
         )?;
-        let mut results = vec![(0usize, 0u32); specs.len()];
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(specs.len());
-            for sp in specs {
-                let row = &raw[sp.lane * v * 2..(sp.lane + 1) * v * 2];
-                let (lane, t, tk, tp, sd) = (sp.lane, sp.temperature, sp.top_k, sp.top_p, sp.seed);
-                handles.push(scope.spawn(move || (lane, sample_bf16_logits(row, t, tk, tp, sd))));
-            }
-            for (dst, h) in results.iter_mut().zip(handles) {
-                *dst = h.join().expect("q3 sample worker panicked");
-            }
-        });
-        Ok(results)
+        Ok(crate::engine::direct_sampling::sample(&raw, v, v, specs)?)
     }
 
     pub fn hbm_ledger(&self) -> [u64; 5] {
@@ -1112,77 +1104,7 @@ impl Q3BatchEngine {
     }
 }
 
-pub struct Q3SampleSpec {
-    pub lane: usize,
-    pub temperature: f32,
-    pub top_k: usize,
-    pub top_p: f32,
-    pub seed: u64,
-}
-
-fn xorshift64(mut x: u64) -> u64 {
-    if x == 0 {
-        x = 0x9e37_79b9_7f4a_7c15;
-    }
-    x ^= x >> 12;
-    x ^= x << 25;
-    x ^= x >> 27;
-    x.wrapping_mul(0x2545_f491_4f6c_dd1d)
-}
-
-fn sample_bf16_logits(row_bytes: &[u8], temperature: f32, top_k: usize, top_p: f32, seed: u64) -> u32 {
-    let inv_t = 1.0f32 / temperature.max(1e-6);
-    let mut max_v = f32::NEG_INFINITY;
-    let mut vals = Vec::with_capacity(VOCAB as usize);
-    for (i, pair) in row_bytes.chunks_exact(2).enumerate() {
-        let v = bf16_bits_to_f32(u16::from_le_bytes([pair[0], pair[1]]));
-        if v.is_finite() {
-            if v > max_v {
-                max_v = v;
-            }
-            vals.push((v, i as u32));
-        }
-    }
-    if vals.is_empty() {
-        return 0;
-    }
-    let cutoff = max_v - 20.0 * temperature;
-    vals.retain(|&(v, _)| v >= cutoff);
-    vals.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    if top_k > 0 && vals.len() > top_k {
-        vals.truncate(top_k);
-    }
-    let mut probs = Vec::with_capacity(vals.len());
-    let mut sum = 0.0f64;
-    for &(v, id) in &vals {
-        let p = f64::from(((v - max_v) * inv_t).exp());
-        sum += p;
-        probs.push((p, id));
-    }
-    if top_p > 0.0 && top_p < 1.0 && probs.len() > 1 {
-        let target = sum * f64::from(top_p);
-        let mut cum = 0.0f64;
-        let mut keep = probs.len();
-        for (i, &(p, _)) in probs.iter().enumerate() {
-            cum += p;
-            if cum >= target {
-                keep = i + 1;
-                break;
-            }
-        }
-        probs.truncate(keep);
-        sum = probs.iter().map(|&(p, _)| p).sum();
-    }
-    let r = (xorshift64(seed) >> 11) as f64 / ((1u64 << 53) as f64);
-    let mut target = r * sum;
-    for &(p, id) in &probs {
-        target -= p;
-        if target <= 0.0 {
-            return id;
-        }
-    }
-    probs[0].1
-}
+pub use crate::engine::direct_sampling::SampleSpec as Q3SampleSpec;
 
 pub struct Q3LaneAdmit {
     pub lane: usize,
@@ -1311,13 +1233,10 @@ impl Q3BatchLaneServer {
             if st.params.temperature <= 0.0 {
                 greedy_lanes.push(i);
             } else {
-                sample_specs.push(Q3SampleSpec {
-                    lane: i,
-                    temperature: st.params.temperature,
-                    top_k: st.params.top_k as usize,
-                    top_p: st.params.top_p,
-                    seed: st.params.seed ^ ((i as u64) << 32) ^ (st.pos as u64),
-                });
+                // Qwen3.8 uses the position of the token being predicted.
+                sample_specs.push(crate::engine::direct_sampling::Draw::new(
+                    i, st.pos + 1, &st.params,
+                )?);
             }
         }
 
@@ -1332,7 +1251,7 @@ impl Q3BatchLaneServer {
             }
         }
         if !sample_specs.is_empty() {
-            for (lane, tok) in self.engine.sample_batch_per_lane(&sample_specs)? {
+            for (lane, tok) in self.engine.draw_rows(&sample_specs)? {
                 picked[lane] = tok;
             }
         }
