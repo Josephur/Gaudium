@@ -21,6 +21,7 @@ LAYOUT = re.compile(r"layout ready: lanes=1 \(width=1\) max_ctx=(\d+) \(nch=(\d+
                     r" GiB \(weights=" + SIZE + " GiB, kv=" + SIZE + " GiB, recurrent=" + SIZE +
                     " GiB, scratch=" + SIZE + r" MiB\)")
 PROGRAM = re.compile(r"T(\d+) 40-layer Compact-MME DAGs ready \(sections=(\d+), free_pages=(\d+)\)")
+RESET = re.compile(r"prompt and reset programs ready \(free_pages=(\d+)\)")
 
 
 def programs(records, cfg, ctx):
@@ -36,18 +37,35 @@ def programs(records, cfg, ctx):
         if not panel:
             break
         width, sections, free = map(int, panel.groups())
-        require(width not in plans and 0 < sections <= 40 and free < previous, "invalid or repeated panel")
+        require(width not in plans and 0 < sections <= 40 and 0 < free < previous, "invalid or repeated panel")
         previous = free
         plans[width] = dict(sections=sections, free_pages=free)
     switches = [width for flag, width in WIDE.items() if cfg.pop(flag, False)]
+    # Above the last four-layer T256 allocation the sparse attention
+    # boundary splits each section into two. The one-row program takes
+    # the entire remainder because there is no eight-row program.
+    split = switches == [256] and ctx > 303_104
     if switches:
-        require(len(switches) == 1 and list(plans) == [1, 8, switches[0]], "wrong wide program")
+        expected = [1, 256] if split else [1, 8, switches[0]]
+        require(len(switches) == 1 and list(plans) == expected, "wrong wide program")
     else:
         require(list(plans) in ([1, 8], [1, 8, 32], [1, 8, 64], [1, 8, 64, 32]), "unknown default panels")
-    require(len(records) == len(plans)+2, "extra or missing program or upload record")
-    upload = re.fullmatch("weights uploaded in " + SIZE + "s", records[1 + len(plans)])
+    rest = records[1 + len(plans):]
+    reset = RESET.fullmatch(rest[0]) if rest else None
+    reset_free = None
+    if reset:
+        reset_free = int(reset[1])
+        sections = [v["sections"] for v in plans.values()]
+        require(switches == [256] and sections == ([1, 20] if split else [1, 1, 10]),
+                "wrong reset program topology")
+        require(0 < reset_free < previous, "invalid reset command budget")
+        rest = rest[1:]
+    require(not split or reset, "missing split program reset")
+    require(len(rest) == 1, "extra or missing program or upload record")
+    upload = re.fullmatch("weights uploaded in " + SIZE + "s", rest[0])
     require(upload and 0 < float(upload[1]) < math.inf, "missing or invalid model upload")
-    return dict(programs=plans, upload_s=float(upload[1]), hbm_gib=total, weights_gib=weights, kv_gib=kv,
+    return dict(programs=plans, reset_free_pages=reset_free, upload_s=float(upload[1]),
+                hbm_gib=total, weights_gib=weights, kv_gib=kv,
                 recurrent_gib=recurrent, scratch_mib=scratch)
 
 
@@ -103,7 +121,12 @@ def measure(raw, log, text):
     elapsed = sum(r["ttft_ms"] + r["decode_ms"] for r in rows)
     require(0 < wall and elapsed <= wall + .051 + n*.001 and
             abs(launches * done["ms_per_step"] - wall) <= .0051 * launches + .051, "inconsistent clocks")
-    b2.rate(generated, wall, done["gen_tps"], .051, .051)
+    # The batch summary prints one decimal. Six output tokens after a
+    # million-token prefill can legitimately display as 0.0 tokens/s.
+    if done["gen_tps"] == 0:
+        require(1000 * generated <= .05 * (wall + .05), "implausible rounded zero output rate")
+    else:
+        b2.rate(generated, wall, done["gen_tps"], .051, .051)
     b2.rate(prompt + generated, wall, done["total_tps"], .051, .051)
     longest = max(r["prompt"] for r in rows)
     stats.update(context=ctx, kernels=cfg.pop("--kernels"), steps=launches, prompt_steps=dict(steps),

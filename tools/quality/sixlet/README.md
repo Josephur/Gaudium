@@ -176,11 +176,21 @@ output IDs, EOS decisions, repeated prompts, rates and the total step
 count. The reconstruction relies on the recorded program inventory and
 the greedy panel selection rule. It cannot prove individual dispatches.
 
+For the extended 256-row build, retain the reset program's free page
+count before the upload record. Up to 303,104 allocated positions, that
+build uses ten sections and handles remainders with eight-row and
+single-row steps. At 307,200 positions and above it uses twenty sections
+and only single-row steps for the remainder. The checker requires a
+separate reset record in that case. It accepts older short-context runs
+without this record and reports the corresponding count as null.
+
 For a mixture of retrieval prompts and shorter tasks, the report splits
 the longest inputs from all shorter requests. Within each group it uses
 the median first-token time, total input tokens divided by total prefill
 time, and post-first tokens divided by total decode time. The group
 output rate uses summed request times. The scheduler rate uses the whole
-batch interval, excluding loading, file parsing and teardown. Grade
-retrieval and task accuracy separately. Matching outputs can include the
-same mistakes in every build.
+batch interval, excluding loading, file parsing and teardown. For very
+long prompts the logged output rate can round to zero. The checker
+verifies the rounding and computes the rate from the output count and
+elapsed time. Grade retrieval and task accuracy separately. Matching
+outputs can include the same mistakes in every build.
