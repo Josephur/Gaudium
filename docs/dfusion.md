@@ -248,6 +248,23 @@ deploy proposals on these lanes. Resume the same file with `--parallel 1`
 to validate and use the seed. A batch teacher needs a resumable seed file.
 It rejects inference-only exports, draft checkpoints and explicit vision.
 
+To check concurrent collection, use a private teacher with
+`--dfusion-source assistant`, an empty queue, and idle or passive training.
+Set the client count to the number of lanes you want to exercise. For
+Muse Glimmer, add `--effort low`.
+
+```sh
+python3 tools/quality/check_dfusion.py --base "$SERVER" --clients 8 \
+  --max-tokens 48 --wait-steps 60
+```
+
+Each client gets a target-only reference. Two groups of concurrent requests
+then reverse which clients opt in. The check compares every token. With
+`--wait-steps` it also requires exactly one example per opted-in reply token
+after the first, no losses, and correct attribution when both code and
+prose goals are configured. Keep other traffic off this server. Omit
+`--wait-steps` to check just the generated tokens.
+
 The standalone `--q3-direct-batch`, `--q4-direct-batch` and
 `--mg-direct-batch` commands can also teach a seed, even with one lane.
 Use the same target, precision and checkpoint when you switch between a
@@ -413,11 +430,15 @@ weights and success criteria.
 The engine keeps the serving head fixed for a whole request. A bounded host worker
 updates a separate copy with a clipped, sparse optimizer. The verifier supplies the
 confirmed prefix and the correct next token. Guesses after a wrong predecessor
-are discarded. A full queue evicts the oldest sample and a busy queue can drop an
-incoming sample. The foreground never waits for space. When a K=0 reply arrives
-all at once, the seed stages at most 64 examples at a time and wakes the learner
-after at most 4,096 tokens or one queue capacity, whichever is smaller. This
-keeps a sleeping learner from competing for the queue midway through most replies.
+are discarded. A full queue evicts the oldest example. The foreground never
+waits for space. A single-lane verifier can drop a group if the queue is busy.
+Parallel teachers submit replies after generation. When several finish together,
+they take turns copying at most 64 examples at a time. Training and token
+classification both run outside the queue lock.
+
+When a K=0 reply arrives all at once, the seed wakes the learner after at
+most 4,096 tokens or one queue capacity, whichever is smaller. This keeps a
+sleeping learner from competing for the queue midway through most replies.
 Check `buffer` for pending examples and `dropped` for lost ones.
 
 The worker sleeps when it has no work. Pausing, disabling, freezing or reaching a

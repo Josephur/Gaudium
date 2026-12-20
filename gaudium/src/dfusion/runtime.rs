@@ -577,7 +577,7 @@ impl Runtime {
             tokenizer: tok,
             format,
             store,
-            ring: Arc::new(Ring::new(bytes)?),
+            ring: Arc::new(Ring::new(bytes, teacher_only)?),
             replays: Mutex::new(VecDeque::new()),
             progress: Mutex::new(Progress {
                 state: s,
@@ -1793,6 +1793,46 @@ mod tests {
         drop(rt);
         let single = lab.runtime(o);
         assert_eq!(single.next(true, false), Some(Job::Validate));
+    }
+
+    #[test]
+    fn simultaneous_lane_completions_keep_independent_examples() {
+        const LANES: usize = 16;
+        const ROUNDS: usize = 8;
+        const TOKENS: usize = 192;
+        let lab = Lab::new();
+        let mut options = lab.options("idle");
+        options.ram = 32 << 20;
+        let rt = lab.owner(options, true);
+        let _foreground = rt.foreground();
+        let barrier = std::sync::Barrier::new(LANES);
+        thread::scope(|scope| {
+            for lane in 0..LANES {
+                let rt = &rt;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    let ids = [32 + lane as i32; TOKENS];
+                    for _ in 0..ROUNDS {
+                        let capture = rt.lane_capture(&[1, 2], Request::text(None)).unwrap();
+                        barrier.wait();
+                        capture.replies(&[1, 2], std::iter::once(ids.as_slice()));
+                    }
+                });
+            }
+        });
+        let ring = &rt.shared.ring;
+        let expected = LANES * ROUNDS * (TOKENS - 1);
+        assert!(ring.capacity > expected);
+        let labels = ring.pop(expected);
+        assert_eq!(ring.dropped.load(Ordering::Acquire), 0);
+        assert_eq!(labels.len(), expected);
+        let mut counts = [0; LANES];
+        for sample in labels {
+            assert!(!sample.history.ids().is_empty());
+            assert!(sample.history.ids().iter().all(|&id| id == sample.target));
+            counts[sample.target as usize - 32] += 1;
+        }
+        assert_eq!(counts, [ROUNDS * (TOKENS - 1); LANES]);
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

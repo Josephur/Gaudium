@@ -5,6 +5,7 @@ from email.message import Message
 import io
 import json
 import re
+import threading
 from types import SimpleNamespace
 import unittest
 import urllib.error
@@ -188,6 +189,75 @@ class DFusionCheck(unittest.TestCase):
 
         with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "in order"):
             check(wrong_order, self.args)
+
+
+class ParallelTeachers(unittest.TestCase):
+    def setUp(self):
+        self.args = SimpleNamespace(model="demo", max_tokens=32, clients=4, effort=None, wait_steps=1)
+        self.lock = threading.Lock()
+        self.barrier = threading.Barrier(self.args.clients, timeout=5)
+        self.calls = []
+        self.trained = {"code": 2, "prose": 5}
+        self.source = "assistant"
+        self.teacher = True
+        self.fault = None
+
+    def call(self, path, body=None):
+        if path == "/gaudium/dfusion":
+            goals = [dict(category=key, trained=n) for key, n in self.trained.items()]
+            state = dict(backend="seed", teacher_only=self.teacher, steps=sum(self.trained.values()),
+                         phase="learning", source=self.source, modes="passive", active_rank=0,
+                         error=None, goals=goals, buffer=0, dropped=0)
+            return dict(model="demo", enabled=True, state=state)
+        self.assertEqual(path, "/v1/chat/completions")
+        self.barrier.wait()
+        enabled = body.get("gaudium_dfusion")
+        i = body["seed"] - 8120
+        ids = [i] * (i + 2)
+        if self.fault == "token" and enabled is False:
+            ids[1] = 23
+        with self.lock:
+            self.calls.append(body)
+            if enabled:
+                key = body["gaudium_dfusion_category"]
+                self.trained["prose" if self.fault == "category" else key] += len(ids) - 1
+            elif self.fault == "privacy" and enabled is False:
+                self.trained["code"] += len(ids) - 1
+        return dict(gaudium=dict(tokens=ids), choices=[dict(index=0)],
+                    usage=dict(prompt_tokens=8, completion_tokens=len(ids), total_tokens=8 + len(ids)),
+                    timings=dict(draft_n=0, draft_n_accepted=0))
+
+    def run_check(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            check(self.call, self.args)
+
+    def test_concurrent_opt_ins_count_each_reply_without_its_anchor(self):
+        self.run_check()
+        self.assertEqual(self.trained, {"code": 6, "prose": 11})
+        for i in range(self.args.clients):
+            calls = [q for q in self.calls if q["seed"] == 8120 + i]
+            self.assertEqual(calls[0]["gaudium_method"], "0")
+            self.assertEqual([q["gaudium_dfusion"] for q in calls[1:]], [i % 2 == 0, i % 2 == 1])
+            self.assertEqual(len({q["temperature"] for q in calls}), 1)
+            self.assertEqual(sum("gaudium_dfusion_category" in q for q in calls), 1)
+        self.assertEqual({q["temperature"] for q in self.calls}, {0, 0.65})
+
+    def test_catches_lost_isolation_and_wrong_ids(self):
+        for fault, msg in [("privacy", "more than"), ("category", "wrong category"),
+                           ("token", "diverged")]:
+            self.fault = fault
+            with self.subTest(fault=fault), self.assertRaisesRegex(ValueError, msg):
+                self.run_check()
+
+    def test_progress_requires_an_isolated_teacher_and_assistant_only_permission(self):
+        self.teacher = False
+        with self.assertRaisesRegex(ValueError, "parallel Direct teacher"):
+            self.run_check()
+        self.teacher = True
+        self.source = "both"
+        with self.assertRaisesRegex(ValueError, "assistant-only"):
+            self.run_check()
+        self.assertFalse(self.calls)
 
 
 class StreamingControls(unittest.TestCase):

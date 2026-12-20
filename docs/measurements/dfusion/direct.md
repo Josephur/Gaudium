@@ -18,6 +18,13 @@ all three targets. The 64-lane Qwen4 plan required 95.23 GiB, exceeding the
 93 GiB batch budget. The planner refused it before opening the card. These
 checks cover configuration and memory admission only.
 
+For each of the four target and precision combinations, two exports of a
+promoted seed opened on the matching target at rank 8 with no optimizer
+steps and learning paused. Each file was also tested with the target's
+native drafter and with a different target or precision. All 16 mismatches
+were refused before device use. All eight files stayed byte-identical to
+their respective originals through both successful and refused opens.
+
 With one lane, host vision and no prefix cache, the planner admitted all
 eight of the following configurations at maximum capacity. The token counter
 fit the indicated input including the template and one image. The reply
@@ -356,11 +363,16 @@ learning. Each sampled choice had its own token sequence. Each matched the
 corresponding bypassed choice. One autonomous lesson followed. The batch
 owners performed no speculative validation or deployment.
 
-| Target | Matched greedy tokens | Matched sampled tokens per choice | Training examples | HBM GiB |
-| --- | ---: | ---: | ---: | ---: |
-| Qwen3.8-27B | 32/32 | 42/42, 42/42 | 334 | 51.40 |
-| Qwen4-35B-A3B | 32/32 | 42/42, 42/42 | 447 | 66.30 |
-| Muse-Glimmer-1.5-30B | 32/32 | 42/42, 42/42 | 866 | 52.19 |
+These initial runs also illustrate why token parity and training progress
+need separate checks. The original queue could lose a whole group of
+examples when two replies finished together. The drop counts are from
+the server before shutdown. They exclude intentionally bypassed requests.
+
+| Target | Matched greedy tokens | Matched sampled tokens per choice | Training examples | Dropped examples | HBM GiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen3.8-27B | 32/32 | 42/42, 42/42 | 334 | 69 | 51.40 |
+| Qwen4-35B-A3B | 32/32 | 42/42, 42/42 | 447 | 0 | 66.30 |
+| Muse-Glimmer-1.5-30B | 32/32 | 42/42, 42/42 | 866 | 97 | 52.19 |
 
 ### Resume a teacher on one lane
 

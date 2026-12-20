@@ -17,6 +17,7 @@ use std::{
 
 pub(crate) struct Ring {
     items: Mutex<VecDeque<Example>>,
+    teacher_only: bool,
     // Updated under the queue mutex. Status and readiness checks must not
     // contend with a producer trying to publish a verified block.
     queued: AtomicUsize,
@@ -27,7 +28,7 @@ pub(crate) struct Ring {
     consumer: OnceLock<std::thread::Thread>,
 }
 impl Ring {
-    pub fn new(bytes: usize) -> Result<Self, String> {
+    pub fn new(bytes: usize, teacher_only: bool) -> Result<Self, String> {
         // TODO(rusty-bends-overhaul): all writes evict before adding, never exceeding the pre-reserved capacity.
         let capacity = (bytes / std::mem::size_of::<Example>()).min(1 << 20);
         let items = VecDeque::new();
@@ -36,6 +37,7 @@ impl Ring {
         }
         Ok(Self {
             items: Mutex::new(items),
+            teacher_only,
             queued: AtomicUsize::new(0),
             capacity,
             dropped: AtomicU64::new(0),
@@ -85,26 +87,34 @@ impl Ring {
         if samples.is_empty() || !self.enabled.load(Ordering::Acquire) {
             return false;
         }
-        if let Ok(mut queue) = self.items.try_lock() {
-            if !self.enabled.load(Ordering::Relaxed) || self.epoch.load(Ordering::Acquire) != epoch
-            {
-                return false;
-            }
-            let wake = queue.is_empty();
-            for &sample in samples {
-                if queue.len() >= self.capacity {
-                    queue.pop_front();
-                    self.dropped.fetch_add(1, Ordering::Relaxed);
-                }
-                queue.push_back(sample);
-            }
-            self.queued.store(queue.len(), Ordering::Release);
-            wake
+        // Batch teachers publish after a lane finishes. Many replies can
+        // finish in the same step. Serialize only their bounded copies,
+        // never token classification, optimizer work or waits for space.
+        // A live verifier must still be able to start its next step.
+        let mut queue = if self.teacher_only {
+            self.items.lock().unwrap()
+        } else if let Ok(queue) = self.items.try_lock() {
+            queue
         } else {
             self.dropped
                 .fetch_add(samples.len() as u64, Ordering::Relaxed);
-            false
+            return false;
+        };
+        // TODO(rusty-bends-overhaul): a teacher delayed by another writer
+        // cannot publish across a pause, even if learning has resumed.
+        if !self.enabled.load(Ordering::Relaxed) || self.epoch.load(Ordering::Acquire) != epoch {
+            return false;
         }
+        let wake = queue.is_empty();
+        for &sample in samples {
+            if queue.len() >= self.capacity {
+                queue.pop_front();
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            queue.push_back(sample);
+        }
+        self.queued.store(queue.len(), Ordering::Release);
+        wake
     }
     pub fn pop(&self, limit: usize) -> Vec<Example> {
         let mut samples = Vec::with_capacity(limit.min(self.capacity));
@@ -628,7 +638,7 @@ mod tests {
         sample_with_bytes(10_000)
     }
     fn sample_with_bytes(bytes: usize) -> (Tap, Arc<Ring>) {
-        let ring = Arc::new(Ring::new(bytes).unwrap());
+        let ring = Arc::new(Ring::new(bytes, false).unwrap());
         ring.set_enabled(true).unwrap();
         let mut a = Arguments::default();
         a.set("--dfusion-file", "test.dfusion".into()).unwrap();
@@ -912,7 +922,7 @@ mod tests {
         assert_eq!(ring.dropped.load(Ordering::Acquire), 0);
     }
     #[test]
-    fn busy_queue_never_blocks_the_producer_or_replays_lost_chunks() {
+    fn busy_queue_never_blocks_a_live_verifier_or_replays_lost_chunks() {
         let (tap, ring) = sample();
         let busy = ring.items.lock().unwrap();
         tap.seed_labels(&[1; 192]);
@@ -923,32 +933,34 @@ mod tests {
     }
     #[test]
     fn bounded_queue_drops_oldest_and_ignores_pushes_after_pause() {
-        let ring = Ring::new(2 * std::mem::size_of::<Example>()).unwrap();
-        let push = |target| {
-            ring.push(
-                &[Example {
-                    history: History::default(),
-                    position: 0,
-                    row: Row::default(),
-                    target,
-                    group: 0,
-                }],
-                0,
-            )
-        };
-        assert!(!push(0));
-        assert_eq!(ring.len(), 0);
-        ring.set_enabled(true).unwrap();
-        for i in 1..=3 {
-            assert_eq!(push(i), i == 1);
+        for teacher_only in [false, true] {
+            let ring = Ring::new(2 * std::mem::size_of::<Example>(), teacher_only).unwrap();
+            let push = |target| {
+                ring.push(
+                    &[Example {
+                        history: History::default(),
+                        position: 0,
+                        row: Row::default(),
+                        target,
+                        group: 0,
+                    }],
+                    0,
+                )
+            };
+            assert!(!push(0));
+            assert_eq!(ring.len(), 0);
+            ring.set_enabled(true).unwrap();
+            for i in 1..=3 {
+                assert_eq!(push(i), i == 1);
+            }
+            assert_eq!(ring.dropped.load(Ordering::Acquire), 1);
+            assert_eq!(ring.pop(1)[0].target, 2);
+            ring.set_enabled(false).unwrap();
+            assert_eq!(ring.items.lock().unwrap().capacity(), 0);
+            ring.set_enabled(true).unwrap();
+            assert!(ring.items.lock().unwrap().capacity() >= 2);
+            assert!(!push(4)); // stale epoch, even after reactivation
+            assert_eq!(ring.len(), 0);
         }
-        assert_eq!(ring.dropped.load(Ordering::Acquire), 1);
-        assert_eq!(ring.pop(1)[0].target, 2);
-        ring.set_enabled(false).unwrap();
-        assert_eq!(ring.items.lock().unwrap().capacity(), 0);
-        ring.set_enabled(true).unwrap();
-        assert!(ring.items.lock().unwrap().capacity() >= 2);
-        assert!(!push(4)); // stale epoch, even after reactivation
-        assert_eq!(ring.len(), 0);
     }
 }

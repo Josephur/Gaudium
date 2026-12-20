@@ -7,6 +7,7 @@ for experiments. This client never changes the server's training settings.
 
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import os
@@ -247,6 +248,82 @@ def check_apis(call, args, status, model, start):
     check_buffer(start, current(), args)
 
 
+def check_clients(call, args, status, model, start):
+    """Run the same clients three times, reversing opt-ins after the first mixed group."""
+    require(start["teacher_only"], "--clients needs a parallel Direct teacher")
+    if args.wait_steps:
+        require(start["source"] == "assistant" and not start["buffer"]
+                and start["phase"] == "learning"
+                and set(start["modes"].split(",")) <= {"passive", "idle"},
+                "use an empty queue and an assistant-only passive or idle teacher")
+    categories = {g["category"]: g["trained"] for g in start["goals"]}
+    labelled = {"code", "prose"} <= categories.keys()
+    expected = start["steps"]
+
+    def category(i):
+        return "prose" if i % 2 else "code"
+
+    def request(i, group):
+        text = (f"Write a Python function to multiply even values in a list by {11 + i}."
+                if i % 2 == 0 else f"Write a story about a traveler who visits {11 + i} islands.")
+        body = dict(model=model, messages=[dict(role="user", content=text)], stream=False,
+                    seed=8120 + i, temperature=0, max_tokens=args.max_tokens, gaudium_return_tokens=True)
+        if args.effort:
+            body["reasoning_effort"] = args.effort
+        else:
+            body["chat_template_kwargs"] = dict(enable_thinking=False)
+        if i % 4 in (1, 2):
+            body.update(temperature=0.65, top_p=0.92, min_p=0.07, top_k=30)
+        if group is None:
+            body["gaudium_method"] = "0"
+        else:
+            body["gaudium_dfusion"] = i % 2 == group
+            if body["gaudium_dfusion"] and labelled:
+                body["gaudium_dfusion_category"] = category(i)
+        reply = call("/v1/chat/completions", body)
+        ids, = token_arrays(reply)
+        require(1 < len(ids) <= args.max_tokens, "need at least two reply tokens per client")
+        proposals(reply["timings"], f"client {i}", "teacher", True)
+        return ids
+
+    with ThreadPoolExecutor(max_workers=args.clients) as pool:
+        for group in (None, 0, 1):
+            jobs = [pool.submit(request, i, group) for i in range(args.clients)]
+            replies = [job.result() for job in jobs]
+            if group is None:
+                reference = replies
+            else:
+                for i, ids in enumerate(replies):
+                    compare_ids(reference[i], ids, f"client {i}", "mixed")
+                    if i % 2 == group:
+                        # Every independent reply starts with its own anchor.
+                        expected += len(ids) - 1
+                        if labelled:
+                            categories[category(i)] += len(ids) - 1
+            deadline = time.monotonic() + args.wait_steps
+            while True:
+                selected, state = status()
+                require(selected == model, "the selected model changed during the check")
+                if not args.wait_steps:
+                    break
+                require(state["dropped"] == start["dropped"], "teacher dropped training examples")
+                require(state["steps"] + state["buffer"] <= expected,
+                        "teacher collected more than the opted-in replies")
+                if state["steps"] == expected:
+                    if labelled:
+                        counts = {g["category"]: g["trained"] for g in state["goals"]}
+                        require(counts == categories, "teacher attributed examples to the wrong category")
+                    break
+                require(time.monotonic() < deadline,
+                        f"expected {expected} teacher steps, got {state['steps']}")
+                time.sleep(0.25)
+            name = "target" if group is None else f"mixed group {group + 1}"
+            print(f"{name} · {args.clients} clients · {sum(map(len, replies))} tokens · "
+                  f"{state['steps']} steps", flush=True)
+    check_buffer(start, state, args)
+    print("All client token IDs matched their target controls.")
+
+
 def check(call, args):
     def status():
         data = call("/gaudium/dfusion")
@@ -263,6 +340,8 @@ def check(call, args):
           f"steps={start['steps']} active_rank={start['active_rank']}", flush=True)
     if getattr(args, "apis", False):
         return check_apis(call, args, status, model, start)
+    if getattr(args, "clients", None) is not None:
+        return check_clients(call, args, status, model, start)
     total = 0
     tasks = ([("retrieval", "", False, "retrieval")] if args.retrieval
              else cases(args.image, args.records))
@@ -350,6 +429,8 @@ def main():
     tests = parser.add_mutually_exclusive_group()
     tests.add_argument("--apis", action="store_true",
                        help="check streaming opt-in, opt-out and invalid controls on all generation APIs")
+    tests.add_argument("--clients", type=int, metavar="N",
+                       help="mix N opt-ins and opt-outs on a parallel teacher and compare with K=0")
     tests.add_argument("--pairs", type=int, default=0, metavar="N",
                        help="time N uncached bypass/enabled pairs per case after warm-up")
     tests.add_argument("--retrieval", type=int, metavar="N",
@@ -365,6 +446,11 @@ def main():
     args = parser.parse_args()
     if args.apis and (args.image or args.records or args.effort):
         parser.error("--apis uses short text requests with each API's default template")
+    if args.clients is not None:
+        if not 2 <= args.clients <= 64 or args.max_tokens < 2:
+            parser.error("--clients needs 2 to 64 clients and at least two output tokens")
+        if args.image or args.records or args.require_proposals:
+            parser.error("--clients uses a text-only K=0 teacher with code and prose requests")
     if args.pairs < 0:
         parser.error("use a nonnegative number of pairs")
     if args.records and args.retrieval:
