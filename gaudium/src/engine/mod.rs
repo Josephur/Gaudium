@@ -21,6 +21,7 @@ pub mod moe;
 pub mod moe_autoround;
 pub mod moe_pack;
 pub mod moe_slots;
+pub mod muse_glimmer;
 pub mod packer;
 pub mod qwen3;
 pub mod qwen3_traffic;
@@ -889,6 +890,7 @@ pub fn lanes_supported(spec: &ModelSpec, moe: MoeLanes, d: crate::verified::Lane
             moe.draft_kind.unwrap_or(crate::verified::DraftKind::DkOther),
             d,
         ),
+        ModelFamily::MuseGlimmer => d == crate::verified::LaneDrafter::LdNone,
         _ => false,
     }
 }
@@ -1071,7 +1073,8 @@ pub fn spec_off_per_request(family: ModelFamily, lanes: usize) -> bool {
         | ModelFamily::Qwen35Dense
         | ModelFamily::Qwen35Moe
         | ModelFamily::Qwen4Moe
-        | ModelFamily::Inkling2 => true,
+        | ModelFamily::Inkling2
+        | ModelFamily::MuseGlimmer => true,
         ModelFamily::Gemma4 | ModelFamily::Gemma4Assistant => lanes <= 1,
     }
 }

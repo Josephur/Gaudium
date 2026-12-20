@@ -59,7 +59,7 @@ const REVIEWED: &[(&str,[u8;48])]=&[
 fn standalone(name: &str) -> bool {
     matches!(
         name,
-        group::GROUP | group::COPY | "gdn_postdp_k16r2s_gaudi2.o"
+        group::GROUP | group::COPY | "gdn_postdp_k16r2s_gaudi2.o" | "gdn_f32v_gaudi2.o"
     )
 }
 

@@ -447,6 +447,9 @@ pub fn image_target_size(
     height: usize,
     vs: &VisionSpec,
 ) -> Result<(usize, usize), String> {
+    if vs.processor == ImageProcessor::Glimmer {
+        return crate::engine::muse_glimmer::vision::glimmer_target_size(width, height);
+    }
     if vs.processor == ImageProcessor::Tiles {
         return crate::engine::inkling2::vision::padded_size(width, height, vs);
     }
@@ -512,6 +515,9 @@ fn patch_rows_bf16(
 
 /// Full host pipeline: resize, normalise, patch rows in merge order, BF16.
 pub fn prepare_image(img: &RgbImage, vs: &VisionSpec) -> Result<PreparedImage, String> {
+    if vs.processor == ImageProcessor::Glimmer {
+        return crate::engine::muse_glimmer::vision::glimmer_prepare_image(img);
+    }
     if vs.processor == ImageProcessor::Tiles {
         return crate::engine::inkling2::vision::prepare_tiles(img, vs);
     }
@@ -533,6 +539,16 @@ pub fn prepare_image(img: &RgbImage, vs: &VisionSpec) -> Result<PreparedImage, S
 /// The same patch rows as f32 (before BF16 rounding): what the reference processor returns as
 /// `pixel_values`. Used to check the pipeline against stored reference dumps.
 pub fn patch_rows_f32(img: &RgbImage, vs: &VisionSpec) -> Result<(usize, usize, Vec<f32>), String> {
+    if vs.processor == ImageProcessor::Glimmer {
+        let (rh, rw) = crate::engine::muse_glimmer::vision::glimmer_target_size(img.width, img.height)?;
+        let resized = resize_rgb(&img.data, img.width, img.height, rw, rh);
+        let frames = vec![resized.as_slice(); vs.temporal as usize];
+        return Ok((
+            rh / vs.patch as usize,
+            rw / vs.patch as usize,
+            crate::engine::muse_glimmer::vision::glimmer_rows_f32(&frames, rw, rh),
+        ));
+    }
     if vs.processor == ImageProcessor::Tiles {
         return crate::engine::inkling2::vision::tile_rows_f32(img, vs);
     }
@@ -563,6 +579,24 @@ pub fn prepare_video(
     frame_of: impl Fn(usize, usize) -> usize,
     vs: &VisionSpec,
 ) -> Result<Vec<PreparedImage>, String> {
+    if vs.processor == ImageProcessor::Glimmer {
+        let mut out = Vec::with_capacity(groups);
+        for g in 0..groups {
+            let mut frames: Vec<&[u8]> = Vec::with_capacity(vs.temporal as usize);
+            for place in 0..vs.temporal as usize {
+                let k = frame_of(g, place);
+                let f = resized.get(k).ok_or_else(|| {
+                    format!("temporal patch {g} names frame {k} of {}", resized.len())
+                })?;
+                if f.len() != rw * rh * 3 {
+                    return Err("a resized video frame has the wrong size".into());
+                }
+                frames.push(f);
+            }
+            out.push(crate::engine::muse_glimmer::vision::glimmer_prepare(&frames, rw, rh, src));
+        }
+        return Ok(out);
+    }
     let lut = bf16_lut(vs);
     let t = vs.temporal as usize;
     let mut out = Vec::with_capacity(groups);

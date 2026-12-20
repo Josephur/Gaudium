@@ -97,7 +97,7 @@ fn width(s: &Shape) -> Option<u64> {
         return None;
     }
     let rows = match (s.m, s.k, s.n, s.transpose_b) {
-        (m, 128, 1024, true) if s.batch == 1 && m.is_multiple_of(4) => m / 4,
+        (m, 128, n, true) if s.batch == 1 && m.is_multiple_of(4) && n >= 1024 && n.is_multiple_of(1024) && n <= 262_144 => m / 4,
         (8, 256, 2176, true) | (8, 2176, 256, false) if s.batch.is_multiple_of(2) => s.batch / 2,
         _ => return None,
     };

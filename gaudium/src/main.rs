@@ -783,9 +783,9 @@ fn print_usage() {
          \x20                       options above: its largest image in patches on the card, off for\n\
          \x20                       text only, or host (optional :N patch cap) to run the image path\n\
          \x20                       on the host CPU from system RAM with zero HBM planned for vision\n\
-         \x20                       (Qwen4-MoE and Qwen3.5 / 3.8; dynamic host working memory per\n\
+         \x20                       (Qwen4-MoE, Qwen3.5 / 3.8 and Muse Glimmer; dynamic host working memory per\n\
          \x20                       image, bounded by --vision-host-mb and available host RAM)\n\
-         \x20 --vision-host         Run supported vision towers (Qwen4-MoE and Qwen3.5 / 3.8) on the\n\
+         \x20 --vision-host         Run supported vision towers (Qwen4-MoE, Qwen3.5 / 3.8, Muse Glimmer) on the\n\
          \x20                       host CPU by default with zero HBM reserved (overridden per model\n\
          \x20                       by --model-vision)\n\
          \x20 --vision-host-mb <N>  Host RAM budget in MiB for one host-vision image encode (default:\n\
@@ -1025,6 +1025,11 @@ fn print_usage() {
          \x20                       whose reading is taken (BF16, before the projection) to\n\
          \x20                       <dir>/rows-<n>.bf16, n counting from 0 (tools/steer/dimmer.py\n\
          \x20                       reading makes a prompt reading from them)\n\
+         \x20 GAUDIUM_MG_KERNELS    Directory of the Muse Glimmer Direct-SCAL TPC kernels\n\
+         \x20                       (mg_*_gaudi2.o). Overrides the default build/mg-kernels\n\
+         \x20                       lookup beside the binary.\n\
+         \x20 GAUDIUM_MG_DRAFT_DEBUG Set (any value) = log per-cycle Muse Glimmer DFlash2\n\
+         \x20                       draft/selector/target token comparisons to stderr.\n\
          \x20 GAUDIUM_SYNAPSE_LIB   The SynapseAI library to load, tried before\n\
          \x20                       /usr/lib/habanalabs/libSynapse.so and the loader's search path\n\
          \x20 GAUDIUM_<KERNEL>_ELF  One TPC kernel's ELF file, read by the graph-compiler glue. When\n\
@@ -1249,6 +1254,7 @@ fn print_usage() {
          \x20                       on greedy or sampled requests. Constraints and logprobs use\n\
          \x20                       K=0. A DFlash2 alias does not cache prompt prefixes.\n\
          \x20                       --q4-direct-worker is an internal socket entry point.\n\
+         \x20                       --mg-direct-worker is an internal socket entry point.\n\
          \x20 --q4-direct-nic <dir> With --q4-direct, verify the staged scale-up NICs at boot.\n\
          \x20                       Discovery only unless a tap is requested. Requires a staged\n\
          \x20                       --q4-nic-profile directory and its process-local SCAL paths.\n\
@@ -1265,6 +1271,22 @@ fn print_usage() {
          \x20                       With a saved prompt, the first prediction uses only the head.\n\
          \x20                       With reports, windowed and tpc-trains stream within credits.\n\
          \x20                       Rows selected by --profile-steps use the traced submission.\n\
+         \x20 --mg-direct <H6>      Direct-SCAL for Muse-Glimmer-1.5-30B on Linux x86-64.\n\
+         \x20                       BF16, text, one lane, greedy, context up to 1048576. With --generate,\n\
+         \x20                       run the checkpoint given by --model. With --serve, pair with\n\
+         \x20                       --mg-direct-model. Kernels come from GAUDIUM_MG_KERNELS or\n\
+         \x20                       build/mg-kernels beside the binary.\n\
+         \x20 --mg-dflash2 <dir>    With --mg-direct --generate, enable DFlash2 speculative\n\
+         \x20                       decoding from this assistant checkpoint directory\n\
+         \x20                       (Muse-Glimmer-1.5-30B-assistant). Greedy and lossless:\n\
+         \x20                       output tokens are identical to the non-speculative run.\n\
+         \x20 --mg-direct-model <id> With --serve, select this exact Muse Glimmer alias for\n\
+         \x20                       --mg-direct. Repeat for more IDs. Each alias needs context\n\
+         \x20                       at most 1048576, one lane, no draft or embedding options; host vision allowed.\n\
+         \x20                       Requires --mg-direct and an external card lease.\n\
+         \x20 --mg-direct-verify <model> <ref> <kernels> <H6>  Verify Muse Glimmer Direct-SCAL\n\
+         \x20                       kernels, layers and full-model logits against CPU references\n\
+         \x20                       (opens the leased card; no server).\n\
          \x20 --q4-save-readout <new-file>  With --q4-direct-plan token, save private hidden\n\
          \x20                       rows, full logit digests and argmax IDs for --q4-v5-readout.\n\
          \x20                       One greedy request with --max-new 1..128. Exclude capture\n\
@@ -1815,7 +1837,7 @@ fn has_builtin_chat_form(family: gaudium::model_spec::ModelFamily) -> bool {
         F::Qwen3 | F::Qwen3Moe | F::Qwen35Dense | F::Qwen35Moe | F::Gemma4 | F::Gemma4Assistant => {
             true
         }
-        F::Qwen4Moe | F::Inkling2 => false,
+        F::Qwen4Moe | F::Inkling2 | F::MuseGlimmer => false,
     }
 }
 
@@ -2251,6 +2273,8 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     let mut width_sweep = false;
     let mut layer_skip_sched: Option<String> = None;
     let mut direct_h6: Option<PathBuf> = None;
+    let mut mg_h6: Option<PathBuf> = None;
+    let mut mg_dflash2: Option<PathBuf> = None;
     let mut direct_nic = None;
     let mut q3_h6: Option<PathBuf> = None;
     let mut q3_nic: Option<PathBuf> = None;
@@ -2324,6 +2348,18 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
                     return Err("duplicate --q4-direct".into());
                 }
                 direct_h6 = Some(PathBuf::from(next_val(&mut i, "--q4-direct")?));
+            }
+            "--mg-direct" => {
+                if mg_h6.is_some() {
+                    return Err("duplicate --mg-direct".into());
+                }
+                mg_h6 = Some(PathBuf::from(next_val(&mut i, "--mg-direct")?));
+            }
+            "--mg-dflash2" => {
+                if mg_dflash2.is_some() {
+                    return Err("duplicate --mg-dflash2".into());
+                }
+                mg_dflash2 = Some(PathBuf::from(next_val(&mut i, "--mg-dflash2")?));
             }
             "--build-cache" => build_cache = true,
             "--model" => model_dir = Some(PathBuf::from(next_val(&mut i, "--model")?)),
@@ -2811,6 +2847,23 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     gaudium::observatory::validate_targets(direct_h6.is_some(), direct_nic.is_some(), q3_h6.is_some(), q3_nic.is_some())?;
     if q3_nic.is_some() && q3_h6.is_none() {
         return Err("--q3-direct-nic requires --q3-direct".into());
+    }
+    if mg_dflash2.is_some() && mg_h6.is_none() {
+        return Err("--mg-dflash2 requires --mg-direct".into());
+    }
+    if mg_h6.is_some() {
+        if direct_h6.is_some() || q3_h6.is_some() || save_prefill.is_some() || resume_prefill.is_some() || step_prefill {
+            return Err("--mg-direct cannot be combined with another Direct backend".into());
+        }
+        if !direct_front || !args.first().is_some_and(|a| a == "--generate") {
+            return Err("--mg-direct requires --generate first without global runtime options".into());
+        }
+        if params.temperature != 0.0 || spec_method.is_some() {
+            return Err("Direct Muse Glimmer supports greedy decoding only (temperature 0, no --spec; use --mg-dflash2 <dir> for DFlash2)".into());
+        }
+        if max_ctx > 1_048_576 {
+            return Err("Direct Muse Glimmer supports --max-ctx up to 1048576".into());
+        }
     }
     if q3_h6.is_some() {
         if direct_comparison || !direct_front || !args.first().is_some_and(|a| a == "--generate") {
@@ -3340,7 +3393,17 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
 
     // Stop requests (SIGINT/SIGTERM) end generation between synced launches, never mid-launch.
     gaudium::signals::install();
-    let mut engine: Box<dyn GenEngine> = if let Some(h6) = q3_h6.as_deref() {
+    let mut engine: Box<dyn GenEngine> = if let Some(h6) = mg_h6.as_deref() {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            match mg_dflash2.as_deref() {
+                Some(dir) => gaudium::engine::muse_glimmer::direct::load_spec(&cfg, h6, dir)?,
+                None => gaudium::engine::muse_glimmer::direct::load(&cfg, h6)?,
+            }
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        { let _ = h6; return Err("--mg-direct requires Linux x86-64".into()); }
+    } else if let Some(h6) = q3_h6.as_deref() {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         { gaudium::engine::qwen3::direct::load(&cfg, h6, q3_nic.as_deref(), cfg.vision_max_patches > 0)? }
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -3749,7 +3812,7 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
         after_ids.as_deref(),
         gaudium::signals::term_flag(),
     )?;
-    if direct_h6.is_some() || q3_h6.is_some() {
+    if direct_h6.is_some() || q3_h6.is_some() || mg_h6.is_some() {
         let status = engine
             .teardown_status()
             .ok_or("missing Direct-SCAL teardown status")?;
@@ -4492,8 +4555,10 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
     let mut q3_nic: Option<PathBuf> = None;
     let mut direct_reader = None;
     let mut direct_plan = None;
+    let mut mg_h6: Option<PathBuf> = None;
     let mut q3_models = Vec::new();
     let mut direct_models = Vec::new();
+    let mut mg_models = Vec::new();
     let mut serve_flags = Vec::new();
     let mut host = env::var("GAUDIUM_SERVE_HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
     let mut port: u16 = env::var("GAUDIUM_SERVE_PORT")
@@ -4624,6 +4689,13 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
             }
             "--q3-direct-model" => q3_models.push(next_val(&mut i, flag)?),
             "--q4-direct-model" => direct_models.push(next_val(&mut i, flag)?),
+            "--mg-direct-model" => mg_models.push(next_val(&mut i, flag)?),
+            "--mg-direct" => {
+                let path = PathBuf::from(next_val(&mut i, flag)?);
+                if path.as_os_str().is_empty() || mg_h6.replace(path).is_some() {
+                    return Err("--mg-direct requires one H6 path".into());
+                }
+            }
             "--q4-direct" | "--q4-direct-nic" | "--q4-direct-plan" | "--q4-direct-g2r1" => {
                 let slot = match flag {
                     "--q4-direct" => &mut direct_h6,
@@ -5255,6 +5327,9 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
     if direct_h6.is_none() && (!direct_models.is_empty() || direct_nic.is_some() || direct_plan.is_some() || direct_reader.is_some()) {
         return Err("Direct-SCAL server options require --q4-direct".into());
     }
+    if mg_h6.is_none() && !mg_models.is_empty() {
+        return Err("--mg-direct-model requires --mg-direct".into());
+    }
     // the mock engine (`--mock-engine`) runs no kernel
     let kernels_dir = match kernels_dir {
         Some(d) => d,
@@ -5428,7 +5503,7 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
     if q3_nic.is_some() && q3_h6.is_none() {
         return Err("--q3-direct-nic requires --q3-direct".into());
     }
-    if !q3_models.is_empty() || !direct_models.is_empty() {
+    if !q3_models.is_empty() || !direct_models.is_empty() || !mg_models.is_empty() {
         if !serve_flags.contains(&"--serve") || build_cache || step_prefill {
             return Err("Direct aliases require --serve without recipe builds or step comparisons".into());
         }
@@ -5438,6 +5513,9 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
         if direct_h6.is_some() == direct_models.is_empty() {
             return Err("Use --q4-direct and --q4-direct-model together for routed service".into());
         }
+        if mg_h6.is_some() == mg_models.is_empty() {
+            return Err("Use --mg-direct and --mg-direct-model together for routed service".into());
+        }
         return gaudium::server::run_routed_server(
             cfg,
             q3_h6.map(|h6| gaudium::server::DirectAliases { ids: &q3_models, h6, profile: q3_nic }),
@@ -5446,6 +5524,7 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
                 h6: PathBuf::from(h6),
                 profile: direct_nic.map(PathBuf::from),
             }),
+            mg_h6.map(|h6| gaudium::server::DirectAliases { ids: &mg_models, h6, profile: None }),
             direct_reader.as_deref(),
             direct_plan.as_deref(),
         );
@@ -5630,9 +5709,12 @@ fn main() {
 
     let mut args: Vec<String> = env::args().collect();
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    if args.len() == 2 && matches!(args[1].as_str(),"--q4-direct-worker"|"--q3-direct-worker") {
+    if args.len() == 2 && matches!(args[1].as_str(),"--q4-direct-worker"|"--q4-direct-batch-worker"|"--q3-direct-worker"|"--q3-direct-batch-worker"|"--mg-direct-worker") {
         gaudium::signals::install();
         let entry=if args[1]=="--q3-direct-worker"{gaudium::engine::qwen4::direct::serve_dspine_worker}
+            else if args[1]=="--q3-direct-batch-worker"{gaudium::engine::qwen3::direct::batch_worker::serve_worker}
+            else if args[1]=="--q4-direct-batch-worker"{gaudium::engine::qwen4::direct::batch_worker::serve_worker}
+            else if args[1]=="--mg-direct-worker"{gaudium::engine::muse_glimmer::direct::worker::serve_worker}
             else {gaudium::engine::qwen4::direct::serve_worker};
         if let Err(e) = entry() {
             eprintln!("Direct worker: {e}");
@@ -5671,14 +5753,50 @@ fn main() {
         }
         return;
     }
+    if args.get(1).map(String::as_str) == Some("--q3-direct-batch") {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let result = gaudium::engine::qwen3::direct::batch::run_cli(&args[2..]);
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        let result: Result<(), String> = Err("--q3-direct-batch requires Linux x86-64".into());
+        if let Err(e) = result {
+            eprintln!("Q3 DIRECT BATCH FAIL: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("--q4-direct-batch") {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let result = gaudium::engine::qwen4::direct::multi::batch::run_cli(&args[2..]);
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        let result: Result<(), String> = Err("--q4-direct-batch requires Linux x86-64".into());
+        if let Err(e) = result {
+            eprintln!("Q4 DIRECT BATCH FAIL: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("--mg-direct-batch") {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let result = gaudium::signals::run_direct_command(|| {
+            gaudium::engine::muse_glimmer::direct::batch::run_cli(&args[2..])
+                .map_err(|e| e.to_string())
+        });
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        let result: Result<(), String> = Err("--mg-direct-batch requires Linux x86-64".into());
+        if let Err(e) = result {
+            eprintln!("FAIL: {e}");
+            process::exit(1);
+        }
+        return;
+    }
     // The direct process must never stage an image override or load Synapse.
     if args
         .get(1)
-        .is_some_and(|a| matches!(a.as_str(), "--q4-direct-w12" | "--q4-direct-experts" | "--q4-direct-dag" | "--q4-direct-hot" | "--q4-direct-hc" | "--q4-v5-experts" | "--q4-v5-readout"))
+        .is_some_and(|a| matches!(a.as_str(), "--q4-direct-w12" | "--q4-direct-experts" | "--q4-direct-dag" | "--q4-direct-hot" | "--q4-direct-hc" | "--q4-v5-experts" | "--q4-v5-readout" | "--mg-direct-verify"))
     {
         let mode = args[1].as_str();
         let count = match mode {
-            "--q4-direct-hc" => 6,
+            "--q4-direct-hc" | "--mg-direct-verify" => 6,
             "--q4-v5-experts" | "--q4-v5-readout" => 5,
             "--q4-direct-w12" => 3,
             _ => 4,
@@ -5702,6 +5820,10 @@ fn main() {
                 "--q4-direct-dag" => direct::replay_dag(path(2), path(3)),
                 "--q4-direct-experts" => direct::replay_experts(path(2), path(3)),
                 "--q4-direct-w12" => direct::replay(path(2)),
+                "--mg-direct-verify" => {
+                    gaudium::engine::muse_glimmer::direct::verify_stage3_and_4(path(2), path(3), path(4), path(5))
+                        .map_err(|e| e.to_string())
+                }
                 _ => Err("unknown Direct-SCAL replay".into()),
             }
         });
@@ -5829,10 +5951,10 @@ fn main() {
     // Only an explicitly routed service owns Wave controls as well. Its
     // Direct workers have an independent environment and fresh loader.
     let routed = mode == Some("--serve")
-        && args.iter().any(|a| matches!(a.as_str(), "--q4-direct-model" | "--q3-direct-model"));
+        && args.iter().any(|a| matches!(a.as_str(), "--q4-direct-model" | "--q3-direct-model" | "--mg-direct-model"));
     if !routed && matches!(mode, Some("--serve" | "--generate"))
         && args.windows(2).any(|pair| {
-            matches!(pair[1].as_str(), "--q4-direct" | "--q3-direct")
+            matches!(pair[1].as_str(), "--q4-direct" | "--q3-direct" | "--mg-direct")
                 && !(mode == Some("--generate") && matches!(pair[0].as_str(), "--prompt" | "--system"))
         })
     {

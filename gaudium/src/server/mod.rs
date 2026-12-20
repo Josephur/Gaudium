@@ -2154,9 +2154,14 @@ fn served_lanes_with_opts(
             && crate::verified::g4l_lanes_allowed(false, g4_drafter);
     }
     // (the server never calibrates)
+    let max_lanes = if matches!(spec.family, ModelFamily::MuseGlimmer | ModelFamily::Qwen35Dense | ModelFamily::Qwen4Moe) {
+        crate::engine::MAX_EMBED_LANES
+    } else {
+        crate::engine::MAX_LANES
+    };
     let n = ln_served_lanes(
         parallel,
-        crate::engine::MAX_LANES,
+        max_lanes,
         ln_lanes_ok(engine_ok, drafter, false),
     ) as usize;
     let why = (parallel > 1 && n <= 1).then_some(
@@ -2328,6 +2333,7 @@ fn template_family(family: ModelFamily) -> &'static str {
         ModelFamily::Qwen4Moe => "qwen4",
         ModelFamily::Gemma4 | ModelFamily::Gemma4Assistant => "gemma4",
         ModelFamily::Inkling2 => "inkling2",
+        ModelFamily::MuseGlimmer => "muse_glimmer",
     }
 }
 
@@ -2380,6 +2386,7 @@ fn engine_runs_tower(family: ModelFamily) -> bool {
             | ModelFamily::Qwen4Moe
             | ModelFamily::Inkling2
             | ModelFamily::Gemma4
+            | ModelFamily::MuseGlimmer
     )
 }
 
@@ -2388,7 +2395,10 @@ fn engine_runs_tower(family: ModelFamily) -> bool {
 fn engine_supports_host_vision(family: ModelFamily) -> bool {
     matches!(
         family,
-        ModelFamily::Qwen4Moe | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe
+        ModelFamily::Qwen4Moe
+            | ModelFamily::Qwen35Dense
+            | ModelFamily::Qwen35Moe
+            | ModelFamily::MuseGlimmer
     )
 }
 
@@ -2474,7 +2484,7 @@ fn vision_serve_of(
         if let Some(ms) = crate::vision::model_with_tower(dir) {
             if !engine_supports_host_vision(ms.family) {
                 return Err(format!(
-                    "--model-vision {id}=host is supported on Qwen4-MoE and Qwen3.5/3.8 models only"
+                    "--model-vision {id}=host is supported on Qwen4-MoE, Qwen3.5/3.8 and Muse Glimmer models only"
                 ));
             }
         }

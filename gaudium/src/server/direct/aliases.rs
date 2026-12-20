@@ -23,10 +23,22 @@ pub(in crate::server) enum Route {
         bytes: u64,
         images: bool,
     },
+    Q3Batch {
+        h6: PathBuf,
+        bytes: u64,
+    },
     Qwen4 {
         dflash: bool,
         h6: PathBuf,
         profile: PathBuf,
+        bytes: u64,
+    },
+    Q4Batch {
+        h6: PathBuf,
+        bytes: u64,
+    },
+    Glimmer {
+        h6: PathBuf,
         bytes: u64,
     },
 }
@@ -38,7 +50,7 @@ impl Route {
         capacity: Option<u64>,
     ) -> Result<(), String> {
         let bytes = match self {
-            Self::Qwen4 { bytes, .. } | Self::DSpine { bytes, .. } => *bytes,
+            Self::Qwen4 { bytes, .. } | Self::Q4Batch { bytes, .. } | Self::DSpine { bytes, .. } | Self::Q3Batch { bytes, .. } | Self::Glimmer { bytes, .. } => *bytes,
         };
         if let Some(cap) = capacity.filter(|&n| n < bytes) {
             return Err(format!(
@@ -109,6 +121,43 @@ impl Route {
                     Err("Direct workers require Linux x86-64".into())
                 }
             }
+            Self::Q3Batch { h6, .. } => {
+                let _ = grant;
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                {
+                    crate::engine::qwen3::direct::batch_worker::start(cfg, h6)
+                }
+                #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+                {
+                    let _ = h6;
+                    Err("Direct Qwen3.8 batch requires Linux x86-64".into())
+                }
+            }
+            Self::Q4Batch { h6, .. } => {
+                let _ = grant;
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                {
+                    crate::engine::qwen4::direct::batch_worker::start(cfg, h6)
+                }
+                #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+                {
+                    let _ = h6;
+                    Err("Direct Qwen4 batch requires Linux x86-64".into())
+                }
+            }
+            Self::Glimmer { h6, .. } => {
+                let _ = grant;
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                {
+                    crate::engine::muse_glimmer::direct::descriptor(cfg)?;
+                    crate::engine::muse_glimmer::direct::worker::start(cfg, h6)
+                }
+                #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+                {
+                    let _ = h6;
+                    Err("Direct Muse Glimmer requires Linux x86-64".into())
+                }
+            }
         }
     }
 }
@@ -117,13 +166,25 @@ impl Route {
 // or a family. A repeated or unknown selector cannot change a Wave owner.
 #[cfg(test)]
 fn selected<'a>(models: impl Iterator<Item = &'a str>, requested: &[String]) -> Result<(), String> {
-    select_families(models, &[], requested)
+    select_families(models, &[], requested, &[])
 }
 
+#[cfg(test)]
 fn select_families<'a>(
     models: impl Iterator<Item = &'a str>,
     q3: &[String],
     q4: &[String],
+    mg: &[String],
+) -> Result<(), String> {
+    select_families_with(models, q3, q4, mg, false)
+}
+
+fn select_families_with<'a>(
+    models: impl Iterator<Item = &'a str>,
+    q3: &[String],
+    q4: &[String],
+    mg: &[String],
+    allow_standalone_q4: bool,
 ) -> Result<(), String> {
     let mut available = BTreeSet::new();
     for id in models {
@@ -132,14 +193,16 @@ fn select_families<'a>(
         }
     }
     let mut seen = BTreeSet::new();
-    for (flag, ids) in [("--q3-direct-model", q3), ("--q4-direct-model", q4)] {
+    for (flag, ids) in [("--q3-direct-model", q3), ("--q4-direct-model", q4), ("--mg-direct-model", mg)] {
         for id in ids {
             if !available.contains(id.as_str()) || !seen.insert(id) {
                 return Err(format!("unknown or repeated {flag} '{id}'"));
             }
         }
     }
-    if seen.is_empty() || (q3.is_empty() && seen.len() >= available.len()) {
+    if seen.is_empty()
+        || (!allow_standalone_q4 && q3.is_empty() && mg.is_empty() && seen.len() >= available.len())
+    {
         return Err(
             "--q4-direct-model needs a distinct Direct alias alongside at least one Wave model"
                 .into(),
@@ -200,6 +263,7 @@ pub fn run_alias_server(
         cfg,
         None,
         Some(DirectAliases { ids, h6, profile }),
+        None,
         reader,
         schedule,
     )
@@ -254,13 +318,24 @@ pub fn run_routed_server(
     mut cfg: ServerConfig,
     q3: Option<DirectAliases<'_>>,
     q4: Option<DirectAliases<'_>>,
+    mg: Option<DirectAliases<'_>>,
     reader: Option<&str>,
     schedule: Option<&str>,
 ) -> Result<(), String> {
-    select_families(
+    let has_q4_batch = q4.as_ref().is_some_and(|a| {
+        a.ids.iter().any(|id| {
+            let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
+            let par = own.and_then(|o| o.parallel).unwrap_or(cfg.parallel);
+            let ctx = own.and_then(|o| o.max_ctx).unwrap_or(cfg.max_ctx);
+            par > 1 || ctx > KV_CHUNK
+        })
+    });
+    select_families_with(
         cfg.models.iter().map(|m| m.id.as_str()),
         q3.as_ref().map_or(&[], |a| a.ids),
         q4.as_ref().map_or(&[], |a| a.ids),
+        mg.as_ref().map_or(&[], |a| a.ids),
+        has_q4_batch,
     )?;
     if cfg
         .card_queue
@@ -294,18 +369,46 @@ pub fn run_routed_server(
         let mut routes = Routes::new();
         crate::nic::options::set_several_models(cfg.models.len() > 1);
         if let Some(DirectAliases { ids, h6, profile }) = q3 {
-            let profile = profile
-                .filter(|p| p.is_absolute() && p.is_dir())
-                .ok_or("--q3-direct-model needs an absolute --q3-direct-nic profile directory")?;
             if !h6.is_file() {
                 return Err("--q3-direct-model needs an H6 file".into());
             }
+            let mut need_dspine_preflight = false;
             for id in ids {
                 let entry = cfg
                     .models
                     .iter()
                     .find(|m| m.id == *id)
                     .ok_or("missing Direct alias")?;
+                let par = cfg
+                    .per_model
+                    .iter()
+                    .find(|(k, _)| k == id)
+                    .and_then(|(_, o)| o.parallel)
+                    .unwrap_or(cfg.parallel);
+                let req_ctx = cfg
+                    .per_model
+                    .iter()
+                    .find(|(k, _)| k == id)
+                    .and_then(|(_, o)| o.max_ctx)
+                    .unwrap_or(cfg.max_ctx);
+                if par > 1 {
+                    if par > 64 || !(4096..=262_144).contains(&req_ctx) || req_ctx % 4096 != 0 {
+                        return Err(format!(
+                            "Direct alias {id} batched mode (--parallel {par}) requires 2..=64 lanes and context 4096..=262144 (mult 4096), got {req_ctx}"
+                        ));
+                    }
+                    let ctx = served_max_ctx(&cfg, id, &entry.dir);
+                    let bytes = crate::engine::qwen3::direct::batch::serving_bytes_batch(par as u32, ctx as u32)
+                        .map_err(|e| format!("Direct alias {id}: {e}"))?;
+                    routes.insert(id.clone(), Route::Q3Batch { h6: h6.clone(), bytes });
+                    continue;
+                }
+                need_dspine_preflight = true;
+                let profile = profile
+                    .as_ref()
+                    .filter(|p| p.is_absolute() && p.is_dir())
+                    .ok_or("--q3-direct-model (1-lane DSpine) needs an absolute --q3-direct-nic profile directory")?
+                    .clone();
                 let own = cfg
                     .per_model
                     .iter_mut()
@@ -337,22 +440,17 @@ pub fn run_routed_server(
                     },
                 );
             }
-            direct::worker::preflight_dspine(&h6, &profile)?;
+            if need_dspine_preflight {
+                if let Some(ref p) = profile {
+                    direct::worker::preflight_dspine(&h6, p)?;
+                }
+            }
         }
         if let Some(DirectAliases { ids, h6, profile }) = q4 {
-            if reader != Some("reports") || schedule != Some("token") {
-                return Err(
-                    "--q4-direct-model needs --q4-direct-g2r1 reports --q4-direct-plan token"
-                        .into(),
-                );
-            }
-            let profile = profile
-                .filter(|p| p.is_absolute() && p.is_dir())
-                .ok_or("--q4-direct-model needs an absolute --q4-direct-nic profile directory")?;
             if !h6.is_file() {
                 return Err("--q4-direct-model needs an H6 file".into());
             }
-            let options = direct::Options::parse(reader, schedule)?;
+            let mut need_single_preflight = false;
             for id in ids {
                 let entry = cfg
                     .models
@@ -360,8 +458,56 @@ pub fn run_routed_server(
                     .find(|m| m.id == *id)
                     .ok_or("missing Direct alias")?;
                 let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
-                if own.and_then(|o| o.max_ctx).unwrap_or(cfg.max_ctx) != KV_CHUNK
-                    || own.and_then(|o| o.parallel).unwrap_or(cfg.parallel) != 1
+                let par = own.and_then(|o| o.parallel).unwrap_or(cfg.parallel);
+                let req_ctx = own.and_then(|o| o.max_ctx).unwrap_or(cfg.max_ctx);
+                if par > 1 || req_ctx > KV_CHUNK {
+                    if par == 0
+                        || par > 64
+                        || !(KV_CHUNK..=1_048_576).contains(&req_ctx)
+                        || req_ctx % KV_CHUNK != 0
+                        || own.is_some_and(|o| {
+                            o.own_mtp
+                                || o.draft_model.is_some()
+                                || o.ple_tier.is_some()
+                                || o.vision_device.is_some()
+                                || o.pooling.is_some()
+                                || o.embed_batch.is_some()
+                        })
+                    {
+                        return Err(format!(
+                            "Direct alias {id} batched/long-context mode (--parallel {par}, --max-ctx {req_ctx}) requires 1..=64 lanes, context 4096..=1048576 (mult 4096), and no draft/MTP/vision/embedding options"
+                        ));
+                    }
+                    let mut spec = crate::engine::model_spec(&entry.dir)?;
+                    if !crate::engine::mme_moe::v2_model(&spec) || spec.fp8_quantized {
+                        return Err(format!("Direct alias {id} requires Qwen4-35B-A3B BF16"));
+                    }
+                    spec.moe_routed = true;
+                    let bytes = direct::multi::batch::serving_bytes_batch(&spec, par as u32, req_ctx)
+                        .map_err(|e| format!("Direct alias {id}: {e}"))?;
+                    routes.insert(
+                        id.clone(),
+                        Route::Q4Batch {
+                            h6: h6.clone(),
+                            bytes,
+                        },
+                    );
+                    continue;
+                }
+                need_single_preflight = true;
+                if reader != Some("reports") || schedule != Some("token") {
+                    return Err(
+                        "--q4-direct-model (1-lane) needs --q4-direct-g2r1 reports --q4-direct-plan token"
+                            .into(),
+                    );
+                }
+                let profile = profile
+                    .as_ref()
+                    .filter(|p| p.is_absolute() && p.is_dir())
+                    .ok_or("--q4-direct-model (1-lane) needs an absolute --q4-direct-nic profile directory")?
+                    .clone();
+                let options = direct::Options::parse(reader, schedule)?;
+                if req_ctx != KV_CHUNK
                     || own.is_some_and(|o| {
                         o.own_mtp
                             || o.ple_tier.is_some()
@@ -395,14 +541,61 @@ pub fn run_routed_server(
                     Route::Qwen4 {
                         dflash: requested,
                         h6: h6.clone(),
-                        profile: profile.clone(),
+                        profile,
                         bytes,
                     },
                 );
             }
-            direct::worker::preflight(&h6, &profile)?;
+            if need_single_preflight {
+                if let Some(ref p) = profile {
+                    direct::worker::preflight(&h6, p)?;
+                }
+            }
         } else if reader.is_some() || schedule.is_some() {
             return Err("Qwen4 schedule flags require --q4-direct-model".into());
+        }
+        if let Some(DirectAliases { ids, h6, .. }) = mg {
+            if !h6.is_file() {
+                return Err("--mg-direct-model needs an H6 file".into());
+            }
+            for id in ids {
+                let entry = cfg
+                    .models
+                    .iter()
+                    .find(|m| m.id == *id)
+                    .ok_or("missing Direct alias")?;
+                let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
+                let par = own.and_then(|o| o.parallel).unwrap_or(cfg.parallel);
+                let req_ctx = own.and_then(|o| o.max_ctx).unwrap_or(cfg.max_ctx);
+                let bad_common = own.is_some_and(|o| {
+                    o.own_mtp
+                        || o.draft_model.is_some()
+                        || o.ple_tier.is_some()
+                        || o.vision_device.is_some_and(|d| d != crate::verified::VisDevice::VisHost)
+                        || o.pooling.is_some()
+                        || o.embed_batch.is_some()
+                });
+                if par == 0 || par > 64 || bad_common {
+                    return Err(format!("Direct alias {id} requires 1..=64 lanes and no draft/MTP/embedding options"));
+                }
+                if par == 1 && req_ctx > 1_048_576 {
+                    return Err(format!("Direct alias {id} requires context at most 1048576 for 1 lane"));
+                }
+                if par > 1 && (!(512..=8_192).contains(&req_ctx) || req_ctx % 512 != 0) {
+                    return Err(format!("Direct alias {id} batched mode (--parallel {par}) requires context 512..=8192 (multiple of 512; 1-lane supports up to 1048576), got {req_ctx}"));
+                }
+                let ctx = served_max_ctx(&cfg, id, &entry.dir);
+                let (qcfg, _) = engine_config_of(&cfg, id, &entry.dir, ctx);
+                crate::engine::muse_glimmer::direct::descriptor(&qcfg)
+                    .map_err(|e| format!("Direct alias {id}: {e}"))?;
+                let bytes = if par > 1 {
+                    crate::engine::muse_glimmer::direct::batch::serving_bytes_batch(par as u32, ctx as u32)
+                        .map_err(|e| format!("Direct alias {id}: {e}"))?
+                } else {
+                    crate::engine::muse_glimmer::direct::serving_bytes()
+                };
+                routes.insert(id.clone(), Route::Glimmer { h6: h6.clone(), bytes });
+            }
         }
         super::super::run_server_with(cfg, Some(super::Comparison::Aliases(routes)))
     }
@@ -513,11 +706,11 @@ mod tests {
     fn one_worker_family_per_alias() {
         let ids = ["default", "bf", "fp", "q4"];
         let q3 = ["bf".into(), "fp".into()];
-        assert!(select_families(ids.into_iter(), &q3, &["q4".into()]).is_ok());
-        assert!(select_families(ids.into_iter(), &q3, &["bf".into()]).is_err());
-        assert!(select_families(ids.into_iter(), &["bf".into(), "bf".into()], &[]).is_err());
-        assert!(select_families(ids.into_iter(), &["FP".into()], &[]).is_err());
-        assert!(select_families(["bf", "fp"].into_iter(), &q3, &[]).is_ok());
+        assert!(select_families(ids.into_iter(), &q3, &["q4".into()], &[]).is_ok());
+        assert!(select_families(ids.into_iter(), &q3, &["bf".into()], &[]).is_err());
+        assert!(select_families(ids.into_iter(), &["bf".into(), "bf".into()], &[], &[]).is_err());
+        assert!(select_families(ids.into_iter(), &["FP".into()], &[], &[]).is_err());
+        assert!(select_families(["bf", "fp"].into_iter(), &q3, &[], &[]).is_ok());
     }
 
     #[test]

@@ -319,6 +319,11 @@ pub struct RequestMedia {
     /// What each image block becomes in the expanded text (`VisionSpec::image_text`; empty:
     /// the block itself).
     pub image_text: String,
+    /// The template's text for one video (empty: `VIDEO_BLOCK`).
+    pub video_block: String,
+    /// Muse Glimmer video framing (`<|vid_start|>`, `Time: {t:.1}s` labels and
+    /// `<|vid_frame_separator|>` between temporal groups) instead of the generic labels.
+    pub glimmer_video: bool,
     /// Host time spent decoding and preparing (ms).
     pub host_ms: f64,
 }
@@ -628,15 +633,19 @@ fn prepare_one_video(
     let budget = video_pixel_budget(vsp.max_pixels, n as u64, frame_cap).min(
         video_rows_pixel_budget(rows_left, n, groups, vs.resize_factor()),
     );
-    let (rh, rw) = smart_resize_video(
-        n,
-        src_h,
-        src_w,
-        vs.temporal as usize,
-        vs.resize_factor() as usize,
-        vsp.min_pixels.min(budget),
-        budget,
-    )?;
+    let (rh, rw) = if vs.processor == crate::vision::ImageProcessor::Glimmer {
+        crate::engine::muse_glimmer::vision::glimmer_target_size_capped(src_w, src_h, 256)?
+    } else {
+        smart_resize_video(
+            n,
+            src_h,
+            src_w,
+            vs.temporal as usize,
+            vs.resize_factor() as usize,
+            vsp.min_pixels.min(budget),
+            budget,
+        )?
+    };
     let sized = PreparedImage::sized((src_w, src_h), rw, rh, vs);
     check_tower_fit(&sized, serve)?;
 
@@ -691,7 +700,13 @@ fn prepare_one_video(
     };
     Ok(PreparedVideo {
         patches,
-        times: patch_times(&kept_times, vs.temporal),
+        times: if vs.processor == crate::vision::ImageProcessor::Glimmer {
+            (0..groups)
+                .map(|g| kept_times[video_group_frame(g, 0, vs.temporal, n)])
+                .collect()
+        } else {
+            patch_times(&kept_times, vs.temporal)
+        },
         frames_total: total,
         frames_kept: n,
     })
@@ -797,6 +812,12 @@ impl RequestMedia {
             items,
             image_block: serve.spec.image_block.clone(),
             image_text: serve.spec.image_text.clone(),
+            video_block: if serve.spec.processor == crate::vision::ImageProcessor::Glimmer {
+                "<|video|>".to_string()
+            } else {
+                String::new()
+            },
+            glimmer_video: serve.spec.processor == crate::vision::ImageProcessor::Glimmer,
             host_ms: t0.elapsed().as_secs_f64() * 1000.0,
         };
         if serve.host_vision && with_pixels {
@@ -887,10 +908,14 @@ impl RequestMedia {
         for it in &self.items {
             let (block, what) = match it {
                 MediaItem::Image(_) => (image_block, "image"),
-                MediaItem::Video(_) => (VIDEO_BLOCK, "video"),
+                MediaItem::Video(_) => (
+                    if self.video_block.is_empty() { VIDEO_BLOCK } else { self.video_block.as_str() },
+                    "video",
+                ),
             };
             // the next block of either kind must be this item's
-            let next = [image_block, VIDEO_BLOCK]
+            let video_block = if self.video_block.is_empty() { VIDEO_BLOCK } else { self.video_block.as_str() };
+            let next = [image_block, video_block]
                 .iter()
                 .filter_map(|b| rest.find(b).map(|at| (at, *b)))
                 .min();
@@ -909,15 +934,29 @@ impl RequestMedia {
                 MediaItem::Image(_) if self.image_text.is_empty() => out.push_str(image_block),
                 MediaItem::Image(_) => out.push_str(&self.image_text),
                 MediaItem::Video(v) => {
-                    for &t in &v.times {
-                        out.push_str(&time_label(t));
-                        out.push_str(VIDEO_BLOCK);
+                    if self.glimmer_video {
+                        out.push_str("<|vid_start|>");
+                        for (g, &t) in v.times.iter().enumerate() {
+                            out.push_str(&format!("Time: {t:.1}s"));
+                            out.push_str("<|video|>");
+                            out.push_str(if g + 1 < v.times.len() {
+                                "<|vid_frame_separator|>"
+                            } else {
+                                "<|vid_end|>"
+                            });
+                        }
+                    } else {
+                        for &t in &v.times {
+                            out.push_str(&time_label(t));
+                            out.push_str(VIDEO_BLOCK);
+                        }
                     }
                 }
             }
             rest = &rest[at + block.len()..];
         }
-        if rest.contains(image_block) || rest.contains(VIDEO_BLOCK) {
+        let video_block = if self.video_block.is_empty() { VIDEO_BLOCK } else { self.video_block.as_str() };
+        if rest.contains(image_block) || rest.contains(video_block) {
             return Err(
                 "the prompt has more image or video placeholders than the conversation has images and videos".into(),
             );

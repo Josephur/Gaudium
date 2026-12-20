@@ -139,7 +139,7 @@ pub fn plan(
     let form = match format.style {
         CallStyle::Params => Some(CallForm::Params),
         CallStyle::Json => Some(CallForm::Json),
-        CallStyle::Call | CallStyle::Blocks => None,
+        CallStyle::Call | CallStyle::Blocks | CallStyle::MuseGlimmer => None,
     };
     let form = match (form, req.tools.is_empty()) {
         (Some(f), _) => f,

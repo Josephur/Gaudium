@@ -235,7 +235,8 @@ pub fn mme_wave_bf16_supported_family(family: ModelFamily) -> bool {
         | ModelFamily::Qwen35Moe
         | ModelFamily::Gemma4
         | ModelFamily::Gemma4Assistant
-        | ModelFamily::Inkling2 => false,
+        | ModelFamily::Inkling2
+        | ModelFamily::MuseGlimmer => false,
     }
 }
 
@@ -2308,6 +2309,7 @@ mod tests {
             ModelFamily::Gemma4Assistant,
             ModelFamily::Inkling2,
             ModelFamily::Qwen4Moe,
+            ModelFamily::MuseGlimmer,
         ];
         for fam in all {
             let supported = mme_wave_bf16_supported_family(fam);
@@ -2319,7 +2321,8 @@ mod tests {
                 | ModelFamily::Qwen35Moe
                 | ModelFamily::Gemma4
                 | ModelFamily::Gemma4Assistant
-                | ModelFamily::Inkling2 => assert!(!supported),
+                | ModelFamily::Inkling2
+                | ModelFamily::MuseGlimmer => assert!(!supported),
             }
         }
     }

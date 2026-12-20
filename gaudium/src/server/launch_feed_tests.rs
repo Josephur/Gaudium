@@ -277,11 +277,12 @@ fn families() -> Vec<ModelFamily> {
         Gemma4,
         Gemma4Assistant,
         Inkling2,
+        MuseGlimmer,
     ];
     for f in &all {
         match f {
             Qwen3 | Qwen3Moe | Qwen35Dense | Qwen35Moe | Qwen4Moe | Gemma4 | Gemma4Assistant
-            | Inkling2 => {}
+            | Inkling2 | MuseGlimmer => {}
         }
     }
     all

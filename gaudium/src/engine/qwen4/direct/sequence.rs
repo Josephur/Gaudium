@@ -191,5 +191,63 @@ pub(super) fn contract(guid: &str) -> Option<Program> {
     })
 }
 
+fn validate_ctx_tpc(
+    args: &[g2cf_exec::tpc::Tensor],
+    _scalars: &[u32],
+    _space: &g2cf_exec::tpc::IndexSpace,
+) -> Result<(), g2cf_exec::packets::PacketError> {
+    for arg in args {
+        if !arg.buffer.address().is_multiple_of(g2cf_exec::arena::CACHE_LINE)
+            || arg.buffer.bytes() == 0
+        {
+            return Err(g2cf_exec::packets::PacketError::Job);
+        }
+    }
+    Ok(())
+}
+
+/// Multi-chunk context-aware contract for Qwen4 Direct-SCAL (`lmax = 4096 * nch`, up to 1,048,576).
+pub(super) fn contract_ctx(guid: &str, lmax: u64) -> Option<Program> {
+    if lmax == 4096 {
+        return contract(guid);
+    }
+    if !(4096..=1_048_576).contains(&lmax) || !lmax.is_multiple_of(4096) {
+        return None;
+    }
+    let nch = (lmax / 4096) as u32;
+    let base = contract(guid)?;
+    match guid {
+        "gaudium_attn_prep" => {
+            let scalars: &'static [u32] = Box::leak(Box::new([1u32, 0, nch, 4096]));
+            Some(Program {
+                file: base.file,
+                spec: g2cf_exec::tpc::KernelSpec {
+                    text_sha384: base.spec.text_sha384,
+                    operands: base.spec.operands,
+                    scalar_words: scalars.len(),
+                    validate: validate_ctx_tpc,
+                },
+                scalars,
+                space: base.space,
+            })
+        }
+        "gaudium_qsa_prep"
+        | "gaudium_qsa_score"
+        | "gaudium_qsa_select"
+        | "gaudium_qsa_gather" => Some(Program {
+            file: base.file,
+            spec: g2cf_exec::tpc::KernelSpec {
+                text_sha384: base.spec.text_sha384,
+                operands: base.spec.operands,
+                scalar_words: base.scalars.len(),
+                validate: validate_ctx_tpc,
+            },
+            scalars: base.scalars,
+            space: base.space,
+        }),
+        _ => Some(base),
+    }
+}
+
 #[cfg(test)]
 mod tests;

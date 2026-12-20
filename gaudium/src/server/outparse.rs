@@ -33,6 +33,7 @@ use crate::json::{escape_json_into, parse_json, JsonValue};
 use crate::verified::MbState;
 
 mod blocks;
+mod muse_glimmer;
 
 const FN_OPEN: &str = "<function=";
 const FN_CLOSE: &str = "</function>";
@@ -51,6 +52,9 @@ pub enum CallStyle {
     /// Typed message blocks the model opens itself (`blocks`): reasoning, text and calls each in
     /// a block of their own, a call as `{"name": NAME, "args": {...}}`.
     Blocks,
+    /// Muse Glimmer recipient-framed channels (`to=self`/`commentary`/`user`/`<tool>`) with
+    /// XML-style `<atem:function_calls>` invocations (`muse_glimmer`).
+    MuseGlimmer,
 }
 
 /// How a model family writes its reasoning and its tool calls.
@@ -93,6 +97,9 @@ impl OutputFormat {
             // the template's own block markers say everything (a `response_template` of the
             // tokenizer configuration describes the same blocks)
             return (blocks::block_format(), None);
+        }
+        if muse_glimmer::is_muse_glimmer_template(chat_template) {
+            return (muse_glimmer::muse_glimmer_format(), None);
         }
         let mut f = Self::default();
         if !chat_template.contains(FN_OPEN) && chat_template.contains("\"arguments\"") {
@@ -157,6 +164,7 @@ impl OutputFormat {
             // a call without a name cannot be opened: its name comes first
             CallStyle::Blocks if !named => String::new(),
             CallStyle::Blocks => blocks::forced_call_prefix(name),
+            CallStyle::MuseGlimmer => muse_glimmer::forced_call_prefix(name),
             CallStyle::Call => format!(
                 "{}{}",
                 self.tool_open,
@@ -192,6 +200,7 @@ impl OutputFormat {
     pub fn stop_markers(&self) -> &'static [&'static str] {
         match self.style {
             CallStyle::Blocks => &blocks::STOP_MARKERS,
+            CallStyle::MuseGlimmer => &muse_glimmer::STOP_MARKERS,
             _ => &[],
         }
     }
@@ -201,6 +210,9 @@ impl OutputFormat {
     pub fn is_marker_piece(&self, text: &str) -> bool {
         if self.style == CallStyle::Blocks {
             return blocks::is_marker(text);
+        }
+        if self.style == CallStyle::MuseGlimmer {
+            return muse_glimmer::is_marker(text);
         }
         !text.is_empty()
             && [
@@ -448,6 +460,7 @@ pub struct OutputParser {
     mb: MbState,
     mb_name: String,
     mb_call: String,
+    mg_state: muse_glimmer::MgState,
 }
 
 impl OutputParser {
@@ -501,6 +514,7 @@ impl OutputParser {
             mb: Self::block_start(reasoning_open),
             mb_name: String::new(),
             mb_call: String::new(),
+            mg_state: muse_glimmer::MgState::Header,
         }
     }
 
@@ -542,6 +556,7 @@ impl OutputParser {
     pub fn in_reasoning(&self) -> bool {
         match self.f.style {
             CallStyle::Blocks => self.mb == MbState::MsThink,
+            CallStyle::MuseGlimmer => self.mg_state == muse_glimmer::MgState::Reasoning,
             _ => self.state == State::Reasoning,
         }
     }
@@ -641,6 +656,9 @@ impl OutputParser {
     fn route(&mut self, text: &str, d: &mut Delta, last: bool) {
         if self.f.style == CallStyle::Blocks {
             return self.route_blocks(text, d, last);
+        }
+        if self.f.style == CallStyle::MuseGlimmer {
+            return self.route_muse_glimmer(text, d, last);
         }
         self.buf.push_str(text);
         loop {

@@ -27,7 +27,7 @@ use std::{
 };
 
 const LAYERS: usize = 40;
-const ROUTES: u64 = 128 << 10;
+pub(super) const ROUTES: u64 = 128 << 10;
 const TEXT:&str="a0aca04e085280b1fbba07d82d218c608961645225ae08a70ed8216615e9ccda80856493b0b70ddcb0fdf766a945069c";
 
 const TEXT8:&str="f9b28c31f41a5d339889c05352f9e6e6c4039baee34aeeefb330a4c77647d67f5d4698f16700f1f4d8e2027c0a3b3eae";
@@ -42,7 +42,7 @@ const fn route_batches(t: u64) -> u64 {
     }
 }
 
-const fn line_bytes(t: u64) -> u64 {
+pub(super) const fn line_bytes(t: u64) -> u64 {
     if t >= 8 {
         t * CACHE_LINE + 512 * LAYERS as u64 * route_batches(t)
     } else {
@@ -175,7 +175,7 @@ impl Work {
 }
 
 struct Image(Program, Vec<u8>);
-struct Library(BTreeMap<&'static str, Image>);
+pub(super) struct Library(BTreeMap<&'static str, Image>);
 type Auth<'a> = BTreeMap<&'static str, Authenticated<'a>>;
 type Active<'a> = BTreeMap<&'static str, (StagedKernel, &'a Authenticated<'a>)>;
 impl Library {
@@ -226,7 +226,7 @@ impl Library {
     }
 }
 
-struct Bound<'a> {
+pub(super) struct Bound<'a> {
     p: &'a RowsPlan,
     b: RowsBindings<'a>,
     odd: bool,
@@ -253,8 +253,12 @@ impl Bound<'_> {
         Ok(Tensor::dense(s, &dims)?)
     }
     fn kernel(&self, n: &NodeIoView<'_>) -> Result<Work> {
-        let p = contract(n.guid, self.p.rows)
-            .ok_or_else(|| format!("no binding for {} ({})", n.name, n.guid))?;
+        let p = if crate::core::lanes::slot_bound(n.name).is_some() {
+            super::sequence::contract_ctx(n.guid, self.p.max_ctx)
+        } else {
+            contract(n.guid, self.p.rows)
+        }
+        .ok_or_else(|| format!("no binding for {} ({})", n.name, n.guid))?;
         let args = n
             .inputs
             .iter()
@@ -577,6 +581,8 @@ impl Bound<'_> {
                 for m in self.b.attention(n.name)? {
                     ops.push(Work::Matrix(Operation::Fp32(m)));
                 }
+            } else if matches!(n.guid, "split" | "concat" | "reshape") {
+                // Zero-copy view aliased by planner::connect()
             } else {
                 ops.push(self.kernel(n).map_err(|e| format!("{}: {e}", n.name))?);
             }
@@ -641,21 +647,27 @@ impl Sequence {
     // plane. The second launch starts only after the first drains.
     fn sections(&self, t: u64) -> Result<Vec<Section<'_>>> {
         let n = self.ops.len();
-        let split = if t == 64 {
-            Some(
-                self.labels
-                    .iter()
-                    .position(|s| s.starts_with("L20_"))
-                    .ok_or("missing layer 20 boundary")?,
-            )
-        } else {
-            None
-        };
+        let mut splits: Vec<(usize, usize)> = Vec::new();
+        if n > 2048 || t == 64 {
+            // Split on layer boundaries so every section has <= 2048 ops and complete expert groups.
+            let target_parts = if n > 2048 { (n / 1500).max(2) } else { 2 };
+            let step_l = LAYERS.div_ceil(target_parts).max(1);
+            let mut cur_l = step_l;
+            while cur_l < LAYERS {
+                let pfx = format!("L{cur_l}_");
+                if let Some(pos) = self.labels.iter().position(|s| s.starts_with(&pfx)) {
+                    splits.push((pos, cur_l));
+                }
+                cur_l += step_l;
+            }
+        }
+        splits.push((n, LAYERS));
         let mut start = 0;
+        let mut prev_l = 0;
         let mut groups = Vec::new();
         let mut word = 0;
         let mut layer = 0;
-        for end in split.into_iter().chain([n]) {
+        for (end, end_l) in splits {
             if end <= start || end - start > 4096 {
                 return Err("invalid target section size".into());
             }
@@ -674,9 +686,9 @@ impl Sequence {
                 }
                 word = word.checked_add(op.wds()).ok_or("route overflow")?;
             }
-            let layers = if split.is_some() { LAYERS / 2 } else { LAYERS };
+            let layers = end_l - prev_l;
             if routed != layers as u64 * launches {
-                return Err("incomplete target section".into());
+                return Err(format!("incomplete target section: routed={routed} want {} (layers {prev_l}..{end_l})", layers as u64 * launches).into());
             }
             groups.push(Section {
                 ops,
@@ -684,6 +696,7 @@ impl Sequence {
                 layers: layers as u32,
             });
             start = end;
+            prev_l = end_l;
         }
         Ok(groups)
     }
@@ -883,5 +896,6 @@ mod tests {
 
 mod drafter;
 mod group;
+pub mod batch;
 pub(super) mod live;
 mod window;
