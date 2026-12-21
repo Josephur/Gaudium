@@ -19,7 +19,7 @@ Use other stacks only for measurement. Never copy code, kernels, scheduling, fir
 
 ## 1a. Performance work
 
-Before optimizing, capture or cite the target step breakdown. Include ms/step, MME/TPC active union, zero-engine time, host launch gap, active HBM bytes and achieved GB/s. Address the largest measured costs first. Avoid a PR targeting less than 5% end-to-end improvement unless explicitly requested or needed for a larger change.
+Before optimizing, capture or cite the target step breakdown. Include ms/step, MME/TPC active union, zero-engine time, host launch gap, active HBM bytes and achieved GB/s. Address the largest measured costs first. Before optimizing one model, list the speed techniques the other families already use (attention, prefill overlap, chaining, drafting, caching) and mark which this model lacks. Reuse and share those first (§3b), add new techniques only for gaps no family covers, and put the list in the PR. Avoid a PR targeting less than 5% end-to-end improvement unless explicitly requested or needed for a larger change.
 
 Investigate routed MoE traffic, wide speculation, concurrent serving, prefill and launch or SRAM bottlenecks where the data warrants it. SynapseAI, stock firmware and historical shape or precision caps can be replaced when justified. Preserve authentication and bounds checks. Keep optimizations only after a measured speed, fidelity, concurrency or memory win. Remove losing experiments and record the result. Use §5 for the scorecard.
 
