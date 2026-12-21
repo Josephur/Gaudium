@@ -366,7 +366,12 @@ pub(crate) fn start_with_grant(
     let ask = taps::Ask::selected(plan.as_ref(), cfg.probes_file.as_deref())
         .map_err(|e| e.to_string())?;
     let (mem_report, planned_total): (crate::engine::mem_report::MemReport, u64) =
-        super::engine::plan_report_for(mode.has_drafter(), spec.fp8_weights, plan.as_ref())?;
+        super::engine::plan_report_for(
+            mode.has_drafter(),
+            spec.fp8_weights,
+            plan.as_ref(),
+            cfg.max_ctx.min(u64::from(super::MAX_CTX)) as u32,
+        )?;
     if !mem_report.matches_plan(planned_total) {
         return Err("Muse Glimmer Direct memory plan does not match its layout total".into());
     }

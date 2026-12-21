@@ -348,6 +348,9 @@ pub(super) struct Plan<'a> {
     pub(super) source: Source,
     pub(super) pace: Option<Pace>,
     pub(super) prompt_len: usize,
+    /// Prompt tokens (with image/video placeholder positions masked to `-1`)
+    /// for lossless longest-suffix prompt lookup (`engine::spec_lookup`).
+    pub(super) prompt_history: Option<&'a [i32]>,
     /// The target token after the last prompt row (prefill readout).
     pub(super) first: u32,
     pub(super) max_new: usize,
@@ -446,6 +449,16 @@ pub(super) fn decode(
     let timing = std::env::var_os("GAUDIUM_MG_TIMING").is_some();
     let debug = std::env::var_os("GAUDIUM_MG_DRAFT_DEBUG").is_some();
     let mut step = 0u64;
+    let lookup_min = if plan.source == Source::Assistant && plan.pace.is_none() {
+        crate::engine::qwen3::spec::lookup::prompt_lookup_min()
+    } else {
+        None
+    };
+    let mut lookup = lookup_min.and_then(|_| {
+        plan.prompt_history
+            .map(crate::engine::qwen3::spec::lookup::SuffixLookup::new)
+    });
+    let mut lookup_hits = 0u64;
 
     live.first_token(Some(prefill_ms), 1);
     let mut alive = Emitter {
@@ -455,6 +468,9 @@ pub(super) fn decode(
         on_token: &mut *on_token,
     }
     .push(plan.first);
+    if let Some(lk) = lookup.as_mut() {
+        lk.push(plan.first as i32);
+    }
     if alive && plan.source == Source::Assistant && plan.pace.is_some() {
         fusion.call(Call::Anchor).map_err(Fail::Host)?;
     }
@@ -517,6 +533,15 @@ pub(super) fn decode(
         if let Some(answer) = seed {
             check_block(&answer, anchor as i32).map_err(Fail::Host)?;
             ids = answer;
+        } else if let Some(prop) = lookup
+            .as_ref()
+            .zip(lookup_min)
+            .and_then(|(lk, nmin)| lk.propose(DRAFT_K, nmin, VOCAB as i32))
+        {
+            for (slot, &tok) in ids[1..].iter_mut().zip(&prop) {
+                *slot = tok;
+            }
+            lookup_hits += 1;
         } else {
             let path = target.draft(anchor, pos).map_err(Fail::device)?;
             for (slot, &tok) in ids[1..].iter_mut().zip(&path) {
@@ -587,6 +612,11 @@ pub(super) fn decode(
             }
         }
         let emitted = out.generated.len() - before;
+        if let Some(lk) = lookup.as_mut() {
+            for &tok in &out.generated[before..] {
+                lk.push(tok);
+            }
+        }
         // TODO(rusty-bends-overhaul): a pass that reached emission emits at
         // least one token, and its first `emitted` rows read only the anchor
         // and emitted tokens.
@@ -615,6 +645,12 @@ pub(super) fn decode(
             // The drafter's context takes the rows of this pass before it drafts again.
             target.absorb().map_err(Fail::device)?;
         }
+    }
+    if timing && lookup_hits > 0 {
+        eprintln!(
+            "[mg-timing] prompt_lookup: hits={lookup_hits}/{} blocks",
+            out.blocks
+        );
     }
     Ok(out)
 }
@@ -812,6 +848,7 @@ mod tests {
             source,
             pace,
             prompt_len: prompt.len(),
+            prompt_history: None,
             first,
             max_new,
             stops,
@@ -1292,6 +1329,7 @@ mod tests {
                 source,
                 pace: Some(ACTIVE),
                 prompt_len: start + 1,
+                prompt_history: None,
                 first,
                 max_new: 19,
                 stops: &stops,
@@ -1550,6 +1588,7 @@ mod tests {
                 source: Source::Seed,
                 pace: Some(pace),
                 prompt_len: prompt.len(),
+                prompt_history: None,
                 first,
                 max_new: 50,
                 stops: &stops,
@@ -1594,5 +1633,52 @@ mod tests {
         assert_eq!(Pace::of(&twin).limit, 0);
         assert!(twin.due(3));
         assert!(CAPTURE.twin().due(0));
+    }
+
+    #[test]
+    fn prompt_lookup_skips_drafter_and_matches_k0_on_repeating_suffix() {
+        let prompt2: Vec<u32> = (100..130).collect();
+        let first_tok = Toy::reference(&prompt2, 1)[0] as u32;
+        let mut prompt: Vec<u32> = Vec::new();
+        prompt.extend(100..108);
+        prompt.push(first_tok);
+        prompt.extend(300..320);
+        prompt.extend(100..108);
+        let mut pre = Toy::new(&prompt[..prompt.len() - 1]);
+        let first = pre.write((prompt.len() - 1) as u32, *prompt.last().unwrap());
+        // Place the exact `[100..108, first]` into `prompt_history` (same length as prompt):
+        let mut history: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
+        history[8] = first as i32;
+        let reference = Toy::reference(&prompt, 24);
+        let mut toy = Toy {
+            kv: pre.kv,
+            ..Toy::new(&[])
+        };
+        let mut head = Head::new(&prompt, 0);
+        let cancel = AtomicBool::new(false);
+        let stops = Stops::default();
+        let plan = Plan {
+            source: Source::Assistant,
+            pace: None,
+            prompt_len: prompt.len(),
+            prompt_history: Some(&history),
+            first,
+            max_new: 24,
+            stops: &stops,
+            cancel: &cancel,
+        };
+        let mut emitted = Vec::new();
+        let out = decode(&mut toy, &mut head, &plan, &live(), 1.0, &mut |t| {
+            emitted.push(t)
+        })
+        .unwrap();
+        assert_eq!(out.generated, reference);
+        assert_eq!(emitted, reference);
+        assert!(
+            (toy.drafts as u64) < out.blocks,
+            "expected prompt lookup to skip at least one draft call (drafts={}, blocks={})",
+            toy.drafts,
+            out.blocks
+        );
     }
 }

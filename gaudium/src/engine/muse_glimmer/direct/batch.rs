@@ -647,6 +647,7 @@ impl BatchEngine {
         if std::thread::available_parallelism().map_or(false, |n| n.get() >= 3) {
             let _ = session.set_completion_spin_limit(std::time::Duration::from_millis(10));
         }
+        crate::engine::direct_trace::configure_sob_audit(&mut session)?;
         session.install_h6(&coeffs)?;
         let hbm = session.alloc_hbm_aligned(req_hbm, 4096)?;
         let layout = BatchLayout::build_mode(hbm.address(), hbm.bytes(), lanes, max_ctx, fp8_mode)?;
@@ -661,10 +662,8 @@ impl BatchEngine {
             layout.scratch_bytes as f64 / (1u64 << 20) as f64,
         );
 
-        let bound = texts.stage(|_, k| {
-            let h = session.stage_kernel(&k)?;
-            Ok((h, k))
-        })?;
+        texts.pack_windows(&[])?;
+        let bound = texts.stage_packed(&mut session)?;
 
         let embed_dag = session.prepare(|b| {
             let args = checked_args(texts.programs[slots[0]], &[layout.embed_tokens, layout.tok_ids, layout.res[0]])?;
@@ -860,7 +859,7 @@ impl BatchEngine {
                 (None, None) => None,
                 _ => return Err("batch precision and scale layout disagree".into()),
             };
-            super::runtime::upload_layer(&mut session, hbm, base, &store, l, &lp, ls, scales)?;
+            super::runtime::upload_layer(&mut session, hbm, base, &store, l, &lp, ls, scales, false)?;
             for span in [ls.in_norm, ls.post_attn_norm, ls.pre_ff_norm, ls.post_ff_norm,
                          ls.q_proj, ls.kv_proj, ls.gate_proj, ls.o_proj, ls.mlp_gate, ls.mlp_up, ls.mlp_down] {
                 uploaded.completed(span.bytes() as usize);
@@ -906,6 +905,7 @@ impl BatchEngine {
     }
 
     pub fn argmax_batch(&mut self) -> Result<Vec<u32>> {
+        self.session.audit_sobs()?;
         let b = self.layout.lanes as usize;
         let bytes = self.session.download_range(
             self.hbm,
@@ -1010,6 +1010,7 @@ impl BatchEngine {
     }
 
     fn logit_rows(&mut self) -> Result<Vec<u8>> {
+        self.session.audit_sobs()?;
         Ok(self.session.download_range(
             self.hbm,
             self.layout.offset(self.layout.logits_out),

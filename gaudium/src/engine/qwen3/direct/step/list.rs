@@ -1,7 +1,7 @@
 //! Duration estimates of one wide prompt section's calls for the shared list
 //! schedule (`engine::direct_list`), which reissues them in a faster order.
 use super::{abi::Texts, Call, NodeIoView, Operation, Result, Section};
-pub(super) use crate::engine::direct_list::{best_order, schedule, schedule_timed};
+pub(super) use crate::engine::direct_list::{merge_pair, schedule, schedule_timed};
 use std::ops::Range;
 
 

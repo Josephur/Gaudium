@@ -40,9 +40,14 @@ void main(
         const int pos = p0 + t;
         const int k_ch = (ring > 0) ? 0 : (pos >> 14);
         const int k_slot = (ring > 0) ? (pos % ring) : (pos & 16383);
+#ifdef VPAIR
+        const int v_page = (ring > 0) ? 0 : (pos >> 12);
+        const int v_slot = (ring > 0) ? k_slot : (pos & 4095);
+#else
         const int v_ch = (ring > 0) ? 0 : (pos >> 13);
         const int v_slot = (ring > 0) ? k_slot : (pos & 8191);
         const int vp = (v_slot & ~127) | ((v_slot & 63) << 1) | ((v_slot >> 6) & 1);
+#endif
         const int sub = (T == 512) ? (t >> 6) : ((T == 256) ? ((ring > 0) ? (t >> 6) : (t >> 5)) : 0);
         const int lt = (T == 512) ? (t & 63) : ((T == 256) ? ((ring > 0) ? (t & 63) : (t & 31)) : t);
         float128 cf, sf;
@@ -84,7 +89,11 @@ void main(
             v_bf16_st_tnsr(((int5){0, k_slot, g, k_ch, 0}), k_cache, v_convert_f32_to_bf16_all_b(kn));
 
             const bfloat128 vb = v_bf16_ld_tnsr_b(((int5){256 + g * 128, t, 0, 0, 0}), kv);
+#ifdef VPAIR
+            v_bf16_st_tnsr(((int5){g * 128, v_slot, v_page, 0, 0}), v_cache, vb);
+#else
             v_bf16_st_tnsr(((int5){0, vp, g, v_ch, 0}), v_cache, vb);
+#endif
         }
     }
 }

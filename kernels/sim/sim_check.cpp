@@ -1148,6 +1148,159 @@ static std::string case_attn_cols_tail(Glue& g) {
     return "";
 }
 
+// Unified queries-as-rows paged attention with paired-KV V layout (VPAIR):
+// 1. attn_softmax16_bf (-DPOLY8 -DMASKPIPE) matches attn_softmax16 bit-for-bit on whole, partial & empty rows.
+// 2. attn_softmax16_ring masks circular SWA ring slots (pre-wrap, straddling seam, wrapped) with exact exp/max/sum.
+// 3. attn128_combine_vp (-DVPAIR) reads head 0 from [0..128) and head 1 from [128..256); attn128_combine_vp_acc
+//    online-folds multi-chunk groups + final attn128_combinex(nch=1) matches direct combine and stays bit-identical
+//    when trailing empty chunks (m=-1e30, s=0, ao=0) are appended.
+// 4. mg_attn_prep_vp (-DVPAIR) writes sequential paired V [256, 4096, pages] matching mg_attn_prep Q/K/V values.
+static std::string case_attn_vpair(Glue& g) {
+    std::mt19937 rng(709);
+    std::uniform_real_distribution<float> sc_dist(-1200.f, 1200.f);
+    std::uniform_real_distribution<float> val_dist(-4.f, 4.f);
+
+    // 1) attn_softmax16_bf vs attn_softmax16 (whole chunk, diagonal partial chunk, empty chunk)
+    {
+        constexpr size_t C = 1024, T = 16, R = 32, B = 2;
+        Buf scores(DATA_BF16, {C, R, B}), cursor(DATA_I32, {1});
+        for (size_t i = 0; i < scores.count(); ++i) scores.bf16()[i] = f32_to_bf16(sc_dist(rng));
+        for (int cur_val : {2048, 500, 0, -20}) {
+            reinterpret_cast<int32_t*>(cursor.bytes.data())[0] = cur_val;
+            Buf p_ref(DATA_BF16, {C, R, B}), st_ref(DATA_F32, {64, 2, R, B});
+            Buf p_got(DATA_BF16, {C, R, B}), st_got(DATA_F32, {64, 2, R, B});
+            std::string e = simulate(g, "attn_softmax16", {&scores, &cursor}, {&p_ref, &st_ref}, {uint32_t(T), 1, 0, 0}, nullptr, false, R, B);
+            if (!e.empty()) return "s16 ref: " + e;
+            e = simulate(g, "attn_softmax16_bf", {&scores, &cursor}, {&p_got, &st_got}, {uint32_t(T), 1, 0, 0}, nullptr, false, R, B);
+            if (!e.empty()) return "s16_bf: " + e;
+            if (p_got.bytes != p_ref.bytes) return "attn_softmax16_bf P mismatch at cur=" + std::to_string(cur_val);
+            if (st_got.bytes != st_ref.bytes) return "attn_softmax16_bf stats mismatch at cur=" + std::to_string(cur_val);
+        }
+    }
+
+    // 2) attn_softmax16_ring: pre-fill, near-seam, wrapped window
+    {
+        constexpr size_t RING = 512, WIN = 384, T = 16, R = 32, B = 2;
+        Buf scores(DATA_BF16, {RING, R, B}), cursor(DATA_I32, {1});
+        for (size_t i = 0; i < scores.count(); ++i) scores.bf16()[i] = f32_to_bf16(sc_dist(rng));
+        for (int cur_val : {0, 200, 480, 700, 2600}) {
+            reinterpret_cast<int32_t*>(cursor.bytes.data())[0] = cur_val;
+            Buf p_got(DATA_BF16, {RING, R, B}), st_got(DATA_F32, {64, 2, R, B});
+            std::string e = simulate(g, "attn_softmax16_ring", {&scores, &cursor}, {&p_got, &st_got}, {uint32_t(T), 0, uint32_t(WIN), uint32_t(RING)}, nullptr, false, R, B);
+            if (!e.empty()) return "s16_ring: " + e;
+            for (size_t b = 0; b < B; ++b) for (size_t r = 0; r < R; ++r) {
+                const int q_pos = cur_val + int(r % T);
+                const int lo_pos = std::max(0, q_pos - int(WIN) + 1);
+                const int lo = lo_pos % int(RING), hi = q_pos % int(RING);
+                const bool wrap = lo > hi;
+                auto vis = [&](int slot) { return wrap ? (slot <= hi || slot >= lo) : (slot >= lo && slot <= hi); };
+                float mx = -3.0e38f;
+                for (size_t k = 0; k < RING; ++k) {
+                    if (vis(int(k))) mx = std::max(mx, bf16_to_f32(scores.bf16()[k + RING * (r + R * b)]));
+                }
+                const float got_m = st_got.f32()[64 * (0 + 2 * (r + R * b))];
+                const float want_m = mx * 0.0013538030870311432f;
+                if (std::fabs(got_m - want_m) > 1e-5f * std::max(1.f, std::fabs(want_m))) {
+                    return "s16_ring wrong max at cur=" + std::to_string(cur_val);
+                }
+                double sum_p = 0.0;
+                for (size_t k = 0; k < RING; ++k) {
+                    const float p = bf16_to_f32(p_got.bf16()[k + RING * (r + R * b)]);
+                    if (!vis(int(k))) {
+                        if (p != 0.f) return "s16_ring non-zero masked weight at cur=" + std::to_string(cur_val);
+                    } else {
+                        sum_p += p;
+                    }
+                }
+                const float got_s = st_got.f32()[64 * (1 + 2 * (r + R * b))];
+                if (std::fabs(got_s - float(sum_p)) > 1e-4f * std::max(1.f, float(sum_p))) {
+                    return "s16_ring wrong sum at cur=" + std::to_string(cur_val);
+                }
+            }
+        }
+    }
+
+    // 3) attn128_combine_vp & attn128_combine_vp_acc (+ trailing empty-page bit-identity!)
+    {
+        constexpr size_t R = 16, G = 2, P1 = 3, P2 = 2, P = P1 + P2;
+        Buf part_all(DATA_F32, {256, R, G * P}), st_all(DATA_F32, {64, 2, R, G * P});
+        Buf ao_direct(DATA_F32, {128, R, G});
+        for (size_t i = 0; i < part_all.count(); ++i) part_all.f32()[i] = val_dist(rng);
+        for (size_t ch = 0; ch < P; ++ch) for (size_t g = 0; g < G; ++g) for (size_t r = 0; r < R; ++r) {
+            const float m = val_dist(rng);
+            const float s = 1.0f + std::fabs(val_dist(rng));
+            for (size_t l = 0; l < 64; ++l) {
+                st_all.f32()[l + 64 * (0 + 2 * (r + R * (ch * G + g)))] = m;
+                st_all.f32()[l + 64 * (1 + 2 * (r + R * (ch * G + g)))] = s;
+            }
+        }
+        std::string e = simulate(g, "attn128_combine_vp", {&part_all, &st_all}, {&ao_direct}, {uint32_t(P)}, nullptr, false, R, G);
+        if (!e.empty()) return "combine_vp: " + e;
+
+        // Split into 2 online passes (P1 then P2) + final attn128_combinex(nch=1)
+        Buf part1(DATA_F32, {256, R, G * P1}), st1(DATA_F32, {64, 2, R, G * P1});
+        Buf part2(DATA_F32, {256, R, G * P2}), st2(DATA_F32, {64, 2, R, G * P2});
+        std::memcpy(part1.bytes.data(), part_all.bytes.data(), part1.bytes.size());
+        std::memcpy(part2.bytes.data(), part_all.bytes.data() + part1.bytes.size(), part2.bytes.size());
+        std::memcpy(st1.bytes.data(), st_all.bytes.data(), st1.bytes.size());
+        std::memcpy(st2.bytes.data(), st_all.bytes.data() + st1.bytes.size(), st2.bytes.size());
+        Buf ao_acc(DATA_F32, {128, R, G}), st_acc(DATA_F32, {64, 2, R, G});
+        e = simulate(g, "attn128_combine_vp_acc", {&part1, &st1}, {&ao_acc, &st_acc}, {uint32_t(P1), 1}, nullptr, false, R, G);
+        if (!e.empty()) return "combine_vp_acc pass0: " + e;
+        e = simulate(g, "attn128_combine_vp_acc", {&part2, &st2}, {&ao_acc, &st_acc}, {uint32_t(P2), 0}, nullptr, false, R, G);
+        if (!e.empty()) return "combine_vp_acc pass1: " + e;
+        // Also check trailing empty page keeps ao_acc / st_acc BIT-IDENTICAL!
+        Buf ao_acc_before = ao_acc, st_acc_before = st_acc;
+        Buf part_empty(DATA_F32, {256, R, G}), st_empty(DATA_F32, {64, 2, R, G});
+        std::fill(part_empty.f32(), part_empty.f32() + part_empty.count(), 0.f);
+        for (size_t b = 0; b < G; ++b) for (size_t r = 0; r < R; ++r) for (size_t l = 0; l < 64; ++l) {
+            st_empty.f32()[l + 64 * (0 + 2 * (r + R * b))] = -1e30f;
+            st_empty.f32()[l + 64 * (1 + 2 * (r + R * b))] = 0.f;
+        }
+        e = simulate(g, "attn128_combine_vp_acc", {&part_empty, &st_empty}, {&ao_acc, &st_acc}, {1, 0}, nullptr, false, R, G);
+        if (!e.empty()) return "combine_vp_acc empty: " + e;
+        if (ao_acc.bytes != ao_acc_before.bytes || st_acc.bytes != st_acc_before.bytes) {
+            return "combine_vp_acc trailing empty chunk altered accumulator!";
+        }
+        Buf ao_acc_out(DATA_F32, {128, R, G});
+        e = simulate(g, "attn128_combinex", {&ao_acc, &st_acc}, {&ao_acc_out}, {1}, nullptr, false, R, G);
+        if (!e.empty()) return "combinex finish: " + e;
+        float worst = 0.f;
+        for (size_t i = 0; i < ao_direct.count(); ++i) {
+            worst = std::max(worst, std::fabs(ao_direct.f32()[i] - ao_acc_out.f32()[i]) / std::max(1.f, std::fabs(ao_direct.f32()[i])));
+        }
+        if (!(worst < 2e-6f)) return "combine_vp_acc mismatch vs direct: " + std::to_string(worst);
+    }
+
+    // 4) mg_attn_prep_vp: verify sequential paired V write matches mg_attn_prep Q/K/V
+    {
+        constexpr size_t T = 16, RING = 256;
+        Buf q(DATA_BF16, {4096, T}), kv(DATA_BF16, {512, T}), cursor(DATA_I32, {1});
+        Buf rc(DATA_BF16, {128, 512}), rs(DATA_BF16, {128, 512});
+        for (size_t i = 0; i < q.count(); ++i) q.bf16()[i] = f32_to_bf16(val_dist(rng));
+        for (size_t i = 0; i < kv.count(); ++i) kv.bf16()[i] = f32_to_bf16(val_dist(rng));
+        for (size_t i = 0; i < rc.count(); ++i) { rc.bf16()[i] = f32_to_bf16(1.f); rs.bf16()[i] = f32_to_bf16(0.f); }
+        reinterpret_cast<int32_t*>(cursor.bytes.data())[0] = 250; // wraps ring=256!
+        Buf qo1(DATA_BF16, {128, 16 * T, 2}), kc1(DATA_BF16, {128, RING, 2}), vc1(DATA_BF16, {128, RING, 2});
+        Buf qo2(DATA_BF16, {128, 16 * T, 2}), kc2(DATA_BF16, {128, RING, 2}), vc2(DATA_BF16, {256, RING, 1});
+        const uint32_t eps = 0x3727c5ac, qks = 0x3f800000;
+        std::string e = simulate(g, "mg_attn_prep", {&q, &kv, &cursor, &rc, &rs}, {&qo1, &kc1, &vc1}, {uint32_t(T), eps, qks, 1, uint32_t(RING)}, nullptr, false, T);
+        if (!e.empty()) return "mg_attn_prep ref: " + e;
+        e = simulate(g, "mg_attn_prep_vp", {&q, &kv, &cursor, &rc, &rs}, {&qo2, &kc2, &vc2}, {uint32_t(T), eps, qks, 1, uint32_t(RING)}, nullptr, false, T);
+        if (!e.empty()) return "mg_attn_prep_vp: " + e;
+        if (qo1.bytes != qo2.bytes || kc1.bytes != kc2.bytes) return "mg_attn_prep_vp Q/K mismatch";
+        for (size_t t = 0; t < T; ++t) {
+            const size_t slot = (250 + t) % RING;
+            for (size_t g_i = 0; g_i < 2; ++g_i) for (size_t d = 0; d < 128; ++d) {
+                const uint16_t want = kv.bf16()[256 + g_i * 128 + d + 512 * t];
+                const uint16_t got = vc2.bf16()[g_i * 128 + d + 256 * slot];
+                if (got != want) return "mg_attn_prep_vp V mismatch";
+            }
+        }
+    }
+    return "";
+}
+
 static std::string case_direct_silu(Glue& g) {
     Buf x(DATA_BF16, {65536, 1}), y(DATA_BF16, {65536, 1});
     for (unsigned i = 0; i < x.count(); ++i) x.bf16()[i] = static_cast<uint16_t>(i);
@@ -1199,6 +1352,90 @@ static std::string case_direct_z(Glue& g) {
             if (j % 6144 >= 256 && out.bf16()[j] != 0x5a5a) return "split Z overwrote an adjacent head";
         }
     }
+    return "";
+}
+
+static std::string case_draft_fp8(Glue& g) {
+    auto quant_e4m3 = [](float want) -> uint8_t {
+        unsigned lo = 0, hi = 0x77;
+        while (lo + 1 < hi) {
+            unsigned mid = (lo + hi) / 2;
+            if (e4m3_to_f32(mid) < std::fabs(want)) lo = mid;
+            else hi = mid;
+        }
+        float halfway = (e4m3_to_f32(lo) + e4m3_to_f32(hi)) * 0.5f;
+        unsigned code = std::fabs(want) < halfway || (std::fabs(want) == halfway && !(lo & 1)) ? lo : hi;
+        if (want < 0) code |= 128;
+        return static_cast<uint8_t>(code);
+    };
+    auto fbits = [](float f) -> uint32_t { uint32_t u; memcpy(&u, &f, 4); return u; };
+    std::mt19937 rng(9911);
+    std::uniform_real_distribution<float> dist(-3.0f, 3.0f);
+
+    // 1) mg_rmsnorm_both vs mg_rmsnorm (plain plus1=0 and centered plus1=1)
+    {
+        const uint64_t C = 768, T = 4;
+        const float eps = 1e-5f, cs = 2.0f;
+        Buf x(DATA_BF16, {C, T}), w(DATA_BF16, {C});
+        Buf y_ref(DATA_BF16, {C, T}), y_both(DATA_BF16, {C, T}), y_f8(DATA_F8_143, {C, T});
+        for (size_t i = 0; i < x.count(); ++i) x.bf16()[i] = f32_to_bf16(dist(rng));
+        for (size_t i = 0; i < w.count(); ++i) w.bf16()[i] = f32_to_bf16(dist(rng) * 0.3f);
+        for (uint32_t plus1 : {0u, 1u}) {
+            std::string e = simulate(g, "mg_rmsnorm", {&x, &w}, {&y_ref}, {fbits(eps), plus1}, nullptr, false, T);
+            if (!e.empty()) return "mg_rmsnorm: " + e;
+            e = simulate(g, "mg_rmsnorm_both", {&x, &w}, {&y_both, &y_f8}, {fbits(eps), plus1, fbits(cs)}, nullptr, false, T);
+            if (!e.empty()) return "mg_rmsnorm_both: " + e;
+            if (y_both.bytes != y_ref.bytes) return "mg_rmsnorm_both bf16 differs";
+            for (size_t i = 0; i < y_f8.count(); ++i) {
+                float scaled = round_bf16(bf16_to_f32(y_ref.bf16()[i]) * cs);
+                uint8_t want = quant_e4m3(scaled);
+                if (y_f8.bytes[i] != want && ((y_f8.bytes[i] | want) & 127))
+                    return "mg_rmsnorm_both fp8 mismatch at " + std::to_string(i);
+            }
+        }
+    }
+
+    // 2) df_conv_fp8 vs df_conv
+    {
+        const uint64_t H = 512, T = 4;
+        const uint32_t foff = 0, toff = H / 16;
+        const float cs = 4.0f;
+        Buf x(DATA_BF16, {H, T}), coef(DATA_F32, {H / 4, T}), base(DATA_F32, {H, 2});
+        Buf y_ref(DATA_BF16, {H, T}), y_f8(DATA_F8_143, {H, T});
+        for (size_t i = 0; i < x.count(); ++i) x.bf16()[i] = f32_to_bf16(dist(rng));
+        for (size_t i = 0; i < coef.count(); ++i) coef.f32()[i] = dist(rng) * 0.25f;
+        for (size_t i = 0; i < base.count(); ++i) base.f32()[i] = dist(rng) * 0.5f;
+        std::string e = simulate(g, "df_conv", {&x, &coef, &base}, {&y_ref}, {uint32_t(T), foff, toff}, nullptr, false, H / 128);
+        if (!e.empty()) return "df_conv: " + e;
+        e = simulate(g, "df_conv_fp8", {&x, &coef, &base}, {&y_f8}, {uint32_t(T), foff, toff, fbits(cs)}, nullptr, false, H / 256);
+        if (!e.empty()) return "df_conv_fp8: " + e;
+        for (size_t i = 0; i < y_f8.count(); ++i) {
+            float scaled = round_bf16(bf16_to_f32(y_ref.bf16()[i]) * cs);
+            uint8_t want = quant_e4m3(scaled);
+            if (y_f8.bytes[i] != want && ((y_f8.bytes[i] | want) & 127))
+                return "df_conv_fp8 mismatch at " + std::to_string(i);
+        }
+    }
+
+    // 3) dg_ungroup_fp8 vs dg_ungroup
+    {
+        const uint64_t T = 4;
+        const float cs = 8.0f;
+        Buf ao(DATA_BF16, {128, 4 * T, 8}), out_ref(DATA_BF16, {4096, T}), out_f8(DATA_F8_143, {4096, T});
+        for (size_t i = 0; i < ao.count(); ++i) ao.bf16()[i] = f32_to_bf16(dist(rng));
+        std::string e = simulate(g, "dg_ungroup", {&ao}, {&out_ref}, {uint32_t(T)}, nullptr, false, 32, T);
+        if (!e.empty()) return "dg_ungroup: " + e;
+        e = simulate(g, "dg_ungroup_fp8", {&ao}, {&out_f8}, {uint32_t(T), fbits(cs)}, nullptr, false, 16, T);
+        if (!e.empty()) return "dg_ungroup_fp8: " + e;
+        for (size_t i = 0; i < out_f8.count(); ++i) {
+            float scaled = round_bf16(bf16_to_f32(out_ref.bf16()[i]) * cs);
+            uint8_t want = quant_e4m3(scaled);
+            if (out_f8.bytes[i] != want && ((out_f8.bytes[i] | want) & 127))
+                return "dg_ungroup_fp8 mismatch at " + std::to_string(i);
+        }
+    }
+
+    g_note = "mg_rmsnorm_both, df_conv_fp8, dg_ungroup_fp8 bit-exact vs BF16+RNE";
     return "";
 }
 
@@ -1433,6 +1670,8 @@ static const Case CASES[] = {
     {"mg_logit_softcap", case_mg_logit_softcap},
     {"attn_cols_exp", case_attn_cols_exp},
     {"attn_cols_tail", case_attn_cols_tail},
+    {"attn_vpair", case_attn_vpair},
+    {"draft_fp8", case_draft_fp8},
     {"attn_vnat8", case_attn_vnat8},
     {"attn_softmax16_fp8", case_attn_softmax16_fp8},
     {"ple_gather", case_ple_gather},

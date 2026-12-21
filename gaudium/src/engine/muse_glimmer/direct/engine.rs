@@ -125,11 +125,12 @@ pub(crate) fn plan_report_for(
     draft: bool,
     fp8: bool,
     taps: Option<&DirectPlan>,
+    max_ctx: u32,
 ) -> Reply<(crate::engine::mem_report::MemReport, u64)> {
     let retain = taps.map(super::taps::retain);
     let tap_bytes = super::taps::workspace_bytes(taps)?;
-    let req = super::layout::ModelLayout::required_hbm_bytes_with(draft, fp8, retain);
-    let layout = super::layout::ModelLayout::build_with(PLAN_BASE, req, draft, fp8, retain)
+    let req = super::layout::ModelLayout::required_hbm_bytes_for_ctx(draft, fp8, retain, max_ctx);
+    let layout = super::layout::ModelLayout::build_for_ctx(PLAN_BASE, req, draft, fp8, retain, max_ctx)
         .map_err(|e| e.to_string())?;
     Ok((layout_report(&layout, tap_bytes), req + tap_bytes + SESSION_BYTES))
 }
@@ -485,12 +486,41 @@ fn prefill_plain(
     let pf_rows = super::PREFILL_ROWS as usize;
     let mut pf_pos = 0usize;
     let mut first_tok: Option<u32> = None;
+    let max_kv = resident.layout.max_kv_tokens() as usize;
     while pf_pos < prompt_len {
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        if pf_pos + pf_rows <= MAX_CTX as usize {
-            let chunk = (prompt_len - pf_pos).min(pf_rows);
+        let rem = prompt_len - pf_pos;
+        let pair_has_embeds = embeds.has_any_in(pf_pos as u32, (pf_pos + rem.min(2 * pf_rows)) as u32);
+        if resident.has_prefill_pair()
+            && rem > pf_rows
+            && pf_pos + 2 * pf_rows <= max_kv
+            && !pair_has_embeds
+        {
+            let mut tok_a = [0u32; super::PREFILL_ROWS as usize];
+            tok_a.copy_from_slice(&prompt[pf_pos..pf_pos + pf_rows]);
+            let chunk_b = (rem - pf_rows).min(pf_rows);
+            let mut tok_b = [0u32; super::PREFILL_ROWS as usize];
+            tok_b[..chunk_b].copy_from_slice(&prompt[pf_pos + pf_rows..pf_pos + pf_rows + chunk_b]);
+            let last = pf_pos + pf_rows + chunk_b == prompt_len;
+            resident
+                .prefill_pair_512(&tok_a, &tok_b, pf_pos as u32)
+                .map_err(|e| format!("prefill-pair pos {pf_pos}: {e}"))?;
+            if last {
+                first_tok = Some(
+                    resident
+                        .prefill_readout_row_b(
+                            chunk_b - 1,
+                            pick,
+                            (pf_pos + pf_rows + chunk_b - 1) as u32,
+                        )
+                        .map_err(|e| format!("prefill-pair readout: {e}"))?,
+                );
+            }
+            pf_pos += pf_rows + chunk_b;
+        } else if pf_pos + pf_rows <= max_kv {
+            let chunk = rem.min(pf_rows);
             let mut tokens = [0u32; super::PREFILL_ROWS as usize];
             tokens[..chunk].copy_from_slice(&prompt[pf_pos..pf_pos + chunk]);
             let last = pf_pos + chunk == prompt_len;
@@ -789,10 +819,17 @@ fn serve_block(
             req.stop.store(true, Ordering::Relaxed);
         }
     };
+    let mut prompt_history: Vec<i32> = req.prompt.iter().map(|&t| t as i32).collect();
+    for &p in &embeds.positions {
+        if let Some(slot) = prompt_history.get_mut(p as usize) {
+            *slot = -1;
+        }
+    }
     let plan = fusion::Plan {
         source,
         pace,
         prompt_len,
+        prompt_history: Some(&prompt_history),
         first,
         max_new: req.max_new,
         stops,
@@ -846,7 +883,13 @@ fn owner_loop(
     let plan = super::taps::plan(load.max_ctx, load.probes.as_deref(), load.nic.is_some())?;
     let tapped_load = plan.is_some();
     let tap_bytes = super::taps::workspace_bytes(plan.as_ref())?;
-    let (planned, planned_total) = plan_report_for(load.mode.has_drafter(), load.fp8.is_some(), plan.as_ref())?;
+    let max_ctx_u32 = load.max_ctx.min(u64::from(MAX_CTX)) as u32;
+    let (planned, planned_total) = plan_report_for(
+        load.mode.has_drafter(),
+        load.fp8.is_some(),
+        plan.as_ref(),
+        max_ctx_u32,
+    )?;
     let draft_scale = match (&load.draft_dir, load.mode.has_drafter()) {
         (Some(dir), true) => {
             let s = super::spec::read_draft_logit_scale(dir)
@@ -865,6 +908,7 @@ fn owner_loop(
         &load.kernels_dir,
         &load.h6,
         &load.spec,
+        max_ctx_u32,
         load.mode.has_block() || load.calib.is_some(),
         load.mode.has_drafter(),
         load.calib.is_some(),
@@ -937,10 +981,11 @@ fn owner_loop(
                 continue;
             }
         };
-        if prompt_len == 0 || prompt_len + req.max_new > MAX_CTX as usize {
-            let _ = req.reply.send(Ok(Event::Rejected(
-                "prompt + max_new exceeds 1048576 context".into(),
-            )));
+        if prompt_len == 0 || prompt_len + req.max_new > resident.layout.max_kv_tokens() as usize {
+            let _ = req.reply.send(Ok(Event::Rejected(format!(
+                "prompt + max_new exceeds {} context",
+                resident.layout.max_kv_tokens()
+            ))));
             continue;
         }
         if let Some(cal) = &load.calib {
@@ -1040,14 +1085,14 @@ fn owner_loop(
     Ok(())
 }
 
-fn serving_bytes_mode(draft: bool, fp8: bool) -> u64 {
-    super::layout::ModelLayout::required_hbm_bytes_mode(draft, fp8) + SESSION_BYTES
+fn serving_bytes_mode(draft: bool, fp8: bool, max_ctx: u32) -> u64 {
+    super::layout::ModelLayout::required_hbm_bytes_for_ctx(draft, fp8, None, max_ctx) + SESSION_BYTES
 }
 
 /// HBM bytes a served Muse Glimmer Direct owner reserves (layout + session headroom)
-/// without a drafter or taps, with BF16 weights.
+/// without a drafter or taps, with BF16 weights at full 1M context.
 pub fn serving_bytes() -> u64 {
-    serving_bytes_mode(false, false)
+    serving_bytes_mode(false, false, MAX_CTX)
 }
 
 /// HBM bytes the owner `cfg` describes reserves: the DFlash2 assistant drafter
@@ -1066,7 +1111,12 @@ pub fn serving_bytes_for(cfg: &EngineConfig, profile: bool) -> Reply<u64> {
         );
     }
     let taps = tap_plan(cfg, profile)?;
-    Ok(plan_report_for(mode.has_drafter(), fp8, taps.as_ref())?.1)
+    Ok(plan_report_for(
+        mode.has_drafter(),
+        fp8,
+        taps.as_ref(),
+        cfg.max_ctx.min(u64::from(MAX_CTX)) as u32,
+    )?.1)
 }
 
 /// Load the engine `cfg` describes: plain (`cfg.spec` unset), with the block
@@ -1551,14 +1601,20 @@ mod tests {
 
     #[test]
     fn serving_bytes_and_plans_account_for_the_drafter_only() {
+        let mut base_cfg = cfg(1, None);
+        base_cfg.max_ctx = u64::from(MAX_CTX);
         let plain = serving_bytes();
-        assert_eq!(serving_bytes_for(&cfg(1, None), false), Ok(plain));
+        assert_eq!(serving_bytes_for(&base_cfg, false), Ok(plain));
+        // Context-sized KV saves ~9.75 GiB at 262K compared to full 1M context.
+        let mut ctx256k = cfg(1, None);
+        ctx256k.max_ctx = 262_144;
+        let bytes_256k = serving_bytes_for(&ctx256k, false).unwrap();
+        assert!(bytes_256k + (9 << 30) < plain, "{bytes_256k} vs {plain}");
         // A seed reuses the block scratch every layout already holds.
-        assert_eq!(
-            serving_bytes_for(&cfg(1, spec(SpecMethod::DFusion, &[15])), false),
-            Ok(plain)
-        );
-        let with_draft = serving_bytes_for(&cfg(
+        let mut seed_cfg = cfg(1, spec(SpecMethod::DFusion, &[15]));
+        seed_cfg.max_ctx = u64::from(MAX_CTX);
+        assert_eq!(serving_bytes_for(&seed_cfg, false), Ok(plain));
+        let mut draft_cfg = cfg(
             1,
             spec(
                 SpecMethod::DFlash2 {
@@ -1566,24 +1622,26 @@ mod tests {
                 },
                 &[15],
             ),
-        ), false)
-        .unwrap();
+        );
+        draft_cfg.max_ctx = u64::from(MAX_CTX);
+        let with_draft = serving_bytes_for(&draft_cfg, false).unwrap();
         assert!(with_draft > plain + (4 << 30), "{with_draft} vs {plain}");
         assert!(with_draft < 96 << 30);
         for draft in [false, true] {
             for fp8 in [false, true] {
-                let (report, total) = plan_report_for(draft, fp8, None).unwrap();
+                let (report, total) = plan_report_for(draft, fp8, None, MAX_CTX).unwrap();
                 assert_eq!(report.total_bytes(), total);
-                assert_eq!(total, serving_bytes_mode(draft, fp8));
+                assert_eq!(total, serving_bytes_mode(draft, fp8, MAX_CTX));
                 let [_, _, _, scratch, reserve] = report.totals();
                 assert!(scratch > 0 && reserve >= SESSION_BYTES);
             }
         }
-        let (plain_plan, _) = plan_report_for(false, false, None).unwrap();
-        let (draft_plan, _) = plan_report_for(true, false, None).unwrap();
+        let (plain_plan, _) = plan_report_for(false, false, None, MAX_CTX).unwrap();
+        let (draft_plan, _) = plan_report_for(true, false, None, MAX_CTX).unwrap();
         assert!(draft_plan.total_bytes() > plain_plan.total_bytes() + (4 << 30));
         // FP8 dense projections free about 23 GiB (25 GB) of HBM.
         let mut c = cfg(1, None);
+        c.max_ctx = u64::from(MAX_CTX);
         c.precision = WeightPrecision::Fp8;
         let fp8 = serving_bytes_for(&c, false).unwrap();
         assert!(fp8 + (23 << 30) < plain, "{fp8} vs {plain}");
@@ -1615,10 +1673,10 @@ mod tests {
     fn tapped_plans_itemise_the_kept_planes_and_the_reader_workspace() {
         let model = super::super::taps::model;
         for (draft, fp8) in [(false, false), (true, false), (false, true), (true, true)] {
-            let (plain, plain_total) = plan_report_for(draft, fp8, None).unwrap();
+            let (plain, plain_total) = plan_report_for(draft, fp8, None, 262_144).unwrap();
             for (radar, hidden) in [(true, true), (true, false), (false, true), (false, false)] {
                 let plan = DirectPlan::planned(model(), 262_144, radar, hidden, true).unwrap();
-                let (report, total) = plan_report_for(draft, fp8, Some(&plan)).unwrap();
+                let (report, total) = plan_report_for(draft, fp8, Some(&plan), 262_144).unwrap();
                 assert!(report.matches_plan(total));
                 let work = super::super::taps::workspace_bytes(Some(&plan)).unwrap();
                 assert_eq!(work == 0, !radar && !hidden);
