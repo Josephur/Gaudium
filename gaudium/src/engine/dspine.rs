@@ -289,7 +289,8 @@ const TOPK: u64 = 16;
 /// Vocabulary chunks of the two-stage top-16 kernels.
 const TOPK_CH: u64 = 32;
 /// Rows the RoPE tables carry past the context so a block starting near its end stays in range.
-pub const ROPE_PAD: u64 = 256;
+pub use super::draft_context::ROPE_PAD;
+use super::draft_context::{rope_tables, write_slots, context_inputs};
 
 /// The checkpoint contract read from `<draft dir>/config.json`.
 #[derive(Debug, Clone, PartialEq)]
@@ -1150,33 +1151,10 @@ pub fn append_ctx_pass_slots(
             format!("{}ctx_{lp}v", slots[j].pfx)
         });
         let rows = dc.ctx_rows(lmax);
-        for (j, s) in slots.iter().enumerate() {
-            let pfx = &s.pfx;
-            let kcache = gb.get_or_add_persistent_tensor(
-                format!("{pfx}{lp}kcache"),
-                SynDataType::Bf16,
-                &[D_DH, rows, D_NKV],
-            );
-            let vcache = gb.get_or_add_persistent_tensor(
-                format!("{pfx}{lp}vcache"),
-                SynDataType::Bf16,
-                &[D_DH, rows, D_NKV],
-            );
-            // the context write fills the rows at the cursor; the earlier rows are context
-            gb.mark_kept(kcache);
-            gb.mark_kept(vcache);
-            gb.add_node(
-                if dc.ring > 0 {
-                    "gaudium_ds_ctxr"
-                } else {
-                    "gaudium_df_ctx"
-                },
-                format!("{pfx}ctx_{lp}kv"),
-                &[kcs[j], vcs[j], kn_w, rope_c, rope_s, s.cursor, depth, s.fix],
-                &[kcache, vcache],
-                &[],
-            );
-        }
+        write_slots(
+            gb, slots, &lp, &kcs, &vcs, kn_w, rope_c, rope_s, depth, rows,
+            D_NKV, D_DH, dc.ring > 0,
+        );
     }
 }
 
@@ -1794,14 +1772,6 @@ pub(super) fn append_dv_map(
     out
 }
 
-fn rope_tables(gb: &mut GraphBuilder, lmax: u64) -> (TensorId, TensorId) {
-    let n = lmax + ROPE_PAD;
-    (
-        gb.get_or_add_persistent_tensor("rope128_c", SynDataType::Float, &[128, n]),
-        gb.get_or_add_persistent_tensor("rope128_s", SynDataType::Float, &[128, n]),
-    )
-}
-
 /// The drafter section of a step recipe, after the accept: context update for the `t` verified
 /// rows, the next block anchored on the bonus token at `cursor_out`, and the next step's ids.
 #[allow(clippy::too_many_arguments)]
@@ -2050,21 +2020,12 @@ pub fn build_ctx_graph(
     lmax: u64,
     elf_hashes: &[(String, String)],
 ) -> GraphBuilder {
-    let mut gb = GraphBuilder::new(format!("g_spec_dsctx_T{t}"));
-    for (k, h) in elf_hashes {
-        gb.record_kernel_elf_hash(k, h);
-    }
-    let hs: Vec<TensorId> = (0..dc.taps.len())
-        .map(|i| {
-            gb.add_persistent_tensor(format!("df_tap{i}"), SynDataType::Bf16, &[spec.hidden, t])
-        })
-        .collect();
-    let cursor = gb.add_persistent_tensor("ctx_cursor", SynDataType::Int32, &[1]);
-    let depth = gb.get_or_add_persistent_tensor("sp_depth", SynDataType::Int32, &[t]);
-    let nofix = gb.get_or_add_persistent_tensor("df_nofix", SynDataType::Int32, &[2]);
-    let (rc, rs) = rope_tables(&mut gb, lmax);
-    append_ctx_pass(&mut gb, dc, &hs, t, cursor, depth, nofix, rc, rs, lmax);
-    gb
+    context_inputs(
+        format!("g_spec_dsctx_T{t}"), spec.hidden, dc.taps.len(), t, lmax, elf_hashes,
+        |gb, hs, cursor, depth, nofix, rc, rs| {
+            append_ctx_pass(gb, dc, hs, t, cursor, depth, nofix, rc, rs, lmax);
+        },
+    )
 }
 
 /// The first draft block after the prefill (anchor = the prefill's token at position `P`).

@@ -38,6 +38,8 @@ use crate::tree::{choose_shape, make_shape, TreeCost, TreeShape, TreeStats};
 
 #[path = "spec_dfusion.rs"]
 mod dfusion_wave;
+#[path = "draft_context.rs"]
+mod draft_context;
 #[path = "dflash2.rs"]
 pub mod dflash2;
 #[path = "dspine.rs"]

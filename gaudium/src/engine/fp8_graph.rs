@@ -55,6 +55,53 @@ pub enum WeightPrecision {
     HybridMoeFp8,
 }
 
+/// Validate every precision input before a fixed-format loader builds its
+/// plan. A BF16 checkpoint may still have an explicit FP8 conversion request.
+/// TODO(rusty-bends-overhaul): no requested precision is lost at a worker boundary.
+pub(crate) fn require_bf16(cfg: &super::EngineConfig, route: &str) -> Result<(), String> {
+    use crate::verified::KvDtype;
+    use super::lm_head::LmHeadPrecision;
+    let setting = if !matches!(cfg.precision, WeightPrecision::Bf16 | WeightPrecision::Auto) {
+        "--precision"
+    } else if cfg.fp8_act.is_some() || cfg.fp8_cache.is_some() || cfg.fp8_calibrate {
+        "FP8 activation scales, cache or calibration"
+    } else if cfg.kv_dtype != KvDtype::KvBf16 || cfg.kv_calibrate || cfg.kv_scales.is_some() {
+        "compressed KV or KV calibration"
+    } else if cfg.lm_head != LmHeadPrecision::Bf16 {
+        "--lm-head"
+    } else {
+        return Ok(());
+    };
+    Err(format!("{route} only implements BF16 and cannot honor {setting}"))
+}
+
+#[test]
+fn fixed_precision_loaders_refuse_each_unconsumed_setting() {
+    let cfg = || super::EngineConfig::new("model".into(), "kernels".into());
+    for precision in [WeightPrecision::Auto, WeightPrecision::Bf16] {
+        let mut c = cfg();
+        c.precision = precision;
+        require_bf16(&c, "fixed").unwrap();
+    }
+    for change in [
+        (|c: &mut super::EngineConfig| c.precision = WeightPrecision::Fp8) as fn(&mut super::EngineConfig),
+        |c| c.precision = WeightPrecision::HybridMoeFp8,
+        |c| c.fp8_act = Some("table".into()),
+        |c| c.fp8_cache = Some("cache".into()),
+        |c| c.fp8_calibrate = true,
+        |c| c.kv_dtype = crate::verified::KvDtype::KvFp8,
+        |c| c.kv_dtype = crate::verified::KvDtype::KvK8v4,
+        |c| c.kv_scales = Some("scales".into()),
+        |c| c.kv_calibrate = true,
+        |c| c.lm_head = super::lm_head::LmHeadPrecision::Fp8,
+        |c| c.lm_head = super::lm_head::LmHeadPrecision::Fp8Amax,
+    ] {
+        let mut c = cfg();
+        change(&mut c);
+        assert!(require_bf16(&c, "fixed").unwrap_err().contains("fixed"));
+    }
+}
+
 impl WeightPrecision {
     pub fn parse(s: &str) -> Option<Self> {
         match s {

@@ -5912,22 +5912,7 @@ impl Qwen3Engine {
     }
 }
 
-pub(crate) fn select_exact_bindings(
-    recipe: &CompiledRecipe,
-    pool: &BTreeMap<String, u64>,
-) -> Result<BTreeMap<String, u64>, String> {
-    let mut exact = BTreeMap::new();
-    for t in recipe.tensors() {
-        let &addr = pool.get(&t.name).ok_or_else(|| {
-            format!(
-                "recipe {} requires persistent tensor '{}' which has no allocated HBM buffer",
-                recipe.name, t.name
-            )
-        })?;
-        exact.insert(t.name.clone(), addr);
-    }
-    Ok(exact)
-}
+pub(crate) use super::graph_shared::select_exact_bindings;
 
 /// Host-only itemised device-memory report and verified plan total of a Qwen3 / Qwen3.5 / Qwen3.8
 /// configuration (without opening the card).

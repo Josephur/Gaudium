@@ -908,7 +908,7 @@ impl AppState {
             m.max_ctx,
             facts.vision,
             facts.drafter.is_some(),
-            crate::engine::has_logprob_readout(m.spec.family, m.lanes),
+            self.host_readout(res_idx),
             jq(readout::precision_word(&facts)),
             jq(&greedy),
             jq(&sampled),
@@ -1236,6 +1236,19 @@ impl AppState {
         }
         out.push('}');
         out
+    }
+
+    // A checkpoint may have a graph alias and a Direct batch alias. Only
+    // advertise host-side controls when the selected worker returns rows.
+    fn host_readout(&self, idx: usize) -> bool {
+        let m = &self.models[idx];
+        if m.is_embedding {
+            return false;
+        }
+        if let Some(readout) = self.comparison.as_ref().and_then(|c| c.host_readout(&m.id)) {
+            return readout;
+        }
+        crate::engine::has_logprob_readout(m.spec.family, m.lanes)
     }
 
     fn is_direct(&self, idx: usize) -> bool {
@@ -3150,6 +3163,11 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
             );
         }
         let (is_embedding, embed_batch, pooling) = embed_settings_of(&cfg, &entry.id, &spec)?;
+        if is_embedding {
+            let (plan, _) = engine_config_of(&cfg, &entry.id, &entry.dir, max_ctx);
+            crate::engine::fp8_graph::require_bf16(&plan, "embedding")
+                .map_err(|e| format!("model '{}': {e}", entry.id))?;
+        }
         let lanes = lanes_of(&cfg, &entry.id, &spec);
         let switch_hold = switch_hold_of(&cfg, &entry.id);
         if !switch_hold.is_zero() {
@@ -6423,7 +6441,7 @@ fn run_prompt(
     let penalised = crate::verified::gram_host_pick(penalties.active(), structured_req.is_some());
     if !crate::verified::pen_path_allowed(
         penalised,
-        crate::engine::applies_penalties(m.spec.family, m.lanes),
+        state.host_readout(idx) && crate::engine::applies_penalties(m.spec.family, m.lanes),
     ) {
         let what = match (penalties.active(), &structured_req) {
             (_, Some(r)) if !penalties.active() => r.label.clone(),
@@ -6477,7 +6495,7 @@ fn run_prompt(
     };
     // (the `top_logprobs` count; each generation gets a tap of its own below, `taps`)
     let lp_top = match lp_asked {
-        Ok(Some(_)) if !crate::engine::has_logprob_readout(m.spec.family, m.lanes) => {
+        Ok(Some(_)) if !state.host_readout(idx) => {
             api.error(
                 stream,
                 400,

@@ -663,6 +663,55 @@ pub(super) fn build_embed_nodes(
     }])
 }
 
+fn push_t1_attention_inputs(
+    b: &DagBinder<'_>,
+    bound: &Bound<'_>,
+    slots: Slots,
+    texts: &Texts,
+    layout: &ModelLayout,
+    layer: usize,
+    prep: Slot,
+    query: Span,
+    mut push: impl FnMut(Operation, Vec<usize>) -> usize,
+) -> Result<(usize, usize)> {
+    let ls = &layout.layers[layer];
+    let f8 = fp8_ctx(slots, layout, |l| l.t1);
+    let fp8 = f8.is_some();
+    let sc = &layout.scratch;
+    let (inp, _, _) = sc.layer_io(layer);
+
+    let n_in_norm = {
+        let args = scaled_op(b, bound, texts, slots.rmsnorm_layer, f8.map(|f| f.0.norm_in), [inp, ls.in_norm], ls.scale, f8_in(f8, |a| a.nrm_a, sc.nrm_a))?;
+        push(args, vec![])
+    };
+    let n_q = {
+        let ops = Dense::proj(fp8, 1, HIDDEN, Q_DIM).products([f8_in(f8, |a| a.nrm_a, sc.nrm_a), ls.q_proj, sc.q_buf])?;
+        push(ops.into_iter().next().unwrap(), vec![n_in_norm])
+    };
+    let n_kv = {
+        let ops = Dense::proj(fp8, 1, HIDDEN, 512).products([f8_in(f8, |a| a.nrm_a, sc.nrm_a), ls.kv_proj, sc.kv_buf])?;
+        push(ops.into_iter().next().unwrap(), vec![n_in_norm])
+    };
+    let n_gate = {
+        let ops = Dense::proj(fp8, 1, HIDDEN, Q_DIM).products([f8_in(f8, |a| a.nrm_a, sc.nrm_a), ls.gate_proj, sc.gate_buf])?;
+        push(ops.into_iter().next().unwrap(), vec![n_in_norm])
+    };
+    let n_prep = {
+        let args = texts.programs[prep].args(&[
+            sc.q_buf,
+            sc.kv_buf,
+            sc.cursor,
+            layout.rope_cos,
+            layout.rope_sin,
+            query,
+            ls.k_cache,
+            ls.v_cache,
+        ])?;
+        push(Operation::Tpc(bound.launch(b, prep, &args)?), vec![n_q, n_kv])
+    };
+    Ok((n_gate, n_prep))
+}
+
 fn build_t1_swa_nodes(
     b: &DagBinder<'_>,
     bound: &Bound<'_>,
@@ -684,35 +733,9 @@ fn build_t1_swa_nodes(
         id
     };
 
-    let n_in_norm = {
-        let args = scaled_op(b, bound, texts, slots.rmsnorm_layer, f8.map(|f| f.0.norm_in), [inp, ls.in_norm], ls.scale, f8_in(f8, |a| a.nrm_a, sc.nrm_a))?;
-        push(args, vec![])
-    };
-    let n_q = {
-        let ops = Dense::proj(fp8, 1, HIDDEN, Q_DIM).products([f8_in(f8, |a| a.nrm_a, sc.nrm_a), ls.q_proj, sc.q_buf])?;
-        push(ops.into_iter().next().unwrap(), vec![n_in_norm])
-    };
-    let n_kv = {
-        let ops = Dense::proj(fp8, 1, HIDDEN, 512).products([f8_in(f8, |a| a.nrm_a, sc.nrm_a), ls.kv_proj, sc.kv_buf])?;
-        push(ops.into_iter().next().unwrap(), vec![n_in_norm])
-    };
-    let n_gate = {
-        let ops = Dense::proj(fp8, 1, HIDDEN, Q_DIM).products([f8_in(f8, |a| a.nrm_a, sc.nrm_a), ls.gate_proj, sc.gate_buf])?;
-        push(ops.into_iter().next().unwrap(), vec![n_in_norm])
-    };
-    let n_prep = {
-        let args = texts.programs[slots.attn_prep_rope].args(&[
-            sc.q_buf,
-            sc.kv_buf,
-            sc.cursor,
-            layout.rope_cos,
-            layout.rope_sin,
-            sc.q_grouped,
-            ls.k_cache,
-            ls.v_cache,
-        ])?;
-        push(Operation::Tpc(bound.launch(b, slots.attn_prep_rope, &args)?), vec![n_q, n_kv])
-    };
+    let (n_gate, n_prep) = push_t1_attention_inputs(
+        b, bound, slots, texts, layout, layer, slots.attn_prep_rope, sc.q_grouped, &mut push,
+    )?;
     let qk_ops =
         Dense::attn_scores(16, SWA_RING).products([sc.q_grouped, ls.k_cache, sc.scores_swa])?;
     let mut n_qk = Vec::with_capacity(qk_ops.len());
@@ -791,48 +814,16 @@ fn build_t1_full_pre_nodes(
     layout: &ModelLayout,
     layer: usize,
 ) -> Result<Vec<Node>> {
-    let ls = &layout.layers[layer];
-    let f8 = fp8_ctx(slots, layout, |l| l.t1);
-    let fp8 = f8.is_some();
-    let sc = &layout.scratch;
-    let (inp, _, _) = sc.layer_io(layer);
-
     let mut nodes: Vec<Node> = Vec::with_capacity(6);
-    let mut push = |op: Operation, after: Vec<usize>| -> usize {
+    let push = |op: Operation, after: Vec<usize>| -> usize {
         let id = nodes.len();
         nodes.push(Node { op, after });
         id
     };
 
-    let n_in_norm = {
-        let args = scaled_op(b, bound, texts, slots.rmsnorm_layer, f8.map(|f| f.0.norm_in), [inp, ls.in_norm], ls.scale, f8_in(f8, |a| a.nrm_a, sc.nrm_a))?;
-        push(args, vec![])
-    };
-    let n_q = {
-        let ops = Dense::proj(fp8, 1, HIDDEN, Q_DIM).products([f8_in(f8, |a| a.nrm_a, sc.nrm_a), ls.q_proj, sc.q_buf])?;
-        push(ops.into_iter().next().unwrap(), vec![n_in_norm])
-    };
-    let n_kv = {
-        let ops = Dense::proj(fp8, 1, HIDDEN, 512).products([f8_in(f8, |a| a.nrm_a, sc.nrm_a), ls.kv_proj, sc.kv_buf])?;
-        push(ops.into_iter().next().unwrap(), vec![n_in_norm])
-    };
-    let _n_gate = {
-        let ops = Dense::proj(fp8, 1, HIDDEN, Q_DIM).products([f8_in(f8, |a| a.nrm_a, sc.nrm_a), ls.gate_proj, sc.gate_buf])?;
-        push(ops.into_iter().next().unwrap(), vec![n_in_norm])
-    };
-    let _n_prep = {
-        let args = texts.programs[slots.attn_prep_nope].args(&[
-            sc.q_buf,
-            sc.kv_buf,
-            sc.cursor,
-            layout.rope_cos,
-            layout.rope_sin,
-            sc.query(layer),
-            ls.k_cache,
-            ls.v_cache,
-        ])?;
-        push(Operation::Tpc(bound.launch(b, slots.attn_prep_nope, &args)?), vec![n_q, n_kv])
-    };
+    push_t1_attention_inputs(
+        b, bound, slots, texts, layout, layer, slots.attn_prep_nope, layout.scratch.query(layer), push,
+    )?;
     Ok(nodes)
 }
 

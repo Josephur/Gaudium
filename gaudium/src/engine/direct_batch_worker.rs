@@ -1,0 +1,1033 @@
+//! Shared subprocess proxy and worker loop for Direct-SCAL multi-lane batch servers.
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+
+use crate::{
+    engine::{
+        direct_owner, mem_report::MemReport, EngineConfig, FeedHead, GenEngine, GenParams,
+        GenReport, LaneDone, LaneFeed, LaneJob, LaneOut, LaneSteps, LaneView,
+    },
+    model_spec::ModelSpec,
+};
+use std::{
+    fs::File,
+    io,
+    os::unix::{
+        io::{FromRawFd, OwnedFd},
+        net::UnixStream,
+    },
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
+
+pub(crate) type Reply<T> = Result<T, String>;
+type Teardown = Arc<Mutex<Option<String>>>;
+
+const READY: u8 = 2;
+const GENERATE: u8 = 3;
+const TOKEN: u8 = 4;
+const DONE: u8 = 5;
+const ERROR: u8 = 6;
+const CLOSE: u8 = 7;
+const LANE_SESSION_START: u8 = 9;
+const LANE_STEP: u8 = 10;
+const LANE_STEP_RESULT: u8 = 11;
+const LANE_SESSION_END: u8 = 12;
+const H6_PATH: &str = "/proc/self/fd/1";
+
+/// Static identity and launch contract for one Direct-SCAL batch worker family.
+#[derive(Clone, Copy)]
+pub(crate) struct WorkerProfile {
+    /// Distinct wire protocol version magic checked during the open/ready handshake.
+    pub version: u64,
+    /// Worker CLI flag passed to `/proc/self/exe` (e.g. `"--q3-direct-batch-worker"`).
+    pub worker_arg: &'static str,
+    /// Long human-readable label used in plan, spawn, readiness, and link diagnostics.
+    pub long_name: &'static str,
+    /// Short family label used in session and child-side diagnostics.
+    pub short_name: &'static str,
+    /// Whether to apply `direct_owner::stock_environment` before `direct_owner::configure`.
+    pub stock_environment: bool,
+    pub predicted_position: bool,
+}
+
+/// One lane admission decoded from the wire and handed to a model's batch server.
+pub struct BatchLaneAdmit {
+    pub lane: usize,
+    pub prompt: Vec<i32>,
+    pub params: GenParams,
+}
+
+/// Tokens emitted and lanes completed by a single `step_lanes` call.
+pub struct BatchLaneStepResult {
+    pub tokens: Vec<(usize, i32)>,
+    pub dones: Vec<(usize, GenReport)>,
+}
+
+/// Model-specific batch server operations executed inside the worker subprocess.
+pub(crate) trait BatchLaneServer: Sized {
+    fn open_with_parent(
+        cfg: &EngineConfig,
+        h6: &Path,
+        lanes: u32,
+        parent: Option<u32>,
+    ) -> Reply<Self>;
+    fn hbm_bytes(&self) -> [u64; 5];
+    fn clear_all(&mut self);
+    fn step_lanes(
+        &mut self,
+        admits: Vec<BatchLaneAdmit>,
+        cancels: &[usize],
+        host: HostRows<'_>,
+    ) -> Reply<BatchLaneStepResult>;
+    fn close(self) -> Reply<()>;
+}
+
+use super::direct_batch_pick::{Control, HostRows, ROW};
+use super::direct_wire::{bad, Link};
+const HOST_GENERATE: u8 = 13;
+const HOST_STEP: u8 = 14;
+
+struct Proxy {
+    profile: WorkerProfile,
+    link: Link,
+    child: Child,
+    spec: ModelSpec,
+    max_ctx: u64,
+    lanes: usize,
+    ledger: [u64; 5],
+    teardown: Teardown,
+    broken: bool,
+}
+
+pub(crate) fn start_with_grant<F>(
+    profile: WorkerProfile,
+    cfg: &EngineConfig,
+    h6: &Path,
+    grant: direct_owner::Grant<'_>,
+    plan_fn: F,
+) -> Reply<Box<dyn GenEngine>>
+where
+    F: FnOnce(&EngineConfig, u64) -> Reply<(ModelSpec, MemReport, u64)>,
+{
+    super::fp8_graph::require_bf16(cfg, profile.long_name)?;
+    crate::nic::options::untapped_reason(profile.long_name, "its step taps are not wired yet")?;
+    let lanes = cfg.lanes.max(1);
+    if lanes > 64 {
+        return Err("batch control mask supports at most 64 lanes".into());
+    }
+    let (spec, mem_report, planned_total) = plan_fn(cfg, lanes)?;
+    if !mem_report.matches_plan(planned_total) {
+        return Err(format!(
+            "{} memory plan does not match layout total",
+            profile.long_name
+        ));
+    }
+    mem_report.log_plan();
+    let h6_file = File::open(h6).map_err(|e| format!("open Direct H6: {e}"))?;
+    let (parent, socket) = UnixStream::pair().map_err(|e| e.to_string())?;
+    let link = Link::new(parent).map_err(|e| e.to_string())?;
+    let mut cmd = Command::new("/proc/self/exe");
+    if profile.stock_environment {
+        direct_owner::stock_environment(&mut cmd)?;
+    }
+    let open = direct_owner::configure(&mut cmd, grant)?;
+    let child = cmd
+        .arg(profile.worker_arg)
+        .stdin(Stdio::from(OwnedFd::from(socket)))
+        .stdout(Stdio::from(h6_file))
+        .spawn()
+        .map_err(|e| format!("spawn {} worker: {e}", profile.long_name))?;
+    drop(cmd);
+    let teardown: Teardown = cfg.teardown_err.clone().unwrap_or_default();
+    let mut proxy = Proxy {
+        profile,
+        link,
+        child,
+        spec,
+        max_ctx: cfg.max_ctx,
+        lanes: lanes as usize,
+        ledger: [0; 5],
+        teardown,
+        broken: false,
+    };
+    let init = (|| -> io::Result<Reply<()>> {
+        proxy.link.tag(open)?;
+        proxy.link.send_u64(profile.version)?;
+        proxy.link.send_path(&cfg.model_dir)?;
+        proxy.link.send_path(&cfg.kernels_dir)?;
+        proxy.link.send_u64(cfg.max_ctx)?;
+        proxy.link.send_u64(lanes)?;
+        proxy.link.flush()?;
+        match proxy.link.code()? {
+            READY => {
+                for n in &mut proxy.ledger {
+                    *n = proxy.link.recv_u64()?;
+                }
+                if proxy.link.recv_u64()? != profile.version {
+                    return Ok(Err(format!("incompatible {} worker", profile.long_name)));
+                }
+                Ok(Ok(()))
+            }
+            ERROR => Ok(Err(proxy.link.recv_text()?)),
+            _ => Err(bad(format!(
+                "{} worker missing readiness",
+                profile.long_name
+            ))),
+        }
+    })();
+    match init {
+        Ok(Ok(())) if proxy.ledger == mem_report.totals() => Ok(Box::new(proxy)),
+        Ok(Ok(())) => Err("Direct worker memory ledger differs from its plan".into()),
+        Ok(Err(e)) => Err(e),
+        Err(e) => Err(format!("start {} worker: {e}", profile.long_name)),
+    }
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        let _ = self.link.tag(CLOSE);
+        let _ = self.link.flush();
+        direct_owner::finish_child(&mut self.child, self.link.read.get_ref(), &self.teardown);
+    }
+}
+
+fn publish_views(
+    active: &[Option<LaneJob>],
+    prompt_lens: &[u64],
+    generated: &[u64],
+    feed: &mut dyn LaneFeed,
+) {
+    let views: Vec<LaneView> = active
+        .iter()
+        .enumerate()
+        .map(|(i, slot)| match slot {
+            Some(job) => LaneView {
+                state: if generated[i] > 0 {
+                    "decode"
+                } else {
+                    "prefill"
+                },
+                job: Some(job.id),
+                prompt_tokens: prompt_lens[i],
+                generated: generated[i],
+                reused: 0,
+                busy: true,
+            },
+            None => LaneView {
+                state: "free",
+                ..LaneView::default()
+            },
+        })
+        .collect();
+    feed.lanes(&views);
+}
+
+fn fail_active(active: &mut [Option<LaneJob>], err: &str) {
+    for slot in active.iter_mut() {
+        if let Some(mut job) = slot.take() {
+            (job.out)(LaneOut::Done(Box::new(LaneDone {
+                report: Err(err.to_string()),
+                vision: None,
+                prefix: None,
+                host_tier: None,
+            })));
+        }
+    }
+}
+
+impl GenEngine for Proxy {
+    fn spec(&self) -> &ModelSpec {
+        &self.spec
+    }
+    fn max_ctx(&self) -> u64 {
+        self.max_ctx
+    }
+    fn hbm_bytes(&self) -> [u64; 5] {
+        self.ledger
+    }
+    fn lanes(&self) -> usize {
+        self.lanes
+    }
+    fn is_poisoned(&self) -> bool {
+        self.broken
+    }
+    fn teardown_status(&self) -> Option<Teardown> {
+        Some(self.teardown.clone())
+    }
+
+    fn generate_cancellable(
+        &mut self,
+        prompt: &[i32],
+        p: &GenParams,
+        cancel: Option<&AtomicBool>,
+        on_token: &mut dyn FnMut(i32),
+    ) -> Reply<GenReport> {
+        if self.broken {
+            return Err(format!("closed {} worker", self.profile.long_name));
+        }
+        let mut control = Control::new(p, prompt.len());
+        let run = (|| -> io::Result<Reply<GenReport>> {
+            self.link.tag(if control.is_some() {
+                HOST_GENERATE
+            } else {
+                GENERATE
+            })?;
+            self.link.send_u64(prompt.len() as u64)?;
+            for &t in prompt {
+                self.link.send_i32(t)?;
+            }
+            self.link.send_params(p)?;
+            self.link.flush()?;
+            let mut generated = Vec::new();
+            loop {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    self.broken = true;
+                    return Ok(Err("request cancelled".into()));
+                }
+                match self.link.code()? {
+                    ROW => {
+                        if self.link.recv_u64()? != 0 {
+                            return Err(bad("invalid single lane"));
+                        }
+                        control
+                            .as_mut()
+                            .ok_or_else(|| bad("unsolicited host pick"))?
+                            .answer(
+                                &mut self.link,
+                                p,
+                                self.spec.vocab,
+                                (prompt.len() + generated.len()) as u64,
+                                self.profile.predicted_position,
+                            )?;
+                    }
+                    TOKEN => {
+                        let id = self.link.recv_i32()?;
+                        generated.push(id);
+                        on_token(id);
+                    }
+                    DONE => {
+                        let report = self.link.recv_base_report(Some(generated))?;
+                        return Ok(Ok(report));
+                    }
+                    ERROR => return Ok(Err(self.link.recv_text()?)),
+                    _ => {
+                        return Err(bad(format!(
+                            "unexpected {} worker frame",
+                            self.profile.long_name
+                        )))
+                    }
+                }
+            }
+        })();
+        match run {
+            Ok(Ok(r)) => control.and_then(|c| c.error).map_or(Ok(r), Err),
+            Ok(Err(e)) => {
+                if e != "request cancelled" {
+                    self.broken = true;
+                }
+                Err(e)
+            }
+            Err(e) => {
+                self.broken = true;
+                Err(format!("{} worker link: {e}", self.profile.long_name))
+            }
+        }
+    }
+
+    fn serve_lanes(&mut self, feed: &mut dyn LaneFeed) -> Reply<()> {
+        if self.broken {
+            return Err(format!("closed {} worker", self.profile.long_name));
+        }
+        let short = self.profile.short_name;
+        let b = self.lanes;
+        let mut active: Vec<Option<LaneJob>> = (0..b).map(|_| None).collect();
+        let mut controls: Vec<Option<Control>> = (0..b).map(|_| None).collect();
+        let mut mask = 0u64;
+        let mut prompt_lens = vec![0u64; b];
+        let mut generated = vec![0u64; b];
+        let mut lane_steps = vec![LaneSteps::default(); b];
+        let mut exclusive_active = false;
+
+        let res = (|| -> Reply<()> {
+            self.link
+                .tag(LANE_SESSION_START)
+                .and_then(|_| self.link.flush())
+                .map_err(|e| format!("{short} batch worker session start: {e}"))?;
+            loop {
+                let mut cancels = Vec::new();
+                for (i, slot) in active.iter().enumerate() {
+                    if let Some(job) = slot {
+                        if job.cancel.load(Ordering::Relaxed) {
+                            cancels.push(i);
+                        }
+                    }
+                }
+                let mut admit_indices = Vec::new();
+                while !exclusive_active {
+                    let Some(free_idx) = active.iter().position(|s| s.is_none()) else {
+                        break;
+                    };
+                    let idle = active.iter().all(|s| s.is_none());
+                    match feed.head(idle) {
+                        FeedHead::End => {
+                            if idle {
+                                self.link
+                                    .tag(LANE_SESSION_END)
+                                    .and_then(|_| self.link.flush())
+                                    .map_err(|e| e.to_string())?;
+                                match self.link.code().map_err(|e| e.to_string())? {
+                                    DONE => {
+                                        publish_views(&active, &prompt_lens, &generated, feed);
+                                        return Ok(());
+                                    }
+                                    ERROR => {
+                                        return Err(self
+                                            .link
+                                            .recv_text()
+                                            .unwrap_or_else(|_| "worker error".into()))
+                                    }
+                                    _ => {
+                                        return Err(format!(
+                                            "unexpected frame ending {short} lane session"
+                                        ))
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        FeedHead::Empty => break,
+                        FeedHead::Job { exclusive } => {
+                            if exclusive && !idle {
+                                break;
+                            }
+                            let Some(mut job) = feed.take() else { break };
+                            if job.has_images()
+                                || job.prompt.is_empty()
+                                || job.prompt.len() >= self.max_ctx as usize
+                            {
+                                (job.out)(LaneOut::Done(Box::new(LaneDone {
+                                    report: Err(format!(
+                                        "invalid prompt or vision request for batched {short} Direct"
+                                    )),
+                                    vision: None,
+                                    prefix: None,
+                                    host_tier: None,
+                                })));
+                                continue;
+                            }
+                            (job.out)(LaneOut::Started {
+                                lane: free_idx,
+                                steps: true,
+                            });
+                            prompt_lens[free_idx] = job.prompt.len() as u64;
+                            generated[free_idx] = 0;
+                            lane_steps[free_idx] = LaneSteps::default();
+                            controls[free_idx] = Control::new(&job.params, job.prompt.len());
+                            if controls[free_idx].is_some() {
+                                mask |= 1u64 << free_idx;
+                            }
+                            active[free_idx] = Some(job);
+                            admit_indices.push(free_idx);
+                            if exclusive {
+                                exclusive_active = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if active.iter().all(|s| s.is_none()) {
+                    if matches!(feed.head(true), FeedHead::End) {
+                        let _ = self
+                            .link
+                            .tag(LANE_SESSION_END)
+                            .and_then(|_| self.link.flush());
+                        let _ = self.link.code();
+                        publish_views(&active, &prompt_lens, &generated, feed);
+                        return Ok(());
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                if !admit_indices.is_empty() {
+                    publish_views(&active, &prompt_lens, &generated, feed);
+                }
+                let send_res = (|| -> io::Result<()> {
+                    if mask == 0 {
+                        self.link.tag(LANE_STEP)?;
+                    } else {
+                        self.link.tag(HOST_STEP)?;
+                        self.link.send_u64(mask)?;
+                    }
+                    self.link.send_u64(admit_indices.len() as u64)?;
+                    for &idx in &admit_indices {
+                        let job = active[idx].as_ref().unwrap();
+                        self.link.send_u64(idx as u64)?;
+                        self.link.send_u64(job.prompt.len() as u64)?;
+                        for &t in &job.prompt {
+                            self.link.send_i32(t)?;
+                        }
+                        self.link.send_params(&job.params)?;
+                    }
+                    self.link.send_u64(cancels.len() as u64)?;
+                    for &idx in &cancels {
+                        self.link.send_u64(idx as u64)?;
+                    }
+                    self.link.flush()
+                })();
+                if let Err(e) = send_res {
+                    return Err(format!("{short} batch worker send: {e}"));
+                }
+                let mut pending = mask;
+                let code = loop {
+                    let tag = self.link.code().map_err(|e| e.to_string())?;
+                    if tag != ROW {
+                        break tag;
+                    }
+                    let lane = self.link.recv_u64().map_err(|e| e.to_string())? as usize;
+                    let job = active
+                        .get(lane)
+                        .and_then(Option::as_ref)
+                        .ok_or("inactive readout lane")?;
+                    if pending & (1u64 << lane) == 0 {
+                        return Err("unexpected host row".into());
+                    }
+                    pending &= !(1u64 << lane);
+                    controls[lane]
+                        .as_mut()
+                        .ok_or("missing host picker")?
+                        .answer(
+                            &mut self.link,
+                            &job.params,
+                            self.spec.vocab,
+                            prompt_lens[lane] + generated[lane],
+                            self.profile.predicted_position,
+                        )
+                        .map_err(|e| e.to_string())?;
+                };
+                match code {
+                    LANE_STEP_RESULT => {
+                        let n_toks = self.link.recv_u64().map_err(|e| e.to_string())? as usize;
+                        for _ in 0..n_toks {
+                            let idx = self.link.recv_u64().map_err(|e| e.to_string())? as usize;
+                            let tok = self.link.recv_i32().map_err(|e| e.to_string())?;
+                            if let Some(job) = active.get_mut(idx).and_then(|s| s.as_mut()) {
+                                if pending & (1u64 << idx) != 0 {
+                                    return Err("missing batch readout".into());
+                                }
+                                generated[idx] += 1;
+                                (job.out)(LaneOut::Token(tok));
+                                lane_steps[idx].report(generated[idx], 0, 0, &mut job.out);
+                            }
+                        }
+                        let n_dones = self.link.recv_u64().map_err(|e| e.to_string())? as usize;
+                        for _ in 0..n_dones {
+                            let idx = self.link.recv_u64().map_err(|e| e.to_string())? as usize;
+                            let report = self
+                                .link
+                                .recv_base_report(None)
+                                .map_err(|e| e.to_string())?;
+                            if let Some(mut job) = active.get_mut(idx).and_then(|s| s.take()) {
+                                mask &= !(1u64 << idx);
+                                let error = controls[idx].take().and_then(|c| c.error);
+                                prompt_lens[idx] = 0;
+                                generated[idx] = 0;
+                                (job.out)(LaneOut::Done(Box::new(LaneDone {
+                                    report: error.map_or(Ok(report), Err),
+                                    vision: None,
+                                    prefix: None,
+                                    host_tier: None,
+                                })));
+                            }
+                        }
+                        if exclusive_active && active.iter().all(|s| s.is_none()) {
+                            exclusive_active = false;
+                        }
+                        if n_toks > 0 || n_dones > 0 {
+                            publish_views(&active, &prompt_lens, &generated, feed);
+                        }
+                    }
+                    ERROR => {
+                        return Err(self
+                            .link
+                            .recv_text()
+                            .unwrap_or_else(|_| format!("{short} worker error")))
+                    }
+                    _ => return Err(format!("unexpected frame during {short} lane step")),
+                }
+            }
+        })();
+        if let Err(ref e) = res {
+            self.broken = true;
+            fail_active(&mut active, e);
+            publish_views(&active, &prompt_lens, &generated, feed);
+        }
+        res
+    }
+}
+
+pub(crate) fn serve_worker<S: BatchLaneServer>(profile: WorkerProfile) -> Reply<()> {
+    let fd = unsafe { OwnedFd::from_raw_fd(0) };
+    let socket = UnixStream::from(fd);
+    let mut link = Link::new(socket).map_err(|e| e.to_string())?;
+    let parent =
+        direct_owner::parent(link.code().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let opened = (|| -> io::Result<Reply<(EngineConfig, PathBuf, u64)>> {
+        if link.recv_u64()? != profile.version {
+            return Err(bad(format!(
+                "bad {} Direct batch worker open frame",
+                profile.short_name
+            )));
+        }
+        let model_dir = PathBuf::from(link.recv_text()?);
+        let kernels_dir = PathBuf::from(link.recv_text()?);
+        let max_ctx = link.recv_u64()?;
+        let lanes = link.recv_u64()?.max(1);
+        let mut cfg = EngineConfig::new(model_dir, kernels_dir);
+        cfg.max_ctx = max_ctx;
+        cfg.lanes = lanes;
+        Ok(Ok((cfg, PathBuf::from(H6_PATH), lanes)))
+    })();
+    let (cfg, h6, lanes) = match opened {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => {
+            let _ = link.tag(ERROR);
+            let _ = link.send_text(&e);
+            let _ = link.flush();
+            return Err(e);
+        }
+        Err(e) => {
+            return Err(format!(
+                "{} Direct batch worker open: {e}",
+                profile.short_name
+            ))
+        }
+    };
+    let srv = match S::open_with_parent(&cfg, &h6, lanes as u32, parent) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = link.tag(ERROR);
+            let _ = link.send_text(&e);
+            let _ = link.flush();
+            return Err(e);
+        }
+    };
+    serve_on_link(profile, &mut link, srv)
+}
+
+fn serve_on_link<S: BatchLaneServer>(
+    profile: WorkerProfile,
+    link: &mut Link,
+    mut srv: S,
+) -> Reply<()> {
+    let ledger = srv.hbm_bytes();
+    let ready = (|| -> io::Result<()> {
+        link.tag(READY)?;
+        for n in ledger {
+            link.send_u64(n)?;
+        }
+        link.send_u64(profile.version)?;
+        link.flush()
+    })();
+    if let Err(e) = ready {
+        let _ = srv.close();
+        return Err(format!(
+            "{} Direct batch worker ready: {e}",
+            profile.short_name
+        ));
+    }
+    loop {
+        let code = match link.code() {
+            Ok(c) => c,
+            Err(_) => break,
+        };
+        match code {
+            CLOSE => break,
+            LANE_SESSION_START => {
+                if let Err(e) = serve_session(profile, link, &mut srv) {
+                    let _ = link.tag(ERROR);
+                    let _ = link.send_text(&e);
+                    let _ = link.flush();
+                    break;
+                }
+            }
+            GENERATE | HOST_GENERATE => {
+                if let Err(e) = serve_one(link, &mut srv, code == HOST_GENERATE) {
+                    let _ = link.tag(ERROR);
+                    let _ = link.send_text(&e);
+                    let _ = link.flush();
+                    break;
+                }
+            }
+            _ => {
+                let _ = srv.close();
+                return Err(format!(
+                    "unexpected {} Direct batch worker frame",
+                    profile.short_name
+                ));
+            }
+        }
+    }
+    srv.close().map_err(|e| format!("Direct batch close: {e}"))
+}
+
+fn serve_session<S: BatchLaneServer>(
+    profile: WorkerProfile,
+    link: &mut Link,
+    srv: &mut S,
+) -> Reply<()> {
+    loop {
+        match link.code().map_err(|e| e.to_string())? {
+            LANE_SESSION_END => {
+                srv.clear_all();
+                link.tag(DONE)
+                    .and_then(|_| link.flush())
+                    .map_err(|e| e.to_string())?;
+                return Ok(());
+            }
+            code @ (LANE_STEP | HOST_STEP) => {
+                let mask = if code == HOST_STEP {
+                    link.recv_u64().map_err(|e| e.to_string())?
+                } else {
+                    0
+                };
+                let n_admits = link.recv_u64().map_err(|e| e.to_string())? as usize;
+                let mut admits = Vec::with_capacity(n_admits);
+                for _ in 0..n_admits {
+                    let lane = link.recv_u64().map_err(|e| e.to_string())? as usize;
+                    let plen = link.recv_u64().map_err(|e| e.to_string())? as usize;
+                    let mut prompt = Vec::with_capacity(plen);
+                    for _ in 0..plen {
+                        prompt.push(link.recv_i32().map_err(|e| e.to_string())?);
+                    }
+                    let params = link.recv_params().map_err(|e| e.to_string())?;
+                    admits.push(BatchLaneAdmit {
+                        lane,
+                        prompt,
+                        params,
+                    });
+                }
+                let n_cancels = link.recv_u64().map_err(|e| e.to_string())? as usize;
+                let mut cancels = Vec::with_capacity(n_cancels);
+                for _ in 0..n_cancels {
+                    cancels.push(link.recv_u64().map_err(|e| e.to_string())? as usize);
+                }
+                let step = srv.step_lanes(
+                    admits,
+                    &cancels,
+                    HostRows {
+                        mask,
+                        link: Some(link),
+                    },
+                )?;
+                let send = (|| -> io::Result<()> {
+                    link.tag(LANE_STEP_RESULT)?;
+                    link.send_u64(step.tokens.len() as u64)?;
+                    for &(lane, tok) in &step.tokens {
+                        link.send_u64(lane as u64)?;
+                        link.send_i32(tok)?;
+                    }
+                    link.send_u64(step.dones.len() as u64)?;
+                    for (lane, report) in &step.dones {
+                        link.send_u64(*lane as u64)?;
+                        link.send_base_report(report, true)?;
+                    }
+                    link.flush()
+                })();
+                send.map_err(|e| e.to_string())?;
+            }
+            CLOSE => {
+                srv.clear_all();
+                return Ok(());
+            }
+            _ => {
+                return Err(format!(
+                    "unexpected frame in {} batch session",
+                    profile.short_name
+                ))
+            }
+        }
+    }
+}
+
+fn serve_one<S: BatchLaneServer>(link: &mut Link, srv: &mut S, host: bool) -> Reply<()> {
+    let n = link.recv_u64().map_err(|e| e.to_string())? as usize;
+    let mut prompt = Vec::with_capacity(n);
+    for _ in 0..n {
+        prompt.push(link.recv_i32().map_err(|e| e.to_string())?);
+    }
+    let params = link.recv_params().map_err(|e| e.to_string())?;
+    srv.clear_all();
+    let mut admits = vec![BatchLaneAdmit {
+        lane: 0,
+        prompt,
+        params,
+    }];
+    loop {
+        let step = srv.step_lanes(
+            std::mem::take(&mut admits),
+            &[],
+            HostRows {
+                mask: u64::from(host),
+                link: Some(link),
+            },
+        )?;
+        for &(_, tok) in &step.tokens {
+            link.tag(TOKEN)
+                .and_then(|_| link.send_i32(tok))
+                .and_then(|_| link.flush())
+                .map_err(|e| e.to_string())?;
+        }
+        if let Some((_, report)) = step.dones.into_iter().next() {
+            link.tag(DONE)
+                .and_then(|_| link.send_base_report(&report, false))
+                .and_then(|_| link.flush())
+                .map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_wire_preserves_draw_settings() -> io::Result<()> {
+        let (sender, receiver) = UnixStream::pair()?;
+        let mut tx = Link::new(sender)?;
+        let mut rx = Link::new(receiver)?;
+        for (coupled, draft_trunc) in [(true, false), (false, true)] {
+            let p = GenParams {
+                max_new: 128,
+                temperature: 0.65,
+                top_k: 30,
+                top_p: 0.92,
+                min_p: 0.07,
+                seed: 0xbbaa_9988_7766_5544,
+                coupled,
+                draft_trunc,
+                stop_on_eos: false,
+                extra_eos_ids: vec![11, 22],
+                force_tokens: Some(vec![7, 8, 9]),
+                ..Default::default()
+            };
+            tx.send_params(&p)?;
+            tx.flush()?;
+            let q = rx.recv_params()?;
+            assert_eq!(q.max_new, p.max_new);
+            assert_eq!(
+                (q.temperature, q.top_p, q.min_p),
+                (p.temperature, p.top_p, p.min_p)
+            );
+            assert_eq!((q.seed, q.top_k), (p.seed, p.top_k));
+            assert_eq!((q.coupled, q.draft_trunc), (coupled, draft_trunc));
+            assert_eq!(q.stop_on_eos, p.stop_on_eos);
+            assert_eq!(q.extra_eos_ids, p.extra_eos_ids);
+            assert_eq!(q.force_tokens, p.force_tokens);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn batch_wire_rejects_unknown_sampler_flags() -> io::Result<()> {
+        let (sender, receiver) = UnixStream::pair()?;
+        let mut tx = Link::new(sender)?;
+        let mut rx = Link::new(receiver)?;
+        tx.send_u64(16)?;
+        tx.send_f32(0.7)?;
+        tx.send_f32(0.9)?;
+        tx.send_f32(0.0)?;
+        tx.tag(4)?;
+        tx.flush()?;
+        let err = rx.recv_params().expect_err("flags > 3 must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        Ok(())
+    }
+
+    #[test]
+    fn batch_wire_report_round_trip() -> io::Result<()> {
+        let (sender, receiver) = UnixStream::pair()?;
+        let mut tx = Link::new(sender)?;
+        let mut rx = Link::new(receiver)?;
+        let report = GenReport {
+            prompt_tokens: 17,
+            generated_tokens: vec![101, 102, 103],
+            ttft_ms: 12.5,
+            prefill_tok_s: 1360.0,
+            decode_ms: 30.0,
+            decode_tok_s: 100.0,
+            ms_per_step: 10.0,
+            stopped_by_eos: true,
+            stopped_by_cancel: false,
+            launches: 4,
+            tokens_per_launch: 0.75,
+            method: "direct-batch".into(),
+            ..Default::default()
+        };
+        tx.send_base_report(&report, true)?;
+        tx.flush()?;
+        let got = rx.recv_base_report(None)?;
+        assert_eq!(got.prompt_tokens, report.prompt_tokens);
+        assert_eq!(got.generated_tokens, report.generated_tokens);
+        assert_eq!(got.stopped_by_eos, report.stopped_by_eos);
+        assert_eq!(got.stopped_by_cancel, report.stopped_by_cancel);
+        assert_eq!(got.launches, report.launches);
+        assert_eq!(got.method, report.method);
+
+        tx.send_base_report(&report, false)?;
+        tx.flush()?;
+        let streamed = rx.recv_base_report(Some(vec![101, 102, 103]))?;
+        assert_eq!(streamed.generated_tokens, vec![101, 102, 103]);
+
+        tx.send_base_report(&report, false)?;
+        tx.flush()?;
+        let mismatch = rx
+            .recv_base_report(Some(vec![101]))
+            .expect_err("token count mismatch must fail");
+        assert_eq!(mismatch.kind(), io::ErrorKind::InvalidData);
+        Ok(())
+    }
+
+    struct FakeServer {
+        ledger: [u64; 5],
+        clears: usize,
+        closed: Arc<AtomicBool>,
+    }
+
+    impl BatchLaneServer for FakeServer {
+        fn open_with_parent(
+            _cfg: &EngineConfig,
+            _h6: &Path,
+            _lanes: u32,
+            _parent: Option<u32>,
+        ) -> Reply<Self> {
+            unreachable!("test injects FakeServer directly")
+        }
+
+        fn hbm_bytes(&self) -> [u64; 5] {
+            self.ledger
+        }
+
+        fn clear_all(&mut self) {
+            self.clears += 1;
+        }
+
+        fn step_lanes(
+            &mut self,
+            admits: Vec<BatchLaneAdmit>,
+            cancels: &[usize],
+            _host: HostRows<'_>,
+        ) -> Reply<BatchLaneStepResult> {
+            let mut tokens = Vec::new();
+            let mut dones = Vec::new();
+            for &lane in cancels {
+                let mut r = GenReport::default();
+                r.stopped_by_cancel = true;
+                dones.push((lane, r));
+            }
+            for admit in admits {
+                let tok = admit.prompt.last().copied().unwrap_or(0) + 1;
+                tokens.push((admit.lane, tok));
+                let mut r = GenReport::default();
+                r.prompt_tokens = admit.prompt.len();
+                r.generated_tokens = vec![tok];
+                r.stopped_by_eos = true;
+                r.method = "fake-batch".into();
+                dones.push((admit.lane, r));
+            }
+            Ok(BatchLaneStepResult { tokens, dones })
+        }
+
+        fn close(self) -> Reply<()> {
+            self.closed.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn batch_wire_worker_loop_round_trip() -> io::Result<()> {
+        const PROFILE: WorkerProfile = WorkerProfile {
+            version: u64::from_le_bytes(*b"TESTDRW1"),
+            worker_arg: "--test-batch-worker",
+            long_name: "Test Direct batch",
+            short_name: "TEST",
+            stock_environment: false,
+            predicted_position: false,
+        };
+        let (parent_sock, child_sock) = UnixStream::pair()?;
+        let closed = Arc::new(AtomicBool::new(false));
+        let closed_child = Arc::clone(&closed);
+        let ledger = [10, 20, 30, 40, 50];
+        let handle = std::thread::spawn(move || {
+            let mut link = Link::new(child_sock).unwrap();
+            let srv = FakeServer {
+                ledger,
+                clears: 0,
+                closed: closed_child,
+            };
+            serve_on_link(PROFILE, &mut link, srv)
+        });
+
+        let mut client = Link::new(parent_sock)?;
+        assert_eq!(client.code()?, READY);
+        let mut got_ledger = [0u64; 5];
+        for slot in &mut got_ledger {
+            *slot = client.recv_u64()?;
+        }
+        assert_eq!(got_ledger, ledger);
+        assert_eq!(client.recv_u64()?, PROFILE.version);
+
+        // Single-shot GENERATE round trip.
+        client.tag(GENERATE)?;
+        client.send_u64(2)?;
+        client.send_i32(4)?;
+        client.send_i32(9)?;
+        client.send_params(&GenParams::default())?;
+        client.flush()?;
+        assert_eq!(client.code()?, TOKEN);
+        let tok = client.recv_i32()?;
+        assert_eq!(tok, 10);
+        assert_eq!(client.code()?, DONE);
+        let report = client.recv_base_report(Some(vec![tok]))?;
+        assert_eq!(report.prompt_tokens, 2);
+        assert_eq!(report.method, "fake-batch");
+
+        // Lane session admit + cancel + end round trip.
+        client.tag(LANE_SESSION_START)?;
+        client.tag(LANE_STEP)?;
+        client.send_u64(1)?;
+        client.send_u64(1)?;
+        client.send_u64(1)?;
+        client.send_i32(41)?;
+        client.send_params(&GenParams::default())?;
+        client.send_u64(1)?;
+        client.send_u64(0)?;
+        client.flush()?;
+        assert_eq!(client.code()?, LANE_STEP_RESULT);
+        assert_eq!(client.recv_u64()?, 1);
+        assert_eq!(client.recv_u64()?, 1);
+        assert_eq!(client.recv_i32()?, 42);
+        assert_eq!(client.recv_u64()?, 2);
+        assert_eq!(client.recv_u64()?, 0);
+        let cancelled = client.recv_base_report(None)?;
+        assert!(cancelled.stopped_by_cancel);
+        assert_eq!(client.recv_u64()?, 1);
+        let completed = client.recv_base_report(None)?;
+        assert_eq!(completed.generated_tokens, vec![42]);
+
+        client.tag(LANE_SESSION_END)?;
+        client.flush()?;
+        assert_eq!(client.code()?, DONE);
+
+        client.tag(CLOSE)?;
+        client.flush()?;
+        handle.join().unwrap().unwrap();
+        assert!(closed.load(Ordering::SeqCst));
+        Ok(())
+    }
+}

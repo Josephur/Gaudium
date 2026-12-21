@@ -1,7 +1,9 @@
 //! Select owners by the exact served ID. Two IDs may share a checkpoint
 //! and have different capabilities. Ordinary Wave entries keep their options.
 use super::super::{engine_config_of, served_max_ctx, CardQueueConfig, ServerConfig};
-use super::{GenEngine, Qwen3Config, WeightPrecision, KV_CHUNK};
+use super::{GenEngine, Qwen3Config, KV_CHUNK};
+#[cfg(test)]
+use super::WeightPrecision;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
@@ -45,6 +47,10 @@ pub(in crate::server) enum Route {
 }
 
 impl Route {
+    pub(super) fn batch_only(&self) -> bool {
+        matches!(self, Self::Q3Batch { .. } | Self::Q4Batch { .. })
+    }
+
     pub(in crate::server) fn check_memory(
         &self,
         id: &str,
@@ -77,6 +83,9 @@ impl Route {
         cfg: &Qwen3Config,
         grant: Option<&CardQueueConfig>,
     ) -> Result<Box<dyn GenEngine>, String> {
+        if self.batch_only() {
+            validate_batch(cfg)?;
+        }
         match self {
             Self::DSpine {
                 h6,
@@ -209,14 +218,28 @@ fn configure_dflash(cfg: &mut Qwen3Config) {
     cfg.host_cache = None;
 }
 
+// The fixed K=0 batch workers open a fresh configuration from paths,
+// context and lane count. Reject options they cannot transmit before spawn.
+fn validate_batch(cfg: &Qwen3Config) -> Result<(), String> {
+    crate::engine::fp8_graph::require_bf16(cfg, "Direct batch")?;
+    if cfg.spec.is_some() || cfg.embed_mode || cfg.vision_max_patches != 0
+        || cfg.audio_max_tokens != 0 || cfg.weight_patch.is_some() || !cfg.live_patches.is_empty()
+        || cfg.steer_file.is_some() || cfg.moe_cache_mb != 0 || cfg.moe_cache_host_mb != 0
+        || cfg.ple_tier.is_some()
+        || !matches!(cfg.moe_form, crate::verified::IkMoeForm::IkMoeAuto | crate::verified::IkMoeForm::IkMoeRouted)
+    {
+        return Err("Direct batch requires text-only K=0 without patches, steering, expert caching, dense expert layout or PLE tiering".into());
+    }
+    Ok(())
+}
+
 fn validate_options(cfg: &Qwen3Config) -> Result<(), String> {
-    use crate::engine::lm_head::LmHeadPrecision;
-    use crate::verified::{IkMoeForm, KvDtype};
+    use crate::verified::IkMoeForm;
+    crate::engine::fp8_graph::require_bf16(cfg, "Direct Qwen4")?;
     use crate::engine::qwen3::spec::SpecMethod;
     if !(KV_CHUNK..=1_048_576).contains(&cfg.max_ctx)
         || !cfg.max_ctx.is_multiple_of(KV_CHUNK)
         || cfg.lanes != 1
-        || !matches!(cfg.precision, WeightPrecision::Bf16 | WeightPrecision::Auto)
         || match &cfg.spec {
             None => cfg.max_ctx != KV_CHUNK || cfg.vision_max_patches != 0,
             Some(s) => match s.method {
@@ -231,12 +254,6 @@ fn validate_options(cfg: &Qwen3Config) -> Result<(), String> {
         || cfg.weight_patch.is_some()
         || !cfg.live_patches.is_empty()
         || cfg.steer_file.is_some()
-        || cfg.fp8_act.is_some()
-        || cfg.fp8_cache.is_some()
-        || cfg.fp8_calibrate
-        || cfg.lm_head != LmHeadPrecision::Bf16
-        || cfg.kv_dtype != KvDtype::KvBf16
-        || cfg.kv_scales.is_some()
         || cfg.moe_cache_mb != 0
         || cfg.moe_cache_host_mb != 0
         || !matches!(cfg.moe_form, IkMoeForm::IkMoeAuto | IkMoeForm::IkMoeRouted)
@@ -343,7 +360,19 @@ pub fn run_routed_server(
             });
             let own = &mut cfg.per_model[i].1;
             own.direct_family = Some(family);
-            if own.parallel.unwrap_or(cfg.parallel) == 1 {
+            let parallel = own.parallel.unwrap_or(cfg.parallel);
+            let long_plain = family == ModelFamily::Qwen4Moe && !selected
+                && own.draft_model.is_none() && own.max_ctx.unwrap_or(cfg.max_ctx) > KV_CHUNK;
+            if (parallel > 1 || long_plain) && family != ModelFamily::MuseGlimmer {
+                if own.vision_patches.is_some_and(|n| n > 0) || own.vision_device.is_some()
+                    || own.own_mtp || own.draft_model.is_some() || own.pooling.is_some()
+                    || own.embed_batch.is_some()
+                {
+                    return Err(format!("Direct alias {id} uses a text-only K=0 batch worker"));
+                }
+                own.vision_patches = Some(0);
+            }
+            if parallel == 1 {
                 if selected || own.draft_model.is_some() {
                     host_tower(own, cfg.vision, selected).map_err(|e| format!("Direct alias {id} {e}"))?;
                 }
@@ -420,6 +449,13 @@ pub fn run_routed_server(
                         ));
                     }
                     let ctx = served_max_ctx(&cfg, id, &entry.dir);
+                    let (plan, _) = engine_config_of(&cfg, id, &entry.dir, ctx);
+                    validate_batch(&plan).map_err(|e| format!("Direct alias {id}: {e}"))?;
+                    let model = crate::engine::model_spec(&entry.dir)?;
+                    if model.fp8_quantized {
+                        return Err(format!("Direct alias {id} batch needs a BF16 checkpoint"));
+                    }
+                    crate::engine::qwen3::direct::qualify_target(model, &plan, "batch")?;
                     let bytes = crate::engine::qwen3::direct::batch::serving_bytes_batch(par as u32, ctx as u32)
                         .map_err(|e| format!("Direct alias {id}: {e}"))?;
                     routes.insert(id.clone(), Route::Q3Batch { h6: h6.clone(), bytes });
@@ -500,6 +536,8 @@ pub fn run_routed_server(
                             "Direct alias {id} batched/long-context mode (--parallel {par}, --max-ctx {req_ctx}) requires 1..=64 lanes, context 4096..=1048576 (mult 4096), and no draft/MTP/vision/embedding options"
                         ));
                     }
+                    let (plan, _) = engine_config_of(&cfg, id, &entry.dir, req_ctx);
+                    validate_batch(&plan).map_err(|e| format!("Direct alias {id}: {e}"))?;
                     let mut spec = crate::engine::model_spec(&entry.dir)?;
                     if !crate::engine::mme_moe::v2_model(&spec) || spec.fp8_quantized {
                         return Err(format!("Direct alias {id} requires Qwen4-35B-A3B BF16"));
@@ -668,6 +706,27 @@ mod tests {
         }
         assert!(Comparison::WaveSteps.selects("q4"));
         assert!(!Comparison::WaveSteps.direct_alias("q4"));
+    }
+
+    #[test]
+    fn batch_routes_reject_unwired_precision_and_support_host_readout() {
+        use super::super::Comparison;
+        for route in [
+            Route::Q3Batch { h6: "unused".into(), bytes: 1 },
+            Route::Q4Batch { h6: "unused".into(), bytes: 1 },
+        ] {
+            let mut cfg = Qwen3Config::new("missing".into(), "missing".into());
+            cfg.max_ctx = 8192;
+            cfg.lanes = if matches!(route, Route::Q3Batch { .. }) { 2 } else { 1 };
+            validate_batch(&cfg).unwrap();
+            for mode in [WeightPrecision::Fp8, WeightPrecision::HybridMoeFp8] {
+                cfg.precision = mode;
+                assert!(matches!(route.load(&cfg, None), Err(e) if e.contains("--precision")));
+            }
+            let routes = Comparison::Aliases(Routes::from([("batch".into(), route)]));
+            assert_eq!(routes.host_readout("batch"), Some(true));
+            assert_eq!(routes.host_readout("graph"), None);
+        }
     }
 
     #[test]

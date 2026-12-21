@@ -403,10 +403,7 @@ fn every_live_engine_runs_the_shared_taps_or_is_pending() {
             assert!(resident.contains("taps.prefilled(") && resident.contains("taps.end()"));
             continue;
         }
-        if matches!(
-            module.as_str(),
-            "qwen3/direct/batch_worker" | "qwen4/direct/batch_worker"
-        ) {
+        if module == "direct_batch_worker" {
             assert!(src.contains("nic::options::untapped_reason("));
             continue;
         }

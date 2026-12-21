@@ -83,6 +83,19 @@ Never rely on memory or GPU analogies for MME geometry, descriptor registers, TP
 
 ---
 
+## 3c. Model completion and reuse checks
+
+A request to add a model includes the applicable existing features unless the maintainer explicitly limits scope. A first successful generation is a milestone. Keep working through the matrix below. Mark missing implementations **incomplete**, including combinations that return a clear error. A refusal test proves error handling only.
+
+1. **Map reuse before editing.** Find the nearest existing architecture and trace its loader, precision resolver, graph or Direct worker, scheduler, sampling, and telemetry. Extend those shared components. Do not fork a worker, protocol, lane loop, packer, or calibration script for a new model. Keep unique tensor layouts, attention, recurrence, routing and measured fast paths behind small adapters. Document the architectural requirement or matched silicon result for each specialization.
+2. **Resolve one plan per served alias.** Derive capabilities from the checkpoint, backend, lane count, context, drafter and requested formats. Use the same decision for admission, memory planning, child startup, execution and advertised capabilities. Validate before device acquisition. Never silently downgrade precision, change backends, lose a request field, or advertise an unsupported feature. Check worker round trips with nondefault values and two aliases of one checkpoint.
+3. **Prove precision support.** Exercise BF16 and FP8 conversion on one and multiple lanes on each applicable backend. Cover native FP8 input where available, dense/expert hybrid for MoE, supported low-bit weights, KV, recurrent state, readout and drafter formats separately. Generate and reload scales using the shared checkpoint-aware procedure. Confirm actual loaded formats and memory accounting. A BF16 source checkpoint does not imply a BF16 execution request.
+4. **Verify feature parity.** Cover CLI and HTTP, K=0 and compatible drafters, greedy and seeded sampling, bias, penalties, constrained output, logprobs, streaming, cancellation and recovery, prefix reuse, applicable media, telemetry and insight tools. Check effects on tokens and returned data. Include single-lane long-context routes that reuse batch workers.
+5. **Make gaps visible.** Include a per-backend matrix with implemented, host-tested, card-qualified, missing and inapplicable cells in the PR. Give evidence for every inapplicable cell. Follow sections 1a and 5 for matched pre/post measurements, fidelity and context qualification. Do not claim parity from compilation, mock output, or skipped tests. Report partial work and blockers explicitly.
+6. **Review duplication and performance.** Compare the changed paths against existing families, including renamed copies. Run the reuse regression test with the host suite. Preserve graph ordering, validated kernel contracts, launch ownership and teardown. Check the ordinary path for extra copies, allocations, dispatch and device transfers. Require matched measurements before accepting a performance tradeoff or claiming a speedup.
+
+---
+
 ## 4. Build & Test Commands (Fast Sprint Loop)
 
 - **Toolchain:** Rust stable (`~/.cargo/bin` first on `PATH`); `tpc-clang` and Intel Gaudi SDK headers on the card host/container for kernel builds.

@@ -38,29 +38,8 @@
 using namespace tpc_lib_api;
 
 // ELF cache: the engine compiles on several threads, so the graph compiler calls this glue concurrently; one mutex covers every access.
-static std::mutex& elf_mu() { static std::mutex mu; return mu; }
-static std::vector<unsigned char>& elf_locked(const char* env) {   // caller holds elf_mu()
-    static std::map<std::string, std::vector<unsigned char>> cache;   // keyed by variable AND path
-    const char* p = getenv(env);
-    std::vector<unsigned char>& e = cache[std::string(env) + "=" + (p ? p : "")];
-    if (e.empty()) {
-        FILE* f = p ? fopen(p, "rb") : nullptr;
-        if (!f) { fprintf(stderr, "gaudium glue (inkling2): cannot open %s=%s\n", env, p ? p : "(null)"); return e; }
-        fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
-        e.resize(n); if (fread(e.data(), 1, n, f) != (size_t)n) e.clear(); fclose(f);
-    }
-    return e;
-}
-#include "elf_record.inc"   // which ELFs this library handed to the graph compiler: the recipe cache keys each recipe on them
-static GlueCodeReturn put_elf(HabanaKernelInstantiation* out, const char* env) {
-    elf_note(env);
-    std::lock_guard<std::mutex> lk(elf_mu());
-    std::vector<unsigned char>& e = elf_locked(env);
-    if (e.empty()) return GLUE_FAILED;
-    uint32_t given = out->kernel.elfSize; out->kernel.elfSize = (uint32_t)e.size();
-    if (given < e.size()) return GLUE_INSUFFICIENT_ELF_BUFFER;
-    memcpy(out->kernel.kernelElf, e.data(), e.size()); return GLUE_SUCCESS;
-}
+static constexpr const char* glue_label = "gaudium glue (inkling2)";
+#include "elf_cache.inc"
 // every dim of every tensor whole: the kernels address their tensors by coordinates of their own
 static void whole(TensorAccessPattern& ap, const Tensor& t) {
     memset(&ap, 0, sizeof(ap));

@@ -714,8 +714,25 @@ fn every_live_engine_wires_mem_report_into_load() {
         // its plan. Only the device opener may publish that plan. Check
         // both ends so the service cannot mask a missing child report.
         let publisher = match module.as_str() {
-            "qwen3/direct/batch_worker" => Some(("qwen3/direct/batch.rs", "Q3BatchLaneServer::open_with_parent")),
-            "qwen4/direct/batch_worker" => Some(("qwen4/direct/multi/batch.rs", "Q4BatchLaneServer::open_with_parent")),
+            "direct_batch_worker" => {
+                assert!(src.contains("proxy.ledger == mem_report.totals()"));
+                assert!(src.contains("S::open_with_parent("));
+                for (family, batch, open) in [
+                    ("qwen3", "batch.rs", "Q3BatchLaneServer::open_with_parent"),
+                    ("qwen4", "multi/batch.rs", "Q4BatchLaneServer::open_with_parent"),
+                ] {
+                    let dir = engine_dir.join(family).join("direct");
+                    let adapter = fs::read_to_string(dir.join("batch_worker.rs")).unwrap();
+                    assert!(adapter.contains("direct_batch_worker::start_with_grant("));
+                    assert!(adapter.contains(open));
+                    let batch = fs::read_to_string(dir.join(batch)).unwrap();
+                    assert!(batch.contains("direct_owner::Owner::open("));
+                }
+                let owner = fs::read_to_string(engine_dir.join("direct_owner.rs")).unwrap();
+                assert!(owner.contains("LiveReporter::for_active_device("));
+                assert!(owner.contains("report.publish_live(&live)"));
+                continue;
+            }
             "muse_glimmer/direct/worker" => {
                 assert!(src.contains("super::engine::load_owner("));
                 let single = fs::read_to_string(engine_dir.join("muse_glimmer/direct/engine.rs")).unwrap();

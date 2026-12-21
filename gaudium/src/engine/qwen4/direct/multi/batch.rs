@@ -120,16 +120,9 @@ pub(crate) fn plan_report_batch(
 
 pub use crate::engine::direct_sampling::SampleSpec as Q4SampleSpec;
 
-pub struct Q4LaneAdmit {
-    pub lane: usize,
-    pub prompt: Vec<i32>,
-    pub params: GenParams,
-}
-
-pub struct Q4LaneStepResult {
-    pub tokens: Vec<(usize, i32)>,
-    pub dones: Vec<(usize, GenReport)>,
-}
+pub use crate::engine::direct_batch_worker::{
+    BatchLaneAdmit as Q4LaneAdmit, BatchLaneStepResult as Q4LaneStepResult,
+};
 
 struct ServerLane {
     prompt: Vec<i32>,
@@ -357,6 +350,15 @@ impl Q4BatchLaneServer {
         admits: Vec<Q4LaneAdmit>,
         cancels: &[usize],
     ) -> Result<Q4LaneStepResult> {
+        self.step_with_host(admits, cancels, Default::default())
+    }
+
+    pub(crate) fn step_with_host(
+        &mut self,
+        admits: Vec<Q4LaneAdmit>,
+        cancels: &[usize],
+        mut host: crate::engine::direct_batch_pick::HostRows<'_>,
+    ) -> Result<Q4LaneStepResult> {
         let b = self.lanes;
         let t = self.step_width;
         let max_ctx = self.plan.max_ctx as usize;
@@ -423,7 +425,12 @@ impl Q4BatchLaneServer {
             });
         }
 
+        let mut host_lanes = Vec::new();
         for &i in &producing {
+            if host.needs(i) {
+                host_lanes.push(i);
+                continue;
+            }
             let st = self.slots[i].as_ref().unwrap();
             let gi = st.generated.len();
             if st.params.force_tokens.as_ref().is_some_and(|f| gi < f.len()) {
@@ -491,11 +498,22 @@ impl Q4BatchLaneServer {
                 picked[i] = i32::from_le_bytes([c[0], c[1], c[2], c[3]]);
             }
         }
-        if !sample_specs.is_empty() {
+        if !sample_specs.is_empty() || !host_lanes.is_empty() {
             let raw = self.buf.read(&mut self.session, bindings.tensor("logits", odd)?)?;
-            let results = crate::engine::direct_sampling::sample(&raw, VOCAB, VOCAB, &sample_specs)?;
-            for (lane, tok) in results {
-                picked[lane] = tok as i32;
+            let vocab = VOCAB as usize;
+            if !sample_specs.is_empty() {
+                for (lane, tok) in crate::engine::direct_sampling::sample(&raw, vocab, vocab, &sample_specs)? {
+                    picked[lane] = tok as _;
+                }
+            }
+            for lane in host_lanes {
+                if let Some(token) = host.pick(lane, &raw, vocab)? {
+                    picked[lane] = token as _;
+                } else {
+                    let st = self.slots[lane].take().ok_or("inactive host lane")?;
+                    self.owner.retire(lane);
+                    dones.push((lane, Self::finish_report(&st, false, true)));
+                }
             }
         }
 

@@ -580,6 +580,7 @@ impl Qwen3EmbedEngine {
     /// Loads the embedding checkpoint on Gaudi 2, compiles/loads recipes, uploads trunk weights
     /// (excluding `lm_head` and `w_final`), and allocates optional long-sequence KV caches.
     pub fn load(cfg: &EngineConfig) -> Result<Self, String> {
+        super::fp8_graph::require_bf16(cfg, "embedding")?;
         let t_start = Instant::now();
         let mt = crate::model_text::ModelText::open(&cfg.model_dir)?;
         let spec = mt.spec()?;
