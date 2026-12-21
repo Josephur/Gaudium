@@ -160,9 +160,11 @@ width), so it never needs more than the load that follows; nothing is allocated 
 in the log and in the live record of the process that owns the card (`calibrating probes: prompt i of n`).
 
 **When it fails** (an engine that describes no hidden rows, too few prompts answered, no probe that beats
-its baseline, a capture load that did not close cleanly) the model is loaded with the mind reader off,
-`/props` says why, and it is not tried again in that process. An engine that gives no token probabilities
-is calibrated without the "uncertain" probe.
+its baseline, a capture load that did not close cleanly) the rule is that of any feature a model cannot
+take: a server of several models serves this one with the mind reader off and `/props` says why; a server
+of this one model fails its load with the reason, and a request is answered with that error. It is not
+tried again in that process. An engine that gives no token probabilities is calibrated without the
+"uncertain" probe.
 
 **Limits.** One layer, chosen by rule, not searched. The prompt set is fixed and small (about a third of
 the hand-made set's tokens), so the held-out numbers have wider error bars. What the probes say on text
