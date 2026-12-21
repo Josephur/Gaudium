@@ -336,6 +336,7 @@ pub fn run_routed_server(
     schedule: Option<&str>,
 ) -> Result<(), String> {
     use crate::model_spec::ModelFamily;
+    super::super::registry::restore(&mut cfg)?;
     select_families(
         cfg.models.iter().map(|m| m.id.as_str()),
         q3.as_ref().map_or(&[], |a| a.ids),

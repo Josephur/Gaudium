@@ -719,6 +719,8 @@ function onEvent(ev) {
 }
 
 function onKey(e) {
+  // The setup dialog owns dismissal and the decision to discard edits.
+  if (S().dialog === 'card') return;
   const mod = e.ctrlKey || e.metaKey; const k = e.key.toLowerCase();
   const typing = /^(input|textarea|select)$/i.test((e.target && e.target.tagName) || '');
   if (mod && e.shiftKey && k === 'o') { e.preventDefault(); newChat(); }
@@ -932,6 +934,7 @@ export function App() {
         mcp=${s.mcp} proxyEnabled=${!!(s.props && s.props.cors_proxy_enabled)}
         mcpAct=${{ connect: mcpConnect, deleteAll: () => set({ confirm: { title: 'Delete all chats?', body: 'Every chat in this browser is removed. Export them first to keep a copy.', confirm: 'Delete all', danger: true, onConfirm: async () => { await db.deleteAll(); cache.clear(); newChat(); refreshList(); } } }) }} />` : null}
     ${s.dialog === 'card' ? html`<${CardDialog} engine=${s.engine} hello=${s.hello} live=${s.live} waterfall=${s.waterfall} now=${s.now} engineAt=${s.engineAt} desc=${desc} props=${s.props} onClose=${() => set({ dialog: null })}
+        onEngine=${status => set({ engine:status, engineAt:Date.now() })}
         onAction=${async (a, m) => { try { const r = await api.engineAction(a, m); toast(r.message || a); } catch (e) { toast(e.message); } }} />` : null}
     ${s.dialog === 'shortcuts' ? html`<${ShortcutsDialog} onClose=${() => set({ dialog: null })} />` : null}
     ${s.confirm ? html`<${ConfirmDialog} ...${s.confirm} onClose=${() => set({ confirm: null })} />` : null}

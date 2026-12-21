@@ -247,7 +247,7 @@ pub(super) fn handle(state: &AppState, req: &HttpRequest, loopback: bool, stream
     // The normal route gate has already checked the configured API key.
     // An unauthenticated control must come from loopback, never a remote
     // browser origin. No request can change the checkpoint or source grants.
-    let can_control = (loopback || state.cfg.api_key.is_some())
+    let can_control = (loopback || state.cfg.api_key.is_some() || super::registry::trusted_browser(req, stream))
         && req
             .headers
             .get("sec-fetch-site")
@@ -258,7 +258,7 @@ pub(super) fn handle(state: &AppState, req: &HttpRequest, loopback: bool, stream
                 stream,
                 403,
                 "permission_error",
-                "DFusion controls require loopback or an API key and a same-origin request",
+                "DFusion controls are unavailable from this connection",
             );
             return;
         }

@@ -231,6 +231,8 @@ fn build_embed_harness(
             waiting: vec![0; n],
             switches: 0,
             last_switch_s: None,
+            disabled_taps: Default::default(),
+            loaded_taps_off: 0,
             switching_for: None,
             last_warmup_s: None,
             last_live_json: None,

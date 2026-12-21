@@ -18,6 +18,7 @@ use crate::tls::{TlsServer, TlsStream};
 const OPENING_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(super) struct Conn {
+    pub(super) peer: Option<std::net::IpAddr>,
     io: Io,
     proto: ConnProtocol,
     /// The `Strict-Transport-Security` header line responses on this connection carry, with its
@@ -40,6 +41,7 @@ pub(super) fn hsts_header(max_age: u64) -> String {
 impl From<TcpStream> for Conn {
     fn from(s: TcpStream) -> Self {
         Conn {
+            peer: s.peer_addr().ok().map(|a| a.ip().to_canonical()),
             io: Io::Plain(s),
             proto: ConnProtocol::Plain,
             hsts: Arc::from(""),
@@ -60,6 +62,7 @@ impl Conn {
             _ => return None,
         }
         let proto = conn_protocol(first[0], tls.is_some());
+        let peer = tcp.peer_addr().ok().map(|a| a.ip().to_canonical());
         let io = match proto {
             ConnProtocol::Plain => Io::Plain(tcp),
             ConnProtocol::Drop => return None,
@@ -75,7 +78,7 @@ impl Conn {
         } else {
             Arc::from("")
         };
-        Some(Conn { io, proto, hsts })
+        Some(Conn { peer, io, proto, hsts })
     }
 
     /// The protocol the connection speaks.
@@ -97,6 +100,7 @@ impl Conn {
         };
         Ok(Conn {
             io,
+            peer: self.peer,
             proto: self.proto,
             hsts: Arc::clone(&self.hsts),
         })

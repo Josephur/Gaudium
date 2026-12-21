@@ -719,7 +719,8 @@ fn parent(p: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
-fn read_file(path: &Path, max: usize) -> Result<Option<State>, String> {
+pub(super) fn read_file(path: &Path, max: usize) -> Result<Option<State>, String> {
+    let max = max.min(MAX_FILE);
     match fs::symlink_metadata(path) {
         Ok(m) if m.is_file() && m.len() <= max as u64 => (),
         Ok(_) => return Err("expected a regular DFusion file within the memory budget".into()),

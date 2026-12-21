@@ -56,7 +56,7 @@ function Goal({ goal: g, act, editable, disabled, teacher }) {
   </div>`;
 }
 
-export function DFusionPanel({ resident }) {
+export function DFusionPanel({ resident, onUpdate }) {
   const [info, setInfo] = useState(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
@@ -87,7 +87,7 @@ export function DFusionPanel({ resident }) {
     setBusy(true); setError(''); setMessage('');
     try {
       const result = await setDFusion(action, value);
-      setInfo(result);
+      setInfo(result); onUpdate?.(result);
       if (action === 'save') setMessage('Progress saved.');
       if (action === 'threshold') setMessage('Goal saved.');
     } catch (e) { setError(e.message); }
@@ -155,7 +155,7 @@ export function DFusionControls({ info, resident, busy, message, error, act }) {
       ${['limited', 'settled', 'error'].includes(s.phase) && html`<button class="chip" disabled=${!can || locked} onClick=${() => act('resume')}>Resume learning</button>`}
     </div>
     ${s.rollback_rank_locked && html`<p class="notice">The previous head has a different rank. Choose “Allow growth and shrink” to roll back.</p>`}
-    ${!info.control && html`<p class="notice">Use a local connection or an API key for controls.</p>`}
+    ${!info.control && html`<p class="notice">Open Gaudium on the local network to change these settings.</p>`}
     ${(s.error || error) && html`<p class="notice df-error" role="alert">${error || s.error}</p>`}
     <span class="notice" role="status">${message}</span>
   </section>`;

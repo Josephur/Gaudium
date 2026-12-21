@@ -24,6 +24,10 @@ async function getJson(path, opts = {}) {
 
 export const getProps = () => getJson('/props');
 export const getEngine = () => getJson('/gaudium/engine');
+export const manage = (action, data = {}) => getJson('/gaudium/engine', {
+  method: 'POST', headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ ...data, action }),
+});
 export const getDFusion = () => getJson('/gaudium/dfusion');
 export const setDFusion = (action, value) => getJson('/gaudium/dfusion', {
   method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, value }),
@@ -35,7 +39,7 @@ export const getLive = () => getJson('/gaudium/live');
 export const getPassage = (from, to, job) => getJson(`/gaudium/insight/passage?from=${from}&to=${to}${job == null ? '' : `&job=${job}`}`);
 // the live steering control of the served model (docs/steering.md): an admin route, so a server with keys wants the admin key
 export const setSteer = (body) => getJson('/gaudium/patch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-export const engineAction = (action, model) => getJson('/gaudium/engine', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(model ? { action, model } : { action }) });
+export const engineAction = (action, model, disabled_taps) => getJson('/gaudium/engine', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(model ? { action, model, disabled_taps } : { action }) });
 // the prompt size of a chat body without running it (gaudium-server's /gaudium/count_tokens; docs/ui.md 10) and of a text
 export const countTokens = (body) => getJson('/gaudium/count_tokens', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 export const tokenize = (content) => getJson('/tokenize', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content }) });

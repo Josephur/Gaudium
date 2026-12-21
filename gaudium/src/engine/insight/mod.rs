@@ -319,6 +319,15 @@ pub enum ProbeAsk<'a> {
     Calibrate,
 }
 
+/// Elements of one hidden row the probes of a model read: all residual streams where a model has
+/// several.
+pub fn hidden_width(spec: &crate::model_spec::ModelSpec) -> u64 {
+    match spec.family {
+        crate::model_spec::ModelFamily::Qwen4Moe => super::qwen4::insight::tap_model(spec).hidden,
+        _ => spec.hidden,
+    }
+}
+
 /// The unit a model's own probes are calibrated on: the one nearest to 23 of 25 parts of the
 /// depth (measured on the 27B, whose probes separate best at the deepest of four layers tried:
 /// mean held-out AUC 0.962, 0.971, 0.983 and 0.986 at layers 23, 35, 47 and 59 of 64;

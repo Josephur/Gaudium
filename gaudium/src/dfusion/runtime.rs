@@ -446,6 +446,24 @@ impl Runtime {
         kind: Backend,
         teacher_only: bool,
     ) -> Result<Self, String> {
+        let (binding, family) = Self::identity(cfg, direct, kind)?;
+        let format = PromptFormat::for_model(&cfg.model_dir, family)?;
+        Self::create_with_format(o, binding, tok, format, teacher_only, cfg.max_ctx)
+    }
+
+    pub(crate) fn compatible_files(
+        mut options: Options, cfg: &EngineConfig, direct: bool, paths: &[std::path::PathBuf],
+    ) -> Result<Vec<(usize, u64, bool, bool)>, String> {
+        let kind = admit(&mut options, cfg, direct)?;
+        let (binding, _) = Self::identity(cfg, direct, kind)?;
+        Ok(paths.iter().enumerate().filter_map(|(i, path)| {
+            let s = super::checkpoint::read_file(path, options.ram / 2).ok()??;
+            s.check(&binding, &options).ok()?;
+            Some((i, s.steps, s.active.is_some(), s.readonly))
+        }).collect())
+    }
+
+    fn identity(cfg: &EngineConfig, direct: bool, kind: Backend) -> Result<(Binding, ModelFamily), String> {
         let draft = match cfg.spec.as_ref().map(|s| &s.method) {
             Some(SpecMethod::DSpine { draft_model } | SpecMethod::DFlash2 { draft_model }) => {
                 Some(draft_model.as_path())
@@ -480,8 +498,7 @@ impl Runtime {
             cfg.lm_head, cfg.kv_dtype
         );
         let binding = Binding::new(&cfg.model_dir, draft, kind, vocab, &precision)?;
-        let format = PromptFormat::for_model(&cfg.model_dir, model.family)?;
-        Self::create_with_format(o, binding, tok, format, teacher_only, cfg.max_ctx)
+        Ok((binding, model.family))
     }
 
     #[cfg(test)]

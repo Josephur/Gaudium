@@ -206,7 +206,17 @@ pub fn set_calibrated(id: Option<&str>, path: &Path) {
 /// The probes model `id` runs with, if this process has read them: the file named for it, or
 /// the one its calibration made.
 pub fn of_model(id: Option<&str>) -> Option<Arc<ProbeSet>> {
-    let path = super::options::get().probes_for(id)?;
+    of_options(super::options::get(), id)
+}
+
+/// [`of_model`] by the process's own options, whichever features the last load was asked to
+/// leave off.
+pub(crate) fn of_configured(id: Option<&str>) -> Option<Arc<ProbeSet>> {
+    of_options(super::options::configured(), id)
+}
+
+fn of_options(o: &super::options::Options, id: Option<&str>) -> Option<Arc<ProbeSet>> {
+    let path = o.probes_for(id)?;
     if !super::options::probes_auto(&path) {
         return loaded(&path);
     }
