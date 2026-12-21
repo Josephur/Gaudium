@@ -38,6 +38,69 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+/// Sentinel cap passed to `mg_logit_softcap` when a drafter checkpoint sets no
+/// `final_logit_softcapping`: `1/65536 = 2^-16` is exact in IEEE-754 and keeps
+/// `|x / cap| <= 0.015625` (the kernel's small-value branch) for all normal BF16
+/// logits `|x| <= 1024`, so `bf16(bf16(tanh(bf16(x / cap))) * cap) == x` bit-for-bit
+/// while padded columns `>= VOCAB` are still masked to `-1000.0`.
+pub(super) const NO_SOFTCAP: f32 = 65536.0;
+
+/// Output logit scaling parsed from a drafter checkpoint's `config.json`.
+/// Defaults to `(mult = 1.0, cap = NO_SOFTCAP)` when absent (as in Muse Glimmer 1.5's
+/// assistant); older assistants that set `output_multiplier` / `final_logit_softcapping`
+/// get their configured values.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct DraftLogitScale {
+    pub(super) mult: f32,
+    pub(super) cap: f32,
+    pub(super) capped: bool,
+}
+
+impl Default for DraftLogitScale {
+    fn default() -> Self {
+        Self {
+            mult: 1.0,
+            cap: NO_SOFTCAP,
+            capped: false,
+        }
+    }
+}
+
+fn parse_draft_logit_scale_json(text: &str) -> Result<DraftLogitScale> {
+    let root = crate::json::parse_json(text).map_err(|e| format!("drafter config.json: {e}"))?;
+    let tc = root.get("text_config");
+    let lookup = |key: &str| -> Result<Option<f64>> {
+        let val = root.get(key).or_else(|| tc.and_then(|t| t.get(key)));
+        match val {
+            None | Some(crate::json::JsonValue::Null) => Ok(None),
+            Some(v) => {
+                let n = v.as_f64().ok_or_else(|| format!("drafter config.json: {key} is not a number"))?;
+                if !n.is_finite() || n <= 0.0 {
+                    return Err(format!("drafter config.json: {key} must be finite and > 0, got {n}").into());
+                }
+                Ok(Some(n))
+            }
+        }
+    };
+    let mult = lookup("output_multiplier")?.unwrap_or(1.0) as f32;
+    let cap_opt = lookup("final_logit_softcapping")?;
+    let (cap, capped) = match cap_opt {
+        Some(c) => (c as f32, true),
+        None => (NO_SOFTCAP, false),
+    };
+    if !mult.is_finite() || mult <= 0.0 || !cap.is_finite() || cap <= 0.0 {
+        return Err(format!("drafter config.json: invalid logit scale mult={mult} cap={cap}").into());
+    }
+    Ok(DraftLogitScale { mult, cap, capped })
+}
+
+pub(super) fn read_draft_logit_scale(draft_dir: &Path) -> Result<DraftLogitScale> {
+    let path = draft_dir.join("config.json");
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("read drafter config {}: {e}", path.display()))?;
+    parse_draft_logit_scale_json(&text)
+}
+
 type Nodes = Vec<Node>;
 
 fn push(nodes: &mut Nodes, op: Operation, after: Vec<usize>) -> usize {
@@ -458,6 +521,7 @@ fn build_dg_readout_nodes(
     slots: Slots,
     texts: &Texts,
     layout: &ModelLayout,
+    draft_scale: DraftLogitScale,
 ) -> Result<Nodes> {
     let d = &layout.draft;
     let sc = &layout.block;
@@ -482,15 +546,14 @@ fn build_dg_readout_nodes(
         [d.final_hidden, layout.lm_head, sc.logits_raw],
         vec![n_fn],
     )?;
-    tpc(
+    let scalars = [draft_scale.mult.to_bits(), draft_scale.cap.to_bits(), VOCAB as u32];
+    let args = texts.programs[slots.dg_logit_softcap_rows]
+        .args_with_scalars(&[sc.logits_raw, sc.logits_out], &scalars)?;
+    push(
         &mut n,
-        b,
-        bound,
-        slots.logit_softcap_rows,
-        texts,
-        &[sc.logits_raw, sc.logits_out],
+        Operation::Tpc(bound.launch_with_scalars(b, slots.dg_logit_softcap_rows, &args, &scalars)?),
         vec![n_lm],
-    )?;
+    );
     Ok(n)
 }
 
@@ -563,6 +626,7 @@ pub(super) fn prepare_draft_dags(
     slots: Slots,
     texts: &Texts,
     layout: &ModelLayout,
+    draft_scale: DraftLogitScale,
 ) -> Result<DraftDags> {
     let d = &layout.draft;
     let ctx_reuse = [d.ctx_k, d.ctx_v];
@@ -619,7 +683,7 @@ pub(super) fn prepare_draft_dags(
             prev_tail = all.len() - 1;
         }
         let r_start = all.len();
-        all.extend(build_dg_readout_nodes(b, bound, slots, texts, layout)?);
+        all.extend(build_dg_readout_nodes(b, bound, slots, texts, layout, draft_scale)?);
         for n in &mut all[r_start..] { n.after.clear(); }
         all[r_start].after.push(prev_tail);
         let s_start = all.len();
@@ -1233,6 +1297,36 @@ mod tests {
         assert!(shapes.iter().all(|(_, s)| !s.is_empty() && s.iter().all(|&d| d > 0)));
         let missing = std::env::temp_dir().join("gaudium-mg-no-such-drafter");
         assert!(check_draft_checkpoint(&missing).unwrap_err().contains("does not exist"));
+    }
+
+    #[test]
+    fn draft_logit_scale_reads_optional_fields_and_rejects_bad_values() {
+        // Glimmer 1.5 assistant: neither key present -> mult 1.0, uncapped (NO_SOFTCAP).
+        let d15 = parse_draft_logit_scale_json(r#"{"architectures":["DFlash2DraftModel"],"vocab_size":202048}"#).unwrap();
+        assert_eq!(d15, DraftLogitScale { mult: 1.0, cap: NO_SOFTCAP, capped: false });
+
+        // Explicit nulls -> same default.
+        let nulls = parse_draft_logit_scale_json(r#"{"output_multiplier":null,"final_logit_softcapping":null}"#).unwrap();
+        assert_eq!(nulls, DraftLogitScale::default());
+
+        // Older assistant setting both at top level.
+        let d10 = parse_draft_logit_scale_json(
+            r#"{"output_multiplier":0.19611613513818404,"final_logit_softcapping":20.0}"#,
+        ).unwrap();
+        assert!(d10.capped);
+        assert!((d10.mult - 0.19611614).abs() < 1e-6);
+        assert_eq!(d10.cap, 20.0);
+
+        // Nested under text_config.
+        let nested = parse_draft_logit_scale_json(
+            r#"{"text_config":{"output_multiplier":0.5,"final_logit_softcapping":30.0}}"#,
+        ).unwrap();
+        assert_eq!(nested, DraftLogitScale { mult: 0.5, cap: 30.0, capped: true });
+
+        // Invalid values rejected.
+        assert!(parse_draft_logit_scale_json(r#"{"output_multiplier":0.0}"#).is_err());
+        assert!(parse_draft_logit_scale_json(r#"{"final_logit_softcapping":-5.0}"#).is_err());
+        assert!(parse_draft_logit_scale_json(r#"{"output_multiplier":"bad"}"#).is_err());
     }
 
     #[test]

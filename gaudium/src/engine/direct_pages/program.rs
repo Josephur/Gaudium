@@ -40,8 +40,11 @@ pub(crate) const fn partial_rows(dim: u32, keys: u32) -> u32 {
 /// The queries of every unit of a pipeline and the tile's positions.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Geometry {
-    /// Query rows of a unit (lanes of a score row).
+    /// Query rows of a unit (lanes of a score row, e.g. 512 for `Gemm::bf16_nk` or 1024 for prefill).
     pub(crate) rows: u32,
+    /// Leading query rows weighed, multiplied by `V^T`, folded and finished (`<= rows`, multiple of 128).
+    /// Setting `live_rows < rows` (e.g. 128 for T=1 or 256 for T=16) skips dead padded rows after `K Q^T`.
+    pub(crate) live_rows: u32,
     /// Channels of a head.
     pub(crate) dim: u32,
     /// `int32`, word 0 = the tile's first row position.
@@ -89,18 +92,36 @@ impl<'a, 'k> Pipeline<'a, 'k> {
     // overwritten before its own value product was issued.
     pub(crate) fn new(kernels: &'a PageKernels<'k>, geometry: Geometry, slots: &[Span]) -> Result<Self, Error> {
         let apart = slots.iter().enumerate().all(|(i, s)| slots[..i].iter().all(|o| !o.overlaps(*s)));
-        if slots.len() < 2 || !apart || geometry.rows == 0 || geometry.dim == 0 {
-            return Err("paged attention needs two separate score slots and a query block".into());
+        if slots.len() < 2
+            || !apart
+            || geometry.rows == 0
+            || geometry.live_rows == 0
+            || geometry.live_rows > geometry.rows
+            || !geometry.live_rows.is_multiple_of(128)
+            || geometry.dim == 0
+        {
+            return Err("paged attention needs two separate score slots and a valid query block".into());
         }
         Ok(Self { kernels, geometry, slots: slots.to_vec(), last_reader: vec![None; slots.len()], next: 0, held: None })
     }
 
+    /// Update the staged chunk origin between chunks within one multi-chunk pipeline.
+    pub(crate) fn set_origin(&mut self, origin: (Span, u32)) {
+        self.geometry.origin = origin;
+    }
+
     /// Issue the value product that waits for the next unit's scores, if any.
-    fn release(&mut self, nodes: &mut Vec<Node>) {
-        if let Some((pv, exp_id, slot)) = self.held.take() {
-            self.last_reader[slot] = Some(nodes.len());
-            nodes.push(Node { op: pv, after: vec![exp_id] });
-        }
+    fn release(&mut self, nodes: &mut Vec<Node>) -> Option<usize> {
+        let (pv, exp_id, slot) = self.held.take()?;
+        let id = nodes.len();
+        self.last_reader[slot] = Some(id);
+        nodes.push(Node { op: pv, after: vec![exp_id] });
+        Some(id)
+    }
+
+    /// Issue any pending value product without consuming the pipeline (e.g. at a chunk boundary).
+    pub(crate) fn flush(&mut self, nodes: &mut Vec<Node>) -> Option<usize> {
+        self.release(nodes)
     }
 
     /// The last unit's value product. Call once after the last [`Self::unit`].
@@ -122,9 +143,10 @@ impl<'a, 'k> Pipeline<'a, 'k> {
         let keys = u.keys.subspan(0, matrix_bytes(u.key_rows, g.dim, 2))?;
         let queries = u.queries.subspan(0, matrix_bytes(g.rows, g.dim, 2))?;
         let values_t = u.values_t.subspan(0, matrix_bytes(g.dim, u.key_rows, 2))?;
-        let product = u.partial.subspan(0, matrix_bytes(g.dim, g.rows, 4))?;
+        let live = g.live_rows;
+        let product = u.partial.subspan(0, matrix_bytes(g.dim, live, 4))?;
         let sum_rows = sum_rows(u.key_rows);
-        let sums = u.partial.subspan(product.bytes(), matrix_bytes(sum_rows, g.rows, 4))?;
+        let sums = u.partial.subspan(product.bytes(), matrix_bytes(sum_rows, live, 4))?;
 
         // S^T = K Q^T. The slot's last reader has to be done before it is filled again.
         let qk = Gemm::bf16_nk(u.key_rows, g.dim, g.rows, bf(keys, g.dim), bf(queries, g.dim), bf(scores, g.rows))
@@ -134,33 +156,54 @@ impl<'a, 'k> Pipeline<'a, 'k> {
         nodes.push(Node { op: Operation::Gemm(qk), after: self.last_reader[slot].into_iter().collect() });
         self.release(nodes);
 
-        let exp = self.kernels.launch(
-            b,
-            PageKernel::Exp,
-            &[
-                (g.cursor.0, &[g.cursor.1]),
-                (g.origin.0, &[g.origin.1]),
-                (scores, &[g.rows, u.key_rows]),
-                (sums, &[g.rows, sum_rows]),
-            ],
-            &u.mask.words(exp_box(u.key_rows)),
-            space([u.key_rows, 1], [exp_box(u.key_rows), 1]),
-        )?;
+        let (exp, weights) = if live == g.rows {
+            let exp = self.kernels.launch(
+                b,
+                PageKernel::Exp,
+                &[
+                    (g.cursor.0, &[g.cursor.1]),
+                    (g.origin.0, &[g.origin.1]),
+                    (scores, &[g.rows, u.key_rows]),
+                    (sums, &[live, sum_rows]),
+                ],
+                &u.mask.words(exp_box(u.key_rows)),
+                space([u.key_rows, 1], [exp_box(u.key_rows), 1]),
+            )?;
+            (exp, scores)
+        } else {
+            let weight_bytes = matrix_bytes(u.key_rows, live, 2);
+            let weights = self.slots[slot]
+                .subspan(score_bytes, weight_bytes)
+                .map_err(|_| format!("a score slot holds fewer than {} x ({} + {}) bf16 elements", u.key_rows, g.rows, live))?;
+            let exp = self.kernels.launch(
+                b,
+                PageKernel::ExpOut,
+                &[
+                    (g.cursor.0, &[g.cursor.1]),
+                    (g.origin.0, &[g.origin.1]),
+                    (scores, &[g.rows, u.key_rows]),
+                    (weights, &[live, u.key_rows]),
+                    (sums, &[live, sum_rows]),
+                ],
+                &u.mask.words(exp_box(u.key_rows)),
+                space([u.key_rows, 1], [exp_box(u.key_rows), 1]),
+            )?;
+            (exp, weights)
+        };
         let exp_id = nodes.len();
         nodes.push(Node { op: Operation::Tpc(exp), after: vec![qk_id] });
 
-        // V^T P^T with the channels as the rows: the fastest shape the FP32 store has for a
-        // head this narrow, and still about a third of the dense rate (G2CFirm issue 93).
+        // V^T P^T with the channels as the rows, reading dense `[u.key_rows x live]` weights.
         let pv = Fp32Gemm::new(
             g.dim,
             u.key_rows,
-            g.rows,
+            live,
             BLayout::Kn,
             bf(values_t, u.key_rows),
-            bf(scores, g.rows),
-            Fp32Matrix::new(product.address(), product.bytes(), g.rows),
+            bf(weights, live),
+            Fp32Matrix::new(product.address(), product.bytes(), live),
         )
-        .map_err(|e| format!("value product {} x {} x {}: {e}", g.dim, u.key_rows, g.rows))?;
+        .map_err(|e| format!("value product {} x {} x {}: {e}", g.dim, u.key_rows, live))?;
         self.held = Some((Operation::Fp32(pv), exp_id, slot));
         Ok(())
     }

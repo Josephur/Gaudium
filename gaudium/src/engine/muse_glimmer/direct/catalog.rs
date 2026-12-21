@@ -300,7 +300,7 @@ pub(super) fn attn_gate_f32_pages_t1() -> Program {
         MG_ATTN_GATE_F32_PIN,
         space([32, 1, 1, 1, 1], [2, 1, 1, 1, 1]),
         [1],
-        Input(F32) => [HEAD_DIM, 512, N_KV_HEADS],
+        Input(F32) => [HEAD_DIM, 128, N_KV_HEADS],
         Input(Bf16) => [Q_DIM, 1],
         Output(Bf16) => [Q_DIM, 1],
     )
@@ -482,7 +482,7 @@ pub(super) fn attn_gate_f32_rows() -> Program {
         MG_ATTN_GATE_F32_PIN,
         space([32, ROWS, 1, 1, 1], [32, 1, 1, 1, 1]),
         [ROWS],
-        Input(F32) => [HEAD_DIM, 512, N_KV_HEADS],
+        Input(F32) => [HEAD_DIM, 256, N_KV_HEADS],
         Input(Bf16) => [Q_DIM, ROWS],
         Output(Bf16) => [Q_DIM, ROWS],
     )
@@ -509,6 +509,40 @@ pub(super) fn logit_softcap_rows() -> Program {
         Input(Bf16) => [VOCAB_PAD, ROWS],
         Output(Bf16) => [VOCAB_PAD, ROWS],
     )
+}
+
+/// Drafter readout scaling & padding mask: reuses the exact pinned `mg_logit_softcap_gaudi2.o`
+/// kernel, accepting any finite positive `(output_multiplier, final_logit_softcapping)` from
+/// the drafter's `config.json` (1.0 and 65536.0 when absent, passing normal BF16 logits through
+/// bit-identically while masking padded columns `>= VOCAB` to `-1000.0`).
+// TODO(rusty-bends-overhaul): prove mg_logit_softcap touches only dense [VOCAB_PAD, ROWS]
+// input/output views and masks columns >= VOCAB for every finite positive (mult, cap).
+pub(super) fn dg_logit_softcap_rows() -> Program {
+    const SIG: crate::engine::direct_abi::Sig = crate::engine::direct_abi::Sig {
+        ops: &[Input(Bf16), Output(Bf16)],
+        dims: &[&[VOCAB_PAD, ROWS], &[VOCAB_PAD, ROWS]],
+        scalars: &[1.0f32.to_bits(), super::spec::NO_SOFTCAP.to_bits(), VOCAB as u32],
+        space: space([VOCAB_PAD / 256, ROWS, 1, 1, 1], [VOCAB_PAD / 256, 1, 1, 1, 1]),
+    };
+    Program {
+        file: "mg_logit_softcap_gaudi2.o",
+        spec: g2cf_exec::tpc::KernelSpec {
+            text_sha384: MG_LOGIT_SOFTCAP_PIN,
+            operands: SIG.ops,
+            scalar_words: 3,
+            validate: |args, scalars, sp| {
+                let &[mb, cb, v] = scalars else {
+                    return Err(g2cf_exec::packets::PacketError::Job);
+                };
+                let (m, c) = (f32::from_bits(mb), f32::from_bits(cb));
+                if !m.is_finite() || m <= 0.0 || !c.is_finite() || c <= 0.0 || v != VOCAB as u32 {
+                    return Err(g2cf_exec::packets::PacketError::Job);
+                }
+                SIG.validate(args, SIG.scalars, sp)
+            },
+        },
+        sig: &SIG,
+    }
 }
 
 pub(super) fn copy_rows() -> Program {
@@ -930,12 +964,12 @@ impl Fp8Slots {
             norm_in: texts.load(rmsnorm_fp8_prog!(1, 1, 1, sidx::ATTN_IN), dir)?,
             norm_mlp: texts.load(rmsnorm_fp8_prog!(1, 1, 1, sidx::MLP_IN), dir)?,
             attn_gate: texts.load(attn_gate_fp8_prog!(AG8, MG_ATTN_GATE_FP8_PIN, Bf16, 16, 1, 1, 1), dir)?,
-            attn_gate_f32_pages: texts.load(attn_gate_fp8_prog!(AG8_F32, MG_ATTN_GATE_F32_FP8_PIN, F32, 512, 1, 1, 1), dir)?,
+            attn_gate_f32_pages: texts.load(attn_gate_fp8_prog!(AG8_F32, MG_ATTN_GATE_F32_FP8_PIN, F32, 128, 1, 1, 1), dir)?,
             swiglu: texts.load(swiglu_fp8_prog!(1, 4, 1), dir)?,
             norm_in_rows: texts.load(rmsnorm_fp8_prog!(ROWS, ROWS, 1, sidx::ATTN_IN), dir)?,
             norm_mlp_rows: texts.load(rmsnorm_fp8_prog!(ROWS, ROWS, 1, sidx::MLP_IN), dir)?,
             attn_gate_rows: texts.load(attn_gate_fp8_prog!(AG8, MG_ATTN_GATE_FP8_PIN, Bf16, 256, ROWS, 16, 1), dir)?,
-            attn_gate_f32_rows: texts.load(attn_gate_fp8_prog!(AG8_F32, MG_ATTN_GATE_F32_FP8_PIN, F32, 512, ROWS, 16, 1), dir)?,
+            attn_gate_f32_rows: texts.load(attn_gate_fp8_prog!(AG8_F32, MG_ATTN_GATE_F32_FP8_PIN, F32, 256, ROWS, 16, 1), dir)?,
             swiglu_rows: texts.load(swiglu_fp8_prog!(ROWS, INTER / 256, 1), dir)?,
             pf_norm_in: texts.load(rmsnorm_fp8_prog!(PREFILL_ROWS, PREFILL_ROWS, 22, sidx::ATTN_IN), dir)?,
             pf_norm_mlp: texts.load(rmsnorm_fp8_prog!(PREFILL_ROWS, PREFILL_ROWS, 22, sidx::MLP_IN), dir)?,
@@ -1007,6 +1041,7 @@ pub(super) struct Slots {
     pub(super) dg_conv_in: Slot,
     pub(super) dg_conv_out: Slot,
     pub(super) dg_cast: Slot,
+    pub(super) dg_logit_softcap_rows: Slot,
     // High-M prefill + on-device argmax programs.
     #[allow(dead_code)]
     pub(super) swa_stage: Slot,
@@ -1073,6 +1108,7 @@ impl Slots {
             dg_conv_in: texts.load(dg_conv_in(), dir)?,
             dg_conv_out: texts.load(dg_conv_out(), dir)?,
             dg_cast: texts.load(dg_cast_rows(), dir)?,
+            dg_logit_softcap_rows: texts.load(dg_logit_softcap_rows(), dir)?,
             swa_stage: texts.load(swa_stage(), dir)?,
             argmax_rows: texts.load(argmax_rows(), dir)?,
             pf_embed: texts.load(pf_embed(), dir)?,

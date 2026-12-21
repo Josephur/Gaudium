@@ -1039,7 +1039,7 @@ fn print_usage() {
          \x20                       (mg_*_gaudi2.o). Overrides the default build/mg-kernels\n\
          \x20                       lookup beside the binary.\n\
          \x20 GAUDIUM_MG_DRAFT_DEBUG Set (any value) = log per-cycle Muse Glimmer DFlash2\n\
-         \x20                       draft/selector/target token comparisons to stderr.\n\
+         \x20                       draft/target token comparisons to stderr.\n\
          \x20 GAUDIUM_MG_PF_PROF   Tile starts, e.g. 7680,32256 = after a Muse Glimmer load, print the\n\
          \x20                       host and device time split of single prefill tiles there\n\
          \x20 GAUDIUM_DIRECT_SKIP  mme or tpc = timing run: build the prompt programs of Muse\n\

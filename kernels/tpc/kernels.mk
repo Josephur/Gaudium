@@ -890,6 +890,7 @@ $$(KDIR)/attn_cols_$(1)_gaudi2.o: $$(TPC_SRC)/attn_cols_$(2)_gaudi2.c $$(TPC_SRC
 ATTN_COLS_OBJS += $$(KDIR)/attn_cols_$(1)_gaudi2.o
 endef
 $(eval $(call ATTN_COLS_RULE,exp,exp,))
+$(eval $(call ATTN_COLS_RULE,exp_out,exp,-DEXP_SPLIT_OUT))
 $(eval $(call ATTN_COLS_RULE,stage,stage,))
 $(eval $(call ATTN_COLS_RULE,fold,fold,))
 $(eval $(call ATTN_COLS_RULE,finish,finish,))

@@ -10,9 +10,13 @@ use crate::engine::direct_pages::program;
 use crate::engine::direct_select::{SelectGeometry, SelectScratch, SelectWeights, DEFAULT_CHUNKS};
 use g2cf_exec::arena::{Arena, Span, CACHE_LINE};
 
-/// Query rows per KV head for paged decode (`T = 1` uses 0..16, `T = 16` uses 0..256; padded to
-/// 512 so `Gemm::bf16_nk` runs one two-engine wide tile and T=1/T=16 share identical math).
+/// Query rows per KV head for `Gemm::bf16_nk` in paged decode (padded to 512 so T=1 and T=16
+/// share the exact same `K Q^T` tile geometry).
 pub(super) const DECODE_Q_ROWS: u32 = 512;
+/// Live query rows processed after `K Q^T` (`attn_cols_exp`, `V^T P^T`, `fold`, `finish`):
+/// 128 for `T = 1` (16 active query heads), 256 for `T = 16` (16 * 16 active query rows).
+pub(super) const T1_LIVE_ROWS: u32 = 128;
+pub(super) const BLOCK_LIVE_ROWS: u32 = 16 * ROWS;
 
 /// On-card selector geometry of Muse Glimmer's DFlash2 drafter.
 pub(super) const DRAFT_SELECT_GEOM: SelectGeometry = SelectGeometry {
@@ -326,16 +330,66 @@ impl PagesScratch {
         let bytes = u64::from(N_KV_HEADS) * u64::from(PF_M_ATTN) * u64::from(HEAD_DIM) * 4;
         Ok(out.subspan(s as u64 * bytes, bytes)?)
     }
-    /// Partial `[PAGE_CHANNELS x rows]` f32 of decode page `page`, KV head `head` (inside `partials`).
+    /// Byte layout inside `partials` (38 MiB, prefill-sized) during decode:
+    /// - `[0 .. 8 MiB)`: up to 16 contiguous decode pages (`4 chunks * 4 pages * 2 heads`, at most
+    ///   `4.98 MiB` for `BLOCK_LIVE_ROWS = 256` and `2.49 MiB` for `T1_LIVE_ROWS = 128`).
+    /// - `[8 MiB .. 24 MiB + 256 B)`: secondary staged-chunk buffer (`stage_k`, `stage_vt`,
+    ///   `stage_org`) used for zero-extra-HBM double-buffering inside pipelined multi-chunk DAGs.
+    // TODO(rusty-bends-overhaul): prove decode partials [0..8 MiB) and secondary stage buffers
+    // [8 MiB..24 MiB + 256) are 128-byte aligned, disjoint, and fit inside `partials`.
+    const DECODE_STAGE2_BASE: u64 = 8 << 20;
+    const STAGE_K_BYTES: u64 = N_KV_HEADS as u64 * KV_CHUNK as u64 * HEAD_DIM as u64 * 2;
+    const STAGE_VT_BYTES: u64 = N_KV_HEADS as u64 * PF_PAGES as u64 * Self::VT_PAGE_BYTES;
+
+    /// Partial `[PAGE_CHANNELS x rows]` f32 of decode page `page` (`0..16`), KV head `head`.
     pub(super) fn decode_partial(&self, rows: u32, page: usize, head: usize) -> Result<Span> {
         let unit_bytes = u64::from(Self::PAGE_CHANNELS) * u64::from(rows) * 4;
         let idx = page as u64 * u64::from(N_KV_HEADS) + head as u64;
+        let end = (idx + 1) * unit_bytes;
+        if end > Self::DECODE_STAGE2_BASE {
+            return Err("decode partial exceeds scratch budget before secondary stage buffer".into());
+        }
         Ok(self.partials.subspan(idx * unit_bytes, unit_bytes)?)
     }
-    /// All partials `[rows, PAGE_CHANNELS, N_KV_HEADS, pages]` f32 of a decode page program.
+    /// All partials `[rows, PAGE_CHANNELS, N_KV_HEADS, pages]` f32 of a decode page program (`1..=16` pages).
     pub(super) fn decode_parts(&self, rows: u32, pages: usize) -> Result<Span> {
         let bytes = pages as u64 * u64::from(N_KV_HEADS) * u64::from(Self::PAGE_CHANNELS) * u64::from(rows) * 4;
+        if bytes > Self::DECODE_STAGE2_BASE {
+            return Err("decode partials exceed scratch budget before secondary stage buffer".into());
+        }
         Ok(self.partials.subspan(0, bytes)?)
+    }
+    /// Staged key chunk `[128, KV_CHUNK, 2]` bf16 for decode stage slot `slot` (0 = `stage_k`, 1 = inside `partials`).
+    pub(super) fn decode_stage_k(&self, slot: usize) -> Result<Span> {
+        match slot {
+            0 => Ok(self.stage_k),
+            1 => Ok(self.partials.subspan(Self::DECODE_STAGE2_BASE, Self::STAGE_K_BYTES)?),
+            _ => Err("decode stage slot out of range".into()),
+        }
+    }
+    /// Whole staged `V^T` buffer (`2 * PF_PAGES * VT_PAGE_BYTES`) for decode stage slot `slot`.
+    pub(super) fn decode_stage_vt_all(&self, slot: usize) -> Result<Span> {
+        match slot {
+            0 => Ok(self.stage_vt),
+            1 => Ok(self.partials.subspan(Self::DECODE_STAGE2_BASE + Self::STAGE_K_BYTES, Self::STAGE_VT_BYTES)?),
+            _ => Err("decode stage slot out of range".into()),
+        }
+    }
+    /// Staged `V^T` operand of page `page`, KV head `head` for decode stage slot `slot`.
+    pub(super) fn decode_stage_vt(&self, slot: usize, head: usize, page: usize) -> Result<Span> {
+        if head >= N_KV_HEADS as usize || page >= PF_PAGES {
+            return Err("staged value page out of range".into());
+        }
+        let all = self.decode_stage_vt_all(slot)?;
+        Ok(all.subspan((head * PF_PAGES + page) as u64 * Self::VT_PAGE_BYTES, Self::VT_PAGE_BYTES)?)
+    }
+    /// Staged origin `[64] i32` for decode stage slot `slot`.
+    pub(super) fn decode_stage_org(&self, slot: usize) -> Result<Span> {
+        match slot {
+            0 => Ok(self.stage_org),
+            1 => Ok(self.partials.subspan(Self::DECODE_STAGE2_BASE + Self::STAGE_K_BYTES + Self::STAGE_VT_BYTES, 256)?),
+            _ => Err("decode stage slot out of range".into()),
+        }
     }
     /// Running sums `[rows, PAGE_CHANNELS, N_KV_HEADS]` f32 of a decode full layer (inside `sums`).
     pub(super) fn decode_sums(&self, rows: u32) -> Result<Span> {
@@ -1192,5 +1246,34 @@ mod tests {
         assert_eq!(l.draft.layers.len(), DG_LAYERS);
         assert!(l.draft_bytes > 4 * (1u64 << 30), "got {}", l.draft_bytes);
         assert!(l.total_bytes < 78 * (1u64 << 30), "got {}", l.total_bytes);
+    }
+
+    #[test]
+    fn decode_quad_partials_and_secondary_stage_are_aligned_and_disjoint() {
+        let bytes = ModelLayout::required_hbm_bytes();
+        let l = ModelLayout::build(0x1001_6000_8000_0000, bytes).unwrap();
+        let pg = &l.pages;
+        for rows in [T1_LIVE_ROWS, BLOCK_LIVE_ROWS] {
+            let parts16 = pg.decode_parts(rows, 16).unwrap();
+            let k1 = pg.decode_stage_k(1).unwrap();
+            let vt1 = pg.decode_stage_vt_all(1).unwrap();
+            let org1 = pg.decode_stage_org(1).unwrap();
+            let spans = [parts16, k1, vt1, org1];
+            for s in spans {
+                assert_eq!(s.address() % 128, 0, "unaligned span {:?}", s);
+                assert!(pg.partials.contains(s), "span {:?} outside partials", s);
+            }
+            for i in 0..spans.len() {
+                for j in (i + 1)..spans.len() {
+                    assert!(!spans[i].overlaps(spans[j]), "overlapping quad decode spans {i} and {j}");
+                }
+            }
+            assert!(!pg.decode_stage_k(0).unwrap().overlaps(k1));
+            assert!(!pg.decode_stage_vt_all(0).unwrap().overlaps(vt1));
+            assert!(!pg.decode_stage_org(0).unwrap().overlaps(org1));
+            let last = pg.decode_partial(rows, 15, N_KV_HEADS as usize - 1).unwrap();
+            assert!(parts16.contains(last));
+            assert_eq!(last.address() + last.bytes(), parts16.address() + parts16.bytes());
+        }
     }
 }

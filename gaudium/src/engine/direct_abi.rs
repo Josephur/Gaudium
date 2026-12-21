@@ -96,6 +96,10 @@ pub(crate) struct Program {
 
 impl Program {
     pub(crate) fn args(self, views: &[Span]) -> Result<Vec<Tensor>> {
+        self.args_with_scalars(views, self.sig.scalars)
+    }
+
+    pub(crate) fn args_with_scalars(self, views: &[Span], scalars: &[u32]) -> Result<Vec<Tensor>> {
         let args = views
             .iter()
             .zip(self.sig.dims)
@@ -103,12 +107,12 @@ impl Program {
             .collect::<std::result::Result<Vec<_>, _>>()?;
         if args.len() != views.len()
             || !matches!(
-                (self.spec.validate)(&args, self.sig.scalars, &self.sig.space),
+                (self.spec.validate)(&args, scalars, &self.sig.space),
                 Ok(())
             )
         {
             return Err(format!(
-                "invalid tensor view for {}: {:?}, expected {:?}",
+                "invalid tensor view or scalars for {}: {:?}, expected {:?}",
                 self.file,
                 views.iter().map(|v| v.bytes()).collect::<Vec<_>>(),
                 self.sig.dims
@@ -243,11 +247,25 @@ impl Bound<'_> {
             .programs
             .get(i)
             .ok_or_else(|| Error::from("missing program"))?;
+        self.launch_with_scalars(b, i, args, p.sig.scalars)
+    }
+
+    pub(crate) fn launch_with_scalars(
+        &self,
+        b: &DagBinder<'_>,
+        i: Slot,
+        args: &[Tensor],
+        scalars: &[u32],
+    ) -> Result<Launch> {
+        let p = self
+            .programs
+            .get(i)
+            .ok_or_else(|| Error::from("missing program"))?;
         b.tpc_launch(
             self.handles[i],
             &self.code[i],
             args,
-            p.sig.scalars,
+            scalars,
             p.sig.space,
             Cache::Prefetch,
         )

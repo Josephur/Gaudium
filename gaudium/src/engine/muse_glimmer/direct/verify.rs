@@ -547,6 +547,23 @@ fn run_step4_full_model_check(
         elapsed_ms / prompt.len() as f64
     );
 
+    let l0_out = model.read_layer_output_bf16(0)?;
+    let l3_out = model.read_layer_output_bf16(3)?;
+    report_stage(
+        "Layer 0 full output (sliding+RoPE)",
+        &l0_out,
+        &read_bf16_row(&ref_dir.join("L0_out.bf16"), 3, HIDDEN as usize)?,
+        1.5,
+        0.9995,
+    )?;
+    report_stage(
+        "Layer 3 full output (full+NoPE)",
+        &l3_out,
+        &read_bf16_row(&ref_dir.join("L3_out.bf16"), 3, HIDDEN as usize)?,
+        3.0,
+        0.999,
+    )?;
+
     let got_logits = model.read_logits_f32()?;
     let want_logits = read_f32_vec(&ref_dir.join("logits_final_last.f32"), VOCAB)?;
     let m = compare_f32(&got_logits, &want_logits);

@@ -7,6 +7,7 @@
 //! Geometry (`vocab_pad`, `vocab`, `rows`, `hidden`, `rank`, `chunks`) comes from the caller's
 //! model description; every kernel contract checks its tensor extents, alignment, disjointness
 //! and VLM bounds before staging.
+use crate::engine::direct_abi::pin;
 use crate::engine::direct_pages::kernels::{box_edge, space, CORES};
 use g2cf_exec::{
     arena::{Arena, Span, CACHE_LINE},
@@ -35,23 +36,6 @@ pub(crate) const TOPK: u32 = 16;
 pub(crate) const RANK: u32 = 256;
 /// Default vocabulary chunk count for `df_topk1` / `df_topk2` (<= 32 keeps `df_topk2` in registers).
 pub(crate) const DEFAULT_CHUNKS: u32 = 32;
-
-const fn pin(hex: &str) -> [u8; 48] {
-    let h = hex.as_bytes();
-    assert!(h.len() == 96);
-    let mut v = [0; 48];
-    let mut i = 0;
-    while i < h.len() {
-        let n = match h[i] {
-            c @ b'0'..=b'9' => c - b'0',
-            c @ b'a'..=b'f' => c - b'a' + 10,
-            _ => panic!("invalid pin"),
-        };
-        v[i / 2] = (v[i / 2] << 4) | n;
-        i += 1;
-    }
-    v
-}
 
 pub(crate) const TOPK1_PIN: [u8; 48] = pin("1ab33abc82b2424e0702c39621a2b144ddd035a585a9cda2a0b210b53b92cae8f074de096468dca87bb6d0071a8aaab8");
 pub(crate) const TOPK2_PIN: [u8; 48] = pin("90f44fd35632e484f7dd21726d99d60445e0f754c1ac80ca64346124a58bc2e040ed2aa63c15180c7e3a31c3f4ee9ca7");

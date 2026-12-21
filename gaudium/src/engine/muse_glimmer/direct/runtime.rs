@@ -4,8 +4,8 @@ use super::{
     abi::{Bound, Slot, Texts},
     catalog::{Fp8Slots, Slots},
     layout::{
-        Fp8Acts, Fp8Layout, Kept, ModelLayout, PagesScratch, PrefillScratch, DECODE_Q_ROWS, PF_PAGE,
-        PF_PAGES, PF_SWA_FUSED, PF_UNITS,
+        Fp8Acts, Fp8Layout, Kept, ModelLayout, PagesScratch, PrefillScratch, BLOCK_LIVE_ROWS,
+        DECODE_Q_ROWS, PF_PAGE, PF_PAGES, PF_SWA_FUSED, PF_UNITS, T1_LIVE_ROWS,
     },
     product::Dense,
     is_full_layer, Result, HEAD_DIM, HIDDEN, INTER, KV_CHUNK, KV_DIM, MAX_CHUNKS, MAX_CTX,
@@ -406,11 +406,16 @@ pub(super) fn upload_all_weights(
     Ok(())
 }
 
+/// Number of consecutive full 16K KV chunks fused into one pipelined decode DAG (`quad_chunks`).
+const DECODE_QUAD_CHUNKS: usize = 4;
+
 /// Fused decode plan for one tile height (`T = 1` or `T = 16`), using shared `direct_pages`
 /// attention for both sliding-window and full-attention layers.
 ///
 /// Layer groups fuse `full_post(4g-1)` + 3 SWA layers (`4g..4g+3`) + `full_pre(4g+3)` +
 /// chunk-0 staging (`stage[g][0]`), cutting a <=16K decode pass from 93 programs to 28.
+/// For long contexts, `quad_chunks[g][q]` fuses 4 consecutive full chunks (`c0 = 1 + 4*q`)
+/// with double-buffered staging and one combined 16-page fold.
 pub(super) struct DecodePlan {
     pub(super) embed: PreparedDag,
     /// 13 fused groups (group 0 starts at L0; groups 1..13 start at `full_post(4g - 1)`).
@@ -421,6 +426,8 @@ pub(super) struct DecodePlan {
     pub(super) tail_readout: PreparedDag,
     /// Shared page programs over the staged chunk, `[later_chunk, first_chunk][pages - 1]`.
     pub(super) pages: [Vec<PreparedDag>; 2],
+    /// Pipelined 4-chunk programs per full layer (`quad_chunks[g][q]` runs chunks `1+4q..5+4q`).
+    pub(super) quad_chunks: Vec<Vec<PreparedDag>>,
 }
 
 impl DecodePlan {
@@ -440,13 +447,22 @@ impl DecodePlan {
             // Chunk 0 is staged at the end of `self.groups[g]`.
             let p0 = pf_chunk_pages(end, 0);
             seq.push(&self.pages[1][p0 - 1]);
-            for (c, stage) in pf_stage[g].iter().enumerate().skip(1) {
+            let mut c = 1usize;
+            while c + DECODE_QUAD_CHUNKS <= pf_stage[g].len()
+                && pf_chunk_pages(end, c + DECODE_QUAD_CHUNKS - 1) == PF_PAGES
+            {
+                let q = (c - 1) / DECODE_QUAD_CHUNKS;
+                seq.push(&self.quad_chunks[g][q]);
+                c += DECODE_QUAD_CHUNKS;
+            }
+            while c < pf_stage[g].len() {
                 let pc = pf_chunk_pages(end, c);
                 if pc == 0 {
                     break;
                 }
-                seq.push(stage);
+                seq.push(&pf_stage[g][c]);
                 seq.push(&self.pages[0][pc - 1]);
+                c += 1;
             }
         }
         seq.push(if readout {
@@ -466,6 +482,11 @@ impl DecodePlan {
         let [later, first] = self.pages;
         for d in later.into_iter().chain(first) {
             let _ = session.release(d);
+        }
+        for layer_quads in self.quad_chunks {
+            for d in layer_quads {
+                let _ = session.release(d);
+            }
         }
     }
 }
@@ -505,6 +526,7 @@ struct DecodeView {
     block: bool,
     t: u32,
     q_rows: u32,
+    live_rows: u32,
     cursor: Span,
     res: [Span; 3],
     kept: Option<Kept>,
@@ -545,6 +567,7 @@ impl DecodeView {
                 block: true,
                 t: ROWS,
                 q_rows: DECODE_Q_ROWS,
+                live_rows: BLOCK_LIVE_ROWS,
                 cursor: sc.cursor,
                 res: [sc.res_a, sc.res_b, sc.res_c],
                 kept: sc.kept,
@@ -582,6 +605,7 @@ impl DecodeView {
                 block: false,
                 t: 1,
                 q_rows: DECODE_Q_ROWS,
+                live_rows: T1_LIVE_ROWS,
                 cursor: sc.cursor,
                 res: [sc.res_a, sc.res_b, sc.res_c],
                 kept: sc.kept,
@@ -847,6 +871,7 @@ fn append_decode_swa_nodes(
     }
     let geometry = Geometry {
         rows: v.q_rows,
+        live_rows: v.live_rows,
         dim: HEAD_DIM,
         cursor: (v.cursor, 1),
         origin: (v.cursor, 1),
@@ -858,7 +883,7 @@ fn append_decode_swa_nodes(
             key_rows: SWA_RING,
             queries: v.q_grouped.subspan(head as u64 * q_head_bytes, q_head_bytes)?,
             values_t: pg.swa_vt(idx_in_group, head)?,
-            partial: pg.decode_swa_partial(idx_in_group, v.q_rows, head)?,
+            partial: pg.decode_swa_partial(idx_in_group, v.live_rows, head)?,
             mask: ExpArgs {
                 block: v.t,
                 first_token: 0,
@@ -875,10 +900,10 @@ fn append_decode_swa_nodes(
         op: program::finish(
             b,
             pk,
-            [v.q_rows, PagesScratch::RING_CHANNELS, N_KV_HEADS],
+            [v.live_rows, PagesScratch::RING_CHANNELS, N_KV_HEADS],
             HEAD_DIM,
-            pg.decode_swa_sums(idx_in_group, v.q_rows)?,
-            pg.decode_swa_out(idx_in_group, v.q_rows)?,
+            pg.decode_swa_sums(idx_in_group, v.live_rows)?,
+            pg.decode_swa_out(idx_in_group, v.live_rows)?,
         )?,
         after: vec![],
     });
@@ -946,14 +971,21 @@ fn append_decode_post_nodes(
     Ok(())
 }
 
-/// Append key interleaving + value page transposes for full layer `layer`, chunk `chunk`.
-fn append_stage_chunk_nodes(
+/// Append key interleaving + value page transposes for full layer `layer`, chunk `chunk`
+/// into staging slot `slot` (0 = primary `stage_*`, 1 = secondary inside `partials`).
+/// When reusing a slot within a multi-chunk DAG, `key_after` covers prior readers of `stage_k`/
+/// `stage_org`, and `vt_after[head][page]` covers the prior `V^T P^T` reader of each page.
+#[allow(clippy::too_many_arguments)]
+fn append_stage_chunk_nodes_slot(
     nodes: &mut Vec<Node>,
     b: &DagBinder<'_>,
     pk: &PageKernels<'_>,
     layout: &ModelLayout,
     layer: usize,
     chunk: usize,
+    slot: usize,
+    key_after: Vec<usize>,
+    vt_after: Option<&[[usize; PF_PAGES]; N_KV_HEADS as usize]>,
 ) -> Result<()> {
     let ls = &layout.layers[layer];
     let pg = &layout.pages;
@@ -968,10 +1000,10 @@ fn append_stage_chunk_nodes(
             [HEAD_DIM, KV_CHUNK, N_KV_HEADS],
             keys,
             layout.chunk_starts[chunk],
-            pg.stage_k,
-            pg.stage_org,
+            pg.decode_stage_k(slot)?,
+            pg.decode_stage_org(slot)?,
         )?,
-        after: vec![],
+        after: key_after,
     });
     for head in 0..N_KV_HEADS as usize {
         for page in 0..PF_PAGES {
@@ -980,15 +1012,29 @@ fn append_stage_chunk_nodes(
                 head as u64 * half_head_bytes + (page % pages_per_half) as u64 * page_bytes,
                 page_bytes,
             )?;
-            let op = program::transpose_values(HEAD_DIM, PF_PAGE, pg.identity, values, pg.stage_vt(head, page)?)?;
-            nodes.push(Node { op, after: vec![] });
+            let op = program::transpose_values(HEAD_DIM, PF_PAGE, pg.identity, values, pg.decode_stage_vt(slot, head, page)?)?;
+            let after = vt_after.map_or_else(Vec::new, |t| vec![t[head][page]]);
+            nodes.push(Node { op, after });
         }
     }
     Ok(())
 }
 
-/// One decode page program over the staged chunk (`rows = 128` for T=1, `256` for T=16):
-/// `pages` pages of 2 KV-head units each, folded into `pg.decode_sums(rows)`.
+/// Append key interleaving + value page transposes for full layer `layer`, chunk `chunk` (slot 0).
+fn append_stage_chunk_nodes(
+    nodes: &mut Vec<Node>,
+    b: &DagBinder<'_>,
+    pk: &PageKernels<'_>,
+    layout: &ModelLayout,
+    layer: usize,
+    chunk: usize,
+) -> Result<()> {
+    append_stage_chunk_nodes_slot(nodes, b, pk, layout, layer, chunk, 0, vec![], None)
+}
+
+/// One decode page program over the staged chunk (`DECODE_Q_ROWS = 512` scores, `v.live_rows`
+/// = 128 for `T=1` or 256 for `T=16` for `exp`/`V^T P^T`/`fold`): `pages` pages of 2 KV-head
+/// units each, folded into `pg.decode_sums(v.live_rows)`.
 #[allow(clippy::too_many_arguments)]
 fn prepare_decode_pages_dag(
     session: &mut DagSession,
@@ -1008,6 +1054,7 @@ fn prepare_decode_pages_dag(
     Ok(session.prepare_tiled_windows_reusing(&reuse, |b| {
         let geometry = Geometry {
             rows: v.q_rows,
+            live_rows: v.live_rows,
             dim: HEAD_DIM,
             cursor: (v.cursor, 1),
             origin: (pg.stage_org, 64),
@@ -1021,7 +1068,7 @@ fn prepare_decode_pages_dag(
                     key_rows: PF_PAGE,
                     queries: q_span.subspan(head as u64 * q_head_bytes, q_head_bytes)?,
                     values_t: pg.stage_vt(head, page)?,
-                    partial: pg.decode_partial(v.q_rows, page, head)?,
+                    partial: pg.decode_partial(v.live_rows, page, head)?,
                     mask: ExpArgs {
                         block: v.t,
                         first_token: 0,
@@ -1035,9 +1082,126 @@ fn prepare_decode_pages_dag(
             }
         }
         pipe.finish(&mut nodes);
-        let parts = pg.decode_parts(v.q_rows, pages)?;
-        let sums = pg.decode_sums(v.q_rows)?;
-        let fold = program::fold(b, pk, [v.q_rows, PagesScratch::PAGE_CHANNELS, N_KV_HEADS], pages as u32, parts, sums, first)?;
+        let parts = pg.decode_parts(v.live_rows, pages)?;
+        let sums = pg.decode_sums(v.live_rows)?;
+        let fold = program::fold(b, pk, [v.live_rows, PagesScratch::PAGE_CHANNELS, N_KV_HEADS], pages as u32, parts, sums, first)?;
+        nodes.push(Node { op: fold, after: vec![] });
+        Ok(direct_trace::thin(direct_trace::edges(b, nodes, &reuse, &[], &what)?, direct_trace::skip()?))
+    }).map_err(|e| format!("{what} prep: {e}"))?)
+}
+
+/// One pipelined 4-chunk decode DAG for full layer `layer`, chunks `c0..c0 + DECODE_QUAD_CHUNKS`:
+/// alternates primary/secondary stage buffers (`slot 0 / 1`), streams 16 pages into contiguous
+/// `partials[0..16]`, and executes one combined 16-page `fold(first = false)` into `decode_sums`.
+/// Produces bit-identical F32 sums to 4 separate 4-page folds (left-to-right sequential add).
+#[allow(clippy::too_many_arguments)]
+fn prepare_decode_quad_dag(
+    session: &mut DagSession,
+    pk: &PageKernels<'_>,
+    v: &DecodeView,
+    layout: &ModelLayout,
+    q_span: Span,
+    layer: usize,
+    c0: usize,
+) -> Result<PreparedDag> {
+    let pg = &layout.pages;
+    let reuse = vec![
+        pg.slots[0],
+        pg.slots[1],
+        pg.decode_stage_k(0)?,
+        pg.decode_stage_vt_all(0)?,
+        pg.decode_stage_org(0)?,
+        pg.decode_stage_k(1)?,
+        pg.decode_stage_vt_all(1)?,
+        pg.decode_stage_org(1)?,
+    ];
+    let page_bytes = u64::from(PF_PAGE) * u64::from(HEAD_DIM) * 2;
+    let head_bytes = u64::from(KV_CHUNK) * u64::from(HEAD_DIM) * 2;
+    let q_head_bytes = u64::from(v.q_rows) * u64::from(HEAD_DIM) * 2;
+    let total_pages = DECODE_QUAD_CHUNKS * PF_PAGES;
+    let what = format!("decode_quad(t={},l={},c0={})", v.t, layer, c0);
+    Ok(session.prepare_tiled_windows_reusing(&reuse, |b| {
+        let geometry = Geometry {
+            rows: v.q_rows,
+            live_rows: v.live_rows,
+            dim: HEAD_DIM,
+            cursor: (v.cursor, 1),
+            origin: (pg.decode_stage_org(0)?, 64),
+        };
+        let mut pipe = Pipeline::new(pk, geometry, &pg.slots)?;
+        let mut nodes = Vec::with_capacity(DECODE_QUAD_CHUNKS * (1 + PF_PAGES * N_KV_HEADS as usize * 4) + 1);
+        let mut slot_key_readers: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
+        let mut slot_vt_readers: [Option<[[usize; PF_PAGES]; N_KV_HEADS as usize]>; 2] = [None, None];
+        for i in 0..DECODE_QUAD_CHUNKS {
+            let chunk = c0 + i;
+            let slot = i % 2;
+            let key_after = std::mem::take(&mut slot_key_readers[slot]);
+            let vt_after = slot_vt_readers[slot].take();
+            append_stage_chunk_nodes_slot(
+                &mut nodes,
+                b,
+                pk,
+                layout,
+                layer,
+                chunk,
+                slot,
+                key_after,
+                vt_after.as_ref(),
+            )?;
+            let stage_k = pg.decode_stage_k(slot)?;
+            pipe.set_origin((pg.decode_stage_org(slot)?, 64));
+            let mut vt_rd = [[0usize; PF_PAGES]; N_KV_HEADS as usize];
+            let mut last_two_exp = Vec::with_capacity(2);
+            let mut prev_ph: Option<(usize, usize)> = None;
+            for page in 0..PF_PAGES {
+                for head in 0..N_KV_HEADS as usize {
+                    let before = nodes.len();
+                    pipe.unit(b, &mut nodes, &Unit {
+                        keys: stage_k.subspan(head as u64 * head_bytes + page as u64 * page_bytes, page_bytes)?,
+                        key_rows: PF_PAGE,
+                        queries: q_span.subspan(head as u64 * q_head_bytes, q_head_bytes)?,
+                        values_t: pg.decode_stage_vt(slot, head, page)?,
+                        partial: pg.decode_partial(v.live_rows, i * PF_PAGES + page, head)?,
+                        mask: ExpArgs {
+                            block: v.t,
+                            first_token: 0,
+                            key_offset: page as u32 * PF_PAGE,
+                            window: 0,
+                            ring: 0,
+                            tile: v.t,
+                            interleaved: true,
+                        },
+                    })?;
+                    let exp_id = nodes.len() - 1;
+                    if let Some((pp, ph)) = prev_ph {
+                        debug_assert_eq!(nodes.len() - before, 3);
+                        vt_rd[ph][pp] = exp_id - 1;
+                    }
+                    if page == PF_PAGES - 1 {
+                        last_two_exp.push(exp_id);
+                    }
+                    prev_ph = Some((page, head));
+                }
+            }
+            if let Some((pp, ph)) = prev_ph {
+                let last_pv = pipe.flush(&mut nodes).ok_or("missing final value product in quad chunk")?;
+                vt_rd[ph][pp] = last_pv;
+            }
+            slot_key_readers[slot] = last_two_exp;
+            slot_vt_readers[slot] = Some(vt_rd);
+        }
+        pipe.finish(&mut nodes);
+        let parts = pg.decode_parts(v.live_rows, total_pages)?;
+        let sums = pg.decode_sums(v.live_rows)?;
+        let fold = program::fold(
+            b,
+            pk,
+            [v.live_rows, PagesScratch::PAGE_CHANNELS, N_KV_HEADS],
+            total_pages as u32,
+            parts,
+            sums,
+            false,
+        )?;
         nodes.push(Node { op: fold, after: vec![] });
         Ok(direct_trace::thin(direct_trace::edges(b, nodes, &reuse, &[], &what)?, direct_trace::skip()?))
     }).map_err(|e| format!("{what} prep: {e}"))?)
@@ -1098,14 +1262,14 @@ fn prepare_decode_plan(
                     op: program::finish(
                         b,
                         pk,
-                        [v.q_rows, PagesScratch::PAGE_CHANNELS, N_KV_HEADS],
+                        [v.live_rows, PagesScratch::PAGE_CHANNELS, N_KV_HEADS],
                         HEAD_DIM,
-                        pg.decode_sums(v.q_rows)?,
-                        pg.decode_out(v.q_rows)?,
+                        pg.decode_sums(v.live_rows)?,
+                        pg.decode_out(v.live_rows)?,
                     )?,
                     after: vec![],
                 });
-                append_decode_post_nodes(&mut nodes, b, bound, &v, texts, layout, prev_full, pg.decode_out(v.q_rows)?)?;
+                append_decode_post_nodes(&mut nodes, b, bound, &v, texts, layout, prev_full, pg.decode_out(v.live_rows)?)?;
                 prev_tail = Some(nodes.len() - 1);
             }
             for (idx, l) in (base_l..full_l).enumerate() {
@@ -1118,7 +1282,7 @@ fn prepare_decode_plan(
                 marks.push((nodes.len(), format!("layer {l} swa attn")));
                 append_decode_swa_nodes(&mut nodes, b, pk, &v, layout, l, idx)?;
                 marks.push((nodes.len(), format!("layer {l} swa post")));
-                append_decode_post_nodes(&mut nodes, b, bound, &v, texts, layout, l, pg.decode_swa_out(idx, v.q_rows)?)?;
+                append_decode_post_nodes(&mut nodes, b, bound, &v, texts, layout, l, pg.decode_swa_out(idx, v.live_rows)?)?;
                 prev_tail = Some(nodes.len() - 1);
             }
             let start = nodes.len();
@@ -1140,14 +1304,14 @@ fn prepare_decode_plan(
             op: program::finish(
                 b,
                 pk,
-                [v.q_rows, PagesScratch::PAGE_CHANNELS, N_KV_HEADS],
+                [v.live_rows, PagesScratch::PAGE_CHANNELS, N_KV_HEADS],
                 HEAD_DIM,
-                pg.decode_sums(v.q_rows)?,
-                pg.decode_out(v.q_rows)?,
+                pg.decode_sums(v.live_rows)?,
+                pg.decode_out(v.live_rows)?,
             )?,
             after: vec![],
         });
-        append_decode_post_nodes(&mut nodes, b, bound, &v, texts, layout, last_l, pg.decode_out(v.q_rows)?)?;
+        append_decode_post_nodes(&mut nodes, b, bound, &v, texts, layout, last_l, pg.decode_out(v.live_rows)?)?;
         let what = format!("decode_tail(t={})", v.t);
         Ok(direct_trace::thin(direct_trace::edges(b, nodes, &reuse, &[], &what)?, skip))
     })?;
@@ -1158,14 +1322,14 @@ fn prepare_decode_plan(
             op: program::finish(
                 b,
                 pk,
-                [v.q_rows, PagesScratch::PAGE_CHANNELS, N_KV_HEADS],
+                [v.live_rows, PagesScratch::PAGE_CHANNELS, N_KV_HEADS],
                 HEAD_DIM,
-                pg.decode_sums(v.q_rows)?,
-                pg.decode_out(v.q_rows)?,
+                pg.decode_sums(v.live_rows)?,
+                pg.decode_out(v.live_rows)?,
             )?,
             after: vec![],
         });
-        append_decode_post_nodes(&mut nodes, b, bound, &v, texts, layout, last_l, pg.decode_out(v.q_rows)?)?;
+        append_decode_post_nodes(&mut nodes, b, bound, &v, texts, layout, last_l, pg.decode_out(v.live_rows)?)?;
         let r_start = nodes.len();
         let prev_tail = r_start - 1;
         let ro = if block {
@@ -1183,6 +1347,17 @@ fn prepare_decode_plan(
     })?;
 
     let pages = prepare_decode_pages_set(session, pk, &v, layout, v.q_grouped)?;
+    let n_quads = (MAX_CHUNKS as usize - 1) / DECODE_QUAD_CHUNKS;
+    let mut quad_chunks = Vec::with_capacity(n_groups);
+    for g in 0..n_groups {
+        let full_l = 4 * g + PF_SWA_FUSED;
+        let mut layer_quads = Vec::with_capacity(n_quads);
+        for q in 0..n_quads {
+            let c0 = 1 + q * DECODE_QUAD_CHUNKS;
+            layer_quads.push(prepare_decode_quad_dag(session, pk, &v, layout, v.q_grouped, full_l, c0)?);
+        }
+        quad_chunks.push(layer_quads);
+    }
 
     Ok(DecodePlan {
         embed,
@@ -1190,6 +1365,7 @@ fn prepare_decode_plan(
         tail_no_readout,
         tail_readout,
         pages,
+        quad_chunks,
     })
 }
 
@@ -1218,14 +1394,14 @@ fn prepare_calib_dags(
                     op: program::finish(
                         b,
                         pk,
-                        [v.q_rows, PagesScratch::PAGE_CHANNELS, N_KV_HEADS],
+                        [v.live_rows, PagesScratch::PAGE_CHANNELS, N_KV_HEADS],
                         HEAD_DIM,
-                        pg.decode_sums(v.q_rows)?,
-                        pg.decode_out(v.q_rows)?,
+                        pg.decode_sums(v.live_rows)?,
+                        pg.decode_out(v.live_rows)?,
                     )?,
                     after: vec![],
                 });
-                append_decode_post_nodes(&mut nodes, b, bound, &v, texts, layout, l, pg.decode_out(v.q_rows)?)?;
+                append_decode_post_nodes(&mut nodes, b, bound, &v, texts, layout, l, pg.decode_out(v.live_rows)?)?;
                 Ok(direct_trace::edges(b, nodes, &reuse, &[], &format!("calib_post[{l}]"))?)
             })?;
             layers.push(CalibLayer::Full { group: l / 4, pre, post });
@@ -1234,7 +1410,7 @@ fn prepare_calib_dags(
                 let mut nodes = Vec::with_capacity(48);
                 append_decode_pre_nodes(&mut nodes, b, bound, &v, texts, layout, l)?;
                 append_decode_swa_nodes(&mut nodes, b, pk, &v, layout, l, 0)?;
-                append_decode_post_nodes(&mut nodes, b, bound, &v, texts, layout, l, pg.decode_swa_out(0, v.q_rows)?)?;
+                append_decode_post_nodes(&mut nodes, b, bound, &v, texts, layout, l, pg.decode_swa_out(0, v.live_rows)?)?;
                 Ok(direct_trace::edges(b, nodes, &reuse, &[], &format!("calib_swa[{l}]"))?)
             })?;
             layers.push(CalibLayer::Swa(dag));
@@ -1439,7 +1615,13 @@ fn append_pf_swa_nodes(
         nodes.push(Node { op, after: vec![] });
     }
     // A ring unit reads no origin: its rows are ring slots.
-    let geometry = Geometry { rows: PF_M_ATTN, dim: HEAD_DIM, cursor: (pf.cursors[0], 1), origin: (pf.cursors[0], 1) };
+    let geometry = Geometry {
+        rows: PF_M_ATTN,
+        live_rows: PF_M_ATTN,
+        dim: HEAD_DIM,
+        cursor: (pf.cursors[0], 1),
+        origin: (pf.cursors[0], 1),
+    };
     let mut pipe = Pipeline::new(pk, geometry, &pg.slots)?;
     for s in 0..PF_SUBS {
         for head in 0..N_KV_HEADS as usize {
@@ -1530,7 +1712,13 @@ fn prepare_pf_pages_dag(
     let head_bytes = u64::from(KV_CHUNK) * u64::from(HEAD_DIM) * 2;
     let what = format!("pf_pages({pages},{first})");
     Ok(session.prepare_tiled_windows_reusing(&reuse, |b| {
-        let geometry = Geometry { rows: PF_M_ATTN, dim: HEAD_DIM, cursor: (pf.cursors[0], 1), origin: (pg.stage_org, 64) };
+        let geometry = Geometry {
+            rows: PF_M_ATTN,
+            live_rows: PF_M_ATTN,
+            dim: HEAD_DIM,
+            cursor: (pf.cursors[0], 1),
+            origin: (pg.stage_org, 64),
+        };
         let mut pipe = Pipeline::new(pk, geometry, &pg.slots)?;
         let mut nodes = Vec::with_capacity(pages * PF_UNITS as usize * 3 + 1);
         for page in 0..pages {
@@ -1737,7 +1925,7 @@ impl ResidentModel {
         spec: &ModelSpec,
         live: &crate::live_report::LiveReporter,
     ) -> Result<Self> {
-        Self::open_and_load_mode(
+        Self::open_and_load_inner(
             model_dir,
             kernels_dir,
             h6_path,
@@ -1745,6 +1933,8 @@ impl ResidentModel {
             false,
             false,
             false,
+            true,
+            super::spec::DraftLogitScale::default(),
             None,
             Tapping::none(),
             live,
@@ -1765,6 +1955,38 @@ impl ResidentModel {
         with_block: bool,
         with_draft: bool,
         for_calibrate: bool,
+        draft_scale: super::spec::DraftLogitScale,
+        fp8_files: Option<&Fp8Files>,
+        tapping: Tapping<'_>,
+        live: &crate::live_report::LiveReporter,
+    ) -> Result<Self> {
+        Self::open_and_load_inner(
+            model_dir,
+            kernels_dir,
+            h6_path,
+            spec,
+            with_block,
+            with_draft,
+            for_calibrate,
+            false,
+            draft_scale,
+            fp8_files,
+            tapping,
+            live,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_and_load_inner(
+        model_dir: &Path,
+        kernels_dir: &Path,
+        h6_path: &Path,
+        spec: &ModelSpec,
+        with_block: bool,
+        with_draft: bool,
+        for_calibrate: bool,
+        retain_for_verify: bool,
+        draft_scale: super::spec::DraftLogitScale,
         fp8_files: Option<&Fp8Files>,
         tapping: Tapping<'_>,
         live: &crate::live_report::LiveReporter,
@@ -1793,7 +2015,11 @@ impl ResidentModel {
 
         // TODO(rusty-bends-overhaul): the arena is the tapped layout plus the
         // readers' workspace, and the layout is allocated first, in one piece.
-        let retain = tapping.plan.as_ref().map(super::taps::retain);
+        let retain = tapping
+            .plan
+            .as_ref()
+            .map(super::taps::retain)
+            .or_else(|| retain_for_verify.then_some(super::layout::Retain { query: None }));
         let req_hbm = ModelLayout::required_hbm_bytes_with(with_draft, fp8, retain);
         let tap_bytes = super::taps::workspace_bytes(tapping.plan.as_ref())?;
         let config = crate::engine::direct_owner::stock_config(req_hbm + tap_bytes)?;
@@ -1918,6 +2144,7 @@ impl ResidentModel {
                 slots,
                 &texts,
                 &layout,
+                draft_scale,
             )?)
         } else {
             None
@@ -2421,6 +2648,18 @@ impl ResidentModel {
         let mut seq: Vec<&PreparedDag> = Vec::with_capacity(64);
         self.t1_plan.append(end, embed.is_none(), need_logits, &self.prefill_dags.pf_stage, &mut seq);
         Self::run_beside(self.taps.as_mut(), &mut self.session, &seq, "one-row step")
+    }
+
+    pub(super) fn read_layer_output_bf16(&mut self, layer: usize) -> Result<Vec<u8>> {
+        let span = self
+            .layout
+            .scratch
+            .kept
+            .and_then(|k| k.output(layer))
+            .ok_or_else(|| format!("layer {layer} output was not retained"))?;
+        Ok(self
+            .session
+            .download_range(self.hbm, self.layout.offset(span), span.bytes())?)
     }
 
     pub(super) fn read_logits_f32(&mut self) -> Result<Vec<f32>> {
