@@ -23,6 +23,13 @@ the NLL of the forced tokens, taken from the log-probability readout of each for
 softmax of the whole logits row at temperature 1). The engine exposes no full-vocabulary logits, so the suite has no
 true KL divergence; `nll delta` is the cross-entropy measure in its place.
 
+Muse-Glimmer-1.5-30B runs on its Direct-SCAL engine: pass
+`--config tools/quality/variants.muse-glimmer-direct.json` and a `--gaudium` wrapper that appends
+`--mg-direct <H6>` to `--generate` commands. Its `fp8` variant quantises the attention and MLP
+projections to FP8-143 with one power-of-two scale per matrix (embeddings, `lm_head`, norms and K/V
+stay BF16) and needs the activation table `gaudium --fp8-calibrate --model <dir> --prompt-file <f>
+--mg-direct <H6>` writes to `<model>-gaudium-pc/act_scales_lc.txt`.
+
 ## Bars
 
 A variant fails when its perplexity is more than `ppl_ratio_max` times the reference's, its
