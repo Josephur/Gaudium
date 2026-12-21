@@ -65,8 +65,10 @@ rows and `moe-spikes` shows three long steps. All three ran on one Gaudi 2.
 
 ## Capture on one card
 
-Both supported targets use Direct-SCAL with one lane. Qwen4 uses
-4,096 positions. Qwen3.8 DSpine supports 4,096 or 262,144 positions. Use the [Direct setup and lease rules](g2cfirm.md). The
+Every Direct-SCAL target with one lane can capture (see [the tap
+interface](#the-tap-interface)). Qwen4 uses 4,096 positions. Qwen3.8
+DSpine supports 4,096 or 262,144 positions. Muse Glimmer 1.5 serves any
+context it loads. Use the [Direct setup and lease rules](g2cfirm.md). The
 observatory requires the observer release of the
 [Gaudium NIC firmware](../firmware/nic-core/README.md). Its full SHA-256 is
 `33ba639103de244b938a6d4ec81a0fa372cbd0ae325bbebe19c9fdc84def3130`.
@@ -76,8 +78,10 @@ firmware untouched.
 
 Set `NIC` to the checked image and `H6` to the verified coefficient source.
 Stage each required profile in its own new private absolute directory.
-For Qwen4, `MME` must be the pinned Reports image. Direct DSpine uses stock
-compute firmware. The setup and preflight commands run off the card.
+For Qwen4, `MME` must be the pinned Reports image. Direct DSpine and Muse
+Glimmer use stock compute firmware and can share one profile
+(`--direct-nic-profile`, of which `--q3-nic-profile` is the older
+spelling). The setup and preflight commands run off the card.
 
 ```sh
 direct_profile() (
@@ -93,8 +97,8 @@ direct_profile() (
 gaudium --q4-nic-profile stage "$MME" "$NIC" "$Q4_PROFILE"
 direct_profile "$Q4_PROFILE" gaudium --q4-nic-profile preflight "$Q4_PROFILE"
 
-gaudium --q3-nic-profile stage "$NIC" "$DS_PROFILE"
-direct_profile "$DS_PROFILE" gaudium --q3-nic-profile preflight "$DS_PROFILE"
+gaudium --direct-nic-profile stage "$NIC" "$DS_PROFILE"
+direct_profile "$DS_PROFILE" gaudium --direct-nic-profile preflight "$DS_PROFILE"
 ```
 
 Run **one** of the following in an exclusive card lease. Keep the lease
@@ -115,11 +119,19 @@ direct_profile "$Q4_PROFILE" gaudium --observatory-trace "$TRACE" --generate \
 direct_profile "$DS_PROFILE" gaudium --observatory --serve \
   --model "dense=$DS_MODEL" --draft-model "dense=$DSPINE" --draft-k 15 \
   --kernels "$KERNELS" --precision dense=bf16 --max-ctx 4096 --parallel 1 \
-  --q3-direct "$H6" --q3-direct-nic "$DS_PROFILE" --no-vision \
+  --q3-direct "$H6" --direct-nic "$DS_PROFILE" --no-vision \
   --ui-dir "$UI" --host 127.0.0.1 --port "$PORT"
 ```
 
-Either target supports both modes. For [mixed servers](g2cfirm.md), give
+```sh
+direct_profile "$DS_PROFILE" gaudium --observatory --serve \
+  --model "glimmer=$MG_MODEL" --kernels "$KERNELS" --precision glimmer=bf16 \
+  --max-ctx 4096 --parallel 1 --mg-direct "$H6" --direct-nic "$DS_PROFILE" \
+  --ui-dir "$UI" --host 127.0.0.1 --port "$PORT"
+```
+
+`--direct-nic` gives the staged profile to every stock-firmware Direct
+alias of the server. Every target supports both modes. For [mixed servers](g2cfirm.md), give
 each Direct alias its matching staged profile and use `--observatory` before
 `--serve`. Only Direct workers publish these frames. The parent serves
 the stream while workers forward completed observations over their existing
@@ -271,9 +283,17 @@ tap: the engine keeps such rows in planes of their own when a load asks
 for a feature, and only then.
 
 **The step hook** (`Taps`): the engine binds once after discovery,
-calls `begin` per request and `stage` after each drained target program
-with the lane, the context position, the rows the program ran and how
-many of them were committed. It closes the taps before its session. Everything else is decided in shared code from the
+calls `begin` per request, `prefilled` once the prompt's keys are in the
+cache, `step` after each drained target program with the lane, the
+context position, the rows the program ran and how many of them were
+committed, and `end` at the request boundary. It runs the program that
+follows a step through `beside`, and closes the taps before its
+session. `step` copies the rows the readers need out of the step's
+planes. `beside` publishes them on a thread of its own while the card
+runs the next program, so a reader's time is not added to the step. The
+readouts of a step are always published before the next step is staged
+or the request ends, and the worker link sends each one after the tokens
+of its own step. Everything else is decided in shared code from the
 description and the process flags: the radar's unit (the attention unit
 nearest four fifths of the depth unless `--context-radar-layer` names
 one), the probes' unit (the one their file was made on), the NIC
@@ -281,8 +301,8 @@ workspace and its place in the memory plan, staging, scoring, frame
 delivery and the worker link's frames.
 
 A new Direct engine gets all three features by writing those two
-descriptions and three calls. Qwen3.8 (DSpine) and Qwen4 Direct are on
-it.
+descriptions and six calls. Qwen3.8 (DSpine), Qwen4 and Muse Glimmer
+1.5 Direct are on it.
 
 | Model shape | How the shared module handles it |
 |---|---|
@@ -305,12 +325,46 @@ with the number that does not fit, never by name and never silently.
   plane by a build-time constant of 10,240 bytes (5,120 BF16 values). On
   a model with another row stride only the first row of a step is at an
   address the core can form, so the observer samples row 0 of each step
-  and says so in the frame (`sampled_rows`). Lifting it needs the stride in
-  the observer's configuration word, which is a firmware change.
-* *Lanes*: the batched Direct workers (`--parallel` above 1) run all
-  lanes through one activation scratch and keep no rows per lane. A load
+  and says so in the frame (`sampled_rows`). Muse Glimmer 1.5 (6,656
+  values) is such a model. Lifting it needs the stride in the observer's
+  configuration word, which is a firmware change.
+* *Lanes*: the batched Direct workers (`--parallel` above 1) are
+  separate step programs that do not implement the interface yet. A load
   with more than one lane is served with the taps off and `/props` says
-  why.
+  why. This is unfinished work, not a hardware limit: the interface
+  already carries a lane in every call.
+
+### What each tap costs
+
+Measured on the card: greedy, one lane, 4,096-token context, 160 new tokens
+of one fixed prompt, medians of repeated requests. Each cell is decode
+tok/s of the speculative loop, then of `K=0`. "Off" is the same NIC
+profile with no tap flag. The mind reader's probes are the ones the model
+made at its load.
+
+| Model, loop (one target step, mean accepted tokens) | Off | Radar | Mind Reader | Observatory | All three |
+|---|---|---|---|---|---|
+| Qwen3.8-27B BF16, DSpine K=15 (28.20 ms, 4.10) | 145.50 / 42.11 | 141.94 / 41.77 | 145.05 / 42.04 | 145.41 / 42.10 | 141.51 / 41.72 |
+| Qwen4-35B-A3B BF16, DFlash2 (10.02 ms, 2.19) | 218.83 / 147.95 | 214.53 / 145.54 | 217.47 / 147.17 | 217.45 / 142.85 | 212.17 / 140.59 |
+| Muse Glimmer 1.5 30B BF16, DFlash2 block verifier (44.63 ms, 12.31) | 275.8 / 35.99 | 258.0 / 35.91 | 276.3 / 35.92 | 275.2 / 35.98 | 259.2 / 35.83 |
+| Muse Glimmer 1.5 30B FP8 dense weights, DFlash2 block verifier (33.17 ms, 11.43) | 344.6 / 58.86 | 317.7 / 58.67 | 344.7 / 58.72 | 342.3 / 58.87 | 316.9 / 58.60 |
+
+* The replies are the same text in every cell of a row, and the
+  speculative loop's reply is the `K=0` reply.
+* Device memory for all three taps: two buffers and 12.6 MiB on Glimmer
+  (10.70 MiB of kept planes, 1.77 MiB of reader workspace; 1.89 MiB with a
+  full probe set during calibration), two buffers of reader workspace on
+  the Qwen models. All of it is in the load's memory plan before the first
+  step.
+* Mind Reader and the Observatory are within run-to-run noise of off on
+  the speculative loops. The radar is the tap with a cost: 2 % on the
+  Qwen models, 6.5 % (BF16) and 7.8 % (FP8) on Glimmer's block verifier,
+  whose one step hands over 16 query row groups: about 3 ms a step at
+  either precision ([Context Radar on Direct-SCAL](context-radar.md#on-direct-scal)).
+* Qwen4's `K=0` loop loses 3.4 % with the observatory on: its steps are
+  the shortest (6.8 ms), and the Qwen owners still deliver a step's
+  readouts between two steps (`stage`), not beside the next one
+  (`step` and `beside`, which Glimmer's owner uses).
 
 ## Collection and ownership
 

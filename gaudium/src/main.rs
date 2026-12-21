@@ -301,9 +301,9 @@ fn print_usage() {
          \x20 --observatory-trace <file>\n\
          \x20                       Before --generate, write the same Direct records as JSON Lines to\n\
          \x20                       a new private file. Includes routes or sampled activation peaks.\n\
-         \x20                       Requires --q3-direct-nic or the Qwen4 token plan with --q4-direct-nic.\n\
+         \x20                       Requires --direct-nic or the Qwen4 token plan with --q4-direct-nic.\n\
          \x20 --context-radar       Off by default. On Wave, use --nic-firmware. On Direct, use\n\
-         \x20                       --q3-direct-nic or --q4-direct-nic. One NIC core keeps\n\
+         \x20                       --direct-nic or --q4-direct-nic. One NIC core keeps\n\
          \x20                       a summary of every chunk of the context (the summed keys of one\n\
          \x20                       attention layer) and, for each decode step, scores the step's\n\
          \x20                       queries against every summary. A request that asks\n\
@@ -332,7 +332,7 @@ fn print_usage() {
          \x20                       default: the one nearest to four fifths of the depth)\n\
          \x20 --mind-reader [auto | <probes file> | <model id>=auto | <model id>=<probes file>]\n\
          \x20                       Off by default. On Wave, use --nic-firmware. On Direct, use\n\
-         \x20                       --q3-direct-nic or --q4-direct-nic. One NIC core runs\n\
+         \x20                       --direct-nic or --q4-direct-nic. One NIC core runs\n\
          \x20                       the file's linear probes on the hidden state of every generated\n\
          \x20                       token (the output rows of the layer the file names). A request\n\
          \x20                       that asks (\"gaudium_insight\": true) gets the values on its\n\
@@ -1232,13 +1232,18 @@ fn print_usage() {
          \x20 --q3-direct-model <id> With --serve, select a Direct Qwen3.8 alias by ID.\n\
          \x20                       Repeat for BF16 and FP8. Use --draft-model id=path for\n\
          \x20                       DSpine and --model-vision id=host or off. A staged\n\
-         \x20                       --q3-direct-nic profile is needed for NIC taps only.\n\
-         \x20 --q3-nic-profile stage <nic> <dir>  Stage a guarded NIC with stock compute.\n\
-         \x20 --q3-nic-profile preflight <dir>    Verify a staged profile offline.\n\
+         \x20                       --direct-nic profile is needed for NIC taps only.\n\
+         \x20 --direct-nic-profile stage <nic> <dir>  Stage a guarded NIC with stock compute.\n\
+         \x20 --direct-nic-profile preflight <dir>    Verify a staged profile offline.\n\
+         \x20                       (--q3-nic-profile is the older spelling.)\n\
          \x20                       --q3-direct-worker is an internal socket entry point.\n\
-         \x20 --q3-direct-nic <dir> Staged Direct NIC profile for radar, mind reader or\n\
-         \x20                       observatory. With no taps, just verify the profile.\n\
-         \x20                       Without a profile, use stock NICs.\n\
+         \x20 --direct-nic <dir>    Staged Direct NIC profile for radar, mind reader or\n\
+         \x20                       observatory on every Direct backend that runs the stock\n\
+         \x20                       compute firmware (--q3-direct, --mg-direct). With no taps,\n\
+         \x20                       just verify the profile. Without a profile, use stock NICs.\n\
+         \x20                       Qwen4 Direct has its own profile (--q4-direct-nic): it\n\
+         \x20                       carries another MME image.\n\
+         \x20 --q3-direct-nic <dir> The older spelling of --direct-nic, for --q3-direct only.\n\
          \x20 --q4-direct <H6>      Direct-SCAL for Qwen4-35B-A3B BF16 on Linux x86-64.\n\
          \x20                       Plain --generate uses text at context 4096 by default.\n\
          \x20                       One-lane DFlash2 and DFusion runs support host vision\n\
@@ -1300,7 +1305,8 @@ fn print_usage() {
          \x20                       accepted. Omit both to learn a seed with DFusion.\n\
          \x20 --mg-direct-model <id> With --serve, select a Direct Muse Glimmer alias.\n\
          \x20                       Repeat for more IDs. Use --draft-model id=dir for its\n\
-         \x20                       assistant. Only one lane supports drafting and vision.\n\
+         \x20                       assistant. Only one lane supports drafting, vision and,\n\
+         \x20                       with a staged --direct-nic profile, the NIC taps.\n\
          \x20 --mg-direct-verify <model> <ref> <kernels> <H6>  Verify Muse Glimmer Direct-SCAL\n\
          \x20                       kernels, layers and full-model logits against CPU references\n\
          \x20                       (opens the leased card; no server).\n\
@@ -2362,6 +2368,8 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
     let mut direct_nic = None;
     let mut q3_h6: Option<PathBuf> = None;
     let mut q3_nic: Option<PathBuf> = None;
+    // One staged profile for every Direct backend on the stock compute firmware.
+    let mut stock_nic: Option<PathBuf> = None;
     let mut direct_g2r1 = None;
     let mut direct_plan = None;
     let mut save_readout = None;
@@ -2388,10 +2396,14 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
         generation_flags.push(flag);
         match flag {
             "--generate" => {}
-            "--q3-direct" | "--q3-direct-nic" => {
-                let slot = if flag == "--q3-direct" { &mut q3_h6 } else { &mut q3_nic };
+            "--q3-direct" | "--q3-direct-nic" | "--direct-nic" => {
+                let slot = match flag {
+                    "--q3-direct" => &mut q3_h6,
+                    "--q3-direct-nic" => &mut q3_nic,
+                    _ => &mut stock_nic,
+                };
                 let path = PathBuf::from(next_val(&mut i, flag)?);
-                if path.as_os_str().is_empty() || (flag == "--q3-direct-nic" && !path.is_absolute()) || slot.replace(path).is_some() {
+                if path.as_os_str().is_empty() || (flag != "--q3-direct" && !path.is_absolute()) || slot.replace(path).is_some() {
                     return Err(format!("{flag} requires one path and the NIC directory must be absolute"));
                 }
             }
@@ -2964,10 +2976,12 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
         || save_prefill.is_some()
         || resume_prefill.is_some()
         || step_prefill;
-    gaudium::observatory::validate_targets(direct_h6.is_some(), direct_nic.is_some(), q3_h6.is_some(), q3_nic.is_some())?;
-    if q3_nic.is_some() && q3_h6.is_none() {
-        return Err("--q3-direct-nic requires --q3-direct".into());
-    }
+    let (q3_nic, mg_nic) = gaudium::observatory::stock_profiles(stock_nic, q3_nic, q3_h6.is_some(), mg_h6.is_some())?;
+    gaudium::observatory::validate_targets(&[
+        (direct_h6.is_some(), direct_nic.is_some()),
+        (q3_h6.is_some(), q3_nic.is_some()),
+        (mg_h6.is_some(), mg_nic.is_some()),
+    ])?;
     if mg_dflash2.is_some() && mg_h6.is_none() {
         return Err("--mg-dflash2 requires --mg-direct".into());
     }
@@ -3546,8 +3560,8 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
             match mg_dflash2.as_deref() {
-                Some(dir) => gaudium::engine::muse_glimmer::direct::load_spec(&cfg, h6, dir)?,
-                None => gaudium::engine::muse_glimmer::direct::load(&cfg, h6)?,
+                Some(dir) => gaudium::engine::muse_glimmer::direct::load_spec(&cfg, h6, dir, mg_nic.as_deref())?,
+                None => gaudium::engine::muse_glimmer::direct::load(&cfg, h6, mg_nic.as_deref())?,
             }
         }
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -4170,7 +4184,7 @@ fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
     gaudium::signals::install();
     let mut engine: Box<dyn GenEngine> = match mg_h6.as_deref() {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        Some(h6) => gaudium::engine::muse_glimmer::direct::load(&cfg, h6)?,
+        Some(h6) => gaudium::engine::muse_glimmer::direct::load(&cfg, h6, None)?,
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         Some(_) => return Err("--mg-direct requires Linux x86-64".into()),
         None => load_engine(&cfg)?,
@@ -4727,6 +4741,8 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
     let mut direct_nic = None;
     let mut q3_h6: Option<PathBuf> = None;
     let mut q3_nic: Option<PathBuf> = None;
+    // One staged profile for every Direct backend on the stock compute firmware.
+    let mut stock_nic: Option<PathBuf> = None;
     let mut direct_reader = None;
     let mut direct_plan = None;
     let mut mg_h6: Option<PathBuf> = None;
@@ -4855,10 +4871,14 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
         serve_flags.push(flag);
         match flag {
             "--serve" => {}
-            "--q3-direct" | "--q3-direct-nic" => {
-                let slot = if flag == "--q3-direct" { &mut q3_h6 } else { &mut q3_nic };
+            "--q3-direct" | "--q3-direct-nic" | "--direct-nic" => {
+                let slot = match flag {
+                    "--q3-direct" => &mut q3_h6,
+                    "--q3-direct-nic" => &mut q3_nic,
+                    _ => &mut stock_nic,
+                };
                 let path = PathBuf::from(next_val(&mut i, flag)?);
-                if path.as_os_str().is_empty() || (flag == "--q3-direct-nic" && !path.is_absolute()) || slot.replace(path).is_some() {
+                if path.as_os_str().is_empty() || (flag != "--q3-direct" && !path.is_absolute()) || slot.replace(path).is_some() {
                     return Err(format!("{flag} requires one path and the NIC directory must be absolute"));
                 }
             }
@@ -5684,10 +5704,12 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
         switch_hold_secs,
     };
     gaudium::weight_patch::options().validate_server(&cfg.models, cfg.mock_engine.is_some(), build_cache)?;
-    gaudium::observatory::validate_targets(direct_h6.is_some(), direct_nic.is_some(), q3_h6.is_some(), q3_nic.is_some())?;
-    if q3_nic.is_some() && q3_h6.is_none() {
-        return Err("--q3-direct-nic requires --q3-direct".into());
-    }
+    let (q3_nic, mg_nic) = gaudium::observatory::stock_profiles(stock_nic, q3_nic, q3_h6.is_some(), mg_h6.is_some())?;
+    gaudium::observatory::validate_targets(&[
+        (direct_h6.is_some(), direct_nic.is_some()),
+        (q3_h6.is_some(), q3_nic.is_some()),
+        (mg_h6.is_some(), mg_nic.is_some()),
+    ])?;
     // The standalone DFusion spelling selects the same isolated owner and
     // request protocol as an explicitly routed alias, even without NIC taps.
     if cfg.dfusion.is_some() && cfg.models.len() == 1
@@ -5726,7 +5748,7 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
                 h6: PathBuf::from(h6),
                 profile: direct_nic.map(PathBuf::from),
             }),
-            mg_h6.map(|h6| gaudium::server::DirectAliases { ids: &mg_models, h6, profile: None }),
+            mg_h6.map(|h6| gaudium::server::DirectAliases { ids: &mg_models, h6, profile: mg_nic }),
             direct_reader.as_deref(),
             direct_plan.as_deref(),
         );
@@ -5946,7 +5968,7 @@ fn main() {
         }
         return;
     }
-    if args.get(1).is_some_and(|a| a == "--q3-nic-profile") {
+    if args.get(1).is_some_and(|a| matches!(a.as_str(), "--direct-nic-profile" | "--q3-nic-profile")) {
         #[cfg(all(target_os = "linux",target_arch = "x86_64"))]
         let result=gaudium::engine::qwen3::direct::nic_profile(&args[2..]);
         #[cfg(not(all(target_os = "linux",target_arch = "x86_64")))]
@@ -6176,11 +6198,11 @@ fn main() {
             eprintln!("FAIL: Direct-SCAL requires --generate or --serve without global runtime options except Direct NIC taps");
             process::exit(2);
         }
-        if direct_tap_args > 0 && !args.iter().any(|a| matches!(a.as_str(), "--q4-direct-nic" | "--q3-direct-nic")) {
+        if direct_tap_args > 0 && !args.iter().any(|a| matches!(a.as_str(), "--q4-direct-nic" | "--q3-direct-nic" | "--direct-nic")) {
             if args.iter().any(|a| a == "--q4-direct") {
                 eprintln!("FAIL: Direct NIC taps require --q4-direct-nic and --q4-direct-plan token");
             } else {
-                eprintln!("FAIL: Direct NIC taps require --q3-direct-nic");
+                eprintln!("FAIL: Direct NIC taps require --direct-nic");
             }
             process::exit(2);
         }

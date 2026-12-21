@@ -95,6 +95,9 @@ pub struct Reply<'a> {
     pub logprobs: &'a [Option<f64>],
     /// The reply begins inside the model's reasoning (the prompt opened it).
     pub starts_reasoning: bool,
+    /// The end of the prompt, for a mark the prompt begins and the reply finishes (a
+    /// chat form whose reasoning opens with the turn header and the model's first tokens).
+    pub lead: &'a [u8],
     /// The marks that open and close the reasoning in this model's text.
     pub think_open: &'a [u8],
     pub think_close: &'a [u8],
@@ -126,7 +129,8 @@ fn occurrences(text: &[u8], mark: &[u8]) -> Vec<(usize, usize)> {
 pub fn label_reply(r: &Reply<'_>) -> Vec<Labels> {
     let n = r.pieces.len();
     let mut spans = Vec::with_capacity(n);
-    let mut text = Vec::new();
+    // (a mark that ends inside the prompt is the caller's: `starts_reasoning`)
+    let mut text = r.lead.to_vec();
     for p in r.pieces {
         spans.push((text.len(), text.len() + p.len()));
         text.extend_from_slice(p);
@@ -568,7 +572,24 @@ mod tests {
     }
 
     fn reply<'a>(pieces: &'a [Vec<u8>], logprobs: &'a [Option<f64>], starts: bool, asked: Option<&'static str>) -> Reply<'a> {
-        Reply { pieces, logprobs, starts_reasoning: starts, think_open: b"<think>", think_close: b"</think>", asked }
+        Reply { pieces, logprobs, starts_reasoning: starts, lead: b"", think_open: b"<think>", think_close: b"</think>", asked }
+    }
+
+    #[test]
+    fn a_mark_begun_by_the_prompt_and_finished_by_the_reply_opens_the_reasoning() {
+        let pieces: Vec<Vec<u8>> = [" to=self", "<|message|>", "plan", " it", "<|end|>", "<|start|>assistant", "<|message|>", "done"]
+            .iter()
+            .map(|p| p.as_bytes().to_vec())
+            .collect();
+        let lps = vec![None; pieces.len()];
+        let open = b"<|start|>assistant to=self<|message|>";
+        let mut r = Reply { pieces: &pieces, logprobs: &lps, starts_reasoning: false, lead: b"<|end|><|start|>assistant", think_open: open, think_close: b"<|end|>", asked: None };
+        let thinking: Vec<i8> = label_reply(&r).iter().map(|l| l[2]).collect();
+        // the tokens of a mark carry no label; the rows between the marks are the reasoning
+        assert_eq!(thinking, [UNKNOWN, UNKNOWN, YES, YES, UNKNOWN, NO, NO, NO]);
+        // without the prompt's end the mark is not seen
+        r.lead = b"";
+        assert!(label_reply(&r).iter().all(|l| l[2] != YES));
     }
 
     #[test]

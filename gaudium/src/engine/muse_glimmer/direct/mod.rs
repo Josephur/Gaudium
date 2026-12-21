@@ -13,6 +13,7 @@ mod product;
 mod runtime;
 mod sample;
 mod spec;
+mod taps;
 mod verify;
 pub mod worker;
 

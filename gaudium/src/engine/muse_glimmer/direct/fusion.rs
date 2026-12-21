@@ -331,6 +331,11 @@ pub(super) trait Target {
     fn absorb(&mut self) -> Result<()>;
     /// One `T = 1` step. Return the target pick after `token` at `pos`.
     fn step(&mut self, token: u32, pos: u32) -> Result<u32>;
+    /// The step hook: of the `width`-row pass at `pos`, the first `rows`
+    /// rows are final (their inputs are the anchor and emitted tokens).
+    fn committed(&mut self, _pos: u32, _width: u32, _rows: usize) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -490,6 +495,7 @@ pub(super) fn decode(
                 on_token: &mut *on_token,
             }
             .push(next);
+            target.committed(pos, 1, 1).map_err(Fail::device)?;
             live.step(1, 0, 0);
             match plan.source {
                 Source::Seed => fusion.call(Call::SeedProgress {
@@ -581,6 +587,10 @@ pub(super) fn decode(
             }
         }
         let emitted = out.generated.len() - before;
+        // TODO(rusty-bends-overhaul): a pass that reached emission emits at
+        // least one token, and its first `emitted` rows read only the anchor
+        // and emitted tokens.
+        target.committed(pos, ROWS, emitted).map_err(Fail::device)?;
         let accepted = a.min(emitted);
         out.accepted += accepted as u64;
         for slot in out.accepted_at_pos.iter_mut().take(accepted) {

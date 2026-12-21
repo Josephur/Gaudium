@@ -1,0 +1,298 @@
+//! What Muse Glimmer Direct tells the shared taps (`engine/insight/direct`):
+//! its description, which planes its layout keeps for them and where a
+//! step's rows are. It names no reader: which unit is read, by which core
+//! and for which feature is decided by the shared module.
+use super::{
+    is_full_layer,
+    layout::{ModelLayout, Retain},
+    HEAD_DIM, HIDDEN, KV_CHUNK, N_KV_HEADS, N_LAYERS, Q_DIM, ROWS,
+};
+use crate::{
+    core::kv_cache::KvDtype,
+    engine::{
+        insight::{
+            self as shared,
+            direct::{
+                observer::{Model, Source},
+                DirectPlan, TapSource, Taps, VerifiedArcs, View,
+            },
+            QueryOrder, TapModel, Unit,
+        },
+    },
+};
+use g2cf_exec::{
+    arena::Span,
+    runtime::dag::{DagSession, ResidentBuffer},
+};
+use std::path::Path;
+
+/// The step tensors of this engine. Sliding-window layers keep a ring of
+/// keys, not the context, so only the full-attention layers (every fourth)
+/// are attention units; they apply no rotary embedding, and their grouped
+/// queries and chunked key caches are in the order the shared readers take.
+pub(super) fn model() -> TapModel {
+    let attention: Vec<u64> = (0..N_LAYERS as u64)
+        .filter(|&l| is_full_layer(l as usize))
+        .collect();
+    let (nkv, dh) = (u64::from(N_KV_HEADS), u64::from(HEAD_DIM));
+    TapModel {
+        family: "Muse Glimmer",
+        unit: Unit::Layer,
+        units: N_LAYERS as u64,
+        hidden: u64::from(HIDDEN),
+        hidden_stride: 2 * u64::from(HIDDEN),
+        hidden_bf16: true,
+        default_radar_unit: shared::default_radar_unit(N_LAYERS as u64, &attention),
+        attention_units: attention,
+        nkv,
+        gq: u64::from(Q_DIM) / (nkv * dh),
+        dh,
+        query_order: QueryOrder::HeadGroupRows,
+        kv_dtype: KvDtype::KvBf16,
+        kv_chunk: u64::from(KV_CHUNK),
+        watchdog_unit: N_LAYERS as u64 - 1,
+        hidden_name: |l| format!("L{l}_out"),
+        query_name: |l| format!("L{l}_q"),
+        kcache_name: |l| format!("L{l}_k"),
+    }
+}
+
+/// The taps a one-lane load runs at `max_ctx` with the model's `probes`.
+/// `profile`: whether a staged NIC profile was given to it.
+pub(super) fn plan(
+    max_ctx: u64,
+    probes: Option<&Path>,
+    profile: bool,
+) -> Result<Option<DirectPlan>, String> {
+    let plan = DirectPlan::new(model(), max_ctx, 1, probes)?;
+    shared::direct::stock::require_profile(plan.is_some(), profile)?;
+    Ok(plan)
+}
+
+/// HBM the readers of `plan` allocate beside the layout, in whole pages.
+pub(super) fn workspace_bytes(plan: Option<&DirectPlan>) -> Result<u64, String> {
+    plan.map_or(0, DirectPlan::hbm_bytes)
+        .checked_next_multiple_of(4096)
+        .ok_or_else(|| "Direct tap workspace overflow".into())
+}
+
+/// The planes the layout keeps for `plan`.
+pub(super) fn retain(plan: &DirectPlan) -> Retain {
+    Retain {
+        query: plan.radar_unit().map(|unit| unit as usize),
+    }
+}
+
+// TODO(rusty-bends-overhaul): every view is a kept plane of the step
+// program of that width, or the leading chunks of one full-attention
+// layer's key cache up to the served context rounded to a chunk.
+fn hidden_span(layout: &ModelLayout, unit: u64, width: u32) -> Result<Span, String> {
+    let kept = match width {
+        1 => layout.scratch.kept,
+        ROWS => layout.block.kept,
+        _ => None,
+    };
+    kept.and_then(|k| k.output(unit as usize))
+        .ok_or_else(|| format!("no kept output rows of layer {unit} for a {width}-row step"))
+}
+
+fn query_span(layout: &ModelLayout, unit: u64, width: u32) -> Result<Span, String> {
+    let kept = match width {
+        1 => layout.scratch.kept,
+        ROWS => layout.block.kept,
+        _ => None,
+    };
+    kept.and_then(|k| k.query(unit as usize))
+        .ok_or_else(|| format!("no kept query block of layer {unit} for a {width}-row step"))
+}
+
+fn keys_span(layout: &ModelLayout, unit: u64, max_ctx: u64) -> Result<Span, String> {
+    let layer = layout
+        .layers
+        .get(unit as usize)
+        .filter(|_| is_full_layer(unit as usize))
+        .ok_or("only a full-attention layer keeps the context's keys")?;
+    let bytes = max_ctx
+        .checked_next_multiple_of(u64::from(KV_CHUNK))
+        .and_then(|rows| rows.checked_mul(u64::from(N_KV_HEADS) * u64::from(HEAD_DIM) * 2))
+        .ok_or("key cache size overflow")?;
+    layer.k_cache.subspan(0, bytes).map_err(|e| e.to_string())
+}
+
+struct Rows<'a> {
+    layout: &'a ModelLayout,
+    hbm: ResidentBuffer,
+    block: bool,
+    max_ctx: u64,
+}
+
+impl TapSource for Rows<'_> {
+    fn widths(&self) -> Vec<u32> {
+        if self.block {
+            vec![1, ROWS]
+        } else {
+            vec![1]
+        }
+    }
+
+    fn hidden(&self, unit: u64, _: usize, width: u32, _: bool) -> Result<View, String> {
+        Ok((self.hbm, hidden_span(self.layout, unit, width)?))
+    }
+
+    fn query(&self, unit: u64, _: usize, width: u32, _: bool) -> Result<View, String> {
+        Ok((self.hbm, query_span(self.layout, unit, width)?))
+    }
+
+    fn keys(&self, unit: u64, _: usize) -> Result<View, String> {
+        Ok((self.hbm, keys_span(self.layout, unit, self.max_ctx)?))
+    }
+}
+
+/// After authenticated discovery and before the first target program.
+pub(super) fn bind(
+    plan: DirectPlan,
+    layout: &ModelLayout,
+    hbm: ResidentBuffer,
+    session: &mut DagSession,
+    arcs: &VerifiedArcs,
+    block: bool,
+) -> Result<Taps, String> {
+    let stride = plan.model().hidden_stride;
+    let observe = if plan.observes() {
+        let kept = layout.block.kept.ok_or("the layout keeps no rows for the taps")?;
+        let planes = (0..N_LAYERS)
+            .map(|l| kept.output(l).ok_or("missing kept layer output"))
+            .collect::<Result<Vec<_>, _>>()?;
+        Some(Source {
+            model: Model::dense(
+                "Muse-Glimmer-1.5-30B",
+                if layout.fp8.is_some() { "FP8" } else { "BF16" },
+                N_LAYERS,
+                stride,
+            ),
+            allocation: hbm,
+            planes,
+            max_rows: ROWS,
+        })
+    } else {
+        None
+    };
+    let rows = Rows {
+        layout,
+        hbm,
+        block,
+        max_ctx: plan.max_ctx(),
+    };
+    Taps::bind(plan, &rows, session, arcs, observe)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_description_names_only_full_attention_layers_for_the_radar() {
+        let m = model();
+        m.check().unwrap();
+        assert_eq!(m.attention_units, (0..13).map(|i| 4 * i + 3).collect::<Vec<u64>>());
+        assert_eq!((m.nkv, m.gq, m.dh), (2, 16, 128));
+        assert_eq!((m.hidden, m.hidden_stride), (6656, 13312));
+        assert!(m.attention_units.contains(&m.default_radar_unit.unwrap()));
+        assert_eq!(shared::calibration_unit(m.units), 48);
+    }
+
+    // The kept planes come after every other span, each layer has its own, a
+    // one-row step uses row 0 of the block plane, and an untapped layout is
+    // unchanged.
+    #[test]
+    fn kept_planes_are_disjoint_and_leave_an_untapped_layout_as_it_was() {
+        for fp8 in [false, true] {
+            kept_planes(fp8);
+        }
+    }
+
+    fn kept_planes(fp8: bool) {
+        let base = 0x1001_6000_8000_0000;
+        let plain = ModelLayout::build_with(base, 256 << 30, false, fp8, None).unwrap();
+        let retain = Retain { query: Some(39) };
+        let kept = ModelLayout::build_with(base, 256 << 30, false, fp8, Some(retain)).unwrap();
+        assert_eq!(plain.kept_bytes, 0);
+        assert!(plain.scratch.kept.is_none() && plain.block.kept.is_none());
+        assert_eq!(plain.layers[51].k_cache, kept.layers[51].k_cache);
+        assert_eq!(plain.prefill.res_a, kept.prefill.res_a);
+        assert_eq!(plain.scratch.residual(1), kept.scratch.residual(1));
+        assert_eq!(plain.scratch.residual(0), kept.scratch.residual(0));
+        let (t1, block) = (kept.scratch.kept.unwrap(), kept.block.kept.unwrap());
+        let row = 2 * u64::from(HIDDEN);
+        let mut seen: Vec<g2cf_exec::arena::Span> = Vec::new();
+        for l in 0..N_LAYERS {
+            let (one, rows) = (t1.output(l).unwrap(), block.output(l).unwrap());
+            assert_eq!((one.bytes(), rows.bytes()), (row, row * u64::from(ROWS)));
+            assert_eq!(one.address(), rows.address());
+            assert!(rows.address() >= base + plain.total_bytes - 4096);
+            assert!(seen.iter().all(|s| !s.overlaps(rows)));
+            seen.push(rows);
+            // a layer's output is the next layer's input, in both programs
+            assert_eq!(kept.block.layer_io(l).2, rows);
+            assert_eq!(kept.scratch.layer_io(l).2, one);
+            if l + 1 < N_LAYERS {
+                assert_eq!(kept.block.layer_io(l + 1).0, rows);
+            }
+            assert_ne!(kept.block.layer_io(l).1, rows);
+        }
+        assert_eq!(kept.block.final_residual(), block.output(N_LAYERS - 1).unwrap());
+        for (k, bytes) in [(t1, 2 * 2 * 16 * 128), (block, 2 * 2 * 256 * 128)] {
+            let q = k.query(39).unwrap();
+            assert_eq!(q.bytes(), bytes);
+            assert!(seen.iter().all(|s| !s.overlaps(q)) && k.query(43).is_none());
+            seen.push(q);
+        }
+        assert_eq!(kept.block.query(39), block.query(39).unwrap());
+        assert_eq!(kept.block.query(43), kept.block.q_grouped);
+        assert_eq!(plain.block.query(39), plain.block.q_grouped);
+        assert!(kept.kept_bytes >= 52 * row * 16 + 8192 + 131072 && kept.kept_bytes < 12 << 20);
+        // a sliding-window layer has no query block a reader can take
+        assert!(ModelLayout::build_with(base, 256 << 30, false, fp8, Some(Retain { query: Some(38) }))
+            .is_err());
+    }
+
+    // What the shared module binds: for both step widths the planes are the
+    // sizes its plan expects, and the key view covers the served context in
+    // whole cache chunks inside one layer's cache.
+    #[test]
+    fn the_planes_match_the_shared_plan_at_every_context() {
+        let base = 0x1001_6000_8000_0000;
+        for max_ctx in [4096u64, 32_768, 262_144, 1_048_576] {
+            let plan = DirectPlan::planned(model(), max_ctx, true, true, true).unwrap();
+            let (radar, probe) = (plan.radar_unit().unwrap(), plan.probe_unit().unwrap());
+            assert_eq!((radar, probe), (39, 48));
+            assert_eq!(retain(&plan), Retain { query: Some(39) });
+            let layout =
+                ModelLayout::build_with(base, 256 << 30, false, false, Some(retain(&plan))).unwrap();
+            let (query_row, hidden_row) = plan.row_bytes();
+            for width in [1, ROWS] {
+                let (q, h) = (
+                    query_span(&layout, radar, width).unwrap(),
+                    hidden_span(&layout, probe, width).unwrap(),
+                );
+                assert_eq!(q.bytes(), query_row * u64::from(width));
+                assert_eq!(h.bytes(), hidden_row * u64::from(width));
+                assert!(!q.overlaps(h));
+                assert!(query_span(&layout, 43, width).is_err());
+            }
+            assert!(hidden_span(&layout, probe, 2).is_err());
+            let keys = keys_span(&layout, radar, max_ctx).unwrap();
+            let chunk = u64::from(KV_CHUNK) * 2 * 128 * 2;
+            assert_eq!(keys.bytes(), max_ctx.div_ceil(16384) * chunk);
+            assert_eq!(keys.address(), layout.layers[39].k_cache.address());
+            assert!(layout.layers[39].k_cache.contains(keys));
+            plan.check_keys(&[keys]).unwrap();
+            assert!(keys_span(&layout, 38, max_ctx).is_err());
+            assert!(workspace_bytes(Some(&plan)).unwrap().is_multiple_of(4096));
+        }
+        assert_eq!(workspace_bytes(None), Ok(0));
+        // The observatory alone reads the kept rows in place.
+        let only = DirectPlan::planned(model(), 4096, false, false, true).unwrap();
+        assert_eq!((retain(&only), only.hbm_bytes()), (Retain { query: None }, 0));
+    }
+}

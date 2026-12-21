@@ -296,9 +296,9 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
   --observatory-trace <file>
                         Before --generate, write the same Direct records as JSON Lines to
                         a new private file. Includes routes or sampled activation peaks.
-                        Requires --q3-direct-nic or the Qwen4 token plan with --q4-direct-nic.
+                        Requires --direct-nic or the Qwen4 token plan with --q4-direct-nic.
   --context-radar       Off by default. On Wave, use --nic-firmware. On Direct, use
-                        --q3-direct-nic or --q4-direct-nic. One NIC core keeps
+                        --direct-nic or --q4-direct-nic. One NIC core keeps
                         a summary of every chunk of the context (the summed keys of one
                         attention layer) and, for each decode step, scores the step's
                         queries against every summary. A request that asks
@@ -327,7 +327,7 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         default: the one nearest to four fifths of the depth)
   --mind-reader [auto | <probes file> | <model id>=auto | <model id>=<probes file>]
                         Off by default. On Wave, use --nic-firmware. On Direct, use
-                        --q3-direct-nic or --q4-direct-nic. One NIC core runs
+                        --direct-nic or --q4-direct-nic. One NIC core runs
                         the file's linear probes on the hidden state of every generated
                         token (the output rows of the layer the file names). A request
                         that asks ("gaudium_insight": true) gets the values on its
@@ -1227,13 +1227,18 @@ Generate options:
   --q3-direct-model <id> With --serve, select a Direct Qwen3.8 alias by ID.
                         Repeat for BF16 and FP8. Use --draft-model id=path for
                         DSpine and --model-vision id=host or off. A staged
-                        --q3-direct-nic profile is needed for NIC taps only.
-  --q3-nic-profile stage <nic> <dir>  Stage a guarded NIC with stock compute.
-  --q3-nic-profile preflight <dir>    Verify a staged profile offline.
+                        --direct-nic profile is needed for NIC taps only.
+  --direct-nic-profile stage <nic> <dir>  Stage a guarded NIC with stock compute.
+  --direct-nic-profile preflight <dir>    Verify a staged profile offline.
+                        (--q3-nic-profile is the older spelling.)
                         --q3-direct-worker is an internal socket entry point.
-  --q3-direct-nic <dir> Staged Direct NIC profile for radar, mind reader or
-                        observatory. With no taps, just verify the profile.
-                        Without a profile, use stock NICs.
+  --direct-nic <dir>    Staged Direct NIC profile for radar, mind reader or
+                        observatory on every Direct backend that runs the stock
+                        compute firmware (--q3-direct, --mg-direct). With no taps,
+                        just verify the profile. Without a profile, use stock NICs.
+                        Qwen4 Direct has its own profile (--q4-direct-nic): it
+                        carries another MME image.
+  --q3-direct-nic <dir> The older spelling of --direct-nic, for --q3-direct only.
   --q4-direct <H6>      Direct-SCAL for Qwen4-35B-A3B BF16 on Linux x86-64.
                         Plain --generate uses text at context 4096 by default.
                         One-lane DFlash2 and DFusion runs support host vision
@@ -1295,7 +1300,8 @@ Generate options:
                         accepted. Omit both to learn a seed with DFusion.
   --mg-direct-model <id> With --serve, select a Direct Muse Glimmer alias.
                         Repeat for more IDs. Use --draft-model id=dir for its
-                        assistant. Only one lane supports drafting and vision.
+                        assistant. Only one lane supports drafting, vision and,
+                        with a staged --direct-nic profile, the NIC taps.
   --mg-direct-verify <model> <ref> <kernels> <H6>  Verify Muse Glimmer Direct-SCAL
                         kernels, layers and full-model logits against CPU references
                         (opens the leased card; no server).

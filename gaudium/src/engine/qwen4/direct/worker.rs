@@ -115,9 +115,7 @@ fn command(profile: Option<&Path>) -> Command {
     }
     command.env("HABANA_SHIM_DISABLE", "1");
     if let Some(profile) = profile {
-        command
-            .env("SCAL_CFG_OVERRIDE_PATH", profile.join("config.json"))
-            .env("HABANA_SCAL_BIN_PATH", profile.join("images"));
+        crate::engine::direct_owner::profile_environment(&mut command, profile);
     } else {
         // Standalone Direct deployments use the same pinned SDK inputs as
         // --generate. The opener verifies the SCAL patch and firmware before

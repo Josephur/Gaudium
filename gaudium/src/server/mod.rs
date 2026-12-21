@@ -1433,9 +1433,16 @@ impl AppState {
         // a model that makes its own probes (`--mind-reader auto`) makes them at this load, in
         // the model's own chat form, before the first request can reach it
         let m = &self.models[target_idx];
+        // "reasoning off" is the least reasoning the chat form can be asked for: the flag where
+        // the template reads it or has an off level, else the lowest of its effort levels
+        let least = m.chat.as_ref().map_or(crate::core::effort::OFF, |t| t.least_effort());
         let prompt = |text: &str, think: bool| {
+            let switch = match (think, least) {
+                (false, level) if level != crate::core::effort::OFF => format!("\"reasoning_effort\":\"{level}\""),
+                _ => format!("\"chat_template_kwargs\":{{\"enable_thinking\":{think}}}"),
+            };
             let body = crate::json::parse_json(&format!(
-                "{{\"messages\":[{{\"role\":\"user\",\"content\":{}}}],\"chat_template_kwargs\":{{\"enable_thinking\":{think}}}}}",
+                "{{\"messages\":[{{\"role\":\"user\",\"content\":{}}}],{switch}}}",
                 crate::json::quote_json(text)
             )).map_err(|e| format!("calibration prompt: {e}"))?;
             let rendered = render_prompt(m, &body)?;
@@ -8792,13 +8799,7 @@ impl OneTurnTemplate {
     /// A short background response needs an explicit level when the template
     /// ignores the thinking flag and cannot turn reasoning off.
     pub(crate) fn brief_effort(&self) -> &'static str {
-        let form = self.0.effort_form;
-        if !form.reads_flag && !form.off_level {
-            if let Some(level) = self.0.effort.advertised().first() {
-                return level;
-            }
-        }
-        "none"
+        self.0.least_effort()
     }
 
     pub(crate) fn render_effort(
