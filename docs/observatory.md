@@ -239,6 +239,79 @@ That requires independently calibrated device events with matching run
 and dispatch identities. See [the physical event request](https://github.com/Josephur/G2CFirm/issues/14).
 
 
+## The tap interface
+
+Context Radar, Mind Reader and the Observatory are features of the
+Direct-SCAL engine, not of a model. A Direct engine implements one small
+interface once. The shared module
+([`engine/insight/direct/source.rs`](../gaudium/src/engine/insight/direct/source.rs))
+owns every reader on top of it. No engine names a feature, a layer, a
+probe or a NIC core.
+
+**What an engine says about its model** (`TapModel`): its name, what a
+trunk unit is (a layer or one pass of a looped block) and how many there
+are, the hidden width and the bytes between two rows of a unit's output,
+whether those rows are BF16, which units are full attention and their
+head shape (KV heads, query heads per KV head, channels), the order of a
+query block, the key cache's element type and positions per cache chunk,
+and the unit the head reads.
+
+**Where a step's rows live** (`TapSource`):
+
+| Method | Returns |
+|---|---|
+| `widths()` | the step widths (rows per target program) the engine runs |
+| `hidden(unit, lane, width, odd)` | the output rows of a unit for a step of that width |
+| `query(unit, lane, width, odd)` | the query block of an attention unit |
+| `keys(unit, lane)` | the whole key cache of an attention unit |
+
+A view must stay intact from the node that writes it until the step's
+drain has been read. A scratch plane that a later layer reuses is not a
+tap: the engine keeps such rows in planes of their own when a load asks
+for a feature, and only then.
+
+**The step hook** (`Taps`): the engine binds once after discovery,
+calls `begin` per request and `stage` after each drained target program
+with the lane, the context position, the rows the program ran and how
+many of them were committed. It closes the taps before its session. Everything else is decided in shared code from the
+description and the process flags: the radar's unit (the attention unit
+nearest four fifths of the depth unless `--context-radar-layer` names
+one), the probes' unit (the one their file was made on), the NIC
+workspace and its place in the memory plan, staging, scoring, frame
+delivery and the worker link's frames.
+
+A new Direct engine gets all three features by writing those two
+descriptions and three calls. Qwen3.8 (DSpine) and Qwen4 Direct are on
+it.
+
+| Model shape | How the shared module handles it |
+|---|---|
+| Mixed sliding-window and full attention | The radar reads a full-attention unit, taken from the description. A sliding-window unit keeps no cache of the whole context and `--context-radar-layer` refuses one by name. |
+| Layers without rotary positions | Nothing to do: the radar scores query rows against key sums, and both are read as the layer wrote them. |
+| Image and audio rows | The rows come from the host tower, not the token table. Their keys and hidden rows are read as the layer wrote them, so a chunk of image rows is scored like any other. An engine that keeps summaries across requests says how many leading positions are still valid (`begin`); one that does not passes zero and the prompt's keys are summarised again. |
+| Routed experts | The observer packs expert IDs instead of row magnitudes when the description says so. |
+| Several step widths, or planes that depend on step parity | The engine lists them in `widths()` and `parities()` and the shared module binds one plane set per combination. |
+
+**Computed limits.** A model the interface cannot describe is refused
+with the number that does not fit, never by name and never silently.
+
+* *Probes*: the hidden rows must be BF16 and at most 8,192 values wide
+  (the probe core's row buffer). A file's unit and width must match the
+  model's.
+* *Radar*: one query row group and the key chunks of the served context
+  must fit the radar core's window and chunk table. The check uses the
+  description's head shape and the load's context.
+* *Observatory, dense rows*: the observer firmware steps the rows of a
+  plane by a build-time constant of 10,240 bytes (5,120 BF16 values). On
+  a model with another row stride only the first row of a step is at an
+  address the core can form, so the observer samples row 0 of each step
+  and says so in the frame (`sampled_rows`). Lifting it needs the stride in
+  the observer's configuration word, which is a firmware change.
+* *Lanes*: the batched Direct workers (`--parallel` above 1) run all
+  lanes through one activation scratch and keep no rows per lane. A load
+  with more than one lane is served with the taps off and `/props` says
+  why.
+
 ## Collection and ownership
 
 The feature assigns **one** scale-up NIC ARC, physical ID 49. It uses

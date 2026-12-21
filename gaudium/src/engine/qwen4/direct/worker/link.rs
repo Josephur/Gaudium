@@ -1,9 +1,7 @@
 //! Private, same-build Unix socket protocol. No listener or disk payloads.
 //! No native layout, addresses or handles cross the process boundary.
-use crate::nic::{
-    insight::{InsightTap, Item, ProbeFrame, RadarFrame},
-    layout as fw,
-};
+use crate::engine::insight::direct::link as shared;
+use crate::nic::insight::{InsightTap, Item};
 use std::{
     ffi::OsString,
     io::{self, BufReader, BufWriter, Read, Write},
@@ -123,20 +121,17 @@ impl Link {
         Ok(n as usize)
     }
     pub(super) fn observations(&mut self) -> io::Result<()> {
-        if crate::nic::options::get().observatory {
-            for record in crate::observatory::forward() {
-                self.tag(OBSERVATION)?;
-                self.text(record.as_bytes())?;
-            }
-        }
-        Ok(())
+        shared::write_observations(&mut self.write, OBSERVATION)
     }
     pub(super) fn observation(&mut self) -> io::Result<()> {
-        if !crate::nic::options::get().observatory {
-            return Err(bad("unrequested Direct observation"));
-        }
-        let frame = String::from_utf8(self.bytes()?).map_err(|_| bad("invalid observation"))?;
-        crate::observatory::publish(frame).map_err(bad)
+        shared::read_observation(&mut self.read)
+    }
+    /// The taps the parent selected for this worker's model.
+    pub(super) fn ask(&mut self, ask: &shared::Ask) -> io::Result<()> {
+        ask.write(&mut self.write)
+    }
+    pub(super) fn recv_ask(&mut self) -> io::Result<shared::Ask> {
+        shared::Ask::read(&mut self.read)
     }
     pub(super) fn text(&mut self, bytes: &[u8]) -> io::Result<()> {
         if bytes.len() > MAX_TEXT {
@@ -218,53 +213,10 @@ impl Link {
         self.send_frames(tap, false)
     }
     pub(super) fn send_frames(&mut self, tap: &InsightTap, grouped: bool) -> io::Result<()> {
-        for item in tap.drain() {
-            match item {
-                Item::Radar(r) => {
-                    self.tag(RADAR)?;
-                    for n in [
-                        r.step,
-                        r.gen_from,
-                        r.gen_to,
-                        r.chunk_tokens,
-                        r.exp as u64,
-                        (r.core_us as f64).to_bits(),
-                    ] {
-                        self.send(n)?;
-                    }
-                    self.ids(&r.scores)?;
-                }
-                Item::Probes(p) => {
-                    let Some(values) = p.values.first() else {
-                        return Err(bad("missing Direct probe row"));
-                    };
-                    if (!grouped && p.values.len() != 1)
-                        || p.values.len() > 16
-                        || p.values.iter().any(|r| r.len() != values.len())
-                    {
-                        return Err(bad("invalid Direct probe group"));
-                    }
-                    self.tag(PROBES)?;
-                    for n in [
-                        p.step,
-                        p.base,
-                        p.gen_from,
-                        (p.core_us as f64).to_bits(),
-                        values.len() as u64,
-                    ] {
-                        self.send(n)?;
-                    }
-                    if grouped {
-                        self.send(p.values.len() as u64)?;
-                    }
-                    for &v in p.values.iter().flatten() {
-                        self.write.write_all(&v.to_le_bytes())?;
-                    }
-                }
-                Item::Steer(_) => return Err(bad("unexpected Direct steering")),
-            }
-        }
-        Ok(())
+        shared::write_frames(&mut self.write, tap, grouped, |kind| match kind {
+            shared::Kind::Radar => RADAR,
+            shared::Kind::Probes => PROBES,
+        })
     }
     pub(super) fn recv_frame(&mut self, code: u8, base: u64, pos: usize) -> io::Result<Item> {
         let step = pos
@@ -272,8 +224,6 @@ impl Link {
             .ok_or_else(|| bad("readout before first token"))? as u64;
         self.receive(code, base, step, step, 1, false)
     }
-    // TODO(rusty-bends-overhaul): every frame belongs to this drain, starting
-    // at the committed output offset. No rejected proposal owns a readout.
     pub(super) fn receive(
         &mut self,
         code: u8,
@@ -283,79 +233,19 @@ impl Link {
         rows: usize,
         grouped: bool,
     ) -> io::Result<Item> {
-        if !(1..=16).contains(&rows) || self.recv()? != step {
-            return Err(bad("worker readout step mismatch"));
-        }
-        let expected = base
-            .checked_add(offset)
-            .ok_or_else(|| bad("worker offset overflow"))?;
-        let end = expected
-            .checked_add(rows as u64)
-            .ok_or_else(|| bad("worker extent overflow"))?;
-        match code {
-            RADAR => {
-                let (gen_from, gen_to, chunk_tokens, exp) = (
-                    self.recv()?,
-                    self.recv()?,
-                    self.recv()?,
-                    self.recv()? as i32,
-                );
-                let core_us = self.real()? as f32;
-                let scores = self.recv_ids(fw::MAX_CHUNKS as usize)?;
-                if gen_from != expected
-                    || gen_to != end
-                    || !matches!(chunk_tokens, 32 | 64 | 128 | 256 | 512 | 1024)
-                    || scores.is_empty()
-                    || scores.contains(&i32::MIN)
-                    || !core_us.is_finite()
-                    || core_us == 0.
-                {
-                    return Err(bad("invalid Direct radar frame"));
-                }
-                Ok(Item::Radar(RadarFrame {
-                    step,
-                    gen_from,
-                    gen_to,
-                    chunk_tokens,
-                    exp,
-                    scores,
-                    core_us,
-                }))
-            }
-            PROBES => {
-                if self.recv()? != base || self.recv()? != expected {
-                    return Err(bad("Direct probe offset mismatch"));
-                }
-                let core_us = self.real()? as f32;
-                let columns = self.count(fw::MAX_PROBES as usize)?;
-                if grouped && self.count(16)? != rows {
-                    return Err(bad("Direct probe count mismatch"));
-                }
-                let mut values = Vec::with_capacity(rows);
-                for _ in 0..rows {
-                    let mut row = Vec::with_capacity(columns);
-                    for _ in 0..columns {
-                        let v = f32::from_le_bytes(self.word()?);
-                        if !v.is_finite() {
-                            return Err(bad("nonfinite Direct probe value"));
-                        }
-                        row.push(v);
-                    }
-                    if row.is_empty() || !core_us.is_finite() || core_us == 0. {
-                        return Err(bad("empty Direct probe row"));
-                    }
-                    values.push(row);
-                }
-                Ok(Item::Probes(ProbeFrame {
-                    step,
-                    base,
-                    gen_from: expected,
-                    values,
-                    core_us,
-                }))
-            }
-            _ => Err(bad("unknown Direct readout")),
-        }
+        let kind = match code {
+            RADAR => shared::Kind::Radar,
+            PROBES => shared::Kind::Probes,
+            _ => return Err(bad("unknown Direct readout")),
+        };
+        let expect = shared::Expect {
+            base,
+            step,
+            offset,
+            rows,
+            grouped,
+        };
+        shared::read_frame(&mut self.read, kind, expect)
     }
     pub(super) fn pixels(&mut self, row: &[u16]) -> io::Result<()> {
         let mut data = [0u8; 8192];

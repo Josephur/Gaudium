@@ -22,22 +22,63 @@ use std::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(1);
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Model {
+/// What one retained plane per layer holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// Two projections of one row's expert slots (64 bytes).
     Routed,
-    Dense { fp8: bool },
+    /// A layer's BF16 output rows, `stride` bytes apart.
+    Dense,
+}
+
+/// The observed model, as its owner describes it. The reader takes every
+/// number from here: no model is named in this module.
+#[derive(Clone, Debug)]
+pub(crate) struct Model {
+    pub kind: Kind,
+    /// Model name and weight precision as the frames carry them.
+    pub name: Arc<str>,
+    pub precision: &'static str,
+    /// Decoder layers, one retained plane each.
+    pub layers: usize,
+    /// Dense only: bytes from one row of a plane to the next.
+    pub stride: u64,
 }
 impl Model {
-    fn layers(self) -> usize {
-        match self {
-            Self::Routed => 40,
-            Self::Dense { .. } => 64,
+    pub(crate) fn routed(name: &str, precision: &'static str, layers: usize) -> Self {
+        Self {
+            kind: Kind::Routed,
+            name: name.into(),
+            precision,
+            layers,
+            stride: 64,
         }
     }
-    fn words(self, rows: u32) -> usize {
-        match self {
-            Self::Routed => 2 * self.layers(),
-            Self::Dense { .. } => (self.layers() * rows as usize).div_ceil(2),
+    pub(crate) fn dense(name: &str, precision: &'static str, layers: usize, stride: u64) -> Self {
+        Self {
+            kind: Kind::Dense,
+            name: name.into(),
+            precision,
+            layers,
+            stride,
+        }
+    }
+    // The firmware steps the rows of a dense plane by the constant
+    // `NICFW_OBS_STRIDE` (`obs_config`, `obs_step` in firmware/nic-core/fw/main.c).
+    // Only row 0 of a plane with another stride is at an address it can form.
+    // TODO(rusty-bends-overhaul): a reader never asks for a row whose address
+    // the firmware would compute with a stride other than the plane's own.
+    fn bound_rows(&self, max_rows: u32) -> u32 {
+        match self.kind {
+            Kind::Routed => 1,
+            Kind::Dense if self.stride == u64::from(fw::OBS_STRIDE) => max_rows,
+            Kind::Dense => 1,
+        }
+    }
+    fn words(&self, rows: u32) -> usize {
+        match self.kind {
+            Kind::Routed => 2 * self.layers,
+            Kind::Dense => (self.layers * rows as usize).div_ceil(2),
         }
     }
 }
@@ -53,27 +94,35 @@ pub(crate) struct Source {
 // TODO(rusty-bends-overhaul): Every sample is aligned, disjoint, has one
 // owner and stays inside one valid HBM window, including after a low-word carry.
 fn addresses(
-    model: Model,
+    model: &Model,
     allocation: Span,
     planes: &[Span],
     max_rows: u32,
 ) -> Result<Vec<u32>, String> {
-    let (stride, bytes, align) = match model {
-        Model::Routed if max_rows == 1 => (64, 64, 4),
-        Model::Dense { .. } if matches!(max_rows, 1 | 8 | 16) => (
-            u64::from(fw::OBS_STRIDE),
-            2 * u64::from(fw::OBS_CHANNELS),
-            32,
-        ),
-        _ => return Err("invalid Direct observer width".into()),
+    let rows = model.bound_rows(max_rows);
+    let (stride, bytes, align) = match model.kind {
+        Kind::Routed if max_rows == 1 && model.stride == 64 => (64, 64, 4),
+        Kind::Dense
+            if (1..=fw::OBS_ROWS).contains(&max_rows)
+                && model.stride >= 2 * u64::from(fw::OBS_CHANNELS)
+                && model.stride.is_multiple_of(32) =>
+        {
+            (model.stride, 2 * u64::from(fw::OBS_CHANNELS), 32)
+        }
+        _ => return Err("invalid Direct observer width or row stride".into()),
     };
-    if planes.len() != model.layers()
+    if planes.len() != model.layers
+        || planes.is_empty()
         || planes.len() > fw::OBS_LAYERS as usize
-        || max_rows > fw::OBS_ROWS
+        || rows > fw::OBS_ROWS
         || planes.len() * 2 > fw::PARAM_WORDS as usize
-        || model.words(max_rows) > fw::RESULT_WORDS as usize
+        || model.words(rows) > fw::RESULT_WORDS as usize
     {
-        return Err("Direct observer geometry exceeds mailbox".into());
+        return Err(format!(
+            "Direct observer geometry exceeds the mailbox: {} layers (the firmware keeps {}), {rows} rows",
+            planes.len(),
+            fw::OBS_LAYERS
+        ));
     }
     let mut params = Vec::with_capacity(planes.len() * 2);
     for (i, &span) in planes.iter().enumerate() {
@@ -83,7 +132,7 @@ fn addresses(
             || !base.is_multiple_of(align)
             || !wire::in_device_range(base, span.bytes())
             || planes[..i].iter().any(|s| s.overlaps(span))
-            || (0..max_rows)
+            || (0..rows)
                 .any(|r| !super::v::nc_in_window(base + u64::from(r) * stride, bytes, fw::WIN_SPAN))
         {
             return Err(format!("invalid Direct observer layer {i}"));
@@ -96,7 +145,8 @@ fn addresses(
 impl Source {
     pub(super) fn open(self, session: &mut DagSession, fd: i32) -> Result<Observer, String> {
         let model = self.model;
-        let params = addresses(model, self.allocation.span(), &self.planes, self.max_rows)?;
+        let params = addresses(&model, self.allocation.span(), &self.planes, self.max_rows)?;
+        let rows = model.bound_rows(self.max_rows);
         if self.allocation.memory() != Memory::Hbm {
             return Err("observer needs retained HBM rows".into());
         }
@@ -109,14 +159,14 @@ impl Source {
                 4,
             )
             .map_err(|e| e.to_string())?;
-        let mode = match model {
-            Model::Routed => fw::OBS_ROUTES,
-            Model::Dense { .. } => fw::OBS_DENSE,
+        let mode = match model.kind {
+            Kind::Routed => fw::OBS_ROUTES,
+            Kind::Dense => fw::OBS_DENSE,
         };
         let mut link = DirectLink::open(fd, fw::ARC_OBSERVER, fw::ROLE_OBSERVER)?;
         link.0.request(
             fw::REQ_OBS_CONFIG,
-            [mode, self.planes.len() as u32, self.max_rows, 0],
+            [mode, self.planes.len() as u32, rows, 0],
             &params,
             TIMEOUT,
         )?;
@@ -132,13 +182,17 @@ impl Source {
                     .map_err(|e| format!("cannot create new observatory trace: {e}"))
             })
             .transpose()?;
-        let observer =
-            Observer::start(move |rx, generation| run(rx, generation, model, link, file))?;
         eprintln!(
-            "[gaudium] Direct observatory on NIC ARC {} ({model:?}, {} layers)",
+            "[gaudium] Direct observatory on NIC ARC {} ({} {}, {:?}, {} layers, {rows} of {} rows)",
             fw::ARC_OBSERVER,
-            model.layers()
+            model.name,
+            model.precision,
+            model.kind,
+            model.layers,
+            self.max_rows
         );
+        let observer =
+            Observer::start(move |rx, generation| run(rx, generation, model, rows, link, file))?;
         Ok(observer)
     }
 }
@@ -178,7 +232,7 @@ impl Generation {
 // Once ACK is visible, all results live in private DCCM until the next ask.
 fn read(
     link: &mut DirectLink,
-    model: Model,
+    model: &Model,
     rows: u32,
     generation: &Generation,
     ticket: Ticket,
@@ -219,6 +273,7 @@ fn run(
     rx: Receiver<Message>,
     generation: Arc<Generation>,
     model: Model,
+    bound: u32,
     mut link: DirectLink,
     mut output: Option<File>,
 ) -> Result<(), String> {
@@ -227,7 +282,9 @@ fn run(
     for command in rx {
         match command {
             Message::Read(id, ticket, rows) => {
-                pending = Some((id, read(&mut link, model, rows, &generation, ticket)));
+                // A step wider than the bound reader samples its leading rows.
+                let rows = rows.min(bound);
+                pending = Some((id, read(&mut link, &model, rows, &generation, ticket)));
             }
             Message::Commit(step) => {
                 let sample = if step.step == 0 {
@@ -238,7 +295,7 @@ fn run(
                         .filter(|(id, _)| *id == step.step)
                         .map_or_else(|| Sample::empty("busy"), |(_, s)| s)
                 };
-                let json = step.json(model, sample);
+                let json = step.json(&model, sample);
                 if let Some(file) = &mut output {
                     if let Err(e) = writeln!(file, "{json}") {
                         result = Err(format!("observatory trace write failed: {e}"));
@@ -399,17 +456,20 @@ mod tests {
         let mut planes: Vec<_> = (0..40)
             .map(|i| owner.subspan(i * 64, 64).unwrap())
             .collect();
-        let valid = |p: &[Span]| addresses(Model::Routed, owner, p, 1).is_ok();
+        let routed = Model::routed("routed", "BF16", 40);
+        let valid = |p: &[Span]| addresses(&routed, owner, p, 1).is_ok();
         assert!(valid(&planes));
         assert!(!valid(&planes[..39]));
-        assert!(addresses(Model::Routed, owner, &planes, 2).is_err());
+        assert!(addresses(&routed, owner, &planes, 2).is_err());
         for (base, n) in [(64, 64), (4001, 64), (4000, 32), (fw::WIN_SPAN - 4, 64)] {
             planes[0] = owner.subspan(base, n).unwrap();
             assert!(!valid(&planes));
         }
         planes[0] = owner.subspan(fw::WIN_SPAN - 64, 64).unwrap();
         assert!(valid(&planes));
-        assert!(addresses(Model::Routed, owner.subspan(0, 4096).unwrap(), &planes, 1).is_err());
+        assert!(addresses(&routed, owner.subspan(0, 4096).unwrap(), &planes, 1).is_err());
+        // The depth is the owner's, up to what the firmware keeps.
+        assert!(addresses(&Model::routed("routed", "BF16", 39), owner, &planes[..39], 1).is_ok());
     }
 
     #[test]
@@ -422,7 +482,7 @@ mod tests {
                 .collect();
             (owner, planes)
         };
-        let model = Model::Dense { fp8: true };
+        let model = &Model::dense("dense", "FP8", 64, u64::from(fw::OBS_STRIDE));
         let (owner, mut planes) = create(HBM + (1 << 32) - 4096);
         let words = addresses(model, owner, &planes, 16).unwrap();
         assert_eq!(words.len(), 128);
@@ -434,6 +494,33 @@ mod tests {
         assert!(Arena::hbm(end - 4096, 64 * size).is_err());
         assert!(!wire::in_device_range(end - 4096, 64 * size));
         assert!(!wire::in_device_range(u64::MAX - 4, 32));
+    }
+
+    // The firmware forms row r of a dense plane at base + r * OBS_STRIDE.
+    #[test]
+    fn a_plane_with_another_row_stride_binds_row_zero_only() {
+        let stride = 13312;
+        let model = &Model::dense("dense", "BF16", 52, stride);
+        assert_eq!(model.bound_rows(16), 1);
+        assert_eq!(
+            Model::dense("dense", "BF16", 52, u64::from(fw::OBS_STRIDE)).bound_rows(16),
+            16
+        );
+        let size = 16 * stride;
+        let owner = Arena::hbm(HBM, 65 * size).unwrap().backing();
+        let planes = |n: u64| -> Vec<Span> {
+            (0..n).map(|i| owner.subspan(i * size, size).unwrap()).collect()
+        };
+        assert_eq!(addresses(model, owner, &planes(52), 16).unwrap().len(), 104);
+        // A depth the description does not state, or one past the firmware's table.
+        assert!(addresses(model, owner, &planes(51), 16).is_err());
+        let deep = &Model::dense("dense", "BF16", 65, stride);
+        assert!(addresses(deep, owner, &planes(65), 16).is_err());
+        // Rows are 32-byte aligned samples of at least 16 BF16 channels.
+        for bad in [0, 16, 13310] {
+            let m = &Model::dense("dense", "BF16", 52, bad);
+            assert!(addresses(m, owner, &planes(52), 16).is_err());
+        }
     }
 
     #[test]

@@ -3,16 +3,19 @@
 use super::{layout::Layout, ModelSpec, Result};
 use crate::engine::insight::direct::observer::{Model, Observer, Source};
 use crate::{
-    core::kv_cache::KvDtype,
+    core::kv_cache::{self, KvDtype},
     engine::{
-        insight::direct::{
-            profile::{Release, NAME},
-            Delivery, DirectPlan, DirectStep, DirectTaps, TapNames, VerifiedArcs, View,
+        insight::{
+            direct::{
+                profile::{Release, NAME},
+                DirectPlan, TapSource, Taps, VerifiedArcs, View,
+            },
+            TapModel,
         },
         qwen3::tap_model,
         qwen4::direct::device::Lease,
     },
-    nic::{insight::InsightTap, layout as fw, start::check_image},
+    nic::{layout as fw, start::check_image},
     synapse::scal_fw::STOCK_DIR,
 };
 use g2cf_exec::{
@@ -92,21 +95,6 @@ pub(super) fn plan(
     )?)
 }
 
-struct Fields {
-    names: TapNames,
-    slab: ResidentBuffer,
-}
-impl Fields {
-    fn view(&self, l: &Layout, name: &Option<String>, n: u64) -> Result<Option<View>> {
-        let Some(k) = name else { return Ok(None) };
-        let f = l.fields.get(k).ok_or_else(|| format!("unbound tap {k}"))?;
-        let all = self.slab.span();
-        if f.offset < l.weight_bytes || n > f.bytes || n == 0 {
-            return Err(format!("invalid tap view {k}").into());
-        }
-        Ok(Some((self.slab, all.subspan(f.offset, n)?)))
-    }
-}
 // TODO(rusty-bends-overhaul): The maximum-width target outputs all
 // belong to disjoint work slots. State, aliases and weights are excluded.
 pub(super) fn observer_planes(l: &Layout, slab: Span) -> Result<Vec<Span>> {
@@ -115,15 +103,69 @@ pub(super) fn observer_planes(l: &Layout, slab: Span) -> Result<Vec<Span>> {
         .collect()
 }
 
-pub(super) struct Hooks {
-    pub observer: Option<Observer>,
-    pub readouts: Readouts,
+/// Where this engine keeps a step's rows: the whole description a Direct
+/// model gives the shared taps besides its `TapModel`.
+struct Rows<'a> {
+    layout: &'a Layout,
+    slab: ResidentBuffer,
+    model: &'a TapModel,
 }
 
-pub(super) struct Readouts {
-    fields: Fields,
-    inner: DirectTaps,
+impl Rows<'_> {
+    // TODO(rusty-bends-overhaul): a field view starts past the weights and
+    // stays inside its own field of the slab.
+    fn field(&self, name: &str, n: u64) -> std::result::Result<View, String> {
+        let l = self.layout;
+        let f = l.fields.get(name).ok_or_else(|| format!("unbound tap {name}"))?;
+        if f.offset < l.weight_bytes || n > f.bytes || n == 0 {
+            return Err(format!("invalid tap view {name}"));
+        }
+        let span = self.slab.span().subspan(f.offset, n).map_err(|e| e.to_string())?;
+        Ok((self.slab, span))
+    }
 }
+
+impl TapSource for Rows<'_> {
+    fn widths(&self) -> Vec<u32> {
+        vec![1, 8, 16]
+    }
+
+    // A one-row step alternates between two rows of its output plane.
+    fn parities(&self) -> &'static [bool] {
+        &[false, true]
+    }
+
+    fn hidden(&self, unit: u64, _: usize, width: u32, odd: bool) -> std::result::Result<View, String> {
+        let (l, slab, m) = (self.layout, self.slab, self.model);
+        let name = (m.hidden_name)(unit);
+        let span = l
+            .bind(slab.span(), width, odd)
+            .and_then(|views| views.part(&name, m.hidden_stride * u64::from(width)))
+            .map_err(|e| e.to_string())?;
+        if span.address() - slab.address() < l.state_end {
+            return Err("Direct hidden tap overlaps weights or state".into());
+        }
+        Ok((slab, span))
+    }
+
+    fn query(&self, unit: u64, _: usize, width: u32, _: bool) -> std::result::Result<View, String> {
+        let m = self.model;
+        let row = m.nkv * m.gq * m.dh * kv_cache::elem_bytes(KvDtype::KvBf16);
+        self.field(&(m.query_name)(unit), row * u64::from(width))
+    }
+
+    fn keys(&self, unit: u64, _: usize) -> std::result::Result<View, String> {
+        let m = self.model;
+        let position = m.nkv * m.dh * kv_cache::elem_bytes(m.kv_dtype);
+        self.field(&(m.kcache_name)(unit), self.layout.context() * position)
+    }
+}
+
+pub(super) struct Hooks {
+    pub observer: Option<Observer>,
+    pub readouts: Taps,
+}
+
 impl Hooks {
     pub(super) fn bind(
         l: &Layout,
@@ -133,14 +175,15 @@ impl Hooks {
         plan: DirectPlan,
         fp8: bool,
     ) -> Result<Self> {
-        let fields = Fields {
-            names: plan.names().clone(),
-            slab,
-        };
-        let keys = fields.view(l, &fields.names.kcache, l.context() * 1024 * 2)?;
+        let model = plan.model().clone();
         let source = if crate::nic::options::get().observatory {
             Some(Source {
-                model: Model::Dense { fp8 },
+                model: Model::dense(
+                    "Qwen3.8-27B",
+                    if fp8 { "FP8" } else { "BF16" },
+                    super::layout::LAYERS,
+                    model.hidden_stride,
+                ),
                 allocation: slab,
                 planes: observer_planes(l, slab.span())?,
                 max_rows: fw::OBS_ROWS,
@@ -148,107 +191,20 @@ impl Hooks {
         } else {
             None
         };
+        let rows = Rows {
+            layout: l,
+            slab,
+            model: &model,
+        };
         // Keep activation tickets on the target owner. The delivery thread
         // only needs the staged rows and its own NIC links.
-        let mut inner = plan.bind(s, arcs, keys.as_slice(), source)?;
-        let observer = inner.observer.take();
-        Ok(Self {
-            observer,
-            readouts: Readouts { fields, inner },
-        })
+        let mut readouts = Taps::bind(plan, &rows, s, arcs, source)?;
+        let observer = readouts.split_observer();
+        Ok(Self { observer, readouts })
     }
-    pub(super) fn close(mut self) -> Result<()> {
-        self.readouts.inner.observer = self.observer;
-        self.readouts.inner.close()?;
+    pub(super) fn close(self) -> Result<()> {
+        self.readouts.close(self.observer)?;
         Ok(())
-    }
-}
-
-impl Readouts {
-    pub(super) fn previous<'a>(
-        &'a mut self,
-        session: &mut DagSession,
-        pos: usize,
-    ) -> Result<Option<impl FnOnce() -> std::result::Result<(), String> + Send + 'a>> {
-        Ok(self.inner.completed_keys(session, 0, pos.try_into()?)?)
-    }
-
-    pub(super) fn begin(&mut self, tap: Option<InsightTap>, retained: u64) -> Result<()> {
-        self.inner.begin_with_keys(0, tap, retained)?;
-        Ok(())
-    }
-    // TODO(rusty-bends-overhaul): publish just the committed input rows.
-    // The final proposed suffix may be rejected or cut by the token limit.
-    pub(super) fn stage(
-        &mut self,
-        l: &Layout,
-        s: &mut DagSession,
-        pos: usize,
-        t: u32,
-        count: usize,
-        odd: bool,
-    ) -> Result<Delivery<'_>> {
-        let (valid, rows) = committed(l.context(), pos, t, count)?;
-        let query = self
-            .fields
-            .view(l, &self.fields.names.query, 12288 * u64::from(t))?;
-        let hidden = if let Some(k) = self.fields.names.hidden.as_deref() {
-            let slab = self.fields.slab;
-            let bytes = u64::from(fw::OBS_STRIDE) * u64::from(t);
-            let span = l.bind(slab.span(), t, odd)?.part(k, bytes)?;
-            if span.address() - slab.address() < l.state_end {
-                return Err("Direct hidden tap overlaps weights or state".into());
-            }
-            Some((slab, span))
-        } else {
-            None
-        };
-        Ok(self.inner.stage(
-            s,
-            DirectStep {
-                lane: 0,
-                valid,
-                trows: u64::from(t),
-                rows: &rows,
-                query,
-                hidden,
-            },
-        )?)
-    }
-}
-fn committed(limit: u64, pos: usize, t: u32, count: usize) -> Result<(u64, Vec<u32>)> {
-    if !matches!(t, 1 | 8 | 16)
-        || count == 0
-        || count > t as usize
-        || pos.checked_add(t as usize).is_none_or(|n| n as u64 > limit)
-    {
-        return Err("invalid tap cursor, width or accepted prefix".into());
-    }
-    Ok(((pos + count) as u64, (0..count as u32).collect()))
-}
-#[test]
-fn only_committed_rows() {
-    for t in [1, 8, 16] {
-        for n in 1..=t {
-            assert_eq!(
-                committed(super::KV_CHUNK, 17, t, n as usize).unwrap(),
-                (17 + u64::from(n), (0..n).collect())
-            );
-        }
-        assert!(
-            committed(super::KV_CHUNK, 17, t, 0).is_err()
-                && committed(super::KV_CHUNK, 17, t, t as usize + 1).is_err()
-        );
-        assert!(
-            committed(super::KV_CHUNK, usize::MAX, t, 1).is_err()
-                && committed(
-                    super::KV_CHUNK,
-                    super::KV_CHUNK as usize + 1 - t as usize,
-                    t,
-                    1
-                )
-                .is_err()
-        );
     }
 }
 

@@ -6,7 +6,7 @@ mod speculative;
 pub(super) use speculative::dflash_plan;
 pub(super) mod step;
 mod taps;
-use crate::engine::insight::direct::{DirectPlan, VerifiedArcs};
+use crate::engine::insight::direct::{DirectPlan, Step as TapStep, Taps, VerifiedArcs};
 use super::{
     super::{readout, HostPle, KV_CHUNK},
     device::Lease,
@@ -831,7 +831,7 @@ fn run(
             verbose: load.verbose,
         };
         owner.verify_environment(&mut session)?;
-        taps = load.taps.map(|p| taps::Taps::bind(p, &owner, &mut session, &verified)).transpose()?;
+        taps = load.taps.map(|p| taps::bind(p, &owner, &mut session, &verified)).transpose()?;
         eprintln!(
             "[gaudium] Qwen4-35B-A3B BF16 Direct-SCAL ready in {:.3}s, no libSynapse.so",
             start.elapsed().as_secs_f64()
@@ -849,7 +849,7 @@ fn run(
                 &mut cache,
                 taps.as_mut(),
             );
-            if let Some(observer) = taps.as_mut().and_then(taps::Taps::observer) {
+            if let Some(observer) = taps.as_mut().and_then(Taps::observer) {
                 observer.finish()?;
             }
             cache.end(&request.prompt, &done);
@@ -884,7 +884,7 @@ fn run(
         owner.programs.verify(&mut session)
     })();
     live.set_phase("closing", "releasing Direct-SCAL");
-    let outcome = match taps.map(taps::Taps::close).transpose() {
+    let outcome = match taps.map(|t| t.close(None)).transpose() {
         Ok(_) => outcome,
         Err(e) => Err(failed_close(&load.teardown, format!("Direct NIC close: {e}")).into()),
     };

@@ -328,11 +328,14 @@ impl Model<'_> {
         windows: &[ProfileWindow],
         request: u64,
         cache: &mut cache::Cache,
-        mut taps: Option<&mut taps::Taps>,
+        mut taps: Option<&mut Taps>,
     ) -> Result<GenReport> {
         let mut budget = admit(&r.prompt, &r.params)?;
         if let Some(taps) = taps.as_mut() {
-            taps.begin(r)?;
+            if let Some(observer) = taps.observer() {
+                observer.begin(r.prompt.len());
+            }
+            taps.begin(0, r.params.insight.clone(), 0)?;
         }
         let mut capture = self.readout.map(|_| head::Capture::default());
         if capture.is_some()
@@ -455,7 +458,7 @@ impl Model<'_> {
             }
             if let Some(&id) = report.generated_tokens.last() {
                 let position = r.prompt.len() + report.generated_tokens.len() - 1;
-                let observer = taps.as_deref_mut().and_then(taps::Taps::observer);
+                let observer = taps.as_deref_mut().and_then(Taps::observer);
                 self.step(session, &mut ctx, position, id, true, &mut decode, observer.as_deref())
                     .map_err(|e| format!("direct decode {position}: {e}"))?;
             }
@@ -467,7 +470,7 @@ impl Model<'_> {
                 &mut picker,
                 capture.as_mut(),
             )?;
-            if let Some(observer) = taps.as_deref_mut().and_then(taps::Taps::observer) {
+            if let Some(observer) = taps.as_deref_mut().and_then(Taps::observer) {
                 if let (Some(begin), Some(stats)) = (reading, &mut decode.observation) {
                     if decode_start.is_some() {
                         stats.readout += begin.elapsed();
@@ -492,7 +495,10 @@ impl Model<'_> {
                 // generated token i and supplies its row, as on Wave.
                 if let Some(taps) = taps.as_mut().filter(|_| r.params.insight.is_some()) {
                     self.lease.verify()?;
-                    taps.step(session, (r.prompt.len() + report.generated_tokens.len()) as u64)?;
+                    // Input row of the newest generated token: one committed row.
+                    let pos = r.prompt.len() + report.generated_tokens.len() - 1;
+                    taps.stage(session, TapStep { lane: 0, pos, width: 1, committed: 1, odd: false })?
+                        .finish()?;
                 }
                 self.live
                     .step_with(1, 0, 0, readout::step_key(1, false), || {

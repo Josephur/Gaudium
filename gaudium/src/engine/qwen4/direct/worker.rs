@@ -11,6 +11,7 @@ mod link;
 pub(crate) use dspine::{preflight_dspine, start_dspine};
 mod owner;
 use super::{decode, Options};
+use crate::engine::insight::direct::link::Ask;
 use crate::{
     engine::{
         qwen4::{pick::Picker, readout, record_pick},
@@ -18,7 +19,7 @@ use crate::{
     },
     live_report::{LiveReporter, ProfileHandle},
     model_spec::ModelSpec,
-    nic::{insight::InsightTap, options},
+    nic::insight::InsightTap,
 };
 use link::*;
 use std::{
@@ -199,9 +200,8 @@ pub(crate) fn start(
         }
         None => (options.serving_plan(&spec, 0, plan.as_ref())?, None),
     };
-    let radar = plan.as_ref().is_some_and(|p| p.names().query.is_some());
-    let probes = plan.as_ref().is_some_and(|p| p.names().hidden.is_some());
-    let worker = spawn(cfg, spec, h6, profile, lease, (radar, probes), client)?;
+    let ask = Ask::selected(plan.as_ref(), cfg.probes_file.as_deref()).map_err(|e| e.to_string())?;
+    let worker = spawn(cfg, spec, h6, profile, lease, ask, client)?;
     let total = worker.total()?;
     if mem_report.totals() != worker.ledger || !mem_report.matches_plan(total) {
         return Err("Direct worker memory plan changed after preflight".into());
@@ -217,10 +217,9 @@ fn spawn(
     h6: &Path,
     profile: Option<&Path>,
     lease: Option<(&str, &Path)>,
-    taps: (bool, bool),
+    taps: Ask,
     ds: Option<dspine::Client>,
 ) -> Result<Worker, String> {
-    let (radar, probes) = taps;
     let q3 = ds.as_ref().is_some_and(|c| c.kind == dspine::Kind::DSpine);
     let (entry, label) = if q3 {
         ("--q3-direct-worker", "q3-direct")
@@ -263,17 +262,7 @@ fn spawn(
         w.tag(profile.is_some() as u8)?;
         if let Some(path) = profile { w.path(path)?; }
         w.tag(cfg.verbose as u8)?;
-        w.tag(options::get().observatory as u8)?;
-        w.tag(radar as u8)?;
-        w.send(options::get().radar_layer.unwrap_or(u64::MAX))?;
-        w.tag(probes as u8)?;
-        if probes {
-            w.path(
-                cfg.probes_file
-                    .as_deref()
-                    .ok_or_else(|| bad("missing probe file"))?,
-            )?;
-        }
+        w.ask(&taps)?;
         if !q3 {
             w.tag(worker.ds.is_some() as u8)?;
         }

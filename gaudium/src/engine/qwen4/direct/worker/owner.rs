@@ -157,17 +157,7 @@ fn run(ds: bool) -> io::Result<()> {
     let kernels = w.recv_path()?;
     let profile = w.flag()?.then(|| w.recv_path()).transpose()?;
     let verbose = w.flag()?;
-    let observatory = w.flag()?;
-    let radar = w.flag()?;
-    let layer = w.recv()?;
-    let probes_file = w.flag()?.then(|| w.recv_path()).transpose()?;
-    options::configure(options::Options {
-        observatory,
-        radar,
-        radar_layer: (radar && layer != u64::MAX).then_some(layer),
-        probes_file,
-        ..Default::default()
-    });
+    w.recv_ask()?.configure();
     let kind = if ds {
         Some(dspine::Kind::DSpine)
     } else if w.flag()? {

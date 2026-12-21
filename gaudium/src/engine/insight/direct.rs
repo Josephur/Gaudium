@@ -5,9 +5,12 @@
 //! Only the summary update reads live keys. Scores and probes can use
 //! independent private row copies while the model computes the next step.
 //! The observer samples retained HBM asynchronously and drains at request end.
+pub(crate) mod link;
 pub(crate) mod observer;
 pub(crate) mod profile;
+pub(crate) mod source;
 pub(crate) use profile::VerifiedArcs;
+pub(crate) use source::{Step, TapSource, Taps};
 
 use super::{
     fw, kv_cache, options, selftest, v, Cores, ProbeSet, ProbeSetup, RadarGeometry, RadarPick,
@@ -189,6 +192,36 @@ impl DirectPlan {
         self.observe
     }
 
+    /// The description this plan was made for.
+    pub(crate) fn model(&self) -> &TapModel {
+        &self.model
+    }
+
+    pub(crate) fn lanes(&self) -> u64 {
+        self.lanes
+    }
+
+    pub(crate) fn max_ctx(&self) -> u64 {
+        self.max_ctx
+    }
+
+    /// The attention unit whose queries and keys Radar reads, if it runs.
+    pub(crate) fn radar_unit(&self) -> Option<u64> {
+        self.radar.map(|r| r.unit)
+    }
+
+    /// The unit whose output rows the probes read, if they run.
+    pub(crate) fn probe_unit(&self) -> Option<u64> {
+        self.probes.as_ref().map(|p| p.layer)
+    }
+
+    /// Bytes of one step row of the query block and of the hidden plane
+    /// (zero for a plane no reader takes).
+    pub(crate) fn row_bytes(&self) -> (u64, u64) {
+        (self.layout.query_row, self.layout.hidden_row)
+    }
+
+    #[cfg(test)]
     pub(crate) fn names(&self) -> &TapNames {
         &self.names
     }
@@ -638,18 +671,10 @@ impl DirectTaps {
             Ok(())
         }))
     }
-    /// Call even on an opt-out. A new request normally has no verified keys.
-    pub(crate) fn begin_request(
-        &mut self,
-        lane: usize,
-        tap: Option<InsightTap>,
-    ) -> Result<(), String> {
-        self.begin_with_keys(lane, tap, 0)
-    }
-
-    /// The caller has restored exactly 'reused' rows of this lane in
-    /// place. Keep their key summaries. A new job always owns fresh
-    /// scores, query rows, probes, counters and delivery handles.
+    /// Call even on an opt-out. The caller has restored exactly 'reused'
+    /// rows of this lane in place (zero for a fresh request). Keep their
+    /// key summaries. A new job always owns fresh scores, query rows,
+    /// probes, counters and delivery handles.
     pub(crate) fn begin_with_keys(
         &mut self,
         lane: usize,
@@ -677,16 +702,6 @@ impl DirectTaps {
         Ok(())
     }
 
-    /// Called after the producer drain and before the next overwrite.
-    /// A failure retires the session. No fabricated or partial frames.
-    pub(crate) fn step(
-        &mut self,
-        session: &mut DagSession,
-        step: DirectStep<'_>,
-    ) -> Result<(), String> {
-        self.stage(session, step)?.finish()
-    }
-
     fn retire(&mut self, lane: usize, why: String) -> String {
         self.failed = true;
         if let Some(tap) = self.lanes.get(lane).and_then(|l| l.tap.as_ref()) {
@@ -695,6 +710,8 @@ impl DirectTaps {
         why
     }
 
+    /// Called after the producer drain and before the next overwrite.
+    /// A failure retires the session. No fabricated or partial frames.
     // TODO(rusty-bends-overhaul): all live KV reads finish here. The borrowed
     // owner pins the summary table and both private planes until all pending
     // readers have acknowledged or the session has been retired.

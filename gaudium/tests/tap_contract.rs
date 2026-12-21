@@ -285,6 +285,29 @@ fn pending_module(family: ModelFamily) -> &'static str {
     }
 }
 
+/// A Direct engine is on the one tap interface (`engine/insight/direct/source.rs`): `binding`
+/// says where its rows live and binds the shared readers, and `owners` (its request loop) reach
+/// them only through the shared hook. It names no reader, no NIC core and no feature of its own.
+fn assert_on_shared_taps(engine: &str, binding: &str, owners: &[&str]) {
+    assert!(
+        binding.contains("impl TapSource for ") && binding.contains("::bind(plan, &rows, "),
+        "Direct engine `{engine}` must describe its rows (TapSource) and bind the shared taps once"
+    );
+    let owner = owners.concat();
+    assert!(owner.contains(".begin(0, "), "Direct engine `{engine}` never begins a request on the shared taps");
+    assert!(
+        owner.contains(".stage(") || owner.contains(".step("),
+        "Direct engine `{engine}` never hands a drained step to the shared taps"
+    );
+    assert!(owner.contains(".close("), "Direct engine `{engine}` never closes the shared taps");
+    for own in ["begin_with_keys(", "completed_keys(", "DirectTaps", "DirectStep {", "nic::radar::", "nic::probes::Probes"] {
+        assert!(
+            !binding.contains(own) && !owner.contains(own),
+            "Direct engine `{engine}` reaches past the shared tap interface (`{own}`)"
+        );
+    }
+}
+
 /// A live engine runs the shared taps, or every family it loads is pending and refuses a feature
 /// at load (`options::untapped_engine` in `load_engine`).
 #[test]
@@ -322,15 +345,11 @@ fn every_live_engine_runs_the_shared_taps_or_is_pending() {
             assert!(owner.contains("nic::Hooks::bind(") && owner.contains("nic::Hooks::close"));
             // Only a paged cache can retain Radar summaries at the same addresses.
             assert!(owner.contains("let retained = if self.layout.long()"));
-            assert!(owner.contains("t.begin(p.insight.clone(), retained)"));
-            assert!(owner.contains("tap.previous(self.s, pos)?") && owner.contains("overlap_radar(previous_keys.take()"));
-            assert!(owner.contains("h.stage(self.layout, self.s, pos, t, committed, odd)"));
+            assert!(owner.contains("t.begin(0, p.insight.clone(), retained)"));
+            assert!(owner.contains("tap.previous(self.s, 0, pos as u64)?") && owner.contains("overlap_radar(previous_keys.take()"));
             assert!(owner.contains("delivery.finish()") && owner.contains("host.while_delivering("));
-            assert!(nic.contains("DirectPlan::new(") && nic.contains("plan.bind("));
-            assert!(nic.contains("self.inner.begin_with_keys(0, tap, retained)"));
-            assert!(nic.contains("self.inner.completed_keys(") && nic.contains("self.inner.stage("));
-            assert!(nic.contains("committed(l.context(), pos, t, count)") && nic.contains("rows: &rows"));
-            assert!(nic.contains("self.readouts.inner.close("));
+            assert!(nic.contains("DirectPlan::new("));
+            assert_on_shared_taps(module, &nic, &[&owner]);
             assert!(owner.contains("c.block(") && link.contains("tap.push(frame)"));
             continue;
         }
@@ -347,6 +366,7 @@ fn every_live_engine_runs_the_shared_taps_or_is_pending() {
             let taps = fs::read_to_string(live.join("taps.rs")).expect("DFlash2 taps");
             let request = fs::read_to_string(live.join("request.rs")).expect("DFlash2 owner");
             assert!(taps.contains("self.active.stage(") && taps.contains("delivery.settle()"));
+            assert_on_shared_taps(module, &taps, &[&taps]);
             assert!(request.contains("host.while_delivering(") && request.contains("host.block("));
             continue;
         }
@@ -357,10 +377,8 @@ fn every_live_engine_runs_the_shared_taps_or_is_pending() {
             let taps = fs::read_to_string(dir.join("taps.rs")).expect("Direct tap binding");
             let step = fs::read_to_string(dir.join("step.rs")).expect("Direct decode step");
             assert!(src.contains("DirectPlan::new(") && src.contains("Schedule::Token"));
-            assert!(src.contains("taps::Taps::bind(") && src.contains("taps::Taps::close"));
-            assert!(taps.contains("insight::direct::") && taps.contains("DirectTaps"));
-            assert!(taps.contains(".begin_request(") && taps.contains("DirectStep {"));
-            assert!(step.contains("taps.begin(") && step.contains("taps.step("));
+            assert!(src.contains("taps::bind(") && step.contains("taps.begin("));
+            assert_on_shared_taps(module, &taps, &[&step, &src]);
             continue;
         }
         if module == "embed" {
