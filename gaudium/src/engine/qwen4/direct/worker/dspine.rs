@@ -119,9 +119,8 @@ pub(crate) fn start_dspine(
     )?;
     // The plans below refuse taps without a profile, and an idle profile
     // while a tap option is set.
-    let taps = plan.as_ref().map_or((false, false), |plan| {
-        (plan.names().query.is_some(), plan.names().hidden.is_some())
-    });
+    let taps = super::Ask::selected(plan.as_ref(), cfg.probes_file.as_deref())
+        .map_err(|e| e.to_string())?;
     let plans = ds::serving_plans(cfg, profile.is_some(), Some(images))?;
     let client = Client {
         kind: Kind::DSpine,

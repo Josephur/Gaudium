@@ -3,8 +3,9 @@
 use super::*;
 use crate::engine::insight::direct::{
     observer::{Model as Observed, Source},
-    Delivery, DirectStep, DirectTaps, TapNames, VerifiedArcs, View,
+    Delivery, Step as TapStep, TapSource, Taps as Shared, VerifiedArcs, View,
 };
+use crate::engine::insight::TapModel;
 use g2cf_exec::tpc::{
     Element::U32,
     Operand::{Input, Output},
@@ -113,7 +114,7 @@ impl Projection {
         Ok((
             Self { programs },
             Source {
-                model: Observed::Routed,
+                model: Observed::routed("Qwen4-35B-A3B", "BF16", LAYERS),
                 allocation,
                 planes,
                 max_rows: 1,
@@ -122,34 +123,62 @@ impl Projection {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Selection {
-    keys: Option<Span>,
-    query: Option<Span>,
-    hidden: Option<Span>,
-}
-
 // TODO(rusty-bends-overhaul): the target keeps every activation until
 // the next step. Readouts name whole planes, never a parity-swapped state.
-fn select(b: &RowsBindings<'_>, names: &TapNames) -> Result<Selection> {
-    let get = |name: &str| -> Result<Span> {
-        let a = b.tensor(name, false)?;
-        if a != b.tensor(name, true)? {
-            return Err(format!("unstable DFlash2 tap {name}").into());
+fn stable(b: &RowsBindings<'_>, name: &str) -> Result<Span> {
+    let a = b.tensor(name, false)?;
+    if a != b.tensor(name, true)? {
+        return Err(format!("unstable DFlash2 tap {name}").into());
+    }
+    Ok(a)
+}
+
+/// Where the block verifier keeps a step's rows, by program width.
+struct Rows<'a, 'p> {
+    pairs: &'a [Pair<'p>],
+    buf: Buffers,
+    model: &'a TapModel,
+}
+
+impl Rows<'_, '_> {
+    fn plane(&self, name: &str, width: u32) -> std::result::Result<View, String> {
+        let pair = self
+            .pairs
+            .iter()
+            .find(|p| p.plan.rows == u64::from(width))
+            .ok_or("missing readout width")?;
+        let span = stable(&pair.bindings, name).map_err(|e| e.to_string())?;
+        let owner = self.buf.owner(span).map_err(|e| e.to_string())?;
+        Ok((owner.0, span))
+    }
+}
+
+impl TapSource for Rows<'_, '_> {
+    fn widths(&self) -> Vec<u32> {
+        WIDTHS.iter().map(|&t| t as u32).collect()
+    }
+    fn hidden(&self, unit: u64, _: usize, width: u32, _: bool) -> std::result::Result<View, String> {
+        self.plane(&(self.model.hidden_name)(unit), width)
+    }
+    fn query(&self, unit: u64, _: usize, width: u32, _: bool) -> std::result::Result<View, String> {
+        self.plane(&(self.model.query_name)(unit), width)
+    }
+    // Every width appends to the one cache of the layer.
+    fn keys(&self, unit: u64, _: usize) -> std::result::Result<View, String> {
+        let name = (self.model.kcache_name)(unit);
+        let keys = self.plane(&name, WIDTHS[0] as u32)?;
+        for &t in &WIDTHS[1..] {
+            if self.plane(&name, t as u32)?.1 != keys.1 {
+                return Err("width-dependent DFlash2 key cache".into());
+            }
         }
-        Ok(a)
-    };
-    Ok(Selection {
-        keys: names.kcache.as_deref().map(get).transpose()?,
-        query: names.query.as_deref().map(get).transpose()?,
-        hidden: names.hidden.as_deref().map(get).transpose()?,
-    })
+        Ok(keys)
+    }
 }
 
 pub(in crate::engine::qwen4::direct) struct Taps {
-    active: DirectTaps,
+    active: Shared,
     projections: Option<Projection>,
-    rows: Vec<(Option<View>, Option<View>)>,
 }
 
 impl Resident<'_, '_> {
@@ -160,26 +189,7 @@ impl Resident<'_, '_> {
         dir: &Path,
     ) -> Result<Taps> {
         let s = &mut self.session;
-        let mut rows = Vec::new();
-        let mut keys = None;
-        for t in WIDTHS {
-            let p = s
-                .pairs
-                .iter()
-                .find(|p| p.plan.rows == t)
-                .ok_or("missing readout width")?;
-            let chosen = select(&p.bindings, plan.names())?;
-            let view = |span: Span| -> Result<View> { Ok((s.buf.owner(span)?.0, span)) };
-            if t == 1 {
-                keys = chosen.keys.map(view).transpose()?;
-            } else if keys.map(|k| k.1) != chosen.keys {
-                return Err("width-dependent DFlash2 key cache".into());
-            }
-            rows.push((
-                chosen.query.map(view).transpose()?,
-                chosen.hidden.map(view).transpose()?,
-            ));
-        }
+        let model = plan.model().clone();
         s.lease.verify()?;
         let (projections, source) = if plan.observes() {
             let (p, src) = Projection::bind(s, dir)?;
@@ -187,11 +197,15 @@ impl Resident<'_, '_> {
         } else {
             (None, None)
         };
-        let active = plan.bind(s.s, verified, keys.as_slice(), source)?;
+        let rows = Rows {
+            pairs: &s.pairs,
+            buf: s.buf,
+            model: &model,
+        };
+        let active = Shared::bind(plan, &rows, s.s, verified, source)?;
         Ok(Taps {
             active,
             projections,
-            rows,
         })
     }
 }
@@ -203,11 +217,11 @@ impl Taps {
         prompt: usize,
         p: &crate::engine::GenParams,
     ) -> Result<()> {
-        if let Some(obs) = &mut self.active.observer {
+        if let Some(obs) = self.active.observer() {
             obs.begin(prompt);
             s.counters = Some(Default::default());
         }
-        self.active.begin_request(0, p.insight.clone())?;
+        self.active.begin(0, p.insight.clone(), 0)?;
         Ok(())
     }
 
@@ -226,21 +240,18 @@ impl Taps {
             .iter()
             .position(|&width| width == t as u64)
             .ok_or("unsupported DFlash2 readout width")?;
-        if n == 0 || n > t || pos.checked_add(t).is_none_or(|x| x > s.pairs[0].plan.max_ctx as usize) {
+        if pos.checked_add(t).is_none_or(|x| x > s.pairs[0].plan.max_ctx as usize) {
             return Err("bad DFlash2 readout prefix".into());
         }
         s.lease.verify()?;
-        let (query, hidden) = self.rows[i];
-        let rows = (0..n as u32).collect::<Vec<_>>();
         let mut delivery = self.active.stage(
             s.s,
-            DirectStep {
+            TapStep {
                 lane: 0,
-                valid: (pos + n) as u64,
-                trows: t as u64,
-                rows: &rows,
-                query,
-                hidden,
+                pos,
+                width: t as u32,
+                committed: n,
+                odd: false,
             },
         )?;
         let defer = overlap && delivery.pending();
@@ -272,7 +283,7 @@ impl Taps {
         t: usize,
         n: usize,
     ) -> Result<()> {
-        Self::record(self.active.observer.as_mut(), s, start, pos, t, n)
+        Self::record(self.active.observer(), s, start, pos, t, n)
     }
 
     fn record(
@@ -294,13 +305,13 @@ impl Taps {
         Ok(())
     }
     pub(in crate::engine::qwen4::direct) fn finish(&mut self) -> Result<()> {
-        if let Some(obs) = &mut self.active.observer {
+        if let Some(obs) = self.active.observer() {
             obs.finish()?;
         }
         Ok(())
     }
     pub(in crate::engine::qwen4::direct) fn close(self) -> Result<()> {
-        self.active.close()?;
+        self.active.close(None)?;
         Ok(())
     }
 }
@@ -337,20 +348,12 @@ mod tests {
             }
             for l in 0..m.units {
                 let att = m.attention_units.contains(&l);
-                let selected = select(
-                    &b,
-                    &TapNames {
-                        query: att.then(|| (m.query_name)(l)),
-                        kcache: att.then(|| (m.kcache_name)(l)),
-                        hidden: Some((m.hidden_name)(l)),
-                    },
-                )?;
-                let hidden = selected.hidden.unwrap();
+                let hidden = stable(&b, &(m.hidden_name)(l))?;
                 assert_eq!(hidden.bytes(), t * m.hidden_stride);
                 assert!(scratch.contains(hidden));
                 if att {
-                    let q = selected.query.unwrap();
-                    let k = selected.keys.unwrap();
+                    let q = stable(&b, &(m.query_name)(l))?;
+                    let k = stable(&b, &(m.kcache_name)(l))?;
                     assert_eq!(q.bytes(), t * m.nkv * m.gq * m.dh * 2);
                     assert_eq!(k.bytes(), m.kv_chunk * m.nkv * m.dh * 2);
                     assert!(model.contains(k) && scratch.contains(q));

@@ -1,0 +1,246 @@
+//! The one interface a Direct engine implements for Radar, Mind Reader and
+//! the Observatory. A model describes itself ([`TapModel`]) and says where a
+//! step's rows live ([`TapSource`]). [`Taps`] owns every reader on top of it.
+//!
+//! The engine never names a feature. It binds once, calls [`Taps::begin`] per
+//! request and [`Taps::stage`] per drained step, and closes before its
+//! session. Which unit is read, the NIC workspace, staging, scoring and frame
+//! delivery are decided here from the description and the process options.
+use super::{observer, Delivery, DirectPlan, DirectStep, DirectTaps, VerifiedArcs, View};
+use crate::nic::insight::InsightTap;
+use g2cf_exec::runtime::dag::DagSession;
+use std::collections::BTreeMap;
+
+/// Where a Direct engine keeps the rows of one step. Every view must stay
+/// intact from the node that writes it until the step's drain has been read:
+/// a recycled scratch plane is not a tap.
+pub(crate) trait TapSource {
+    /// Step widths (rows per target program) the engine can run.
+    fn widths(&self) -> Vec<u32>;
+
+    /// Whether a program's planes depend on the state parity of its step.
+    fn parities(&self) -> &'static [bool] {
+        &[false]
+    }
+
+    /// Output rows of `unit` for a `width`-row step: `width` rows, each
+    /// `TapModel::hidden_stride` bytes apart, BF16 values first.
+    fn hidden(&self, unit: u64, lane: usize, width: u32, odd: bool) -> Result<View, String>;
+
+    /// Query block of attention `unit` for a `width`-row step, in the order
+    /// `TapModel::query_order` names.
+    fn query(&self, unit: u64, lane: usize, width: u32, odd: bool) -> Result<View, String>;
+
+    /// The whole key cache of attention `unit` for `lane`: every position up
+    /// to the context limit, rounded up to a cache chunk.
+    fn keys(&self, unit: u64, lane: usize) -> Result<View, String>;
+}
+
+/// One drained target step of one lane.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Step {
+    pub lane: usize,
+    /// Context position of the step's first input row.
+    pub pos: usize,
+    /// Rows the program ran.
+    pub width: u32,
+    /// Leading rows whose predictions were committed (1..=width).
+    pub committed: usize,
+    pub odd: bool,
+}
+
+type Planes = (Option<View>, Option<View>);
+
+pub(crate) struct Taps {
+    active: DirectTaps,
+    planes: BTreeMap<(usize, u32, bool), Planes>,
+    max_ctx: u64,
+}
+
+// TODO(rusty-bends-overhaul): only the committed prefix of one step becomes
+// final KV. A cursor or width past the context never reaches a NIC core.
+fn committed(limit: u64, step: Step) -> Result<(u64, Vec<u32>), String> {
+    let width = step.width as usize;
+    if step.committed == 0
+        || step.committed > width
+        || step
+            .pos
+            .checked_add(width)
+            .is_none_or(|end| end as u64 > limit)
+    {
+        return Err("invalid tap cursor, width or accepted prefix".into());
+    }
+    Ok((
+        (step.pos + step.committed) as u64,
+        (0..step.committed as u32).collect(),
+    ))
+}
+
+impl Taps {
+    /// Resolve every plane the plan reads, for each lane, width and parity,
+    /// then authenticate and configure the readers. Call after discovery and
+    /// before the first target program.
+    pub(crate) fn bind(
+        plan: DirectPlan,
+        source: &dyn TapSource,
+        session: &mut DagSession,
+        verified: &VerifiedArcs,
+        observe: Option<observer::Source>,
+    ) -> Result<Self, String> {
+        let (radar, probes) = (plan.radar_unit(), plan.probe_unit());
+        let (query_row, hidden_row) = plan.row_bytes();
+        let widths = source.widths();
+        if widths.is_empty() || widths.contains(&0) {
+            return Err("Direct tap source names no step width".into());
+        }
+        let lanes = plan.lanes() as usize;
+        let mut keys = Vec::new();
+        let mut planes = BTreeMap::new();
+        for lane in 0..lanes {
+            if let Some(unit) = radar {
+                keys.push(source.keys(unit, lane)?);
+            }
+            for &width in &widths {
+                for &odd in source.parities() {
+                    let query = radar
+                        .map(|unit| source.query(unit, lane, width, odd))
+                        .transpose()?;
+                    let hidden = probes
+                        .map(|unit| source.hidden(unit, lane, width, odd))
+                        .transpose()?;
+                    check(query, query_row, width, "query")?;
+                    check(hidden, hidden_row, width, "hidden")?;
+                    planes.insert((lane, width, odd), (query, hidden));
+                }
+            }
+        }
+        let max_ctx = plan.max_ctx();
+        let active = plan.bind(session, verified, &keys, observe)?;
+        Ok(Self {
+            active,
+            planes,
+            max_ctx,
+        })
+    }
+
+    pub(crate) fn observer(&mut self) -> Option<&mut observer::Observer> {
+        self.active.observer.as_mut()
+    }
+
+    /// For an owner that samples from a borrow separate from the readouts.
+    /// Hand it back to [`Taps::close`].
+    pub(crate) fn split_observer(&mut self) -> Option<observer::Observer> {
+        self.active.observer.take()
+    }
+
+    /// A request starts on `lane`. `retained` rows of its KV prefix were kept
+    /// in place by the owner, so their key summaries stay valid.
+    pub(crate) fn begin(
+        &mut self,
+        lane: usize,
+        tap: Option<InsightTap>,
+        retained: u64,
+    ) -> Result<(), String> {
+        self.active.begin_with_keys(lane, tap, retained)
+    }
+
+    /// Summarise the key chunks completed below `valid` while the caller runs
+    /// its next prompt tile on the disjoint suffix.
+    pub(crate) fn previous<'a>(
+        &'a mut self,
+        session: &mut DagSession,
+        lane: usize,
+        valid: u64,
+    ) -> Result<Option<impl FnOnce() -> Result<(), String> + Send + 'a>, String> {
+        self.active.completed_keys(session, lane, valid)
+    }
+
+    /// The step hook: after the target drain and before any plane is written
+    /// again. Settle the returned delivery now, or after submitting the next
+    /// step when its readers work on private copies.
+    pub(crate) fn stage(
+        &mut self,
+        session: &mut DagSession,
+        step: Step,
+    ) -> Result<Delivery<'_>, String> {
+        let (valid, rows) = committed(self.max_ctx, step)?;
+        let &(query, hidden) = self
+            .planes
+            .get(&(step.lane, step.width, self.parity(step)))
+            .ok_or("Direct step width or lane has no bound tap planes")?;
+        self.active.stage(
+            session,
+            DirectStep {
+                lane: step.lane,
+                valid,
+                trows: u64::from(step.width),
+                rows: &rows,
+                query,
+                hidden,
+            },
+        )
+    }
+
+    fn parity(&self, step: Step) -> bool {
+        // A source with parity-free planes binds them once, under `false`.
+        step.odd
+            && self
+                .planes
+                .contains_key(&(step.lane, step.width, true))
+    }
+
+    pub(crate) fn close(mut self, observer: Option<observer::Observer>) -> Result<(), String> {
+        if observer.is_some() {
+            self.active.observer = observer;
+        }
+        self.active.close()
+    }
+}
+
+fn check(plane: Option<View>, row: u64, width: u32, what: &str) -> Result<(), String> {
+    match plane {
+        None => Ok(()),
+        Some((buffer, span))
+            if row != 0
+                && span.bytes() == row * u64::from(width)
+                && buffer.span().contains(span) =>
+        {
+            Ok(())
+        }
+        Some(_) => Err(format!(
+            "Direct {what} tap of a {width}-row step is not {row} bytes per row inside its owner"
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn step(pos: usize, width: u32, committed: usize) -> Step {
+        Step {
+            lane: 0,
+            pos,
+            width,
+            committed,
+            odd: false,
+        }
+    }
+
+    #[test]
+    fn only_committed_rows_inside_the_context() {
+        for t in [1u32, 2, 4, 8, 16] {
+            for n in 1..=t {
+                assert_eq!(
+                    committed(4096, step(17, t, n as usize)).unwrap(),
+                    (17 + u64::from(n), (0..n).collect())
+                );
+            }
+            assert!(committed(4096, step(17, t, 0)).is_err());
+            assert!(committed(4096, step(17, t, t as usize + 1)).is_err());
+            assert!(committed(4096, step(usize::MAX, t, 1)).is_err());
+            assert!(committed(4096, step(4097 - t as usize, t, 1)).is_err());
+            assert!(committed(4096, step(4096 - t as usize, t, 1)).is_ok());
+        }
+    }
+}

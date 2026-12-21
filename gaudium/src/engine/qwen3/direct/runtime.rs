@@ -12,7 +12,7 @@ use super::{
 use super::{Event, Load, Prepared, Request};
 use crate::engine::insight::direct::{
     observer::{Observer, Reports},
-    VerifiedArcs,
+    Step, Taps, VerifiedArcs,
 };
 use crate::engine::qwen4::direct::device::Lease;
 use crate::{
@@ -1623,7 +1623,7 @@ impl Runner<'_> {
         load: &Load,
         host: Option<&mut HostVision>,
         r: Request,
-        mut readouts: Option<&mut nic::Readouts>,
+        mut readouts: Option<&mut Taps>,
     ) -> Result<Event> {
         use super::{readout::Readout, spec::WidthPolicy};
         let start = Instant::now();
@@ -1761,7 +1761,7 @@ impl Runner<'_> {
             } else {
                 0
             };
-            t.begin(p.insight.clone(), retained)?;
+            t.begin(0, p.insight.clone(), retained)?;
         }
         if report.reused_tokens != 0 {
             self.live.set_cached(report.reused_tokens);
@@ -1872,7 +1872,7 @@ impl Runner<'_> {
             let mut previous_keys = if prefill && !cached && pos != 0 && self.layout.long() {
                 if let Some(tap) = readouts.as_deref_mut() {
                     self.lease.before_program()?;
-                    tap.previous(self.s, pos)?
+                    tap.previous(self.s, 0, pos as u64)?
                 } else {
                     None
                 }
@@ -2073,7 +2073,16 @@ impl Runner<'_> {
                     }
                     if let Some(h) = readouts.as_deref_mut() {
                         self.lease.verify()?;
-                        let delivery = h.stage(self.layout, self.s, pos, t, committed, odd)?;
+                        let delivery = h.stage(
+                            self.s,
+                            Step {
+                                lane: 0,
+                                pos,
+                                width: t,
+                                committed,
+                                odd,
+                            },
+                        )?;
                         if remote.is_some()
                             // A sampled successor needs its predecessor's ACK before
                             // its synchronous candidate exchange on the same link.

@@ -1,0 +1,427 @@
+//! What crosses a Direct worker's private socket for the taps: the features
+//! its parent selected for the model, and the readouts it sends back. Every
+//! Direct worker uses these, so a model's link carries no tap code of its
+//! own beyond the message tags it reserves.
+use super::DirectPlan;
+use crate::nic::{
+    insight::{InsightTap, Item, ProbeFrame, RadarFrame},
+    layout as fw, options,
+};
+use std::{
+    ffi::OsString,
+    io::{self, Read, Write},
+    os::unix::ffi::{OsStrExt, OsStringExt},
+    path::{Path, PathBuf},
+};
+
+const MAX_TEXT: usize = 16 * 1024;
+/// Rows of one readout group: the widest committed block of a step.
+const MAX_GROUP: usize = 16;
+
+fn bad(why: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, why)
+}
+fn put(out: &mut impl Write, n: u64) -> io::Result<()> {
+    out.write_all(&n.to_le_bytes())
+}
+fn word<const N: usize>(input: &mut impl Read) -> io::Result<[u8; N]> {
+    let mut b = [0; N];
+    input.read_exact(&mut b)?;
+    Ok(b)
+}
+fn get(input: &mut impl Read) -> io::Result<u64> {
+    Ok(u64::from_le_bytes(word(input)?))
+}
+// TODO(rusty-bends-overhaul): Cap lengths before conversion or allocation.
+fn count(input: &mut impl Read, max: usize) -> io::Result<usize> {
+    let n = get(input)?;
+    if n > max as u64 {
+        return Err(bad("worker frame too long"));
+    }
+    Ok(n as usize)
+}
+fn flag(input: &mut impl Read) -> io::Result<bool> {
+    match word::<1>(input)?[0] {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(bad("invalid worker flag")),
+    }
+}
+fn text(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
+    if bytes.len() > MAX_TEXT {
+        return Err(bad("worker text too long"));
+    }
+    put(out, bytes.len() as u64)?;
+    out.write_all(bytes)
+}
+fn bytes(input: &mut impl Read) -> io::Result<Vec<u8>> {
+    let mut b = vec![0; count(input, MAX_TEXT)?];
+    input.read_exact(&mut b)?;
+    Ok(b)
+}
+fn real(input: &mut impl Read) -> io::Result<f64> {
+    let n = f64::from_bits(get(input)?);
+    if n.is_finite() && n >= 0. {
+        Ok(n)
+    } else {
+        Err(bad("invalid worker timing"))
+    }
+}
+
+/// The taps a parent selected for one model's worker. Decided in the parent
+/// so a decline shows per alias in `/props`. The worker configures exactly
+/// these and nothing the process was started with.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Ask {
+    pub observatory: bool,
+    pub radar: bool,
+    pub radar_layer: Option<u64>,
+    pub probes: Option<PathBuf>,
+}
+
+impl Ask {
+    /// What `plan` runs for a model whose probes are in `probes`.
+    pub(crate) fn selected(plan: Option<&DirectPlan>, probes: Option<&Path>) -> io::Result<Self> {
+        let o = options::get();
+        let radar = plan.is_some_and(|p| p.radar_unit().is_some());
+        let probes = if plan.is_some_and(|p| p.probe_unit().is_some()) {
+            Some(probes.ok_or_else(|| bad("missing probe file"))?.to_path_buf())
+        } else {
+            None
+        };
+        Ok(Self {
+            observatory: o.observatory,
+            radar,
+            radar_layer: o.radar_layer.filter(|_| radar),
+            probes,
+        })
+    }
+
+    pub(crate) fn write(&self, out: &mut impl Write) -> io::Result<()> {
+        out.write_all(&[self.observatory as u8, self.radar as u8])?;
+        put(out, self.radar_layer.unwrap_or(u64::MAX))?;
+        out.write_all(&[self.probes.is_some() as u8])?;
+        if let Some(path) = &self.probes {
+            text(out, path.as_os_str().as_bytes())?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read(input: &mut impl Read) -> io::Result<Self> {
+        let (observatory, radar) = (flag(input)?, flag(input)?);
+        let layer = get(input)?;
+        let probes = flag(input)?
+            .then(|| bytes(input).map(|b| OsString::from_vec(b).into()))
+            .transpose()?;
+        Ok(Self {
+            observatory,
+            radar,
+            radar_layer: (radar && layer != u64::MAX).then_some(layer),
+            probes,
+        })
+    }
+
+    /// The worker's process options: these features and no other.
+    pub(crate) fn configure(self) {
+        options::configure(options::Options {
+            observatory: self.observatory,
+            radar: self.radar,
+            radar_layer: self.radar_layer,
+            probes_file: self.probes,
+            ..Default::default()
+        });
+    }
+}
+
+/// Completed observatory records of this worker, each after `tag`.
+pub(crate) fn write_observations(out: &mut impl Write, tag: u8) -> io::Result<()> {
+    if options::get().observatory {
+        for record in crate::observatory::forward() {
+            out.write_all(&[tag])?;
+            text(out, record.as_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+/// One forwarded record, published in the parent's stream.
+pub(crate) fn read_observation(input: &mut impl Read) -> io::Result<()> {
+    if !options::get().observatory {
+        return Err(bad("unrequested Direct observation"));
+    }
+    let frame = String::from_utf8(bytes(input)?).map_err(|_| bad("invalid observation"))?;
+    crate::observatory::publish(frame).map_err(bad)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Radar,
+    Probes,
+}
+
+/// Every frame the tap holds, each after the link's own tag for its kind.
+/// `grouped`: a probe frame may carry several rows (one committed block).
+pub(crate) fn write_frames(
+    out: &mut impl Write,
+    tap: &InsightTap,
+    grouped: bool,
+    tag: impl Fn(Kind) -> u8,
+) -> io::Result<()> {
+    for item in tap.drain() {
+        match item {
+            Item::Radar(r) => {
+                out.write_all(&[tag(Kind::Radar)])?;
+                for n in [
+                    r.step,
+                    r.gen_from,
+                    r.gen_to,
+                    r.chunk_tokens,
+                    r.exp as u64,
+                    (r.core_us as f64).to_bits(),
+                ] {
+                    put(out, n)?;
+                }
+                put(out, r.scores.len() as u64)?;
+                for &score in &r.scores {
+                    out.write_all(&score.to_le_bytes())?;
+                }
+            }
+            Item::Probes(p) => {
+                let Some(values) = p.values.first() else {
+                    return Err(bad("missing Direct probe row"));
+                };
+                if (!grouped && p.values.len() != 1)
+                    || p.values.len() > MAX_GROUP
+                    || p.values.iter().any(|r| r.len() != values.len())
+                {
+                    return Err(bad("invalid Direct probe group"));
+                }
+                out.write_all(&[tag(Kind::Probes)])?;
+                for n in [
+                    p.step,
+                    p.base,
+                    p.gen_from,
+                    (p.core_us as f64).to_bits(),
+                    values.len() as u64,
+                ] {
+                    put(out, n)?;
+                }
+                if grouped {
+                    put(out, p.values.len() as u64)?;
+                }
+                for &v in p.values.iter().flatten() {
+                    out.write_all(&v.to_le_bytes())?;
+                }
+            }
+            Item::Steer(_) => return Err(bad("unexpected Direct steering")),
+        }
+    }
+    Ok(())
+}
+
+/// What the parent knows of the drain a frame must belong to.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Expect {
+    /// The request's first reply token (`InsightTap::base`).
+    pub base: u64,
+    pub step: u64,
+    /// Reply tokens committed before this drain.
+    pub offset: u64,
+    /// Rows this drain committed.
+    pub rows: usize,
+    pub grouped: bool,
+}
+
+// TODO(rusty-bends-overhaul): every frame belongs to this drain, starting
+// at the committed output offset. No rejected proposal owns a readout.
+pub(crate) fn read_frame(input: &mut impl Read, kind: Kind, e: Expect) -> io::Result<Item> {
+    let (base, step, rows) = (e.base, e.step, e.rows);
+    if !(1..=MAX_GROUP).contains(&rows) || get(input)? != step {
+        return Err(bad("worker readout step mismatch"));
+    }
+    let expected = base
+        .checked_add(e.offset)
+        .ok_or_else(|| bad("worker offset overflow"))?;
+    let end = expected
+        .checked_add(rows as u64)
+        .ok_or_else(|| bad("worker extent overflow"))?;
+    match kind {
+        Kind::Radar => {
+            let (gen_from, gen_to, chunk_tokens, exp) =
+                (get(input)?, get(input)?, get(input)?, get(input)? as i32);
+            let core_us = real(input)? as f32;
+            let scores = (0..count(input, fw::MAX_CHUNKS as usize)?)
+                .map(|_| Ok(i32::from_le_bytes(word(input)?)))
+                .collect::<io::Result<Vec<_>>>()?;
+            if gen_from != expected
+                || gen_to != end
+                || !matches!(chunk_tokens, 32 | 64 | 128 | 256 | 512 | 1024)
+                || scores.is_empty()
+                || scores.contains(&i32::MIN)
+                || !core_us.is_finite()
+                || core_us == 0.
+            {
+                return Err(bad("invalid Direct radar frame"));
+            }
+            Ok(Item::Radar(RadarFrame {
+                step,
+                gen_from,
+                gen_to,
+                chunk_tokens,
+                exp,
+                scores,
+                core_us,
+            }))
+        }
+        Kind::Probes => {
+            if get(input)? != base || get(input)? != expected {
+                return Err(bad("Direct probe offset mismatch"));
+            }
+            let core_us = real(input)? as f32;
+            let columns = count(input, fw::MAX_PROBES as usize)?;
+            if e.grouped && count(input, MAX_GROUP)? != rows {
+                return Err(bad("Direct probe count mismatch"));
+            }
+            let mut values = Vec::with_capacity(rows);
+            for _ in 0..rows {
+                let mut row = Vec::with_capacity(columns);
+                for _ in 0..columns {
+                    let v = f32::from_le_bytes(word(input)?);
+                    if !v.is_finite() {
+                        return Err(bad("nonfinite Direct probe value"));
+                    }
+                    row.push(v);
+                }
+                if row.is_empty() || !core_us.is_finite() || core_us == 0. {
+                    return Err(bad("empty Direct probe row"));
+                }
+                values.push(row);
+            }
+            Ok(Item::Probes(ProbeFrame {
+                step,
+                base,
+                gen_from: expected,
+                values,
+                core_us,
+            }))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tap_with(items: Vec<Item>) -> InsightTap {
+        let tap = InsightTap::new();
+        for item in items {
+            tap.push(item);
+        }
+        tap
+    }
+    fn probes(rows: usize) -> Item {
+        Item::Probes(ProbeFrame {
+            step: 3,
+            base: 100,
+            gen_from: 107,
+            values: (0..rows).map(|r| vec![r as f32, -1.5]).collect(),
+            core_us: 12.,
+        })
+    }
+    fn radar() -> Item {
+        Item::Radar(RadarFrame {
+            step: 3,
+            gen_from: 107,
+            gen_to: 109,
+            chunk_tokens: 256,
+            exp: -4,
+            scores: vec![7, -9, 11],
+            core_us: 40.,
+        })
+    }
+    fn expect(rows: usize, grouped: bool) -> Expect {
+        Expect {
+            base: 100,
+            step: 3,
+            offset: 7,
+            rows,
+            grouped,
+        }
+    }
+    fn tag(kind: Kind) -> u8 {
+        match kind {
+            Kind::Radar => 6,
+            Kind::Probes => 7,
+        }
+    }
+
+    #[test]
+    fn frames_round_trip_and_belong_to_one_drain() {
+        let mut wire = Vec::new();
+        write_frames(&mut wire, &tap_with(vec![radar(), probes(2)]), true, tag).unwrap();
+        let mut input = &wire[..];
+        assert_eq!(word::<1>(&mut input).unwrap(), [6]);
+        match read_frame(&mut input, Kind::Radar, expect(2, true)).unwrap() {
+            Item::Radar(r) => assert_eq!((r.scores, r.exp, r.gen_to), (vec![7, -9, 11], -4, 109)),
+            _ => panic!("radar"),
+        }
+        assert_eq!(word::<1>(&mut input).unwrap(), [7]);
+        match read_frame(&mut input, Kind::Probes, expect(2, true)).unwrap() {
+            Item::Probes(p) => assert_eq!(p.values, vec![vec![0., -1.5], vec![1., -1.5]]),
+            _ => panic!("probes"),
+        }
+        assert!(input.is_empty());
+        // Another step, offset or row count is another drain's frame.
+        for e in [
+            Expect { step: 4, ..expect(2, true) },
+            Expect { offset: 8, ..expect(2, true) },
+            expect(1, true),
+        ] {
+            assert!(read_frame(&mut &wire[1..], Kind::Radar, e).is_err());
+        }
+        assert!(read_frame(&mut &wire[1..], Kind::Radar, expect(17, true)).is_err());
+    }
+
+    #[test]
+    fn an_ungrouped_link_carries_single_rows_only() {
+        let mut wire = Vec::new();
+        assert!(write_frames(&mut wire, &tap_with(vec![probes(2)]), false, tag).is_err());
+        wire.clear();
+        write_frames(&mut wire, &tap_with(vec![probes(1)]), false, tag).unwrap();
+        assert!(read_frame(&mut &wire[1..], Kind::Probes, expect(1, false)).is_ok());
+        assert!(write_frames(&mut wire, &tap_with(vec![probes(17)]), true, tag).is_err());
+    }
+
+    #[test]
+    fn the_selected_features_cross_unchanged() {
+        for ask in [
+            Ask::default(),
+            Ask {
+                observatory: true,
+                radar: true,
+                radar_layer: Some(39),
+                probes: Some("/probes/a b.json".into()),
+            },
+            Ask {
+                radar: true,
+                ..Default::default()
+            },
+        ] {
+            let mut wire = Vec::new();
+            ask.write(&mut wire).unwrap();
+            let mut input = &wire[..];
+            assert_eq!(Ask::read(&mut input).unwrap(), ask);
+            assert!(input.is_empty());
+        }
+        // A layer without the radar is not an option of the worker.
+        let mut wire = Vec::new();
+        Ask {
+            radar_layer: Some(3),
+            ..Default::default()
+        }
+        .write(&mut wire)
+        .unwrap();
+        assert_eq!(Ask::read(&mut &wire[..]).unwrap(), Ask::default());
+        assert!(Ask::read(&mut &[2u8, 0][..]).is_err());
+    }
+}

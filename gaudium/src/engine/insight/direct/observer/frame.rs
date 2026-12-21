@@ -1,6 +1,6 @@
 //! One clock domain for host intervals. Doorbell is a subset of submit to
 //! drain. The per-ARC descriptor counts are independent of elapsed time.
-use super::{fw, Model};
+use super::{fw, Kind, Model};
 use crate::observatory::SCHEMA;
 use g2cf_exec::runtime::dag::RunReport;
 use std::{fmt::Write, time::Duration};
@@ -61,6 +61,8 @@ pub(super) struct Sample {
     pub ticks: u32,
     pub elapsed: Duration,
     pub words: Vec<u32>,
+    /// Rows of the step the reader sampled (its leading rows).
+    pub rows: u32,
 }
 
 impl Sample {
@@ -70,17 +72,18 @@ impl Sample {
             ticks: 0,
             elapsed: Duration::ZERO,
             words: vec![],
+            rows: 0,
         }
     }
 
     /// A route is a single row with distinct experts. No result is usable
     /// if the two projections disagreed or if the device published nulls.
-    pub fn checked(model: Model, rows: u32, words: Vec<u32>, invalid: u32) -> Self {
+    pub fn checked(model: &Model, rows: u32, words: Vec<u32>, invalid: u32) -> Self {
         let count = model.words(rows);
-        if invalid != 0 || words.len() != count {
+        if invalid != 0 || words.len() != count || rows == 0 {
             return Self::empty("invalid");
         }
-        if matches!(model, Model::Routed)
+        if model.kind == Kind::Routed
             && words.chunks_exact(2).any(|layer| {
                 let ids = layer
                     .iter()
@@ -93,6 +96,7 @@ impl Sample {
         }
         Self {
             words,
+            rows,
             ..Self::empty("ok")
         }
     }
@@ -120,11 +124,9 @@ fn matrix<T: std::fmt::Display>(
 }
 
 impl Step {
-    pub fn json(&self, model: Model, sample: Sample) -> String {
-        let (name, precision) = match model {
-            Model::Routed => ("Qwen4-35B-A3B", "BF16"),
-            Model::Dense { fp8 } => ("Qwen3.8-27B", if fp8 { "FP8" } else { "BF16" }),
-        };
+    pub fn json(&self, model: &Model, sample: Sample) -> String {
+        let (mut name, precision) = (String::new(), model.precision);
+        crate::json::escape_json_into(&mut name, &model.name);
         let phase = if self.step == 0 { "prefill" } else { "decode" };
         let mut out = format!(
             "{{\"schema\":\"{SCHEMA}\",\"run\":\"{}\",\"step\":{},\"phase\":\"{phase}\",\
@@ -132,7 +134,7 @@ impl Step {
              \"position\":{},\"rows\":{},\"committed\":{},\"prompt\":{},\"reused\":{},\
              \"wall_us\":{},\"elapsed_us\":{},\"ttft_us\":{},\"target\":{},\"draft\":{},\
              \"arc\":{},\"sample\":\"{}\",\"sample_us\":{},\"arc_ticks\":{},\"dropped\":{}",
-            self.run, self.step, model.layers(), self.position, self.rows, self.committed, self.prompt, self.reused,
+            self.run, self.step, model.layers, self.position, self.rows, self.committed, self.prompt, self.reused,
             self.wall.as_micros(), self.elapsed.as_micros(), self.ttft.as_micros(),
             self.target.json(), self.draft.json(), fw::ARC_OBSERVER, sample.status,
             sample.elapsed.as_micros(), sample.ticks, self.dropped
@@ -150,23 +152,29 @@ impl Step {
             .unwrap();
         }
         if !sample.words.is_empty() {
-            match model {
-                Model::Routed => matrix(
+            match model.kind {
+                Kind::Routed => matrix(
                     &mut out,
                     "routes",
                     sample.words.iter().flat_map(|x| x.to_le_bytes()),
                     8,
                 ),
-                Model::Dense { .. } => {
+                Kind::Dense => {
                     write!(out, ",\"channels\":{}", fw::OBS_CHANNELS).unwrap();
+                    // A reader bound to fewer rows than the program ran
+                    // samples the step's leading rows only, and says so.
+                    if sample.rows != self.rows {
+                        write!(out, ",\"sampled_rows\":{}", sample.rows).unwrap();
+                    }
                     matrix(
                         &mut out,
                         "bf16_peaks",
                         sample
                             .words
                             .iter()
-                            .flat_map(|x| [*x as u16, (*x >> 16) as u16]),
-                        self.rows as usize,
+                            .flat_map(|x| [*x as u16, (*x >> 16) as u16])
+                            .take(model.layers * sample.rows as usize),
+                        sample.rows as usize,
                     );
                 }
             }
@@ -201,7 +209,7 @@ mod tests {
 
     #[test]
     fn projection_disagreement_and_duplicate_or_short_rows_are_gaps() {
-        let model = Model::Routed;
+        let model = &Model::routed("Qwen4-35B-A3B", "BF16", 40);
         for (raw, invalid) in [(vec![0; 80], 0), (vec![0; 79], 0), (vec![0; 80], 1)] {
             let s = Sample::checked(model, 1, raw, invalid);
             assert_eq!(s.status, "invalid");
@@ -211,6 +219,8 @@ mod tests {
         let words = [0x03ff_0100, 0x0706_0504].repeat(40);
         let s = Sample::checked(model, 1, words, 0);
         let f = parse_json(&test_step(1).json(model, s)).unwrap();
+        assert_eq!(f.get("model").unwrap().as_str(), Some("Qwen4-35B-A3B"));
+        assert_eq!(f.get("layers").unwrap().as_u64(), Some(40));
         let layers = f.get("routes").unwrap().as_array().unwrap();
         assert_eq!(layers.len(), 40);
         assert_eq!(layers[39].dump(), "[0,1,255,3,4,5,6,7]");
@@ -218,16 +228,35 @@ mod tests {
 
     #[test]
     fn widest_trace_fits_worker_and_preserves_nonfinite_bf16() {
-        let model = Model::Dense { fp8: true };
+        let model = &Model::dense("Qwen3.8-27B", "FP8", 64, u64::from(fw::OBS_STRIDE));
         for rows in [1, 8, 16] {
             let s = Sample::checked(model, rows, vec![0x7fc1_7f80; model.words(rows)], 0);
             let frame = test_step(rows).json(model, s);
             assert!(frame.len() < 16 * 1024);
             let f = parse_json(&frame).unwrap();
+            assert_eq!(f.get("precision").unwrap().as_str(), Some("FP8"));
+            assert!(f.get("sampled_rows").is_none());
             let layers = f.get("bf16_peaks").unwrap().as_array().unwrap();
             assert_eq!(layers.len(), 64);
             assert_eq!(layers[0].as_array().unwrap().len(), rows as usize);
             assert_eq!(layers[0].as_array().unwrap()[0].as_u64(), Some(0x7f80));
         }
+    }
+
+    #[test]
+    fn a_row_zero_reader_names_what_it_sampled_for_any_depth() {
+        // An odd layer count leaves half a result word unused.
+        let model = &Model::dense("any \"model\"", "BF16", 51, 13312);
+        assert_eq!(model.words(1), 26);
+        let s = Sample::checked(model, 1, vec![0x0002_0001; 26], 0);
+        let f = parse_json(&test_step(16).json(model, s)).unwrap();
+        assert_eq!(f.get("model").unwrap().as_str(), Some("any \"model\""));
+        assert_eq!(f.get("rows").unwrap().as_u64(), Some(16));
+        assert_eq!(f.get("sampled_rows").unwrap().as_u64(), Some(1));
+        let layers = f.get("bf16_peaks").unwrap().as_array().unwrap();
+        assert_eq!(layers.len(), 51);
+        assert!(layers.iter().all(|l| l.as_array().unwrap().len() == 1));
+        assert_eq!(layers[50].as_array().unwrap()[0].as_u64(), Some(1));
+        assert_eq!(Sample::checked(model, 0, vec![], 0).status, "invalid");
     }
 }
