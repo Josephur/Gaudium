@@ -6,6 +6,7 @@
 //! independent private row copies while the model computes the next step.
 //! The observer samples retained HBM asynchronously and drains at request end.
 pub(crate) mod capture;
+pub(crate) mod stock;
 pub(crate) mod link;
 pub(crate) mod observer;
 pub(crate) mod profile;
@@ -231,6 +232,26 @@ impl DirectPlan {
         })
     }
 
+    /// A plan as a load with these features would make it, for an owner's
+    /// own geometry tests: no process option or probe file is read.
+    #[cfg(test)]
+    pub(crate) fn planned(
+        model: TapModel,
+        max_ctx: u64,
+        radar: bool,
+        hidden: bool,
+        observe: bool,
+    ) -> Result<Self, String> {
+        let radar = radar
+            .then(|| super::radar_shape(&model, max_ctx, 1))
+            .transpose()?;
+        let calibration = hidden.then(|| Calibration {
+            unit: super::calibration_unit(model.units),
+            file: None,
+        });
+        Self::from_selection(model, max_ctx, 1, radar, None, calibration, observe)
+    }
+
     pub(crate) fn observes(&self) -> bool {
         self.observe
     }
@@ -283,7 +304,7 @@ impl DirectPlan {
 
     // TODO(rusty-bends-overhaul): Each lane owns a complete, disjoint
     // cache for this layer, including the padding of its last KV chunk.
-    fn check_keys(&self, keys: &[Span]) -> Result<(), String> {
+    pub(crate) fn check_keys(&self, keys: &[Span]) -> Result<(), String> {
         let count = if self.radar.is_some() { self.lanes } else { 0 };
         if keys.len() as u64 != count {
             return Err("wrong Direct NIC key-cache count".into());
@@ -350,6 +371,7 @@ impl DirectPlan {
             keys: keys.to_vec(),
             max_ctx: self.max_ctx,
             failed: false,
+            held: None,
         };
         if self.layout.bytes == 0 {
             return Ok(active);
@@ -590,6 +612,9 @@ pub(crate) struct DirectTaps {
     keys: Vec<View>,
     max_ctx: u64,
     failed: bool,
+    /// The last staged step of an owner that publishes beside its next
+    /// program ([`DirectTaps::stage_held`]).
+    held: Option<(usize, Staged)>,
 }
 
 fn core_us(cycles: u32) -> Result<f32, String> {
@@ -793,6 +818,42 @@ impl DirectTaps {
         })
     }
 
+    /// [`Self::stage`] for an owner that publishes later. The readers work
+    /// on the copies this call makes, so the owner may start its next
+    /// program first and publish beside it ([`Self::settle_held`]).
+    // TODO(rusty-bends-overhaul): at most one step is held, and it is
+    // published before the next one is staged or the request ends.
+    pub(crate) fn stage_held(
+        &mut self,
+        session: &mut DagSession,
+        step: DirectStep<'_>,
+    ) -> Result<(), String> {
+        self.settle_held()?;
+        if self.failed {
+            return Err("Direct NIC taps retired after failure".into());
+        }
+        let lane = step.lane;
+        let staged = self
+            .collect(session, step)
+            .map_err(|why| self.retire(lane, why))?;
+        self.held = staged.map(|staged| (lane, staged));
+        Ok(())
+    }
+
+    pub(crate) fn holds(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// Publish the held step. It uses the readers' links only: no session.
+    pub(crate) fn settle_held(&mut self) -> Result<(), String> {
+        if let Some((lane, staged)) = self.held.take() {
+            if let Err(why) = self.publish(lane, staged) {
+                return Err(self.retire(lane, why));
+            }
+        }
+        Ok(())
+    }
+
     fn collect(
         &mut self,
         session: &mut DagSession,
@@ -932,6 +993,8 @@ impl DirectTaps {
 
     /// All mailboxes must settle before the DAG releases user memory.
     pub(crate) fn close(mut self) -> Result<(), String> {
+        // A held step of a request that never ended has no reader left.
+        self.held = None;
         let observer = self
             .observer
             .as_mut()

@@ -633,15 +633,19 @@ fresh query scores and Mind Reader rows.
 
 For a private NIC deployment, stage the Gaudium image alongside stock
 compute firmware. Use a fresh directory separate from the Qwen4 profile.
+One such profile serves every Direct backend on the stock compute
+firmware (`--q3-direct`, `--mg-direct`): pass it once as `--direct-nic`.
+`--q3-nic-profile` and `--q3-direct-nic` are the older spellings and still
+work for Qwen 3.8 alone.
 
 ```sh
-gaudium --q3-nic-profile stage "$NIC" "$DS_PROFILE"
+gaudium --direct-nic-profile stage "$NIC" "$DS_PROFILE"
 (
     unset HABANA_SCAL_DEBUG_BIN_PATH
     export HABANA_SHIM_DISABLE=1
     export SCAL_CFG_OVERRIDE_PATH="$DS_PROFILE/config.json"
     export HABANA_SCAL_BIN_PATH="$DS_PROFILE/images"
-    gaudium --q3-nic-profile preflight "$DS_PROFILE"
+    gaudium --direct-nic-profile preflight "$DS_PROFILE"
 )
 ```
 
@@ -652,7 +656,7 @@ the appropriate profile to each Direct worker. Leave the Wave environment
 on the parent.
 
 ```sh
---q3-direct "$H6" --q3-direct-nic "$DS_PROFILE" \
+--q3-direct "$H6" --direct-nic "$DS_PROFILE" \
 --model "ds-fp8=$FP8_MODEL" --q3-direct-model ds-fp8 \
 --model-ctx ds-fp8=262144 --parallel ds-fp8=1 --model-vision ds-fp8=host \
 --precision ds-fp8=fp8 --draft-model "ds-fp8=$DSPINE" \

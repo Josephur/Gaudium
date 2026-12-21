@@ -10,7 +10,10 @@ use super::{
     ROPE_THETA, ROWS, SWA_RING,
     TAP_LAYERS, VOCAB, VOCAB_PAD,
 };
+use crate::engine::insight::direct::{stock, DirectPlan, Step, Taps, VerifiedArcs};
+use crate::engine::qwen4::direct::device::Lease;
 use crate::model_spec::ModelSpec;
+use crate::nic::insight::InsightTap;
 use crate::safetensors::{advise_dontneed, advise_sequential, SafetensorsStore};
 use g2cf_mme_desc::{Bf16Matrix, Gemm};
 use crate::engine::{
@@ -387,6 +390,9 @@ pub(super) enum LayerPlan {
         post_a: PreparedDag,
         /// Post-attention + MLP reading final accumulator `B` (`accum.o[1]`).
         post_b: PreparedDag,
+        /// Chunk programs reading this layer's kept query block, when it
+        /// keeps one for the taps. Otherwise the layer uses the shared ones.
+        own: Option<SharedChunkDags>,
     },
 }
 
@@ -406,7 +412,9 @@ impl LayerPlan {
                 pre,
                 post_a,
                 post_b,
+                own,
             } => {
+                let shared = own.as_ref().unwrap_or(shared);
                 let stages = &stage_dags[*full_idx];
                 let n = active_chunks.clamp(1, stages.len());
                 seq.push(pre);
@@ -438,11 +446,15 @@ impl LayerPlan {
                 pre,
                 post_a,
                 post_b,
+                own,
                 ..
             } => {
                 let _ = session.release(pre);
                 let _ = session.release(post_a);
                 let _ = session.release(post_b);
+                if let Some(own) = own {
+                    own.release(session);
+                }
             }
         }
     }
@@ -533,12 +545,14 @@ fn prepare_shared_chunk_dags(
     texts: &Texts,
     layout: &ModelLayout,
     block_mode: bool,
+    // The layer whose own query block the programs read (`None`: the shared one).
+    layer: Option<usize>,
 ) -> Result<SharedChunkDags> {
     let (m_rows, q_grouped, cursor, chunks, accum, sm_slot, acc_first, acc_merge) = if block_mode {
         let sc = &layout.block;
         (
             256u32,
-            sc.q_grouped,
+            layer.map_or(sc.q_grouped, |l| sc.query(l)),
             sc.cursor,
             &sc.chunks,
             &sc.accum,
@@ -550,7 +564,7 @@ fn prepare_shared_chunk_dags(
         let sc = &layout.scratch;
         (
             16u32,
-            sc.q_grouped,
+            layer.map_or(sc.q_grouped, |l| sc.query(l)),
             sc.cursor,
             &sc.chunks,
             &sc.accum,
@@ -804,7 +818,7 @@ fn build_t1_full_pre_nodes(
             sc.cursor,
             layout.rope_cos,
             layout.rope_sin,
-            sc.q_grouped,
+            sc.query(layer),
             ls.k_cache,
             ls.v_cache,
         ])?;
@@ -1125,7 +1139,7 @@ fn build_block_full_pre_nodes(
             sc.cursor,
             layout.rope_cos,
             layout.rope_sin,
-            sc.q_grouped,
+            sc.query(layer),
             ls.k_cache,
             ls.v_cache,
         ])?;
@@ -1287,11 +1301,22 @@ fn prepare_full_layer_plan(
             build_t1_full_post_nodes(b, bound, slots, texts, layout, layer, 1)
         }
     })?;
+    let kept = if block_mode {
+        layout.block.query(layer) != layout.block.q_grouped
+    } else {
+        layout.scratch.query(layer) != layout.scratch.q_grouped
+    };
+    let own = if kept {
+        Some(prepare_shared_chunk_dags(session, bound, slots, texts, layout, block_mode, Some(layer))?)
+    } else {
+        None
+    };
     Ok(LayerPlan::Full {
         full_idx,
         pre,
         post_a,
         post_b,
+        own,
     })
 }
 
@@ -1859,6 +1884,27 @@ pub(super) struct ResidentModel {
     pub(super) block_readout_dag: Option<PreparedDag>,
     pub(super) prefill_dags: PrefillDags,
     pub(super) draft_dags: Option<DraftDags>,
+    /// The shared readers of this owner's steps, when the load asked for any.
+    taps: Option<Taps>,
+}
+
+/// How a load opens its session for the shared taps.
+pub(super) struct Tapping<'a> {
+    /// What the readers take. Needs `profile`.
+    pub(super) plan: Option<DirectPlan>,
+    /// A staged NIC profile on the stock compute firmware.
+    pub(super) profile: Option<&'a Path>,
+    pub(super) lease: Option<&'a Lease>,
+}
+
+impl Tapping<'_> {
+    pub(super) fn none() -> Self {
+        Tapping {
+            plan: None,
+            profile: None,
+            lease: None,
+        }
+    }
 }
 
 pub(super) struct EmbedRows {
@@ -1882,7 +1928,17 @@ impl ResidentModel {
         spec: &ModelSpec,
         live: &crate::live_report::LiveReporter,
     ) -> Result<Self> {
-        Self::open_and_load_mode(model_dir, kernels_dir, h6_path, spec, false, false, None, live)
+        Self::open_and_load_mode(
+            model_dir,
+            kernels_dir,
+            h6_path,
+            spec,
+            false,
+            false,
+            None,
+            Tapping::none(),
+            live,
+        )
     }
 
     /// `with_block`: prepare the 16-row block verifier (its scratch is part of
@@ -1897,10 +1953,14 @@ impl ResidentModel {
         with_block: bool,
         with_draft: bool,
         fp8_files: Option<&Fp8Files>,
+        tapping: Tapping<'_>,
         live: &crate::live_report::LiveReporter,
     ) -> Result<Self> {
         if with_draft && !with_block {
             return Err("the DFlash2 drafter needs the block verifier".into());
+        }
+        if tapping.plan.is_some() && tapping.profile.is_none() {
+            return Err("Direct taps need a staged NIC profile".into());
         }
         let fp8 = fp8_files.is_some();
         let h6_bytes = load_h6(h6_path)?;
@@ -1912,16 +1972,28 @@ impl ResidentModel {
             slots.fp8 = Some(super::catalog::Fp8Slots::load_all(&mut texts, kernels_dir)?);
         }
 
-        let req_hbm = ModelLayout::required_hbm_bytes_mode(with_draft, fp8);
-        let config = crate::engine::direct_owner::stock_config(req_hbm)?;
-        let mut session = DagSession::open_stock_sram(config)?;
+        // TODO(rusty-bends-overhaul): the arena is the tapped layout plus the
+        // readers' workspace, and the layout is allocated first, in one piece.
+        let retain = tapping.plan.as_ref().map(super::taps::retain);
+        let req_hbm = ModelLayout::required_hbm_bytes_with(with_draft, fp8, retain);
+        let tap_bytes = super::taps::workspace_bytes(tapping.plan.as_ref())?;
+        let config = crate::engine::direct_owner::stock_config(req_hbm + tap_bytes)?;
+        let arcs = VerifiedArcs::default();
+        let mut session = match (tapping.profile, tapping.lease) {
+            (Some(root), Some(lease)) => {
+                stock::open(root, config.hbm_bytes, &[stock::whole_arena()?], lease, &arcs)?
+            }
+            (Some(_), None) => return Err("a Direct NIC profile needs the owner's lease".into()),
+            (None, _) => DagSession::open_stock_sram(config)?,
+        };
         if std::thread::available_parallelism().map_or(false, |n| n.get() >= 3) {
             let _ = session.set_completion_spin_limit(std::time::Duration::from_millis(10));
         }
         session.install_h6(&coeffs)?;
 
         let hbm = session.alloc_hbm_aligned(req_hbm, 4096)?;
-        let mut layout = ModelLayout::build_mode(hbm.address(), hbm.bytes(), with_draft, fp8)?;
+        let mut layout =
+            ModelLayout::build_with(hbm.address(), hbm.bytes(), with_draft, fp8, retain)?;
         // Single 44.5 MiB SRAM pool aliased across disjoint DAGs:
         // - Dense T=512 A-operands: nrm_a (6.5M) + nrm_b (6.5M) + mlp_act (19.5M) + ao_flat_swa[0..3] (12.0M) = 44.5 MiB.
         // - Prefill 4K SRAM FA2 (disjoint DAG): BF16 scores (16M) + probs (16M) + pv (0.5M) = 32.5 MiB.
@@ -1983,7 +2055,7 @@ impl ResidentModel {
 
         live.set_phase("loading", "preparing Direct-SCAL programs");
         let stage_dags = prepare_stage_dags(&mut session, &bound, slots, &texts, &layout)?;
-        let shared_t1 = prepare_shared_chunk_dags(&mut session, &bound, slots, &texts, &layout, false)?;
+        let shared_t1 = prepare_shared_chunk_dags(&mut session, &bound, slots, &texts, &layout, false, None)?;
         let embed_dag = session.prepare(|b| build_embed_nodes(b, &bound, slots, &texts, &layout))?;
         let readout_dag = session
             .prepare_tiled_mixed_pipeline(|b| build_readout_nodes(b, &bound, slots, &texts, &layout))?;
@@ -2001,7 +2073,7 @@ impl ResidentModel {
             let br = session.prepare_tiled_mixed_pipeline(|b| {
                 build_block_readout_nodes(b, &bound, slots, &texts, &layout)
             })?;
-            let shared = prepare_shared_chunk_dags(&mut session, &bound, slots, &texts, &layout, true)?;
+            let shared = prepare_shared_chunk_dags(&mut session, &bound, slots, &texts, &layout, true, None)?;
             let plans = prepare_decode_layers(&mut session, &bound, slots, &texts, &layout, true)?;
             (Some(shared), Some(be), plans, Some(br))
         } else {
@@ -2039,6 +2111,17 @@ impl ResidentModel {
             fp_all.kernel_windows,
             session.free_command_pages()
         );
+        // The readers are authenticated and configured before a weight is
+        // uploaded, so a refused tap costs no load.
+        let taps = match tapping.plan {
+            Some(plan) => {
+                if let Some(lease) = tapping.lease {
+                    lease.before_program()?;
+                }
+                Some(super::taps::bind(plan, &layout, hbm, &mut session, &arcs, with_block)?)
+            }
+            None => None,
+        };
         eprintln!("[mg-direct] uploading weights...");
         live.set_phase("loading", "uploading Muse Glimmer weights");
 
@@ -2068,7 +2151,72 @@ impl ResidentModel {
             block_readout_dag,
             prefill_dags,
             draft_dags,
+            taps,
         })
+    }
+
+    /// A request starts: `tap` receives its readouts, if it asked for any.
+    pub(super) fn tap_begin(&mut self, tap: Option<InsightTap>, prompt: usize) -> Result<()> {
+        if let Some(taps) = &mut self.taps {
+            taps.begin(0, tap, 0)?;
+            taps.run(prompt);
+        }
+        Ok(())
+    }
+
+    /// The prompt is in the cache and its first reply token is chosen.
+    pub(super) fn tap_prefilled(&mut self, prompt: usize) {
+        if let Some(taps) = &mut self.taps {
+            taps.prefilled(prompt, 0);
+        }
+    }
+
+    /// The step hook: the `width`-row program at `pos` has drained and its
+    /// first `rows` rows are final. Call before the next program. The rows
+    /// are copied to the readers here; their readouts are published while
+    /// the next decode program runs ([`Self::run_beside`]) or when the
+    /// request ends.
+    pub(super) fn tap_step(&mut self, pos: u32, width: u32, rows: usize) -> Result<()> {
+        if let Some(taps) = &mut self.taps {
+            let step = Step {
+                lane: 0,
+                pos: pos as usize,
+                width,
+                committed: rows,
+                odd: false,
+            };
+            taps.step(&mut self.session, step)?;
+        }
+        Ok(())
+    }
+
+    /// The request ended, however it ended.
+    pub(super) fn tap_end(&mut self) -> Result<()> {
+        match &mut self.taps {
+            Some(taps) => Ok(taps.end()?),
+            None => Ok(()),
+        }
+    }
+
+    /// Run a decode program. The previous step's readouts are published
+    /// meanwhile: their readers work on copies, so the program may write the
+    /// tapped planes.
+    fn run_beside(
+        taps: Option<&mut Taps>,
+        session: &mut DagSession,
+        seq: &[&PreparedDag],
+    ) -> Result<()> {
+        match taps {
+            Some(taps) => taps.beside(|| session.run_sequence(seq))??,
+            None => session.run_sequence(seq)?,
+        };
+        Ok(())
+    }
+
+    fn tap_rewrite(&self) {
+        if let Some(taps) = &self.taps {
+            taps.rewrite();
+        }
     }
 
     pub(super) fn block_pass(
@@ -2088,6 +2236,7 @@ impl ResidentModel {
         embeds: &[(u32, &[u16])],
     ) -> Result<()> {
         let active = verifier_chunks(base)?;
+        self.tap_rewrite();
         let sc = &self.layout.block;
         let mut ids = [0u8; ROWS as usize * 4];
         for (i, &t) in tokens.iter().enumerate() {
@@ -2126,8 +2275,7 @@ impl ResidentModel {
         if readout {
             seq.push(self.block_readout_dag.as_ref().ok_or("missing block readout plan")?);
         }
-        self.session.run_sequence(&seq)?;
-        Ok(())
+        Self::run_beside(self.taps.as_mut(), &mut self.session, &seq)
     }
 
     /// FP8 calibration pass (BF16 weights): one 16-row block forward over `tokens` at `base`,
@@ -2210,7 +2358,46 @@ impl ResidentModel {
         Ok(out)
     }
 
+    /// One prompt tile at `base`. The rows below `base` are final, so the
+    /// taps' reader summarises their completed key chunks while this tile
+    /// writes the disjoint suffix.
     pub(super) fn prefill_chunk_256(
+        &mut self,
+        tokens: &[u32; PREFILL_ROWS as usize],
+        base: u32,
+        embeds: &[(u32, &[u16])],
+    ) -> Result<()> {
+        let mut taps = self.taps.take();
+        let ran = self.prefill_beside(taps.as_mut(), tokens, base, embeds);
+        self.taps = taps;
+        ran
+    }
+
+    fn prefill_beside(
+        &mut self,
+        taps: Option<&mut Taps>,
+        tokens: &[u32; PREFILL_ROWS as usize],
+        base: u32,
+        embeds: &[(u32, &[u16])],
+    ) -> Result<()> {
+        let reader = match taps {
+            Some(t) => t.previous(&mut self.session, 0, u64::from(base))?,
+            None => None,
+        };
+        let Some(read) = reader else {
+            return self.prefill_tile(tokens, base, embeds);
+        };
+        std::thread::scope(|scope| {
+            let read = scope.spawn(read);
+            let ran = self.prefill_tile(tokens, base, embeds);
+            let read = read
+                .join()
+                .unwrap_or_else(|_| Err("the tap key reader panicked".into()));
+            ran.and_then(|()| Ok(read?))
+        })
+    }
+
+    fn prefill_tile(
         &mut self,
         tokens: &[u32; PREFILL_ROWS as usize],
         base: u32,
@@ -2298,6 +2485,7 @@ impl ResidentModel {
         let src_off = self.layout.offset(self.layout.prefill.final_residual()) + row as u64 * row_bytes;
         let hidden = self.session.download_range(self.hbm, src_off, row_bytes)?;
         let dst_off = self.layout.offset(self.layout.scratch.final_residual());
+        self.tap_rewrite();
         self.session.upload_range(self.hbm, dst_off, &hidden)?;
         self.session.run_sequence(&[&self.readout_dag])?;
         self.pick_logits(pick, pos)
@@ -2345,6 +2533,7 @@ impl ResidentModel {
         need_logits: bool,
         embed: Option<&[u16]>,
     ) -> Result<()> {
+        self.tap_rewrite();
         let sc = &self.layout.scratch;
         self.session.upload_range(
             self.hbm,
@@ -2376,8 +2565,7 @@ impl ResidentModel {
         if need_logits {
             seq.push(&self.readout_dag);
         }
-        self.session.run_sequence(&seq)?;
-        Ok(())
+        Self::run_beside(self.taps.as_mut(), &mut self.session, &seq)
     }
 
     pub(super) fn read_logits_f32(&mut self) -> Result<Vec<f32>> {
@@ -2418,6 +2606,8 @@ impl ResidentModel {
     }
 
     pub(super) fn close(mut self) -> Result<()> {
+        // Every reader settles before a program or the session is released.
+        let taps = self.taps.take().map(|t| t.close(None));
         for layer_stages in self.stage_dags.drain(..) {
             for d in layer_stages {
                 let _ = self.session.release(d);
@@ -2448,7 +2638,7 @@ impl ResidentModel {
             let _ = self.session.release(dd.draft_whole);
         }
         self.session.close()?;
-        Ok(())
+        Ok(taps.transpose()?.map_or((), |_| ()))
     }
 }
 

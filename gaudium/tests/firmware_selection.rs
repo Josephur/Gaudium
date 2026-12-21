@@ -405,7 +405,8 @@ fn a_worker_never_starts_with_ordinary_standard_input() {
 fn observatory_refuses_missing_profiles_and_incompatible_modes_before_open() {
     for (args, expected) in [
         (vec!["--observatory", "--serve", "--q4-direct", "missing"], "Direct NIC taps require --q4-direct-nic"),
-        (vec!["--observatory-trace", "capture", "--generate", "--q3-direct", "missing"], "Direct NIC taps require --q3-direct-nic"),
+        (vec!["--observatory-trace", "capture", "--generate", "--q3-direct", "missing"], "Direct NIC taps require --direct-nic"),
+        (vec!["--observatory", "--serve", "--mg-direct", "missing"], "Direct NIC taps require --direct-nic"),
         (vec!["--observatory", "--generate"], "use --observatory before --serve"),
         (vec!["--observatory-trace", "capture", "--serve"], "use --observatory before --serve"),
         (vec!["--observatory", "--serve", "--model", "test=missing", "--kernels", "missing"], "Observatory requires Direct"),

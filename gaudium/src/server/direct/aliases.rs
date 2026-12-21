@@ -39,6 +39,7 @@ pub(in crate::server) enum Route {
     },
     Glimmer {
         h6: PathBuf,
+        profile: Option<PathBuf>,
         bytes: u64,
     },
 }
@@ -149,18 +150,18 @@ impl Route {
                     Err("Direct Qwen4 batch requires Linux x86-64".into())
                 }
             }
-            Self::Glimmer { h6, .. } => {
+            Self::Glimmer { h6, profile, .. } => {
                 let _ = grant;
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 {
                     crate::engine::muse_glimmer::direct::descriptor(cfg)?;
                     crate::engine::muse_glimmer::direct::worker::start_with_grant(
-                        cfg, h6, grant.map(|g| (g.owner.as_str(), g.dir.as_path())),
+                        cfg, h6, profile.as_deref(), grant.map(|g| (g.owner.as_str(), g.dir.as_path())),
                     )
                 }
                 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
                 {
-                    let _ = h6;
+                    let _ = (h6, profile);
                     Err("Direct Muse Glimmer requires Linux x86-64".into())
                 }
             }
@@ -574,7 +575,7 @@ pub fn run_routed_server(
         } else if reader.is_some() || schedule.is_some() {
             return Err("Qwen4 schedule flags require --q4-direct-model".into());
         }
-        if let Some(DirectAliases { ids, h6, .. }) = mg {
+        if let Some(DirectAliases { ids, h6, profile: nic }) = mg {
             if !h6.is_file() {
                 return Err("--mg-direct-model needs an H6 file".into());
             }
@@ -612,9 +613,15 @@ pub fn run_routed_server(
                     crate::engine::muse_glimmer::direct::batch::serving_bytes_batch(par as u32, ctx as u32)
                         .map_err(|e| format!("Direct alias {id}: {e}"))?
                 } else {
-                    crate::engine::muse_glimmer::direct::serving_bytes_for(&qcfg)?
+                    crate::engine::muse_glimmer::direct::serving_bytes_for(&qcfg, nic.is_some())
+                        .map_err(|e| format!("Direct alias {id}: {e}"))?
                 };
-                routes.insert(id.clone(), Route::Glimmer { h6: h6.clone(), bytes });
+                // The batched lanes run no taps: they open without the profile.
+                let profile = nic.clone().filter(|_| par == 1);
+                routes.insert(id.clone(), Route::Glimmer { h6: h6.clone(), profile, bytes });
+            }
+            if let Some(ref p) = nic {
+                crate::engine::insight::direct::stock::preflight(p)?;
             }
         }
         super::super::run_server_with(cfg, Some(super::Comparison::Aliases(routes)))

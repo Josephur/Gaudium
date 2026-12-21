@@ -137,6 +137,16 @@ pub(crate) fn stock_environment(cmd: &mut Command) -> Result<(), String> {
     apply_stock_config(cmd, path.as_deref().map(Path::new))
 }
 
+/// Points a worker at a staged Direct profile: its patch and its images
+/// are the only SCAL inputs the child sees, and the child verifies both
+/// against the profile before it opens the card.
+pub(crate) fn profile_environment(cmd: &mut Command, profile: &Path) {
+    cmd.env_remove("HABANA_SCAL_DEBUG_BIN_PATH")
+        .env("HABANA_SHIM_DISABLE", "1")
+        .env("SCAL_CFG_OVERRIDE_PATH", profile.join("config.json"))
+        .env("HABANA_SCAL_BIN_PATH", profile.join("images"));
+}
+
 fn apply_stock_config(cmd: &mut Command, path: Option<&Path>) -> Result<(), String> {
     if let Some(path) = path {
         if !path.is_absolute() || !path.is_file() {
@@ -287,6 +297,19 @@ impl Owner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_profiled_worker_sees_only_the_staged_selection() {
+        let mut cmd = Command::new("worker");
+        cmd.env("HABANA_SCAL_DEBUG_BIN_PATH", "debug")
+            .env("HABANA_SCAL_BIN_PATH", "images");
+        profile_environment(&mut cmd, Path::new("/staged"));
+        let vars: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
+        assert_eq!(vars[OsStr::new("HABANA_SCAL_DEBUG_BIN_PATH")], None);
+        assert_eq!(vars[OsStr::new("HABANA_SCAL_BIN_PATH")], Some(OsStr::new("/staged/images")));
+        assert_eq!(vars[OsStr::new("SCAL_CFG_OVERRIDE_PATH")], Some(OsStr::new("/staged/config.json")));
+        assert_eq!(vars[OsStr::new("HABANA_SHIM_DISABLE")], Some(OsStr::new("1")));
+    }
 
     #[test]
     fn jsonl_batch_ids_fit_the_target_before_conversion() {

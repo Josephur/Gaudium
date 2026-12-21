@@ -13,11 +13,39 @@ pub(crate) const SCHEMA: &str = "gaudium.observatory.v1";
 const CAPACITY: usize = 256;
 const MAX_RECORD: usize = 16 * 1024;
 
-pub fn validate_targets(q4: bool, nic4: bool, q3: bool, nic3: bool) -> Result<(), String> {
-    if options::get().observatory && (!q4 && !q3 || q4 != nic4 || q3 != nic3) {
-        return Err("Observatory requires Direct and its staged observer profile for every Direct model (--q4-direct-nic or --q3-direct-nic).".into());
+/// `targets`: for each Direct backend, whether it is selected and whether it
+/// was given a staged NIC profile.
+pub fn validate_targets(targets: &[(bool, bool)]) -> Result<(), String> {
+    if options::get().observatory
+        && (!targets.iter().any(|t| t.0) || targets.iter().any(|&(model, profile)| model != profile))
+    {
+        return Err("Observatory requires Direct and its staged observer profile for every Direct model (--direct-nic or --q4-direct-nic).".into());
     }
     Ok(())
+}
+
+/// Which stock-firmware Direct backends get the staged profile: `--direct-nic`
+/// serves every one that is selected, `--q3-direct-nic` is its older
+/// spelling for Qwen 3.8 alone. Returns the Qwen 3.8 and Muse Glimmer profiles.
+pub fn stock_profiles(
+    shared: Option<std::path::PathBuf>,
+    q3_only: Option<std::path::PathBuf>,
+    q3: bool,
+    glimmer: bool,
+) -> Result<(Option<std::path::PathBuf>, Option<std::path::PathBuf>), String> {
+    if shared.is_some() && q3_only.is_some() {
+        return Err("give the Direct NIC profile once: --direct-nic or --q3-direct-nic".into());
+    }
+    if q3_only.is_some() && !q3 {
+        return Err("--q3-direct-nic requires --q3-direct".into());
+    }
+    if shared.is_some() && !q3 && !glimmer {
+        return Err("--direct-nic requires --q3-direct or --mg-direct".into());
+    }
+    Ok((
+        q3_only.or_else(|| shared.clone().filter(|_| q3)),
+        shared.filter(|_| glimmer),
+    ))
 }
 
 #[derive(Default)]

@@ -167,7 +167,26 @@ pub(crate) fn write_frames(
     grouped: bool,
     tag: impl Fn(Kind) -> u8,
 ) -> io::Result<()> {
-    for item in tap.drain() {
+    write_items(out, tap.drain(), grouped, tag)
+}
+
+/// The decode step a readout frame belongs to (`None`: not a step readout).
+pub(crate) fn step_of(item: &Item) -> Option<u64> {
+    match item {
+        Item::Radar(r) => Some(r.step),
+        Item::Probes(p) => Some(p.step),
+        Item::Steer(_) => None,
+    }
+}
+
+/// [`write_frames`] for frames a worker took from the tap itself.
+pub(crate) fn write_items(
+    out: &mut impl Write,
+    items: impl IntoIterator<Item = Item>,
+    grouped: bool,
+    tag: impl Fn(Kind) -> u8,
+) -> io::Result<()> {
+    for item in items {
         match item {
             Item::Radar(r) => {
                 out.write_all(&[tag(Kind::Radar)])?;

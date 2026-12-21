@@ -91,6 +91,7 @@ pub(super) struct ScratchSpans {
     pub(super) mlp_down: Span,    // [6656] BF16
     pub(super) logits_raw: Span,  // [202240] BF16
     pub(super) logits_out: Span,  // [202240] BF16
+    pub(super) kept: Option<Kept>,
 }
 
 #[derive(Clone, Debug)]
@@ -124,11 +125,58 @@ pub(super) struct BlockScratch {
     pub(super) logits_out: Span,
     pub(super) taps_cat: Span,
     pub(super) argmax_out: Span,
+    pub(super) kept: Option<Kept>,
+}
+
+/// What a tapped layout asks for beyond the rotating scratch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Retain {
+    /// The full-attention layer whose query block a reader takes.
+    pub(super) query: Option<usize>,
+}
+
+/// Planes of one step program that stay intact from the node that writes
+/// them until the next step: every layer's output rows, and the query block
+/// of one full-attention layer. The rotating planes are recycled two layers
+/// later, so a reader of the taps is given these instead.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Kept {
+    outputs: [Span; N_LAYERS],
+    query: Option<(usize, Span)>,
+}
+
+impl Kept {
+    // TODO(rusty-bends-overhaul): residual index 2l+2 is layer l's output and
+    // layer l+1's input, and no other index maps to a kept plane.
+    fn residual(kept: &Option<Self>, idx: usize, rotating: [Span; 3]) -> Span {
+        match kept {
+            Some(k) if idx >= 2 && idx % 2 == 0 && (idx - 2) / 2 < N_LAYERS => {
+                k.outputs[(idx - 2) / 2]
+            }
+            _ => rotating[idx % 3],
+        }
+    }
+
+    /// Output rows of `layer`.
+    pub(super) fn output(&self, layer: usize) -> Option<Span> {
+        self.outputs.get(layer).copied()
+    }
+
+    /// The kept query block, if it is `layer`'s.
+    pub(super) fn query(&self, layer: usize) -> Option<Span> {
+        self.query.filter(|&(l, _)| l == layer).map(|(_, s)| s)
+    }
 }
 
 impl BlockScratch {
     pub(super) fn residual(&self, idx: usize) -> Span {
-        [self.res_a, self.res_b, self.res_c][idx % 3]
+        Kept::residual(&self.kept, idx, [self.res_a, self.res_b, self.res_c])
+    }
+
+    /// Where `layer` writes its grouped queries: its own kept block, or the
+    /// scratch every other full-attention layer shares.
+    pub(super) fn query(&self, layer: usize) -> Span {
+        self.kept.and_then(|k| k.query(layer)).unwrap_or(self.q_grouped)
     }
 
     pub(super) fn layer_io(&self, layer: usize) -> (Span, Span, Span) {
@@ -356,7 +404,12 @@ pub(super) struct DraftLayout {
 
 impl ScratchSpans {
     pub(super) fn residual(&self, idx: usize) -> Span {
-        [self.res_a, self.res_b, self.res_c][idx % 3]
+        Kept::residual(&self.kept, idx, [self.res_a, self.res_b, self.res_c])
+    }
+
+    /// As [`BlockScratch::query`], for the one-row program.
+    pub(super) fn query(&self, layer: usize) -> Span {
+        self.kept.and_then(|k| k.query(layer)).unwrap_or(self.q_grouped)
     }
 
     pub(super) fn layer_io(&self, layer: usize) -> (Span, Span, Span) {
@@ -401,6 +454,8 @@ pub(super) struct ModelLayout {
     pub(super) block_bytes: u64,
     pub(super) prefill_bytes: u64,
     pub(super) draft_bytes: u64,
+    /// Bytes of the planes kept for the taps (zero without them).
+    pub(super) kept_bytes: u64,
 }
 
 fn bf16_bytes(elems: u64) -> u64 {
@@ -463,7 +518,11 @@ impl ModelLayout {
     }
 
     pub(super) fn required_hbm_bytes_mode(draft: bool, fp8: bool) -> u64 {
-        let dummy = Self::build_mode(0x1001_6000_8000_0000, 256 << 30, draft, fp8).expect("dummy layout");
+        Self::required_hbm_bytes_with(draft, fp8, None)
+    }
+
+    pub(super) fn required_hbm_bytes_with(draft: bool, fp8: bool, retain: Option<Retain>) -> u64 {
+        let dummy = Self::build_with(0x1001_6000_8000_0000, 256 << 30, draft, fp8, retain).expect("dummy layout");
         dummy.total_bytes.next_multiple_of(4096)
     }
 
@@ -477,9 +536,22 @@ impl ModelLayout {
         Self::build_mode(base, capacity, draft, false)
     }
 
+    #[cfg(test)]
+    pub(super) fn build_mode(base: u64, capacity: u64, draft: bool, fp8: bool) -> Result<Self> {
+        Self::build_with(base, capacity, draft, fp8, None)
+    }
+
     /// `fp8`: the seven dense projections of every layer are FP8-143 (1 byte per weight) with a
     /// per-layer scale table, and the FP8 activation buffers are allocated.
-    pub(super) fn build_mode(base: u64, capacity: u64, draft: bool, fp8: bool) -> Result<Self> {
+    /// `retain`: also lay out the planes the taps read, after everything
+    /// else, so every other span is where an untapped layout has it.
+    pub(super) fn build_with(
+        base: u64,
+        capacity: u64,
+        draft: bool,
+        fp8: bool,
+        retain: Option<Retain>,
+    ) -> Result<Self> {
         let mut a = Allocator {
             ar: Arena::hbm(base, capacity)?,
             base,
@@ -892,6 +964,41 @@ impl ModelLayout {
             (dl, 0)
         };
 
+        // 6. Planes kept for the taps. A one-row step writes row 0 of the
+        // block program's plane: the two programs never run together, and
+        // each writes a row before any node reads it.
+        // TODO(rusty-bends-overhaul): kept planes are disjoint from every
+        // other span, and a query block is kept only for a full-attention layer.
+        let kept_start = a.used;
+        let (kept_t1, kept_block) = match retain {
+            None => (None, None),
+            Some(retain) => {
+                if retain.query.is_some_and(|l| l >= N_LAYERS || !is_full_layer(l)) {
+                    return Err("a query block is kept only for a full-attention layer".into());
+                }
+                let mut rows = [res_a; N_LAYERS];
+                let mut row0 = [res_a; N_LAYERS];
+                for (plane, first) in rows.iter_mut().zip(&mut row0) {
+                    *plane = a.alloc(bf16_bytes(h * r))?;
+                    *first = plane.subspan(0, bf16_bytes(h))?;
+                }
+                let query = retain
+                    .query
+                    .map(|l| -> Result<_> {
+                        Ok((
+                            (l, a.alloc(bf16_bytes(nkv * 16 * dh))?),
+                            (l, a.alloc(bf16_bytes(nkv * m256 * dh))?),
+                        ))
+                    })
+                    .transpose()?;
+                (
+                    Some(Kept { outputs: row0, query: query.map(|q| q.0) }),
+                    Some(Kept { outputs: rows, query: query.map(|q| q.1) }),
+                )
+            }
+        };
+        let kept_bytes = a.used - kept_start;
+
         let total_bytes = a.used.next_multiple_of(4096);
         Ok(Self {
             base,
@@ -935,6 +1042,7 @@ impl ModelLayout {
                 mlp_down,
                 logits_raw,
                 logits_out,
+                kept: kept_t1,
             },
             block: BlockScratch {
                 tok_ids: b_tok_ids,
@@ -965,6 +1073,7 @@ impl ModelLayout {
                 logits_out: b_logits_out,
                 taps_cat: b_taps_cat,
                 argmax_out: b_argmax_out,
+                kept: kept_block,
             },
             prefill: PrefillScratch {
                 tok_ids: pf_tok_ids,
@@ -1012,6 +1121,7 @@ impl ModelLayout {
             block_bytes,
             prefill_bytes,
             draft_bytes,
+            kept_bytes,
         })
     }
 

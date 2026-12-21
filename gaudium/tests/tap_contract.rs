@@ -393,8 +393,14 @@ fn every_live_engine_runs_the_shared_taps_or_is_pending() {
         if module == "muse_glimmer/direct/worker" {
             let owner = fs::read_to_string(engine_dir.join("muse_glimmer/direct/engine.rs"))
                 .expect("Direct Muse Glimmer owner");
+            let dir = engine_dir.join("muse_glimmer/direct");
+            let taps = fs::read_to_string(dir.join("taps.rs")).expect("Direct Muse Glimmer rows");
+            let resident = fs::read_to_string(dir.join("runtime.rs")).expect("Direct Muse Glimmer resident");
             assert!(src.contains("super::descriptor(cfg)?"));
-            assert!(owner.contains("nic::options::untapped_reason("));
+            assert_on_shared_taps(module, &taps, &[&resident]);
+            // One lane runs every tap. The lanes' batch keeps no rows per lane and says so.
+            assert!(owner.contains("lanes > 1") && owner.contains("nic::options::untapped_reason("));
+            assert!(resident.contains("taps.prefilled(") && resident.contains("taps.end()"));
             continue;
         }
         if matches!(

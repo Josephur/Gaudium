@@ -17,12 +17,14 @@ use super::batch::{BatchLaneServer, DirectLaneAdmit};
 use super::engine::{Engine, Host};
 use super::fusion::{self, Call, Mode, Pace, BLOCK};
 use crate::{
+    engine::insight::direct::link as taps,
     engine::qwen3::spec::{SpecConfig, SpecMethod},
     engine::{
         EngineConfig, FeedHead, GenEngine, GenParams, GenReport, LaneDone, LaneFeed, LaneJob,
         LaneOut, LaneSteps, LaneView,
     },
     model_spec::ModelSpec,
+    nic::insight::InsightTap,
     vision::{preprocess::PreparedImage, VisionSpec},
 };
 use std::{
@@ -69,7 +71,14 @@ const F_BLOCK: u8 = 20;
 const F_FAIL: u8 = 21;
 /// Explicit target-only step. Only a seed chain may receive this answer.
 const F_PLAIN: u8 = 22;
-const VERSION: u64 = u64::from_le_bytes(*b"MGOWNER6");
+/// Child to parent, one-lane request with a tap: a drained step made this
+/// many rows final. Its readout frames follow, each at most once.
+const T_STEP: u8 = 23;
+const T_RADAR: u8 = 24;
+const T_PROBES: u8 = 25;
+/// Child to parent, at any time: one completed observatory record.
+const T_OBSERVATION: u8 = 26;
+const VERSION: u64 = u64::from_le_bytes(*b"MGOWNER7");
 /// Longest per-position acceptance list a report may carry.
 const MAX_ACCEPT_ROWS: usize = 64;
 /// Longest error text a DFusion refusal may carry.
@@ -496,6 +505,8 @@ struct Proxy {
     /// The block verifier the child loaded (one lane only).
     mode: Mode,
     ledger: [u64; 5],
+    /// Whether the child bound the shared taps (one lane only).
+    tapped: bool,
     teardown: Teardown,
     broken: bool,
 }
@@ -504,21 +515,33 @@ struct Proxy {
 /// DFlash2 assistant drafter (`SpecMethod::DFlash2`) or the block verifier
 /// of a DFusion seed (`SpecMethod::DFusion`), both at `draft_k = [15]`.
 pub fn start(cfg: &EngineConfig, h6: &Path) -> Reply<Box<dyn GenEngine>> {
-    start_with_grant(cfg, h6, None)
+    start_with_grant(cfg, h6, None, None)
 }
 
+/// `nic`: the staged NIC profile of the shared taps (radar, probes,
+/// observatory), for a one-lane worker that is asked for any.
 pub(crate) fn start_with_grant(
     cfg: &EngineConfig,
     h6: &Path,
+    nic: Option<&Path>,
     grant: direct_owner::Grant<'_>,
 ) -> Reply<Box<dyn GenEngine>> {
     let spec = super::descriptor(cfg)?;
     let lanes = cfg.lanes.max(1);
     let (mode, draft_dir) = super::engine::mode_of(cfg)?;
+    // The parent decides the taps, so a decline shows per alias; the child
+    // configures exactly these and plans the same HBM from them.
+    let plan = if lanes == 1 {
+        super::engine::tap_plan(cfg, nic.is_some())?
+    } else {
+        None
+    };
+    let ask = taps::Ask::selected(plan.as_ref(), cfg.probes_file.as_deref())
+        .map_err(|e| e.to_string())?;
     let (mem_report, planned_total): (crate::engine::mem_report::MemReport, u64) = if lanes > 1 {
         super::batch::plan_report_batch(lanes as u32, cfg.max_ctx as u32)?
     } else {
-        super::engine::plan_report_for(mode.has_drafter(), spec.fp8_weights)?
+        super::engine::plan_report_for(mode.has_drafter(), spec.fp8_weights, plan.as_ref())?
     };
     if !mem_report.matches_plan(planned_total) {
         return Err("Muse Glimmer Direct memory plan does not match its layout total".into());
@@ -529,7 +552,13 @@ pub(crate) fn start_with_grant(
     let (parent, socket) = UnixStream::pair().map_err(|e| e.to_string())?;
     let link = Link::new(parent).map_err(|e| e.to_string())?;
     let mut cmd = Command::new("/proc/self/exe");
-    direct_owner::stock_environment(&mut cmd)?;
+    // A worker that is given the staged NIC profile opens through it, taps
+    // or none, and verifies it against its own environment before the card
+    // is opened.
+    match nic {
+        Some(profile) => direct_owner::profile_environment(&mut cmd, profile),
+        None => direct_owner::stock_environment(&mut cmd)?,
+    }
     let open = direct_owner::configure(&mut cmd, grant)?;
     let child = cmd
         .arg("--mg-direct-worker")
@@ -551,6 +580,7 @@ pub(crate) fn start_with_grant(
         lanes: lanes as usize,
         mode,
         ledger: [0; 5],
+        tapped: plan.is_some(),
         teardown,
         broken: false,
     };
@@ -568,6 +598,11 @@ pub(crate) fn start_with_grant(
             Some(dir) => proxy.link.send_path(dir)?,
             None => proxy.link.send_text("")?,
         }
+        match nic {
+            Some(dir) => proxy.link.send_path(dir)?,
+            None => proxy.link.send_text("")?,
+        }
+        ask.write(&mut proxy.link.write)?;
         direct_owner::send_weight_files(&mut proxy.link, cfg, spec.fp8_weights)?;
         proxy.link.flush()?;
         match proxy.link.code()? {
@@ -667,6 +702,55 @@ enum Ended {
     Failed(String),
 }
 
+/// The parent's count of the steps a tapped request has reported.
+#[derive(Default)]
+struct Readouts {
+    steps: u64,
+    /// Rows made final by the steps before the current one.
+    rows: u64,
+    /// The current step: its rows, and which frame kinds it already sent.
+    current: Option<(usize, bool, bool)>,
+}
+
+impl Readouts {
+    // TODO(rusty-bends-overhaul): a step never reports more final rows than
+    // reply tokens delivered, and a frame belongs to the step before it.
+    fn step(&mut self, rows: u64, generated: usize) -> io::Result<()> {
+        if let Some((rows, ..)) = self.current.take() {
+            self.steps += 1;
+            self.rows += rows as u64;
+        }
+        if !(1..=BLOCK as u64).contains(&rows)
+            || self.rows.checked_add(rows).is_none_or(|n| n > generated as u64)
+        {
+            return Err(bad("worker step rows outside the reply"));
+        }
+        self.current = Some((rows as usize, false, false));
+        Ok(())
+    }
+
+    fn frame(&mut self, kind: taps::Kind, base: u64) -> io::Result<taps::Expect> {
+        let (rows, radar, probes) = self
+            .current
+            .as_mut()
+            .ok_or_else(|| bad("worker readout before its step"))?;
+        let seen = match kind {
+            taps::Kind::Radar => radar,
+            taps::Kind::Probes => probes,
+        };
+        if std::mem::replace(seen, true) {
+            return Err(bad("repeated worker readout"));
+        }
+        Ok(taps::Expect {
+            base,
+            step: self.steps,
+            offset: self.rows,
+            rows: *rows,
+            grouped: true,
+        })
+    }
+}
+
 /// Parent side of one one-lane request: deliver its tokens, forward a
 /// cancel once, and answer the child's DFusion frames with the request's own
 /// tap. The learned head never leaves this process.
@@ -675,11 +759,14 @@ enum Ended {
 fn drive(
     link: &mut Link,
     tap: Option<&crate::dfusion::Tap>,
+    insight: Option<&InsightTap>,
     mode: Mode,
     cancel: Option<&AtomicBool>,
     on_token: &mut dyn FnMut(i32),
 ) -> io::Result<Ended> {
     let mut generated: Vec<i32> = Vec::new();
+    let mut readouts = Readouts::default();
+    let base = insight.map_or(0, InsightTap::base);
     let mut cancel_sent = false;
     let mut host_err: Option<String> = None;
     let mut last_step: Option<u64> = None;
@@ -745,6 +832,23 @@ fn drive(
                     host_err.get_or_insert(e);
                 }
             }
+            T_OBSERVATION => taps::read_observation(&mut link.read)?,
+            T_STEP => {
+                if insight.is_none() {
+                    return Err(bad("unsolicited worker readout"));
+                }
+                readouts.step(link.recv_u64()?, generated.len())?;
+            }
+            T_RADAR | T_PROBES => {
+                let insight = insight.ok_or_else(|| bad("unsolicited worker readout"))?;
+                let kind = if code == T_RADAR {
+                    taps::Kind::Radar
+                } else {
+                    taps::Kind::Probes
+                };
+                let expect = readouts.frame(kind, base)?;
+                insight.push(taps::read_frame(&mut link.read, kind, expect)?);
+            }
             DONE => {
                 let report = link.recv_report(Some(generated))?;
                 return Ok(match host_err {
@@ -778,6 +882,9 @@ impl Proxy {
     ) -> Reply<GenReport> {
         let images = std::mem::take(&mut self.pending_images);
         super::sample::Choice::new(p)?;
+        if p.insight.is_some() && !self.tapped {
+            return Err("this Muse Glimmer Direct worker loaded no taps".into());
+        }
         let pace = p.dfusion.as_ref().map(Pace::of);
         let mode = self.mode;
         let link = &mut self.link;
@@ -802,9 +909,16 @@ impl Proxy {
             }
             link.send_params(p)?;
             link.send_controls(p, pace)?;
+            link.tag(u8::from(p.insight.is_some()))?;
+            link.send_u64(p.insight.as_ref().map_or(0, InsightTap::base))?;
             link.flush()?;
-            drive(link, p.dfusion.as_ref(), mode, cancel, on_token)
+            drive(link, p.dfusion.as_ref(), p.insight.as_ref(), mode, cancel, on_token)
         })();
+        if !matches!(run, Ok(Ended::Done(_))) {
+            if let Some(tap) = &p.insight {
+                tap.no_readout("the Direct worker did not finish the request");
+            }
+        }
         match run {
             Ok(Ended::Done(report)) => Ok(*report),
             Ok(Ended::Rejected(e)) => Err(e),
@@ -1128,7 +1242,7 @@ pub fn serve_worker() -> Reply<()> {
 fn serve(link: &mut Link) -> Reply<()> {
     let parent =
         direct_owner::parent(link.code().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    let opened = (|| -> io::Result<Reply<(EngineConfig, PathBuf, u64)>> {
+    let opened = (|| -> io::Result<Reply<(EngineConfig, PathBuf, u64, Option<PathBuf>)>> {
         if link.recv_u64()? != VERSION {
             return Err(bad("bad Muse Glimmer Direct worker open frame"));
         }
@@ -1141,7 +1255,14 @@ fn serve(link: &mut Link) -> Reply<()> {
         let mode = Mode::from_code(link.code()?)
             .ok_or_else(|| bad("unknown Muse Glimmer Direct block verifier"))?;
         let draft_dir = link.recv_text()?;
+        let nic = Some(link.recv_text()?)
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from);
+        let ask = taps::Ask::read(&mut link.read)?;
         let mut cfg = EngineConfig::new(model_dir, kernels_dir);
+        // This process runs the features its parent selected and no other.
+        cfg.probes_file = ask.probes.clone();
+        ask.configure();
         direct_owner::recv_weight_files(link, &mut cfg)?;
         cfg.max_ctx = max_ctx;
         cfg.lanes = lanes;
@@ -1165,9 +1286,9 @@ fn serve(link: &mut Link) -> Reply<()> {
                 ))
             }
         };
-        Ok(Ok((cfg, PathBuf::from(H6_PATH), lanes)))
+        Ok(Ok((cfg, PathBuf::from(H6_PATH), lanes, nic)))
     })();
-    let (cfg, h6, lanes) = match opened {
+    let (cfg, h6, lanes, nic) = match opened {
         Ok(Ok(v)) => v,
         Ok(Err(e)) => {
             let _ = link.tag(ERROR);
@@ -1237,7 +1358,7 @@ fn serve(link: &mut Link) -> Reply<()> {
             .map_err(|e| format!("Muse Glimmer batch close: {e}"));
     }
 
-    let mut engine = match super::engine::load_owner(&cfg, &h6, parent) {
+    let mut engine = match super::engine::load_owner(&cfg, &h6, nic.as_deref(), parent) {
         Ok(engine) => engine,
         Err(e) => {
             let _ = link.tag(ERROR);
@@ -1452,9 +1573,33 @@ struct LinkHost<'a> {
     /// The link failed or lost framing: the worker leaves after this request.
     broken: Option<String>,
     polled: Instant,
+    /// The request's readouts, staged by the owner thread, when it asked.
+    tap: Option<InsightTap>,
+    /// Steps announced to the parent so far.
+    steps: u64,
+    /// Readouts that were published before their step was announced: the
+    /// owner publishes a step beside its next program.
+    early: Vec<crate::nic::insight::Item>,
 }
 
 impl LinkHost<'_> {
+    /// Send every readout whose step the parent already knows, in order.
+    fn send_due(&mut self) -> io::Result<()> {
+        let Some(tap) = &self.tap else {
+            return Ok(());
+        };
+        self.early.extend(tap.drain());
+        let steps = self.steps;
+        let (due, early): (Vec<_>, Vec<_>) = std::mem::take(&mut self.early)
+            .into_iter()
+            .partition(|item| taps::step_of(item).is_none_or(|step| step < steps));
+        self.early = early;
+        taps::write_items(&mut self.link.write, due, true, |kind| match kind {
+            taps::Kind::Radar => T_RADAR,
+            taps::Kind::Probes => T_PROBES,
+        })
+    }
+
     fn fail(&mut self, why: String) {
         self.stop = true;
         self.broken.get_or_insert(why);
@@ -1463,8 +1608,32 @@ impl LinkHost<'_> {
 
 impl Host for LinkHost<'_> {
     fn token(&mut self, id: i32) {
-        if let Err(e) = send_token(self.link, id) {
+        let sent = taps::write_observations(&mut self.link.write, T_OBSERVATION)
+            .and_then(|()| send_token(self.link, id));
+        if let Err(e) = sent {
             self.fail(format!("Muse Glimmer Direct worker token: {e}"));
+        }
+    }
+
+    // TODO(rusty-bends-overhaul): the frames of a step follow its row count
+    // and precede the next step's, so the parent can place every readout.
+    fn tapped(&mut self, rows: usize) {
+        if self.tap.is_none() {
+            return;
+        }
+        // The owner publishes a step's readouts beside its next program, so
+        // this step's may be here already or come later: either way they are
+        // sent after its row count.
+        let sent = (|| -> io::Result<()> {
+            self.send_due()?;
+            self.link.tag(T_STEP)?;
+            self.link.send_u64(rows as u64)?;
+            self.steps += 1;
+            self.send_due()?;
+            self.link.flush()
+        })();
+        if let Err(e) = sent {
+            self.fail(format!("Muse Glimmer Direct worker readout: {e}"));
         }
     }
 
@@ -1529,20 +1698,45 @@ fn serve_one(link: &mut Link, engine: &mut Engine) -> Reply<()> {
         }
         let mut params = link.recv_params()?;
         let pace = link.recv_controls(&mut params)?;
+        let insight = match link.code()? {
+            0 => None,
+            1 => Some(InsightTap::new()),
+            _ => return Err(bad("invalid worker flag")),
+        };
+        let base = link.recv_u64()?;
+        if let Some(tap) = &insight {
+            tap.set_base(base);
+        }
+        params.insight = insight;
         Ok((prompt, params, pace))
     })();
     let (prompt, params, pace) =
         frame.map_err(|e| format!("Muse Glimmer Direct worker request: {e}"))?;
+    if params.insight.is_some() && !engine.tapped() {
+        return Err("a readout was requested from a worker without taps".into());
+    }
     let mut host = LinkHost {
         link: &mut *link,
         stop: false,
         broken: None,
         polled: Instant::now(),
+        tap: params.insight.clone(),
+        steps: 0,
+        early: Vec::new(),
     };
     let result = engine.generate_with(&prompt, &params, pace, &mut host);
+    // The last step's readouts were published when the request ended.
+    if let Err(e) = host.send_due() {
+        host.fail(format!("Muse Glimmer Direct worker readout: {e}"));
+    } else if !host.early.is_empty() {
+        host.fail("Muse Glimmer Direct worker readout of a step that was never announced".into());
+    }
     if let Some(why) = host.broken.take() {
         return Err(why);
     }
+    // The request's last observatory records precede its end frame.
+    taps::write_observations(&mut link.write, T_OBSERVATION)
+        .map_err(|e| format!("Muse Glimmer Direct worker reply: {e}"))?;
     match result {
         Ok(report) => {
             let done = (|| -> io::Result<()> {
@@ -1640,6 +1834,9 @@ mod tests {
             stop: false,
             broken: None,
             polled: Instant::now(),
+            tap: None,
+            steps: 0,
+            early: Vec::new(),
         }
     }
 
@@ -1784,7 +1981,7 @@ mod tests {
         });
         let tap = Tap::new(None, None, 1, Default::default());
         let mut seen = Vec::new();
-        let ended = drive(&mut parent, Some(&tap), Mode::Assistant, None, &mut |t| {
+        let ended = drive(&mut parent, Some(&tap), None, Mode::Assistant, None, &mut |t| {
             seen.push(t)
         })
         .unwrap();
@@ -1829,7 +2026,7 @@ mod tests {
             done(&mut child, &report_of(&[39, 40, 55]));
         });
         let tap = Tap::test_seed(&[(&[39, 40], 42)]);
-        let ended = drive(&mut parent, Some(&tap), Mode::Seed, None, &mut |_| {}).unwrap();
+        let ended = drive(&mut parent, Some(&tap), None, Mode::Seed, None, &mut |_| {}).unwrap();
         worker.join().unwrap();
         assert!(matches!(ended, Ended::Done(r) if r.generated_tokens == [39, 40, 55]));
     }
@@ -1876,7 +2073,7 @@ mod tests {
             child.flush().unwrap();
         });
         let tap = Tap::new(None, None, 1, Default::default());
-        let ended = drive(&mut parent, Some(&tap), Mode::Assistant, None, &mut |_| {}).unwrap();
+        let ended = drive(&mut parent, Some(&tap), None, Mode::Assistant, None, &mut |_| {}).unwrap();
         worker.join().unwrap();
         assert!(matches!(ended, Ended::Rejected(e) if e.contains("lost alignment")));
         assert_eq!(tap.observed().frames, 0);
@@ -1907,7 +2104,7 @@ mod tests {
             done(&mut child, &r);
         });
         let tap = Tap::new(None, None, 1, Default::default());
-        let ended = drive(&mut parent, Some(&tap), Mode::Assistant, None, &mut |_| {}).unwrap();
+        let ended = drive(&mut parent, Some(&tap), None, Mode::Assistant, None, &mut |_| {}).unwrap();
         worker.join().unwrap();
         assert!(matches!(ended, Ended::Rejected(e) if e.contains("DFusion")));
     }
@@ -1943,7 +2140,7 @@ mod tests {
             child.send_call(&call).unwrap();
             child.flush().unwrap();
             assert!(
-                drive(&mut parent, tap, mode, None, &mut |_| {}).is_err(),
+                drive(&mut parent, tap, None, mode, None, &mut |_| {}).is_err(),
                 "{call:?}"
             );
         }
@@ -1956,13 +2153,189 @@ mod tests {
         child.send_call(&Call::Propose { ids, step: 3 }).unwrap();
         child.send_call(&Call::Propose { ids, step: 3 }).unwrap();
         child.flush().unwrap();
-        assert!(drive(&mut parent, Some(&tap), Mode::Assistant, None, &mut |_| {}).is_err());
+        assert!(drive(&mut parent, Some(&tap), None, Mode::Assistant, None, &mut |_| {}).is_err());
         let (mut parent, mut child) = pair();
         send_token(&mut child, -1).unwrap();
-        assert!(drive(&mut parent, None, Mode::Plain, None, &mut |_| {}).is_err());
+        assert!(drive(&mut parent, None, None, Mode::Plain, None, &mut |_| {}).is_err());
         let (mut parent, child) = pair();
         drop(child);
-        assert!(drive(&mut parent, None, Mode::Plain, None, &mut |_| {}).is_err());
+        assert!(drive(&mut parent, None, None, Mode::Plain, None, &mut |_| {}).is_err());
+    }
+
+    // The owner publishes a step's readouts beside its next program: they
+    // reach the tap after the step was announced, before the next one was, or
+    // only when the request ends. The parent places each on its own step.
+    #[test]
+    fn readouts_published_late_or_early_still_follow_their_own_step() {
+        let (mut parent, mut child) = pair();
+        let base = 5;
+        let staged = InsightTap::new();
+        staged.set_base(base);
+        let mut host = child_host(&mut child);
+        host.tap = Some(staged.clone());
+        host.token(40);
+        host.tapped(1); // step 0 announced, nothing published yet
+        for id in [41, 42, 43] {
+            host.token(id);
+        }
+        staged.push(probe_rows(0, base, base, 1)); // late: after its step
+        staged.push(radar_rows(1, base + 1, base + 4)); // early: before its step
+        host.tapped(3);
+        host.token(44);
+        staged.push(probe_rows(1, base, base + 1, 3)); // published before the next step is staged
+        host.tapped(1); // step 2: its readouts come when the request ends
+        staged.push(probe_rows(2, base, base + 4, 1));
+        host.send_due().unwrap();
+        assert!(host.broken.is_none() && host.early.is_empty());
+        done(&mut child, &report_of(&[40, 41, 42, 43, 44]));
+        let tap = InsightTap::new();
+        tap.set_base(base);
+        let ended = drive(&mut parent, None, Some(&tap), Mode::Plain, None, &mut |_| {}).unwrap();
+        assert!(matches!(ended, Ended::Done(_)));
+        let steps: Vec<(u64, u64)> = tap
+            .drain()
+            .iter()
+            .map(|item| match item {
+                crate::nic::insight::Item::Probes(p) => (p.step, p.gen_from),
+                crate::nic::insight::Item::Radar(r) => (r.step, r.gen_from),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(steps, [(0, base), (1, base + 1), (1, base + 1), (2, base + 4)]);
+    }
+
+    fn probe_rows(step: u64, base: u64, gen_from: u64, rows: usize) -> crate::nic::insight::Item {
+        crate::nic::insight::Item::Probes(crate::nic::insight::ProbeFrame {
+            step,
+            base,
+            gen_from,
+            values: vec![vec![0.5, -1.0]; rows],
+            core_us: 3.0,
+        })
+    }
+
+    fn radar_rows(step: u64, from: u64, to: u64) -> crate::nic::insight::Item {
+        crate::nic::insight::Item::Radar(crate::nic::insight::RadarFrame {
+            step,
+            gen_from: from,
+            gen_to: to,
+            chunk_tokens: 64,
+            scores: vec![7, -2],
+            exp: -4,
+            core_us: 5.0,
+        })
+    }
+
+    // A tapped request: the child reports the rows of each drained step and
+    // its readouts, and the parent's tap receives them numbered as the reply.
+    #[test]
+    fn step_readouts_reach_the_requests_tap_in_reply_order() {
+        let (mut parent, mut child) = pair();
+        let base = 5;
+        let staged = InsightTap::new();
+        staged.set_base(base);
+        let mut host = child_host(&mut child);
+        host.tap = Some(staged.clone());
+        // A one-row step after the first token, then a block of three rows.
+        host.token(40);
+        staged.push(probe_rows(0, base, base, 1));
+        host.tapped(1);
+        for id in [41, 42, 43] {
+            host.token(id);
+        }
+        staged.push(radar_rows(1, base + 1, base + 4));
+        staged.push(probe_rows(1, base, base + 1, 3));
+        host.tapped(3);
+        assert!(host.broken.is_none());
+        done(&mut child, &report_of(&[40, 41, 42, 43]));
+        let tap = InsightTap::new();
+        tap.set_base(base);
+        let mut seen = Vec::new();
+        let ended = drive(&mut parent, None, Some(&tap), Mode::Plain, None, &mut |t| {
+            seen.push(t)
+        })
+        .unwrap();
+        assert!(matches!(ended, Ended::Done(_)));
+        assert_eq!(seen, [40, 41, 42, 43]);
+        let items = tap.drain();
+        assert_eq!(items.len(), 3);
+        match &items[..] {
+            [crate::nic::insight::Item::Probes(a), crate::nic::insight::Item::Radar(r), crate::nic::insight::Item::Probes(b)] =>
+            {
+                assert_eq!((a.step, a.gen_from, a.values.len()), (0, base, 1));
+                assert_eq!((r.step, r.gen_from, r.gen_to), (1, base + 1, base + 4));
+                assert_eq!((b.step, b.gen_from, b.values.len()), (1, base + 1, 3));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn readouts_outside_their_step_or_the_reply_break_the_link() {
+        let base = 0;
+        let tap = || {
+            let t = InsightTap::new();
+            t.set_base(base);
+            t
+        };
+        type Send = fn(&mut LinkHost<'_>, &InsightTap);
+        let cases: [(&str, Send); 5] = [
+            ("rows before their tokens", |h, _| h.tapped(1)),
+            ("a frame of another step", |h, _| {
+                h.token(40);
+                h.tapped(1);
+                // (the child's own host holds such a frame back: see below)
+                taps::write_items(&mut h.link.write, [probe_rows(1, 0, 0, 1)], true, |_| T_PROBES)
+                    .unwrap();
+            }),
+            ("a frame at another offset", |h, t| {
+                h.token(40);
+                t.push(probe_rows(0, 0, 1, 1));
+                h.tapped(1);
+            }),
+            ("more rows than the step made final", |h, t| {
+                h.token(40);
+                h.token(41);
+                t.push(probe_rows(0, 0, 0, 2));
+                h.tapped(1);
+            }),
+            ("two probe frames of one step", |h, t| {
+                h.token(40);
+                t.push(probe_rows(0, 0, 0, 1));
+                t.push(probe_rows(0, 0, 0, 1));
+                h.tapped(1);
+            }),
+        ];
+        for (what, send) in cases {
+            let (mut parent, mut child) = pair();
+            let staged = tap();
+            let mut host = child_host(&mut child);
+            host.tap = Some(staged.clone());
+            send(&mut host, &staged);
+            done(&mut child, &report_of(&[40]));
+            let got = tap();
+            assert!(
+                drive(&mut parent, None, Some(&got), Mode::Plain, None, &mut |_| {}).is_err(),
+                "{what}"
+            );
+        }
+        // The child never sends a readout whose step it has not announced.
+        let (_parent, mut child) = pair();
+        let staged = tap();
+        let mut host = child_host(&mut child);
+        host.tap = Some(staged.clone());
+        host.token(40);
+        staged.push(probe_rows(1, 0, 0, 1));
+        host.tapped(1);
+        host.send_due().unwrap();
+        assert_eq!(host.early.len(), 1);
+        // A request that asked for no readout never accepts one.
+        let (mut parent, mut child) = pair();
+        send_token(&mut child, 40).unwrap();
+        child.tag(T_STEP).unwrap();
+        child.send_u64(1).unwrap();
+        child.flush().unwrap();
+        assert!(drive(&mut parent, None, None, Mode::Plain, None, &mut |_| {}).is_err());
     }
 
     #[test]
@@ -1987,7 +2360,7 @@ mod tests {
         });
         let cancel = AtomicBool::new(false);
         let mut seen = 0;
-        let ended = drive(&mut parent, None, Mode::Plain, Some(&cancel), &mut |_| {
+        let ended = drive(&mut parent, None, None, Mode::Plain, Some(&cancel), &mut |_| {
             seen += 1;
             cancel.store(true, Ordering::Relaxed);
         })

@@ -7,7 +7,9 @@ cells, one per chunk, and shows a chunk's text when its cell is clicked.
 
 Opt-in and off by default. Without the flag nothing changes: no extra buffer, the same tokens, the same speed.
 
-For Qwen4 Direct-SCAL, follow the [NIC profile and active readout
+On Direct-SCAL the radar is a feature of the engine, not of a model: see
+[On Direct-SCAL](#on-direct-scal). For Qwen4 Direct, follow the [NIC
+profile and active readout
 example](g2cfirm.md#nic-discovery-and-readouts-on-direct-scal). It uses
 the Reports token schedule and adds synchronous work. For Wave, use
 the process flags below.
@@ -239,6 +241,53 @@ What the scores are on this architecture, and what the radar reads:
 - **Every loop reports:** the single stream's `K = 0` loop and its verify loop (DFlash2, DFlash2 with the MTP
   gate, native MTP), and the lanes' batched steps (`K = 0`, speculative, a step queued ahead, a lane's
   single-row steps near its end).
+
+### On Direct-SCAL
+
+- **No radar code per model.** A Direct engine describes its model and says where a step's query block
+  and a layer's key cache live ([the tap interface](observatory.md#the-tap-interface)). The shared module
+  picks the unit, plans the core's workspace into the load's memory plan, summarises the keys, scores each
+  drained step and delivers the frames. Qwen3.8 (DSpine), Qwen4 and Muse Glimmer 1.5 Direct run on it. The
+  process needs a staged NIC profile (`--direct-nic`, or `--q4-direct-nic` for Qwen4, whose profile also
+  carries its compute image).
+- **Mixed sliding-window and full attention** (Muse Glimmer 1.5: every fourth layer is full attention, the
+  others read a ring of the last positions). Only a full-attention layer has keys for the whole context,
+  so only those are attention units in the description. The default is the one nearest four fifths of the
+  depth (layer 39 of 52), and `--context-radar-layer` refuses a sliding-window layer by name.
+- **Layers without rotary positions** need nothing: the scores are products of the query rows and the key
+  sums as the layer wrote them.
+- **A layer's query block is kept only for a load that asks.** Glimmer's layers share one query scratch.
+  A load with the radar on gives the radar's layer a block of its own (and its own attention programs
+  over it); every other layer and every load without the flag is unchanged.
+- **A prompt's keys are summarised beside its prefill** where the engine reports finished tiles (Glimmer:
+  after each 512-row tile), otherwise at the first decode step.
+- **Lanes.** The batched Direct workers do not implement the tap interface yet, so a model served with
+  `--parallel` above 1 loads with the radar off and `/props` says why.
+
+**Measured on the card** (greedy, one lane, 4,096-token context, 160 new tokens of one prompt of 635 to
+743 tokens, medians of repeated requests; decode tok/s, with the time of one target step in brackets):
+
+| Model, loop | Radar off | Radar on | Change |
+|---|---|---|---|
+| Qwen3.8-27B BF16, DSpine K=15 | 145.50 (28.20 ms) | 141.94 (28.90 ms) | -2.4 % |
+| Qwen3.8-27B BF16, K=0 | 42.11 | 41.77 | -0.8 % |
+| Qwen4-35B-A3B BF16, DFlash2 | 218.83 (10.02 ms) | 214.53 (10.22 ms) | -2.0 % |
+| Qwen4-35B-A3B BF16, K=0 | 147.95 | 145.54 | -1.6 % |
+| Muse Glimmer 1.5 30B BF16, DFlash2 block verifier | 275.8 (44.63 ms) | 258.0 (47.70 ms) | -6.5 % |
+| Muse Glimmer 1.5 30B BF16, K=0 | 35.99 | 35.91 | -0.2 % |
+| Muse Glimmer 1.5 30B FP8 dense weights, DFlash2 block verifier | 344.6 (33.17 ms) | 317.7 (35.97 ms) | -7.8 % |
+| Muse Glimmer 1.5 30B FP8 dense weights, K=0 | 58.86 | 58.67 | -0.3 % |
+
+- The replies are the same text with the radar on and off, in every row.
+- **Where Glimmer's 3 ms a step go.** Its verifier runs a block of 16 rows per step, so one step hands the radar
+  16 query row groups, where a K=0 step hands it one. Scoring and delivery run beside the next step and
+  cost it nothing; copying the 16 groups out of the step's plane and staging them for the core is still
+  done between two steps. That copy is the whole loss and is the next thing to move off the step.
+- **Frames.** One frame per target step. A streamed chunk carries the newest radar frame, so when two
+  frames are ready for one chunk the client sees the later one (12 of the 13 block steps of the BF16 run above).
+
+All three taps together, and each of the others alone, are in
+[What each tap costs](observatory.md#what-each-tap-costs).
 
 ## On the wire
 

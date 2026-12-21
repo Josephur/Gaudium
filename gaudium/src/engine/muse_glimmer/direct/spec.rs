@@ -1230,6 +1230,8 @@ pub(super) struct BlockTarget<'a> {
     pub(super) resident: &'a mut ResidentModel,
     pub(super) host: Option<&'a DraftHost>,
     pub(super) pick: super::sample::Choice,
+    /// Told the rows of each drained step that became final.
+    pub(super) tapped: &'a dyn Fn(usize),
 }
 
 impl super::fusion::Target for BlockTarget<'_> {
@@ -1280,6 +1282,12 @@ impl super::fusion::Target for BlockTarget<'_> {
         }
         self.resident.step_token(token, pos, true)?;
         self.resident.pick_logits(self.pick, pos)
+    }
+
+    fn committed(&mut self, pos: u32, width: u32, rows: usize) -> Result<()> {
+        self.resident.tap_step(pos, width, rows)?;
+        (self.tapped)(rows);
+        Ok(())
     }
 }
 

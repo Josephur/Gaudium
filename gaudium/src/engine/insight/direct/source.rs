@@ -9,7 +9,7 @@
 use super::{observer, Delivery, DirectPlan, DirectStep, DirectTaps, VerifiedArcs, View};
 use crate::nic::insight::InsightTap;
 use g2cf_exec::runtime::dag::DagSession;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Instant};
 
 /// Where a Direct engine keeps the rows of one step. Every view must stay
 /// intact from the node that writes it until the step's drain has been read:
@@ -55,17 +55,21 @@ pub(crate) struct Taps {
     active: DirectTaps,
     planes: BTreeMap<(usize, u32, bool), Planes>,
     max_ctx: u64,
+    /// When the current request's programs started.
+    clock: Instant,
 }
 
 // TODO(rusty-bends-overhaul): only the committed prefix of one step becomes
-// final KV. A cursor or width past the context never reaches a NIC core.
+// final KV, and no committed row past the context reaches a NIC core. Rows
+// after the prefix are the owner's own: a program may run past the served
+// context inside a cache its owner sized larger.
 fn committed(limit: u64, step: Step) -> Result<(u64, Vec<u32>), String> {
     let width = step.width as usize;
     if step.committed == 0
         || step.committed > width
         || step
             .pos
-            .checked_add(width)
+            .checked_add(step.committed)
             .is_none_or(|end| end as u64 > limit)
     {
         return Err("invalid tap cursor, width or accepted prefix".into());
@@ -120,7 +124,108 @@ impl Taps {
             active,
             planes,
             max_ctx,
+            clock: Instant::now(),
         })
+    }
+
+    // The calls below are the whole step protocol of an owner that leaves
+    // the row reader with the taps (it does not `split_observer`): `run`,
+    // `rewrite` before each program that writes a tapped plane, `prefilled`,
+    // then `step` per drained decode step, and `end`. An owner runs the
+    // program after a step through `beside`, so the step's readouts are
+    // published while the card works.
+
+    /// A request's programs start on a prompt of `prompt` rows.
+    pub(crate) fn run(&mut self, prompt: usize) {
+        self.clock = Instant::now();
+        if let Some(reader) = self.active.observer.as_mut() {
+            reader.begin(prompt);
+        }
+    }
+
+    /// Before a program may write a tapped plane again: rows a reader has
+    /// not finished with are no longer published.
+    pub(crate) fn rewrite(&self) {
+        if let Some(reader) = self.active.observer.as_ref() {
+            reader.invalidate(None);
+        }
+    }
+
+    /// The prompt's rows are in the cache (`reused` of them were kept) and
+    /// the first reply token is chosen.
+    pub(crate) fn prefilled(&mut self, prompt: usize, reused: u64) {
+        let elapsed = self.clock.elapsed();
+        if let Some(reader) = self.active.observer.as_mut() {
+            let none = observer::Reports::default();
+            reader.commit(elapsed, 0, prompt as u32, 1, reused, none, none);
+        }
+    }
+
+    fn observe(&mut self, step: Step) {
+        let elapsed = self.clock.elapsed();
+        if let Some(reader) = self.active.observer.as_mut() {
+            let none = observer::Reports::default();
+            reader.sample(step.width, step.odd);
+            reader.commit(elapsed, step.pos, step.width, step.committed, 0, none, none);
+        }
+    }
+
+    /// One drained decode step: sample its rows, record it and copy the
+    /// rows its readouts need to the readers. The readouts are published
+    /// while the owner's next program runs ([`Taps::beside`]), or else
+    /// before the next step is staged or the request ends.
+    pub(crate) fn step(&mut self, session: &mut DagSession, step: Step) -> Result<(), String> {
+        self.observe(step);
+        let (valid, rows) = committed(self.max_ctx, step)?;
+        let &(query, hidden) = self
+            .planes
+            .get(&(step.lane, step.width, self.parity(step)))
+            .ok_or("Direct step width or lane has no bound tap planes")?;
+        self.active.stage_held(
+            session,
+            DirectStep {
+                lane: step.lane,
+                valid,
+                trows: u64::from(step.width),
+                rows: &rows,
+                query,
+                hidden,
+            },
+        )
+    }
+
+    /// Run the owner's next `program`. A held step's readouts are published
+    /// meanwhile on a thread of their own, which is joined before the
+    /// program's result is returned.
+    // TODO(rusty-bends-overhaul): the reader thread touches no DAG state:
+    // it works on the copies `step` made and on the readers' links.
+    pub(crate) fn beside<R>(&mut self, program: impl FnOnce() -> R) -> Result<R, String> {
+        if !self.active.holds() {
+            return Ok(program());
+        }
+        let active = &mut self.active;
+        std::thread::scope(|scope| {
+            let reader = std::thread::Builder::new()
+                .name("direct-readouts".into())
+                .spawn_scoped(scope, move || active.settle_held())
+                .map_err(|e| format!("start the Direct readout thread: {e}"))?;
+            let ran = program();
+            reader
+                .join()
+                .map_err(|_| "Direct readout thread panicked".to_string())??;
+            Ok(ran)
+        })
+    }
+
+    /// The request ended: a held step is published and the last records
+    /// are handed over.
+    pub(crate) fn end(&mut self) -> Result<(), String> {
+        let held = self.active.settle_held();
+        let records = match self.active.observer.as_mut() {
+            Some(reader) => reader.finish(),
+            None => Ok(()),
+        };
+        held.and(records)
     }
 
     pub(crate) fn observer(&mut self) -> Option<&mut observer::Observer> {
@@ -239,8 +344,12 @@ mod tests {
             assert!(committed(4096, step(17, t, 0)).is_err());
             assert!(committed(4096, step(17, t, t as usize + 1)).is_err());
             assert!(committed(4096, step(usize::MAX, t, 1)).is_err());
-            assert!(committed(4096, step(4097 - t as usize, t, 1)).is_err());
-            assert!(committed(4096, step(4096 - t as usize, t, 1)).is_ok());
+            // The committed prefix ends inside the context; later rows of
+            // the program are not final and may lie past it.
+            assert!(committed(4096, step(4096, t, 1)).is_err());
+            assert!(committed(4096, step(4096 - t as usize, t, t as usize)).is_ok());
+            assert!(committed(4096, step(4097 - t as usize, t, t as usize)).is_err());
+            assert!(committed(4096, step(4095, t, 1)).is_ok());
         }
     }
 }

@@ -10,18 +10,20 @@ use super::runtime::EmbedRows;
 use super::{
     default_kernels_dir,
     fusion::{self, Call, Fail, Mode, Pace, Route, Source, Stops, BLOCK},
-    runtime::ResidentModel,
+    runtime::{ResidentModel, Tapping},
     spec::DraftHost,
     HIDDEN, INTER, MAX_CTX, N_LAYERS, VOCAB,
 };
 use crate::{
     engine::{
         fp8_graph::{ActCalibrator, WeightPrecision},
+        insight::direct::DirectPlan,
         lm_head::LmHeadPrecision,
         qwen3::{samp_rt::dev_params, spec::SpecMethod, ForkRecord},
         EngineConfig, GenEngine, GenParams, GenReport,
     },
     model_spec::{ModelFamily, ModelSpec},
+    nic::insight::InsightTap,
     verified::KvDtype,
     vision::{preprocess::PreparedImage, VisionSpec},
 };
@@ -42,7 +44,11 @@ type Teardown = Arc<Mutex<Option<String>>>;
 const PLAN_BASE: u64 = 0x1001_6000_8000_0000;
 use crate::engine::direct_owner::STOCK_RESERVE as SESSION_BYTES;
 
-fn layout_report(layout: &super::layout::ModelLayout) -> crate::engine::mem_report::MemReport {
+// `tap_bytes`: what the shared readers allocate beside the layout.
+fn layout_report(
+    layout: &super::layout::ModelLayout,
+    tap_bytes: u64,
+) -> crate::engine::mem_report::MemReport {
     let mut mem_report = crate::engine::mem_report::MemReport::new();
     mem_report.add(
         crate::verified::HbmCat::CatWeights,
@@ -74,7 +80,23 @@ fn layout_report(layout: &super::layout::ModelLayout) -> crate::engine::mem_repo
             layout.draft_bytes,
         );
     }
-    let accounted = mem_report.total_bytes();
+    if layout.kept_bytes > 0 {
+        mem_report.add(
+            crate::verified::HbmCat::CatScratch,
+            "tap-planes",
+            "layer outputs and one query block kept for the taps",
+            layout.kept_bytes,
+        );
+    }
+    if tap_bytes > 0 {
+        mem_report.add(
+            crate::verified::HbmCat::CatOther,
+            "nic-taps",
+            "reader workspace",
+            tap_bytes,
+        );
+    }
+    let accounted = mem_report.total_bytes() - tap_bytes;
     if layout.total_bytes > accounted {
         mem_report.add(
             crate::verified::HbmCat::CatOther,
@@ -102,11 +124,25 @@ fn layout_report(layout: &super::layout::ModelLayout) -> crate::engine::mem_repo
 pub(crate) fn plan_report_for(
     draft: bool,
     fp8: bool,
+    taps: Option<&DirectPlan>,
 ) -> Reply<(crate::engine::mem_report::MemReport, u64)> {
-    let req = super::layout::ModelLayout::required_hbm_bytes_mode(draft, fp8);
-    let layout = super::layout::ModelLayout::build_mode(PLAN_BASE, req, draft, fp8)
+    let retain = taps.map(super::taps::retain);
+    let tap_bytes = super::taps::workspace_bytes(taps)?;
+    let req = super::layout::ModelLayout::required_hbm_bytes_with(draft, fp8, retain);
+    let layout = super::layout::ModelLayout::build_with(PLAN_BASE, req, draft, fp8, retain)
         .map_err(|e| e.to_string())?;
-    Ok((layout_report(&layout), req + SESSION_BYTES))
+    Ok((layout_report(&layout, tap_bytes), req + tap_bytes + SESSION_BYTES))
+}
+
+/// The taps a one-lane load of `cfg` runs. `profile`: whether it was given
+/// a staged NIC profile. The same decision is made by the process that plans
+/// the HBM and by the one that opens the card.
+pub(crate) fn tap_plan(cfg: &EngineConfig, profile: bool) -> Reply<Option<DirectPlan>> {
+    super::taps::plan(
+        cfg.max_ctx.min(u64::from(MAX_CTX)),
+        cfg.probes_file.as_deref(),
+        profile,
+    )
 }
 
 struct Load {
@@ -119,6 +155,11 @@ struct Load {
     vision: bool,
     parent: Option<u32>,
     teardown: Teardown,
+    /// The shared taps of this load: its context, its probes and the staged
+    /// NIC profile they need.
+    max_ctx: u64,
+    probes: Option<PathBuf>,
+    nic: Option<PathBuf>,
     /// FP8 dense weights: the activation-scale table they are cast with and their cache.
     fp8: Option<super::runtime::Fp8Files>,
     /// FP8 calibration load: the running activation statistics.
@@ -136,6 +177,9 @@ enum Event {
     Rejected(String),
     /// A call into the request's DFusion head, with the channel of its answer.
     Fusion(Call, Option<SyncSender<FusionAnswer>>),
+    /// A drained step whose leading rows became final: their readouts are
+    /// in the request's tap.
+    Tapped(usize),
 }
 
 struct Request {
@@ -147,8 +191,28 @@ struct Request {
     force_tokens: Option<Vec<i32>>,
     route: Route,
     pick: super::sample::Choice,
+    /// Receives the readouts of the request's steps, if it asked for any.
+    tap: Option<InsightTap>,
     stop: Arc<AtomicBool>,
     reply: SyncSender<Reply<Event>>,
+}
+
+/// The step hook of both loops: hand the drained step to the shared taps
+/// and tell the request's thread which rows became final.
+fn tapped(
+    resident: &mut ResidentModel,
+    req: &Request,
+    pos: u32,
+    width: u32,
+    rows: usize,
+) -> Reply<()> {
+    resident
+        .tap_step(pos, width, rows)
+        .map_err(|e| format!("Direct taps at position {pos}: {e}"))?;
+    if req.tap.is_some() {
+        let _ = req.reply.send(Ok(Event::Tapped(rows)));
+    }
+    Ok(())
 }
 
 /// What the thread that issued a request does for it while the owner thread
@@ -158,6 +222,9 @@ pub(super) trait Host {
     fn token(&mut self, id: i32);
     fn cancelled(&mut self) -> bool;
     fn fusion(&mut self, call: Call, generated: &[i32]) -> Reply<Option<[i32; BLOCK]>>;
+    /// A step's leading `rows` rows became final and their readouts are in
+    /// the request's tap.
+    fn tapped(&mut self, _rows: usize) {}
 }
 
 pub(super) fn image_spec(cfg: &EngineConfig, spec: &ModelSpec) -> Option<VisionSpec> {
@@ -228,6 +295,8 @@ pub(super) struct Engine {
     pub(super) limits: ImageLimits,
     pending_images: Vec<PreparedImage>,
     ledger: [u64; 5],
+    /// Whether the owner bound the shared taps at load.
+    tapped: bool,
     tx: Option<SyncSender<Request>>,
     owner: Option<JoinHandle<Reply<()>>>,
     teardown: Teardown,
@@ -328,9 +397,15 @@ pub fn descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
     if let Some(dir) = &draft_dir {
         super::spec::check_draft_checkpoint(dir)?;
     }
-    // NIC step taps (radar, probes, observatory) are not wired for this engine yet:
-    // refuse them cleanly instead of serving silently without them.
-    crate::nic::options::untapped_reason("Muse Glimmer Direct", "its step taps are not wired yet")?;
+    // One lane describes its steps to the shared taps (`taps.rs`). The
+    // batched lanes share one activation scratch between lanes and keep no
+    // layer's rows, so they refuse the taps instead of serving without them.
+    if cfg.lanes > 1 {
+        crate::nic::options::untapped_reason(
+            "Muse Glimmer Direct batch",
+            "its lanes keep no rows for the step taps",
+        )?;
+    }
     Ok(model)
 }
 
@@ -543,6 +618,7 @@ fn serve_k0(
     let prefill_first_tok =
         prefill_plain(resident, &req.prompt, embeds, &req.stop, live, req.pick)?;
     let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1e3;
+    resident.tap_prefilled(prompt_len);
 
     let t_decode = Instant::now();
     let mut generated = Vec::with_capacity(req.max_new);
@@ -598,6 +674,7 @@ fn serve_k0(
             resident
                 .step_token(next_tok, pos, true)
                 .map_err(|e| format!("decode pos {pos}: {e}"))?;
+            tapped(resident, req, pos, 1, 1)?;
             launches += 1;
             pos += 1;
         }
@@ -701,6 +778,7 @@ fn serve_block(
         }
     };
     let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1e3;
+    resident.tap_prefilled(prompt_len);
 
     let mut report = prefill_report(req, prefill_ms, method);
     let Some(first) = first else {
@@ -723,11 +801,17 @@ fn serve_block(
         stops,
         cancel: &req.stop,
     };
+    let notify = |rows: usize| {
+        if req.tap.is_some() {
+            let _ = req.reply.send(Ok(Event::Tapped(rows)));
+        }
+    };
     let out = fusion::decode(
         &mut super::spec::BlockTarget {
             resident,
             host,
             pick: req.pick,
+            tapped: &notify,
         },
         &mut Wire { reply: &req.reply },
         &plan,
@@ -754,10 +838,18 @@ fn serve_block(
     Ok(report)
 }
 
-fn owner_loop(load: Load, init: SyncSender<[u64; 5]>, rx: mpsc::Receiver<Request>) -> Reply<()> {
+fn owner_loop(
+    load: Load,
+    init: SyncSender<([u64; 5], bool)>,
+    rx: mpsc::Receiver<Request>,
+) -> Reply<()> {
     let (_exclusive, lease) = crate::engine::direct_owner::acquire(load.parent)?;
     let live = crate::live_report::LiveReporter::for_active_device(&load.model_dir);
     live.set_phase("loading", "opening Muse Glimmer Direct");
+    let plan = super::taps::plan(load.max_ctx, load.probes.as_deref(), load.nic.is_some())?;
+    let tapped_load = plan.is_some();
+    let tap_bytes = super::taps::workspace_bytes(plan.as_ref())?;
+    let (planned, planned_total) = plan_report_for(load.mode.has_drafter(), load.fp8.is_some(), plan.as_ref())?;
     let mut resident = ResidentModel::open_and_load_mode(
         &load.model_dir,
         &load.kernels_dir,
@@ -766,6 +858,11 @@ fn owner_loop(load: Load, init: SyncSender<[u64; 5]>, rx: mpsc::Receiver<Request
         load.mode.has_block() || load.calib.is_some(),
         load.mode.has_drafter(),
         load.fp8.as_ref(),
+        Tapping {
+            plan,
+            profile: load.nic.as_deref(),
+            lease: Some(&lease),
+        },
         &live,
     )
     .map_err(|e| format!("Muse Glimmer Direct load: {e}"))?;
@@ -800,8 +897,8 @@ fn owner_loop(load: Load, init: SyncSender<[u64; 5]>, rx: mpsc::Receiver<Request
     };
 
     // Publish the same totals that the proxy admitted before opening.
-    let mem_report = layout_report(&resident.layout);
-    if !mem_report.matches_plan(serving_bytes_mode(load.mode.has_drafter(), load.fp8.is_some())) {
+    let mem_report = layout_report(&resident.layout, tap_bytes);
+    if !mem_report.matches_plan(planned_total) || mem_report.totals() != planned.totals() {
         resident.close().map_err(|e| e.to_string())?;
         return Err("resident Muse Glimmer memory plan changed during loading".into());
     }
@@ -810,7 +907,7 @@ fn owner_loop(load: Load, init: SyncSender<[u64; 5]>, rx: mpsc::Receiver<Request
     live.set_phase("idle", "ready");
 
     let ledger = mem_report.totals();
-    if init.send(ledger).is_err() {
+    if init.send((ledger, tapped_load)).is_err() {
         let _ = resident.close();
         return Ok(());
     }
@@ -854,6 +951,14 @@ fn owner_loop(load: Load, init: SyncSender<[u64; 5]>, rx: mpsc::Receiver<Request
             model: load.spec.eos_token_ids.clone(),
             extra: req.extra_eos_ids.clone(),
         };
+        // Every request is announced to the taps, also one that asked for
+        // no readout: the readers' per-request state starts over.
+        if let Err(e) = resident.tap_begin(req.tap.clone(), prompt_len) {
+            let e = format!("Direct taps: {e}");
+            record_failure(&load.teardown, &e);
+            let _ = req.reply.send(Err(e));
+            break;
+        }
         let served = match (req.route, load.mode, &draft_host) {
             (Route::K0, _, _) => {
                 serve_k0(&mut resident, &req, &embeds, &stops, &live).map_err(Fail::Device)
@@ -881,6 +986,11 @@ fn owner_loop(load: Load, init: SyncSender<[u64; 5]>, rx: mpsc::Receiver<Request
             _ => Err(Fail::Host(
                 "this Muse Glimmer Direct engine did not load that block verifier".into(),
             )),
+        };
+        // The request's last records are handed over before it is answered.
+        let served = match (served, resident.tap_end()) {
+            (Ok(_), Err(e)) => Err(Fail::Device(format!("Direct taps: {e}"))),
+            (served, _) => served,
         };
         match served {
             Ok(mut report) => {
@@ -923,32 +1033,43 @@ fn serving_bytes_mode(draft: bool, fp8: bool) -> u64 {
 }
 
 /// HBM bytes a served Muse Glimmer Direct owner reserves (layout + session headroom)
-/// without a drafter, with BF16 weights.
+/// without a drafter or taps, with BF16 weights.
 pub fn serving_bytes() -> u64 {
     serving_bytes_mode(false, false)
 }
 
 /// HBM bytes the owner `cfg` describes reserves: the DFlash2 assistant drafter
 /// adds its weights, context K/V and scratch; a DFusion seed adds nothing; FP8 dense
-/// weights halve the projections and add their FP8 activation buffers.
-pub fn serving_bytes_for(cfg: &EngineConfig) -> Reply<u64> {
-    Ok(serving_bytes_mode(
-        mode_of(cfg)?.0.has_drafter(),
-        matches!(cfg.precision, WeightPrecision::Fp8),
-    ))
+/// weights halve the projections and add their FP8 activation buffers; the
+/// taps add their kept planes and the readers' workspace. `profile`:
+/// whether the owner is given a staged NIC profile.
+pub fn serving_bytes_for(cfg: &EngineConfig, profile: bool) -> Reply<u64> {
+    let taps = if cfg.lanes == 1 {
+        tap_plan(cfg, profile)?
+    } else {
+        None
+    };
+    let fp8 = matches!(cfg.precision, WeightPrecision::Fp8);
+    Ok(plan_report_for(mode_of(cfg)?.0.has_drafter(), fp8, taps.as_ref())?.1)
 }
 
 /// Load the engine `cfg` describes: plain (`cfg.spec` unset), with the block
 /// verifier for a DFusion seed (`SpecMethod::DFusion`), or with the DFlash2
 /// assistant drafter (`SpecMethod::DFlash2`).
-pub fn load(cfg: &EngineConfig, h6: &Path) -> Reply<Box<dyn GenEngine>> {
-    Ok(Box::new(load_owner(cfg, h6, None)?))
+/// `nic`: the staged NIC profile of the shared taps, when any are asked for.
+pub fn load(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>) -> Reply<Box<dyn GenEngine>> {
+    Ok(Box::new(load_owner(cfg, h6, nic, None)?))
 }
 
 /// Load with the DFlash2 drafter (assistant checkpoint directory) enabled.
 /// `cfg.spec` is unset or names the same directory with `SpecMethod::DFlash2`.
 // TODO(rusty-bends-overhaul): spec acceptance must stay token-identical to K=0.
-pub fn load_spec(cfg: &EngineConfig, h6: &Path, draft_dir: &Path) -> Reply<Box<dyn GenEngine>> {
+pub fn load_spec(
+    cfg: &EngineConfig,
+    h6: &Path,
+    draft_dir: &Path,
+    nic: Option<&Path>,
+) -> Reply<Box<dyn GenEngine>> {
     if !draft_dir.is_dir() {
         return Err(format!(
             "DFlash2 drafter directory {} does not exist",
@@ -975,14 +1096,21 @@ pub fn load_spec(cfg: &EngineConfig, h6: &Path, draft_dir: &Path) -> Reply<Box<d
             return Err("a DFusion seed engine loads no drafter checkpoint".into());
         }
     }
-    load(&cfg, h6)
+    load(&cfg, h6, nic)
 }
 
-pub(super) fn load_owner(cfg: &EngineConfig, h6: &Path, parent: Option<u32>) -> Reply<Engine> {
+pub(super) fn load_owner(
+    cfg: &EngineConfig,
+    h6: &Path,
+    nic: Option<&Path>,
+    parent: Option<u32>,
+) -> Reply<Engine> {
     let spec = descriptor(cfg)?;
     if cfg.lanes != 1 {
         return Err("the Direct Muse Glimmer owner serves one lane".into());
     }
+    // Refuse a tap this load cannot run before a thread or the card is taken.
+    tap_plan(cfg, nic.is_some())?;
     let (mode, draft_dir) = mode_of(cfg)?;
     let kernels_dir = default_kernels_dir();
     let teardown = cfg.teardown_err.clone().unwrap_or_default();
@@ -1019,6 +1147,9 @@ pub(super) fn load_owner(cfg: &EngineConfig, h6: &Path, parent: Option<u32>) -> 
         vision: cfg.vision_max_patches > 0,
         parent,
         teardown: teardown.clone(),
+        max_ctx: cfg.max_ctx.min(u64::from(MAX_CTX)),
+        probes: cfg.probes_file.clone(),
+        nic: nic.map(Path::to_path_buf),
         fp8,
         calib: calib.clone(),
     };
@@ -1029,7 +1160,7 @@ pub(super) fn load_owner(cfg: &EngineConfig, h6: &Path, parent: Option<u32>) -> 
         .name("mg-direct".into())
         .spawn(move || owner_loop(load, init, rx))
         .map_err(|e| e.to_string())?;
-    let Ok(ledger) = started.recv() else {
+    let Ok((ledger, tapped)) = started.recv() else {
         drop(tx);
         return Err(match owner.join() {
             Ok(Err(e)) => e,
@@ -1049,6 +1180,7 @@ pub(super) fn load_owner(cfg: &EngineConfig, h6: &Path, parent: Option<u32>) -> 
         vision_spec,
         pending_images: Vec::new(),
         ledger,
+        tapped,
         tx: Some(tx),
         owner: Some(owner),
         teardown,
@@ -1128,6 +1260,7 @@ fn pump(
                     }
                 }
             }
+            Ok(Ok(Event::Tapped(rows))) => host.tapped(rows),
             Ok(Ok(Event::Done(report))) => {
                 return match host_err {
                     Some(e) => Pumped::Rejected(format!("Muse Glimmer DFusion: {e}")),
@@ -1171,6 +1304,11 @@ impl Engine {
         self.mode
     }
 
+    /// Whether the owner bound the shared taps at load.
+    pub(super) fn tapped(&self) -> bool {
+        self.tapped
+    }
+
     /// Run one request. `pace` is the scalar part of the request's DFusion
     /// tap; `host` receives the tokens and answers the DFusion calls.
     pub(super) fn generate_with(
@@ -1200,6 +1338,9 @@ impl Engine {
             self.max_ctx,
         )
         .map_err(|e| format!("Direct Muse Glimmer sequence budget: {e:?}"))?;
+        if p.insight.is_some() && !self.tapped {
+            return Err("this Muse Glimmer Direct engine loaded no taps".into());
+        }
         let route = fusion::route(self.mode, p.non_speculative, p.force_tokens.is_some(), pace);
         fusion::check_width(route, p.spec_k, p.force_draft_k)?;
         let stop = Arc::new(AtomicBool::new(host.cancelled()));
@@ -1213,6 +1354,7 @@ impl Engine {
             force_tokens: p.force_tokens.clone(),
             route,
             pick: super::sample::Choice::new(p)?,
+            tap: p.insight.clone(),
             stop: stop.clone(),
             reply,
         };
@@ -1405,17 +1547,17 @@ mod tests {
         ] {
             assert!(mode_of(&bad).is_err());
             assert!(descriptor(&bad).is_err());
-            assert!(serving_bytes_for(&bad).is_err());
+            assert!(serving_bytes_for(&bad, false).is_err());
         }
     }
 
     #[test]
     fn serving_bytes_and_plans_account_for_the_drafter_only() {
         let plain = serving_bytes();
-        assert_eq!(serving_bytes_for(&cfg(1, None)), Ok(plain));
+        assert_eq!(serving_bytes_for(&cfg(1, None), false), Ok(plain));
         // A seed reuses the block scratch every layout already holds.
         assert_eq!(
-            serving_bytes_for(&cfg(1, spec(SpecMethod::DFusion, &[15]))),
+            serving_bytes_for(&cfg(1, spec(SpecMethod::DFusion, &[15])), false),
             Ok(plain)
         );
         let with_draft = serving_bytes_for(&cfg(
@@ -1426,26 +1568,26 @@ mod tests {
                 },
                 &[15],
             ),
-        ))
+        ), false)
         .unwrap();
         assert!(with_draft > plain + (4 << 30), "{with_draft} vs {plain}");
         assert!(with_draft < 96 << 30);
         for draft in [false, true] {
             for fp8 in [false, true] {
-                let (report, total) = plan_report_for(draft, fp8).unwrap();
+                let (report, total) = plan_report_for(draft, fp8, None).unwrap();
                 assert_eq!(report.total_bytes(), total);
                 assert_eq!(total, serving_bytes_mode(draft, fp8));
                 let [_, _, _, scratch, reserve] = report.totals();
                 assert!(scratch > 0 && reserve >= SESSION_BYTES);
             }
         }
-        let (plain_plan, _) = plan_report_for(false, false).unwrap();
-        let (draft_plan, _) = plan_report_for(true, false).unwrap();
+        let (plain_plan, _) = plan_report_for(false, false, None).unwrap();
+        let (draft_plan, _) = plan_report_for(true, false, None).unwrap();
         assert!(draft_plan.total_bytes() > plain_plan.total_bytes() + (4 << 30));
         // FP8 dense projections free about 23 GiB (25 GB) of HBM.
         let mut c = cfg(1, None);
         c.precision = WeightPrecision::Fp8;
-        let fp8 = serving_bytes_for(&c).unwrap();
+        let fp8 = serving_bytes_for(&c, false).unwrap();
         assert!(fp8 + (23 << 30) < plain, "{fp8} vs {plain}");
     }
 
@@ -1462,6 +1604,28 @@ mod tests {
         c.precision = WeightPrecision::Fp8;
         c.fp8_calibrate = true;
         assert!(descriptor(&c).unwrap_err().contains("calibration"));
+    }
+
+    // The taps add their kept planes and the readers' workspace, itemised,
+    // and nothing else moves: the plan a parent admits is the child's.
+    #[test]
+    fn tapped_plans_itemise_the_kept_planes_and_the_reader_workspace() {
+        let model = super::super::taps::model;
+        for (draft, fp8) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (plain, plain_total) = plan_report_for(draft, fp8, None).unwrap();
+            for (radar, hidden) in [(true, true), (true, false), (false, true), (false, false)] {
+                let plan = DirectPlan::planned(model(), 262_144, radar, hidden, true).unwrap();
+                let (report, total) = plan_report_for(draft, fp8, Some(&plan)).unwrap();
+                assert!(report.matches_plan(total));
+                let work = super::super::taps::workspace_bytes(Some(&plan)).unwrap();
+                assert_eq!(work == 0, !radar && !hidden);
+                let kept = total - plain_total - work;
+                // 52 block planes of 16 rows, and the two query blocks.
+                let planes = 52 * 16 * 2 * u64::from(HIDDEN);
+                assert!(kept >= planes && kept < planes + (1 << 20), "{kept}");
+                assert_eq!(report.totals()[..3], plain.totals()[..3]);
+            }
+        }
     }
 
     #[test]

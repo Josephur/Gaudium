@@ -2342,17 +2342,8 @@ impl Runner<'_> {
     }
 }
 
-// An explicitly staged, authenticated profile may stay idle for a
-// same-firmware control run. Requested taps still require an active plan.
 fn require_profile(planned: bool, profile: bool) -> Result<()> {
-    let options = crate::nic::options::get();
-    if planned != profile && (planned || options.observatory || options.any()) {
-        return Err(
-            "enable Radar, Mind Reader or Observatory together with a staged Direct NIC profile"
-                .into(),
-        );
-    }
-    Ok(())
+    Ok(crate::engine::insight::direct::stock::require_profile(planned, profile)?)
 }
 
 pub(super) fn plans(

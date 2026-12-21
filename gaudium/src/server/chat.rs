@@ -104,6 +104,19 @@ impl ChatTemplate {
         self.template.render(ctx)
     }
 
+    /// The request's word for the least reasoning this template can be asked for: `none`
+    /// where the reasoning can be switched off (the flag, or an off level), else the lowest of
+    /// its effort levels. A short background reply and a probes calibration ask for it.
+    pub(crate) fn least_effort(&self) -> &'static str {
+        let form = self.effort_form;
+        if !form.reads_flag && !form.off_level {
+            if let Some(level) = self.effort.advertised().first() {
+                return level;
+            }
+        }
+        OFF
+    }
+
     /// The off level, numbers and the flag, found like the levels: a value is accepted when the
     /// template renders with it and tells it apart from a value it cannot know.
     fn detect_effort_form(&self) -> EffortForm {
@@ -1109,6 +1122,31 @@ mod tests {
     fn block_prompt(t: &ChatTemplate, extra: &str) -> Result<ChatPrompt, String> {
         let body = format!("{{\"messages\":[{{\"role\":\"user\",\"content\":\"w?\"}}]{extra}}}");
         render_chat(t, &parse_json(&body).unwrap())
+    }
+
+    #[test]
+    fn the_least_reasoning_is_off_where_a_template_can_and_its_lowest_level_where_not() {
+        // reads the flag: reasoning can be switched off
+        let flagged = ChatTemplate::from_parts(EFFORT_TEMPLATE, None).unwrap().0;
+        assert_eq!(flagged.least_effort(), "none");
+        // levels only: no flag, no off level, and an unknown level raises
+        const LEVELS_ONLY: &str = r#"{%- set level = reasoning_effort | default('xhigh', true) %}
+{%- set strength = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} %}
+{%- if level not in strength %}
+    {{- raise_exception('No effort ' ~ level ~ ' here.') }}
+{%- endif %}
+{{- '<|start|>system\nReasoning strength: ' ~ strength[level] ~ '.\n' }}
+{%- for m in messages %}
+    {{- '<|start|>' ~ m.role ~ '\n' ~ m.content ~ '\n' }}
+{%- endfor %}
+{%- if add_generation_prompt %}{{- '<|start|>assistant' }}{%- endif %}"#;
+        let levels = ChatTemplate::from_parts(LEVELS_ONLY, None).unwrap().0;
+        assert_eq!(levels.effort.advertised(), ["low", "medium", "high", "xhigh"]);
+        assert_eq!(levels.effort_form, EffortForm::default());
+        assert_eq!(levels.least_effort(), "low");
+        // no effort setting at all: only the flag is left to ask with
+        let plain = ChatTemplate::from_parts("{%- for m in messages %}{{- m.content }}{%- endfor %}", None).unwrap().0;
+        assert_eq!(plain.least_effort(), "none");
     }
 
     #[test]

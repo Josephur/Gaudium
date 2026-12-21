@@ -132,6 +132,13 @@ or prompt is named per model: the steps below use only what the engine's tap int
    explanations with and without code), half of each round with the reasoning on. The shared tap hook
    writes the committed rows of every step to a private file; no NIC core is used and the engine has no
    calibration code of its own.
+
+   "Reasoning off" is the least reasoning the chat form can be asked for, found by rendering the
+   template as for any request: the reasoning flag where the template reads it or has an off level,
+   otherwise the lowest effort level it accepts. Muse Glimmer 1.5 has no flag and no off level, so
+   its off half is asked at `reasoning_effort` "low" and its on half at the template's default.
+   A reasoning mark that the prompt begins and the reply finishes (a turn header that the model
+   completes) is read across the two.
 3. **Labels and training.** As for the hand-made file: the labels are read off the model's own replies
    (code fences, the reasoning marks of its output form, the language a prompt asked for, the top-1
    probability of the next token for "uncertain"), and each probe is a logistic regression on the integers
@@ -184,6 +191,9 @@ same rows" scores an older file on the held-out rows of the calibration above it
 | Qwen3.8-27B FP8, 59, automatic | 119 s + 7.3 s | 0.916 | 0.999 | 0.996 | 0.996 | 0.998 | 0.992 | 1.000 | 1.000 |
 | the automatic BF16 file on the same rows | | 0.919 | 1.000 | 0.994 | 0.996 | 0.998 | 0.992 | 1.000 | 1.000 |
 | Qwen4-35B-A3B BF16, 37, automatic | 130 s + 10.4 s | 0.870 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 |
+| Muse Glimmer 1.5 30B BF16, 48, automatic | 287 s + 8.1 s | not made | dropped (0.971) | 0.999 | 0.986 | 0.999 | 0.999 | 0.991 | 1.000 |
+| Muse Glimmer 1.5 30B FP8 dense weights, 48, automatic | 204 s + 8.8 s | not made | dropped (0.947) | 1.000 | 0.977 | 0.999 | 0.998 | 0.981 | 1.000 |
+| the automatic BF16 file on the same rows | | | | 1.000 | 0.981 | 0.999 | 0.998 | 0.979 | 1.000 |
 
 - **Automatic against hand-made (27B, BF16).** The automatic probes match the hand-made ones on every
   label within 0.008 AUC except "uncertain", where they are better on these rows (0.922 against 0.913).
@@ -195,8 +205,13 @@ same rows" scores an older file on the held-out rows of the calibration above it
   calibrated on the FP8 rows themselves, on every label. The engine still makes the FP8 file, because
   the fingerprint differs and two minutes at one load are cheaper than a rule about which precisions
   are alike.
+- **Muse Glimmer 1.5** keeps six of the eight probes. "Uncertain" is not made: its Direct engine
+  reports no token probabilities to label rows with. "Code" is trained and dropped: with the least
+  reasoning the chat form allows, a 96-token reply is still mostly reasoning, so under 1 % of the
+  held-out rows are code and the probe does not beat "never code" by accuracy (99.3 % against 99.1 %),
+  whatever its AUC. The BF16 file scores within 0.004 AUC of the FP8 file on the FP8 rows.
 - The replies of a load that calibrated first and of one that read the file are the same text as with
-  the mind reader off (greedy, 160 tokens, DSpine and K=0).
+  the mind reader off (greedy, 160 tokens; DSpine, DFlash2 and K=0).
 
 ## How it works
 

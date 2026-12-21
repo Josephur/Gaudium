@@ -509,6 +509,9 @@ fn capture_rows(engine: &mut dyn GenEngine, chat: &Chat<'_>, file: &Path, stop: 
         let _busy = crate::live_report::busy(format!("calibrating probes: prompt {} of {}", index + 1, ROUNDS * ROUND));
         let (text, asked, think) = prompt(index);
         let ids = (chat.prompt)(&text, think)?;
+        let prompt_text: Vec<u8> = ids.iter().flat_map(|&t| chat.tokenizer.token_bytes(t).iter().copied()).collect();
+        let lead = &prompt_text[prompt_text.len().saturating_sub(open.len().max(close.len()))..];
+        let starts = starts_reasoning(&prompt_text, open, close);
         let answered = match answer(engine, chat, &ids, logprobs) {
             // an engine without a probability readout is asked again without one, once
             Err(why) if logprobs && index == 0 && !engine.is_poisoned() && !stop() => {
@@ -525,11 +528,11 @@ fn capture_rows(engine: &mut dyn GenEngine, chat: &Chat<'_>, file: &Path, stop: 
         }
         let (tokens, lps) = answered?;
         let pieces: Vec<Vec<u8>> = tokens.iter().map(|&t| chat.tokenizer.token_bytes(t).to_vec()).collect();
-        let prompt_text: Vec<u8> = ids.iter().flat_map(|&t| chat.tokenizer.token_bytes(t).iter().copied()).collect();
         let labels = train::label_reply(&Reply {
             pieces: &pieces,
             logprobs: &lps,
-            starts_reasoning: starts_reasoning(&prompt_text, open, close),
+            starts_reasoning: starts,
+            lead,
             think_open: open,
             think_close: close,
             asked,

@@ -1,0 +1,154 @@
+//! A guarded NIC image beside stock compute firmware: the profile every
+//! Direct owner on the stock MME opens for its taps. No model is named here.
+use super::profile::{Release, VerifiedArcs, NAME};
+use crate::{
+    engine::qwen4::direct::device::Lease,
+    nic::{layout as fw, start::check_image},
+    synapse::scal_fw::STOCK_DIR,
+};
+use g2cf_exec::{
+    firmware::{Plan, Role},
+    runtime::{
+        custom,
+        dag::{CommandFootprint, DagSession, StockCommandPlan, MAX_STOCK_SHARED_BYTES},
+    },
+};
+use g2cf_proto::crypto::sha256;
+use std::{fs::File, io::Read, path::Path};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+fn read(path: &Path, len: usize) -> std::io::Result<Vec<u8>> {
+    let mut data = vec![];
+    File::open(path)?
+        .take(len as u64 + 1)
+        .read_to_end(&mut data)?;
+    if data.len() != len {
+        return Err(std::io::Error::other("wrong worker length"));
+    }
+    Ok(data)
+}
+
+fn profile(path: &Path) -> Result<(Plan, Release)> {
+    let nic = read(path, fw::IMAGE_BYTES as usize)?;
+    check_image(&nic)?;
+    let id = Release::identify(sha256(&nic))?;
+    id.check_requested()?;
+    let selection = id.stock_mme()?;
+    let plan = selection.verify(|role, name| {
+        if role == Role::NicScaleUp {
+            return Ok(nic.clone());
+        }
+        let image = selection.image(role).map_err(std::io::Error::other)?;
+        read(&Path::new(STOCK_DIR).join(name), image.size())
+    })?;
+    Ok((plan, id))
+}
+
+/// The one offer of an owner that sizes no command plan of its own: the
+/// largest stock command arena, which is what its session has without a
+/// profile.
+// TODO(rusty-bends-overhaul): the plan's arena equals the untapped session's.
+pub(crate) fn whole_arena() -> Result<StockCommandPlan> {
+    let plan = StockCommandPlan::new(
+        CommandFootprint {
+            command_pages: (MAX_STOCK_SHARED_BYTES / 4096) as usize,
+            kernel_windows: 0,
+        },
+        MAX_STOCK_SHARED_BYTES + 2 * 4096,
+    )?;
+    if plan.shared_bytes() != MAX_STOCK_SHARED_BYTES {
+        return Err("stock command arena size changed".into());
+    }
+    Ok(plan)
+}
+
+/// Open the staged profile at `root` with one of `offers`, under `lease`.
+// TODO(rusty-bends-overhaul): no command reaches a NIC core whose image,
+// physical ID and role were not confirmed twice at this open.
+pub(crate) fn open(
+    root: &Path,
+    hbm_bytes: u64,
+    offers: &[StockCommandPlan],
+    lease: &Lease,
+    verified: &VerifiedArcs,
+) -> Result<DagSession> {
+    let (plan, release) = profile(&root.join("images").join(NAME))?;
+    let active = plan.check_deployment(root, Path::new(STOCK_DIR))?;
+    if custom::dag_preflight(&active)?.is_some() {
+        return Err("expected the stock MME".into());
+    }
+    lease.verify()?;
+    // SAFETY: The process owns one leased context. Only our pinned scale-up
+    // image differs. It boots idle and keeps the stock status protocol.
+    // A physical ID and role must be confirmed twice before any commands.
+    let session = unsafe {
+        custom::open_stock_dag_planned(&active, hbm_bytes, offers, |entry| {
+            if entry.image.sha256() != release.hash()? {
+                return Err("NIC image changed".into());
+            }
+            verified.confirmed(&entry)?;
+            Ok(())
+        })?
+    };
+    eprintln!("DSNIC verified {release:?} on stock MME");
+    Ok(session)
+}
+
+/// Planned taps need the staged profile. A profile without planned taps stays
+/// idle: a same-firmware control run, or a model beside others whose features
+/// were all declined (no probes named for it, or its calibration gave none),
+/// each with its recorded reason. One profile serves every model of a server,
+/// so such a model must not stop the others from starting.
+pub(crate) fn require_profile(planned: bool, profile: bool) -> std::result::Result<(), String> {
+    if planned && !profile {
+        return Err(
+            "enable Radar, Mind Reader or Observatory together with a staged Direct NIC profile"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn preflight(root: &Path) -> std::result::Result<(), String> {
+    let (plan, _) = profile(&root.join("images").join(NAME)).map_err(|e| e.to_string())?;
+    plan.check_deployment(root, Path::new(STOCK_DIR))
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Build or verify a private, process-local stock compute profile.
+pub(crate) fn nic_profile(args: &[String]) -> std::result::Result<(), String> {
+    match args {
+        [op, src, dest] if op == "stage" => {
+            let (plan, release) = profile(Path::new(src)).map_err(|e| e.to_string())?;
+            plan.stage(Path::new(dest), Path::new(STOCK_DIR))
+                .map_err(|e| e.to_string())?;
+            preflight(Path::new(dest))?;
+            eprintln!("[gaudium] staged stock MME, guarded NIC {release:?}");
+            Ok(())
+        }
+        [op, dest] if op == "preflight" => preflight(Path::new(dest)),
+        _ => Err("use --q3-nic-profile stage <nic> <dir> or preflight <dir>".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_profile_may_stay_idle_but_planned_taps_never_run_without_one() {
+        assert!(require_profile(true, false).unwrap_err().contains("staged Direct NIC profile"));
+        assert_eq!(require_profile(true, true), Ok(()));
+        assert_eq!(require_profile(false, true), Ok(()));
+        assert_eq!(require_profile(false, false), Ok(()));
+    }
+
+    #[test]
+    fn the_whole_arena_offer_is_the_untapped_sessions_arena() {
+        let plan = whole_arena().unwrap();
+        assert_eq!(plan.shared_bytes(), MAX_STOCK_SHARED_BYTES);
+        assert_eq!(plan.allocation_bytes(), 128 << 20);
+    }
+}
