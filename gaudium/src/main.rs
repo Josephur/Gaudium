@@ -1037,6 +1037,8 @@ fn print_usage() {
          \x20 GAUDIUM_MG_PF_PROF   Set (any value) to profile the first Muse Glimmer prefill tile.\n\
          \x20 GAUDIUM_MG_TIMING    Set (any value) to log timing for the first four Muse Glimmer\n\
          \x20                       DFlash2 cycles.\n\
+         \x20 GAUDIUM_MG_FP8_TRACE Set (any value) to log each layer's FP8 weight exponents and\n\
+         \x20                       scale table while a Muse Glimmer --precision fp8 load uploads.\n\
          \x20 GAUDIUM_SYNAPSE_LIB   The SynapseAI library to load, tried before\n\
          \x20                       /usr/lib/habanalabs/libSynapse.so and the loader's search path\n\
          \x20 GAUDIUM_<KERNEL>_ELF  One TPC kernel's ELF file, read by the graph-compiler glue. When\n\
@@ -1281,9 +1283,12 @@ fn print_usage() {
          \x20                       With reports, windowed and tpc-trains stream within credits.\n\
          \x20                       Rows selected by --profile-steps use the traced submission.\n\
          \x20 --mg-direct <H6>      Direct-SCAL for Muse-Glimmer-1.5-30B on Linux x86-64.\n\
-         \x20                       BF16, greedy or sampled, host vision, up to 1048576\n\
-         \x20                       tokens on one lane. Kernels come from GAUDIUM_MG_KERNELS\n\
-         \x20                       or build/mg-kernels beside the binary.\n\
+         \x20                       BF16 or FP8 dense weights (--precision fp8, one lane),\n\
+         \x20                       greedy or sampled, host vision, up to 1048576 tokens on\n\
+         \x20                       one lane. FP8 needs the activation table that\n\
+         \x20                       --fp8-calibrate --mg-direct <H6> writes; embeddings,\n\
+         \x20                       lm_head and K/V stay BF16. Kernels come from\n\
+         \x20                       GAUDIUM_MG_KERNELS or build/mg-kernels beside the binary.\n\
          \x20 --mg-dflash2 <dir>    With --mg-direct --generate, use the matching assistant\n\
          \x20                       at K=15. With --dfusion-file, --draft-model is also\n\
          \x20                       accepted. Omit both to learn a seed with DFusion.\n\
@@ -1736,6 +1741,8 @@ fn print_usage() {
          \x20 --max-ctx <N>         Context capacity, multiple of 4096 (default: 4096)\n\
          \x20 --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)\n\
          \x20 --no-cache            Disable on-disk compiled recipe cache\n\
+         \x20 --mg-direct <H6>      Calibrate Muse-Glimmer-1.5-30B on its Direct-SCAL engine: BF16\n\
+         \x20                       16-row passes, every layer's operands read back (no recipes)\n\
          \x20 --verbose             Print HBM, recipe compile, and per-site diagnostics\n\
          \n\
          K/V calibration options (prefill only, BF16 caches; writes `layer <l> k <amax..> v <amax..>`\n\
@@ -3043,9 +3050,12 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
         .is_some_and(|t| gemma4_template_closes_thought(&t));
     // a Qwen4 checkpoint encodes chats with its segment protocol, as the server does
     let qwen4_protocol = text.uses_qwen4_protocol();
+    let generation_eos = text.generation_eos_ids();
     drop(text);
-    if let Some(im_end) = tok.token_id("<|im_end|>") {
-        params.extra_eos_ids.push(im_end);
+    for id in tok.token_id("<|im_end|>").into_iter().chain(generation_eos) {
+        if !params.extra_eos_ids.contains(&id) {
+            params.extra_eos_ids.push(id);
+        }
     }
     // Image input: prepare on the host first, so the tower is planned for these image sizes.
     // `request_images[r]`: the images of request r (request 0, the further token-ID requests in
@@ -4065,6 +4075,7 @@ fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
     let mut cache_dir: Option<PathBuf> = None;
     let mut no_cache = false;
     let mut verbose = false;
+    let mut mg_h6: Option<PathBuf> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -4077,6 +4088,7 @@ fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
         };
         match flag {
             "--fp8-calibrate" => {}
+            "--mg-direct" => mg_h6 = Some(PathBuf::from(next_val(&mut i, "--mg-direct")?)),
             "--model" => model_dir = Some(PathBuf::from(next_val(&mut i, "--model")?)),
             "--kernels" => kernels_dir = Some(PathBuf::from(next_val(&mut i, "--kernels")?)),
             "--prompt-ids-file" => id_files.push(next_val(&mut i, "--prompt-ids-file")?),
@@ -4096,8 +4108,14 @@ fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
     }
     let model_dir =
         model_dir.ok_or_else(|| "missing --model <dir> (or GAUDIUM_MODEL env var)".to_string())?;
-    let kernels_dir = kernels_dir
-        .ok_or_else(|| "missing --kernels <dir> (or GAUDIUM_KERNELS env var)".to_string())?;
+    // Direct-SCAL loads take their kernels from the engine's own directory.
+    let kernels_dir = match (kernels_dir, &mg_h6) {
+        (Some(d), _) => d,
+        (None, Some(_)) => PathBuf::new(),
+        (None, None) => {
+            return Err("missing --kernels <dir> (or GAUDIUM_KERNELS env var)".to_string())
+        }
+    };
     let out = out.unwrap_or_else(|| default_fp8_dir(&model_dir).join(ACT_TABLE_FILE));
 
     let mut prompts: Vec<(String, Vec<i32>)> = Vec::new();
@@ -4136,7 +4154,13 @@ fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
     cfg.fp8_calibrate = true;
 
     gaudium::signals::install();
-    let mut engine: Box<dyn GenEngine> = load_engine(&cfg)?;
+    let mut engine: Box<dyn GenEngine> = match mg_h6.as_deref() {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        Some(h6) => gaudium::engine::muse_glimmer::direct::load(&cfg, h6)?,
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        Some(_) => return Err("--mg-direct requires Linux x86-64".into()),
+        None => load_engine(&cfg)?,
+    };
     let params = Qwen3GenParams {
         max_new: 1,
         stop_on_eos: false,

@@ -2,17 +2,57 @@
 //! cannot observe which prompt rows have actually finished on the device.
 
 use super::qwen4::direct::device::{Exclusive, Lease};
-use super::{mem_report::MemReport, LaneView};
+use super::{fp8_graph::WeightPrecision, mem_report::MemReport, EngineConfig, LaneView};
 use crate::live_report::LiveReporter;
 use g2cf_exec::{
     runtime::dag::{DagConfig, MAX_STOCK_SHARED_BYTES},
     tpc::H6_BYTES,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use std::{io, process::Command};
 
 pub(super) mod command;
+
+/// The byte primitives a Direct worker's socket has in common across families.
+pub(super) trait OwnerLink {
+    fn put_flag(&mut self, on: bool) -> io::Result<()>;
+    fn put_path(&mut self, p: &Path) -> io::Result<()>;
+    fn get_flag(&mut self) -> io::Result<bool>;
+    fn get_path(&mut self) -> io::Result<PathBuf>;
+}
+
+/// The part of a worker's open frame that decides which weights it loads: the precision the parent
+/// planned HBM for, the FP8 table and caches the request named, and the recipe cache. Settings
+/// left to the environment stay there: the worker inherits it.
+// TODO(rusty-bends-overhaul): the worker loads exactly the precision its parent planned.
+pub(super) fn send_weight_files(
+    w: &mut impl OwnerLink,
+    cfg: &EngineConfig,
+    fp8: bool,
+) -> io::Result<()> {
+    w.put_flag(fp8)?;
+    for path in [&cfg.fp8_act, &cfg.fp8_cache, &cfg.cache_dir] {
+        w.put_flag(path.is_some())?;
+        if let Some(p) = path {
+            w.put_path(p)?
+        }
+    }
+    w.put_flag(cfg.no_cache)
+}
+
+pub(super) fn recv_weight_files(w: &mut impl OwnerLink, cfg: &mut EngineConfig) -> io::Result<()> {
+    cfg.precision = if w.get_flag()? {
+        WeightPrecision::Fp8
+    } else {
+        WeightPrecision::Bf16
+    };
+    for slot in [&mut cfg.fp8_act, &mut cfg.fp8_cache, &mut cfg.cache_dir] {
+        *slot = if w.get_flag()? { Some(w.get_path()?) } else { None };
+    }
+    cfg.no_cache = w.get_flag()?;
+    Ok(())
+}
 
 /// Always call close before returning a CLI error. Keep the original error
 /// as well if teardown reports a second failure.

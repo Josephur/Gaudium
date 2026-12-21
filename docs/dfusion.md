@@ -22,7 +22,7 @@ is promoted. A positive `steps` count means learning has started. A positive
 | --- | --- | --- | --- | --- |
 | Qwen3.8-27B (`--q3-direct`) | BF16 or FP8 | 4,096 or 262,144 | Matching DSpine, K=7 or 15, or adaptive | Seed, K=7 or 15 |
 | Qwen4-35B-A3B (`--q4-direct`) | BF16 | Multiples of 4,096 through 1,048,576 | DFlash2, adaptive K=1, 3, 7 | Seed, K=1, 3 or 7 |
-| Muse-Glimmer-1.5-30B (`--mg-direct`) | BF16 | Up to 1,048,576 | Matching DFlash2 assistant, K=15 | Seed, K=15 |
+| Muse-Glimmer-1.5-30B (`--mg-direct`) | BF16, or FP8 dense weights | Up to 1,048,576 | Matching DFlash2 assistant, K=15 | Seed, K=15 |
 
 The limits are context capacities. The engine reserves 128 positions. At
 1,048,576 positions, a 64-token response leaves room for 1,048,384 prompt tokens,

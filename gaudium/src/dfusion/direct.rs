@@ -31,11 +31,12 @@ pub(super) fn admit(o: &mut Options, cfg: &EngineConfig) -> Result<Backend, Stri
     }
     let seed = matches!(spec.method, SpecMethod::DFusion);
     let k = width(model.family, seed, &spec.draft_k)?;
-    if model.family != ModelFamily::Qwen35Dense
-        && (!matches!(cfg.precision, WeightPrecision::Auto | WeightPrecision::Bf16)
-            || model.fp8_quantized)
+    // Muse Glimmer also verifies over FP8 dense weights; its descriptor below rejects the rest.
+    let bf16 = matches!(cfg.precision, WeightPrecision::Auto | WeightPrecision::Bf16);
+    if model.family == ModelFamily::Qwen4Moe && !bf16
+        || model.family != ModelFamily::Qwen35Dense && model.fp8_quantized
     {
-        return Err("Direct Qwen4 and Muse Glimmer require BF16 target weights".into());
+        return Err("Direct Qwen4 DFusion requires BF16 target weights; Muse Glimmer takes the BF16 checkpoint with --precision bf16 or fp8".into());
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     match model.family {

@@ -65,6 +65,17 @@ impl WeightPrecision {
             _ => None,
         }
     }
+
+    /// Whether a trunk that runs all its matrices at one precision takes FP8 weights
+    /// (`quantized`: what `Auto` selects). `None` for the mixture-of-experts hybrid.
+    pub fn dense_fp8(self, quantized: bool) -> Option<bool> {
+        match self {
+            Self::Auto => Some(quantized),
+            Self::Bf16 => Some(false),
+            Self::Fp8 => Some(true),
+            Self::HybridMoeFp8 => None,
+        }
+    }
 }
 
 /// Weight-name suffixes of the matrices stored as FP8 when a graph runs FP8 weights.
@@ -391,6 +402,7 @@ pub struct ActCalibrator {
     sites: BTreeMap<String, ActScale>,
     rows_seen: u64,
     host: Vec<u8>,
+    non_finite: Option<String>,
 }
 
 impl ActCalibrator {
@@ -408,6 +420,10 @@ impl ActCalibrator {
             amax = amax.max(v.abs());
             ss += f64::from(v) * f64::from(v);
             n += 1;
+        }
+        // a NaN or infinite activation makes the sum of squares non-finite
+        if !ss.is_finite() && self.non_finite.is_none() {
+            self.non_finite = Some(site.to_owned());
         }
         let rms = if n > 0 {
             (ss / n as f64).sqrt() as f32
@@ -511,10 +527,32 @@ impl ActCalibrator {
         self.rows_seen
     }
 
+    /// The first site that held a NaN or infinite activation: its scale means nothing.
+    pub fn non_finite_site(&self) -> Option<&str> {
+        self.non_finite.as_deref()
+    }
+
     /// The calibration table gathered so far.
     pub fn table(&self) -> BTreeMap<String, ActScale> {
         self.sites.clone()
     }
+}
+
+/// The four GEMM input sites of layer `l` ([`super::fp8_pack::LAYER_SITES`] order) with their
+/// feature counts, from the model's description.
+pub(crate) fn site_widths(spec: &ModelSpec, l: usize) -> [(&'static str, u64); 4] {
+    // every layer of a model without Gated DeltaNet layers runs softmax attention
+    let core = if spec.is_full_attention_layer(l) || spec.gdn_v_heads == 0 {
+        spec.n_heads * spec.head_dim
+    } else {
+        spec.gdn_v_heads * spec.gdn_v_dim
+    };
+    let m = if spec.is_moe() {
+        crate::engine::moe::wide_inter(spec)
+    } else {
+        spec.intermediate
+    };
+    [("h", spec.hidden), ("core", core), ("h2", spec.hidden), ("m", m)]
 }
 
 /// Reads the four GEMM input sites of prefill layer `l` (`h`, `core`, `h2`, `m`: the first
@@ -528,22 +566,7 @@ pub(crate) fn calibrate_layer(
     l: usize,
     rows: u64,
 ) -> Result<(), String> {
-    let core = if spec.is_full_attention_layer(l) {
-        spec.n_heads * spec.head_dim
-    } else {
-        spec.gdn_v_heads * spec.gdn_v_dim
-    };
-    let m = if spec.is_moe() {
-        crate::engine::moe::wide_inter(spec)
-    } else {
-        spec.intermediate
-    };
-    for (site, features) in [
-        ("h", spec.hidden),
-        ("core", core),
-        ("h2", spec.hidden),
-        ("m", m),
-    ] {
+    for (site, features) in site_widths(spec, l) {
         let key = format!("L_{site}");
         let &addr = scratch
             .get(&key)
@@ -551,7 +574,7 @@ pub(crate) fn calibrate_layer(
         cal.observe(dev, &format!("L{l}_{site}"), addr, features, rows)?;
         if site == "m" && spec.is_moe() {
             // the shared expert's block of the wide product: the routed form's down-GEMM site
-            cal.observe_tail_of_last(&format!("L{l}_ms"), m, spec.shared_expert_intermediate);
+            cal.observe_tail_of_last(&format!("L{l}_ms"), features, spec.shared_expert_intermediate);
         }
     }
     if l == 0 {

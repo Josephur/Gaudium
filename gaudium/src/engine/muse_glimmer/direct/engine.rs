@@ -1,4 +1,5 @@
-//! `GenEngine` implementation for Muse Glimmer 1.5 30B Direct-SCAL (BF16, 1 lane, up to 1,048,576 ctx, greedy or sampled).
+//! `GenEngine` implementation for Muse Glimmer 1.5 30B Direct-SCAL (BF16 or FP8 dense weights, 1 lane,
+//! up to 1,048,576 ctx, greedy or sampled).
 //!
 //! Besides the plain `K = 0` loop an engine can prepare the 16-row block
 //! verifier: with the DFlash2 assistant drafter on the card (`--mg-dflash2`),
@@ -15,7 +16,9 @@ use super::{
 };
 use crate::{
     engine::{
-        fp8_graph::WeightPrecision, lm_head::LmHeadPrecision, qwen3::spec::SpecMethod,
+        fp8_graph::{ActCalibrator, WeightPrecision},
+        lm_head::LmHeadPrecision,
+        qwen3::{samp_rt::dev_params, spec::SpecMethod, ForkRecord},
         EngineConfig, GenEngine, GenParams, GenReport,
     },
     model_spec::{ModelFamily, ModelSpec},
@@ -44,7 +47,11 @@ fn layout_report(layout: &super::layout::ModelLayout) -> crate::engine::mem_repo
     mem_report.add(
         crate::verified::HbmCat::CatWeights,
         "target-weights",
-        "bf16 weights",
+        if layout.fp8.is_some() {
+            "fp8 dense projections, bf16 embeddings / lm_head / norms"
+        } else {
+            "bf16 weights"
+        },
         layout.weight_bytes,
     );
     mem_report.add(
@@ -92,9 +99,12 @@ fn layout_report(layout: &super::layout::ModelLayout) -> crate::engine::mem_repo
 /// from its resident layout at load. `draft`: with the DFlash2 assistant drafter
 /// (a DFusion seed adds no HBM: the block verifier's scratch is in every layout).
 // TODO(rusty-bends-overhaul): prove plan totals equal the resident layout totals.
-pub(crate) fn plan_report_for(draft: bool) -> Reply<(crate::engine::mem_report::MemReport, u64)> {
-    let req = super::layout::ModelLayout::required_hbm_bytes_draft(draft);
-    let layout = super::layout::ModelLayout::build_draft(PLAN_BASE, req, draft)
+pub(crate) fn plan_report_for(
+    draft: bool,
+    fp8: bool,
+) -> Reply<(crate::engine::mem_report::MemReport, u64)> {
+    let req = super::layout::ModelLayout::required_hbm_bytes_mode(draft, fp8);
+    let layout = super::layout::ModelLayout::build_mode(PLAN_BASE, req, draft, fp8)
         .map_err(|e| e.to_string())?;
     Ok((layout_report(&layout), req + SESSION_BYTES))
 }
@@ -109,6 +119,10 @@ struct Load {
     vision: bool,
     parent: Option<u32>,
     teardown: Teardown,
+    /// FP8 dense weights: the activation-scale table they are cast with and their cache.
+    fp8: Option<super::runtime::Fp8Files>,
+    /// FP8 calibration load: the running activation statistics.
+    calib: Option<Arc<Mutex<ActCalibrator>>>,
 }
 
 // None answers a seed request with a one-row step. A failed or
@@ -217,6 +231,7 @@ pub(super) struct Engine {
     tx: Option<SyncSender<Request>>,
     owner: Option<JoinHandle<Reply<()>>>,
     teardown: Teardown,
+    calib: Option<Arc<Mutex<ActCalibrator>>>,
 }
 
 fn record_failure(teardown: &Teardown, why: &str) {
@@ -266,16 +281,26 @@ pub fn descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
             && (!(512..=8_192).contains(&cfg.max_ctx) || !cfg.max_ctx.is_multiple_of(512)))
         || !matches!(cfg.kv_dtype, KvDtype::KvBf16)
         || !matches!(cfg.lm_head, LmHeadPrecision::Bf16)
-        || cfg.fp8_calibrate
         || cfg.kv_calibrate
         || cfg.weight_patch.is_some()
         || !cfg.live_patches.is_empty()
         || cfg.steer_file.is_some()
     {
         return Err(
-            "Direct Muse Glimmer supports BF16, max_ctx <= 1048576 on 1 lane (512..=8192 in lanes), without patches"
+            "Direct Muse Glimmer supports BF16 K/V and lm_head, max_ctx <= 1048576 on 1 lane (512..=8192 in lanes), without patches"
                 .into(),
         );
+    }
+    // TODO(rusty-bends-overhaul): FP8 dense weights only on the 1-lane owner, never with calibration.
+    // (the family check below refuses an FP8 checkpoint, so `auto` is BF16)
+    let fp8 = cfg.precision.dense_fp8(false).ok_or(
+        "--precision hybrid-moe-fp8 is for mixture-of-experts models; Direct Muse Glimmer takes bf16 or fp8",
+    )?;
+    if fp8 && cfg.lanes > 1 {
+        return Err("Direct Muse Glimmer FP8 weights run on the 1-lane owner (lanes are BF16 only)".into());
+    }
+    if cfg.fp8_calibrate && (fp8 || cfg.lanes > 1 || cfg.spec.is_some()) {
+        return Err("a Direct Muse Glimmer FP8 calibration pass runs the BF16 weights on 1 lane without speculation".into());
     }
     let (_, draft_dir) = mode_of(cfg)?;
     let model = crate::engine::model_spec(&cfg.model_dir)?;
@@ -298,9 +323,8 @@ pub fn descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
     {
         return Err("Direct Muse Glimmer requires the Muse-Glimmer-1.5-30B BF16 checkpoint".into());
     }
-    if matches!(cfg.precision, WeightPrecision::Fp8) {
-        return Err("Direct Muse Glimmer currently supports BF16 weights only".into());
-    }
+    let mut model = model;
+    model.fp8_weights = fp8;
     if let Some(dir) = &draft_dir {
         super::spec::check_draft_checkpoint(dir)?;
     }
@@ -464,6 +488,47 @@ fn decode_times(report: &mut GenReport, ms: f64) {
     }
 }
 
+/// An FP8 calibration request: the prompt runs teacher-forced through the BF16 block verifier,
+/// 16 rows at a time, and every layer's MME A operands are folded into `cal`. Generates nothing.
+fn calibrate_request(
+    resident: &mut ResidentModel,
+    req: &Request,
+    embeds: &EmbedRows,
+    spec: &ModelSpec,
+    cal: &Mutex<ActCalibrator>,
+    live: &crate::live_report::LiveReporter,
+) -> Reply<GenReport> {
+    let prompt = &req.prompt;
+    live.begin_request(prompt.len() as u64, "Muse Glimmer Direct-SCAL", "FP8 calibration");
+    let t0 = Instant::now();
+    let mut acc = cal.lock().unwrap_or_else(|e| e.into_inner());
+    let rows = BLOCK;
+    let mut pos = 0usize;
+    while pos < prompt.len() {
+        if req.stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let n = (prompt.len() - pos).min(rows);
+        let mut tokens = [0u32; BLOCK];
+        tokens[..n].copy_from_slice(&prompt[pos..pos + n]);
+        let mut chunk_embeds: Vec<(u32, &[u16])> = Vec::new();
+        for r in 0..n {
+            if let Some(row) = embeds.at((pos + r) as u32) {
+                chunk_embeds.push((r as u32, row));
+            }
+        }
+        resident
+            .block_pass_calibrate(&tokens, pos as u32, n, &chunk_embeds, spec, &mut acc)
+            .map_err(|e| format!("Muse Glimmer FP8 calibration at {pos}: {e}"))?;
+        pos += n;
+    }
+    let mut report = GenReport::default();
+    report.prompt_tokens = prompt.len();
+    report.ttft_ms = t0.elapsed().as_secs_f64() * 1e3;
+    report.stopped_by_cancel = pos < prompt.len();
+    Ok(report)
+}
+
 /// One request on the plain `K = 0` loop. An error is a device failure.
 fn serve_k0(
     resident: &mut ResidentModel,
@@ -485,6 +550,9 @@ fn serve_k0(
     let mut cancelled = req.stop.load(Ordering::Relaxed);
     let mut stopped_by_eos = false;
     let mut launches = 0u64;
+    let (mut teacher_nll_sum, mut teacher_nll_count) = (0f64, 0u64);
+    let mut forks = Vec::new();
+    let greedy = dev_params(&GenParams::default(), VOCAB as u64);
 
     for step in 0..req.max_new {
         if req.stop.load(Ordering::Relaxed) {
@@ -492,6 +560,18 @@ fn serve_k0(
             break;
         }
         let next_tok = if let Some(forced) = req.force_tokens.as_ref().and_then(|v| v.get(step)) {
+            // A greedy teacher-forced run scores the forced token under the model's own readout.
+            if !req.pick.sampled() && (*forced as usize) < VOCAB {
+                let row = resident
+                    .read_logits_u16()
+                    .map_err(|e| format!("teacher-forced readout step {step}: {e}"))?;
+                teacher_nll_sum -= crate::logprobs::row_logprobs_u16(&row, &greedy, *forced, 0).logprob;
+                teacher_nll_count += 1;
+                let best = super::runtime::argmax_bf16(row.iter().copied()) as i32;
+                if best != *forced {
+                    forks.push(ForkRecord::of(step, best, *forced, &row)?);
+                }
+            }
             *forced as u32
         } else if let (0, Some(first)) = (step, prefill_first_tok) {
             first
@@ -525,6 +605,9 @@ fn serve_k0(
     let decode_ms = t_decode.elapsed().as_secs_f64() * 1e3;
 
     let mut report = prefill_report(req, prefill_ms, "Direct-SCAL BF16 greedy");
+    report.teacher_nll_sum = teacher_nll_sum;
+    report.teacher_nll_count = teacher_nll_count;
+    report.forks = forks;
     report.generated_tokens = generated;
     report.stopped_by_eos = stopped_by_eos;
     report.stopped_by_cancel = cancelled;
@@ -680,8 +763,9 @@ fn owner_loop(load: Load, init: SyncSender<[u64; 5]>, rx: mpsc::Receiver<Request
         &load.kernels_dir,
         &load.h6,
         &load.spec,
-        load.mode.has_block(),
+        load.mode.has_block() || load.calib.is_some(),
         load.mode.has_drafter(),
+        load.fp8.as_ref(),
         &live,
     )
     .map_err(|e| format!("Muse Glimmer Direct load: {e}"))?;
@@ -717,7 +801,7 @@ fn owner_loop(load: Load, init: SyncSender<[u64; 5]>, rx: mpsc::Receiver<Request
 
     // Publish the same totals that the proxy admitted before opening.
     let mem_report = layout_report(&resident.layout);
-    if !mem_report.matches_plan(serving_bytes_mode(load.mode.has_drafter())) {
+    if !mem_report.matches_plan(serving_bytes_mode(load.mode.has_drafter(), load.fp8.is_some())) {
         resident.close().map_err(|e| e.to_string())?;
         return Err("resident Muse Glimmer memory plan changed during loading".into());
     }
@@ -749,6 +833,21 @@ fn owner_loop(load: Load, init: SyncSender<[u64; 5]>, rx: mpsc::Receiver<Request
                 "prompt + max_new exceeds 1048576 context".into(),
             )));
             continue;
+        }
+        if let Some(cal) = &load.calib {
+            let served = calibrate_request(&mut resident, &req, &embeds, &load.spec, cal, &live);
+            live.end_request_with(if served.is_ok() { "done" } else { "error" });
+            match served {
+                Ok(report) => {
+                    let _ = req.reply.send(Ok(Event::Done(Box::new(report))));
+                    continue;
+                }
+                Err(e) => {
+                    record_failure(&load.teardown, &e);
+                    let _ = req.reply.send(Err(e));
+                    break;
+                }
+            }
         }
         let stops = Stops {
             stop_on_eos: req.stop_on_eos,
@@ -784,7 +883,10 @@ fn owner_loop(load: Load, init: SyncSender<[u64; 5]>, rx: mpsc::Receiver<Request
             )),
         };
         match served {
-            Ok(report) => {
+            Ok(mut report) => {
+                if load.fp8.is_some() {
+                    report.method = report.method.replace("BF16", "FP8-dense");
+                }
                 live.end_request_with(if report.stopped_by_cancel {
                     "cancelled"
                 } else {
@@ -816,25 +918,24 @@ fn owner_loop(load: Load, init: SyncSender<[u64; 5]>, rx: mpsc::Receiver<Request
     Ok(())
 }
 
-fn serving_bytes_mode(draft: bool) -> u64 {
-    let layout = if draft {
-        super::layout::ModelLayout::required_hbm_bytes_draft(true)
-    } else {
-        super::layout::ModelLayout::required_hbm_bytes()
-    };
-    layout + SESSION_BYTES
+fn serving_bytes_mode(draft: bool, fp8: bool) -> u64 {
+    super::layout::ModelLayout::required_hbm_bytes_mode(draft, fp8) + SESSION_BYTES
 }
 
 /// HBM bytes a served Muse Glimmer Direct owner reserves (layout + session headroom)
-/// without a drafter.
+/// without a drafter, with BF16 weights.
 pub fn serving_bytes() -> u64 {
-    serving_bytes_mode(false)
+    serving_bytes_mode(false, false)
 }
 
 /// HBM bytes the owner `cfg` describes reserves: the DFlash2 assistant drafter
-/// adds its weights, context K/V and scratch; a DFusion seed adds nothing.
+/// adds its weights, context K/V and scratch; a DFusion seed adds nothing; FP8 dense
+/// weights halve the projections and add their FP8 activation buffers.
 pub fn serving_bytes_for(cfg: &EngineConfig) -> Reply<u64> {
-    Ok(serving_bytes_mode(mode_of(cfg)?.0.has_drafter()))
+    Ok(serving_bytes_mode(
+        mode_of(cfg)?.0.has_drafter(),
+        matches!(cfg.precision, WeightPrecision::Fp8),
+    ))
 }
 
 /// Load the engine `cfg` describes: plain (`cfg.spec` unset), with the block
@@ -885,6 +986,29 @@ pub(super) fn load_owner(cfg: &EngineConfig, h6: &Path, parent: Option<u32>) -> 
     let (mode, draft_dir) = mode_of(cfg)?;
     let kernels_dir = default_kernels_dir();
     let teardown = cfg.teardown_err.clone().unwrap_or_default();
+    // A missing or foreign activation table fails here, before the card is opened.
+    let fp8 = if spec.fp8_weights {
+        let path = crate::engine::fp8_pack::act_path_of(cfg);
+        let act = crate::engine::fp8_pack::load_act_table(&path, &spec).map_err(|e| {
+            format!("{e} (Direct Muse Glimmer: `gaudium --fp8-calibrate --model <dir> --prompt-file <f> --mg-direct <h6>`)")
+        })?;
+        if cfg.verbose {
+            eprintln!(
+                "[gaudium] precision: FP8 dense projections (one power-of-two scale per matrix), {} activation sites from {}",
+                act.len(),
+                path.display()
+            );
+        }
+        Some(super::runtime::Fp8Files {
+            act,
+            cache: crate::engine::fp8_pack::cache_dir_of(cfg),
+        })
+    } else {
+        None
+    };
+    let calib = cfg
+        .fp8_calibrate
+        .then(|| Arc::new(Mutex::new(ActCalibrator::new())));
     let load = Load {
         model_dir: cfg.model_dir.clone(),
         kernels_dir,
@@ -895,6 +1019,8 @@ pub(super) fn load_owner(cfg: &EngineConfig, h6: &Path, parent: Option<u32>) -> 
         vision: cfg.vision_max_patches > 0,
         parent,
         teardown: teardown.clone(),
+        fp8,
+        calib: calib.clone(),
     };
     crate::signals::register_direct()?;
     let (tx, rx) = mpsc::sync_channel(0);
@@ -926,6 +1052,7 @@ pub(super) fn load_owner(cfg: &EngineConfig, h6: &Path, parent: Option<u32>) -> 
         tx: Some(tx),
         owner: Some(owner),
         teardown,
+        calib,
     })
 }
 
@@ -1115,6 +1242,10 @@ impl GenEngine for Engine {
     fn spec(&self) -> &ModelSpec {
         &self.model
     }
+    fn fp8_calibration(&self) -> Option<std::collections::BTreeMap<String, crate::fp8::ActScale>> {
+        let cal = self.calib.as_ref()?;
+        Some(cal.lock().unwrap_or_else(|e| e.into_inner()).table())
+    }
     fn spec_info(&self) -> Option<crate::engine::qwen3::spec::readout::SpecInfo> {
         self.mode.info()
     }
@@ -1300,15 +1431,37 @@ mod tests {
         assert!(with_draft > plain + (4 << 30), "{with_draft} vs {plain}");
         assert!(with_draft < 96 << 30);
         for draft in [false, true] {
-            let (report, total) = plan_report_for(draft).unwrap();
-            assert_eq!(report.total_bytes(), total);
-            assert_eq!(total, serving_bytes_mode(draft));
-            let [_, _, _, scratch, reserve] = report.totals();
-            assert!(scratch > 0 && reserve >= SESSION_BYTES);
+            for fp8 in [false, true] {
+                let (report, total) = plan_report_for(draft, fp8).unwrap();
+                assert_eq!(report.total_bytes(), total);
+                assert_eq!(total, serving_bytes_mode(draft, fp8));
+                let [_, _, _, scratch, reserve] = report.totals();
+                assert!(scratch > 0 && reserve >= SESSION_BYTES);
+            }
         }
-        let (plain_plan, _) = plan_report_for(false).unwrap();
-        let (draft_plan, _) = plan_report_for(true).unwrap();
+        let (plain_plan, _) = plan_report_for(false, false).unwrap();
+        let (draft_plan, _) = plan_report_for(true, false).unwrap();
         assert!(draft_plan.total_bytes() > plain_plan.total_bytes() + (4 << 30));
+        // FP8 dense projections free about 23 GiB (25 GB) of HBM.
+        let mut c = cfg(1, None);
+        c.precision = WeightPrecision::Fp8;
+        let fp8 = serving_bytes_for(&c).unwrap();
+        assert!(fp8 + (23 << 30) < plain, "{fp8} vs {plain}");
+    }
+
+    #[test]
+    fn fp8_weights_are_refused_where_they_are_not_wired() {
+        let mut c = cfg(1, None);
+        c.precision = WeightPrecision::HybridMoeFp8;
+        assert!(descriptor(&c).is_err());
+        let mut c = cfg(2, None);
+        c.max_ctx = 4096;
+        c.precision = WeightPrecision::Fp8;
+        assert!(descriptor(&c).unwrap_err().contains("1-lane"));
+        let mut c = cfg(1, None);
+        c.precision = WeightPrecision::Fp8;
+        c.fp8_calibrate = true;
+        assert!(descriptor(&c).unwrap_err().contains("calibration"));
     }
 
     #[test]

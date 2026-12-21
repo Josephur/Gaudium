@@ -50,7 +50,7 @@ pub(super) struct SampRt {
 }
 
 /// Device form of a request's sampler settings.
-pub(super) fn dev_params(params: &Qwen3GenParams, vocab: u64) -> DevSampleParams {
+pub(crate) fn dev_params(params: &Qwen3GenParams, vocab: u64) -> DevSampleParams {
     SampleParams {
         temperature: params.temperature,
         top_k: params.top_k,

@@ -69,7 +69,7 @@ const F_BLOCK: u8 = 20;
 const F_FAIL: u8 = 21;
 /// Explicit target-only step. Only a seed chain may receive this answer.
 const F_PLAIN: u8 = 22;
-const VERSION: u64 = u64::from_le_bytes(*b"MGOWNER5");
+const VERSION: u64 = u64::from_le_bytes(*b"MGOWNER6");
 /// Longest per-position acceptance list a report may carry.
 const MAX_ACCEPT_ROWS: usize = 64;
 /// Longest error text a DFusion refusal may carry.
@@ -83,6 +83,25 @@ fn bad(why: &str) -> io::Error {
 struct Link {
     read: BufReader<UnixStream>,
     write: BufWriter<UnixStream>,
+}
+
+impl direct_owner::OwnerLink for Link {
+    fn put_flag(&mut self, on: bool) -> io::Result<()> {
+        self.tag(on as u8)
+    }
+    fn put_path(&mut self, p: &Path) -> io::Result<()> {
+        self.send_path(p)
+    }
+    fn get_flag(&mut self) -> io::Result<bool> {
+        match self.code()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(bad("invalid worker flag")),
+        }
+    }
+    fn get_path(&mut self) -> io::Result<PathBuf> {
+        self.recv_text().map(PathBuf::from)
+    }
 }
 
 impl Link {
@@ -499,7 +518,7 @@ pub(crate) fn start_with_grant(
     let (mem_report, planned_total): (crate::engine::mem_report::MemReport, u64) = if lanes > 1 {
         super::batch::plan_report_batch(lanes as u32, cfg.max_ctx as u32)?
     } else {
-        super::engine::plan_report_for(mode.has_drafter())?
+        super::engine::plan_report_for(mode.has_drafter(), spec.fp8_weights)?
     };
     if !mem_report.matches_plan(planned_total) {
         return Err("Muse Glimmer Direct memory plan does not match its layout total".into());
@@ -549,6 +568,7 @@ pub(crate) fn start_with_grant(
             Some(dir) => proxy.link.send_path(dir)?,
             None => proxy.link.send_text("")?,
         }
+        direct_owner::send_weight_files(&mut proxy.link, cfg, spec.fp8_weights)?;
         proxy.link.flush()?;
         match proxy.link.code()? {
             READY => {
@@ -1122,6 +1142,7 @@ fn serve(link: &mut Link) -> Reply<()> {
             .ok_or_else(|| bad("unknown Muse Glimmer Direct block verifier"))?;
         let draft_dir = link.recv_text()?;
         let mut cfg = EngineConfig::new(model_dir, kernels_dir);
+        direct_owner::recv_weight_files(link, &mut cfg)?;
         cfg.max_ctx = max_ctx;
         cfg.lanes = lanes;
         cfg.vision_max_patches = patches;
@@ -1588,6 +1609,29 @@ mod tests {
     fn pair() -> (Link, Link) {
         let (a, b) = UnixStream::pair().unwrap();
         (Link::new(a).unwrap(), Link::new(b).unwrap())
+    }
+
+    #[test]
+    fn the_worker_loads_the_precision_the_parent_planned() {
+        use crate::engine::fp8_graph::WeightPrecision;
+        let (mut w, mut r) = pair();
+        let mut cfg = EngineConfig::new(PathBuf::from("model"), PathBuf::from("kernels"));
+        cfg.fp8_act = Some(PathBuf::from("elsewhere/scales.txt"));
+        cfg.fp8_cache = Some(PathBuf::from("codes"));
+        cfg.no_cache = true;
+        direct_owner::send_weight_files(&mut w, &cfg, true).unwrap();
+        let plain = EngineConfig::new(PathBuf::from("model"), PathBuf::from("kernels"));
+        direct_owner::send_weight_files(&mut w, &plain, false).unwrap();
+        w.flush().unwrap();
+        let child = || EngineConfig::new(PathBuf::from("model"), PathBuf::from("kernels"));
+        let mut got = child();
+        direct_owner::recv_weight_files(&mut r, &mut got).unwrap();
+        assert!(matches!(got.precision, WeightPrecision::Fp8));
+        assert_eq!((&got.fp8_act, &got.fp8_cache), (&cfg.fp8_act, &cfg.fp8_cache));
+        assert!(got.no_cache && got.cache_dir.is_none());
+        let mut got = child();
+        direct_owner::recv_weight_files(&mut r, &mut got).unwrap();
+        assert!(matches!(got.precision, WeightPrecision::Bf16) && got.fp8_act.is_none());
     }
 
     fn child_host(link: &mut Link) -> LinkHost<'_> {

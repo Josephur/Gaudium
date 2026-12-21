@@ -5,7 +5,7 @@ use super::*;
 use crate::dfusion::stream::{CANDIDATES, SCALES, SCORES};
 use crate::{
     engine::{
-        fp8_graph::WeightPrecision,
+        direct_owner,
         insight::direct::DirectPlan,
         mem_report::MemReport,
         qwen3::{
@@ -178,14 +178,7 @@ impl Client {
         }
         w.path(&self.draft)?;
         w.send(self.max_ctx)?;
-        w.tag(self.fp8 as u8)?;
-        for path in [&cfg.fp8_act, &cfg.fp8_cache, &cfg.cache_dir] {
-            w.tag(path.is_some() as u8)?;
-            if let Some(p) = path {
-                w.path(p)?
-            }
-        }
-        w.tag(cfg.no_cache as u8)?;
+        direct_owner::send_weight_files(w, cfg, self.fp8)?;
         w.tag((cfg.prefix_slots > 0) as u8)?;
         w.tag(self.vision.is_some() as u8)?;
         w.send(cfg.vision_host_budget_bytes)?;
@@ -235,15 +228,7 @@ pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<bool
     if !qwen3::direct_context_supported(cfg.max_ctx) {
         return Err(bad("invalid Direct context"));
     }
-    cfg.precision = if w.flag()? {
-        WeightPrecision::Fp8
-    } else {
-        WeightPrecision::Bf16
-    };
-    for slot in [&mut cfg.fp8_act, &mut cfg.fp8_cache, &mut cfg.cache_dir] {
-        *slot = w.flag()?.then(|| w.recv_path()).transpose()?;
-    }
-    cfg.no_cache = w.flag()?;
+    direct_owner::recv_weight_files(w, cfg)?;
     cfg.prefix_slots = u64::from(w.flag()?);
     let images = w.flag()?;
     cfg.vision_host_budget_bytes = w.recv()?;

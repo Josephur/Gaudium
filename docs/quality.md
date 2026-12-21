@@ -23,6 +23,35 @@ the NLL of the forced tokens, taken from the log-probability readout of each for
 softmax of the whole logits row at temperature 1). The engine exposes no full-vocabulary logits, so the suite has no
 true KL divergence; `nll delta` is the cross-entropy measure in its place.
 
+Muse-Glimmer-1.5-30B runs on its Direct-SCAL engine: pass
+`--config tools/quality/variants.muse-glimmer-direct.json` and a `--gaudium` wrapper that appends
+`--mg-direct <H6>` to `--generate` commands. Its `fp8` variant quantises the attention and MLP
+projections to FP8-143 with one power-of-two scale per matrix (embeddings, `lm_head`, norms and K/V
+stay BF16) and needs the activation table `gaudium --fp8-calibrate --model <dir> --prompt-file <f>
+--mg-direct <H6>` writes to `<model>-gaudium-pc/act_scales_lc.txt`.
+
+## Long context
+
+`--long-needles <lengths>` replaces the three processes above with a retrieval check at a model's
+real context limit. For each length (tokens, or `max`, `max/2`, `max/4` of the checkpoint's
+`max_position_embeddings`; `--max-context` when the engine stops earlier) it builds one fresh
+prompt that fills the context up to the reply reserve (`--reply-tokens`, default 8192), with a
+labelled passkey at 1, 10, 25, 50, 75, 90 and 99 % of the text (`--depths`), and asks for all of
+them at once. So one prefill tests every depth.
+
+The final answer and the reasoning before it are scored apart, label by label: a number that only
+turns up in the reasoning is not a found needle, and a reply cut off by its reserve has no final
+answer. The config's `final_marker` (default `</think>`) is the printed text that starts the final
+answer. The table also holds the actual input tokens, prefill and decode speed, the planned HBM, the
+engine's peak host RSS (mapped checkpoint pages included), and marks a needle inside the model's
+last sliding window with `*`. Every length is its own engine process, and `long-needles.json` under
+`--out` collects the lengths of several calls, so each can be its own card job:
+
+```bash
+tools/quality/quality.py --models <models dir> --kernels <dir> --gaudium <binary> --variants fp8 \
+    --long-needles max/4 --timeout 3600 --out <dir>
+```
+
 ## Bars
 
 A variant fails when its perplexity is more than `ppl_ratio_max` times the reference's, its

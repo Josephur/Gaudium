@@ -55,6 +55,16 @@ if "--force-tokens-file" in a:
     print("[gaudium] teacher-forced NLL: %.6f | PPL: %.6f (%d tokens, top-1 agree: %.2f%%)" % (nll, 2.718281828 ** nll, n, 60.0), file=sys.stderr)
     sys.exit(0)
 files = [val("--prompt-file")] + [a[i + 1] for i, x in enumerate(a) if x == "--also-prompt-file"]
+if "--max-ctx" in a and re.search("labelled passkeys", open(files[0]).read()):
+    text = open(files[0]).read()
+    keys = re.findall(r"the passkey labelled (\w+) is (\d+)", text)
+    if os.environ.get("FAKE_MISS"):
+        keys[2] = (keys[2][0], "7")
+    print("Looking: " + ", ".join(k for _, k in keys) + ("" if os.environ.get("FAKE_CUT") else "</think>" + "\n".join(f"**{l}**: {k}" for l, k in keys)))
+    print("[gaudium] HBM plan by part: 43.59 GiB in 5 buffers", file=sys.stderr)
+    print("[gaudium] prefill: %d tok in 2000.0 ms (500.0 tok/s) | decode: 99 tok in 2.0 ms (50.00 tok/s, 20.00 ms/step) | eos=%s"
+          % (len(text), "false" if os.environ.get("FAKE_CUT") else "true"), file=sys.stderr)
+    sys.exit(0)
 for f in files:
     text = open(f).read()
     m = re.search(r"the passkey is (\d+)", text)
@@ -89,7 +99,7 @@ class QualityTests(unittest.TestCase):
         os.environ.pop("FAKE_MISS", None)
 
     def tearDown(self):
-        for k in ("FAKE_MISS", "FAKE_HANG", "FAKE_HANG_HARD", "FAKE_SHORT", "FAKE_BC_FAIL"):
+        for k in ("FAKE_MISS", "FAKE_CUT", "FAKE_HANG", "FAKE_HANG_HARD", "FAKE_SHORT", "FAKE_BC_FAIL"):
             os.environ.pop(k, None)
         shutil.rmtree(self.tmp)
 
@@ -128,6 +138,44 @@ class QualityTests(unittest.TestCase):
         rc, out = self.run_suite("--config", path)
         self.assertEqual(rc, 1)
         self.assertIn("perplexity of prose.txt+code.rs is", out)
+
+    def run_long(self, *extra):
+        model = os.path.join(self.tmp, load_json(os.path.join(quality.HERE, "variants.json"))["model"])
+        os.makedirs(model, exist_ok=True)
+        with open(os.path.join(model, "config.json"), "w") as f:
+            json.dump({"text_config": {"max_position_embeddings": 400000, "sliding_window": 4096}}, f)
+        rc, out = self.run_suite("--variants", "fp8", "--reply-tokens", "512", *extra)
+        return rc, out, load_json(os.path.join(self.tmp, "out", "long-needles.json"))
+
+    def test_long_needles_fill_the_context_and_score_the_final_answer(self):
+        rc, out, res = self.run_long("--long-needles", "max/4,max")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual([r["context"] for r in res], [100000, 400000])
+        for r in res:
+            # the fake tokenizer has one token per character: the prompt fills the context up to the reserves
+            left = r["context"] - 512 - quality.CTX_RESERVE - r["input_tokens"]
+            self.assertTrue(0 <= left < 500, left)
+            self.assertTrue(all(n["final"] and n["reasoning"] for n in r["needles"]))
+            self.assertEqual(len({n["passkey"] for n in r["needles"]}), 7)
+        self.assertEqual([n["in_last_window"] for n in res[0]["needles"]], [False] * 6 + [True])
+        self.assertIn("| 7/7 | 7/7 |", out)
+        # a second call adds its length to the first one's
+        rc, out, res = self.run_long("--long-needles", "50000", "--depths", "50")
+        self.assertEqual([r["context"] for r in res], [50000, 100000, 400000])
+
+    def test_long_needles_tell_a_miss_from_a_reply_that_was_cut(self):
+        os.environ["FAKE_MISS"] = "1"
+        rc, out, res = self.run_long("--long-needles", "50000")
+        self.assertEqual(rc, 1)
+        self.assertEqual([n["final"] for n in res[0]["needles"]], [True, True, False, True, True, True, True])
+        os.environ.pop("FAKE_MISS")
+        os.environ["FAKE_CUT"] = "1"
+        rc, out, res = self.run_long("--long-needles", "50000")
+        self.assertEqual((rc, len(res)), (1, 1))
+        self.assertFalse(res[0]["finished"] or any(n["final"] for n in res[0]["needles"]))
+        self.assertTrue(all(n["reasoning"] for n in res[0]["needles"]))
+        with self.assertRaises(SystemExit):
+            self.run_long("--long-needles", "400001")
 
     def test_a_timeout_stops_the_engine_with_sigterm_never_sigkill(self):
         os.environ["FAKE_HANG"] = marker = os.path.join(self.tmp, "term")
