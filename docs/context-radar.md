@@ -104,10 +104,12 @@ the hottest in one step, and fell behind the first chunks of the context as the 
   buffer that cannot be placed (one longer than half a window) fails the load with a message. At a 256K
   context the query blocks are 12.6 MiB (verify steps) and 0.8 MiB (single-row steps): four buffers of twice
   that each, about 107 MiB in all, of which 13 MiB were there without the radar.
-- **Summaries.** The context is cut into chunks of 32 to 1024 positions: the smallest size that covers the
-  served context with at most 1024 chunks (32 up to a 32K context, 256 at 256K). Whenever the prefill has
-  synchronised with the card (after its tiles in flight, and after each single tile), and after each decode
-  step, the core sums the keys of every chunk that is complete by then. A summary is one signed
+- **Summaries.** The context is cut into chunks of 32 to 4096 positions: the smallest size that covers the
+  served context of every lane with at most 1024 chunks in all (32 up to a 32K context, 256 at 256K, 1024 at
+  1M; two lanes of 1M take 2048, three or four 4096). In a summary of more than 1024 positions the core
+  decodes every element one bit coarser per doubling, so that its 32-bit sums cannot overflow. Whenever the
+  prefill has synchronised with the card (after its tiles in flight, and after each single tile), and after
+  each decode step, the core sums the keys of every chunk that is complete by then. A summary is one signed
   byte per key element with one exponent per kv head; the summary buffer (about 1 MiB at 256K) is in the
   memory plan. Summaries are kept from one request to the next for the chunks whose tokens are unchanged and
   lie before the first image; every request, also one that asks for no readout, tells the core where the new
@@ -119,8 +121,15 @@ the hottest in one step, and fell behind the first chunks of the context as the 
   the core finished reading it: the engine numbers every launch before it submits it, and a launch cannot run
   before it is made. (What the engine has collected would prove nothing: a step queued behind another starts
   when that one ends on the card.)
-- **K/V element types.** BF16 keys and queries, and FP8 (`--kv-cache fp8`): the engine hands the core the value
-  of each FP8 code. Another type is refused at load.
+- **K/V element types.** BF16 keys and queries; FP8 (`--kv-cache fp8`): the engine hands the core the value
+  of each FP8 code; and packed 8-bit rows (`--kv-cache int8`): signed codes and one BF16 step per row. The
+  core multiplies each code with its row's step, which it reads from the steps' own buffer, and the engine
+  hands it the place of each channel, because a packed row keeps its channels in another order than the
+  queries. Another type is refused at load.
+- **The firmware image.** Chunks of more than 1024 positions and packed rows need an image built from this
+  tree: an image says what it can do in word `caps` of its control block. With an older one those two loads
+  go without the radar, or are refused (below), with a message that says which image is missing. Every other
+  load works with either.
 - **Lanes.** With `--parallel` above 1 the summary table is split evenly between the lanes: lane `j` owns
   chunks `j*per .. (j+1)*per` (`rd_lane_chunk` in `verified/insight_taps.bend`), the chunk size is chosen so
   that one lane's context fits in its share, and a lane's scores are read only from its own chunks. A lane's
@@ -132,9 +141,9 @@ the hottest in one step, and fell behind the first chunks of the context as the 
   (`s<j>_L<l>_qb`; on Inkling 2 `s<j>_A<a>_qb`); a lane's report names only its slot's rows. Every launch of the lanes takes the next of
   the four buffers in turn (`it_turn_slot`), so no four launches in a row write one, whichever lanes they
   serve.
-  The firmware is unchanged: a score request names how many chunks to score from the table's start, so a
-  lane's request scores the lanes before it too and the host keeps its own slice (a first-chunk argument
-  for the score request would save that work; not built).
+  The firmware knows nothing of lanes: a score request names how many chunks to score from the table's
+  start, so a lane's request scores the lanes before it too and the host keeps its own slice (a first-chunk
+  argument for the score request would save that work; not built).
 - **Where it runs.** Every engine whose step taps are described for the shared tap layer
   (`src/engine/insight/`): the Qwen3 engine (Qwen3 and Qwen3.5, dense and MoE), the Qwen4-MoE engine, the
   Gemma 4 engine and the Inkling 2 engine (below). No family is pending today (a new one is described or
@@ -323,11 +332,17 @@ On narrow screens the sidebar starts closed and opens below the toolbar.
 
 ## What it costs
 
-One NIC core (ARC 45). Measured on the card (`gaudium --nic-selftest`, 27B shapes): a summary of 256
-positions takes 7.3 ms with BF16 keys and 4.0 ms with FP8 keys; the scores of 1024 chunks take 12 to 15 ms per
-step, of 208 chunks about 3 ms. A decode step at 256K takes about 53 ms, so one core keeps up with one score
-set per step. More cores are not needed for the scores: the work per step is bounded by the chunk count, which
-the chunk size keeps at 1024.
+One NIC core (ARC 45). Measured on the card (`gaudium --nic-selftest`, 27B shapes: 4 heads of 256 channels):
+
+| Keys | Summary of 256 positions | Largest summary measured |
+|---|---|---|
+| BF16 | 7.3 ms | 59.0 ms for 2048 positions |
+| FP8 (one byte per element) | 4.0 ms | 64.0 ms for 4096 positions |
+| packed 8-bit rows (`--kv-cache int8`) | 3.3 ms | 52.1 ms for 4096 positions |
+
+The scores of 1024 chunks take 12 to 15 ms per step whatever the keys' form, of 208 chunks about 3 ms. A decode
+step of the 27B at 256K takes about 53 ms, so one core keeps up with one score set per step. More cores are not
+needed for the scores: the work per step is bounded by the chunk count, which the chunk size keeps at 1024.
 
 **A new long prompt is summarised after it is prefilled, and that takes a while.** The prefill runs most of
 its tiles in flight and tells the host only at the end that their keys are written, so the core starts on a

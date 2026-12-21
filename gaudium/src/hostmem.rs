@@ -95,6 +95,18 @@ impl AnonMap {
         Self::map_aligned(bytes, HUGE_PAGE, MADV_HUGEPAGE, leave)
     }
 
+    /// Maps room for `bytes` that are written once and read back later (a segment of the
+    /// host-RAM store), of [`Self::mapped_len`] bytes in ordinary pages.
+    ///
+    /// Huge pages are not asked for: a host that has read a checkpoint from disk has no free
+    /// ones left, and the kernel then moves memory around for each, inside the copy that writes
+    /// it. Measured on a Gaudi 2 host in that state: 0.24 GiB/s into huge pages, 3.7 into
+    /// ordinary ones with two threads and 9.3 with six, and both are read back at one rate.
+    pub fn stored(bytes: u64, leave: &mut Admitted) -> Result<Self, String> {
+        let page = Self::base_mapped_len(1).ok_or("invalid base page size")?;
+        Self::map_aligned(Self::mapped_len(bytes), page, MADV_NOHUGEPAGE, leave)
+    }
+
     /// Bytes charged for a sparse-access table, rounded to ordinary pages.
     pub(crate) fn base_mapped_len(bytes: u64) -> Option<u64> {
         // SAFETY: getpagesize has no arguments or side effects.
@@ -712,6 +724,20 @@ mod tests {
         m.as_mut_slice()[n - 1] = 7;
         m.as_mut_slice()[0] = 9;
         assert_eq!((m.as_slice()[0], m.as_slice()[n - 1]), (9, 7));
+    }
+
+    #[test]
+    fn stored_data_is_charged_like_a_mapping_and_lies_in_ordinary_pages() {
+        let bytes = 3 * 1024 * 1024;
+        let mut leave = Admitted::ask(AnonMap::mapped_len(bytes), u64::MAX).unwrap();
+        let mut m = AnonMap::stored(bytes, &mut leave).unwrap();
+        assert_eq!((leave.left(), m.len() as u64), (0, AnonMap::mapped_len(bytes)));
+        assert!(m.as_slice().iter().all(|&b| b == 0));
+        let n = m.len();
+        m.as_mut_slice()[n - 1] = 7;
+        assert_eq!(m.as_slice()[n - 1], 7);
+        // a leave that does not cover it maps nothing
+        assert!(AnonMap::stored(1, &mut leave).is_err());
     }
 
     /// What mapping, writing and unmapping segments costs on this machine (`cargo test --release

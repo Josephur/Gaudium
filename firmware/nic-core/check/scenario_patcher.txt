@@ -15,6 +15,7 @@ mem 0xf4a0a2a0 0
 ## boot and the start acknowledgement
 boot
 expectblk 0x04 1
+expectblk 0xe8 3
 expectblk 0x20 5
 expectblk 0x74 1
 expectmem 0xf4a0a2a0 1

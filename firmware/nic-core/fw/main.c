@@ -122,6 +122,13 @@ static u32 win_restore(u32 w)
     return NICFW_OK;
 }
 
+/* Does a run of `len` bytes at an address with low word `lo` lie inside one window? */
+static inline u32 one_window(u32 lo, u32 len)
+{
+    if (len == 0 || len > NICFW_WIN_SPAN) return 0;
+    return (lo & (NICFW_WIN_SPAN - 1u)) <= NICFW_WIN_SPAN - len;
+}
+
 /* Point window w at `len` bytes of process memory at device address hi:lo. Refuses an address
  * outside the range the runtime hands out for HBM, an odd address, an empty buffer and one that
  * crosses the window's end. On success the buffer is at win_core(w) .. + len. */
@@ -130,8 +137,7 @@ static u32 win_set(u32 w, u32 lo, u32 hi, u32 len)
     u32 base = lo & (NICFW_WIN_SPAN - 1u), lsb = lo >> 28;
 
     if ((hi & NICFW_WIN_MSB_MASK) != NICFW_WIN_MSB_BITS) return NICFW_REFUSED_ARG;
-    if ((lo & 1u) || len == 0 || len > NICFW_WIN_SPAN) return NICFW_REFUSED_ARG;
-    if (base > NICFW_WIN_SPAN - len) return NICFW_REFUSED_ARG;
+    if ((lo & 1u) || !one_window(lo, len)) return NICFW_REFUSED_ARG;
     if (PB->win_state[w] == NICFW_WIN_ST_MISMATCH) return NICFW_REFUSED_STATE;
     dc_flush_inval();
     win_write(w, hi, lsb, 0);
@@ -198,6 +204,21 @@ static inline i32 round_shift(i32 v, u32 ex, i32 limit)
     return v;
 }
 
+/* sign-extending loads in their 32-bit encodings (the checks zero-extend the 16-bit ones) */
+static inline i32 ld_s16(const i16 *p)
+{
+    i32 v;
+    __asm__("ldh.x %0, [%1]" : "=r"(v) : "r"(p), "m"(*p));
+    return v;
+}
+
+static inline i32 ld_s8(const i8 *p)
+{
+    i32 v;
+    __asm__("ldb.x %0, [%1]" : "=r"(v) : "r"(p), "m"(*p));
+    return v;
+}
+
 /* ---------------------------------------------------------------------------------------------
  * radar: one summary (the sum of the keys of a run of positions, per kv head) per chunk of the
  * context, and the product of a step's summed queries with every summary
@@ -207,21 +228,27 @@ static inline i32 round_shift(i32 v, u32 ex, i32 limit)
 #define R_LUT        ((i32 *)(WORK + 0x1800))            /* value of each one-byte code */
 #define R_EXPS       ((u8 *)(WORK + 0x1c00))             /* chunk_cap * EXP_PAD: exponent of each head's summary; 0xff = no summary */
 #define R_CFG        ((u32 *)(WORK + 0x3c00))
+#define R_STEPS      ((i16 *)(WORK + 0x4000))            /* steps of the packed rows being summed, as integers */
+#define R_STEP_ROWS  2048u                               /* rows of them fetched at a time */
 #define RC_NKV       0
 #define RC_DH        1
 #define RC_ELEM      2
 #define RC_CAP       3
-#define RC_KBASE     4
+#define RC_KBASE     4                                   /* with the coarser decoding of long summaries in it */
 #define RC_GQ        5
 #define RC_ROWBYTES  6
+#define RC_POS       7
 #define RC_HX        8                                   /* nkv signed words */
 #define RC_QEX       16                                  /* nkv words, scratch of a score */
+#define RC_COARSE    24                                  /* bits the elements are decoded coarser */
+#define RC_PACKED    25
 #define R_EX_NONE    0xffu
 
 static u32 radar_config(void)
 {
     u32 nkv = PARAM[NICFW_RC_NKV], dh = PARAM[NICFW_RC_DH], elem = PARAM[NICFW_RC_ELEM_BYTES];
     u32 cap = PARAM[NICFW_RC_CHUNK_CAP], gq = PARAM[NICFW_RC_GQ], bytes = PARAM[NICFW_RC_SUM_BYTES];
+    u32 pos = PARAM[NICFW_RC_CHUNK_POS], packed = PARAM[NICFW_RC_PACKED], coarse = 0, group;
     u32 row_bytes, i, st;
 
     PB->configured = 0;
@@ -232,6 +259,12 @@ static u32 radar_config(void)
     row_bytes = MUL(nkv, dh) + NICFW_EXP_PAD;
     if (bytes / row_bytes < cap) return NICFW_REFUSED_ARG;    /* cap rows must fit the buffer */
     if (PARAM[NICFW_RC_K_BASE] > 255u) return NICFW_REFUSED_ARG;
+    if (pos == 0) pos = NICFW_DEF_CHUNK_POS;
+    if (pos > NICFW_MAX_CHUNK_POS || packed > 1u) return NICFW_REFUSED_ARG;
+    while (((u32)NICFW_DEF_CHUNK_POS << coarse) < pos) coarse++;
+    group = dh;                                               /* the channels one table of places covers */
+    if (group > 256u) group = 256u;
+    if (packed && (elem != 2u || (dh > 256u && (dh & 255u)))) return NICFW_REFUSED_ARG;
     for (i = 0; i < nkv; i++) {
         i32 hx = (i32)PARAM[NICFW_RC_HX + i];
         if (hx > 64 || hx < -64) return NICFW_REFUSED_ARG;
@@ -240,12 +273,15 @@ static u32 radar_config(void)
     for (i = 0; i < 256; i++) {
         i32 v = (i32)PARAM[NICFW_RC_LUT + i];
         if (v >= (1 << 20) || v <= -(1 << 20)) return NICFW_REFUSED_ARG;
+        if (!packed) v = round_shift(v, coarse, (1 << 20) - 1);
+        else if (i < group && (u32)v >= group) return NICFW_REFUSED_ARG;
         R_LUT[i] = v;
     }
     st = win_set(1, PARAM[NICFW_RC_SUM_LO], PARAM[NICFW_RC_SUM_HI], MUL(cap, row_bytes));
     if (st != NICFW_OK) return st;
     R_CFG[RC_NKV] = nkv; R_CFG[RC_DH] = dh; R_CFG[RC_ELEM] = elem; R_CFG[RC_CAP] = cap;
-    R_CFG[RC_KBASE] = PARAM[NICFW_RC_K_BASE]; R_CFG[RC_GQ] = gq; R_CFG[RC_ROWBYTES] = row_bytes;
+    R_CFG[RC_KBASE] = PARAM[NICFW_RC_K_BASE] + coarse; R_CFG[RC_GQ] = gq; R_CFG[RC_ROWBYTES] = row_bytes;
+    R_CFG[RC_POS] = pos; R_CFG[RC_COARSE] = coarse; R_CFG[RC_PACKED] = packed;
     for (i = 0; i < cap * NICFW_EXP_PAD; i++) R_EXPS[i] = R_EX_NONE;
     PB->saturated = 0;
     PB->configured = 1;
@@ -253,14 +289,15 @@ static u32 radar_config(void)
 }
 
 /* add `n` elements at `p` to the sums of one head, starting at channel `ch` and wrapping at dh */
-static void radar_add(const u8 *p, u32 n, i32 *acc, u32 ch, u32 dh, u32 elem, i32 kbase, u32 *sat)
+static void radar_add(const u8 *p, u32 n, i32 *acc, u32 ch, u32 dh, u32 elem, u32 *sat)
 {
+    i32 kbase = (i32)R_CFG[RC_KBASE], maxk = NICFW_ACC_MAX_SHIFT - (i32)R_CFG[RC_COARSE];
     u32 i;
 
     if (elem == 2u) {
         const u16 *q = (const u16 *)p;
         for (i = 0; i < n; i++) {
-            acc[ch] += dec16(q[i], kbase, NICFW_ACC_MAX_SHIFT, sat);
+            acc[ch] += dec16(q[i], kbase, maxk, sat);
             ch++;
             if (ch == dh) ch = 0;
         }
@@ -273,29 +310,77 @@ static void radar_add(const u8 *p, u32 n, i32 *acc, u32 ch, u32 dh, u32 elem, i3
     }
 }
 
+/* The same for a piece `pp` of packed rows: `n` codes from byte `b` of a row on, each row's times the
+ * row's step. The steps lie apart from the codes and one window is read through, so the steps of up to
+ * R_STEP_ROWS rows are fetched first. */
+static u32 radar_add_packed(volatile u32 *pp, i32 *acc, u32 dh, u32 *sat)
+{
+    i32 base = (i32)R_CFG[RC_KBASE], maxk = NICFW_STEP_MAX_SHIFT - (i32)R_CFG[RC_COARSE];
+    u32 lo = pp[0], hi = pp[1], n = pp[2], b = pp[4], slo = pp[5], shi = pp[6];
+    u32 rows = (b + n + dh - 1u) / dh, m, r, i, k, run, st;
+
+    if (!one_window(lo, n) || !one_window(slo, rows * 2u)) return NICFW_REFUSED_ARG;
+    for (; rows > 0; rows -= m) {
+        const u16 *s;
+        const i8 *p;
+
+        m = rows;
+        if (m > R_STEP_ROWS) m = R_STEP_ROWS;
+        st = win_set(0, slo, shi, m * 2u);
+        if (st != NICFW_OK) return st;
+        s = (const u16 *)win_core(0);
+        for (r = 0; r < m; r++) R_STEPS[r] = (i16)dec16(s[r], base, maxk, sat);
+        run = MUL(m, dh) - b;
+        if (run > n) run = n;
+        st = win_set(0, lo, hi, run);
+        if (st != NICFW_OK) return st;
+        p = (const i8 *)win_core(0);
+        for (r = 0; r < m; r++) {
+            i32 step = ld_s16(R_STEPS + r);
+            i32 *a = acc + b;
+            k = dh - b;
+            if (k > n) k = n;
+            for (i = 0; i < k; i++) a[i] += mul32(ld_s8(p + i), step);
+            p += k;
+            n -= k;
+            b = 0;
+        }
+        lo += run;
+        slo += m * 2u;
+    }
+    return NICFW_OK;
+}
+
 static u32 radar_chunk(u32 chunk, u32 pieces, u32 *extra)
 {
     u32 nkv = R_CFG[RC_NKV], dh = R_CFG[RC_DH], elem = R_CFG[RC_ELEM], row_bytes = R_CFG[RC_ROWBYTES];
-    u32 i, g, st, sat = 0, count[NICFW_MAX_KV_HEADS];
+    u32 packed = R_CFG[RC_PACKED], words = packed ? NICFW_RP_WORDS_PACKED : NICFW_RP_WORDS;
+    u32 i, g, st, sat = 0, most, count[NICFW_MAX_KV_HEADS];
     i8 *row;
 
     if (!PB->configured) return NICFW_REFUSED_STATE;
     if (chunk >= R_CFG[RC_CAP] || pieces == 0 || pieces > NICFW_MAX_PIECES) return NICFW_REFUSED_ARG;
+    most = MUL(R_CFG[RC_POS], dh);
     for (g = 0; g < NICFW_MAX_KV_HEADS; g++) count[g] = 0;
     for (i = 0; i < pieces; i++) {
-        volatile u32 *pp = PARAM + i * NICFW_RP_WORDS;
+        volatile u32 *pp = PARAM + MUL(i, words);
         u32 n = pp[2], head = pp[3], ch = pp[4];
-        if (head >= nkv || ch >= dh || n == 0 || n > NICFW_MAX_CHUNK_POS * dh) return NICFW_REFUSED_ARG;
+        if (head >= nkv || ch >= dh || n == 0 || n > most) return NICFW_REFUSED_ARG;
         count[head] += n;
-        if (count[head] > NICFW_MAX_CHUNK_POS * dh) return NICFW_REFUSED_ARG;
+        if (count[head] > most) return NICFW_REFUSED_ARG;
     }
     for (i = 0; i < MUL(nkv, dh); i++) R_ACC[i] = 0;
     for (i = 0; i < pieces; i++) {
-        volatile u32 *pp = PARAM + i * NICFW_RP_WORDS;
+        volatile u32 *pp = PARAM + MUL(i, words);
         u32 n = pp[2], head = pp[3], ch = pp[4];
+        if (packed) {
+            st = radar_add_packed(pp, R_ACC + MUL(head, dh), dh, &sat);
+            if (st != NICFW_OK) return st;
+            continue;
+        }
         st = win_set(0, pp[0], pp[1], MUL(n, elem));
         if (st != NICFW_OK) return st;
-        radar_add((const u8 *)win_core(0), n, R_ACC + MUL(head, dh), ch, dh, elem, (i32)R_CFG[RC_KBASE], &sat);
+        radar_add((const u8 *)win_core(0), n, R_ACC + MUL(head, dh), ch, dh, elem, &sat);
     }
     /* each head's sums as signed bytes with one exponent per head */
     row = (i8 *)(win_core(1) + MUL(chunk, row_bytes));
@@ -319,21 +404,6 @@ static u32 radar_chunk(u32 chunk, u32 pieces, u32 *extra)
     return NICFW_OK;
 }
 
-/* sign-extending loads in their 32-bit encodings (the checks zero-extend the 16-bit ones) */
-static inline i32 ld_s16(const i16 *p)
-{
-    i32 v;
-    __asm__("ldh.x %0, [%1]" : "=r"(v) : "r"(p), "m"(*p));
-    return v;
-}
-
-static inline i32 ld_s8(const i8 *p)
-{
-    i32 v;
-    __asm__("ldb.x %0, [%1]" : "=r"(v) : "r"(p), "m"(*p));
-    return v;
-}
-
 static i32 dot_s16_s8(const i16 *x, const i8 *w, u32 n)
 {
     i32 acc = 0;
@@ -346,7 +416,7 @@ static i32 dot_s16_s8(const i16 *x, const i8 *w, u32 n)
 static u32 radar_score(u32 chunks, u32 rows, u32 trows, u32 *extra)
 {
     u32 nkv = R_CFG[RC_NKV], dh = R_CFG[RC_DH], elem = R_CFG[RC_ELEM], gq = R_CFG[RC_GQ];
-    u32 row_bytes = R_CFG[RC_ROWBYTES], i, g, hl, r, c, st, sat = 0;
+    u32 row_bytes = R_CFG[RC_ROWBYTES], packed = R_CFG[RC_PACKED], i, g, hl, r, c, st, sat = 0;
     i32 gmax = -0x7fffffff;
     const u8 *qb;
     const i8 *sum;
@@ -365,7 +435,7 @@ static u32 radar_score(u32 chunks, u32 rows, u32 trows, u32 *extra)
         for (hl = 0; hl < gq; hl++)
             for (r = 0; r < rows; r++) {
                 u32 qrow = MUL(MUL(g, gq) + hl, trows) + PARAM[NICFW_RS_ROWS + r];
-                radar_add(qb + MUL(MUL(qrow, dh), elem), dh, R_ACC + MUL(g, dh), 0, dh, elem, (i32)R_CFG[RC_KBASE], &sat);
+                radar_add(qb + MUL(MUL(qrow, dh), elem), dh, R_ACC + MUL(g, dh), 0, dh, elem, &sat);
             }
     for (g = 0; g < nkv; g++) {
         i32 *a = R_ACC + MUL(g, dh);
@@ -377,7 +447,11 @@ static u32 radar_score(u32 chunks, u32 rows, u32 trows, u32 *extra)
             if ((u32)v > mag) { mag = (u32)v; KEEP(mag); }
         }
         ex = drop_bits(mag, 11);
-        for (i = 0; i < dh; i++) out[i] = (i16)round_shift(a[i], ex, NICFW_X_LIMIT);
+        /* in the order the summaries have their channels in */
+        for (i = 0; i < dh; i++) {
+            u32 at = packed ? (i & ~255u) + (u32)R_LUT[i & 255u] : i;
+            out[at] = (i16)round_shift(a[i], ex, NICFW_X_LIMIT);
+        }
         R_CFG[RC_QEX + g] = ex;
     }
     /* the common exponent of this answer: the largest of any term */
@@ -1108,6 +1182,7 @@ int main(void)
     PB->win_state[0] = NICFW_WIN_ST_ORIG; PB->win_state[1] = NICFW_WIN_ST_ORIG;
     PB->win_len[0] = 0; PB->win_len[1] = 0; PB->win_sets = 0;
     runtime_handshake();
+    PB->caps = NICFW_CAPS;
     PB->state = NICFW_ST_RUN;
     PB->magic = NICFW_MAGIC;                 /* last: the block is valid from here on */
 

@@ -16,7 +16,7 @@ pub(crate) use source::{Step, TapSource, Taps};
 
 use super::{
     fw, kv_cache, options, probes as probe_files, selftest, v, Cores, ProbeAsk, ProbeSet,
-    ProbeSetup, RadarGeometry, RadarPick, RadarSetup, RadarShape, TapModel,
+    ProbeSetup, RadarGeometry, RadarPick, RadarSetup, TapModel,
 };
 use crate::nic::{
     cores::DirectLink,
@@ -94,7 +94,7 @@ impl Layout {
         probes: Option<(u64, u64)>,
     ) -> Result<Self, String> {
         let (summary, query_row) = if let Some(pick) = radar {
-            super::radar_reads(model)?;
+            super::radar_reads(model, 0)?;
             let row = v::rd_row_bytes(model.nkv, model.dh, fw::EXP_PAD);
             (
                 pick.cap() * row,
@@ -171,8 +171,10 @@ impl DirectPlan {
             Some(path) if probe_files::pending(path) => ProbeAsk::Calibrate,
             file => ProbeAsk::File(file),
         };
+        // the radar of every image this backend accepts: no long summaries, no packed keys
+        let cores = Cores { radar_caps: 0, ..Cores::all() };
         let (radar, probes, unit) =
-            match super::want_for(&model, max_ctx, lanes, Cores::all(), ask, None)? {
+            match super::want_for(&model, max_ctx, lanes, cores, ask, None)? {
                 Some(w) => (w.radar, w.probes, w.calibrate),
                 None if o.observatory => (None, None, None),
                 None => return Ok(None),
@@ -243,7 +245,7 @@ impl DirectPlan {
         observe: bool,
     ) -> Result<Self, String> {
         let radar = radar
-            .then(|| super::radar_shape(&model, max_ctx, 1))
+            .then(|| super::radar_shape(&model, max_ctx, 1, 0))
             .transpose()?;
         let calibration = hidden.then(|| Calibration {
             unit: super::calibration_unit(model.units),
@@ -388,13 +390,13 @@ impl DirectPlan {
             let geo = RadarGeometry {
                 layer: pick.unit,
                 setup: RadarSetup {
-                    shape: radar_shape(&self.model),
+                    shape: super::core_shape(&self.model, pick.chunk_tokens),
                     cap: pick.cap(),
                     sum_addr: window.address(),
                 },
                 chunk_tokens: pick.chunk_tokens,
                 kv_chunk: self.model.kv_chunk,
-                kcaches: keys.iter().map(|(_, s)| (s.address(), s.bytes())).collect(),
+                kcaches: keys.iter().map(|(_, s)| (s.address(), s.bytes()).into()).collect(),
             };
             let mut link = DirectLink::open(fd, fw::ARC_RADAR, fw::ROLE_RADAR)?;
             geo.setup.configure(&mut link.0)?;
@@ -439,22 +441,6 @@ impl DirectPlan {
             bytes: self.layout.bytes - self.layout.staging,
         });
         Ok(active)
-    }
-}
-
-fn radar_shape(m: &TapModel) -> RadarShape {
-    RadarShape {
-        nkv: m.nkv as usize,
-        dh: m.dh as usize,
-        elem: kv_cache::elem_bytes(m.kv_dtype) as usize,
-        gq: m.gq as usize,
-        k_base: 122,
-        hx: vec![0; m.nkv as usize],
-        lut: if v::kv_uses_fp8_qk(m.kv_dtype) {
-            selftest::fp8_lut()
-        } else {
-            vec![0; 256]
-        },
     }
 }
 

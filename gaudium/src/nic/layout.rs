@@ -7,6 +7,12 @@ pub const BLOCK_OFF: u64 = 0x600;
 pub const MAGIC: u32 = 0x4349_4E47;
 /// Interface version: the engine refuses an image with another.
 pub const VERSION: u32 = 1;
+/// What an image does beyond the first one of its interface version (`block::CAPS`, zero in an
+/// older image). Each bit is a request parameter that an older image does not read.
+pub const CAP_RADAR_WIDE: u32 = 1;
+pub const CAP_RADAR_PACKED: u32 = 2;
+/// The capabilities of the image in this tree.
+pub const CAPS: u32 = 3;
 
 pub const ST_RUN: u32 = 2;
 pub const ST_FAULT: u32 = 0xFA17;
@@ -74,7 +80,8 @@ pub const MAX_KV_HEADS: u64 = 8;
 pub const MAX_ROW_ELEMS: u64 = 1024;
 pub const MAX_CHUNKS: u64 = 1024;
 pub const MAX_PIECES: u64 = 16;
-pub const MAX_CHUNK_POS: u64 = 1024;
+pub const MAX_CHUNK_POS: u64 = 4096;
+pub const DEF_CHUNK_POS: u64 = 1024;
 pub const MAX_GQ: u64 = 16;
 pub const MAX_ROWS: u64 = 32;
 pub const MAX_STEP_ROWS: u64 = 64;
@@ -87,6 +94,7 @@ pub const MAX_STEER_READS: u64 = 4;
 pub const MAX_STEER_LANES: u64 = 16;
 
 pub const ACC_MAX_SHIFT: i32 = 12;
+pub const STEP_MAX_SHIFT: i32 = 5;
 pub const X_MAX_SHIFT: i32 = 3;
 pub const X_LIMIT: i32 = 2047;
 pub const S8_LIMIT: i32 = 127;
@@ -100,9 +108,12 @@ pub const RC_ELEM_BYTES: usize = 5;
 pub const RC_CHUNK_CAP: usize = 6;
 pub const RC_K_BASE: usize = 7;
 pub const RC_GQ: usize = 8;
+pub const RC_CHUNK_POS: usize = 9;
+pub const RC_PACKED: usize = 10;
 pub const RC_HX: usize = 16;
 pub const RC_LUT: usize = 32;
 pub const RP_WORDS: usize = 5;
+pub const RP_WORDS_PACKED: usize = 7;
 pub const RS_Q_LO: usize = 0;
 pub const RS_Q_HI: usize = 1;
 pub const RS_ROWS: usize = 2;
@@ -234,6 +245,7 @@ pub mod block {
     pub const FR_PASSES: u64 = 0xd8;
     pub const FR_ACTIVE: u64 = 0xdc;
     pub const FR_RESETTING: u64 = 0xe0;
+    pub const CAPS: u64 = 0xe8;
 }
 
 /// The image file: an 11-word header, the data-memory image, the code image.
@@ -277,6 +289,9 @@ mod tests {
             ("NICFW_BLOCK_OFF", BLOCK_OFF),
             ("NICFW_MAGIC", MAGIC as u64),
             ("NICFW_VERSION", VERSION as u64),
+            ("NICFW_CAP_RADAR_WIDE", CAP_RADAR_WIDE as u64),
+            ("NICFW_CAP_RADAR_PACKED", CAP_RADAR_PACKED as u64),
+            ("NICFW_CAPS", CAPS as u64),
             ("NICFW_ST_RUN", ST_RUN as u64),
             ("NICFW_ST_FAULT", ST_FAULT as u64),
             ("NICFW_ARC_RADAR", ARC_RADAR as u64),
@@ -422,6 +437,7 @@ mod tests {
             ("NICFW_MAX_CHUNKS", MAX_CHUNKS),
             ("NICFW_MAX_PIECES", MAX_PIECES),
             ("NICFW_MAX_CHUNK_POS", MAX_CHUNK_POS),
+            ("NICFW_DEF_CHUNK_POS", DEF_CHUNK_POS),
             ("NICFW_MAX_GQ", MAX_GQ),
             ("NICFW_MAX_ROWS", MAX_ROWS),
             ("NICFW_MAX_STEP_ROWS", MAX_STEP_ROWS),
@@ -429,6 +445,7 @@ mod tests {
             ("NICFW_MAX_HIDDEN", MAX_HIDDEN),
             ("NICFW_EXP_PAD", EXP_PAD),
             ("NICFW_ACC_MAX_SHIFT", ACC_MAX_SHIFT as u64),
+            ("NICFW_STEP_MAX_SHIFT", STEP_MAX_SHIFT as u64),
             ("NICFW_X_MAX_SHIFT", X_MAX_SHIFT as u64),
             ("NICFW_X_LIMIT", X_LIMIT as u64),
             ("NICFW_S8_LIMIT", S8_LIMIT as u64),
@@ -441,9 +458,12 @@ mod tests {
             ("NICFW_RC_CHUNK_CAP", RC_CHUNK_CAP as u64),
             ("NICFW_RC_K_BASE", RC_K_BASE as u64),
             ("NICFW_RC_GQ", RC_GQ as u64),
+            ("NICFW_RC_CHUNK_POS", RC_CHUNK_POS as u64),
+            ("NICFW_RC_PACKED", RC_PACKED as u64),
             ("NICFW_RC_HX", RC_HX as u64),
             ("NICFW_RC_LUT", RC_LUT as u64),
             ("NICFW_RP_WORDS", RP_WORDS as u64),
+            ("NICFW_RP_WORDS_PACKED", RP_WORDS_PACKED as u64),
             ("NICFW_RS_Q_LO", RS_Q_LO as u64),
             ("NICFW_RS_Q_HI", RS_Q_HI as u64),
             ("NICFW_RS_ROWS", RS_ROWS as u64),
@@ -506,6 +526,7 @@ mod tests {
             ("fr_passes", block::FR_PASSES),
             ("fr_active", block::FR_ACTIVE),
             ("fr_resetting", block::FR_RESETTING),
+            ("caps", block::CAPS),
         ] {
             assert_eq!(off(field), mine, "{field}");
         }
@@ -513,7 +534,7 @@ mod tests {
 
     #[test]
     fn areas_do_not_overlap() {
-        assert!(BLOCK_OFF + 0xe8 <= 0x800, "the control block ends before the stack");
+        assert!(BLOCK_OFF + block::CAPS + 4 <= 0x800, "the control block ends before the stack");
         // the recorder's records, after its read header, fit the result area
         assert!(FR_RES_HEAD as u64 + FR_READ_MAX * FR_REC_WORDS as u64 <= RESULT_WORDS);
         assert!(FRR_BUCKET0 + FR_BUCKETS <= FR_REC_WORDS);
@@ -522,6 +543,8 @@ mod tests {
         assert!(RESULT_OFF + 4 * RESULT_WORDS <= DCCM_BYTES);
         assert!(RC_LUT + 256 <= PARAM_WORDS as usize);
         assert!(MAX_PIECES as usize * RP_WORDS <= PARAM_WORDS as usize);
+        assert!(MAX_PIECES as usize * RP_WORDS_PACKED <= PARAM_WORDS as usize);
+        assert!(RC_PACKED < RC_HX && RC_HX + MAX_KV_HEADS as usize <= RC_LUT);
         assert!(WS_ROWS + MAX_ROWS as usize <= PARAM_WORDS as usize);
         assert!(WR_BITS < RESULT_WORDS as usize);
         // the patcher: a step's addresses end where its rows start, both fit the parameters; the

@@ -70,14 +70,16 @@ needs the community ARCv2 language module; QEMU needs an ARC system
 emulator (the one in the Zephyr SDK host tools was used, `-M arc-sim -cpu archs`).
 
 A scenario presets registers and memory, boots the image, sends mailbox requests and states what every
-answer and every result word must be: summaries with one-byte and two-byte elements, a chunk in two pieces
-with a channel wrap, scores with a chunk that has no summary, probe products with saturating and vanishing
-inputs, the watchdog's counts of NaNs and infinities in either half of a word and in an odd last element, the
-patcher's products and sums of squares, every step of its dose rule (fire, ramp, hold, release, manual, off,
-a request's start), a prompt reading on either side of its threshold, every word of its control table after each update, and
-the observer's matched route slots, missing or mismatched projections, BF16 magnitudes, both single-row banks and
-every refusal (wrong role, no configuration, each argument out of range, an address outside the
-process's device memory, an odd address, a buffer across a window's end). The expected values come from
+answer and every result word must be: summaries with one-byte and two-byte elements and with packed rows, a
+chunk in two pieces with a channel wrap, summaries of up to 4096 positions with every element at its limit, a
+packed piece with more rows than the core fetches steps for at a time, scores with a chunk that has no
+summary, probe products with saturating and vanishing inputs, the watchdog's counts of NaNs and infinities in
+either half of a word and in an odd last element, the patcher's products and sums of squares, every step of its
+dose rule (fire, ramp, hold, release, manual, off, a request's start), a prompt reading on either side of its
+threshold, every word of its control table after each update, and the observer's matched route slots, missing
+or mismatched projections, BF16 magnitudes, both single-row banks and every refusal (wrong role, no
+configuration, each argument out of range, an address outside the process's device memory, an odd address, a
+buffer across a window's end). The expected values come from
 `check/gen_scenario.py`'s own integer model, so a scenario also checks the firmware's arithmetic bit for bit.
 The engine's model (`gaudium/src/nic/twin.rs`) is tested against the same files, and `gaudium --nic-selftest`
 compares a card's answers with that model at real shapes.
@@ -128,7 +130,10 @@ The checks also rely on two fixes to the module's carry flag (`cmp_s`, `neg`) an
 - **Radar.** `RADAR_CONFIG` (shape, the summary buffer, the value of each one-byte code), `RADAR_CHUNK` (sum the
   elements of up to 16 pieces into one summary: per kv head a row of signed bytes with one exponent),
   `RADAR_SCORE` (sum the step's query rows, then one dot product per summary and kv head, combined at a common
-  exponent). Elements are BF16, or one byte decoded through a table the engine supplies.
+  exponent). Elements are BF16, one byte decoded through a table the engine supplies, or packed rows: signed
+  codes, a BF16 step per row at an address of its own, and a table of the byte each channel stands in. A
+  summary covers up to 4096 positions. Beyond 1024 every element (and every step) is decoded one bit coarser
+  per doubling, with the exponent raised by as much, so that no sum passes 2^30.
 - **Probes.** `PROBE_CONFIG` (the weight rows), `PROBE_STEP` (each named hidden-state row to 12-bit fixed point,
   then one dot product per weight row).
 - **Watchdog.** `WD_CONFIG` (row length and the bytes from one row to the next), `WD_SCAN` (each named row of
@@ -161,12 +166,13 @@ from it only the recorder's 48 counters.
 |---|---|
 | `0x0000` | the runtime's canary (never written by the image) |
 | `0x0004` | heartbeat, where the runtime reads an engine's |
-| `0x0600` | control block: magic, version, state, role, fault record, the mailbox (`struct nicfw_block`) |
+| `0x0600` | control block: magic, version, state, role, fault record, the mailbox, and at `0xe8` what the image can do beyond the first of its version (`struct nicfw_block`) |
 | `0x0800` | stack (2 KiB) |
 | `0x1000` | request parameters, written by the engine (384 words) |
 | `0x1600` | results, written by the core before it acknowledges (1024 words) |
 | `0x2600` | the core's work memory (the recorder: 16 set trackers, then 128 records of 32 words) |
 
 Measured on a card (`gaudium --nic-selftest`, firmware as in this tree): a summary of 256 positions x 4 heads x
-256 elements takes 7.3 ms with BF16 keys and 4.0 ms with one-byte keys; the scores of 1024 summaries take 12 to
-15 ms; one probe on one hidden state of 5120 values takes 80 us.
+256 elements takes 7.3 ms with BF16 keys, 4.0 ms with one-byte keys and 3.3 ms with packed rows; one of 4096
+positions 64 ms with one-byte keys and 52 ms with packed rows; the scores of 1024 summaries take 12 to 15 ms;
+one probe on one hidden state of 5120 values takes 80 us.

@@ -36,6 +36,7 @@ pub(super) fn tap_model(spec: &ModelSpec, kv_dtype: crate::core::kv_cache::KvDty
         hidden_name: |l| format!("L{l}_out"),
         query_name: |l| format!("L{l}_qb"),
         kcache_name: |l| format!("L{l}_kcache"),
+        kstep_name: None,
     }
 }
 

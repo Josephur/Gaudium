@@ -14,6 +14,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const RADAR_PROBES: &str = "4a379c81998a13e7d303bbc53345a9caf063bf3b263c7369bf68ed9bdcf0e8bb";
 const FIVE_ROLES: &str = "ac358d80ca98eaf3a32e9191d08959f658add97884aef3a972e7c34e29984caa";
 const OBSERVER: &str = "33ba639103de244b938a6d4ec81a0fa372cbd0ae325bbebe19c9fdc84def3130";
+const LONG_RADAR: &str = "886e4b361c34bc92610cc791e5aaa06ce6c9306cb2fe7559273ea08ee2eef12e";
 pub(crate) const NAME: &str = "eng_gaudium_nic.bin";
 pub(crate) const WORDS: usize = 16;
 const HEARTBEAT: usize = fw::block::HEARTBEAT as usize / 4;
@@ -24,12 +25,16 @@ pub(crate) enum Release {
     RadarProbes,
     FiveRoles,
     Observer,
+    /// The observer's roles; its radar also reads packed keys and sums up to 4,096 positions.
+    LongRadar,
 }
 
 impl Release {
+    pub(crate) const ALL: [Self; 4] = [Self::RadarProbes, Self::FiveRoles, Self::Observer, Self::LongRadar];
+
     // TODO(rusty-bends-overhaul): The complete image pin determines the ABI and every role.
     pub(crate) fn identify(hash: [u8; 32]) -> Result<Self> {
-        for release in [Self::RadarProbes, Self::FiveRoles, Self::Observer] {
+        for release in Self::ALL {
             if hash == release.hash()? {
                 return Ok(release);
             }
@@ -42,7 +47,12 @@ impl Release {
             Self::RadarProbes => RADAR_PROBES,
             Self::FiveRoles => FIVE_ROLES,
             Self::Observer => OBSERVER,
+            Self::LongRadar => LONG_RADAR,
         })?)
+    }
+
+    pub(crate) fn has_observer(self) -> bool {
+        matches!(self, Self::Observer | Self::LongRadar)
     }
 
     pub(crate) fn role(self, arc: u32) -> Result<u32> {
@@ -53,14 +63,14 @@ impl Release {
             ARC_WATCHDOG if self != Self::RadarProbes => ROLE_WATCHDOG,
             ARC_RECORDER if self != Self::RadarProbes => ROLE_RECORDER,
             ARC_PATCHER if self != Self::RadarProbes => ROLE_PATCHER,
-            ARC_OBSERVER if self == Self::Observer => ROLE_OBSERVER,
+            ARC_OBSERVER if self.has_observer() => ROLE_OBSERVER,
             45..=68 => ROLE_IDLE,
             _ => return Err("outside the NIC ARC range".into()),
         })
     }
 
     pub(crate) fn check_requested(self) -> Result<()> {
-        if crate::nic::options::get().observatory && self != Self::Observer {
+        if crate::nic::options::get().observatory && !self.has_observer() {
             return Err("Direct observatory needs the observer NIC image. Restage the Direct NIC profile".into());
         }
         Ok(())
@@ -225,7 +235,7 @@ mod tests {
 
     #[test]
     fn a_bind_consumes_its_own_discovery_even_when_a_requested_core_is_absent() {
-        for release in [Release::RadarProbes, Release::FiveRoles, Release::Observer] {
+        for release in Release::ALL {
             let v = VerifiedArcs::default();
             assert!(v.take(true, true, false).is_err());
             discover(&v, release, fw::ARC_RADAR).unwrap();
@@ -244,11 +254,11 @@ mod tests {
     #[test]
     fn observer_needs_both_its_pin_and_its_own_discovery() {
         let v = VerifiedArcs::default();
-        for image in [Release::RadarProbes, Release::FiveRoles, Release::Observer] {
+        for image in Release::ALL {
             discover(&v, image, fw::ARC_RADAR).unwrap();
             assert!(v.take(false, false, true).is_err());
             discover(&v, image, fw::ARC_OBSERVER).unwrap();
-            assert_eq!(v.take(false, false, true).is_ok(), image == Release::Observer);
+            assert_eq!(v.take(false, false, true).is_ok(), image.has_observer());
             assert!(v.take(false, false, true).is_err());
         }
     }

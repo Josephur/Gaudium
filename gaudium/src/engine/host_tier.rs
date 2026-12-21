@@ -1,7 +1,10 @@
 //! Host-RAM tier of prefix reuse, engine side: what is copied between the device and the store
 //! (`cache_ram.rs`), and when.
 //!
-//! This is a child module of `engine::qwen3` (declared there with `#[path]`).
+//! Written once for every engine that resumes prefills from kept positions: an engine describes
+//! what its lanes hold ([`LaneLayout`]) and gets a share of the tier per lane from [`build`]. It
+//! is a child module of `engine::qwen3` (declared there with `#[path]`), whose own glue is at
+//! the end of the file; the Qwen4 engine's is `engine/qwen4/host.rs`.
 //!
 //! The device tier (`prefix_cache.rs`) resumes a prefill from state the card still holds. This
 //! tier keeps a copy of that state in host memory and puts it back when the card has lost it:
@@ -12,15 +15,17 @@
 //!
 //! What one saved prefix is, on this card and this engine:
 //! - **K/V rows** of the prompt's whole prefill tiles up to its last kept position. They are
-//!   positional and lie in every attention layer's two caches, chunk by chunk and head by head;
-//!   a tile's rows are one host segment, laid out as the device ranges follow each other.
+//!   positional and lie in every attention layer's caches, chunk by chunk and head by head;
+//!   a tile's rows are one host segment, laid out as the device ranges follow each other. Caches
+//!   whose rows differ in size (packed codes beside their steps) follow one another in it
+//!   ([`RowSet`]).
 //! - **The recurrent state** at the kept positions the device holds (a slot each).
 //! - **The drafter's context rings**, whole, with the first position valid in them: a drafter
 //!   only proposes tokens, so they cannot change the output, but without them a restored turn
 //!   would draft from the rows of its own short tail alone.
 //!
 //! When it is saved: after the response, while no request waits for the card (the server calls
-//! [`Qwen3Engine::idle_work`]); a save gives way to a request that arrives and goes on after
+//! the engine's `idle_work`); a save gives way to a request that arrives and goes on after
 //! it. A request that is about to overwrite kept positions that are not saved yet copies them
 //! out first, and so does the release of the card. A conversation's next turn extends its
 //! entry: only the new tiles, the new positions and the rings are copied.
@@ -69,6 +74,10 @@ pub fn first_copies_bytes() -> u64 {
 /// whose rows are to be one range per head is a whole number of them. A cache of another dtype
 /// has its own block (`kv_vperm_rows`, [`RowLayout::with_block`]).
 const KV_BLOCK_ROWS: u64 = 128;
+
+/// Why an engine that resumes no prefill has no tier.
+pub(crate) const NO_REUSE: &str =
+    "it keeps no position to resume a prefill from (prefix reuse is off)";
 
 /// How long the card is left idle after a response before the save starts: a request that
 /// arrives inside it (a client that answers a tool call at once) never waits for a copy.
@@ -165,7 +174,7 @@ pub trait Copier {
 }
 
 /// The transfer ring of a loaded engine as a [`Copier`].
-pub(super) struct RingCopier<'a> {
+pub(crate) struct RingCopier<'a> {
     pub ring: &'a mut XferRing,
     pub dev: &'a HpuDevice,
 }
@@ -395,6 +404,90 @@ impl RowLayout {
     }
 }
 
+/// Where the rows of a prompt lie when its caches differ in the size of a row: one layout per
+/// size. A tile's host segment holds the tile's rows of each part, one part behind the other.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowSet {
+    parts: Vec<RowLayout>,
+}
+
+impl From<RowLayout> for RowSet {
+    fn from(rows: RowLayout) -> Self {
+        Self { parts: vec![rows] }
+    }
+}
+
+impl RowSet {
+    /// An error says why these caches cannot be copied tile by tile.
+    pub fn new(parts: Vec<RowLayout>) -> Result<Self, String> {
+        let Some(tile) = parts.first().map(|p| p.tile) else {
+            return Err("no K/V caches to copy".into());
+        };
+        match parts.iter().find(|p| p.tile != tile) {
+            Some(p) => Err(format!("its caches are tiled in {tile} and in {} rows", p.tile)),
+            None => Ok(Self { parts }),
+        }
+    }
+
+    pub fn tile(&self) -> u64 {
+        self.parts[0].tile
+    }
+
+    /// Host bytes of one tile's rows.
+    pub fn tile_bytes(&self) -> u64 {
+        self.parts.iter().map(RowLayout::tile_bytes).sum()
+    }
+
+    /// Device ranges of one tile.
+    pub fn pieces_per_tile(&self) -> usize {
+        self.parts.iter().map(RowLayout::pieces_per_tile).sum()
+    }
+
+    /// Tiles every cache has a place for.
+    pub fn tiles(&self) -> u64 {
+        self.parts.iter().map(RowLayout::tiles).min().unwrap_or(0)
+    }
+
+    /// The device ranges `(address, bytes)` of tile `t` in every cache, in the order of the parts.
+    /// An error names a tile some cache has no place for.
+    pub(crate) fn tile_ranges(&self, t: u64) -> Result<Vec<(u64, u64)>, String> {
+        let mut out = Vec::with_capacity(self.pieces_per_tile());
+        for p in &self.parts {
+            out.extend(p.tile_ranges(t)?);
+        }
+        Ok(out)
+    }
+
+    /// Address and bytes of one of the caches.
+    fn a_cache(&self) -> (u64, u64) {
+        let p = &self.parts[0];
+        (p.caches[0], p.cache_bytes())
+    }
+
+    /// Appends the pieces of tile `t`, whose segment of [`Self::tile_bytes`] is at `host`. An
+    /// error names a tile some cache has no place for; nothing was appended for it.
+    // TODO(rusty-bends-overhaul): the parts' pieces fill the segment, each byte once: part `i`
+    // writes `[sum of the parts before it, + its tile_bytes)`, which its own laws fill.
+    pub(crate) fn tile_pieces(
+        &self,
+        t: u64,
+        host: *mut u8,
+        out: &mut Vec<Piece>,
+    ) -> Result<(), String> {
+        let from = out.len();
+        let mut off = 0u64;
+        for p in &self.parts {
+            // SAFETY: `off + p.tile_bytes() <= self.tile_bytes()`, the size of the segment.
+            if let Err(e) = p.tile_pieces(t, unsafe { host.add(off as usize) }, out) {
+                out.truncate(from);
+                return Err(e);
+            }
+            off += p.tile_bytes();
+        }
+        Ok(())
+    }
+}
+
 /// Bytes of device ranges `ranges` (`(address, bytes)`) laid one after the other.
 fn ranges_bytes(ranges: &[(u64, u64)]) -> u64 {
     ranges
@@ -433,7 +526,7 @@ fn range_pieces(
 pub struct HostTier {
     cache: Arc<SharedCache>,
     id: EngineId,
-    rows: RowLayout,
+    rows: RowSet,
     /// Device ranges of each kept-position slot (the state buffers of every recurrent layer).
     slots: Vec<Vec<(u64, u64)>>,
     state_bytes: u64,
@@ -469,7 +562,7 @@ impl HostTier {
     pub fn new(
         cache: Arc<SharedCache>,
         id: EngineId,
-        rows: RowLayout,
+        rows: impl Into<RowSet>,
         slots: Vec<Vec<(u64, u64)>>,
         ring: Vec<(u64, u64)>,
         verbose: bool,
@@ -479,7 +572,7 @@ impl HostTier {
         Self {
             cache,
             id,
-            rows,
+            rows: rows.into(),
             slots,
             state_bytes,
             ring,
@@ -506,6 +599,12 @@ impl HostTier {
     /// The device may hold kept positions host memory lacks.
     pub fn has_unsaved(&self) -> bool {
         self.unsaved
+    }
+
+    /// What the last request left on the device is not to be saved: some of what a request that
+    /// takes it over reads was never written.
+    pub fn leave_unsaved(&mut self) {
+        self.unsaved = false;
     }
 
     /// [lanes] This share with the entries' write counts of `other`'s (every lane's share of one
@@ -580,7 +679,7 @@ impl HostTier {
     /// Host bytes per saved prompt row (K/V rows only), and per kept position.
     pub fn bytes_per_row_and_state(&self) -> (u64, u64) {
         (
-            HostCache::charge_of(self.rows.tile_bytes()) / self.rows.tile.max(1),
+            HostCache::charge_of(self.rows.tile_bytes()) / self.rows.tile().max(1),
             HostCache::charge_of(self.state_bytes),
         )
     }
@@ -599,7 +698,8 @@ impl HostTier {
     /// with the store's entries leaving first when that is short). A buffer that is refused
     /// is an error with the numbers, and the engine serves without the tier.
     pub fn calibrate(&mut self, copier: &mut dyn Copier) -> Result<(), String> {
-        let bytes = hc_calibrate_bytes(CALIBRATE_BYTES, self.rows.cache_bytes());
+        let (dev, cache_bytes) = self.rows.a_cache();
+        let bytes = hc_calibrate_bytes(CALIBRATE_BYTES, cache_bytes);
         let mut leave = {
             let mut store = self.cache.inner.lock().unwrap_or_else(|e| e.into_inner());
             let leave = store.admit_beside(
@@ -609,9 +709,9 @@ impl HostTier {
             self.cache.publish(&store);
             leave?
         };
-        let mut map = crate::hostmem::AnonMap::new(bytes, &mut leave)?;
+        let mut map = crate::hostmem::AnonMap::stored(bytes, &mut leave)?;
         let pieces = [Piece {
-            dev: self.rows.caches[0],
+            dev,
             host: map.as_mut_ptr(),
             len: bytes as usize,
         }];
@@ -624,9 +724,18 @@ impl HostTier {
 
     /// Prefix parking: the position a parked prompt resumes the next request from on the card
     /// (0: none does). The next [`Self::begin_request`] restores only an entry that resumes
-    /// further than that.
+    /// further than that. ([lanes] Qwen4 tells it what another lane gives the request.)
     pub fn set_park_offer(&mut self, rows: u64) {
         self.park_offer = rows;
+    }
+
+    /// The position a saved prompt lets a request resume at (0: none does), whatever the copy
+    /// costs. Changes nothing.
+    pub fn offer(&self, prompt: &[i32], images: &[ImageId], wanted: bool) -> u64 {
+        let store = self.cache.inner.lock().unwrap_or_else(|e| e.into_inner());
+        store
+            .find(self.id, self.rows.tile(), prompt, images, wanted, true)
+            .map_or(0, |f| f.pos)
     }
 
     /// [lanes] The device rows of the first `tiles` whole tiles were just replaced by a copy from
@@ -690,7 +799,7 @@ impl HostTier {
         if !pc_request_may_reuse(wanted, rows_zeroed, table.enabled()) {
             return Ok(None);
         }
-        let tile = self.rows.tile;
+        let tile = self.rows.tile();
         let cache = Arc::clone(&self.cache);
         let mut store = cache.inner.lock().unwrap_or_else(|e| e.into_inner());
         self.clean.retain(|id, _| store.contains(*id));
@@ -848,7 +957,7 @@ impl HostTier {
         }
         self.last.tier = Tier::of(self.restored, resume);
         self.last_reused = resume;
-        let tile = self.rows.tile;
+        let tile = self.rows.tile();
         let (w0, w1) = (
             hc_written_lo(resume, tile),
             hc_written_hi(written_end, tile),
@@ -895,7 +1004,7 @@ impl HostTier {
         self.void_rewritten();
         let kept = table.held_slots();
         let (held, images) = table.held();
-        let tile = self.rows.tile;
+        let tile = self.rows.tile();
         let Some(&(upto, _)) = kept.last() else {
             self.unsaved = false;
             rep.complete = true;
@@ -1142,13 +1251,13 @@ impl HostTier {
 
 /// What must be the same on two engines for the bytes of a saved entry to mean the same on
 /// both: the K/V caches (how many, their names in the order their rows are laid out in a
-/// segment, their chunks, heads, rows and row bytes), the prefill tile, and the sizes of the
-/// ranges of a kept position's state and of the drafter's rings, each in copy order. Never a
-/// device address: an engine that is loaded again (after the release of the card, after
-/// another model) may get its buffers elsewhere, and what it saved before is still its own.
+/// segment, their chunks, heads, rows and row bytes, for each size of row), the prefill tile, and
+/// the sizes of the ranges of a kept position's state and of the drafter's rings, each in copy
+/// order. Never a device address: an engine that is loaded again (after the release of the card,
+/// after another model) may get its buffers elsewhere, and what it saved before is still its own.
 pub fn layout_fingerprint(
     cache_names: &[String],
-    rows: &RowLayout,
+    rows: &RowSet,
     state: &[(u64, u64)],
     ring: &[(u64, u64)],
 ) -> String {
@@ -1159,15 +1268,25 @@ pub fn layout_fingerprint(
             .collect::<Vec<_>>()
             .join(",")
     };
+    let parts: Vec<String> = rows
+        .parts
+        .iter()
+        .map(|p| {
+            format!(
+                "caches={}|chunks={}|chunk_rows={}|heads={}|row_bytes={}|tile={}",
+                p.caches.len(),
+                p.chunks,
+                p.chunk_rows,
+                p.heads,
+                p.row_bytes,
+                p.tile,
+            )
+        })
+        .collect();
     format!(
-        "caches={}[{}]|chunks={}|chunk_rows={}|heads={}|row_bytes={}|tile={}|state=[{}]|ring=[{}]",
-        rows.caches.len(),
+        "names=[{}]|{}|state=[{}]|ring=[{}]",
         cache_names.join(","),
-        rows.chunks,
-        rows.chunk_rows,
-        rows.heads,
-        rows.row_bytes,
-        rows.tile,
+        parts.join("+"),
         sizes(state),
         sizes(ring),
     )
@@ -1182,7 +1301,7 @@ pub fn identity_of(engine: &str, layout: &str) -> EngineId {
 
 /// Names, sizes and modification times of the files of `dir` (`all`), or of its weight and
 /// configuration files only.
-fn files_of(dir: &std::path::Path, all: bool) -> String {
+pub(crate) fn files_of(dir: &std::path::Path, all: bool) -> String {
     let mut v: Vec<String> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -1286,69 +1405,56 @@ pub(super) fn engine_text(cfg: &Qwen3Config, eng: &Qwen3Engine) -> String {
     )
 }
 
-/// Builds the tier of a loaded engine and its transfer ring, when the configuration has a
-/// store, the engine reuses prefixes and its buffers can be copied tile by tile. One line says
-/// what it is, or why this engine has none.
-pub(super) fn attach(eng: &mut Qwen3Engine, cfg: &Qwen3Config) -> Result<(), String> {
-    let Some(cache) = cfg.host_cache.clone() else {
-        return Ok(());
-    };
-    if !eng.prefix.enabled() {
-        if cfg.verbose {
-            eprintln!("[cache-ram] off for this engine: it keeps no position to resume a prefill from (prefix reuse is off)");
+/// What the tier copies of one lane.
+pub(crate) struct LaneLayout {
+    /// The K/V caches' names, in the order of their rows in a segment.
+    pub names: Vec<String>,
+    pub rows: RowSet,
+    /// The device ranges of each kept position's state.
+    pub slots: Vec<Vec<(u64, u64)>>,
+    /// The device ranges of the drafter's context rings.
+    pub ring: Vec<(u64, u64)>,
+}
+
+impl LaneLayout {
+    fn fingerprint(&self) -> String {
+        layout_fingerprint(
+            &self.names,
+            &self.rows,
+            self.slots.first().map_or(&[][..], |s| s.as_slice()),
+            &self.ring,
+        )
+    }
+}
+
+/// The tier of a loaded engine: each lane's share of it, in lane order, and the transfer ring
+/// their copies go through. `engine`: what decides the bytes of a row or of a state
+/// ([`engine_text`]). One line says what it is, or why this engine has none (`None`).
+pub(crate) fn build(
+    cache: &Arc<SharedCache>,
+    dev: &HpuDevice,
+    engine: &str,
+    lanes: Result<Vec<LaneLayout>, String>,
+    verbose: bool,
+) -> Option<(Vec<HostTier>, XferRing)> {
+    let off = |why: &str| eprintln!("[cache-ram] off for this engine: {why}");
+    // the identity never holds a device address (`layout_fingerprint`); every lane's share has
+    // its own addresses and the same layout, so an entry one lane saved is restored into any
+    let layout = lanes.and_then(|lanes| {
+        let first = lanes.first().ok_or("it has no lane")?.fingerprint();
+        match lanes.iter().position(|l| l.fingerprint() != first) {
+            Some(i) => Err(format!("lane {i}'s device layout differs from lane 0's")),
+            None => Ok((lanes, first)),
         }
-        return Ok(());
-    }
-    if eng.specdec.as_ref().is_some_and(|sd| !sd.copied_rows_ok()) {
-        eprintln!("[cache-ram] off for this engine: a copy of a prompt's rows leaves this drafter's context behind");
-        return Ok(());
-    }
-    let (cache_names, rows, slots, ring) = match layout_of_active(eng) {
+    });
+    let (lanes, layout) = match layout {
         Ok(l) => l,
         Err(why) => {
-            eprintln!("[cache-ram] off for this engine: {why}");
-            return Ok(());
+            off(&why);
+            return None;
         }
     };
-    // the identity never holds a device address (`layout_fingerprint`)
-    let layout = layout_fingerprint(
-        &cache_names,
-        &rows,
-        slots.first().map_or(&[][..], |s| s.as_slice()),
-        &ring,
-    );
-    // [lanes] every other lane's share of the tier: its own device addresses, the same layout
-    // (and so the same identity: an entry one lane saved is restored into any lane)
-    let n_lanes = eng.lanes.as_ref().map_or(1, |rt| rt.lanes());
-    let mut others = Vec::with_capacity(n_lanes.saturating_sub(1));
-    for lane in 1..n_lanes {
-        super::lanes_rt::activate(eng, lane);
-        let l = layout_of_active(eng).and_then(|(names, rows, slots, ring)| {
-            let same = layout_fingerprint(
-                &names,
-                &rows,
-                slots.first().map_or(&[][..], |s| s.as_slice()),
-                &ring,
-            ) == layout;
-            if same {
-                Ok((rows, slots, ring))
-            } else {
-                Err(format!("lane {lane}'s device layout differs from lane 0's"))
-            }
-        });
-        others.push(l);
-    }
-    if n_lanes > 1 {
-        super::lanes_rt::activate(eng, 0);
-    }
-    let others = match others.into_iter().collect::<Result<Vec<_>, String>>() {
-        Ok(o) => o,
-        Err(why) => {
-            eprintln!("[cache-ram] off for this engine: {why}");
-            return Ok(());
-        }
-    };
-    let id = identity_of(&engine_text(cfg, eng), &layout);
+    let id = identity_of(engine, &layout);
     // The ring: a few buffers of untouched memory, each mapped for the device on its own (the
     // one pinned host memory of the tier, planned when the server started). An engine that
     // cannot get it serves without the tier: no model fails to load for lack of a cache.
@@ -1372,41 +1478,51 @@ pub(super) fn attach(eng: &mut Qwen3Engine, cfg: &Qwen3Config) -> Result<(), Str
     let ring_leave = match ring_leave {
         Ok(leave) => leave,
         Err(e) => {
-            eprintln!(
-                "[cache-ram] off for this engine: {e} ({})",
-                crate::hostmem::HostMemory::read().describe()
-            );
-            return Ok(());
+            off(&format!("{e} ({})", crate::hostmem::HostMemory::read().describe()));
+            return None;
         }
     };
     let t0 = Instant::now();
     let mut xfer = match XferRing::new(
-        &eng.dev,
+        dev,
         crate::synapse::xfer::RING_BUFS,
         crate::synapse::xfer::RING_BUF_BYTES,
         crate::synapse::xfer::RingKind::MappedHuge,
         crate::synapse::xfer::COPY_THREADS,
         ring_leave,
     ) {
-        Ok(x) => x,
+        Ok(x) => x.with_save_threads(crate::synapse::xfer::SAVE_THREADS),
         Err(e) => {
-            eprintln!("[cache-ram] off for this engine: the pinned transfer ring could not be mapped ({e})");
-            return Ok(());
+            off(&format!("the pinned transfer ring could not be mapped ({e})"));
+            return None;
         }
     };
     let ring_ms = t0.elapsed().as_secs_f64() * 1e3;
-    let mut tier = HostTier::new(Arc::clone(&cache), id, rows, slots, ring, cfg.verbose);
-    if let Err(e) = tier.calibrate(&mut RingCopier {
-        ring: &mut xfer,
-        dev: &eng.dev,
-    }) {
-        eprintln!(
-            "[cache-ram] off for this engine: its first copies through the transfer ring could not be made: {e} ({})",
-            crate::hostmem::HostMemory::read().describe()
-        );
-        return Ok(());
+    let mut shares: Vec<HostTier> = Vec::with_capacity(lanes.len());
+    for l in lanes {
+        let tier = HostTier::new(Arc::clone(cache), id, l.rows, l.slots, l.ring, verbose);
+        let tier = match shares.first() {
+            None => {
+                let mut tier = tier;
+                if let Err(e) = tier.calibrate(&mut RingCopier { ring: &mut xfer, dev }) {
+                    off(&format!(
+                        "its first copies through the transfer ring could not be made: {e} ({})",
+                        crate::hostmem::HostMemory::read().describe()
+                    ));
+                    return None;
+                }
+                tier
+            }
+            Some(first) => {
+                let mut tier = tier.sharing_writes_of(first);
+                tier.set_rates(first.rates);
+                tier
+            }
+        };
+        shares.push(tier);
     }
-    if cfg.verbose {
+    if verbose {
+        let tier = &shares[0];
         let st = cache.stats();
         let (per_row, per_state) = tier.bytes_per_row_and_state();
         let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
@@ -1428,29 +1544,69 @@ pub(super) fn attach(eng: &mut Qwen3Engine, cfg: &Qwen3Config) -> Result<(), Str
             gib(tier.rates.to_host),
             gib(tier.rates.to_device),
         );
+        if shares.len() > 1 {
+            eprintln!(
+                "[cache-ram] every one of the {} lanes saves and restores through the tier",
+                shares.len()
+            );
+        }
     }
-    let rates = tier.facts().rates;
-    eng.xfer = Some(xfer);
-    eng.host = Some(tier);
-    let first = eng.host.as_ref().expect("lane 0's share");
-    let shares: Vec<HostTier> = others
-        .into_iter()
-        .map(|(rows, slots, ring)| {
-            let mut t = HostTier::new(Arc::clone(&cache), id, rows, slots, ring, cfg.verbose)
-                .sharing_writes_of(first);
-            t.set_rates(rates);
-            t
-        })
-        .collect();
-    for (i, t) in shares.into_iter().enumerate() {
-        super::lanes_rt::activate(eng, i + 1);
-        eng.host = Some(t);
+    Some((shares, xfer))
+}
+
+/// Whether the card stays without a request for [`IDLE_GRACE`] (`stop`: one waits). A client that
+/// sends its next request as soon as it has the answer (a tool loop) must not find the card inside
+/// a copy: a save starts only once the card has been idle for a moment, and a request that arrives
+/// before that takes the card at once.
+pub(crate) fn idle_long_enough(stop: &mut dyn FnMut() -> bool) -> bool {
+    let t0 = Instant::now();
+    while t0.elapsed() < IDLE_GRACE {
+        if stop() {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    true
+}
+
+/// Builds the tier of a loaded engine and its transfer ring, when the configuration has a
+/// store, the engine reuses prefixes and its buffers can be copied tile by tile.
+pub(super) fn attach(eng: &mut Qwen3Engine, cfg: &Qwen3Config) -> Result<(), String> {
+    let Some(cache) = cfg.host_cache.clone() else {
+        return Ok(());
+    };
+    if !eng.prefix.enabled() {
+        if cfg.verbose {
+            eprintln!("[cache-ram] off for this engine: {NO_REUSE}");
+        }
+        return Ok(());
+    }
+    if eng.specdec.as_ref().is_some_and(|sd| !sd.copied_rows_ok()) {
+        eprintln!("[cache-ram] off for this engine: a copy of a prompt's rows leaves this drafter's context behind");
+        return Ok(());
+    }
+    // [lanes] every lane's share of the tier has its own device addresses
+    let n_lanes = eng.lanes.as_ref().map_or(1, |rt| rt.lanes());
+    let mut layouts = Vec::with_capacity(n_lanes);
+    for lane in 0..n_lanes {
+        if n_lanes > 1 {
+            super::lanes_rt::activate(eng, lane);
+        }
+        layouts.push(layout_of_active(eng));
+    }
+    let layouts = layouts.into_iter().collect::<Result<Vec<_>, String>>();
+    let built = build(&cache, &eng.dev, &engine_text(cfg, eng), layouts, cfg.verbose);
+    if let Some((shares, xfer)) = built {
+        eng.xfer = Some(xfer);
+        for (lane, share) in shares.into_iter().enumerate() {
+            if n_lanes > 1 {
+                super::lanes_rt::activate(eng, lane);
+            }
+            eng.host = Some(share);
+        }
     }
     if n_lanes > 1 {
         super::lanes_rt::activate(eng, 0);
-        if cfg.verbose {
-            eprintln!("[cache-ram] every one of the {n_lanes} lanes saves and restores through the tier");
-        }
     }
     Ok(())
 }
@@ -1551,24 +1707,21 @@ pub(super) fn slot_ranges(
         .collect()
 }
 
-/// The device layout the host tier copies for the active lane: the trunk K/V cache names and rows,
-/// the kept positions' state ranges and the drafter's context rings.
-#[allow(clippy::type_complexity)]
-fn layout_of_active(
-    eng: &Qwen3Engine,
-) -> Result<(Vec<String>, RowLayout, Vec<Vec<(u64, u64)>>, Vec<(u64, u64)>), String> {
-    let cache_names: Vec<String> = eng.kv_addr.keys().cloned().collect();
-    let rows = rows_layout(eng, &eng.kv_addr)?;
-    let slots: Vec<Vec<(u64, u64)>> = eng
+/// What the host tier copies of the active lane: the trunk K/V caches' rows, the kept positions'
+/// states and the drafter's context rings.
+fn layout_of_active(eng: &Qwen3Engine) -> Result<LaneLayout, String> {
+    let names: Vec<String> = eng.kv_addr.keys().cloned().collect();
+    let rows = rows_layout(eng, &eng.kv_addr)?.into();
+    let slots = eng
         .prefix_slots
         .iter()
         .map(|m| slot_ranges(m, &eng.gdn_state))
         .collect();
-    let ring: Vec<(u64, u64)> = match eng.specdec.as_ref() {
+    let ring = match eng.specdec.as_ref() {
         Some(sd) if sd.context_rows() > 0 => sd.cache_regions(),
         _ => Vec::new(),
     };
-    Ok((cache_names, rows, slots, ring))
+    Ok(LaneLayout { names, rows, slots, ring })
 }
 
 /// The end of the engine's request on the active lane: what it wrote no longer equals anything
@@ -1659,7 +1812,7 @@ mod tests {
     /// the tokens up to there, so two prompts agree exactly where a real prefill would.
     struct FakeDev {
         mem: Vec<u8>,
-        layout: RowLayout,
+        layout: RowSet,
         slots: Vec<Vec<(u64, u64)>>,
         ring: Vec<(u64, u64)>,
         /// bytes copied to the device / to the host
@@ -1670,18 +1823,40 @@ mod tests {
 
     const BASE: u64 = 0x1000_0000;
 
+    /// 2 caches x 2 chunks x 2 heads x 4096 rows x 16 bytes: `(caches, chunks, chunk rows, heads,
+    /// row bytes)` of each size of row.
+    const EVEN: &[(u64, u64, u64, u64, u64)] = &[(2, 2, 4096, 2, 16)];
+    /// The same caches, a step of 2 bytes for each of their rows, and one key per position in a
+    /// single run.
+    const MIXED: &[(u64, u64, u64, u64, u64)] =
+        &[(2, 2, 4096, 2, 16), (2, 2, 4096, 2, 2), (1, 16, 512, 1, 8)];
+
     impl FakeDev {
         fn new(n_slots: usize, with_ring: bool) -> Self {
-            // 2 caches x 2 chunks x 2 heads x 4096 rows x 16 bytes
-            let (chunks, chunk_rows, heads, row_bytes) = (2u64, 4096u64, 2u64, 16u64);
-            let cache_bytes = chunks * heads * chunk_rows * row_bytes;
+            Self::with_rows(EVEN, n_slots, with_ring)
+        }
+
+        fn with_rows(
+            rows: &[(u64, u64, u64, u64, u64)],
+            n_slots: usize,
+            with_ring: bool,
+        ) -> Self {
             let mut at = BASE;
             let mut take = |bytes: u64| {
                 let a = at;
                 at += bytes;
                 a
             };
-            let caches = vec![take(cache_bytes), take(cache_bytes)];
+            let layout = RowSet::new(
+                rows.iter()
+                    .map(|&(caches, chunks, chunk_rows, heads, row_bytes)| {
+                        let bytes = chunks * heads * chunk_rows * row_bytes;
+                        let at = (0..caches).map(|_| take(bytes)).collect();
+                        RowLayout::new(at, bytes, chunks, chunk_rows, heads, row_bytes, T).unwrap()
+                    })
+                    .collect(),
+            )
+            .unwrap();
             let slots = (0..n_slots)
                 .map(|_| vec![(take(4096), 4096u64), (take(512), 512u64)])
                 .collect();
@@ -1690,9 +1865,6 @@ mod tests {
             } else {
                 Vec::new()
             };
-            let layout =
-                RowLayout::new(caches, cache_bytes, chunks, chunk_rows, heads, row_bytes, T)
-                    .unwrap();
             Self {
                 mem: vec![0u8; (at - BASE) as usize],
                 layout,
@@ -1722,18 +1894,21 @@ mod tests {
 
         /// Writes the rows `[from, to)` of `tokens` as a prefill would.
         fn write_rows(&mut self, tokens: &[i32], from: u64, to: u64) {
-            let l = self.layout.clone();
+            let parts = self.layout.parts.clone();
             for row in from..to {
-                let (chunk, in_chunk) = (row / l.chunk_rows, row % l.chunk_rows);
                 let v = Self::mark(tokens, row as usize);
-                for (c, &addr) in l.caches.iter().enumerate() {
-                    for h in 0..l.heads {
-                        let dev = addr
-                            + chunk * l.heads * l.chunk_rows * l.row_bytes
-                            + (h * l.chunk_rows + in_chunk) * l.row_bytes;
-                        let word = v ^ ((c as u64) << 56) ^ (h << 48);
-                        let bytes = [word.to_le_bytes(), (!word).to_le_bytes()].concat();
-                        self.at(dev, l.row_bytes as usize).copy_from_slice(&bytes);
+                for (p, l) in parts.iter().enumerate() {
+                    let (chunk, in_chunk) = (row / l.chunk_rows, row % l.chunk_rows);
+                    for (c, &addr) in l.caches.iter().enumerate() {
+                        for h in 0..l.heads {
+                            let dev = addr
+                                + chunk * l.heads * l.chunk_rows * l.row_bytes
+                                + (h * l.chunk_rows + in_chunk) * l.row_bytes;
+                            let word = v ^ ((c as u64) << 56) ^ (h << 48) ^ p as u64;
+                            let bytes = [word.to_le_bytes(), (!word).to_le_bytes()].concat();
+                            let n = l.row_bytes as usize;
+                            self.at(dev, n).copy_from_slice(&bytes[..n]);
+                        }
                     }
                 }
             }
@@ -1826,7 +2001,16 @@ mod tests {
     }
 
     fn rig_on(cache: Arc<SharedCache>, n_slots: u64, with_ring: bool, id: EngineId) -> Rig {
-        let dev = FakeDev::new(n_slots as usize, with_ring);
+        rig_of(FakeDev::new(n_slots as usize, with_ring), cache, n_slots, with_ring, id)
+    }
+
+    fn rig_of(
+        dev: FakeDev,
+        cache: Arc<SharedCache>,
+        n_slots: u64,
+        with_ring: bool,
+        id: EngineId,
+    ) -> Rig {
         let table = PrefixCache::new(T, n_slots, 1, true, if with_ring { 8960 } else { 0 });
         let mut tier = HostTier::new(
             Arc::clone(&cache),
@@ -1910,6 +2094,86 @@ mod tests {
                 .expect("a slot holds the resume position");
             self.dev.state_of(slot)
         }
+    }
+
+    #[test]
+    fn caches_whose_rows_differ_in_size_go_to_host_memory_and_back() {
+        let mixed = |n_slots| FakeDev::with_rows(MIXED, n_slots, false);
+        let set = mixed(1).layout;
+        // a tile: 2 x 2 pieces of 512 x 16 bytes, as many of 512 x 2, one of 512 x 8
+        assert_eq!(set.tile_bytes(), 512 * (4 * 16 + 4 * 2 + 8));
+        assert_eq!((set.pieces_per_tile(), set.tiles()), (9, 16));
+        // they fill the tile's segment, each byte once, in order
+        let mut seg = vec![0u8; set.tile_bytes() as usize];
+        let mut pieces = Vec::new();
+        set.tile_pieces(9, seg.as_mut_ptr(), &mut pieces).unwrap();
+        let mut end = seg.as_mut_ptr();
+        for p in &pieces {
+            assert_eq!(p.host, end);
+            end = unsafe { end.add(p.len) };
+        }
+        assert_eq!(end as usize - seg.as_ptr() as usize, seg.len());
+        // and no device byte belongs to two tiles
+        let mut ranges = Vec::new();
+        for t in 0..set.tiles() {
+            let mut p = Vec::new();
+            set.tile_pieces(t, std::ptr::null_mut(), &mut p).unwrap();
+            ranges.extend(p.iter().map(|p| (p.dev, p.dev + p.len as u64)));
+        }
+        ranges.sort_unstable();
+        assert!(ranges.windows(2).all(|w| w[0].1 <= w[1].0));
+        let held: u64 = ranges.iter().map(|r| r.1 - r.0).sum();
+        assert_eq!(held, set.parts.iter().map(|p| p.caches.len() as u64 * p.cache_bytes()).sum());
+
+        let cache = Arc::new(SharedCache::new(256 << 20, 0, false, false));
+        let mut r = rig_of(mixed(4), Arc::clone(&cache), 4, false, [7, 7]);
+        let a = prompt(9 * 512 + 100, 1);
+        r.request(&a, true);
+        let rep = r.idle();
+        assert!(rep.complete);
+        assert!(rep.bytes > 9 * set.tile_bytes());
+        let b = prompt(6 * 512 + 50, 2);
+        r.request(&b, true);
+        assert!(r.idle().complete);
+        // the first conversation goes on: every kind of row it resumes from is its own again
+        let mut a2 = a.clone();
+        a2.extend(prompt(300, 3));
+        let (resume, rep) = r.request(&a2, true);
+        assert_eq!((resume, rep.tier), (9 * 512, Tier::Host));
+        let mut cold = mixed(4);
+        cold.write_rows(&a2, 0, resume);
+        assert!(r.dev.rows_of(0, resume) == cold.rows_of(0, resume));
+        // ... and only in an engine that lays its rows out the same way
+        let even = layout_fingerprint(&[], &FakeDev::new(1, false).layout, &[], &[]);
+        assert_ne!(layout_fingerprint(&[], &set, &[], &[]), even);
+    }
+
+    #[test]
+    fn a_set_of_rows_needs_one_tile_and_a_place_in_every_cache() {
+        let rows = |chunks: u64, tile: u64| {
+            RowLayout::new(vec![BASE], chunks * 4096 * 16, chunks, 4096, 1, 16, tile).unwrap()
+        };
+        assert!(RowSet::new(Vec::new()).is_err());
+        assert!(RowSet::new(vec![rows(2, 512), rows(2, 1024)]).unwrap_err().contains("1024"));
+        let set = RowSet::new(vec![rows(2, 512), rows(1, 512)]).unwrap();
+        assert_eq!(set.tiles(), 8, "the smaller cache has the fewer places");
+        // the first cache has a place for tile 8, the second has none: no piece is left behind
+        let mut out = Vec::new();
+        assert!(set.tile_pieces(8, std::ptr::null_mut(), &mut out).is_err());
+        assert!(out.is_empty());
+        assert!(set.tile_pieces(7, std::ptr::null_mut(), &mut out).is_ok());
+        assert_eq!(out.len(), set.pieces_per_tile());
+    }
+
+    #[test]
+    fn rows_that_are_not_to_be_saved_are_not() {
+        let mut r = rig(64 << 20, 4);
+        let a = prompt(4 * 512 + 100, 1);
+        r.request(&a, true);
+        assert!(r.tier.has_unsaved());
+        r.tier.leave_unsaved();
+        let rep = r.idle();
+        assert_eq!((rep.bytes, r.cache.stats().entries), (0, 0));
     }
 
     #[test]
@@ -2635,7 +2899,7 @@ mod tests {
             )
             .unwrap();
             let names: Vec<String> = l.names.iter().map(|n| n.to_string()).collect();
-            layout_fingerprint(&names, &rows, &l.state, &l.ring)
+            layout_fingerprint(&names, &rows.into(), &l.state, &l.ring)
         }
         let id = |l: &L| identity_of("the engine", &fingerprint(l));
         let base = L {
@@ -2883,9 +3147,10 @@ mod tests {
     #[test]
     fn today_s_tuning_values() {
         // pinned here, not in a law: each may change with measurements
-        use crate::synapse::xfer::{COPY_THREADS, RING_BUFS, RING_BUF_BYTES};
+        use crate::synapse::xfer::{COPY_THREADS, RING_BUFS, RING_BUF_BYTES, SAVE_THREADS};
         assert_eq!(IDLE_GRACE, std::time::Duration::from_millis(30));
-        assert_eq!((RING_BUFS, RING_BUF_BYTES, COPY_THREADS), (4, 64 << 20, 2));
+        assert_eq!((RING_BUFS, RING_BUF_BYTES), (4, 64 << 20));
+        assert_eq!((COPY_THREADS, SAVE_THREADS), (2, 6));
         assert_eq!(
             (ROUND_TILES, RATE_MIN_BYTES, CALIBRATE_BYTES),
             (64, 32 << 20, 128 << 20)

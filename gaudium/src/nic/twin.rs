@@ -50,18 +50,37 @@ pub fn round_shift(v: i32, ex: u32, limit: i32) -> i32 {
     r.clamp(-limit, limit)
 }
 
-/// The shape of the radar's data: kv heads, elements per head row, bytes per element, query
-/// heads per kv head, the BF16 exponent base, each head's product exponent, and the value of
-/// each one-byte code (unused for two-byte elements).
+/// The shape of the radar's data.
 #[derive(Clone, Debug)]
 pub struct RadarShape {
+    /// Kv heads, and elements of one head's row.
     pub nkv: usize,
     pub dh: usize,
+    /// Bytes of an element of the queries, and of the keys unless they are `packed`.
     pub elem: usize,
+    /// Query heads per kv head.
     pub gq: usize,
+    /// The BF16 exponent base, and each head's product exponent.
     pub k_base: i32,
     pub hx: Vec<i32>,
+    /// The value of each one-byte code; of packed keys, the place of each channel of a group of 256
+    /// in a row of codes; unused for two-byte elements.
     pub lut: Vec<i32>,
+    /// Positions one summary may hold.
+    pub pos: u64,
+    /// The keys are packed 8-bit rows (`dh` signed codes and one BF16 step, element = code x step);
+    /// the queries are BF16.
+    pub packed: bool,
+}
+
+/// A run of one kv head's key elements in device memory: the bytes from channel `chan` of a row on
+/// (of packed rows: from byte `chan` on), and of packed rows the step of every row they touch.
+#[derive(Clone, Copy, Debug)]
+pub struct KeyRun<'a> {
+    pub head: usize,
+    pub chan: usize,
+    pub bytes: &'a [u8],
+    pub steps: &'a [u8],
 }
 
 /// One chunk's summary: per head `dh` signed bytes and the exponent they share.
@@ -77,26 +96,61 @@ impl RadarShape {
         v::rd_row_bytes(self.nkv as u64, self.dh as u64, fw::EXP_PAD)
     }
 
+    /// Bits the elements are decoded coarser, so that the sum of `pos` of them fits: one for
+    /// every doubling of `fw::DEF_CHUNK_POS` positions.
+    // TODO(rusty-bends-overhaul): for every pos up to MAX_CHUNK_POS, pos elements of at most
+    // 2^(8 + ACC_MAX_SHIFT - coarse), and 2^7 steps of 2^(8 + STEP_MAX_SHIFT - coarse), sum to at
+    // most 2^30.
+    fn coarse(&self) -> i32 {
+        (0..).find(|&c| fw::DEF_CHUNK_POS << c >= self.pos).unwrap_or(0)
+    }
+
     fn value(&self, bytes: &[u8], i: usize) -> (i32, bool) {
+        let c = self.coarse();
         if self.elem == 2 {
-            dec16(u16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]]), self.k_base, fw::ACC_MAX_SHIFT)
+            dec16(u16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]]), self.k_base + c, fw::ACC_MAX_SHIFT - c)
         } else {
-            (self.lut[bytes[i] as usize], false)
+            (round_shift(self.lut[bytes[i] as usize], c as u32, (1 << 20) - 1), false)
         }
     }
 
-    /// The summary of one chunk from its pieces `(head, first channel, bytes)`, and how many
-    /// elements saturated.
-    pub fn summarise(&self, pieces: &[(usize, usize, &[u8])]) -> (Summary, u32) {
+    /// Where channel `i` of a head's row stands in a summary.
+    fn place(&self, i: usize) -> usize {
+        if self.packed {
+            (i & !255) + self.lut[i & 255] as usize
+        } else {
+            i
+        }
+    }
+
+    /// The summary of one chunk from its runs of keys, and how many elements (of packed keys: rows'
+    /// steps) saturated.
+    pub fn summarise(&self, runs: &[KeyRun]) -> (Summary, u32) {
         let mut acc = vec![0i32; self.nkv * self.dh];
         let mut sat = 0;
-        for &(head, ch0, bytes) in pieces {
-            let mut ch = ch0;
-            for i in 0..bytes.len() / self.elem {
-                let (x, s) = self.value(bytes, i);
-                acc[head * self.dh + ch] += x;
+        for r in runs {
+            let acc = &mut acc[r.head * self.dh..(r.head + 1) * self.dh];
+            if self.packed {
+                let c = self.coarse();
+                let steps: Vec<i32> = r
+                    .steps
+                    .chunks(2)
+                    .map(|s| {
+                        let (x, over) = dec16(u16::from_le_bytes([s[0], s[1]]), self.k_base + c, fw::STEP_MAX_SHIFT - c);
+                        sat += u32::from(over);
+                        x
+                    })
+                    .collect();
+                for (i, &b) in r.bytes.iter().enumerate() {
+                    let at = r.chan + i;
+                    acc[at % self.dh] += i32::from(b as i8) * steps[at / self.dh];
+                }
+                continue;
+            }
+            for i in 0..r.bytes.len() / self.elem {
+                let (x, s) = self.value(r.bytes, i);
+                acc[(r.chan + i) % self.dh] += x;
                 sat += u32::from(s);
-                ch = (ch + 1) % self.dh;
             }
         }
         let mut row = Vec::with_capacity(acc.len());
@@ -142,7 +196,12 @@ impl RadarShape {
             let mag = a.iter().map(|x| x.unsigned_abs()).max().unwrap_or(0);
             let ex = drop_bits(mag, 11);
             qex.push(ex as i32);
-            q12.extend(a.iter().map(|&x| round_shift(x, ex, fw::X_LIMIT)));
+            // in the order the summaries have their channels in
+            let from = q12.len();
+            q12.resize(from + self.dh, 0);
+            for (i, &x) in a.iter().enumerate() {
+                q12[from + self.place(i)] = round_shift(x, ex, fw::X_LIMIT);
+            }
         }
         let term_exp = |s: &Summary, g: usize| i32::from(s.exps[g]) + qex[g] + self.hx[g];
         let gmax = chunks
@@ -630,6 +689,15 @@ mod tests {
             if hx.iter().any(|h| h.abs() > 64) || lut.iter().any(|x| x.abs() >= 1 << 20) {
                 return fw::REFUSED_ARG;
             }
+            let pos = if p(fw::RC_CHUNK_POS) == 0 { fw::DEF_CHUNK_POS } else { p(fw::RC_CHUNK_POS) };
+            let (packed, group) = (p(fw::RC_PACKED), dh.min(256));
+            if pos > fw::MAX_CHUNK_POS || packed > 1 {
+                return fw::REFUSED_ARG;
+            }
+            let placed = |x: &i32| (0..group as i32).contains(x);
+            if packed == 1 && (elem != 2 || dh % group != 0 || !lut[..group as usize].iter().all(placed)) {
+                return fw::REFUSED_ARG;
+            }
             let (lo, hi) = (self.param(fw::RC_SUM_LO), self.param(fw::RC_SUM_HI));
             if !Self::addr_ok(lo, hi, cap * row_bytes) {
                 return fw::REFUSED_ARG;
@@ -642,6 +710,8 @@ mod tests {
                 k_base: p(fw::RC_K_BASE) as i32,
                 hx,
                 lut,
+                pos,
+                packed: packed == 1,
             };
             self.radar = Some((shape, WIN1 + u64::from(lo) % fw::WIN_SPAN, cap, BTreeMap::new()));
             fw::OK
@@ -656,10 +726,11 @@ mod tests {
             }
             let mut count = vec![0u64; shape.nkv];
             let mut list = Vec::new();
+            let words = if shape.packed { fw::RP_WORDS_PACKED } else { fw::RP_WORDS };
             for i in 0..pieces as usize {
-                let w = |j| self.param(i * fw::RP_WORDS + j);
+                let w = |j| self.param(i * words + j);
                 let (n, head, ch) = (u64::from(w(2)), w(3) as usize, w(4) as usize);
-                let most = fw::MAX_CHUNK_POS * shape.dh as u64;
+                let most = shape.pos * shape.dh as u64;
                 if head >= shape.nkv || ch >= shape.dh || n == 0 || n > most {
                     return (fw::REFUSED_ARG, 0);
                 }
@@ -667,17 +738,20 @@ mod tests {
                 if count[head] > most {
                     return (fw::REFUSED_ARG, 0);
                 }
-                list.push((w(0), w(1), n, head, ch));
+                list.push((w(0), w(1), n, head, ch, w(5), w(6)));
             }
             let mut data = Vec::new();
-            for &(lo, hi, n, head, ch) in &list {
-                if !Self::addr_ok(lo, hi, n * shape.elem as u64) {
+            for &(lo, hi, n, head, ch, slo, shi) in &list {
+                let bytes = if shape.packed { n } else { n * shape.elem as u64 };
+                let rows = if shape.packed { (ch as u64 + n).div_ceil(shape.dh as u64) } else { 0 };
+                if !Self::addr_ok(lo, hi, bytes) || (shape.packed && !Self::addr_ok(slo, shi, 2 * rows)) {
                     return (fw::REFUSED_ARG, 0);
                 }
-                data.push((head, ch, self.bytes(WIN0 + u64::from(lo) % fw::WIN_SPAN, n as usize * shape.elem)));
+                let at = |lo: u32, n: u64| self.bytes(WIN0 + u64::from(lo) % fw::WIN_SPAN, n as usize);
+                data.push((head, ch, at(lo, bytes), at(slo, 2 * rows)));
             }
-            let pieces: Vec<(usize, usize, &[u8])> = data.iter().map(|(h, c, b)| (*h, *c, b.as_slice())).collect();
-            let (s, sat) = shape.summarise(&pieces);
+            let runs: Vec<KeyRun> = data.iter().map(|(head, chan, bytes, steps)| KeyRun { head: *head, chan: *chan, bytes, steps }).collect();
+            let (s, sat) = shape.summarise(&runs);
             // the row as the firmware stores it: the bytes, then one exponent per head
             let at = base + v::nc_row_off(u64::from(chunk), shape.row_bytes());
             let row: Vec<u8> = s.row.iter().map(|&b| b as u8).collect();

@@ -418,7 +418,7 @@ impl HostCache {
         if let Some(i) = self.spare.iter().position(|s| s.charged() == charge) {
             return Some(self.spare.swap_remove(i));
         }
-        match AnonMap::new(bytes, leave) {
+        match AnonMap::stored(bytes, leave) {
             Ok(map) => Some(Seg { map }),
             Err(e) => {
                 let _ = self.ledger.free_blocks(charge);

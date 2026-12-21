@@ -49,7 +49,7 @@ use crate::model_spec::ModelFamily;
 use crate::nic::insight::InsightTap;
 use crate::nic::options::{self, TapKind};
 use crate::nic::probes::{self, MindReader, ProbeSet};
-use crate::nic::radar::{self, Radar, RadarGeometry};
+use crate::nic::radar::{self, KeyCache, Radar, RadarGeometry};
 use crate::nic::steer::{self as nic_steer, Steerer};
 use crate::nic::twin::RadarShape;
 use crate::nic::watchdog::{self, Watchdog};
@@ -134,6 +134,28 @@ pub struct TapModel {
     pub hidden_name: fn(u64) -> String,
     pub query_name: fn(u64) -> String,
     pub kcache_name: fn(u64) -> String,
+    /// The name of the steps of a unit's key rows, when the key cache holds packed 8-bit rows
+    /// (`kv_dtype` is BF16 then: what the queries are).
+    pub kstep_name: Option<fn(u64) -> String>,
+}
+
+/// Channels of a packed 8-bit key row (256 signed 8-bit codes + 1 BF16 step per row).
+pub const PACKED_ROW: u64 = 256;
+
+/// Index of channel `c` inside a packed 8-bit key row (`2 * (c % 128) + c / 128`).
+pub fn packed_code_place(c: u64) -> u64 {
+    2 * (c % (PACKED_ROW / 2)) + c / (PACKED_ROW / 2)
+}
+
+/// Unpacks a packed 8-bit key row into BF16 bytes using its per-row BF16 step.
+fn unpack_packed_row(codes: &[u8], step: u16) -> Vec<u8> {
+    let step = crate::fp8::bf16_to_f32(step);
+    (0..PACKED_ROW)
+        .flat_map(|c| {
+            let code = codes[packed_code_place(c) as usize] as i8;
+            crate::fp8::f32_to_bf16_rne(f32::from(code) * step).to_le_bytes()
+        })
+        .collect()
 }
 
 impl TapModel {
@@ -143,6 +165,13 @@ impl TapModel {
             TapKind::Hidden => (self.hidden_name)(unit),
             TapKind::Query => (self.query_name)(unit),
         }
+    }
+
+    /// The key cache of `unit` in an engine's buffers: `at` gives the address and bytes of a
+    /// buffer by name.
+    pub fn key_cache(&self, unit: u64, at: impl Fn(&str) -> Option<(u64, u64)>) -> Result<KeyCache, String> {
+        let find = |name: String| at(&name).ok_or_else(|| format!("no key cache {name}"));
+        Ok(KeyCache { rows: find((self.kcache_name)(unit))?, steps: self.kstep_name.map(|name| find(name(unit))).transpose()? })
     }
 
     /// Whether the description is consistent: the units it names lie inside the trunk. (Whether
@@ -193,7 +222,7 @@ pub const STEER_BUF: &str = "nc_steer";
 
 /// Chunk sizes the radar tries, smallest first: the finest minimap the core's summary count
 /// allows for the served context.
-const CHUNK_SIZES: [u64; 6] = [32, 64, 128, 256, 512, 1024];
+const CHUNK_SIZES: [u64; 8] = [32, 64, 128, 256, 512, 1024, 2048, 4096];
 
 /// The radar of a load: its unit, chunk size and the summaries of the core's table each lane
 /// keeps.
@@ -236,15 +265,17 @@ pub struct Want {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Cores {
     pub radar: bool,
+    /// What the radar's image does (`fw::CAP_*`; an older image does less).
+    pub radar_caps: u32,
     pub probes: bool,
     pub watchdog: bool,
     pub patcher: bool,
 }
 
 impl Cores {
-    /// Every core answering: what a plan without a device assumes.
+    /// Every core answering, with this tree's image: what a plan without a device assumes.
     pub fn all() -> Self {
-        Self { radar: true, probes: true, watchdog: true, patcher: true }
+        Self { radar: true, radar_caps: fw::CAPS, probes: true, watchdog: true, patcher: true }
     }
 
     /// A feature's core answers when it is there and may be configured: a core a refused
@@ -252,8 +283,10 @@ impl Cores {
     pub fn of(dev: &HpuDevice) -> Self {
         let c = dev.nic_cores();
         let up = |l: Option<&Arc<Mutex<crate::nic::cores::CoreLink>>>| l.is_some_and(|l| l.lock().is_ok_and(|c| c.usable()));
+        let radar = c.and_then(|c| c.radar.as_ref());
         Self {
-            radar: up(c.and_then(|c| c.radar.as_ref())),
+            radar: up(radar),
+            radar_caps: radar.and_then(|l| l.lock().ok()).map_or(0, |c| c.caps()),
             probes: up(c.and_then(|c| c.probes.as_ref())),
             watchdog: up(c.and_then(|c| c.watchdog.as_ref())),
             patcher: up(c.and_then(|c| c.patcher.as_ref())),
@@ -331,7 +364,7 @@ pub fn want_for(m: &TapModel, max_ctx: u64, lanes: u64, cores: Cores, probes: Pr
     };
     let mut radar = None;
     if o.radar {
-        let shape = if cores.radar { radar_shape(m, max_ctx, lanes) } else { Err(no_cores(options::RADAR_FLAG)) };
+        let shape = if cores.radar { radar_shape(m, max_ctx, lanes, cores.radar_caps) } else { Err(no_cores(options::RADAR_FLAG)) };
         let why = shape.as_ref().err().cloned().unwrap_or_default();
         if options::decide_tapped(options::RADAR_FLAG, cores.radar, shape.is_ok(), why)? {
             let pick = shape?;
@@ -497,12 +530,23 @@ fn steer_shape(m: &TapModel, lanes: u64, st: Arc<Steering>) -> Result<Arc<Steeri
     Ok(st)
 }
 
-/// The radar's unit, chunk size and summaries per lane on this model, or why its shape does not
-/// fit the radar (the unit, the firmware's limits, the key element type, the context, the lanes).
-/// Whether the radar's firmware reads this model's attention (`rd_take`), and if not, what of it
-/// the model misses.
-pub fn radar_reads(m: &TapModel) -> Result<(), String> {
+/// What to do about an image that lacks a capability.
+fn older_image() -> String {
+    format!("build firmware/nic-core and give its image to {}", crate::nic::start::FLAG)
+}
+
+/// Whether the radar's firmware, an image that does `caps`, reads this model's attention
+/// (`rd_take`), and if not, what of it the model misses.
+pub fn radar_reads(m: &TapModel, caps: u32) -> Result<(), String> {
     let flag = options::RADAR_FLAG;
+    if m.kstep_name.is_some() {
+        if caps & fw::CAP_RADAR_PACKED == 0 {
+            return Err(format!("{flag}: the NIC firmware image in use does not read packed 8-bit keys (--kv-cache int8): {}", older_image()));
+        }
+        if m.dh != PACKED_ROW {
+            return Err(format!("{flag}: packed keys of {} channels have no table of places ({} have)", m.dh, PACKED_ROW));
+        }
+    }
     let in_order = m.query_order == QueryOrder::HeadGroupRows;
     let kv_known = v::rd_kv_known(m.kv_dtype);
     if !v::rd_take(in_order, kv_known, m.nkv, m.dh, m.gq, fw::MAX_KV_HEADS, fw::MAX_ROW_ELEMS, fw::MAX_GQ) {
@@ -526,7 +570,13 @@ pub fn radar_reads(m: &TapModel) -> Result<(), String> {
     Ok(())
 }
 
-fn radar_shape(m: &TapModel, max_ctx: u64, lanes: u64) -> Result<RadarPick, String> {
+/// The radar's unit, chunk size and summaries per lane on this model, or why its shape does not
+/// fit the radar (the unit, the limits of the firmware image, which does `caps`, the key element
+/// type, the context, the lanes).
+// TODO(rusty-bends-overhaul): a chunk of more than DEF_CHUNK_POS positions is picked only for an
+// image with CAP_RADAR_WIDE, packed keys are taken only by one with CAP_RADAR_PACKED, and the
+// configuration sent names the chunk's positions.
+fn radar_shape(m: &TapModel, max_ctx: u64, lanes: u64, caps: u32) -> Result<RadarPick, String> {
     let flag = options::RADAR_FLAG;
     let o = options::get();
     let unit = match o.radar_layer {
@@ -536,17 +586,41 @@ fn radar_shape(m: &TapModel, max_ctx: u64, lanes: u64) -> Result<RadarPick, Stri
     if !m.attention_units.contains(&unit) {
         return Err(format!("{} {unit}: not an attention {} of this model", options::RADAR_LAYER_FLAG, m.unit.word()));
     }
-    radar_reads(m)?;
+    radar_reads(m, caps)?;
     // every lane keeps its own range of the core's one table
     let per_cap = v::rd_lane_cap(fw::MAX_CHUNKS, lanes);
-    let tokens = CHUNK_SIZES
-        .iter()
-        .copied()
-        .find(|&t| v::rd_chunk_ok(t, max_ctx, per_cap, m.kv_chunk, fw::MAX_CHUNK_POS))
-        .ok_or_else(|| {
-            format!("{flag}: no chunk size covers a context of {max_ctx} positions with {per_cap} summaries per lane ({} summaries, {lanes} lanes)", fw::MAX_CHUNKS)
-        })?;
+    let pick = |most: u64| CHUNK_SIZES.iter().copied().find(|&t| v::rd_chunk_ok(t, max_ctx, per_cap, m.kv_chunk, most));
+    let most = if caps & fw::CAP_RADAR_WIDE != 0 { fw::MAX_CHUNK_POS } else { fw::DEF_CHUNK_POS };
+    let tokens = pick(most).ok_or_else(|| {
+        let why = if pick(fw::MAX_CHUNK_POS).is_some() { format!("; the NIC firmware image in use sums at most {most} positions each: {}", older_image()) } else { String::new() };
+        format!("{flag}: no chunk size covers a context of {max_ctx} positions with {per_cap} summaries per lane ({} summaries, {lanes} lanes){why}", fw::MAX_CHUNKS)
+    })?;
     Ok(RadarPick { unit, chunk_tokens: tokens, per_lane: v::rd_chunks_for(max_ctx, tokens), lanes })
+}
+
+/// The shape of the model's keys and queries as the radar's core is told it, for summaries of
+/// `pos` positions.
+fn core_shape(m: &TapModel, pos: u64) -> RadarShape {
+    let packed = m.kstep_name.is_some();
+    RadarShape {
+        nkv: m.nkv as usize,
+        dh: m.dh as usize,
+        elem: kv_cache::elem_bytes(m.kv_dtype) as usize,
+        gq: m.gq as usize,
+        // one fixed-point unit = 2^-12 of a BF16 element; a one-byte code is its table value
+        k_base: 122,
+        // one q and one K multiplier per unit: every head's products share a scale
+        hx: vec![0; m.nkv as usize],
+        lut: if packed {
+            (0..PACKED_ROW).map(|c| packed_code_place(c) as i32).collect()
+        } else if v::kv_uses_fp8_qk(m.kv_dtype) {
+            selftest::fp8_lut()
+        } else {
+            vec![0; 256]
+        },
+        pos,
+        packed,
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -952,7 +1026,8 @@ impl Taps {
     /// Builds the taps from the allocated step buffers, starts the features' threads and opens
     /// the capture file. `k0`: the non-speculative step's buffers by name (the radar's summaries
     /// and the probes' weights among them); `kcaches`: each lane's key cache of the radar's unit.
-    pub fn build(w: &Want, m: &TapModel, k0: &BTreeMap<String, u64>, kcaches: Vec<(u64, u64)>, dev: &HpuDevice, verbose: bool) -> Result<Self, String> {
+    pub fn build(w: &Want, m: &TapModel, k0: &BTreeMap<String, u64>, kcaches: Vec<impl Into<KeyCache>>, dev: &HpuDevice, verbose: bool) -> Result<Self, String> {
+        let kcaches: Vec<KeyCache> = kcaches.into_iter().map(Into::into).collect();
         let mut taps = Vec::new();
         for t in &w.tensors {
             let (unit, kind) = (0..m.units)
@@ -971,25 +1046,13 @@ impl Taps {
         let launched = Arc::new(AtomicU64::new(0));
         let mut radar = None;
         if let Some(r) = w.radar {
-            let fp8 = v::kv_uses_fp8_qk(m.kv_dtype);
-            let elem = kv_cache::elem_bytes(m.kv_dtype) as usize;
             if kcaches.len() as u64 != r.lanes {
                 return Err(format!("the radar reads {} lanes' key caches; {} were given", r.lanes, kcaches.len()));
             }
             let geo = RadarGeometry {
                 layer: r.unit,
                 setup: RadarSetup {
-                    shape: RadarShape {
-                        nkv: m.nkv as usize,
-                        dh: m.dh as usize,
-                        elem,
-                        gq: m.gq as usize,
-                        // one fixed-point unit = 2^-12 of a BF16 element; a one-byte code is its table value
-                        k_base: 122,
-                        // one q and one K multiplier per unit: every head's products share a scale
-                        hx: vec![0; m.nkv as usize],
-                        lut: if fp8 { selftest::fp8_lut() } else { vec![0; 256] },
-                    },
+                    shape: core_shape(m, r.chunk_tokens),
                     cap: r.cap(),
                     sum_addr: *k0.get(RADAR_SUM).ok_or("the radar's summary buffer was not planned")?,
                 },
@@ -1004,7 +1067,13 @@ impl Taps {
                     m.unit.word(),
                     r.unit,
                     m.nkv * m.dh,
-                    if fp8 { "FP8" } else { "BF16" },
+                    if m.kstep_name.is_some() {
+                        "packed 8-bit"
+                    } else if v::kv_uses_fp8_qk(m.kv_dtype) {
+                        "FP8"
+                    } else {
+                        "BF16"
+                    },
                     r.chunk_tokens,
                     r.per_lane,
                     r.lanes,
@@ -1511,34 +1580,43 @@ impl Taps {
         let units: Vec<u64> = self.taps.iter().filter(|t| t.kind == TapKind::Query && c.names.contains(&t.name)).map(|t| t.unit).collect();
         let (nkv, elem) = (m.nkv, kv_cache::elem_bytes(m.kv_dtype));
         let row1 = m.dh * elem;
-        let head_bytes = v::nc_rows_bytes(m.kv_chunk, row1);
         let positions = valid.min(65_536);
         let mut rec: Vec<u8> = Vec::new();
         rec.extend(3u32.to_le_bytes());
         rec.extend((units.len() as u32).to_le_bytes());
         unsafe { dev.sync_stream(dev.compute_stream()) }.map_err(|e| format!("sync before the key read-back: {e}"))?;
         for l in units {
-            let name = (m.kcache_name)(l);
-            let &(base, bytes) = kv_addr.get(&name).ok_or_else(|| format!("tap capture: no {name}"))?;
+            let cache = m.key_cache(l, |n| kv_addr.get(n).copied()).map_err(|e| format!("tap capture: {e}"))?;
+            // `rows` rows of head `g` from the start of cache chunk `ch`, `row1` bytes each
+            let read = |(base, bytes): (u64, u64), row1: u64, ch: u64, g: u64, rows: u64| {
+                let off = v::kv_batch_off(ch, g, nkv, v::nc_rows_bytes(m.kv_chunk, row1));
+                let len = v::nc_rows_bytes(rows, row1);
+                if !v::kv_range_inside(off, len, bytes) {
+                    return Err(format!("tap capture: chunk {ch} of {} {l}'s keys lies past the cache", m.unit.word()));
+                }
+                let mut buf = vec![0u8; len as usize];
+                dev.copy_d2h_sync(base + off, &mut buf).map_err(|e| format!("tap capture key D2H: {e}"))?;
+                Ok(buf)
+            };
             rec.extend((l as u32).to_le_bytes());
             rec.extend((positions as u32).to_le_bytes());
             rec.extend((elem as u32).to_le_bytes());
             // [position][kv head][channel]
             let mut out = vec![0u8; (positions * nkv * row1) as usize];
-            let mut buf = vec![0u8; head_bytes as usize];
             for ch in 0..positions.div_ceil(m.kv_chunk) {
                 let rows = (positions - ch * m.kv_chunk).min(m.kv_chunk);
                 for g in 0..nkv {
-                    let off = v::kv_batch_off(ch, g, nkv, head_bytes);
-                    let len = v::nc_rows_bytes(rows, row1);
-                    if !v::kv_range_inside(off, len, bytes) {
-                        return Err(format!("tap capture: chunk {ch} of {name} lies past the cache"));
-                    }
-                    dev.copy_d2h_sync(base + off, &mut buf[..len as usize]).map_err(|e| format!("tap capture key D2H: {e}"))?;
-                    for r in 0..rows {
-                        let dst = (((ch * m.kv_chunk + r) * nkv + g) * row1) as usize;
-                        let src = (r * row1) as usize;
-                        out[dst..dst + row1 as usize].copy_from_slice(&buf[src..src + row1 as usize]);
+                    // packed rows are written as the BF16 values the graphs compute with
+                    let buf = match cache.steps {
+                        None => read(cache.rows, row1, ch, g, rows)?,
+                        Some(steps) => {
+                            let (codes, steps) = (read(cache.rows, m.dh, ch, g, rows)?, read(steps, 2, ch, g, rows)?);
+                            codes.chunks(m.dh as usize).zip(steps.chunks(2)).flat_map(|(c, s)| unpack_packed_row(c, u16::from_le_bytes([s[0], s[1]]))).collect()
+                        }
+                    };
+                    for (r, row) in buf.chunks(row1 as usize).enumerate() {
+                        let dst = (((ch * m.kv_chunk + r as u64) * nkv + g) * row1) as usize;
+                        out[dst..dst + row1 as usize].copy_from_slice(row);
                     }
                 }
             }

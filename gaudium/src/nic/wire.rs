@@ -31,13 +31,15 @@ fn halves(addr: u64) -> [u32; 2] {
 }
 
 /// One piece of a chunk: `elems` elements at `addr` of kv head `head`, the first being channel
-/// `chan` of a row.
+/// `chan` of a row (byte `chan`, when the rows are packed).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Piece {
     pub addr: u64,
     pub elems: u64,
     pub head: u64,
     pub chan: u64,
+    /// Where the steps of the rows it touches are, when the rows are packed.
+    pub steps: Option<u64>,
 }
 
 /// Cuts `bytes` bytes of kv head `head` at `addr` (whole rows of `dh` elements of `elem` bytes,
@@ -53,10 +55,33 @@ pub fn pieces(addr: u64, bytes: u64, head: u64, dh: u64, elem: u64) -> Option<Ve
         if n == 0 || n % elem != 0 {
             return None;
         }
-        out.push(Piece { addr: at, elems: n / elem, head, chan });
+        out.push(Piece { addr: at, elems: n / elem, head, chan, steps: None });
         chan = (chan + n / elem) % dh;
         at += n;
         left -= n;
+    }
+    Some(out)
+}
+
+/// The same for `rows` packed rows of kv head `head` (`dh` codes each at `codes`, a BF16 step each
+/// at `steps`): the codes of a piece lie inside one window, and so do the steps of the rows it
+/// touches. `None`: a window would end inside a step.
+// TODO(rusty-bends-overhaul): the pieces hold every code of the run once and in order, none is
+// empty, and the steps a piece names are those of its own rows.
+pub fn packed_pieces(codes: u64, steps: u64, rows: u64, head: u64, dh: u64) -> Option<Vec<Piece>> {
+    if dh == 0 || steps % 2 != 0 {
+        return None;
+    }
+    let bytes = v::nc_rows_bytes(rows, dh);
+    let (mut done, mut out) = (0u64, Vec::new());
+    while done < bytes {
+        let (row, chan) = (done / dh, done % dh);
+        let at = steps + v::nc_row_off(row, 2);
+        // the rows whose steps lie before the window of the steps ends
+        let near = v::nc_piece_len(at, v::nc_rows_bytes(rows - row, 2), fw::WIN_SPAN) / 2;
+        let n = v::nc_piece_len(codes + done, v::nc_rows_bytes(near, dh) - chan, fw::WIN_SPAN);
+        out.push(Piece { addr: codes + done, elems: n, head, chan, steps: Some(at) });
+        done += n;
     }
     Some(out)
 }
@@ -89,6 +114,8 @@ impl RadarSetup {
         p[fw::RC_CHUNK_CAP] = self.cap as u32;
         p[fw::RC_K_BASE] = s.k_base as u32;
         p[fw::RC_GQ] = s.gq as u32;
+        p[fw::RC_CHUNK_POS] = s.pos as u32;
+        p[fw::RC_PACKED] = u32::from(s.packed);
         for (g, &h) in s.hx.iter().enumerate() {
             p[fw::RC_HX + g] = h as u32;
         }
@@ -105,10 +132,11 @@ impl RadarSetup {
 
 /// Summarises one chunk from its pieces; the answer's `extra` is the elements that saturated.
 pub fn radar_chunk(core: &mut CoreLink, chunk: u64, pieces: &[Piece]) -> Result<Ack, String> {
-    let mut p = Vec::with_capacity(pieces.len() * fw::RP_WORDS);
+    let mut p = Vec::with_capacity(pieces.len() * fw::RP_WORDS_PACKED);
     for q in pieces {
         let [lo, hi] = halves(q.addr);
         p.extend([lo, hi, q.elems as u32, q.head as u32, q.chan as u32]);
+        p.extend(q.steps.map(halves).into_iter().flatten());
     }
     core.request(fw::REQ_RADAR_CHUNK, [chunk as u32, pieces.len() as u32, 0, 0], &p, TIMEOUT)
 }
@@ -446,7 +474,7 @@ mod tests {
     #[test]
     fn a_run_inside_one_window_is_one_piece() {
         let p = pieces(0x1001_6001_1000_0200, 4096, 2, 256, 2).unwrap();
-        assert_eq!(p, vec![Piece { addr: 0x1001_6001_1000_0200, elems: 2048, head: 2, chan: 0 }]);
+        assert_eq!(p, vec![Piece { addr: 0x1001_6001_1000_0200, elems: 2048, head: 2, chan: 0, steps: None }]);
     }
 
     #[test]
@@ -455,8 +483,8 @@ mod tests {
         let addr = 0x1001_6001_2000_0000 - 300;
         let p = pieces(addr, 1024, 1, 256, 2).unwrap();
         assert_eq!(p.len(), 2);
-        assert_eq!(p[0], Piece { addr, elems: 150, head: 1, chan: 0 });
-        assert_eq!(p[1], Piece { addr: 0x1001_6001_2000_0000, elems: 362, head: 1, chan: 150 });
+        assert_eq!(p[0], Piece { addr, elems: 150, head: 1, chan: 0, steps: None });
+        assert_eq!(p[1], Piece { addr: 0x1001_6001_2000_0000, elems: 362, head: 1, chan: 150, steps: None });
         // every piece inside one window, the pieces cover the run in order
         for q in &p {
             let off = q.addr % fw::WIN_SPAN;
@@ -478,7 +506,7 @@ mod tests {
     #[test]
     fn config_words_follow_the_layout() {
         let s = RadarSetup {
-            shape: RadarShape { nkv: 4, dh: 256, elem: 1, gq: 6, k_base: 122, hx: vec![1, -2, 0, 3], lut: (0..256).map(|i| i - 128).collect() },
+            shape: RadarShape { nkv: 4, dh: 256, elem: 1, gq: 6, k_base: 122, hx: vec![1, -2, 0, 3], lut: (0..256).map(|i| i - 128).collect(), pos: 2048, packed: false },
             cap: 1024,
             sum_addr: 0x1001_6002_3000_0100,
         };
