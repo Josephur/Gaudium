@@ -219,10 +219,25 @@ pub fn fingerprint(cfg: &EngineConfig) -> Result<String, String> {
     h.update_str(&format!("{:?}|{:?}", cfg.precision, cfg.kv_dtype));
     crate::dfusion::checkpoint_fingerprint(&cfg.model_dir, &mut h)
         .map_err(|e| format!("fingerprint {}: {e}", cfg.model_dir.display()))?;
-    if let Some(table) = &cfg.fp8_act {
-        h.update(&std::fs::read(table).map_err(|e| format!("read {}: {e}", table.display()))?);
-    }
+    act_table(cfg, &mut h)?;
     Ok(h.finalize_hex())
+}
+
+/// The activation-scale table in a fingerprint: the one the load reads, wherever it is found
+/// (the setting, `GAUDIUM_FP8_ACT`, or the default place beside the model). A BF16 load reads
+/// none. An FP8 load cannot run without one. `auto` takes FP8 only for a quantised checkpoint,
+/// so its table counts when there is one.
+// TODO(rusty-bends-overhaul): every byte of the table an FP8 load reads is in its fingerprint.
+fn act_table(cfg: &EngineConfig, h: &mut Sha256) -> Result<(), String> {
+    use crate::engine::fp8_graph::WeightPrecision;
+    let table = crate::engine::fp8_pack::act_path_of(cfg);
+    match (cfg.precision, std::fs::read(&table)) {
+        (WeightPrecision::Bf16, _) => {}
+        (_, Ok(bytes)) => h.update(&bytes),
+        (WeightPrecision::Auto, Err(_)) => {}
+        (_, Err(e)) => return Err(format!("read {}: {e}", table.display())),
+    }
+    Ok(())
 }
 
 /// Where the probes of another precision or checkpoint of the same model directory rest once a
@@ -252,7 +267,11 @@ fn set_aside(cache: &Path) -> Result<(), String> {
         Some(key) => keyed_path(cache, &key),
         None => cache.with_file_name("probes.previous.json"),
     };
-    std::fs::rename(cache, &to).map_err(|e| format!("keep {} as {}: {e}", cache.display(), to.display()))
+    std::fs::rename(cache, &to).map_err(|e| format!("keep {} as {}: {e}", cache.display(), to.display()))?;
+    // neither path holds what this process read from it
+    probes::forget(cache);
+    probes::forget(&to);
+    Ok(())
 }
 
 /// The probes at `path` and the fingerprint they were made for (`None`: made by hand).
@@ -358,6 +377,8 @@ fn write_private(path: &Path, text: &str) -> Result<(), String> {
         f.sync_all()?;
         std::fs::rename(&tmp, path)
     })();
+    // a set this process read from `path` earlier is not the file's any more
+    probes::forget(path);
     done.map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         format!("write {}: {e}", path.display())
@@ -394,6 +415,30 @@ fn starts_reasoning(prompt: &[u8], open: &[u8], close: &[u8]) -> bool {
         _ => false,
     }
 }
+
+/// Why a calibration gave no file.
+#[derive(Debug, PartialEq)]
+enum Miss {
+    /// A stop was requested (SIGINT or SIGTERM). Replies may have been cut short, so nothing
+    /// is trained, nothing is written and no failure is recorded.
+    Stopped,
+    Failed(String),
+}
+
+impl From<String> for Miss {
+    fn from(why: String) -> Self {
+        Self::Failed(why)
+    }
+}
+
+impl From<&str> for Miss {
+    fn from(why: &str) -> Self {
+        Self::Failed(why.to_string())
+    }
+}
+
+/// What a load that was stopped while it made its probes fails with.
+const STOPPED: &str = "a stop was requested while the model's probes were being made";
 
 struct Captured {
     hidden: usize,
@@ -438,7 +483,9 @@ fn answer(
     Ok((tokens, lps))
 }
 
-fn capture_rows(engine: &mut dyn GenEngine, chat: &Chat<'_>, file: &Path) -> Result<Captured, String> {
+// TODO(rusty-bends-overhaul): no reply that began before a stop request and ended after it
+// reaches the trainer.
+fn capture_rows(engine: &mut dyn GenEngine, chat: &Chat<'_>, file: &Path, stop: &dyn Fn() -> bool) -> Result<Captured, Miss> {
     if !file.exists() {
         return Err("this load keeps no rows for probes: the mind reader is off for this model".into());
     }
@@ -452,6 +499,9 @@ fn capture_rows(engine: &mut dyn GenEngine, chat: &Chat<'_>, file: &Path) -> Res
     let mut logprobs = true;
     let mut last_request = None;
     for index in 0..ROUNDS * ROUND {
+        if stop() {
+            return Err(Miss::Stopped);
+        }
         if start.elapsed() >= BUDGET {
             eprintln!("[gaudium] mind reader calibration: the {} s budget ended after {index} prompts", BUDGET.as_secs());
             break;
@@ -459,17 +509,21 @@ fn capture_rows(engine: &mut dyn GenEngine, chat: &Chat<'_>, file: &Path) -> Res
         let _busy = crate::live_report::busy(format!("calibrating probes: prompt {} of {}", index + 1, ROUNDS * ROUND));
         let (text, asked, think) = prompt(index);
         let ids = (chat.prompt)(&text, think)?;
-        let (tokens, lps) = match answer(engine, chat, &ids, logprobs) {
-            Ok(done) => done,
+        let answered = match answer(engine, chat, &ids, logprobs) {
             // an engine without a probability readout is asked again without one, once
-            Err(why) if logprobs && index == 0 && !engine.is_poisoned() => {
+            Err(why) if logprobs && index == 0 && !engine.is_poisoned() && !stop() => {
                 eprintln!("[gaudium] mind reader calibration: no token probabilities from this engine ({why}); the 'uncertain' probe is skipped");
                 out.no_logprobs = Some(why);
                 logprobs = false;
-                answer(engine, chat, &ids, false)?
+                answer(engine, chat, &ids, false)
             }
-            Err(why) => return Err(why),
+            other => other,
         };
+        // a stop ends a reply early, as a success or as an error: either way it is not a reply
+        if stop() {
+            return Err(Miss::Stopped);
+        }
+        let (tokens, lps) = answered?;
         let pieces: Vec<Vec<u8>> = tokens.iter().map(|&t| chat.tokenizer.token_bytes(t).to_vec()).collect();
         let prompt_text: Vec<u8> = ids.iter().flat_map(|&t| chat.tokenizer.token_bytes(t).iter().copied()).collect();
         let labels = train::label_reply(&Reply {
@@ -614,7 +668,13 @@ impl Drop for Scratch {
     }
 }
 
-fn calibrate(cfg: &EngineConfig, chat: &Chat<'_>, open: Load<'_>, cache: &Path, key: &str) -> Result<(), String> {
+fn calibrate(cfg: &EngineConfig, chat: &Chat<'_>, open: Load<'_>, cache: &Path, key: &str, stop: &dyn Fn() -> bool) -> Result<(), Miss> {
+    // once a stop is requested nothing else is opened, trained or written, and whatever
+    // failed after it is the stop's doing
+    let stopped = |miss: Miss| if stop() { Miss::Stopped } else { miss };
+    if stop() {
+        return Err(Miss::Stopped);
+    }
     let dir = cache.parent().ok_or("no directory for the model's probes")?;
     std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     let previous = read(cache).ok().map(|(set, _)| set);
@@ -631,17 +691,20 @@ fn calibrate(cfg: &EngineConfig, chat: &Chat<'_>, open: Load<'_>, cache: &Path, 
     );
     let _scratch = Scratch(file.clone());
     let _ = std::fs::remove_file(&file);
-    let mut engine = open(&capture_cfg)?;
+    let mut engine = open(&capture_cfg).map_err(|why| stopped(why.into()))?;
     let model = cfg.model_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let captured = capture_rows(&mut *engine, chat, &file);
+    let captured = capture_rows(&mut *engine, chat, &file, stop);
     // the capture engine is closed before anything else opens the card
     let teardown = engine.teardown_status();
     let poisoned = engine.is_poisoned();
     drop(engine);
     if let Some(why) = teardown.and_then(|t| t.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()) {
-        return Err(format!("the calibration engine did not close cleanly: {why}"));
+        return Err(stopped(format!("the calibration engine did not close cleanly: {why}").into()));
     }
-    let captured = captured?;
+    let captured = captured.map_err(stopped)?;
+    if stop() {
+        return Err(Miss::Stopped);
+    }
     if poisoned {
         return Err("the calibration engine failed".into());
     }
@@ -649,6 +712,9 @@ fn calibrate(cfg: &EngineConfig, chat: &Chat<'_>, open: Load<'_>, cache: &Path, 
     let (set, report) = train_on(&captured, &model, unit, key, &format!("{:?}", cfg.precision), previous.as_ref())?;
     print(&report);
     let set = set.ok_or("no probe beat the trivial guess on the held-out prompts")?;
+    if stop() {
+        return Err(Miss::Stopped);
+    }
     set_aside(cache)?;
     write_private(cache, &file_json(&set, &report))?;
     eprintln!("[gaudium] mind reader: wrote {} probes of unit {unit} to {}", set.probes.len(), cache.display());
@@ -659,18 +725,20 @@ fn calibrate(cfg: &EngineConfig, chat: &Chat<'_>, open: Load<'_>, cache: &Path, 
 /// file made for this checkpoint and precision, which `make` writes when there is none. A
 /// calibration that fails leaves the model without the mind reader, and says why: the reason is
 /// the load's, as for any feature a model cannot take, and it is not tried again in this process.
-fn settle(id: Option<&str>, cfg: &EngineConfig, make: impl FnOnce(&Path, &str) -> Result<(), String>) -> EngineConfig {
+/// A calibration that was stopped is `Err`: it leaves no file and no recorded failure.
+fn settle(id: Option<&str>, cfg: &EngineConfig, make: impl FnOnce(&Path, &str) -> Result<(), Miss>) -> Result<EngineConfig, String> {
     let mut resolved = cfg.clone();
     if !cfg.probes_file.as_deref().is_some_and(options::probes_auto) {
-        return resolved;
+        return Ok(resolved);
     }
     let cache = cache_path(&cfg.model_dir);
     let failed = cache.with_file_name(probes::FAILED_NAME);
     if probes::failure_recorded(&failed) {
         resolved.probes_file = Some(failed);
-        return resolved;
+        return Ok(resolved);
     }
-    let ready = fingerprint(cfg).and_then(|key| {
+    let ready = (|| -> Result<PathBuf, Miss> {
+        let key = fingerprint(cfg)?;
         let file = match fresh(&cache, &key) {
             Some(file) => file,
             None => {
@@ -678,40 +746,65 @@ fn settle(id: Option<&str>, cfg: &EngineConfig, make: impl FnOnce(&Path, &str) -
                 cache.clone()
             }
         };
-        probes::load(&file).map(|_| file)
-    });
+        probes::load(&file)?;
+        Ok(file)
+    })();
     match ready {
         Ok(file) => {
             probes::set_calibrated(id, &file);
             resolved.probes_file = Some(file);
         }
-        Err(why) => {
+        Err(Miss::Stopped) => return Err(STOPPED.to_string()),
+        Err(Miss::Failed(why)) => {
             eprintln!("[gaudium] mind reader: no probes for this model: {why}");
             probes::set_failure(&failed, format!("this model has no calibrated probes: {why}"));
             resolved.probes_file = Some(failed);
         }
     }
-    resolved
+    Ok(resolved)
 }
 
 /// Loads `cfg`'s engine. A model that makes its own probes (`--mind-reader auto`) is loaded
 /// with the file made for this checkpoint and precision; if there is none, this load makes it
 /// first (see [`settle`]). `chat`: the model's chat form, or why this load cannot calibrate.
+/// A stop request (SIGINT or SIGTERM) during the calibration fails the load: nothing is
+/// written, and the engine is not opened again.
 pub fn load(id: Option<&str>, cfg: &EngineConfig, chat: Result<&Chat<'_>, &str>, open: Load<'_>) -> Result<Box<dyn GenEngine>, String> {
+    load_until(id, cfg, chat, open, &crate::signals::term_requested)
+}
+
+/// [`load`] with the stop request given.
+// TODO(rusty-bends-overhaul): a load whose calibration saw a stop request opens no engine
+// after it.
+fn load_until(id: Option<&str>, cfg: &EngineConfig, chat: Result<&Chat<'_>, &str>, open: Load<'_>, stop: &dyn Fn() -> bool) -> Result<Box<dyn GenEngine>, String> {
+    let mut made = false;
     let resolved = settle(id, cfg, |cache, key| {
-        calibrate(cfg, chat?, open, cache, key)?;
+        if stop() {
+            return Err(Miss::Stopped);
+        }
+        calibrate(cfg, chat?, open, cache, key, stop)?;
+        made = true;
         // what the capture load left off is not what the model is served without
         options::begin_load();
         Ok(())
-    });
+    })?;
+    if made && stop() {
+        return Err(STOPPED.to_string());
+    }
     open(&resolved)
 }
 
 /// `cfg` for a load that reads calibrated probes but makes none (`why`: the reason it makes
 /// none, given when there are none for this checkpoint and precision).
 pub fn cached(id: Option<&str>, cfg: &EngineConfig, why: &str) -> EngineConfig {
-    settle(id, cfg, |_, _| Err(why.to_string()))
+    // (a load that makes nothing is never stopped while making)
+    settle(id, cfg, |_, _| Err(Miss::Failed(why.to_string()))).unwrap_or_else(|_| cfg.clone())
 }
+
+// (the tests that drive a calibration with an engine of their own)
+#[cfg(test)]
+#[path = "calibrate_tests.rs"]
+mod driven_tests;
 
 #[cfg(test)]
 mod tests {
@@ -854,6 +947,35 @@ mod tests {
         assert_eq!(fresh(&cache, &fp8), None);
         set_aside(&cache).unwrap();
         assert!(!cache.exists() && dir.join("probes.previous.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // One process that loads a model directory at a second precision reads the second file:
+    // the set it read from the same path before is not kept for it.
+    #[test]
+    fn a_replaced_probes_file_is_read_again() {
+        let dir = std::env::temp_dir().join(format!("gaudium-probes-reread-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = dir.join(FILE_NAME);
+        let (bf16, fp8) = ("b".repeat(64), "f".repeat(64));
+        let write = |rows: &Captured, unit: u64, key: &str| {
+            let (set, report) = train_on(rows, "M", unit, key, "any", None).unwrap();
+            set_aside(&cache).unwrap();
+            write_private(&cache, &file_json(&set.unwrap(), &report)).unwrap();
+        };
+        write(&captured(80, false), 59, &bf16);
+        let first = probes::load(&cache).unwrap();
+        assert_eq!(first.layer, 59);
+        write(&captured(80, true), 58, &fp8);
+        let second = probes::load(&cache).unwrap();
+        assert_eq!(second.layer, 58, "the set of the replaced file was served again");
+        assert_ne!(second.probes[0].weights, first.probes[0].weights);
+        // the older file is read from where it rests, not from what the cache path held
+        assert_eq!(probes::load(&keyed_path(&cache, &bf16)).unwrap().layer, 59);
+        // a file written over one that was read at the same path is read again too
+        write_private(&cache, &std::fs::read_to_string(keyed_path(&cache, &bf16)).unwrap()).unwrap();
+        assert_eq!(probes::load(&cache).unwrap().layer, 59);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

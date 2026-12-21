@@ -234,6 +234,12 @@ pub fn load(path: &Path) -> Result<Arc<ProbeSet>, String> {
     Ok(Arc::clone(loaded_files().entry(path.to_path_buf()).or_insert(set)))
 }
 
+/// Drops what this process read from `path`: the file there was replaced or moved, so the next
+/// [`load`] reads it again. Sets already handed out are unchanged.
+pub fn forget(path: &Path) {
+    loaded_files().remove(path);
+}
+
 /// The probes of `path` if this process has read them (for what the server says a model has).
 pub fn loaded(path: &Path) -> Option<Arc<ProbeSet>> {
     loaded_files().get(path).cloned()

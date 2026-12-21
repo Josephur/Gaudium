@@ -116,8 +116,9 @@ or prompt is named per model: the steps below use only what the engine's tap int
 (`docs/observatory.md`, "The tap interface").
 
 1. **Is there a file for this checkpoint and precision?** The file carries a fingerprint of the checkpoint
-   (its `config.json` and the name, size and modification time of every weight file), the weight precision,
-   the KV precision and the activation scales. A file with the same fingerprint is used as it is. A file
+   (its `config.json`, its tokenizer, and for every weight file the name, the size and sampled byte ranges
+   of its contents), the weight precision, the KV precision and the activation-scale table an FP8 load
+   reads, wherever it is found (the setting, `GAUDIUM_FP8_ACT` or the default place beside the model). A file with the same fingerprint is used as it is. A file
    with another one (another checkpoint, BF16 probes beside an FP8 load) is never used: the probes are made
    again, and the old ones are first scored on the new rows (step 4). The old file is not lost: it is
    renamed to `probes.<first 12 digits of its fingerprint>.json` and found again by a load it was made

@@ -1,0 +1,158 @@
+//! Calibrations driven through an engine of the test's own, and the checkpoint they are keyed on.
+
+use super::*;
+
+/// A directory that fingerprints as a checkpoint, and the configuration of an automatic load of it.
+fn checkpoint(tag: &str) -> (PathBuf, EngineConfig) {
+    let dir = std::env::temp_dir().join(format!("gaudium-probes-{tag}-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let model = dir.join("M");
+    std::fs::create_dir_all(&model).unwrap();
+    for (name, text) in [("config.json", "{}"), ("tokenizer.json", "{}"), ("model.safetensors", "w")] {
+        std::fs::write(model.join(name), text).unwrap();
+    }
+    let mut cfg = EngineConfig::new(model, PathBuf::new());
+    cfg.probes_file = Some(PathBuf::from(options::PROBES_AUTO));
+    cfg.fp8_act = None;
+    (dir, cfg)
+}
+
+#[test]
+fn the_fingerprint_holds_the_table_an_fp8_load_reads_wherever_it_is() {
+    use crate::engine::fp8_graph::WeightPrecision;
+    let (dir, mut cfg) = checkpoint("act");
+    let digest = |cfg: &EngineConfig| {
+        let mut h = Sha256::new();
+        act_table(cfg, &mut h).map(|()| h.finalize_hex())
+    };
+    let none = Sha256::new().finalize_hex();
+    let table = crate::engine::fp8_pack::act_path_of(&cfg);
+    if !table.starts_with(&dir) {
+        // the environment of this test run names a table of its own: the default place,
+        // which this test is about, is not read
+        eprintln!("skipped: the environment names an activation table ({})", table.display());
+        return;
+    }
+    // no table: an FP8 load has nothing to run with, the others read none
+    cfg.precision = WeightPrecision::Fp8;
+    assert!(digest(&cfg).unwrap_err().contains("act_scales"));
+    cfg.precision = WeightPrecision::Auto;
+    assert_eq!(digest(&cfg).unwrap(), none);
+    // the default table is in an FP8 fingerprint without being named, and its contents count
+    std::fs::create_dir_all(table.parent().unwrap()).unwrap();
+    std::fs::write(&table, "site 1.0\n").unwrap();
+    cfg.precision = WeightPrecision::Fp8;
+    let first = digest(&cfg).unwrap();
+    assert_ne!(first, none);
+    assert_eq!(fingerprint(&cfg).unwrap(), fingerprint(&cfg).unwrap());
+    let key = fingerprint(&cfg).unwrap();
+    std::fs::write(&table, "site 2.0\n").unwrap();
+    assert_ne!(digest(&cfg).unwrap(), first);
+    assert_ne!(fingerprint(&cfg).unwrap(), key);
+    // a named table takes the default one's place
+    let named = dir.join("named.txt");
+    std::fs::write(&named, "site 1.0\n").unwrap();
+    cfg.fp8_act = Some(named);
+    assert_eq!(digest(&cfg).unwrap(), first);
+    // a BF16 load reads no table
+    cfg.precision = WeightPrecision::Bf16;
+    assert_eq!(digest(&cfg).unwrap(), none);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// SIGTERM during a calibration: the engine ends the reply early and as a success. The
+// calibration must not train on it, write a file, record a failure or open the model again.
+#[test]
+fn a_stop_during_calibration_leaves_no_file_no_failure_and_opens_nothing_more() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    struct Stopper {
+        stop: Arc<AtomicBool>,
+        asked: Arc<AtomicUsize>,
+    }
+    impl GenEngine for Stopper {
+        fn spec(&self) -> &crate::engine::ModelSpec {
+            unreachable!("a calibration reads no model description")
+        }
+        fn max_ctx(&self) -> u64 {
+            4096
+        }
+        fn hbm_bytes(&self) -> [u64; 5] {
+            [0; 5]
+        }
+        fn generate_cancellable(
+            &mut self,
+            _prompt: &[i32],
+            _params: &GenParams,
+            _cancel: Option<&AtomicBool>,
+            on_token: &mut dyn FnMut(i32),
+        ) -> Result<crate::engine::GenReport, String> {
+            self.asked.fetch_add(1, Ordering::Relaxed);
+            on_token(65);
+            self.stop.store(true, Ordering::Relaxed);
+            Ok(crate::engine::GenReport::default())
+        }
+    }
+    let (dir, cfg) = checkpoint("stop");
+    let cache = cache_path(&cfg.model_dir);
+    let failed = cache.with_file_name(probes::FAILED_NAME);
+    let (stop, asked, opens) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)), AtomicUsize::new(0));
+    let open = |c: &EngineConfig| -> Result<Box<dyn GenEngine>, String> {
+        opens.fetch_add(1, Ordering::Relaxed);
+        // the capture load begins the file its rows go to
+        capture::Writer::open(c.probes_file.as_deref().unwrap(), 59, 12)?;
+        Ok(Box::new(Stopper { stop: Arc::clone(&stop), asked: Arc::clone(&asked) }))
+    };
+    let tokenizer = crate::tokenizer::test_tokenizer(&[]);
+    let prompt = |text: &str, _think: bool| Ok(text.bytes().map(i32::from).collect());
+    let chat = Chat { tokenizer: &tokenizer, prompt: &prompt, think_open: "<think>", think_close: "</think>", eos: &[] };
+    let requested = || stop.load(Ordering::Relaxed);
+    let nothing_left = || {
+        let left: Vec<_> = std::fs::read_dir(cache.parent().unwrap()).map(|d| d.flatten().map(|e| e.file_name()).collect()).unwrap_or_default();
+        assert!(left.is_empty(), "{left:?}");
+        assert!(!probes::failure_recorded(&failed));
+    };
+    // the stop arrives inside the first reply: one prompt asked, one engine opened
+    let stopped = load_until(None, &cfg, Ok(&chat), &open, &requested).err().unwrap();
+    assert_eq!(stopped, STOPPED);
+    assert_eq!((opens.load(Ordering::Relaxed), asked.load(Ordering::Relaxed)), (1, 1));
+    nothing_left();
+    // a load that begins after the stop opens nothing at all
+    assert_eq!(load_until(None, &cfg, Ok(&chat), &open, &requested).err().unwrap(), STOPPED);
+    assert_eq!((opens.load(Ordering::Relaxed), asked.load(Ordering::Relaxed)), (1, 1));
+    nothing_left();
+    // without a stop the same short replies are a failed calibration, which is recorded
+    stop.store(false, Ordering::Relaxed);
+    struct Quiet(Stopper);
+    impl GenEngine for Quiet {
+        fn spec(&self) -> &crate::engine::ModelSpec {
+            self.0.spec()
+        }
+        fn max_ctx(&self) -> u64 {
+            4096
+        }
+        fn hbm_bytes(&self) -> [u64; 5] {
+            [0; 5]
+        }
+        fn generate_cancellable(
+            &mut self,
+            _prompt: &[i32],
+            _params: &GenParams,
+            _cancel: Option<&AtomicBool>,
+            on_token: &mut dyn FnMut(i32),
+        ) -> Result<crate::engine::GenReport, String> {
+            on_token(65);
+            Ok(crate::engine::GenReport::default())
+        }
+    }
+    let quiet = |c: &EngineConfig| -> Result<Box<dyn GenEngine>, String> {
+        opens.fetch_add(1, Ordering::Relaxed);
+        if c.probes_file.as_deref().is_some_and(probes::capture_request) {
+            capture::Writer::open(c.probes_file.as_deref().unwrap(), 59, 12)?;
+        }
+        Ok(Box::new(Quiet(Stopper { stop: Arc::clone(&stop), asked: Arc::clone(&asked) })))
+    };
+    assert!(load_until(None, &cfg, Ok(&chat), &quiet, &requested).is_ok());
+    assert!(probes::failure_recorded(&failed) && !cache.exists());
+    assert_eq!(opens.load(Ordering::Relaxed), 3);
+    let _ = std::fs::remove_dir_all(&dir);
+}
