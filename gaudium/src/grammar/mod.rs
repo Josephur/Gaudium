@@ -24,6 +24,8 @@
 //! here with Rust tests (one differential against `crate::json::parse_json`).
 
 pub mod build;
+mod calendar;
+mod range;
 pub mod constraint;
 pub mod vocab;
 
@@ -191,7 +193,9 @@ pub enum Node {
     Ws,
     /// A JSON string whose raw bytes hold none of `forbid` (at most 3 patterns, each shorter
     /// than 256 bytes and without a quote): the tags a reply parser splits the text at.
-    Str { forbid: Vec<Pat> },
+    Str { forbid: Vec<Pat>, min: u32, max: u32 },
+    Calendar(calendar::Calendar),
+    Bounded(range::Range),
     /// A JSON number (`integer`: no fraction, no exponent).
     Num { integer: bool },
     /// Literal alternatives (a trie root): enum values, a const, a tool name.
@@ -201,6 +205,7 @@ pub enum Node {
     /// An object with free keys (each a `key` string node), every value matching `value`.
     Map { key: NodeId, value: NodeId },
     Array {
+        prefix: Vec<NodeId>,
         items: NodeId,
         min: u32,
         max: u32,
@@ -217,7 +222,7 @@ pub enum Node {
 pub struct Frame {
     pub node: NodeId,
     pub ph: u8,
-    /// Whitespace bytes in the current run (JSON containers).
+    /// Run of whitespace (containers), escape state (strings) or bound flags (numbers).
     pub w: u8,
     pub x: u32,
     /// An object's position while its key is read; a string's matched lengths of its forbidden
@@ -293,11 +298,19 @@ const S_HEX: u8 = 3;
 const S_LOW_BS: u8 = 4;
 const S_LOW_U: u8 = 5;
 const S_LOW_HEX: u8 = 6;
-// a `\u` escape's state in `x`: digits read (low bits), its first digit was `D`, it is a high
+// a `\u` escape's state in `w`: digits read (low bits), its first digit was `D`, it is a high
 // surrogate (known after the second digit)
-const HEX_COUNT: u32 = 0xFF;
-const HEX_D: u32 = 1 << 8;
-const HEX_HIGH: u32 = 1 << 9;
+const HEX_COUNT: u8 = 3;
+const HEX_D: u8 = 4;
+const HEX_HIGH: u8 = 8;
+// Remaining continuation bytes and the restricted second byte of a UTF-8 scalar.
+const S_ONE: u8 = 7;
+const S_TWO: u8 = 8;
+const S_THREE: u8 = 9;
+const S_E0: u8 = 10;
+const S_ED: u8 = 11;
+const S_F0: u8 = 12;
+const S_F4: u8 = 13;
 // Num
 const N_START: u8 = 0;
 const N_MINUS: u8 = 1;
@@ -473,6 +486,7 @@ impl Grammar {
             Node::Lit(b) => f.x as usize == b.len(),
             Node::Ws => true,
             Node::Rep(_) => f.ph == REP_READY,
+            Node::Bounded(range) => range.complete(f),
             Node::Num { .. } => matches!(f.ph, N_ZERO | N_INT | N_FRAC | N_EXP),
             Node::Switch(_) => self.tries[f.x as usize].leaf == FINISH,
             Node::Text { .. } => f.ph == T_TEXT,
@@ -517,10 +531,10 @@ impl Grammar {
                 top.w = 0;
                 out.push(st);
             }
-            Node::Array { min, max, .. } if top.ph == A_ITEM => {
+            Node::Array { min, max, prefix, .. } if top.ph == A_ITEM => {
                 top.ph = A_AFTER;
                 top.w = 0;
-                if *min > 0 || *max != u32::MAX {
+                if top.x < *min || (top.x as usize) < prefix.len() || *max != u32::MAX {
                     top.x += 1;
                 }
                 out.push(st);
@@ -623,7 +637,17 @@ impl Grammar {
                     self.enter_feed(st, g, *child, b, out, fuel, w);
                 }
             }
-            Node::Str { forbid } => {
+            Node::Calendar(format) => {
+                if let Some(next) = format.step(f, b) {
+                    Self::set_top(st, next, out);
+                }
+            }
+            Node::Bounded(range) => {
+                if let Some(next) = range.step(f, b) {
+                    Self::set_top(st, next, out);
+                }
+            }
+            Node::Str { forbid, min, max } => {
                 if f.ph != S_START {
                     // every raw byte of the body, escapes included, is what a parser searches
                     match Self::forbid_next(forbid, f.y, b) {
@@ -638,12 +662,44 @@ impl Grammar {
                     }
                     S_NORMAL => {
                         if b == b'"' {
+                            if f.x < *min {
+                                return;
+                            }
                             g.ph = DONE;
-                        } else if b == b'\\' {
-                            g.ph = S_ESC;
-                        } else if b < 0x20 {
+                        } else if b < 0x20 || f.x >= *max {
                             return;
+                        } else {
+                            // Count a scalar at its first byte, including a whole escape
+                            // or surrogate pair. No closing quote can interrupt it.
+                            if f.x < *min || *max != u32::MAX {
+                                g.x += 1;
+                            }
+                            g.ph = match b {
+                                b'\\' => S_ESC,
+                                0x20..=0x7f => S_NORMAL,
+                                _ if *min == 0 && *max == u32::MAX => S_NORMAL,
+                                0xc2..=0xdf => S_ONE,
+                                0xe0 => S_E0,
+                                0xed => S_ED,
+                                0xe1..=0xef => S_TWO,
+                                0xf0 => S_F0,
+                                0xf4 => S_F4,
+                                0xf1..=0xf3 => S_THREE,
+                                _ => return,
+                            };
                         }
+                        Self::set_top(st, g, out);
+                    }
+                    S_ONE..=S_F4 if (0x80..=0xbf).contains(&b) => {
+                        g.ph = match f.ph {
+                            S_ONE => S_NORMAL,
+                            S_TWO | S_THREE => f.ph - 1,
+                            S_E0 if b >= 0xa0 => S_ONE,
+                            S_ED if b <= 0x9f => S_ONE,
+                            S_F0 if b >= 0x90 => S_TWO,
+                            S_F4 if b <= 0x8f => S_TWO,
+                            _ => return,
+                        };
                         Self::set_top(st, g, out);
                     }
                     S_ESC => {
@@ -651,7 +707,7 @@ impl Grammar {
                             g.ph = S_NORMAL;
                         } else if b == b'u' {
                             g.ph = S_HEX;
-                            g.x = 0;
+                            g.w = 0;
                         } else {
                             return;
                         }
@@ -664,17 +720,17 @@ impl Grammar {
                     S_HEX | S_LOW_HEX if b.is_ascii_hexdigit() => {
                         let low = f.ph == S_LOW_HEX;
                         let v = (b as char).to_digit(16).unwrap_or(0);
-                        let d = f.x & HEX_D != 0;
-                        g.x = match f.x & HEX_COUNT {
+                        let d = f.w & HEX_D != 0;
+                        g.w = match f.w & HEX_COUNT {
                             0 if low && v != 0xD => return,
                             0 => 1 | if v == 0xD { HEX_D } else { 0 },
                             // a low half needs DC-DF; outside one, DC-DF is a lone low half
                             1 if low && v < 0xC => return,
                             1 if !low && d && v >= 0xC => return,
                             1 => 2 | if !low && d && v >= 0x8 { HEX_HIGH } else { 0 },
-                            2 => 3 | (f.x & HEX_HIGH),
+                            2 => 3 | (f.w & HEX_HIGH),
                             _ => {
-                                g.ph = if f.x & HEX_HIGH != 0 { S_LOW_BS } else { S_NORMAL };
+                                g.ph = if f.w & HEX_HIGH != 0 { S_LOW_BS } else { S_NORMAL };
                                 0
                             }
                         };
@@ -686,7 +742,7 @@ impl Grammar {
                     }
                     S_LOW_U if b == b'u' => {
                         g.ph = S_LOW_HEX;
-                        g.x = 0;
+                        g.w = 0;
                         Self::set_top(st, g, out);
                     }
                     _ => {}
@@ -839,7 +895,7 @@ impl Grammar {
                 }
                 _ => {}
             },
-            Node::Array { items, min, max } => match f.ph {
+            Node::Array { prefix, items, min, max } => match f.ph {
                 A_OPEN if b == b'[' => {
                     g.ph = A_FIRST;
                     Self::set_top(st, g, out);
@@ -855,7 +911,8 @@ impl Grammar {
                     }
                     g.ph = A_ITEM;
                     g.w = 0;
-                    self.enter_feed(st, g, *items, b, out, fuel, w);
+                    let child = prefix.get(f.x as usize).copied().unwrap_or(*items);
+                    self.enter_feed(st, g, child, b, out, fuel, w);
                 }
                 A_AFTER if b == b',' && f.x < *max => {
                     g.ph = A_COMMA;
@@ -917,7 +974,7 @@ impl Grammar {
         let mut set = [0u64; 4];
         let mut add = |b: u8| set[(b >> 6) as usize] |= 1 << (b & 63);
         match &self.nodes[f.node as usize] {
-            Node::Str { forbid } if f.ph == S_NORMAL && f.y == 0 => {
+            Node::Str { forbid, min: 0, max: u32::MAX } if f.ph == S_NORMAL && f.y == 0 => {
                 add(b'"');
                 add(b'\\');
                 for b in 0..0x20u8 {

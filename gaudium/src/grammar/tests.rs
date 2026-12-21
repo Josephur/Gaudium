@@ -208,10 +208,10 @@ fn any_of_refs_and_recursion() {
 fn unsupported_keywords_are_named() {
     for (s, kw) in [
         (r#"{"type":"string","pattern":"^a$"}"#, "pattern"),
-        (r#"{"type":"string","format":"date"}"#, "format"),
-        (r#"{"type":"integer","minimum":0}"#, "minimum"),
+        (r#"{"type":"string","format":"unknown"}"#, "format"),
+        (r#"{"type":"integer","minimum":"0"}"#, "minimum"),
         (r#"{"oneOf":[{"type":"string"}]}"#, "oneOf"),
-        (r#"{"type":"object","properties":{"a":{"type":"string","maxLength":3}}}"#, "maxLength"),
+        (r#"{"type":"object","properties":{"a":{"type":"string","maxLength":-1}}}"#, "maxLength"),
         (r#"{"allOf":[{"type":"string"},{"type":"integer"}]}"#, "allOf"),
         (r#"{"$ref":"https://example.com/s.json"}"#, "$ref"),
     ] {
@@ -347,6 +347,8 @@ fn a_literal_string_parameter_checks_its_keywords() {
         ))),
     };
     for (p, kw) in [
+        (r#"{"type":"string","minLength":2}"#, "minLength"),
+        (r#"{"type":"string","format":"date-time"}"#, "format"),
         (r#"{"type":"string","const":"a","minLength":2}"#, "minLength"),
         (r#"{"type":"string","enum":["a","b"],"pattern":"^a$"}"#, "pattern"),
         (r#"{"type":"string","const":"a","enum":["a"]}"#, "const"),
@@ -980,7 +982,7 @@ fn a_strict_tools_root_keywords_are_never_ignored() {
 #[test]
 fn long_keys_nested_deep_keep_a_short_message() {
     let key = "k".repeat(64 << 10);
-    let mut s = r#"{"type":"string","minLength":1}"#.to_string();
+    let mut s = r#"{"type":"string","minLength":-1}"#.to_string();
     for _ in 0..31 {
         s = format!(r#"{{"type":"object","properties":{{"{key}":{s}}}}}"#);
     }
@@ -1045,5 +1047,121 @@ fn logprobs_of_a_constrained_pick_report_only_admitted_tokens() {
             st.commit(&p, tok).unwrap();
             c.commit(tok).unwrap();
         }
+    }
+}
+
+#[test]
+fn bounded_strings_count_unicode_scalars_across_escapes_and_token_boundaries() {
+    let gram = |s: &str| build::schema_doc(&schema(s)).unwrap();
+    let g = gram(r#"{"type":"string","minLength":1,"maxLength":1}"#);
+    for x in [r#""a""#, r#""é""#, r#""水""#, r#""🦀""#, r#""\u0000""#, r#""\uD83D\uDE00""#, r#""\n""#, r#""\\""#] {
+        assert!(accepts(&g, x), "{x}");
+    }
+    for x in [r#""""#, r#""é""#, r#""ab""#, r#""\uD800""#, r#""\uD83D\uDE00a""#, r#""\u00ff\t""#] {
+        assert!(refuses(&g, x), "{x}");
+    }
+    for bad in [b"\"\x80".as_slice(), b"\"\xc0", b"\"\xed\xa0", b"\"\xf4\x90", b"\"\xe0\x81", b"\"\xc3\""] {
+        assert!(g.step_bytes(&g.start().unwrap(), bad).is_none());
+    }
+    let empty = gram(r#"{"type":"string","maxLength":0}"#);
+    assert!(accepts(&empty, r#""""#));
+    assert!(refuses(&empty, r#""a""#));
+    let mut c = Constraint::begin(plan(g, false));
+    c.commit(b'"' as i32).unwrap();
+    let m = c.mask().unwrap();
+    assert!(!m.has(b'"' as u32));
+    assert!(!m.has(132)); // "name" is one token but four characters
+    c.commit(b'a' as i32).unwrap();
+    let m = c.mask().unwrap();
+    assert!(m.has(b'"' as u32) && !m.has(b'b' as u32));
+}
+
+#[test]
+fn positional_arrays_use_the_tail_schema_only_after_the_prefix() {
+    let s = schema(r##"{"$defs":{"x":{"type":"integer","minimum":2}},"type":"array",
+        "prefixItems":[{"$ref":"#/$defs/x"},{"type":"string","maxLength":1}],"items":{"const":false}}"##);
+    let g = build::schema_doc(&s).unwrap();
+    for x in ["[]", "[2]", r#"[2,"a"]"#, r#"[3,"",false,false]"#] {
+        assert!(accepts(&g, x), "{x}");
+    }
+    for x in ["[1]", "[false]", "[3, false]", r#"[2,"ab"]"#, r#"[2,"a",true]"#] {
+        assert!(refuses(&g, x), "{x}");
+    }
+    let fixed = schema(r#"{"prefixItems":[{"type":"string"},{"type":"null"}],"items":false,"minItems":2}"#);
+    let g = build::schema_doc(&fixed).unwrap();
+    assert!(accepts(&g, r#"["",null]"#));
+    assert!(refuses(&g, r#"[""]"#));
+    assert!(refuses(&g, r#"["",null,0]"#));
+    let bytes = build::grammar_bytes(&fixed).unwrap();
+    assert!(build::schema_doc_within(&fixed, bytes - 1).is_err());
+    assert!(build::schema_doc_within(&fixed, bytes).is_ok());
+}
+
+#[test]
+fn bounded_numbers_keep_only_extendible_prefixes_and_stop_at_inclusive_edges() {
+    let g = build::schema_doc(&schema(r#"{"type":"integer","minimum":123,"maximum":130}"#)).unwrap();
+    for x in 0..=200 {
+        let text = x.to_string();
+        assert_eq!(accepts(&g, &text), (123..=130).contains(&x));
+        let viable = (123..=130).any(|v| v.to_string().starts_with(&text));
+        assert_eq!(g.step_bytes(&g.start().unwrap(), text.as_bytes()).is_some(), viable);
+    }
+    let g = build::schema_doc(&schema(r#"{"type":"integer","minimum":-2.8,"maximum":1.1}"#)).unwrap();
+    for x in -20..=20 {
+        assert_eq!(accepts(&g, &x.to_string()), (-2..=1).contains(&x));
+    }
+    for (lo, hi) in [(-334, -19), (-101, 212), (0, 0), (5, 5), (155, 355)] {
+        let decimal = |v: i32| format!("{}{}.{:02}", if v < 0 { "-" } else { "" }, v.abs()/100, v.abs()%100);
+        let s = format!(r#"{{"type":"number","minimum":{},"maximum":{}}}"#, decimal(lo), decimal(hi));
+        let g = build::schema_doc(&schema(&s)).unwrap();
+        for n in -400..=400 {
+            assert_eq!(accepts(&g, &decimal(n)), (lo..=hi).contains(&n), "{n} in {s}");
+        }
+    }
+    let g = build::schema_doc(&schema(r#"{"type":"number","minimum":0.1,"maximum":0.3}"#)).unwrap();
+    for x in ["0.1", "0.10", "0.299999999999999999", "0.300000000000000000"] {
+        assert!(accepts(&g, x), "{x}");
+    }
+    for x in ["0", "0.", "-0.1", "00.1", "1e-1", "0.099999999999999999", "0.300000000000000001"] {
+        assert!(refuses(&g, x), "{x}");
+    }
+    let g = build::schema_doc(&schema(r#"{"type":"integer","minimum":999999999999999999}"#)).unwrap();
+    assert!(accepts(&g, "999999999999999999"));
+    assert!(refuses(&g, "999999999999999998"));
+}
+
+#[test]
+fn calendar_format_enforces_calendar_days_and_offset() {
+    let g = build::schema_doc(&schema(r#"{"type":["string","null"],"format":"date-time"}"#)).unwrap();
+    for x in ["2000-02-29T00:00:00Z", "2024-02-29t23:59:59.05-03:30", "2026-12-31T01:02:03+00:00"] {
+        assert!(accepts(&g, &format!(r#""{x}""#)), "{x}");
+    }
+    assert!(accepts(&g, "null"));
+    for x in ["1900-02-29T00:00:00Z", "2000-02-30T00:00:00Z", "2025-04-31T00:00:00Z",
+              "2026-02-29T00:00:00Z", "2026-01-01T24:00:00Z", "2026-01-01T00:60:00Z",
+              "2026-01-01T00:00:00.Z", "2026-01-01T00:00:00", "2026-01-01T00:00:00+24:00"] {
+        assert!(refuses(&g, &format!(r#""{x}""#)), "{x}");
+    }
+    let date = build::schema_doc(&schema(r#"{"type":"string","format":"date"}"#)).unwrap();
+    assert!(accepts(&date, r#""2024-02-29""#));
+    let time = build::schema_doc(&schema(r#"{"type":"string","format":"time"}"#)).unwrap();
+    assert!(accepts(&time, r#""12:34:56Z""#));
+}
+
+#[test]
+fn malformed_or_impossible_bounds_are_refused_at_compile_time() {
+    for (s, key) in [
+        (r#"{"minimum":1,"maximum":0}"#, "minimum"),
+        (r#"{"type":"integer","minimum":0.1,"maximum":0.9}"#, "minimum"),
+        (r#"{"type":"number","maximum":false}"#, "maximum"),
+        (r#"{"type":"number","minimum":1e-30}"#, "minimum"),
+        (r#"{"minLength":4,"maxLength":2}"#, "minLength"),
+        (r#"{"type":"string","maximum":1}"#, "maximum"),
+        (r#"{"prefixItems":[]}"#, "prefixItems"),
+        (r#"{"prefixItems":[{"pattern":"x"}]}"#, "#/prefixItems/0"),
+        (r#"{"prefixItems":[{}],"items":false,"minItems":2}"#, "minItems"),
+    ] {
+        let err = build::schema_doc(&schema(s)).unwrap_err();
+        assert!(err.contains(key), "{err}");
     }
 }
