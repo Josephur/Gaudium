@@ -7157,6 +7157,9 @@ fn run_prompt(
                     _ => m.format.clone(),
                 },
             );
+            if structured_req.as_ref().is_some_and(|r| r.answer.is_some()) {
+                parser.begin_json_answer();
+            }
             if prompt.single_call {
                 parser.set_max_calls(1);
             }

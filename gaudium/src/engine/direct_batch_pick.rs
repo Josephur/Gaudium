@@ -94,12 +94,22 @@ impl HostRows<'_> {
 
     // TODO(rusty-bends-overhaul): send only this active lane's vocabulary.
     // A rejected pick retires that lane before another input is submitted.
-    pub fn pick(&mut self, lane: usize, raw: &[u8], vocab: usize) -> io::Result<Option<i32>> {
+    pub fn pick_strided(
+        &mut self,
+        lane: usize,
+        raw: &[u8],
+        vocab: usize,
+        stride: usize,
+    ) -> io::Result<Option<i32>> {
+        if stride < vocab {
+            return Err(bad("invalid host row stride"));
+        }
         let bytes = vocab
             .checked_mul(2)
             .ok_or_else(|| bad("vocabulary overflow"))?;
         let start = lane
-            .checked_mul(bytes)
+            .checked_mul(stride)
+            .and_then(|n| n.checked_mul(2))
             .ok_or_else(|| bad("lane overflow"))?;
         let row = raw
             .get(start..)
@@ -120,6 +130,148 @@ impl HostRows<'_> {
             t if (t as usize) < vocab => Ok(Some(t)),
             _ => Err(bad("invalid host batch token")),
         }
+    }
+}
+
+use super::{direct_sampling::Draw, GenReport};
+use std::time::Instant;
+
+/// The model owns only its token representation and auxiliary recurrence.
+pub(super) struct Lane<T, A = ()> {
+    pub prompt: Vec<T>,
+    pub params: GenParams,
+    pub generated: Vec<i32>,
+    pub pos: usize,
+    pub auxiliary: A,
+    pub started: Instant,
+    pub first_tok_at: Option<Instant>,
+    pub launches: u64,
+}
+
+impl<T, A> Lane<T, A> {
+    pub(super) fn new(prompt: Vec<T>, params: GenParams, auxiliary: A) -> Self {
+        Self {
+            prompt,
+            params,
+            generated: Vec::new(),
+            pos: 0,
+            auxiliary,
+            started: Instant::now(),
+            first_tok_at: None,
+            launches: 0,
+        }
+    }
+
+    pub(super) fn finish(
+        self,
+        method: &str,
+        stopped_by_eos: bool,
+        stopped_by_cancel: bool,
+    ) -> GenReport {
+        let now = Instant::now();
+        let st = self;
+        let ttft_ms = st
+            .first_tok_at
+            .map(|t| t.duration_since(st.started).as_secs_f64() * 1000.0)
+            .unwrap_or_else(|| now.duration_since(st.started).as_secs_f64() * 1000.0);
+        let decode_ms = st
+            .first_tok_at
+            .map(|t| now.duration_since(t).as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
+        let mut r = GenReport::default();
+        r.prompt_tokens = st.prompt.len();
+        r.ttft_ms = ttft_ms;
+        r.prefill_tok_s = if ttft_ms > 0.0 {
+            st.prompt.len() as f64 / (ttft_ms / 1000.0)
+        } else {
+            0.0
+        };
+        r.decode_ms = decode_ms;
+        r.decode_tok_s = if decode_ms > 0.0 && st.generated.len() > 1 {
+            (st.generated.len() - 1) as f64 / (decode_ms / 1000.0)
+        } else {
+            0.0
+        };
+        r.ms_per_step = if st.launches > 0 {
+            (ttft_ms + decode_ms) / st.launches as f64
+        } else {
+            0.0
+        };
+        r.stopped_by_eos = stopped_by_eos;
+        r.stopped_by_cancel = stopped_by_cancel;
+        r.launches = st.launches;
+        r.tokens_per_launch = if st.launches > 0 {
+            st.generated.len() as f64 / st.launches as f64
+        } else {
+            0.0
+        };
+        r.generated_tokens = st.generated;
+        r.method = method.to_owned();
+        r
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Picks {
+    pub greedy: Vec<usize>,
+    samples: Vec<Draw>,
+    host: Vec<usize>,
+}
+
+impl Picks {
+    pub(super) fn add<T, A>(
+        &mut self,
+        i: usize,
+        lane: &Lane<T, A>,
+        position: usize,
+        host: &HostRows<'_>,
+    ) -> Result<(), String> {
+        if host.needs(i) {
+            self.host.push(i);
+        } else if !lane
+            .params
+            .force_tokens
+            .as_ref()
+            .is_some_and(|f| lane.generated.len() < f.len())
+        {
+            if lane.params.temperature <= 0.0 {
+                self.greedy.push(i);
+            } else {
+                self.samples.push(Draw::new(i, position, &lane.params)?);
+            }
+        }
+        Ok(())
+    }
+    // Share one device download across ordinary draws and host-controlled lanes.
+    // Only failed constraints retire a lane. Protocol errors abort the session.
+    pub(super) fn resolve(
+        self,
+        raw: &[u8],
+        stride: usize,
+        vocab: usize,
+        host: &mut HostRows<'_>,
+        picked: &mut [i32],
+    ) -> Result<Vec<usize>, String> {
+        if !self.samples.is_empty() {
+            for (lane, tok) in super::direct_sampling::sample(raw, stride, vocab, &self.samples)? {
+                picked[lane] = tok as i32;
+            }
+        }
+        let mut rejected = Vec::new();
+        for lane in self.host {
+            match host
+                .pick_strided(lane, raw, vocab, stride)
+                .map_err(|e| e.to_string())?
+            {
+                Some(token) => picked[lane] = token,
+                None => rejected.push(lane),
+            }
+        }
+        Ok(rejected)
+    }
+
+    pub(super) fn needs_rows(&self) -> bool {
+        !self.samples.is_empty() || !self.host.is_empty()
     }
 }
 
@@ -148,13 +300,13 @@ mod tests {
                 mask: 2,
                 link: Some(&mut link),
             };
-            let bytes: Vec<_> = [0u16, 0, 0x4040, 0x4040, 0x4000, 0x3f80]
+            let bytes: Vec<_> = [0u16, 0, 0x4040, 0x7fc0, 0x4040, 0x4000, 0x3f80, 0x7fc0]
                 .into_iter()
                 .flat_map(u16::to_le_bytes)
                 .collect();
-            assert!(host.pick(0, &bytes, 3).is_err());
-            assert!(host.pick(1, &bytes[..11], 3).is_err());
-            assert_eq!(host.pick(1, &bytes, 3).unwrap(), Some(1));
+            assert!(host.pick_strided(0, &bytes, 3, 4).is_err());
+            assert!(host.pick_strided(1, &bytes[..13], 3, 4).is_err());
+            assert_eq!(host.pick_strided(1, &bytes, 3, 4).unwrap(), Some(1));
         });
         assert_eq!(parent.code().unwrap(), ROW);
         assert_eq!(parent.recv_u64().unwrap(), 1);

@@ -350,7 +350,7 @@ pub fn descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
             && (!(512..=8_192).contains(&cfg.max_ctx) || !cfg.max_ctx.is_multiple_of(512)))
         || !matches!(cfg.kv_dtype, KvDtype::KvBf16)
         || !matches!(cfg.lm_head, LmHeadPrecision::Bf16)
-        || cfg.kv_calibrate
+        || cfg.kv_calibrate || cfg.kv_scales.is_some()
         || cfg.weight_patch.is_some()
         || !cfg.live_patches.is_empty()
         || cfg.steer_file.is_some()
@@ -360,20 +360,17 @@ pub fn descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
                 .into(),
         );
     }
-    // TODO(rusty-bends-overhaul): FP8 dense weights only on the 1-lane owner, never with calibration.
+    // TODO(rusty-bends-overhaul): FP8 dense weights run on 1 lane or batched lanes, never with calibration.
     // (the family check below refuses an FP8 checkpoint, so `auto` is BF16)
     let fp8 = cfg.precision.dense_fp8(false).ok_or(
         "--precision hybrid-moe-fp8 is for mixture-of-experts models; Direct Muse Glimmer takes bf16 or fp8",
     )?;
-    if fp8 && cfg.lanes > 1 {
-        return Err("Direct Muse Glimmer FP8 weights run on the 1-lane owner (lanes are BF16 only)".into());
-    }
     if cfg.fp8_calibrate && (fp8 || cfg.lanes > 1 || cfg.spec.is_some()) {
         return Err("a Direct Muse Glimmer FP8 calibration pass runs the BF16 weights on 1 lane without speculation".into());
     }
     let (_, draft_dir) = mode_of(cfg)?;
     let model = crate::engine::model_spec(&cfg.model_dir)?;
-    if model.family != ModelFamily::MuseGlimmer
+    if model.family != ModelFamily::MuseGlimmer || model.fp8_quantized
         || (
             model.hidden,
             model.n_layers,
@@ -1044,13 +1041,17 @@ pub fn serving_bytes() -> u64 {
 /// taps add their kept planes and the readers' workspace. `profile`:
 /// whether the owner is given a staged NIC profile.
 pub fn serving_bytes_for(cfg: &EngineConfig, profile: bool) -> Reply<u64> {
-    let taps = if cfg.lanes == 1 {
-        tap_plan(cfg, profile)?
-    } else {
-        None
-    };
+    let (mode, _) = mode_of(cfg)?;
     let fp8 = matches!(cfg.precision, WeightPrecision::Fp8);
-    Ok(plan_report_for(mode_of(cfg)?.0.has_drafter(), fp8, taps.as_ref())?.1)
+    if cfg.lanes > 1 {
+        return super::batch::serving_bytes_batch_mode(
+            cfg.lanes as u32,
+            cfg.max_ctx as u32,
+            fp8,
+        );
+    }
+    let taps = tap_plan(cfg, profile)?;
+    Ok(plan_report_for(mode.has_drafter(), fp8, taps.as_ref())?.1)
 }
 
 /// Load the engine `cfg` describes: plain (`cfg.spec` unset), with the block
@@ -1115,25 +1116,7 @@ pub(super) fn load_owner(
     let kernels_dir = default_kernels_dir();
     let teardown = cfg.teardown_err.clone().unwrap_or_default();
     // A missing or foreign activation table fails here, before the card is opened.
-    let fp8 = if spec.fp8_weights {
-        let path = crate::engine::fp8_pack::act_path_of(cfg);
-        let act = crate::engine::fp8_pack::load_act_table(&path, &spec).map_err(|e| {
-            format!("{e} (Direct Muse Glimmer: `gaudium --fp8-calibrate --model <dir> --prompt-file <f> --mg-direct <h6>`)")
-        })?;
-        if cfg.verbose {
-            eprintln!(
-                "[gaudium] precision: FP8 dense projections (one power-of-two scale per matrix), {} activation sites from {}",
-                act.len(),
-                path.display()
-            );
-        }
-        Some(super::runtime::Fp8Files {
-            act,
-            cache: crate::engine::fp8_pack::cache_dir_of(cfg),
-        })
-    } else {
-        None
-    };
+    let fp8 = super::runtime::load_fp8_files(cfg, &spec)?;
     let calib = cfg
         .fp8_calibrate
         .then(|| Arc::new(Mutex::new(ActCalibrator::new())));
@@ -1599,7 +1582,12 @@ mod tests {
         let mut c = cfg(2, None);
         c.max_ctx = 4096;
         c.precision = WeightPrecision::Fp8;
-        assert!(descriptor(&c).unwrap_err().contains("1-lane"));
+        // Batched FP8 is wired and accounted in serving_bytes_for (saves >23 GiB vs BF16).
+        let fp8_batch = serving_bytes_for(&c, false).unwrap();
+        let bf16_batch = super::super::batch::serving_bytes_batch(2, 4096).unwrap();
+        assert!(fp8_batch + (23 << 30) < bf16_batch, "{fp8_batch} vs {bf16_batch}");
+        c.fp8_calibrate = true;
+        assert!(descriptor(&c).unwrap_err().contains("calibration"));
         let mut c = cfg(1, None);
         c.precision = WeightPrecision::Fp8;
         c.fp8_calibrate = true;

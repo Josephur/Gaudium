@@ -40,6 +40,7 @@ pub(in crate::server) enum Route {
         bytes: u64,
     },
     Glimmer {
+        batch: bool,
         h6: PathBuf,
         profile: Option<PathBuf>,
         bytes: u64,
@@ -363,7 +364,7 @@ pub fn run_routed_server(
             let parallel = own.parallel.unwrap_or(cfg.parallel);
             let long_plain = family == ModelFamily::Qwen4Moe && !selected
                 && own.draft_model.is_none() && own.max_ctx.unwrap_or(cfg.max_ctx) > KV_CHUNK;
-            if (parallel > 1 || long_plain) && family != ModelFamily::MuseGlimmer {
+            if parallel > 1 || long_plain {
                 if own.vision_patches.is_some_and(|n| n > 0) || own.vision_device.is_some()
                     || own.own_mtp || own.draft_model.is_some() || own.pooling.is_some()
                     || own.embed_batch.is_some()
@@ -376,15 +377,6 @@ pub fn run_routed_server(
                 if selected || own.draft_model.is_some() {
                     host_tower(own, cfg.vision, selected).map_err(|e| format!("Direct alias {id} {e}"))?;
                 }
-            } else if selected {
-                if own.draft_model.is_some() || own.own_mtp || own.vision_patches.is_some_and(|n| n > 0)
-                    || own.vision_device.is_some()
-                {
-                    return Err(format!("Direct alias {id} uses text-only K=0 lane training. Use --parallel 1 for a drafter or vision"));
-                }
-                // The batch owner cannot encode images. Do not advertise an
-                // implicit tower even when other aliases serve vision.
-                own.vision_patches = Some(0);
             }
         }
     }
@@ -647,16 +639,11 @@ pub fn run_routed_server(
                 let (qcfg, _) = engine_config_of(&cfg, id, &entry.dir, ctx);
                 crate::engine::muse_glimmer::direct::descriptor(&qcfg)
                     .map_err(|e| format!("Direct alias {id}: {e}"))?;
-                let bytes = if par > 1 {
-                    crate::engine::muse_glimmer::direct::batch::serving_bytes_batch(par as u32, ctx as u32)
-                        .map_err(|e| format!("Direct alias {id}: {e}"))?
-                } else {
-                    crate::engine::muse_glimmer::direct::serving_bytes_for(&qcfg, nic.is_some())
-                        .map_err(|e| format!("Direct alias {id}: {e}"))?
-                };
+                let bytes = crate::engine::muse_glimmer::direct::serving_bytes_for(&qcfg, nic.is_some())
+                    .map_err(|e| format!("Direct alias {id}: {e}"))?;
                 // The batched lanes run no taps: they open without the profile.
                 let profile = nic.clone().filter(|_| par == 1);
-                routes.insert(id.clone(), Route::Glimmer { h6: h6.clone(), profile, bytes });
+                routes.insert(id.clone(), Route::Glimmer { batch: par > 1, h6: h6.clone(), profile, bytes });
             }
             if let Some(ref p) = nic {
                 crate::engine::insight::direct::stock::preflight(p)?;
@@ -726,6 +713,20 @@ mod tests {
             let routes = Comparison::Aliases(Routes::from([("batch".into(), route)]));
             assert_eq!(routes.host_readout("batch"), Some(true));
             assert_eq!(routes.host_readout("graph"), None);
+        }
+    }
+
+    #[test]
+    fn glimmer_readout_follows_the_alias_lane_count() {
+        use super::super::Comparison;
+        for lanes in [1, 2, 64] {
+            let batch = lanes > 1;
+            let route = Route::Glimmer { batch, h6: "unused".into(), profile: None, bytes: 1 };
+            let routes = Comparison::Aliases(Routes::from([("glimmer".into(), route)]));
+            assert_eq!(routes.host_readout("glimmer"), Some(batch));
+            let family = crate::model_spec::ModelFamily::MuseGlimmer;
+            assert_eq!(crate::engine::has_logprob_readout(family, lanes), batch);
+            assert_eq!(crate::engine::applies_penalties(family, lanes), batch);
         }
     }
 

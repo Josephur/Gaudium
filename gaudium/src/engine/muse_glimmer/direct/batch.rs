@@ -1,20 +1,30 @@
-//! Generalized continuous-batching Direct-SCAL engine for Muse Glimmer 1.5 30B (BF16).
-//! Supports ANY lane count `B in 1..=64` and ANY per-lane context `max_ctx in 4096..=8192`
+//! Generalized continuous-batching Direct-SCAL engine for Muse Glimmer 1.5 30B (BF16 or FP8 dense weights).
+//! Supports ANY lane count `B in 1..=64` and ANY per-lane context `max_ctx in 512..=8192`
 //! (e.g., 4K and 8K), with 100% FP32 attention scores, greedy + temperature/top-k/top-p sampling,
 //! and continuous batching (interleaved per-lane prefill + decode) for high-throughput DSpine
 //! trajectory generation.
 use super::{
-    abi::{pin, space, Program, Sig, Texts},
-    is_full_layer,
-    runtime::{f32_to_bf16_bits, load_h6},
-    default_kernels_dir, Result, ATTN_SCALE, HEAD_DIM, HIDDEN, INTER, KV_DIM, N_KV_HEADS, N_LAYERS,
-    OUT_MULT, POST_NORM_EPS, QK_SCALE, Q_DIM, RMS_EPS, ROPE_THETA, SLIDING_WINDOW, SOFTCAP,
-    SWA_RING, VOCAB, VOCAB_PAD,
+    abi::{space, Program, Sig, Texts},
+    catalog::{
+        MG_ARGMAX_PIN, MG_ATTN_GATE_BATCH_FP8_PIN, MG_ATTN_GATE_BATCH_PIN, MG_ATTN_PREP_BATCH_PIN,
+        MG_EMBED_PIN, MG_LOGIT_SOFTCAP_PIN, MG_POST_NORM_ADD_PIN, MG_RMSNORM_FP8_PIN,
+        MG_RMSNORM_PIN, MG_SOFTMAX_BATCH_PIN, MG_SWIGLU_FP8_PIN, MG_SWIGLU_PIN,
+    },
+    default_kernels_dir, is_full_layer,
+    product::Dense,
+    runtime::{build_rope_tables_len, load_h6, load_fp8_files, require_bf16, upload_chunked, upload_padded_vocab, Fp8Files},
+    Result, ATTN_SCALE, HEAD_DIM, HIDDEN, INTER, KV_DIM, N_KV_HEADS, N_LAYERS, OUT_MULT,
+    POST_NORM_EPS, QK_SCALE, Q_DIM, RMS_EPS, SLIDING_WINDOW, SOFTCAP, SWA_RING, VOCAB,
+    VOCAB_PAD,
 };
 use crate::{
     dfusion::BatchTeacher,
+    engine::{
+        fp8_graph::WeightPrecision,
+        fp8_onescale::sidx,
+    },
     model_spec::ModelSpec,
-    safetensors::{advise_dontneed, advise_sequential, SafetensorsStore},
+    safetensors::SafetensorsStore,
     tokenizer::Tokenizer,
 };
 use g2cf_exec::{
@@ -23,7 +33,7 @@ use g2cf_exec::{
     runtime::dag::{DagSession, PreparedDag, ResidentBuffer},
     tpc::{
         Coefficients,
-        Element::{Bf16, F32, I32},
+        Element::{Bf16, Fp8_143, F32, I32},
         Operand::{Input, Output},
         H6_VERSION,
     },
@@ -36,7 +46,7 @@ use std::{
     time::Instant,
 };
 
-const UPLOAD_CHUNK: usize = 16 << 20;
+
 const RMS_EPS_BITS: u32 = RMS_EPS.to_bits();
 const POST_NORM_EPS_BITS: u32 = POST_NORM_EPS.to_bits();
 const QK_SCALE_BITS: u32 = QK_SCALE.to_bits();
@@ -44,50 +54,75 @@ const ATTN_SCALE_BITS: u32 = ATTN_SCALE.to_bits();
 const OUT_MULT_BITS: u32 = OUT_MULT.to_bits();
 const SOFTCAP_BITS: u32 = SOFTCAP.to_bits();
 
-// Reused existing TPC kernel pins
-const MG_EMBED_PIN: [u8; 48] = pin("e4708abc0ffcf1410207f57e1d92391dc0313e3158a8d466760cc95b06885b32656db361f98870d23e35cafdc4ce8de9");
-const MG_RMSNORM_PIN: [u8; 48] = pin("4af8aed67800755089ca1314318c60efcd76d7145f376b47b95824a5e7e36aa0740feefd363a43547d6acc263c65aefe");
-const MG_POST_NORM_ADD_PIN: [u8; 48] = pin("da61e9a7e7c7454a28f7929b7c9b5a9ce6d7249623dae2b45962dedead165d52077fd143edfe1ceabbb322983e99ab68");
-const MG_SWIGLU_PIN: [u8; 48] = pin("b23792094283368d53bc34ff3304c972542677f35a07cce55685e656bf1252086f6781b5e5c31e867212dc03a7e22ed2");
-const MG_LOGIT_SOFTCAP_PIN: [u8; 48] = pin("7ea69c51749a76a545643c2de7d754ef9ae0e012fa28d812434c04d5139d3243a03467ee0b482fb03838b27ee82732be");
-const MG_ARGMAX_PIN: [u8; 48] = pin("21a3cf95ecc2ddb054f8704f789a8e5055b3d5829a54b933d81fc85a86455386ff1c4ef0e2ea55c786ad20b46a769d1d");
-// Batched per-lane TPC kernel pins
-const MG_ATTN_PREP_BATCH_PIN: [u8; 48] = pin("134458925aec34089a3dd1ed0d5df704c8a70654683f6590b51b2dfe72923c77b896886fb7b65807448aa21d9cac2fd6");
-const MG_SOFTMAX_BATCH_PIN: [u8; 48] = pin("54566043de35b9d99cedfea340da6c133026f3089155960842cf2f4769dc6f030d8db4cc4f6a2e7b13d67e9e9468631e");
-const MG_ATTN_GATE_BATCH_PIN: [u8; 48] = pin("b53bf3d35ad324d4b68cf65c68ab932e940b711b375b76b723e01d1ac851eeec1cae1d2f14bdb8ce6850043011f8e1db");
-
 fn bf(b: Span, pitch: u32) -> Bf16Matrix {
     Bf16Matrix::new(b.address(), b.bytes(), pitch)
 }
 
-fn dense_nk_op(m: u32, k: u32, n: u32, a: Span, b: Span, c: Span) -> Result<Operation> {
-    let g = Gemm::bf16_long_nk(m, k, n, bf(a, k), bf(b, k), bf(c, n))?;
-    let g = if m <= 16 {
-        g.with_repeated_nk(32768).unwrap_or(g)
-    } else {
-        g
-    };
-    Ok(Operation::Gemm(g))
+fn dense_nk_op(fp8: bool, m: u32, k: u32, n: u32, a: Span, b: Span, c: Span) -> Result<Operation> {
+    let ops = Dense::proj(fp8, m, k, n).products([a, b, c])?;
+    let [op] = ops.try_into().map_err(|_| "dense projection requires one operation")?;
+    Ok(op)
 }
 
 fn step_for(total: u32) -> u32 {
     total.div_ceil(24).max(1)
 }
 
-fn validate_batch_tpc(
+fn grid2d_box(dim0: u32, lanes: u32) -> [u32; 5] {
+    if lanes <= 12 {
+        [dim0.div_ceil(24 / lanes).max(1), 1, 1, 1, 1]
+    } else {
+        [dim0, step_for(lanes), 1, 1, 1]
+    }
+}
+
+fn validate_batch_tpc_outputs<const N_OUT: usize>(
     args: &[g2cf_exec::tpc::Tensor],
     _scalars: &[u32],
-    _space: &g2cf_exec::tpc::IndexSpace,
+    space: &g2cf_exec::tpc::IndexSpace,
 ) -> std::result::Result<(), g2cf_exec::packets::PacketError> {
-    if args.is_empty() || args.len() > 16 {
+    if args.is_empty() || args.len() > 16 || N_OUT == 0 || N_OUT > args.len() {
         return Err(g2cf_exec::packets::PacketError::Job);
     }
-    for v in args {
-        if !v.buffer.address().is_multiple_of(CACHE_LINE) {
+    let mut boxes = 1u32;
+    for i in 0..5 {
+        if space.box_size[i] == 0 || space.box_size[i] > space.grid[i] {
+            return Err(g2cf_exec::packets::PacketError::Job);
+        }
+        boxes = boxes
+            .checked_mul(space.grid[i].div_ceil(space.box_size[i]))
+            .ok_or(g2cf_exec::packets::PacketError::Job)?;
+    }
+    if boxes == 0 || boxes > 24 {
+        return Err(g2cf_exec::packets::PacketError::Job);
+    }
+    let first_out = args.len() - N_OUT;
+    for (i, v) in args.iter().enumerate() {
+        if !v.buffer.address().is_multiple_of(CACHE_LINE) || v.buffer.bytes() == 0 {
+            return Err(g2cf_exec::packets::PacketError::Job);
+        }
+        if args[..i].iter().enumerate().any(|(j, t)| {
+            (i >= first_out || j >= first_out) && v.buffer.overlaps(t.buffer)
+        }) {
             return Err(g2cf_exec::packets::PacketError::Job);
         }
     }
     Ok(())
+}
+
+fn checked_args(prog: Program, views: &[Span]) -> Result<Vec<g2cf_exec::tpc::Tensor>> {
+    let args = prog.args(views)?;
+    prog.sig
+        .validate(&args, prog.sig.scalars, &prog.sig.space)
+        .map_err(|_| {
+            format!(
+                "ABI validation failed for {}: {:?}, expected {:?}",
+                prog.file,
+                views.iter().map(|v| v.bytes()).collect::<Vec<_>>(),
+                prog.sig.dims
+            )
+        })?;
+    Ok(args)
 }
 
 fn dyn_prog(
@@ -97,6 +132,15 @@ fn dyn_prog(
     scalars: Vec<u32>,
     entries: Vec<(g2cf_exec::tpc::Operand, Vec<u32>)>,
 ) -> Program {
+    let n_out = entries.iter().filter(|(op, _)| matches!(op, Output(_))).count();
+    debug_assert!(entries[entries.len() - n_out..]
+        .iter()
+        .all(|(op, _)| matches!(op, Output(_))));
+    let validate = match n_out {
+        1 => validate_batch_tpc_outputs::<1>,
+        3 => validate_batch_tpc_outputs::<3>,
+        _ => panic!("unsupported batch TPC output count {n_out}"),
+    };
     let ops: &'static [g2cf_exec::tpc::Operand] = Box::leak(entries.iter().map(|(op, _)| *op).collect::<Vec<_>>().into_boxed_slice());
     let dims_vec: Vec<&'static [u32]> = entries
         .into_iter()
@@ -111,10 +155,64 @@ fn dyn_prog(
             text_sha384: hash,
             operands: sig.ops,
             scalar_words: sig.scalars.len(),
-            validate: validate_batch_tpc,
+            validate,
         },
         sig,
     }
+}
+
+fn batch_fp8_programs(lanes: u32) -> [Program; 4] {
+    let sb = step_for(lanes);
+    [
+        // 0: norm_in_fp8
+        dyn_prog(
+            "mg_rmsnorm_fp8_gaudi2.o", MG_RMSNORM_FP8_PIN,
+            space([lanes, 1, 1, 1, 1], [sb, 1, 1, 1, 1]),
+            vec![RMS_EPS_BITS, sidx::ATTN_IN],
+            vec![
+                (Input(Bf16), vec![HIDDEN, lanes]),
+                (Input(Bf16), vec![HIDDEN]),
+                (Input(F32), vec![64]),
+                (Output(Fp8_143), vec![HIDDEN, lanes]),
+            ],
+        ),
+        // 1: norm_mlp_fp8
+        dyn_prog(
+            "mg_rmsnorm_fp8_gaudi2.o", MG_RMSNORM_FP8_PIN,
+            space([lanes, 1, 1, 1, 1], [sb, 1, 1, 1, 1]),
+            vec![RMS_EPS_BITS, sidx::MLP_IN],
+            vec![
+                (Input(Bf16), vec![HIDDEN, lanes]),
+                (Input(Bf16), vec![HIDDEN]),
+                (Input(F32), vec![64]),
+                (Output(Fp8_143), vec![HIDDEN, lanes]),
+            ],
+        ),
+        // 2: attn_gate_batch_fp8
+        dyn_prog(
+            "mg_attn_gate_batch_fp8_gaudi2.o", MG_ATTN_GATE_BATCH_FP8_PIN,
+            space([16, lanes, 1, 1, 1], grid2d_box(16, lanes)),
+            vec![sidx::ATTN_GATE, sidx::AO],
+            vec![
+                (Input(Bf16), vec![HEAD_DIM, 16, N_KV_HEADS, lanes]),
+                (Input(Bf16), vec![Q_DIM, lanes]),
+                (Input(F32), vec![64]),
+                (Output(Fp8_143), vec![Q_DIM, lanes]),
+            ],
+        ),
+        // 3: swiglu_fp8
+        dyn_prog(
+            "mg_swiglu_fp8_gaudi2.o", MG_SWIGLU_FP8_PIN,
+            space([INTER / 256, lanes, 1, 1, 1], grid2d_box(INTER / 256, lanes)),
+            vec![sidx::MLP_GATE, sidx::ACT],
+            vec![
+                (Input(Bf16), vec![INTER, lanes]),
+                (Input(Bf16), vec![INTER, lanes]),
+                (Input(F32), vec![64]),
+                (Output(Fp8_143), vec![INTER, lanes]),
+            ],
+        ),
+    ]
 }
 
 fn batch_programs(lanes: u32, max_ctx: u32) -> [Program; 12] {
@@ -226,21 +324,14 @@ fn batch_programs(lanes: u32, max_ctx: u32) -> [Program; 12] {
     ]
 }
 
+type BatchLayerSpans = super::layout::LayerSpans<Option<Span>>;
+
 #[derive(Clone, Copy)]
-struct BatchLayerSpans {
-    in_norm: Span,
-    post_attn_norm: Span,
-    pre_ff_norm: Span,
-    post_ff_norm: Span,
-    q_proj: Span,
-    kv_proj: Span,
-    gate_proj: Span,
-    o_proj: Span,
-    mlp_gate: Span,
-    mlp_up: Span,
-    mlp_down: Span,
-    k_cache: Span,
-    v_cache: Span,
+struct BatchFp8Scratch {
+    nrm_a: Span,
+    nrm_b: Span,
+    ao_flat: Span,
+    mlp_act: Span,
 }
 
 #[derive(Clone)]
@@ -281,15 +372,32 @@ pub(super) struct BatchLayout {
     logits_raw: Span,
     logits_out: Span,
     argmax_out: Span,
+    fp8: Option<BatchFp8Scratch>,
 }
 
 impl BatchLayout {
+    #[allow(dead_code)]
     pub(super) fn required_hbm_bytes(lanes: u32, max_ctx: u32) -> Result<u64> {
-        let dummy = Self::build(0x1001_6000_8000_0000, 256 << 30, lanes, max_ctx)?;
+        Self::required_hbm_bytes_mode(lanes, max_ctx, false)
+    }
+
+    pub(super) fn required_hbm_bytes_mode(lanes: u32, max_ctx: u32, fp8: bool) -> Result<u64> {
+        let dummy = Self::build_mode(0x1001_6000_8000_0000, 256 << 30, lanes, max_ctx, fp8)?;
         Ok(dummy.total_bytes.next_multiple_of(4096))
     }
 
+    #[allow(dead_code)]
     pub(super) fn build(base: u64, capacity: u64, lanes: u32, max_ctx: u32) -> Result<Self> {
+        Self::build_mode(base, capacity, lanes, max_ctx, false)
+    }
+
+    pub(super) fn build_mode(
+        base: u64,
+        capacity: u64,
+        lanes: u32,
+        max_ctx: u32,
+        fp8: bool,
+    ) -> Result<Self> {
         if !(1..=64).contains(&lanes) {
             return Err(format!("batch lanes must be in 1..=64, got {lanes}").into());
         }
@@ -315,6 +423,9 @@ impl BatchLayout {
         let nkv = u64::from(N_KV_HEADS);
         let ctx = u64::from(max_ctx);
         let ring = u64::from(SWA_RING);
+        // TODO(rusty-bends-overhaul): dense weight span bytes = elems * (1 if fp8 else 2);
+        // FP8 span matches Fp8Matrix(pitch = K bytes) for [N, K] projections.
+        let dense = |elems: u64| if fp8 { elems } else { elems * 2 };
 
         // 1. Weights + RoPE
         let w0 = al.used;
@@ -330,13 +441,14 @@ impl BatchLayout {
                 al.take(h * 2)?,
                 al.take(h * 2)?,
                 al.take(h * 2)?,
-                al.take(q * h * 2)?,
-                al.take(2 * kv * h * 2)?,
-                al.take(q * h * 2)?,
-                al.take(h * q * 2)?,
-                al.take(inter * h * 2)?,
-                al.take(inter * h * 2)?,
-                al.take(h * inter * 2)?,
+                al.take(dense(q * h))?,
+                al.take(dense(2 * kv * h))?,
+                al.take(dense(q * h))?,
+                al.take(dense(h * q))?,
+                al.take(dense(inter * h))?,
+                al.take(dense(inter * h))?,
+                al.take(dense(h * inter))?,
+                if fp8 { Some(al.take(256)?) } else { None },
             ));
         }
         let weight_bytes = al.used - w0;
@@ -360,6 +472,7 @@ impl BatchLayout {
                 mlp_gate: w.8,
                 mlp_up: w.9,
                 mlp_down: w.10,
+                scale: w.11,
                 k_cache,
                 v_cache,
             });
@@ -391,6 +504,16 @@ impl BatchLayout {
         let logits_raw = al.take(b * vpad * 2)?;
         let logits_out = al.take(b * vpad * 2)?;
         let argmax_out = al.take(b * 4)?;
+        let fp8_scratch = if fp8 {
+            Some(BatchFp8Scratch {
+                nrm_a: al.take(b * h)?,
+                nrm_b: al.take(b * h)?,
+                ao_flat: al.take(b * q)?,
+                mlp_act: al.take(b * inter)?,
+            })
+        } else {
+            None
+        };
         let scratch_bytes = al.used - sc0;
 
         Ok(Self {
@@ -430,6 +553,7 @@ impl BatchLayout {
             logits_raw,
             logits_out,
             argmax_out,
+            fp8: fp8_scratch,
         })
     }
 
@@ -448,69 +572,6 @@ impl BatchLayout {
     fn offset(&self, sp: Span) -> u64 {
         sp.address() - self.base
     }
-}
-
-fn build_rope_tables_len(max_ctx: u32) -> (Vec<u8>, Vec<u8>) {
-    let half = (HEAD_DIM / 2) as usize;
-    let ctx = max_ctx as usize;
-    let mut inv_freq = Vec::with_capacity(half);
-    for i in 0..half {
-        inv_freq.push(1.0_f64 / ROPE_THETA.powf((2 * i) as f64 / f64::from(HEAD_DIM)));
-    }
-    let mut cos_bytes = Vec::with_capacity(ctx * HEAD_DIM as usize * 2);
-    let mut sin_bytes = Vec::with_capacity(ctx * HEAD_DIM as usize * 2);
-    for pos in 0..ctx {
-        let mut c_row = [0u16; HEAD_DIM as usize];
-        let mut s_row = [0u16; HEAD_DIM as usize];
-        for i in 0..half {
-            let angle = (pos as f64) * inv_freq[i];
-            let c = f32_to_bf16_bits(angle.cos() as f32);
-            let s = f32_to_bf16_bits(angle.sin() as f32);
-            c_row[i] = c;
-            c_row[i + half] = c;
-            s_row[i] = s;
-            s_row[i + half] = s;
-        }
-        for v in c_row {
-            cos_bytes.extend_from_slice(&v.to_le_bytes());
-        }
-        for v in s_row {
-            sin_bytes.extend_from_slice(&v.to_le_bytes());
-        }
-    }
-    (cos_bytes, sin_bytes)
-}
-
-fn upload_chunked(session: &mut DagSession, hbm: ResidentBuffer, base: u64, dst: Span, src: &[u8]) -> Result<()> {
-    let start_off = dst.address() - base;
-    for (i, chunk) in src.chunks(UPLOAD_CHUNK).enumerate() {
-        session.upload_range(hbm, start_off + (i * UPLOAD_CHUNK) as u64, chunk)?;
-    }
-    Ok(())
-}
-
-fn upload_padded_vocab(session: &mut DagSession, hbm: ResidentBuffer, base: u64, dst: Span, src: &[u8]) -> Result<()> {
-    let expected_src = VOCAB * HIDDEN as usize * 2;
-    let expected_dst = VOCAB_PAD as usize * HIDDEN as usize * 2;
-    advise_sequential(src);
-    let start_off = dst.address() - base;
-    for (i, chunk) in src.chunks(UPLOAD_CHUNK).enumerate() {
-        session.upload_range(hbm, start_off + (i * UPLOAD_CHUNK) as u64, chunk)?;
-        advise_dontneed(chunk);
-    }
-    if expected_dst > expected_src {
-        let zeros = vec![0u8; expected_dst - expected_src];
-        session.upload_range(hbm, start_off + expected_src as u64, &zeros)?;
-    }
-    Ok(())
-}
-
-fn require_bf16<'a>(store: &'a SafetensorsStore, key: &str, expected_shape: &[u64]) -> Result<&'a [u8]> {
-    let t = store.get(key)?;
-    if t.dtype != "BF16" || t.shape.as_slice() != expected_shape {
-        return Err(format!("{key}: expected BF16 {expected_shape:?}, found {} {:?}", t.dtype, t.shape).into());
-    }
-    Ok(store.tensor_bytes(key)?.ok_or_else(|| format!("{key}: unmapped tensor"))?)
 }
 
 pub struct BatchEngine {
@@ -532,7 +593,18 @@ impl BatchEngine {
         lanes: u32,
         max_ctx: u32,
     ) -> Result<Self> {
-        Self::open_with_parent(model_dir, kernels_dir, h6_path, lanes, max_ctx, None)
+        Self::open_with_parent(model_dir, kernels_dir, h6_path, lanes, max_ctx, None, None)
+    }
+
+    pub(super) fn open_mode(
+        model_dir: &Path,
+        kernels_dir: &Path,
+        h6_path: &Path,
+        lanes: u32,
+        max_ctx: u32,
+        fp8: Option<&Fp8Files>,
+    ) -> Result<Self> {
+        Self::open_with_parent(model_dir, kernels_dir, h6_path, lanes, max_ctx, fp8, None)
     }
 
     fn open_with_parent(
@@ -541,12 +613,14 @@ impl BatchEngine {
         h6_path: &Path,
         lanes: u32,
         max_ctx: u32,
+        fp8: Option<&Fp8Files>,
         parent: Option<u32>,
     ) -> Result<Self> {
         let spec: ModelSpec = crate::engine::model_spec(model_dir)?;
         let eos_ids: Vec<u32> = spec.eos_token_ids.iter().filter_map(|&v| u32::try_from(v).ok()).collect();
         let h6_bytes = load_h6(h6_path)?;
         let coeffs = Coefficients::verify(H6_VERSION, &h6_bytes)?;
+        let fp8_mode = fp8.is_some();
 
         let mut texts = Texts::new();
         let progs = batch_programs(lanes, max_ctx);
@@ -554,9 +628,19 @@ impl BatchEngine {
         for (i, p) in progs.into_iter().enumerate() {
             slots[i] = texts.load(p, kernels_dir)?;
         }
+        let fp8_slots = if fp8_mode {
+            let fp_progs = batch_fp8_programs(lanes);
+            let mut s = [0usize; 4];
+            for (i, p) in fp_progs.into_iter().enumerate() {
+                s[i] = texts.load(p, kernels_dir)?;
+            }
+            Some(s)
+        } else {
+            None
+        };
 
-        let req_hbm = BatchLayout::required_hbm_bytes(lanes, max_ctx)?;
-        let (report, _) = plan_report_batch(lanes, max_ctx)?;
+        let req_hbm = BatchLayout::required_hbm_bytes_mode(lanes, max_ctx, fp8_mode)?;
+        let (report, _) = plan_report_batch_mode(lanes, max_ctx, fp8_mode)?;
         let owner = crate::engine::direct_owner::Owner::open(model_dir, lanes, &report, parent)?;
         let cfg = crate::engine::direct_owner::stock_config(req_hbm)?;
         let mut session = DagSession::open_stock_sram(cfg)?;
@@ -565,9 +649,10 @@ impl BatchEngine {
         }
         session.install_h6(&coeffs)?;
         let hbm = session.alloc_hbm_aligned(req_hbm, 4096)?;
-        let layout = BatchLayout::build(hbm.address(), hbm.bytes(), lanes, max_ctx)?;
+        let layout = BatchLayout::build_mode(hbm.address(), hbm.bytes(), lanes, max_ctx, fp8_mode)?;
         eprintln!(
-            "[mg-batch] layout ready: lanes={} max_ctx={} HBM={:.2} GiB (weights={:.2} GiB, kv={:.2} GiB, scratch={:.1} MiB)",
+            "[mg-batch] layout ready: precision={} lanes={} max_ctx={} HBM={:.2} GiB (weights={:.2} GiB, kv={:.2} GiB, scratch={:.1} MiB)",
+            if fp8_mode { "fp8" } else { "bf16" },
             lanes,
             max_ctx,
             layout.total_bytes as f64 / (1u64 << 30) as f64,
@@ -582,7 +667,7 @@ impl BatchEngine {
         })?;
 
         let embed_dag = session.prepare(|b| {
-            let args = texts.programs[slots[0]].args(&[layout.embed_tokens, layout.tok_ids, layout.res[0]])?;
+            let args = checked_args(texts.programs[slots[0]], &[layout.embed_tokens, layout.tok_ids, layout.res[0]])?;
             Ok(vec![Node { op: Operation::Tpc(bound.launch(b, slots[0], &args)?), after: vec![] }])
         })?;
 
@@ -604,15 +689,23 @@ impl BatchEngine {
                     nodes.push(Node { op, after });
                     id
                 };
-                let n_norm = {
-                    let args = texts.programs[slots[1]].args(&[inp, ls.in_norm, layout.nrm_a])?;
+                let nrm_a_in = layout.fp8.map_or(layout.nrm_a, |f| f.nrm_a);
+                let nrm_b_in = layout.fp8.map_or(layout.nrm_b, |f| f.nrm_b);
+                let ao_in = layout.fp8.map_or(layout.ao_flat, |f| f.ao_flat);
+                let act_in = layout.fp8.map_or(layout.mlp_act, |f| f.mlp_act);
+
+                let n_norm = if let (Some(fs), Some(sc)) = (fp8_slots, ls.scale) {
+                    let args = checked_args(texts.programs[fs[0]], &[inp, ls.in_norm, sc, nrm_a_in])?;
+                    push(Operation::Tpc(bound.launch(b, fs[0], &args)?), vec![])
+                } else {
+                    let args = checked_args(texts.programs[slots[1]], &[inp, ls.in_norm, layout.nrm_a])?;
                     push(Operation::Tpc(bound.launch(b, slots[1], &args)?), vec![])
                 };
-                let n_q = push(dense_nk_op(lanes, HIDDEN, Q_DIM, layout.nrm_a, ls.q_proj, layout.q_buf)?, vec![n_norm]);
-                let n_kv = push(dense_nk_op(lanes, HIDDEN, 512, layout.nrm_a, ls.kv_proj, layout.kv_buf)?, vec![n_norm]);
-                let n_gate = push(dense_nk_op(lanes, HIDDEN, Q_DIM, layout.nrm_a, ls.gate_proj, layout.gate_buf)?, vec![n_norm]);
+                let n_q = push(dense_nk_op(fp8_mode, lanes, HIDDEN, Q_DIM, nrm_a_in, ls.q_proj, layout.q_buf)?, vec![n_norm]);
+                let n_kv = push(dense_nk_op(fp8_mode, lanes, HIDDEN, 512, nrm_a_in, ls.kv_proj, layout.kv_buf)?, vec![n_norm]);
+                let n_gate = push(dense_nk_op(fp8_mode, lanes, HIDDEN, Q_DIM, nrm_a_in, ls.gate_proj, layout.gate_buf)?, vec![n_norm]);
                 let n_prep = {
-                    let args = texts.programs[prep_slot].args(&[
+                    let args = checked_args(texts.programs[prep_slot], &[
                         layout.q_buf, layout.kv_buf, layout.cursors, layout.rope_cos, layout.rope_sin,
                         layout.q_grouped, ls.k_cache, ls.v_cache,
                     ])?;
@@ -644,7 +737,7 @@ impl BatchEngine {
 
                 // Single fused batched softmax across all B * 32 rows
                 let n_sm = {
-                    let args = texts.programs[sm_slot].args(&[scores, layout.cursors, probs])?;
+                    let args = checked_args(texts.programs[sm_slot], &[scores, layout.cursors, probs])?;
                     push(Operation::Tpc(bound.launch(b, sm_slot, &args)?), qk_deps)
                 };
 
@@ -664,28 +757,37 @@ impl BatchEngine {
                 let mut pv_deps: Vec<usize> = pv_tail.into_iter().flatten().collect();
                 pv_deps.push(n_gate);
 
-                let n_agate = {
-                    let args = texts.programs[slots[8]].args(&[layout.ao_grouped, layout.gate_buf, layout.ao_flat])?;
+                let n_agate = if let (Some(fs), Some(sc)) = (fp8_slots, ls.scale) {
+                    let args = checked_args(texts.programs[fs[2]], &[layout.ao_grouped, layout.gate_buf, sc, ao_in])?;
+                    push(Operation::Tpc(bound.launch(b, fs[2], &args)?), pv_deps)
+                } else {
+                    let args = checked_args(texts.programs[slots[8]], &[layout.ao_grouped, layout.gate_buf, layout.ao_flat])?;
                     push(Operation::Tpc(bound.launch(b, slots[8], &args)?), pv_deps)
                 };
-                let n_o = push(dense_nk_op(lanes, Q_DIM, HIDDEN, layout.ao_flat, ls.o_proj, layout.o_buf)?, vec![n_agate]);
+                let n_o = push(dense_nk_op(fp8_mode, lanes, Q_DIM, HIDDEN, ao_in, ls.o_proj, layout.o_buf)?, vec![n_agate]);
                 let n_pa = {
-                    let args = texts.programs[slots[3]].args(&[layout.o_buf, ls.post_attn_norm, inp, mid])?;
+                    let args = checked_args(texts.programs[slots[3]], &[layout.o_buf, ls.post_attn_norm, inp, mid])?;
                     push(Operation::Tpc(bound.launch(b, slots[3], &args)?), vec![n_o])
                 };
-                let n_ffn = {
-                    let args = texts.programs[slots[1]].args(&[mid, ls.pre_ff_norm, layout.nrm_b])?;
+                let n_ffn = if let (Some(fs), Some(sc)) = (fp8_slots, ls.scale) {
+                    let args = checked_args(texts.programs[fs[1]], &[mid, ls.pre_ff_norm, sc, nrm_b_in])?;
+                    push(Operation::Tpc(bound.launch(b, fs[1], &args)?), vec![n_pa])
+                } else {
+                    let args = checked_args(texts.programs[slots[1]], &[mid, ls.pre_ff_norm, layout.nrm_b])?;
                     push(Operation::Tpc(bound.launch(b, slots[1], &args)?), vec![n_pa])
                 };
-                let n_mg = push(dense_nk_op(lanes, HIDDEN, INTER, layout.nrm_b, ls.mlp_gate, layout.mlp_gate)?, vec![n_ffn]);
-                let n_mu = push(dense_nk_op(lanes, HIDDEN, INTER, layout.nrm_b, ls.mlp_up, layout.mlp_up)?, vec![n_ffn]);
-                let n_swi = {
-                    let args = texts.programs[slots[9]].args(&[layout.mlp_gate, layout.mlp_up, layout.mlp_act])?;
+                let n_mg = push(dense_nk_op(fp8_mode, lanes, HIDDEN, INTER, nrm_b_in, ls.mlp_gate, layout.mlp_gate)?, vec![n_ffn]);
+                let n_mu = push(dense_nk_op(fp8_mode, lanes, HIDDEN, INTER, nrm_b_in, ls.mlp_up, layout.mlp_up)?, vec![n_ffn]);
+                let n_swi = if let (Some(fs), Some(sc)) = (fp8_slots, ls.scale) {
+                    let args = checked_args(texts.programs[fs[3]], &[layout.mlp_gate, layout.mlp_up, sc, act_in])?;
+                    push(Operation::Tpc(bound.launch(b, fs[3], &args)?), vec![n_mg, n_mu])
+                } else {
+                    let args = checked_args(texts.programs[slots[9]], &[layout.mlp_gate, layout.mlp_up, layout.mlp_act])?;
                     push(Operation::Tpc(bound.launch(b, slots[9], &args)?), vec![n_mg, n_mu])
                 };
-                let n_md = push(dense_nk_op(lanes, INTER, HIDDEN, layout.mlp_act, ls.mlp_down, layout.mlp_down)?, vec![n_swi]);
+                let n_md = push(dense_nk_op(fp8_mode, lanes, INTER, HIDDEN, act_in, ls.mlp_down, layout.mlp_down)?, vec![n_swi]);
                 let _n_pff = {
-                    let args = texts.programs[slots[3]].args(&[layout.mlp_down, ls.post_ff_norm, mid, out])?;
+                    let args = checked_args(texts.programs[slots[3]], &[layout.mlp_down, ls.post_ff_norm, mid, out])?;
                     push(Operation::Tpc(bound.launch(b, slots[3], &args)?), vec![n_md])
                 };
                 Ok(nodes)
@@ -698,19 +800,19 @@ impl BatchEngine {
                 op: Operation::Tpc(bound.launch(
                     b,
                     slots[2],
-                    &texts.programs[slots[2]].args(&[layout.final_residual(), layout.final_norm, layout.nrm_a])?,
+                    &checked_args(texts.programs[slots[2]], &[layout.final_residual(), layout.final_norm, layout.nrm_a])?,
                 )?),
                 after: vec![],
             };
             let n_lm = Node {
-                op: dense_nk_op(lanes, HIDDEN, VOCAB_PAD, layout.nrm_a, layout.lm_head, layout.logits_raw)?,
+                op: dense_nk_op(false, lanes, HIDDEN, VOCAB_PAD, layout.nrm_a, layout.lm_head, layout.logits_raw)?,
                 after: vec![0],
             };
             let n_cap = Node {
                 op: Operation::Tpc(bound.launch(
                     b,
                     slots[10],
-                    &texts.programs[slots[10]].args(&[layout.logits_raw, layout.logits_out])?,
+                    &checked_args(texts.programs[slots[10]], &[layout.logits_raw, layout.logits_out])?,
                 )?),
                 after: vec![1],
             };
@@ -718,7 +820,7 @@ impl BatchEngine {
                 op: Operation::Tpc(bound.launch(
                     b,
                     slots[11],
-                    &texts.programs[slots[11]].args(&[layout.logits_out, layout.argmax_out])?,
+                    &checked_args(texts.programs[slots[11]], &[layout.logits_out, layout.argmax_out])?,
                 )?),
                 after: vec![2],
             };
@@ -740,9 +842,6 @@ impl BatchEngine {
         let p = &spec.text_prefix;
         let base = layout.base;
         let h = u64::from(HIDDEN);
-        let q = u64::from(Q_DIM);
-        let kv = u64::from(KV_DIM);
-        let inter = u64::from(INTER);
         let v = VOCAB as u64;
 
         upload_padded_vocab(&mut session, hbm, base, layout.embed_tokens, require_bf16(&store, &format!("{p}embed_tokens.weight"), &[v, h])?)?;
@@ -756,31 +855,16 @@ impl BatchEngine {
             owner.lease.before_program()?;
             let lp = format!("{p}layers.{l}.");
             let ls = &layout.layers[l];
-            for (suffix, dst, shape) in [
-                ("input_layernorm.weight", ls.in_norm, &[h][..]),
-                ("post_attention_layernorm.weight", ls.post_attn_norm, &[h][..]),
-                ("pre_feedforward_layernorm.weight", ls.pre_ff_norm, &[h][..]),
-                ("post_feedforward_layernorm.weight", ls.post_ff_norm, &[h][..]),
-                ("self_attn.q_proj.weight", ls.q_proj, &[q, h][..]),
-                ("self_attn.gate_proj.weight", ls.gate_proj, &[q, h][..]),
-                ("self_attn.o_proj.weight", ls.o_proj, &[h, q][..]),
-                ("mlp.gate_proj.weight", ls.mlp_gate, &[inter, h][..]),
-                ("mlp.up_proj.weight", ls.mlp_up, &[inter, h][..]),
-                ("mlp.down_proj.weight", ls.mlp_down, &[h, inter][..]),
-            ] {
-                let bytes = require_bf16(&store, &format!("{lp}{suffix}"), shape)?;
-                advise_sequential(bytes);
-                upload_chunked(&mut session, hbm, base, dst, bytes)?;
-                uploaded.completed(bytes.len());
-                advise_dontneed(bytes);
+            let scales = match (fp8, ls.scale) {
+                (Some(files), Some(scale)) => Some((files, scale)),
+                (None, None) => None,
+                _ => return Err("batch precision and scale layout disagree".into()),
+            };
+            super::runtime::upload_layer(&mut session, hbm, base, &store, l, &lp, ls, scales)?;
+            for span in [ls.in_norm, ls.post_attn_norm, ls.pre_ff_norm, ls.post_ff_norm,
+                         ls.q_proj, ls.kv_proj, ls.gate_proj, ls.o_proj, ls.mlp_gate, ls.mlp_up, ls.mlp_down] {
+                uploaded.completed(span.bytes() as usize);
             }
-            let kb = require_bf16(&store, &format!("{lp}self_attn.k_proj.weight"), &[kv, h])?;
-            let vb = require_bf16(&store, &format!("{lp}self_attn.v_proj.weight"), &[kv, h])?;
-            upload_chunked(&mut session, hbm, base, ls.kv_proj.subspan(0, kb.len() as u64)?, kb)?;
-            upload_chunked(&mut session, hbm, base, ls.kv_proj.subspan(kb.len() as u64, vb.len() as u64)?, vb)?;
-            uploaded.completed(kb.len() + vb.len());
-            advise_dontneed(kb);
-            advise_dontneed(vb);
         }
         eprintln!("[mg-batch] weights uploaded in {:.2}s", t_up.elapsed().as_secs_f64());
 
@@ -867,19 +951,45 @@ impl BatchEngine {
 pub use crate::engine::direct_sampling::SampleSpec as LaneSampleSpec;
 
 pub fn serving_bytes_batch(lanes: u32, max_ctx: u32) -> std::result::Result<u64, String> {
-    let req = BatchLayout::required_hbm_bytes(lanes, max_ctx).map_err(|e| e.to_string())?;
+    serving_bytes_batch_mode(lanes, max_ctx, false)
+}
+
+pub fn serving_bytes_batch_mode(
+    lanes: u32,
+    max_ctx: u32,
+    fp8: bool,
+) -> std::result::Result<u64, String> {
+    let req = BatchLayout::required_hbm_bytes_mode(lanes, max_ctx, fp8).map_err(|e| e.to_string())?;
     crate::engine::direct_owner::stock_total(req)
 }
 
+#[allow(dead_code)]
 pub(crate) fn plan_report_batch(
     lanes: u32,
     max_ctx: u32,
 ) -> std::result::Result<(crate::engine::mem_report::MemReport, u64), String> {
-    let req = BatchLayout::required_hbm_bytes(lanes, max_ctx).map_err(|e| e.to_string())?;
-    let layout = BatchLayout::build(0x1001_6000_8000_0000, req, lanes, max_ctx)
+    plan_report_batch_mode(lanes, max_ctx, false)
+}
+
+pub(crate) fn plan_report_batch_mode(
+    lanes: u32,
+    max_ctx: u32,
+    fp8: bool,
+) -> std::result::Result<(crate::engine::mem_report::MemReport, u64), String> {
+    let req = BatchLayout::required_hbm_bytes_mode(lanes, max_ctx, fp8).map_err(|e| e.to_string())?;
+    let layout = BatchLayout::build_mode(0x1001_6000_8000_0000, req, lanes, max_ctx, fp8)
         .map_err(|e| e.to_string())?;
     let mut mem_report = crate::engine::mem_report::MemReport::new();
-    mem_report.add(crate::verified::HbmCat::CatWeights, "target-weights", "bf16 weights", layout.weight_bytes);
+    mem_report.add(
+        crate::verified::HbmCat::CatWeights,
+        "target-weights",
+        if fp8 {
+            "fp8 dense projections, bf16 embeddings / lm_head / norms"
+        } else {
+            "bf16 weights"
+        },
+        layout.weight_bytes,
+    );
     mem_report.add(crate::verified::HbmCat::CatKv, "kv-batch", "batched kv caches", layout.kv_bytes);
     mem_report.add(crate::verified::HbmCat::CatScratch, "direct-batch-scratch", "batched activations", layout.scratch_bytes);
     let accounted = mem_report.total_bytes();
@@ -895,14 +1005,16 @@ impl BatchEngine {
     }
 
     fn draw_rows(&mut self, specs: &[impl crate::engine::direct_sampling::Row]) -> Result<Vec<(usize, u32)>> {
-        let b = self.layout.lanes as usize;
-        let vpad = VOCAB_PAD as usize;
-        let raw = self.session.download_range(
+        let raw = self.logit_rows()?;
+        Ok(crate::engine::direct_sampling::sample(&raw, VOCAB_PAD as usize, VOCAB, specs)?)
+    }
+
+    fn logit_rows(&mut self) -> Result<Vec<u8>> {
+        Ok(self.session.download_range(
             self.hbm,
             self.layout.offset(self.layout.logits_out),
-            (b * vpad * 2) as u64,
-        )?;
-        Ok(crate::engine::direct_sampling::sample(&raw, vpad, VOCAB, specs)?)
+            u64::from(self.layout.lanes) * u64::from(VOCAB_PAD) * 2,
+        )?)
     }
 
     pub fn hbm_ledger(&self) -> [u64; 5] {
@@ -910,32 +1022,18 @@ impl BatchEngine {
     }
 }
 
-pub struct DirectLaneAdmit {
-    pub lane: usize,
-    pub prompt: Vec<i32>,
-    pub params: crate::engine::GenParams,
-}
+pub use crate::engine::direct_batch_worker::{
+    BatchLaneAdmit as DirectLaneAdmit, BatchLaneStepResult as DirectLaneStepResult,
+};
 
-pub struct DirectLaneStepResult {
-    pub tokens: Vec<(usize, i32)>,
-    pub dones: Vec<(usize, crate::engine::GenReport)>,
-}
-
-struct ServerLane {
-    prompt: Vec<u32>,
-    params: crate::engine::GenParams,
-    generated: Vec<i32>,
-    pos: usize,
-    started: Instant,
-    first_tok_at: Option<Instant>,
-    launches: u64,
-}
+type ServerLane = crate::engine::direct_batch_pick::Lane<u32>;
 
 pub struct BatchLaneServer {
     engine: BatchEngine,
     slots: Vec<Option<ServerLane>>,
     eos_ids: Vec<u32>,
     ledger: [u64; 5],
+    fp8: bool,
 }
 
 impl BatchLaneServer {
@@ -953,17 +1051,31 @@ impl BatchLaneServer {
         lanes: u32,
         parent: Option<u32>,
     ) -> std::result::Result<Self, String> {
+        let mut check_cfg = cfg.clone();
+        check_cfg.lanes = u64::from(lanes);
+        let spec = super::descriptor(&check_cfg)?;
+        let fp8 = load_fp8_files(&check_cfg, &spec)?;
         let kernels_dir = default_kernels_dir();
-        let engine = BatchEngine::open_with_parent(&cfg.model_dir, &kernels_dir, h6, lanes, cfg.max_ctx as u32, parent)
-            .map_err(|e| e.to_string())?;
+        let engine = BatchEngine::open_with_parent(
+            &cfg.model_dir,
+            &kernels_dir,
+            h6,
+            lanes,
+            cfg.max_ctx as u32,
+            fp8.as_ref(),
+            parent,
+        )
+        .map_err(|e| e.to_string())?;
         let eos_ids = engine.eos_ids.clone();
         let ledger = engine.hbm_ledger();
+        let fp8_on = engine.layout.fp8.is_some();
         let slots = (0..lanes as usize).map(|_| None).collect();
         Ok(Self {
             engine,
             slots,
             eos_ids,
             ledger,
+            fp8: fp8_on,
         })
     }
 
@@ -983,6 +1095,16 @@ impl BatchLaneServer {
         admits: Vec<DirectLaneAdmit>,
         cancels: &[usize],
     ) -> Result<DirectLaneStepResult> {
+        self.step_with_host(admits, cancels, Default::default())
+    }
+
+    pub(crate) fn step_with_host(
+        &mut self,
+        admits: Vec<DirectLaneAdmit>,
+        cancels: &[usize],
+        mut host: crate::engine::direct_batch_pick::HostRows<'_>,
+    ) -> Result<DirectLaneStepResult> {
+        let method = if self.fp8 { "direct-batch-fp8" } else { "direct-batch" };
         let b = self.slots.len();
         let max_ctx = self.engine.layout.max_ctx as usize;
         let mut dones = Vec::new();
@@ -990,29 +1112,20 @@ impl BatchLaneServer {
         for &lane in cancels {
             if let Some(st) = self.slots.get_mut(lane).and_then(|s| s.take()) {
                 self.engine.owner.retire(lane);
-                dones.push((lane, Self::finish_report(&st, false, true)));
+                dones.push((lane, st.finish(method, false, true)));
             }
         }
         for admit in admits {
             if admit.lane < b {
                 self.engine.owner.admit(admit.lane, admit.prompt.len());
                 let prompt: Vec<u32> = admit.prompt.into_iter().map(|t| t as u32).collect();
-                self.slots[admit.lane] = Some(ServerLane {
-                    prompt,
-                    params: admit.params,
-                    generated: Vec::new(),
-                    pos: 0,
-                    started: Instant::now(),
-                    first_tok_at: None,
-                    launches: 0,
-                });
+                self.slots[admit.lane] = Some(ServerLane::new(prompt, admit.params, ()));
             }
         }
 
         let mut tok_ids = vec![0u32; b];
         let mut cursors = vec![-1i32; b];
-        let mut greedy_lanes = Vec::new();
-        let mut sample_specs = Vec::new();
+        let mut picks = crate::engine::direct_batch_pick::Picks::default();
         let mut producing_lanes = Vec::new();
 
         for (i, slot) in self.slots.iter_mut().enumerate() {
@@ -1039,34 +1152,27 @@ impl BatchLaneServer {
             });
         }
 
-        for &i in &producing_lanes {
+        for i in producing_lanes {
             let st = self.slots[i].as_ref().unwrap();
-            let gen_idx = st.generated.len();
-            if st.params.force_tokens.as_ref().is_some_and(|f| gen_idx < f.len()) {
-                continue;
-            }
-            if st.params.temperature <= 0.0 {
-                greedy_lanes.push(i);
-            } else {
-                sample_specs.push(crate::engine::direct_sampling::Draw::new(
-                    i, st.pos, &st.params,
-                )?);
-            }
+            picks.add(i, st, st.pos, &host)?;
         }
 
-        let need_logits = !greedy_lanes.is_empty() || !sample_specs.is_empty();
+        let need_logits = !picks.greedy.is_empty() || picks.needs_rows();
         self.engine.step_batch(&tok_ids, &cursors, need_logits)?;
-
-        let mut picked = vec![0u32; b];
-        if !greedy_lanes.is_empty() {
+        let mut picked = vec![0i32; b];
+        if !picks.greedy.is_empty() {
             let argmax = self.engine.argmax_batch()?;
-            for &i in &greedy_lanes {
-                picked[i] = argmax[i];
+            for &i in &picks.greedy {
+                picked[i] = argmax[i] as i32;
             }
         }
-        if !sample_specs.is_empty() {
-            for (lane, tok) in self.engine.draw_rows(&sample_specs)? {
-                picked[lane] = tok;
+        if picks.needs_rows() {
+            let raw = self.engine.logit_rows()?;
+            let stride = VOCAB_PAD as usize;
+            for lane in picks.resolve(&raw, stride, VOCAB, &mut host, &mut picked)? {
+                let st = self.slots[lane].take().ok_or("inactive host lane")?;
+                self.engine.owner.retire(lane);
+                dones.push((lane, st.finish(method, false, true)));
             }
         }
 
@@ -1083,7 +1189,7 @@ impl BatchLaneServer {
                     let tok = if let Some(forced) = st.params.force_tokens.as_ref().and_then(|f| f.get(gen_idx)) {
                         *forced
                     } else {
-                        picked[i] as i32
+                        picked[i]
                     };
                     if st.first_tok_at.is_none() {
                         st.first_tok_at = Some(now);
@@ -1103,7 +1209,7 @@ impl BatchLaneServer {
             if let Some((eos, cancelled)) = finished {
                 let st = slot.take().unwrap();
                 self.engine.owner.retire(i);
-                dones.push((i, Self::finish_report(&st, eos, cancelled)));
+                dones.push((i, st.finish(method, eos, cancelled)));
             }
         }
 
@@ -1111,47 +1217,7 @@ impl BatchLaneServer {
         Ok(DirectLaneStepResult { tokens, dones })
     }
 
-    fn finish_report(st: &ServerLane, stopped_by_eos: bool, stopped_by_cancel: bool) -> crate::engine::GenReport {
-        let now = Instant::now();
-        let ttft_ms = st
-            .first_tok_at
-            .map(|t| t.duration_since(st.started).as_secs_f64() * 1000.0)
-            .unwrap_or_else(|| now.duration_since(st.started).as_secs_f64() * 1000.0);
-        let decode_ms = st
-            .first_tok_at
-            .map(|t| now.duration_since(t).as_secs_f64() * 1000.0)
-            .unwrap_or(0.0);
-        let mut r = crate::engine::GenReport::default();
-        r.prompt_tokens = st.prompt.len();
-        r.generated_tokens = st.generated.clone();
-        r.ttft_ms = ttft_ms;
-        r.prefill_tok_s = if ttft_ms > 0.0 {
-            st.prompt.len() as f64 / (ttft_ms / 1000.0)
-        } else {
-            0.0
-        };
-        r.decode_ms = decode_ms;
-        r.decode_tok_s = if decode_ms > 0.0 && st.generated.len() > 1 {
-            (st.generated.len() - 1) as f64 / (decode_ms / 1000.0)
-        } else {
-            0.0
-        };
-        r.ms_per_step = if st.launches > 0 {
-            (ttft_ms + decode_ms) / st.launches as f64
-        } else {
-            0.0
-        };
-        r.stopped_by_eos = stopped_by_eos;
-        r.stopped_by_cancel = stopped_by_cancel;
-        r.launches = st.launches;
-        r.tokens_per_launch = if st.launches > 0 {
-            st.generated.len() as f64 / st.launches as f64
-        } else {
-            0.0
-        };
-        r.method = "direct-batch".to_string();
-        r
-    }
+
 
     pub fn close(self) -> Result<()> {
         self.engine.close()
@@ -1377,6 +1443,9 @@ pub fn run_cli(args: &[String]) -> Result<()> {
     let mut prompt_ids_file: Option<PathBuf> = None;
     let mut repeat_prompts: usize = 0;
     let mut out_jsonl: Option<PathBuf> = None;
+    let mut precision = WeightPrecision::Auto;
+    let mut fp8_act: Option<PathBuf> = None;
+    let mut fp8_cache: Option<PathBuf> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -1402,6 +1471,13 @@ pub fn run_cli(args: &[String]) -> Result<()> {
             "--prompt-ids-file" => prompt_ids_file = Some(PathBuf::from(next(&mut i, "--prompt-ids-file")?)),
             "--repeat-prompts" => repeat_prompts = next(&mut i, "--repeat-prompts")?.parse()?,
             "--out-jsonl" => out_jsonl = Some(PathBuf::from(next(&mut i, "--out-jsonl")?)),
+            "--precision" => {
+                let v = next(&mut i, "--precision")?;
+                precision = WeightPrecision::parse(&v)
+                    .ok_or_else(|| format!("unknown --precision value: {v}"))?;
+            }
+            "--fp8-act" => fp8_act = Some(PathBuf::from(next(&mut i, "--fp8-act")?)),
+            "--fp8-cache" => fp8_cache = Some(PathBuf::from(next(&mut i, "--fp8-cache")?)),
             flag if flag.starts_with("--dfusion-") => df_args.set(flag, next(&mut i, flag)?)?,
             other => {
                 if h6_path.is_none() && !other.starts_with('-') {
@@ -1456,8 +1532,13 @@ pub fn run_cli(args: &[String]) -> Result<()> {
     let mut cfg = crate::engine::EngineConfig::new(model_dir.clone(), kernels_dir.clone());
     cfg.max_ctx = u64::from(max_ctx);
     cfg.lanes = u64::from(lanes);
+    cfg.precision = precision;
+    cfg.fp8_act = fp8_act;
+    cfg.fp8_cache = fp8_cache;
+    let spec = super::descriptor(&cfg)?;
+    let fp8 = load_fp8_files(&cfg, &spec)?;
     let teacher = BatchTeacher::open(df_args, &cfg, Some(tok.clone()))?;
-    let mut engine = BatchEngine::open(&model_dir, &kernels_dir, &h6_path, lanes, max_ctx)?;
+    let mut engine = BatchEngine::open_mode(&model_dir, &kernels_dir, &h6_path, lanes, max_ctx, fp8.as_ref())?;
     let run = (|| -> Result<()> {
         let foreground = teacher.as_ref().map(BatchTeacher::foreground);
         let mut writer = match &out_jsonl {
@@ -1556,16 +1637,28 @@ mod tests {
     #[test]
     fn batch_layouts_fit_in_96gb_hbm_for_4k_and_8k() {
         for (lanes, ctx) in [(1, 4096), (16, 4096), (32, 4096), (32, 8192), (64, 4096), (64, 8192)] {
-            let req = BatchLayout::required_hbm_bytes(lanes, ctx).unwrap();
-            let (report, total) = plan_report_batch(lanes, ctx).unwrap();
-            assert_eq!(total, serving_bytes_batch(lanes, ctx).unwrap());
-            assert!(report.matches_plan(total));
-            assert_eq!(total, req + crate::engine::direct_owner::STOCK_RESERVE);
-            assert!(report.totals()[3] > 0);
+            let req_bf16 = BatchLayout::required_hbm_bytes(lanes, ctx).unwrap();
+            let (report_bf16, total_bf16) = plan_report_batch(lanes, ctx).unwrap();
+            assert_eq!(total_bf16, serving_bytes_batch(lanes, ctx).unwrap());
+            assert!(report_bf16.matches_plan(total_bf16));
+            assert_eq!(total_bf16, req_bf16 + crate::engine::direct_owner::STOCK_RESERVE);
+            assert!(report_bf16.totals()[3] > 0);
             assert!(
-                req < 70 * (1u64 << 30),
-                "lanes={lanes} ctx={ctx} exceeded 70 GiB: {:.2} GiB",
-                req as f64 / (1u64 << 30) as f64
+                req_bf16 < 70 * (1u64 << 30),
+                "BF16 lanes={lanes} ctx={ctx} exceeded 70 GiB: {:.2} GiB",
+                req_bf16 as f64 / (1u64 << 30) as f64
+            );
+
+            let req_fp8 = BatchLayout::required_hbm_bytes_mode(lanes, ctx, true).unwrap();
+            let (report_fp8, total_fp8) = plan_report_batch_mode(lanes, ctx, true).unwrap();
+            assert_eq!(total_fp8, serving_bytes_batch_mode(lanes, ctx, true).unwrap());
+            assert!(report_fp8.matches_plan(total_fp8));
+            assert_eq!(total_fp8, req_fp8 + crate::engine::direct_owner::STOCK_RESERVE);
+            assert!(report_fp8.totals()[3] > 0);
+            // FP8 dense projections halve the 52-layer weights (~23+ GiB saved).
+            assert!(
+                total_fp8 + (23 << 30) < total_bf16,
+                "FP8 lanes={lanes} ctx={ctx} should save >23 GiB ({total_fp8} vs {total_bf16})"
             );
         }
     }
@@ -1585,7 +1678,20 @@ mod tests {
                 let a = ar.persistent(u64::from(lanes) * u64::from(k) * 2, CACHE_LINE).unwrap();
                 let b = ar.persistent(u64::from(n) * u64::from(k) * 2, CACHE_LINE).unwrap();
                 let c = ar.persistent(u64::from(lanes) * u64::from(n) * 2, CACHE_LINE).unwrap();
-                let op = dense_nk_op(lanes, k, n, a, b, c).unwrap_or_else(|e| panic!("B={lanes} {k}x{n}: {e}"));
+                let op = dense_nk_op(false, lanes, k, n, a, b, c).unwrap_or_else(|e| panic!("BF16 B={lanes} {k}x{n}: {e}"));
+                assert!(matches!(op, Operation::Gemm(_)));
+            }
+            for (k, n) in [
+                (HIDDEN, Q_DIM),
+                (HIDDEN, 512),
+                (Q_DIM, HIDDEN),
+                (HIDDEN, INTER),
+                (INTER, HIDDEN),
+            ] {
+                let a = ar.persistent(u64::from(lanes) * u64::from(k), CACHE_LINE).unwrap();
+                let b = ar.persistent(u64::from(n) * u64::from(k), CACHE_LINE).unwrap();
+                let c = ar.persistent(u64::from(lanes) * u64::from(n) * 2, CACHE_LINE).unwrap();
+                let op = dense_nk_op(true, lanes, k, n, a, b, c).unwrap_or_else(|e| panic!("FP8 B={lanes} {k}x{n}: {e}"));
                 assert!(matches!(op, Operation::Gemm(_)));
             }
         }
@@ -1612,10 +1718,66 @@ mod tests {
     }
 
     #[test]
+    fn batch_fp8_graph_shapes_and_abi_validate_cleanly() {
+        for lanes in [1u32, 2, 4, 8, 12, 16, 24, 32, 64] {
+            for max_ctx in [512u32, 4096, 8192] {
+                let req = BatchLayout::required_hbm_bytes_mode(lanes, max_ctx, true).unwrap();
+                let layout = BatchLayout::build_mode(0x1001_6000_8000_0000, req, lanes, max_ctx, true).unwrap();
+                let f8 = layout.fp8.expect("FP8 scratch must be allocated");
+                let progs = batch_programs(lanes, max_ctx);
+                let fp8_progs = batch_fp8_programs(lanes);
+
+                // Embed and readout programs
+                checked_args(progs[0], &[layout.embed_tokens, layout.tok_ids, layout.res[0]]).unwrap();
+                checked_args(progs[2], &[layout.final_residual(), layout.final_norm, layout.nrm_a]).unwrap();
+                dense_nk_op(false, lanes, HIDDEN, VOCAB_PAD, layout.nrm_a, layout.lm_head, layout.logits_raw).unwrap();
+                checked_args(progs[10], &[layout.logits_raw, layout.logits_out]).unwrap();
+                checked_args(progs[11], &[layout.logits_out, layout.argmax_out]).unwrap();
+
+                // Check one SWA layer (0) and one full-attention layer (3)
+                for l in [0usize, 3] {
+                    let ls = &layout.layers[l];
+                    let sc = ls.scale.expect("FP8 layer scale must be allocated");
+                    let (inp, mid, out) = layout.layer_io(l);
+                    checked_args(fp8_progs[0], &[inp, ls.in_norm, sc, f8.nrm_a]).unwrap();
+                    dense_nk_op(true, lanes, HIDDEN, Q_DIM, f8.nrm_a, ls.q_proj, layout.q_buf).unwrap();
+                    dense_nk_op(true, lanes, HIDDEN, 512, f8.nrm_a, ls.kv_proj, layout.kv_buf).unwrap();
+                    dense_nk_op(true, lanes, HIDDEN, Q_DIM, f8.nrm_a, ls.gate_proj, layout.gate_buf).unwrap();
+
+                    let (scores, probs, prep, sm) = if is_full_layer(l) {
+                        (layout.scores_full, layout.probs_full, progs[5], progs[7])
+                    } else {
+                        (layout.scores_swa, layout.probs_swa, progs[4], progs[6])
+                    };
+                    checked_args(prep, &[
+                        layout.q_buf, layout.kv_buf, layout.cursors, layout.rope_cos, layout.rope_sin,
+                        layout.q_grouped, ls.k_cache, ls.v_cache,
+                    ]).unwrap();
+                    checked_args(sm, &[scores, layout.cursors, probs]).unwrap();
+                    checked_args(fp8_progs[2], &[layout.ao_grouped, layout.gate_buf, sc, f8.ao_flat]).unwrap();
+                    dense_nk_op(true, lanes, Q_DIM, HIDDEN, f8.ao_flat, ls.o_proj, layout.o_buf).unwrap();
+                    checked_args(progs[3], &[layout.o_buf, ls.post_attn_norm, inp, mid]).unwrap();
+
+                    checked_args(fp8_progs[1], &[mid, ls.pre_ff_norm, sc, f8.nrm_b]).unwrap();
+                    dense_nk_op(true, lanes, HIDDEN, INTER, f8.nrm_b, ls.mlp_gate, layout.mlp_gate).unwrap();
+                    dense_nk_op(true, lanes, HIDDEN, INTER, f8.nrm_b, ls.mlp_up, layout.mlp_up).unwrap();
+                    checked_args(fp8_progs[3], &[layout.mlp_gate, layout.mlp_up, sc, f8.mlp_act]).unwrap();
+                    dense_nk_op(true, lanes, INTER, HIDDEN, f8.mlp_act, ls.mlp_down, layout.mlp_down).unwrap();
+                    checked_args(progs[3], &[layout.mlp_down, ls.post_ff_norm, mid, out]).unwrap();
+                }
+
+                // Negative ABI checks: wrong output size (BF16 buffer for FP8 output) and output aliasing
+                assert!(checked_args(fp8_progs[2], &[layout.ao_grouped, layout.gate_buf, layout.layers[0].scale.unwrap(), layout.ao_flat]).is_err());
+                assert!(checked_args(fp8_progs[0], &[layout.res[0], layout.layers[0].in_norm, layout.layers[0].scale.unwrap(), layout.res[0]]).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn host_sampler_is_deterministic_and_respects_topk() {
         let mut raw = vec![0u8; VOCAB * 2];
         let set = |buf: &mut [u8], idx: usize, val: f32| {
-            let b = f32_to_bf16_bits(val).to_le_bytes();
+            let b = crate::engine::muse_glimmer::direct::runtime::f32_to_bf16_bits(val).to_le_bytes();
             buf[idx * 2] = b[0];
             buf[idx * 2 + 1] = b[1];
         };

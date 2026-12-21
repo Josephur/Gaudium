@@ -179,6 +179,14 @@ fn extract_name_attr(attrs: &str) -> Option<String> {
 }
 
 impl OutputParser {
+    /// A constrained JSON answer starts at the first byte of content.
+    /// Waiting for a recipient header here would swallow the entire answer.
+    pub(in crate::server) fn begin_json_answer(&mut self) {
+        if self.f.style == CallStyle::MuseGlimmer {
+            self.mg_state = MgState::Content;
+        }
+    }
+
     pub(super) fn route_muse_glimmer(&mut self, text: &str, d: &mut Delta, last: bool) {
         self.buf.push_str(text);
         loop {
@@ -342,6 +350,20 @@ impl OutputParser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn constrained_json_is_content_without_a_recipient_header() {
+        let mut parser = OutputParser::new(false, true, None, vec![], muse_glimmer_format());
+        parser.begin_json_answer();
+        let mut emitted = String::new();
+        for piece in [" ", "{", "}", "\n"] {
+            emitted.push_str(&parser.feed(piece).content);
+        }
+        emitted.push_str(&parser.finish().content);
+        assert_eq!(emitted, " {}\n");
+        assert_eq!(parser.content(), emitted);
+        assert!(parser.reasoning().is_empty());
+    }
 
     #[test]
     fn streams_reasoning_commentary_and_parallel_atem_tools() {

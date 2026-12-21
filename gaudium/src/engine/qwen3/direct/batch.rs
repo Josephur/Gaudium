@@ -11,7 +11,7 @@ use super::catalog::{
     GDN_F32S_PIN, GDN_GATE_PIN, GDN_POSTD_PIN, GDN_PREPSD_PIN,
 };
 use crate::engine::packer::WeightPacker;
-use crate::engine::{EngineConfig, GenParams, GenReport};
+use crate::engine::{EngineConfig, GenParams};
 use crate::safetensors::SafetensorsStore;
 use g2cf_exec::{
     arena::{Arena, Span, CACHE_LINE},
@@ -1102,15 +1102,7 @@ pub use crate::engine::direct_batch_worker::{
     BatchLaneAdmit as Q3LaneAdmit, BatchLaneStepResult as Q3LaneStepResult,
 };
 
-struct ServerLane {
-    prompt: Vec<u32>,
-    params: GenParams,
-    generated: Vec<i32>,
-    pos: usize,
-    started: Instant,
-    first_tok_at: Option<Instant>,
-    launches: u64,
-}
+type ServerLane = crate::engine::direct_batch_pick::Lane<u32>;
 
 pub struct Q3BatchLaneServer {
     engine: Q3BatchEngine,
@@ -1174,7 +1166,7 @@ impl Q3BatchLaneServer {
         for &lane in cancels {
             if let Some(st) = self.slots.get_mut(lane).and_then(|s| s.take()) {
                 self.engine.owner.retire(lane);
-                dones.push((lane, Self::finish_report(&st, false, true)));
+                dones.push((lane, st.finish("q3-direct-batch", false, true)));
             }
         }
         for admit in admits {
@@ -1182,22 +1174,13 @@ impl Q3BatchLaneServer {
                 self.engine.owner.admit(admit.lane, admit.prompt.len());
                 self.engine.reset_lane(admit.lane)?;
                 let prompt: Vec<u32> = admit.prompt.into_iter().map(|t| t as u32).collect();
-                self.slots[admit.lane] = Some(ServerLane {
-                    prompt,
-                    params: admit.params,
-                    generated: Vec::new(),
-                    pos: 0,
-                    started: Instant::now(),
-                    first_tok_at: None,
-                    launches: 0,
-                });
+                self.slots[admit.lane] = Some(ServerLane::new(prompt, admit.params, ()));
             }
         }
 
         let mut tok_ids = vec![0u32; b];
         let mut cursors = vec![-1i32; b];
-        let mut greedy_lanes = Vec::new();
-        let mut sample_specs = Vec::new();
+        let mut picks = crate::engine::direct_batch_pick::Picks::default();
         let mut producing = Vec::new();
         for (i, slot) in self.slots.iter_mut().enumerate() {
             if let Some(st) = slot {
@@ -1218,53 +1201,28 @@ impl Q3BatchLaneServer {
             self.engine.owner.completed();
             return Ok(Q3LaneStepResult { tokens: Vec::new(), dones });
         }
-        let mut host_lanes = Vec::new();
-        for &i in &producing {
-            if host.needs(i) {
-                host_lanes.push(i);
-                continue;
-            }
+        for i in producing {
             let st = self.slots[i].as_ref().unwrap();
-            let gi = st.generated.len();
-            if st.params.force_tokens.as_ref().is_some_and(|f| gi < f.len()) {
-                continue;
-            }
-            if st.params.temperature <= 0.0 {
-                greedy_lanes.push(i);
-            } else {
-                // Qwen3.8 uses the position of the token being predicted.
-                sample_specs.push(crate::engine::direct_sampling::Draw::new(
-                    i, st.pos + 1, &st.params,
-                )?);
-            }
+            picks.add(i, st, st.pos + 1, &host)?;
         }
 
-        let need_logits = !greedy_lanes.is_empty() || !sample_specs.is_empty() || !host_lanes.is_empty();
+        let need_logits = !picks.greedy.is_empty() || picks.needs_rows();
         self.engine.step_batch(&tok_ids, &cursors, need_logits)?;
 
-        let mut picked = vec![0u32; b];
-        if !greedy_lanes.is_empty() {
+        let mut picked = vec![0i32; b];
+        if !picks.greedy.is_empty() {
             let am = self.engine.argmax_batch()?;
-            for &i in &greedy_lanes {
-                picked[i] = am[i];
+            for &i in &picks.greedy {
+                picked[i] = am[i] as i32;
             }
         }
-        if !sample_specs.is_empty() || !host_lanes.is_empty() {
+        if picks.needs_rows() {
             let raw = self.engine.batch_logits()?;
             let vocab = VOCAB as usize;
-            if !sample_specs.is_empty() {
-                for (lane, tok) in crate::engine::direct_sampling::sample(&raw, vocab, vocab, &sample_specs)? {
-                    picked[lane] = tok as _;
-                }
-            }
-            for lane in host_lanes {
-                if let Some(token) = host.pick(lane, &raw, vocab)? {
-                    picked[lane] = token as _;
-                } else {
-                    let st = self.slots[lane].take().ok_or("inactive host lane")?;
-                    self.engine.owner.retire(lane);
-                    dones.push((lane, Self::finish_report(&st, false, true)));
-                }
+            for lane in picks.resolve(&raw, vocab, vocab, &mut host, &mut picked)? {
+                let st = self.slots[lane].take().ok_or("inactive host lane")?;
+                self.engine.owner.retire(lane);
+                dones.push((lane, st.finish("q3-direct-batch", false, true)));
             }
         }
 
@@ -1281,7 +1239,7 @@ impl Q3BatchLaneServer {
                     let tok = if let Some(forced) = st.params.force_tokens.as_ref().and_then(|f| f.get(gi)) {
                         *forced
                     } else {
-                        picked[i] as i32
+                        picked[i]
                     };
                     if st.first_tok_at.is_none() {
                         st.first_tok_at = Some(now);
@@ -1301,41 +1259,11 @@ impl Q3BatchLaneServer {
             if let Some((eos, cancelled)) = finished {
                 let st = slot.take().unwrap();
                 self.engine.owner.retire(i);
-                dones.push((i, Self::finish_report(&st, eos, cancelled)));
+                dones.push((i, st.finish("q3-direct-batch", eos, cancelled)));
             }
         }
         self.engine.owner.completed();
         Ok(Q3LaneStepResult { tokens, dones })
-    }
-
-    fn finish_report(st: &ServerLane, stopped_by_eos: bool, stopped_by_cancel: bool) -> GenReport {
-        let now = Instant::now();
-        let ttft_ms = st
-            .first_tok_at
-            .map(|t| t.duration_since(st.started).as_secs_f64() * 1000.0)
-            .unwrap_or_else(|| now.duration_since(st.started).as_secs_f64() * 1000.0);
-        let decode_ms = st
-            .first_tok_at
-            .map(|t| now.duration_since(t).as_secs_f64() * 1000.0)
-            .unwrap_or(0.0);
-        let mut r = GenReport::default();
-        r.prompt_tokens = st.prompt.len();
-        r.generated_tokens = st.generated.clone();
-        r.ttft_ms = ttft_ms;
-        r.prefill_tok_s = if ttft_ms > 0.0 { st.prompt.len() as f64 / (ttft_ms / 1000.0) } else { 0.0 };
-        r.decode_ms = decode_ms;
-        r.decode_tok_s = if decode_ms > 0.0 && st.generated.len() > 1 {
-            (st.generated.len() - 1) as f64 / (decode_ms / 1000.0)
-        } else {
-            0.0
-        };
-        r.ms_per_step = if st.launches > 0 { (ttft_ms + decode_ms) / st.launches as f64 } else { 0.0 };
-        r.stopped_by_eos = stopped_by_eos;
-        r.stopped_by_cancel = stopped_by_cancel;
-        r.launches = st.launches;
-        r.tokens_per_launch = if st.launches > 0 { st.generated.len() as f64 / st.launches as f64 } else { 0.0 };
-        r.method = "q3-direct-batch".to_string();
-        r
     }
 
     pub fn close(self) -> Result<()> {

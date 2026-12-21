@@ -956,9 +956,9 @@ pub fn lane_verify(opts: &step_opts::StepOpts, lanes: u64) -> step_opts::GdnVeri
 /// Whether the engine of `family`, served with `lanes` lanes, applies a request's sampling
 /// penalties, logit bias and structured output (`sampler_penalty` / `grammar`): the Qwen3 /
 /// Qwen3.5 / Qwen3.8 and Qwen4-MoE engines both single-stream and with lanes, via the host-picked
-/// `K = 0` path. The server gates requests with `verified::pen_path_allowed` on this.
-pub fn applies_penalties(family: ModelFamily, _lanes: usize) -> bool {
-    matches!(
+/// `K = 0` path, plus batched Muse Glimmer. The server gates requests with `verified::pen_path_allowed` on this.
+pub fn applies_penalties(family: ModelFamily, lanes: usize) -> bool {
+    (family == ModelFamily::MuseGlimmer && lanes > 1) || matches!(
         family,
         ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe | ModelFamily::Qwen4Moe
     )
@@ -1072,9 +1072,9 @@ pub struct BuildRequest<'a> {
 
 /// Engines that read every emitted token's logits row out for per-token log-probabilities
 /// (`GenParams::logprobs`): the Qwen3 / Qwen3.5 / Qwen3.8 engine (single-stream and in lanes)
-/// and Qwen4-MoE (single-stream and in lanes).
-pub fn has_logprob_readout(family: ModelFamily, _lanes: usize) -> bool {
-    matches!(
+/// and Qwen4-MoE (single-stream and in lanes), plus batched Muse Glimmer.
+pub fn has_logprob_readout(family: ModelFamily, lanes: usize) -> bool {
+    (family == ModelFamily::MuseGlimmer && lanes > 1) || matches!(
         family,
         ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe | ModelFamily::Qwen4Moe
     )

@@ -25,7 +25,7 @@ impl Comparison {
             Self::Aliases(routes) => routes.get(id).map(|route| match route {
                 Route::Q3Batch { .. } | Route::Q4Batch { .. }
                 | Route::Qwen4 { .. } | Route::DSpine { .. } => true,
-                Route::Glimmer { .. } => false,
+                Route::Glimmer { batch, .. } => *batch,
             }),
         }
     }

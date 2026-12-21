@@ -15,6 +15,7 @@ const PROFILE: WorkerProfile = WorkerProfile {
     worker_arg: "--q4-direct-batch-worker",
     long_name: "Qwen4 Direct batch",
     short_name: "Q4",
+    dense_conversion: false,
     predicted_position: false,
     stock_environment: false,
 };

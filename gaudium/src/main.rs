@@ -1309,9 +1309,9 @@ fn print_usage() {
          \x20                       With reports, windowed and tpc-trains stream within credits.\n\
          \x20                       Rows selected by --profile-steps use the traced submission.\n\
          \x20 --mg-direct <H6>      Direct-SCAL for Muse-Glimmer-1.5-30B on Linux x86-64.\n\
-         \x20                       BF16 or FP8 dense weights (--precision fp8, one lane),\n\
-         \x20                       greedy or sampled, host vision, up to 1048576 tokens on\n\
-         \x20                       one lane. FP8 needs the activation table that\n\
+         \x20                       BF16 or FP8 dense weights (--precision fp8) on 1 to 64 lanes,\n\
+         \x20                       text batches at 512 to 8192 tokens in multiples of 512, or\n\
+         \x20                       host vision up to 1048576 on one lane. FP8 needs the table that\n\
          \x20                       --fp8-calibrate --mg-direct <H6> writes; embeddings,\n\
          \x20                       lm_head and K/V stay BF16. Kernels come from\n\
          \x20                       GAUDIUM_MG_KERNELS or build/mg-kernels beside the binary.\n\
@@ -1335,7 +1335,8 @@ fn print_usage() {
          \x20                       with --model <dir> and --h6 <file>. Supply --prompts-jsonl\n\
          \x20                       <file> or --prompt-ids-file <file>. With a token ID file,\n\
          \x20                       --repeat-prompts <n> sets the request count (default: --lanes).\n\
-         \x20                       Use --out-jsonl <file> to save results.\n\
+         \x20                       Use --out-jsonl <file> to save results. For FP8 supply\n\
+         \x20                       --precision fp8 and --fp8-act <file> from one-lane calibration.\n\
          \x20 --q3-direct-batch-worker and --q4-direct-batch-worker are internal socket entry points.\n\
          \x20 --q4-save-readout <new-file>  With --q4-direct-plan token, save private hidden\n\
          \x20                       rows, full logit digests and argmax IDs for --q4-v5-readout.\n\

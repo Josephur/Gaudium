@@ -53,6 +53,7 @@ pub(crate) struct WorkerProfile {
     /// Whether to apply `direct_owner::stock_environment` before `direct_owner::configure`.
     pub stock_environment: bool,
     pub predicted_position: bool,
+    pub dense_conversion: bool,
 }
 
 /// One lane admission decoded from the wire and handed to a model's batch server.
@@ -114,7 +115,9 @@ pub(crate) fn start_with_grant<F>(
 where
     F: FnOnce(&EngineConfig, u64) -> Reply<(ModelSpec, MemReport, u64)>,
 {
-    super::fp8_graph::require_bf16(cfg, profile.long_name)?;
+    if !profile.dense_conversion {
+        super::fp8_graph::require_bf16(cfg, profile.long_name)?;
+    }
     crate::nic::options::untapped_reason(profile.long_name, "its step taps are not wired yet")?;
     let lanes = cfg.lanes.max(1);
     if lanes > 64 {
@@ -162,6 +165,9 @@ where
         proxy.link.send_path(&cfg.kernels_dir)?;
         proxy.link.send_u64(cfg.max_ctx)?;
         proxy.link.send_u64(lanes)?;
+        if profile.dense_conversion {
+            direct_owner::send_weight_files(&mut proxy.link, cfg, proxy.spec.fp8_weights)?;
+        }
         proxy.link.flush()?;
         match proxy.link.code()? {
             READY => {
@@ -576,8 +582,18 @@ pub(crate) fn serve_worker<S: BatchLaneServer>(profile: WorkerProfile) -> Reply<
     let mut link = Link::new(socket).map_err(|e| e.to_string())?;
     let parent =
         direct_owner::parent(link.code().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let version = link.recv_u64().map_err(|e| e.to_string())?;
+    serve_open::<S>(profile, &mut link, parent, version)
+}
+
+pub(super) fn serve_open<S: BatchLaneServer>(
+    profile: WorkerProfile,
+    link: &mut Link,
+    parent: Option<u32>,
+    version: u64,
+) -> Reply<()> {
     let opened = (|| -> io::Result<Reply<(EngineConfig, PathBuf, u64)>> {
-        if link.recv_u64()? != profile.version {
+        if version != profile.version {
             return Err(bad(format!(
                 "bad {} Direct batch worker open frame",
                 profile.short_name
@@ -586,10 +602,16 @@ pub(crate) fn serve_worker<S: BatchLaneServer>(profile: WorkerProfile) -> Reply<
         let model_dir = PathBuf::from(link.recv_text()?);
         let kernels_dir = PathBuf::from(link.recv_text()?);
         let max_ctx = link.recv_u64()?;
-        let lanes = link.recv_u64()?.max(1);
+        let lanes = link.recv_u64()?;
+        if !(1..=64).contains(&lanes) {
+            return Err(bad("invalid batch lane count"));
+        }
         let mut cfg = EngineConfig::new(model_dir, kernels_dir);
         cfg.max_ctx = max_ctx;
         cfg.lanes = lanes;
+        if profile.dense_conversion {
+            direct_owner::recv_weight_files(link, &mut cfg)?;
+        }
         Ok(Ok((cfg, PathBuf::from(H6_PATH), lanes)))
     })();
     let (cfg, h6, lanes) = match opened {
@@ -616,7 +638,7 @@ pub(crate) fn serve_worker<S: BatchLaneServer>(profile: WorkerProfile) -> Reply<
             return Err(e);
         }
     };
-    serve_on_link(profile, &mut link, srv)
+    serve_on_link(profile, link, srv)
 }
 
 fn serve_on_link<S: BatchLaneServer>(
@@ -957,6 +979,7 @@ mod tests {
             long_name: "Test Direct batch",
             short_name: "TEST",
             stock_environment: false,
+            dense_conversion: false,
             predicted_position: false,
         };
         let (parent_sock, child_sock) = UnixStream::pair()?;

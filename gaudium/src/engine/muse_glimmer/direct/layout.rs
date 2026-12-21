@@ -32,7 +32,7 @@ pub(super) struct OnlineAccums {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct LayerSpans {
+pub(super) struct LayerSpans<S = Span> {
     pub(super) in_norm: Span,
     pub(super) post_attn_norm: Span,
     pub(super) pre_ff_norm: Span,
@@ -45,7 +45,7 @@ pub(super) struct LayerSpans {
     pub(super) mlp_up: Span,
     pub(super) mlp_down: Span,
     /// `[64] f32` static FP8 scale table (`fp8_onescale::sidx`); unused with BF16 weights.
-    pub(super) scale: Span,
+    pub(super) scale: S,
     /// SWA layers: `[128, SWA_RING, 2]` BF16.
     /// Full layers: `k_cache` = `[128, 16384, 2, 64]` BF16, `v_cache` = `[128, 8192, 2, 128]` BF16.
     pub(super) k_cache: Span,
