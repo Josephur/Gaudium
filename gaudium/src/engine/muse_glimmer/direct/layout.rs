@@ -3,7 +3,7 @@
 use super::{
     is_full_layer, Result, DG_FC_IN, DG_KP, DG_KV_DIM, DG_LAYERS, DG_Q_DIM, HEAD_DIM, HIDDEN,
     INTER, KV_CHUNK, KV_DIM, MAX_CHUNKS, MAX_CTX, N_KV_HEADS, N_LAYERS, PF_M_ATTN, PF_SUB,
-    PF_SUBS, PF_SWA_M_ATTN, PF_SWA_SUB, PREFILL_ROWS, PV_CHUNK, Q_DIM, ROWS,
+    PF_SUBS, PF_SWA_SUB, PREFILL_ROWS, PV_CHUNK, Q_DIM, ROWS,
     SWA_RING, VOCAB_PAD,
 };
 use crate::engine::direct_pages::program;
@@ -196,7 +196,6 @@ impl BlockScratch {
 
 /// Scratch buffers for high-M (`PREFILL_ROWS = 256`) chunked prefill.
 #[derive(Clone, Copy, Debug)]
-#[allow(dead_code)]
 pub(super) struct PrefillScratch {
     pub(super) tok_ids: Span,
     pub(super) cursors: [Span; PF_SUBS],
@@ -209,27 +208,7 @@ pub(super) struct PrefillScratch {
     pub(super) kv_buf: Span,
     pub(super) gate_buf: Span,
     pub(super) q_grouped: Span,
-    pub(super) stage_swa_k: Span,
-    pub(super) stage_swa_v: Span,
-    pub(super) scores_swa: Span,
-    pub(super) probs_swa: Span,
-    pub(super) probs_swa_b: Span,
-    pub(super) ao_grouped: Span,
-    pub(super) scores_swa_all: [Span; 24],
-    pub(super) ao_grouped_all: [Span; 24],
     pub(super) ao_flat_swa: [Span; 3],
-    pub(super) glb_ml_pool: Span,
-    pub(super) sram_4k_scores: [Span; 2],
-    pub(super) sram_4k_probs: [Span; 2],
-    pub(super) sram_4k_pv: [Span; 2],
-    pub(super) scores_short_a: Span,
-    pub(super) probs_short_a: Span,
-    pub(super) ao_short_a: Span,
-    pub(super) scores_short_b: Span,
-    pub(super) probs_short_b: Span,
-    pub(super) ao_short_b: Span,
-    pub(super) chunks: [ChunkScratch; PAIR_SLOTS],
-    pub(super) accums: [OnlineAccums; PF_SUBS],
     pub(super) ao_flat: Span,
     pub(super) o_buf: Span,
     pub(super) mlp_gate: Span,
@@ -239,7 +218,6 @@ pub(super) struct PrefillScratch {
     pub(super) taps_cat: Span,
 }
 
-#[allow(dead_code)]
 impl PrefillScratch {
     pub(super) fn residual(&self, idx: usize) -> Span {
         [self.res_a, self.res_b, self.res_c][idx % 3]
@@ -264,18 +242,6 @@ impl PrefillScratch {
     }
     pub(super) fn ao_sub(&self, s: usize) -> Result<Span> {
         let bytes = bf16_bytes(u64::from(Q_DIM) * u64::from(PF_SUB));
-        Ok(self.ao_flat.subspan(s as u64 * bytes, bytes)?)
-    }
-    pub(super) fn q_swa_sub(&self, s: usize) -> Result<Span> {
-        let bytes = bf16_bytes(u64::from(N_KV_HEADS) * u64::from(PF_SWA_M_ATTN) * u64::from(HEAD_DIM));
-        Ok(self.q_grouped.subspan(s as u64 * bytes, bytes)?)
-    }
-    pub(super) fn gate_swa_sub(&self, s: usize) -> Result<Span> {
-        let bytes = bf16_bytes(u64::from(Q_DIM) * u64::from(PF_SWA_SUB));
-        Ok(self.gate_buf.subspan(s as u64 * bytes, bytes)?)
-    }
-    pub(super) fn ao_swa_sub(&self, s: usize) -> Result<Span> {
-        let bytes = bf16_bytes(u64::from(Q_DIM) * u64::from(PF_SWA_SUB));
         Ok(self.ao_flat.subspan(s as u64 * bytes, bytes)?)
     }
     pub(super) fn ao_swa_sub_slot(&self, slot: usize, s: usize) -> Result<Span> {
@@ -837,49 +803,8 @@ impl ModelLayout {
         let pf_kv_buf = a.alloc(bf16_bytes(2 * kv * pr))?;
         let pf_gate_buf = a.alloc(bf16_bytes(q * pr))?;
         let pf_q_grouped = a.alloc(bf16_bytes(nkv * pm * dh * PF_SUBS as u64))?;
-        let pf_stage_swa_k = a.alloc(bf16_bytes(nkv * ring * dh))?;
-        let pf_stage_swa_v = a.alloc(bf16_bytes(nkv * ring * dh))?;
-        let psm = u64::from(PF_SWA_M_ATTN);
-        let pf_scores_swa = a.alloc(nkv * psm * ring * 4)?;
-        let pf_probs_swa = a.alloc(bf16_bytes(nkv * psm * ring))?;
-        let pf_probs_swa_b = a.alloc(bf16_bytes(nkv * psm * ring))?;
-        let pf_ao_grouped = a.alloc(bf16_bytes(nkv * psm * dh))?;
-        let mut pf_scores_swa_v = Vec::with_capacity(24);
-        let mut pf_ao_grouped_v = Vec::with_capacity(24);
-        pf_scores_swa_v.push(pf_scores_swa);
-        pf_ao_grouped_v.push(pf_ao_grouped);
-        for _ in 1..24 {
-            pf_scores_swa_v.push(a.alloc(nkv * psm * ring * 4)?);
-            pf_ao_grouped_v.push(a.alloc(bf16_bytes(nkv * psm * dh))?);
-        }
-        let pf_scores_swa_all: [Span; 24] = pf_scores_swa_v.try_into().unwrap();
-        let pf_ao_grouped_all: [Span; 24] = pf_ao_grouped_v.try_into().unwrap();
-        let pf_scores_short_a = a.alloc(nkv * pm * ring * 4)?;
-        let pf_probs_short_a = a.alloc(bf16_bytes(nkv * pm * ring))?;
-        let pf_ao_short_a = a.alloc(bf16_bytes(nkv * pm * dh))?;
-        let pf_scores_short_b = a.alloc(nkv * pm * ring * 4)?;
-        let pf_probs_short_b = a.alloc(bf16_bytes(nkv * pm * ring))?;
-        let pf_ao_short_b = a.alloc(bf16_bytes(nkv * pm * dh))?;
-        let (pf_chunks, pf_acc0) = a.alloc_online_scratch(pm)?;
-        let mut pf_acc_v = Vec::with_capacity(PF_SUBS);
-        pf_acc_v.push(pf_acc0);
-        for _ in 1..PF_SUBS {
-            let mut o_v = Vec::with_capacity(3);
-            let mut ml_v = Vec::with_capacity(3);
-            for _ in 0..3 {
-                o_v.push(a.alloc(nkv * pm * dh * 4)?);
-                ml_v.push(a.alloc(nkv * pm * dh * 4)?);
-            }
-            pf_acc_v.push(OnlineAccums {
-                o: o_v.try_into().unwrap(),
-                ml: ml_v.try_into().unwrap(),
-            });
-        }
-        let pf_accums: [OnlineAccums; PF_SUBS] = pf_acc_v.try_into().unwrap();
         let pf_ao_flat = a.alloc(bf16_bytes(q * pr))?;
         let pf_ao_flat_swa = [pf_ao_flat, a.alloc(bf16_bytes(q * pr))?, a.alloc(bf16_bytes(q * pr))?];
-        // 32 disjoint 0.5 MiB (page x sub-block) chunk_ml slices for 4K SRAM FA2 (16 MiB total).
-        let pf_glb_ml_pool = a.alloc(32 * nkv * pm * dh * 4)?;
         let pages = {
             let units = u64::from(PF_UNITS);
             let sums_bytes = units * PagesScratch::PARTIAL_BYTES;
@@ -1213,27 +1138,7 @@ impl ModelLayout {
                 kv_buf: pf_kv_buf,
                 gate_buf: pf_gate_buf,
                 q_grouped: pf_q_grouped,
-                stage_swa_k: pf_stage_swa_k,
-                stage_swa_v: pf_stage_swa_v,
-                scores_swa: pf_scores_swa,
-                probs_swa: pf_probs_swa,
-                probs_swa_b: pf_probs_swa_b,
-                ao_grouped: pf_ao_grouped,
-                scores_swa_all: pf_scores_swa_all,
-                ao_grouped_all: pf_ao_grouped_all,
                 ao_flat_swa: pf_ao_flat_swa,
-                glb_ml_pool: pf_glb_ml_pool,
-                sram_4k_scores: [pf_glb_ml_pool, pf_glb_ml_pool],
-                sram_4k_probs: [pf_glb_ml_pool, pf_glb_ml_pool],
-                sram_4k_pv: [pf_glb_ml_pool, pf_glb_ml_pool],
-                scores_short_a: pf_scores_short_a,
-                probs_short_a: pf_probs_short_a,
-                ao_short_a: pf_ao_short_a,
-                scores_short_b: pf_scores_short_b,
-                probs_short_b: pf_probs_short_b,
-                ao_short_b: pf_ao_short_b,
-                chunks: pf_chunks,
-                accums: pf_accums,
                 ao_flat: pf_ao_flat,
                 o_buf: pf_o_buf,
                 mlp_gate: pf_mlp_gate,

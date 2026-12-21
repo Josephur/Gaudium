@@ -129,6 +129,7 @@ pub(crate) fn run(session: &mut DagSession, kernels_dir: &std::path::Path) -> Re
             "tpc" => tpc(session, &kernels, &s),
             "unit" => units(session, &kernels, &s),
             "shapes" => shapes(session)?,
+            "rows" => rows(session, &s)?,
             "dense" => dense(session)?,
             "trace" => trace(session, &kernels, &s),
             "overlap" => overlap(session, &kernels, &s),
@@ -153,6 +154,51 @@ struct Scratch {
     sram_slots: Vec<Span>,
     cursor: Span,
     origin: Span,
+}
+
+/// The two products with the queries as rows: `S = Q K^T` and `O = P V`, whose large
+/// operand is the first one.
+fn rows(session: &mut DagSession, s: &Scratch) -> Result<(), Error> {
+    let hbm = session.alloc_hbm_aligned(192 << 20, 4096)?;
+    let mut h = Pool { span: hbm.span(), used: 0 };
+    let queries = h.take(matrix_bytes(8192, DIM, 2))?;
+    let scores = h.take(matrix_bytes(8192, 4096, 2))?;
+    let out = h.take(matrix_bytes(8192, DIM, 4))?;
+    let sub = |sp: Span, bytes: u64| sp.subspan(0, bytes).map_err(Error::from);
+    for (place, block) in [("hbm", Some(scores)), ("sram", s.sram_slots.first().copied())] {
+        let Some(block) = block else { continue };
+        for m in [1024u32, 2048, 4096, 8192] {
+            let Ok(sc) = sub(block, matrix_bytes(m, 4096, 2)) else { continue };
+            let qk = || -> Result<Gemm, Error> {
+                let (a, b) = (sub(queries, matrix_bytes(m, DIM, 2))?, sub(s.keys, matrix_bytes(4096, DIM, 2))?);
+                Ok(Gemm::bf16_nk(m, DIM, 4096, bf(a, DIM), bf(b, DIM), bf(sc, 4096))?)
+            };
+            time(session, &format!("row scores {m}x4096 {place} standard"), &[sc], &|_, c| chain(qk().map(Operation::Gemm), c));
+            time(session, &format!("row scores {m}x4096 {place} loop"), &[sc], &|_, c| {
+                chain(qk().and_then(|g| g.with_row_loop().ok_or_else(|| "no row loop".into())).map(Operation::Gemm), c)
+            });
+            time(session, &format!("row scores {m}x4096 {place} block512"), &[sc], &|_, c| {
+                chain(qk().and_then(|g| g.with_row_block(512).ok_or_else(|| "no row block".into())).map(Operation::Gemm), c)
+            });
+            for fp8 in [false, true] {
+                let el = if fp8 { 1 } else { 2 };
+                let part = sub(out, matrix_bytes(m, DIM, 4))?;
+                let pv = || -> Result<Operation, Error> {
+                    let (a, b) = (sub(block, matrix_bytes(m, 4096, el))?, sub(s.values, matrix_bytes(4096, DIM, el))?);
+                    let c = Fp32Matrix::new(part.address(), part.bytes(), DIM);
+                    Ok(Operation::Fp32(if fp8 {
+                        let fp = |s: Span, stride: u32| Fp8Matrix::new(s.address(), s.bytes(), stride, 7);
+                        Fp32Gemm::fp8_143(m, 4096, DIM, BLayout::Kn, fp(a, 4096), fp(b, DIM), c)?
+                    } else {
+                        Fp32Gemm::new(m, 4096, DIM, BLayout::Kn, bf(a, 4096), bf(b, DIM), c)?
+                    }))
+                };
+                let kind = if fp8 { "fp8" } else { "bf16" };
+                time(session, &format!("row values {kind} {m}x4096x{DIM} {place}"), &[part], &|_, c| chain(pv(), c));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn mme(session: &mut DagSession, s: &Scratch) {
@@ -503,14 +549,14 @@ fn trace(session: &mut DagSession, k: &PageKernels<'_>, s: &Scratch) {
 /// The two products of a unit at other shapes: value rows from 64 to 256, FP8-143 operands
 /// of the value product, 8,192 keys and 2,048 query rows.
 fn shapes(session: &mut DagSession) -> Result<(), Error> {
-    let hbm = session.alloc_hbm_aligned(96 << 20, 4096)?;
+    let hbm = session.alloc_hbm_aligned(128 << 20, 4096)?;
     let mut h = Pool { span: hbm.span(), used: 0 };
-    let (keys, queries) = (h.take(matrix_bytes(8192, DIM, 2))?, h.take(matrix_bytes(2048, DIM, 2))?);
-    let scores = h.take(matrix_bytes(8192, 2048, 2))?;
+    let (keys, queries) = (h.take(matrix_bytes(8192, DIM, 2))?, h.take(matrix_bytes(8192, DIM, 2))?);
+    let scores = h.take(matrix_bytes(8192, 4096, 2))?;
     let values_t = h.take(matrix_bytes(256, 8192, 2))?;
-    let partial = h.take(matrix_bytes(256, 2048, 4))?;
+    let partial = h.take(matrix_bytes(256, 8192, 4))?;
     let sub = |sp: Span, bytes: u64| sp.subspan(0, bytes).map_err(Error::from);
-    for (m, n) in [(4096u32, 1024u32), (8192, 1024), (4096, 2048), (2048, 2048), (8192, 2048)] {
+    for (m, n) in [(4096u32, 1024u32), (8192, 1024), (4096, 2048), (2048, 2048), (8192, 2048), (4096, 4096), (4096, 8192)] {
         let out = sub(scores, matrix_bytes(m, n, 2))?;
         let qk = || -> Result<Gemm, Error> {
             Ok(Gemm::bf16_nk(m, DIM, n, bf(sub(keys, matrix_bytes(m, DIM, 2))?, DIM), bf(sub(queries, matrix_bytes(n, DIM, 2))?, DIM), bf(out, n))?)
@@ -520,7 +566,7 @@ fn shapes(session: &mut DagSession) -> Result<(), Error> {
             chain(qk().and_then(|g| g.with_row_loop().ok_or_else(|| "no row loop".into())).map(Operation::Gemm), c)
         });
     }
-    for (rows, k, n) in [(64u32, 4096u32, 1024u32), (128, 4096, 1024), (129, 4096, 1024), (192, 4096, 1024), (256, 4096, 1024), (128, 8192, 1024), (128, 4096, 2048), (129, 4096, 2048)] {
+    for (rows, k, n) in [(64u32, 4096u32, 1024u32), (128, 4096, 1024), (129, 4096, 1024), (192, 4096, 1024), (256, 4096, 1024), (128, 8192, 1024), (128, 4096, 2048), (129, 4096, 2048), (128, 4096, 4096), (128, 4096, 8192), (256, 4096, 8192)] {
         for fp8 in [false, true] {
             let el = if fp8 { 1 } else { 2 };
             let part = sub(partial, matrix_bytes(rows, n, 4))?;

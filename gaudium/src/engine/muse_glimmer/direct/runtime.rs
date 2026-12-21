@@ -1404,8 +1404,6 @@ fn pf_scratch_reuse(layout: &ModelLayout) -> Vec<Span> {
     let mut reuse = vec![
         pf.res_a, pf.res_b, pf.res_c, pf.nrm_a, pf.nrm_b,
         pf.q_buf, pf.kv_buf, pf.gate_buf, pf.q_grouped,
-        pf.stage_swa_k, pf.stage_swa_v,
-        pf.probs_swa, pf.probs_swa_b, pf.probs_short_a, pf.probs_short_b,
         pf.o_buf, pf.mlp_gate, pf.mlp_up, pf.mlp_act, pf.mlp_down,
     ];
     if let Some(f) = &layout.fp8 {

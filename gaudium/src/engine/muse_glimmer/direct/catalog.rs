@@ -708,53 +708,6 @@ pub(super) fn pf_attn_prep_nope() -> Program {
     )
 }
 
-pub(super) fn pf_online_softmax() -> Program {
-    signature!(
-        "mg_online_softmax_gaudi2.o",
-        MG_ONLINE_SOFTMAX_PIN,
-        space([2 * PF_M_ATTN, 1, 1, 1, 1], [86, 1, 1, 1, 1]),
-        [PF_SUB, ATTN_SCALE_BITS],
-        Input(F32) => [KV_CHUNK, PF_M_ATTN, N_KV_HEADS],
-        Input(I32) => [1],
-        Input(I32) => [64],
-        Output(Bf16) => [PV_CHUNK, PF_M_ATTN, N_KV_HEADS],
-        Output(Bf16) => [PV_CHUNK, PF_M_ATTN, N_KV_HEADS],
-        Output(F32) => [HEAD_DIM, PF_M_ATTN, N_KV_HEADS],
-    )
-}
-
-pub(super) fn pf_online_accum_first() -> Program {
-    signature!(
-        "mg_online_accum_gaudi2.o",
-        MG_ONLINE_ACCUM_PIN,
-        space([2 * PF_M_ATTN, 1, 1, 1, 1], [86, 1, 1, 1, 1]),
-        [PF_M_ATTN, 1],
-        Input(Bf16) => [HEAD_DIM, PF_M_ATTN, N_KV_HEADS],
-        Input(Bf16) => [HEAD_DIM, PF_M_ATTN, N_KV_HEADS],
-        Input(F32) => [HEAD_DIM, PF_M_ATTN, N_KV_HEADS],
-        Input(F32) => [HEAD_DIM, PF_M_ATTN, N_KV_HEADS],
-        Input(F32) => [HEAD_DIM, PF_M_ATTN, N_KV_HEADS],
-        Output(F32) => [HEAD_DIM, PF_M_ATTN, N_KV_HEADS],
-        Output(F32) => [HEAD_DIM, PF_M_ATTN, N_KV_HEADS],
-    )
-}
-
-pub(super) fn pf_online_accum_merge() -> Program {
-    signature!(
-        "mg_online_accum_gaudi2.o",
-        MG_ONLINE_ACCUM_PIN,
-        space([2 * PF_M_ATTN, 1, 1, 1, 1], [86, 1, 1, 1, 1]),
-        [PF_M_ATTN, 0],
-        Input(Bf16) => [HEAD_DIM, PF_M_ATTN, N_KV_HEADS],
-        Input(Bf16) => [HEAD_DIM, PF_M_ATTN, N_KV_HEADS],
-        Input(F32) => [HEAD_DIM, PF_M_ATTN, N_KV_HEADS],
-        Input(F32) => [HEAD_DIM, PF_M_ATTN, N_KV_HEADS],
-        Input(F32) => [HEAD_DIM, PF_M_ATTN, N_KV_HEADS],
-        Output(F32) => [HEAD_DIM, PF_M_ATTN, N_KV_HEADS],
-        Output(F32) => [HEAD_DIM, PF_M_ATTN, N_KV_HEADS],
-    )
-}
-
 pub(super) fn pf_attn_gate_f32() -> Program {
     signature!(
         "mg_attn_gate_f32_gaudi2.o",
@@ -968,12 +921,6 @@ pub(super) struct Slots {
     pub(super) pf_post_norm_add: Slot,
     pub(super) pf_attn_prep_rope: Slot,
     pub(super) pf_attn_prep_nope: Slot,
-    #[allow(dead_code)]
-    pub(super) pf_online_softmax: Slot,
-    #[allow(dead_code)]
-    pub(super) pf_online_accum_first: Slot,
-    #[allow(dead_code)]
-    pub(super) pf_online_accum_merge: Slot,
     pub(super) pf_attn_gate_f32: Slot,
     pub(super) pf_swiglu: Slot,
     pub(super) pf_copy: Slot,
@@ -1033,9 +980,6 @@ impl Slots {
             pf_post_norm_add: texts.load(pf_post_norm_add(), dir)?,
             pf_attn_prep_rope: texts.load(pf_attn_prep_rope(), dir)?,
             pf_attn_prep_nope: texts.load(pf_attn_prep_nope(), dir)?,
-            pf_online_softmax: texts.load(pf_online_softmax(), dir)?,
-            pf_online_accum_first: texts.load(pf_online_accum_first(), dir)?,
-            pf_online_accum_merge: texts.load(pf_online_accum_merge(), dir)?,
             pf_attn_gate_f32: texts.load(pf_attn_gate_f32(), dir)?,
             pf_swiglu: texts.load(pf_swiglu(), dir)?,
             pf_copy: texts.load(pf_copy(), dir)?,
