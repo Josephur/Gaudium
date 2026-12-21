@@ -7,6 +7,7 @@ mod abi;
 pub mod batch;
 mod catalog;
 mod engine;
+mod fp8w;
 mod fusion;
 mod layout;
 mod product;

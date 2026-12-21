@@ -8,7 +8,7 @@ use super::{
     SWA_RING, VOCAB, VOCAB_PAD,
 };
 use g2cf_exec::tpc::{
-    Element::{Bf16, F32, I32},
+    Element::{Bf16, Fp8_143, F32, I32},
     Operand::{Input, Output},
 };
 use std::path::Path;
@@ -42,6 +42,11 @@ const DG_UNGROUP_PIN: [u8; 48] = pin("0ddbfa772cd81fe965390dddce18cc50a7cb0ca48c
 const DG_ADD_PIN: [u8; 48] = pin("26840b4ede15629a6a4d4e06644fc142c0550167a5c3f99d6ab96b2c186eb290f2e1566f6bae0793e037a8a0e912eecc");
 const DF_CONV_PIN: [u8; 48] = pin("ba586edf02547e9146d3e0b22e87361be18a1dda88ee61a8d8d974f9da98039ff6208e42ac7e7e96b1a5e383cf06930b");
 const DF_CAST_PIN: [u8; 48] = pin("5540fba62054fd1f16cd7fb8cc03d27d6f343749d32861dbf925220a96903fa8b2a03fdb884beb786b6f47c099735e6f");
+
+const MG_RMSNORM_FP8_PIN: [u8; 48] = pin("3b9e3e876aa66fb3f6fab17b5eeba0994c87e30fc29ed6a3d45e883e48d1e28c81c92bf7aa4138ab51f45a9c01ec21f2");
+const MG_ATTN_GATE_FP8_PIN: [u8; 48] = pin("4acd7d59ad15335e227c0e3d4634c9046f7933f48c4f8a467914b2cff22e4da152a5765d49557de757dd9f7d6b0c13fd");
+const MG_ATTN_GATE_F32_FP8_PIN: [u8; 48] = pin("8d441f24cbbb0ab3d415d0a1f85762a3f6d5a19334e0380b375079f29a7c38755a7bb9bd8b5699e156671aeef67724b4");
+const MG_SWIGLU_FP8_PIN: [u8; 48] = pin("1028d7836784ee416d3d3420fd6850c6796bf469260cad7eb47ab2d858ad5262c8b2bb24f883205006ccfce824f6389f");
 
 const RMS_EPS_BITS: u32 = RMS_EPS.to_bits();
 const POST_NORM_EPS_BITS: u32 = POST_NORM_EPS.to_bits();
@@ -923,6 +928,125 @@ pub(super) fn pf_dg_ctx_prep() -> Program {
     )
 }
 
+// ---------------------------------------------------------------------------
+// FP8 dense projections (`--precision fp8`): FP8-143 producers for the MME A operands.
+// Each reads the layer's static scale table (`[64] f32`, see `fp8_scales`).
+// ---------------------------------------------------------------------------
+
+/// Scale-table slots of one layer (`LayerSpans::scale`, `[64] f32`).
+pub(super) mod sidx {
+    /// Cast scale of the attention input (`2^k`, attention-input norm output).
+    pub(in super::super) const ATTN_IN: u32 = 0;
+    /// Rescale of the attention gate projection before the sigmoid.
+    pub(in super::super) const ATTN_GATE: u32 = 1;
+    /// Cast scale of the gated attention output (`o_proj` input), over the V factor.
+    pub(in super::super) const AO: u32 = 2;
+    /// Cast scale of the MLP input (pre-feed-forward norm output).
+    pub(in super::super) const MLP_IN: u32 = 3;
+    /// Rescale of the MLP gate projection before silu.
+    pub(in super::super) const MLP_GATE: u32 = 4;
+    /// Cast scale of the SwiGLU output (`down_proj` input), over the up factor.
+    pub(in super::super) const ACT: u32 = 5;
+}
+
+macro_rules! rmsnorm_fp8_prog {
+    ($t:expr, $grid:expr, $box_:expr, $sidx:expr) => {
+        signature!(
+            "mg_rmsnorm_fp8_gaudi2.o",
+            MG_RMSNORM_FP8_PIN,
+            space([$grid, 1, 1, 1, 1], [$box_, 1, 1, 1, 1]),
+            [RMS_EPS_BITS, $sidx],
+            Input(Bf16) => [HIDDEN, $t],
+            Input(Bf16) => [HIDDEN],
+            Input(F32) => [64],
+            Output(Fp8_143) => [HIDDEN, $t],
+        )
+    };
+}
+
+macro_rules! attn_gate_fp8_prog {
+    ($file:expr, $pin:expr, $ao:ident, $m:expr, $t:expr, $box0:expr, $box1:expr) => {
+        signature!(
+            $file,
+            $pin,
+            space([16, $t, 1, 1, 1], [$box0, $box1, 1, 1, 1]),
+            [$t, sidx::ATTN_GATE, sidx::AO],
+            Input($ao) => [HEAD_DIM, $m, N_KV_HEADS],
+            Input(Bf16) => [Q_DIM, $t],
+            Input(F32) => [64],
+            Output(Fp8_143) => [Q_DIM, $t],
+        )
+    };
+}
+
+macro_rules! swiglu_fp8_prog {
+    ($t:expr, $box0:expr, $box1:expr) => {
+        signature!(
+            "mg_swiglu_fp8_gaudi2.o",
+            MG_SWIGLU_FP8_PIN,
+            space([INTER / 256, $t, 1, 1, 1], [$box0, $box1, 1, 1, 1]),
+            [sidx::MLP_GATE, sidx::ACT],
+            Input(Bf16) => [INTER, $t],
+            Input(Bf16) => [INTER, $t],
+            Input(F32) => [64],
+            Output(Fp8_143) => [INTER, $t],
+        )
+    };
+}
+
+/// FP8 producer programs, loaded only for `--precision fp8`.
+#[derive(Clone, Copy)]
+pub(super) struct Fp8Slots {
+    pub(super) norm_in: Slot,
+    pub(super) norm_mlp: Slot,
+    pub(super) attn_gate: Slot,
+    pub(super) attn_gate_f32: Slot,
+    pub(super) swiglu: Slot,
+    pub(super) norm_in_rows: Slot,
+    pub(super) norm_mlp_rows: Slot,
+    pub(super) attn_gate_rows: Slot,
+    pub(super) attn_gate_f32_rows: Slot,
+    pub(super) swiglu_rows: Slot,
+    pub(super) pf_norm_in: Slot,
+    pub(super) pf_norm_mlp: Slot,
+    pub(super) pf_swa_attn_gate: Slot,
+    pub(super) pf_attn_gate: Slot,
+    pub(super) pf_attn_gate_f32: Slot,
+    pub(super) pf_swiglu: Slot,
+}
+
+const AG8: &str = "mg_attn_gate_fp8_gaudi2.o";
+const AG8_F32: &str = "mg_attn_gate_f32_fp8_gaudi2.o";
+
+impl Fp8Slots {
+    pub(super) fn load_all(texts: &mut Texts, dir: &Path) -> Result<Self> {
+        Ok(Self {
+            norm_in: texts.load(rmsnorm_fp8_prog!(1, 1, 1, sidx::ATTN_IN), dir)?,
+            norm_mlp: texts.load(rmsnorm_fp8_prog!(1, 1, 1, sidx::MLP_IN), dir)?,
+            attn_gate: texts.load(attn_gate_fp8_prog!(AG8, MG_ATTN_GATE_FP8_PIN, Bf16, 16, 1, 1, 1), dir)?,
+            attn_gate_f32: texts.load(attn_gate_fp8_prog!(AG8_F32, MG_ATTN_GATE_F32_FP8_PIN, F32, 16, 1, 1, 1), dir)?,
+            swiglu: texts.load(swiglu_fp8_prog!(1, 4, 1), dir)?,
+            norm_in_rows: texts.load(rmsnorm_fp8_prog!(ROWS, ROWS, 1, sidx::ATTN_IN), dir)?,
+            norm_mlp_rows: texts.load(rmsnorm_fp8_prog!(ROWS, ROWS, 1, sidx::MLP_IN), dir)?,
+            attn_gate_rows: texts.load(attn_gate_fp8_prog!(AG8, MG_ATTN_GATE_FP8_PIN, Bf16, 256, ROWS, 16, 1), dir)?,
+            attn_gate_f32_rows: texts.load(attn_gate_fp8_prog!(AG8_F32, MG_ATTN_GATE_F32_FP8_PIN, F32, 256, ROWS, 16, 1), dir)?,
+            swiglu_rows: texts.load(swiglu_fp8_prog!(ROWS, INTER / 256, 1), dir)?,
+            pf_norm_in: texts.load(rmsnorm_fp8_prog!(PREFILL_ROWS, PREFILL_ROWS, 22, sidx::ATTN_IN), dir)?,
+            pf_norm_mlp: texts.load(rmsnorm_fp8_prog!(PREFILL_ROWS, PREFILL_ROWS, 22, sidx::MLP_IN), dir)?,
+            pf_swa_attn_gate: texts.load(
+                attn_gate_fp8_prog!(AG8, MG_ATTN_GATE_FP8_PIN, Bf16, PF_SWA_M_ATTN, PF_SWA_SUB, 16, 3),
+                dir,
+            )?,
+            pf_attn_gate: texts.load(attn_gate_fp8_prog!(AG8, MG_ATTN_GATE_FP8_PIN, Bf16, PF_M_ATTN, PF_SUB, 16, 3), dir)?,
+            pf_attn_gate_f32: texts.load(
+                attn_gate_fp8_prog!(AG8_F32, MG_ATTN_GATE_F32_FP8_PIN, F32, PF_M_ATTN, PF_SUB, 16, 3),
+                dir,
+            )?,
+            pf_swiglu: texts.load(swiglu_fp8_prog!(PREFILL_ROWS, INTER / 256, 22), dir)?,
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Slots {
     pub(super) embed: Slot,
@@ -995,6 +1119,8 @@ pub(super) struct Slots {
     pub(super) pf_copy: Slot,
     pub(super) pf_dg_add: Slot,
     pub(super) pf_dg_ctx_prep: Slot,
+    /// FP8 producer programs (`--precision fp8` only).
+    pub(super) fp8: Option<Fp8Slots>,
 }
 
 impl Slots {
@@ -1068,6 +1194,7 @@ impl Slots {
             pf_copy: texts.load(pf_copy(), dir)?,
             pf_dg_add: texts.load(pf_dg_add(), dir)?,
             pf_dg_ctx_prep: texts.load(pf_dg_ctx_prep(), dir)?,
+            fp8: None,
         })
     }
 }

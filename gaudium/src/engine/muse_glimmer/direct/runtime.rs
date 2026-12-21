@@ -1,9 +1,9 @@
 //! Direct-SCAL session lifecycle, weight upload, DAG compilation, and single-token / block execution
 //! for Muse Glimmer 1.5 30B (up to 1,048,576 context via 16,384-key online-softmax chunks).
 use super::{
-    abi::{Bound, Texts},
-    catalog::Slots,
-    layout::{ChunkScratch, ModelLayout, OnlineAccums, PAIR_SLOTS},
+    abi::{Bound, Slot, Texts},
+    catalog::{Fp8Slots, Slots},
+    layout::{ChunkScratch, Fp8Acts, Fp8Layout, ModelLayout, OnlineAccums, PAIR_SLOTS},
     product::Dense,
     is_full_layer, Result, HEAD_DIM, HIDDEN, INTER, KV_CHUNK, KV_DIM, MAX_CHUNKS, MAX_CTX,
     N_LAYERS, PF_M_ATTN, PF_SUBS, PF_SWA_M_ATTN, PF_SWA_SUBS, PREFILL_ROWS, PV_CHUNK, Q_DIM,
@@ -20,6 +20,9 @@ use g2cf_exec::{
     tpc::{Coefficients, H6_VERSION},
 };
 use std::path::Path;
+
+/// A model's FP8 activation-scale table (`L<l>_{h, core, h2, m}`).
+pub(super) type ActTable = std::collections::BTreeMap<String, crate::fp8::ActScale>;
 
 const UPLOAD_CHUNK: usize = 16 << 20;
 
@@ -206,8 +209,12 @@ pub(super) fn upload_all_weights(
     layout: &ModelLayout,
     store: &SafetensorsStore,
     spec: &ModelSpec,
+    fp8_act: Option<&ActTable>,
     live: &crate::live_report::LiveReporter,
 ) -> Result<()> {
+    if fp8_act.is_some() != layout.fp8.is_some() {
+        return Err("FP8 weight upload needs the FP8 layout and its activation table".into());
+    }
     let mut progress = live.weight_upload();
     let mut uploaded = 0u64;
     let p = &spec.text_prefix;
@@ -249,6 +256,52 @@ pub(super) fn upload_all_weights(
     for l in 0..N_LAYERS {
         let lp = format!("{p}layers.{l}.");
         let ls = &layout.layers[l];
+
+        if let Some(act) = fp8_act {
+            for (suffix, dst) in [
+                ("input_layernorm.weight", ls.in_norm),
+                ("post_attention_layernorm.weight", ls.post_attn_norm),
+                ("pre_feedforward_layernorm.weight", ls.pre_ff_norm),
+                ("post_feedforward_layernorm.weight", ls.post_ff_norm),
+            ] {
+                let bytes = require_bf16(store, &format!("{lp}{suffix}"), &[h])?;
+                upload_chunked(session, hbm, base, dst, bytes)?;
+            }
+            let mut fp8 = |suffix: &str, dst: Span, shape: [u64; 2]| -> Result<i32> {
+                let bytes = require_bf16(store, &format!("{lp}{suffix}"), &shape)?;
+                advise_sequential(bytes);
+                let (w8, kb) = super::fp8w::quantize_pow2(bytes).map_err(|e| format!("{lp}{suffix}: {e}"))?;
+                advise_dontneed(bytes);
+                upload_chunked(session, hbm, base, dst, &w8)?;
+                Ok(kb)
+            };
+            let k_len = kv * h;
+            let kb = super::fp8w::LayerKb {
+                q: fp8("self_attn.q_proj.weight", ls.q_proj, [q, h])?,
+                k: fp8("self_attn.k_proj.weight", ls.kv_proj.subspan(0, k_len)?, [kv, h])?,
+                v: fp8("self_attn.v_proj.weight", ls.kv_proj.subspan(k_len, k_len)?, [kv, h])?,
+                gate: fp8("self_attn.gate_proj.weight", ls.gate_proj, [q, h])?,
+                o: fp8("self_attn.o_proj.weight", ls.o_proj, [h, q])?,
+                mlp_gate: fp8("mlp.gate_proj.weight", ls.mlp_gate, [inter, h])?,
+                mlp_up: fp8("mlp.up_proj.weight", ls.mlp_up, [inter, h])?,
+                mlp_down: fp8("mlp.down_proj.weight", ls.mlp_down, [h, inter])?,
+            };
+            let table = super::fp8w::layer_table(l, super::fp8w::layer_act(act, l)?, kb)?;
+            let bytes: Vec<u8> = table.iter().flat_map(|v| v.to_le_bytes()).collect();
+            upload_chunked(session, hbm, base, ls.scale, &bytes)?;
+            if std::env::var_os("GAUDIUM_MG_FP8_TRACE").is_some() {
+                eprintln!("[mg-direct] fp8 L{l} kb={kb:?} table={:?}", &table[..6]);
+            }
+            uploaded += ls.q_proj.bytes()
+                + ls.kv_proj.bytes()
+                + ls.gate_proj.bytes()
+                + ls.o_proj.bytes()
+                + ls.mlp_gate.bytes()
+                + ls.mlp_up.bytes()
+                + ls.mlp_down.bytes();
+            progress.completed_through(uploaded);
+            continue;
+        }
 
         for (suffix, dst, shape) in [
             ("input_layernorm.weight", ls.in_norm, &[h][..]),
@@ -582,6 +635,8 @@ fn build_t1_swa_nodes(
     layer: usize,
 ) -> Result<Vec<Node>> {
     let ls = &layout.layers[layer];
+    let f8 = fp8_ctx(slots, layout, |l| l.t1);
+    let fp8 = f8.is_some();
     let sc = &layout.scratch;
     let (inp, mid, out) = sc.layer_io(layer);
 
@@ -593,19 +648,19 @@ fn build_t1_swa_nodes(
     };
 
     let n_in_norm = {
-        let args = texts.programs[slots.rmsnorm_layer].args(&[inp, ls.in_norm, sc.nrm_a])?;
-        push(Operation::Tpc(bound.launch(b, slots.rmsnorm_layer, &args)?), vec![])
+        let args = scaled_op(b, bound, texts, slots.rmsnorm_layer, f8.map(|f| f.0.norm_in), [inp, ls.in_norm], ls.scale, f8_in(f8, |a| a.nrm_a, sc.nrm_a))?;
+        push(args, vec![])
     };
     let n_q = {
-        let ops = Dense::bf16_nk(1, HIDDEN, Q_DIM).products([sc.nrm_a, ls.q_proj, sc.q_buf])?;
+        let ops = Dense::proj(fp8, 1, HIDDEN, Q_DIM).products([f8_in(f8, |a| a.nrm_a, sc.nrm_a), ls.q_proj, sc.q_buf])?;
         push(ops.into_iter().next().unwrap(), vec![n_in_norm])
     };
     let n_kv = {
-        let ops = Dense::bf16_nk(1, HIDDEN, 512).products([sc.nrm_a, ls.kv_proj, sc.kv_buf])?;
+        let ops = Dense::proj(fp8, 1, HIDDEN, 512).products([f8_in(f8, |a| a.nrm_a, sc.nrm_a), ls.kv_proj, sc.kv_buf])?;
         push(ops.into_iter().next().unwrap(), vec![n_in_norm])
     };
     let n_gate = {
-        let ops = Dense::bf16_nk(1, HIDDEN, Q_DIM).products([sc.nrm_a, ls.gate_proj, sc.gate_buf])?;
+        let ops = Dense::proj(fp8, 1, HIDDEN, Q_DIM).products([f8_in(f8, |a| a.nrm_a, sc.nrm_a), ls.gate_proj, sc.gate_buf])?;
         push(ops.into_iter().next().unwrap(), vec![n_in_norm])
     };
     let n_prep = {
@@ -643,11 +698,11 @@ fn build_t1_swa_nodes(
     }
     deps.push(n_gate);
     let n_agate = {
-        let args = texts.programs[slots.attn_gate].args(&[sc.ao_grouped, sc.gate_buf, sc.ao_flat])?;
-        push(Operation::Tpc(bound.launch(b, slots.attn_gate, &args)?), deps)
+        let args = scaled_op(b, bound, texts, slots.attn_gate, f8.map(|f| f.0.attn_gate), [sc.ao_grouped, sc.gate_buf], ls.scale, f8_in(f8, |a| a.ao, sc.ao_flat))?;
+        push(args, deps)
     };
     let n_o = {
-        let ops = Dense::bf16_nk(1, Q_DIM, HIDDEN).products([sc.ao_flat, ls.o_proj, sc.o_buf])?;
+        let ops = Dense::proj(fp8, 1, Q_DIM, HIDDEN).products([f8_in(f8, |a| a.ao, sc.ao_flat), ls.o_proj, sc.o_buf])?;
         push(ops.into_iter().next().unwrap(), vec![n_agate])
     };
     let n_post_attn = {
@@ -660,23 +715,23 @@ fn build_t1_swa_nodes(
         push(Operation::Tpc(bound.launch(b, slots.post_norm_add, &args)?), vec![n_o])
     };
     let n_pre_ff = {
-        let args = texts.programs[slots.rmsnorm_layer].args(&[mid, ls.pre_ff_norm, sc.nrm_b])?;
-        push(Operation::Tpc(bound.launch(b, slots.rmsnorm_layer, &args)?), vec![n_post_attn])
+        let args = scaled_op(b, bound, texts, slots.rmsnorm_layer, f8.map(|f| f.0.norm_mlp), [mid, ls.pre_ff_norm], ls.scale, f8_in(f8, |a| a.nrm_b, sc.nrm_b))?;
+        push(args, vec![n_post_attn])
     };
     let n_mgate = {
-        let ops = Dense::bf16_nk(1, HIDDEN, INTER).products([sc.nrm_b, ls.mlp_gate, sc.mlp_gate])?;
+        let ops = Dense::proj(fp8, 1, HIDDEN, INTER).products([f8_in(f8, |a| a.nrm_b, sc.nrm_b), ls.mlp_gate, sc.mlp_gate])?;
         push(ops.into_iter().next().unwrap(), vec![n_pre_ff])
     };
     let n_mup = {
-        let ops = Dense::bf16_nk(1, HIDDEN, INTER).products([sc.nrm_b, ls.mlp_up, sc.mlp_up])?;
+        let ops = Dense::proj(fp8, 1, HIDDEN, INTER).products([f8_in(f8, |a| a.nrm_b, sc.nrm_b), ls.mlp_up, sc.mlp_up])?;
         push(ops.into_iter().next().unwrap(), vec![n_pre_ff])
     };
     let n_swi = {
-        let args = texts.programs[slots.swiglu].args(&[sc.mlp_gate, sc.mlp_up, sc.mlp_act])?;
-        push(Operation::Tpc(bound.launch(b, slots.swiglu, &args)?), vec![n_mgate, n_mup])
+        let args = scaled_op(b, bound, texts, slots.swiglu, f8.map(|f| f.0.swiglu), [sc.mlp_gate, sc.mlp_up], ls.scale, f8_in(f8, |a| a.act, sc.mlp_act))?;
+        push(args, vec![n_mgate, n_mup])
     };
     let n_mdown = {
-        let ops = Dense::bf16_nk(1, INTER, HIDDEN).products([sc.mlp_act, ls.mlp_down, sc.mlp_down])?;
+        let ops = Dense::proj(fp8, 1, INTER, HIDDEN).products([f8_in(f8, |a| a.act, sc.mlp_act), ls.mlp_down, sc.mlp_down])?;
         push(ops.into_iter().next().unwrap(), vec![n_swi])
     };
     let _n_post_ff = {
@@ -700,6 +755,8 @@ fn build_t1_full_pre_nodes(
     layer: usize,
 ) -> Result<Vec<Node>> {
     let ls = &layout.layers[layer];
+    let f8 = fp8_ctx(slots, layout, |l| l.t1);
+    let fp8 = f8.is_some();
     let sc = &layout.scratch;
     let (inp, _, _) = sc.layer_io(layer);
 
@@ -711,19 +768,19 @@ fn build_t1_full_pre_nodes(
     };
 
     let n_in_norm = {
-        let args = texts.programs[slots.rmsnorm_layer].args(&[inp, ls.in_norm, sc.nrm_a])?;
-        push(Operation::Tpc(bound.launch(b, slots.rmsnorm_layer, &args)?), vec![])
+        let args = scaled_op(b, bound, texts, slots.rmsnorm_layer, f8.map(|f| f.0.norm_in), [inp, ls.in_norm], ls.scale, f8_in(f8, |a| a.nrm_a, sc.nrm_a))?;
+        push(args, vec![])
     };
     let n_q = {
-        let ops = Dense::bf16_nk(1, HIDDEN, Q_DIM).products([sc.nrm_a, ls.q_proj, sc.q_buf])?;
+        let ops = Dense::proj(fp8, 1, HIDDEN, Q_DIM).products([f8_in(f8, |a| a.nrm_a, sc.nrm_a), ls.q_proj, sc.q_buf])?;
         push(ops.into_iter().next().unwrap(), vec![n_in_norm])
     };
     let n_kv = {
-        let ops = Dense::bf16_nk(1, HIDDEN, 512).products([sc.nrm_a, ls.kv_proj, sc.kv_buf])?;
+        let ops = Dense::proj(fp8, 1, HIDDEN, 512).products([f8_in(f8, |a| a.nrm_a, sc.nrm_a), ls.kv_proj, sc.kv_buf])?;
         push(ops.into_iter().next().unwrap(), vec![n_in_norm])
     };
     let _n_gate = {
-        let ops = Dense::bf16_nk(1, HIDDEN, Q_DIM).products([sc.nrm_a, ls.gate_proj, sc.gate_buf])?;
+        let ops = Dense::proj(fp8, 1, HIDDEN, Q_DIM).products([f8_in(f8, |a| a.nrm_a, sc.nrm_a), ls.gate_proj, sc.gate_buf])?;
         push(ops.into_iter().next().unwrap(), vec![n_in_norm])
     };
     let _n_prep = {
@@ -752,6 +809,8 @@ fn build_t1_full_post_nodes(
     acc_idx: usize,
 ) -> Result<Vec<Node>> {
     let ls = &layout.layers[layer];
+    let f8 = fp8_ctx(slots, layout, |l| l.t1);
+    let fp8 = f8.is_some();
     let sc = &layout.scratch;
     let (inp, mid, out) = sc.layer_io(layer);
 
@@ -763,15 +822,20 @@ fn build_t1_full_post_nodes(
     };
 
     let n_agate = {
-        let args = texts.programs[slots.attn_gate_f32].args(&[
-            sc.accum.o[acc_idx],
-            sc.gate_buf,
-            sc.ao_flat,
-        ])?;
-        push(Operation::Tpc(bound.launch(b, slots.attn_gate_f32, &args)?), vec![])
+        let op = scaled_op(
+            b,
+            bound,
+            texts,
+            slots.attn_gate_f32,
+            f8.map(|f| f.0.attn_gate_f32),
+            [sc.accum.o[acc_idx], sc.gate_buf],
+            ls.scale,
+            f8_in(f8, |a| a.ao, sc.ao_flat),
+        )?;
+        push(op, vec![])
     };
     let n_o = {
-        let ops = Dense::bf16_nk(1, Q_DIM, HIDDEN).products([sc.ao_flat, ls.o_proj, sc.o_buf])?;
+        let ops = Dense::proj(fp8, 1, Q_DIM, HIDDEN).products([f8_in(f8, |a| a.ao, sc.ao_flat), ls.o_proj, sc.o_buf])?;
         push(ops.into_iter().next().unwrap(), vec![n_agate])
     };
     let n_post_attn = {
@@ -784,23 +848,23 @@ fn build_t1_full_post_nodes(
         push(Operation::Tpc(bound.launch(b, slots.post_norm_add, &args)?), vec![n_o])
     };
     let n_pre_ff = {
-        let args = texts.programs[slots.rmsnorm_layer].args(&[mid, ls.pre_ff_norm, sc.nrm_b])?;
-        push(Operation::Tpc(bound.launch(b, slots.rmsnorm_layer, &args)?), vec![n_post_attn])
+        let args = scaled_op(b, bound, texts, slots.rmsnorm_layer, f8.map(|f| f.0.norm_mlp), [mid, ls.pre_ff_norm], ls.scale, f8_in(f8, |a| a.nrm_b, sc.nrm_b))?;
+        push(args, vec![n_post_attn])
     };
     let n_mgate = {
-        let ops = Dense::bf16_nk(1, HIDDEN, INTER).products([sc.nrm_b, ls.mlp_gate, sc.mlp_gate])?;
+        let ops = Dense::proj(fp8, 1, HIDDEN, INTER).products([f8_in(f8, |a| a.nrm_b, sc.nrm_b), ls.mlp_gate, sc.mlp_gate])?;
         push(ops.into_iter().next().unwrap(), vec![n_pre_ff])
     };
     let n_mup = {
-        let ops = Dense::bf16_nk(1, HIDDEN, INTER).products([sc.nrm_b, ls.mlp_up, sc.mlp_up])?;
+        let ops = Dense::proj(fp8, 1, HIDDEN, INTER).products([f8_in(f8, |a| a.nrm_b, sc.nrm_b), ls.mlp_up, sc.mlp_up])?;
         push(ops.into_iter().next().unwrap(), vec![n_pre_ff])
     };
     let n_swi = {
-        let args = texts.programs[slots.swiglu].args(&[sc.mlp_gate, sc.mlp_up, sc.mlp_act])?;
-        push(Operation::Tpc(bound.launch(b, slots.swiglu, &args)?), vec![n_mgate, n_mup])
+        let args = scaled_op(b, bound, texts, slots.swiglu, f8.map(|f| f.0.swiglu), [sc.mlp_gate, sc.mlp_up], ls.scale, f8_in(f8, |a| a.act, sc.mlp_act))?;
+        push(args, vec![n_mgate, n_mup])
     };
     let n_mdown = {
-        let ops = Dense::bf16_nk(1, INTER, HIDDEN).products([sc.mlp_act, ls.mlp_down, sc.mlp_down])?;
+        let ops = Dense::proj(fp8, 1, INTER, HIDDEN).products([f8_in(f8, |a| a.act, sc.mlp_act), ls.mlp_down, sc.mlp_down])?;
         push(ops.into_iter().next().unwrap(), vec![n_swi])
     };
     let _n_post_ff = {
@@ -875,6 +939,8 @@ fn build_block_layer_swa_nodes(
     layer: usize,
 ) -> Result<Vec<Node>> {
     let ls = &layout.layers[layer];
+    let f8 = fp8_ctx(slots, layout, |l| l.block);
+    let fp8 = f8.is_some();
     let sc = &layout.block;
     let (inp, mid, out) = sc.layer_io(layer);
 
@@ -886,19 +952,19 @@ fn build_block_layer_swa_nodes(
     };
 
     let n_in_norm = {
-        let args = texts.programs[slots.rmsnorm_rows].args(&[inp, ls.in_norm, sc.nrm_a])?;
-        push(Operation::Tpc(bound.launch(b, slots.rmsnorm_rows, &args)?), vec![])
+        let args = scaled_op(b, bound, texts, slots.rmsnorm_rows, f8.map(|f| f.0.norm_in_rows), [inp, ls.in_norm], ls.scale, f8_in(f8, |a| a.nrm_a, sc.nrm_a))?;
+        push(args, vec![])
     };
     let n_q = {
-        let ops = Dense::bf16_nk(ROWS, HIDDEN, Q_DIM).products([sc.nrm_a, ls.q_proj, sc.q_buf])?;
+        let ops = Dense::proj(fp8, ROWS, HIDDEN, Q_DIM).products([f8_in(f8, |a| a.nrm_a, sc.nrm_a), ls.q_proj, sc.q_buf])?;
         push(ops.into_iter().next().unwrap(), vec![n_in_norm])
     };
     let n_kv = {
-        let ops = Dense::bf16_nk(ROWS, HIDDEN, 512).products([sc.nrm_a, ls.kv_proj, sc.kv_buf])?;
+        let ops = Dense::proj(fp8, ROWS, HIDDEN, 512).products([f8_in(f8, |a| a.nrm_a, sc.nrm_a), ls.kv_proj, sc.kv_buf])?;
         push(ops.into_iter().next().unwrap(), vec![n_in_norm])
     };
     let n_gate = {
-        let ops = Dense::bf16_nk(ROWS, HIDDEN, Q_DIM).products([sc.nrm_a, ls.gate_proj, sc.gate_buf])?;
+        let ops = Dense::proj(fp8, ROWS, HIDDEN, Q_DIM).products([f8_in(f8, |a| a.nrm_a, sc.nrm_a), ls.gate_proj, sc.gate_buf])?;
         push(ops.into_iter().next().unwrap(), vec![n_in_norm])
     };
     let n_prep = {
@@ -936,11 +1002,20 @@ fn build_block_layer_swa_nodes(
     }
     deps.push(n_gate);
     let n_agate = {
-        let args = texts.programs[slots.attn_gate_rows].args(&[sc.ao_grouped_all[layer], sc.gate_buf, sc.ao_flat])?;
-        push(Operation::Tpc(bound.launch(b, slots.attn_gate_rows, &args)?), deps)
+        let op = scaled_op(
+            b,
+            bound,
+            texts,
+            slots.attn_gate_rows,
+            f8.map(|f| f.0.attn_gate_rows),
+            [sc.ao_grouped_all[layer], sc.gate_buf],
+            ls.scale,
+            f8_in(f8, |a| a.ao, sc.ao_flat),
+        )?;
+        push(op, deps)
     };
     let n_o = {
-        let ops = Dense::bf16_nk(ROWS, Q_DIM, HIDDEN).products([sc.ao_flat, ls.o_proj, sc.o_buf])?;
+        let ops = Dense::proj(fp8, ROWS, Q_DIM, HIDDEN).products([f8_in(f8, |a| a.ao, sc.ao_flat), ls.o_proj, sc.o_buf])?;
         push(ops.into_iter().next().unwrap(), vec![n_agate])
     };
     let n_post_attn = {
@@ -953,23 +1028,23 @@ fn build_block_layer_swa_nodes(
         push(Operation::Tpc(bound.launch(b, slots.post_norm_add_rows, &args)?), vec![n_o])
     };
     let n_pre_ff = {
-        let args = texts.programs[slots.rmsnorm_rows].args(&[mid, ls.pre_ff_norm, sc.nrm_b])?;
-        push(Operation::Tpc(bound.launch(b, slots.rmsnorm_rows, &args)?), vec![n_post_attn])
+        let args = scaled_op(b, bound, texts, slots.rmsnorm_rows, f8.map(|f| f.0.norm_mlp_rows), [mid, ls.pre_ff_norm], ls.scale, f8_in(f8, |a| a.nrm_b, sc.nrm_b))?;
+        push(args, vec![n_post_attn])
     };
     let n_mgate = {
-        let ops = Dense::bf16_nk(ROWS, HIDDEN, INTER).products([sc.nrm_b, ls.mlp_gate, sc.mlp_gate])?;
+        let ops = Dense::proj(fp8, ROWS, HIDDEN, INTER).products([f8_in(f8, |a| a.nrm_b, sc.nrm_b), ls.mlp_gate, sc.mlp_gate])?;
         push(ops.into_iter().next().unwrap(), vec![n_pre_ff])
     };
     let n_mup = {
-        let ops = Dense::bf16_nk(ROWS, HIDDEN, INTER).products([sc.nrm_b, ls.mlp_up, sc.mlp_up])?;
+        let ops = Dense::proj(fp8, ROWS, HIDDEN, INTER).products([f8_in(f8, |a| a.nrm_b, sc.nrm_b), ls.mlp_up, sc.mlp_up])?;
         push(ops.into_iter().next().unwrap(), vec![n_pre_ff])
     };
     let n_swi = {
-        let args = texts.programs[slots.swiglu_rows].args(&[sc.mlp_gate, sc.mlp_up, sc.mlp_act])?;
-        push(Operation::Tpc(bound.launch(b, slots.swiglu_rows, &args)?), vec![n_mgate, n_mup])
+        let args = scaled_op(b, bound, texts, slots.swiglu_rows, f8.map(|f| f.0.swiglu_rows), [sc.mlp_gate, sc.mlp_up], ls.scale, f8_in(f8, |a| a.act, sc.mlp_act))?;
+        push(args, vec![n_mgate, n_mup])
     };
     let n_mdown = {
-        let ops = Dense::bf16_nk(ROWS, INTER, HIDDEN).products([sc.mlp_act, ls.mlp_down, sc.mlp_down])?;
+        let ops = Dense::proj(fp8, ROWS, INTER, HIDDEN).products([f8_in(f8, |a| a.act, sc.mlp_act), ls.mlp_down, sc.mlp_down])?;
         push(ops.into_iter().next().unwrap(), vec![n_swi])
     };
     let n_post_ff = {
@@ -1001,6 +1076,8 @@ fn build_block_full_pre_nodes(
     layer: usize,
 ) -> Result<Vec<Node>> {
     let ls = &layout.layers[layer];
+    let f8 = fp8_ctx(slots, layout, |l| l.block);
+    let fp8 = f8.is_some();
     let sc = &layout.block;
     let (inp, _, _) = sc.layer_io(layer);
 
@@ -1012,19 +1089,19 @@ fn build_block_full_pre_nodes(
     };
 
     let n_in_norm = {
-        let args = texts.programs[slots.rmsnorm_rows].args(&[inp, ls.in_norm, sc.nrm_a])?;
-        push(Operation::Tpc(bound.launch(b, slots.rmsnorm_rows, &args)?), vec![])
+        let args = scaled_op(b, bound, texts, slots.rmsnorm_rows, f8.map(|f| f.0.norm_in_rows), [inp, ls.in_norm], ls.scale, f8_in(f8, |a| a.nrm_a, sc.nrm_a))?;
+        push(args, vec![])
     };
     let n_q = {
-        let ops = Dense::bf16_nk(ROWS, HIDDEN, Q_DIM).products([sc.nrm_a, ls.q_proj, sc.q_buf])?;
+        let ops = Dense::proj(fp8, ROWS, HIDDEN, Q_DIM).products([f8_in(f8, |a| a.nrm_a, sc.nrm_a), ls.q_proj, sc.q_buf])?;
         push(ops.into_iter().next().unwrap(), vec![n_in_norm])
     };
     let n_kv = {
-        let ops = Dense::bf16_nk(ROWS, HIDDEN, 512).products([sc.nrm_a, ls.kv_proj, sc.kv_buf])?;
+        let ops = Dense::proj(fp8, ROWS, HIDDEN, 512).products([f8_in(f8, |a| a.nrm_a, sc.nrm_a), ls.kv_proj, sc.kv_buf])?;
         push(ops.into_iter().next().unwrap(), vec![n_in_norm])
     };
     let _n_gate = {
-        let ops = Dense::bf16_nk(ROWS, HIDDEN, Q_DIM).products([sc.nrm_a, ls.gate_proj, sc.gate_buf])?;
+        let ops = Dense::proj(fp8, ROWS, HIDDEN, Q_DIM).products([f8_in(f8, |a| a.nrm_a, sc.nrm_a), ls.gate_proj, sc.gate_buf])?;
         push(ops.into_iter().next().unwrap(), vec![n_in_norm])
     };
     let _n_prep = {
@@ -1053,6 +1130,8 @@ fn build_block_full_post_nodes(
     acc_idx: usize,
 ) -> Result<Vec<Node>> {
     let ls = &layout.layers[layer];
+    let f8 = fp8_ctx(slots, layout, |l| l.block);
+    let fp8 = f8.is_some();
     let sc = &layout.block;
     let (inp, mid, out) = sc.layer_io(layer);
 
@@ -1064,15 +1143,20 @@ fn build_block_full_post_nodes(
     };
 
     let n_agate = {
-        let args = texts.programs[slots.attn_gate_f32_rows].args(&[
-            sc.accum.o[acc_idx],
-            sc.gate_buf,
-            sc.ao_flat,
-        ])?;
-        push(Operation::Tpc(bound.launch(b, slots.attn_gate_f32_rows, &args)?), vec![])
+        let op = scaled_op(
+            b,
+            bound,
+            texts,
+            slots.attn_gate_f32_rows,
+            f8.map(|f| f.0.attn_gate_f32_rows),
+            [sc.accum.o[acc_idx], sc.gate_buf],
+            ls.scale,
+            f8_in(f8, |a| a.ao, sc.ao_flat),
+        )?;
+        push(op, vec![])
     };
     let n_o = {
-        let ops = Dense::bf16_nk(ROWS, Q_DIM, HIDDEN).products([sc.ao_flat, ls.o_proj, sc.o_buf])?;
+        let ops = Dense::proj(fp8, ROWS, Q_DIM, HIDDEN).products([f8_in(f8, |a| a.ao, sc.ao_flat), ls.o_proj, sc.o_buf])?;
         push(ops.into_iter().next().unwrap(), vec![n_agate])
     };
     let n_post_attn = {
@@ -1085,23 +1169,23 @@ fn build_block_full_post_nodes(
         push(Operation::Tpc(bound.launch(b, slots.post_norm_add_rows, &args)?), vec![n_o])
     };
     let n_pre_ff = {
-        let args = texts.programs[slots.rmsnorm_rows].args(&[mid, ls.pre_ff_norm, sc.nrm_b])?;
-        push(Operation::Tpc(bound.launch(b, slots.rmsnorm_rows, &args)?), vec![n_post_attn])
+        let args = scaled_op(b, bound, texts, slots.rmsnorm_rows, f8.map(|f| f.0.norm_mlp_rows), [mid, ls.pre_ff_norm], ls.scale, f8_in(f8, |a| a.nrm_b, sc.nrm_b))?;
+        push(args, vec![n_post_attn])
     };
     let n_mgate = {
-        let ops = Dense::bf16_nk(ROWS, HIDDEN, INTER).products([sc.nrm_b, ls.mlp_gate, sc.mlp_gate])?;
+        let ops = Dense::proj(fp8, ROWS, HIDDEN, INTER).products([f8_in(f8, |a| a.nrm_b, sc.nrm_b), ls.mlp_gate, sc.mlp_gate])?;
         push(ops.into_iter().next().unwrap(), vec![n_pre_ff])
     };
     let n_mup = {
-        let ops = Dense::bf16_nk(ROWS, HIDDEN, INTER).products([sc.nrm_b, ls.mlp_up, sc.mlp_up])?;
+        let ops = Dense::proj(fp8, ROWS, HIDDEN, INTER).products([f8_in(f8, |a| a.nrm_b, sc.nrm_b), ls.mlp_up, sc.mlp_up])?;
         push(ops.into_iter().next().unwrap(), vec![n_pre_ff])
     };
     let n_swi = {
-        let args = texts.programs[slots.swiglu_rows].args(&[sc.mlp_gate, sc.mlp_up, sc.mlp_act])?;
-        push(Operation::Tpc(bound.launch(b, slots.swiglu_rows, &args)?), vec![n_mgate, n_mup])
+        let args = scaled_op(b, bound, texts, slots.swiglu_rows, f8.map(|f| f.0.swiglu_rows), [sc.mlp_gate, sc.mlp_up], ls.scale, f8_in(f8, |a| a.act, sc.mlp_act))?;
+        push(args, vec![n_mgate, n_mup])
     };
     let n_mdown = {
-        let ops = Dense::bf16_nk(ROWS, INTER, HIDDEN).products([sc.mlp_act, ls.mlp_down, sc.mlp_down])?;
+        let ops = Dense::proj(fp8, ROWS, INTER, HIDDEN).products([f8_in(f8, |a| a.act, sc.mlp_act), ls.mlp_down, sc.mlp_down])?;
         push(ops.into_iter().next().unwrap(), vec![n_swi])
     };
     let n_post_ff = {
@@ -1283,13 +1367,49 @@ impl PrefillDags {
 
 fn pf_scratch_reuse(layout: &ModelLayout) -> Vec<Span> {
     let pf = &layout.prefill;
-    vec![
+    let mut reuse = vec![
         pf.res_a, pf.res_b, pf.res_c, pf.nrm_a, pf.nrm_b,
         pf.q_buf, pf.kv_buf, pf.gate_buf, pf.q_grouped,
         pf.stage_swa_k, pf.stage_swa_v,
         pf.probs_swa, pf.probs_swa_b, pf.probs_short_a, pf.probs_short_b,
         pf.o_buf, pf.mlp_gate, pf.mlp_up, pf.mlp_act, pf.mlp_down,
-    ]
+    ];
+    if let Some(f) = &layout.fp8 {
+        reuse.extend([f.prefill.nrm_a, f.prefill.nrm_b, f.prefill.act]);
+    }
+    reuse
+}
+
+/// FP8 producer programs and A-operand buffers of one tile height, `Some` exactly with FP8 weights.
+type F8 = Option<(Fp8Slots, Fp8Acts)>;
+
+fn fp8_ctx(slots: Slots, layout: &ModelLayout, pick: impl Fn(&Fp8Layout) -> Fp8Acts) -> F8 {
+    Some((slots.fp8?, pick(layout.fp8.as_ref()?)))
+}
+
+/// The FP8 twin of a BF16 MME A-operand buffer when the weights are FP8.
+fn f8_in(f8: F8, pick: impl Fn(&Fp8Acts) -> Span, bf16: Span) -> Span {
+    f8.map_or(bf16, |(_, a)| pick(&a))
+}
+
+/// A `(x, y) -> out` TPC launch: the BF16 program, or (FP8 weights) its twin that also reads the
+/// layer's scale table and writes the FP8 A operand of the next projection.
+#[allow(clippy::too_many_arguments)]
+fn scaled_op(
+    b: &DagBinder<'_>,
+    bound: &Bound<'_>,
+    texts: &Texts,
+    bf16: Slot,
+    fp8: Option<Slot>,
+    ins: [Span; 2],
+    scale: Span,
+    out: Span,
+) -> Result<Operation> {
+    let (slot, args) = match fp8 {
+        Some(s) => (s, texts.programs[s].args(&[ins[0], ins[1], scale, out])?),
+        None => (bf16, texts.programs[bf16].args(&[ins[0], ins[1], out])?),
+    };
+    Ok(Operation::Tpc(bound.launch(b, slot, &args)?))
 }
 
 fn build_pf_embed_nodes(
@@ -1317,17 +1437,19 @@ fn append_pf_pre_nodes(
     layer: usize,
 ) -> Result<()> {
     let ls = &layout.layers[layer];
+    let f8 = fp8_ctx(slots, layout, |l| l.prefill);
+    let fp8 = f8.is_some();
     let pf = &layout.prefill;
     let (inp, _, _) = pf.layer_io(layer);
-    let args = texts.programs[slots.pf_rmsnorm].args(&[inp, ls.in_norm, pf.nrm_a])?;
-    nodes.push(Node { op: Operation::Tpc(bound.launch(b, slots.pf_rmsnorm, &args)?), after: vec![] });
-    for op in Dense::bf16_nk(PREFILL_ROWS, HIDDEN, Q_DIM).products([pf.nrm_a, ls.q_proj, pf.q_buf])? {
+    let args = scaled_op(b, bound, texts, slots.pf_rmsnorm, f8.map(|f| f.0.pf_norm_in), [inp, ls.in_norm], ls.scale, f8_in(f8, |a| a.nrm_a, pf.nrm_a))?;
+    nodes.push(Node { op: args, after: vec![] });
+    for op in Dense::proj(fp8, PREFILL_ROWS, HIDDEN, Q_DIM).products([f8_in(f8, |a| a.nrm_a, pf.nrm_a), ls.q_proj, pf.q_buf])? {
         nodes.push(Node { op, after: vec![] });
     }
-    for op in Dense::bf16_nk(PREFILL_ROWS, HIDDEN, 512).products([pf.nrm_a, ls.kv_proj, pf.kv_buf])? {
+    for op in Dense::proj(fp8, PREFILL_ROWS, HIDDEN, 512).products([f8_in(f8, |a| a.nrm_a, pf.nrm_a), ls.kv_proj, pf.kv_buf])? {
         nodes.push(Node { op, after: vec![] });
     }
-    for op in Dense::bf16_nk(PREFILL_ROWS, HIDDEN, Q_DIM).products([pf.nrm_a, ls.gate_proj, pf.gate_buf])? {
+    for op in Dense::proj(fp8, PREFILL_ROWS, HIDDEN, Q_DIM).products([f8_in(f8, |a| a.nrm_a, pf.nrm_a), ls.gate_proj, pf.gate_buf])? {
         nodes.push(Node { op, after: vec![] });
     }
     let prep_slot = if is_full_layer(layer) { slots.pf_attn_prep_nope } else { slots.pf_attn_prep_rope };
@@ -1351,6 +1473,7 @@ fn append_pf_swa_inplace_nodes(
     layer_in_group: usize,
 ) -> Result<()> {
     let ls = &layout.layers[layer];
+    let f8 = fp8_ctx(slots, layout, |l| l.prefill);
     let pf = &layout.prefill;
     let probs_slots = [pf.probs_swa, pf.probs_swa_b];
     let mut prev_pv: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
@@ -1360,7 +1483,10 @@ fn append_pf_swa_inplace_nodes(
         let idx = layer_in_group * PF_SWA_SUBS + sub;
         let q_s = pf.q_swa_sub(sub)?;
         let g_s = pf.gate_swa_sub(sub)?;
-        let ao_s = pf.ao_swa_sub_slot(layer_in_group, sub)?;
+        let ao_s = match &layout.fp8 {
+            Some(f) => f.pf_ao_swa_sub_slot(layer_in_group, sub)?,
+            None => pf.ao_swa_sub_slot(layer_in_group, sub)?,
+        };
         let sc_buf = pf.scores_swa_all[idx];
         let ao_buf = pf.ao_grouped_all[idx];
         for op in Dense::attn_scores(PF_SWA_M_ATTN, SWA_RING).products([q_s, ls.k_cache, sc_buf])? {
@@ -1376,8 +1502,8 @@ fn append_pf_swa_inplace_nodes(
             nodes.push(Node { op, after: vec![] });
             prev_pv[pp].push(id);
         }
-        let g_args = texts.programs[slots.pf_swa_attn_gate].args(&[ao_buf, g_s, ao_s])?;
-        nodes.push(Node { op: Operation::Tpc(bound.launch(b, slots.pf_swa_attn_gate, &g_args)?), after: vec![] });
+        let g_args = scaled_op(b, bound, texts, slots.pf_swa_attn_gate, f8.map(|f| f.0.pf_swa_attn_gate), [ao_buf, g_s], ls.scale, ao_s)?;
+        nodes.push(Node { op: g_args, after: vec![] });
     }
     Ok(())
 }
@@ -1393,24 +1519,26 @@ fn append_pf_post_nodes(
     ao_in: Span,
 ) -> Result<()> {
     let ls = &layout.layers[layer];
+    let f8 = fp8_ctx(slots, layout, |l| l.prefill);
+    let fp8 = f8.is_some();
     let pf = &layout.prefill;
     let (inp, mid, out) = pf.layer_io(layer);
-    for op in Dense::bf16_nk(PREFILL_ROWS, Q_DIM, HIDDEN).products([ao_in, ls.o_proj, pf.o_buf])? {
+    for op in Dense::proj(fp8, PREFILL_ROWS, Q_DIM, HIDDEN).products([ao_in, ls.o_proj, pf.o_buf])? {
         nodes.push(Node { op, after: vec![] });
     }
     let a1 = texts.programs[slots.pf_post_norm_add].args(&[pf.o_buf, ls.post_attn_norm, inp, mid])?;
     nodes.push(Node { op: Operation::Tpc(bound.launch(b, slots.pf_post_norm_add, &a1)?), after: vec![] });
-    let a2 = texts.programs[slots.pf_rmsnorm].args(&[mid, ls.pre_ff_norm, pf.nrm_b])?;
-    nodes.push(Node { op: Operation::Tpc(bound.launch(b, slots.pf_rmsnorm, &a2)?), after: vec![] });
-    for op in Dense::bf16_nk(PREFILL_ROWS, HIDDEN, INTER).products([pf.nrm_b, ls.mlp_gate, pf.mlp_gate])? {
+    let a2 = scaled_op(b, bound, texts, slots.pf_rmsnorm, f8.map(|f| f.0.pf_norm_mlp), [mid, ls.pre_ff_norm], ls.scale, f8_in(f8, |a| a.nrm_b, pf.nrm_b))?;
+    nodes.push(Node { op: a2, after: vec![] });
+    for op in Dense::proj(fp8, PREFILL_ROWS, HIDDEN, INTER).products([f8_in(f8, |a| a.nrm_b, pf.nrm_b), ls.mlp_gate, pf.mlp_gate])? {
         nodes.push(Node { op, after: vec![] });
     }
-    for op in Dense::bf16_nk(PREFILL_ROWS, HIDDEN, INTER).products([pf.nrm_b, ls.mlp_up, pf.mlp_up])? {
+    for op in Dense::proj(fp8, PREFILL_ROWS, HIDDEN, INTER).products([f8_in(f8, |a| a.nrm_b, pf.nrm_b), ls.mlp_up, pf.mlp_up])? {
         nodes.push(Node { op, after: vec![] });
     }
-    let a3 = texts.programs[slots.pf_swiglu].args(&[pf.mlp_gate, pf.mlp_up, pf.mlp_act])?;
-    nodes.push(Node { op: Operation::Tpc(bound.launch(b, slots.pf_swiglu, &a3)?), after: vec![] });
-    for op in Dense::bf16_nk(PREFILL_ROWS, INTER, HIDDEN).products([pf.mlp_act, ls.mlp_down, pf.mlp_down])? {
+    let a3 = scaled_op(b, bound, texts, slots.pf_swiglu, f8.map(|f| f.0.pf_swiglu), [pf.mlp_gate, pf.mlp_up], ls.scale, f8_in(f8, |a| a.act, pf.mlp_act))?;
+    nodes.push(Node { op: a3, after: vec![] });
+    for op in Dense::proj(fp8, PREFILL_ROWS, INTER, HIDDEN).products([f8_in(f8, |a| a.act, pf.mlp_act), ls.mlp_down, pf.mlp_down])? {
         nodes.push(Node { op, after: vec![] });
     }
     let a4 = texts.programs[slots.pf_post_norm_add].args(&[pf.mlp_down, ls.post_ff_norm, mid, out])?;
@@ -1592,7 +1720,8 @@ fn prepare_prefill_dags(
                 append_pf_pre_nodes(&mut nodes, b, bound, slots, texts, layout, l)?;
                 if let Some(t) = prev_tail { nodes[start].after.push(t); }
                 append_pf_swa_inplace_nodes(&mut nodes, b, bound, slots, texts, layout, l, idx)?;
-                append_pf_post_nodes(&mut nodes, b, bound, slots, texts, layout, l, layout.prefill.ao_flat_swa[idx])?;
+                let ao_in = layout.fp8.map_or(layout.prefill.ao_flat_swa[idx], |f| f.pf_ao_swa[idx]);
+                append_pf_post_nodes(&mut nodes, b, bound, slots, texts, layout, l, ao_in)?;
                 prev_tail = Some(nodes.len() - 1);
             }
             let start = nodes.len();
@@ -1604,6 +1733,14 @@ fn prepare_prefill_dags(
         // Short-context Global post (base + PREFILL_ROWS <= SWA_RING): short_stage + 8x 64-token attention + post
         let ls = &layout.layers[full_l];
         let pf = &layout.prefill;
+        let f8 = fp8_ctx(slots, layout, |l| l.prefill);
+        let pf_ao_in = f8_in(f8, |a| a.ao, pf.ao_flat);
+        let pf_ao_sub = |s: usize| -> Result<Span> {
+            match &layout.fp8 {
+                Some(f) => f.pf_ao_sub(s),
+                None => pf.ao_sub(s),
+            }
+        };
         let k0 = ls.k_chunk(0)?;
         let v0 = ls.v_half_chunk(0)?;
         pf_short_post.push(session.prepare_tiled_windows_reusing(&pf_reuse, |b| {
@@ -1617,7 +1754,7 @@ fn prepare_prefill_dags(
                 let probs_buf = probs_slots[pp];
                 let q_s = pf.q_sub(sub)?;
                 let g_s = pf.gate_sub(sub)?;
-                let ao_s = pf.ao_sub(sub)?;
+                let ao_s = pf_ao_sub(sub)?;
                 let sc_s = pf.scores_swa_all[sub].subspan(0, pf.scores_short_a.bytes())?;
                 let aog_s = pf.ao_grouped_all[sub].subspan(0, pf.ao_short_a.bytes())?;
                 for op in Dense::attn_scores(PF_M_ATTN, SWA_RING).products([q_s, pf.stage_swa_k, sc_s])? {
@@ -1631,10 +1768,10 @@ fn prepare_prefill_dags(
                     nodes.push(Node { op, after: vec![] });
                     prev_pv[pp].push(id);
                 }
-                let ag = texts.programs[slots.pf_attn_gate].args(&[aog_s, g_s, ao_s])?;
-                nodes.push(Node { op: Operation::Tpc(bound.launch(b, slots.pf_attn_gate, &ag)?), after: vec![] });
+                let op = scaled_op(b, bound, texts, slots.pf_attn_gate, f8.map(|f| f.0.pf_attn_gate), [aog_s, g_s], ls.scale, ao_s)?;
+                nodes.push(Node { op, after: vec![] });
             }
-            append_pf_post_nodes(&mut nodes, b, bound, slots, texts, layout, full_l, pf.ao_flat)?;
+            append_pf_post_nodes(&mut nodes, b, bound, slots, texts, layout, full_l, pf_ao_in)?;
             Ok(b.with_tiled_reuse(nodes, &pf_reuse).map_err(|e| format!("pf_short_post[{g}] edges: {e}"))?)
         }).map_err(|e| format!("pf_short_post[{g}] prep: {e}"))?);
 
@@ -1643,12 +1780,19 @@ fn prepare_prefill_dags(
             dst_vec.push(session.prepare_tiled_windows_reusing(&pf_reuse, |b| {
                 let mut nodes = Vec::with_capacity(24);
                 for s in 0..PF_SUBS {
-                    let ag = texts.programs[slots.pf_attn_gate_f32].args(&[
-                        pf.accums[s].o[acc_idx], pf.gate_sub(s)?, pf.ao_sub(s)?,
-                    ])?;
-                    nodes.push(Node { op: Operation::Tpc(bound.launch(b, slots.pf_attn_gate_f32, &ag)?), after: vec![] });
+                    let op = scaled_op(
+                        b,
+                        bound,
+                        texts,
+                        slots.pf_attn_gate_f32,
+                        f8.map(|f| f.0.pf_attn_gate_f32),
+                        [pf.accums[s].o[acc_idx], pf.gate_sub(s)?],
+                        ls.scale,
+                        pf_ao_sub(s)?,
+                    )?;
+                    nodes.push(Node { op, after: vec![] });
                 }
-                append_pf_post_nodes(&mut nodes, b, bound, slots, texts, layout, full_l, layout.prefill.ao_flat)?;
+                append_pf_post_nodes(&mut nodes, b, bound, slots, texts, layout, full_l, pf_ao_in)?;
                 Ok(b.with_tiled_reuse(nodes, &pf_reuse).map_err(|e| format!("pf_post[{g},{acc_idx}] edges: {e}"))?)
             }).map_err(|e| format!("pf_post[{g},{acc_idx}] prep: {e}"))?);
         }
@@ -1724,7 +1868,7 @@ impl ResidentModel {
         spec: &ModelSpec,
         live: &crate::live_report::LiveReporter,
     ) -> Result<Self> {
-        Self::open_and_load_mode(model_dir, kernels_dir, h6_path, spec, false, false, live)
+        Self::open_and_load_mode(model_dir, kernels_dir, h6_path, spec, false, false, None, live)
     }
 
     /// `with_block`: prepare the 16-row block verifier (its scratch is part of
@@ -1738,18 +1882,23 @@ impl ResidentModel {
         spec: &ModelSpec,
         with_block: bool,
         with_draft: bool,
+        fp8_act: Option<&ActTable>,
         live: &crate::live_report::LiveReporter,
     ) -> Result<Self> {
         if with_draft && !with_block {
             return Err("the DFlash2 drafter needs the block verifier".into());
         }
+        let fp8 = fp8_act.is_some();
         let h6_bytes = load_h6(h6_path)?;
         let coeffs = Coefficients::verify(H6_VERSION, &h6_bytes)?;
 
         let mut texts = Texts::new();
-        let slots = Slots::load_all(&mut texts, kernels_dir)?;
+        let mut slots = Slots::load_all(&mut texts, kernels_dir)?;
+        if fp8 {
+            slots.fp8 = Some(super::catalog::Fp8Slots::load_all(&mut texts, kernels_dir)?);
+        }
 
-        let req_hbm = ModelLayout::required_hbm_bytes_draft(with_draft);
+        let req_hbm = ModelLayout::required_hbm_bytes_mode(with_draft, fp8);
         let config = crate::engine::direct_owner::stock_config(req_hbm)?;
         let mut session = DagSession::open_stock_sram(config)?;
         if std::thread::available_parallelism().map_or(false, |n| n.get() >= 3) {
@@ -1758,14 +1907,20 @@ impl ResidentModel {
         session.install_h6(&coeffs)?;
 
         let hbm = session.alloc_hbm_aligned(req_hbm, 4096)?;
-        let mut layout = ModelLayout::build_draft(hbm.address(), hbm.bytes(), with_draft)?;
+        let mut layout = ModelLayout::build_mode(hbm.address(), hbm.bytes(), with_draft, fp8)?;
         // Single 44.5 MiB SRAM pool aliased across disjoint DAGs:
         // - Dense T=512 A-operands: nrm_a (6.5M) + nrm_b (6.5M) + mlp_act (19.5M) + ao_flat_swa[0..3] (12.0M) = 44.5 MiB.
         // - Prefill 4K SRAM FA2 (disjoint DAG): BF16 scores (16M) + probs (16M) + pv (0.5M) = 32.5 MiB.
+        // With FP8 weights the dense A operands are the FP8 buffers (half the bytes: 22.25 MiB).
         {
-            let sz_nrm = layout.prefill.nrm_a.bytes();
-            let sz_act = layout.prefill.mlp_act.bytes();
-            let sz_ao = layout.prefill.ao_flat.bytes();
+            let (sz_nrm, sz_act, sz_ao) = match &layout.fp8 {
+                Some(f) => (f.prefill.nrm_a.bytes(), f.prefill.act.bytes(), f.prefill.ao.bytes()),
+                None => (
+                    layout.prefill.nrm_a.bytes(),
+                    layout.prefill.mlp_act.bytes(),
+                    layout.prefill.ao_flat.bytes(),
+                ),
+            };
             let dense_sram = sz_nrm * 2 + sz_act + sz_ao * 3;
             let sz_sc4k = u64::from(PF_M_ATTN) * 4096 * 2;
             let sz_pr4k = u64::from(PF_M_ATTN) * 4096 * 2;
@@ -1779,13 +1934,21 @@ impl ResidentModel {
                 off += len;
                 Ok(sp)
             };
-            layout.prefill.nrm_a = take(sz_nrm)?;
-            layout.prefill.nrm_b = take(sz_nrm)?;
-            layout.prefill.mlp_act = take(sz_act)?;
-            layout.prefill.ao_flat_swa[0] = take(sz_ao)?;
-            layout.prefill.ao_flat_swa[1] = take(sz_ao)?;
-            layout.prefill.ao_flat_swa[2] = take(sz_ao)?;
-            layout.prefill.ao_flat = layout.prefill.ao_flat_swa[0];
+            if let Some(f) = layout.fp8.as_mut() {
+                f.prefill.nrm_a = take(sz_nrm)?;
+                f.prefill.nrm_b = take(sz_nrm)?;
+                f.prefill.act = take(sz_act)?;
+                f.pf_ao_swa = [take(sz_ao)?, take(sz_ao)?, take(sz_ao)?];
+                f.prefill.ao = f.pf_ao_swa[0];
+            } else {
+                layout.prefill.nrm_a = take(sz_nrm)?;
+                layout.prefill.nrm_b = take(sz_nrm)?;
+                layout.prefill.mlp_act = take(sz_act)?;
+                layout.prefill.ao_flat_swa[0] = take(sz_ao)?;
+                layout.prefill.ao_flat_swa[1] = take(sz_ao)?;
+                layout.prefill.ao_flat_swa[2] = take(sz_ao)?;
+                layout.prefill.ao_flat = layout.prefill.ao_flat_swa[0];
+            }
 
             // Alias SRAM[0..32.5 MiB] for prefill 4K FA2
             let mut poff = 0u64;
@@ -1866,7 +2029,14 @@ impl ResidentModel {
         live.set_phase("loading", "uploading Muse Glimmer weights");
 
         let store = SafetensorsStore::open(model_dir)?;
-        upload_all_weights(&mut session, hbm, &layout, &store, spec, live)?;
+        let t_up = std::time::Instant::now();
+        upload_all_weights(&mut session, hbm, &layout, &store, spec, fp8_act, live)?;
+        if fp8 {
+            eprintln!(
+                "[mg-direct] FP8 dense weights quantised and uploaded in {:.1} s",
+                t_up.elapsed().as_secs_f64()
+            );
+        }
         eprintln!("[mg-direct] weights uploaded");
 
         Ok(Self {
@@ -1943,6 +2113,63 @@ impl ResidentModel {
             seq.push(self.block_readout_dag.as_ref().ok_or("missing block readout plan")?);
         }
         self.session.run_sequence(&seq)?;
+        Ok(())
+    }
+
+    /// FP8 calibration pass (BF16 weights): one 16-row block forward over `tokens` at `base`,
+    /// layer by layer, folding the first `valid` rows of every layer's four MME A operands
+    /// (attention input, gated attention output, MLP input, SwiGLU output) into `cal`.
+    pub(super) fn block_pass_calibrate(
+        &mut self,
+        tokens: &[u32; ROWS as usize],
+        base: u32,
+        valid: usize,
+        embeds: &[(u32, &[u16])],
+        cal: &mut super::fp8w::Calibration,
+    ) -> Result<()> {
+        if self.layout.fp8.is_some() {
+            return Err("FP8 calibration measures the BF16 weights".into());
+        }
+        let active = verifier_chunks(base)?;
+        let sc = self.layout.block.clone();
+        let mut ids = [0u8; ROWS as usize * 4];
+        for (i, &t) in tokens.iter().enumerate() {
+            ids[i * 4..(i + 1) * 4].copy_from_slice(&(t as i32).to_le_bytes());
+        }
+        self.session.upload_range(self.hbm, self.layout.offset(sc.tok_ids), &ids)?;
+        self.session
+            .upload_range(self.hbm, self.layout.offset(sc.cursor), &(base as i32).to_le_bytes())?;
+        let embed = self.block_embed_dag.as_ref().ok_or("block DAGs not prepared")?;
+        self.session.run_sequence(&[embed])?;
+        for &(row, row_data) in embeds {
+            if row as usize >= ROWS as usize || row_data.len() != HIDDEN as usize {
+                return Err("vision embedding row does not match the block layout".into());
+            }
+            let bytes: Vec<u8> = row_data.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let off = self.layout.offset(sc.res_a) + u64::from(row) * u64::from(HIDDEN) * 2;
+            self.session.upload_range(self.hbm, off, &bytes)?;
+        }
+        let shared = self.shared_block.as_ref().ok_or("missing block attention plan")?;
+        let valid = valid.min(ROWS as usize);
+        let sites = [
+            (sc.nrm_a, HIDDEN as usize),
+            (sc.ao_flat, Q_DIM as usize),
+            (sc.nrm_b, HIDDEN as usize),
+            (sc.mlp_act, INTER as usize),
+        ];
+        for (l, plan) in self.block_layer_plans.iter().enumerate() {
+            let mut seq = Vec::with_capacity(4 * active + 4);
+            plan.append(active, shared, &self.stage_dags, &mut seq);
+            self.session.run_sequence(&seq)?;
+            for (i, &(span, width)) in sites.iter().enumerate() {
+                let bytes = self.session.download_range(
+                    self.hbm,
+                    self.layout.offset(span),
+                    (width * valid * 2) as u64,
+                )?;
+                cal.fold(l, i, &bytes, width, valid);
+            }
+        }
         Ok(())
     }
 

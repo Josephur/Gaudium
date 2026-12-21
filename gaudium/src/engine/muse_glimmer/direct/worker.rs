@@ -499,7 +499,7 @@ pub(crate) fn start_with_grant(
     let (mem_report, planned_total): (crate::engine::mem_report::MemReport, u64) = if lanes > 1 {
         super::batch::plan_report_batch(lanes as u32, cfg.max_ctx as u32)?
     } else {
-        super::engine::plan_report_for(mode.has_drafter())?
+        super::engine::plan_report_for(mode.has_drafter(), spec.fp8_weights)?
     };
     if !mem_report.matches_plan(planned_total) {
         return Err("Muse Glimmer Direct memory plan does not match its layout total".into());

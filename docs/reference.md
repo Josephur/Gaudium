@@ -1032,6 +1032,8 @@ Engine environment variables:
   GAUDIUM_MG_PF_PROF   Set (any value) to profile the first Muse Glimmer prefill tile.
   GAUDIUM_MG_TIMING    Set (any value) to log timing for the first four Muse Glimmer
                         DFlash2 cycles.
+  GAUDIUM_MG_FP8_TRACE Set (any value) to log each layer's FP8 weight exponents and
+                        scale table while a Muse Glimmer --precision fp8 load uploads.
   GAUDIUM_SYNAPSE_LIB   The SynapseAI library to load, tried before
                         /usr/lib/habanalabs/libSynapse.so and the loader's search path
   GAUDIUM_<KERNEL>_ELF  One TPC kernel's ELF file, read by the graph-compiler glue. When
@@ -1276,9 +1278,12 @@ Generate options:
                         With reports, windowed and tpc-trains stream within credits.
                         Rows selected by --profile-steps use the traced submission.
   --mg-direct <H6>      Direct-SCAL for Muse-Glimmer-1.5-30B on Linux x86-64.
-                        BF16, greedy or sampled, host vision, up to 1048576
-                        tokens on one lane. Kernels come from GAUDIUM_MG_KERNELS
-                        or build/mg-kernels beside the binary.
+                        BF16 or FP8 dense weights (--precision fp8, one lane),
+                        greedy or sampled, host vision, up to 1048576 tokens on
+                        one lane. FP8 needs the activation table that
+                        --fp8-calibrate --mg-direct <H6> writes; embeddings,
+                        lm_head and K/V stay BF16. Kernels come from
+                        GAUDIUM_MG_KERNELS or build/mg-kernels beside the binary.
   --mg-dflash2 <dir>    With --mg-direct --generate, use the matching assistant
                         at K=15. With --dfusion-file, --draft-model is also
                         accepted. Omit both to learn a seed with DFusion.
@@ -1731,6 +1736,8 @@ FP8 calibration options (prefill only, BF16 graphs; writes `<site> <k> <amax> <r
   --max-ctx <N>         Context capacity, multiple of 4096 (default: 4096)
   --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)
   --no-cache            Disable on-disk compiled recipe cache
+  --mg-direct <H6>      Calibrate Muse-Glimmer-1.5-30B on its Direct-SCAL engine: BF16
+                        16-row passes, every layer's operands read back (no recipes)
   --verbose             Print HBM, recipe compile, and per-site diagnostics
 
 K/V calibration options (prefill only, BF16 caches; writes `layer <l> k <amax..> v <amax..>`

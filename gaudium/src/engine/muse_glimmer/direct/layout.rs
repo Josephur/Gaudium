@@ -1,4 +1,5 @@
-//! Deterministic HBM layout for Muse Glimmer 1.5 30B Direct-SCAL (BF16, 1 lane, up to 1,048,576 context).
+//! Deterministic HBM layout for Muse Glimmer 1.5 30B Direct-SCAL (BF16 or FP8 dense weights, 1 lane,
+//! up to 1,048,576 context).
 use super::{
     is_full_layer, Result, DG_FC_IN, DG_KP, DG_KV_DIM, DG_LAYERS, DG_Q_DIM, HEAD_DIM, HIDDEN,
     INTER, KV_CHUNK, KV_DIM, MAX_CHUNKS, MAX_CTX, N_KV_HEADS, N_LAYERS, PF_M_ATTN, PF_SUB,
@@ -42,6 +43,8 @@ pub(super) struct LayerSpans {
     pub(super) mlp_gate: Span,
     pub(super) mlp_up: Span,
     pub(super) mlp_down: Span,
+    /// `[64] f32` static FP8 scale table (`catalog::sidx`); unused with BF16 weights.
+    pub(super) scale: Span,
     /// SWA layers: `[128, SWA_RING, 2]` BF16.
     /// Full layers: `k_cache` = `[128, 16384, 2, 64]` BF16, `v_cache` = `[128, 8192, 2, 128]` BF16.
     pub(super) k_cache: Span,
@@ -232,6 +235,38 @@ impl PrefillScratch {
     }
 }
 
+/// FP8-143 A operands of the FP8 dense projections for one tile height `T`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Fp8Acts {
+    pub(super) nrm_a: Span, // [HIDDEN, T] FP8: attention-input norm output (q/kv/gate input)
+    pub(super) nrm_b: Span, // [HIDDEN, T] FP8: pre-feed-forward norm output (mlp gate/up input)
+    pub(super) ao: Span,    // [Q_DIM, T] FP8: gated attention output (o_proj input)
+    pub(super) act: Span,   // [INTER, T] FP8: SwiGLU output (down_proj input)
+}
+
+/// FP8 activation buffers (`--precision fp8` only).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Fp8Layout {
+    pub(super) t1: Fp8Acts,
+    pub(super) block: Fp8Acts,
+    pub(super) prefill: Fp8Acts,
+    /// Three `[Q_DIM, PREFILL_ROWS]` FP8 gated-output slots of the grouped SWA prefill (slot 0 = `prefill.ao`).
+    pub(super) pf_ao_swa: [Span; 3],
+}
+
+impl Fp8Layout {
+    /// FP8 gated-output rows of full-attention prefill sub-block `s` (`PF_SUB` rows).
+    pub(super) fn pf_ao_sub(&self, s: usize) -> Result<Span> {
+        let bytes = u64::from(Q_DIM) * u64::from(PF_SUB);
+        Ok(self.prefill.ao.subspan(s as u64 * bytes, bytes)?)
+    }
+    /// FP8 gated-output rows of SWA prefill sub-block `s` in group slot `slot`.
+    pub(super) fn pf_ao_swa_sub_slot(&self, slot: usize, s: usize) -> Result<Span> {
+        let bytes = u64::from(Q_DIM) * u64::from(PF_SWA_SUB);
+        Ok(self.pf_ao_swa[slot].subspan(s as u64 * bytes, bytes)?)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct DraftLayerSpans {
     pub(super) in_norm: Span,
@@ -361,6 +396,8 @@ pub(super) struct ModelLayout {
     pub(super) block: BlockScratch,
     pub(super) prefill: PrefillScratch,
     pub(super) draft: DraftLayout,
+    /// FP8 activation buffers; `Some` exactly when the dense weights are FP8.
+    pub(super) fp8: Option<Fp8Layout>,
     pub(super) block_bytes: u64,
     pub(super) prefill_bytes: u64,
     pub(super) draft_bytes: u64,
@@ -415,12 +452,18 @@ impl Allocator {
 }
 
 impl ModelLayout {
+    #[cfg(test)]
     pub(super) fn required_hbm_bytes() -> u64 {
         Self::required_hbm_bytes_draft(false)
     }
 
+    #[cfg(test)]
     pub(super) fn required_hbm_bytes_draft(draft: bool) -> u64 {
-        let dummy = Self::build_draft(0x1001_6000_8000_0000, 256 << 30, draft).expect("dummy layout");
+        Self::required_hbm_bytes_mode(draft, false)
+    }
+
+    pub(super) fn required_hbm_bytes_mode(draft: bool, fp8: bool) -> u64 {
+        let dummy = Self::build_mode(0x1001_6000_8000_0000, 256 << 30, draft, fp8).expect("dummy layout");
         dummy.total_bytes.next_multiple_of(4096)
     }
 
@@ -429,7 +472,14 @@ impl ModelLayout {
         Self::build_draft(base, capacity, false)
     }
 
+    #[cfg(test)]
     pub(super) fn build_draft(base: u64, capacity: u64, draft: bool) -> Result<Self> {
+        Self::build_mode(base, capacity, draft, false)
+    }
+
+    /// `fp8`: the seven dense projections of every layer are FP8-143 (1 byte per weight) with a
+    /// per-layer scale table, and the FP8 activation buffers are allocated.
+    pub(super) fn build_mode(base: u64, capacity: u64, draft: bool, fp8: bool) -> Result<Self> {
         let mut a = Allocator {
             ar: Arena::hbm(base, capacity)?,
             base,
@@ -457,6 +507,9 @@ impl ModelLayout {
             chunk_starts.push(a.alloc(256)?);
         }
 
+        // TODO(rusty-bends-overhaul): dense weight span bytes = elems * (1 if fp8 else 2), and every
+        // FP8 span is what Fp8Matrix(pitch = K bytes) reads for an [N, K] projection.
+        let dense = |elems: u64| if fp8 { elems } else { bf16_bytes(elems) };
         let mut layer_w = Vec::with_capacity(N_LAYERS);
         for _ in 0..N_LAYERS {
             layer_w.push((
@@ -464,13 +517,14 @@ impl ModelLayout {
                 a.alloc(bf16_bytes(h))?,
                 a.alloc(bf16_bytes(h))?,
                 a.alloc(bf16_bytes(h))?,
-                a.alloc(bf16_bytes(q * h))?,
-                a.alloc(bf16_bytes(2 * kv * h))?,
-                a.alloc(bf16_bytes(q * h))?,
-                a.alloc(bf16_bytes(h * q))?,
-                a.alloc(bf16_bytes(inter * h))?,
-                a.alloc(bf16_bytes(inter * h))?,
-                a.alloc(bf16_bytes(h * inter))?,
+                a.alloc(dense(q * h))?,
+                a.alloc(dense(2 * kv * h))?,
+                a.alloc(dense(q * h))?,
+                a.alloc(dense(h * q))?,
+                a.alloc(dense(inter * h))?,
+                a.alloc(dense(inter * h))?,
+                a.alloc(dense(h * inter))?,
+                if fp8 { Some(a.alloc(256)?) } else { None },
             ));
         }
         let weight_bytes = a.used - w_start;
@@ -479,6 +533,7 @@ impl ModelLayout {
         let ring = u64::from(SWA_RING);
         let kv_start = a.used;
         let mut layers = Vec::with_capacity(N_LAYERS);
+        // BF16 weights carry no scale table; the span then aliases the layer's input norm (never read).
         for (l, (
             in_norm,
             post_attn_norm,
@@ -491,6 +546,7 @@ impl ModelLayout {
             mlp_gate,
             mlp_up,
             mlp_down,
+            scale,
         )) in layer_w.into_iter().enumerate()
         {
             let kv_len = if is_full_layer(l) { ctx } else { ring };
@@ -508,6 +564,7 @@ impl ModelLayout {
                 mlp_gate,
                 mlp_up,
                 mlp_down,
+                scale: scale.unwrap_or(in_norm),
                 k_cache,
                 v_cache,
             });
@@ -658,6 +715,23 @@ impl ModelLayout {
         let pf_mlp_act = a.alloc(bf16_bytes(inter * pr))?;
         let pf_mlp_down = a.alloc(bf16_bytes(h * pr))?;
         let pf_taps_cat = a.alloc(bf16_bytes(u64::from(DG_FC_IN) * pr))?;
+        let fp8_layout = if fp8 {
+            let mut acts = |t: u64| -> Result<Fp8Acts> {
+                Ok(Fp8Acts {
+                    nrm_a: a.alloc(h * t)?,
+                    nrm_b: a.alloc(h * t)?,
+                    ao: a.alloc(q * t)?,
+                    act: a.alloc(inter * t)?,
+                })
+            };
+            let t1 = acts(1)?;
+            let block = acts(r)?;
+            let prefill = acts(pr)?;
+            let pf_ao_swa = [prefill.ao, a.alloc(q * pr)?, a.alloc(q * pr)?];
+            Some(Fp8Layout { t1, block, prefill, pf_ao_swa })
+        } else {
+            None
+        };
         let prefill_bytes = a.used - pf_start;
 
         let (draft_layout, draft_bytes) = if draft {
@@ -934,6 +1008,7 @@ impl ModelLayout {
                 taps_cat: pf_taps_cat,
             },
             draft: draft_layout,
+            fp8: fp8_layout,
             block_bytes,
             prefill_bytes,
             draft_bytes,
@@ -962,6 +1037,37 @@ mod tests {
             l.kv_bytes
         );
         assert!(!l.draft.present && l.draft_bytes == 0);
+    }
+
+    #[test]
+    fn fp8_layout_halves_the_dense_projections_and_adds_fp8_operands() {
+        let base = 0x1001_6000_8000_0000;
+        let bf = ModelLayout::build(base, ModelLayout::required_hbm_bytes()).unwrap();
+        let bytes = ModelLayout::required_hbm_bytes_mode(false, true);
+        let l = ModelLayout::build_mode(base, bytes, false, true).unwrap();
+        let f = l.fp8.expect("fp8 buffers");
+        assert!(bf.fp8.is_none());
+        let (h, q, kv, i) = (u64::from(HIDDEN), u64::from(Q_DIM), u64::from(KV_DIM), u64::from(INTER));
+        let dense = 2 * q * h + 2 * kv * h + h * q + 3 * i * h;
+        for (lb, lf) in bf.layers.iter().zip(&l.layers) {
+            assert_eq!(lf.q_proj.bytes(), q * h);
+            assert_eq!(lf.kv_proj.bytes(), 2 * kv * h);
+            assert_eq!(lf.mlp_down.bytes(), h * i);
+            assert_eq!(lb.mlp_down.bytes(), 2 * h * i);
+            assert_eq!(lf.scale.bytes(), 256);
+            assert_eq!(lf.k_cache.bytes(), lb.k_cache.bytes());
+        }
+        // every layer's dense projections shrink by exactly half
+        assert_eq!(bf.weight_bytes - l.weight_bytes, N_LAYERS as u64 * dense - N_LAYERS as u64 * 256);
+        assert!(l.weight_bytes < 31 * (1u64 << 30), "got {}", l.weight_bytes);
+        assert_eq!(l.kv_bytes, bf.kv_bytes);
+        assert_eq!(f.t1.act.bytes(), i);
+        assert_eq!(f.block.nrm_a.bytes(), h * u64::from(ROWS));
+        assert_eq!(f.prefill.ao.bytes(), q * u64::from(PREFILL_ROWS));
+        assert_eq!(f.pf_ao_swa[0], f.prefill.ao);
+        assert_eq!(f.pf_ao_sub(PF_SUBS - 1).unwrap().bytes(), q * u64::from(PF_SUB));
+        assert!(f.pf_ao_swa_sub_slot(2, 7).is_ok());
+        assert!(l.total_bytes + (23u64 << 30) < bf.total_bytes);
     }
 
     #[test]

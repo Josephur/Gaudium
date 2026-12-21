@@ -16,7 +16,8 @@ impl Choice {
             || !(0.0..=1.0).contains(&p.top_p)
             || !(0.0..=1.0).contains(&p.min_p)
             || p.host_picked()
-            || p.logprobs.is_some()
+            // a greedy teacher-forced run is scored by the engine itself (`serve_k0`)
+            || (p.logprobs.is_some() && (p.force_tokens.is_none() || p.temperature > 0.))
             || p.sample_check
         {
             return Err("Direct Muse Glimmer needs valid sampling settings without grammar, penalties or logprob diagnostics".into());

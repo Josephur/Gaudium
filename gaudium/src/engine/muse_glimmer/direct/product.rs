@@ -8,12 +8,15 @@ use g2cf_exec::{
     arena::{Span, CACHE_LINE},
     packets::dag::Operation,
 };
-use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix, Gemm};
+use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix, Fp8Matrix, Gemm};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Format {
     /// Dense BF16 projection with checkpoint weight B stored in `[N, K]`.
     Bf16Nk,
+    /// Dense FP8-143 projection: FP8 activations A `[M, K]` and FP8 weight codes B `[N, K]`
+    /// (both at the hardware exponent bias 7), one BF16 store per complete reduction.
+    Fp8Nk,
     /// DFlash2 drafter dense projection (same MME form, drafter shapes).
     DraftNk,
     /// Attention `Q @ K^T` -> F32 scores (`BLayout::Nk`).
@@ -42,6 +45,12 @@ fn bf(b: Span, pitch: u32) -> Bf16Matrix {
     Bf16Matrix::new(b.address(), b.bytes(), pitch)
 }
 
+/// FP8-143 view at the standard exponent bias 7: the only bias the repeated-N and panel
+/// walks are qualified with. The scales live in the TPC producers and consumers instead.
+fn fp(b: Span, pitch: u32) -> Fp8Matrix {
+    Fp8Matrix::new(b.address(), b.bytes(), pitch, 7)
+}
+
 impl Dense {
     pub(super) const fn bf16_nk(m: u32, k: u32, n: u32) -> Self {
         Self {
@@ -50,6 +59,26 @@ impl Dense {
             k,
             n,
             batches: 1,
+        }
+    }
+
+    /// FP8 dense projection of the target (`[N, K]` FP8 weight codes).
+    pub(super) const fn fp8_nk(m: u32, k: u32, n: u32) -> Self {
+        Self {
+            kind: Format::Fp8Nk,
+            m,
+            k,
+            n,
+            batches: 1,
+        }
+    }
+
+    /// The target's dense projection at the load's weight precision.
+    pub(super) const fn proj(fp8: bool, m: u32, k: u32, n: u32) -> Self {
+        if fp8 {
+            Self::fp8_nk(m, k, n)
+        } else {
+            Self::bf16_nk(m, k, n)
         }
     }
 
@@ -127,6 +156,20 @@ impl Dense {
                     );
                 }
             }
+            Format::Fp8Nk => {
+                // TODO(rusty-bends-overhaul): FP8 projections cover exactly the target's
+                // dense matrices (never the BF16 readout) at 1..=16 or PREFILL_ROWS rows.
+                if self.batches != 1 || (!(1..=16).contains(&self.m) && self.m != PREFILL_ROWS) {
+                    return Err(format!("unsupported Muse Glimmer Fp8Nk shape {self:?}").into());
+                }
+                let ok = matches!(
+                    (self.k, self.n),
+                    (HIDDEN, Q_DIM) | (HIDDEN, 512) | (Q_DIM, HIDDEN) | (HIDDEN, INTER) | (INTER, HIDDEN)
+                );
+                if !ok {
+                    return Err(format!("unqualified Muse Glimmer FP8 matrix shape {self:?}").into());
+                }
+            }
             Format::DraftNk => {
                 if self.batches != 1 || (!(1..=16).contains(&self.m) && self.m != PREFILL_ROWS) {
                     return Err(format!("unsupported DFlash2 draft shape {self:?}").into());
@@ -176,9 +219,12 @@ impl Dense {
         self.validate_shape()?;
         let c = match self.kind {
             Format::Scores => size(self.m, self.n, 4)?,
-            Format::Values | Format::Bf16Nk | Format::DraftNk => size(self.m, self.n, 2)?,
+            Format::Values | Format::Bf16Nk | Format::DraftNk | Format::Fp8Nk => {
+                size(self.m, self.n, 2)?
+            }
         };
-        Ok([size(self.m, self.k, 2)?, size(self.k, self.n, 2)?, c])
+        let ab = if self.kind == Format::Fp8Nk { 1 } else { 2 };
+        Ok([size(self.m, self.k, ab)?, size(self.k, self.n, ab)?, c])
     }
 
     pub(super) fn products(self, buffers: [Span; 3]) -> Result<Vec<Operation>> {
@@ -239,6 +285,41 @@ impl Dense {
                     if g.tile_count() > 64 {
                         return Err(format!(
                             "Muse Glimmer GEMM {self:?} exceeded 64 tiles ({})",
+                            g.tile_count()
+                        )
+                        .into());
+                    }
+                    out.push(Operation::Gemm(g));
+                }
+                Format::Fp8Nk => {
+                    // Every qualified shape has K in 4096..=32768 (multiple of 128) and N a
+                    // multiple of 512: the packed long-NK walk (one full-K reduction per
+                    // output, so a row's result does not depend on M) or the 512-row panel.
+                    let g = if self.m == PREFILL_ROWS {
+                        let panel = Gemm::fp8_143_panel_nk(
+                            self.m,
+                            self.k,
+                            self.n,
+                            fp(a, self.k),
+                            fp(b, self.k),
+                            bf(c, self.n),
+                        )?;
+                        let width = self.n.clamp(512, 32768);
+                        panel.with_panel_walk(PREFILL_ROWS, width, false).unwrap_or(panel)
+                    } else {
+                        let g = Gemm::fp8_143_long_nk(
+                            self.m,
+                            self.k,
+                            self.n,
+                            fp(a, self.k),
+                            fp(b, self.k),
+                            bf(c, self.n),
+                        )?;
+                        g.with_repeated_nk(32768).unwrap_or(g)
+                    };
+                    if g.tile_count() > 64 {
+                        return Err(format!(
+                            "Muse Glimmer FP8 GEMM {self:?} exceeded 64 tiles ({})",
                             g.tile_count()
                         )
                         .into());
@@ -370,6 +451,34 @@ mod tests {
         // Reject non-Muse-Glimmer shapes (e.g. Qwen's 5120x17408).
         let bad = Dense::bf16_nk(1, 5120, 17408);
         assert!(bad.bytes().is_err());
+    }
+
+    #[test]
+    fn fp8_projections_build_valid_descriptors_for_every_tile_height() {
+        for m in [1, 16, PREFILL_ROWS] {
+            for (k, n) in [
+                (HIDDEN, Q_DIM),
+                (HIDDEN, 512),
+                (Q_DIM, HIDDEN),
+                (HIDDEN, INTER),
+                (INTER, HIDDEN),
+            ] {
+                let d = Dense::fp8_nk(m, k, n);
+                let [a, b, c] = d.bytes().unwrap();
+                assert_eq!((a, b, c), (u64::from(m * k), u64::from(k * n), u64::from(m * n) * 2));
+                let ops = d.products(reserve(d)).unwrap_or_else(|e| panic!("{d:?}: {e}"));
+                assert_eq!(ops.len(), 1);
+                let Operation::Gemm(g) = ops[0] else {
+                    panic!("expected FP8 GEMM");
+                };
+                assert_eq!(g.dimensions(), [m, k, n]);
+                assert!(g.tile_count() <= 64);
+            }
+        }
+        // The readout stays BF16, and FP8 accepts only the target's dense shapes.
+        assert!(Dense::fp8_nk(1, HIDDEN, VOCAB_PAD).bytes().is_err());
+        assert!(Dense::fp8_nk(1, 5120, 17408).bytes().is_err());
+        assert!(Dense::fp8_nk(32, HIDDEN, Q_DIM).bytes().is_err());
     }
 
     #[test]
