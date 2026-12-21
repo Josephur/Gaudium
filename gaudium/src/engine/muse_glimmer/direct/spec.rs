@@ -1052,7 +1052,7 @@ pub(super) fn context_update(resident: &mut ResidentModel) -> Result<()> {
         .draft_dags
         .as_ref()
         .ok_or("drafter DAGs not prepared")?;
-    resident.session.run_streamed(&dd.ctx_whole)?;
+    crate::engine::direct_trace::run_marked(&mut resident.session, &[&dd.ctx_whole], true, "drafter context")?;
     Ok(())
 }
 
@@ -1061,7 +1061,7 @@ pub(super) fn pf_context_update(resident: &mut ResidentModel) -> Result<()> {
         .draft_dags
         .as_ref()
         .ok_or("drafter DAGs not prepared")?;
-    resident.session.run_streamed(&dd.pf_ctx_whole)?;
+    crate::engine::direct_trace::run_marked(&mut resident.session, &[&dd.pf_ctx_whole], true, "drafter prompt context")?;
     Ok(())
 }
 
@@ -1077,6 +1077,7 @@ pub(super) fn draft_block(
     let d = &layout.draft;
     let mut ids = [0u8; ROWS as usize * 4];
     ids[0..4].copy_from_slice(&(anchor as i32).to_le_bytes());
+    let t = std::time::Instant::now();
     let mask_le = (DG_MASK_TOKEN as i32).to_le_bytes();
     for r in 1..ROWS as usize {
         ids[r * 4..(r + 1) * 4].copy_from_slice(&mask_le);
@@ -1094,8 +1095,11 @@ pub(super) fn draft_block(
             .draft_dags
             .as_ref()
             .ok_or("drafter DAGs not prepared")?;
-        resident.session.run_streamed(&dd.draft_whole)?;
+        let t = crate::engine::direct_trace::host_part("draft inputs", t);
+        crate::engine::direct_trace::run_marked(&mut resident.session, &[&dd.draft_whole], true, "draft block")?;
+        crate::engine::direct_trace::host_part("draft block run", t);
     }
+    let t = std::time::Instant::now();
 
     // Download only rows 1..16 (15 masked draft positions; row 0 is the anchor).
     let logits_raw = resident.block_logits_raw_from(1)?;
@@ -1106,6 +1110,7 @@ pub(super) fn draft_block(
         (DRAFT_K * h * 2) as u64,
     )?;
 
+    let t = crate::engine::direct_trace::host_part("draft logits and state read", t);
     // Parallel top-16 + gate projection across the 15 draft rows.
     let vpad = VOCAB_PAD as usize;
     let mut candidates = [[0u32; SELECTOR_TOPK]; DRAFT_K];
@@ -1141,10 +1146,10 @@ pub(super) fn draft_block(
     if anchor as usize >= VOCAB || candidates.iter().flatten().any(|&c| c as usize >= VOCAB) {
         return Err("DFlash2 drafter produced a logit row without 16 finite candidates".into());
     }
-    Ok(DraftBlock {
-        path: host.select_path(anchor, &candidates, &unary, &gates),
-        argmax_path: candidates.map(|row| row[0]),
-    })
+    let t = crate::engine::direct_trace::host_part("draft candidates", t);
+    let path = host.select_path(anchor, &candidates, &unary, &gates);
+    crate::engine::direct_trace::host_part("draft path", t);
+    Ok(DraftBlock { path, argmax_path: candidates.map(|row| row[0]) })
 }
 
 // ---------------------------------------------------------------------------
@@ -1253,9 +1258,13 @@ impl super::fusion::Target for BlockTarget<'_> {
         if pos > MAX_CTX - ROWS || block.iter().any(|&t| t as usize >= VOCAB) {
             return Err("block outside the context or the vocabulary".into());
         }
+        let t = std::time::Instant::now();
         self.resident.block_pass(block, pos, true)?;
+        let t = crate::engine::direct_trace::host_part("block pass with its inputs", t);
         if !self.pick.sampled() {
-            return self.resident.block_argmax();
+            let picks = self.resident.block_argmax();
+            crate::engine::direct_trace::host_part("block picks read", t);
+            return picks;
         }
         // A mismatch ends the verified prefix. Later rows condition on
         // rejected inputs and must never be sampled or learned from.

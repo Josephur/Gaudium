@@ -8,28 +8,25 @@
 // in0 ao {128, 16*T, 2} (bf16, or f32 with AO_F32), in1 gate bf16 {4096, T}, in2 sc f32 {64},
 // out0 out fp8 {4096, T}. Two heads (256 channels, one FP8 vector) per point: index space {16, T}.
 // scalars: T, gidx, cidx.
-#define EXPD(d_) ({ float64 _d = v_f32_max_b((d_), -87.0f); \
-    float64 _z = v_f32_nearbyint_b(_d * 1.44269504088896341f, SW_RHNE, 0, 1, 0); \
-    float64 _r = v_f32_mac_b(_z, -0.693359375f, _d, 0, 1, 0); _r = v_f32_mac_b(_z, 2.12194440e-4f, _r, 0, 1, 0); \
-    float64 _p = v_f32_mac_b(_r, 0.0013836704893037677f, (float64)0.008374780416488647f, 0, 1, 0); \
-    _p = v_f32_mac_b(_p, _r, (float64)0.04166822507977486f, 0, 1, 0); _p = v_f32_mac_b(_p, _r, (float64)0.1666642129421234f, 0, 1, 0); \
-    _p = v_f32_mac_b(_p, _r, (float64)0.49999991059303284f, 0, 1, 0); _p = v_f32_mac_b(_p, _r, (float64)1.0f, 0, 1, 0); \
-    _p = v_f32_mac_b(_p, _r, (float64)1.0f, 0, 1, 0); \
-    int64 _n = v_i32_shl_b(v_convert_f32_to_i32_b(_z, SW_RHNE, 0, 1, 0), 23, 0, 0, 1, 0); \
-    int64 _b = v_i32_add_b(*(int64*)&_p, _n, 0, 0, 1, 0); *(float64*)&_b; })
-#define RECIP(a_) ({ float64 _a = (a_); float64 _q = v_reciprocal_f32(_a); _q + _q * (1.0f - _a * _q); })
-#define SIGMOID(x_) ({ float64 _x = (x_); float64 _ax = v_f32_abs_b(_x, 0, 0, 1, 0); \
-    float64 _e = EXPD(-_ax); float64 _pos = RECIP(1.0f + _e); float64 _neg = _e * _pos; \
-    v_f32_sel_less_f32_b(_x, 0.0f, _neg, _pos, 0, 0, 1, 0); })
-#define RBF(a, b) ({ float128 _p; _p.v1 = (a); _p.v2 = (b); v_convert_bf16_to_f32_all_b(v_convert_f32_to_bf16_all_b(_p)); })
-
-
+// The gate factor is applied in BF16: a power of two there is the same exact product as in F32.
+// Points are taken two at a time, four heads whose sigmoid chains overlap (see mg_sigmoid.h).
+#include "mg_sigmoid.h"
 #ifdef AO_F32
-#define LOAD_AO(row_, g_) ({ float128 _a; _a.v1 = v_f32_ld_tnsr_b(((int5){0, (row_), (g_), 0, 0}), ao); \
-    _a.v2 = v_f32_ld_tnsr_b(((int5){64, (row_), (g_), 0, 0}), ao); _a; })
+#define GATE_AO(i_) const int5 e##i_ = {0, ((2 * hp + i_) & 15) * T + t, (2 * hp + i_) >> 4, 0, 0}; \
+    const int5 d##i_ = {64, ((2 * hp + i_) & 15) * T + t, (2 * hp + i_) >> 4, 0, 0}; \
+    float128 a##i_; a##i_.v1 = v_f32_ld_tnsr_b(e##i_, ao); a##i_.v2 = v_f32_ld_tnsr_b(d##i_, ao);
+#define GATE_A(i_) a##i_
 #else
-#define LOAD_AO(row_, g_) v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(((int5){0, (row_), (g_), 0, 0}), ao))
+#define GATE_AO(i_) const int5 e##i_ = {0, ((2 * hp + i_) & 15) * T + t, (2 * hp + i_) >> 4, 0, 0}; \
+    const bfloat128 a##i_ = v_bf16_ld_tnsr_b(e##i_, ao);
+#define GATE_A(i_) v_convert_bf16_to_f32_all_b(a##i_)
 #endif
+#define GATE_LD(i_) const int5 c##i_ = {(2 * hp + i_) * 128, t, 0, 0, 0}; GATE_AO(i_) \
+    const bfloat128 g##i_ = v_bf16_mul_b(v_bf16_ld_tnsr_b(c##i_, gate), gs_v);
+#define GATE_ACT(i_) const float128 s##i_ = mg_gate(g##i_); \
+    const bfloat128 o##i_ = v_bf16_mul_b(v_convert_f32_to_bf16_all_b(v_f32_mul_x2_b(GATE_A(i_), s##i_.v1, s##i_.v2)), cs_v);
+#define GATE_ST(i_, j_) { bfloat256 q; q.v1 = o##i_; q.v2 = o##j_; \
+    v_f8_st_tnsr(c##i_, out, convert_bfloat256_to_minifloat256(q, SW_LINEAR | SW_RHNE | SW_CLIP_FP)); }
 
 void main(tensor ao, tensor gate, tensor sc, tensor out, int T, int gidx, int cidx)
 {
@@ -41,30 +38,20 @@ void main(tensor ao, tensor gate, tensor sc, tensor out, int T, int gidx, int ci
     const float cs = s_f32_ld_g(gen_addr(cc_, sc));
     float128 cs_pair; cs_pair.v1 = cs; cs_pair.v2 = cs;
     const bfloat128 cs_v = v_convert_f32_to_bf16_all_b(cs_pair);
-    for (int t = idx[1]; t < idx[1] + isz[1]; ++t)
-    for (int hp = idx[0]; hp < idx[0] + isz[0]; ++hp) {
-        bfloat256 q;
-        {
-            const int h = 2 * hp;
-            const float128 a = LOAD_AO((h & 15) * T + t, h >> 4);
-            const float128 gv = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(((int5){h * 128, t, 0, 0, 0}), gate));
-            const float128 sg = RBF(SIGMOID(gv.v1 * gs), SIGMOID(gv.v2 * gs));
-            float128 o;
-            o.v1 = a.v1 * sg.v1;
-            o.v2 = a.v2 * sg.v2;
-            q.v1 = v_bf16_mul_b(v_convert_f32_to_bf16_all_b(o), cs_v);
+    float128 gs_pair; gs_pair.v1 = gs; gs_pair.v2 = gs;
+    const bfloat128 gs_v = v_convert_f32_to_bf16_all_b(gs_pair);
+    const int p1 = idx[0] + isz[0];
+    for (int t = idx[1]; t < idx[1] + isz[1]; ++t) {
+        int hp = idx[0];
+        for (; hp + 2 <= p1; hp += 2) {
+            GATE_LD(0) GATE_LD(1) GATE_LD(2) GATE_LD(3)
+            GATE_ACT(0) GATE_ACT(1) GATE_ACT(2) GATE_ACT(3)
+            GATE_ST(0, 1) GATE_ST(2, 3)
         }
-        {
-            const int h = 2 * hp + 1;
-            const float128 a = LOAD_AO((h & 15) * T + t, h >> 4);
-            const float128 gv = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(((int5){h * 128, t, 0, 0, 0}), gate));
-            const float128 sg = RBF(SIGMOID(gv.v1 * gs), SIGMOID(gv.v2 * gs));
-            float128 o;
-            o.v1 = a.v1 * sg.v1;
-            o.v2 = a.v2 * sg.v2;
-            q.v2 = v_bf16_mul_b(v_convert_f32_to_bf16_all_b(o), cs_v);
+        for (; hp < p1; ++hp) {
+            GATE_LD(0) GATE_LD(1)
+            GATE_ACT(0) GATE_ACT(1)
+            GATE_ST(0, 1)
         }
-        v_f8_st_tnsr(((int5){2 * hp * 128, t, 0, 0, 0}), out,
-                     convert_bfloat256_to_minifloat256(q, SW_LINEAR | SW_RHNE | SW_CLIP_FP));
     }
 }

@@ -1035,7 +1035,22 @@ Engine environment variables:
                         lookup beside the binary.
   GAUDIUM_MG_DRAFT_DEBUG Set (any value) = log per-cycle Muse Glimmer DFlash2
                         draft/selector/target token comparisons to stderr.
-  GAUDIUM_MG_PF_PROF   Set (any value) to profile the first Muse Glimmer prefill tile.
+  GAUDIUM_MG_PF_PROF   Tile starts, e.g. 7680,32256 = after a Muse Glimmer load, print the
+                        host and device time split of single prefill tiles there
+  GAUDIUM_DIRECT_SKIP  mme or tpc = timing run: build the prompt programs of Muse
+                        Glimmer and every program of Qwen3.8 Direct without the
+                        matrix-engine operations or without the kernel launches. The
+                        output is meaningless; a Muse Glimmer load uploads no weights
+                        and ends after GAUDIUM_MG_PF_PROF.
+  GAUDIUM_DIRECT_STEP_PROF  first,count = print the device and host time of Muse
+                        Glimmer Direct decode submissions first..first+count (one-row
+                        steps, block passes and drafter programs, counted together)
+                        and the host time of a draft cycle's parts between them.
+  GAUDIUM_PAGES_BENCH  Parts mme,tpc,unit,shapes,rows,dense,trace,overlap = before a Muse Glimmer Direct
+                        load, time the building blocks of paged prompt attention on
+                        scratch memory, print them and stop without loading a model.
+  GAUDIUM_PAGES_BENCH_DENSE  KxN pairs, e.g. 6656x4096,6656x19968 = the projections
+                        of the dense part (default: those of a 6,656-wide model).
   GAUDIUM_MG_TIMING    Set (any value) to log timing for the first four Muse Glimmer
                         DFlash2 cycles.
   GAUDIUM_MG_FP8_TRACE Set (any value) to log each layer's FP8 weight exponents and

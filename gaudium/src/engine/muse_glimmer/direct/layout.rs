@@ -3,9 +3,10 @@
 use super::{
     is_full_layer, Result, DG_FC_IN, DG_KP, DG_KV_DIM, DG_LAYERS, DG_Q_DIM, HEAD_DIM, HIDDEN,
     INTER, KV_CHUNK, KV_DIM, MAX_CHUNKS, MAX_CTX, N_KV_HEADS, N_LAYERS, PF_M_ATTN, PF_SUB,
-    PF_SUBS, PF_SWA_M_ATTN, PF_SWA_SUB, PREFILL_ROWS, PV_CHUNK, Q_DIM, ROWS,
+    PF_SUBS, PF_SWA_SUB, PREFILL_ROWS, PV_CHUNK, Q_DIM, ROWS,
     SWA_RING, VOCAB_PAD,
 };
+use crate::engine::direct_pages::program;
 use g2cf_exec::arena::{Arena, Span, CACHE_LINE};
 
 /// Number of 16K chunks fused into one online-softmax pair DAG (2 chunks = 32,768 keys).
@@ -195,7 +196,6 @@ impl BlockScratch {
 
 /// Scratch buffers for high-M (`PREFILL_ROWS = 256`) chunked prefill.
 #[derive(Clone, Copy, Debug)]
-#[allow(dead_code)]
 pub(super) struct PrefillScratch {
     pub(super) tok_ids: Span,
     pub(super) cursors: [Span; PF_SUBS],
@@ -208,27 +208,7 @@ pub(super) struct PrefillScratch {
     pub(super) kv_buf: Span,
     pub(super) gate_buf: Span,
     pub(super) q_grouped: Span,
-    pub(super) stage_swa_k: Span,
-    pub(super) stage_swa_v: Span,
-    pub(super) scores_swa: Span,
-    pub(super) probs_swa: Span,
-    pub(super) probs_swa_b: Span,
-    pub(super) ao_grouped: Span,
-    pub(super) scores_swa_all: [Span; 24],
-    pub(super) ao_grouped_all: [Span; 24],
     pub(super) ao_flat_swa: [Span; 3],
-    pub(super) glb_ml_pool: Span,
-    pub(super) sram_4k_scores: [Span; 2],
-    pub(super) sram_4k_probs: [Span; 2],
-    pub(super) sram_4k_pv: [Span; 2],
-    pub(super) scores_short_a: Span,
-    pub(super) probs_short_a: Span,
-    pub(super) ao_short_a: Span,
-    pub(super) scores_short_b: Span,
-    pub(super) probs_short_b: Span,
-    pub(super) ao_short_b: Span,
-    pub(super) chunks: [ChunkScratch; PAIR_SLOTS],
-    pub(super) accums: [OnlineAccums; PF_SUBS],
     pub(super) ao_flat: Span,
     pub(super) o_buf: Span,
     pub(super) mlp_gate: Span,
@@ -238,7 +218,6 @@ pub(super) struct PrefillScratch {
     pub(super) taps_cat: Span,
 }
 
-#[allow(dead_code)]
 impl PrefillScratch {
     pub(super) fn residual(&self, idx: usize) -> Span {
         [self.res_a, self.res_b, self.res_c][idx % 3]
@@ -265,21 +244,106 @@ impl PrefillScratch {
         let bytes = bf16_bytes(u64::from(Q_DIM) * u64::from(PF_SUB));
         Ok(self.ao_flat.subspan(s as u64 * bytes, bytes)?)
     }
-    pub(super) fn q_swa_sub(&self, s: usize) -> Result<Span> {
-        let bytes = bf16_bytes(u64::from(N_KV_HEADS) * u64::from(PF_SWA_M_ATTN) * u64::from(HEAD_DIM));
-        Ok(self.q_grouped.subspan(s as u64 * bytes, bytes)?)
-    }
-    pub(super) fn gate_swa_sub(&self, s: usize) -> Result<Span> {
-        let bytes = bf16_bytes(u64::from(Q_DIM) * u64::from(PF_SWA_SUB));
-        Ok(self.gate_buf.subspan(s as u64 * bytes, bytes)?)
-    }
-    pub(super) fn ao_swa_sub(&self, s: usize) -> Result<Span> {
-        let bytes = bf16_bytes(u64::from(Q_DIM) * u64::from(PF_SWA_SUB));
-        Ok(self.ao_flat.subspan(s as u64 * bytes, bytes)?)
-    }
     pub(super) fn ao_swa_sub_slot(&self, slot: usize, s: usize) -> Result<Span> {
         let bytes = bf16_bytes(u64::from(Q_DIM) * u64::from(PF_SWA_SUB));
         Ok(self.ao_flat_swa[slot].subspan(s as u64 * bytes, bytes)?)
+    }
+}
+
+/// Keys of one page of full-attention prompt attention.
+pub(super) const PF_PAGE: u32 = 4096;
+/// Pages of one staged cache chunk.
+pub(super) const PF_PAGES: usize = (KV_CHUNK / PF_PAGE) as usize;
+/// Attention units of one tile against one block of keys: a sub-block of rows for each KV head.
+pub(super) const PF_UNITS: u32 = PF_SUBS as u32 * N_KV_HEADS;
+/// Score slots a program's units take in turn.
+pub(super) const PF_SLOTS: usize = 2;
+/// SWA layers fused into one prompt program.
+pub(super) const PF_SWA_FUSED: usize = 3;
+
+/// Scratch of prompt attention with the keys as rows (`engine::direct_pages`).
+// TODO(rusty-bends-overhaul): every span below is exactly the extent its accessor's
+// dimensions name, 128-byte aligned, and disjoint from every other span of the layout.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PagesScratch {
+    /// `[HEAD_DIM x HEAD_DIM]` bf16 identity (uploaded once).
+    pub(super) identity: Span,
+    /// Staged chunk of a full layer: `[128, KV_CHUNK, 2]` bf16, keys in the value cache's row order.
+    pub(super) stage_k: Span,
+    /// `[2 heads][PF_PAGES][HEAD_DIM x PF_PAGE]` bf16: `V^T` of each page.
+    stage_vt: Span,
+    /// `[64] i32` copy of the staged chunk's first position.
+    pub(super) stage_org: Span,
+    /// `[1024, PAGE_CHANNELS, PF_UNITS, PF_PAGES]` f32 partials of one page program: a unit's
+    /// value product, then its rows of weight sums.
+    pub(super) partials: Span,
+    /// `[1024, PAGE_CHANNELS, PF_UNITS]` f32 running sums of a full layer.
+    pub(super) sums: Span,
+    /// `[128, 1024, PF_UNITS]` f32 normalised output of a full layer (the F32 gate's input).
+    pub(super) out: Span,
+    /// Per fused SWA layer: the ring's keys in the value cache's row order.
+    pub(super) swa_k: [Span; PF_SWA_FUSED],
+    /// Per fused SWA layer: `[2 heads][HEAD_DIM x SWA_RING]` bf16.
+    swa_vt: [Span; PF_SWA_FUSED],
+    pub(super) swa_org: [Span; PF_SWA_FUSED],
+    /// Per fused SWA layer: `[1024, RING_CHANNELS, PF_UNITS]` f32 (one key block, so already the sums).
+    pub(super) swa_sums: [Span; PF_SWA_FUSED],
+    pub(super) swa_out: [Span; PF_SWA_FUSED],
+    /// Score slots of a unit pipeline, `[PF_PAGE x 1024]` bf16 each: the matrix engines fill
+    /// one while the vector cores weigh the other. A product of more than 2,048 rows takes
+    /// HBM operands only, so the slots are not in device SRAM.
+    pub(super) slots: [Span; PF_SLOTS],
+}
+
+impl PagesScratch {
+    pub(super) const VT_PAGE_BYTES: u64 = HEAD_DIM as u64 * PF_PAGE as u64 * 2;
+    pub(super) const VT_RING_BYTES: u64 = HEAD_DIM as u64 * SWA_RING as u64 * 2;
+    /// Rows of a page unit's partial: the head's channels, then one row of weight sums a box.
+    pub(super) const PAGE_CHANNELS: u32 = program::partial_rows(HEAD_DIM, PF_PAGE);
+    /// Rows of a ring unit's partial.
+    pub(super) const RING_CHANNELS: u32 = program::partial_rows(HEAD_DIM, SWA_RING);
+    /// `[PAGE_CHANNELS x PF_M_ATTN]` f32: one page unit's partial.
+    pub(super) const PARTIAL_BYTES: u64 = Self::PAGE_CHANNELS as u64 * PF_M_ATTN as u64 * 4;
+    /// `[RING_CHANNELS x PF_M_ATTN]` f32: one ring unit's partial.
+    pub(super) const RING_PARTIAL_BYTES: u64 = Self::RING_CHANNELS as u64 * PF_M_ATTN as u64 * 4;
+    pub(super) const PAGE_SLOT_BYTES: u64 = PF_PAGE as u64 * PF_M_ATTN as u64 * 2;
+
+    /// `V^T` operand of staged page `page` of KV head `head`.
+    pub(super) fn stage_vt(&self, head: usize, page: usize) -> Result<Span> {
+        if head >= N_KV_HEADS as usize || page >= PF_PAGES {
+            return Err("staged value page out of range".into());
+        }
+        Ok(self.stage_vt.subspan((head * PF_PAGES + page) as u64 * Self::VT_PAGE_BYTES, Self::VT_PAGE_BYTES)?)
+    }
+    /// `V^T` operand of fused SWA layer `idx`, KV head `head`.
+    pub(super) fn swa_vt(&self, idx: usize, head: usize) -> Result<Span> {
+        if head >= N_KV_HEADS as usize {
+            return Err("ring value head out of range".into());
+        }
+        Ok(self.swa_vt[idx].subspan(head as u64 * Self::VT_RING_BYTES, Self::VT_RING_BYTES)?)
+    }
+    /// Every `V^T` operand: `(span, keys)`.
+    #[cfg(test)]
+    pub(super) fn value_operands(&self) -> Result<Vec<(Span, u32)>> {
+        let mut v = Vec::new();
+        for head in 0..N_KV_HEADS as usize {
+            for page in 0..PF_PAGES {
+                v.push((self.stage_vt(head, page)?, PF_PAGE));
+            }
+            for idx in 0..PF_SWA_FUSED {
+                v.push((self.swa_vt(idx, head)?, SWA_RING));
+            }
+        }
+        Ok(v)
+    }
+    /// The partial of unit `unit` of page `page` in a page program.
+    pub(super) fn partial(&self, page: usize, unit: u32) -> Result<Span> {
+        Ok(self.partials.subspan((page as u64 * u64::from(PF_UNITS) + u64::from(unit)) * Self::PARTIAL_BYTES, Self::PARTIAL_BYTES)?)
+    }
+    /// The F32 gate input of sub-block `s` in a normalised output.
+    pub(super) fn gate_in(out: Span, s: usize) -> Result<Span> {
+        let bytes = u64::from(N_KV_HEADS) * u64::from(PF_M_ATTN) * u64::from(HEAD_DIM) * 4;
+        Ok(out.subspan(s as u64 * bytes, bytes)?)
     }
 }
 
@@ -448,6 +512,7 @@ pub(super) struct ModelLayout {
     pub(super) scratch: ScratchSpans,
     pub(super) block: BlockScratch,
     pub(super) prefill: PrefillScratch,
+    pub(super) pages: PagesScratch,
     pub(super) draft: DraftLayout,
     /// FP8 activation buffers; `Some` exactly when the dense weights are FP8.
     pub(super) fp8: Option<Fp8Layout>,
@@ -738,49 +803,35 @@ impl ModelLayout {
         let pf_kv_buf = a.alloc(bf16_bytes(2 * kv * pr))?;
         let pf_gate_buf = a.alloc(bf16_bytes(q * pr))?;
         let pf_q_grouped = a.alloc(bf16_bytes(nkv * pm * dh * PF_SUBS as u64))?;
-        let pf_stage_swa_k = a.alloc(bf16_bytes(nkv * ring * dh))?;
-        let pf_stage_swa_v = a.alloc(bf16_bytes(nkv * ring * dh))?;
-        let psm = u64::from(PF_SWA_M_ATTN);
-        let pf_scores_swa = a.alloc(nkv * psm * ring * 4)?;
-        let pf_probs_swa = a.alloc(bf16_bytes(nkv * psm * ring))?;
-        let pf_probs_swa_b = a.alloc(bf16_bytes(nkv * psm * ring))?;
-        let pf_ao_grouped = a.alloc(bf16_bytes(nkv * psm * dh))?;
-        let mut pf_scores_swa_v = Vec::with_capacity(24);
-        let mut pf_ao_grouped_v = Vec::with_capacity(24);
-        pf_scores_swa_v.push(pf_scores_swa);
-        pf_ao_grouped_v.push(pf_ao_grouped);
-        for _ in 1..24 {
-            pf_scores_swa_v.push(a.alloc(nkv * psm * ring * 4)?);
-            pf_ao_grouped_v.push(a.alloc(bf16_bytes(nkv * psm * dh))?);
-        }
-        let pf_scores_swa_all: [Span; 24] = pf_scores_swa_v.try_into().unwrap();
-        let pf_ao_grouped_all: [Span; 24] = pf_ao_grouped_v.try_into().unwrap();
-        let pf_scores_short_a = a.alloc(nkv * pm * ring * 4)?;
-        let pf_probs_short_a = a.alloc(bf16_bytes(nkv * pm * ring))?;
-        let pf_ao_short_a = a.alloc(bf16_bytes(nkv * pm * dh))?;
-        let pf_scores_short_b = a.alloc(nkv * pm * ring * 4)?;
-        let pf_probs_short_b = a.alloc(bf16_bytes(nkv * pm * ring))?;
-        let pf_ao_short_b = a.alloc(bf16_bytes(nkv * pm * dh))?;
-        let (pf_chunks, pf_acc0) = a.alloc_online_scratch(pm)?;
-        let mut pf_acc_v = Vec::with_capacity(PF_SUBS);
-        pf_acc_v.push(pf_acc0);
-        for _ in 1..PF_SUBS {
-            let mut o_v = Vec::with_capacity(3);
-            let mut ml_v = Vec::with_capacity(3);
-            for _ in 0..3 {
-                o_v.push(a.alloc(nkv * pm * dh * 4)?);
-                ml_v.push(a.alloc(nkv * pm * dh * 4)?);
-            }
-            pf_acc_v.push(OnlineAccums {
-                o: o_v.try_into().unwrap(),
-                ml: ml_v.try_into().unwrap(),
-            });
-        }
-        let pf_accums: [OnlineAccums; PF_SUBS] = pf_acc_v.try_into().unwrap();
         let pf_ao_flat = a.alloc(bf16_bytes(q * pr))?;
         let pf_ao_flat_swa = [pf_ao_flat, a.alloc(bf16_bytes(q * pr))?, a.alloc(bf16_bytes(q * pr))?];
-        // 32 disjoint 0.5 MiB (page x sub-block) chunk_ml slices for 4K SRAM FA2 (16 MiB total).
-        let pf_glb_ml_pool = a.alloc(32 * nkv * pm * dh * 4)?;
+        let pages = {
+            let units = u64::from(PF_UNITS);
+            let sums_bytes = units * PagesScratch::PARTIAL_BYTES;
+            let out_bytes = units * pm * dh * 4;
+            let partials = a.alloc(PF_PAGES as u64 * sums_bytes)?;
+            let mut three = |bytes: u64| -> Result<[Span; PF_SWA_FUSED]> { Ok([a.alloc(bytes)?, a.alloc(bytes)?, a.alloc(bytes)?]) };
+            let swa_k = three(bf16_bytes(nkv * ring * dh))?;
+            let swa_vt = three(nkv * PagesScratch::VT_RING_BYTES)?;
+            let swa_org = three(256)?;
+            let swa_sums = three(units * PagesScratch::RING_PARTIAL_BYTES)?;
+            let swa_out = three(out_bytes)?;
+            PagesScratch {
+                identity: a.alloc(bf16_bytes(dh * dh))?,
+                stage_k: a.alloc(bf16_bytes(nkv * u64::from(KV_CHUNK) * dh))?,
+                stage_vt: a.alloc(nkv * PF_PAGES as u64 * PagesScratch::VT_PAGE_BYTES)?,
+                stage_org: a.alloc(256)?,
+                partials,
+                sums: a.alloc(sums_bytes)?,
+                out: a.alloc(out_bytes)?,
+                swa_k,
+                swa_vt,
+                swa_org,
+                swa_sums,
+                swa_out,
+                slots: [a.alloc(PagesScratch::PAGE_SLOT_BYTES)?, a.alloc(PagesScratch::PAGE_SLOT_BYTES)?],
+            }
+        };
         let pf_o_buf = a.alloc(bf16_bytes(h * pr))?;
         let pf_mlp_gate = a.alloc(bf16_bytes(inter * pr))?;
         let pf_mlp_up = a.alloc(bf16_bytes(inter * pr))?;
@@ -1087,27 +1138,7 @@ impl ModelLayout {
                 kv_buf: pf_kv_buf,
                 gate_buf: pf_gate_buf,
                 q_grouped: pf_q_grouped,
-                stage_swa_k: pf_stage_swa_k,
-                stage_swa_v: pf_stage_swa_v,
-                scores_swa: pf_scores_swa,
-                probs_swa: pf_probs_swa,
-                probs_swa_b: pf_probs_swa_b,
-                ao_grouped: pf_ao_grouped,
-                scores_swa_all: pf_scores_swa_all,
-                ao_grouped_all: pf_ao_grouped_all,
                 ao_flat_swa: pf_ao_flat_swa,
-                glb_ml_pool: pf_glb_ml_pool,
-                sram_4k_scores: [pf_glb_ml_pool, pf_glb_ml_pool],
-                sram_4k_probs: [pf_glb_ml_pool, pf_glb_ml_pool],
-                sram_4k_pv: [pf_glb_ml_pool, pf_glb_ml_pool],
-                scores_short_a: pf_scores_short_a,
-                probs_short_a: pf_probs_short_a,
-                ao_short_a: pf_ao_short_a,
-                scores_short_b: pf_scores_short_b,
-                probs_short_b: pf_probs_short_b,
-                ao_short_b: pf_ao_short_b,
-                chunks: pf_chunks,
-                accums: pf_accums,
                 ao_flat: pf_ao_flat,
                 o_buf: pf_o_buf,
                 mlp_gate: pf_mlp_gate,
@@ -1116,6 +1147,7 @@ impl ModelLayout {
                 mlp_down: pf_mlp_down,
                 taps_cat: pf_taps_cat,
             },
+            pages,
             draft: draft_layout,
             fp8: fp8_layout,
             block_bytes,

@@ -1040,7 +1040,22 @@ fn print_usage() {
          \x20                       lookup beside the binary.\n\
          \x20 GAUDIUM_MG_DRAFT_DEBUG Set (any value) = log per-cycle Muse Glimmer DFlash2\n\
          \x20                       draft/selector/target token comparisons to stderr.\n\
-         \x20 GAUDIUM_MG_PF_PROF   Set (any value) to profile the first Muse Glimmer prefill tile.\n\
+         \x20 GAUDIUM_MG_PF_PROF   Tile starts, e.g. 7680,32256 = after a Muse Glimmer load, print the\n\
+         \x20                       host and device time split of single prefill tiles there\n\
+         \x20 GAUDIUM_DIRECT_SKIP  mme or tpc = timing run: build the prompt programs of Muse\n\
+         \x20                       Glimmer and every program of Qwen3.8 Direct without the\n\
+         \x20                       matrix-engine operations or without the kernel launches. The\n\
+         \x20                       output is meaningless; a Muse Glimmer load uploads no weights\n\
+         \x20                       and ends after GAUDIUM_MG_PF_PROF.\n\
+         \x20 GAUDIUM_DIRECT_STEP_PROF  first,count = print the device and host time of Muse\n\
+         \x20                       Glimmer Direct decode submissions first..first+count (one-row\n\
+         \x20                       steps, block passes and drafter programs, counted together)\n\
+         \x20                       and the host time of a draft cycle's parts between them.\n\
+         \x20 GAUDIUM_PAGES_BENCH  Parts mme,tpc,unit,shapes,rows,dense,trace,overlap = before a Muse Glimmer Direct\n\
+         \x20                       load, time the building blocks of paged prompt attention on\n\
+         \x20                       scratch memory, print them and stop without loading a model.\n\
+         \x20 GAUDIUM_PAGES_BENCH_DENSE  KxN pairs, e.g. 6656x4096,6656x19968 = the projections\n\
+         \x20                       of the dense part (default: those of a 6,656-wide model).\n\
          \x20 GAUDIUM_MG_TIMING    Set (any value) to log timing for the first four Muse Glimmer\n\
          \x20                       DFlash2 cycles.\n\
          \x20 GAUDIUM_MG_FP8_TRACE Set (any value) to log each layer's FP8 weight exponents and\n\

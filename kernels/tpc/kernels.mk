@@ -880,12 +880,27 @@ $(KDIR)/direct_f32_state_gaudi2.o: $(TPC_SRC)/direct_f32_state_gaudi2.c | $(KDIR
 DIRECT_GDN_BATCH := gdn_batch_prep_gaudi2 gdn_batch_gate_gaudi2 gdn_batch_coeff_gaudi2 gdn_batch_post_gaudi2 gdn_batch_post_fp8_gaudi2 direct_f32_add_gaudi2 direct_f32_state_gaudi2
 KERNEL_OBJS += $(addprefix $(KDIR)/,$(addsuffix .o,$(DIRECT_GDN_BATCH)))
 KERNEL_ASMS += $(addprefix $(KDIR)/,$(addsuffix .asm,$(DIRECT_GDN_BATCH)))
+
+# ---- paged prompt attention with the keys as rows (engine/direct_pages): the interleaved copy of a key block, the in-place
+# weights of a score block, the running sums of the partial value products and the normalised output
+ATTN_COLS_OBJS :=
+define ATTN_COLS_RULE
+$$(KDIR)/attn_cols_$(1)_gaudi2.o: $$(TPC_SRC)/attn_cols_$(2)_gaudi2.c $$(TPC_SRC)/attn_softmax16_coeffs.h | $$(KDIR)
+	cd $$(TPC_SRC) && $$(TPC_CC) -march=gaudi2 -O2 $(3) -x c++ -c $$(notdir $$<) -o $$@
+ATTN_COLS_OBJS += $$(KDIR)/attn_cols_$(1)_gaudi2.o
+endef
+$(eval $(call ATTN_COLS_RULE,exp,exp,))
+$(eval $(call ATTN_COLS_RULE,stage,stage,))
+$(eval $(call ATTN_COLS_RULE,fold,fold,))
+$(eval $(call ATTN_COLS_RULE,finish,finish,))
+KERNEL_OBJS += $(ATTN_COLS_OBJS)
+
 # ---- Muse Glimmer 1.5 Direct-SCAL TPC kernels (Direct-SCAL only, no Synapse glue)
 $(KDIR)/mg_embed_gaudi2.o: $(TPC_SRC)/mg_embed_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
-$(KDIR)/mg_rmsnorm_gaudi2.o: $(TPC_SRC)/mg_rmsnorm_gaudi2.c | $(KDIR)
+$(KDIR)/mg_rmsnorm_gaudi2.o: $(TPC_SRC)/mg_rmsnorm_gaudi2.c $(TPC_SRC)/mg_norm.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
-$(KDIR)/mg_post_norm_add_gaudi2.o: $(TPC_SRC)/mg_post_norm_add_gaudi2.c | $(KDIR)
+$(KDIR)/mg_post_norm_add_gaudi2.o: $(TPC_SRC)/mg_post_norm_add_gaudi2.c $(TPC_SRC)/mg_norm.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/mg_attn_prep_gaudi2.o: $(TPC_SRC)/mg_attn_prep_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
@@ -899,15 +914,13 @@ $(KDIR)/mg_kv_stage_gaudi2.o: $(TPC_SRC)/mg_kv_stage_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/mg_swa_stage_gaudi2.o: $(TPC_SRC)/mg_swa_stage_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
-$(KDIR)/mg_short_stage_gaudi2.o: $(TPC_SRC)/mg_short_stage_gaudi2.c | $(KDIR)
-	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/mg_argmax_gaudi2.o: $(TPC_SRC)/mg_argmax_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
-$(KDIR)/mg_attn_gate_f32_gaudi2.o: $(TPC_SRC)/mg_attn_gate_f32_gaudi2.c | $(KDIR)
+$(KDIR)/mg_attn_gate_f32_gaudi2.o: $(TPC_SRC)/mg_attn_gate_f32_gaudi2.c $(TPC_SRC)/mg_sigmoid.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
-$(KDIR)/mg_attn_gate_gaudi2.o: $(TPC_SRC)/mg_attn_gate_gaudi2.c | $(KDIR)
+$(KDIR)/mg_attn_gate_gaudi2.o: $(TPC_SRC)/mg_attn_gate_gaudi2.c $(TPC_SRC)/mg_sigmoid.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
-$(KDIR)/mg_swiglu_bf16_gaudi2.o: $(TPC_SRC)/mg_swiglu_bf16_gaudi2.c | $(KDIR)
+$(KDIR)/mg_swiglu_bf16_gaudi2.o: $(TPC_SRC)/mg_swiglu_bf16_gaudi2.c $(TPC_SRC)/mg_sigmoid.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/mg_logit_softcap_gaudi2.o: $(TPC_SRC)/mg_logit_softcap_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
@@ -927,25 +940,21 @@ $(KDIR)/dg_add_gaudi2.o: $(TPC_SRC)/dg_add_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/mg_repack_a_gaudi2.o: $(TPC_SRC)/mg_repack_a_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
-# Muse Glimmer Direct-SCAL kernels of the batched and 4K-prefill programs (catalog.rs, batch.rs)
-$(KDIR)/mg_attn_gate_batch_gaudi2.o: $(TPC_SRC)/mg_attn_gate_batch_gaudi2.c | $(KDIR)
+# Muse Glimmer Direct-SCAL kernels of the batched programs (catalog.rs, batch.rs)
+$(KDIR)/mg_attn_gate_batch_gaudi2.o: $(TPC_SRC)/mg_attn_gate_batch_gaudi2.c $(TPC_SRC)/mg_sigmoid.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/mg_attn_prep_batch_gaudi2.o: $(TPC_SRC)/mg_attn_prep_batch_gaudi2.c | $(KDIR)
-	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
-$(KDIR)/mg_online_accum_4k_gaudi2.o: $(TPC_SRC)/mg_online_accum_4k_gaudi2.c | $(KDIR)
-	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
-$(KDIR)/mg_online_softmax_4k_gaudi2.o: $(TPC_SRC)/mg_online_softmax_4k_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/mg_softmax_batch_gaudi2.o: $(TPC_SRC)/mg_softmax_batch_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 # Muse Glimmer Direct-SCAL FP8 dense projections: FP8-143 producers for the FP8 MME inputs
-$(KDIR)/mg_rmsnorm_fp8_gaudi2.o: $(TPC_SRC)/mg_rmsnorm_fp8_gaudi2.c | $(KDIR)
+$(KDIR)/mg_rmsnorm_fp8_gaudi2.o: $(TPC_SRC)/mg_rmsnorm_fp8_gaudi2.c $(TPC_SRC)/mg_norm.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
-$(KDIR)/mg_attn_gate_fp8_gaudi2.o: $(TPC_SRC)/mg_attn_gate_fp8_gaudi2.c | $(KDIR)
+$(KDIR)/mg_attn_gate_fp8_gaudi2.o: $(TPC_SRC)/mg_attn_gate_fp8_gaudi2.c $(TPC_SRC)/mg_sigmoid.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
-$(KDIR)/mg_attn_gate_f32_fp8_gaudi2.o: $(TPC_SRC)/mg_attn_gate_fp8_gaudi2.c | $(KDIR)
+$(KDIR)/mg_attn_gate_f32_fp8_gaudi2.o: $(TPC_SRC)/mg_attn_gate_fp8_gaudi2.c $(TPC_SRC)/mg_sigmoid.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DAO_F32 -x c++ -c $(notdir $<) -o $@
-$(KDIR)/mg_swiglu_fp8_gaudi2.o: $(TPC_SRC)/mg_swiglu_fp8_gaudi2.c | $(KDIR)
+$(KDIR)/mg_swiglu_fp8_gaudi2.o: $(TPC_SRC)/mg_swiglu_fp8_gaudi2.c $(TPC_SRC)/mg_sigmoid.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/mg_embed_gaudi2.o $(KDIR)/mg_rmsnorm_gaudi2.o $(KDIR)/mg_post_norm_add_gaudi2.o \
   $(KDIR)/mg_attn_prep_gaudi2.o $(KDIR)/mg_softmax_gaudi2.o $(KDIR)/mg_online_softmax_gaudi2.o $(KDIR)/mg_online_accum_gaudi2.o $(KDIR)/mg_attn_gate_gaudi2.o $(KDIR)/mg_attn_gate_f32_gaudi2.o \
@@ -953,6 +962,6 @@ KERNEL_OBJS += $(KDIR)/mg_embed_gaudi2.o $(KDIR)/mg_rmsnorm_gaudi2.o $(KDIR)/mg_
   $(KDIR)/mg_repack_a_gaudi2.o $(KDIR)/mg_copy_gaudi2.o $(KDIR)/dg_embed_gaudi2.o \
   $(KDIR)/dg_attn_prep_gaudi2.o $(KDIR)/dg_ctx_prep_gaudi2.o $(KDIR)/dg_ungroup_gaudi2.o \
   $(KDIR)/mg_rmsnorm_fp8_gaudi2.o $(KDIR)/mg_attn_gate_fp8_gaudi2.o $(KDIR)/mg_attn_gate_f32_fp8_gaudi2.o $(KDIR)/mg_swiglu_fp8_gaudi2.o \
-  $(KDIR)/mg_kv_stage_gaudi2.o $(KDIR)/mg_swa_stage_gaudi2.o $(KDIR)/mg_short_stage_gaudi2.o $(KDIR)/mg_argmax_gaudi2.o \
-  $(KDIR)/mg_attn_gate_batch_gaudi2.o $(KDIR)/mg_attn_prep_batch_gaudi2.o $(KDIR)/mg_online_accum_4k_gaudi2.o $(KDIR)/mg_online_softmax_4k_gaudi2.o $(KDIR)/mg_softmax_batch_gaudi2.o \
+  $(KDIR)/mg_kv_stage_gaudi2.o $(KDIR)/mg_swa_stage_gaudi2.o $(KDIR)/mg_argmax_gaudi2.o \
+  $(KDIR)/mg_attn_gate_batch_gaudi2.o $(KDIR)/mg_attn_prep_batch_gaudi2.o $(KDIR)/mg_softmax_batch_gaudi2.o \
   $(KDIR)/dg_add_gaudi2.o

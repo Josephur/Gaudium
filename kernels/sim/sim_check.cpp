@@ -972,6 +972,150 @@ static std::string case_moe_ar_expand(Glue& /*tpc_glue*/, bool dst) {
     return "";
 }
 
+// attn_cols_exp: the in-place weights of a score block with the keys as rows, against the same arithmetic on the host, for
+// position-ordered keys and for an interleaved ring with a window.
+static std::string case_attn_cols_exp(Glue& g) {
+    constexpr int R = 1024, U = 384, T = 64;
+    std::mt19937 rng(977);
+    std::uniform_real_distribution<float> value(-33000.f, 33000.f), small(-3.f, 3.f);
+    auto weight = [](uint16_t bits) {
+        const float x = bf16_to_f32(bits);
+        const float r = std::nearbyint(x);
+        const int t = r >= 32767.f ? 32767 : r <= -32768.f ? -32768 : int(r);
+        const int f = t & 511, z = t >> 9;
+        const float fr = round_bf16(float(f));
+        const float c = round_bf16(std::fma(fr, 1.2367963790893555e-6f, 0.00130462646484375f));
+        return f32_to_bf16(std::ldexp(round_bf16(std::fma(c, fr, 1.0f)), z));
+    };
+    unsigned cycles = 0;
+    struct Mode { int c0, t0, koff, window, ring, tile, perm; };
+    // position order: keys j against a tile at 192 and its token block at 64; then a ring of 512 slots.
+    for (const Mode& m : {Mode{192, 64, 0, 0, 0, 0, 0}, Mode{192, 64, 0, 100, 0, 0, 0}, Mode{192, 64, 0, 0, 0, 0, 1},
+                          Mode{1408, 64, 128, 300, 512, 256, 1}, Mode{128, 64, 0, 300, 512, 256, 0}}) {
+        // position order: the tile sits 5000 keys into the prompt and the program's key 0 at 5000 - c0 less; the ring does not read the origin.
+        Buf cursor(DATA_I32, {8}), origin(DATA_I32, {64}), s(DATA_BF16, {R, U}), sums(DATA_F32, {R, U / 64});
+        reinterpret_cast<int32_t*>(cursor.bytes.data())[0] = m.ring ? m.c0 : 5000 + m.c0;
+        reinterpret_cast<int32_t*>(origin.bytes.data())[0] = m.ring ? 123456 : 5000;
+        for (size_t i = 0; i < s.count(); ++i) s.bf16()[i] = f32_to_bf16(i % 7 == 3 ? small(rng) : i % 97 == 5 ? value(rng) * 40.f : value(rng));
+        const std::vector<uint8_t> before = s.bytes;
+        std::string err = simulate(g, "attn_cols_exp", {&cursor, &origin}, {&s, &sums},
+            {uint32_t(T), uint32_t(m.t0), uint32_t(m.koff), uint32_t(m.window), uint32_t(m.ring), uint32_t(m.tile), uint32_t(m.perm), 64}, nullptr, false, U);
+        if (!err.empty()) return err;
+        cycles += g_cycles;
+        size_t seen = 0;
+        for (int j = 0; j < U; ++j) {
+            int k = m.koff + j;
+            if (m.perm) k = (k & ~127) | ((k & 127) >> 1) | ((k & 1) << 6);
+            long pos;   // the key's distance from the tile's first row
+            bool held = true;
+            if (m.ring) {
+                const int last = m.c0 + m.tile - 1;
+                const int p = last - (last - k % m.ring + m.ring) % m.ring;
+                held = p >= 0 && k < m.ring;
+                pos = long(p) - m.c0;
+            } else pos = long(k) - m.c0;
+            for (int r = 0; r < R; ++r) {
+                const long t = m.t0 + r % T;
+                const bool sees = held && pos <= t && (!m.window || pos > t - m.window);
+                seen += sees;
+                const uint16_t in = reinterpret_cast<const uint16_t*>(before.data())[r + R * j];
+                const uint16_t want = sees ? weight(in) : 0, got = s.bf16()[r + R * j];
+                if (got != want) {
+                    char msg[200];
+                    snprintf(msg, sizeof(msg), "mode ring %d perm %d window %d: key row %d, row %d: %04x want %04x (score %g)", m.ring, m.perm, m.window, j, r, got, want, bf16_to_f32(in));
+                    return msg;
+                }
+            }
+        }
+        if (seen == 0 || seen == size_t(R) * U) return "a mode of the case masks nothing or everything";
+        // The row sums: the stored weights of a row, the even rows of each 128 first. Each box of the simulator's split
+        // of the keys writes the sums row of its first key (64 keys a row here), the other rows stay zero.
+        for (int r = 0; r < R; ++r) {
+            double sum = 0, got = 0;
+            for (int j = 0; j < U; ++j) sum += bf16_to_f32(s.bf16()[r + R * j]);
+            for (int n = 0; n < U / 64; ++n) got += sums.f32()[(r & ~127) + ((r & 127) >> 1) + 64 * (r & 1) + R * n];
+            if (!(std::fabs(got - sum) <= 1e-5 * sum)) {
+                char msg[200];
+                snprintf(msg, sizeof(msg), "mode ring %d perm %d window %d: sum of row %d: %g want %g", m.ring, m.perm, m.window, r, got, sum);
+                return msg;
+            }
+        }
+    }
+    // The speed of the common block, one every row sees whole: 1024 rows, as the page programs run it.
+    Buf cursor(DATA_I32, {8}), origin(DATA_I32, {64}), wide(DATA_BF16, {1024, 96}), wsum(DATA_F32, {1024, 12});
+    reinterpret_cast<int32_t*>(cursor.bytes.data())[0] = 4096;
+    reinterpret_cast<int32_t*>(origin.bytes.data())[0] = 0;
+    for (size_t i = 0; i < wide.count(); ++i) wide.bf16()[i] = f32_to_bf16(value(rng));
+    std::string err = simulate(g, "attn_cols_exp", {&cursor, &origin}, {&wide, &wsum}, {uint32_t(T), 0, 0, 0, 0, 0, 1, 8}, nullptr, false, 96);
+    if (!err.empty()) return err;
+    char note[80];
+    snprintf(note, sizeof(note), "%.1f cycles per 128 scores of a whole block", g_cycles / (8.0 * 96));
+    g_note = note;
+    (void)cycles;
+    return "";
+}
+
+// The pieces around the weights of the paged attention with keys as rows: the interleaved copy of a key block (attn_cols_stage),
+// the running sums of partial value products (attn_cols_fold) and the normalised output with one row per query row again
+// (attn_cols_finish).
+static std::string case_attn_cols_tail(Glue& g) {
+    std::mt19937 rng(613);
+    std::uniform_real_distribution<float> value(-9.f, 9.f);
+    {
+        constexpr size_t D = 128, N = 256, H = 2;
+        Buf k(DATA_BF16, {D, N, H}), ks(DATA_BF16, {D, N, H}), org(DATA_I32, {64}), orgs(DATA_I32, {64});
+        for (size_t i = 0; i < k.count(); ++i) k.bf16()[i] = f32_to_bf16(value(rng));
+        for (size_t i = 0; i < 64; ++i) reinterpret_cast<int32_t*>(org.bytes.data())[i] = int32_t(16384 * 3 + i * 7);
+        std::string err = simulate(g, "attn_cols_stage", {&k, &org}, {&ks, &orgs}, {}, nullptr, false, N / 128, H);
+        if (!err.empty()) return err;
+        if (orgs.bytes != org.bytes) return "the origin words were not copied";
+        for (size_t h = 0; h < H; ++h) for (size_t j = 0; j < N; ++j) for (size_t d = 0; d < D; ++d) {
+            const size_t row = (j & ~size_t{127}) | (j & 63) << 1 | (j >> 6 & 1);
+            if (ks.bf16()[d + D * (row + N * h)] != k.bf16()[d + D * (j + N * h)]) return "wrong interleaved key copy at key " + std::to_string(j);
+        }
+    }
+    // 128 channels and three rows of row sums, as three boxes of attn_cols_exp leave them
+    constexpr size_t R = 256, D = 128, NB = 3, C = D + NB, B = 2, P = 3;
+    Buf acc(DATA_F32, {R, C, B});
+    std::fill(acc.bytes.begin(), acc.bytes.end(), 0x7f);
+    std::vector<float> want(acc.count(), 0.f);
+    for (int pass = 0; pass < 2; ++pass) {
+        Buf part(DATA_F32, {R, C, B, P});
+        for (size_t i = 0; i < part.count(); ++i) part.f32()[i] = value(rng);
+        // the last channels carry the row sums: positive
+        for (size_t p = 0; p < P; ++p) for (size_t b = 0; b < B; ++b) for (size_t n = 0; n < NB; ++n) for (size_t r = 0; r < R; ++r) {
+            float& x = part.f32()[r + R * (D + n + C * (b + B * p))];
+            x = 0.5f + std::fabs(x);
+        }
+        std::string err = simulate(g, "attn_cols_fold", {&part}, {&acc}, {uint32_t(pass == 0)}, nullptr, false, C, B);
+        if (!err.empty()) return err;
+        for (size_t i = 0; i < want.size(); ++i) for (size_t p = 0; p < P; ++p) want[i] += part.f32()[i + want.size() * p];
+        for (size_t i = 0; i < want.size(); ++i) if (acc.f32()[i] != want[i]) return "wrong running sum in pass " + std::to_string(pass);
+    }
+    Buf out(DATA_F32, {D, R, B});
+    std::string err = simulate(g, "attn_cols_finish", {&acc}, {&out}, {}, nullptr, false, R / 64, B);
+    if (!err.empty()) return err;
+    double worst = 0;
+    for (size_t b = 0; b < B; ++b) for (size_t r = 0; r < R; ++r) for (size_t c = 0; c < D; ++c) {
+        // a row's weight: the box rows added, found at the row's even-then-odd place within its 128 rows
+        const size_t place = (r & ~size_t{127}) + (r % 128) / 2 + 64 * (r % 2);
+        double weight = 0;
+        for (size_t n = 0; n < NB; ++n) weight += double(want[place + R * (D + n + C * b)]);
+        const double ref = double(want[r + R * (c + C * b)]) / weight;
+        const float got = out.f32()[(c & ~size_t{127}) + (c % 128) / 2 + 64 * (c % 2) + D * (r + R * b)];
+        worst = std::max(worst, std::fabs(got - ref) / std::max(1e-3, std::fabs(ref)));
+        if (!(worst < 3e-6)) {
+            char msg[160];
+            snprintf(msg, sizeof(msg), "finish b%zu r%zu c%zu: %g want %g", b, r, c, got, ref);
+            return msg;
+        }
+    }
+    char note[80];
+    snprintf(note, sizeof(note), "worst output error %.1e, finish %.0f cycles per 64 rows", worst, g_cycles / double(R / 64 * B));
+    g_note = note;
+    return "";
+}
+
 static std::string case_direct_silu(Glue& g) {
     Buf x(DATA_BF16, {65536, 1}), y(DATA_BF16, {65536, 1});
     for (unsigned i = 0; i < x.count(); ++i) x.bf16()[i] = static_cast<uint16_t>(i);
@@ -1119,6 +1263,63 @@ static std::string case_direct_wave_plan(Glue& g) {
     return "";
 }
 
+// mg_sigmoid.h through the two kernels that expose its two results: the activation with an up branch of ones stores
+// bf16(g * sigmoid(g)), the attention gate with an attention output of ones stores bf16(sigmoid(g)). Every one of the
+// 65,536 bf16 encodings of g is given once. Each table is pinned by a digest (the kernels built on the header must keep
+// their numbers when its instruction schedule changes) and held to the correctly rounded value within MG_SIG_UNITS
+// bf16 units wherever |g| is at most the clamp, 87. Beyond it exp(-|g|) stays at exp(-87).
+static const int32_t MG_SIG_UNITS = 1;
+static const uint64_t MG_SILU_DIGEST = 0xf3db7ede66a84ce0ull;
+static const uint64_t MG_GATE_DIGEST = 0x7934032ac1795853ull;
+static std::string case_mg_sigmoid(Glue& g) {
+    constexpr size_t N = 65536, T = 16;
+    Buf gate(DATA_BF16, {N, 2}), up(DATA_BF16, {N, 2}), silu(DATA_BF16, {N, 2});
+    for (size_t i = 0; i < 2 * N; ++i) { gate.bf16()[i] = static_cast<uint16_t>(i); up.bf16()[i] = f32_to_bf16(1.0f); }
+    std::string e = simulate(g, "mg_swiglu_bf16", {&gate, &up}, {&silu}, {}, nullptr, false, N / 128, 2);
+    if (!e.empty()) return e;
+    const double silu_cycles = g_cycles / double(N / 128 * 2);
+    Buf ao(DATA_BF16, {128, 16 * T, 2}), gt(DATA_BF16, {4096, T}), sig(DATA_BF16, {4096, T});
+    for (size_t i = 0; i < ao.count(); ++i) ao.bf16()[i] = f32_to_bf16(1.0f);
+    for (size_t i = 0; i < N; ++i) gt.bf16()[i] = static_cast<uint16_t>(i);
+    e = simulate(g, "mg_attn_gate", {&ao, &gt}, {&sig}, {static_cast<uint32_t>(T)}, nullptr, false, 32, T);
+    if (!e.empty()) return e;
+    const double gate_cycles = g_cycles / double(32 * T);
+    auto digest = [](const uint16_t* v, size_t n) {
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (size_t i = 0; i < n; ++i) { h = (h ^ (v[i] & 0xff)) * 0x100000001b3ull; h = (h ^ (v[i] >> 8)) * 0x100000001b3ull; }
+        return h;
+    };
+    int32_t worst_silu = 0, worst_gate = 0;
+    size_t off_silu = 0, off_gate = 0, checked = 0;
+    for (size_t i = 0; i < N; ++i) {
+        if (silu.bf16()[i] != silu.bf16()[N + i]) return "the activation's two rows differ at encoding " + std::to_string(i);
+        const float x = bf16_to_f32(static_cast<uint16_t>(i));
+        if (!(std::fabs(x) <= 87.0f)) continue;                      // NaN, infinities and the clamped tail
+        const bool tiny = std::fabs(x) < 1.17549435e-38f;             // a denormal input reads as zero
+        const double xs = tiny ? 0.0 : x;
+        const double want = 1.0 / (1.0 + std::exp(-xs));
+        const int32_t dg = bf16_ulps(f32_to_bf16(static_cast<float>(want)), sig.bf16()[i]);
+        const float ws = static_cast<float>(xs * want);
+        // a product below the smallest normal number is stored as zero
+        const bool zero = std::fabs(ws) < 1.17549435e-38f;
+        const int32_t ds = zero ? (bf16_to_f32(silu.bf16()[i]) == 0.0f ? 0 : 0x7fff) : bf16_ulps(f32_to_bf16(ws), silu.bf16()[i]);
+        if (dg > worst_gate) worst_gate = dg;
+        if (ds > worst_silu) worst_silu = ds;
+        off_gate += dg != 0;
+        off_silu += ds != 0;
+        ++checked;
+    }
+    char line[320];
+    const uint64_t ds = digest(silu.bf16(), N), dg = digest(sig.bf16(), N);
+    snprintf(line, sizeof(line), "silu %.1f cycles a vector, digest %016llx, %zu of %zu not correctly rounded (worst %d); "
+             "sigmoid %.1f, digest %016llx, %zu (worst %d)", silu_cycles, static_cast<unsigned long long>(ds), off_silu, checked,
+             worst_silu, gate_cycles, static_cast<unsigned long long>(dg), off_gate, worst_gate);
+    if (worst_silu > MG_SIG_UNITS || worst_gate > MG_SIG_UNITS) return std::string("beyond the bound: ") + line;
+    if (ds != MG_SILU_DIGEST || dg != MG_GATE_DIGEST) return std::string("a table changed: ") + line;
+    g_note = line;
+    return "";
+}
+
 static const Case CASES[] = {
     {"direct_silu", case_direct_silu},
     {"direct_z", case_direct_z},
@@ -1133,6 +1334,9 @@ static const Case CASES[] = {
     {"moe_ar_expand", [](Glue& g) { return case_moe_ar_expand(g, false); }},
     {"moe_ar_expandd", [](Glue& g) { return case_moe_ar_expand(g, true); }},
     {"moe_hot", case_moe_hot},
+    {"mg_sigmoid", case_mg_sigmoid},
+    {"attn_cols_exp", case_attn_cols_exp},
+    {"attn_cols_tail", case_attn_cols_tail},
     {"attn_vnat8", case_attn_vnat8},
     {"attn_softmax16_fp8", case_attn_softmax16_fp8},
     {"ple_gather", case_ple_gather},

@@ -4,7 +4,7 @@ use super::abi::{pin, signature, space, Program, Slot, Texts};
 use super::{
     Result, ATTN_SCALE, DG_KP, DG_KV_DIM, DG_KV_HEADS, DG_Q_DIM, HEAD_DIM, HIDDEN, INTER, KV_CHUNK,
     KV_DIM, MAX_CHUNKS, MAX_CTX, MAX_V_CHUNKS, N_KV_HEADS, OUT_MULT, PF_M_ATTN, PF_SUB, PF_SUBS,
-    PF_SWA_M_ATTN, PF_SWA_SUB, PF_SWA_SUBS,
+    PF_SWA_M_ATTN, PF_SWA_SUBS,
     POST_NORM_EPS, PREFILL_ROWS, PV_CHUNK, QK_SCALE, Q_DIM, RMS_EPS, ROWS, SLIDING_WINDOW, SOFTCAP,
     SWA_RING, VOCAB, VOCAB_PAD,
 };
@@ -15,25 +15,24 @@ use g2cf_exec::tpc::{
 use std::path::Path;
 
 const MG_EMBED_PIN: [u8; 48] = pin("e4708abc0ffcf1410207f57e1d92391dc0313e3158a8d466760cc95b06885b32656db361f98870d23e35cafdc4ce8de9");
-const MG_RMSNORM_PIN: [u8; 48] = pin("bbcb3a0101a4f246695fd3a0cd4e77dd7e8fe7a17bb9ca56dd41f2b78428225d4d1fd452f629078cb519940ba697335c");
-const MG_POST_NORM_ADD_PIN: [u8; 48] = pin("f98ab843dd2f0bb2e47003bd4bb58d38153e08b33539b71e3489f4460da53407db2b04f828e5218097b0d8075b2cf35e");
+const MG_RMSNORM_PIN: [u8; 48] = pin("4af8aed67800755089ca1314318c60efcd76d7145f376b47b95824a5e7e36aa0740feefd363a43547d6acc263c65aefe");
+const MG_POST_NORM_ADD_PIN: [u8; 48] = pin("da61e9a7e7c7454a28f7929b7c9b5a9ce6d7249623dae2b45962dedead165d52077fd143edfe1ceabbb322983e99ab68");
 const MG_ATTN_PREP_PIN: [u8; 48] = pin("799f5a61330bf812fa91b418e191497c01ee0e8883966ef67e1b6611e5aaa046d188fe5ccc15018407ed79f7dbec110d");
 const MG_SOFTMAX_PIN: [u8; 48] = pin("e7d3252acec6e50918e69cc6a860da88434968359e5f4373a2e8d5b141b114c9173565241fa4e56d9693bee675c47c61");
+/// Rows a core takes of a 512-row attention kernel (a block's 256 rows for each KV head): the
+/// rows are independent, so the split only decides how many cores work, and 24 boxes use
+/// every core where 16 boxes of 32 rows left eight idle.
+// TODO(rusty-bends-overhaul): 512.div_ceil(ROW_BOX) == CORES, and every kernel launched with
+// this split loops over the rows of its box without state from another row.
+const ROW_BOX: u32 = 512u32.div_ceil(24);
 const MG_ONLINE_SOFTMAX_PIN: [u8; 48] = pin("fe56d7ad27968319da121f78495a077c3995a7fd3253caaa02fa59374a2f4dc1fde5c9dcb39192240a895676d667994e");
-const MG_ONLINE_SOFTMAX_4K_PIN: [u8; 48] = pin(
-    "bda484e6b2d1876b0d329bfd2310b69efa98a9c7a23a05efb73328a60119cea04b43dc9f2008ebffcb31c8765cdbd735",
-);
-const MG_ONLINE_ACCUM_4K_PIN: [u8; 48] = pin(
-    "19342cc8598f4c06349349e8757fe846ac6c689df1e5d0c2f8dcfe297f4b96de2766667a3ad4cf29860ac72d78764c48",
-);
 const MG_ONLINE_ACCUM_PIN: [u8; 48] = pin("2ee89534a041ef14c2923ce5aef3d3ed7d56c086023d9a87a85178d3e83c8fb8357d10eaa5ec95a873b39bd0be0ac42f");
 const MG_KV_STAGE_PIN: [u8; 48] = pin("c31dfb30586e4663d36ff8529f09e04e79aa7afd1fa2dc8b7dc9b5ddeb277bf3b89f6a166f5338871339389e2d91cd7a");
 const MG_SWA_STAGE_PIN: [u8; 48] = pin("265db31902113f90e77c89f6833437abddd19be99b87039ff1e284962ac3e345dcff2352c17535deab6adbaf0184f3d7");
-const MG_SHORT_STAGE_PIN: [u8; 48] = pin("265db31902113f90e77c89f6833437abddd19be99b87039ff1e284962ac3e345dcff2352c17535deab6adbaf0184f3d7");
 const MG_ARGMAX_PIN: [u8; 48] = pin("21a3cf95ecc2ddb054f8704f789a8e5055b3d5829a54b933d81fc85a86455386ff1c4ef0e2ea55c786ad20b46a769d1d");
-const MG_ATTN_GATE_PIN: [u8; 48] = pin("5c5342ebce8dbf5b71f2b945f32f6cc5c52a2398830fbe874608e2651fa8bc6df887b68dd80415af56ae903525754329");
-const MG_ATTN_GATE_F32_PIN: [u8; 48] = pin("aa4853c8999ce4a955be6e7d2d9f8aa18c5bd4dc5855571b01977e2837d5f853da9ee8f21a932bd0bd7864f1dc539a0b");
-const MG_SWIGLU_PIN: [u8; 48] = pin("ad7c615445275c6c775066b7ca8e4be1b9fe5ee7162912b832c47f85ef9b3d3b56b00ff3aa353432e26c55eb03e3fd80");
+const MG_ATTN_GATE_PIN: [u8; 48] = pin("7cb10d340ffb48fd2609878ad92da6eddac115f8eea6ad475ceb3b28cdd812e2a35c90a160777ef7fa33d89b1fe90dee");
+const MG_ATTN_GATE_F32_PIN: [u8; 48] = pin("7772aa34b229b1303ed17ae45b9be567213ca9ef7e0d400063ae2c8f15b36f275c8c92dec910034c13c418bbe8380aa4");
+const MG_SWIGLU_PIN: [u8; 48] = pin("b23792094283368d53bc34ff3304c972542677f35a07cce55685e656bf1252086f6781b5e5c31e867212dc03a7e22ed2");
 const MG_LOGIT_SOFTCAP_PIN: [u8; 48] = pin("7ea69c51749a76a545643c2de7d754ef9ae0e012fa28d812434c04d5139d3243a03467ee0b482fb03838b27ee82732be");
 const MG_COPY_PIN: [u8; 48] = pin("c89d29a6aff9331b8cf212c82d618f77f9e5fc96c54e01ca4e4bc72631d23721640572bcdd456980b587699f35bdffdb");
 const DG_EMBED_PIN: [u8; 48] = pin("1e409221e8733036deb5be173367fc6fb948f678596b0282fe2b5b0fb0b228375427aaf66d811cec6b0c2fbf9ab223a2");
@@ -44,15 +43,21 @@ const DG_ADD_PIN: [u8; 48] = pin("26840b4ede15629a6a4d4e06644fc142c0550167a5c3f9
 const DF_CONV_PIN: [u8; 48] = pin("ba586edf02547e9146d3e0b22e87361be18a1dda88ee61a8d8d974f9da98039ff6208e42ac7e7e96b1a5e383cf06930b");
 const DF_CAST_PIN: [u8; 48] = pin("5540fba62054fd1f16cd7fb8cc03d27d6f343749d32861dbf925220a96903fa8b2a03fdb884beb786b6f47c099735e6f");
 
-const MG_RMSNORM_FP8_PIN: [u8; 48] = pin("3b9e3e876aa66fb3f6fab17b5eeba0994c87e30fc29ed6a3d45e883e48d1e28c81c92bf7aa4138ab51f45a9c01ec21f2");
-const MG_ATTN_GATE_FP8_PIN: [u8; 48] = pin("4acd7d59ad15335e227c0e3d4634c9046f7933f48c4f8a467914b2cff22e4da152a5765d49557de757dd9f7d6b0c13fd");
-const MG_ATTN_GATE_F32_FP8_PIN: [u8; 48] = pin("8d441f24cbbb0ab3d415d0a1f85762a3f6d5a19334e0380b375079f29a7c38755a7bb9bd8b5699e156671aeef67724b4");
-const MG_SWIGLU_FP8_PIN: [u8; 48] = pin("1028d7836784ee416d3d3420fd6850c6796bf469260cad7eb47ab2d858ad5262c8b2bb24f883205006ccfce824f6389f");
+const MG_RMSNORM_FP8_PIN: [u8; 48] = pin("cac6fbae2758533c41a9ebc7c1fda5ea746023e332e656a5c4c4a581ab44adea1672a4141e579cefbc2d1239d71fd8f5");
+const MG_ATTN_GATE_FP8_PIN: [u8; 48] = pin("590eef9f57ab602c6bb1ab1b460fe382072b57afdef99dbd62022ef89f2ae9a98d10c822842d6512c49dff0153548877");
+const MG_ATTN_GATE_F32_FP8_PIN: [u8; 48] = pin("e6953ca8f16e77345a5d7b3d09d87de070aa4ed665906d4d29088e16f3df58f7bed08e31248d73fbe2693f778e8e3d53");
+const MG_SWIGLU_FP8_PIN: [u8; 48] = pin("b9ca755748ae0efcb10e7c7d7bf846ac619a2055c701ff287ccacd37b192aacf2ea9ebc74a9d676ffb7d2e99db90d963");
 
 const RMS_EPS_BITS: u32 = RMS_EPS.to_bits();
 const POST_NORM_EPS_BITS: u32 = POST_NORM_EPS.to_bits();
 const QK_SCALE_BITS: u32 = QK_SCALE.to_bits();
 const ATTN_SCALE_BITS: u32 = ATTN_SCALE.to_bits();
+/// Prompt queries are scaled so that a score is in units of 1/512 octave (`engine::direct_pages`):
+/// the model's score scale times `512 log2 e`. Unit-RMS queries and keys of 128 channels bound a
+/// score by 128 times this factor, 32,343 units: inside the 2^15 the fixed-reference weights need.
+// TODO(rusty-bends-overhaul): prove 128 * PF_SCORE_UNITS < 32768 from the unit-RMS norms.
+const PF_SCORE_UNITS: f32 = QK_SCALE * ATTN_SCALE * 512.0 * std::f32::consts::LOG2_E;
+const PF_SCORE_UNITS_BITS: u32 = PF_SCORE_UNITS.to_bits();
 const OUT_MULT_BITS: u32 = OUT_MULT.to_bits();
 const SOFTCAP_BITS: u32 = SOFTCAP.to_bits();
 
@@ -354,7 +359,7 @@ pub(super) fn softmax_sliding_rows() -> Program {
     signature!(
         "mg_softmax_gaudi2.o",
         MG_SOFTMAX_PIN,
-        space([512, 1, 1, 1, 1], [32, 1, 1, 1, 1]),
+        space([512, 1, 1, 1, 1], [ROW_BOX, 1, 1, 1, 1]),
         [ROWS, SLIDING_WINDOW, ATTN_SCALE_BITS, 0, SWA_RING],
         Input(F32) => [SWA_RING, 256, N_KV_HEADS],
         Input(I32) => [1],
@@ -366,7 +371,7 @@ pub(super) fn online_softmax_rows() -> Program {
     signature!(
         "mg_online_softmax_gaudi2.o",
         MG_ONLINE_SOFTMAX_PIN,
-        space([512, 1, 1, 1, 1], [32, 1, 1, 1, 1]),
+        space([512, 1, 1, 1, 1], [ROW_BOX, 1, 1, 1, 1]),
         [ROWS, ATTN_SCALE_BITS],
         Input(F32) => [KV_CHUNK, 256, N_KV_HEADS],
         Input(I32) => [1],
@@ -381,7 +386,7 @@ pub(super) fn online_accum_first_rows() -> Program {
     signature!(
         "mg_online_accum_gaudi2.o",
         MG_ONLINE_ACCUM_PIN,
-        space([512, 1, 1, 1, 1], [32, 1, 1, 1, 1]),
+        space([512, 1, 1, 1, 1], [ROW_BOX, 1, 1, 1, 1]),
         [256, 1],
         Input(Bf16) => [HEAD_DIM, 256, N_KV_HEADS],
         Input(Bf16) => [HEAD_DIM, 256, N_KV_HEADS],
@@ -397,7 +402,7 @@ pub(super) fn online_accum_merge_rows() -> Program {
     signature!(
         "mg_online_accum_gaudi2.o",
         MG_ONLINE_ACCUM_PIN,
-        space([512, 1, 1, 1, 1], [32, 1, 1, 1, 1]),
+        space([512, 1, 1, 1, 1], [ROW_BOX, 1, 1, 1, 1]),
         [256, 0],
         Input(Bf16) => [HEAD_DIM, 256, N_KV_HEADS],
         Input(Bf16) => [HEAD_DIM, 256, N_KV_HEADS],
@@ -525,7 +530,7 @@ pub(super) fn dg_softmax_rows() -> Program {
     signature!(
         "mg_softmax_gaudi2.o",
         MG_SOFTMAX_PIN,
-        space([512, 1, 1, 1, 1], [32, 1, 1, 1, 1]),
+        space([512, 1, 1, 1, 1], [ROW_BOX, 1, 1, 1, 1]),
         [ROWS, SLIDING_WINDOW, ATTN_SCALE_BITS, 1, SWA_RING],
         Input(F32) => [SWA_RING, 64, DG_KV_HEADS],
         Input(I32) => [1],
@@ -680,7 +685,7 @@ pub(super) fn pf_attn_prep_rope() -> Program {
         "mg_attn_prep_gaudi2.o",
         MG_ATTN_PREP_PIN,
         space([PREFILL_ROWS, 1, 1, 1, 1], [22, 1, 1, 1, 1]),
-        [PREFILL_ROWS, RMS_EPS_BITS, QK_SCALE_BITS, 1, SWA_RING],
+        [PREFILL_ROWS, RMS_EPS_BITS, PF_SCORE_UNITS_BITS, 1, SWA_RING],
         Input(Bf16) => [Q_DIM, PREFILL_ROWS],
         Input(Bf16) => [2 * KV_DIM, PREFILL_ROWS],
         Input(I32) => [1],
@@ -697,7 +702,7 @@ pub(super) fn pf_attn_prep_nope() -> Program {
         "mg_attn_prep_gaudi2.o",
         MG_ATTN_PREP_PIN,
         space([PREFILL_ROWS, 1, 1, 1, 1], [22, 1, 1, 1, 1]),
-        [PREFILL_ROWS, RMS_EPS_BITS, QK_SCALE_BITS, 0, 0],
+        [PREFILL_ROWS, RMS_EPS_BITS, PF_SCORE_UNITS_BITS, 0, 0],
         Input(Bf16) => [Q_DIM, PREFILL_ROWS],
         Input(Bf16) => [2 * KV_DIM, PREFILL_ROWS],
         Input(I32) => [1],
@@ -706,162 +711,6 @@ pub(super) fn pf_attn_prep_nope() -> Program {
         Output(Bf16) => [HEAD_DIM, PF_M_ATTN, N_KV_HEADS, PF_SUBS as u32],
         Output(Bf16) => [HEAD_DIM, KV_CHUNK, N_KV_HEADS, MAX_CHUNKS],
         Output(Bf16) => [HEAD_DIM, PV_CHUNK, N_KV_HEADS, MAX_V_CHUNKS],
-    )
-}
-
-pub(super) fn pf_softmax_sliding() -> Program {
-    signature!(
-        "mg_softmax_gaudi2.o",
-        MG_SOFTMAX_PIN,
-        space([2 * PF_SWA_M_ATTN, 1, 1, 1, 1], [86, 1, 1, 1, 1]),
-        [PF_SWA_SUB, SLIDING_WINDOW, ATTN_SCALE_BITS, 0, SWA_RING],
-        Input(F32) => [SWA_RING, PF_SWA_M_ATTN, N_KV_HEADS],
-        Input(I32) => [1],
-        Output(Bf16) => [SWA_RING, PF_SWA_M_ATTN, N_KV_HEADS],
-    )
-}
-
-pub(super) fn short_stage() -> Program {
-    signature!(
-        "mg_short_stage_gaudi2.o",
-        MG_SHORT_STAGE_PIN,
-        space([160, 1, 1, 1, 1], [7, 1, 1, 1, 1]),
-        [],
-        Input(Bf16) => [HEAD_DIM, KV_CHUNK, N_KV_HEADS],
-        Input(Bf16) => [HEAD_DIM, PV_CHUNK, N_KV_HEADS],
-        Output(Bf16) => [HEAD_DIM, SWA_RING, N_KV_HEADS],
-        Output(Bf16) => [HEAD_DIM, SWA_RING, N_KV_HEADS],
-    )
-}
-
-pub(super) fn pf_softmax_short_full() -> Program {
-    signature!(
-        "mg_softmax_gaudi2.o",
-        MG_SOFTMAX_PIN,
-        space([2 * PF_M_ATTN, 1, 1, 1, 1], [86, 1, 1, 1, 1]),
-        [PF_SUB, 0, ATTN_SCALE_BITS, 0, 0],
-        Input(F32) => [SWA_RING, PF_M_ATTN, N_KV_HEADS],
-        Input(I32) => [1],
-        Output(Bf16) => [SWA_RING, PF_M_ATTN, N_KV_HEADS],
-    )
-}
-
-pub(super) fn pf_swa_attn_gate() -> Program {
-    signature!(
-        "mg_attn_gate_gaudi2.o",
-        MG_ATTN_GATE_PIN,
-        space([32, PF_SWA_SUB, 1, 1, 1], [32, 3, 1, 1, 1]),
-        [PF_SWA_SUB],
-        Input(Bf16) => [HEAD_DIM, PF_SWA_M_ATTN, N_KV_HEADS],
-        Input(Bf16) => [Q_DIM, PF_SWA_SUB],
-        Output(Bf16) => [Q_DIM, PF_SWA_SUB],
-    )
-}
-
-macro_rules! pf_online_softmax_4k_prog {
-    ($off:expr) => {
-        signature!(
-            "mg_online_softmax_4k_gaudi2.o",
-            MG_ONLINE_SOFTMAX_4K_PIN,
-            space([PF_M_ATTN, 1, 1, 1, 1], [43, 1, 1, 1, 1]),
-            [PF_SUB, ATTN_SCALE_BITS, $off],
-            Input(Bf16) => [4096, PF_M_ATTN],
-            Input(I32) => [1],
-            Input(I32) => [64],
-            Output(Bf16) => [4096, PF_M_ATTN],
-            Output(F32) => [HEAD_DIM, PF_M_ATTN],
-        )
-    };
-}
-
-pub(super) fn pf_online_accum_4k_first() -> Program {
-    signature!(
-        "mg_online_accum_4k_gaudi2.o",
-        MG_ONLINE_ACCUM_4K_PIN,
-        space([2 * PF_M_ATTN, 1, 1, 1, 1], [86, 1, 1, 1, 1]),
-        [PF_M_ATTN, 1],
-        Input(Bf16) => [HEAD_DIM, PF_M_ATTN],
-        Input(Bf16) => [HEAD_DIM, PF_M_ATTN],
-        Input(F32) => [HEAD_DIM, PF_M_ATTN, N_KV_HEADS],
-        Input(F32) => [HEAD_DIM, PF_M_ATTN, N_KV_HEADS],
-        Input(F32) => [HEAD_DIM, PF_M_ATTN, N_KV_HEADS],
-        Output(F32) => [HEAD_DIM, PF_M_ATTN, N_KV_HEADS],
-        Output(F32) => [HEAD_DIM, PF_M_ATTN, N_KV_HEADS],
-    )
-}
-
-pub(super) fn pf_online_accum_4k_merge() -> Program {
-    signature!(
-        "mg_online_accum_4k_gaudi2.o",
-        MG_ONLINE_ACCUM_4K_PIN,
-        space([2 * PF_M_ATTN, 1, 1, 1, 1], [86, 1, 1, 1, 1]),
-        [PF_M_ATTN, 0],
-        Input(Bf16) => [HEAD_DIM, PF_M_ATTN],
-        Input(Bf16) => [HEAD_DIM, PF_M_ATTN],
-        Input(F32) => [HEAD_DIM, PF_M_ATTN, N_KV_HEADS],
-        Input(F32) => [HEAD_DIM, PF_M_ATTN, N_KV_HEADS],
-        Input(F32) => [HEAD_DIM, PF_M_ATTN, N_KV_HEADS],
-        Output(F32) => [HEAD_DIM, PF_M_ATTN, N_KV_HEADS],
-        Output(F32) => [HEAD_DIM, PF_M_ATTN, N_KV_HEADS],
-    )
-}
-
-pub(super) fn pf_online_softmax() -> Program {
-    signature!(
-        "mg_online_softmax_gaudi2.o",
-        MG_ONLINE_SOFTMAX_PIN,
-        space([2 * PF_M_ATTN, 1, 1, 1, 1], [86, 1, 1, 1, 1]),
-        [PF_SUB, ATTN_SCALE_BITS],
-        Input(F32) => [KV_CHUNK, PF_M_ATTN, N_KV_HEADS],
-        Input(I32) => [1],
-        Input(I32) => [64],
-        Output(Bf16) => [PV_CHUNK, PF_M_ATTN, N_KV_HEADS],
-        Output(Bf16) => [PV_CHUNK, PF_M_ATTN, N_KV_HEADS],
-        Output(F32) => [HEAD_DIM, PF_M_ATTN, N_KV_HEADS],
-    )
-}
-
-pub(super) fn pf_online_accum_first() -> Program {
-    signature!(
-        "mg_online_accum_gaudi2.o",
-        MG_ONLINE_ACCUM_PIN,
-        space([2 * PF_M_ATTN, 1, 1, 1, 1], [86, 1, 1, 1, 1]),
-        [PF_M_ATTN, 1],
-        Input(Bf16) => [HEAD_DIM, PF_M_ATTN, N_KV_HEADS],
-        Input(Bf16) => [HEAD_DIM, PF_M_ATTN, N_KV_HEADS],
-        Input(F32) => [HEAD_DIM, PF_M_ATTN, N_KV_HEADS],
-        Input(F32) => [HEAD_DIM, PF_M_ATTN, N_KV_HEADS],
-        Input(F32) => [HEAD_DIM, PF_M_ATTN, N_KV_HEADS],
-        Output(F32) => [HEAD_DIM, PF_M_ATTN, N_KV_HEADS],
-        Output(F32) => [HEAD_DIM, PF_M_ATTN, N_KV_HEADS],
-    )
-}
-
-pub(super) fn pf_online_accum_merge() -> Program {
-    signature!(
-        "mg_online_accum_gaudi2.o",
-        MG_ONLINE_ACCUM_PIN,
-        space([2 * PF_M_ATTN, 1, 1, 1, 1], [86, 1, 1, 1, 1]),
-        [PF_M_ATTN, 0],
-        Input(Bf16) => [HEAD_DIM, PF_M_ATTN, N_KV_HEADS],
-        Input(Bf16) => [HEAD_DIM, PF_M_ATTN, N_KV_HEADS],
-        Input(F32) => [HEAD_DIM, PF_M_ATTN, N_KV_HEADS],
-        Input(F32) => [HEAD_DIM, PF_M_ATTN, N_KV_HEADS],
-        Input(F32) => [HEAD_DIM, PF_M_ATTN, N_KV_HEADS],
-        Output(F32) => [HEAD_DIM, PF_M_ATTN, N_KV_HEADS],
-        Output(F32) => [HEAD_DIM, PF_M_ATTN, N_KV_HEADS],
-    )
-}
-
-pub(super) fn pf_attn_gate() -> Program {
-    signature!(
-        "mg_attn_gate_gaudi2.o",
-        MG_ATTN_GATE_PIN,
-        space([32, PF_SUB, 1, 1, 1], [32, 3, 1, 1, 1]),
-        [PF_SUB],
-        Input(Bf16) => [HEAD_DIM, PF_M_ATTN, N_KV_HEADS],
-        Input(Bf16) => [Q_DIM, PF_SUB],
-        Output(Bf16) => [Q_DIM, PF_SUB],
     )
 }
 
@@ -994,8 +843,6 @@ pub(super) struct Fp8Slots {
     pub(super) swiglu_rows: Slot,
     pub(super) pf_norm_in: Slot,
     pub(super) pf_norm_mlp: Slot,
-    pub(super) pf_swa_attn_gate: Slot,
-    pub(super) pf_attn_gate: Slot,
     pub(super) pf_attn_gate_f32: Slot,
     pub(super) pf_swiglu: Slot,
 }
@@ -1018,11 +865,6 @@ impl Fp8Slots {
             swiglu_rows: texts.load(swiglu_fp8_prog!(ROWS, INTER / 256, 1), dir)?,
             pf_norm_in: texts.load(rmsnorm_fp8_prog!(PREFILL_ROWS, PREFILL_ROWS, 22, sidx::ATTN_IN), dir)?,
             pf_norm_mlp: texts.load(rmsnorm_fp8_prog!(PREFILL_ROWS, PREFILL_ROWS, 22, sidx::MLP_IN), dir)?,
-            pf_swa_attn_gate: texts.load(
-                attn_gate_fp8_prog!(AG8, MG_ATTN_GATE_FP8_PIN, Bf16, PF_SWA_M_ATTN, PF_SWA_SUB, 16, 3),
-                dir,
-            )?,
-            pf_attn_gate: texts.load(attn_gate_fp8_prog!(AG8, MG_ATTN_GATE_FP8_PIN, Bf16, PF_M_ATTN, PF_SUB, 16, 3), dir)?,
             pf_attn_gate_f32: texts.load(
                 attn_gate_fp8_prog!(AG8_F32, MG_ATTN_GATE_F32_FP8_PIN, F32, PF_M_ATTN, PF_SUB, 16, 3),
                 dir,
@@ -1078,9 +920,6 @@ pub(super) struct Slots {
     // High-M prefill + on-device argmax programs.
     #[allow(dead_code)]
     pub(super) swa_stage: Slot,
-    pub(super) short_stage: Slot,
-    pub(super) pf_softmax_short_full: Slot,
-    pub(super) pf_swa_attn_gate: Slot,
     pub(super) argmax_rows: Slot,
     pub(super) pf_embed: Slot,
     pub(super) pf_rmsnorm: Slot,
@@ -1088,17 +927,6 @@ pub(super) struct Slots {
     pub(super) pf_post_norm_add: Slot,
     pub(super) pf_attn_prep_rope: Slot,
     pub(super) pf_attn_prep_nope: Slot,
-    pub(super) pf_softmax_sliding: Slot,
-    #[allow(dead_code)]
-    pub(super) pf_online_softmax: Slot,
-    pub(super) pf_online_softmax_4k: [Slot; 4],
-    pub(super) pf_online_accum_4k_first: Slot,
-    pub(super) pf_online_accum_4k_merge: Slot,
-    #[allow(dead_code)]
-    pub(super) pf_online_accum_first: Slot,
-    #[allow(dead_code)]
-    pub(super) pf_online_accum_merge: Slot,
-    pub(super) pf_attn_gate: Slot,
     pub(super) pf_attn_gate_f32: Slot,
     pub(super) pf_swiglu: Slot,
     pub(super) pf_copy: Slot,
@@ -1151,9 +979,6 @@ impl Slots {
             dg_conv_out: texts.load(dg_conv_out(), dir)?,
             dg_cast: texts.load(dg_cast_rows(), dir)?,
             swa_stage: texts.load(swa_stage(), dir)?,
-            short_stage: texts.load(short_stage(), dir)?,
-            pf_softmax_short_full: texts.load(pf_softmax_short_full(), dir)?,
-            pf_swa_attn_gate: texts.load(pf_swa_attn_gate(), dir)?,
             argmax_rows: texts.load(argmax_rows(), dir)?,
             pf_embed: texts.load(pf_embed(), dir)?,
             pf_rmsnorm: texts.load(pf_rmsnorm(), dir)?,
@@ -1161,19 +986,6 @@ impl Slots {
             pf_post_norm_add: texts.load(pf_post_norm_add(), dir)?,
             pf_attn_prep_rope: texts.load(pf_attn_prep_rope(), dir)?,
             pf_attn_prep_nope: texts.load(pf_attn_prep_nope(), dir)?,
-            pf_softmax_sliding: texts.load(pf_softmax_sliding(), dir)?,
-            pf_online_softmax: texts.load(pf_online_softmax(), dir)?,
-            pf_online_softmax_4k: [
-                texts.load(pf_online_softmax_4k_prog!(0), dir)?,
-                texts.load(pf_online_softmax_4k_prog!(4096), dir)?,
-                texts.load(pf_online_softmax_4k_prog!(8192), dir)?,
-                texts.load(pf_online_softmax_4k_prog!(12288), dir)?,
-            ],
-            pf_online_accum_4k_first: texts.load(pf_online_accum_4k_first(), dir)?,
-            pf_online_accum_4k_merge: texts.load(pf_online_accum_4k_merge(), dir)?,
-            pf_online_accum_first: texts.load(pf_online_accum_first(), dir)?,
-            pf_online_accum_merge: texts.load(pf_online_accum_merge(), dir)?,
-            pf_attn_gate: texts.load(pf_attn_gate(), dir)?,
             pf_attn_gate_f32: texts.load(pf_attn_gate_f32(), dir)?,
             pf_swiglu: texts.load(pf_swiglu(), dir)?,
             pf_copy: texts.load(pf_copy(), dir)?,
@@ -1181,5 +993,16 @@ impl Slots {
             pf_dg_ctx_prep: texts.load(pf_dg_ctx_prep(), dir)?,
             fp8: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ROW_BOX;
+
+    #[test]
+    fn a_512_row_attention_kernel_has_one_box_for_every_core() {
+        assert_eq!(512u32.div_ceil(ROW_BOX), 24);
+        assert!(ROW_BOX * 23 < 512 && 512 <= ROW_BOX * 24);
     }
 }
