@@ -743,17 +743,8 @@ impl G4Vision {
     /// The soft tokens of the last request's images (`tokens x out` BF16, in prompt order), read
     /// back from HBM.
     pub fn read_features(&self, dev: &HpuDevice) -> Result<Vec<u8>, String> {
-        if self.last.is_empty() {
-            return Err("no image request has run on this engine".into());
-        }
-        let row = self.geo.d.out * 2;
-        let mut out = Vec::new();
-        for &(col, tokens) in &self.last {
-            let mut b = vec![0u8; (tokens * row) as usize];
-            dev.copy_d2h_sync(self.feat + col * row, &mut b)
-                .map_err(|e| format!("read image features: {e}"))?;
-            out.extend_from_slice(&b);
-        }
-        Ok(out)
+        crate::engine::graph_shared::read_features(
+            dev, self.feat, self.geo.d.out * 2, &self.last, "image",
+        )
     }
 }

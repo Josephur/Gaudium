@@ -88,3 +88,88 @@ pub(super) fn context_inputs(
     append(&mut gb, &hs, cursor, depth, nofix, rc, rs);
     gb
 }
+
+/// Reuse a full prefill tile when it fits. Only a cache miss builds the
+/// architecture-specific projection graph. Alternate tile buffers override
+/// addresses in the launch bindings without changing the resident pool.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn launch(
+    family: &str,
+    dev: &HpuDevice,
+    cache: &RecipeCache,
+    driver_version: &str,
+    recipes: &mut HashMap<u64, CompiledRecipe>,
+    pool: &BTreeMap<String, u64>,
+    over: Option<&BTreeMap<String, u64>>,
+    tile_len: u64,
+    build: impl FnOnce(u64) -> GraphBuilder,
+) -> Result<(), String> {
+    let recipe = match recipes.entry(tile_len) {
+        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+        std::collections::hash_map::Entry::Vacant(e) => {
+            let mut recipe = build(tile_len)
+                .compile(Arc::clone(dev.api()), cache, driver_version)
+                .map_err(|e| format!("compile {family} ctx T={tile_len}: {e}"))?;
+            recipe
+                .bind_shared_workspace(dev)
+                .map_err(|e| format!("bind {family} ctx T={tile_len} ws: {e}"))?;
+            e.insert(recipe)
+        }
+    };
+    let mut exact = select_exact_bindings(recipe, pool)?;
+    for (name, &addr) in over.into_iter().flatten() {
+        if let Some(a) = exact.get_mut(name) {
+            *a = addr;
+        }
+    }
+    recipe
+        .launch_checked(dev, &exact)
+        .map_err(|e| format!("launch {family} ctx T={tile_len}: {e}"))
+}
+
+pub(super) fn set_floor(
+    family: &str,
+    dev: &HpuDevice,
+    stage: &mut PinnedBuf,
+    pool: &BTreeMap<String, u64>,
+    current: &mut i32,
+    floor: u64,
+) -> Result<(), String> {
+    let value = super::dspine::floor_word(floor)?;
+    if *current != value {
+        let &addr = pool
+            .get("df_nofix")
+            .ok_or_else(|| format!("{family}: no context bound tensor"))?;
+        super::dspine::upload_floor(dev, stage, addr, value)?;
+        *current = value;
+    }
+    Ok(())
+}
+
+impl super::dspine::DSpineLane {
+    // TODO(rusty-bends-overhaul): exchanging a lane twice restores both
+    // address maps and context bounds, leaving shared weights unchanged.
+    pub(super) fn exchange(&mut self, pool: &mut BTreeMap<String, u64>, floor: &mut i32) {
+        for (name, addr) in &mut self.pool {
+            if let Some(a) = pool.get_mut(name) {
+                std::mem::swap(a, addr);
+            }
+        }
+        std::mem::swap(floor, &mut self.ctx_floor);
+    }
+}
+
+#[test]
+fn exchange_moves_the_context_bound_with_the_lane() {
+    let mut lane = super::dspine::DSpineLane {
+        pool: BTreeMap::from([("D0_kcache".into(), 128)]),
+        ctx_floor: 17,
+    };
+    let mut pool = BTreeMap::from([("D0_kcache".into(), 256), ("weight".into(), 512)]);
+    let mut floor = 3;
+    lane.exchange(&mut pool, &mut floor);
+    assert_eq!((pool["D0_kcache"], floor, pool["weight"]), (128, 17, 512));
+    lane.exchange(&mut pool, &mut floor);
+    assert_eq!((pool["D0_kcache"], floor, pool["weight"]), (256, 3, 512));
+    assert_eq!((lane.pool["D0_kcache"], lane.ctx_floor), (128, 17));
+}

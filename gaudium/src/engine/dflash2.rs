@@ -1487,23 +1487,10 @@ impl DFlash2 {
         } else {
             tile_len
         };
-        if !self.ctx_recipes.contains_key(&tile_len) {
-            let mut r = build_ctx_graph(spec, &self.cfg, tile_len, lmax, elf_hashes)
-                .compile(Arc::clone(dev.api()), cache, driver_version)
-                .map_err(|e| format!("compile dflash2 ctx T={tile_len}: {e}"))?;
-            r.bind_shared_workspace(dev)
-                .map_err(|e| format!("bind dflash2 ctx T={tile_len} ws: {e}"))?;
-            self.ctx_recipes.insert(tile_len, r);
-        }
-        let r = &self.ctx_recipes[&tile_len];
-        let mut exact = select_exact_bindings(r, &self.pool)?;
-        for (name, &addr) in over.into_iter().flatten() {
-            if let Some(a) = exact.get_mut(name) {
-                *a = addr;
-            }
-        }
-        r.launch_checked(dev, &exact)
-            .map_err(|e| format!("launch dflash2 ctx T={tile_len}: {e}"))
+        super::draft_context::launch(
+            "dflash2", dev, cache, driver_version, &mut self.ctx_recipes, &self.pool,
+            over, tile_len, |t| build_ctx_graph(spec, &self.cfg, t, lmax, elf_hashes),
+        )
     }
 
     /// Sets the first position whose context ring row is valid for the request that follows
@@ -1519,17 +1506,9 @@ impl DFlash2 {
         if self.cfg.ring == 0 {
             return Ok(());
         }
-        let v = super::dspine::floor_word(floor)?;
-        if self.ctx_floor == v {
-            return Ok(());
-        }
-        let &addr = self
-            .pool
-            .get("df_nofix")
-            .ok_or("dflash2: no context bound tensor")?;
-        super::dspine::upload_floor(dev, stage_io, addr, v)?;
-        self.ctx_floor = v;
-        Ok(())
+        super::draft_context::set_floor(
+            "dflash2", dev, stage_io, &self.pool, &mut self.ctx_floor, floor,
+        )
     }
 
     /// [lanes] Names of the pool entries a lane owns: its context caches and context bound.
@@ -1553,12 +1532,7 @@ impl DFlash2 {
     /// (the active lane's values go into `lane`, `lane`'s become the drafter's).
     pub fn swap_lane(&mut self, lane: &mut super::dspine::DSpineLane) {
         self.lanes_on = true;
-        for (name, addr) in lane.pool.iter_mut() {
-            if let Some(a) = self.pool.get_mut(name) {
-                std::mem::swap(a, addr);
-            }
-        }
-        std::mem::swap(&mut self.ctx_floor, &mut lane.ctx_floor);
+        lane.exchange(&mut self.pool, &mut self.ctx_floor);
     }
 
     /// [lanes] Saves the currently active lane's owned pool entries and cached context bound into

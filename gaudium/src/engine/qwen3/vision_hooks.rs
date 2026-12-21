@@ -24,14 +24,7 @@ use crate::vision::mrope::layout_prompt;
 use crate::vision::vit::{VisionTower, ROPE_ROW_MARGIN};
 use crate::vision::{PreparedImage, PromptLayout, VisionReport, VisionSpec};
 
-/// Request-scoped vision state of the engine.
-#[derive(Default)]
-pub(super) struct VisionRequestState {
-    /// Images of the next `generate` call (taken by it).
-    pending: Vec<PreparedImage>,
-    last_report: Option<VisionReport>,
-    last_layout: Option<PromptLayout>,
-}
+pub(super) use crate::engine::graph_shared::VisionRequestState;
 
 impl Qwen3Config {
     /// Patches of the largest image the vision tower is planned for: the explicit cap raised to
@@ -49,27 +42,7 @@ pub(super) fn plan_vision(
     spec: &ModelSpec,
     cfg: &Qwen3Config,
 ) -> Result<Option<VisionTower>, String> {
-    let max_patches = cfg.vision_plan_patches();
-    if max_patches == 0 {
-        return Ok(None);
-    }
-    if !spec.has_vision {
-        return Err(
-            "image input was requested but this checkpoint has no vision tower (config.json has no vision_config)".into(),
-        );
-    }
-    let mut vs = VisionSpec::from_model_dir(&cfg.model_dir)?;
-    vs.gelu_bf16 = cfg.vision_gelu_bf16;
-    VisionTower::plan_with_device(
-        vs,
-        spec.hidden,
-        max_patches,
-        cfg.vision_max_tokens,
-        &cfg.vision_precompile,
-        cfg.vision_device,
-        cfg.vision_host_budget_bytes,
-    )
-    .map(Some)
+    crate::engine::graph_shared::plan_vision(spec, cfg, || Ok(()))
 }
 
 impl Qwen3Engine {
@@ -93,17 +66,7 @@ impl Qwen3Engine {
                 "this engine was loaded without image input (vision_max_patches = 0)".into(),
             );
         };
-        for (k, img) in images.iter().enumerate() {
-            if img.n_patches() as u64 > tower.max_patches() {
-                return Err(format!(
-                    "image {k} has {} patches; the vision tower was planned for {} (--vision-max-patches)",
-                    img.n_patches(),
-                    tower.max_patches()
-                ));
-            }
-        }
-        self.vision_req.pending = images;
-        Ok(())
+        self.vision_req.set_images(tower, images)
     }
 
     /// Vision timings of the last request (`None` if it had no images).
@@ -125,10 +88,7 @@ impl Qwen3Engine {
     /// Reads the image embeddings of the last image request (`tokens x HID` BF16, rows in prompt
     /// order; from host RAM in host-vision mode, else D2H from HBM).
     pub fn read_vision_embeddings(&self) -> Result<Vec<u8>, String> {
-        let (Some(tower), Some(layout)) = (self.vision.as_ref(), self.last_prompt_layout()) else {
-            return Err("no image request has run on this engine".into());
-        };
-        tower.read_embeddings(&self.dev, layout.image_tokens())
+        self.vision_req.read_embeddings(&self.dev, self.vision.as_ref())
     }
 
     /// Releases per-request host vision embedding buffers after a request finishes.
