@@ -11,6 +11,13 @@ license = "MIT"
 # `default = ["rusty-bends"]` during the verification overhaul).
 default = []
 rusty-bends = ["dep:rusty-bends-build"]
+# Temporary disabled-by-default experiment: bounded adaptive host-side suffix
+# lookup for 4K single-lane Direct DFlash2 (workstream 5).
+q4-direct-lookup = []
+# Adaptive single-stream Direct DFlash2. The batched executor is unchanged.
+q4-direct-single = ["q4-direct-lookup"]
+# Skip padded MoE assignments in single-stream 64-row GDN commit panels.
+q4-direct-t64-trim = []
 
 [dependencies]
 # Pure Rust runtime dependencies only — NEVER add Bend 2 or rusty-bends-build here!

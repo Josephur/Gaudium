@@ -29,9 +29,21 @@ void main(tensor yb, tensor pos, tensor w, tensor add, tensor out, int K)
 {
     const int5 off = get_index_space_offset(), sz = get_index_space_size();
     const int NC = get_dim_size(out, 0) / 128;
+#ifdef PAD_ZERO
+    // Zero skipped padded rows so stale scratch bytes (e.g. reused i32 -1 = BF16 NaN)
+    // cannot escape into downstream residuals and DFlash2 context KV caches.
+    const bfloat128 zb = 0;
+#endif
     for (int t = off[0]; t < off[0] + sz[0]; ++t) {
         for (int k = 0; k < K; ++k) PK[k] = LDI2(pos, k, t);
+#ifdef PAD_ZERO
+        if (PK[0] < 0) {
+            for (int c = 0; c < NC; ++c) v_bf16_st_tnsr(((int5){128 * c, t, 0, 0, 0}), out, zb);
+            continue;
+        }
+#else
         if (PK[0] < 0) continue;
+#endif
         const float64 wr = MOVDG_F(v_f32_ld_tnsr_b(((int5){0, t, 0, 0, 0}), w), 0, 0, 0, 0);   // lanes 0..K-1 of dual group 0, in all four
         for (int c = 0; c < NC; ++c) {
             const float128 a0 = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(((int5){128 * c, t, 0, 0, 0}), add));

@@ -1,5 +1,7 @@
 # Sampled DFlash2 on the Direct Qwen4 server
 
+See the [one-stream 0.0.3 comparison](single-stream.md) for the integrated greedy Direct benchmark. The sampled results below use a different baseline.
+
 The Qwen4-35B-A3B worker now uses the same target sampler for each
 committed row of a DFlash2 block as for a one-row request. Across 100
 matched requests, median paired decode throughput improved
@@ -94,3 +96,6 @@ cases and two penalty controls. All 1,464 verified output positions
 matched their one-row references. The checks covered 1,235 routing
 samples, 556 Radar maps, 8,960 probe values, 502 previews and
 cancellation recovery. Server teardown left the reset counter unchanged.
+
+[Exact top-64 selection and full-row fallback](top64.md) covers the optional
+paired kernel objects and their separate sampling measurements.

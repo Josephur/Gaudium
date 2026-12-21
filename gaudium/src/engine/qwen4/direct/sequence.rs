@@ -202,8 +202,14 @@ const MAX_CHUNKS: u32 = 256;
 
 // TODO(rusty-bends-overhaul): Each point covers 1024 disjoint block scores.
 // A final partial box is trimmed to the grid. At most 24 boxes are dispatched.
-fn score_space(chunks: u32) -> IndexSpace {
-    super::replay::score_space(chunks, 1)
+fn score_space(chunks: u32, rows: u32) -> IndexSpace {
+    let height = rows.div_ceil(16);
+    let columns = 24 / rows.div_ceil(height);
+    IndexSpace {
+        grid: [chunks, rows, 1, 1, 1],
+        box_size: [chunks.div_ceil(columns), height, 1, 1, 1],
+        ..ONE
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -217,7 +223,7 @@ enum Attention {
 
 // TODO(rusty-bends-overhaul): Only the caches, position tables, masks and
 // indexer grow. The query is compact even when many KV chunks are visible.
-fn validate_attention(
+fn validate_attention<const R: u32>(
     op: Attention,
     args: &[Tensor],
     scalars: &[u32],
@@ -235,9 +241,14 @@ fn validate_attention(
     if !(1..=MAX_CHUNKS).contains(&chunks) {
         return Err(PacketError::Job);
     }
-    let pinned = contract(guid).ok_or(PacketError::Job)?;
+    let pinned = if super::wide_prompt::is_wide_rows(u64::from(R)) {
+        super::replay::wide_prompt_kernel(guid, u64::from(R))
+    } else {
+        super::replay::contract(guid, R.into())
+    }
+    .ok_or(PacketError::Job)?;
     let grid = if matches!(op, Score) {
-        score_space(chunks)
+        score_space(chunks, R)
     } else {
         pinned.space
     };
@@ -248,15 +259,16 @@ fn validate_attention(
     let blocks = chunks * BLOCKS;
     let rope = &[128, ctx][..];
     let cache = &[256, CHUNK, 2 * chunks][..];
-    let query = &[256, 8, 2][..];
-    let bitmap = &[64, blocks.div_ceil(2048), 1][..];
-    let gathered = &[256, 2176, 2][..];
+    let query = &[256, 8 * R, 2][..];
+    let expanded = &[256, 8, 2 * R][..];
+    let bitmap = &[64, blocks.div_ceil(2048), R][..];
+    let gathered = &[256, 2176, 2 * R][..];
     let check = |dims: &[&[u32]]| super::abi::check_views(args, pinned.spec.operands, dims);
     match op {
         Prep => check(&[
-            &[8192, 1],
-            &[512, 1],
-            &[512, 1],
+            &[8192, R],
+            &[512, R],
+            &[512, R],
             &[256],
             &[256],
             rope,
@@ -267,46 +279,73 @@ fn validate_attention(
             cache,
         ]),
         Index => check(&[
-            &[640, 1],
+            &[640, R],
             &[128],
             &[128],
             rope,
             rope,
             &[1],
-            &[128, 4],
+            &[128, 4 * R],
             &[128, ctx],
             &[128, blocks],
         ]),
-        Score => check(&[&[blocks, 4], &[1], &[1], &[blocks, 1]]),
+        Score => check(&[&[blocks, 4 * R], &[1], &[1], &[blocks, R]]),
         Select => check(&[
-            &[blocks, 1],
+            &[blocks, R],
             &[1],
             &[1],
-            &[64, ctx.div_ceil(2048), 1],
+            &[64, ctx.div_ceil(2048), R],
             bitmap,
         ]),
-        Gather => check(&[query, cache, cache, bitmap, &[1], query, gathered, gathered]),
+        Gather => check(&[
+            query,
+            cache,
+            cache,
+            bitmap,
+            &[1],
+            expanded,
+            gathered,
+            gathered,
+        ]),
     }
 }
 
 /// Bind the pinned single-row kernels to all 4K KV chunks in a lane.
 pub(super) fn contract_ctx(guid: &str, lmax: u64) -> Option<Program> {
+    extend::<1>(guid, lmax, contract(guid)?)
+}
+
+/// Use the existing pinned replay kernels on a longer KV allocation.
+pub(super) fn replay_ctx(guid: &str, rows: u64, lmax: u64) -> Option<Program> {
+    let p = super::replay::contract(guid, rows)?;
+    match rows {
+        1 => extend::<1>(guid, lmax, p),
+        2 => extend::<2>(guid, lmax, p),
+        4 => extend::<4>(guid, lmax, p),
+        8 => extend::<8>(guid, lmax, p),
+        16 => extend::<16>(guid, lmax, p),
+        32 => extend::<32>(guid, lmax, p),
+        64 => extend::<64>(guid, lmax, p),
+        _ => None,
+    }
+}
+
+pub(super) fn extend<const R: u32>(guid: &str, lmax: u64, mut p: Program) -> Option<Program> {
     let chunks = u32::try_from(lmax / u64::from(CHUNK)).ok()?;
     if !(1..=MAX_CHUNKS).contains(&chunks) || !lmax.is_multiple_of(u64::from(CHUNK)) {
         return None;
     }
-    let mut p = contract(guid)?;
     if chunks > 1 {
         use Attention::*;
         p.spec.validate = match guid {
-            "gaudium_attn_prep" => |a, s, g| validate_attention(Prep, a, s, g),
-            "gaudium_qsa_prep" => |a, s, g| validate_attention(Index, a, s, g),
+            "gaudium_attn_prep" => |a, s, g| validate_attention::<R>(Prep, a, s, g),
+            "gaudium_qsa_prep" => |a, s, g| validate_attention::<R>(Index, a, s, g),
             "gaudium_qsa_score" => {
-                p.space = score_space(chunks);
-                |a, s, g| validate_attention(Score, a, s, g)
+                p.space = score_space(chunks, R);
+                |a, s, g| validate_attention::<R>(Score, a, s, g)
             }
-            "gaudium_qsa_select" => |a, s, g| validate_attention(Select, a, s, g),
-            "gaudium_qsa_gather" => |a, s, g| validate_attention(Gather, a, s, g),
+            "gaudium_qsa_select" => |a, s, g| validate_attention::<R>(Select, a, s, g),
+            "gaudium_qsa_gather" => |a, s, g| validate_attention::<R>(Gather, a, s, g),
             _ => return Some(p),
         };
     }

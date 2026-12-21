@@ -1203,6 +1203,10 @@ fn print_usage() {
          \x20                       prompt tile with its own first score product. Default on:\n\
          \x20                       the previous program of the tile computes it while its last\n\
          \x20                       softmax runs (token-identical).\n\
+         \x20 GAUDIUM_Q4_DIRECT_PREFILL_COMMIT  Set to 1 for Qwen4 Direct DFlash2 only.\n\
+         \x20                       Commit the FP32 state through the final real row of each\n\
+         \x20                       32- or 64-row prompt tile. Shorter tiles and speculative\n\
+         \x20                       steps keep replay. The default is 0.\n\
          \n\
          Gemma 4 environment variables:\n\
          \x20 GAUDIUM_G4_NORM       Layer RMS-norm node: row | tile | vendor (default: row; FP8 and\n\
@@ -1335,7 +1339,15 @@ fn print_usage() {
          \x20                       Both require --model <dir>, --kernels <dir> and --h6 <file>.\n\
          \x20                       Use --lanes <n> for concurrency, --prompts <file> for JSONL\n\
          \x20                       requests and --out <file> for JSONL results. Qwen4 also\n\
-         \x20                       accepts --input and --output as aliases.\n\
+         \x20                       accepts --input and --output as aliases. With --lanes 1, Qwen4\n\
+         \x20                       processes up to 64 prompt tokens per step, then one token\n\
+         \x20                       per decode step. Larger lane counts advance independently.\n\
+         \x20                       On Qwen4 with --lanes 1, add --q4-prompt-128 to process\n\
+         \x20                       128 real prompt rows at a time, or --q4-prompt-256 for\n\
+         \x20                       256 real prompt rows at a time (up to 49,152 context).\n\
+         \x20                       Requires the matching pinned direct_rows_group128_gaudi2.o or\n\
+         \x20                       direct_rows_group256_gaudi2.o kernel and a larger workspace.\n\
+         \x20                       Short tails use the regular panels. Off by default.\n\
          \x20 --mg-direct-batch     Run standalone Muse Glimmer Direct-SCAL batched generation\n\
          \x20                       with --model <dir> and --h6 <file>. Supply --prompts-jsonl\n\
          \x20                       <file> or --prompt-ids-file <file>. With a token ID file,\n\
@@ -6205,6 +6217,20 @@ fn main() {
     // Reject any other front option before staging a Wave image or controls.
     let direct_front = args.len() + direct_tap_args == original_count;
     let mode = args.get(1).map(String::as_str);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if matches!(mode, Some("--serve" | "--generate")) {
+        match gaudium::engine::qwen4::direct::prefill_commit_env() {
+            Ok(false) => {}
+            Ok(true) if args.iter().any(|a| a == "--q4-direct")
+                && args.iter().any(|a| a == "--draft-model") => {}
+            other => {
+                let why = other.err().unwrap_or_else(||
+                    "GAUDIUM_Q4_DIRECT_PREFILL_COMMIT=1 requires Qwen4 Direct DFlash2".into());
+                eprintln!("FAIL: {why}");
+                process::exit(2);
+            }
+        }
+    }
     // Only an explicitly routed service owns Wave controls as well. Its
     // Direct workers have an independent environment and fresh loader.
     let routed = mode == Some("--serve")

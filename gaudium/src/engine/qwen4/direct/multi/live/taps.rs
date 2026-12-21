@@ -338,6 +338,7 @@ mod tests {
                     b: p.bind(model, scratch)?,
                     odd,
                     id_lines: h.subspan(87 << 30, line_bytes(t))?,
+                    prefill_commit: false,
                 }
                 .lower(storage)?;
                 let table = offset_table(t, &graph.published)?;

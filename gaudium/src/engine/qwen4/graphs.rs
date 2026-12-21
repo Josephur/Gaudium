@@ -990,6 +990,25 @@ fn append_q4_gdn_slots_cal(
     keep_cal: bool,
     raw_wo: bool,
 ) -> TensorId {
+    append_q4_gdn_slots_cal_mode(
+        gb, spec, x, slots, wpfx, spfx, write_ckpt, gdn_fast, keep_cal, raw_wo, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_q4_gdn_slots_cal_mode(
+    gb: &mut GraphBuilder,
+    spec: &ModelSpec,
+    x: TensorId,
+    slots: &[Q4StepSlot],
+    wpfx: &str,
+    spfx: &str,
+    write_ckpt: bool,
+    gdn_fast: bool,
+    keep_cal: bool,
+    raw_wo: bool,
+    direct_prompt: bool,
+) -> TensorId {
     let hid = spec.hidden;
     let hk = spec.gdn_k_heads;
     let hv = spec.gdn_v_heads;
@@ -1047,8 +1066,10 @@ fn append_q4_gdn_slots_cal(
         2,
     );
 
-    let core_in =
-        if slots.len() == 1 && !replay && crate::verified::q4_gdn_chunked_ok(t, Q4_GDN_CHUNK, write_ckpt)
+    let core_in = if !direct_prompt
+        && slots.len() == 1
+        && !replay
+        && crate::verified::q4_gdn_chunked_ok(t, Q4_GDN_CHUNK, write_ckpt)
     {
         let core = if keep_cal {
             gb.add_persistent_tensor(format!("{spfx}core"), SynDataType::Bf16, &[hv * dl, t])
@@ -1283,7 +1304,7 @@ fn append_q4_gdn_slots_cal(
                     &[64, 256, hv, ck_slots],
                 );
                 let ck_flag = u32_params(&[if write_ckpt { 1u32 } else { 0u32 }]);
-                let gdn_op = if gdn_fast && st <= 32 {
+                let gdn_op = if gdn_fast && (st <= 32 || direct_prompt) {
                     "gaudium_gdn_f32v"
                 } else {
                     "gaudium_gdn_f32"
@@ -2324,13 +2345,64 @@ fn append_q4_decoder_slots(
     chunked_qsa: bool,
     keep_cal: bool,
 ) -> (TensorId, Option<TensorId>) {
+    append_q4_decoder_slots_mode(
+        gb,
+        spec,
+        r_in,
+        pre_xn,
+        next_norm,
+        is_full_attn,
+        rope_c,
+        rope_s,
+        slots,
+        wpfx,
+        spfx,
+        out_name,
+        out_persistent,
+        nch,
+        lmax,
+        plan_ctx,
+        write_ckpt,
+        gdn_fast,
+        routed_group,
+        chunked_qsa,
+        keep_cal,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_q4_decoder_slots_mode(
+    gb: &mut GraphBuilder,
+    spec: &ModelSpec,
+    r_in: TensorId,
+    pre_xn: Option<TensorId>,
+    next_norm: Option<(&str, &str)>,
+    is_full_attn: bool,
+    rope_c: TensorId,
+    rope_s: TensorId,
+    slots: &[Q4StepSlot],
+    wpfx: &str,
+    spfx: &str,
+    out_name: &str,
+    out_persistent: bool,
+    nch: u64,
+    lmax: u64,
+    plan_ctx: u64,
+    write_ckpt: bool,
+    gdn_fast: bool,
+    routed_group: u64,
+    chunked_qsa: bool,
+    keep_cal: bool,
+    direct_prompt: bool,
+) -> (TensorId, Option<TensorId>) {
     let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
     let hid = spec.hidden;
     let hc = q4.hc_count;
     let lr = q4.hc_lowrank;
     let rw = hc_width(hc, hid);
     let t: u64 = slots.iter().map(|s| s.t).sum();
-    let fuse_hc = hc_comb_norm_ok(hid, hc) && t <= 64;
+    let fuse_hc = hc_comb_norm_ok(hid, hc) && (t <= 64 || direct_prompt);
     let layer_node_start = gb.node_count();
 
     // 1. Attention / GDN Hyper-Connection read -> token mixer -> HC write (+ fused mhc norm)
@@ -2392,7 +2464,7 @@ fn append_q4_decoder_slots(
             fuse_wo_scale,
         )
     } else {
-        append_q4_gdn_slots_cal(
+        append_q4_gdn_slots_cal_mode(
             gb,
             spec,
             x_attn,
@@ -2403,6 +2475,7 @@ fn append_q4_decoder_slots(
             gdn_fast,
             keep_cal,
             fuse_wo_scale,
+            direct_prompt,
         )
     };
     let (r_mid, mhc_xn) = if fuse_wo_scale {
@@ -2508,20 +2581,33 @@ fn append_q4_decoder_slots(
         keep_cal,
         wpfx.starts_with('L'),
     );
-    let mlp_out = append_moe_sublayer_with(
-        gb,
-        spec,
-        x_mlp,
-        wpfx,
-        spfx,
-        t,
-        true,
-        routed_group,
-        true,
-        moe_mode,
-        keep_cal,
-        Some(layer_node_start),
-    );
+    let mlp_out = if direct_prompt {
+        crate::engine::moe::append_moe_sublayer_direct_grouped(
+            gb,
+            spec,
+            x_mlp,
+            wpfx,
+            spfx,
+            t,
+            routed_group,
+            Some(layer_node_start),
+        )
+    } else {
+        append_moe_sublayer_with(
+            gb,
+            spec,
+            x_mlp,
+            wpfx,
+            spfx,
+            t,
+            true,
+            routed_group,
+            true,
+            moe_mode,
+            keep_cal,
+            Some(layer_node_start),
+        )
+    };
     match (fuse_hc, next_norm) {
         (true, Some((nw, nxn))) => {
             let (r_out, next_xn) = append_hc_write_norm(
@@ -2968,6 +3054,25 @@ fn append_q4_decoder_trunk_slots(
     write_ckpt: bool,
     gdn_fast: bool,
 ) -> (Vec<TensorId>, Option<TensorId>) {
+    append_q4_decoder_trunk_slots_mode(
+        gb, spec, x0, rope_c, rope_s, slots, nch, lmax, write_ckpt, gdn_fast, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_q4_decoder_trunk_slots_mode(
+    gb: &mut GraphBuilder,
+    spec: &ModelSpec,
+    x0: TensorId,
+    rope_c: TensorId,
+    rope_s: TensorId,
+    slots: &[Q4StepSlot],
+    nch: u64,
+    lmax: u64,
+    write_ckpt: bool,
+    gdn_fast: bool,
+    direct_prompt: bool,
+) -> (Vec<TensorId>, Option<TensorId>) {
     let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
     let hid = spec.hidden;
     let hc = q4.hc_count;
@@ -3019,7 +3124,7 @@ fn append_q4_decoder_trunk_slots(
         } else {
             ("F_hc_norm_w".to_string(), "F_xn".to_string())
         };
-        let (r_next, next_xn) = append_q4_decoder_slots(
+        let (r_next, next_xn) = append_q4_decoder_slots_mode(
             gb,
             spec,
             r,
@@ -3041,12 +3146,75 @@ fn append_q4_decoder_trunk_slots(
             MOE_GROUP_ROWS,
             false,
             false,
+            direct_prompt,
         );
         r = r_next;
         pending_xn = next_xn;
         layer_out.push(r);
     }
     (layer_out, pending_xn)
+}
+
+/// Committed prompt-only Direct-SCAL Qwen4-35B-A3B BF16 step (`rows` in `{128, 256}`):
+/// runs exact FP32 GDN recurrence (`gaudium_gdn_f32v`, `flags = 0`, zero replay),
+/// committed `gaudium_gdn_prep` (`flags = 0`) and `gaudium_ple_conv` (`flags = 0`)
+/// writing directly to slot 0 of the opposite parity, fused `gaudium_hc_comb_norm`,
+/// exact gathered Top-512 QSA, and grouped routed MoE (`C = 8`: `6` lists / `S = 384`
+/// for `T = 128`, `8` lists / `S = 512` for `T = 256`).
+/// Never alters replay/decode/speculative/Synapse graphs.
+pub(crate) fn build_q4_direct_prompt_step_graph(
+    spec: &ModelSpec,
+    lmax: u64,
+    nch: u64,
+    rows: u64,
+) -> GraphBuilder {
+    assert!(
+        matches!(rows, 128 | 256) && spec.moe_routed && !spec.fp8_weights && !spec.fp8_moe_experts,
+        "direct wide prompt step requires BF16 routed Qwen4 at T in {{128, 256}}, got T={rows}"
+    );
+    let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
+    let hid = spec.hidden;
+    let hc = q4.hc_count;
+    let lr = q4.hc_lowrank;
+
+    let mut gb = GraphBuilder::new(format!("direct_q4_prompt_T{rows}_C{nch}"));
+    gb.set_fp8_weights(false);
+    gb.set_mme_wave(true);
+
+    let i32s = SynDataType::Int32;
+    let ids = gb.add_persistent_tensor("ids", i32s, &[rows]);
+    let cursor = gb.add_persistent_tensor("cursor", i32s, &[1]);
+    let zero_slot = gb.get_or_add_persistent_tensor("zero_slot", i32s, &[1]);
+    let table =
+        gb.get_or_add_persistent_tensor("embed_table", SynDataType::Bf16, &[hid, spec.vocab]);
+    let rope_c = gb.get_or_add_persistent_tensor("rope_c", SynDataType::Float, &[128, lmax]);
+    let rope_s = gb.get_or_add_persistent_tensor("rope_s", SynDataType::Float, &[128, lmax]);
+
+    let x0 = gb.add_intermediate("x0", SynDataType::Bf16, &[hid, rows]);
+    gb.op_gather_bf16("embed", table, ids, x0, 1);
+    let slot = [Q4StepSlot {
+        pfx: String::new(),
+        t: rows,
+        cursor,
+        slot: zero_slot,
+        rp_first: None,
+        ns: 1,
+    }];
+    let (layer_out, pending_xn) = append_q4_decoder_trunk_slots_mode(
+        &mut gb, spec, x0, rope_c, rope_s, &slot, nch, lmax, false, true, true,
+    );
+    let r = *layer_out.last().expect("at least one trunk layer");
+    gb.set_fp8_weights(false);
+    gb.set_mme_wave(false);
+
+    let (h_final, _) = match pending_xn {
+        Some(xn) => append_hc_read_from_xn(&mut gb, xn, "F_hc_", "F_", hid, hc, lr, false, rows),
+        None => append_hc_read(&mut gb, r, "F_hc_", "F_", hid, hc, lr, false, rows),
+    };
+    let logits = crate::engine::lm_head::add_lm_head(&mut gb, spec, h_final, rows, "logits", false);
+    let tokens = gb.add_intermediate("tokens", i32s, &[1, rows]);
+    gb.op_argmax_bf16("argmax", logits, tokens, 0);
+    gb
 }
 
 /// [`build_q4_decode_step_graph`] with optional vector-loaded GDN row kernel (`gdn_fast`).

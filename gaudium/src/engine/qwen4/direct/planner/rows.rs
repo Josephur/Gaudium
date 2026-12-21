@@ -104,6 +104,10 @@ pub struct RowsPlan {
     pub rows: u64,
     pub max_ctx: u64,
     pub(in super::super) batched: bool,
+    /// Opt-in committed wide prompt-only step (`T = 128` or `256`, non-replay `gdn_f32v`,
+    /// `cs_out`/`ps_out` written directly into slot 0 of the opposite parity,
+    /// keeping `RING = 64` and `Layout` unchanged).
+    pub(in super::super) prompt_only: bool,
     pub(in super::super) graph: GraphBuilder,
     activations: BTreeMap<String, Region>,
     sizes: BTreeMap<String, u64>,
@@ -173,6 +177,130 @@ fn sequence(node: &NodeIoView<'_>) -> bool {
             && split_layer(node.name).is_some_and(|(_, field)| product.contains(&field))
 }
 
+// A grouped Direct pass publishes 64 slots of eight rows per list,
+// independently of the (larger) graph's per-expert capacity. Only the
+// views consumed by multi::group::grouped reach the device.
+// TODO(rusty-bends-overhaul): the checked spans bound every gather,
+// activation and conditional output. No unused graph alias survives.
+fn grouped_workspace<'a>(blocks: &mut Vec<super::Block<'a>>, rows: u64) -> Result<()> {
+    let lists = crate::engine::qwen4::direct::multi::route_batches(rows);
+    let mut reduced = Vec::new();
+    let mut active = 0;
+    for mut b in blocks.drain(..) {
+        let routed = |name: &str| split_layer(name).is_some_and(|(_, f)| f.starts_with("mw_"));
+        if !b.members.iter().all(|(name, _, _)| routed(name)) {
+            reduced.push(b);
+            continue;
+        }
+        for (name, _, bytes) in b.members.drain(..) {
+            let (_, field) = split_layer(name).ok_or("missing expert layer")?;
+            let want = match field {
+                "mw_pos" => 32 * rows,
+                "mw_scnt" => 256 * lists,
+                "mw_xg2" | "mw_yb2" => 4096 * 512 * lists,
+                _ => {
+                    let Some((n, field)) =
+                        field.strip_prefix("mw_w").and_then(|v| v.split_once('_'))
+                    else {
+                        continue;
+                    };
+                    if n.parse::<u64>().map_or(true, |i| i >= lists) {
+                        continue;
+                    }
+                    match field {
+                        "GU" => 512 * 2048,
+                        "ACT" => 512 * 1024,
+                        _ => continue,
+                    }
+                }
+            };
+            if want > bytes {
+                return Err(format!("insufficient Direct grouped capacity for {name}"));
+            }
+            reduced.push(super::Block {
+                first: b.first,
+                last: b.last,
+                bytes: want,
+                members: vec![(name, 0, want)],
+                offset: 0,
+            });
+            active += 1;
+        }
+    }
+    if active != 40 * (4 + 2 * lists) {
+        return Err(format!(
+            "unexpected Direct grouped tensor count {active} at T{rows}"
+        ));
+    }
+    *blocks = reduced;
+    Ok(())
+}
+
+/// Default wide prompt section count (`T = 128`: 4 ten-layer sections).
+pub(in crate::engine::qwen4::direct) const PROMPT_SECTIONS: usize = 4;
+
+/// Synchronous drain section count for committed wide prompt steps:
+/// - `T = 128`: 4 ten-layer sections (max 2,385 nodes/section, 131 Compact runs/section);
+/// - `T = 256`: 10 four-layer sections (3 GDN + 1 QSA layer per section, keeping every
+///   section well below `MAX_WINDOWED_NODES = 4096` and bounding live QSA gather scratch
+///   to one attention layer per drain).
+// TODO(rusty-bends-overhaul): every section covers whole layers and keeps logical nodes <= 4096.
+pub(in crate::engine::qwen4::direct) const fn prompt_sections(rows: u64) -> usize {
+    match rows {
+        256 => 10,
+        _ => PROMPT_SECTIONS,
+    }
+}
+
+// TODO(rusty-bends-overhaul): reuse a block only after the last synchronous
+// section accessing any of its views. Every use outside a named layer, and
+// everything supplied or consumed by the host, stays live for the full step.
+fn prompt_lifetimes(
+    nodes: &[NodeIoView<'_>],
+    blocks: &mut [super::Block<'_>],
+    sections: usize,
+) -> Result<()> {
+    if sections == 0 || sections > super::LAYERS {
+        return Err("invalid prompt section count".into());
+    }
+    let width = super::LAYERS.div_ceil(sections);
+    let whole = (0, sections - 1);
+    let mut uses = BTreeMap::new();
+    for node in nodes {
+        let lifetime = match split_layer(node.name) {
+            Some((l, _)) if l < super::LAYERS => (l / width, l / width),
+            Some(_) => return Err("unexpected layer in wide prompt step".into()),
+            None => whole,
+        };
+        for t in node.inputs.iter().chain(&node.outputs) {
+            let (lo, hi) = uses.entry(t.name).or_insert(lifetime);
+            *lo = (*lo).min(lifetime.0);
+            *hi = (*hi).max(lifetime.1);
+        }
+    }
+    for block in blocks {
+        let (mut first, mut last) = (sections, 0);
+        for &(name, _, _) in &block.members {
+            let lifetime = match split_layer(name) {
+                Some((l, _)) if l < super::LAYERS && name != "L1_ple_emb" => {
+                    let (lo, hi) = *uses.get(name).ok_or("missing prompt tensor access")?;
+                    // Expert lowering replaces the original graph operations.
+                    // Include the owning layer even for a logical graph view.
+                    (lo.min(l / width), hi.max(l / width))
+                }
+                _ => whole,
+            };
+            first = first.min(lifetime.0);
+            last = last.max(lifetime.1);
+        }
+        if first > last || last >= sections {
+            return Err("invalid prompt section lifetime".into());
+        }
+        block.first = first;
+        block.last = last;
+    }
+    Ok(())
+}
 
 fn classify_slot_step(name: &str) -> (BufKind, String) {
     if let Some((j, rest)) = crate::core::lanes::slot_bound(name) {
@@ -198,14 +326,191 @@ impl RowsPlan {
     // TODO(rusty-bends-overhaul): Each width binds the same state pairs, caches
     // and controls, and its ring outputs are prefixes of RING rows.
     pub fn build(spec: &ModelSpec, rows: u64) -> Result<Self> {
-        Self::replay(spec, rows, KV_CHUNK, RING)
+        Self::replay_layout(spec, rows, KV_CHUNK, false, RING)
+    }
+
+    // TODO(rusty-bends-overhaul): Size every ring, KV and rotary table for
+    // all widths and make the largest FP32 indexer result one checked span.
+    pub(in crate::engine::qwen4::direct) fn build_replay_ctx(
+        spec: &ModelSpec,
+        rows: u64,
+        max_ctx: u64,
+    ) -> Result<Self> {
+        Self::replay_layout(spec, rows, max_ctx, true, RING)
+    }
+
+    /// Plan an opt-in committed wide prompt-only Direct-SCAL step (`rows` in `{128, 256}`).
+    /// Shares the exact persistent `Layout` of `build_replay_ctx(spec, 1, max_ctx)`
+    /// (`RING = 64` unchanged), keeps gathered K/V planes in section-reused `scratch`,
+    /// commits final GDN/PLE state directly to slot 0 of the opposite parity, and
+    /// does not widen `WIDTHS`, `RING`, decode, speculative, or multi-lane plans.
+    // TODO(rusty-bends-overhaul): wide prompt shares the exact persistent model
+    // layout of T=1 decode, binds committed states to slot 0 of each state pair,
+    // and allocates disjoint scratch for all coexisting prompt views.
+    pub(in crate::engine::qwen4::direct) fn build_wide_prompt_ctx(
+        spec: &ModelSpec,
+        rows: u64,
+        max_ctx: u64,
+    ) -> Result<Self> {
+        if !super::super::wide_prompt::is_wide_rows(rows) {
+            return Err(format!(
+                "unsupported wide prompt width {rows} (only 128 and 256 are supported)"
+            ));
+        }
+        if !(KV_CHUNK..=1_048_576).contains(&max_ctx) || !max_ctx.is_multiple_of(KV_CHUNK) {
+            return Err(format!("unsupported Direct wide prompt context {max_ctx}"));
+        }
+        if !spec.moe_routed || spec.fp8_weights || spec.fp8_moe_experts {
+            return Err(
+                "wide Direct prompt panel requires BF16 routed Qwen4-35B-A3B".into(),
+            );
+        }
+        // Inherit the exact T=1..64 persistent Layout (RING=64 unchanged).
+        let base = Self::replay_layout(spec, 1, max_ctx, true, RING)?;
+        let g = graphs::build_q4_direct_prompt_step_graph(spec, max_ctx, max_ctx / KV_CHUNK, rows);
+        let nodes = g.node_io_views();
+
+        let mut links = Links::new();
+        let mut views = BTreeSet::new();
+        for (i, node) in nodes.iter().enumerate() {
+            if connect(&g, i, node, &mut links)? {
+                views.insert(i);
+            }
+        }
+        let order = schedule(&g, &nodes, &views)?;
+        // TODO(rusty-bends-overhaul): each T=128/256 gathered plane and indexer score
+        // fits the checked HBM scratch bound throughout its live sections.
+        let mut blocks = lifetimes(
+            &nodes,
+            &order,
+            &links,
+            (256 * 2176 * 2 * 2 * rows)
+                .max(4 * rows * max_ctx)
+                .max(SRAM_BYTES),
+        )?;
+        let peak_bytes = place(&mut blocks, u64::MAX / 2)?;
+        let touched: BTreeSet<&str> = nodes
+            .iter()
+            .filter(|n| sequence(n))
+            .flat_map(|n| n.inputs.iter().chain(&n.outputs).map(|t| t.name))
+            .collect();
+        let mut gather_bytes = 0u64;
+        let mut sequence_bytes = 0u64;
+        let mut kept = Vec::with_capacity(blocks.len());
+        for b in blocks {
+            if b.members.iter().any(|(name, _, _)| gather(name)) {
+                let [(name, 0, bytes)] = b.members.as_slice() else {
+                    return Err("aliased wide prompt cache gather".into());
+                };
+                if *bytes != b.bytes || !bytes.is_multiple_of(rows) {
+                    return Err(format!("unexpected wide prompt cache gather {name}"));
+                }
+                gather_bytes += *bytes;
+            }
+            if b.members.iter().any(|(name, _, _)| touched.contains(name)) {
+                sequence_bytes += b.bytes.next_multiple_of(CACHE_LINE);
+            }
+            kept.push(b);
+        }
+        grouped_workspace(&mut kept, rows)?;
+        prompt_lifetimes(&nodes, &mut kept, prompt_sections(rows))?;
+        let scratch_bytes = place(&mut kept, u64::MAX / 2)?;
+        let mut activations = BTreeMap::new();
+        for b in &kept {
+            for &(name, off, bytes) in &b.members {
+                let r = Region {
+                    offset: b.offset + off,
+                    bytes,
+                };
+                if activations.insert(name.to_owned(), r).is_some() {
+                    return Err(format!("ambiguous wide prompt tensor {name}"));
+                }
+            }
+        }
+
+        let mut plan = Self {
+            rows,
+            max_ctx,
+            batched: false,
+            prompt_only: true,
+            activations,
+            sizes: BTreeMap::new(),
+            plain: base.plain,
+            layout: base.layout,
+            scratch_bytes,
+            sequence_bytes,
+            peak_bytes,
+            gather_bytes,
+            shapes: BTreeMap::new(),
+            attention: BTreeMap::new(),
+            dense: vec![],
+            routed: 0,
+            graph: g.clone(),
+        };
+        for (name, _, _, bytes) in g.persistent_tensor_specs() {
+            plan.sizes.insert(name.clone(), bytes);
+            if plan.activations.contains_key(&name)
+                || name == "ids"
+                || crate::engine::mme_moe::is_mme_wave_ctrl_tensor(&name)
+                || crate::engine::mme_moe::mme_wave_sentinel_base(&name).is_some()
+            {
+                continue;
+            }
+            let r = match classify(&name) {
+                BufKind::Pair { pair, side } => plan
+                    .layout
+                    .pairs
+                    .get(&pair)
+                    .map(|slots| slots[side])
+                    .ok_or_else(|| format!("wide prompt missing state pair {pair}"))?,
+                _ => *plan
+                    .layout
+                    .fixed
+                    .get(&name)
+                    .ok_or_else(|| format!("wide prompt missing model tensor {name}"))?,
+            };
+            if bytes == 0 || bytes > r.bytes || !r.bytes.is_multiple_of(bytes) {
+                return Err(format!(
+                    "wide prompt tensor {name} ({bytes} B) does not divide layout region ({} B)",
+                    r.bytes
+                ));
+            }
+        }
+        for (i, node) in nodes.iter().enumerate() {
+            if !matches!(node.guid, "gemm" | "batch_gemm") {
+                continue;
+            }
+            let shape = geometry(&g, i, node)?;
+            *plan.shapes.entry(shape.clone()).or_default() += 1;
+            if let Some(op) = Attention::from_graph_wide_prompt(node, &shape, rows)? {
+                plan.attention.insert(node.name.to_owned(), op);
+                continue;
+            }
+            let [a, b, c] = [&node.inputs[0], &node.inputs[1], &node.outputs[0]];
+            if (shape.m, shape.batch, shape.transpose_b, shape.output) == (rows, 1, true, "bf16")
+                && b.persistent
+                && (is_q4_weight_or_table(b.name) || b.name.ends_with("_ahc_W_dn_inj"))
+                && (!a.persistent || a.name == "L1_ple_emb")
+                && !c.persistent
+            {
+                plan.dense.push(Dense {
+                    node: node.name.to_owned(),
+                    operands: [a, b, c].map(|t| t.name.to_owned()),
+                    shape,
+                    sequence: sequence(node),
+                });
+            } else {
+                plan.routed += 1;
+            }
+        }
+        Ok(plan)
     }
 
     /// Plan the target rows of one step for `max_ctx` positions: a multiple
     /// of 4096 from 4096 through [`MAX_CTX`]. Every width shares the model
     /// regions of that context. The owner keeps `cursor + rows <= max_ctx`.
     pub fn build_ctx(spec: &ModelSpec, rows: u64, max_ctx: u64) -> Result<Self> {
-        Self::replay(spec, rows, max_ctx, RING)
+        Self::replay_layout(spec, rows, max_ctx, false, RING)
     }
 
     /// [`Self::build_ctx`] for an owner that runs no step wider than
@@ -217,13 +522,10 @@ impl RowsPlan {
         max_ctx: u64,
         widest: u64,
     ) -> Result<Self> {
-        Self::replay(spec, rows, max_ctx, widest)
+        Self::replay_layout(spec, rows, max_ctx, false, widest)
     }
 
-    // TODO(rusty-bends-overhaul): The context is whole KV chunks within the
-    // kernels' block range, and every width up to `widest` binds the same
-    // state pairs, caches, tables and controls.
-    fn replay(spec: &ModelSpec, rows: u64, max_ctx: u64, widest: u64) -> Result<Self> {
+    fn replay_layout(spec: &ModelSpec, rows: u64, max_ctx: u64, direct_prompt: bool, widest: u64) -> Result<Self> {
         if !WIDTHS.contains(&rows) {
             return Err(format!("unsupported replay width {rows}"));
         }
@@ -277,8 +579,8 @@ impl RowsPlan {
                 .max(SRAM_BYTES),
         )?;
         let peak_bytes = place(&mut blocks, u64::MAX / 2)?;
-        // Without reuse a block keeps its bytes for the whole step. The
-        // gathers are the largest rows and move to HBM, as in the token plan.
+        // Replay buffers live for the entire step. A synchronous Direct
+        // batch can use the current width's scratch for gathered keys and values.
         let touched: BTreeSet<&str> = nodes
             .iter()
             .filter(|n| sequence(n))
@@ -286,7 +588,7 @@ impl RowsPlan {
             .collect();
         let mut moved = BTreeMap::new();
         let mut sizes = BTreeMap::new();
-        let mut gather_bytes = 0;
+        let mut gather_bytes = 0u64;
         let mut sequence_bytes = 0u64;
         let mut kept = Vec::with_capacity(blocks.len());
         for mut b in blocks {
@@ -296,23 +598,31 @@ impl RowsPlan {
                 let [(name, 0, bytes)] = b.members.as_slice() else {
                     return Err("aliased cache gather".into());
                 };
-                // Reserve the widest step, so the model regions do not depend on the width.
-                if *bytes != b.bytes
-                    || !bytes.is_multiple_of(rows)
-                    || moved
-                        .insert(name.to_string(), *bytes / rows * widest)
-                        .is_some()
-                {
+                if *bytes != b.bytes || !bytes.is_multiple_of(rows) {
                     return Err(format!("unexpected cache gather {name}"));
                 }
-                sizes.insert(name.to_string(), *bytes);
-                gather_bytes += *bytes;
+                gather_bytes = gather_bytes.checked_add(*bytes).ok_or("cache gather overflow")?;
+                if direct_prompt {
+                    // TODO(rusty-bends-overhaul): each single-lane gather is overwritten
+                    // in full before use. Only the current width may use this scratch.
+                    kept.push(b);
+                } else {
+                    // Live replay uses one fixed model across all supported widths.
+                    let capacity = (*bytes / rows).checked_mul(widest).ok_or("gather capacity overflow")?;
+                    if moved.insert(name.to_string(), capacity).is_some() {
+                        return Err(format!("duplicate cache gather {name}"));
+                    }
+                    sizes.insert(name.to_string(), *bytes);
+                }
             } else {
                 if b.members.iter().any(|(name, _, _)| touched.contains(name)) {
                     sequence_bytes += b.bytes.next_multiple_of(CACHE_LINE);
                 }
                 kept.push(b);
             }
+        }
+        if direct_prompt && rows >= 32 {
+            grouped_workspace(&mut kept, rows)?;
         }
         let scratch_bytes = place(&mut kept, u64::MAX / 2)?;
         let mut activations = BTreeMap::new();
@@ -350,6 +660,7 @@ impl RowsPlan {
             rows,
             max_ctx,
             batched: false,
+            prompt_only: false,
             activations,
             sizes,
             plain: BTreeMap::new(),
@@ -405,14 +716,20 @@ impl RowsPlan {
         Self::build_batched_ctx(spec, rows, KV_CHUNK)
     }
 
-    /// Plan a multi-lane K=0 batched decode step (`rows` in `{2, 4, 8, 32, 64}`,
+    /// Plan a multi-lane K=0 batched decode step (`rows` in `{2, 4, 8, 16, 32, 64}`,
     /// `max_ctx` in `4096..=1_048_576` multiple of 4096, multi-chunk QSA `nch = max_ctx / 4096`).
+    // TODO(rusty-bends-overhaul): only the audited multi-lane widths and 4K-aligned context lengths
+    // are admitted; grouped widths shrink routed staging to the exact 8-row/slot lists used on device.
     pub fn build_batched_ctx(spec: &ModelSpec, rows: u64, max_ctx: u64) -> Result<Self> {
-        if !matches!(rows, 2 | 4 | 8 | 32 | 64) {
-            return Err(format!("unsupported batched Qwen4 width {rows} (expected 2, 4, 8, 32 or 64)"));
+        if !matches!(rows, 2 | 4 | 8 | 16 | 32 | 64) {
+            return Err(format!(
+                "unsupported batched Qwen4 width {rows} (expected 2, 4, 8, 16, 32 or 64)"
+            ));
         }
         if !(KV_CHUNK..=1_048_576).contains(&max_ctx) || !max_ctx.is_multiple_of(KV_CHUNK) {
-            return Err(format!("unsupported Qwen4 Direct max_ctx {max_ctx} (expected 4096..=1048576, mult 4096)"));
+            return Err(format!(
+                "unsupported Qwen4 Direct max_ctx {max_ctx} (expected 4096..=1048576, mult 4096)"
+            ));
         }
         let nch = max_ctx / KV_CHUNK;
         let plain = DecodePlan::graph(spec)?;
@@ -477,7 +794,9 @@ impl RowsPlan {
             &nodes,
             &order,
             &links,
-            (256 * 2176 * 2 * 2 * rows).max(max_ctx * 16).max(SRAM_BYTES),
+            (256 * 2176 * 2 * 2 * rows)
+                .max(max_ctx * 16)
+                .max(SRAM_BYTES),
         )?;
         let peak_bytes = place(&mut blocks, u64::MAX / 2)?;
         let touched: BTreeSet<&str> = nodes
@@ -512,6 +831,12 @@ impl RowsPlan {
                 kept.push(b);
             }
         }
+        // TODO(rusty-bends-overhaul): all batched widths above eight use
+        // the grouped publisher. The routed staging capacity depends on
+        // the width of a list, independent of the number of KV cursors.
+        if rows > 8 {
+            grouped_workspace(&mut kept, rows)?;
+        }
         let scratch_bytes = place(&mut kept, u64::MAX / 2)?;
         let mut activations = BTreeMap::new();
         for b in &kept {
@@ -544,6 +869,7 @@ impl RowsPlan {
             rows,
             max_ctx,
             batched: true,
+            prompt_only: false,
             activations,
             sizes,
             plain: BTreeMap::new(),
@@ -679,6 +1005,12 @@ impl RowsBindings<'_> {
             .sizes
             .get(name)
             .ok_or_else(|| format!("unknown direct tensor {name}"))?;
+        if p.prompt_only {
+            return match classify(name) {
+                BufKind::Pair { pair, side } => self.pair(&pair, side, parity, bytes),
+                _ => self.fixed(name, bytes),
+            };
+        }
         match classify_slot_step(name) {
             (BufKind::Pair { pair, side }, _) => self.pair(&pair, side, parity, bytes),
             (_, planned) => self.fixed(&planned, bytes),
@@ -866,4 +1198,3 @@ impl RowsBindings<'_> {
         self.region(r, r.bytes)
     }
 }
-

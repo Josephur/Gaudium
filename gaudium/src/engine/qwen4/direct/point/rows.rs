@@ -29,12 +29,14 @@ impl Rows {
     pub(in crate::engine::qwen4::direct) const TWO: Self = Self(2);
     pub(in crate::engine::qwen4::direct) const FOUR: Self = Self(4);
     pub(in crate::engine::qwen4::direct) const EIGHT: Self = Self(8);
+    pub(in crate::engine::qwen4::direct) const SIXTEEN: Self = Self(16);
     pub(in crate::engine::qwen4::direct) const THIRTY_TWO: Self = Self(32);
     pub(in crate::engine::qwen4::direct) const SIXTY_FOUR: Self = Self(64);
-    pub(in crate::engine::qwen4::direct) const ALL: [Self; 5] = [
+    pub(in crate::engine::qwen4::direct) const ALL: [Self; 6] = [
         Self::TWO,
         Self::FOUR,
         Self::EIGHT,
+        Self::SIXTEEN,
         Self::THIRTY_TWO,
         Self::SIXTY_FOUR,
     ];
@@ -45,6 +47,7 @@ impl Rows {
             2 => Ok(Self::TWO),
             4 => Ok(Self::FOUR),
             8 => Ok(Self::EIGHT),
+            16 => Ok(Self::SIXTEEN),
             32 => Ok(Self::THIRTY_TWO),
             64 => Ok(Self::SIXTY_FOUR),
             1 => Err("one row uses the single-token contracts".into()),
@@ -108,6 +111,11 @@ pub(in crate::engine::qwen4::direct) fn contract(guid: &str, rows: Rows) -> Opti
             Input(Bf16) => [2048, 1],
             Output(Bf16) => [2048, 1],
         ),
+        ("silu_fwd_bf16", 16) => rows!(
+            one, grid([32, 1], 2), [],
+            Input(Bf16) => [4096, 1],
+            Output(Bf16) => [4096, 1],
+        ),
         ("silu_fwd_bf16", 32) => rows!(
             one, grid([64, 1], 4), [],
             Input(Bf16) => [8192, 1],
@@ -139,6 +147,13 @@ pub(in crate::engine::qwen4::direct) fn contract(guid: &str, rows: Rows) -> Opti
             Input(F32) => [192, 2, 8],
             Output(Bf16) => [512, 8],
         ),
+        ("gaudium_moe_act", 16) => rows!(
+            one, grid([1, 16], 1), [512, 256],
+            Input(Bf16) => [512, 16],
+            Input(Bf16) => [512, 16],
+            Input(F32) => [192, 2, 16],
+            Output(Bf16) => [512, 16],
+        ),
         ("gaudium_moe_act", 32) => rows!(
             one, super::super::replay::boxes([1,32],[1,2]), [512, 256],
             Input(Bf16) => [512, 32],
@@ -167,6 +182,11 @@ pub(in crate::engine::qwen4::direct) fn contract(guid: &str, rows: Rows) -> Opti
             one, grid([8, 1], 1), [],
             Input(Bf16) => [248320, 8],
             Output(I32) => [1, 8],
+        ),
+        ("argmax_fwd_bf16", 16) => rows!(
+            one, grid([16, 1], 1), [],
+            Input(Bf16) => [248320, 16],
+            Output(I32) => [1, 16],
         ),
         ("argmax_fwd_bf16", 32) => rows!(
             one, grid([32, 1], 2), [],
@@ -199,8 +219,29 @@ pub(in crate::engine::qwen4::direct) fn embed(
     ids: Span,
     residual: Span,
 ) -> Result<(Program, Vec<[Tensor; 3]>), PacketError> {
+    embed_lines(u64::from(rows.get()), table, ids, residual)
+}
+
+pub(in crate::engine::qwen4::direct) fn embed_prompt(
+    rows: u64,
+    table: Span,
+    ids: Span,
+    residual: Span,
+) -> Result<(Program, Vec<[Tensor; 3]>), PacketError> {
+    if !super::super::wide_prompt::is_wide_rows(rows) {
+        return Err(PacketError::Job);
+    }
+    embed_lines(rows, table, ids, residual)
+}
+
+// TODO(rusty-bends-overhaul): count comes from Rows or the single prompt width.
+fn embed_lines(
+    count: u64,
+    table: Span,
+    ids: Span,
+    residual: Span,
+) -> Result<(Program, Vec<[Tensor; 3]>), PacketError> {
     let one = super::contract("gather_fwd_bf16").ok_or(PacketError::Job)?;
-    let count = u64::from(rows.get());
     if ids.bytes() != count * CACHE_LINE || residual.bytes() != count * RESIDUAL_ROW {
         return Err(PacketError::Job);
     }

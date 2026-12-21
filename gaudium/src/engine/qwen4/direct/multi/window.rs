@@ -55,16 +55,26 @@ const REVIEWED: &[(&str,[u8;48])]=&[
 ("qsa_sp_softmax_gaudi2.o",abi::pin("3e0f641edc9e3b7618d6474eed70afe5b2ea58ea8add36687aefc22fc8c5f7277f1be290a726361ba370e52475bc30f0")),
 ];
 
-// The prompt post kernel is authenticated and staged as a standalone text.
+// Prompt-only and standalone recurrence kernels are authenticated and staged
+// as standalone texts without modifying the REVIEWED decode windows.
 fn standalone(name: &str) -> bool {
     matches!(
         name,
-        group::GROUP | group::COPY | "gdn_postdp_k16r2s_gaudi2.o" | "gdn_f32v_gaudi2.o"
+        group::GROUP
+            | group::GROUP128
+            | group::GROUP256
+            | group::GROUP_TRIM
+            | group::COMB_PAD
+            | replay::GDN_F32RC_FILE
+            | group::COPY
+            | "gdn_postdp_k16r2s_gaudi2.o"
+            | "gdn_f32v_gaudi2.o"
     )
 }
 
 pub(super) struct Placement {
-    members: Vec<&'static str>,
+    #[cfg_attr(test, allow(dead_code))]
+    pub(super) members: Vec<&'static str>,
     packed: KernelWindow,
 }
 
@@ -146,7 +156,7 @@ mod tests {
             .backing();
         for t in [1, 2, 4, 8, 32, 64] {
             let p = RowsPlan::build(&spec, t).unwrap();
-            let lib = proof(&p, Path::new(&r)).unwrap();
+            let lib = proof(&p, Path::new(&r), false).unwrap();
             let auth = lib
                 .authenticate(rows::Rows::new(t.min(8) as u32).unwrap())
                 .unwrap();
@@ -161,6 +171,7 @@ mod tests {
                     b: p.bind(model, scratch).unwrap(),
                     odd,
                     id_lines,
+                    prefill_commit: false,
                 }
                 .lower(storage)
                 .unwrap();

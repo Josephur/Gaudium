@@ -1198,6 +1198,10 @@ Qwen prefill environment variables:
                         prompt tile with its own first score product. Default on:
                         the previous program of the tile computes it while its last
                         softmax runs (token-identical).
+  GAUDIUM_Q4_DIRECT_PREFILL_COMMIT  Set to 1 for Qwen4 Direct DFlash2 only.
+                        Commit the FP32 state through the final real row of each
+                        32- or 64-row prompt tile. Shorter tiles and speculative
+                        steps keep replay. The default is 0.
 
 Gemma 4 environment variables:
   GAUDIUM_G4_NORM       Layer RMS-norm node: row | tile | vendor (default: row; FP8 and
@@ -1330,7 +1334,15 @@ Generate options:
                         Both require --model <dir>, --kernels <dir> and --h6 <file>.
                         Use --lanes <n> for concurrency, --prompts <file> for JSONL
                         requests and --out <file> for JSONL results. Qwen4 also
-                        accepts --input and --output as aliases.
+                        accepts --input and --output as aliases. With --lanes 1, Qwen4
+                        processes up to 64 prompt tokens per step, then one token
+                        per decode step. Larger lane counts advance independently.
+                        On Qwen4 with --lanes 1, add --q4-prompt-128 to process
+                        128 real prompt rows at a time, or --q4-prompt-256 for
+                        256 real prompt rows at a time (up to 49,152 context).
+                        Requires the matching pinned direct_rows_group128_gaudi2.o or
+                        direct_rows_group256_gaudi2.o kernel and a larger workspace.
+                        Short tails use the regular panels. Off by default.
   --mg-direct-batch     Run standalone Muse Glimmer Direct-SCAL batched generation
                         with --model <dir> and --h6 <file>. Supply --prompts-jsonl
                         <file> or --prompt-ids-file <file>. With a token ID file,

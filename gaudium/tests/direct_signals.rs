@@ -108,3 +108,32 @@ fn a_failed_load_preserves_the_pending_stop_and_pipe_policy() {
     });
     assert_eq!(error.unwrap_err(), "failed probe");
 }
+
+// Use a private test process. No valid model or device ever reaches preflight.
+#[test]
+fn q4_batch_installs_standalone_stop_handling_before_parsing() {
+    const CHILD: &str = "TEST_BATCH_SIGNAL_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .env(CHILD, "1")
+            .arg("--exact")
+            .arg("q4_batch_installs_standalone_stop_handling_before_parsing")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+
+    let err = gaudium::engine::qwen4::direct::multi::batch::run_cli(
+        &["--invalid-batch-test-option".into()],
+    ).unwrap_err();
+    assert!(err.contains("unknown --q4-direct-batch option"));
+    assert!(!signals::term_requested());
+    let sent = Command::new("kill")
+        .args(["-TERM", &std::process::id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    assert!(signals::term_requested());
+}

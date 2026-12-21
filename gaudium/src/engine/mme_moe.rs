@@ -596,11 +596,107 @@ pub fn append_wave_moe_bf16(
     meta_layer_idx: u64,
     dense_mme_before: &[NodeId],
 ) -> NodeId {
+    let geom = wave_geometry(spec.experts_per_tok, t, spec.n_experts)
+        .expect("append_wave_moe_bf16 requires eligible WaveGeometry");
+    append_wave_moe_bf16_geom(
+        gb,
+        spec,
+        h2,
+        rid,
+        rw,
+        mo,
+        sr,
+        wpfx,
+        lpfx,
+        t,
+        meta_layer_idx,
+        dense_mme_before,
+        geom,
+    )
+}
+
+/// Direct-SCAL opt-in wide prompt grouped BF16 routed MoE (`C = 8`):
+/// - `T = 128`: `6` lists of `64` slots (`S = 384`) covering `D + floor((1024 - D)/8) <= 352`;
+/// - `T = 256`: `8` lists of `64` slots (`S = 512`) covering `D + floor((2048 - D)/8) <= 480`.
+/// Keeps Synapse BF16 Wave MME (`WAVE_BF16_MAX_T = 64`) untouched.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn append_wave_moe_bf16_direct_grouped(
+    gb: &mut GraphBuilder,
+    spec: &ModelSpec,
+    h2: TensorId,
+    rid: TensorId,
+    rw: TensorId,
+    mo: TensorId,
+    sr: TensorId,
+    wpfx: &str,
+    lpfx: &str,
+    t: u64,
+    meta_layer_idx: u64,
+    dense_mme_before: &[NodeId],
+) -> NodeId {
+    // TODO(rusty-bends-overhaul): With K = 8, NE = 256, C = 8:
+    //   T = 128 -> max_{1 <= D <= 256} (D + floor((1024 - D)/8)) = 352 <= 6 * 64 = 384;
+    //   T = 256 -> max_{1 <= D <= 256} (D + floor((2048 - D)/8)) = 480 <= 8 * 64 = 512.
+    assert!(
+        matches!(t, 128 | 256) && spec.experts_per_tok == 8 && spec.n_experts == 256,
+        "direct grouped BF16 MoE requires T in {{128, 256}}, K=8, NE=256 (got T={t}, K={}, NE={})",
+        spec.experts_per_tok,
+        spec.n_experts
+    );
+    let geom = match t {
+        128 => WaveGeometry {
+            c: 8,
+            req_slots: 352,
+            wave_slots: 64,
+            n_waves: 6,
+            total_slots: 384,
+        },
+        256 => WaveGeometry {
+            c: 8,
+            req_slots: 480,
+            wave_slots: 64,
+            n_waves: 8,
+            total_slots: 512,
+        },
+        _ => unreachable!(),
+    };
+    append_wave_moe_bf16_geom(
+        gb,
+        spec,
+        h2,
+        rid,
+        rw,
+        mo,
+        sr,
+        wpfx,
+        lpfx,
+        t,
+        meta_layer_idx,
+        dense_mme_before,
+        geom,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_wave_moe_bf16_geom(
+    gb: &mut GraphBuilder,
+    spec: &ModelSpec,
+    h2: TensorId,
+    rid: TensorId,
+    rw: TensorId,
+    mo: TensorId,
+    sr: TensorId,
+    wpfx: &str,
+    lpfx: &str,
+    t: u64,
+    meta_layer_idx: u64,
+    dense_mme_before: &[NodeId],
+    geom: WaveGeometry,
+) -> NodeId {
     let hid = spec.hidden;
     let ne = spec.n_experts;
     let ek = spec.experts_per_tok;
     let ef = spec.moe_intermediate;
-    let geom = wave_geometry(ek, t, ne).expect("append_wave_moe_bf16 requires eligible WaveGeometry");
     let (c, b, w, s) = (geom.c, geom.wave_slots, geom.n_waves, geom.total_slots);
 
     for &(k, val) in MME_WAVE_GC_SETTINGS {

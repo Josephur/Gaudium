@@ -5,6 +5,8 @@ use crate::engine::fp8_graph::WeightPrecision;
 use std::path::PathBuf;
 
 mod aliases;
+#[cfg(test)]
+pub(super) use aliases::Route;
 pub use aliases::{run_alias_server, run_routed_server, DirectAliases};
 
 pub(super) enum Comparison {
@@ -34,11 +36,15 @@ impl Comparison {
         matches!(self, Self::Aliases(routes) if matches!(routes.get(id), Some(aliases::Route::DSpine { .. })))
     }
 
+    pub(super) fn dflash_worker(&self, id: &str) -> bool {
+        matches!(self, Self::Aliases(routes) if matches!(routes.get(id),
+            Some(aliases::Route::Qwen4 { dflash: true, .. })))
+    }
+
     // A DFlash2 worker can preview a greedy or sampled block without
     // accepting a grammar or penalty inside that block.
     pub(super) fn preview_worker(&self, id: &str) -> bool {
-        matches!(self, Self::Aliases(routes) if matches!(routes.get(id),
-            Some(aliases::Route::DSpine { .. } | aliases::Route::Qwen4 { dflash: true, .. })))
+        self.dspine_worker(id) || self.dflash_worker(id)
     }
 
     // Both DSpine owners compare each proposal with the actual target pick,
@@ -340,6 +346,10 @@ mod tests {
         assert!(routed.verifies_host_picks("draft"));
         assert!(routed.dspine_worker("draft"));
         assert!(routed.preview_worker("draft"));
+        assert!(routed.dflash_worker("dflash"));
+        for id in ["draft", "token", "wave", "DFLASH"] {
+            assert!(!routed.dflash_worker(id));
+        }
         assert!(routed.preview_worker("dflash"));
         assert!(!routed.verifies_host_picks("dflash"));
         assert!(!routed.preview_worker("token"));

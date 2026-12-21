@@ -21,8 +21,26 @@ impl Attention {
         shape: &Shape,
         rows: u64,
     ) -> Result<Option<Self>> {
+        Self::from_graph_rows_mode(node, shape, rows, false)
+    }
+
+    /// The same three products for an opt-in wide prompt-only step (`rows` in `{128, 256}`).
+    pub(super) fn from_graph_wide_prompt(
+        node: &NodeIoView<'_>,
+        shape: &Shape,
+        rows: u64,
+    ) -> Result<Option<Self>> {
+        Self::from_graph_rows_mode(node, shape, rows, true)
+    }
+
+    fn from_graph_rows_mode(
+        node: &NodeIoView<'_>,
+        shape: &Shape,
+        rows: u64,
+        allow_wide_prompt: bool,
+    ) -> Result<Option<Self>> {
         let [a, b, c] = [&node.inputs[0], &node.inputs[1], &node.outputs[0]];
-        if width(shape) != Some(rows)
+        if width(shape, allow_wide_prompt) != Some(rows)
             || a.persistent
             || c.persistent
             || b.persistent != (shape.batch == 1)
@@ -47,9 +65,11 @@ impl Attention {
     }
 
     // TODO(rusty-bends-overhaul): Batch planes partition three disjoint tensors without a transpose copy or reduction split.
+    // Wide prompt indexer products (m > 256) split along M in 64-row chunks so each FP32 op stays <= 64 tiles through 1M context.
     pub(in super::super) fn bind(&self, buffers: [Span; 3]) -> Result<Vec<Fp32Gemm>> {
         let [a, b, c] = buffers;
-        if width(&self.shape).is_none()
+        let allow_wide = self.shape.m > 256 || self.shape.batch > 128;
+        if width(&self.shape, allow_wide).is_none()
             || buffers.map(|s| s.bytes()) != self.sizes()
             || a.overlaps(b)
             || a.overlaps(c)
@@ -65,24 +85,46 @@ impl Attention {
             (BLayout::Kn, n)
         };
         let mut products = Vec::new();
-        for i in 0..s.batch {
-            let plane = |x: Span| {
-                let bytes = x.bytes() / s.batch;
-                x.subspan(i * bytes, bytes).map_err(|e| e.to_string())
-            };
-            let (a, b, c) = (plane(a)?, plane(b)?, plane(c)?);
-            products.push(
-                Fp32Gemm::new(
-                    m,
-                    k,
-                    n,
-                    layout,
-                    Bf16Matrix::new(a.address(), a.bytes(), k),
-                    Bf16Matrix::new(b.address(), b.bytes(), ldb),
-                    Fp32Matrix::new(c.address(), c.bytes(), n),
-                )
-                .map_err(|e| e.to_string())?,
-            );
+        if s.batch == 1 && m > 256 && m.is_multiple_of(64) {
+            let chunks = u64::from(m / 64);
+            let a_chunk = a.bytes() / chunks;
+            let c_chunk = c.bytes() / chunks;
+            for i in 0..chunks {
+                let a_i = a.subspan(i * a_chunk, a_chunk).map_err(|e| e.to_string())?;
+                let c_i = c.subspan(i * c_chunk, c_chunk).map_err(|e| e.to_string())?;
+                products.push(
+                    Fp32Gemm::new(
+                        64,
+                        k,
+                        n,
+                        layout,
+                        Bf16Matrix::new(a_i.address(), a_i.bytes(), k),
+                        Bf16Matrix::new(b.address(), b.bytes(), ldb),
+                        Fp32Matrix::new(c_i.address(), c_i.bytes(), n),
+                    )
+                    .map_err(|e| e.to_string())?,
+                );
+            }
+        } else {
+            for i in 0..s.batch {
+                let plane = |x: Span| {
+                    let bytes = x.bytes() / s.batch;
+                    x.subspan(i * bytes, bytes).map_err(|e| e.to_string())
+                };
+                let (a, b, c) = (plane(a)?, plane(b)?, plane(c)?);
+                products.push(
+                    Fp32Gemm::new(
+                        m,
+                        k,
+                        n,
+                        layout,
+                        Bf16Matrix::new(a.address(), a.bytes(), k),
+                        Bf16Matrix::new(b.address(), b.bytes(), ldb),
+                        Fp32Matrix::new(c.address(), c.bytes(), n),
+                    )
+                    .map_err(|e| e.to_string())?,
+                );
+            }
         }
         Fp32Batch::new(&products).map_err(|e| e.to_string())?;
         Ok(products)
@@ -92,7 +134,7 @@ impl Attention {
 // TODO(rusty-bends-overhaul): Packed rows widen the indexer product in M and add
 // one plane per row and KV head to the gathered products. Each plane keeps the
 // one-row M, K and N.
-fn width(s: &Shape) -> Option<u64> {
+fn width(s: &Shape, allow_wide_prompt: bool) -> Option<u64> {
     if s.output != "f32" {
         return None;
     }
@@ -101,7 +143,9 @@ fn width(s: &Shape) -> Option<u64> {
         (8, 256, 2176, true) | (8, 2176, 256, false) if s.batch.is_multiple_of(2) => s.batch / 2,
         _ => return None,
     };
-    super::WIDTHS.contains(&rows).then_some(rows)
+    (super::WIDTHS.contains(&rows)
+        || (allow_wide_prompt && super::super::wide_prompt::is_wide_rows(rows)))
+    .then_some(rows)
 }
 
 impl Bindings<'_> {

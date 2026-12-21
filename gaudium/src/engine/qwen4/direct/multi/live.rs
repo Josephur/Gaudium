@@ -1,7 +1,7 @@
 mod confidence;
 mod image;
 mod request;
-mod reset;
+pub(super) mod reset;
 mod speculate;
 mod taps;
 use super::super::planner::WIDTHS;
@@ -79,8 +79,9 @@ impl<'a> Pair<'a> {
         buf: Buffers,
         p: &'a RowsPlan,
         auth: &Auth<'_>,
+        prefill_commit: bool,
     ) -> Result<Self> {
-        Self::with_vision(s, lease, buf, p, auth, false)
+        Self::with_vision(s, lease, buf, p, auth, false, prefill_commit)
     }
 
     fn with_vision(
@@ -90,17 +91,19 @@ impl<'a> Pair<'a> {
         p: &'a RowsPlan,
         auth: &Auth<'_>,
         vision: bool,
+        prefill_commit: bool,
     ) -> Result<Self> {
         let t = p.rows;
         let width = rows::Rows::new(t.min(8).try_into()?)?;
         let mut set = Active::new();
-        let storage = s.alloc_compact_routes(ROUTES)?;
+        let storage = s.alloc_compact_routes(route_bytes(t))?;
         let bind = || p.bind(buf.model.span(), buf.scratch.span());
         let seq = Bound {
             p,
             b: bind()?,
             odd: false,
             id_lines: buf.ids.span().subspan(0, line_bytes(t))?,
+            prefill_commit,
         }
         .lower(storage.span())?;
         let layout = window::pack(&seq.ops, auth)?;
@@ -122,32 +125,36 @@ impl<'a> Pair<'a> {
             };
             set.insert(name, (handle, entry));
         }
-        let mut pairs = vec![];
         let mut lookup = [None, None];
-        let mut counts = None;
-        for odd in [false, true] {
-            lease.verify()?;
-            let b = Bound {
-                p,
-                b: bind()?,
-                odd,
-                id_lines: buf.ids.span().subspan(0, line_bytes(t))?,
-            };
-            let seq = b.lower(storage.span())?;
-            let curr = (seq.stock, seq.published.clone());
-            if counts.as_ref().is_some_and(|c| c != &curr) {
-                return Err("route offset drift".into());
-            }
-            counts = Some(curr);
-            // TODO(rusty-bends-overhaul): stock positions are cleared and checked
-            // before either parity can be selected or any kernel reaches hardware.
-            let clear = vec![0; storage.bytes() as usize];
-            s.upload(storage, &clear)?;
-            if s.download(storage)? != clear {
-                return Err("route init drift".into());
-            }
-            let mut parts = vec![];
-            for mut section in seq.sections(p)? {
+        // TODO(rusty-bends-overhaul): own each section before readback, so
+        // failing either parity also unwinds the partially built parity.
+        let mut pairs = [Vec::new(), Vec::new()];
+        let prepared = (|| -> Result<_> {
+            let mut counts = None;
+            for odd in [false, true] {
+                lease.verify()?;
+                let b = Bound {
+                    p,
+                    b: bind()?,
+                    odd,
+                    id_lines: buf.ids.span().subspan(0, line_bytes(t))?,
+                    prefill_commit,
+                };
+                let seq = b.lower(storage.span())?;
+                let curr = (seq.stock, seq.published.clone());
+                if counts.as_ref().is_some_and(|c| c != &curr) {
+                    return Err("route offset drift".into());
+                }
+                counts = Some(curr);
+                // TODO(rusty-bends-overhaul): stock positions are cleared and checked
+                // before either parity can be selected or any kernel reaches hardware.
+                let clear = vec![0; storage.bytes() as usize];
+                s.upload(storage, &clear)?;
+                if s.download(storage)? != clear {
+                    return Err("route init drift".into());
+                }
+                let parts = &mut pairs[usize::from(odd)];
+                for mut section in seq.sections(p)? {
                 if vision && t == image::ROWS as u64 && parts.is_empty() {
                     let prefix = image::split_lookup(&mut section, t)?;
                     let dag = s.prepare_tiled_mixed_pipeline(|binder| {
@@ -156,64 +163,78 @@ impl<'a> Pair<'a> {
                         }).collect::<Result<Vec<_>>>()?;
                         binder.with_tiled_dependencies(nodes)
                     }).map_err(|e| format!("prepare token gathers T{t} odd={odd}: {e}"))?;
+                    lookup[usize::from(odd)] = Some(dag);
+                    let dag = lookup[usize::from(odd)].as_ref().ok_or("missing token gather prefix")?;
                     if dag.uses_compact_mme() || dag.increments() == 0 {
                         return Err("invalid token gather prefix".into());
                     }
-                    s.verify_program(&dag)?;
-                    lookup[usize::from(odd)] = Some(dag);
+                    s.verify_program(dag)?;
                 }
-                let mandatory = section.controls();
-                let dag = s
-                    .prepare_tiled_mixed_pipeline(|binder| {
-                        let operations = section
-                            .ops
-                            .iter()
-                            .zip(mandatory)
-                            .enumerate()
-                            .map(|(i, (op, after))| {
-                                Ok(Node {
-                                    op: op
-                                        .bind(binder, &set)
-                                        .map_err(|e| format!("node {i}: {e}"))?,
-                                    after,
+
+                    let mandatory = section.controls();
+                    let dag = s
+                        .prepare_tiled_mixed_pipeline(|binder| {
+                            let operations = section
+                                .ops
+                                .iter()
+                                .zip(mandatory)
+                                .enumerate()
+                                .map(|(i, (op, after))| {
+                                    Ok(Node {
+                                        op: op
+                                            .bind(binder, &set)
+                                            .map_err(|e| format!("node {i}: {e}"))?,
+                                        after,
+                                    })
                                 })
-                            })
-                            .collect::<Result<Vec<_>>>()?;
-                        let nodes = binder
-                            .with_tiled_dependencies(operations)
-                            .map_err(|e| format!("dependencies: {e}"))?;
-                        Ok(nodes)
-                    })
-                    .map_err(|e| {
-                        format!(
-                            "prepare T{t} odd={odd} part {} ({} nodes, {} pages available): {e}",
-                            parts.len(),
-                            section.ops.len(),
-                            s.free_command_pages()
-                        )
-                    })?;
-                let wins = dag.window_increments();
-                if !dag.uses_compact_mme()
-                    || wins.is_empty()
-                    || wins.iter().any(|&n| n == 0 || n >= 128)
-                    || wins.iter().sum::<u32>() != dag.increments()
-                {
-                    return Err(format!("unexpected completion plan T{t}: {wins:?}").into());
+                                .collect::<Result<Vec<_>>>()?;
+                            let nodes = binder
+                                .with_tiled_dependencies(operations)
+                                .map_err(|e| format!("dependencies: {e}"))?;
+                            Ok(nodes)
+                        })
+                        .map_err(|e| {
+                            format!(
+                                "prepare T{t} odd={odd} part {} ({} nodes, {} pages available): {e}",
+                                parts.len(),
+                                section.ops.len(),
+                                s.free_command_pages()
+                            )
+                        })?;
+                    parts.push(Part {
+                        program: dag,
+                        stock: section.ops.iter().map(Work::stock).sum(),
+                        batches: section.layers * route_batches(t) as u32,
+                    });
+                    let dag = &parts.last().ok_or("missing prepared section")?.program;
+                    let wins = dag.window_increments();
+                    if !dag.uses_compact_mme()
+                        || wins.is_empty()
+                        || wins.iter().any(|&n| n == 0 || n >= 128)
+                        || wins.iter().sum::<u32>() != dag.increments()
+                    {
+                        return Err(format!("unexpected completion plan T{t}: {wins:?}").into());
+                    }
+                    s.verify_program(dag)?;
                 }
-                s.verify_program(&dag)?;
-                parts.push(Part {
-                    program: dag,
-                    stock: section.ops.iter().map(Work::stock).sum(),
-                    batches: section.layers * route_batches(t) as u32,
-                });
             }
-            pairs.push(parts);
-        }
-        let (_, published) = counts.ok_or("no resident programs")?;
+            let (_, published) = counts.ok_or("no resident programs")?;
+            Ok((published, bind()?))
+        })();
+        let (published, bindings) = match prepared {
+            Ok(value) => value,
+            Err(e) => {
+                let cleanup = super::cleanup::release_all(
+                    pairs.into_iter().flatten().map(|part| part.program).chain(lookup.into_iter().flatten()),
+                    |p| s.release(p),
+                );
+                return super::cleanup::finish(Err(e), "release incomplete pair", cleanup);
+            }
+        };
         Ok(Self {
             plan: p,
-            bindings: bind()?,
-            programs: pairs.try_into().map_err(|_| "missing program parity")?,
+            bindings,
+            programs: pairs,
             lookup,
             storage,
             published,
@@ -238,6 +259,7 @@ struct Session<'s, 'p> {
     ple: &'s HostPle,
     pairs: Vec<Pair<'p>>,
     counters: Option<(Reports, Reports)>,
+    prefill_commit: bool,
 }
 fn control(value: usize) -> Result<[u8; 4]> {
     Ok(i32::try_from(value)?.to_le_bytes())
@@ -265,20 +287,31 @@ struct Lane {
     odd: bool,
     prev: usize,
     slot: usize,
+    /// Cursor at which the current `S_in` parity buffer already holds exact committed FP32 GDN
+    /// state. When `pos == rp_first`, the next recurrence step skips replay (`NR == 0`).
+    rp_first: usize,
+    /// Last control word uploaded to device `sp_rp_first` (`Some(0)` immediately after reset).
+    device_rp_first: Option<i32>,
     ctx: PleContext,
 }
 impl Lane {
     fn new(s: &Session<'_, '_>) -> Self {
+        Self::with_limit(&s.ple.cfg, s.pairs[0].plan.max_ctx as usize)
+    }
+    fn with_limit(cfg: &crate::engine::qwen4_ple::PleConfig, limit: usize) -> Self {
         Self {
-            limit: s.pairs[0].plan.max_ctx as usize,
+            limit,
             pos: 0, odd: false, prev: 1, slot: 0,
-            ctx: PleContext::new(&s.ple.cfg),
+            rp_first: 0, device_rp_first: Some(0),
+            ctx: PleContext::new(cfg),
         }
     }
 
     // TODO(rusty-bends-overhaul): only committed inputs advance PLE and
-    // cursor. The previous step's row, never the proposal width, selects state.
-    fn advance(&mut self, t: &[i32], count: usize) -> Result<()> {
+    // cursor. The previous step's row, never the proposal width, selects conv/PLE state.
+    // `rp_first` advances to `self.pos` iff the completed step committed exact post-prefix
+    // FP32 GDN state directly into `S_out` for `count` rows.
+    fn advance(&mut self, t: &[i32], count: usize, committed_gdn_state: bool) -> Result<()> {
         if count == 0
             || count > t.len()
             || self
@@ -293,6 +326,9 @@ impl Lane {
         self.slot = count - 1;
         self.prev = t.len();
         self.odd = !self.odd;
+        if committed_gdn_state {
+            self.rp_first = self.pos;
+        }
         Ok(())
     }
 }
@@ -307,10 +343,10 @@ impl Session<'_, '_> {
         }
         Ok(())
     }
-    fn step(&mut self, l: &Lane, input: &[i32]) -> Result<Reply> {
-        self.step_with(l, input, None)
+    fn step(&mut self, l: &mut Lane, input: &[i32]) -> Result<Reply> {
+        self.step_with(l, input, None, None).map(|(r, _)| r)
     }
-    fn step_with(&mut self, l: &Lane, input: &[i32], residual: Option<&[u8]>) -> Result<Reply> {
+    fn step_with(&mut self, l: &mut Lane, input: &[i32], residual: Option<&[u8]>, commit_rows: Option<usize>) -> Result<(Reply, bool)> {
         self.lease.verify()?;
         if crate::signals::term_requested() {
             return Err("stop requested between steps".into());
@@ -328,12 +364,31 @@ impl Session<'_, '_> {
         {
             return Err("invalid state cursor or token".into());
         }
+        let commit_capable = self.prefill_commit && replay::prefill_commit_width(t as u64);
+        let effective_commit = match commit_rows {
+            Some(n) => {
+                if n == 0 || n > t {
+                    return Err("invalid prefill commit prefix".into());
+                }
+                if commit_capable {
+                    n
+                } else {
+                    0
+                }
+            }
+            None => 0,
+        };
+        let rp_word = replay::encode_rp_control(l.rp_first, effective_commit, t, commit_capable)?;
         let span = |n: &str| pair.bindings.tensor(n, l.odd);
         let start = self.counters.map(|_| Instant::now());
         let mut ple = vec![0; 4096 * t];
-        self.ple.tables[0]
-            .1
-            .lookup_bf16_bytes(&l.ctx, input, &mut ple)?;
+        let table = &self.ple.tables[0].1;
+        if cfg!(feature = "q4-direct-single") && commit_rows.is_some() && t <= 64 {
+            // Avoid spawning a worker per group of 16 embedding rows on short prompts.
+            table.lookup_with_worker_limit(&l.ctx, input, &mut ple, 8)?;
+        } else {
+            table.lookup_bf16_bytes(&l.ctx, input, &mut ple)?;
+        }
         super::super::finite(&[&ple])?;
         let prepared = start.map(|_| Instant::now());
         self.buf.put(self.s, span("L1_ple_emb")?, &ple)?;
@@ -347,6 +402,11 @@ impl Session<'_, '_> {
         }
         self.buf.put(self.s, span("cursor")?, &control(l.pos)?)?;
         self.buf.put(self.s, span("a_in")?, &control(l.slot)?)?;
+        if l.device_rp_first != Some(rp_word) {
+            self.buf
+                .put(self.s, span("sp_rp_first")?, &rp_word.to_le_bytes())?;
+            l.device_rp_first = Some(rp_word);
+        }
         self.lease.verify()?;
         let uploaded = prepared.map(|_| Instant::now());
         let parity = usize::from(l.odd);
@@ -369,16 +429,41 @@ impl Session<'_, '_> {
                 self.lease.verify()?;
             }
         }
+        let trimmed = group::t64_route_trim(
+            t as u64,
+            self.prefill_commit,
+            pair.plan.batched,
+            pair.plan.prompt_only,
+        );
+        let active_rows = if effective_commit > 0 {
+            effective_commit
+        } else {
+            t
+        };
         for part in &pair.programs[parity] {
             let r = self.s.run(&part.program)?;
-            if r.mme_passthrough != part.stock
-                || !rows::counters(
+            let routed_ok = if trimmed {
+                let batches_per_layer = route_batches(t as u64) as u32;
+                let section_layers = if part.batches.is_multiple_of(batches_per_layer) {
+                    part.batches / batches_per_layer
+                } else {
+                    0
+                };
+                rows::trimmed_t64_counters(
+                    section_layers,
+                    active_rows,
+                    r.mme_patched.into(),
+                    r.mme_skipped.into(),
+                )
+            } else {
+                rows::counters(
                     pair.widths,
                     part.batches,
                     r.mme_patched.into(),
                     r.mme_skipped.into(),
                 )
-            {
+            };
+            if r.mme_passthrough != part.stock || !routed_ok {
                 return Err(format!(
                     "T{t} step routing {}/{}/{} expected stock={}",
                     r.mme_patched, r.mme_skipped, r.mme_passthrough, part.stock
@@ -407,11 +492,14 @@ impl Session<'_, '_> {
             stats.upload += uploaded - prepared;
             stats.readout += readback.elapsed();
         }
-        Ok(Reply {
-            tokens,
-            count,
-            repicked: false,
-        })
+        Ok((
+            Reply {
+                tokens,
+                count,
+                repicked: false,
+            },
+            effective_commit > 0,
+        ))
     }
 }
 
@@ -422,6 +510,7 @@ pub(in crate::engine::qwen4::direct) struct Setup {
     libraries: Vec<Library>,
     draft: Option<speculate::Plans>,
     scratch: u64,
+    prefill_commit: bool,
     pub(in crate::engine::qwen4::direct) config: DagConfig,
     pub(in crate::engine::qwen4::direct) report: MemReport,
 }
@@ -438,6 +527,7 @@ impl Setup {
         // A long session never launches wide prefill. Its K/V gathers need
         // only as many rows as the largest verification step.
         let widest = if max_ctx == super::super::super::KV_CHUNK { super::super::planner::RING } else { 8 };
+        let prefill_commit = replay::prefill_commit_env()? && widest == 64 && dir.is_some();
         let plans = WIDTHS
             .into_iter()
             .filter(|&t| t <= widest)
@@ -452,7 +542,7 @@ impl Setup {
         }
         let libraries = plans
             .iter()
-            .map(|p| proof(p, pins))
+            .map(|p| proof(p, pins, prefill_commit))
             .collect::<Result<Vec<_>>>()?;
         let draft = dir.map(|dir| speculate::Plans::create(dir, pins, spec, &plans)).transpose()?;
         let [weights, state, temp] = draft.as_ref().map_or([0; 3], speculate::Plans::memory);
@@ -537,6 +627,7 @@ impl Setup {
             libraries,
             draft,
             scratch,
+            prefill_commit,
             config,
             report,
         })
@@ -557,6 +648,18 @@ impl Setup {
         if !s.has_compact_mme() || s.hbm_max_alloc() < cap {
             return Err("Direct verifier needs one contiguous model segment".into());
         }
+        if self.prefill_commit {
+            eprintln!(
+                "[gaudium] Qwen4 Direct T32/T64 prefill GDN commit enabled ({}; bypasses next-panel and first-decode GDN replay)",
+                replay::GDN_F32RC_FILE
+            );
+            #[cfg(feature = "q4-direct-t64-trim")]
+            eprintln!(
+                "[gaudium] Qwen4 Direct T64 padded-row route trim enabled ({}, {})",
+                group::GROUP_TRIM,
+                group::COMB_PAD
+            );
+        }
         let buf = Buffers {
             model: s.alloc_hbm(cap)?,
             scratch: s.alloc_hbm(self.scratch)?,
@@ -566,7 +669,7 @@ impl Setup {
         for (p, lib) in self.plans.iter().zip(&self.libraries) {
             let auth = lib.authenticate(rows::Rows::new(p.rows.min(8).try_into()?)?)?;
             pairs.push(
-                Pair::with_vision(s, lease, buf, p, &auth, vision.is_some())
+                Pair::with_vision(s, lease, buf, p, &auth, vision.is_some(), self.prefill_commit)
                     .map_err(|e| format!("Direct target T{} setup: {e}", p.rows))?,
             );
         }
@@ -578,6 +681,7 @@ impl Setup {
             ple,
             pairs,
             counters: None,
+            prefill_commit: self.prefill_commit,
         };
         let draft = match &self.draft {
             Some(plans) => Proposer::Flash(Box::new(

@@ -120,12 +120,13 @@ fn cases(rows: Rows) -> BTreeMap<String, (Program, Vec<Tensor>)> {
 
 #[test]
 fn only_admitted_widths_have_contracts() {
-    for rows in [0, 1, 3, 5, 6, 7, 9, 17, 33, 65, u64::MAX] {
+    for rows in [0, 1, 3, 5, 6, 7, 9, 15, 17, 33, 65, u64::MAX] {
         assert!(Rows::new(rows).is_err(), "{rows}");
     }
     assert_eq!(Rows::new(2), Ok(Rows::TWO));
     assert_eq!(Rows::new(4), Ok(Rows::FOUR));
-    assert_eq!(Rows::ALL.map(Rows::get), [2, 4, 8, 32, 64]);
+    assert_eq!(Rows::new(16), Ok(Rows::SIXTEEN));
+    assert_eq!(Rows::ALL.map(Rows::get), [2, 4, 8, 16, 32, 64]);
     assert_eq!(Rows::FOUR.bytes(2048, 2), 16384);
     for rows in Rows::ALL {
         // Routes stay with their one-row contracts and their own planner.
@@ -170,7 +171,7 @@ fn row_contracts_accept_only_the_batched_graph_shapes_and_grids() {
                 "argmax_fwd_bf16" => grid.grid[0] = r,
                 _ => unreachable!(),
             }
-            if r >= 32 {
+            if r >= 16 {
                 match guid.as_str() {
                     "silu_fwd_bf16" => grid.box_size[0] = r / 8,
                     "gaudium_moe_act" => grid.box_size[1] = r / 16,
