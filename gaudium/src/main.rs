@@ -1049,7 +1049,8 @@ fn print_usage() {
          \x20                       and ends after GAUDIUM_MG_PF_PROF.\n\
          \x20 GAUDIUM_DIRECT_STEP_PROF  first,count = print the device and host time of Muse\n\
          \x20                       Glimmer Direct decode submissions first..first+count (one-row\n\
-         \x20                       steps, block passes and drafter programs, counted together).\n\
+         \x20                       steps, block passes and drafter programs, counted together)\n\
+         \x20                       and the host time of a draft cycle's parts between them.\n\
          \x20 GAUDIUM_PAGES_BENCH  Parts mme,tpc,unit,shapes,rows,dense,trace,overlap = before a Muse Glimmer Direct\n\
          \x20                       load, time the building blocks of paged prompt attention on\n\
          \x20                       scratch memory, print them and stop without loading a model.\n\

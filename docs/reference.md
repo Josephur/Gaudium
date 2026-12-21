@@ -1044,7 +1044,8 @@ Engine environment variables:
                         and ends after GAUDIUM_MG_PF_PROF.
   GAUDIUM_DIRECT_STEP_PROF  first,count = print the device and host time of Muse
                         Glimmer Direct decode submissions first..first+count (one-row
-                        steps, block passes and drafter programs, counted together).
+                        steps, block passes and drafter programs, counted together)
+                        and the host time of a draft cycle's parts between them.
   GAUDIUM_PAGES_BENCH  Parts mme,tpc,unit,shapes,rows,dense,trace,overlap = before a Muse Glimmer Direct
                         load, time the building blocks of paged prompt attention on
                         scratch memory, print them and stop without loading a model.

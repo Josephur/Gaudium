@@ -127,17 +127,35 @@ fn step_window(value: &str) -> Option<(u64, u64)> {
     Some((first.trim().parse().ok()?, count.trim().parse().ok()?))
 }
 
+static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Submission `call` of the process is inside the window of `GAUDIUM_DIRECT_STEP_PROF`.
+fn reports(call: u64) -> bool {
+    static WINDOW: OnceLock<Option<(u64, u64)>> = OnceLock::new();
+    let window = *WINDOW.get_or_init(|| step_window(&std::env::var("GAUDIUM_DIRECT_STEP_PROF").unwrap_or_default()));
+    window.is_some_and(|(first, count)| call >= first && call - first < count)
+}
+
+/// Host work between marked submissions (transfers, picking): inside the window of
+/// `GAUDIUM_DIRECT_STEP_PROF`, print the time since `since` and return the time now, so
+/// that successive parts chain.
+pub(crate) fn host_part(what: &str, since: std::time::Instant) -> std::time::Instant {
+    let now = std::time::Instant::now();
+    let call = CALLS.load(std::sync::atomic::Ordering::Relaxed);
+    if reports(call) {
+        eprintln!("[direct-step] before call={call} host {what}: ms={:.3}", (now - since).as_secs_f64() * 1e3);
+    }
+    now
+}
+
 /// Run `seq` as the engine otherwise would (`streamed`: one streamed program, else a drained
 /// sequence). With `GAUDIUM_DIRECT_STEP_PROF=first,count`, submissions `first..first + count`
 /// of the process (counted over every call of this function) run with device markers
 /// instead and print one line: programs, wall time, the device spans of the programs, the
 /// gaps between them and the host's own share.
 pub(crate) fn run_marked(s: &mut DagSession, seq: &[&PreparedDag], streamed: bool, what: &str) -> Result<(), Error> {
-    static WINDOW: OnceLock<Option<(u64, u64)>> = OnceLock::new();
-    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let window = *WINDOW.get_or_init(|| step_window(&std::env::var("GAUDIUM_DIRECT_STEP_PROF").unwrap_or_default()));
     let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if !window.is_some_and(|(first, count)| call >= first && call - first < count) {
+    if !reports(call) {
         match (streamed, seq) {
             (true, [one]) => drop(s.run_streamed(one)?),
             _ => drop(s.run_sequence(seq)?),
