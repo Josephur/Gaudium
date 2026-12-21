@@ -131,15 +131,17 @@ void main() {
         fill += vec3(.17,.73,1.)*.76*max(0.,1.-min(bus.x,bus.y));
       }
     } else if (mat == 3.) {
-      fill = tone * (.045 + .095*q.y + .15*pow(max(0.,cos(uv.x*55.)),6.));
+      fill = tone * (.022 + .045*q.y + .06*pow(max(0.,cos(uv.x*55.)),6.));
     } else {
       vec2 p = q * 12.;
       float etch = max(0.,1.-abs(fract(p.y)-.5)/max(.01,fwidth(p.y)));
       float detail = (etch*.25+dots(p))*(.45+.45*random(floor(p)));
-      fill = tone * (metal + detail*.7 + picked*.24);
-      fill += tone * exp2(-abs(edge - 3.)*1.8)*.5;
+      fill = vec3(.004,.012,.036) + tone * (.035 + .025*q.y + detail*.12 + picked*.16);
     }
-    o = vec4(fill + tone*(.28*glow + .92*line + picked*.56*glow) + vec3(.28*line),1.);
+    float g = mat >= 3. ? .06 : .22;
+    float rim = mat >= 3. ? .24 : .92;
+    float spec = mat >= 3. ? .07 : .2;
+    o = vec4(fill + tone*(g*glow + rim*line + picked*.45*glow) + vec3(spec*line),1.);
     return;
   }
   vec2 size = vec2(.415,1.);
@@ -230,6 +232,9 @@ uniform vec3 marks[16]; // local U, V and intensity
 uniform vec3 focusPoint;
 uniform vec3 basisU;
 uniform vec3 basisV;
+uniform vec4 unitState[5];
+uniform vec4 busA[13];
+uniform vec4 busB[13];
 out float shape;
 void main() {
   float lane = float(gl_InstanceID);
@@ -266,15 +271,137 @@ void main() {
     tint = vec3(0.,1.,.84);
     power = mark.z;
     shape = 1.;
-  } else {
+  } else if (kind == 4) {
+    vec4 st = unitState[0];
     p = focusPoint;
-    size = 66.;
-    tint = vec3(1.,.43,.04);
-    power = .72+.12*sin(time*3.);
+    size = mix(42., 78., st.x);
+    vec3 okTone = vec3(1., .46, .06);
+    vec3 warnTone = vec3(1., .24, .05);
+    tint = mix(okTone, warnTone, st.z);
+    float pulse = st.z > .5 ? (.55 + .45*sin(time*6.5)) : (.85 + .15*sin(time*3.));
+    power = (.12 + .88*st.x) * pulse;
     shape = 2.;
+  } else {
+    int bus = gl_InstanceID;
+    vec4 A = busA[bus], B = busB[bus];
+    int bank = int(A.w + .5);
+    vec4 st = unitState[bank];
+    float flow = st.w;
+    float dir = B.w;
+    float u = fract(a + time * (.18 + .52 * flow) * (0.8 + 0.3 * b) * dir);
+    p = mix(A.xyz, B.xyz, u);
+    p.y += .02;
+    size = 4.2 + 5.5 * flow * (.6 + .4*b);
+    vec3 baseTint = bank == 0 ? vec3(1., .74, .38)
+      : bank == 1 ? vec3(.65, .53, 1.)
+      : bank == 2 ? vec3(.22, .9, 1.)
+      : vec3(1., .47, .83);
+    tint = mix(baseTint, vec3(1., .44, .12), st.z * .75);
+    power = flow * (.45 + .65 * sin(u * 3.14159)) * (.68 + .32 * sin(time * 3. + seed));
+    shape = 0.;
   }
   gl_PointSize = max(1., size*density*clamp(lens.z/97.,.54,1.6));
   gl_Position = project(p);
+}
+`;
+
+export const chipGlow = prologue + `
+in vec2 uv;
+flat in vec3 tone;
+flat in vec4 surface; // bank, selected, unitIndex, 0
+out vec4 o;
+uniform float density;
+uniform float time;
+uniform vec4 unitState[5];
+uniform float coreLevel[24];
+float random(vec2 p) {
+  vec3 a = fract(vec3(p.xyx)*vec3(.1031,.1030,.0973));
+  a += dot(a,a.yzx+33.33);
+  return fract((a.x+a.y)*a.z);
+}
+float dots(vec2 p) {
+  vec2 delta = (fract(p)-.5)/max(fwidth(p), vec2(.0001));
+  return exp2(-3.7*dot(delta,delta)/(density*density));
+}
+void main() {
+  int bank = int(surface.w + .5);
+  float picked = surface.y;
+  int idx = int(surface.z + .5);
+  vec4 st = unitState[bank];
+  float act = st.x;
+  vec2 q = uv * .5 + .5;
+  float shimmer = 1.;
+  if (bank == 2) {
+    act *= coreLevel[clamp(idx, 0, 23)];
+    shimmer = .88 + .12 * sin(time * 3.6 + float(idx) * .7);
+  } else if (bank == 1) {
+    float pairWave = .86 + .14 * sin(time * 4.2 + float(idx) * 1.57);
+    act *= mix(1., pairWave, clamp(st.y * 2., 0., 1.));
+    shimmer = .9 + .1 * sin(time * 2.4 + q.x * 4. + float(idx));
+  } else if (bank == 3) {
+    float pair = floor(float(idx) * .5);
+    float sub = st.z > .5 ? 1. : (.58 + .42 * max(0., cos(time * 3.4 + pair * 1.4)));
+    act *= sub;
+    shimmer = st.z > .5 ? (.72 + .28 * sin(time * 6.)) : 1.;
+  } else if (bank == 4) {
+    float wave = .75 + .25 * sin(q.y * 12. - time * 4.5);
+    float wave2 = .75 + .25 * sin(q.y * 12. + time * 4.5);
+    shimmer = .65 + .35 * max(wave, wave2);
+  } else {
+    shimmer = st.z > .5 ? (.65 + .35 * sin(time * 6.5)) : (.85 + .15 * sin(time * 3.5));
+  }
+  vec2 width = max(fwidth(uv), vec2(.0001));
+  vec2 dist = (1. - abs(uv)) / width;
+  float edge = max(0., min(dist.x, dist.y)) / density;
+  float glow = exp2(-edge * .26);
+  float line = 1. - smoothstep(.2, 1.35, edge);
+  vec2 p = q * (bank == 4 ? vec2(6., 26.) : vec2(10., 10.));
+  float grid = dots(p) * (.55 + .45 * random(floor(p)));
+  vec3 c = tone;
+  if (bank == 1 && st.y > .05) {
+    c = mix(c, vec3(.44, .76, 1.), st.y * .45 * (.5 + .5 * sin(time * 3. + float(idx))));
+  }
+  c = mix(c, vec3(1., .46, .12), st.z * (.58 + .32 * sin(time * 5.8)));
+  float power = act * shimmer;
+  vec3 body = c * ((.24 + .32 * grid) * power + .18 * picked * act);
+  vec3 rim = (c * (.72 * line + .48 * glow) + vec3(.25 * line)) * (power + .25 * picked * act);
+  o = vec4((body + rim) * 1.05, 0.);
+}
+`;
+
+export const chipBus = prologue + camera + `
+uniform vec4 busA[13];
+uniform vec4 busB[13];
+uniform vec4 unitState[5];
+uniform float time;
+out vec3 tint;
+out float power;
+out float side;
+void main() {
+  int bus = gl_InstanceID;
+  float t = float(gl_VertexID / 2) / 31.;
+  side = float(gl_VertexID & 1) * 2. - 1.;
+  vec4 A = busA[bus], B = busB[bus];
+  int bank = int(A.w + .5);
+  vec4 st = unitState[bank];
+  float flow = st.w;
+  float dir = B.w;
+  vec3 pos = mix(A.xyz, B.xyz, t);
+  pos.y += .015;
+  vec3 span = normalize(B.xyz - A.xyz);
+  vec4 p = project(pos);
+  vec4 p2 = project(pos + span * .05);
+  vec2 d = normalize(p2.xy / p2.w - p.xy / p.w + vec2(1e-6));
+  vec2 perp = vec2(-d.y, d.x);
+  p.xy += perp * side * 9. * p.w / lens.xy;
+  gl_Position = p;
+  vec3 baseTint = bank == 0 ? vec3(1., .74, .38)
+    : bank == 1 ? vec3(.65, .53, 1.)
+    : bank == 2 ? vec3(.22, .9, 1.)
+    : vec3(1., .47, .83);
+  tint = mix(baseTint, vec3(1., .44, .12), st.z * .75);
+  float pulse = .4 + .6 * sin(t * 18. - time * (2.5 + 6.5 * flow) * dir);
+  power = (.08 + .84 * flow * pulse) * sin(t * 3.14159);
 }
 `;
 export const mote = prologue + `

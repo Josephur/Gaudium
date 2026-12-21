@@ -1,4 +1,5 @@
 import { at, banks, board, camera, hit, stack } from './geometry.js';
+import { chipActivity } from './chip.js';
 import { gpu } from './gpu.js';
 import { fallback } from './fallback.js';
 import { clamp } from './trace.js';
@@ -21,15 +22,29 @@ function annotate(scene) {
   }
   if (scene.chip) {
     const nodes = banks.map((b,i) => {
-      const el = make('chip-label' + (scene.index === i ? ' chosen' : ''), b.label);
+      const el = make('chip-label' + (scene.index === i ? ' chosen' : ''));
       el.style.color = b.color;
+      const title = document.createElement('span');
+      title.textContent = b.label;
+      const badge = document.createElement('em');
+      el.append(title, badge);
       const items = scene.blocks.filter(p => p.id === i);
       const point = items[i === 1 ? 1 : i === 2 ? 1 : i === 3 ? 7 : 0].c;
-      return { el,point };
+      return { el, badge, point };
     });
-    return cam => {
+    const update = cam => {
       for (const {el,point} of nodes) move(el,...cam.project(point),' translate(-50%,-50%)');
     };
+    update.values = chipState => {
+      if (!chipState) return;
+      nodes.forEach(({el, badge}, i) => {
+        const b = chipState.banks[i];
+        if (badge.textContent !== b.badge) badge.textContent = b.badge;
+        el.style.setProperty('--level', b.level.toFixed(2));
+        el.dataset.state = b.warn ? 'warn' : b.standby ? 'standby' : 'ok';
+      });
+    };
+    return update;
   }
   const p = scene.selected;
   const line = make('leader'), pin = make('pin','Layer '+p.id);
@@ -147,8 +162,30 @@ export function stage(pick, notify) {
     }
     const dt = Math.min(.075,Math.max(0,(now-prevTime)/1000));
     prevTime = now;
-    const animate = scene.lanes > 0 && !motion.matches && !paused && !waiting && backend.name !== 'Canvas 2D';
+    const animate = (scene.chip || scene.lanes > 0) && !motion.matches && !paused && !waiting && backend.name !== 'Canvas 2D';
     if (animate) time += dt;
+    if (scene.chip && scene.chipGoal) {
+      if (!scene.chipDisplay || !animate) {
+        scene.chipDisplay = {
+          banks: scene.chipGoal.banks.map(b => ({ ...b })),
+          coreLevels: new Float32Array(scene.chipGoal.coreLevels),
+        };
+      } else {
+        const k = 1 - Math.exp(-12 * dt);
+        for (let i = 0; i < 5; i++) {
+          const dst = scene.chipDisplay.banks[i], src = scene.chipGoal.banks[i];
+          dst.level += (src.level - dst.level) * k;
+          dst.secondary += (src.secondary - dst.secondary) * k;
+          dst.warn += (src.warn - dst.warn) * k;
+          dst.flow += (src.flow - dst.flow) * k;
+          dst.standby = src.standby;
+          dst.badge = src.badge;
+        }
+        for (let i = 0; i < 24; i++) {
+          scene.chipDisplay.coreLevels[i] += (scene.chipGoal.coreLevels[i] - scene.chipDisplay.coreLevels[i]) * k;
+        }
+      }
+    }
     if (orbit) {
       orbitAngle += dt*.46;
       goal.yaw = (scene.chip ? .43 : .18) + (scene.chip ? .83 : .28)*Math.sin(orbitAngle);
@@ -191,22 +228,29 @@ export function stage(pick, notify) {
       scene.blocks = scene.faces;
     }
     updateLabels = annotate(scene);
+    if (chip && scene.chipGoal) updateLabels.values?.(scene.chipGoal);
     invalidate();
   }
-  function show(f,chip,index) {
+  function show(f,chip,index,prev = null) {
     const changed = scene?.chip !== chip;
     frame = f;
     const lanes = f.sample === 'ok' ? (f.routes ? 8 : f.rows) : 0;
     const committed = f.routes ? lanes : f.committed;
-    const next = [chip,index,f.layers,lanes,backend.name === 'Canvas 2D' ? committed : 0].join('/');
+    const chipState = chip ? chipActivity(f, prev) : null;
+    const chipKey = chip && backend.name === 'Canvas 2D' ? `${f.run}:${f.step}:${f.sample}` : 0;
+    const next = [chip,index,f.layers,lanes,backend.name === 'Canvas 2D' ? committed : 0,chipKey].join('/');
     if (key !== next) {
       key = next;
-      scene = { chip,index,lanes,committed };
+      scene = { chip,index,lanes,committed,chipGoal:chipState,chipDisplay:scene?.chipDisplay ?? null };
       if (changed) {
         reset();
         pose = {...goal};
+        scene.chipDisplay = null;
       }
       build();
+    } else if (chip) {
+      scene.chipGoal = chipState;
+      updateLabels?.values?.(chipState);
     }
     scene.committed = committed;
     schedule();

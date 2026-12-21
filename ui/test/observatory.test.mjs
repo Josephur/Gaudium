@@ -5,7 +5,8 @@ import {
   bf16, frame, layerCounts, livePlayback, LIVE_PAGE_MS, MAX_FRAMES, ordered, parseTrace, SCHEMA, split,
   timing, windowFor,
 } from '../js/observatory/trace.js';
-import { banks, board, camera, hit, stack } from '../js/observatory/geometry.js';
+import { banks, board, buses, camera, hit, stack } from '../js/observatory/geometry.js';
+import { chipActivity } from '../js/observatory/chip.js';
 import { scale } from '../js/observatory/timeline.js';
 
 const replay = readFileSync(new URL('../observatory/replay.json', import.meta.url), 'utf8');
@@ -131,7 +132,41 @@ test('projected centers select the same layer or logical resource on both render
     const {blocks} = board(2);
     assert.deepEqual(banks.map((_,i) => blocks.filter(p => p.id===i).length), [1,4,24,8,1]);
     for (const p of blocks) assert.equal(hit(blocks,cam,...cam.project(p.c)), p.id);
+    assert.equal(buses.length, 13);
   }
+});
+
+test('chipActivity maps prefill, steady decode, outside spikes, dense speculation and gaps', () => {
+  const prefill = chipActivity(moe.all[0], null);
+  assert.equal(prefill.banks[0].standby, true);
+  assert.equal(prefill.banks[0].flow, 0);
+  assert.equal(prefill.banks[0].badge, 'Standby');
+  assert.ok(prefill.banks[1].level > 0.75 && prefill.banks[2].level > 0.75 && prefill.banks[4].level > 0.75);
+
+  const dec = chipActivity(moe.frames[1], moe.frames[0]);
+  assert.equal(dec.banks[0].standby, false);
+  assert.equal(dec.banks[0].warn, 0);
+  assert.ok(dec.banks[0].flow > 0.4);
+  assert.ok(dec.banks[1].level > 0.7 && dec.banks[3].warn === 0);
+  assert.equal(dec.coreLevels.length, 24);
+  assert.ok(dec.summary.reuseCount >= 0 && dec.summary.reuseTotal === 320);
+
+  const spikes = windowFor(frames, 'moe-spikes');
+  const slowIdx = spikes.frames.findIndex(f => f.step === 107);
+  const spike = chipActivity(spikes.frames[slowIdx], spikes.frames[slowIdx - 1]);
+  assert.ok(spike.banks[1].level < 0.15 && spike.banks[2].level < 0.15 && spike.banks[4].level < 0.15);
+  assert.equal(spike.banks[3].warn, 1);
+  assert.match(spike.banks[3].badge, /% out$/);
+
+  const dStep = chipActivity(dense.frames[1], dense.frames[0]);
+  assert.ok(dStep.banks[0].level > dec.banks[0].level);
+  assert.ok(dStep.banks[4].level > dec.banks[4].level);
+  assert.ok(dStep.summary.draftRatio > 0.05);
+
+  const {routes: _omit, ...rest} = moe.frames[2];
+  const late = chipActivity(frame({...rest, sample: 'late'}), moe.frames[1]);
+  assert.equal(late.banks[0].warn, 1);
+  assert.equal(late.banks[0].badge, 'late');
 });
 
 test('the spike replay has the same routes and 48,723 µs outside submit on its slowest step', () => {
