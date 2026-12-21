@@ -90,8 +90,12 @@ pub(super) fn argmax_bf16(row: impl Iterator<Item = u16>) -> u32 {
 }
 
 pub(super) fn build_rope_tables() -> (Vec<u8>, Vec<u8>) {
+    build_rope_tables_len(MAX_CTX)
+}
+
+pub(super) fn build_rope_tables_len(max_ctx: u32) -> (Vec<u8>, Vec<u8>) {
     let half = (HEAD_DIM / 2) as usize;
-    let ctx = MAX_CTX as usize;
+    let ctx = max_ctx as usize;
     let mut inv_freq = Vec::with_capacity(half);
     for i in 0..half {
         inv_freq.push(1.0_f64 / ROPE_THETA.powf((2 * i) as f64 / f64::from(HEAD_DIM)));
@@ -127,7 +131,7 @@ pub(super) fn load_h6(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn upload_chunked(
+pub(super) fn upload_chunked(
     session: &mut DagSession,
     hbm: ResidentBuffer,
     base: u64,
@@ -177,7 +181,7 @@ fn upload_chunked(
     Ok(())
 }
 
-fn upload_padded_vocab(
+pub(super) fn upload_padded_vocab(
     session: &mut DagSession,
     hbm: ResidentBuffer,
     base: u64,
@@ -210,7 +214,7 @@ fn upload_padded_vocab(
     Ok(())
 }
 
-fn require_bf16<'a>(store: &'a SafetensorsStore, key: &str, expected_shape: &[u64]) -> Result<&'a [u8]> {
+pub(super) fn require_bf16<'a>(store: &'a SafetensorsStore, key: &str, expected_shape: &[u64]) -> Result<&'a [u8]> {
     let t = store.get(key)?;
     if t.dtype != "BF16" || t.shape.as_slice() != expected_shape {
         return Err(format!(
@@ -223,6 +227,115 @@ fn require_bf16<'a>(store: &'a SafetensorsStore, key: &str, expected_shape: &[u6
         .tensor_bytes(key)?
         .ok_or_else(|| format!("{key}: unmapped safetensors tensor"))?;
     Ok(bytes)
+}
+
+pub(super) fn load_fp8_files(
+    cfg: &crate::engine::EngineConfig,
+    spec: &ModelSpec,
+) -> std::result::Result<Option<Fp8Files>, String> {
+    if !spec.fp8_weights {
+        return Ok(None);
+    }
+    let path = fp8_pack::act_path_of(cfg);
+    let act = fp8_pack::load_act_table(&path, spec).map_err(|e| {
+        format!("{e} (Direct Muse Glimmer: `gaudium --fp8-calibrate --model <dir> --prompt-file <f> --mg-direct <h6>`)")
+    })?;
+    if cfg.verbose {
+        eprintln!(
+            "[gaudium] precision: FP8 dense projections (one power-of-two scale per matrix), {} activation sites from {}",
+            act.len(),
+            path.display()
+        );
+    }
+    Ok(Some(Fp8Files {
+        act,
+        cache: fp8_pack::cache_dir_of(cfg),
+    }))
+}
+
+// Single and batched attention use different KV layouts but store exactly the same weights.
+// TODO(rusty-bends-overhaul): K and V partition the projection span at the resolved element size.
+pub(super) fn upload_layer<S>(
+    session: &mut DagSession,
+    hbm: ResidentBuffer,
+    base: u64,
+    store: &SafetensorsStore,
+    l: usize,
+    lp: &str,
+    ls: &super::layout::LayerSpans<S>,
+    fp8: Option<(&Fp8Files, Span)>,
+) -> Result<()> {
+    let h = u64::from(HIDDEN);
+    let q = u64::from(Q_DIM);
+    let kv = u64::from(KV_DIM);
+    let inter = u64::from(INTER);
+    if let Some((files, scale)) = fp8 {
+        for (suffix, dst) in [
+            ("input_layernorm.weight", ls.in_norm),
+            ("post_attention_layernorm.weight", ls.post_attn_norm),
+            ("pre_feedforward_layernorm.weight", ls.pre_ff_norm),
+            ("post_feedforward_layernorm.weight", ls.post_ff_norm),
+        ] {
+            let bytes = require_bf16(store, &format!("{lp}{suffix}"), &[h])?;
+            upload_chunked(session, hbm, base, dst, bytes)?;
+        }
+        let mut dense = |suffix: &str, dst: Span, shape: [u64; 2]| -> Result<i32> {
+            let bytes = require_bf16(store, &format!("{lp}{suffix}"), &shape)?;
+            advise_sequential(bytes);
+            let name = format!("L{l}_{}", suffix.trim_end_matches(".weight"));
+            let (n, k) = (shape[0] as usize, shape[1] as usize);
+            let (w8, kb) = fp8_onescale::load_matrix(files.cache.as_deref(), &name, n, k, bytes)?;
+            advise_dontneed(bytes);
+            upload_chunked(session, hbm, base, dst, w8.as_bytes())?;
+            Ok(kb)
+        };
+        let k_len = kv * h;
+        let kb = fp8_onescale::LayerKb {
+            q: dense("self_attn.q_proj.weight", ls.q_proj, [q, h])?,
+            k: dense("self_attn.k_proj.weight", ls.kv_proj.subspan(0, k_len)?, [kv, h])?,
+            v: dense("self_attn.v_proj.weight", ls.kv_proj.subspan(k_len, k_len)?, [kv, h])?,
+            gate: dense("self_attn.gate_proj.weight", ls.gate_proj, [q, h])?,
+            o: dense("self_attn.o_proj.weight", ls.o_proj, [h, q])?,
+            mlp_gate: dense("mlp.gate_proj.weight", ls.mlp_gate, [inter, h])?,
+            mlp_up: dense("mlp.up_proj.weight", ls.mlp_up, [inter, h])?,
+            mlp_down: dense("mlp.down_proj.weight", ls.mlp_down, [h, inter])?,
+        };
+        let table = fp8_onescale::layer_table(l, fp8_pack::layer_act(&files.act, l)?, kb)?;
+        let bytes: Vec<u8> = table.iter().flat_map(|v| v.to_le_bytes()).collect();
+        upload_chunked(session, hbm, base, scale, &bytes)?;
+        if std::env::var_os("GAUDIUM_MG_FP8_TRACE").is_some() {
+            eprintln!("[mg-direct] fp8 L{l} kb={kb:?} table={:?}", &table[..6]);
+        }
+            return Ok(());
+    }
+
+    for (suffix, dst, shape) in [
+        ("input_layernorm.weight", ls.in_norm, &[h][..]),
+        ("post_attention_layernorm.weight", ls.post_attn_norm, &[h][..]),
+        ("pre_feedforward_layernorm.weight", ls.pre_ff_norm, &[h][..]),
+        ("post_feedforward_layernorm.weight", ls.post_ff_norm, &[h][..]),
+        ("self_attn.q_proj.weight", ls.q_proj, &[q, h][..]),
+        ("self_attn.gate_proj.weight", ls.gate_proj, &[q, h][..]),
+        ("self_attn.o_proj.weight", ls.o_proj, &[h, q][..]),
+        ("mlp.gate_proj.weight", ls.mlp_gate, &[inter, h][..]),
+        ("mlp.up_proj.weight", ls.mlp_up, &[inter, h][..]),
+        ("mlp.down_proj.weight", ls.mlp_down, &[h, inter][..]),
+    ] {
+        let bytes = require_bf16(store, &format!("{lp}{suffix}"), shape)?;
+        advise_sequential(bytes);
+        upload_chunked(session, hbm, base, dst, bytes)?;
+        advise_dontneed(bytes);
+    }
+
+    let k_bytes = require_bf16(store, &format!("{lp}self_attn.k_proj.weight"), &[kv, h])?;
+    let v_bytes = require_bf16(store, &format!("{lp}self_attn.v_proj.weight"), &[kv, h])?;
+    let k_span = ls.kv_proj.subspan(0, k_bytes.len() as u64)?;
+    let v_span = ls.kv_proj.subspan(k_bytes.len() as u64, v_bytes.len() as u64)?;
+    upload_chunked(session, hbm, base, k_span, k_bytes)?;
+    upload_chunked(session, hbm, base, v_span, v_bytes)?;
+    advise_dontneed(k_bytes);
+    advise_dontneed(v_bytes);
+    Ok(())
 }
 
 pub(super) fn upload_all_weights(
@@ -242,9 +355,6 @@ pub(super) fn upload_all_weights(
     let p = &spec.text_prefix;
     let base = layout.base;
     let h = u64::from(HIDDEN);
-    let q = u64::from(Q_DIM);
-    let kv = u64::from(KV_DIM);
-    let inter = u64::from(INTER);
     let v = VOCAB as u64;
 
     let emb = require_bf16(store, &format!("{p}embed_tokens.weight"), &[v, h])?;
@@ -281,80 +391,7 @@ pub(super) fn upload_all_weights(
         let lp = format!("{p}layers.{l}.");
         let ls = &layout.layers[l];
 
-        if let Some(files) = fp8 {
-            for (suffix, dst) in [
-                ("input_layernorm.weight", ls.in_norm),
-                ("post_attention_layernorm.weight", ls.post_attn_norm),
-                ("pre_feedforward_layernorm.weight", ls.pre_ff_norm),
-                ("post_feedforward_layernorm.weight", ls.post_ff_norm),
-            ] {
-                let bytes = require_bf16(store, &format!("{lp}{suffix}"), &[h])?;
-                upload_chunked(session, hbm, base, dst, bytes)?;
-            }
-            let mut dense = |suffix: &str, dst: Span, shape: [u64; 2]| -> Result<i32> {
-                let bytes = require_bf16(store, &format!("{lp}{suffix}"), &shape)?;
-                advise_sequential(bytes);
-                let name = format!("L{l}_{}", suffix.trim_end_matches(".weight"));
-                let (n, k) = (shape[0] as usize, shape[1] as usize);
-                let (w8, kb) = fp8_onescale::load_matrix(files.cache.as_deref(), &name, n, k, bytes)?;
-                advise_dontneed(bytes);
-                upload_chunked(session, hbm, base, dst, w8.as_bytes())?;
-                Ok(kb)
-            };
-            let k_len = kv * h;
-            let kb = fp8_onescale::LayerKb {
-                q: dense("self_attn.q_proj.weight", ls.q_proj, [q, h])?,
-                k: dense("self_attn.k_proj.weight", ls.kv_proj.subspan(0, k_len)?, [kv, h])?,
-                v: dense("self_attn.v_proj.weight", ls.kv_proj.subspan(k_len, k_len)?, [kv, h])?,
-                gate: dense("self_attn.gate_proj.weight", ls.gate_proj, [q, h])?,
-                o: dense("self_attn.o_proj.weight", ls.o_proj, [h, q])?,
-                mlp_gate: dense("mlp.gate_proj.weight", ls.mlp_gate, [inter, h])?,
-                mlp_up: dense("mlp.up_proj.weight", ls.mlp_up, [inter, h])?,
-                mlp_down: dense("mlp.down_proj.weight", ls.mlp_down, [h, inter])?,
-            };
-            let table = fp8_onescale::layer_table(l, fp8_pack::layer_act(&files.act, l)?, kb)?;
-            let bytes: Vec<u8> = table.iter().flat_map(|v| v.to_le_bytes()).collect();
-            upload_chunked(session, hbm, base, ls.scale, &bytes)?;
-            if std::env::var_os("GAUDIUM_MG_FP8_TRACE").is_some() {
-                eprintln!("[mg-direct] fp8 L{l} kb={kb:?} table={:?}", &table[..6]);
-            }
-            uploaded += ls.q_proj.bytes()
-                + ls.kv_proj.bytes()
-                + ls.gate_proj.bytes()
-                + ls.o_proj.bytes()
-                + ls.mlp_gate.bytes()
-                + ls.mlp_up.bytes()
-                + ls.mlp_down.bytes();
-            progress.completed_through(uploaded);
-            continue;
-        }
-
-        for (suffix, dst, shape) in [
-            ("input_layernorm.weight", ls.in_norm, &[h][..]),
-            ("post_attention_layernorm.weight", ls.post_attn_norm, &[h][..]),
-            ("pre_feedforward_layernorm.weight", ls.pre_ff_norm, &[h][..]),
-            ("post_feedforward_layernorm.weight", ls.post_ff_norm, &[h][..]),
-            ("self_attn.q_proj.weight", ls.q_proj, &[q, h][..]),
-            ("self_attn.gate_proj.weight", ls.gate_proj, &[q, h][..]),
-            ("self_attn.o_proj.weight", ls.o_proj, &[h, q][..]),
-            ("mlp.gate_proj.weight", ls.mlp_gate, &[inter, h][..]),
-            ("mlp.up_proj.weight", ls.mlp_up, &[inter, h][..]),
-            ("mlp.down_proj.weight", ls.mlp_down, &[h, inter][..]),
-        ] {
-            let bytes = require_bf16(store, &format!("{lp}{suffix}"), shape)?;
-            advise_sequential(bytes);
-            upload_chunked(session, hbm, base, dst, bytes)?;
-            advise_dontneed(bytes);
-        }
-
-        let k_bytes = require_bf16(store, &format!("{lp}self_attn.k_proj.weight"), &[kv, h])?;
-        let v_bytes = require_bf16(store, &format!("{lp}self_attn.v_proj.weight"), &[kv, h])?;
-        let k_span = ls.kv_proj.subspan(0, k_bytes.len() as u64)?;
-        let v_span = ls.kv_proj.subspan(k_bytes.len() as u64, v_bytes.len() as u64)?;
-        upload_chunked(session, hbm, base, k_span, k_bytes)?;
-        upload_chunked(session, hbm, base, v_span, v_bytes)?;
-        advise_dontneed(k_bytes);
-        advise_dontneed(v_bytes);
+        upload_layer(session, hbm, base, store, l, &lp, ls, fp8.map(|files| (files, ls.scale)))?;
         uploaded += ls.q_proj.bytes()
             + ls.kv_proj.bytes()
             + ls.gate_proj.bytes()
@@ -663,6 +700,55 @@ pub(super) fn build_embed_nodes(
     }])
 }
 
+fn push_t1_attention_inputs(
+    b: &DagBinder<'_>,
+    bound: &Bound<'_>,
+    slots: Slots,
+    texts: &Texts,
+    layout: &ModelLayout,
+    layer: usize,
+    prep: Slot,
+    query: Span,
+    mut push: impl FnMut(Operation, Vec<usize>) -> usize,
+) -> Result<(usize, usize)> {
+    let ls = &layout.layers[layer];
+    let f8 = fp8_ctx(slots, layout, |l| l.t1);
+    let fp8 = f8.is_some();
+    let sc = &layout.scratch;
+    let (inp, _, _) = sc.layer_io(layer);
+
+    let n_in_norm = {
+        let args = scaled_op(b, bound, texts, slots.rmsnorm_layer, f8.map(|f| f.0.norm_in), [inp, ls.in_norm], ls.scale, f8_in(f8, |a| a.nrm_a, sc.nrm_a))?;
+        push(args, vec![])
+    };
+    let n_q = {
+        let ops = Dense::proj(fp8, 1, HIDDEN, Q_DIM).products([f8_in(f8, |a| a.nrm_a, sc.nrm_a), ls.q_proj, sc.q_buf])?;
+        push(ops.into_iter().next().unwrap(), vec![n_in_norm])
+    };
+    let n_kv = {
+        let ops = Dense::proj(fp8, 1, HIDDEN, 512).products([f8_in(f8, |a| a.nrm_a, sc.nrm_a), ls.kv_proj, sc.kv_buf])?;
+        push(ops.into_iter().next().unwrap(), vec![n_in_norm])
+    };
+    let n_gate = {
+        let ops = Dense::proj(fp8, 1, HIDDEN, Q_DIM).products([f8_in(f8, |a| a.nrm_a, sc.nrm_a), ls.gate_proj, sc.gate_buf])?;
+        push(ops.into_iter().next().unwrap(), vec![n_in_norm])
+    };
+    let n_prep = {
+        let args = texts.programs[prep].args(&[
+            sc.q_buf,
+            sc.kv_buf,
+            sc.cursor,
+            layout.rope_cos,
+            layout.rope_sin,
+            query,
+            ls.k_cache,
+            ls.v_cache,
+        ])?;
+        push(Operation::Tpc(bound.launch(b, prep, &args)?), vec![n_q, n_kv])
+    };
+    Ok((n_gate, n_prep))
+}
+
 fn build_t1_swa_nodes(
     b: &DagBinder<'_>,
     bound: &Bound<'_>,
@@ -684,35 +770,9 @@ fn build_t1_swa_nodes(
         id
     };
 
-    let n_in_norm = {
-        let args = scaled_op(b, bound, texts, slots.rmsnorm_layer, f8.map(|f| f.0.norm_in), [inp, ls.in_norm], ls.scale, f8_in(f8, |a| a.nrm_a, sc.nrm_a))?;
-        push(args, vec![])
-    };
-    let n_q = {
-        let ops = Dense::proj(fp8, 1, HIDDEN, Q_DIM).products([f8_in(f8, |a| a.nrm_a, sc.nrm_a), ls.q_proj, sc.q_buf])?;
-        push(ops.into_iter().next().unwrap(), vec![n_in_norm])
-    };
-    let n_kv = {
-        let ops = Dense::proj(fp8, 1, HIDDEN, 512).products([f8_in(f8, |a| a.nrm_a, sc.nrm_a), ls.kv_proj, sc.kv_buf])?;
-        push(ops.into_iter().next().unwrap(), vec![n_in_norm])
-    };
-    let n_gate = {
-        let ops = Dense::proj(fp8, 1, HIDDEN, Q_DIM).products([f8_in(f8, |a| a.nrm_a, sc.nrm_a), ls.gate_proj, sc.gate_buf])?;
-        push(ops.into_iter().next().unwrap(), vec![n_in_norm])
-    };
-    let n_prep = {
-        let args = texts.programs[slots.attn_prep_rope].args(&[
-            sc.q_buf,
-            sc.kv_buf,
-            sc.cursor,
-            layout.rope_cos,
-            layout.rope_sin,
-            sc.q_grouped,
-            ls.k_cache,
-            ls.v_cache,
-        ])?;
-        push(Operation::Tpc(bound.launch(b, slots.attn_prep_rope, &args)?), vec![n_q, n_kv])
-    };
+    let (n_gate, n_prep) = push_t1_attention_inputs(
+        b, bound, slots, texts, layout, layer, slots.attn_prep_rope, sc.q_grouped, &mut push,
+    )?;
     let qk_ops =
         Dense::attn_scores(16, SWA_RING).products([sc.q_grouped, ls.k_cache, sc.scores_swa])?;
     let mut n_qk = Vec::with_capacity(qk_ops.len());
@@ -791,48 +851,16 @@ fn build_t1_full_pre_nodes(
     layout: &ModelLayout,
     layer: usize,
 ) -> Result<Vec<Node>> {
-    let ls = &layout.layers[layer];
-    let f8 = fp8_ctx(slots, layout, |l| l.t1);
-    let fp8 = f8.is_some();
-    let sc = &layout.scratch;
-    let (inp, _, _) = sc.layer_io(layer);
-
     let mut nodes: Vec<Node> = Vec::with_capacity(6);
-    let mut push = |op: Operation, after: Vec<usize>| -> usize {
+    let push = |op: Operation, after: Vec<usize>| -> usize {
         let id = nodes.len();
         nodes.push(Node { op, after });
         id
     };
 
-    let n_in_norm = {
-        let args = scaled_op(b, bound, texts, slots.rmsnorm_layer, f8.map(|f| f.0.norm_in), [inp, ls.in_norm], ls.scale, f8_in(f8, |a| a.nrm_a, sc.nrm_a))?;
-        push(args, vec![])
-    };
-    let n_q = {
-        let ops = Dense::proj(fp8, 1, HIDDEN, Q_DIM).products([f8_in(f8, |a| a.nrm_a, sc.nrm_a), ls.q_proj, sc.q_buf])?;
-        push(ops.into_iter().next().unwrap(), vec![n_in_norm])
-    };
-    let n_kv = {
-        let ops = Dense::proj(fp8, 1, HIDDEN, 512).products([f8_in(f8, |a| a.nrm_a, sc.nrm_a), ls.kv_proj, sc.kv_buf])?;
-        push(ops.into_iter().next().unwrap(), vec![n_in_norm])
-    };
-    let _n_gate = {
-        let ops = Dense::proj(fp8, 1, HIDDEN, Q_DIM).products([f8_in(f8, |a| a.nrm_a, sc.nrm_a), ls.gate_proj, sc.gate_buf])?;
-        push(ops.into_iter().next().unwrap(), vec![n_in_norm])
-    };
-    let _n_prep = {
-        let args = texts.programs[slots.attn_prep_nope].args(&[
-            sc.q_buf,
-            sc.kv_buf,
-            sc.cursor,
-            layout.rope_cos,
-            layout.rope_sin,
-            sc.query(layer),
-            ls.k_cache,
-            ls.v_cache,
-        ])?;
-        push(Operation::Tpc(bound.launch(b, slots.attn_prep_nope, &args)?), vec![n_q, n_kv])
-    };
+    push_t1_attention_inputs(
+        b, bound, slots, texts, layout, layer, slots.attn_prep_nope, layout.scratch.query(layer), push,
+    )?;
     Ok(nodes)
 }
 

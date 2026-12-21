@@ -1,7 +1,7 @@
 //! A request's host sampler. A lane can change batch slots between launches.
 //! Its grammar and generated-token counts move with the request.
 
-use super::{sample_settings, GenParams};
+use super::{qwen3::samp_rt::dev_params, GenParams};
 use crate::grammar::constraint::Constraint;
 use crate::sampler_penalty::{pick_masked_at, PenaltyState};
 
@@ -26,13 +26,23 @@ impl Picker {
         row: &mut [u16],
         pos: u64,
     ) -> Result<i32, String> {
-        let pos = u32::try_from(pos).map_err(|_| "Qwen4 sampler position overflow")?;
-        let settings = sample_settings(row.len() as u64, params);
+        let pos = u32::try_from(pos).map_err(|_| "sampler position overflow")?;
+        let next = pos.checked_add(1).ok_or("output position overflow")?;
+        self.pick_at(params, row, next, pos)
+    }
+
+    pub(super) fn pick_at(
+        &mut self,
+        params: &GenParams,
+        row: &mut [u16],
+        next: u32,
+        pos: u32,
+    ) -> Result<i32, String> {
+        let settings = dev_params(params, row.len() as u64);
         if !params.host_picked() {
             return Ok(crate::sampler::sample_row(row, &settings, 0, pos, true).token as i32);
         }
         let mask = self.grammar.as_mut().map(Constraint::mask).transpose()?;
-        let next = pos.checked_add(1).ok_or("Qwen4 output position overflow")?;
         let predicted = pick_masked_at(
             &params.penalties,
             &self.counts,

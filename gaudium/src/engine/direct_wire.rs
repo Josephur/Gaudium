@@ -1,0 +1,232 @@
+//! Shared transport for Direct workers. Model extensions follow the common
+//! frame and are decoded by the owner that negotiated them.
+use super::{direct_owner, GenParams, GenReport};
+use std::{
+    io::{self, BufReader, BufWriter, Read, Write},
+    os::unix::net::UnixStream,
+    path::{Path, PathBuf},
+};
+
+pub(super) fn bad(why: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, why.into())
+}
+
+pub(super) struct Link {
+    pub(super) read: BufReader<UnixStream>,
+    pub(super) write: BufWriter<UnixStream>,
+}
+
+impl Link {
+    pub(super) fn new(socket: UnixStream) -> io::Result<Self> {
+        Ok(Self {
+            read: BufReader::new(socket.try_clone()?),
+            write: BufWriter::new(socket),
+        })
+    }
+    pub(super) fn tag(&mut self, code: u8) -> io::Result<()> {
+        self.write.write_all(&[code])
+    }
+    pub(super) fn send_u64(&mut self, n: u64) -> io::Result<()> {
+        self.write.write_all(&n.to_le_bytes())
+    }
+    pub(super) fn send_u32(&mut self, n: u32) -> io::Result<()> {
+        self.write.write_all(&n.to_le_bytes())
+    }
+    pub(super) fn send_i32(&mut self, n: i32) -> io::Result<()> {
+        self.write.write_all(&n.to_le_bytes())
+    }
+    pub(super) fn send_f32(&mut self, n: f32) -> io::Result<()> {
+        self.send_u32(n.to_bits())
+    }
+    pub(super) fn send_f64(&mut self, n: f64) -> io::Result<()> {
+        self.send_u64(n.to_bits())
+    }
+    pub(super) fn send_text(&mut self, s: &str) -> io::Result<()> {
+        self.send_u64(s.len() as u64)?;
+        self.write.write_all(s.as_bytes())
+    }
+    pub(super) fn send_path(&mut self, p: &Path) -> io::Result<()> {
+        self.send_text(&p.to_string_lossy())
+    }
+    pub(super) fn flush(&mut self) -> io::Result<()> {
+        self.write.flush()
+    }
+    pub(super) fn word<const N: usize>(&mut self) -> io::Result<[u8; N]> {
+        let mut b = [0; N];
+        self.read.read_exact(&mut b)?;
+        Ok(b)
+    }
+    pub(super) fn recv_u64(&mut self) -> io::Result<u64> {
+        Ok(u64::from_le_bytes(self.word()?))
+    }
+    pub(super) fn recv_u32(&mut self) -> io::Result<u32> {
+        Ok(u32::from_le_bytes(self.word()?))
+    }
+    pub(super) fn recv_i32(&mut self) -> io::Result<i32> {
+        Ok(i32::from_le_bytes(self.word()?))
+    }
+    pub(super) fn recv_f32(&mut self) -> io::Result<f32> {
+        Ok(f32::from_bits(self.recv_u32()?))
+    }
+    pub(super) fn recv_f64(&mut self) -> io::Result<f64> {
+        Ok(f64::from_bits(self.recv_u64()?))
+    }
+    pub(super) fn recv_text(&mut self) -> io::Result<String> {
+        let n = self.recv_u64()? as usize;
+        if n > (1 << 20) {
+            return Err(bad("worker text too long"));
+        }
+        let mut buf = vec![0u8; n];
+        self.read.read_exact(&mut buf)?;
+        String::from_utf8(buf).map_err(|_| bad("worker text not utf-8"))
+    }
+    pub(super) fn code(&mut self) -> io::Result<u8> {
+        Ok(self.word::<1>()?[0])
+    }
+
+    pub(super) fn send_params(&mut self, p: &GenParams) -> io::Result<()> {
+        self.send_u64(p.max_new)?;
+        self.send_f32(p.temperature)?;
+        self.send_f32(p.top_p)?;
+        self.send_f32(p.min_p)?;
+        self.tag(u8::from(p.coupled) | (u8::from(p.draft_trunc) << 1))?;
+        self.send_u64(p.top_k)?;
+        self.send_u64(p.seed)?;
+        self.tag(u8::from(p.stop_on_eos))?;
+        self.send_u64(p.extra_eos_ids.len() as u64)?;
+        for &t in &p.extra_eos_ids {
+            self.send_i32(t)?;
+        }
+        match &p.force_tokens {
+            Some(forced) => {
+                self.send_u64(forced.len() as u64 + 1)?;
+                for &t in forced {
+                    self.send_i32(t)?;
+                }
+            }
+            None => self.send_u64(0)?,
+        }
+        Ok(())
+    }
+
+    pub(super) fn recv_params(&mut self) -> io::Result<GenParams> {
+        let max_new = self.recv_u64()?;
+        let temperature = self.recv_f32()?;
+        let top_p = self.recv_f32()?;
+        let min_p = self.recv_f32()?;
+        let sampling = self.code()?;
+        if sampling > 3 {
+            return Err(bad("unknown Direct sampler flags"));
+        }
+        let top_k = self.recv_u64()?;
+        let seed = self.recv_u64()?;
+        let stop_on_eos = self.code()? != 0;
+        let n_eos = self.recv_u64()? as usize;
+        let mut extra_eos_ids = Vec::with_capacity(n_eos);
+        for _ in 0..n_eos {
+            extra_eos_ids.push(self.recv_i32()?);
+        }
+        let force_len = self.recv_u64()?;
+        let force_tokens = if force_len == 0 {
+            None
+        } else {
+            let mut forced = Vec::with_capacity((force_len - 1) as usize);
+            for _ in 0..force_len - 1 {
+                forced.push(self.recv_i32()?);
+            }
+            Some(forced)
+        };
+        let mut params = GenParams::default();
+        params.max_new = max_new;
+        params.temperature = temperature;
+        params.top_p = top_p;
+        params.min_p = min_p;
+        params.coupled = sampling & 1 != 0;
+        params.draft_trunc = sampling & 2 != 0;
+        params.top_k = top_k;
+        params.seed = seed;
+        params.stop_on_eos = stop_on_eos;
+        params.extra_eos_ids = extra_eos_ids;
+        params.force_tokens = force_tokens;
+        Ok(params)
+    }
+
+    pub(super) fn send_base_report(
+        &mut self,
+        report: &GenReport,
+        include_tokens: bool,
+    ) -> io::Result<()> {
+        self.send_u64(report.prompt_tokens as u64)?;
+        self.send_u64(report.generated_tokens.len() as u64)?;
+        if include_tokens {
+            for &t in &report.generated_tokens {
+                self.send_i32(t)?;
+            }
+        }
+        self.send_f64(report.ttft_ms)?;
+        self.send_f64(report.prefill_tok_s)?;
+        self.send_f64(report.decode_ms)?;
+        self.send_f64(report.decode_tok_s)?;
+        self.send_f64(report.ms_per_step)?;
+        self.tag(u8::from(report.stopped_by_eos))?;
+        self.tag(u8::from(report.stopped_by_cancel))?;
+        self.send_u64(report.launches)?;
+        self.send_f64(report.tokens_per_launch)?;
+        self.send_text(&report.method)?;
+        Ok(())
+    }
+
+    pub(super) fn recv_base_report(
+        &mut self,
+        generated: Option<Vec<i32>>,
+    ) -> io::Result<GenReport> {
+        let mut report = GenReport::default();
+        report.prompt_tokens = self.recv_u64()? as usize;
+        let n = self.recv_u64()? as usize;
+        match generated {
+            Some(toks) => {
+                if n != toks.len() {
+                    return Err(bad("worker token count mismatch"));
+                }
+                report.generated_tokens = toks;
+            }
+            None => {
+                let mut toks = Vec::with_capacity(n);
+                for _ in 0..n {
+                    toks.push(self.recv_i32()?);
+                }
+                report.generated_tokens = toks;
+            }
+        }
+        report.ttft_ms = self.recv_f64()?;
+        report.prefill_tok_s = self.recv_f64()?;
+        report.decode_ms = self.recv_f64()?;
+        report.decode_tok_s = self.recv_f64()?;
+        report.ms_per_step = self.recv_f64()?;
+        report.stopped_by_eos = self.code()? != 0;
+        report.stopped_by_cancel = self.code()? != 0;
+        report.launches = self.recv_u64()?;
+        report.tokens_per_launch = self.recv_f64()?;
+        report.method = self.recv_text()?;
+        Ok(report)
+    }
+}
+
+impl direct_owner::OwnerLink for Link {
+    fn put_flag(&mut self, on: bool) -> io::Result<()> {
+        self.tag(on as u8)
+    }
+    fn put_path(&mut self, p: &Path) -> io::Result<()> {
+        self.send_path(p)
+    }
+    fn get_flag(&mut self) -> io::Result<bool> {
+        match self.code()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(bad("invalid worker flag")),
+        }
+    }
+    fn get_path(&mut self) -> io::Result<PathBuf> {
+        self.recv_text().map(PathBuf::from)
+    }
+}

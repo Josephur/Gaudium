@@ -1,0 +1,320 @@
+//! The server owns grammar state, token counts and the logprob sink. Only
+//! requests using those features send a row across the worker socket.
+use super::{
+    direct_wire::{bad, Link},
+    host_pick::Picker,
+    GenParams,
+};
+use std::io::{self, Read, Write};
+
+pub(super) const ROW: u8 = 15;
+pub(super) struct Control {
+    picker: Picker,
+    pub error: Option<String>,
+}
+
+impl Control {
+    pub fn new(p: &GenParams, prompt: usize) -> Option<Self> {
+        (p.host_picked() || p.logprobs.is_some()).then(|| Self {
+            picker: Picker::begin(p, prompt),
+            error: None,
+        })
+    }
+
+    // TODO(rusty-bends-overhaul): accept one complete row per output token;
+    // the history index and random draw index differ by the model's offset.
+    pub fn answer(
+        &mut self,
+        link: &mut Link,
+        p: &GenParams,
+        vocab: u64,
+        position: u64,
+        predicted: bool,
+    ) -> io::Result<()> {
+        let n = link.recv_u64()?;
+        if n == 0 || n != vocab || self.error.is_some() {
+            return Err(bad("invalid batch host readout"));
+        }
+        let mut bytes = vec![
+            0;
+            usize::try_from(n)
+                .ok()
+                .and_then(|n| n.checked_mul(2))
+                .ok_or_else(|| bad("row overflow"))?
+        ];
+        link.read.read_exact(&mut bytes)?;
+        let mut row: Vec<_> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .collect();
+        let pos = u32::try_from(position).map_err(|_| bad("batch position overflow"))?;
+        let noise = if predicted {
+            pos
+        } else {
+            pos.checked_sub(1)
+                .ok_or_else(|| bad("empty batch prompt"))?
+        };
+        let choice = if row.iter().any(|x| x & 0x7f80 == 0x7f80) {
+            Err("nonfinite batch logit row".to_owned())
+        } else {
+            self.picker.pick_at(p, &mut row, pos, noise)
+        };
+        match choice {
+            Ok(token) => {
+                if let Some(tap) = &p.logprobs {
+                    let dev = super::qwen3::samp_rt::dev_params(p, vocab);
+                    tap.push(crate::logprobs::row_logprobs_u16(
+                        &row, &dev, token, tap.top,
+                    ));
+                }
+                link.send_i32(token)?;
+            }
+            Err(e) => {
+                self.error = Some(e);
+                link.send_i32(-1)?;
+            }
+        }
+        link.flush()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct HostRows<'a> {
+    pub(super) mask: u64,
+    pub(super) link: Option<&'a mut Link>,
+}
+
+impl HostRows<'_> {
+    pub fn needs(&self, lane: usize) -> bool {
+        lane < 64 && self.mask & (1u64 << lane) != 0
+    }
+
+    // TODO(rusty-bends-overhaul): send only this active lane's vocabulary.
+    // A rejected pick retires that lane before another input is submitted.
+    pub fn pick_strided(
+        &mut self,
+        lane: usize,
+        raw: &[u8],
+        vocab: usize,
+        stride: usize,
+    ) -> io::Result<Option<i32>> {
+        if stride < vocab {
+            return Err(bad("invalid host row stride"));
+        }
+        let bytes = vocab
+            .checked_mul(2)
+            .ok_or_else(|| bad("vocabulary overflow"))?;
+        let start = lane
+            .checked_mul(stride)
+            .and_then(|n| n.checked_mul(2))
+            .ok_or_else(|| bad("lane overflow"))?;
+        let row = raw
+            .get(start..)
+            .and_then(|r| r.get(..bytes))
+            .filter(|_| self.needs(lane))
+            .ok_or_else(|| bad("invalid host batch row"))?;
+        let w = self
+            .link
+            .as_deref_mut()
+            .ok_or_else(|| bad("missing host link"))?;
+        w.tag(ROW)?;
+        w.send_u64(lane as u64)?;
+        w.send_u64(vocab as u64)?;
+        w.write.write_all(row)?;
+        w.flush()?;
+        match w.recv_i32()? {
+            -1 => Ok(None),
+            t if (t as usize) < vocab => Ok(Some(t)),
+            _ => Err(bad("invalid host batch token")),
+        }
+    }
+}
+
+use super::{direct_sampling::Draw, GenReport};
+use std::time::Instant;
+
+/// The model owns only its token representation and auxiliary recurrence.
+pub(super) struct Lane<T, A = ()> {
+    pub prompt: Vec<T>,
+    pub params: GenParams,
+    pub generated: Vec<i32>,
+    pub pos: usize,
+    pub auxiliary: A,
+    pub started: Instant,
+    pub first_tok_at: Option<Instant>,
+    pub launches: u64,
+}
+
+impl<T, A> Lane<T, A> {
+    pub(super) fn new(prompt: Vec<T>, params: GenParams, auxiliary: A) -> Self {
+        Self {
+            prompt,
+            params,
+            generated: Vec::new(),
+            pos: 0,
+            auxiliary,
+            started: Instant::now(),
+            first_tok_at: None,
+            launches: 0,
+        }
+    }
+
+    pub(super) fn finish(
+        self,
+        method: &str,
+        stopped_by_eos: bool,
+        stopped_by_cancel: bool,
+    ) -> GenReport {
+        let now = Instant::now();
+        let st = self;
+        let ttft_ms = st
+            .first_tok_at
+            .map(|t| t.duration_since(st.started).as_secs_f64() * 1000.0)
+            .unwrap_or_else(|| now.duration_since(st.started).as_secs_f64() * 1000.0);
+        let decode_ms = st
+            .first_tok_at
+            .map(|t| now.duration_since(t).as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
+        let mut r = GenReport::default();
+        r.prompt_tokens = st.prompt.len();
+        r.ttft_ms = ttft_ms;
+        r.prefill_tok_s = if ttft_ms > 0.0 {
+            st.prompt.len() as f64 / (ttft_ms / 1000.0)
+        } else {
+            0.0
+        };
+        r.decode_ms = decode_ms;
+        r.decode_tok_s = if decode_ms > 0.0 && st.generated.len() > 1 {
+            (st.generated.len() - 1) as f64 / (decode_ms / 1000.0)
+        } else {
+            0.0
+        };
+        r.ms_per_step = if st.launches > 0 {
+            (ttft_ms + decode_ms) / st.launches as f64
+        } else {
+            0.0
+        };
+        r.stopped_by_eos = stopped_by_eos;
+        r.stopped_by_cancel = stopped_by_cancel;
+        r.launches = st.launches;
+        r.tokens_per_launch = if st.launches > 0 {
+            st.generated.len() as f64 / st.launches as f64
+        } else {
+            0.0
+        };
+        r.generated_tokens = st.generated;
+        r.method = method.to_owned();
+        r
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Picks {
+    pub greedy: Vec<usize>,
+    samples: Vec<Draw>,
+    host: Vec<usize>,
+}
+
+impl Picks {
+    pub(super) fn add<T, A>(
+        &mut self,
+        i: usize,
+        lane: &Lane<T, A>,
+        position: usize,
+        host: &HostRows<'_>,
+    ) -> Result<(), String> {
+        if host.needs(i) {
+            self.host.push(i);
+        } else if !lane
+            .params
+            .force_tokens
+            .as_ref()
+            .is_some_and(|f| lane.generated.len() < f.len())
+        {
+            if lane.params.temperature <= 0.0 {
+                self.greedy.push(i);
+            } else {
+                self.samples.push(Draw::new(i, position, &lane.params)?);
+            }
+        }
+        Ok(())
+    }
+    // Share one device download across ordinary draws and host-controlled lanes.
+    // Only failed constraints retire a lane. Protocol errors abort the session.
+    pub(super) fn resolve(
+        self,
+        raw: &[u8],
+        stride: usize,
+        vocab: usize,
+        host: &mut HostRows<'_>,
+        picked: &mut [i32],
+    ) -> Result<Vec<usize>, String> {
+        if !self.samples.is_empty() {
+            for (lane, tok) in super::direct_sampling::sample(raw, stride, vocab, &self.samples)? {
+                picked[lane] = tok as i32;
+            }
+        }
+        let mut rejected = Vec::new();
+        for lane in self.host {
+            match host
+                .pick_strided(lane, raw, vocab, stride)
+                .map_err(|e| e.to_string())?
+            {
+                Some(token) => picked[lane] = token,
+                None => rejected.push(lane),
+            }
+        }
+        Ok(rejected)
+    }
+
+    pub(super) fn needs_rows(&self) -> bool {
+        !self.samples.is_empty() || !self.host.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sampler_penalty::{Bias, Penalties, TokenMask};
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn only_the_selected_lane_is_masked_and_scored() {
+        let p = GenParams {
+            temperature: 0.0,
+            penalties: Penalties {
+                bias: TokenMask::new(vec![(0, Bias::Ban)]),
+                ..Penalties::for_vocab(3)
+            },
+            logprobs: Some(crate::logprobs::LogprobTap::new(1)),
+            ..Default::default()
+        };
+        let (a, b) = UnixStream::pair().unwrap();
+        let mut parent = Link::new(a).unwrap();
+        let child = std::thread::spawn(move || {
+            let mut link = Link::new(b).unwrap();
+            let mut host = HostRows {
+                mask: 2,
+                link: Some(&mut link),
+            };
+            let bytes: Vec<_> = [0u16, 0, 0x4040, 0x7fc0, 0x4040, 0x4000, 0x3f80, 0x7fc0]
+                .into_iter()
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            assert!(host.pick_strided(0, &bytes, 3, 4).is_err());
+            assert!(host.pick_strided(1, &bytes[..13], 3, 4).is_err());
+            assert_eq!(host.pick_strided(1, &bytes, 3, 4).unwrap(), Some(1));
+        });
+        assert_eq!(parent.code().unwrap(), ROW);
+        assert_eq!(parent.recv_u64().unwrap(), 1);
+        Control::new(&p, 2)
+            .unwrap()
+            .answer(&mut parent, &p, 3, 2, true)
+            .unwrap();
+        child.join().unwrap();
+        assert!(p.logprobs.unwrap().pop().is_some());
+    }
+}

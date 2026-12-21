@@ -55,6 +55,10 @@ use crate::synapse::ops::{as_param_bytes, u32_params, TransposeParams};
 use crate::synapse::recipe_cache::RecipeCache;
 use crate::verified::{align_up, g4v_arena_step, g4v_part_bytes, g4v_take_bytes, HbmCat};
 
+use crate::engine::graph_shared::{self, mib};
+pub(crate) use crate::engine::graph_shared::select_exact_bindings;
+pub use crate::engine::graph_shared::{greedy_step_ahead_allowed, step_ahead_allowed_for, step_bucket};
+
 #[path = "gemma4_spec.rs"]
 pub mod spec;
 // Image input: the image path (a tower or the unified embedder), its preprocessing, and the
@@ -501,48 +505,6 @@ impl G4Dims {
         v.sort();
         v.dedup();
         v
-    }
-}
-
-/// Decode-step bucket (chunks of the global caches a step reads): the smallest rung of the ladder
-/// `1, 2, 3, 4, 6, 8, 12, 16, ...` that holds `need` chunks, capped at `max_chunks`.
-/// May a request take the enqueue-ahead `K = 0` loop? Decided by `verified/step_ahead.bend`:
-/// the card must pick each token itself (`step_card_feeds`: greedy, or sampled with the on-card
-/// sampler) and the host must have no turn between steps (`step_host_turn`: teacher forcing,
-/// explicit plain loop, or `sample_check`).
-pub fn step_ahead_allowed_for(
-    switch: bool,
-    sampled: bool,
-    card_sampler: bool,
-    forced: bool,
-    plain: bool,
-    recheck: bool,
-) -> bool {
-    crate::verified::step_ahead_allowed(
-        switch,
-        crate::verified::step_card_feeds(sampled, card_sampler),
-        crate::verified::step_host_turn(forced, plain, recheck, false),
-    )
-}
-
-/// May a greedy request take the enqueue-ahead loop? Convenience wrapper over
-/// [`step_ahead_allowed_for`].
-pub fn greedy_step_ahead_allowed(switch: bool, forced: bool, plain: bool, recheck: bool) -> bool {
-    step_ahead_allowed_for(switch, false, false, forced, plain, recheck)
-}
-
-pub fn step_bucket(need: u64, max_chunks: u64) -> u64 {
-    let need = need.clamp(1, max_chunks);
-    let mut p = 1u64;
-    loop {
-        if p >= need {
-            return p.min(max_chunks);
-        }
-        let mid = p + p / 2;
-        if p >= 2 && mid >= need {
-            return mid.min(max_chunks);
-        }
-        p *= 2;
     }
 }
 
@@ -1774,10 +1736,6 @@ fn gib(b: u64) -> f64 {
     b as f64 / (1024.0 * 1024.0 * 1024.0)
 }
 
-fn mib(b: u64) -> f64 {
-    b as f64 / (1024.0 * 1024.0)
-}
-
 /// Exact device-memory plan of one configuration, computed from the graphs before any allocation.
 #[derive(Debug, Clone, Default)]
 struct G4Plan {
@@ -2194,23 +2152,6 @@ pub fn hbm_plan_bytes(
     ])
 }
 
-pub(crate) fn select_exact_bindings(
-    recipe: &CompiledRecipe,
-    pool: &BTreeMap<String, u64>,
-) -> Result<BTreeMap<String, u64>, String> {
-    let mut exact = BTreeMap::new();
-    for t in recipe.tensors() {
-        let &addr = pool.get(&t.name).ok_or_else(|| {
-            format!(
-                "recipe {} requires persistent tensor '{}' which has no allocated HBM buffer",
-                recipe.name, t.name
-            )
-        })?;
-        exact.insert(t.name.clone(), addr);
-    }
-    Ok(exact)
-}
-
 /// Reads `max_position_embeddings` and the generation config's extra end-of-sequence ids.
 fn read_model_limits(cfg: &EngineConfig) -> (u64, Vec<i32>) {
     let mut max_pos = 0u64;
@@ -2465,43 +2406,15 @@ impl Gemma4Engine {
             ));
         }
 
-        let api =
-            Arc::new(SynapseApi::load_default().map_err(|e| format!("load libSynapse.so: {e}"))?);
-        let driver_version = api.driver_version().unwrap_or_else(|_| "unknown".into());
-        // `--build-cache`: SynapseAI without a device. Declared before every recipe: recipes are
-        // dropped before the session.
-        let _compile_session = if plan_only {
-            Some(
-                crate::synapse::device::CompileSession::open(Arc::clone(&api))
-                    .map_err(|e| format!("initialize SynapseAI (no device): {e}"))?,
-            )
-        } else {
-            None
-        };
-        let dev_opt = if plan_only {
-            eprintln!("[gaudium] build-cache: SynapseAI initialized without a device; the card is not opened");
-            None
-        } else {
-            Some(
-                HpuDevice::open_gaudi2_with_teardown(Arc::clone(&api), cfg.teardown_err.clone())
-                    .map_err(|e| format!("open Gaudi 2 device: {e}"))?,
-            )
-        };
+        let (api, driver_version) = graph_shared::load_synapse()?;
+        // `--build-cache`: SynapseAI without a device. Declared before every compiled recipe so
+        // recipes drop before the session closes.
+        let _compile_session = graph_shared::compile_session(&api, plan_only)?;
+        let dev_opt = graph_shared::open_device(&api, cfg, plan_only)?;
         let live = LiveReporter::for_device(dev_opt.as_ref(), &cfg.model_dir);
-        let (free_hbm, total_hbm) = match &dev_opt {
-            Some(dev) => dev
-                .memory_info()
-                .map_err(|e| format!("query HBM info: {e}"))?,
-            None => (0, 0),
-        };
+        let (free_hbm, total_hbm) = graph_shared::hbm_info(dev_opt.as_ref())?;
 
-        let cache = if cfg.no_cache {
-            RecipeCache::disabled()
-        } else if let Some(dir) = &cfg.cache_dir {
-            RecipeCache::at_dir(dir)
-        } else {
-            RecipeCache::from_env()
-        }.for_offcard_build(plan_only);
+        let cache = graph_shared::recipe_cache(cfg, plan_only);
 
         // image input: the image path's share of the plan (none without `--vision-max-patches`,
         // a checkpoint without an image path, or a calibration load)
@@ -3752,26 +3665,7 @@ impl Gemma4Engine {
     }
 
     fn compile(&self, gb: &GraphBuilder, what: &str) -> Result<CompiledRecipe, String> {
-        let t0 = Instant::now();
-        let mut r = gb
-            .compile(
-                Arc::clone(self.dev.api()),
-                &self.cache,
-                &self.driver_version,
-            )
-            .map_err(|e| format!("compile {what}: {e}"))?;
-        r.bind_shared_workspace(&self.dev)
-            .map_err(|e| format!("bind {what} workspace: {e}"))?;
-        if self.verbose {
-            eprintln!(
-                "[gaudium] recipe {} cache_hit={} ws={:.2} MiB ({:.2}s)",
-                r.name,
-                r.from_cache,
-                mib(r.ws_size),
-                t0.elapsed().as_secs_f64()
-            );
-        }
-        Ok(r)
+        graph_shared::compile_bound(gb, &self.dev, &self.cache, &self.driver_version, self.verbose, what)
     }
 
     /// Pre-validates the one binding list of a decode-step recipe.
@@ -4296,24 +4190,15 @@ impl Gemma4Engine {
     }
 
     fn sync_compute(&self, what: &str) -> Result<(), String> {
-        // SAFETY: the compute stream is owned by `self.dev` and alive for its lifetime.
-        unsafe { self.dev.sync_stream(self.dev.compute_stream()) }
-            .map_err(|e| format!("sync {what}: {e}"))
+        graph_shared::sync_compute(&self.dev, what)
     }
 
     fn write_i32_scalar(&mut self, hbm_addr: u64, val: i32) -> Result<(), String> {
-        self.stage_io.as_mut_slice()[..4].copy_from_slice(&val.to_le_bytes());
-        self.dev
-            .copy_h2d_pinned_sync(&self.stage_io, 4, hbm_addr)
-            .map_err(|e| format!("write i32 H2D: {e}"))
+        graph_shared::write_i32_scalar(&self.dev, &mut self.stage_io, hbm_addr, val)
     }
 
     fn read_i32_scalar(&mut self, hbm_addr: u64) -> Result<i32, String> {
-        self.dev
-            .copy_d2h_pinned_sync(hbm_addr, &mut self.stage_io, 4)
-            .map_err(|e| format!("read i32 D2H: {e}"))?;
-        let b = &self.stage_io.as_slice()[..4];
-        Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        graph_shared::read_i32_scalar(&self.dev, &mut self.stage_io, hbm_addr)
     }
 
     fn dev_sample_params(&self, params: &GenParams) -> crate::sampler::DevSampleParams {
@@ -4345,17 +4230,7 @@ impl Gemma4Engine {
             .step_act_addr
             .get(crate::engine::sampler::SAMP_POS0)
             .ok_or("missing step 'samp_pos0'")?;
-        let buf = self.stage_io.as_mut_slice();
-        for (i, v) in d.f.iter().enumerate() {
-            buf[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
-        }
-        for (i, v) in d.i.iter().enumerate() {
-            buf[64 + i * 4..64 + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
-        }
-        buf[128..132].copy_from_slice(&((prompt_len.saturating_sub(1)) as i32).to_le_bytes());
-        self.dev
-            .copy_h2d_pinned_batch_sync(&self.stage_io, &[(0, 32, af), (64, 32, ai), (128, 4, ap)])
-            .map_err(|e| format!("write sampler parameters H2D: {e}"))
+        graph_shared::upload_sampler_params(&self.dev, &mut self.stage_io, &d, [af, ai, ap], prompt_len)
     }
 
     /// `GAUDIUM_PREFILL_LOGITS_DUMP=<dir>` (a grading tool, `tools/steer/dimmer.py card`): writes
@@ -4923,26 +4798,20 @@ impl Gemma4Engine {
                 first_tok,
                 sampled_card,
             )?;
+            // one token per launch
+            let rates = graph_shared::step_rates(steps as u64, steps as u64, decode_ms);
             return Ok(GenReport {
                 prompt_tokens: prompt_ids.len(),
                 generated_tokens: generated,
                 ttft_ms,
                 prefill_tok_s,
                 decode_ms,
-                decode_tok_s: if steps > 0 {
-                    steps as f64 / (decode_ms / 1000.0).max(1e-9)
-                } else {
-                    0.0
-                },
-                ms_per_step: if steps > 0 {
-                    decode_ms / steps as f64
-                } else {
-                    0.0
-                },
+                decode_tok_s: rates.decode_tok_s,
+                ms_per_step: rates.ms_per_step,
                 stopped_by_eos: eos_a,
                 stopped_by_cancel: cancel_a,
                 launches: steps as u64,
-                tokens_per_launch: if steps > 0 { 1.0 } else { 0.0 },
+                tokens_per_launch: rates.tokens_per_launch,
                 method: if sampled {
                     format!("K=0 {} T={:.2}", self.precision_label(), params.temperature)
                 } else {
@@ -5057,14 +4926,8 @@ impl Gemma4Engine {
         }
 
         let decode_ms = (t_decode.elapsed().as_secs_f64() * 1000.0 - compile_ms).max(0.0);
-        let (decode_tok_s, ms_per_step) = if decode_steps > 0 {
-            (
-                (decode_steps as f64) / (decode_ms / 1000.0).max(1e-9),
-                decode_ms / (decode_steps as f64),
-            )
-        } else {
-            (0.0, 0.0)
-        };
+        // one token per launch
+        let rates = graph_shared::step_rates(decode_steps as u64, decode_steps as u64, decode_ms);
 
         Ok(GenReport {
             prompt_tokens: prompt_ids.len(),
@@ -5072,12 +4935,12 @@ impl Gemma4Engine {
             ttft_ms,
             prefill_tok_s,
             decode_ms,
-            decode_tok_s,
-            ms_per_step,
+            decode_tok_s: rates.decode_tok_s,
+            ms_per_step: rates.ms_per_step,
             stopped_by_eos,
             stopped_by_cancel,
             launches: decode_steps as u64,
-            tokens_per_launch: if decode_steps > 0 { 1.0 } else { 0.0 },
+            tokens_per_launch: rates.tokens_per_launch,
             method: if params.temperature > 0.0 {
                 format!("K=0 {} T={:.2}", self.precision_label(), params.temperature)
             } else {
@@ -5226,28 +5089,6 @@ pub(crate) mod tests {
         assert!(G4Dims::from_spec(&b, 4096, G4NormMode::Vendor).is_err());
     }
 
-    #[test]
-    fn greedy_step_ahead_gate_follows_the_verified_laws() {
-        assert!(greedy_step_ahead_allowed(true, false, false, false));
-        assert!(!greedy_step_ahead_allowed(false, false, false, false));
-        assert!(!greedy_step_ahead_allowed(true, true, false, false));
-        assert!(!greedy_step_ahead_allowed(true, false, true, false));
-        assert!(!greedy_step_ahead_allowed(true, false, false, true));
-    }
-
-    #[test]
-    fn sampled_step_ahead_gate_follows_the_verified_laws() {
-        // greedy: card-fed with or without the on-card sampler
-        assert!(step_ahead_allowed_for(true, false, false, false, false, false));
-        assert!(step_ahead_allowed_for(true, false, true, false, false, false));
-        // sampled: allowed iff the on-card sampler serves it and no host turn exists
-        assert!(step_ahead_allowed_for(true, true, true, false, false, false));
-        assert!(!step_ahead_allowed_for(true, true, false, false, false, false));
-        assert!(!step_ahead_allowed_for(false, true, true, false, false, false));
-        assert!(!step_ahead_allowed_for(true, true, true, true, false, false));
-        assert!(!step_ahead_allowed_for(true, true, true, false, true, false));
-        assert!(!step_ahead_allowed_for(true, true, true, false, false, true));
-    }
 
     #[test]
     fn sampled_head_and_step_graphs_match_plan_tensors() {

@@ -1,9 +1,9 @@
-//! Worker subprocess for routed Muse Glimmer Direct serving (1-lane 1M + multi-lane 4K-8K).
+//! Worker subprocess for routed Muse Glimmer Direct serving (one lane up to 1M or text batches up to 8K).
 //!
 //! A Direct-SCAL owner cannot share a process with Synapse (the SCAL runtime
 //! refuses to open when `libSynapse.so` is mapped), so the routed server runs
 //! the engine in a child process that never loads Synapse and talks over a
-//! private Unix socket. Only token IDs and report scalars cross the boundary.
+//! private Unix socket. Only controlled batch requests send logit rows to the parent.
 //! The H6 coefficients travel as the child's stdout file descriptor, which
 //! supports the launcher's anonymous H6 memfd without copying it to disk.
 //!
@@ -13,15 +13,49 @@
 //! and both ends check every block before they use it.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
-use super::batch::{BatchLaneServer, DirectLaneAdmit};
+use super::batch::BatchLaneServer;
+use crate::engine::direct_batch_worker::{self, BatchLaneAdmit, BatchLaneStepResult, WorkerProfile};
+
+const BATCH: WorkerProfile = WorkerProfile {
+    version: u64::from_le_bytes(*b"MGBDRAW1"),
+    worker_arg: "--mg-direct-worker",
+    long_name: "Muse Glimmer Direct batch",
+    short_name: "Muse Glimmer",
+    stock_environment: true,
+    predicted_position: false,
+    dense_conversion: true,
+};
+
+impl direct_batch_worker::BatchLaneServer for BatchLaneServer {
+    fn open_with_parent(cfg: &EngineConfig, h6: &Path, lanes: u32, parent: Option<u32>) -> Reply<Self> {
+        BatchLaneServer::load_with_parent(cfg, h6, lanes, parent)
+    }
+
+    fn hbm_bytes(&self) -> [u64; 5] {
+        self.hbm_bytes()
+    }
+
+    fn clear_all(&mut self) {
+        self.clear_all();
+    }
+
+    fn step_lanes(&mut self, admits: Vec<BatchLaneAdmit>, cancels: &[usize],
+        host: crate::engine::direct_batch_pick::HostRows<'_>) -> Reply<BatchLaneStepResult> {
+        self.step_with_host(admits, cancels, host).map_err(|e| e.to_string())
+    }
+
+    fn close(self) -> Reply<()> {
+        self.close().map_err(|e| e.to_string())
+    }
+}
+
 use super::engine::{Engine, Host};
 use super::fusion::{self, Call, Mode, Pace, BLOCK};
 use crate::{
     engine::insight::direct::link as taps,
     engine::qwen3::spec::{SpecConfig, SpecMethod},
     engine::{
-        EngineConfig, FeedHead, GenEngine, GenParams, GenReport, LaneDone, LaneFeed, LaneJob,
-        LaneOut, LaneSteps, LaneView,
+        EngineConfig, GenEngine, GenParams, GenReport,
     },
     model_spec::ModelSpec,
     nic::insight::InsightTap,
@@ -29,7 +63,7 @@ use crate::{
 };
 use std::{
     fs::File,
-    io::{self, BufRead, BufReader, BufWriter, Read, Write},
+    io::{self, BufRead, Read, Write},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -51,10 +85,6 @@ const DONE: u8 = 5;
 const ERROR: u8 = 6;
 const CLOSE: u8 = 7;
 const SET_IMAGES: u8 = 8;
-const LANE_SESSION_START: u8 = 9;
-const LANE_STEP: u8 = 10;
-const LANE_STEP_RESULT: u8 = 11;
-const LANE_SESSION_END: u8 = 12;
 /// Parent to child, at any time during a one-lane request: stop at the next
 /// block or step boundary and report what was generated.
 const CANCEL: u8 = 13;
@@ -85,102 +115,9 @@ const MAX_ACCEPT_ROWS: usize = 64;
 const MAX_FAIL_TEXT: usize = 1024;
 const H6_PATH: &str = "/proc/self/fd/1";
 
-fn bad(why: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, why)
-}
-
-struct Link {
-    read: BufReader<UnixStream>,
-    write: BufWriter<UnixStream>,
-}
-
-impl direct_owner::OwnerLink for Link {
-    fn put_flag(&mut self, on: bool) -> io::Result<()> {
-        self.tag(on as u8)
-    }
-    fn put_path(&mut self, p: &Path) -> io::Result<()> {
-        self.send_path(p)
-    }
-    fn get_flag(&mut self) -> io::Result<bool> {
-        match self.code()? {
-            0 => Ok(false),
-            1 => Ok(true),
-            _ => Err(bad("invalid worker flag")),
-        }
-    }
-    fn get_path(&mut self) -> io::Result<PathBuf> {
-        self.recv_text().map(PathBuf::from)
-    }
-}
+use crate::engine::direct_wire::{bad, Link};
 
 impl Link {
-    fn new(socket: UnixStream) -> io::Result<Self> {
-        Ok(Self {
-            read: BufReader::new(socket.try_clone()?),
-            write: BufWriter::new(socket),
-        })
-    }
-    fn tag(&mut self, code: u8) -> io::Result<()> {
-        self.write.write_all(&[code])
-    }
-    fn send_u64(&mut self, n: u64) -> io::Result<()> {
-        self.write.write_all(&n.to_le_bytes())
-    }
-    fn send_u32(&mut self, n: u32) -> io::Result<()> {
-        self.write.write_all(&n.to_le_bytes())
-    }
-    fn send_i32(&mut self, n: i32) -> io::Result<()> {
-        self.write.write_all(&n.to_le_bytes())
-    }
-    fn send_f32(&mut self, n: f32) -> io::Result<()> {
-        self.send_u32(n.to_bits())
-    }
-    fn send_f64(&mut self, n: f64) -> io::Result<()> {
-        self.send_u64(n.to_bits())
-    }
-    fn send_text(&mut self, s: &str) -> io::Result<()> {
-        self.send_u64(s.len() as u64)?;
-        self.write.write_all(s.as_bytes())
-    }
-    fn send_path(&mut self, p: &Path) -> io::Result<()> {
-        self.send_text(&p.to_string_lossy())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        self.write.flush()
-    }
-    fn word<const N: usize>(&mut self) -> io::Result<[u8; N]> {
-        let mut b = [0; N];
-        self.read.read_exact(&mut b)?;
-        Ok(b)
-    }
-    fn recv_u64(&mut self) -> io::Result<u64> {
-        Ok(u64::from_le_bytes(self.word()?))
-    }
-    fn recv_u32(&mut self) -> io::Result<u32> {
-        Ok(u32::from_le_bytes(self.word()?))
-    }
-    fn recv_i32(&mut self) -> io::Result<i32> {
-        Ok(i32::from_le_bytes(self.word()?))
-    }
-    fn recv_f32(&mut self) -> io::Result<f32> {
-        Ok(f32::from_bits(self.recv_u32()?))
-    }
-    fn recv_f64(&mut self) -> io::Result<f64> {
-        Ok(f64::from_bits(self.recv_u64()?))
-    }
-    fn recv_text(&mut self) -> io::Result<String> {
-        let n = self.recv_u64()? as usize;
-        if n > (1 << 20) {
-            return Err(bad("worker text too long"));
-        }
-        let mut buf = vec![0u8; n];
-        self.read.read_exact(&mut buf)?;
-        String::from_utf8(buf).map_err(|_| bad("worker text not utf-8"))
-    }
-    fn code(&mut self) -> io::Result<u8> {
-        Ok(self.word::<1>()?[0])
-    }
-
     /// The next frame's tag, or `None` when none arrived within `timeout`.
     /// Only the wait is timed: a frame's body is always read without one.
     fn wait_code(&mut self, timeout: Duration) -> io::Result<Option<u8>> {
@@ -352,91 +289,8 @@ impl Link {
         }))
     }
 
-    fn send_params(&mut self, p: &GenParams) -> io::Result<()> {
-        self.send_u64(p.max_new)?;
-        self.send_f32(p.temperature)?;
-        self.send_f32(p.top_p)?;
-        self.send_f32(p.min_p)?;
-        self.tag(u8::from(p.coupled) | (u8::from(p.draft_trunc) << 1))?;
-        self.send_u64(p.top_k)?;
-        self.send_u64(p.seed)?;
-        self.tag(u8::from(p.stop_on_eos))?;
-        self.send_u64(p.extra_eos_ids.len() as u64)?;
-        for &t in &p.extra_eos_ids {
-            self.send_i32(t)?;
-        }
-        match &p.force_tokens {
-            Some(forced) => {
-                self.send_u64(forced.len() as u64 + 1)?;
-                for &t in forced {
-                    self.send_i32(t)?;
-                }
-            }
-            None => self.send_u64(0)?,
-        }
-        Ok(())
-    }
-
-    fn recv_params(&mut self) -> io::Result<GenParams> {
-        let max_new = self.recv_u64()?;
-        let temperature = self.recv_f32()?;
-        let top_p = self.recv_f32()?;
-        let min_p = self.recv_f32()?;
-        let sampling = self.code()?;
-        if sampling > 3 {
-            return Err(bad("unknown sampler flags"));
-        }
-        let top_k = self.recv_u64()?;
-        let seed = self.recv_u64()?;
-        let stop_on_eos = self.code()? != 0;
-        let n_eos = self.recv_u64()? as usize;
-        let mut extra_eos_ids = Vec::with_capacity(n_eos);
-        for _ in 0..n_eos {
-            extra_eos_ids.push(self.recv_i32()?);
-        }
-        let force_len = self.recv_u64()?;
-        let force_tokens = if force_len == 0 {
-            None
-        } else {
-            let mut forced = Vec::with_capacity((force_len - 1) as usize);
-            for _ in 0..force_len - 1 {
-                forced.push(self.recv_i32()?);
-            }
-            Some(forced)
-        };
-        let mut params = GenParams::default();
-        params.max_new = max_new;
-        params.temperature = temperature;
-        params.top_p = top_p;
-        params.min_p = min_p;
-        params.coupled = sampling & 1 != 0;
-        params.draft_trunc = sampling & 2 != 0;
-        params.top_k = top_k;
-        params.seed = seed;
-        params.stop_on_eos = stop_on_eos;
-        params.extra_eos_ids = extra_eos_ids;
-        params.force_tokens = force_tokens;
-        Ok(params)
-    }
-
     fn send_report(&mut self, report: &GenReport, include_tokens: bool) -> io::Result<()> {
-        self.send_u64(report.prompt_tokens as u64)?;
-        self.send_u64(report.generated_tokens.len() as u64)?;
-        if include_tokens {
-            for &t in &report.generated_tokens {
-                self.send_i32(t)?;
-            }
-        }
-        self.send_f64(report.ttft_ms)?;
-        self.send_f64(report.prefill_tok_s)?;
-        self.send_f64(report.decode_ms)?;
-        self.send_f64(report.decode_tok_s)?;
-        self.send_f64(report.ms_per_step)?;
-        self.tag(u8::from(report.stopped_by_eos))?;
-        self.tag(u8::from(report.stopped_by_cancel))?;
-        self.send_u64(report.launches)?;
-        self.send_f64(report.tokens_per_launch)?;
-        self.send_text(&report.method)?;
+        self.send_base_report(report, include_tokens)?;
         self.send_u64(report.drafted)?;
         self.send_u64(report.draft_accepted)?;
         let rows = report.accept_per_pos.len().min(MAX_ACCEPT_ROWS);
@@ -448,34 +302,7 @@ impl Link {
     }
 
     fn recv_report(&mut self, generated: Option<Vec<i32>>) -> io::Result<GenReport> {
-        let mut report = GenReport::default();
-        report.prompt_tokens = self.recv_u64()? as usize;
-        let n = self.recv_u64()? as usize;
-        match generated {
-            Some(toks) => {
-                if n != toks.len() {
-                    return Err(bad("worker token count mismatch"));
-                }
-                report.generated_tokens = toks;
-            }
-            None => {
-                let mut toks = Vec::with_capacity(n);
-                for _ in 0..n {
-                    toks.push(self.recv_i32()?);
-                }
-                report.generated_tokens = toks;
-            }
-        }
-        report.ttft_ms = self.recv_f64()?;
-        report.prefill_tok_s = self.recv_f64()?;
-        report.decode_ms = self.recv_f64()?;
-        report.decode_tok_s = self.recv_f64()?;
-        report.ms_per_step = self.recv_f64()?;
-        report.stopped_by_eos = self.code()? != 0;
-        report.stopped_by_cancel = self.code()? != 0;
-        report.launches = self.recv_u64()?;
-        report.tokens_per_launch = self.recv_f64()?;
-        report.method = self.recv_text()?;
+        let mut report = self.recv_base_report(generated)?;
         report.drafted = self.recv_u64()?;
         report.draft_accepted = self.recv_u64()?;
         let rows = self.recv_u64()? as usize;
@@ -501,7 +328,6 @@ struct Proxy {
     limits: super::engine::ImageLimits,
     pending_images: Vec<PreparedImage>,
     max_ctx: u64,
-    lanes: usize,
     /// The block verifier the child loaded (one lane only).
     mode: Mode,
     ledger: [u64; 5],
@@ -527,22 +353,20 @@ pub(crate) fn start_with_grant(
     grant: direct_owner::Grant<'_>,
 ) -> Reply<Box<dyn GenEngine>> {
     let spec = super::descriptor(cfg)?;
-    let lanes = cfg.lanes.max(1);
+    if cfg.lanes > 1 {
+        return direct_batch_worker::start_with_grant(BATCH, cfg, h6, grant, |cfg, lanes| {
+            let (report, total) = super::batch::plan_report_batch_mode(
+                lanes as u32, cfg.max_ctx as u32, spec.fp8_weights,
+            )?;
+            Ok((spec, report, total))
+        });
+    }
     let (mode, draft_dir) = super::engine::mode_of(cfg)?;
-    // The parent decides the taps, so a decline shows per alias; the child
-    // configures exactly these and plans the same HBM from them.
-    let plan = if lanes == 1 {
-        super::engine::tap_plan(cfg, nic.is_some())?
-    } else {
-        None
-    };
+    let plan = super::engine::tap_plan(cfg, nic.is_some())?;
     let ask = taps::Ask::selected(plan.as_ref(), cfg.probes_file.as_deref())
         .map_err(|e| e.to_string())?;
-    let (mem_report, planned_total): (crate::engine::mem_report::MemReport, u64) = if lanes > 1 {
-        super::batch::plan_report_batch(lanes as u32, cfg.max_ctx as u32)?
-    } else {
-        super::engine::plan_report_for(mode.has_drafter(), spec.fp8_weights, plan.as_ref())?
-    };
+    let (mem_report, planned_total): (crate::engine::mem_report::MemReport, u64) =
+        super::engine::plan_report_for(mode.has_drafter(), spec.fp8_weights, plan.as_ref())?;
     if !mem_report.matches_plan(planned_total) {
         return Err("Muse Glimmer Direct memory plan does not match its layout total".into());
     }
@@ -577,7 +401,6 @@ pub(crate) fn start_with_grant(
         vision_spec,
         pending_images: Vec::new(),
         max_ctx: cfg.max_ctx,
-        lanes: lanes as usize,
         mode,
         ledger: [0; 5],
         tapped: plan.is_some(),
@@ -590,7 +413,7 @@ pub(crate) fn start_with_grant(
         proxy.link.send_path(&cfg.model_dir)?;
         proxy.link.send_path(&cfg.kernels_dir)?;
         proxy.link.send_u64(cfg.max_ctx)?;
-        proxy.link.send_u64(lanes)?;
+        proxy.link.send_u64(1)?;
         proxy.link.send_u64(cfg.vision_max_patches)?;
         proxy.link.send_u64(cfg.vision_max_tokens)?;
         proxy.link.tag(mode.code())?;
@@ -639,58 +462,13 @@ impl Drop for Proxy {
         // A request left running by a broken link stops at its next boundary
         // (an idle one-lane child skips the stale cancel), so the child can
         // drain and close its device instead of being killed mid-launch.
-        if self.lanes == 1 {
-            let _ = self.link.tag(CANCEL);
-        }
+        let _ = self.link.tag(CANCEL);
         let _ = self.link.tag(CLOSE);
         let _ = self.link.flush();
         direct_owner::finish_child(&mut self.child, self.link.read.get_ref(), &self.teardown);
     }
 }
 
-fn publish_views(
-    active: &[Option<LaneJob>],
-    prompt_lens: &[u64],
-    generated: &[u64],
-    feed: &mut dyn LaneFeed,
-) {
-    let views: Vec<LaneView> = active
-        .iter()
-        .enumerate()
-        .map(|(i, slot)| match slot {
-            Some(job) => LaneView {
-                state: if generated[i] > 0 {
-                    "decode"
-                } else {
-                    "prefill"
-                },
-                job: Some(job.id),
-                prompt_tokens: prompt_lens[i],
-                generated: generated[i],
-                reused: 0,
-                busy: true,
-            },
-            None => LaneView {
-                state: "free",
-                ..LaneView::default()
-            },
-        })
-        .collect();
-    feed.lanes(&views);
-}
-
-fn fail_active(active: &mut [Option<LaneJob>], err: &str) {
-    for slot in active.iter_mut() {
-        if let Some(mut job) = slot.take() {
-            (job.out)(LaneOut::Done(Box::new(LaneDone {
-                report: Err(err.to_string()),
-                vision: None,
-                prefix: None,
-                host_tier: None,
-            })));
-        }
-    }
-}
 
 /// How the child ended a one-lane request.
 #[derive(Debug)]
@@ -956,9 +734,6 @@ impl GenEngine for Proxy {
     fn hbm_bytes(&self) -> [u64; 5] {
         self.ledger
     }
-    fn lanes(&self) -> usize {
-        self.lanes
-    }
     fn is_poisoned(&self) -> bool {
         self.broken
     }
@@ -975,255 +750,7 @@ impl GenEngine for Proxy {
         if self.broken {
             return Err("closed Muse Glimmer Direct worker".into());
         }
-        if self.lanes == 1 {
-            return self.generate_one_lane(prompt, p, cancel, on_token);
-        }
-        let run = (|| -> io::Result<Reply<GenReport>> {
-            self.link.tag(GENERATE)?;
-            self.link.send_u64(prompt.len() as u64)?;
-            for &t in prompt {
-                self.link.send_i32(t)?;
-            }
-            self.link.send_params(p)?;
-            self.link.flush()?;
-            let mut generated = Vec::new();
-            loop {
-                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                    self.broken = true;
-                    return Ok(Err("request cancelled".into()));
-                }
-                match self.link.code()? {
-                    TOKEN => {
-                        let id = self.link.recv_i32()?;
-                        generated.push(id);
-                        on_token(id);
-                    }
-                    DONE => {
-                        let report = self.link.recv_report(Some(generated))?;
-                        return Ok(Ok(report));
-                    }
-                    ERROR => return Ok(Err(self.link.recv_text()?)),
-                    _ => return Err(bad("unexpected Muse Glimmer Direct worker frame")),
-                }
-            }
-        })();
-        match run {
-            Ok(Ok(report)) => Ok(report),
-            Ok(Err(e)) => {
-                if e != "request cancelled" {
-                    self.broken = true;
-                }
-                Err(e)
-            }
-            Err(e) => {
-                self.broken = true;
-                Err(format!("Muse Glimmer Direct worker link: {e}"))
-            }
-        }
-    }
-
-    fn serve_lanes(&mut self, feed: &mut dyn LaneFeed) -> Reply<()> {
-        if self.lanes <= 1 {
-            return crate::engine::serve_lanes_serially(self, feed);
-        }
-        if self.broken {
-            return Err("closed Muse Glimmer Direct worker".into());
-        }
-        let b = self.lanes;
-        let mut active: Vec<Option<LaneJob>> = (0..b).map(|_| None).collect();
-        let mut prompt_lens = vec![0u64; b];
-        let mut generated = vec![0u64; b];
-        let mut lane_steps = vec![LaneSteps::default(); b];
-        let mut exclusive_active = false;
-
-        let res = (|| -> Reply<()> {
-            self.link
-                .tag(LANE_SESSION_START)
-                .and_then(|_| self.link.flush())
-                .map_err(|e| format!("Direct worker session start: {e}"))?;
-            loop {
-                let mut cancels = Vec::new();
-                for (i, slot) in active.iter().enumerate() {
-                    if let Some(job) = slot {
-                        if job.cancel.load(Ordering::Relaxed) {
-                            cancels.push(i);
-                        }
-                    }
-                }
-                let mut admit_indices = Vec::new();
-                while !exclusive_active {
-                    let Some(free_idx) = active.iter().position(|s| s.is_none()) else {
-                        break;
-                    };
-                    let idle = active.iter().all(|s| s.is_none());
-                    match feed.head(idle) {
-                        FeedHead::End => {
-                            if idle {
-                                self.link
-                                    .tag(LANE_SESSION_END)
-                                    .and_then(|_| self.link.flush())
-                                    .map_err(|e| format!("Direct worker session end: {e}"))?;
-                                match self.link.code().map_err(|e| e.to_string())? {
-                                    DONE => {
-                                        publish_views(&active, &prompt_lens, &generated, feed);
-                                        return Ok(());
-                                    }
-                                    ERROR => {
-                                        return Err(self
-                                            .link
-                                            .recv_text()
-                                            .unwrap_or_else(|_| "worker error".into()));
-                                    }
-                                    _ => return Err("unexpected frame ending lane session".into()),
-                                }
-                            }
-                            break;
-                        }
-                        FeedHead::Empty => break,
-                        FeedHead::Job { exclusive } => {
-                            if exclusive && !idle {
-                                break;
-                            }
-                            let Some(mut job) = feed.take() else {
-                                break;
-                            };
-                            if job.has_images() {
-                                (job.out)(LaneOut::Done(Box::new(LaneDone {
-                                    report: Err(
-                                        "batched Muse Glimmer Direct is text-only; use --parallel 1 for vision".into(),
-                                    ),
-                                    vision: None,
-                                    prefix: None,
-                                    host_tier: None,
-                                })));
-                                continue;
-                            }
-                            if job.prompt.is_empty() || job.prompt.len() >= self.max_ctx as usize {
-                                (job.out)(LaneOut::Done(Box::new(LaneDone {
-                                    report: Err(format!(
-                                        "prompt length {} out of range 1..{}",
-                                        job.prompt.len(),
-                                        self.max_ctx
-                                    )),
-                                    vision: None,
-                                    prefix: None,
-                                    host_tier: None,
-                                })));
-                                continue;
-                            }
-                            (job.out)(LaneOut::Started {
-                                lane: free_idx,
-                                steps: true,
-                            });
-                            prompt_lens[free_idx] = job.prompt.len() as u64;
-                            generated[free_idx] = 0;
-                            lane_steps[free_idx] = LaneSteps::default();
-                            active[free_idx] = Some(job);
-                            admit_indices.push(free_idx);
-                            if exclusive {
-                                exclusive_active = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if active.iter().all(|s| s.is_none()) {
-                    if matches!(feed.head(true), FeedHead::End) {
-                        self.link
-                            .tag(LANE_SESSION_END)
-                            .and_then(|_| self.link.flush())
-                            .map_err(|e| format!("Direct worker session end: {e}"))?;
-                        let _ = self.link.code();
-                        publish_views(&active, &prompt_lens, &generated, feed);
-                        return Ok(());
-                    }
-                    std::thread::sleep(Duration::from_millis(1));
-                    continue;
-                }
-                if !admit_indices.is_empty() {
-                    publish_views(&active, &prompt_lens, &generated, feed);
-                }
-
-                // Send LANE_STEP
-                let send_res = (|| -> io::Result<()> {
-                    self.link.tag(LANE_STEP)?;
-                    self.link.send_u64(admit_indices.len() as u64)?;
-                    for &idx in &admit_indices {
-                        let job = active[idx].as_ref().unwrap();
-                        self.link.send_u64(idx as u64)?;
-                        self.link.send_u64(job.prompt.len() as u64)?;
-                        for &t in &job.prompt {
-                            self.link.send_i32(t)?;
-                        }
-                        self.link.send_params(&job.params)?;
-                    }
-                    self.link.send_u64(cancels.len() as u64)?;
-                    for &idx in &cancels {
-                        self.link.send_u64(idx as u64)?;
-                    }
-                    self.link.flush()
-                })();
-                if let Err(e) = send_res {
-                    return Err(format!("Direct worker lane step send: {e}"));
-                }
-
-                // Receive LANE_STEP_RESULT
-                match self
-                    .link
-                    .code()
-                    .map_err(|e| format!("Direct worker lane step recv: {e}"))?
-                {
-                    LANE_STEP_RESULT => {
-                        let n_toks = self.link.recv_u64().map_err(|e| e.to_string())? as usize;
-                        for _ in 0..n_toks {
-                            let idx = self.link.recv_u64().map_err(|e| e.to_string())? as usize;
-                            let tok = self.link.recv_i32().map_err(|e| e.to_string())?;
-                            if let Some(job) = active.get_mut(idx).and_then(|s| s.as_mut()) {
-                                generated[idx] += 1;
-                                (job.out)(LaneOut::Token(tok));
-                                lane_steps[idx].report(generated[idx], 0, 0, &mut job.out);
-                            }
-                        }
-                        let n_dones = self.link.recv_u64().map_err(|e| e.to_string())? as usize;
-                        for _ in 0..n_dones {
-                            let idx = self.link.recv_u64().map_err(|e| e.to_string())? as usize;
-                            let report = self.link.recv_report(None).map_err(|e| e.to_string())?;
-                            if let Some(mut job) = active.get_mut(idx).and_then(|s| s.take()) {
-                                prompt_lens[idx] = 0;
-                                generated[idx] = 0;
-                                (job.out)(LaneOut::Done(Box::new(LaneDone {
-                                    report: Ok(report),
-                                    vision: None,
-                                    prefix: None,
-                                    host_tier: None,
-                                })));
-                            }
-                        }
-                        if exclusive_active && active.iter().all(|s| s.is_none()) {
-                            exclusive_active = false;
-                        }
-                        if n_toks > 0 || n_dones > 0 {
-                            publish_views(&active, &prompt_lens, &generated, feed);
-                        }
-                    }
-                    ERROR => {
-                        let msg = self
-                            .link
-                            .recv_text()
-                            .unwrap_or_else(|_| "Direct worker error".into());
-                        return Err(msg);
-                    }
-                    _ => return Err("unexpected frame during Direct worker lane step".into()),
-                }
-            }
-        })();
-
-        if let Err(ref e) = res {
-            self.broken = true;
-            fail_active(&mut active, e);
-            publish_views(&active, &prompt_lens, &generated, feed);
-        }
-        res
+        self.generate_one_lane(prompt, p, cancel, on_token)
     }
 }
 
@@ -1242,14 +769,18 @@ pub fn serve_worker() -> Reply<()> {
 fn serve(link: &mut Link) -> Reply<()> {
     let parent =
         direct_owner::parent(link.code().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let version = link.recv_u64().map_err(|e| e.to_string())?;
+    if version == BATCH.version {
+        return direct_batch_worker::serve_open::<BatchLaneServer>(BATCH, link, parent, version);
+    }
     let opened = (|| -> io::Result<Reply<(EngineConfig, PathBuf, u64, Option<PathBuf>)>> {
-        if link.recv_u64()? != VERSION {
+        if version != VERSION {
             return Err(bad("bad Muse Glimmer Direct worker open frame"));
         }
         let model_dir = PathBuf::from(link.recv_text()?);
         let kernels_dir = PathBuf::from(link.recv_text()?);
         let max_ctx = link.recv_u64()?;
-        let lanes = link.recv_u64()?.max(1);
+        let lanes = link.recv_u64()?;
         let patches = link.recv_u64()?;
         let tokens = link.recv_u64()?;
         let mode = Mode::from_code(link.code()?)
@@ -1299,63 +830,8 @@ fn serve(link: &mut Link) -> Reply<()> {
         Err(e) => return Err(format!("Muse Glimmer Direct worker open: {e}")),
     };
 
-    if lanes > 1 {
-        let mut batch_srv = match BatchLaneServer::load_with_parent(&cfg, &h6, lanes as u32, parent)
-        {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = link.tag(ERROR);
-                let _ = link.send_text(&e);
-                let _ = link.flush();
-                return Err(e);
-            }
-        };
-        let ledger = batch_srv.hbm_bytes();
-        let ready = (|| -> io::Result<()> {
-            link.tag(READY)?;
-            for n in ledger {
-                link.send_u64(n)?;
-            }
-            link.send_u64(VERSION)?;
-            link.tag(Mode::Plain.code())?;
-            link.flush()
-        })();
-        if let Err(e) = ready {
-            let _ = batch_srv.close();
-            return Err(format!("Muse Glimmer Direct batch worker ready: {e}"));
-        }
-        loop {
-            let code = match link.code() {
-                Ok(c) => c,
-                Err(_) => break,
-            };
-            match code {
-                CLOSE => break,
-                LANE_SESSION_START => {
-                    if let Err(e) = serve_batch_session(link, &mut batch_srv) {
-                        let _ = link.tag(ERROR);
-                        let _ = link.send_text(&e);
-                        let _ = link.flush();
-                        break;
-                    }
-                }
-                GENERATE => {
-                    if let Err(e) = serve_one_batch(link, &mut batch_srv) {
-                        let _ = link.tag(ERROR);
-                        let _ = link.send_text(&e);
-                        let _ = link.flush();
-                        break;
-                    }
-                }
-                _ => {
-                    let _ = batch_srv.close();
-                    return Err("unexpected Muse Glimmer Direct batch worker frame".into());
-                }
-            }
-        }
-        return batch_srv
-            .close()
-            .map_err(|e| format!("Muse Glimmer batch close: {e}"));
+    if lanes != 1 {
+        return Err("batch request on single-lane protocol".into());
     }
 
     let mut engine = match super::engine::load_owner(&cfg, &h6, nic.as_deref(), parent) {
@@ -1415,99 +891,6 @@ fn serve(link: &mut Link) -> Reply<()> {
         return Err(err);
     }
     Ok(())
-}
-
-fn serve_batch_session(link: &mut Link, srv: &mut BatchLaneServer) -> Reply<()> {
-    loop {
-        match link
-            .code()
-            .map_err(|e| format!("batch session read: {e}"))?
-        {
-            LANE_SESSION_END => {
-                srv.clear_all();
-                link.tag(DONE)
-                    .and_then(|_| link.flush())
-                    .map_err(|e| format!("batch session end ack: {e}"))?;
-                return Ok(());
-            }
-            LANE_STEP => {
-                let n_admits = link.recv_u64().map_err(|e| e.to_string())? as usize;
-                let mut admits = Vec::with_capacity(n_admits);
-                for _ in 0..n_admits {
-                    let lane = link.recv_u64().map_err(|e| e.to_string())? as usize;
-                    let plen = link.recv_u64().map_err(|e| e.to_string())? as usize;
-                    let mut prompt = Vec::with_capacity(plen);
-                    for _ in 0..plen {
-                        prompt.push(link.recv_i32().map_err(|e| e.to_string())?);
-                    }
-                    let params = link.recv_params().map_err(|e| e.to_string())?;
-                    admits.push(DirectLaneAdmit {
-                        lane,
-                        prompt,
-                        params,
-                    });
-                }
-                let n_cancels = link.recv_u64().map_err(|e| e.to_string())? as usize;
-                let mut cancels = Vec::with_capacity(n_cancels);
-                for _ in 0..n_cancels {
-                    cancels.push(link.recv_u64().map_err(|e| e.to_string())? as usize);
-                }
-                let step = srv
-                    .step_lanes(admits, &cancels)
-                    .map_err(|e| e.to_string())?;
-                let send = (|| -> io::Result<()> {
-                    link.tag(LANE_STEP_RESULT)?;
-                    link.send_u64(step.tokens.len() as u64)?;
-                    for &(lane, tok) in &step.tokens {
-                        link.send_u64(lane as u64)?;
-                        link.send_i32(tok)?;
-                    }
-                    link.send_u64(step.dones.len() as u64)?;
-                    for (lane, report) in &step.dones {
-                        link.send_u64(*lane as u64)?;
-                        link.send_report(report, true)?;
-                    }
-                    link.flush()
-                })();
-                send.map_err(|e| format!("batch step reply: {e}"))?;
-            }
-            CLOSE => {
-                srv.clear_all();
-                return Ok(());
-            }
-            _ => return Err("unexpected frame in batch lane session".into()),
-        }
-    }
-}
-
-fn serve_one_batch(link: &mut Link, srv: &mut BatchLaneServer) -> Reply<()> {
-    let n = link.recv_u64().map_err(|e| e.to_string())? as usize;
-    let mut prompt = Vec::with_capacity(n);
-    for _ in 0..n {
-        prompt.push(link.recv_i32().map_err(|e| e.to_string())?);
-    }
-    let params = link.recv_params().map_err(|e| e.to_string())?;
-    srv.clear_all();
-    let mut admits = vec![DirectLaneAdmit {
-        lane: 0,
-        prompt,
-        params,
-    }];
-    loop {
-        let step = srv
-            .step_lanes(std::mem::take(&mut admits), &[])
-            .map_err(|e| e.to_string())?;
-        for &(_, tok) in &step.tokens {
-            send_token(link, tok).map_err(|e| e.to_string())?;
-        }
-        if let Some((_, report)) = step.dones.into_iter().next() {
-            link.tag(DONE)
-                .and_then(|_| link.send_report(&report, false))
-                .and_then(|_| link.flush())
-                .map_err(|e| e.to_string())?;
-            return Ok(());
-        }
-    }
 }
 
 fn serve_images(link: &mut Link, engine: &mut Engine) -> Reply<()> {

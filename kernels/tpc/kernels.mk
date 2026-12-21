@@ -469,7 +469,7 @@ $(KDIR)/libgaudium_tpc.so: $(GLUE_SRC)/gdn_glue.cpp $(wildcard $(GLUE_SRC)/*.inc
 	$(CXX) -O2 -std=c++17 -fPIC -shared -I$(HABANA_INC) $< -o $@
 # the glue of the Gemma 4 kernels (GA_KERNELS below): its own plugin library beside libgaudium_tpc.so in GC_KERNEL_PATH, so that library
 # stays the same binary when this family's kernels are added or changed
-$(KDIR)/libgaudium_ga.so: $(GLUE_SRC)/ga_glue.cpp $(GLUE_SRC)/elf_record.inc | $(KDIR)
+$(KDIR)/libgaudium_ga.so: $(GLUE_SRC)/ga_glue.cpp $(GLUE_SRC)/elf_cache.inc $(GLUE_SRC)/elf_record.inc | $(KDIR)
 	$(CXX) -O2 -std=c++17 -fPIC -shared -I$(HABANA_INC) $< -o $@
 # lane-order micro-test of the fp8 conversions (runs through the gaudium_vtest_f32 glue)
 $(KDIR)/vtest_f8_gaudi2.o: $(TPC_SRC)/vtest_f8_gaudi2.c | $(KDIR)
@@ -691,7 +691,7 @@ KERNEL_OBJS += $(KDIR)/pld_tailx_gaudi2.o
 $(KDIR)/pld_tailxg_gaudi2.o: $(TPC_SRC)/pld_tailx_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DGATE -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/pld_tailxg_gaudi2.o
-$(KDIR)/libgaudium_st.so: $(GLUE_SRC)/st_glue.cpp $(GLUE_SRC)/elf_record.inc | $(KDIR)
+$(KDIR)/libgaudium_st.so: $(GLUE_SRC)/st_glue.cpp $(GLUE_SRC)/elf_cache.inc $(GLUE_SRC)/elf_record.inc | $(KDIR)
 	$(CXX) -O2 -std=c++17 -fPIC -shared -I$(HABANA_INC) $< -o $@
 
 # speculation kernels added after the step glue was installed, with their own glue plugin (libgaudium_sp.so), so the recipes of the
@@ -704,7 +704,7 @@ KERNEL_OBJS += $(KDIR)/df_softr_gaudi2.o
 $(KDIR)/df_convb_gaudi2.o: $(TPC_SRC)/df_conv_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DBLOCKS -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/df_convb_gaudi2.o
-$(KDIR)/libgaudium_sp.so: $(GLUE_SRC)/sp_glue.cpp $(GLUE_SRC)/elf_record.inc | $(KDIR)
+$(KDIR)/libgaudium_sp.so: $(GLUE_SRC)/sp_glue.cpp $(GLUE_SRC)/elf_cache.inc $(GLUE_SRC)/elf_record.inc | $(KDIR)
 	$(CXX) -O2 -std=c++17 -fPIC -shared -I$(HABANA_INC) $< -o $@
 
 # activation steering (docs/steering.md): one direction projected out of each row of hidden values, the dose read from device
@@ -712,7 +712,7 @@ $(KDIR)/libgaudium_sp.so: $(GLUE_SRC)/sp_glue.cpp $(GLUE_SRC)/elf_record.inc | $
 $(KDIR)/steer_gaudi2.o: $(TPC_SRC)/steer_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/steer_gaudi2.o
-$(KDIR)/libgaudium_sr.so: $(GLUE_SRC)/sr_glue.cpp $(GLUE_SRC)/elf_record.inc | $(KDIR)
+$(KDIR)/libgaudium_sr.so: $(GLUE_SRC)/sr_glue.cpp $(GLUE_SRC)/elf_cache.inc $(GLUE_SRC)/elf_record.inc | $(KDIR)
 	$(CXX) -O2 -std=c++17 -fPIC -shared -I$(HABANA_INC) $< -o $@
 
 # ---- Inkling 2 (looped MoE decoder without rotary positions): block-residual mix, message gates, short convolutions with their
@@ -752,7 +752,7 @@ $$(KDIR)/$(1)_gaudi2.o: $$(TPC_SRC)/$(2) $$(TPC_SRC)/ik_common.h $$(IK_MV_DEPS) 
 KERNEL_OBJS += $$(KDIR)/$(1)_gaudi2.o
 endef
 $(foreach k,$(IK_FAST_KERNELS),$(eval $(call IK_FAST_RULE,$(word 1,$(subst :, ,$(k))),$(word 2,$(subst :, ,$(k))),$(word 3,$(subst :, ,$(k))))))
-$(KDIR)/libgaudium_ik.so: $(GLUE_SRC)/ik_glue.cpp $(GLUE_SRC)/elf_record.inc | $(KDIR)
+$(KDIR)/libgaudium_ik.so: $(GLUE_SRC)/ik_glue.cpp $(GLUE_SRC)/elf_cache.inc $(GLUE_SRC)/elf_record.inc | $(KDIR)
 	$(CXX) -O2 -std=c++17 -fPIC -shared -I$(HABANA_INC) $< -o $@
 
 # ---- Fused add-norm + FP8 cast and FP8 post-projection kernels (decode hot path)
@@ -855,7 +855,7 @@ $(KDIR)/moe_wave_comb_fp8_gaudi2.o: $(TPC_SRC)/moe_wave_gaudi2.c $(TPC_SRC)/moe_
 KERNEL_OBJS += $(KDIR)/moe_wave_plan_gaudi2.o $(KDIR)/moe_wave_swiglu_gaudi2.o \
   $(KDIR)/moe_wave_plan_fp8_gaudi2.o $(KDIR)/moe_wave_gather_fp8_gaudi2.o \
   $(KDIR)/moe_wave_swiglu_fp8_gaudi2.o $(KDIR)/moe_wave_comb_fp8_gaudi2.o
-$(KDIR)/libgaudium_mme.so: $(GLUE_SRC)/mme_glue.cpp $(GLUE_SRC)/elf_record.inc | $(KDIR)
+$(KDIR)/libgaudium_mme.so: $(GLUE_SRC)/mme_glue.cpp $(GLUE_SRC)/elf_cache.inc $(GLUE_SRC)/elf_record.inc | $(KDIR)
 	$(CXX) -O2 -std=c++17 -fPIC -shared -I$(HABANA_INC) $< -o $@
 # Direct-SCAL target, DSpine and drafter programs (no graph compiler glue).
 $(foreach k,direct_embed direct_silu direct_wave_plan direct_df_add direct_df_embed direct_df_mul direct_ds_taps direct_chscale direct_swiglu,$(eval $(call Q4X_RULE,$(k))))
@@ -954,6 +954,8 @@ $(KDIR)/mg_attn_gate_fp8_gaudi2.o: $(TPC_SRC)/mg_attn_gate_fp8_gaudi2.c $(TPC_SR
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/mg_attn_gate_f32_fp8_gaudi2.o: $(TPC_SRC)/mg_attn_gate_fp8_gaudi2.c $(TPC_SRC)/mg_sigmoid.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DAO_F32 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/mg_attn_gate_batch_fp8_gaudi2.o: $(TPC_SRC)/mg_attn_gate_fp8_gaudi2.c $(TPC_SRC)/mg_sigmoid.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DAO_BATCH -x c++ -c $(notdir $<) -o $@
 $(KDIR)/mg_swiglu_fp8_gaudi2.o: $(TPC_SRC)/mg_swiglu_fp8_gaudi2.c $(TPC_SRC)/mg_sigmoid.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/mg_embed_gaudi2.o $(KDIR)/mg_rmsnorm_gaudi2.o $(KDIR)/mg_post_norm_add_gaudi2.o \
@@ -961,7 +963,7 @@ KERNEL_OBJS += $(KDIR)/mg_embed_gaudi2.o $(KDIR)/mg_rmsnorm_gaudi2.o $(KDIR)/mg_
   $(KDIR)/mg_swiglu_bf16_gaudi2.o $(KDIR)/mg_logit_softcap_gaudi2.o $(KDIR)/mg_pv_reduce_gaudi2.o \
   $(KDIR)/mg_repack_a_gaudi2.o $(KDIR)/mg_copy_gaudi2.o $(KDIR)/dg_embed_gaudi2.o \
   $(KDIR)/dg_attn_prep_gaudi2.o $(KDIR)/dg_ctx_prep_gaudi2.o $(KDIR)/dg_ungroup_gaudi2.o \
-  $(KDIR)/mg_rmsnorm_fp8_gaudi2.o $(KDIR)/mg_attn_gate_fp8_gaudi2.o $(KDIR)/mg_attn_gate_f32_fp8_gaudi2.o $(KDIR)/mg_swiglu_fp8_gaudi2.o \
+  $(KDIR)/mg_rmsnorm_fp8_gaudi2.o $(KDIR)/mg_attn_gate_fp8_gaudi2.o $(KDIR)/mg_attn_gate_f32_fp8_gaudi2.o $(KDIR)/mg_attn_gate_batch_fp8_gaudi2.o $(KDIR)/mg_swiglu_fp8_gaudi2.o \
   $(KDIR)/mg_kv_stage_gaudi2.o $(KDIR)/mg_swa_stage_gaudi2.o $(KDIR)/mg_argmax_gaudi2.o \
   $(KDIR)/mg_attn_gate_batch_gaudi2.o $(KDIR)/mg_attn_prep_batch_gaudi2.o $(KDIR)/mg_softmax_batch_gaudi2.o \
   $(KDIR)/dg_add_gaudi2.o

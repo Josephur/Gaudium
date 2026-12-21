@@ -10,7 +10,7 @@ use crate::engine::{
     mem_report::MemReport,
     qwen4::{HostPle, KV_CHUNK},
     qwen4_ple::PleContext,
-    EngineConfig, GenParams, GenReport,
+    EngineConfig, GenParams,
 };
 use crate::model_spec::ModelSpec;
 use crate::safetensors::SafetensorsStore;
@@ -120,27 +120,11 @@ pub(crate) fn plan_report_batch(
 
 pub use crate::engine::direct_sampling::SampleSpec as Q4SampleSpec;
 
-pub struct Q4LaneAdmit {
-    pub lane: usize,
-    pub prompt: Vec<i32>,
-    pub params: GenParams,
-}
+pub use crate::engine::direct_batch_worker::{
+    BatchLaneAdmit as Q4LaneAdmit, BatchLaneStepResult as Q4LaneStepResult,
+};
 
-pub struct Q4LaneStepResult {
-    pub tokens: Vec<(usize, i32)>,
-    pub dones: Vec<(usize, GenReport)>,
-}
-
-struct ServerLane {
-    prompt: Vec<i32>,
-    params: GenParams,
-    generated: Vec<i32>,
-    pos: usize,
-    ple_ctx: PleContext,
-    started: Instant,
-    first_tok_at: Option<Instant>,
-    launches: u64,
-}
+type ServerLane = crate::engine::direct_batch_pick::Lane<i32, PleContext>;
 
 /// Owned batched Qwen4 Direct-SCAL engine for `lanes` (step width `t in {2, 4, 8, 32, 64}`).
 pub struct Q4BatchLaneServer {
@@ -357,6 +341,15 @@ impl Q4BatchLaneServer {
         admits: Vec<Q4LaneAdmit>,
         cancels: &[usize],
     ) -> Result<Q4LaneStepResult> {
+        self.step_with_host(admits, cancels, Default::default())
+    }
+
+    pub(crate) fn step_with_host(
+        &mut self,
+        admits: Vec<Q4LaneAdmit>,
+        cancels: &[usize],
+        mut host: crate::engine::direct_batch_pick::HostRows<'_>,
+    ) -> Result<Q4LaneStepResult> {
         let b = self.lanes;
         let t = self.step_width;
         let max_ctx = self.plan.max_ctx as usize;
@@ -364,31 +357,21 @@ impl Q4BatchLaneServer {
         for &lane in cancels {
             if let Some(st) = self.slots.get_mut(lane).and_then(|s| s.take()) {
                 self.owner.retire(lane);
-                dones.push((lane, Self::finish_report(&st, false, true)));
+                dones.push((lane, st.finish("q4-direct-batch", false, true)));
             }
         }
         for admit in admits {
             if admit.lane < b {
                 self.owner.admit(admit.lane, admit.prompt.len());
                 self.reset_lane(admit.lane)?;
-                self.slots[admit.lane] = Some(ServerLane {
-                    prompt: admit.prompt,
-                    params: admit.params,
-                    generated: Vec::new(),
-                    pos: 0,
-                    ple_ctx: PleContext::new(&self.ple.cfg),
-                    started: Instant::now(),
-                    first_tok_at: None,
-                    launches: 0,
-                });
+                self.slots[admit.lane] = Some(ServerLane::new(admit.prompt, admit.params, PleContext::new(&self.ple.cfg)));
             }
         }
 
         let mut tok_ids = vec![0i32; t];
         let mut cursors = vec![0i32; t];
         let mut ple_bytes = vec![0u8; 2 * HIDDEN * t];
-        let mut greedy_lanes = Vec::new();
-        let mut sample_specs = Vec::new();
+        let mut picks = crate::engine::direct_batch_pick::Picks::default();
         let mut producing = Vec::new();
         let mut any_active = false;
 
@@ -408,11 +391,11 @@ impl Q4BatchLaneServer {
                 };
                 tok_ids[i] = id;
                 self.ple.tables[0].1.lookup_bf16_bytes(
-                    &st.ple_ctx,
+                    &st.auxiliary,
                     &[id],
                     &mut ple_bytes[i * 2 * HIDDEN..(i + 1) * 2 * HIDDEN],
                 )?;
-                st.ple_ctx.advance(&[id]);
+                st.auxiliary.advance(&[id]);
             }
         }
         if !any_active {
@@ -423,19 +406,9 @@ impl Q4BatchLaneServer {
             });
         }
 
-        for &i in &producing {
+        for i in producing {
             let st = self.slots[i].as_ref().unwrap();
-            let gi = st.generated.len();
-            if st.params.force_tokens.as_ref().is_some_and(|f| gi < f.len()) {
-                continue;
-            }
-            if st.params.temperature <= 0.0 {
-                greedy_lanes.push(i);
-            } else {
-                sample_specs.push(crate::engine::direct_sampling::Draw::new(
-                    i, st.pos, &st.params,
-                )?);
-            }
+            picks.add(i, st, st.pos, &host)?;
         }
 
         let bindings = self
@@ -485,17 +458,19 @@ impl Q4BatchLaneServer {
         self.odd = !self.odd;
 
         let mut picked = vec![0i32; t];
-        if !greedy_lanes.is_empty() {
+        if !picks.greedy.is_empty() {
             let raw = self.buf.read(&mut self.session, bindings.tensor("tokens", odd)?)?;
             for (i, c) in raw.chunks_exact(4).enumerate().take(t) {
                 picked[i] = i32::from_le_bytes([c[0], c[1], c[2], c[3]]);
             }
         }
-        if !sample_specs.is_empty() {
+        if picks.needs_rows() {
             let raw = self.buf.read(&mut self.session, bindings.tensor("logits", odd)?)?;
-            let results = crate::engine::direct_sampling::sample(&raw, VOCAB, VOCAB, &sample_specs)?;
-            for (lane, tok) in results {
-                picked[lane] = tok as i32;
+            let vocab = VOCAB as usize;
+            for lane in picks.resolve(&raw, vocab, vocab, &mut host, &mut picked)? {
+                let st = self.slots[lane].take().ok_or("inactive host lane")?;
+                self.owner.retire(lane);
+                dones.push((lane, st.finish("q4-direct-batch", false, true)));
             }
         }
 
@@ -531,53 +506,11 @@ impl Q4BatchLaneServer {
             if let Some((eos, cancelled)) = finished {
                 let st = self.slots[i].take().unwrap();
                 self.owner.retire(i);
-                dones.push((i, Self::finish_report(&st, eos, cancelled)));
+                dones.push((i, st.finish("q4-direct-batch", eos, cancelled)));
             }
         }
         self.owner.completed();
         Ok(Q4LaneStepResult { tokens, dones })
-    }
-
-    fn finish_report(st: &ServerLane, stopped_by_eos: bool, stopped_by_cancel: bool) -> GenReport {
-        let now = Instant::now();
-        let ttft_ms = st
-            .first_tok_at
-            .map(|t| t.duration_since(st.started).as_secs_f64() * 1000.0)
-            .unwrap_or_else(|| now.duration_since(st.started).as_secs_f64() * 1000.0);
-        let decode_ms = st
-            .first_tok_at
-            .map(|t| now.duration_since(t).as_secs_f64() * 1000.0)
-            .unwrap_or(0.0);
-        let mut r = GenReport::default();
-        r.prompt_tokens = st.prompt.len();
-        r.generated_tokens = st.generated.clone();
-        r.ttft_ms = ttft_ms;
-        r.prefill_tok_s = if ttft_ms > 0.0 {
-            st.prompt.len() as f64 / (ttft_ms / 1000.0)
-        } else {
-            0.0
-        };
-        r.decode_ms = decode_ms;
-        r.decode_tok_s = if decode_ms > 0.0 && st.generated.len() > 1 {
-            (st.generated.len() - 1) as f64 / (decode_ms / 1000.0)
-        } else {
-            0.0
-        };
-        r.ms_per_step = if st.launches > 0 {
-            (ttft_ms + decode_ms) / st.launches as f64
-        } else {
-            0.0
-        };
-        r.stopped_by_eos = stopped_by_eos;
-        r.stopped_by_cancel = stopped_by_cancel;
-        r.launches = st.launches;
-        r.tokens_per_launch = if st.launches > 0 {
-            st.generated.len() as f64 / st.launches as f64
-        } else {
-            0.0
-        };
-        r.method = "q4-direct-batch".to_string();
-        r
     }
 
     pub fn close(mut self) -> Result<()> {

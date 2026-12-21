@@ -11,7 +11,13 @@
 // The gate factor is applied in BF16: a power of two there is the same exact product as in F32.
 // Points are taken two at a time, four heads whose sigmoid chains overlap (see mg_sigmoid.h).
 #include "mg_sigmoid.h"
-#ifdef AO_F32
+// Batched requests have independent KV rows. The batch axis follows the two
+// KV heads, whereas a prefill tile interleaves time with the query groups.
+#ifdef AO_BATCH
+#define GATE_AO(i_) const int5 e##i_ = {0, (2 * hp + i_) & 15, (2 * hp + i_) >> 4, t, 0}; \
+    const bfloat128 a##i_ = v_bf16_ld_tnsr_b(e##i_, ao);
+#define GATE_A(i_) v_convert_bf16_to_f32_all_b(a##i_)
+#elif defined(AO_F32)
 #define GATE_AO(i_) const int5 e##i_ = {0, ((2 * hp + i_) & 15) * T + t, (2 * hp + i_) >> 4, 0, 0}; \
     const int5 d##i_ = {64, ((2 * hp + i_) & 15) * T + t, (2 * hp + i_) >> 4, 0, 0}; \
     float128 a##i_; a##i_.v1 = v_f32_ld_tnsr_b(e##i_, ao); a##i_.v2 = v_f32_ld_tnsr_b(d##i_, ao);
@@ -28,7 +34,11 @@
 #define GATE_ST(i_, j_) { bfloat256 q; q.v1 = o##i_; q.v2 = o##j_; \
     v_f8_st_tnsr(c##i_, out, convert_bfloat256_to_minifloat256(q, SW_LINEAR | SW_RHNE | SW_CLIP_FP)); }
 
+#ifdef AO_BATCH
+void main(tensor ao, tensor gate, tensor sc, tensor out, int gidx, int cidx)
+#else
 void main(tensor ao, tensor gate, tensor sc, tensor out, int T, int gidx, int cidx)
+#endif
 {
     const int5 idx = get_index_space_offset();
     const int5 isz = get_index_space_size();

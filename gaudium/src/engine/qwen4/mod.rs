@@ -51,7 +51,7 @@ use crate::live_report::LiveReporter;
 use crate::tree::TreeCost;
 use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::safetensors::SafetensorsStore;
-use crate::sampler::SampleParams;
+
 use crate::synapse::device::{CompileSession, HbmArena, HpuDevice, PinnedBuf};
 use crate::synapse::ffi::SynapseApi;
 use crate::synapse::graph::{CompiledRecipe, GraphBuilder, PreparedLaunch};
@@ -66,7 +66,7 @@ pub mod direct;
 mod ple_storage;
 pub mod mtp;
 pub mod packer;
-mod pick;
+use super::host_pick as pick;
 mod prof;
 use crate::engine::qwen4_ple_cache::Batch as PleBatch;
 mod readout;
@@ -208,16 +208,7 @@ fn split_layer(name: &str) -> Option<(usize, &str)> {
 }
 
 fn sample_settings(vocab: u64, params: &GenParams) -> crate::sampler::DevSampleParams {
-    SampleParams {
-        temperature: params.temperature,
-        top_k: params.top_k,
-        top_p: params.top_p,
-        min_p: params.min_p,
-        seed: params.seed,
-        coupled: params.coupled,
-        draft_trunc: params.draft_trunc,
-    }
-    .to_dev(vocab)
+    super::qwen3::samp_rt::dev_params(params, vocab)
 }
 
 /// A decode step is a token-producing launch after the prefill readout. The HTTP

@@ -15,6 +15,21 @@ pub(super) enum Comparison {
 }
 
 impl Comparison {
+    // None delegates to the graph engine. Require each new route to
+    // declare whether the server can score and mask its target rows.
+    pub(super) fn host_readout(&self, id: &str) -> Option<bool> {
+        use aliases::Route;
+        match self {
+            Self::WaveSteps => None,
+            Self::Direct(_) | Self::DSpine { .. } => Some(true),
+            Self::Aliases(routes) => routes.get(id).map(|route| match route {
+                Route::Q3Batch { .. } | Route::Q4Batch { .. }
+                | Route::Qwen4 { .. } | Route::DSpine { .. } => true,
+                Route::Glimmer { batch, .. } => *batch,
+            }),
+        }
+    }
+
     pub(super) fn dspine_worker(&self, id: &str) -> bool {
         matches!(self, Self::Aliases(routes) if matches!(routes.get(id), Some(aliases::Route::DSpine { .. })))
     }

@@ -188,7 +188,9 @@ pub fn plan(
 /// forced call's opening starts the reply.
 fn offers_reasoning(prompt: &ChatPrompt, format: &OutputFormat) -> bool {
     let close = format.think_close.trim();
-    !prompt.reasoning_open
+    // Glimmer's channel headers are outside the JSON answer grammar.
+    format.style != CallStyle::MuseGlimmer
+        && !prompt.reasoning_open
         && prompt.forced_prefix.is_empty()
         && !close.is_empty()
         && !prompt.text.trim_end().ends_with(close)

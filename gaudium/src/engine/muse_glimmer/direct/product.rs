@@ -138,7 +138,8 @@ impl Dense {
     fn validate_shape(self) -> Result<()> {
         match self.kind {
             Format::Bf16Nk => {
-                if self.batches != 1 || (!(1..=16).contains(&self.m) && self.m != PREFILL_ROWS) {
+                // TODO(rusty-bends-overhaul): BF16 dense projections cover 1..=64 lanes or PREFILL_ROWS.
+                if self.batches != 1 || (!(1..=64).contains(&self.m) && self.m != PREFILL_ROWS) {
                     return Err(format!("unsupported Muse Glimmer Bf16Nk shape {self:?}").into());
                 }
                 let ok = matches!(
@@ -158,8 +159,8 @@ impl Dense {
             }
             Format::Fp8Nk => {
                 // TODO(rusty-bends-overhaul): FP8 projections cover exactly the target's
-                // dense matrices (never the BF16 readout) at 1..=16 or PREFILL_ROWS rows.
-                if self.batches != 1 || (!(1..=16).contains(&self.m) && self.m != PREFILL_ROWS) {
+                // dense matrices (never the BF16 readout) at 1..=64 or PREFILL_ROWS rows.
+                if self.batches != 1 || (!(1..=64).contains(&self.m) && self.m != PREFILL_ROWS) {
                     return Err(format!("unsupported Muse Glimmer Fp8Nk shape {self:?}").into());
                 }
                 let ok = matches!(
@@ -270,7 +271,8 @@ impl Dense {
                                 bf(b, self.k),
                                 bf(c, self.n),
                             )?;
-                            g.with_repeated_nk(32768).unwrap_or(g)
+                            // Preserve the existing BF16 batch walk above sixteen lanes.
+                            if self.m <= 16 { g.with_repeated_nk(32768).unwrap_or(g) } else { g }
                         }
                     } else {
                         Gemm::bf16(
@@ -282,9 +284,14 @@ impl Dense {
                             bf(c, self.n),
                         )?
                     };
-                    if g.tile_count() > 64 {
+                    let max_tiles = if self.n == VOCAB_PAD && self.m > 16 && self.m != PREFILL_ROWS {
+                        256
+                    } else {
+                        64
+                    };
+                    if g.tile_count() > max_tiles {
                         return Err(format!(
-                            "Muse Glimmer GEMM {self:?} exceeded 64 tiles ({})",
+                            "Muse Glimmer GEMM {self:?} exceeded {max_tiles} tiles ({})",
                             g.tile_count()
                         )
                         .into());
@@ -455,7 +462,7 @@ mod tests {
 
     #[test]
     fn fp8_projections_build_valid_descriptors_for_every_tile_height() {
-        for m in [1, 16, PREFILL_ROWS] {
+        for m in [1, 16, 32, 64, PREFILL_ROWS] {
             for (k, n) in [
                 (HIDDEN, Q_DIM),
                 (HIDDEN, 512),
@@ -478,7 +485,8 @@ mod tests {
         // The readout stays BF16, and FP8 accepts only the target's dense shapes.
         assert!(Dense::fp8_nk(1, HIDDEN, VOCAB_PAD).bytes().is_err());
         assert!(Dense::fp8_nk(1, 5120, 17408).bytes().is_err());
-        assert!(Dense::fp8_nk(32, HIDDEN, Q_DIM).bytes().is_err());
+        assert!(Dense::fp8_nk(0, HIDDEN, Q_DIM).bytes().is_err());
+        assert!(Dense::fp8_nk(65, HIDDEN, Q_DIM).bytes().is_err());
     }
 
     #[test]

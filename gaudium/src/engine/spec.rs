@@ -38,6 +38,8 @@ use crate::tree::{choose_shape, make_shape, TreeCost, TreeShape, TreeStats};
 
 #[path = "spec_dfusion.rs"]
 mod dfusion_wave;
+#[path = "draft_context.rs"]
+mod draft_context;
 #[path = "dflash2.rs"]
 pub mod dflash2;
 #[path = "dspine.rs"]
@@ -3428,19 +3430,7 @@ fn ensure_step_as(eng: &mut Qwen3Engine, sampled: bool, t: u64, nch: u64) -> Res
 }
 
 pub(super) fn write_i32s(eng: &mut Qwen3Engine, writes: &[(u64, &[i32])]) -> Result<(), String> {
-    let mut transfers = Vec::with_capacity(writes.len());
-    let mut off = 0usize;
-    let buf = eng.stage_io.as_mut_slice();
-    for &(addr, vals) in writes {
-        for (i, v) in vals.iter().enumerate() {
-            buf[off + i * 4..off + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
-        }
-        transfers.push((off, vals.len() * 4, addr));
-        off += (vals.len() * 4).next_multiple_of(64);
-    }
-    eng.dev
-        .copy_h2d_pinned_batch_sync(&eng.stage_io, &transfers)
-        .map_err(|e| format!("spec H2D: {e}"))
+    crate::engine::graph_shared::write_i32s(&eng.dev, &mut eng.stage_io, writes)
 }
 
 /// [lanes] One single-row step of the active lane over `nch` chunks with its step buffers of
@@ -3481,15 +3471,7 @@ pub(super) fn lane_single_row_step(
 }
 
 pub(super) fn read_i32s(eng: &mut Qwen3Engine, addr: u64, n: usize) -> Result<Vec<i32>, String> {
-    eng.dev
-        .copy_d2h_pinned_sync(addr, &mut eng.stage_io, n * 4)
-        .map_err(|e| format!("spec D2H: {e}"))?;
-    Ok(eng.stage_io.as_slice()[..n * 4]
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&c| i32::from_le_bytes(c))
-        .collect())
+    crate::engine::graph_shared::read_i32s(&eng.dev, &mut eng.stage_io, addr, n)
 }
 
 /// [gate] The drafts a step of width `k` may accept: the gate's bound on its valid rows

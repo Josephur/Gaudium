@@ -89,29 +89,8 @@ struct GdnParams { int write_ckpt; };
 // (synStatus 26 / heap corruption at serve start, 2026-11-09). One mutex covers EVERY access to the cache: the
 // lookup / insert, the file read, and put_elf's size check and copy (a failed read leaves the entry empty and the next call refills it, so a
 // reader outside the lock could see it change). The copy is at most a few hundred KB, once per node instantiation: no contention cost.
-static std::mutex& elf_mu() { static std::mutex mu; return mu; }
-static std::vector<unsigned char>& elf_locked(const char* env) {   // caller holds elf_mu()
-    static std::map<std::string, std::vector<unsigned char>> cache;   // keyed by variable AND path (an A/B harness may repoint the variable)
-    const char* p = getenv(env);
-    std::vector<unsigned char>& e = cache[std::string(env) + "=" + (p ? p : "")];
-    if (e.empty()) {
-        FILE* f = p ? fopen(p, "rb") : nullptr;
-        if (!f) { fprintf(stderr, "gaudium glue: cannot open %s=%s\n", env, p ? p : "(null)"); return e; }
-        fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
-        e.resize(n); if (fread(e.data(), 1, n, f) != (size_t)n) e.clear(); fclose(f);
-    }
-    return e;
-}
-#include "elf_record.inc"   // which ELFs this library handed to the graph compiler: the recipe cache keys each recipe on them
-static GlueCodeReturn put_elf(HabanaKernelInstantiation* out, const char* env) {
-    elf_note(env);
-    std::lock_guard<std::mutex> lk(elf_mu());
-    std::vector<unsigned char>& e = elf_locked(env);
-    if (e.empty()) return GLUE_FAILED;
-    uint32_t given = out->kernel.elfSize; out->kernel.elfSize = (uint32_t)e.size();
-    if (given < e.size()) return GLUE_INSUFFICIENT_ELF_BUFFER;
-    memcpy(out->kernel.kernelElf, e.data(), e.size()); return GLUE_SUCCESS;
-}
+static constexpr const char* glue_label = "gaudium glue";
+#include "elf_cache.inc"
 // ---- kernel shape variants (issue #7) ----
 // The DeltaNet and attention kernels are compiled per head-count shape (kernels/tpc/gdn_shape.h, attn_shape.h). The glue reads the
 // shape from the node's tensors and picks the ELF: the default shape (Qwen3.8-27B: 16 key heads x 3 value heads each; 4 kv groups x 6

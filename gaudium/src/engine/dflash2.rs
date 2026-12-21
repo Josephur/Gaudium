@@ -77,7 +77,8 @@ const BLOCK: u64 = 8;
 const CONV_GROUP: u64 = 16;
 const CONV_TAPS: u64 = 2;
 /// Rows the RoPE tables carry past the context so a block starting near its end stays in range.
-pub const ROPE_PAD: u64 = 256;
+pub use super::draft_context::ROPE_PAD;
+use super::draft_context::{rope_tables, write_slots, context_inputs};
 /// Window value of a checkpoint without a sliding window (no context key is ever below it).
 const NO_WINDOW: u64 = (u32::MAX / 4) as u64;
 
@@ -527,33 +528,10 @@ pub fn append_ctx_pass_slots(
         let vcs = proj(gb, "v");
         let kn_w =
             gb.get_or_add_persistent_tensor(format!("{lp}kn_w"), SynDataType::Float, &[D_DH]);
-        for (j, s) in slots.iter().enumerate() {
-            let pfx = &s.pfx;
-            let kcache = gb.get_or_add_persistent_tensor(
-                format!("{pfx}{lp}kcache"),
-                SynDataType::Bf16,
-                &[D_DH, rows, nkv],
-            );
-            let vcache = gb.get_or_add_persistent_tensor(
-                format!("{pfx}{lp}vcache"),
-                SynDataType::Bf16,
-                &[D_DH, rows, nkv],
-            );
-            // the context write fills the rows at the cursor; the earlier rows are context
-            gb.mark_kept(kcache);
-            gb.mark_kept(vcache);
-            gb.add_node(
-                if dc.ring > 0 {
-                    "gaudium_ds_ctxr"
-                } else {
-                    "gaudium_df_ctx"
-                },
-                format!("{pfx}ctx_{lp}kv"),
-                &[kcs[j], vcs[j], kn_w, rope_c, rope_s, s.cursor, depth, s.fix],
-                &[kcache, vcache],
-                &[],
-            );
-        }
+        write_slots(
+            gb, slots, &lp, &kcs, &vcs, kn_w, rope_c, rope_s, depth, rows,
+            nkv, D_DH, dc.ring > 0,
+        );
     }
 }
 
@@ -941,14 +919,6 @@ pub fn append_block_pass_slots(
     out
 }
 
-fn rope_tables(gb: &mut GraphBuilder, lmax: u64) -> (TensorId, TensorId) {
-    let n = lmax + ROPE_PAD;
-    (
-        gb.get_or_add_persistent_tensor("rope128_c", SynDataType::Float, &[128, n]),
-        gb.get_or_add_persistent_tensor("rope128_s", SynDataType::Float, &[128, n]),
-    )
-}
-
 /// The drafter section of a step recipe, after the accept: context update for the `t` verified
 /// rows, the next block anchored on the bonus token at `cursor_out`, and the next step's ids.
 #[allow(clippy::too_many_arguments)]
@@ -1116,21 +1086,12 @@ pub fn build_ctx_graph(
     lmax: u64,
     elf_hashes: &[(String, String)],
 ) -> GraphBuilder {
-    let mut gb = GraphBuilder::new(format!("g_spec_df2ctx_T{t}"));
-    for (k, h) in elf_hashes {
-        gb.record_kernel_elf_hash(k, h);
-    }
-    let hs: Vec<TensorId> = (0..dc.taps.len())
-        .map(|i| {
-            gb.add_persistent_tensor(format!("df_tap{i}"), SynDataType::Bf16, &[spec.hidden, t])
-        })
-        .collect();
-    let cursor = gb.add_persistent_tensor("ctx_cursor", SynDataType::Int32, &[1]);
-    let depth = gb.get_or_add_persistent_tensor("sp_depth", SynDataType::Int32, &[t]);
-    let nofix = gb.get_or_add_persistent_tensor("df_nofix", SynDataType::Int32, &[2]);
-    let (rc, rs) = rope_tables(&mut gb, lmax);
-    append_ctx_pass(&mut gb, dc, &hs, t, cursor, depth, nofix, rc, rs, lmax);
-    gb
+    context_inputs(
+        format!("g_spec_df2ctx_T{t}"), spec.hidden, dc.taps.len(), t, lmax, elf_hashes,
+        |gb, hs, cursor, depth, nofix, rc, rs| {
+            append_ctx_pass(gb, dc, hs, t, cursor, depth, nofix, rc, rs, lmax);
+        },
+    )
 }
 
 /// The first draft block after the prefill (anchor = the prefill's token at position `P`).
@@ -1526,23 +1487,10 @@ impl DFlash2 {
         } else {
             tile_len
         };
-        if !self.ctx_recipes.contains_key(&tile_len) {
-            let mut r = build_ctx_graph(spec, &self.cfg, tile_len, lmax, elf_hashes)
-                .compile(Arc::clone(dev.api()), cache, driver_version)
-                .map_err(|e| format!("compile dflash2 ctx T={tile_len}: {e}"))?;
-            r.bind_shared_workspace(dev)
-                .map_err(|e| format!("bind dflash2 ctx T={tile_len} ws: {e}"))?;
-            self.ctx_recipes.insert(tile_len, r);
-        }
-        let r = &self.ctx_recipes[&tile_len];
-        let mut exact = select_exact_bindings(r, &self.pool)?;
-        for (name, &addr) in over.into_iter().flatten() {
-            if let Some(a) = exact.get_mut(name) {
-                *a = addr;
-            }
-        }
-        r.launch_checked(dev, &exact)
-            .map_err(|e| format!("launch dflash2 ctx T={tile_len}: {e}"))
+        super::draft_context::launch(
+            "dflash2", dev, cache, driver_version, &mut self.ctx_recipes, &self.pool,
+            over, tile_len, |t| build_ctx_graph(spec, &self.cfg, t, lmax, elf_hashes),
+        )
     }
 
     /// Sets the first position whose context ring row is valid for the request that follows
@@ -1558,17 +1506,9 @@ impl DFlash2 {
         if self.cfg.ring == 0 {
             return Ok(());
         }
-        let v = super::dspine::floor_word(floor)?;
-        if self.ctx_floor == v {
-            return Ok(());
-        }
-        let &addr = self
-            .pool
-            .get("df_nofix")
-            .ok_or("dflash2: no context bound tensor")?;
-        super::dspine::upload_floor(dev, stage_io, addr, v)?;
-        self.ctx_floor = v;
-        Ok(())
+        super::draft_context::set_floor(
+            "dflash2", dev, stage_io, &self.pool, &mut self.ctx_floor, floor,
+        )
     }
 
     /// [lanes] Names of the pool entries a lane owns: its context caches and context bound.
@@ -1592,12 +1532,7 @@ impl DFlash2 {
     /// (the active lane's values go into `lane`, `lane`'s become the drafter's).
     pub fn swap_lane(&mut self, lane: &mut super::dspine::DSpineLane) {
         self.lanes_on = true;
-        for (name, addr) in lane.pool.iter_mut() {
-            if let Some(a) = self.pool.get_mut(name) {
-                std::mem::swap(a, addr);
-            }
-        }
-        std::mem::swap(&mut self.ctx_floor, &mut lane.ctx_floor);
+        lane.exchange(&mut self.pool, &mut self.ctx_floor);
     }
 
     /// [lanes] Saves the currently active lane's owned pool entries and cached context bound into

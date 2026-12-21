@@ -13,21 +13,7 @@ use g2cf_exec::{
 
 // Keep pins readable as the SHA-384 of the entire executable .text section.
 // Decode literals at compile time, independently of the object being loaded.
-pub(super) const fn pin(mut hex: &str) -> [u8; 48] {
-    assert!(hex.len() == 96);
-    let mut bytes = [0; 48];
-    let mut i = 0;
-    while i < bytes.len() {
-        let (pair, rest) = hex.split_at(2);
-        bytes[i] = match u8::from_str_radix(pair, 16) {
-            Ok(value) => value,
-            Err(_) => panic!("invalid SHA-384 pin"),
-        };
-        hex = rest;
-        i += 1;
-    }
-    bytes
-}
+pub(super) use crate::engine::direct_abi::pin;
 
 // TODO(rusty-bends-overhaul): Whole boxes cover every point once in a single SDK round.
 pub(super) const fn grid([x, y]: [u32; 2], width: u32) -> IndexSpace {

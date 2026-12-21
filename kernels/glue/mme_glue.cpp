@@ -18,29 +18,8 @@
 
 using namespace tpc_lib_api;
 
-static std::mutex& elf_mu() { static std::mutex mu; return mu; }
-static std::vector<unsigned char>& elf_locked(const char* env) {
-    static std::map<std::string, std::vector<unsigned char>> cache;
-    const char* p = getenv(env);
-    std::vector<unsigned char>& e = cache[std::string(env) + "=" + (p ? p : "")];
-    if (e.empty()) {
-        FILE* f = p ? fopen(p, "rb") : nullptr;
-        if (!f) { fprintf(stderr, "gaudium glue (mme): cannot open %s=%s\n", env, p ? p : "(null)"); return e; }
-        fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
-        e.resize(n); if (fread(e.data(), 1, n, f) != (size_t)n) e.clear(); fclose(f);
-    }
-    return e;
-}
-#include "elf_record.inc"
-static GlueCodeReturn put_elf(HabanaKernelInstantiation* out, const char* env) {
-    elf_note(env);
-    std::lock_guard<std::mutex> lk(elf_mu());
-    std::vector<unsigned char>& e = elf_locked(env);
-    if (e.empty()) return GLUE_FAILED;
-    uint32_t given = out->kernel.elfSize; out->kernel.elfSize = (uint32_t)e.size();
-    if (given < e.size()) return GLUE_INSUFFICIENT_ELF_BUFFER;
-    memcpy(out->kernel.kernelElf, e.data(), e.size()); return GLUE_SUCCESS;
-}
+static constexpr const char* glue_label = "gaudium glue (mme)";
+#include "elf_cache.inc"
 static void pattern(TensorAccessPattern& ap, const Tensor& t, int split_dim) {
     memset(&ap, 0, sizeof(ap));
     ap.allRequired = 1;

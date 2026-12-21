@@ -4,9 +4,14 @@
 //! (`--q3-direct-batch`), and `--serve --parallel N` HTTP multi-lane serving.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
-use super::abi::{pin, space, Program, Sig, Texts};
+use super::abi::{space, Program, Sig, Texts};
+use super::catalog::{
+    ADD_NORM_PIN, ATTN_COMBINEX_PIN, ATTN_POST_F32_PIN, ATTN_PREP_PIN, ATTN_SOFTMAX_CHUNKX_PIN,
+    DIRECT_DF_EMBED_PIN, DIRECT_DF_MUL_PIN, DIRECT_SILU_PIN, GA_ARGMAX_PIN, GA_RMSNORM_PIN,
+    GDN_F32S_PIN, GDN_GATE_PIN, GDN_POSTD_PIN, GDN_PREPSD_PIN,
+};
 use crate::engine::packer::WeightPacker;
-use crate::engine::{EngineConfig, GenParams, GenReport};
+use crate::engine::{EngineConfig, GenParams};
 use crate::safetensors::SafetensorsStore;
 use g2cf_exec::{
     arena::{Arena, Span, CACHE_LINE},
@@ -46,22 +51,6 @@ const RMS_EPS_BITS: u32 = 897_988_541; // 1e-6f32.to_bits()
 const fn is_full_layer(l: usize) -> bool {
     (l + 1) % 4 == 0
 }
-
-// Exact SHA-384 pins from qwen3/direct/catalog.rs
-const ADD_NORM_PIN: [u8; 48] = pin("7182392e70ef66bfa9ca88068e017a8394fda0af144706325a3607727417dd89bef6f2e3cc207960541046f1922d955a");
-const ATTN_COMBINEX_PIN: [u8; 48] = pin("5064c6b4ad906792520bb75a06dbf96591be8e5e7695e8a8438da4b2d1f85740ca85305fe845a9c88ef7845d3facd6f0");
-const ATTN_POST_F32_PIN: [u8; 48] = pin("5b22baf82c03d6598c2d4ead2ca1a741eb693820a3c21948e3439ffee7693606fdbbe8650dc8d32170871f83c827e128");
-const ATTN_PREP_PIN: [u8; 48] = pin("29b93d4862ef2f686b620a8681a56ebfa00b05c9ebe37a00b1f353592d41cb5967288ba3f4823c39217d70ddb7754378");
-const ATTN_SOFTMAX_CHUNKX_PIN: [u8; 48] = pin("b6ba598921e917a7cff9da93f7aa86927833eada1935a775d27f1080256d5099236345119537f7517f2bedf77d450bfb");
-const DIRECT_DF_EMBED_PIN: [u8; 48] = pin("f5e4497ecdbf9f854aba49249b7def6875f543492c9fe7e78d2572926c99baae5e7eb730140df400e3a7dccfb1ff794f");
-const DIRECT_DF_MUL_PIN: [u8; 48] = pin("b6aabfe3c9ecaf8ebfa32402c4961d420252ca4c74b1f4ec4b34f5447bd631eb98f8421e606a32b1717f4992d1663cb9");
-const DIRECT_SILU_PIN: [u8; 48] = pin("22a0fb90dda7325eac362797a87549a84d97bf114720cea60118adac832b741ed73527abc9c6512e73d955ba8887e8e5");
-const GA_ARGMAX_PIN: [u8; 48] = pin("4239fad17da1f63faa088212d7c8e70e0821a12220f489f53ea5de0197f3f788383791373426793d715f7f9e71870ac7");
-const GA_RMSNORM_PIN: [u8; 48] = pin("e7cdcda1e4e4f4e10512235a939cd204a83e28a9dbcd7a79ac88aa8305476d0ac884fbb3af7c0db25e74b8e9477c1161");
-const GDN_F32S_PIN: [u8; 48] = pin("1dd71af6021f61519ca13deacee913ec947311939c616073067117a5787212f9007a59c8367dd09f697ab7e72361dbeb");
-const GDN_GATE_PIN: [u8; 48] = pin("6f544cadf9be6c74a00dc1f56e7a7f19dcf5aa6d22d6f870acbb21b85f6a60dd0b7733c17b90a00ec2816d4e3c758c03");
-const GDN_POSTD_PIN: [u8; 48] = pin("bec672981c27dbb04c98164f8abffc6eea7937eeae609561f41e4ae251b22ea4e6f811be177cfa173bd6757d6beb03de");
-const GDN_PREPSD_PIN: [u8; 48] = pin("e3561f51ff345cd10557b30d7c06fafd3766c4911a6a1d0662e751ef3c6ab77b5190f473a6a8af562f7ff3476554bf0c");
 
 fn bf(s: Span, pitch: u32) -> Bf16Matrix {
     Bf16Matrix::new(s.address(), s.bytes(), pitch)
@@ -1077,14 +1066,17 @@ impl Q3BatchEngine {
         self.draw_rows(specs)
     }
 
-    fn draw_rows(&mut self, specs: &[impl crate::engine::direct_sampling::Row]) -> Result<Vec<(usize, u32)>> {
-        let b = self.layout.lanes as usize;
-        let v = VOCAB as usize;
-        let raw = self.session.download_range(
+    fn batch_logits(&mut self) -> Result<Vec<u8>> {
+        Ok(self.session.download_range(
             self.hbm,
             self.layout.offset(self.layout.logits_out),
-            (b * v * 2) as u64,
-        )?;
+            u64::from(self.layout.lanes) * u64::from(VOCAB) * 2,
+        )?)
+    }
+
+    fn draw_rows(&mut self, specs: &[impl crate::engine::direct_sampling::Row]) -> Result<Vec<(usize, u32)>> {
+        let v = VOCAB as usize;
+        let raw = self.batch_logits()?;
         Ok(crate::engine::direct_sampling::sample(&raw, v, v, specs)?)
     }
 
@@ -1106,26 +1098,11 @@ impl Q3BatchEngine {
 
 pub use crate::engine::direct_sampling::SampleSpec as Q3SampleSpec;
 
-pub struct Q3LaneAdmit {
-    pub lane: usize,
-    pub prompt: Vec<i32>,
-    pub params: GenParams,
-}
+pub use crate::engine::direct_batch_worker::{
+    BatchLaneAdmit as Q3LaneAdmit, BatchLaneStepResult as Q3LaneStepResult,
+};
 
-pub struct Q3LaneStepResult {
-    pub tokens: Vec<(usize, i32)>,
-    pub dones: Vec<(usize, GenReport)>,
-}
-
-struct ServerLane {
-    prompt: Vec<u32>,
-    params: GenParams,
-    generated: Vec<i32>,
-    pos: usize,
-    started: Instant,
-    first_tok_at: Option<Instant>,
-    launches: u64,
-}
+type ServerLane = crate::engine::direct_batch_pick::Lane<u32>;
 
 pub struct Q3BatchLaneServer {
     engine: Q3BatchEngine,
@@ -1174,13 +1151,22 @@ impl Q3BatchLaneServer {
         admits: Vec<Q3LaneAdmit>,
         cancels: &[usize],
     ) -> Result<Q3LaneStepResult> {
+        self.step_with_host(admits, cancels, Default::default())
+    }
+
+    pub(crate) fn step_with_host(
+        &mut self,
+        admits: Vec<Q3LaneAdmit>,
+        cancels: &[usize],
+        mut host: crate::engine::direct_batch_pick::HostRows<'_>,
+    ) -> Result<Q3LaneStepResult> {
         let b = self.slots.len();
         let max_ctx = self.engine.layout.max_ctx as usize;
         let mut dones = Vec::new();
         for &lane in cancels {
             if let Some(st) = self.slots.get_mut(lane).and_then(|s| s.take()) {
                 self.engine.owner.retire(lane);
-                dones.push((lane, Self::finish_report(&st, false, true)));
+                dones.push((lane, st.finish("q3-direct-batch", false, true)));
             }
         }
         for admit in admits {
@@ -1188,22 +1174,13 @@ impl Q3BatchLaneServer {
                 self.engine.owner.admit(admit.lane, admit.prompt.len());
                 self.engine.reset_lane(admit.lane)?;
                 let prompt: Vec<u32> = admit.prompt.into_iter().map(|t| t as u32).collect();
-                self.slots[admit.lane] = Some(ServerLane {
-                    prompt,
-                    params: admit.params,
-                    generated: Vec::new(),
-                    pos: 0,
-                    started: Instant::now(),
-                    first_tok_at: None,
-                    launches: 0,
-                });
+                self.slots[admit.lane] = Some(ServerLane::new(prompt, admit.params, ()));
             }
         }
 
         let mut tok_ids = vec![0u32; b];
         let mut cursors = vec![-1i32; b];
-        let mut greedy_lanes = Vec::new();
-        let mut sample_specs = Vec::new();
+        let mut picks = crate::engine::direct_batch_pick::Picks::default();
         let mut producing = Vec::new();
         for (i, slot) in self.slots.iter_mut().enumerate() {
             if let Some(st) = slot {
@@ -1224,35 +1201,28 @@ impl Q3BatchLaneServer {
             self.engine.owner.completed();
             return Ok(Q3LaneStepResult { tokens: Vec::new(), dones });
         }
-        for &i in &producing {
+        for i in producing {
             let st = self.slots[i].as_ref().unwrap();
-            let gi = st.generated.len();
-            if st.params.force_tokens.as_ref().is_some_and(|f| gi < f.len()) {
-                continue;
-            }
-            if st.params.temperature <= 0.0 {
-                greedy_lanes.push(i);
-            } else {
-                // Qwen3.8 uses the position of the token being predicted.
-                sample_specs.push(crate::engine::direct_sampling::Draw::new(
-                    i, st.pos + 1, &st.params,
-                )?);
-            }
+            picks.add(i, st, st.pos + 1, &host)?;
         }
 
-        let need_logits = !greedy_lanes.is_empty() || !sample_specs.is_empty();
+        let need_logits = !picks.greedy.is_empty() || picks.needs_rows();
         self.engine.step_batch(&tok_ids, &cursors, need_logits)?;
 
-        let mut picked = vec![0u32; b];
-        if !greedy_lanes.is_empty() {
+        let mut picked = vec![0i32; b];
+        if !picks.greedy.is_empty() {
             let am = self.engine.argmax_batch()?;
-            for &i in &greedy_lanes {
-                picked[i] = am[i];
+            for &i in &picks.greedy {
+                picked[i] = am[i] as i32;
             }
         }
-        if !sample_specs.is_empty() {
-            for (lane, tok) in self.engine.draw_rows(&sample_specs)? {
-                picked[lane] = tok;
+        if picks.needs_rows() {
+            let raw = self.engine.batch_logits()?;
+            let vocab = VOCAB as usize;
+            for lane in picks.resolve(&raw, vocab, vocab, &mut host, &mut picked)? {
+                let st = self.slots[lane].take().ok_or("inactive host lane")?;
+                self.engine.owner.retire(lane);
+                dones.push((lane, st.finish("q3-direct-batch", false, true)));
             }
         }
 
@@ -1269,7 +1239,7 @@ impl Q3BatchLaneServer {
                     let tok = if let Some(forced) = st.params.force_tokens.as_ref().and_then(|f| f.get(gi)) {
                         *forced
                     } else {
-                        picked[i] as i32
+                        picked[i]
                     };
                     if st.first_tok_at.is_none() {
                         st.first_tok_at = Some(now);
@@ -1289,41 +1259,11 @@ impl Q3BatchLaneServer {
             if let Some((eos, cancelled)) = finished {
                 let st = slot.take().unwrap();
                 self.engine.owner.retire(i);
-                dones.push((i, Self::finish_report(&st, eos, cancelled)));
+                dones.push((i, st.finish("q3-direct-batch", eos, cancelled)));
             }
         }
         self.engine.owner.completed();
         Ok(Q3LaneStepResult { tokens, dones })
-    }
-
-    fn finish_report(st: &ServerLane, stopped_by_eos: bool, stopped_by_cancel: bool) -> GenReport {
-        let now = Instant::now();
-        let ttft_ms = st
-            .first_tok_at
-            .map(|t| t.duration_since(st.started).as_secs_f64() * 1000.0)
-            .unwrap_or_else(|| now.duration_since(st.started).as_secs_f64() * 1000.0);
-        let decode_ms = st
-            .first_tok_at
-            .map(|t| now.duration_since(t).as_secs_f64() * 1000.0)
-            .unwrap_or(0.0);
-        let mut r = GenReport::default();
-        r.prompt_tokens = st.prompt.len();
-        r.generated_tokens = st.generated.clone();
-        r.ttft_ms = ttft_ms;
-        r.prefill_tok_s = if ttft_ms > 0.0 { st.prompt.len() as f64 / (ttft_ms / 1000.0) } else { 0.0 };
-        r.decode_ms = decode_ms;
-        r.decode_tok_s = if decode_ms > 0.0 && st.generated.len() > 1 {
-            (st.generated.len() - 1) as f64 / (decode_ms / 1000.0)
-        } else {
-            0.0
-        };
-        r.ms_per_step = if st.launches > 0 { (ttft_ms + decode_ms) / st.launches as f64 } else { 0.0 };
-        r.stopped_by_eos = stopped_by_eos;
-        r.stopped_by_cancel = stopped_by_cancel;
-        r.launches = st.launches;
-        r.tokens_per_launch = if st.launches > 0 { st.generated.len() as f64 / st.launches as f64 } else { 0.0 };
-        r.method = "q3-direct-batch".to_string();
-        r
     }
 
     pub fn close(self) -> Result<()> {

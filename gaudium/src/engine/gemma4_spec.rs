@@ -2254,31 +2254,11 @@ fn launch_block0(eng: &mut Gemma4Engine, kd: u64, nch: u64, h_addr: u64) -> Resu
 }
 
 fn write_i32s(eng: &mut Gemma4Engine, writes: &[(u64, &[i32])]) -> Result<(), String> {
-    let mut transfers = Vec::with_capacity(writes.len());
-    let mut off = 0usize;
-    let buf = eng.stage_io.as_mut_slice();
-    for &(addr, vals) in writes {
-        for (i, v) in vals.iter().enumerate() {
-            buf[off + i * 4..off + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
-        }
-        transfers.push((off, vals.len() * 4, addr));
-        off += (vals.len() * 4).next_multiple_of(64);
-    }
-    eng.dev
-        .copy_h2d_pinned_batch_sync(&eng.stage_io, &transfers)
-        .map_err(|e| format!("spec H2D: {e}"))
+    crate::engine::graph_shared::write_i32s(&eng.dev, &mut eng.stage_io, writes)
 }
 
 fn read_i32s(eng: &mut Gemma4Engine, addr: u64, n: usize) -> Result<Vec<i32>, String> {
-    eng.dev
-        .copy_d2h_pinned_sync(addr, &mut eng.stage_io, n * 4)
-        .map_err(|e| format!("spec D2H: {e}"))?;
-    Ok(eng.stage_io.as_slice()[..n * 4]
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&c| i32::from_le_bytes(c))
-        .collect())
+    crate::engine::graph_shared::read_i32s(&eng.dev, &mut eng.stage_io, addr, n)
 }
 
 /// Result of the speculative decode phase, folded into the engine's report by the caller.

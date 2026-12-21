@@ -21,6 +21,7 @@ use crate::engine::{FeedHead, LaneDone, LaneFeed, LaneJob, LaneOut, LaneView};
 use crate::sampler::{DevSampleParams, SampleParams};
 use crate::synapse::device::DeviceEvent;
 use crate::verified::g4v_add_part;
+use crate::engine::graph_shared;
 
 const IO_SCALAR: u64 = 256;
 const LAUNCH_CACHE: usize = 64;
@@ -1110,6 +1111,8 @@ struct Run {
 }
 
 impl Run {
+    graph_shared::lane_run_common!(emit);
+
     fn done(&self) -> bool {
         run_done(
             self.stopped_by_eos,
@@ -1126,42 +1129,6 @@ impl Run {
         self.steps += 1;
     }
 
-    /// Reports the decode launches whose tokens were handed over since the last call.
-    fn report_steps(&mut self) {
-        self.lane_steps.report(
-            self.generated.len() as u64,
-            self.drafted,
-            self.accepted,
-            &mut self.out,
-        );
-    }
-
-    fn observe_cancel(&mut self) {
-        self.stopped_by_cancel |= self.cancel.load(Ordering::Relaxed) || self.broken();
-    }
-
-    /// Has the request's circuit breaker ended it?
-    fn broken(&self) -> bool {
-        self.breaker.as_ref().is_some_and(|b| b.ended())
-    }
-
-    /// Takes one generated token (through the circuit breaker's loop detector first: a token it
-    /// ends the request at is not handed over).
-    fn emit(&mut self, tok: i32) {
-        if let Some(b) = &self.breaker {
-            if b.ended() || matches!(b.token(tok), crate::circuit_breaker::Verdict::End(_)) {
-                self.stopped_by_cancel = true;
-                return;
-            }
-        }
-        self.budget.record_emitted(1);
-        self.generated.push(tok);
-        (self.out)(LaneOut::Token(tok));
-        self.cur_tok = tok;
-        if self.params.stop_on_eos && self.eos.contains(&tok) {
-            self.stopped_by_eos = true;
-        }
-    }
 }
 
 /// Every lane's decode launches handed over since the last report (`Run::report_steps`).
@@ -1172,23 +1139,14 @@ fn report_steps(runs: &mut [Option<Run>]) {
 }
 
 fn view(rt: &G4LaneRt, runs: &[Option<Run>]) -> Vec<LaneView> {
-    (0..rt.n)
-        .map(|i| match &runs[i] {
-            Some(r) => LaneView {
-                state: rt.table.state_name(i),
-                job: Some(r.id),
-                prompt_tokens: r.prompt_len,
-                generated: r.generated.len() as u64,
-                reused: 0,
-                busy: rt.table.is_busy(i),
-            },
-            None => LaneView {
-                state: rt.table.state_name(i),
-                busy: rt.table.is_busy(i),
-                ..LaneView::default()
-            },
+    graph_shared::lane_views(&rt.table, rt.n, |i| {
+        runs[i].as_ref().map(|r| graph_shared::LaneJobView {
+            id: r.id,
+            prompt_tokens: r.prompt_len,
+            generated: r.generated.len() as u64,
+            reused: 0,
         })
-        .collect()
+    })
 }
 
 fn publish(eng: &Gemma4Engine, feed: &mut dyn LaneFeed, runs: &[Option<Run>]) {
@@ -1524,6 +1482,7 @@ fn end_lane(eng: &mut Gemma4Engine, lane: usize, mut run: Run) {
         .map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
     let wprec = eng.precision_label();
     let n_dec = run.generated.len().saturating_sub(1) as u64;
+    let rates = graph_shared::step_rates(n_dec, run.steps, decode_ms);
     let method = match (eng.lanes.as_ref().map(|rt| &rt.family), run.sampled) {
         (Some(G4LaneFamily::Spec { drafter_label, lane_kd, .. }), true) if eng.spec_on => format!(
             "{drafter_label} K={lane_kd} {wprec} T={:.2}",
@@ -1541,24 +1500,12 @@ fn end_lane(eng: &mut Gemma4Engine, lane: usize, mut run: Run) {
         ttft_ms: run.ttft_ms,
         prefill_tok_s: run.prefill_tok_s,
         decode_ms,
-        decode_tok_s: if run.steps > 0 {
-            n_dec as f64 / (decode_ms / 1000.0).max(1e-9)
-        } else {
-            0.0
-        },
-        ms_per_step: if run.steps > 0 {
-            decode_ms / run.steps as f64
-        } else {
-            0.0
-        },
+        decode_tok_s: rates.decode_tok_s,
+        ms_per_step: rates.ms_per_step,
         stopped_by_eos: run.stopped_by_eos,
         stopped_by_cancel: run.stopped_by_cancel,
         launches: run.steps,
-        tokens_per_launch: if run.steps > 0 {
-            n_dec as f64 / run.steps as f64
-        } else {
-            0.0
-        },
+        tokens_per_launch: rates.tokens_per_launch,
         drafted: run.drafted,
         draft_accepted: run.accepted,
         method,

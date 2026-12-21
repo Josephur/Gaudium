@@ -42,22 +42,7 @@ struct Def {
     validate: fn(&[Tensor], &[u32], &IndexSpace) -> Result<(), PacketError>,
 }
 
-const fn pin(hex: &str) -> [u8; 48] {
-    let h = hex.as_bytes();
-    assert!(h.len() == 96);
-    let mut v = [0; 48];
-    let mut i = 0;
-    while i < h.len() {
-        let n = match h[i] {
-            c @ b'0'..=b'9' => c - b'0',
-            c @ b'a'..=b'f' => c - b'a' + 10,
-            _ => panic!("invalid pin"),
-        };
-        v[i / 2] = (v[i / 2] << 4) | n;
-        i += 1;
-    }
-    v
-}
+use crate::engine::direct_abi::pin;
 
 const DEFS: [Def; COUNT] = [
     Def {
