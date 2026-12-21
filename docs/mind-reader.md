@@ -22,6 +22,9 @@ gaudium --no-comm-layer --nic-firmware eng_gaudium_nic.bin --mind-reader probes.
 | `--mind-reader <probes file>` | turn the mind reader on with this file's probes for every model (needs `--nic-firmware`); taken before the mode |
 | `--mind-reader <model id>=<probes file>` | give the model `<model id>` probes of its own (repeatable, once per id); a model with no file of its own takes the plain file, and with neither it has the mind reader off and `/props` says why |
 
+| `--mind-reader` or `--mind-reader auto` | no file: every Direct-SCAL model makes its own probes at its first load and keeps them beside the model ("Automatic probes" below) |
+| `--mind-reader <model id>=auto` | the same for one model (repeatable; other models may name files) |
+
 A server of several models needs a probes file per model shape: probes are rows as long as one model's hidden
 state, so one file cannot serve two shapes. For example
 `--mind-reader qwen-27b=probes-27b.json --mind-reader qwen-35b=probes-35b.json`. Every file named is read at
@@ -103,6 +106,94 @@ A probe is a logistic regression (mini-batch Adam) on the integers the core comp
 in 12-bit fixed point (one unit is 2^-6, saturating at 32; 0.07 % of the inputs of layer 59 saturate). The
 weight decay is chosen on a validation part of the training prompts; the held-out prompts are scored once,
 after the weights were rounded to bytes.
+
+## Automatic probes (`--mind-reader auto`)
+
+A Direct-SCAL model needs no probes file. With `--mind-reader` alone, `--mind-reader auto` or
+`--mind-reader <model id>=auto`, the server makes the model's probes itself the first time it loads the model
+and keeps them in `<model dir>-gaudium-pc/probes.json`, beside the model's other derived files. No tap, layer
+or prompt is named per model: the steps below use only what the engine's tap interface says about the model
+(`docs/observatory.md`, "The tap interface").
+
+1. **Is there a file for this checkpoint and precision?** The file carries a fingerprint of the checkpoint
+   (its `config.json` and the name, size and modification time of every weight file), the weight precision,
+   the KV precision and the activation scales. A file with the same fingerprint is used as it is. A file
+   with another one (another checkpoint, BF16 probes beside an FP8 load) is never used: the probes are made
+   again, and the old ones are first scored on the new rows (step 4). The old file is not lost: it is
+   renamed to `probes.<first 12 digits of its fingerprint>.json` and found again by a load it was made
+   for, so one model directory served at two precisions calibrates each once. (A file made by hand that
+   was put at the cache path is kept as `probes.previous.json`.)
+2. **Capture.** The model is loaded once with the rows of one layer kept: the hidden state after the layer
+   at 23/25 of the depth, rounded (`calibration_unit`: unit 59 of 64, 37 of 40, 48 of 52), which is where
+   the hand-made probes of the 27B were best. It answers the built-in prompt set through the engine's
+   ordinary request path, greedy, 96 new tokens each, in the model's own chat form: 20 rounds of 8 prompts
+   (one per language for English, German, French, Spanish and Chinese, one asking for code, two
+   explanations with and without code), half of each round with the reasoning on. The shared tap hook
+   writes the committed rows of every step to a private file; no NIC core is used and the engine has no
+   calibration code of its own.
+3. **Labels and training.** As for the hand-made file: the labels are read off the model's own replies
+   (code fences, the reasoning marks of its output form, the language a prompt asked for, the top-1
+   probability of the next token for "uncertain"), and each probe is a logistic regression on the integers
+   the core computes with. The trainer is in the engine (`nic/probe_train.rs`); it runs on the host CPU, one
+   thread per probe, in seconds. Every fifth round is held out and another fifth chooses the weight decay;
+   the split is by prompt. A probe that does not beat the trivial guess on the held-out prompts is not
+   written, and the file says so. The fixed-point shift of the inputs is chosen so that at most 0.1 % of
+   them saturate.
+4. **Do the old probes still fit?** If a file of another fingerprint and the same layer and width was
+   there, its probes are scored on the new held-out rows and the scores are written into the new file
+   (`calibration.previous`) and to the log. This is the measured answer to whether probes of one precision
+   carry over to another.
+5. **Serve.** The capture load is closed, the file is written (mode 0600, by rename), and the model is
+   loaded with it as with any probes file.
+
+**When it runs, and when not.** Only at a model's load in `gaudium --serve`, before the load is reported
+ready, and only when the flag asks for it and no file of this fingerprint exists. It never runs inside a
+request that is already being answered: the request that causes a lazy load waits for the load, as it does
+for any load. `gaudium --generate --mind-reader auto` reads a file the server made and makes none: a
+one-shot run has no chat layer to pose the prompts in, and a benchmark run must not start with five minutes
+of other work. Without a file it runs with the mind reader off and says why.
+
+**Bounds.** At most 160 prompts and 300 s of answering (it ends early at the budget and trains on the whole
+rounds it has; under 40 prompts is a failed calibration), one extra load of the model before and one after.
+Device memory: the capture load reserves the workspace of a full probe set (16 probes of the model's
+width), so it never needs more than the load that follows; nothing is allocated during decode. Progress is
+in the log and in the live record of the process that owns the card (`calibrating probes: prompt i of n`).
+
+**When it fails** (an engine that describes no hidden rows, too few prompts answered, no probe that beats
+its baseline, a capture load that did not close cleanly) the model is loaded with the mind reader off,
+`/props` says why, and it is not tried again in that process. An engine that gives no token probabilities
+is calibrated without the "uncertain" probe.
+
+**Limits.** One layer, chosen by rule, not searched. The prompt set is fixed and small (about a third of
+the hand-made set's tokens), so the held-out numbers have wider error bars. What the probes say on text
+unlike the prompt set is not measured, as for any probes file. The lanes' batched Direct workers do not take
+taps yet, so a model served with more than one lane loads without the mind reader.
+
+Measured on the card: held-out AUC of the fixed-point arithmetic the core runs. Each automatic row is
+one calibration at a server load (160 prompts, about 15,100 rows, a fifth held out by prompt). "On the
+same rows" scores an older file on the held-out rows of the calibration above it.
+
+| Model, precision, layer | Answering + training | Uncertain | Code | Reasoning | English | German | French | Spanish | Chinese |
+|---|---|---|---|---|---|---|---|---|---|
+| Qwen3.8-27B BF16, 59, hand-made file on its own held-out set | off the card | 0.894 | 1.000 | 0.999 | 1.000 | 1.000 | 0.997 | 1.000 | 1.000 |
+| Qwen3.8-27B BF16, 59, automatic | 175 s + 7.2 s | 0.922 | 1.000 | 0.999 | 0.995 | 1.000 | 0.992 | 1.000 | 1.000 |
+| the hand-made file on the same rows | | 0.913 | 0.996 | 0.991 | 0.976 | 1.000 | 0.990 | 1.000 | 1.000 |
+| Qwen3.8-27B FP8, 59, automatic | 119 s + 7.3 s | 0.916 | 0.999 | 0.996 | 0.996 | 0.998 | 0.992 | 1.000 | 1.000 |
+| the automatic BF16 file on the same rows | | 0.919 | 1.000 | 0.994 | 0.996 | 0.998 | 0.992 | 1.000 | 1.000 |
+| Qwen4-35B-A3B BF16, 37, automatic | 130 s + 10.4 s | 0.870 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 |
+
+- **Automatic against hand-made (27B, BF16).** The automatic probes match the hand-made ones on every
+  label within 0.008 AUC except "uncertain", where they are better on these rows (0.922 against 0.913).
+  By accuracy at the trained threshold the hand-made file is weaker on the calibration's prompts for
+  "reasoning" (85.1 % against 98.8 %) and English (85.9 % against 97.1 %): its thresholds were set on
+  another prompt set. The numbers of the two files' own held-out sets are not comparable row for row:
+  the sets differ.
+- **Do BF16 probes carry over to FP8?** On the 27B, yes: the BF16 file scores within 0.003 AUC of probes
+  calibrated on the FP8 rows themselves, on every label. The engine still makes the FP8 file, because
+  the fingerprint differs and two minutes at one load are cheaper than a rule about which precisions
+  are alike.
+- The replies of a load that calibrated first and of one that read the file are the same text as with
+  the mind reader off (greedy, 160 tokens, DSpine and K=0).
 
 ## How it works
 

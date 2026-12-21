@@ -162,6 +162,8 @@ pub fn steer_set(val: &JsonValue, off: Option<&[Unavailable]>, id: &str, family:
 /// Why model `id` has no probes on a server that asked for the mind reader (no file is named for
 /// it), before its load has said so.
 const NO_PROBES: &str = "no probes file is named for this model";
+/// Why a model that makes its own probes shows none before its first load.
+const NOT_CALIBRATED: &str = "this model's probes are made when it first loads (--mind-reader auto)";
 
 /// What `/props` says of the mind reader for model `id`, whose load left `off`: the layer and,
 /// for each probe of the model's own file, what it tells apart and what it was measured to be
@@ -174,8 +176,9 @@ fn mind_reader_json(off: Option<&[Unavailable]>, id: &str) -> String {
     if off_reason(off, options::PROBES_FLAG).is_some() {
         return feature_json(true, off, options::PROBES_FLAG);
     }
-    let Some(set) = o.probes_for(Some(id)).and_then(|p| crate::nic::probes::loaded(&p)) else {
-        return format!("{{\"enabled\":false,\"unavailable\":{}}}", crate::json::quote_json(NO_PROBES));
+    let Some(set) = crate::nic::probes::of_model(Some(id)) else {
+        let why = if o.probes_for(Some(id)).is_some_and(|p| options::probes_auto(&p)) { NOT_CALIBRATED } else { NO_PROBES };
+        return format!("{{\"enabled\":false,\"unavailable\":{}}}", crate::json::quote_json(why));
     };
     let probes: Vec<String> = set
         .probes

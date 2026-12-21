@@ -19,6 +19,7 @@ pub mod cores;
 pub mod insight;
 pub mod layout;
 pub mod options;
+pub mod probe_train;
 pub mod probes;
 pub mod radar;
 pub mod recorder;

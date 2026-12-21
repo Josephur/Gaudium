@@ -5,6 +5,7 @@
 //! Only the summary update reads live keys. Scores and probes can use
 //! independent private row copies while the model computes the next step.
 //! The observer samples retained HBM asynchronously and drains at request end.
+pub(crate) mod capture;
 pub(crate) mod link;
 pub(crate) mod observer;
 pub(crate) mod profile;
@@ -13,8 +14,8 @@ pub(crate) use profile::VerifiedArcs;
 pub(crate) use source::{Step, TapSource, Taps};
 
 use super::{
-    fw, kv_cache, options, selftest, v, Cores, ProbeSet, ProbeSetup, RadarGeometry, RadarPick,
-    RadarSetup, RadarShape, TapModel,
+    fw, kv_cache, options, probes as probe_files, selftest, v, Cores, ProbeAsk, ProbeSet,
+    ProbeSetup, RadarGeometry, RadarPick, RadarSetup, RadarShape, TapModel,
 };
 use crate::nic::{
     cores::DirectLink,
@@ -25,7 +26,10 @@ use g2cf_exec::{
     arena::{Span, CACHE_LINE},
     runtime::dag::{DagSession, ResidentBuffer},
 };
-use std::{path::Path, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 pub(crate) type View = (ResidentBuffer, Span);
 
@@ -56,7 +60,18 @@ pub(crate) struct DirectPlan {
     observe: bool,
     radar: Option<RadarPick>,
     probes: Option<Arc<ProbeSet>>,
+    calibration: Option<Calibration>,
     layout: Layout,
+}
+
+/// A load whose probes are still to make. It keeps the calibration unit's
+/// rows as a probed load keeps its layer's, and reserves what the largest
+/// probe set of this model would take, so the load that follows fits.
+#[derive(Debug, Clone)]
+struct Calibration {
+    unit: u64,
+    /// Where this load writes its committed rows (`None`: a plan only).
+    file: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -74,7 +89,8 @@ impl Layout {
     fn new(
         model: &TapModel,
         radar: Option<RadarPick>,
-        probes: Option<&ProbeSet>,
+        // probes and the values of each: a file's, or the most a calibration may write
+        probes: Option<(u64, u64)>,
     ) -> Result<Self, String> {
         let (summary, query_row) = if let Some(pick) = radar {
             super::radar_reads(model)?;
@@ -87,7 +103,7 @@ impl Layout {
             (0, 0)
         };
         let (weight_bytes, hidden_row) = match probes {
-            Some(p) => (p.hidden * p.probes.len() as u64, model.hidden_stride),
+            Some((count, hidden)) => (hidden * count, model.hidden_stride),
             None => (0, 0),
         };
         let weights = summary.next_multiple_of(CACHE_LINE);
@@ -149,13 +165,25 @@ impl DirectPlan {
         {
             return Err("invalid Direct NIC lane or context geometry".into());
         }
-        let (radar, probes) =
-            match super::want(&model, max_ctx, lanes, Cores::all(), probes_file, None)? {
-                Some(w) => (w.radar, w.probes),
-                None if o.observatory => (None, None),
+        // A model that makes its own probes has none to read yet.
+        let ask = match probes_file {
+            Some(path) if probe_files::pending(path) => ProbeAsk::Calibrate,
+            file => ProbeAsk::File(file),
+        };
+        let (radar, probes, unit) =
+            match super::want_for(&model, max_ctx, lanes, Cores::all(), ask, None)? {
+                Some(w) => (w.radar, w.probes, w.calibrate),
+                None if o.observatory => (None, None, None),
                 None => return Ok(None),
             };
-        Self::from_selection(model, max_ctx, lanes, radar, probes, o.observatory).map(Some)
+        let calibration = unit.map(|unit| Calibration {
+            unit,
+            file: probes_file
+                .filter(|p| probe_files::capture_request(p))
+                .map(Path::to_path_buf),
+        });
+        Self::from_selection(model, max_ctx, lanes, radar, probes, calibration, o.observatory)
+            .map(Some)
     }
 
     fn from_selection(
@@ -164,17 +192,31 @@ impl DirectPlan {
         lanes: u64,
         radar: Option<RadarPick>,
         probes: Option<Arc<ProbeSet>>,
+        calibration: Option<Calibration>,
         observe: bool,
     ) -> Result<Self, String> {
+        if probes.is_some() && calibration.is_some() {
+            return Err("a Direct load reads probes or calibrates them, not both".into());
+        }
+        let unit = probes
+            .as_ref()
+            .map(|p| p.layer)
+            .or(calibration.as_ref().map(|c| c.unit));
         let names = TapNames {
             query: radar.map(|r| (model.query_name)(r.unit)),
             kcache: radar.map(|r| (model.kcache_name)(r.unit)),
-            hidden: probes.as_ref().map(|p| (model.hidden_name)(p.layer)),
+            hidden: unit.map(|u| (model.hidden_name)(u)),
         };
-        let layout = if observe && radar.is_none() && probes.is_none() {
+        // TODO(rusty-bends-overhaul): a calibrating load reserves at least
+        // the workspace of any probe set its calibration can write.
+        let shape = probes
+            .as_ref()
+            .map(|p| (p.probes.len() as u64, p.hidden))
+            .or(calibration.as_ref().map(|_| (fw::MAX_PROBES, model.hidden)));
+        let layout = if observe && radar.is_none() && shape.is_none() {
             Layout::default() // Observer reads retained planes in place.
         } else {
-            Layout::new(&model, radar, probes.as_deref())?
+            Layout::new(&model, radar, shape)?
         };
         Ok(Self {
             model,
@@ -184,6 +226,7 @@ impl DirectPlan {
             observe,
             radar,
             probes,
+            calibration,
             layout,
         })
     }
@@ -210,9 +253,13 @@ impl DirectPlan {
         self.radar.map(|r| r.unit)
     }
 
-    /// The unit whose output rows the probes read, if they run.
+    /// The unit whose output rows the probes read, if they run, or the
+    /// one a calibrating load keeps for them.
     pub(crate) fn probe_unit(&self) -> Option<u64> {
-        self.probes.as_ref().map(|p| p.layer)
+        self.probes
+            .as_ref()
+            .map(|p| p.layer)
+            .or(self.calibration.as_ref().map(|c| c.unit))
     }
 
     /// Bytes of one step row of the query block and of the hidden plane
@@ -285,10 +332,18 @@ impl DirectPlan {
         let fd = crate::synapse::flight_recorder::find_device_fd()
             .ok_or("Direct NIC taps require exactly one open accelerator")?;
         let observer = source.map(|src| src.open(session, fd)).transpose()?;
+        let capture = match &self.calibration {
+            Some(Calibration { unit, file: Some(file) }) => {
+                Some(capture::Writer::open(file, *unit, self.model.hidden)?)
+            }
+            Some(_) => return Err("this model's probes are not calibrated yet".into()),
+            None => None,
+        };
         let mut active = DirectTaps {
             observer,
             radar: None,
             probes: None,
+            capture,
             workspace: None,
             layout: self.layout,
             lanes: (0..self.lanes).map(|_| Lane::default()).collect(),
@@ -527,6 +582,7 @@ impl Delivery<'_> {
 pub(crate) struct DirectTaps {
     radar: Option<(DirectLink, RadarGeometry)>,
     probes: Option<(DirectLink, ProbeSetup, Arc<ProbeSet>)>,
+    capture: Option<capture::Writer>,
     pub(crate) observer: Option<observer::Observer>,
     workspace: Option<Workspace>,
     layout: Layout,
@@ -687,6 +743,9 @@ impl DirectTaps {
         if reused > self.max_ctx {
             return Err("invalid Direct NIC restore length".into());
         }
+        if let (Some(capture), true) = (&mut self.capture, tap.is_some()) {
+            capture.begin();
+        }
         let state = self.lanes.get_mut(lane).ok_or("invalid Direct NIC lane")?;
         let summarised = match &self.radar {
             Some((_, geo)) if reused != 0 => {
@@ -811,6 +870,14 @@ impl DirectTaps {
                     pending.frames.push(frame);
                 }
             }
+        }
+        if let (Some(capture), Some((buffer, span))) = (&mut self.capture, s.hidden) {
+            // The calibration's rows: read once, here, after the producer
+            // drained and before the next step may overwrite the plane.
+            let plane = session
+                .download_range(buffer, span.address() - buffer.address(), span.bytes())
+                .map_err(|e| e.to_string())?;
+            capture.rows(gen_from, &plane, self.layout.hidden_row, s.rows)?;
         }
         if let (Some(_), Some(hidden)) = (&self.probes, s.hidden) {
             pending.probe = Some(

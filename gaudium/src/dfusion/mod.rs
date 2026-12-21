@@ -16,6 +16,15 @@ pub use runtime::{admit, check_seed, Runtime};
 pub use stream::Tap;
 
 pub use checkpoint::{export, inspect};
+
+/// The bounded identity of a target checkpoint directory (its configuration, tokenizer and
+/// weight shards), as a learning file binds it: for other files that belong to one checkpoint.
+pub(crate) fn checkpoint_fingerprint(
+    dir: &std::path::Path,
+    h: &mut crate::synapse::recipe_cache::Sha256,
+) -> std::io::Result<()> {
+    checkpoint::fingerprint(dir, h, true)
+}
 pub use config::{Arguments, Modes, Options};
 pub use model::Backend;
 
