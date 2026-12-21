@@ -19,6 +19,12 @@ const MG_RMSNORM_PIN: [u8; 48] = pin("4af8aed67800755089ca1314318c60efcd76d7145f
 const MG_POST_NORM_ADD_PIN: [u8; 48] = pin("da61e9a7e7c7454a28f7929b7c9b5a9ce6d7249623dae2b45962dedead165d52077fd143edfe1ceabbb322983e99ab68");
 const MG_ATTN_PREP_PIN: [u8; 48] = pin("799f5a61330bf812fa91b418e191497c01ee0e8883966ef67e1b6611e5aaa046d188fe5ccc15018407ed79f7dbec110d");
 const MG_SOFTMAX_PIN: [u8; 48] = pin("e7d3252acec6e50918e69cc6a860da88434968359e5f4373a2e8d5b141b114c9173565241fa4e56d9693bee675c47c61");
+/// Rows a core takes of a 512-row attention kernel (a block's 256 rows for each KV head): the
+/// rows are independent, so the split only decides how many cores work, and 24 boxes use
+/// every core where 16 boxes of 32 rows left eight idle.
+// TODO(rusty-bends-overhaul): 512.div_ceil(ROW_BOX) == CORES, and every kernel launched with
+// this split loops over the rows of its box without state from another row.
+const ROW_BOX: u32 = 512u32.div_ceil(24);
 const MG_ONLINE_SOFTMAX_PIN: [u8; 48] = pin("fe56d7ad27968319da121f78495a077c3995a7fd3253caaa02fa59374a2f4dc1fde5c9dcb39192240a895676d667994e");
 const MG_ONLINE_ACCUM_PIN: [u8; 48] = pin("2ee89534a041ef14c2923ce5aef3d3ed7d56c086023d9a87a85178d3e83c8fb8357d10eaa5ec95a873b39bd0be0ac42f");
 const MG_KV_STAGE_PIN: [u8; 48] = pin("c31dfb30586e4663d36ff8529f09e04e79aa7afd1fa2dc8b7dc9b5ddeb277bf3b89f6a166f5338871339389e2d91cd7a");
@@ -353,7 +359,7 @@ pub(super) fn softmax_sliding_rows() -> Program {
     signature!(
         "mg_softmax_gaudi2.o",
         MG_SOFTMAX_PIN,
-        space([512, 1, 1, 1, 1], [32, 1, 1, 1, 1]),
+        space([512, 1, 1, 1, 1], [ROW_BOX, 1, 1, 1, 1]),
         [ROWS, SLIDING_WINDOW, ATTN_SCALE_BITS, 0, SWA_RING],
         Input(F32) => [SWA_RING, 256, N_KV_HEADS],
         Input(I32) => [1],
@@ -365,7 +371,7 @@ pub(super) fn online_softmax_rows() -> Program {
     signature!(
         "mg_online_softmax_gaudi2.o",
         MG_ONLINE_SOFTMAX_PIN,
-        space([512, 1, 1, 1, 1], [32, 1, 1, 1, 1]),
+        space([512, 1, 1, 1, 1], [ROW_BOX, 1, 1, 1, 1]),
         [ROWS, ATTN_SCALE_BITS],
         Input(F32) => [KV_CHUNK, 256, N_KV_HEADS],
         Input(I32) => [1],
@@ -380,7 +386,7 @@ pub(super) fn online_accum_first_rows() -> Program {
     signature!(
         "mg_online_accum_gaudi2.o",
         MG_ONLINE_ACCUM_PIN,
-        space([512, 1, 1, 1, 1], [32, 1, 1, 1, 1]),
+        space([512, 1, 1, 1, 1], [ROW_BOX, 1, 1, 1, 1]),
         [256, 1],
         Input(Bf16) => [HEAD_DIM, 256, N_KV_HEADS],
         Input(Bf16) => [HEAD_DIM, 256, N_KV_HEADS],
@@ -396,7 +402,7 @@ pub(super) fn online_accum_merge_rows() -> Program {
     signature!(
         "mg_online_accum_gaudi2.o",
         MG_ONLINE_ACCUM_PIN,
-        space([512, 1, 1, 1, 1], [32, 1, 1, 1, 1]),
+        space([512, 1, 1, 1, 1], [ROW_BOX, 1, 1, 1, 1]),
         [256, 0],
         Input(Bf16) => [HEAD_DIM, 256, N_KV_HEADS],
         Input(Bf16) => [HEAD_DIM, 256, N_KV_HEADS],
@@ -524,7 +530,7 @@ pub(super) fn dg_softmax_rows() -> Program {
     signature!(
         "mg_softmax_gaudi2.o",
         MG_SOFTMAX_PIN,
-        space([512, 1, 1, 1, 1], [32, 1, 1, 1, 1]),
+        space([512, 1, 1, 1, 1], [ROW_BOX, 1, 1, 1, 1]),
         [ROWS, SLIDING_WINDOW, ATTN_SCALE_BITS, 1, SWA_RING],
         Input(F32) => [SWA_RING, 64, DG_KV_HEADS],
         Input(I32) => [1],
@@ -987,5 +993,16 @@ impl Slots {
             pf_dg_ctx_prep: texts.load(pf_dg_ctx_prep(), dir)?,
             fp8: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ROW_BOX;
+
+    #[test]
+    fn a_512_row_attention_kernel_has_one_box_for_every_core() {
+        assert_eq!(512u32.div_ceil(ROW_BOX), 24);
+        assert!(ROW_BOX * 23 < 512 && 512 <= ROW_BOX * 24);
     }
 }

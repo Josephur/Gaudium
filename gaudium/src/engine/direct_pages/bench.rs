@@ -163,8 +163,29 @@ fn rows(session: &mut DagSession, s: &Scratch) -> Result<(), Error> {
     let mut h = Pool { span: hbm.span(), used: 0 };
     let queries = h.take(matrix_bytes(8192, DIM, 2))?;
     let scores = h.take(matrix_bytes(8192, 4096, 2))?;
-    let out = h.take(matrix_bytes(8192, DIM, 4))?;
+    let out = h.take(matrix_bytes(8192, 2 * DIM, 4))?;
+    let wide = h.take(matrix_bytes(8192, 2 * DIM, 2))?;
     let sub = |sp: Span, bytes: u64| sp.subspan(0, bytes).map_err(Error::from);
+    // Values twice as wide: two heads' channels side by side, over one or both heads' keys.
+    for (m, k) in [(1024u32, 4096u32), (2048, 4096), (1024, 8192), (2048, 8192)] {
+        for fp8 in [false, true] {
+            let el = if fp8 { 1 } else { 2 };
+            let n = 2 * DIM;
+            let part = sub(out, matrix_bytes(m, n, 4))?;
+            let pv = || -> Result<Operation, Error> {
+                let (a, b) = (sub(scores, matrix_bytes(m, k, el))?, sub(wide, matrix_bytes(k, n, el))?);
+                let c = Fp32Matrix::new(part.address(), part.bytes(), n);
+                Ok(Operation::Fp32(if fp8 {
+                    let fp = |s: Span, stride: u32| Fp8Matrix::new(s.address(), s.bytes(), stride, 7);
+                    Fp32Gemm::fp8_143(m, k, n, BLayout::Kn, fp(a, k), fp(b, n), c)?
+                } else {
+                    Fp32Gemm::new(m, k, n, BLayout::Kn, bf(a, k), bf(b, n), c)?
+                }))
+            };
+            let kind = if fp8 { "fp8" } else { "bf16" };
+            time(session, &format!("row values {kind} {m}x{k}x{n} hbm"), &[part], &|_, c| chain(pv(), c));
+        }
+    }
     for (place, block) in [("hbm", Some(scores)), ("sram", s.sram_slots.first().copied())] {
         let Some(block) = block else { continue };
         for m in [1024u32, 2048, 4096, 8192] {

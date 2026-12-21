@@ -166,10 +166,12 @@ pub(crate) fn run_marked(s: &mut DagSession, seq: &[&PreparedDag], streamed: boo
     let profile = s.run_sequence_traced(seq).map_err(|e| format!("marked {what}: {e}"))?;
     let outer = t.elapsed();
     let (mut span, mut gap, mut host) = (0u64, 0u64, std::time::Duration::ZERO);
+    let mut each = String::new();
     for run in &profile.runs {
         if let Some(m) = run.device {
             span += m.span_ticks;
             gap += m.gap_ticks.unwrap_or(0);
+            each += &format!(" {:.0}", m.span_ticks as f64 / TICKS_PER_US);
         }
         let h = &run.host;
         host += h.validation + h.mme_setup + h.mme_apply + h.mme_reset + h.encoding + h.submission
@@ -184,6 +186,9 @@ pub(crate) fn run_marked(s: &mut DagSession, seq: &[&PreparedDag], streamed: boo
         gap as f64 / TICKS_PER_US / 1e3,
         host.as_secs_f64() * 1e3,
     );
+    if seq.len() > 1 {
+        eprintln!("[direct-step] call={call} device microseconds of each program:{each}");
+    }
     Ok(())
 }
 
