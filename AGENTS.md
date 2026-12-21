@@ -72,11 +72,14 @@ Never rely on memory or GPU analogies for MME geometry, descriptor registers, TP
 
 ---
 
-## 3b. Target-First Prototyping, Shared-Later Discipline
+## 3b. Features Work Across All Models
 
-- **Prototype vertically on the target model/backend first.** When building a high-impact hardware mechanism (e.g., Hybrid FP8 Wave MME, DFlash2 `K=12/16`, Direct-SCAL execution, FP8/`k8v4` KV on Qwen4, custom ARC opcodes, W4A8 SRAM unpack), land and prove it end-to-end on the target family (e.g., `Qwen4Moe`) **without** paying an upfront tax to wire every other model family (`Gemma 4`, `Inkling 2`, `Qwen3`, `Qwen3.8`) in the same PR.
-- **Fail cleanly on unwired families (never silently drop a flag).** An engine family that does not support a new opt-in flag must refuse it with a clear message rather than silently ignoring it.
-- **Generalize proven winners.** Once a technique earns its keep with verified silicon numbers, extract shared helpers so other families can adopt it cleanly. Shared HTTP/serving/telemetry/card-lock code still lives in one shared place.
+- **Build features for every model, present and future, whenever they can be.** Precision modes, speculation, sampling, KV formats, serving, telemetry and insight tools (context radar, observatory, mind reader) belong in shared code. A model describes itself once through a shared interface (hidden size, layer kinds, KV geometry, step buffers), and the shared code does the rest. Adding a model should not mean wiring each existing feature again.
+- **Model-only code needs an architectural reason.** Write a path for one model only when its architecture truly requires it (a new attention, recurrence, routing or tensor layout). Keep that path small, put it behind the shared interface so existing features still work, and state the reason in the PR. "It was quicker" is not a reason.
+- **Reuse before writing.** Search for an existing implementation in another family first. If one exists, extract it into shared code and move both families onto it. Do not copy it.
+- **Automate per-model data.** Scales, probes and calibration tables that must differ per model are produced by one generic procedure and cached against the checkpoint and precision. They must not need hand-made files or model-specific scripts.
+- **Compute limits; do not list models.** Decide support from the model's description and the measured hardware limit, not from a list of model names or a fixed set of shapes. Refuse an unsupported combination with a clear message and never silently drop a flag.
+- **Prove on one model, then finish the job.** A risky hardware mechanism may be proven on one target model first, so a failed idea costs little. Design its interface for all models from the start. Once it wins on silicon, moving it to shared code and the other active Direct-SCAL families is part of the work: do it in the same PR or in a named follow-up PR.
 
 ---
 
@@ -150,7 +153,7 @@ When card testing is complete, leave the live server running in the active confi
 - **Green before review:** `cargo check --locked`, `cargo test --locked`, `tools/hygiene.sh`, and `ui` tests (`node --test test/`) pass.
 - **PR hand-off summary:**
   - Exact silicon benchmark scorecard (before vs after: `tok/s` decode + wall, `ms/cycle`, `AL`, HBM `GB/s`, fidelity/exactness check, HBM plan);
-  - Which model families / backends are covered and what unwired families cleanly refuse;
+  - Which model families / backends are covered, what cleanly refuses, and the architectural reason for any model-only code (Section 3b);
   - Any `TODO(rusty-bends-overhaul)` invariants added or modified in `verified_snapshot.rs` or `src/`;
   - Any sibling `G2CFirm` firmware image / ABI version required.
 - **Squash merge and clean up** after maintainer approval, using an explicit subject/body (no machine-generated trailers), then remove the worktree and delete the branch.
