@@ -287,6 +287,22 @@ impl ModelText {
         }
     }
 
+    /// The end tokens the generation defaults name (`eos_token_id`: one id or a list). Some
+    /// checkpoints list their end-of-turn token only there, not in `config.json`.
+    pub fn generation_eos_ids(&self) -> Vec<i32> {
+        let Some(cfg) = self.generation_config().and_then(|t| parse_json(&t).ok()) else {
+            return Vec::new();
+        };
+        let id = |v: &JsonValue| v.as_i64().and_then(|n| i32::try_from(n).ok()).filter(|n| *n >= 0);
+        match cfg.get("eos_token_id") {
+            Some(v) => match v.as_array() {
+                Some(list) => list.iter().filter_map(id).collect(),
+                None => id(v).into_iter().collect(),
+            },
+            None => Vec::new(),
+        }
+    }
+
     /// Automatic BOS/EOS token IDs appended or prepended when tokenizing embedding inputs.
     pub fn embedding_special_tokens(&self, tok: &Tokenizer) -> EmbedSpecialTokens {
         let valid_id = |id: i32| (id >= 0 && (id as usize) < tok.vocab_size()).then_some(id);
@@ -538,6 +554,28 @@ mod tests {
         );
         // the family has no description yet: the error says so
         assert!(t.config_json().unwrap_err().contains("'tiny'"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn generation_defaults_name_the_end_tokens() {
+        let d = scratch("gen-eos");
+        let f = d.join("m.gguf");
+        let kvs: Vec<_> = tiny_vocab_kvs(None)
+            .into_iter()
+            .filter(|(k, _)| !k.starts_with("general.sampling"))
+            .collect();
+        write_gguf(&f, &kvs);
+        for (text, want) in [
+            (r#"{"eos_token_id":[200001,200008]}"#, vec![200001, 200008]),
+            (r#"{"eos_token_id":7}"#, vec![7]),
+            (r#"{"eos_token_id":[7,-1,null,99999999999]}"#, vec![7]),
+            (r#"{"temperature":1.0}"#, vec![]),
+            ("not json", vec![]),
+        ] {
+            std::fs::write(d.join("generation_config.json"), text).unwrap();
+            assert_eq!(ModelText::open(&f).unwrap().generation_eos_ids(), want, "{text}");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -3050,9 +3050,12 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
         .is_some_and(|t| gemma4_template_closes_thought(&t));
     // a Qwen4 checkpoint encodes chats with its segment protocol, as the server does
     let qwen4_protocol = text.uses_qwen4_protocol();
+    let generation_eos = text.generation_eos_ids();
     drop(text);
-    if let Some(im_end) = tok.token_id("<|im_end|>") {
-        params.extra_eos_ids.push(im_end);
+    for id in tok.token_id("<|im_end|>").into_iter().chain(generation_eos) {
+        if !params.extra_eos_ids.contains(&id) {
+            params.extra_eos_ids.push(id);
+        }
     }
     // Image input: prepare on the host first, so the tower is planned for these image sizes.
     // `request_images[r]`: the images of request r (request 0, the further token-ID requests in
