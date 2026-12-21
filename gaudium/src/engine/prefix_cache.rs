@@ -146,7 +146,8 @@ pub struct PrefixCache {
     /// It can re-evaluate just the final prompt row to produce the first token.
     one_row_tail: bool,
     slots: Vec<Slot>,
-    /// Prompt whose prefill wrote the K/V rows now on the device.
+    /// Prompt whose prefill wrote the K/V rows now on the device (and the one row behind them
+    /// that a cancelled prefill did not get to: `keep_stop`).
     held: Vec<i32>,
     held_images: Vec<ImageId>,
     seq: u64,
@@ -440,29 +441,9 @@ impl PrefixCache {
             // the tile that writes position k is tile k - 1; the resume slot is read by tile
             // `resume_tiles`
             let same_tile = k == resume_tiles + 1;
-            let mut best: Option<(usize, u64, u64)> = None;
-            for (i, s) in self.slots.iter().enumerate() {
-                let class = pc_victim_class(s.state, resume_slot == Some(i), same_tile);
-                let cost = pc_cost(s.rank, self.seq, s.seq);
-                let better = match best {
-                    None => true,
-                    Some((_, bc, bk)) => pc_victim_better(class, cost, bc, bk),
-                };
-                if better {
-                    best = Some((i, class, cost));
-                }
-            }
-            let Some((i, class, cost)) = best else { break };
-            if !pc_class_usable(class) || !pc_may_take(pc_cost(rank, self.seq, self.seq), class, cost)
-            {
+            let Some(i) = self.begin_keep(k, rank, resume_slot, same_tile) else {
                 // nothing this request keeps from here on is worth more than what is held
                 break;
-            }
-            debug_assert!(pc_is_free(self.slots[i].state) || pc_readable(self.slots[i].state));
-            self.slots[i] = Slot {
-                state: pc_begin_write(self.slots[i].state, k),
-                rank,
-                seq: self.seq,
             };
             captures.push((k, i));
         }
@@ -502,6 +483,68 @@ impl PrefixCache {
             cap,
             ring_flo,
         }
+    }
+
+    /// Gives position `k` (in tiles), worth `rank`, the slot the verified order picks: an empty
+    /// one, or the held one worth least if that is less than the new position. `resume_slot`:
+    /// the slot the running request starts from, `same_tile`: the tile that reads it writes `k`.
+    fn begin_keep(
+        &mut self,
+        k: u64,
+        rank: u64,
+        resume_slot: Option<usize>,
+        same_tile: bool,
+    ) -> Option<usize> {
+        let mut best: Option<(usize, u64, u64)> = None;
+        for (i, s) in self.slots.iter().enumerate() {
+            let class = pc_victim_class(s.state, resume_slot == Some(i), same_tile);
+            let cost = pc_cost(s.rank, self.seq, s.seq);
+            let better = match best {
+                None => true,
+                Some((_, bc, bk)) => pc_victim_better(class, cost, bc, bk),
+            };
+            if better {
+                best = Some((i, class, cost));
+            }
+        }
+        let (i, class, cost) = best?;
+        if !pc_class_usable(class) || !pc_may_take(pc_cost(rank, self.seq, self.seq), class, cost) {
+            return None;
+        }
+        debug_assert!(pc_is_free(self.slots[i].state) || pc_readable(self.slots[i].state));
+        self.slots[i] = Slot {
+            state: pc_begin_write(self.slots[i].state, k),
+            rank,
+            seq: self.seq,
+        };
+        Some(i)
+    }
+
+    /// The slot for the state behind the last tile of a prefill that was cancelled there, so
+    /// that the next request that starts like it goes on from that tile. The positions a request
+    /// keeps otherwise all lie near the end of its prompt, and a long prefill cancelled before
+    /// them would leave its rows on the device with no state to go on from.
+    ///
+    /// Call it after `prefill_end`, with nothing in flight; copy the state into the slot, wait
+    /// for the copy, and report it with `tiles_done`. `None`: that position is held already, it
+    /// is not the end of a whole tile, or everything held is worth more.
+    ///
+    /// The reuse rule asks for a shared row past the position (an MTP head reads the token
+    /// behind each row), so the row the prompt goes on with is held with the others.
+    // TODO(rusty-bends-overhaul): the slot is written while no request reads a slot, so
+    // `pc_victim_class` is asked without a resume slot; the one row held past the written ones
+    // is never resumed at, because a resume position is a slot's.
+    pub fn keep_stop(&mut self, prompt: &[i32], images: &[ImageId]) -> Option<usize> {
+        let rows = self.held.len() as u64;
+        if !self.supported || rows == 0 || !rows.is_multiple_of(self.tile) {
+            return None;
+        }
+        self.extend_held(prompt, images, rows + 1);
+        let k = rows / self.tile;
+        if self.slots.iter().any(|s| pc_readable(s.state) && pc_slot_tiles(s.state) == k) {
+            return None;
+        }
+        self.begin_keep(k, 0, None, false)
     }
 
     /// The prefill has finished (synchronised on the device) every tile up to `tiles` whole
@@ -733,7 +776,7 @@ pub(super) fn state_io(
 }
 
 /// The image runs of a request as the table compares them.
-pub(super) fn image_ids(
+pub(in crate::engine) fn image_ids(
     images: &[crate::vision::PreparedImage],
     layout: &crate::vision::PromptLayout,
 ) -> Vec<ImageId> {
@@ -801,6 +844,105 @@ mod tests {
         // anchor: the last tile end the guard leaves (8 tiles), then 1, 3 and 7 tiles back
         assert_eq!(c.held_boundaries(), vec![512, 2560, 3584, 4096]);
         assert!(plan.captures.iter().all(|&(k, _)| k * T < p.len() as u64));
+    }
+
+    /// Cancels a request for `p` after `tiles` tiles, with the state there kept or not.
+    fn cancel(c: &mut PrefixCache, p: &[i32], tiles: u64, keep: bool) -> Option<usize> {
+        c.plan(p, &[], true, false);
+        c.tiles_done(p, &[], tiles);
+        c.prefill_end(p, &[], tiles * T);
+        let slot = if keep { c.keep_stop(p, &[]) } else { None };
+        if slot.is_some() {
+            c.tiles_done(p, &[], tiles);
+        }
+        c.request_end(true, tiles * T);
+        slot
+    }
+
+    #[test]
+    fn a_cancelled_prefill_goes_on_from_its_last_tile() {
+        let p = prompt(400 * 512 + 100, 0);
+        // the ladder of a long prompt starts near its end: a cancel before it leaves nothing
+        let mut c = cache(6);
+        cancel(&mut c, &p, 200, false);
+        assert!(c.held_boundaries().is_empty());
+        assert_eq!(c.peek(&p, &[], true, false).resume, 0);
+        // with the state at the last tile kept, the same prompt, and any that starts like it,
+        // goes on from there
+        let mut c = cache(6);
+        assert!(cancel(&mut c, &p, 200, true).is_some());
+        assert_eq!(c.held_boundaries(), [200 * T]);
+        assert_eq!(c.peek(&p, &[], true, false).resume, 200 * T);
+        let plan = run(&mut c, &p, &[], true);
+        assert_eq!(plan.resume, 200 * T);
+        // and the request that went on keeps its own positions near the end
+        assert_eq!(*c.held_boundaries().last().unwrap(), 400 * T);
+        // a prompt that leaves it before that tile cannot use it
+        let mut c = cache(6);
+        cancel(&mut c, &p, 200, true);
+        let mut q = p.clone();
+        q[199 * 512] ^= 1;
+        assert_eq!(c.peek(&q, &[], true, false).resume, 0);
+    }
+
+    #[test]
+    fn a_cancel_takes_the_slot_worth_least() {
+        // one slot: the position of the request before gives way
+        let p = prompt(20 * 512, 0);
+        let mut c = cache(1);
+        run(&mut c, &p, &[], true);
+        assert_eq!(c.held_boundaries(), [19 * T]);
+        let q = prompt(20 * 512, 5);
+        assert!(cancel(&mut c, &q, 7, true).is_some());
+        assert_eq!(c.held_boundaries(), [7 * T]);
+        // cancelled again at the same tile: the only slot was promised to a later position of
+        // this request, and is given back
+        assert!(cancel(&mut c, &q, 7, true).is_some());
+        assert_eq!(c.held_boundaries(), [7 * T]);
+        // a full table: the furthest back of the ladder goes, the positions near the end stay
+        let mut c = cache(3);
+        run(&mut c, &p, &[], true);
+        assert_eq!(c.held_boundaries(), [16 * T, 18 * T, 19 * T]);
+        let mut longer = p.clone();
+        longer.extend(prompt(300 * 512, 8));
+        assert!(cancel(&mut c, &longer, 100, true).is_some());
+        assert_eq!(*c.held_boundaries().last().unwrap(), 100 * T);
+        assert_eq!(c.peek(&longer, &[], true, false).resume, 100 * T);
+        // no whole tile, nothing in, or no reuse: nothing to keep
+        let mut c = cache(3);
+        assert_eq!(c.keep_stop(&p, &[]), None);
+        c.plan(&p, &[], true, false);
+        c.prefill_end(&p, &[], 3 * T + 8);
+        assert_eq!(c.keep_stop(&p, &[]), None);
+        assert_eq!(PrefixCache::off().keep_stop(&p, &[]), None);
+    }
+
+    /// A request that goes on from a kept position and is cancelled before its first tile ends
+    /// leaves that position as it found it.
+    #[test]
+    fn a_cancel_right_after_a_resume_loses_nothing() {
+        let p = prompt(400 * 512 + 100, 0);
+        let mut c = cache(6);
+        cancel(&mut c, &p, 200, true);
+        for _ in 0..3 {
+            assert_eq!(c.plan(&p, &[], true, false).resume, 200 * T);
+            c.prefill_end(&p, &[], 200 * T);
+            assert_eq!(c.keep_stop(&p, &[]), None);
+            c.request_end(true, 200 * T);
+        }
+        assert_eq!(c.held_boundaries(), [200 * T]);
+        // the same picture behind the position does not stop it, another one does (the rule
+        // wants the row behind the position to be the same)
+        let img = |px| ImageId { start: 200 * T, len: 64, rows: 8, cols: 8, pixels: [px, 0] };
+        let mut c = cache(6);
+        c.plan(&p, &[img(1)], true, false);
+        c.tiles_done(&p, &[img(1)], 200);
+        c.prefill_end(&p, &[img(1)], 200 * T);
+        assert!(c.keep_stop(&p, &[img(1)]).is_some());
+        c.tiles_done(&p, &[img(1)], 200);
+        c.request_end(true, 200 * T);
+        assert_eq!(c.peek(&p, &[img(1)], true, false).resume, 200 * T);
+        assert_eq!(c.peek(&p, &[img(2)], true, false).resume, 0);
     }
 
     #[test]

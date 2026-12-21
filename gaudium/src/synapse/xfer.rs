@@ -52,8 +52,12 @@ pub const RING_BUF_BYTES: usize = 64 * 1024 * 1024;
 /// copy is bound by memory traffic, two threads carry what the machine gives and more only
 /// take from each other (14.9 GiB/s to host with two, 10.4 with six).
 pub const COPY_THREADS: usize = 2;
-/// A copy to the host asks whether a request waits after each this many bytes it has copied out
-/// of the ring (and whenever a ring buffer is full).
+/// Host copy threads of an engine's ring for copies to the host. They mostly write memory that
+/// nothing has touched yet, and the kernel clears each page at that moment on the thread that
+/// writes it: 3.7 GiB/s with two threads on the Gaudi 2 host, 9.3 with six.
+pub const SAVE_THREADS: usize = 6;
+/// A copy to the host asks whether a request waits after each this many bytes per
+/// [`COPY_THREADS`] threads it has copied out of the ring (and whenever a ring buffer is full).
 const STOP_CHECK_BYTES: usize = 8 * 1024 * 1024;
 /// Host copies below this stay on the calling thread.
 const PAR_MIN_BYTES: usize = 2 * 1024 * 1024;
@@ -201,6 +205,8 @@ pub struct XferRing {
     events: Vec<DeviceEvent>,
     buf_bytes: usize,
     threads: usize,
+    /// The copy threads of a copy to the host.
+    save_threads: usize,
     kind: RingKind,
     poisoned: bool,
     /// The device's two transfer streams, drained before the buffers are unmapped (`None`: a
@@ -415,6 +421,7 @@ impl XferRing {
             events,
             buf_bytes,
             threads: threads.clamp(1, 16),
+            save_threads: threads.clamp(1, 16),
             kind,
             poisoned: false,
             drain: Some(RingDrain {
@@ -439,6 +446,7 @@ impl XferRing {
             events: Vec::new(),
             buf_bytes,
             threads: threads.clamp(1, 16),
+            save_threads: threads.clamp(1, 16),
             kind: RingKind::MappedHuge,
             poisoned: false,
             drain: None,
@@ -472,8 +480,18 @@ impl XferRing {
         self.threads
     }
 
+    /// Sets the copy threads of both directions.
     pub fn set_threads(&mut self, threads: usize) {
         self.threads = threads.clamp(1, 16);
+        self.save_threads = self.threads;
+    }
+
+    /// Sets the copy threads of copies to the host: `threads`, and no more than half of what
+    /// this machine runs at once (but never fewer than the other direction has).
+    pub fn with_save_threads(mut self, threads: usize) -> Self {
+        let half = thread::available_parallelism().map_or(1, |n| n.get() / 2);
+        self.save_threads = threads.min(half).clamp(self.threads, 16);
+        self
     }
 
     /// Copies device memory to host memory. `stop` is asked before the copy starts and whenever
@@ -691,6 +709,7 @@ impl XferRing {
         let mut whole = true;
         if res.is_ok() {
             let t1 = Instant::now();
+            let slice = STOP_CHECK_BYTES * (self.save_threads / COPY_THREADS).max(1);
             let mut from = 0usize;
             while from < jobs.len() {
                 if stop() {
@@ -698,13 +717,13 @@ impl XferRing {
                     break;
                 }
                 let (mut to, mut bytes) = (from, 0usize);
-                while to < jobs.len() && (bytes == 0 || bytes + jobs[to].len <= STOP_CHECK_BYTES) {
+                while to < jobs.len() && (bytes == 0 || bytes + jobs[to].len <= slice) {
                     bytes += jobs[to].len;
                     to += 1;
                 }
                 // SAFETY: the transfers into the ring buffer are complete; the host ranges are
                 // the caller's (`d2h`'s contract).
-                unsafe { run_jobs(&jobs[from..to], self.threads, true) };
+                unsafe { run_jobs(&jobs[from..to], self.save_threads, true) };
                 from = to;
             }
             stats.copy_s += t1.elapsed().as_secs_f64();
