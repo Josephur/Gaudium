@@ -489,7 +489,6 @@ fn decode_times(report: &mut GenReport, ms: f64) {
     }
 }
 
-/// One request on the plain `K = 0` loop. An error is a device failure.
 /// An FP8 calibration request: the prompt runs teacher-forced through the BF16 block verifier,
 /// 16 rows at a time, and every layer's MME A operands are folded into `cal`. Generates nothing.
 fn calibrate_request(
@@ -544,6 +543,7 @@ fn forced_nll(logits: &[f32], token: usize) -> (f64, usize) {
     (m + sum.ln() - f64::from(logits[token]), best)
 }
 
+/// One request on the plain `K = 0` loop. An error is a device failure.
 fn serve_k0(
     resident: &mut ResidentModel,
     req: &Request,
