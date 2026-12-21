@@ -1525,3 +1525,6 @@ mod lane_drafter_tests {
 
 #[cfg(test)]
 mod serial_tests;
+
+#[cfg(test)]
+mod test_dir;

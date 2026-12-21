@@ -1667,6 +1667,7 @@ pub fn prepack_qwen4_fp8_cache(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::test_dir::TestDir;
     use crate::fp8::f32_to_e4m3;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1772,19 +1773,18 @@ mod tests {
     }
 
     /// Writes `entries` as one safetensors checkpoint in a fresh temporary directory.
-    fn write_store(tag: &str, entries: &[(String, &str, Vec<u64>, Vec<u8>)]) -> SafetensorsStore {
+    fn write_store(
+        tag: &str,
+        entries: &[(String, &str, Vec<u64>, Vec<u8>)],
+    ) -> (TestDir, SafetensorsStore) {
         let refs: Vec<(&str, &str, Vec<u64>, Vec<u8>)> = entries
             .iter()
             .map(|(n, d, s, b)| (n.as_str(), *d, s.clone(), b.clone()))
             .collect();
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("gaudium_fp8pack_{tag}_{nanos}"));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new(&format!("fp8pack_{tag}"));
         fs::write(dir.join("model.safetensors"), st_bytes(&refs)).unwrap();
-        SafetensorsStore::open(&dir).unwrap()
+        let store = SafetensorsStore::open(&*dir).unwrap();
+        (dir, store)
     }
 
     #[test]
@@ -1856,8 +1856,8 @@ mod tests {
             ck.push((format!("{lp}gate.weight"), "BF16", vec![2, 128], vec![0u8; 2 * 128 * 2]));
             ck.push((format!("{lp}shared_expert_gate.weight"), "BF16", vec![1, 128], vec![1u8; 128 * 2]));
         }
-        let sp = write_store("per", &per);
-        let sfu = write_store("fused", &fused);
+        let (_sp_dir, sp) = write_store("per", &per);
+        let (_sfu_dir, sfu) = write_store("fused", &fused);
 
         // dense-masked wide MLP, routed stacked experts, and the packed tier: identical bytes
         let pp = ExtPacker::new(&sp, &spec, BTreeMap::new(), None);
@@ -1902,7 +1902,7 @@ mod tests {
         // a fused tensor of the wrong shape is refused with the shape it has
         let mut bad = fused.clone();
         bad[0].2 = vec![2, 128, 256];
-        let sb = write_store("bad", &bad);
+        let (_sb_dir, sb) = write_store("bad", &bad);
         let pb = ExtPacker::new(&sb, &spec, BTreeMap::new(), None);
         let err = pb.pack("L0_EW12", true).unwrap().unwrap_err();
         assert!(err.contains("expected [2, 256, 128]"), "{err}");
@@ -1965,18 +1965,7 @@ mod tests {
             vec![1, 128],
             vec![1u8; 128 * 2],
         ));
-        let refs: Vec<(&str, &str, Vec<u64>, Vec<u8>)> = entries
-            .iter()
-            .map(|(n, d, s, b)| (n.as_str(), *d, s.clone(), b.clone()))
-            .collect();
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("gaudium_fp8pack_{nanos}"));
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("model.safetensors"), st_bytes(&refs)).unwrap();
-        let store = SafetensorsStore::open(&dir).unwrap();
+        let (dir, store) = write_store("moe", &entries);
 
         let get = |n: &str| -> Vec<u8> {
             store
@@ -2170,7 +2159,6 @@ mod tests {
         let p = ExtPacker::new(&nan_store, &spec, BTreeMap::new(), None);
         assert!(p.packed_parts("L0_EQ3").unwrap_err().contains("NaN"));
         assert!(p.packed_parts("L0_EQ12").unwrap().is_some());
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -2252,7 +2240,7 @@ mod tests {
                 bf16_rows(sf * hid, 3),
             ),
         ];
-        let store = write_store("q4_fp8", &entries);
+        let (_store_dir, store) = write_store("q4_fp8", &entries);
         let mut act = BTreeMap::new();
         act.insert("L0_me".to_string(), ActScale { k: 2, amax: 20.0, rms: 0.0 });
         act.insert("L0_me0".to_string(), ActScale { k: 4, amax: 5.0, rms: 0.0 });
@@ -2309,7 +2297,7 @@ mod tests {
         let mut nw = vec![0.5f32; h];
         nw[9] = 1.5;
         let nb: Vec<u8> = nw.iter().flat_map(|&x| f32_to_bf16_rne(x).to_le_bytes()).collect();
-        let store = write_store(
+        let (_store_dir, store) = write_store(
             "lmhead",
             &[
                 ("lm_head.weight".to_string(), "BF16", vec![v as u64, h as u64], wb),
@@ -2494,7 +2482,7 @@ mod tests {
             (format!("{lp}mlp.experts.down_proj_scale_inv"), "F32", vec![2, 2, 1], f32_bytes(&dn_sc)),
             (format!("{lp}mlp.shared_expert.gate_proj.weight"), "BF16", vec![sf as u64, hid as u64], vec![0u8; sf * hid * 2]),
         ];
-        let store = write_store("f32_scale_inv", &entries);
+        let (_store_dir, store) = write_store("f32_scale_inv", &entries);
         let p = ExtPacker::new(&store, &spec, BTreeMap::new(), None);
         let bf = |b: &[u8], i: usize| bf16_to_f32(u16::from_le_bytes([b[2 * i], b[2 * i + 1]]));
         let lut = decode_lut();
@@ -2566,7 +2554,7 @@ mod tests {
         }
 
         // Unsupported scale dtype (e.g. F16) is rejected cleanly
-        let bad_store = write_store(
+        let (_bad_store_dir, bad_store) = write_store(
             "f16_scale_inv_bad",
             &[
                 (format!("{lp}self_attn.o_proj.weight"), "F8_E4M3", vec![256, 256], o_q),
@@ -2634,7 +2622,7 @@ mod tests {
             ("lm_head.weight".to_string(), "BF16", vec![vocab as u64, hid as u64], bf16_rows(vocab * hid, 4)),
             ("model.language_model.hyper_connection_mixer.hc_norm.weight".to_string(), "BF16", vec![rw as u64], hc_w_bytes),
         ];
-        let store = write_store("q4_hybrid_lm8", &entries);
+        let (_store_dir, store) = write_store("q4_hybrid_lm8", &entries);
         let mut act = BTreeMap::new();
         act.insert("L0_h2".to_string(), ActScale { k: 2, amax: 20.0, rms: 1.0 });
         act.insert("L0_me".to_string(), ActScale { k: 3, amax: 10.0, rms: 0.0 });

@@ -4,7 +4,8 @@
 //! drafter files.
 
 use super::*;
-use crate::gguf::tests::{temp_dir, Builder};
+use crate::engine::test_dir::TestDir;
+use crate::gguf::tests::Builder;
 use crate::safetensors::SafetensorsStore;
 
 // ---------------------------------------------------------------------------
@@ -155,8 +156,8 @@ fn target() -> Target {
 
 /// A model directory holding `model.gguf` (a file of another architecture: the drafter search
 /// never opens it as a drafter) and the given files.
-fn model_dir(tag: &str, files: &[(&str, Vec<u8>)]) -> (PathBuf, PathBuf) {
-    let dir = temp_dir(tag);
+fn model_dir(tag: &str, files: &[(&str, Vec<u8>)]) -> (TestDir, PathBuf) {
+    let dir = TestDir::new(&format!("gguf_{tag}"));
     let mut main = Builder::new();
     main.kv_str("general.architecture", "inkling2_loop");
     let model = dir.join("model.gguf");
@@ -291,7 +292,6 @@ fn the_best_matching_file_is_chosen_beside_the_model_or_in_dspark() {
     let got = find_drafter(&model, target()).unwrap();
     assert!(got.ends_with("drafter-Q8_0.gguf"));
     assert_eq!(precision(&Gguf::open(&got).unwrap()), MtpfPrecision::MtpfQ8);
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -327,13 +327,11 @@ fn files_of_another_model_are_never_chosen() {
         e.contains(&dir.join(DRAFTER_DIR).display().to_string()),
         "{e}"
     );
-    std::fs::remove_dir_all(&dir).ok();
     // nothing beside the model: the refusal names where it looked
     let (dir, model) = model_dir("mtpf_none", &[]);
     let e = find_drafter(&model, target()).unwrap_err();
     assert!(e.contains("no drafter file"), "{e}");
     assert!(e.contains(&dir.display().to_string()), "{e}");
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -367,7 +365,6 @@ fn the_contract_comes_from_the_metadata() {
     assert_eq!(c.weights, MtpWeights::Gguf(dir.join("plain.gguf")));
     // the folded layout's window counts the anchor: one more than the positions read
     assert_eq!(cfg("folded.gguf").unwrap().window, 16);
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -442,7 +439,6 @@ fn a_file_that_disagrees_is_refused_with_both_numbers() {
         e.contains("block_size 4 needs 3 mask rows") && e.contains("[2, 128]"),
         "{e}"
     );
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 // ---------------------------------------------------------------------------
