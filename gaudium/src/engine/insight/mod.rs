@@ -33,6 +33,8 @@
 //! cannot give a readout for a step says why on the request's tap ([`Taps::no_readout`]).
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod calibrate;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod direct;
 
 use std::collections::BTreeMap;
@@ -218,6 +220,8 @@ pub struct Want {
     pub tensors: Vec<String>,
     pub radar: Option<RadarPick>,
     pub probes: Option<Arc<ProbeSet>>,
+    /// The unit whose rows a load keeps for probes still to be made ([`ProbeAsk::Calibrate`]).
+    pub calibrate: Option<u64>,
     /// The steering patch (`--steer`) with its live control.
     pub steer: Option<Arc<Steering>>,
     /// The circuit breaker's watchdog scans this unit's output rows.
@@ -270,6 +274,49 @@ fn no_cores(flag: &str) -> String {
 /// the family are no reason). `probes_file`: the model's probes (`options::probes_for`);
 /// `steer_file`: its steering patch (`options::steer_for`).
 pub fn want(m: &TapModel, max_ctx: u64, lanes: u64, cores: Cores, probes_file: Option<&FsPath>, steer_file: Option<&crate::steer::Source>) -> Result<Option<Want>, String> {
+    want_for(m, max_ctx, lanes, cores, ProbeAsk::File(probes_file), steer_file)
+}
+
+/// Where a load's probes come from.
+#[derive(Debug, Clone, Copy)]
+pub enum ProbeAsk<'a> {
+    /// The model's probes file, if one is named.
+    File(Option<&'a FsPath>),
+    /// None yet: the load keeps the calibration unit's rows for the probes to be made from.
+    Calibrate,
+}
+
+/// The unit a model's own probes are calibrated on: the one nearest to 23 of 25 parts of the
+/// depth (measured on the 27B, whose probes separate best at the deepest of four layers tried:
+/// mean held-out AUC 0.962, 0.971, 0.983 and 0.986 at layers 23, 35, 47 and 59 of 64;
+/// `docs/mind-reader.md`). The rule gives that layer 59.
+pub fn calibration_unit(units: u64) -> u64 {
+    ((units * 23 + 12) / 25).min(units.saturating_sub(1))
+}
+
+/// The calibration unit if probes can be made for this model (rows the firmware takes), or why
+/// not: the probes' own shape rule ([`probes_shape`]), for a set as wide as the model.
+// TODO(rusty-bends-overhaul): calibration is planned only where `it_probes_take` holds for the
+// unit and width the probes will be written with.
+fn calibration_shape(m: &TapModel) -> Result<u64, String> {
+    let unit = calibration_unit(m.units);
+    if !v::it_probes_take(m.hidden_bf16, m.hidden, unit, m.hidden, m.units, m.hidden_stride, fw::MAX_HIDDEN) {
+        return Err(format!(
+            "{}: probes are rows of BF16 hidden states of up to {} values; this model's {} {} has {} ({}), rows {} bytes apart",
+            options::PROBES_FLAG,
+            fw::MAX_HIDDEN,
+            m.unit.word(),
+            unit,
+            m.hidden,
+            if m.hidden_bf16 { "BF16" } else { "not BF16" },
+            m.hidden_stride
+        ));
+    }
+    Ok(unit)
+}
+
+/// [`want`] for a load whose probes may still be to make.
+pub fn want_for(m: &TapModel, max_ctx: u64, lanes: u64, cores: Cores, probes: ProbeAsk<'_>, steer_file: Option<&crate::steer::Source>) -> Result<Option<Want>, String> {
     let o = options::get();
     if !o.any() {
         return Ok(None);
@@ -293,11 +340,24 @@ pub fn want(m: &TapModel, max_ctx: u64, lanes: u64, cores: Cores, probes_file: O
         }
     }
     let mut probe_set = None;
-    if o.asks_probes() {
-        // a probes file that cannot be read fails the load (no model could use it)
+    let mut calibrate = None;
+    if let (true, ProbeAsk::Calibrate) = (o.asks_probes(), probes) {
+        let shape = if cores.probes { calibration_shape(m) } else { Err(no_cores(options::PROBES_FLAG)) };
+        let why = shape.as_ref().err().cloned().unwrap_or_default();
+        if options::decide_tapped(options::PROBES_FLAG, cores.probes, shape.is_ok(), why)? {
+            let unit = shape?;
+            add(&mut tensors, (m.hidden_name)(unit));
+            calibrate = Some(unit);
+        }
+    } else if let (true, ProbeAsk::File(probes_file)) = (o.asks_probes(), probes) {
+        // a probes file that cannot be read fails the load (no model could use it); a model
+        // whose calibration gave none runs without, and says why
         let shape = match (cores.probes, probes_file) {
             (false, _) => Err(no_cores(options::PROBES_FLAG)),
             (true, None) => Err(format!("{}: no probes file is named for this model", options::PROBES_FLAG)),
+            (true, Some(path)) if probes::pending(path) || probes::failure(path).is_some() => {
+                Err(format!("{}: {}", options::PROBES_FLAG, probes::load(path).err().unwrap_or_default()))
+            }
             (true, Some(path)) => {
                 let set = probes::load(path).map_err(|e| format!("{}: {e}", options::PROBES_FLAG))?;
                 probes_shape(m, set)
@@ -385,7 +445,7 @@ pub fn want(m: &TapModel, max_ctx: u64, lanes: u64, cores: Cores, probes_file: O
         // every feature asked for is off for this model
         return Ok(None);
     }
-    Ok(Some(Want { tensors, radar, probes: probe_set, steer, watchdog: wd, capture, lanes }))
+    Ok(Some(Want { tensors, radar, probes: probe_set, calibrate, steer, watchdog: wd, capture, lanes }))
 }
 
 /// The probes if they are for this model (its hidden size and a unit it has), or why not.

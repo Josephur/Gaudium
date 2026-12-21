@@ -325,7 +325,7 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         The full-attention layer whose keys and queries the radar reads
                         (on Inkling 2: a global application of the looped trunk;
                         default: the one nearest to four fifths of the depth)
-  --mind-reader <probes file> | <model id>=<probes file>
+  --mind-reader [auto | <probes file> | <model id>=auto | <model id>=<probes file>]
                         Off by default. On Wave, use --nic-firmware. On Direct, use
                         --q3-direct-nic or --q4-direct-nic. One NIC core runs
                         the file's linear probes on the hidden state of every generated
@@ -340,7 +340,13 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         --context-radar), tokens and speed stay as they are. A plain file is
                         for every model; <model id>=<file> (repeatable, one per id)
                         gives a model probes of its own, and a model with neither has
-                        the mind reader off (/props says why) (docs/mind-reader.md)
+                        the mind reader off (/props says why). With no file, or with
+                        auto, a Direct model makes its own probes the first time
+                        gaudium --serve loads it (at most 160 built-in prompts and
+                        300 s, before the load is ready; never inside a request) and
+                        keeps them in <model dir>-gaudium-pc/probes.json, keyed on the
+                        checkpoint and precision. --generate reads that file and makes
+                        none (docs/mind-reader.md)
   --allow-runtime-patch <file> | <model id>=<file>
                         Register a named live weight patch for --serve (repeatable,
                         Gemma 4 BF16 only). POST /gaudium/patch while idle and

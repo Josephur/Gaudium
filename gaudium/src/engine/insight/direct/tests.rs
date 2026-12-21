@@ -49,14 +49,14 @@ fn unrequested_and_unsupported_taps_consume_nothing() {
     let m = example(KvK8v4);
     assert!(DirectPlan::new(m.clone(), 4096, 1, None).unwrap().is_none());
     assert!(super::super::radar_shape(&m, 4096, 1).is_err());
-    assert!(DirectPlan::from_selection(m.clone(), 4096, 1, None, None, false).is_err());
-    let only = DirectPlan::from_selection(m.clone(), 4096, 1, None, None, true).unwrap();
+    assert!(DirectPlan::from_selection(m.clone(), 4096, 1, None, None, None, false).is_err());
+    let only = DirectPlan::from_selection(m.clone(), 4096, 1, None, None, None, true).unwrap();
     assert!(only.observe);
     assert_eq!(only.hbm_bytes(), 0);
     assert!(only.check_keys(&[]).is_ok());
     assert!(only.names().hidden.is_none() && only.names().query.is_none());
     let set = super::super::probes_shape(&m, Arc::new(probes())).unwrap();
-    let plan = DirectPlan::from_selection(m, 4096, 1, None, Some(set), false).unwrap();
+    let plan = DirectPlan::from_selection(m, 4096, 1, None, Some(set), None, false).unwrap();
     assert_eq!(plan.names().hidden.as_deref(), Some("L59_out"));
     assert!(plan.names().query.is_none() && plan.names().kcache.is_none());
     assert!(plan.check_keys(&[]).is_ok());
@@ -74,7 +74,7 @@ fn both_qk_precisions_match_the_live_planes_and_own_separate_lane_caches() {
         );
         assert_eq!(radar_shape(&m).elem, elem as usize);
         let plan =
-            DirectPlan::from_selection(m, 131072, 2, Some(radar), Some(Arc::new(probes())), false)
+            DirectPlan::from_selection(m, 131072, 2, Some(radar), Some(Arc::new(probes())), None, false)
                 .unwrap();
         assert_eq!(plan.names().query.as_deref(), Some("L51_qb"));
         assert_eq!(plan.names().kcache.as_deref(), Some("L51_kcache"));

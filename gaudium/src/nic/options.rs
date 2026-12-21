@@ -8,6 +8,7 @@
 //! | `--context-radar-layer <l>` | the full-attention layer (on a looped trunk: the application of a global layer) whose keys and queries the radar reads |
 //! | `--mind-reader <probes file>` | a NIC core runs the file's linear probes on the hidden state of every generated token, for every model the file fits |
 //! | `--mind-reader <model id>=<probes file>` | the probes of one model (repeatable; before or beside the file for every model) |
+//! | `--mind-reader` or `--mind-reader auto` | no file: a Direct engine makes the model's probes itself at its first load and keeps them beside the model (`<model id>=auto` for one model) |
 //! | `--steer <patch file>` | a NIC core reads how far every generated token's hidden rows point along the file's directions and runs its dose rule, for every model the file fits |
 //! | `--steer <model id>=<patch file>` | the patch of one model (repeatable; before or beside the file for every model) |
 //! | `--tap-capture <dir>` | write the tapped step tensors of every decode step to `<dir>/taps.bin` (a tool for choosing layers and training probes; needs no firmware) |
@@ -24,6 +25,14 @@ pub const TRACE_FLAG: &str = "--observatory-trace";
 pub const RADAR_FLAG: &str = "--context-radar";
 pub const RADAR_LAYER_FLAG: &str = "--context-radar-layer";
 pub const PROBES_FLAG: &str = "--mind-reader";
+/// In place of a probes file: the engine makes the model's probes itself (a file of this very
+/// name is given as `./auto`).
+pub const PROBES_AUTO: &str = "auto";
+
+/// Whether `path` asks for the model's own calibrated probes instead of naming a file.
+pub fn probes_auto(path: &std::path::Path) -> bool {
+    path.as_os_str() == PROBES_AUTO
+}
 pub const CAPTURE_FLAG: &str = "--tap-capture";
 pub const CAPTURE_TENSORS_FLAG: &str = "--tap-capture-tensors";
 pub const RECORDER_FLAG: &str = "--flight-recorder-nic";
@@ -163,6 +172,15 @@ impl FrontOptions {
         }
         let value = match args.get(2) {
             Some(v) if !v.is_empty() && !v.starts_with("--") => v.clone(),
+            // the mind reader alone: every model's probes are its own calibration
+            _ if name == PROBES_FLAG => {
+                if self.o.probes_file.is_some() {
+                    return Err(format!("{PROBES_FLAG}: one probes file for every model; name the others <model id>=<file>"));
+                }
+                self.o.probes_file = Some(PathBuf::from(PROBES_AUTO));
+                args.remove(1);
+                return Ok(true);
+            }
             _ => return Err(format!("{name} needs a value")),
         };
         match name.as_str() {
@@ -465,8 +483,27 @@ mod tests {
         assert_eq!(o.probes_file, Some(PathBuf::from("/m/probes.json")));
         assert!(o.any() && !o.radar);
         assert_eq!(rest, v(&["gaudium", "--serve"]));
-        assert!(take_all(v(&["gaudium", PROBES_FLAG])).is_err());
-        assert!(take_all(v(&["gaudium", PROBES_FLAG, "--serve"])).is_err());
+    }
+
+    #[test]
+    fn the_mind_reader_without_a_file_calibrates_its_own_probes() {
+        for args in [v(&["gaudium", PROBES_FLAG, "--serve"]), v(&["gaudium", PROBES_FLAG, PROBES_AUTO, "--serve"])] {
+            let (o, rest) = take_all(args).unwrap();
+            assert!(o.asks_probes() && o.any());
+            assert!(o.probes_for(Some("a")).is_some_and(|p| probes_auto(&p)));
+            assert_eq!(rest, v(&["gaudium", "--serve"]));
+        }
+        let (o, _) = take_all(v(&["gaudium", PROBES_FLAG])).unwrap();
+        assert!(o.probes_for(None).is_some_and(|p| probes_auto(&p)));
+        // one model calibrates, another has a file, a third has neither
+        let (o, _) = take_all(v(&["gaudium", PROBES_FLAG, "a=auto", PROBES_FLAG, "b=/m/b.json"])).unwrap();
+        assert!(o.probes_for(Some("a")).is_some_and(|p| probes_auto(&p)));
+        assert!(o.probes_for(Some("b")).is_some_and(|p| !probes_auto(&p)));
+        assert_eq!(o.probes_for(Some("c")), None);
+        // a file of that name is a path
+        let (o, _) = take_all(v(&["gaudium", PROBES_FLAG, "./auto"])).unwrap();
+        assert!(o.probes_for(None).is_some_and(|p| !probes_auto(&p)));
+        assert!(take_all(v(&["gaudium", PROBES_FLAG, "/x", PROBES_FLAG, "--serve"])).is_err());
     }
 
     #[test]

@@ -1403,7 +1403,7 @@ impl AppState {
         wait_cancelled: &dyn Fn() -> bool,
         prepare_cancelled: &dyn Fn() -> bool,
     ) -> Result<(), String> {
-        self.ensure_loaded_using(target_idx, force_unpark, wait_cancelled, prepare_cancelled, |cfg| {
+        let open = |cfg: &Qwen3Config| {
             if let Some(selected) = &self.comparison {
                 let id = &self.models[target_idx].id;
                 match selected {
@@ -1429,6 +1429,28 @@ impl AppState {
                     .map(|e| Box::new(e) as Box<dyn GenEngine>),
                 None => load_engine(cfg),
             }
+        };
+        // a model that makes its own probes (`--mind-reader auto`) makes them at this load, in
+        // the model's own chat form, before the first request can reach it
+        let m = &self.models[target_idx];
+        let prompt = |text: &str, think: bool| {
+            let body = crate::json::parse_json(&format!(
+                "{{\"messages\":[{{\"role\":\"user\",\"content\":{}}}],\"chat_template_kwargs\":{{\"enable_thinking\":{think}}}}}",
+                crate::json::quote_json(text)
+            )).map_err(|e| format!("calibration prompt: {e}"))?;
+            let rendered = render_prompt(m, &body)?;
+            tokenize_prompt_with_media(m, &rendered, false, None).map(|(ids, _, _)| ids)
+        };
+        let chat = crate::engine::insight::calibrate::Chat {
+            tokenizer: &m.tokenizer,
+            prompt: &prompt,
+            think_open: &m.format.think_open,
+            think_close: &m.format.think_close,
+            eos: &m.extra_eos_ids,
+        };
+        let chat = if self.is_direct(target_idx) { Ok(&chat) } else { Err("probes are calibrated on the Direct engines") };
+        self.ensure_loaded_using(target_idx, force_unpark, wait_cancelled, prepare_cancelled, |cfg| {
+            crate::engine::insight::calibrate::load(Some(&m.id), cfg, chat, &open)
         })
     }
 

@@ -360,6 +360,7 @@ mod tests {
             tensors: vec!["A35_qb".into(), "A47_out".into()],
             radar: None,
             probes: None,
+            calibrate: None,
             steer: None,
             watchdog: Some(47),
             capture: None,
@@ -410,7 +411,7 @@ mod tests {
         let plain = lanes::batched_step_name(&d, &[1, 1], 4, false, false);
         assert!(!plain.contains("_NC"), "{plain}");
         let mut t = d.clone();
-        t.insight = Some(Want { tensors: vec!["A35_qb".into(), "A47_out".into()], radar: None, probes: None, steer: None, watchdog: None, capture: None, lanes: 2 });
+        t.insight = Some(Want { tensors: vec!["A35_qb".into(), "A47_out".into()], radar: None, probes: None, calibrate: None, steer: None, watchdog: None, capture: None, lanes: 2 });
         assert_eq!(t.tap_tag(), "_NCq35o47");
         assert!(t.tapped("A35_qb") && t.tapped("A47_out") && !t.tapped("A41_qb"));
         assert_ne!(lanes::batched_step_name(&t, &[1, 1], 4, false, false), plain);

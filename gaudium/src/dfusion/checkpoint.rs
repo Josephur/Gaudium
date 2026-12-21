@@ -58,7 +58,7 @@ impl Binding {
 // A portable, bounded identity check. Read configs and tokenizer in full, the
 // shard manifest and representative ranges of every shard. Not an integrity
 // proof for the model files themselves. Moving a model leaves its ID intact.
-fn fingerprint(dir: &Path, h: &mut Sha256, target: bool) -> std::io::Result<()> {
+pub(super) fn fingerprint(dir: &Path, h: &mut Sha256, target: bool) -> std::io::Result<()> {
     let mut files = vec!["config.json".to_owned()];
     if target {
         use crate::tokenizer::{tiktoken, tokenizer_file_of_dir, TokenizerFile};

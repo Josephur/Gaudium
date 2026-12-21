@@ -149,14 +149,95 @@ fn loaded_files() -> std::sync::MutexGuard<'static, HashMap<PathBuf, Arc<ProbeSe
     LOADED.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The file a calibration run captures its rows into (`<model_dir>-gaudium-pc/probes.capture`):
+/// a load that is given this path in place of a probes file reads no probes, and writes the
+/// committed rows of the calibration layer there instead.
+pub const CAPTURE_NAME: &str = "probes.capture";
+/// The name a failed calibration leaves in place of a probes file: the load runs without the
+/// mind reader and says why ([`failure`]).
+pub const FAILED_NAME: &str = "probes.failed";
+
+/// Whether `path` is a calibration run's capture file.
+pub fn capture_request(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| n == CAPTURE_NAME)
+}
+
+/// Whether `path` names no probes yet: they are still to be calibrated, or being calibrated.
+pub fn pending(path: &Path) -> bool {
+    super::options::probes_auto(path) || capture_request(path)
+}
+
+static FAILURES: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
+
+fn failures() -> std::sync::MutexGuard<'static, HashMap<PathBuf, String>> {
+    FAILURES.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Records why the calibration behind `marker` (a path named [`FAILED_NAME`]) gave no probes.
+pub fn set_failure(marker: &Path, why: String) {
+    failures().insert(marker.to_path_buf(), why);
+}
+
+/// Whether the calibration behind `marker` has failed in this process.
+pub fn failure_recorded(marker: &Path) -> bool {
+    failures().contains_key(marker)
+}
+
+/// Why `path` holds no probes, if it is a failed calibration's marker.
+pub fn failure(path: &Path) -> Option<String> {
+    if path.file_name().is_none_or(|n| n != FAILED_NAME) {
+        return None;
+    }
+    Some(failures().get(path).cloned().unwrap_or_else(|| "the calibration of this model's probes failed".into()))
+}
+
+/// The calibrated probes files of this process, by model id (`None`: the model of `--generate`).
+static CALIBRATED: OnceLock<Mutex<HashMap<Option<String>, PathBuf>>> = OnceLock::new();
+
+/// Records that model `id`'s probes are the calibrated file `path`.
+pub fn set_calibrated(id: Option<&str>, path: &Path) {
+    CALIBRATED
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(id.map(str::to_string), path.to_path_buf());
+}
+
+/// The probes model `id` runs with, if this process has read them: the file named for it, or
+/// the one its calibration made.
+pub fn of_model(id: Option<&str>) -> Option<Arc<ProbeSet>> {
+    let path = super::options::get().probes_for(id)?;
+    if !super::options::probes_auto(&path) {
+        return loaded(&path);
+    }
+    let made = CALIBRATED.get()?.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&id.map(str::to_string)).cloned()?;
+    loaded(&made)
+}
+
 /// Reads a probes file of `--mind-reader` (once per path and process).
 pub fn load(path: &Path) -> Result<Arc<ProbeSet>, String> {
+    if pending(path) {
+        return Err(format!(
+            "no file is named: `{} {}` makes a model's probes on a Direct-SCAL engine only; name a probes file for this one",
+            super::options::PROBES_FLAG,
+            super::options::PROBES_AUTO
+        ));
+    }
+    if let Some(why) = failure(path) {
+        return Err(why);
+    }
     if let Some(s) = loaded_files().get(path) {
         return Ok(Arc::clone(s));
     }
     let json = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let set = Arc::new(ProbeSet::parse(&json).map_err(|e| format!("{}: {e}", path.display()))?);
     Ok(Arc::clone(loaded_files().entry(path.to_path_buf()).or_insert(set)))
+}
+
+/// Drops what this process read from `path`: the file there was replaced or moved, so the next
+/// [`load`] reads it again. Sets already handed out are unchanged.
+pub fn forget(path: &Path) {
+    loaded_files().remove(path);
 }
 
 /// The probes of `path` if this process has read them (for what the server says a model has).

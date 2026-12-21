@@ -330,7 +330,7 @@ fn print_usage() {
          \x20                       The full-attention layer whose keys and queries the radar reads\n\
          \x20                       (on Inkling 2: a global application of the looped trunk;\n\
          \x20                       default: the one nearest to four fifths of the depth)\n\
-         \x20 --mind-reader <probes file> | <model id>=<probes file>\n\
+         \x20 --mind-reader [auto | <probes file> | <model id>=auto | <model id>=<probes file>]\n\
          \x20                       Off by default. On Wave, use --nic-firmware. On Direct, use\n\
          \x20                       --q3-direct-nic or --q4-direct-nic. One NIC core runs\n\
          \x20                       the file's linear probes on the hidden state of every generated\n\
@@ -345,7 +345,13 @@ fn print_usage() {
          \x20                       --context-radar), tokens and speed stay as they are. A plain file is\n\
          \x20                       for every model; <model id>=<file> (repeatable, one per id)\n\
          \x20                       gives a model probes of its own, and a model with neither has\n\
-         \x20                       the mind reader off (/props says why) (docs/mind-reader.md)\n\
+         \x20                       the mind reader off (/props says why). With no file, or with\n\
+         \x20                       auto, a Direct model makes its own probes the first time\n\
+         \x20                       gaudium --serve loads it (at most 160 built-in prompts and\n\
+         \x20                       300 s, before the load is ready; never inside a request) and\n\
+         \x20                       keeps them in <model dir>-gaudium-pc/probes.json, keyed on the\n\
+         \x20                       checkpoint and precision. --generate reads that file and makes\n\
+         \x20                       none (docs/mind-reader.md)\n\
          \x20 --allow-runtime-patch <file> | <model id>=<file>\n\
          \x20                       Register a named live weight patch for --serve (repeatable,\n\
          \x20                       Gemma 4 BF16 only). POST /gaudium/patch while idle and\n\
@@ -2040,7 +2046,7 @@ fn print_insight(tap: &gaudium::nic::insight::InsightTap) {
     if let Some(why) = tap.no_readout_reason() {
         eprintln!("[gaudium] NIC-core readouts: some steps gave none: {why}");
     }
-    if let Some(set) = gaudium::nic::options::get().probes_for(None).and_then(|p| gaudium::nic::probes::loaded(&p)) {
+    if let Some(set) = gaudium::nic::probes::of_model(None) {
         let rows: usize = pframes.iter().map(|f| f.values.len()).sum();
         let us: f64 = pframes.iter().map(|f| f64::from(f.core_us)).sum();
         eprintln!(
@@ -3523,6 +3529,14 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
         return Err("--build-cache-chunks needs --build-cache".into());
     }
 
+    // `--mind-reader auto`: a one-shot run reads the probes the server made for this checkpoint
+    // and precision; it makes none itself
+    cfg.probes_file = gaudium::engine::insight::calibrate::cached(
+        None,
+        &cfg,
+        "they are calibrated by `gaudium --serve` when it loads the model",
+    )
+    .probes_file;
     let dfusion = df_options.map(|opts| {
         gaudium::dfusion::Runtime::open(opts, &cfg, direct_generation, tok.clone())
     }).transpose()?;
@@ -6267,6 +6281,10 @@ fn main() {
         // not a model's load, and a server says which probes each model has before it is loaded
         let o = gaudium::nic::options::get();
         for file in o.probes_file.iter().chain(o.probes_by_model.iter().map(|(_, f)| f)) {
+            // (probes a model calibrates itself are made and read at its load)
+            if gaudium::nic::options::probes_auto(file) {
+                continue;
+            }
             if let Err(e) = gaudium::nic::probes::load(file) {
                 eprintln!("FAIL: {}: {e}", gaudium::nic::options::PROBES_FLAG);
                 process::exit(2);

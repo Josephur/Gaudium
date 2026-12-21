@@ -89,7 +89,7 @@ fn a_launch_of_another_kind_moves_the_clock_past_every_ring() {
 fn the_plan_gives_every_core_read_buffer_the_room_for_one_window() {
     let m = model();
     let pick = RadarPick { unit: 35, chunk_tokens: 256, per_lane: 1024, lanes: 1 };
-    let w = Want { tensors: vec!["L47_out".into(), "L35_qb".into()], radar: Some(pick), probes: None, steer: None, watchdog: None, capture: None, lanes: 1 };
+    let w = Want { tensors: vec!["L47_out".into(), "L35_qb".into()], radar: Some(pick), probes: None, calibrate: None, steer: None, watchdog: None, capture: None, lanes: 1 };
     let (out, qb, sum) = (5120 * 16 * 2, 256 * 96 * 256 * 2, 1024 * (4 * 256 + fw::EXP_PAD));
     let mut acts = BTreeMap::new();
     acts.insert("L47_out".to_string(), out);
@@ -394,7 +394,7 @@ fn the_plan_holds_the_patchers_buffer_and_every_layers_rows_in_turn() {
     let st = steering(5120, &[14, 30]);
     let tensors: Vec<String> = st.patch.layers.iter().map(|l| (m.hidden_name)(l.layer)).collect();
     assert_eq!(tensors, vec!["L14_out".to_string(), "L30_out".to_string()]);
-    let w = Want { tensors, radar: None, probes: None, steer: Some(st), watchdog: None, capture: None, lanes: 2 };
+    let w = Want { tensors, radar: None, probes: None, calibrate: None, steer: Some(st), watchdog: None, capture: None, lanes: 2 };
     let out = 5120 * 16 * 2;
     let mut acts = BTreeMap::new();
     acts.insert("L14_out".to_string(), out);
