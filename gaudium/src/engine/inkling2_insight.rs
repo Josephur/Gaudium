@@ -61,6 +61,7 @@ pub(super) fn tap_model(d: &IkDims) -> TapModel {
         hidden_name: |a| format!("A{a}_out"),
         query_name: |a| format!("A{a}_qb"),
         kcache_name: |a| format!("A{a}_kcache"),
+        kstep_name: None,
     }
 }
 

@@ -35,6 +35,21 @@ use super::twin::RadarShape;
 use super::wire::{self, Piece, RadarSetup};
 use crate::verified as v;
 
+/// One lane's key cache of the radar's layer: the address and bytes of its rows, and of its rows'
+/// steps when they are packed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyCache {
+    pub rows: (u64, u64),
+    pub steps: Option<(u64, u64)>,
+}
+
+/// A cache whose rows are not packed.
+impl From<(u64, u64)> for KeyCache {
+    fn from(rows: (u64, u64)) -> Self {
+        Self { rows, steps: None }
+    }
+}
+
 /// Where the radar's data is.
 #[derive(Debug, Clone)]
 pub struct RadarGeometry {
@@ -42,11 +57,11 @@ pub struct RadarGeometry {
     pub layer: u64,
     /// The core's configuration; `setup.cap` is the whole table, every lane's range.
     pub setup: RadarSetup,
-    /// Context positions per chunk, and per cache chunk.
+    /// Context positions per chunk (what `setup.shape.pos` allows), and per cache chunk.
     pub chunk_tokens: u64,
     pub kv_chunk: u64,
-    /// Each lane's key cache of the layer: device address and bytes, by lane.
-    pub kcaches: Vec<(u64, u64)>,
+    /// Each lane's key cache of the layer, by lane.
+    pub kcaches: Vec<KeyCache>,
 }
 
 impl RadarGeometry {
@@ -64,13 +79,14 @@ impl RadarGeometry {
         v::rd_lane_cap(self.setup.cap, self.lanes())
     }
 
-    /// Bytes of one kv head's row, and of one kv head's batch of a cache chunk.
-    fn row1(&self) -> u64 {
-        (self.shape().dh * self.shape().elem) as u64
-    }
-
-    fn head_bytes(&self) -> u64 {
-        v::nc_rows_bytes(self.kv_chunk, self.row1())
+    /// Where the rows of chunk `c` for kv head `g` start in `buf` (address and bytes), a buffer with
+    /// `row1` bytes for each row of a head. `None`: they do not lie inside it.
+    fn run(&self, buf: (u64, u64), c: u64, g: u64, row1: u64) -> Option<u64> {
+        let per = v::rd_per(self.kv_chunk, self.chunk_tokens);
+        let (ch, row0) = (v::rd_kv_chunk(c, per), v::rd_row0(c, per, self.chunk_tokens));
+        let off = v::kv_batch_off(ch, g, self.shape().nkv as u64, v::nc_rows_bytes(self.kv_chunk, row1)) + v::nc_row_off(row0, row1);
+        let len = v::nc_rows_bytes(self.chunk_tokens, row1);
+        (v::kv_range_inside(off, len, buf.1) && wire::in_device_range(buf.0 + off, len)).then_some(buf.0 + off)
     }
 
     /// The pieces of chunk `c` of lane `lane`'s context: for each kv head one run of
@@ -79,17 +95,21 @@ impl RadarGeometry {
     /// chunk size was accepted by `rd_chunk_ok` for the cache's context).
     pub fn chunk_pieces(&self, lane: usize, c: u64) -> Option<Vec<Piece>> {
         let s = self.shape();
-        let kcache = *self.kcaches.get(lane)?;
-        let per = v::rd_per(self.kv_chunk, self.chunk_tokens);
-        let (ch, row0) = (v::rd_kv_chunk(c, per), v::rd_row0(c, per, self.chunk_tokens));
-        let len = v::nc_rows_bytes(self.chunk_tokens, self.row1());
+        let cache = self.kcaches.get(lane)?;
+        let dh = s.dh as u64;
         let mut out = Vec::new();
         for g in 0..s.nkv as u64 {
-            let off = v::kv_batch_off(ch, g, s.nkv as u64, self.head_bytes()) + v::nc_row_off(row0, self.row1());
-            if !v::kv_range_inside(off, len, kcache.1) || !wire::in_device_range(kcache.0 + off, len) {
-                return None;
-            }
-            out.extend(wire::pieces(kcache.0 + off, len, g, s.dh as u64, s.elem as u64)?);
+            out.extend(match cache.steps {
+                None => {
+                    let row1 = dh * s.elem as u64;
+                    let len = v::nc_rows_bytes(self.chunk_tokens, row1);
+                    wire::pieces(self.run(cache.rows, c, g, row1)?, len, g, dh, s.elem as u64)?
+                }
+                Some(steps) => {
+                    let (codes, steps) = (self.run(cache.rows, c, g, dh)?, self.run(steps, c, g, 2)?);
+                    wire::packed_pieces(codes, steps, self.chunk_tokens, g, dh)?
+                }
+            });
         }
         Some(out)
     }
@@ -345,13 +365,13 @@ mod tests {
         RadarGeometry {
             layer: 35,
             setup: RadarSetup {
-                shape: RadarShape { nkv: 4, dh: 256, elem, gq: 6, k_base: 122, hx: vec![0; 4], lut: vec![0; 256] },
+                shape: RadarShape { nkv: 4, dh: 256, elem, gq: 6, k_base: 122, hx: vec![0; 4], lut: vec![0; 256], pos: 256, packed: false },
                 cap: 1024,
                 sum_addr: 0x1001_6005_0000_0000,
             },
             chunk_tokens: 256,
             kv_chunk: 4096,
-            kcaches: vec![(kaddr, 64 * 4 * 4096 * 256 * elem as u64)],
+            kcaches: vec![(kaddr, 64 * 4 * 4096 * 256 * elem as u64).into()],
         }
     }
 
@@ -381,7 +401,7 @@ mod tests {
         for c in 0..1024 {
             for q in g.chunk_pieces(0, c).unwrap() {
                 assert!(seen.insert(q.addr), "chunk {c} repeats a run");
-                assert!(q.addr + q.elems <= g.kcaches[0].0 + g.kcaches[0].1);
+                assert!(q.addr + q.elems <= g.kcaches[0].rows.0 + g.kcaches[0].rows.1);
             }
         }
         assert_eq!(seen.len(), 4096);
@@ -403,8 +423,67 @@ mod tests {
     #[test]
     fn a_chunk_past_the_cache_is_refused() {
         let mut g = geo(2, 0x1001_6010_0000_0000);
-        g.kcaches[0].1 = 4 * 4096 * 512; // one cache chunk
+        g.kcaches[0].rows.1 = 4 * 4096 * 512; // one cache chunk
         assert!(g.chunk_pieces(0, 15).is_some());
         assert!(g.chunk_pieces(0, 16).is_none());
+    }
+
+    /// Two lanes of 1,048,576 positions of packed rows: 2 heads of 256 codes, a chunk per 2,048
+    /// positions, the second lane's caches each across a window end.
+    #[test]
+    fn packed_rows_name_the_steps_of_their_own_rows() {
+        const KV: u64 = 4096;
+        let (nkv, dh, chunks) = (2u64, 256u64, 256u64);
+        let (codes, steps) = (chunks * nkv * KV * dh, chunks * nkv * KV * 2);
+        let lane0 = KeyCache { rows: (0x1001_6010_0000_0000, codes), steps: Some((0x1001_6020_0000_0000, steps)) };
+        // the second lane: a window of the steps ends after 1,000 rows of cache chunk 1 (head 1),
+        // and one of the codes 100 bytes into a row of cache chunk 0 (head 0)
+        let lane1 = KeyCache {
+            rows: (0x1001_6031_0000_0000 - 300 * dh - 100, codes),
+            steps: Some((0x1001_6041_0000_0000 - (3 * KV + 1000) * 2, steps)),
+        };
+        let mut g = geo(2, 0);
+        g.setup.shape = RadarShape { nkv: 2, gq: 8, hx: vec![0; 2], pos: 2048, packed: true, ..g.setup.shape };
+        (g.chunk_tokens, g.kcaches) = (2048, vec![lane0, lane1]);
+        assert_eq!(g.per_lane(), 512);
+        for (lane, cache) in [lane0, lane1].into_iter().enumerate() {
+            let (c0, s0) = (cache.rows.0, cache.steps.unwrap().0);
+            let mut cuts = 0;
+            for c in 0..512 {
+                let pieces = g.chunk_pieces(lane, c).unwrap();
+                assert!(pieces.len() as u64 <= fw::MAX_PIECES);
+                cuts += pieces.len() - 2;
+                let mut at = [0u64; 2]; // codes seen of each head
+                for p in pieces {
+                    // the position and the head the piece's codes belong to, and their step's
+                    let h = p.head as usize;
+                    let pos = c * 2048 + at[h] / dh;
+                    let batch = pos / KV * nkv + p.head;
+                    assert_eq!(p.chan, at[h] % dh);
+                    assert_eq!(p.addr, c0 + (batch * KV + pos % KV) * dh + p.chan);
+                    assert_eq!(p.steps, Some(s0 + (batch * KV + pos % KV) * 2));
+                    let rows = (p.chan + p.elems).div_ceil(dh);
+                    for (a, len) in [(p.addr, p.elems), (p.steps.unwrap(), 2 * rows)] {
+                        assert!(a % 2 == 0 && len > 0 && a % fw::WIN_SPAN + len <= fw::WIN_SPAN);
+                    }
+                    at[h] += p.elems;
+                }
+                assert_eq!(at, [2048 * dh; 2], "chunk {c} of lane {lane}");
+            }
+            // a window ends twice inside the second lane's 512 MiB of codes and once inside its
+            // steps; the first lane's window ends lie between two heads' rows
+            assert_eq!(cuts, [0, 3][lane]);
+            assert!(g.chunk_pieces(lane, 512).is_none());
+        }
+        // the cut inside a row: its step is named by both pieces
+        let p = g.chunk_pieces(1, 0).unwrap();
+        assert_eq!((p[0].elems, p[1].chan), (300 * dh + 100, 100));
+        assert_eq!(p[1].steps, Some(lane1.steps.unwrap().0 + 300 * 2));
+        // the cut between two steps
+        let p = g.chunk_pieces(1, 2).unwrap();
+        assert_eq!((p.len(), p[1].elems, p[2].chan), (3, 1000 * dh, 0));
+        assert_eq!(p[2].steps, Some(0x1001_6041_0000_0000));
+        // steps at an odd address are never sent
+        assert_eq!(wire::packed_pieces(0x1001_6010_0000_0000, 0x1001_6020_0000_0001, 4, 0, dh), None);
     }
 }

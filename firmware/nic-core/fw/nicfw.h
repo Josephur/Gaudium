@@ -25,6 +25,13 @@
 #define NICFW_MAGIC            0x43494E47     /* "GNIC", written last during boot */
 #define NICFW_VERSION          1              /* interface version: the engine refuses another */
 
+/* What an image can do beyond the first one of its interface version (block word `caps`; an older
+ * image leaves the word zero). Each bit is a request parameter that an older image does not read and
+ * that asks for nothing new when it is zero, so an engine that knows none of them is served as before. */
+#define NICFW_CAP_RADAR_WIDE   1u             /* RADAR_CONFIG reads NICFW_RC_CHUNK_POS */
+#define NICFW_CAP_RADAR_PACKED 2u             /* RADAR_CONFIG reads NICFW_RC_PACKED */
+#define NICFW_CAPS             3u             /* this image's */
+
 /* state word */
 #define NICFW_ST_BOOT          0x00000001
 #define NICFW_ST_RUN           0x00000002
@@ -117,7 +124,8 @@
 #define NICFW_MAX_ROW_ELEMS    1024           /* kv heads x head dim of the radar */
 #define NICFW_MAX_CHUNKS       1024           /* summaries the radar keeps */
 #define NICFW_MAX_PIECES       16             /* memory pieces of one chunk */
-#define NICFW_MAX_CHUNK_POS    1024           /* positions summed into one summary */
+#define NICFW_MAX_CHUNK_POS    4096           /* positions summed into one summary */
+#define NICFW_DEF_CHUNK_POS    1024           /* the same for a configuration that names no count */
 #define NICFW_MAX_GQ           16             /* query heads per kv head */
 #define NICFW_MAX_ROWS         32             /* rows of one step a request may name */
 #define NICFW_MAX_STEP_ROWS    64             /* rows of the step's own tensor */
@@ -133,6 +141,7 @@
  * (hidden one included) becomes m << (e - base) (rounded right shift when e < base);
  * shifts above the cap saturate. */
 #define NICFW_ACC_MAX_SHIFT    12             /* summed elements stay below 2^20 */
+#define NICFW_STEP_MAX_SHIFT   5              /* steps of packed rows stay below 2^13, code * step below 2^20 */
 #define NICFW_X_MAX_SHIFT      3              /* probe inputs stay below 2^11 */
 #define NICFW_X_LIMIT          2047           /* 12-bit signed inputs of a dot product */
 #define NICFW_S8_LIMIT         127
@@ -147,10 +156,25 @@
 #define NICFW_RC_CHUNK_CAP     6
 #define NICFW_RC_K_BASE        7              /* BF16 exponent base of keys and queries */
 #define NICFW_RC_GQ            8
+#define NICFW_RC_CHUNK_POS     9              /* positions a summary may hold; 0 = NICFW_DEF_CHUNK_POS */
+#define NICFW_RC_PACKED        10             /* 1 = the keys are packed 8-bit rows (below) and the queries BF16 */
 #define NICFW_RC_HX            16             /* nkv signed words: exponent of head g's products */
-#define NICFW_RC_LUT           32             /* 256 signed words: value of each one-byte code */
-/* RADAR_CHUNK: a0 = chunk, a1 = pieces; then 5 words per piece */
-#define NICFW_RP_WORDS         5              /* lo, hi, elements, head, first channel */
+#define NICFW_RC_LUT           32             /* 256 signed words: value of each one-byte code, or the places
+                                               * of a packed row's channels */
+/* Longer summaries: a configuration for more than NICFW_DEF_CHUNK_POS positions is decoded c bits
+ * coarser, c = the smallest number with NICFW_DEF_CHUNK_POS << c positions or more: BF16 elements and
+ * steps with the exponent base raised by c and their largest shift lowered by c (the same largest
+ * value), one-byte codes with their table value / 2^c, rounded. Every sum of a summary stays below
+ * 2^30. Keys and queries alike.
+ *
+ * Packed rows: a key row is dh signed 8-bit codes and one BF16 step, element = code * step. The codes
+ * of a row lie in an order of the engine's: channel i of a row is its byte (i & ~255) + table[i & 255]
+ * (NICFW_RC_LUT; dh is at most 256 or a multiple of it, and the places used are below min(dh, 256)).
+ * A summary of packed keys holds its values in the codes' order; the queries are put in it. */
+/* RADAR_CHUNK: a0 = chunk, a1 = pieces; then 5 words per piece, 7 for packed keys */
+#define NICFW_RP_WORDS         5              /* lo, hi, elements, head, first channel (packed: first byte) */
+#define NICFW_RP_WORDS_PACKED  7              /* the same, then the address (lo, hi) of the steps of the piece's
+                                               * rows, one per row it touches */
 /* RADAR_SCORE: a0 = chunks to score, a1 = rows, arg2 = rows of the step's query block */
 #define NICFW_RS_Q_LO          0
 #define NICFW_RS_Q_HI          1
@@ -345,6 +369,7 @@ struct nicfw_block {
     uint32_t fr_active;      /* 0xdc  recorder: sets with a launch counting (bit per set) */
     uint32_t fr_resetting;   /* 0xe0  recorder: sets whose counters are going back to zero */
     uint32_t fr_cold;        /* 0xe4  recorder: the idle set the next pass also reads */
+    uint32_t caps;           /* 0xe8  NICFW_CAP_* */
 };
 #endif
 

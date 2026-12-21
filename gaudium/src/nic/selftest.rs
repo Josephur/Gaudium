@@ -2,16 +2,17 @@
 //! engine's own model of it, at the shapes of a real model. No model is loaded.
 //!
 //! The mode opens the device, puts test data in device memory, and asks the two cores with a
-//! role for what the features ask them: summaries of key chunks (two-byte and one-byte
-//! elements; one chunk laid across the end of an address window), scores of query rows against
-//! the summaries, and probe products of hidden-state rows. Every summary byte, score and
-//! product must equal the model's ([`super::twin`]). It prints the cycles each request took on
+//! role for what the features ask them: summaries of key chunks (two-byte, one-byte and packed
+//! 8-bit rows, of 256 positions and of the longest summaries; one chunk laid across the end of an
+//! address window), scores of query rows against the summaries, and probe products of
+//! hidden-state rows. Every summary byte, score and product must equal the model's
+//! ([`super::twin`]). It prints the cycles each request took on
 //! its core (976 MHz), which is what the features' time on a core is made of.
 
 use std::sync::Arc;
 
 use super::layout as fw;
-use super::twin::{self, RadarShape, Summary};
+use super::twin::{self, KeyRun, RadarShape, Summary};
 use super::wire::{self, Piece, ProbeSetup, RadarSetup, WatchdogSetup};
 use crate::fp8::{e4m3_to_f32, f32_to_bf16_rne};
 use crate::synapse::device::HpuDevice;
@@ -69,18 +70,36 @@ pub fn fp8_lut() -> Vec<i32> {
         .collect()
 }
 
-fn radar_pass(
-    dev: &HpuDevice,
-    core: &mut super::cores::CoreLink,
-    elem: usize,
+/// How a test's key rows are stored.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Keys {
+    Bf16,
+    OneByte,
+    /// Signed codes in an order of the test's, and a BF16 step per row.
+    Packed,
+}
+
+/// Device memory of the test: the keys' arena, the summary buffer and the query block.
+#[derive(Clone, Copy)]
+struct Room {
     arena: u64,
     arena_bytes: u64,
     sum_addr: u64,
     qb_addr: u64,
-    rng: &mut Rng,
-) -> Result<(), String> {
-    let (nkv, dh, gq, pos, trows) = (4usize, 256usize, 6usize, 256usize, 16usize);
-    let name = if elem == 2 { "bf16" } else { "one-byte" };
+}
+
+/// Checks summaries of `pos` positions and the scores against them. `full`: also the time of a
+/// step's scores with every summary of the table present.
+fn radar_pass(dev: &HpuDevice, core: &mut super::cores::CoreLink, keys: Keys, pos: usize, full: bool, room: Room, rng: &mut Rng) -> Result<(), String> {
+    let Room { arena, arena_bytes, sum_addr, qb_addr } = room;
+    let (nkv, dh, gq, trows) = (4usize, 256usize, 6usize, 16usize);
+    let packed = keys == Keys::Packed;
+    let elem = if keys == Keys::OneByte { 1 } else { 2 };
+    let name = format!("{}, {pos} positions", match keys {
+        Keys::Bf16 => "bf16",
+        Keys::OneByte => "one-byte",
+        Keys::Packed => "packed 8-bit",
+    });
     let shape = RadarShape {
         nkv,
         dh,
@@ -88,48 +107,71 @@ fn radar_pass(
         gq,
         k_base: 122,
         hx: vec![0, 1, -1, 2],
-        lut: if elem == 1 { fp8_lut() } else { vec![0; 256] },
+        lut: match keys {
+            Keys::Bf16 => vec![0; 256],
+            Keys::OneByte => fp8_lut(),
+            // any order of the channels will do (an odd factor gives each a byte of its own)
+            Keys::Packed => (0..256).map(|c| (c * 167 + 13) % 256).collect(),
+        },
+        pos: pos as u64,
+        packed,
     };
     let setup = RadarSetup { shape: shape.clone(), cap: fw::MAX_CHUNKS, sum_addr };
     setup.configure(core)?;
-    let head_bytes = pos * dh * elem;
-    let gen = |rng: &mut Rng| if elem == 2 { rng.bf16(pos * dh) } else { rng.bytes(pos * dh) };
-    // a window end inside the arena: one head's rows of chunk 1 lie across it
-    let edge = (arena / fw::WIN_SPAN + 1) * fw::WIN_SPAN;
-    // the runs placed from the arena's start (8 chunks of nkv heads) must end before the run
-    // placed across the window end starts, which must itself lie inside the arena
-    if edge + (head_bytes as u64) > arena + arena_bytes || edge - arena < 8 * (nkv * head_bytes) as u64 + 300 {
+    let row1 = if packed { dh } else { dh * elem };
+    let (head_bytes, step_bytes) = (pos * row1, if packed { 2 * pos } else { 0 });
+    let gen = |rng: &mut Rng| if keys == Keys::Bf16 { rng.bf16(pos * dh) } else { rng.bytes(pos * dh) };
+    let cut = |addr: u64, steps: u64, g: usize| {
+        if packed {
+            wire::packed_pieces(addr, steps, pos as u64, g as u64, dh as u64)
+        } else {
+            wire::pieces(addr, head_bytes as u64, g as u64, dh as u64, elem as u64)
+        }
+        .ok_or("a key run could not be cut into pieces")
+    };
+    // the runs lie one after the other from the arena's start (8 chunks of nkv heads), their
+    // steps after them; one head's rows of chunk 1 lie across a window end behind those
+    let (rows_end, steps_end) = (arena + 8 * (nkv * head_bytes) as u64, arena + 8 * (nkv * (head_bytes + step_bytes)) as u64);
+    let edge = (steps_end + 300).next_multiple_of(fw::WIN_SPAN);
+    if edge + head_bytes as u64 > arena + arena_bytes {
         return Err("the test arena holds no window end with room before it".into());
     }
     let mut sums: Vec<Summary> = Vec::new();
-    let mut at = arena;
+    let (mut at, mut steps_at) = (arena, rows_end);
     let (mut cyc, mut crossed) = (0u64, 0usize);
     for chunk in 0..8u64 {
         let mut list: Vec<Piece> = Vec::new();
-        let mut data: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+        let mut data: Vec<(usize, usize, Vec<u8>, Vec<u8>)> = Vec::new();
         for g in 0..nkv {
             let bytes = gen(rng);
-            let addr = if chunk == 1 && g == 2 { edge - 300 } else { at };
-            if addr == at {
+            let across = chunk == 1 && g == 2;
+            let addr = if across { edge - 300 } else { at };
+            if !across {
                 at += head_bytes as u64;
             }
             dev.copy_h2d_sync(&bytes, addr).map_err(|e| format!("upload keys: {e}"))?;
-            let ps = wire::pieces(addr, head_bytes as u64, g as u64, dh as u64, elem as u64)
-                .ok_or("a key run could not be cut into pieces")?;
-            crossed += ps.len() - 1;
+            // a step is a 127th of the largest value of its row
+            let steps: Vec<u8> = (0..step_bytes / 2).flat_map(|_| f32_to_bf16_rne(rng.value().abs() / 24.0).to_le_bytes()).collect();
+            if packed {
+                dev.copy_h2d_sync(&steps, steps_at).map_err(|e| format!("upload steps: {e}"))?;
+            }
+            let ps = cut(addr, steps_at, g)?;
+            crossed += if across { ps.len() - 1 } else { 0 };
             // the model sees the same pieces
             let mut off = 0usize;
             for p in &ps {
-                let n = p.elems as usize * elem;
-                data.push((g, p.chan as usize, bytes[off..off + n].to_vec()));
+                let n = if packed { p.elems as usize } else { p.elems as usize * elem };
+                let own = if packed { 2 * (off / dh)..2 * (off + n).div_ceil(dh) } else { 0..0 };
+                data.push((g, p.chan as usize, bytes[off..off + n].to_vec(), steps[own].to_vec()));
                 off += n;
             }
+            steps_at += step_bytes as u64;
             list.extend(ps);
         }
         let ack = wire::radar_chunk(core, chunk, &list)?;
         cyc += u64::from(ack.value);
-        let refs: Vec<(usize, usize, &[u8])> = data.iter().map(|(g, c, b)| (*g, *c, b.as_slice())).collect();
-        let (want, sat) = shape.summarise(&refs);
+        let runs: Vec<KeyRun> = data.iter().map(|(head, chan, bytes, steps)| KeyRun { head: *head, chan: *chan, bytes, steps }).collect();
+        let (want, sat) = shape.summarise(&runs);
         if ack.extra != sat {
             return Err(format!("{name} chunk {chunk}: the core counted {} saturated elements, the model {sat}", ack.extra));
         }
@@ -149,7 +191,7 @@ fn radar_pass(
         sums.push(want);
     }
     if crossed != 1 {
-        return Err(format!("{name}: {crossed} runs crossed a window end, expected 1"));
+        return Err(format!("{name}: the run across a window end was cut {crossed} times, expected once"));
     }
     println!(
         "NIC SELFTEST radar {name}: 8 summaries of {pos} positions x {nkv} heads x {dh} equal the model, one across a window end; {:.3} ms per summary",
@@ -174,10 +216,13 @@ fn radar_pass(
             ms(ack.value)
         );
     }
+    if !full {
+        return Ok(());
+    }
     // the cost at a full context: every summary present, 16 step rows
     let mut list = Vec::new();
     for g in 0..nkv {
-        list.extend(wire::pieces(arena + (g * head_bytes) as u64, head_bytes as u64, g as u64, dh as u64, elem as u64).unwrap());
+        list.extend(cut(arena + (g * head_bytes) as u64, rows_end + (g * step_bytes) as u64, g)?);
     }
     let t0 = std::time::Instant::now();
     for chunk in 8..fw::MAX_CHUNKS {
@@ -325,8 +370,22 @@ pub fn run() -> Result<(), String> {
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     {
         let mut c = radar.lock().map_err(|_| "radar core lock")?;
-        radar_pass(&dev, &mut c, 2, arena, arena_bytes, sum_addr, qb_addr, &mut rng)?;
-        radar_pass(&dev, &mut c, 1, arena, arena_bytes, sum_addr, qb_addr, &mut rng)?;
+        let room = Room { arena, arena_bytes, sum_addr, qb_addr };
+        let (wide, packed) = (fw::CAP_RADAR_WIDE, fw::CAP_RADAR_PACKED);
+        for (keys, pos, full, needs) in [
+            (Keys::Bf16, 256, true, 0),
+            (Keys::OneByte, 256, true, 0),
+            (Keys::Packed, 256, true, packed),
+            (Keys::Bf16, 2048, false, wide),
+            (Keys::OneByte, 4096, false, wide),
+            (Keys::Packed, 4096, false, wide | packed),
+        ] {
+            if c.caps() & needs != needs {
+                println!("NIC SELFTEST radar: {pos} positions{} skipped (an older image)", if keys == Keys::Packed { " of packed rows" } else { "" });
+                continue;
+            }
+            radar_pass(&dev, &mut c, keys, pos, full, room, &mut rng)?;
+        }
     }
     {
         let mut c = probes.lock().map_err(|_| "probe core lock")?;

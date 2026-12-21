@@ -48,7 +48,7 @@ fn span(addr: u64, bytes: u64) -> Span {
 fn unrequested_and_unsupported_taps_consume_nothing() {
     let m = example(KvK8v4);
     assert!(DirectPlan::new(m.clone(), 4096, 1, None).unwrap().is_none());
-    assert!(super::super::radar_shape(&m, 4096, 1).is_err());
+    assert!(super::super::radar_shape(&m, 4096, 1, fw::CAPS).is_err());
     assert!(DirectPlan::from_selection(m.clone(), 4096, 1, None, None, None, false).is_err());
     let only = DirectPlan::from_selection(m.clone(), 4096, 1, None, None, None, true).unwrap();
     assert!(only.observe);
@@ -67,12 +67,12 @@ fn unrequested_and_unsupported_taps_consume_nothing() {
 fn both_qk_precisions_match_the_live_planes_and_own_separate_lane_caches() {
     for (dtype, elem) in [(KvBf16, 2), (KvFp8, 1)] {
         let m = example(dtype);
-        let radar = super::super::radar_shape(&m, 131072, 2).unwrap();
+        let radar = super::super::radar_shape(&m, 131072, 2, 0).unwrap();
         assert_eq!(
             (radar.unit, radar.chunk_tokens, radar.per_lane),
             (51, 256, 512)
         );
-        assert_eq!(radar_shape(&m).elem, elem as usize);
+        assert_eq!(super::super::core_shape(&m, 256).elem, elem as usize);
         let plan =
             DirectPlan::from_selection(m, 131072, 2, Some(radar), Some(Arc::new(probes())), None, false)
                 .unwrap();

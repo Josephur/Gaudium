@@ -41,6 +41,7 @@ pub(super) fn tap_model(d: &G4Dims) -> TapModel {
         hidden_name: |l| format!("L{l}_out"),
         query_name: |l| format!("L{l}_qb"),
         kcache_name: |l| format!("L{l}_kcache"),
+        kstep_name: None,
     }
 }
 
@@ -238,7 +239,7 @@ mod tests {
             m.check().expect(name);
             assert_eq!(m.default_radar_unit, Some(unit), "{name}: the attention layer nearest four fifths of the depth");
             assert_eq!(kcache_of(&d, unit), format!("L{source}_kcache"), "{name}");
-            match (crate::engine::insight::radar_reads(&m), refusal) {
+            match (crate::engine::insight::radar_reads(&m, 0), refusal) {
                 (Ok(()), None) => {}
                 (Err(e), Some(why)) => assert!(e.ends_with(why), "{name}: {e}"),
                 (got, want) => panic!("{name}: the radar's verdict is {got:?}, expected refusal {want:?}"),

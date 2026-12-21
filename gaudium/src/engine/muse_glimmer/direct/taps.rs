@@ -54,6 +54,7 @@ pub(super) fn model() -> TapModel {
         hidden_name: |l| format!("L{l}_out"),
         query_name: |l| format!("L{l}_q"),
         kcache_name: |l| format!("L{l}_k"),
+        kstep_name: None,
     }
 }
 

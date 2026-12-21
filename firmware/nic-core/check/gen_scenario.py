@@ -29,7 +29,8 @@ O_CONFIG, O_STEP = 80, 81
 MAX_WD_ELEMS, WR_NONE = 0x80000, 0xFFFFFFFF
 FR_START, FR_READ = 50, 52
 FR_SM, FR_RING, FR_READ_MAX, FR_HEAD = 0xF4702000, 128, 31, 4
-ACC_MAX_SHIFT, X_MAX_SHIFT, EXP_PAD = 12, 3, 8
+ACC_MAX_SHIFT, STEP_MAX_SHIFT, X_MAX_SHIFT, EXP_PAD = 12, 5, 3, 8
+MAX_CHUNK_POS, DEF_CHUNK_POS, RC_CHUNK_POS, RC_PACKED = 4096, 1024, 9, 10
 S_CONFIG, S_CTL, S_STEP = 64, 65, 66
 SM_OFF, SM_MANUAL, SM_AUTO = 0, 1, 2
 ALPHA_ONE, ALPHA_LIMIT, HOLD_FOREVER, LANE_ALL = 256, 1024, 0xFFFFFFFF, 0xFFFFFFFF
@@ -82,27 +83,46 @@ def wrap32(v):
 
 
 class Radar:
-    def __init__(self, nkv, dh, elem, cap, kbase, gq, hx, lut):
+    def __init__(self, nkv, dh, elem, cap, kbase, gq, hx, lut, pos=0, packed=False):
+        """`lut`: the table of the one-byte codes' values, or of the places of packed rows' channels."""
         self.nkv, self.dh, self.elem, self.cap, self.kbase, self.gq, self.hx, self.lut = nkv, dh, elem, cap, kbase, gq, hx, lut
+        self.pos, self.packed = pos, packed
+        # a summary of more than 1024 positions is decoded a bit coarser per doubling
+        self.coarse = next(c for c in range(3) if DEF_CHUNK_POS << c >= pos)
         self.row_bytes = nkv * dh + EXP_PAD
         self.exps = {}                          # chunk -> [ex per head]
         self.rows = {}                          # chunk -> [s8 per head*dh]
 
     def value(self, code):
         if self.elem == 2:
-            return dec16(code, self.kbase, ACC_MAX_SHIFT)
-        return self.lut[code], 0
+            return dec16(code, self.kbase + self.coarse, ACC_MAX_SHIFT - self.coarse)
+        return round_shift(self.lut[code], self.coarse, (1 << 20) - 1), 0
+
+    def place(self, ch):
+        """Where channel `ch` of a head stands in a summary: its own number, or its code's byte."""
+        return ch // 256 * 256 + self.lut[ch % 256] if self.packed else ch
 
     def chunk(self, pieces):
-        """pieces: (head, first channel, [codes]) -> (signed bytes of the row, exponents, saturated)."""
+        """pieces: (head, first channel, [codes]), or (head, first byte, [codes], [steps]) of packed rows
+        -> (signed bytes of the row, exponents, saturated)."""
         acc = [0] * (self.nkv * self.dh)
         sat = 0
-        for head, ch, codes in pieces:
+        for head, ch, codes, *steps in pieces:
+            if self.packed:
+                # whole elements code * step; the step of each row the piece touches
+                row = ch // self.dh
+                mult = [dec16(x, self.kbase + self.coarse, STEP_MAX_SHIFT - self.coarse) for x in steps[0]]
+                assert row == 0 and len(mult) == (ch + len(codes) + self.dh - 1) // self.dh
+                sat += sum(s for _, s in mult)
+                for i, c in enumerate(codes):
+                    acc[head * self.dh + (ch + i) % self.dh] += c * mult[(ch + i) // self.dh][0]
+                continue
             for c in codes:
                 v, s = self.value(c)
                 acc[head * self.dh + ch] += v
                 sat += s
                 ch = (ch + 1) % self.dh
+        assert max(abs(a) for a in acc) <= 1 << 30
         row, exps = [], []
         for g in range(self.nkv):
             a = acc[g * self.dh:(g + 1) * self.dh]
@@ -127,7 +147,10 @@ class Radar:
             a = acc[g * self.dh:(g + 1) * self.dh]
             ex = drop_bits(max(abs(v) for v in a), 11)
             qex.append(ex)
-            q12 += [round_shift(v, ex, 2047) for v in a]
+            placed = [0] * self.dh
+            for i, v in enumerate(a):
+                placed[self.place(i)] = round_shift(v, ex, 2047)
+            q12 += placed
         es = [self.exps[c][g] + qex[g] + self.hx[g] for c in range(chunks) if c in self.exps for g in range(self.nkv)]
         gmax = max(es) if es else -0x7FFFFFFF
         res = []
@@ -357,6 +380,7 @@ def boot(role, hs_done=True):
     w("## boot and the start acknowledgement")
     w("boot")
     w("expectblk 0x04 1")                        # interface version
+    w("expectblk 0xe8 3")                        # what it can do beyond the first image of that version
     w("expectblk 0x20 %d" % role)
     w("expectblk 0x74 %d" % (1 if hs_done else 2))
     w("expectmem 0x%08x %d" % (HS_ADDR, 1 if hs_done else 0))
@@ -371,6 +395,7 @@ def boot(role, hs_done=True):
 def radar_config_words(r, sum_lo, sum_bytes):
     p = [0] * (32 + 256)
     p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8] = sum_lo, MSB, sum_bytes, r.nkv, r.dh, r.elem, r.cap, r.kbase, r.gq
+    p[RC_CHUNK_POS], p[RC_PACKED] = r.pos, int(r.packed)
     for g in range(r.nkv):
         p[16 + g] = r.hx[g]
     for i in range(256):
@@ -435,6 +460,118 @@ def radar_pass(rng, elem, sum_lo, k_lo, q_lo, tag):
     return r, q_lo
 
 
+def step_code(rng):
+    """A packed row's step: mostly of ordinary size, now and then zero, tiny, or above the range."""
+    x = rng.choice([0.0, 1e-7, 40.0, float("inf")]) if rng.random() < 0.12 else rng.uniform(0.004, 0.2) * rng.choice([1.0, 1.0, 0.05, 8.0])
+    return bf16(x)
+
+
+def check_summary(r, sum_lo, chunk, row, exps):
+    r.rows[chunk], r.exps[chunk] = row, exps
+    rb = struct.pack("<%db" % len(row), *row) + bytes(exps) + bytes(EXP_PAD - r.nkv)
+    expect_bytes(WIN1 + (sum_lo & 0x0FFFFFFF) + chunk * r.row_bytes, rb)
+
+
+def check_scores(rng, r, q_lo, trows, picks, chunks):
+    """Scores of BF16 query rows against the first `chunks` summaries."""
+    q = [[[bf16(rng.uniform(-9.0, 9.0)) for _ in range(r.dh)] for _ in range(r.gq * trows)] for _ in range(r.nkv)]
+    put_bytes(WIN0 + (q_lo & 0x0FFFFFFF), b"".join(codes_bytes(row, 2) for g in range(r.nkv) for row in q[g]))
+    for rows in picks:
+        params([q_lo, MSB] + rows)
+        res, gmax, sat = r.score(q, trows, rows, chunks)
+        req(R_SCORE, chunks, len(rows), trows, 0, OK, gmax)
+        expect_words(RESULT, res)
+
+
+def radar_long(rng, pos, elem, sum_lo, k_lo, q_lo):
+    """Summaries of more than 1024 positions: the 16 pieces of a chunk read one block of rows again and again."""
+    nkv, dh, cap, gq, pieces = 1, 4, 3, 1, 16
+    lut = [rng.randrange(-(1 << 20) + 1, 1 << 20) for _ in range(256)] if elem == 1 else [0] * 256
+    r = Radar(nkv, dh, elem, cap, 122, gq, [1], lut, pos)
+    tag = "%s, %d positions" % ("bf16" if elem == 2 else "one-byte", pos)
+    w("## radar %s: configuration" % tag)
+    params(radar_config_words(r, sum_lo, cap * r.row_bytes))
+    req(R_CONFIG, 0, 0, 0, 0, OK)
+    each = pos // pieces * dh
+    top = 0x7F7F if elem == 2 else max(range(256), key=lambda i: lut[i])
+    for chunk, codes in ((0, [bf16(rng.uniform(-300.0, 300.0) * rng.choice([1.0, 0.01])) if elem == 2 else rng.randrange(256) for _ in range(each)]),
+                         # every element at the largest value: the sum at its limit, with its sign in channel 1
+                         (1, [top | (0x8000 if elem == 2 and i % dh == 1 else 0) for i in range(each)])):
+        w("## radar %s: chunk %d, %d pieces of one block" % (tag, chunk, pieces))
+        put_bytes(WIN0 + (k_lo & 0x0FFFFFFF), codes_bytes(codes, elem))
+        params([k_lo, MSB, each, 0, 0] * pieces)
+        row, exps, sat = r.chunk([(0, 0, codes)] * pieces)
+        req(R_CHUNK, chunk, pieces, 0, 0, OK, sat)
+        check_summary(r, sum_lo, chunk, row, exps)
+    poke(2, each + pos % pieces * dh + 1)       # one element more than the summary holds
+    req(R_CHUNK, 2, pieces, 0, 0, R_ARG)
+    if elem == 2:
+        check_scores(rng, r, q_lo, 2, ([0], [1, 0]), 3)
+
+
+def radar_packed(rng, dh, pos, rows, chunks, gq, trows, picks, sum_lo, k_lo, s_lo, q_lo):
+    """Keys of packed 8-bit rows: codes in an order of their own, and a step per row at another address."""
+    nkv, cap = 2, 4
+    group = min(dh, 256)
+    places = list(range(group))
+    rng.shuffle(places)
+    r = Radar(nkv, dh, 2, cap, 122, gq, [2, -1], places + [0] * (256 - group), pos, True)
+    tag = "packed, rows of %d, %d positions" % (dh, pos or DEF_CHUNK_POS)
+    w("## radar %s: configuration" % tag)
+    params(radar_config_words(r, sum_lo, cap * r.row_bytes))
+    req(R_CONFIG, 0, 0, 0, 0, OK)
+    w("expectblk 0x24 1")
+    for chunk in chunks:
+        w("## radar %s: chunk %d" % (tag, chunk))
+        pieces, pwords, at, steps_at = [], [], 0, 0
+        for g in range(nkv):
+            codes = [rng.randrange(-127, 128) for _ in range(rows * dh)]
+            if chunk == 1:
+                codes[:3] = [-128, 127, -127]
+            steps = [step_code(rng) for _ in range(rows)]
+            # chunk 2: head 1 in two pieces, the second starting inside a row (whose step both name)
+            cut = [len(codes)] if not (chunk == 2 and g == 1) else [2 * dh + 2, len(codes)]
+            lo = 0
+            for hi_ in cut:
+                part, part_steps = codes[lo:hi_], steps[lo // dh:(hi_ + dh - 1) // dh]
+                put_bytes(WIN0 + (k_lo & 0x0FFFFFFF) + at, bytes(c & 255 for c in part))
+                put_bytes(WIN0 + (s_lo & 0x0FFFFFFF) + steps_at, codes_bytes(part_steps, 2))
+                pieces.append((g, lo % dh, part, part_steps))
+                pwords += [u32(k_lo + at), MSB, len(part), g, lo % dh, u32(s_lo + steps_at), MSB]
+                at += (len(part) + 63) & ~63
+                steps_at += (2 * len(part_steps) + 63) & ~63
+                lo = hi_
+        params(pwords)
+        row, exps, sat = r.chunk(pieces)
+        req(R_CHUNK, chunk, len(pieces), 0, 0, OK, sat)
+        check_summary(r, sum_lo, chunk, row, exps)
+    w("## radar %s: scores of chunks 0..3 (chunk 3 has no summary)" % tag)
+    check_scores(rng, r, q_lo, trows, picks, 4)
+    return r
+
+
+def radar_packed_long(rng, sum_lo, k_lo, s_lo):
+    """One piece of more rows than the core fetches steps for at a time. The rows away from its start, its
+    end and the 2048th are zero (memory no line sets)."""
+    nkv, dh, rows = 1, 4, 2048 + 37
+    r = Radar(nkv, dh, 2, 1, 122, 1, [0], [2, 0, 3, 1] + [0] * 252, 4096, True)
+    w("## radar packed: a piece of %d rows" % rows)
+    params(radar_config_words(r, sum_lo, r.row_bytes))
+    req(R_CONFIG, 0, 0, 0, 0, OK)
+    codes, steps = [0] * (rows * dh), [0] * rows
+    for first, n in ((0, 4), (1200, 2), (2044, 8), (rows - 5, 4)):
+        for i in range(first, first + n):
+            codes[i * dh:(i + 1) * dh] = [rng.randrange(-127, 128) for _ in range(dh)]
+            steps[i] = bf16(rng.uniform(0.004, 1.9))
+        put_bytes(WIN0 + (k_lo & 0x0FFFFFFF) + first * dh, bytes(c & 255 for c in codes[first * dh:(first + n) * dh]))
+        put_bytes(WIN0 + (s_lo & 0x0FFFFFFF) + first * 2, codes_bytes(steps[first:first + n], 2))
+    # from byte 2 of the first row to byte 1 of the last
+    params([k_lo + 2, MSB, len(codes) - 4, 0, 2, s_lo, MSB])
+    row, exps, sat = r.chunk([(0, 2, codes[2:-2], steps)])
+    req(R_CHUNK, 0, 1, 0, 0, OK, sat)
+    check_summary(r, sum_lo, 0, row, exps)
+
+
 def scenario_radar():
     rng = random.Random(20261130)
     w("# radar core (ARC 45): summaries and scores in both element formats, then every refusal.")
@@ -490,6 +627,32 @@ def scenario_radar():
             w("expectblk 0x24 0")
             poke(field, good[field])
     radar_pass(rng, 1, 0x70030000, 0x60060000, 0x60080000, "one-byte")
+    for pos, elem in ((2048, 2), (3000, 2), (4096, 1)):
+        radar_long(rng, pos, elem, 0x70040000, 0x600A0000, 0x600C0000)
+    radar_packed(rng, 8, 0, 5, (0, 2, 1), 2, 3, ([2], [1, 0, 2]), 0x70050000, 0x60100000, 0x60110000, 0x60120000)
+    r = radar_packed(rng, 512, 4096, 2, (1,), 1, 1, ([0],), 0x70050000, 0x60140000, 0x60160000, 0x60170000)
+    w("## refusals of packed keys")
+    for words in ([k_lo, MSB, 512, 0, 0, s, m] for s, m in ((0x60160001, MSB), (0x60160000, 0x10017001), (0x6FFFFFFF, MSB))):
+        params(words)                            # steps at an odd address, outside, across the window's end
+        req(R_CHUNK, 3, 1, 0, 0, R_ARG)
+    params([0x6FFFFF00, MSB, 512, 0, 0, 0x60160000, MSB])
+    req(R_CHUNK, 3, 1, 0, 0, R_ARG)              # codes across the window's end
+    params([0x60140000, MSB, 1024, 0, 0, 0x6FFFFFFE, MSB])
+    req(R_CHUNK, 3, 1, 0, 0, R_ARG)              # two rows, one step left in the window
+    good = radar_config_words(r, 0x70050000, 4 * r.row_bytes)
+    params(good)
+    # packed but not 0 or 1, one-byte queries, rows that end inside a group of places, a place outside, too many positions
+    for field, value in ((RC_PACKED, 2), (5, 1), (4, 260), (32 + 200, 256), (32, -1), (RC_CHUNK_POS, 4097)):
+        poke(field, value)
+        req(R_CONFIG, 0, 0, 0, 0, R_ARG)
+        w("expectblk 0x24 0")
+        poke(field, good[field])
+    req(R_CONFIG, 0, 0, 0, 0, OK)
+    w("## a new configuration forgets the summaries")
+    params([0x60170000, MSB, 0])
+    req(R_SCORE, 1, 1, 1, 0, OK, -0x7FFFFFFF)
+    expect_words(RESULT, [0x80000000])
+    radar_packed_long(rng, 0x70060000, 0x60180000, 0x601A0000)
     w("## stop: both windows back as the runtime left them")
     req(STOP, 0, 0, 0, 0, OK)
     for n in (0x80000160, 0x80000168):

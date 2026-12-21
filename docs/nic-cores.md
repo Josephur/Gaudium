@@ -128,7 +128,8 @@ core, not an answer: the firmware forgets its old configuration before it checks
 configuration was refused does no work for any feature.
 
 Not verified, tested instead: the firmware itself (C, checked by the scenario files under two emulators and by
-`--nic-selftest` on the card), the runtime settings and the JSON patch, the mapping of device blocks, threads.
+`--nic-selftest` on the card), that packed 8-bit keys and chunks of more than 1024 positions are sent only to an
+image that takes them, the runtime settings and the JSON patch, the mapping of device blocks, threads.
 
 ## Limits
 

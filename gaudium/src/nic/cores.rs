@@ -110,6 +110,11 @@ impl CoreLink {
         v::nc_quiet(self.state)
     }
 
+    /// What the image does beyond the first one of its interface version (`fw::CAP_*`).
+    pub fn caps(&self) -> u32 {
+        self.blk(block::CAPS)
+    }
+
     /// Elements that hit a fixed-point limit since the core's last configuration.
     pub fn saturated(&self) -> u32 {
         self.blk(block::SATURATED)

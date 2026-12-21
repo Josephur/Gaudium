@@ -68,6 +68,7 @@ pub fn tap_model(spec: &ModelSpec) -> Result<TapModel, String> {
         hidden_name: |l| format!("L{l}_out"),
         query_name: |l| format!("L{l}_qb"),
         kcache_name: |l| format!("L{l}_kcache"),
+        kstep_name: None,
     })
 }
 
