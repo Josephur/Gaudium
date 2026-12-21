@@ -85,6 +85,25 @@ struct Link {
     write: BufWriter<UnixStream>,
 }
 
+impl direct_owner::OwnerLink for Link {
+    fn put_flag(&mut self, on: bool) -> io::Result<()> {
+        self.tag(on as u8)
+    }
+    fn put_path(&mut self, p: &Path) -> io::Result<()> {
+        self.send_path(p)
+    }
+    fn get_flag(&mut self) -> io::Result<bool> {
+        match self.code()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(bad("invalid worker flag")),
+        }
+    }
+    fn get_path(&mut self) -> io::Result<PathBuf> {
+        self.recv_text().map(PathBuf::from)
+    }
+}
+
 impl Link {
     fn new(socket: UnixStream) -> io::Result<Self> {
         Ok(Self {
@@ -549,7 +568,7 @@ pub(crate) fn start_with_grant(
             Some(dir) => proxy.link.send_path(dir)?,
             None => proxy.link.send_text("")?,
         }
-        send_precision(&mut proxy.link, cfg, spec.fp8_weights)?;
+        direct_owner::send_weight_files(&mut proxy.link, cfg, spec.fp8_weights)?;
         proxy.link.flush()?;
         match proxy.link.code()? {
             READY => {
@@ -1106,29 +1125,6 @@ pub fn serve_worker() -> Reply<()> {
     serve(&mut link)
 }
 
-/// The open frame's weight precision: the FP8 activation table's path (resolved by the parent, whose
-/// environment and settings the child does not see), empty for BF16 weights.
-// TODO(rusty-bends-overhaul): the child loads exactly the precision the parent planned HBM for.
-fn send_precision(link: &mut Link, cfg: &EngineConfig, fp8: bool) -> io::Result<()> {
-    if fp8 {
-        link.send_path(&crate::engine::fp8_pack::act_path_of(cfg))
-    } else {
-        link.send_text("")
-    }
-}
-
-fn recv_precision(link: &mut Link, cfg: &mut EngineConfig) -> io::Result<()> {
-    use crate::engine::fp8_graph::WeightPrecision;
-    let act = link.recv_text()?;
-    cfg.precision = if act.is_empty() {
-        WeightPrecision::Bf16
-    } else {
-        cfg.fp8_act = Some(PathBuf::from(act));
-        WeightPrecision::Fp8
-    };
-    Ok(())
-}
-
 fn serve(link: &mut Link) -> Reply<()> {
     let parent =
         direct_owner::parent(link.code().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
@@ -1146,7 +1142,7 @@ fn serve(link: &mut Link) -> Reply<()> {
             .ok_or_else(|| bad("unknown Muse Glimmer Direct block verifier"))?;
         let draft_dir = link.recv_text()?;
         let mut cfg = EngineConfig::new(model_dir, kernels_dir);
-        recv_precision(link, &mut cfg)?;
+        direct_owner::recv_weight_files(link, &mut cfg)?;
         cfg.max_ctx = max_ctx;
         cfg.lanes = lanes;
         cfg.vision_max_patches = patches;
@@ -1621,16 +1617,20 @@ mod tests {
         let (mut w, mut r) = pair();
         let mut cfg = EngineConfig::new(PathBuf::from("model"), PathBuf::from("kernels"));
         cfg.fp8_act = Some(PathBuf::from("elsewhere/scales.txt"));
-        send_precision(&mut w, &cfg, true).unwrap();
-        send_precision(&mut w, &cfg, false).unwrap();
+        cfg.fp8_cache = Some(PathBuf::from("codes"));
+        cfg.no_cache = true;
+        direct_owner::send_weight_files(&mut w, &cfg, true).unwrap();
+        let plain = EngineConfig::new(PathBuf::from("model"), PathBuf::from("kernels"));
+        direct_owner::send_weight_files(&mut w, &plain, false).unwrap();
         w.flush().unwrap();
         let child = || EngineConfig::new(PathBuf::from("model"), PathBuf::from("kernels"));
         let mut got = child();
-        recv_precision(&mut r, &mut got).unwrap();
+        direct_owner::recv_weight_files(&mut r, &mut got).unwrap();
         assert!(matches!(got.precision, WeightPrecision::Fp8));
-        assert_eq!(got.fp8_act, cfg.fp8_act);
+        assert_eq!((&got.fp8_act, &got.fp8_cache), (&cfg.fp8_act, &cfg.fp8_cache));
+        assert!(got.no_cache && got.cache_dir.is_none());
         let mut got = child();
-        recv_precision(&mut r, &mut got).unwrap();
+        direct_owner::recv_weight_files(&mut r, &mut got).unwrap();
         assert!(matches!(got.precision, WeightPrecision::Bf16) && got.fp8_act.is_none());
     }
 

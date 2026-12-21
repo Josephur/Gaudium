@@ -16,7 +16,9 @@ use super::{
 };
 use crate::{
     engine::{
-        fp8_graph::WeightPrecision, lm_head::LmHeadPrecision, qwen3::spec::SpecMethod,
+        fp8_graph::{ActCalibrator, WeightPrecision},
+        lm_head::LmHeadPrecision,
+        qwen3::{samp_rt::dev_params, spec::SpecMethod, ForkRecord},
         EngineConfig, GenEngine, GenParams, GenReport,
     },
     model_spec::{ModelFamily, ModelSpec},
@@ -117,10 +119,10 @@ struct Load {
     vision: bool,
     parent: Option<u32>,
     teardown: Teardown,
-    /// FP8 dense weights: the activation-scale table they are cast with.
-    fp8_act: Option<super::runtime::ActTable>,
+    /// FP8 dense weights: the activation-scale table they are cast with and their cache.
+    fp8: Option<super::runtime::Fp8Files>,
     /// FP8 calibration load: the running activation statistics.
-    calib: Option<Arc<Mutex<super::fp8w::Calibration>>>,
+    calib: Option<Arc<Mutex<ActCalibrator>>>,
 }
 
 // None answers a seed request with a one-row step. A failed or
@@ -229,7 +231,7 @@ pub(super) struct Engine {
     tx: Option<SyncSender<Request>>,
     owner: Option<JoinHandle<Reply<()>>>,
     teardown: Teardown,
-    calib: Option<Arc<Mutex<super::fp8w::Calibration>>>,
+    calib: Option<Arc<Mutex<ActCalibrator>>>,
 }
 
 fn record_failure(teardown: &Teardown, why: &str) {
@@ -290,13 +292,10 @@ pub fn descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
         );
     }
     // TODO(rusty-bends-overhaul): FP8 dense weights only on the 1-lane owner, never with calibration.
-    let fp8 = match cfg.precision {
-        WeightPrecision::Auto | WeightPrecision::Bf16 => false,
-        WeightPrecision::Fp8 => true,
-        WeightPrecision::HybridMoeFp8 => {
-            return Err("--precision hybrid-moe-fp8 is for mixture-of-experts models; Direct Muse Glimmer takes bf16 or fp8".into());
-        }
-    };
+    // (the family check below refuses an FP8 checkpoint, so `auto` is BF16)
+    let fp8 = cfg.precision.dense_fp8(false).ok_or(
+        "--precision hybrid-moe-fp8 is for mixture-of-experts models; Direct Muse Glimmer takes bf16 or fp8",
+    )?;
     if fp8 && cfg.lanes > 1 {
         return Err("Direct Muse Glimmer FP8 weights run on the 1-lane owner (lanes are BF16 only)".into());
     }
@@ -495,7 +494,8 @@ fn calibrate_request(
     resident: &mut ResidentModel,
     req: &Request,
     embeds: &EmbedRows,
-    cal: &Mutex<super::fp8w::Calibration>,
+    spec: &ModelSpec,
+    cal: &Mutex<ActCalibrator>,
     live: &crate::live_report::LiveReporter,
 ) -> Reply<GenReport> {
     let prompt = &req.prompt;
@@ -518,7 +518,7 @@ fn calibrate_request(
             }
         }
         resident
-            .block_pass_calibrate(&tokens, pos as u32, n, &chunk_embeds, &mut acc)
+            .block_pass_calibrate(&tokens, pos as u32, n, &chunk_embeds, spec, &mut acc)
             .map_err(|e| format!("Muse Glimmer FP8 calibration at {pos}: {e}"))?;
         pos += n;
     }
@@ -527,20 +527,6 @@ fn calibrate_request(
     report.ttft_ms = t0.elapsed().as_secs_f64() * 1e3;
     report.stopped_by_cancel = pos < prompt.len();
     Ok(report)
-}
-
-/// Negative log-likelihood of `token` under the softmax of `logits` (f64), and the arg-max.
-fn forced_nll(logits: &[f32], token: usize) -> (f64, usize) {
-    let mut best = 0usize;
-    let mut m = f64::NEG_INFINITY;
-    for (i, &x) in logits.iter().enumerate() {
-        if f64::from(x) > m {
-            m = f64::from(x);
-            best = i;
-        }
-    }
-    let sum: f64 = logits.iter().map(|&x| (f64::from(x) - m).exp()).sum();
-    (m + sum.ln() - f64::from(logits[token]), best)
 }
 
 /// One request on the plain `K = 0` loop. An error is a device failure.
@@ -566,6 +552,7 @@ fn serve_k0(
     let mut launches = 0u64;
     let (mut teacher_nll_sum, mut teacher_nll_count) = (0f64, 0u64);
     let mut forks = Vec::new();
+    let greedy = dev_params(&GenParams::default(), VOCAB as u64);
 
     for step in 0..req.max_new {
         if req.stop.load(Ordering::Relaxed) {
@@ -575,20 +562,14 @@ fn serve_k0(
         let next_tok = if let Some(forced) = req.force_tokens.as_ref().and_then(|v| v.get(step)) {
             // A greedy teacher-forced run scores the forced token under the model's own readout.
             if !req.pick.sampled() && (*forced as usize) < VOCAB {
-                let logits = resident
-                    .read_logits_f32()
+                let row = resident
+                    .read_logits_u16()
                     .map_err(|e| format!("teacher-forced readout step {step}: {e}"))?;
-                let (nll, best) = forced_nll(&logits, *forced as usize);
-                teacher_nll_sum += nll;
+                teacher_nll_sum -= crate::logprobs::row_logprobs_u16(&row, &greedy, *forced, 0).logprob;
                 teacher_nll_count += 1;
-                if best != *forced as usize {
-                    forks.push(crate::engine::qwen3::ForkRecord {
-                        pos: step,
-                        engine_token: best as i32,
-                        forced_token: *forced,
-                        engine_logit: logits[best],
-                        forced_logit: logits[*forced as usize],
-                    });
+                let best = super::runtime::argmax_bf16(row.iter().copied()) as i32;
+                if best != *forced {
+                    forks.push(ForkRecord::of(step, best, *forced, &row)?);
                 }
             }
             *forced as u32
@@ -784,7 +765,7 @@ fn owner_loop(load: Load, init: SyncSender<[u64; 5]>, rx: mpsc::Receiver<Request
         &load.spec,
         load.mode.has_block() || load.calib.is_some(),
         load.mode.has_drafter(),
-        load.fp8_act.as_ref(),
+        load.fp8.as_ref(),
         &live,
     )
     .map_err(|e| format!("Muse Glimmer Direct load: {e}"))?;
@@ -820,7 +801,7 @@ fn owner_loop(load: Load, init: SyncSender<[u64; 5]>, rx: mpsc::Receiver<Request
 
     // Publish the same totals that the proxy admitted before opening.
     let mem_report = layout_report(&resident.layout);
-    if !mem_report.matches_plan(serving_bytes_mode(load.mode.has_drafter(), load.fp8_act.is_some())) {
+    if !mem_report.matches_plan(serving_bytes_mode(load.mode.has_drafter(), load.fp8.is_some())) {
         resident.close().map_err(|e| e.to_string())?;
         return Err("resident Muse Glimmer memory plan changed during loading".into());
     }
@@ -854,7 +835,7 @@ fn owner_loop(load: Load, init: SyncSender<[u64; 5]>, rx: mpsc::Receiver<Request
             continue;
         }
         if let Some(cal) = &load.calib {
-            let served = calibrate_request(&mut resident, &req, &embeds, cal, &live);
+            let served = calibrate_request(&mut resident, &req, &embeds, &load.spec, cal, &live);
             live.end_request_with(if served.is_ok() { "done" } else { "error" });
             match served {
                 Ok(report) => {
@@ -903,7 +884,7 @@ fn owner_loop(load: Load, init: SyncSender<[u64; 5]>, rx: mpsc::Receiver<Request
         };
         match served {
             Ok(mut report) => {
-                if load.fp8_act.is_some() {
+                if load.fp8.is_some() {
                     report.method = report.method.replace("BF16", "FP8-dense");
                 }
                 live.end_request_with(if report.stopped_by_cancel {
@@ -1006,7 +987,7 @@ pub(super) fn load_owner(cfg: &EngineConfig, h6: &Path, parent: Option<u32>) -> 
     let kernels_dir = default_kernels_dir();
     let teardown = cfg.teardown_err.clone().unwrap_or_default();
     // A missing or foreign activation table fails here, before the card is opened.
-    let fp8_act = if spec.fp8_weights {
+    let fp8 = if spec.fp8_weights {
         let path = crate::engine::fp8_pack::act_path_of(cfg);
         let act = crate::engine::fp8_pack::load_act_table(&path, &spec).map_err(|e| {
             format!("{e} (Direct Muse Glimmer: `gaudium --fp8-calibrate --model <dir> --prompt-file <f> --mg-direct <h6>`)")
@@ -1018,13 +999,16 @@ pub(super) fn load_owner(cfg: &EngineConfig, h6: &Path, parent: Option<u32>) -> 
                 path.display()
             );
         }
-        Some(act)
+        Some(super::runtime::Fp8Files {
+            act,
+            cache: crate::engine::fp8_pack::cache_dir_of(cfg),
+        })
     } else {
         None
     };
     let calib = cfg
         .fp8_calibrate
-        .then(|| Arc::new(Mutex::new(super::fp8w::Calibration::new(N_LAYERS))));
+        .then(|| Arc::new(Mutex::new(ActCalibrator::new())));
     let load = Load {
         model_dir: cfg.model_dir.clone(),
         kernels_dir,
@@ -1035,7 +1019,7 @@ pub(super) fn load_owner(cfg: &EngineConfig, h6: &Path, parent: Option<u32>) -> 
         vision: cfg.vision_max_patches > 0,
         parent,
         teardown: teardown.clone(),
-        fp8_act,
+        fp8,
         calib: calib.clone(),
     };
     crate::signals::register_direct()?;
@@ -1463,16 +1447,6 @@ mod tests {
         c.precision = WeightPrecision::Fp8;
         let fp8 = serving_bytes_for(&c).unwrap();
         assert!(fp8 + (23 << 30) < plain, "{fp8} vs {plain}");
-    }
-
-    #[test]
-    fn forced_nll_is_the_log_softmax_loss() {
-        let (nll, best) = forced_nll(&[0.0, 1.0, 0.0], 1);
-        assert_eq!(best, 1);
-        let want = -(1f64.exp() / (2.0 + 1f64.exp())).ln();
-        assert!((nll - want).abs() < 1e-12);
-        let (nll0, _) = forced_nll(&[2.0, 2.0], 0);
-        assert!((nll0 - 2f64.ln()).abs() < 1e-12);
     }
 
     #[test]

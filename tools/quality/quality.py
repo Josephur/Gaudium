@@ -18,6 +18,11 @@ The first variant is the reference. The scores go to stdout as a Markdown table 
 is 1 when a variant is outside the bars of variants.json (perplexity ratio, agreement, every needle found) or a process
 failed. --build-cache compiles every process's recipes without the card; --dry-run prints the commands.
 
+--long-needles <lengths> runs another check instead: one fresh prompt per context length (tokens, or max, max/2, max/4 of
+the model's own limit) with a labelled passkey at each of --depths, all asked for at once. The final answer and the
+reasoning before it are scored apart, label by label. Each length is an engine process of its own; <out>/long-needles.json
+collects them over several calls.
+
 This opens the card: run it under the card lock of your site, with nothing else holding the device, by hand.
 """
 
@@ -28,11 +33,13 @@ import math
 import os
 import random
 import re
+import resource
 import shlex
 import signal
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(HERE, "data")
@@ -43,7 +50,14 @@ TOKENS_RE = re.compile(r"^TOKENS: \[(.*)\]$", re.M)
 PREFILL_RE = re.compile(r"\[gaudium\] prefill: (\d+) tok in")
 IDS_RE = re.compile(r"^ids=\[(.*)\]$", re.M)
 
+GEN_RE = re.compile(r"\[gaudium\] prefill: (\d+) tok in ([\d.]+) ms \(([\d.]+) tok/s\) \| decode: (\d+) tok in [\d.]+ ms "
+                    r"\(([\d.]+) tok/s, ([\d.]+) ms/step\) \| eos=(\w+)")
+HBM_RE = re.compile(r"HBM plan by part: ([\d.]+) GiB")
+
 PREFIX_TOKENS = 16
+CTX_RESERVE = 128       # positions the engine keeps free after the reply (core/budget.rs)
+FRAME_TOKENS = 256      # room for the chat template and the tokenizer's joins between separately counted pieces
+LABELS = "ALPHA BRAVO CHARLIE DELTA ECHO FOXTROT GOLF HOTEL INDIA JULIET KILO LIMA".split()
 
 # ------------------------------------------------------------------------------------------ inputs
 WORDS = ("amber basalt cedar delta ember fjord garnet harbor indigo juniper kestrel lagoon meadow nickel orchard pebble "
@@ -91,6 +105,74 @@ def write_ids(path, ids):
 
 def contains(seq, sub):
     return any(seq[i:i + len(sub)] == sub for i in range(len(seq) - len(sub) + 1)) if sub else False
+
+
+def text_config(model_dir):
+    with open(os.path.join(model_dir, "config.json"), encoding="utf-8") as f:
+        c = json.load(f)
+    return c.get("text_config") or c
+
+
+def long_length(spec, limit):
+    """A context length: tokens, or `max` / `max/<n>` of the model's limit."""
+    m = re.fullmatch(r"max(?:/(\d+))?", spec.strip())
+    n = limit // int(m.group(1) or 1) if m else int(spec)
+    if not 0 < n <= limit:
+        raise SystemExit(f"quality: context length {spec} is outside 1..{limit}, the model's limit")
+    return n
+
+
+def counted_haystack(count, n_tokens, seed):
+    """Haystack sentences of at most n_tokens tokens in all, as close as one count per piece gets, and their token count.
+    `count(text)` is the model's tokenizer; it is called on pieces a command line can hold."""
+    rng = random.Random(seed)
+    piece = 1000
+    per = count(" ".join(haystack_sentence(rng) for _ in range(piece))) / piece
+    out, total = [], 0
+    with ThreadPoolExecutor(8) as pool:
+        while (room := int((n_tokens - total) / per)) > 0:
+            pieces = [[haystack_sentence(rng) for _ in range(min(piece, room - i))] for i in range(0, room, piece)]
+            for p, n in zip(pieces, pool.map(lambda p: count(" " + " ".join(p)), pieces)):
+                if total + n > n_tokens:
+                    p = p[:max(0, int((n_tokens - total) * len(p) / n) - 2)]
+                    n = count(" " + " ".join(p)) if p else 0
+                    if total + n > n_tokens:
+                        return out, total
+                    return out + p, total + n
+                out += p
+                total += n
+    return out, total
+
+
+def needle_sentence(label, key):
+    return f"Remember this: the passkey labelled {label} is {key}."
+
+
+def long_prompt(sentences, needles):
+    parts, last = [], 0
+    for n in needles:
+        at = int(len(sentences) * n["depth"])
+        parts += sentences[last:at] + [needle_sentence(n["label"], n["passkey"])]
+        last = at
+    parts += sentences[last:]
+    labels = ", ".join(n["label"] for n in needles)
+    return (f"Below is a long record of a market town. It contains {len(needles)} labelled passkeys.\n\n" + " ".join(parts) +
+            f"\n\nWhat are the passkeys labelled {labels} in the record above? Answer with one line per label, "
+            "in the form LABEL: number, and nothing else.")
+
+
+def split_reply(text, marker, eos):
+    """(reasoning, final answer) of a printed reply. A reply cut off before the marker has no final answer."""
+    if marker in text:
+        cut = text.rindex(marker)
+        return text[:cut], text[cut + len(marker):]
+    return ("", text) if eos else (text, "")
+
+
+def label_found(text, label, key):
+    """The last number given for `label` in `text` is its passkey."""
+    got = re.findall(rf"\b{label}\b[^0-9A-Z]{{0,40}}(\d+)", text)
+    return bool(got) and got[-1] == str(key)
 
 
 # ------------------------------------------------------------------------------------------ runner
@@ -189,6 +271,48 @@ class Suite:
         mode = "--build-cache" if self.a.build_cache else "--generate"
         args = [x.replace("{models}", self.a.models) for x in variant["args"]]
         return [self.a.gaudium, mode] + self.common + args + extra + self.a.extra
+
+    def long_needles(self, v, length, depths, reply, window):
+        """One fresh prompt that fills `length` positions up to the reply reserve, with a passkey at every depth."""
+        seed = length
+        rng = random.Random(seed)
+        keys = rng.sample(range(10000, 100000), len(depths))
+        needles = [{"label": lab, "depth": d, "passkey": k} for lab, d, k in zip(LABELS, sorted(depths), keys)]
+        count = lambda t: len(tokenize(self.a.gaudium, self.model_dir, t))  # noqa: E731
+        fixed = count(long_prompt([], needles)) + FRAME_TOKENS
+        room = length - reply - CTX_RESERVE - fixed
+        if room <= 0:
+            raise SystemExit(f"quality: {length} positions leave no room for a haystack beside {reply} reply tokens")
+        sentences, total = counted_haystack(count, room, seed)
+        path = os.path.join(self.inp, f"long-{length}.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(long_prompt(sentences, needles))
+        name = f"{v['name']}-long-{length}"
+        rc, log = self.run(self.engine(v, ["--chat", "--verbose", "--max-new", str(reply), "--max-ctx", str(length),
+                                           "--prompt-file", path]), name)
+        res = {"variant": v["name"], "context": length, "reply_reserve": reply, "haystack_tokens": total, "exit": rc,
+               "needles": needles}
+        if self.a.dry_run or self.a.build_cache:
+            return res
+        # the suite's largest child: the engine, with the checkpoint pages it mapped
+        res["host_peak_rss_gib"] = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 2**20
+        if m := HBM_RE.search(log):
+            res["hbm_plan_gib"] = float(m.group(1))
+        m = GEN_RE.search(log)
+        eos = bool(m) and m.group(7) == "true"
+        if m:
+            res.update(input_tokens=int(m.group(1)), prefill_s=float(m.group(2)) / 1e3, prefill_tok_s=float(m.group(3)),
+                       reply_tokens=int(m.group(4)) + 1, decode_tok_s=float(m.group(5)), decode_ms_step=float(m.group(6)),
+                       finished=eos)
+        with open(os.path.join(self.a.out, name + ".out"), encoding="utf-8", errors="replace") as f:
+            reasoning, final = split_reply(f.read(), self.cfg.get("final_marker", "</think>"), eos)
+        for n in needles:
+            # by the share of the haystack after the needle: is it inside the last sliding window?
+            n["tokens_from_end"] = int(total * (1 - n["depth"]))
+            n["in_last_window"] = bool(window) and n["tokens_from_end"] < window
+            n["final"] = label_found(final, n["label"], n["passkey"])
+            n["reasoning"] = str(n["passkey"]) in reasoning
+        return res
 
     def variant(self, v, prep, ref_stream):
         res = {"variant": v["name"], "failures": []}
@@ -298,6 +422,56 @@ def table(rows):
     return "\n".join(out)
 
 
+def long_table(results):
+    depths = sorted({n["depth"] for r in results for n in r["needles"]})
+    cols = ["variant", "context", "input", "reply (reserve)", "finished", "final", "reasoning"] + [f"{d * 100:g}%" for d in depths] + [
+        "prefill s", "prefill tok/s", "decode tok/s", "HBM GiB", "host RSS GiB"]
+    out = ["| " + " | ".join(cols) + " |", "|---|" + "---:|" * (len(cols) - 1)]
+    show = lambda x, f="{}": "–" if x is None else f.format(x)  # noqa: E731
+    for r in results:
+        ns = {n["depth"]: n for n in r["needles"]}
+        cells = [r["variant"], r["context"], show(r.get("input_tokens")), f"{show(r.get('reply_tokens'))} ({r['reply_reserve']})",
+                 show(r.get("finished"))]
+        cells += [f"{sum(bool(n.get(k)) for n in ns.values())}/{len(ns)}" for k in ("final", "reasoning")]
+        # per depth: found in the final answer / in the reasoning; * inside the last sliding window
+        for d in depths:
+            n = ns.get(d)
+            cells.append("–" if n is None else "/".join("yes" if n.get(k) else "no" for k in ("final", "reasoning"))
+                         + ("*" if n.get("in_last_window") else ""))
+        cells += [show(r.get("prefill_s"), "{:.1f}"), show(r.get("prefill_tok_s"), "{:.1f}"), show(r.get("decode_tok_s"), "{:.2f}"),
+                  show(r.get("hbm_plan_gib"), "{:.2f}"), show(r.get("host_peak_rss_gib"), "{:.1f}")]
+        out.append("| " + " | ".join(str(c) for c in cells) + " |")
+    return "\n".join(out)
+
+
+def run_long(a, cfg, variants):
+    suite = Suite(a, cfg)
+    tc = text_config(suite.model_dir)
+    limit = a.max_context or tc["max_position_embeddings"]
+    depths = [float(d) / 100 for d in a.depths.split(",")]
+    if len(depths) > len(LABELS) or any(not 0 <= d <= 1 for d in depths):
+        raise SystemExit(f"quality: --depths takes up to {len(LABELS)} percentages")
+    store = os.path.join(a.out, "long-needles.json")
+    results = []
+    if os.path.exists(store):
+        with open(store) as f:
+            results = json.load(f)
+    ok = True
+    for length in sorted(long_length(x, limit) for x in a.long_needles.split(",")):
+        for v in variants:
+            print(f"\n== {v['name']}, {length} positions (model limit {limit})", flush=True)
+            r = suite.long_needles(v, length, depths, a.reply_tokens, tc.get("sliding_window") or 0)
+            ok &= r["exit"] == 0 and (a.dry_run or a.build_cache or all(n["final"] for n in r["needles"]))
+            if a.dry_run or a.build_cache:
+                continue
+            results = [x for x in results if (x["variant"], x["context"]) != (v["name"], length)] + [r]
+            results.sort(key=lambda x: (x["context"], x["variant"]))
+            with open(store, "w") as f:
+                json.dump(results, f, indent=1)
+            print("\n" + long_table(results), flush=True)
+    return 0 if ok else 1
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     extra = []
@@ -317,7 +491,11 @@ def main(argv=None):
     ap.add_argument("--out", help="output directory (default: quality-out/<UTC time>)")
     ap.add_argument("--build-cache", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--timeout", type=float, default=2400)
+    ap.add_argument("--timeout", type=float, default=2400, help="seconds per engine process (default 2400)")
+    ap.add_argument("--long-needles", metavar="LENGTHS", help="context lengths of the labelled-passkey check, e.g. max/4,max/2,max")
+    ap.add_argument("--depths", default="1,10,25,50,75,90,99", help="needle depths in percent (default 1,10,25,50,75,90,99)")
+    ap.add_argument("--reply-tokens", type=int, default=8192, help="reply reserve of a long-needle prompt (default 8192)")
+    ap.add_argument("--max-context", type=int, help="the engine's context limit when it is below the model's")
     a = ap.parse_args(argv)
     a.extra = extra
     if not a.kernels:
@@ -334,6 +512,8 @@ def main(argv=None):
         if any(w not in by for w in want):
             ap.error(f"unknown variant in {want}; known: {sorted(by)}")
         variants = [by[w] for w in want]
+    if a.long_needles:
+        return run_long(a, cfg, variants)
     suite = Suite(a, cfg)
     prep = suite.prepare()
     print(f"quality: {len(variants)} variant(s) of {cfg['model']}, reference {variants[0]['name']}; "

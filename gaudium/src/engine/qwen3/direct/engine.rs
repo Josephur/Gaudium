@@ -9,7 +9,7 @@ use super::{
 use crate::{
     engine::mem_report::MemReport,
     engine::{
-        fp8_graph::WeightPrecision, lm_head::LmHeadPrecision, EngineConfig, GenEngine, GenParams,
+        lm_head::LmHeadPrecision, EngineConfig, GenEngine, GenParams,
         GenReport,
     },
     live_report::{LiveReporter, ProfileHandle},
@@ -229,12 +229,10 @@ fn target(cfg: &EngineConfig, what: &str) -> Reply<ModelSpec> {
 }
 
 pub(crate) fn qualify(mut model: ModelSpec, cfg: &EngineConfig, what: &str) -> Reply<ModelSpec> {
-    let fp8 = match cfg.precision {
-        WeightPrecision::Auto => model.fp8_quantized,
-        WeightPrecision::Bf16 => false,
-        WeightPrecision::Fp8 => true,
-        _ => return Err(format!("Direct {what} supports BF16 and FP8 weights")),
-    };
+    let fp8 = cfg
+        .precision
+        .dense_fp8(model.fp8_quantized)
+        .ok_or_else(|| format!("Direct {what} supports BF16 and FP8 weights"))?;
     if !matches!(model.family, ModelFamily::Qwen35Dense)
         || (
             model.hidden,

@@ -43,7 +43,7 @@ pub(super) struct LayerSpans {
     pub(super) mlp_gate: Span,
     pub(super) mlp_up: Span,
     pub(super) mlp_down: Span,
-    /// `[64] f32` static FP8 scale table (`catalog::sidx`); unused with BF16 weights.
+    /// `[64] f32` static FP8 scale table (`fp8_onescale::sidx`); unused with BF16 weights.
     pub(super) scale: Span,
     /// SWA layers: `[128, SWA_RING, 2]` BF16.
     /// Full layers: `k_cache` = `[128, 16384, 2, 64]` BF16, `v_cache` = `[128, 8192, 2, 128]` BF16.

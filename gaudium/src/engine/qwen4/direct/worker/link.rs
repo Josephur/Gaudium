@@ -42,6 +42,21 @@ pub(super) struct Link {
     write: BufWriter<UnixStream>,
 }
 
+impl crate::engine::direct_owner::OwnerLink for Link {
+    fn put_flag(&mut self, on: bool) -> io::Result<()> {
+        self.tag(on as u8)
+    }
+    fn put_path(&mut self, p: &Path) -> io::Result<()> {
+        self.path(p)
+    }
+    fn get_flag(&mut self) -> io::Result<bool> {
+        self.flag()
+    }
+    fn get_path(&mut self) -> io::Result<PathBuf> {
+        self.recv_path()
+    }
+}
+
 impl Link {
     pub(super) fn new(socket: UnixStream) -> io::Result<Self> {
         socket.peer_addr()?;

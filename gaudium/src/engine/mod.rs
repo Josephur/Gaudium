@@ -11,6 +11,8 @@ mod direct_owner;
 mod direct_sampling;
 pub mod embed;
 pub mod fp8_graph;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod fp8_onescale;
 pub mod fp8_pack;
 pub mod gemma4;
 pub mod gemma4_fp8;

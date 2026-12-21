@@ -5,7 +5,6 @@ use crate::{
         qwen3::{samp_rt, ForkRecord},
         GenParams, GenReport,
     },
-    fp8::bf16_to_f32,
     grammar::constraint::Constraint,
     logprobs::{row_logprobs_u16, TokenLogprob},
     sampler::{sample_row, DevSampleParams},
@@ -69,19 +68,7 @@ impl<'a> Readout<'a> {
             .copied()
             .unwrap_or(predicted);
         if predicted != token {
-            let logit = |id: i32| {
-                row.get(id as usize)
-                    .copied()
-                    .map(bf16_to_f32)
-                    .ok_or("invalid forced or predicted ID")
-            };
-            report.forks.push(ForkRecord {
-                pos: index,
-                engine_token: predicted,
-                forced_token: token,
-                engine_logit: logit(predicted)?,
-                forced_logit: logit(token)?,
-            });
+            report.forks.push(ForkRecord::of(index, predicted, token, row)?);
         }
         if p.host_picked() {
             self.history.commit(&p.penalties, token)?;

@@ -40,7 +40,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 
 use crate::engine::fp8_graph::{
-    site_of_cast_scale, split_layer_name, WeightPrecision, FP8_MATRIX_SUFFIXES,
+    site_of_cast_scale, split_layer_name, FP8_MATRIX_SUFFIXES,
 };
 use crate::engine::qwen3::Qwen3Config;
 use crate::fp8::{
@@ -264,6 +264,19 @@ pub struct ExtPacker<'a> {
 
 /// The four GEMM input sites of a decoder layer.
 pub const LAYER_SITES: [&str; 4] = ["h", "core", "h2", "m"];
+
+/// The activation cast exponents of layer `l` ([`LAYER_SITES`] order).
+pub(crate) fn layer_act(act: &BTreeMap<String, ActScale>, l: usize) -> Result<[i32; 4], String> {
+    let mut k = [0; 4];
+    for (slot, s) in k.iter_mut().zip(LAYER_SITES) {
+        let site = format!("L{l}_{s}");
+        *slot = act
+            .get(&site)
+            .ok_or_else(|| format!("activation-scale table has no site {site}"))?
+            .k;
+    }
+    Ok(k)
+}
 
 /// Loads a calibration table and checks that it is this model's: exactly the sites
 /// `L<l>_{h, core, h2, m}` of its layers must be present.
@@ -1516,17 +1529,15 @@ pub(crate) fn resolve_precision(
     spec: &mut ModelSpec,
 ) -> Result<BTreeMap<String, ActScale>, String> {
     // TODO(rusty-bends-overhaul): lift hybrid-moe-fp8 family admission into a verified precision policy
-    let fp8 = match cfg.precision {
-        WeightPrecision::Auto => spec.fp8_quantized && !cfg.fp8_calibrate,
-        WeightPrecision::Bf16 => false,
-        WeightPrecision::Fp8 => true,
-        WeightPrecision::HybridMoeFp8 => {
-            return Err(format!(
+    let fp8 = cfg
+        .precision
+        .dense_fp8(spec.fp8_quantized && !cfg.fp8_calibrate)
+        .ok_or_else(|| {
+            format!(
                 "--precision hybrid-moe-fp8 is currently only wired for Qwen4-MoE (not {:?}); use auto, bf16, or fp8",
                 spec.family
-            ));
-        }
-    };
+            )
+        })?;
     if fp8 && cfg.fp8_calibrate {
         return Err(
             "an FP8 calibration pass measures the BF16 graphs: run it with precision bf16 or auto"
@@ -2405,7 +2416,7 @@ mod tests {
     fn resolve_precision_refuses_hybrid_moe_fp8_on_all_unwired_families() {
         use crate::model_spec::ModelFamily;
         let mut cfg = Qwen3Config::new(PathBuf::new(), PathBuf::new());
-        cfg.precision = WeightPrecision::HybridMoeFp8;
+        cfg.precision = crate::engine::fp8_graph::WeightPrecision::HybridMoeFp8;
         for family in [
             ModelFamily::Qwen3,
             ModelFamily::Qwen3Moe,

@@ -1,4 +1,5 @@
 //! SHA-384-pinned TPC-C kernel catalog for Muse Glimmer 1.5 30B Direct-SCAL.
+use crate::engine::fp8_onescale::sidx;
 use super::abi::{pin, signature, space, Program, Slot, Texts};
 use super::{
     Result, ATTN_SCALE, DG_KP, DG_KV_DIM, DG_KV_HEADS, DG_Q_DIM, HEAD_DIM, HIDDEN, INTER, KV_CHUNK,
@@ -930,24 +931,8 @@ pub(super) fn pf_dg_ctx_prep() -> Program {
 
 // ---------------------------------------------------------------------------
 // FP8 dense projections (`--precision fp8`): FP8-143 producers for the MME A operands.
-// Each reads the layer's static scale table (`[64] f32`, see `fp8_scales`).
+// Each reads the layer's static scale table (`[64] f32`, slots [`sidx`]).
 // ---------------------------------------------------------------------------
-
-/// Scale-table slots of one layer (`LayerSpans::scale`, `[64] f32`).
-pub(super) mod sidx {
-    /// Cast scale of the attention input (`2^k`, attention-input norm output).
-    pub(in super::super) const ATTN_IN: u32 = 0;
-    /// Rescale of the attention gate projection before the sigmoid.
-    pub(in super::super) const ATTN_GATE: u32 = 1;
-    /// Cast scale of the gated attention output (`o_proj` input), over the V factor.
-    pub(in super::super) const AO: u32 = 2;
-    /// Cast scale of the MLP input (pre-feed-forward norm output).
-    pub(in super::super) const MLP_IN: u32 = 3;
-    /// Rescale of the MLP gate projection before silu.
-    pub(in super::super) const MLP_GATE: u32 = 4;
-    /// Cast scale of the SwiGLU output (`down_proj` input), over the up factor.
-    pub(in super::super) const ACT: u32 = 5;
-}
 
 macro_rules! rmsnorm_fp8_prog {
     ($t:expr, $grid:expr, $box_:expr, $sidx:expr) => {

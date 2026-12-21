@@ -5,6 +5,7 @@
   {"name": "bf16", "args": ["--precision", "bf16"]},
   {"name": "fp8", "args": ["--precision", "fp8"]}
  ],
+ "final_marker": " to=user",
  "agreement_prompt": "Explain, in about two hundred words, why a bridge that charged its toll in salt rather than coin might have mattered to the villages around it.",
  "texts": ["prose.txt", "code.rs"],
  "needle_tokens": [8000, 28000],

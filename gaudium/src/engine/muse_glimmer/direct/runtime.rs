@@ -13,6 +13,10 @@ use super::{
 use crate::model_spec::ModelSpec;
 use crate::safetensors::{advise_dontneed, advise_sequential, SafetensorsStore};
 use g2cf_mme_desc::{Bf16Matrix, Gemm};
+use crate::engine::{
+    fp8_graph::{site_widths, ActCalibrator},
+    fp8_onescale, fp8_pack,
+};
 use g2cf_exec::{
     arena::Span,
     packets::dag::{Node, Operation},
@@ -21,8 +25,13 @@ use g2cf_exec::{
 };
 use std::path::Path;
 
-/// A model's FP8 activation-scale table (`L<l>_{h, core, h2, m}`).
-pub(super) type ActTable = std::collections::BTreeMap<String, crate::fp8::ActScale>;
+/// What an FP8 weight upload needs beyond the checkpoint.
+pub(super) struct Fp8Files {
+    /// The model's activation-scale table (`L<l>_{h, core, h2, m}`).
+    pub(super) act: std::collections::BTreeMap<String, crate::fp8::ActScale>,
+    /// Optional directory of quantised matrices (`--fp8-cache`).
+    pub(super) cache: Option<std::path::PathBuf>,
+}
 
 const UPLOAD_CHUNK: usize = 16 << 20;
 
@@ -54,10 +63,13 @@ pub(super) fn bf16_order_key(bits: u16) -> i16 {
 }
 
 pub(super) fn argmax_bf16_row(bytes: &[u8]) -> u32 {
+    argmax_bf16(bytes.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)))
+}
+
+pub(super) fn argmax_bf16(row: impl Iterator<Item = u16>) -> u32 {
     let mut best_id = 0u32;
     let mut best_key = i16::MIN;
-    for (i, pair) in bytes.chunks_exact(2).enumerate() {
-        let bits = u16::from_le_bytes([pair[0], pair[1]]);
+    for (i, bits) in row.enumerate() {
         let key = bf16_order_key(bits);
         if key > best_key {
             best_key = key;
@@ -209,10 +221,10 @@ pub(super) fn upload_all_weights(
     layout: &ModelLayout,
     store: &SafetensorsStore,
     spec: &ModelSpec,
-    fp8_act: Option<&ActTable>,
+    fp8: Option<&Fp8Files>,
     live: &crate::live_report::LiveReporter,
 ) -> Result<()> {
-    if fp8_act.is_some() != layout.fp8.is_some() {
+    if fp8.is_some() != layout.fp8.is_some() {
         return Err("FP8 weight upload needs the FP8 layout and its activation table".into());
     }
     let mut progress = live.weight_upload();
@@ -257,7 +269,7 @@ pub(super) fn upload_all_weights(
         let lp = format!("{p}layers.{l}.");
         let ls = &layout.layers[l];
 
-        if let Some(act) = fp8_act {
+        if let Some(files) = fp8 {
             for (suffix, dst) in [
                 ("input_layernorm.weight", ls.in_norm),
                 ("post_attention_layernorm.weight", ls.post_attn_norm),
@@ -267,26 +279,28 @@ pub(super) fn upload_all_weights(
                 let bytes = require_bf16(store, &format!("{lp}{suffix}"), &[h])?;
                 upload_chunked(session, hbm, base, dst, bytes)?;
             }
-            let mut fp8 = |suffix: &str, dst: Span, shape: [u64; 2]| -> Result<i32> {
+            let mut dense = |suffix: &str, dst: Span, shape: [u64; 2]| -> Result<i32> {
                 let bytes = require_bf16(store, &format!("{lp}{suffix}"), &shape)?;
                 advise_sequential(bytes);
-                let (w8, kb) = super::fp8w::quantize_pow2(bytes).map_err(|e| format!("{lp}{suffix}: {e}"))?;
+                let name = format!("L{l}_{}", suffix.trim_end_matches(".weight"));
+                let (n, k) = (shape[0] as usize, shape[1] as usize);
+                let (w8, kb) = fp8_onescale::load_matrix(files.cache.as_deref(), &name, n, k, bytes)?;
                 advise_dontneed(bytes);
-                upload_chunked(session, hbm, base, dst, &w8)?;
+                upload_chunked(session, hbm, base, dst, w8.as_bytes())?;
                 Ok(kb)
             };
             let k_len = kv * h;
-            let kb = super::fp8w::LayerKb {
-                q: fp8("self_attn.q_proj.weight", ls.q_proj, [q, h])?,
-                k: fp8("self_attn.k_proj.weight", ls.kv_proj.subspan(0, k_len)?, [kv, h])?,
-                v: fp8("self_attn.v_proj.weight", ls.kv_proj.subspan(k_len, k_len)?, [kv, h])?,
-                gate: fp8("self_attn.gate_proj.weight", ls.gate_proj, [q, h])?,
-                o: fp8("self_attn.o_proj.weight", ls.o_proj, [h, q])?,
-                mlp_gate: fp8("mlp.gate_proj.weight", ls.mlp_gate, [inter, h])?,
-                mlp_up: fp8("mlp.up_proj.weight", ls.mlp_up, [inter, h])?,
-                mlp_down: fp8("mlp.down_proj.weight", ls.mlp_down, [h, inter])?,
+            let kb = fp8_onescale::LayerKb {
+                q: dense("self_attn.q_proj.weight", ls.q_proj, [q, h])?,
+                k: dense("self_attn.k_proj.weight", ls.kv_proj.subspan(0, k_len)?, [kv, h])?,
+                v: dense("self_attn.v_proj.weight", ls.kv_proj.subspan(k_len, k_len)?, [kv, h])?,
+                gate: dense("self_attn.gate_proj.weight", ls.gate_proj, [q, h])?,
+                o: dense("self_attn.o_proj.weight", ls.o_proj, [h, q])?,
+                mlp_gate: dense("mlp.gate_proj.weight", ls.mlp_gate, [inter, h])?,
+                mlp_up: dense("mlp.up_proj.weight", ls.mlp_up, [inter, h])?,
+                mlp_down: dense("mlp.down_proj.weight", ls.mlp_down, [h, inter])?,
             };
-            let table = super::fp8w::layer_table(l, super::fp8w::layer_act(act, l)?, kb)?;
+            let table = fp8_onescale::layer_table(l, fp8_pack::layer_act(&files.act, l)?, kb)?;
             let bytes: Vec<u8> = table.iter().flat_map(|v| v.to_le_bytes()).collect();
             upload_chunked(session, hbm, base, ls.scale, &bytes)?;
             if std::env::var_os("GAUDIUM_MG_FP8_TRACE").is_some() {
@@ -1882,13 +1896,13 @@ impl ResidentModel {
         spec: &ModelSpec,
         with_block: bool,
         with_draft: bool,
-        fp8_act: Option<&ActTable>,
+        fp8_files: Option<&Fp8Files>,
         live: &crate::live_report::LiveReporter,
     ) -> Result<Self> {
         if with_draft && !with_block {
             return Err("the DFlash2 drafter needs the block verifier".into());
         }
-        let fp8 = fp8_act.is_some();
+        let fp8 = fp8_files.is_some();
         let h6_bytes = load_h6(h6_path)?;
         let coeffs = Coefficients::verify(H6_VERSION, &h6_bytes)?;
 
@@ -2030,7 +2044,7 @@ impl ResidentModel {
 
         let store = SafetensorsStore::open(model_dir)?;
         let t_up = std::time::Instant::now();
-        upload_all_weights(&mut session, hbm, &layout, &store, spec, fp8_act, live)?;
+        upload_all_weights(&mut session, hbm, &layout, &store, spec, fp8_files, live)?;
         if fp8 {
             eprintln!(
                 "[mg-direct] FP8 dense weights quantised and uploaded in {:.1} s",
@@ -2125,7 +2139,8 @@ impl ResidentModel {
         base: u32,
         valid: usize,
         embeds: &[(u32, &[u16])],
-        cal: &mut super::fp8w::Calibration,
+        spec: &ModelSpec,
+        cal: &mut ActCalibrator,
     ) -> Result<()> {
         if self.layout.fp8.is_some() {
             return Err("FP8 calibration measures the BF16 weights".into());
@@ -2151,25 +2166,28 @@ impl ResidentModel {
         }
         let shared = self.shared_block.as_ref().ok_or("missing block attention plan")?;
         let valid = valid.min(ROWS as usize);
-        let sites = [
-            (sc.nrm_a, HIDDEN as usize),
-            (sc.ao_flat, Q_DIM as usize),
-            (sc.nrm_b, HIDDEN as usize),
-            (sc.mlp_act, INTER as usize),
-        ];
+        // The layer's GEMM inputs, in `LAYER_SITES` order.
+        let sites = [sc.nrm_a, sc.ao_flat, sc.nrm_b, sc.mlp_act];
         for (l, plan) in self.block_layer_plans.iter().enumerate() {
             let mut seq = Vec::with_capacity(4 * active + 4);
             plan.append(active, shared, &self.stage_dags, &mut seq);
             self.session.run_sequence(&seq)?;
-            for (i, &(span, width)) in sites.iter().enumerate() {
+            for ((site, width), span) in site_widths(spec, l).into_iter().zip(sites) {
+                if span.bytes() != width * u64::from(ROWS) * 2 {
+                    return Err(format!("calibration site {site} is not {width} features wide").into());
+                }
                 let bytes = self.session.download_range(
                     self.hbm,
                     self.layout.offset(span),
-                    (width * valid * 2) as u64,
+                    width * valid as u64 * 2,
                 )?;
-                cal.fold(l, i, &bytes, width, valid);
+                cal.observe_bytes(&format!("L{l}_{site}"), &bytes);
             }
         }
+        if let Some(site) = cal.non_finite_site() {
+            return Err(format!("the BF16 pass left a NaN or infinite activation at site {site}").into());
+        }
+        cal.add_rows(valid as u64);
         Ok(())
     }
 
@@ -2374,6 +2392,16 @@ impl ResidentModel {
             out.push(bf16_bits_to_f32(u16::from_le_bytes([pair[0], pair[1]])));
         }
         Ok(out)
+    }
+
+    /// The T=1 readout row as BF16 words.
+    pub(super) fn read_logits_u16(&mut self) -> Result<Vec<u16>> {
+        let bytes = self.session.download_range(
+            self.hbm,
+            self.layout.offset(self.layout.scratch.logits_out),
+            (VOCAB * 2) as u64,
+        )?;
+        Ok(bytes.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect())
     }
 
     pub(super) fn argmax_logits(&mut self) -> Result<(u32, f32)> {

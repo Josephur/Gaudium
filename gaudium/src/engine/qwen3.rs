@@ -435,6 +435,26 @@ pub struct ForkRecord {
     pub forced_logit: f32,
 }
 
+impl ForkRecord {
+    /// The disagreement at `pos` between the engine's token and the forced one, from the BF16
+    /// logit row both are indexed in.
+    pub(crate) fn of(pos: usize, engine: i32, forced: i32, row: &[u16]) -> Result<Self, String> {
+        let logit = |id: i32| {
+            row.get(id as usize)
+                .copied()
+                .map(crate::fp8::bf16_to_f32)
+                .ok_or("invalid forced or predicted ID")
+        };
+        Ok(Self {
+            pos,
+            engine_token: engine,
+            forced_token: forced,
+            engine_logit: logit(engine)?,
+            forced_logit: logit(forced)?,
+        })
+    }
+}
+
 /// What a request's prefill left (`Qwen3Engine::run_prefill`).
 pub(super) enum Prefilled {
     /// The first token is read out.
@@ -483,7 +503,7 @@ pub(super) struct PrefillFirst {
 }
 
 #[path = "qwen3_samp.rs"]
-mod samp_rt;
+pub(crate) mod samp_rt;
 // per-token log-probabilities (`Qwen3GenParams::logprobs`)
 #[path = "qwen3_logprobs.rs"]
 mod lp_rt;
