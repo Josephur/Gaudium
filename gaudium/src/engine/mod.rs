@@ -40,6 +40,7 @@ pub mod qwen4;
 pub mod qwen4_ple;
 mod qwen4_ple_cache;
 pub mod qwen4_ple_tier;
+pub mod rope;
 pub mod sampler;
 pub mod step_opts;
 
