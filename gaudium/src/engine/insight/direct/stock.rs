@@ -95,11 +95,13 @@ pub(crate) fn open(
     Ok(session)
 }
 
-/// An explicitly staged, authenticated profile may stay idle for a
-/// same-firmware control run. Requested taps still require an active plan.
+/// Planned taps need the staged profile. A profile without planned taps stays
+/// idle: a same-firmware control run, or a model beside others whose features
+/// were all declined (no probes named for it, or its calibration gave none),
+/// each with its recorded reason. One profile serves every model of a server,
+/// so such a model must not stop the others from starting.
 pub(crate) fn require_profile(planned: bool, profile: bool) -> std::result::Result<(), String> {
-    let options = crate::nic::options::get();
-    if planned != profile && (planned || options.observatory || options.any()) {
+    if planned && !profile {
         return Err(
             "enable Radar, Mind Reader or Observatory together with a staged Direct NIC profile"
                 .into(),
@@ -134,6 +136,14 @@ pub(crate) fn nic_profile(args: &[String]) -> std::result::Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_profile_may_stay_idle_but_planned_taps_never_run_without_one() {
+        assert!(require_profile(true, false).unwrap_err().contains("staged Direct NIC profile"));
+        assert_eq!(require_profile(true, true), Ok(()));
+        assert_eq!(require_profile(false, true), Ok(()));
+        assert_eq!(require_profile(false, false), Ok(()));
+    }
 
     #[test]
     fn the_whole_arena_offer_is_the_untapped_sessions_arena() {

@@ -702,11 +702,6 @@ enum Ended {
     Failed(String),
 }
 
-/// Parent side of one one-lane request: deliver its tokens, forward a
-/// cancel once, and answer the child's DFusion frames with the request's own
-/// tap. The learned head never leaves this process.
-// TODO(rusty-bends-overhaul): a child frame reaches the tap only when the request
-// carries one and the loaded verifier can send that frame; steps strictly increase.
 /// The parent's count of the steps a tapped request has reported.
 #[derive(Default)]
 struct Readouts {
@@ -756,6 +751,11 @@ impl Readouts {
     }
 }
 
+/// Parent side of one one-lane request: deliver its tokens, forward a
+/// cancel once, and answer the child's DFusion frames with the request's own
+/// tap. The learned head never leaves this process.
+// TODO(rusty-bends-overhaul): a child frame reaches the tap only when the request
+// carries one and the loaded verifier can send that frame; steps strictly increase.
 fn drive(
     link: &mut Link,
     tap: Option<&crate::dfusion::Tap>,

@@ -104,8 +104,6 @@ impl ChatTemplate {
         self.template.render(ctx)
     }
 
-    /// The off level, numbers and the flag, found like the levels: a value is accepted when the
-    /// template renders with it and tells it apart from a value it cannot know.
     /// The request's word for the least reasoning this template can be asked for: `none`
     /// where the reasoning can be switched off (the flag, or an off level), else the lowest of
     /// its effort levels. A short background reply and a probes calibration ask for it.
@@ -119,6 +117,8 @@ impl ChatTemplate {
         OFF
     }
 
+    /// The off level, numbers and the flag, found like the levels: a value is accepted when the
+    /// template renders with it and tells it apart from a value it cannot know.
     fn detect_effort_form(&self) -> EffortForm {
         let unknown = self.probe_effort("gaudium-unknown-effort").ok();
         let accepted = |v: Value| match (self.probe(Some(v), true), &unknown) {
