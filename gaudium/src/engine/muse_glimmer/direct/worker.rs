@@ -69,7 +69,7 @@ const F_BLOCK: u8 = 20;
 const F_FAIL: u8 = 21;
 /// Explicit target-only step. Only a seed chain may receive this answer.
 const F_PLAIN: u8 = 22;
-const VERSION: u64 = u64::from_le_bytes(*b"MGOWNER5");
+const VERSION: u64 = u64::from_le_bytes(*b"MGOWNER6");
 /// Longest per-position acceptance list a report may carry.
 const MAX_ACCEPT_ROWS: usize = 64;
 /// Longest error text a DFusion refusal may carry.
@@ -549,6 +549,7 @@ pub(crate) fn start_with_grant(
             Some(dir) => proxy.link.send_path(dir)?,
             None => proxy.link.send_text("")?,
         }
+        send_precision(&mut proxy.link, cfg, spec.fp8_weights)?;
         proxy.link.flush()?;
         match proxy.link.code()? {
             READY => {
@@ -1105,6 +1106,29 @@ pub fn serve_worker() -> Reply<()> {
     serve(&mut link)
 }
 
+/// The open frame's weight precision: the FP8 activation table's path (resolved by the parent, whose
+/// environment and settings the child does not see), empty for BF16 weights.
+// TODO(rusty-bends-overhaul): the child loads exactly the precision the parent planned HBM for.
+fn send_precision(link: &mut Link, cfg: &EngineConfig, fp8: bool) -> io::Result<()> {
+    if fp8 {
+        link.send_path(&crate::engine::fp8_pack::act_path_of(cfg))
+    } else {
+        link.send_text("")
+    }
+}
+
+fn recv_precision(link: &mut Link, cfg: &mut EngineConfig) -> io::Result<()> {
+    use crate::engine::fp8_graph::WeightPrecision;
+    let act = link.recv_text()?;
+    cfg.precision = if act.is_empty() {
+        WeightPrecision::Bf16
+    } else {
+        cfg.fp8_act = Some(PathBuf::from(act));
+        WeightPrecision::Fp8
+    };
+    Ok(())
+}
+
 fn serve(link: &mut Link) -> Reply<()> {
     let parent =
         direct_owner::parent(link.code().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
@@ -1122,6 +1146,7 @@ fn serve(link: &mut Link) -> Reply<()> {
             .ok_or_else(|| bad("unknown Muse Glimmer Direct block verifier"))?;
         let draft_dir = link.recv_text()?;
         let mut cfg = EngineConfig::new(model_dir, kernels_dir);
+        recv_precision(link, &mut cfg)?;
         cfg.max_ctx = max_ctx;
         cfg.lanes = lanes;
         cfg.vision_max_patches = patches;
@@ -1588,6 +1613,25 @@ mod tests {
     fn pair() -> (Link, Link) {
         let (a, b) = UnixStream::pair().unwrap();
         (Link::new(a).unwrap(), Link::new(b).unwrap())
+    }
+
+    #[test]
+    fn the_worker_loads_the_precision_the_parent_planned() {
+        use crate::engine::fp8_graph::WeightPrecision;
+        let (mut w, mut r) = pair();
+        let mut cfg = EngineConfig::new(PathBuf::from("model"), PathBuf::from("kernels"));
+        cfg.fp8_act = Some(PathBuf::from("elsewhere/scales.txt"));
+        send_precision(&mut w, &cfg, true).unwrap();
+        send_precision(&mut w, &cfg, false).unwrap();
+        w.flush().unwrap();
+        let child = || EngineConfig::new(PathBuf::from("model"), PathBuf::from("kernels"));
+        let mut got = child();
+        recv_precision(&mut r, &mut got).unwrap();
+        assert!(matches!(got.precision, WeightPrecision::Fp8));
+        assert_eq!(got.fp8_act, cfg.fp8_act);
+        let mut got = child();
+        recv_precision(&mut r, &mut got).unwrap();
+        assert!(matches!(got.precision, WeightPrecision::Bf16) && got.fp8_act.is_none());
     }
 
     fn child_host(link: &mut Link) -> LinkHost<'_> {
