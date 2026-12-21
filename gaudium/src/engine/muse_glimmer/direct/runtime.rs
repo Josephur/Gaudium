@@ -3,20 +3,27 @@
 use super::{
     abi::{Bound, Slot, Texts},
     catalog::{Fp8Slots, Slots},
-    layout::{ChunkScratch, Fp8Acts, Fp8Layout, ModelLayout, OnlineAccums, PAIR_SLOTS},
+    layout::{
+        ChunkScratch, Fp8Acts, Fp8Layout, ModelLayout, OnlineAccums, PagesScratch, PrefillScratch, PAIR_SLOTS, PF_PAGE,
+        PF_PAGES, PF_SWA_FUSED, PF_UNITS,
+    },
     product::Dense,
     is_full_layer, Result, HEAD_DIM, HIDDEN, INTER, KV_CHUNK, KV_DIM, MAX_CHUNKS, MAX_CTX,
-    N_LAYERS, PF_M_ATTN, PF_SUBS, PF_SWA_M_ATTN, PF_SWA_SUBS, PREFILL_ROWS, PV_CHUNK, Q_DIM,
-    ROPE_THETA, ROWS, SWA_RING,
+    N_KV_HEADS, N_LAYERS, PF_M_ATTN, PF_SUB, PF_SUBS, PREFILL_ROWS, PV_CHUNK, Q_DIM,
+    ROPE_THETA, ROWS, SLIDING_WINDOW, SWA_RING,
     TAP_LAYERS, VOCAB, VOCAB_PAD,
+};
+use crate::engine::direct_pages::{
+    kernels::{ExpArgs, PageKernels, PageTexts},
+    program::{self, Geometry, Pipeline, Unit},
 };
 use crate::engine::insight::direct::{stock, DirectPlan, Step, Taps, VerifiedArcs};
 use crate::engine::qwen4::direct::device::Lease;
 use crate::model_spec::ModelSpec;
 use crate::nic::insight::InsightTap;
 use crate::safetensors::{advise_dontneed, advise_sequential, SafetensorsStore};
-use g2cf_mme_desc::{Bf16Matrix, Gemm};
 use crate::engine::{
+    direct_trace,
     fp8_graph::{site_widths, ActCalibrator},
     fp8_onescale, fp8_pack,
 };
@@ -267,6 +274,8 @@ pub(super) fn upload_all_weights(
         buf[0..4].copy_from_slice(&cs.to_le_bytes());
         session.upload_range(hbm, layout.offset(span), &buf)?;
     }
+    // The constant of paged prompt attention: the identity that transposes values.
+    session.upload_range(hbm, layout.offset(layout.pages.identity), &program::identity_bf16(HEAD_DIM))?;
 
     for l in 0..N_LAYERS {
         let lp = format!("{p}layers.{l}.");
@@ -1368,37 +1377,23 @@ pub(super) fn build_block_readout_nodes(
 /// Fused windowed-streaming DAGs for 512-row prefill.
 pub(super) struct PrefillDags {
     pub(super) embed_dag: PreparedDag,
-    /// 13 groups: each fuses 3 in-place SWA layers (4g..4g+3, zero swa_stage) + Global layer 4g+3 pre.
+    /// 13 groups: each fuses 3 SWA layers (4g..4g+3) and the pre half of full layer 4g+3.
     pub(super) pf_group_pre: Vec<PreparedDag>,
-    /// 13 short-context Global post DAGs (`base + PREFILL_ROWS <= SWA_RING`): short_stage + 4x short_pair + post.
-    pub(super) pf_short_post: Vec<PreparedDag>,
-    /// Fused multi-page 4K SRAM FA2 DAGs for chunk 0 (`pages = 1..=4`, 1 call per 16K chunk).
-    pub(super) pf_glb_first: [PreparedDag; 4],
-    /// Fused 4-page 4K SRAM FA2 DAG for full 16K chunks `c >= 1` (starts in `b`, ends in `b`).
-    pub(super) pf_glb_merge4_bb: PreparedDag,
-    /// Fused partial-page 4K SRAM FA2 DAGs for tail chunk `c >= 1` (`pages = 1..=3`, starts in `b`).
-    pub(super) pf_glb_merge_b: [PreparedDag; 3],
-    /// 13 long-context Global post DAGs fusing `gate_f32_{a,b}` + Global layer 4g+3 post.
-    pub(super) pf_post_a: Vec<PreparedDag>,
-    pub(super) pf_post_b: Vec<PreparedDag>,
+    /// Per full layer and 16K cache chunk: the chunk's keys and transposed values, staged.
+    pub(super) pf_stage: Vec<Vec<PreparedDag>>,
+    /// Page programs over the staged chunk, `[later chunk, first chunk][pages - 1]`: the
+    /// first chunk's program starts the layer's running sums, a later one adds to them.
+    pub(super) pf_pages: [Vec<PreparedDag>; 2],
+    /// 13 programs: the full layer's normalised output, gates and post half.
+    pub(super) pf_post: Vec<PreparedDag>,
 }
 
 impl PrefillDags {
-    pub(super) fn release(mut self, session: &mut DagSession) {
+    pub(super) fn release(self, session: &mut DagSession) {
         let _ = session.release(self.embed_dag);
-        for d in self.pf_group_pre.drain(..) {
-            let _ = session.release(d);
-        }
-        for d in self.pf_short_post.drain(..) {
-            let _ = session.release(d);
-        }
-        for d in self.pf_glb_first { let _ = session.release(d); }
-        let _ = session.release(self.pf_glb_merge4_bb);
-        for d in self.pf_glb_merge_b { let _ = session.release(d); }
-        for d in self.pf_post_a.drain(..) {
-            let _ = session.release(d);
-        }
-        for d in self.pf_post_b.drain(..) {
+        let [later, first] = self.pf_pages;
+        let stages = self.pf_stage.into_iter().flatten();
+        for d in self.pf_group_pre.into_iter().chain(stages).chain(later).chain(first).chain(self.pf_post) {
             let _ = session.release(d);
         }
     }
@@ -1416,6 +1411,7 @@ fn pf_scratch_reuse(layout: &ModelLayout) -> Vec<Span> {
     if let Some(f) = &layout.fp8 {
         reuse.extend([f.prefill.nrm_a, f.prefill.nrm_b, f.prefill.act]);
     }
+    reuse.extend(layout.pages.slots);
     reuse
 }
 
@@ -1500,8 +1496,15 @@ fn append_pf_pre_nodes(
     Ok(())
 }
 
-/// Direct in-place SWA-64 attention for one SWA layer (reads `ls.k_cache`/`ls.v_cache` directly; zero copy).
-fn append_pf_swa_inplace_nodes(
+/// Query rows of sub-block `s` for KV head `head`: `[PF_M_ATTN x HEAD_DIM]` bf16.
+fn pf_unit_queries(pf: &PrefillScratch, s: usize, head: usize) -> Result<Span> {
+    let bytes = u64::from(PF_M_ATTN) * u64::from(HEAD_DIM) * 2;
+    Ok(pf.q_sub(s)?.subspan(head as u64 * bytes, bytes)?)
+}
+
+/// The eight F32 gates of a layer's normalised attention output.
+#[allow(clippy::too_many_arguments)]
+fn append_pf_gate_nodes(
     nodes: &mut Vec<Node>,
     b: &DagBinder<'_>,
     bound: &Bound<'_>,
@@ -1509,42 +1512,94 @@ fn append_pf_swa_inplace_nodes(
     texts: &Texts,
     layout: &ModelLayout,
     layer: usize,
+    out: Span,
+    gated: impl Fn(usize) -> Result<Span>,
+) -> Result<()> {
+    let f8 = fp8_ctx(slots, layout, |l| l.prefill);
+    for s in 0..PF_SUBS {
+        let op = scaled_op(
+            b,
+            bound,
+            texts,
+            slots.pf_attn_gate_f32,
+            f8.map(|f| f.0.pf_attn_gate_f32),
+            [PagesScratch::gate_in(out, s)?, layout.prefill.gate_sub(s)?],
+            layout.layers[layer].scale,
+            gated(s)?,
+        )?;
+        nodes.push(Node { op, after: vec![] });
+    }
+    Ok(())
+}
+
+/// Sliding-window attention of one SWA layer over its ring: the ring's keys in the value
+/// cache's row order, the transposed values, sixteen units, the normalised output and gates.
+#[allow(clippy::too_many_arguments)]
+fn append_pf_swa_nodes(
+    nodes: &mut Vec<Node>,
+    b: &DagBinder<'_>,
+    bound: &Bound<'_>,
+    pk: &PageKernels<'_>,
+    slots: Slots,
+    texts: &Texts,
+    layout: &ModelLayout,
+    layer: usize,
     layer_in_group: usize,
 ) -> Result<()> {
     let ls = &layout.layers[layer];
-    let f8 = fp8_ctx(slots, layout, |l| l.prefill);
     let pf = &layout.prefill;
-    let probs_slots = [pf.probs_swa, pf.probs_swa_b];
-    let mut prev_pv: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
-    for sub in 0..PF_SWA_SUBS {
-        let pp = sub & 1;
-        let probs_buf = probs_slots[pp];
-        let idx = layer_in_group * PF_SWA_SUBS + sub;
-        let q_s = pf.q_swa_sub(sub)?;
-        let g_s = pf.gate_swa_sub(sub)?;
-        let ao_s = match &layout.fp8 {
-            Some(f) => f.pf_ao_swa_sub_slot(layer_in_group, sub)?,
-            None => pf.ao_swa_sub_slot(layer_in_group, sub)?,
-        };
-        let sc_buf = pf.scores_swa_all[idx];
-        let ao_buf = pf.ao_grouped_all[idx];
-        for op in Dense::attn_scores(PF_SWA_M_ATTN, SWA_RING).products([q_s, ls.k_cache, sc_buf])? {
-            nodes.push(Node { op, after: vec![] });
-        }
-        let sm_args = texts.programs[slots.pf_softmax_sliding].args(&[
-            sc_buf, pf.cursors[sub], probs_buf,
-        ])?;
-        nodes.push(Node { op: Operation::Tpc(bound.launch(b, slots.pf_softmax_sliding, &sm_args)?), after: prev_pv[pp].clone() });
-        prev_pv[pp].clear();
-        for op in Dense::attn_values(PF_SWA_M_ATTN, SWA_RING).products([probs_buf, ls.v_cache, ao_buf])? {
-            let id = nodes.len();
-            nodes.push(Node { op, after: vec![] });
-            prev_pv[pp].push(id);
-        }
-        let g_args = scaled_op(b, bound, texts, slots.pf_swa_attn_gate, f8.map(|f| f.0.pf_swa_attn_gate), [ao_buf, g_s], ls.scale, ao_s)?;
-        nodes.push(Node { op: g_args, after: vec![] });
+    let pg = &layout.pages;
+    let head_bytes = u64::from(SWA_RING) * u64::from(HEAD_DIM) * 2;
+    let staged = pg.swa_k[layer_in_group];
+    let sums = pg.swa_sums[layer_in_group];
+    let out = pg.swa_out[layer_in_group];
+    nodes.push(Node {
+        op: program::stage_keys(
+            b,
+            pk,
+            [HEAD_DIM, SWA_RING, N_KV_HEADS],
+            ls.k_cache,
+            layout.chunk_starts[0],
+            staged,
+            pg.swa_org[layer_in_group],
+        )?,
+        after: vec![],
+    });
+    for head in 0..N_KV_HEADS as usize {
+        let values = ls.v_cache.subspan(head as u64 * head_bytes, head_bytes)?;
+        let op = program::transpose_values(HEAD_DIM, SWA_RING, pg.identity, values, pg.swa_vt(layer_in_group, head)?)?;
+        nodes.push(Node { op, after: vec![] });
     }
-    Ok(())
+    // A ring unit reads no origin: its rows are ring slots.
+    let geometry = Geometry { rows: PF_M_ATTN, dim: HEAD_DIM, cursor: (pf.cursors[0], 1), origin: (pf.cursors[0], 1) };
+    let mut pipe = Pipeline::new(pk, geometry, &pg.slots)?;
+    for s in 0..PF_SUBS {
+        for head in 0..N_KV_HEADS as usize {
+            let unit = s as u64 * u64::from(N_KV_HEADS) + head as u64;
+            pipe.unit(b, nodes, &Unit {
+                keys: staged.subspan(head as u64 * head_bytes, head_bytes)?,
+                key_rows: SWA_RING,
+                queries: pf_unit_queries(pf, s, head)?,
+                values_t: pg.swa_vt(layer_in_group, head)?,
+                partial: sums.subspan(unit * PagesScratch::RING_PARTIAL_BYTES, PagesScratch::RING_PARTIAL_BYTES)?,
+                mask: ExpArgs {
+                    block: PF_SUB,
+                    first_token: s as u32 * PF_SUB,
+                    key_offset: 0,
+                    window: SLIDING_WINDOW,
+                    ring: SWA_RING,
+                    tile: PREFILL_ROWS,
+                    interleaved: true,
+                },
+            })?;
+        }
+    }
+    pipe.finish(nodes);
+    nodes.push(Node { op: program::finish(b, pk, [PF_M_ATTN, PagesScratch::RING_CHANNELS, PF_UNITS], HEAD_DIM, sums, out)?, after: vec![] });
+    append_pf_gate_nodes(nodes, b, bound, slots, texts, layout, layer, out, |s| match &layout.fp8 {
+        Some(f) => f.pf_ao_swa_sub_slot(layer_in_group, s),
+        None => pf.ao_swa_sub_slot(layer_in_group, s),
+    })
 }
 
 fn append_pf_post_nodes(
@@ -1591,276 +1646,183 @@ fn append_pf_post_nodes(
     Ok(())
 }
 
-fn prepare_pf_glb_4k_multi_dag(
+/// One page program over the staged chunk: `pages` pages of sixteen units each, then their
+/// partial products added to the layer's running sums (`first`: the sums start here).
+fn prepare_pf_pages_dag(
     session: &mut DagSession,
-    bound: &Bound<'_>,
-    slots: Slots,
-    texts: &Texts,
+    pk: &PageKernels<'_>,
     layout: &ModelLayout,
-    num_pages: usize,
-    is_chunk0: bool,
+    pages: usize,
+    first: bool,
 ) -> Result<PreparedDag> {
-    const PAGE: u64 = 4096;
     let pf = &layout.prefill;
-    let sc0 = pf.sram_4k_scores[0];
-    let sc1 = pf.sram_4k_scores[1];
-    let pr0 = pf.sram_4k_probs[0];
-    let pr1 = pf.sram_4k_probs[1];
-    let pv0 = pf.sram_4k_pv[0];
-    let pv1 = pf.sram_4k_pv[1];
-    // Reused full spans: SRAM scores/probs/pv + accums (when num_pages > 2, accums cycle a->b->a->b)
-    let mut reuse = vec![sc0, sc1, pr0, pr1, pv0, pv1];
-    for s in 0..PF_SUBS {
-        reuse.push(pf.accums[s].o[0]);
-        reuse.push(pf.accums[s].ml[0]);
-        reuse.push(pf.accums[s].o[1]);
-        reuse.push(pf.accums[s].ml[1]);
-    }
-    let row_bytes = u64::from(HEAD_DIM) * 2;
-    let q_head_bytes = u64::from(PF_M_ATTN) * row_bytes;
-    let page_bytes = PAGE * row_bytes;
-    let ml_bytes = u64::from(PF_M_ATTN) * u64::from(HEAD_DIM) * 4 * 2; // 0.5 MiB per (page, sub)
-    let ml_head_bytes = ml_bytes / 2;
-    let bf = |sp: Span, stride: u32| Bf16Matrix::new(sp.address(), sp.bytes(), stride);
-
+    let pg = &layout.pages;
+    let reuse = pg.slots.to_vec();
+    let page_bytes = u64::from(PF_PAGE) * u64::from(HEAD_DIM) * 2;
+    let head_bytes = u64::from(KV_CHUNK) * u64::from(HEAD_DIM) * 2;
+    let what = format!("pf_pages({pages},{first})");
     Ok(session.prepare_tiled_windows_reusing(&reuse, |b| {
-        let mut nodes: Vec<Node> = Vec::with_capacity(num_pages * PF_SUBS * 7);
-        let mut prev_sm: [Option<usize>; 2] = [None, None];
-        let mut prev_pv: [Option<usize>; 2] = [None, None];
-        let mut prev_ac: Option<usize> = None;
-        let mut prev_sub_ac: [Option<usize>; PF_SUBS] = [None; PF_SUBS];
-        // Chunk 0 starts with page 0 writing acc[0] (first), page 1 merging 0->1, page 2 merging 1->0, page 3 merging 0->1.
-        // Chunks c >= 1 start with live accumulator in acc[1] (b): page 0 merges 1->0, page 1 merges 0->1, page 2 merges 1->0, page 3 merges 0->1.
-        for q in 0..num_pages {
-            let first_page = is_chunk0 && q == 0;
-            let acc_slot = if first_page {
-                slots.pf_online_accum_4k_first
-            } else {
-                slots.pf_online_accum_4k_merge
-            };
-            let (in_acc, out_acc) = if first_page {
-                (2usize, 0usize)
-            } else if is_chunk0 {
-                // q=1: 0->1, q=2: 1->0, q=3: 0->1
-                if q % 2 == 1 { (0, 1) } else { (1, 0) }
-            } else {
-                // c>=1 starts in 1: q=0: 1->0, q=1: 0->1, q=2: 1->0, q=3: 0->1
-                if q % 2 == 0 { (1, 0) } else { (0, 1) }
-            };
-            let k_h0 = layout.stage_k.subspan((q as u64 * PAGE) * row_bytes, page_bytes)?;
-            let k_h1 = layout.stage_k.subspan((u64::from(KV_CHUNK) + q as u64 * PAGE) * row_bytes, page_bytes)?;
-            let v_src = if q < 2 { layout.stage_v0 } else { layout.stage_v1 };
-            let vq = (q & 1) as u64;
-            let v_h0 = v_src.subspan((vq * PAGE) * row_bytes, page_bytes)?;
-            let v_h1 = v_src.subspan((u64::from(PV_CHUNK) + vq * PAGE) * row_bytes, page_bytes)?;
-            let sm_slot = slots.pf_online_softmax_4k[q];
-
+        let geometry = Geometry { rows: PF_M_ATTN, dim: HEAD_DIM, cursor: (pf.cursors[0], 1), origin: (pg.stage_org, 64) };
+        let mut pipe = Pipeline::new(pk, geometry, &pg.slots)?;
+        let mut nodes = Vec::with_capacity(pages * PF_UNITS as usize * 3 + 1);
+        for page in 0..pages {
             for s in 0..PF_SUBS {
-                let q_s = pf.q_sub(s)?;
-                let q_h0 = q_s.subspan(0, q_head_bytes)?;
-                let q_h1 = q_s.subspan(q_head_bytes, q_head_bytes)?;
-                let acc_s = &pf.accums[s];
-                // Disjoint chunk_ml slice from pf.glb_scores[0] (64 MiB -> 32 x 0.5 MiB = 16 MiB)
-                let ml_slot = (q * PF_SUBS + s) as u64;
-                let ml_full = pf.glb_ml_pool.subspan(ml_slot * ml_bytes, ml_bytes)?;
-                let ml_h0 = ml_full.subspan(0, ml_head_bytes)?;
-                let ml_h1 = ml_full.subspan(ml_head_bytes, ml_head_bytes)?;
-
-                // Head 0 Q@K^T -> BF16 sc0 in SRAM (waits only on prev_sm[0])
-                let g0 = Gemm::bf16_nk(
-                    PF_M_ATTN, HEAD_DIM, PAGE as u32,
-                    bf(q_h0, HEAD_DIM), bf(k_h0, HEAD_DIM), bf(sc0, PAGE as u32),
-                )?;
-                let g0 = g0.with_row_loop().or_else(|| g0.with_row_block(512)).unwrap_or(g0);
-                nodes.push(Node { op: Operation::Gemm(g0), after: prev_sm[0].into_iter().collect() });
-
-                // Head 0 branch-free VLM softmax (BF16 sc0 -> pr0, ml_h0) (waits only on prev_pv[0])
-                let sm0_args = texts.programs[sm_slot].args(&[
-                    sc0, pf.cursors[s], layout.stage_cs, pr0, ml_h0,
-                ])?;
-                let sm0_id = nodes.len();
-                nodes.push(Node { op: Operation::Tpc(bound.launch(b, sm_slot, &sm0_args)?), after: prev_pv[0].into_iter().collect() });
-                prev_sm[0] = Some(sm0_id);
-
-                // Head 1 Q@K^T -> BF16 sc1 in SRAM (OVERLAPS WITH sm0!)
-                let g1 = Gemm::bf16_nk(
-                    PF_M_ATTN, HEAD_DIM, PAGE as u32,
-                    bf(q_h1, HEAD_DIM), bf(k_h1, HEAD_DIM), bf(sc1, PAGE as u32),
-                )?;
-                let g1 = g1.with_row_loop().or_else(|| g1.with_row_block(512)).unwrap_or(g1);
-                nodes.push(Node { op: Operation::Gemm(g1), after: prev_sm[1].into_iter().collect() });
-
-                // Head 0 P@V -> pv0 (waits on prev_ac; OVERLAPS WITH sm1!)
-                let p0 = Gemm::bf16(
-                    PF_M_ATTN, PAGE as u32, HEAD_DIM,
-                    bf(pr0, PAGE as u32), bf(v_h0, HEAD_DIM), bf(pv0, HEAD_DIM),
-                )?;
-                let p0_id = nodes.len();
-                nodes.push(Node { op: Operation::Gemm(p0), after: prev_ac.into_iter().collect() });
-                prev_pv[0] = Some(p0_id);
-
-                // Head 1 branch-free VLM softmax (sc1 -> pr1, ml_h1)
-                let sm1_args = texts.programs[sm_slot].args(&[
-                    sc1, pf.cursors[s], layout.stage_cs, pr1, ml_h1,
-                ])?;
-                let sm1_id = nodes.len();
-                nodes.push(Node { op: Operation::Tpc(bound.launch(b, sm_slot, &sm1_args)?), after: prev_pv[1].into_iter().collect() });
-                prev_sm[1] = Some(sm1_id);
-
-                // Head 1 P@V -> pv1
-                let p1 = Gemm::bf16(
-                    PF_M_ATTN, PAGE as u32, HEAD_DIM,
-                    bf(pr1, PAGE as u32), bf(v_h1, HEAD_DIM), bf(pv1, HEAD_DIM),
-                )?;
-                let p1_id = nodes.len();
-                nodes.push(Node { op: Operation::Gemm(p1), after: prev_ac.into_iter().collect() });
-                prev_pv[1] = Some(p1_id);
-
-                // FA2 online accum merge (waits on prev_sub_ac[s] for WAR on acc_s.o[out_acc] when cycling pages)
-                let ac_args = texts.programs[acc_slot].args(&[
-                    pv0, pv1, ml_full,
-                    acc_s.o[in_acc], acc_s.ml[in_acc],
-                    acc_s.o[out_acc], acc_s.ml[out_acc],
-                ])?;
-                let ac_id = nodes.len();
-                nodes.push(Node { op: Operation::Tpc(bound.launch(b, acc_slot, &ac_args)?), after: prev_sub_ac[s].into_iter().collect() });
-                prev_ac = Some(ac_id);
-                prev_sub_ac[s] = Some(ac_id);
+                for head in 0..N_KV_HEADS as usize {
+                    pipe.unit(b, &mut nodes, &Unit {
+                        keys: pg.stage_k.subspan(head as u64 * head_bytes + page as u64 * page_bytes, page_bytes)?,
+                        key_rows: PF_PAGE,
+                        queries: pf_unit_queries(pf, s, head)?,
+                        values_t: pg.stage_vt(head, page)?,
+                        partial: pg.partial(page, s as u32 * N_KV_HEADS + head as u32)?,
+                        mask: ExpArgs {
+                            block: PF_SUB,
+                            first_token: s as u32 * PF_SUB,
+                            key_offset: page as u32 * PF_PAGE,
+                            window: 0,
+                            ring: 0,
+                            tile: PREFILL_ROWS,
+                            interleaved: true,
+                        },
+                    })?;
+                }
             }
         }
-        Ok(b.with_tiled_reuse(nodes, &reuse).map_err(|e| format!("pf_glb_4k_multi({num_pages},{is_chunk0}) edges: {e}"))?)
-    }).map_err(|e| format!("pf_glb_4k_multi({num_pages},{is_chunk0}) prep: {e}"))?)
+        pipe.finish(&mut nodes);
+        let parts = pg.partials.subspan(0, pages as u64 * u64::from(PF_UNITS) * PagesScratch::PARTIAL_BYTES)?;
+        let fold = program::fold(b, pk, [PF_M_ATTN, PagesScratch::PAGE_CHANNELS, PF_UNITS], pages as u32, parts, pg.sums, first)?;
+        nodes.push(Node { op: fold, after: vec![] });
+        Ok(direct_trace::thin(direct_trace::edges(b, nodes, &reuse, &[], &what)?, direct_trace::skip()?))
+    }).map_err(|e| format!("{what} prep: {e}"))?)
+}
+
+/// Per full layer and cache chunk: the chunk's keys in the value cache's row order and the
+/// transposed values of its pages, written to the shared staging buffers of the page programs.
+fn prepare_pf_stage_dags(session: &mut DagSession, pk: &PageKernels<'_>, layout: &ModelLayout) -> Result<Vec<Vec<PreparedDag>>> {
+    let pg = &layout.pages;
+    let page_bytes = u64::from(PF_PAGE) * u64::from(HEAD_DIM) * 2;
+    let half_head_bytes = u64::from(PV_CHUNK) * u64::from(HEAD_DIM) * 2;
+    let pages_per_half = (PV_CHUNK / PF_PAGE) as usize;
+    let mut all = Vec::with_capacity(N_LAYERS / 4);
+    for l in (0..N_LAYERS).filter(|&l| is_full_layer(l)) {
+        let ls = &layout.layers[l];
+        let mut stages = Vec::with_capacity(MAX_CHUNKS as usize);
+        for c in 0..MAX_CHUNKS as usize {
+            let keys = ls.k_chunk(c)?;
+            stages.push(session.prepare_tiled_windows_reusing(&[], |b| {
+                let mut nodes = vec![Node {
+                    op: program::stage_keys(b, pk, [HEAD_DIM, KV_CHUNK, N_KV_HEADS], keys, layout.chunk_starts[c], pg.stage_k, pg.stage_org)?,
+                    after: vec![],
+                }];
+                for head in 0..N_KV_HEADS as usize {
+                    for page in 0..PF_PAGES {
+                        let half = ls.v_half_chunk(c * (PF_PAGES / pages_per_half) + page / pages_per_half)?;
+                        let values = half.subspan(head as u64 * half_head_bytes + (page % pages_per_half) as u64 * page_bytes, page_bytes)?;
+                        let op = program::transpose_values(HEAD_DIM, PF_PAGE, pg.identity, values, pg.stage_vt(head, page)?)?;
+                        nodes.push(Node { op, after: vec![] });
+                    }
+                }
+                Ok(direct_trace::thin(direct_trace::edges(b, nodes, &[], &[], &format!("pf_stage[{l},{c}]"))?, direct_trace::skip()?))
+            }).map_err(|e| format!("pf_stage[{l},{c}] prep: {e}"))?);
+        }
+        all.push(stages);
+    }
+    Ok(all)
 }
 
 fn prepare_prefill_dags(
     session: &mut DagSession,
     bound: &Bound<'_>,
+    pk: &PageKernels<'_>,
     slots: Slots,
     texts: &Texts,
     layout: &ModelLayout,
 ) -> Result<PrefillDags> {
     let embed_dag = session.prepare(|b| build_pf_embed_nodes(b, bound, slots, texts, layout))?;
+    let skip = direct_trace::skip()?;
     let pf_reuse = pf_scratch_reuse(layout);
     let n_groups = N_LAYERS / 4;
+    let pf = &layout.prefill;
+    let pg = &layout.pages;
 
-    // 1. 13 fused prefill groups: 3 in-place SWA layers + Global layer pre
     let mut pf_group_pre = Vec::with_capacity(n_groups);
-    let mut pf_short_post = Vec::with_capacity(n_groups);
-    let mut pf_post_a = Vec::with_capacity(n_groups);
-    let mut pf_post_b = Vec::with_capacity(n_groups);
+    let mut pf_post = Vec::with_capacity(n_groups);
     for g in 0..n_groups {
         let base_l = 4 * g;
-        let full_l = base_l + 3;
+        let full_l = base_l + PF_SWA_FUSED;
         pf_group_pre.push(session.prepare_tiled_windows_reusing(&pf_reuse, |b| {
-            let mut nodes = Vec::with_capacity(128);
+            let mut nodes = Vec::with_capacity(256);
+            let mut marks = Vec::new();
             let mut prev_tail: Option<usize> = None;
             for (idx, l) in (base_l..full_l).enumerate() {
                 let start = nodes.len();
+                marks.push((start, format!("layer {l} projections")));
                 append_pf_pre_nodes(&mut nodes, b, bound, slots, texts, layout, l)?;
                 if let Some(t) = prev_tail { nodes[start].after.push(t); }
-                append_pf_swa_inplace_nodes(&mut nodes, b, bound, slots, texts, layout, l, idx)?;
-                let ao_in = layout.fp8.map_or(layout.prefill.ao_flat_swa[idx], |f| f.pf_ao_swa[idx]);
+                marks.push((nodes.len(), format!("layer {l} window attention")));
+                append_pf_swa_nodes(&mut nodes, b, bound, pk, slots, texts, layout, l, idx)?;
+                let ao_in = layout.fp8.map_or(pf.ao_flat_swa[idx], |f| f.pf_ao_swa[idx]);
+                marks.push((nodes.len(), format!("layer {l} output and MLP")));
                 append_pf_post_nodes(&mut nodes, b, bound, slots, texts, layout, l, ao_in)?;
                 prev_tail = Some(nodes.len() - 1);
             }
             let start = nodes.len();
+            marks.push((start, format!("layer {full_l} projections")));
             append_pf_pre_nodes(&mut nodes, b, bound, slots, texts, layout, full_l)?;
             if let Some(t) = prev_tail { nodes[start].after.push(t); }
-            Ok(b.with_tiled_reuse(nodes, &pf_reuse).map_err(|e| format!("pf_group_pre[{g}] edges: {e}"))?)
+            Ok(direct_trace::thin(direct_trace::edges(b, nodes, &pf_reuse, &marks, &format!("pf_group_pre[{g}]"))?, skip))
         }).map_err(|e| format!("pf_group_pre[{g}] prep: {e}"))?);
 
-        // Short-context Global post (base + PREFILL_ROWS <= SWA_RING): short_stage + 8x 64-token attention + post
-        let ls = &layout.layers[full_l];
-        let pf = &layout.prefill;
         let f8 = fp8_ctx(slots, layout, |l| l.prefill);
         let pf_ao_in = f8_in(f8, |a| a.ao, pf.ao_flat);
-        let pf_ao_sub = |s: usize| -> Result<Span> {
-            match &layout.fp8 {
+        pf_post.push(session.prepare_tiled_windows_reusing(&pf_reuse, |b| {
+            let mut nodes = Vec::with_capacity(32);
+            nodes.push(Node { op: program::finish(b, pk, [PF_M_ATTN, PagesScratch::PAGE_CHANNELS, PF_UNITS], HEAD_DIM, pg.sums, pg.out)?, after: vec![] });
+            let mut marks = vec![(0, "the attention finish".to_string()), (1, "the attention gate".to_string())];
+            append_pf_gate_nodes(&mut nodes, b, bound, slots, texts, layout, full_l, pg.out, |s| match &layout.fp8 {
                 Some(f) => f.pf_ao_sub(s),
                 None => pf.ao_sub(s),
-            }
-        };
-        let k0 = ls.k_chunk(0)?;
-        let v0 = ls.v_half_chunk(0)?;
-        pf_short_post.push(session.prepare_tiled_windows_reusing(&pf_reuse, |b| {
-            let mut nodes = Vec::with_capacity(80);
-            let st_args = texts.programs[slots.short_stage].args(&[k0, v0, pf.stage_swa_k, pf.stage_swa_v])?;
-            nodes.push(Node { op: Operation::Tpc(bound.launch(b, slots.short_stage, &st_args)?), after: vec![] });
-            let probs_slots = [pf.probs_short_a, pf.probs_short_b];
-            let mut prev_pv: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
-            for sub in 0..PF_SUBS {
-                let pp = sub & 1;
-                let probs_buf = probs_slots[pp];
-                let q_s = pf.q_sub(sub)?;
-                let g_s = pf.gate_sub(sub)?;
-                let ao_s = pf_ao_sub(sub)?;
-                let sc_s = pf.scores_swa_all[sub].subspan(0, pf.scores_short_a.bytes())?;
-                let aog_s = pf.ao_grouped_all[sub].subspan(0, pf.ao_short_a.bytes())?;
-                for op in Dense::attn_scores(PF_M_ATTN, SWA_RING).products([q_s, pf.stage_swa_k, sc_s])? {
-                    nodes.push(Node { op, after: vec![] });
-                }
-                let sm = texts.programs[slots.pf_softmax_short_full].args(&[sc_s, pf.cursors[sub], probs_buf])?;
-                nodes.push(Node { op: Operation::Tpc(bound.launch(b, slots.pf_softmax_short_full, &sm)?), after: prev_pv[pp].clone() });
-                prev_pv[pp].clear();
-                for op in Dense::attn_values(PF_M_ATTN, SWA_RING).products([probs_buf, pf.stage_swa_v, aog_s])? {
-                    let id = nodes.len();
-                    nodes.push(Node { op, after: vec![] });
-                    prev_pv[pp].push(id);
-                }
-                let op = scaled_op(b, bound, texts, slots.pf_attn_gate, f8.map(|f| f.0.pf_attn_gate), [aog_s, g_s], ls.scale, ao_s)?;
-                nodes.push(Node { op, after: vec![] });
-            }
+            })?;
+            marks.push((nodes.len(), "the output and MLP".to_string()));
             append_pf_post_nodes(&mut nodes, b, bound, slots, texts, layout, full_l, pf_ao_in)?;
-            Ok(b.with_tiled_reuse(nodes, &pf_reuse).map_err(|e| format!("pf_short_post[{g}] edges: {e}"))?)
-        }).map_err(|e| format!("pf_short_post[{g}] prep: {e}"))?);
+            Ok(direct_trace::thin(direct_trace::edges(b, nodes, &pf_reuse, &marks, &format!("pf_post[{g}]"))?, skip))
+        }).map_err(|e| format!("pf_post[{g}] prep: {e}"))?);
+    }
 
-        // Long-context Global post_a / post_b (fusing 8x gate_f32 + post)
-        for (acc_idx, dst_vec) in [(0usize, &mut pf_post_a), (1usize, &mut pf_post_b)] {
-            dst_vec.push(session.prepare_tiled_windows_reusing(&pf_reuse, |b| {
-                let mut nodes = Vec::with_capacity(24);
-                for s in 0..PF_SUBS {
-                    let op = scaled_op(
-                        b,
-                        bound,
-                        texts,
-                        slots.pf_attn_gate_f32,
-                        f8.map(|f| f.0.pf_attn_gate_f32),
-                        [pf.accums[s].o[acc_idx], pf.gate_sub(s)?],
-                        ls.scale,
-                        pf_ao_sub(s)?,
-                    )?;
-                    nodes.push(Node { op, after: vec![] });
-                }
-                append_pf_post_nodes(&mut nodes, b, bound, slots, texts, layout, full_l, pf_ao_in)?;
-                Ok(b.with_tiled_reuse(nodes, &pf_reuse).map_err(|e| format!("pf_post[{g},{acc_idx}] edges: {e}"))?)
-            }).map_err(|e| format!("pf_post[{g},{acc_idx}] prep: {e}"))?);
+    let pf_stage = prepare_pf_stage_dags(session, pk, layout)?;
+    let mut pf_pages = [Vec::with_capacity(PF_PAGES), Vec::with_capacity(PF_PAGES)];
+    for (first, programs) in pf_pages.iter_mut().enumerate() {
+        for pages in 1..=PF_PAGES {
+            programs.push(prepare_pf_pages_dag(session, pk, layout, pages, first == 1)?);
         }
     }
 
-    // 2. 8 shared fused multi-page 4K SRAM FA2 DAGs (1 run_streamed call per 16K chunk!)
-    let pf_glb_first = [
-        prepare_pf_glb_4k_multi_dag(session, bound, slots, texts, layout, 1, true)?,
-        prepare_pf_glb_4k_multi_dag(session, bound, slots, texts, layout, 2, true)?,
-        prepare_pf_glb_4k_multi_dag(session, bound, slots, texts, layout, 3, true)?,
-        prepare_pf_glb_4k_multi_dag(session, bound, slots, texts, layout, 4, true)?,
-    ];
-    let pf_glb_merge4_bb = prepare_pf_glb_4k_multi_dag(session, bound, slots, texts, layout, 4, false)?;
-    let pf_glb_merge_b = [
-        prepare_pf_glb_4k_multi_dag(session, bound, slots, texts, layout, 1, false)?,
-        prepare_pf_glb_4k_multi_dag(session, bound, slots, texts, layout, 2, false)?,
-        prepare_pf_glb_4k_multi_dag(session, bound, slots, texts, layout, 3, false)?,
-    ];
+    Ok(PrefillDags { embed_dag, pf_group_pre, pf_stage, pf_pages, pf_post })
+}
 
-    Ok(PrefillDags {
-        embed_dag,
-        pf_group_pre,
-        pf_short_post,
-        pf_glb_first,
-        pf_glb_merge4_bb,
-        pf_glb_merge_b,
-        pf_post_a,
-        pf_post_b,
-    })
+/// Pages of chunk `chunk` that a tile ending at position `end` (exclusive) attends.
+// TODO(rusty-bends-overhaul): prove the page programs of a tile cover every key up to the
+// tile's end exactly once: chunk c takes pages min(PF_PAGES, ceil(end / PF_PAGE) - c * PF_PAGES).
+fn pf_chunk_pages(end: u32, chunk: usize) -> usize {
+    (end.div_ceil(PF_PAGE) as usize).saturating_sub(chunk * PF_PAGES).min(PF_PAGES)
+}
+
+/// The programs of one 512-row prefill tile at `base`, in order, with a short kind name.
+fn pf_programs<'a>(pfd: &'a PrefillDags, base: u32) -> Vec<(&'static str, &'a PreparedDag)> {
+    let mut v = vec![("embed", &pfd.embed_dag)];
+    let end = base + PREFILL_ROWS;
+    for g in 0..pfd.pf_group_pre.len() {
+        v.push(("pre", &pfd.pf_group_pre[g]));
+        for (c, stage) in pfd.pf_stage[g].iter().enumerate() {
+            let pages = pf_chunk_pages(end, c);
+            if pages == 0 {
+                break;
+            }
+            v.push(("stage", stage));
+            v.push(("pages", &pfd.pf_pages[usize::from(c == 0)][pages - 1]));
+        }
+        v.push(("post", &pfd.pf_post[g]));
+    }
+    v
 }
 
 pub(super) struct DraftDags {
@@ -1968,6 +1930,7 @@ impl ResidentModel {
 
         let mut texts = Texts::new();
         let mut slots = Slots::load_all(&mut texts, kernels_dir)?;
+        let page_texts = PageTexts::load(kernels_dir)?;
         if fp8 {
             slots.fp8 = Some(super::catalog::Fp8Slots::load_all(&mut texts, kernels_dir)?);
         }
@@ -1990,6 +1953,13 @@ impl ResidentModel {
             let _ = session.set_completion_spin_limit(std::time::Duration::from_millis(10));
         }
         session.install_h6(&coeffs)?;
+        if std::env::var_os("GAUDIUM_PAGES_BENCH").is_some() {
+            // Scratch-only timing of attention building blocks: no weights are loaded.
+            let run = crate::engine::direct_pages::bench::run(&mut session, kernels_dir);
+            session.close()?;
+            run?;
+            return Err("GAUDIUM_PAGES_BENCH finished: no model was loaded".into());
+        }
 
         let hbm = session.alloc_hbm_aligned(req_hbm, 4096)?;
         let mut layout =
@@ -2008,11 +1978,7 @@ impl ResidentModel {
                 ),
             };
             let dense_sram = sz_nrm * 2 + sz_act + sz_ao * 3;
-            let sz_sc4k = u64::from(PF_M_ATTN) * 4096 * 2;
-            let sz_pr4k = u64::from(PF_M_ATTN) * 4096 * 2;
-            let sz_pv4k = u64::from(PF_M_ATTN) * u64::from(HEAD_DIM) * 2;
-            let fa4k_sram = (sz_sc4k + sz_pr4k + sz_pv4k) * 2;
-            let total_sram = dense_sram.max(fa4k_sram);
+            let total_sram = dense_sram;
             let sram = session.alloc_sram_aligned(total_sram, 128)?;
             let mut off = 0u64;
             let mut take = |len: u64| -> Result<Span> {
@@ -2035,23 +2001,13 @@ impl ResidentModel {
                 layout.prefill.ao_flat_swa[2] = take(sz_ao)?;
                 layout.prefill.ao_flat = layout.prefill.ao_flat_swa[0];
             }
-
-            // Alias SRAM[0..32.5 MiB] for prefill 4K FA2
-            let mut poff = 0u64;
-            let mut ptake = |len: u64| -> Result<Span> {
-                let sp = sram.span().subspan(poff, len)?;
-                poff += len;
-                Ok(sp)
-            };
-            layout.prefill.sram_4k_scores = [ptake(sz_sc4k)?, ptake(sz_sc4k)?];
-            layout.prefill.sram_4k_probs = [ptake(sz_pr4k)?, ptake(sz_pr4k)?];
-            layout.prefill.sram_4k_pv = [ptake(sz_pv4k)?, ptake(sz_pv4k)?];
         }
 
         let bound = texts.stage(|_, k| {
             let h = session.stage_kernel(&k)?;
             Ok((h, k))
         })?;
+        let page_kernels = page_texts.stage(&mut session)?;
 
         live.set_phase("loading", "preparing Direct-SCAL programs");
         let stage_dags = prepare_stage_dags(&mut session, &bound, slots, &texts, &layout)?;
@@ -2086,7 +2042,7 @@ impl ResidentModel {
             fp_blk.command_pages,
             session.free_command_pages()
         );
-        let prefill_dags = prepare_prefill_dags(&mut session, &bound, slots, &texts, &layout)?;
+        let prefill_dags = prepare_prefill_dags(&mut session, &bound, &page_kernels, slots, &texts, &layout)?;
         let fp_pf = session.command_footprint();
         eprintln!(
             "[mg-direct] prefill-512 DAGs ready (cmd_pages={}, free_pages={})",
@@ -2125,9 +2081,13 @@ impl ResidentModel {
         eprintln!("[mg-direct] uploading weights...");
         live.set_phase("loading", "uploading Muse Glimmer weights");
 
+        // A timing run with an engine class left out computes nothing: it needs no weights.
+        let timing_only = direct_trace::skip()?.is_some();
         let store = SafetensorsStore::open(model_dir)?;
         let t_up = std::time::Instant::now();
-        upload_all_weights(&mut session, hbm, &layout, &store, spec, fp8_files, live)?;
+        if !timing_only {
+            upload_all_weights(&mut session, hbm, &layout, &store, spec, fp8_files, live)?;
+        }
         if fp8 {
             eprintln!(
                 "[mg-direct] FP8 dense weights quantised and uploaded in {:.1} s",
@@ -2136,7 +2096,7 @@ impl ResidentModel {
         }
         eprintln!("[mg-direct] weights uploaded");
 
-        Ok(Self {
+        let mut model = Self {
             session,
             hbm,
             layout,
@@ -2152,7 +2112,16 @@ impl ResidentModel {
             prefill_dags,
             draft_dags,
             taps,
-        })
+        };
+        if let Some(v) = std::env::var_os("GAUDIUM_MG_PF_PROF") {
+            let bases = crate::engine::direct_trace::bases(&v.to_string_lossy());
+            model.profile_prefill(&bases)?;
+        }
+        if timing_only {
+            model.close()?;
+            return Err("GAUDIUM_DIRECT_SKIP timing run finished: no weights were loaded".into());
+        }
+        Ok(model)
     }
 
     /// A request starts: `tap` receives its readouts, if it asked for any.
@@ -2200,16 +2169,17 @@ impl ResidentModel {
 
     /// Run a decode program. The previous step's readouts are published
     /// meanwhile: their readers work on copies, so the program may write the
-    /// tapped planes.
+    /// tapped planes. `what` names the submission in a marked step profile.
     fn run_beside(
         taps: Option<&mut Taps>,
         session: &mut DagSession,
         seq: &[&PreparedDag],
+        what: &str,
     ) -> Result<()> {
         match taps {
-            Some(taps) => taps.beside(|| session.run_sequence(seq))??,
-            None => session.run_sequence(seq)?,
-        };
+            Some(taps) => taps.beside(|| direct_trace::run_marked(session, seq, false, what))??,
+            None => direct_trace::run_marked(session, seq, false, what)?,
+        }
         Ok(())
     }
 
@@ -2275,7 +2245,7 @@ impl ResidentModel {
         if readout {
             seq.push(self.block_readout_dag.as_ref().ok_or("missing block readout plan")?);
         }
-        Self::run_beside(self.taps.as_mut(), &mut self.session, &seq)
+        Self::run_beside(self.taps.as_mut(), &mut self.session, &seq, "block pass")
     }
 
     /// FP8 calibration pass (BF16 weights): one 16-row block forward over `tokens` at `base`,
@@ -2410,14 +2380,8 @@ impl ResidentModel {
         }
         self.session
             .upload_range(self.hbm, self.layout.offset(pf.tok_ids), &ids)?;
-        for s in 0..PF_SUBS {
-            let c = (base + (s as u32) * super::PF_SUB) as i32;
-            self.session.upload_range(
-                self.hbm,
-                self.layout.offset(pf.cursors[s]),
-                &c.to_le_bytes(),
-            )?;
-        }
+        // Every prompt kernel takes the tile's first position and its own offset in the tile.
+        self.session.upload_range(self.hbm, self.layout.offset(pf.cursors[0]), &(base as i32).to_le_bytes())?;
         if !embeds.is_empty() {
             self.session.run_sequence(&[&self.prefill_dags.embed_dag])?;
             for &(row, row_data) in embeds {
@@ -2429,53 +2393,99 @@ impl ResidentModel {
                 self.session.upload_range(self.hbm, off, &bytes)?;
             }
         }
-        let active = active_chunks_for(base + PREFILL_ROWS - 1);
-        let use_short_glb = base + PREFILL_ROWS <= SWA_RING;
-        let pfd = &self.prefill_dags;
-        let prof = base == 0 && std::env::var_os("GAUDIUM_MG_PF_PROF").is_some();
-        let t_all = std::time::Instant::now();
-        let mut t_pre_swa = 0.0f64;
-        let mut t_glb = 0.0f64;
-        if embeds.is_empty() {
-            self.session.run_streamed(&pfd.embed_dag)?;
+        let skip = usize::from(!embeds.is_empty());
+        for (_, dag) in pf_programs(&self.prefill_dags, base).into_iter().skip(skip) {
+            self.session.run_streamed(dag)?;
         }
-        for g in 0..pfd.pf_group_pre.len() {
-            let t0 = std::time::Instant::now();
-            self.session.run_streamed(&pfd.pf_group_pre[g])?;
-            let t1 = std::time::Instant::now();
-            t_pre_swa += (t1 - t0).as_secs_f64() * 1e3;
-            if use_short_glb {
-                self.session.run_streamed(&pfd.pf_short_post[g])?;
-            } else {
-                let stages = &self.stage_dags[g];
-                let n = active.clamp(1, stages.len());
-                let total_pages = (base + PREFILL_ROWS).div_ceil(4096) as usize;
-                for (c, stage) in stages[..n].iter().enumerate() {
-                    self.session.run_streamed(stage)?;
-                    let pages_in_chunk = total_pages.saturating_sub(c * 4).clamp(1, 4);
-                    if c == 0 {
-                        self.session.run_streamed(&pfd.pf_glb_first[pages_in_chunk - 1])?;
-                    } else if pages_in_chunk == 4 {
-                        self.session.run_streamed(&pfd.pf_glb_merge4_bb)?;
-                    } else {
-                        self.session.run_streamed(&pfd.pf_glb_merge_b[pages_in_chunk - 1])?;
+        Ok(())
+    }
+
+    /// Time breakdown of single prefill tiles at the given bases (`GAUDIUM_MG_PF_PROF`).
+    /// Runs before any request: every tile executes on whatever the caches hold, which does
+    /// not change the timing, and a prompt overwrites the rows it leaves behind.
+    pub(super) fn profile_prefill(&mut self, bases: &[u32]) -> Result<()> {
+        use crate::engine::direct_trace::{capture, Split};
+        use std::collections::BTreeMap;
+        let tokens = [1u32; PREFILL_ROWS as usize];
+        for &base in bases {
+            if !base.is_multiple_of(PREFILL_ROWS) || base > MAX_CTX - PREFILL_ROWS {
+                return Err(format!("prefill profile base {base} is not a tile start").into());
+            }
+            let mut wall = Vec::new();
+            for _ in 0..5 {
+                let t = std::time::Instant::now();
+                self.prefill_chunk_256(&tokens, base, &[])?;
+                wall.push(t.elapsed().as_secs_f64() * 1e3);
+            }
+            wall.sort_by(f64::total_cmp);
+            let programs = pf_programs(&self.prefill_dags, base);
+            // Device start and end of every program and the gaps between them (50 MHz ticks),
+            // with the host's own time around each: [count, span, gap to the one before, host].
+            let mut host: BTreeMap<&str, (u32, f64, f64, f64)> = BTreeMap::new();
+            let dags: Vec<&PreparedDag> = programs.iter().map(|p| p.1).collect();
+            match self.session.run_sequence_traced(&dags) {
+                Ok(seq) => {
+                    for (&(kind, _), run) in programs.iter().zip(&seq.runs) {
+                        let e = host.entry(kind).or_default();
+                        let h = &run.host;
+                        let spent = h.validation + h.mme_setup + h.mme_apply + h.mme_reset + h.encoding + h.submission
+                            + h.counters + h.clear_readback + h.mme_check + h.mme_readback;
+                        e.0 += 1;
+                        if let Some(m) = run.device {
+                            e.1 += m.span_ticks as f64 / 50.0;
+                            e.2 += m.gap_ticks.unwrap_or(0) as f64 / 50.0;
+                        }
+                        e.3 += spent.as_secs_f64() * 1e6;
                     }
+                    eprintln!("[mg-pf-prof] base={base} marked sequence wall_ms={:.2}", seq.wall.as_secs_f64() * 1e3);
                 }
-                if total_pages % 2 == 1 {
-                    self.session.run_streamed(&pfd.pf_post_a[g])?;
-                } else {
-                    self.session.run_streamed(&pfd.pf_post_b[g])?;
+                Err(e) => eprintln!("[mg-pf-prof] base={base} no program markers: {e}"),
+            }
+            // Each distinct program is captured once; repeats are scaled by their count.
+            let mut unique: Vec<(&str, &PreparedDag, u64)> = Vec::new();
+            for &(kind, dag) in &programs {
+                match unique.iter_mut().find(|u| std::ptr::eq(u.1, dag)) {
+                    Some(u) => u.2 += 1,
+                    None => unique.push((kind, dag, 1)),
                 }
             }
-            t_glb += t1.elapsed().as_secs_f64() * 1e3;
-        }
-        if prof {
             eprintln!(
-                "[mg-pf-prof] chunk0 total={:.2}ms: swa39+pre(13)={:.2}ms glb13+post(13)={:.2}ms",
-                t_all.elapsed().as_secs_f64() * 1e3,
-                t_pre_swa,
-                t_glb,
+                "[mg-pf-prof] base={base} programs={} tile_ms median={:.2} min={:.2}",
+                programs.len(),
+                wall[wall.len() / 2],
+                wall[0]
             );
+            let mut dev: BTreeMap<&str, Split> = BTreeMap::new();
+            let mut shown = std::collections::BTreeSet::new();
+            for (kind, dag, times) in unique {
+                // Not every program can be traced; the host times above still stand.
+                let (split, steps) = match capture(&mut self.session, dag) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        eprintln!("[mg-pf-prof] base={base} {kind}: no device trace: {e}");
+                        continue;
+                    }
+                };
+                dev.entry(kind).or_default().add(&split, times);
+                if shown.insert(kind) {
+                    for s in steps {
+                        eprintln!(
+                            "[mg-pf-step] base={base} {kind} {} {:?} {:.2} {:.2}",
+                            s.engine,
+                            s.nodes,
+                            s.start as f64 / 50.0,
+                            s.end as f64 / 50.0
+                        );
+                    }
+                }
+            }
+            for (kind, (n, span, gap, us)) in &host {
+                let line = format!("[mg-pf-prof] base={base} {kind}: programs={n} device_ms={:.2} gap_ms={:.2} host_ms={:.2}", span / 1e3, gap / 1e3, us / 1e3);
+                match dev.get(kind) {
+                    Some(split) => eprintln!("{line} {split}"),
+                    None => eprintln!("{line}"),
+                }
+            }
         }
         Ok(())
     }
@@ -2565,7 +2575,7 @@ impl ResidentModel {
         if need_logits {
             seq.push(&self.readout_dag);
         }
-        Self::run_beside(self.taps.as_mut(), &mut self.session, &seq)
+        Self::run_beside(self.taps.as_mut(), &mut self.session, &seq, "one-row step")
     }
 
     pub(super) fn read_logits_f32(&mut self) -> Result<Vec<f32>> {
@@ -2645,6 +2655,64 @@ impl ResidentModel {
 #[cfg(test)]
 mod exact_tests {
     use super::*;
+
+    #[test]
+    fn page_programs_cover_every_key_of_a_tile_once() {
+        let chunks = MAX_CHUNKS as usize;
+        // tile starts on and off the 512 grid, around page and chunk edges, and at the end
+        let mut bases: Vec<u32> = (0..80).map(|t| t * PREFILL_ROWS).collect();
+        bases.extend([1, 100, 3583, 3585, 4095, 16383, 16385, 65535, 500_000, MAX_CTX - PREFILL_ROWS]);
+        for base in bases {
+            let end = base + PREFILL_ROWS;
+            let pages: Vec<usize> = (0..chunks).map(|c| pf_chunk_pages(end, c)).collect();
+            let used = pages.iter().take_while(|&&p| p > 0).count();
+            // chunks in order with no gap, every used chunk but the last one whole
+            assert!(pages[used..].iter().all(|&p| p == 0), "base {base}");
+            assert!(pages[..used - 1].iter().all(|&p| p == PF_PAGES), "base {base}");
+            // the pages reach the tile's last row and stop within a page of it
+            let keys = pages.iter().sum::<usize>() as u64 * u64::from(PF_PAGE);
+            assert!(keys >= u64::from(end) && keys < u64::from(end) + u64::from(PF_PAGE), "base {base}");
+            // the staged chunk holds every page a program reads
+            assert!(pages.iter().all(|&p| p * PF_PAGE as usize <= KV_CHUNK as usize));
+        }
+    }
+
+    #[test]
+    fn page_scratch_matches_the_units_it_serves() {
+        let l = ModelLayout::build_mode(0x1001_6000_8000_0000, 256 << 30, false, false).unwrap();
+        let pg = &l.pages;
+        let units = u64::from(PF_UNITS);
+        assert_eq!(PF_UNITS, 16);
+        assert_eq!(pg.sums.bytes(), units * PagesScratch::PARTIAL_BYTES);
+        assert_eq!(pg.partials.bytes(), PF_PAGES as u64 * pg.sums.bytes());
+        assert_eq!(pg.out.bytes(), units * u64::from(PF_M_ATTN) * u64::from(HEAD_DIM) * 4);
+        assert_eq!(pg.stage_k.bytes(), l.layers[3].k_chunk(0).unwrap().bytes());
+        // the last partial of the last page ends the buffer; gate inputs tile the output
+        let last = pg.partial(PF_PAGES - 1, PF_UNITS - 1).unwrap();
+        assert_eq!(last.address() + last.bytes(), pg.partials.address() + pg.partials.bytes());
+        assert!(pg.partial(PF_PAGES, 0).is_err());
+        let g = PagesScratch::gate_in(pg.out, PF_SUBS - 1).unwrap();
+        assert_eq!(g.address() + g.bytes(), pg.out.address() + pg.out.bytes());
+        // a partial is the head's channels and one row of sums for each box of its weights
+        assert_eq!(PagesScratch::PAGE_CHANNELS, HEAD_DIM + crate::engine::direct_pages::kernels::sum_rows(PF_PAGE));
+        assert_eq!(PagesScratch::RING_CHANNELS, HEAD_DIM + crate::engine::direct_pages::kernels::sum_rows(SWA_RING));
+        for s in pg.swa_sums {
+            assert_eq!(s.bytes(), units * PagesScratch::RING_PARTIAL_BYTES);
+        }
+        // every transposed value block is distinct and exactly its values
+        let ops = pg.value_operands().unwrap();
+        assert_eq!(ops.len(), 2 * (PF_PAGES + PF_SWA_FUSED));
+        for (i, (a, keys)) in ops.iter().enumerate() {
+            assert_eq!(a.bytes(), u64::from(HEAD_DIM) * u64::from(*keys) * 2);
+            assert!(ops[..i].iter().all(|(b, _)| !a.overlaps(*b)));
+        }
+        assert!(pg.stage_vt(2, 0).is_err() && pg.stage_vt(0, PF_PAGES).is_err() && pg.swa_vt(0, 2).is_err());
+        for (i, s) in pg.slots.iter().enumerate() {
+            assert_eq!(s.bytes(), PagesScratch::PAGE_SLOT_BYTES);
+            assert!(s.bytes() >= u64::from(SWA_RING) * u64::from(PF_M_ATTN) * 2);
+            assert!(pg.slots[..i].iter().all(|o| !o.overlaps(*s)));
+        }
+    }
 
     #[test]
     fn verifier_never_skips_a_visible_chunk_or_reads_beyond_the_target() {

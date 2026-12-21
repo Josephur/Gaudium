@@ -914,10 +914,8 @@ impl Section {
     }
     fn ordered(&self, b: &DagBinder<'_>, lib: &Ready<'_>) -> Result<Vec<Node>> {
         let nodes = self.gated(b, lib)?;
-        if !self.list {
-            return Ok(nodes);
-        }
-        list::schedule(b, nodes, &self.gated_times()?)
+        let nodes = if self.list { list::schedule(b, nodes, &self.gated_times()?)? } else { nodes };
+        Ok(crate::engine::direct_trace::thin(nodes, crate::engine::direct_trace::skip()?))
     }
     pub(super) fn build(&self, s: &mut DagSession, lib: &Ready<'_>) -> Result<Compiled> {
         let prog = s

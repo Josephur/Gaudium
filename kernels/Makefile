@@ -59,6 +59,8 @@ $(KDIR)/sim_check: $(ROOT)/sim/sim_check.cpp | $(KDIR)
 	$(CXX) -O1 -std=c++17 -I$(HABANA_TOOLS)/include -I$(HABANA_INC) $< -o $@ -L$(HABANA_TOOLS) -ltpc_tests_core_ext -ldl
 
 sim-run: $(KDIR)/gdn_postd_gaudi2.o $(KDIR)/gdn_postdz_gaudi2.o $(KDIR)/gdn_postdpz_gaudi2.o \
+         $(ATTN_COLS_OBJS) \
+         $(KDIR)/mg_swiglu_bf16_gaudi2.o $(KDIR)/mg_attn_gate_gaudi2.o \
          $(KDIR)/direct_silu_gaudi2.o $(KDIR)/direct_swiglu_gaudi2.o $(KDIR)/direct_embed_gaudi2.o $(KDIR)/direct_wave_plan_gaudi2.o \
   $(KDIR)/ple_gather_gaudi2.o $(KDIR)/libgaudium_mme.so $(KDIR)/moe_wave_plan_gaudi2.o $(KDIR)/moe_wave_plan_fp8_gaudi2.o \
   $(KDIR)/gdn_relayout_gaudi2.o $(KDIR)/gdn_relayouts_gaudi2.o \
@@ -69,6 +71,8 @@ sim-run: $(KDIR)/gdn_postd_gaudi2.o $(KDIR)/gdn_postdz_gaudi2.o $(KDIR)/gdn_post
   $(KDIR)/moe_ar2_expand_gaudi2.o $(KDIR)/moe_ar3_expand_gaudi2.o $(KDIR)/moe_ar4_expand_gaudi2.o $(KDIR)/moe_ar2_expandd_gaudi2.o $(KDIR)/moe_ar3_expandd_gaudi2.o $(KDIR)/moe_ar4_expandd_gaudi2.o \
   $(KDIR)/moe_act_gaudi2.o $(KDIR)/moe_act_fp8_gaudi2.o $(KDIR)/hc_combine_gaudi2.o $(KDIR)/hc_combine_fp8_gaudi2.o $(KDIR)/hc_comb_norm_gaudi2.o $(KDIR)/hc_comb_norm_fp8_gaudi2.o \
   $(KDIR)/attn_post_f32_g2q8_gaudi2.o $(KDIR)/attn_post_f32_fp8_g2q8_gaudi2.o $(KDIR)/gdn_postd_k16r2s_gaudi2.o $(KDIR)/gdn_postd_fp8_k16r2s_gaudi2.o \
+  $(KDIR)/moe_idx_gu_gaudi2.o $(KDIR)/moe_idx_gu_fp8_gaudi2.o $(KDIR)/moe_routesg_gaudi2.o $(KDIR)/hc_norm_gaudi2.o \
+  $(KDIR)/moe_idx_dn_gaudi2.o $(KDIR)/moe_idx_dn_fp8_gaudi2.o $(KDIR)/moe_idx_sum_gaudi2.o \
   $(KDIR)/steer_gaudi2.o $(KDIR)/libgaudium_tpc.so $(KDIR)/libgaudium_st.so $(KDIR)/libgaudium_sr.so
 	LD_LIBRARY_PATH=$(HABANA_TOOLS)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH} $(KDIR)/sim_check $(KDIR)
 

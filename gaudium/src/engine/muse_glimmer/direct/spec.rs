@@ -1052,7 +1052,7 @@ pub(super) fn context_update(resident: &mut ResidentModel) -> Result<()> {
         .draft_dags
         .as_ref()
         .ok_or("drafter DAGs not prepared")?;
-    resident.session.run_streamed(&dd.ctx_whole)?;
+    crate::engine::direct_trace::run_marked(&mut resident.session, &[&dd.ctx_whole], true, "drafter context")?;
     Ok(())
 }
 
@@ -1061,7 +1061,7 @@ pub(super) fn pf_context_update(resident: &mut ResidentModel) -> Result<()> {
         .draft_dags
         .as_ref()
         .ok_or("drafter DAGs not prepared")?;
-    resident.session.run_streamed(&dd.pf_ctx_whole)?;
+    crate::engine::direct_trace::run_marked(&mut resident.session, &[&dd.pf_ctx_whole], true, "drafter prompt context")?;
     Ok(())
 }
 
@@ -1094,7 +1094,7 @@ pub(super) fn draft_block(
             .draft_dags
             .as_ref()
             .ok_or("drafter DAGs not prepared")?;
-        resident.session.run_streamed(&dd.draft_whole)?;
+        crate::engine::direct_trace::run_marked(&mut resident.session, &[&dd.draft_whole], true, "draft block")?;
     }
 
     // Download only rows 1..16 (15 masked draft positions; row 0 is the anchor).
