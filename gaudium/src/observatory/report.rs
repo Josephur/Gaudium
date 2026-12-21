@@ -153,8 +153,8 @@ struct Peaks {
 }
 
 impl Peaks {
-    fn add(&mut self, step: &Step, layer: usize, row: &[Value]) -> Result<()> {
-        if row.len() as u64 != step.rows {
+    fn add(&mut self, step: &Step, sampled_rows: u64, layer: usize, row: &[Value]) -> Result<()> {
+        if row.len() as u64 != sampled_rows {
             return Err("Invalid dense row count");
         }
         for (i, n) in row.iter().enumerate() {
@@ -197,6 +197,8 @@ impl Peaks {
 struct Run {
     model: String,
     precision: String,
+    layers: u64,
+    routed: Option<bool>,
     prompt: u64,
     reused: u64,
     ttft: u64,
@@ -216,20 +218,19 @@ impl Run {
         let model = text(v, "model")?;
         let precision = text(v, "precision")?;
         let sample = text(v, "sample")?;
+        let layers = number(v, "layers")?;
         let prompt = number(v, "prompt")?;
         let ttft = number(v, "ttft_us")?;
         let elapsed = number(v, "elapsed_us")?;
         let id = number(v, "step")?;
         let dropped = number(v, "dropped")?;
         let reused = number(v, "reused")?;
-        let routed = model == "Qwen4-35B-A3B";
-        let layers = if routed { 40 } else { 64 };
         if text(v, "schema")? != SCHEMA
             || text(v, "backend")? != "direct"
             || number(v, "arc")? != 49
             || !matches!(precision, "FP8" | "BF16")
-            || !(routed || model == "Qwen3.8-27B")
-            || number(v, "layers")? != layers
+            || model.is_empty()
+            || !(1..=64).contains(&layers)
             || layer.is_some_and(|n| n >= layers as usize)
             || prompt == 0
             || reused > prompt
@@ -249,6 +250,7 @@ impl Run {
             if id <= prev
                 || model != self.model
                 || precision != self.precision
+                || layers != self.layers
                 || prompt != self.prompt
                 || ttft != self.ttft
             {
@@ -258,6 +260,7 @@ impl Run {
         } else {
             self.model = model.into();
             self.precision = precision.into();
+            self.layers = layers;
             self.prompt = prompt;
             self.ttft = ttft;
             self.prefill = id == 0;
@@ -292,6 +295,26 @@ impl Run {
             read: number(v, "sample_us")?,
             host: v.get("host").map(Host::parse).transpose()?,
         };
+        let has_routes = v.get("routes").is_some();
+        let has_peaks = v.get("bf16_peaks").is_some();
+        let routed = if sample == "ok" {
+            if has_routes == has_peaks {
+                return Err("Inconsistent sample payload");
+            }
+            if let Some(prev) = self.routed {
+                if prev != has_routes {
+                    return Err("Inconsistent sample payload");
+                }
+            } else {
+                self.routed = Some(has_routes);
+            }
+            has_routes
+        } else {
+            if has_routes || has_peaks {
+                return Err("Inconsistent sample payload");
+            }
+            self.routed.unwrap_or(false)
+        };
         if step.committed == 0
             || step.wall > elapsed
             || (id == 0 && step.committed != 1)
@@ -302,19 +325,28 @@ impl Run {
         {
             return Err("Invalid step bounds");
         }
-        let has_routes = v.get("routes").is_some();
-        let has_peaks = v.get("bf16_peaks").is_some();
-        if has_routes != (routed && sample == "ok") || has_peaks != (!routed && sample == "ok") {
-            return Err("Inconsistent sample payload");
-        }
         if id == 0 {
             return Ok(());
         }
         *self.status.entry(sample.into()).or_default() += 1;
         if sample == "ok" {
-            if !routed && number(v, "channels")? != 16 {
-                return Err("Invalid sample width");
-            }
+            let sampled_rows = if routed {
+                1
+            } else {
+                if number(v, "channels")? != 16 {
+                    return Err("Invalid sample width");
+                }
+                match v.get("sampled_rows") {
+                    Some(_) => {
+                        let sr = number(v, "sampled_rows")?;
+                        if sr == 0 || sr > step.rows {
+                            return Err("Invalid dense row count");
+                        }
+                        sr
+                    }
+                    None => step.rows,
+                }
+            };
             let m = v
                 .get(if routed { "routes" } else { "bf16_peaks" })
                 .and_then(Value::as_array)
@@ -328,9 +360,9 @@ impl Run {
                         .or_insert_with(ExpertLayer::new)
                         .add(id, row)?;
                 } else if layer.is_none_or(|n| i == n) {
-                    self.peaks.add(&step, i, row)?;
+                    self.peaks.add(&step, sampled_rows, i, row)?;
                 } else {
-                    Peaks::default().add(&step, i, row)?;
+                    Peaks::default().add(&step, sampled_rows, i, row)?;
                 }
             }
         }
@@ -443,11 +475,16 @@ impl Run {
             .map(|(k, v)| format!(r#""{k}":{v}"#))
             .collect::<Vec<_>>()
             .join(",");
-        let sample = if self.model == "Qwen4-35B-A3B" {
+        let routed = self
+            .routed
+            .unwrap_or_else(|| self.model == "Qwen4-35B-A3B");
+        let sample = if routed {
             self.expert_json(layer)
         } else {
             self.peaks.json()
         };
+        let mut model = String::new();
+        crate::json::escape_json_into(&mut model, &self.model);
         format!(
             concat!(
                 r#"{{"run":"{}","model":"{}","backend":"direct","precision":"{}","prompt":{},"reused":{},"ttft_us":{},"#,
@@ -459,7 +496,7 @@ impl Run {
                 r#""host_us":{},"largest_bucket":{},"slowest":[{}],"layer_filter":{},{} }}"#
             ),
             id,
-            self.model,
+            model,
             self.precision,
             self.prompt,
             self.reused,
@@ -718,12 +755,40 @@ mod tests {
             read: 0,
             host: None,
         };
-        p.add(&s, 3, &[0x3f80, 0x7fc0, 0x4000, 0x7f80].map(Value::Int))
+        p.add(&s, 4, 3, &[0x3f80, 0x7fc0, 0x4000, 0x7f80].map(Value::Int))
             .unwrap();
         assert_eq!((p.nonfinite, p.nonfinite_proposed), (1, 1));
         assert_eq!(p.peak, Some((0x3f80, 42, 3, 0)));
         assert_eq!(s.outside(), None);
         assert_eq!(percentile(vec![], 95), "null");
         assert_eq!(percentile((1..=100).collect(), 95), "95");
+    }
+
+    #[test]
+    fn report_accepts_any_dense_depth_and_leading_row_samples() {
+        let peaks: Vec<&str> = vec!["[16256]"; 52];
+        let frame = format!(
+            concat!(
+                r#"{{"schema":"{s}","run":"glimmer-1","step":1,"phase":"decode","backend":"direct","#,
+                r#""model":"Muse-Glimmer-1.5-30B","precision":"BF16","layers":52,"position":896,"#,
+                r#""rows":16,"committed":4,"prompt":896,"reused":0,"wall_us":33800,"elapsed_us":233800,"#,
+                r#""ttft_us":200000,"target":{{"runs":28,"submit_us":28800,"doorbell_ns":500,"increments":28,"patched":0,"skipped":0,"passthrough":0}},"#,
+                r#""draft":{{"runs":2,"submit_us":4800,"doorbell_ns":100,"increments":2,"patched":0,"skipped":0,"passthrough":0}},"#,
+                r#""arc":49,"sample":"ok","sample_us":250,"arc_ticks":12500,"dropped":0,"#,
+                r#""host":{{"prepare_us":15,"upload_us":10,"readout_us":19}},"#,
+                r#""channels":16,"sampled_rows":1,"bf16_peaks":[{p}]}}"#
+            ),
+            s = SCHEMA,
+            p = peaks.join(","),
+        );
+        let v = run(&frame, None).unwrap();
+        let r = &v.get("runs").unwrap().as_array().unwrap()[0];
+        assert_eq!(text(r, "model"), Ok("Muse-Glimmer-1.5-30B"));
+        assert_eq!(number(r, "committed"), Ok(4));
+        let a = r.get("activation").unwrap();
+        assert_eq!(number(a, "committed_samples"), Ok(52));
+        assert_eq!(number(a, "uncommitted_samples"), Ok(0));
+        assert!(run(&frame, Some("51")).is_ok());
+        assert!(run(&frame, Some("52")).is_err());
     }
 }
