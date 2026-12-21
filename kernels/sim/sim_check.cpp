@@ -1271,6 +1271,39 @@ static std::string case_direct_wave_plan(Glue& g) {
 static const int32_t MG_SIG_UNITS = 1;
 static const uint64_t MG_SILU_DIGEST = 0xf3db7ede66a84ce0ull;
 static const uint64_t MG_GATE_DIGEST = 0x7934032ac1795853ull;
+static std::string case_mg_logit_softcap(Glue& g) {
+    constexpr size_t V = 512, T = 2, VOCAB = 320;
+    const float mult = 0.19611613513818404f, cap = 20.0f;
+    uint32_t mb = 0, cb = 0;
+    std::memcpy(&mb, &mult, 4);
+    std::memcpy(&cb, &cap, 4);
+    Buf x(DATA_BF16, {V, T}), y(DATA_BF16, {V, T});
+    std::mt19937 rng(777);
+    std::uniform_real_distribution<float> dist(-200.f, 200.f);
+    for (size_t i = 0; i < V * T; ++i) x.bf16()[i] = f32_to_bf16(dist(rng));
+    std::string e = simulate(g, "mg_logit_softcap", {&x}, {&y}, {mb, cb, static_cast<uint32_t>(VOCAB)}, nullptr, false, V / 256, T);
+    if (!e.empty()) return e;
+    const uint16_t pad_val = f32_to_bf16(-1000.0f);
+    int32_t worst = 0;
+    for (size_t t = 0; t < T; ++t) for (size_t c = 0; c < V; ++c) {
+        const uint16_t got = y.bf16()[t * V + c];
+        if (c >= VOCAB) {
+            if (got != pad_val) return "padded logit at col " + std::to_string(c) + " not masked to -1000";
+            continue;
+        }
+        const float xf = bf16_to_f32(x.bf16()[t * V + c]);
+        const float m = bf16_to_f32(f32_to_bf16(xf * mult));
+        const float d = bf16_to_f32(f32_to_bf16(m / cap));
+        const float h = bf16_to_f32(f32_to_bf16(std::tanh(d)));
+        const uint16_t want = f32_to_bf16(h * cap);
+        const int32_t u = bf16_ulps(want, got);
+        if (u > worst) worst = u;
+        if (u > 1) return "softcap mismatch at col " + std::to_string(c) + ": ulps=" + std::to_string(u);
+    }
+    g_note = "max ulps=" + std::to_string(worst) + ", padded slots masked";
+    return "";
+}
+
 static std::string case_mg_sigmoid(Glue& g) {
     constexpr size_t N = 65536, T = 16;
     Buf gate(DATA_BF16, {N, 2}), up(DATA_BF16, {N, 2}), silu(DATA_BF16, {N, 2});
@@ -1335,6 +1368,7 @@ static const Case CASES[] = {
     {"moe_ar_expandd", [](Glue& g) { return case_moe_ar_expand(g, true); }},
     {"moe_hot", case_moe_hot},
     {"mg_sigmoid", case_mg_sigmoid},
+    {"mg_logit_softcap", case_mg_logit_softcap},
     {"attn_cols_exp", case_attn_cols_exp},
     {"attn_cols_tail", case_attn_cols_tail},
     {"attn_vnat8", case_attn_vnat8},

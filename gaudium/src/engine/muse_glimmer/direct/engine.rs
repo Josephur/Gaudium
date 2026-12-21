@@ -854,6 +854,7 @@ fn owner_loop(
         &load.spec,
         load.mode.has_block() || load.calib.is_some(),
         load.mode.has_drafter(),
+        load.calib.is_some(),
         load.fp8.as_ref(),
         Tapping {
             plan,

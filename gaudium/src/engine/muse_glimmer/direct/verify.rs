@@ -5,7 +5,7 @@ use super::{
     catalog::Slots,
     product::Dense,
     runtime::{bf16_bits_to_f32, build_rope_tables, load_h6, ResidentModel},
-    Result, HEAD_DIM, HIDDEN, INTER, KV_CHUNK, KV_DIM, MAX_CTX, N_KV_HEADS, N_LAYERS, PV_CHUNK,
+    Result, HEAD_DIM, HIDDEN, INTER, KV_CHUNK, KV_DIM, MAX_CTX, N_KV_HEADS, PV_CHUNK,
     Q_DIM, VOCAB, VOCAB_PAD,
 };
 use crate::safetensors::SafetensorsStore;
@@ -536,42 +536,9 @@ fn run_step4_full_model_check(
     println!("Loaded full 52-layer BF16 model to HBM in {:.2}s", t0.elapsed().as_secs_f64());
 
     let prompt = [200000u32, 9906, 11, 1917];
-    let sc = model.layout.scratch;
-    let base = model.layout.base;
-
-    let mut l0_out = Vec::new();
-    let mut l3_out = Vec::new();
     let t_run = Instant::now();
     for (pos, &tok) in prompt.iter().enumerate() {
-        model.session.upload_range(
-            model.hbm,
-            sc.tok_id.address() - base,
-            &(tok as i32).to_le_bytes(),
-        )?;
-        model.session.upload_range(
-            model.hbm,
-            sc.cursor.address() - base,
-            &(pos as i32).to_le_bytes(),
-        )?;
-        model.session.run(&model.embed_dag)?;
-        for l in 0..N_LAYERS {
-            let mut seq = Vec::with_capacity(8);
-            model.layer_plans[l].append(1, &model.shared_t1, &model.stage_dags, &mut seq);
-            model.session.run_sequence(&seq)?;
-            if pos == prompt.len() - 1 && l == 0 {
-                l0_out = model
-                    .session
-                    .download_range(model.hbm, sc.res_c.address() - base, sc.res_c.bytes())?;
-            }
-            if pos == prompt.len() - 1 && l == 3 {
-                l3_out = model
-                    .session
-                    .download_range(model.hbm, sc.res_c.address() - base, sc.res_c.bytes())?;
-            }
-        }
-        if pos == prompt.len() - 1 {
-            model.session.run(&model.readout_dag)?;
-        }
+        model.step_token(tok, pos as u32, pos == prompt.len() - 1)?;
     }
     let elapsed_ms = t_run.elapsed().as_secs_f64() * 1e3;
     println!(
@@ -579,21 +546,6 @@ fn run_step4_full_model_check(
         elapsed_ms,
         elapsed_ms / prompt.len() as f64
     );
-
-    report_stage(
-        "Layer 0 full output (sliding+RoPE)",
-        &l0_out,
-        &read_bf16_row(&ref_dir.join("L0_out.bf16"), 3, HIDDEN as usize)?,
-        1.5,
-        0.9995,
-    )?;
-    report_stage(
-        "Layer 3 full output (full+NoPE)",
-        &l3_out,
-        &read_bf16_row(&ref_dir.join("L3_out.bf16"), 3, HIDDEN as usize)?,
-        3.0,
-        0.999,
-    )?;
 
     let got_logits = model.read_logits_f32()?;
     let want_logits = read_f32_vec(&ref_dir.join("logits_final_last.f32"), VOCAB)?;

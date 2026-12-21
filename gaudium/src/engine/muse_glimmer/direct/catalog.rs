@@ -33,7 +33,7 @@ pub(super) const MG_ARGMAX_PIN: [u8; 48] = pin("21a3cf95ecc2ddb054f8704f789a8e50
 const MG_ATTN_GATE_PIN: [u8; 48] = pin("7cb10d340ffb48fd2609878ad92da6eddac115f8eea6ad475ceb3b28cdd812e2a35c90a160777ef7fa33d89b1fe90dee");
 const MG_ATTN_GATE_F32_PIN: [u8; 48] = pin("7772aa34b229b1303ed17ae45b9be567213ca9ef7e0d400063ae2c8f15b36f275c8c92dec910034c13c418bbe8380aa4");
 pub(super) const MG_SWIGLU_PIN: [u8; 48] = pin("b23792094283368d53bc34ff3304c972542677f35a07cce55685e656bf1252086f6781b5e5c31e867212dc03a7e22ed2");
-pub(super) const MG_LOGIT_SOFTCAP_PIN: [u8; 48] = pin("7ea69c51749a76a545643c2de7d754ef9ae0e012fa28d812434c04d5139d3243a03467ee0b482fb03838b27ee82732be");
+pub(super) const MG_LOGIT_SOFTCAP_PIN: [u8; 48] = pin("439aa3f5930bda62ce2deaf5639e2a05638ff9642df5e5f09c21468fe0496a8cb0ce10d663df16a9b681d83626c04ee8");
 const MG_COPY_PIN: [u8; 48] = pin("c89d29a6aff9331b8cf212c82d618f77f9e5fc96c54e01ca4e4bc72631d23721640572bcdd456980b587699f35bdffdb");
 const DG_EMBED_PIN: [u8; 48] = pin("1e409221e8733036deb5be173367fc6fb948f678596b0282fe2b5b0fb0b228375427aaf66d811cec6b0c2fbf9ab223a2");
 const DG_ATTN_PREP_PIN: [u8; 48] = pin("ab7e6d357a17d4ac3afdb08673fdbe88e6882f5938e7de13623e58a39e39a032c617618e8b530dbbad00536c514bbcac");
@@ -260,12 +260,58 @@ pub(super) fn swiglu_t1() -> Program {
     )
 }
 
+pub(super) fn attn_prep_rope_pages_t1() -> Program {
+    signature!(
+        "mg_attn_prep_gaudi2.o",
+        MG_ATTN_PREP_PIN,
+        space([1, 1, 1, 1, 1], [1, 1, 1, 1, 1]),
+        [1, RMS_EPS_BITS, PF_SCORE_UNITS_BITS, 1, SWA_RING],
+        Input(Bf16) => [Q_DIM, 1],
+        Input(Bf16) => [2 * KV_DIM, 1],
+        Input(I32) => [1],
+        Input(Bf16) => [HEAD_DIM, MAX_CTX],
+        Input(Bf16) => [HEAD_DIM, MAX_CTX],
+        Output(Bf16) => [HEAD_DIM, 512, N_KV_HEADS],
+        Output(Bf16) => [HEAD_DIM, SWA_RING, N_KV_HEADS],
+        Output(Bf16) => [HEAD_DIM, SWA_RING, N_KV_HEADS],
+    )
+}
+
+pub(super) fn attn_prep_nope_pages_t1() -> Program {
+    signature!(
+        "mg_attn_prep_gaudi2.o",
+        MG_ATTN_PREP_PIN,
+        space([1, 1, 1, 1, 1], [1, 1, 1, 1, 1]),
+        [1, RMS_EPS_BITS, PF_SCORE_UNITS_BITS, 0, 0],
+        Input(Bf16) => [Q_DIM, 1],
+        Input(Bf16) => [2 * KV_DIM, 1],
+        Input(I32) => [1],
+        Input(Bf16) => [HEAD_DIM, MAX_CTX],
+        Input(Bf16) => [HEAD_DIM, MAX_CTX],
+        Output(Bf16) => [HEAD_DIM, 512, N_KV_HEADS],
+        Output(Bf16) => [HEAD_DIM, KV_CHUNK, N_KV_HEADS, MAX_CHUNKS],
+        Output(Bf16) => [HEAD_DIM, PV_CHUNK, N_KV_HEADS, MAX_V_CHUNKS],
+    )
+}
+
+pub(super) fn attn_gate_f32_pages_t1() -> Program {
+    signature!(
+        "mg_attn_gate_f32_gaudi2.o",
+        MG_ATTN_GATE_F32_PIN,
+        space([32, 1, 1, 1, 1], [2, 1, 1, 1, 1]),
+        [1],
+        Input(F32) => [HEAD_DIM, 512, N_KV_HEADS],
+        Input(Bf16) => [Q_DIM, 1],
+        Output(Bf16) => [Q_DIM, 1],
+    )
+}
+
 pub(super) fn logit_softcap_t1() -> Program {
     signature!(
         "mg_logit_softcap_gaudi2.o",
         MG_LOGIT_SOFTCAP_PIN,
         space([VOCAB_PAD / 256, 1, 1, 1, 1], [33, 1, 1, 1, 1]),
-        [OUT_MULT_BITS, SOFTCAP_BITS],
+        [OUT_MULT_BITS, SOFTCAP_BITS, VOCAB as u32],
         Input(Bf16) => [VOCAB_PAD, 1],
         Output(Bf16) => [VOCAB_PAD, 1],
     )
@@ -330,13 +376,13 @@ pub(super) fn attn_prep_rope_rows() -> Program {
         "mg_attn_prep_gaudi2.o",
         MG_ATTN_PREP_PIN,
         space([ROWS, 1, 1, 1, 1], [1, 1, 1, 1, 1]),
-        [ROWS, RMS_EPS_BITS, QK_SCALE_BITS, 1, SWA_RING],
+        [ROWS, RMS_EPS_BITS, PF_SCORE_UNITS_BITS, 1, SWA_RING],
         Input(Bf16) => [Q_DIM, ROWS],
         Input(Bf16) => [2 * KV_DIM, ROWS],
         Input(I32) => [1],
         Input(Bf16) => [HEAD_DIM, MAX_CTX],
         Input(Bf16) => [HEAD_DIM, MAX_CTX],
-        Output(Bf16) => [HEAD_DIM, 256, N_KV_HEADS],
+        Output(Bf16) => [HEAD_DIM, 512, N_KV_HEADS],
         Output(Bf16) => [HEAD_DIM, SWA_RING, N_KV_HEADS],
         Output(Bf16) => [HEAD_DIM, SWA_RING, N_KV_HEADS],
     )
@@ -347,13 +393,13 @@ pub(super) fn attn_prep_nope_rows() -> Program {
         "mg_attn_prep_gaudi2.o",
         MG_ATTN_PREP_PIN,
         space([ROWS, 1, 1, 1, 1], [1, 1, 1, 1, 1]),
-        [ROWS, RMS_EPS_BITS, QK_SCALE_BITS, 0, 0],
+        [ROWS, RMS_EPS_BITS, PF_SCORE_UNITS_BITS, 0, 0],
         Input(Bf16) => [Q_DIM, ROWS],
         Input(Bf16) => [2 * KV_DIM, ROWS],
         Input(I32) => [1],
         Input(Bf16) => [HEAD_DIM, MAX_CTX],
         Input(Bf16) => [HEAD_DIM, MAX_CTX],
-        Output(Bf16) => [HEAD_DIM, 256, N_KV_HEADS],
+        Output(Bf16) => [HEAD_DIM, 512, N_KV_HEADS],
         Output(Bf16) => [HEAD_DIM, KV_CHUNK, N_KV_HEADS, MAX_CHUNKS],
         Output(Bf16) => [HEAD_DIM, PV_CHUNK, N_KV_HEADS, MAX_V_CHUNKS],
     )
@@ -436,7 +482,7 @@ pub(super) fn attn_gate_f32_rows() -> Program {
         MG_ATTN_GATE_F32_PIN,
         space([32, ROWS, 1, 1, 1], [32, 1, 1, 1, 1]),
         [ROWS],
-        Input(F32) => [HEAD_DIM, 256, N_KV_HEADS],
+        Input(F32) => [HEAD_DIM, 512, N_KV_HEADS],
         Input(Bf16) => [Q_DIM, ROWS],
         Output(Bf16) => [Q_DIM, ROWS],
     )
@@ -459,7 +505,7 @@ pub(super) fn logit_softcap_rows() -> Program {
         "mg_logit_softcap_gaudi2.o",
         MG_LOGIT_SOFTCAP_PIN,
         space([VOCAB_PAD / 256, ROWS, 1, 1, 1], [VOCAB_PAD / 256, 1, 1, 1, 1]),
-        [OUT_MULT_BITS, SOFTCAP_BITS],
+        [OUT_MULT_BITS, SOFTCAP_BITS, VOCAB as u32],
         Input(Bf16) => [VOCAB_PAD, ROWS],
         Output(Bf16) => [VOCAB_PAD, ROWS],
     )
@@ -473,6 +519,28 @@ pub(super) fn copy_rows() -> Program {
         [],
         Input(Bf16) => [HIDDEN, ROWS],
         Output(Bf16) => [HIDDEN, ROWS],
+    )
+}
+
+pub(super) fn copy_q_t1() -> Program {
+    signature!(
+        "mg_copy_gaudi2.o",
+        MG_COPY_PIN,
+        space([16, 1, 1, 1, 1], [1, 1, 1, 1, 1]),
+        [],
+        Input(Bf16) => [HEAD_DIM, 16],
+        Output(Bf16) => [HEAD_DIM, 16],
+    )
+}
+
+pub(super) fn copy_q_rows() -> Program {
+    signature!(
+        "mg_copy_gaudi2.o",
+        MG_COPY_PIN,
+        space([16 * ROWS, 1, 1, 1, 1], [11, 1, 1, 1, 1]),
+        [],
+        Input(Bf16) => [HEAD_DIM, 16 * ROWS],
+        Output(Bf16) => [HEAD_DIM, 16 * ROWS],
     )
 }
 
@@ -837,11 +905,13 @@ macro_rules! swiglu_fp8_prog {
 pub(super) struct Fp8Slots {
     pub(super) norm_in: Slot,
     pub(super) norm_mlp: Slot,
+    #[allow(dead_code)]
     pub(super) attn_gate: Slot,
-    pub(super) attn_gate_f32: Slot,
+    pub(super) attn_gate_f32_pages: Slot,
     pub(super) swiglu: Slot,
     pub(super) norm_in_rows: Slot,
     pub(super) norm_mlp_rows: Slot,
+    #[allow(dead_code)]
     pub(super) attn_gate_rows: Slot,
     pub(super) attn_gate_f32_rows: Slot,
     pub(super) swiglu_rows: Slot,
@@ -860,12 +930,12 @@ impl Fp8Slots {
             norm_in: texts.load(rmsnorm_fp8_prog!(1, 1, 1, sidx::ATTN_IN), dir)?,
             norm_mlp: texts.load(rmsnorm_fp8_prog!(1, 1, 1, sidx::MLP_IN), dir)?,
             attn_gate: texts.load(attn_gate_fp8_prog!(AG8, MG_ATTN_GATE_FP8_PIN, Bf16, 16, 1, 1, 1), dir)?,
-            attn_gate_f32: texts.load(attn_gate_fp8_prog!(AG8_F32, MG_ATTN_GATE_F32_FP8_PIN, F32, 16, 1, 1, 1), dir)?,
+            attn_gate_f32_pages: texts.load(attn_gate_fp8_prog!(AG8_F32, MG_ATTN_GATE_F32_FP8_PIN, F32, 512, 1, 1, 1), dir)?,
             swiglu: texts.load(swiglu_fp8_prog!(1, 4, 1), dir)?,
             norm_in_rows: texts.load(rmsnorm_fp8_prog!(ROWS, ROWS, 1, sidx::ATTN_IN), dir)?,
             norm_mlp_rows: texts.load(rmsnorm_fp8_prog!(ROWS, ROWS, 1, sidx::MLP_IN), dir)?,
             attn_gate_rows: texts.load(attn_gate_fp8_prog!(AG8, MG_ATTN_GATE_FP8_PIN, Bf16, 256, ROWS, 16, 1), dir)?,
-            attn_gate_f32_rows: texts.load(attn_gate_fp8_prog!(AG8_F32, MG_ATTN_GATE_F32_FP8_PIN, F32, 256, ROWS, 16, 1), dir)?,
+            attn_gate_f32_rows: texts.load(attn_gate_fp8_prog!(AG8_F32, MG_ATTN_GATE_F32_FP8_PIN, F32, 512, ROWS, 16, 1), dir)?,
             swiglu_rows: texts.load(swiglu_fp8_prog!(ROWS, INTER / 256, 1), dir)?,
             pf_norm_in: texts.load(rmsnorm_fp8_prog!(PREFILL_ROWS, PREFILL_ROWS, 22, sidx::ATTN_IN), dir)?,
             pf_norm_mlp: texts.load(rmsnorm_fp8_prog!(PREFILL_ROWS, PREFILL_ROWS, 22, sidx::MLP_IN), dir)?,
@@ -886,13 +956,22 @@ pub(super) struct Slots {
     pub(super) post_norm_add: Slot,
     pub(super) attn_prep_rope: Slot,
     pub(super) attn_prep_nope: Slot,
+    pub(super) attn_prep_rope_pages: Slot,
+    pub(super) attn_prep_nope_pages: Slot,
+    #[allow(dead_code)]
     pub(super) softmax_sliding: Slot,
+    #[allow(dead_code)]
     pub(super) kv_stage: Slot,
+    #[allow(dead_code)]
     pub(super) online_softmax: Slot,
+    #[allow(dead_code)]
     pub(super) online_accum_first: Slot,
+    #[allow(dead_code)]
     pub(super) online_accum_merge: Slot,
+    #[allow(dead_code)]
     pub(super) attn_gate: Slot,
     pub(super) attn_gate_f32: Slot,
+    pub(super) attn_gate_f32_pages: Slot,
     pub(super) swiglu: Slot,
     pub(super) logit_softcap: Slot,
     // 16-row block programs.
@@ -901,15 +980,22 @@ pub(super) struct Slots {
     pub(super) post_norm_add_rows: Slot,
     pub(super) attn_prep_rope_rows: Slot,
     pub(super) attn_prep_nope_rows: Slot,
+    #[allow(dead_code)]
     pub(super) softmax_sliding_rows: Slot,
+    #[allow(dead_code)]
     pub(super) online_softmax_rows: Slot,
+    #[allow(dead_code)]
     pub(super) online_accum_first_rows: Slot,
+    #[allow(dead_code)]
     pub(super) online_accum_merge_rows: Slot,
+    #[allow(dead_code)]
     pub(super) attn_gate_rows: Slot,
     pub(super) attn_gate_f32_rows: Slot,
     pub(super) swiglu_rows: Slot,
     pub(super) logit_softcap_rows: Slot,
     pub(super) copy_rows: Slot,
+    pub(super) copy_q_t1: Slot,
+    pub(super) copy_q_rows: Slot,
     // DFlash2 drafter programs.
     pub(super) dg_embed: Slot,
     pub(super) rmsnorm_plain_rows: Slot,
@@ -949,6 +1035,8 @@ impl Slots {
             post_norm_add: texts.load(post_norm_add_t1(), dir)?,
             attn_prep_rope: texts.load(attn_prep_rope_t1(), dir)?,
             attn_prep_nope: texts.load(attn_prep_nope_t1(), dir)?,
+            attn_prep_rope_pages: texts.load(attn_prep_rope_pages_t1(), dir)?,
+            attn_prep_nope_pages: texts.load(attn_prep_nope_pages_t1(), dir)?,
             softmax_sliding: texts.load(softmax_sliding_t1(), dir)?,
             kv_stage: texts.load(kv_stage(), dir)?,
             online_softmax: texts.load(online_softmax_t1(), dir)?,
@@ -956,6 +1044,7 @@ impl Slots {
             online_accum_merge: texts.load(online_accum_merge_t1(), dir)?,
             attn_gate: texts.load(attn_gate_t1(), dir)?,
             attn_gate_f32: texts.load(attn_gate_f32_t1(), dir)?,
+            attn_gate_f32_pages: texts.load(attn_gate_f32_pages_t1(), dir)?,
             swiglu: texts.load(swiglu_t1(), dir)?,
             logit_softcap: texts.load(logit_softcap_t1(), dir)?,
             embed_rows: texts.load(embed_rows(), dir)?,
@@ -972,6 +1061,8 @@ impl Slots {
             swiglu_rows: texts.load(swiglu_rows(), dir)?,
             logit_softcap_rows: texts.load(logit_softcap_rows(), dir)?,
             copy_rows: texts.load(copy_rows(), dir)?,
+            copy_q_t1: texts.load(copy_q_t1(), dir)?,
+            copy_q_rows: texts.load(copy_q_rows(), dir)?,
             dg_embed: texts.load(dg_embed_rows(), dir)?,
             rmsnorm_plain_rows: texts.load(rmsnorm_plain_rows(), dir)?,
             dg_attn_prep: texts.load(dg_attn_prep_rows(), dir)?,

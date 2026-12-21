@@ -92,7 +92,6 @@ pub(super) const DG_FC_IN: u32 = 5 * HIDDEN;
 pub(super) const DG_KP: u32 = 1664;
 pub(super) const DG_MASK_TOKEN: u32 = 201_818;
 pub(super) const SELECTOR_RANK: u32 = 256;
-pub(super) const SELECTOR_TOPK: usize = 16;
 
 pub(super) fn default_kernels_dir() -> std::path::PathBuf {
     if let Ok(dir) = std::env::var("GAUDIUM_MG_KERNELS") {

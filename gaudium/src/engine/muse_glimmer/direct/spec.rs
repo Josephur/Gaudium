@@ -19,17 +19,15 @@
 //! to the K=0 greedy stream at the same precision.
 use super::{
     abi::{Bound, Texts},
-    runtime::EmbedRows,
     catalog::Slots,
-    layout::ModelLayout,
+    layout::{ModelLayout, DRAFT_SELECT_GEOM},
     product::Dense,
-    runtime::{
-        bf16_bits_to_f32, bf16_order_key, f32_to_bf16_bits, DraftDags, ResidentModel,
-    },
+    runtime::{DraftDags, EmbedRows, ResidentModel},
     Result, DG_FC_IN, DG_KP, DG_KV_DIM, DG_LAYERS, DG_MASK_TOKEN, DG_Q_DIM, DRAFT_K, HEAD_DIM,
-    HIDDEN, INTER, MAX_CTX, PREFILL_ROWS, ROWS, SELECTOR_RANK, SELECTOR_TOPK, SWA_RING, VOCAB,
+    HIDDEN, INTER, MAX_CTX, PREFILL_ROWS, ROWS, SELECTOR_RANK, SWA_RING, VOCAB,
     VOCAB_PAD,
 };
+use crate::engine::direct_select::{self, SelectKernels};
 use crate::safetensors::SafetensorsStore;
 use g2cf_exec::{
     packets::dag::{Node, Operation},
@@ -86,11 +84,6 @@ fn tpc(
 ) -> Result<usize> {
     let args = texts.programs[slot].args(views)?;
     Ok(push(nodes, Operation::Tpc(bound.launch(b, slot, &args)?), after))
-}
-
-#[inline]
-fn round_bf16(v: f32) -> f32 {
-    bf16_bits_to_f32(f32_to_bf16_bits(v))
 }
 
 // ---------------------------------------------------------------------------
@@ -566,6 +559,7 @@ fn build_pf_ctx_nodes(
 pub(super) fn prepare_draft_dags(
     session: &mut DagSession,
     bound: &Bound<'_>,
+    select: &SelectKernels<'_>,
     slots: Slots,
     texts: &Texts,
     layout: &ModelLayout,
@@ -628,6 +622,21 @@ pub(super) fn prepare_draft_dags(
         all.extend(build_dg_readout_nodes(b, bound, slots, texts, layout)?);
         for n in &mut all[r_start..] { n.after.clear(); }
         all[r_start].after.push(prev_tail);
+        let s_start = all.len();
+        direct_select::append_select_nodes(
+            &mut all,
+            b,
+            select,
+            DRAFT_SELECT_GEOM,
+            d.select_w,
+            d.select_sc,
+            layout.block.logits_out,
+            d.final_hidden,
+            d.ids,
+            vec![],
+            vec![],
+        )?;
+        for n in &mut all[s_start..] { n.after.clear(); }
         Ok(b.with_tiled_reuse(all, &draft_reuse).map_err(|e| format!("draft_whole edges: {e}"))?)
     }).map_err(|e| format!("draft_whole prep: {e}"))?;
 
@@ -639,18 +648,11 @@ pub(super) fn prepare_draft_dags(
 }
 
 // ---------------------------------------------------------------------------
-// Weight upload + host-side selector state
+// Weight upload (all drafter & candidate-selector weights live on the card)
 // ---------------------------------------------------------------------------
 
-/// Host-side candidate-selector weights (kept off-card; the walk is tiny).
-pub(super) struct DraftHost {
-    /// `candidate_selector.hidden_projection.weight` [256, 6656] as FP32.
-    hidden_projection: Vec<f32>,
-    /// `candidate_selector.predecessor_codebook` [VOCAB, 256] as BF16 bits.
-    predecessor: Vec<u16>,
-    /// `candidate_selector.successor_codebook` [VOCAB, 256] as BF16 bits.
-    successor: Vec<u16>,
-}
+/// Marker proving the device drafter and on-card selector weights are uploaded.
+pub(super) struct DraftHost;
 
 /// Repack checkpoint `fc.weight` `[HIDDEN, 5 * HIDDEN]` BF16 into five
 /// contiguous `[HIDDEN, HIDDEN]` `[N, K]` slabs matching `taps_cat`'s
@@ -726,7 +728,7 @@ fn conv_base_side(base_kernel: &[u8], side: usize) -> Vec<u8> {
         for block in 0..h / 128 {
             for i in 0..64 {
                 for (half, chan) in [(0usize, block * 128 + 2 * i), (1, block * 128 + 2 * i + 1)] {
-                    let v = bf16_bits_to_f32(vals[(side * 2 + tap) * h + chan]);
+                    let v = super::runtime::bf16_bits_to_f32(vals[(side * 2 + tap) * h + chan]);
                     let off = (tap * h + block * 128 + half * 64 + i) * 4;
                     out[off..off + 4].copy_from_slice(&v.to_le_bytes());
                 }
@@ -834,147 +836,34 @@ pub(super) fn upload_draft_weights(
         "candidate_selector.hidden_projection.weight",
         &[u64::from(SELECTOR_RANK), u64::from(HIDDEN)],
     )?;
-    let hidden_projection = bf16_slice(hp)
-        .iter()
-        .map(|&b| bf16_bits_to_f32(b))
-        .collect();
+    let hp_t = transpose_bf16(hp, SELECTOR_RANK as usize, HIDDEN as usize)?;
+    up(resident, d.select_w.hidden_proj_t, &hp_t)?;
+    drop(hp_t);
+
     let pred = require(
         &store,
         "candidate_selector.predecessor_codebook",
         &[VOCAB as u64, u64::from(SELECTOR_RANK)],
     )?;
+    up(resident, d.select_w.pred, pred)?;
+
     let succ = require(
         &store,
         "candidate_selector.successor_codebook",
         &[VOCAB as u64, u64::from(SELECTOR_RANK)],
     )?;
-    Ok(DraftHost {
-        hidden_projection,
-        predecessor: bf16_slice(pred),
-        successor: bf16_slice(succ),
-    })
+    up(resident, d.select_w.succ, succ)?;
+
+    Ok(DraftHost)
 }
 
 // ---------------------------------------------------------------------------
-// Fast host top-16 + candidate selection (rows 1..ROWS -> DRAFT_K = 15 tokens)
-// ---------------------------------------------------------------------------
-
-/// Fast top-K scan directly over raw little-endian BF16 logits without
-/// allocating a full-vocab index array or converting rejected entries to f32.
-fn topk_bf16_row(bytes: &[u8]) -> ([u32; SELECTOR_TOPK], [f32; SELECTOR_TOPK]) {
-    // Sorted descending by (key, reverse tok_id for deterministic tie-breaking).
-    let mut top: [(i16, u16, u32); SELECTOR_TOPK] = [(i16::MIN, 0, u32::MAX); SELECTOR_TOPK];
-    let mut min_key = i16::MIN;
-    for (i, pair) in bytes.chunks_exact(2).enumerate() {
-        let bits = u16::from_le_bytes([pair[0], pair[1]]);
-        let key = bf16_order_key(bits);
-        if key > min_key {
-            let tok = i as u32;
-            let mut pos = SELECTOR_TOPK - 1;
-            while pos > 0 && key > top[pos - 1].0 {
-                top[pos] = top[pos - 1];
-                pos -= 1;
-            }
-            top[pos] = (key, bits, tok);
-            min_key = top[SELECTOR_TOPK - 1].0;
-        }
-    }
-    let mut cands = [0u32; SELECTOR_TOPK];
-    let mut unary = [f32::NEG_INFINITY; SELECTOR_TOPK];
-    for j in 0..SELECTOR_TOPK {
-        cands[j] = top[j].2;
-        unary[j] = bf16_bits_to_f32(top[j].1);
-    }
-    (cands, unary)
-}
-
-impl DraftHost {
-    fn codebook_row(table: &[u16], token: u32) -> [f32; SELECTOR_RANK as usize] {
-        let rank = SELECTOR_RANK as usize;
-        let base = token as usize * rank;
-        let mut out = [0.0f32; SELECTOR_RANK as usize];
-        for (i, o) in out.iter_mut().enumerate() {
-            *o = bf16_bits_to_f32(table[base + i]);
-        }
-        out
-    }
-
-    /// Selector gate `H(h_row)` rounded to BF16 (matching `df_select_gaudi2.c`).
-    fn gate(&self, hidden_row: &[f32]) -> [f32; SELECTOR_RANK as usize] {
-        let h = HIDDEN as usize;
-        let mut out = [0.0f32; SELECTOR_RANK as usize];
-        for (r, o) in out.iter_mut().enumerate() {
-            let w = &self.hidden_projection[r * h..(r + 1) * h];
-            let mut s0 = 0.0f32;
-            let mut s1 = 0.0f32;
-            let mut s2 = 0.0f32;
-            let mut s3 = 0.0f32;
-            let mut i = 0;
-            while i + 4 <= h {
-                s0 += w[i] * hidden_row[i];
-                s1 += w[i + 1] * hidden_row[i + 1];
-                s2 += w[i + 2] * hidden_row[i + 2];
-                s3 += w[i + 3] * hidden_row[i + 3];
-                i += 4;
-            }
-            *o = round_bf16((s0 + s1) + (s2 + s3));
-        }
-        out
-    }
-
-    /// Greedy conditional walk through the 15-step candidate lattice (draft
-    /// rows `1..16`).
-    ///
-    /// `candidates[s]` / `unary[s]` are the top-16 token IDs and drafter logits
-    /// at block row `s + 1`; `gates[s]` is `H(h_{s+1})`. Scores follow
-    /// `S_s(a, b) = U_{s+1}(b) + bf16(<bf16(A(a) * H(h_{s+1})), B(b)>)`,
-    /// anchored at `a = anchor` for `s = 0` (`df_select_gaudi2.c`).
-    pub(super) fn select_path(
-        &self,
-        anchor: u32,
-        candidates: &[[u32; SELECTOR_TOPK]; DRAFT_K],
-        unary: &[[f32; SELECTOR_TOPK]; DRAFT_K],
-        gates: &[[f32; SELECTOR_RANK as usize]; DRAFT_K],
-    ) -> [u32; DRAFT_K] {
-        let mut path = [0u32; DRAFT_K];
-        let mut prev_token = anchor;
-        for s in 0..DRAFT_K {
-            let a = Self::codebook_row(&self.predecessor, prev_token);
-            let gate = &gates[s];
-            let mut w = [0.0f32; SELECTOR_RANK as usize];
-            for r in 0..SELECTOR_RANK as usize {
-                w[r] = round_bf16(a[r] * gate[r]);
-            }
-            let mut best_idx = 0usize;
-            let mut best_score = f32::NEG_INFINITY;
-            for (j, &cand) in candidates[s].iter().enumerate() {
-                let b = Self::codebook_row(&self.successor, cand);
-                let mut dot = 0.0f32;
-                for r in 0..SELECTOR_RANK as usize {
-                    dot += w[r] * b[r];
-                }
-                let score = unary[s][j] + round_bf16(dot);
-                if score > best_score {
-                    best_score = score;
-                    best_idx = j;
-                }
-            }
-            prev_token = candidates[s][best_idx];
-            path[s] = prev_token;
-        }
-        path
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Draft execution
+// Draft execution (draft forward + on-card top-16 + selector score + walk)
 // ---------------------------------------------------------------------------
 
 pub(super) struct DraftBlock {
     /// 15 drafted tokens for positions `anchor_pos + 1 ..= anchor_pos + 15`.
     pub(super) path: [u32; DRAFT_K],
-    /// Per-row independent top-1 tokens (diagnostics: selector vs forward).
-    pub(super) argmax_path: [u32; DRAFT_K],
 }
 
 /// Every tensor the drafter upload reads, with the shape it must have.
@@ -1066,13 +955,16 @@ pub(super) fn pf_context_update(resident: &mut ResidentModel) -> Result<()> {
 }
 
 /// Draft 15 tokens anchored at `anchor` (position `base`) by running the
-/// 16-row drafter block `[anchor, MASK x 15]` and walking rows `1..16`.
+/// 16-row drafter block `[anchor, MASK x 15]` and on-card candidate selector.
 pub(super) fn draft_block(
     resident: &mut ResidentModel,
-    host: &DraftHost,
+    _host: &DraftHost,
     anchor: u32,
     base: u32,
 ) -> Result<DraftBlock> {
+    if anchor as usize >= VOCAB {
+        return Err("DFlash2 draft anchor outside vocabulary".into());
+    }
     let layout = resident.layout.clone();
     let d = &layout.draft;
     let mut ids = [0u8; ROWS as usize * 4];
@@ -1100,56 +992,22 @@ pub(super) fn draft_block(
         crate::engine::direct_trace::host_part("draft block run", t);
     }
     let t = std::time::Instant::now();
-
-    // Download only rows 1..16 (15 masked draft positions; row 0 is the anchor).
-    let logits_raw = resident.block_logits_raw_from(1)?;
-    let h = HIDDEN as usize;
-    let hb = resident.session.download_range(
+    let raw = resident.session.download_range(
         resident.hbm,
-        layout.offset(d.final_hidden) + (h * 2) as u64,
-        (DRAFT_K * h * 2) as u64,
+        layout.offset(d.select_sc.drafts),
+        (DRAFT_K * 4) as u64,
     )?;
-
-    let t = crate::engine::direct_trace::host_part("draft logits and state read", t);
-    // Parallel top-16 + gate projection across the 15 draft rows.
-    let vpad = VOCAB_PAD as usize;
-    let mut candidates = [[0u32; SELECTOR_TOPK]; DRAFT_K];
-    let mut unary = [[0.0f32; SELECTOR_TOPK]; DRAFT_K];
-    let mut gates = [[0.0f32; SELECTOR_RANK as usize]; DRAFT_K];
-
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(DRAFT_K);
-        for s in 0..DRAFT_K {
-            let l_row = &logits_raw[s * vpad * 2..s * vpad * 2 + VOCAB * 2];
-            let h_bytes = &hb[s * h * 2..(s + 1) * h * 2];
-            handles.push(scope.spawn(move || {
-                let (cands, un) = topk_bf16_row(l_row);
-                let mut h_row = Vec::with_capacity(h);
-                for pair in h_bytes.chunks_exact(2) {
-                    h_row.push(bf16_bits_to_f32(u16::from_le_bytes([pair[0], pair[1]])));
-                }
-                let g = host.gate(&h_row);
-                (cands, un, g)
-            }));
+    let mut path = [0u32; DRAFT_K];
+    for (s, chunk) in raw.chunks_exact(4).enumerate() {
+        let tok = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        // TODO(rusty-bends-overhaul): every on-card drafted token is in 0..VOCAB.
+        if tok < 0 || tok as usize >= VOCAB {
+            return Err(format!("DFlash2 on-card selector emitted out-of-vocab token {tok} at step {s}").into());
         }
-        for (s, handle) in handles.into_iter().enumerate() {
-            let (cands, un, g) = handle.join().expect("draft row worker panicked");
-            candidates[s] = cands;
-            unary[s] = un;
-            gates[s] = g;
-        }
-    });
-
-    // A row without 16 ordered logits (NaN) leaves a sentinel candidate: stop
-    // before it indexes a selector codebook or the embedding table.
-    // TODO(rusty-bends-overhaul): every candidate and the anchor index inside VOCAB.
-    if anchor as usize >= VOCAB || candidates.iter().flatten().any(|&c| c as usize >= VOCAB) {
-        return Err("DFlash2 drafter produced a logit row without 16 finite candidates".into());
+        path[s] = tok as u32;
     }
-    let t = crate::engine::direct_trace::host_part("draft candidates", t);
-    let path = host.select_path(anchor, &candidates, &unary, &gates);
-    crate::engine::direct_trace::host_part("draft path", t);
-    Ok(DraftBlock { path, argmax_path: candidates.map(|row| row[0]) })
+    crate::engine::direct_trace::host_part("draft picks read", t);
+    Ok(DraftBlock { path })
 }
 
 // ---------------------------------------------------------------------------
@@ -1243,12 +1101,6 @@ impl super::fusion::Target for BlockTarget<'_> {
     fn draft(&mut self, anchor: u32, pos: u32) -> Result<[u32; DRAFT_K]> {
         let host = self.host.ok_or("no device drafter is loaded")?;
         let draft = draft_block(self.resident, host, anchor, pos)?;
-        if std::env::var_os("GAUDIUM_MG_DRAFT_DEBUG").is_some() && draft.path != draft.argmax_path {
-            eprintln!(
-                "[mg-draft] pos={pos} draft_argmax={:?} selector={:?}",
-                draft.argmax_path, draft.path,
-            );
-        }
         Ok(draft.path)
     }
 
@@ -1303,7 +1155,9 @@ impl super::fusion::Target for BlockTarget<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::muse_glimmer::direct::runtime::argmax_bf16_row;
+    use crate::engine::muse_glimmer::direct::runtime::{
+        argmax_bf16_row, bf16_order_key, f32_to_bf16_bits,
+    };
 
     #[test]
     fn bf16_order_key_preserves_signed_float_order_and_demotes_nan() {
@@ -1331,40 +1185,16 @@ mod tests {
     }
 
     #[test]
-    fn argmax_and_topk_bf16_match_f32_reference() {
+    fn argmax_bf16_matches_f32_reference() {
         let mut vals = vec![-5.0f32; 512];
-        let expected: [(usize, f32); 16] = [
-            (300, 19.5),
-            (17, 18.0),
-            (511, 16.25),
-            (0, 12.0),
-            (42, 11.5),
-            (255, 10.0),
-            (100, 9.5),
-            (101, 9.0),
-            (200, 8.5),
-            (201, 8.0),
-            (7, 7.5),
-            (8, 7.0),
-            (9, 6.5),
-            (10, 6.0),
-            (11, 5.5),
-            (12, 5.0),
-        ];
-        for (idx, v) in expected {
-            vals[idx] = v;
-        }
+        vals[300] = 19.5;
+        vals[17] = 18.0;
         vals[99] = f32::NAN;
         let mut bytes = Vec::with_capacity(vals.len() * 2);
         for v in vals {
             bytes.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
         }
         assert_eq!(argmax_bf16_row(&bytes), 300);
-        let (cands, unary) = topk_bf16_row(&bytes);
-        for (j, &(idx, v)) in expected.iter().enumerate() {
-            assert_eq!(cands[j], idx as u32);
-            assert_eq!(unary[j], v);
-        }
     }
 
     #[test]

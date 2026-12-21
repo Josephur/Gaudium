@@ -6,7 +6,9 @@
 //   y = bf16( f32(x) * cap )
 // Zero SFU LUTs (Cody-Waite EXPD).
 // in0 x bf16 {V, T}, out0 y bf16 {V, T}. V a multiple of 256 (202240 padded).
-// index space {V / 256, T}. scalars: mult_bits, cap_bits.
+// Columns >= vocab (if vocab > 0) are written as -1000.0 bf16 (finite and strictly below -cap)
+// so on-card top-K kernels cannot select a padding slot.
+// index space {V / 256, T}. scalars: mult_bits, cap_bits, vocab.
 #define RBF(a, b) ({ float128 _p; _p.v1 = (a); _p.v2 = (b); v_convert_bf16_to_f32_all_b(v_convert_f32_to_bf16_all_b(_p)); })
 #define QUOT(x_) ({ float64 _x = (x_); float64 _q = _x * rc; float64 _e = v_f32_mac_b(_q, ncap, _x, 0, 1, 0); v_f32_mac_b(_e, rc, _q, 0, 1, 0); })
 #define EXPD(d_) ({ float64 _d = v_f32_max_b((d_), -87.0f); \
@@ -25,16 +27,19 @@
     float64 _m = v_f32_sel_less_f32_b(_a, 0.015625f, _small, _big, 0, 0, 1, 0); \
     v_f32_sel_less_f32_b(_d, 0.0f, _m * -1.0f, _m, 0, 0, 1, 0); })
 
-void main(tensor x, tensor y, int mult_bits, int cap_bits)
+void main(tensor x, tensor y, int mult_bits, int cap_bits, int vocab)
 {
     const int5 idx = get_index_space_offset();
     const int5 isz = get_index_space_size();
     const float mult = *(float*)&mult_bits;
     const float cap = *(float*)&cap_bits;
     const float64 rc = 1.0f / cap, ncap = -cap;
+    const int64 lane = (int64)read_lane_id_4b_b();
+    const int64 lane2 = lane + lane;
     for (int b = idx[0]; b < idx[0] + isz[0]; ++b)
     for (int t = idx[1]; t < idx[1] + isz[1]; ++t) {
-        int5 c = {b * 256, t, 0, 0, 0};
+        const int col0 = b * 256;
+        int5 c = {col0, t, 0, 0, 0};
         const float128 x0 = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, x)); c[0] += 128;
         const float128 x1 = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, x));
         const float128 m0 = RBF(x0.v1 * mult, x0.v2 * mult), m1 = RBF(x1.v1 * mult, x1.v2 * mult);
@@ -42,7 +47,14 @@ void main(tensor x, tensor y, int mult_bits, int cap_bits)
         const float128 h0 = RBF(TANH(d0.v1), TANH(d0.v2)), h1 = RBF(TANH(d1.v1), TANH(d1.v2));
         float128 o0; o0.v1 = h0.v1 * cap; o0.v2 = h0.v2 * cap;
         float128 o1; o1.v1 = h1.v1 * cap; o1.v2 = h1.v2 * cap;
-        int5 oc = {b * 256, t, 0, 0, 0};
+        if (vocab > 0 && col0 + 256 > vocab) {
+            const int64 c0e = lane2 + col0;
+            o0.v1 = v_f32_sel_less_i32_b(c0e, vocab, o0.v1, -1000.0f);
+            o0.v2 = v_f32_sel_less_i32_b(c0e + 1, vocab, o0.v2, -1000.0f);
+            o1.v1 = v_f32_sel_less_i32_b(c0e + 128, vocab, o1.v1, -1000.0f);
+            o1.v2 = v_f32_sel_less_i32_b(c0e + 129, vocab, o1.v2, -1000.0f);
+        }
+        int5 oc = {col0, t, 0, 0, 0};
         v_bf16_st_tnsr(oc, y, v_convert_f32_to_bf16_all_b(o0)); oc[0] += 128;
         v_bf16_st_tnsr(oc, y, v_convert_f32_to_bf16_all_b(o1));
     }

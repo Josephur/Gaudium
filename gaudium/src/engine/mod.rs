@@ -23,6 +23,8 @@ mod direct_owner;
 mod direct_pages;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_sampling;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod direct_select;
 mod direct_trace;
 pub mod embed;
 pub mod fp8_graph;
