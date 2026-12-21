@@ -1,4 +1,5 @@
 import { banks } from './geometry.js';
+import { chipActivity } from './chip.js';
 import { bf16, clamp, layerCounts, ms } from './trace.js';
 
 const $ = id => document.getElementById(id);
@@ -215,38 +216,91 @@ function hardware(root,pick) {
     const b = document.createElement('button');
     b.className = 'bank';
     b.style.setProperty('--tone',bank.color);
-    const n = document.createElement('strong'), s = document.createElement('small');
+    const n = document.createElement('strong'), title = document.createElement('span'), s = document.createElement('small');
     n.textContent = bank.count;
+    title.textContent = bank.name;
     s.textContent = bank.label;
-    b.append(n,bank.name,s);
+    b.append(n,title,s);
     root.querySelector('.bank-list').append(b);
     b.onclick = () => pick(i);
-    return b;
+    return { b, s, label: bank.label };
   });
   return ({frames},index,bank) => {
-    const f = frames[index];
-    buttons.forEach((b,i)=>{
+    const f = frames[index], prev = frames[index-1];
+    const activity = chipActivity(f,prev);
+    const { summary } = activity;
+    buttons.forEach(({b,s,label:unitLabel},i) => {
       const pressed = String(i===bank);
       if (b.getAttribute('aria-pressed') !== pressed) b.setAttribute('aria-pressed',pressed);
+      const st = activity.banks[i];
+      b.style.setProperty('--level',st.level.toFixed(2));
+      b.dataset.state = st.warn ? 'warn' : st.standby ? 'standby' : 'ok';
+      text(s,`${unitLabel} · ${st.badge}`);
     });
     label('bank-title',banks[bank].name);
     label('bank-note',[
-      'ARC 49 samples completed outputs asynchronously. Its readback interval can overlap inference.',
-      'Two matrix pairs. Descriptor counts describe the target report per reporting ARC. They do not measure execution time.',
-      'The 24 tensor processors are shown for orientation. These submissions span the entire target program.',
-      'The device has eight embedded DMA engines. A program can use a subset. Transfers may fall outside submissions.',
-      'On-chip memory capacity. This capture does not measure live occupancy, HBM traffic or bandwidth.',
+      f.sample === 'prefill'
+        ? 'ARC 49 stands by during prefill and begins asynchronous layer reads on decode steps.'
+        : f.sample !== 'ok'
+          ? `ARC 49 sample unavailable (${f.sample}). Compute timing for this step was still recorded.`
+          : 'ARC 49 samples completed outputs asynchronously. Its readback interval can overlap inference.',
+      'Two matrix pairs. Descriptor counts and submission share reflect step workload per reporting ARC, not physical execution time.',
+      'The 24 tensor processors are shown for orientation. Illumination reflects submission share, compute increments and layer samples.',
+      summary.outsideShare > .25 && f.phase === 'decode'
+        ? 'Most of this step fell outside device submissions, which can include host work, dispatch or DMA transfers.'
+        : 'Eight embedded DMA engines. Host staging/readout and outside-submit intervals reflect transfer and launch activity.',
+      '48 MiB on-chip SRAM capacity. Illumination reflects submission share, active row width and sampled layer activity.',
     ][bank]);
-    const common = [['Target runs', f.target.runs],['Target submit',ms(f.target.submit_us)+' ms'],
-      ['Draft submit',ms(f.draft.submit_us)+' ms'],['Wall outside submits', f.wall_us >= f.target.submit_us + f.draft.submit_us ?
-        ms(f.wall_us-f.target.submit_us-f.draft.submit_us)+' ms' : null]];
-    table(root, bank === 0 ? [
-      ['Sample',f.sample],['NIC readback',f.sample_us ? number(f.sample_us)+' µs' : null],
-      ['ARC ticks',f.arc_ticks ? number(f.arc_ticks) : null],['Dropped frames',f.dropped],
-    ] : bank === 1 ? [
-      ['Patched',number(f.target.patched)],['Skipped',number(f.target.skipped)],
-      ['Passthrough',number(f.target.passthrough)],['Submit doorbell',number(f.target.doorbell_ns)+' ns'],
-    ] : common);
+    const subShare = (summary.submitShare * 100).toFixed(1) + '%';
+    const outPct = (summary.outsideShare * 100).toFixed(1) + '%';
+    const layerSignal = f.phase === 'prefill'
+      ? 'Prefill · no sample'
+      : f.routes
+        ? (summary.reuseTotal ? `8/256 · ${Math.round(100*summary.reuseCount/summary.reuseTotal)}% reused` : '8/256 experts')
+        : f.bf16_peaks
+          ? `Peak ${summary.peakMag ? Number(summary.peakMag.toPrecision(3)) : '—'} · ${f.committed}/${f.rows}`
+          : `Unavailable (${f.sample})`;
+    const tables = [
+      [
+        ['Sample', f.sample],
+        ['NIC readback', f.sample_us ? number(f.sample_us)+' µs' : (f.sample === 'prefill' ? 'Standby' : null)],
+        ['ARC ticks', f.arc_ticks ? number(f.arc_ticks) : null],
+        ['Dropped frames', f.dropped],
+      ],
+      [
+        ['Target / draft submit', f.draft.submit_us ? `${ms(f.target.submit_us)} + ${ms(f.draft.submit_us)} ms` : ms(f.target.submit_us)+' ms'],
+        ['Submit share of wall', subShare],
+        ['Patched / skipped', `${number(f.target.patched + f.draft.patched)} / ${number(f.target.skipped + f.draft.skipped)}`],
+        ['Passthrough', f.draft.passthrough ? `${number(f.target.passthrough)} + ${number(f.draft.passthrough)}` : number(f.target.passthrough)],
+      ],
+      [
+        ['Compute increments', f.draft.increments ? `${number(f.target.increments)} + ${number(f.draft.increments)}` : number(f.target.increments)],
+        ['Program width', f.rows + (f.rows === 1 ? ' row' : ' rows')],
+        ['Layer signal', layerSignal],
+        ['Submit share of wall', subShare],
+      ],
+      [
+        ['Host upload / readout', f.host ? `${number(f.host.upload_us)} / ${number(f.host.readout_us)} µs` : null],
+        ['Wall outside submits', summary.outsideUs == null ? null : `${ms(summary.outsideUs)} ms (${outPct})`],
+        ['Program runs', f.draft.runs ? `${number(f.target.runs)} + ${number(f.draft.runs)}` : number(f.target.runs)],
+        [f.phase === 'prefill' ? 'Prompt staged' : 'Doorbell', f.phase === 'prefill'
+          ? `${number(summary.prefillTokens)} / ${number(f.prompt)} tok`
+          : number(f.target.doorbell_ns + f.draft.doorbell_ns)+' ns'],
+      ],
+      [
+        ['Active width', f.phase === 'decode' ? `${f.committed} / ${f.rows} rows` : `${f.rows} prefill rows`],
+        ['Model depth', `${f.layers} layers · ${f.precision}`],
+        ['Working signal', f.phase === 'prefill'
+          ? `${number(f.prompt)} prompt · ${number(f.reused)} reused`
+          : f.routes
+            ? (summary.reuseTotal ? `${summary.reuseCount}/${summary.reuseTotal} slots reused` : `${f.layers}×8 expert slots`)
+            : f.bf16_peaks
+              ? `${summary.nonfinite ? summary.nonfinite+' nonfinite' : 'All finite'} · max ${summary.peakMag ? Number(summary.peakMag.toPrecision(3)) : '—'}`
+              : `Sample ${f.sample}`],
+        ['Target + draft submit', summary.subText],
+      ],
+    ];
+    table(root, tables[bank]);
   };
 }
 

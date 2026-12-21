@@ -1,5 +1,5 @@
 import * as shader from './shaders.js';
-import { at } from './geometry.js';
+import { at, buses } from './geometry.js';
 import { bf16 } from './trace.js';
 
 function compile(gl, vertex, fragment) {
@@ -74,20 +74,37 @@ export function gpu(canvas) {
   const glass = compile(gl, shader.window, shader.glass);
   const beam = compile(gl, shader.beam, shader.thread);
   const sparks = compile(gl, shader.spark, shader.mote);
+  const chipPanel = compile(gl, shader.window, shader.chipGlow);
+  const chipLink = compile(gl, shader.chipBus, shader.thread);
   const blur = compile(gl, shader.screen, shader.blur);
   const blend = compile(gl, shader.screen, shader.compose);
-  const vao = gl.createVertexArray();
-  const buf = gl.createBuffer();
-  gl.bindVertexArray(vao);
-  gl.bindBuffer(gl.ARRAY_BUFFER,buf);
-  for (let i = 0; i < 5; i++) {
-    gl.enableVertexAttribArray(i);
-    gl.vertexAttribPointer(i, i === 4 ? 4 : 3, gl.FLOAT, false, 64, i*12);
-    gl.vertexAttribDivisor(i,1);
+  function makeVao() {
+    const v = gl.createVertexArray();
+    const b = gl.createBuffer();
+    gl.bindVertexArray(v);
+    gl.bindBuffer(gl.ARRAY_BUFFER, b);
+    for (let i = 0; i < 5; i++) {
+      gl.enableVertexAttribArray(i);
+      gl.vertexAttribPointer(i, i === 4 ? 4 : 3, gl.FLOAT, false, 64, i*12);
+      gl.vertexAttribDivisor(i, 1);
+    }
+    gl.bindVertexArray(null);
+    return [v, b];
   }
-  gl.bindVertexArray(null);
+  const [vao, buf] = makeVao();
+  const [chipVao, chipBuf] = makeVao();
   const instances = new Float32Array(256*16);
+  const chipInstances = new Float32Array(64*16);
   const marks = new Float32Array(16*3);
+  const unitState = new Float32Array(5*4);
+  const coreLevel = new Float32Array(24);
+  const busA = new Float32Array(buses.length*4);
+  const busB = new Float32Array(buses.length*4);
+  buses.forEach((b, i) => {
+    busA.set([...b.a, b.bank], i*4);
+    busB.set([...b.b, b.dir], i*4);
+  });
+  let chipCount = 0;
   let image, temp, bloom, density;
   gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
   function size(cam, ratio) {
@@ -161,9 +178,25 @@ export function gpu(canvas) {
     gl.uniform1f(u.clarity,Math.min(1, .18 + cam.scale/114) * (scene.faces.length === 64 ? .79 : 1));
     camera(u,cam);
     gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
     gl.bufferData(gl.ARRAY_BUFFER,instances,gl.DYNAMIC_DRAW,0,count*16);
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,count);
     gl.bindVertexArray(null);
+    if (scene.chip && scene.blocks) {
+      chipCount = scene.blocks.length;
+      const ordered = scene.blocks.slice().sort((a,b) => cam.depth(a.c)-cam.depth(b.c));
+      ordered.forEach((p, idx) => {
+        const i = idx * 16;
+        chipInstances.set(p.c, i); chipInstances.set(p.u, i+3);
+        chipInstances.set(p.v, i+6); chipInstances.set(p.color, i+9);
+        chipInstances[i+12] = 4;
+        chipInstances[i+13] = +p.selected;
+        chipInstances[i+14] = p.unitIndex ?? 0;
+        chipInstances[i+15] = p.id;
+      });
+      gl.bindBuffer(gl.ARRAY_BUFFER, chipBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, chipInstances, gl.DYNAMIC_DRAW, 0, chipCount*16);
+    }
   }
   function cache(scene,cam) {
     bind(image);
@@ -206,16 +239,48 @@ export function gpu(canvas) {
     texture(0,image);
     gl.uniform1i(u.bloom,1);
     gl.drawArrays(gl.TRIANGLES,0,3);
-    if (!scene.lanes) return;
-    const s = sparks(), p = scene.selected;
-    camera(s,cam);
+    if (!scene.chip && !scene.lanes) return;
     gl.enable(gl.BLEND);
     if (scene.chip) {
-      gl.uniform3fv(s.focusPoint,scene.beacon.c);
-      gl.uniform1f(s.time,time);
-      gl.uniform1i(s.kind,4);
-      gl.drawArrays(gl.POINTS,0,1);
+      const state = scene.chipDisplay;
+      for (let i = 0; i < 5; i++) {
+        const b = state?.banks[i];
+        unitState[i*4] = b ? b.level : (i === 0 ? .72 : .4);
+        unitState[i*4+1] = b ? b.secondary : 0;
+        unitState[i*4+2] = b ? b.warn : 0;
+        unitState[i*4+3] = b ? b.flow : (i === 0 ? .72 : .4);
+      }
+      if (state?.coreLevels) coreLevel.set(state.coreLevels);
+      else coreLevel.fill(1);
+      const cl = chipLink();
+      camera(cl, cam);
+      gl.uniform4fv(cl.busA, busA);
+      gl.uniform4fv(cl.busB, busB);
+      gl.uniform4fv(cl.unitState, unitState);
+      gl.uniform1f(cl.time, time);
+      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 64, buses.length);
+      const cp = chipPanel();
+      camera(cp, cam);
+      gl.uniform1f(cp.time, time);
+      gl.uniform4fv(cp.unitState, unitState);
+      gl.uniform1fv(cp.coreLevel, coreLevel);
+      gl.bindVertexArray(chipVao);
+      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, chipCount);
+      gl.bindVertexArray(null);
+      const s = sparks();
+      camera(s, cam);
+      gl.uniform1f(s.time, time);
+      gl.uniform4fv(s.unitState, unitState);
+      gl.uniform3fv(s.focusPoint, scene.beacon.c);
+      gl.uniform1i(s.kind, 4);
+      gl.drawArrays(gl.POINTS, 0, 1);
+      gl.uniform4fv(s.busA, busA);
+      gl.uniform4fv(s.busB, busB);
+      gl.uniform1i(s.kind, 5);
+      gl.drawArraysInstanced(gl.POINTS, 0, software ? 6 : 10, buses.length);
     } else {
+      const s = sparks(), p = scene.selected;
+      camera(s,cam);
       path(s,scene,time);
       gl.uniform1i(s.kind,0);
       gl.drawArraysInstanced(gl.POINTS,0,software ? 105 : 163,scene.lanes);

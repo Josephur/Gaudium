@@ -35,10 +35,12 @@ rows and `moe-spikes` shows three long steps. All three ran on one Gaudi 2.
   selected layer across this window. The eight buttons preserve slot order.
   On a dense step, select a row and layer in the heat map. Dim columns show
   the uncommitted suffix. Color encodes the logarithm of the sampled peak.
-* **Gaudi 2** groups the device resources logically. The NIC beacon identifies
-  the collector. Choose a resource to see the available program-level evidence.
-  Physical positions, bus traffic and execution times cannot be read from
-  the drawing. The flowing lights use illustrative paths and speeds.
+* **Gaudi 2** groups the device resources logically and lights each unit and
+  connecting bus from the current step's recorded evidence: submission share,
+  descriptor counts, compute increments, host/outside intervals, active row
+  width, layer samples and NIC readback. The NIC beacon identifies the
+  collector. Choose a resource to inspect its step-level evidence. Physical
+  positions, hardware busy percentages and HBM traffic remain unavailable.
 * **Analyze** pauses the window. Inspect the wall-time split, median and
   nearest-rank p95. Toggle the step number for host totals. Select a slow
   step to move the playhead to its sample. An amber bar flags an unavailable

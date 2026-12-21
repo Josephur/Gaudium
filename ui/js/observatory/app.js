@@ -60,7 +60,7 @@ function display(now) {
   }
   lastPaint = now ?? performance.now();
   deferred = false;
-  canvas.show(f,chip,focus());
+  canvas.show(f,chip,focus(),data.frames[position-1]);
   put('step',number(f.step));
   put('latency',ms(f.wall_us)+' ms');
   $('gap').hidden = f.sample === 'ok';
@@ -238,7 +238,7 @@ $('help').onclick = () => {
   modal('Reading the observatory',`
     <p><strong>Flow.</strong> One sheet per decoder layer. The fan shows eight router slots or the rows of a dense step. Light travels at an illustrative speed. Select a layer to inspect the recorded values.</p>
     <p><strong>Timing.</strong> Wall is elapsed time between readouts. Target and Draft measure submission through drain, including waits. Outside is the remainder. NIC readback overlaps inference. Throughput uses committed decode tokens in this window. AL is the average committed tokens per step.</p>
-    <p><strong>Gaudi 2.</strong> This logical resource map shows chip capacity. Descriptor counts and route IDs cannot establish physical utilization, HBM traffic, overlap or idle time.</p>
+    <p><strong>Gaudi 2.</strong> Lights and flows on each logical unit reflect per-step submission share, descriptors, compute increments, host/outside intervals, active width and NIC readback. They do not establish physical utilization, HBM traffic, overlap or idle time.</p>
     <p><strong>Analyze.</strong> Pause on a step to see host timing and the five slowest steps. Choose one to inspect. Remaining time includes dispatch, delivery and any other work or waits outside the recorded intervals.</p>
     <p><strong>Coverage.</strong> Amber bars flag missing samples or gaps in the stream. Prefill contributes the first token and TTFT. The timeline separates decode when available.</p>
     <p><kbd>Space</kbd> Play or pause · <kbd>←</kbd> <kbd>→</kbd> Step · <kbd>↑</kbd> <kbd>↓</kbd> Layer · <kbd>R</kbd> Reset · <kbd>F</kbd> Fullscreen</p>`);

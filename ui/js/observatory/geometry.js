@@ -53,10 +53,12 @@ export function stack(count, layer, aspect) {
 export function board(selected) {
   const faces = [], blocks = [];
   const copper = rgb('#377ad2');
+  const unitCounts = [0, 0, 0, 0, 0];
   function block(x, z, w, d, y, id) {
     const color = id < 0 ? copper : rgb(banks[id].color);
+    const unitIndex = id >= 0 ? unitCounts[id]++ : 0;
     const c = [x, y, z], u = [w,0,0], v = [0,0,d];
-    const top = { c, u, v, color, id, selected: selected === id, material: id < 0 ? 2 : 4 };
+    const top = { c, u, v, color, id, unitIndex, selected: selected === id, material: id < 0 ? 2 : 4 };
     const base = id < 0 ? -.51 : -.23;
     for (const side of [-1, 1]) {
       const face = { ...top, material: 3, v: [0, (y-base)/2, 0] };
@@ -80,6 +82,20 @@ export function board(selected) {
   block(2.79, 0, .56, .345, .18, 0);
   return { faces, blocks };
 }
+
+// Rectilinear PCB bus segments linking SRAM (center) to MME, TPC, eDMA and ARC 49.
+export const buses = (() => {
+  const list = [];
+  list.push({ a: [.42, .12, 0], b: [2.23, .18, 0], bank: 0, dir: 1 });
+  for (const x of [-1, 1]) {
+    for (const z of [-1, 1]) {
+      list.push({ a: [.42*x, .12, 1.635*z], b: [2.09*x, .22, 1.635*z], bank: 1, dir: 1 });
+      list.push({ a: [.42*x, .12, .945*z], b: [1.71*x, .08, .945*z], bank: 2, dir: 1 });
+      list.push({ a: [.42*x, .12, 1.965*z], b: [1.64*x, -.008, 1.965*z], bank: 3, dir: -1 });
+    }
+  }
+  return list;
+})();
 
 export function hit(items, cam, x, y) {
   let best = null, score = Infinity;
