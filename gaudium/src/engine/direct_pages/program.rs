@@ -149,6 +149,8 @@ impl<'a, 'k> Pipeline<'a, 'k> {
         let exp_id = nodes.len();
         nodes.push(Node { op: Operation::Tpc(exp), after: vec![qk_id] });
 
+        // V^T P^T with the channels as the rows: the fastest shape the FP32 store has for a
+        // head this narrow, and still about a third of the dense rate (G2CFirm issue 93).
         let pv = Fp32Gemm::new(
             g.dim,
             u.key_rows,
