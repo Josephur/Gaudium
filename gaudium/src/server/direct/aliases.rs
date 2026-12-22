@@ -333,21 +333,40 @@ pub fn run_alias_server(
     )
 }
 
-// Resolve the host tower before registration so metadata, memory planning,
+/// Whether a family's Direct backend encodes images on the card.
+fn card_tower(family: crate::model_spec::ModelFamily) -> bool {
+    use crate::model_spec::ModelFamily::{MuseGlimmer, Qwen35Dense};
+    matches!(family, Qwen35Dense | MuseGlimmer)
+}
+
+// Resolve where the tower runs before registration so metadata, memory planning,
 // tokenization and worker startup all see the same alias-specific settings.
-fn host_tower(own: &mut super::super::ModelRunOptions, enabled: bool, seed: bool) -> Result<(), String> {
+// `images` is where images go when the alias does not say: nowhere, or that device.
+// TODO(rusty-bends-overhaul): a resolved card tower belongs to a backend that has one.
+fn resolve_tower(
+    own: &mut super::super::ModelRunOptions,
+    images: Option<crate::verified::VisDevice>,
+    seed: bool,
+    card: bool,
+) -> Result<(), String> {
     use crate::verified::VisDevice::{VisCard, VisHost};
     if (!seed && own.draft_model.is_none())
         || own.own_mtp
         || own.ple_tier.is_some()
         || own.pooling.is_some()
         || own.embed_batch.is_some()
-        || own.vision_device == Some(VisCard)
     {
-        return Err("needs a matching drafter or DFusion seed and host or disabled vision".into());
+        return Err("needs a matching drafter or DFusion seed, and no MTP, PLE or embedding options".into());
     }
-    if own.vision_patches != Some(0) && (enabled || own.vision_patches.is_some()) {
-        own.vision_device = Some(VisHost);
+    if own.vision_device == Some(VisCard) && !card {
+        return Err("encodes images on the host only: use --model-vision <id>=host or off".into());
+    }
+    if own.vision_patches != Some(0) && own.vision_device.is_none() {
+        own.vision_device = match images {
+            Some(VisCard) if !card => Some(VisHost),
+            None if own.vision_patches.is_some() => Some(if card { VisCard } else { VisHost }),
+            other => other,
+        };
     }
     Ok(())
 }
@@ -369,11 +388,8 @@ fn validate_dspine(cfg: &Qwen3Config) -> Result<(), String> {
         || cfg.kv_scales.is_some()
         || cfg.moe_cache_mb != 0
         || cfg.moe_cache_host_mb != 0
-        || (cfg.vision_max_patches > 0 && cfg.vision_device != crate::verified::VisDevice::VisHost)
     {
-        return Err(
-            "Direct DSpine requires one lane, context 4096 or 262144 and host or disabled vision".into(),
-        );
+        return Err("Direct DSpine requires one lane and context 4096 or 262144".into());
     }
     Ok(())
 }
@@ -427,7 +443,10 @@ pub fn run_routed_server(
             }
             if parallel == 1 {
                 if selected || own.draft_model.is_some() {
-                    host_tower(own, cfg.vision, selected).map_err(|e| format!("Direct alias {id} {e}"))?;
+                    use crate::verified::VisDevice::{VisCard, VisHost};
+                    let images = cfg.vision.then_some(if cfg.vision_host { VisHost } else { VisCard });
+                    resolve_tower(own, images, selected, card_tower(family))
+                        .map_err(|e| format!("Direct alias {id} {e}"))?;
                 }
             }
         }
@@ -686,7 +705,6 @@ pub fn run_routed_server(
                     o.own_mtp
                         || (par > 1 && o.draft_model.is_some())
                         || o.ple_tier.is_some()
-                        || o.vision_device.is_some_and(|d| d != crate::verified::VisDevice::VisHost)
                         || o.pooling.is_some()
                         || o.embed_batch.is_some()
                 });
@@ -888,22 +906,37 @@ mod tests {
         use super::super::super::ModelRunOptions;
         use crate::verified::VisDevice::{VisCard, VisHost};
         let mut own = ModelRunOptions::default();
-        assert!(host_tower(&mut own, true, false).is_err());
+        assert!(resolve_tower(&mut own, Some(VisCard), false, true).is_err());
+        assert!(resolve_tower(&mut own, Some(VisCard), true, true).is_ok());
+        own.vision_device = None;
         own.draft_model = Some("draft".into());
-        host_tower(&mut own, false, false).unwrap();
+        resolve_tower(&mut own, None, false, true).unwrap();
         assert!(own.vision_device.is_none());
-        host_tower(&mut own, true, false).unwrap();
-        assert!(own.vision_device == Some(VisHost));
+        // (server default, a card tower exists, where the images go)
+        for (images, card, want) in
+            [(VisCard, true, VisCard), (VisCard, false, VisHost), (VisHost, true, VisHost), (VisHost, false, VisHost)]
+        {
+            own.vision_device = None;
+            resolve_tower(&mut own, Some(images), false, card).unwrap();
+            assert!(own.vision_device == Some(want));
+        }
+        // the alias's own choice wins, and a backend without a card tower refuses it
         own.vision_patches = Some(2048);
-        host_tower(&mut own, false, false).unwrap();
+        for device in [VisCard, VisHost] {
+            own.vision_device = Some(device);
+            resolve_tower(&mut own, Some(VisHost), false, true).unwrap();
+            assert!(own.vision_device == Some(device));
+        }
         assert_eq!(own.vision_patches, Some(2048));
         own.vision_device = Some(VisCard);
-        assert!(host_tower(&mut own, true, false).is_err());
+        assert!(resolve_tower(&mut own, None, false, false).is_err());
         own.vision_patches = Some(0);
         own.vision_device = None;
-        host_tower(&mut own, true, false).unwrap();
+        resolve_tower(&mut own, Some(VisCard), false, true).unwrap();
         assert!(own.vision_device.is_none());
         assert_eq!(own.vision_patches, Some(0));
+        use crate::model_spec::ModelFamily::{MuseGlimmer, Qwen35Dense, Qwen4Moe};
+        assert_eq!([MuseGlimmer, Qwen35Dense, Qwen4Moe].map(card_tower), [true, true, false]);
     }
 
     #[test]
@@ -953,10 +986,10 @@ mod tests {
             assert!(c.precision == precision);
             validate_dspine(&c).unwrap();
             c.vision_max_patches = 256;
-            c.vision_device = crate::verified::VisDevice::VisCard;
-            assert!(validate_dspine(&c).is_err());
-            c.vision_device = crate::verified::VisDevice::VisHost;
-            validate_dspine(&c).unwrap();
+            for device in [crate::verified::VisDevice::VisCard, crate::verified::VisDevice::VisHost] {
+                c.vision_device = device;
+                validate_dspine(&c).unwrap();
+            }
             c.lanes = 2;
             assert!(validate_dspine(&c).is_err());
         }

@@ -14,9 +14,7 @@ pub(super) fn open(w: &mut Link, cfg: &EngineConfig) -> io::Result<()> {
         .as_ref()
         .ok_or_else(|| bad("missing Direct verifier"))?;
     w.send(cfg.max_ctx)?;
-    w.send(cfg.vision_max_patches)?;
-    w.send(cfg.vision_max_tokens)?;
-    w.send(cfg.vision_host_budget_bytes)?;
+    send_vision(w, cfg)?;
     match &spec.method {
         SpecMethod::DFlash2 { draft_model } => {
             w.send(0)?;
@@ -27,18 +25,30 @@ pub(super) fn open(w: &mut Link, cfg: &EngineConfig) -> io::Result<()> {
     }
 }
 
+// TODO(rusty-bends-overhaul): both endpoints plan the same encoder: its device, its largest image
+// and the image tokens of a request.
+pub(super) fn send_vision(w: &mut Link, cfg: &EngineConfig) -> io::Result<()> {
+    w.send(cfg.vision_max_patches)?;
+    w.send(cfg.vision_max_tokens)?;
+    w.tag((cfg.vision_device == VisDevice::VisCard) as u8)?;
+    w.send(cfg.vision_host_budget_bytes)
+}
+
+pub(super) fn recv_vision(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<()> {
+    cfg.vision_max_patches = w.recv()?;
+    cfg.vision_max_tokens = w.recv()?;
+    cfg.vision_device = if w.flag()? { VisDevice::VisCard } else { VisDevice::VisHost };
+    cfg.vision_host_budget_bytes = w.recv()?;
+    Ok(())
+}
+
 pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<()> {
     let limit = w.recv()?;
     if !(4096..=1_048_576).contains(&limit) || !limit.is_multiple_of(4096) {
         return Err(bad("invalid Direct replay context"));
     }
     cfg.max_ctx = limit;
-    cfg.vision_max_patches = w.recv()?;
-    cfg.vision_max_tokens = w.recv()?;
-    if cfg.vision_max_patches > 0 {
-        cfg.vision_device = VisDevice::VisHost;
-    }
-    cfg.vision_host_budget_bytes = w.recv()?;
+    recv_vision(w, cfg)?;
     cfg.spec = Some(match w.recv()? {
         0 => SpecConfig {
             method: SpecMethod::DFlash2 {
@@ -134,6 +144,7 @@ mod tests {
             cfg.vision_max_patches = 8192;
             cfg.vision_max_tokens = 1024;
             cfg.vision_host_budget_bytes = 1 << 30;
+            cfg.vision_device = if k == 1 { VisDevice::VisCard } else { VisDevice::VisHost };
             cfg.spec = Some(if k == 0 {
                 SpecConfig {
                     method: SpecMethod::DFlash2 {
@@ -155,7 +166,7 @@ mod tests {
             assert_eq!(worker.vision_max_patches, 8192);
             assert_eq!(worker.vision_max_tokens, 1024);
             assert_eq!(worker.vision_host_budget_bytes, 1 << 30);
-            assert_eq!(worker.vision_device, VisDevice::VisHost);
+            assert_eq!(worker.vision_device, cfg.vision_device);
             let spec = worker.spec.unwrap();
             assert_eq!(spec.draft_k, cfg.spec.unwrap().draft_k);
             match spec.method {

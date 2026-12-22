@@ -35,7 +35,7 @@ pub enum HostEncodeOutcome {
 /// Partition alignment inside the host-vision working slab (64-byte cache-line / SIMD alignment).
 const SLAB_PART_ALIGN: u64 = 64;
 
-const LAYER_NORM_EPS: f32 = 1e-6;
+pub(crate) const LAYER_NORM_EPS: f32 = 1e-6;
 
 /// Safety reserve kept free on the host/cgroup so an image encode never triggers OOM (1 GiB).
 pub const HOST_VISION_RESERVE_BYTES: u64 = 1 << 30;
@@ -348,13 +348,97 @@ impl BlockWeights {
     }
 }
 
+/// Patch and position embedding of the Qwen-VL towers. It runs on the host for the host encoder and
+/// for the on-card one.
+pub(crate) struct HostFront {
+    vs: VisionSpec,
+    patch: PackedLinear,
+    pos_table: Vec<u16>,
+}
+
+impl HostFront {
+    pub(crate) fn load(packer: &VisionPacker, vs: &VisionSpec) -> Result<Self, String> {
+        let patch = PackedLinear::from_bf16_bytes(
+            &packer.pack("V_patch_W")?,
+            &packer.pack("V_patch_b")?,
+            vs.hidden as usize,
+            vs.patch_row() as usize,
+        );
+        Ok(Self { vs: vs.clone(), patch, pos_table: packer.pos_table()? })
+    }
+
+    fn host_bytes(&self) -> u64 {
+        self.patch.host_bytes() + (self.pos_table.len() * 2) as u64
+    }
+
+    /// `x [n, hidden]`: the rows entering the first block. `strip` holds one strip of pixels.
+    /// False when the request was cancelled.
+    fn embed(
+        &self,
+        img: &PreparedImage,
+        x: &mut [f32],
+        strip: &mut [f32],
+        threads: usize,
+        is_cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> bool {
+        let (n, h, patch_row) = (img.n_patches(), self.vs.hidden as usize, self.vs.patch_row() as usize);
+        // In strips, so input pixels convert BF16->F32 inside `strip`.
+        let mut p0 = 0usize;
+        while p0 < n {
+            if is_cancelled() {
+                return false;
+            }
+            let m = STRIP_PATCHES.min(n - p0);
+            let pix_f32 = &mut strip[..m * patch_row];
+            let pix_src = &img.pixels[p0 * patch_row..(p0 + m) * patch_row];
+            for (dst, &src) in pix_f32.iter_mut().zip(pix_src) {
+                *dst = bf16_to_f32(src);
+            }
+            gemm_bf16_linear(
+                pix_f32,
+                &self.patch,
+                &mut x[p0 * h..(p0 + m) * h],
+                m,
+                false,
+                threads,
+                is_cancelled,
+            );
+            p0 += m;
+        }
+        if is_cancelled() {
+            return false;
+        }
+        let pos = pos_embed(&self.vs, &self.pos_table, img.grid_h, img.grid_w);
+        for (xv, &pv) in x.iter_mut().zip(&pos) {
+            *xv += bf16_to_f32(pv);
+        }
+        true
+    }
+
+    /// The rows entering the first block and the compact rotary tables `[n, head_dim / 2]`.
+    /// The rows are unfinished once `is_cancelled`.
+    pub(crate) fn rows(
+        &self,
+        img: &PreparedImage,
+        is_cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> [Vec<f32>; 3] {
+        let n = img.n_patches();
+        let half = self.vs.head_dim() as usize / 2;
+        let mut x = vec![0f32; n * self.vs.hidden as usize];
+        let mut strip = vec![0f32; STRIP_PATCHES.min(n) * self.vs.patch_row() as usize];
+        self.embed(img, &mut x, &mut strip, host_vision_threads(), is_cancelled);
+        let (mut cos, mut sin) = (vec![0f32; n * half], vec![0f32; n * half]);
+        build_compact_rope(&self.vs, img.grid_h, img.grid_w, &mut cos, &mut sin);
+        [x, cos, sin]
+    }
+}
+
 /// Host-resident vision tower weights and per-request BF16 output embeddings.
 /// Holds zero per-image working buffers at rest.
 pub struct HostVision {
     vs: VisionSpec,
     budget_bytes: u64,
-    patch: PackedLinear,
-    pos_table: Vec<u16>,
+    front: HostFront,
     blocks: Vec<BlockWeights>,
     m_norm: LayerNormWeights,
     m_fc1: PackedLinear,
@@ -381,17 +465,9 @@ impl HostVision {
         let packer = VisionPacker::new(store, vs);
         let h = vs.hidden as usize;
         let inter = vs.intermediate as usize;
-        let row = vs.patch_row() as usize;
         let mw = vs.merged_width() as usize;
         let out = vs.out_hidden as usize;
-
-        let patch = PackedLinear::from_bf16_bytes(
-            &packer.pack("V_patch_W")?,
-            &packer.pack("V_patch_b")?,
-            h,
-            row,
-        );
-        let pos_table = packer.pos_table()?;
+        let front = HostFront::load(&packer, vs)?;
 
         let mut blocks = Vec::with_capacity(vs.depth as usize);
         for l in 0..vs.depth {
@@ -466,8 +542,7 @@ impl HostVision {
         Ok(Self {
             vs: vs.clone(),
             budget_bytes,
-            patch,
-            pos_table,
+            front,
             blocks,
             m_norm,
             m_fc1,
@@ -482,8 +557,7 @@ impl HostVision {
     /// Host RAM held permanently by the packed vision tower weights (bytes).
     pub fn weights_bytes(&self) -> u64 {
         let blocks: u64 = self.blocks.iter().map(BlockWeights::host_bytes).sum();
-        self.patch.host_bytes()
-            + (self.pos_table.len() * 2) as u64
+        self.front.host_bytes()
             + blocks
             + self.m_norm.host_bytes()
             + self.m_fc1.host_bytes()
@@ -690,7 +764,6 @@ impl HostVision {
         let half = dh / 2;
         let mw = vs.merged_width() as usize;
         let out_h = vs.out_hidden as usize;
-        let patch_row = vs.patch_row() as usize;
 
         // Consume the exact verified layout shared with `check_host_vision_admit`.
         let plan = HostSlabPlan::build(vs, n as u64, m_tok as u64)
@@ -793,37 +866,9 @@ impl HostVision {
 
         let threads = host_vision_threads();
 
-        // 1. Patch embedding (in strips so input pixels convert BF16->F32 inside `strip`) + pos_embed
-        let mut p0 = 0usize;
-        while p0 < n {
-            if is_cancelled() {
-                return Ok(HostEncodeOutcome::Cancelled);
-            }
-            let m = STRIP_PATCHES.min(n - p0);
-            let pix_f32 = &mut strip[..m * patch_row];
-            let pix_src = &img.pixels[p0 * patch_row..(p0 + m) * patch_row];
-            for (dst, &src) in pix_f32.iter_mut().zip(pix_src) {
-                *dst = bf16_to_f32(src);
-            }
-            gemm_bf16_linear(
-                pix_f32,
-                &self.patch,
-                &mut x[p0 * h..(p0 + m) * h],
-                m,
-                false,
-                threads,
-                is_cancelled,
-            );
-            p0 += m;
-        }
-        if is_cancelled() {
+        // 1. Patch and position embedding
+        if !self.front.embed(img, x, strip, threads, is_cancelled) {
             return Ok(HostEncodeOutcome::Cancelled);
-        }
-        {
-            let pos = pos_embed(vs, &self.pos_table, img.grid_h, img.grid_w);
-            for (xv, &pv) in x.iter_mut().zip(&pos) {
-                *xv += bf16_to_f32(pv);
-            }
         }
 
         // 2. Compact 2-D RoPE tables `[N, dh/2]` (shared across all heads)
@@ -2027,8 +2072,7 @@ mod tests {
         let mut hv = HostVision {
             vs: vs.clone(),
             budget_bytes: 0,
-            patch: mk_lin(2, h, row),
-            pos_table: pos_table.clone(),
+            front: HostFront { vs: vs.clone(), patch: mk_lin(2, h, row), pos_table: pos_table.clone() },
             blocks: blocks.clone(),
             m_norm: mk_ln(80, h),
             m_fc1: mk_lin(81, mw, mw),
@@ -2123,7 +2167,7 @@ mod tests {
         };
 
         let pix_f32: Vec<f32> = pixels.iter().map(|&v| bf16_to_f32(v)).collect();
-        let mut x = lin_ref(&pix_f32, n, &hv.patch);
+        let mut x = lin_ref(&pix_f32, n, &hv.front.patch);
         let pos = pos_embed(&vs, &pos_table, gh, gw);
         for (xv, &pv) in x.iter_mut().zip(&pos) {
             *xv += bf16_to_f32(pv);

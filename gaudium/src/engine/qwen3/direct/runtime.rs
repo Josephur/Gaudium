@@ -14,11 +14,15 @@ use crate::engine::insight::direct::{
     observer::{Observer, Reports},
     Step, Taps, VerifiedArcs,
 };
+use crate::engine::direct_vit::{
+    qwen_vl::{self, Encoder, Fault, QwenVision},
+    DirectVit, Tower,
+};
 use crate::engine::qwen4::direct::device::Lease;
 use crate::{
     engine::GenReport,
     signals,
-    vision::{host_vit::HostVision, VisionReport},
+    vision::{host_vit::HostVision, kept::KeptImages, VisionReport},
 };
 use g2cf_exec::{
     runtime::dag::{DagConfig, DagSession, ResidentBuffer, StockCommandPlan},
@@ -882,6 +886,38 @@ pub(super) fn prompt_width(remaining: usize) -> usize {
     }
 }
 
+/// The on-card vision encoder of this load, unless images are encoded on the host or not taken.
+/// Decided the same way where the HBM is planned and where the card is opened.
+fn vision_tower(cfg: &crate::engine::EngineConfig, vs: Option<&crate::vision::VisionSpec>) -> Result<Option<Tower>> {
+    if cfg.vision_max_patches == 0 || cfg.vision_device != crate::verified::VisDevice::VisCard {
+        return Ok(None);
+    }
+    Ok(vs.map(|vs| qwen_vl::tower(vs, cfg.vision_max_patches)).transpose()?)
+}
+
+/// HBM of the encoder's weights and its scratch.
+fn encoder_split(tower: Option<&Tower>) -> Result<[u64; 2]> {
+    Ok(tower.map(DirectVit::hbm_split).transpose()?.unwrap_or_default())
+}
+
+/// The memory report of one command plan, with the on-card encoder.
+fn plan(
+    l: &Layout,
+    extra: u64,
+    tower: Option<&Tower>,
+    plan: StockCommandPlan,
+) -> Result<crate::engine::mem_report::MemReport> {
+    let (_, ledger) = memory(l, extra, plan)?;
+    let mut report = super::engine::report(l, extra, ledger, plan)?;
+    if tower.is_some() {
+        use crate::verified::HbmCat::{CatScratch, CatWeights};
+        let [weights, scratch] = encoder_split(tower)?;
+        report.add(CatWeights, "vision tower", "BF16 encoder and merger", weights);
+        report.add(CatScratch, "vision workspace", "encoder activations", scratch);
+    }
+    Ok(report)
+}
+
 // The stock owner reserves two setup pages in addition to the command
 // arena and one H6 coefficient table. All model allocations precede serving.
 // TODO(rusty-bends-overhaul): account for every byte including page padding.
@@ -961,27 +997,28 @@ pub(super) fn run(
     let taps = nic::plan(&load.model, cfg.probes_file.as_deref(), cfg.max_ctx)?;
     require_profile(taps.is_some(), load.nic.is_some())?;
     let extra = taps.as_ref().map_or(0, DirectPlan::hbm_bytes);
+    let tower = vision_tower(cfg, load.vision.as_ref())?;
     let choices = commands::Profile {
         fp8: load.model.fp8_weights,
         prefix: cfg.prefix_slots != 0,
         images: load.vision.is_some(),
+        encoder: tower.as_ref().map(Tower::extent),
     }
     .for_context(layout.long())?;
     let offers = choices.iter().map(|c| c.plan).collect::<Vec<_>>();
     let largest = *offers.last().ok_or("no Direct command plans")?;
-    let (config, _) = memory(&layout, extra, largest)?;
-    let mut host = load
-        .vision
-        .as_ref()
-        .map(|vs| {
-            HostVision::load(
-                &crate::safetensors::SafetensorsStore::open(&cfg.model_dir)
-                    .map_err(|e| e.to_string())?,
-                vs,
-                cfg.vision_host_budget_bytes,
-            )
-        })
-        .transpose()?;
+    let (mut config, _) = memory(&layout, extra, largest)?;
+    config.hbm_bytes += encoder_split(tower.as_ref())?.iter().sum::<u64>();
+    let config = config.validate()?;
+    let mut encoder = match (&load.vision, &tower) {
+        (Some(vs), None) => Some(Encoder::Host(Box::new(HostVision::load(
+            &crate::safetensors::SafetensorsStore::open(&cfg.model_dir).map_err(|e| e.to_string())?,
+            vs,
+            cfg.vision_host_budget_bytes,
+        )?))),
+        _ => None,
+    };
+    let mut kept = KeptImages::default();
     let (_guard, lease) = Lease::acquire_for(load.remote.as_ref().and_then(|r| r.queue_member))?;
     if let Some(remote) = &load.remote {
         remote.inherit_queue_membership()
@@ -1008,8 +1045,8 @@ pub(super) fn run(
             .copied()
             .ok_or("unrecognized Direct command capacity")?;
         let coverage = choice.coverage;
-        let (_, ledger) = memory(&layout, extra, choice.plan)?;
-        let report = super::engine::report(&layout, extra, ledger, choice.plan)?;
+        let report = plan(&layout, extra, tower.as_ref(), choice.plan)?;
+        let ledger = report.totals();
         super::engine::publish(&report, &live);
         s.set_completion_spin_limit(Duration::from_millis(10))?;
         crate::engine::direct_trace::configure_sob_audit(&mut s)?;
@@ -1117,10 +1154,10 @@ pub(super) fn run(
                     ..a
                 };
                 let mut first = lib.alternative(|lib| {
-                    step::lower(&g, a, lib, &cfg.kernels_dir, host.is_some())
+                    step::lower(&g, a, lib, &cfg.kernels_dir, load.vision.is_some())
                 })?;
                 let mut second = lib.alternative(|lib| {
-                    step::lower(&g, b, lib, &cfg.kernels_dir, host.is_some())
+                    step::lower(&g, b, lib, &cfg.kernels_dir, load.vision.is_some())
                 })?;
                 if step::pages::tall_glue() {
                     for (parts, v) in [(&mut first, a), (&mut second, b)] {
@@ -1176,7 +1213,7 @@ pub(super) fn run(
                         views.native = Some(scratch.span());
                     }
                     let lower = |lib: &mut step::Library| {
-                        step::lower(&g, views, lib, &cfg.kernels_dir, host.is_some())
+                        step::lower(&g, views, lib, &cfg.kernels_dir, load.vision.is_some())
                     };
                     let mut parts = if original {
                         lower(&mut lib)?
@@ -1192,7 +1229,7 @@ pub(super) fn run(
                         if view == Attention::Early {
                             views.shortlist = true;
                             let mut alt =
-                                step::lower(&g, views, &mut lib, &cfg.kernels_dir, host.is_some())?;
+                                step::lower(&g, views, &mut lib, &cfg.kernels_dir, load.vision.is_some())?;
                             let slim = alt.pop().ok_or("missing small projection")?;
                             if !slim.is_readout()
                                 || slim.len() != full.len()
@@ -1214,7 +1251,7 @@ pub(super) fn run(
                     if matches!(w, 128 | 256) && view == Attention::Early && !odd {
                         views.native = Some(scratch.span());
                         let fast =
-                            step::lower(&g, views, &mut lib, &cfg.kernels_dir, host.is_some())?;
+                            step::lower(&g, views, &mut lib, &cfg.kernels_dir, load.vision.is_some())?;
                         programs.push(((w, odd, view), true, fast));
                     }
                 }
@@ -1395,6 +1432,12 @@ pub(super) fn run(
                 load.model.fp8_weights,
             )?);
         }
+        if let (Some(vs), Some(tower)) = (&load.vision, tower) {
+            lease.before_program()?;
+            live.set_phase("loading", format!("loading Direct {source} vision tower"));
+            let store = crate::safetensors::SafetensorsStore::open(&cfg.model_dir).map_err(|e| e.to_string())?;
+            encoder = Some(Encoder::Card(QwenVision::load(&mut s, &cfg.kernels_dir, &store, vs, tower)?));
+        }
         lease.before_program()?;
         let clear = super::clear::Reset::build(&mut s, slab, &layout, &lease)?;
         lease.before_program()?;
@@ -1481,7 +1524,7 @@ pub(super) fn run(
                     source
                 },
             );
-            let result = runner.request(&load, host.as_mut(), request, taps.as_deref_mut());
+            let result = runner.request(&load, encoder.as_mut().map(|e| (e, &mut kept)), request, taps.as_deref_mut());
             if let Some(observer) = runner.observer.as_deref_mut() {
                 observer.finish()?;
             }
@@ -1506,6 +1549,9 @@ pub(super) fn run(
     live.set_phase("closing", format!("retiring Direct {source} hooks"));
     let retired = hooks.map(nic::Hooks::close).transpose();
     live.set_phase("closing", format!("releasing Direct {source}"));
+    if let Some(encoder) = encoder {
+        encoder.release(&mut s);
+    }
     let close = s.close();
     if retired.is_err() || close.is_err() {
         let why = format!(
@@ -1608,8 +1654,8 @@ impl Runner<'_> {
     fn request(
         &mut self,
         load: &Load,
-        host: Option<&mut HostVision>,
-        r: Request,
+        encoder: Option<(&mut Encoder, &mut KeptImages)>,
+        mut r: Request,
         mut readouts: Option<&mut Taps>,
     ) -> Result<Event> {
         use super::{readout::Readout, spec::WidthPolicy};
@@ -1678,18 +1724,23 @@ impl Runner<'_> {
                 None
             } else {
                 let t0 = Instant::now();
-                let host = host.ok_or("no Direct vision encoder")?;
-                let im = match Images::encode(host, vs, &r.prompt, &r.images, &cancelled) {
+                let (encoder, kept) = encoder.ok_or("no Direct vision encoder")?;
+                let count = r.images.len();
+                let patches = r.images.iter().map(|i| (i.grid_h * i.grid_w) as u64).sum();
+                let images = std::mem::take(&mut r.images);
+                self.lease.before_program()?;
+                let im = match Images::encode(encoder, kept, self.s, vs, &r.prompt, images, &cancelled) {
                     Ok(im) => im,
+                    Err(Fault::Device(e)) => return Err(format!("Direct vision encoder: {e}").into()),
                     Err(_) if cancelled() => {
                         report.stopped_by_cancel = true;
                         return Ok(done(report, None));
                     }
-                    Err(e) => return Ok(Event::Rejected(e.to_string())),
+                    Err(Fault::Request(e)) => return Ok(Event::Rejected(e)),
                 };
                 vision = Some(VisionReport {
-                    images: r.images.len(),
-                    patches: r.images.iter().map(|i| (i.grid_h * i.grid_w) as u64).sum(),
+                    images: count,
+                    patches,
                     image_tokens: im.layout.image_tokens() as u64,
                     encode_ms: t0.elapsed().as_secs_f64() * 1000.0,
                     rope_rows: self.layout.context(),
@@ -2349,6 +2400,10 @@ pub(super) fn plans(
     // Before alias selection reserve the maximum across both modes.
     // At worker binding admit only the configured embedding layout.
     let mut choices = Vec::new();
+    let vs = (cfg.vision_max_patches > 0 && images != Some(false))
+        .then(|| crate::vision::VisionSpec::from_model_dir(&cfg.model_dir))
+        .transpose()?;
+    let tower = vision_tower(cfg, vs.as_ref())?;
     for visual in [false, true] {
         if images.is_some_and(|value| value != visual) {
             continue;
@@ -2357,15 +2412,13 @@ pub(super) fn plans(
             fp8: model.fp8_weights,
             prefix: cfg.prefix_slots != 0,
             images: visual,
+            encoder: tower.as_ref().filter(|_| visual).map(Tower::extent),
         };
-        choices.extend(p.for_context(cfg.max_ctx == super::LONG)?);
+        choices.extend(p.for_context(cfg.max_ctx == super::LONG)?.into_iter().map(|c| (visual, c)));
     }
     choices
         .into_iter()
-        .map(|choice| {
-            let (_, ledger) = memory(&layout, extra, choice.plan)?;
-            super::engine::report(&layout, extra, ledger, choice.plan)
-        })
+        .map(|(visual, choice)| plan(&layout, extra, tower.as_ref().filter(|_| visual), choice.plan))
         .collect()
 }
 

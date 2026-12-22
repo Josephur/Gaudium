@@ -59,6 +59,7 @@ use crate::{
     },
     model_spec::ModelSpec,
     nic::insight::InsightTap,
+    verified::VisDevice,
     vision::{preprocess::PreparedImage, VisionSpec},
 };
 use std::{
@@ -108,7 +109,7 @@ const T_RADAR: u8 = 24;
 const T_PROBES: u8 = 25;
 /// Child to parent, at any time: one completed observatory record.
 const T_OBSERVATION: u8 = 26;
-const VERSION: u64 = u64::from_le_bytes(*b"MGOWNER7");
+const VERSION: u64 = u64::from_le_bytes(*b"MGOWNER8");
 /// Longest per-position acceptance list a report may carry.
 const MAX_ACCEPT_ROWS: usize = 64;
 /// Longest error text a DFusion refusal may carry.
@@ -370,6 +371,7 @@ pub(crate) fn start_with_grant(
             mode.has_drafter(),
             spec.fp8_weights,
             plan.as_ref(),
+            super::engine::vision_tower(cfg)?.as_ref(),
             cfg.max_ctx.min(u64::from(super::MAX_CTX)) as u32,
         )?;
     if !mem_report.matches_plan(planned_total) {
@@ -421,6 +423,7 @@ pub(crate) fn start_with_grant(
         proxy.link.send_u64(1)?;
         proxy.link.send_u64(cfg.vision_max_patches)?;
         proxy.link.send_u64(cfg.vision_max_tokens)?;
+        proxy.link.send_u64(u64::from(cfg.vision_device == VisDevice::VisCard))?;
         proxy.link.tag(mode.code())?;
         match &draft_dir {
             Some(dir) => proxy.link.send_path(dir)?,
@@ -788,6 +791,11 @@ fn serve(link: &mut Link) -> Reply<()> {
         let lanes = link.recv_u64()?;
         let patches = link.recv_u64()?;
         let tokens = link.recv_u64()?;
+        let device = match link.recv_u64()? {
+            0 => VisDevice::VisHost,
+            1 => VisDevice::VisCard,
+            _ => return Err(bad("unknown Muse Glimmer Direct vision device")),
+        };
         let mode = Mode::from_code(link.code()?)
             .ok_or_else(|| bad("unknown Muse Glimmer Direct block verifier"))?;
         let draft_dir = link.recv_text()?;
@@ -804,6 +812,7 @@ fn serve(link: &mut Link) -> Reply<()> {
         cfg.lanes = lanes;
         cfg.vision_max_patches = patches;
         cfg.vision_max_tokens = tokens;
+        cfg.vision_device = device;
         cfg.spec = match (mode, draft_dir.is_empty()) {
             (Mode::Plain, true) => None,
             (Mode::Seed, true) if lanes == 1 => Some(SpecConfig {

@@ -73,6 +73,8 @@ pub(super) struct Client {
     // The parent's learned head supplies every chain over the link.
     seed: bool,
     pub(super) vision: Option<VisionSpec>,
+    /// Patches of the largest image the encoder was planned for.
+    pub(super) max_patches: u64,
     pending: Vec<PreparedImage>,
     pub(super) last: Option<VisionReport>,
 }
@@ -136,6 +138,7 @@ pub(crate) fn start_dspine(
         draft,
         seed,
         vision,
+        max_patches: cfg.vision_max_patches,
         pending: vec![],
         last: None,
     };
@@ -173,6 +176,7 @@ impl Client {
             vision: (cfg.vision_max_patches > 0)
                 .then(|| VisionSpec::from_model_dir(&cfg.model_dir))
                 .transpose()?,
+            max_patches: cfg.vision_max_patches,
             pending: Vec::new(),
             last: None,
         })
@@ -186,7 +190,7 @@ impl Client {
         direct_owner::send_weight_files(w, cfg, self.fp8)?;
         w.tag((cfg.prefix_slots > 0) as u8)?;
         w.tag(self.vision.is_some() as u8)?;
-        w.send(cfg.vision_host_budget_bytes)?;
+        fusion::send_vision(w, cfg)?;
         w.ids(&self.widths.iter().map(|&x| x as i32).collect::<Vec<_>>())?;
         w.tag(self.seed as u8)
     }
@@ -220,6 +224,13 @@ impl Client {
                 if size != im.pixels.len() {
                     return Err("incomplete Direct image".into());
                 }
+                if im.n_patches() as u64 > self.max_patches {
+                    return Err(format!(
+                        "an image of {} patches exceeds the {} this model was loaded for",
+                        im.n_patches(),
+                        self.max_patches
+                    ));
+                }
             }
         }
         self.pending = images;
@@ -236,7 +247,7 @@ pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<bool
     direct_owner::recv_weight_files(w, cfg)?;
     cfg.prefix_slots = u64::from(w.flag()?);
     let images = w.flag()?;
-    cfg.vision_host_budget_bytes = w.recv()?;
+    fusion::recv_vision(w, cfg)?;
     let ks = w.recv_ids(2)?;
     if !matches!(ks.as_slice(), [7] | [15] | [15, 7]) {
         return Err(bad("invalid worker draft widths"));
@@ -1366,6 +1377,7 @@ mod tests {
             draft: PathBuf::new(),
             seed: false,
             vision: None,
+            max_patches: 0,
             pending: Vec::new(),
             last: None,
         };
@@ -1475,6 +1487,7 @@ mod tests {
             draft: PathBuf::new(),
             seed: true,
             vision: None,
+            max_patches: 0,
             pending: Vec::new(),
             last: None,
         }

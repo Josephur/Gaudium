@@ -3,13 +3,15 @@
 use super::Result;
 use crate::{
     model_spec::ModelSpec,
+    engine::direct_vit::qwen_vl::{Encoder, Fault},
     vision::{
-        host_vit::{HostEncodeOutcome, HostVision},
+        kept::KeptImages,
         mrope::{layout_prompt, mrope_rows, PromptLayout},
         preprocess::PreparedImage,
         VisionSpec,
     },
 };
+use g2cf_exec::runtime::dag::DagSession;
 use std::ops::Range;
 
 const ROW: usize = 5120 * 2;
@@ -24,32 +26,26 @@ pub(super) struct Replacement {
 
 impl Images {
     pub(super) fn encode(
-        host: &mut HostVision,
+        encoder: &mut Encoder,
+        kept: &mut KeptImages,
+        session: &mut DagSession,
         model: &VisionSpec,
         ids: &[u32],
-        images: &[PreparedImage],
+        images: Vec<PreparedImage>,
         stopped: &(dyn Fn() -> bool + Sync),
-    ) -> Result<Self> {
+    ) -> std::result::Result<Self, Fault> {
         let grids = images
             .iter()
             .map(|img| (img.grid_h, img.grid_w))
             .collect::<Vec<_>>();
-        let layout = Self::plan(model, ids, &grids)?;
-        let n = layout.image_tokens();
-        host.begin_request(n)?;
-        let buf = (|| -> Result<Vec<u8>> {
-            for (image, span) in images.iter().zip(&layout.spans) {
-                if image.n_tokens() != span.len
-                    || host.encode_image(image, span.emb_row, stopped)?
-                        != HostEncodeOutcome::Completed
-                {
-                    return Err("incomplete image encoding".into());
-                }
-            }
-            Ok(host.embeddings_bytes_slice(0, n)?.to_vec())
-        })();
-        host.release_request_embeddings();
-        Self::verified(layout, buf?)
+        let layout = Self::plan(model, ids, &grids).map_err(|e| e.to_string())?;
+        if images.iter().zip(&layout.spans).any(|(image, span)| image.n_tokens() != span.len) {
+            return Err(Fault::Request("incomplete image encoding".into()));
+        }
+        let (rows, _) = kept.rows(images, |missing| encoder.encode(session, missing, stopped))?;
+        // The spans follow the images in order, so their rows are consecutive.
+        let content = rows.iter().flat_map(|(_, rows)| rows.iter()).flat_map(|v| v.to_le_bytes()).collect();
+        Self::verified(layout, content).map_err(|e| Fault::Request(e.to_string()))
     }
     // TODO(rusty-bends-overhaul): the prompt's complete ordered pad runs
     // and patch grids account for the exact rows of the projected images.

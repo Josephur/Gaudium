@@ -6,14 +6,13 @@
 use super::Error;
 use g2cf_exec::{
     arena::{Span, CACHE_LINE},
-    kernel::Kernel as Elf,
     packets::PacketError,
-    runtime::dag::{DagBinder, DagSession, StagedKernel},
+    runtime::dag::{DagBinder, DagSession},
     tpc::{
-        Authenticated, Cache, Element,
+        Element,
         Element::{Bf16, F32, I32},
-        IndexSpace, KernelSpec, Launch,
-        Operand::{self, Input, Output},
+        IndexSpace, Launch,
+        Operand::{Input, Output},
         Tensor,
     },
 };
@@ -34,48 +33,38 @@ pub(crate) enum PageKernel {
     ExpOut = 4,
 }
 
-const COUNT: usize = 5;
+use crate::engine::direct_abi::{pin, TableKernel, TableKernels, TableTexts};
 
-struct Def {
-    file: &'static str,
-    pin: [u8; 48],
-    operands: &'static [Operand],
-    scalars: usize,
-    validate: fn(&[Tensor], &[u32], &IndexSpace) -> Result<(), PacketError>,
-}
-
-use crate::engine::direct_abi::pin;
-
-const DEFS: [Def; COUNT] = [
-    Def {
+const DEFS: [TableKernel; 5] = [
+    TableKernel {
         file: "attn_cols_stage_gaudi2.o",
         pin: pin("37ad85df2796b20494985b536065cea16d6f5337b2b503adc080fc67e672045b67a122707ea7605d9b8d17c91b8cb035"),
         operands: &[Input(Bf16), Input(I32), Output(Bf16), Output(I32)],
         scalars: 0,
         validate: stage_contract,
     },
-    Def {
+    TableKernel {
         file: "attn_cols_exp_gaudi2.o",
         pin: pin("6679db9e862bd152d6b000a5119509fabd110681543bf0d16e741008b2f81aa053150d87212006b5fd2075be1a2d8f86"),
         operands: &[Input(I32), Input(I32), Output(Bf16), Output(F32)],
         scalars: 8,
         validate: exp_contract,
     },
-    Def {
+    TableKernel {
         file: "attn_cols_fold_gaudi2.o",
         pin: pin("4444b6689ffa97bdc84e4182f0863309a2f2e6f1cb838b85e52992445178f1678c4bf63f11d14d9211d09bedb1692d9d"),
         operands: &[Input(F32), Output(F32)],
         scalars: 1,
         validate: fold_contract,
     },
-    Def {
+    TableKernel {
         file: "attn_cols_finish_gaudi2.o",
         pin: pin("6dda4341972adb9fce7ba8a8580734a7a12f369e81b401310f583e795a6b25d68ac4e45b7be50395504e33b41f649c63"),
         operands: &[Input(F32), Output(F32)],
         scalars: 0,
         validate: finish_contract,
     },
-    Def {
+    TableKernel {
         file: "attn_cols_exp_out_gaudi2.o",
         pin: pin("b9fbd2593fea397c364dc01ba70c94c742046a7ee9f7924b75f432e97cde1037f600c889806bde9f95d6ca80d4e1c373"),
         operands: &[Input(I32), Input(I32), Input(Bf16), Output(Bf16), Output(F32)],
@@ -285,57 +274,21 @@ fn finish_contract(t: &[Tensor], scalars: &[u32], space: &IndexSpace) -> Result<
 }
 
 /// The kernel files, read from one directory.
-pub(crate) struct PageTexts {
-    files: [Vec<u8>; COUNT],
-}
+pub(crate) struct PageTexts(TableTexts);
 
 impl PageTexts {
     pub(crate) fn load(dir: &Path) -> Result<Self, Error> {
-        let mut files: [Vec<u8>; COUNT] = Default::default();
-        for (def, slot) in DEFS.iter().zip(&mut files) {
-            let bytes = std::fs::read(dir.join(def.file)).map_err(|e| format!("load {}: {e}", def.file))?;
-            if bytes.is_empty() || bytes.len() > 2 << 20 {
-                return Err(format!("invalid kernel size of {}", def.file).into());
-            }
-            *slot = bytes;
-        }
-        let texts = Self { files };
-        for i in 0..COUNT {
-            texts.authenticate(i)?;
-        }
-        Ok(texts)
-    }
-
-    fn authenticate(&self, i: usize) -> Result<Authenticated<'_>, Error> {
-        let def = &DEFS[i];
-        KernelSpec {
-            text_sha384: def.pin,
-            operands: def.operands,
-            scalar_words: def.scalars,
-            validate: def.validate,
-        }
-        .authenticate(Elf::elf(&self.files[i], ".text")?)
-        .map_err(|e| format!("authenticate {}: {e}", def.file).into())
+        TableTexts::load(&DEFS, dir).map(Self)
     }
 
     /// Upload the kernels to the card.
     pub(crate) fn stage(&self, session: &mut DagSession) -> Result<PageKernels<'_>, Error> {
-        let mut code = Vec::with_capacity(COUNT);
-        let mut handles = Vec::with_capacity(COUNT);
-        for i in 0..COUNT {
-            let k = self.authenticate(i)?;
-            handles.push(session.stage_kernel(&k)?);
-            code.push(k);
-        }
-        Ok(PageKernels { code, handles })
+        self.0.stage(session).map(PageKernels)
     }
 }
 
 /// The staged kernels of one session.
-pub(crate) struct PageKernels<'k> {
-    code: Vec<Authenticated<'k>>,
-    handles: Vec<StagedKernel>,
-}
+pub(crate) struct PageKernels<'k>(TableKernels<'k>);
 
 /// An index space over `grid` from its origin, in boxes of `bx`.
 pub(crate) fn space(grid: [u32; 2], bx: [u32; 2]) -> IndexSpace {
@@ -364,14 +317,7 @@ impl PageKernels<'_> {
         scalars: &[u32],
         space: IndexSpace,
     ) -> Result<Launch, Error> {
-        let i = kernel as usize;
-        let tensors = views
-            .iter()
-            .map(|&(span, dims)| Tensor::dense(span, dims))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("{}: {e}", DEFS[i].file))?;
-        b.tpc_launch(self.handles[i], &self.code[i], &tensors, scalars, space, Cache::Prefetch)
-            .map_err(|e| format!("bind {}: {e}", DEFS[i].file).into())
+        self.0.launch(b, kernel as usize, views, scalars, space)
     }
 }
 

@@ -9,20 +9,19 @@ use super::grid::part;
 use super::kernels::{box_edge, space, CORES};
 use super::program::matrix_bytes;
 use super::Error;
-use crate::engine::direct_abi::pin;
+use crate::engine::direct_abi::{pin, TableKernel, TableKernels, TableTexts};
 use g2cf_exec::{
     arena::{Span, CACHE_LINE},
-    kernel::Kernel as Elf,
     packets::{
         dag::{EdmaTransfer, Node, Operation},
         PacketError,
     },
-    runtime::dag::{DagBinder, DagSession, StagedKernel},
+    runtime::dag::{DagBinder, DagSession},
     tpc::{
-        Authenticated, Cache, Element,
+        Element,
         Element::{Bf16, F32, I32},
-        IndexSpace, KernelSpec, Launch,
-        Operand::{self, Input, Output},
+        IndexSpace, Launch,
+        Operand::{Input, Output},
         Tensor,
     },
 };
@@ -46,53 +45,43 @@ pub(crate) enum RowKernel {
     CombineFinish = 5,
 }
 
-const COUNT: usize = 6;
-
-struct Def {
-    file: &'static str,
-    pin: [u8; 48],
-    operands: &'static [Operand],
-    scalars: usize,
-    validate: fn(&[Tensor], &[u32], &IndexSpace) -> Result<(), PacketError>,
-}
-
-const DEFS: [Def; COUNT] = [
-    Def {
+const DEFS: [TableKernel; 6] = [
+    TableKernel {
         file: "attn_cursors_gaudi2.o",
         pin: pin("2457deeb283cea0536f5af41683e3d4827424503335caad7fa46cb9caec81689bef1b0dbcc07f6eccfab118037dba64c"),
         operands: &[Input(I32), Output(I32)],
         scalars: 1,
         validate: cursors_contract,
     },
-    Def {
+    TableKernel {
         file: "attn_softmax16_bf_gaudi2.o",
         pin: pin("8fab38799b77492472f99c0ff533e6fd059b16c456baa48f943fcbcb0e9f6a83afa7fdce160d348b8cad9ec46ca387f4"),
         operands: &[Input(Bf16), Input(I32), Output(Bf16), Output(F32)],
         scalars: 4,
         validate: softmax_bf_contract,
     },
-    Def {
+    TableKernel {
         file: "attn_softmax16_ring_gaudi2.o",
         pin: pin("e2e370942478c3e90c3643f91e75cee6365a324df37d64f267075ab355bbbac00539823461367ed1b0228e08492e6745"),
         operands: &[Input(Bf16), Input(I32), Output(Bf16), Output(F32)],
         scalars: 4,
         validate: softmax_ring_contract,
     },
-    Def {
+    TableKernel {
         file: "attn128_combine_vp_gaudi2.o",
         pin: pin("85ddc84959df88186e64937f1e63aa795162a9de407d4b8a5e7cba25e6e4a0560426fc81157ee25211976be220b2bf9e"),
         operands: &[Input(F32), Input(F32), Output(F32)],
         scalars: 1,
         validate: combine_vp_contract,
     },
-    Def {
+    TableKernel {
         file: "attn128_combine_vp_acc_gaudi2.o",
         pin: pin("27c9ad87380e9309d5eddaf527b873c8b94811094e705f0c04917e92dd15e4f0494ddd9d8b757527020973a1666eddce"),
         operands: &[Input(F32), Input(F32), Output(F32), Output(F32)],
         scalars: 2,
         validate: combine_vp_acc_contract,
     },
-    Def {
+    TableKernel {
         file: "attn128_combinex_gaudi2.o",
         pin: pin("2afab3b07e5db186860e532ca7ade7f8dd9de6c325036ca82985468af2aed80378cab4f1265753517f85570e8722c2f5"),
         operands: &[Input(F32), Input(F32), Output(F32)],
@@ -292,56 +281,19 @@ fn combine_finish_contract(t: &[Tensor], scalars: &[u32], sp: &IndexSpace) -> Re
 }
 
 /// Authenticated ELF texts for queries-as-rows paged attention.
-pub(crate) struct RowPageTexts {
-    files: [Vec<u8>; COUNT],
-}
+pub(crate) struct RowPageTexts(TableTexts);
 
 impl RowPageTexts {
     pub(crate) fn load(dir: &Path) -> Result<Self, Error> {
-        let mut files: [Vec<u8>; COUNT] = Default::default();
-        for (def, slot) in DEFS.iter().zip(&mut files) {
-            let bytes = std::fs::read(dir.join(def.file))
-                .map_err(|e| format!("load {}: {e}", def.file))?;
-            if bytes.is_empty() || bytes.len() > 2 << 20 {
-                return Err(format!("invalid kernel size of {}", def.file).into());
-            }
-            *slot = bytes;
-        }
-        let texts = Self { files };
-        for i in 0..COUNT {
-            texts.authenticate(i)?;
-        }
-        Ok(texts)
-    }
-
-    fn authenticate(&self, i: usize) -> Result<Authenticated<'_>, Error> {
-        let def = &DEFS[i];
-        KernelSpec {
-            text_sha384: def.pin,
-            operands: def.operands,
-            scalar_words: def.scalars,
-            validate: def.validate,
-        }
-        .authenticate(Elf::elf(&self.files[i], ".text")?)
-        .map_err(|e| format!("authenticate {}: {e}", def.file).into())
+        TableTexts::load(&DEFS, dir).map(Self)
     }
 
     pub(crate) fn stage(&self, session: &mut DagSession) -> Result<RowPageKernels<'_>, Error> {
-        let mut code = Vec::with_capacity(COUNT);
-        let mut handles = Vec::with_capacity(COUNT);
-        for i in 0..COUNT {
-            let k = self.authenticate(i)?;
-            handles.push(session.stage_kernel(&k)?);
-            code.push(k);
-        }
-        Ok(RowPageKernels { code, handles })
+        self.0.stage(session).map(RowPageKernels)
     }
 }
 
-pub(crate) struct RowPageKernels<'k> {
-    code: Vec<Authenticated<'k>>,
-    handles: Vec<StagedKernel>,
-}
+pub(crate) struct RowPageKernels<'k>(TableKernels<'k>);
 
 impl RowPageKernels<'_> {
     pub(crate) fn launch(
@@ -352,21 +304,7 @@ impl RowPageKernels<'_> {
         scalars: &[u32],
         sp: IndexSpace,
     ) -> Result<Launch, Error> {
-        let i = kernel as usize;
-        let tensors = views
-            .iter()
-            .map(|&(span, dims)| Tensor::dense(span, dims))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("{}: {e}", DEFS[i].file))?;
-        b.tpc_launch(
-            self.handles[i],
-            &self.code[i],
-            &tensors,
-            scalars,
-            sp,
-            Cache::Prefetch,
-        )
-        .map_err(|e| format!("bind {}: {e}", DEFS[i].file).into())
+        self.0.launch(b, kernel as usize, views, scalars, sp)
     }
 }
 

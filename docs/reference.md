@@ -1261,14 +1261,15 @@ Generate options:
   --system <text>       System prompt (with --chat)
   --q3-direct <H6>      Direct-SCAL for Qwen3.8-27B on Linux x86-64.
                         Use BF16 or FP8 with BF16 KV and head. A single lane
-                        supports context 4096 or 262144 and host vision.
+                        supports context 4096 or 262144. Images are encoded on
+                        the card, or on the host with --vision-host.
                         Supply a matching DSpine --draft-model, or omit it
                         with --dfusion-file to learn a seed (K=7 or 15).
                         In --serve, a positive --prefix-cache keeps one complete
                         text prompt in HBM. Use --prefix-cache 0 to disable reuse.
   --q3-direct-model <id> With --serve, select a Direct Qwen3.8 alias by ID.
                         Repeat for BF16 and FP8. Use --draft-model id=path for
-                        DSpine and --model-vision id=host or off. A staged
+                        DSpine and --model-vision id=<N>, host or off. A staged
                         --direct-nic profile is needed for NIC taps only.
   --direct-nic-profile stage <nic> <dir>  Stage a guarded NIC with stock compute.
   --direct-nic-profile preflight <dir>    Verify a staged profile offline.
@@ -1333,7 +1334,9 @@ Generate options:
   --mg-direct <H6>      Direct-SCAL for Muse-Glimmer-1.5-30B on Linux x86-64.
                         BF16 or FP8 dense weights (--precision fp8) on 1 to 64 lanes,
                         text batches at 512 to 8192 tokens in multiples of 512, or
-                        host vision up to 1048576 on one lane. FP8 needs the table that
+                        images up to 1048576 tokens on one lane. Images are encoded on
+                        the card (up to 8192 patches each), or on the host with
+                        --vision-host or --model-vision id=host. FP8 needs the table that
                         --fp8-calibrate --mg-direct <H6> writes; embeddings,
                         lm_head and K/V stay BF16. Kernels come from
                         GAUDIUM_MG_KERNELS or build/mg-kernels beside the binary.
@@ -1941,10 +1944,13 @@ or reads it to rewrite a file.
 | `GAUDIUM_QWEN_MOE_DIR` | `gguf::tests::qwen35_moe_gguf_matches_the_checkpoint` (`--ignored`, with `GAUDIUM_QWEN_MOE_GGUF`) | A checkpoint directory (BF16, or block-FP8) of the Qwen3.5 / 3.6 mixture-of-experts model in `GAUDIUM_QWEN_MOE_GGUF`. |
 | `GAUDIUM_QWEN_MOE_GGUF` | `gguf::tests::qwen35_moe_gguf_matches_the_checkpoint` (`--ignored`, with `GAUDIUM_QWEN_MOE_DIR`) | A BF16 GGUF file of a Qwen3.5 / 3.6 mixture-of-experts model: its model description must equal the checkpoint's, and every text tensor of the checkpoint must be in the GGUF store under its name and shape, equal (BF16) or within block-FP8 rounding (an FP8 checkpoint); routed experts are compared for the first, second and last expert of every layer. |
 | `GAUDIUM_QWEN4_DIR` | `model_text::qwen4_chat::tests::the_documented_example_encodes_to_the_reference_ids` (`--ignored`) | A Qwen4 model directory (its `tiktoken.model` and `tokenizer_config.json`): the documented chat example of the model's tokenizer notes must encode to the ids they list, a `<think>` in user text staying ordinary text. |
-| `GAUDIUM_MG_MODEL` | `engine::muse_glimmer::vision::tests::{encoder_matches_hf_reference,encoder_stages_match_hf}` (`--ignored`) | A Muse Glimmer checkpoint directory used by the ignored vision encoder reference tests. |
+| `GAUDIUM_MG_MODEL` | `engine::muse_glimmer::vision::tests::{encoder_matches_hf_reference,encoder_stages_match_hf,card_encoder_matches_the_host}` (`--ignored`) | A Muse Glimmer checkpoint directory used by the ignored vision encoder reference tests. |
 | `GAUDIUM_MG_STAGE_PREFIX` | `engine::muse_glimmer::vision::tests::encoder_stages_match_hf` (`--ignored`) | Path prefix of stage-by-stage `.npy` reference dumps for the Muse Glimmer vision tower check. |
-| `GAUDIUM_MG_TEST_IMAGE` | `engine::muse_glimmer::vision::tests::{encoder_matches_hf_reference,encoder_stages_match_hf}` (`--ignored`) | Input test image path fed to the Muse Glimmer vision encoder reference tests. |
+| `GAUDIUM_MG_TEST_IMAGE` | `engine::muse_glimmer::vision::tests::{encoder_matches_hf_reference,encoder_stages_match_hf,card_encoder_matches_the_host}` (`--ignored`) | Input test image path fed to the Muse Glimmer vision encoder reference tests. |
 | `GAUDIUM_MG_VISION_REF` | `engine::muse_glimmer::vision::tests::encoder_matches_hf_reference` (`--ignored`) | Path to the `.f32` reference output tensor from Hugging Face for the Muse Glimmer vision encoder. |
+| `GAUDIUM_VIT_MODEL` | `engine::direct_vit::qwen_vl::tests::card_encoder_matches_the_host` (`--ignored`) | A checkpoint directory with a Qwen-VL vision tower: the encoder on the card must match the one on the host. Needs the card, the kernels directory and `GAUDIUM_H6`. |
+| `GAUDIUM_VIT_IMAGE` | `engine::direct_vit::qwen_vl::tests::card_encoder_matches_the_host` (`--ignored`) | The PPM image that check encodes. |
+| `GAUDIUM_H6` | the `card_encoder_matches_the_host` tests of `engine::direct_vit::qwen_vl` and `engine::muse_glimmer::vision` (`--ignored`) | The H6 coefficient file those checks install in their session. |
 | `GAUDIUM_UPDATE_REFERENCE` | `tests/reference_docs.rs` | `1` = rewrite the copy of the help text on this page from the binary instead of failing when it differs. |
 
 <!-- test-variables:end -->

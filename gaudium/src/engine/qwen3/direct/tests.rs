@@ -24,6 +24,7 @@ fn resident_prefix_is_an_optional_terminal_allocation() -> Result<()> {
             fp8,
             prefix: true,
             images: true,
+            encoder: None,
         }
         .choices()
         .unwrap()
@@ -63,6 +64,7 @@ fn slab_owns_all_views_in_both_precisions() {
             fp8,
             prefix: true,
             images: true,
+            encoder: None,
         }
         .choices()
         .unwrap()
@@ -638,7 +640,7 @@ fn every_staged_kernel_has_a_billed_window() -> Result<()> {
         let gs = graphs(&s, &d);
         let l = layout::Layout::plan(&gs, true)?;
         assert_eq!(l.long(), long);
-        let choice = *commands::Profile { fp8, prefix: true, images }.for_context(long)?.last().unwrap();
+        let choice = *commands::Profile { fp8, prefix: true, images, encoder: None }.for_context(long)?.last().unwrap();
         let coverage = choice.coverage;
         let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
         let scratch = Arena::hbm(slab.address() + l.bytes, step::chunk::storage(l.prompt_rows))?.backing();
@@ -1123,6 +1125,7 @@ fn seed_layouts_hold_the_target_alone_in_every_supported_shape() -> Result<()> {
                         fp8,
                         prefix: cache,
                         images,
+                        encoder: None,
                     };
                     for choice in profile.for_context(ctx == LONG)? {
                         for extra in [0, 1_918_976] {
@@ -1176,6 +1179,7 @@ fn profile_plan(fp8: bool, prefix: bool) -> g2cf_exec::runtime::dag::StockComman
         fp8,
         prefix,
         images: true,
+        encoder: None,
     }
     .choices()
     .unwrap()

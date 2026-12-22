@@ -112,9 +112,28 @@ pub(super) struct Profile {
     pub fp8: bool,
     pub prefix: bool,
     pub images: bool,
+    /// Layers and patch slots of the on-card vision encoder; none with a host one.
+    pub encoder: Option<[usize; 2]>,
 }
 
+/// Command pages of the encoder's programs with 4,096 and with 8,192 patch slots, without the
+/// weight copies of its layers. Its attention has a page set for every pair of row and key tiles.
+const ENCODER_PAGES: [usize; 2] = [2026, 8142];
+/// Command pages of one layer's weight copy.
+const ENCODER_LAYER_PAGES: usize = 11;
+/// Code windows of the encoder's kernels.
+const ENCODER_WINDOWS: usize = 5;
+
 impl Profile {
+    // TODO(rusty-bends-overhaul): the bill of a tower is the measured one of its slot count or a
+    // larger one, never a smaller one.
+    fn encoder_pages(self) -> CommandFootprint {
+        self.encoder.map_or(CommandFootprint { command_pages: 0, kernel_windows: 0 }, |[layers, slots]| CommandFootprint {
+            command_pages: ENCODER_PAGES[usize::from(slots > 4096)] + layers * ENCODER_LAYER_PAGES,
+            kernel_windows: ENCODER_WINDOWS,
+        })
+    }
+
     // TODO(rusty-bends-overhaul): remeasure both parities if the pinned kernels,
     // section boundaries or packet encoding change. The kernel-backed test
     // `every_staged_kernel_has_a_billed_window` counts the windows of every
@@ -132,8 +151,8 @@ impl Profile {
             (false, false) => 12202,
         };
         CommandFootprint {
-            command_pages: commands + if self.prefix { 126 } else { 0 },
-            kernel_windows: if self.fp8 { 31 } else { 30 },
+            command_pages: commands + if self.prefix { 126 } else { 0 } + self.encoder_pages().command_pages,
+            kernel_windows: if self.fp8 { 31 } else { 30 } + self.encoder_pages().kernel_windows,
         }
     }
 
@@ -226,8 +245,9 @@ impl Profile {
                 + tall
                 + split
                 + if diagonal { DIAGONAL_PAGES } else { 0 }
-                + if self.prefix { 62 } else { 0 },
-            kernel_windows: windows + if self.fp8 {9}else{0} + kh + extra,
+                + if self.prefix { 62 } else { 0 }
+                + self.encoder_pages().command_pages,
+            kernel_windows: windows + if self.fp8 {9}else{0} + kh + extra + self.encoder_pages().kernel_windows,
         };
         let groups = [
             (Decode, decode),
@@ -307,6 +327,7 @@ mod tests {
             fp8: mask & 1 != 0,
             prefix: mask & 2 != 0,
             images: mask & 4 != 0,
+            encoder: None,
         })
     }
 
@@ -357,6 +378,27 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn an_encoder_is_billed_and_its_load_still_fits() -> Result<()> {
+        for p in profiles().filter(|p| p.images) {
+            for (slots, pages) in [(4096, 2323), (8192, 8439)] {
+                let with = Profile { encoder: Some([27, slots]), ..p };
+                // It takes the room of optional short views only. The FP8 programs of a long
+                // context leave none for the larger encoder: that load is refused up front.
+                for long in [false, true] {
+                    let bare = p.for_context(long)?.last().unwrap().coverage.mask();
+                    match with.for_context(long) {
+                        Ok(all) => assert_eq!(all.last().unwrap().coverage.mask() & !bare, 0),
+                        Err(_) => assert!(long && p.fp8 && slots == 8192),
+                    }
+                }
+                assert_eq!(with.required().command_pages, p.required().command_pages + pages);
+                assert_eq!(with.required().kernel_windows, p.required().kernel_windows + 5);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn full_inventory_matches_the_measured_command_pages() -> Result<()> {
         for p in profiles() {
