@@ -968,6 +968,7 @@ Serve options:
                         size (default: 10000), uploads in progress included. An upload
                         past it is refused; a start with more files is refused
 
+  GAUDIUM_MODEL_REGISTRY Private model management directory for supervised servers.
 Live status environment variables:
   GAUDI_LIVE_DIR        Job JSON directory (GAUDI_LIVE=0 disables this copy).
                         Device engines also report to an installed /etc/gaudium-live link.

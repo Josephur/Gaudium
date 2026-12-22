@@ -973,6 +973,7 @@ fn print_usage() {
          \x20                       size (default: 10000), uploads in progress included. An upload\n\
          \x20                       past it is refused; a start with more files is refused\n\
          \n\
+         \x20 GAUDIUM_MODEL_REGISTRY Private model management directory for supervised servers.\n\
          Live status environment variables:\n\
          \x20 GAUDI_LIVE_DIR        Job JSON directory (GAUDI_LIVE=0 disables this copy).\n\
          \x20                       Device engines also report to an installed /etc/gaudium-live link.\n\

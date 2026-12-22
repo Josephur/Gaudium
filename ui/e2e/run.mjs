@@ -233,6 +233,27 @@ async function main() {
       ok(ph, 'a placeholder');
     });
 
+    await check('model setup keeps unavailable options visible and rejects unknown paths', async () => {
+      await page.eval(`[...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Engine & Model').click()`);
+      try {
+        await page.until(`document.querySelector('.setup #path')?.value`, 'registered model path');
+        await page.eval(`document.querySelector('.setup-path button').click()`);
+        await page.eval(`{ const x = document.querySelector('.setup-path input'); x.value = '/missing'; x.dispatchEvent(new Event('input', { bubbles:true })); }`);
+        ok(await page.eval(`document.querySelector('.setup-load button').disabled`), 'invalid path disables load');
+        await page.eval(`document.querySelector('.overlay').dispatchEvent(new MouseEvent('mousedown', {bubbles:true}))`);
+        ok(await page.eval(`document.querySelector('.discard-setup').open`), 'discard warning');
+        await page.eval(`document.querySelector('.discard-setup button').click()`);
+        eq(await page.eval(`document.querySelector('.setup-path input').value`), '/missing', 'keeps edits');
+        await page.eval(`document.querySelector('.setup-path button:last-child').click()`);
+        await page.eval(`document.querySelectorAll('.setup nav button')[1].click()`);
+        eq(await page.eval(`document.querySelectorAll('.setup-check input:disabled').length`), 3, 'NIC controls');
+        await page.eval(`document.querySelectorAll('.setup nav button')[2].click()`);
+        ok(await page.eval(`document.querySelector('.setup-check input').disabled`), 'DFusion disabled');
+      } finally {
+        await page.eval(`document.querySelector('.dlg-close')?.click()`);
+      }
+    });
+
     await check('a tool call waits for approval, runs, and its result is answered', async () => {
       await page.send_message('What time is it?');
       await page.until(`[...document.querySelectorAll('.msg.assistant button')].some((b) => b.textContent.trim() === 'Run')`, 'the approval of the built-in tool call');

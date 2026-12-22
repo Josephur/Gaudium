@@ -260,9 +260,44 @@ pub fn configure(o: Options) {
 }
 
 /// The options of this process (all off unless `main` set them).
-pub fn get() -> &'static Options {
+pub(crate) fn configured() -> &'static Options {
     static NONE: OnceLock<Options> = OnceLock::new();
     OPTIONS.get().unwrap_or_else(|| NONE.get_or_init(Options::default))
+}
+
+// The server selects a subset only between owners, under card_op. Keep
+// immutable references for readers and bound the cache to eight variants.
+static DISABLED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub(crate) fn select_disabled(bits: u8) {
+    DISABLED.store(bits & 7, Ordering::Release);
+}
+
+fn subset(mut o: Options, bits: u8) -> Options {
+    if bits & 1 != 0 { o.radar = false; o.radar_layer = None; }
+    if bits & 2 != 0 { o.observatory = false; }
+    if bits & 4 != 0 { o.probes_file = None; o.probes_by_model.clear(); }
+    o
+}
+
+pub fn get() -> &'static Options {
+    static SETS: [OnceLock<Options>; 8] = [const { OnceLock::new() }; 8];
+    let bits = DISABLED.load(Ordering::Acquire);
+    if bits == 0 { return configured(); }
+    SETS[bits as usize].get_or_init(|| subset(configured().clone(), bits))
+}
+
+#[test]
+fn setup_only_removes_granted_taps() {
+    let all = Options { radar: true, observatory: true, probes_file: Some("p".into()),
+        probes_by_model: vec![("m".into(), "q".into())], ..Options::default() };
+    for bits in 0..8 {
+        let o = subset(all.clone(), bits);
+        assert_eq!(o.radar, bits & 1 == 0);
+        assert_eq!(o.observatory, bits & 2 == 0);
+        assert_eq!(o.asks_probes(), bits & 4 == 0);
+        assert_eq!(subset(Options::default(), bits), Options::default());
+    }
 }
 
 static SEVERAL_MODELS: AtomicBool = AtomicBool::new(false);

@@ -173,6 +173,7 @@ mod tests {
         assert_eq!((m.nkv, m.gq, m.dh), (2, 8, 256));
         // four streams of 2,048: the firmware's hidden limit exactly
         assert_eq!((m.hidden, m.hidden_stride), (8192, 2 * 8192));
+        assert_eq!(tapl::hidden_width(&spec), m.hidden);
         assert!(m.hidden <= crate::nic::layout::MAX_HIDDEN);
         assert_eq!(m.watchdog_unit, 39);
         assert_eq!((m.hidden_name)(39), "L39_R_out");

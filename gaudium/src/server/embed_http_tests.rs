@@ -8,8 +8,8 @@ use crate::model_spec::PoolingType;
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
-struct EmbedHarness {
-    h: Harness,
+pub(super) struct EmbedHarness {
+    pub(super) h: Harness,
     _dirs: TempClean,
 }
 
@@ -27,7 +27,7 @@ fn parsed(text: &str) -> JsonValue {
     json::parse_json(text).unwrap_or_else(|e| panic!("{e}: {text}"))
 }
 
-fn make_temp_model(label: &str, is_embedding: bool, pooling: Option<&str>) -> PathBuf {
+pub(super) fn make_temp_model(label: &str, is_embedding: bool, pooling: Option<&str>) -> PathBuf {
     let id = SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
         "gaudium-embed-http-{label}-{}-{id}",
@@ -102,7 +102,7 @@ fn make_temp_model(label: &str, is_embedding: bool, pooling: Option<&str>) -> Pa
     dir
 }
 
-fn build_embed_harness(
+pub(super) fn build_embed_harness(
     entries: &[(&str, bool, Option<&str>)],
     max_ctx: u64,
     embed_batch: u64,
@@ -231,6 +231,8 @@ fn build_embed_harness(
             waiting: vec![0; n],
             switches: 0,
             last_switch_s: None,
+            disabled_taps: Default::default(),
+            loaded_taps_off: 0,
             switching_for: None,
             last_warmup_s: None,
             last_live_json: None,

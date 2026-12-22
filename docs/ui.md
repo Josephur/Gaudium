@@ -27,7 +27,42 @@ returns from the back/forward cache; a new stream starts with the current `hello
 engine is not ready the composer says so: its placeholder and a status chip follow a model switch (releasing
 the card, then loading the new model, with the seconds), a load, a park, the card queue or a failed load, and
 the new model's name replaces the old one as soon as its load starts. **Engine & Model** shows the engine state and its actions
-(start the engine, release the card, hold the card while idle) and the model's description.
+(load a model, release the card, hold the card while idle) and the model's description.
+
+Choose a model, quantization, backend and drafter. Changing one choice can update the others to
+keep a valid combination. The running model remains visible above your selection. Clicking outside,
+pressing Escape or closing with unapplied changes asks whether to keep editing or discard the changes.
+
+**Add model** lists folders on the server. Pick one or paste a server path, give it a unique name
+and optionally set the context and drafter. **Add and load** saves the entry, restarts the supervised
+server and loads the new Wave model with automatic weight precision and one lane. Startup validation
+runs before the registry replaces the previous version. A successful start does not guarantee a
+successful device load. Check the engine status for load errors.
+
+**Use DFusion** and **Learn from new replies** are separate. With learning off, inference uses a
+promoted draft when available and otherwise uses the base drafter. The saved draft list checks the
+model, drafter and precision against the checkpoint binding. **Create new** starts a separate draft.
+Switching checkpoints saves the previous one and restarts the server. Only one checkpoint is active
+across the server. Learning starts paused on restart. The advanced live controls apply immediately.
+
+The NIC tab can turn off startup features per model until the server restarts. Load again to
+apply changes, even on the same model. The optional `disabled_taps` load mask uses 1 for context
+radar, 2 for observatory and 4 for mind reader. Unavailable choices stay disabled.
+
+#### Optional supervised model management
+
+Set `GAUDIUM_MODEL_REGISTRY` to a private absolute directory outside the UI and model stores.
+Use a single server with automatic restart on clean exit and failure. Keep the directory writable
+only by the server operator. Supply one absolute model storage directory per line in `roots`.
+Use only trusted stores. The engine setup response includes registered paths. DFusion uses the
+directory of the launch checkpoint and lists compatible `.dfusion` and `.dfusion-head` files.
+
+For passwordless LAN management, list trusted HTTPS authorities (including nondefault ports) in
+`hosts` and private IPv4 client networks (/24 through /32) in `networks`, one entry per line.
+All clients in those networks can manage models, change learning and trigger restarts.
+The server checks the direct peer, TLS, host and browser origin. Avoid a proxy that would make
+untrusted clients appear to come from a trusted network. Existing API authentication still applies.
+Without this opt-in, remote browser management requires an authenticated server.
 
 After a reload, the UI asks `POST /v1/streams/lookup` which of its replies are still running; such a reply
 is shown as running and can be stopped (`POST /v1/chat/completions/control`), but its text is not taken

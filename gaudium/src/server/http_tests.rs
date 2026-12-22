@@ -17,6 +17,8 @@ mod completion_http_tests;
 /// The `/v1/embeddings` and `/embeddings` endpoints over real sockets.
 #[path = "embed_http_tests.rs"]
 mod embed_http_tests;
+#[path = "registry_tests.rs"]
+mod registry_tests;
 
 /// The per-step launch feed of every reply, on this file's harness (#315).
 #[path = "launch_feed_tests.rs"]
@@ -520,6 +522,8 @@ fn harness_with(
             waiting: vec![0],
             switches: 0,
             last_switch_s: None,
+            disabled_taps: Default::default(),
+            loaded_taps_off: 0,
             switching_for: None,
             last_warmup_s: None,
             last_live_json: None,
@@ -1274,6 +1278,8 @@ fn model_harness_edit(
             waiting: vec![0],
             switches: 0,
             last_switch_s: None,
+            disabled_taps: Default::default(),
+            loaded_taps_off: 0,
             switching_for: None,
             last_warmup_s: None,
             last_live_json: None,
@@ -1425,6 +1431,8 @@ fn media_harness(max_patches: u64, max_tokens: u64, audio: Option<audio_in::Audi
             waiting: vec![0],
             switches: 0,
             last_switch_s: None,
+            disabled_taps: Default::default(),
+            loaded_taps_off: 0,
             switching_for: None,
             last_warmup_s: None,
             last_live_json: None,
@@ -4176,6 +4184,8 @@ fn lane_harness_family(n: usize, family: ModelFamily) -> Harness {
             waiting: vec![0],
             switches: 0,
             last_switch_s: None,
+            disabled_taps: Default::default(),
+            loaded_taps_off: 0,
             switching_for: None,
             last_warmup_s: None,
             last_live_json: None,
@@ -4563,6 +4573,8 @@ fn failed_eager_prepare_teardown_blocks_subsequent_opens() {
             waiting: vec![0],
             switches: 0,
             last_switch_s: None,
+            disabled_taps: Default::default(),
+            loaded_taps_off: 0,
             switching_for: None,
             last_warmup_s: None,
             last_live_json: None,
@@ -4688,6 +4700,8 @@ fn failed_engine_drop_with_card_queue_keeps_lock_stuck_without_unlocking() {
             waiting: vec![0],
             switches: 0,
             last_switch_s: None,
+            disabled_taps: Default::default(),
+            loaded_taps_off: 0,
             switching_for: None,
             last_warmup_s: None,
             last_live_json: None,
@@ -8813,4 +8827,21 @@ fn live_weight_admin_requires_startup_files_and_rejects_mixed_controls() {
         assert_eq!(h.post("/gaudium/patch", body).0, 400, "{body}");
     }
     assert_eq!(h.post("/gaudium/patch", r#"{"model":"absent","weights":{"name":null}}"#).0, 404);
+}
+
+#[test]
+fn model_setup_lists_registered_paths_and_rejects_invalid_switches() {
+    let h = harness();
+    let (status, data) = h.post("/gaudium/engine", r#"{"action":"setup"}"#);
+    assert_eq!(status, 200);
+    let json = json::parse_json(&data).unwrap();
+    let rows = json.get("profiles").unwrap().as_array().unwrap();
+    assert_eq!(rows.len(), h.state.models.len());
+    assert_eq!(rows[0].get("id").unwrap().as_str(), Some(h.state.models[0].id.as_str()));
+    for request in [
+        r#"{"action":"load","model":"unknown-target","disabled_taps":0}"#,
+        r#"{"action":"load","disabled_taps":8}"#,
+    ] {
+        assert_eq!(h.post("/gaudium/engine", request).0, 400);
+    }
 }

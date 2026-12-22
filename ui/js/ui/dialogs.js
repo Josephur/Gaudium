@@ -7,18 +7,20 @@ import { methodPickLabel } from '../lib/methods.js';
 import { placementOf, drafterNames } from '../lib/model.js';
 import { busyInfo } from '../lib/card.js';
 import { WaterfallPanel } from './readout.js';
-import { DFusionPanel } from './dfusion.js';
+import { ModelSetup } from './setup.js';
 import { uid } from '../lib/tree.js';
 import { ghostOffered } from '../lib/ghost.js';
 import { isFileWriteTool, mcpToolEnabled } from '../lib/mcp.js';
 
 function Dialog({ title, onClose, children, foot, narrow, tabs }) {
   const ref = useRef(null);
+  const close = useRef(onClose);
+  close.current = onClose;
   useEffect(() => {
     const prev = document.activeElement;
     const f = ref.current && ref.current.querySelector('input, select, textarea, button:not(.dlg-close)');
     if (f) f.focus();
-    const k = (e) => { if (e.key === 'Escape') { e.stopPropagation(); onClose(); } };
+    const k = (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close.current(); } };
     window.addEventListener('keydown', k, true);
     return () => { window.removeEventListener('keydown', k, true); if (prev && prev.focus) prev.focus(); };
   }, []);
@@ -169,7 +171,15 @@ function visionLine(props) {
   return parts.join(' · ');
 }
 
-export function CardDialog({ engine, hello, live, waterfall, onClose, onAction, now, engineAt, desc, props }) {
+export function CardDialog({ engine, hello, live, waterfall, onClose, onAction, onEngine, now, engineAt, desc, props }) {
+  const guard = useRef({});
+  const confirm = useRef(null);
+  const dismiss = () => {
+    if (confirm.current?.open) { confirm.current.close(); return; }
+    if (guard.current.pending) return;
+    if (guard.current.dirty) confirm.current.showModal();
+    else onClose();
+  };
   const pl = desc ? placementOf(desc) : null;
   const e = engine || {};
   const info = e.info || (hello && hello.engine_info) || {};
@@ -179,11 +189,21 @@ export function CardDialog({ engine, hello, live, waterfall, onClose, onAction, 
   const bi = busyInfo(engine, engineAt, now);
   const label = bi && st === 'ready' ? `${bi.headline}: ${bi.recipe}` : ({ ready: 'Ready', parked: 'Parked: the card is free for other jobs', queued: 'Waiting for the card', loading: 'Warming up the card', stopping: 'Stopping', failed: 'Failed' }[st] || st);
   const cls = bi && st === 'ready' ? 'warn' : st === 'ready' ? 'ok' : st === 'failed' ? 'bad' : 'warn';
-  return html`<${Dialog} title="Engine & Model" onClose=${onClose} narrow foot=${e.available ? html`
+  return html`<${Dialog} title="Engine & Model" onClose=${dismiss}>
+    ${!e.models?.length && html`<div class="card-state"><span class=${cx('dot', cls, (st === 'queued' || st === 'loading' || !!bi) && 'pulse')}></span>${label}</div>`}
+    <dialog ref=${confirm} class="discard-setup" aria-labelledby="discard-title">
+      <h3 id="discard-title">Discard your changes?</h3>
+      <p>Your selection won’t be applied. ${e.resident ? 'Return to ' + e.resident + '?' : 'Return to the current settings?'}</p>
+      <div class="df-row"><button class="btn primary" autofocus onClick=${() => confirm.current.close()}>Keep editing</button>
+        <button class="btn" onClick=${() => { confirm.current.close(); onClose(); }}>Discard and return</button></div>
+    </dialog>
+    ${e.models?.length ? html`<${ModelSetup} engine=${e} guard=${guard} onEngine=${onEngine} />` : null}
+    ${e.last_error && st === 'failed' && html`<div role="alert">${e.last_error}</div>`}
+    <details class="engine-details"><summary>Card & queue details</summary>
+    <div class="df-row">${e.available ? html`
       <button class="btn" onClick=${() => onAction(e.hold ? 'unhold' : 'hold')} title="Hold: keep the card while idle, even when other jobs wait">${e.hold ? 'Stop holding' : 'Hold the card'}</button>
       ${st === 'ready' ? html`<button class="btn" onClick=${() => onAction('release')} title="Free the card now; the next message takes it again">Release the card</button>` : null}
-      ${st === 'parked' || st === 'failed' ? html`<button class="btn primary" onClick=${() => onAction('start')}>Start the engine</button>` : null}` : null}>
-    <div class="card-state"><span class=${cx('dot', cls, (st === 'queued' || st === 'loading' || !!bi) && 'pulse')}></span>${label}</div>
+      ${!e.models?.length && (st === 'parked' || st === 'failed') ? html`<button class="btn primary" onClick=${() => onAction('start')}>Start the engine</button>` : null}` : null}</div>
     <p class="notice" style="margin:0">${bi ? bi.body : e.mock ? 'Mock engine (--mock-engine): a fixed reply streamed through the real server; no model runs and no card is used.' : `The engine gives the card to other jobs after ${Math.round(e.idle_yield_s || 60)} s idle while one waits${(e.expected_ready_s || e.last_start_to_ready_s) ? `, and takes about ${Math.round(e.expected_ready_s || e.last_start_to_ready_s)} s to come back (this model, measured at its last start)` : ''}.`}</p>
     <div class="card-sec"><h3>Card</h3><dl class="kv">
       <dt>state</dt><dd>${st} for ${fmtInt(elapsed)} s${e.detail ? ` · ${e.detail}` : ''}</dd>
@@ -195,9 +215,9 @@ export function CardDialog({ engine, hello, live, waterfall, onClose, onAction, 
       <dt>policy</dt><dd>${e.hold ? 'holding' : `yield after ${e.idle_yield_s ?? 60} s idle when a job waits`}${e.admin_parked ? ' · parked by the admin' : ''}</dd>
       ${e.last_error ? html`<dt>last error</dt><dd style="color:var(--bad)">${e.last_error}</dd>` : null}
     </dl></div>
-    <${DFusionPanel} resident=${e.resident} />
+    </details>
+    <details class="engine-details"><summary>Resident model & diagnostics</summary>
     <div class="card-sec"><h3>Model</h3><dl class="kv">
-      ${Array.isArray(e.models) && e.models.length > 1 ? html`<dt>switch</dt><dd style="display:flex;gap:6px;flex-wrap:wrap">${e.models.map((m) => html`<button class=${cx('chip', (m.id === e.resident || m.resident) && 'on')} onClick=${() => onAction('load', m.id)} title=${`Switch to ${m.id} (${m.state})`}>${m.id} · ${m.state}</button>`)}</dd>` : null}
       <dt>model</dt><dd>${(desc && desc.known && desc.name) || (hello && hello.model) || info.model || '–'}${desc && desc.arch ? html` <span class="notice">(${desc.arch}${desc.layers ? `, ${desc.layers} layers` : ''})</span>` : null}</dd>
       ${desc && desc.known ? html`<dt>kind</dt><dd>${desc.moe ? `MoE: ${desc.moe.experts} experts, top-${desc.moe.topK}, expert width ${desc.moe.width}${desc.moe.form ? ` (${desc.moe.form} form)` : ''}` : 'dense'}</dd>` : null}
       ${pl ? html`<dt>experts</dt><dd>${pl.headline} · ${pl.text}${pl.layersText ? html`<br /><span class="notice">layer${pl.mode === 'host' ? 's' : ':slots'} ${pl.layersText}${pl.promoteEvery ? ` · hot-expert promotion every ${pl.promoteEvery} steps` : ''}</span>` : null}</dd>` : null}
@@ -219,6 +239,7 @@ export function CardDialog({ engine, hello, live, waterfall, onClose, onAction, 
       ${live.source === 'mock' ? html`<dt>source</dt><dd>mock: modelled, not measured</dd>` : null}
     </dl></div>` : null}
     ${waterfall && (waterfall.active || (waterfall.frames && waterfall.frames.length)) ? html`<div class="card-sec"><h3>Flight recorder</h3><${WaterfallPanel} wf=${waterfall} /></div>` : null}
+    </details>
   </${Dialog}>`;
 }
 

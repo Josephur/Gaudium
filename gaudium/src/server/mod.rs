@@ -93,6 +93,8 @@ mod proxy;
 mod recipe_prepare;
 mod fusion;
 mod direct;
+mod setup;
+mod registry;
 pub use direct::{run_alias_server, run_direct_server, run_dspine_server, run_routed_server, run_step_server, DirectAliases};
 mod media_lease;
 pub use recipe_prepare::RecipePreparation;
@@ -508,6 +510,8 @@ struct EngineSlot {
     last_switch_s: Option<f64>,
     /// The model a switch is for, from the release of the old model until the new one is ready
     /// or the switch ends (reported as `switching_to`; decides nothing).
+    disabled_taps: std::collections::BTreeMap<usize, u8>,
+    loaded_taps_off: u8,
     switching_for: Option<usize>,
     last_warmup_s: Option<f64>,
     last_live_json: Option<String>,
@@ -1545,7 +1549,8 @@ impl AppState {
             if s.admin_parked && !force_unpark {
                 return Err("engine is parked (card released); click Start or POST /gaudium/engine {\"action\":\"start\"} to resume".into());
             }
-            if matches!(s.lifecycle, Lifecycle::Ready(cur) if cur == target_idx)
+            let disabled = s.disabled_taps.get(&target_idx).copied().unwrap_or_default();
+            if disabled == s.loaded_taps_off && matches!(s.lifecycle, Lifecycle::Ready(cur) if cur == target_idx)
                 && s.engine.is_some()
             {
                 s.last_activity = Instant::now();
@@ -1591,6 +1596,9 @@ impl AppState {
             s.decode_recipes.clear();
             s.idle_due = false;
             self.turn.job.lock().unwrap().take();
+            // TODO(rusty-bends-overhaul): change tap selection only after the previous engine drains.
+            s.loaded_taps_off = disabled;
+            crate::nic::options::select_disabled(disabled);
             s.lifecycle = Lifecycle::Loading(target_idx);
             s.detail = format!("loading {} onto Gaudi 2", self.models[target_idx].id);
             s.since = Instant::now();
@@ -2989,6 +2997,8 @@ fn log_cert_expiry(cert: &Path) {
 const ACCEPT_WAIT_MS: i32 = 200;
 
 pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
+    let mut cfg = cfg;
+    registry::restore(&mut cfg)?;
     run_server_with(cfg, None)
 }
 
@@ -3265,6 +3275,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
     // several models, and fails the load of a server of one (`nic::options::decide`)
     crate::nic::options::set_several_models(serves_several_models(&cfg));
     let dfusion = fusion::open(&cfg, &models, comparison.as_ref())?;
+    registry::commit()?;
     let state = Arc::new(AppState {
         dfusion,
         comparison,
@@ -3288,6 +3299,8 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
             waiting: vec![0; n_models],
             switches: 0,
             last_switch_s: None,
+            disabled_taps: Default::default(),
+            loaded_taps_off: 0,
             switching_for: None,
             last_warmup_s: None,
             last_live_json: None,
@@ -4020,7 +4033,7 @@ fn handle_request(state: Arc<AppState>, mut stream: Conn, loopback: bool) {
         ("GET", "/gaudium/engine") => {
             write_json(&mut stream, 200, &state.engine_status_json(false));
         }
-        ("POST", "/gaudium/engine") => handle_engine_action(&state, &req, &mut stream),
+        ("POST", "/gaudium/engine") => handle_engine_action(&state, &req, loopback, &mut stream),
         ("GET", "/gaudium/dfusion") => fusion::handle(&state, &req, loopback, &mut stream),
         ("POST", "/gaudium/dfusion") => fusion::handle(&state, &req, loopback, &mut stream),
         ("POST", "/gaudium/patch") => handle_patch_control(&state, &req, &mut stream),
@@ -4413,7 +4426,7 @@ fn handle_patch_control(state: &Arc<AppState>, req: &HttpRequest, stream: &mut C
     }
 }
 
-fn handle_engine_action(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Conn) {
+fn handle_engine_action(state: &Arc<AppState>, req: &HttpRequest, loopback: bool, stream: &mut Conn) {
     let body_str = String::from_utf8_lossy(&req.body);
     let Ok(val) = json::parse_json(&body_str) else {
         write_error(stream, 400, "invalid_request_error", "invalid JSON");
@@ -4425,12 +4438,37 @@ fn handle_engine_action(state: &Arc<AppState>, req: &HttpRequest, stream: &mut C
         .unwrap_or("")
         .to_string();
     let model = val.get("model").and_then(|v| v.as_str());
+    if matches!(action.as_str(), "register" | "heads" | "select_head" | "management") {
+        return registry::handle(state, req, loopback, stream, &action, &val);
+    }
+    if action == "setup" {
+        write_json(stream, 200, &setup::catalog(state));
+        return;
+    }
     let idx = state.find_model(model);
+    let selection = if let Some(value) = val.get("disabled_taps") {
+        let Some(bits) = value.as_u64().filter(|&b| b <= 7 && action == "load"
+            && model.and_then(|id| state.model_named(id)) == Some(idx)
+            && b as u8 & !setup::available(state, idx) == 0) else {
+            write_error(stream, 400, "invalid_request_error", "Invalid model or NIC selection");
+            return;
+        };
+        Some(bits as u8)
+    } else { None };
 
     let result: Result<String, String> = match action.as_str() {
         "start" | "unpark" | "load" => {
             {
                 let mut s = state.slot.lock().unwrap();
+                if let Some(bits) = selection {
+                    if s.active_requests != 0 || s.switching_for.is_some()
+                        || matches!(s.lifecycle, Lifecycle::Loading(_) | Lifecycle::Stopping) {
+                        drop(s);
+                        write_error(stream, 409, "invalid_request_error", "Engine busy. Wait for the current request or switch to finish.");
+                        return;
+                    }
+                    s.disabled_taps.insert(idx, bits);
+                }
                 if s.active_requests == 0 {
                     // a loaded model stays the resident one until the switch releases it: the
                     // hello names the model the card holds, the engine event the switch's target
