@@ -92,7 +92,13 @@ waits in the card's turn queue while the server parks the resident model and loa
 `presence_penalty`, `frequency_penalty`, `logit_bias`). Message content may hold text, images
 (`image_url` with a data URL) and videos for a model with a vision tower, and `file` parts (a text file
 or a PDF, inline, as a Files API `file_id`, or by URL through the MCP proxy's outbound rules). A PDF is
-reduced to its text layer (`server/documents.rs`).
+reduced to its text layer (`server/documents.rs`). On a model that takes images, a page without
+text (a scanned page) is read as the images it draws: a JPEG as it is stored, other bitmaps
+(Flate, LZW or unfiltered samples in grey, RGB, CMYK, ICC-based or indexed colour) converted to
+RGB, reduced by a whole factor when larger than the media limits allow. The images follow the
+document, and its text says which image shows which page. Pages are not rendered: vector
+drawings and text drawn as outlines are not seen, and JPEG 2000, CCITT fax and JBIG2 images are
+not decoded (the page's note names the filter). A page with text stays text.
 
 On Qwen4-MoE, a request with penalties, `logit_bias`, structured output, strict tools
 or `logprobs` runs at K = 0. Other lanes can keep using their drafter. Each request

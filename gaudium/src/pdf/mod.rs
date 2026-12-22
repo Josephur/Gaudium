@@ -4,11 +4,12 @@
 //! text of its pages: the file structure (xref tables and streams, object streams, damaged
 //! files rebuilt by a scan), the page tree, content streams through their filters, and the
 //! text operators with each font's encoding and ToUnicode CMap. The result is the text layer,
-//! page by page; a PDF whose pages hold no text (scanned pages) is refused with a clear error.
+//! page by page; a PDF whose pages hold no text (scanned pages) is refused with a clear error
+//! unless a vision model reads them as images (below).
 //!
-//! Rendering pages to images for a vision model is not done here: it needs a font rasteriser.
-//! The seam for it is [`extract_text`]'s caller, which could hand pages to the vision path
-//! instead of (or beside) their text.
+//! For a vision model, [`extract`] also reads each page without text (a scanned page) as the
+//! image XObjects it draws ([`image`]), as image files the vision path takes. Pages are not
+//! rendered (that would need a font rasteriser and a vector renderer).
 //!
 //! A PDF is client data. Every offset, length, count, depth and byte budget taken from the file
 //! is checked through the verified core (`verified/pdf_bounds.bend`) before it is used, and
@@ -45,6 +46,7 @@ mod content;
 mod doc;
 mod filter;
 mod font;
+mod image;
 mod lex;
 #[cfg(test)]
 mod tests;
@@ -54,6 +56,7 @@ use std::rc::Rc;
 
 use crate::verified as v;
 use doc::Doc;
+pub use image::{ImageLimits, PageImage};
 use lex::{Dict, Obj};
 
 /// `--pdf-max-mb` default: largest PDF read, in MiB.
@@ -137,6 +140,12 @@ pub enum Fail {
     NoText {
         pages: usize,
     },
+    /// No page has text, and the images of the pages could not be read either (`why`: what
+    /// stopped the first one).
+    NoPageImages {
+        pages: usize,
+        why: String,
+    },
 }
 
 impl Fail {
@@ -161,7 +170,12 @@ impl std::fmt::Display for Fail {
             Fail::Unsupported(m) => write!(f, "the PDF uses {m}, which this server cannot read"),
             Fail::NoText { pages } => write!(
                 f,
-                "the PDF's text layer is empty ({pages} page{} without extractable text): scanned or image-only pages need a page renderer, which this server does not have; send the text, or the pages as images",
+                "the PDF's text layer is empty ({pages} page{} without extractable text): scanned pages are read as images only by a model that takes images; send the text, or the pages as images to such a model",
+                if *pages == 1 { "" } else { "s" }
+            ),
+            Fail::NoPageImages { pages, why } => write!(
+                f,
+                "the PDF's text layer is empty ({pages} page{} without extractable text), and its page images could not be read: {why}; this server takes the images a page draws, not a rendering of the page; send the text, or the pages as images",
                 if *pages == 1 { "" } else { "s" }
             ),
         }
@@ -283,6 +297,7 @@ impl Budget {
 pub struct Request {
     docs: Budget,
     text: Budget,
+    images: Budget,
     _heap: crate::heap_meter::Metered,
 }
 
@@ -292,6 +307,12 @@ impl Request {
         Request {
             docs: Budget::new(limits.max_docs, "there are", "documents", DOCS_FLAG),
             text: Budget::new(limits.max_decoded, "their text is", "bytes", INFLATE_FLAG),
+            images: Budget::new(
+                limits.max_decoded,
+                "the images of their scanned pages are",
+                "bytes",
+                INFLATE_FLAG,
+            ),
             _heap: crate::heap_meter::Metered::start(limits.max_heap),
         }
     }
@@ -308,6 +329,12 @@ impl Request {
     pub fn keep(&mut self, n: u64) -> Result<(), Fail> {
         self.heap()?;
         self.text.take(n).map_err(request_over)
+    }
+
+    /// Charges `n` bytes of page images to the request's image budget, before they are kept.
+    pub fn keep_images(&mut self, n: u64) -> Result<(), Fail> {
+        self.heap()?;
+        self.images.take(n).map_err(request_over)
     }
 
     fn heap(&self) -> Result<(), Fail> {
@@ -330,9 +357,13 @@ fn request_over(e: Fail) -> Fail {
 }
 
 /// The text of a PDF, page by page.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Extracted {
     pub pages: Vec<String>,
+    /// The images of the pages without text, in page order (when they were asked for).
+    pub images: Vec<PageImage>,
+    /// `(page, why)`: an image of a page without text that was not taken.
+    pub skipped: Vec<(usize, String)>,
 }
 
 impl Extracted {
@@ -349,6 +380,24 @@ impl Extracted {
             if !t.is_empty() {
                 out.push('\n');
             }
+            // a page read as images says which images of the document show it
+            let shown: Vec<String> = self
+                .images
+                .iter()
+                .enumerate()
+                .filter(|(_, im)| im.page == i + 1)
+                .map(|(k, _)| (k + 1).to_string())
+                .collect();
+            if !shown.is_empty() {
+                out.push_str(&format!(
+                    "[this page is scanned: it is shown as image{} {} of this document]\n",
+                    if shown.len() == 1 { "" } else { "s" },
+                    shown.join(", ")
+                ));
+            }
+            for (_, why) in self.skipped.iter().filter(|(pg, _)| *pg == i + 1) {
+                out.push_str(&format!("[an image of this page was not read: {why}]\n"));
+            }
         }
         out
     }
@@ -362,6 +411,17 @@ pub fn is_pdf(bytes: &[u8]) -> bool {
 
 /// The text layer of a PDF.
 pub fn extract_text(bytes: &[u8], limits: &Limits) -> Result<Extracted, Fail> {
+    extract(bytes, limits, None)
+}
+
+/// [`extract_text`], and with `images` the images of each page without text (a scanned page) as
+/// image files within those limits ([`image`]). A page with text stays text. A PDF whose pages
+/// give neither text nor an image is refused.
+pub fn extract(
+    bytes: &[u8],
+    limits: &Limits,
+    images: Option<&ImageLimits>,
+) -> Result<Extracted, Fail> {
     if !v::pdf_within(bytes.len() as u64, limits.max_bytes) {
         return Err(Fail::TooLarge(format!(
             "{} bytes, more than the limit of {} bytes (--pdf-max-mb)",
@@ -397,17 +457,61 @@ pub fn extract_text(bytes: &[u8], limits: &Limits) -> Result<Extracted, Fail> {
         "--pdf-max-forms",
     );
     let mut out = Vec::with_capacity(pages.len());
-    for p in &pages {
+    let (mut found, mut skipped, mut over) = (Vec::new(), Vec::new(), false);
+    for (i, p) in pages.iter().enumerate() {
         // the content streams of a page are one stream split at token boundaries
         let data = contents(&mut doc, &p.contents)?;
         let mut page = content::Page::new(&mut doc, &mut fonts, &mut text_budget, &mut forms);
+        page.images = images.map(|_| Vec::new());
         page.run(&data, &p.resources, content::Start::page(), 0)?;
-        out.push(page.out);
+        let drawn = page.images.take().unwrap_or_default();
+        let text = page.out;
+        if let Some(lim) = images.filter(|_| text.trim().is_empty()) {
+            for s in &drawn {
+                // TODO(rusty-bends-overhaul): a PDF hands on at most the media path's count of
+                // images; an image past it is not read, and its page says so.
+                if !v::pdf_below(found.len() as u64, lim.max_items) {
+                    over = true;
+                    skipped.push((
+                        i + 1,
+                        format!("one request may hold {} images", lim.max_items),
+                    ));
+                    break;
+                }
+                match image::read(&mut doc, s, lim)? {
+                    image::Read::File(media, bytes) => found.push(PageImage {
+                        page: i + 1,
+                        media,
+                        bytes,
+                    }),
+                    image::Read::Skip(why) => skipped.push((i + 1, why)),
+                }
+            }
+        }
+        out.push(text);
     }
-    if out.iter().all(|t| t.trim().is_empty()) {
-        return Err(Fail::NoText { pages: out.len() });
+    let no_text = out.iter().all(|t| t.trim().is_empty());
+    // a scan that would lose pages is refused; a text PDF keeps its text and names what is missing
+    if let Some(lim) = images.filter(|_| over && no_text) {
+        return Err(Fail::TooLarge(format!(
+            "its scanned pages give more than {} images, the most one request may hold",
+            lim.max_items
+        )));
     }
-    Ok(Extracted { pages: out })
+    if no_text && found.is_empty() {
+        return Err(match skipped.into_iter().next() {
+            Some((page, why)) => Fail::NoPageImages {
+                pages: out.len(),
+                why: format!("page {page} draws {why}"),
+            },
+            None => Fail::NoText { pages: out.len() },
+        });
+    }
+    Ok(Extracted {
+        pages: out,
+        images: found,
+        skipped,
+    })
 }
 
 struct PageRef {

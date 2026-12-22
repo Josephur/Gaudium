@@ -239,6 +239,9 @@ impl Pdf {
     }
 }
 
+#[path = "image_tests.rs"]
+mod images;
+
 const HELVETICA: &str =
     "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>";
 

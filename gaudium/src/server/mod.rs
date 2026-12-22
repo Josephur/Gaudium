@@ -5853,9 +5853,18 @@ fn expand_documents(
     // (`px_gate`, in `McpProxy::fetch`), which also refuses it when the proxy is off
     let caller = state.proxy.caller(req, check_auth(&state.cfg, req));
     let fetch = |url: &str, max: u64| state.proxy.fetch_document(caller, url, max);
+    // a model that takes images reads a scanned page as the images it draws, within its media
+    // limits
+    let model = state.find_model(val.get("model").and_then(JsonValue::as_str));
+    let page_images = state.models[model].vision.as_ref().map(|v| crate::pdf::ImageLimits {
+        max_bytes: v.limits.max_bytes,
+        max_pixels: v.limits.max_pixels,
+        max_items: v.limits.max_items,
+    });
     let ctx = documents::Ctx {
         limits: state.cfg.pdf,
         fetch: Some(&fetch),
+        page_images,
     };
     match shape {
         DocShape::Messages => documents::expand_messages(val, &ctx),

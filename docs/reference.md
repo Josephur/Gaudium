@@ -919,9 +919,11 @@ Serve options:
                         chat file parts (file_data) and as Responses input_file parts
                         (file_data, or a file_url fetched as a document url is), each
                         also as an uploaded file (file_id); the model reads their text
-                        layer, page by page. A PDF without one (scanned pages), an
-                        encrypted one, or one over a limit is refused with a 400 that
-                        says why
+                        layer, page by page. On a model that takes images, a page
+                        without text (a scan) is read as the images it draws, within
+                        the model's media limits. A PDF that gives neither text nor
+                        an image, an encrypted one, or one over a limit is refused
+                        with a 400 that says why
   --pdf-max-pages <N>   Most pages read from one PDF (default: 500)
   --pdf-max-inflate-mb <N>  Most bytes one PDF's streams may decode to, in MiB, every
                         read of a stream counted, filtered or not (default: 256).
