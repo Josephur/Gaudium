@@ -1595,9 +1595,22 @@ impl Taps {
         st.steer_on = false;
         st.tap = None;
         st.breaker = None;
-        let Some(c) = self.capture.as_ref() else {
+        if self.capture.is_none() {
             return Ok(());
-        };
+        }
+        // a failed drain is the device's trouble and ends the request; a failed read-back or
+        // write costs only this request's record: the reply, already streamed, stays good
+        unsafe { dev.sync_stream(dev.compute_stream()) }.map_err(|e| format!("sync before the key read-back: {e}"))?;
+        if let Err(e) = self.capture_keys(valid, dev, kv_addr) {
+            eprintln!("[gaudium] {}: this request's keys are not recorded: {e}", options::CAPTURE_FLAG);
+        }
+        Ok(())
+    }
+
+    /// Appends the request's key rows to the capture file (`--tap-capture`); the compute stream
+    /// is drained. Nothing is written unless the whole record was read.
+    fn capture_keys(&mut self, valid: u64, dev: &HpuDevice, kv_addr: &BTreeMap<String, (u64, u64)>) -> Result<(), String> {
+        let c = self.capture.as_ref().expect("capture");
         let m = &self.model;
         let units: Vec<u64> = self.taps.iter().filter(|t| t.kind == TapKind::Query && c.names.contains(&t.name)).map(|t| t.unit).collect();
         let (nkv, elem) = (m.nkv, kv_cache::elem_bytes(m.kv_dtype));
@@ -1606,7 +1619,6 @@ impl Taps {
         let mut rec: Vec<u8> = Vec::new();
         rec.extend(3u32.to_le_bytes());
         rec.extend((units.len() as u32).to_le_bytes());
-        unsafe { dev.sync_stream(dev.compute_stream()) }.map_err(|e| format!("sync before the key read-back: {e}"))?;
         for l in units {
             let cache = m.key_cache(l, |n| kv_addr.get(n).copied()).map_err(|e| format!("tap capture: {e}"))?;
             // `rows` rows of head `g` from the start of cache chunk `ch`, `row1` bytes each

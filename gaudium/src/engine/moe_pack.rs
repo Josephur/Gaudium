@@ -13,9 +13,11 @@
 //!   one layer's worth) and runs the layer's routed-experts recipe on them; a super-tile does it
 //!   once for all its tiles (`engine/moe_rt.rs`).
 //!
-//! The expansion is the load-time one bit for bit (`code x scale`, rounded once to BF16; a zero
-//! weight is +0 whatever its code's sign), so where an expert is kept never changes what is
-//! computed.
+//! The expansion equals the load-time one for every nonzero weight (`code x scale`, rounded once
+//! to BF16). Only a zero weight's sign may differ: the load-time form keeps the sign of the code
+//! `0x80` (-0), while the kernel multiplies +0 by the negated scale and writes what its multiplier
+//! gives. A zero's sign adds nothing to a sum with any nonzero term, so where an expert is kept
+//! changes at most the sign of an exactly-zero product, never a value.
 //!
 //! - **Hot experts**: with room to spare, each packed layer also has BF16 slots that keep experts
 //!   expanded between passes. A pass finds its experts' slots and expands only those in none, on
@@ -173,24 +175,31 @@ impl PackPlan {
         }
         let (eb, pb) = expert_bytes(spec)?;
         let (c12, c3) = code_bytes(spec)?;
-        let sc = mp_expert_scales(spec.hidden, spec.moe_intermediate).ok_or("the expert sizes overflow")?;
         let (n, ne) = (spec.n_layers, spec.n_experts);
-        let reserve = mp_reserve(n, ne, eb, sc).ok_or("the expert sizes overflow")?;
+        let reserve = slots_reserve(spec)?;
+        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
         if !mp_reserve_ok(budget, reserve) {
-            let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
             return Err(format!(
                 "{:.2} GiB does not hold one layer expanded and the experts' scales ({:.2} GiB)",
                 gib(budget),
                 gib(reserve)
             ));
         }
+        // the slot plan sees only the codes' share of the cap: say where the rest went
         let s = crate::engine::moe_slots::SlotPlan::sized(
             spec,
             (c12, c3),
             mp_code_budget(budget, reserve),
             host,
             rows,
-        )?;
+        )
+        .map_err(|e| {
+            format!(
+                "{e} (the HBM figure is the codes' share: {:.2} GiB of the {:.2} GiB cap hold one layer expanded and every expert's scales)",
+                gib(reserve),
+                gib(budget)
+            )
+        })?;
         let spills = s.plan != crate::verified::MsPlan::MsAll;
         let pack = Self {
             plan: MpPlan::MpPacked(n),
@@ -213,6 +222,13 @@ impl PackPlan {
     pub fn device_bytes(&self) -> u64 {
         mp_hot_bytes(self.n, self.ne, self.eb, self.pb, self.layers(), self.hot).unwrap_or(u64::MAX)
     }
+}
+
+/// HBM the packed slots keep beside the codes: one layer expanded and every expert's scales.
+fn slots_reserve(spec: &ModelSpec) -> Result<u64, String> {
+    let (eb, _) = expert_bytes(spec)?;
+    let sc = mp_expert_scales(spec.hidden, spec.moe_intermediate).ok_or("the expert sizes overflow")?;
+    mp_reserve(spec.n_layers, spec.n_experts, eb, sc).ok_or_else(|| "the expert sizes overflow".to_string())
 }
 
 /// Whether trunk layer `l` is packed.
@@ -326,18 +342,42 @@ impl CachePlan {
         }
     }
 
+    /// The cache options this plan leaves without effect, one line each for the load log, so
+    /// that none is dropped without a word: a host store cap when no expert is kept in host
+    /// memory, and asked hot slots the cap leaves no room for (packed without them, as the help
+    /// says).
+    // TODO(rusty-bends-overhaul): an asked option the plan does not use always yields a line
+    pub fn unused_asks(&self, cfg: &Qwen3Config) -> Vec<String> {
+        let mut v = Vec::new();
+        if cfg.moe_cache_host_mb > 0 && self.slots.is_none() {
+            v.push(format!(
+                "--moe-cache-host-mb {} has no effect: the chosen form keeps every routed expert on the card",
+                cfg.moe_cache_host_mb
+            ));
+        }
+        if cfg.moe_cache_tier == MoeCacheTier::Hot && self.slots.is_none() && self.pack.is_some_and(|p| p.hot == 0) {
+            v.push(format!(
+                "--moe-cache-tier hot: --moe-cache-mb {} leaves no room for one pass's hot slots; the layers run packed without them",
+                cfg.moe_cache_mb
+            ));
+        }
+        v
+    }
+
     /// One line for the log.
     pub fn describe(&self, spec: &ModelSpec) -> Option<String> {
         let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
         if let Some(p) = &self.slots {
             let (s, _) = spec.moe_slots.spill(spec.n_experts).unwrap_or((spec.n_experts, 0));
+            // packed slots: the codes' slots, plus one layer expanded and every expert's scales
+            let reserve = if self.pack.is_some() { slots_reserve(spec).unwrap_or(0) } else { 0 };
             return Some(format!(
                 "moe cache: {} of {} layers keep {s} of {} experts on the card{}: {:.2} GiB of experts in HBM, {:.2} GiB in host memory (one pass needs {} experts)",
                 p.spilled_layers().len(),
                 spec.n_layers,
                 spec.n_experts,
                 if self.pack.is_some() { " as FP8 codes" } else { "" },
-                gib(p.device_bytes()),
+                gib(p.device_bytes().saturating_add(reserve)),
                 gib(p.host_bytes()),
                 p.need
             ));
@@ -364,6 +404,26 @@ mod tests {
     const EB: u64 = 6 << 20;
     const PB: u64 = (3 << 20) + 384;
     const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn options_a_plan_leaves_unused_are_named() {
+        let pack = |hot| PackPlan { plan: MpPlan::MpPacked(N), n: N, ne: NE, eb: EB, pb: PB, hot, hot_rows: 0 };
+        let mut cfg = Qwen3Config::new(std::path::PathBuf::new(), std::path::PathBuf::new());
+        cfg.moe_cache_mb = 40 * 1024;
+        let packed = CachePlan { slots: None, pack: Some(pack(0)) };
+        assert!(packed.unused_asks(&cfg).is_empty());
+        cfg.moe_cache_host_mb = 8192;
+        let notes = packed.unused_asks(&cfg);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("--moe-cache-host-mb 8192"), "{notes:?}");
+        cfg.moe_cache_host_mb = 0;
+        cfg.moe_cache_tier = MoeCacheTier::Hot;
+        assert!(packed.unused_asks(&cfg)[0].contains("no room"));
+        let hot = CachePlan { slots: None, pack: Some(pack(64)) };
+        assert!(hot.unused_asks(&cfg).is_empty());
+        // nothing packed: no hot slots to miss
+        assert!(CachePlan::default().unused_asks(&cfg).is_empty());
+    }
 
     #[test]
     fn the_packed_layout_at_the_caps_the_card_runs() {

@@ -630,6 +630,11 @@ pub(super) fn decode(
         )
     };
     let n_main = shape.n_nodes() as u64;
+    if lp_rt::wanted(params) {
+        // every launch of this loop has at most `n_main` rows
+        lp_rt::loop_fits(eng, n_main)?;
+    }
+    let logits_bytes = eng.specdec.as_ref().unwrap().verify_logits_bytes();
     let spine = shape.spine();
     stats.accept_hist = vec![0; spine + 1];
     stats.verified = vec![0; spine];
@@ -746,6 +751,11 @@ pub(super) fn decode(
                     .recipe
                     .launch_prepared(&eng.dev, &launches[p])
                     .map_err(|e| format!("launch tree step (cursor<={cur_hi}, rows={rows}): {e}")));
+            }
+            if lp_rt::wanted(params) {
+                // all of the launch's rows, before the next launch overwrites them: which path
+                // is accepted is known only on the card
+                tryd!(lp_rt::enqueue_rows(eng, addr_logits, logits_bytes, rows, p));
             }
             if let Some(ev) = &events {
                 tryd!(ev[p]
@@ -883,6 +893,9 @@ pub(super) fn decode(
         // (reported once the loop below has handed the tokens over: a readout for each token
         // handed over, none past the budget or an end-of-text token)
         let path = ins_rt::tree_path(step_shape, a);
+        // emitted token `i` is the argmax of path row `i`
+        let mut lps = tryd!(lp_rt::path_entries(eng, f.p, f.rows, &path, &em[..n_emit], params))
+            .into_iter();
         let mut toks_in = vec![*generated.last().unwrap_or(&first_tok)];
         toks_in.extend_from_slice(&em[..d]);
         let mut step_emitted = 0u64;
@@ -893,6 +906,7 @@ pub(super) fn decode(
             budget.record_emitted(1);
             generated.push(tok);
             step_emitted += 1;
+            lp_rt::push(params, lps.next());
             on_token(tok);
             if params.stop_on_eos && is_eos(tok) {
                 stopped_by_eos = true;

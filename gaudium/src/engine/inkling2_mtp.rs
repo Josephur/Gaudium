@@ -166,6 +166,11 @@ impl MtpConfig {
     pub fn validate(self) -> Result<Self, String> {
         let c = self;
         let bad = |what: &str| what.to_string();
+        // sizes are capped before any product of them is formed (`mtp_w_rows` / `mtp_w_cols`
+        // multiply them unchecked): an absurd file is refused, never a Nat overflow (#157)
+        if let Some(why) = mtp_size_refusal(&c) {
+            return Err(why);
+        }
         if c.hid == 0 || c.hid % 128 != 0 || c.ff == 0 || c.ff % 128 != 0 {
             return Err(bad(
                 "hidden_size / intermediate_size must be whole blocks of 128",
@@ -222,6 +227,26 @@ impl MtpConfig {
         }
         Ok(out)
     }
+}
+
+/// Largest hidden, feed-forward and Markov width, and largest head count, a drafter file may
+/// state: far beyond any drafter built, and small enough that every weight's element count and
+/// byte size fit in u64 (`2 * MTP_DIM_MAX * MTP_DIM_MAX * 2` bytes at most).
+const MTP_DIM_MAX: u64 = 1 << 20;
+const MTP_HEADS_MAX: u64 = 1 << 12;
+
+/// Why a drafter's sizes are past the caps, if they are.
+// TODO(rusty-bends-overhaul): None => every mtp_w_rows * mtp_w_cols * 2 fits u64.
+fn mtp_size_refusal(c: &MtpConfig) -> Option<String> {
+    let dims = [("hidden_size", c.hid), ("intermediate_size", c.ff), ("markov_rank", c.rank)];
+    if let Some((k, v)) = dims.into_iter().find(|&(_, v)| v > MTP_DIM_MAX) {
+        return Some(format!("{k} {v} is past the drafter limit {MTP_DIM_MAX}"));
+    }
+    let heads = [("num_attention_heads", c.nh), ("num_key_value_heads", c.nkv)];
+    if let Some((k, v)) = heads.into_iter().find(|&(_, v)| v > MTP_HEADS_MAX) {
+        return Some(format!("{k} {v} is past the drafter limit {MTP_HEADS_MAX}"));
+    }
+    None
 }
 
 /// One of the main model's states the drafter's context is computed from.
@@ -2106,6 +2131,22 @@ mod tests {
         assert_eq!(taps[3].step_name(), "h_final");
         let bad = MTP_JSON.replace("rnn_hidden", "linear");
         assert!(MtpConfig::from_config_json(&bad).is_err());
+    }
+
+    #[test]
+    fn absurd_drafter_sizes_are_refused_not_overflowed() {
+        let c = MtpConfig::from_config_json(MTP_JSON).unwrap();
+        assert!(c.clone().validate().is_ok());
+        let mut big = c.clone();
+        big.nh = u64::MAX / 64 * 8;
+        big.nkv = 8;
+        assert!(big.validate().unwrap_err().contains("num_attention_heads"));
+        let mut big = c.clone();
+        big.ff = (MTP_DIM_MAX + 128) / 128 * 128;
+        assert!(big.validate().unwrap_err().contains("intermediate_size"));
+        let mut big = c;
+        big.hid = 1 << 40;
+        assert!(big.validate().unwrap_err().contains("hidden_size"));
     }
 
     #[test]

@@ -185,6 +185,8 @@ test('a saved reply is read with the probes it was made with, never with another
   // a reply saved without its probes shows nothing rather than the wrong names
   assert.deepEqual(mindView(null, mindSnapshot(seg.insight.mind), now), { mind: null, info: now });
   assert.deepEqual(mindView(null, null, now), { mind: null, info: now });
+  // a reply streaming without its first readout shows nothing, not the last reply's strip
+  assert.deepEqual(mindView(null, snap, now, true), { mind: null, info: now });
   // a streaming reply is the running server's
   assert.deepEqual(mindView(seg.insight.mind, snap, now), { mind: seg.insight.mind, info: now });
 });

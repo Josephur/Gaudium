@@ -496,6 +496,34 @@ mod tests {
     }
 
     #[test]
+    fn a_gap_in_the_index_ends_a_match_and_indexing_resumes_after_it() {
+        // the grams that hold the image position are not indexed: the sequence's end is not
+        // "seen" until a whole gram past the gap
+        let mut s = SuffixIndex::new(&[1, 2, 3, 4, 5, 6, -1, 3, 4, 5]);
+        assert!(!s.seen_before());
+        s.push(6);
+        assert!(s.seen_before());
+        // the match is the gram itself: it stops at the gap (2 against -1)
+        assert_eq!(s.longest(8, 64).0, Some(SuffixMatch { end: 5, len: GRAM }));
+        // an image position on both sides still ends the match: -1 matches nothing
+        let both = SuffixIndex::new(&[7, -1, 8, 9, 10, 11, 7, -1, 8, 9, 10, 11]);
+        assert_eq!(both.longest(8, 64).0, Some(SuffixMatch { end: 5, len: GRAM }));
+    }
+
+    #[test]
+    fn the_widest_step_is_the_block_and_its_lookup_rows() {
+        let max = super::super::SPEC_MAX_ROWS;
+        let mut o = crate::engine::step_opts::StepOpts::default();
+        // a block of 8 and as many lookup rows as the step has left: exactly the widest step
+        o.draft_lookup = Some(max - 8);
+        let t = LookupOpts::of(&o, 8).unwrap().tail(8).unwrap();
+        assert_eq!(t.ids, max);
+        // one row more does not fit
+        o.draft_lookup = Some(max - 7);
+        assert!(LookupOpts::of(&o, 8).is_err());
+    }
+
+    #[test]
     fn lookup_rows_fit_a_step_behind_the_block() {
         let mut o = crate::engine::step_opts::StepOpts::default();
         assert_eq!(LookupOpts::of(&o, 8).unwrap().tail(8), None);

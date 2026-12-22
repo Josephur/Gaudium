@@ -2132,7 +2132,7 @@ fn teacher_nll_from_logprobs(
 fn print_insight(tap: &gaudium::nic::insight::InsightTap) {
     let idle = tap.wait_idle(std::time::Duration::from_millis(1500));
     let items = tap.drain();
-    let (superseded, stale) = tap.unused();
+    let (superseded, _) = tap.unused();
     let frames: Vec<&gaudium::nic::insight::RadarFrame> = items
         .iter()
         .filter_map(|i| match i {
@@ -2155,8 +2155,9 @@ fn print_insight(tap: &gaudium::nic::insight::InsightTap) {
         let rows: usize = pframes.iter().map(|f| f.values.len()).sum();
         let us: f64 = pframes.iter().map(|f| f64::from(f.core_us)).sum();
         eprintln!(
-            "[gaudium] mind reader: readouts for {rows} tokens in {} steps ({stale} steps dropped as stale{busy}); {:.0} us on the core per token ({:.1} us per token and probe)",
+            "[gaudium] mind reader: readouts for {rows} tokens in {} steps ({} steps dropped as stale{busy}); {:.0} us on the core per token ({:.1} us per token and probe)",
             pframes.len(),
+            tap.stale_of(gaudium::nic::insight::Feature::Probes),
             us / rows.max(1) as f64,
             us / (rows.max(1) * set.probes.len()) as f64
         );
@@ -2210,6 +2211,7 @@ fn print_insight(tap: &gaudium::nic::insight::InsightTap) {
         let over = sframes.iter().flat_map(|f| f.dot.iter()).filter(|r| f64::from(r[p.trigger]) > trig.dir.threshold).count();
         let top = sframes.iter().flat_map(|f| f.dot.iter()).map(|r| r[p.trigger]).fold(f32::NEG_INFINITY, f32::max);
         let sat: u64 = sframes.iter().map(|f| u64::from(f.saturated)).sum();
+        let stale = tap.stale_of(gaudium::nic::insight::Feature::Steer);
         eprintln!(
             "[gaudium] steering: readings for {rows} tokens in {} steps ({stale} steps dropped as stale{busy}); {:.0} us on the core per token ({} layers); {over} tokens above the threshold {:.3} of layer {} (highest reading {:.3}); {sat} hidden values at the fixed-point limit",
             sframes.len(),
@@ -2233,6 +2235,7 @@ fn print_insight(tap: &gaudium::nic::insight::InsightTap) {
         return;
     }
     let mean_us = frames.iter().map(|f| f64::from(f.core_us)).sum::<f64>() / frames.len().max(1) as f64;
+    let stale = tap.stale_of(gaudium::nic::insight::Feature::Radar);
     eprintln!(
         "[gaudium] context radar: {} score sets for this request ({superseded} steps superseded by a later one, {stale} dropped as stale{busy}); {:.0} us on the core per set on average",
         frames.len(),

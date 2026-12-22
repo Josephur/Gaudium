@@ -279,6 +279,9 @@ pub struct BatchStore {
     wake: Condvar,
     /// Interactive (non-batch) generations started since the server began.
     interactive: AtomicU64,
+    /// Batch requests counted in the engine slot's `waiting` (changed under the slot lock with
+    /// it): the runner's own request waiting for its turn is not interactive work.
+    own_waiting: AtomicU64,
 }
 
 fn io_err(what: &str, e: std::io::Error) -> String {
@@ -344,6 +347,7 @@ impl BatchStore {
             inner: Mutex::new(Inner { batches, used, next: 0 }),
             wake: Condvar::new(),
             interactive: AtomicU64::new(0),
+            own_waiting: AtomicU64::new(0),
         };
         // a request that ran in a batch canceled or expired before the stop ends that way now
         {
@@ -925,6 +929,33 @@ pub(super) fn note_generation(state: &AppState) {
     }
 }
 
+/// A request on this thread enters the engine slot's `waiting` count; call it under the slot
+/// lock. `true` when it is a batch request's, which the store counts apart until
+/// [`left_waiting`].
+pub(super) fn note_waiting(state: &AppState) -> bool {
+    let Some(b) = state.batches.as_ref().filter(|_| in_batch()) else {
+        return false;
+    };
+    b.own_waiting.fetch_add(1, Ordering::SeqCst);
+    true
+}
+
+/// A batch request [`note_waiting`] counted leaves the `waiting` count (under the slot lock, on
+/// any thread).
+pub(super) fn left_waiting(state: &AppState) {
+    if let Some(b) = state.batches.as_ref() {
+        if b.own_waiting.load(Ordering::SeqCst) > 0 {
+            b.own_waiting.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Of the engine slot's `waiting` requests, those that are a batch's own (read under the slot
+/// lock).
+pub(super) fn own_waiting(state: &AppState) -> u64 {
+    state.batches.as_ref().map_or(0, |b| b.own_waiting.load(Ordering::SeqCst))
+}
+
 /// A batch request's reply was made: the runner can now cut it short.
 pub(super) fn note_cancel(entry: &Arc<CancelEntry>) {
     HOOK.with(|h| {
@@ -1050,7 +1081,8 @@ fn run_job(state: &Arc<AppState>, store: &BatchStore, job: &Job) -> JobEnd {
         let mut stop = None;
         while !h.is_finished() {
             thread::sleep(RUN_POLL);
-            if stop.is_some() {
+            // a request that ended while the runner slept keeps its answer
+            if stop.is_some() || h.is_finished() {
                 continue;
             }
             let quiet = store.interactive.load(Ordering::SeqCst) == seq;

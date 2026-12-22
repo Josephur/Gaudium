@@ -1557,3 +1557,53 @@ fn qwen35_moe_gguf_matches_the_checkpoint() {
     // a BF16 checkpoint has no FP8 tensors; either form has exact (norm, BF16) ones
     assert!(exact > 0, "no tensor compared exactly ({fp8} FP8 ones)");
 }
+
+/// The block a server plans a GGUF drafter's lookup step with is the file's own, read as the load
+/// reads it (not a guess from a missing `config.json`).
+#[test]
+fn a_gguf_drafter_gives_the_server_its_block_width() {
+    use crate::engine::qwen3::spec::dflash2::DFlash2Cfg;
+    let dir = temp_dir("dflash_block");
+    let i32_array = |v: &[i32]| {
+        let mut b = 5u32.to_le_bytes().to_vec();
+        b.extend_from_slice(&(v.len() as u64).to_le_bytes());
+        v.iter().for_each(|x| b.extend_from_slice(&x.to_le_bytes()));
+        b
+    };
+    let mut d = Builder::new();
+    d.kv_str("general.architecture", "dflash")
+        .kv_u32("dflash.block_count", 5)
+        .kv_u32("dflash.block_size", 8)
+        .kv_u32("dflash.conv_group_size", 16)
+        .kv_u32("dflash.conv_kernel_size", 2)
+        .kv_u32("dflash.selector_rank", 256)
+        .kv_u32("dflash.selector_top_k", 16)
+        .kv_raw("dflash.target_layers", 9, &i32_array(&[6, 20, 34, 48, 62]))
+        .kv_u32("dflash.attention.head_count", 32)
+        .kv_u32("dflash.attention.head_count_kv", 8)
+        .kv_u32("dflash.attention.key_length", 128)
+        .kv_raw("dflash.attention.layer_norm_rms_epsilon", 6, &1e-6f32.to_le_bytes())
+        .kv_u32("dflash.attention.sliding_window", 2048)
+        .kv_raw("dflash.rope.freq_base", 6, &1e7f32.to_le_bytes())
+        .kv_u32("dflash.embedding_length", 5120)
+        .kv_u32("dflash.feed_forward_length", 17408)
+        .kv_u32("tokenizer.ggml.mask_token_id", 248070)
+        .kv_str_array("tokenizer.ggml.tokens", &["a"; 8]);
+    for i in 0..5 {
+        d.tensor(&format!("blk.{i}.attn_norm.weight"), &[4], GgmlType::F32, f32_bytes(&[0.0; 4]));
+    }
+    fs::write(dir.join("drafter.gguf"), d.build()).unwrap();
+    // no config.json here: the block is the file's metadata
+    let c = DFlash2Cfg::of_drafter(&dir).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(c.block, 8);
+    // a checkpoint directory: its config.json
+    let ck = temp_dir("dflash_block_ck");
+    fs::write(ck.join("config.json"), crate::engine::qwen3::spec::dflash2::tests::CFG_27B).unwrap();
+    assert_eq!(DFlash2Cfg::of_drafter(&ck).unwrap().block, 8);
+    // neither: an error, which the server's plan reads as "no block known"
+    let none = temp_dir("dflash_block_none");
+    assert!(DFlash2Cfg::of_drafter(&none).is_err());
+    for p in [dir, ck, none] {
+        fs::remove_dir_all(&p).unwrap();
+    }
+}

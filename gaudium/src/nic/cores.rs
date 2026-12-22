@@ -269,10 +269,24 @@ fn ask_of(kind: u32) -> Option<v::NcAsk> {
     }
 }
 
+impl CoreLink {
+    /// Releases the mapping of the core's data memory. Afterwards no word is readable
+    /// (`word_at` sees an empty block): reads give 0, writes are dropped and a request times out,
+    /// so a clone of [`NicCores`] that outlives the device holds no mapping of it.
+    // TODO(rusty-bends-overhaul): after unmap, bytes == 0 and no rd / wr touches base
+    fn unmap(&mut self) {
+        if self.bytes > 0 {
+            // SAFETY: the mapping made in `map_hw_block`, released once (bytes is 0 after).
+            unsafe { unmap_hw_block(self.base, self.bytes) };
+            self.bytes = 0;
+            self.base = std::ptr::null_mut();
+        }
+    }
+}
+
 impl Drop for CoreLink {
     fn drop(&mut self) {
-        // SAFETY: the mapping made in `map_hw_block`.
-        unsafe { unmap_hw_block(self.base, self.bytes) };
+        self.unmap();
     }
 }
 
@@ -310,10 +324,19 @@ impl NicCores {
         }
         let mut quiet = true;
         for c in [&self.radar, &self.probes, &self.watchdog, &self.recorder, &self.patcher].into_iter().flatten() {
-            quiet &= match c.lock() {
-                Ok(mut c) => c.stop(QUIET_WAIT),
-                Err(_) => false,
-            };
+            // the device's mapping goes with the session, whoever still holds a clone of the link
+            // (the core reads device memory, never this host mapping)
+            match c.lock() {
+                Ok(mut c) => {
+                    quiet &= c.stop(QUIET_WAIT);
+                    c.unmap();
+                }
+                // a link another thread left poisoned is not known quiet; its mapping still goes
+                Err(p) => {
+                    quiet = false;
+                    p.into_inner().unmap();
+                }
+            }
         }
         quiet
     }
