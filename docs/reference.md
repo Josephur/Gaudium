@@ -1431,8 +1431,9 @@ Generate options:
                         saves JSONL results; --max-new <n> (64), --max-ctx <n> (4096,
                         a multiple of 4096) and --hbm-gib <n> (93: the HBM the load
                         may reserve; a context that does not fit is refused with its
-                        bytes). The prompt runs through the decode step one token at
-                        a time. --dump <dir> (or GAUDIUM_IK_DUMP) writes every step
+                        bytes). The prompt is read in prompt tiles; --step-prompt
+                        runs it through the decode step one token at a time
+                        instead. --dump <dir> (or GAUDIUM_IK_DUMP) writes every step
                         tensor after each prompt; GAUDIUM_IK_APPS cuts the layers.
                         --plan-only prints the memory plan and packs every weight
                         against it without opening the card.

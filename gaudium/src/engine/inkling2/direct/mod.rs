@@ -12,11 +12,13 @@ pub(crate) mod kernels;
 pub(crate) mod lower;
 pub(crate) mod plan;
 pub(crate) mod program;
+pub(crate) mod prompt;
 pub(crate) mod runtime;
 
 #[cfg(test)]
 mod tests {
-    use super::{bind, kernels, lower, program};
+    use super::runtime::{self, PromptKey};
+    use super::{bind, kernels, lower, plan, program};
     use crate::engine::inkling2::{
         build_embed_graph, build_final_graph, build_head_graph, packer::IkExpertFmt, tests::mini,
         try_build_app_graph, try_build_step_graph, IkDims, IK_CHUNK, IK_MAX_PREFILL_TILE,
@@ -193,5 +195,46 @@ mod tests {
                 ps.iter().map(|p| p.reuse.len()).collect::<Vec<_>>()
             );
         }
+        // Every prompt graph use, bound as the runtime binds it: the plan's named buffers and the
+        // tile's rows.
+        let d = routed(256);
+        let max_ctx = 4 * IK_CHUNK;
+        let p = plan::fit(&d, max_ctx, u64::MAX).unwrap();
+        let mut arena = Arena::hbm(0x1001_6000_0000_0000, 96 << 30).unwrap();
+        let code = arena.persistent(KERNEL_BYTES, KERNEL_BYTES).unwrap();
+        let bufs: BTreeMap<String, _> =
+            p.buffers.iter().map(|(n, &b)| (n.clone(), arena.persistent(b, bind::ALIGN).unwrap())).collect();
+        let rows = runtime::Rows::carve(&d, p.tile, &mut |b| arena.persistent(b, bind::ALIGN).map_err(|e| e.to_string()))
+            .unwrap();
+        let scratch = arena.persistent(p.scratch, bind::ALIGN).unwrap();
+        let buffers = [arena.backing()];
+        let mut keys = vec![PromptKey::Embed(256), PromptKey::Embed(8), PromptKey::Final(256), PromptKey::Head(255)];
+        for a in 0..d.n_apps {
+            for (t, nch) in [(256, 1), (8, 4)] {
+                keys.push(PromptKey::App(a, t, if d.apps[a].sliding { 0 } else { nch }));
+            }
+        }
+        let mut most = 0;
+        for key in keys {
+            let (l, what) = runtime::prompt_graph(&d, max_ctx, key).unwrap();
+            let names = runtime::prompt_names(&rows, &bufs, &d, key, &l).unwrap();
+            let spans = bind::spans(&l, &names, scratch).unwrap();
+            let edges = bind::edges(&l, &spans).unwrap();
+            for prog in program::programs(&l, &spans).unwrap() {
+                let nodes = program::nodes(&l, &spans, &edges, &prog, &mut |op, call, t| {
+                    let k = call.kernel as usize;
+                    stand_in[k]
+                        .as_ref()
+                        .unwrap_or(&auth[k])
+                        .launch(&buffers, code, t, &call.scalars, call.space, Cache::Prefetch)
+                        .map(Operation::Tpc)
+                        .map_err(|e| format!("{}: {e:?}", op.node))
+                })
+                .unwrap();
+                most = most.max(nodes.len());
+                Dag::with_tiled_reuse(nodes, &buffers, &prog.reuse).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            }
+        }
+        eprintln!("prompt graphs: at most {most} nodes in a program");
     }
 }

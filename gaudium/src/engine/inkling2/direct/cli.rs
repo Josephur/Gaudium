@@ -1,6 +1,6 @@
 //! `--ik2-direct-batch`: standalone Direct Inkling 2 generation from JSONL requests, one lane,
-//! greedy. The prompt runs through the decode step one position at a time until the prompt tiles
-//! land (#425), so its rate is not a prompt-reading measurement.
+//! greedy. The prompt is read in prompt tiles; `--step-prompt` runs it through the decode step one
+//! position at a time instead (a check of the step against a reference).
 
 use super::runtime::{describe, weights, Engine, Options};
 use crate::engine::direct_owner::command::{prompt, Replies};
@@ -20,6 +20,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
 fn run(args: &[String]) -> Result<(), String> {
     let (mut model, mut kernels, mut h6, mut prompts, mut out) = (None, None, None, None, None);
     let (mut max_new, mut max_ctx, mut hbm_gib, mut verbose, mut plan_only) = (64u64, 4096u64, DEFAULT_HBM_GIB, false, false);
+    let mut step_prompt = false;
     let mut dump = crate::engine::inkling2::dump_dir_from_env();
     let mut i = 0;
     while i < args.len() {
@@ -41,6 +42,7 @@ fn run(args: &[String]) -> Result<(), String> {
             "--dump" => dump = Some(PathBuf::from(value()?)),
             "--verbose" | "-v" => verbose = true,
             "--plan-only" => plan_only = true,
+            "--step-prompt" => step_prompt = true,
             _ => return Err(format!("unknown --ik2-direct-batch option: {flag}")),
         }
         i += 1;
@@ -117,9 +119,13 @@ fn run(args: &[String]) -> Result<(), String> {
         e.live.begin_request(ids.len() as u64, "direct", "");
         let t = Instant::now();
         let mut next = 0;
-        for (pos, &tok) in ids.iter().enumerate() {
-            next = e.step(tok, pos as u64)?;
-            e.live.prefill_progress(pos as u64 + 1);
+        if step_prompt {
+            for (pos, &tok) in ids.iter().enumerate() {
+                next = e.step(tok, pos as u64)?;
+                e.live.prefill_progress(pos as u64 + 1);
+            }
+        } else {
+            next = e.prefill(&ids)?;
         }
         let first = t.elapsed().as_secs_f64();
         e.live.first_token(Some(first * 1e3), 1);
@@ -146,10 +152,11 @@ fn run(args: &[String]) -> Result<(), String> {
         e.live.end_request();
         let steps = report.generated_tokens.len().saturating_sub(1).max(1);
         eprintln!(
-            "[ik2-direct] {id}: prompt {} tok in {:.1} ms ({:.1} tok/s through the step), {} new in {:.1} ms ({:.2} ms/step, {:.1} tok/s){}",
+            "[ik2-direct] {id}: prompt {} tok in {:.1} ms ({:.1} tok/s {}), {} new in {:.1} ms ({:.2} ms/step, {:.1} tok/s){}",
             ids.len(),
             first * 1e3,
             ids.len() as f64 / first.max(1e-9),
+            if step_prompt { "through the step" } else { "in prompt tiles" },
             report.generated_tokens.len(),
             decode * 1e3,
             decode * 1e3 / steps as f64,

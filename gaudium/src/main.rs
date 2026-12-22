@@ -1436,8 +1436,9 @@ fn print_usage() {
          \x20                       saves JSONL results; --max-new <n> (64), --max-ctx <n> (4096,\n\
          \x20                       a multiple of 4096) and --hbm-gib <n> (93: the HBM the load\n\
          \x20                       may reserve; a context that does not fit is refused with its\n\
-         \x20                       bytes). The prompt runs through the decode step one token at\n\
-         \x20                       a time. --dump <dir> (or GAUDIUM_IK_DUMP) writes every step\n\
+         \x20                       bytes). The prompt is read in prompt tiles; --step-prompt\n\
+         \x20                       runs it through the decode step one token at a time\n\
+         \x20                       instead. --dump <dir> (or GAUDIUM_IK_DUMP) writes every step\n\
          \x20                       tensor after each prompt; GAUDIUM_IK_APPS cuts the layers.\n\
          \x20                       --plan-only prints the memory plan and packs every weight\n\
          \x20                       against it without opening the card.\n\

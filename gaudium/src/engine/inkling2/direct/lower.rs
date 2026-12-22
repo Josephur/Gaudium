@@ -57,7 +57,9 @@ pub(crate) struct Matrix {
     /// F32 result (`Fp32Gemm`) or BF16 (`Gemm`).
     pub f32_out: bool,
     /// Equal slices of the reduction, each stored as its own FP32 part (`{m n, slices}` per batch
-    /// member, summed afterwards); 1: one product per row block writes the result.
+    /// member, summed afterwards); 1: one product per row block writes the result. A split
+    /// product reads A slice-major (`{k / slices, m, slices}`), so that every slice is dense:
+    /// with one row that is A as it is, with more the lowering regroups A first.
     pub slices: u32,
 }
 
@@ -280,6 +282,32 @@ pub(crate) fn lower_with(g: &GraphBuilder, transient: &dyn Fn(&str) -> bool) -> 
                     dtype: Ty::Float,
                 };
                 out.buffers.push(Buffer { name: format!("{}#parts", n.name), bytes: parts.bytes, persistent: false });
+                let mut inputs = inputs;
+                if m.m > 1 {
+                    // A regrouped slice-major: a strided slice of a whole-buffer write is no
+                    // view the graph checks accept.
+                    let (k, rows) = (u64::from(m.k), u64::from(m.m));
+                    let width = k / u64::from(m.slices);
+                    let a = Operand {
+                        buffer: out.buffers.len(),
+                        dims: vec![width, rows, u64::from(m.slices)],
+                        bytes: 2 * k * rows,
+                        dtype: Ty::Bf16,
+                    };
+                    if inputs[0].bytes != a.bytes {
+                        return Err(format!("{}: A of {} bytes for {m:?}", n.name, inputs[0].bytes));
+                    }
+                    out.buffers.push(Buffer { name: format!("{}#slices", n.name), bytes: a.bytes, persistent: false });
+                    let call = kernels::regroup(k, rows, width).map_err(|e| format!("{}: {e}", n.name))?;
+                    let x = Operand { dims: vec![k, rows], ..inputs[0].clone() };
+                    out.ops.push(Op {
+                        node: format!("{}#slices", n.name),
+                        work: Work::Tpc(call),
+                        inputs: vec![x],
+                        outputs: vec![a.clone()],
+                    });
+                    inputs[0] = a;
+                }
                 out.ops.push(Op { node: n.name.to_string(), work, inputs, outputs: vec![parts.clone()] });
                 let y = Operand { dims: vec![len], ..outputs[0].clone() };
                 let call = kernels::sum(len, u64::from(m.slices)).map_err(|e| format!("{}: {e}", n.name))?;
@@ -369,17 +397,18 @@ pub(crate) fn products(p: Matrix, a: Span, b: Span, c: Span) -> Result<Vec<Opera
             while r0 < m {
                 let rows = (m - r0).min(MAX_ROWS);
                 let r = u32of(rows, "rows")?;
-                let x = from(xa, r0 * k + part * ks)?;
+                // Slice-major A (row-major when the reduction is whole): slice `part`, row `r0`.
+                let x = from(xa, part * m * ks + r0 * ks)?;
                 let y = sub(yc, out * (part * m * n + r0 * n), out * rows * n)?;
                 ops.push(if p.f32_out {
-                    let g = Fp32Gemm::new(r, kk, p.n, p.b, bf(x, p.k), bf(w, pitch_b), Fp32Matrix::new(y.address(), y.bytes(), p.n))
+                    let g = Fp32Gemm::new(r, kk, p.n, p.b, bf(x, kk), bf(w, pitch_b), Fp32Matrix::new(y.address(), y.bytes(), p.n))
                         .map_err(e)?;
                     Operation::Fp32(g)
                 } else {
                     if p.b != BLayout::Kn {
                         return Err(format!("{p:?}: a BF16 product takes B as [K, N]"));
                     }
-                    Operation::Gemm(Gemm::bf16(r, kk, p.n, bf(x, p.k), bf(w, p.n), bf(y, p.n)).map_err(e)?)
+                    Operation::Gemm(Gemm::bf16(r, kk, p.n, bf(x, kk), bf(w, p.n), bf(y, p.n)).map_err(e)?)
                 });
                 r0 += rows;
             }

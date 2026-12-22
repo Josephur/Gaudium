@@ -13,7 +13,9 @@ use std::collections::BTreeMap;
 /// Buffers start on this boundary (a cache line, the TPC and MME view alignment).
 pub(crate) const ALIGN: u64 = CACHE_LINE;
 
-fn up(n: u64) -> Result<u64, String> {
+/// `n` bytes in whole cache lines (a buffer is allocated, counted and cleared by whole lines).
+// TODO(rusty-bends-overhaul): up(n) = Ok(l) => l >= n, l % ALIGN == 0, l - n < ALIGN.
+pub(crate) fn up(n: u64) -> Result<u64, String> {
     n.checked_next_multiple_of(ALIGN).ok_or_else(|| "buffer size overflows".to_string())
 }
 

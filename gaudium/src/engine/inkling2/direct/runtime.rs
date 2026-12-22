@@ -16,9 +16,11 @@ use super::{
 use crate::engine::direct_abi::{TableKernels, TableTexts};
 use crate::engine::direct_load::{load_h6, upload_chunked, zero_spans, ZERO_TILE};
 use crate::engine::direct_trace;
+use super::prompt::{self, Slot};
 use crate::engine::inkling2::{
-    inkling2_routed_ok, is_weight_name, packer::{self, IkSource}, read_model_limits, step_bucket, try_build_step_graph, IkDims,
-    IK_CHUNK,
+    build_embed_graph, build_final_graph, build_head_graph, ik_tile_at, ik_tile_last_row, inkling2_routed_ok,
+    is_weight_name, packer::{self, IkSource}, read_model_limits, source_buffers_keep, step_bucket, try_build_app_graph,
+    try_build_step_graph, IkDims, CURSOR_BYTES, IK_CHUNK,
 };
 use crate::engine::qwen4::direct::device::{Exclusive, Lease};
 use crate::live_report::LiveReporter;
@@ -149,6 +151,158 @@ struct Step {
     nodes: usize,
 }
 
+/// One use of a prompt graph: the graph and where its tensors are bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum PromptKey {
+    Embed(u64),
+    /// Application, tile rows, context chunks (0: a sliding application reads none).
+    App(usize, u64, u64),
+    Final(u64),
+    /// The head over one row of the final rows.
+    Head(u64),
+}
+
+/// A prompt tile's row buffers.
+pub(super) struct Rows {
+    src: Vec<Span>,
+    /// The row buffer of every wiring source.
+    buf_of_src: Vec<usize>,
+    dummy: Vec<Span>,
+    fin: Span,
+    ids: Span,
+    cursor: Span,
+    hid: u64,
+}
+
+impl Rows {
+    /// Carves the rows of a `tile`-row prompt tile with `take` (as the plan counts them).
+    pub(super) fn carve(d: &IkDims, tile: u64, take: &mut dyn FnMut(u64) -> Result<Span>) -> Result<Self> {
+        let (buf_of_src, n_rows) = source_buffers_keep(&d.wires[..d.n_apps], d.fin_states(), &d.keep_srcs);
+        let row = 2 * d.hid * tile;
+        Ok(Self {
+            src: (0..n_rows).map(|_| take(row)).collect::<Result<_>>()?,
+            buf_of_src,
+            dummy: (0..prompt::DUMMIES).map(|_| take(row)).collect::<Result<_>>()?,
+            fin: take(row)?,
+            ids: take(4 * tile)?,
+            cursor: take(CURSOR_BYTES)?,
+            hid: d.hid,
+        })
+    }
+
+    fn all(&self) -> impl Iterator<Item = Span> + '_ {
+        self.src.iter().chain(&self.dummy).copied().chain([self.fin, self.ids, self.cursor])
+    }
+
+    /// The spans of a prompt graph's persistent tensors, from where [`prompt`]'s slots say they
+    /// live: the step's named buffers in `bufs` or the rows.
+    pub(super) fn names(
+        &self,
+        l: &Lowered,
+        bufs: &BTreeMap<String, Span>,
+        at: &dyn Fn(&str) -> Result<Slot>,
+    ) -> Result<BTreeMap<String, Span>> {
+        let mut names = BTreeMap::new();
+        for b in l.buffers.iter().filter(|b| b.persistent) {
+            let span = match at(&b.name)? {
+                Slot::Named(n) => *bufs.get(&n).ok_or_else(|| format!("{}: no buffer {n}", b.name))?,
+                Slot::Src(i) => {
+                    self.src[*self.buf_of_src.get(i).ok_or_else(|| format!("{}: no source {i}", b.name))?]
+                }
+                Slot::Dummy(i) => self.dummy[i],
+                Slot::Final => self.fin,
+                Slot::FinalRow(row) => self.fin.subspan(row * 2 * self.hid, 2 * self.hid).map_err(s)?,
+                Slot::Ids => self.ids,
+                Slot::Cursor => self.cursor,
+            };
+            if span.bytes() < b.bytes {
+                return Err(format!("{}: {} bytes bound to {}", b.name, b.bytes, span.bytes()));
+            }
+            names.insert(b.name.clone(), span);
+        }
+        Ok(names)
+    }
+}
+
+/// The graph of one prompt graph use, lowered.
+pub(super) fn prompt_graph(d: &IkDims, max_ctx: u64, key: PromptKey) -> Result<(Lowered, String)> {
+    let (g, what) = match key {
+        PromptKey::Embed(t) => (build_embed_graph(d, t, &[]), format!("embed T={t}")),
+        PromptKey::App(a, t, nch) => {
+            if a >= d.n_apps {
+                return Err(format!("no application {a}"));
+            }
+            (try_build_app_graph(d, prompt::kind(d, a), t, max_ctx, nch.max(1), &[])?, format!("application {a} T={t} C={nch}"))
+        }
+        PromptKey::Final(t) => (build_final_graph(d, t, &[]), format!("final mix T={t}")),
+        PromptKey::Head(_) => (build_head_graph(d, &[]), "head".to_string()),
+    };
+    Ok((lower::lower_with(&g, &plan::prompt_scratch)?, what))
+}
+
+/// Where a prompt graph use's persistent tensors live.
+pub(super) fn prompt_names(
+    rows: &Rows,
+    bufs: &BTreeMap<String, Span>,
+    d: &IkDims,
+    key: PromptKey,
+    l: &Lowered,
+) -> Result<BTreeMap<String, Span>> {
+    match key {
+        PromptKey::Embed(_) => rows.names(l, bufs, &|n| Ok(prompt::embed_slot(n))),
+        PromptKey::App(a, ..) => rows.names(l, bufs, &|n| prompt::slot(d, a, n)),
+        PromptKey::Final(_) => rows.names(l, bufs, &|n| Ok(prompt::final_slot(d, n))),
+        PromptKey::Head(row) => rows.names(l, bufs, &|n| Ok(prompt::head_slot(n, row))),
+    }
+}
+
+/// Prepares and verifies the programs of `l`, its persistent tensors bound by name in `names` and
+/// its intermediates in `scratch`. On failure nothing stays prepared.
+fn prepare(
+    session: &mut DagSession,
+    kernels: &TableKernels<'static>,
+    l: &Lowered,
+    names: &BTreeMap<String, Span>,
+    scratch: Span,
+    what: &str,
+) -> Result<Step> {
+    let spans = bind::spans(l, names, scratch)?;
+    let edges = bind::edges(l, &spans)?;
+    let mut step = Step { programs: Vec::new(), nodes: 0 };
+    let release = |session: &mut DagSession, step: &mut Step| {
+        for prog in step.programs.drain(..) {
+            let _ = session.release(prog);
+        }
+    };
+    for (i, p) in program::programs(l, &spans)?.into_iter().enumerate() {
+        let what = format!("{what} program {i}");
+        let built = session.prepare_tiled_windows_reusing(&p.reuse, |b| {
+            let nodes = program::nodes(l, &spans, &edges, &p, &mut |op, call, t| {
+                kernels
+                    .launch_tensors(b, call.kernel as usize, t, &call.scalars, call.space)
+                    .map(Operation::Tpc)
+                    .map_err(|e| format!("{}: {e}", op.node))
+            })?;
+            Ok(direct_trace::thin(direct_trace::edges(b, nodes, &p.reuse, &[], &what)?, direct_trace::skip()?))
+        });
+        let prog = match built {
+            Ok(prog) => prog,
+            Err(e) => {
+                release(session, &mut step);
+                return Err(format!("{what}: {e}"));
+            }
+        };
+        if let Err(e) = session.verify_program(&prog) {
+            let _ = session.release(prog);
+            release(session, &mut step);
+            return Err(format!("{what}: {e}"));
+        }
+        step.nodes += p.nodes;
+        step.programs.push(prog);
+    }
+    Ok(step)
+}
+
 /// A loaded Direct Inkling 2 model on the card.
 pub(crate) struct Engine {
     pub model: Model,
@@ -162,6 +316,9 @@ pub(crate) struct Engine {
     /// Every step buffer with its element type in step order, for the dump's manifest.
     dtypes: Vec<(String, String)>,
     steps: BTreeMap<u64, Step>,
+    /// Prepared prompt graph uses.
+    prompt: BTreeMap<PromptKey, Step>,
+    rows: Rows,
     max_chunks: u64,
     pub live: LiveReporter,
     lease: Lease,
@@ -216,6 +373,16 @@ impl Engine {
             scratch: hbm.span(),
             dtypes: Vec::new(),
             steps: BTreeMap::new(),
+            prompt: BTreeMap::new(),
+            rows: Rows {
+                src: Vec::new(),
+                buf_of_src: Vec::new(),
+                dummy: Vec::new(),
+                fin: hbm.span(),
+                ids: hbm.span(),
+                cursor: hbm.span(),
+                hid: 0,
+            },
             live,
             lease,
             _exclusive: exclusive,
@@ -238,10 +405,14 @@ impl Engine {
         let p = &self.model.plan;
         self.live.set_hbm_bytes(p.weights, p.kv, p.rings, p.scratch, p.acts + p.code);
         // The arena: every persistent buffer by name, then the prompt scratch.
+        // Whole cache lines each, as the plan counts them, so a buffer is cleared by whole lines.
         let mut arena = Arena::hbm(self.hbm.address(), self.hbm.bytes()).map_err(s)?;
+        let mut take = |bytes: u64| arena.persistent(bind::up(bytes)?, bind::ALIGN).map_err(s);
         for (name, &bytes) in &p.buffers {
-            self.bufs.insert(name.clone(), arena.persistent(bytes, bind::ALIGN).map_err(s)?);
+            self.bufs.insert(name.clone(), take(bytes)?);
         }
+        // The prompt tile's rows (the plan counts them with the activations).
+        self.rows = Rows::carve(&self.model.d, p.tile, &mut take)?;
         self.scratch = arena.persistent(p.scratch.max(bind::ALIGN), bind::ALIGN).map_err(s)?;
         if self.verbose {
             eprintln!(
@@ -272,7 +443,14 @@ impl Engine {
         // Every other buffer starts at zero: K/V caches, rings, histories and the step's tensors.
         self.live.set_phase("loading", "zeroing Inkling 2 state");
         let t_zero = Instant::now();
-        let zero: Vec<Span> = p.buffers.keys().filter(|n| !is_weight_name(n)).map(|n| self.bufs[n]).collect();
+        let r = &self.rows;
+        let zero: Vec<Span> = p
+            .buffers
+            .keys()
+            .filter(|n| !is_weight_name(n))
+            .map(|n| self.bufs[n])
+            .chain(r.all())
+            .collect();
         let zeroed: u64 = zero.iter().map(|z| z.bytes()).sum::<u64>() + self.scratch.bytes();
         let scratch = self.scratch;
         self.lease.before_program().map_err(s)?;
@@ -305,41 +483,8 @@ impl Engine {
         let t = Instant::now();
         let g = try_build_step_graph(&self.model.d, self.model.plan.max_ctx, bucket, 1, &[])?;
         let l: Lowered = lower::lower(&g)?;
-        let spans = bind::spans(&l, &self.bufs, self.scratch)?;
-        let edges = bind::edges(&l, &spans)?;
-        let kernels = &self.kernels;
         let session = self.session.as_mut().expect("an open engine has a session");
-        let mut step = Step { programs: Vec::new(), nodes: 0 };
-        for (i, p) in program::programs(&l, &spans)?.into_iter().enumerate() {
-            let what = format!("Inkling 2 step ({bucket} chunks) program {i}");
-            let built = session.prepare_tiled_windows_reusing(&p.reuse, |b| {
-                let nodes = program::nodes(&l, &spans, &edges, &p, &mut |op, call, t| {
-                    kernels
-                        .launch_tensors(b, call.kernel as usize, t, &call.scalars, call.space)
-                        .map(Operation::Tpc)
-                        .map_err(|e| format!("{}: {e}", op.node))
-                })?;
-                Ok(direct_trace::thin(direct_trace::edges(b, nodes, &p.reuse, &[], &what)?, direct_trace::skip()?))
-            });
-            let prog = match built {
-                Ok(prog) => prog,
-                Err(e) => {
-                    for prog in step.programs.drain(..) {
-                        let _ = session.release(prog);
-                    }
-                    return Err(format!("{what}: {e}"));
-                }
-            };
-            if let Err(e) = session.verify_program(&prog) {
-                let _ = session.release(prog);
-                for prog in step.programs.drain(..) {
-                    let _ = session.release(prog);
-                }
-                return Err(format!("{what}: {e}"));
-            }
-            step.nodes += p.nodes;
-            step.programs.push(prog);
-        }
+        let step = prepare(session, &self.kernels, &l, &self.bufs, self.scratch, &format!("Inkling 2 step ({bucket} chunks)"))?;
         if self.verbose {
             eprintln!(
                 "[ik2-direct] step at {bucket} chunks: {} operations, {} nodes in {} programs, prepared in {:.0} ms ({} command pages free)",
@@ -352,6 +497,80 @@ impl Engine {
         }
         self.steps.insert(bucket, step);
         Ok(())
+    }
+
+    /// Prepares the programs of one prompt graph use (once; a key names the graph and its binding).
+    fn ensure_prompt(&mut self, key: PromptKey) -> Result<()> {
+        if self.prompt.contains_key(&key) {
+            return Ok(());
+        }
+        let d = &self.model.d;
+        let (l, what) = prompt_graph(d, self.model.plan.max_ctx, key)?;
+        let names = prompt_names(&self.rows, &self.bufs, d, key, &l)?;
+        let what = format!("Inkling 2 prompt {what}");
+        let session = self.session.as_mut().expect("an open engine has a session");
+        let prepared = match prepare(session, &self.kernels, &l, &names, self.scratch, &what) {
+            Ok(p) => p,
+            Err(e) => {
+                // The command pages may be held by earlier prompt shapes: release them, once.
+                if self.prompt.is_empty() {
+                    return Err(e);
+                }
+                for (_, old) in std::mem::take(&mut self.prompt) {
+                    for prog in old.programs {
+                        session.release(prog).map_err(s)?;
+                    }
+                }
+                prepare(session, &self.kernels, &l, &names, self.scratch, &what)?
+            }
+        };
+        self.prompt.insert(key, prepared);
+        Ok(())
+    }
+
+    /// Reads `ids` from position 0 in prompt tiles and returns the arg-max after the last one,
+    /// reporting the positions done after every tile.
+    pub(crate) fn prefill(&mut self, ids: &[i32]) -> Result<i32> {
+        let len = ids.len() as u64;
+        if len == 0 || len > self.model.plan.max_ctx {
+            return Err(format!("a prompt of {len} tokens does not fit the context of {}", self.model.plan.max_ctx));
+        }
+        let (tile, n_apps) = (self.model.plan.tile, self.model.d.n_apps);
+        let mut pos = 0u64;
+        while pos < len {
+            let (tv, t, nch) = ik_tile_at(pos, len - pos, tile, self.model.plan.max_ctx, self.max_chunks);
+            let last = pos + tv >= len;
+            let mut keys = vec![PromptKey::Embed(t)];
+            for a in 0..n_apps {
+                let nkey = if self.model.d.apps[a].sliding { 0 } else { nch };
+                keys.push(PromptKey::App(a, t, nkey));
+            }
+            if last {
+                keys.push(PromptKey::Final(t));
+                keys.push(PromptKey::Head(ik_tile_last_row(tv)));
+            }
+            for &k in &keys {
+                self.ensure_prompt(k)?;
+            }
+            let mut tile_ids = vec![0u8; 4 * t as usize];
+            for (k, id) in ids[pos as usize..(pos + tv) as usize].iter().enumerate() {
+                tile_ids[4 * k..4 * k + 4].copy_from_slice(&id.to_le_bytes());
+            }
+            let (hbm, base) = (self.hbm, self.hbm.address());
+            let (ids_at, cursor_at) = (self.rows.ids.address() - base, self.rows.cursor.address() - base);
+            let session = self.session.as_mut().expect("an open engine has a session");
+            session.upload_range(hbm, ids_at, &tile_ids).map_err(|e| format!("write tile ids: {e}"))?;
+            session
+                .upload_range(hbm, cursor_at, &i32::try_from(pos).map_err(s)?.to_le_bytes())
+                .map_err(|e| format!("write tile cursor: {e}"))?;
+            self.lease.before_program().map_err(s)?;
+            let seq: Vec<&PreparedDag> = keys.iter().flat_map(|k| self.prompt[k].programs.iter()).collect();
+            direct_trace::run_marked(session, &seq, false, "ik2 prompt tile").map_err(|e| format!("prompt tile at {pos}: {e}"))?;
+            pos += tv;
+            self.live.prefill_progress(pos);
+        }
+        let out = self.download("tokens", 4)?;
+        Ok(i32::from_le_bytes(out[..4].try_into().map_err(s)?))
     }
 
     fn upload(&mut self, name: &str, bytes: &[u8]) -> Result<()> {
@@ -415,7 +634,7 @@ impl Engine {
     pub(crate) fn close(&mut self) -> Result<()> {
         let Some(mut session) = self.session.take() else { return Ok(()) };
         let mut first = None;
-        for (_, step) in std::mem::take(&mut self.steps) {
+        for (_, step) in std::mem::take(&mut self.steps).into_iter().chain(std::mem::take(&mut self.prompt).into_iter().map(|(_, v)| (0, v))) {
             for prog in step.programs {
                 if let Err(e) = session.release(prog) {
                     first.get_or_insert(e.to_string());
@@ -437,3 +656,4 @@ impl Drop for Engine {
         }
     }
 }
+

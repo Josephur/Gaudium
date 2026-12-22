@@ -7,7 +7,8 @@
 //! name or a fixed context list: every byte comes from the checkpoint's description, the context
 //! and the tile.
 
-use super::{bind, lower};
+use super::bind::{self, up};
+use super::lower;
 use crate::engine::inkling2::{
     build_embed_graph, build_final_graph, build_head_graph, is_hist_name, is_kv_name,
     is_prefill_special, is_weight_name, source_buffers_keep, try_build_app_graph, try_build_step_graph, IkDims,
@@ -41,10 +42,6 @@ pub(crate) struct Plan {
     pub code: u64,
     /// Every persistent buffer by name with its bytes (the arena allocates exactly these).
     pub buffers: BTreeMap<String, u64>,
-}
-
-fn up(n: u64) -> Result<u64, String> {
-    n.checked_next_multiple_of(bind::ALIGN).ok_or_else(|| "buffer size overflows".to_string())
 }
 
 fn add(a: u64, b: u64) -> Result<u64, String> {
@@ -164,6 +161,15 @@ pub(crate) fn fit(d: &IkDims, max_ctx: u64, budget: u64) -> Result<Plan, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn buffers_take_whole_lines() {
+        for n in [1, 4, 32, bind::ALIGN, bind::ALIGN + 1, 3 << 20] {
+            let l = up(n).unwrap();
+            assert!(l >= n && l % bind::ALIGN == 0 && l - n < bind::ALIGN);
+        }
+        assert!(up(u64::MAX).is_err());
+    }
     use crate::engine::inkling2::{packer::IkExpertFmt, tests::mini};
 
     fn mini_routed(rows: u64) -> IkDims {
