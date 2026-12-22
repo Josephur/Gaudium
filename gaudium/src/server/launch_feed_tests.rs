@@ -518,12 +518,14 @@ fn cached_prompt_midstream_timings_match_final_chunk_across_modes() {
                     assert!(prompt_ms > 0.0, "{label} chunk {i}: prompt_ms={prompt_ms}");
                     let expected_pps = 1e3 * prompt_n as f64 / prompt_ms;
                     let inflated_pps = 1e3 * total_prompt as f64 / prompt_ms;
-                    // `prompt_ms` is formatted to 2 decimal places while `prompt_per_second` uses
-                    // the unrounded `prompt_ms`, so allow the +-0.005 ms rounding window.
-                    let round_tol = expected_pps * (0.005 / prompt_ms) + 0.02;
+                    // `prompt_ms` is formatted to 2 decimal places while `prompt_per_second` uses the
+                    // unrounded one: the time the rate stands for is within 0.005 ms of `prompt_ms`.
+                    // (Compared as times: a mock prefill of a few hundredths of a millisecond makes
+                    // the same rounding a large, lopsided error of the rate.)
+                    let rate_ms = 1e3 * prompt_n as f64 / pps;
                     assert!(
-                        (pps - expected_pps).abs() <= round_tol,
-                        "{label} chunk {i}: prompt_per_second {pps} != prompt_n/prompt_ms {expected_pps} +- {round_tol} (inflated would be {inflated_pps})"
+                        (rate_ms - prompt_ms).abs() <= 0.005 + 1e-3 * rate_ms.max(1e-3),
+                        "{label} chunk {i}: prompt_per_second {pps} != prompt_n/prompt_ms {expected_pps} (inflated would be {inflated_pps})"
                     );
                     assert!(
                         pps < inflated_pps * 0.5,
