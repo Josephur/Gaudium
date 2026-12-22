@@ -271,8 +271,14 @@ or the position's sample), stops the step at the first draft that differs from i
 the next step from its own token. The stream equals the request's K = 0 stream. `gaudium_method: "0"`
 still runs it at K = 0. Every other engine decodes such requests at K = 0. Gemma 4 and
 Inkling 2 served one request at a time, and the Qwen4 Direct block verifier on its own process, read
-every row back and pick with the same per-position pick; Gemma 4 and Inkling 2 in lanes, a Qwen4
-Direct worker process and Direct Muse Glimmer refuse such a request (400).
+every row back and pick with the same per-position pick; Gemma 4 and Inkling 2 in lanes and a Qwen4
+Direct worker process refuse such a request (400). Direct Muse Glimmer on one lane keeps its DFlash2
+or DFusion verifier: it reads the verify rows in order, hands each to the request's own picker (the
+server's, across a worker process's socket) and stops the block at the first draft that differs; a
+request that asks only for log probabilities is read the same way. Muse Glimmer batched lanes pick on
+the server per lane. Teacher forcing (`force_tokens`) with penalties, a grammar or sampled log
+probabilities is refused there (400). Strict tools and `response_format` beside tools are refused for
+Muse Glimmer by the reply grammar: its tool-call form has no grammar yet.
 
 In lanes, the card picks greedily for such a request (sampling and log-probabilities come from the
 host's picks), so it needs neither the on-card sampler nor a logprob readout. Its lane shares the

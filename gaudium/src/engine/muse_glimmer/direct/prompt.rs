@@ -48,7 +48,7 @@ pub(super) struct Prompt<'a> {
     pub(super) ids: &'a [u32],
     pub(super) embeds: &'a EmbedRows,
     pub(super) stop: &'a AtomicBool,
-    pub(super) pick: Choice,
+    pub(super) pick: &'a Choice,
     /// Run rows a tile no longer fits behind in blocks (the block verifier's), not one by one.
     pub(super) blocks: bool,
 }
@@ -157,7 +157,7 @@ fn pass(
                 context_update(resident)?;
             }
             if last {
-                first = Some(if p.pick.sampled() {
+                first = Some(if p.pick.reads_rows() {
                     resident.pick_block_row(rows - 1, p.pick, (len - 1) as u32)?
                 } else {
                     resident.block_argmax()?[rows - 1]

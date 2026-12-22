@@ -3733,11 +3733,11 @@ impl ResidentModel {
         Ok(())
     }
 
-    pub(super) fn prefill_readout_row(&mut self, row: usize, pick: super::sample::Choice, pos: u32) -> Result<u32> {
+    pub(super) fn prefill_readout_row(&mut self, row: usize, pick: &super::sample::Choice, pos: u32) -> Result<u32> {
         self.prefill_readout_row_from(self.layout.prefill.final_residual(), row, pick, pos)
     }
 
-    pub(super) fn prefill_readout_row_b(&mut self, row: usize, pick: super::sample::Choice, pos: u32) -> Result<u32> {
+    pub(super) fn prefill_readout_row_b(&mut self, row: usize, pick: &super::sample::Choice, pos: u32) -> Result<u32> {
         self.prefill_readout_row_from(self.layout.prefill_b.final_residual(), row, pick, pos)
     }
 
@@ -3745,7 +3745,7 @@ impl ResidentModel {
         &mut self,
         final_res: Span,
         row: usize,
-        pick: super::sample::Choice,
+        pick: &super::sample::Choice,
         pos: u32,
     ) -> Result<u32> {
         self.session.audit_sobs()?;
@@ -3759,8 +3759,8 @@ impl ResidentModel {
         self.pick_logits(pick, pos)
     }
 
-    pub(super) fn pick_logits(&mut self, pick: super::sample::Choice, pos: u32) -> Result<u32> {
-        if !pick.sampled() {
+    pub(super) fn pick_logits(&mut self, pick: &super::sample::Choice, pos: u32) -> Result<u32> {
+        if !pick.reads_rows() {
             return Ok(self.argmax_logits()?.0);
         }
         self.session.audit_sobs()?;
@@ -3771,7 +3771,7 @@ impl ResidentModel {
 
     // TODO(rusty-bends-overhaul): stride over whole padded rows, but
     // only expose the vocabulary to the target sampler.
-    pub(super) fn pick_block_row(&mut self, row: usize, pick: super::sample::Choice, pos: u32) -> Result<u32> {
+    pub(super) fn pick_block_row(&mut self, row: usize, pick: &super::sample::Choice, pos: u32) -> Result<u32> {
         if row >= ROWS as usize {
             return Err("Muse Glimmer target row exceeds block".into());
         }
