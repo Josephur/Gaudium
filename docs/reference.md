@@ -1264,8 +1264,8 @@ Qwen prefill environment variables:
                         Commit the FP32 state through the final real row of each
                         32- or 64-row prompt tile. Shorter tiles and speculative
                         steps keep replay. The default is 0.
-                        A routed server needs one DFlash2 Qwen4 Direct alias and
-                        refuses batch and long-context Qwen4 Direct aliases.
+                        On a routed server it applies to the one-lane aliases at
+                        4096 positions with a drafter and changes no other alias.
 
 Gemma 4 environment variables:
   GAUDIUM_G4_NORM       Layer RMS-norm node: row | tile | vendor (default: row; FP8 and
@@ -1382,9 +1382,12 @@ Generate options:
                         With reports, windowed and tpc-trains stream within credits.
                         Rows selected by --profile-steps use the traced submission.
   --mg-direct <H6>      Direct-SCAL for Muse-Glimmer-1.5-30B on Linux x86-64.
-                        BF16 or FP8 dense weights (--precision fp8) on 1 to 64 lanes,
-                        text batches at 512 to 8192 tokens in multiples of 512, or
-                        images up to 1048576 tokens on one lane. Images are encoded on
+                        BF16 or FP8 dense weights (--precision fp8) on 1 to 64 lanes.
+                        One lane holds up to 1048576 tokens of text or images. Two or
+                        more lanes hold text, a multiple of 512 tokens each; above
+                        8192 their full-attention layers read keys in 16384-key
+                        chunks, at most 64 chunks over all lanes (4 x 32768 or
+                        2 x 131072). Images are encoded on
                         the card (up to 8192 patches each), or on the host with
                         --vision-host or --model-vision id=host. FP8 needs the table that
                         --fp8-calibrate --mg-direct <H6> writes; embeddings,
@@ -1429,6 +1432,7 @@ Generate options:
                         --repeat-prompts <n> sets the request count (default: --lanes).
                         Use --out-jsonl <file> to save results. For FP8 supply
                         --precision fp8 and --fp8-act <file> from one-lane calibration.
+                        --max-ctx is per lane, as for --mg-direct with --parallel.
   --q3-direct-batch-worker and --q4-direct-batch-worker are internal socket entry points.
   --q4-save-readout <new-file>  With --q4-direct-plan token, save private hidden
                         rows, full logit digests and argmax IDs for --q4-v5-readout.
@@ -1763,12 +1767,15 @@ Generate options:
   --build-cache         Compile every recipe an engine load with these options uses
                         into the recipe cache, print the exact HBM plan and exit,
                         WITHOUT opening the card (runs beside a process that owns it).
-                        Gemma 4: also the decode steps of every context bucket, the
-                        text prefill tiles of every ladder width (a prompt's last tile
-                        is padded to 8, 16, 32, ... rows) at every chunk count, and
-                        what the given prompts and images launch (a last tile near the
-                        context's end runs unpadded; image tiles and image sizes); it
-                        plans the widest prefill tile
+                        A prompt's last prefill tile is padded to a ladder width (8,
+                        16, 32, 64, 128, 192, 256, 384, 512 ... rows; near the context's
+                        end it splits into such pieces), and the build compiles every
+                        width at every chunk count, so a text prompt of any length
+                        compiles nothing on first use (Qwen3, dense Qwen3.5 / 3.8
+                        hybrids, Qwen3.5 / 3.6 mixture-of-experts, Inkling 2, Gemma 4;
+                        calibration loads run unpadded tails). Gemma 4: also the decode
+                        steps of every context bucket and what the given images launch
+                        (image tiles and image sizes); it plans the widest prefill tile
   --build-cache-chunks <csv>  With --build-cache on a single-stream mixture-of-experts
                         --generate load with --spec: compile the speculative step
                         recipes of exactly these KV chunk counts (ceil(position /

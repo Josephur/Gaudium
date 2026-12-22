@@ -68,7 +68,7 @@ use crate::engine::graph_shared::{self, mib, select_exact_bindings};
 pub use crate::engine::graph_shared::{greedy_step_ahead_allowed, step_ahead_allowed_for, step_bucket};
 use crate::verified::{
     align_up, ik_bias_off, ik_bias_width, ik_gate_off, ik_heads_width, ik_kx_width, ik_qx_width,
-    ik_rel_off, ik_tile_last_row, ik_tile_take, HbmCat,
+    ik_rel_off, ik_tile_last_row, HbmCat,
 };
 
 #[path = "inkling2_packer.rs"]
@@ -552,12 +552,13 @@ impl IkKind {
 }
 
 /// The prefill tile at row `pos` with `left` prompt rows to go, as the prefill runs it: the
-/// prompt rows it takes, its width (padded up the ladder when the padding fits in the context)
-/// and the KV-chunk bucket its global layers read. It sees `left` only through
+/// prompt rows it takes, its width (the shared ladder rule, `prefill_shapes::ladder_tile`: padded
+/// up the ladder when the padding fits in the context, split into smaller ladder tiles near its
+/// end) and the KV-chunk bucket its global layers read. It sees `left` only through
 /// `left.min(tile)`.
 fn ik_tile_at(pos: u64, left: u64, tile: u64, max_ctx: u64, max_chunks: u64) -> (u64, u64, u64) {
-    let tv = ik_tile_take(left, tile);
-    let t = crate::engine::prefill_shapes::padded_width(tv, tile, max_ctx.saturating_sub(pos));
+    let (tv, t) =
+        crate::engine::prefill_shapes::ladder_tile(left, tile, max_ctx.saturating_sub(pos), true);
     (tv, t, step_bucket((pos + t).div_ceil(IK_CHUNK), max_chunks))
 }
 
@@ -572,15 +573,6 @@ fn ik_prefill_keys(max_ctx: u64, tile: u64, max_chunks: u64) -> std::collections
             (tv, (t, nch))
         },
     )
-}
-
-/// Whether `t` is a width the ladder pads tiles to. The others are tails that run unpadded
-/// because the padded rows would pass the end of the context; they are reached only by a prompt
-/// that ends within one tile of the context.
-// TODO(rusty-bends-overhaul): every tile `ik_tile_at` returns with room for its padding has a
-// padded width.
-fn ik_padded_width(t: u64, tile: u64) -> bool {
-    crate::engine::prefill_shapes::padded_width(t, tile, u64::MAX) == t
 }
 
 // ============================================================================
@@ -2350,15 +2342,18 @@ fn read_model_limits(cfg: &EngineConfig) -> (u64, Vec<i32>) {
 // Live Gaudi 2 Inkling 2 engine
 // ============================================================================
 
-/// The prompt tiles of a prefill of `rows` rows in tiles of at most `tile` rows (the loop of
-/// [`ik_tile_take`]: every tile but the last takes `tile` rows).
-// TODO(rusty-bends-overhaul): the count equals the iterations of the `ik_tile_take` ladder over
-// `rows`, and is zero exactly when `rows` is.
-pub(super) fn ik_prefill_tiles(rows: u64, tile: u64) -> u64 {
+/// The prompt tiles of a prefill of the rows `start..len` (the tiles [`ik_tile_at`] picks: full
+/// tiles, then a padded tail, or a tail split into smaller ladder tiles at the context's end).
+// TODO(rusty-bends-overhaul): the count equals the tiles of the `ik_tile_at` walk from `start`
+// to `len`, and is zero exactly when start >= len.
+pub(super) fn ik_prefill_tiles(start: u64, len: u64, tile: u64, max_ctx: u64, max_chunks: u64) -> u64 {
     if tile == 0 {
         return 0;
     }
-    rows.div_ceil(tile)
+    crate::engine::prefill_shapes::walk(start, len, &|pos, left| {
+        (ik_tile_at(pos, left, tile, max_ctx, max_chunks).0, ())
+    })
+    .len() as u64
 }
 
 /// A prompt's prefill between two tiles (lanes run it slice by slice): the rows done, the tiles
@@ -3317,13 +3312,9 @@ impl Inkling2Engine {
                 }
                 let reqs = build_requests.unwrap_or(&[]);
                 // Every (tile width, bucket) a prompt of up to `max_ctx` rows asks for from any
-                // start, by the prefill's own tile picker (`ik_tile_at`); the unpadded tails at
-                // the context's end are left to their first use (reported below), except the
-                // ones a requested prompt runs.
-                let every = ik_prefill_keys(max_ctx, prefill_tile, max_chunks);
-                let (mut keys, unpadded): (std::collections::BTreeSet<(u64, u64)>, std::collections::BTreeSet<(u64, u64)>) = every
-                    .into_iter()
-                    .partition(|&(t, _)| ik_padded_width(t, prefill_tile));
+                // start, by the prefill's own tile picker (`ik_tile_at`): ladder widths, and the
+                // smaller ladder tiles a tail at the context's end splits into.
+                let mut keys = ik_prefill_keys(max_ctx, prefill_tile, max_chunks);
                 let mut vis_tok_counts = Vec::new();
                 for req in reqs {
                     let len = req.prompt.len() as u64;
@@ -3338,7 +3329,6 @@ impl Inkling2Engine {
                         }
                     }
                 }
-                let unpadded_left = unpadded.iter().filter(|k| !keys.contains(k)).count();
                 let tiles: std::collections::BTreeSet<u64> = keys.iter().map(|k| k.0).collect();
                 let tiles_vec: Vec<u64> = tiles.iter().copied().collect();
                 let kinds = dims.kinds();
@@ -3366,17 +3356,7 @@ impl Inkling2Engine {
                         )?;
                     }
                 }
-                crate::engine::prefill_shapes::report(
-                    "inkling2",
-                    max_ctx,
-                    keys.len(),
-                    &[(
-                        unpadded_left,
-                        format!(
-                            "unpadded tail tiles of a prompt that ends within {prefill_tile} rows of the context (their padding would pass its end)"
-                        ),
-                    )],
-                );
+                crate::engine::prefill_shapes::report("inkling2", max_ctx, keys.len(), &[]);
                 if let Some(v) = vision.as_ref() {
                     vis_ws_off = v.compile_offcard(
                         &api,
@@ -5636,7 +5616,13 @@ impl Inkling2Engine {
     pub(super) fn prefill_begin(&self, prompt_len: usize, start: usize) -> IkPrefill {
         IkPrefill {
             pos: start,
-            tiles_left: ik_prefill_tiles(prompt_len.saturating_sub(start) as u64, self.prefill_tile),
+            tiles_left: ik_prefill_tiles(
+                start as u64,
+                prompt_len as u64,
+                self.prefill_tile,
+                self.max_ctx,
+                self.max_chunks,
+            ),
             last_tile: 0,
             last_valid: 0,
             recipe_ms: 0.0,
@@ -6201,19 +6187,31 @@ impl Inkling2Engine {
 mod tests {
     use super::*;
 
+    /// The count `prefill_begin` starts from is the number of tiles the prefill runs, so the last
+    /// tile (`tiles_left == 0` after it) is the one that reaches the prompt's end, also when a
+    /// tail at the context's end splits into several tiles.
     #[test]
-    fn the_prefill_tile_count_is_the_tile_ladders_length() {
-        for tile in [1u64, 7, 64, 4096] {
-            for rows in [0u64, 1, 6, 7, 8, 63, 64, 65, 4096, 100_000] {
-                let (mut left, mut n) = (rows, 0u64);
-                while left > 0 {
-                    left -= ik_tile_take(left, tile);
-                    n += 1;
+    fn the_prefill_tile_count_is_the_tile_walks_length() {
+        let max_ctx = 2 * IK_CHUNK;
+        let max_chunks = 2;
+        for tile in [1u64, 7, 64, 256] {
+            for start in [0u64, 5, 300, max_ctx - 300, max_ctx - 3] {
+                for len in [start, start + 1, start + 6, start + 63, start + 64, start + 65, start + 300, max_ctx] {
+                    let len = len.min(max_ctx);
+                    let (mut pos, mut n) = (start, 0u64);
+                    while pos < len {
+                        let (tv, ..) = ik_tile_at(pos, len - pos, tile, max_ctx, max_chunks);
+                        pos += tv;
+                        n += 1;
+                    }
+                    assert_eq!(ik_prefill_tiles(start, len, tile, max_ctx, max_chunks), n, "{start}..{len} tile {tile}");
+                    assert_eq!(n == 0, start >= len);
                 }
-                assert_eq!(ik_prefill_tiles(rows, tile), n, "rows {rows} tile {tile}");
             }
         }
-        assert_eq!(ik_prefill_tiles(10, 0), 0);
+        assert_eq!(ik_prefill_tiles(0, 10, 0, max_ctx, max_chunks), 0);
+        // a 300-row tail at the context's end: 256, 32, 8 and 4 rows
+        assert_eq!(ik_prefill_tiles(max_ctx - 300, max_ctx, 256, max_ctx, max_chunks), 4);
     }
 
     /// The build's key set holds every `(tile width, bucket)` a prefill launches, for every
@@ -6241,15 +6239,18 @@ mod tests {
                 }
             }
             assert_eq!(keys, launched, "ctx {max_ctx} tile {tile}");
-            // the padded widths are the ladder, in every bucket; the rest only at the end
+            // every width is the ladder's or a smaller ladder piece of a tail at the context's end
+            // (the build compiles them all: no tile is left to its first use)
             let buckets = crate::engine::gemma4::recipes::step_buckets(max_chunks);
             for &(t, b) in &keys {
-                if ik_padded_width(t, tile) {
-                    assert!(t >= IK_MIN_PREFILL_TILE && t <= tile && (t == tile || t.is_power_of_two()));
-                } else {
+                assert!(crate::engine::prefill_shapes::is_ladder_width(t, tile) && t <= tile, "T={t}");
+                if t < IK_MIN_PREFILL_TILE {
+                    assert!(t.is_power_of_two());
                     assert_eq!(b, *buckets.last().unwrap(), "T={t}");
                 }
             }
+            let widths: std::collections::BTreeSet<u64> = keys.iter().map(|k| k.0).collect();
+            assert!(widths.len() as u64 <= 64 - tile.leading_zeros() as u64 + 3, "{widths:?}");
         }
     }
 

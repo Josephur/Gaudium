@@ -124,6 +124,7 @@ pub(crate) fn start_with_grant<F>(
     profile: WorkerProfile,
     cfg: &EngineConfig,
     h6: &Path,
+    staged: Option<&Path>,
     grant: direct_owner::Grant<'_>,
     plan_fn: F,
 ) -> Reply<Box<dyn GenEngine>>
@@ -153,6 +154,11 @@ where
     if profile.stock_environment {
         direct_owner::stock_environment(&mut cmd)?;
     }
+    if let Some(root) = staged {
+        direct_owner::profile_environment(&mut cmd, root);
+    }
+    // One-lane prompt tiles alone take this switch, which is set for the whole server.
+    cmd.env_remove(super::qwen4::direct::PREFILL_COMMIT_ENV);
     let open = direct_owner::configure(&mut cmd, grant)?;
     let child = cmd
         .arg(profile.worker_arg)

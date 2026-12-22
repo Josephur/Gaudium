@@ -129,9 +129,27 @@ pub fn build_cache(cfg: &Qwen3Config, spec_chunks: &[u64]) -> Result<(), String>
         }
         moe_rt::RoutedPrefill::prepare(&spec, prefill_tile, &elf_hashes, &api, &cache, &driver_version, true)?;
         {
-            // a prompt's last tile runs its own width: its recipes are left to their first use
-            let keys = q3_tile_keys(max_ctx, prefill_tile, max_chunks);
-            let later = keys.iter().filter(|k| k.0 < prefill_tile).count();
+            // a prompt's last tile runs a ladder width (`q3_tile_at`; the MoE family keeps the
+            // plain DeltaNet form, whose kernels stop at the tile's valid rows): every width's
+            // embed, layer and routed-expert recipes, the attention layer at each chunk count
+            let pads = q3_tile_pads(cfg.fp8_calibrate || cfg.kv_calibrate);
+            let keys = q3_tile_keys(max_ctx, prefill_tile, max_chunks, pads);
+            let mut later = 0usize;
+            if prefill_tile > 1 && pads {
+                let widths: std::collections::BTreeSet<u64> = keys.iter().map(|k| k.0).collect();
+                for &t in widths.iter().filter(|&&t| t < prefill_tile) {
+                    one(build_embed_graph(&spec, t))?;
+                    if has_gdn {
+                        one(build_prefill_linear_layer_graph(&spec, t, &elf_hashes))?;
+                    }
+                }
+                for &(t, nch) in keys.iter().filter(|k| k.0 < prefill_tile) {
+                    one(build_prefill_attn_layer_graph(&spec, t, max_ctx, nch, &elf_hashes))?;
+                }
+                moe_rt::build_widths(&spec, prefill_tile, &widths, &api, &cache, &driver_version, cfg.verbose)?;
+            } else {
+                later = keys.iter().filter(|k| k.0 < prefill_tile).count();
+            }
             crate::engine::prefill_shapes::report(
                 "qwen3.5 moe",
                 max_ctx,
@@ -139,7 +157,7 @@ pub fn build_cache(cfg: &Qwen3Config, spec_chunks: &[u64]) -> Result<(), String>
                 &[(
                     later,
                     format!(
-                        "last tiles of 1..{prefill_tile} rows at each chunk count (a prompt's last rows run unpadded; embed, layer and routed-expert recipes per width)"
+                        "last tiles of 1..{prefill_tile} rows at each chunk count (a calibration load runs a prompt's last rows unpadded; embed, layer and routed-expert recipes per width)"
                     ),
                 )],
             );
@@ -217,6 +235,17 @@ pub fn build_cache(cfg: &Qwen3Config, spec_chunks: &[u64]) -> Result<(), String>
                 for nch in 1..=max_chunks {
                     for gb in rt.lazy_drafter_graphs(&spec, prefill_tile, nch, image) {
                         one(gb)?;
+                    }
+                }
+                // and those of the narrower tiles a prompt's last rows run
+                let pads = q3_tile_pads(cfg.fp8_calibrate || cfg.kv_calibrate);
+                if pads {
+                    for (t, nch) in q3_tile_keys(max_ctx, prefill_tile, max_chunks, true) {
+                        if t < prefill_tile {
+                            for gb in rt.prefill_ctx_graphs(&spec, prefill_tile, t, nch, image) {
+                                one(gb)?;
+                            }
+                        }
                     }
                 }
                 // later chunk counts of the speculative steps (a load compiles them on first use)

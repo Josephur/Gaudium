@@ -106,6 +106,7 @@ const STATIC_ELF_VARS: &[(&str, &str)] = &[
     ("GAUDIUM_PREPB_ELF", "gdn_prepb_gaudi2.o"),
     ("GAUDIUM_GATE_ELF", "gdn_gate_gaudi2.o"),
     ("GAUDIUM_GATEC_ELF", "gdn_gatec_gaudi2.o"),
+    ("GAUDIUM_GATECV_ELF", "gdn_gatecv_gaudi2.o"),
     ("GAUDIUM_POST_ELF", "gdn_post_gaudi2.o"),
     ("GAUDIUM_POSTD_ELF", "gdn_postd_gaudi2.o"),
     ("GAUDIUM_POSTD_FP8_ELF", "gdn_postd_fp8_gaudi2.o"),
@@ -503,7 +504,10 @@ impl KernelEnv {
 
         // SAFETY: Called during single-threaded CLI/engine initialization before Synapse spawns threads.
         unsafe {
-            std::env::set_var("GC_KERNEL_PATH", &gc_kernel_path);
+            // (a later check of the same kernels in a running server writes nothing)
+            if std::env::var("GC_KERNEL_PATH").as_deref() != Ok(gc_kernel_path.as_str()) {
+                std::env::set_var("GC_KERNEL_PATH", &gc_kernel_path);
+            }
             if std::env::var_os("HABANA_SCAL_BIN_PATH").is_none()
                 && Path::new(DEFAULT_SCAL_BIN_PATH).is_dir()
             {

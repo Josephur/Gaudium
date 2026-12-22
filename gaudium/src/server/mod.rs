@@ -97,6 +97,7 @@ mod proxy;
 mod recipe_prepare;
 mod fusion;
 mod direct;
+mod context;
 mod setup;
 mod registry;
 pub use direct::{run_alias_server, run_direct_server, run_dspine_server, run_routed_server, run_step_server, DirectAliases};
@@ -4726,7 +4727,7 @@ fn handle_engine_action(state: &Arc<AppState>, req: &HttpRequest, loopback: bool
         .unwrap_or("")
         .to_string();
     let model = val.get("model").and_then(|v| v.as_str());
-    if matches!(action.as_str(), "register" | "heads" | "select_head" | "management") {
+    if matches!(action.as_str(), "register" | "heads" | "select_head" | "set_context" | "context_limits" | "management") {
         return registry::handle(state, req, loopback, stream, &action, &val);
     }
     // The model screen's catalog follows the rule of `load` and the other engine actions (the

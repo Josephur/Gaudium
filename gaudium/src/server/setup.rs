@@ -69,12 +69,15 @@ fn a_tap_is_offered_where_the_options_and_the_engine_give_it() {
 pub(super) fn catalog(state: &AppState) -> String {
     let rows = state.models.iter().enumerate().map(|(idx, m)| {
         let (path, kind, _) = state.planned_drafter(idx).unwrap_or_default();
+        // the size the picker changes: the model's total over its slots
+        let budget = ctx_budget::CtxBudget::of(&state.cfg, &m.id);
+        let total = if budget.slots > 1 { budget.total } else { m.max_ctx };
         let taps = available(state, idx);
         let disabled = state.slot.lock().unwrap().disabled_taps.get(&idx).copied().unwrap_or_default();
-        format!(r#"{{"id":{},"path":{},"drafter":{},"draftPath":{},"direct":{},"embedding":{},"fusion":{},"taps":{},"disabled":{}}}"#,
+        format!(r#"{{"id":{},"path":{},"drafter":{},"draftPath":{},"direct":{},"embedding":{},"fusion":{},"taps":{},"disabled":{},"context":{},"slots":{}}}"#,
             jq(&m.id), jq(&m.dir.to_string_lossy()), jq(kind),
             jq(&path.unwrap_or_default().to_string_lossy()), state.is_direct(idx),
-            m.is_embedding, fusion::selected(&state.cfg, &m.id), taps, disabled & taps)
+            m.is_embedding, fusion::selected(&state.cfg, &m.id), taps, disabled & taps, total, budget.slots)
     }).collect::<Vec<_>>();
     format!(r#"{{"profiles":[{}],"spareNic":{},"management":{},"storage":{},"instance":{}}}"#, rows.join(","), spare_nic_bits(), std::env::var_os("GAUDIUM_MODEL_REGISTRY").is_some(), state.cfg.dfusion.is_some(), std::process::id())
 }

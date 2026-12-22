@@ -14,7 +14,8 @@ processes each, one after another:
           positions where the variant's own greedy choice differs) and its mean NLL (the reference scores its own stream,
           so the difference is how much less likely the variant finds the reference's tokens)
 
-The first variant is the reference. The scores go to stdout as a Markdown table and to <out>/score.json; the exit status
+A variant's optional "gaudium" key names the binary it runs (default --gaudium), so two builds can be compared on the
+same inputs (e.g. main against a branch, same arguments). The first variant is the reference. The scores go to stdout as a Markdown table and to <out>/score.json; the exit status
 is 1 when a variant is outside the bars of variants.json (perplexity ratio, agreement, every needle found) or a process
 failed. --build-cache compiles every process's recipes without the card; --dry-run prints the commands.
 
@@ -270,7 +271,8 @@ class Suite:
     def engine(self, variant, extra):
         mode = "--build-cache" if self.a.build_cache else "--generate"
         args = [x.replace("{models}", self.a.models) for x in variant["args"]]
-        return [self.a.gaudium, mode] + self.common + args + extra + self.a.extra
+        # a variant may name its own binary: two builds of the engine compared on the same inputs
+        return [variant.get("gaudium", self.a.gaudium), mode] + self.common + args + extra + self.a.extra
 
     def long_needles(self, v, length, depths, reply, window):
         """One fresh prompt that fills `length` positions up to the reply reserve, with a passkey at every depth."""

@@ -1269,8 +1269,8 @@ fn print_usage() {
          \x20                       Commit the FP32 state through the final real row of each\n\
          \x20                       32- or 64-row prompt tile. Shorter tiles and speculative\n\
          \x20                       steps keep replay. The default is 0.\n\
-         \x20                       A routed server needs one DFlash2 Qwen4 Direct alias and\n\
-         \x20                       refuses batch and long-context Qwen4 Direct aliases.\n\
+         \x20                       On a routed server it applies to the one-lane aliases at\n\
+         \x20                       4096 positions with a drafter and changes no other alias.\n\
          \n\
          Gemma 4 environment variables:\n\
          \x20 GAUDIUM_G4_NORM       Layer RMS-norm node: row | tile | vendor (default: row; FP8 and\n\
@@ -1387,9 +1387,12 @@ fn print_usage() {
          \x20                       With reports, windowed and tpc-trains stream within credits.\n\
          \x20                       Rows selected by --profile-steps use the traced submission.\n\
          \x20 --mg-direct <H6>      Direct-SCAL for Muse-Glimmer-1.5-30B on Linux x86-64.\n\
-         \x20                       BF16 or FP8 dense weights (--precision fp8) on 1 to 64 lanes,\n\
-         \x20                       text batches at 512 to 8192 tokens in multiples of 512, or\n\
-         \x20                       images up to 1048576 tokens on one lane. Images are encoded on\n\
+         \x20                       BF16 or FP8 dense weights (--precision fp8) on 1 to 64 lanes.\n\
+         \x20                       One lane holds up to 1048576 tokens of text or images. Two or\n\
+         \x20                       more lanes hold text, a multiple of 512 tokens each; above\n\
+         \x20                       8192 their full-attention layers read keys in 16384-key\n\
+         \x20                       chunks, at most 64 chunks over all lanes (4 x 32768 or\n\
+         \x20                       2 x 131072). Images are encoded on\n\
          \x20                       the card (up to 8192 patches each), or on the host with\n\
          \x20                       --vision-host or --model-vision id=host. FP8 needs the table that\n\
          \x20                       --fp8-calibrate --mg-direct <H6> writes; embeddings,\n\
@@ -1434,6 +1437,7 @@ fn print_usage() {
          \x20                       --repeat-prompts <n> sets the request count (default: --lanes).\n\
          \x20                       Use --out-jsonl <file> to save results. For FP8 supply\n\
          \x20                       --precision fp8 and --fp8-act <file> from one-lane calibration.\n\
+         \x20                       --max-ctx is per lane, as for --mg-direct with --parallel.\n\
          \x20 --q3-direct-batch-worker and --q4-direct-batch-worker are internal socket entry points.\n\
          \x20 --q4-save-readout <new-file>  With --q4-direct-plan token, save private hidden\n\
          \x20                       rows, full logit digests and argmax IDs for --q4-v5-readout.\n\
@@ -1768,12 +1772,15 @@ fn print_usage() {
          \x20 --build-cache         Compile every recipe an engine load with these options uses\n\
          \x20                       into the recipe cache, print the exact HBM plan and exit,\n\
          \x20                       WITHOUT opening the card (runs beside a process that owns it).\n\
-         \x20                       Gemma 4: also the decode steps of every context bucket, the\n\
-         \x20                       text prefill tiles of every ladder width (a prompt's last tile\n\
-         \x20                       is padded to 8, 16, 32, ... rows) at every chunk count, and\n\
-         \x20                       what the given prompts and images launch (a last tile near the\n\
-         \x20                       context's end runs unpadded; image tiles and image sizes); it\n\
-         \x20                       plans the widest prefill tile\n\
+         \x20                       A prompt's last prefill tile is padded to a ladder width (8,\n\
+         \x20                       16, 32, 64, 128, 192, 256, 384, 512 ... rows; near the context's\n\
+         \x20                       end it splits into such pieces), and the build compiles every\n\
+         \x20                       width at every chunk count, so a text prompt of any length\n\
+         \x20                       compiles nothing on first use (Qwen3, dense Qwen3.5 / 3.8\n\
+         \x20                       hybrids, Qwen3.5 / 3.6 mixture-of-experts, Inkling 2, Gemma 4;\n\
+         \x20                       calibration loads run unpadded tails). Gemma 4: also the decode\n\
+         \x20                       steps of every context bucket and what the given images launch\n\
+         \x20                       (image tiles and image sizes); it plans the widest prefill tile\n\
          \x20 --build-cache-chunks <csv>  With --build-cache on a single-stream mixture-of-experts\n\
          \x20                       --generate load with --spec: compile the speculative step\n\
          \x20                       recipes of exactly these KV chunk counts (ceil(position /\n\
@@ -5750,7 +5757,7 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
         }
     }
     // Standalone Direct serving is K=0. A routed server checks each
-    // selected Qwen4 alias against its own drafter before loading.
+    // selected Qwen4 alias itself. The switch needs a Direct Qwen4 alias to act on.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if gaudium::engine::qwen4::direct::prefill_commit_env()?
         && (direct_h6.is_none() || direct_models.is_empty())

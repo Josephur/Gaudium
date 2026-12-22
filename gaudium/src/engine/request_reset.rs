@@ -31,7 +31,9 @@ use crate::verified as v;
 
 /// Rows past `prompt + generated` a request may have written: the widest verify block of a step
 /// that was already enqueued when the request stopped, the step before it, and the drafter's
-/// full-tile context pass over a short last prefill tile.
+/// full-tile context pass over a short last prefill tile. A last prefill tile padded to the width
+/// ladder also writes rows past the prompt; those hold finite values computed from the repeated
+/// last token, which decode overwrites before any read, so they need no reset.
 const HW_SLACK_ROWS: u64 = 512;
 
 /// Environment variable selecting the reset mode.

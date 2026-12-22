@@ -134,8 +134,10 @@ pub(super) fn tile_rows(left: u64, tile: u64) -> u64 {
 }
 
 /// The text prefill tile at row `pos` with `left` prompt rows to go, as the prefill runs it: the
-/// prompt rows it takes ([`tile_rows`]) and its width, the next ladder width
-/// (`prefill_shapes::padded_width`) when `pad` and the padding fits in the `max_ctx`-row context.
+/// prompt rows it takes and its width, by the rule every family shares
+/// (`prefill_shapes::ladder_tile`): [`tile_rows`] rows at the next ladder width when `pad` and the
+/// padding fits in the `max_ctx`-row context, the widest power of two of them when it does not
+/// (a tail at the context's end runs as a few such tiles), [`tile_rows`] unpadded without `pad`.
 /// It sees `left` only through `left.min(tile)`.
 ///
 /// The padded rows are computed and written past the prompt's end, and nothing reads them: the
@@ -143,9 +145,7 @@ pub(super) fn tile_rows(left: u64, tile: u64) -> u64 {
 /// read; a windowed layer's ring holds the window beside a whole tile ([`ring_keeps_window`]), so
 /// a padded row's slot never holds a row a later step reads; the head reads the last prompt row.
 pub(super) fn text_tile_at(pos: u64, left: u64, tile: u64, max_ctx: u64, pad: bool) -> (u64, u64) {
-    let rows = tile_rows(left, tile);
-    let room = if pad { max_ctx.saturating_sub(pos) } else { 0 };
-    (rows, crate::engine::prefill_shapes::padded_width(rows, tile, room))
+    crate::engine::prefill_shapes::ladder_tile(left, tile, max_ctx.saturating_sub(pos), pad)
 }
 
 /// Whether a windowed layer's ring of `ring` slots keeps every row of the `window` a step reads
