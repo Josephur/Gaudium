@@ -118,6 +118,9 @@ pub struct GraphBuilder {
     mme_rtr_cur: Option<TensorId>,
     /// Batched M-to-N control dependency groups lowered via one `synNodeDependencySet` each.
     dep_groups: Vec<(Vec<NodeId>, Vec<NodeId>)>,
+    /// First error a graph-building step recorded instead of panicking (see [`Self::fail`]).
+    /// A graph that carries one is never compiled, loaded from the cache or lowered.
+    build_error: Option<String>,
 }
 
 /// Measurement switch: graph-compiler settings for the graphs of this process.
@@ -173,6 +176,36 @@ impl GraphBuilder {
             mme_meta_sec: None,
             mme_rtr_cur: None,
             dep_groups: Vec::new(),
+            build_error: None,
+        }
+    }
+
+    /// Records that this graph cannot be built as asked. Builders that return a plain
+    /// `TensorId` call this instead of panicking: a lazily compiled graph runs in the middle of a
+    /// request, so the request gets an error instead of the process aborting. Keeps the first
+    /// error; [`Self::compile`], [`Self::load_cached`] and [`Self::checked_node_io_views`] return it.
+    pub fn fail(&mut self, msg: impl Into<String>) {
+        self.build_error.get_or_insert_with(|| msg.into());
+    }
+
+    /// The first error recorded with [`Self::fail`], if any.
+    pub fn build_error(&self) -> Option<&str> {
+        self.build_error.as_deref()
+    }
+
+    /// [`Self::node_io_views`] for a consumer that lowers the graph itself (Direct planners):
+    /// refuses a graph whose builder recorded an error.
+    pub fn checked_node_io_views(&self) -> Result<Vec<NodeIoView<'_>>, String> {
+        match &self.build_error {
+            Some(e) => Err(format!("{}: {e}", self.recipe_name)),
+            None => Ok(self.node_io_views()),
+        }
+    }
+
+    fn refuse_failed_build(&self) -> Result<(), SynapseError> {
+        match &self.build_error {
+            Some(e) => Err(SynapseError::InvalidArg(format!("{}: {e}", self.recipe_name))),
+            None => Ok(()),
         }
     }
 
@@ -632,6 +665,9 @@ impl GraphBuilder {
     /// order until the direct planner also implements that ordering contract.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(crate) fn direct_dependencies(&self) -> Result<&[(NodeId, NodeId)], String> {
+        if let Some(e) = &self.build_error {
+            return Err(format!("{}: {e}", self.recipe_name));
+        }
         if self.user_exec_group.is_some() || !self.node_exec_orders.is_empty() {
             return Err("direct planning does not support explicit execution groups".into());
         }
@@ -802,6 +838,7 @@ impl GraphBuilder {
         cache: &RecipeCache,
         driver_version: &str,
     ) -> Result<CompiledRecipe, SynapseError> {
+        self.refuse_failed_build()?;
         let fp = self.fingerprint(driver_version);
         if let Some(recipe) = self.load_cached_fp(&api, cache, &fp, true)? {
             return Ok(recipe);
@@ -1043,6 +1080,7 @@ impl GraphBuilder {
         driver_version: &str,
         hold: bool,
     ) -> Result<Option<CompiledRecipe>, SynapseError> {
+        self.refuse_failed_build()?;
         self.load_cached_fp(api, cache, &self.fingerprint(driver_version), hold)
     }
 
@@ -1611,6 +1649,21 @@ impl Drop for CompiledRecipe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_graph_whose_builder_failed_is_refused_with_the_first_error() {
+        let mut g = GraphBuilder::new("broken");
+        assert!(g.build_error().is_none());
+        assert!(g.checked_node_io_views().is_ok());
+        g.fail("first");
+        g.fail("second");
+        assert_eq!(g.build_error(), Some("first"));
+        assert_eq!(g.checked_node_io_views().unwrap_err(), "broken: first");
+        match g.refuse_failed_build() {
+            Err(SynapseError::InvalidArg(e)) => assert_eq!(e, "broken: first"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
 
     #[test]
     fn graph_fingerprint_captures_every_knob_and_intermediate_bytes() {
