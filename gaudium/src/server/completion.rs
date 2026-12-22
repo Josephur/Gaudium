@@ -241,15 +241,20 @@ fn ids(a: &[JsonValue]) -> Result<Vec<u64>, String> {
 /// embedding (`rows`) and a token its tokenizer names (`names` entries), the verified
 /// `prompt_token_ok`.
 pub(super) fn prompt_ids(ids: &[u64], rows: u64, names: u64) -> Result<Vec<i32>, String> {
+    vocab_ids(ids, rows, names, "prompt token")
+}
+
+/// [`prompt_ids`] for ids of any use (`what` names them in the error), such as `/detokenize`'s.
+pub(super) fn vocab_ids(ids: &[u64], rows: u64, names: u64, what: &str) -> Result<Vec<i32>, String> {
     ids.iter()
         .map(|&id| {
             if !prompt_token_ok(id, rows, names) {
                 return Err(format!(
-                    "prompt token id {id} is outside the model's vocabulary (0..{})",
+                    "{what} id {id} is outside the model's vocabulary (0..{})",
                     rows.min(names)
                 ));
             }
-            i32::try_from(id).map_err(|_| format!("prompt token id {id} does not fit a token id"))
+            i32::try_from(id).map_err(|_| format!("{what} id {id} does not fit a token id"))
         })
         .collect()
 }

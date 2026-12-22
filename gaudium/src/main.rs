@@ -3098,7 +3098,11 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
 
     // the model's text resources: a checkpoint directory or a GGUF file
     let text = gaudium::model_text::ModelText::open(&model_dir)?;
-    let tok = std::sync::Arc::new(text.tokenizer()?);
+    // with the model's description, a tokenizer naming ids past its embedding rows is refused
+    let tok = std::sync::Arc::new(match text.spec() {
+        Ok(spec) => text.tokenizer_for(&spec)?,
+        Err(_) => text.tokenizer()?,
+    });
     let is_inkling2 = text
         .spec()
         .is_ok_and(|s| s.family == gaudium::model_spec::ModelFamily::Inkling2);
@@ -5946,7 +5950,7 @@ fn run_embed(args: &[String]) -> Result<(), String> {
 
     let text = gaudium::model_text::ModelText::open(&model_dir)?;
     let spec = text.spec()?;
-    let tok = text.tokenizer()?;
+    let tok = text.tokenizer_for(&spec)?;
     let mut cfg = Qwen3Config::new(model_dir.clone(), kernels_dir);
     cfg.max_ctx = max_ctx;
     cfg.cache_dir = cache_dir;
