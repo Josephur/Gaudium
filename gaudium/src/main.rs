@@ -872,6 +872,12 @@ fn print_usage() {
          \x20                       includeSubDomains, no preload. On --port 80 the default is 0\n\
          \x20                       and a nonzero value is refused (browsers would send http://\n\
          \x20                       links to port 443)\n\
+         \x20 --http-max-header-kb <KiB>  Bytes the request line and headers of one request may\n\
+         \x20                       take (default: 64). A request past it is answered 431\n\
+         \x20                       before the API key is checked; also bounds a chunk-size line\n\
+         \x20 --http-max-headers <N>  Header lines one request may carry (default: 100); past\n\
+         \x20                       it the answer is 431. A folded header line (one starting\n\
+         \x20                       with a space or tab) is always a 400\n\
          \x20 --mcp-proxy           Offer the MCP proxy (/cors-proxy) to the Web UI: the server\n\
          \x20                       makes the requests to an MCP server instead of the browser (for\n\
          \x20                       servers without CORS headers, servers only this machine\n\
@@ -4855,6 +4861,7 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
     let mut tls_key: Option<PathBuf> = None;
     let mut tls_http = gaudium::core::listener::PlainHttpMode::LsHttpRedirect;
     let mut hsts_max_age: Option<u64> = None;
+    let mut http_head = gaudium::server::HeadLimits::default();
     let mut per_model: Vec<(String, ModelRunOptions)> = Vec::new();
     let mut draft_k: Vec<u64> = Vec::new();
     let mut build_cache = false;
@@ -5450,6 +5457,23 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
                         })?,
                 );
             }
+            "--http-max-header-kb" => {
+                let s = next_val(&mut i, "--http-max-header-kb")?;
+                http_head.bytes = s
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| (1..=1024).contains(n))
+                    .ok_or_else(|| format!("invalid --http-max-header-kb '{s}' (1 to 1024 KiB)"))?
+                    * 1024;
+            }
+            "--http-max-headers" => {
+                let s = next_val(&mut i, "--http-max-headers")?;
+                http_head.lines = s
+                    .parse()
+                    .ok()
+                    .filter(|n| (1..=10_000).contains(n))
+                    .ok_or_else(|| format!("invalid --http-max-headers '{s}' (1 to 10000)"))?;
+            }
             "--mcp-proxy" => mcp_proxy.enabled = true,
             "--mcp-proxy-allow" => mcp_proxy
                 .allow
@@ -5744,6 +5768,7 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
         tls_key,
         tls_http,
         hsts_max_age,
+        http_head,
         ple_tier,
         cache_ram_bytes,
         parallel,

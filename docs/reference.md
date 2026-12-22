@@ -867,6 +867,12 @@ Serve options:
                         includeSubDomains, no preload. On --port 80 the default is 0
                         and a nonzero value is refused (browsers would send http://
                         links to port 443)
+  --http-max-header-kb <KiB>  Bytes the request line and headers of one request may
+                        take (default: 64). A request past it is answered 431
+                        before the API key is checked; also bounds a chunk-size line
+  --http-max-headers <N>  Header lines one request may carry (default: 100); past
+                        it the answer is 431. A folded header line (one starting
+                        with a space or tab) is always a 400
   --mcp-proxy           Offer the MCP proxy (/cors-proxy) to the Web UI: the server
                         makes the requests to an MCP server instead of the browser (for
                         servers without CORS headers, servers only this machine
