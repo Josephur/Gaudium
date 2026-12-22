@@ -1097,17 +1097,19 @@ pub struct BuildRequest<'a> {
 
 /// Engines that read every emitted token's logits row out for per-token log-probabilities
 /// (`GenParams::logprobs`): the Qwen3 / Qwen3.5 / Qwen3.8 engine (single-stream and in lanes)
-/// and Qwen4-MoE (single-stream and in lanes), batched Muse Glimmer, and single-stream Gemma 4
-/// and Inkling 2 (whose logprob requests run the plain `K = 0` loop, synchronised on every row).
+/// and Qwen4-MoE (single-stream and in lanes), batched Muse Glimmer, and Gemma 4 and Inkling 2
+/// (single-stream and in lanes), whose logprob requests run `K = 0` steps: the plain loop,
+/// synchronised on every row, or a lane's batched `K = 0` step, whose rows are kept.
 pub fn has_logprob_readout(family: ModelFamily, lanes: usize) -> bool {
     match family {
         ModelFamily::Qwen3
         | ModelFamily::Qwen3Moe
         | ModelFamily::Qwen35Dense
         | ModelFamily::Qwen35Moe
-        | ModelFamily::Qwen4Moe => true,
+        | ModelFamily::Qwen4Moe
+        | ModelFamily::Gemma4
+        | ModelFamily::Inkling2 => true,
         ModelFamily::MuseGlimmer => lanes > 1,
-        ModelFamily::Gemma4 | ModelFamily::Inkling2 => lanes <= 1,
         ModelFamily::Gemma4Assistant => false,
     }
 }
@@ -1425,8 +1427,7 @@ mod tests {
         for fam in [ModelFamily::Gemma4, ModelFamily::Inkling2] {
             for lanes in [1, 3] {
                 assert!(!applies_penalties(fam, lanes), "{fam:?} lanes={lanes}");
-                // single-stream only: the lanes engines have no readout yet
-                assert_eq!(has_logprob_readout(fam, lanes), lanes == 1, "{fam:?} lanes={lanes}");
+                assert!(has_logprob_readout(fam, lanes), "{fam:?} lanes={lanes}");
             }
         }
     }

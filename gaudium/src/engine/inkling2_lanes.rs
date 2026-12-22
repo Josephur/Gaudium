@@ -752,7 +752,10 @@ fn append_ik_head_batched(
     sampled: bool,
 ) -> TensorId {
     let total_rows: u64 = ts.iter().copied().sum();
-    let logits = ik_linear_as(gb, h_final, "W_head", d.hid, d.vocab_pad, total_rows, "logits", false);
+    // a batched `K = 0` step keeps its raw rows: a slot that asks for logprobs reads its own
+    // (`k0_logprob`); a verify's rows stay intermediates
+    let kept = ts.iter().all(|&t| t == 1);
+    let logits = ik_linear_as(gb, h_final, "W_head", d.hid, d.vocab_pad, total_rows, "logits", kept);
     if !sampled {
         let tokens = gb.add_persistent_tensor("tokens", SynDataType::Int32, &[1, total_rows]);
         gb.add_node(
@@ -1545,6 +1548,13 @@ impl IkLanePlan {
             }
             let bytes = checked_tensor_bytes(&name, dt.byte_size(), &dims)?;
             let e = batched_shared_acts.entry(name).or_insert(0);
+            *e = (*e).max(bytes);
+        }
+        // the batched `K = 0` steps' kept logits rows (`append_ik_head_batched`), which a verify
+        // step of several rows per slot does not have
+        if step_rows != 1 {
+            let bytes = checked_tensor_bytes("logits", 2, &[d.vocab_pad, lanes as u64])?;
+            let e = batched_shared_acts.entry("logits".to_string()).or_insert(0);
             *e = (*e).max(bytes);
         }
         // step taps: the slot buffers of the batched step's tapped tensors (the output rows the
@@ -2384,6 +2394,10 @@ fn start_lane(eng: &mut Inkling2Engine, lane: usize, job: LaneJob) -> Result<Opt
             run.observe_cancel();
             if run.budget.remaining() > 0 && !run.stopped_by_cancel {
                 eng.live.lane_first(run.ttft_ms);
+                if let Err(e) = eng.push_logprob(eng.pf_scratch["logits"], &run.params, first_tok) {
+                    fail_lane_start(eng, live_alone(eng), exclusive, e, &mut run.out, run.breaker.as_deref())?;
+                    return Ok(None);
+                }
                 run.emit(first_tok);
             }
             if let Err(e) = eng.reuse_prompt_in() {
@@ -2562,6 +2576,20 @@ fn mark_lane_launch(eng: &Inkling2Engine, key: &BatchedStepKey, block_chunks: Op
     });
 }
 
+/// Logprobs: slot `slot` of the `b`-slot batched `K = 0` step just synchronised gave `tok` to
+/// `run`; its raw row is soft-capped as the host sampler caps it (nothing is read when the
+/// request does not ask).
+fn k0_logprob(eng: &mut Inkling2Engine, run: &Run, slot: usize, b: usize, tok: i32) -> Result<(), String> {
+    let Some(tap) = run.params.logprobs.as_ref() else {
+        return Ok(());
+    };
+    let base = eng.lanes.as_ref().expect("lanes").shared_acts.get("logits").map(|&(a, _)| a);
+    let base = base.ok_or("batched step: the lanes have no kept logits rows")?;
+    let sp = eng.dev_sample_params(&run.params);
+    let (stride, width, cap) = (eng.dims.vocab_pad, eng.dims.vocab_out, eng.dims.logit_softcap);
+    graph_shared::push_lane_logprob(&eng.dev, &mut eng.stage_io, Some(tap), base, (slot as u64, b as u64), (stride, width), cap, &sp, tok)
+}
+
 fn step_k0_group(
     eng: &mut Inkling2Engine,
     runs: &mut [Option<Run>],
@@ -2638,7 +2666,7 @@ fn step_k0_group(
     // step taps (only with a NIC-core feature on: without, no report is built)
     let tapped = eng.insight.is_some();
     let mut tap_slots = Vec::with_capacity(if tapped { b } else { 0 });
-    for (&lane, tok) in group.iter().zip(got) {
+    for (slot, (&lane, tok)) in group.iter().zip(got).enumerate() {
         let run = runs[lane].as_mut().expect("decoding lane");
         // step taps: the lane's row read its last token at its cursor and gave `tok` (a readout
         // only when the lane hands `tok` over)
@@ -2647,6 +2675,7 @@ fn step_k0_group(
         run.steps += 1;
         run.observe_cancel();
         if !run.done() {
+            k0_logprob(eng, run, slot, b, tok)?;
             run.emit(tok);
         }
         if tapped {
@@ -3264,9 +3293,10 @@ fn serve_loop(
             if eng.draft.is_some() && eng.mtp.is_some() {
                 let (spec_g, tail_g): (Vec<usize>, Vec<usize>) = group.into_iter().partition(|&l| {
                     let run = runs[l].as_ref().expect("run");
+                    // a slot asking for logprobs runs batched `K = 0` steps, whose rows are kept
                     lane_uses_mtp(
                         true,
-                        run.params.non_speculative,
+                        run.params.non_speculative || run.params.logprobs.is_some(),
                         run.params.force_tokens.is_some(),
                         run.cursor,
                         eng.spec_rows,
@@ -3398,6 +3428,9 @@ mod tests {
                     assert!(!names.contains("A0_qx"));
                     assert!(!names.contains("A0_attn"));
                     assert!(!names.contains("A0_mo"));
+                    // the raw rows a slot asking for logprobs reads: one padded row per slot
+                    let logits = specs.iter().find(|t| t.0 == "logits").expect("kept logits rows");
+                    assert_eq!(logits.2, vec![d.vocab_pad, b as u64]);
 
                     let kept: std::collections::BTreeSet<String> =
                         gb.kept_names().into_iter().collect();
@@ -3506,6 +3539,8 @@ mod tests {
         for expected in ["A3_out", "A21_out", "A39_out", "h_final"] {
             assert!(v_names.contains(expected), "missing verify tap {expected}");
         }
+        // a verify's rows stay intermediates (only a `K = 0` step keeps them, for logprobs)
+        assert!(!v_names.contains("logits"));
 
         // Batched MTP context writes per-slot mts_L* (kept) and mt_c3.
         let ctx_gb = try_build_batched_mtp_ctx_graph(&g, &[4, 4], &[]).unwrap();
