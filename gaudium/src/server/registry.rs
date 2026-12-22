@@ -9,6 +9,8 @@ use std::{
 };
 
 static TRIAL: AtomicBool = AtomicBool::new(false);
+/// This server read the registry at start, so an edit takes effect after its restart.
+static RESTORED: AtomicBool = AtomicBool::new(false);
 static EDIT: Mutex<()> = Mutex::new(());
 
 fn root() -> Option<PathBuf> {
@@ -33,7 +35,18 @@ fn trusted_peer(peer: std::net::Ipv4Addr, rules: &str) -> bool {
         })
 }
 
+/// A request that a proxy or tunnel passed on: its TCP peer is the proxy, not the client.
+pub(super) fn forwarded(headers: &HashMap<String, String>) -> bool {
+    ["forwarded", "x-forwarded-for", "x-real-ip", "cf-connecting-ip", "via"]
+        .iter()
+        .any(|h| headers.contains_key(*h))
+}
+
+// TODO(rusty-bends-overhaul): a forwarded request is never trusted by its peer address.
 pub(super) fn trusted_browser(req: &HttpRequest, conn: &Conn) -> bool {
+    if forwarded(&req.headers) {
+        return false;
+    }
     let Some(std::net::IpAddr::V4(peer)) = conn.peer else {
         return false;
     };
@@ -185,38 +198,90 @@ fn active(base: &Path) -> Result<String, String> {
     }
 }
 
+/// Replace `name` in the registry with `text`, private to the server's user. A power cut leaves
+/// the old file or the new one, never a part.
+pub(super) fn publish(base: &Path, name: &str, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let editing = base.join("editing");
+    let mut open = fs::OpenOptions::new();
+    open.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+    let mut file = open.open(&editing)?;
+    #[cfg(unix)]
+    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    rename(base, "editing", name)
+}
+
+fn rename(base: &Path, from: &str, to: &str) -> std::io::Result<()> {
+    fs::rename(base.join(from), base.join(to))?;
+    #[cfg(unix)]
+    fs::File::open(base)?.sync_all()?;
+    Ok(())
+}
+
 pub(super) fn restore(cfg: &mut ServerConfig) -> Result<(), String> {
     let Some(base) = root() else { return Ok(()) };
-    let pending = base.join("pending");
-    let lines = if pending.exists() {
-        fs::rename(pending, base.join("trial")).map_err(|e| e.to_string())?;
-        TRIAL.store(true, Ordering::Release);
+    TRIAL.store(restore_from(cfg, &base)?, Ordering::Release);
+    RESTORED.store(true, Ordering::Release);
+    Ok(())
+}
+
+/// Applies the registry to `cfg`; `true` when it is a trial that [`commit`] must confirm.
+// TODO(rusty-bends-overhaul): `pending` is tried once (it becomes `trial` before it is read),
+// and only a new entry can fail a start: an accepted one that no longer loads is skipped.
+pub(super) fn restore_from(cfg: &mut ServerConfig, base: &Path) -> Result<bool, String> {
+    let accepted = active(base)?;
+    let trial = base.join("pending").exists();
+    let lines = if trial {
+        rename(base, "pending", "trial").map_err(|e| e.to_string())?;
         fs::read_to_string(base.join("trial")).map_err(|e| e.to_string())?
     } else {
-        active(&base)?
+        accepted.clone()
     };
     for line in lines.lines() {
-        let v = json::parse_json(line).map_err(|_| "Invalid server registry")?;
-        if v.get("head").is_some() {
-            let o = cfg
-                .dfusion
-                .as_mut()
-                .ok_or("DFusion storage is not configured")?;
-            o.model = Some(label(field(&v, "id"))?.to_string());
-            let name = label(field(&v, "head"))?;
-            o.file = o.file.with_file_name(name);
-            o.modes = crate::dfusion::Modes::parse("paused")?;
-        } else {
-            add(cfg, &base, &v)?;
+        // a refused entry may have changed the configuration before it was refused
+        let mut next = cfg.clone();
+        match apply(&mut next, base, line) {
+            Ok(()) => *cfg = next,
+            Err(e) if !trial || accepted.lines().any(|l| l == line) => {
+                eprintln!("[server] WARNING: skipped a model registry entry: {e} ({line})");
+            }
+            Err(e) => return Err(format!("model registry: {e}")),
         }
     }
+    Ok(trial)
+}
+
+fn apply(cfg: &mut ServerConfig, base: &Path, line: &str) -> Result<(), String> {
+    let v = json::parse_json(line).map_err(|_| "Invalid server registry")?;
+    if v.get("head").is_none() {
+        return add(cfg, base, &v).map(|_| ());
+    }
+    let id = label(field(&v, "id"))?;
+    let id = cfg
+        .models
+        .iter()
+        .find(|m| m.id.eq_ignore_ascii_case(id))
+        .map(|m| m.id.clone())
+        .ok_or("The model of this DFusion head is not served.")?;
+    let o = cfg
+        .dfusion
+        .as_mut()
+        .ok_or("DFusion storage is not configured")?;
+    let name = label(field(&v, "head"))?;
+    o.model = Some(id);
+    o.file = o.file.with_file_name(name);
+    o.modes = crate::dfusion::Modes::parse("paused")?;
     Ok(())
 }
 
 pub(super) fn commit() -> Result<(), String> {
     if TRIAL.swap(false, Ordering::AcqRel) {
         let dir = root().ok_or("Missing registry")?;
-        fs::rename(dir.join("trial"), dir.join("active")).map_err(|e| e.to_string())?;
+        rename(&dir, "trial", "active").map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -281,7 +346,7 @@ pub(super) fn handle(
     action: &str,
     v: &JsonValue,
 ) {
-    let Some(base) = root() else {
+    let Some(base) = root().filter(|_| RESTORED.load(Ordering::Acquire)) else {
         return write_error(
             stream,
             403,
@@ -379,8 +444,7 @@ pub(super) fn handle(
         {
             return Err("Wait for generation or switching to finish.".into());
         }
-        fs::write(base.join("editing"), format!("{lines}{record}\n")).map_err(|e| e.to_string())?;
-        fs::rename(base.join("editing"), base.join("pending")).map_err(|e| e.to_string())?;
+        publish(&base, "pending", &format!("{lines}{record}\n")).map_err(|e| e.to_string())?;
         Ok(None)
     })();
     match result {
@@ -400,4 +464,23 @@ fn names_and_roots_are_bounded() {
         assert!(label(bad).is_err());
     }
     assert!(location(Path::new("."), "relative").is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_checkpoint_stays_inside_its_root_after_links_are_followed() {
+    let base = std::env::temp_dir().join(format!("gaudium-registry-roots-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let (inside, outside) = (base.join("models/a"), base.join("private"));
+    fs::create_dir_all(&inside).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, base.join("models/link")).unwrap();
+    let models = base.join("models");
+    fs::write(base.join("roots"), models.to_str().unwrap()).unwrap();
+    let at = |p: &Path| location(&base, p.to_str().unwrap());
+    assert!(at(&inside).is_ok());
+    for bad in [models.clone(), models.join("link"), models.join("../private"), outside] {
+        assert!(at(&bad).is_err(), "{bad:?}");
+    }
+    fs::remove_dir_all(&base).unwrap();
 }

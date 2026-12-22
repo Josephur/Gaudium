@@ -17,6 +17,8 @@ mod completion_http_tests;
 /// The `/v1/embeddings` and `/embeddings` endpoints over real sockets.
 #[path = "embed_http_tests.rs"]
 mod embed_http_tests;
+#[path = "registry_tests.rs"]
+mod registry_tests;
 
 /// The per-step launch feed of every reply, on this file's harness (#315).
 #[path = "launch_feed_tests.rs"]
