@@ -655,10 +655,13 @@ a { color: var(--link); }
 .setup nav { gap:clamp(12px,3vw,24px); border-bottom:1px solid var(--line); }
 .setup nav button { background:transparent; border:0; cursor:pointer; padding:9px 0; font-weight:500; color:var(--fg2); border-bottom:2px solid transparent; }
 .setup nav [aria-pressed=true] { color:var(--link); border-color:currentColor; }
-.setup .setup-check { min-height:34px; font-size:var(--t-m); }
+.setup .setup-check { min-height:34px; font-size:var(--t-m); flex-wrap:wrap; }
+.setup .setup-check input { flex:none; }
 .setup-check small { margin-left:auto; text-align:right; }
 .setup-load { border-top:1px solid var(--line); padding-top:14px; justify-content:space-between; flex-wrap:wrap; overflow-wrap:anywhere; }
 .setup-load small { margin-top:4px; }
+.setup-wait { display:flex; align-items:center; justify-content:space-between; gap:12px; }
+.setup-wait .btn { flex:none; }
 .engine-details summary { cursor:pointer; color:var(--fg2); font-size:var(--t-m); }
 .engine-details[open] summary { margin-bottom:12px; }
 .dialog:has(.setup) .dlg-body { grid-template-columns:minmax(0,1fr); }

@@ -1,10 +1,9 @@
 import { html } from './h.js';
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { engineAction, getEngine, getDFusion, setDFusion, manage } from '../lib/api.js';
-import { choose, profiles } from '../lib/setup.js';
+import { choose, features, profiles, whenFree } from '../lib/setup.js';
 import { DFusionPanel } from './dfusion.js';
 
-const taps = [[1, 'Context radar'], [2, 'Observatory'], [4, 'Mind reader']];
 const unique = values => [...new Set(values)];
 
 const modeEnabled = info => !!info?.state && info.state.modes !== 'disabled';
@@ -66,6 +65,9 @@ export function ModelSetup({ engine, guard, onEngine }) {
   const [masks, setMasks] = useState({});
   const [edit, setEdit] = useState(null);
   const [pending, setPending] = useState('');
+  const [waiting, setWaiting] = useState(false);
+  const stop = useRef(false);
+  useEffect(() => () => { stop.current = true; }, []);
   const [adding, add] = useState(null);
   const [folders, setFolders] = useState(null);
   const access = !!folders;
@@ -100,7 +102,8 @@ export function ModelSetup({ engine, guard, onEngine }) {
   const row = rows.find(r => r.id === (id || engine.switching_to || engine.resident)) || rows[0];
   const family = rows.filter(r => r.name === row.name);
   const disabled = (masks[row.id] ?? row.disabled ?? 0) & row.taps;
-  const count = taps.filter(([bit]) => row.taps & ~disabled & bit).length;
+  const offered = features(row, disabled, catalog?.spareNic);
+  const count = offered.filter(f => f.on).length;
   const busy = pending || engine.switching_to || ['loading', 'queued', 'stopping'].includes(engine.state);
   const supported = catalog?.storage && !row.embedding && (row.direct || row.fusion || ['DFlash2','DSpine'].includes(row.draft));
   useEffect(() => {
@@ -129,7 +132,8 @@ export function ModelSetup({ engine, guard, onEngine }) {
   const toggle = checked => update({ enabled:checked, mode:checked ? 'paused' : 'disabled',
     head: checked ? (head || list?.heads?.[0]?.name || '') : current?.name || '' });
   const dirty = !!adding || !!edit || !!(id && row.id !== engine.resident) || disabled !== (row.disabled || 0) || changeHead || !!changeMode || needHead;
-  guard.current = { pending, dirty };
+  // Closing the dialog ends a wait (the effect above); a load that has begun keeps it open.
+  guard.current = { pending: pending && !waiting, dirty };
   if (!catalog) return html`<div class="notice">${error || 'Reading model settings…'}</div>`;
   const begin = (path='', draft='') => {
     setError(''); setEdit(null);
@@ -153,7 +157,10 @@ export function ModelSetup({ engine, guard, onEngine }) {
         add(null); select(target); reload();
       }
       setPending('Loading ' + target + '…');
-      const result = await engineAction('load', target, registration ? 0 : disabled);
+      stop.current = false;
+      const result = await whenFree(() => engineAction('load', target, registration ? 0 : disabled),
+        { waiting:setWaiting, stopped:() => stop.current });
+      setWaiting(false);
       if (result.status) onEngine(result.status);
       if (!registration && changeMode) {
         const status = await getDFusion();
@@ -162,9 +169,11 @@ export function ModelSetup({ engine, guard, onEngine }) {
       }
       stage({}); setMasks({}); select(target); reload();
     } catch (e) { setError(e.message); }
-    finally { setPending(''); }
+    finally { setPending(''); setWaiting(false); }
   };
-  const notices = html`${error && html`<small role="alert">${error}</small>`}${pending && html`<strong role="status">${pending}</strong>`}`;
+  const notices = html`${error && html`<small role="alert">${error}</small>`}${pending && !waiting && html`<strong role="status">${pending}</strong>`}
+    ${waiting && html`<div class="setup-wait"><strong role="status">Another request is using the engine. Your settings load as soon as it finishes.</strong>
+      <button class="btn" onClick=${() => { stop.current = true; }}>Stop waiting</button></div>`}`;
   if (adding) return html`<section class="setup">${notices}<${Registration} initial=${adding} folders=${folders || []}
     pending=${pending} cancel=${() => { add(null); setError(''); }} apply=${load} /></section>`;
   const pick = (key, value) => {
@@ -200,12 +209,12 @@ export function ModelSetup({ engine, guard, onEngine }) {
           <datalist id=${key + '-list'}>${paths.map(v => html`<option value=${v} />`)}</datalist>
           <button class="btn" disabled=${!paths.includes(edit.value.trim())} onClick=${() => change(edit.value.trim())}>Set</button>
           <button class="btn" onClick=${() => setEdit(null)}>Cancel</button>` : html`
-          <select id=${key} value=${row[key] || ''} disabled=${!!edit || !paths.length} title=${row[key] || 'Unavailable'}
+          <select id=${key} value=${row[key] || ''} disabled=${!!edit || !!pending || !paths.length} title=${row[key] || 'Unavailable'}
             onChange=${e => change(e.target.value)}>
             ${!row[key] && html`<option value="" disabled>None selected</option>`}
             ${paths.map(v => html`<option value=${v}>${v}</option>`)}
           </select>
-          <button class="btn" disabled=${!paths.length || !!edit} onClick=${() => setEdit({ key, value:row[key] || '' })}>Edit</button>`}
+          <button class="btn" disabled=${!paths.length || !!edit || !!pending} onClick=${() => setEdit({ key, value:row[key] || '' })}>Edit</button>`}
       </div>
       ${editing && !paths.includes(edit.value.trim()) && html`<small role="alert">Unknown path. <button class="btn" disabled=${!access} onClick=${() => key==='path' ? begin(edit.value.trim()) : begin(row.path,edit.value.trim())}>Add as a new model</button></small>`}
     </div>`;
@@ -219,7 +228,7 @@ export function ModelSetup({ engine, guard, onEngine }) {
       ${field('Quantization', 'quant', ['BF16', 'FP8', 'Q8_0'])}
       ${field('Backend', 'backend', ['Direct', 'Wave'])}
     </div>
-    <nav aria-label="Model options">${['Drafter', 'NIC engines · ' + count, 'DFusion'].map((title, i) =>
+    <nav aria-label="Model options">${['Drafter', 'Features · ' + count, 'DFusion'].map((title, i) =>
       html`<button disabled=${!!edit || !!pending} aria-pressed=${tab === i} onClick=${() => { show(i); }}>${title}</button>`)}</nav>
     ${tab === 0 && html`<div class="setup-fields">
       <div class="setup-draft">
@@ -232,12 +241,13 @@ export function ModelSetup({ engine, guard, onEngine }) {
       ${pathField('Drafter path', 'draftPath')}
 
     </div>`}
-    ${tab === 1 && html`<div class="setup-fields">${taps.map(([bit, label]) => html`
-      <label class="setup-check"><input type="checkbox" disabled=${!(row.taps & bit)}
-        checked=${!!(row.taps & bit & ~disabled)}
-        onChange=${() => setMasks({ ...masks, [row.id]: disabled ^ bit })} />${label}
-        ${!(row.taps & bit) && html`<small>Unavailable for this profile</small>`}</label>`)}
-      <small>Changing NIC engines reloads the model.</small></div>`}
+    ${tab === 1 && html`<div class="setup-fields">${offered.map(f => html`
+      <label class="setup-check"><input type="checkbox" disabled=${!f.available || !!pending} checked=${f.on}
+        onChange=${() => setMasks({ ...masks, [row.id]: disabled ^ f.bit })} />${f.label}
+        ${f.spareNic && html`<span class="badge">Needs a spare NIC engine</span>`}
+        ${!f.available && html`<small>Unavailable for this profile</small>`}</label>`)}
+      ${offered.some(f => f.spareNic) && html`<small>Marked features run on a network (NIC) engine that nothing else is using. A server that links several cards may have none to spare.</small>`}
+      <small>Changing features reloads the model.</small></div>`}
     ${tab === 2 && html`<div class="setup-fields">
       <label class="setup-fusion">Use DFusion<input type="checkbox" class="setup-switch" role="switch"
         disabled=${!access || !supported || !list?.heads || !!pending || (row.fusion && !info)}
@@ -272,6 +282,6 @@ export function ModelSetup({ engine, guard, onEngine }) {
       <small>${enabled ? (create ? draft.name || 'New draft' : displayDraft(head) || 'DFusion') + ' · Learning ' + (learn ? 'on' : 'off') :
         row.quant + ' · ' + (row.draft === 'None' ? 'No drafter' : row.draft) + ' · DFusion off'}</small></div>
       <button class="btn primary" disabled=${!!edit || !!busy || !engine.available || needHead || (changeHead && !list?.heads) || (create && !draft.name?.trim())}
-        onClick=${() => load()}>${busy ? changing ? 'Applying…' : 'Loading…' : changeHead ? 'Restart and load' : row.resident ? 'Apply changes' : 'Load ' + label + ' →'}</button></div>
+        onClick=${() => load()}>${busy ? waiting ? 'Waiting…' : changing ? 'Applying…' : 'Loading…' : changeHead ? 'Restart and load' : row.resident ? 'Apply changes' : 'Load ' + label + ' →'}</button></div>
   </section>`;
 }
