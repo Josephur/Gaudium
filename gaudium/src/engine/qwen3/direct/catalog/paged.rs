@@ -5,6 +5,7 @@ use super::*;
 
 /// The third dimension of a layer's whole K/V cache, pages × 4 heads, follows the served context:
 /// up to the 64 pages (262,144 positions) one chronological fold takes (`gaudium_attn_combine`).
+/// The fold slots of a paired 512-row tile's workspace follow it too.
 const KV: u32 = crate::engine::direct_abi::extent(64 * 4);
 /// The group cursor lines, one per 16,384-row group of the served context (up to 16).
 const GROUP_LINES: u32 = crate::engine::direct_abi::extent(16);
@@ -494,7 +495,7 @@ static FOLD: &[Entry] = &[
         params: &[512, 12],
         program: signature!("attn_combine_dyn_gaudi2.o",ATTN_COMBINE_DYN_PIN,
             space([3072,4,1,1,1],[128,4,1,1,1]),[512, 12],
-            Input(F32)=>[256,3072,256],Input(F32)=>[64,2,3072,256],Input(I32)=>[1],
+            Input(F32)=>[256,3072,KV],Input(F32)=>[64,2,3072,KV],Input(I32)=>[1],
             Output(F32)=>[256,3072,4]),
     },
     // The same fold of compact statistics (-DCSTAT build).
@@ -503,7 +504,7 @@ static FOLD: &[Entry] = &[
         params: &[512, 12],
         program: signature!("attn_combine_dync_gaudi2.o",ATTN_COMBINE_DYNC_PIN,
             space([3072,4,1,1,1],[128,4,1,1,1]),[512, 12],
-            Input(F32)=>[256,3072,256],Input(F32)=>[64,2,3072,256],Input(I32)=>[1],
+            Input(F32)=>[256,3072,KV],Input(F32)=>[64,2,3072,KV],Input(I32)=>[1],
             Output(F32)=>[256,3072,4]),
     },
 ];
@@ -518,7 +519,7 @@ macro_rules! fold_tail {
             params: &[512, 12, $limit],
             program: signature!("attn_combine_dynct_gaudi2.o",ATTN_COMBINE_DYNCT_PIN,
                 space([3072,4,1,1,1],[128,4,1,1,1]),[512, 12, $limit],
-                Input(F32)=>[256,3072,256],Input(F32)=>[64,2,3072,256],Input(I32)=>[1],
+                Input(F32)=>[256,3072,KV],Input(F32)=>[64,2,3072,KV],Input(I32)=>[1],
                 Output(F32)=>[256,3072,4]),
         }
     };
