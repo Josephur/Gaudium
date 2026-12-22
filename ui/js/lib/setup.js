@@ -43,3 +43,24 @@ export async function whenFree(attempt, { waiting, stopped, pause = ms => new Pr
     }
   }
 }
+
+// The server's context split (gaudium/src/server/ctx_budget.rs): the context is the model's total,
+// shared by its parallel slots. One slot keeps it all; several get an even share in whole K/V
+// chunks of 4,096 tokens. `error` is set when the total cannot give every slot one chunk.
+export const KV_CHUNK = 4096;
+export function slotContext(total, slots) {
+  const t = Math.floor(Number(total)), n = Math.max(1, Math.floor(Number(slots) || 1));
+  if (!(t > 0)) return { total: 0, slots: n, perSlot: 0, unused: 0, error: 'Enter a context length.' };
+  if (n === 1) return { total: t, slots: 1, perSlot: t, unused: 0, error: '' };
+  const perSlot = Math.floor(t / n / KV_CHUNK) * KV_CHUNK;
+  if (!perSlot) return { total: t, slots: n, perSlot: 0, unused: 0,
+    error: `The context is the total for all slots: ${n} slots need at least ${(n * KV_CHUNK).toLocaleString('en-US')} tokens.` };
+  return { total: t, slots: n, perSlot, unused: t - perSlot * n, error: '' };
+}
+
+// The Engine & Model line for a model's context: the per-request limit, and the budget it is a share of.
+export function contextLine(nCtx, budget) {
+  const f = n => Number(n).toLocaleString('en-US');
+  if (!budget || !(budget.slots > 1)) return `${f(nCtx)} tokens`;
+  return `${f(nCtx)} tokens per slot · ${budget.slots} slots sharing ${f(budget.total)}`;
+}

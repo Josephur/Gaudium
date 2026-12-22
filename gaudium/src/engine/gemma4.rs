@@ -5017,12 +5017,17 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn b31() -> ModelSpec {
+        ModelSpec::from_config_json(&b31_config()).unwrap()
+    }
+
+    /// The config.json of [`b31`].
+    pub(crate) fn b31_config() -> String {
         let tc = r#""hidden_size": 5376, "intermediate_size": 21504, "num_attention_heads": 32,
             "num_key_value_heads": 16, "num_global_key_value_heads": 4, "sliding_window": 1024,
             "attention_k_eq_v": true, "hidden_size_per_layer_input": 0,
             "vocab_size_per_layer_input": 262144, "num_kv_shared_layers": 0,
             "use_double_wide_mlp": false"#;
-        ModelSpec::from_config_json(&spec_json(tc, 60, 6)).unwrap()
+        spec_json(tc, 60, 6)
     }
 
     #[test]

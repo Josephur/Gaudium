@@ -472,7 +472,10 @@ fn print_usage() {
          \x20                       chat template, context limit and sampling defaults from its metadata\n\
          \x20 --kernels <dir>       Built TPC-C kernels & glue dir (or GAUDIUM_KERNELS)\n\
          \x20 --ui-dir <dir>        Gaudium Web UI bundle directory (or GAUDIUM_UI_DIR)\n\
-         \x20 --max-ctx <N>         Context capacity, multiple of 4096 (default: 4096)\n\
+         \x20 --max-ctx <N>         Context capacity, multiple of 4096 (default: 4096): the total\n\
+         \x20                       of a model's --parallel slots, each of which gets an equal\n\
+         \x20                       share in whole chunks of 4096 (--max-ctx 1048576 --parallel 4:\n\
+         \x20                       262144 per slot); an embedding model's input limit is not split\n\
          \x20 --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)\n\
          \x20 --no-cache            Disable on-disk compiled recipe cache\n\
          \x20 --cache-max-gb <N>    Trim the recipe cache to N GiB (decimals allowed) in the\n\
@@ -550,9 +553,11 @@ fn print_usage() {
          \x20                       arrival order; a request with images runs alone; one with\n\
          \x20                       sampling penalties, logit_bias, structured output or logprobs\n\
          \x20                       decodes in its lane at K = 0 alongside other K = 0 lanes.\n\
-         \x20                       Each lane holds the full\n\
-         \x20                       context (--max-ctx / --model-ctx): a load that cannot plan N\n\
-         \x20                       lanes of it is refused with the numbers. A request goes to the\n\
+         \x20                       The lanes share the\n\
+         \x20                       context (--max-ctx / --model-ctx is their total; each lane gets\n\
+         \x20                       an equal share in whole chunks of 4096, and a total below 4096\n\
+         \x20                       per lane is refused): a load that cannot plan N lanes of their\n\
+         \x20                       share is refused with the numbers. A request goes to the\n\
          \x20                       free lane where it takes over the most of its prompt for the\n\
          \x20                       least of another conversation's rows. Dense Qwen3 /\n\
          \x20                       Qwen3.5 / Qwen3.8 models and Qwen3.5-MoE (dense or routed,\n\
@@ -719,7 +724,8 @@ fn print_usage() {
          \x20                       request waits for them: run --serve --build-cache\n\
          \x20                       with the same options first. Several streams gain with K=0\n\
          \x20                       or MTP; with a DFlash2 drafter one lane serves as many tokens\n\
-         \x20 --model-ctx <id=N>    Context size for model <id> instead of --max-ctx. A context\n\
+         \x20 --model-ctx <id=N>    Context size for model <id> instead of --max-ctx: the total of\n\
+         \x20                       its --parallel slots, as for --max-ctx. A context\n\
          \x20                       that no load of the model can run refuses the start, with the\n\
          \x20                       numbers (a Qwen4-MoE model: one past what its block selection\n\
          \x20                       ranks, or whose memory plan for the served lanes, counted with\n\
