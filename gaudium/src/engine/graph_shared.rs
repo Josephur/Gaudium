@@ -403,6 +403,95 @@ pub(crate) fn push_synced_logprob(
     Ok(())
 }
 
+/// A lane request's own host pick (sampling penalties, `logit_bias`, a grammar): the shared
+/// picker with the request's ledger, and why it failed, if it did. A failed pick ends only its
+/// request (as a cancelled one stops), with that reason.
+pub(crate) struct LanePick {
+    picker: super::host_pick::Picker,
+    failed: Option<String>,
+}
+
+impl LanePick {
+    /// The pick of a request that needs one (`GenParams::host_picked`).
+    pub(crate) fn new(params: &crate::engine::GenParams, prompt_len: usize) -> Option<Self> {
+        params.host_picked().then(|| Self {
+            picker: super::host_pick::Picker::begin(params, prompt_len),
+            failed: None,
+        })
+    }
+
+    pub(crate) fn failed(&self) -> Option<&str> {
+        self.failed.as_deref()
+    }
+
+    /// Reads the `width`-wide row at `logits_hbm` of a synchronised launch and picks the token
+    /// after input position `pos` from it (soft-capped by `cap` first, as the host sampler caps
+    /// it), recording its log probabilities from the row as the card wrote it when the request
+    /// asks. `None`: the pick failed (a non-finite row, a grammar with no way on), and the
+    /// request ends with [`Self::failed`]; a device error is `Err`.
+    // TODO(rusty-bends-overhaul): each emitted token of a host-picked lane request is the pick of
+    // exactly one row, read at its own input position, and the ledger advances once per pick.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn take(
+        &mut self,
+        dev: &HpuDevice,
+        stage: &mut PinnedBuf,
+        params: &crate::engine::GenParams,
+        logits_hbm: u64,
+        width: u64,
+        cap: f32,
+        sp: &DevSampleParams,
+        pos: u64,
+    ) -> Result<Option<i32>, String> {
+        if self.failed.is_some() {
+            return Ok(None);
+        }
+        let bytes = width as usize * 2;
+        if bytes > stage.as_slice().len() {
+            return Err(format!(
+                "host pick: a {bytes}-byte row does not fit the {}-byte staging buffer",
+                stage.as_slice().len()
+            ));
+        }
+        dev.copy_d2h_pinned_sync(logits_hbm, stage, bytes)
+            .map_err(|e| format!("read the host pick's row D2H: {e}"))?;
+        Ok(self.pick_raw(&stage.as_slice()[..bytes], params, cap, sp, pos))
+    }
+
+    /// [`Self::take`] on a row already read (`raw`: little-endian BF16).
+    fn pick_raw(
+        &mut self,
+        raw: &[u8],
+        params: &crate::engine::GenParams,
+        cap: f32,
+        sp: &DevSampleParams,
+        pos: u64,
+    ) -> Option<i32> {
+        if self.failed.is_some() {
+            return None;
+        }
+        let mut row: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
+        let picked = if row.iter().any(|x| x & 0x7f80 == 0x7f80) {
+            Err("a non-finite logits row".to_string())
+        } else {
+            softcap_bf16(&mut row, cap);
+            self.picker.pick(params, &mut row, pos)
+        };
+        match picked {
+            Ok(tok) => {
+                if let Some(tap) = &params.logprobs {
+                    tap.push(capped_row_logprob(raw, cap, sp, tok, tap.top));
+                }
+                Some(tok)
+            }
+            Err(e) => {
+                self.failed = Some(format!("host pick: {e}"));
+                None
+            }
+        }
+    }
+}
+
 /// Device address of slot `slot`'s row in a batched step's kept logits (`batch` rows of `stride`
 /// BF16 values from `logits_base`), when the row's first `width` values lie inside it.
 pub(crate) fn lane_row_addr(logits_base: u64, slot: u64, batch: u64, stride: u64, width: u64) -> Result<u64, String> {
@@ -609,6 +698,42 @@ mod tests {
         assert!(lane_row_addr(0, 4, 4, 1024, 1000).is_err());
         assert!(lane_row_addr(0, 1, 4, 1000, 1001).is_err());
         assert!(lane_row_addr(u64::MAX - 10, 1, 4, 1000, 1000).is_err());
+    }
+
+    /// A lane request's host pick: the request's ban holds on the capped row, its logprob comes
+    /// from the row as the card wrote it, the ledger checks the row's position, and a failed
+    /// pick ends only that request (every later row is refused without a pick).
+    #[test]
+    fn a_lane_pick_bans_records_and_fails_only_its_request() {
+        use crate::sampler_penalty::{Bias, Penalties, TokenMask};
+        let params = crate::engine::GenParams {
+            penalties: Penalties {
+                bias: TokenMask::new(vec![(0, Bias::Ban)]),
+                ..Penalties::for_vocab(4)
+            },
+            logprobs: Some(crate::logprobs::LogprobTap::new(1)),
+            ..Default::default()
+        };
+        assert!(LanePick::new(&crate::engine::GenParams::default(), 3).is_none());
+        let mut pick = LanePick::new(&params, 3).unwrap();
+        let row = |vals: [f32; 4]| -> Vec<u8> {
+            vals.iter().flat_map(|&v| crate::fp8::f32_to_bf16_rne(v).to_le_bytes()).collect()
+        };
+        let sp = crate::engine::qwen3::samp_rt::dev_params(&params, 4);
+        let raw = row([9.0, 1.0, 5.0, 0.0]);
+        assert_eq!(pick.pick_raw(&raw, &params, 30.0, &sp, 2), Some(2));
+        let lp = params.logprobs.as_ref().unwrap().pop().unwrap();
+        assert_eq!((lp.token, lp.logprob), (2, capped_row_logprob(&raw, 30.0, &sp, 2, 1).logprob));
+        // the next row is the one after the emitted token: a row from anywhere else is refused
+        assert_eq!(pick.pick_raw(&raw, &params, 0.0, &sp, 7), None);
+        assert!(pick.failed().is_some_and(|e| e.contains("host pick")));
+        assert_eq!(pick.pick_raw(&raw, &params, 0.0, &sp, 3), None);
+        // a non-finite row fails the request
+        let mut pick = LanePick::new(&params, 3).unwrap();
+        let mut bad = raw.clone();
+        bad[2..4].copy_from_slice(&0x7f80u16.to_le_bytes());
+        assert_eq!(pick.pick_raw(&bad, &params, 0.0, &sp, 2), None);
+        assert!(pick.failed().is_some_and(|e| e.contains("non-finite")));
     }
 
     /// Logprobs of a soft-capped engine (Inkling 2) come from the capped row, the one the host

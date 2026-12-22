@@ -21,7 +21,7 @@ use crate::verified::{
     ikl_batch_routed_rows_ok, ikl_lane_bytes, ikl_lane_io_arena, ikl_lane_kv_arena,
     ikl_lane_ring_arena, ikl_lanes_fit, ikl_lanes_shortfall, ikl_lanes_total, ikr_plan_len,
     ln_lane_cursor_next, ln_lanes_fit, ln_spec_batched, mtp_ctx_chunks, mtp_ctx_seen, mtp_frnn_row,
-    pen_path_allowed, sampling_request_admitted, MtpW,
+    sampling_request_admitted, MtpW,
 };
 
 /// Slot tensor name prefix (`s0_`, `s1_`, ...).
@@ -2051,6 +2051,9 @@ pub(crate) struct Run {
     /// `--circuit-breaker`: the request's watcher (its loop detector and the NIC scan of the
     /// lane's rows; a lane's batched steps pick their tokens on the card).
     breaker: Option<Arc<crate::circuit_breaker::Breaker>>,
+    /// Penalties, `logit_bias`, a grammar: the request's own pick from its kept rows (it runs
+    /// batched `K = 0` steps).
+    pick: Option<graph_shared::LanePick>,
 }
 
 impl Run {
@@ -2263,14 +2266,6 @@ fn begin_lane(eng: &mut Inkling2Engine, lane: usize, job: LaneJob) -> Result<Opt
         out(done_event(Err("prompt must contain at least 1 token".into()), eng, exclusive));
         return Ok(None);
     }
-    if !pen_path_allowed(params.host_picked(), false) {
-        out(done_event(
-            Err("sampling penalties, logit_bias and structured output are not applied by the Inkling 2 engine yet".into()),
-            eng,
-            exclusive,
-        ));
-        return Ok(None);
-    }
     let sampled = params.temperature > 0.0;
     if !sampling_request_admitted(eng.samp_ready, sampled) {
         out(done_event(
@@ -2365,6 +2360,7 @@ fn begin_lane(eng: &mut Inkling2Engine, lane: usize, job: LaneJob) -> Result<Opt
         out(LaneOut::PromptCached(start as u64));
     }
     let st = eng.prefill_begin(prompt.len(), start);
+    let pick = graph_shared::LanePick::new(&params, prompt.len());
     let run = Run {
         id,
         params,
@@ -2394,6 +2390,7 @@ fn begin_lane(eng: &mut Inkling2Engine, lane: usize, job: LaneJob) -> Result<Opt
         used_mtp: false,
         lane_steps: crate::engine::LaneSteps::default(),
         breaker,
+        pick,
     };
     Ok(Some(Prefilling {
         run,
@@ -2457,11 +2454,24 @@ fn finish_prefill(
     run.observe_cancel();
     if run.budget.remaining() > 0 && !run.stopped_by_cancel {
         eng.live.lane_first(run.ttft_ms);
-        if let Err(e) = eng.push_logprob(eng.pf_scratch["logits"], &run.params, first_tok) {
-            fail_lane_start(eng, live_alone(eng), run.exclusive, e, &mut run.out, run.breaker.as_deref())?;
-            return Ok(None);
+        let logits = eng.pf_scratch["logits"];
+        let taken = match run.pick.as_mut() {
+            Some(pick) => {
+                let sp = eng.dev_sample_params(&run.params);
+                let (width, cap) = (eng.dims.vocab_out, eng.dims.logit_softcap);
+                pick.take(&eng.dev, &mut eng.stage_io, &run.params, logits, width, cap, &sp, run.prompt_len - 1)
+            }
+            None => eng.push_logprob(logits, &run.params, first_tok).map(|()| Some(first_tok)),
+        };
+        match taken {
+            Err(e) => {
+                fail_lane_start(eng, live_alone(eng), run.exclusive, e, &mut run.out, run.breaker.as_deref())?;
+                return Ok(None);
+            }
+            Ok(Some(tok)) => run.emit(tok),
+            // the request's pick failed: it ends with the reason (`end_lane`)
+            Ok(None) => run.stopped_by_cancel = true,
         }
-        run.emit(first_tok);
     }
     if let Err(e) = eng.reuse_prompt_in() {
         fail_lane_start(eng, live_alone(eng), run.exclusive, e, &mut run.out, run.breaker.as_deref())?;
@@ -2537,6 +2547,9 @@ fn end_lane(eng: &mut Inkling2Engine, lane: usize, mut run: Run) {
     // taps is recorded as the guard's fault event
     let failed = match (&run.breaker, tap_end) {
         (Some(b), _) if b.ended() => Some(b.why().unwrap_or_else(|| "circuit breaker".into())),
+        (_, Ok(())) if run.pick.as_ref().is_some_and(|p| p.failed().is_some()) => {
+            run.pick.as_ref().and_then(|p| p.failed()).map(str::to_string)
+        }
         (b, Err(e)) => {
             if let Some(b) = b {
                 b.fault(&e);
@@ -2693,6 +2706,27 @@ fn k0_logprob(eng: &mut Inkling2Engine, run: &Run, slot: usize, b: usize, tok: i
     graph_shared::push_lane_logprob(&eng.dev, &mut eng.stage_io, Some(tap), base, (slot as u64, b as u64), (stride, width), cap, &sp, tok)
 }
 
+/// Slot `slot` of the `b`-slot batched `K = 0` step just synchronised (input position `pos`)
+/// gave `tok` to `run`: the token the request takes. A request with its own pick takes that, from
+/// the slot's kept raw row soft-capped as the host sampler caps it (`None`: the pick failed, and
+/// the request stops); another takes `tok`, with its logprobs when it asks.
+fn k0_take(eng: &mut Inkling2Engine, run: &mut Run, slot: usize, b: usize, pos: u64, tok: i32) -> Result<Option<i32>, String> {
+    let Some(pick) = run.pick.as_mut() else {
+        k0_logprob(eng, run, slot, b, tok)?;
+        return Ok(Some(tok));
+    };
+    let base = eng.lanes.as_ref().expect("lanes").shared_acts.get("logits").map(|&(a, _)| a);
+    let base = base.ok_or("batched step: the lanes have no kept logits rows")?;
+    let sp = eng.dev_sample_params(&run.params);
+    let (stride, width, cap) = (eng.dims.vocab_pad, eng.dims.vocab_out, eng.dims.logit_softcap);
+    let addr = graph_shared::lane_row_addr(base, slot as u64, b as u64, stride, width)?;
+    let got = pick.take(&eng.dev, &mut eng.stage_io, &run.params, addr, width, cap, &sp, pos)?;
+    if got.is_none() {
+        run.stopped_by_cancel = true;
+    }
+    Ok(got)
+}
+
 fn step_k0_group(
     eng: &mut Inkling2Engine,
     runs: &mut [Option<Run>],
@@ -2769,17 +2803,20 @@ fn step_k0_group(
     // step taps (only with a NIC-core feature on: without, no report is built)
     let tapped = eng.insight.is_some();
     let mut tap_slots = Vec::with_capacity(if tapped { b } else { 0 });
-    for (slot, (&lane, tok)) in group.iter().zip(got).enumerate() {
+    for (slot, (&lane, mut tok)) in group.iter().zip(got).enumerate() {
         let run = runs[lane].as_mut().expect("decoding lane");
         // step taps: the lane's row read its last token at its cursor and gave `tok` (a readout
         // only when the lane hands `tok` over)
         let before = super::insight_rt::Handing { cursor: run.cursor, tok: run.cur_tok, had: run.generated.len() };
+        let pos = run.cursor;
         run.cursor = ln_lane_cursor_next(run.cursor, 1, 1);
         run.steps += 1;
         run.observe_cancel();
         if !run.done() {
-            k0_logprob(eng, run, slot, b, tok)?;
-            run.emit(tok);
+            if let Some(t) = k0_take(eng, run, slot, b, pos, tok)? {
+                tok = t;
+                run.emit(t);
+            }
         }
         if tapped {
             tap_slots.push(super::insight_rt::SlotStep { lane, trows: 1, out: before.out(run.generated.len(), &[tok]) });
@@ -3408,10 +3445,11 @@ fn serve_loop(
             if eng.draft.is_some() && eng.mtp.is_some() {
                 let (spec_g, tail_g): (Vec<usize>, Vec<usize>) = group.into_iter().partition(|&l| {
                     let run = runs[l].as_ref().expect("run");
-                    // a slot asking for logprobs runs batched `K = 0` steps, whose rows are kept
+                    // a slot asking for logprobs or picking its own tokens runs batched `K = 0`
+                    // steps, whose rows are kept
                     lane_uses_mtp(
                         true,
-                        run.params.non_speculative || run.params.logprobs.is_some(),
+                        run.params.non_speculative || run.params.logprobs.is_some() || run.pick.is_some(),
                         run.params.force_tokens.is_some(),
                         run.cursor,
                         eng.spec_rows,
@@ -4227,6 +4265,7 @@ mod tests {
             used_mtp: true,
             lane_steps: crate::engine::LaneSteps::default(),
             breaker: None,
+            pick: None,
         };
 
         // Case 1: Cancelled before emission -> 0 tokens emitted, stream empty, done=true.

@@ -973,10 +973,10 @@ pub fn lane_verify(opts: &step_opts::StepOpts, lanes: u64) -> step_opts::GdnVeri
 
 /// Whether the engine of `family`, served with `lanes` lanes, applies a request's sampling
 /// penalties, logit bias and structured output (`sampler_penalty` / `grammar`): the Qwen3 /
-/// Qwen3.5 / Qwen3.8 and Qwen4-MoE engines both single-stream and with lanes, via the host-picked
-/// `K = 0` path, plus Muse Glimmer one-lane (its request's own picker, drafter kept) and batched,
-/// and Gemma 4 and Inkling 2 served one request at a time (their plain loop, picked on the host).
-/// The server gates requests with `verified::pen_path_allowed` on this.
+/// Qwen3.5 / Qwen3.8, Qwen4-MoE, Gemma 4 and Inkling 2 engines both single-stream and with lanes,
+/// via the host-picked `K = 0` path (a lane's batched `K = 0` step keeps its rows), plus Muse
+/// Glimmer one-lane (its request's own picker, drafter kept) and batched. The server gates
+/// requests with `verified::pen_path_allowed` on this.
 pub fn applies_penalties(family: ModelFamily, lanes: usize) -> bool {
     match family {
         ModelFamily::Qwen3
@@ -984,8 +984,9 @@ pub fn applies_penalties(family: ModelFamily, lanes: usize) -> bool {
         | ModelFamily::Qwen35Dense
         | ModelFamily::Qwen35Moe
         | ModelFamily::Qwen4Moe
-        | ModelFamily::MuseGlimmer => true,
-        ModelFamily::Gemma4 | ModelFamily::Inkling2 => lanes <= 1,
+        | ModelFamily::MuseGlimmer
+        | ModelFamily::Gemma4
+        | ModelFamily::Inkling2 => true,
         ModelFamily::Gemma4Assistant => false,
     }
 }
@@ -1431,7 +1432,7 @@ mod tests {
         }
         for fam in [ModelFamily::Gemma4, ModelFamily::Inkling2] {
             for lanes in [1, 3] {
-                assert_eq!(applies_penalties(fam, lanes), lanes == 1, "{fam:?} lanes={lanes}");
+                assert!(applies_penalties(fam, lanes), "{fam:?} lanes={lanes}");
                 assert!(has_logprob_readout(fam, lanes), "{fam:?} lanes={lanes}");
             }
         }
