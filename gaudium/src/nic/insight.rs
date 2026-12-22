@@ -93,6 +93,14 @@ pub enum Item {
     Steer(SteerFrame),
 }
 
+/// The feature threads that report into a tap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Feature {
+    Radar = 0,
+    Probes = 1,
+    Steer = 2,
+}
+
 #[derive(Default)]
 struct Inner {
     queue: Mutex<VecDeque<Item>>,
@@ -101,7 +109,8 @@ struct Inner {
     /// Reports whose answer was not used: superseded by a later step, or computed from a buffer
     /// a later step may have been writing.
     superseded: AtomicU64,
-    stale: AtomicU64,
+    /// Stale reports, by the feature that dropped them ([`Feature`] order).
+    stale: [AtomicU64; 3],
     /// Reply tokens that came before the generation now running (a reply that was resumed).
     base: AtomicU64,
     /// Runs that were cut short, as (their base, the reply tokens kept of them): the rows a
@@ -222,17 +231,23 @@ impl InsightTap {
         self.inner.superseded.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn note_stale(&self) {
-        self.inner.stale.fetch_add(1, Ordering::Relaxed);
+    pub fn note_stale(&self, of: Feature) {
+        self.inner.stale[of as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Reports of feature `of` dropped as stale so far.
+    pub fn stale_of(&self, of: Feature) -> u64 {
+        self.inner.stale[of as usize].load(Ordering::Relaxed)
     }
 
     pub fn pending(&self) -> u64 {
         self.inner.pending.load(Ordering::Acquire)
     }
 
-    /// `(superseded, stale)` reports so far.
+    /// `(superseded, stale)` reports so far (stale: of every feature).
     pub fn unused(&self) -> (u64, u64) {
-        (self.inner.superseded.load(Ordering::Relaxed), self.inner.stale.load(Ordering::Relaxed))
+        let stale = self.inner.stale.iter().map(|a| a.load(Ordering::Relaxed)).sum();
+        (self.inner.superseded.load(Ordering::Relaxed), stale)
     }
 
     /// Waits until the feature threads have answered every report, at most `limit`. For the end
@@ -339,11 +354,13 @@ mod tests {
         let t2 = t.clone();
         let h = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(5));
-            t2.note_stale();
+            t2.note_stale(Feature::Probes);
             t2.done();
         });
         assert!(t.wait_idle(Duration::from_secs(2)));
         h.join().unwrap();
         assert_eq!(t.unused(), (0, 1));
+        // each feature's count is its own
+        assert_eq!((t.stale_of(Feature::Probes), t.stale_of(Feature::Radar)), (1, 0));
     }
 }

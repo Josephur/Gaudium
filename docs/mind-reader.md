@@ -233,7 +233,9 @@ same rows" scores an older file on the held-out rows of the calibration above it
   eight probes of the 27B) that is in the memory plan.
 - **Per step.** After a step is collected and its tokens are handed over, the engine sends the core the rows
   of the tokens it handed over (a step's accepted rows past the request's token limit, after its end-of-text
-  token or where the circuit breaker stopped it give no readout); the core turns each hidden state into fixed point and multiplies it with every probe's row. The engine never waits: the
+  token or where the circuit breaker stopped it give no readout, and so do the rows of one step past the
+  firmware's 32, which only a step that accepts more than 32 tokens has: the panel shows "no value yet" for
+  those tokens); the core turns each hidden state into fixed point and multiplies it with every probe's row. The engine never waits: the
   report is a channel send, and a step's values are dropped and counted when the launch that writes its
   buffer again had been made before the core finished reading (`docs/context-radar.md`, "Scores").
 - **Where it runs.** As the context radar (`docs/context-radar.md`, "Where it runs" and "Lanes"): every

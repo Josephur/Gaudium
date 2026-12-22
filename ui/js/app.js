@@ -50,6 +50,7 @@ const set = (p) => store.set(p);
 // ------------------------------------------------------------------------------------------------- conversations
 const cache = new Map();   // convId -> {conv, messages}: the open one and any that is streaming
 const saveTimers = new Map();
+let passagePicks = 0;   // minimap picks made: a passage reply is shown only for the latest
 function current() { const s = S(); return { conv: s.conv, messages: s.messages }; }
 function getConv(id) { if (id === S().conv.id) return current(); return cache.get(id); }
 function commit(conv, messages, { save = true, now = true } = {}) {
@@ -849,7 +850,7 @@ export function App() {
   const insightShown = (insightOn || weights || offered.unavailable.length > 0) && s.settings.insight !== false;
   const lastInsight = (k) => { for (let i = path.length - 1; i >= 0; i--) { const segs = path[i].segments || []; for (let j = segs.length - 1; j >= 0; j--) if (segs[j].insight && segs[j].insight[k]) return segs[j].insight[k]; } return null; };
   const radarNow = insightOn ? ((st && st.seg && st.seg.insight && st.seg.insight.radar) || lastInsight('radar')) : null;
-  const mindShown = insightOn ? mindView(st && st.seg && st.seg.insight && st.seg.insight.mind, lastInsight('mind'), offered.mind) : { mind: null, info: offered.mind };
+  const mindShown = insightOn ? mindView(st && st.seg && st.seg.insight && st.seg.insight.mind, lastInsight('mind'), offered.mind, !!st) : { mind: null, info: offered.mind };
   const steerShown = insightOn ? steerView(st && st.seg && st.seg.insight && st.seg.insight.steer, lastInsight('steer'), offered.steer) : { st: null, info: offered.steer };
   // a change of the live steering control (docs/steering.md): the server answers with the patch as it now stands
   const setWeights = async (name, strength) => {
@@ -873,12 +874,15 @@ export function App() {
   };
   const pickChunk = async (chunk) => {
     if (!radarNow) return;
+    // only the latest pick's reply is shown: an earlier one answering late must not put its text under this highlight
+    const seq = ++passagePicks;
+    const latest = () => seq === passagePicks;
     const r = chunkRange(chunk, radarNow.chunkTokens);
     set({ passage: { convId: s.conv.id, chunk, from: r.from, to: r.to, text: null } });
     // a minimap without a request number is one saved before the server sent it: its context cannot be told from another's
     if (radarNow.job == null) { set({ passage: { convId: s.conv.id, chunk, from: r.from, to: r.to, text: null, error: 'This minimap was saved without its request number: its text can no longer be looked up.' } }); return; }
-    try { const p = await api.getPassage(r.from, r.to, radarNow.job); set({ passage: { convId: s.conv.id, chunk, from: p.from, to: p.to, text: p.text } }); }
-    catch (e) { set({ passage: { convId: s.conv.id, chunk, from: r.from, to: r.to, text: null, error: e.status === 409 ? 'The server no longer holds this reply\'s context (another request has run since): its text can no longer be looked up.' : (e.message || 'The passage could not be read.') } }); }
+    try { const p = await api.getPassage(r.from, r.to, radarNow.job); if (latest()) set({ passage: { convId: s.conv.id, chunk, from: p.from, to: p.to, text: p.text } }); }
+    catch (e) { if (latest()) set({ passage: { convId: s.conv.id, chunk, from: r.from, to: r.to, text: null, error: e.status === 409 ? 'The server no longer holds this reply\'s context (another request has run since): its text can no longer be looked up.' : (e.message || 'The passage could not be read.') } }); }
   };
   const renderMsg = (m) => {
     const sib = siblings(s.messages, m.id);

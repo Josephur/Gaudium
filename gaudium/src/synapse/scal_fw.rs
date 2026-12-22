@@ -125,6 +125,16 @@ pub fn compose_cluster_patch(
 }
 
 /// Prepends `dir` ahead of any existing `;`-delimited `HABANA_SCAL_BIN_PATH`.
+///
+/// Limits, while the runtime's own delimiter is unconfirmed: libscal's `Scal::parseBinPath`
+/// (1.24.1) splits the variable at a one-byte delimiter string (tier C, decompiled; the corpus
+/// does not resolve which byte). With the variable unset, the usual case, only `dir` is given and
+/// the delimiter never matters. With it set, a runtime that splits on another byte would read the
+/// joined value as one directory that does not exist and fall back to its configuration's search
+/// path, which holds no image under our name: the acquire fails, it never loads a wrong image. The stock images are linked into `dir`, so they come ahead
+/// of a stock directory of the user's own in the previous value.
+// TODO(card): run --nic-firmware with HABANA_SCAL_BIN_PATH preset to a second directory to settle
+// the delimiter (tier A)
 pub fn bin_path(dir: &Path, previous: Option<&str>) -> String {
     match previous {
         Some(p) if !p.is_empty() => format!("{};{p}", dir.display()),
