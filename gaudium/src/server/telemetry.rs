@@ -155,15 +155,20 @@ struct HlmlReader {
 }
 
 impl HlmlReader {
+    /// The library's file name: the readout does not show where it is installed.
+    fn shown(&self) -> &str {
+        self.lib.rsplit('/').next().unwrap_or(&self.lib)
+    }
+
     fn open(&self) -> Result<Hlml, String> {
         use crate::tls::{dl, lookup};
         let name = CString::new(self.lib.as_str()).map_err(|_| "bad library name".to_string())?;
         // SAFETY: a NUL-terminated library name; the flags are valid.
         let h = unsafe { dl::dlopen(name.as_ptr(), dl::RTLD_NOW | dl::RTLD_LOCAL) };
         if h.is_null() {
-            return Err(format!("the management library {} was not found", self.lib));
+            return Err(format!("the management library {} was not found", self.shown()));
         }
-        let what = |e: String| format!("{}: {e}", self.lib);
+        let what = |e: String| format!("{}: {e}", self.shown());
         // SAFETY: each symbol is read as the type its declaration in `hlml.h` has.
         unsafe {
             let init: unsafe extern "C" fn() -> Ret = lookup(h, "hlml_init").map_err(what)?;
@@ -193,7 +198,7 @@ impl Reader for HlmlReader {
     fn sample(&mut self) -> (Sample, Option<String>) {
         if self.api.is_none() {
             if self.failed_at.is_some_and(|t| t.elapsed() < RETRY) {
-                return (Sample::default(), Some(format!("{} did not open", self.lib)));
+                return (Sample::default(), Some(format!("{} did not open", self.shown())));
             }
             match self.open() {
                 Ok(a) => self.api = Some(a),
@@ -222,7 +227,7 @@ impl Reader for HlmlReader {
                 r => why.push(format!("utilization (error {r})")),
             }
         }
-        let why = (!why.is_empty()).then(|| format!("{} could not read {}", self.lib, why.join(", ")));
+        let why = (!why.is_empty()).then(|| format!("{} could not read {}", self.shown(), why.join(", ")));
         (s, why)
     }
 }
@@ -396,11 +401,13 @@ mod tests {
 
     #[test]
     fn a_missing_library_fails_soft_and_waits_before_trying_again() {
-        let spec = SourceSpec::parse("hlml:libgaudium-no-such-hlml.so", 0).unwrap();
+        let spec = SourceSpec::parse("hlml:/no/such/dir/libgaudium-hlml.so", 0).unwrap();
         let mut r = spec.reader();
         let (s, why) = r.sample();
         assert_eq!(s, Sample::default());
-        assert!(why.unwrap().contains("was not found"));
+        let why = why.unwrap();
+        // the reason names the file, not where the server was told to look for it
+        assert!(why.contains("was not found") && !why.contains('/'), "{why}");
         // within the retry time the library is not looked for again
         let (_, why) = r.sample();
         assert!(why.unwrap().contains("did not open"));
