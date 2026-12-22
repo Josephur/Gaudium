@@ -1096,6 +1096,11 @@ Engine environment variables:
                         host and device time split of single and paired prefill tiles there.
   GAUDIUM_MG_PF_PAIR   0 = disable two-tile staggered MME/TPC paired prefill on Muse Glimmer
                         Direct and run single 512-row prompt tiles.
+  GAUDIUM_MG_LANE_PAGES  1 = batched Muse Glimmer Direct lanes of 8192 tokens or
+                        fewer use the paged layout too, which reads prompts in
+                        512-row tiles between the other lanes' steps (default: such
+                        lanes keep the single-shot layout and read a prompt one row
+                        per step).
   GAUDIUM_DIRECT_SKIP  mme or tpc = timing run: build the prompt programs of Muse
                         Glimmer and every program of Qwen3.8 Direct without the
                         matrix-engine operations or without the kernel launches. The
@@ -1379,7 +1384,8 @@ Generate options:
                         more lanes hold text, a multiple of 512 tokens each; above
                         8192 their full-attention layers read keys in 16384-key
                         chunks, at most 64 chunks over all lanes (4 x 32768 or
-                        2 x 131072). Images are encoded on
+                        2 x 131072), and read prompts in 512-row tiles between the
+                        other lanes' steps. Images are encoded on
                         the card (up to 8192 patches each), or on the host with
                         --vision-host or --model-vision id=host. FP8 needs the table that
                         --fp8-calibrate --mg-direct <H6> writes; embeddings,

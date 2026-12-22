@@ -1101,6 +1101,11 @@ fn print_usage() {
          \x20                       host and device time split of single and paired prefill tiles there.\n\
          \x20 GAUDIUM_MG_PF_PAIR   0 = disable two-tile staggered MME/TPC paired prefill on Muse Glimmer\n\
          \x20                       Direct and run single 512-row prompt tiles.\n\
+         \x20 GAUDIUM_MG_LANE_PAGES  1 = batched Muse Glimmer Direct lanes of 8192 tokens or\n\
+         \x20                       fewer use the paged layout too, which reads prompts in\n\
+         \x20                       512-row tiles between the other lanes' steps (default: such\n\
+         \x20                       lanes keep the single-shot layout and read a prompt one row\n\
+         \x20                       per step).\n\
          \x20 GAUDIUM_DIRECT_SKIP  mme or tpc = timing run: build the prompt programs of Muse\n\
          \x20                       Glimmer and every program of Qwen3.8 Direct without the\n\
          \x20                       matrix-engine operations or without the kernel launches. The\n\
@@ -1384,7 +1389,8 @@ fn print_usage() {
          \x20                       more lanes hold text, a multiple of 512 tokens each; above\n\
          \x20                       8192 their full-attention layers read keys in 16384-key\n\
          \x20                       chunks, at most 64 chunks over all lanes (4 x 32768 or\n\
-         \x20                       2 x 131072). Images are encoded on\n\
+         \x20                       2 x 131072), and read prompts in 512-row tiles between the\n\
+         \x20                       other lanes' steps. Images are encoded on\n\
          \x20                       the card (up to 8192 patches each), or on the host with\n\
          \x20                       --vision-host or --model-vision id=host. FP8 needs the table that\n\
          \x20                       --fp8-calibrate --mg-direct <H6> writes; embeddings,\n\
