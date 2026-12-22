@@ -10,7 +10,7 @@
 
 use std::collections::BTreeSet;
 
-use super::units::{plan_unit, split_tiles, tile_rows, Tile, VisLoad, VisRecipe};
+use super::units::{plan_unit, split_tiles, text_tile_at, Tile, VisLoad, VisRecipe};
 use super::vision::graphs::build_embed_vis_graph;
 use super::vision::run::G4Vision;
 use super::*;
@@ -128,23 +128,38 @@ pub(in crate::engine) fn step_buckets(max_chunks: u64) -> Vec<u64> {
     v
 }
 
-/// Every `(tile rows, chunks)` a text prefill of a prompt of up to `max_prompt` rows runs, by
-/// the prefill's own tile picker (`tile_rows`, `tile_chunks`).
-pub(super) fn text_tile_keys(max_prompt: u64, tile: u64, max_chunks: u64) -> BTreeSet<(u64, u64)> {
+/// Every `(tile width, chunks)` a text prefill of a prompt of up to `max_ctx` rows runs, by the
+/// prefill's own tile picker (`text_tile_at`, `tile_chunks`).
+pub(super) fn text_tile_keys(max_ctx: u64, tile: u64, max_chunks: u64) -> BTreeSet<(u64, u64)> {
     crate::engine::prefill_shapes::every_prompt(
-        max_prompt,
+        max_ctx,
         crate::engine::prefill_shapes::Starts::Zero { cap: tile },
         |pos, left| {
-            let t = tile_rows(left, tile);
-            (t, (t, tile_chunks(pos + t, max_chunks)))
+            let (rows, t) = text_tile_at(pos, left, tile, max_ctx, true);
+            (rows, (t, tile_chunks(pos + t, max_chunks)))
         },
     )
+}
+
+/// A text prompt's tiles as the prefill runs them: each tile's first row and width (a padded tail
+/// is wider than the rows it takes).
+fn text_tiles(len: u64, tile: u64, max_ctx: u64) -> Vec<Tile> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < len {
+        let (rows, t) = text_tile_at(pos, len - pos, tile, max_ctx, true);
+        out.push(Tile { pos, t });
+        pos += rows;
+    }
+    out
 }
 
 /// What the decoder's prefill planning of a request needs to know.
 pub(super) struct PrefillShape<'a> {
     pub kinds: &'a [G4LayerKind],
     pub tile: u64,
+    /// The context (a text prompt's last tile is padded when the padding fits in it).
+    pub max_ctx: u64,
     pub max_chunks: u64,
     /// The image path's decoder side and the pad id of image rows (`None`: text only).
     pub vis: Option<(&'a VisLoad, i32)>,
@@ -160,7 +175,11 @@ pub(super) fn request_recipes(
     out: &mut BTreeSet<PfRecipe>,
     rows: &mut BTreeSet<u64>,
 ) -> Result<(), String> {
-    let tiles = split_tiles(prompt.len() as u64, s.tile);
+    let tiles = if has_images {
+        split_tiles(prompt.len() as u64, s.tile)
+    } else {
+        text_tiles(prompt.len() as u64, s.tile, s.max_ctx)
+    };
     let Some(last) = tiles.last() else {
         return Ok(());
     };
@@ -228,6 +247,7 @@ pub(super) fn build_further(c: &BuildCtx, requests: &[BuildRequest]) -> Result<(
     let shape = PrefillShape {
         kinds: &kinds,
         tile: c.tile,
+        max_ctx: c.max_ctx,
         max_chunks: c.max_chunks,
         vis: c.vision.map(|(v, vl)| (vl, v.spec().image_token_id)),
     };
@@ -254,17 +274,25 @@ pub(super) fn build_further(c: &BuildCtx, requests: &[BuildRequest]) -> Result<(
             sizes.extend(r.images.iter().map(|im| v.image_rows(im)));
         }
     }
-    // what is left to a first use: the last tile of a prompt that is not a whole number of
-    // tiles, at each chunk count, unless a request above runs it
+    // every text tile a prompt runs: the ladder widths at each chunk count. What is left to a
+    // first use: the unpadded tails of prompts that end within one tile of the context (their
+    // padding would pass it), unless a request above runs them
     let mut req_keys: BTreeSet<(u64, u64)> = BTreeSet::new();
-    for r in requests {
-        for tl in split_tiles(r.prompt.len() as u64, c.tile) {
+    for r in requests.iter().filter(|r| r.images.is_empty()) {
+        for tl in text_tiles(r.prompt.len() as u64, c.tile, c.max_ctx) {
             req_keys.insert((tl.t, tile_chunks(tl.end(), c.max_chunks)));
         }
     }
     let every = text_tile_keys(c.max_ctx, c.tile, c.max_chunks);
+    let ladder = |t: u64| crate::engine::prefill_shapes::padded_width(t, c.tile, u64::MAX) == t;
     let (ready, later): (BTreeSet<_>, BTreeSet<_>) =
-        every.into_iter().partition(|k| k.0 == c.tile || req_keys.contains(k));
+        every.into_iter().partition(|k| ladder(k.0) || req_keys.contains(k));
+    for &(t, nch) in &ready {
+        pf.insert(embed_recipe(false, t));
+        pf.insert(PfRecipe::Final(t));
+        pf.extend(layer_recipes(&kinds, t, nch, false));
+        rows.insert(t);
+    }
     let (mut hits, mut built, mut ws) = (0u64, 0u64, 0u64);
     let mut note = |r: &CompiledRecipe| {
         if r.from_cache {
@@ -343,7 +371,7 @@ pub(super) fn build_further(c: &BuildCtx, requests: &[BuildRequest]) -> Result<(
         &[(
             later.len(),
             format!(
-                "last tiles of 1..{} rows (a prompt's last rows run unpadded, one recipe set per width and chunk count; an image prompt's units likewise)",
+                "unpadded last tiles of prompts that end within {} rows of the context (one recipe set per width and chunk count; an image prompt's last tiles run unpadded too)",
                 c.tile
             ),
         )],
@@ -361,21 +389,89 @@ pub(super) fn build_further(c: &BuildCtx, requests: &[BuildRequest]) -> Result<(
 mod tests {
     use super::*;
 
-    /// The key set is every `(rows, chunks)` a text prefill runs: each prompt's tiles, for every
-    /// length up to the context.
+    /// The key set is every `(width, chunks)` a text prefill runs: each prompt's tiles, for every
+    /// length up to the context. Every width is a ladder width, except the unpadded tails of
+    /// prompts that end within one tile of the context; a padded tile takes exactly the prompt's
+    /// rows, ends inside the context, and is the narrowest ladder width that holds them.
     #[test]
     fn text_tile_keys_are_every_tile_a_prompt_runs() {
-        for (max_ctx, tile, max_chunks) in [(2 * G4_CHUNK, 256u64, 2u64), (3 * G4_CHUNK, 128, 3)] {
+        for (max_ctx, tile, max_chunks) in [(2 * G4_CHUNK, 256u64, 2u64), (3 * G4_CHUNK, 128, 3), (G4_CHUNK, 200, 1)] {
             let keys = text_tile_keys(max_ctx, tile, max_chunks);
+            let ladder = |t: u64| crate::engine::prefill_shapes::padded_width(t, tile, u64::MAX) == t;
             let mut run = BTreeSet::new();
             for len in 1..=max_ctx {
-                for tl in split_tiles(len, tile) {
+                let mut pos = 0;
+                for tl in text_tiles(len, tile, max_ctx) {
+                    assert_eq!(tl.pos, pos);
+                    let rows = (len - pos).min(tile);
+                    assert!(tl.t >= rows && tl.t <= tile.max(rows) && tl.end() <= max_ctx, "len {len}: {tl:?}");
+                    if ladder(rows) || tl.t != rows {
+                        assert!(ladder(tl.t) && (tl.t == 8 || tl.t == tile || tl.t / 2 < rows), "len {len}: {tl:?}");
+                    } else {
+                        // an unpadded tail: its padding would pass the context
+                        assert!(pos + crate::engine::prefill_shapes::padded_width(rows, tile, u64::MAX) > max_ctx);
+                    }
                     let k = (tl.t, tile_chunks(tl.end(), max_chunks));
                     assert!(keys.contains(&k), "len {len}: {k:?}");
                     run.insert(k);
+                    pos += rows;
                 }
+                assert_eq!(pos, len);
             }
             assert_eq!(keys, run);
+            // a prompt's tails are a handful of widths, not one per row count
+            let widths: BTreeSet<u64> = keys.iter().map(|k| k.0).filter(|&t| ladder(t)).collect();
+            assert!(widths.len() as u64 <= 64 - tile.leading_zeros() as u64, "{widths:?}");
+        }
+    }
+
+    /// Rows a padded tile writes past the prompt's end are never read: simulated on the two
+    /// stores a prefill tile writes (a windowed layer's ring of the load's size, and the global
+    /// cache), a decode that then runs from the prompt's end sees in every slot it reads the row
+    /// it expects.
+    #[test]
+    fn padded_rows_are_never_read_by_the_decode_that_follows() {
+        for (window, tile) in [(16u64, 8u64), (16, 32), (24, 16)] {
+            let ring = (window + tile - 1).next_power_of_two();
+            assert!(super::super::units::ring_keeps_window(ring, window, tile));
+            assert!(!super::super::units::ring_keeps_window(window + tile - 2, window, tile));
+            let max_ctx = 6 * tile + 5;
+            for len in 1..=max_ctx {
+                // `Some(r)`: the slot holds row r's keys (`None`: unwritten); a padded row holds
+                // a stranger's (`u64::MAX`)
+                let mut ring_slots = vec![None; ring as usize];
+                let mut global = vec![None; max_ctx as usize];
+                let mut pos = 0;
+                while pos < len {
+                    let (rows, t) = text_tile_at(pos, len - pos, tile, max_ctx, true);
+                    // within the tile, every real row reads the window behind it before the
+                    // padded rows matter (causal: they come after it)
+                    for r in pos..pos + rows {
+                        for q in r.saturating_sub(window - 1)..=r {
+                            if q < pos {
+                                assert_eq!(ring_slots[(q % ring) as usize], Some(q), "len {len} row {r}");
+                            }
+                        }
+                    }
+                    for r in pos..pos + t {
+                        let who = if r < len { r } else { u64::MAX };
+                        ring_slots[(r % ring) as usize] = Some(who);
+                        global[r as usize] = Some(who);
+                    }
+                    pos += rows;
+                }
+                // decode: each step writes its row, then reads the window and the whole cache
+                for p in len..max_ctx.min(len + 2 * tile) {
+                    ring_slots[(p % ring) as usize] = Some(p);
+                    global[p as usize] = Some(p);
+                    for q in p.saturating_sub(window - 1)..=p {
+                        assert_eq!(ring_slots[(q % ring) as usize], Some(q), "len {len} step {p} ring");
+                    }
+                    for q in 0..=p {
+                        assert_eq!(global[q as usize], Some(q), "len {len} step {p} cache");
+                    }
+                }
+            }
         }
     }
 
@@ -385,30 +481,38 @@ mod tests {
         let s = PrefillShape {
             kinds: &kinds,
             tile: 256,
+            max_ctx: 2 * G4_CHUNK,
             max_chunks: 2,
             vis: None,
         };
         let (mut out, mut rows) = (BTreeSet::new(), BTreeSet::new());
         request_recipes(&s, &vec![7; 300], false, &mut out, &mut rows).unwrap();
+        // the 44-row tail runs at the ladder's 64
         let want: BTreeSet<PfRecipe> = [
             PfRecipe::Embed(256),
-            PfRecipe::Embed(44),
+            PfRecipe::Embed(64),
             PfRecipe::Layer(G4LayerKind::Sliding, 256, 1),
             PfRecipe::Layer(G4LayerKind::Global, 256, 1),
-            PfRecipe::Layer(G4LayerKind::Sliding, 44, 1),
-            PfRecipe::Layer(G4LayerKind::Global, 44, 1),
-            PfRecipe::Final(44),
+            PfRecipe::Layer(G4LayerKind::Sliding, 64, 1),
+            PfRecipe::Layer(G4LayerKind::Global, 64, 1),
+            PfRecipe::Final(64),
         ]
         .into_iter()
         .collect();
         assert_eq!(out, want);
-        assert_eq!(rows, [44, 256].into_iter().collect());
+        assert_eq!(rows, [64, 256].into_iter().collect());
         // a tile past the first chunk reads two
         let (mut out, mut rows) = (BTreeSet::new(), BTreeSet::new());
         request_recipes(&s, &vec![7; 4097], false, &mut out, &mut rows).unwrap();
-        assert!(out.contains(&PfRecipe::Layer(G4LayerKind::Global, 1, 2)));
+        assert!(out.contains(&PfRecipe::Layer(G4LayerKind::Global, 8, 2)));
         assert!(out.contains(&PfRecipe::Layer(G4LayerKind::Global, 256, 1)));
-        assert!(out.contains(&PfRecipe::Final(1)));
+        assert!(out.contains(&PfRecipe::Final(8)));
+        // a tail whose padding would pass the context runs unpadded (31 tiles, then 153 rows
+        // with 156 rows of room)
+        let s = PrefillShape { max_ctx: 2 * G4_CHUNK - 100, ..s };
+        let (mut out, mut rows) = (BTreeSet::new(), BTreeSet::new());
+        request_recipes(&s, &vec![7; 2 * G4_CHUNK as usize - 103], false, &mut out, &mut rows).unwrap();
+        assert!(out.contains(&PfRecipe::Final(153)));
     }
 
     #[test]

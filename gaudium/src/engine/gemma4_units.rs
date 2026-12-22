@@ -128,9 +128,33 @@ pub(super) fn split_tiles(len: u64, tile: u64) -> Vec<Tile> {
 }
 
 /// The rows of the prefill tile with `left` prompt rows to go: a full tile, or the prompt's last
-/// rows unpadded.
+/// rows (an image prompt's units run them unpadded).
 pub(super) fn tile_rows(left: u64, tile: u64) -> u64 {
     left.min(tile)
+}
+
+/// The text prefill tile at row `pos` with `left` prompt rows to go, as the prefill runs it: the
+/// prompt rows it takes ([`tile_rows`]) and its width, the next ladder width
+/// (`prefill_shapes::padded_width`) when `pad` and the padding fits in the `max_ctx`-row context.
+/// It sees `left` only through `left.min(tile)`.
+///
+/// The padded rows are computed and written past the prompt's end, and nothing reads them: the
+/// global caches' rows there are each written by the decode step of their position before any
+/// read; a windowed layer's ring holds the window beside a whole tile ([`ring_keeps_window`]), so
+/// a padded row's slot never holds a row a later step reads; the head reads the last prompt row.
+pub(super) fn text_tile_at(pos: u64, left: u64, tile: u64, max_ctx: u64, pad: bool) -> (u64, u64) {
+    let rows = tile_rows(left, tile);
+    let room = if pad { max_ctx.saturating_sub(pos) } else { 0 };
+    (rows, crate::engine::prefill_shapes::padded_width(rows, tile, room))
+}
+
+/// Whether a windowed layer's ring of `ring` slots keeps every row of the `window` a step reads
+/// while a prefill tile of up to `tile` rows writes it: `ring >= window + tile - 1`, the load's
+/// own sizing (a padded tile is never wider than a full one).
+// TODO(rusty-bends-overhaul): with ring >= window + tile - 1, the slots a tile of width t <= tile
+// at row pos writes never hold a row in [pos + 1 - window, pos + rows] other than their own.
+pub(super) fn ring_keeps_window(ring: u64, window: u64, tile: u64) -> bool {
+    window.checked_add(tile).is_some_and(|w| ring + 1 >= w)
 }
 
 /// The largest end of the image blocks (`(first row, rows)`) over the rows `[a, b)` (0: none).
