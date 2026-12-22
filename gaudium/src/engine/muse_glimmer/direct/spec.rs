@@ -1293,10 +1293,11 @@ pub(super) fn prefill_with_draft(
     pick: super::sample::Choice,
 ) -> Result<Option<u32>> {
     let rows = ROWS as usize;
-    let max_kv = resident.layout.max_kv_tokens() as usize;
-    if prompt.is_empty() || prompt.len() > max_kv {
-        return Err(format!("speculative prefill exceeds the {max_kv} context").into());
+    let context = resident.layout.context_tokens() as usize;
+    if prompt.is_empty() || prompt.len() > context {
+        return Err(format!("speculative prefill exceeds the {context} context").into());
     }
+    let max_kv = resident.layout.max_kv_tokens() as usize;
     // High-M (512-row) chunked prefill; 16-row blocks only near the context boundary.
     let pf_rows = PREFILL_ROWS as usize;
     let mut pos = 0usize;

@@ -1042,10 +1042,10 @@ fn owner_loop(
                 continue;
             }
         };
-        if prompt_len == 0 || prompt_len + req.max_new > resident.layout.max_kv_tokens() as usize {
+        if !fits_context(prompt_len, req.max_new, resident.layout.context_tokens()) {
             let _ = req.reply.send(Ok(Event::Rejected(format!(
                 "prompt + max_new exceeds {} context",
-                resident.layout.max_kv_tokens()
+                resident.layout.context_tokens()
             ))));
             continue;
         }
@@ -1144,6 +1144,14 @@ fn owner_loop(
         record_failure(&load.teardown, &format!("Direct Muse Glimmer close: {e}"));
     }
     Ok(())
+}
+
+/// A request fits when it has a prompt and the prompt plus its reply budget stay within the
+/// configured context.
+// TODO(rusty-bends-overhaul): admit iff 0 < prompt and prompt + max_new <= context, with no
+// overflow; context is the configured --max-ctx, not the rounded-up K/V allocation.
+fn fits_context(prompt: usize, max_new: usize, context: u32) -> bool {
+    prompt > 0 && prompt.checked_add(max_new).is_some_and(|n| n <= context as usize)
 }
 
 fn serving_bytes_mode(draft: bool, fp8: bool, max_ctx: u32) -> u64 {
@@ -1540,6 +1548,21 @@ impl GenEngine for Engine {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_request_is_admitted_against_the_configured_context_not_the_allocation() {
+        use super::super::layout::ModelLayout;
+        // 8,192 configured positions allocate one 16,384-key chunk.
+        let bytes = ModelLayout::required_hbm_bytes_for_ctx(false, false, None, 8192);
+        let l = ModelLayout::build_for_ctx(0x1001_6000_8000_0000, bytes, false, false, None, 8192).unwrap();
+        assert_eq!((l.max_kv_tokens(), l.context_tokens()), (16_384, 8192));
+        let ctx = l.context_tokens();
+        assert!(super::fits_context(8000, 192, ctx));
+        assert!(!super::fits_context(8000, 193, ctx));
+        assert!(!super::fits_context(16_000, 1, ctx));
+        assert!(!super::fits_context(0, 1, ctx));
+        assert!(!super::fits_context(1, usize::MAX, ctx));
+    }
+
     use super::super::DRAFT_K;
     use super::*;
     use crate::engine::qwen3::spec::SpecConfig;
