@@ -11,7 +11,7 @@ use super::{bind, lower};
 use crate::engine::inkling2::{
     build_embed_graph, build_final_graph, build_head_graph, is_hist_name, is_kv_name,
     is_prefill_special, is_weight_name, source_buffers_keep, try_build_app_graph, try_build_step_graph, IkDims,
-    IK_CHUNK,
+    CURSOR_BYTES, IK_CHUNK, PF_DUMMIES,
 };
 use crate::synapse::graph::GraphBuilder;
 use g2cf_exec::tpc::KERNEL_BYTES;
@@ -127,13 +127,14 @@ pub(crate) fn build(d: &IkDims, max_ctx: u64, tile: u64) -> Result<Plan, String>
         note(&l);
         p.scratch = p.scratch.max(bind::scratch(&l)?.1);
     }
-    // A prompt tile's row buffers: the block and message states it keeps, the layer input and
-    // output, the tile's ids and positions.
+    // A prompt tile's row buffers: the sources it keeps between applications, one stand-in per
+    // state input an application leaves unused, the final rows; then the tile's ids and cursor.
     let (_, rows) = source_buffers_keep(&d.wires[..d.n_apps], d.fin_states(), &d.keep_srcs);
     let row = up(2 * d.hid * tile)?;
-    let n_rows = u64::try_from(rows).map_err(|e| e.to_string())? + 4;
+    let n_rows = u64::try_from(rows + PF_DUMMIES + 1).map_err(|e| e.to_string())?;
     p.acts = add(p.acts, row.checked_mul(n_rows).ok_or("row buffers overflow")?)?;
     p.acts = add(p.acts, up(4 * tile)?)?;
+    p.acts = add(p.acts, up(CURSOR_BYTES)?)?;
     p.code = KERNEL_BYTES * texts.len() as u64;
     Ok(p)
 }

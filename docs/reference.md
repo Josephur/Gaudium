@@ -1425,6 +1425,17 @@ Generate options:
                         Use --out-jsonl <file> to save results. For FP8 supply
                         --precision fp8 and --fp8-act <file> from one-lane calibration.
                         --max-ctx is per lane, as for --mg-direct with --parallel.
+  --ik2-direct-batch    Run standalone Inkling 2 Direct-SCAL generation, one lane,
+                        greedy, with --model <dir>, --kernels <dir>, --h6 <file> and
+                        --prompts <file> (JSONL, prompt_ids or prompt). --out <file>
+                        saves JSONL results; --max-new <n> (64), --max-ctx <n> (4096,
+                        a multiple of 4096) and --hbm-gib <n> (93: the HBM the load
+                        may reserve; a context that does not fit is refused with its
+                        bytes). The prompt runs through the decode step one token at
+                        a time. --dump <dir> (or GAUDIUM_IK_DUMP) writes every step
+                        tensor after each prompt; GAUDIUM_IK_APPS cuts the layers.
+                        --plan-only prints the memory plan and packs every weight
+                        against it without opening the card.
   --q3-direct-batch-worker and --q4-direct-batch-worker are internal socket entry points.
   --q4-save-readout <new-file>  With --q4-direct-plan token, save private hidden
                         rows, full logit digests and argmax IDs for --q4-v5-readout.

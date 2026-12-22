@@ -1430,6 +1430,17 @@ fn print_usage() {
          \x20                       Use --out-jsonl <file> to save results. For FP8 supply\n\
          \x20                       --precision fp8 and --fp8-act <file> from one-lane calibration.\n\
          \x20                       --max-ctx is per lane, as for --mg-direct with --parallel.\n\
+         \x20 --ik2-direct-batch    Run standalone Inkling 2 Direct-SCAL generation, one lane,\n\
+         \x20                       greedy, with --model <dir>, --kernels <dir>, --h6 <file> and\n\
+         \x20                       --prompts <file> (JSONL, prompt_ids or prompt). --out <file>\n\
+         \x20                       saves JSONL results; --max-new <n> (64), --max-ctx <n> (4096,\n\
+         \x20                       a multiple of 4096) and --hbm-gib <n> (93: the HBM the load\n\
+         \x20                       may reserve; a context that does not fit is refused with its\n\
+         \x20                       bytes). The prompt runs through the decode step one token at\n\
+         \x20                       a time. --dump <dir> (or GAUDIUM_IK_DUMP) writes every step\n\
+         \x20                       tensor after each prompt; GAUDIUM_IK_APPS cuts the layers.\n\
+         \x20                       --plan-only prints the memory plan and packs every weight\n\
+         \x20                       against it without opening the card.\n\
          \x20 --q3-direct-batch-worker and --q4-direct-batch-worker are internal socket entry points.\n\
          \x20 --q4-save-readout <new-file>  With --q4-direct-plan token, save private hidden\n\
          \x20                       rows, full logit digests and argmax IDs for --q4-v5-readout.\n\
@@ -6275,6 +6286,17 @@ fn main() {
         if let Err(e) = result {
             eprintln!("Q4 DIRECT BATCH FAIL: {e}");
             std::process::exit(1);
+        }
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("--ik2-direct-batch") {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let result = gaudium::engine::inkling2::direct::cli::run_cli(&args[2..]);
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        let result: Result<(), String> = Err("--ik2-direct-batch requires Linux x86-64".into());
+        if let Err(e) = result {
+            eprintln!("IK2 DIRECT BATCH FAIL: {e}");
+            process::exit(1);
         }
         return;
     }

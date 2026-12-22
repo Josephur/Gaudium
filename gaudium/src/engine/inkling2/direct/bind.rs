@@ -17,12 +17,19 @@ fn up(n: u64) -> Result<u64, String> {
     n.checked_next_multiple_of(ALIGN).ok_or_else(|| "buffer size overflows".to_string())
 }
 
-/// Offsets of the intermediates of `l` inside one scratch area, and its size. Two intermediates
-/// share bytes only if no operation that touches one runs between the first and last operation
-/// that touch the other: the hazard edges then order the second after the first's last reader.
-// TODO(rusty-bends-overhaul): two intermediates whose operation intervals intersect get disjoint
-// byte ranges, and every range lies inside the returned size.
-pub(crate) fn scratch(l: &Lowered) -> Result<(Vec<Option<u64>>, u64), String> {
+/// Whether intermediates whose lifetimes do not meet may share bytes. The DAG constructor admits a
+/// rewrite of bytes an earlier operation touched only when every earlier view lies inside the new
+/// write, which lifetime packing of differently sized buffers does not guarantee: each
+/// intermediate keeps its own bytes until the packing places only such rewrites.
+pub(crate) const SHARE_SCRATCH: bool = false;
+
+/// Offsets of the intermediates of `l` inside one scratch area, and its size. With `share`, two
+/// intermediates share bytes only if no operation that touches one runs between the first and
+/// last operation that touch the other: the hazard edges then order the second after the first's
+/// last reader.
+// TODO(rusty-bends-overhaul): two intermediates whose operation intervals intersect (any two
+// without `share`) get disjoint byte ranges, and every range lies inside the returned size.
+pub(crate) fn scratch_with(l: &Lowered, share: bool) -> Result<(Vec<Option<u64>>, u64), String> {
     let mut life: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
     for (i, op) in l.ops.iter().enumerate() {
         for v in op.inputs.iter().chain(&op.outputs) {
@@ -42,7 +49,7 @@ pub(crate) fn scratch(l: &Lowered) -> Result<(Vec<Option<u64>>, u64), String> {
         let (first, last) = life[&b];
         let mut busy: Vec<(u64, u64)> = placed
             .iter()
-            .filter(|&&(_, _, f, z)| f <= last && first <= z)
+            .filter(|&&(_, _, f, z)| !share || (f <= last && first <= z))
             .map(|&(o, s, _, _)| (o, o + s))
             .collect();
         busy.sort_unstable();
@@ -58,6 +65,11 @@ pub(crate) fn scratch(l: &Lowered) -> Result<(Vec<Option<u64>>, u64), String> {
         total = total.max(at.checked_add(size).ok_or("scratch overflows")?);
     }
     Ok((offsets, total))
+}
+
+/// [`scratch_with`] as the runtime places intermediates ([`SHARE_SCRATCH`]).
+pub(crate) fn scratch(l: &Lowered) -> Result<(Vec<Option<u64>>, u64), String> {
+    scratch_with(l, SHARE_SCRATCH)
 }
 
 /// The span of every buffer of `l`: a persistent one from `persistent` by name (at least as large
@@ -155,7 +167,9 @@ mod tests {
             ops: vec![op(&[0], &[1]), op(&[1], &[2]), op(&[2], &[3]), op(&[3], &[0])],
             ..Default::default()
         };
-        let (off, total) = scratch(&l).unwrap();
+        let (_, total) = scratch_with(&l, false).unwrap();
+        assert_eq!(total, 384 + 128 + 128);
+        let (off, total) = scratch_with(&l, true).unwrap();
         assert_eq!(off[0], None);
         // a lives over ops 0..=1, b over 1..=2, c over 2..=3: a and c may share, b may not.
         let (a, b, c) = (off[1].unwrap(), off[2].unwrap(), off[3].unwrap());

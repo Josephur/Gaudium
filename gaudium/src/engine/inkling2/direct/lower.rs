@@ -94,9 +94,9 @@ pub(crate) struct Lowered {
     pub ops: Vec<Op>,
     /// Control edges `(before, after)` between operations, beside the ones data implies.
     pub control: Vec<(usize, usize)>,
-    /// Weights a product reads as `[K, N]`: uploaded transposed from their `[N, K]` checkpoint
-    /// layout.
-    pub transposed: BTreeSet<String>,
+    /// Weights a product reads as `[K, N]`, by name with their `(N, K)`: uploaded transposed
+    /// from the packed `[N, K]` layout.
+    pub transposed: BTreeMap<String, (u64, u64)>,
 }
 
 fn words(bytes: &[u8]) -> Vec<u32> {
@@ -236,7 +236,7 @@ pub(crate) fn lower_with(g: &GraphBuilder, transient: &dyn Fn(&str) -> bool) -> 
             "gemm" | "batch_gemm" => {
                 let (m, transpose) = matrix(n, attrs)?;
                 if transpose {
-                    out.transposed.insert(n.inputs[1].name.to_string());
+                    out.transposed.insert(n.inputs[1].name.to_string(), (u64::from(m.n), u64::from(m.k)));
                 }
                 Work::Matrix(m)
             }
@@ -253,8 +253,21 @@ pub(crate) fn lower_with(g: &GraphBuilder, transient: &dyn Fn(&str) -> bool) -> 
             bytes: v.bytes,
             dtype: v.dtype,
         };
-        let inputs = n.inputs.iter().map(&mut operand).collect();
+        let inputs: Vec<Operand> = n.inputs.iter().map(&mut operand).collect();
         let outputs: Vec<Operand> = n.outputs.iter().map(&mut operand).collect();
+        if let Work::Tpc(c) = &work {
+            // The element kinds the text was pinned with, in order.
+            use g2cf_exec::tpc::Operand::{Input, Output};
+            let kind = |v: &Operand| kernels::element(v.dtype).map_err(|e| format!("{}: {e}", n.name));
+            let got = inputs
+                .iter()
+                .map(|v| kind(v).map(Input))
+                .chain(outputs.iter().map(|v| kind(v).map(Output)))
+                .collect::<Result<Vec<_>, String>>()?;
+            if got != kernels::operands(c.kernel) {
+                return Err(format!("{}: operand kinds {got:?} do not match {}", n.name, kernels::DEFS[c.kernel as usize].file));
+            }
+        }
         op_of[j] = Some(out.ops.len());
         match work {
             Work::Matrix(m) if m.slices > 1 => {
@@ -288,7 +301,7 @@ pub(crate) fn lower_with(g: &GraphBuilder, transient: &dyn Fn(&str) -> bool) -> 
             Work::Matrix(m) if m.b == BLayout::Nk => Some(out.buffers[o.inputs[1].buffer].name.clone()),
             _ => None,
         })
-        .filter(|n| out.transposed.contains(n))
+        .filter(|n| out.transposed.contains_key(n))
         .collect();
     if let Some(n) = both.first() {
         return Err(format!("weight {n} is read both as [N, K] and as [K, N]"));
@@ -298,6 +311,29 @@ pub(crate) fn lower_with(g: &GraphBuilder, transient: &dyn Fn(&str) -> bool) -> 
 
 fn bf(s: Span, pitch: u32) -> Bf16Matrix {
     Bf16Matrix::new(s.address(), s.bytes(), pitch)
+}
+
+/// `bytes`, a row-major BF16 `[rows, cols]` matrix, as `[cols, rows]`.
+// TODO(rusty-bends-overhaul): out[c * rows + r] == in[r * cols + c] for every r < rows, c < cols.
+pub(crate) fn transpose_bf16(bytes: &[u8], rows: u64, cols: u64) -> Result<Vec<u8>, String> {
+    let (r, c) = (usize::try_from(rows).map_err(|e| e.to_string())?, usize::try_from(cols).map_err(|e| e.to_string())?);
+    if r.checked_mul(c).and_then(|n| n.checked_mul(2)) != Some(bytes.len()) {
+        return Err(format!("a [{rows}, {cols}] BF16 matrix is not {} bytes", bytes.len()));
+    }
+    let mut out = vec![0u8; bytes.len()];
+    // Blocks of 64 x 64 keep both walks inside a few cache lines.
+    const B: usize = 64;
+    for r0 in (0..r).step_by(B) {
+        for c0 in (0..c).step_by(B) {
+            for i in r0..(r0 + B).min(r) {
+                for j in c0..(c0 + B).min(c) {
+                    let (from, to) = (2 * (i * c + j), 2 * (j * r + i));
+                    out[to..to + 2].copy_from_slice(&bytes[from..from + 2]);
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The MME operations of a product over the device views `a`, `b`, `c` (each the whole tensor,
@@ -355,6 +391,20 @@ pub(crate) fn products(p: Matrix, a: Span, b: Span, c: Span) -> Result<Vec<Opera
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_transposed_matrix_swaps_rows_and_columns() {
+        let (r, c) = (3u64, 130u64);
+        let m: Vec<u8> = (0..r * c).flat_map(|v| (v as u16).to_le_bytes()).collect();
+        let t = transpose_bf16(&m, r, c).unwrap();
+        for i in 0..r {
+            for j in 0..c {
+                let at = |b: &[u8], k: u64| u16::from_le_bytes([b[2 * k as usize], b[2 * k as usize + 1]]);
+                assert_eq!(at(&t, j * r + i), at(&m, i * c + j));
+            }
+        }
+        assert!(transpose_bf16(&m, r, c + 1).is_err());
+    }
 
     #[test]
     fn long_reductions_split_into_equal_slices() {

@@ -5,17 +5,18 @@
 //! every buffer its device address and derives the DAG edges from the bytes each operation reads
 //! and writes. Nothing here depends on a model name; widths, head counts and expert formats come
 //! from the checkpoint's description.
-// The runtime that calls these lands in the same change (#425); until then the host tests do.
-#![allow(dead_code)]
 
 pub(crate) mod bind;
+pub mod cli;
 pub(crate) mod kernels;
 pub(crate) mod lower;
 pub(crate) mod plan;
+pub(crate) mod program;
+pub(crate) mod runtime;
 
 #[cfg(test)]
 mod tests {
-    use super::{bind, kernels, lower};
+    use super::{bind, kernels, lower, program};
     use crate::engine::inkling2::{
         build_embed_graph, build_final_graph, build_head_graph, packer::IkExpertFmt, tests::mini,
         try_build_app_graph, try_build_step_graph, IkDims, IK_CHUNK, IK_MAX_PREFILL_TILE,
@@ -115,6 +116,82 @@ mod tests {
         for kind in d.kinds() {
             let g = try_build_app_graph(&d, kind, t, 4 * IK_CHUNK, 4, &[]).unwrap();
             eprintln!("{}: {:?}", g.recipe_name(), check(&g));
+        }
+    }
+
+    /// With the kernel objects at `GAUDIUM_KERNELS` (a host check, no device): every program of
+    /// the step passes the DAG constructor's own edge inference and rewrite checks, kernel
+    /// launches bound as the session binds them.
+    #[test]
+    fn the_mini_step_programs_pass_the_dag_checks() {
+        use crate::engine::direct_abi::TableTexts;
+        use g2cf_exec::{
+            packets::dag::Dag,
+            tpc::{Cache, KERNEL_BYTES},
+        };
+        let Some(dir) = std::env::var_os("GAUDIUM_KERNELS") else {
+            eprintln!("skipped: set GAUDIUM_KERNELS to a directory of built kernel objects");
+            return;
+        };
+        let texts = TableTexts::load(&kernels::DEFS, std::path::Path::new(&dir)).unwrap();
+        let auth = texts.authenticated().unwrap();
+        // A text that reads the H6 tables binds only in a session that installed them: off the
+        // card the summing text stands in for it with the same operands (the checks here see
+        // only the tensors).
+        let sum = &kernels::DEFS[kernels::K::Sum as usize];
+        let sum_text = std::fs::read(std::path::Path::new(&dir).join(sum.file)).unwrap();
+        let stand_in: Vec<_> = kernels::DEFS
+            .iter()
+            .zip(&auth)
+            .map(|(def, a)| {
+                a.needs_h6().then(|| {
+                    g2cf_exec::tpc::KernelSpec {
+                        text_sha384: sum.pin,
+                        operands: def.operands,
+                        scalar_words: def.scalars,
+                        validate: def.validate,
+                    }
+                    .authenticate(g2cf_exec::kernel::Kernel::elf(&sum_text, ".text").unwrap())
+                    .unwrap()
+                })
+            })
+            .collect();
+        let d = routed(1);
+        for nch in [1, 4, 16] {
+            let g = try_build_step_graph(&d, nch * IK_CHUNK, nch, 1, &[]).unwrap();
+            let l = lower::lower(&g).unwrap();
+            let mut arena = Arena::hbm(0x1001_6000_0000_0000, 96 << 30).unwrap();
+            let code = arena.persistent(KERNEL_BYTES, KERNEL_BYTES).unwrap();
+            let mut persistent = BTreeMap::new();
+            for b in l.buffers.iter().filter(|b| b.persistent) {
+                persistent.insert(b.name.clone(), arena.persistent(b.bytes, bind::ALIGN).unwrap());
+            }
+            let area = arena.persistent(bind::ALIGN, bind::ALIGN).unwrap();
+            let buffers = [arena.backing()];
+            let spans = bind::spans(&l, &persistent, area).unwrap();
+            let edges = bind::edges(&l, &spans).unwrap();
+            let ps = program::programs(&l, &spans).unwrap();
+            for p in &ps {
+                let nodes = program::nodes(&l, &spans, &edges, p, &mut |op, call, t| {
+                    let k = call.kernel as usize;
+                    stand_in[k]
+                        .as_ref()
+                        .unwrap_or(&auth[k])
+                        .launch(&buffers, code, t, &call.scalars, call.space, Cache::Prefetch)
+                        .map(Operation::Tpc)
+                        .map_err(|e| format!("{}: {e:?}", op.node))
+                })
+                .unwrap();
+                let n = nodes.len();
+                Dag::with_tiled_reuse(nodes, &buffers, &p.reuse)
+                    .unwrap_or_else(|e| panic!("step nch={nch} ops {:?} ({n} nodes): {e:?}", p.ops));
+            }
+            eprintln!(
+                "step nch={nch}: {} programs, nodes {:?}, rewrites {:?}",
+                ps.len(),
+                ps.iter().map(|p| p.nodes).collect::<Vec<_>>(),
+                ps.iter().map(|p| p.reuse.len()).collect::<Vec<_>>()
+            );
         }
     }
 }
