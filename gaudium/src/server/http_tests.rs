@@ -496,6 +496,7 @@ fn harness_with(
             profile: Vec::new(),
         response_store: ResponseStoreLimits::default(),
             files: Default::default(),
+            batches: Default::default(),
             turn_prefill: false,
             vdec: crate::media::VdecConfig::default(),
             loop_guard: super::loop_guard::Config::default(),
@@ -563,6 +564,7 @@ fn harness_with(
         stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
         turn: super::turn_prefill::TurnPrefill::default(),
         files: None,
+        batches: None,
     });
     let _ = model; // (one resident model per harness)
     Harness {
@@ -1319,6 +1321,7 @@ fn model_harness_edit(
         stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
         turn: super::turn_prefill::TurnPrefill::default(),
         files: None,
+        batches: None,
     });
     Harness {
         state,
@@ -1472,6 +1475,7 @@ fn media_harness(max_patches: u64, max_tokens: u64, audio: Option<audio_in::Audi
         stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
         turn: super::turn_prefill::TurnPrefill::default(),
         files: None,
+        batches: None,
     });
     Harness {
         state,
@@ -1629,6 +1633,10 @@ impl Harness {
 /// The Files API and `file_id` sources.
 #[path = "http_files_tests.rs"]
 mod files_api;
+
+/// Request batches in both shapes, run by the batch runner.
+#[path = "http_batch_tests.rs"]
+mod batches_api;
 
 fn s<'a>(v: &'a JsonValue, path: &[&str]) -> &'a str {
     at(v, path)
@@ -2628,6 +2636,7 @@ fn served_engine_configuration_follows_the_server_options() {
         profile: Vec::new(),
         response_store: ResponseStoreLimits::default(),
         files: Default::default(),
+        batches: Default::default(),
         turn_prefill: false,
         vdec: crate::media::VdecConfig::default(),
         loop_guard: super::loop_guard::Config::default(),
@@ -3498,6 +3507,7 @@ fn vision_tower_follows_the_checkpoint_the_drafter_and_the_options() {
         profile: Vec::new(),
         response_store: ResponseStoreLimits::default(),
         files: Default::default(),
+        batches: Default::default(),
         turn_prefill: false,
         vdec: crate::media::VdecConfig::default(),
         loop_guard: super::loop_guard::Config::default(),
@@ -4271,6 +4281,7 @@ fn lane_harness_family(n: usize, family: ModelFamily) -> Harness {
         stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
         turn: super::turn_prefill::TurnPrefill::default(),
         files: None,
+        batches: None,
     });
     Harness { state, ..h }
 }
@@ -4660,6 +4671,7 @@ fn failed_eager_prepare_teardown_blocks_subsequent_opens() {
         stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
         turn: super::turn_prefill::TurnPrefill::default(),
         files: None,
+        batches: None,
     });
     let tok = Arc::clone(&state.models[0].tokenizer);
     let spec = state.models[0].spec.clone();
@@ -4787,6 +4799,7 @@ fn failed_engine_drop_with_card_queue_keeps_lock_stuck_without_unlocking() {
         stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
         turn: super::turn_prefill::TurnPrefill::default(),
         files: None,
+        batches: None,
     });
 
     let err = state.finish_engine_drop(eng, "park").unwrap_err();
@@ -5821,6 +5834,7 @@ fn inkling2_server_mtp_config_reflects_updated_block_and_defers_default_width_to
         max_choices: super::choices::DEFAULT_MAX_CHOICES,
         response_store: ResponseStoreLimits::default(),
         files: Default::default(),
+        batches: Default::default(),
         turn_prefill: false,
         vdec: crate::media::VdecConfig::default(),
         loop_guard: super::loop_guard::Config::default(),
@@ -5948,6 +5962,7 @@ fn qwen4_moe_server_planning_defaults_routed_and_skips_chain_lookup() {
         max_choices: super::choices::DEFAULT_MAX_CHOICES,
         response_store: ResponseStoreLimits::default(),
         files: Default::default(),
+        batches: Default::default(),
         turn_prefill: false,
         vdec: crate::media::VdecConfig::default(),
         loop_guard: super::loop_guard::Config::default(),
@@ -8219,6 +8234,7 @@ fn served_lanes_for_gemma4_matches_engine_rules() {
         profile: Vec::new(),
         response_store: ResponseStoreLimits::default(),
         files: Default::default(),
+        batches: Default::default(),
         turn_prefill: false,
         vdec: crate::media::VdecConfig::default(),
         loop_guard: super::loop_guard::Config::default(),
@@ -8767,6 +8783,7 @@ fn moe_parallel_lanes_defaults_vision_and_cache_tiers() {
         max_choices: super::choices::DEFAULT_MAX_CHOICES,
         response_store: ResponseStoreLimits::default(),
         files: Default::default(),
+        batches: Default::default(),
         turn_prefill: false,
         vdec: crate::media::VdecConfig::default(),
         loop_guard: super::loop_guard::Config::default(),
@@ -8911,6 +8928,7 @@ fn inkling2_server_lanes_agree_with_engine_and_offcard_build() {
         max_choices: super::choices::DEFAULT_MAX_CHOICES,
         response_store: ResponseStoreLimits::default(),
         files: Default::default(),
+        batches: Default::default(),
         turn_prefill: false,
         vdec: crate::media::VdecConfig::default(),
         loop_guard: super::loop_guard::Config::default(),

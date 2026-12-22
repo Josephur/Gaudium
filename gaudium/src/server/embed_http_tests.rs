@@ -169,6 +169,7 @@ pub(super) fn build_embed_harness(
         profile: Vec::new(),
         response_store: ResponseStoreLimits::default(),
         files: Default::default(),
+        batches: Default::default(),
         turn_prefill: false,
         vdec: crate::media::VdecConfig::default(),
         loop_guard: super::loop_guard::Config::default(),
@@ -263,6 +264,7 @@ pub(super) fn build_embed_harness(
         stream_heartbeat_ms: AtomicU64::new(SSE_HEARTBEAT_MS),
         responses: response_store::ResponseStore::new(ResponseStoreLimits::default()),
         files: None,
+        batches: None,
         turn: super::turn_prefill::TurnPrefill::default(),
         media: Mutex::new(
             crate::media::MediaRuntime::init(&crate::media::VdecConfig::default(), Some(0), 32)

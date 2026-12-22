@@ -30,6 +30,9 @@ enum Io {
     Plain(TcpStream),
     /// Shared so a streaming writer can hold a second handle; one thread uses it at a time.
     Tls(Arc<Mutex<TlsStream>>),
+    /// A request the server makes of itself (a batch's): nothing to read, and the response
+    /// collected in memory.
+    Memory(Arc<Mutex<Vec<u8>>>),
 }
 
 /// The header line for `max_age` seconds: no `includeSubDomains`, no `preload` (the server
@@ -50,6 +53,17 @@ impl From<TcpStream> for Conn {
 }
 
 impl Conn {
+    /// A connection whose response is collected in `out` (a request the server makes of itself:
+    /// loopback, plain, nothing to read).
+    pub fn memory(out: Arc<Mutex<Vec<u8>>>) -> Conn {
+        Conn {
+            peer: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            io: Io::Memory(out),
+            proto: ConnProtocol::Plain,
+            hsts: Arc::from(""),
+        }
+    }
+
     /// Takes an accepted socket: looks at the client's first byte and, for a TLS client, runs
     /// the handshake. `None`: the client sent nothing, spoke TLS to a server without a
     /// certificate, or the handshake failed (the socket is closed). Responses on a TLS
@@ -97,6 +111,7 @@ impl Conn {
         let io = match &self.io {
             Io::Plain(s) => Io::Plain(s.try_clone()?),
             Io::Tls(s) => Io::Tls(Arc::clone(s)),
+            Io::Memory(m) => Io::Memory(Arc::clone(m)),
         };
         Ok(Conn {
             io,
@@ -110,6 +125,7 @@ impl Conn {
         match &self.io {
             Io::Plain(s) => s.set_read_timeout(t),
             Io::Tls(s) => lock(s).set_read_timeout(t),
+            Io::Memory(_) => Ok(()),
         }
     }
 
@@ -118,6 +134,7 @@ impl Conn {
         match &self.io {
             Io::Plain(s) => s.set_write_timeout(t),
             Io::Tls(s) => lock(s).set_write_timeout(t),
+            Io::Memory(_) => Ok(()),
         }
     }
 
@@ -130,6 +147,7 @@ impl Conn {
         match &self.io {
             Io::Plain(s) => hung_up(s),
             Io::Tls(s) => hung_up(lock(s).tcp()),
+            Io::Memory(_) => false,
         }
     }
 
@@ -149,6 +167,7 @@ impl Conn {
                 let _ = s.shutdown(std::net::Shutdown::Both);
             }
             Io::Tls(s) => lock(s).abandon(),
+            Io::Memory(_) => {}
         }
     }
 }
@@ -189,6 +208,7 @@ impl Read for Conn {
         match &mut self.io {
             Io::Plain(s) => s.read(buf),
             Io::Tls(s) => lock(s).read(buf),
+            Io::Memory(_) => Ok(0),
         }
     }
 }
@@ -198,6 +218,10 @@ impl Write for Conn {
         match &mut self.io {
             Io::Plain(s) => s.write(buf),
             Io::Tls(s) => lock(s).write(buf),
+            Io::Memory(m) => {
+                m.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(buf);
+                Ok(buf.len())
+            }
         }
     }
 
@@ -205,6 +229,7 @@ impl Write for Conn {
         match &mut self.io {
             Io::Plain(s) => s.flush(),
             Io::Tls(s) => lock(s).flush(),
+            Io::Memory(_) => Ok(()),
         }
     }
 }

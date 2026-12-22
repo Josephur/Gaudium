@@ -987,6 +987,17 @@ fn print_usage() {
          \x20                       slower upload is cut off, so slow clients cannot hold the\n\
          \x20                       quota or the file count. An upload of unknown size (chunked)\n\
          \x20                       reserves 4 MiB and grows its reservation as its bytes arrive\n\
+         \x20 --batch-dir <dir>     Serve request batches (/v1/messages/batches and /v1/batches, the\n\
+         \x20                       latter reading its input from and writing its results to the\n\
+         \x20                       Files API) with every batch kept in <dir>, also across restarts.\n\
+         \x20                       A batch's requests run one at a time behind interactive ones, only\n\
+         \x20                       on a resident model, and never keep the card from the idle rules\n\
+         \x20                       (docs/batches.md). Off by default: the paths answer 400\n\
+         \x20 --batch-quota-gb <N>  With --batch-dir: GiB all batches may hold together, requests\n\
+         \x20                       and results (decimals allowed; default: 8)\n\
+         \x20 --batch-max-requests <N>  With --batch-dir: most requests in one batch (default: 10000)\n\
+         \x20 --batch-max-mb <N>    With --batch-dir: most MiB of requests in one batch (default: 256)\n\
+         \x20 --batch-keep-days <N> With --batch-dir: days an ended batch is kept (default: 29)\n\
          \n\
          \x20 GAUDIUM_MODEL_REGISTRY Private model management directory for supervised servers.\n\
          Live status environment variables:\n\
@@ -4864,6 +4875,11 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
     let mut debug_endpoints = false;
     let mut xray = false;
     let mut files_dir: Option<PathBuf> = None;
+    let mut batch_dir: Option<PathBuf> = None;
+    let mut batch_quota_gb: Option<f64> = None;
+    let mut batch_max_requests: Option<u64> = None;
+    let mut batch_max_mb: Option<f64> = None;
+    let mut batch_keep_days: Option<u64> = None;
     let mut files_quota_gb: Option<f64> = None;
     let mut files_max_mb: Option<f64> = None;
     let mut files_max_count: Option<u64> = None;
@@ -5621,6 +5637,31 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
                         })?,
                 );
             }
+            "--batch-dir" => batch_dir = Some(PathBuf::from(next_val(&mut i, "--batch-dir")?)),
+            "--batch-quota-gb" => {
+                batch_quota_gb = Some(parse_amount(&next_val(&mut i, "--batch-quota-gb")?, "--batch-quota-gb")?)
+            }
+            "--batch-max-mb" => {
+                batch_max_mb = Some(parse_amount(&next_val(&mut i, "--batch-max-mb")?, "--batch-max-mb")?)
+            }
+            "--batch-max-requests" => {
+                let s = next_val(&mut i, "--batch-max-requests")?;
+                batch_max_requests = Some(
+                    s.parse()
+                        .ok()
+                        .filter(|n| (1..=1_000_000).contains(n))
+                        .ok_or_else(|| format!("invalid --batch-max-requests '{s}' (1 to 1000000)"))?,
+                );
+            }
+            "--batch-keep-days" => {
+                let s = next_val(&mut i, "--batch-keep-days")?;
+                batch_keep_days = Some(
+                    s.parse()
+                        .ok()
+                        .filter(|n| (1..=3650).contains(n))
+                        .ok_or_else(|| format!("invalid --batch-keep-days '{s}' (1 to 3650)"))?,
+                );
+            }
             other => return Err(format!("unknown --serve flag '{other}'")),
         }
         i += 1;
@@ -5712,6 +5753,21 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
                     --files-min-rate-kb need --files-dir"
             .into());
     }
+    if batch_dir.is_none()
+        && (batch_quota_gb.is_some() || batch_max_mb.is_some() || batch_max_requests.is_some() || batch_keep_days.is_some())
+    {
+        return Err("--batch-quota-gb, --batch-max-mb, --batch-max-requests and --batch-keep-days need --batch-dir".into());
+    }
+    let batches = {
+        use gaudium::server::batches as b;
+        b::BatchOptions {
+            dir: batch_dir,
+            quota_bytes: batch_quota_gb.map_or(b::DEFAULT_QUOTA_BYTES, |g| (g * (1u64 << 30) as f64) as u64),
+            max_requests: batch_max_requests.unwrap_or(b::DEFAULT_MAX_REQUESTS),
+            max_input_bytes: batch_max_mb.map_or(b::DEFAULT_MAX_INPUT_BYTES, |m| (m * (1u64 << 20) as f64) as u64),
+            keep_secs: batch_keep_days.unwrap_or(b::DEFAULT_KEEP_DAYS) * 86_400,
+        }
+    };
     let files = gaudium::server::file_store::FileStoreOptions {
         dir: files_dir,
         quota_bytes: files_quota_gb.map_or(
@@ -5823,6 +5879,7 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
         profile,
         response_store,
         files,
+        batches,
         turn_prefill,
         vdec,
         loop_guard,

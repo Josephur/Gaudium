@@ -118,7 +118,7 @@ fn store<'a>(state: &'a AppState, shape: Shape, stream: &mut Conn) -> Option<&'a
 }
 
 /// Unix seconds as RFC 3339 (`2025-04-15T18:37:24Z`).
-fn rfc3339(secs: u64) -> String {
+pub(super) fn rfc3339(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
     // civil date from days since 1970-01-01 (proleptic Gregorian)
