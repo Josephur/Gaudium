@@ -5357,7 +5357,9 @@ fn unbacked_lane_sampling_options_are_rejected_before_generation() {
     for extra in [r#","presence_penalty":0.5"#.to_owned(), format!(",{PERSON}")] {
         let (status, r) = h.chat(&extra);
         assert_eq!(status, 400, "{}", r.dump());
-        assert!(s(&r, &["error", "message"]).contains("--parallel"), "{}", r.dump());
+        // Gemma 4 applies them on no lane count, so the refusal must not send the user to --parallel
+        let msg = s(&r, &["error", "message"]);
+        assert!(msg.contains("its engine does not apply them yet") && !msg.contains("--parallel"), "{}", r.dump());
     }
     assert!(h.prompts.lock().unwrap().is_empty());
 }

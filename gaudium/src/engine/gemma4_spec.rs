@@ -2293,7 +2293,8 @@ pub(super) fn decode(
 
     let ks = eng.specrt.as_ref().expect("spec runtime").cfg.ks.clone();
     let kmax = ks[0] as usize;
-    let mut policy = G4Widths::new(&ks);
+    // [step] a measurement request may pin one of the loaded widths (`spec_k` / `force_draft_k`)
+    let mut policy = G4Widths::new(&crate::engine::option_support::pinned_widths(&ks, params)?);
     stats.accept_hist = vec![0; kmax + 1];
     stats.verified = vec![0; kmax];
     let addr = |eng: &Gemma4Engine, name: &str| -> Result<u64, String> {
@@ -2544,7 +2545,8 @@ pub(super) fn decode_sampled(
 
     let ks = eng.specrt.as_ref().expect("spec runtime").cfg.ks.clone();
     let kmax = ks[0] as usize;
-    let mut policy = G4Widths::new(&ks);
+    // [step] a measurement request may pin one of the loaded widths (`spec_k` / `force_draft_k`)
+    let mut policy = G4Widths::new(&crate::engine::option_support::pinned_widths(&ks, params)?);
     stats.accept_hist = vec![0; kmax + 1];
     stats.verified = vec![0; kmax];
     let addr = |eng: &Gemma4Engine, name: &str| -> Result<u64, String> {
@@ -2610,18 +2612,9 @@ pub(super) fn decode_sampled(
 
         // host-sampled accept: rows are read and sampled only up to the first mismatch
         let ids = read_i32s(eng, ids0, t as usize)?;
-        let mut toks: Vec<i32> = Vec::with_capacity(t as usize);
-        for i in 0..t as usize {
-            let tok = eng.sample_from_logits(
-                logits + i as u64 * row_bytes,
-                params,
-                (cursor + i as u64) as u32,
-            )?;
-            toks.push(tok);
-            if i + 1 >= t as usize || ids[i + 1] != tok {
-                break;
-            }
-        }
+        let toks = crate::engine::qwen3::spec::chain_emit(&ids[..t as usize], |i| {
+            eng.sample_from_logits(logits + i as u64 * row_bytes, params, (cursor + i as u64) as u32)
+        })?;
         let n_emit = toks.len();
         let a = n_emit - 1;
         let step_ms = t_step.elapsed().as_secs_f64() * 1000.0;

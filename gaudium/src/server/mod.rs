@@ -1376,6 +1376,16 @@ impl AppState {
 
     fn offers_ghosts(&self, idx: usize) -> bool {
         self.cfg.ghost_drafts
+            && (if self.is_direct(idx) {
+                true
+            } else {
+                // a graph-path engine whose speculative steps report no drafts offers none
+                crate::engine::option_support::honours(
+                    self.models[idx].spec.family,
+                    crate::engine::option_support::LoadOption::GhostDrafts,
+                )
+                .is_ok()
+            })
             && (!self.is_direct(idx)
                 || self
                     .comparison
@@ -1481,6 +1491,7 @@ impl AppState {
         // (only a server with a feature on the NIC cores says so: nothing is added without one)
         weight_control::props(self, idx, &mut out);
         out.push_str(&insight::props_member(self.insight_off(idx).as_deref(), &self.models[idx].id, self.models[idx].spec.family));
+        out.push_str(&crate::engine::option_support::props_member(self.insight_off(idx).as_deref()));
         // (only a server started with --ghost-drafts says so: nothing is added without it)
         out.push_str(&ghost::props_member(self.offers_ghosts(idx)));
         // what this model is and how it runs (the same description the event stream carries)
@@ -1500,7 +1511,14 @@ impl AppState {
         out.push_str(&format!(",\"prefix_cache\":{prefix}"));
         // the host-RAM tier: what it holds for every model (null: off), and the resident
         // engine's measured rates while this model is on the card
-        let cache_ram = match &self.host_cache {
+        // (null too for a model whose engine keeps nothing in it)
+        let takes_ram = self.is_direct(idx)
+            || crate::engine::option_support::honours(
+                self.models[idx].spec.family,
+                crate::engine::option_support::LoadOption::CacheRam,
+            )
+            .is_ok();
+        let cache_ram = match self.host_cache.as_ref().filter(|_| takes_ram) {
             Some(c) => {
                 let facts = {
                     let s = self.slot.lock().unwrap();
@@ -1766,6 +1784,7 @@ impl AppState {
         let (mut qcfg, drafter_dir) = engine_config_of(&self.cfg, &m.id, &m.dir, m.max_ctx);
         qcfg.q4_step_prefill = matches!(self.comparison, Some(direct::Comparison::WaveSteps));
         qcfg.host_cache = self.host_cache.clone();
+        qcfg.cache_ram_asked = self.cfg.cache_ram_bytes.is_some();
         if let Some(direct::Comparison::Aliases(routes)) = &self.comparison {
             if let Some(route) = routes.get(&m.id) {
                 route.configure(&mut qcfg);
@@ -2938,13 +2957,10 @@ fn engine_config_of(
             }
         }
         // the other chain drafters take the lookup rows: one wider step beside their own
-        let qwen = spec.as_ref().is_some_and(|s| {
-            !matches!(
-                s.family,
-                ModelFamily::Gemma4 | ModelFamily::Inkling2 | ModelFamily::Qwen4Moe
-            )
-        });
-        let chain = qwen && !spec.as_ref().is_some_and(|s| s.family == ModelFamily::MuseGlimmer)
+        let takes_rows = spec
+            .as_ref()
+            .is_some_and(|s| crate::engine::chain_takes_lookup_rows(s.family));
+        let chain = takes_rows
             && match &method {
                 SpecMethod::DFlash2 { .. } => true,
                 SpecMethod::Mtp { tree, .. } => tree.is_none(),
@@ -6870,10 +6886,12 @@ fn run_prompt(
             &format!(
                 "model '{}' does not apply {what}{}",
                 m.id,
-                if m.lanes > 1 {
+                if m.lanes <= 1 && crate::engine::applies_penalties(m.spec.family, 2) {
+                    " on one lane (serve it with --parallel above 1)"
+                } else if m.lanes > 1 && crate::engine::applies_penalties(m.spec.family, 1) {
                     " while it is served with lanes (--parallel)"
                 } else {
-                    " (only the Qwen-family engine applies them so far)"
+                    " (its engine does not apply them yet)"
                 }
             ),
         );
@@ -6971,7 +6989,7 @@ fn run_prompt(
         !is_greedy,
         lp_top.is_some(),
         m.lanes <= 1
-            && m.spec.family != ModelFamily::Qwen4Moe
+            && crate::engine::spec_logprobs(m.spec.family)
             && drafter.is_some_and(|d| d.tree.is_none()),
     );
     let method = if !uses_spec {
@@ -9090,7 +9108,7 @@ fn build_model_chat_prompt(
     body: &JsonValue,
     preopen_think: bool,
 ) -> Result<String, String> {
-    if m.spec.family == ModelFamily::Gemma4 {
+    if builtin_template(m.spec.family) == BuiltinTemplate::Gemma4 {
         build_gemma4_chat_prompt(
             body,
             requested_thinking(body, false),
@@ -9163,10 +9181,32 @@ pub fn build_gemma4_chat_prompt(
     Ok(out)
 }
 
+/// The built-in text template of a family (a model without a chat template of its own). Every
+/// family answers, so a new one does not fall through to ChatML unseen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuiltinTemplate {
+    ChatMl,
+    Gemma4,
+}
+
+fn builtin_template(family: ModelFamily) -> BuiltinTemplate {
+    match family {
+        ModelFamily::Qwen3
+        | ModelFamily::Qwen3Moe
+        | ModelFamily::Qwen35Dense
+        | ModelFamily::Qwen35Moe
+        | ModelFamily::Qwen4Moe => BuiltinTemplate::ChatMl,
+        ModelFamily::Gemma4 | ModelFamily::Gemma4Assistant => BuiltinTemplate::Gemma4,
+        // their checkpoints carry their own template; ChatML is only the fallback of a copy
+        // without one
+        ModelFamily::Inkling2 | ModelFamily::MuseGlimmer => BuiltinTemplate::ChatMl,
+    }
+}
+
 /// The reasoning tags of a family's built-in text template (a model without a chat template).
 fn builtin_format(family: ModelFamily) -> OutputFormat {
     let mut f = OutputFormat::default();
-    if family == ModelFamily::Gemma4 {
+    if builtin_template(family) == BuiltinTemplate::Gemma4 {
         // Gemma 4 writes its reasoning as a channel between two special tokens
         f.think_open = "<|channel>thought\n".into();
         f.think_close = "<channel|>".into();
