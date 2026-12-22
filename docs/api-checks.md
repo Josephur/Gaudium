@@ -1,6 +1,6 @@
 # Client and tokenizer checks (no card)
 
-Three scripts in `tools/api_check/` check the server against real clients and the tokenizers against their
+Four scripts in `tools/api_check/` check the server against real clients and the tokenizers against their
 reference library. None of them opens the card: the two client checks start the server with the card-free
 mock engine (`gaudium --serve --mock-engine`, see `gaudium --help`), which reads only a model's
 `config.json`, tokenizer and chat template. Each starts its own server on a free loopback port and stops it
@@ -21,6 +21,18 @@ blocks and their return in the history, a tool loop plain and streamed with `too
 the error shapes of a bad request and of a wrong API key (a second server runs with `--api-key`). With
 `--base-url <url>` it checks a running server instead; add `--engine` for a real engine, where only the
 structure of the replies is checked.
+
+## The OpenAI Python SDK against the Responses API
+
+```bash
+uv run --with openai tools/api_check/openai_responses_check.py \
+    --gaudium target/release/gaudium --model-dir <Qwen3.5 / 3.8 checkpoint>
+```
+
+Checks `responses.input_tokens.count` against `usage.input_tokens` of the same `responses.create`, for plain
+input, for instructions with a function tool, and for a request that continues from a stored response
+(`previous_response_id`), and the error shape of an unknown previous response. With `--base-url <url>` it
+checks a running server instead. Both SDK checks start their servers through `tools/api_check/mock_server.py`.
 
 ## Claude Code against the Messages API
 

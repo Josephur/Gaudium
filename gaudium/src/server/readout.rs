@@ -433,6 +433,10 @@ pub(super) struct Timings {
     pub launches: Option<u64>,
     pub draft_n: u64,
     pub draft_n_accepted: u64,
+    /// Host-sampled rows drawn from the card's top-64 shortlist, and rows read in full (left
+    /// out when the engine sampled no row on the host).
+    pub shortlist_rows: u64,
+    pub full_rows: u64,
 }
 
 impl Timings {
@@ -473,6 +477,12 @@ impl Timings {
             out.push_str(&format!(
                 ",\"launches\":{l},\"draft_n\":{},\"draft_n_accepted\":{}",
                 self.draft_n, self.draft_n_accepted
+            ));
+        }
+        if self.shortlist_rows + self.full_rows > 0 {
+            out.push_str(&format!(
+                ",\"shortlist_rows\":{},\"full_rows\":{}",
+                self.shortlist_rows, self.full_rows
             ));
         }
         out.push('}');
@@ -1036,8 +1046,19 @@ mod tests {
             launches: Some(10),
             draft_n: 110,
             draft_n_accepted: 30,
+            ..Timings::default()
         };
         let v = json::parse_json(&t.json()).unwrap();
+        assert!(v.get("shortlist_rows").is_none() && v.get("full_rows").is_none());
+        // host-sampled rows: both counts appear, a fallback row among the full ones
+        let sampled = Timings {
+            shortlist_rows: 37,
+            full_rows: 4,
+            ..t
+        };
+        let v = json::parse_json(&sampled.json()).unwrap();
+        assert_eq!(v.get("shortlist_rows").and_then(|x| x.as_u64()), Some(37));
+        assert_eq!(v.get("full_rows").and_then(|x| x.as_u64()), Some(4));
         assert_eq!(v.get("launches").and_then(|x| x.as_u64()), Some(10));
         assert_eq!(v.get("draft_n_accepted").and_then(|x| x.as_u64()), Some(30));
         assert!(
@@ -1057,6 +1078,7 @@ mod tests {
         for absent in [
             "launches",
             "draft_n",
+            "shortlist_rows",
             "prompt_per_second",
             "predicted_per_second",
         ] {

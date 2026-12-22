@@ -96,6 +96,7 @@ pub const ROUTES: &[Route] = &[
     route("POST", "/v1/messages/count_tokens", Inference),
     // the Responses API: a response is made, read, cancelled and deleted by its own client
     route("POST", "/v1/responses", Inference),
+    route("POST", "/v1/responses/input_tokens", Inference),
     Route {
         method: Some("GET"),
         path: RoutePath::Prefix("/v1/responses/"),
@@ -384,6 +385,7 @@ mod tests {
             ("POST", "/completions"),
             ("POST", "/v1/completions"),
             ("POST", "/v1/responses"),
+            ("POST", "/v1/responses/input_tokens"),
             ("GET", "/v1/responses/resp_1"),
             ("GET", "/v1/responses/resp_1/input_items"),
             ("DELETE", "/v1/responses/resp_1"),

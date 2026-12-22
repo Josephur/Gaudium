@@ -6713,19 +6713,39 @@ fn a_thinking_budget_closes_the_reasoning_and_the_answer_follows() {
     assert_eq!(s(&r, &["choices", "0", "finish_reason"]), "length");
     assert_eq!(h.prompts.lock().unwrap().len(), 4);
 
-    // with `reasoning_format: "none"` the budget is not applied, and `ignored` says so
-    h.script(&format!("{thought}\n</think>\n\nshown"));
+    // with `reasoning_format: "none"` the reasoning stays in the content, and the budget still
+    // closes it at the cap: the same tokens and the same second prompt as with the split form
+    h.script(&format!("{thought}\n</think>\n\nnever shown"));
+    h.script("\n\nThe answer.");
     let (status, r) = h.chat(
-        r#","max_tokens":64,"thinking_budget_tokens":4,"reasoning_format":"none""#,
+        r#","max_tokens":64,"thinking_budget_tokens":4,"reasoning_format":"none","gaudium_return_tokens":true"#,
     );
     assert_eq!(status, 200, "{}", r.dump());
-    let ignored = at(&r, &["gaudium", "ignored"]).dump();
-    assert!(
-        ignored.contains("thinking_budget_tokens") && ignored.contains("reasoning_format"),
-        "{ignored}"
+    let ignored = r.get("gaudium").and_then(|g| g.get("ignored")).map(JsonValue::dump);
+    assert!(ignored.is_none(), "{ignored:?}");
+    let msg = at(&r, &["choices", "0", "message"]);
+    assert!(msg.get("reasoning_content").is_none(), "{}", r.dump());
+    assert_eq!(
+        s(msg, &["content"]),
+        format!("{}</think>\n\nThe answer.", tok.decode(&kept, false))
     );
-    assert!(s(&r, &["choices", "0", "message", "content"]).contains("shown"));
-    assert_eq!(h.prompts.lock().unwrap().len(), 5);
+    assert_eq!(at(&r, &["gaudium", "tokens"]).dump(), ids_json(&want));
+    assert_eq!(at(&r, &["gaudium", "thinking", "reasoning_tokens"]).as_u64(), Some(4));
+    assert_eq!(
+        at(&r, &["gaudium", "thinking", "forced_close"]),
+        &JsonValue::Bool(true)
+    );
+    let prompts = h.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 6);
+    assert_eq!(prompts[5], prompts[1]);
+    // a reply that closes its reasoning inside the budget runs once, its text as generated
+    h.script("short\n</think>\n\nDone.");
+    let (status, r) = h.chat(
+        r#","max_tokens":64,"thinking_budget_tokens":40,"reasoning_format":"none""#,
+    );
+    assert_eq!(status, 200, "{}", r.dump());
+    assert_eq!(s(&r, &["choices", "0", "message", "content"]), "short\n</think>\n\nDone.");
+    assert_eq!(h.prompts.lock().unwrap().len(), 7);
 
     // a completion has no reasoning span: the budget is not applied (one generation, the text
     // as generated) and the field is reported as unknown
@@ -6748,7 +6768,7 @@ fn a_thinking_budget_closes_the_reasoning_and_the_answer_follows() {
         "{text}"
     );
     assert!(r.get("gaudium").and_then(|g| g.get("thinking")).is_none(), "{text}");
-    assert_eq!(h.prompts.lock().unwrap().len(), 6);
+    assert_eq!(h.prompts.lock().unwrap().len(), 8);
 }
 
 /// A report whose tokens the server replaced (a thinking-budget cut) or joined gives its rates
@@ -7207,6 +7227,52 @@ fn responses_refusals_name_the_field() {
     assert_eq!(status, 404, "{text}");
     let (status, _) = h.post("/v1/responses/resp_missing/cancel", "");
     assert_eq!(status, 404);
+}
+
+#[test]
+fn responses_input_tokens_count_what_the_request_runs_and_store_nothing() {
+    let h = harness();
+    let count = |body: &str| {
+        let (status, text) = h.post("/v1/responses/input_tokens", body);
+        assert_eq!(status, 200, "{text}");
+        let j = json::parse_json(&text).unwrap();
+        assert_eq!(s(&j, &["object"]), "response.input_tokens", "{text}");
+        at(&j, &["input_tokens"]).as_u64().unwrap()
+    };
+    let usage = |text: &str| {
+        let r = json::parse_json(text).unwrap();
+        (s(&r, &["id"]).to_string(), at(&r, &["usage", "input_tokens"]).as_u64().unwrap())
+    };
+    let held = h.state.responses.held();
+    // plain input, then instructions and a tool on top: each equals the generation's usage
+    let plain = r#"{"model":"any","input":"Hi"}"#;
+    let n_plain = count(plain);
+    assert_eq!(h.state.responses.held(), held, "a count stores nothing");
+    h.script("</think>\n\nHello.");
+    let (status, text) = h.post("/v1/responses", plain);
+    assert_eq!(status, 200, "{text}");
+    let (first, used) = usage(&text);
+    assert_eq!(n_plain, used);
+    let rich = r#"{"model":"any","instructions":"Be brief.","input":"Hi","tools":[{"type":"function","name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}]}"#;
+    let n_rich = count(rich);
+    assert!(n_rich > n_plain, "{n_rich} vs {n_plain}");
+    h.script("</think>\n\nOk.");
+    assert_eq!(usage(&h.post("/v1/responses", rich).1).1, n_rich);
+    // continuing from a stored response counts its history too
+    let next = format!(r#"{{"model":"any","previous_response_id":"{first}","input":"And again?"}}"#);
+    let n_next = count(&next);
+    assert!(n_next > n_plain, "{n_next} vs {n_plain}");
+    h.script("</think>\n\nAgain.");
+    assert_eq!(usage(&h.post("/v1/responses", &next).1).1, n_next);
+    // errors in the Responses shape: an unknown previous response, bad JSON
+    let (status, text) = h.post(
+        "/v1/responses/input_tokens",
+        r#"{"previous_response_id":"resp_missing","input":"Hi"}"#,
+    );
+    assert!(status == 400 || status == 404, "{status}: {text}");
+    assert!(text.contains("resp_missing"), "{text}");
+    let (status, text) = h.post("/v1/responses/input_tokens", "{");
+    assert_eq!(status, 400, "{text}");
 }
 
 #[test]

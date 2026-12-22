@@ -615,10 +615,58 @@ pub fn append_wave_moe_bf16(
     )
 }
 
-/// Direct-SCAL opt-in wide prompt grouped BF16 routed MoE (`C = 8`):
+/// The checked geometry of a Direct-SCAL wide prompt grouped BF16 routed MoE (`C = 8`):
 /// - `T = 128`: `6` lists of `64` slots (`S = 384`) covering `D + floor((1024 - D)/8) <= 352`;
 /// - `T = 256`: `8` lists of `64` slots (`S = 512`) covering `D + floor((2048 - D)/8) <= 480`.
-/// Keeps Synapse BF16 Wave MME (`WAVE_BF16_MAX_T = 64`) untouched.
+///
+/// Only [`DirectGrouped::new`] makes one, so a graph builder that holds it has already
+/// refused any other width or expert layout with an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DirectGrouped {
+    t: u64,
+    geom: WaveGeometry,
+}
+
+impl DirectGrouped {
+    // TODO(rusty-bends-overhaul): With K = 8, NE = 256, C = 8:
+    //   T = 128 -> max_{1 <= D <= 256} (D + floor((1024 - D)/8)) = 352 <= 6 * 64 = 384;
+    //   T = 256 -> max_{1 <= D <= 256} (D + floor((2048 - D)/8)) = 480 <= 8 * 64 = 512;
+    //   any other (T, K, NE) is refused before a graph or the card is touched.
+    pub(crate) fn new(t: u64, experts_per_tok: u64, n_experts: u64) -> Result<Self, String> {
+        let (req_slots, n_waves) = match (t, experts_per_tok, n_experts) {
+            (128, 8, 256) => (352, 6),
+            (256, 8, 256) => (480, 8),
+            _ => {
+                return Err(format!(
+                    "direct grouped BF16 MoE requires T in {{128, 256}}, K=8, NE=256 \
+                     (got T={t}, K={experts_per_tok}, NE={n_experts})"
+                ));
+            }
+        };
+        Ok(Self {
+            t,
+            geom: WaveGeometry {
+                c: 8,
+                req_slots,
+                wave_slots: 64,
+                n_waves,
+                total_slots: 64 * n_waves,
+            },
+        })
+    }
+
+    /// The prompt rows (`T`) the geometry was checked for.
+    pub(crate) fn rows(&self) -> u64 {
+        self.t
+    }
+
+    pub(crate) fn geometry(&self) -> WaveGeometry {
+        self.geom
+    }
+}
+
+/// Direct-SCAL opt-in wide prompt grouped BF16 routed MoE with a checked [`DirectGrouped`]
+/// geometry. Keeps Synapse BF16 Wave MME (`WAVE_BF16_MAX_T = 64`) untouched.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_wave_moe_bf16_direct_grouped(
     gb: &mut GraphBuilder,
@@ -630,36 +678,10 @@ pub(crate) fn append_wave_moe_bf16_direct_grouped(
     sr: TensorId,
     wpfx: &str,
     lpfx: &str,
-    t: u64,
     meta_layer_idx: u64,
     dense_mme_before: &[NodeId],
+    grouped: DirectGrouped,
 ) -> NodeId {
-    // TODO(rusty-bends-overhaul): With K = 8, NE = 256, C = 8:
-    //   T = 128 -> max_{1 <= D <= 256} (D + floor((1024 - D)/8)) = 352 <= 6 * 64 = 384;
-    //   T = 256 -> max_{1 <= D <= 256} (D + floor((2048 - D)/8)) = 480 <= 8 * 64 = 512.
-    assert!(
-        matches!(t, 128 | 256) && spec.experts_per_tok == 8 && spec.n_experts == 256,
-        "direct grouped BF16 MoE requires T in {{128, 256}}, K=8, NE=256 (got T={t}, K={}, NE={})",
-        spec.experts_per_tok,
-        spec.n_experts
-    );
-    let geom = match t {
-        128 => WaveGeometry {
-            c: 8,
-            req_slots: 352,
-            wave_slots: 64,
-            n_waves: 6,
-            total_slots: 384,
-        },
-        256 => WaveGeometry {
-            c: 8,
-            req_slots: 480,
-            wave_slots: 64,
-            n_waves: 8,
-            total_slots: 512,
-        },
-        _ => unreachable!(),
-    };
     append_wave_moe_bf16_geom(
         gb,
         spec,
@@ -670,10 +692,10 @@ pub(crate) fn append_wave_moe_bf16_direct_grouped(
         sr,
         wpfx,
         lpfx,
-        t,
+        grouped.rows(),
         meta_layer_idx,
         dense_mme_before,
-        geom,
+        grouped.geometry(),
     )
 }
 
@@ -2252,6 +2274,23 @@ mod tests {
             }"#,
         )
         .expect("qwen4 spec")
+    }
+
+    #[test]
+    fn direct_grouped_geometry_is_an_error_outside_k8_ne256_at_t128_or_t256() {
+        for (t, lists) in [(128, 6), (256, 8)] {
+            let g = DirectGrouped::new(t, 8, 256).unwrap();
+            assert_eq!(g.rows(), t);
+            let w = g.geometry();
+            assert_eq!((w.c, w.wave_slots, w.n_waves, w.total_slots), (8, 64, lists, 64 * lists));
+            // every expert's rows fit: D + floor((8T - D)/8) <= req_slots <= total_slots
+            assert!((1..=256u64).all(|d| d + (8 * t - d) / 8 <= w.req_slots));
+            assert!(w.req_slots <= w.total_slots);
+        }
+        for (t, k, ne) in [(64, 8, 256), (512, 8, 256), (128, 4, 256), (256, 8, 128), (128, 10, 512)] {
+            let err = DirectGrouped::new(t, k, ne).unwrap_err();
+            assert!(err.contains(&format!("T={t}, K={k}, NE={ne}")), "{err}");
+        }
     }
 
     #[test]

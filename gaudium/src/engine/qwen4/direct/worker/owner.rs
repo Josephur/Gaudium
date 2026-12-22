@@ -4,9 +4,17 @@
 use super::*;
 use std::sync::MutexGuard;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PickReply {
+    Token(i32),
+    NeedRow,
+    Rejected,
+}
+
 pub(crate) struct Remote {
     wire: Mutex<Link>,
     pub(super) rows: AtomicBool,
+    pub(super) shortlist: AtomicBool,
     pub(super) previews: AtomicBool,
     pub(crate) queue_member: Option<u32>,
 }
@@ -26,6 +34,9 @@ impl Remote {
     pub(crate) fn needs_row(&self) -> bool {
         self.rows.load(Ordering::Acquire)
     }
+    pub(crate) fn wants_shortlist(&self) -> bool {
+        self.rows.load(Ordering::Acquire) && self.shortlist.load(Ordering::Acquire)
+    }
     pub(crate) fn pick(&self, predicted: i32, row: &[u16]) -> io::Result<Option<i32>> {
         let mut w = self.link()?;
         w.row(predicted, row)?;
@@ -33,6 +44,20 @@ impl Remote {
             TOKEN => Ok(Some(w.id()?)),
             REJECTED => Ok(None),
             _ => Err(bad("missing Direct host pick")),
+        }
+    }
+    pub(crate) fn pick_shortlist(
+        &self,
+        predicted: i32,
+        row: &super::super::shortlist::ShortlistRow,
+    ) -> io::Result<PickReply> {
+        let mut w = self.link()?;
+        w.shortlist(predicted, row)?;
+        match w.code()? {
+            TOKEN => Ok(PickReply::Token(w.id()?)),
+            NEED_ROW => Ok(PickReply::NeedRow),
+            REJECTED => Ok(PickReply::Rejected),
+            _ => Err(bad("missing Direct shortlist pick")),
         }
     }
     pub(crate) fn cancelled(&self, n: u64) -> io::Result<bool> {
@@ -71,7 +96,13 @@ impl Remote {
             let max_new = w.recv()?;
             let stop_on_eos = w.flag()?;
             let extra_eos_ids = w.recv_ids(VOCAB)?;
-            self.rows.store(w.flag()?, Ordering::Release);
+            let rows = w.flag()?;
+            let shortlist = w.flag()?;
+            if shortlist && !rows {
+                return Err(bad("invalid Direct shortlist flag"));
+            }
+            self.rows.store(rows, Ordering::Release);
+            self.shortlist.store(shortlist, Ordering::Release);
             let sample_check = w.flag()?;
             let insight = w.flag()?.then(InsightTap::new);
             let base = w.recv()?;
@@ -168,6 +199,7 @@ fn run(ds: bool) -> io::Result<()> {
     let remote = Arc::new(Remote {
         wire: Mutex::new(w),
         rows: AtomicBool::new(false),
+        shortlist: AtomicBool::new(false),
         previews: AtomicBool::new(false),
         queue_member,
     });

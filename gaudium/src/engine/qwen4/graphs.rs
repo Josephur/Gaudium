@@ -2367,7 +2367,7 @@ fn append_q4_decoder_slots(
         routed_group,
         chunked_qsa,
         keep_cal,
-        false,
+        None,
     )
 }
 
@@ -2394,7 +2394,7 @@ fn append_q4_decoder_slots_mode(
     routed_group: u64,
     chunked_qsa: bool,
     keep_cal: bool,
-    direct_prompt: bool,
+    direct_prompt: Option<crate::engine::mme_moe::DirectGrouped>,
 ) -> (TensorId, Option<TensorId>) {
     let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
     let hid = spec.hidden;
@@ -2402,7 +2402,7 @@ fn append_q4_decoder_slots_mode(
     let lr = q4.hc_lowrank;
     let rw = hc_width(hc, hid);
     let t: u64 = slots.iter().map(|s| s.t).sum();
-    let fuse_hc = hc_comb_norm_ok(hid, hc) && (t <= 64 || direct_prompt);
+    let fuse_hc = hc_comb_norm_ok(hid, hc) && (t <= 64 || direct_prompt.is_some());
     let layer_node_start = gb.node_count();
 
     // 1. Attention / GDN Hyper-Connection read -> token mixer -> HC write (+ fused mhc norm)
@@ -2475,7 +2475,7 @@ fn append_q4_decoder_slots_mode(
             gdn_fast,
             keep_cal,
             fuse_wo_scale,
-            direct_prompt,
+            direct_prompt.is_some(),
         )
     };
     let (r_mid, mhc_xn) = if fuse_wo_scale {
@@ -2581,14 +2581,14 @@ fn append_q4_decoder_slots_mode(
         keep_cal,
         wpfx.starts_with('L'),
     );
-    let mlp_out = if direct_prompt {
+    let mlp_out = if let Some(grouped) = direct_prompt {
         crate::engine::moe::append_moe_sublayer_direct_grouped(
             gb,
             spec,
             x_mlp,
             wpfx,
             spfx,
-            t,
+            grouped,
             routed_group,
             Some(layer_node_start),
         )
@@ -3055,7 +3055,7 @@ fn append_q4_decoder_trunk_slots(
     gdn_fast: bool,
 ) -> (Vec<TensorId>, Option<TensorId>) {
     append_q4_decoder_trunk_slots_mode(
-        gb, spec, x0, rope_c, rope_s, slots, nch, lmax, write_ckpt, gdn_fast, false,
+        gb, spec, x0, rope_c, rope_s, slots, nch, lmax, write_ckpt, gdn_fast, None,
     )
 }
 
@@ -3071,7 +3071,7 @@ fn append_q4_decoder_trunk_slots_mode(
     lmax: u64,
     write_ckpt: bool,
     gdn_fast: bool,
-    direct_prompt: bool,
+    direct_prompt: Option<crate::engine::mme_moe::DirectGrouped>,
 ) -> (Vec<TensorId>, Option<TensorId>) {
     let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
     let hid = spec.hidden;
@@ -3161,18 +3161,22 @@ fn append_q4_decoder_trunk_slots_mode(
 /// writing directly to slot 0 of the opposite parity, fused `gaudium_hc_comb_norm`,
 /// exact gathered Top-512 QSA, and grouped routed MoE (`C = 8`: `6` lists / `S = 384`
 /// for `T = 128`, `8` lists / `S = 512` for `T = 256`).
-/// Never alters replay/decode/speculative/Synapse graphs.
+/// Never alters replay/decode/speculative/Synapse graphs. Any other width, precision or
+/// expert layout is an error, returned before a graph is built.
 pub(crate) fn build_q4_direct_prompt_step_graph(
     spec: &ModelSpec,
     lmax: u64,
     nch: u64,
     rows: u64,
-) -> GraphBuilder {
-    assert!(
-        matches!(rows, 128 | 256) && spec.moe_routed && !spec.fp8_weights && !spec.fp8_moe_experts,
-        "direct wide prompt step requires BF16 routed Qwen4 at T in {{128, 256}}, got T={rows}"
-    );
-    let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
+) -> Result<GraphBuilder, String> {
+    if !(spec.moe_routed && !spec.fp8_weights && !spec.fp8_moe_experts) {
+        return Err(format!(
+            "direct wide prompt step requires BF16 routed Qwen4 (got T={rows})"
+        ));
+    }
+    let grouped =
+        crate::engine::mme_moe::DirectGrouped::new(rows, spec.experts_per_tok, spec.n_experts)?;
+    let q4 = spec.qwen4.as_ref().ok_or("direct wide prompt step requires a Qwen4 spec")?;
     let hid = spec.hidden;
     let hc = q4.hc_count;
     let lr = q4.hc_lowrank;
@@ -3201,7 +3205,7 @@ pub(crate) fn build_q4_direct_prompt_step_graph(
         ns: 1,
     }];
     let (layer_out, pending_xn) = append_q4_decoder_trunk_slots_mode(
-        &mut gb, spec, x0, rope_c, rope_s, &slot, nch, lmax, false, true, true,
+        &mut gb, spec, x0, rope_c, rope_s, &slot, nch, lmax, false, true, Some(grouped),
     );
     let r = *layer_out.last().expect("at least one trunk layer");
     gb.set_fp8_weights(false);
@@ -3214,7 +3218,7 @@ pub(crate) fn build_q4_direct_prompt_step_graph(
     let logits = crate::engine::lm_head::add_lm_head(&mut gb, spec, h_final, rows, "logits", false);
     let tokens = gb.add_intermediate("tokens", i32s, &[1, rows]);
     gb.op_argmax_bf16("argmax", logits, tokens, 0);
-    gb
+    Ok(gb)
 }
 
 /// [`build_q4_decode_step_graph`] with optional vector-loaded GDN row kernel (`gdn_fast`).

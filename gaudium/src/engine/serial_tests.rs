@@ -69,6 +69,8 @@ fn serve_serial_clears_staged_images_when_audio_setup_fails() {
                 draft_accepted: 0,
                 sample_check_rows: 0,
                 sample_check_mismatches: 0,
+                shortlist_rows: 0,
+                full_rows: 0,
                 ttft_recipe_ms: 0.0,
                 reused_tokens: 0,
                 prefix_common: 0,

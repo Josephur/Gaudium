@@ -1275,13 +1275,13 @@ pub(crate) fn append_moe_sublayer_with(
         moe_mode,
         keep_cal,
         layer_node_start,
-        false,
+        None,
     )
 }
 
 /// Direct-SCAL opt-in wide prompt (`T = 128` or `256`) BF16 routed MoE sublayer using `C = 8`
 /// (`6` lists / `S = 384` for `T = 128`, `8` lists / `S = 512` for `T = 256`) without altering
-/// Synapse `WAVE_BF16_MAX_T = 64` eligibility.
+/// Synapse `WAVE_BF16_MAX_T = 64` eligibility. `grouped` is the checked geometry and width.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_moe_sublayer_direct_grouped(
     gb: &mut GraphBuilder,
@@ -1289,7 +1289,7 @@ pub(crate) fn append_moe_sublayer_direct_grouped(
     h2: TensorId,
     wpfx: &str,
     lpfx: &str,
-    t: u64,
+    grouped: crate::engine::mme_moe::DirectGrouped,
     routed_group: u64,
     layer_node_start: Option<usize>,
 ) -> TensorId {
@@ -1299,14 +1299,14 @@ pub(crate) fn append_moe_sublayer_direct_grouped(
         h2,
         wpfx,
         lpfx,
-        t,
+        grouped.rows(),
         true,
         routed_group,
         true,
         crate::verified::Q4MoeMode::Q4MoeBf16,
         false,
         layer_node_start,
-        true,
+        Some(grouped),
     )
 }
 
@@ -1324,7 +1324,7 @@ fn append_moe_sublayer_inner(
     moe_mode: crate::verified::Q4MoeMode,
     keep_cal: bool,
     layer_node_start: Option<usize>,
-    direct_grouped: bool,
+    direct_grouped: Option<crate::engine::mme_moe::DirectGrouped>,
 ) -> TensorId {
     let hid = spec.hidden;
     let ne = spec.n_experts;
@@ -1534,7 +1534,7 @@ fn append_moe_sublayer_inner(
             return sr;
         }
         let mo = lin(gb, m, &format!("{wpfx}W_down"), inter, hid, &format!("{lpfx}mo"));
-        if direct_grouped {
+        if let Some(grouped) = direct_grouped {
             assert!(
                 !fp8_routed && !keep_cal && wpfx.starts_with('L'),
                 "direct grouped BF16 MoE requires plain BF16 trunk layer"
@@ -1554,9 +1554,9 @@ fn append_moe_sublayer_inner(
                 sr,
                 wpfx,
                 lpfx,
-                t,
                 meta_idx,
                 &dense_mme_before,
+                grouped,
             );
             return sr;
         }

@@ -8,7 +8,8 @@
 //!   OpenAI text-completion shape, `/completion` in the native shape; see `completion.rs`)
 //! - The OpenAI Responses API (`POST /v1/responses`; stored responses at `GET` / `DELETE
 //!   /v1/responses/{id}`, `GET /v1/responses/{id}/input_items`, `POST /v1/responses/{id}/cancel`;
-//!   see `responses.rs`, `response_store.rs`)
+//!   input token counting at `POST /v1/responses/input_tokens`; see `responses.rs`,
+//!   `response_store.rs`)
 //! - The model list as server-sent events for a model picker (`/models/sse`)
 //! - Gaudium UI telemetry & card-lifecycle endpoints (`/gaudium/ui`, `/gaudium/engine`,
 //!   `/gaudium/live`, `/gaudium/events`, `/gaudium/count_tokens`, `/v1/chat/completions/control`)
@@ -4157,6 +4158,7 @@ fn handle_request(state: Arc<AppState>, mut stream: Conn, loopback: bool) {
         }
         ("POST", "/v1/messages/count_tokens") => handle_messages_count(&state, &req, &mut stream),
         ("POST", "/v1/responses") => handle_responses(&state, &req, &mut stream),
+        ("POST", "/v1/responses/input_tokens") => handle_responses_count(&state, &req, &mut stream),
         ("GET", p) if p.starts_with("/v1/responses/") => {
             handle_stored_response(&state, "GET", &p["/v1/responses/".len()..], &req, &mut stream);
         }
@@ -5905,6 +5907,57 @@ fn handle_responses(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Conn)
     run_chat(state, &t.chat, stream, api, t.ignored, fusion_admission, None);
 }
 
+/// `POST /v1/responses/input_tokens`: the input tokens `POST /v1/responses` would run for the
+/// same body, counted as that request is prepared (the same translation, `input_file` and
+/// document expansion, model, prompt and tokenization, so instructions, tools, files, images and
+/// `previous_response_id` count). Nothing is generated and no response is stored.
+fn handle_responses_count(state: &AppState, req: &HttpRequest, stream: &mut Conn) {
+    let api = Api::Responses;
+    let body_str = String::from_utf8_lossy(&req.body);
+    let Ok(mut val) = json::parse_json(&body_str) else {
+        api.error(stream, 400, "invalid_request_error", "invalid JSON body");
+        return;
+    };
+    let expanded = files::resolve_responses(state, req, &mut val)
+        .and_then(|()| expand_documents(state, req, &mut val, DocShape::Responses));
+    if let Err(e) = expanded {
+        api.error(stream, 400, "invalid_request_error", &e);
+        return;
+    }
+    let store_on = state.responses.limits().entries > 0;
+    // the id only names the translated request; it is never stored
+    let t = match responses::translate(&val, "resp_count", &|pid| state.responses.get(pid), store_on) {
+        Ok(t) => t,
+        Err(r) => {
+            write_json(
+                stream,
+                r.status,
+                &responses::error_json(&r.message, "invalid_request_error", r.param.as_deref()),
+            );
+            return;
+        }
+    };
+    let m = &state.models[state.find_model(t.chat.get("model").and_then(|v| v.as_str()))];
+    if m.is_embedding {
+        let msg = format!("model '{}' is an embedding model; use /v1/embeddings", m.id);
+        api.error(stream, 400, "invalid_request_error", &msg);
+        return;
+    }
+    // image and video sizes come from the files' headers: no pixels are decoded for a count
+    let counted = prepare_prompt(state.cfg.a2ui, m, &t.chat).and_then(|p| {
+        tokenize_prompt_with_media(m, &p, false, Some(DecodePass::Routed(&state.media)))
+            .map(|(ids, _, _)| ids.len())
+    });
+    match counted {
+        Ok(n) => write_json(
+            stream,
+            200,
+            &format!("{{\"object\":\"response.input_tokens\",\"input_tokens\":{n}}}"),
+        ),
+        Err(e) => api.error(stream, 400, "invalid_request_error", &e),
+    }
+}
+
 /// A response's in-flight entry; dropping it ends the entry (`ResponseStore::end`), so its
 /// bytes never stay counted after the request is gone.
 struct InFlight<'a> {
@@ -6085,6 +6138,8 @@ fn resumed_report(
         draft_accepted: first.draft_accepted + second.draft_accepted,
         sample_check_rows: first.sample_check_rows + second.sample_check_rows,
         sample_check_mismatches: first.sample_check_mismatches + second.sample_check_mismatches,
+        shortlist_rows: first.shortlist_rows + second.shortlist_rows,
+        full_rows: first.full_rows + second.full_rows,
         ..first
     };
     set_token_rates(&mut rep);
@@ -6772,12 +6827,6 @@ fn run_prompt(
             ));
             None
         }
-        Some(_) if !split_reasoning => {
-            ignored.push(format!(
-                "{think_field} (not applied with reasoning_format \"none\": the reasoning is not tracked apart from the content)"
-            ));
-            None
-        }
         Some(b) => Some(ThinkBudget::new(b, max_new, think_close_ids.len() as u64)),
     };
     // The answer after a forced close is a second generation. The penalties' counts carry over
@@ -7292,7 +7341,26 @@ fn run_prompt(
     struct Gen<'t> {
         decoder: StreamDecoder<'t>,
         parser: OutputParser,
+        /// With `reasoning_format: "none"` and a thinking budget: a parser that reads the same
+        /// text with the reasoning split off, only to tell where the reasoning span is (the
+        /// reply's own parser leaves it in the content and does not track it).
+        think_span: Option<OutputParser>,
         choices: Vec<usize>,
+    }
+    impl Gen<'_> {
+        /// The text read so far leaves the reply inside its reasoning span.
+        fn in_reasoning(&self) -> bool {
+            self.think_span
+                .as_ref()
+                .map_or_else(|| self.parser.in_reasoning(), OutputParser::in_reasoning)
+        }
+
+        fn feed(&mut self, text: &str) -> Delta {
+            if let Some(span) = &mut self.think_span {
+                span.feed(text);
+            }
+            self.parser.feed(text)
+        }
     }
     let n_out = n_choices as usize;
     let mut gens: Vec<Gen<'_>> = (0..runs)
@@ -7313,9 +7381,13 @@ fn run_prompt(
             if prompt.single_call {
                 parser.set_max_calls(1);
             }
+            let think_span = (think_budget.is_some() && !split_reasoning).then(|| {
+                OutputParser::new(prompt.reasoning_open, true, None, Vec::new(), m.format.clone())
+            });
             Gen {
                 decoder: StreamDecoder::new(&m.tokenizer),
                 parser,
+                think_span,
                 choices: choices::choices_of(r, runs, n_out),
             }
         })
@@ -7415,7 +7487,7 @@ fn run_prompt(
     // A forced tool call's opening is already in the prompt: each parser reads it first.
     if !prompt.forced_prefix.is_empty() {
         for g in gens.iter_mut() {
-            let d = g.parser.feed(&prompt.forced_prefix);
+            let d = g.feed(&prompt.forced_prefix);
             for &c in &g.choices {
                 outs[c].lock().unwrap().add(d.clone());
             }
@@ -7519,7 +7591,7 @@ fn run_prompt(
                 if think_cut.get().is_some() {
                     return;
                 }
-                match tb.step(g.parser.in_reasoning()) {
+                match tb.step(g.in_reasoning()) {
                     ThinkStep::Keep => {}
                     step @ (ThinkStep::Close | ThinkStep::End) => {
                         // The engine stops this generation; what runs next runs under a fresh
@@ -7589,7 +7661,7 @@ fn run_prompt(
                 let delta = if piece.is_empty() {
                     Delta::default()
                 } else {
-                    g.parser.feed(&piece)
+                    g.feed(&piece)
                 };
                 // a stop string, or the call limit: this generation ends here
                 if g.parser.stopped() {
@@ -8107,6 +8179,8 @@ fn run_prompt(
         launches,
         draft_n: rep.drafted,
         draft_n_accepted: rep.draft_accepted,
+        shortlist_rows: rep.shortlist_rows,
+        full_rows: rep.full_rows,
         // the prompt as reused + prefilled rows
         ..Timings::of_prompt(rep.prompt_tokens as u64, rep.reused_tokens)
     };
