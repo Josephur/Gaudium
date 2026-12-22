@@ -1,14 +1,12 @@
-//! Owner-local T=1 snapshots. The common prefix planner owns the replacement
-//! policy. The device owns private copies of KV, indexer and recurrent state.
+//! Prompt reuse of the T=1 decode loop. The slots, their copies and the common planner are
+//! shared ([`Snapshots`]); this file says which state of the model they hold.
 //! Only a drained prompt creates readable slots. Generation never writes them.
 use super::*;
-use crate::engine::qwen3::prefix_cache::{Plan, PrefixCache, PrefixStats};
-use g2cf_exec::{
-    arena::{Span, CACHE_LINE},
-    packets::dag::{EdmaTransfer, Node, Operation},
-    runtime::dag::PreparedDag,
-    tpc::Element,
+use crate::engine::{
+    direct_prefix::{Snapshots, MAX_SLOTS},
+    qwen3::prefix_cache::{Plan, PrefixCache, PrefixStats},
 };
+use g2cf_exec::arena::{Span, CACHE_LINE};
 
 pub(super) type Stats = Arc<Mutex<Option<PrefixStats>>>;
 
@@ -26,7 +24,7 @@ impl Layout {
         if count == 0 {
             return Ok(Self::default());
         }
-        if count > 16 {
+        if count > MAX_SLOTS {
             return Err("--q4-direct accepts --prefix-cache 0..16".into());
         }
         let bytes = plan.storage.prefix_bytes()?;
@@ -41,22 +39,8 @@ impl Layout {
         })
     }
 
-    fn spans(self, model: Span, weights: u64, pool: Span) -> Result<(Span, Vec<Span>)> {
-        let live = model.subspan(weights, self.bytes)?;
-        if pool.bytes() != self.total
-            || pool.overlaps(model)
-            || !live.address().is_multiple_of(CACHE_LINE)
-            || !pool.address().is_multiple_of(CACHE_LINE)
-        {
-            return Err("invalid Direct prefix allocation".into());
-        }
-        let slots = (0..self.count)
-            .map(|n| {
-                let start = n.checked_mul(self.bytes).ok_or("slot offset overflow")?;
-                Ok(pool.subspan(start, self.bytes)?)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok((live, slots))
+    fn live(self, model: Span, weights: u64) -> Result<Span> {
+        Ok(model.subspan(weights, self.bytes)?)
     }
 
     pub fn prepare(
@@ -66,137 +50,46 @@ impl Layout {
         weights: u64,
         lease: &Lease,
     ) -> Result<Cache> {
-        let mut slots = Vec::new();
-        if self.count > 0 {
-            lease.verify()?;
-            let pool = session.alloc_hbm(self.total)?;
-            let (live, copies) = self.spans(model.span(), weights, pool.span())?;
-            for dst in copies {
-                lease.verify()?;
-                slots.push(Slot {
-                    save: transfer(session, live, dst)?,
-                    restore: transfer(session, dst, live)?,
-                });
-            }
+        if self.count == 0 {
+            return Ok(Cache(Snapshots::off()));
         }
-        Ok(Cache {
-            table: PrefixCache::single_row(self.count, self.bytes),
-            slots,
-        })
+        let table = PrefixCache::single_row(self.count, self.bytes);
+        let live = self.live(model.span(), weights)?;
+        Ok(Cache(Snapshots::prepare(session, table, &[live], &|| lease.verify())?))
     }
 }
 
-fn transfer(session: &mut DagSession, src: Span, dst: Span) -> Result<PreparedDag> {
-    if src.bytes() != dst.bytes() {
-        return Err("partial Direct prefix copy".into());
-    }
-    // Byte copy. Both endpoints contain BF16 and FP32, with no conversion.
-    let copy = EdmaTransfer::linear(src, dst, src.bytes().try_into()?, Element::U32)?;
-    let program = session.prepare_edma_pipeline_host_clear(|_| {
-        Ok(vec![Node {
-            op: Operation::Edma(copy),
-            after: vec![],
-        }])
-    })?;
-    if program.uses_compact_mme() || program.edma_workers() == 0 || program.increments() == 0 {
-        return Err("invalid Direct prefix transfer".into());
-    }
-    session.verify_program(&program)?;
-    Ok(program)
-}
-
-struct Slot {
-    save: PreparedDag,
-    restore: PreparedDag,
-}
-
-pub(super) struct Cache {
-    table: PrefixCache,
-    slots: Vec<Slot>,
-}
+pub(super) struct Cache(Snapshots);
 
 impl Cache {
     pub fn stats(&self) -> Option<PrefixStats> {
-        self.table.enabled().then(|| self.table.stats())
+        self.0.stats()
     }
 
     pub fn verify(&self, session: &mut DagSession) -> Result<()> {
-        for slot in &self.slots {
-            session.verify_program(&slot.save)?;
-            session.verify_program(&slot.restore)?;
-        }
-        Ok(())
-    }
-
-    fn copy(
-        &self,
-        session: &mut DagSession,
-        index: usize,
-        save: bool,
-        lease: &Lease,
-    ) -> Result<()> {
-        let slot = self.slots.get(index).ok_or("invalid Direct prefix slot")?;
-        let program = if save { &slot.save } else { &slot.restore };
-        lease.verify()?;
-        let r = session.run(program)?;
-        if r.mme_patched != 0 || r.mme_skipped != 0 || r.mme_passthrough != 0 {
-            return Err("unexpected matrix work during Direct prefix copy".into());
-        }
-        Ok(())
+        self.0.verify(session)
     }
 
     // TODO(rusty-bends-overhaul): Only an exact strict prefix is reusable.
     // Cursor parity follows the absolute position and PLE replays the same
     // prompt IDs. A mismatched suffix must re-enter through a real input row.
     pub fn begin(&mut self, session: &mut DagSession, r: &Request, lease: &Lease) -> Result<Plan> {
-        if self.slots.is_empty() {
-            return Ok(Plan::default());
-        }
-        let plan = self
-            .table
-            .plan(&r.prompt, &[], r.params.cache_prompt, false);
-        if plan.resume >= r.prompt.len() as u64
-            || (plan.resume > 0) != plan.resume_slot.is_some()
-            || plan.resume > 0 && (!r.params.cache_prompt || plan.resume >= plan.lcp)
-        {
-            return Err("invalid Direct prefix match".into());
-        }
-        if let Some(index) = plan.resume_slot {
-            self.copy(session, index, false, lease)?;
-        }
-        Ok(plan)
+        self.0.begin(session, &r.prompt, &[], r.params.cache_prompt, &|| lease.verify())
     }
 
-    pub fn capture(
-        &self,
-        session: &mut DagSession,
-        plan: &Plan,
-        rows: u64,
-        lease: &Lease,
-    ) -> Result<()> {
-        if let Some(index) = plan.capture_at(rows) {
-            self.copy(session, index, true, lease)?;
-        }
-        Ok(())
+    pub fn capture(&self, session: &mut DagSession, plan: &Plan, rows: u64, lease: &Lease) -> Result<()> {
+        self.0.capture(session, plan, rows, &|| lease.verify())
     }
 
     // TODO(rusty-bends-overhaul): A skipped step, error or cancellation can
     // leave partially overwritten slots. Publish only after successful drain.
     pub fn end(&mut self, prompt: &[i32], result: &Result<GenReport>) {
-        if !self.table.enabled() {
-            return;
-        }
-        if let Ok(report) = result {
-            if !report.stopped_by_cancel {
-                let rows = prompt.len() as u64;
-                self.table.tiles_done(prompt, &[], rows);
-                self.table.prefill_end(prompt, &[], rows);
-                self.table
-                    .request_end(true, rows + report.generated_tokens.len() as u64);
-                return;
+        match result {
+            Ok(r) if !r.stopped_by_cancel => {
+                self.0.finished(prompt, &[], (prompt.len() + r.generated_tokens.len()) as u64)
             }
+            _ => self.0.failed(),
         }
-        self.table.request_end(false, 0);
     }
 }
 
@@ -219,30 +112,13 @@ mod tests {
         assert_eq!(layout.total, 16 * expected);
         let size = plan.storage.bytes();
         let weights = plan.storage.weights;
-        let mut arena = Arena::hbm(0x1001_6000_0000_0000, size + layout.total).unwrap();
+        let mut arena = Arena::hbm(0x1001_6000_0000_0000, size).unwrap();
         let model = arena.persistent(size, CACHE_LINE).unwrap();
-        let pool = arena.persistent(layout.total, CACHE_LINE).unwrap();
-        let (live, copies) = layout.spans(model, weights, pool).unwrap();
+        let live = layout.live(model, weights).unwrap();
         assert_eq!(live.address(), model.address() + weights);
         assert_eq!(live.bytes(), expected);
         assert!(live.bytes() < size - weights - plan.storage.step_io);
-        assert_eq!(copies.len(), 16);
-        for (i, &copy) in copies.iter().enumerate() {
-            assert!(pool.contains(copy));
-            assert_eq!(copy.bytes(), expected);
-            assert!(!copy.overlaps(model));
-            assert!(copies[..i].iter().all(|s| !copy.overlaps(*s)));
-            for (a, b) in [(copy, live), (live, copy)] {
-                EdmaTransfer::linear(a, b, expected as u32, Element::U32).unwrap();
-            }
-        }
-        assert!(layout
-            .spans(model, weights, pool.subspan(0, expected).unwrap())
-            .is_err());
-        assert!(layout
-            .spans(model, weights, model.subspan(0, layout.total).unwrap())
-            .is_err());
-        assert!(layout.spans(model, weights + 1, pool).is_err());
+        assert!(layout.live(model, size).is_err());
         assert_eq!(Layout::new(&plan, 0).unwrap().total, 0);
         assert!(Layout::new(&plan, 17).is_err());
         assert!(Layout::new(&plan, u64::MAX).is_err());
@@ -252,11 +128,8 @@ mod tests {
     fn single_row_reuse_is_strict_and_publishes_only_after_success() {
         for len in [1, 2, 3, 9, 31, 128, 4095] {
             let prompt = (0..len).collect::<Vec<i32>>();
-            let mut cache = Cache {
-                table: PrefixCache::single_row(8, 128),
-                slots: vec![],
-            };
-            let first = cache.table.plan(&prompt, &[], true, false);
+            let mut cache = Cache(Snapshots::of_table(PrefixCache::single_row(8, 128)));
+            let first = cache.0.table().plan(&prompt, &[], true, false);
             assert_eq!(first.resume, 0);
             assert!(first
                 .captures
@@ -265,14 +138,14 @@ mod tests {
             let ok = Ok(GenReport::default());
             cache.end(&prompt, &ok);
             assert_eq!(
-                cache.table.peek(&prompt, &[], true, false).resume,
+                cache.0.table().peek(&prompt, &[], true, false).resume,
                 len as u64 - 1
             );
-            assert_eq!(cache.table.peek(&prompt, &[], false, false).resume, 0);
+            assert_eq!(cache.0.table().peek(&prompt, &[], false, false).resume, 0);
             let mut fork = prompt.clone();
             fork[len as usize / 2] = 10000;
-            assert!(cache.table.peek(&fork, &[], true, false).resume <= (len / 2) as u64);
-            cache.table.plan(&prompt, &[], true, false);
+            assert!(cache.0.table().peek(&fork, &[], true, false).resume <= (len / 2) as u64);
+            cache.0.table().plan(&prompt, &[], true, false);
             cache.end(
                 &prompt,
                 &Ok(GenReport {
@@ -280,10 +153,10 @@ mod tests {
                     ..Default::default()
                 }),
             );
-            assert_eq!(cache.table.stats().held_positions, 0);
-            cache.table.plan(&prompt, &[], true, false);
+            assert_eq!(cache.0.table().stats().held_positions, 0);
+            cache.0.table().plan(&prompt, &[], true, false);
             cache.end(&prompt, &Err("rejected".into()));
-            assert_eq!(cache.table.stats().held_positions, 0);
+            assert_eq!(cache.0.table().stats().held_positions, 0);
         }
     }
 }

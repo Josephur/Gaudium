@@ -1340,6 +1340,10 @@ Generate options:
                         --fp8-calibrate --mg-direct <H6> writes; embeddings,
                         lm_head and K/V stay BF16. Kernels come from
                         GAUDIUM_MG_KERNELS or build/mg-kernels beside the binary.
+                        In --serve, one lane keeps the last prompt in HBM: --prefix-cache
+                        positions (at most 16, about 0.15 GiB each with a drafter,
+                        less without) of its sliding-window K/V are copied. A follow-up
+                        turn resumes at the last kept multiple of 1024 tokens.
   --mg-dflash2 <dir>    With --mg-direct --generate, use the matching assistant
                         at K=15. With --dfusion-file, --draft-model is also
                         accepted. Omit both to learn a seed with DFusion.

@@ -22,7 +22,7 @@ use super::{
     catalog::Slots,
     layout::{ModelLayout, DRAFT_SELECT_GEOM},
     product::Dense,
-    runtime::{DraftDags, EmbedRows, ResidentModel},
+    runtime::{DraftDags, ResidentModel},
     Result, DG_FC_IN, DG_KP, DG_KV_DIM, DG_LAYERS, DG_MASK_TOKEN, DG_Q_DIM, DRAFT_K, HEAD_DIM,
     HIDDEN, INTER, PREFILL_ROWS, ROWS, SELECTOR_RANK, SWA_RING, VOCAB,
     VOCAB_PAD,
@@ -34,10 +34,7 @@ use g2cf_exec::{
     packets::dag::{Node, Operation},
     runtime::dag::{DagBinder, DagSession},
 };
-use std::{
-    path::Path,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use std::path::Path;
 
 /// Sentinel cap passed to `mg_logit_softcap` when a drafter checkpoint sets no
 /// `final_logit_softcapping`: `1/65536 = 2^-16` is exact in IEEE-754 and keeps
@@ -1279,108 +1276,6 @@ pub(super) fn draft_block(
 // ---------------------------------------------------------------------------
 // Block-verified generation (greedy, lossless vs the K=0 target stream)
 // ---------------------------------------------------------------------------
-
-/// Prefill for a request the device drafter will draft for: the target's
-/// prompt pass, with the drafter's context K/V fed from the last
-/// `SWA_RING` prompt rows. Returns the target pick after the prompt, or
-/// `None` when the request was cancelled first.
-pub(super) fn prefill_with_draft(
-    resident: &mut ResidentModel,
-    embeds: &EmbedRows,
-    prompt: &[u32],
-    stop: &AtomicBool,
-    live: &crate::live_report::LiveReporter,
-    pick: super::sample::Choice,
-) -> Result<Option<u32>> {
-    let rows = ROWS as usize;
-    let context = resident.layout.context_tokens() as usize;
-    if prompt.is_empty() || prompt.len() > context {
-        return Err(format!("speculative prefill exceeds the {context} context").into());
-    }
-    let max_kv = resident.layout.max_kv_tokens() as usize;
-    // High-M (512-row) chunked prefill; 16-row blocks only near the context boundary.
-    let pf_rows = PREFILL_ROWS as usize;
-    let mut pos = 0usize;
-    let mut first_tok = None;
-    while pos < prompt.len() {
-        if stop.load(Ordering::Relaxed) {
-            return Ok(None);
-        }
-        let rem = prompt.len() - pos;
-        let pair_has_embeds = embeds.has_any_in(pos as u32, (pos + rem.min(2 * pf_rows)) as u32);
-        if resident.has_prefill_pair()
-            && rem > pf_rows
-            && pos + 2 * pf_rows <= max_kv
-            && !pair_has_embeds
-        {
-            let mut tok_a = [0u32; PREFILL_ROWS as usize];
-            tok_a.copy_from_slice(&prompt[pos..pos + pf_rows]);
-            let chunk_b = (rem - pf_rows).min(pf_rows);
-            let mut tok_b = [0u32; PREFILL_ROWS as usize];
-            tok_b[..chunk_b].copy_from_slice(&prompt[pos + pf_rows..pos + pf_rows + chunk_b]);
-            let last = pos + pf_rows + chunk_b == prompt.len();
-            resident.prefill_pair_512(&tok_a, &tok_b, pos as u32)?;
-            if pos + pf_rows + (SWA_RING as usize) > prompt.len() {
-                pf_context_update(resident)?;
-            }
-            if pos + pf_rows + chunk_b + (SWA_RING as usize) > prompt.len() {
-                pf_context_update_b(resident)?;
-            }
-            if last {
-                first_tok = Some(resident.prefill_readout_row_b(
-                    chunk_b - 1,
-                    pick,
-                    (pos + pf_rows + chunk_b - 1) as u32,
-                )?);
-            }
-            pos += pf_rows + chunk_b;
-        } else if pos + pf_rows <= max_kv {
-            let chunk = rem.min(pf_rows);
-            let mut tokens = [0u32; PREFILL_ROWS as usize];
-            tokens[..chunk].copy_from_slice(&prompt[pos..pos + chunk]);
-            let last = pos + chunk == prompt.len();
-            let mut chunk_embeds: Vec<(u32, &[u16])> = Vec::new();
-            for r in 0..chunk {
-                if let Some(row) = embeds.at((pos + r) as u32) {
-                    chunk_embeds.push((r as u32, row));
-                }
-            }
-            resident.prefill_chunk_256(&tokens, pos as u32, &chunk_embeds)?;
-            if pos + chunk + (SWA_RING as usize) > prompt.len() {
-                pf_context_update(resident)?;
-            }
-            if last {
-                first_tok = Some(resident.prefill_readout_row(chunk - 1, pick, (pos + chunk - 1) as u32)?);
-            }
-            pos += chunk;
-        } else {
-            let chunk = (prompt.len() - pos).min(rows);
-            let mut tokens = [0u32; ROWS as usize];
-            tokens[..chunk].copy_from_slice(&prompt[pos..pos + chunk]);
-            let last = pos + chunk == prompt.len();
-            let mut chunk_embeds: Vec<(u32, &[u16])> = Vec::new();
-            for r in 0..chunk {
-                if let Some(row) = embeds.at((pos + r) as u32) {
-                    chunk_embeds.push((r as u32, row));
-                }
-            }
-            resident.block_pass_embed(&tokens, pos as u32, last, &chunk_embeds)?;
-            if pos + chunk + (SWA_RING as usize) > prompt.len() {
-                context_update(resident)?;
-            }
-            if last {
-                first_tok = Some(if pick.sampled() {
-                    resident.pick_block_row(chunk - 1, pick, (pos + chunk - 1) as u32)?
-                } else {
-                    resident.block_argmax()?[chunk - 1]
-                });
-            }
-            pos += chunk;
-        }
-        live.prefill_progress(pos as u64);
-    }
-    Ok(first_tok)
-}
 
 /// The resident model as the device side of block-verified decoding. With
 /// `host` the DFlash2 drafter proposes; without it the proposals come from

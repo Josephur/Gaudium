@@ -53,7 +53,10 @@ use super::engine::{Engine, Host};
 use super::fusion::{self, Call, Mode, Pace, BLOCK};
 use crate::{
     engine::insight::direct::link as taps,
-    engine::qwen3::spec::{SpecConfig, SpecMethod},
+    engine::qwen3::{
+        prefix_cache::PrefixStats,
+        spec::{SpecConfig, SpecMethod},
+    },
     engine::{
         EngineConfig, GenEngine, GenParams, GenReport,
     },
@@ -109,7 +112,7 @@ const T_RADAR: u8 = 24;
 const T_PROBES: u8 = 25;
 /// Child to parent, at any time: one completed observatory record.
 const T_OBSERVATION: u8 = 26;
-const VERSION: u64 = u64::from_le_bytes(*b"MGOWNER8");
+const VERSION: u64 = u64::from_le_bytes(*b"MGOWNER9");
 /// Longest per-position acceptance list a report may carry.
 const MAX_ACCEPT_ROWS: usize = 64;
 /// Longest error text a DFusion refusal may carry.
@@ -251,6 +254,7 @@ impl Link {
     /// parameters: the `K = 0` opt-out, the width pins and the tap's pacing.
     fn send_controls(&mut self, p: &GenParams, pace: Option<Pace>) -> io::Result<()> {
         self.tag(u8::from(p.non_speculative))?;
+        self.tag(u8::from(p.cache_prompt))?;
         self.send_u64(p.spec_k.unwrap_or(u64::MAX))?;
         self.send_u64(p.force_draft_k.unwrap_or(u64::MAX))?;
         match pace {
@@ -272,6 +276,7 @@ impl Link {
         };
         let pin = |v: u64| (v != u64::MAX).then_some(v);
         p.non_speculative = flag(self.code()?)?;
+        p.cache_prompt = flag(self.code()?)?;
         p.spec_k = pin(self.recv_u64()?);
         p.force_draft_k = pin(self.recv_u64()?);
         if !flag(self.code()?)? {
@@ -294,6 +299,8 @@ impl Link {
         self.send_base_report(report, include_tokens)?;
         self.send_u64(report.drafted)?;
         self.send_u64(report.draft_accepted)?;
+        self.send_u64(report.reused_tokens)?;
+        self.send_u64(report.prefix_common)?;
         let rows = report.accept_per_pos.len().min(MAX_ACCEPT_ROWS);
         self.send_u64(rows as u64)?;
         for &rate in &report.accept_per_pos[..rows] {
@@ -302,10 +309,37 @@ impl Link {
         Ok(())
     }
 
+    /// The prompt reuse counters, behind the readiness and every finished request.
+    fn send_prefix(&mut self, stats: Option<PrefixStats>) -> io::Result<()> {
+        self.tag(u8::from(stats.is_some()))?;
+        for v in stats.iter().flat_map(PrefixStats::words) {
+            self.send_u64(v)?;
+        }
+        Ok(())
+    }
+
+    fn recv_prefix(&mut self) -> io::Result<Option<PrefixStats>> {
+        if self.code()? == 0 {
+            return Ok(None);
+        }
+        let mut words = [0; 10];
+        for v in &mut words {
+            *v = self.recv_u64()?;
+        }
+        Ok(Some(PrefixStats::of_words(words)))
+    }
+
     fn recv_report(&mut self, generated: Option<Vec<i32>>) -> io::Result<GenReport> {
         let mut report = self.recv_base_report(generated)?;
         report.drafted = self.recv_u64()?;
         report.draft_accepted = self.recv_u64()?;
+        report.reused_tokens = self.recv_u64()?;
+        report.prefix_common = self.recv_u64()?;
+        if report.reused_tokens > report.prefix_common
+            || report.prefix_common > report.prompt_tokens as u64
+        {
+            return Err(bad("worker prompt reuse out of range"));
+        }
         let rows = self.recv_u64()? as usize;
         if rows > MAX_ACCEPT_ROWS || report.draft_accepted > report.drafted {
             return Err(bad("worker acceptance report out of range"));
@@ -332,6 +366,7 @@ struct Proxy {
     /// The block verifier the child loaded (one lane only).
     mode: Mode,
     ledger: [u64; 5],
+    prefix: Option<PrefixStats>,
     /// Whether the child bound the shared taps (one lane only).
     tapped: bool,
     teardown: Teardown,
@@ -372,6 +407,7 @@ pub(crate) fn start_with_grant(
             spec.fp8_weights,
             plan.as_ref(),
             super::engine::vision_tower(cfg)?.as_ref(),
+            super::prompt::slots(cfg),
             cfg.max_ctx.min(u64::from(super::MAX_CTX)) as u32,
         )?;
     if !mem_report.matches_plan(planned_total) {
@@ -410,6 +446,7 @@ pub(crate) fn start_with_grant(
         max_ctx: cfg.max_ctx,
         mode,
         ledger: [0; 5],
+        prefix: None,
         tapped: plan.is_some(),
         teardown,
         broken: false,
@@ -424,6 +461,7 @@ pub(crate) fn start_with_grant(
         proxy.link.send_u64(cfg.vision_max_patches)?;
         proxy.link.send_u64(cfg.vision_max_tokens)?;
         proxy.link.send_u64(u64::from(cfg.vision_device == VisDevice::VisCard))?;
+        proxy.link.send_u64(cfg.prefix_slots)?;
         proxy.link.tag(mode.code())?;
         match &draft_dir {
             Some(dir) => proxy.link.send_path(dir)?,
@@ -451,6 +489,7 @@ pub(crate) fn start_with_grant(
                         "Muse Glimmer Direct worker loaded a different block verifier".into(),
                     ));
                 }
+                proxy.prefix = proxy.link.recv_prefix()?;
                 Ok(Ok(()))
             }
             ERROR => Ok(Err(proxy.link.recv_text()?)),
@@ -481,7 +520,7 @@ impl Drop for Proxy {
 /// How the child ended a one-lane request.
 #[derive(Debug)]
 enum Ended {
-    Done(Box<GenReport>),
+    Done(Box<GenReport>, Option<PrefixStats>),
     /// The request failed; the worker is healthy.
     Rejected(String),
     /// The worker reported a fatal error and is leaving.
@@ -637,9 +676,10 @@ fn drive(
             }
             DONE => {
                 let report = link.recv_report(Some(generated))?;
+                let prefix = link.recv_prefix()?;
                 return Ok(match host_err {
                     Some(e) => Ended::Rejected(format!("Muse Glimmer DFusion: {e}")),
-                    None => Ended::Done(Box::new(report)),
+                    None => Ended::Done(Box::new(report), prefix),
                 });
             }
             REJECTED => return Ok(Ended::Rejected(link.recv_text()?)),
@@ -700,13 +740,16 @@ impl Proxy {
             link.flush()?;
             drive(link, p.dfusion.as_ref(), p.insight.as_ref(), mode, cancel, on_token)
         })();
-        if !matches!(run, Ok(Ended::Done(_))) {
+        if !matches!(run, Ok(Ended::Done(..))) {
             if let Some(tap) = &p.insight {
                 tap.no_readout("the Direct worker did not finish the request");
             }
         }
         match run {
-            Ok(Ended::Done(report)) => Ok(*report),
+            Ok(Ended::Done(report, prefix)) => {
+                self.prefix = prefix;
+                Ok(*report)
+            }
             Ok(Ended::Rejected(e)) => Err(e),
             Ok(Ended::Failed(e)) => {
                 self.broken = true;
@@ -741,6 +784,9 @@ impl GenEngine for Proxy {
     }
     fn hbm_bytes(&self) -> [u64; 5] {
         self.ledger
+    }
+    fn prefix_stats(&self) -> Option<PrefixStats> {
+        self.prefix
     }
     fn is_poisoned(&self) -> bool {
         self.broken
@@ -796,6 +842,7 @@ fn serve(link: &mut Link) -> Reply<()> {
             1 => VisDevice::VisCard,
             _ => return Err(bad("unknown Muse Glimmer Direct vision device")),
         };
+        let prefix_slots = link.recv_u64()?;
         let mode = Mode::from_code(link.code()?)
             .ok_or_else(|| bad("unknown Muse Glimmer Direct block verifier"))?;
         let draft_dir = link.recv_text()?;
@@ -813,6 +860,7 @@ fn serve(link: &mut Link) -> Reply<()> {
         cfg.vision_max_patches = patches;
         cfg.vision_max_tokens = tokens;
         cfg.vision_device = device;
+        cfg.prefix_slots = prefix_slots;
         cfg.spec = match (mode, draft_dir.is_empty()) {
             (Mode::Plain, true) => None,
             (Mode::Seed, true) if lanes == 1 => Some(SpecConfig {
@@ -866,6 +914,7 @@ fn serve(link: &mut Link) -> Reply<()> {
         }
         link.send_u64(VERSION)?;
         link.tag(mode.code())?;
+        link.send_prefix(engine.prefix_stats())?;
         link.flush()
     })();
     if let Err(e) = ready {
@@ -1139,6 +1188,7 @@ fn serve_one(link: &mut Link, engine: &mut Engine) -> Reply<()> {
             let done = (|| -> io::Result<()> {
                 link.tag(DONE)?;
                 link.send_report(&report, false)?;
+                link.send_prefix(engine.prefix_stats())?;
                 link.flush()
             })();
             done.map_err(|e| format!("Muse Glimmer Direct worker reply: {e}"))
@@ -1240,6 +1290,7 @@ mod tests {
     fn done(link: &mut Link, report: &GenReport) {
         link.tag(DONE).unwrap();
         link.send_report(report, false).unwrap();
+        link.send_prefix(None).unwrap();
         link.flush().unwrap();
     }
 
@@ -1383,7 +1434,7 @@ mod tests {
         })
         .unwrap();
         worker.join().unwrap();
-        let Ended::Done(report) = ended else {
+        let Ended::Done(report, _) = ended else {
             panic!("{ended:?}");
         };
         assert_eq!(report.generated_tokens, [40, 41, 41, 77]);
@@ -1425,7 +1476,7 @@ mod tests {
         let tap = Tap::test_seed(&[(&[39, 40], 42)]);
         let ended = drive(&mut parent, Some(&tap), None, Mode::Seed, None, &mut |_| {}).unwrap();
         worker.join().unwrap();
-        assert!(matches!(ended, Ended::Done(r) if r.generated_tokens == [39, 40, 55]));
+        assert!(matches!(ended, Ended::Done(r, _) if r.generated_tokens == [39, 40, 55]));
     }
 
     #[test]
@@ -1588,7 +1639,7 @@ mod tests {
         let tap = InsightTap::new();
         tap.set_base(base);
         let ended = drive(&mut parent, None, Some(&tap), Mode::Plain, None, &mut |_| {}).unwrap();
-        assert!(matches!(ended, Ended::Done(_)));
+        assert!(matches!(ended, Ended::Done(..)));
         let steps: Vec<(u64, u64)> = tap
             .drain()
             .iter()
@@ -1652,7 +1703,7 @@ mod tests {
             seen.push(t)
         })
         .unwrap();
-        assert!(matches!(ended, Ended::Done(_)));
+        assert!(matches!(ended, Ended::Done(..)));
         assert_eq!(seen, [40, 41, 42, 43]);
         let items = tap.drain();
         assert_eq!(items.len(), 3);
@@ -1765,7 +1816,7 @@ mod tests {
         worker.join().unwrap();
         assert_eq!(seen, 1);
         assert!(
-            matches!(ended, Ended::Done(r) if r.stopped_by_cancel && r.generated_tokens == [40])
+            matches!(ended, Ended::Done(r, _) if r.stopped_by_cancel && r.generated_tokens == [40])
         );
     }
 

@@ -60,10 +60,12 @@ impl Remote {
             _ => Err(bad("missing Direct shortlist pick")),
         }
     }
-    pub(crate) fn cancelled(&self, n: u64) -> io::Result<bool> {
+    /// `n` prompt rows are on the card, `cached` of them from an earlier prompt.
+    pub(crate) fn cancelled(&self, n: u64, cached: u64) -> io::Result<bool> {
         let mut w = self.link()?;
         w.tag(PREFILL)?;
         w.send(n)?;
+        w.send(cached)?;
         w.flush()?;
         w.cancelled()
     }
@@ -104,6 +106,7 @@ impl Remote {
             self.rows.store(rows, Ordering::Release);
             self.shortlist.store(shortlist, Ordering::Release);
             let sample_check = w.flag()?;
+            let cache_prompt = w.flag()?;
             let insight = w.flag()?.then(InsightTap::new);
             let base = w.recv()?;
             if let Some(tap) = &insight {
@@ -117,7 +120,7 @@ impl Remote {
                 extra_eos_ids,
                 sample_check,
                 insight,
-                cache_prompt: false,
+                cache_prompt,
                 ..Default::default()
             };
             let mut error = None;
@@ -155,6 +158,9 @@ impl Remote {
                     }
                     w.send(r.launches)?;
                     w.send(r.sample_check_rows)?;
+                    w.send(r.prefix_common)?;
+                    w.send(r.reused_tokens)?;
+                    w.send_prefix(engine.prefix_stats())?;
                     w.tag(r.stopped_by_eos as u8)?;
                     w.tag(r.stopped_by_cancel as u8)?;
                     w.flush()?;
@@ -221,6 +227,8 @@ fn run(ds: bool) -> io::Result<()> {
     } else {
         if kind == Some(dspine::Kind::DFlash2) {
             fusion::configure(&mut *remote.link()?, &mut cfg)?;
+        } else {
+            cfg.prefix_slots = remote.link()?.recv()?;
         }
         let options = Options::parse(Some("reports"), Some("token")).map_err(|e| bad(&e))?;
         decode::load_with_transport(

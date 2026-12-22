@@ -444,6 +444,11 @@ impl Model<'_> {
             self.verify_environment(session)?;
             ctx.advance(&r.prompt[..reuse.resume as usize]);
             self.live.set_cached(reuse.resume);
+            if let Some(host) = self.remote {
+                if host.cancelled(reuse.resume, reuse.resume)? {
+                    r.cancel.store(true, Ordering::Relaxed);
+                }
+            }
         }
         if let Some(archive) = &self.resume {
             // TODO(rusty-bends-overhaul): The next input state is chosen by
@@ -482,7 +487,7 @@ impl Model<'_> {
                 self.live.prefill_progress(position as u64 + 1);
                 if let Some(host) = self.remote {
                     let completed = position as u64 + 1;
-                    if completed.is_multiple_of(32) && host.cancelled(completed)? {
+                    if completed.is_multiple_of(32) && host.cancelled(completed, reuse.resume)? {
                         r.cancel.store(true, Ordering::Relaxed);
                     }
                 }

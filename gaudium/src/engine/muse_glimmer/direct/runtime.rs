@@ -2854,6 +2854,8 @@ impl Tapping<'_> {
 pub(super) struct EmbedRows {
     pub(super) positions: Vec<u32>,
     pub(super) rows: Vec<u16>,
+    /// Which image each run of rows shows.
+    pub(super) images: Vec<crate::engine::qwen3::prefix_cache::ImageId>,
 }
 
 impl EmbedRows {
@@ -3985,6 +3987,7 @@ mod exact_tests {
         let e = EmbedRows {
             positions: vec![10, 512, 1023],
             rows: vec![],
+            images: vec![],
         };
         assert!(!e.has_any_in(0, 10));
         assert!(e.has_any_in(0, 11));

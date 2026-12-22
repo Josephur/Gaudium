@@ -10,6 +10,7 @@ mod engine;
 mod fusion;
 mod layout;
 mod product;
+mod prompt;
 mod runtime;
 mod sample;
 mod spec;

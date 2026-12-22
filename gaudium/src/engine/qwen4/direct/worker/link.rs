@@ -1,6 +1,7 @@
 //! Private, same-build Unix socket protocol. No listener or disk payloads.
 //! No native layout, addresses or handles cross the process boundary.
 use crate::engine::insight::direct::link as shared;
+use crate::engine::qwen3::prefix_cache::PrefixStats;
 use crate::nic::insight::{InsightTap, Item};
 use std::{
     ffi::OsString,
@@ -94,6 +95,20 @@ impl Link {
     }
     pub(super) fn recv(&mut self) -> io::Result<u64> {
         Ok(u64::from_le_bytes(self.word()?))
+    }
+    pub(super) fn send_prefix(&mut self, stats: Option<PrefixStats>) -> io::Result<()> {
+        self.tag(stats.is_some() as u8)?;
+        stats.iter().flat_map(PrefixStats::words).try_for_each(|v| self.send(v))
+    }
+    pub(super) fn recv_prefix(&mut self) -> io::Result<Option<PrefixStats>> {
+        if !self.flag()? {
+            return Ok(None);
+        }
+        let mut words = [0; 10];
+        for v in &mut words {
+            *v = self.recv()?;
+        }
+        Ok(Some(PrefixStats::of_words(words)))
     }
     pub(super) fn code(&mut self) -> io::Result<u8> {
         Ok(self.word::<1>()?[0])

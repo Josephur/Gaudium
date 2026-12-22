@@ -12,6 +12,7 @@ use super::super::vision::{
 use super::runtime::EmbedRows;
 use super::{
     default_kernels_dir,
+    prompt::{self, Prompt, Ran},
     fusion::{self, Call, Fail, Mode, Pace, Route, Source, Stops, BLOCK},
     runtime::{ResidentModel, Tapping},
     spec::DraftHost,
@@ -19,11 +20,16 @@ use super::{
 };
 use crate::{
     engine::{
+        direct_prefix::Snapshots,
         direct_vit::{DirectVit, Tower},
         fp8_graph::{ActCalibrator, WeightPrecision},
         insight::direct::DirectPlan,
         lm_head::LmHeadPrecision,
-        qwen3::{samp_rt::dev_params, spec::SpecMethod, ForkRecord},
+        qwen3::{
+            prefix_cache::{pixel_digest, ImageId, Plan, PrefixStats},
+            samp_rt::dev_params, spec::SpecMethod, ForkRecord,
+        },
+        qwen4::direct::device::Lease,
         EngineConfig, GenEngine, GenParams, GenReport,
     },
     model_spec::{ModelFamily, ModelSpec},
@@ -45,7 +51,11 @@ use std::{
 
 type Reply<T> = std::result::Result<T, String>;
 type Teardown = Arc<Mutex<Option<String>>>;
+/// The prompt reuse counters as of the last request.
+type Stats = Arc<Mutex<Option<PrefixStats>>>;
 
+/// The memory report's line of the kept prompt positions.
+const PREFIX_PART: &str = "kv-prefix";
 const PLAN_BASE: u64 = 0x1001_6000_8000_0000;
 use crate::engine::direct_owner::STOCK_RESERVE as SESSION_BYTES;
 
@@ -53,6 +63,7 @@ use crate::engine::direct_owner::STOCK_RESERVE as SESSION_BYTES;
 // scratch of the on-card vision encoder.
 fn layout_report(
     layout: &super::layout::ModelLayout,
+    prefix_slots: u64,
     tap_bytes: u64,
     vit: Option<[u64; 2]>,
 ) -> crate::engine::mem_report::MemReport {
@@ -104,6 +115,14 @@ fn layout_report(
         );
     }
     let accounted = mem_report.total_bytes() - tap_bytes;
+    if prefix_slots > 0 {
+        mem_report.add(
+            crate::verified::HbmCat::CatKv,
+            PREFIX_PART,
+            "sliding-window caches at kept prompt positions",
+            prompt::slots_bytes(layout, prefix_slots),
+        );
+    }
     if layout.total_bytes > accounted {
         mem_report.add(
             crate::verified::HbmCat::CatOther,
@@ -147,6 +166,7 @@ pub(crate) fn plan_report_for(
     fp8: bool,
     taps: Option<&DirectPlan>,
     vit: Option<&Tower>,
+    prefix_slots: u64,
     max_ctx: u32,
 ) -> Reply<(crate::engine::mem_report::MemReport, u64)> {
     let retain = taps.map(super::taps::retain);
@@ -156,7 +176,9 @@ pub(crate) fn plan_report_for(
         .map_err(|e| e.to_string())?;
     let split = vit.map(DirectVit::hbm_split).transpose().map_err(|e| e.to_string())?;
     let vit_bytes = split.map_or(0, |s| s.iter().sum());
-    Ok((layout_report(&layout, tap_bytes, split), req + tap_bytes + vit_bytes + SESSION_BYTES))
+    let report = layout_report(&layout, prefix_slots, tap_bytes, split);
+    let prefix = prompt::slots_bytes(&layout, prefix_slots);
+    Ok((report, req + prefix + tap_bytes + vit_bytes + SESSION_BYTES))
 }
 
 /// The on-card vision encoder a load of `cfg` runs, if it takes images and they are not encoded
@@ -188,6 +210,9 @@ struct Load {
     vision: bool,
     /// The vision encoder on the card; without one it runs on the host.
     vit: Option<Tower>,
+    /// Prompt positions kept for later requests.
+    prefix: u64,
+    prefix_stats: Stats,
     parent: Option<u32>,
     teardown: Teardown,
     /// The shared taps of this load: its context, its probes and the staged
@@ -221,6 +246,8 @@ struct Request {
     images: Vec<PreparedImage>,
     prompt: Vec<u32>,
     max_new: usize,
+    /// Start from what the last prompts left on the card, where this one begins the same.
+    reuse: bool,
     stop_on_eos: bool,
     extra_eos_ids: Vec<i32>,
     force_tokens: Option<Vec<i32>>,
@@ -230,6 +257,22 @@ struct Request {
     tap: Option<InsightTap>,
     stop: Arc<AtomicBool>,
     reply: SyncSender<Reply<Event>>,
+}
+
+impl Request {
+    fn run_prompt(
+        &self,
+        resident: &mut ResidentModel,
+        kept: &mut Snapshots,
+        embeds: &EmbedRows,
+        blocks: bool,
+        live: &crate::live_report::LiveReporter,
+        lease: &Lease,
+    ) -> Reply<Ran> {
+        let prompt = Prompt { ids: &self.prompt, embeds, stop: &self.stop, pick: self.pick, blocks };
+        prompt::run(resident, kept, &prompt, self.reuse, live, &|| lease.verify())
+            .map_err(|e| format!("Muse Glimmer prefill: {e}"))
+    }
 }
 
 /// The step hook of both loops: hand the drained step to the shared taps
@@ -330,6 +373,7 @@ pub(super) struct Engine {
     pub(super) limits: ImageLimits,
     pending_images: Vec<PreparedImage>,
     ledger: [u64; 5],
+    prefix_stats: Stats,
     /// Whether the owner bound the shared taps at load.
     tapped: bool,
     tx: Option<SyncSender<Request>>,
@@ -484,6 +528,7 @@ fn encode_request_images(
     let mut out = EmbedRows {
         positions: Vec::new(),
         rows: Vec::new(),
+        images: Vec::new(),
     };
     if images.is_empty() {
         return Ok(out);
@@ -523,6 +568,17 @@ fn encode_request_images(
             )));
         }
     }
+    out.images = images
+        .iter()
+        .zip(&runs)
+        .map(|(img, &(start, len))| ImageId {
+            start: start as u64,
+            len: len as u64,
+            rows: img.grid_h as u64,
+            cols: img.grid_w as u64,
+            pixels: pixel_digest(&img.pixels, (img.grid_h, img.grid_w)),
+        })
+        .collect();
     let t0 = Instant::now();
     let (rows, reused) = encoded.rows(images, |missing| vision.encode(session, missing, stop))?;
     eprintln!(
@@ -542,100 +598,14 @@ fn encode_request_images(
     Ok(out)
 }
 
-/// The plain prefill: 512-row tiles, then `T = 1` rows where a tile no longer
-/// fits before `MAX_CTX`. Returns the target pick after the prompt when the
-/// last tile produced it; `None` when the request was cancelled first or the
-/// last row ran as a `T = 1` step (its logits are then on the card).
-fn prefill_plain(
-    resident: &mut ResidentModel,
-    prompt: &[u32],
-    embeds: &EmbedRows,
-    stop: &AtomicBool,
-    live: &crate::live_report::LiveReporter,
-    pick: super::sample::Choice,
-) -> Reply<Option<u32>> {
-    let prompt_len = prompt.len();
-    let pf_rows = super::PREFILL_ROWS as usize;
-    let mut pf_pos = 0usize;
-    let mut first_tok: Option<u32> = None;
-    let max_kv = resident.layout.max_kv_tokens() as usize;
-    while pf_pos < prompt_len {
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
-        let rem = prompt_len - pf_pos;
-        let pair_has_embeds = embeds.has_any_in(pf_pos as u32, (pf_pos + rem.min(2 * pf_rows)) as u32);
-        if resident.has_prefill_pair()
-            && rem > pf_rows
-            && pf_pos + 2 * pf_rows <= max_kv
-            && !pair_has_embeds
-        {
-            let mut tok_a = [0u32; super::PREFILL_ROWS as usize];
-            tok_a.copy_from_slice(&prompt[pf_pos..pf_pos + pf_rows]);
-            let chunk_b = (rem - pf_rows).min(pf_rows);
-            let mut tok_b = [0u32; super::PREFILL_ROWS as usize];
-            tok_b[..chunk_b].copy_from_slice(&prompt[pf_pos + pf_rows..pf_pos + pf_rows + chunk_b]);
-            let last = pf_pos + pf_rows + chunk_b == prompt_len;
-            resident
-                .prefill_pair_512(&tok_a, &tok_b, pf_pos as u32)
-                .map_err(|e| format!("prefill-pair pos {pf_pos}: {e}"))?;
-            if last {
-                first_tok = Some(
-                    resident
-                        .prefill_readout_row_b(
-                            chunk_b - 1,
-                            pick,
-                            (pf_pos + pf_rows + chunk_b - 1) as u32,
-                        )
-                        .map_err(|e| format!("prefill-pair readout: {e}"))?,
-                );
-            }
-            pf_pos += pf_rows + chunk_b;
-        } else if pf_pos + pf_rows <= max_kv {
-            let chunk = rem.min(pf_rows);
-            let mut tokens = [0u32; super::PREFILL_ROWS as usize];
-            tokens[..chunk].copy_from_slice(&prompt[pf_pos..pf_pos + chunk]);
-            let last = pf_pos + chunk == prompt_len;
-            let mut chunk_embeds: Vec<(u32, &[u16])> = Vec::new();
-            for r in 0..chunk {
-                if let Some(row) = embeds.at((pf_pos + r) as u32) {
-                    chunk_embeds.push((r as u32, row));
-                }
-            }
-            resident
-                .prefill_chunk_256(&tokens, pf_pos as u32, &chunk_embeds)
-                .map_err(|e| format!("prefill-256 pos {pf_pos}: {e}"))?;
-            if last {
-                first_tok = Some(
-                    resident
-                        .prefill_readout_row(chunk - 1, pick, (pf_pos + chunk - 1) as u32)
-                        .map_err(|e| format!("prefill-256 readout: {e}"))?,
-                );
-            }
-            pf_pos += chunk;
-        } else {
-            let last = pf_pos + 1 == prompt_len;
-            resident
-                .step_token_embed(
-                    prompt[pf_pos],
-                    pf_pos as u32,
-                    last,
-                    embeds.at(pf_pos as u32),
-                )
-                .map_err(|e| format!("prefill pos {pf_pos}: {e}"))?;
-            pf_pos += 1;
-        }
-        live.prefill_progress(pf_pos as u64);
-    }
-    Ok(first_tok)
-}
-
-fn prefill_report(req: &Request, prefill_ms: f64, method: &str) -> GenReport {
+fn prefill_report(req: &Request, plan: &Plan, prefill_ms: f64, method: &str) -> GenReport {
     GenReport {
         prompt_tokens: req.prompt.len(),
+        reused_tokens: plan.resume,
+        prefix_common: plan.lcp,
         ttft_ms: prefill_ms,
         prefill_tok_s: if prefill_ms > 0.0 {
-            req.prompt.len() as f64 / (prefill_ms * 1e-3)
+            (req.prompt.len() as u64 - plan.resume) as f64 / (prefill_ms * 1e-3)
         } else {
             0.0
         },
@@ -706,16 +676,17 @@ fn calibrate_request(
 /// One request on the plain `K = 0` loop. An error is a device failure.
 fn serve_k0(
     resident: &mut ResidentModel,
+    kept: &mut Snapshots,
     req: &Request,
     embeds: &EmbedRows,
     stops: &Stops,
     live: &crate::live_report::LiveReporter,
+    lease: &Lease,
 ) -> Reply<GenReport> {
     let prompt_len = req.prompt.len();
     live.begin_request(prompt_len as u64, "Muse Glimmer Direct-SCAL", "K=0");
     let t_prefill = Instant::now();
-    let prefill_first_tok =
-        prefill_plain(resident, &req.prompt, embeds, &req.stop, live, req.pick)?;
+    let ran = req.run_prompt(resident, kept, embeds, false, live, lease)?;
     let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1e3;
     resident.tap_prefilled(prompt_len);
 
@@ -748,7 +719,7 @@ fn serve_k0(
                 }
             }
             *forced as u32
-        } else if let (0, Some(first)) = (step, prefill_first_tok) {
+        } else if let (0, Some(first)) = (step, ran.first) {
             first
         } else {
             resident
@@ -780,7 +751,7 @@ fn serve_k0(
     }
     let decode_ms = t_decode.elapsed().as_secs_f64() * 1e3;
 
-    let mut report = prefill_report(req, prefill_ms, "Direct-SCAL BF16 greedy");
+    let mut report = prefill_report(req, &ran.plan, prefill_ms, "Direct-SCAL BF16 greedy");
     report.teacher_nll_sum = teacher_nll_sum;
     report.teacher_nll_count = teacher_nll_count;
     report.forks = forks;
@@ -835,6 +806,7 @@ fn block_method(source: Source, pace: Option<Pace>) -> (&'static str, &'static s
 #[allow(clippy::too_many_arguments)]
 fn serve_block(
     resident: &mut ResidentModel,
+    kept: &mut Snapshots,
     host: Option<&DraftHost>,
     source: Source,
     pace: Option<Pace>,
@@ -842,44 +814,27 @@ fn serve_block(
     embeds: &EmbedRows,
     stops: &Stops,
     live: &crate::live_report::LiveReporter,
+    lease: &Lease,
 ) -> std::result::Result<GenReport, Fail> {
-    let device = |e: super::Error| Fail::Device(e.to_string());
     let prompt_len = req.prompt.len();
     let (notes, method) = block_method(source, pace);
     live.begin_request(prompt_len as u64, "Muse Glimmer Direct-SCAL", notes);
     let t_prefill = Instant::now();
-    let first = match source {
-        Source::Assistant => super::spec::prefill_with_draft(
-            resident,
-            embeds,
-            &req.prompt,
-            &req.stop,
-            live,
-            req.pick,
-        )
-        .map_err(|e| Fail::Device(format!("DFlash2 prefill: {e}")))?,
-        // A seed has no drafter context to feed: exactly the K=0 prefill.
-        Source::Seed => {
-            let first = prefill_plain(resident, &req.prompt, embeds, &req.stop, live, req.pick)
-                .map_err(Fail::Device)?;
-            if req.stop.load(Ordering::Relaxed) || req.max_new == 0 {
-                None
-            } else {
-                match first {
-                    Some(tok) => Some(tok),
-                    None => Some(
-                        resident
-                            .pick_logits(req.pick, (prompt_len - 1) as u32)
-                            .map_err(device)?,
-                    ),
-                }
-            }
-        }
+    let blocks = matches!(source, Source::Assistant);
+    let ran = req.run_prompt(resident, kept, embeds, blocks, live, lease).map_err(Fail::Device)?;
+    let first = match ran.first {
+        _ if ran.rows < prompt_len || req.stop.load(Ordering::Relaxed) || req.max_new == 0 => None,
+        Some(tok) => Some(tok),
+        None => Some(
+            resident
+                .pick_logits(req.pick, (prompt_len - 1) as u32)
+                .map_err(|e| Fail::Device(e.to_string()))?,
+        ),
     };
     let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1e3;
     resident.tap_prefilled(prompt_len);
 
-    let mut report = prefill_report(req, prefill_ms, method);
+    let mut report = prefill_report(req, &ran.plan, prefill_ms, method);
     let Some(first) = first else {
         report.stopped_by_cancel = req.stop.load(Ordering::Relaxed);
         return Ok(report);
@@ -961,8 +916,10 @@ fn owner_loop(
         load.fp8.is_some(),
         plan.as_ref(),
         load.vit.as_ref(),
+        load.prefix,
         max_ctx_u32,
     )?;
+    let prefix_bytes = planned.part_bytes(PREFIX_PART);
     let vit_split = load.vit.as_ref().map(DirectVit::hbm_split).transpose().map_err(|e| e.to_string())?;
     let draft_scale = match (&load.draft_dir, load.mode.has_drafter()) {
         (Some(dir), true) => {
@@ -993,7 +950,7 @@ fn owner_loop(
             profile: load.nic.as_deref(),
             lease: Some(&lease),
         },
-        vit_split.map_or(0, |s| s.iter().sum()),
+        vit_split.map_or(0, |s| s.iter().sum::<u64>()) + prefix_bytes,
         &live,
     )
     .map_err(|e| format!("Muse Glimmer Direct load: {e}"))?;
@@ -1033,8 +990,16 @@ fn owner_loop(
         _ => None,
     };
 
+    let mut kept = match prompt::snapshots(&mut resident, load.prefix, &|| lease.verify()) {
+        Ok(kept) => kept,
+        Err(e) => {
+            let _ = resident.close();
+            return Err(format!("Muse Glimmer prefix cache: {e}"));
+        }
+    };
+
     // Publish the same totals that the proxy admitted before opening.
-    let mem_report = layout_report(&resident.layout, tap_bytes, vit_split);
+    let mem_report = layout_report(&resident.layout, load.prefix, tap_bytes, vit_split);
     if !mem_report.matches_plan(planned_total) || mem_report.totals() != planned.totals() {
         resident.close().map_err(|e| e.to_string())?;
         return Err("resident Muse Glimmer memory plan changed during loading".into());
@@ -1043,6 +1008,10 @@ fn owner_loop(
     mem_report.publish_live(&live);
     live.set_phase("idle", "ready");
 
+    let publish = |kept: &Snapshots| {
+        *load.prefix_stats.lock().unwrap_or_else(|e| e.into_inner()) = kept.stats();
+    };
+    publish(&kept);
     let ledger = mem_report.totals();
     if init.send((ledger, tapped_load)).is_err() {
         let _ = resident.close();
@@ -1127,10 +1096,11 @@ fn owner_loop(
         }
         let served = match (req.route, load.mode, &draft_host) {
             (Route::K0, _, _) => {
-                serve_k0(&mut resident, &req, &embeds, &stops, &live).map_err(Fail::Device)
+                serve_k0(&mut resident, &mut kept, &req, &embeds, &stops, &live, &lease).map_err(Fail::Device)
             }
             (Route::Seed(pace), Mode::Seed, _) => serve_block(
                 &mut resident,
+                &mut kept,
                 None,
                 Source::Seed,
                 Some(pace),
@@ -1138,9 +1108,11 @@ fn owner_loop(
                 &embeds,
                 &stops,
                 &live,
+                &lease,
             ),
             (Route::Assistant(pace), Mode::Assistant, Some(host)) => serve_block(
                 &mut resident,
+                &mut kept,
                 Some(host),
                 Source::Assistant,
                 pace,
@@ -1148,11 +1120,13 @@ fn owner_loop(
                 &embeds,
                 &stops,
                 &live,
+                &lease,
             ),
             _ => Err(Fail::Host(
                 "this Muse Glimmer Direct engine did not load that block verifier".into(),
             )),
         };
+        publish(&kept);
         // The request's last records are handed over before it is answered.
         let served = match (served, resident.tap_end()) {
             (Ok(_), Err(e)) => Err(Fail::Device(format!("Direct taps: {e}"))),
@@ -1236,6 +1210,7 @@ pub fn serving_bytes_for(cfg: &EngineConfig, profile: bool) -> Reply<u64> {
         fp8,
         taps.as_ref(),
         vision_tower(cfg)?.as_ref(),
+        prompt::slots(cfg),
         cfg.max_ctx.min(u64::from(MAX_CTX)) as u32,
     )?.1)
 }
@@ -1306,6 +1281,7 @@ pub(super) fn load_owner(
     let calib = cfg
         .fp8_calibrate
         .then(|| Arc::new(Mutex::new(ActCalibrator::new())));
+    let prefix_stats = Stats::default();
     let load = Load {
         model_dir: cfg.model_dir.clone(),
         kernels_dir,
@@ -1315,6 +1291,8 @@ pub(super) fn load_owner(
         draft_dir,
         vision: cfg.vision_max_patches > 0,
         vit: vision_tower(cfg)?,
+        prefix: prompt::slots(cfg),
+        prefix_stats: prefix_stats.clone(),
         parent,
         teardown: teardown.clone(),
         max_ctx: cfg.max_ctx.min(u64::from(MAX_CTX)),
@@ -1350,6 +1328,7 @@ pub(super) fn load_owner(
         vision_spec,
         pending_images: Vec::new(),
         ledger,
+        prefix_stats,
         tapped,
         tx: Some(tx),
         owner: Some(owner),
@@ -1519,6 +1498,7 @@ impl Engine {
             images,
             prompt: prompt.iter().map(|&v| v as u32).collect(),
             max_new: budget.max_new() as usize,
+            reuse: p.cache_prompt,
             stop_on_eos: p.stop_on_eos,
             extra_eos_ids: p.extra_eos_ids.clone(),
             force_tokens: p.force_tokens.clone(),
@@ -1563,6 +1543,9 @@ impl GenEngine for Engine {
     }
     fn max_ctx(&self) -> u64 {
         self.max_ctx
+    }
+    fn prefix_stats(&self) -> Option<PrefixStats> {
+        *self.prefix_stats.lock().unwrap_or_else(|e| e.into_inner())
     }
     fn hbm_bytes(&self) -> [u64; 5] {
         self.ledger
@@ -1766,15 +1749,15 @@ mod tests {
         assert!(with_draft < 96 << 30);
         for draft in [false, true] {
             for fp8 in [false, true] {
-                let (report, total) = plan_report_for(draft, fp8, None, None, MAX_CTX).unwrap();
+                let (report, total) = plan_report_for(draft, fp8, None, None, 0, MAX_CTX).unwrap();
                 assert_eq!(report.total_bytes(), total);
                 assert_eq!(total, serving_bytes_mode(draft, fp8, MAX_CTX));
                 let [_, _, _, scratch, reserve] = report.totals();
                 assert!(scratch > 0 && reserve >= SESSION_BYTES);
             }
         }
-        let (plain_plan, _) = plan_report_for(false, false, None, None, MAX_CTX).unwrap();
-        let (draft_plan, _) = plan_report_for(true, false, None, None, MAX_CTX).unwrap();
+        let (plain_plan, _) = plan_report_for(false, false, None, None, 0, MAX_CTX).unwrap();
+        let (draft_plan, _) = plan_report_for(true, false, None, None, 0, MAX_CTX).unwrap();
         assert!(draft_plan.total_bytes() > plain_plan.total_bytes() + (4 << 30));
         // FP8 dense projections free about 23 GiB (25 GB) of HBM.
         let mut c = cfg(1, None);
@@ -1810,10 +1793,10 @@ mod tests {
     fn tapped_plans_itemise_the_kept_planes_and_the_reader_workspace() {
         let model = super::super::taps::model;
         for (draft, fp8) in [(false, false), (true, false), (false, true), (true, true)] {
-            let (plain, plain_total) = plan_report_for(draft, fp8, None, None, 262_144).unwrap();
+            let (plain, plain_total) = plan_report_for(draft, fp8, None, None, 0, 262_144).unwrap();
             for (radar, hidden) in [(true, true), (true, false), (false, true), (false, false)] {
                 let plan = DirectPlan::planned(model(), 262_144, radar, hidden, true).unwrap();
-                let (report, total) = plan_report_for(draft, fp8, Some(&plan), None, 262_144).unwrap();
+                let (report, total) = plan_report_for(draft, fp8, Some(&plan), None, 0, 262_144).unwrap();
                 assert!(report.matches_plan(total));
                 let work = super::super::taps::workspace_bytes(Some(&plan)).unwrap();
                 assert_eq!(work == 0, !radar && !hidden);

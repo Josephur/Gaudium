@@ -136,7 +136,12 @@ fn every_engine_with_prefix_reuse_reports_prompt_cached() {
             }
         } else {
             checked_single += 1;
-            if !code.contains("set_cached(") {
+            // An engine split over a folder reports from any file of that folder.
+            let folder = f.parent().filter(|d| *d != root);
+            let reports = |g: &PathBuf| non_test(&fs::read_to_string(g).unwrap()).contains("set_cached(");
+            if !code.contains("set_cached(")
+                && !files.iter().any(|g| folder.is_some() && g.parent() == folder && reports(g))
+            {
                 problems.push(format!(
                     "{name}: reports reused_tokens without calling live.set_cached"
                 ));

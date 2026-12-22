@@ -14,6 +14,7 @@ use super::{decode, Options};
 use crate::engine::insight::direct::link::Ask;
 use crate::{
     engine::{
+        qwen3::prefix_cache::PrefixStats,
         qwen4::{pick::Picker, readout, record_pick},
         EngineConfig, GenEngine, GenParams, GenReport,
     },
@@ -41,7 +42,7 @@ use std::{
 pub(crate) use owner::{PickReply, Remote};
 pub use owner::{serve_dspine_worker, serve_worker};
 type Teardown = Arc<Mutex<Option<String>>>;
-const VERSION: u64 = u64::from_le_bytes(*b"G4OWNERB");
+const VERSION: u64 = u64::from_le_bytes(*b"G4OWNERC");
 const H6: &str = "/proc/self/fd/1";
 
 fn command(profile: Option<&Path>) -> Command {
@@ -198,7 +199,7 @@ pub(crate) fn start(
             let (draft, report) = decode::dflash_plan(options, cfg, &spec, plan.as_ref())?;
             (report, Some(dspine::Client::qwen4(cfg, draft)?))
         }
-        None => (options.serving_plan(&spec, 0, plan.as_ref())?, None),
+        None => (options.serving_plan(&spec, decode::prefix_slots(cfg), plan.as_ref())?, None),
     };
     let ask = Ask::selected(plan.as_ref(), cfg.probes_file.as_deref()).map_err(|e| e.to_string())?;
     let worker = spawn(cfg, spec, h6, profile, lease, ask, client)?;
@@ -253,6 +254,7 @@ fn spawn(
         teardown: cfg.teardown_err.clone().unwrap_or_default(),
         live: LiveReporter::in_memory("gaudium", env!("CARGO_PKG_VERSION"), label),
         ds,
+        prefix: None,
         state: State::Busy,
     };
     let w = &mut worker.link;
@@ -268,6 +270,8 @@ fn spawn(
         }
         if let Some(ds) = worker.ds.as_ref() {
             ds.open(w, cfg)?
+        } else {
+            w.send(decode::prefix_slots(cfg))?;
         }
         w.flush()?;
         match w.code()? {
@@ -310,6 +314,8 @@ enum State {
 }
 struct Worker {
     ds: Option<dspine::Client>,
+    /// Prompt reuse counters after the last request.
+    prefix: Option<PrefixStats>,
     link: Link,
     child: Child,
     state: State,
@@ -351,6 +357,9 @@ impl GenEngine for Worker {
     }
     fn hbm_bytes(&self) -> [u64; 5] {
         self.ledger
+    }
+    fn prefix_stats(&self) -> Option<PrefixStats> {
+        self.prefix
     }
     fn live_profile(&self) -> Option<ProfileHandle> {
         Some(self.live.profile_handle())
@@ -449,6 +458,7 @@ impl Worker {
         w.tag(needs_row as u8)?;
         w.tag(shortlist_ok as u8)?;
         w.tag(p.sample_check as u8)?;
+        w.tag(p.cache_prompt as u8)?;
         w.tag(p.insight.is_some() as u8)?;
         w.send(base)?;
         w.tag(cancelled() as u8)?;
@@ -467,8 +477,12 @@ impl Worker {
                 OBSERVATION => w.observation()?,
                 PREFILL => {
                     let n = w.recv()?;
-                    if n > prompt.len() as u64 {
+                    let cached = w.recv()?;
+                    if n > prompt.len() as u64 || cached > n || cached > 0 && !p.cache_prompt {
                         return Err(bad("invalid prefill progress"));
+                    }
+                    if n == cached && n > 0 {
+                        self.live.set_cached(cached);
                     }
                     self.live.prefill_progress(n);
                     w.respond(reply())?;
@@ -558,6 +572,17 @@ impl Worker {
                     r.tokens_per_launch = w.real()?;
                     r.launches = w.recv()?;
                     r.sample_check_rows = w.recv()?;
+                    r.prefix_common = w.recv()?;
+                    r.reused_tokens = w.recv()?;
+                    self.prefix = w.recv_prefix()?;
+                    // TODO(rusty-bends-overhaul): a reply reports reuse only where it was allowed,
+                    // and never more than the prefix it shares with the held prompt.
+                    if r.reused_tokens > r.prefix_common
+                        || r.prefix_common > prompt.len() as u64
+                        || r.reused_tokens > 0 && !p.cache_prompt
+                    {
+                        return Err(bad("invalid Direct prefix reuse"));
+                    }
                     r.stopped_by_eos = w.flag()?;
                     r.stopped_by_cancel = w.flag()?;
                     r.method = if sampled {

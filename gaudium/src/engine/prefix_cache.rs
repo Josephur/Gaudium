@@ -138,6 +138,21 @@ pub struct PrefixStats {
     pub last_lcp: u64,
 }
 
+impl PrefixStats {
+    /// The counters in a fixed order, as a card owner sends them to the server.
+    pub fn words(&self) -> [u64; 10] {
+        [
+            self.slots, self.slot_bytes, self.held_positions, self.held_rows, self.requests, self.hits,
+            self.reused_rows, self.last_prompt_rows, self.last_reused_rows, self.last_lcp,
+        ]
+    }
+
+    pub fn of_words(w: [u64; 10]) -> Self {
+        let [slots, slot_bytes, held_positions, held_rows, requests, hits, reused_rows, last_prompt_rows, last_reused_rows, last_lcp] = w;
+        Self { slots, slot_bytes, held_positions, held_rows, requests, hits, reused_rows, last_prompt_rows, last_reused_rows, last_lcp }
+    }
+}
+
 /// The table of kept positions of one loaded engine, and the prompt they belong to.
 #[derive(Debug)]
 pub struct PrefixCache {

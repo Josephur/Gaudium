@@ -1345,6 +1345,10 @@ fn print_usage() {
          \x20                       --fp8-calibrate --mg-direct <H6> writes; embeddings,\n\
          \x20                       lm_head and K/V stay BF16. Kernels come from\n\
          \x20                       GAUDIUM_MG_KERNELS or build/mg-kernels beside the binary.\n\
+         \x20                       In --serve, one lane keeps the last prompt in HBM: --prefix-cache\n\
+         \x20                       positions (at most 16, about 0.15 GiB each with a drafter,\n\
+         \x20                       less without) of its sliding-window K/V are copied. A follow-up\n\
+         \x20                       turn resumes at the last kept multiple of 1024 tokens.\n\
          \x20 --mg-dflash2 <dir>    With --mg-direct --generate, use the matching assistant\n\
          \x20                       at K=15. With --dfusion-file, --draft-model is also\n\
          \x20                       accepted. Omit both to learn a seed with DFusion.\n\
