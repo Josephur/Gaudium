@@ -13,6 +13,13 @@
 //! taken as the CID.
 //! The encoding tables follow Annex D of the specification.
 //!
+//! A simple font without /Widths that names one of the 14 standard fonts (or a common alias,
+//! such as Arial for Helvetica) takes its widths from the font's built-in metrics (section
+//! 9.6.2.2; `third_party/pdf-core14-metrics`): by glyph name for a code its /Differences name,
+//! else by the text of the code in the font's encoding, looked up in the static tables as the
+//! code is shown (the font keeps only the widths of its /Differences). ZapfDingbats, like Symbol, has a
+//! built-in encoding of its own.
+//!
 //! What a font keeps is charged to the document's budgets as it is built: each entry of its
 //! CMaps and of its expanded width lists costs its memory (object budget) and a step (work
 //! budget), and each element of its /Widths and /Differences arrays a step, so a width list or
@@ -511,6 +518,8 @@ const CODE_COST: u64 = size_of::<Option<String>>() as u64;
 const TEXT_COST: u64 = 2 * size_of::<usize>() as u64;
 /// The memory one entry of a simple font's width table is charged for.
 const SIMPLE_WIDTH_COST: u64 = size_of::<f64>() as u64;
+/// The memory one width of a standard font's /Differences is charged for.
+const DIFF_WIDTH_COST: u64 = size_of::<(u8, Option<u16>)>() as u64;
 /// The widths of a simple font that are kept (one per one-byte code).
 pub(crate) const MAX_SIMPLE_WIDTHS: usize = 256;
 
@@ -830,6 +839,10 @@ pub(crate) struct Font {
     /// so the code takes the default width; an explicit 0 is a width like any other).
     first_char: u32,
     widths: Vec<Option<f64>>,
+    /// Simple fonts without /Widths that name a standard font: its built-in metrics, and the
+    /// widths of the glyphs its /Differences name (sorted by code).
+    builtin: Option<Core14>,
+    builtin_differences: Vec<(u8, Option<u16>)>,
     /// Composite fonts: width ranges by CID (low, high, width) and the default width.
     cid_widths: Vec<(u32, u32, f64)>,
     default_width: f64,
@@ -896,6 +909,8 @@ impl Font {
             simple: Vec::new(),
             first_char: 0,
             widths: Vec::new(),
+            builtin: None,
+            builtin_differences: Vec::new(),
             cid_widths: Vec::new(),
             default_width: 0.0,
             scale,
@@ -930,7 +945,12 @@ impl Font {
                 .and_then(Obj::as_int)
                 .and_then(|c| u32::try_from(c).ok())
                 .unwrap_or(0);
-            if let Some(w) = &p.widths {
+            f.builtin = core14_font(base_font)
+                .filter(|_| p.widths.as_ref().is_none_or(|w| w.is_empty()) && subtype != b"Type3");
+            if let Some(font) = f.builtin {
+                // a standard font without /Widths: its built-in metrics (section 9.6.2.2)
+                f.builtin_differences = core14_differences(font, p.encoding.as_ref(), mem, work)?;
+            } else if let Some(w) = &p.widths {
                 let kept = w.len().min(MAX_SIMPLE_WIDTHS);
                 work.take(kept as u64)?;
                 // at most 256 widths are kept
@@ -995,6 +1015,13 @@ impl Font {
                     .map(|k| self.cid_widths[k])
                     .filter(|r| cid <= r.1)
                     .map_or(self.default_width, |r| r.2)
+            } else if let (Some(font), Ok(c)) = (self.builtin, u8::try_from(code)) {
+                let d = &self.builtin_differences;
+                match d.binary_search_by_key(&c, |e| e.0) {
+                    Ok(k) => d[k].1,
+                    Err(_) => font.width_of_code(c, self.simple.get(usize::from(c)).and_then(|t| t.as_deref())),
+                }
+                .map_or(self.default_width, f64::from)
             } else {
                 code.checked_sub(self.first_char)
                     .and_then(|k| self.widths.get(k as usize))
@@ -1032,6 +1059,165 @@ fn is_symbol_font(base_font: &[u8]) -> bool {
     stem == b"Symbol" || stem == b"SymbolMT"
 }
 
+/// The built-in metrics of the 14 standard fonts (data tables, see the header of the file).
+mod core14 {
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../third_party/pdf-core14-metrics/metrics.rs"));
+}
+
+/// One of the 14 standard fonts, as its built-in metrics know it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Core14 {
+    /// Courier, Helvetica or Times: the widths of `core14::LATIN_NAMES` (`None`: Courier, every
+    /// glyph 600 units).
+    Latin(Option<&'static [u16; core14::LATIN_NAMES.len()]>),
+    Symbol,
+    Dingbats,
+}
+
+/// The standard font a /BaseFont names: the 14 names of the specification and their common
+/// aliases (Arial, Times New Roman and Courier New, also with `,Bold`-style or PostScript
+/// style suffixes), with a subset tag or not.
+fn core14_font(base_font: &[u8]) -> Option<Core14> {
+    let name = match base_font.iter().position(|&b| b == b'+') {
+        Some(6) => &base_font[7..],
+        _ => base_font,
+    };
+    let at = name
+        .iter()
+        .position(|&b| b == b',' || b == b'-')
+        .unwrap_or(name.len());
+    let (family, style) = (&name[..at], name[at..].to_ascii_lowercase());
+    let bold = style.windows(4).any(|w| w == b"bold");
+    let slanted = style.windows(6).any(|w| w == b"italic") || style.windows(7).any(|w| w == b"oblique");
+    use core14::*;
+    let latin = |plain, b, i, bi| Some(Core14::Latin(Some(match (bold, slanted) {
+        (false, false) => plain,
+        (true, false) => b,
+        (false, true) => i,
+        (true, true) => bi,
+    })));
+    match family {
+        b"Courier" | b"CourierNew" | b"CourierNewPS" | b"CourierNewPSMT" => Some(Core14::Latin(None)),
+        b"Helvetica" | b"Arial" | b"ArialMT" => latin(
+            &HELVETICA,
+            &HELVETICA_BOLD,
+            &HELVETICA_OBLIQUE,
+            &HELVETICA_BOLD_OBLIQUE,
+        ),
+        b"Times" | b"TimesNewRoman" | b"TimesNewRomanPS" | b"TimesNewRomanPSMT" => latin(
+            &TIMES_ROMAN,
+            &TIMES_BOLD,
+            &TIMES_ITALIC,
+            &TIMES_BOLD_ITALIC,
+        ),
+        b"Symbol" | b"SymbolMT" => Some(Core14::Symbol),
+        b"ZapfDingbats" => Some(Core14::Dingbats),
+        _ => None,
+    }
+}
+
+/// The text of each code of ZapfDingbats' built-in encoding (the ITC Zapf Dingbats glyph list).
+fn dingbats(code: u8) -> Option<char> {
+    let t = &core14::ZAPF_DINGBATS;
+    t.binary_search_by_key(&code, |e| e.0)
+        .ok()
+        .and_then(|k| char::from_u32(t[k].2))
+}
+
+/// The text of a ZapfDingbats glyph name (`a1` ... `a191`).
+fn dingbats_name(name: &[u8]) -> Option<String> {
+    core14::ZAPF_DINGBATS
+        .iter()
+        .find(|e| e.1.as_bytes() == name)
+        .and_then(|e| char::from_u32(e.2))
+        .map(String::from)
+}
+
+impl Core14 {
+    /// The width of a glyph named in /Differences.
+    fn width_of_name(self, name: &[u8]) -> Option<u16> {
+        match self {
+            Core14::Latin(w) => {
+                let k = core14::LATIN_NAMES
+                    .binary_search_by(|e| e.0.as_bytes().cmp(name))
+                    .ok()?;
+                Some(w.map_or(core14::COURIER_WIDTH, |w| w[k]))
+            }
+            Core14::Symbol => core14::SYMBOL.iter().find(|e| e.1.as_bytes() == name).map(|e| e.2),
+            Core14::Dingbats => {
+                core14::ZAPF_DINGBATS.iter().find(|e| e.1.as_bytes() == name).map(|e| e.3)
+            }
+        }
+    }
+
+    /// The width of a code the font's encoding gives `text` (Latin fonts), or of a code of its
+    /// built-in encoding (Symbol, ZapfDingbats).
+    fn width_of_code(self, code: u8, text: Option<&str>) -> Option<u16> {
+        match self {
+            Core14::Latin(w) => {
+                let mut chars = text?.chars();
+                let c = match (chars.next()?, chars.next()) {
+                    // a no-break space and a soft hyphen are drawn as the space and the hyphen
+                    ('\u{A0}', None) => ' ',
+                    ('\u{AD}', None) => '-',
+                    (c, None) => c,
+                    _ => return None,
+                };
+                let at = core14::LATIN_BY_CHAR
+                    .binary_search_by_key(&u32::from(c), |e| e.0)
+                    .ok()?;
+                let k = usize::from(core14::LATIN_BY_CHAR[at].1);
+                Some(w.map_or(core14::COURIER_WIDTH, |w| w[k]))
+            }
+            Core14::Symbol => {
+                let t = &core14::SYMBOL;
+                t.binary_search_by_key(&code, |e| e.0).ok().map(|k| t[k].2)
+            }
+            Core14::Dingbats => {
+                let t = &core14::ZAPF_DINGBATS;
+                t.binary_search_by_key(&code, |e| e.0).ok().map(|k| t[k].3)
+            }
+        }
+    }
+}
+
+/// The widths of the glyphs a standard font's /Differences names, by code (the last name of a
+/// code wins; `None`: the font has no such glyph). Codes it does not name take the width of
+/// their text in the font's encoding, looked up when shown (`Core14::width_of_code`). Each entry
+/// kept is charged to `mem`, and each element of /Differences is a step of `work`.
+fn core14_differences(
+    font: Core14,
+    enc: Option<&Obj>,
+    mem: &mut Budget,
+    work: &mut Budget,
+) -> Result<Vec<(u8, Option<u16>)>, Fail> {
+    let mut out: Vec<(u8, Option<u16>)> = Vec::new();
+    if let Some(Obj::Dict(d)) = enc {
+        if let Some(Obj::Array(diff)) = d.get(b"Differences") {
+            work.take(diff.len() as u64)?;
+            let mut code: Option<u8> = None;
+            for item in diff.iter() {
+                match item {
+                    Obj::Int(c) => code = u8::try_from(*c).ok(),
+                    Obj::Name(n) => {
+                        if let Some(c) = code {
+                            mem.take(DIFF_WIDTH_COST)?;
+                            out.push((c, font.width_of_name(n)));
+                            code = c.checked_add(1);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    // sorted by code, the last name of a code kept
+    out.reverse();
+    out.sort_by_key(|e| e.0);
+    out.dedup_by_key(|e| e.0);
+    Ok(out)
+}
+
 /// The text of each code of a simple font: its base encoding with its /Differences. A font
 /// that names no base encoding uses its built-in one: the Symbol font's for the Symbol font.
 /// The table is kept with the font: its entries are charged to `mem` before it is made, and
@@ -1053,6 +1239,7 @@ fn simple_encoding(
         b"MacRomanEncoding" => mac_roman,
         b"StandardEncoding" => standard,
         _ if is_symbol_font(base_font) => symbol,
+        _ if core14_font(base_font) == Some(Core14::Dingbats) => dingbats,
         // a TrueType font without an encoding is most often written in the Windows code page
         _ if subtype == b"TrueType" => win_ansi,
         _ => standard,
@@ -1077,7 +1264,12 @@ fn simple_encoding(
                     Obj::Int(c) => code = usize::try_from(*c).ok().filter(|c| *c < 256),
                     Obj::Name(n) => {
                         if let Some(c) = code {
-                            table[c] = keep(glyph_text(n), mem)?;
+                            let text = glyph_text(n).or_else(|| {
+                                (core14_font(base_font) == Some(Core14::Dingbats))
+                                    .then(|| dingbats_name(n))
+                                    .flatten()
+                            });
+                            table[c] = keep(text, mem)?;
                             code = Some(c + 1).filter(|c| *c < 256);
                         }
                     }
@@ -1132,4 +1324,46 @@ fn cid_widths(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The 14 names, their common aliases and style suffixes, with a subset tag or not.
+    #[test]
+    fn standard_font_names_match_their_metrics() {
+        use core14::*;
+        let latin = |w: &'static [u16; LATIN_NAMES.len()]| Some(Core14::Latin(Some(w)));
+        for (name, want) in [
+            (&b"Helvetica"[..], latin(&HELVETICA)),
+            (b"Helvetica-BoldOblique", latin(&HELVETICA_BOLD_OBLIQUE)),
+            (b"ABCDEF+Arial,BoldItalic", latin(&HELVETICA_BOLD_OBLIQUE)),
+            (b"Arial-BoldMT", latin(&HELVETICA_BOLD)),
+            (b"Times-Roman", latin(&TIMES_ROMAN)),
+            (b"Times-Italic", latin(&TIMES_ITALIC)),
+            (b"TimesNewRomanPS-BoldItalicMT", latin(&TIMES_BOLD_ITALIC)),
+            (b"TimesNewRoman,Bold", latin(&TIMES_BOLD)),
+            (b"Courier-Oblique", Some(Core14::Latin(None))),
+            (b"CourierNewPSMT", Some(Core14::Latin(None))),
+            (b"Symbol", Some(Core14::Symbol)),
+            (b"ZapfDingbats", Some(Core14::Dingbats)),
+            (b"Garamond", None),
+            (b"HelveticaNeue", None),
+            (b"ABCDE+Helvetica", None),
+        ] {
+            assert_eq!(core14_font(name), want, "{}", String::from_utf8_lossy(name));
+        }
+        // the tables agree with the published metrics on a few glyphs
+        let w = |f: Core14, n: &str| f.width_of_name(n.as_bytes());
+        let helv = latin(&HELVETICA).unwrap();
+        assert_eq!((w(helv, "i"), w(helv, "W"), w(helv, "space")), (Some(222), Some(944), Some(278)));
+        assert_eq!(w(latin(&TIMES_ROMAN).unwrap(), "m"), Some(778));
+        assert_eq!(w(Core14::Latin(None), "W"), Some(600));
+        assert_eq!(w(helv, "a20"), None);
+        assert_eq!(helv.width_of_code(0xA0, Some("\u{a0}")), Some(278));
+        assert_eq!(helv.width_of_code(b'f', Some("fi")), None);
+        assert_eq!(Core14::Symbol.width_of_code(b'a', None), Some(631));
+        assert_eq!(Core14::Dingbats.width_of_code(b'4', None), Some(846));
+    }
 }

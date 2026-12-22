@@ -1774,6 +1774,46 @@ fn the_symbol_font_uses_its_built_in_encoding() {
     assert_eq!(got.pages[0].trim(), "abg");
 }
 
+/// A standard font without /Widths takes its built-in widths (ISO 32000-1, 9.6.2.2): they
+/// decide where shown text ends, and so where a gap is a word break.
+#[test]
+fn a_standard_font_without_widths_uses_its_built_in_metrics() {
+    let page: &[u8] = b"BT /F1 12 Tf (iiii) Tj 18 0 Td (test) Tj ET";
+    let read = |font: &str| {
+        let (p, root) = doc(&[page], font, false);
+        extract_text(&p.table(root, ""), &Limits::default()).unwrap().pages[0].trim().to_string()
+    };
+    // four i of Helvetica end at 10.7 units, well before the next run at 18: a word break
+    // (read as 500 units each, they would end at 24, past it)
+    assert_eq!(read(HELVETICA), "iiii test");
+    assert_eq!(read("<< /Type /Font /Subtype /Type1 /BaseFont /ABCDEF+Arial,Bold >>"), "iiii test");
+    assert_eq!(read("<< /Type /Font /Subtype /TrueType /BaseFont /TimesNewRomanPS-ItalicMT >>"), "iiii test");
+    // Courier is 600 units a glyph: the four i end at 28.8, past the next run
+    assert_eq!(read("<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>"), "iiiitest");
+    // a font with /Widths keeps using them
+    let wide = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 105 /LastChar 105 /Widths [600] >>";
+    assert_eq!(read(wide), "iiiitest");
+    // a glyph /Differences names takes the width of that glyph (`period`: 278 units)
+    let diff = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Differences [105 /period] >> >>";
+    assert_eq!(read(diff), ".... test");
+    // a font that is not one of the 14 keeps the fixed fallback width
+    assert_eq!(read("<< /Type /Font /Subtype /Type1 /BaseFont /Garamond >>"), "iiiitest");
+}
+
+/// ZapfDingbats without /Encoding or /ToUnicode maps its codes through its built-in encoding
+/// (to the Dingbats block), as Symbol does; /Differences names its glyphs (`a1` ... `a191`).
+#[test]
+fn zapf_dingbats_uses_its_built_in_encoding() {
+    let zapf = "<< /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats >>";
+    let (p, root) = doc(&[b"BT /F1 12 Tf (34) Tj ET"], zapf, false);
+    let got = extract_text(&p.table(root, ""), &Limits::default()).unwrap();
+    assert_eq!(got.pages[0].trim(), "\u{2713}\u{2714}");
+    let diff = "<< /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats /Encoding << /Differences [65 /a20] >> >>";
+    let (p, root) = doc(&[b"BT /F1 12 Tf (A3) Tj ET"], diff, false);
+    let got = extract_text(&p.table(root, ""), &Limits::default()).unwrap();
+    assert_eq!(got.pages[0].trim(), "\u{2714}\u{2713}");
+}
+
 #[test]
 fn a_shared_page_tree_is_walked_once() {
     // second review, repro 1: each level one shared Kids array of 10 direct nodes, 20 levels
