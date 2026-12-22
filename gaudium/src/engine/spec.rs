@@ -1395,6 +1395,13 @@ impl SpecRuntime {
         self.act_specs.get("sp_ids0").map_or(0, |b| b / 4)
     }
 
+    /// Rows of the widest launch whose logits the readout copies: the widest verify, or a draft
+    /// tree's full shape.
+    pub(super) fn readout_rows(&self) -> u64 {
+        let tree = self.tree.as_ref().map_or(0, |t| t.shape.n_nodes() as u64);
+        self.verify_rows().max(tree)
+    }
+
     /// Bytes of the verify launches' device logits buffer (0: none).
     pub(super) fn verify_logits_bytes(&self) -> u64 {
         self.act_specs.get("logits").copied().unwrap_or(0)
@@ -1876,10 +1883,10 @@ impl SpecRuntime {
         self.sampled_steps
     }
 
-    /// Its decode loop reads each emitted token's logits row out for log-probabilities (the
-    /// chain verify loop; draft trees do not, so their requests that ask take the `K = 0` loop).
+    /// Its decode loop reads each emitted token's logits row out for log-probabilities: the
+    /// chain verify loop, and the tree loop (the rows of the accepted path, `tree_step`).
     pub fn has_logprob_readout(&self) -> bool {
-        self.tree.is_none()
+        true
     }
 
     /// `(address, bytes)` of every drafter context cache (valid after [`Self::allocate`]).
