@@ -285,7 +285,8 @@ fn launch_table(n_wave: usize, n_layers: usize) -> Result<Vec<Launch>, String> {
 }
 
 /// Prefills the tiles of `prompt_ids` that the verified schedule runs two in flight, from row
-/// `resume` (a whole number of tiles: 0, or the kept position a request resumes from).
+/// `resume` (a whole number of tiles: 0, the kept position a request resumes from, or the row
+/// after the pairs a lane's earlier slices ran), at most `max_tiles` of them (an even count).
 /// `Ok(None)`: this request uses the single-tile loop from there.
 pub(super) fn run(
     eng: &mut Qwen3Engine,
@@ -295,6 +296,7 @@ pub(super) fn run(
     vis_layout: Option<&PromptLayout>,
     is_cancelled: &(impl Fn() -> bool + ?Sized),
     pf_launch: &mut u64,
+    max_tiles: Option<usize>,
 ) -> Result<Option<WaveEnd>, String> {
     let t = eng.prefill_tile;
     let n_layers = eng.spec.n_layers as usize;
@@ -306,7 +308,8 @@ pub(super) fn run(
     let full = ((prompt_ids.len().saturating_sub(resume)) as u64)
         .checked_div(t)
         .unwrap_or(0);
-    let n_wave = wave_tiles(full, ready) as usize;
+    // (a lane's slice runs one pair: the pairs of a longer wavefront, one after the other)
+    let n_wave = (wave_tiles(full, ready) as usize).min(max_tiles.unwrap_or(usize::MAX));
     let Some(bufs) = eng.pf.wave_bufs.clone().filter(|_| n_wave > 0) else {
         return Ok(None);
     };
@@ -440,6 +443,43 @@ mod tests {
             assert_eq!(table[table.len() - 1], [None, Some((n_wave - 1, n_layers - 1))]);
         }
         assert!(launch_table(0, 4).unwrap().is_empty());
+    }
+
+    /// A lane's slices run a wavefront pair by pair: every pair alone launches its half-steps in
+    /// the order the whole wavefront launches them, each pair's tiles on the same buffer sets,
+    /// so the rows and states are the whole wavefront's.
+    // TODO(rusty-bends-overhaul): a wavefront cut into its pairs runs every half-step of every
+    // tile once, in the whole wavefront's per-tile order, on the same buffer set.
+    #[test]
+    fn a_wavefront_run_pair_by_pair_launches_each_tile_as_the_whole_one_does() {
+        // `(tile, half-step)` in launch order, the two bodies of a launch first half first
+        let order = |table: &[Launch]| -> Vec<(usize, usize)> {
+            table
+                .iter()
+                .flat_map(|launch| {
+                    launch
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(kind, b)| b.map(|(tile, layer)| (tile, 2 * layer + kind)))
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        for n_layers in [1usize, 4, 64] {
+            let pair = order(&launch_table(2, n_layers).unwrap());
+            for n_wave in [2usize, 4, 6] {
+                let whole = order(&launch_table(n_wave, n_layers).unwrap());
+                for p in 0..n_wave / 2 {
+                    let of_pair: Vec<(usize, usize)> = whole
+                        .iter()
+                        .filter(|(tile, _)| tile / 2 == p)
+                        .map(|&(tile, h)| (tile - 2 * p, h))
+                        .collect();
+                    assert_eq!(of_pair, pair, "pair {p} of {n_wave} tiles, {n_layers} layers");
+                    assert_eq!((set_of(2 * p), set_of(2 * p + 1)), (set_of(0), set_of(1)));
+                }
+            }
+        }
     }
 
     #[test]
