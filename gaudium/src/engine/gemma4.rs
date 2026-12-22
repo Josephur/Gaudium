@@ -128,8 +128,7 @@ const G4_MAX_RING: u64 = 4096;
 const MIN_SHARED_WORKSPACE_BYTES: u64 = 256 * 1024 * 1024;
 /// Reusable pinned host staging buffer for chunked weight uploads and state zeroing.
 const STAGE_BUF_BYTES: usize = 64 * 1024 * 1024;
-/// HBM kept free beside the plan.
-const HBM_HEADROOM_BYTES: u64 = 512 * 1024 * 1024;
+use crate::core::hbm::HBM_HEADROOM_BYTES;
 const RMS_EPS: f32 = 1e-6;
 
 /// Kernel ELFs every Gemma 4 graph may be handed by the graph-compiler glue.

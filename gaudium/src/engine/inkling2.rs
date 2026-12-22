@@ -185,8 +185,7 @@ const IK_MIN_PREFILL_TILE: u64 = 8;
 const MIN_SHARED_WORKSPACE_BYTES: u64 = 256 * 1024 * 1024;
 /// Reusable pinned host staging buffer for chunked weight uploads and state zeroing.
 const STAGE_BUF_BYTES: usize = 64 * 1024 * 1024;
-/// HBM kept free beside the plan.
-const HBM_HEADROOM_BYTES: u64 = 512 * 1024 * 1024;
+use crate::core::hbm::HBM_HEADROOM_BYTES;
 
 /// Kernel ELFs every Inkling 2 graph may be handed by the graph-compiler glue.
 const INKLING2_ELFS: &[&str] = &[
@@ -6392,8 +6391,10 @@ mod tests {
         vocab_huge.vocab = 4_003_199_657_354_169;
         let d_vocab = IkDims::from_spec(&vocab_huge, 64).unwrap();
         let p_vocab = IkPlan::try_build(&d_vocab, 8192, 2, 64, 1).unwrap();
-        assert!(try_load_ledger(&p_vocab, MIN_SHARED_WORKSPACE_BYTES, None, None, true).is_err());
-        assert!(try_load_ledger(&p_vocab, MIN_SHARED_WORKSPACE_BYTES, None, None, false).is_err());
+        // (a workspace 512 MiB above the floor is the push; the load keeps no headroom of its own)
+        let ws_push = MIN_SHARED_WORKSPACE_BYTES + (512 << 20);
+        assert!(try_load_ledger(&p_vocab, ws_push, None, None, true).is_err());
+        assert!(try_load_ledger(&p_vocab, ws_push, None, None, false).is_err());
     }
 
     #[test]
