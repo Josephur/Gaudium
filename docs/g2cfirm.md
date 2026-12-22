@@ -8,9 +8,9 @@ Keep the installed images in place.
 | Entry point | Execution and firmware | Coverage |
 | --- | --- | --- |
 | Ordinary `--serve` and `--generate` | Wave MME or MME passthrough, with the existing scheduler and optional Gaudium NIC firmware | Normal model loading, drafting, concurrent requests and server features |
-| `--generate --q3-direct` and `--serve --q3-direct` | Direct-SCAL with the stock compute profile and optional Gaudium NIC firmware | Qwen3.8-27B, BF16 or FP8, K=0, DSpine or a DFusion seed, context 4096 or 262144 and host vision on one lane |
+| `--generate --q3-direct` and `--serve --q3-direct` | Direct-SCAL with the stock compute profile and optional Gaudium NIC firmware | Qwen3.8-27B, BF16 or FP8, K=0, DSpine or a DFusion seed, context 4096 or 262144 and on-card or host vision on one lane |
 | `--generate --q4-direct` and `--serve --q4-direct` | Direct-SCAL with Compact MME or G2R1. Block verification uses Reports and the token plan. | BF16 Qwen4-35B-A3B. Plain K=0 supports 4096 text positions. DFlash2 or a DFusion seed supports host vision and up to 1048576 positions on one lane. |
-| `--generate --mg-direct` and `--serve --mg-direct` | Direct-SCAL with the stock compute profile | BF16 (or `--precision fp8` dense-weight) Muse-Glimmer-1.5-30B, K=0, matching assistant or DFusion seed, up to 1048576 positions and host vision on one lane |
+| `--generate --mg-direct` and `--serve --mg-direct` | Direct-SCAL with the stock compute profile | BF16 (or `--precision fp8` dense-weight) Muse-Glimmer-1.5-30B, K=0, matching assistant or DFusion seed, up to 1048576 positions and on-card or host vision on one lane |
 | `--q4-v5-experts` and `--q4-v5-readout` | V5 owner with a separate scheduler, MME, TPC and eDMA image set | Numerical qualification of the eight-expert group and full output head from private captures |
 
 [DFusion](dfusion.md) can adapt the matching drafter or learn a seed on
@@ -658,18 +658,19 @@ on the parent.
 ```sh
 --q3-direct "$H6" --direct-nic "$DS_PROFILE" \
 --model "ds-fp8=$FP8_MODEL" --q3-direct-model ds-fp8 \
---model-ctx ds-fp8=262144 --parallel ds-fp8=1 --model-vision ds-fp8=host \
+--model-ctx ds-fp8=262144 --parallel ds-fp8=1 --model-vision ds-fp8=4096 \
 --precision ds-fp8=fp8 --draft-model "ds-fp8=$DSPINE" \
 --fp8-act "ds-fp8=$ACT_SCALES" --fp8-cache "ds-fp8=$FP8_CACHE" \
 --model "ds-bf16=$BF16_MODEL" --q3-direct-model ds-bf16 \
---model-ctx ds-bf16=262144 --parallel ds-bf16=1 --model-vision ds-bf16=host \
+--model-ctx ds-bf16=262144 --parallel ds-bf16=1 --model-vision ds-bf16=4096 \
 --precision ds-bf16=bf16 --draft-model "ds-bf16=$DSPINE"
 ```
 
 Place the preferred ID first in the model list for a cold start. Requests
 without a model select the resident model when one is loaded. Explicit
-model IDs take precedence. Use `--model-vision id=off` for text-only
-deployments. Select a Wave ID for concurrent lanes, independent prefix
+model IDs take precedence. `--model-vision id=<N>` encodes images of up to
+`N` patches (at most 8192) on the card, `id=host` encodes them on the CPU, and
+`id=off` serves text only. Select a Wave ID for concurrent lanes, independent prefix
 slots for several prompts, steering or live weight changes.
 
 To check a release, send a greedy and a fixed-seed sampled request to each

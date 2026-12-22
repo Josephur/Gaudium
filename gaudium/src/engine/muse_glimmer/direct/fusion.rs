@@ -383,6 +383,12 @@ pub(super) enum Fail {
     Host(String),
 }
 
+impl From<String> for Fail {
+    fn from(e: String) -> Self {
+        Fail::Host(e)
+    }
+}
+
 impl Fail {
     fn device(e: super::Error) -> Self {
         Fail::Device(e.to_string())

@@ -2890,6 +2890,7 @@ impl ResidentModel {
             super::spec::DraftLogitScale::default(),
             None,
             Tapping::none(),
+            0,
             live,
         )
     }
@@ -2897,6 +2898,7 @@ impl ResidentModel {
     /// `with_block`: prepare the 16-row block verifier (its scratch is part of
     /// every layout). `with_draft`: also lay out and prepare the DFlash2 drafter.
     /// `for_calibrate`: also prepare per-layer block DAGs for FP8 calibration.
+    /// `beside`: HBM bytes the caller allocates from the session after the load.
     // TODO(rusty-bends-overhaul): prove a drafter is never prepared without the block
     // verifier, and that the block programs touch no drafter span.
     #[allow(clippy::too_many_arguments)]
@@ -2912,6 +2914,7 @@ impl ResidentModel {
         draft_scale: super::spec::DraftLogitScale,
         fp8_files: Option<&Fp8Files>,
         tapping: Tapping<'_>,
+        beside: u64,
         live: &crate::live_report::LiveReporter,
     ) -> Result<Self> {
         Self::open_and_load_inner(
@@ -2927,6 +2930,7 @@ impl ResidentModel {
             draft_scale,
             fp8_files,
             tapping,
+            beside,
             live,
         )
     }
@@ -2945,6 +2949,7 @@ impl ResidentModel {
         draft_scale: super::spec::DraftLogitScale,
         fp8_files: Option<&Fp8Files>,
         tapping: Tapping<'_>,
+        beside: u64,
         live: &crate::live_report::LiveReporter,
     ) -> Result<Self> {
         if with_draft && !with_block {
@@ -2978,7 +2983,7 @@ impl ResidentModel {
             .or_else(|| retain_for_verify.then_some(super::layout::Retain { query: None }));
         let req_hbm = ModelLayout::required_hbm_bytes_for_ctx(with_draft, fp8, retain, max_ctx);
         let tap_bytes = super::taps::workspace_bytes(tapping.plan.as_ref())?;
-        let config = crate::engine::direct_owner::stock_config(req_hbm + tap_bytes)?;
+        let config = crate::engine::direct_owner::stock_config(req_hbm + tap_bytes + beside)?;
         let arcs = VerifiedArcs::default();
         let mut session = match (tapping.profile, tapping.lease) {
             (Some(root), Some(lease)) => {

@@ -38,6 +38,9 @@ pub const OUT_HIDDEN: usize = 6144;
 pub const PROJ_HIDDEN: usize = 4096;
 pub const TEXT_HIDDEN: usize = 6656;
 const EPS: f32 = 1e-5;
+const TOWER: &str = "model.vision_tower";
+/// The dense steps behind the merge.
+const ADAPTER: [&str; 3] = ["model.vision_adapter.fc1", "model.vision_adapter.fc2", "model.vision_projection"];
 const MAX_IMAGE_TOKENS: usize = 4096;
 /// Patches the MLP takes at a time.
 const MLP_STRIP: usize = 1024;
@@ -215,33 +218,34 @@ pub fn glimmer_prepare_image(img: &RgbImage, max_pixels: u64) -> Result<Prepared
 // Weights and GEMM
 // ---------------------------------------------------------------------------
 
-/// Loads a BF16 linear layer into the shared host kernel's packed form.
-fn linear(store: &SafetensorsStore, name: &str, bias: bool) -> Result<PackedLinear, String> {
-    let bytes = |name: &str| -> Result<_, String> {
+/// The BF16 bytes of a linear layer, `weight [out][in]` and one bias per output (zeros for a layer
+/// without one), with `[out, in]`.
+fn linear_bytes(store: &SafetensorsStore, name: &str, bias: bool) -> Result<(Vec<u8>, Vec<u8>, [usize; 2]), String> {
+    let bytes = |name: &str| -> Result<Vec<u8>, String> {
         let meta = store.get(name).map_err(|e| e.to_string())?;
         if meta.dtype.as_str() != "BF16" {
             return Err(format!("vision weight {name} has dtype {}, not BF16", meta.dtype.as_str()));
         }
-        store
+        Ok(store
             .tensor_bytes(name)
             .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("vision weight {name} missing"))
+            .ok_or_else(|| format!("vision weight {name} missing"))?
+            .to_vec())
     };
     let weight = format!("{name}.weight");
     let (out_dim, in_dim) = shape2(store, &weight)?;
     let w = bytes(&weight)?;
-    let none = vec![0u8; if bias { 0 } else { out_dim * 2 }];
-    let held;
-    let b: &[u8] = if bias {
-        held = bytes(&format!("{name}.bias"))?;
-        &held
-    } else {
-        &none
-    };
+    let b = if bias { bytes(&format!("{name}.bias"))? } else { vec![0u8; out_dim * 2] };
     if w.len() != out_dim * in_dim * 2 || b.len() != out_dim * 2 {
         return Err(format!("vision weight {name} has the wrong size"));
     }
-    Ok(PackedLinear::from_bf16_bytes(&w, b, out_dim, in_dim))
+    Ok((w, b, [out_dim, in_dim]))
+}
+
+/// Loads a BF16 linear layer into the shared host kernel's packed form.
+fn linear(store: &SafetensorsStore, name: &str, bias: bool) -> Result<PackedLinear, String> {
+    let (w, b, [out_dim, in_dim]) = linear_bytes(store, name, bias)?;
+    Ok(PackedLinear::from_bf16_bytes(&w, &b, out_dim, in_dim))
 }
 
 fn shape2(store: &SafetensorsStore, name: &str) -> Result<(usize, usize), String> {
@@ -463,6 +467,79 @@ fn to_heads(
 // Tower
 // ---------------------------------------------------------------------------
 
+/// Whether a patch of layer `i` attends to its whole frame (otherwise to its window).
+fn whole_frame(i: usize) -> bool {
+    i % 4 == 3 || i == V_LAYERS - 1
+}
+
+/// What runs on the host for either tower: patch and position embedding, `ln_pre`, window order.
+pub(super) struct Front {
+    patch: PackedLinear,
+    pos_table: Vec<f32>,
+    ln_pre: LayerNormWeights,
+}
+
+impl Front {
+    fn load(store: &SafetensorsStore) -> Result<Self, String> {
+        Ok(Self {
+            patch: linear(store, &format!("{TOWER}.patch_embedder.patch_embedding"), false)?,
+            pos_table: tensor_f32(store, &format!("{TOWER}.patch_embedder.position_embedding_table.weight"))?,
+            ln_pre: norm(store, &format!("{TOWER}.ln_pre"))?,
+        })
+    }
+
+    pub(super) fn check(img: &PreparedImage) -> Result<(), String> {
+        if img.row_len != PATCH_ROW || img.pixels.len() != img.n_patches() * PATCH_ROW {
+            return Err("prepared image does not match the Muse Glimmer patch layout".into());
+        }
+        let (gh, gw) = (img.grid_h, img.grid_w);
+        if gh % 2 != 0 || gw % 2 != 0 || gh == 0 || gw == 0 {
+            return Err("Muse Glimmer patch grid must be even and non-empty".into());
+        }
+        Ok(())
+    }
+
+    /// The rows entering the first layer, in window order.
+    fn rows(&self, img: &PreparedImage, order: &[usize], run: Run) -> Vec<f32> {
+        let n = img.n_patches();
+        let rows: Vec<f32> = img.pixels.iter().map(|&b| bf16_to_f32(b)).collect();
+        let mut x = gemm(&rows, &self.patch, n, run);
+        for (x, p) in x.iter_mut().zip(position_embeds(&self.pos_table, img.grid_h, img.grid_w)) {
+            *x += p;
+        }
+        let x = layernorm(&x, &self.ln_pre, n, run);
+        order.iter().flat_map(|&at| &x[at * V_HIDDEN..(at + 1) * V_HIDDEN]).copied().collect()
+    }
+}
+
+/// Pixel-shuffle merge of rows in window order: channel-major (`view(-1, 4, dim).permute(0, 2, 1)`),
+/// so `merged[token, c * 4 + j]` is patch `j`'s channel `c` of the 2x2 block.
+fn merge_rows<T: Copy + Default>(x: &[T], order: &[usize], [gh, gw]: [usize; 2]) -> Vec<T> {
+    let mut at = vec![0usize; order.len()];
+    for (row, &patch) in order.iter().enumerate() {
+        at[patch] = row;
+    }
+    let mut merged = vec![T::default(); order.len() * V_HIDDEN];
+    for (tok, out) in merged.chunks_exact_mut(OUT_HIDDEN).enumerate() {
+        let (bh, bw) = (tok / (gw / MERGE), tok % (gw / MERGE));
+        debug_assert!(bh < gh / MERGE);
+        for (j, (mh, mw)) in [(0, 0), (0, 1), (1, 0), (1, 1)].into_iter().enumerate() {
+            let row = at[(bh * MERGE + mh) * gw + bw * MERGE + mw];
+            for (c, &v) in x[row * V_HIDDEN..(row + 1) * V_HIDDEN].iter().enumerate() {
+                out[c * 4 + j] = v;
+            }
+        }
+    }
+    merged
+}
+
+/// The decoder embedding rows of the projection's output: a weightless RMS norm, in BF16.
+fn finish(mut out: Vec<f32>) -> Vec<u16> {
+    let rows = out.len() / TEXT_HIDDEN;
+    rmsnorm_weightless(&mut out, rows, TEXT_HIDDEN, EPS);
+    out.iter().map(|&v| f32_to_bf16_rne(v)).collect()
+}
+
 struct Layer {
     norm1: LayerNormWeights,
     norm2: LayerNormWeights,
@@ -477,9 +554,7 @@ struct Layer {
 
 /// The loaded Glimmer vision tower + adapter (host BF16 weights, ~3.7 GiB, on the shared host-vision kernels).
 pub struct GlimmerVision {
-    patch: PackedLinear,
-    pos_table: Vec<f32>,
-    ln_pre: LayerNormWeights,
+    front: Front,
     ln_post: LayerNormWeights,
     layers: Vec<Layer>,
     adapter_fc1: PackedLinear,
@@ -490,10 +565,9 @@ pub struct GlimmerVision {
 impl GlimmerVision {
     pub fn load(model_dir: &Path) -> Result<Self, String> {
         let store = SafetensorsStore::open(model_dir).map_err(|e| e.to_string())?;
-        let t = "model.vision_tower";
         let mut layers = Vec::with_capacity(V_LAYERS);
         for i in 0..V_LAYERS {
-            let p = format!("{t}.layers.{i}");
+            let p = format!("{TOWER}.layers.{i}");
             layers.push(Layer {
                 norm1: norm(&store, &format!("{p}.norm1"))?,
                 norm2: norm(&store, &format!("{p}.norm2"))?,
@@ -503,18 +577,16 @@ impl GlimmerVision {
                 proj: linear(&store, &format!("{p}.attn.proj"), true)?,
                 fc1: linear(&store, &format!("{p}.mlp.fc1"), true)?,
                 fc2: linear(&store, &format!("{p}.mlp.fc2"), true)?,
-                full: i % 4 == 3 || i == V_LAYERS - 1,
+                full: whole_frame(i),
             });
         }
         Ok(Self {
-            patch: linear(&store, &format!("{t}.patch_embedder.patch_embedding"), false)?,
-            pos_table: tensor_f32(&store, &format!("{t}.patch_embedder.position_embedding_table.weight"))?,
-            ln_pre: norm(&store, &format!("{t}.ln_pre"))?,
-            ln_post: norm(&store, &format!("{t}.ln_post"))?,
+            front: Front::load(&store)?,
+            ln_post: norm(&store, &format!("{TOWER}.ln_post"))?,
             layers,
-            adapter_fc1: linear(&store, "model.vision_adapter.fc1", false)?,
-            adapter_fc2: linear(&store, "model.vision_adapter.fc2", false)?,
-            projection: linear(&store, "model.vision_projection", false)?,
+            adapter_fc1: linear(&store, ADAPTER[0], false)?,
+            adapter_fc2: linear(&store, ADAPTER[1], false)?,
+            projection: linear(&store, ADAPTER[2], false)?,
         })
     }
 
@@ -527,32 +599,11 @@ impl GlimmerVision {
         stop: &(dyn Fn() -> bool + Sync),
     ) -> Result<Vec<u16>, String> {
         let run = Run { threads: host_vision_threads(), stop };
-        if img.row_len != PATCH_ROW || img.pixels.len() != img.n_patches() * PATCH_ROW {
-            return Err("prepared image does not match the Muse Glimmer patch layout".into());
-        }
+        Front::check(img)?;
         let (gh, gw) = (img.grid_h, img.grid_w);
-        if gh % 2 != 0 || gw % 2 != 0 || gh == 0 || gw == 0 {
-            return Err("Muse Glimmer patch grid must be even and non-empty".into());
-        }
         let n = gh * gw;
-        let rows: Vec<f32> = img
-            .pixels
-            .iter()
-            .map(|&b| bf16_to_f32(b))
-            .collect();
-        let mut x = gemm(&rows, &self.patch, n, run);
-        let pos = position_embeds(&self.pos_table, gh, gw);
-        for i in 0..n * V_HIDDEN {
-            x[i] += pos[i];
-        }
-        let x = layernorm(&x, &self.ln_pre, n, run);
-
         let (order, window_lens) = window_index(gh, gw);
-        let mut xr = vec![0f32; n * V_HIDDEN];
-        for (dst, &src) in order.iter().enumerate() {
-            xr[dst * V_HIDDEN..(dst + 1) * V_HIDDEN]
-                .copy_from_slice(&x[src * V_HIDDEN..(src + 1) * V_HIDDEN]);
-        }
+        let mut xr = self.front.rows(img, &order, run);
         let (cos, sin) = rope_tables(gh, gw);
         let full_lens = vec![n];
         for layer in &self.layers {
@@ -561,40 +612,17 @@ impl GlimmerVision {
             }
             self.layer(layer, &mut xr, n, if layer.full { &full_lens } else { &window_lens }, (&cos, &sin, &order), run);
         }
-        // Undo the window reorder.
-        let mut back = vec![0f32; n * V_HIDDEN];
-        for (dst, &src) in order.iter().enumerate() {
-            back[src * V_HIDDEN..(src + 1) * V_HIDDEN]
-                .copy_from_slice(&xr[dst * V_HIDDEN..(dst + 1) * V_HIDDEN]);
-        }
-        let back = layernorm(&back, &self.ln_post, n, run);
-
-        // Pixel-shuffle merge: channel-major (`view(-1, 4, dim).permute(0, 2, 1)`),
-        // so merged[token, c * 4 + j] is patch j's channel c of the 2x2 block.
+        let merged = merge_rows(&layernorm(&xr, &self.ln_post, n, run), &order, [gh, gw]);
         let tokens = n / (MERGE * MERGE);
-        let mut merged = vec![0f32; tokens * OUT_HIDDEN];
-        let mut tok = 0usize;
-        for bh in 0..gh / MERGE {
-            for bw in 0..gw / MERGE {
-                for (j, (mh, mw)) in [(0, 0), (0, 1), (1, 0), (1, 1)].iter().enumerate() {
-                    let p = (bh * MERGE + mh) * gw + bw * MERGE + mw;
-                    for c in 0..V_HIDDEN {
-                        merged[tok * OUT_HIDDEN + c * 4 + j] = back[p * V_HIDDEN + c];
-                    }
-                }
-                tok += 1;
-            }
-        }
         let mut a = gemm(&merged, &self.adapter_fc1, tokens, run);
         apply_gelu_inplace(&mut a, false, run.threads, stop);
         let mut b = gemm(&a, &self.adapter_fc2, tokens, run);
         apply_gelu_inplace(&mut b, false, run.threads, stop);
-        let mut out = gemm(&b, &self.projection, tokens, run);
+        let out = gemm(&b, &self.projection, tokens, run);
         if stop() {
             return Err("the request was cancelled during image encoding".into());
         }
-        rmsnorm_weightless(&mut out, tokens, TEXT_HIDDEN, EPS);
-        Ok(out.iter().map(|&v| f32_to_bf16_rne(v)).collect())
+        Ok(finish(out))
     }
 
     fn layer(
@@ -638,6 +666,119 @@ impl GlimmerVision {
             let mut m = gemm(h2, &layer.fc1, rows, run);
             apply_gelu_inplace(&mut m, false, run.threads, run.stop);
             gemm_bf16_linear(&m, &layer.fc2, x, rows, true, run.threads, run.stop);
+        }
+    }
+}
+
+/// The Glimmer tower on the card: the shared encoder runs the layers and the adapter.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(super) mod card {
+    use super::*;
+    use crate::engine::direct_vit::{AdapterWeights, DirectVit, LayerWeights, Norm, Patches, Projection, Tower, VitTexts};
+    use g2cf_exec::runtime::dag::DagSession;
+
+    type Error = Box<dyn std::error::Error>;
+
+    /// The tower for images of up to `max_patches`.
+    pub(in super::super) fn tower(max_patches: u64) -> Result<Tower, String> {
+        Tower::check_patches(max_patches)?;
+        Ok(Tower {
+            width: V_HIDDEN as u32,
+            heads: V_HEADS as u32,
+            head_dim: V_HEAD_DIM as u32,
+            mlp: V_INTER as u32,
+            whole: (0..V_LAYERS).map(whole_frame).collect(),
+            eps: EPS,
+            gelu_tanh: false,
+            slots: Tower::slots_for(max_patches),
+            merge: (MERGE * MERGE) as u32,
+            adapter: [OUT_HIDDEN, PROJ_HIDDEN, PROJ_HIDDEN, TEXT_HIDDEN].map(|n| n as u32).to_vec(),
+            adapter_tanh: false,
+            activations: 2,
+        })
+    }
+
+    fn projection(store: &SafetensorsStore, name: &str, bias: bool) -> Result<Projection, String> {
+        let (w, b, [_, inputs]) = linear_bytes(store, name, bias)?;
+        let bits = |b: &[u8]| -> Vec<u16> { b.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect() };
+        let b = if bias { bits(&b).into_iter().map(bf16_to_f32).collect() } else { Vec::new() };
+        Projection::new(bits(&w), inputs, b)
+    }
+
+    fn card_norm(store: &SafetensorsStore, name: &str) -> Result<Norm, String> {
+        let n = norm(store, name)?;
+        Ok(Norm { weight: n.w, bias: n.b })
+    }
+
+    pub(in super::super) struct CardVision {
+        front: Front,
+        vit: DirectVit,
+    }
+
+    impl CardVision {
+        /// Place the encoder in the session's data arena and upload the checkpoint's weights.
+        pub(in super::super) fn load(
+            session: &mut DagSession,
+            kernels_dir: &Path,
+            model_dir: &Path,
+            tower: Tower,
+        ) -> Result<Self, Error> {
+            let store = SafetensorsStore::open(model_dir).map_err(|e| e.to_string())?;
+            let vit = DirectVit::open(session, &VitTexts::load(kernels_dir)?, tower)?;
+            let layer = |i: usize| -> Result<LayerWeights, String> {
+                let p = format!("{TOWER}.layers.{i}");
+                let dense = |name: &str| projection(&store, &format!("{p}.{name}"), true);
+                Ok(LayerWeights {
+                    norm1: card_norm(&store, &format!("{p}.norm1"))?,
+                    qkv: [dense("attn.q_proj")?, dense("attn.k_proj")?, dense("attn.v_proj")?],
+                    out: dense("attn.proj")?,
+                    norm2: card_norm(&store, &format!("{p}.norm2"))?,
+                    up: dense("mlp.fc1")?,
+                    down: dense("mlp.fc2")?,
+                })
+            };
+            let adapter = ADAPTER
+                .iter()
+                .map(|name| Ok(AdapterWeights { projection: projection(&store, name, false)? }))
+                .collect::<Result<Vec<_>, String>>()?;
+            vit.load(session, layer, &card_norm(&store, &format!("{TOWER}.ln_post"))?, &adapter)?;
+            Ok(Self { front: Front::load(&store)?, vit })
+        }
+
+        /// BF16 decoder embedding rows of every tower input, as [`GlimmerVision::encode`] returns
+        /// them. `None` when the request was cancelled. The inputs passed [`Front::check`].
+        pub(in super::super) fn encode(
+            &self,
+            session: &mut DagSession,
+            images: &[&PreparedImage],
+            stop: &(dyn Fn() -> bool + Sync),
+        ) -> Result<Option<Vec<Vec<u16>>>, Error> {
+            let run = Run { threads: host_vision_threads(), stop };
+            let sizes: Vec<usize> = images.iter().map(|i| i.n_patches()).collect();
+            let rows = self.vit.run(
+                session,
+                &sizes,
+                |i| {
+                    let (order, windows) = window_index(images[i].grid_h, images[i].grid_w);
+                    let (cos, sin) = rope_tables(images[i].grid_h, images[i].grid_w);
+                    let pairs = |t: &[f32]| -> Vec<f32> {
+                        order.iter().flat_map(|&at| &t[at * V_HEAD_DIM..][..V_HEAD_DIM / 2]).copied().collect()
+                    };
+                    Patches { rows: self.front.rows(images[i], &order, run), cos: pairs(&cos), sin: pairs(&sin), windows }
+                },
+                |i, rows| {
+                    let grid = [images[i].grid_h, images[i].grid_w];
+                    merge_rows(rows, &window_index(grid[0], grid[1]).0, grid)
+                },
+                stop,
+            )?;
+            Ok(rows.map(|rows| {
+                rows.iter().map(|r| finish(r.iter().map(|&v| bf16_to_f32(v)).collect())).collect()
+            }))
+        }
+
+        pub(in super::super) fn release(self, session: &mut DagSession) {
+            self.vit.release(session);
         }
     }
 }
@@ -699,6 +840,58 @@ mod tests {
         assert!(cos > 0.99, "cos {cos}");
     }
 
+    /// The on-card encoder against the host encoder, for a growing number of layers: the first
+    /// count that differs names the layer kind at fault. Needs `GAUDIUM_MG_MODEL`,
+    /// `GAUDIUM_MG_TEST_IMAGE` (PPM), `GAUDIUM_KERNELS` and `GAUDIUM_H6`, and the card.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    #[ignore]
+    fn card_encoder_matches_the_host() {
+        use crate::engine::direct_vit::card_tests::{cosines, on_card, path};
+        use std::time::Instant;
+        let (model, kernels) = (path("GAUDIUM_MG_MODEL"), path("GAUDIUM_KERNELS"));
+        let img = RgbImage::load_ppm(&path("GAUDIUM_MG_TEST_IMAGE")).unwrap();
+        let full = glimmer_prepare_image(&img, 1024 * 28 * 28).unwrap();
+        let small = glimmer_prepare_image(&img, 600 * 28 * 28).unwrap();
+        let mut host = GlimmerVision::load(&model).unwrap();
+        let towers = [1, V_LAYERS].map(|n| {
+            let mut t = card::tower(4096).unwrap();
+            t.whole.truncate(n);
+            t
+        });
+        let all_layers = std::mem::take(&mut host.layers);
+        let mut layers = all_layers.into_iter();
+        let mut worst = Vec::new();
+        on_card(&model, &towers.clone(), |session, live| {
+            for tower in towers {
+                let n = tower.whole.len();
+                let t0 = Instant::now();
+                let vit = card::CardVision::load(session, &kernels, &model, tower).unwrap();
+                eprintln!("{n} layers: loaded in {:.1} s, {:?}", t0.elapsed().as_secs_f64(), session.command_footprint());
+                live.set_phase("prefill", "encoding images");
+                for _ in 0..2 {
+                    let t0 = Instant::now();
+                    vit.encode(session, &[&full], &|| false).unwrap().unwrap();
+                    eprintln!("{n} layers: {} patches in {:.0} ms", full.n_patches(), t0.elapsed().as_secs_f64() * 1e3);
+                }
+                let got = vit.encode(session, &[&small, &full, &small], &|| false).unwrap().unwrap();
+                while host.layers.len() < n {
+                    host.layers.push(layers.next().unwrap());
+                }
+                let t0 = Instant::now();
+                let want = [&small, &full].map(|i| host.encode(i, &|| false).unwrap());
+                eprintln!("{n} layers: the host encoded two images in {:.1} s", t0.elapsed().as_secs_f64());
+                for (i, got) in got.iter().enumerate() {
+                    let c = cosines(got, &want[i % 2], TEXT_HIDDEN);
+                    eprintln!("{n} layers, image {i}: cosine mean {:.6} lowest {:.6}", c[0], c[1]);
+                    worst.push(c[0]);
+                }
+                vit.release(session);
+            }
+        });
+        assert!(worst.iter().all(|&c| c > 0.99), "{worst:?}");
+    }
+
     fn read_npy_f32(path: &str) -> Vec<f32> {
         let b = std::fs::read(path).unwrap();
         assert_eq!(&b[0..6], b"\x93NUMPY");
@@ -735,14 +928,14 @@ mod tests {
         let href_rows = read_npy_f32(&format!("{prefix}_rows.npy"));
         eprintln!("rows cos={:.6}", cos_of(&rows, &href_rows));
         let run = Run { threads: host_vision_threads(), stop: &|| false };
-        let mut x = gemm(&rows, &vision.patch, n, run);
-        let pos = position_embeds(&vision.pos_table, gh, gw);
+        let mut x = gemm(&rows, &vision.front.patch, n, run);
+        let pos = position_embeds(&vision.front.pos_table, gh, gw);
         for i in 0..n * V_HIDDEN {
             x[i] += pos[i];
         }
         let href = read_npy_f32(&format!("{prefix}_patchpos.npy"));
         eprintln!("patchpos cos={:.6}", cos_of(&x, &href));
-        let x = layernorm(&x, &vision.ln_pre, n, run);
+        let x = layernorm(&x, &vision.front.ln_pre, n, run);
         let href = read_npy_f32(&format!("{prefix}_lnpre.npy"));
         eprintln!("lnpre cos={:.6}", cos_of(&x, &href));
         let (order, window_lens) = window_index(gh, gw);

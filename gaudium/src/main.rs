@@ -1266,14 +1266,15 @@ fn print_usage() {
          \x20 --system <text>       System prompt (with --chat)\n\
          \x20 --q3-direct <H6>      Direct-SCAL for Qwen3.8-27B on Linux x86-64.\n\
          \x20                       Use BF16 or FP8 with BF16 KV and head. A single lane\n\
-         \x20                       supports context 4096 or 262144 and host vision.\n\
+         \x20                       supports context 4096 or 262144. Images are encoded on\n\
+         \x20                       the card, or on the host with --vision-host.\n\
          \x20                       Supply a matching DSpine --draft-model, or omit it\n\
          \x20                       with --dfusion-file to learn a seed (K=7 or 15).\n\
          \x20                       In --serve, a positive --prefix-cache keeps one complete\n\
          \x20                       text prompt in HBM. Use --prefix-cache 0 to disable reuse.\n\
          \x20 --q3-direct-model <id> With --serve, select a Direct Qwen3.8 alias by ID.\n\
          \x20                       Repeat for BF16 and FP8. Use --draft-model id=path for\n\
-         \x20                       DSpine and --model-vision id=host or off. A staged\n\
+         \x20                       DSpine and --model-vision id=<N>, host or off. A staged\n\
          \x20                       --direct-nic profile is needed for NIC taps only.\n\
          \x20 --direct-nic-profile stage <nic> <dir>  Stage a guarded NIC with stock compute.\n\
          \x20 --direct-nic-profile preflight <dir>    Verify a staged profile offline.\n\
@@ -1338,7 +1339,9 @@ fn print_usage() {
          \x20 --mg-direct <H6>      Direct-SCAL for Muse-Glimmer-1.5-30B on Linux x86-64.\n\
          \x20                       BF16 or FP8 dense weights (--precision fp8) on 1 to 64 lanes,\n\
          \x20                       text batches at 512 to 8192 tokens in multiples of 512, or\n\
-         \x20                       host vision up to 1048576 on one lane. FP8 needs the table that\n\
+         \x20                       images up to 1048576 tokens on one lane. Images are encoded on\n\
+         \x20                       the card (up to 8192 patches each), or on the host with\n\
+         \x20                       --vision-host or --model-vision id=host. FP8 needs the table that\n\
          \x20                       --fp8-calibrate --mg-direct <H6> writes; embeddings,\n\
          \x20                       lm_head and K/V stay BF16. Kernels come from\n\
          \x20                       GAUDIUM_MG_KERNELS or build/mg-kernels beside the binary.\n\
@@ -3059,7 +3062,6 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
         {
             return Err("Direct Muse Glimmer accepts --mg-dflash2 for the assistant or --dfusion-file for a seed".into());
         }
-        vision_host = true;
         if max_ctx > 1_048_576 {
             return Err("Direct Muse Glimmer supports --max-ctx up to 1048576".into());
         }
@@ -3071,7 +3073,6 @@ fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
         if build_cache || !profile_windows.is_empty() || audio_max_tokens.is_some_and(|n| n != 0) {
             return Err("Direct DSpine does not build recipes, profile Synapse steps or accept audio".into());
         }
-        vision_host = true;
     }
     if direct_comparison {
         if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {

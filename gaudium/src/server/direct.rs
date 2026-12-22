@@ -414,8 +414,8 @@ mod tests {
     }
 }
 
-/// Single externally leased Direct model. The host image tower and CPU
-/// decoder share no Synapse runtime with the SCAL owner.
+/// Single externally leased Direct model. The image tower runs in the SCAL owner's session, or
+/// on the host. The CPU decoder shares no Synapse runtime with that owner.
 pub fn run_dspine_server(
     mut cfg: ServerConfig, flags: &[&str], h6: PathBuf, nic: Option<PathBuf>,
 ) -> Result<(), String> {
@@ -432,11 +432,9 @@ pub fn run_dspine_server(
     if !crate::engine::qwen3::direct_context_supported(cfg.max_ctx) || cfg.parallel!=1 || cfg.card_queue.is_some()||cfg.mock_engine.is_some()||
         cfg.turn_prefill||cfg.ghost_drafts||cfg.embeddings||cfg.per_model.iter().any(|(key,o)|{
             key!=&model.id||o.own_mtp||o.parallel.is_some_and(|v|v!=1)||o.max_ctx.is_some_and(|v|v!=cfg.max_ctx)
-                ||o.vision_device==Some(crate::verified::VisDevice::VisCard)
         }){
-        return Err("--serve --q3-direct requires an external lease, context 4096 or 262144, one lane and host vision".into())
+        return Err("--serve --q3-direct requires an external lease, context 4096 or 262144 and one lane".into())
     }
-    cfg.vision_host=true;
     cfg.audio_max_tokens=0;
     cfg.vdec.mode=crate::verified::VdecMode::VdecModeCpu;
     cfg.vdec.hbm_bps=0;

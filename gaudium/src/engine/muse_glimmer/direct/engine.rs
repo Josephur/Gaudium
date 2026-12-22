@@ -5,7 +5,10 @@
 //! verifier: with the DFlash2 assistant drafter on the card (`--mg-dflash2`),
 //! or without drafter weights for a learned DFusion seed. `fusion.rs` holds
 //! the decode loop and the host protocol of both.
-use super::super::vision::GlimmerVision;
+use super::super::vision::{
+    card::{tower, CardVision},
+    Front, GlimmerVision,
+};
 use super::runtime::EmbedRows;
 use super::{
     default_kernels_dir,
@@ -16,6 +19,7 @@ use super::{
 };
 use crate::{
     engine::{
+        direct_vit::{DirectVit, Tower},
         fp8_graph::{ActCalibrator, WeightPrecision},
         insight::direct::DirectPlan,
         lm_head::LmHeadPrecision,
@@ -24,9 +28,10 @@ use crate::{
     },
     model_spec::{ModelFamily, ModelSpec},
     nic::insight::InsightTap,
-    verified::KvDtype,
-    vision::{preprocess::PreparedImage, VisionSpec},
+    verified::{KvDtype, VisDevice},
+    vision::{kept::KeptImages, preprocess::PreparedImage, VisionSpec},
 };
+use g2cf_exec::runtime::dag::DagSession;
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -44,10 +49,12 @@ type Teardown = Arc<Mutex<Option<String>>>;
 const PLAN_BASE: u64 = 0x1001_6000_8000_0000;
 use crate::engine::direct_owner::STOCK_RESERVE as SESSION_BYTES;
 
-// `tap_bytes`: what the shared readers allocate beside the layout.
+// `tap_bytes`: what the shared readers allocate beside the layout. `vit`: the weights and the
+// scratch of the on-card vision encoder.
 fn layout_report(
     layout: &super::layout::ModelLayout,
     tap_bytes: u64,
+    vit: Option<[u64; 2]>,
 ) -> crate::engine::mem_report::MemReport {
     let mut mem_report = crate::engine::mem_report::MemReport::new();
     mem_report.add(
@@ -105,6 +112,20 @@ fn layout_report(
             layout.total_bytes - accounted,
         );
     }
+    if let Some([weights, scratch]) = vit {
+        mem_report.add(
+            crate::verified::HbmCat::CatWeights,
+            "vision-weights",
+            "bf16 vision tower and adapter",
+            weights,
+        );
+        mem_report.add(
+            crate::verified::HbmCat::CatScratch,
+            "vision-scratch",
+            "vision encoder activations",
+            scratch,
+        );
+    }
     let padding = layout.total_bytes.next_multiple_of(4096) - layout.total_bytes;
     mem_report.add(
         crate::verified::HbmCat::CatOther,
@@ -125,6 +146,7 @@ pub(crate) fn plan_report_for(
     draft: bool,
     fp8: bool,
     taps: Option<&DirectPlan>,
+    vit: Option<&Tower>,
     max_ctx: u32,
 ) -> Reply<(crate::engine::mem_report::MemReport, u64)> {
     let retain = taps.map(super::taps::retain);
@@ -132,7 +154,17 @@ pub(crate) fn plan_report_for(
     let req = super::layout::ModelLayout::required_hbm_bytes_for_ctx(draft, fp8, retain, max_ctx);
     let layout = super::layout::ModelLayout::build_for_ctx(PLAN_BASE, req, draft, fp8, retain, max_ctx)
         .map_err(|e| e.to_string())?;
-    Ok((layout_report(&layout, tap_bytes), req + tap_bytes + SESSION_BYTES))
+    let split = vit.map(DirectVit::hbm_split).transpose().map_err(|e| e.to_string())?;
+    let vit_bytes = split.map_or(0, |s| s.iter().sum());
+    Ok((layout_report(&layout, tap_bytes, split), req + tap_bytes + vit_bytes + SESSION_BYTES))
+}
+
+/// The on-card vision encoder a load of `cfg` runs, if it takes images and they are not encoded
+/// on the host. Decided the same way where the HBM is planned and where the card is opened.
+pub(crate) fn vision_tower(cfg: &EngineConfig) -> Reply<Option<Tower>> {
+    (cfg.lanes == 1 && cfg.vision_max_patches > 0 && cfg.vision_device == VisDevice::VisCard)
+        .then(|| tower(cfg.vision_max_patches))
+        .transpose()
 }
 
 /// The taps a one-lane load of `cfg` runs. `profile`: whether it was given
@@ -154,6 +186,8 @@ struct Load {
     mode: Mode,
     draft_dir: Option<PathBuf>,
     vision: bool,
+    /// The vision encoder on the card; without one it runs on the host.
+    vit: Option<Tower>,
     parent: Option<u32>,
     teardown: Teardown,
     /// The shared taps of this load: its context, its probes and the staged
@@ -407,36 +441,31 @@ pub fn descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
     Ok(model)
 }
 
-/// The tower inputs of the last request with images and their embedding rows. A conversation sends
-/// its earlier images again with every turn; an input with the same pixels is not encoded again.
-#[derive(Default)]
-struct EncodedImages(Vec<(PreparedImage, std::sync::Arc<Vec<u16>>)>);
+/// Where the images of this load are encoded.
+enum Vision {
+    Card(CardVision),
+    Host(GlimmerVision),
+}
 
-impl EncodedImages {
-    /// The rows of every input, encoding the ones the last request did not hold. The inputs of
-    /// this request (bounded by its image-token budget) replace the kept ones.
-    // TODO(rusty-bends-overhaul): rows are reused only for an equal input, and at most one
-    // request's inputs are kept.
-    fn rows(
-        &mut self,
-        images: Vec<PreparedImage>,
-        mut encode: impl FnMut(&PreparedImage) -> Reply<Vec<u16>>,
-    ) -> Reply<(Vec<(PreparedImage, std::sync::Arc<Vec<u16>>)>, usize)> {
-        let mut reused = 0usize;
-        let mut now: Vec<(PreparedImage, std::sync::Arc<Vec<u16>>)> = Vec::with_capacity(images.len());
-        for img in images {
-            let held = self.0.iter().chain(&now).find(|(k, _)| *k == img).map(|(_, r)| r.clone());
-            let rows = match held {
-                Some(rows) => {
-                    reused += 1;
-                    rows
-                }
-                None => std::sync::Arc::new(encode(&img)?),
-            };
-            now.push((img, rows));
+impl Vision {
+    fn encode(
+        &self,
+        session: &mut DagSession,
+        images: &[&PreparedImage],
+        stop: &AtomicBool,
+    ) -> std::result::Result<Vec<Vec<u16>>, Fail> {
+        let stop = || stop.load(Ordering::Relaxed);
+        match self {
+            Vision::Host(host) => {
+                images.iter().map(|img| host.encode(img, &stop).map_err(Fail::Host)).collect()
+            }
+            Vision::Card(card) => {
+                images.iter().try_for_each(|img| Front::check(img)).map_err(Fail::Host)?;
+                card.encode(session, images, &stop)
+                    .map_err(|e| Fail::Device(e.to_string()))?
+                    .ok_or_else(|| Fail::Host("the request was cancelled during image encoding".into()))
+            }
         }
-        self.0 = now.clone();
-        Ok((now, reused))
     }
 }
 
@@ -444,13 +473,14 @@ impl EncodedImages {
 /// (image/video placeholders in prompt order, one run per tower input).
 // TODO(rusty-bends-overhaul): prove run lengths equal each input's token count.
 fn encode_request_images(
-    vision: &Option<GlimmerVision>,
-    encoded: &mut EncodedImages,
+    vision: Option<&Vision>,
+    session: &mut DagSession,
+    encoded: &mut KeptImages,
     images: Vec<PreparedImage>,
     prompt: &[u32],
     spec: &ModelSpec,
     stop: &AtomicBool,
-) -> Reply<EmbedRows> {
+) -> std::result::Result<EmbedRows, Fail> {
     let mut out = EmbedRows {
         positions: Vec::new(),
         rows: Vec::new(),
@@ -458,13 +488,12 @@ fn encode_request_images(
     if images.is_empty() {
         return Ok(out);
     }
-    let vision = vision
-        .as_ref()
-        .ok_or_else(|| "Muse Glimmer vision tower is not loaded".to_string())?;
+    let vision =
+        vision.ok_or_else(|| Fail::Host("Muse Glimmer vision tower is not loaded".into()))?;
     let mg = spec
         .muse_glimmer
         .as_ref()
-        .ok_or_else(|| "Muse Glimmer spec missing".to_string())?;
+        .ok_or_else(|| Fail::Host("Muse Glimmer spec missing".into()))?;
     let pads = [mg.image_token_id as u32, mg.video_token_id as u32];
     let mut runs: Vec<(usize, usize)> = Vec::new();
     let mut i = 0usize;
@@ -480,23 +509,22 @@ fn encode_request_images(
         }
     }
     if runs.len() != images.len() {
-        return Err(format!(
+        return Err(Fail::Host(format!(
             "prompt holds {} image/video placeholder runs for {} tower inputs",
             runs.len(),
             images.len()
-        ));
+        )));
     }
     for (img, &(_, len)) in images.iter().zip(&runs) {
         if img.n_tokens() != len {
-            return Err(format!(
+            return Err(Fail::Host(format!(
                 "image placeholder run of {len} tokens does not match its {} encoded tokens",
                 img.n_tokens()
-            ));
+            )));
         }
     }
     let t0 = Instant::now();
-    let (rows, reused) =
-        encoded.rows(images, |img| vision.encode(img, &|| stop.load(Ordering::Relaxed)))?;
+    let (rows, reused) = encoded.rows(images, |missing| vision.encode(session, missing, stop))?;
     eprintln!(
         "[mg-direct] images: {} encoded in {:.0} ms, {reused} reused",
         rows.len() - reused,
@@ -504,7 +532,7 @@ fn encode_request_images(
     );
     for ((_, rows), &(start, len)) in rows.iter().zip(&runs) {
         if rows.len() != len * HIDDEN as usize {
-            return Err("vision encoder produced the wrong number of rows".into());
+            return Err(Fail::Host("vision encoder produced the wrong number of rows".into()));
         }
         for r in 0..len {
             out.positions.push((start + r) as u32);
@@ -932,8 +960,10 @@ fn owner_loop(
         load.mode.has_drafter(),
         load.fp8.is_some(),
         plan.as_ref(),
+        load.vit.as_ref(),
         max_ctx_u32,
     )?;
+    let vit_split = load.vit.as_ref().map(DirectVit::hbm_split).transpose().map_err(|e| e.to_string())?;
     let draft_scale = match (&load.draft_dir, load.mode.has_drafter()) {
         (Some(dir), true) => {
             let s = super::spec::read_draft_logit_scale(dir)
@@ -963,21 +993,28 @@ fn owner_loop(
             profile: load.nic.as_deref(),
             lease: Some(&lease),
         },
+        vit_split.map_or(0, |s| s.iter().sum()),
         &live,
     )
     .map_err(|e| format!("Muse Glimmer Direct load: {e}"))?;
-    let vision = match load
-        .spec
-        .muse_glimmer
-        .as_ref()
-        .and_then(|m| m.vision.as_ref())
-    {
-        Some(_) if load.vision => {
+    let vision = match (&load.vit, load.vision) {
+        (Some(tower), _) => {
+            live.set_phase("loading", "loading Muse Glimmer vision tower");
+            let card = CardVision::load(&mut resident.session, &load.kernels_dir, &load.model_dir, tower.clone());
+            match card {
+                Ok(card) => Some(Vision::Card(card)),
+                Err(e) => {
+                    let _ = resident.close();
+                    return Err(format!("Muse Glimmer vision load: {e}"));
+                }
+            }
+        }
+        (None, true) => {
             live.set_phase("loading", "loading Muse Glimmer vision tower (host)");
-            Some(
+            Some(Vision::Host(
                 GlimmerVision::load(&load.model_dir)
                     .map_err(|e| format!("Muse Glimmer vision load: {e}"))?,
-            )
+            ))
         }
         _ => None,
     };
@@ -997,7 +1034,7 @@ fn owner_loop(
     };
 
     // Publish the same totals that the proxy admitted before opening.
-    let mem_report = layout_report(&resident.layout, tap_bytes);
+    let mem_report = layout_report(&resident.layout, tap_bytes, vit_split);
     if !mem_report.matches_plan(planned_total) || mem_report.totals() != planned.totals() {
         resident.close().map_err(|e| e.to_string())?;
         return Err("resident Muse Glimmer memory plan changed during loading".into());
@@ -1012,7 +1049,7 @@ fn owner_loop(
         return Ok(());
     }
 
-    let mut encoded = EncodedImages::default();
+    let mut encoded = KeptImages::default();
     while let Ok(mut req) = rx.recv() {
         if let Err(e) = lease.before_program() {
             let _ = req.reply.send(Err(e));
@@ -1022,10 +1059,14 @@ fn owner_loop(
         let images = std::mem::take(&mut req.images);
         let had_images = !images.is_empty();
         if had_images {
-            live.set_phase("prefill", "encoding images (host)");
+            live.set_phase(
+                "prefill",
+                if load.vit.is_some() { "encoding images" } else { "encoding images (host)" },
+            );
         }
         let embeds = match encode_request_images(
-            &vision,
+            vision.as_ref(),
+            &mut resident.session,
             &mut encoded,
             images,
             &req.prompt,
@@ -1033,8 +1074,15 @@ fn owner_loop(
             &req.stop,
         ) {
             Ok(e) => e,
-            Err(e) => {
-                // host work only: nothing reached the card, so the engine stays up
+            Err(Fail::Device(e)) => {
+                let e = format!("Muse Glimmer vision: {e}");
+                live.end_request_with("error");
+                record_failure(&load.teardown, &e);
+                let _ = req.reply.send(Err(e));
+                break;
+            }
+            Err(Fail::Host(e)) => {
+                // nothing is in flight on the card, so the engine stays up
                 if had_images {
                     live.set_phase("idle", "ready");
                 }
@@ -1140,6 +1188,9 @@ fn owner_loop(
     }
 
     live.set_phase("closing", "releasing Muse Glimmer Direct");
+    if let Some(Vision::Card(card)) = vision {
+        card.release(&mut resident.session);
+    }
     if let Err(e) = resident.close() {
         record_failure(&load.teardown, &format!("Direct Muse Glimmer close: {e}"));
     }
@@ -1184,6 +1235,7 @@ pub fn serving_bytes_for(cfg: &EngineConfig, profile: bool) -> Reply<u64> {
         mode.has_drafter(),
         fp8,
         taps.as_ref(),
+        vision_tower(cfg)?.as_ref(),
         cfg.max_ctx.min(u64::from(MAX_CTX)) as u32,
     )?.1)
 }
@@ -1262,6 +1314,7 @@ pub(super) fn load_owner(
         mode,
         draft_dir,
         vision: cfg.vision_max_patches > 0,
+        vit: vision_tower(cfg)?,
         parent,
         teardown: teardown.clone(),
         max_ctx: cfg.max_ctx.min(u64::from(MAX_CTX)),
@@ -1713,15 +1766,15 @@ mod tests {
         assert!(with_draft < 96 << 30);
         for draft in [false, true] {
             for fp8 in [false, true] {
-                let (report, total) = plan_report_for(draft, fp8, None, MAX_CTX).unwrap();
+                let (report, total) = plan_report_for(draft, fp8, None, None, MAX_CTX).unwrap();
                 assert_eq!(report.total_bytes(), total);
                 assert_eq!(total, serving_bytes_mode(draft, fp8, MAX_CTX));
                 let [_, _, _, scratch, reserve] = report.totals();
                 assert!(scratch > 0 && reserve >= SESSION_BYTES);
             }
         }
-        let (plain_plan, _) = plan_report_for(false, false, None, MAX_CTX).unwrap();
-        let (draft_plan, _) = plan_report_for(true, false, None, MAX_CTX).unwrap();
+        let (plain_plan, _) = plan_report_for(false, false, None, None, MAX_CTX).unwrap();
+        let (draft_plan, _) = plan_report_for(true, false, None, None, MAX_CTX).unwrap();
         assert!(draft_plan.total_bytes() > plain_plan.total_bytes() + (4 << 30));
         // FP8 dense projections free about 23 GiB (25 GB) of HBM.
         let mut c = cfg(1, None);
@@ -1757,10 +1810,10 @@ mod tests {
     fn tapped_plans_itemise_the_kept_planes_and_the_reader_workspace() {
         let model = super::super::taps::model;
         for (draft, fp8) in [(false, false), (true, false), (false, true), (true, true)] {
-            let (plain, plain_total) = plan_report_for(draft, fp8, None, 262_144).unwrap();
+            let (plain, plain_total) = plan_report_for(draft, fp8, None, None, 262_144).unwrap();
             for (radar, hidden) in [(true, true), (true, false), (false, true), (false, false)] {
                 let plan = DirectPlan::planned(model(), 262_144, radar, hidden, true).unwrap();
-                let (report, total) = plan_report_for(draft, fp8, Some(&plan), 262_144).unwrap();
+                let (report, total) = plan_report_for(draft, fp8, Some(&plan), None, 262_144).unwrap();
                 assert!(report.matches_plan(total));
                 let work = super::super::taps::workspace_bytes(Some(&plan)).unwrap();
                 assert_eq!(work == 0, !radar && !hidden);
@@ -1985,42 +2038,6 @@ mod tests {
         };
         owner.join().unwrap();
         assert!(report.stopped_by_cancel && host.tokens.len() >= 3);
-    }
-
-    #[test]
-    fn a_repeated_image_is_encoded_once() {
-        let img = |v: u16| PreparedImage {
-            src_width: 28,
-            src_height: 28,
-            width: 28,
-            height: 28,
-            grid_h: 2,
-            grid_w: 2,
-            row_len: 1,
-            merge: 2,
-            pixels: vec![v; 4],
-        };
-        let mut kept = EncodedImages::default();
-        let mut ran = Vec::new();
-        let mut turn = |kept: &mut EncodedImages, images: Vec<PreparedImage>| {
-            let (rows, reused) = kept
-                .rows(images, |i| {
-                    ran.push(i.pixels[0]);
-                    Ok(vec![i.pixels[0]; 2])
-                })
-                .unwrap();
-            (rows.iter().map(|(_, r)| r[0]).collect::<Vec<_>>(), reused)
-        };
-        assert_eq!(turn(&mut kept, vec![img(1)]), (vec![1], 0));
-        // the next turn repeats it, and shows a new one twice
-        assert_eq!(turn(&mut kept, vec![img(1), img(2), img(2)]), (vec![1, 2, 2], 2));
-        // only the last request's inputs are kept
-        assert_eq!(turn(&mut kept, vec![img(2)]), (vec![2], 1));
-        assert_eq!(turn(&mut kept, vec![img(1)]), (vec![1], 0));
-        assert_eq!(ran, [1, 2, 1]);
-        // a failed encode keeps what was there
-        assert!(kept.rows(vec![img(3)], |_| Err("cancelled".into())).is_err());
-        assert_eq!(kept.0.len(), 1);
     }
 
     #[test]

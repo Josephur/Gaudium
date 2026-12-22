@@ -459,6 +459,93 @@ impl Bound<'_> {
     }
 }
 
+/// One kernel text that takes its geometry from each launch: the pin, the operand kinds and the
+/// contract every launch is checked against before it is staged.
+pub(crate) struct TableKernel {
+    pub(crate) file: &'static str,
+    pub(crate) pin: [u8; 48],
+    pub(crate) operands: &'static [Operand],
+    pub(crate) scalars: usize,
+    pub(crate) validate:
+        fn(&[Tensor], &[u32], &IndexSpace) -> std::result::Result<(), PacketError>,
+}
+
+impl TableKernel {
+    fn authenticate<'a>(&self, blob: &'a [u8]) -> Result<Authenticated<'a>> {
+        KernelSpec {
+            text_sha384: self.pin,
+            operands: self.operands,
+            scalar_words: self.scalars,
+            validate: self.validate,
+        }
+        .authenticate(Kernel::elf(blob, ".text")?)
+        .map_err(|e| format!("authenticate {}: {e}", self.file).into())
+    }
+}
+
+/// The files of a kernel table, read from one directory and authenticated.
+pub(crate) struct TableTexts {
+    defs: &'static [TableKernel],
+    files: Vec<Vec<u8>>,
+}
+
+impl TableTexts {
+    pub(crate) fn load(defs: &'static [TableKernel], dir: &Path) -> Result<Self> {
+        let mut files = Vec::with_capacity(defs.len());
+        for def in defs {
+            let bytes = std::fs::read(dir.join(def.file))
+                .map_err(|e| format!("load {}: {e}", def.file))?;
+            if bytes.is_empty() || bytes.len() > 2 << 20 {
+                return Err(format!("invalid kernel size of {}", def.file).into());
+            }
+            def.authenticate(&bytes)?;
+            files.push(bytes);
+        }
+        Ok(Self { defs, files })
+    }
+
+    /// Upload the kernels to the card.
+    pub(crate) fn stage(&self, session: &mut DagSession) -> Result<TableKernels<'_>> {
+        let mut code = Vec::with_capacity(self.defs.len());
+        let mut handles = Vec::with_capacity(self.defs.len());
+        for (def, file) in self.defs.iter().zip(&self.files) {
+            let k = def.authenticate(file)?;
+            handles.push(session.stage_kernel(&k)?);
+            code.push(k);
+        }
+        Ok(TableKernels { defs: self.defs, code, handles })
+    }
+}
+
+/// The staged kernels of a table in one session.
+pub(crate) struct TableKernels<'k> {
+    defs: &'static [TableKernel],
+    code: Vec<Authenticated<'k>>,
+    handles: Vec<StagedKernel>,
+}
+
+impl TableKernels<'_> {
+    /// Bind one launch. `views` are the kernel's tensors in order, each a span with its
+    /// dense dimensions.
+    pub(crate) fn launch(
+        &self,
+        b: &DagBinder<'_>,
+        kernel: usize,
+        views: &[(Span, &[u32])],
+        scalars: &[u32],
+        space: IndexSpace,
+    ) -> Result<Launch> {
+        let file = self.defs[kernel].file;
+        let tensors = views
+            .iter()
+            .map(|&(span, dims)| Tensor::dense(span, dims))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| format!("{file}: {e}"))?;
+        b.tpc_launch(self.handles[kernel], &self.code[kernel], &tensors, scalars, space, Cache::Prefetch)
+            .map_err(|e| format!("bind {file}: {e}").into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
