@@ -96,3 +96,10 @@ A valid reply is `{"at":"2024-02-29T12:34:56Z","result":[0.8,"clear"]}`.
   writes a bare string in a parameter block cannot apply JSON string
   constraints there and rejects them. JSON-encoded tool arguments use the same
   grammar as structured replies.
+- On Muse Glimmer, strict tools hold every `<atem:invoke>` call of the reply
+  to its tool's schema. The reasoning, commentary and channel headers around
+  the calls stay free. A string value is written bare and cannot hold
+  `</atem:parameter>`, `</atem:invoke>` or `<|` (the model's template escapes
+  `<|` in the values it renders). A parameter typed as string or null is read
+  back as a string. This model holds a JSON `response_format` or strict tools,
+  not both in one request; a request with both returns an error.
