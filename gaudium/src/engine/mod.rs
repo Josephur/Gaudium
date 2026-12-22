@@ -22,6 +22,8 @@ mod direct_owner;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_pages;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod direct_prefix;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_vit;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_sampling;

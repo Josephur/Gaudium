@@ -21,6 +21,9 @@ impl GenEngine for TestDecode {
     fn hbm_bytes(&self) -> [u64; 5] {
         [1, 2, 3, 4, 5]
     }
+    fn prefix_stats(&self) -> Option<PrefixStats> {
+        Some(PrefixStats::of_words(std::array::from_fn(|i| i as u64 + 7)))
+    }
     fn generate_cancellable(
         &mut self,
         prompt: &[i32],
@@ -35,7 +38,13 @@ impl GenEngine for TestDecode {
             prompt_tokens: prompt.len(),
             ..Default::default()
         };
-        if self.remote.cancelled(prompt.len() as u64).unwrap() {
+        if p.cache_prompt && prompt.len() > 2 {
+            r.prefix_common = prompt.len() as u64 - 1;
+            r.reused_tokens = r.prefix_common - 1;
+        }
+        if self.remote.cancelled(r.reused_tokens, r.reused_tokens).unwrap()
+            || self.remote.cancelled(prompt.len() as u64, r.reused_tokens).unwrap()
+        {
             r.stopped_by_cancel = true;
             return Ok(r);
         }
@@ -158,6 +167,7 @@ fn test_worker(mode: &str) -> Worker {
     assert_eq!(link.recv().unwrap(), VERSION);
     Worker {
         ds: None,
+        prefix: None,
         child,
         link,
         spec: spec_35b(),
@@ -235,6 +245,20 @@ fn parent_applies_forcing_and_logprobs_before_handing_a_token_back() {
     assert_eq!(r.generated_tokens, [8, 9]);
     assert_eq!(r.forks.len(), 2);
     assert!(lp.pop().is_some() && lp.pop().is_some() && lp.pop().is_none());
+}
+
+#[test]
+fn a_reply_carries_its_prompt_reuse_only_where_it_was_allowed() {
+    let mut engine = test_worker("normal");
+    assert!(engine.prefix_stats().is_none());
+    for (cache_prompt, reused) in [(true, 3), (false, 0)] {
+        let p = GenParams { max_new: 1, cache_prompt, ..Default::default() };
+        let r = engine.generate_cancellable(&[1, 2, 3, 4, 5], &p, None, &mut |_| {}).unwrap();
+        assert_eq!((r.reused_tokens, r.prefix_common), (reused, reused + u64::from(cache_prompt)));
+    }
+    let stats = engine.prefix_stats().unwrap();
+    assert_eq!((stats.slots, stats.last_lcp), (7, 16));
+    assert_eq!(PrefixStats::of_words(stats.words()), stats);
 }
 
 #[test]

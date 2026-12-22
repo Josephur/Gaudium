@@ -36,6 +36,7 @@ pub(super) struct Program {
 }
 pub use replay::prefill_commit_env;
 pub use decode::{load, load_with_options, load_with_profile, load_with_readout, validate_sampler};
+pub(crate) use decode::prefix_slots;
 pub use nic_profile::nic_profile;
 pub use experts::{replay_dag, replay_experts};
 pub use hot::{replay_hc, replay_hot};

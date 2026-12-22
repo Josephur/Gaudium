@@ -628,6 +628,8 @@ pub(super) struct ModelLayout {
     pub(super) total_bytes: u64,
     pub(super) weight_bytes: u64,
     pub(super) kv_bytes: u64,
+    /// The blocks that hold every sliding-window cache: the target's, and the drafter's.
+    pub(super) rings: Vec<Span>,
     pub(super) scratch_bytes: u64,
     /// Number of 16,384-key full-attention KV chunks allocated (`1..=MAX_CHUNKS`).
     pub(super) kv_chunks: u32,
@@ -657,6 +659,11 @@ pub(super) struct ModelLayout {
 
 fn bf16_bytes(elems: u64) -> u64 {
     elems * 2
+}
+
+/// `block` as consecutive parts of `bytes`.
+fn parts(block: Span, bytes: u64) -> impl Iterator<Item = Result<Span>> {
+    (0..block.bytes() / bytes).map(move |i| Ok(block.subspan(i * bytes, bytes)?))
 }
 
 struct Allocator {
@@ -812,9 +819,14 @@ impl ModelLayout {
         }
         let weight_bytes = a.used - w_start;
 
-        // 2. KV caches (39 sliding layers on SWA_RING=2560 + 13 full layers at MAX_CTX=1,048,576)
+        // 2. KV caches (39 sliding layers on SWA_RING=2560 + 13 full layers at MAX_CTX=1,048,576).
+        // The rings are one block: it is what later rows overwrite, so what prompt reuse copies.
         let ring = u64::from(SWA_RING);
         let kv_start = a.used;
+        let ring_bytes = bf16_bytes(nkv * ring * dh);
+        let sliding = (0..N_LAYERS).filter(|&l| !is_full_layer(l)).count() as u64;
+        let mut rings = vec![a.alloc(2 * sliding * ring_bytes)?];
+        let mut ring_parts = parts(rings[0], ring_bytes);
         let mut layers = Vec::with_capacity(N_LAYERS);
         // BF16 weights carry no scale table; the span then aliases the layer's input norm (never read).
         for (l, (
@@ -832,9 +844,11 @@ impl ModelLayout {
             scale,
         )) in layer_w.into_iter().enumerate()
         {
-            let kv_len = if is_full_layer(l) { full_kv_len } else { ring };
-            let k_cache = a.alloc(bf16_bytes(nkv * kv_len * dh))?;
-            let v_cache = a.alloc(bf16_bytes(nkv * kv_len * dh))?;
+            let mut cache = || match is_full_layer(l) {
+                true => a.alloc(bf16_bytes(nkv * full_kv_len * dh)),
+                false => ring_parts.next().ok_or("ring block is too small")?,
+            };
+            let (k_cache, v_cache) = (cache()?, cache()?);
             layers.push(LayerSpans {
                 in_norm,
                 post_attn_norm,
@@ -1081,6 +1095,10 @@ impl ModelLayout {
             let d_hidden_norm = a.alloc(bf16_bytes(h))?;
             let d_final_norm = a.alloc(bf16_bytes(h))?;
             let d_lm_head_fp8 = if d_fp8 { a.alloc(vpad * h)? } else { tok_id };
+            let d_ring = bf16_bytes(dg * ring * dh);
+            rings.push(a.alloc(2 * DG_LAYERS as u64 * d_ring)?);
+            let mut d_rings = parts(rings[1], d_ring);
+            let mut d_cache = || d_rings.next().ok_or("ring block is too small")?;
             let mut d_layers = Vec::with_capacity(DG_LAYERS);
             for _ in 0..DG_LAYERS {
                 d_layers.push(DraftLayerSpans {
@@ -1101,8 +1119,8 @@ impl ModelLayout {
                     mlp_conv_base_out: a.alloc(h * 2 * 4)?,
                     attn_conv_proj: a.alloc(bf16_bytes(kp * h))?,
                     mlp_conv_proj: a.alloc(bf16_bytes(kp * h))?,
-                    k_cache: a.alloc(bf16_bytes(dg * ring * dh))?,
-                    v_cache: a.alloc(bf16_bytes(dg * ring * dh))?,
+                    k_cache: d_cache()?,
+                    v_cache: d_cache()?,
                     scale: if d_fp8 { a.alloc(64 * 4)? } else { tok_id },
                 });
             }
@@ -1310,6 +1328,7 @@ impl ModelLayout {
             total_bytes,
             weight_bytes,
             kv_bytes,
+            rings,
             scratch_bytes,
             kv_chunks,
             context,

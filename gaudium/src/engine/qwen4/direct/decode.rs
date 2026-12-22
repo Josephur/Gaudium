@@ -551,6 +551,12 @@ impl super::Options {
     }
 }
 
+/// Prompt positions a load of `cfg` keeps. The block verifiers keep none: a copy holds no
+/// drafter context.
+pub(crate) fn prefix_slots(cfg: &EngineConfig) -> u64 {
+    if cfg.spec.is_some() { 0 } else { cfg.prefix_slots.min(crate::engine::direct_prefix::MAX_SLOTS) }
+}
+
 fn memory_plan(
     plan: &DecodePlan,
     config: DagConfig,
