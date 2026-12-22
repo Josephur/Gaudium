@@ -1755,12 +1755,15 @@ Generate options:
   --build-cache         Compile every recipe an engine load with these options uses
                         into the recipe cache, print the exact HBM plan and exit,
                         WITHOUT opening the card (runs beside a process that owns it).
-                        Gemma 4: also the decode steps of every context bucket, the
-                        text prefill tiles of every ladder width (a prompt's last tile
-                        is padded to 8, 16, 32, ... rows) at every chunk count, and
-                        what the given prompts and images launch (a last tile near the
-                        context's end runs unpadded; image tiles and image sizes); it
-                        plans the widest prefill tile
+                        A prompt's last prefill tile is padded to a ladder width (8,
+                        16, 32, 64, 128, 192, 256, 384, 512 ... rows; near the context's
+                        end it splits into such pieces), and the build compiles every
+                        width at every chunk count, so a text prompt of any length
+                        compiles nothing on first use (Qwen3, Qwen3.5 / 3.6 mixture-of-experts, Inkling 2, Gemma
+                        4; dense Qwen3.5 / 3.8 hybrids on the chunked DeltaNet form and
+                        calibration loads run unpadded tails). Gemma 4: also the decode
+                        steps of every context bucket and what the given images launch
+                        (image tiles and image sizes); it plans the widest prefill tile
   --build-cache-chunks <csv>  With --build-cache on a single-stream mixture-of-experts
                         --generate load with --spec: compile the speculative step
                         recipes of exactly these KV chunk counts (ceil(position /

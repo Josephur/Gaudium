@@ -68,28 +68,112 @@ pub(crate) fn direct_context_supported(n: u64) -> bool {
 /// Maximum prefill tile width pre-planned into the activation scratch arena.
 pub const MAX_PREFILL_TILE: u64 = prefill::TILE_MAX;
 
-/// The prefill tile at row `pos` with `left` prompt rows to go: its rows (a full tile, or the
-/// prompt's last rows unpadded) and the KV chunks its attention reads. A prefix reuse resumes
-/// on a tile boundary, so a prompt's tiles are the ones from row 0.
-pub(crate) fn q3_tile_at(pos: u64, left: u64, tile: u64, max_chunks: u64) -> (u64, u64) {
-    let t = left.min(tile);
-    (t, (pos + t).div_ceil(KV_CHUNK).clamp(1, max_chunks))
+/// The prefill tile at row `pos` with `left` prompt rows to go, as the prefill runs it: the
+/// prompt rows it takes, its width and the KV chunks its attention reads, by the rule every
+/// family shares (`prefill_shapes::ladder_tile`): a full tile, or the prompt's last rows padded
+/// up the ladder (split into smaller ladder tiles at the context's end); `pad == false` (see
+/// [`q3_tile_pads`]) runs the last rows unpadded. A prefix reuse resumes on a tile boundary, so a
+/// prompt's tiles are the ones from row 0.
+///
+/// The padded rows are computed past the prompt's end and nothing reads them: each attention
+/// layer's K / V rows there are written again by the decode step of their position before any
+/// read (and a causal row never reads a later one); a DeltaNet layer's kernels stop at the
+/// tile's valid rows (`pf_rows`), so its states take the prompt's rows only; the routed experts
+/// count and stage the prompt's rows only; the head reads the last prompt row.
+pub(crate) fn q3_tile_at(
+    pos: u64,
+    left: u64,
+    tile: u64,
+    max_ctx: u64,
+    max_chunks: u64,
+    pad: bool,
+) -> (u64, u64, u64) {
+    let (rows, t) =
+        crate::engine::prefill_shapes::ladder_tile(left, tile, max_ctx.saturating_sub(pos), pad);
+    (rows, t, (pos + t).div_ceil(KV_CHUNK).clamp(1, max_chunks))
 }
 
-/// Every `(tile rows, chunks)` a prefill of a prompt of up to `max_prompt` rows runs.
+/// Whether a load's prefill pads its last tiles up the ladder: not under calibration (whose
+/// statistics take every row of a tile), and not when the DeltaNet layers run in the chunked MME
+/// form, whose kernels take every row of a tile into the recurrent and conv states (the plain
+/// form's stop at the tile's valid rows).
+// TODO(rusty-bends-overhaul): pads only if no recurrent layer of the load runs a kernel that
+// takes rows past the tile's valid rows into its state.
+pub(crate) fn q3_tile_pads(calibrating: bool, has_gdn: bool, gdn_mme: bool) -> bool {
+    !calibrating && !(has_gdn && gdn_mme)
+}
+
+/// Every `(tile width, chunks)` a prefill of a prompt of up to `max_ctx` rows runs.
 pub(crate) fn q3_tile_keys(
-    max_prompt: u64,
+    max_ctx: u64,
     tile: u64,
     max_chunks: u64,
+    pad: bool,
 ) -> std::collections::BTreeSet<(u64, u64)> {
     crate::engine::prefill_shapes::every_prompt(
-        max_prompt,
+        max_ctx,
         crate::engine::prefill_shapes::Starts::Zero { cap: tile },
         |pos, left| {
-            let k = q3_tile_at(pos, left, tile, max_chunks);
-            (k.0, k)
+            let (rows, t, nch) = q3_tile_at(pos, left, tile, max_ctx, max_chunks, pad);
+            (rows, (t, nch))
         },
     )
+}
+
+/// The widths below the full tile whose recipes a load takes from the cache at its first chunk
+/// count (`--build-cache` compiles them): the narrower widths of `keys` with padding, every row
+/// count 1 .. tile-1 without.
+pub(crate) fn q3_tail_widths(
+    keys: &std::collections::BTreeSet<(u64, u64)>,
+    tile: u64,
+    pads: bool,
+) -> Vec<u64> {
+    if pads {
+        let w: std::collections::BTreeSet<u64> =
+            keys.iter().map(|k| k.0).filter(|&t| t < tile).collect();
+        w.into_iter().collect()
+    } else {
+        (1..tile).collect()
+    }
+}
+
+/// The attention recipes of narrower tiles at later chunk counts that `--build-cache` compiles:
+/// with padding every such key a prompt runs; without it the last chunk count of each width (the
+/// largest workspace one can need; the ones between are compiled on first use).
+// TODO(rusty-bends-overhaul): with pads, every (width, chunks) a prefill launches is the full
+// tile (built at every chunk count by `settle`), a tail width at chunk 1, or in this set.
+pub(crate) fn q3_later_attn_keys(
+    keys: &std::collections::BTreeSet<(u64, u64)>,
+    tile: u64,
+    max_chunks: u64,
+    pads: bool,
+    tails: &[u64],
+) -> Vec<(u64, u64)> {
+    if max_chunks <= 1 {
+        return Vec::new();
+    }
+    if pads {
+        keys.iter()
+            .copied()
+            .filter(|&(t, nch)| t < tile && nch > 1)
+            .collect()
+    } else {
+        tails.iter().map(|&t| (t, max_chunks)).collect()
+    }
+}
+
+/// Byte offset, in the prefill cursor buffer, of the tile's `pf_rows` pair `[0, valid rows]`
+/// (the state slot and the rows a DeltaNet kernel takes; the cursor itself is at 0, the
+/// wavefront's second set's in its own buffer).
+pub(crate) const PF_ROWS_OFF: u64 = 128;
+
+/// Writes a prefill tile's `pf_rows` pair `[state slot 0, valid rows]` (little-endian i32) into
+/// `out` (8 bytes).
+pub(crate) fn stage_pf_rows(out: &mut [u8], rows: u64) -> Result<(), String> {
+    let r = i32::try_from(rows).map_err(|_| format!("prefill tile of {rows} rows exceeds the device range"))?;
+    out[..4].copy_from_slice(&0i32.to_le_bytes());
+    out[4..8].copy_from_slice(&r.to_le_bytes());
+    Ok(())
 }
 /// Minimum pre-planned shared workspace bytes so lazily compiled remainder tiles never need HBM allocs.
 pub(crate) const MIN_SHARED_WORKSPACE_BYTES: u64 = 256 * 1024 * 1024;
@@ -2175,7 +2259,9 @@ pub fn build_prefill_linear_layer_graph(
         gb.record_kernel_elf_hash(k, h);
     }
     let x_in = gb.add_persistent_tensor("x_in", SynDataType::Bf16, &[spec.hidden, t]);
-    let slot = gb.get_or_add_persistent_tensor("zero_slot", SynDataType::Int32, &[1]);
+    // `[state slot 0, valid rows]`: the conv prep and the recurrence stop at the valid rows, so a
+    // tile padded past the prompt's end leaves the states as its prompt rows do
+    let slot = gb.get_or_add_persistent_tensor("pf_rows", SynDataType::Int32, &[2]);
     let _ = append_linear_layer(&mut gb, spec, x_in, None, slot, "L_", t, false, None);
     gb
 }
@@ -2347,6 +2433,8 @@ pub struct Qwen3Engine {
     pf_x1: u64,
     pf_ids: u64,
     pf_cursor: u64,
+    /// [prefill] the last tiles run padded up the ladder (`q3_tile_pads`).
+    pf_pads: bool,
     head_scratch: BTreeMap<String, u64>,
     step_launches: HashMap<u64, [PreparedLaunch; 2]>, // nch -> [gdn_parity]
     /// [step] the same recipes bound for enqueue-ahead K=0 decode: parity `p` reads its token
@@ -3051,15 +3139,23 @@ impl Qwen3Engine {
         let prefill_tile = pf.tile();
         max_ws = max_ws.max(pf_ws);
 
-        // Last-tile recipes: a prompt whose length is not a multiple of the tile ends in a tile
-        // of 1 .. tile-1 rows, which has its own embed / attention / DeltaNet recipes. Those of
-        // the first KV chunk (every prompt below one chunk, i.e. most chat requests) are taken
-        // from the recipe cache here, on several threads, so a new prompt length does not load
-        // or compile them inside a request; `build_cache` compiles them, and also the last-tile
-        // attention recipes of the full context to learn the largest workspace one can need.
+        // Last-tile recipes: a prompt whose length is not a multiple of the tile ends in a
+        // narrower tile, which has its own embed / attention / DeltaNet recipes. With padding
+        // (`q3_tile_pads`) its widths are the ladder's (also for the pieces of a tail at
+        // the context's end), at every chunk count (`q3_tile_keys`); without it, every row count
+        // 1 .. tile-1. Those of the first KV chunk (every prompt below one chunk, i.e. most chat
+        // requests) are taken from the recipe cache here, on several threads, so a new prompt
+        // length does not load or compile them inside a request. `build_cache` compiles every
+        // tile key a prompt runs (padded), or the first and the last chunk count (unpadded).
+        let pf_pads = q3_tile_pads(
+            cfg.fp8_calibrate || cfg.kv_calibrate,
+            has_gdn,
+            pf.form.mme,
+        );
+        let tile_keys = q3_tile_keys(max_ctx, prefill_tile, max_chunks, pf_pads);
         if prefill_tile > 1 {
             let t_tail = Instant::now();
-            let tails: Vec<u64> = (1..prefill_tile).collect();
+            let tails = q3_tail_widths(&tile_keys, prefill_tile, pf_pads);
             let threads = crate::synapse::graph::recipe_load_threads();
             let n = tails.len();
             // jobs: [attn (T, 1)] ++ [embed T] ++ [lin T, hybrid models only]
@@ -3116,28 +3212,34 @@ impl Qwen3Engine {
                     }
                 }
             }
-            // full-context last tiles: compiled by `build_cache` only, to measure their workspace
+            // later chunk counts of the last tiles: compiled by `build_cache` only (every key a
+            // padded prefill runs; the last chunk count of each width unpadded, to measure the
+            // largest workspace one can need)
             let mut far_ws = 0u64;
-            if plan_only && max_chunks > 1 {
-                for &t in &tails {
+            let mut far = 0u64;
+            if plan_only {
+                let later = q3_later_attn_keys(&tile_keys, prefill_tile, max_chunks, pf_pads, &tails);
+                for (t, nch) in later {
                     let r = pf
-                        .attn_graph(&spec, t, max_ctx, max_chunks, &elf_hashes)
+                        .attn_graph(&spec, t, max_ctx, nch, &elf_hashes)
                         .compile(Arc::clone(&api), &cache, &driver_version)
-                        .map_err(|e| format!("compile last-tile attn T={t} C={max_chunks}: {e}"))?;
+                        .map_err(|e| format!("compile last-tile attn T={t} C={nch}: {e}"))?;
                     far_ws = far_ws.max(r.ws_size);
+                    far += 1;
                 }
             }
             max_ws = max_ws.max(tail_ws).max(far_ws);
             if cfg.verbose || plan_only {
                 eprintln!(
-                    "[gaudium] last-tile recipes (1..{} rows, first chunk): {hits} from the cache, {built} compiled, {} left for first use ({:.2}s); largest workspace {:.2} MiB{}",
-                    prefill_tile - 1,
+                    "[gaudium] last-tile recipes ({} widths{}, first chunk): {hits} from the cache, {built} compiled, {} left for first use ({:.2}s); largest workspace {:.2} MiB{}",
+                    n,
+                    if pf_pads { ", padded up the ladder" } else { "" },
                     (kinds * n) as u64 - hits - built,
                     t_tail.elapsed().as_secs_f64(),
                     tail_ws as f64 / (1024.0 * 1024.0),
-                    if plan_only && max_chunks > 1 {
+                    if far > 0 {
                         format!(
-                            ", at {max_chunks} chunks {:.2} MiB",
+                            ", {far} at later chunk counts {:.2} MiB",
                             far_ws as f64 / (1024.0 * 1024.0)
                         )
                     } else {
@@ -3146,25 +3248,68 @@ impl Qwen3Engine {
                 );
             }
             if plan_only {
-                // the attention recipe of a last tile reads the chunks it ends in: those between
-                // the first and the last chunk count are left to their first use
-                let later = q3_tile_keys(max_ctx, prefill_tile, max_chunks)
-                    .into_iter()
-                    .filter(|&(t, nch)| t < prefill_tile && nch > 1 && nch < max_chunks)
-                    .count();
+                // unpadded, the attention recipe of a last tile reads the chunks it ends in:
+                // those between the first and the last chunk count are left to their first use
+                let later = if pf_pads {
+                    0
+                } else {
+                    tile_keys
+                        .iter()
+                        .filter(|&&(t, nch)| t < prefill_tile && nch > 1 && nch < max_chunks)
+                        .count()
+                };
                 crate::engine::prefill_shapes::report(
                     "qwen3",
                     max_ctx,
-                    q3_tile_keys(max_ctx, prefill_tile, max_chunks).len() - later,
+                    tile_keys.len() - later,
                     &[(
                         later,
                         format!(
-                            "attention recipes of last tiles of 1..{prefill_tile} rows at 2..{} chunks (a prompt's last rows run unpadded)",
-                            max_chunks.saturating_sub(1)
+                            "attention recipes of last tiles of 1..{prefill_tile} rows at 2..{} chunks (this load's last tiles run unpadded: {})",
+                            max_chunks.saturating_sub(1),
+                            if cfg.fp8_calibrate || cfg.kv_calibrate {
+                                "a calibration load"
+                            } else {
+                                "the DeltaNet layers' chunked MME form"
+                            }
                         ),
                     )],
                 );
             }
+        }
+        // the drafter's context recipes of every tile a prompt runs (the MTP head's per width and
+        // chunk count; a block drafter's at a tile narrower than the full one)
+        if plan_only {
+            if let Some(sd) = specdec.as_ref() {
+                let image = cfg.vision_plan_patches() > 0;
+                let mut all = tile_keys.clone();
+                all.extend((1..=max_chunks).map(|c| (prefill_tile, c)));
+                let mut n_ctx = 0u64;
+                for &(t, nch) in &all {
+                    for gb in sd.prefill_ctx_graphs(&spec, prefill_tile, t, nch, image) {
+                        let name = gb.recipe_name().to_string();
+                        gb.compile(Arc::clone(&api), &cache, &driver_version)
+                            .map_err(|e| format!("compile {name}: {e}"))?;
+                        n_ctx += 1;
+                    }
+                }
+                if cfg.verbose && n_ctx > 0 {
+                    eprintln!("[gaudium] drafter context recipes of the prefill tiles: {n_ctx}");
+                }
+            }
+        }
+        // [moe hook] the routed-experts recipe of every padded last-tile width
+        if plan_only && pf_pads {
+            let widths: std::collections::BTreeSet<u64> = tile_keys.iter().map(|k| k.0).collect();
+            moe_rt::build_widths(
+                &spec,
+                prefill_tile,
+                &widths,
+                &api,
+                &cache,
+                &driver_version,
+                cfg.verbose,
+            )?;
         }
         let base_plan = fixed_plan.with_prefill_and_ws(raw_pf_scratch_bytes, max_ws, prof_bytes);
         let base_total = base_plan.base_total;
@@ -4017,8 +4162,9 @@ impl Qwen3Engine {
         );
 
         let logits_bytes = (spec.vocab as usize) * 2;
+        // (a prefill tile's ids, its cursor and its `pf_rows` pair)
         let stage_io_bytes = logits_bytes
-            .max(((prefill_tile as usize) * 4).next_multiple_of(64) + 8)
+            .max(((prefill_tile as usize) * 4).next_multiple_of(64) + 64 + 8)
             .max(moe_rt::super_host_bytes(&spec, super_tile)? as usize)
             .max(4096);
         let stage_io = dev
@@ -4218,6 +4364,7 @@ impl Qwen3Engine {
             pf_x1,
             pf_ids,
             pf_cursor,
+            pf_pads,
             head_scratch,
             step_launches,
             step_fb_launches,
@@ -5423,20 +5570,24 @@ impl Qwen3Engine {
         let n_layers = self.spec.n_layers as usize;
         let has_gdn = !self.gdn_state.is_empty();
         let pf_profile = self.pf.opts.profile;
-        let (tile_len, nch) = q3_tile_at(
+        // `tile_len` prompt rows run as a tile of `width` rows: a padded last tile's rows past
+        // the prompt's end are computed and never read (`q3_tile_at`)
+        let (tile_len, width, nch) = q3_tile_at(
             pos as u64,
             (prompt_ids.len() - pos) as u64,
             self.prefill_tile,
+            self.max_ctx,
             self.max_chunks,
+            self.pf_pads,
         );
 
         let t_recipes = Instant::now();
-        self.ensure_embed_recipe(tile_len)?;
-        self.ensure_attn_layer_recipe(tile_len, nch)?;
+        self.ensure_embed_recipe(width)?;
+        self.ensure_attn_layer_recipe(width, nch)?;
         if has_gdn {
-            self.ensure_lin_layer_recipe(tile_len)?;
+            self.ensure_lin_layer_recipe(width)?;
         }
-        moe_rt::ensure(self, tile_len)?; // [moe hook] routed-experts recipe of the tile
+        moe_rt::ensure(self, width)?; // [moe hook] routed-experts recipe of the tile
         ttft_recipe_ms += t_recipes.elapsed().as_secs_f64() * 1000.0;
 
         // the state buffers of this tile's recurrent layers (a tile at a kept position
@@ -5459,18 +5610,29 @@ impl Qwen3Engine {
         }
 
         let t_tile = prefill::now();
-        let tile_bytes = (tile_len as usize) * 4;
-        for (k, &id) in prompt_ids[pos..pos + tile_len as usize].iter().enumerate() {
+        let tile_bytes = (width as usize) * 4;
+        // (padded rows repeat the prompt's last id)
+        let ids = &prompt_ids[pos..pos + tile_len as usize];
+        let pad_id = ids[ids.len() - 1];
+        for k in 0..width as usize {
+            let id = ids.get(k).copied().unwrap_or(pad_id);
             self.stage_io.as_mut_slice()[k * 4..k * 4 + 4]
                 .copy_from_slice(&id.to_le_bytes());
         }
-        // the tile's ids and its cursor in one synchronised upload
+        // the tile's ids, its cursor and its valid rows (`pf_rows`: the DeltaNet kernels stop
+        // there) in one synchronised upload
         let cur_off = tile_bytes.next_multiple_of(64);
         self.stage_prefill_cursor(cur_off, pos, resume)?;
+        let rows_off = cur_off + 64;
+        stage_pf_rows(&mut self.stage_io.as_mut_slice()[rows_off..rows_off + 8], tile_len)?;
         self.dev
             .copy_h2d_pinned_batch_sync(
                 &self.stage_io,
-                &[(0, tile_bytes, self.pf_ids), (cur_off, 8, self.pf_cursor)],
+                &[
+                    (0, tile_bytes, self.pf_ids),
+                    (cur_off, 8, self.pf_cursor),
+                    (rows_off, 8, self.pf_cursor + PF_ROWS_OFF),
+                ],
             )
             .map_err(|e| format!("upload prefill ids / cursor: {e}"))?;
         self.pf.timers.upload_ms += prefill::ms_since(t_tile);
@@ -5487,17 +5649,17 @@ impl Qwen3Engine {
         emb_pool.insert("embed_table".to_string(), self.weights_addr["embed_table"]);
         emb_pool.insert("ids".to_string(), self.pf_ids);
         emb_pool.insert("x0".to_string(), self.pf_x0);
-        let emb_recipe = &self.embed_recipes[&tile_len];
+        let emb_recipe = &self.embed_recipes[&width];
         let emb_bind = select_exact_bindings(emb_recipe, &emb_pool)?;
         let t_l = prefill::now();
         prof_rt::before_prefill_launch(&mut self.prof, &self.dev, pf_launch)?;
         pf_launch += 1;
         emb_recipe
             .launch_checked(&self.dev, &emb_bind)
-            .map_err(|e| format!("launch embed T={tile_len}: {e}"))?;
+            .map_err(|e| format!("launch embed T={width}: {e}"))?;
         if pf_profile {
             let ms = prof(&self.dev, t_l)?;
-            self.pf.timers.class(&format!("embed T{tile_len}"), ms);
+            self.pf.timers.class(&format!("embed T{width}"), ms);
         }
         if let Some(layout) = vis_layout.as_ref() {
             // image-pad rows of this tile take the tower's embeddings (device copy)
@@ -5507,9 +5669,9 @@ impl Qwen3Engine {
         // Prepare reusable pools for attention & linear layers
         // [moe hook] routed form: where this tile's layer recipes leave their scratch
         let (rx_attn_scratch, rx_lin_scratch) =
-            (self.pf.attn_pool(tile_len, nch), self.pf.lin_pool(tile_len));
-        let attn_recipe = &self.attn_layer_recipes[&(tile_len, nch)];
-        let mut apool = self.pf.attn_pool(tile_len, nch);
+            (self.pf.attn_pool(width, nch), self.pf.lin_pool(width));
+        let attn_recipe = &self.attn_layer_recipes[&(width, nch)];
+        let mut apool = self.pf.attn_pool(width, nch);
         apool.insert("cursor".to_string(), self.pf_cursor);
         apool.insert("rope_c".to_string(), self.weights_addr["rope_c"]);
         apool.insert("rope_s".to_string(), self.weights_addr["rope_s"]);
@@ -5519,8 +5681,9 @@ impl Qwen3Engine {
 
         let mut lpool = BTreeMap::new();
         if has_gdn {
-            lpool = self.pf.lin_pool(tile_len);
+            lpool = self.pf.lin_pool(width);
             lpool.insert("zero_slot".to_string(), self.weights_addr["zero_slot"]);
+            lpool.insert("pf_rows".to_string(), self.pf_cursor + PF_ROWS_OFF);
             if let Some(&ones) = self.weights_addr.get("norm_ones") {
                 lpool.insert("norm_ones".to_string(), ones);
             }
@@ -5572,16 +5735,16 @@ impl Qwen3Engine {
                 prof_rt::before_prefill_launch(&mut self.prof, &self.dev, pf_launch)?;
                 pf_launch += 1;
                 attn_recipe.launch_checked(&self.dev, &abind).map_err(|e| {
-                    format!("launch prefill attn layer {l} T={tile_len}: {e}")
+                    format!("launch prefill attn layer {l} T={width}: {e}")
                 })?;
                 if pf_profile {
                     let ms = prof(&self.dev, t_l)?;
                     self.pf
                         .timers
-                        .class(&format!("attn T{tile_len} C{nch}"), ms);
+                        .class(&format!("attn T{width} C{nch}"), ms);
                 }
             } else {
-                let lin_recipe = &self.lin_layer_recipes[&tile_len];
+                let lin_recipe = &self.lin_layer_recipes[&width];
                 lpool.insert("x_in".to_string(), xin);
                 lpool.insert("L_out".to_string(), xout);
                 for suffix in [
@@ -5607,11 +5770,11 @@ impl Qwen3Engine {
                 prof_rt::before_prefill_launch(&mut self.prof, &self.dev, pf_launch)?;
                 pf_launch += 1;
                 lin_recipe.launch_checked(&self.dev, &lbind).map_err(|e| {
-                    format!("launch prefill lin layer {l} T={tile_len}: {e}")
+                    format!("launch prefill lin layer {l} T={width}: {e}")
                 })?;
                 if pf_profile {
                     let ms = prof(&self.dev, t_l)?;
-                    self.pf.timers.class(&format!("lin T{tile_len}"), ms);
+                    self.pf.timers.class(&format!("lin T{width}"), ms);
                 }
             }
             // [moe hook] routed form: this layer's routed experts and tail -> xout
@@ -5628,6 +5791,7 @@ impl Qwen3Engine {
                 self.prefill_tile,
                 l,
                 tile_len,
+                width,
                 xout,
             )?;
             // [fp8 hook] calibration load: read back this layer's GEMM input sites
@@ -5647,7 +5811,9 @@ impl Qwen3Engine {
 
         if self.specdec.is_some() {
             let t_l = prefill::now();
-            spec::prefill_tile_hook(self, pos as u64, tile_len)?;
+            // (the drafter's context rows of a padded tile's rows past the prompt's end are
+            // written past it too, and written again before any read)
+            spec::prefill_tile_hook(self, pos as u64, width)?;
             if pf_profile {
                 let ms = prof(&self.dev, t_l)?;
                 self.pf.timers.class("drafter context", ms);
@@ -5676,14 +5842,14 @@ impl Qwen3Engine {
         self.live.prefill_tile(
             pos as u64,
             n_layers as u64 + 1,
-            (tile_len << 16) | nch,
+            (width << 16) | nch,
             || {
                 // [prefill] the byte model of the tile forms actually launched
                 let attn = (self.spec.n_full_attention_layers() > 0).then(|| {
                     self.pf
-                        .attn_graph(&self.spec, tile_len, self.max_ctx, nch, &[])
+                        .attn_graph(&self.spec, width, self.max_ctx, nch, &[])
                 });
-                let lin = has_gdn.then(|| self.pf.lin_graph(&self.spec, tile_len, &[]));
+                let lin = has_gdn.then(|| self.pf.lin_graph(&self.spec, width, &[]));
                 qwen3_traffic::prefill_tile_of(
                     &self.spec,
                     tile_len,
@@ -7032,27 +7198,93 @@ pub(crate) fn is_generic_layer_weight(name: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// The key set is every `(rows, chunks)` a prefill runs, for every prompt length up to the
-    /// context, from row 0 or from any tile boundary a prefix reuse resumes at.
+    /// The key set is every `(width, chunks)` a prefill runs, for every prompt length up to the
+    /// context, from row 0 or from any tile boundary a prefix reuse resumes at, padded or not.
     #[test]
     fn q3_tile_keys_are_every_tile_a_prompt_runs() {
-        for (max_ctx, tile) in [(KV_CHUNK, 512u64), (3 * KV_CHUNK, 256)] {
+        for (max_ctx, tile) in [(KV_CHUNK, 512u64), (3 * KV_CHUNK, 256), (2 * KV_CHUNK, 448)] {
             let max_chunks = max_ctx / KV_CHUNK;
-            let keys = q3_tile_keys(max_ctx, tile, max_chunks);
-            let mut run = std::collections::BTreeSet::new();
-            for len in 1..=max_ctx {
-                for resume in (0..len).step_by(tile as usize).step_by(3) {
-                    let mut pos = resume;
-                    while pos < len {
-                        let k = q3_tile_at(pos, len - pos, tile, max_chunks);
-                        assert!(keys.contains(&k), "len {len} from {resume}: {k:?}");
-                        run.insert(k);
-                        pos += k.0;
+            for pads in [true, false] {
+                let keys = q3_tile_keys(max_ctx, tile, max_chunks, pads);
+                let mut run = std::collections::BTreeSet::new();
+                for len in 1..=max_ctx {
+                    for resume in (0..len).step_by(tile as usize).step_by(3) {
+                        let mut pos = resume;
+                        while pos < len {
+                            let (rows, t, nch) = q3_tile_at(pos, len - pos, tile, max_ctx, max_chunks, pads);
+                            assert!(keys.contains(&(t, nch)), "len {len} from {resume}: {t} {nch}");
+                            assert!(rows <= t && pos + t <= max_ctx);
+                            assert!(pads || rows == t);
+                            run.insert((t, nch));
+                            pos += rows;
+                        }
                     }
                 }
+                assert_eq!(keys, run);
             }
-            assert_eq!(keys, run);
         }
+    }
+
+    /// After `--build-cache` (the load's plan-only pass), a prompt of any length launches only
+    /// prefill recipes the pass compiled: every tile of every prompt of up to a few tiles and of
+    /// every prompt that ends near the context's end, on contexts that are and are not a whole
+    /// number of tiles. Each tile ends inside the context and takes the prompt's rows; the
+    /// narrower widths are a handful (not one per row count), and only padding makes that so.
+    #[test]
+    fn a_padded_prefill_launches_only_recipes_the_build_cache_prepared() {
+        use std::collections::BTreeSet;
+        for (max_ctx, tile) in [(KV_CHUNK, 512u64), (3 * KV_CHUNK, 256), (2 * KV_CHUNK, 448), (KV_CHUNK, 64)] {
+            let max_chunks = max_ctx / KV_CHUNK;
+            let keys = q3_tile_keys(max_ctx, tile, max_chunks, true);
+            let tails = q3_tail_widths(&keys, tile, true);
+            // `settle`: the full tile at every chunk count; the load: each tail at chunk 1; the
+            // plan-only pass: the tails' later chunk counts; the routed experts at each width
+            let mut attn: BTreeSet<(u64, u64)> = (1..=max_chunks).map(|c| (tile, c)).collect();
+            attn.extend(tails.iter().map(|&t| (t, 1)));
+            attn.extend(q3_later_attn_keys(&keys, tile, max_chunks, true, &tails));
+            let widths: BTreeSet<u64> = keys.iter().map(|k| k.0).collect();
+            let mut routed: BTreeSet<u64> = widths
+                .iter()
+                .map(|&w| crate::engine::moe::routed_prefill_rows(w, tile))
+                .collect();
+            routed.insert(crate::engine::moe::routed_prefill_rows(tile, tile));
+            let lens = (1..=3 * tile + 9).chain(max_ctx - 2 * tile..=max_ctx);
+            for len in lens {
+                let mut pos = 0u64;
+                while pos < len {
+                    let (rows, t, nch) = q3_tile_at(pos, len - pos, tile, max_ctx, max_chunks, true);
+                    assert!(rows >= 1 && rows <= t && pos + t <= max_ctx, "len {len} at {pos}: {rows} of {t}");
+                    assert!(attn.contains(&(t, nch)), "len {len} at {pos}: attention T={t} C={nch}");
+                    assert!(t == tile || tails.contains(&t), "len {len} at {pos}: embed / DeltaNet T={t}");
+                    assert!(
+                        routed.contains(&crate::engine::moe::routed_prefill_rows(t.max(rows), tile)),
+                        "len {len}: routed experts of T={t}"
+                    );
+                    pos += rows;
+                }
+                assert_eq!(pos, len);
+            }
+            assert!(tails.len() as u64 <= 64 - tile.leading_zeros() as u64 + 2, "{tails:?}");
+            // unpadded, the load would take every row count and leave the middle chunk counts
+            assert_eq!(q3_tail_widths(&q3_tile_keys(max_ctx, tile, max_chunks, false), tile, false).len() as u64, tile - 1);
+        }
+    }
+
+    /// Padding stays off where a padded row would reach a state: a calibration load, and the
+    /// chunked MME form of the DeltaNet layers.
+    #[test]
+    fn padding_is_off_for_calibration_and_the_chunked_deltanet_form() {
+        assert!(q3_tile_pads(false, false, false));
+        assert!(q3_tile_pads(false, false, true), "an attention-only model has no DeltaNet form");
+        assert!(q3_tile_pads(false, true, false));
+        assert!(!q3_tile_pads(false, true, true));
+        assert!(!q3_tile_pads(true, false, false));
+        // the `pf_rows` pair sits inside the cursor buffers of the tile loop and of a super-tile
+        assert!(PF_ROWS_OFF >= 8 && PF_ROWS_OFF + 8 <= 256);
+        let mut b = [0xffu8; 8];
+        stage_pf_rows(&mut b, 300).unwrap();
+        assert_eq!(b, [0, 0, 0, 0, 44, 1, 0, 0]);
+        assert!(stage_pf_rows(&mut b, 1 << 40).is_err());
     }
 
     #[test]
