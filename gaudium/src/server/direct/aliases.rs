@@ -331,7 +331,7 @@ fn validate_dspine(cfg: &Qwen3Config) -> Result<(), String> {
         || cfg.moe_cache_mb != 0
         || cfg.moe_cache_host_mb != 0
     {
-        return Err("Direct DSpine requires one lane and context 4096 or 262144".into());
+        return Err("Direct DSpine requires one lane and a context that is a multiple of 4096 up to 262144".into());
     }
     Ok(())
 }
@@ -345,6 +345,12 @@ struct Selection {
     schedule: Option<String>,
 }
 static SELECTION: std::sync::OnceLock<Selection> = std::sync::OnceLock::new();
+
+/// The most positions a lane of `id` reaches on its Direct owner (`None`: no Direct owner caps it).
+pub(in crate::server) fn reach(id: &str) -> Option<u64> {
+    let (ids, ..) = SELECTION.get()?.families[0].as_ref()?;
+    ids.iter().any(|own| own == id).then_some(crate::engine::qwen3::DIRECT_LONG_CTX)
+}
 
 /// Whether the Direct owner of `id` takes `cfg`, by the checks of a server start; `None` when no
 /// Direct owner serves `id`. `cfg` gets the owner's settings, as at a start.
@@ -510,7 +516,7 @@ fn routes_of(
                 || own.parallel.unwrap_or(cfg.parallel) != 1
             {
                 return Err(format!(
-                    "Direct alias {id} requires context 4096 or 262144 and one lane"
+                    "Direct alias {id} requires a context that is a multiple of 4096 up to 262144 and one lane"
                 ));
             }
             if own.draft_model.is_none() && !super::super::fusion::selected(cfg, id) {

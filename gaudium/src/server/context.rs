@@ -26,10 +26,17 @@ pub(super) fn with(cfg: &ServerConfig, id: &str, ctx: u64) -> Result<(ServerConf
 fn cap_of(cfg: &ServerConfig, id: &str, positions: Option<u64>) -> u64 {
     let own = cfg.per_model.iter().find(|(k, _)| k == id).and_then(|(_, o)| o.max_ctx);
     let slots = ctx_budget::CtxBudget::of(cfg, id).slots;
+    let positions = lane_positions(positions, direct::reach(id));
     match positions {
         Some(n) => model_cap(n).saturating_mul(slots),
         None => model_cap(cfg.max_ctx.max(own.unwrap_or(0)).next_multiple_of(KV_CHUNK)),
     }
+}
+
+/// The positions a lane offers: the model's own, and no more than its Direct owner reaches.
+// TODO(rusty-bends-overhaul): no size past a Direct owner's reach is offered for its lanes.
+fn lane_positions(own: Option<u64>, reach: Option<u64>) -> Option<u64> {
+    own.map(|n| reach.map_or(n, |r| n.min(r)))
 }
 
 fn model_cap(positions: u64) -> u64 {
@@ -138,4 +145,9 @@ fn every_size_up_to_the_models_own_limit_is_offered() {
     assert_eq!(none, Limits { stops: vec![k, 2 * k, 4 * k], fits: 0, reason: Some("no".into()) });
     assert_eq!(limits(k, under(k)), Limits { stops: vec![k], fits: k, reason: None });
     assert_eq!([100, 3 * k + 1].map(model_cap), [k, 3 * k]);
+    // a Direct owner's reach caps what its lanes offer, never what the model states alone
+    assert_eq!(lane_positions(Some(1_048_576), Some(262_144)), Some(262_144));
+    assert_eq!(lane_positions(Some(40_960), Some(262_144)), Some(40_960));
+    assert_eq!(lane_positions(Some(1_048_576), None), Some(1_048_576));
+    assert_eq!(lane_positions(None, Some(262_144)), None);
 }
