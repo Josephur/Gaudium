@@ -31,6 +31,35 @@ export function features(row, disabled = 0, spareNic = 0) {
     on: !!(row.taps & bit & ~disabled), spareNic: !!(spareNic & bit) }));
 }
 
+export const tokens = n => Number(n).toLocaleString('en-US');
+
+// The slider's sizes: the ones the server admits, and the one the model runs at now.
+export const contextStops = (limits, current) =>
+  [...new Set([...(limits?.stops || []), current])].filter(n => n > 0).sort((a, b) => a - b);
+
+// The stop nearest to `value` by ratio, so a typed size moves the slider to where it belongs.
+export function nearestStop(stops, value) {
+  const off = n => Math.abs(Math.log(n / Math.max(value, 1)));
+  return stops.reduce((best, n, i) => off(n) < off(stops[best]) ? i : best, 0);
+}
+
+// Reads a typed context: "131072", "131,072", "128k" or "1m". `value` is the size the server
+// will use, `error` says why it cannot.
+export function parseContext(text, limits, current) {
+  const m = /^(\d[\d,_ ]*)([km]?)$/i.exec(String(text).trim());
+  const asked = m ? Number(m[1].replace(/[,_ ]/g, '')) * ({ k:1024, m:1048576 }[m[2].toLowerCase()] || 1) : 0;
+  if (!Number.isSafeInteger(asked) || asked < 1) return { error:'Enter a number of tokens, such as 131072 or 128k.' };
+  const stops = limits?.stops || [];
+  const top = stops.at(-1);
+  if (asked === current) return { value:asked };
+  if (!top) return { error:limits?.reason || 'This model\'s context cannot be changed.' };
+  if (asked > top) return { error:`This model supports up to ${tokens(top)} tokens here.` };
+  const value = Math.ceil(asked / limits.step) * limits.step;
+  if (limits.exact && !stops.includes(value))
+    return { error:`This model runs only at ${stops.map(tokens).join(' or ')} tokens.` };
+  return { value, rounded:value !== asked };
+}
+
 // Runs `attempt` again while the server answers 409 (a request or a switch holds the engine).
 // `stopped` ends the wait with the server's own message; every other error passes through.
 export async function whenFree(attempt, { waiting, stopped, pause = ms => new Promise(r => setTimeout(r, ms)) }) {
