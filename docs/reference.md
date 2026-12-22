@@ -691,14 +691,18 @@ Serve options:
                         its block drafter, 1 draft in its routed form, 7 dense, as
                         --spec mtp finds it).
                         A request with presence / frequency / repetition penalties
-                        or logit_bias decodes at K=0 (its tokens are picked on the
-                        host from the read-back logits, over every generated token,
-                        reasoning included). So does structured output (chat
+                        or logit_bias, or with structured output, has its tokens
+                        picked on the host from the logits, over every generated
+                        token, reasoning included. It keeps the drafter with
+                        DSpine and DFlash2 chain drafters on Qwen3 / Qwen3.5 /
+                        Qwen3.8 and with Muse Glimmer Direct on one lane, and
+                        decodes at K=0 elsewhere; the tokens are the same
+                        (docs/server.md). Structured output is chat
                         response_format json_object / json_schema, function tools
                         with "strict": true, Messages output_config.format and strict
-                        tools, Responses text.format and strict function tools): each
-                        answer token is masked to what the schema admits;
-                        the reasoning stays free
+                        tools, and Responses text.format and strict function tools:
+                        each answer token is masked to what the schema admits; the
+                        reasoning stays free
   --moe-form <id=f>     Mixture-of-experts model <id>: auto (default: routed for
                         Inkling 2 and Qwen4-MoE when supported, dense otherwise),
                         dense or routed (faster decode, its own token stream)
@@ -714,10 +718,7 @@ Serve options:
                         (default: on for Qwen3.5-MoE with K=0, its MTP head, or a
                         DFlash2 drafter, dense or routed, text or vision, and
                         uncached or on-card Packed/Hot --moe-cache-mb; pass <id>=off
-                        to force one lane). Compatibility: because it defaults to on,
-                        existing `--parallel` setups when serving more than one lane
-                        reject host-picked sampling penalties, logit_bias, and
-                        structured output with HTTP 400 unless `<id>=off` is set.
+                        to force one lane).
                         Host-spilled expert slots stay at one lane. Its batched
                         steps take minutes each to compile and a load or a
                         request waits for them: run --serve --build-cache

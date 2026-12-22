@@ -5327,8 +5327,8 @@ fn check_lane_logprobs(h: Harness) {
 }
 
 #[test]
-fn penalties_logit_bias_and_structured_output_run_through_a_qwen_lane_session() {
-    for family in [ModelFamily::Qwen35Dense, ModelFamily::Qwen4Moe] {
+fn penalties_logit_bias_and_structured_output_run_through_a_lane_session() {
+    for family in [ModelFamily::Qwen35Dense, ModelFamily::Qwen4Moe, ModelFamily::Gemma4, ModelFamily::Inkling2] {
         check_lane_sampling(lane_harness_family(3, family));
     }
 }
@@ -5349,19 +5349,6 @@ fn check_lane_sampling(h: Harness) {
     h.script("</think>\n\n{\"name\": \"Ada\"}");
     let (status, r) = h.chat(&format!(",{PERSON}"));
     assert_ne!(status, 200, "{}", r.dump());
-}
-
-#[test]
-fn unbacked_lane_sampling_options_are_rejected_before_generation() {
-    let h = lane_harness_family(3, ModelFamily::Gemma4);
-    for extra in [r#","presence_penalty":0.5"#.to_owned(), format!(",{PERSON}")] {
-        let (status, r) = h.chat(&extra);
-        assert_eq!(status, 400, "{}", r.dump());
-        // Gemma 4 applies them on one lane only, and the refusal says so
-        let msg = s(&r, &["error", "message"]);
-        assert!(msg.contains("while it is served with lanes (--parallel)"), "{}", r.dump());
-    }
-    assert!(h.prompts.lock().unwrap().is_empty());
 }
 
 #[test]

@@ -1132,6 +1132,9 @@ pub(crate) struct Run {
     /// its prefill and the NIC watchdog's scans of the lane's rows). A request it ends stops as
     /// a cancelled one does and fails with its reason.
     breaker: Option<Arc<crate::circuit_breaker::Breaker>>,
+    /// Penalties, `logit_bias`, a grammar: the request's own pick from its kept rows (it runs
+    /// batched `K = 0` steps).
+    pick: Option<graph_shared::LanePick>,
 }
 
 impl Run {
@@ -1269,14 +1272,6 @@ fn begin_lane(eng: &mut Gemma4Engine, lane: usize, job: LaneJob) -> Result<Optio
         ));
         return Ok(None);
     }
-    if !crate::verified::pen_path_allowed(params.host_picked(), false) {
-        out(done_event(
-            Err("sampling penalties, logit_bias and structured output are not applied in a lane: serve the model without --parallel to use them".into()),
-            eng,
-            false,
-        ));
-        return Ok(None);
-    }
     if let Some(why) = crate::engine::option_support::lane_refusal(&params) {
         out(done_event(Err(why.into()), eng, false));
         return Ok(None);
@@ -1398,6 +1393,7 @@ fn begin_lane(eng: &mut Gemma4Engine, lane: usize, job: LaneJob) -> Result<Optio
     // (each prefill slice gives the engine the lane's breaker again)
     eng.breaker = None;
     let st = eng.prefill_begin(Instant::now());
+    let pick = graph_shared::LanePick::new(&params, prompt.len());
     let run = Run {
         id,
         params,
@@ -1422,6 +1418,7 @@ fn begin_lane(eng: &mut Gemma4Engine, lane: usize, job: LaneJob) -> Result<Optio
         accepted: 0,
         lane_steps: crate::engine::LaneSteps::default(),
         breaker,
+        pick,
     };
     Ok(Some(Prefilling {
         run,
@@ -1486,7 +1483,7 @@ fn finish_prefill(eng: &mut Gemma4Engine, lane: usize, p: Prefilling, out: G4Pre
             Ok(Some(run))
         }
         G4PrefillOut::Done {
-            first_tok,
+            mut first_tok,
             h_addr,
             ttft_ms,
             prefill_tok_s,
@@ -1497,16 +1494,31 @@ fn finish_prefill(eng: &mut Gemma4Engine, lane: usize, p: Prefilling, out: G4Pre
             run.observe_cancel();
             if run.budget.remaining() > 0 && !run.stopped_by_cancel {
                 eng.live.lane_first(ttft_ms);
-                if let Err(e) = eng.push_logprob(eng.pf_scratch["logits"], &run.params, first_tok) {
-                    let _ = eng.dev.sync_all();
-                    fail_start(eng, lane, run.breaker.as_deref(), &e);
-                    if live_alone(eng) {
-                        eng.live.end_request();
+                let logits = eng.pf_scratch["logits"];
+                let taken = match run.pick.as_mut() {
+                    Some(pick) => {
+                        let (vocab, sp) = (eng.spec.vocab, dev_sample_params(&run.params, eng.spec.vocab));
+                        pick.take(&eng.dev, &mut eng.stage_io, &run.params, logits, vocab, 0.0, &sp, run.prompt_len - 1)
                     }
-                    (run.out)(done_event(Err(e.clone()), eng, false));
-                    return Err(e);
+                    None => eng.push_logprob(logits, &run.params, first_tok).map(|()| Some(first_tok)),
+                };
+                match taken {
+                    Err(e) => {
+                        let _ = eng.dev.sync_all();
+                        fail_start(eng, lane, run.breaker.as_deref(), &e);
+                        if live_alone(eng) {
+                            eng.live.end_request();
+                        }
+                        (run.out)(done_event(Err(e.clone()), eng, false));
+                        return Err(e);
+                    }
+                    Ok(Some(tok)) => {
+                        first_tok = tok;
+                        run.emit(tok);
+                    }
+                    // the request's pick failed: it ends with the reason (`end_lane`)
+                    Ok(None) => run.stopped_by_cancel = true,
                 }
-                run.emit(first_tok);
             }
             let spec_active = eng.specrt.is_some() && eng.spec_on;
             let lane_kd = eng.lanes.as_ref().expect("lanes").family.spec_rows().1;
@@ -1612,6 +1624,8 @@ fn end_lane(eng: &mut Gemma4Engine, lane: usize, mut run: Run) {
     let taps = ins_rt::end_request_on(eng, lane);
     let failed = if run.broken() {
         Some(run.breaker.as_ref().and_then(|b| b.why()).unwrap_or_else(|| "circuit breaker".into()))
+    } else if let Some(e) = run.pick.as_ref().and_then(|p| p.failed()) {
+        Some(e.to_string())
     } else {
         taps.err()
     };
@@ -1780,6 +1794,28 @@ fn k0_logprob(eng: &mut Gemma4Engine, run: &Run, slot: usize, b: usize, tok: i32
     let vocab = eng.spec.vocab;
     // (the head graph soft-capped the rows)
     graph_shared::push_lane_logprob(&eng.dev, &mut eng.stage_io, Some(tap), base, (slot as u64, b as u64), (vocab, vocab), 0.0, &sp, tok)
+}
+
+/// Slot `slot` of the `b`-slot batched `K = 0` step just synchronised (input position `pos`)
+/// gave `tok` to `run`: the token the request takes. A request with its own pick takes that, from
+/// the slot's kept row (`None`: the pick failed, and the request stops); another takes `tok`,
+/// with its logprobs when it asks.
+fn k0_take(eng: &mut Gemma4Engine, run: &mut Run, slot: usize, b: usize, pos: u64, tok: i32) -> Result<Option<i32>, String> {
+    let Some(pick) = run.pick.as_mut() else {
+        k0_logprob(eng, run, slot, b, tok)?;
+        return Ok(Some(tok));
+    };
+    let base = eng.lanes.as_ref().expect("lanes").base.get("logits").copied();
+    let base = base.ok_or("batched step: the lanes have no kept logits rows")?;
+    let vocab = eng.spec.vocab;
+    let addr = graph_shared::lane_row_addr(base, slot as u64, b as u64, vocab, vocab)?;
+    let sp = dev_sample_params(&run.params, vocab);
+    // (the head graph soft-capped the rows)
+    let got = pick.take(&eng.dev, &mut eng.stage_io, &run.params, addr, vocab, 0.0, &sp, pos)?;
+    if got.is_none() {
+        run.stopped_by_cancel = true;
+    }
+    Ok(got)
 }
 
 fn k0_step(
@@ -2211,10 +2247,12 @@ fn spec_group_step(
         return Ok(());
     }
 
-    // a slot asking for logprobs runs batched `K = 0` steps, whose logits rows are kept
+    // a slot asking for logprobs or picking its own tokens runs batched `K = 0` steps, whose
+    // logits rows are kept
     let (stepping, single): (Vec<usize>, Vec<usize>) = group.iter().copied().partition(|&l| {
         let run = runs[l].as_ref().expect("decoding lane");
         run.params.logprobs.is_none()
+            && run.pick.is_none()
             && rope_len_opt.is_some_and(|rope_len| {
                 crate::verified::g4l_spec_step_fits(run.cursor, t, max_ctx, rope_len)
             })
@@ -2240,17 +2278,20 @@ fn spec_group_step(
         land_spec(eng, runs, &launch, false)?;
     }
     if !single.is_empty() {
-        let (toks, tl) = k0_step(eng, &single, runs, sampled)?;
+        let (mut toks, tl) = k0_step(eng, &single, runs, sampled)?;
         let before = taps_before(eng, runs, &single);
         // (its launch, marked by `k0_step`, reported to the live record)
         eng.live.step(single.len() as u64, 0, 0);
-        for (j, (&lane, &tok)) in single.iter().zip(&toks).enumerate() {
+        for (j, &lane) in single.iter().enumerate() {
             let run = runs[lane].as_mut().expect("decoding lane");
+            let pos = run.cursor;
             run.advance(1, 1);
             run.observe_cancel();
             if !run.done() {
-                k0_logprob(eng, run, j, single.len(), tok)?;
-                run.emit(tok);
+                if let Some(tok) = k0_take(eng, run, j, single.len(), pos, toks[j])? {
+                    toks[j] = tok;
+                    run.emit(tok);
+                }
             }
             if run.done() {
                 eng.lanes
@@ -2449,15 +2490,18 @@ fn serve_loop(
             spec_group_step(eng, runs, &group, sampled, hold, one_group, &mut ahead)?;
             report_steps(runs);
         } else if !group.is_empty() {
-            let (toks, tl) = k0_step(eng, &group, runs, sampled)?;
+            let (mut toks, tl) = k0_step(eng, &group, runs, sampled)?;
             let before = taps_before(eng, runs, &group);
-            for (j, (&lane, &tok)) in group.iter().zip(&toks).enumerate() {
+            for (j, &lane) in group.iter().enumerate() {
                 let run = runs[lane].as_mut().expect("decoding lane");
+                let pos = run.cursor;
                 run.advance(1, 1);
                 run.observe_cancel();
                 if !run.done() {
-                    k0_logprob(eng, run, j, group.len(), tok)?;
-                    run.emit(tok);
+                    if let Some(tok) = k0_take(eng, run, j, group.len(), pos, toks[j])? {
+                        toks[j] = tok;
+                        run.emit(tok);
+                    }
                 }
                 if run.done() {
                     eng.lanes
