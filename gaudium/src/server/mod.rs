@@ -108,6 +108,7 @@ mod readout;
 mod requests;
 mod routes;
 mod response_store;
+pub mod telemetry;
 mod responses;
 mod structured;
 mod stream_out;
@@ -1062,6 +1063,10 @@ impl AppState {
         out.push('{');
         if include_type {
             out.push_str("\"type\":\"engine\",");
+        }
+        // the card's power, temperature and utilization (`--card-telemetry`), when sampled
+        if let Some(t) = telemetry::active() {
+            out.push_str(&format!("\"telemetry\":{},", t.json()));
         }
         out.push_str(&format!(
             "\"available\":true,\"mock\":{mock},\"state\":{},\"detail\":{},\"state_for_s\":{},{busy_json}\
@@ -3403,6 +3408,15 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
             .ok();
     } else {
         drop(trim_start);
+    }
+
+    // Card power, temperature and utilization for the readout (`--card-telemetry`), sampled
+    // on a thread of its own.
+    {
+        let st = Arc::clone(&state);
+        telemetry::start(move |ev| {
+            st.hub.publish(ev);
+        });
     }
 
     // Idle auto-park watchdog thread (keeps card free when unused!).

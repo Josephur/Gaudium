@@ -660,6 +660,14 @@ Serve options:
                         --card-fair-pause seconds is enough to yield (default 600; 0 =
                         off)
   --card-fair-pause <secs> See --card-fair-wait (default 10)
+  --card-telemetry <src> Card power, temperature and utilization in the readout,
+                        sampled every 2 s off the request path (default off). src:
+                        hlml or hlml:<library> (the vendor management library,
+                        loaded at run time; its utilization is derived from power
+                        and can exceed 100%), or mW:<path> / uW:<path> (a power
+                        sensor file, power only). A failing source shows why in
+                        the readout and is tried again
+  --card-telemetry-device <n> The management library's device index (default 0)
   --idle-release <secs> With --card-queue: give the card back after this many idle
                         seconds when nobody waits (default 1800; 0 = keep it). hold
                         (POST /gaudium/engine) beats every idle rule

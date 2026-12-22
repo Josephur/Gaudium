@@ -1,7 +1,7 @@
 // Unit tests of the card-queue line a waiting message shows (no DOM): node --test ui/test/
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { queueLine, busyInfo } from '../js/lib/card.js';
+import { queueLine, busyInfo, telemetryLine } from '../js/lib/card.js';
 
 const queued = (q) => ({ state: 'queued', card_queue: { member: 'queued', position: 2, eta_s: 340, eta_basis: 'history', holder: { owner: 'dev/sweep', note: 'K sweep', stuck: false }, ...q } });
 
@@ -39,4 +39,22 @@ test('busyInfo explains missing-recipe compilation and advances elapsed time', (
 
   assert.equal(busyInfo({ state: 'ready', busy: null, busy_for_s: null }, 1000, 2000), null);
   assert.equal(busyInfo(null), null);
+});
+
+test('card readings: power, temperature and utilization, or the reason they are missing', () => {
+  assert.equal(telemetryLine(null), null);
+  const ok = telemetryLine({ source: 'management library, device 0', power_w: 151.4, temp_c: 47, util_pct: 112, age_s: 1.2, error: null });
+  assert.equal(ok.text, 'card 151 W · 47 °C · 112% util');
+  assert.match(ok.title, /derived from power: it can exceed 100%/);
+  assert.equal(ok.ok, true);
+  // a power sensor gives power only, and says nothing of utilization
+  const p = telemetryLine({ source: 'power sensor', power_w: 90, temp_c: null, util_pct: null, age_s: 0.5, error: null });
+  assert.equal(p.text, 'card 90 W');
+  assert.doesNotMatch(p.title, /100%/);
+  // fail-soft: the reason is shown, not hidden
+  const bad = telemetryLine({ source: 'management library, device 0', power_w: null, temp_c: null, util_pct: null, age_s: null, error: 'cannot load libhlml.so' });
+  assert.equal(bad.text, 'card readings unavailable');
+  assert.match(bad.title, /No card readings: cannot load libhlml\.so/);
+  assert.equal(bad.ok, false);
+  assert.match(telemetryLine({ power_w: 80, temp_c: null, util_pct: null, error: 'temperature (error 3)' }).text, /partly unread/);
 });

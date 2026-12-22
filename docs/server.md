@@ -433,7 +433,28 @@ back; `hold` beats every idle rule. An eager start (no `--lazy`) queues for the 
 A server that stops answering the queue (a crash, SIGKILL) loses its place: the kernel stops its
 waiter, and the queue reaps its lock once the device is free.
 
-## 9. The live protocol
+### 8.2 Card power, temperature and utilization (`--card-telemetry`)
+
+With `--card-telemetry` a thread samples the card every 2 s, apart from requests and the card's
+command path, and the readout and the card dialog show the readings. It is off by default.
+
+| Source | Readings |
+|---|---|
+| `hlml`, or `hlml:LIBRARY` | the vendor management library, loaded when the server starts sampling (no link-time dependency); `--card-telemetry-device N` picks its device index (default 0). Power, the on-chip temperature and utilization. |
+| `mW:PATH`, `uW:PATH` | a power sensor file in milliwatts or microwatts (the `--dfusion` power cap reads the same format). Power only. |
+
+The `telemetry` object (in `GET /gaudium/engine` and the `telemetry` event) holds `source`, `power_w`,
+`temp_c`, `util_pct`, `age_s` (seconds since the reading) and `error`. A reading the source does not
+give is `null`.
+
+- `util_pct` is the library's own figure. It is derived from power, not from engine activity, and can
+  exceed 100%. It is not the MME and TPC busy time that the `live` profile reports.
+- The library reads the card through its management interface, and so it does not open the compute
+  device or join the card queue. Its device index counts the cards that the library sees, which can
+  differ from the order of the compute devices.
+- A source that cannot be read leaves serving alone. `error` gives the reason and the readout shows it.
+  A library that fails to load or open is tried again after 30 s.
+
 
 `GET /gaudium/events` is a server-sent event stream of JSON objects, each with a `type`. On connect it
 sends `hello`, then `engine`, then the last `live` record if a request ran; after that every event as it
@@ -447,6 +468,7 @@ handles unnamed events never sees it, and a client that listens for it can tell 
 | `request` | a request is queued, starts its prefill, ends or is cancelled | `job`, `phase` (`queued`, `prefill`, then at the end its finish reason: `stop`, `length`, `tool_calls`, `cancelled`, or `error`), `method`, `greedy`, `prompt_tokens`, `images`, `max_new`, `queued_ms`; at the end also `timings` and `details` (the reply's `gaudium` object) |
 | `live` | about every 400 ms while a request runs | `job`, `source`, `record`: `phase`, `method`, the request's rolling numbers (`gen_tokens`, `launches`, `decode_tok_s`, `ttft_ms`, `tok_per_launch`, `ms_per_launch`, `accept_rate`), `hbm` (GB per category: weights, KV, state, scratch, other) and the engine's level-0 `profile` (per-launch time split and HBM traffic) |
 | `waterfall` | while a source fills the launch waterfall | the new frames (as `GET /gaudium/waterfall`) |
+| `telemetry` | every 2 s, with `--card-telemetry` | the card readings (8.2); the `engine` object carries the latest as `telemetry` |
 
 `GET /gaudium/live` answers the latest snapshot (the last `hello`, `engine`, `request` and `live`) in one
 object, for a client that polls instead. `GET /models/sse` sends the model list (as `GET /v1/models`) on
