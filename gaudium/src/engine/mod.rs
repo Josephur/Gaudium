@@ -41,6 +41,7 @@ pub mod gemma4_packer;
 pub mod inkling2;
 pub mod insight;
 pub mod lm_head;
+pub(crate) mod prefill_shapes;
 pub mod mem_report;
 pub mod mme_moe;
 pub mod mock;

@@ -119,60 +119,17 @@ pub(super) fn mib(b: u64) -> f64 {
     b as f64 / (1u64 << 20) as f64
 }
 
-/// Prepare narrow prefill tiles for short prompts and for the widest chunked
-/// bucket a prompt can reach. Drafter slack can make the KV allocation larger
-/// than the prompt limit. Other buckets compile on demand.
-// TODO(rusty-bends-overhaul): both buckets are reachable within max_ctx and bounded by nch.
-fn offcard_tail_buckets(max_ctx: u64, nch: u64) -> (u64, Option<u64>) {
-    use crate::verified::q4_qsa_active_chunks;
-    let first = q4_qsa_active_chunks(1, KV_CHUNK, nch);
-    let end = max_ctx.min(Q4_QSA_CHUNKED_MAX_CHUNKS * KV_CHUNK);
-    let last = q4_qsa_active_chunks(end, KV_CHUNK, nch);
-    (first, (last != first).then_some(last))
-}
-
-/// Gathered-QSA buckets (past the chunked-QSA limit) the tile that ends a prompt of at most
-/// `max_ctx` rows can run in, by `verified::q4_qsa_active_chunks`, ascending: `8` and `nch` on
-/// today's bucket ladder. `--build-cache` prepares the narrow tail tiles for each of them so the
-/// first long prompt does not compile them on the card.
-// TODO(rusty-bends-overhaul): every listed bucket is reachable within max_ctx, lies in
-// (Q4_QSA_CHUNKED_MAX_CHUNKS, nch], and every reachable gathered bucket is listed.
-fn offcard_gathered_tail_buckets(max_ctx: u64, nch: u64) -> Vec<u64> {
-    let last = max_ctx.div_ceil(KV_CHUNK);
-    let mut out: Vec<u64> = (1..=last)
-        .map(|c| crate::verified::q4_qsa_active_chunks(c * KV_CHUNK, KV_CHUNK, nch))
-        .filter(|&b| b > Q4_QSA_CHUNKED_MAX_CHUNKS)
-        .collect();
-    out.sort_unstable();
-    out.dedup();
-    out
-}
-
 /// Splits `n` prompt rows into prefill tiles via `verified::q4_prefill_step`: up to `max_tile`
 /// rows below the chunked-QSA boundary (`Q4_QSA_CHUNKED_MAX_CHUNKS * KV_CHUNK`), and up to
 /// `max_tile` rows past it as well — outer tiles stay wide so MoE, GDN, PLE, and dense
 /// projections keep full-tile amortization while gathered-QSA layers subdivide only their
 /// sparse-attention core internally via `verified::q4_qsa_gather_subtile`.
 pub fn decompose_prefill_tiles(n: u64, max_tile: u64) -> Result<Vec<u64>, String> {
-    let chunked_limit = Q4_QSA_CHUNKED_MAX_CHUNKS * KV_CHUNK;
     let mut out = Vec::new();
     let mut pos = 0u64;
     let mut left = n;
     while left > 0 {
-        // The `gather_tile` argument is `max_tile`, so `q4_prefill_step_gather_bounded` only says
-        // a tile past the chunked limit is at most the planned tile. What keeps gathered-QSA
-        // workspace within the plan is the sub-tile cap (`core::qwen4::qsa_gather_subtile` from
-        // the planned row bytes, `graphs::QsaPlan::Planned`), which holds for any width up to it.
-        // TODO(rusty-bends-overhaul): reword the promise of q4_prefill_step_gather_bounded to
-        // "past chunked_limit every prefill tile is at most gather_tile (the planned tile)", and
-        // prove qsa_gather_subtile(t, max(rb, prb)) <= qsa_gather_subtile(planned, prb) for t <= planned.
-        let t = crate::verified::q4_prefill_step(
-            pos,
-            left,
-            max_tile,
-            chunked_limit,
-            max_tile,
-        );
+        let t = q4_tile_at(pos, left, max_tile);
         if t == 0 {
             return Err(format!("qwen4: a prefill tile of {max_tile} rows takes no row"));
         }
@@ -181,6 +138,45 @@ pub fn decompose_prefill_tiles(n: u64, max_tile: u64) -> Result<Vec<u64>, String
         left -= t;
     }
     Ok(out)
+}
+
+/// The rows of the prefill tile at row `pos` with `left` prompt rows to go (see
+/// [`decompose_prefill_tiles`]). It sees `left` only through `left.min(max_tile)`.
+fn q4_tile_at(pos: u64, left: u64, max_tile: u64) -> u64 {
+    // The `gather_tile` argument is `max_tile`, so `q4_prefill_step_gather_bounded` only says
+    // a tile past the chunked limit is at most the planned tile. What keeps gathered-QSA
+    // workspace within the plan is the sub-tile cap (`core::qwen4::qsa_gather_subtile` from
+    // the planned row bytes, `graphs::QsaPlan::Planned`), which holds for any width up to it.
+    // TODO(rusty-bends-overhaul): reword the promise of q4_prefill_step_gather_bounded to
+    // "past chunked_limit every prefill tile is at most gather_tile (the planned tile)", and
+    // prove qsa_gather_subtile(t, max(rb, prb)) <= qsa_gather_subtile(planned, prb) for t <= planned.
+    let chunked_limit = Q4_QSA_CHUNKED_MAX_CHUNKS * KV_CHUNK;
+    crate::verified::q4_prefill_step(pos, left, max_tile, chunked_limit, max_tile)
+}
+
+/// The recipe key of a prefill tile of `t` rows at row `pos` with `nch` cache chunks: its width
+/// and the active-chunk bucket its full-attention layers read (`ensure_tile`).
+fn q4_tile_key(pos: u64, t: u64, nch: u64) -> (u64, u64) {
+    (t, crate::verified::q4_qsa_active_chunks(pos + t, KV_CHUNK, nch))
+}
+
+/// Every prefill recipe key a prompt of up to `max_prompt` rows asks for, with tiles of up to
+/// `max_tile` rows and `nch` cache chunks: what `--build-cache` compiles.
+fn q4_prefill_keys(max_prompt: u64, max_tile: u64, nch: u64) -> BTreeSet<(u64, u64)> {
+    crate::engine::prefill_shapes::every_prompt(
+        max_prompt,
+        crate::engine::prefill_shapes::Starts::Zero { cap: max_tile },
+        |pos, left| {
+            let t = q4_tile_at(pos, left, max_tile);
+            (t, q4_tile_key(pos, t, nch))
+        },
+    )
+}
+
+/// Cache rows of a context of `max_ctx` prompt rows (whole KV chunks) with `slack` rows of
+/// drafter positions past it, rounded up to whole KV chunks.
+fn q4_kv_rows(max_ctx: u64, slack: u64) -> u64 {
+    crate::verified::align_up(crate::verified::q4_spec_rows(max_ctx, slack), KV_CHUNK)
 }
 
 /// The planned prefill tile for a requested width (`0`: the default widest).
@@ -1324,7 +1320,7 @@ fn hbm_plan_report_mode(
             (dc.block, true, None, ks, Some("dflash2 drafter"), mtp_lbl)
         }
     };
-    let lmax = crate::verified::align_up(crate::verified::q4_spec_rows(max_ctx, slack), KV_CHUNK);
+    let lmax = q4_kv_rows(max_ctx, slack);
     let nch = lmax / KV_CHUNK;
     let load_mode = match (&mode, &mtp_cfg) {
         (Q4PlanReportMode::Plain, _) => Q4LoadMode::Plain,
@@ -2825,10 +2821,7 @@ impl Qwen4Engine {
             .as_ref()
             .map_or(0, |d| d.cfg.block)
             .max(mtp_cfg.as_ref().map_or(0, |m| m.ckpt_slots()));
-        let lmax = crate::verified::align_up(
-            crate::verified::q4_spec_rows(max_ctx, slack),
-            KV_CHUNK,
-        );
+        let lmax = q4_kv_rows(max_ctx, slack);
         let nch = lmax / KV_CHUNK;
         if !crate::verified::q4_qsa_blocks_fit(lmax, QSA_KERNEL_GROUP, QSA_SELECT_MAX_BLOCKS) {
             // (the message only: --max-ctx is rounded up to whole KV chunks, the drafter's rows
@@ -3412,45 +3405,49 @@ impl Qwen4Engine {
                 );
                 compile(&gb, &format!("full-attention layer T={t} C{bkt}"))
             };
-            // The widest tile covers every active-chunk bucket.
-            for bkt in [2u64, 8u64] {
-                if bkt <= nch && !full_tile.qsa.contains_key(&bkt) {
-                    max_ws = max_ws.max(compile_qsa(prefill_tile, bkt)?.ws_size);
-                }
+            // Every (tile width, active-chunk bucket) a prompt of up to `max_ctx` rows asks for,
+            // walked with the prefill's own tile picker (`q4_tile_at`, `q4_tile_key`).
+            let keys = q4_prefill_keys(max_ctx, prefill_tile, nch);
+            let mut widths: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+            for &(t, bkt) in &keys {
+                widths.entry(t).or_default().push(bkt);
             }
-            let (first, extra) = offcard_tail_buckets(max_ctx, nch);
-            // The tail tiles of a long prompt run in a gathered bucket (`8`, `nch`).
-            let gathered = offcard_gathered_tail_buckets(max_ctx, nch);
-            for &t in Q4_TILE_LADDER.iter().filter(|&&t| t < prefill_tile) {
-                let r = TileGraphs::build_mode(
-                    &spec,
-                    t,
-                    lmax,
-                    nch,
-                    first,
-                    !ple_layers.is_empty(),
-                    df2.is_some(),
-                    mtp_cfg.is_some() || mtp_gate,
-                    vision.is_some(),
-                    keep_cal,
-                    mme_wave,
-                    &elf_hashes,
-                )
-                .compile(&api, &cache, &driver_version, cfg.verbose || plan_only)?;
-                max_ws = max_ws.max(r.max_ws());
-                if let Some(bkt) = extra {
+            for (&t, buckets) in &widths {
+                let mut have: BTreeSet<u64> = BTreeSet::new();
+                if t == prefill_tile {
+                    have.extend(full_tile.qsa.keys().copied());
+                } else {
+                    // `ensure_tile` builds a width's graphs with the bucket of its first launch;
+                    // only the full-attention layer depends on it, and every bucket is compiled.
+                    let r = TileGraphs::build_mode(
+                        &spec,
+                        t,
+                        lmax,
+                        nch,
+                        buckets[0],
+                        !ple_layers.is_empty(),
+                        df2.is_some(),
+                        mtp_cfg.is_some() || mtp_gate,
+                        vision.is_some(),
+                        keep_cal,
+                        mme_wave,
+                        &elf_hashes,
+                    )
+                    .compile(&api, &cache, &driver_version, cfg.verbose || plan_only)?;
+                    max_ws = max_ws.max(r.max_ws());
+                    have.extend(r.qsa.keys().copied());
+                    if let Some(d) = df2.as_ref() {
+                        let ctx = dflash2::build_ctx_graph(&spec, &d.cfg, t, lmax, &elf_hashes)
+                            .compile(Arc::clone(&api), &cache, &driver_version)
+                            .map_err(|e| format!("compile dflash2 ctx T={t}: {e}"))?;
+                        max_ws = max_ws.max(ctx.ws_size);
+                    }
+                }
+                for &bkt in buckets.iter().filter(|b| !have.contains(b)) {
                     max_ws = max_ws.max(compile_qsa(t, bkt)?.ws_size);
                 }
-                for &bkt in &gathered {
-                    max_ws = max_ws.max(compile_qsa(t, bkt)?.ws_size);
-                }
-                if let Some(d) = df2.as_ref() {
-                    let ctx = dflash2::build_ctx_graph(&spec, &d.cfg, t, lmax, &elf_hashes)
-                        .compile(Arc::clone(&api), &cache, &driver_version)
-                        .map_err(|e| format!("compile dflash2 ctx T={t}: {e}"))?;
-                    max_ws = max_ws.max(ctx.ws_size);
-                }
             }
+            crate::engine::prefill_shapes::report("qwen4", max_ctx, keys.len(), &[]);
         }
         let lane_head = std::cell::Cell::new(crate::engine::lm_head::BoundHead::default());
         let lane_plan = if n_lanes > 1 {
@@ -4184,7 +4181,7 @@ impl Qwen4Engine {
                     continue;
                 };
                 // a prompt's first tile of `t` rows reads the chunks it fills
-                let nch_first = crate::verified::q4_qsa_active_chunks(t, KV_CHUNK, nch);
+                let (_, nch_first) = q4_tile_key(0, t, nch);
                 live.prime_prefill_tile(readout::tile_key(t, nch_first, drafter), || {
                     readout::prefill_tile(&spec, &ple_layers, t, lmax, nch_first, dc, is_mtp)
                 });
@@ -4871,8 +4868,7 @@ impl Qwen4Engine {
     ) -> Result<(), String> {
         let t = st.tiles[st.next];
         let n_layers = self.spec.n_layers as usize;
-        let nch_run =
-            crate::verified::q4_qsa_active_chunks(st.pos as u64 + t, KV_CHUNK, self.nch);
+        let (_, nch_run) = q4_tile_key(st.pos as u64, t, self.nch);
         let need_compile = !self
             .tiles
             .get(&t)
@@ -6471,23 +6467,52 @@ mod tests {
         assert_eq!(decompose_prefill_tiles(7, 64).unwrap(), vec![4, 1, 1, 1]);
     }
 
+    /// The build's key set holds every `(tile width, active-chunk bucket)` the prefill launches,
+    /// for every prompt length up to the context, with no drafter, the MTP head and a DFlash2
+    /// block of position slack, and for each planned tile. Lanes run the same `prefill_begin` /
+    /// `prefill_tile` of the one engine, so a lane count changes nothing here. And it holds
+    /// nothing a prompt does not launch.
     #[test]
-    fn offcard_tail_buckets_follow_prompt_lengths_even_with_drafter_slack() {
-        use crate::verified::q4_qsa_active_chunks as active;
-        for chunks in 1..=64 {
-            for nch in [chunks, chunks + 1] {
-                let (first, extra) = offcard_tail_buckets(chunks * KV_CHUNK, nch);
-                assert_eq!(first, 1);
-                let reachable = (1..=chunks)
-                    .map(|c| active(c * KV_CHUNK, KV_CHUNK, nch))
-                    .filter(|&n| n <= Q4_QSA_CHUNKED_MAX_CHUNKS);
-                assert_eq!(extra.unwrap_or(first), reachable.max().unwrap());
-                assert_ne!(extra, Some(first));
+    fn build_cache_keys_are_every_key_a_prompt_launches() {
+        let mtp = crate::core::qwen4::q4_mtp_slack_rows_checked(3).unwrap();
+        for (max_ctx, tile) in [
+            (KV_CHUNK, 2048u64),
+            (KV_CHUNK, 64),
+            (3 * KV_CHUNK, 512),
+            (5 * KV_CHUNK, 2048),
+            (12 * KV_CHUNK, 2048),
+        ] {
+            for slack in [0, mtp, 16] {
+                let nch = q4_kv_rows(max_ctx, slack) / KV_CHUNK;
+                let keys = q4_prefill_keys(max_ctx, tile, nch);
+                let mut launched = BTreeSet::new();
+                for n in 1..=max_ctx {
+                    let mut pos = 0u64;
+                    for t in decompose_prefill_tiles(n, tile).unwrap() {
+                        let k = q4_tile_key(pos, t, nch);
+                        assert!(keys.contains(&k), "ctx {max_ctx} tile {tile} slack {slack} n {n}: {k:?}");
+                        launched.insert(k);
+                        pos += t;
+                    }
+                }
+                assert_eq!(keys, launched, "ctx {max_ctx} tile {tile} slack {slack}");
             }
         }
-        assert_eq!(offcard_tail_buckets(KV_CHUNK, 2), (1, None));
-        assert_eq!(offcard_tail_buckets(2 * KV_CHUNK, 3), (1, Some(2)));
-        assert_eq!(offcard_tail_buckets(62 * KV_CHUNK, 63), (1, Some(4)));
+    }
+
+    /// What the build used to miss: the full tile and the narrow tiles in the buckets between
+    /// the first and the widest chunked one, and narrow tiles in each gathered bucket.
+    #[test]
+    fn build_cache_keys_reach_every_bucket_a_long_prompt_runs_in() {
+        let max_ctx = 64 * KV_CHUNK;
+        let nch = q4_kv_rows(max_ctx, 16) / KV_CHUNK;
+        assert_eq!(nch, 65);
+        let keys = q4_prefill_keys(max_ctx, 2048, nch);
+        for bkt in [1, 2, 4, 8, nch] {
+            assert!(keys.contains(&(2048, bkt)), "full tile C{bkt}");
+            assert!(keys.contains(&(1, bkt)), "T1 C{bkt}");
+        }
+        assert!(keys.iter().all(|&(t, b)| t <= 2048 && [1, 2, 4, 8, nch].contains(&b)));
     }
 
     /// What protects the gathered-QSA workspace of a long prompt: every tile past the chunked
@@ -6520,31 +6545,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn offcard_gathered_tail_buckets_are_every_long_prompt_bucket() {
-        use crate::verified::q4_qsa_active_chunks as active;
-        assert_eq!(offcard_gathered_tail_buckets(4 * KV_CHUNK, 4), Vec::<u64>::new());
-        assert_eq!(offcard_gathered_tail_buckets(4 * KV_CHUNK, 62), Vec::<u64>::new());
-        assert_eq!(offcard_gathered_tail_buckets(5 * KV_CHUNK, 62), vec![8]);
-        assert_eq!(offcard_gathered_tail_buckets(253_952, 62), vec![8, 62]);
-        assert_eq!(offcard_gathered_tail_buckets(524_288, 128), vec![8, 128]);
-        assert_eq!(offcard_gathered_tail_buckets(6 * KV_CHUNK, 6), vec![6]);
-        for chunks in 1..=70u64 {
-            for nch in [chunks, chunks + 1, chunks + 3] {
-                let got = offcard_gathered_tail_buckets(chunks * KV_CHUNK, nch);
-                for end in 1..=chunks * KV_CHUNK / 512 {
-                    let b = active(end * 512, KV_CHUNK, nch);
-                    assert_eq!(
-                        b > Q4_QSA_CHUNKED_MAX_CHUNKS,
-                        got.contains(&b),
-                        "chunks {chunks} nch {nch} end {end}: {b} vs {got:?}"
-                    );
-                }
-                assert!(got.iter().all(|&b| b > Q4_QSA_CHUNKED_MAX_CHUNKS && b <= nch));
-            }
-        }
-    }
-
     /// A one-chunk prompt with MTP has two chunks of positions. Its cache
     /// entries must match the graphs that `ensure_tile` builds on demand.
     #[test]
@@ -6552,8 +6552,10 @@ mod tests {
         let spec = spec_35b();
         let (max_ctx, lmax, nch) = (KV_CHUNK, 2 * KV_CHUNK, 2u64);
         let init = nch.min(Q4_QSA_CHUNKED_MAX_CHUNKS);
-        let (first, extra) = offcard_tail_buckets(max_ctx, nch);
-        assert_eq!((first, extra), (1, None));
+        let keys = q4_prefill_keys(max_ctx, Q4_MAX_PREFILL_TILE, nch);
+        let first = 1;
+        // every narrow tile of a one-chunk prompt runs in bucket 1 only
+        assert!(keys.iter().filter(|k| k.0 < Q4_MAX_PREFILL_TILE).all(|k| k.1 == first));
         let tile = |t: u64, qsa_nch: u64| {
             TileGraphs::build_mode(
                 &spec,
@@ -6585,8 +6587,7 @@ mod tests {
                     "T={t} end={end}"
                 );
             }
-            // what the build compiled before: the load's initial bucket, which no prompt of this
-            // context runs a narrower tile at
+            // the load's initial bucket, which no prompt of this context runs a narrower tile at
             assert_ne!(
                 built.qsa.recipe_name(),
                 tile(t, init).qsa.recipe_name(),

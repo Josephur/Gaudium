@@ -4538,7 +4538,7 @@ impl Gemma4Engine {
                     ttft_ms: t_prefill.elapsed().as_secs_f64() * 1000.0,
                 });
             }
-            let t = (prompt_ids.len() - pos).min(self.prefill_tile as usize) as u64;
+            let t = units::tile_rows((prompt_ids.len() - pos) as u64, self.prefill_tile);
             let end_pos = pos as u64 + t;
             let nch = recipes::tile_chunks(end_pos, self.max_chunks);
             last_tile = t;

@@ -10,7 +10,7 @@
 
 use std::collections::BTreeSet;
 
-use super::units::{plan_unit, split_tiles, Tile, VisLoad, VisRecipe};
+use super::units::{plan_unit, split_tiles, tile_rows, Tile, VisLoad, VisRecipe};
 use super::vision::graphs::build_embed_vis_graph;
 use super::vision::run::G4Vision;
 use super::*;
@@ -128,6 +128,19 @@ pub(in crate::engine) fn step_buckets(max_chunks: u64) -> Vec<u64> {
     v
 }
 
+/// Every `(tile rows, chunks)` a text prefill of a prompt of up to `max_prompt` rows runs, by
+/// the prefill's own tile picker (`tile_rows`, `tile_chunks`).
+pub(super) fn text_tile_keys(max_prompt: u64, tile: u64, max_chunks: u64) -> BTreeSet<(u64, u64)> {
+    crate::engine::prefill_shapes::every_prompt(
+        max_prompt,
+        crate::engine::prefill_shapes::Starts::Zero { cap: tile },
+        |pos, left| {
+            let t = tile_rows(left, tile);
+            (t, (t, tile_chunks(pos + t, max_chunks)))
+        },
+    )
+}
+
 /// What the decoder's prefill planning of a request needs to know.
 pub(super) struct PrefillShape<'a> {
     pub kinds: &'a [G4LayerKind],
@@ -241,6 +254,17 @@ pub(super) fn build_further(c: &BuildCtx, requests: &[BuildRequest]) -> Result<(
             sizes.extend(r.images.iter().map(|im| v.image_rows(im)));
         }
     }
+    // what is left to a first use: the last tile of a prompt that is not a whole number of
+    // tiles, at each chunk count, unless a request above runs it
+    let mut req_keys: BTreeSet<(u64, u64)> = BTreeSet::new();
+    for r in requests {
+        for tl in split_tiles(r.prompt.len() as u64, c.tile) {
+            req_keys.insert((tl.t, tile_chunks(tl.end(), c.max_chunks)));
+        }
+    }
+    let every = text_tile_keys(c.max_ctx, c.tile, c.max_chunks);
+    let (ready, later): (BTreeSet<_>, BTreeSet<_>) =
+        every.into_iter().partition(|k| k.0 == c.tile || req_keys.contains(k));
     let (mut hits, mut built, mut ws) = (0u64, 0u64, 0u64);
     let mut note = |r: &CompiledRecipe| {
         if r.from_cache {
@@ -312,6 +336,18 @@ pub(super) fn build_further(c: &BuildCtx, requests: &[BuildRequest]) -> Result<(
         mib(ws),
         mib(c.ws_bytes)
     );
+    crate::engine::prefill_shapes::report(
+        "gemma4 text",
+        c.max_ctx,
+        ready.len(),
+        &[(
+            later.len(),
+            format!(
+                "last tiles of 1..{} rows (a prompt's last rows run unpadded, one recipe set per width and chunk count; an image prompt's units likewise)",
+                c.tile
+            ),
+        )],
+    );
     if ws > c.ws_bytes {
         eprintln!(
             "[gaudium] build-cache: a further recipe needs a workspace of {ws} bytes, more than the {} bytes the load plans: a request that launches it is refused",
@@ -324,6 +360,24 @@ pub(super) fn build_further(c: &BuildCtx, requests: &[BuildRequest]) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The key set is every `(rows, chunks)` a text prefill runs: each prompt's tiles, for every
+    /// length up to the context.
+    #[test]
+    fn text_tile_keys_are_every_tile_a_prompt_runs() {
+        for (max_ctx, tile, max_chunks) in [(2 * G4_CHUNK, 256u64, 2u64), (3 * G4_CHUNK, 128, 3)] {
+            let keys = text_tile_keys(max_ctx, tile, max_chunks);
+            let mut run = BTreeSet::new();
+            for len in 1..=max_ctx {
+                for tl in split_tiles(len, tile) {
+                    let k = (tl.t, tile_chunks(tl.end(), max_chunks));
+                    assert!(keys.contains(&k), "len {len}: {k:?}");
+                    run.insert(k);
+                }
+            }
+            assert_eq!(keys, run);
+        }
+    }
 
     #[test]
     fn a_text_request_takes_its_tiles_and_its_last_tile_s_final_norm() {

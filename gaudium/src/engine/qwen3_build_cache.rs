@@ -128,6 +128,22 @@ pub fn build_cache(cfg: &Qwen3Config, spec_chunks: &[u64]) -> Result<(), String>
             }
         }
         moe_rt::RoutedPrefill::prepare(&spec, prefill_tile, &elf_hashes, &api, &cache, &driver_version, true)?;
+        {
+            // a prompt's last tile runs its own width: its recipes are left to their first use
+            let keys = q3_tile_keys(max_ctx, prefill_tile, max_chunks);
+            let later = keys.iter().filter(|k| k.0 < prefill_tile).count();
+            crate::engine::prefill_shapes::report(
+                "qwen3.5 moe",
+                max_ctx,
+                keys.len() - later,
+                &[(
+                    later,
+                    format!(
+                        "last tiles of 1..{prefill_tile} rows at each chunk count (a prompt's last rows run unpadded; embed, layer and routed-expert recipes per width)"
+                    ),
+                )],
+            );
+        }
         let samp_eager: Vec<u64> = if cfg.spec.is_none() && max_chunks <= 8 {
             (1..=max_chunks).collect()
         } else if max_chunks > 1 {
