@@ -4843,7 +4843,8 @@ impl Qwen3Engine {
         // `--tap-capture` write) then ends the request with nothing else begun
         ins_rt::begin_request(self, prompt_ids, params)?;
         let wprec = if self.spec.fp8_weights { "FP8" } else { "BF16" }; // [fp8 hook]
-        let method_label = if penalised {
+        let host_verified = self.specdec.as_ref().is_some_and(|sd| sd.verifies_host_picks());
+        let method_label = if penalised && !(host_verified && params.recipe_drafter(true)) {
             k0_method_label(wprec, params)
         } else if let Some(sd) = self.specdec.as_ref().filter(|sd| params.recipe_drafter(sd.available(params))) {
             sd.method_label(params.temperature).replace(
@@ -4984,10 +4985,17 @@ impl Qwen3Engine {
         prof_rt::begin_request(self);
         let mut gdn_parity: usize = 0;
         // A sampled request runs the sampled recipe families; its parameters go to the card now.
-        // (a penalised request picks its tokens on the host: the on-card sampler applies none)
+        // (a penalised request picks its tokens on the host: the on-card sampler applies none,
+        // except to the unmasked rows a speculative step accepts drafts on before the host's
+        // picks correct it, `SpecRuntime::verifies_host_picks`)
         let samp_on = params.temperature > 0.0
             && self.samp.is_some()
-            && crate::verified::pen_path_allowed(params.host_picked(), false);
+            && crate::verified::pen_path_allowed(
+                params.host_picked(),
+                self.specdec.as_ref().is_some_and(|sd| {
+                    sd.verifies_host_picks() && sd.handles_sampled() && params.recipe_drafter(sd.available(params))
+                }) && crate::circuit_breaker::fast_paths_kept(),
+            );
         if let Some(s) = self.samp.as_mut() {
             s.reset_checks();
         }
@@ -5624,8 +5632,12 @@ impl Qwen3Engine {
         )
             // a circuit breaker with nudges keeps its requests in the plain loop
             && crate::circuit_breaker::fast_paths_kept()
-            // the verify picks its tokens on the card, without the penalties
-            && crate::verified::pen_path_allowed(penalised, false)
+            // the verify picks its tokens on the card, without the penalties, unless its rows go
+            // to the host's per-position pick (`SpecRuntime::verifies_host_picks`)
+            && crate::verified::pen_path_allowed(
+                penalised,
+                self.specdec.as_ref().is_some_and(|sd| sd.verifies_host_picks()),
+            )
             // a path without a readout is never taken by a request that asks for logprobs
             && crate::verified::lp_path_keeps(
                 lp_rt::wanted(params),

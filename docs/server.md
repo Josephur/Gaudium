@@ -248,7 +248,14 @@ resumed run. Neither is a decode launch, so the final object omits `aseq` for a 
 A request is greedy when its temperature is 0 (or `top_k` 1). Every default method is token-identical to
 the engine's own non-speculative run (K = 0) with the same seed: greedy streams equal the greedy K = 0
 stream, sampled ones the sampled K = 0 stream of that seed. A penalised request (presence / frequency /
-repetition penalty or a logit bias) decodes at K = 0, its tokens picked on the host.
+repetition penalty or a logit bias) or a constrained one (structured output, strict tools) has its
+tokens picked on the host. On the Qwen3 / Qwen3.5 / Qwen3.8 engine served one request at a time with a
+DSpine or DFlash2 chain drafter (no draft tree, MTP, layer-skip or MME verify rows), it keeps the
+drafter: the verify runs one step at a time, the host reads each row the step emits, picks its token
+with the same per-position pick as K = 0 (penalties, `logit_bias` and the grammar's mask, then greedy
+or the position's sample), stops the step at the first draft that differs from its pick, and resumes
+the next step from its own token. The stream equals the request's K = 0 stream. `gaudium_method: "0"`
+still runs it at K = 0. Every other engine, and lanes, decode such requests at K = 0.
 
 ### 7.4 Method labels
 

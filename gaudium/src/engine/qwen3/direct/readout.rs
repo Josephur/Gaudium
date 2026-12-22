@@ -31,6 +31,21 @@ impl<'a> Readout<'a> {
             grammar: params.grammar.clone().map(Constraint::begin),
         }
     }
+    /// A reader that takes over a request's penalty ledger and grammar where another path left
+    /// them (the Qwen3 engine's prefill picked and committed the first token).
+    pub fn resume(
+        params: &'a GenParams,
+        vocab: u64,
+        history: PenaltyState,
+        grammar: Option<Constraint>,
+    ) -> Self {
+        Self {
+            params,
+            device: samp_rt::dev_params(params, vocab),
+            history,
+            grammar,
+        }
+    }
     pub fn needs_logits(&self) -> bool {
         let p = self.params;
         p.temperature > 0.0 || p.host_picked() || p.force_tokens.is_some() || p.logprobs.is_some()
