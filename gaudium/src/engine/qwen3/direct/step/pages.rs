@@ -202,10 +202,14 @@ pub(in super::super) fn cstat() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     opt_out(&ON, "GAUDIUM_DIRECT_CSTAT") && sram_scores() && sram_prob() && fp8_values()
 }
-/// Whether the 512-row jobs with these SRAM slots and retained values use
-/// the split pipeline with compact statistics.
-fn compact(sram: Option<Span>, values8: Option<Span>) -> bool {
-    cstat() && sram.is_some() && values8.is_some()
+/// Whether the 512-row jobs of `groups` groups with these SRAM slots and retained values use the
+/// split pipeline with compact statistics: only while its fold holds a weight for every page.
+// TODO(rusty-bends-overhaul): no compact fold is built for more pages than its VLM weights hold.
+fn compact(sram: Option<Span>, values8: Option<Span>, groups: u64) -> bool {
+    cstat()
+        && sram.is_some()
+        && values8.is_some()
+        && groups * N <= crate::engine::qwen3::DIRECT_COMPACT_PAGES
 }
 /// The queries of the attention workspace of a long layout with 512-row
 /// prompt tiles. Both paired tiles' sections use them in turn.
@@ -299,7 +303,7 @@ pub(in super::super) fn glue(
         }
         // Likewise the other tile's diagonal program read the staged page
         // before this tile's query work copies its own.
-        let diagonal = diagonal_pages() && compact(sram, values8);
+        let diagonal = diagonal_pages() && compact(sram, values8, groups);
         if diagonal {
             let v8 = staged.ok_or("diagonal pages need the retained FP8 values")?;
             let key = v.part(&name("kcache"), BANK * groups)?;
@@ -324,7 +328,7 @@ pub(in super::super) fn glue(
                 dir,
                 if diagonal {
                     "gaudium_attn_combine_dynct"
-                } else if compact(sram, values8) {
+                } else if compact(sram, values8, groups) {
                     "gaudium_attn_combine_dync"
                 } else {
                     "gaudium_attn_combine_dyn"
@@ -608,17 +612,19 @@ impl Scratch {
         } else {
             1
         };
-        let fold = Self::kernel(
-            lib,
-            dir,
-            "gaudium_attn_combine",
-            &[u32::try_from(chunks)?, build],
-            &[
-                self.values.subspan(0, chunks * (self.partial.bytes() / N))?,
-                self.sums.subspan(0, chunks * (self.stats.bytes() / N))?,
-                self.answer,
-            ],
-        )?;
+        let views = [
+            self.values.subspan(0, chunks * (self.partial.bytes() / N))?,
+            self.sums.subspan(0, chunks * (self.stats.bytes() / N))?,
+            self.answer,
+        ];
+        let n = u32::try_from(chunks)?;
+        let fold = if chunks > super::super::catalog::LISTED_FOLD {
+            // past the listed folds: the made fold of these pages (the plain builds only)
+            let p = super::super::catalog::fold(t, n, build)?.program;
+            Call::Kernel(lib.texts.load(p, dir)?, p.args(&views)?)
+        } else {
+            Self::kernel(lib, dir, "gaudium_attn_combine", &[n, build], &views)?
+        };
         Job::compute(format!("reduce T{t} C{chunks}"), vec![fold], lib)
     }
 }
@@ -782,7 +788,7 @@ impl Plan {
             let resident = matches!(t, 1 | 8 | 16 | 256 | 512);
             // Every job of a 512-row tile, its folds included, agrees on
             // the layout of the statistics.
-            x.compact = half && resident && shrinks(t) && compact(x.sram, values8);
+            x.compact = half && resident && shrinks(t) && compact(x.sram, values8, groups);
             if !resident {
                 jobs.insert(
                     Key::Group(t),
@@ -1121,6 +1127,18 @@ mod tests {
     }
     fn reach(pos: u32, t: u32) -> Result<u64> {
         super::reach(GRID, pos, t)
+    }
+    // The compact statistics hold a fold weight per page in VLM: no layout of more pages than
+    // they hold uses them, whatever the slots and values.
+    #[test]
+    fn no_compact_fold_past_its_pages() -> Result<()> {
+        let s = g2cf_exec::arena::Arena::sram(g2cf_exec::arena::SRAM_BYTES)?.backing();
+        let limit = crate::engine::qwen3::DIRECT_COMPACT_PAGES / N;
+        for groups in [1, limit, limit + 1, 61, 256] {
+            assert_eq!(compact(Some(s), Some(s), groups), cstat() && groups <= limit, "{groups}");
+            assert!(!compact(None, Some(s), groups) && !compact(Some(s), None, groups));
+        }
+        Ok(())
     }
     #[test]
     fn covers_every_page_boundary_without_overlap() -> Result<()> {

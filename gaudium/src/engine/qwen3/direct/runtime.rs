@@ -1054,10 +1054,10 @@ pub(super) fn run(
     // a worker parks what its parent planned and admitted (`park_told`)
     let park = park_plan(cfg, &load.model, &load.proposals, load.nic.is_some())?;
     let choices = command_profile(&load.model, &layout, cfg.prefix_slots != 0, load.vision.is_some(), tower.as_ref(), park.as_ref())?
-        .for_context(layout.long())?;
+        .for_context(layout.paged_groups())?;
     if park.is_some() {
         let bare = command_profile(&load.model, &layout, cfg.prefix_slots != 0, load.vision.is_some(), tower.as_ref(), None)?
-            .for_context(layout.long())?;
+            .for_context(layout.paged_groups())?;
         let [a, b] = [&bare, &choices].map(|c| c.last().map_or(0, |c| c.coverage.mask()));
         if a != b {
             eprintln!("[gaudium] Direct {source} prefix park: its copies leave command sets {:03x} where the load prepares {a:03x} without them", b);
@@ -2477,7 +2477,7 @@ pub(super) fn plans(
                 continue;
             }
             let p = command_profile(model, &layout, cfg.prefix_slots != 0, visual, tower.as_ref(), park)?;
-            choices.extend(p.for_context(layout.long())?.into_iter().map(|c| (visual, c)));
+            choices.extend(p.for_context(layout.paged_groups())?.into_iter().map(|c| (visual, c)));
         }
         choices
             .into_iter()

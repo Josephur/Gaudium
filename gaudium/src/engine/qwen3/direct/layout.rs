@@ -376,6 +376,14 @@ impl Layout {
     pub(super) fn long(&self) -> bool {
         self.pinned_kv != 0
     }
+    /// The 16,384-row groups of paged attention a long layout holds (none in a short one).
+    pub(super) fn paged_groups(&self) -> u64 {
+        if self.long() {
+            self.kv_rows() / super::step::pages::GROUP_ROWS
+        } else {
+            0
+        }
+    }
 
     /// The positions the programs reach: their RoPE tables, the drafter they plan and the K/V
     /// extent this layout reserves.

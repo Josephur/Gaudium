@@ -599,7 +599,7 @@ fn only_overlapping_full_width_text_prompts_pair() {
 // and no position at or past the context asked.
 #[test]
 fn any_page_multiple_runs_the_programs_of_its_size_limited_to_itself() -> Result<()> {
-    for n in [KV_CHUNK + 1, KV_CHUNK - 1, LONG + KV_CHUNK, 12_288 + 512, 0] {
+    for n in [KV_CHUNK + 1, KV_CHUNK - 1, LONG + 1, super::REACH + KV_CHUNK, 12_288 + 512, 0] {
         assert!(!supported_context(n), "{n}");
     }
     let (s, mut long) = model(false);
@@ -646,12 +646,13 @@ fn any_page_multiple_runs_the_programs_of_its_size_limited_to_itself() -> Result
 
 // Above the native positions the programs, their RoPE tables, the K/V caches and the paged
 // attention are planned for the context itself, any whole number of pages: the memory plan says
-// what it takes. A load is refused past the pages one fold of paged attention takes.
+// what it takes. Every whole page a signed 32-bit position addresses is served.
 #[test]
 fn a_context_past_the_native_positions_is_planned_for_itself() -> Result<()> {
-    assert_eq!(super::REACH, LONG);
+    assert_eq!(super::REACH, 2_147_479_552);
+    assert!(supported_context(super::REACH) && !supported_context(super::REACH + KV_CHUNK));
     for ctx in [LONG + KV_CHUNK, 524_288, 999_424] {
-        assert!(!supported_context(ctx) && whole_pages(ctx), "{ctx}");
+        assert!(supported_context(ctx) && whole_pages(ctx), "{ctx}");
         assert_eq!(program_context(ctx), ctx);
         for fp8 in [false, true] {
             let (s, mut d) = model(fp8);
@@ -729,7 +730,7 @@ fn every_staged_kernel_has_a_billed_window() -> Result<()> {
         let gs = graphs(&s, &d);
         let l = layout::Layout::plan(&gs, true)?;
         assert_eq!(l.long(), long);
-        let choice = *commands::Profile { fp8, prefix: true, images, encoder: None, park: 0 }.for_context(long)?.last().unwrap();
+        let choice = *commands::Profile { fp8, prefix: true, images, encoder: None, park: 0 }.for_context(l.paged_groups())?.last().unwrap();
         let coverage = choice.coverage;
         let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
         let scratch = Arena::hbm(slab.address() + l.bytes, step::chunk::storage(l.prompt_rows))?.backing();
@@ -824,18 +825,20 @@ fn every_staged_kernel_has_a_billed_window() -> Result<()> {
     Ok(())
 }
 
-// A context of fewer groups than 262,144 positions lowers its paged attention, and the fold of
-// each paired 512-row tile, for its own groups: each program meets an authenticated contract.
+// The paged attention of a context of any whole number of groups lowers for its own groups, and
+// so does the fold of each paired 512-row tile: below 262,144 positions, at it, and past the 64
+// pages of the compact statistics, where every page folds with the plain statistics and the made
+// folds. Each program meets an authenticated text's contract.
 #[test]
 #[ignore = "requires the pinned Direct DSpine objects in GAUDIUM_KERNELS, no card"]
-fn paged_attention_of_a_shorter_context_lowers() -> Result<()> {
+fn paged_attention_of_any_context_lowers() -> Result<()> {
     let dir = std::env::var("GAUDIUM_KERNELS")?;
     let dir: &std::path::Path = dir.as_ref();
-    for ctx in [36_864, 131_072, LONG] {
+    for ctx in [36_864, 131_072, LONG, LONG + 16 * KV_CHUNK, 999_424] {
         for fp8 in [true, false] {
             let (s, mut d) = model(fp8);
             plan_context(&mut d, ctx)?;
-            let l = layout::Layout::plan_ctx(&graphs(&s, &d), true, ctx)?;
+            let l = layout::Layout::plan_ctx(&graphs_at(&s, &d, program_context(ctx)), true, ctx)?;
             let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
             let mut lib = step::Library::new();
             let sram = Arena::sram(48 << 20)?.backing().subspan(14 << 20, step::pages::PROB_SRAM)?;
@@ -1040,9 +1043,10 @@ fn seed_admission_takes_one_fixed_width_and_no_drafter_option() {
     let mut cfg = seed_config(KV_CHUNK, &[7]);
     cfg.step.draft_fp8 = Some(true);
     assert!(engine::seed_shape(&cfg).is_err());
-    // (a context that is no whole number of pages, or past the long programs)
+    // (a context that is no whole number of pages, or past what 32-bit positions address)
     assert!(engine::seed_shape(&seed_config(8192 + 512, &[7])).is_err());
-    assert!(engine::seed_shape(&seed_config(LONG + KV_CHUNK, &[7])).is_err());
+    assert!(engine::seed_shape(&seed_config(super::REACH + KV_CHUNK, &[7])).is_err());
+    assert!(engine::seed_shape(&seed_config(LONG + KV_CHUNK, &[7])).is_ok());
     assert!(engine::seed_shape(&seed_config(8192, &[7])).is_ok());
     cfg = seed_config(KV_CHUNK, &[7]);
     cfg.lanes = 2;
@@ -1254,7 +1258,7 @@ fn seed_layouts_hold_the_target_alone_in_every_supported_shape() -> Result<()> {
                         encoder: None,
                         park: 0,
                     };
-                    for choice in profile.for_context(ctx == LONG)? {
+                    for choice in profile.for_context(if ctx == LONG { 16 } else { 0 })? {
                         for extra in [0, 1_918_976] {
                             let (config, ledger) = runtime::memory(&l, extra, choice.plan)?;
                             let (wide, _) = runtime::memory(&full, extra, choice.plan)?;
