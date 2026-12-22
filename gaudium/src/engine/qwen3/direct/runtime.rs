@@ -211,7 +211,7 @@ fn batched_stream(long: bool, width: u32, view: Attention) -> bool {
 
 // Two full 512-row FP8 prompt tiles run one layer apart. Both tiles use
 // the list-scheduled, row-split lowering.
-fn tall_pairs(long: bool, fp8: bool) -> bool {
+pub(super) fn tall_pairs(long: bool, fp8: bool) -> bool {
     long && fp8 && super::layout::pair512() && step::list_order() && step::row_split()
 }
 
@@ -2476,14 +2476,14 @@ pub(super) fn park_plan(
     }
     let (_, layout) = source.layout(model, cfg.max_ctx, cfg.prefix_slots != 0)?;
     if cfg.park_told.is_some() {
-        return super::reuse::park_for(cfg, &layout, 0);
+        return super::reuse::park_for(cfg, &layout, model.fp8_weights, 0);
     }
     let rest = plans(&crate::engine::EngineConfig { park: None, ..cfg.clone() }, model, source, profile, None)?
         .iter()
         .map(|r| r.total_bytes())
         .max()
         .unwrap_or(0);
-    super::reuse::park_for(cfg, &layout, rest)
+    super::reuse::park_for(cfg, &layout, model.fp8_weights, rest)
 }
 
 #[cfg(test)]

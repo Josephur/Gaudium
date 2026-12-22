@@ -154,17 +154,25 @@ A parked conversation is:
 
 - the rows of the 16 attention layers' K and V caches (32 caches of 2,048 bytes a row, 65,536
   bytes a token), in whole 16,384-row chunks of 32 MiB each;
-- the kept-position slot at its last kept position: the recurrent state of the 48 Gated
+- the state at its deepest kept position inside the slot's rows: the recurrent state of the 48 Gated
   DeltaNet layers in the bank a full pair of tiles wrote, the drafter's rings and its K/V
   blocks (374,472,704 bytes).
 
-The engine keeps one kept position and the exact end of the last prompt beside it (a parked
-prompt is restored into the kept position). A kept position is a 512-row boundary a full pair
-of 256-row tiles reached; with the drafter's 8,192-row window, a position is kept only where
-the drafter read every row of its window from this prompt.
+At 262,144 positions the engine keeps three positions of the last prompt (the table's anchor,
+at least 9 rows before the prompt's end, and one and three steps behind it) and its exact end:
+1,428.5 MiB in all. A next turn that rewrites a few rows below the last kept position (a chat
+client's generation tail, stripped thinking) still resumes one or three steps back. A step is
+512 rows, a full pair of 256-row tiles; with FP8 weights, whose prompt parts are two 512-row
+tiles, it is 1,024 rows, so that every kept position is the end of a part. With the drafter's
+8,192-row window a position is kept only where the drafter read every row of its window from
+this prompt. At 4,096 positions it keeps one position and the end (976 MiB).
+
+Parking copies one kept state with a parked prompt: the deepest kept position inside the rows
+the slot holds. A conversation that comes back after a side request resumes from there; one
+whose next turn rewrites rows below that position is read again.
 
 What `--prefix-park-gb` holds beside the live plan (BF16 with the vision tower: 77.2 GiB of
-95.06 GiB usable):
+95.06 GiB usable before this change, 77.76 GiB with three kept positions):
 
 | Asked | Slots |
 |---|---|
@@ -184,8 +192,8 @@ long conversation.
 
 The copies are eDMA programs prepared at load, four commands a chunk each way and six for the
 state. A BF16 load keeps every command set it prepares beside them. An FP8 load with two
-slots of 114,688 rows has fewer pages to spare (77 with text only): it trades a short decode
-command set for them, and the start log says so.
+slots of 114,688 rows has fewer pages to spare (75 with text only, 101 with images): it trades
+a short decode command set for them, and the start log says so.
 
 When the engine runs in a worker process, the parent plans the slots and tells the worker
 their count and rows over the worker protocol; a worker that cannot plan the same slots from

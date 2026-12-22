@@ -118,11 +118,13 @@ pub(super) struct Profile {
     pub park: usize,
 }
 
-/// Command pages billed for the prompt reuse copies at 4,096 and at 262,144 positions: the
-/// measured pages of the earlier copies, which kept three positions. The kept position and the
-/// exact end of both banks take fewer (`reuse::pages`: 52 and 40 with a drafter, 28 and 16 for
-/// a seed), so every load keeps the command sets it was measured with.
-pub(super) const PREFIX_PAGES: [usize; 2] = [126, 62];
+/// Command pages billed for the prompt reuse copies at 4,096 and at 262,144 positions.
+/// At 262,144: three kept positions and the exact end of both banks, what the copies take
+/// (`reuse::pages`, 64 with a drafter, 24 for a seed). At 4,096 the measured pages of the
+/// earlier copies; one kept position and the end take fewer (52, 28 for a seed), and the larger
+/// bill keeps the command sets that load was measured with.
+// TODO(rusty-bends-overhaul): the bill is never below the pages the prefix copies take.
+pub(super) const PREFIX_PAGES: [usize; 2] = [126, 64];
 
 /// Command pages of the encoder's programs with 4,096 and with 8,192 patch slots, without the
 /// weight copies of its layers. Its attention has a page set for every pair of row and key tiles.
@@ -363,10 +365,10 @@ mod tests {
             // the 128 MiB arena for some of the short-context views only.
             let (pages, mask) = match (p.fp8, p.prefix, p.images) {
                 (true, false, false) => (31884, 0x43),
-                (true, true, false) => (31842, 0x0b),
+                (true, true, false) => (31844, 0x0b),
                 (true, false, true) => (31872, 0x43),
-                (true, true, true) => (31816, 0x0b),
-                (false, prefix, _) => (31041 - if prefix { 0 } else { 62 }, 0x5f),
+                (true, true, true) => (31818, 0x0b),
+                (false, prefix, _) => (31043 - if prefix { 0 } else { 64 }, 0x5f),
             };
             let last = all.last().unwrap();
             assert_eq!(last.plan.footprint().command_pages, pages);

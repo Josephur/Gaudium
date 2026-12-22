@@ -608,6 +608,10 @@ fn full_context_preserves_draft_window_and_prefix() -> Result<()> {
         let l = layout::Layout::plan(&gs, true)?;
         assert_eq!(l.pinned_kv, 16 << 30);
         assert!(l.fields[reuse::BACKUP].bytes < 2 << 30);
+        // three kept positions and the exact end at 1,428.5 MiB: the layout of a 262,144-position
+        // load, 75.48 GiB (BF16) and 55.10 GiB (FP8), two kept states (714 MiB) more than with one
+        assert_eq!(l.fields[reuse::BACKUP].bytes, 1_497_901_056);
+        assert_eq!(l.bytes, if fp8 { 59_158_978_560 } else { 81_044_156_416 });
         assert_eq!(l.fields["L63_vcache"].bytes, 512 << 20);
         assert_eq!(l.fields["rope_c"].bytes, LONG * 128 * 4);
         assert_eq!(l.fields["D4_kcache"].bytes, RING * 2048);
