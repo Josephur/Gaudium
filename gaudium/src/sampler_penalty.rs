@@ -249,6 +249,49 @@ impl PenaltyState {
     pub fn count(&self, id: u32) -> u64 {
         self.counts.get(&id).copied().unwrap_or(0)
     }
+
+    /// The ledger holds exactly the generated tokens before sequence index `seq_pos`
+    /// (`pen_counts_match`, the check every pick makes first).
+    pub fn matches(&self, seq_pos: u32) -> bool {
+        verified::pen_counts_match(self.total, seq_pos as u64, self.prompt_len)
+    }
+}
+
+/// The ids whose logit [`apply`] may change: the generated ones (when a count penalty is set)
+/// and the mask's. Every other token keeps its raw logit.
+pub fn touched(p: &Penalties, st: &PenaltyState) -> Vec<u32> {
+    let mut ids: Vec<u32> = p.bias.entries().iter().map(|e| e.0).collect();
+    if p.counted() {
+        ids.extend(st.counts.keys().copied());
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// The logit [`apply`] gives token `id` whose raw BF16 logit is `bits`.
+pub fn adjusted(p: &Penalties, st: &PenaltyState, id: u32, bits: u16) -> u16 {
+    let count = if p.counted() { st.count(id) } else { 0 };
+    let bias = p.bias.get(id);
+    if count == 0 && bias.is_none() {
+        return bits;
+    }
+    p.adjust(bf16_to_f32(bits), count, bias)
+}
+
+/// [`adjusted`] never decreases when the raw logit grows (a repetition penalty above zero,
+/// finite penalties and biases), so the adjusted logit of a token whose raw logit is at most
+/// `x` is at most `adjusted(.., x)`.
+// TODO(rusty-bends-overhaul): with these settings `adjusted` is monotone non-decreasing in the raw logit for every id and ledger.
+pub fn monotone(p: &Penalties) -> bool {
+    p.repetition.is_finite()
+        && p.repetition > 0.0
+        && p.presence.is_finite()
+        && p.frequency.is_finite()
+        && p.bias.entries().iter().all(|e| match e.1 {
+            Bias::Add(b) => b.is_finite(),
+            Bias::Ban => true,
+        })
 }
 
 /// Applies `p` to one BF16 logits row in place (the row of the position whose ledger is `st`).
@@ -273,7 +316,7 @@ pub fn apply(p: &Penalties, st: &PenaltyState, logits: &mut [u16]) {
 }
 
 /// A BF16 value the sampler can not order: a NaN of either sign, or +inf.
-fn unorderable(b: u16) -> bool {
+pub fn unorderable(b: u16) -> bool {
     (b & 0x7F80) == 0x7F80 && b != BF16_NEG_INF
 }
 

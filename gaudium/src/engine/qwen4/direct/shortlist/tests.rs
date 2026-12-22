@@ -897,3 +897,277 @@ fn shortlist_release_images_match_the_pins_for_every_width() {
         obj.authenticate(width).unwrap();
     }
 }
+
+/// A host-picked request's pick from the shortlist against the whole row's pick
+/// (`sampler_penalty::pick_masked_at`, what `Picker::pick` runs): on random rows, ledgers,
+/// biases and grammar masks, greedy and sampled, a proof is always the whole row's token, and
+/// a whole-row pick that fails is never proven.
+#[test]
+fn an_adjusted_pick_is_the_whole_rows_pick_or_needs_the_row() {
+    use crate::grammar::constraint::Mask;
+    use crate::sampler_penalty::{pick_masked_at, PenaltyState};
+    let v = SHORTLIST_VOCAB;
+    let mut x = 0x5DEE_CE66_D1CE_4E5Bu64;
+    let mut rnd = |n: u64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x % n
+    };
+    let (mut proven, mut needed, mut trials, mut sampled) = (0, 0, 0, 0);
+    for trial in 0..96u64 {
+        let mut row = synthetic_row(v, trial);
+        // a band of values just under and over the 64th: ties and near-ties at the boundary
+        for _ in 0..rnd(120) {
+            let id = rnd(v as u64) as usize;
+            row[id] = f32_to_bf16_rne(1.5 + rnd(8) as f32 * 0.125);
+        }
+        let sl = extract_shortlist_cpu(&row, SHORTLIST_CH);
+        let listed: Vec<u32> = sl.ids[..sl.valid_count as usize].iter().map(|&i| i as u32).collect();
+        let pick_id = |rnd: &mut dyn FnMut(u64) -> u64| -> u32 {
+            if rnd(2) == 0 {
+                listed[rnd(listed.len() as u64) as usize]
+            } else {
+                rnd(v as u64) as u32
+            }
+        };
+        let mut bias = Vec::new();
+        for _ in 0..rnd(4) {
+            let id = pick_id(&mut rnd);
+            bias.push((id, match rnd(4) {
+                0 => Bias::Ban,
+                1 => Bias::Add(30.0),
+                _ => Bias::Add(rnd(9) as f32 - 4.0),
+            }));
+        }
+        let penalties = Penalties {
+            presence: [0.0, 0.8, -0.5][rnd(3) as usize],
+            frequency: [0.0, 0.3][rnd(2) as usize],
+            repetition: [1.0, 1.3, 0.8][rnd(3) as usize],
+            bias: TokenMask::new(bias),
+            ..Penalties::for_vocab(v as u64)
+        };
+        let prompt = 5;
+        let mut st = PenaltyState::begin(prompt);
+        let generated = rnd(6);
+        for _ in 0..generated {
+            st.commit(&penalties, pick_id(&mut rnd) as i32).unwrap_or(());
+        }
+        let seq = prompt as u32 + st.total() as u32;
+        let mask = match rnd(5) {
+            0 => None,
+            // a few ids, all in the shortlist: nothing outside it is admitted
+            1 => Some(Mask::of(v, (0..1 + rnd(6)).map(|_| listed[rnd(listed.len() as u64) as usize]))),
+            // a few ids anywhere
+            2 => Some(Mask::of(v, (0..1 + rnd(6)).map(|_| pick_id(&mut rnd)))),
+            // about half the vocabulary
+            3 => Some(Mask::of(v, (0..v as u32).filter(|i| (i.wrapping_mul(2_654_435_761) >> 7) & 1 == 0))),
+            _ => Some(Mask::of(v, (0..v as u32).filter(|i| !listed.contains(i) || i % 2 == 0))),
+        };
+        let params = GenParams {
+            temperature: [0.0, 0.0, 0.8, 1.0][rnd(4) as usize],
+            top_k: [1, 20, 64][rnd(3) as usize],
+            top_p: [1.0, 0.9][rnd(2) as usize],
+            min_p: [0.0, 0.05][rnd(2) as usize],
+            seed: trial,
+            penalties: penalties.clone(),
+            ..GenParams::default()
+        };
+        if !params.host_picked() {
+            continue;
+        }
+        trials += 1;
+        let dev = sample_settings(v as u64, &params);
+        let mut full = row.clone();
+        let want = pick_masked_at(&penalties, &st, &mut full, &dev, seq, seq - 1, mask.as_ref());
+        match pick_adjusted(&params, v, &sl, &st, mask.as_ref(), seq, seq - 1) {
+            Proof::Token(t) => {
+                assert_eq!(Ok(t), want, "trial {trial}");
+                proven += 1;
+                sampled += (params.temperature > 0.0) as u32;
+            }
+            Proof::NeedRow => needed += 1,
+            Proof::NonFinite => panic!("trial {trial}: a finite row"),
+        }
+    }
+    // both sides are exercised
+    eprintln!("proven {proven} ({sampled} sampled), needed {needed} of {trials}");
+    assert!(proven > trials / 3 && sampled > 0 && needed > 0, "proven {proven}, needed {needed} of {trials}");
+}
+
+/// The cases the shortlist decides and the ones it leaves to the row.
+#[test]
+fn an_adjusted_pick_proves_only_what_the_bound_allows() {
+    use crate::grammar::constraint::Mask;
+    use crate::sampler_penalty::PenaltyState;
+    let v = SHORTLIST_VOCAB;
+    // three peaks, then a tail at -8 (the list ends with its lowest ids: 100000 is unlisted)
+    let mut row = vec![f32_to_bf16_rne(-8.0); v];
+    row[11] = f32_to_bf16_rne(4.0);
+    row[22] = f32_to_bf16_rne(3.5);
+    row[33] = f32_to_bf16_rne(3.0);
+    let sl = extract_shortlist_cpu(&row, SHORTLIST_CH);
+    assert!(!sl.ids.contains(&100_000));
+    let st = |done: &[i32], p: &Penalties| {
+        let mut s = PenaltyState::begin(4);
+        for &t in done {
+            s.commit(p, t).unwrap();
+        }
+        s
+    };
+    let greedy = |penalties: Penalties| GenParams { temperature: 0.0, penalties, ..GenParams::default() };
+    // a presence penalty on the top token: the second is above everything outside
+    let p = greedy(Penalties { presence: 1.0, ..Penalties::for_vocab(v as u64) });
+    assert_eq!(pick_adjusted(&p, v, &sl, &st(&[11], &p.penalties), None, 5, 4), Proof::Token(22));
+    // a bias that lifts an unlisted token over the list: only the row knows its logit
+    let p = greedy(Penalties {
+        bias: TokenMask::new(vec![(100_000, Bias::Add(20.0))]),
+        ..Penalties::for_vocab(v as u64)
+    });
+    assert_eq!(pick_adjusted(&p, v, &sl, &st(&[], &p.penalties), None, 4, 3), Proof::NeedRow);
+    // the same bias on a token the grammar refuses: proven
+    let mask = Mask::of(v, [11, 22, 33, 7]);
+    assert_eq!(pick_adjusted(&p, v, &sl, &st(&[], &p.penalties), Some(&mask), 4, 3), Proof::Token(11));
+    // a grammar that admits only listed tokens proves its pick even below the tail
+    let p = greedy(Penalties { bias: TokenMask::new(vec![(33, Bias::Add(-20.0))]), ..Penalties::for_vocab(v as u64) });
+    let only = Mask::of(v, [33]);
+    assert_eq!(pick_adjusted(&p, v, &sl, &st(&[], &p.penalties), Some(&only), 4, 3), Proof::Token(33));
+    // ... but not when it admits an unlisted token too
+    let more = Mask::of(v, [33, 100_000]);
+    assert_eq!(pick_adjusted(&p, v, &sl, &st(&[], &p.penalties), Some(&more), 4, 3), Proof::NeedRow);
+    // a grammar that admits nothing, a ledger that does not match, a non-finite row
+    assert_eq!(pick_adjusted(&p, v, &sl, &st(&[], &p.penalties), Some(&Mask::of(v, [])), 4, 3), Proof::NeedRow);
+    assert_eq!(pick_adjusted(&p, v, &sl, &st(&[], &p.penalties), None, 9, 8), Proof::NeedRow);
+    let mut bad = sl.clone();
+    bad.nonfinite = true;
+    assert_eq!(pick_adjusted(&p, v, &bad, &st(&[], &p.penalties), None, 4, 3), Proof::NonFinite);
+    // eligibility: host-picked, no forced tokens, logprobs or checks, monotone penalties
+    let mut q = greedy(Penalties { presence: 1.0, ..Penalties::for_vocab(v as u64) });
+    assert!(eligible_adjusted(&q, v as u64) && proves(&q, v as u64) && !eligible(&q, v as u64));
+    q.penalties.repetition = 0.0;
+    assert!(!eligible_adjusted(&q, v as u64));
+    q.penalties.repetition = 1.0;
+    q.force_tokens = Some(vec![1]);
+    assert!(!eligible_adjusted(&q, v as u64));
+    q.force_tokens = None;
+    q.temperature = 0.7;
+    q.top_k = 0;
+    assert!(!eligible_adjusted(&q, v as u64));
+    q.top_k = 40;
+    assert!(eligible_adjusted(&q, v as u64));
+    assert!(!eligible_adjusted(&GenParams { temperature: 0.0, ..GenParams::default() }, v as u64));
+}
+
+/// Two host-picked requests whose rows alternate on one host (as lanes of one parent would
+/// pick them): each picks from the shortlist when it proves the pick and from the whole row
+/// otherwise, and each stream equals its own `K = 0` stream of whole rows. A request's ledger
+/// and grammar never see the other's tokens.
+#[test]
+fn interleaved_host_picked_requests_keep_their_own_k0_streams() {
+    use crate::engine::qwen4::pick::Picker;
+    use crate::grammar::vocab::{Kind, TokenTable};
+    const V: usize = 8192;
+    const END: i32 = 8000;
+    let row_of = |history: &[i32]| -> Vec<u16> {
+        let mut h: u64 = 0x9e37_79b9_7f4a_7c15;
+        for &t in history {
+            h = (h ^ t as u64).wrapping_mul(0x100_0000_01b3);
+        }
+        let mut next = || {
+            h ^= h << 13;
+            h ^= h >> 7;
+            h ^= h << 17;
+            h
+        };
+        let mut row: Vec<u16> = (0..V).map(|_| f32_to_bf16_rne(-12.0 + (next() % 1000) as f32 / 100.0)).collect();
+        let quiet = next() % 4 == 0;
+        for &b in b"{}\":,ab0123456789x" {
+            row[b as usize] = f32_to_bf16_rne(if quiet { -9.0 } else { (next() % 600) as f32 / 100.0 - 1.0 });
+        }
+        row[END as usize] = f32_to_bf16_rne(0.5);
+        row
+    };
+    let mut bytes: Vec<Vec<u8>> =
+        (0..V).map(|i| if i < 128 { vec![i as u8] } else { format!("~{i}").into_bytes() }).collect();
+    let mut kinds = vec![Kind::Text; V];
+    bytes[END as usize] = Vec::new();
+    kinds[END as usize] = Kind::End;
+    let table = std::sync::Arc::new(TokenTable::new(bytes, kinds));
+    let schema = crate::json::parse_json(
+        r#"{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"string","maxLength":3}},
+            "required":["a","b"]}"#,
+    )
+    .unwrap();
+    let g = crate::grammar::build::schema_doc(&schema).unwrap();
+    let start = g.start().unwrap();
+    let plan = crate::grammar::constraint::Plan::new(g, table, None, start, "t".into());
+    let a = GenParams {
+        temperature: 0.0,
+        grammar: Some(std::sync::Arc::new(plan)),
+        penalties: Penalties { presence: 0.7, ..Penalties::for_vocab(V as u64) },
+        ..GenParams::default()
+    };
+    let b = GenParams {
+        temperature: 0.9,
+        top_k: 20,
+        seed: 3,
+        penalties: Penalties {
+            frequency: 0.4,
+            bias: TokenMask::new(vec![(b'5' as u32, Bias::Add(3.0)), (b'{' as u32, Bias::Ban)]),
+            ..Penalties::for_vocab(V as u64)
+        },
+        ..GenParams::default()
+    };
+    let n = 24;
+    let k0 = |p: &GenParams, prompt: &[i32]| -> Vec<i32> {
+        let mut picker = Picker::begin(p, prompt.len());
+        let mut history = prompt.to_vec();
+        let mut out = Vec::new();
+        while out.len() < n && out.last() != Some(&END) {
+            let pos = (history.len() - 1) as u64;
+            let id = picker.pick(p, &mut row_of(&history), pos).unwrap();
+            out.push(id);
+            history.push(id);
+        }
+        out
+    };
+    let prompts = [vec![1, 2, 3], vec![4, 5, 6, 7, 8]];
+    let want = [k0(&a, &prompts[0]), k0(&b, &prompts[1])];
+    let params = [&a, &b];
+    let mut pickers = [Picker::begin(&a, 3), Picker::begin(&b, 5)];
+    let mut histories = prompts.clone();
+    let mut got = [Vec::new(), Vec::new()];
+    let mut proven = [0, 0];
+    for _ in 0..n {
+        for lane in 0..2 {
+            let p = params[lane];
+            if got[lane].len() == want[lane].len() {
+                continue;
+            }
+            let history = &mut histories[lane];
+            let mut row = row_of(history);
+            let pos = (history.len() - 1) as u32;
+            let sl = extract_shortlist_cpu(&row, 1);
+            let id = match pickers[lane]
+                .pick_proven(p, |counts, mask| {
+                    Ok(match pick_adjusted(p, V, &sl, counts, mask, pos + 1, pos) {
+                        Proof::Token(t) => Some(t),
+                        _ => None,
+                    })
+                })
+                .unwrap()
+            {
+                Some(t) => {
+                    proven[lane] += 1;
+                    t
+                }
+                None => pickers[lane].pick(p, &mut row, pos as u64).unwrap(),
+            };
+            got[lane].push(id);
+            history.push(id);
+        }
+    }
+    assert_eq!(got, want);
+    assert!(proven[0] > 0 && proven[1] > 0, "{proven:?}");
+    assert!(proven[0] < want[0].len() && proven[1] < want[1].len(), "{proven:?}");
+}

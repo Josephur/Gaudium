@@ -3097,11 +3097,14 @@ fn planned_q4_dflash_method_follows_the_alias_and_request() {
         (r#","temperature":0.7,"gaudium_method":"df-ap""#, "df-ap"),
         (r#","temperature":0"#, "df-ap"),
         (r#","temperature":0.7,"gaudium_method":"0""#, "0"),
-        (r#","temperature":0.7,"presence_penalty":0.5"#, "0"),
+        // penalties and grammars keep the drafter: the parent picks each verified row
+        (r#","temperature":0.7,"presence_penalty":0.5"#, "df-ap"),
         (
             r#","temperature":0.7,"response_format":{"type":"json_object"}"#,
-            "0",
+            "df-ap",
         ),
+        (r#","temperature":0,"response_format":{"type":"json_object"}"#, "df-ap"),
+        (r#","temperature":0.7,"presence_penalty":0.5,"gaudium_method":"0""#, "0"),
         (r#","temperature":0.7,"logprobs":true"#, "0"),
     ] {
         h.script("Hm.\n</think>\n\n{\"city\": \"Oslo\"}");
@@ -3115,8 +3118,7 @@ fn planned_q4_dflash_method_follows_the_alias_and_request() {
         assert_eq!(s(&request, &["method"]), expected, "{extra}");
         assert_eq!(s(&live, &["record", "method"]), expected, "{extra}");
     }
-    let (status, reply) =
-        h.chat(r#","temperature":0.7,"presence_penalty":0.5,"gaudium_method":"df-ap""#);
+    let (status, reply) = h.chat(r#","temperature":0.7,"logprobs":true,"gaudium_method":"df-ap""#);
     assert_eq!(status, 400, "{}", reply.dump());
 }
 

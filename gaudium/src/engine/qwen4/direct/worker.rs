@@ -496,7 +496,7 @@ impl Worker {
                     if pos as u64 >= p.max_new {
                         return Err(bad("Direct host pick beyond budget"));
                     }
-                    match w.compact_reply(p, prompt.len(), pos, &mut r)? {
+                    match w.compact_reply(p, prompt.len(), pos, &mut r, &mut picker)? {
                         CompactReply::Token(id) => picked = Some(id),
                         CompactReply::NeedRow(id) => pending_row = Some(id),
                         CompactReply::Rejected(reason) => rejection = Some(reason),

@@ -620,6 +620,11 @@ pub fn extract_shortlist_cpu(logits_bf16: &[u16], ch: usize) -> ShortlistRow {
 // TODO(rusty-bends-overhaul): Only requests whose entire support can be certified
 // from top-64 + tail_max without altering penalty/grammar/logprob ledgers are eligible.
 pub fn eligible(params: &GenParams, vocab: u64) -> bool {
+    !params.host_picked() && sampled_eligible(params, vocab)
+}
+
+/// The sampling settings (not the penalties or grammar) are in the proven subset.
+fn sampled_eligible(params: &GenParams, vocab: u64) -> bool {
     if vocab == 0
         || !params.temperature.is_finite()
         || params.temperature <= 0.0
@@ -627,7 +632,6 @@ pub fn eligible(params: &GenParams, vocab: u64) -> bool {
         || !(0.0..=1.0).contains(&params.top_p)
         || !params.min_p.is_finite()
         || !(0.0..=1.0).contains(&params.min_p)
-        || params.host_picked()
         || params.force_tokens.is_some()
         || params.logprobs.is_some()
         || params.sample_check
@@ -642,6 +646,25 @@ pub fn eligible(params: &GenParams, vocab: u64) -> bool {
     }
     let clamped_k = bounded_top_k(params.top_k, vocab);
     (1..=SHORTLIST_K as u64).contains(&clamped_k)
+}
+
+/// A host-picked request (penalties, `logit_bias`, a grammar) whose pick a shortlist may prove
+/// ([`pick_adjusted`]): greedy, or sampled in the [`eligible`] settings, with penalties whose
+/// adjustment never decreases as the raw logit grows.
+// TODO(rusty-bends-overhaul): a host-picked request is shortlist-eligible only without forced tokens, logprobs or a sample check, with monotone penalties, greedy or in the sampled subset.
+pub fn eligible_adjusted(params: &GenParams, vocab: u64) -> bool {
+    params.host_picked()
+        && params.force_tokens.is_none()
+        && params.logprobs.is_none()
+        && !params.sample_check
+        && vocab > 0
+        && crate::sampler_penalty::monotone(&params.penalties)
+        && (params.temperature == 0.0 || sampled_eligible(params, vocab))
+}
+
+/// The parent may ask the worker for shortlists of this request's rows.
+pub fn proves(params: &GenParams, vocab: u64) -> bool {
+    eligible(params, vocab) || eligible_adjusted(params, vocab)
 }
 
 /// Host reference sampler over a compact 64-entry BF16 shortlist.
@@ -661,47 +684,67 @@ pub fn sample_shortlist(
     if row.nonfinite {
         return ShortlistOutcome::NonFinite;
     }
-    if (dev.i[3] & F_GREEDY) != 0 {
-        return ShortlistOutcome::Fallback(FallbackReason::UnsupportedParams);
-    }
-    let top_k = dev.i[0];
-    if top_k <= 0 || top_k as usize > SHORTLIST_K {
-        return ShortlistOutcome::Fallback(FallbackReason::UnsupportedParams);
-    }
-    let inv_t = dev.f[0];
-    let delta_t = dev.f[1];
-    let top_p = dev.f[2];
-    let min_p_cut = dev.f[3];
-    if !inv_t.is_finite()
-        || inv_t <= 0.0
-        || !delta_t.is_finite()
-        || delta_t < 0.0
-        || (dev.i[3] & F_TOPP != 0 && !(top_p > 0.0 && top_p <= 1.0))
-        || (dev.i[3] & F_MINP != 0 && !(min_p_cut.is_finite() && min_p_cut <= 0.0))
-    {
+    if !dev_supported(dev) {
         return ShortlistOutcome::Fallback(FallbackReason::UnsupportedParams);
     }
     if row.validate(vocab).is_err() {
         return ShortlistOutcome::Fallback(FallbackReason::MalformedRow);
     }
     let n = row.valid_count as usize;
-    if n == 0 {
-        return ShortlistOutcome::Fallback(FallbackReason::EmptyOrUnderflowMax);
-    }
-
-    // Exact row maximum `m` (matches `sampler::row_support`, including `-0.0` vs `+0.0`).
-    let mut m = NEG;
-    for &bits in &row.bf16_bits[..n] {
-        m = m.max(bf16_to_f32(bits));
-    }
-    if !m.is_finite() || m <= NEG {
-        return ShortlistOutcome::Fallback(FallbackReason::EmptyOrUnderflowMax);
-    }
     let tail_max = if row.tail_max_key == NEG_KEY {
         f32::NEG_INFINITY
     } else {
         bf16_to_f32(row.tail_max_bits)
     };
+    sample_entries(&row.ids[..n], &row.bf16_bits[..n], tail_max, row.tail_max_bits, vocab, dev, seq_pos)
+}
+
+/// The device sampling settings are in the proven subset: sampled, `1 <= top_k <= 64`, finite.
+fn dev_supported(dev: &DevSampleParams) -> bool {
+    let top_k = dev.i[0];
+    let inv_t = dev.f[0];
+    let delta_t = dev.f[1];
+    let top_p = dev.f[2];
+    let min_p_cut = dev.f[3];
+    (dev.i[3] & F_GREEDY) == 0
+        && top_k > 0
+        && top_k as usize <= SHORTLIST_K
+        && inv_t.is_finite()
+        && inv_t > 0.0
+        && delta_t.is_finite()
+        && delta_t >= 0.0
+        && (dev.i[3] & F_TOPP == 0 || (top_p > 0.0 && top_p <= 1.0))
+        && (dev.i[3] & F_MINP == 0 || (min_p_cut.is_finite() && min_p_cut <= 0.0))
+}
+
+/// [`sample_shortlist`] after its checks: `ids` / `bits` hold every token of the row whose
+/// logit may be above `tail_max` (`tail_bits` its BF16), and each entry is either at least
+/// `tail_max` or (in [`pick_adjusted`]) counted only above it.
+// TODO(rusty-bends-overhaul): Never emit a token unless thr_A > tail_max strictly and every entry at or above thr_A is listed.
+fn sample_entries(
+    ids: &[i32],
+    bits: &[u16],
+    tail_max: f32,
+    tail_bits: u16,
+    vocab: usize,
+    dev: &DevSampleParams,
+    seq_pos: u32,
+) -> ShortlistOutcome {
+    let n = ids.len();
+    if n == 0 {
+        return ShortlistOutcome::Fallback(FallbackReason::EmptyOrUnderflowMax);
+    }
+    let inv_t = dev.f[0];
+    let min_p_cut = dev.f[3];
+
+    // Exact row maximum `m` (matches `sampler::row_support`, including `-0.0` vs `+0.0`).
+    let mut m = NEG;
+    for &b in bits {
+        m = m.max(bf16_to_f32(b));
+    }
+    if !m.is_finite() || m <= NEG {
+        return ShortlistOutcome::Fallback(FallbackReason::EmptyOrUnderflowMax);
+    }
 
     // Phase A (rounds 0..NIT): exact 16-ary threshold search for top_k.
     // TODO(rusty-bends-overhaul): unused threshold lanes must be strictly
@@ -709,8 +752,8 @@ pub fn sample_shortlist(
     // maximum by its block and token order, which the shortlist reorders.
     if m >= PINF
         || (m == 0.0
-            && row.bf16_bits[..n].contains(&0)
-            && (row.bf16_bits[..n].contains(&0x8000) || row.tail_max_bits == 0x8000))
+            && bits.contains(&0)
+            && (bits.contains(&0x8000) || tail_bits == 0x8000))
     {
         return ShortlistOutcome::Fallback(FallbackReason::AmbiguousMaximum);
     }
@@ -720,12 +763,7 @@ pub fn sample_shortlist(
     };
     for round in 0..NIT {
         st = search_step(round, st, dev, true, |tv, _| {
-            tv.map(|t| {
-                row.bf16_bits[..n]
-                    .iter()
-                    .filter(|&&bits| bf16_to_f32(bits) >= t)
-                    .count() as f32
-            })
+            tv.map(|t| bits.iter().filter(|&&b| bf16_to_f32(b) >= t).count() as f32)
         });
     }
     let k_a = st.lo;
@@ -739,9 +777,9 @@ pub fn sample_shortlist(
     // Sort by strictly ascending token ID to match `sampler::block_partial` and `sample_row`.
     let mut active = Vec::with_capacity(n);
     for i in 0..n {
-        let l = bf16_to_f32(row.bf16_bits[i]);
+        let l = bf16_to_f32(bits[i]);
         if l >= thr_a {
-            active.push((row.ids[i] as usize, l));
+            active.push((ids[i] as usize, l));
         }
     }
     active.sort_unstable_by_key(|&(v, _)| v);
@@ -827,6 +865,125 @@ pub fn pick_from_shortlist(
     let pos = u32::try_from(input_pos).map_err(|_| "Qwen4 sampler position overflow")?;
     let settings = sample_settings(vocab as u64, params);
     Ok(sample_shortlist(row, vocab, &settings, pos))
+}
+
+/// What the shortlist of a host-picked request's row proves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Proof {
+    /// The token the whole row's pick takes.
+    Token(i32),
+    /// Read the whole row: the shortlist can not decide it, or the whole row's pick fails and
+    /// must say why.
+    NeedRow,
+    /// The row holds a NaN or an infinity.
+    NonFinite,
+}
+
+/// The pick [`crate::sampler_penalty::pick_masked_at`] makes from the whole row (the request's
+/// penalties, `logit_bias` and grammar mask, then its sampler), proven from the row's
+/// shortlist. An adjustment never decreases as the raw logit grows
+/// ([`crate::sampler_penalty::monotone`]), so a token outside the shortlist (raw logit at most
+/// `tail_max`) is at most its adjustment of `tail_max`: `tail_max` itself unless the penalties
+/// or the bias touch it, and nothing when the mask admits no token outside the shortlist. A
+/// greedy pick is proven when the best admitted entry is above that bound; a sampled one when
+/// at least `top_k` admitted entries are above it (every support threshold the search tests at
+/// or below the bound then counts at least `top_k` on both rows; with no bound both rows hold
+/// the same admitted entries) and the support's threshold is above it, as in
+/// [`sample_shortlist`]. `seq_pos` is the output's sequence index (the ledger's),
+/// `noise_pos` the input row's (the draw's).
+// TODO(rusty-bends-overhaul): Token(t) only when the whole adjusted row's pick is t: no unlisted token reaches the bound, and every pick that fails on the whole row is NeedRow.
+#[allow(clippy::too_many_arguments)]
+pub fn pick_adjusted(
+    params: &GenParams,
+    vocab: usize,
+    row: &ShortlistRow,
+    counts: &crate::sampler_penalty::PenaltyState,
+    mask: Option<&crate::grammar::constraint::Mask>,
+    seq_pos: u32,
+    noise_pos: u32,
+) -> Proof {
+    use crate::sampler_penalty::{adjusted, touched, unorderable, BF16_NEG_INF};
+    if row.nonfinite {
+        return Proof::NonFinite;
+    }
+    if !eligible_adjusted(params, vocab as u64)
+        || row.validate(vocab).is_err()
+        || !counts.matches(seq_pos)
+        || mask.is_some_and(|m| m.count() == 0)
+    {
+        return Proof::NeedRow;
+    }
+    let p = &params.penalties;
+    let n = row.valid_count as usize;
+    let ids = &row.ids[..n];
+    let admitted = |id: u32| mask.is_none_or(|m| m.has(id));
+    // the entries after the penalties and the mask
+    let mut bits = Vec::with_capacity(n);
+    for (&id, &raw) in ids.iter().zip(&row.bf16_bits[..n]) {
+        let b = if admitted(id as u32) { adjusted(p, counts, id as u32, raw) } else { BF16_NEG_INF };
+        if unorderable(b) {
+            return Proof::NeedRow;
+        }
+        bits.push(b);
+    }
+    // a bound on every other admitted token after the penalties
+    let listed = ids.iter().filter(|&&id| admitted(id as u32)).count() as u64;
+    let others = row.tail_max_key != NEG_KEY && mask.is_none_or(|m| m.count() > listed);
+    let (mut bound, mut bound_bits) = (f32::NEG_INFINITY, BF16_NEG_INF);
+    if others {
+        let tail = row.tail_max_bits;
+        (bound, bound_bits) = (bf16_to_f32(tail), tail);
+        for id in touched(p, counts) {
+            if id as usize >= vocab || ids.contains(&(id as i32)) || !admitted(id) {
+                continue;
+            }
+            let b = adjusted(p, counts, id, tail);
+            if unorderable(b) {
+                return Proof::NeedRow;
+            }
+            if bf16_to_f32(b) > bound {
+                (bound, bound_bits) = (bf16_to_f32(b), b);
+            }
+        }
+    }
+    let emit = crate::verified::pen_emit_vocab(vocab as u64, p.vocab);
+    let token = if params.temperature == 0.0 {
+        // the lowest id of the largest admitted entry, above every other token
+        let mut best: Option<(i32, f32)> = None;
+        for (&id, &b) in ids.iter().zip(&bits) {
+            if b == BF16_NEG_INF {
+                continue;
+            }
+            let v = bf16_to_f32(b);
+            if best.is_none_or(|(bid, bv)| v > bv || (v == bv && id < bid)) {
+                best = Some((id, v));
+            }
+        }
+        match best {
+            Some((id, v)) if v > bound => id,
+            _ => return Proof::NeedRow,
+        }
+    } else {
+        // (with no bound every other token is refused: both rows count the same entries)
+        let k = bounded_top_k(params.top_k, vocab as u64);
+        if others && (bits.iter().filter(|&&b| bf16_to_f32(b) > bound).count() as u64) < k {
+            return Proof::NeedRow;
+        }
+        let dev = sample_settings(vocab as u64, params);
+        if !dev_supported(&dev) {
+            return Proof::NeedRow;
+        }
+        match sample_entries(ids, &bits, bound, bound_bits, vocab, &dev, noise_pos) {
+            ShortlistOutcome::Exact(r) => r.token as i32,
+            ShortlistOutcome::NonFinite => return Proof::NonFinite,
+            ShortlistOutcome::Fallback(_) => return Proof::NeedRow,
+        }
+    };
+    let entry = ids.iter().position(|&id| id == token).map(|i| bits[i]);
+    if token < 0 || token as u64 >= emit || entry.is_none_or(|b| b == BF16_NEG_INF) {
+        return Proof::NeedRow;
+    }
+    Proof::Token(token)
 }
 
 // Pinned TPC ABI and HBM layout

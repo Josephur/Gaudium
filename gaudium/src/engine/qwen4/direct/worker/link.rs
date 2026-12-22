@@ -251,13 +251,44 @@ impl Link {
         prompt_len: usize,
         index: usize,
         report: &mut super::GenReport,
+        picker: &mut super::Picker,
     ) -> io::Result<CompactReply> {
-        use super::super::shortlist::{pick_from_shortlist, ShortlistOutcome};
+        use super::super::shortlist::{pick_adjusted, pick_from_shortlist, Proof, ShortlistOutcome};
         let greedy = self.id()?;
         let row = self.recv_shortlist()?;
         let pos = prompt_len.checked_add(index).and_then(|x| x.checked_sub(1))
             .ok_or_else(|| bad("invalid Direct shortlist position"))?;
-        match pick_from_shortlist(p, VOCAB, &row, pos as u64) {
+        let outcome = if p.host_picked() {
+            // the request's own picker: penalties, bias and grammar, committed only on a proof
+            let input = u32::try_from(pos).map_err(|_| bad("invalid Direct shortlist position"))?;
+            let mut nonfinite = false;
+            let proven = picker.pick_proven(p, |counts, mask| {
+                Ok(match pick_adjusted(p, VOCAB, &row, counts, mask, input + 1, input) {
+                    Proof::Token(id) => Some(id),
+                    Proof::NeedRow => None,
+                    Proof::NonFinite => {
+                        nonfinite = true;
+                        None
+                    }
+                })
+            });
+            match proven {
+                _ if nonfinite => Ok(ShortlistOutcome::NonFinite),
+                Ok(Some(id)) => {
+                    let id = super::record_pick(p, VOCAB as u64, index, id, None, &mut report.forks, false);
+                    report.shortlist_rows += 1;
+                    self.tag(TOKEN)?;
+                    self.send(id as u64)?;
+                    self.flush()?;
+                    return Ok(CompactReply::Token(id));
+                }
+                Ok(None) => Ok(ShortlistOutcome::Fallback(super::super::shortlist::FallbackReason::UnsupportedParams)),
+                Err(reason) => Err(reason),
+            }
+        } else {
+            pick_from_shortlist(p, VOCAB, &row, pos as u64)
+        };
+        match outcome {
             Ok(ShortlistOutcome::Exact(draw)) => {
                 let id = super::record_pick(p, VOCAB as u64, index, draw.token as i32,
                                             None, &mut report.forks, false);
@@ -404,7 +435,8 @@ mod shortlist_protocol {
         worker.shortlist(0, &short).unwrap();
         assert_eq!(parent.code().unwrap(), SHORTLIST);
         let p = crate::engine::GenParams { temperature: 0.7, top_k: 32, ..Default::default() };
-        assert!(parent.compact_reply(&p, 1, 0, &mut Default::default()).is_err());
+        let mut picker = crate::engine::qwen4::pick::Picker::begin(&p, 1);
+        assert!(parent.compact_reply(&p, 1, 0, &mut Default::default(), &mut picker).is_err());
         let (mut parent, mut worker) = pair();
         let sender = std::thread::spawn(move || worker.row(0, &logits));
         assert_eq!(parent.code().unwrap(), ROW);

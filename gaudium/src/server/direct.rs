@@ -48,11 +48,13 @@ impl Comparison {
         self.dspine_worker(id) || self.dflash_worker(id)
     }
 
-    // Both DSpine owners compare each proposal with the actual target pick,
-    // including a grammar or penalty applied on the host. The DFlash2
-    // worker serves those requests from the target alone.
+    // The DSpine owners and the Qwen4 DFlash2 owners (in process, or a worker whose parent
+    // picks) compare each proposal with the actual target pick, including a grammar or
+    // penalty applied on the host.
     pub(super) fn verifies_host_picks(&self, id: &str) -> bool {
-        matches!(self, Self::DSpine { .. }) || self.dspine_worker(id)
+        matches!(self, Self::DSpine { .. } | Self::Direct(_))
+            || self.dspine_worker(id)
+            || self.dflash_worker(id)
     }
 
     pub(super) fn direct_alias(&self, id: &str) -> bool {
@@ -352,7 +354,7 @@ mod tests {
             assert!(!routed.dflash_worker(id));
         }
         assert!(routed.preview_worker("dflash"));
-        assert!(!routed.verifies_host_picks("dflash"));
+        assert!(routed.verifies_host_picks("dflash"));
         assert!(!routed.preview_worker("token"));
         assert!(!routed.preview_worker("wave"));
         assert!(!routed.verifies_host_picks("token"));
