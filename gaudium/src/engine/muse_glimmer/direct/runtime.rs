@@ -2718,7 +2718,20 @@ fn prepare_prefill_pair_dags(
 /// Zero all K/V cache spans once at startup using an 8 MiB zero tile in SRAM via stock eDMA
 /// so masked future positions in any page never hold stale NaN/Inf patterns (`0.0 * NaN`).
 fn zero_kv_cache(session: &mut DagSession, sram: ResidentBuffer, layout: &ModelLayout) -> Result<()> {
-    const TILE: u64 = 8 << 20;
+    zero_spans(session, sram, layout.layers.iter().flat_map(|ls| [ls.k_cache, ls.v_cache]))
+}
+
+/// SRAM bytes [`zero_spans`] uses for its zero tile.
+pub(super) const ZERO_TILE: u64 = 8 << 20;
+
+/// Zero `spans` with stock eDMA copies of a zero tile written at the start of `sram`
+/// (which must hold [`ZERO_TILE`] bytes; they are free again afterwards).
+pub(super) fn zero_spans(
+    session: &mut DagSession,
+    sram: ResidentBuffer,
+    spans: impl IntoIterator<Item = Span>,
+) -> Result<()> {
+    const TILE: u64 = ZERO_TILE;
     let zero_tile = sram.span().subspan(0, TILE)?;
     session.upload_range(sram, 0, &vec![0u8; TILE as usize])?;
     let mut pending: Vec<Node> = Vec::with_capacity(64);
@@ -2732,20 +2745,18 @@ fn zero_kv_cache(session: &mut DagSession, sram: ResidentBuffer, layout: &ModelL
         session.release(dag)?;
         Ok(())
     };
-    for ls in &layout.layers {
-        for span in [ls.k_cache, ls.v_cache] {
-            let mut off = 0u64;
-            while off < span.bytes() {
-                let len = TILE.min(span.bytes() - off);
-                let dst = span.subspan(off, len)?;
-                let src = zero_tile.subspan(0, len)?;
-                let tx = EdmaTransfer::linear(src, dst, u32::try_from(len)?, Element::Bf16)?;
-                pending.push(Node { op: Operation::Edma(tx), after: vec![] });
-                if pending.len() >= 64 {
-                    flush(session, &mut pending)?;
-                }
-                off += len;
+    for span in spans {
+        let mut off = 0u64;
+        while off < span.bytes() {
+            let len = TILE.min(span.bytes() - off);
+            let dst = span.subspan(off, len)?;
+            let src = zero_tile.subspan(0, len)?;
+            let tx = EdmaTransfer::linear(src, dst, u32::try_from(len)?, Element::Bf16)?;
+            pending.push(Node { op: Operation::Edma(tx), after: vec![] });
+            if pending.len() >= 64 {
+                flush(session, &mut pending)?;
             }
+            off += len;
         }
     }
     flush(session, &mut pending)?;
