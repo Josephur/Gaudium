@@ -31,6 +31,8 @@ pub const MAX_DFA_STATES: usize = 4096;
 pub const MAX_REPEAT: u32 = 1000;
 /// Non-ASCII characters one class range may list.
 pub const MAX_CLASS_CHARS: u32 = 256;
+/// Groups inside each other: the parser and the construction follow them by recursion.
+pub const MAX_GROUP_DEPTH: usize = 64;
 /// Work units (NFA edges and states visited) of one DFA construction.
 pub const MAX_BUILD_WORK: u64 = 200_000_000;
 
@@ -149,6 +151,7 @@ struct Parser<'a> {
     s: Vec<char>,
     i: usize,
     src: &'a str,
+    depth: usize,
 }
 
 impl Parser<'_> {
@@ -308,7 +311,12 @@ impl Parser<'_> {
                         _ => return Err(self.err("lookahead and lookbehind are not supported")),
                     }
                 }
+                self.depth += 1;
+                if self.depth > MAX_GROUP_DEPTH {
+                    return Err(self.err(&format!("nests groups more than {MAX_GROUP_DEPTH} deep")));
+                }
                 let inner = self.alt()?;
+                self.depth -= 1;
                 if self.bump() != Some(')') {
                     return Err(self.err("a group is not closed"));
                 }
@@ -433,7 +441,7 @@ fn parse(src: &str) -> Result<Re, String> {
     if src.len() > MAX_PATTERN_BYTES {
         return Err(format!("is longer than {MAX_PATTERN_BYTES} bytes"));
     }
-    let mut p = Parser { s: src.chars().collect(), i: 0, src };
+    let mut p = Parser { s: src.chars().collect(), i: 0, src, depth: 0 };
     let re = p.top()?;
     if p.i < p.s.len() {
         return Err(p.err("unbalanced ')'"));

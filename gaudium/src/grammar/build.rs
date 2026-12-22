@@ -715,9 +715,10 @@ impl Builder {
                 return Err(kw_err(path, lit, "has no value of the schema's type"));
             }
             // the keywords beside the literals are checked on each of them
+            let mut dfas = merge::Dfas::new();
             let mut fit = Vec::with_capacity(typed.len());
             for v in typed {
-                if merge::literal_fits(path, lit, v, schema)? {
+                if merge::literal_fits(path, lit, v, schema, &mut dfas)? {
                     fit.push(v.dump());
                 }
             }
@@ -1242,9 +1243,10 @@ impl Builder {
             .or_else(|| s.get("enum").and_then(JsonValue::as_array).map(<[JsonValue]>::to_vec));
         if let Some(values) = values {
             let lit = if s.get("const").is_some() { "const" } else { "enum" };
+            let mut dfas = merge::Dfas::new();
             let mut fit = Vec::with_capacity(values.len());
             for v in &values {
-                if merge::literal_fits(path, lit, v, s)? {
+                if merge::literal_fits(path, lit, v, s, &mut dfas)? {
                     fit.push(v);
                 }
             }

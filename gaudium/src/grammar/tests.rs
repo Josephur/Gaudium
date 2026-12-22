@@ -1477,3 +1477,36 @@ fn huge_upper_bounds_are_no_bound() {
         assert!(build::schema_doc(&schema(s)).is_err(), "{s}");
     }
 }
+
+/// Schemas built to cost far more than their size are refused quickly, not followed.
+#[test]
+fn schemas_that_cost_more_than_their_size_are_refused() {
+    // each level names the next one twice: 2^30 visits of schemas that hold nothing
+    let mut defs: Vec<String> = (0..30)
+        .map(|i| format!(r##""d{i}":{{"allOf":[{{"$ref":"#/$defs/d{0}"}},{{"$ref":"#/$defs/d{0}"}}]}}"##, i + 1))
+        .collect();
+    defs.push(r#""d30":{}"#.into());
+    for d in 0..30 {
+        // the depth cap or the budget ends it, whichever level it starts from
+        let s = schema(&format!(r##"{{"$defs":{{{}}},"allOf":[{{"$ref":"#/$defs/d{d}"}},{{"type":"null"}}]}}"##, defs.join(",")));
+        let made = build::schema_doc(&s);
+        assert!(made.is_err() || d > 8, "d{d}");
+    }
+    // groups inside each other, past the cap by far: an answer, not a stack overflow
+    let deep = "(".repeat(2000) + &")".repeat(2000);
+    let e = build::schema_doc(&schema(&format!(r#"{{"type":"string","pattern":"{deep}"}}"#))).unwrap_err();
+    assert!(e.contains("nests groups"), "{e}");
+    let fine = "(".repeat(60) + "a" + &")".repeat(60);
+    assert!(build::schema_doc(&schema(&format!(r#"{{"type":"string","pattern":"^{fine}$"}}"#))).is_ok());
+}
+
+/// A schema's pattern is compiled once for all of its literals.
+#[test]
+fn many_literals_beside_a_pattern_compile_it_once() {
+    let list: Vec<String> = (0..2000).map(|i| format!("\"k{i}\"")).collect();
+    let s = schema(&format!(r#"{{"enum":[{}],"pattern":"^k(a|[0-9]){{1,300}}$","maxLength":2}}"#, list.join(",")));
+    let t = std::time::Instant::now();
+    let g = build::schema_doc(&s).unwrap();
+    assert!(accepts(&g, "\"k7\"") && refuses(&g, "\"k77\""));
+    assert!(t.elapsed().as_secs() < 20, "{:?}", t.elapsed());
+}

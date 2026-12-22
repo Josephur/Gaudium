@@ -18,6 +18,7 @@ use super::build::{kw_err, type_of_value, ANNOTATIONS};
 use super::range::{scaled, step_digits, Range};
 use super::{regex, MAX_ALIVE};
 use crate::json::{parse_json, JsonValue};
+use std::collections::HashMap;
 
 type Obj = Vec<(String, JsonValue)>;
 
@@ -25,6 +26,12 @@ type Obj = Vec<(String, JsonValue)>;
 pub const MAX_EXPAND_DEPTH: u32 = 32;
 /// Comparisons one `oneOf` disjointness check may make before it gives up (and refuses).
 const MAX_DISJOINT_STEPS: u32 = 100_000;
+
+/// Compile bytes charged for each schema an expansion visits.
+const VISIT_WEIGHT: u64 = 64;
+/// Disjointness steps one check of literals against a `pattern` or `format` counts as (it
+/// compiles the pattern).
+const PATTERN_STEPS: u32 = 10_000;
 
 const COMBINATORS: [&str; 4] = ["allOf", "anyOf", "oneOf", "$ref"];
 
@@ -99,6 +106,11 @@ impl Expand<'_> {
             return Err(format!(
                 "response schema: combines schemas (allOf, anyOf, oneOf, $ref) more than {MAX_EXPAND_DEPTH} deep at {path}"
             ));
+        }
+        // every schema visited is paid for, an empty one too: `$ref`s can name the same schema
+        // twice at each level
+        if !(self.charge)(VISIT_WEIGHT) {
+            return Err((self.budget_err)());
         }
         let mut parts: Vec<Vec<Conj>> = Vec::new();
         let rest: Obj = o.iter().filter(|(k, _)| !COMBINATORS.contains(&k.as_str())).cloned().collect();
@@ -611,10 +623,18 @@ fn disjoint(root: &JsonValue, a: &JsonValue, b: &JsonValue, steps: &mut u32, dep
         }
     }
     let lits = |s: &JsonValue| s.as_object().and_then(|o| literal_list(&o.to_vec()));
-    match (lits(a), lits(b)) {
+    let (la, lb) = (lits(a), lits(b));
+    if la.is_some() != lb.is_some() && [a, b].iter().any(|s| s.get("pattern").or(s.get("format")).is_some()) {
+        *steps = steps.saturating_add(PATTERN_STEPS);
+        if *steps > MAX_DISJOINT_STEPS {
+            return false;
+        }
+    }
+    let mut dfas = Dfas::new();
+    match (la, lb) {
         (Some(la), Some(lb)) => return !la.iter().any(|v| lb.iter().any(|w| json_eq(v, w))),
-        (Some(l), None) => return l.iter().all(|v| !may_hold(v, b)),
-        (None, Some(l)) => return l.iter().all(|v| !may_hold(v, a)),
+        (Some(l), None) => return l.iter().all(|v| !may_hold(v, b, &mut dfas)),
+        (None, Some(l)) => return l.iter().all(|v| !may_hold(v, a, &mut dfas)),
         (None, None) => {}
     }
     let common = mask(a) & mask(b);
@@ -632,13 +652,13 @@ fn disjoint(root: &JsonValue, a: &JsonValue, b: &JsonValue, steps: &mut u32, dep
 }
 
 /// `v` might meet `s` (only its own type and scalar keywords are looked at).
-fn may_hold(v: &JsonValue, s: &JsonValue) -> bool {
+fn may_hold(v: &JsonValue, s: &JsonValue, dfas: &mut Dfas) -> bool {
     if let Some(types) = type_list(s.get("type")) {
         if !types.iter().any(|t| type_of_value(t, v)) {
             return false;
         }
     }
-    !matches!(literal_fits("#", "enum", v, s), Ok(false))
+    !matches!(literal_fits("#", "enum", v, s, dfas), Ok(false))
 }
 
 /// The two length ranges do not overlap.
@@ -689,11 +709,24 @@ fn objects_disjoint(root: &JsonValue, a: &JsonValue, b: &JsonValue, steps: &mut 
     })
 }
 
+/// The compiled `pattern` and `format` of one schema, kept over its literals (each keyword is
+/// compiled once, however many literals stand beside it).
+pub type Dfas = HashMap<&'static str, regex::Dfa>;
+
+/// `t` matches every pattern of `ps`, the patterns of the keyword `kw` of one schema.
+fn matches(path: &str, kw: &'static str, ps: &[&str], t: &str, dfas: &mut Dfas) -> Result<bool, String> {
+    if !dfas.contains_key(kw) {
+        let d = regex::compile(ps, 0, u32::MAX, &[]).map_err(|(_, why)| kw_err(path, kw, &why))?;
+        dfas.insert(kw, d);
+    }
+    Ok(dfas.get(kw).is_some_and(|d| d.matches(t.as_bytes())))
+}
+
 /// Whether the literal `v` meets the keywords of `s` beside its `enum` / `const` (`lit`).
-/// `Err`: a keyword this check can not judge on `v` (the schema is refused rather than the
+/// `dfas` belongs to `s`. `Err`: a keyword this check can not judge on `v` (the schema is refused rather than the
 /// keyword left unenforced), or a malformed one.
 // TODO(rusty-bends-overhaul): a literal is kept only when every keyword beside it is checked to hold.
-pub fn literal_fits(path: &str, lit: &str, v: &JsonValue, s: &JsonValue) -> Result<bool, String> {
+pub fn literal_fits(path: &str, lit: &str, v: &JsonValue, s: &JsonValue, dfas: &mut Dfas) -> Result<bool, String> {
     let Some(o) = s.as_object() else {
         return Ok(true);
     };
@@ -718,14 +751,10 @@ pub fn literal_fits(path: &str, lit: &str, v: &JsonValue, s: &JsonValue) -> Resu
                 for p in &list {
                     ps.push(p.as_str().ok_or_else(|| kw_err(path, "pattern", "must be a string"))?);
                 }
-                let d = regex::compile(&ps, 0, u32::MAX, &[]).map_err(|(_, why)| kw_err(path, "pattern", &why))?;
-                d.matches(t.as_bytes())
+                matches(path, "pattern", &ps, t, dfas)?
             }
             ("format", JsonValue::Str(t)) => match kv.as_str().and_then(regex::format_pattern) {
-                Some(p) => {
-                    let d = regex::compile(&[p], 0, u32::MAX, &[]).map_err(|(_, why)| kw_err(path, "format", &why))?;
-                    d.matches(t.as_bytes())
-                }
+                Some(p) => matches(path, "format", &[p], t, dfas)?,
                 None => return Err(beside(k)),
             },
             ("minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" | "multipleOf", JsonValue::Int(_) | JsonValue::Float(_)) => {
