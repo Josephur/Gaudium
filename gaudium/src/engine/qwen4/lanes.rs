@@ -19,9 +19,9 @@ use std::time::Instant;
 
 use crate::core::budget::SequenceBudget;
 use crate::core::lanes::{
-    batch_chunks, slot_fits, step_chunk_counts, step_chunks, LaneSched, LaneTable,
+    batch_chunks, slot_fits, step_chunk_counts, step_chunks, LaneTable,
 };
-use crate::verified::LaneTurn;
+use crate::engine::lane_slices::{any_prefilling, Slice, SliceDriver, SlicedLanes, Turn};
 use crate::engine::graph_shared::{self, select_exact_bindings};
 use crate::engine::qwen3::lanes_rt::slot_pfx;
 use crate::engine::qwen3::spec::dflash2::{self, DFlash2Cfg};
@@ -1380,7 +1380,7 @@ impl WidthCosts {
 // Active run state & lifecycle
 // ------------------------------------------------------------------------------------------------
 
-struct Run {
+pub(crate) struct Run {
     id: u64,
     params: GenParams,
     picker: super::pick::Picker,
@@ -1663,7 +1663,7 @@ fn fail_device_start<T>(
 
 /// A lane's request while its prompt is prefilled, tile by tile (the lane is in its prefill
 /// state): what `begin_lane` checked and set up, and where the prefill stands.
-struct Prefilling {
+pub(crate) struct Prefilling {
     id: u64,
     prompt: Vec<i32>,
     params: GenParams,
@@ -1683,13 +1683,11 @@ struct Prefilling {
     breaker: Option<Arc<crate::circuit_breaker::Breaker>>,
 }
 
-/// How a prefill slice left its lane.
-enum Slice {
-    /// Tiles are left; the one just launched is in flight.
-    More,
-    /// The prompt is in and its last row read out (`r_last`), or the request was `cancelled`
-    /// before that. Nothing is in flight.
-    Ready { cancelled: bool, r_last: u64 },
+/// What the last prefill slice of a lane hands `finish_prefill`: the prompt is in and its last
+/// row read out (`r_last`), or the request was `cancelled` before that. Nothing is in flight.
+pub(crate) struct PromptIn {
+    cancelled: bool,
+    r_last: u64,
 }
 
 /// Admits `job` into the free lane `lane`: checks it, writes its sampler parameters, resets the
@@ -1899,28 +1897,28 @@ fn begin_lane(
 /// Runs lane `lane`'s next prefill slice: one tile, and after the prompt's last tile the readout
 /// of its last row in the same slice (they share scratch buffers no other lane may touch in
 /// between). A request cancelled since the slice before runs no tile.
-fn prefill_slice(eng: &mut Qwen4Engine, lane: usize, p: &mut Prefilling) -> Result<Slice, String> {
+fn prefill_slice(eng: &mut Qwen4Engine, lane: usize, p: &mut Prefilling) -> Result<Slice<PromptIn>, String> {
     activate(eng, lane);
     let Some(st) = p.st.as_mut() else {
-        return Ok(Slice::Ready {
+        return Ok(Slice::Ready(PromptIn {
             cancelled: true,
             r_last: 0,
-        });
+        }));
     };
     if p.cancel.load(Ordering::Relaxed) {
         eng.prefill_drain()?;
-        return Ok(Slice::Ready {
+        return Ok(Slice::Ready(PromptIn {
             cancelled: true,
             r_last: 0,
-        });
+        }));
     }
     let last = crate::core::lanes::slice_last(st.tiles_run(), st.tiles_total());
     eng.live.select_prefill_lane(lane);
     match eng.prefill_slice(st, &p.prompt, &mut p.ple_ctx, p.vis_layout.as_ref(), last)? {
-        Some(r_last) => Ok(Slice::Ready {
+        Some(r_last) => Ok(Slice::Ready(PromptIn {
             cancelled: false,
             r_last,
-        }),
+        })),
         None => Ok(Slice::More),
     }
 }
@@ -3553,102 +3551,49 @@ fn publish(
     feed.lanes(&v);
 }
 
-/// Microseconds since `t0` (the lane schedule's time unit).
-fn micros_since(t0: Instant) -> u64 {
-    u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX)
-}
+impl SlicedLanes for Qwen4Engine {
+    type Pre = Prefilling;
+    type Ready = PromptIn;
+    type Run = Run;
 
-/// Drains the prefill tile in flight unless the next piece of work is the next tile of its own
-/// lane (`next`), and charges the slice's time to the schedule (`slice_t0`: when it began).
-fn settle(
-    eng: &mut Qwen4Engine,
-    sched: &mut LaneSched,
-    slice_t0: &mut Option<Instant>,
-    next: Option<usize>,
-    pre: &[Option<Prefilling>],
-) -> Result<(), String> {
-    if !sched.must_drain(next) {
-        return Ok(());
+    fn lane_table(&self) -> &LaneTable {
+        &self.lanes.as_ref().expect("lanes").table
     }
-    eng.prefill_drain()?;
-    let us = slice_t0.take().map_or(0, micros_since);
-    let decoding = eng.lanes.as_ref().expect("lanes").table.batch().len() as u64;
-    let prefilling = pre.iter().flatten().count() as u64;
-    sched.slice_drained(us, decoding, prefilling);
-    Ok(())
-}
 
-/// One prefill slice of lane `lane`: its next tile, and after the prompt's last tile its first
-/// token (the lane decodes from then on).
-fn prefill_turn(
-    eng: &mut Qwen4Engine,
-    feed: &mut dyn LaneFeed,
-    runs: &mut [Option<Run>],
-    pre: &mut [Option<Prefilling>],
-    sched: &mut LaneSched,
-    slice_t0: &mut Option<Instant>,
-    lane: usize,
-) -> Result<(), String> {
-    let mut p = pre[lane]
-        .take()
-        .ok_or("internal: a prefill turn for a lane that does not prefill")?;
-    let t0 = Instant::now();
-    // (this lane was taken out of `pre` above: it counts as prefilling for its own slice, as
-    // it does for a middle slice settled in `settle`)
-    let counts = |eng: &Qwen4Engine, pre: &[Option<Prefilling>]| {
-        (
-            eng.lanes.as_ref().expect("lanes").table.batch().len() as u64,
-            pre.iter().flatten().count() as u64 + 1,
-        )
-    };
-    let started = match prefill_slice(eng, lane, &mut p) {
-        Ok(Slice::More) => {
-            pre[lane] = Some(p);
-            *slice_t0 = Some(t0);
-            sched.slice_launched(lane);
-            return Ok(());
-        }
-        Ok(Slice::Ready { cancelled, r_last }) => {
-            let (decoding, prefilling) = counts(eng, pre);
-            let started = finish_prefill(eng, lane, p, cancelled, r_last);
-            // (the readout and the first token were read back: nothing is in flight)
-            *slice_t0 = None;
-            sched.slice_ended(lane, micros_since(t0), decoding, prefilling);
-            started?
-        }
-        Err(e) => {
-            // (the engine drained the streams and recorded the failure)
-            let (decoding, prefilling) = counts(eng, pre);
-            *slice_t0 = None;
-            sched.slice_ended(lane, micros_since(t0), decoding, prefilling);
-            let breaker = p.breaker.clone();
-            fail_device_start(eng, lane, breaker.as_ref(), p.exclusive, &mut p.out, e)?
-        }
-    };
-    let t = &mut eng.lanes.as_mut().expect("lanes").table;
-    match started {
-        None => {
-            t.fail(lane).map_err(|e| format!("lanes: {e}"))?;
-            t.release(lane).map_err(|e| format!("lanes: {e}"))?;
-        }
-        Some(run) => {
-            if run.done() {
-                t.finish(lane).map_err(|e| format!("lanes: {e}"))?;
-            } else {
-                t.prefilled(lane).map_err(|e| format!("lanes: {e}"))?;
-            }
-            runs[lane] = Some(run);
-        }
+    fn lane_table_mut(&mut self) -> &mut LaneTable {
+        &mut self.lanes.as_mut().expect("lanes").table
     }
-    publish(eng, feed, runs, pre);
-    Ok(())
+
+    fn tiles_left(p: &Prefilling) -> u64 {
+        p.st.as_ref().map_or(0, |st| st.tiles_left())
+    }
+
+    fn prefill_slice(&mut self, lane: usize, p: &mut Prefilling) -> Result<Slice<PromptIn>, String> {
+        prefill_slice(self, lane, p)
+    }
+
+    fn finish_prefill(&mut self, lane: usize, p: Prefilling, r: PromptIn) -> Result<Option<Run>, String> {
+        finish_prefill(self, lane, p, r.cancelled, r.r_last)
+    }
+
+    fn fail_prefill(&mut self, lane: usize, mut p: Prefilling, err: String) -> Result<Option<Run>, String> {
+        let breaker = p.breaker.clone();
+        fail_device_start(self, lane, breaker.as_ref(), p.exclusive, &mut p.out, err)
+    }
+
+    fn drain_prefill(&mut self) -> Result<(), String> {
+        self.prefill_drain()
+    }
+
+    fn run_done(run: &Run) -> bool {
+        run.done()
+    }
 }
 
 /// The lane loop. A request enters a free lane without running its prompt; from then on every
-/// pass gives the card to one piece of work, as `LaneSched` (the verified `lt_turn`) says: one
-/// prefill slice of one lane, or one decode step of every decoding lane. A decoding lane so keeps
-/// stepping while another lane's long prompt is prefilled, and two prompts share the card slice
-/// by slice.
+/// pass gives the card to one piece of work, as the shared slice driver says
+/// (`engine::lane_slices`): one prefill slice of one lane, or one decode step of every decoding
+/// lane.
 fn serve_loop(
     eng: &mut Qwen4Engine,
     feed: &mut dyn LaneFeed,
@@ -3656,9 +3601,7 @@ fn serve_loop(
     pre: &mut [Option<Prefilling>],
 ) -> Result<(), String> {
     let mut ahead: Option<LaneLaunch> = None;
-    let mut sched = LaneSched::new(runs.len());
-    // when the prefill slice whose tile is in flight began
-    let mut slice_t0: Option<Instant> = None;
+    let mut drv = SliceDriver::new(runs.len());
     loop {
         eng.check_unpoisoned()?;
         let mut waiting = false;
@@ -3689,7 +3632,7 @@ fn serve_loop(
             eng.check_unpoisoned()?;
             let Some(job) = feed.take() else { break };
             // a tile in flight is drained before a new request touches the card
-            settle(eng, &mut sched, &mut slice_t0, None, pre)?;
+            drv.settle(eng, None, pre)?;
             let lane = eng
                 .lanes
                 .as_ref()
@@ -3713,7 +3656,7 @@ fn serve_loop(
                 // (its prompt runs slice by slice from the next pass on)
                 Some(p) => {
                     pre[lane] = Some(p);
-                    sched.admitted(lane);
+                    drv.admitted(lane);
                 }
             }
             publish(eng, feed, runs, pre);
@@ -3734,31 +3677,19 @@ fn serve_loop(
         }
 
         let batch = eng.lanes.as_ref().expect("lanes").table.batch();
-        let prefilling: Vec<usize> = (0..pre.len()).filter(|&l| pre[l].is_some()).collect();
-        let next_prefill = sched.next_prefill(prefilling.iter().map(|&l| {
-            let left = pre[l].as_ref().and_then(|p| p.st.as_ref()).map_or(0, |st| st.tiles_left());
-            (l, left)
-        }));
-        let turn = sched.turn(!prefilling.is_empty(), !batch.is_empty(), ahead.is_some());
-        // A tile in flight is drained now unless this turn is the next tile of its own lane.
-        // (Draining only raises the decode time owed from its floor, so the turn stands.)
-        let own_tile = match turn {
-            LaneTurn::LtPrefill => next_prefill,
-            LaneTurn::LtDecode | LaneTurn::LtIdle => None,
-        };
-        settle(eng, &mut sched, &mut slice_t0, own_tile, pre)?;
+        let turn = drv.turn(eng, pre, !batch.is_empty(), ahead.is_some())?;
 
         match turn {
-            LaneTurn::LtIdle => {}
-            LaneTurn::LtPrefill => {
-                let lane = next_prefill
-                    .ok_or("internal: a prefill turn with no prefilling lane")?;
-                prefill_turn(eng, feed, runs, pre, &mut sched, &mut slice_t0, lane)?;
+            Turn::Idle => {}
+            Turn::Prefill(lane) => {
+                if drv.prefill(eng, runs, pre, lane)? {
+                    publish(eng, feed, runs, pre);
+                }
             }
-            LaneTurn::LtDecode => {
+            Turn::Decode => {
                 let t_step = Instant::now();
                 // no step is queued ahead while a lane prefills: its next tile waits for it
-                let hold = crate::core::lanes::ahead_held(waiting, !prefilling.is_empty());
+                let hold = crate::core::lanes::ahead_held(waiting, any_prefilling(pre));
                 // Speculation is greedy here. All K=0 lanes can share the trunk because
                 // the sampled readout honours each lane's own F_GREEDY flag.
                 if ahead.is_none() && paired_step(eng, runs, &batch)? {
@@ -3787,7 +3718,7 @@ fn serve_loop(
                         }
                     }
                 }
-                sched.step_ended(micros_since(t_step));
+                drv.step_ended(t_step);
             }
         }
 
@@ -3803,7 +3734,7 @@ fn serve_loop(
                 .release(lane)
                 .map_err(|e| format!("lanes: {e}"))?;
         }
-        if !drained.is_empty() || (!batch.is_empty() && matches!(turn, LaneTurn::LtDecode)) {
+        if !drained.is_empty() || (!batch.is_empty() && turn == Turn::Decode) {
             publish(eng, feed, runs, pre);
         }
     }
