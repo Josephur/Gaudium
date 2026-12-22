@@ -1469,7 +1469,8 @@ Generate options:
                         launch split by node family and engine, and the idle time by
                         node transition; :file also writes the raw events (tab-separated).
                         Repeatable. Recipes compile fresh (recipe cache off); a profiled
-                        run is not a timing result
+                        run is not a timing result. Inkling 2 traces its single-lane
+                        prefill launches only (pA-B; one launch per application)
   --prefill-warm <N>    Load the prefill recipes of prompt-tail lengths 1..N with the
                         engine (compiling them on a recipe-cache miss) instead of inside
                         the first request of each prompt length (default: 0 = first use)

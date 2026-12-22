@@ -1474,7 +1474,8 @@ fn print_usage() {
          \x20                       launch split by node family and engine, and the idle time by\n\
          \x20                       node transition; :file also writes the raw events (tab-separated).\n\
          \x20                       Repeatable. Recipes compile fresh (recipe cache off); a profiled\n\
-         \x20                       run is not a timing result\n\
+         \x20                       run is not a timing result. Inkling 2 traces its single-lane\n\
+         \x20                       prefill launches only (pA-B; one launch per application)\n\
          \x20 --prefill-warm <N>    Load the prefill recipes of prompt-tail lengths 1..N with the\n\
          \x20                       engine (compiling them on a recipe-cache miss) instead of inside\n\
          \x20                       the first request of each prompt length (default: 0 = first use)\n\

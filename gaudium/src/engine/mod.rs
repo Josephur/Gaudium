@@ -43,6 +43,7 @@ pub mod insight;
 pub mod lm_head;
 pub(crate) mod lane_slices;
 pub(crate) mod prefill_shapes;
+pub(crate) mod prof_rt;
 pub mod mem_report;
 pub mod mme_moe;
 pub mod mock;

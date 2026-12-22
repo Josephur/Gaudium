@@ -280,6 +280,10 @@ const STATIC_ELF_VARS: &[(&str, &str)] = &[
     ("GAUDIUM_IKW4COMB_ELF", "ik_w4_comb_gaudi2.o"),
     ("GAUDIUM_IKSOFTCAP_ELF", "ik_softcap_gaudi2.o"),
     ("GAUDIUM_IKMCAP_ELF", "ik_mcap_gaudi2.o"),
+    ("GAUDIUM_IKDQW4GU_ELF", "ik_deq_w4_gu_gaudi2.o"),
+    ("GAUDIUM_IKDQW4DN_ELF", "ik_deq_w4_dn_gaudi2.o"),
+    ("GAUDIUM_IKDQW8GU_ELF", "ik_deq_w8_gu_gaudi2.o"),
+    ("GAUDIUM_IKDQW8DN_ELF", "ik_deq_w8_dn_gaudi2.o"),
     // Gemma 4 kernels (libgaudium_ga.so)
     ("GAUDIUM_GAPREP_ELF", "ga_prep_gaudi2.o"),
     ("GAUDIUM_GAPREPK_ELF", "ga_prepk_gaudi2.o"),
