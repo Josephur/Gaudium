@@ -495,16 +495,14 @@ pub fn run_routed_server(
                     .find(|(k, _)| k == id)
                     .and_then(|(_, o)| o.parallel)
                     .unwrap_or(cfg.parallel);
-                let req_ctx = cfg
-                    .per_model
-                    .iter()
-                    .find(|(k, _)| k == id)
-                    .and_then(|(_, o)| o.max_ctx)
-                    .unwrap_or(cfg.max_ctx);
+                // one lane's share of the model's context (the total of its lanes)
+                let budget = super::super::ctx_budget::CtxBudget::of(&cfg, id);
+                let req_ctx = budget.per_slot().map_err(|e| format!("Direct alias {id}: {e}"))?;
                 if par > 1 {
                     if par > 64 || !(4096..=262_144).contains(&req_ctx) || req_ctx % 4096 != 0 {
                         return Err(format!(
-                            "Direct alias {id} batched mode (--parallel {par}) requires 2..=64 lanes and context 4096..=262144 (mult 4096), got {req_ctx}"
+                            "Direct alias {id} batched mode (--parallel {par}) requires 2..=64 lanes and a context of 4096..=262144 (mult 4096) per lane, got {req_ctx} per lane ({} in total)",
+                            budget.total
                         ));
                     }
                     let ctx = served_max_ctx(&cfg, id, &entry.dir);
@@ -574,7 +572,10 @@ pub fn run_routed_server(
                     .ok_or("missing Direct alias")?;
                 let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
                 let par = own.and_then(|o| o.parallel).unwrap_or(cfg.parallel);
-                let req_ctx = own.and_then(|o| o.max_ctx).unwrap_or(cfg.max_ctx);
+                // one lane's share of the model's context (the total of its lanes)
+                let req_ctx = super::super::ctx_budget::CtxBudget::of(&cfg, id)
+                    .per_slot()
+                    .map_err(|e| format!("Direct alias {id}: {e}"))?;
                 let fusion = super::super::fusion::selected(&cfg, id);
                 let requested = fusion || own.is_some_and(|o| o.draft_model.is_some());
                 if par > 1 || (req_ctx > KV_CHUNK && !requested) {
@@ -592,7 +593,7 @@ pub fn run_routed_server(
                         })
                     {
                         return Err(format!(
-                            "Direct alias {id} batched/long-context mode (--parallel {par}, --max-ctx {req_ctx}) requires 1..=64 lanes, context 4096..=1048576 (mult 4096), and no draft/MTP/vision/embedding options"
+                            "Direct alias {id} batched/long-context mode (--parallel {par}, {req_ctx} positions per lane) requires 1..=64 lanes, context 4096..=1048576 (mult 4096) per lane, and no draft/MTP/vision/embedding options"
                         ));
                     }
                     let (plan, _) = engine_config_of(&cfg, id, &entry.dir, req_ctx);
@@ -684,7 +685,10 @@ pub fn run_routed_server(
                     .ok_or("missing Direct alias")?;
                 let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
                 let par = own.and_then(|o| o.parallel).unwrap_or(cfg.parallel);
-                let req_ctx = own.and_then(|o| o.max_ctx).unwrap_or(cfg.max_ctx);
+                // one lane's share of the model's context (the total of its lanes)
+                let req_ctx = super::super::ctx_budget::CtxBudget::of(&cfg, id)
+                    .per_slot()
+                    .map_err(|e| format!("Direct alias {id}: {e}"))?;
                 let bad_common = own.is_some_and(|o| {
                     o.own_mtp
                         || (par > 1 && o.draft_model.is_some())
@@ -699,7 +703,7 @@ pub fn run_routed_server(
                     return Err(format!("Direct alias {id} requires context at most 1048576 for 1 lane"));
                 }
                 if par > 1 && (!(512..=8_192).contains(&req_ctx) || req_ctx % 512 != 0) {
-                    return Err(format!("Direct alias {id} batched mode (--parallel {par}) requires context 512..=8192 (multiple of 512; 1-lane supports up to 1048576), got {req_ctx}"));
+                    return Err(format!("Direct alias {id} batched mode (--parallel {par}) requires a context of 512..=8192 per lane (multiple of 512; 1-lane supports up to 1048576), got {req_ctx} per lane"));
                 }
                 let ctx = served_max_ctx(&cfg, id, &entry.dir);
                 let (qcfg, _) = engine_config_of(&cfg, id, &entry.dir, ctx);
