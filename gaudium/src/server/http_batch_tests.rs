@@ -128,6 +128,49 @@ fn a_messages_batch_runs_behind_interactive_work_and_returns_its_results() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// A batch request that waits for the card's turn longer than the runner's poll (a slow engine, a
+/// loaded host) is its job's own request, not interactive work: it runs once and keeps its
+/// answer. (Its wait ticket counted as an interactive request: the runner gave the job back and
+/// ran it again.)
+#[test]
+fn a_batch_request_waiting_for_its_turn_does_not_preempt_its_own_job() {
+    let dir = tmp_dir("own-wait");
+    let h = with_batches(harness(), &dir);
+    let body = r#"{"requests":[{"custom_id":"slow","params":{"max_tokens":64,"messages":[{"role":"user","content":"Hi slow"}]}}]}"#;
+    let (status, v) = messages_post(&h, "/v1/messages/batches", body);
+    assert_eq!(status, 200, "{}", v.dump());
+    let id = s(&v, &["id"]).to_string();
+    h.script("</think>\n\nthe only answer");
+    let store = h.state.batches.clone().unwrap();
+    // the card's turn is taken: the job's request waits for it, past several runner polls
+    let turn = h.state.turns.acquire(0, || Some(0), TurnLimits::default);
+    std::thread::scope(|sc| {
+        let runner = sc.spawn(|| batches::step(&h.state, &store));
+        let t0 = Instant::now();
+        while h.state.slot.lock().unwrap().waiting[0] == 0 {
+            assert!(t0.elapsed() < Duration::from_secs(10), "the job's request never waited");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!h.state.interactive_waiting(), "the job's own request is not interactive work");
+        drop(turn);
+        assert!(runner.join().unwrap(), "the job ran");
+    });
+    assert!(!batches::step(&h.state, &store), "nothing was given back to run again");
+    let (status, text) = messages_get(&h, &format!("/v1/messages/batches/{id}"));
+    assert_eq!(status, 200, "{text}");
+    let v = json::parse_json(&text).unwrap();
+    assert_eq!(s(&v, &["processing_status"]), "ended", "{text}");
+    assert_eq!(at(&v, &["request_counts", "succeeded"]).as_u64(), Some(1), "{text}");
+    let runs = h.prompts.lock().unwrap().iter().filter(|p| p.contains("Hi slow")).count();
+    assert_eq!(runs, 1, "the request ran once");
+    // an interactive request waiting still preempts
+    h.state.slot.lock().unwrap().waiting[0] = 1;
+    assert!(h.state.interactive_waiting());
+    h.state.slot.lock().unwrap().waiting[0] = 0;
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_canceled_batch_ends_its_pending_requests_and_survives_a_restart() {
     let dir = tmp_dir("cancel");

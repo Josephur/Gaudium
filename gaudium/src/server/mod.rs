@@ -718,9 +718,13 @@ impl AppState {
         self.card.as_ref().is_some_and(|cq| cq.max_wait_due(hold))
     }
 
-    /// An interactive request waits for its turn.
+    /// An interactive request waits for its turn. A batch's own request, waiting for its turn
+    /// on the runner's behalf, is not one: counted, it would stop the very job it belongs to.
+    // TODO(rusty-bends-overhaul): interactive_waiting iff the slot's waiting requests outnumber
+    // the batch requests among them; a batch request never preempts its own job.
     fn interactive_waiting(&self) -> bool {
-        self.slot.lock().unwrap().waiting.iter().sum::<u64>() > 0
+        let s = self.slot.lock().unwrap();
+        s.waiting.iter().sum::<u64>() > batches::own_waiting(self)
     }
 
     /// A batch request for `model` (`None`: the resident one) may start now: its model is
@@ -5334,6 +5338,8 @@ struct WaitTicket<'a> {
     _foreground: Option<crate::dfusion::Foreground<'a>>,
     idx: usize,
     counted: bool,
+    /// A batch request's ticket (`batches::note_waiting`).
+    batch: bool,
 }
 
 impl<'a> WaitTicket<'a> {
@@ -5343,16 +5349,19 @@ impl<'a> WaitTicket<'a> {
             if let Some(w) = s.waiting.get_mut(idx) {
                 *w += 1;
             }
+            let batch = batches::note_waiting(state);
             // a running turn prefill gives way (set under the slot lock: `turn_prefill::run`)
             state.turn.cancel.store(true, Ordering::SeqCst);
-            state.dfusion.as_ref().map(|(_, f)| f.foreground())
+            (state.dfusion.as_ref().map(|(_, f)| f.foreground()), batch)
         };
+        let (foreground, batch) = foreground;
         state.publish_engine_event();
         Self {
             state,
             _foreground: foreground,
             idx,
             counted: true,
+            batch,
         }
     }
 
@@ -5361,6 +5370,9 @@ impl<'a> WaitTicket<'a> {
         if std::mem::take(&mut self.counted) {
             if let Some(w) = s.waiting.get_mut(self.idx) {
                 *w = w.saturating_sub(1);
+            }
+            if self.batch {
+                batches::left_waiting(self.state);
             }
         }
     }
