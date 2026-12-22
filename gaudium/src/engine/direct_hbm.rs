@@ -9,7 +9,9 @@
 
 /// HBM SCAL's fixed pools take before `global_hbm` gets the rest: `hbm_shared` (128 MiB) and
 /// `hbm_binary` (32 MiB) in the Gaudi 2 configuration; the release override adds no HBM pool.
-pub(crate) const SCAL_POOLS: u64 = 160 << 20;
+/// Measured on an HL-225 (evidence A): `global_hbm` totals the driver's free bytes less 160 MiB
+/// and one 4 KiB page, and keeps 224 bytes of its own, so two pages more cover both.
+pub(crate) const SCAL_POOLS: u64 = (160 << 20) + 2 * 4096;
 
 /// The user HBM of the card host tests plan for (an HL-225's stated size).
 #[cfg(test)]
