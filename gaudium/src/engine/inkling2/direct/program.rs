@@ -44,8 +44,12 @@ pub(crate) fn operations(
         Work::Tpc(call) => Ok(vec![tpc(op, call, &bind::tensors(op, spans)?)?]),
         Work::Matrix(m) => {
             let v = |o: &lower::Operand| bind::view(spans, o);
-            lower::products(*m, v(&op.inputs[0])?, v(&op.inputs[1])?, v(&op.outputs[0])?)
-                .map_err(|e| format!("{}: {e}", op.node))
+            let ops = lower::products(*m, v(&op.inputs[0])?, v(&op.inputs[1])?, v(&op.outputs[0])?)
+                .map_err(|e| format!("{}: {e}", op.node))?;
+            if let Some(t) = ops.iter().map(lower::tiles).find(|&t| t > lower::MAX_TILES) {
+                return Err(format!("{}: a product of {t} tiles, at most {}", op.node, lower::MAX_TILES));
+            }
+            Ok(ops)
         }
     }
 }
@@ -156,7 +160,7 @@ mod tests {
     }
 
     fn product(x: usize, w: usize, y: usize, m: u32) -> Op {
-        let p = Matrix { m, k: 64, n: 64, batches: 1, b: g2cf_mme_desc::BLayout::Kn, f32_out: false, slices: 1 };
+        let p = Matrix { m, k: 64, n: 64, batches: 1, b: g2cf_mme_desc::BLayout::Kn, f32_out: false, slices: 1, blocks: 1 };
         Op {
             node: format!("p{y}"),
             work: Work::Matrix(p),

@@ -14,6 +14,9 @@
 //  in2 lut i8 {256} (W4 only)
 //  gate-up out0 wg, out1 wu bf16 {NE EF, IN}        down out0 w2 bf16 {OUT, NE EF}
 //  index space {IN / BLK, TILES, NE}.   scalar: EF
+// -DBLOCKS (gate-up, Direct): wg and wu stored expert-block-major, bf16 {EB EF, IN, NE / EB}: block b holds experts b EB ..
+// b EB + EB - 1 as its own dense [IN, EB EF] matrix, so a product reads one block of columns as one dense view.
+// scalar: EB, after EF
 #ifdef W8
 #define BLK 32
 #else
@@ -31,7 +34,11 @@
 #define OUT_PAR tensor w2
 #endif
 
+#ifdef BLOCKS
+void main(tensor codes, tensor scales, LUT_PAR OUT_PAR, int EF, int EB)
+#else
 void main(tensor codes, tensor scales, LUT_PAR OUT_PAR, int EF)
+#endif
 {
     const int5 off = get_index_space_offset(), sz = get_index_space_size();
 #ifndef W8
@@ -64,7 +71,11 @@ void main(tensor codes, tensor scales, LUT_PAR OUT_PAR, int EF)
                     hi.v2 = v_convert_i32_to_f32_b(acc.v4, SW_RHNE) * w23.v2;
                     const bfloat128 blo = v_convert_f32_to_bf16_all_b(lo, SW_RHNE), bhi = v_convert_f32_to_bf16_all_b(hi, SW_RHNE);
 #ifdef GU
+#ifdef BLOCKS
+                    const int5 oc = {(e % EB) * EF + 128 * tt, col, e / EB, 0, 0};
+#else
                     const int5 oc = {e * EF + 128 * tt, col, 0, 0, 0};
+#endif
                     v_bf16_st_tnsr(oc, wg, blo);
                     v_bf16_st_tnsr(oc, wu, bhi);
 #else

@@ -80,11 +80,9 @@ mod tests {
                         .unwrap_or_else(|e| panic!("{}: {e}", op.node));
                     c.mme += ops.len();
                     for o in ops {
-                        c.tiles += u64::from(match o {
-                            Operation::Gemm(g) => g.tile_count(),
-                            Operation::Fp32(g) => g.tile_count(),
-                            _ => unreachable!(),
-                        });
+                        let tiles = lower::tiles(&o);
+                        assert!(tiles > 0 && tiles <= lower::MAX_TILES, "{}: {tiles} tiles", op.node);
+                        c.tiles += u64::from(tiles);
                     }
                 }
             }
@@ -111,7 +109,7 @@ mod tests {
     #[test]
     fn the_mini_prompt_graphs_lower_whole() {
         let t = IK_MAX_PREFILL_TILE;
-        let d = IkDims::from_spec(&mini(), t).unwrap();
+        let d = routed(t);
         for g in [build_embed_graph(&d, t, &[]), build_final_graph(&d, t, &[]), build_head_graph(&d, &[])] {
             eprintln!("{}: {:?}", g.recipe_name(), check(&g));
         }
@@ -238,3 +236,4 @@ mod tests {
         eprintln!("prompt graphs: at most {most} nodes in a program");
     }
 }
+

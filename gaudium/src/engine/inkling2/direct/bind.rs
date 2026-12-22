@@ -155,6 +155,7 @@ mod tests {
                 b: g2cf_mme_desc::BLayout::Kn,
                 f32_out: false,
                 slices: 1,
+                blocks: 1,
             }),
             inputs: ins.iter().map(v).collect(),
             outputs: outs.iter().map(v).collect(),

@@ -63,9 +63,11 @@ pub(crate) enum K {
     Embed,
     /// The FP32 parts of a product whose reduction was split, summed to BF16 (Direct only).
     Sum,
-    /// A matrix regrouped by slices of its columns, so a split product reads dense slices
-    /// (Direct only).
-    Regroup,
+    /// The gate-up expansion and the expert activation stored expert-block-major (Direct only):
+    /// every block of experts is a dense matrix, so one product reads one block whole.
+    DeqW4GuB,
+    DeqW8GuB,
+    MoeActB,
 }
 
 type Contract = fn(&[Tensor], &[u32], &IndexSpace) -> Result<(), PacketError>;
@@ -75,7 +77,7 @@ const fn def(file: &'static str, pin: [u8; 48], operands: &'static [Operand], sc
 }
 
 /// Pinned `.text` SHA-384 of every text (`tpc-clang -O2`, the flags of `kernels/tpc/kernels.mk`).
-pub(crate) const DEFS: [TableKernel; 34] = [
+pub(crate) const DEFS: [TableKernel; 36] = [
     def("ik_mix_gaudi2.o", pin("168dca44a24db946c6a74d907c565e2ecce75106d5b4ade355dbe6ea940636ab3cb0e169c89fec195e5017474cee3124"),
         &[Input(Bf16), Input(Bf16), Input(Bf16), Input(Bf16), Input(Bf16), Input(F32), Input(I32), Output(F32)], 2, structural::<7>),
     def("ik_mixf_gaudi2.o", pin("afe2889ad40fbdb0dbd5d438b42647bbe4ab2b34dc57faa79f4270275729b6229317c9a7f916232f9b5755af9ab9cb98"),
@@ -142,8 +144,12 @@ pub(crate) const DEFS: [TableKernel; 34] = [
         &[Input(Bf16), Input(I32), Output(Bf16)], 0, structural::<2>),
     def("direct_f32_sum_gaudi2.o", pin("e8355bfa7fc7a27446098693fdeba6a7d143f48a3154c5664ebd89d0913b95f32d3406e196c7f0bd70130452b7d947d1"),
         &[Input(F32), Output(Bf16)], 1, structural::<1>),
-    def("direct_bf16_slices_gaudi2.o", pin("7148d7579dedc717125c634be05f6712701011e9a466b9035a5cbe6214db1baa78260b362d18d41b5f0f083d6ae3925d"),
-        &[Input(Bf16), Output(Bf16)], 1, structural::<1>),
+    def("ik_deq_w4_gu_b_gaudi2.o", pin("1606970805d5c732f5b70ea26974d3e72d7761fe7757d4fd1872e44476d8c26d4b0382ab5a8e3df7b0b43dd52b52e146"),
+        &[Input(U8), Input(F16), Input(I8), Output(Bf16), Output(Bf16)], 2, structural::<3>),
+    def("ik_deq_w8_gu_b_gaudi2.o", pin("f7f09ea73b6c58a1812b292092ee1687e539d48d0c11d037f34ddc3a60ae536230a3b90f1585c1c0dbf4ea067c87ee3c"),
+        &[Input(I8), Input(F16), Output(Bf16), Output(Bf16)], 2, structural::<2>),
+    def("ik_moe_act_b_gaudi2.o", pin("18ef9bc39a3507cb1e1e0cd2bb23de64978dd302dcc35a1aa58605561ee1f789a5ddebf18b0509d0164309b4aa75b782"),
+        &[Input(Bf16), Input(Bf16), Input(F32), Output(Bf16)], 4, structural::<3>),
 ];
 
 /// The table's contract for every launch of a text with `INPUTS` inputs: each view is a dense,
@@ -667,12 +673,27 @@ pub(crate) fn sum(len: u64, parts: u64) -> Result<Call, String> {
     Ok(Call { kernel: K::Sum, scalars: vec![u32of(parts, "parts")?], space: split(grid(&[len / 128])?)? })
 }
 
-/// The launch that regroups a BF16 `{k, rows}` matrix into `{width, rows, k / width}`.
-// TODO(rusty-bends-overhaul): the launch reads every element of the matrix once and writes every
-// element of the result once, column c of row r to slice c / width.
-pub(crate) fn regroup(k: u64, rows: u64, width: u64) -> Result<Call, String> {
-    want(width > 0 && width % 128 == 0 && k % width == 0 && rows > 0, "regroup", "slice width")?;
-    Ok(Call { kernel: K::Regroup, scalars: vec![u32of(width, "width")?], space: split(grid(&[k / 128, rows])?)? })
+/// The experts of one block of the blocked expert form: the most that divide `ne` and whose
+/// `ef` channels each stay within one full-reduction product (the down product reads one block
+/// per slice of its reduction).
+// TODO(rusty-bends-overhaul): Some(e) => ne % e == 0, e * ef <= MAX_K, e * ef % 128 == 0, and no
+// larger divisor of ne satisfies both.
+pub(crate) fn experts_per_block(ne: u64, ef: u64, max_k: u64) -> Option<u64> {
+    (1..=ne).rev().find(|&e| ne % e == 0 && e * ef <= max_k && (e * ef) % 128 == 0)
+}
+
+/// The blocked build of a gate-up expansion or expert activation: the same launch with `eb`
+/// experts per block as its last scalar.
+pub(crate) fn blocked(c: &Call, eb: u64) -> Result<Call, String> {
+    let kernel = match c.kernel {
+        K::DeqW4Gu => K::DeqW4GuB,
+        K::DeqW8Gu => K::DeqW8GuB,
+        K::MoeAct => K::MoeActB,
+        k => return Err(format!("{} has no blocked build", DEFS[k as usize].file)),
+    };
+    let mut scalars = c.scalars.clone();
+    scalars.push(u32of(eb, "experts per block")?);
+    Ok(Call { kernel, scalars, space: c.space })
 }
 
 /// The element kinds a text expects, in operand order (for the lowering's own checks).
@@ -699,7 +720,7 @@ mod tests {
 
     #[test]
     fn the_table_matches_the_kernel_order() {
-        assert_eq!(DEFS.len(), K::Regroup as usize + 1);
+        assert_eq!(DEFS.len(), K::MoeActB as usize + 1);
         assert_eq!(DEFS[K::W4Gu as usize].file, "ik_w4_gu_d_gaudi2.o");
         assert_eq!(DEFS[K::RmsNorm as usize].file, "ga_rmsnorm_gaudi2.o");
         assert_eq!(operands(K::Embed).len(), 3);

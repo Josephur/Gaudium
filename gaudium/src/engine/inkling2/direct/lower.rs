@@ -22,6 +22,18 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// The most rows one MME product takes (`Gemm::bf16`, `Fp32Gemm::new`).
 pub(crate) const MAX_ROWS: u64 = 2048;
+
+/// The most matrix-engine tiles one operation may take: a program's completion window counts
+/// every tile of an operation at once and must stay below the completion group's depth (128).
+pub(crate) const MAX_TILES: u32 = 64;
+
+pub(crate) fn tiles(o: &Operation) -> u32 {
+    match o {
+        Operation::Gemm(g) => g.tile_count(),
+        Operation::Fp32(g) => g.tile_count(),
+        _ => 0,
+    }
+}
 /// The longest reduction one full-K MME product takes; a longer one is split into slices.
 pub(crate) const MAX_K: u64 = 8192;
 
@@ -59,8 +71,11 @@ pub(crate) struct Matrix {
     /// Equal slices of the reduction, each stored as its own FP32 part (`{m n, slices}` per batch
     /// member, summed afterwards); 1: one product per row block writes the result. A split
     /// product reads A slice-major (`{k / slices, m, slices}`), so that every slice is dense:
-    /// with one row that is A as it is, with more the lowering regroups A first.
+    /// with one row that is A as it is, with more A must come blocked (below).
     pub slices: u32,
+    /// Column blocks of B and C, each `n / blocks` wide and stored block-major (`{n / blocks,
+    /// rows, blocks}`): every block is one dense matrix. 1: B and C are whole.
+    pub blocks: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -169,8 +184,73 @@ fn matrix(n: &NodeIoView<'_>, attrs: &[u8]) -> Result<(Matrix, bool), String> {
         b: layout,
         f32_out: f32_out || parts > 1,
         slices: u32of(parts, "slices")?,
+        blocks: 1,
     };
     Ok((mat, transpose))
+}
+
+/// Buffers stored expert-block-major: block width in elements and number of blocks.
+type Blocked = BTreeMap<usize, (u64, u64)>;
+
+/// The blocked expert form. The dense expert products of a wide prompt tile are wider than one
+/// operation may be ([`MAX_TILES`]) and longer than one reduction ([`MAX_K`]), and a column
+/// block or reduction slice of a row-major result is strided, which the graph checks refuse for
+/// a whole-buffer write. So the gate-up expansion writes every block of experts as its own dense
+/// matrix, the gate and up products run per block, the activation keeps the blocks, and the down
+/// product reads one block per slice of its reduction. The arithmetic per element is unchanged.
+fn block(work: Work, inputs: &mut [Operand], outputs: &mut [Operand], blocked: &mut Blocked) -> Result<Work, String> {
+    let of = |blocked: &Blocked, v: &Operand| blocked.get(&v.buffer).copied();
+    Ok(match work {
+        Work::Tpc(c) if matches!(c.kernel, kernels::K::DeqW4Gu | kernels::K::DeqW8Gu) => {
+            let (ef, wide, cols) = (u64::from(c.scalars[0]), outputs[0].dims[0], outputs[0].dims[1]);
+            let ne = wide / ef;
+            let eb = kernels::experts_per_block(ne, ef, MAX_K).ok_or("no expert block fits one reduction")?;
+            if eb == ne {
+                return Ok(Work::Tpc(c));
+            }
+            for o in outputs.iter_mut() {
+                o.dims = vec![eb * ef, cols, ne / eb];
+                blocked.insert(o.buffer, (eb * ef, ne / eb));
+            }
+            Work::Tpc(kernels::blocked(&c, eb)?)
+        }
+        Work::Tpc(c) if c.kernel == kernels::K::MoeAct => match (of(blocked, &inputs[0]), of(blocked, &inputs[1])) {
+            (None, None) => Work::Tpc(c),
+            (Some((w, nb)), Some(u)) if u == (w, nb) => {
+                let (f, t) = (u64::from(c.scalars[0]), inputs[0].dims[1]);
+                for v in inputs[..2].iter_mut().chain(&mut outputs[..1]) {
+                    v.dims = vec![w, t, nb];
+                }
+                blocked.insert(outputs[0].buffer, (w, nb));
+                Work::Tpc(kernels::blocked(&c, w / f)?)
+            }
+            _ => return Err("the gate and up rows are not blocked alike".into()),
+        },
+        Work::Matrix(mut m) => {
+            if let Some((w, nb)) = of(blocked, &inputs[1]) {
+                let n = u64::from(m.n);
+                if m.b != BLayout::Kn || m.batches != 1 || m.slices != 1 || w * nb != n {
+                    return Err(format!("a blocked B of {nb} x {w} for {m:?}"));
+                }
+                m.blocks = u32of(nb, "blocks")?;
+                blocked.insert(outputs[0].buffer, (w, nb));
+            }
+            if let Some((w, nb)) = of(blocked, &inputs[0]) {
+                if m.slices <= 1 || m.batches != 1 || m.blocks != 1 || w * nb != u64::from(m.k) || w > MAX_K {
+                    return Err(format!("a blocked A of {nb} x {w} for {m:?}"));
+                }
+                // One slice of the reduction per block.
+                m.slices = u32of(nb, "slices")?;
+            }
+            Work::Matrix(m)
+        }
+        w => {
+            if inputs.iter().any(|v| of(blocked, v).is_some()) {
+                return Err("reads a blocked buffer as a whole".into());
+            }
+            w
+        }
+    })
 }
 
 /// Lowers `g`. Every node maps or the graph is refused with the node's name.
@@ -229,6 +309,7 @@ pub(crate) fn lower_with(g: &GraphBuilder, transient: &dyn Fn(&str) -> bool) -> 
         })
     };
     let mut op_of = vec![None; nodes.len()];
+    let mut blocked = Blocked::new();
     for (j, n) in nodes.iter().enumerate() {
         if n.guid == "reshape" {
             continue;
@@ -255,8 +336,9 @@ pub(crate) fn lower_with(g: &GraphBuilder, transient: &dyn Fn(&str) -> bool) -> 
             bytes: v.bytes,
             dtype: v.dtype,
         };
-        let inputs: Vec<Operand> = n.inputs.iter().map(&mut operand).collect();
-        let outputs: Vec<Operand> = n.outputs.iter().map(&mut operand).collect();
+        let mut inputs: Vec<Operand> = n.inputs.iter().map(&mut operand).collect();
+        let mut outputs: Vec<Operand> = n.outputs.iter().map(&mut operand).collect();
+        let work = block(work, &mut inputs, &mut outputs, &mut blocked).map_err(|e| format!("{}: {e}", n.name))?;
         if let Work::Tpc(c) = &work {
             // The element kinds the text was pinned with, in order.
             use g2cf_exec::tpc::Operand::{Input, Output};
@@ -282,31 +364,9 @@ pub(crate) fn lower_with(g: &GraphBuilder, transient: &dyn Fn(&str) -> bool) -> 
                     dtype: Ty::Float,
                 };
                 out.buffers.push(Buffer { name: format!("{}#parts", n.name), bytes: parts.bytes, persistent: false });
-                let mut inputs = inputs;
-                if m.m > 1 {
-                    // A regrouped slice-major: a strided slice of a whole-buffer write is no
-                    // view the graph checks accept.
-                    let (k, rows) = (u64::from(m.k), u64::from(m.m));
-                    let width = k / u64::from(m.slices);
-                    let a = Operand {
-                        buffer: out.buffers.len(),
-                        dims: vec![width, rows, u64::from(m.slices)],
-                        bytes: 2 * k * rows,
-                        dtype: Ty::Bf16,
-                    };
-                    if inputs[0].bytes != a.bytes {
-                        return Err(format!("{}: A of {} bytes for {m:?}", n.name, inputs[0].bytes));
-                    }
-                    out.buffers.push(Buffer { name: format!("{}#slices", n.name), bytes: a.bytes, persistent: false });
-                    let call = kernels::regroup(k, rows, width).map_err(|e| format!("{}: {e}", n.name))?;
-                    let x = Operand { dims: vec![k, rows], ..inputs[0].clone() };
-                    out.ops.push(Op {
-                        node: format!("{}#slices", n.name),
-                        work: Work::Tpc(call),
-                        inputs: vec![x],
-                        outputs: vec![a.clone()],
-                    });
-                    inputs[0] = a;
+                if m.m > 1 && !blocked.contains_key(&inputs[0].buffer) {
+                    // A strided slice of a whole-buffer write is no view the graph checks accept.
+                    return Err(format!("{}: a split reduction of {} rows reads an unblocked A", n.name, m.m));
                 }
                 out.ops.push(Op { node: n.name.to_string(), work, inputs, outputs: vec![parts.clone()] });
                 let y = Operand { dims: vec![len], ..outputs[0].clone() };
@@ -379,6 +439,9 @@ pub(crate) fn products(p: Matrix, a: Span, b: Span, c: Span) -> Result<Vec<Opera
     if k % parts != 0 || a.bytes() != sa * batches || b.bytes() != sb * batches || c.bytes() != sc * batches {
         return Err(format!("product views do not match {p:?}"));
     }
+    if p.blocks > 1 {
+        return blocked_products(p, a, b, c);
+    }
     let e = |e: g2cf_mme_desc::LayoutError| format!("{p:?}: {e}");
     let kk = u32of(ks, "slice")?;
     let pitch_b = if p.b == BLayout::Nk { p.k } else { p.n };
@@ -400,18 +463,78 @@ pub(crate) fn products(p: Matrix, a: Span, b: Span, c: Span) -> Result<Vec<Opera
                 // Slice-major A (row-major when the reduction is whole): slice `part`, row `r0`.
                 let x = from(xa, part * m * ks + r0 * ks)?;
                 let y = sub(yc, out * (part * m * n + r0 * n), out * rows * n)?;
-                ops.push(if p.f32_out {
-                    let g = Fp32Gemm::new(r, kk, p.n, p.b, bf(x, kk), bf(w, pitch_b), Fp32Matrix::new(y.address(), y.bytes(), p.n))
-                        .map_err(e)?;
-                    Operation::Fp32(g)
+                // One product of columns c0 .. c0 + cols of this row block.
+                let one = |c0: u64, cols: u64| -> Result<Operation, String> {
+                    let nn = u32of(cols, "columns")?;
+                    let w = match p.b {
+                        BLayout::Nk => from(w, c0 * k)?,
+                        BLayout::Kn => from(w, c0)?,
+                    };
+                    let y = y.subspan(out * c0, y.bytes() - out * c0).map_err(|e| e.to_string())?;
+                    Ok(if p.f32_out {
+                        let y = Fp32Matrix::new(y.address(), y.bytes(), p.n);
+                        Operation::Fp32(Fp32Gemm::new(r, kk, nn, p.b, bf(x, kk), bf(w, pitch_b), y).map_err(e)?)
+                    } else {
+                        if p.b != BLayout::Kn {
+                            return Err(format!("{p:?}: a BF16 product takes B as [K, N]"));
+                        }
+                        Operation::Gemm(Gemm::bf16(r, kk, nn, bf(x, kk), bf(w, p.n), bf(y, p.n)).map_err(e)?)
+                    })
+                };
+                let whole = one(0, n)?;
+                if tiles(&whole) <= MAX_TILES || rows > 1 {
+                    // A wider row block stays whole: its column blocks would be strided writes.
+                    ops.push(whole);
                 } else {
-                    if p.b != BLayout::Kn {
-                        return Err(format!("{p:?}: a BF16 product takes B as [K, N]"));
-                    }
-                    Operation::Gemm(Gemm::bf16(r, kk, p.n, bf(x, kk), bf(w, p.n), bf(y, p.n)).map_err(e)?)
-                });
+                    // One row: column blocks are dense, each within the completion window.
+                    let mut pieces = u64::from(tiles(&whole)).div_ceil(u64::from(MAX_TILES));
+                    let blocks = loop {
+                        let cols = n.div_ceil(pieces).next_multiple_of(128);
+                        let blocks: Vec<Operation> = (0..n.div_ceil(cols))
+                            .map(|j| one(j * cols, cols.min(n - j * cols)))
+                            .collect::<Result<_, _>>()?;
+                        if blocks.iter().all(|o| tiles(o) <= MAX_TILES) {
+                            break blocks;
+                        }
+                        pieces += 1;
+                    };
+                    ops.extend(blocks);
+                }
                 r0 += rows;
             }
+        }
+    }
+    Ok(ops)
+}
+
+/// The products of a blocked B and C (see [`Matrix::blocks`]): per block and row block, one
+/// whole-reduction product of dense views.
+fn blocked_products(p: Matrix, a: Span, b: Span, c: Span) -> Result<Vec<Operation>, String> {
+    let (m, k, nb) = (u64::from(p.m), u64::from(p.k), u64::from(p.blocks));
+    let w = u64::from(p.n) / nb;
+    if p.slices != 1 || p.batches != 1 || p.b != BLayout::Kn || w * nb != u64::from(p.n) {
+        return Err(format!("{p:?}: a blocked product takes one whole reduction and B as [K, N]"));
+    }
+    let out = if p.f32_out { 4 } else { 2 };
+    let sub = |s: Span, off: u64, len: u64| s.subspan(off, len).map_err(|e| e.to_string());
+    let e = |e: g2cf_mme_desc::LayoutError| format!("{p:?}: {e}");
+    let (kk, ww) = (u32of(k, "reduction")?, u32of(w, "block")?);
+    let mut ops = Vec::new();
+    for j in 0..nb {
+        let wb = sub(b, 2 * j * k * w, 2 * k * w)?;
+        let mut r0 = 0;
+        while r0 < m {
+            let rows = (m - r0).min(MAX_ROWS);
+            let r = u32of(rows, "rows")?;
+            let x = sub(a, 2 * r0 * k, 2 * rows * k)?;
+            let y = sub(c, out * (j * m * w + r0 * w), out * rows * w)?;
+            ops.push(if p.f32_out {
+                let y = Fp32Matrix::new(y.address(), y.bytes(), ww);
+                Operation::Fp32(Fp32Gemm::new(r, kk, ww, p.b, bf(x, kk), bf(wb, ww), y).map_err(e)?)
+            } else {
+                Operation::Gemm(Gemm::bf16(r, kk, ww, bf(x, kk), bf(wb, ww), bf(y, ww)).map_err(e)?)
+            });
+            r0 += rows;
         }
     }
     Ok(ops)
