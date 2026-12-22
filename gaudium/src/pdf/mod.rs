@@ -457,7 +457,7 @@ pub fn extract(
         "--pdf-max-forms",
     );
     let mut out = Vec::with_capacity(pages.len());
-    let (mut found, mut skipped) = (Vec::new(), Vec::new());
+    let (mut found, mut skipped, mut over) = (Vec::new(), Vec::new(), false);
     for (i, p) in pages.iter().enumerate() {
         // the content streams of a page are one stream split at token boundaries
         let data = contents(&mut doc, &p.contents)?;
@@ -468,29 +468,37 @@ pub fn extract(
         let text = page.out;
         if let Some(lim) = images.filter(|_| text.trim().is_empty()) {
             for s in &drawn {
+                // TODO(rusty-bends-overhaul): a PDF hands on at most the media path's count of
+                // images; an image past it is not read, and its page says so.
+                if !v::pdf_below(found.len() as u64, lim.max_items) {
+                    over = true;
+                    skipped.push((
+                        i + 1,
+                        format!("one request may hold {} images", lim.max_items),
+                    ));
+                    break;
+                }
                 match image::read(&mut doc, s, lim)? {
-                    image::Read::File(media, bytes) => {
-                        // TODO(rusty-bends-overhaul): a PDF hands on at most the media path's
-                        // count of images; one more is refused with the numbers.
-                        if !v::pdf_below(found.len() as u64, lim.max_items) {
-                            return Err(Fail::TooLarge(format!(
-                                "its scanned pages give more than {} images, the most one request may hold",
-                                lim.max_items
-                            )));
-                        }
-                        found.push(PageImage {
-                            page: i + 1,
-                            media,
-                            bytes,
-                        });
-                    }
+                    image::Read::File(media, bytes) => found.push(PageImage {
+                        page: i + 1,
+                        media,
+                        bytes,
+                    }),
                     image::Read::Skip(why) => skipped.push((i + 1, why)),
                 }
             }
         }
         out.push(text);
     }
-    if out.iter().all(|t| t.trim().is_empty()) && found.is_empty() {
+    let no_text = out.iter().all(|t| t.trim().is_empty());
+    // a scan that would lose pages is refused; a text PDF keeps its text and names what is missing
+    if let Some(lim) = images.filter(|_| over && no_text) {
+        return Err(Fail::TooLarge(format!(
+            "its scanned pages give more than {} images, the most one request may hold",
+            lim.max_items
+        )));
+    }
+    if no_text && found.is_empty() {
         return Err(match skipped.into_iter().next() {
             Some((page, why)) => Fail::NoPageImages {
                 pages: out.len(),

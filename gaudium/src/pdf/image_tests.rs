@@ -276,6 +276,17 @@ fn page_images_are_bounded() {
         e.to_string(),
         "the PDF is too large: its scanned pages give more than 2 images, the most one request may hold"
     );
+    // beside a page of text the PDF is still read: the page past the limit says so
+    let mut pages = pages;
+    pages.push(PageSpec {
+        content: b"BT /F1 12 Tf 72 700 Td (Typed) Tj ET",
+        images: Vec::new(),
+    });
+    let e = extract(&scan(&pages), &Limits::default(), Some(&two)).unwrap();
+    assert_eq!(e.images.len(), 2);
+    assert_eq!(e.skipped, [(3, "one request may hold 2 images".to_string())]);
+    assert!(e.text().contains("[an image of this page was not read: one request may hold 2 images]"));
+    assert!(e.text().contains("Typed"));
     // data shorter than half the rows: not read
     let file = scan(&[PageSpec {
         content: DRAW,
