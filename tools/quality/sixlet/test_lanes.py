@@ -87,8 +87,15 @@ class Lanes(unittest.TestCase):
         log, out = example(4)
         answers = lanes.b2.jsonl(out)
         answers[1]["prompt_tokens"] = 2
-        with self.assertRaisesRegex(ValueError, "identical prompt"):
-            lanes.measure(raw, log.replace(DIGEST, hashlib.sha256(raw).hexdigest()), jsonl(answers))
+        log = log.replace(DIGEST, hashlib.sha256(raw).hexdigest())
+        greedy = log.replace("--temperature 0.7", "--temperature 0")
+        with self.assertRaisesRegex(ValueError, "identical greedy prompt"):
+            lanes.measure(raw, greedy, jsonl(answers))
+        # The engine seeds each sampled request with seed ^ (index << 16),
+        # so a sampled duplicate may differ and is not compared.
+        with self.assertRaises(ValueError) as caught:
+            lanes.measure(raw, log, jsonl(answers))
+        self.assertNotIn("identical", str(caught.exception))
 
     def test_batch_clock(self):
         two, four = lanes.compare(PROMPTS, [example(2), example(4)], queue_clock=True)["runs"]

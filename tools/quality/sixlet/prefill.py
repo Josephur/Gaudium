@@ -16,20 +16,13 @@ from screen import require
 
 
 WIDE = {"--q4-prompt-128": 128, "--q4-prompt-256": 256}
-SIZE = r"([0-9]+\.[0-9]+)"
-LAYOUT = re.compile(r"layout ready: lanes=1 \(width=1\) max_ctx=(\d+) \(nch=(\d+)\) HBM=" + SIZE +
-                    r" GiB \(weights=" + SIZE + " GiB, kv=" + SIZE + " GiB, recurrent=" + SIZE +
-                    " GiB, scratch=" + SIZE + r" MiB\)")
 PROGRAM = re.compile(r"T(\d+) 40-layer Compact-MME DAGs ready \(sections=(\d+), free_pages=(\d+)\)")
 RESET = re.compile(r"prompt and reset programs ready \(free_pages=(\d+)\)")
 
 
 def programs(records, cfg, ctx):
-    shape = LAYOUT.fullmatch(records[0])
-    require(shape and int(shape[1]) == ctx and int(shape[2]) == ctx // 4096, "mismatched single-lane layout")
-    total, weights, kv, recurrent, scratch = map(float, shape.groups()[2:])
-    require(0 < total <= 93 and min(weights, kv, recurrent, scratch) > 0 and
-            weights + kv + recurrent + scratch / 1024 <= total + .021, "invalid device plan")
+    plan = lanes.device_plan(records[0])
+    require((plan["lanes"], plan["width"], plan["max_ctx"]) == (1, 1, ctx), "mismatched single-lane layout")
     plans = {}
     previous = 16384
     for record in records[1:]:
@@ -62,11 +55,10 @@ def programs(records, cfg, ctx):
         rest = rest[1:]
     require(not split or reset, "missing split program reset")
     require(len(rest) == 1, "extra or missing program or upload record")
-    upload = re.fullmatch("weights uploaded in " + SIZE + "s", rest[0])
+    upload = re.fullmatch("weights uploaded in " + lanes.SIZE + "s", rest[0])
     require(upload and 0 < float(upload[1]) < math.inf, "missing or invalid model upload")
-    return dict(programs=plans, reset_free_pages=reset_free, upload_s=float(upload[1]),
-                hbm_gib=total, weights_gib=weights, kv_gib=kv,
-                recurrent_gib=recurrent, scratch_mib=scratch)
+    del plan["lanes"], plan["width"], plan["max_ctx"]
+    return dict(programs=plans, reset_free_pages=reset_free, upload_s=float(upload[1]), **plan)
 
 
 def cohort(rows):
@@ -140,6 +132,7 @@ def measure(raw, log, text):
 
 def compare(raw, runs, *, allow_kernel_change=False):
     require(len(runs) >= 2, "provide at least two runs")
+    require(len({log for log, _ in runs}) == len(runs), "the same log was given twice")
     stats = []
     for log, text in runs:
         cfg, answers, report = measure(raw, log, text)

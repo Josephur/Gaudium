@@ -94,8 +94,10 @@ with 2–64 lanes and a 4,096-position context. Use the same BF16 model,
 kernel bundle, generation options and input bytes in all runs. Each
 JSONL request needs a unique string `id`, an array of `prompt_ids` and
 a positive `max_new`. The [two-lane short suite](b2.md) provides a small
-input that exercises lane reuse. The CLI must apply the same seed to
-each request. An input at position 4,095 can still produce one output.
+input that exercises lane reuse. The CLI seeds request `i` (counted
+from zero in the prompt file) with `seed ^ (i << 16)`, so two runs of the
+same file give each request the same seed. An input at position 4,095
+can still produce one output.
 
 For each run, capture the following in one log.
 
@@ -104,21 +106,27 @@ For each run, capture the following in one log.
 2. Log the shell-quoted, non-secret batch arguments on one line starting
    with `--q4-direct-batch`. Include `--model`, `--kernels`, `--lanes`,
    `--max-ctx 4096`, `--max-new`, `--seed`, `--temperature`, `--prompts`
-   and `--out`. Preserve any `--top-k`, `--top-p` or `--no-eos` setting.
+   and `--out`. Preserve any `--h6 <path>`, `--top-k`, `--top-p` or
+   `--no-eos` setting.
    Keep credentials and device grants out of the log.
-3. Capture the layout, program, lane and completion lines from the engine
-   and the exit status from GNU time in verbose mode. Save the actual
+3. Capture the layout, program, upload, lane and completion lines from
+   the engine (stderr, prefix `[q4-batch]`) and the exit status from GNU
+   time in verbose mode. The engine prints one `lane=` timing record per
+   completed request, in completion order. Save the actual
    output JSONL in its original completion order.
 
 ```bash
 python3 -B "$src/test_lanes.py"
+python3 -B "$src/test_main_format.py"
 python3 -B "$src/lanes.py" --prompts "$prompts" \
     --run "$small_log" "$small_answers" --run "$large_log" "$large_answers"
 ```
 
 The checker reconstructs admissions from real prompt and output lengths.
 It checks refill order, EOS location, caps, total steps, timing and every
-output ID. It also compares repeated prompts within each run. Wall rate
+output ID. In greedy runs it also requires repeated prompts with the
+same limit to give the same output. Sampled duplicates use different
+seeds and are not compared. Wall rate
 includes all prompt and generation steps. The first-token percentiles
 start at lane admission and exclude time waiting for a lane. Per-lane
 decode divides outputs after the first by summed lane decode time.
@@ -176,13 +184,21 @@ output IDs, EOS decisions, repeated prompts, rates and the total step
 count. The reconstruction relies on the recorded program inventory and
 the greedy panel selection rule. It cannot prove individual dispatches.
 
+The [format test](test_main_format.py) renders every record from the
+format strings in the engine source and checks both tools against them,
+so a change to the printed records fails it. Both tools refuse the same
+log given twice and a device plan whose parts exceed its total.
+
 For the extended 256-row build, retain the reset program's free page
 count before the upload record. Up to 303,104 allocated positions, that
 build uses ten sections and handles remainders with eight-row and
 single-row steps. At 307,200 positions and above it uses twenty sections
 and only single-row steps for the remainder. The checker requires a
 separate reset record in that case. It accepts older short-context runs
-without this record and reports the corresponding count as null.
+without this record and reports the corresponding count as null. The
+engine on main limits `--q4-prompt-256` to 49,152 positions and prints
+no reset record. That part of the checker applies to the older
+extended build only.
 
 For a mixture of retrieval prompts and shorter tasks, the report splits
 the longest inputs from all shorter requests. Within each group it uses

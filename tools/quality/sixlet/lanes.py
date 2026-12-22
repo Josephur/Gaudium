@@ -18,8 +18,10 @@ from screen import require, valid
 
 
 ROW = re.compile(r"lane=(?P<lane>\d+) " + b2.LANE)
-LAYOUT = re.compile(r"layout ready: lanes=(\d+) \(width=(\d+)\) max_ctx=4096 \(nch=1\) HBM=([\d.]+) GiB "
-                    r"\(weights=\d+\.\d+ GiB, kv=\d+\.\d+ GiB, recurrent=\d+\.\d+ GiB, scratch=\d+\.\d+ MiB\)")
+SIZE = r"([0-9]+\.[0-9]+)"
+LAYOUT = re.compile(r"layout ready: lanes=(\d+) \(width=(\d+)\) max_ctx=(\d+) \(nch=(\d+)\) HBM=" + SIZE +
+                    r" GiB \(weights=" + SIZE + " GiB, kv=" + SIZE + " GiB, recurrent=" + SIZE +
+                    " GiB, scratch=" + SIZE + r" MiB\)")
 PANEL = re.compile(r"T(\d+) 40-layer Compact-MME DAGs ready \(sections=\d+, free_pages=\d+\)")
 BATCH = "[q4-batch] "
 
@@ -39,6 +41,19 @@ def inputs(raw, ctx=b2.CTX):
     return rows
 
 
+def device_plan(record):
+    """Parse and check the engine's one-line device memory plan."""
+    shape = LAYOUT.fullmatch(record)
+    require(shape, "missing or malformed device layout")
+    count, width, ctx, chunks = map(int, shape.groups()[:4])
+    total, weights, kv, recurrent, scratch = map(float, shape.groups()[4:])
+    require(ctx and ctx % 4096 == 0 and chunks == ctx // 4096, "inconsistent layout context")
+    require(0 < total <= 93 and min(weights, kv, recurrent, scratch) > 0 and
+            weights + kv + recurrent + scratch / 1024 <= total + .021, "invalid device plan")
+    return dict(lanes=count, width=width, max_ctx=ctx, hbm_gib=total, weights_gib=weights,
+                kv_gib=kv, recurrent_gib=recurrent, scratch_mib=scratch)
+
+
 def unsigned(text):
     require(re.fullmatch(r"\+?[0-9]+", text), "invalid unsigned argument")
     value = int(text)
@@ -55,10 +70,10 @@ def sampler_float(text):
 def invocation(lines, digest, *, switches=()):
     commands = [s for s in lines if s.startswith("--q4-direct-batch ")]
     require(len(commands) == 1, "record exactly one batch argument line")
-    flags = {"--h6", "--no-eos", *switches}
+    flags = {"--no-eos", *switches}
     required = {"--model", "--kernels", "--lanes", "--max-ctx", "--max-new",
                 "--seed", "--temperature", "--prompts", "--out"}
-    allowed = required | flags | {"--top-k", "--top-p"}
+    allowed = required | flags | {"--h6", "--top-k", "--top-p"}
     args = iter(shlex.split(commands[0])[1:])
     options = {}
     for flag in args:
@@ -119,25 +134,28 @@ def measure(raw, log, text, *, queue_clock=False):
     lines = log.splitlines()
     lanes, config = settings(lines, hashlib.sha256(raw).hexdigest())
     order = replay(requests, answers, lanes, "--no-eos" in config)
-    repeats = {}
-    for q in requests:
-        signature = (tuple(q["prompt_ids"]), q["max_new"])
-        r = answers[q["id"]]
-        response = r["generated_ids"], r["stopped_by_eos"]
-        require(repeats.setdefault(signature, response) == response,
-                f"{q['id']}: identical prompt and seed yielded different results")
+    # The engine seeds request i with seed ^ (i << 16), so only greedy
+    # requests with the same prompt and limit must repeat exactly.
+    if sampler_float(config["--temperature"]) == 0:
+        repeats = {}
+        for q in requests:
+            signature = (tuple(q["prompt_ids"]), q["max_new"])
+            r = answers[q["id"]]
+            response = r["generated_ids"], r["stopped_by_eos"]
+            require(repeats.setdefault(signature, response) == response,
+                    f"{q['id']}: identical greedy prompt yielded different results")
     records = [line[len(BATCH):] for line in lines if line.startswith(BATCH)]
-    layout = LAYOUT.fullmatch(records[0])
+    require(records, "no batch records")
+    plan = device_plan(records[0])
     panel = PANEL.fullmatch(records[1]) if len(records) > 1 else None
-    require(layout and panel,
-            "expected a uniform layout and one K=0 panel")
+    require(plan["max_ctx"] == 4096 and panel,
+            "expected a uniform 4K layout and one K=0 panel")
     i = 3 if len(records) > 2 and re.fullmatch(r"weights uploaded in [0-9]+\.[0-9]+s", records[2]) else 2
     require(len(records) == i + len(order) + 1 and records[-1].startswith("DONE:") and
             all(v.startswith("lane=") for v in records[i:-1]), "unexpected or out-of-order batch records")
-    b, w, gib = layout.groups()
-    require(int(b) == lanes and lanes <= int(w) and int(w) in (2, 4, 8, 16, 32, 64) and
-            panel[1] == w and
-            0 < float(gib) <= 93, "unexpected batch shape or footprint")
+    b, w, gib = plan["lanes"], plan["width"], plan["hbm_gib"]
+    require(b == lanes and lanes <= w and w in (2, 4, 8, 16, 32, 64) and
+            int(panel[1]) == w, "unexpected batch shape or footprint")
     totals = [b2.parse(b2.K0_DONE, v) for v in records if v.startswith("DONE:")]
     timings = [b2.parse(ROW, v) for v in records if v.startswith("lane=")]
     require(len(totals) == 1 and len(timings) == len(order), "missing or extra timing rows")
@@ -159,7 +177,7 @@ def measure(raw, log, text, *, queue_clock=False):
     b2.rate(prompt + generated, wall, done["total_tps"], .051, .051)
     ttft = sorted(r["ttft_ms"] for r in timings)
     dec = sum(r["decode_ms"] for r in timings)
-    stats = dict(lanes=lanes, width=int(w), hbm_gib=float(gib), requests=n, refills=max(0, n-lanes),
+    stats = dict(lanes=lanes, width=w, hbm_gib=gib, requests=n, refills=max(0, n-lanes),
                  eos=sum(a["stopped_by_eos"] for a in answers.values()), prompt=prompt, generated=generated,
                  steps=steps, mean_active_lanes=(prompt+generated-n)/steps, ms_per_step=wall/steps,
                  wall_ms=wall, output_tps=1000*generated/wall,
@@ -176,6 +194,7 @@ def measure(raw, log, text, *, queue_clock=False):
 
 def compare(raw, runs, *, queue_clock=False):
     require(len(runs) >= 2, "provide at least two runs")
+    require(len({log for log, _ in runs}) == len(runs), "the same log was given twice")
     baseline = None
     stats = []
     for log, answers in runs:
