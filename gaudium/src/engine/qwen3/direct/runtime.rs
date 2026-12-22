@@ -1022,9 +1022,10 @@ pub(super) fn run(
     }
     if layout.context() < layout.program() {
         eprintln!(
-            "[gaudium] Direct {source}: a context of {} positions runs the {}-position programs; its memory is that of their layout (K/V for {} positions)",
+            "[gaudium] Direct {source}: a context of {} positions runs the {}-position programs; its K/V caches and paged attention cover {} rows, its RoPE tables {}",
             layout.context(),
             layout.program(),
+            layout.kv_rows(),
             layout.program(),
         );
     }

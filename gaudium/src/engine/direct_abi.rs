@@ -49,6 +49,48 @@ fn etype(op: Operand) -> Element {
     }
 }
 
+/// A signature dimension that the view sets, from 1 up to `max`: the extent of a cache that
+/// follows the served context. One such dimension per operand at most.
+pub(crate) const fn extent(max: u32) -> u32 {
+    EXTENT | max
+}
+const EXTENT: u32 = 1 << 31;
+
+/// `dims` with its extent dimension (see [`extent`]) set from a view of `bytes` bytes of `el`.
+// TODO(rusty-bends-overhaul): a resolved operand is dense, holds exactly the view's bytes, and its
+// extent is positive and no larger than the signature allows.
+pub(crate) fn resolve(dims: &[u32], el: Element, bytes: u64) -> Option<Vec<u32>> {
+    let fixed = dims
+        .iter()
+        .filter(|&&d| d & EXTENT == 0)
+        .try_fold(el.bytes(), |p, &s| p.checked_mul(u64::from(s)))?;
+    let mut out = dims.to_vec();
+    match dims.iter().position(|&d| d & EXTENT != 0) {
+        None => Some(out),
+        Some(i) if dims[i + 1..].iter().all(|&d| d & EXTENT == 0) => {
+            let n = bytes / fixed;
+            (fixed != 0 && bytes % fixed == 0 && n >= 1 && n <= u64::from(dims[i] & !EXTENT)).then(|| {
+                out[i] = n as u32;
+                out
+            })
+        }
+        Some(_) => None,
+    }
+}
+
+/// Whether concrete `dims` are those of signature dimensions `sig` (an extent dimension takes
+/// any value from 1 up to its bound).
+pub(crate) fn dims_match(sig: &[u32], dims: &[u32]) -> bool {
+    sig.len() == dims.len()
+        && sig.iter().zip(dims).all(|(&s, &d)| {
+            if s & EXTENT == 0 {
+                s == d
+            } else {
+                (1..=s & !EXTENT).contains(&d)
+            }
+        })
+}
+
 impl Sig {
     // TODO(rusty-bends-overhaul): every touched byte belongs to an exact
     // dense operand and no write aliases another live input or output.
@@ -70,12 +112,13 @@ impl Sig {
         for (i, v) in args.iter().enumerate() {
             let span = v.buffer;
             let el = etype(self.ops[i]);
-            let check = self.dims[i]
+            let dims = resolve(self.dims[i], el, span.bytes()).ok_or(PacketError::Job)?;
+            let check = dims
                 .iter()
                 .try_fold(el.bytes(), |p, &s| p.checked_mul(u64::from(s)));
             if !span.address().is_multiple_of(CACHE_LINE)
                 || check != Some(span.bytes())
-                || *v != Tensor::dense(span, self.dims[i])?
+                || *v != Tensor::dense(span, &dims)?
             {
                 return Err(PacketError::Job);
             }
@@ -105,9 +148,12 @@ impl Program {
     pub(crate) fn args_with_scalars(self, views: &[Span], scalars: &[u32]) -> Result<Vec<Tensor>> {
         let args = views
             .iter()
-            .zip(self.sig.dims)
-            .map(|(&part, dims)| Tensor::dense(part, dims))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+            .zip(self.sig.dims.iter().zip(self.sig.ops))
+            .map(|(&part, (dims, &op))| {
+                let dims = resolve(dims, etype(op), part.bytes()).ok_or("a view outside its extent")?;
+                Ok(Tensor::dense(part, &dims)?)
+            })
+            .collect::<Result<Vec<_>>>()?;
         if args.len() != views.len()
             || !matches!(
                 (self.spec.validate)(&args, scalars, &self.sig.space),
@@ -623,6 +669,34 @@ mod tests {
             prog.sig.validate(&tensors, &[42], &other_space),
             Err(PacketError::Job)
         );
+    }
+
+    #[test]
+    fn an_extent_dimension_takes_the_views_size_within_its_bound() {
+        let prog = signature!(
+            "test_extent.o",
+            ZERO_PIN,
+            space([1, 1, 1, 1, 1], [1, 1, 1, 1, 1]),
+            [],
+            Input(F32) => [16, extent(4)],
+            Output(F32) => [16]
+        );
+        let slab = Arena::hbm(0x1001_6000_8000_0000, 1 << 20).unwrap().backing();
+        let out = slab.subspan(4096, 64).unwrap();
+        for n in 1..=4u64 {
+            let inp = slab.subspan(0, 64 * n).unwrap();
+            let args = prog.args(&[inp, out]).unwrap();
+            assert_eq!(args[0], Tensor::dense(inp, &[16, n as u32]).unwrap());
+            assert!(dims_match(prog.sig.dims[0], &[16, n as u32]));
+        }
+        // past the bound, not a whole row, or empty
+        for bytes in [64 * 5, 96, 0] {
+            assert!(prog.args(&[slab.subspan(0, bytes).unwrap_or(out), out]).is_err() || bytes == 0);
+        }
+        assert!(!dims_match(prog.sig.dims[0], &[16, 5]) && !dims_match(prog.sig.dims[0], &[16, 0]));
+        assert!(!dims_match(prog.sig.dims[0], &[8, 2]) && !dims_match(prog.sig.dims[0], &[16]));
+        assert_eq!(resolve(&[16, extent(4)], F32, 64 * 3), Some(vec![16, 3]));
+        assert_eq!(resolve(&[extent(4), extent(4)], F32, 64), None, "one extent per operand");
     }
 
     #[test]

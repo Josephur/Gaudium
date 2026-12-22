@@ -3,6 +3,12 @@
 //! independently and retains the checkpoint's sliding window.
 use super::*;
 
+/// The third dimension of a layer's whole K/V cache, pages × 4 heads, follows the served context:
+/// up to the 64 pages (262,144 positions) one chronological fold takes (`gaudium_attn_combine`).
+const KV: u32 = crate::engine::direct_abi::extent(64 * 4);
+/// The group cursor lines, one per 16,384-row group of the served context (up to 16).
+const GROUP_LINES: u32 = crate::engine::direct_abi::extent(16);
+
 const ATTN_PREPRQ_PIN: [u8; 48] = pin("b8a79fc2e2852f1d62a4d2768fb23afdd88250a02c5b426cc83758f826ce9ba4551d8e0f0b533df246d48fc549c0ebf2");
 const DS_CTXR_PIN: [u8; 48] = pin("67a4d8a838ad407ac1c6741f30ed712dac0c872aa554ae45701c56dc01faeda1ff76d4125ef914afba369c7da4c7420b");
 const DS_SOFTR_PIN: [u8; 48] = pin("179969571b8e7e8b37cdb24c75c6bf9640278c038ca106d58b8a8e1c7cdd8e28192a3796492a1f1fbf04180ae33b8bcc");
@@ -13,7 +19,7 @@ macro_rules! page {
         guid: "gaudium_attn_prep",
         params: &[0],
         program: signature!("attn_prep_gaudi2.o",ATTN_PREP_PIN,space([28,1,1,1,1],[2,1,1,1,1]),[$t,0,1,4096],
-            Input(Bf16)=>[12288,$t],Input(Bf16)=>[1024,$t],Input(Bf16)=>[1024,$t],Input(F32)=>[256],Input(F32)=>[256],Input(F32)=>[128,262144],Input(F32)=>[128,262144],Input(I32)=>[1],Output(Bf16)=>[256,6 * $t,4],Output(Bf16)=>[256,4096,256],Output(Bf16)=>[256,4096,256]),
+            Input(Bf16)=>[12288,$t],Input(Bf16)=>[1024,$t],Input(Bf16)=>[1024,$t],Input(F32)=>[256],Input(F32)=>[256],Input(F32)=>[128,262144],Input(F32)=>[128,262144],Input(I32)=>[1],Output(Bf16)=>[256,6 * $t,4],Output(Bf16)=>[256,4096,KV],Output(Bf16)=>[256,4096,KV]),
     }
     };
     // Paired 512-row prompt tiles: the same, with the queries then scaled
@@ -23,7 +29,7 @@ macro_rules! page {
         guid: "gaudium_attn_prepq",
         params: &[0],
         program: signature!("attn_preprq_gaudi2.o",ATTN_PREPRQ_PIN,space([28,$t,1,1,1],[28,u32::div_ceil($t, 24),1,1,1]),[$t,0,1,4096],
-            Input(Bf16)=>[12288,$t],Input(Bf16)=>[1024,$t],Input(Bf16)=>[1024,$t],Input(F32)=>[256],Input(F32)=>[256],Input(F32)=>[128,262144],Input(F32)=>[128,262144],Input(I32)=>[1],Output(Bf16)=>[256,6 * $t,4],Output(Bf16)=>[256,4096,256],Output(Bf16)=>[256,4096,256]),
+            Input(Bf16)=>[12288,$t],Input(Bf16)=>[1024,$t],Input(Bf16)=>[1024,$t],Input(F32)=>[256],Input(F32)=>[256],Input(F32)=>[128,262144],Input(F32)=>[128,262144],Input(I32)=>[1],Output(Bf16)=>[256,6 * $t,4],Output(Bf16)=>[256,4096,KV],Output(Bf16)=>[256,4096,KV]),
     }
     };
     // Prompt tiles: every TPC takes a block of rows of all 28 head points.
@@ -32,7 +38,7 @@ macro_rules! page {
         guid: "gaudium_attn_prep",
         params: &[0],
         program: signature!("attn_prepr_gaudi2.o",ATTN_PREPR_PIN,space([28,$t,1,1,1],[28,u32::div_ceil($t, 24),1,1,1]),[$t,0,1,4096],
-            Input(Bf16)=>[12288,$t],Input(Bf16)=>[1024,$t],Input(Bf16)=>[1024,$t],Input(F32)=>[256],Input(F32)=>[256],Input(F32)=>[128,262144],Input(F32)=>[128,262144],Input(I32)=>[1],Output(Bf16)=>[256,6 * $t,4],Output(Bf16)=>[256,4096,256],Output(Bf16)=>[256,4096,256]),
+            Input(Bf16)=>[12288,$t],Input(Bf16)=>[1024,$t],Input(Bf16)=>[1024,$t],Input(F32)=>[256],Input(F32)=>[256],Input(F32)=>[128,262144],Input(F32)=>[128,262144],Input(I32)=>[1],Output(Bf16)=>[256,6 * $t,4],Output(Bf16)=>[256,4096,KV],Output(Bf16)=>[256,4096,KV]),
     }
     };
 }
@@ -141,7 +147,7 @@ macro_rules! vnat8_pages {
             params: &[],
             program: signature!("attn_vnat8p_gaudi2.o",VN8P_PIN,
                 space([256,4,1,1,1],[11,4,1,1,1]),[0x3f800000,4],
-                Input(Bf16)=>[256,4096,256],Input(I32)=>[2],Output(Fp8_143)=>[256,4096,256]),
+                Input(Bf16)=>[256,4096,KV],Input(I32)=>[2],Output(Fp8_143)=>[256,4096,KV]),
         }
     };
 }
@@ -157,7 +163,7 @@ macro_rules! vnat8_rows {
             params: &[$slot],
             program: signature!("attn_vnat8r_gaudi2.o",VN8R_PIN,
                 space([32,4,1,1,1],[3,2,1,1,1]),[0x3f800000,4,$slot],
-                Input(Bf16)=>[256,4096,256],Input(I32)=>[4],Output(Fp8_143)=>[256,4096,256]),
+                Input(Bf16)=>[256,4096,KV],Input(I32)=>[4],Output(Fp8_143)=>[256,4096,KV]),
         }
     };
 }
@@ -171,7 +177,7 @@ macro_rules! cursors {
             params: &[],
             program: signature!("attn_cursors_gaudi2.o",CURSORS_PIN,
                 space([1,1,1,1,1],[1,1,1,1,1]),[16384],
-                Input(I32)=>[1],Output(I32)=>[32,16]),
+                Input(I32)=>[1],Output(I32)=>[32,GROUP_LINES]),
         }
     };
 }
@@ -186,7 +192,7 @@ macro_rules! stage {
             params: &[$limit],
             program: signature!("attn_stage_gaudi2.o",STAGE_PIN,
                 space([24,1,1,1,1],[1,1,1,1,1]),[512,24,$limit],
-                Input(I32)=>[1],Input(Bf16)=>[256,4096,256],Input(Fp8_143)=>[256,4096,256],
+                Input(I32)=>[1],Input(Bf16)=>[256,4096,KV],Input(Fp8_143)=>[256,4096,KV],
                 Output(Bf16)=>[256,4096,4],Output(Fp8_143)=>[256,4096,4],Output(I32)=>[32]),
         }
     };

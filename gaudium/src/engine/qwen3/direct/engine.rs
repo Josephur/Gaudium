@@ -68,7 +68,7 @@ impl Proposals {
         match self {
             Self::DSpine { dc, .. } => {
                 let gs = super::graphs(model, dc);
-                let layout = super::layout::Layout::plan(&gs, cache)?.serving(ctx)?;
+                let layout = super::layout::Layout::plan_ctx(&gs, cache, ctx)?;
                 Ok((gs, layout))
             }
             Self::Seed { .. } => {
@@ -76,7 +76,7 @@ impl Proposals {
                     return Err("unsupported Direct Qwen3.8 context".into());
                 }
                 let gs = super::seed_graphs(model, super::program_context(ctx));
-                let layout = super::layout::Layout::plan_seed(&gs, cache)?.serving(ctx)?;
+                let layout = super::layout::Layout::plan_seed_ctx(&gs, cache, ctx)?;
                 Ok((gs, layout))
             }
         }

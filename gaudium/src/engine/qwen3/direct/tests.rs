@@ -594,8 +594,9 @@ fn only_overlapping_full_width_text_prompts_pair() {
     assert_eq!(pair_len(usize::MAX, usize::MAX, false, false), None);
 }
 
-// Every multiple of 4,096 positions up to 262,144 is served: above one page on the long programs
-// and their layout, with no position at or past the context asked.
+// Every multiple of 4,096 positions up to 262,144 is served: above one page on the long programs,
+// with K/V caches, workspace and FP8 values of the whole 16,384-row groups that cover the context,
+// and no position at or past the context asked.
 #[test]
 fn any_page_multiple_runs_the_programs_of_its_size_limited_to_itself() -> Result<()> {
     for n in [KV_CHUNK + 1, KV_CHUNK - 1, LONG + KV_CHUNK, 12_288 + 512, 0] {
@@ -614,9 +615,19 @@ fn any_page_multiple_runs_the_programs_of_its_size_limited_to_itself() -> Result
         // the drafter, the programs and their layout are those of the program context
         assert_eq!(d.ring, if ctx == KV_CHUNK { 0 } else { RING }, "{ctx}");
         let gs = graphs(&s, &d);
-        let l = layout::Layout::plan(&gs, true)?.serving(ctx)?;
+        let l = layout::Layout::plan_ctx(&gs, true, ctx)?;
         assert_eq!((l.context(), l.program(), l.long()), (ctx, program_context(ctx), ctx > KV_CHUNK));
         if ctx > KV_CHUNK {
+            let rows = ctx.next_multiple_of(4 * KV_CHUNK);
+            assert_eq!(l.kv_rows(), rows);
+            // 16 attention layers, a key and a value cache each
+            assert_eq!(l.pinned_kv, 32 * rows * 2048, "{ctx}");
+            assert_eq!(l.fields["L63_kcache"].bytes, rows * 2048);
+            // the layout shrinks by the K/V and workspace of the groups it leaves out, no more
+            let saved = (whole.pinned_kv - l.pinned_kv) + (whole.fields["#attention"].bytes - l.fields["#attention"].bytes);
+            assert!((whole.bytes - l.bytes).abs_diff(saved) < 4096, "{ctx}");
+        }
+        if ctx == LONG {
             let fields = |l: &layout::Layout| l.fields.iter().map(|(k, f)| (k.clone(), f.offset, f.bytes)).collect::<Vec<_>>();
             assert_eq!((l.bytes, l.pinned_kv, fields(&l)), (whole.bytes, whole.pinned_kv, fields(&whole)));
         }
@@ -626,10 +637,10 @@ fn any_page_multiple_runs_the_programs_of_its_size_limited_to_itself() -> Result
         assert!(request_widths(ctx, &[15, 7], edge, &p).is_err(), "{ctx}");
         // a layout serves no context it was not built for
         let other = if ctx == KV_CHUNK { 8_192 } else { KV_CHUNK };
-        assert!(layout::Layout::plan(&gs, true)?.serving(other).is_err(), "{ctx}");
-        assert!(layout::Layout::plan(&gs, true)?.serving(ctx + 1).is_err(), "{ctx}");
+        assert!(layout::Layout::plan_ctx(&gs, true, other).is_err(), "{ctx}");
+        assert!(layout::Layout::plan_ctx(&gs, true, ctx + 1).is_err(), "{ctx}");
     }
-    assert!(whole.serving(LONG + KV_CHUNK).is_err());
+    assert!(layout::Layout::plan_ctx(&graphs(&s, &long), true, LONG + KV_CHUNK).is_err());
     Ok(())
 }
 
