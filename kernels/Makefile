@@ -77,7 +77,8 @@ sim-run: $(KDIR)/gdn_postd_gaudi2.o $(KDIR)/gdn_postdz_gaudi2.o $(KDIR)/gdn_post
   $(KDIR)/attn_post_f32_g2q8_gaudi2.o $(KDIR)/attn_post_f32_fp8_g2q8_gaudi2.o $(KDIR)/gdn_postd_k16r2s_gaudi2.o $(KDIR)/gdn_postd_fp8_k16r2s_gaudi2.o \
   $(KDIR)/moe_idx_gu_gaudi2.o $(KDIR)/moe_idx_gu_fp8_gaudi2.o $(KDIR)/moe_routesg_gaudi2.o $(KDIR)/hc_norm_gaudi2.o \
   $(KDIR)/moe_idx_dn_gaudi2.o $(KDIR)/moe_idx_dn_fp8_gaudi2.o $(KDIR)/moe_idx_sum_gaudi2.o \
-  $(KDIR)/steer_gaudi2.o $(KDIR)/libgaudium_tpc.so $(KDIR)/libgaudium_st.so $(KDIR)/libgaudium_sr.so
+  $(KDIR)/steer_gaudi2.o $(KDIR)/libgaudium_tpc.so $(KDIR)/libgaudium_st.so $(KDIR)/libgaudium_sr.so \
+  $(KDIR)/ik_deq_w4_gu_gaudi2.o $(KDIR)/ik_deq_w4_dn_gaudi2.o $(KDIR)/ik_deq_w8_gu_gaudi2.o $(KDIR)/ik_deq_w8_dn_gaudi2.o $(KDIR)/libgaudium_ik.so
 	LD_LIBRARY_PATH=$(HABANA_TOOLS)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH} $(KDIR)/sim_check $(KDIR)
 
 clean:

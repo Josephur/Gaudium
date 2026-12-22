@@ -67,7 +67,6 @@ mod ple_storage;
 pub mod mtp;
 pub mod packer;
 use super::host_pick as pick;
-mod prof;
 use crate::engine::qwen4_ple_cache::Batch as PleBatch;
 mod readout;
 pub mod ref_twin;
@@ -2231,7 +2230,7 @@ pub struct Qwen4Engine {
     /// Active FP8 activation-scale calibrator (`EngineConfig::fp8_calibrate`).
     calib: Option<ActCalibrator>,
     /// Device-trace windows (`--profile-steps`).
-    prof: Option<prof::Q4ProfRt>,
+    prof: Option<crate::engine::prof_rt::ProfRt>,
     /// The live record the dashboard reads (load phases, HBM ledger, request and launch stats).
     pub(super) live: Arc<LiveReporter>,
     pub(super) drain_failed: bool,
@@ -4274,7 +4273,7 @@ impl Qwen4Engine {
             last_reset_ms: 0.0,
             check: (0, 0),
             calib: cfg.fp8_calibrate.then(ActCalibrator::new),
-            prof: prof_obj.map(prof::Q4ProfRt::new),
+            prof: prof_obj.map(|p| crate::engine::prof_rt::ProfRt::new(p, "qwen4")),
             live,
             drain_failed: false,
             lanes,

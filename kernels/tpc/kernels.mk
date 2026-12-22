@@ -755,7 +755,9 @@ IK_FAST_KERNELS := ik_route_r:ik_route_r_gaudi2.c: ik_w4_plan:ik_w4_plan_gaudi2.
   ik_w4_q8:ik_w4_q8_gaudi2.c: ik_w8_q8:ik_w4_q8_gaudi2.c:-DBLK32 \
   ik_w4_gu:ik_w4_mv_gaudi2.c:-DGU ik_w4_dn:ik_w4_mv_gaudi2.c: \
   ik_w8_gu:ik_w4_mv_gaudi2.c:-DGU+-DW8 ik_w8_dn:ik_w4_mv_gaudi2.c:-DW8 \
-  ik_w4_comb:ik_w4_comb_gaudi2.c: ik_softcap:ik_softcap_gaudi2.c: ik_mcap:ik_mcap_gaudi2.c:
+  ik_w4_comb:ik_w4_comb_gaudi2.c: ik_softcap:ik_softcap_gaudi2.c: ik_mcap:ik_mcap_gaudi2.c: \
+  ik_deq_w4_gu:ik_deq_gaudi2.c:-DGU ik_deq_w4_dn:ik_deq_gaudi2.c: \
+  ik_deq_w8_gu:ik_deq_gaudi2.c:-DGU+-DW8 ik_deq_w8_dn:ik_deq_gaudi2.c:-DW8
 define IK_FAST_RULE
 $$(KDIR)/$(1)_gaudi2.o: $$(TPC_SRC)/$(2) $$(TPC_SRC)/ik_common.h $$(IK_MV_DEPS) | $$(KDIR)
 	cd $$(TPC_SRC) && $$(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off $(subst +, ,$(3)) -x c++ -c $(2) -o $$@

@@ -36,7 +36,7 @@ struct Buf {
     std::vector<uint64_t> sizes;      // fastest dimension first
     std::vector<uint8_t> bytes;
     uint8_t* sparse = nullptr;
-    size_t esize() const { return dt == DATA_F8_143 || dt == DATA_U8 ? 1 : dt == DATA_BF16 ? 2 : 4; }
+    size_t esize() const { return dt == DATA_F8_143 || dt == DATA_U8 || dt == DATA_I8 ? 1 : dt == DATA_BF16 || dt == DATA_F16 ? 2 : 4; }
     size_t count() const { size_t n = 1; for (uint64_t s : sizes) n *= s; return n; }
     Buf(TensorDataType t, std::vector<uint64_t> s) : dt(t), sizes(std::move(s)) { bytes.assign(count() * esize(), 0); }
     float* f32() { return reinterpret_cast<float*>(bytes.data()); }
@@ -45,7 +45,7 @@ struct Buf {
 
 // Gaudi tensor descriptor configuration: data type in bits 2:0 (INT32 2, UINT8 3, BF16 6, FP32 7), the valid-dimension mask in bits
 // 12:8 and the last dimension in bits 18:16; strides in elements.
-static uint32_t dtype_code(TensorDataType t) { return t == DATA_F8_143 ? 0 : t == DATA_U8 ? 3 : t == DATA_F32 ? 7 : t == DATA_BF16 ? 6 : 2; }
+static uint32_t dtype_code(TensorDataType t) { return t == DATA_F8_143 || t == DATA_I8 ? 0 : t == DATA_U8 ? 3 : t == DATA_F32 ? 7 : t == DATA_BF16 ? 6 : t == DATA_F16 ? 8 : 2; }
 
 static tpc_tests::TensorDesc2 descriptor(Buf& b) {
     tpc_tests::TensorDesc2 d;
@@ -600,6 +600,78 @@ static std::string case_moe_expand(Glue& g) {
                     }
                 }
     }
+    return "";
+}
+
+// The Inkling 2 dense prefill form: a layer's packed routed experts (the routed kernels' code and scale pools, laid out as the
+// engine's packer lays them out) expanded to BF16 matrices. Lane i of tile tt holds output row src_row(tt, i) (gate-up: row 2 ch +
+// up of channel ch; down: output row); its scale sits at position 128 (j / 2) + 2 (i / 4) + j % 2 (j = i % 4) of the block's
+// vector. Gate-up columns and down input rows hold channel 128 a + 64 h + l at 128 a + 2 l + h.
+static std::string case_ik_deq(Glue& /*tpc_glue*/) {
+    Glue g;
+    if (!g.open(g_kdir + "/libgaudium_ik.so")) return "cannot load libgaudium_ik.so";
+    const int8_t LV[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+    auto f16_to_f32 = [](uint16_t h) {
+        const uint32_t sgn = (h >> 15) & 1, ex = (h >> 10) & 31, man = h & 1023;
+        const float v = ex == 0 ? std::ldexp(static_cast<float>(man), -24) : std::ldexp(static_cast<float>(1024 + man), static_cast<int>(ex) - 25);
+        return sgn ? -v : v;
+    };
+    auto pair_pos = [](uint64_t c) { return 128 * (c / 128) + 2 * (c % 64) + (c % 128) / 64; };
+    std::mt19937 rng(514);
+    std::string note;
+    constexpr uint64_t NE = 3, EF = 256, HID = 512;
+    for (const bool w8 : {false, true})
+        for (const bool gu : {true, false}) {
+            const uint64_t blk = w8 ? 32 : 16, IN_C = gu ? HID : EF, TL = gu ? EF / 128 : HID / 256, NBLK = IN_C / blk;
+            Buf codes(w8 ? DATA_I8 : DATA_U8, {256, w8 ? IN_C : IN_C / 2, TL, NE}), scales(DATA_F16, {256, NBLK, TL, NE}), lut(DATA_I8, {256});
+            for (size_t i = 0; i < codes.count(); ++i) codes.bytes[i] = static_cast<uint8_t>(rng());
+            if (w8) for (size_t i = 0; i < codes.count(); ++i) if (codes.bytes[i] == 0x80) codes.bytes[i] = 0x81;   // the packer's range is +-127
+            auto* sc = reinterpret_cast<uint16_t*>(scales.bytes.data());
+            for (size_t i = 0; i < scales.count(); ++i) sc[i] = static_cast<uint16_t>(((5 + rng() % 20) << 10) | (rng() & 1023));
+            for (int i = 0; i < 256; ++i) lut.bytes[i] = static_cast<uint8_t>(LV[i % 16]);
+            Buf o0(DATA_BF16, gu ? std::vector<uint64_t>{NE * EF, IN_C} : std::vector<uint64_t>{256 * TL, NE * EF});
+            Buf o1(DATA_BF16, {NE * EF, IN_C});
+            for (size_t i = 0; i < o0.count(); ++i) o0.bf16()[i] = 0x7abc;
+            for (size_t i = 0; i < o1.count(); ++i) o1.bf16()[i] = 0x7abc;
+            std::vector<Buf*> ins = {&codes, &scales};
+            if (!w8) ins.push_back(&lut);
+            std::vector<Buf*> outs = {&o0};
+            if (gu) outs.push_back(&o1);
+            const char* guid = w8 ? (gu ? "gaudium_ik_deq_w8_gu" : "gaudium_ik_deq_w8_dn") : (gu ? "gaudium_ik_deq_w4_gu" : "gaudium_ik_deq_w4_dn");
+            std::string err = simulate(g, guid, ins, outs, {static_cast<uint32_t>(EF)});
+            if (!err.empty()) return std::string(guid) + ": " + err;
+            const uint64_t vectors = NE * TL * IN_C;
+            char cyc[96];
+            snprintf(cyc, sizeof(cyc), "%s%s %.1f cycles a vector", note.empty() ? "" : ", ", guid + 14, static_cast<double>(g_cycles) / vectors);
+            note += cyc;
+            for (uint64_t e = 0; e < NE; ++e)
+                for (uint64_t tt = 0; tt < TL; ++tt)
+                    for (uint64_t i = 0; i < 256; ++i) {
+                        const uint64_t j = i % 4, l = i / 4, pos = 128 * (j / 2) + 2 * l + j % 2;
+                        for (uint64_t col = 0; col < IN_C; ++col) {
+                            int code;
+                            if (w8) code = static_cast<int8_t>(codes.bytes[((e * TL + tt) * IN_C + col) * 256 + i]);
+                            else {
+                                const uint8_t byte = codes.bytes[((e * TL + tt) * (IN_C / 2) + col / 2) * 256 + 128 * (col % 2) + i / 2];
+                                code = LV[(byte >> (4 * (i % 2))) & 15];
+                            }
+                            const float s = f16_to_f32(sc[((e * TL + tt) * NBLK + col / blk) * 256 + pos]);
+                            const uint16_t want = f32_to_bf16(static_cast<float>(code) * s);
+                            uint16_t got;
+                            if (gu) {
+                                const uint64_t ch = 128 * tt + 64 * (j % 2) + l, up = j / 2;
+                                got = (up ? o1 : o0).bf16()[col * (NE * EF) + e * EF + pair_pos(ch)];
+                            } else {
+                                const uint64_t row = 256 * tt + 128 * (j / 2) + 2 * l + j % 2;
+                                got = o0.bf16()[(e * EF + pair_pos(col)) * (256 * TL) + row];
+                            }
+                            if (got != want)
+                                return std::string(guid) + ": expert " + std::to_string(e) + " tile " + std::to_string(tt) + " lane " + std::to_string(i) +
+                                       " column " + std::to_string(col) + " differs";
+                        }
+                    }
+        }
+    g_note = note;
     return "";
 }
 
@@ -1757,6 +1829,7 @@ static const Case CASES[] = {
     {"wave_plan_fp8", [](Glue& g) { return case_wave_plan(g, true); }},
     {"moe_expand", case_moe_expand},
     {"moe_pack_ids", case_moe_pack_ids},
+    {"ik_deq", case_ik_deq},
     {"moe_expandd", case_moe_expandd},
     {"moe_ar_expand", [](Glue& g) { return case_moe_ar_expand(g, false); }},
     {"moe_ar_expandd", [](Glue& g) { return case_moe_ar_expand(g, true); }},
@@ -2704,7 +2777,9 @@ int main(int argc, char** argv) {
                              {"GAUDIUM_MOEAR4EXPD_ELF", "moe_ar4_expandd_gaudi2.o"},
                              {"GAUDIUM_STEER_ELF", "steer_gaudi2.o"},
                              {"GAUDIUM_A128PREPP_G8Q4_ELF", "attn128_prepp_g8q4_gaudi2.o"},
-                             {"GAUDIUM_ASOFTPACK_ELF", "attn_softmax_pack_gaudi2.o"}};
+                             {"GAUDIUM_ASOFTPACK_ELF", "attn_softmax_pack_gaudi2.o"},
+                             {"GAUDIUM_IKDQW4GU_ELF", "ik_deq_w4_gu_gaudi2.o"}, {"GAUDIUM_IKDQW4DN_ELF", "ik_deq_w4_dn_gaudi2.o"},
+                             {"GAUDIUM_IKDQW8GU_ELF", "ik_deq_w8_gu_gaudi2.o"}, {"GAUDIUM_IKDQW8DN_ELF", "ik_deq_w8_dn_gaudi2.o"}};
     for (auto& e : elfs) setenv(e[0], (kdir + "/" + e[1]).c_str(), 1);
     gsim::g_kdir = kdir;
     gsim::Glue glue;

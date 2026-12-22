@@ -177,8 +177,35 @@ fn inkling2_spec_draft_k(routed: bool, block: u64, draft_k: &[u64]) -> u64 {
 pub const IK_CHUNK: u64 = 4096;
 /// Largest prefill tile planned into the activation scratch.
 pub const IK_MAX_PREFILL_TILE: u64 = 256;
-/// Largest prefill tile the routed mixture-of-experts form is planned for.
-const IK_ROUTED_MAX_PREFILL_TILE: u64 = 128;
+/// Largest prefill tile planned for a model with routed experts: a tile of at least
+/// `IK_DENSE_PREFILL_MIN_ROWS` rows runs its experts in the dense form, which costs the same per
+/// tile at any width, so the cap is the general one.
+const IK_ROUTED_MAX_PREFILL_TILE: u64 = IK_MAX_PREFILL_TILE;
+/// Smallest prefill tile whose applications expand the layer's packed experts to BF16 and run every
+/// expert for every row on the matrix engine (with the routing weights masking the unselected ones)
+/// in place of the routed W4/W8 kernels. The expansion costs the same at any width; the routed
+/// kernels cost per row-expert pair. Measured on Inkling 2 Mini (#514), whole prompts: a 32-row
+/// tile takes 204 ms dense and 414 ms routed, a 16-row tile 273 ms dense and 242 ms routed. Decode
+/// and verify steps stay routed.
+const IK_DENSE_PREFILL_MIN_ROWS: u64 = 32;
+
+/// The tile widths whose application graphs bound the prefill scratch of a plan with tiles of up
+/// to `tile` rows: the widest tile, and with dense experts there also the widest tile that stays
+/// routed (each form's buffers grow with the width).
+// TODO(rusty-bends-overhaul): every width ik_tile_at can return (<= tile) is bounded by a planned width of the same expert form
+fn ik_plan_app_widths(routed: bool, tile: u64) -> Vec<u64> {
+    let mut w = vec![tile];
+    if ik_dense_prefill(routed, tile) && IK_DENSE_PREFILL_MIN_ROWS > 1 {
+        w.push(IK_DENSE_PREFILL_MIN_ROWS - 1);
+    }
+    w
+}
+
+/// A prefill tile of `t` rows runs its routed experts in the dense form.
+// TODO(rusty-bends-overhaul): dense prefill iff routed && t >= IK_DENSE_PREFILL_MIN_ROWS; plans size both forms' scratch
+fn ik_dense_prefill(routed: bool, t: u64) -> bool {
+    routed && t >= IK_DENSE_PREFILL_MIN_ROWS
+}
 /// Smallest prefill tile the memory planner falls back to before refusing a configuration.
 const IK_MIN_PREFILL_TILE: u64 = 8;
 /// Shared recipe workspace floor, so lazily compiled recipes never need a device allocation.
@@ -219,6 +246,10 @@ const INKLING2_ROUTED_ELFS: &[&str] = &[
     "GAUDIUM_IKW8GU_ELF",
     "GAUDIUM_IKW8DN_ELF",
     "GAUDIUM_IKW4COMB_ELF",
+    "GAUDIUM_IKDQW4GU_ELF",
+    "GAUDIUM_IKDQW4DN_ELF",
+    "GAUDIUM_IKDQW8GU_ELF",
+    "GAUDIUM_IKDQW8DN_ELF",
 ];
 
 /// Additional kernel ELFs used when Inkling 2 executes FP8 attention & KV cache (`--kv-cache fp8`).
@@ -712,6 +743,8 @@ struct IkIo<'a> {
     msg: Option<([TensorId; 4], TensorId, TensorId)>,
     cursor: TensorId,
     tau: TensorId,
+    /// A routed application runs its experts in the dense form (`ik_dense_prefill`).
+    dense_experts: bool,
 }
 
 /// Appends one message gate: `out {hid, t, 1} = (1 - tanh(f)) h + tanh(g) m` with the gate rows
@@ -1044,7 +1077,9 @@ fn append_ik_app(
     // router and experts: routed W4/W8 kernels when active, dense-masked BF16 fallback otherwise
     let rl = ik_linear(gb, h2, &format!("{l}W_router"), hid, d.ne, t, &format!("{a}rl"));
     let rb = gb.get_or_add_persistent_tensor(format!("{l}rb"), f32t, &[d.ne]);
-    let mo = if let Some(fmt) = kind.expert_fmt {
+    let mo = if let (Some(fmt), true) = (kind.expert_fmt, io.dense_experts) {
+        append_ik_dense_experts(gb, d, io, fmt, h2, rl, rb, t)?
+    } else if let Some(fmt) = kind.expert_fmt {
         let i32t = SynDataType::Int32;
         let i8t = SynDataType::Int8;
         let u8t = SynDataType::Uint8;
@@ -1194,6 +1229,79 @@ fn append_ik_app(
         &u32_params(&[0, f32_bits(isd)]),
     );
     Ok(out)
+}
+
+/// The routed experts of a prefill tile in their dense form: the layer's packed code and scale pools
+/// expand to BF16 gate, up and down matrices of every expert (`gaudium_ik_deq_*`, in the channel
+/// "pair order" the expansion keeps for gate, up and the down product's input rows alike), the
+/// matrix engine runs every expert for every row, and the dense-masked activation applies the
+/// routing (zero for an unselected expert). The weights read are the ones the routed kernels read.
+#[allow(clippy::too_many_arguments)]
+fn append_ik_dense_experts(
+    gb: &mut GraphBuilder,
+    d: &IkDims,
+    io: &IkIo<'_>,
+    fmt: packer::IkExpertFmt,
+    h2: TensorId,
+    rl: TensorId,
+    rb: TensorId,
+    t: u64,
+) -> Result<TensorId, String> {
+    let (l, a, hid) = (io.lpfx, io.apfx, d.hid);
+    let (bf, f32t) = (SynDataType::Bf16, SynDataType::Float);
+    let is_w8 = matches!(fmt, packer::IkExpertFmt::W8);
+    let codes_t = if is_w8 { SynDataType::Int8 } else { SynDataType::Uint8 };
+    let gu_ext = packer::routed_layer_extents(fmt, hid, crate::verified::ikr_gu_tiles(d.ef), d.ne)?;
+    let dn_ext = packer::routed_layer_extents(fmt, d.ef, crate::verified::ikr_dn_tiles(hid), d.ne)?;
+    let wide = crate::verified::ikh_stack(d.ef, d.ne)
+        .ok_or_else(|| format!("dense expert width {} * {} overflows u64", d.ne, d.ef))?;
+    let wd2 = gb.add_persistent_tensor(format!("{a}wd2"), f32t, &[d.ne / 2, 2, t]);
+    gb.add_node(
+        "gaudium_ik_route",
+        format!("{a}route"),
+        &[rl, rb],
+        &[wd2],
+        &u32_params(&[d.ek as u32, f32_bits(d.route_scale)]),
+    );
+    let w13_c = gb.get_or_add_persistent_tensor(format!("{l}W13_c"), codes_t, &gu_ext.code_dims);
+    let w13_s = gb.get_or_add_persistent_tensor(format!("{l}W13_s"), SynDataType::Fp16, &gu_ext.scale_dims);
+    let w2_c = gb.get_or_add_persistent_tensor(format!("{l}W2_c"), codes_t, &dn_ext.code_dims);
+    let w2_s = gb.get_or_add_persistent_tensor(format!("{l}W2_s"), SynDataType::Fp16, &dn_ext.scale_dims);
+    let (mut gu_in, mut dn_in) = (vec![w13_c, w13_s], vec![w2_c, w2_s]);
+    if !is_w8 {
+        let lut = gb.get_or_add_persistent_tensor("ik_nvfp4_lut", SynDataType::Int8, &[256]);
+        gu_in.push(lut);
+        dn_in.push(lut);
+    }
+    // the expanded matrices: `{n, k}` with n fastest, so each product is `y {n, t} = x {k, t} . W`
+    let wg = gb.add_persistent_tensor(format!("{a}dq_g"), bf, &[wide, hid]);
+    let wu = gb.add_persistent_tensor(format!("{a}dq_u"), bf, &[wide, hid]);
+    let w2 = gb.add_persistent_tensor(format!("{a}dq_d"), bf, &[hid, wide]);
+    let ef = u32_params(&[d.ef as u32]);
+    let (gu_guid, dn_guid) = if is_w8 {
+        ("gaudium_ik_deq_w8_gu", "gaudium_ik_deq_w8_dn")
+    } else {
+        ("gaudium_ik_deq_w4_gu", "gaudium_ik_deq_w4_dn")
+    };
+    gb.add_node(gu_guid, format!("{a}dq_gu"), &gu_in, &[wg, wu], &ef);
+    let g = gb.add_persistent_tensor(format!("{a}g"), bf, &[wide, t]);
+    let u = gb.add_persistent_tensor(format!("{a}u"), bf, &[wide, t]);
+    gb.op_gemm(format!("{a}g_gemm"), h2, wg, g, false, false);
+    gb.op_gemm(format!("{a}u_gemm"), h2, wu, u, false, false);
+    // after the gate and up products in node order: the down expansion can run on the vector
+    // cores while the matrix engine computes them
+    gb.add_node(dn_guid, format!("{a}dq_dn"), &dn_in, &[w2], &ef);
+    let act = gb.add_persistent_tensor(format!("{a}act"), bf, &[wide, t]);
+    gb.add_node(
+        "gaudium_ik_moe_act",
+        format!("{a}moe_act"),
+        &[g, u, wd2],
+        &[act],
+        &u32_params(&[d.ef as u32, f32_bits(d.gate_cap), f32_bits(d.up_cap)]),
+    );
+    let mo = gb.add_persistent_tensor(format!("{a}mo"), bf, &[hid, t]);
+    gb.op_gemm(format!("{a}mo_gemm"), act, w2, mo, false, false);
+    Ok(mo)
 }
 
 impl IkDims {
@@ -1402,6 +1510,8 @@ fn try_build_step_graph_inner(
             msg,
             cursor,
             tau,
+            // a step (decode, verify) runs few rows: the routed kernels
+            dense_experts: false,
         };
         let kind = IkKind {
             sliding: app.sliding,
@@ -1444,6 +1554,10 @@ pub fn try_build_app_graph(
     } else {
         format!("g_ik_{}_T{t}_C{nch}", kind.tag())
     };
+    let dense_experts = kind.expert_fmt.is_some() && ik_dense_prefill(d.routed, t);
+    if dense_experts {
+        name.push_str("_DQ");
+    }
     if d.fp8 {
         name.push_str("_F8");
     }
@@ -1476,6 +1590,7 @@ pub fn try_build_app_graph(
         msg,
         cursor,
         tau,
+        dense_experts,
     };
     let _ = append_ik_app(&mut gb, d, &io, kind, t, nch)?;
     Ok(gb)
@@ -2042,8 +2157,10 @@ impl IkPlan {
             build_final_graph(d, tile, &[]),
             build_head_graph(d, &[]),
         ];
-        for kind in d.kinds() {
-            graphs.push(try_build_app_graph(d, kind, tile, max_ctx, max_chunks, &[])?);
+        for t in ik_plan_app_widths(d.routed, tile) {
+            for kind in d.kinds() {
+                graphs.push(try_build_app_graph(d, kind, t, max_ctx, max_chunks, &[])?);
+            }
         }
         for gb in &graphs {
             for (name, dt, dims, _bytes) in gb.persistent_tensor_specs() {
@@ -2256,6 +2373,8 @@ pub(super) struct IkPrefill {
     head_due: bool,
     /// The first tile ran (and the vision tower before it).
     begun: bool,
+    /// Launches of the tile loop so far (the windows of `--profile-steps pA-B` count them).
+    launches: u64,
 }
 
 impl IkPrefill {
@@ -2357,6 +2476,8 @@ pub struct Inkling2Engine {
     pf_hfin: u64,
     hbm_bytes: [u64; 5],
     live: Arc<LiveReporter>,
+    /// Device-trace windows of the prefill launches (`--profile-steps pA-B`).
+    prof: Option<crate::engine::prof_rt::ProfRt>,
 
     // Device handle (dropped LAST)
     dev: HpuDevice,
@@ -2922,8 +3043,15 @@ impl Inkling2Engine {
         // `--build-cache`: SynapseAI without a device. Declared before every compiled recipe so
         // recipes drop before the session closes.
         let _compile_session = graph_shared::compile_session(&api, plan_only)?;
-        let dev_opt = graph_shared::open_device(&api, cfg, plan_only)?;
+        let mut dev_opt = graph_shared::open_device(&api, cfg, plan_only)?;
         let live = LiveReporter::for_device(dev_opt.as_ref(), &cfg.model_dir);
+        // `--profile-steps`: the trace buffer comes before the plan reads the free HBM
+        let prof = crate::engine::prof_rt::open_prefill_only(
+            dev_opt.as_mut(),
+            &cfg.step.profile,
+            lanes_n,
+            "inkling2",
+        )?;
         let (free_hbm, total_hbm) = graph_shared::hbm_info(dev_opt.as_ref())?;
 
         let cache = graph_shared::recipe_cache(cfg, plan_only);
@@ -4160,6 +4288,7 @@ impl Inkling2Engine {
             pf_hfin,
             hbm_bytes,
             live,
+            prof,
             dev,
         };
         let post_init: Result<(), String> = (|| {
@@ -4845,6 +4974,16 @@ impl Inkling2Engine {
             .map_err(|e| format!("launch prefill application {a} T={t} C={nch}: {e}"))
     }
 
+    /// Before launch `st.launches` of the prefill tile loop: the trace windows of
+    /// `--profile-steps pA-B` open and close here.
+    fn prof_before(&mut self, st: &mut IkPrefill) -> Result<(), String> {
+        if let Some(p) = self.prof.as_mut() {
+            p.before_launch(&self.dev, st.launches, true)?;
+        }
+        st.launches += 1;
+        Ok(())
+    }
+
     fn sync_compute(&self, what: &str) -> Result<(), String> {
         graph_shared::sync_compute(&self.dev, what)
     }
@@ -5485,6 +5624,9 @@ impl Inkling2Engine {
             }
             self.prefill_run_tile(&mut st, prompt_ids)?;
         }
+        if let Some(p) = self.prof.as_mut() {
+            p.end_phase(&self.dev, st.launches, true)?;
+        }
         let first_tok = self.prefill_readout(&mut st, prompt_ids, params)?;
         Ok(Some((first_tok, st.recipe_ms)))
     }
@@ -5500,6 +5642,7 @@ impl Inkling2Engine {
             recipe_ms: 0.0,
             head_due: false,
             begun: false,
+            launches: 0,
         }
     }
 
@@ -5553,6 +5696,7 @@ impl Inkling2Engine {
 
         // embedding of the tile's rows into the buffer of source 0 (vision: image rows take
         // their features)
+        self.prof_before(st)?;
         if !self.ikv_embed_tile(prompt_ids, pos, t)? {
             let mut pool = self.pf_scratch.clone();
             for name in ["embed", "w_embed"] {
@@ -5566,6 +5710,7 @@ impl Inkling2Engine {
                 .map_err(|e| format!("launch embed T={t}: {e}"))?;
         }
         for a in 0..n_apps {
+            self.prof_before(st)?;
             self.launch_prefill_app(a, t, nch)?;
             if self.cal.is_some() {
                 self.sync_compute("fp8 calibrate")?;
@@ -5593,6 +5738,7 @@ impl Inkling2Engine {
             let t_rec = Instant::now();
             self.ensure_final(t)?;
             st.recipe_ms += t_rec.elapsed().as_secs_f64() * 1000.0;
+            self.prof_before(st)?;
             self.launch_final_mix(t)?;
         }
         if readout::ik_tile_runs_ctx(drafter) {
@@ -5731,6 +5877,9 @@ impl Inkling2Engine {
         on_token: &mut impl FnMut(i32),
         method: &str,
     ) -> Result<GenReport, String> {
+        if let Some(p) = self.prof.as_mut() {
+            p.begin_request();
+        }
         let t_prefill = Instant::now();
         let mut generated = Vec::with_capacity(budget.max_new() as usize);
         let mut forcing = crate::engine::teacher_force::Forcing::default();
@@ -6411,12 +6560,46 @@ mod tests {
     }
 
     #[test]
+    fn wide_routed_tiles_run_dense_experts_and_the_plan_bounds_both_forms() {
+        assert!(!ik_dense_prefill(false, 256));
+        assert!(!ik_dense_prefill(true, IK_DENSE_PREFILL_MIN_ROWS - 1));
+        assert!(ik_dense_prefill(true, IK_DENSE_PREFILL_MIN_ROWS));
+        assert_eq!(ik_plan_app_widths(false, 256), vec![256]);
+        assert_eq!(ik_plan_app_widths(true, 16), vec![16]);
+        assert_eq!(ik_plan_app_widths(true, 256), vec![256, IK_DENSE_PREFILL_MIN_ROWS - 1]);
+        // every width a prompt runs is bounded by a planned width of its form
+        for tile in [8u64, 31, 32, 64, 128, 256] {
+            let planned = ik_plan_app_widths(true, tile);
+            for (t, _) in ik_prefill_keys(4096, tile, 1) {
+                let dense = ik_dense_prefill(true, t);
+                assert!(
+                    planned.iter().any(|&p| ik_dense_prefill(true, p) == dense && p >= t),
+                    "tile {tile}: width {t} has no planned bound"
+                );
+            }
+        }
+        // the dense form reads the routed pools and writes no routed buffers
+        let d = IkDims::from_spec(&mini(), 64)
+            .unwrap()
+            .with_routed(true, vec![packer::IkExpertFmt::W4; 24]);
+        let kind = d.kinds().into_iter().next().unwrap();
+        let dense = try_build_app_graph(&d, kind, 64, 8192, 1, &[]).unwrap();
+        let routed = try_build_app_graph(&d, kind, 16, 8192, 1, &[]).unwrap();
+        let guids =
+            |g: &GraphBuilder| g.node_io_views().iter().map(|n| n.guid.to_string()).collect::<Vec<_>>();
+        assert!(guids(&dense).iter().any(|g| g == "gaudium_ik_deq_w4_gu"));
+        assert!(!guids(&dense).iter().any(|g| g == "gaudium_ik_w4_gu"));
+        assert!(guids(&routed).iter().any(|g| g == "gaudium_ik_w4_gu"));
+        assert!(!guids(&routed).iter().any(|g| g.starts_with("gaudium_ik_deq")));
+    }
+
+    #[test]
     fn prefill_tile_start_today() {
         use crate::verified::ikr_prefill_tile as tile;
         // today's limits (the laws only bound the result)
         assert_eq!(tile(256, false, IK_ROUTED_MAX_PREFILL_TILE, IK_MAX_PREFILL_TILE), 256);
         assert_eq!(tile(1000, false, IK_ROUTED_MAX_PREFILL_TILE, IK_MAX_PREFILL_TILE), 256);
-        assert_eq!(tile(256, true, IK_ROUTED_MAX_PREFILL_TILE, IK_MAX_PREFILL_TILE), 128);
+        assert_eq!(tile(256, true, IK_ROUTED_MAX_PREFILL_TILE, IK_MAX_PREFILL_TILE), 256);
         assert_eq!(tile(64, true, IK_ROUTED_MAX_PREFILL_TILE, IK_MAX_PREFILL_TILE), 64);
         assert_eq!(tile(0, true, IK_ROUTED_MAX_PREFILL_TILE, IK_MAX_PREFILL_TILE), 1);
     }

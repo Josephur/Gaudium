@@ -73,7 +73,7 @@ extern "C" {
 uint64_t GetLibVersion() { return 78813002322618477ULL; }   // the interface version the other glue libraries report
 GlueCodeReturn GetShapeInference(_IN_ DeviceId, _IN_ const ShapeInferenceParams*, _OUT_ ShapeInferenceOutput*) { return GLUE_SUCCESS; }
 
-static const char* GUIDS[] = {"gaudium_ik_mix", "gaudium_ik_gin", "gaudium_ik_mgate", "gaudium_ik_norm", "gaudium_ik_save", "gaudium_ik_conv", "gaudium_ik_qprep", "gaudium_ik_kvprep", "gaudium_ik_softmax", "gaudium_ik_combine", "gaudium_ik_route", "gaudium_ik_moe_act", "gaudium_ik_argmax", "gaudium_ik_dmix", "gaudium_ik_dkv", "gaudium_ik_dqprep", "gaudium_ik_dsoft", "gaudium_ik_dcomb", "gaudium_ik_dswiglu", "gaudium_ik_mstep", "gaudium_ik_margmax", "gaudium_ik_route_r", "gaudium_ik_w4_plan", "gaudium_ik_w4_q8", "gaudium_ik_w8_q8", "gaudium_ik_w4_gu", "gaudium_ik_w4_dn", "gaudium_ik_w8_gu", "gaudium_ik_w8_dn", "gaudium_ik_w4_comb", "gaudium_ik_softcap", "gaudium_ik_mcap"};
+static const char* GUIDS[] = {"gaudium_ik_mix", "gaudium_ik_gin", "gaudium_ik_mgate", "gaudium_ik_norm", "gaudium_ik_save", "gaudium_ik_conv", "gaudium_ik_qprep", "gaudium_ik_kvprep", "gaudium_ik_softmax", "gaudium_ik_combine", "gaudium_ik_route", "gaudium_ik_moe_act", "gaudium_ik_argmax", "gaudium_ik_dmix", "gaudium_ik_dkv", "gaudium_ik_dqprep", "gaudium_ik_dsoft", "gaudium_ik_dcomb", "gaudium_ik_dswiglu", "gaudium_ik_mstep", "gaudium_ik_margmax", "gaudium_ik_route_r", "gaudium_ik_w4_plan", "gaudium_ik_w4_q8", "gaudium_ik_w8_q8", "gaudium_ik_w4_gu", "gaudium_ik_w4_dn", "gaudium_ik_w8_gu", "gaudium_ik_w8_dn", "gaudium_ik_w4_comb", "gaudium_ik_softcap", "gaudium_ik_mcap", "gaudium_ik_deq_w4_gu", "gaudium_ik_deq_w4_dn", "gaudium_ik_deq_w8_gu", "gaudium_ik_deq_w8_dn"};
 GlueCodeReturn GetKernelGuids(_IN_ DeviceId deviceId, _INOUT_ uint32_t* kernelCount, _OUT_ GuidInfo* guids) {
     const uint32_t n = sizeof(GUIDS) / sizeof(GUIDS[0]);
     if (deviceId != DEVICE_ID_GAUDI2) { if (kernelCount) *kernelCount = 0; return GLUE_SUCCESS; }
@@ -520,6 +520,39 @@ GlueCodeReturn InstantiateTpcKernel(_IN_ HabanaKernelParams* p, _INOUT_ HabanaKe
         out->kernel.scalarParams[0] = (uint32_t)NT; out->kernel.scalarParams[1] = (uint32_t)M; out->kernel.scalarParams[2] = (uint32_t)(K * T);
         if (gu) { out->kernel.scalarParams[3] = node_u32(p, 0); out->kernel.scalarParams[4] = node_u32(p, 1); }
         const char* env = w8 ? (gu ? "GAUDIUM_IKW8GU_ELF" : "GAUDIUM_IKW8DN_ELF") : (gu ? "GAUDIUM_IKW4GU_ELF" : "GAUDIUM_IKW4DN_ELF");
+        return put_elf(out, env);
+    }
+    if (g == "gaudium_ik_deq_w4_gu" || g == "gaudium_ik_deq_w4_dn" || g == "gaudium_ik_deq_w8_gu" || g == "gaudium_ik_deq_w8_dn") {
+        // codes (W4 u8 {256, IN/2, TL, NE}, W8 i8 {256, IN, TL, NE}), scales f16 {256, IN/BLK, TL, NE}, W4: lut i8 {256}
+        //   -> gate-up: wg, wu bf16 {NE EF, IN} (TL = EF / 128); down: w2 bf16 {256 TL, NE EF}; node param: EF
+        const bool gu = (g == "gaudium_ik_deq_w4_gu" || g == "gaudium_ik_deq_w8_gu");
+        const bool w8 = (g == "gaudium_ik_deq_w8_gu" || g == "gaudium_ik_deq_w8_dn");
+        const uint32_t nin = w8 ? 2 : 3, nout = gu ? 2 : 1;
+        if (p->inputTensorNr != nin) { p->inputTensorNr = nin; return GLUE_INCOMPATIBLE_INPUT_COUNT; }
+        if (p->outputTensorNr != nout) { p->outputTensorNr = nout; return GLUE_INCOMPATIBLE_OUTPUT_COUNT; }
+        const TensorDataType in[3] = {w8 ? DATA_I8 : DATA_U8, DATA_F16, DATA_I8};
+        const TensorDataType ot[2] = {DATA_BF16, DATA_BF16};
+        if (!all_dtype(p, in, ot)) return GLUE_INCOMPATIBLE_DATA_TYPE;
+        if (!has_params(p, 1)) return GLUE_FAILED;
+        const uint64_t blk = w8 ? 32 : 16, EF = node_u32(p, 0);
+        if (IN(1).geometry.dims != 4 || dim(IN(1), 0) != 256) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        const uint64_t NBLK = dim(IN(1), 1), TL = dim(IN(1), 2), NE = dim(IN(1), 3), IN_C = NBLK * blk;
+        if (NBLK == 0 || TL == 0 || NE == 0 || EF == 0 || EF % 128) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        if (IN(0).geometry.dims != 4 || dim(IN(0), 0) != 256 || dim(IN(0), 1) != (w8 ? IN_C : IN_C / 2) || dim(IN(0), 2) != TL || dim(IN(0), 3) != NE)
+            return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        if (!w8 && (IN(2).geometry.dims != 1 || dim(IN(2), 0) != 256)) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+        if (gu) {
+            if (TL * 128 != EF) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+            for (uint32_t o = 0; o < 2; ++o)
+                if (OUT(o).geometry.dims != 2 || dim(OUT(o), 0) != NE * EF || dim(OUT(o), 1) != IN_C) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+        } else {
+            if (IN_C != EF) return GLUE_INCOMPATIBLE_INPUT_SIZE;
+            if (OUT(0).geometry.dims != 2 || dim(OUT(0), 0) != 256 * TL || dim(OUT(0), 1) != NE * EF) return GLUE_INCOMPATIBLE_OUTPUT_SIZE;
+        }
+        out->indexSpaceRank = 3; out->indexSpaceGeometry[0] = NBLK; out->indexSpaceGeometry[1] = TL; out->indexSpaceGeometry[2] = NE;
+        all_whole(p, out);
+        out->kernel.paramsNr = 1; out->kernel.scalarParams[0] = (uint32_t)EF;
+        const char* env = w8 ? (gu ? "GAUDIUM_IKDQW8GU_ELF" : "GAUDIUM_IKDQW8DN_ELF") : (gu ? "GAUDIUM_IKDQW4GU_ELF" : "GAUDIUM_IKDQW4DN_ELF");
         return put_elf(out, env);
     }
     if (g == "gaudium_ik_w4_comb") {   // y f32 {H, K, T}, w f32 {K, T} -> out bf16 {H, T}; node param: K

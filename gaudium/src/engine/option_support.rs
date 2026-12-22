@@ -157,10 +157,10 @@ pub fn honours(family: ModelFamily, opt: LoadOption) -> Result<(), &'static str>
             O::GhostDrafts => Err(NO_GHOSTS),
         },
         ModelFamily::Inkling2 => match opt {
-            O::PrefixCache => Ok(()),
+            // `--profile-steps`: prefill windows only (the load refuses decode windows)
+            O::PrefixCache | O::ProfileSteps => Ok(()),
             O::CacheRam | O::PrefixPark => Err("this engine keeps its prompt prefixes on the card only"),
             O::PrefillTile | O::PrefillLevers => Err(NO_PREFILL_LEVERS),
-            O::ProfileSteps => Err(NO_TRACE),
             O::KvScales => Err("this engine's FP8 K/V needs no calibration"),
             O::DraftVocab | O::DraftRing => Err(NO_DRAFT_OPTS),
             O::VisionGeluBf16 => Err(NO_GELU),
