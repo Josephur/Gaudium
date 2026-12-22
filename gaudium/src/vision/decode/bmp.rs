@@ -11,7 +11,9 @@
 //! the image is complete; run-length data that does not fill the image.
 //!
 //! Rules that make the RGB output equal to the reference image library's `convert("RGB")`:
-//! - A fourth byte per pixel (alpha or padding) is dropped, never blended.
+//! - A fourth byte per pixel (alpha or padding) is never blended into the RGB. When the masks
+//!   name an alpha byte, or are all zero (read as blue-green-red-alpha), the reference
+//!   library shows the image as RGBA and the byte is returned as `Still::alpha`.
 //! - 5-bit samples scale as `v * 255 / 31` and 6-bit samples as `v * 255 / 63`, rounded down.
 //! - A palette index beyond the palette is black. The palette is read from the bytes after
 //!   the header, as many entries as the header announces (2^bits when it says 0) and the file
@@ -71,7 +73,7 @@ pub fn decode(bytes: &[u8], limits: &DecodeLimits) -> Result<Still, String> {
     }
     let start = usize::try_from(start).map_err(|_| cut_short())?;
 
-    let rgb = match (header.compression, &palette) {
+    let (rgb, alpha) = match (header.compression, &palette) {
         (Compression::Rle8 | Compression::Rle4, Some(palette)) => {
             let nibbles = header.compression == Compression::Rle4;
             let indices = run_length_indices(bytes, start, header.width, pixels, nibbles)?;
@@ -83,7 +85,7 @@ pub fn decode(bytes: &[u8], limits: &DecodeLimits) -> Result<Still, String> {
                     *px = palette.colors[usize::from(index)];
                 }
             }
-            rgb
+            (rgb, None)
         }
         _ => uncompressed(bytes, start, &header, palette.as_ref(), rgb_len)?,
     };
@@ -92,6 +94,7 @@ pub fn decode(bytes: &[u8], limits: &DecodeLimits) -> Result<Still, String> {
         width: header.width,
         height: header.height,
         rgb,
+        alpha,
         exif: None,
     })
 }
@@ -120,12 +123,14 @@ enum Samples {
     Rgb555,
     /// 16 bits, little endian: five bits of red, six of green, five of blue from bit 15 down.
     Rgb565,
-    /// `size` bytes per pixel with red, green and blue at the given byte positions.
+    /// `size` bytes per pixel with red, green, blue and (if any) alpha at the given byte
+    /// positions.
     Bytes {
         size: usize,
         red: usize,
         green: usize,
         blue: usize,
+        alpha: Option<usize>,
     },
 }
 
@@ -139,12 +144,14 @@ impl Samples {
                 red: 2,
                 green: 1,
                 blue: 0,
+                alpha: None,
             },
             32 => Samples::Bytes {
                 size: 4,
                 red: 2,
                 green: 1,
                 blue: 0,
+                alpha: None,
             },
             _ => Samples::Indexed,
         }
@@ -178,16 +185,23 @@ impl Samples {
                     ([3, 1, 0], BYTE[2]),
                 ];
                 if masks == [0; 4] {
-                    return Some(Samples::for_depth(32));
+                    return Some(Samples::Bytes {
+                        size: 4,
+                        red: 2,
+                        green: 1,
+                        blue: 0,
+                        alpha: Some(3),
+                    });
                 }
                 ACCEPTED
                     .iter()
                     .find(|(at, alpha)| masks == [BYTE[at[0]], BYTE[at[1]], BYTE[at[2]], *alpha])
-                    .map(|(at, _)| Samples::Bytes {
+                    .map(|(at, alpha)| Samples::Bytes {
                         size: 4,
                         red: at[0],
                         green: at[1],
                         blue: at[2],
+                        alpha: BYTE.iter().position(|b| b == alpha),
                     })
             }
             _ => None,
@@ -434,7 +448,7 @@ fn uncompressed(
     header: &Header,
     palette: Option<&Palette>,
     rgb_len: usize,
-) -> Result<Vec<u8>, String> {
+) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
     let row_bits = (header.width as u64)
         .checked_mul(u64::from(header.bits))
         .ok_or_else(too_large)?;
@@ -451,6 +465,10 @@ fn uncompressed(
     }
 
     let mut rgb = vec![0u8; rgb_len];
+    let mut alpha = match header.samples {
+        Samples::Bytes { alpha: Some(_), .. } => Some(vec![0u8; rgb_len / 3]),
+        _ => None,
+    };
     let out_rows = rgb.chunks_exact_mut(header.width * 3);
     for (y, out) in out_rows.enumerate() {
         let file_row = header.image_row(y);
@@ -512,16 +530,23 @@ fn uncompressed(
                     red,
                     green,
                     blue,
+                    alpha: at,
                 },
                 _,
             ) => {
                 for (px, s) in pixels.zip(src.chunks_exact(size)) {
                     *px = [s[red], s[green], s[blue]];
                 }
+                if let (Some(at), Some(alpha)) = (at, alpha.as_mut()) {
+                    let row = &mut alpha[y * header.width..(y + 1) * header.width];
+                    for (a, s) in row.iter_mut().zip(src.chunks_exact(size)) {
+                        *a = s[at];
+                    }
+                }
             }
         }
     }
-    Ok(rgb)
+    Ok((rgb, alpha))
 }
 
 /// Decodes RLE8 or RLE4 data into one palette index per pixel, in file row order.

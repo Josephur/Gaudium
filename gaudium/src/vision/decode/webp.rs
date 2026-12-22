@@ -4,7 +4,9 @@
 //!
 //! The output is what the reference image library shows after conversion to RGB: the RGB
 //! bytes of its RGBA canvas, alpha dropped. A fully transparent pixel therefore keeps the
-//! colour stored in the file, and canvas areas no frame has drawn are black.
+//! colour stored in the file, and canvas areas no frame has drawn are black. For the first
+//! frame, the canvas alpha is returned beside it when the reference shows the file as RGBA
+//! (`Still::alpha`).
 //!
 //! Container rules, all taken from what the reference library accepts (differential tests):
 //! - the RIFF size must fit in the file; bytes after it are ignored; the first chunk must be
@@ -90,6 +92,8 @@ struct Layout<'a> {
     frames: Vec<Frame>,
     /// Payload of the `EXIF` chunk: start and length.
     exif: Option<(usize, usize)>,
+    /// The `VP8X` header announces alpha.
+    alpha_flag: bool,
 }
 
 struct Parser<'a> {
@@ -376,6 +380,7 @@ fn parse(bytes: &[u8]) -> Result<Layout<'_>, String> {
         height,
         frames: parser.frames,
         exif: parser.exif,
+        alpha_flag: parser.flags & FLAG_ALPHA != 0,
     })
 }
 
@@ -581,25 +586,45 @@ pub fn decode(bytes: &[u8], limits: &DecodeLimits) -> Result<Still, String> {
     let layout = parse(bytes)?;
     let (width, height) = (layout.width, layout.height);
     limits.check_canvas(width, height)?;
-    let rgb = first_frame(&layout, limits)?;
+    // The reference library shows as RGBA a still image that has alpha (an announced `ALPH`
+    // plane, or a lossless bitstream whose header says it uses alpha) and an animation whose
+    // header announces alpha; frame 0 of an animation lies on a transparent canvas.
+    let with_alpha = match layout.frames.as_slice() {
+        [still] => still.has_alpha,
+        _ => layout.alpha_flag,
+    };
+    let (rgb, alpha) = first_frame(&layout, limits, with_alpha)?;
     Ok(Still {
         width,
         height,
         rgb,
+        alpha,
         exif: layout.exif_block(),
     })
 }
 
-/// The canvas after the first frame, as RGB. The first frame is drawn on a cleared canvas
-/// without blending, so no alpha is needed.
-fn first_frame(layout: &Layout, limits: &DecodeLimits) -> Result<Vec<u8>, String> {
+
+/// The canvas after the first frame, as RGB, and with `with_alpha` its alpha (0 where the
+/// frame does not reach). The first frame is drawn on a cleared canvas without blending, so
+/// the RGB needs no alpha.
+fn first_frame(
+    layout: &Layout,
+    limits: &DecodeLimits,
+    with_alpha: bool,
+) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
     let (width, height) = (layout.width, layout.height);
     let frame = &layout.frames[0];
     let pixels = decode_frame(layout.data, frame, limits)?;
-    let mut rgb = vec![0u8; canvas_bytes(width, height, 3)?];
-    let at = (frame.y * width + frame.x) * 3;
-    pixels.write(frame.width, &mut rgb[at..], width * 3, 3);
-    Ok(rgb)
+    let step = if with_alpha { 4 } else { 3 };
+    let mut canvas = vec![0u8; canvas_bytes(width, height, step)?];
+    let at = (frame.y * width + frame.x) * step;
+    pixels.write(frame.width, &mut canvas[at..], width * step, step);
+    if !with_alpha {
+        return Ok((canvas, None));
+    }
+    let (px, _) = canvas.as_chunks::<4>();
+    let rgb = px.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+    Ok((rgb, Some(px.iter().map(|p| p[3]).collect())))
 }
 
 /// Decodes the frames in order, composited as the reference library shows each one, and hands
@@ -615,7 +640,7 @@ pub fn decode_frames(
     let (width, height) = (layout.width, layout.height);
     limits.check_canvas(width, height)?;
     if layout.frames.len() == 1 {
-        let rgb = first_frame(&layout, limits)?;
+        let (rgb, _) = first_frame(&layout, limits, false)?;
         keep(0, layout.frames[0].duration, &rgb);
         return Ok((width, height));
     }

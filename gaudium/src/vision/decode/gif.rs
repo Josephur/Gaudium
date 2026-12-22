@@ -11,7 +11,8 @@
 //! not express), and the one layout the reference fails on itself (`Animation::advance`).
 //!
 //! Every frame equals, byte for byte, what the reference image library shows for it after a
-//! conversion to RGB. The rules that make it so:
+//! conversion to RGB. For the first frame, a transparent index also gives `Still::alpha`.
+//! The rules that make it so:
 //!
 //! * The canvas is the logical screen, enlarged to hold the first frame.
 //! * A colour table whose every entry `i` is the grey `(i, i, i)` counts as no table, and a
@@ -554,6 +555,26 @@ impl<'a> Animation<'a> {
         Ok(anim)
     }
 
+    /// The alpha of the first frame, right after `start`: the canvas around the frame holds
+    /// the transparent index, the frame its own indices.
+    fn first_alpha(&self, transparent: u8) -> Vec<u8> {
+        let mut alpha = vec![0u8; self.width * self.height];
+        let Some(frame) = read_screen(self.bytes)
+            .ok()
+            .and_then(|s| next_frame(self.bytes, s.blocks, true))
+        else {
+            return alpha;
+        };
+        let stored = self.indices.chunks_exact(frame.width).take(frame.height);
+        for (row, line) in rows(frame.height, frame.interlaced).zip(stored) {
+            let at = (frame.y + row) * self.width + frame.x;
+            for (a, &index) in alpha[at..at + frame.width].iter_mut().zip(line) {
+                *a = if index == transparent { 0 } else { 255 };
+            }
+        }
+        alpha
+    }
+
     /// Decodes a frame's pixels and paints those that differ from `skip` through `colours`.
     fn paint(
         &mut self,
@@ -717,13 +738,16 @@ pub fn scan(bytes: &[u8]) -> Result<Scan, String> {
     })
 }
 
-/// Frame 0 as RGB8.
+/// Frame 0 as RGB8. With a transparent index, `Still::alpha` is 0 where the first frame shows
+/// that index (the canvas around the frame included, which holds it) and 255 elsewhere.
 pub fn decode(bytes: &[u8], limits: &DecodeLimits) -> Result<Still, String> {
     let anim = Animation::start(bytes, limits)?;
+    let alpha = anim.first_transparent.map(|t| anim.first_alpha(t));
     Ok(Still {
         width: anim.width,
         height: anim.height,
         rgb: anim.rgb,
+        alpha,
         exif: None,
     })
 }

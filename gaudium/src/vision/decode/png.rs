@@ -18,8 +18,13 @@
 //! reasons is damaged or not a PNG datastream; a file both decode gives the same pixels.
 //!
 //! Rules that make the RGB output equal to the reference library's `convert("RGB")`:
-//! - Alpha is dropped, never blended: the colour samples of a transparent pixel come out as
-//!   stored. tRNS (colour key or palette alpha) therefore changes nothing.
+//! - Alpha is never blended into the RGB: the colour samples of a transparent pixel come out
+//!   as stored. It is returned beside them (`Still::alpha`) for greyscale and truecolour with
+//!   alpha (the high byte of a 16-bit sample) and for an image with a tRNS chunk before its
+//!   image data, as the reference library reads tRNS: palette alpha by index (entries past
+//!   the chunk are opaque); a colour key is compared with the 8-bit output value, so a 16-bit
+//!   key matches a 16-bit truecolour sample only through its high byte and a greyscale key
+//!   matches the clipped or scaled grey level.
 //! - gAMA, cHRM, sRGB and iCCP are not applied.
 //! - 16-bit truecolour and 16-bit greyscale-with-alpha keep the high byte of each sample.
 //! - 16-bit greyscale without alpha is clipped, not scaled: a sample above 255 becomes 255.
@@ -55,6 +60,7 @@ pub fn decode(bytes: &[u8], limits: &DecodeLimits) -> Result<Still, String> {
     limits.check_canvas(header.width, header.height)?;
 
     let mut palette: Option<[[u8; 3]; 256]> = None;
+    let mut trns: Option<&[u8]> = None;
     let mut exif: Option<&[u8]> = None;
     // Region the image data covers: (x, y, width, height).
     let mut region = (0usize, 0usize, header.width, header.height);
@@ -97,6 +103,7 @@ pub fn decode(bytes: &[u8], limits: &DecodeLimits) -> Result<Still, String> {
             }
             _ if !chunk.crc_ok => {}
             b"eXIf" => exif = Some(chunk.data),
+            b"tRNS" if idat.is_empty() => trns = Some(chunk.data),
             b"fcTL" if idat.is_empty() => {
                 if let Some(r) = frame_region(chunk.data, &header)? {
                     region = r;
@@ -149,6 +156,13 @@ pub fn decode(bytes: &[u8], limits: &DecodeLimits) -> Result<Still, String> {
     if region != (0, 0, header.width, header.height) && header.color == ColorType::Palette {
         rgb.as_chunks_mut::<3>().0.fill(palette[0]);
     }
+    let transparency = Transparency::of(&header, trns);
+    // outside an fcTL region a palette pixel is index 0 and an alpha sample is 0
+    let mut alpha = match transparency {
+        Transparency::Samples => Some(vec![0u8; header.width * header.height]),
+        Transparency::Palette(table) => Some(vec![table[0]; header.width * header.height]),
+        Transparency::None | Transparency::Key(_) => None,
+    };
 
     let filter_unit = header.filter_unit();
     let mut at = 0usize;
@@ -175,17 +189,122 @@ pub fn decode(bytes: &[u8], limits: &DecodeLimits) -> Result<Still, String> {
                 &mut rgb[first..row_end],
                 pass.dx,
             );
+            if let Some(alpha) = alpha.as_mut() {
+                alpha_row(
+                    &header,
+                    current,
+                    pass.width,
+                    &transparency,
+                    &mut alpha[first / 3..row_end / 3],
+                    pass.dx,
+                );
+            }
             previous = Some(at + 1);
             at += 1 + row_bytes;
         }
+    }
+
+    if let Transparency::Key(key) = transparency {
+        alpha = Some(
+            rgb.as_chunks::<3>()
+                .0
+                .iter()
+                .map(|px| if px.map(u16::from) == key { 0 } else { 255 })
+                .collect(),
+        );
     }
 
     Ok(Still {
         width: header.width,
         height: header.height,
         rgb,
+        alpha,
         exif: exif.map(|e| e.to_vec()),
     })
+}
+
+/// Where a PNG image's transparency comes from, as the reference library reads it.
+enum Transparency {
+    None,
+    /// Greyscale or truecolour with an alpha sample.
+    Samples,
+    /// Alpha of each palette entry.
+    Palette([u8; 256]),
+    /// A colour key, compared with the 8-bit RGB output (grey: the same value three times).
+    Key([u16; 3]),
+}
+
+impl Transparency {
+    fn of(header: &Header, trns: Option<&[u8]>) -> Transparency {
+        let be16 = |d: &[u8], i: usize| u16::from_be_bytes([d[2 * i], d[2 * i + 1]]);
+        match (header.color, trns) {
+            (ColorType::GreyAlpha | ColorType::RgbAlpha, _) => Transparency::Samples,
+            (ColorType::Palette, Some(d)) => {
+                let mut table = [255u8; 256];
+                let n = d.len().min(256);
+                table[..n].copy_from_slice(&d[..n]);
+                Transparency::Palette(table)
+            }
+            (ColorType::Grey, Some(d)) if d.len() >= 2 => Transparency::Key([be16(d, 0); 3]),
+            (ColorType::Rgb, Some(d)) if d.len() >= 6 => {
+                Transparency::Key([be16(d, 0), be16(d, 1), be16(d, 2)])
+            }
+            _ => Transparency::None,
+        }
+    }
+}
+
+/// Writes the alpha of `count` pixels of an unfiltered row to every `step`-th byte of `out`
+/// (alpha samples and palette alpha; a colour key is applied to the RGB output instead).
+fn alpha_row(
+    header: &Header,
+    row: &[u8],
+    count: usize,
+    transparency: &Transparency,
+    out: &mut [u8],
+    step: usize,
+) {
+    let pixels = out.iter_mut().step_by(step).take(count);
+    match (header.color, header.depth, transparency) {
+        (ColorType::RgbAlpha, 8, _) => {
+            for (a, s) in pixels.zip(row.as_chunks::<4>().0) {
+                *a = s[3];
+            }
+        }
+        (ColorType::RgbAlpha, _, _) => {
+            for (a, s) in pixels.zip(row.as_chunks::<8>().0) {
+                *a = s[6];
+            }
+        }
+        (ColorType::GreyAlpha, 8, _) => {
+            for (a, s) in pixels.zip(row.as_chunks::<2>().0) {
+                *a = s[1];
+            }
+        }
+        (ColorType::GreyAlpha, _, _) => {
+            for (a, s) in pixels.zip(row.as_chunks::<4>().0) {
+                *a = s[2];
+            }
+        }
+        (ColorType::Palette, 8, Transparency::Palette(table)) => {
+            for (a, &v) in pixels.zip(row) {
+                *a = table[usize::from(v)];
+            }
+        }
+        (ColorType::Palette, depth, Transparency::Palette(table)) => {
+            for (j, a) in pixels.enumerate() {
+                *a = table[usize::from(packed_sample(row, depth, j))];
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Sample `j` of a row of samples narrower than a byte, most significant bits first.
+fn packed_sample(row: &[u8], depth: u8, j: usize) -> u8 {
+    let depth = usize::from(depth);
+    let bit = j * depth;
+    (row[bit / 8] >> (8 - depth - bit % 8)) & ((1u16 << depth) - 1) as u8
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -491,11 +610,7 @@ fn expand_row(
         .step_by(step)
         .take(count);
     let depth = usize::from(header.depth);
-    // Sample `j` of a row of samples narrower than a byte, most significant bits first.
-    let packed = |j: usize| {
-        let bit = j * depth;
-        (row[bit / 8] >> (8 - depth - bit % 8)) & ((1u16 << depth) - 1) as u8
-    };
+    let packed = |j: usize| packed_sample(row, header.depth, j);
     match (header.color, header.depth) {
         (ColorType::Rgb, 8) if step == 1 => out[..count * 3].copy_from_slice(&row[..count * 3]),
         (ColorType::Rgb, 8) => {

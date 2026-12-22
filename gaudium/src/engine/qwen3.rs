@@ -3665,6 +3665,7 @@ impl Qwen3Engine {
                 &spec,
                 p,
                 prefill_tile,
+                cfg.host_cache.as_deref(),
             )?),
             None => None,
         };

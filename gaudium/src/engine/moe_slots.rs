@@ -349,9 +349,15 @@ impl HostExperts {
     }
 
     /// `stride`: bytes of one expert (both of its slices); a copy reads one expert, and a copy
-    /// must lie inside one mapping, so every piece holds whole experts.
-    fn new(dev: &HpuDevice, bytes: u64, stride: u64) -> Result<Self, String> {
-        let mut leave = crate::hostmem::HostMemory::read().admit("the MoE expert store", AnonMap::mapped_len(bytes))?;
+    /// must lie inside one mapping, so every piece holds whole experts. `cache`: the server's
+    /// host-RAM prefix store, which gives way to the expert store ([`store_leave`]).
+    fn new(
+        dev: &HpuDevice,
+        bytes: u64,
+        stride: u64,
+        cache: Option<&crate::cache_ram::SharedCache>,
+    ) -> Result<Self, String> {
+        let mut leave = store_leave(cache, AnonMap::mapped_len(bytes))?;
         let map = AnonMap::new(bytes, &mut leave)?;
         // Pinned before it is touched, in pieces of about 1 GiB (pinning touched memory can stall
         // on page migration on this kind of host).
@@ -373,6 +379,26 @@ impl HostExperts {
             dev_undrained: dev.undrained_flag(),
             leaked: false,
         })
+    }
+}
+
+/// Host memory for the expert store (`need` bytes), asked for at load against what the host has
+/// available now. The rule between the two host stores of a model: the expert store is part of
+/// the model, the host-RAM prefix store (`--cache-ram`) only saves prefill work, so the prefix
+/// store gives way. When the host is short, its entries used least recently leave and their
+/// memory goes back to the system until the expert store fits (`HostCache::admit_beside`); what
+/// does not fit even with every entry gone refuses the load with the numbers, and no entry
+/// leaves for it. The prefix store never makes the expert store give way: a save asks the host
+/// for what is left beside it, and is not made when that is short.
+// TODO(rusty-bends-overhaul): the expert store takes room from the prefix store, never the reverse.
+pub(crate) fn store_leave(
+    cache: Option<&crate::cache_ram::SharedCache>,
+    need: u64,
+) -> Result<crate::hostmem::Admitted, String> {
+    const WHAT: &str = "the MoE expert store";
+    match cache {
+        Some(c) => c.admit_beside(WHAT, need),
+        None => crate::hostmem::HostMemory::read().admit(WHAT, need),
     }
 }
 
@@ -514,13 +540,19 @@ impl SlotRt {
 
     /// Makes the runtime of a load whose plan spills: the host store and the books. The service
     /// thread starts in [`Self::start`], once the device addresses are known.
-    pub fn new(dev: &mut HpuDevice, spec: &ModelSpec, plan: SlotPlan, max_tile: u64) -> Result<Self, String> {
+    pub fn new(
+        dev: &mut HpuDevice,
+        spec: &ModelSpec,
+        plan: SlotPlan,
+        max_tile: u64,
+        cache: Option<&crate::cache_ram::SharedCache>,
+    ) -> Result<Self, String> {
         let layers = plan.spilled_layers();
         let (s, _) = plan
             .moe_slots()
             .spill(plan.n_experts)
             .ok_or("moe cache: the plan spills nothing")?;
-        let host = HostExperts::new(dev, plan.host_bytes(), plan.e12 + plan.e3)?;
+        let host = HostExperts::new(dev, plan.host_bytes(), plan.e12 + plan.e3, cache)?;
         let books = layers
             .iter()
             .map(|_| LayerBook::new(plan.n_experts as usize, s as usize))

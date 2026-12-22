@@ -61,15 +61,19 @@ fn ik_phase_moves(p: IkPhase, to: IkPhase, keep: IkPhase, has_keep: bool) -> boo
     p != to && !(has_keep && p == keep)
 }
 
-fn ik_tile_runs_final(drafter: bool, last: bool) -> bool {
+/// Does a prefill tile run the final mix and norm? (with a drafter, whose context pass reads
+/// it; and the last tile, whose last row the head reads)
+pub(super) fn ik_tile_runs_final(drafter: bool, last: bool) -> bool {
     drafter || last
 }
 
-fn ik_tile_runs_ctx(drafter: bool) -> bool {
+/// Does a prefill tile run the drafter's context pass?
+pub(super) fn ik_tile_runs_ctx(drafter: bool) -> bool {
     drafter
 }
 
-fn ik_tile_runs_head(last: bool) -> bool {
+/// Does a prefill tile run the head (the prompt's readout)?
+pub(super) fn ik_tile_runs_head(last: bool) -> bool {
     last
 }
 

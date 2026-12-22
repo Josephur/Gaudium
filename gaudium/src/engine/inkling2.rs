@@ -2252,6 +2252,8 @@ pub(super) struct IkPrefill {
     last_tile: u64,
     last_valid: u64,
     recipe_ms: f64,
+    /// The last tile ran, and with it the final mix the readout reads.
+    head_due: bool,
     /// The first tile ran (and the vision tower before it).
     begun: bool,
 }
@@ -5496,6 +5498,7 @@ impl Inkling2Engine {
             last_tile: 0,
             last_valid: 0,
             recipe_ms: 0.0,
+            head_due: false,
             begun: false,
         }
     }
@@ -5580,14 +5583,22 @@ impl Inkling2Engine {
                 )?;
             }
         }
-        if self.mtp.is_some() {
-            // the drafter's context of the tile's rows, while its taps are in the tile's buffers
+        // the tile's launches beyond its applications, as the readout plans them
+        // (`readout::ik_tile_runs_*`): the final mix and norm for a drafter's context pass or the
+        // prompt's last row, the drafter's context of the tile's rows while its taps are in the
+        // tile's buffers, and the head after the last tile
+        let drafter = self.mtp.is_some();
+        let last = pos + tv as usize >= prompt_ids.len();
+        if readout::ik_tile_runs_final(drafter, last) {
             let t_rec = Instant::now();
             self.ensure_final(t)?;
             st.recipe_ms += t_rec.elapsed().as_secs_f64() * 1000.0;
             self.launch_final_mix(t)?;
+        }
+        if readout::ik_tile_runs_ctx(drafter) {
             st.recipe_ms += self.mtp_ctx(t, false)?;
         }
+        st.head_due = readout::ik_tile_runs_head(last);
         self.sync_compute("prefill tile")?;
         if self.mtp.as_ref().is_some_and(|m| m.calib.is_some()) {
             self.mtp_calibrate_ctx(tv)?;
@@ -5609,29 +5620,22 @@ impl Inkling2Engine {
         Ok(())
     }
 
-    /// After the prompt's last tile, in the same slice (the final mix reads that tile's buffers):
-    /// the final mix and norm over the last tile, then the readout of its last row. Returns the
-    /// first generated token.
+    /// After the prompt's last tile, in the same slice (its final mix ran with it and left the
+    /// rows in shared buffers): the readout of its last row. Returns the first generated token.
     pub(super) fn prefill_readout(
         &mut self,
         st: &mut IkPrefill,
         prompt_ids: &[i32],
         params: &GenParams,
     ) -> Result<i32, String> {
-        if st.tiles_left > 0 || st.last_tile == 0 {
+        if st.tiles_left > 0 || !st.head_due {
             return Err("internal: inkling2 prefill readout before the prompt's last tile".into());
         }
         let hid = self.dims.hid;
         let (last_tile, last_valid) = (st.last_tile, st.last_valid);
-        let t_rec = Instant::now();
-        self.ensure_final(last_tile)?;
-        st.recipe_ms += t_rec.elapsed().as_secs_f64() * 1000.0;
         if self.mtp.is_some() {
-            // the last tile's final mix ran with the drafter's context; the next block's
-            // recurrent context is the prompt's last row
+            // the next block's recurrent context is the prompt's last row
             self.mtp_set_frnn(last_valid - 1, last_tile);
-        } else {
-            self.launch_final_mix(last_tile)?;
         }
         let sampled_card = params.temperature > 0.0 && self.samp_ready && !params.host_picked();
         if sampled_card {
