@@ -980,6 +980,13 @@ fn print_usage() {
          \x20 --files-max-count <N> With --files-dir: most files the store holds, whatever their\n\
          \x20                       size (default: 10000), uploads in progress included. An upload\n\
          \x20                       past it is refused; a start with more files is refused\n\
+         \x20 --files-max-uploads <N>  With --files-dir: most uploads in progress at once\n\
+         \x20                       (default: 16); one past it is answered 429\n\
+         \x20 --files-min-rate-kb <KiB/s>  With --files-dir: slowest an upload may arrive, averaged\n\
+         \x20                       from 30 s after it began (default: 32; 0 = no minimum). A\n\
+         \x20                       slower upload is cut off, so slow clients cannot hold the\n\
+         \x20                       quota or the file count. An upload of unknown size (chunked)\n\
+         \x20                       reserves 4 MiB and grows its reservation as its bytes arrive\n\
          \n\
          \x20 GAUDIUM_MODEL_REGISTRY Private model management directory for supervised servers.\n\
          Live status environment variables:\n\
@@ -4855,6 +4862,8 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
     let mut files_quota_gb: Option<f64> = None;
     let mut files_max_mb: Option<f64> = None;
     let mut files_max_count: Option<u64> = None;
+    let mut files_max_uploads: Option<u64> = None;
+    let mut files_min_rate_kb: Option<u64> = None;
     let mut mcp_proxy = ProxyOptions::default();
     let mut pdf = gaudium::pdf::Limits::default();
     let mut tls_cert: Option<PathBuf> = None;
@@ -5582,7 +5591,29 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
                 let s = next_val(&mut i, "--files-max-count")?;
                 files_max_count = Some(
                     s.parse()
-                        .map_err(|_| format!("invalid --files-max-count '{s}'"))?,
+                        .ok()
+                        .filter(|&n| n > 0)
+                        .ok_or_else(|| format!("invalid --files-max-count '{s}' (at least 1)"))?,
+                );
+            }
+            "--files-max-uploads" => {
+                let s = next_val(&mut i, "--files-max-uploads")?;
+                files_max_uploads = Some(
+                    s.parse()
+                        .ok()
+                        .filter(|n| (1..=4096).contains(n))
+                        .ok_or_else(|| format!("invalid --files-max-uploads '{s}' (1 to 4096)"))?,
+                );
+            }
+            "--files-min-rate-kb" => {
+                let s = next_val(&mut i, "--files-min-rate-kb")?;
+                files_min_rate_kb = Some(
+                    s.parse()
+                        .ok()
+                        .filter(|&n| n <= 1 << 20)
+                        .ok_or_else(|| {
+                            format!("invalid --files-min-rate-kb '{s}' (0 to 1048576 KiB/s)")
+                        })?,
                 );
             }
             other => return Err(format!("unknown --serve flag '{other}'")),
@@ -5666,9 +5697,15 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
         .then(|| mock_speed.unwrap_or(gaudium::engine::mock::DEFAULT_TOK_S));
 
     if files_dir.is_none()
-        && (files_quota_gb.is_some() || files_max_mb.is_some() || files_max_count.is_some())
+        && (files_quota_gb.is_some()
+            || files_max_mb.is_some()
+            || files_max_count.is_some()
+            || files_max_uploads.is_some()
+            || files_min_rate_kb.is_some())
     {
-        return Err("--files-quota-gb, --files-max-mb and --files-max-count need --files-dir".into());
+        return Err("--files-quota-gb, --files-max-mb, --files-max-count, --files-max-uploads and \
+                    --files-min-rate-kb need --files-dir"
+            .into());
     }
     let files = gaudium::server::file_store::FileStoreOptions {
         dir: files_dir,
@@ -5681,6 +5718,10 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
             |m| (m * (1u64 << 20) as f64) as u64,
         ),
         max_files: files_max_count.unwrap_or(gaudium::server::file_store::DEFAULT_MAX_FILES),
+        max_uploads: files_max_uploads
+            .unwrap_or(gaudium::server::file_store::DEFAULT_MAX_UPLOADS),
+        min_rate_bytes: files_min_rate_kb
+            .map_or(gaudium::server::file_store::DEFAULT_MIN_RATE_BYTES, |k| k << 10),
     };
 
     if !profile.is_empty() {

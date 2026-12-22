@@ -975,6 +975,13 @@ Serve options:
   --files-max-count <N> With --files-dir: most files the store holds, whatever their
                         size (default: 10000), uploads in progress included. An upload
                         past it is refused; a start with more files is refused
+  --files-max-uploads <N>  With --files-dir: most uploads in progress at once
+                        (default: 16); one past it is answered 429
+  --files-min-rate-kb <KiB/s>  With --files-dir: slowest an upload may arrive, averaged
+                        from 30 s after it began (default: 32; 0 = no minimum). A
+                        slower upload is cut off, so slow clients cannot hold the
+                        quota or the file count. An upload of unknown size (chunked)
+                        reserves 4 MiB and grows its reservation as its bytes arrive
 
   GAUDIUM_MODEL_REGISTRY Private model management directory for supervised servers.
 Live status environment variables:
