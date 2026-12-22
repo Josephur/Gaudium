@@ -53,11 +53,11 @@ pub const TILE_MAX: u64 = 512;
 pub const PREFILL_OPT_TILE_MAX: u64 = 2048;
 /// Tile widths tried in order when the width is not fixed: the widest whose scratch fits.
 const TILE_CANDIDATES: [u64; 2] = [512, 256];
-/// [kv8] Widest prefill tile an FP8 K/V cache takes (`kv_tile_rows`), measured on the card
-/// (SynapseAI 1.24, issue #63): the 512-row FP8 attention tile gives NaN rows once it reads more
-/// than one cache chunk (any softmax build, with or without chunk groups); 256-row tiles are
-/// correct at every chunk count.
-pub const KV8_TILE_MAX: u64 = 256;
+/// [kv8] Widest prefill tile an FP8 K/V cache takes (`kv_tile_rows`): the same width as a BF16
+/// cache. On SynapseAI 1.24 an earlier 512-row FP8 attention tile gave NaN rows past one cache
+/// chunk (issue #63); the present recipes were checked on the card at 512 rows up to 46,595
+/// tokens (12 chunks), with the replies and logprobs of 256-row tiles.
+pub const KV8_TILE_MAX: u64 = TILE_MAX;
 /// The prefill levers as the user sets them (`--prefill`, `GAUDIUM_PREFILL`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrefillOpts {

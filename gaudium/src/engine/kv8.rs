@@ -642,11 +642,11 @@ mod tests {
         let b = spec_27b(KvDtype::KvBf16);
         let form = TileForm::resolve(&PrefillOpts::default(), &f);
         assert_eq!(form.s16, 0);
-        // 256-row tiles only (the 512-row FP8 tile is wrong past one chunk on the card): today's
-        // measured width, pinned here (the law only bounds an FP8 tile by it)
-        assert_eq!(form.tile_candidates(&f), &[256]);
-        assert_eq!(KV8_TILE_MAX, 256);
-        for (asked, fp8, bf16) in [(512, 256, 512), (256, 256, 256), (128, 128, 128)] {
+        // the widths of a BF16 cache, widest first (512 rows measured on the card, issue #63),
+        // pinned here (the law only bounds an FP8 tile by it)
+        assert_eq!(form.tile_candidates(&f), &[512, 256]);
+        assert_eq!(KV8_TILE_MAX, 512);
+        for (asked, fp8, bf16) in [(512, 512, 512), (256, 256, 256), (128, 128, 128)] {
             assert_eq!(kv_tile_rows(asked, KvDtype::KvFp8, KV8_TILE_MAX), fp8);
             assert_eq!(kv_tile_rows(asked, KvDtype::KvBf16, KV8_TILE_MAX), bf16);
         }
@@ -821,7 +821,7 @@ mod tests {
         // Prefill tiles (plain and chunk-grouped fast-exp)
         let form = TileForm::resolve(&PrefillOpts::default(), &k4);
         assert_eq!(form.s16, 0);
-        assert_eq!(form.tile_candidates(&k4), &[256]);
+        assert_eq!(form.tile_candidates(&k4), &[512, 256]);
         assert!(form.extra_elfs(&k4).contains(&"GAUDIUM_ACOMB_PAIR_K8V4_ELF"));
         for tf in [TileForm::PLAIN, form] {
             let att = build_attn_tile_graph(&k4, 256, 262144, 64, &tf, &[], &[]);
