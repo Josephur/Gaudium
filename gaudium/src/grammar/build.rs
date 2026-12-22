@@ -1,10 +1,13 @@
 //! Compiling a reply grammar: the JSON Schema subset, and the reply forms built on it.
 //!
 //! Supported schema keywords: `type` (a name or a list), `properties`, `required`,
-//! `additionalProperties` (`false`; `true` or absent beside `properties`, which then holds the
-//! reply to the listed properties; a schema for an object without `properties`), `items`,
-//! `prefixItems`, `minItems`, `maxItems`, `minimum`, `maximum`, `minLength`, `maxLength`,
-//! `format` (date, time, date-time), `enum`, `const`, `anyOf`, `allOf` with one schema, `$ref` to `#`,
+//! `additionalProperties` (`false`; `true`, absent or a schema beside `properties`, which then
+//! holds the reply to the listed properties; a schema for an object without `properties`),
+//! `items`, `prefixItems`, `minItems`, `maxItems`, `minimum`, `maximum`, `exclusiveMinimum`,
+//! `exclusiveMaximum`, `multipleOf` (`range`), `minLength`, `maxLength`, `pattern` (`regex`),
+//! `format` (date, time, date-time, uuid, ipv4), `enum`, `const` (each value checked against
+//! the string and number keywords beside it), `anyOf`, `oneOf` (branches proved to exclude each
+//! other), `allOf` and alternatives beside other keywords (merged, `merge`), `$ref` to `#`,
 //! `#/$defs/...` or `#/definitions/...` (recursion included), the boolean schema `true`, and
 //! annotations (`title`, `description`, `default`, `examples`, ...). Any other keyword is refused
 //! with its name and place. The reply follows the schema's property order; optional properties
@@ -19,6 +22,7 @@ use std::rc::Rc;
 
 use super::calendar::Calendar;
 use super::range::Range;
+use super::{merge, regex};
 use super::{Grammar, Node, NodeId, ObjDef, Pat, PropDef, TrieNode, FINISH, MAX_ALIVE, NO_LEAF};
 use crate::json::{quote_json, JsonValue};
 use crate::verified;
@@ -41,7 +45,7 @@ pub const PARAM_CLOSE: &str = "</parameter>";
 pub const FUNCTION_CLOSE: &str = "</function>";
 
 /// Keywords that annotate and constrain nothing.
-const ANNOTATIONS: &[&str] = &[
+pub(super) const ANNOTATIONS: &[&str] = &[
     "title",
     "description",
     "default",
@@ -202,7 +206,9 @@ fn node_bytes(n: &Node) -> u64 {
         Node::Lit(b) => b.len(),
         Node::Seq(c) | Node::Alt(c) => 4 * c.len(),
         Node::Raw { term, forbid } => 5 * (term.bytes.len() + forbid.iter().map(|p| p.bytes.len()).sum::<usize>()),
-        Node::Str { forbid, .. } => 5 * forbid.iter().map(|p| p.bytes.len()).sum::<usize>(),
+        Node::Str { forbid, .. } | Node::Pattern { forbid, .. } => {
+            5 * forbid.iter().map(|p| p.bytes.len()).sum::<usize>()
+        }
         Node::Text { open, .. } => 5 * open.bytes.len(),
         _ => 0,
     };
@@ -213,6 +219,7 @@ struct Builder {
     nodes: Vec<Node>,
     tries: Vec<TrieNode>,
     objs: Vec<ObjDef>,
+    dfas: Vec<super::regex::Dfa>,
     /// Bytes charged to the compile budget (below `u64::MAX`), changed only through the verified
     /// `gram_budget_charge`. A refused charge leaves `used` past `cap`, where every further
     /// charge is refused (`gram_budget_refused_latches`): the builder then adds nothing more,
@@ -231,7 +238,7 @@ struct Builder {
     refs: HashMap<String, NodeId>,
 }
 
-fn kw_err(path: &str, kw: &str, why: &str) -> String {
+pub(super) fn kw_err(path: &str, kw: &str, why: &str) -> String {
     message(&format!("response schema: '{}' at {} {why}", short(kw), short(path))).into_owned()
 }
 
@@ -293,6 +300,7 @@ impl Builder {
             nodes: Vec::new(),
             tries: Vec::new(),
             objs: Vec::new(),
+            dfas: Vec::new(),
             used: 0,
             cap: MAX_GRAMMAR_BYTES,
             levels: 0,
@@ -335,6 +343,7 @@ impl Builder {
             nodes: self.nodes,
             tries: self.tries,
             objs: self.objs,
+            dfas: self.dfas,
             root,
         })
     }
@@ -585,17 +594,22 @@ impl Builder {
                         | "prefixItems"
                         | "minimum"
                         | "maximum"
+                        | "exclusiveMinimum"
+                        | "exclusiveMaximum"
+                        | "multipleOf"
                         | "minLength"
                         | "maxLength"
                         | "format"
+                        | "pattern"
                         | "enum"
                         | "const"
                         | "anyOf"
+                        | "oneOf"
                         | "allOf"
                         | "$ref"
                 );
             if !known {
-                return Err(kw_err(path, k, "is not supported (supported: type, properties, required, additionalProperties, items, prefixItems, minItems, maxItems, minimum, maximum, minLength, maxLength, format (date, time, date-time), enum, const, anyOf, allOf with one schema, $ref, $defs)"));
+                return Err(kw_err(path, k, "is not supported (supported: type, properties, required, additionalProperties, items, prefixItems, minItems, maxItems, minimum, maximum, exclusiveMinimum, exclusiveMaximum, multipleOf, minLength, maxLength, pattern, format (date, time, date-time, uuid, ipv4), enum, const, anyOf, oneOf, allOf, $ref, $defs)"));
             }
         }
         let others = |allowed: &[&str]| {
@@ -612,34 +626,55 @@ impl Builder {
             };
             return self.reference(r, path, depth);
         }
-        if let Some(any_of) = get("anyOf") {
-            if let Some(k) = others(&["anyOf"]) {
-                return Err(kw_err(path, k, "can not stand beside 'anyOf'"));
+        let combined = ["anyOf", "oneOf", "allOf"].iter().filter(|k| has(k)).count();
+        for kw in ["anyOf", "oneOf"] {
+            let Some(list) = get(kw) else { continue };
+            if combined != 1 || others(&[kw]).is_some() {
+                break;
             }
-            let Some(list) = any_of.as_array().filter(|l| !l.is_empty()) else {
-                return Err(kw_err(path, "anyOf", "must be a non-empty array"));
+            // a list of alternatives alone: each compiled once, `$ref`s kept as references
+            let Some(list) = list.as_array().filter(|l| !l.is_empty()) else {
+                return Err(kw_err(path, kw, "must be a non-empty array"));
             };
             if !verified::gram_alive_ok(list.len() as u64, MAX_ALIVE) {
                 return Err(kw_err(
                     path,
-                    "anyOf",
+                    kw,
                     &format!("lists more than the {MAX_ALIVE} alternatives a reply can follow at once"),
                 ));
             }
+            if kw == "oneOf" {
+                let root = self.root_schema.clone().unwrap_or_else(|| Rc::new(schema.clone()));
+                merge::check_one_of(&root, list, path)?;
+            }
             let mut alts = Vec::with_capacity(list.len());
             for (i, s) in list.iter().enumerate() {
-                alts.push(self.value(s, &sub_path(path, &["/anyOf/", &i.to_string()]), depth)?);
+                alts.push(self.value(s, &sub_path(path, &["/", kw, "/", &i.to_string()]), depth)?);
             }
             return Ok(self.push(Node::Alt(alts)));
         }
-        if let Some(all_of) = get("allOf") {
-            if let Some(k) = others(&["allOf"]) {
-                return Err(kw_err(path, k, "can not stand beside 'allOf'"));
-            }
-            return match all_of.as_array() {
-                Some([one]) => self.value(one, &sub_path(path, &["/allOf/0"]), depth),
-                _ => Err(kw_err(path, "allOf", "is supported with exactly one schema")),
+        if combined > 0 {
+            // `allOf`, or alternatives beside other keywords: merged into plain schemas
+            let root = self.root_schema.clone().unwrap_or_else(|| Rc::new(schema.clone()));
+            let alts = {
+                let mut charge = |n: u64| self.charge(n);
+                merge::Expand { root: &root, path, charge: &mut charge, budget_err }.expand(schema)?
             };
+            if alts.is_empty() {
+                return Err(kw_err(
+                    path,
+                    if has("allOf") { "allOf" } else if has("oneOf") { "oneOf" } else { "anyOf" },
+                    "leaves no value that meets every combined schema",
+                ));
+            }
+            if !verified::gram_alive_ok(alts.len() as u64, MAX_ALIVE) {
+                return Err(kw_err(path, "allOf", &format!("expands to more than {MAX_ALIVE} alternatives")));
+            }
+            let mut nodes = Vec::with_capacity(alts.len());
+            for a in &alts {
+                nodes.push(self.value(a, path, depth)?);
+            }
+            return Ok(if nodes.len() == 1 { nodes[0] } else { self.push(Node::Alt(nodes)) });
         }
         let types: Vec<String> = match get("type") {
             None => Vec::new(),
@@ -661,9 +696,6 @@ impl Builder {
             // a literal is checked against its type only: any other constraint beside it is
             // refused rather than left unchecked
             let lit = if has("enum") { "enum" } else { "const" };
-            if let Some(k) = others(&["enum", "const", "type"]) {
-                return Err(kw_err(path, k, &format!("can not stand beside '{lit}'")));
-            }
             let values: Vec<JsonValue> = if let Some(c) = get("const") {
                 if has("enum") {
                     return Err(kw_err(path, "const", "can not stand beside 'enum'"));
@@ -675,14 +707,25 @@ impl Builder {
                     _ => return Err(kw_err(path, "enum", "must be a non-empty array")),
                 }
             };
-            let typed: Vec<String> = values
+            let typed: Vec<&JsonValue> = values
                 .iter()
                 .filter(|v| types.is_empty() || types.iter().any(|t| type_of_value(t, v)))
-                .map(JsonValue::dump)
                 .collect();
             if typed.is_empty() {
                 return Err(kw_err(path, lit, "has no value of the schema's type"));
             }
+            // the keywords beside the literals are checked on each of them
+            let mut fit = Vec::with_capacity(typed.len());
+            for v in typed {
+                if merge::literal_fits(path, lit, v, schema)? {
+                    fit.push(v.dump());
+                }
+            }
+            if fit.is_empty() {
+                let beside = others(&["enum", "const", "type"]).unwrap_or("type");
+                return Err(kw_err(path, lit, &format!("has no value that meets '{beside}'")));
+            }
+            let typed = fit;
             let kept: Vec<String> = typed.into_iter().filter(|v| self.clean(v.as_bytes())).collect();
             if kept.is_empty() {
                 return Err(kw_err(path, lit, "has only values that hold this model's tool tags"));
@@ -694,8 +737,10 @@ impl Builder {
             }
             return Ok(self.literals(&kept));
         }
-        let ranged = has("minimum") || has("maximum");
-        let constrained_string = has("minLength") || has("maxLength") || has("format");
+        let ranged = ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"]
+            .iter()
+            .any(|k| has(k));
+        let constrained_string = has("minLength") || has("maxLength") || has("format") || has("pattern");
         let types = if types.is_empty() {
             // no type: what the other keywords describe, else any value
             if has("properties") || has("additionalProperties") || has("required") {
@@ -714,7 +759,8 @@ impl Builder {
         };
         for (key, target) in [
             ("prefixItems", "array"), ("minLength", "string"), ("maxLength", "string"),
-            ("format", "string"), ("minimum", "number"), ("maximum", "number"),
+            ("format", "string"), ("pattern", "string"), ("minimum", "number"), ("maximum", "number"),
+            ("exclusiveMinimum", "number"), ("exclusiveMaximum", "number"), ("multipleOf", "number"),
         ] {
             if has(key) && !types.iter().any(|t| t == target || (target == "number" && t == "integer")) {
                 return Err(kw_err(path, key, "does not apply to the declared type"));
@@ -734,7 +780,7 @@ impl Builder {
                     numeric = true;
                     let integer = !types.iter().any(|t| t == "number");
                     if ranged {
-                        let range = Range::new(schema, integer).map_err(|(k, why)| kw_err(path, k, why))?;
+                        let range = Range::new(schema, integer).map_err(|(k, why)| kw_err(path, k, &why))?;
                         self.push(Node::Bounded(range))
                     } else {
                         self.push(Node::Num { integer })
@@ -771,14 +817,11 @@ impl Builder {
         let required = self.required_set(schema, props, path)?;
         match schema.get("additionalProperties") {
             None | Some(JsonValue::Bool(_)) => {}
+            Some(JsonValue::Object(_)) if !props.is_empty() => {
+                // beside `properties`: the reply holds the listed properties only, which every
+                // schema for the others admits
+            }
             Some(extra @ JsonValue::Object(_)) => {
-                if !props.is_empty() {
-                    return Err(kw_err(
-                        path,
-                        "additionalProperties",
-                        "with a schema is supported only for an object without 'properties'",
-                    ));
-                }
                 let value = self.value(extra, &sub_path(path, &["/additionalProperties"]), depth)?;
                 return Ok(self.map(value));
             }
@@ -888,19 +931,55 @@ impl Builder {
 
     fn string(&mut self, schema: &JsonValue, path: &str) -> Result<NodeId, String> {
         let (min, max) = Self::lengths(schema, path, "minLength", "maxLength")?;
+        // every pattern the string must match: `format`'s shape first, then `pattern` (a list
+        // when `allOf` merged several)
+        let mut patterns: Vec<(&str, &str)> = Vec::new();
         if let Some(format) = schema.get("format") {
-            if min != 0 || max != u32::MAX {
-                return Err(kw_err(path, "format", "cannot yet be combined with length bounds"));
-            }
             let kind = match format.as_str() {
-                Some("date-time") => Calendar::DateTime,
-                Some("date") => Calendar::Date,
-                Some("time") => Calendar::Time,
-                _ => return Err(kw_err(path, "format", "must be date, time or date-time")),
+                Some("date-time") => Some(Calendar::DateTime),
+                Some("date") => Some(Calendar::Date),
+                Some("time") => Some(Calendar::Time),
+                _ => None,
             };
-            return Ok(self.push(Node::Calendar(kind)));
+            if let Some(kind) = kind {
+                if min != 0 || max != u32::MAX || schema.get("pattern").is_some() {
+                    return Err(kw_err(
+                        path,
+                        "format",
+                        "date, time and date-time can not yet be combined with length bounds or 'pattern'",
+                    ));
+                }
+                return Ok(self.push(Node::Calendar(kind)));
+            }
+            match format.as_str().and_then(regex::format_pattern) {
+                Some(p) => patterns.push(("format", p)),
+                None => return Err(kw_err(path, "format", "must be date, time, date-time, uuid or ipv4")),
+            }
         }
-        Ok(self.push(Node::Str { forbid: self.forbid.clone(), min, max }))
+        match schema.get("pattern") {
+            None => {}
+            Some(JsonValue::Str(p)) => patterns.push(("pattern", p)),
+            Some(JsonValue::Array(list)) if !list.is_empty() && list.iter().all(|p| p.as_str().is_some()) => {
+                patterns.extend(list.iter().filter_map(|p| p.as_str().map(|p| ("pattern", p))));
+            }
+            Some(_) => return Err(kw_err(path, "pattern", "must be a string")),
+        }
+        if patterns.is_empty() {
+            return Ok(self.push(Node::Str { forbid: self.forbid.clone(), min, max }));
+        }
+        let texts: Vec<&str> = patterns.iter().map(|(_, p)| *p).collect();
+        let avoid: Vec<&[u8]> = self.forbid.iter().map(|p| p.bytes.as_slice()).collect();
+        // TODO(rusty-bends-overhaul): charge the pattern DFA's table before keeping it.
+        let dfa = regex::compile(&texts, min, max, &avoid).map_err(|(i, why)| {
+            let kw = patterns.get(i).map_or("pattern", |(k, _)| *k);
+            kw_err(path, kw, &why)
+        })?;
+        if !self.charge(dfa.bytes()) {
+            return Err(budget_err());
+        }
+        self.dfas.push(dfa);
+        let dfa = (self.dfas.len() - 1) as u32;
+        Ok(self.push(Node::Pattern { dfa, forbid: self.forbid.clone() }))
     }
 
     fn array(&mut self, schema: &JsonValue, path: &str, depth: u64) -> Result<NodeId, String> {
@@ -1162,8 +1241,15 @@ impl Builder {
             .map(|c| vec![c.clone()])
             .or_else(|| s.get("enum").and_then(JsonValue::as_array).map(<[JsonValue]>::to_vec));
         if let Some(values) = values {
-            let texts: Vec<String> = values
-                .iter()
+            let lit = if s.get("const").is_some() { "const" } else { "enum" };
+            let mut fit = Vec::with_capacity(values.len());
+            for v in &values {
+                if merge::literal_fits(path, lit, v, s)? {
+                    fit.push(v);
+                }
+            }
+            let texts: Vec<String> = fit
+                .into_iter()
                 .filter_map(|v| v.as_str())
                 .filter(|v| !v.contains("</"))
                 .map(|v| format!("{v}{close}"))
@@ -1178,10 +1264,11 @@ impl Builder {
         }
         // This wire form writes a bare value. The JSON string mask cannot
         // guard it, so never promise a constraint on an unchecked raw string.
-        for k in ["format", "minLength", "maxLength"] {
-            if s.get(k).is_some() {
-                return Err(kw_err(path, k, "is not supported on a raw string tool parameter"));
-            }
+        let constraint = s
+            .as_object()
+            .and_then(|o| o.iter().find(|(k, _)| !ANNOTATIONS.contains(&k.as_str()) && k != "type"));
+        if let Some((k, _)) = constraint {
+            return Err(kw_err(path, k, "is not supported on a raw string tool parameter"));
         }
         let raw = self.push(Node::Raw {
             term: Pat::new(PARAM_CLOSE.as_bytes()),
@@ -1233,7 +1320,7 @@ pub fn param_is_string(s: &JsonValue) -> bool {
 }
 
 /// `v` is a JSON value of type `t`.
-fn type_of_value(t: &str, v: &JsonValue) -> bool {
+pub(super) fn type_of_value(t: &str, v: &JsonValue) -> bool {
     match (t, v) {
         ("null", JsonValue::Null) => true,
         ("boolean", JsonValue::Bool(_)) => true,

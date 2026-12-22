@@ -6589,10 +6589,10 @@ fn json_mode_and_unsupported_schemas() {
     assert_eq!(status, 200);
     // a keyword outside the subset is refused by name
     let (status, r) = h.chat(
-        r#","response_format":{"type":"json_schema","json_schema":{"name":"x","schema":{"type":"string","pattern":"^a+$"}}}"#,
+        r#","response_format":{"type":"json_schema","json_schema":{"name":"x","schema":{"type":"string","not":{"const":"a"}}}}"#,
     );
     assert_eq!(status, 400);
-    assert!(r.dump().contains("'pattern'"), "{}", r.dump());
+    assert!(r.dump().contains("'not'"), "{}", r.dump());
     let (status, _) = h.chat(r#","response_format":{"type":"regex"}"#);
     assert_eq!(status, 400);
 }
@@ -7607,10 +7607,10 @@ fn a_responses_text_format_is_held_to_its_schema() {
     let before = h.prompts.lock().unwrap().len();
     let (status, text) = h.post(
         "/v1/responses",
-        r#"{"input":"x","text":{"format":{"type":"json_schema","name":"s","schema":{"type":"string","pattern":"^a$"}}}}"#,
+        r#"{"input":"x","text":{"format":{"type":"json_schema","name":"s","schema":{"type":"string","not":{"const":"a"}}}}}"#,
     );
     assert_eq!(status, 400, "{text}");
-    assert!(text.contains("'pattern'"), "{text}");
+    assert!(text.contains("'not'"), "{text}");
     assert_eq!(h.prompts.lock().unwrap().len(), before);
 }
 

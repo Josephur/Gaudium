@@ -207,10 +207,10 @@ fn any_of_refs_and_recursion() {
 #[test]
 fn unsupported_keywords_are_named() {
     for (s, kw) in [
-        (r#"{"type":"string","pattern":"^a$"}"#, "pattern"),
+        (r#"{"type":"string","not":{"const":"a"}}"#, "not"),
         (r#"{"type":"string","format":"unknown"}"#, "format"),
         (r#"{"type":"integer","minimum":"0"}"#, "minimum"),
-        (r#"{"oneOf":[{"type":"string"}]}"#, "oneOf"),
+        (r#"{"oneOf":[{"type":"string"},{"type":"string"}]}"#, "oneOf"),
         (r#"{"type":"object","properties":{"a":{"type":"string","maxLength":-1}}}"#, "maxLength"),
         (r#"{"allOf":[{"type":"string"},{"type":"integer"}]}"#, "allOf"),
         (r#"{"$ref":"https://example.com/s.json"}"#, "$ref"),
@@ -350,7 +350,8 @@ fn a_literal_string_parameter_checks_its_keywords() {
         (r#"{"type":"string","minLength":2}"#, "minLength"),
         (r#"{"type":"string","format":"date-time"}"#, "format"),
         (r#"{"type":"string","const":"a","minLength":2}"#, "minLength"),
-        (r#"{"type":"string","enum":["a","b"],"pattern":"^a$"}"#, "pattern"),
+        (r#"{"type":"string","enum":["a","b"],"pattern":"^c$"}"#, "pattern"),
+        (r#"{"type":"string","pattern":"^a$"}"#, "pattern"),
         (r#"{"type":"string","const":"a","enum":["a"]}"#, "const"),
         (r#"{"type":"string","enum":[]}"#, "enum"),
         (r#"{"type":"string","enum":[1,2]}"#, "enum"),
@@ -1130,6 +1131,273 @@ fn bounded_numbers_keep_only_extendible_prefixes_and_stop_at_inclusive_edges() {
     assert!(refuses(&g, "999999999999999998"));
 }
 
+/// Every string of `universe` is accepted exactly when `valid`, and every prefix of one is kept
+/// exactly when some valid string of the universe extends it (no dead ends).
+fn exactly(g: &Grammar, universe: &[String], valid: &dyn Fn(&str) -> bool, what: &str) {
+    let good: Vec<&String> = universe.iter().filter(|s| valid(s)).collect();
+    assert!(!good.is_empty(), "{what}");
+    let mut prefixes = std::collections::HashSet::new();
+    for s in universe {
+        assert_eq!(accepts(g, s), valid(s), "{s} in {what}");
+        for i in 1..=s.len() {
+            prefixes.insert(&s[..i]);
+        }
+    }
+    for p in prefixes {
+        let viable = good.iter().any(|s| s.starts_with(p));
+        assert_eq!(g.step_bytes(&g.start().unwrap(), p.as_bytes()).is_some(), viable, "prefix {p} in {what}");
+    }
+}
+
+#[test]
+fn exclusive_bounds_and_multiple_of_hold_numbers_without_dead_ends() {
+    let ints: Vec<String> = (-120..=120).map(|x: i32| x.to_string()).chain(["-0".to_string()]).collect();
+    let g = build::schema_doc(&schema(
+        r#"{"type":"integer","exclusiveMinimum":-7,"exclusiveMaximum":40,"multipleOf":3}"#,
+    ))
+    .unwrap();
+    exactly(&g, &ints, &|s| { let x: i32 = s.parse().unwrap(); x > -7 && x < 40 && x % 3 == 0 }, "int step 3");
+    // an integer that is a multiple of 2.5 is one of 5
+    let g = build::schema_doc(&schema(r#"{"type":"integer","minimum":-20,"maximum":90,"multipleOf":2.5}"#)).unwrap();
+    exactly(&g, &ints, &|s| { let x: i32 = s.parse().unwrap(); (-20..=90).contains(&x) && x % 5 == 0 }, "int step 2.5");
+    // decimals: up to three fraction digits written, the step has two places
+    let mut decimals = Vec::new();
+    for sign in ["", "-"] {
+        for int in 0..=3 {
+            decimals.push(format!("{sign}{int}"));
+            for (digits, count) in [(1, 10), (2, 100), (3, 1000)] {
+                for f in 0..count {
+                    decimals.push(format!("{sign}{int}.{f:0digits$}"));
+                }
+            }
+        }
+    }
+    let milli = |s: &str| -> (i64, usize) {
+        let (neg, body) = s.strip_prefix('-').map_or((false, s), |b| (true, b));
+        let (w, f) = body.split_once('.').unwrap_or((body, ""));
+        let v = w.parse::<i64>().unwrap() * 1000 + format!("{f:0<3}").parse::<i64>().unwrap();
+        (if neg { -v } else { v }, f.len())
+    };
+    let g = build::schema_doc(&schema(
+        r#"{"type":"number","exclusiveMinimum":-1,"maximum":2.5,"multipleOf":0.25}"#,
+    ))
+    .unwrap();
+    exactly(&g, &decimals, &|s| { let (v, fd) = milli(s); fd <= 2 && v > -1000 && v <= 2500 && v % 250 == 0 }, "step 0.25");
+    let g = build::schema_doc(&schema(r#"{"type":"number","minimum":0.3,"exclusiveMaximum":3,"multipleOf":0.7}"#)).unwrap();
+    exactly(&g, &decimals, &|s| { let (v, fd) = milli(s); fd <= 1 && (300..3000).contains(&v) && v % 700 == 0 }, "step 0.7");
+    // the draft-4 boolean forms, and an exclusive bound at the finest step
+    let g = build::schema_doc(&schema(
+        r#"{"type":"number","minimum":0,"exclusiveMinimum":true,"maximum":1,"exclusiveMaximum":true}"#,
+    ))
+    .unwrap();
+    for x in ["0.5", "0.000000000000000001", "0.999999999999999999"] {
+        assert!(accepts(&g, x), "{x}");
+    }
+    for x in ["0", "0.0", "1", "-0.5", "1.0"] {
+        assert!(refuses(&g, x), "{x}");
+    }
+    for (s, why) in [
+        (r#"{"type":"number","multipleOf":0}"#, "above 0"),
+        (r#"{"type":"integer","multipleOf":70000}"#, "at most 65535"),
+        (r#"{"type":"number","multipleOf":0.0000000000000000001}"#, "fraction digits"),
+        (r#"{"type":"integer","minimum":1,"maximum":4,"multipleOf":5}"#, "no multiple"),
+        (r#"{"type":"integer","exclusiveMinimum":2,"exclusiveMaximum":3}"#, "no representable"),
+        (r#"{"type":"number","exclusiveMinimum":true}"#, "without 'minimum'"),
+        (r#"{"type":"string","multipleOf":2}"#, "does not apply"),
+    ] {
+        let e = build::schema_doc(&schema(s)).unwrap_err();
+        assert!(e.contains(why), "{s}: {e}");
+    }
+}
+
+#[test]
+fn patterns_and_fixed_shape_formats_hold_strings() {
+    let s = schema(
+        r#"{"type":"object","properties":{
+            "id":{"type":"string","format":"uuid"},
+            "ip":{"format":"ipv4"},
+            "code":{"type":"string","pattern":"^[A-Z]{3}-\\d+$","maxLength":6},
+            "quote":{"type":"string","pattern":"^a\"\\\\b$"}},
+           "required":["id","ip","code"],"additionalProperties":false}"#,
+    );
+    let g = build::schema_doc(&s).unwrap();
+    let doc = |id: &str, ip: &str, code: &str| format!(r#"{{"id":"{id}","ip":"{ip}","code":"{code}"}}"#);
+    let id = "123e4567-e89b-12d3-a456-426614174000";
+    for ok in [
+        doc(id, "10.20.30.40", "ABC-12"),
+        doc(&id.to_uppercase(), "0.0.0.0", "XYZ-1"),
+        format!(r#"{{"id":"{id}","ip":"255.255.255.255","code":"ABC-1","quote":"a\"\\b"}}"#),
+    ] {
+        assert!(accepts(&g, &ok), "{ok}");
+    }
+    for bad in [
+        doc("123e4567-e89b-12d3-a456-42661417400", "1.2.3.4", "ABC-1"),
+        doc(id, "256.1.1.1", "ABC-1"),
+        doc(id, "01.1.1.1", "ABC-1"),
+        doc(id, "1.2.3", "ABC-1"),
+        doc(id, "1.2.3.4", "ABC-123"),
+        doc(id, "1.2.3.4", "AB-1"),
+        doc(id, "1.2.3.4", "ABC-"),
+        format!(r#"{{"id":"{id}","ip":"1.2.3.4","code":"ABC-1","quote":"a\"b"}}"#),
+    ] {
+        assert!(refuses(&g, &bad), "{bad}");
+    }
+    // an unanchored pattern is a search
+    let g = build::schema_doc(&schema(r#"{"type":"string","pattern":"ab+"}"#)).unwrap();
+    for (x, ok) in [(r#""xxabbby""#, true), (r#""ab""#, true), (r#""a""#, false), (r#""ba""#, false)] {
+        assert_eq!(accepts(&g, x), ok, "{x}");
+    }
+    for (s, kw, why) in [
+        (r#"{"type":"string","pattern":"(a)\\1"}"#, "pattern", "backreferences"),
+        (r#"{"type":"string","pattern":"^[ab]*a[ab]{20}$"}"#, "pattern", "automaton states"),
+        (r#"{"type":"string","pattern":"^a{5}$","maxLength":3}"#, "pattern", "admits no string"),
+        (r#"{"type":"string","format":"date","pattern":"^2"}"#, "format", "date"),
+        (r#"{"type":"string","format":"email"}"#, "format", "uuid or ipv4"),
+        (r#"{"type":"string","pattern":7}"#, "pattern", "must be a string"),
+    ] {
+        let e = build::schema_doc(&schema(s)).unwrap_err();
+        assert!(e.contains(&format!("'{kw}'")) && e.contains(why), "{s}: {e}");
+    }
+}
+
+#[test]
+fn a_pattern_string_never_writes_a_tool_tag() {
+    let tags = CallTags {
+        open: "<tool_call>".into(),
+        close: "</tool_call>".into(),
+        form: CallForm::Json,
+        think: None,
+    };
+    let tool = ToolDef {
+        name: "t".into(),
+        strict: Some(schema(r#"{"type":"object","properties":{"s":{"type":"string","pattern":"^[a-z<>/_]+$"}},"required":["s"]}"#)),
+    };
+    let g = build::reply(None, &[tool], &tags).unwrap();
+    let call = |s: &str| format!(r#"<tool_call>{{"name": "t", "arguments": {{"s": "{s}"}}}}</tool_call>"#);
+    assert!(accepts(&g, &call("a<b>c")), "{}", call("a<b>c"));
+    assert!(refuses(&g, &call("a</tool_call>b")));
+    let tool = ToolDef {
+        name: "t".into(),
+        strict: Some(schema(r#"{"type":"object","properties":{"s":{"type":"string","pattern":"^</tool_call>$"}},"required":["s"]}"#)),
+    };
+    let e = build::reply(None, &[tool], &tags).unwrap_err();
+    assert!(e.contains("admits no string"), "{e}");
+}
+
+#[test]
+fn one_of_compiles_when_its_branches_exclude_each_other() {
+    let s = schema(
+        r##"{"$defs":{"circle":{"type":"object","properties":{"kind":{"const":"circle"},"r":{"type":"number","minimum":0}},
+                 "required":["kind","r"],"additionalProperties":false}},
+            "oneOf":[{"$ref":"#/$defs/circle"},
+                     {"type":"object","properties":{"kind":{"enum":["square","rect"]},"w":{"type":"integer"}},
+                      "required":["kind","w"],"additionalProperties":false},
+                     {"type":"string","format":"uuid"},
+                     {"type":"integer","maximum":-1},
+                     {"type":"integer","minimum":0,"maximum":9},
+                     {"type":"null"}]}"##,
+    );
+    let g = build::schema_doc(&s).unwrap();
+    for ok in [r#"{"kind":"circle","r":1.5}"#, r#"{"kind":"rect","w":2}"#, "null", "-4", "7"] {
+        assert!(accepts(&g, ok), "{ok}");
+    }
+    for bad in [r#"{"kind":"circle","w":2}"#, r#"{"kind":"triangle","w":2}"#, "10", r#""x""#] {
+        assert!(refuses(&g, bad), "{bad}");
+    }
+    for (s, pair) in [
+        (r#"{"oneOf":[{"type":"string"},{"type":"string","maxLength":3}]}"#, "branches 0 and 1"),
+        (r#"{"oneOf":[{"type":"integer"},{"type":"null"},{"type":"number","minimum":5}]}"#, "branches 0 and 2"),
+        (r#"{"oneOf":[{"type":"object","properties":{"a":{"type":"string"}}},{"type":"object","required":["a"]}]}"#, "branches 0 and 1"),
+        (r#"{"oneOf":[{"enum":["a","b"]},{"enum":["b","c"]}]}"#, "branches 0 and 1"),
+    ] {
+        let e = build::schema_doc(&schema(s)).unwrap_err();
+        assert!(e.contains("'oneOf'") && e.contains(pair) && e.contains("anyOf"), "{s}: {e}");
+    }
+    // a reference loop is given up on, not followed forever
+    let e = build::schema_doc(&schema(
+        r##"{"$defs":{"a":{"anyOf":[{"$ref":"#/$defs/a"},{"type":"string"}]}},"oneOf":[{"$ref":"#/$defs/a"},{"type":"integer"}]}"##,
+    ))
+    .unwrap_err();
+    assert!(e.contains("'oneOf'"), "{e}");
+}
+
+#[test]
+fn all_of_merges_its_schemas_into_one() {
+    let s = schema(
+        r##"{"$defs":{"base":{"type":"object","properties":{"id":{"type":"integer","minimum":0},"kind":{"type":"string"}},
+                 "required":["id"]}},
+            "allOf":[{"$ref":"#/$defs/base"},
+                     {"properties":{"kind":{"const":"x"},"id":{"maximum":9},"tag":{"type":"string","pattern":"^t"}},
+                      "required":["kind"],"additionalProperties":false},
+                     {"properties":{"tag":{"maxLength":3}}}]}"##,
+    );
+    let g = build::schema_doc(&s).unwrap();
+    for ok in [r#"{"id":3,"kind":"x"}"#, r#"{"id":0,"kind":"x","tag":"tab"}"#] {
+        assert!(accepts(&g, ok), "{ok}");
+    }
+    for bad in [
+        r#"{"id":3}"#,                         // kind required by the second schema
+        r#"{"id":10,"kind":"x"}"#,             // maximum from the second
+        r#"{"id":-1,"kind":"x"}"#,             // minimum from the first
+        r#"{"id":3,"kind":"y"}"#,              // const
+        r#"{"id":3,"kind":"x","tag":"tabs"}"#, // maxLength from the third
+        r#"{"id":3,"kind":"x","tag":"ab"}"#,   // pattern from the second
+        r#"{"id":3,"kind":"x","more":1}"#,     // closed by the second
+    ] {
+        assert!(refuses(&g, bad), "{bad}");
+    }
+    // alternatives beside other keywords distribute over them
+    let g = build::schema_doc(&schema(
+        r#"{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"additionalProperties":false,
+            "anyOf":[{"required":["a"]},{"required":["b"]}]}"#,
+    ))
+    .unwrap();
+    for (x, ok) in [(r#"{"a":1}"#, true), (r#"{"b":1}"#, true), (r#"{"a":1,"b":2}"#, true), ("{}", false)] {
+        assert_eq!(accepts(&g, x), ok, "{x}");
+    }
+    // number keywords tighten, types meet, multipleOf takes the least common multiple
+    let g = build::schema_doc(&schema(
+        r#"{"allOf":[{"type":["integer","string"],"multipleOf":4},{"type":"number","minimum":0,"maximum":30,"multipleOf":6}]}"#,
+    ))
+    .unwrap();
+    for x in 0..=40 {
+        assert_eq!(accepts(&g, &x.to_string()), x <= 30 && x % 12 == 0, "{x}");
+    }
+    assert!(refuses(&g, r#""s""#));
+    for s in [
+        r#"{"allOf":[{"type":"string"},{"type":"integer"}]}"#,
+        r#"{"allOf":[{"const":1},{"enum":[2,3]}]}"#,
+        r#"{"allOf":[{"type":"object","properties":{"a":{}},"additionalProperties":false},{"type":"object","required":["b"]}]}"#,
+    ] {
+        let e = build::schema_doc(&schema(s)).unwrap_err();
+        assert!(e.contains("leaves no value"), "{s}: {e}");
+    }
+    let mut deep = String::from(r#"{"type":"string"}"#);
+    for _ in 0..40 {
+        deep = format!(r#"{{"allOf":[{deep},{{"maxLength":9}}]}}"#);
+    }
+    assert!(build::schema_doc(&schema(&deep)).unwrap_err().contains("more than 32 deep"));
+    let e = build::schema_doc(&schema(r##"{"$defs":{"a":{"allOf":[{"$ref":"#/$defs/a"},{"type":"string"}]}},"$ref":"#/$defs/a"}"##)).unwrap_err();
+    assert!(e.contains("deep"), "{e}");
+}
+
+#[test]
+fn literals_are_checked_against_the_keywords_beside_them() {
+    let g = build::schema_doc(&schema(r#"{"enum":["a","bb",3,7.5,"cc"],"minLength":2,"pattern":"^b","maximum":5}"#)).unwrap();
+    for (x, ok) in [(r#""bb""#, true), ("3", true), (r#""a""#, false), ("7.5", false), (r#""cc""#, false)] {
+        assert_eq!(accepts(&g, x), ok, "{x}");
+    }
+    let e = build::schema_doc(&schema(r#"{"type":"string","const":"a","minLength":2}"#)).unwrap_err();
+    assert!(e.contains("'const'") && e.contains("minLength"), "{e}");
+    // additionalProperties with a schema beside properties: the listed properties are written
+    let g = build::schema_doc(&schema(
+        r#"{"type":"object","properties":{"a":{"type":"integer"}},"additionalProperties":{"type":"string"}}"#,
+    ))
+    .unwrap();
+    assert!(accepts(&g, r#"{"a":1}"#));
+    assert!(refuses(&g, r#"{"a":"x"}"#));
+}
+
 #[test]
 fn calendar_format_enforces_calendar_days_and_offset() {
     let g = build::schema_doc(&schema(r#"{"type":["string","null"],"format":"date-time"}"#)).unwrap();
@@ -1158,7 +1426,7 @@ fn malformed_or_impossible_bounds_are_refused_at_compile_time() {
         (r#"{"minLength":4,"maxLength":2}"#, "minLength"),
         (r#"{"type":"string","maximum":1}"#, "maximum"),
         (r#"{"prefixItems":[]}"#, "prefixItems"),
-        (r#"{"prefixItems":[{"pattern":"x"}]}"#, "#/prefixItems/0"),
+        (r#"{"prefixItems":[{"not":{}}]}"#, "#/prefixItems/0"),
         (r#"{"prefixItems":[{}],"items":false,"minItems":2}"#, "minItems"),
     ] {
         let err = build::schema_doc(&schema(s)).unwrap_err();

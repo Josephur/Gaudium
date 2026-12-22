@@ -1,6 +1,11 @@
-//! Inclusive decimal ranges for structured output. Bound digits come from the JSON
-//! parser's decimal rendering. Compare prefixes as integers, never rounded floats.
-//! Bounded numbers use plain decimal notation within the existing digit limits.
+//! Decimal ranges for structured output: `minimum`, `maximum`, their exclusive forms and
+//! `multipleOf`. Bound digits come from the JSON parser's decimal rendering. Compare prefixes as
+//! integers, never rounded floats. Bounded numbers use plain decimal notation within the existing
+//! digit limits.
+//!
+//! A `multipleOf` step `D / 10^n` (D digits, n fraction places) is followed by the remainder of
+//! the digits read so far modulo D, in the frame's `z`; a number holds at most n fraction digits,
+//! and each digit is kept only while some completion is a multiple inside the range.
 
 use super::{Frame, FRAC_DIGITS, INT_DIGITS, N_DOT, N_INT, N_MINUS, N_START, N_ZERO};
 use crate::json::JsonValue;
@@ -11,14 +16,49 @@ const NEGATIVE: u8 = 1;
 const AT_MIN: u8 = 2;
 const AT_MAX: u8 = 4;
 
+/// The largest `multipleOf` digit count a number's remainder can be followed with (the frame's
+/// 16-bit `z`).
+pub const MAX_MODULUS: i128 = u16::MAX as i128;
+
 #[derive(Debug, Clone)]
 pub struct Range {
     min: i128,
     max: i128,
     integer: bool,
+    /// `multipleOf` as `modulus / 10^places`; 0: no step.
+    modulus: i128,
+    places: u32,
 }
 
-fn scaled(value: &JsonValue) -> Option<i128> {
+fn gcd(mut a: i128, mut b: i128) -> i128 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+/// `multipleOf` as `(digits, fraction places)`, trailing fraction zeros dropped.
+pub(super) fn step_digits(value: &JsonValue) -> Option<(i128, u32)> {
+    let text = match value {
+        JsonValue::Int(i) if *i > 0 => return Some((*i as i128, 0)),
+        JsonValue::Float(f) if f.is_finite() && *f > 0.0 => f.to_string(),
+        _ => return None,
+    };
+    let (whole, fraction) = text.split_once('.').unwrap_or((&text, ""));
+    let fraction = fraction.trim_end_matches('0');
+    if whole.len() + fraction.len() > 36 {
+        return None;
+    }
+    let digits = format!("{whole}{fraction}").parse::<i128>().ok()?;
+    Some((digits, fraction.len() as u32))
+}
+
+/// Some multiple of `m` lies in `[a, b]`.
+fn multiple_in(a: i128, b: i128, m: i128) -> bool {
+    a <= b && a.div_euclid(m) * m + if a.rem_euclid(m) == 0 { 0 } else { m } <= b
+}
+
+pub(super) fn scaled(value: &JsonValue) -> Option<i128> {
     let n = match value {
         JsonValue::Int(i) => return Some(*i as i128 * SCALE),
         JsonValue::Float(f) if f.is_finite() => *f,
@@ -42,31 +82,144 @@ fn scaled(value: &JsonValue) -> Option<i128> {
 }
 
 impl Range {
-    pub(super) fn new(schema: &JsonValue, integer: bool) -> Result<Self, (&'static str, &'static str)> {
-        let bound = |key, fallback| match schema.get(key) {
-            None => Ok(fallback),
-            Some(v) => scaled(v).ok_or((
-                key,
-                "must be a finite number within the supported decimal precision",
-            )),
+    pub(super) fn new(schema: &JsonValue, integer: bool) -> Result<Self, (&'static str, String)> {
+        let precision = "must be a finite number within the supported decimal precision";
+        let bound = |key: &'static str| match schema.get(key) {
+            None => Ok(None),
+            Some(v) => scaled(v).map(Some).ok_or((key, precision.to_string())),
         };
-        let mut min = bound("minimum", -LIMIT)?.max(-LIMIT);
-        let mut max = bound("maximum", LIMIT)?.min(LIMIT);
+        // an exclusive bound is the next value of the finest step a number can write; the
+        // draft-4 boolean form makes `minimum` / `maximum` exclusive
+        let exclusive = |key: &'static str, inclusive: &'static str| match schema.get(key) {
+            None | Some(JsonValue::Bool(false)) => Ok((None, false)),
+            Some(JsonValue::Bool(true)) if schema.get(inclusive).is_some() => Ok((None, true)),
+            Some(JsonValue::Bool(true)) => Err((key, format!("is true without '{inclusive}'"))),
+            Some(v) => scaled(v).map(|v| (Some(v), false)).ok_or((key, precision.to_string())),
+        };
+        let (xmin, min_open) = exclusive("exclusiveMinimum", "minimum")?;
+        let (xmax, max_open) = exclusive("exclusiveMaximum", "maximum")?;
+        let mut min = -LIMIT;
+        if let Some(m) = bound("minimum")? {
+            min = min.max(m + min_open as i128);
+        }
+        if let Some(m) = xmin {
+            min = min.max(m.saturating_add(1));
+        }
+        let mut max = LIMIT;
+        if let Some(m) = bound("maximum")? {
+            max = max.min(m - max_open as i128);
+        }
+        if let Some(m) = xmax {
+            max = max.min(m.saturating_sub(1));
+        }
+        min = min.max(-LIMIT);
+        max = max.min(LIMIT);
         if min <= max && integer {
             min = -(-min).div_euclid(SCALE) * SCALE;
             max = max.div_euclid(SCALE) * SCALE;
         }
+        let first = ["minimum", "exclusiveMinimum", "maximum", "exclusiveMaximum"]
+            .into_iter()
+            .find(|k| schema.get(k).is_some())
+            .unwrap_or("minimum");
         if min > max {
-            return Err((
-                if schema.get("minimum").is_some() {
-                    "minimum"
-                } else {
-                    "maximum"
-                },
-                "leaves no representable value in the range",
-            ));
+            return Err((first, "leaves no representable value in the range".to_string()));
         }
-        Ok(Self { min, max, integer })
+        let (mut modulus, mut places) = (0, 0);
+        if let Some(step) = schema.get("multipleOf") {
+            let Some((digits, n)) = step_digits(step) else {
+                return Err(("multipleOf", "must be a number above 0".to_string()));
+            };
+            if n > FRAC_DIGITS {
+                return Err((
+                    "multipleOf",
+                    format!("has {n} fraction digits; at most {FRAC_DIGITS} are supported"),
+                ));
+            }
+            (modulus, places) = (digits, n);
+            if integer {
+                // an integer is a multiple of D / 10^n iff it is one of D / gcd(D, 10^n)
+                modulus /= gcd(modulus, 10_i128.pow(n));
+                places = 0;
+            }
+            if modulus > MAX_MODULUS {
+                return Err((
+                    "multipleOf",
+                    format!("needs a remainder modulo {modulus}; at most {MAX_MODULUS} is supported"),
+                ));
+            }
+            let unit = modulus * 10_i128.pow(FRAC_DIGITS - places);
+            if !multiple_in(min, max, unit) {
+                return Err(("multipleOf", "leaves no multiple inside the range".to_string()));
+            }
+            if modulus == 1 && places == 0 && integer {
+                modulus = 0;
+            }
+        }
+        Ok(Self { min, max, integer, modulus, places })
+    }
+
+    /// The range's ends, scaled by 10^18.
+    pub(super) fn bounds(&self) -> (i128, i128) {
+        (self.min, self.max)
+    }
+
+    /// The number `v` lies in the range and on its step.
+    pub(super) fn holds(&self, v: &JsonValue) -> bool {
+        let Some(x) = scaled(v) else {
+            return false;
+        };
+        (self.min..=self.max).contains(&x)
+            && (!self.integer || x % SCALE == 0)
+            && (self.modulus == 0 || x % (self.modulus * self.unit()) == 0)
+    }
+
+    /// The scaled size of one unit of the `multipleOf` step's last place.
+    fn unit(&self) -> i128 {
+        10_i128.pow(FRAC_DIGITS - self.places)
+    }
+
+    /// The remainder of the digits read, carried `left` more places.
+    fn carried(&self, z: u16, left: u32) -> i128 {
+        (z as i128 * 10_i128.pow(left)).rem_euclid(self.modulus)
+    }
+
+    /// Some completion of `f` (just stepped) is a multiple of the step inside the range.
+    // TODO(rusty-bends-overhaul): with a step, keep a digit iff some completion is a multiple in range.
+    fn multiple_ahead(&self, f: Frame) -> bool {
+        let (lo, hi) = self.limits(f);
+        if hi < 0 {
+            return false;
+        }
+        let u = self.unit();
+        // the range in units of the step's last place, as a magnitude
+        let (l, h) = ((lo + u - 1).div_euclid(u), hi.div_euclid(u));
+        let m = self.modulus;
+        let n = self.places;
+        match f.ph {
+            N_START | N_MINUS => multiple_in(l, h, m),
+            N_ZERO | N_INT => {
+                let p = Self::digits(f);
+                let k = if p == 0 { INT_DIGITS } else { p.ilog10() + 1 };
+                // `j` more whole digits, then up to `n` fraction digits
+                (0..=INT_DIGITS - k).any(|j| {
+                    let span = 10_i128.pow(j + n);
+                    multiple_in((p * span).max(l), ((p + 1) * span - 1).min(h), m)
+                })
+            }
+            ph => {
+                let fd = (ph - N_DOT) as u32;
+                if fd > n || n == 0 {
+                    return false;
+                }
+                let (flo, fhi) = self.fraction_limits(f);
+                let have = Self::digits(f) / u;
+                let s_lo = ((flo + u - 1).div_euclid(u) - have).max(0);
+                let s_hi = (fhi.div_euclid(u) - have).min(10_i128.pow(n - fd) - 1);
+                let want = (-self.carried(f.z, n - fd)).rem_euclid(m);
+                s_lo <= s_hi && s_lo + (want - s_lo).rem_euclid(m) <= s_hi
+            }
+        }
     }
 
     // Reflect a negative interval so the automaton always reads a magnitude.
@@ -93,6 +246,16 @@ impl Range {
     }
 
     pub(super) fn complete(&self, f: Frame) -> bool {
+        if self.modulus != 0 {
+            let left = match f.ph {
+                N_ZERO | N_INT => self.places,
+                n if n > N_DOT => self.places.saturating_sub((n - N_DOT) as u32),
+                _ => return false,
+            };
+            if self.carried(f.z, left) != 0 {
+                return false;
+            }
+        }
         match f.ph {
             N_ZERO | N_INT => {
                 let (lo, hi) = self.limits(f);
@@ -106,7 +269,19 @@ impl Range {
         }
     }
 
-    pub(super) fn step(&self, mut f: Frame, b: u8) -> Option<Frame> {
+    pub(super) fn step(&self, f: Frame, b: u8) -> Option<Frame> {
+        let next = self.step_range(f, b)?;
+        if self.modulus == 0 {
+            return Some(next);
+        }
+        let mut next = next;
+        if b.is_ascii_digit() {
+            next.z = ((f.z as i128 * 10 + (b - b'0') as i128) % self.modulus) as u16;
+        }
+        self.multiple_ahead(next).then_some(next)
+    }
+
+    fn step_range(&self, mut f: Frame, b: u8) -> Option<Frame> {
         if f.ph == N_START && b == b'-' && self.min <= 0 {
             f.ph = N_MINUS;
             f.w = NEGATIVE;
