@@ -349,7 +349,7 @@ fn joint_plan_accounts_hbm_ledger_reserve_and_verifies_disjoint_target_drafter_v
     // No duplicate target tap capture: drafter owns the single 5-tap reduction.
     assert!(!plan.two_slot.capture_taps());
     assert_eq!(plan.two_slot.tap_bytes, 0);
-    assert!(plan.config.hbm_bytes + RESERVE_BYTES <= HBM_LIMIT_BYTES);
+    assert!(plan.config.hbm_bytes + RESERVE_BYTES <= crate::engine::direct_hbm::limit());
     assert!(plan.report.matches_plan(plan.planned_total));
     assert!(plan.report.unclassified().is_empty());
 

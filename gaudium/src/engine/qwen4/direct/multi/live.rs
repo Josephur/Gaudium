@@ -547,7 +547,7 @@ impl Setup {
             .map(|t| RowsPlan::build_replay_ctx(spec, t, max_ctx))
             .collect::<std::result::Result<Vec<_>, _>>()?;
         widen(spec, max_ctx, &mut plans, &[&[32], &[64]], |plans| {
-            Ok(Memory::of(spec, pins, dir, plans, taps, site)?.planned() <= HBM_LIMIT)
+            Ok(Memory::of(spec, pins, dir, plans, taps, site)?.planned() <= hbm_limit())
         })?;
         let Memory { draft, scratch, config, report } = Memory::of(spec, pins, dir, &plans, taps, site)?;
         let widest = plans.iter().map(|p| p.rows).max().ok_or("missing target widths")?;
@@ -963,7 +963,7 @@ mod setup_tests {
                 Ok(s) => {
                     let widths: Vec<u64> = s.plans.iter().map(|p| p.rows).collect();
                     assert_eq!(&widths[..4], &[1, 2, 4, 8]);
-                    assert!(Memory::of(&spec, &pins, Some(&drafter), &s.plans, None, None).unwrap().planned() <= HBM_LIMIT || widths.len() == 4);
+                    assert!(Memory::of(&spec, &pins, Some(&drafter), &s.plans, None, None).unwrap().planned() <= hbm_limit() || widths.len() == 4);
                     eprintln!(
                     "ctx={ctx} widths={:?} planned={:.2}GiB scratch={:.2}GiB commit={} ({:.1}s)",
                     s.plans.iter().map(|p| p.rows).collect::<Vec<_>>(),

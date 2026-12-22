@@ -639,6 +639,7 @@ impl Reader {
     // TODO(rusty-bends-overhaul): The original opener only admits the original
     // Compact digest. Either G2R1 mode requires both report ports on this owner.
     fn open(self, config: DagConfig) -> Result<DagSession> {
+        crate::engine::direct_hbm::check_free(config.hbm_bytes.saturating_add(config.shared_bytes))?;
         Ok(match self {
             Self::Compact => DagSession::open_compact_mme(config)?,
             Self::G2r1Parallel | Self::G2r1Reports => DagSession::open_compact_mme_reports(config)?,
