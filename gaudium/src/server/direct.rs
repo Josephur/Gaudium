@@ -287,11 +287,12 @@ pub fn run_direct_server(
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         options,
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        resident_bytes: options.serving_bytes(
-            &spec, slots,
-            crate::nic::options::get().probes_for(Some(&model.id)).as_deref(),
-            nic.is_some(),
-        )?,
+        resident_bytes: {
+            let probes = crate::nic::options::get().probes_for(Some(&model.id));
+            let ask = crate::prefix_park::config_for(Some(&model.id));
+            let park = options.park_with(&spec, slots, ask.as_ref(), None, false, probes.as_deref(), nic.is_some())?;
+            options.serving_bytes(&spec, slots, park, probes.as_deref(), nic.is_some())?
+        },
         nic,
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         resident_bytes: 0,

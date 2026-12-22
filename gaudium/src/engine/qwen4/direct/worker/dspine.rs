@@ -146,7 +146,7 @@ pub(crate) fn start_dspine(
         last: None,
         park,
     };
-    let worker = spawn(cfg, model, h6, profile, lease, taps, Some(client))?;
+    let worker = spawn(cfg, model, h6, profile, lease, taps, Some(client), (0, 0))?;
     // TODO(rusty-bends-overhaul): accept only an exact itemized match
     // for one whole program set previously admitted by the parent.
     let total = worker.total()?;
@@ -346,10 +346,7 @@ fn send_report(w: &mut Link, r: &GenReport, vision: Option<VisionReport>) -> io:
     }
     w.tag(r.stopped_by_eos as u8)?;
     w.tag(r.stopped_by_cancel as u8)?;
-    w.tag(r.park.is_some() as u8)?;
-    for n in r.park.iter().flat_map(|p| p.words()) {
-        w.send(n)?;
-    }
+    w.send_park(r.park)?;
     w.tag(vision.is_some() as u8)?;
     if let Some(v) = vision {
         for n in [
@@ -395,13 +392,7 @@ fn recv_report(w: &mut Link, r: &mut GenReport, steps: u64) -> io::Result<Option
     }
     r.stopped_by_eos = w.flag()?;
     r.stopped_by_cancel = w.flag()?;
-    if w.flag()? {
-        let mut words = [0u64; 11];
-        for x in &mut words {
-            *x = w.recv()?;
-        }
-        r.park = Some(crate::engine::qwen3::park_tier::ParkReport::of_words(words));
-    }
+    r.park = w.recv_park()?;
     // TODO(rusty-bends-overhaul): all returned rows after the first are
     // either target anchors or accepted proposals in the reported launches.
     if r.launches != steps

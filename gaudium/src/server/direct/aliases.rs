@@ -652,7 +652,8 @@ pub fn run_routed_server(
                     configure_dflash(&mut qcfg);
                     options.dflash_bytes(&spec, &qcfg, profile.is_some())?
                 } else {
-                    options.serving_bytes(&spec, direct::prefix_slots(&qcfg), qcfg.probes_file.as_deref(), profile.is_some())?
+                    let park = options.park_plan(&spec, &qcfg, profile.is_some())?;
+                    options.serving_bytes(&spec, direct::prefix_slots(&qcfg), park, qcfg.probes_file.as_deref(), profile.is_some())?
                 };
                 routes.insert(
                     id.clone(),

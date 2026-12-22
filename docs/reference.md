@@ -452,8 +452,11 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         (--prefix-cache); off for an engine with several lanes. Parks on
                         the Qwen3 / Qwen3.5 / Qwen3.8 graph engine, Muse Glimmer Direct
                         and Qwen3.8 Direct at 262,144 positions (whole 16,384-row
-                        chunks, copied by eDMA programs prepared at load); Qwen4 Direct
-                        does not park yet (see docs/prefix-park.md)
+                        chunks, copied by eDMA programs prepared at load), and Qwen4
+                        Direct one row at a time (4,096 positions, a whole prompt in a
+                        219 MiB slot; needs --prefix-cache 1..16); not the Qwen4 Direct
+                        block verifiers, which keep no prompt positions (see
+                        docs/prefix-park.md)
   --prefix-park-rows <N|id=N>
                         Rows of a prompt one parking slot holds (default: 4096; from 1
                         to 1048576); id=N for one model, as --prefix-park-gb. A longer
