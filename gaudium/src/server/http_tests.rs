@@ -3737,6 +3737,7 @@ fn the_context_budget_is_split_once_over_the_parallel_slots() {
         pooling: None,
         embeddings: false,
         switch_hold_secs: 0,
+        batches: Default::default(),
     };
     // (id, total, slots, per slot): the server-wide budget over four slots, a model's own
     // total over the server's four slots, one slot keeping the whole server budget, and an
@@ -3756,6 +3757,61 @@ fn the_context_budget_is_split_once_over_the_parallel_slots() {
         let (engine, _) = engine_config_of(&cfg, id, &dir, served);
         assert_eq!(engine.max_ctx, per, "{id}");
         assert_eq!(served_max_ctx(&cfg, id, &dir), served, "{id}: the split is stable");
+    }
+
+    // The divisor is the lanes the model really gets, one resolution for every route: a model
+    // that serves its four lanes splits the budget; one that falls back to one lane (Gemma 4
+    // with a DSpine drafter, which has no batched steps there) keeps all of it; a Direct alias
+    // serves the lanes asked (its route refuses what it cannot run), one lane keeping the whole
+    // budget.
+    let mut cfg = cfg;
+    let draft = dir.join("plain-drafter");
+    let g4 = dir.join("g4");
+    std::fs::create_dir_all(&g4).unwrap();
+    std::fs::write(g4.join("config.json"), crate::engine::gemma4::tests::b31_config()).unwrap();
+    cfg.models = ["lanes", "fallback", "direct1", "direct4"]
+        .iter()
+        .map(|id| ModelSpecEntry {
+            id: (*id).into(),
+            dir: if *id == "fallback" { g4.clone() } else { dir.clone() },
+        })
+        .collect();
+    cfg.per_model = vec![
+        ("lanes".into(), ModelRunOptions::default()),
+        ("fallback".into(), opt(&|o| o.draft_model = Some(draft.clone()))),
+        (
+            "direct1".into(),
+            opt(&|o| {
+                o.direct_family = Some(ModelFamily::Qwen35Dense);
+                o.parallel = Some(1)
+            }),
+        ),
+        (
+            "direct4".into(),
+            opt(&|o| {
+                o.direct_family = Some(ModelFamily::Qwen35Dense);
+                o.draft_model = Some(draft.clone())
+            }),
+        ),
+    ];
+    for (id, lanes, per) in [
+        ("lanes", 4, 131_072),
+        ("fallback", 1, 524_288),
+        ("direct1", 1, 524_288),
+        ("direct4", 4, 131_072),
+    ] {
+        let mdir = &cfg.models.iter().find(|m| m.id == id).unwrap().dir;
+        let spec = ModelText::open(mdir).unwrap().spec().unwrap();
+        let budget = super::ctx_budget::CtxBudget::of(&cfg, id);
+        assert_eq!((budget.total, budget.slots), (524_288, lanes), "{id}");
+        let served = served_max_ctx(&cfg, id, mdir);
+        assert_eq!(served, crate::engine::clamp_ctx_to_model(per, mdir), "{id}: admission and the advertised context");
+        let (engine, _) = engine_config_of(&cfg, id, mdir, served);
+        assert_eq!(engine.max_ctx, served, "{id}: the memory plan");
+        if !id.starts_with("direct") {
+            assert_eq!(served_lanes(&cfg, id, &spec).0 as u64, lanes, "{id}: the lanes served");
+            assert_eq!(engine.lanes, lanes, "{id}: the engine starts that many lanes");
+        }
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }

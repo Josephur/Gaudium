@@ -2343,8 +2343,10 @@ fn served_lanes_with_opts(
             Some(SpecMethod::Assistant { .. }) => Some("mtp"),
             _ => None,
         };
+        // at the context of the lanes asked for: this decides the lanes
         let has_vision = cfg.models.iter().find(|m| m.id == id).is_some_and(|m| {
-            vision_plan_of(cfg, id, &m.dir, served_max_ctx(cfg, id, &m.dir)).is_some()
+            let ctx = served_max_ctx_over(cfg, id, &m.dir, ctx_budget::CtxBudget::asked(cfg, id));
+            vision_plan_of(cfg, id, &m.dir, ctx).is_some()
         });
         engine_ok = engine_ok
             && (!has_vision || crate::core::vision::drafter_runs_with_vision(drafter_kind, spec.family))
@@ -2539,6 +2541,37 @@ fn template_family(family: ModelFamily) -> &'static str {
 /// KV chunks, clamped to the model's own limit. An embedding model's context is its input limit
 /// and is not split.
 fn served_max_ctx(cfg: &ServerConfig, id: &str, dir: &Path) -> u64 {
+    served_max_ctx_over(cfg, id, dir, ctx_budget::CtxBudget::of(cfg, id))
+}
+
+/// The lanes model `id` is served with: the one resolution that admission, the memory plan, the
+/// worker start and the advertised context share. A Direct alias gets the lanes asked for (its
+/// route refuses a lane count it cannot run, it never falls back); a Synapse model the lanes
+/// [`served_lanes`] grants, one when its engine or drafter has no batched steps.
+// TODO(rusty-bends-overhaul): 1 <= resolved_lanes <= asked lanes, and == served_lanes(..).0 for
+// a Synapse model whose checkpoint reads.
+fn resolved_lanes(cfg: &ServerConfig, id: &str) -> u64 {
+    let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
+    let asked = own.and_then(|o| o.parallel).unwrap_or(cfg.parallel).max(1);
+    if asked == 1 || own.is_some_and(|o| o.direct_family.is_some()) {
+        return asked;
+    }
+    let spec = cfg
+        .models
+        .iter()
+        .find(|m| m.id == id)
+        .and_then(|m| ModelText::open(&m.dir).and_then(|t| t.spec()).ok());
+    // a checkpoint that does not read fails its load with the reason; the split stands until then
+    spec.map_or(asked, |s| (served_lanes(cfg, id, &s).0 as u64).clamp(1, asked))
+}
+
+/// [`served_max_ctx`] over a given budget.
+fn served_max_ctx_over(
+    cfg: &ServerConfig,
+    id: &str,
+    dir: &Path,
+    budget: ctx_budget::CtxBudget,
+) -> u64 {
     if let Ok(mt) = ModelText::open(dir) {
         if let Ok(spec) = mt.spec() {
             if let Ok((true, embed_batch, _)) = embed_settings_of(cfg, id, &spec) {
@@ -2564,7 +2597,7 @@ fn served_max_ctx(cfg: &ServerConfig, id: &str, dir: &Path) -> u64 {
     }
     // The configured context is the model's total; each parallel slot gets its share
     // (`ctx_budget`). A budget too small to split is refused at registration.
-    let per_slot = ctx_budget::CtxBudget::of(cfg, id).per_slot().unwrap_or(KV_CHUNK);
+    let per_slot = budget.per_slot().unwrap_or(KV_CHUNK);
     crate::engine::clamp_ctx_to_model(
         crate::verified::align_up(per_slot.max(KV_CHUNK), KV_CHUNK),
         dir,

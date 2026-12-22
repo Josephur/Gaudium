@@ -1,8 +1,10 @@
 //! The context a server is configured with (`--max-ctx`, or a model's `--model-ctx`) is the total
-//! budget of that model. A model served in `--parallel` slots splits it evenly: each slot (lane)
+//! budget of that model. A model served in several slots (lanes) splits it evenly: each slot
 //! gets `total / slots` positions, rounded down to whole K/V chunks. One slot keeps the whole
-//! budget. The split happens here, once: [`super::served_max_ctx`] and the Direct alias checks
-//! read the per-slot context from [`CtxBudget::per_slot`], and nothing divides it again.
+//! budget. The slots are the lanes the model really gets ([`super::resolved_lanes`]), not the
+//! `--parallel` asked for: a model that falls back to one lane keeps its whole context. The split
+//! happens here, once: [`super::served_max_ctx`] and the Direct alias checks read the per-slot
+//! context from [`CtxBudget::per_slot`], and nothing divides it again.
 
 use super::{ServerConfig, KV_CHUNK};
 
@@ -11,12 +13,22 @@ use super::{ServerConfig, KV_CHUNK};
 pub(crate) struct CtxBudget {
     /// `--model-ctx <id>=N`, else `--max-ctx`.
     pub total: u64,
-    /// `--parallel <id>=N`, else `--parallel` (at least 1).
+    /// The lanes the model is served with (at least 1).
     pub slots: u64,
 }
 
 impl CtxBudget {
+    /// The budget of model `id` over the lanes it is served with.
     pub(crate) fn of(cfg: &ServerConfig, id: &str) -> Self {
+        Self {
+            slots: super::resolved_lanes(cfg, id),
+            ..Self::asked(cfg, id)
+        }
+    }
+
+    /// The budget of model `id` over the lanes asked for (`--parallel <id>=N`, else
+    /// `--parallel`): only for the lane decision itself, which cannot depend on its own result.
+    pub(crate) fn asked(cfg: &ServerConfig, id: &str) -> Self {
         let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
         Self {
             total: own.and_then(|o| o.max_ctx).unwrap_or(cfg.max_ctx),

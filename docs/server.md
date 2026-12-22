@@ -441,7 +441,9 @@ waiter, and the queue reaps its lock once the device is free.
 `--max-ctx` (or a model's own `--model-ctx <id>=N`) is the **total** context of a model, shared by its
 `--parallel` slots. Each slot gets an even share in whole chunks of 4,096 tokens: `--max-ctx 1048576
 --parallel 4` serves four slots of 262,144 tokens, and one request may use up to one slot's share. One
-slot keeps the whole budget. The server splits the budget once, before memory planning, and plans,
+slot keeps the whole budget. The slots are the lanes the model is really served with: a model that
+falls back to one lane (its engine or drafter has no batched steps; the start log says why) keeps the
+whole budget, and a Direct alias serves the lanes asked or refuses to start. The server splits the budget once, before memory planning, and plans,
 admits and reports with the per-slot figure; the slots together never exceed the total. A split that
 leaves part of the budget unused (whole chunks per slot) is logged at start with the nearest totals that
 split exactly. A total below one chunk per slot is refused at start with the smallest total that works.
