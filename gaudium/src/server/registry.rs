@@ -142,7 +142,7 @@ fn add(cfg: &mut ServerConfig, base: &Path, v: &JsonValue) -> Result<String, Str
     let text = ModelText::open(&dir)?;
     let spec = text.spec()?;
     spec.validate().map_err(|e| e.to_string())?;
-    text.tokenizer()?;
+    text.tokenizer_for(&spec)?;
     if dir.is_dir()
         && !fs::read_dir(&dir)
             .map_err(|e| e.to_string())?

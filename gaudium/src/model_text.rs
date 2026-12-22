@@ -50,6 +50,23 @@ use crate::tokenizer::{tokenizer_file_of_dir, Tokenizer};
 use crate::verified as v;
 use crate::verified::MtSource;
 
+/// Refuses a model whose tokenizer names `names` token ids (`0..names`: its vocabulary and its
+/// added and special tokens) when its embedding has fewer than `names` rows. A client can make
+/// the tokenizer produce any of those ids (a special token by writing its text), so an id past
+/// the rows would read past the end of the embedding table. The last id must pass the verified
+/// `prompt_token_ok`, the check a prompt given as ids passes.
+// TODO(rusty-bends-overhaul): a model loads only if every id its tokenizer can produce is below its embedding rows (names == 0 or prompt_token_ok(names - 1, rows, names)).
+pub fn check_token_rows(names: u64, rows: u64) -> Result<(), String> {
+    if names == 0 || v::prompt_token_ok(names - 1, rows, names) {
+        return Ok(());
+    }
+    Err(format!(
+        "the tokenizer names token ids up to {} but the model's embedding has {rows} rows \
+         (vocab_size): the tokenizer and the weights do not belong together",
+        names - 1
+    ))
+}
+
 /// The special-token names of a chat template and the GGUF keys of their ids.
 const TOKEN_KEYS: [(&str, &str); 4] = [
     ("bos_token", "tokenizer.ggml.bos_token_id"),
@@ -179,6 +196,15 @@ impl ModelText {
             }
             MtSource::MtAbsent => None,
         }
+    }
+
+    /// The tokenizer, refused when it names a token id the model's embedding (`spec.vocab`
+    /// rows) has no row for ([`check_token_rows`]). Every load that runs a model reads its
+    /// tokenizer here.
+    pub fn tokenizer_for(&self, spec: &ModelSpec) -> Result<Tokenizer, String> {
+        let tok = self.tokenizer()?;
+        check_token_rows(tok.vocab_size() as u64, spec.vocab)?;
+        Ok(tok)
     }
 
     /// The tokenizer: the directory's tokenizer file (`tokenizer.json`, `tiktoken.model` or
@@ -675,6 +701,38 @@ mod tests {
         // a template at the root comes first
         std::fs::write(d.join("chat_template.jinja"), "ROOT").unwrap();
         assert_eq!(t.chat_template_source().as_deref(), Some("ROOT"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_tokenizer_naming_ids_past_the_embedding_rows_is_refused() {
+        assert_eq!(check_token_rows(0, 0), Ok(()));
+        assert_eq!(check_token_rows(10, 10), Ok(()));
+        assert_eq!(check_token_rows(10, 12), Ok(()));
+        let e = check_token_rows(11, 10).unwrap_err();
+        assert!(e.contains("up to 10") && e.contains("10 rows"), "{e}");
+        let d = scratch("rows");
+        std::fs::write(
+            d.join("tokenizer.json"),
+            crate::tokenizer::test_tokenizer_json(&[("<|im_end|>", true)]),
+        )
+        .unwrap();
+        let t = ModelText::open(&d).unwrap();
+        let names = t.tokenizer().unwrap().vocab_size() as u64;
+        let mut spec = ModelSpec::from_config_json(
+            r#"{"model_type": "qwen3_5", "text_config": {"model_type": "qwen3_5_text",
+            "hidden_size": 5120, "intermediate_size": 17408, "vocab_size": 248320,
+            "num_hidden_layers": 64, "num_attention_heads": 24, "num_key_value_heads": 4,
+            "head_dim": 256, "full_attention_interval": 4,
+            "linear_num_key_heads": 16, "linear_num_value_heads": 48, "linear_conv_kernel_dim": 4}}"#,
+        )
+        .unwrap();
+        spec.vocab = names;
+        assert!(t.tokenizer_for(&spec).is_ok());
+        // the added token is the last id: one row fewer and a prompt could name it
+        spec.vocab = names - 1;
+        let e = t.tokenizer_for(&spec).err().expect("refused");
+        assert!(e.contains(&format!("up to {}", names - 1)), "{e}");
         let _ = std::fs::remove_dir_all(&d);
     }
 

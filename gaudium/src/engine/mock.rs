@@ -85,7 +85,7 @@ impl MockEngine {
             )
         })?;
         let spec = mt.spec()?;
-        let tok = mt.tokenizer()?;
+        let tok = mt.tokenizer_for(&spec)?;
         let is_embedding = spec.is_embedding || cfg.embed_mode;
         if !is_embedding && cfg.embed_pooling.is_some() {
             return Err("--pooling requires an embedding model (or --embeddings)".into());

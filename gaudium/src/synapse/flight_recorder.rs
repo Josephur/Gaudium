@@ -886,7 +886,8 @@ fn block_signals() {
     }
 }
 
-fn thread_cpu_ns() -> u64 {
+/// CPU time the calling thread has used, in nanoseconds (0 if the clock cannot be read).
+pub(crate) fn thread_cpu_ns() -> u64 {
     let mut ts = [0i64; 2];
     // SAFETY: a timespec-sized output for the calling thread's CPU clock.
     if unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, ts.as_mut_ptr() as *mut c_void) } != 0 {
