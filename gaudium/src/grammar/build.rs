@@ -43,6 +43,17 @@ pub const MESSAGE_MAX: usize = 1000;
 /// The parameter-block form's tags: a value ends at the first of them.
 pub const PARAM_CLOSE: &str = "</parameter>";
 pub const FUNCTION_CLOSE: &str = "</function>";
+/// The ATEM form's tags (`CallForm::Atem`): a call opens at [`ATEM_INVOKE`], a string value ends
+/// at the first [`ATEM_PARAM_CLOSE`], the call at the first [`ATEM_INVOKE_CLOSE`].
+pub const ATEM_INVOKE: &str = "<atem:invoke";
+pub const ATEM_PARAM_CLOSE: &str = "</atem:parameter>";
+pub const ATEM_INVOKE_CLOSE: &str = "</atem:invoke>";
+/// The channel markers of the ATEM form's model: the reply parser ends a tool message at any of
+/// them (`outparse::muse_glimmer`), so no call may hold one.
+pub const ATEM_MARKERS: [&str; 4] = ["<|start|>", "<|message|>", "<|eom|>", "<|eot|>"];
+/// What every [`ATEM_MARKERS`] entry starts with; a call holds none, as the model's chat template
+/// writes it (`< |`) inside the values it renders.
+pub const ATEM_CHANNEL: &str = "<|";
 
 /// Keywords that annotate and constrain nothing.
 pub(super) const ANNOTATIONS: &[&str] = &[
@@ -68,6 +79,82 @@ pub enum CallForm {
     Params,
     /// `{"name": NAME, "arguments": {...}}`.
     Json,
+    /// `<atem:invoke name="NAME">\n<atem:parameter name="P">VALUE</atem:parameter>\n...
+    /// </atem:invoke>` (Muse Glimmer): a string's raw text is its value, any other value is
+    /// JSON; names are written as attributes (`&`, `"`, `'`, `<`, `>` escaped). The call opens
+    /// at every `<atem:invoke` of the reply (the tool tags around it, and the message header
+    /// naming the tool, are free text).
+    Atem,
+}
+
+/// `s` written as an ATEM attribute value (the model's template escapes it so).
+pub fn atem_attr(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// The literals of a parameter-block call form (`Params`, `Atem`).
+struct ParamForm {
+    /// Before a parameter's name, and after it (the value starts there).
+    open: &'static str,
+    name_end: &'static str,
+    /// After a JSON value.
+    close: &'static str,
+    /// Where a string's raw text ends, what it may not hold besides, and what follows the end.
+    term: &'static str,
+    forbid: Vec<String>,
+    after_term: &'static str,
+    /// After the last parameter.
+    tail: String,
+    /// A call without a schema: free text to `free_term` (holding none of `free_forbid`), then
+    /// `free_after`.
+    free_term: &'static str,
+    free_forbid: Vec<String>,
+    free_after: String,
+}
+
+impl ParamForm {
+    fn of(tags: &CallTags) -> ParamForm {
+        match tags.form {
+            CallForm::Atem => {
+                ParamForm {
+                    open: "<atem:parameter name=\"",
+                    name_end: "\">",
+                    close: "</atem:parameter>\n",
+                    term: ATEM_PARAM_CLOSE,
+                    forbid: vec![ATEM_INVOKE_CLOSE.to_string(), ATEM_CHANNEL.to_string()],
+                    after_term: "\n",
+                    tail: ATEM_INVOKE_CLOSE.to_string(),
+                    free_term: ATEM_INVOKE_CLOSE,
+                    free_forbid: vec![ATEM_CHANNEL.to_string()],
+                    free_after: String::new(),
+                }
+            }
+            CallForm::Params | CallForm::Json => ParamForm {
+                open: "<parameter=",
+                name_end: ">\n",
+                close: "\n</parameter>\n",
+                term: PARAM_CLOSE,
+                forbid: vec![FUNCTION_CLOSE.to_string(), tags.close.clone()],
+                after_term: "\n",
+                tail: format!("</function>\n{}", tags.close),
+                free_term: FUNCTION_CLOSE,
+                free_forbid: vec![tags.close.clone()],
+                free_after: format!("\n{}", tags.close),
+            },
+        }
+    }
+
+    /// A parameter's name as the form writes it; `None` when the form can not write it.
+    fn name(&self, form: CallForm, k: &str) -> Option<String> {
+        match form {
+            CallForm::Atem => (!k.contains(['\n', '\r']) && !k.contains("<|")).then(|| atem_attr(k)),
+            CallForm::Params | CallForm::Json => (!k.contains(['>', '\n'])).then(|| k.to_string()),
+        }
+    }
 }
 
 /// A tool the reply may call.
@@ -1129,14 +1216,18 @@ impl Builder {
             self.forbid = match tags.form {
                 CallForm::Params => forbid_list(&[PARAM_CLOSE, FUNCTION_CLOSE, tags.close.as_str()])?,
                 CallForm::Json => forbid_list(&[tags.close.as_str()])?,
+                CallForm::Atem => forbid_list(&[ATEM_PARAM_CLOSE, ATEM_INVOKE_CLOSE, ATEM_CHANNEL])?,
             };
             let name = match tags.form {
                 CallForm::Params => format!("{}>\n", t.name),
                 CallForm::Json => quote_json(&t.name),
+                CallForm::Atem => format!("{}\">\n", atem_attr(&t.name)),
             };
             let bad_name = match tags.form {
                 CallForm::Params => t.name.contains(['>', '\n']),
                 CallForm::Json => false,
+                // the template writes a line break in a name as a space, and breaks `<|`
+                CallForm::Atem => t.name.contains(['\n', '\r']) || t.name.contains("<|"),
             };
             if bad_name || !self.clean(name.as_bytes()) || !self.charge(name.len() as u64) {
                 self.forbid.clear();
@@ -1146,7 +1237,7 @@ impl Builder {
                 ));
             }
             let cont = match tags.form {
-                CallForm::Params => self.params_call(t, tags),
+                CallForm::Params | CallForm::Atem => self.params_call(t, tags),
                 CallForm::Json => self.json_call(t, tags),
             };
             self.forbid.clear();
@@ -1157,6 +1248,10 @@ impl Builder {
         Ok(match tags.form {
             CallForm::Params => {
                 let head = self.lit("\n<function=");
+                self.seq(vec![head, names])
+            }
+            CallForm::Atem => {
+                let head = self.lit(" name=\"");
                 self.seq(vec![head, names])
             }
             CallForm::Json => {
@@ -1172,15 +1267,17 @@ impl Builder {
         })
     }
 
-    /// After `NAME>\n`: the parameters, `</function>` and the closing tag.
+    /// After the call's name (`NAME>\n`, or `NAME">\n` in the ATEM form): the parameters and
+    /// the call's end (`</function>` and the closing tag, or `</atem:invoke>`).
     fn params_call(&mut self, t: &ToolDef, tags: &CallTags) -> Result<NodeId, String> {
-        let tail = self.lit(&format!("</function>\n{}", tags.close));
+        let pf = ParamForm::of(tags);
+        let tail = self.lit(&pf.tail);
         let Some(schema) = &t.strict else {
             let raw = self.push(Node::Raw {
-                term: Pat::new(b"</function>"),
-                forbid: vec![Pat::new(tags.close.as_bytes())],
+                term: Pat::new(pf.free_term.as_bytes()),
+                forbid: pf.free_forbid.iter().map(|f| Pat::new(f.as_bytes())).collect(),
             });
-            let close = self.lit(&format!("\n{}", tags.close));
+            let close = self.lit(&pf.free_after);
             return Ok(self.seq(vec![raw, close]));
         };
         let path = format!("tool '{}' parameters", short(&t.name));
@@ -1200,18 +1297,19 @@ impl Builder {
         self.set_root(schema);
         let mut parts = Vec::with_capacity(props.len() + 1);
         for (k, s, required) in props {
-            if k.contains('>') || k.contains('\n') || !self.clean(k.as_bytes()) {
+            let written = pf.name(tags.form, &k).filter(|n| self.clean(n.as_bytes()));
+            let Some(written) = written else {
                 return Err(format!(
                     "{path}: the property name '{}' can not be written in this model's call form",
                     short(&k)
                 ));
-            }
-            let open = self.lit(&format!("<parameter={k}>\n"));
+            };
+            let open = self.lit(&format!("{}{written}{}", pf.open, pf.name_end));
             let value = if param_is_string(&s) {
-                self.raw_param(&s, tags, &sub_path(&path, &["/properties/", &k]))?
+                self.raw_param(&s, &pf, &sub_path(&path, &["/properties/", &k]))?
             } else {
                 let v = self.value(&s, &sub_path(&path, &["/properties/", &k]), 1)?;
-                let close = self.lit("\n</parameter>\n");
+                let close = self.lit(pf.close);
                 self.seq(vec![v, close])
             };
             let one = self.seq(vec![open, value]);
@@ -1226,10 +1324,10 @@ impl Builder {
         Ok(self.seq(parts))
     }
 
-    /// A string parameter's raw text and its closing (`outparse` reads it to `</parameter>`,
-    /// `</function>` or the tool tag's close, whichever comes first).
-    fn raw_param(&mut self, s: &JsonValue, tags: &CallTags, path: &str) -> Result<NodeId, String> {
-        let close = "\n</parameter>\n";
+    /// A string parameter's raw text and its closing (`outparse` reads it to the form's `term`,
+    /// or to the end of the call, whichever comes first).
+    fn raw_param(&mut self, s: &JsonValue, pf: &ParamForm, path: &str) -> Result<NodeId, String> {
+        let close = pf.close;
         // the schema's keywords are checked first, as anywhere else: a keyword the literals
         // below would leave unenforced (`minLength` beside a `const`, `const` beside `enum`) is
         // refused, not ignored
@@ -1250,7 +1348,7 @@ impl Builder {
             let texts: Vec<String> = fit
                 .into_iter()
                 .filter_map(|v| v.as_str())
-                .filter(|v| !v.contains("</"))
+                .filter(|v| !v.contains("</") && self.clean(v.as_bytes()))
                 .map(|v| format!("{v}{close}"))
                 .collect();
             if !self.charge(texts.iter().map(|t| t.len() as u64).sum()) {
@@ -1270,10 +1368,10 @@ impl Builder {
             return Err(kw_err(path, k, "is not supported on a raw string tool parameter"));
         }
         let raw = self.push(Node::Raw {
-            term: Pat::new(PARAM_CLOSE.as_bytes()),
-            forbid: vec![Pat::new(FUNCTION_CLOSE.as_bytes()), Pat::new(tags.close.as_bytes())],
+            term: Pat::new(pf.term.as_bytes()),
+            forbid: pf.forbid.iter().map(|f| Pat::new(f.as_bytes())).collect(),
         });
-        let nl = self.lit("\n");
+        let nl = self.lit(pf.after_term);
         Ok(self.seq(vec![raw, nl]))
     }
 

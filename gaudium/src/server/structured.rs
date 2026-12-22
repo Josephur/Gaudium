@@ -139,8 +139,17 @@ pub fn plan(
     let form = match format.style {
         CallStyle::Params => Some(CallForm::Params),
         CallStyle::Json => Some(CallForm::Json),
-        CallStyle::Call | CallStyle::Blocks | CallStyle::MuseGlimmer => None,
+        CallStyle::MuseGlimmer => Some(CallForm::Atem),
+        CallStyle::Call | CallStyle::Blocks => None,
     };
+    if form == Some(CallForm::Atem) && req.answer.is_some() && !req.tools.is_empty() {
+        // the answer is held from the reply's first byte, where a call would need its message
+        // header first (`OutputParser::begin_json_answer`)
+        return Err(format!(
+            "{}: this model's reply can be held to a JSON answer or to its tool calls, not to both in one request (send the tools without response_format, or response_format without tools)",
+            req.label
+        ));
+    }
     let form = match (form, req.tools.is_empty()) {
         (Some(f), _) => f,
         (None, true) => CallForm::Params,
@@ -152,7 +161,12 @@ pub fn plan(
         }
     };
     let tags = CallTags {
-        open: format.tool_open.clone(),
+        // an ATEM call opens at each invoke: the parser reads one wherever a tool message holds
+        // it, with or without the `<atem:function_calls>` wrapper
+        open: match form {
+            CallForm::Atem => build::ATEM_INVOKE.to_string(),
+            CallForm::Params | CallForm::Json => format.tool_open.clone(),
+        },
         close: format.tool_close.clone(),
         form,
         think: (!reasoning_in_content && offers_reasoning(prompt, format))
@@ -490,4 +504,295 @@ mod tests {
         let smuggled = r#"{"a":"<tool_call><function=get><parameter=n>not a number</parameter></function></tool_call>"}"#;
         assert!(g.start().and_then(|c| g.step_bytes(&c, smuggled.as_bytes())).is_none());
     }
+
+    // ---- Muse Glimmer: the ATEM call form ----
+
+    /// The Muse Glimmer reply form, as the template detection gives it.
+    fn glimmer() -> OutputFormat {
+        let (f, warn) = OutputFormat::detect(None, "<|start|>assistant to=self<|message|><atem:function_calls>");
+        assert!(warn.is_none() && f.style == CallStyle::MuseGlimmer);
+        f
+    }
+
+    const MG_TOOLS: &str = r#"[{"type":"function","function":{"name":"get_weather","strict":true,"parameters":{"type":"object",
+        "properties":{"city":{"type":"string"},"days":{"type":"integer","minimum":1},"units":{"type":"string","enum":["c","f"]},
+            "opts":{"type":"object","properties":{"hourly":{"type":"boolean"}},"required":["hourly"],"additionalProperties":false},
+            "tags":{"type":"array","items":{"type":"string"}},"note":{"type":["string","null"]}},
+        "required":["city","days"],"additionalProperties":false}}},
+        {"type":"function","function":{"name":"a&b","parameters":{"type":"object"}}}]"#;
+
+    /// Steps `text` through `c` byte by byte; `Err(i)`: the byte at `i` was refused.
+    fn mg_feed(c: &mut crate::grammar::constraint::Constraint, text: &str) -> Result<(), usize> {
+        for (i, b) in text.bytes().enumerate() {
+            if !c.mask().unwrap().has(u32::from(b)) || c.commit(i32::from(b)).is_err() {
+                return Err(i);
+            }
+        }
+        Ok(())
+    }
+
+    fn mg_parse(p: &ChatPrompt, f: &OutputFormat, text: &str) -> super::super::outparse::OutputParser {
+        let mut parser = super::super::outparse::OutputParser::new(false, true, p.tools.clone(), Vec::new(), f.clone());
+        for chunk in text.as_bytes().chunks(5) {
+            parser.feed(std::str::from_utf8(chunk).unwrap());
+        }
+        parser.finish();
+        parser
+    }
+
+    /// A strict tool on Muse Glimmer: the reply's reasoning, commentary and headers are free; every
+    /// `<atem:invoke` is a call held to its tool's schema, which the model's parser reads back.
+    #[test]
+    fn glimmer_strict_tools_hold_their_atem_calls() {
+        use crate::grammar::constraint::Constraint;
+        let f = glimmer();
+        let p = prompt(Some(MG_TOOLS));
+        let r = request(&parse_json("{}").unwrap(), &p).unwrap().unwrap();
+        let plan = c_plan(&r, &p, &f);
+        let call = "<atem:invoke name=\"get_weather\">\n\
+<atem:parameter name=\"city\">  New York \n</atem:parameter>\n\
+<atem:parameter name=\"days\">3</atem:parameter>\n\
+<atem:parameter name=\"units\">f</atem:parameter>\n\
+<atem:parameter name=\"opts\">{\"hourly\": true}</atem:parameter>\n\
+<atem:parameter name=\"tags\">[\"a\", \"b<c\"]</atem:parameter>\n\
+<atem:parameter name=\"note\">null</atem:parameter>\n\
+</atem:invoke>";
+        let reply = format!(
+            " to=self<|message|>Look it up.<|eom|><|start|>assistant to=commentary<|message|>Checking.<|eom|>\
+<|start|>assistant to=get_weather<|message|><atem:function_calls>\n{call}\n</atem:function_calls><|eom|>\
+<|start|>assistant to=a&b<|message|><atem:function_calls>\n<atem:invoke name=\"a&amp;b\">\n\
+<atem:parameter name=\"x\">anything</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>"
+        );
+        let mut c = Constraint::begin(Arc::clone(&plan));
+        assert_eq!(mg_feed(&mut c, &reply), Ok(()));
+        assert!(c.complete());
+        let parser = mg_parse(&p, &f, &reply);
+        let calls = parser.tool_calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "get_weather");
+        // the parser reads a string-or-null parameter verbatim, so `null` there is a string
+        assert_eq!(
+            calls[0].arguments,
+            r#"{"city":"  New York \n","days":3,"units":"f","opts":{"hourly":true},"tags":["a","b<c"],"note":"null"}"#
+        );
+        assert_eq!((calls[1].name.as_str(), calls[1].arguments.as_str()), ("a&b", r#"{"x":"anything"}"#));
+        assert_eq!((parser.reasoning(), parser.content()), ("Look it up.", "Checking."));
+
+        // calls off the schema stop at the byte that leaves it
+        let head = "<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">x</atem:parameter>\n";
+        for (bad, at) in [
+            ("<atem:parameter name=\"days\">\"3\"", "\""),
+            ("<atem:parameter name=\"days\">0", "0"),
+            ("<atem:parameter name=\"days\">2</atem:parameter>\n<atem:parameter name=\"units\">k", "k"),
+            ("<atem:parameter name=\"zone\">", "z"),
+            ("</atem:invoke>", "/"),
+            ("<atem:parameter name=\"days\">2</atem:parameter>\n<atem:parameter name=\"opts\">{}", "}"),
+        ] {
+            let mut c = Constraint::begin(Arc::clone(&plan));
+            let text = format!("{head}{bad}");
+            let i = mg_feed(&mut c, &text).expect_err(&text);
+            assert_eq!(&text[i..i + 1], at, "{text}");
+        }
+        // an unknown tool, a name written unescaped, and a channel marker or the call's end
+        // inside a string value
+        for bad in [
+            "<atem:invoke name=\"set_weather\"",
+            "<atem:invoke name=\"a&b\"",
+            "<atem:invoke  name=\"get_weather\"",
+            "<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">x<|eom|>",
+            "<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">x</atem:invoke>",
+        ] {
+            let mut c = Constraint::begin(Arc::clone(&plan));
+            assert!(mg_feed(&mut c, bad).is_err(), "{bad}");
+        }
+        // a call left open does not end the reply
+        let mut c = Constraint::begin(Arc::clone(&plan));
+        assert_eq!(mg_feed(&mut c, head), Ok(()));
+        assert!(!c.complete());
+    }
+
+    #[test]
+    fn a_forced_glimmer_call_starts_inside_its_invoke_and_answer_beside_tools_is_refused() {
+        use crate::grammar::constraint::Constraint;
+        let f = glimmer();
+        let mut p = prompt(Some(MG_TOOLS));
+        p.forced_prefix = f.forced_prefix("get_weather");
+        let r = request(&parse_json("{}").unwrap(), &p).unwrap().unwrap();
+        let mut c = Constraint::begin(c_plan(&r, &p, &f));
+        let rest = "<atem:parameter name=\"city\">Oslo</atem:parameter>\n<atem:parameter name=\"days\">2</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>";
+        assert_eq!(mg_feed(&mut c, rest), Ok(()));
+        assert!(c.complete());
+        let parser = mg_parse(&p, &f, &format!("{}{rest}", p.forced_prefix));
+        assert_eq!(parser.tool_calls()[0].arguments, r#"{"city":"Oslo","days":2}"#);
+
+        let p = prompt(Some(MG_TOOLS));
+        let body = parse_json(r#"{"response_format":{"type":"json_object"}}"#).unwrap();
+        let r = request(&body, &p).unwrap().unwrap();
+        let t = Arc::new(TokenTable::new(vec![b"a".to_vec()], vec![crate::grammar::vocab::Kind::Text]));
+        let e = plan(&r, &p, &f, t, false).unwrap_err();
+        assert!(e.contains("not to both"), "{e}");
+        // the answer alone is held as before
+        let r = request(&body, &prompt(None)).unwrap().unwrap();
+        assert!(plan(&r, &prompt(None), &f, Arc::new(TokenTable::new(vec![b"a".to_vec()], vec![crate::grammar::vocab::Kind::Text])), false).is_ok());
+    }
+
+    /// The channel markers a call may not hold are the parser's.
+    #[test]
+    fn the_atem_markers_are_the_parsers() {
+        for m in crate::grammar::build::ATEM_MARKERS {
+            assert!(m.starts_with(crate::grammar::build::ATEM_CHANNEL), "{m}");
+            assert!(super::super::outparse::OutputFormat::detect(None, "<|start|>assistant to=self<|message|><atem:function_calls>")
+                .0
+                .is_marker_piece(m), "{m}");
+        }
+    }
+
+    /// For Glimmer replies the grammar accepts (random walks over pieces of headers, markers,
+    /// tags inside values and JSON), every call the model's parser extracts holds to its tool's
+    /// schema.
+    #[test]
+    fn what_the_glimmer_parser_extracts_from_an_accepted_reply_is_valid() {
+        use crate::grammar::tests::validates;
+        let get = r#"{"type":"object","properties":{"n":{"type":"integer"},"s":{"type":"string"}},"required":["n"],"additionalProperties":false}"#;
+        let put = r#"{"type":"object","properties":{"o":{"type":"object","properties":{"b":{"type":"string"}},"additionalProperties":false},
+            "x":{"type":"number"}},"required":["o"],"additionalProperties":false}"#;
+        let tools = format!(
+            r#"[{{"type":"function","function":{{"name":"get","strict":true,"parameters":{get}}}}},
+                {{"type":"function","function":{{"name":"put","strict":true,"parameters":{put}}}}}]"#
+        );
+        let p = prompt(Some(&tools));
+        let r = request(&parse_json("{}").unwrap(), &p).unwrap().unwrap();
+        let f = glimmer();
+        let plan = c_plan(&r, &p, &f);
+        let g = &plan.grammar;
+        let schemas = [("get", parse_json(get).unwrap()), ("put", parse_json(put).unwrap())];
+        let pieces: &[&str] = &[
+            " to=self<|message|>", " to=get<|message|>", " to=put<|message|>", " to=user<|message|>", "<|start|>assistant",
+            "<|eom|>", "<|eot|>", "<|start|>", "<|message|>", "<atem:function_calls>\n", "\n</atem:function_calls>",
+            "<atem:invoke", " name=\"get\">\n", " name=\"put\">\n", "<atem:invoke name=\"get\">\n", "<atem:invoke name=\"put\">\n",
+            "<atem:parameter name=\"n\">", "<atem:parameter name=\"s\">", "<atem:parameter name=\"o\">", "<atem:parameter name=\"x\">",
+            "<atem:parameter name=\"b\">", "</atem:parameter>\n", "</atem:parameter>", "</atem:invoke>", "<atem:invoke>",
+            "{", "}", "[", "]", "\"", ",", ":", " ", "\n", "\\", "\"b\"", "a", "<", ">", "/", "0", "7", "-", ".", "e", "1e9", "true", "null",
+        ];
+        let closing: &[&str] = &["\"", "}", "0", "</atem:parameter>\n", "</atem:invoke>", "<|eot|>"];
+        // the pieces that open and fill a call, drawn more often so most walks reach one
+        let calling: &[&str] = &[
+            "<atem:invoke name=\"get\">\n", "<atem:invoke name=\"put\">\n", "<atem:parameter name=\"n\">",
+            "<atem:parameter name=\"s\">", "<atem:parameter name=\"o\">", "<atem:parameter name=\"x\">", "\"b\"", "7",
+            "</atem:parameter>\n", "</atem:invoke>",
+        ];
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut rnd = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let mut with_calls = 0;
+        for _ in 0..1500 {
+            let mut cur = g.start().unwrap();
+            let head = pieces[rnd(4) as usize];
+            cur = g.step_bytes(&cur, head.as_bytes()).unwrap();
+            let mut text = head.to_string();
+            let done = loop {
+                let late = text.len() > 80 + rnd(240) as usize;
+                let pool = if late {
+                    closing
+                } else if rnd(3) == 0 {
+                    calling
+                } else {
+                    pieces
+                };
+                let ok: Vec<&str> = pool.iter().copied().filter(|x| g.step_bytes(&cur, x.as_bytes()).is_some()).collect();
+                if g.complete(&cur) && (late || rnd(40) == 0) {
+                    break true;
+                }
+                if text.len() > 700 {
+                    break false;
+                }
+                let pick = if ok.is_empty() {
+                    match pieces.iter().find(|x| g.step_bytes(&cur, x.as_bytes()).is_some()) {
+                        Some(x) => *x,
+                        None => break false,
+                    }
+                } else {
+                    ok[rnd(ok.len() as u64) as usize]
+                };
+                cur = g.step_bytes(&cur, pick.as_bytes()).unwrap();
+                text.push_str(pick);
+            };
+            if !done {
+                continue;
+            }
+            let parser = mg_parse(&p, &f, &text);
+            for c in parser.tool_calls() {
+                let (_, s) = schemas
+                    .iter()
+                    .find(|(n, _)| *n == c.name)
+                    .unwrap_or_else(|| panic!("call to '{}' extracted from {text:?}", c.name));
+                let args = parse_json(&c.arguments)
+                    .unwrap_or_else(|e| panic!("arguments {:?} do not parse ({e}): {text:?}", c.arguments));
+                assert!(validates(s, &args, s), "arguments {} off the schema of '{}': {text:?}", c.arguments, c.name);
+            }
+            with_calls += usize::from(!parser.tool_calls().is_empty());
+        }
+        assert!(with_calls >= 30, "walks reached {with_calls} replies with calls");
+    }
+
+    /// The real template's rendering of calls is a reply the grammar takes, and the model's parser
+    /// reads back the arguments the conversation held. Set `GAUDIUM_GLIMMER_DIR` to a Muse Glimmer
+    /// checkpoint directory (its `chat_template.jinja` and `tokenizer_config.json`).
+    #[test]
+    #[ignore = "needs GAUDIUM_GLIMMER_DIR with the model's chat_template.jinja"]
+    fn glimmer_template_calls_are_replies_the_grammar_and_parser_take() {
+        use crate::grammar::constraint::Constraint;
+        use std::path::Path;
+        let dir = std::env::var("GAUDIUM_GLIMMER_DIR").expect("GAUDIUM_GLIMMER_DIR");
+        let source = std::fs::read_to_string(Path::new(&dir).join("chat_template.jinja")).unwrap();
+        let cfg = std::fs::read_to_string(Path::new(&dir).join("tokenizer_config.json"))
+            .ok()
+            .and_then(|c| parse_json(&c).ok());
+        let (t, _) = super::super::chat::ChatTemplate::from_parts(&source, cfg.as_ref()).unwrap();
+        assert_eq!(t.format.style, CallStyle::MuseGlimmer);
+        let args = [
+            r#"{"city":"  New York \n","days":3,"units":"f","opts":{"hourly":true},"tags":["a","b<c"],"note":null}"#,
+            r#"{"city":"Oslo","days":12}"#,
+            r#"{"city":"line one\n\"two\" & <three>","days":1,"note":"x"}"#,
+        ];
+        let calls: Vec<String> = args
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                format!(
+                    r#"{{"id":"c{i}","type":"function","function":{{"name":"get_weather","arguments":{}}}}}"#,
+                    crate::json::quote_json(a)
+                )
+            })
+            .collect();
+        let body = parse_json(&format!(
+            r#"{{"messages":[{{"role":"user","content":"weather?"}},
+                {{"role":"assistant","content":"Checking.","reasoning_content":"Look it up.","tool_calls":[{}]}},
+                {{"role":"user","content":"thanks"}}],"tools":{MG_TOOLS}}}"#,
+            calls.join(",")
+        ))
+        .unwrap();
+        let rendered = super::super::chat::render_chat(&t, &body).unwrap();
+        // the assistant turn, as the model writes it after the generation prompt `<|start|>assistant`
+        let start = rendered.text.find("<|start|>assistant to=self").expect("the assistant turn");
+        let end = start + rendered.text[start..].find("<|start|>user").expect("the next turn");
+        let reply = &rendered.text[start + "<|start|>assistant".len()..end];
+        let p = prompt(Some(MG_TOOLS));
+        let r = request(&parse_json("{}").unwrap(), &p).unwrap().unwrap();
+        let mut c = Constraint::begin(c_plan(&r, &p, &t.format));
+        assert_eq!(mg_feed(&mut c, reply), Ok(()), "{reply}");
+        assert!(c.complete(), "{reply}");
+        let parser = mg_parse(&p, &t.format, reply);
+        let got: Vec<JsonValue> = parser.tool_calls().iter().map(|c| parse_json(&c.arguments).unwrap()).collect();
+        // the template writes `null` and the string "null" alike, and the parser reads a
+        // string-or-null parameter as a string
+        let want: Vec<JsonValue> = args.iter().map(|a| parse_json(&a.replace("\"note\":null", "\"note\":\"null\"")).unwrap()).collect();
+        assert_eq!(got, want, "{reply}");
+        assert_eq!((parser.reasoning(), parser.content()), ("Look it up.", "Checking."));
+    }
+
 }
