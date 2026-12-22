@@ -3892,7 +3892,7 @@ impl Qwen3Engine {
         // the readout ring: every launch of this engine fits a slot (one row without a drafter)
         let lp_ring = lp_rt::LpRing::alloc(
             &dev,
-            specdec.as_ref().map_or(0, |sd| sd.verify_rows()),
+            specdec.as_ref().map_or(0, |sd| sd.readout_rows()),
             spec.vocab * 2,
         )?;
         if cfg.verbose {

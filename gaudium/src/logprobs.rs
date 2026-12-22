@@ -218,17 +218,36 @@ pub fn step_logprobs(
     dev: &DevSampleParams,
     top: u64,
 ) -> Vec<TokenLogprob> {
-    let rows = verified::lp_step_rows(tokens.len() as u64, t) as usize;
+    let order: Vec<usize> = (0..tokens.len()).collect();
+    path_logprobs(copy, rb, t, &order, tokens, dev, top)
+}
+
+/// [`step_logprobs`] of a draft-tree step: token `i` is the argmax of row `rows[i]` (the accepted
+/// path from the root, in tree node order, not sequence order). A row past the launch's `t`
+/// rows ends the readout there (never expected: the accepted path lies inside the launch).
+// TODO(rusty-bends-overhaul): every row read is < t, so its bytes lie inside the t-row copy; the
+// entries are min(tokens, rows, t) long up to the first row outside the launch.
+pub fn path_logprobs(
+    copy: &[u8],
+    rb: usize,
+    t: u64,
+    rows: &[usize],
+    tokens: &[i32],
+    dev: &DevSampleParams,
+    top: u64,
+) -> Vec<TokenLogprob> {
+    let used = verified::lp_step_rows(tokens.len().min(rows.len()) as u64, t) as usize;
+    let used = rows[..used].iter().position(|&r| r as u64 >= t).unwrap_or(used);
     let row = |i: usize| {
-        let start = verified::lp_row_start(i as u64, rb as u64) as usize;
+        let start = verified::lp_row_start(rows[i] as u64, rb as u64) as usize;
         row_logprobs(&copy[start..start + rb], dev, tokens[i], top)
     };
-    if rows <= 1 {
-        return (0..rows).map(row).collect();
+    if used <= 1 {
+        return (0..used).map(row).collect();
     }
     // the rows of a speculative step are independent: one host thread each
     std::thread::scope(|sc| {
-        let hs: Vec<_> = (0..rows).map(|i| sc.spawn(move || row(i))).collect();
+        let hs: Vec<_> = (0..used).map(|i| sc.spawn(move || row(i))).collect();
         hs.into_iter()
             .map(|h| h.join().expect("logprob row thread"))
             .collect()
@@ -423,6 +442,28 @@ mod tests {
         assert_eq!(lp.len(), 2);
         assert_eq!(lp[0].top[0].0, 0);
         assert_eq!(lp[1].top[0].0, 1);
+    }
+
+    // #142: a draft tree's accepted path picks its rows in node order (here root 0, then leaf 2)
+    #[test]
+    fn a_tree_path_reads_its_own_rows() {
+        let rb = 8usize;
+        let mut copy = Vec::new();
+        for r in [[1.0f32, 0.0, 0.0, 0.0], [0.0, 2.0, 0.0, 0.0], [0.0, 0.0, 3.0, 0.0]] {
+            for v in r {
+                copy.extend_from_slice(&f32_to_bf16_rne(v).to_le_bytes());
+            }
+        }
+        let dev = SampleParams::default().to_dev(4);
+        let lp = path_logprobs(&copy, rb, 3, &[0, 2], &[0, 2], &dev, 1);
+        assert_eq!(lp.len(), 2);
+        assert_eq!(lp[1].top[0].0, 2, "the leaf's row, not the spine's row 1");
+        assert_eq!(lp[1], row_logprobs(&copy[16..24], &dev, 2, 1));
+        // a chain is the identity path
+        assert_eq!(path_logprobs(&copy, rb, 3, &[0, 1], &[0, 1], &dev, 1), step_logprobs(&copy, rb, 3, &[0, 1], &dev, 1));
+        // a row outside the launch ends the readout, as does a short path
+        assert_eq!(path_logprobs(&copy, rb, 3, &[0, 3], &[0, 2], &dev, 1).len(), 1);
+        assert_eq!(path_logprobs(&copy, rb, 3, &[0], &[0, 2], &dev, 1).len(), 1);
     }
 
     #[test]
