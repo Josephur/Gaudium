@@ -2743,6 +2743,35 @@ fn direct_dfusion_routes_the_selected_alias_with_or_without_its_native_drafter()
 }
 
 #[test]
+fn a_drafter_format_needs_a_drafter_that_has_the_choice() {
+    use ModelFamily::{MuseGlimmer, Qwen35Dense, Qwen4Moe};
+    let mut cfg = harness().state.cfg.clone();
+    cfg.parallel = 1;
+    cfg.models = vec![ModelSpecEntry { id: "m".into(), dir: PathBuf::from("/models/M") }];
+    for (family, draft, lanes, ok) in [
+        (Some(MuseGlimmer), Some("M-DFlash2"), 1, true),
+        (Some(MuseGlimmer), None, 1, false),
+        (Some(Qwen4Moe), Some("M-DFlash2"), 1, false),
+        (Some(Qwen35Dense), Some("M-DSpine"), 1, false),
+        (None, Some("M-DSpine"), 1, true),
+        (None, Some("M-DFlash2"), 1, false),
+        (None, None, 1, false),
+    ] {
+        let own = ModelRunOptions {
+            direct_family: family,
+            draft_model: draft.map(PathBuf::from),
+            draft_fp8: Some(false),
+            parallel: Some(lanes),
+            ..Default::default()
+        };
+        cfg.per_model = vec![("m".into(), own)];
+        assert_eq!(check_draft_format(&cfg).is_ok(), ok, "{family:?} {draft:?}");
+        cfg.per_model[0].1.draft_fp8 = None;
+        assert!(check_draft_format(&cfg).is_ok());
+    }
+}
+
+#[test]
 fn server_draft_widths_require_a_served_dspine_model() {
     let mut cfg = harness().state.cfg.clone();
     let target = ModelSpecEntry {

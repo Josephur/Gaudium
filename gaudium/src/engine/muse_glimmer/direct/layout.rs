@@ -529,6 +529,36 @@ pub(super) struct DraftLayerSpans {
     pub(super) scale: Span,
 }
 
+/// The DFlash2 drafter a layout holds, and the format of its large matrices (`o_proj`, the MLP and
+/// the drafter's own output head). The drafter's format cannot change a token: only the target
+/// commits them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Drafter {
+    Absent,
+    Bf16,
+    Fp8,
+}
+
+impl Drafter {
+    /// `asked`: the explicit choice (`--draft-fp8`); the target's format without one.
+    // TODO(rusty-bends-overhaul): an explicit choice is never replaced by the target's format.
+    pub(crate) fn resolve(present: bool, target_fp8: bool, asked: Option<bool>) -> Self {
+        match (present, asked.unwrap_or(target_fp8)) {
+            (false, _) => Self::Absent,
+            (true, false) => Self::Bf16,
+            (true, true) => Self::Fp8,
+        }
+    }
+
+    pub(super) fn present(self) -> bool {
+        self != Self::Absent
+    }
+
+    pub(super) fn fp8(self) -> bool {
+        self == Self::Fp8
+    }
+}
+
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
 pub(super) struct DraftLayout {
@@ -699,7 +729,7 @@ impl ModelLayout {
 
     #[cfg(test)]
     pub(super) fn required_hbm_bytes_mode(draft: bool, fp8: bool) -> u64 {
-        Self::required_hbm_bytes_for_ctx(draft, fp8, None, MAX_CTX)
+        Self::required_hbm_bytes_for_ctx(Drafter::resolve(draft, fp8, None), fp8, None, MAX_CTX)
     }
 
     pub(super) fn max_kv_tokens(&self) -> u32 {
@@ -713,7 +743,7 @@ impl ModelLayout {
     }
 
     pub(super) fn required_hbm_bytes_for_ctx(
-        draft: bool,
+        draft: Drafter,
         fp8: bool,
         retain: Option<Retain>,
         max_ctx: u32,
@@ -725,7 +755,7 @@ impl ModelLayout {
 
     #[cfg(test)]
     pub(super) fn required_hbm_bytes_with(draft: bool, fp8: bool, retain: Option<Retain>) -> u64 {
-        Self::required_hbm_bytes_for_ctx(draft, fp8, retain, MAX_CTX)
+        Self::required_hbm_bytes_for_ctx(Drafter::resolve(draft, fp8, None), fp8, retain, MAX_CTX)
     }
 
     #[cfg(test)]
@@ -751,7 +781,7 @@ impl ModelLayout {
         fp8: bool,
         retain: Option<Retain>,
     ) -> Result<Self> {
-        Self::build_for_ctx(base, capacity, draft, fp8, retain, MAX_CTX)
+        Self::build_for_ctx(base, capacity, Drafter::resolve(draft, fp8, None), fp8, retain, MAX_CTX)
     }
 
     /// `fp8`: the seven dense projections of every layer are FP8-143 (1 byte per weight) with a
@@ -764,7 +794,7 @@ impl ModelLayout {
     pub(super) fn build_for_ctx(
         base: u64,
         capacity: u64,
-        draft: bool,
+        draft: Drafter,
         fp8: bool,
         retain: Option<Retain>,
         max_ctx: u32,
@@ -1087,9 +1117,9 @@ impl ModelLayout {
         };
         let prefill_bytes = a.used - pf_start;
 
-        let (draft_layout, draft_bytes) = if draft {
+        let (draft_layout, draft_bytes) = if draft.present() {
             let d_start = a.used;
-            let d_fp8 = fp8;
+            let d_fp8 = draft.fp8();
             let d_wb = |elems: u64| if d_fp8 { elems } else { bf16_bytes(elems) };
             let d_fc = a.alloc(bf16_bytes(h * u64::from(DG_FC_IN)))?;
             let d_hidden_norm = a.alloc(bf16_bytes(h))?;
@@ -1484,8 +1514,8 @@ mod tests {
     #[test]
     fn context_sized_kv_shrinks_262k_allocation_to_3_35_gib() {
         let base = 0x1001_6000_8000_0000;
-        let bytes = ModelLayout::required_hbm_bytes_for_ctx(false, true, None, 262_144);
-        let l = ModelLayout::build_for_ctx(base, bytes, false, true, None, 262_144).unwrap();
+        let bytes = ModelLayout::required_hbm_bytes_for_ctx(Drafter::Absent, true, None, 262_144);
+        let l = ModelLayout::build_for_ctx(base, bytes, Drafter::Absent, true, None, 262_144).unwrap();
         assert_eq!(l.kv_chunks, 16);
         assert_eq!(l.max_kv_tokens(), 262_144);
         assert_eq!(l.context_tokens(), 262_144);

@@ -307,6 +307,8 @@ pub struct ModelRunOptions {
     pub ple_tier: Option<crate::engine::qwen4_ple_tier::PleTier>,
     /// Drafter checkpoint: enables speculative decoding for this model.
     pub draft_model: Option<PathBuf>,
+    /// Drafter weights as FP8 or BF16 (`--draft-fp8 <id=0|1>`; `None`: the engine's default).
+    pub draft_fp8: Option<bool>,
     /// Weight precision instead of the automatic one (`fp8` quantises a BF16 checkpoint at
     /// load, with its activation-scale table from `fp8_act`).
     pub precision: Option<crate::engine::fp8_graph::WeightPrecision>,
@@ -359,6 +361,7 @@ impl Default for ModelRunOptions {
             direct_family: None,
             ple_tier: None,
             draft_model: None,
+            draft_fp8: None,
             precision: None,
             lm_head: None,
             own_mtp: false,
@@ -2196,6 +2199,29 @@ fn check_draft_k_target(cfg: &ServerConfig) -> Result<(), String> {
     Err("--draft-k under --serve requires DSpine or a DFusion seed. Omit it for MTP, DFlash2 or an assistant checkpoint.".into())
 }
 
+/// `--draft-fp8` reaches only a drafter whose layers load in either format.
+// TODO(rusty-bends-overhaul): an accepted drafter format is the format the load reads.
+fn check_draft_format(cfg: &ServerConfig) -> Result<(), String> {
+    for (id, own) in cfg.per_model.iter().filter(|(_, o)| o.draft_fp8.is_some()) {
+        let dir = cfg.models.iter().find(|m| &m.id == id).map(|m| m.dir.as_path());
+        let family = own.direct_family;
+        let ok = match planned_drafter_of(cfg, id) {
+            Some((Some(_), "dflash2", _)) => family == Some(ModelFamily::MuseGlimmer),
+            Some((Some(_), "dspine", _)) => family.is_none(),
+            Some((None, "mtp", _)) => dir
+                .and_then(|d| ModelText::open(d).and_then(|t| t.spec()).ok())
+                .is_some_and(|s| s.family == ModelFamily::Inkling2),
+            _ => false,
+        };
+        if !ok {
+            return Err(format!(
+                "--draft-fp8 {id}: only a DSpine drafter, the Inkling 2 MTP head and the drafter of a one-lane Muse Glimmer Direct model have a choice of format"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The speculative method of a planned drafter ([`planned_drafter_of`]): what a load runs, and
 /// what the lane rule judges.
 fn planned_method(
@@ -2793,6 +2819,9 @@ fn engine_config_of(
     if let Some((_, opts)) = cfg.per_model.iter().find(|(k, _)| k == id) {
         qcfg.fp8_act = opts.fp8_act.clone();
         qcfg.fp8_cache = opts.fp8_cache.clone();
+        if opts.draft_fp8.is_some() {
+            qcfg.step.draft_fp8 = opts.draft_fp8;
+        }
         let form = opts.moe_form.unwrap_or(crate::verified::IkMoeForm::IkMoeAuto);
         qcfg.moe_form = form;
         qcfg.moe_routed = spec
@@ -2975,6 +3004,7 @@ pub fn build_cache(cfg: &ServerConfig, only: &[String]) -> Result<(), String> {
         ));
     }
     check_draft_k_target(cfg)?;
+    check_draft_format(cfg)?;
     check_bucket_targets(cfg)?;
     let cache = server_recipe_cache(cfg);
     if !cache.is_enabled() && crate::synapse::placement::dir().is_none() {
@@ -3101,6 +3131,7 @@ fn run_server_with(cfg: ServerConfig, comparison: Option<direct::Comparison>) ->
         return Err("at least one --model <dir> is required for --serve".into());
     }
     check_draft_k_target(&cfg)?;
+    check_draft_format(&cfg)?;
     check_bucket_targets(&cfg)?;
     let cache = server_recipe_cache(&cfg);
     validate_recipe_preparation(

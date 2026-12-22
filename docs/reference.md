@@ -802,6 +802,9 @@ Serve options:
   --vdec-split <h,r>    HBM vs host-RAM weight split for the VDEC pool (e.g. 0,1 for
                         0% HBM / 100% HMMU host RAM, 0.5,0.5 for 50/50, 1,0 for 100%
                         HBM within remaining margin; default: 0,1)
+  --draft-fp8 <id=0|1>  Model <id>'s drafter layers in FP8 (1) or BF16 (0): DSpine, the
+                        Inkling 2 MTP head, one-lane Muse Glimmer Direct (default: its
+                        target's format). The output is unchanged
   --fp8-act <id=file>   FP8 activation-scale table for FP8 model <id> (repeatable)
   --fp8-cache <id=dir>  Cache directory for model <id>'s quantised FP8 matrices
   --kv-cache <id=d>     K/V cache of model <id>: bf16 (default), fp8 (half the bytes per
@@ -1589,9 +1592,10 @@ Generate options:
                         share of the tokens outside English text and code); the subset
                         reads fewer bytes per block. Drafts are guesses: the output is
                         unchanged, only acceptance and the step time can move
-  --draft-fp8 <0|1>     Drafter layers as FP8 weight GEMMs (DSpine / Inkling 2 MTP; default,
-                        or GAUDIUM_DRAFT_FP8: on when the drafter's activation-scale
-                        table exists). The verify stays as it is: the output is unchanged
+  --draft-fp8 <0|1>     Drafter layers as FP8 weight GEMMs (or GAUDIUM_DRAFT_FP8). DSpine /
+                        Inkling 2 MTP: on by default when the drafter's activation-scale
+                        table exists. --mg-direct DFlash2: the target's format by default.
+                        The verify stays as it is: the output is unchanged
   --draft-head <m>      Inkling 2 MTP drafter vocabulary head precision under --draft-fp8:
                         bf16 (16-bit W_head, default) or fp8 (8-bit mtw_W_head; or
                         GAUDIUM_DRAFT_HEAD_FP8)

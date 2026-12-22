@@ -51,6 +51,7 @@ impl direct_batch_worker::BatchLaneServer for BatchLaneServer {
 
 use super::engine::{Engine, Host};
 use super::fusion::{self, Call, Mode, Pace, BLOCK};
+use super::layout::Drafter;
 use crate::{
     engine::insight::direct::link as taps,
     engine::qwen3::{
@@ -112,7 +113,7 @@ const T_RADAR: u8 = 24;
 const T_PROBES: u8 = 25;
 /// Child to parent, at any time: one completed observatory record.
 const T_OBSERVATION: u8 = 26;
-const VERSION: u64 = u64::from_le_bytes(*b"MGOWNER9");
+const VERSION: u64 = u64::from_le_bytes(*b"MGOWNERA");
 /// Longest per-position acceptance list a report may carry.
 const MAX_ACCEPT_ROWS: usize = 64;
 /// Longest error text a DFusion refusal may carry.
@@ -365,6 +366,7 @@ struct Proxy {
     max_ctx: u64,
     /// The block verifier the child loaded (one lane only).
     mode: Mode,
+    drafter: Drafter,
     ledger: [u64; 5],
     prefix: Option<PrefixStats>,
     /// Whether the child bound the shared taps (one lane only).
@@ -398,12 +400,13 @@ pub(crate) fn start_with_grant(
         });
     }
     let (mode, draft_dir) = super::engine::mode_of(cfg)?;
+    let drafter = super::engine::drafter_of(cfg, mode, spec.fp8_weights);
     let plan = super::engine::tap_plan(cfg, nic.is_some())?;
     let ask = taps::Ask::selected(plan.as_ref(), cfg.probes_file.as_deref())
         .map_err(|e| e.to_string())?;
     let (mem_report, planned_total): (crate::engine::mem_report::MemReport, u64) =
         super::engine::plan_report_for(
-            mode.has_drafter(),
+            drafter,
             spec.fp8_weights,
             plan.as_ref(),
             super::engine::vision_tower(cfg)?.as_ref(),
@@ -445,6 +448,7 @@ pub(crate) fn start_with_grant(
         pending_images: Vec::new(),
         max_ctx: cfg.max_ctx,
         mode,
+        drafter,
         ledger: [0; 5],
         prefix: None,
         tapped: plan.is_some(),
@@ -463,6 +467,7 @@ pub(crate) fn start_with_grant(
         proxy.link.send_u64(u64::from(cfg.vision_device == VisDevice::VisCard))?;
         proxy.link.send_u64(cfg.prefix_slots)?;
         proxy.link.tag(mode.code())?;
+        proxy.link.send_u64(u64::from(drafter == Drafter::Fp8))?;
         match &draft_dir {
             Some(dir) => proxy.link.send_path(dir)?,
             None => proxy.link.send_text("")?,
@@ -768,7 +773,7 @@ impl GenEngine for Proxy {
         &self.spec
     }
     fn spec_info(&self) -> Option<crate::engine::qwen3::spec::readout::SpecInfo> {
-        self.mode.info()
+        self.mode.info(self.drafter)
     }
     fn vision_spec(&self) -> Option<&VisionSpec> {
         self.vision_spec.as_ref()
@@ -845,6 +850,10 @@ fn serve(link: &mut Link) -> Reply<()> {
         let prefix_slots = link.recv_u64()?;
         let mode = Mode::from_code(link.code()?)
             .ok_or_else(|| bad("unknown Muse Glimmer Direct block verifier"))?;
+        let draft_fp8 = match link.recv_u64()? {
+            n @ 0..=1 => n == 1,
+            _ => return Err(bad("unknown Muse Glimmer Direct drafter format")),
+        };
         let draft_dir = link.recv_text()?;
         let nic = Some(link.recv_text()?)
             .filter(|dir| !dir.is_empty())
@@ -861,6 +870,7 @@ fn serve(link: &mut Link) -> Reply<()> {
         cfg.vision_max_tokens = tokens;
         cfg.vision_device = device;
         cfg.prefix_slots = prefix_slots;
+        cfg.step.draft_fp8 = Some(draft_fp8);
         cfg.spec = match (mode, draft_dir.is_empty()) {
             (Mode::Plain, true) => None,
             (Mode::Seed, true) if lanes == 1 => Some(SpecConfig {
@@ -1240,11 +1250,12 @@ mod tests {
             (p.seed, p.top_k, p.top_p, p.min_p, p.temperature)
         );
         assert!(got.coupled && !got.draft_trunc);
-        assert!(Mode::Plain.info().is_none());
-        let seed = Mode::Seed.info().unwrap();
+        assert!(Mode::Plain.info(Drafter::Absent).is_none());
+        let seed = Mode::Seed.info(Drafter::Absent).unwrap();
         assert!(seed.samples && seed.drafter_matrix.is_none());
         assert_eq!(seed.draft_k, [15]);
-        assert_eq!(Mode::Assistant.info().unwrap().method, "dflash2");
+        let fp8 = Mode::Assistant.info(Drafter::Fp8).unwrap();
+        assert_eq!((fp8.method, fp8.drafter_matrix), ("dflash2", Some(crate::synapse::ffi::SynDataType::Fp8_143)));
     }
 
     fn pair() -> (Link, Link) {

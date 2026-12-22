@@ -807,6 +807,9 @@ fn print_usage() {
          \x20 --vdec-split <h,r>    HBM vs host-RAM weight split for the VDEC pool (e.g. 0,1 for\n\
          \x20                       0% HBM / 100% HMMU host RAM, 0.5,0.5 for 50/50, 1,0 for 100%\n\
          \x20                       HBM within remaining margin; default: 0,1)\n\
+         \x20 --draft-fp8 <id=0|1>  Model <id>'s drafter layers in FP8 (1) or BF16 (0): DSpine, the\n\
+         \x20                       Inkling 2 MTP head, one-lane Muse Glimmer Direct (default: its\n\
+         \x20                       target's format). The output is unchanged\n\
          \x20 --fp8-act <id=file>   FP8 activation-scale table for FP8 model <id> (repeatable)\n\
          \x20 --fp8-cache <id=dir>  Cache directory for model <id>'s quantised FP8 matrices\n\
          \x20 --kv-cache <id=d>     K/V cache of model <id>: bf16 (default), fp8 (half the bytes per\n\
@@ -1594,9 +1597,10 @@ fn print_usage() {
          \x20                       share of the tokens outside English text and code); the subset\n\
          \x20                       reads fewer bytes per block. Drafts are guesses: the output is\n\
          \x20                       unchanged, only acceptance and the step time can move\n\
-         \x20 --draft-fp8 <0|1>     Drafter layers as FP8 weight GEMMs (DSpine / Inkling 2 MTP; default,\n\
-         \x20                       or GAUDIUM_DRAFT_FP8: on when the drafter's activation-scale\n\
-         \x20                       table exists). The verify stays as it is: the output is unchanged\n\
+         \x20 --draft-fp8 <0|1>     Drafter layers as FP8 weight GEMMs (or GAUDIUM_DRAFT_FP8). DSpine /\n\
+         \x20                       Inkling 2 MTP: on by default when the drafter's activation-scale\n\
+         \x20                       table exists. --mg-direct DFlash2: the target's format by default.\n\
+         \x20                       The verify stays as it is: the output is unchanged\n\
          \x20 --draft-head <m>      Inkling 2 MTP drafter vocabulary head precision under --draft-fp8:\n\
          \x20                       bf16 (16-bit W_head, default) or fp8 (8-bit mtw_W_head; or\n\
          \x20                       GAUDIUM_DRAFT_HEAD_FP8)\n\
@@ -5019,6 +5023,11 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
                         ))
                     }
                 });
+            }
+            "--draft-fp8" => {
+                let raw = next_val(&mut i, "--draft-fp8")?;
+                let (opts, v) = model_opt(&mut per_model, &raw, "--draft-fp8")?;
+                opts.draft_fp8 = Some(parse_switch(&v.to_string_lossy(), "--draft-fp8 <model id>=")?);
             }
             "--moe-lanes" => {
                 let raw = next_val(&mut i, "--moe-lanes")?;

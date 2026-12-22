@@ -4,6 +4,7 @@ use super::{
     abi::{Bound, Slot, Texts},
     catalog::{Fp8Slots, Slots},
     layout::{
+        Drafter,
         Fp8Acts, Fp8Layout, Kept, ModelLayout, PagesScratch, PrefillScratch, BLOCK_Q_ROWS,
         PF_PAGE, PF_PAGES, PF_SLOTS, PF_SWA_FUSED, PF_UNITS, T1_Q_ROWS,
     },
@@ -413,6 +414,8 @@ pub(super) fn upload_all_weights(
     uploaded += layout.embed_tokens.bytes();
     progress.completed_through(uploaded);
 
+    // A mapped page counts as this process's memory until it is dropped.
+    advise_dontneed(emb);
     let lm = require_bf16(store, "lm_head.weight", &[v, h])?;
     upload_padded_vocab(session, hbm, base, layout.lm_head, lm)?;
     uploaded += layout.lm_head.bytes();
@@ -450,6 +453,7 @@ pub(super) fn upload_all_weights(
         progress.completed_through(uploaded);
         draft_lm_kb = Some(kb);
     }
+    advise_dontneed(lm);
 
     let fnorm = require_bf16(store, &format!("{p}norm.weight"), &[h])?;
     upload_chunked(session, hbm, base, layout.final_norm, fnorm)?;
@@ -2886,7 +2890,7 @@ impl ResidentModel {
             spec,
             MAX_CTX,
             false,
-            false,
+            Drafter::Absent,
             false,
             true,
             super::spec::DraftLogitScale::default(),
@@ -2898,7 +2902,7 @@ impl ResidentModel {
     }
 
     /// `with_block`: prepare the 16-row block verifier (its scratch is part of
-    /// every layout). `with_draft`: also lay out and prepare the DFlash2 drafter.
+    /// every layout). `drafter`: the DFlash2 drafter to lay out and prepare, if any.
     /// `for_calibrate`: also prepare per-layer block DAGs for FP8 calibration.
     /// `beside`: HBM bytes the caller allocates from the session after the load.
     // TODO(rusty-bends-overhaul): prove a drafter is never prepared without the block
@@ -2911,7 +2915,7 @@ impl ResidentModel {
         spec: &ModelSpec,
         max_ctx: u32,
         with_block: bool,
-        with_draft: bool,
+        drafter: Drafter,
         for_calibrate: bool,
         draft_scale: super::spec::DraftLogitScale,
         fp8_files: Option<&Fp8Files>,
@@ -2926,7 +2930,7 @@ impl ResidentModel {
             spec,
             max_ctx,
             with_block,
-            with_draft,
+            drafter,
             for_calibrate,
             false,
             draft_scale,
@@ -2945,7 +2949,7 @@ impl ResidentModel {
         spec: &ModelSpec,
         max_ctx: u32,
         with_block: bool,
-        with_draft: bool,
+        drafter: Drafter,
         for_calibrate: bool,
         retain_for_verify: bool,
         draft_scale: super::spec::DraftLogitScale,
@@ -2954,6 +2958,7 @@ impl ResidentModel {
         beside: u64,
         live: &crate::live_report::LiveReporter,
     ) -> Result<Self> {
+        let with_draft = drafter.present();
         if with_draft && !with_block {
             return Err("the DFlash2 drafter needs the block verifier".into());
         }
@@ -2972,7 +2977,7 @@ impl ResidentModel {
         } else {
             None
         };
-        if fp8 {
+        if fp8 || drafter.fp8() {
             slots.fp8 = Some(super::catalog::Fp8Slots::load_all(&mut texts, kernels_dir)?);
         }
 
@@ -2983,7 +2988,7 @@ impl ResidentModel {
             .as_ref()
             .map(super::taps::retain)
             .or_else(|| retain_for_verify.then_some(super::layout::Retain { query: None }));
-        let req_hbm = ModelLayout::required_hbm_bytes_for_ctx(with_draft, fp8, retain, max_ctx);
+        let req_hbm = ModelLayout::required_hbm_bytes_for_ctx(drafter, fp8, retain, max_ctx);
         let tap_bytes = super::taps::workspace_bytes(tapping.plan.as_ref())?;
         let config = crate::engine::direct_owner::stock_config(req_hbm + tap_bytes + beside)?;
         let arcs = VerifiedArcs::default();
@@ -3009,7 +3014,7 @@ impl ResidentModel {
 
         let hbm = session.alloc_hbm_aligned(req_hbm, 4096)?;
         let mut layout =
-            ModelLayout::build_for_ctx(hbm.address(), hbm.bytes(), with_draft, fp8, retain, max_ctx)?;
+            ModelLayout::build_for_ctx(hbm.address(), hbm.bytes(), drafter, fp8, retain, max_ctx)?;
         // Save Tile A's HBM dense A-operands before repointing single-tile prefill into SRAM, so
         // two-tile paired prefill can give both tiles 20 MiB + 20 MiB = 40 MiB of SWA SRAM.
         let pf_a_hbm = layout.prefill;
@@ -3178,7 +3183,7 @@ impl ResidentModel {
         let t_up = std::time::Instant::now();
         let draft_lm_kb = if !timing_only {
             upload_all_weights(&mut session, hbm, &layout, &store, spec, fp8_files, live)?
-        } else if with_draft && fp8 {
+        } else if drafter.fp8() {
             Some(6)
         } else {
             None
