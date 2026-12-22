@@ -255,7 +255,10 @@ drafter: the verify runs one step at a time, the host reads each row the step em
 with the same per-position pick as K = 0 (penalties, `logit_bias` and the grammar's mask, then greedy
 or the position's sample), stops the step at the first draft that differs from its pick, and resumes
 the next step from its own token. The stream equals the request's K = 0 stream. `gaudium_method: "0"`
-still runs it at K = 0. Every other engine, and lanes, decode such requests at K = 0.
+still runs it at K = 0. Every other engine, and lanes, decode such requests at K = 0. Gemma 4 and
+Inkling 2 served one request at a time, and the Qwen4 Direct block verifier on its own process, read
+every row back and pick with the same per-position pick; Gemma 4 and Inkling 2 in lanes, a Qwen4
+Direct worker process and Direct Muse Glimmer refuse such a request (400).
 
 ### 7.4 Method labels
 

@@ -168,4 +168,162 @@ mod tests {
         f.pick(&forced, &mut row.clone(), 4).unwrap();
         assert_eq!((f.counts.count(1), f.counts.generated()), (3, 1));
     }
+
+    /// A deterministic "model": the BF16 logits row that follows `history` (every token so far,
+    /// prompt included), over a vocabulary of `V` ids, distinct values in -4..4.
+    const V: usize = 16;
+    fn model_row(history: &[i32]) -> Vec<u16> {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &t in history {
+            h = (h ^ t as u64).wrapping_mul(0x100_0000_01b3);
+        }
+        let mut row: Vec<u16> = (0..V)
+            .map(|i| {
+                h = h.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                let x = ((h >> 33) % 800) as f32 / 100.0 - 4.0 + i as f32 * 1e-3;
+                crate::fp8::f32_to_bf16_rne(x)
+            })
+            .collect();
+        // a small vocabulary repeats itself quickly: favour the last token, so the penalties
+        // decide the stream
+        if let Some(&last) = history.last() {
+            row[last as usize] = crate::fp8::f32_to_bf16_rne(4.5);
+        }
+        row
+    }
+
+    fn penalised(temperature: f32) -> GenParams {
+        GenParams {
+            temperature,
+            seed: 91,
+            penalties: Penalties {
+                presence: 0.7,
+                frequency: 0.4,
+                repetition: 1.3,
+                bias: TokenMask::new(vec![(3, Bias::Add(1.5)), (5, Bias::Ban), (9, Bias::Add(-2.0))]),
+                ..Penalties::for_vocab(V as u64)
+            },
+            ..GenParams::default()
+        }
+    }
+
+    /// The reference: presence, frequency and repetition from the counts of the tokens emitted
+    /// so far, then the bias, each logit rounded once to BF16, then the greedy pick.
+    fn reference_pick(p: &Penalties, emitted: &[i32], row: &[u16]) -> Option<i32> {
+        let adjusted: Vec<f32> = row
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| {
+                let count = emitted.iter().filter(|&&t| t as usize == i).count();
+                let bias = p.bias.get(i as u32);
+                if matches!(bias, Some(Bias::Ban)) {
+                    return f32::NEG_INFINITY;
+                }
+                let mut x = crate::fp8::bf16_to_f32(b);
+                if count > 0 {
+                    x = if x > 0.0 { x / p.repetition } else { x * p.repetition };
+                    x -= p.frequency * count as f32 + p.presence;
+                }
+                if let Some(Bias::Add(v)) = bias {
+                    x += v;
+                }
+                crate::fp8::bf16_to_f32(crate::fp8::f32_to_bf16_rne(x))
+            })
+            .collect();
+        let best = adjusted.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut at = adjusted.iter().enumerate().filter(|(_, &x)| x == best);
+        let (i, _) = at.next()?;
+        // (a tie is the sampler's to break: no reference verdict)
+        at.next().is_none().then_some(i as i32)
+    }
+
+    /// The K=0 stream of the shared pick: one row per token, the ledger committed in between.
+    fn k0_stream(p: &GenParams, prompt: &[i32], n: usize) -> Vec<i32> {
+        let mut pick = Picker::begin(p, prompt.len());
+        let mut history = prompt.to_vec();
+        for _ in 0..n {
+            let pos = history.len() as u64 - 1;
+            let t = pick.pick(p, &mut model_row(&history), pos).unwrap();
+            history.push(t);
+        }
+        history.split_off(prompt.len())
+    }
+
+    #[test]
+    fn greedy_picks_follow_a_reference_of_the_three_penalties_and_the_bias() {
+        let p = penalised(0.0);
+        let prompt = [1, 2, 3];
+        let out = k0_stream(&p, &prompt, 64);
+        let mut history = prompt.to_vec();
+        let mut checked = 0;
+        for (i, &t) in out.iter().enumerate() {
+            if let Some(want) = reference_pick(&p.penalties, &out[..i], &model_row(&history)) {
+                assert_eq!(t, want, "token {i}");
+                checked += 1;
+            }
+            assert_ne!(t, 5, "a banned token");
+            history.push(t);
+        }
+        assert!(checked > 56, "{checked}");
+        // the penalties change the stream: without them the favoured last token repeats
+        let plain = k0_stream(&GenParams::default(), &prompt, 8);
+        assert!(plain.windows(2).all(|w| w[0] == w[1]));
+        assert!(out.windows(2).any(|w| w[0] != w[1]));
+    }
+
+    /// The verify rows of one speculative step: row `i` was computed by the card from the
+    /// history with drafts `0..i` appended, and the host walks them in order with the shared
+    /// pick, committing each token before the next row, and stops at the first pick that
+    /// differs from its draft. A row is read only after every draft before it was accepted, so
+    /// it saw exactly the history the K=0 stream has there; the ledger never sees a rejected
+    /// draft. The emitted stream is the K=0 stream for every draft source, greedy and seeded.
+    #[test]
+    fn verify_rows_see_the_tokens_accepted_before_them_in_the_step() {
+        for temperature in [0.0, 0.8] {
+            let p = penalised(temperature);
+            let prompt = [4, 7, 1];
+            let want = k0_stream(&p, &prompt, 48);
+            for (k, wrong_every) in [(1usize, 2usize), (3, 3), (7, 5), (7, usize::MAX)] {
+                let mut pick = Picker::begin(&p, prompt.len());
+                let mut history = prompt.to_vec();
+                let mut steps = 0;
+                while history.len() - prompt.len() < want.len() {
+                    let done = history.len() - prompt.len();
+                    // drafts: the K=0 continuation, wrong at every `wrong_every`-th position
+                    let drafts: Vec<i32> = (0..k)
+                        .map(|j| {
+                            let right = want.get(done + j).copied().unwrap_or(0);
+                            if (done + j + 1) % wrong_every == 0 { (right + 1) % V as i32 } else { right }
+                        })
+                        .collect();
+                    // the card's rows, from the draft-extended history
+                    let rows: Vec<Vec<u16>> = (0..=k)
+                        .map(|i| {
+                            let mut h = history.clone();
+                            h.extend_from_slice(&drafts[..i]);
+                            model_row(&h)
+                        })
+                        .collect();
+                    for (i, row) in rows.into_iter().enumerate() {
+                        if history.len() - prompt.len() == want.len() {
+                            break;
+                        }
+                        let pos = history.len() as u64 - 1;
+                        let t = pick.pick(&p, &mut row.clone(), pos).unwrap();
+                        history.push(t);
+                        if drafts.get(i) != Some(&t) {
+                            break;
+                        }
+                    }
+                    steps += 1;
+                }
+                let got = &history[prompt.len()..];
+                assert_eq!(got, &want[..], "T={temperature} K={k}");
+                assert_eq!(pick.counts.total(), want.len() as u64);
+                if wrong_every == usize::MAX {
+                    assert!(steps <= want.len().div_ceil(k + 1) + 1, "{steps} steps");
+                }
+            }
+        }
+    }
 }

@@ -4299,6 +4299,14 @@ impl Gemma4Engine {
         params: &GenParams,
         seq_pos: u32,
     ) -> Result<i32, String> {
+        let bf16 = self.read_logits_row(logits_hbm, seq_pos)?;
+        let dev_sp = self.dev_sample_params(params);
+        Ok(sample_row(&bf16, &dev_sp, 0, seq_pos, true).token as i32)
+    }
+
+    /// The BF16 logits row at `logits_hbm` (the row of input position `seq_pos`), read to the
+    /// host.
+    fn read_logits_row(&mut self, logits_hbm: u64, seq_pos: u32) -> Result<Vec<u16>, String> {
         let vocab = self.spec.vocab as usize;
         let bytes = vocab * 2;
         self.dev
@@ -4313,8 +4321,7 @@ impl Gemma4Engine {
         if let Some(crate::circuit_breaker::Verdict::End(msg)) = self.breaker.as_ref().map(|b| b.logits(&bf16, u64::from(seq_pos))) {
             return Err(msg);
         }
-        let dev_sp = self.dev_sample_params(params);
-        Ok(sample_row(&bf16, &dev_sp, 0, seq_pos, true).token as i32)
+        Ok(bf16)
     }
 
     /// Runs prefill + autoregressive decode, calling `on_token` per generated token. `cancel` is
@@ -4340,10 +4347,8 @@ impl Gemma4Engine {
         if prompt_ids.is_empty() {
             return Err("prompt must contain at least 1 token".into());
         }
-        // this engine picks its tokens without the penalties (`sampler_penalty`)
-        if !crate::verified::pen_path_allowed(params.host_picked(), false) {
-            return Err("sampling penalties, logit_bias and structured output are not applied by the Gemma 4 engine yet".into());
-        }
+        // penalties, logit_bias and a grammar: the host picks each token from the row it reads
+        // back (`engine::host_pick::Picker`, as the Qwen4 paths), at K=0 (`run_generate_inner`)
         if let Some(&bad) = prompt_ids
             .iter()
             .find(|&&id| id < 0 || (id as u64) >= self.spec.vocab)
@@ -4400,7 +4405,7 @@ impl Gemma4Engine {
         // the drafter runs unless the request opted out of speculation (`gaudium_method: "0"`)
         let drafts = crate::verified::spec_request_runs_drafter(
             self.specrt.is_some() && self.spec_on,
-            params.non_speculative,
+            params.non_speculative || params.host_picked(),
         ) && crate::circuit_breaker::fast_paths_kept();
         let method_label = if let Some(rt) = self.specrt.as_ref().filter(|_| drafts) {
             rt.method_label(self.dims.fp8, params.temperature)
@@ -4630,7 +4635,8 @@ impl Gemma4Engine {
                 .map_err(|e| format!("launch final norm T={last_tile}: {e}"))?;
         }
         let h_addr = self.pf_hfin + (last_tile - 1) * hid * 2;
-        let sampled_card = params.temperature > 0.0 && self.samp_ready;
+        // (a host-picked request reads its row back and picks on the host: `run_generate_inner`)
+        let sampled_card = params.temperature > 0.0 && self.samp_ready && !params.host_picked();
         if sampled_card {
             self.begin_samp_request(params, prompt_ids.len())?;
             recipe_ms += self.ensure_head_samp()?;
@@ -4657,7 +4663,7 @@ impl Gemma4Engine {
         self.sync_compute("prefill readout")?;
         self.dump_prefill_logits()?;
         ins_rt::prefill_rows(self, prompt_ids.len() as u64);
-        let first_tok = if params.temperature > 0.0 && !sampled_card {
+        let first_tok = if params.temperature > 0.0 && !sampled_card && !params.host_picked() {
             self.sample_from_logits(
                 self.pf_scratch["logits"],
                 params,
@@ -4738,6 +4744,20 @@ impl Gemma4Engine {
                 } => (first_tok, h_addr, ttft_ms, prefill_tok_s),
             };
 
+        // penalties, logit_bias, a grammar: the host picks every token from the row it reads
+        // back, with the request's ledger, at K=0 (no drafter, no enqueue-ahead, no on-card
+        // sampler)
+        let mut reader = params.host_picked().then(|| {
+            crate::engine::host_pick::Picker::begin(params, prompt_ids.len())
+        });
+        let first_tok = match reader.as_mut() {
+            Some(r) => {
+                let pos = (prompt_ids.len() - 1) as u32;
+                let mut row = self.read_logits_row(self.pf_scratch["logits"], pos)?;
+                r.pick(params, &mut row, u64::from(pos))?
+            }
+            None => first_tok,
+        };
         // teacher forcing: the forced token replaces the engine's (greedy only:
         // `teacher_force::check_forced_tokens`)
         let mut forcing = crate::engine::teacher_force::Forcing::default();
@@ -4757,7 +4777,7 @@ impl Gemma4Engine {
         // ---- DECODE, speculative: an engine loaded with a drafter ----
         if crate::verified::spec_request_runs_drafter(
             self.specrt.is_some() && self.spec_on,
-            params.non_speculative,
+            params.non_speculative || reader.is_some(),
         ) && crate::circuit_breaker::fast_paths_kept()
             // (a circuit breaker with nudges keeps its requests in the plain loop, and teacher
             // forcing its requests too: the forced token replaces the engine's after every step)
@@ -4839,8 +4859,9 @@ impl Gemma4Engine {
         // ---- DECODE, enqueue-ahead: greedy or on-card sampled steps the card picks itself,
         // with no host turn between steps (`verified/step_ahead.bend`, the Qwen loop's laws) ----
         let sampled = params.temperature > 0.0;
-        let sampled_card = sampled && self.samp_ready;
+        let sampled_card = sampled && self.samp_ready && reader.is_none();
         let ahead = self.calib.is_none()
+            && reader.is_none()
             // (a circuit breaker with nudges keeps its requests in the plain loop)
             && crate::circuit_breaker::fast_paths_kept()
             && !stopped_by_eos
@@ -4964,7 +4985,11 @@ impl Gemma4Engine {
             // after a circuit breaker's nudge the host samples the row, hotter (not with the
             // on-card sampler, whose parameters are on the card)
             let nudges = self.breaker.as_ref().map_or(0, |b| b.nudges());
-            let next_tok = if nudges > 0 && !sampled_card {
+            let next_tok = if let Some(r) = reader.as_mut() {
+                // (the request's own pick, before a circuit breaker's nudge)
+                let mut row = self.read_logits_row(step_logits, cursor_val as u32)?;
+                r.pick(params, &mut row, cursor_val)?
+            } else if nudges > 0 && !sampled_card {
                 let mut p = params.clone();
                 p.temperature = crate::circuit_breaker::nudged(p.temperature, p.penalties.repetition, nudges).0;
                 self.sample_from_logits(step_logits, &p, cursor_val as u32)?
