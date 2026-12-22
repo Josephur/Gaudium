@@ -1355,45 +1355,6 @@ static std::string case_attn_vpair(Glue& g) {
     return "";
 }
 
-// An independent partial sort checks both the retained candidates and the
-// maximum omitted value. Work in integer keys to preserve both signs of zero.
-static std::string case_direct_shortlist(Glue& g) {
-    constexpr unsigned V=248320, CH=24, K=64, T=4;
-    Buf x(DATA_BF16,{V,T}), pk(DATA_I32,{K,CH,T}), pi(DATA_I32,{K,CH,T}), pm(DATA_I32,{K,CH,T}), y(DATA_I32,{K,3,T});
-    std::mt19937 rng(91);
-    for(unsigned i=0;i<V;i++) {
-        x.bf16()[i]=f32_to_bf16(float(int(rng()%10000)-5000) * 0.003f);
-        x.bf16()[V+i]=0x8000; // many equal values
-        x.bf16()[2*V+i]=0x8001;
-        x.bf16()[3*V+i]=0xbf80;
-    }
-    x.bf16()[2*V-3]=0; // +0 before all -0
-    for(unsigned j=0;j<96;j++) x.bf16()[2*V+j*64]=static_cast<uint16_t>(j);
-    for(unsigned j=0;j<65;j++) x.bf16()[4*V-1-j]=static_cast<uint16_t>(0x4000+j);
-    x.bf16()[3*V+73]=0x7fc0;
-    auto err=simulate(g,"direct_shortlist1",{&x},{&pk,&pi,&pm},{CH,V/128},nullptr,false,CH*T);
-    if(!err.empty()) return err;
-    auto cycles=g_cycles;
-    err=simulate(g,"direct_shortlist2",{&pk,&pi,&pm},{&y},{CH},nullptr,false,T);
-    if(!err.empty()) return err;
-    for(unsigned t=0;t<T;t++) {
-        auto* bits=x.bf16()+t*V;
-        auto key=[&](unsigned a){return (bits[a]&0x8000)?(0xffff^bits[a]):(0x8000|bits[a]);};
-        std::vector<unsigned> ids;
-        for(unsigned i=0;i<V;i++) if((bits[i]&0x7f80)!=0x7f80)ids.push_back(i);
-        std::partial_sort(ids.begin(),ids.begin()+65,ids.end(),[&](unsigned a,unsigned b){
-            return key(a)==key(b)?a<b:key(a)>key(b);
-        });
-        auto* row=reinterpret_cast<uint32_t*>(y.bytes.data())+t*3*K;
-        for(unsigned j=0;j<K;j++) {
-            if(row[j]!=ids[j]||row[K+j]!=bits[ids[j]])return "row "+std::to_string(t)+" rank "+std::to_string(j)+" got "+std::to_string(row[j])+"/"+std::to_string(row[K+j])+" expected "+std::to_string(ids[j])+"/"+std::to_string(bits[ids[j]]);
-        }
-        uint32_t meta[K]={bits[ids[K]],uint32_t(key(ids[K])),uint32_t(ids.size()!=V),K,uint32_t(key(ids[0]))};
-        for(unsigned j=0;j<K;j++) if(row[2*K+j]!=meta[j]) return "metadata mismatch, row "+std::to_string(t)+" lane "+std::to_string(j)+" got "+std::to_string(row[2*K+j])+" expected "+std::to_string(meta[j]);
-    }
-    std::fprintf(stderr,"shortlist cycles %lu + %lu\n", (unsigned long)cycles, (unsigned long)g_cycles);
-    return {};
-}
 static std::string case_direct_silu(Glue& g) {
     Buf x(DATA_BF16, {65536, 1}), y(DATA_BF16, {65536, 1});
     for (unsigned i = 0; i < x.count(); ++i) x.bf16()[i] = static_cast<uint16_t>(i);
@@ -1746,7 +1707,6 @@ static std::string case_mg_sigmoid(Glue& g) {
 }
 
 static const Case CASES[] = {
-    {"direct_shortlist", case_direct_shortlist},
     {"direct_gdn_commit", case_direct_gdn_commit},
     {"direct_silu", case_direct_silu},
     {"direct_z", case_direct_z},

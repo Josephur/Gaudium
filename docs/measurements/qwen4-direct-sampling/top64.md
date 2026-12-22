@@ -2,6 +2,10 @@
 
 These results describe a separate worker experiment. The integrated 0.0.3 worker uses its original full-row protocol.
 
+No decode path ever used this readout, and its code (`engine/qwen4/direct/shortlist.rs`, the
+`direct_shortlist` TPC kernels and their simulator case) was removed afterwards (#459). Integrating
+it means restoring those files from the history and measuring the integrated worker on the card.
+
 Qwen4-35B-A3B Direct reads 496,640 bytes for one BF16 vocabulary row.
 The two-stage TPC path reads 768 bytes for the 64 candidates and their
 metadata. The worker then sends at most 396 bytes of candidate data

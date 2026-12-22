@@ -17,7 +17,6 @@ mod point;
 pub(super) mod prefix;
 mod resident;
 mod sequence;
-pub(crate) mod shortlist;
 mod v5;
 mod weights;
 mod wide_prompt;
