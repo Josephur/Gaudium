@@ -4,7 +4,7 @@
 import { html, cx } from './h.js';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { methodInfo, familyAt, familyName, fmt1, fmt2, fmtInt, fmtMs, fmtPct, fmtGBs, reuseSource, waterfallSummary, noStepRecord } from '../lib/stats.js';
-import { queueLine, busyInfo } from '../lib/card.js';
+import { queueLine, busyInfo, telemetryLine } from '../lib/card.js';
 import { placementOf, isSpeculative, mtpHeadLabel } from '../lib/model.js';
 
 const HBM_SPEC = 2450, HBM_BEST = 2240;   // GB/s: Gaudi 2 HBM2E spec (tier B) and the best measured on this card (docs/profiling.md)
@@ -173,7 +173,8 @@ export function WaterfallPanel({ wf, compact = false }) {
 // tool: an optional control at the end of the head (the dock's collapse toggle). cover: optional content laid over the body
 // (the wait for the card or the prefill) while the box keeps its size: the numbers sit under it until the first token.
 // desc: the model description (lib/model.js modelDesc), sec: this request's sections (requestSections); both optional.
-export function Readout({ mode, st, info, switchStep, rec, steps, sampling, note, precision, phase, themeKey, mock, tool, cover, desc, sec, wf }) {
+export function Readout({ mode, st, info, switchStep, rec, steps, sampling, note, precision, phase, themeKey, mock, tool, cover, desc, sec, wf, telemetry }) {
+  const tl = mode === 'live' ? telemetryLine(telemetry) : null;
   const spec = isSpeculative(info, st, sec);
   const hostRows = sec && sec.moe && sec.moe.hostWork ? sec.moe.hostRowsPerStep : null;
   const prof = rec && rec.profile;
@@ -224,6 +225,7 @@ export function Readout({ mode, st, info, switchStep, rec, steps, sampling, note
       ${st.waitMs > 800 ? html`<span title="Time the request waited for the card before the engine took it">waited ${fmtMs(st.waitMs)} for the card</span>` : null}
       <span><b>${fmtInt(st.launches)}</b> launches${st.msPerStep ? ` · ${fmt1(st.msPerStep)} ms each` : ''}</span>
       ${st.vision ? html`<span title=${visionTitle(st.vision)}>${visionText(st.vision)}</span>` : st.vitMs ? html`<span>vision tower ${fmtMs(st.vitMs)}</span>` : null}
+      ${tl ? html`<span class="ro-card" title=${tl.title}>${tl.text}</span>` : null}
       ${prof && prof.split_basis && mode === 'past' ? html`<span title=${prof.split_basis}>split: modelled from HBM bytes</span>` : null}
     </div>
     ${cover ? html`<div class="ro-cover">${cover}</div>` : null}

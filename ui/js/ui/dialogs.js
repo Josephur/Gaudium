@@ -5,7 +5,7 @@ import { Icon } from './icons.js';
 import { methodInfo, greedyOnly, fmtInt, fmt1, fmtGBs } from '../lib/stats.js';
 import { methodPickLabel } from '../lib/methods.js';
 import { placementOf, drafterNames } from '../lib/model.js';
-import { busyInfo } from '../lib/card.js';
+import { busyInfo, telemetryLine } from '../lib/card.js';
 import { WaterfallPanel } from './readout.js';
 import { ModelSetup } from './setup.js';
 import { uid } from '../lib/tree.js';
@@ -171,7 +171,7 @@ function visionLine(props) {
   return parts.join(' · ');
 }
 
-export function CardDialog({ engine, hello, live, waterfall, onClose, onAction, onEngine, now, engineAt, desc, props }) {
+export function CardDialog({ engine, telemetry, hello, live, waterfall, onClose, onAction, onEngine, now, engineAt, desc, props }) {
   const guard = useRef({});
   const confirm = useRef(null);
   const dismiss = () => {
@@ -187,6 +187,7 @@ export function CardDialog({ engine, hello, live, waterfall, onClose, onAction, 
   const st = e.state || 'unknown';
   const elapsed = (e.state_for_s || 0) + Math.max(0, (now - (engineAt || now)) / 1000);
   const bi = busyInfo(engine, engineAt, now);
+  const tl = telemetryLine(telemetry);
   const label = bi && st === 'ready' ? `${bi.headline}: ${bi.recipe}` : ({ ready: 'Ready', parked: 'Parked: the card is free for other jobs', queued: 'Waiting for the card', loading: 'Warming up the card', stopping: 'Stopping', failed: 'Failed' }[st] || st);
   const cls = bi && st === 'ready' ? 'warn' : st === 'ready' ? 'ok' : st === 'failed' ? 'bad' : 'warn';
   return html`<${Dialog} title="Engine & Model" onClose=${dismiss}>
@@ -208,6 +209,7 @@ export function CardDialog({ engine, hello, live, waterfall, onClose, onAction, 
     <div class="card-sec"><h3>Card</h3><dl class="kv">
       <dt>state</dt><dd>${st} for ${fmtInt(elapsed)} s${e.detail ? ` · ${e.detail}` : ''}</dd>
       ${bi ? html`<dt>${bi.kind === 'compile' ? 'compiling' : 'host work'}</dt><dd>${bi.recipe} · ${fmtInt(bi.elapsed)} s${bi.kind === 'compile' ? ' (cached on disk once done)' : ''}</dd>` : null}
+      ${tl ? html`<dt>readings</dt><dd title=${tl.title}>${tl.text}</dd>` : null}
       <dt>holder</dt><dd>${e.holder || 'nobody'}${e.owner && e.holder === e.owner ? ' (this server)' : ''}</dd>
       <dt>queue</dt><dd>${e.waiting_jobs != null ? `${e.waiting_jobs} other job(s) waiting` : '–'}</dd>
       <dt>warm-up</dt><dd>${e.last_warmup_s != null ? `${fmt1(e.last_warmup_s)} s, card taken to ready (last start)` : `about ${Math.round(e.expected_ready_s || 36)} s`}</dd>

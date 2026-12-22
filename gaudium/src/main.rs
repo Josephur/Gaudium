@@ -665,6 +665,14 @@ fn print_usage() {
          \x20                       --card-fair-pause seconds is enough to yield (default 600; 0 =\n\
          \x20                       off)\n\
          \x20 --card-fair-pause <secs> See --card-fair-wait (default 10)\n\
+         \x20 --card-telemetry <src> Card power, temperature and utilization in the readout,\n\
+         \x20                       sampled every 2 s off the request path (default off). src:\n\
+         \x20                       hlml or hlml:<library> (the vendor management library,\n\
+         \x20                       loaded at run time; its utilization is derived from power\n\
+         \x20                       and can exceed 100%), or mW:<path> / uW:<path> (a power\n\
+         \x20                       sensor file, power only). A failing source shows why in\n\
+         \x20                       the readout and is tried again\n\
+         \x20 --card-telemetry-device <n> The management library's device index (default 0)\n\
          \x20 --idle-release <secs> With --card-queue: give the card back after this many idle\n\
          \x20                       seconds when nobody waits (default 1800; 0 = keep it). hold\n\
          \x20                       (POST /gaudium/engine) beats every idle rule\n\
@@ -4865,6 +4873,8 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
     let mut idle_release = gaudium::server::CardQueueConfig::DEFAULT_RELEASE_S;
     let mut card_fair_wait = gaudium::server::CardQueueConfig::DEFAULT_FAIR_WAIT_S;
     let mut card_fair_pause = gaudium::server::CardQueueConfig::DEFAULT_FAIR_PAUSE_S;
+    let mut card_telemetry: Option<String> = None;
+    let mut card_telemetry_device: Option<u32> = None;
     // the card-queue settings file: flag, then env, then `queue.conf` in the card-lock state directory
     let mut queue_config: Option<PathBuf> = env::var_os("GAUDIUM_QUEUE_CONFIG")
         .filter(|s| !s.is_empty())
@@ -5386,6 +5396,13 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
                     "--card-fair-wait" => card_fair_wait = v,
                     _ => card_fair_pause = v,
                 }
+            }
+            "--card-telemetry" => card_telemetry = Some(next_val(&mut i, "--card-telemetry")?),
+            "--card-telemetry-device" => {
+                let s = next_val(&mut i, "--card-telemetry-device")?;
+                card_telemetry_device = Some(
+                    s.parse().map_err(|_| format!("invalid --card-telemetry-device '{s}'"))?,
+                );
             }
             "--prefix-cache" => {
                 let s = next_val(&mut i, "--prefix-cache")?;
@@ -5910,6 +5927,13 @@ fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
         (q3_h6.is_some(), q3_nic.is_some()),
         (mg_h6.is_some(), mg_nic.is_some()),
     ])?;
+    match (card_telemetry, card_telemetry_device) {
+        (Some(v), dev) => gaudium::server::telemetry::configure(
+            gaudium::server::telemetry::SourceSpec::parse(&v, dev.unwrap_or(0))?,
+        ),
+        (None, Some(_)) => return Err("--card-telemetry-device needs --card-telemetry".into()),
+        (None, None) => {}
+    }
     // The standalone DFusion spelling selects the same isolated owner and
     // request protocol as an explicitly routed alias, even without NIC taps.
     if cfg.dfusion.is_some() && cfg.models.len() == 1

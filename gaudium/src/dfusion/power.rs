@@ -1,4 +1,5 @@
-//! Optional, read-only power admission for background generation. The units
+//! Optional, read-only power admission for background generation (and the card readout's
+//! power sensor, `server/telemetry.rs`). The units
 //! are explicit because a firmware counter and a generic hwmon attribute can
 //! use different scales. DFusion never changes the accelerator's power limit.
 use std::{fs, io::Read, path::PathBuf, time::Duration};
@@ -12,14 +13,14 @@ impl Sensor {
     pub fn parse(s: &str) -> Result<Self, String> {
         let (unit, path) = s
             .split_once(':')
-            .ok_or("DFusion requires a power sensor as mW:PATH or uW:PATH")?;
+            .ok_or("a power sensor is given as mW:PATH or uW:PATH")?;
         let scale = match unit {
             "mW" => 1e-3,
             "uW" => 1e-6,
-            _ => return Err("DFusion sensor units must be mW or uW".into()),
+            _ => return Err("power sensor units must be mW or uW".into()),
         };
         if path.is_empty() {
-            return Err("missing DFusion sensor path".into());
+            return Err("missing power sensor path".into());
         }
         Ok(Self {
             scale,
@@ -27,7 +28,7 @@ impl Sensor {
         })
     }
     pub fn watts(&self) -> Result<f64, String> {
-        const BAD: &str = "DFusion cannot read the configured power sensor";
+        const BAD: &str = "cannot read the configured power sensor";
         if !fs::metadata(&self.path).is_ok_and(|m| m.is_file()) {
             return Err(BAD.into());
         }
