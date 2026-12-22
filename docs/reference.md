@@ -1751,9 +1751,11 @@ Generate options:
                         into the recipe cache, print the exact HBM plan and exit,
                         WITHOUT opening the card (runs beside a process that owns it).
                         Gemma 4: also the decode steps of every context bucket, the
-                        full-tile prefill of every chunk count, and what the given
-                        prompts and images launch (their last tiles, image tiles and
-                        image sizes); it plans the widest prefill tile
+                        text prefill tiles of every ladder width (a prompt's last tile
+                        is padded to 8, 16, 32, ... rows) at every chunk count, and
+                        what the given prompts and images launch (a last tile near the
+                        context's end runs unpadded; image tiles and image sizes); it
+                        plans the widest prefill tile
   --build-cache-chunks <csv>  With --build-cache on a single-stream mixture-of-experts
                         --generate load with --spec: compile the speculative step
                         recipes of exactly these KV chunk counts (ceil(position /

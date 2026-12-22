@@ -1756,9 +1756,11 @@ fn print_usage() {
          \x20                       into the recipe cache, print the exact HBM plan and exit,\n\
          \x20                       WITHOUT opening the card (runs beside a process that owns it).\n\
          \x20                       Gemma 4: also the decode steps of every context bucket, the\n\
-         \x20                       full-tile prefill of every chunk count, and what the given\n\
-         \x20                       prompts and images launch (their last tiles, image tiles and\n\
-         \x20                       image sizes); it plans the widest prefill tile\n\
+         \x20                       text prefill tiles of every ladder width (a prompt's last tile\n\
+         \x20                       is padded to 8, 16, 32, ... rows) at every chunk count, and\n\
+         \x20                       what the given prompts and images launch (a last tile near the\n\
+         \x20                       context's end runs unpadded; image tiles and image sizes); it\n\
+         \x20                       plans the widest prefill tile\n\
          \x20 --build-cache-chunks <csv>  With --build-cache on a single-stream mixture-of-experts\n\
          \x20                       --generate load with --spec: compile the speculative step\n\
          \x20                       recipes of exactly these KV chunk counts (ceil(position /\n\

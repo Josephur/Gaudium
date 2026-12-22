@@ -108,6 +108,8 @@ pub(crate) enum G4PrefillOut {
 pub(super) struct G4Prefill {
     pos: usize,
     last_tile: u64,
+    /// The prompt rows that tile took (a padded last tile is wider: `units::text_tile_at`).
+    last_rows: u64,
     /// The media path's output rows (it runs the whole prompt).
     last_out: Option<u64>,
     recipe_ms: f64,
@@ -4565,6 +4567,7 @@ impl Gemma4Engine {
         G4Prefill {
             pos: 0,
             last_tile: 0,
+            last_rows: 0,
             last_out: None,
             recipe_ms: 0.0,
             t_prefill,
@@ -4604,6 +4607,7 @@ impl Gemma4Engine {
         match self.prefill_vis(prompt_ids, is_cancelled)? {
             Some((t, out, ms)) => {
                 st.last_tile = t;
+                st.last_rows = t;
                 st.last_out = Some(out);
                 st.recipe_ms += ms;
                 st.pos = prompt_ids.len();
@@ -4622,12 +4626,22 @@ impl Gemma4Engine {
             return Err("internal: gemma4 prefill tile past the prompt".into());
         }
         let n_layers = self.dims.n_layers;
-        let t = units::tile_rows((prompt_ids.len() - pos) as u64, self.prefill_tile);
+        // the last tile runs at a ladder width (its padded rows past the prompt's end are never
+        // read: `units::text_tile_at`), except under calibration, whose statistics take every row
+        // of a tile
+        let (rows, t) = units::text_tile_at(
+            pos as u64,
+            (prompt_ids.len() - pos) as u64,
+            self.prefill_tile,
+            self.max_ctx,
+            self.calib.is_none(),
+        );
         let end_pos = pos as u64 + t;
         let nch = recipes::tile_chunks(end_pos, self.max_chunks);
         st.last_tile = t;
+        st.last_rows = rows;
         // steering: one tile holds the row the rule is run on (the last, or the one before it)
-        self.steer_tile(pos as u64, t);
+        self.steer_tile(pos as u64, rows);
 
         let t_rec = Instant::now();
         self.ensure_pf(recipes::embed_recipe(false, t))?;
@@ -4637,7 +4651,11 @@ impl Gemma4Engine {
         st.recipe_ms += t_rec.elapsed().as_secs_f64() * 1000.0;
 
         let tile_bytes = (t as usize) * 4;
-        for (k, &id) in prompt_ids[pos..pos + t as usize].iter().enumerate() {
+        let ids = &prompt_ids[pos..pos + rows as usize];
+        // (padded rows repeat the prompt's last id)
+        let pad = ids[ids.len() - 1];
+        for k in 0..t as usize {
+            let id = ids.get(k).copied().unwrap_or(pad);
             self.stage_io.as_mut_slice()[k * 4..k * 4 + 4].copy_from_slice(&id.to_le_bytes());
         }
         self.dev
@@ -4687,7 +4705,7 @@ impl Gemma4Engine {
         }
         spec::prefill_tile_hook(self, pos as u64, t)?;
         self.sync_compute("prefill tile")?;
-        st.pos += t as usize;
+        st.pos += rows as usize;
         ins_rt::prefill_rows(self, st.pos as u64);
         let (d, lmax) = (&self.dims, self.max_ctx);
         self.live.prefill_tile(
@@ -4730,7 +4748,8 @@ impl Gemma4Engine {
             r.launch_checked(&self.dev, &bind)
                 .map_err(|e| format!("launch final norm T={last_tile}: {e}"))?;
         }
-        let h_addr = self.pf_hfin + (last_tile - 1) * hid * 2;
+        // the head reads the prompt's last row, not a padded one
+        let h_addr = self.pf_hfin + (st.last_rows - 1) * hid * 2;
         // (a host-picked request reads its row back and picks on the host: `run_generate_inner`)
         let sampled_card = params.temperature > 0.0 && self.samp_ready && !params.host_picked();
         if sampled_card {

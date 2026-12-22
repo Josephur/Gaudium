@@ -21,6 +21,17 @@ pub(crate) enum Starts {
     Any { cap: u64 },
 }
 
+/// The width a prefill tile of `rows` prompt rows runs at: the next width of the ladder (8, 16,
+/// 32, ... up to `tile`), so a prompt's last tile runs a recipe prepared ahead and never compiles
+/// one inside the request; `rows` itself when the padded rows would not fit the `room` left in
+/// the context. The padded rows are computed and written past the prompt's end, where the
+/// family's decode writes each row before any read of it.
+// TODO(rusty-bends-overhaul): rows <= width <= max(rows, tile), width <= room or width == rows,
+// and a width that fits is a ladder width (padded_width(width, tile, u64::MAX) == width).
+pub(crate) fn padded_width(rows: u64, tile: u64, room: u64) -> u64 {
+    crate::verified::ik_tile_rows(rows, tile, room)
+}
+
 /// The keys a prefill of `len` rows from row `start` asks for, tile by tile (`step(pos, left)`
 /// = rows the tile takes, its key).
 pub(crate) fn walk<K>(start: u64, len: u64, step: &impl Fn(u64, u64) -> (u64, K)) -> Vec<K> {

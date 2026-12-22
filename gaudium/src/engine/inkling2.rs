@@ -68,7 +68,7 @@ use crate::engine::graph_shared::{self, mib, select_exact_bindings};
 pub use crate::engine::graph_shared::{greedy_step_ahead_allowed, step_ahead_allowed_for, step_bucket};
 use crate::verified::{
     align_up, ik_bias_off, ik_bias_width, ik_gate_off, ik_heads_width, ik_kx_width, ik_qx_width,
-    ik_rel_off, ik_tile_last_row, ik_tile_rows, ik_tile_take, HbmCat,
+    ik_rel_off, ik_tile_last_row, ik_tile_take, HbmCat,
 };
 
 #[path = "inkling2_packer.rs"]
@@ -526,7 +526,7 @@ impl IkKind {
 /// `left.min(tile)`.
 fn ik_tile_at(pos: u64, left: u64, tile: u64, max_ctx: u64, max_chunks: u64) -> (u64, u64, u64) {
     let tv = ik_tile_take(left, tile);
-    let t = ik_tile_rows(tv, tile, max_ctx.saturating_sub(pos));
+    let t = crate::engine::prefill_shapes::padded_width(tv, tile, max_ctx.saturating_sub(pos));
     (tv, t, step_bucket((pos + t).div_ceil(IK_CHUNK), max_chunks))
 }
 
@@ -549,7 +549,7 @@ fn ik_prefill_keys(max_ctx: u64, tile: u64, max_chunks: u64) -> std::collections
 // TODO(rusty-bends-overhaul): every tile `ik_tile_at` returns with room for its padding has a
 // padded width.
 fn ik_padded_width(t: u64, tile: u64) -> bool {
-    ik_tile_rows(t, tile, u64::MAX) == t
+    crate::engine::prefill_shapes::padded_width(t, tile, u64::MAX) == t
 }
 
 // ============================================================================
