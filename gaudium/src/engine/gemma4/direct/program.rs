@@ -10,13 +10,12 @@
 //! [`Prog`] records what each operation reads and writes and gives every operation an edge
 //! from each earlier one it must follow: the producer it reads, and the readers and writer of
 //! bytes it overwrites (the matrix engine's dependency inference adds no edges for a rewrite).
-use super::kernels::{rows, Front, Kernels};
+use super::kernels::{rows, Bind, Front, Kernels};
 use super::plan::{Acts, Layout, CHUNK, TILE};
 use crate::engine::direct_dense::{bf16_nk, f32_rows};
 use g2cf_exec::{
     arena::Span,
-    packets::dag::{Node, Operation},
-    runtime::dag::DagBinder,
+    packets::dag::{Dag, Node, Operation},
     tpc::Element::Bf16,
 };
 use g2cf_mme_desc::BLayout;
@@ -75,9 +74,13 @@ impl Prog {
 
     /// The program's nodes with the matrix engine's inferred edges added. `reuse` lists every
     /// span the program writes more than once.
-    pub(crate) fn finish(self, b: &DagBinder<'_>, reuse: &[Span], what: &str) -> Result<Vec<Node>> {
-        let nodes = crate::engine::direct_trace::edges(b, self.nodes, reuse, &self.marks, what)?;
-        Ok(crate::engine::direct_trace::thin(nodes, crate::engine::direct_trace::skip()?))
+    pub(crate) fn finish(self, b: Bind<'_, '_>, reuse: &[Span], what: &str) -> Result<Vec<Node>> {
+        use crate::engine::direct_trace::{edges, edges_by, skip, thin};
+        let nodes = match b {
+            Bind::Card(b) => edges(b, self.nodes, reuse, &self.marks, what)?,
+            Bind::Host(data) => edges_by(|n| Dag::with_tiled_reuse(n, data, reuse).map_err(|e| e.to_string()), self.nodes, &self.marks, what)?,
+        };
+        Ok(thin(nodes, skip()?))
     }
 }
 
@@ -111,7 +114,7 @@ impl Emit<'_> {
     }
 
     /// `y = rmsnorm(x) w` over the hidden channels of `n` rows of padded buffers.
-    fn norm(&self, p: &mut Prog, b: &DagBinder<'_>, x: Span, w: Span, y: Span, n: u32) -> Result<()> {
+    fn norm(&self, p: &mut Prog, b: Bind<'_, '_>, x: Span, w: Span, y: Span, n: u32) -> Result<()> {
         let (x, y) = (self.hidden(x, n)?, self.hidden(y, n)?);
         let op = self.k.norm(b, x, w, y, self.hid(), n, self.hp())?;
         p.push(op, &[x, w], &[y]);
@@ -119,7 +122,7 @@ impl Emit<'_> {
     }
 
     /// `c = a W^T` over `n` rows: `a [n][w.k]`, `c [n][w.n]`.
-    fn project(&self, p: &mut Prog, _b: &DagBinder<'_>, a: Span, w: super::plan::Mat, c: Span, n: u32) -> Result<()> {
+    fn project(&self, p: &mut Prog, _b: Bind<'_, '_>, a: Span, w: super::plan::Mat, c: Span, n: u32) -> Result<()> {
         let a = lead(a, u64::from(n) * u64::from(w.k) * 2)?;
         let c = lead(c, u64::from(n) * u64::from(w.n) * 2)?;
         let g = bf16_nk(n, w.k, w.n, [a, w.span, c]).map_err(|e| format!("projection {n}x{}x{}: {e}", w.k, w.n))?;
@@ -127,7 +130,7 @@ impl Emit<'_> {
         Ok(())
     }
 
-    fn add(&self, p: &mut Prog, b: &DagBinder<'_>, x: Span, y: Span, sum: Span, n: u32) -> Result<()> {
+    fn add(&self, p: &mut Prog, b: Bind<'_, '_>, x: Span, y: Span, sum: Span, n: u32) -> Result<()> {
         let (x, y, sum) = (self.hidden(x, n)?, self.hidden(y, n)?, self.hidden(sum, n)?);
         let op = self.k.add(b, x, y, sum, n * self.hp())?;
         p.push(op, &[x, y], &[sum]);
@@ -135,7 +138,7 @@ impl Emit<'_> {
     }
 
     /// The pass input: `x[0] = embed[id] * sqrt(hid)` for `n` rows.
-    pub(crate) fn embed(&self, p: &mut Prog, b: &DagBinder<'_>, n: u32) -> Result<()> {
+    pub(crate) fn embed(&self, p: &mut Prog, b: Bind<'_, '_>, n: u32) -> Result<()> {
         p.mark("embed");
         let l = self.l;
         let ids = lead(l.ids, u64::from(n) * 4)?;
@@ -149,7 +152,7 @@ impl Emit<'_> {
 
     /// Norm, projections and the attention front end of `layer` over `n` rows: the query block,
     /// and the layer's keys and values written into its ring or cache.
-    pub(crate) fn pre(&self, p: &mut Prog, b: &DagBinder<'_>, layer: usize, a: &Acts, n: u32) -> Result<()> {
+    pub(crate) fn pre(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, a: &Acts, n: u32) -> Result<()> {
         p.mark(format!("layer {layer} front"));
         let (l, d) = (self.l, &self.l.d);
         let w = &l.layers[layer];
@@ -207,7 +210,7 @@ impl Emit<'_> {
     }
 
     /// The attention core of a sliding layer over its ring, combined into `a.ring.ao`.
-    pub(crate) fn ring(&self, p: &mut Prog, b: &DagBinder<'_>, layer: usize, a: &Acts, n: u32) -> Result<()> {
+    pub(crate) fn ring(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, a: &Acts, n: u32) -> Result<()> {
         p.mark(format!("layer {layer} ring"));
         let (l, d) = (self.l, &self.l.d);
         let kv = l.kv[layer].ok_or("a sliding layer without a ring")?;
@@ -239,7 +242,7 @@ impl Emit<'_> {
 
     /// One chunk of a global layer's attention: scores, weights and the chunk's partial
     /// output and statistics.
-    pub(crate) fn chunk(&self, p: &mut Prog, b: &DagBinder<'_>, layer: usize, n: u32, c: u32) -> Result<()> {
+    pub(crate) fn chunk(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, n: u32, c: u32) -> Result<()> {
         p.mark(format!("layer {layer} chunk {c}"));
         let (l, d) = (self.l, &self.l.d);
         let kv = l.kv[layer].ok_or("a global layer without a cache")?;
@@ -270,7 +273,7 @@ impl Emit<'_> {
     }
 
     /// The merge of the first `nch` chunks of a global layer's attention into `glob.ao`.
-    pub(crate) fn merge(&self, p: &mut Prog, b: &DagBinder<'_>, n: u32, nch: u32) -> Result<()> {
+    pub(crate) fn merge(&self, p: &mut Prog, b: Bind<'_, '_>, n: u32, nch: u32) -> Result<()> {
         p.mark(format!("merge {nch}"));
         let d = &self.l.d;
         let (nkv, dh) = d.heads(true);
@@ -288,7 +291,7 @@ impl Emit<'_> {
 
     /// The rest of `layer` after its attention core (`ring.ao` or `glob.ao`): output
     /// projection and its residual, the MLP and its residual, the layer scalar into `x[0]`.
-    pub(crate) fn post(&self, p: &mut Prog, b: &DagBinder<'_>, layer: usize, a: &Acts, n: u32) -> Result<()> {
+    pub(crate) fn post(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, a: &Acts, n: u32) -> Result<()> {
         p.mark(format!("layer {layer} post"));
         let (l, d) = (self.l, &self.l.d);
         let w = &l.layers[layer];
@@ -324,17 +327,23 @@ impl Emit<'_> {
         Ok(())
     }
 
-    /// The readout of row `sel` of `x[0]`: final norm, tied projection, soft cap, and the
-    /// greedy token into `ids[0]`.
-    pub(crate) fn readout(&self, p: &mut Prog, b: &DagBinder<'_>) -> Result<()> {
+    /// The readout of the pass's last row of `x[0]`: final norm, tied projection, soft cap, and
+    /// the greedy token into `ids[0]`. A step's one row is read in place; a tile's row `sel` is
+    /// gathered first (in a program of its own, so no earlier write in it covers part of `x[0]`).
+    pub(crate) fn readout(&self, p: &mut Prog, b: Bind<'_, '_>, n: u32) -> Result<()> {
         p.mark("readout");
         let l = self.l;
-        let x0 = self.hidden(l.x[0], TILE)?;
-        let sel = lead(l.sel, 4)?;
-        let last = self.hidden(l.last, 1)?;
-        let op = self.k.embed(b, x0, sel, last, self.hp(), TILE, 1)?;
-        p.push(op, &[x0, sel], &[last]);
-        self.norm(p, b, l.last, l.w_final, l.fin, 1)?;
+        let row = if n == 1 {
+            l.x[0]
+        } else {
+            let x0 = self.hidden(l.x[0], TILE)?;
+            let sel = lead(l.sel, 4)?;
+            let last = self.hidden(l.last, 1)?;
+            let op = self.k.embed(b, x0, sel, last, self.hp(), TILE, 1)?;
+            p.push(op, &[x0, sel], &[last]);
+            l.last
+        };
+        self.norm(p, b, row, l.w_final, l.fin, 1)?;
         let vocab = l.embed.n;
         self.project(p, b, l.fin, l.embed, l.logits, 1)?;
         let (lg, cp) = (lead(l.logits, u64::from(vocab) * 2)?, lead(l.capped, u64::from(vocab) * 2)?);

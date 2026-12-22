@@ -236,10 +236,10 @@ pub fn check(cfg: &EngineConfig, h6: &Path, prompt: &[i32], max_new: u64) -> Rep
     ran.and(closed)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run(res: &mut Resident, owner: &Owner, cfg: &EngineConfig, spec: &ModelSpec, d: &G4Dims, ids: &[u32], rows: usize, [sl, gl]: [usize; 2], prompt: &[i32], max_new: u64, eos: &[i32]) -> Reply<()> {
-    let lease = &owner.lease;
-    let builders: Vec<(String, Builder<'_>)> = vec![
+/// The check's own programs: a tile and a step of sliding layer `sl`, and of global layer `gl`
+/// around the load's chunk and merge programs.
+pub(super) fn probes(sl: usize, gl: usize) -> Vec<(String, Builder<'static>)> {
+    vec![
         (format!("check tile layer {sl}"), Box::new(move |e, p: &mut Prog, b| {
             e.embed(p, b, TILE)?;
             let a = &e.l.tile;
@@ -263,8 +263,13 @@ fn run(res: &mut Resident, owner: &Owner, cfg: &EngineConfig, spec: &ModelSpec, 
             e.pre(p, b, gl, &e.l.step[gl], 1)
         })),
         (format!("check step layer {gl} tail"), Box::new(move |e, p: &mut Prog, b| e.post(p, b, gl, &e.l.step[gl], 1))),
-    ];
-    let progs = res.probes(&cfg.kernels_dir, builders).map_err(|e| e.to_string())?;
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run(res: &mut Resident, owner: &Owner, cfg: &EngineConfig, spec: &ModelSpec, d: &G4Dims, ids: &[u32], rows: usize, [sl, gl]: [usize; 2], prompt: &[i32], max_new: u64, eos: &[i32]) -> Reply<()> {
+    let lease = &owner.lease;
+    let progs = res.probes(&cfg.kernels_dir, probes(sl, gl)).map_err(|e| e.to_string())?;
     let measured = (|| -> Reply<Vec<(usize, Vec<Vec<f32>>, Vec<Vec<f32>>)>> {
         let mut out = Vec::new();
         for (layer, tile_seq, step_seq) in [

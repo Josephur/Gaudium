@@ -3,7 +3,7 @@
 //!
 //! The session belongs to the thread that opened it. Every exit path drains it through
 //! [`Resident::close`].
-use super::kernels::{Kernels, KERNELS};
+use super::kernels::{Bind, Kernels, KERNELS};
 use super::plan::{self, Layout, Mat, CHUNK, STEP_ROWS, TILE};
 use super::program::{segments, Emit, Prog};
 use crate::engine::direct_abi::TableTexts;
@@ -17,7 +17,7 @@ use crate::model_spec::ModelSpec;
 use crate::safetensors::SafetensorsStore;
 use g2cf_exec::{
     arena::Span,
-    runtime::dag::{DagBinder, DagSession, PreparedDag, ResidentBuffer},
+    runtime::dag::{DagSession, PreparedDag, ResidentBuffer},
     tpc::{Coefficients, H6_VERSION},
 };
 use std::path::Path;
@@ -59,26 +59,26 @@ pub(crate) fn plan_for(d: &G4Dims, ctx: u32, card: Option<u64>) -> std::result::
 
 /// A prompt tile's program for one layer: whole, or a global layer's front end and tail around
 /// its chunk programs.
-enum TileProg {
-    Whole(PreparedDag),
-    Global { pre: PreparedDag, post: PreparedDag },
+enum TileProg<P = PreparedDag> {
+    Whole(P),
+    Global { pre: P, post: P },
 }
 
-/// Every program of a load.
-struct Programs {
+/// Every program of a load (`P`: a prepared program, or what the host check made of one).
+struct Programs<P = PreparedDag> {
     /// The step's segments, in order (the last one ends with the readout).
-    step: Vec<PreparedDag>,
+    step: Vec<P>,
     /// `[global layer][chunk]` attention of a step, and the merges by chunk count.
-    step_chunks: Vec<Vec<PreparedDag>>,
-    step_merge: Vec<PreparedDag>,
-    tile: Vec<TileProg>,
-    tile_chunks: Vec<Vec<PreparedDag>>,
-    tile_merge: Vec<PreparedDag>,
-    readout: PreparedDag,
+    step_chunks: Vec<Vec<P>>,
+    step_merge: Vec<P>,
+    tile: Vec<TileProg<P>>,
+    tile_chunks: Vec<Vec<P>>,
+    tile_merge: Vec<P>,
+    readout: P,
 }
 
-impl Programs {
-    fn all(self) -> Vec<PreparedDag> {
+impl<P> Programs<P> {
+    fn all(self) -> Vec<P> {
         let mut v = self.step;
         v.extend(self.step_chunks.into_iter().flatten());
         v.extend(self.step_merge);
@@ -95,26 +95,29 @@ impl Programs {
     }
 }
 
-fn prepare(s: &mut DagSession, e: &Emit<'_>, what: &str, f: impl FnOnce(&mut Prog, &DagBinder<'_>) -> Result<()>) -> Result<PreparedDag> {
+fn prepare(s: &mut DagSession, e: &Emit<'_>, what: &str, f: impl FnOnce(&mut Prog, Bind<'_, '_>) -> Result<()>) -> Result<PreparedDag> {
     let reuse = e.reuse();
     s.prepare_tiled_windows_reusing(&reuse, |b| {
         let mut p = Prog::default();
-        f(&mut p, b)?;
-        p.finish(b, &reuse, what)
+        f(&mut p, Bind::Card(b))?;
+        p.finish(Bind::Card(b), &reuse, what)
     })
     .map_err(|err| format!("prepare {what}: {err}").into())
 }
 
-fn build_programs(s: &mut DagSession, e: &Emit<'_>, live: &LiveReporter) -> Result<Programs> {
+/// Makes one program from what emits its operations.
+type Prep<'a, P> = dyn FnMut(&str, &mut dyn FnMut(&mut Prog, Bind<'_, '_>) -> Result<()>) -> Result<P> + 'a;
+
+fn build_programs<P>(e: &Emit<'_>, phase: &dyn Fn(&str), prep: &mut Prep<'_, P>) -> Result<Programs<P>> {
     let l = e.l;
     let d = &l.d;
     let n = STEP_ROWS;
     let segs = segments(d);
     let last = segs.len() - 1;
-    live.set_phase("loading", "preparing Gemma 4 Direct step programs");
+    phase("preparing Gemma 4 Direct step programs");
     let mut step = Vec::with_capacity(segs.len());
     for (i, sg) in segs.iter().enumerate() {
-        step.push(prepare(s, e, &format!("step segment {i}"), |p, b| {
+        step.push(prep(&format!("step segment {i}"), &mut |p, b| {
             match sg.after {
                 None => e.embed(p, b, n)?,
                 Some(g) => e.post(p, b, g, &l.step[g], n)?,
@@ -129,46 +132,46 @@ fn build_programs(s: &mut DagSession, e: &Emit<'_>, live: &LiveReporter) -> Resu
                 e.pre(p, b, g, &l.step[g], n)?;
             }
             if i == last {
-                e.readout(p, b)?;
+                e.readout(p, b, n)?;
             }
             Ok(())
         })?);
     }
     let globals: Vec<usize> = (0..d.n_layers).filter(|&x| d.is_global(x)).collect();
     let chunks = l.chunks();
-    let attention = |s: &mut DagSession, rows: u32, what: &str| -> Result<(Vec<Vec<PreparedDag>>, Vec<PreparedDag>)> {
+    let attention = |prep: &mut Prep<'_, P>, rows: u32, what: &str| -> Result<(Vec<Vec<P>>, Vec<P>)> {
         let mut per = Vec::with_capacity(globals.len());
         for &g in &globals {
             let mut v = Vec::with_capacity(chunks as usize);
             for c in 0..chunks {
-                v.push(prepare(s, e, &format!("{what} layer {g} chunk {c}"), |p, b| e.chunk(p, b, g, rows, c))?);
+                v.push(prep(&format!("{what} layer {g} chunk {c}"), &mut |p, b| e.chunk(p, b, g, rows, c))?);
             }
             per.push(v);
         }
         let mut merge = Vec::with_capacity(chunks as usize);
         for nch in 1..=chunks {
-            merge.push(prepare(s, e, &format!("{what} merge {nch}"), |p, b| e.merge(p, b, rows, nch))?);
+            merge.push(prep(&format!("{what} merge {nch}"), &mut |p, b| e.merge(p, b, rows, nch))?);
         }
         Ok((per, merge))
     };
-    let (step_chunks, step_merge) = attention(s, n, "step")?;
-    live.set_phase("loading", "preparing Gemma 4 Direct prompt programs");
+    let (step_chunks, step_merge) = attention(prep, n, "step")?;
+    phase("preparing Gemma 4 Direct prompt programs");
     let t = TILE;
     let a = &l.tile;
     let mut tile = Vec::with_capacity(d.n_layers);
     for w in 0..d.n_layers {
         let first = w == 0;
         if d.is_global(w) {
-            let pre = prepare(s, e, &format!("tile layer {w} front"), |p, b| {
+            let pre = prep(&format!("tile layer {w} front"), &mut |p, b| {
                 if first {
                     e.embed(p, b, t)?;
                 }
                 e.pre(p, b, w, a, t)
             })?;
-            let post = prepare(s, e, &format!("tile layer {w} tail"), |p, b| e.post(p, b, w, a, t))?;
+            let post = prep(&format!("tile layer {w} tail"), &mut |p, b| e.post(p, b, w, a, t))?;
             tile.push(TileProg::Global { pre, post });
         } else {
-            tile.push(TileProg::Whole(prepare(s, e, &format!("tile layer {w}"), |p, b| {
+            tile.push(TileProg::Whole(prep(&format!("tile layer {w}"), &mut |p, b| {
                 if first {
                     e.embed(p, b, t)?;
                 }
@@ -178,8 +181,8 @@ fn build_programs(s: &mut DagSession, e: &Emit<'_>, live: &LiveReporter) -> Resu
             })?));
         }
     }
-    let (tile_chunks, tile_merge) = attention(s, t, "tile")?;
-    let readout = prepare(s, e, "readout", |p, b| e.readout(p, b))?;
+    let (tile_chunks, tile_merge) = attention(prep, t, "tile")?;
+    let readout = prep("readout", &mut |p, b| e.readout(p, b, t))?;
     Ok(Programs { step, step_chunks, step_merge, tile, tile_chunks, tile_merge, readout })
 }
 
@@ -321,10 +324,11 @@ impl Resident {
             }
             // Programs first: a layout or binding error surfaces before the weights move.
             let staged = texts.stage(&mut session)?;
-            let kernels = Kernels { table: staged };
+            let kernels = Kernels::card(staged);
             let emit = Emit { k: &kernels, l: &layout, cap: d.softcap };
             let t1 = Instant::now();
-            let progs = build_programs(&mut session, &emit, live)?;
+            let phase = |what: &str| live.set_phase("loading", what);
+            let progs = build_programs(&emit, &phase, &mut |what, f| prepare(&mut session, &emit, what, f))?;
             let fp = session.command_footprint();
             let pages = (fp.command_pages, session.free_command_pages());
             eprintln!(
@@ -472,7 +476,7 @@ impl Resident {
     pub(crate) fn probes(&mut self, kernels_dir: &Path, builders: Vec<(String, Builder<'_>)>) -> Result<Vec<PreparedDag>> {
         let texts = TableTexts::load(&KERNELS, kernels_dir)?;
         let staged = texts.stage(&mut self.session)?;
-        let kernels = Kernels { table: staged };
+        let kernels = Kernels::card(staged);
         let emit = Emit { k: &kernels, l: &self.layout, cap: self.layout.d.softcap };
         let mut out = Vec::with_capacity(builders.len());
         for (what, f) in builders {
@@ -540,8 +544,36 @@ impl Resident {
     }
 }
 
+/// Builds every program of a `ctx`-position load on the host, at a stand-in device address, as a
+/// session would before preparing it: each launch passes its kernel's contract and the SDK's
+/// binding, and each program the SDK's dataflow check. `files` are the table's kernel files, in
+/// table order; `extra` are more programs to build the same way. Returns the operations of all.
+#[cfg(test)]
+pub(crate) fn host_check(d: &G4Dims, ctx: u32, files: &[Vec<u8>], extra: Vec<(String, Builder<'_>)>) -> Result<usize> {
+    const BASE: u64 = 0x1001_6000_0000_0000;
+    let window = g2cf_exec::tpc::KERNEL_BYTES;
+    let arena = Layout::plan(d, ctx)?.total().next_multiple_of(4096);
+    let layout = Layout::build(d, ctx, BASE, arena)?;
+    let data = [g2cf_exec::arena::Arena::hbm(BASE, arena)?.backing()];
+    let text = g2cf_exec::arena::Arena::hbm((BASE + arena).next_multiple_of(window), window)?.backing();
+    let kernels = Kernels::host(files, &data, text)?;
+    let emit = Emit { k: &kernels, l: &layout, cap: d.softcap };
+    let reuse = emit.reuse();
+    let host = |what: &str, f: &mut dyn FnMut(&mut Prog, Bind<'_, '_>) -> Result<()>| -> Result<usize> {
+        let mut p = Prog::default();
+        f(&mut p, Bind::Host(&data))?;
+        Ok(p.finish(Bind::Host(&data), &reuse, what)?.len())
+    };
+    let mut ops: usize = build_programs(&emit, &|_| {}, &mut |what, f| host(what, f))?.all().into_iter().sum();
+    for (what, f) in extra {
+        let mut f = Some(f);
+        ops += host(&what, &mut |p, b| (f.take().ok_or("a check program built twice")?)(&emit, p, b))?;
+    }
+    Ok(ops)
+}
+
 /// Emits one check program.
-pub(crate) type Builder<'f> = Box<dyn FnOnce(&Emit<'_>, &mut Prog, &DagBinder<'_>) -> Result<()> + 'f>;
+pub(crate) type Builder<'f> = Box<dyn FnOnce(&Emit<'_>, &mut Prog, Bind<'_, '_>) -> Result<()> + 'f>;
 
 /// One program of a probe sequence.
 pub(crate) enum Probe<'a> {
@@ -555,6 +587,27 @@ pub(crate) enum Probe<'a> {
 mod tests {
     use super::*;
     use crate::engine::gemma4::tests::{b12, b31};
+
+    /// Every program binds and passes the dataflow check, with the kernel files of
+    /// `GAUDIUM_KERNELS` (skipped when they are not there: kernels are built on the SDK host).
+    #[test]
+    fn every_program_of_a_load_binds_and_passes_the_dataflow_check() {
+        let Some(dir) = std::env::var_os("GAUDIUM_KERNELS").map(std::path::PathBuf::from) else {
+            eprintln!("skipped: GAUDIUM_KERNELS names no kernel directory");
+            return;
+        };
+        let files: Vec<Vec<u8>> = KERNELS.iter().map(|k| std::fs::read(dir.join(k.file)).unwrap_or_default()).collect();
+        if files.iter().any(Vec::is_empty) {
+            eprintln!("skipped: {} lacks a kernel of the table", dir.display());
+            return;
+        }
+        for (spec, ctx) in [(b12(), 4096), (b12(), 12288), (b31(), 8192)] {
+            let d = plan::dims(&spec).unwrap();
+            let (sl, gl) = ((0..d.n_layers).find(|&l| !d.is_global(l)).unwrap(), (0..d.n_layers).find(|&l| d.is_global(l)).unwrap());
+            let ops = host_check(&d, ctx, &files, super::super::check::probes(sl, gl)).unwrap_or_else(|e| panic!("{} layers at {ctx}: {e}", d.n_layers));
+            assert!(ops > 0);
+        }
+    }
 
     #[test]
     fn the_report_holds_the_layout_and_the_session_reserve() {

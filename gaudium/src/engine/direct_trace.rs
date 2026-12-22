@@ -288,8 +288,13 @@ pub(crate) fn thin(nodes: Vec<Node>, skip: Option<Skip>) -> Vec<Node> {
 /// class, and the nearest `marks` entry (position of a section's first operation and its name) at or
 /// before it. A refused graph is otherwise one opaque error for several hundred operations.
 pub(crate) fn edges(b: &DagBinder<'_>, nodes: Vec<Node>, reuse: &[Span], marks: &[(usize, String)], what: &str) -> Result<Vec<Node>, Error> {
+    edges_by(|n| b.with_tiled_reuse(n, reuse).map_err(|e| e.to_string()), nodes, marks, what)
+}
+
+/// [`edges`] with the inference `infer` (a session's, or the SDK's own over stand-in buffers).
+pub(crate) fn edges_by(infer: impl Fn(Vec<Node>) -> Result<Vec<Node>, String>, nodes: Vec<Node>, marks: &[(usize, String)], what: &str) -> Result<Vec<Node>, Error> {
     let kept = nodes.clone();
-    let error = match b.with_tiled_reuse(nodes, reuse) {
+    let error = match infer(nodes) {
         Ok(nodes) => return Ok(nodes),
         Err(e) => e,
     };
@@ -297,7 +302,7 @@ pub(crate) fn edges(b: &DagBinder<'_>, nodes: Vec<Node>, reuse: &[Span], marks: 
     let (mut good, mut bad) = (0usize, kept.len());
     while bad - good > 1 {
         let mid = good + (bad - good) / 2;
-        if b.with_tiled_reuse(kept[..mid].to_vec(), reuse).is_ok() { good = mid } else { bad = mid }
+        if infer(kept[..mid].to_vec()).is_ok() { good = mid } else { bad = mid }
     }
     Err(format!("{what} edges: {error}: {}", culprit(&kept, good, marks)).into())
 }

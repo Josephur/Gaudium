@@ -3,16 +3,17 @@
 //!
 //! Each kernel takes its geometry from the views and scalars of a launch, so one text serves
 //! every layer kind and every size. Each contract below states what the reviewed text touches
-//! for a launch; a launch that breaks it is refused before staging. A view's rows may be
-//! strided (the row norm and the attention front end read rows of a padded buffer); every
-//! other view is dense.
+//! for a launch; a launch that breaks it is refused before staging. The attention front end's
+//! rows may be strided; every other view is dense, because a program's dataflow check admits a
+//! read only of bytes written through the same view or through dense ones (the row norm writes
+//! whole padded rows for that: `ga_rmsnorm_pad`).
 use crate::engine::direct_abi::{pin, TableKernel, TableKernels};
 use g2cf_exec::{
     arena::{Span, CACHE_LINE},
     packets::{dag::Operation, PacketError},
     runtime::dag::DagBinder,
     tpc::{
-        Element,
+        Authenticated, Cache, Element,
         Element::{Bf16, F32, I32},
         IndexSpace,
         Operand::{Input, Output},
@@ -52,8 +53,8 @@ pub(crate) enum K {
 
 pub(crate) static KERNELS: [TableKernel; 15] = [
     TableKernel {
-        file: "ga_rmsnorm_gaudi2.o",
-        pin: pin("e7cdcda1e4e4f4e10512235a939cd204a83e28a9dbcd7a79ac88aa8305476d0ac884fbb3af7c0db25e74b8e9477c1161"),
+        file: "ga_rmsnorm_pad_gaudi2.o",
+        pin: pin("a3499d86549c1ecbaf9136e69ec95641af0abba5af6f2644252d9128a894c1bd403f025125127c14b9204f8d54b15091"),
         operands: &[Input(Bf16), Input(Bf16), Output(Bf16)],
         scalars: 1,
         validate: norm,
@@ -262,14 +263,20 @@ fn heads(dh: u32) -> bool {
 
 // TODO(rusty-bends-overhaul): ga_rmsnorm reads row p < P of x {C, P} and w {C} and writes row p
 // of y; C is a multiple of 128.
+// TODO(rusty-bends-overhaul): the norm reads and writes `p` dense rows of `c` padded channels and
+// `n <= c` weights; the stores stay inside its output rows.
+/// Dense rows of `c` padded channels in and out, a weight of the `n` real ones.
 fn norm(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), PacketError> {
     let [c, p, ..] = t.first().ok_or(PacketError::Job)?.size;
+    let n = t.get(1).ok_or(PacketError::Job)?.size[0];
     ok(t.len() == 3
         && s.len() == 1
         && c.is_multiple_of(128)
-        && shaped(&t[0], &[c, p], true)
-        && shaped(&t[1], &[c], false)
-        && shaped(&t[2], &[c, p], true)
+        && n.is_multiple_of(128)
+        && (1..=c).contains(&n)
+        && shaped(&t[0], &[c, p], false)
+        && shaped(&t[1], &[n], false)
+        && shaped(&t[2], &[c, p], false)
         && apart(t, 2)
         && grid(sp, [p, 1]))
 }
@@ -539,8 +546,24 @@ fn embed(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), Pa
 // ---------------------------------------------------------------------------------------------
 
 /// The staged kernels of one session, with a launch per kernel.
+/// Where a program's launches are bound: on a session, or on the host against the buffers a
+/// session would own ([`Kernels::host`]).
+#[derive(Clone, Copy)]
+pub(crate) enum Bind<'a, 'b> {
+    Card(&'a DagBinder<'b>),
+    // Built only by the host check of the tests (`runtime::host_check`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    Host(&'a [Span]),
+}
+
+enum Table<'k> {
+    Card(TableKernels<'k>),
+    #[cfg_attr(not(test), allow(dead_code))]
+    Host { code: Vec<Authenticated<'k>>, owned: Vec<Span>, text: Span },
+}
+
 pub(crate) struct Kernels<'k> {
-    pub(crate) table: TableKernels<'k>,
+    table: Table<'k>,
 }
 
 /// A front end's launch: the rows of the pass, the caches, the positions.
@@ -567,19 +590,61 @@ pub(crate) struct Front {
     pub(crate) positions: u32,
 }
 
-impl Kernels<'_> {
-    fn go(&self, b: &DagBinder<'_>, k: K, t: &[Tensor], s: &[u32], g: [u32; 2]) -> Result<Operation> {
-        Ok(Operation::Tpc(self.table.launch_tensors(b, k as usize, t, s, space(g))?))
+impl<'k> Kernels<'k> {
+    /// The table as staged in a session.
+    pub(crate) fn card(table: TableKernels<'k>) -> Self {
+        Self { table: Table::Card(table) }
     }
 
-    /// `y = rmsnorm(x) w` over `c` channels of `n` rows, `pitch` elements apart.
-    pub(crate) fn norm(&self, b: &DagBinder<'_>, x: Span, w: Span, y: Span, c: u32, n: u32, pitch: u32) -> Result<Operation> {
-        let t = [rows(x, Bf16, c, n, pitch)?, dense(w, Bf16, &[c])?, rows(y, Bf16, c, n, pitch)?];
+    /// The table bound on the host, to check programs without a card: `files` holds the kernel
+    /// files in table order, `data` the buffers launches may touch and `text` a stand-in kernel
+    /// window apart from them. Each launch passes its kernel's contract and the SDK's binding.
+    /// Only a session binds a kernel that looks up the H6 tables, so such a kernel's launches bind
+    /// the text of one that does not, under its own operands and contract: the views, and so the
+    /// dataflow, are the same.
+    #[cfg(test)]
+    pub(crate) fn host(files: &'k [Vec<u8>], data: &[Span], text: Span) -> Result<Self> {
+        use g2cf_exec::{kernel::Kernel, tpc::KernelSpec};
+        if files.len() != KERNELS.len() {
+            return Err(format!("{} kernel files for a table of {}", files.len(), KERNELS.len()).into());
+        }
+        let spec = |def: &TableKernel, pin| KernelSpec { text_sha384: pin, operands: def.operands, scalar_words: def.scalars, validate: def.validate };
+        let mut own = Vec::with_capacity(files.len());
+        for (def, file) in KERNELS.iter().zip(files) {
+            own.push(spec(def, def.pin).authenticate(Kernel::elf(file, ".text")?).map_err(|e| format!("authenticate {}: {e}", def.file))?);
+        }
+        let plain = own.iter().position(|k| !k.needs_h6()).ok_or("no kernel of the table binds without the H6 tables")?;
+        let stand_in = Kernel::elf(&files[plain], ".text")?;
+        let stand_pin = g2cf_proto::crypto::sha384(stand_in.text());
+        let mut code = Vec::with_capacity(files.len());
+        for (def, k) in KERNELS.iter().zip(own) {
+            code.push(if k.needs_h6() { spec(def, stand_pin).authenticate(Kernel::elf(&files[plain], ".text")?)? } else { k });
+        }
+        let mut owned = data.to_vec();
+        owned.push(text);
+        Ok(Self { table: Table::Host { code, owned, text } })
+    }
+
+    fn go(&self, b: Bind<'_, '_>, k: K, t: &[Tensor], s: &[u32], g: [u32; 2]) -> Result<Operation> {
+        let launch = match (b, &self.table) {
+            (Bind::Card(b), Table::Card(table)) => table.launch_tensors(b, k as usize, t, s, space(g))?,
+            (Bind::Host(_), Table::Host { code, owned, text }) => code[k as usize]
+                .launch(owned, *text, t, s, space(g), Cache::Prefetch)
+                .map_err(|e| format!("bind {}: {e}", KERNELS[k as usize].file))?,
+            _ => return Err("a launch bound apart from its kernels".into()),
+        };
+        Ok(Operation::Tpc(launch))
+    }
+
+    /// `y = rmsnorm(x) w` over the first `c` channels of `n` dense rows of `pitch` channels; the
+    /// rest of each row of `y` is written zero.
+    pub(crate) fn norm(&self, b: Bind<'_, '_>, x: Span, w: Span, y: Span, c: u32, n: u32, pitch: u32) -> Result<Operation> {
+        let t = [dense(x, Bf16, &[pitch, n])?, dense(w, Bf16, &[c])?, dense(y, Bf16, &[pitch, n])?];
         self.go(b, K::Norm, &t, &[EPS_BITS], [n, 1])
     }
 
     /// The attention front end of `n` rows at positions `cursor + coff + row`.
-    pub(crate) fn front(&self, b: &DagBinder<'_>, f: &Front, n: u32, coff: i32) -> Result<Operation> {
+    pub(crate) fn front(&self, b: Bind<'_, '_>, f: &Front, n: u32, coff: i32) -> Result<Operation> {
         let nh = f.q.size[0] / f.dh;
         let gq = nh / f.nkv;
         let rope = |s| dense(s, F32, &[128 * f.rv, f.positions]);
@@ -601,7 +666,7 @@ impl Kernels<'_> {
     }
 
     /// Masked softmax of `r` rows per group over a sliding ring of `ring` slots.
-    pub(crate) fn soft_ring(&self, b: &DagBinder<'_>, [sc, cur, p, st]: [Span; 4], ring: u32, r: u32, g: u32, n: u32, window: u32) -> Result<Operation> {
+    pub(crate) fn soft_ring(&self, b: Bind<'_, '_>, [sc, cur, p, st]: [Span; 4], ring: u32, r: u32, g: u32, n: u32, window: u32) -> Result<Operation> {
         let t = [
             dense(sc, F32, &[ring, r, g])?,
             dense(cur, I32, &[1])?,
@@ -614,7 +679,7 @@ impl Kernels<'_> {
     /// Masked softmax of `r` rows per group over one chunk of `c` positions starting at
     /// `first`: a row at position `p` sees the chunk's positions up to `p`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn soft_chunk(&self, b: &DagBinder<'_>, [sc, cur, p, st]: [Span; 4], c: u32, r: u32, g: u32, n: u32, first: u32) -> Result<Operation> {
+    pub(crate) fn soft_chunk(&self, b: Bind<'_, '_>, [sc, cur, p, st]: [Span; 4], c: u32, r: u32, g: u32, n: u32, first: u32) -> Result<Operation> {
         let t = [
             dense(sc, F32, &[c, r, g])?,
             dense(cur, I32, &[1])?,
@@ -627,7 +692,7 @@ impl Kernels<'_> {
 
     /// The merge of `nch` chunk-major partials of `r` rows and `g` groups of width `dh`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn combine(&self, b: &DagBinder<'_>, part: Span, st: Span, ao: Span, dh: u32, r: u32, g: u32, nch: u32) -> Result<Operation> {
+    pub(crate) fn combine(&self, b: Bind<'_, '_>, part: Span, st: Span, ao: Span, dh: u32, r: u32, g: u32, nch: u32) -> Result<Operation> {
         let t = [
             dense(part, F32, &[dh, r, g * nch])?,
             dense(st, F32, &[64, 2, r, g * nch])?,
@@ -638,40 +703,40 @@ impl Kernels<'_> {
     }
 
     /// The combined output of `nkv` groups of `gq n` rows to `n` rows of `nh dh` channels.
-    pub(crate) fn post(&self, b: &DagBinder<'_>, ao: Span, core: Span, dh: u32, gq: u32, nkv: u32, n: u32) -> Result<Operation> {
+    pub(crate) fn post(&self, b: Bind<'_, '_>, ao: Span, core: Span, dh: u32, gq: u32, nkv: u32, n: u32) -> Result<Operation> {
         let t = [dense(ao, F32, &[dh, gq * n, nkv])?, dense(core, Bf16, &[dh * gq * nkv, n])?];
         self.go(b, K::Post, &t, &[n, gq, dh / 128], [gq * nkv, 1])
     }
 
-    pub(crate) fn gelu(&self, b: &DagBinder<'_>, g: Span, u: Span, m: Span, f: u32, n: u32) -> Result<Operation> {
+    pub(crate) fn gelu(&self, b: Bind<'_, '_>, g: Span, u: Span, m: Span, f: u32, n: u32) -> Result<Operation> {
         let t = [dense(g, Bf16, &[f, n])?, dense(u, Bf16, &[f, n])?, dense(m, Bf16, &[f, n])?];
         self.go(b, K::Gelu, &t, &[], [f / 256, n])
     }
 
-    pub(crate) fn softcap(&self, b: &DagBinder<'_>, x: Span, y: Span, v: u32, n: u32, cap: f32) -> Result<Operation> {
+    pub(crate) fn softcap(&self, b: Bind<'_, '_>, x: Span, y: Span, v: u32, n: u32, cap: f32) -> Result<Operation> {
         let t = [dense(x, Bf16, &[v, n])?, dense(y, Bf16, &[v, n])?];
         self.go(b, K::SoftCap, &t, &[cap.to_bits()], [v / 256, n])
     }
 
-    pub(crate) fn argmax(&self, b: &DagBinder<'_>, x: Span, idx: Span, v: u32, n: u32) -> Result<Operation> {
+    pub(crate) fn argmax(&self, b: Bind<'_, '_>, x: Span, idx: Span, v: u32, n: u32) -> Result<Operation> {
         let t = [dense(x, Bf16, &[v, n])?, dense(idx, I32, &[1, n])?];
         self.go(b, K::Argmax, &t, &[], [n, 1])
     }
 
     /// `y = x s` per channel over `n` rows of `c` channels.
-    pub(crate) fn chscale(&self, b: &DagBinder<'_>, x: Span, s: Span, y: Span, c: u32, n: u32) -> Result<Operation> {
+    pub(crate) fn chscale(&self, b: Bind<'_, '_>, x: Span, s: Span, y: Span, c: u32, n: u32) -> Result<Operation> {
         let t = [dense(x, Bf16, &[c, n])?, dense(s, Bf16, &[c])?, dense(y, Bf16, &[c, n])?];
         self.go(b, K::ChScale, &t, &[n], [c / 128, 1])
     }
 
     /// `sum = a + b` over `n` elements.
-    pub(crate) fn add(&self, b: &DagBinder<'_>, x: Span, y: Span, sum: Span, n: u32) -> Result<Operation> {
+    pub(crate) fn add(&self, b: Bind<'_, '_>, x: Span, y: Span, sum: Span, n: u32) -> Result<Operation> {
         let t = [dense(x, Bf16, &[n])?, dense(y, Bf16, &[n])?, dense(sum, Bf16, &[n])?];
         self.go(b, K::Add, &t, &[], [n / 128, 1])
     }
 
     /// Row `ids[r]` of `table {c, v}` to row `r < n` of `rows`.
-    pub(crate) fn embed(&self, b: &DagBinder<'_>, table: Span, ids: Span, out: Span, c: u32, v: u32, n: u32) -> Result<Operation> {
+    pub(crate) fn embed(&self, b: Bind<'_, '_>, table: Span, ids: Span, out: Span, c: u32, v: u32, n: u32) -> Result<Operation> {
         let t = [dense(table, Bf16, &[c, v])?, dense(ids, I32, &[n])?, dense(out, Bf16, &[c, n])?];
         self.go(b, K::Embed, &t, &[], [n, 1])
     }
@@ -711,18 +776,22 @@ mod tests {
     fn the_table_matches_its_order() {
         assert_eq!(KERNELS[K::Embed as usize].file, "direct_df_embed_gaudi2.o");
         assert_eq!(KERNELS[K::SoftChunk as usize].file, "attn_softmax_chunk_gaudi2.o");
-        assert_eq!(KERNELS[K::Norm as usize].file, "ga_rmsnorm_gaudi2.o");
+        assert_eq!(KERNELS[K::Norm as usize].file, "ga_rmsnorm_pad_gaudi2.o");
     }
 
     #[test]
-    fn a_strided_row_norm_is_admitted_and_an_overlapping_one_refused() {
+    fn a_padded_row_norm_is_admitted_and_an_overlapping_or_strided_one_refused() {
         let mut m = Slab::new();
         let (x, w, y) = (m.take(512 * 4096 * 2), m.take(3840 * 2), m.take(512 * 4096 * 2));
-        let t = [rows(x, Bf16, 3840, 512, 4096).unwrap(), dense(w, Bf16, &[3840]).unwrap(), rows(y, Bf16, 3840, 512, 4096).unwrap()];
+        let t = [dense(x, Bf16, &[4096, 512]).unwrap(), dense(w, Bf16, &[3840]).unwrap(), dense(y, Bf16, &[4096, 512]).unwrap()];
         assert_eq!(check(K::Norm, &t, &[EPS_BITS], [512, 1]), Ok(()));
         let bad = [t[0], t[1], t[0]];
         assert!(check(K::Norm, &bad, &[EPS_BITS], [512, 1]).is_err());
         assert!(check(K::Norm, &t, &[EPS_BITS], [511, 1]).is_err());
+        let strided = [rows(x, Bf16, 3840, 512, 4096).unwrap(), t[1], rows(y, Bf16, 3840, 512, 4096).unwrap()];
+        assert!(check(K::Norm, &strided, &[EPS_BITS], [512, 1]).is_err(), "the matrix engine reads whole rows");
+        let wide = [t[0], dense(m.take(4224 * 2), Bf16, &[4224]).unwrap(), t[2]];
+        assert!(check(K::Norm, &wide, &[EPS_BITS], [512, 1]).is_err(), "more weights than channels");
     }
 
     #[test]
