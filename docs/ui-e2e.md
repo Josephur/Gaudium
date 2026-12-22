@@ -35,3 +35,20 @@ Checks, in one browser session:
 
 A failed check saves a screenshot; the scratch directory (server log, screenshots) is kept when a check
 fails or with `--keep`. Exit status 0 when every check passed.
+
+## The microphone recorder (needs an audio model on the card)
+
+The mock engine takes no audio, so the recorder has its own script, against a running server whose model
+takes audio clips (Gemma 4 E2B / E4B with `--model-vision`):
+
+```bash
+node ui/e2e/recorder.mjs --base https://127.0.0.1:8090 --insecure --model <id> \
+  --wav speech.wav --expect "words of the clip"
+```
+
+Chromium's fake microphone plays `--wav` (PCM WAV; the clip should be speech whose words are known). The
+script records it with the composer's recorder, attaches the recording, and sends it with a request to
+transcribe it. It checks that the page sent one 16 kHz mono 16-bit WAV about as long as the clip, and
+that the reply holds every word of `--expect` (compared without case and punctuation).
+`--insecure` accepts a self-signed certificate; browsers give a page the microphone only over HTTPS or on
+the loopback address.
