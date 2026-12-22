@@ -660,6 +660,13 @@ a { color: var(--link); }
 .setup-check small { margin-left:auto; text-align:right; }
 .setup-load { border-top:1px solid var(--line); padding-top:14px; justify-content:space-between; flex-wrap:wrap; overflow-wrap:anywhere; }
 .setup-load small { margin-top:4px; }
+.setup-context-row { display:grid; grid-template-columns:minmax(0,1fr) 120px auto; align-items:center; gap:12px; margin-top:6px; }
+.setup .setup-context-row input { margin-top:0; }
+.setup .setup-context-row input[type=range] { height:28px; padding:0; border:0; background:none; accent-color:light-dark(#116b56,#8ce3c4); cursor:pointer; }
+.setup .setup-context-row input[type=range]:disabled { cursor:not-allowed; opacity:.45; }
+.setup .setup-context-row input[aria-invalid=true] { border-color:var(--bad); }
+.setup-context-row span { color:var(--fg2); font-size:var(--t-s); }
+.setup-context > small { margin-top:4px; }
 .setup-wait { display:flex; align-items:center; justify-content:space-between; gap:12px; }
 .setup-wait .btn { flex:none; }
 .engine-details summary { cursor:pointer; color:var(--fg2); font-size:var(--t-m); }

@@ -89,3 +89,26 @@ fn a_forwarded_request_is_recognized() {
     }
     assert!(!with("host"));
 }
+
+#[test]
+fn a_changed_context_returns_after_a_restart_and_is_checked_like_a_new_entry() {
+    let (base, model, cfg) = setup("registry-context");
+    let ctx = |c: &ServerConfig, id: &str| c.per_model.iter().find(|(k, _)| k == id).and_then(|(_, o)| o.max_ctx);
+    let good = entry("good", &model.0);
+    // the size of an added model may be stored before the model itself
+    let sizes = "{\"context\":4096,\"id\":\"good\"}\n{\"context\":5000,\"id\":\"first\"}";
+    publish(&base.0, "active", &format!("{sizes}\n{good}\n")).unwrap();
+    let mut c = cfg.clone();
+    assert_eq!(restore_from(&mut c, &base.0), Ok(false));
+    assert_eq!((ctx(&c, "good"), ctx(&c, "first")), (Some(4096), Some(8192)), "whole KV chunks");
+
+    for bad in [r#"{"context":0,"id":"first"}"#, r#"{"context":99999999999,"id":"first"}"#, r#"{"context":4096,"id":"gone"}"#] {
+        publish(&base.0, "active", &format!("{bad}\n")).unwrap();
+        let mut c = cfg.clone();
+        assert_eq!(restore_from(&mut c, &base.0), Ok(false), "an accepted entry never stops the server");
+        assert_eq!(ctx(&c, "first"), ctx(&cfg, "first"));
+        publish(&base.0, "active", "").unwrap();
+        publish(&base.0, "pending", &format!("{bad}\n")).unwrap();
+        assert!(restore_from(&mut cfg.clone(), &base.0).is_err(), "a new one is refused: {bad}");
+    }
+}

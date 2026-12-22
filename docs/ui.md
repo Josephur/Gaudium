@@ -33,6 +33,12 @@ Choose a model, quantization, backend and drafter. Changing one choice can updat
 keep a valid combination. The running model remains visible above your selection. Clicking outside,
 pressing Escape or closing with unapplied changes asks whether to keep editing or discard the changes.
 
+**Context size** has a slider and a field that takes any size (`131072`, `128k`, `1m`). The server
+tries each size with the checks of its own start, so the largest one offered fits the model, its engine
+and the card's memory. A typed size rounds up to a multiple of 4,096. Applying a new size saves it,
+restarts the supervised server and loads the model. The size stays after later restarts. Changing it
+needs the same access as **Add model**.
+
 **Add model** lists folders on the server. Pick one or paste a server path, give it a unique name
 and optionally set the context and drafter. **Add and load** saves the entry, restarts the supervised
 server and loads the new Wave model with automatic weight precision and one lane. Startup validation

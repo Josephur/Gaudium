@@ -1,7 +1,7 @@
 import { html } from './h.js';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { engineAction, getEngine, getDFusion, setDFusion, manage } from '../lib/api.js';
-import { choose, features, profiles, whenFree } from '../lib/setup.js';
+import { choose, contextStops, features, nearestStop, parseContext, profiles, tokens, whenFree } from '../lib/setup.js';
 import { DFusionPanel } from './dfusion.js';
 
 const unique = values => [...new Set(values)];
@@ -51,6 +51,34 @@ function Registration({ initial, cancel, apply, pending, folders }) {
   </div>`;
 }
 
+// The slider steps through sizes the server admits. The field takes any size up to the largest.
+function ContextSize({ row, limits, error, text, disabled, onChange }) {
+  const current = row.context;
+  const typed = parseContext(text ?? current, limits, current);
+  const stops = contextStops(limits, current);
+  const at = nearestStop(stops, typed.value || current);
+  const top = limits?.stops?.at(-1);
+  const off = disabled || !top || (stops.length < 2 && top === current);
+  return html`<div class="setup-context">
+    <label for="setup-context">Context size</label>
+    <div class="setup-context-row">
+      <input type="range" min="0" max=${Math.max(stops.length - 1, 1)} step="1" value=${stops.length < 2 ? 1 : at} disabled=${off || stops.length < 2}
+        aria-label="Context size" aria-valuetext=${tokens(stops[at] || current) + ' tokens'}
+        onInput=${e => onChange(String(stops[Number(e.target.value)]))} />
+      <input id="setup-context" type="text" inputmode="text" autocomplete="off" value=${text ?? tokens(current)} disabled=${off}
+        aria-invalid=${!!typed.error} aria-describedby="setup-context-help" onInput=${e => onChange(e.target.value)} />
+      <span>tokens</span>
+    </div>
+    <small id="setup-context-help">${error ? 'Context sizes could not be read: ' + error :
+      !limits ? disabled ? 'Open Gaudium over HTTPS on the local network to change the context.' : 'Reading what this model supports…' :
+      top ? html`Up to ${tokens(top)} on this server.${top < limits.model && ` The model itself allows ${tokens(limits.model)}.`}
+        ${current !== typed.value && ` Now ${tokens(current)}.`}${typed.rounded && ` Rounds up to ${tokens(typed.value)}.`}` :
+      limits.reason || 'This model\'s context cannot be changed.'}</small>
+    ${top < limits?.model && limits.reason && html`<details class="engine-details"><summary>Why not more?</summary><small>${limits.reason}</small></details>`}
+    ${text != null && typed.error && html`<small role="alert">${typed.error}</small>`}
+  </div>`;
+}
+
 const shortName = row => row.name.startsWith('Muse-Glimmer') ? 'Glimmer' : row.name.split('-')[0];
 const displayDraft = value => value.replace(/\.dfusion(-head)?$/, '');
 const draftLabel = h => displayDraft(h.name) + ' · ' +
@@ -74,6 +102,8 @@ export function ModelSetup({ engine, guard, onEngine }) {
   const [info, setInfo] = useState(null);
   const [list, setList] = useState(null);
   const [plan, stage] = useState({});
+  const [sizes, setSizes] = useState({});
+  const [bounds, setBounds] = useState({});
   const [revision, refresh] = useState(0);
   const reload = () => refresh(n => n+1);
   useEffect(() => {
@@ -115,6 +145,21 @@ export function ModelSetup({ engine, guard, onEngine }) {
       .then(r => { if (alive) setList(r); }).catch(e => { if (alive) setList({error:e.message}); });
     return () => { alive = false; };
   }, [row.id, row.fusion, supported, access, revision, !!pending]);
+  // One read per model and server start: the limits follow the options the server runs with.
+  const limitKey = catalog?.instance + ' ' + row.id;
+  const wantLimits = access && !!row.context && !pending;
+  useEffect(() => {
+    if (!wantLimits || bounds[limitKey]?.stops) return;
+    let alive = true;
+    const keep = value => { if (alive) setBounds(all => ({ ...all, [limitKey]:value })); };
+    manage('context_limits', { id:row.id }).then(keep).catch(e => keep({ error:e.message }));
+    return () => { alive = false; };
+  }, [limitKey, wantLimits]);
+  const limits = bounds[limitKey]?.stops ? bounds[limitKey] : null;
+  const size = sizes[row.id];
+  const context = parseContext(size ?? row.context, limits, row.context);
+  const badContext = size != null && !!context.error;
+  const changeContext = size != null && !context.error && context.value !== row.context;
   const current = list?.heads?.find(h => h.current);
   const draft = plan[row.id] || {};
   const update = change => stage({ ...plan, [row.id]: { ...draft, ...change } });
@@ -131,7 +176,7 @@ export function ModelSetup({ engine, guard, onEngine }) {
   const changing = !!pending || (!!engine.switching_to && engine.switching_to === row.id);
   const toggle = checked => update({ enabled:checked, mode:checked ? 'paused' : 'disabled',
     head: checked ? (head || list?.heads?.[0]?.name || '') : current?.name || '' });
-  const dirty = !!adding || !!edit || !!(id && row.id !== engine.resident) || disabled !== (row.disabled || 0) || changeHead || !!changeMode || needHead;
+  const dirty = !!adding || !!edit || !!(id && row.id !== engine.resident) || disabled !== (row.disabled || 0) || changeHead || !!changeMode || needHead || changeContext || badContext;
   // Closing the dialog ends a wait (the effect above); a load that has begun keeps it open.
   guard.current = { pending: pending && !waiting, dirty };
   if (!catalog) return html`<div class="notice">${error || 'Reading model settings…'}</div>`;
@@ -143,23 +188,27 @@ export function ModelSetup({ engine, guard, onEngine }) {
     const target = registration?.id || row.id;
     setError('');
     try {
-      if (registration || changeHead) {
+      stop.current = false;
+      const wait = { waiting:setWaiting, stopped:() => stop.current };
+      if (registration || changeHead || changeContext) {
         setPending('Checking configuration…');
         const name = create ? (draft.name || '').trim().replace(/(\.dfusion)?$/, '.dfusion') : head;
         if (registration) await manage('register', registration);
-        else await manage('select_head', { id:target, head:name, create });
+        else await whenFree(() => manage(changeHead ? 'select_head' : 'set_context', { id:target,
+          ...(changeHead && { head:name, create }), ...(changeContext && { context:context.value }) }), wait);
+        setWaiting(false);
         setPending('Restarting the server and checking the saved configuration…');
         const next = await reconnect(catalog.instance);
         setCatalog(next);
         if (!next.profiles.some(r => r.id === target)) throw new Error('The server rejected the registration and restored its previous configuration.');
-        if (!registration && !(await manage('heads', { id:target })).heads.some(h => h.name === name && h.current))
+        if (changeContext && !registration && next.profiles.find(r => r.id === target).context !== context.value)
+          throw new Error('The server could not start with this context. The previous configuration was restored.');
+        if (changeHead && !registration && !(await manage('heads', { id:target })).heads.some(h => h.name === name && h.current))
           throw new Error('The server could not activate this checkpoint. The previous configuration was restored.');
         add(null); select(target); reload();
       }
       setPending('Loading ' + target + '…');
-      stop.current = false;
-      const result = await whenFree(() => engineAction('load', target, registration ? 0 : disabled),
-        { waiting:setWaiting, stopped:() => stop.current });
+      const result = await whenFree(() => engineAction('load', target, registration ? 0 : disabled), wait);
       setWaiting(false);
       if (result.status) onEngine(result.status);
       if (!registration && changeMode) {
@@ -167,7 +216,7 @@ export function ModelSetup({ engine, guard, onEngine }) {
         if (status.model !== target) throw new Error('The DFusion model changed. Reopen setup to check the selection.');
         await setDFusion('modes',mode);
       }
-      stage({}); setMasks({}); select(target); reload();
+      stage({}); setMasks({}); setSizes({}); select(target); reload();
     } catch (e) { setError(e.message); }
     finally { setPending(''); setWaiting(false); }
   };
@@ -228,6 +277,8 @@ export function ModelSetup({ engine, guard, onEngine }) {
       ${field('Quantization', 'quant', ['BF16', 'FP8', 'Q8_0'])}
       ${field('Backend', 'backend', ['Direct', 'Wave'])}
     </div>
+    ${!!row.context && html`<${ContextSize} row=${row} limits=${limits} error=${bounds[limitKey]?.error} text=${size}
+      disabled=${!access || !!pending || !!edit} onChange=${value => setSizes({ ...sizes, [row.id]:value })} />`}
     <nav aria-label="Model options">${['Drafter', 'Features · ' + count, 'DFusion'].map((title, i) =>
       html`<button disabled=${!!edit || !!pending} aria-pressed=${tab === i} onClick=${() => { show(i); }}>${title}</button>`)}</nav>
     ${tab === 0 && html`<div class="setup-fields">
@@ -276,12 +327,13 @@ export function ModelSetup({ engine, guard, onEngine }) {
       ${row.fusion && !changeHead && !changeMode && html`<details class="engine-details"><summary>Live statistics and advanced controls · changes apply immediately</summary>
         <${DFusionPanel} key=${revision} resident=${engine.resident} onUpdate=${setInfo} /></details>`}
     </div>`}
+    ${changeContext && html`<small>A new context size restarts the server, then loads the model.</small>`}
     ${changeHead && html`<small>Switching drafts saves the previous one and restarts the server. Only one DFusion draft can be active at a time.</small>`}
     ${notices}
     <div class="setup-load"><div aria-live="polite" title=${row.id}><strong>${row.resident ? label : 'Switch to ' + label}</strong>
       <small>${enabled ? (create ? draft.name || 'New draft' : displayDraft(head) || 'DFusion') + ' · Learning ' + (learn ? 'on' : 'off') :
-        row.quant + ' · ' + (row.draft === 'None' ? 'No drafter' : row.draft) + ' · DFusion off'}</small></div>
-      <button class="btn primary" disabled=${!!edit || !!busy || !engine.available || needHead || (changeHead && !list?.heads) || (create && !draft.name?.trim())}
-        onClick=${() => load()}>${busy ? waiting ? 'Waiting…' : changing ? 'Applying…' : 'Loading…' : changeHead ? 'Restart and load' : row.resident ? 'Apply changes' : 'Load ' + label + ' →'}</button></div>
+        row.quant + ' · ' + (row.context ? tokens(changeContext ? context.value : row.context) + ' tokens · ' : '') + (row.draft === 'None' ? 'No drafter' : row.draft) + ' · DFusion off'}</small></div>
+      <button class="btn primary" disabled=${!!edit || !!busy || !engine.available || needHead || badContext || (changeHead && !list?.heads) || (create && !draft.name?.trim())}
+        onClick=${() => load()}>${busy ? waiting ? 'Waiting…' : changing ? 'Applying…' : 'Loading…' : changeHead || changeContext ? 'Restart and load' : row.resident ? 'Apply changes' : 'Load ' + label + ' →'}</button></div>
   </section>`;
 }

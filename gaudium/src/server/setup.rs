@@ -71,10 +71,10 @@ pub(super) fn catalog(state: &AppState) -> String {
         let (path, kind, _) = state.planned_drafter(idx).unwrap_or_default();
         let taps = available(state, idx);
         let disabled = state.slot.lock().unwrap().disabled_taps.get(&idx).copied().unwrap_or_default();
-        format!(r#"{{"id":{},"path":{},"drafter":{},"draftPath":{},"direct":{},"embedding":{},"fusion":{},"taps":{},"disabled":{}}}"#,
+        format!(r#"{{"id":{},"path":{},"drafter":{},"draftPath":{},"direct":{},"embedding":{},"fusion":{},"taps":{},"disabled":{},"context":{}}}"#,
             jq(&m.id), jq(&m.dir.to_string_lossy()), jq(kind),
             jq(&path.unwrap_or_default().to_string_lossy()), state.is_direct(idx),
-            m.is_embedding, fusion::selected(&state.cfg, &m.id), taps, disabled & taps)
+            m.is_embedding, fusion::selected(&state.cfg, &m.id), taps, disabled & taps, m.max_ctx)
     }).collect::<Vec<_>>();
     format!(r#"{{"profiles":[{}],"spareNic":{},"management":{},"storage":{},"instance":{}}}"#, rows.join(","), spare_nic_bits(), std::env::var_os("GAUDIUM_MODEL_REGISTRY").is_some(), state.cfg.dfusion.is_some(), std::process::id())
 }

@@ -241,7 +241,9 @@ pub(super) fn restore_from(cfg: &mut ServerConfig, base: &Path) -> Result<bool, 
     } else {
         accepted.clone()
     };
-    for line in lines.lines() {
+    // (a context is checked with the drafter its model ends up with)
+    let (sizes, entries): (Vec<_>, Vec<_>) = lines.lines().partition(|l| context_entry(l).is_some());
+    for line in entries.into_iter().chain(sizes) {
         // a refused entry may have changed the configuration before it was refused
         let mut next = cfg.clone();
         match apply(&mut next, base, line) {
@@ -255,7 +257,22 @@ pub(super) fn restore_from(cfg: &mut ServerConfig, base: &Path) -> Result<bool, 
     Ok(trial)
 }
 
+/// The model and context of an entry that changes only the context of a served model.
+fn context_entry(line: &str) -> Option<(String, u64)> {
+    let v = json::parse_json(line).ok()?;
+    if v.get("path").is_some() || v.get("head").is_some() {
+        return None;
+    }
+    Some((field(&v, "id").to_string(), v.get("context")?.as_u64()?))
+}
+
 fn apply(cfg: &mut ServerConfig, base: &Path, line: &str) -> Result<(), String> {
+    if let Some((id, ctx)) = context_entry(line) {
+        let (next, _) = context::with(cfg, &id, ctx)?;
+        context::check(&next, &id)?;
+        *cfg = next;
+        return Ok(());
+    }
     let v = json::parse_json(line).map_err(|_| "Invalid server registry")?;
     if v.get("head").is_none() {
         return add(cfg, base, &v).map(|_| ());
@@ -395,6 +412,13 @@ pub(super) fn handle(
             &format!(r#"{{"ok":true,"folders":[{}]}}"#, choices.join(",")),
         );
     }
+    if action == "context_limits" {
+        return match context::describe(state, field(v, "id")) {
+            Ok(data) => write_json(stream, 200, &data),
+            Err(msg) => write_error(stream, 400, "invalid_request_error", &msg),
+        };
+    }
+    let mut refused = 400;
     let _edit = EDIT.lock().unwrap_or_else(|e| e.into_inner());
     let result = (|| -> Result<Option<String>, String> {
         let id = label(field(v, "id"))?;
@@ -411,6 +435,8 @@ pub(super) fn handle(
                 return Err("Registry is full.".into());
             }
             add(&mut state.cfg.clone(), &base, v)?
+        } else if action == "set_context" {
+            String::new()
         } else {
             let (dir, rows) = heads(state, id)?;
             let name = label(field(v, "head"))?;
@@ -430,6 +456,22 @@ pub(super) fn handle(
                 .collect();
             format!(r#"{{"head":{},"id":{}}}"#, jq(name), jq(id))
         };
+        if !record.is_empty() {
+            lines = format!("{lines}{record}\n");
+        }
+        // a head and a context change together in one restart
+        if action != "register" && (action == "set_context" || v.get("context").is_some()) {
+            let asked = v.get("context").and_then(JsonValue::as_u64).ok_or("Enter a context length in tokens.")?;
+            let id = &state.models[state.model_named(id).ok_or("Unknown model")?].id;
+            let (next, ctx) = context::with(&state.cfg, id, asked)?;
+            context::check(&next, id)?;
+            lines = lines
+                .lines()
+                .filter(|l| context_entry(l).is_none_or(|(own, _)| &own != id))
+                .map(|l| format!("{l}\n"))
+                .collect();
+            lines += &format!("{{\"context\":{ctx},\"id\":{}}}\n", jq(id));
+        }
         // TODO(rusty-bends-overhaul): refuse edits during active work, then
         // use the normal shutdown path to drain every owner before reopening.
         let slot = state.slot.lock().unwrap();
@@ -442,13 +484,14 @@ pub(super) fn handle(
             )
             || crate::signals::term_requested()
         {
+            refused = 409;
             return Err("Wait for generation or switching to finish.".into());
         }
-        publish(&base, "pending", &format!("{lines}{record}\n")).map_err(|e| e.to_string())?;
+        publish(&base, "pending", &lines).map_err(|e| e.to_string())?;
         Ok(None)
     })();
     match result {
-        Err(msg) => write_error(stream, 400, "invalid_request_error", &msg),
+        Err(msg) => write_error(stream, refused, "invalid_request_error", &msg),
         Ok(Some(data)) => write_json(stream, 200, &data),
         Ok(None) => {
             write_json(stream, 200, r#"{"restarting":true}"#);
