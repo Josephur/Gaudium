@@ -8013,15 +8013,21 @@ fn logprob_fields_out_of_range_are_refused() {
         let (status, r) = h.chat(extra);
         assert_eq!(status, 200, "{extra}: {}", r.dump());
     }
-    // a model whose engine has no readout refuses rather than answering without logprobs
-    let h = model_harness(
-        "gemma",
-        CALL_FORM_TEMPLATE,
-        Some(CALL_FORM_CONFIG),
-        Some(GEMMA4_SPEC),
-    );
-    let (status, r) = h.chat(",\"logprobs\":true");
-    assert_eq!(status, 400, "{}", r.dump());
+    // a model whose engine has no readout (Gemma 4 in lanes) refuses rather than answering
+    // without logprobs; served one request at a time it reads its rows
+    for (lanes, want) in [(2, 400), (1, 200)] {
+        let h = model_harness_edit(
+            "gemma",
+            CALL_FORM_TEMPLATE,
+            Some(CALL_FORM_CONFIG),
+            Some(GEMMA4_SPEC),
+            |_| {},
+            |m| m.lanes = lanes,
+        );
+        h.script("Fine.");
+        let (status, r) = h.chat(",\"logprobs\":true");
+        assert_eq!(status, want, "lanes {lanes}: {}", r.dump());
+    }
 }
 
 /// A thinking budget's forced end of thinking: the entries cover the kept reasoning (first

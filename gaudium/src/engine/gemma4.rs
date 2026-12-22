@@ -4282,6 +4282,22 @@ impl Gemma4Engine {
         Ok(forcing.record(pos, engine_tok, forced, &self.stage_io.as_slice()[..bytes], 0.0))
     }
 
+    /// Logprobs: `token`'s entry from the row at `logits_hbm` (synchronised; the head graph has
+    /// already soft-capped it) to the request's tap (nothing when it does not ask).
+    fn push_logprob(&mut self, logits_hbm: u64, params: &GenParams, token: i32) -> Result<(), String> {
+        let sp = self.dev_sample_params(params);
+        graph_shared::push_synced_logprob(
+            &self.dev,
+            &mut self.stage_io,
+            params.logprobs.as_ref(),
+            logits_hbm,
+            self.spec.vocab,
+            0.0,
+            &sp,
+            token,
+        )
+    }
+
     fn sample_from_logits(
         &mut self,
         logits_hbm: u64,
@@ -4389,7 +4405,8 @@ impl Gemma4Engine {
         // the drafter runs unless the request opted out of speculation (`gaudium_method: "0"`)
         let drafts = crate::verified::spec_request_runs_drafter(
             self.specrt.is_some() && self.spec_on,
-            params.non_speculative,
+            // logprobs: read in the plain loop, which synchronises on every row
+            params.non_speculative || params.logprobs.is_some(),
         ) && crate::circuit_breaker::fast_paths_kept();
         let method_label = if let Some(rt) = self.specrt.as_ref().filter(|_| drafts) {
             rt.method_label(self.dims.fp8, params.temperature)
@@ -4732,6 +4749,7 @@ impl Gemma4Engine {
         let mut forcing = crate::engine::teacher_force::Forcing::default();
         let first_tok = self.apply_force(params, 0, first_tok, self.pf_scratch["logits"], &mut forcing)?;
         if budget.remaining() > 0 && !is_cancelled() {
+            self.push_logprob(self.pf_scratch["logits"], params, first_tok)?;
             budget.record_emitted(1);
             generated.push(first_tok);
             self.live.first_token(Some(ttft_ms), 1);
@@ -4746,7 +4764,8 @@ impl Gemma4Engine {
         // ---- DECODE, speculative: an engine loaded with a drafter ----
         if crate::verified::spec_request_runs_drafter(
             self.specrt.is_some() && self.spec_on,
-            params.non_speculative,
+            // logprobs: read in the plain loop, which synchronises on every row
+            params.non_speculative || params.logprobs.is_some(),
         ) && crate::circuit_breaker::fast_paths_kept()
             // (a circuit breaker with nudges keeps its requests in the plain loop, and teacher
             // forcing its requests too: the forced token replaces the engine's after every step)
@@ -4841,7 +4860,7 @@ impl Gemma4Engine {
                 sampled,
                 self.samp_ready,
                 params.force_tokens.is_some(),
-                params.k0_plain,
+                params.k0_plain || params.logprobs.is_some(),
                 params.sample_check,
             );
         if ahead {
@@ -4972,6 +4991,7 @@ impl Gemma4Engine {
             };
             let next_tok = self.apply_force(params, decode_steps + 1, next_tok, step_logits, &mut forcing)?;
             ins_rt::step(self, ins_rt::Path::K0, tl, 1, cursor_val, cur_tok, &[next_tok], 1)?;
+            self.push_logprob(step_logits, params, next_tok)?;
 
             decode_steps += 1;
             budget.record_emitted(1);

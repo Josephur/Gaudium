@@ -108,6 +108,11 @@ sampler's chosen token. If a mask leaves no valid continuation, the request ends
 with an error and its lane is released. The batched K = 0 recipe reserves one BF16
 vocabulary row per slot and copies only requested rows back to the host.
 
+On Gemma 4 and Inkling 2 served one request at a time, a request with `logprobs` runs the
+plain K = 0 loop: no drafter and no enqueue-ahead, so the host reads each token's logits
+row after its launch. Inkling 2's row is soft-capped on the host as its sampler caps it.
+In lanes, both refuse `logprobs` with a 400.
+
 **Audio.** Check `modalities.audio` in `/props` before sending a clip. The
 [Gemma 4 audio guide](gemma4-audio.md) covers WAV input on E2B, E4B and
 12B with the image path loaded. The Web UI sends 16 kHz mono 16-bit WAV. Set

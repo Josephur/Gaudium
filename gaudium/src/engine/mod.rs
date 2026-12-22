@@ -1096,7 +1096,8 @@ pub struct BuildRequest<'a> {
 
 /// Engines that read every emitted token's logits row out for per-token log-probabilities
 /// (`GenParams::logprobs`): the Qwen3 / Qwen3.5 / Qwen3.8 engine (single-stream and in lanes)
-/// and Qwen4-MoE (single-stream and in lanes), plus batched Muse Glimmer.
+/// and Qwen4-MoE (single-stream and in lanes), batched Muse Glimmer, and single-stream Gemma 4
+/// and Inkling 2 (whose logprob requests run the plain `K = 0` loop, synchronised on every row).
 pub fn has_logprob_readout(family: ModelFamily, lanes: usize) -> bool {
     match family {
         ModelFamily::Qwen3
@@ -1105,15 +1106,16 @@ pub fn has_logprob_readout(family: ModelFamily, lanes: usize) -> bool {
         | ModelFamily::Qwen35Moe
         | ModelFamily::Qwen4Moe => true,
         ModelFamily::MuseGlimmer => lanes > 1,
-        ModelFamily::Gemma4 | ModelFamily::Gemma4Assistant | ModelFamily::Inkling2 => false,
+        ModelFamily::Gemma4 | ModelFamily::Inkling2 => lanes <= 1,
+        ModelFamily::Gemma4Assistant => false,
     }
 }
 
 /// Whether a speculative step of `family`'s engine, on one lane with a chain drafter, reads the
 /// log-probabilities of the tokens it emits (`slot_uses_spec_req`'s `spec_logprobs_ok`): the
-/// Qwen3 / Qwen3.5 / Qwen3.8 engine does; Qwen4-MoE runs such a request at `K = 0`. Muse Glimmer
-/// keeps its answer from before this was a list (it reads none on one lane:
-/// [`has_logprob_readout`]); Gemma 4 and Inkling 2 read none at all. Every family answers.
+/// Qwen3 / Qwen3.5 / Qwen3.8 engine does; Qwen4-MoE, Gemma 4 and Inkling 2 run such a request at
+/// `K = 0`. Muse Glimmer keeps its answer from before this was a list (it reads none on one lane:
+/// [`has_logprob_readout`]). Every family answers.
 pub fn spec_logprobs(family: ModelFamily) -> bool {
     match family {
         ModelFamily::Qwen3
@@ -1422,7 +1424,8 @@ mod tests {
         for fam in [ModelFamily::Gemma4, ModelFamily::Inkling2] {
             for lanes in [1, 3] {
                 assert!(!applies_penalties(fam, lanes), "{fam:?} lanes={lanes}");
-                assert!(!has_logprob_readout(fam, lanes), "{fam:?} lanes={lanes}");
+                // single-stream only: the lanes engines have no readout yet
+                assert_eq!(has_logprob_readout(fam, lanes), lanes == 1, "{fam:?} lanes={lanes}");
             }
         }
     }
