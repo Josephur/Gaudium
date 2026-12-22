@@ -552,9 +552,6 @@ impl Bound<'_> {
         let t = |s: &str| self.t(&key(s));
         let fp8 = self.p.layout.fp8_experts();
         if self.p.rows > 8 {
-            if fp8 {
-                return Err("FP8 Direct experts run in steps of up to 8 rows".into());
-            }
             return self.grouped(l, storage, offset);
         }
         let (xg, act) = if fp8 { ("mw_xg8", "mw_ACT8") } else { ("mw_xg2", "mw_ACT") };
@@ -1144,10 +1141,11 @@ mod tests {
             let mut spec = crate::engine::qwen4::tests::spec_35b();
             spec.fp8_weights = dense;
             spec.fp8_moe_experts = !dense;
-            for t in [1, 2, 4, 8] {
-                let p = RowsPlan::build_ctx_capped(&spec, t, 8192, 8)?;
+            let cases = [1, 2, 4, 8].map(|t| (t, 8192, 8)).into_iter().chain([(32, 4096, 64), (64, 4096, 64)]);
+            for (t, ctx, widest) in cases {
+                let p = RowsPlan::build_ctx_capped(&spec, t, ctx, widest)?;
                 let lib = proof(&p, Path::new(&dir), false)?;
-                let auth = lib.authenticate(rows::Rows::new(t as u32)?)?;
+                let auth = lib.authenticate(rows::Rows::new(t.min(8) as u32)?)?;
                 let [model, scratch, id_lines, routes] = storage(&p)?;
                 let seq = Bound {
                     p: &p,
@@ -1172,8 +1170,15 @@ mod tests {
             let mut spec = crate::engine::qwen4::tests::spec_35b();
             spec.fp8_weights = dense;
             spec.fp8_moe_experts = !dense;
-            for t in [1, 2, 4, 8] {
-                let p = RowsPlan::build_ctx_capped(&spec, t, 8192, 8)?;
+            // Row passes at a long context, grouped passes at 4096 with and
+            // without the prompt commit.
+            let cases = [1, 2, 4, 8].map(|t| (t, 8192, 8, false)).into_iter().chain([
+                (32, 4096, 64, false),
+                (64, 4096, 64, false),
+                (64, 4096, 64, true),
+            ]);
+            for (t, ctx, widest, commit) in cases {
+                let p = RowsPlan::build_ctx_capped(&spec, t, ctx, widest)?;
                 let [model, scratch, id_lines, routes] = storage(&p)?;
                 let mut last = None;
                 for odd in [false, true] {
@@ -1182,7 +1187,7 @@ mod tests {
                         b: p.bind(model, scratch)?,
                         odd,
                         id_lines,
-                        prefill_commit: false,
+                        prefill_commit: commit,
                     }
                     .lower(routes)
                     .map_err(|e| format!("T{t} dense={dense}: {e}"))?;
@@ -1194,9 +1199,11 @@ mod tests {
                     };
                     assert_eq!(files(crate::engine::direct_fp8::CHSCALE_FILE), if dense { 100 } else { 0 });
                     assert_eq!(files("#native_cast_2048"), if dense { 80 } else { 0 });
-                    for f in [rows::GATHER_FP8, rows::SWIGLU_FP8, rows::COMB_FP8] {
+                    for f in [rows::GATHER_FP8, rows::COMB_FP8] {
                         assert_eq!(files(f), 40, "{f}");
                     }
+                    let batches = if t > 8 { route_batches(t) as usize } else { 1 };
+                    assert_eq!(files(rows::SWIGLU_FP8), 40 * batches);
                     let fp8_kernels = [
                         "gdn_postd_fp8_k16r2s_gaudi2.o",
                         "attn_post_f32_fp8_g2q8_gaudi2.o",
@@ -1206,7 +1213,9 @@ mod tests {
                     let fused: usize = fp8_kernels.iter().map(|f| files(f)).sum();
                     assert_eq!(fused, if dense { 30 + 10 + 40 + 40 } else { 0 });
                     let routed = seq.ops.iter().filter(|w| matches!(w, Work::Routed(..))).count();
-                    assert_eq!(routed, 80);
+                    let batches = if t > 8 { route_batches(t) as usize } else { 1 };
+                    assert_eq!(routed, 80 * batches);
+                    assert_eq!(files(group::GROUP_TRIM) + files(group::COMB_PAD), 0);
                     let shape = (seq.published.clone(), seq.stock, edges(&seq.ops));
                     assert!(last.as_ref().is_none_or(|l| *l == shape));
                     last = Some(shape);
