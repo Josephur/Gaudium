@@ -245,17 +245,6 @@ fn draft_skip() -> bool {
     std::env::var("GAUDIUM_DIRECT_DRAFT_SKIP").map_or(true, |v| v.trim() != "0")
 }
 
-/// GAUDIUM_DIRECT_SOB_AUDIT=N: after each program the host reads only the
-/// sync counters that program signals, reads all eight every N programs
-/// (default 64) and before any result is read back. 0 restores the full
-/// read after every program.
-fn sob_audit() -> Option<std::num::NonZeroU32> {
-    match std::env::var("GAUDIUM_DIRECT_SOB_AUDIT") {
-        Ok(v) => v.trim().parse().ok().and_then(std::num::NonZeroU32::new),
-        Err(_) => std::num::NonZeroU32::new(64),
-    }
-}
-
 fn raw(xs: &[u32]) -> Vec<u8> {
     xs.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
@@ -1023,9 +1012,7 @@ pub(super) fn run(
         let report = super::engine::report(&layout, extra, ledger, choice.plan)?;
         super::engine::publish(&report, &live);
         s.set_completion_spin_limit(Duration::from_millis(10))?;
-        if let Some(n) = sob_audit() {
-            s.set_sob_audit_interval(Some(n))?;
-        }
+        crate::engine::direct_trace::configure_sob_audit(&mut s)?;
         let slab = s.alloc_hbm(layout.bytes)?;
         let scratch = s.alloc_hbm(step::chunk::storage(layout.prompt_rows))?;
         let values8 = match step::pages::values8_bytes(&layout) {

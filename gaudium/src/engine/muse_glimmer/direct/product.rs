@@ -19,6 +19,9 @@ pub(super) enum Format {
     Fp8Nk,
     /// DFlash2 drafter dense projection (same MME form, drafter shapes).
     DraftNk,
+    /// DFlash2 drafter FP8-143 projection (drafter layers and drafter-only FP8 `lm_head`;
+    /// the target's BF16 `lm_head` is never touched).
+    DraftFp8Nk,
     /// Attention `Q @ K^T` -> F32 scores (`BLayout::Nk`).
     Scores,
     /// Attention `P @ V` -> BF16 context (`BLayout::Kn`).
@@ -86,6 +89,17 @@ impl Dense {
     pub(super) const fn draft_nk(m: u32, k: u32, n: u32) -> Self {
         Self {
             kind: Format::DraftNk,
+            m,
+            k,
+            n,
+            batches: 1,
+        }
+    }
+
+    /// DFlash2 drafter FP8-143 dense projection (`[N, K]` FP8 codes, bias 7).
+    pub(super) const fn draft_fp8_nk(m: u32, k: u32, n: u32) -> Self {
+        Self {
+            kind: Format::DraftFp8Nk,
             m,
             k,
             n,
@@ -190,6 +204,23 @@ impl Dense {
                     return Err(format!("unqualified DFlash2 draft matrix shape {self:?}").into());
                 }
             }
+            Format::DraftFp8Nk => {
+                // TODO(rusty-bends-overhaul): drafter FP8 projections cover only the 16-row draft
+                // pass (`o_proj`, MLP, and the drafter-only FP8 `lm_head`), never the target readout.
+                if self.batches != 1 || !(1..=16).contains(&self.m) {
+                    return Err(format!("unsupported DFlash2 FP8 draft shape {self:?}").into());
+                }
+                let ok = matches!(
+                    (self.k, self.n),
+                    (super::DG_Q_DIM, HIDDEN)
+                        | (HIDDEN, INTER)
+                        | (INTER, HIDDEN)
+                        | (HIDDEN, VOCAB_PAD)
+                );
+                if !ok {
+                    return Err(format!("unqualified DFlash2 FP8 draft shape {self:?}").into());
+                }
+            }
             Format::Scores => {
                 if (self.batches != N_KV_HEADS && self.batches != super::DG_KV_HEADS)
                     || self.k != HEAD_DIM
@@ -220,11 +251,11 @@ impl Dense {
         self.validate_shape()?;
         let c = match self.kind {
             Format::Scores => size(self.m, self.n, 4)?,
-            Format::Values | Format::Bf16Nk | Format::DraftNk | Format::Fp8Nk => {
+            Format::Values | Format::Bf16Nk | Format::DraftNk | Format::Fp8Nk | Format::DraftFp8Nk => {
                 size(self.m, self.n, 2)?
             }
         };
-        let ab = if self.kind == Format::Fp8Nk { 1 } else { 2 };
+        let ab = if matches!(self.kind, Format::Fp8Nk | Format::DraftFp8Nk) { 1 } else { 2 };
         Ok([size(self.m, self.k, ab)?, size(self.k, self.n, ab)?, c])
     }
 
@@ -298,7 +329,7 @@ impl Dense {
                     }
                     out.push(Operation::Gemm(g));
                 }
-                Format::Fp8Nk => {
+                Format::Fp8Nk | Format::DraftFp8Nk => {
                     // Every qualified shape has K in 4096..=32768 (multiple of 128) and N a
                     // multiple of 512: the packed long-NK walk (one full-K reduction per
                     // output, so a row's result does not depend on M) or the 512-row panel.
@@ -523,6 +554,19 @@ mod tests {
             let ops = d.products(reserve(d)).unwrap_or_else(|e| panic!("{d:?}: {e}"));
             assert_eq!(ops.len(), 1);
         }
+        for (k, n) in [
+            (super::super::DG_Q_DIM, HIDDEN),
+            (HIDDEN, INTER),
+            (INTER, HIDDEN),
+            (HIDDEN, VOCAB_PAD),
+        ] {
+            let d = Dense::draft_fp8_nk(16, k, n);
+            let ops = d.products(reserve(d)).unwrap_or_else(|e| panic!("{d:?}: {e}"));
+            assert_eq!(ops.len(), 1);
+            let Operation::Gemm(g) = ops[0] else { panic!("expected FP8 draft GEMM") };
+            assert!(g.tile_count() <= 64);
+        }
+        assert!(Dense::draft_fp8_nk(16, HIDDEN, super::super::DG_KV_DIM).bytes().is_err());
         let dsc = Dense::dg_attn_scores(64, SWA_RING);
         assert_eq!(dsc.products(reserve(dsc)).unwrap().len(), 8);
         let dpv = Dense::dg_attn_values(64, SWA_RING);

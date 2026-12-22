@@ -331,6 +331,8 @@ pub(super) trait Target {
     fn absorb(&mut self) -> Result<()>;
     /// One `T = 1` step. Return the target pick after `token` at `pos`.
     fn step(&mut self, token: u32, pos: u32) -> Result<u32>;
+    /// Positions the target's KV holds. Every launch stays below it.
+    fn context(&self) -> u32;
     /// The step hook: of the `width`-row pass at `pos`, the first `rows`
     /// rows are final (their inputs are the anchor and emitted tokens).
     fn committed(&mut self, _pos: u32, _width: u32, _rows: usize) -> Result<()> {
@@ -348,6 +350,9 @@ pub(super) struct Plan<'a> {
     pub(super) source: Source,
     pub(super) pace: Option<Pace>,
     pub(super) prompt_len: usize,
+    /// Prompt tokens (with image/video placeholder positions masked to `-1`)
+    /// for lossless longest-suffix prompt lookup (`engine::spec_lookup`).
+    pub(super) prompt_history: Option<&'a [i32]>,
     /// The target token after the last prompt row (prefill readout).
     pub(super) first: u32,
     pub(super) max_new: usize,
@@ -430,12 +435,14 @@ pub(super) fn decode(
     if plan.max_new == 0 {
         return Ok(out);
     }
-    // TODO(rusty-bends-overhaul): prompt_len + max_new <= MAX_CTX keeps every committed
-    // position inside the allocated KV; a block is launched only when its 16 rows fit.
-    if plan.prompt_len == 0 || plan.prompt_len + plan.max_new > MAX_CTX as usize {
-        return Err(Fail::Host(
-            "block verification exceeds the 1048576 context".into(),
-        ));
+    // TODO(rusty-bends-overhaul): prompt_len + max_new <= target.context() keeps every
+    // committed position inside the allocated KV; a block is launched only when its 16
+    // rows fit below target.context(), else the tail falls back to T = 1 steps.
+    let limit = target.context().min(MAX_CTX);
+    if plan.prompt_len == 0 || plan.prompt_len + plan.max_new > limit as usize {
+        return Err(Fail::Host(format!(
+            "block verification exceeds the {limit} context"
+        )));
     }
     if plan.first as usize >= VOCAB {
         return Err(Fail::Device(
@@ -446,6 +453,16 @@ pub(super) fn decode(
     let timing = std::env::var_os("GAUDIUM_MG_TIMING").is_some();
     let debug = std::env::var_os("GAUDIUM_MG_DRAFT_DEBUG").is_some();
     let mut step = 0u64;
+    let lookup_min = if plan.source == Source::Assistant && plan.pace.is_none() {
+        crate::engine::qwen3::spec::lookup::prompt_lookup_min()
+    } else {
+        None
+    };
+    let mut lookup = lookup_min.and_then(|_| {
+        plan.prompt_history
+            .map(crate::engine::qwen3::spec::lookup::SuffixLookup::new)
+    });
+    let mut lookup_hits = 0u64;
 
     live.first_token(Some(prefill_ms), 1);
     let mut alive = Emitter {
@@ -455,6 +472,9 @@ pub(super) fn decode(
         on_token: &mut *on_token,
     }
     .push(plan.first);
+    if let Some(lk) = lookup.as_mut() {
+        lk.push(plan.first as i32);
+    }
     if alive && plan.source == Source::Assistant && plan.pace.is_some() {
         fusion.call(Call::Anchor).map_err(Fail::Host)?;
     }
@@ -466,11 +486,11 @@ pub(super) fn decode(
         }
         let anchor = *out.generated.last().expect("an emitted anchor") as u32;
         let pos = (plan.prompt_len + out.generated.len() - 1) as u32;
-        if pos >= MAX_CTX {
+        if pos >= limit {
             break;
         }
         let t0 = Instant::now();
-        let room = pos + ROWS <= MAX_CTX;
+        let room = pos + ROWS <= limit;
         let seed = if room && plan.source == Source::Seed {
             let answer = fusion.call(Call::SeedChain).map_err(Fail::Host)?;
             if let Some(t) = &twin {
@@ -517,6 +537,15 @@ pub(super) fn decode(
         if let Some(answer) = seed {
             check_block(&answer, anchor as i32).map_err(Fail::Host)?;
             ids = answer;
+        } else if let Some(prop) = lookup
+            .as_ref()
+            .zip(lookup_min)
+            .and_then(|(lk, nmin)| lk.propose(DRAFT_K, nmin, VOCAB as i32))
+        {
+            for (slot, &tok) in ids[1..].iter_mut().zip(&prop) {
+                *slot = tok;
+            }
+            lookup_hits += 1;
         } else {
             let path = target.draft(anchor, pos).map_err(Fail::device)?;
             for (slot, &tok) in ids[1..].iter_mut().zip(&path) {
@@ -587,6 +616,11 @@ pub(super) fn decode(
             }
         }
         let emitted = out.generated.len() - before;
+        if let Some(lk) = lookup.as_mut() {
+            for &tok in &out.generated[before..] {
+                lk.push(tok);
+            }
+        }
         // TODO(rusty-bends-overhaul): a pass that reached emission emits at
         // least one token, and its first `emitted` rows read only the anchor
         // and emitted tokens.
@@ -616,6 +650,12 @@ pub(super) fn decode(
             target.absorb().map_err(Fail::device)?;
         }
     }
+    if timing && lookup_hits > 0 {
+        eprintln!(
+            "[mg-timing] prompt_lookup: hits={lookup_hits}/{} blocks",
+            out.blocks
+        );
+    }
     Ok(out)
 }
 
@@ -637,6 +677,8 @@ mod tests {
         absorbs: usize,
         draft_noise: u32,
         poison_at: Option<u64>,
+        /// Positions the toy KV holds (`Target::context`).
+        limit: u32,
     }
 
     fn next(prev: u32, cur: u32, pos: u32) -> u32 {
@@ -658,12 +700,13 @@ mod tests {
                 absorbs: 0,
                 draft_noise: 3,
                 poison_at: None,
+                limit: MAX_CTX,
             }
         }
         fn write(&mut self, pos: u32, tok: u32) -> u32 {
             let p = pos as usize;
             assert!(p <= self.kv.len(), "a row was fed past a gap at {p}");
-            assert!(p < MAX_CTX as usize);
+            assert!(p < self.limit as usize);
             if p == self.kv.len() {
                 self.kv.push(tok);
             } else {
@@ -705,7 +748,7 @@ mod tests {
             Ok(path)
         }
         fn verify(&mut self, block: &[u32; BLOCK], pos: u32) -> Result<[u32; BLOCK]> {
-            assert!(pos + ROWS <= MAX_CTX, "block past the context");
+            assert!(pos + ROWS <= self.limit, "block past the context");
             assert!(block.iter().all(|&t| (t as usize) < VOCAB));
             self.verifies.push((pos, *block));
             let mut out = [0u32; BLOCK];
@@ -724,6 +767,9 @@ mod tests {
         fn step(&mut self, token: u32, pos: u32) -> Result<u32> {
             self.steps += 1;
             Ok(self.write(pos, token))
+        }
+        fn context(&self) -> u32 {
+            self.limit
         }
     }
 
@@ -812,6 +858,7 @@ mod tests {
             source,
             pace,
             prompt_len: prompt.len(),
+            prompt_history: None,
             first,
             max_new,
             stops,
@@ -1258,11 +1305,19 @@ mod tests {
 
     #[test]
     fn the_last_rows_of_the_context_fall_back_to_single_steps() {
+        // A KV sized below MAX_CTX (from --max-ctx) and the full 1M both bound blocks.
+        for limit in [262_144u32, MAX_CTX] {
+            last_rows_fall_back_at(limit);
+        }
+    }
+
+    fn last_rows_fall_back_at(limit: u32) {
         // 20 positions before the limit: one block fits, the rest are T=1 steps.
-        let start = MAX_CTX as usize - 20;
+        let start = limit as usize - 20;
         let tail = [91u32, 92];
         let mut toy = Toy {
             kv: vec![5; start],
+            limit,
             ..Toy::new(&[])
         };
         toy.kv[start - 1] = tail[0];
@@ -1270,6 +1325,7 @@ mod tests {
         let reference = {
             let mut t = Toy {
                 kv: toy.kv.clone(),
+                limit,
                 ..Toy::new(&[])
             };
             let mut tok = first;
@@ -1286,12 +1342,14 @@ mod tests {
             let mut run_toy = Toy {
                 kv: toy.kv.clone(),
                 draft_noise: 2,
+                limit,
                 ..Toy::new(&[])
             };
             let plan = Plan {
                 source,
                 pace: Some(ACTIVE),
                 prompt_len: start + 1,
+                prompt_history: None,
                 first,
                 max_new: 19,
                 stops: &stops,
@@ -1316,7 +1374,7 @@ mod tests {
             let mut on_token = |t: i32| seen.borrow_mut().push(t);
             let out = decode(&mut run_toy, &mut flat, &plan, &live(), 1.0, &mut on_token).unwrap();
             assert_eq!(out.generated, reference[..19]);
-            assert!(run_toy.verifies.iter().all(|(p, _)| p + ROWS <= MAX_CTX));
+            assert!(run_toy.verifies.iter().all(|(p, _)| p + ROWS <= limit));
             assert!(run_toy.steps > 0, "{source:?}");
             assert_eq!(out.launches, out.blocks + run_toy.steps as u64);
             assert_eq!(out.drafted, out.blocks * WIDTH);
@@ -1550,6 +1608,7 @@ mod tests {
                 source: Source::Seed,
                 pace: Some(pace),
                 prompt_len: prompt.len(),
+                prompt_history: None,
                 first,
                 max_new: 50,
                 stops: &stops,
@@ -1594,5 +1653,52 @@ mod tests {
         assert_eq!(Pace::of(&twin).limit, 0);
         assert!(twin.due(3));
         assert!(CAPTURE.twin().due(0));
+    }
+
+    #[test]
+    fn prompt_lookup_skips_drafter_and_matches_k0_on_repeating_suffix() {
+        let prompt2: Vec<u32> = (100..130).collect();
+        let first_tok = Toy::reference(&prompt2, 1)[0] as u32;
+        let mut prompt: Vec<u32> = Vec::new();
+        prompt.extend(100..108);
+        prompt.push(first_tok);
+        prompt.extend(300..320);
+        prompt.extend(100..108);
+        let mut pre = Toy::new(&prompt[..prompt.len() - 1]);
+        let first = pre.write((prompt.len() - 1) as u32, *prompt.last().unwrap());
+        // Place the exact `[100..108, first]` into `prompt_history` (same length as prompt):
+        let mut history: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
+        history[8] = first as i32;
+        let reference = Toy::reference(&prompt, 24);
+        let mut toy = Toy {
+            kv: pre.kv,
+            ..Toy::new(&[])
+        };
+        let mut head = Head::new(&prompt, 0);
+        let cancel = AtomicBool::new(false);
+        let stops = Stops::default();
+        let plan = Plan {
+            source: Source::Assistant,
+            pace: None,
+            prompt_len: prompt.len(),
+            prompt_history: Some(&history),
+            first,
+            max_new: 24,
+            stops: &stops,
+            cancel: &cancel,
+        };
+        let mut emitted = Vec::new();
+        let out = decode(&mut toy, &mut head, &plan, &live(), 1.0, &mut |t| {
+            emitted.push(t)
+        })
+        .unwrap();
+        assert_eq!(out.generated, reference);
+        assert_eq!(emitted, reference);
+        assert!(
+            (toy.drafts as u64) < out.blocks,
+            "expected prompt lookup to skip at least one draft call (drafts={}, blocks={})",
+            toy.drafts,
+            out.blocks
+        );
     }
 }

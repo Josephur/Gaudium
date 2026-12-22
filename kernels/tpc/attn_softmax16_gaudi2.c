@@ -60,7 +60,7 @@
 // index space 2-D: dim0 = R, dim1 = B.   scalars: T, nch, coff, pbase (key position of the node's first chunk)
 #define WRA MkWrA(0b11, 0b11, 0b11, 0b11)
 #define MOVDG_ALL(a, s0, s1, s2, s3, inc) v_f32_mov_dual_group_all_b((a), 0xFFFFFFFF, s0, s1, s2, s3, WRA, (inc))
-#if defined(PF8) && defined(POLY8)
+#if defined(POLY8)
 #define S16_V2
 #endif
 #ifdef S16_V2
@@ -140,6 +140,13 @@ static inline bfloat128 vperm_bf16(bfloat128 a, uchar256 pswap, uchar256 pint)
 #define S16_ZERO(j0_) for (int _j = (j0_); _j < C; _j += 128) { int5 _oc = {_j, row, b, 0, 0}; v_bf16_st_tnsr(_oc, P, zz); }
 #define S16_ZEROR(j0_, r_) for (int _j = (j0_); _j < C; _j += 128) { int5 _oc = {_j, (r_), b, 0, 0}; bfloat128 _zz = 0.f; v_bf16_st_tnsr(_oc, P, _zz); }
 #define S16_ZEROP(j0_, r_) S16_ZEROR(j0_, r_) S16_ZEROR(j0_, (r_) + 1)
+#ifdef S16_V2
+#define S16_ZEROP7(j0_, r_) { const bfloat128 _zz = 0.f; \
+    for (int _j = (j0_); _j < C; _j += 256) { \
+        int5 _o0 = {_j, (r_), b, 0, 0}, _o1 = {_j + 128, (r_), b, 0, 0}, _o2 = {_j, (r_) + 1, b, 0, 0}, _o3 = {_j + 128, (r_) + 1, b, 0, 0}; \
+        v_bf16_st_tnsr(_o0, P, _zz); v_bf16_st_tnsr(_o1, P, _zz); v_bf16_st_tnsr(_o2, P, _zz); v_bf16_st_tnsr(_o3, P, _zz); } }
+#define S16_ZEROP8(r_) S16_ZEROP7(0, r_)
+#endif
 #endif
 #ifdef S16_CLAMP   // A/B build: an explicit clamp instead of the saturating convert
 #define S16_D(x_, m_) v_bf16_max_b(v_bf16_sub_b((x_), (m_)), (bfloat128)-32256.0f)

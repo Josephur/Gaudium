@@ -114,6 +114,31 @@ pub(crate) fn capture(s: &mut DagSession, dag: &PreparedDag) -> Result<(Split, V
     Ok((Split::of(cover.span_ticks, &cover.ticks), steps.into_values().collect()))
 }
 
+/// `GAUDIUM_DIRECT_SOB_AUDIT=N`: after each program the host reads only the
+/// sync counters that program signals, and reads all eight every `N` programs
+/// (default 64) and on [`DagSession::audit_sobs`] before any result readback.
+/// `0` restores the full read after every program.
+pub(crate) fn sob_audit_interval() -> Option<std::num::NonZeroU32> {
+    parse_sob_audit(std::env::var("GAUDIUM_DIRECT_SOB_AUDIT").ok().as_deref())
+}
+
+fn parse_sob_audit(value: Option<&str>) -> Option<std::num::NonZeroU32> {
+    match value {
+        Some(v) => v.trim().parse().ok().and_then(std::num::NonZeroU32::new),
+        None => std::num::NonZeroU32::new(64),
+    }
+}
+
+/// Apply the shared Direct-SCAL sync-counter audit cadence to `s`.
+/// Callers must call [`DagSession::audit_sobs`] before relying on host
+/// readbacks of device outputs when an interval is active.
+pub(crate) fn configure_sob_audit(s: &mut DagSession) -> Result<(), Error> {
+    if let Some(n) = sob_audit_interval() {
+        s.set_sob_audit_interval(Some(n))?;
+    }
+    Ok(())
+}
+
 /// Bases listed in a profile variable (`"7680,32256"`); an unlisted form such as `1` or an
 /// empty value selects base 0.
 pub(crate) fn bases(value: &str) -> Vec<u32> {
@@ -158,6 +183,7 @@ pub(crate) fn run_marked(s: &mut DagSession, seq: &[&PreparedDag], streamed: boo
     if !reports(call) {
         match (streamed, seq) {
             (true, [one]) => drop(s.run_streamed(one)?),
+            (true, _) => drop(s.run_sequence_streamed(seq)?),
             _ => drop(s.run_sequence(seq)?),
         }
         return Ok(());
@@ -329,5 +355,13 @@ mod tests {
     fn bases_parse() {
         assert_eq!(bases("7680, 32256"), [7680, 32256]);
         assert_eq!(bases("yes"), [0]);
+    }
+
+    #[test]
+    fn sob_audit_defaults_to_64_and_disables_on_zero() {
+        assert_eq!(parse_sob_audit(None).map(std::num::NonZeroU32::get), Some(64));
+        assert_eq!(parse_sob_audit(Some("0")), None);
+        assert_eq!(parse_sob_audit(Some(" 32 ")).map(std::num::NonZeroU32::get), Some(32));
+        assert_eq!(parse_sob_audit(Some("bad")), None);
     }
 }

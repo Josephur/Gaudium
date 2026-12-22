@@ -178,10 +178,6 @@ fn merged_queues() -> bool {
     })
 }
 
-// Head starts for the second tile, in tenths of a microsecond.
-const SCORED_BIASES: [i64; 11] = [0, -25, 25, -50, 50, -100, 100, -200, 200, -400, 400];
-const SCORED_PRIORITIES: [i64; 6] = [0, 3, 7, 15, 30, 60];
-
 /// A call's weight when merges are scored, from its list estimate `t` in
 /// tenths of a microsecond: matrix products and F32 dense calls at 137%,
 /// TPC launches at 112%, and an attention fold at 100 us instead of its
@@ -209,104 +205,16 @@ fn scored_merge() -> bool {
 // Each section in its own order, one queue per tile and engine. A call
 // leaves its queue once its inputs are expected to be ready.
 fn joint_queues(b: &DagBinder<'_>, parts: [&Section; 2], lib: &Ready<'_>) -> Result<Vec<Node>> {
-    let mut input = vec![];
-    let mut work = vec![];
-    let mut queues: [Vec<usize>; 4] = Default::default();
-    for (s, part) in parts.into_iter().enumerate() {
-        let start = input.len();
-        let (nodes, time) = if part.list {
-            list::schedule_timed(b, part.gated(b, lib)?, &part.gated_times()?)?
+    let build = |part: &Section| -> Result<(Vec<Node>, Vec<u32>)> {
+        if part.list {
+            list::schedule_timed(b, part.gated(b, lib)?, &part.gated_times()?)
         } else {
-            (part.gated(b, lib)?, part.gated_times()?)
-        };
-        if nodes.len() != time.len() {
-            return Err("missing paired estimates".into());
+            Ok((part.gated(b, lib)?, part.gated_times()?))
         }
-        for (mut n, time) in nodes.into_iter().zip(time) {
-            for a in &mut n.after {
-                *a += start;
-            }
-            let engine = match n.op {
-                Operation::Tpc(_) => 1,
-                Operation::Edma(_) => return Err("paired tiles copy with EDMA".into()),
-                _ => 0,
-            };
-            let q = &mut queues[2 * s + engine];
-            let mut after = n.after.clone();
-            if let Some(&prior) = q.last() {
-                after.push(prior);
-            }
-            q.push(input.len());
-            input.push(Some((n, time)));
-            work.push(stagger::Job {
-                engine,
-                after,
-                time: time.max(1),
-            });
-        }
-    }
-    let merged = if scored_merge() {
-        // Score more merges with dispatch barriers and engine latencies;
-        // a tie keeps the plain merge. The merges are also tried with the
-        // scored weights.
-        let (nodes, est): (Vec<_>, Vec<_>) = input
-            .iter()
-            .map(|x| x.as_ref().map(|(n, t)| (n.clone(), *t)))
-            .collect::<Option<Vec<_>>>()
-            .ok_or("repeated paired call")?
-            .into_iter()
-            .unzip();
-        let est = nodes.iter().zip(est).map(|(n, t)| scored(&n.op, t)).collect::<Vec<_>>();
-        let scaled = work
-            .iter()
-            .zip(&input)
-            .map(|(j, x)| stagger::Job {
-                engine: j.engine,
-                after: j.after.clone(),
-                time: x.as_ref().map_or(j.time, |(n, _)| scored(&n.op, j.time)),
-            })
-            .collect::<Vec<_>>();
-        let mut wide = stagger::orders(&work, &queues, &SCORED_PRIORITIES, &SCORED_BIASES)?;
-        wide.extend(stagger::orders(&scaled, &queues, &SCORED_PRIORITIES, &SCORED_BIASES)?);
-        list::best_order(
-            &nodes,
-            &est,
-            std::iter::once(stagger::order(&work, &queues)?).chain(wide.into_iter().map(|x| x.1)),
-        )?
-    } else {
-        stagger::order(&work, &queues)?
     };
-    let mut seen = vec![usize::MAX; work.len()];
-    let mut out = Vec::with_capacity(work.len());
-    for k in merged {
-        let (mut n, _) = input[k].take().ok_or("repeated paired call")?;
-        for a in &mut n.after {
-            *a = seen[*a];
-            if *a >= out.len() {
-                return Err("paired order reversed an edge".into());
-            }
-        }
-        n.after.sort_unstable();
-        seen[k] = out.len();
-        out.push(n);
-    }
-    if out.len() != work.len() {
-        return Err("missing paired call".into());
-    }
-    let edges = out.iter().map(|n| n.after.clone()).collect::<Vec<_>>();
-    let checked = b
-        .with_tiled_dependencies(out)
-        .map_err(|e| format!("paired tiles: {e}"))?;
-    if checked.len() != edges.len()
-        || checked.iter().zip(&edges).any(|(n, e)| {
-            let mut got = n.after.clone();
-            got.sort_unstable();
-            got != *e
-        })
-    {
-        return Err("paired 512-row tiles share a view".into());
-    }
-    Ok(checked)
+    let streams = [build(parts[0])?, build(parts[1])?];
+    let score_fn: Option<&dyn Fn(&Operation, u32) -> u32> = scored_merge().then_some(&scored);
+    list::merge_pair(b, streams, &[], score_fn)
 }
 
 impl Stage {

@@ -8,6 +8,7 @@
 //! order changes, and the SDK must infer the same dependencies from it.
 //! The caller estimates each node (tenths of a microsecond).
 use g2cf_exec::{
+    arena::Span,
     packets::dag::{Node, Operation},
     runtime::dag::DagBinder,
 };
@@ -301,6 +302,221 @@ pub(crate) fn schedule_timed(
         return Err("list schedule changed dataflow".into());
     }
     Ok((checked, time))
+}
+
+/// One operation in a two-tile merged engine schedule, shared by paired prompt
+/// pipelines across Direct model families.
+///
+/// Each independent tile contributes one ready queue per compute engine
+/// (`0 = MME`, `1 = TPC`). Within each queue the caller's issue order is kept,
+/// and cross-engine inputs must complete before an operation leaves its queue.
+pub(crate) struct MergeJob {
+    pub(crate) engine: usize,
+    pub(crate) after: Vec<usize>,
+    pub(crate) time: u32,
+}
+
+/// The merge of four engine queues (two tiles × two engines) with the earliest
+/// finish in a two-engine model without dispatch barriers.
+pub(crate) fn merge_order(work: &[MergeJob], queues: &[Vec<usize>; 4]) -> Result<Vec<usize>> {
+    let mut best = u32::MAX;
+    let mut chosen = vec![];
+    for (finish, ord) in merge_orders(work, queues, &[0, 3, 7, 15], &[0, -25, 25, -100, 100])? {
+        if finish < best {
+            best = finish;
+            chosen = ord;
+        }
+    }
+    Ok(chosen)
+}
+
+/// Every earliest-start merge of the four engine queues, one per critical-path
+/// priority (percent) and second-tile head start (tenths of a microsecond),
+/// each paired with the later of its two engine completion times.
+pub(crate) fn merge_orders(
+    work: &[MergeJob],
+    queues: &[Vec<usize>; 4],
+    priorities: &[i64],
+    biases: &[i64],
+) -> Result<Vec<(u32, Vec<usize>)>> {
+    let mut tail = work.iter().map(|j| j.time).collect::<Vec<_>>();
+    for (k, job) in work.iter().enumerate().rev() {
+        if job.time == 0 || job.engine >= 2 {
+            return Err("invalid prompt work".into());
+        }
+        for &a in &job.after {
+            if a >= k {
+                return Err("invalid prompt predecessor".into());
+            }
+            tail[a] = tail[a].max(
+                work[a]
+                    .time
+                    .checked_add(tail[k])
+                    .ok_or("prompt path overflow")?,
+            );
+        }
+    }
+    let mut out = Vec::with_capacity(priorities.len() * biases.len());
+    for &priority in priorities {
+        for &bias in biases {
+            let mut ready = [0usize; 4];
+            let mut done = vec![0u32; work.len()];
+            let mut free = [0u32; 2];
+            let mut ord = Vec::with_capacity(work.len());
+            for _ in 0..work.len() {
+                let mut pick = None;
+                for (q, list) in queues.iter().enumerate() {
+                    let Some(&k) = list.get(ready[q]) else {
+                        continue;
+                    };
+                    let j = work.get(k).ok_or("prompt job index")?;
+                    if j.engine != q % 2 || done[k] != 0 {
+                        return Err("misplaced prompt job".into());
+                    }
+                    if j.after.iter().any(|&a| done[a] == 0) {
+                        continue;
+                    }
+                    let start = j.after.iter().fold(free[j.engine], |t, &a| t.max(done[a]));
+                    let merit = 100 * (start as i64 + bias * (q / 2) as i64)
+                        - priority * i64::from(tail[k]);
+                    let cand = (merit, start, Reverse(tail[k]), q, k);
+                    if pick.is_none_or(|p| cand < p) {
+                        pick = Some(cand)
+                    }
+                }
+                let (_, start, _, q, k) = pick.ok_or("cycle in staggered work")?;
+                let j = &work[k];
+                let end = start
+                    .checked_add(j.time)
+                    .ok_or("prompt schedule overflow")?;
+                done[k] = end;
+                free[j.engine] = end;
+                ready[q] += 1;
+                ord.push((start, k));
+            }
+            ord.sort_unstable();
+            out.push((free[0].max(free[1]), ord.into_iter().map(|x| x.1).collect()));
+        }
+    }
+    Ok(out)
+}
+
+const PAIR_BIASES: [i64; 11] = [0, -25, 25, -50, 50, -100, 100, -200, 200, -400, 400];
+const PAIR_PRIORITIES: [i64; 6] = [0, 3, 7, 15, 30, 60];
+
+/// Merge two view-disjoint tile streams `(nodes, est_tenths_us)` into one
+/// interleaved MME/TPC program, keeping each stream's per-engine issue order
+/// and refusing any merge that induces a cross-stream dataflow dependency.
+///
+/// When `score` is `Some(f)`, candidate merges (over both raw and `f`-scaled
+/// estimates) are ranked with `best_order` including 64-descriptor MME
+/// dispatch barriers and TPC fresh-list cuts; otherwise the plain earliest-
+/// finish merge (`merge_order`) is used.
+// TODO(rusty-bends-overhaul): prove merge_pair preserves every intra-stream
+// dependency and rejects any pair whose views create a cross-stream edge.
+pub(crate) fn merge_pair(
+    b: &DagBinder<'_>,
+    streams: [(Vec<Node>, Vec<u32>); 2],
+    reuse: &[Span],
+    score: Option<&dyn Fn(&Operation, u32) -> u32>,
+) -> Result<Vec<Node>> {
+    let mut input: Vec<Option<(Node, u32)>> = Vec::new();
+    let mut work: Vec<MergeJob> = Vec::new();
+    let mut queues: [Vec<usize>; 4] = Default::default();
+    for (s, (nodes, time)) in streams.into_iter().enumerate() {
+        if nodes.len() != time.len() {
+            return Err("missing paired estimates".into());
+        }
+        let start = input.len();
+        for (mut n, t) in nodes.into_iter().zip(time) {
+            for a in &mut n.after {
+                *a += start;
+            }
+            let engine = match n.op {
+                Operation::Tpc(_) => 1,
+                Operation::Edma(_) => return Err("paired tiles copy with EDMA".into()),
+                _ => 0,
+            };
+            let q = &mut queues[2 * s + engine];
+            let mut after = n.after.clone();
+            if let Some(&prior) = q.last() {
+                after.push(prior);
+            }
+            q.push(input.len());
+            input.push(Some((n, t)));
+            work.push(MergeJob {
+                engine,
+                after,
+                time: t.max(1),
+            });
+        }
+    }
+    let merged = if let Some(score_fn) = score {
+        let (nodes, est): (Vec<_>, Vec<_>) = input
+            .iter()
+            .map(|x| x.as_ref().map(|(n, t)| (n.clone(), *t)))
+            .collect::<Option<Vec<_>>>()
+            .ok_or("repeated paired call")?
+            .into_iter()
+            .unzip();
+        let est = nodes
+            .iter()
+            .zip(est)
+            .map(|(n, t)| score_fn(&n.op, t))
+            .collect::<Vec<_>>();
+        let scaled = work
+            .iter()
+            .zip(&input)
+            .map(|(j, x)| MergeJob {
+                engine: j.engine,
+                after: j.after.clone(),
+                time: x.as_ref().map_or(j.time, |(n, _)| score_fn(&n.op, j.time)),
+            })
+            .collect::<Vec<_>>();
+        let mut wide = merge_orders(&work, &queues, &PAIR_PRIORITIES, &PAIR_BIASES)?;
+        wide.extend(merge_orders(&scaled, &queues, &PAIR_PRIORITIES, &PAIR_BIASES)?);
+        best_order(
+            &nodes,
+            &est,
+            std::iter::once(merge_order(&work, &queues)?).chain(wide.into_iter().map(|x| x.1)),
+        )?
+    } else {
+        merge_order(&work, &queues)?
+    };
+    let mut seen = vec![usize::MAX; work.len()];
+    let mut out = Vec::with_capacity(work.len());
+    for k in merged {
+        let (mut n, _) = input[k].take().ok_or("repeated paired call")?;
+        for a in &mut n.after {
+            *a = seen[*a];
+            if *a >= out.len() {
+                return Err("paired order reversed an edge".into());
+            }
+        }
+        n.after.sort_unstable();
+        seen[k] = out.len();
+        out.push(n);
+    }
+    if out.len() != work.len() {
+        return Err("missing paired call".into());
+    }
+    let edges = out.iter().map(|n| n.after.clone()).collect::<Vec<_>>();
+    let checked = if reuse.is_empty() {
+        b.with_tiled_dependencies(out)
+    } else {
+        b.with_tiled_reuse(out, reuse)
+    }
+    .map_err(|e| format!("paired tiles: {e}"))?;
+    if checked.len() != edges.len()
+        || checked.iter().zip(&edges).any(|(n, e)| {
+            let mut got = n.after.clone();
+            got.sort_unstable();
+            got != *e
+        })
+    {
+        return Err("paired 512-row tiles share a view".into());
+    }
+    Ok(checked)
 }
 
 #[cfg(test)]

@@ -106,6 +106,7 @@ impl<'a, 'k> Pipeline<'a, 'k> {
     }
 
     /// Update the staged chunk origin between chunks within one multi-chunk pipeline.
+    #[allow(dead_code)]
     pub(crate) fn set_origin(&mut self, origin: (Span, u32)) {
         self.geometry.origin = origin;
     }
@@ -120,6 +121,7 @@ impl<'a, 'k> Pipeline<'a, 'k> {
     }
 
     /// Issue any pending value product without consuming the pipeline (e.g. at a chunk boundary).
+    #[allow(dead_code)]
     pub(crate) fn flush(&mut self, nodes: &mut Vec<Node>) -> Option<usize> {
         self.release(nodes)
     }
@@ -204,6 +206,7 @@ impl<'a, 'k> Pipeline<'a, 'k> {
             Fp32Matrix::new(product.address(), product.bytes(), live),
         )
         .map_err(|e| format!("value product {} x {} x {}: {e}", g.dim, u.key_rows, live))?;
+        let pv = pv.with_tall_rows().unwrap_or(pv);
         self.held = Some((Operation::Fp32(pv), exp_id, slot));
         Ok(())
     }
@@ -251,6 +254,7 @@ pub(crate) fn transpose_values(dim: u32, keys: u32, identity: Span, values: Span
 }
 
 /// The bf16 identity of [`transpose_values`], row-major.
+#[allow(dead_code)]
 pub(crate) fn identity_bf16(dim: u32) -> Vec<u8> {
     let n = dim as usize;
     let mut v = vec![0u8; n * n * 2];

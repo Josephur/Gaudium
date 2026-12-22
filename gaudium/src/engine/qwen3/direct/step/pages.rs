@@ -5,6 +5,7 @@
 //! Per-page sums, maxima and unnormalised values are folded once in
 //! chronological order using the original attention reduction.
 use super::*;
+use crate::engine::direct_pages::grid::{opt_out, part, PageGrid, RetainedTracker};
 use crate::engine::qwen3::direct::{
     layout::{Layout, Views},
     KV_CHUNK, LONG,
@@ -17,8 +18,13 @@ use std::sync::OnceLock;
 mod half;
 const N: u64 = 4;
 const HEADS: u64 = 4;
-const ROWS: u64 = N * KV_CHUNK;
-const GROUPS: u64 = LONG / ROWS;
+const GRID: PageGrid = PageGrid {
+    page_keys: KV_CHUNK,
+    pages_per_group: N,
+    max_context: LONG,
+};
+const ROWS: u64 = GRID.group_keys();
+const GROUPS: u64 = GRID.groups();
 const BANK: u64 = ROWS * 2048;
 const LINE: u64 = 128;
 const WIDTHS: [u32; 7] = [1, 8, 16, 64, 128, 256, 512];
@@ -40,10 +46,6 @@ const fn required(t: u64) -> u64 {
 const PROB_SLOT: u64 = 6 * 512 * KV_CHUNK;
 /// Two probability slots in SRAM for the 512-row pipeline.
 pub(in super::super) const PROB_SRAM: u64 = 2 * PROB_SLOT;
-// An opt-out setting, read once: on unless the variable is "0".
-fn opt_out(cell: &'static OnceLock<bool>, name: &str) -> bool {
-    *cell.get_or_init(|| std::env::var(name).map_or(true, |v| v != "0"))
-}
 /// Keep the 512-row tile's probabilities in two alternating SRAM slots
 /// instead of HBM (GAUDIUM_DIRECT_SRAM_PROB=0 opts out). The stored values
 /// are unchanged; only their location and the slot reuse order differ.
@@ -96,8 +98,9 @@ pub(in super::super) fn values8_bytes(l: &Layout) -> u64 {
     }
 }
 /// The page that holds a 512-row tile starting at `pos`.
+#[allow(dead_code)]
 pub(in super::super) fn page_of(pos: u32) -> u32 {
-    pos / KV_CHUNK as u32
+    GRID.page_of(pos)
 }
 /// Each 512-row tile converts only its own rows of the retained FP8 values,
 /// and a page's other rows once, when the first tile reaches the page,
@@ -112,47 +115,17 @@ pub(in super::super) fn value_rows() -> bool {
 }
 /// The conversions of one request's retained FP8 values.
 #[derive(Clone, Copy, Debug, Default)]
-pub(in super::super) struct Values8 {
-    /// Every row before this one holds its final converted value (rows), or
-    /// the tile whose page is the first one not yet complete (pages).
-    done: u32,
-    /// Every page before this row has been converted whole (rows).
-    reached: u32,
-}
+pub(in super::super) struct Values8(RetainedTracker);
 impl Values8 {
     /// The ranges two paired 512-row tiles at `pos` convert after their own
     /// key and value writes, in the units of the conversion kernel. Pages
     /// of the first tile's range are also in the second's.
     pub(in super::super) fn pair(&mut self, pos: u32) -> [(u32, u32); 2] {
-        if value_rows() {
-            [self.rows(pos), self.rows(pos + 512)]
-        } else {
-            let first = page_of(self.done.min(pos));
-            self.done = pos + 512;
-            [(first, page_of(pos)), (first, page_of(pos + 512))]
-        }
+        self.0.pair(pos, 512, KV_CHUNK as u32, value_rows())
     }
     /// The range one unpaired 512-row tile at `pos` converts.
     pub(in super::super) fn single(&mut self, pos: u32) -> (u32, u32) {
-        if value_rows() {
-            self.rows(pos)
-        } else {
-            let first = page_of(self.done.min(pos));
-            self.done = pos;
-            (first, page_of(pos))
-        }
-    }
-    // Rows from the first one without its final value through the tile,
-    // through the end of the tile's page if no tile reached that page yet.
-    fn rows(&mut self, pos: u32) -> (u32, u32) {
-        let first = self.done.min(pos);
-        let mut end = pos + 512;
-        if end > self.reached {
-            end = end.next_multiple_of(KV_CHUNK as u32);
-            self.reached = end;
-        }
-        self.done = pos + 512;
-        (first, end)
+        self.0.single(pos, 512, KV_CHUNK as u32, value_rows())
     }
 }
 /// The conversion of a layer's retained FP8 values from a range in the
@@ -631,14 +604,6 @@ impl Scratch {
     }
 }
 
-fn part(x: Span, count: u64, index: u64) -> Result<Span> {
-    if index >= count || !x.bytes().is_multiple_of(count) {
-        return Err("invalid attention partition".into());
-    }
-    let stride = x.bytes() / count;
-    Ok(x.subspan(index * stride, stride)?)
-}
-
 #[derive(PartialEq, Eq, PartialOrd, Ord, Debug, Clone, Copy)]
 enum Key {
     Load(usize, u64),
@@ -981,16 +946,18 @@ impl Plan {
 // Its signed relative cursor masks them, including a boundary inside a
 // verify step. No program can read a group beyond the last cache page.
 fn count(pos: u32, t: u32) -> Result<u64> {
-    Ok(reach(pos, t)?.div_ceil(N))
+    if !WIDTHS.contains(&t) {
+        return Err("invalid paged attention cursor".into());
+    }
+    GRID.active_groups(pos, t)
 }
 
 // Pages that hold at least one key visible to some row of the tile.
 fn reach(pos: u32, t: u32) -> Result<u64> {
-    let end = u64::from(pos) + u64::from(t);
-    if !WIDTHS.contains(&t) || end > LONG {
+    if !WIDTHS.contains(&t) {
         return Err("invalid paged attention cursor".into());
     }
-    Ok(end.div_ceil(KV_CHUNK))
+    GRID.reach(pos, t)
 }
 
 impl Bank<Compiled> {
@@ -1008,11 +975,7 @@ impl Bank<Compiled> {
     ) -> Result<()> {
         let groups = count(pos, t)?;
         let mut data = [0u8; (GROUPS * LINE + 16) as usize];
-        for g in 0..groups {
-            let p = pos as i32 - (g * ROWS) as i32;
-            let j = (g * LINE) as usize;
-            data[j..j + 4].copy_from_slice(&p.to_le_bytes());
-        }
+        GRID.write_group_cursors(pos, groups, LINE as usize, &mut data);
         if values8.len() > 2 {
             return Err("too many FP8 value ranges".into());
         }

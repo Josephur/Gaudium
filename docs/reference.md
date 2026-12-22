@@ -1036,7 +1036,9 @@ Engine environment variables:
   GAUDIUM_MG_DRAFT_DEBUG Set (any value) = log per-cycle Muse Glimmer DFlash2
                         draft/target token comparisons to stderr.
   GAUDIUM_MG_PF_PROF   Tile starts, e.g. 7680,32256 = after a Muse Glimmer load, print the
-                        host and device time split of single prefill tiles there
+                        host and device time split of single and paired prefill tiles there.
+  GAUDIUM_MG_PF_PAIR   0 = disable two-tile staggered MME/TPC paired prefill on Muse Glimmer
+                        Direct and run single 512-row prompt tiles.
   GAUDIUM_DIRECT_SKIP  mme or tpc = timing run: build the prompt programs of Muse
                         Glimmer and every program of Qwen3.8 Direct without the
                         matrix-engine operations or without the kernel launches. The
@@ -1160,6 +1162,9 @@ Qwen prefill environment variables:
                         counters it signals, and all eight every N programs and
                         before any result is read back. Default 64; 0 = read all
                         eight after every program (token-identical).
+  GAUDIUM_DIRECT_PROMPT_LOOKUP  0 = disable lossless host suffix prompt lookup
+                        in Direct speculative decoding. Default 5 (minimum suffix
+                        match length; 4..=32 = custom minimum; token-identical).
   GAUDIUM_DIRECT_FP8_VALUES  0 = convert the V pages of every long-context attention
                         program of a 512-row prompt tile to FP8 again. Default on: a
                         4 GiB FP8 copy of the attention V caches is kept, and each tile

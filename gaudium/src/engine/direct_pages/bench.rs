@@ -130,6 +130,8 @@ pub(crate) fn run(session: &mut DagSession, kernels_dir: &std::path::Path) -> Re
             "unit" => units(session, &kernels, &s),
             "shapes" => shapes(session)?,
             "narrow" => narrow(session, &kernels, &s)?,
+            "longctx" => longctx(session, &s)?,
+            "lc2" => lc2(session, &kernels, kernels_dir, &s)?,
             "rows" => rows(session, &s)?,
             "dense" => dense(session)?,
             "trace" => trace(session, &kernels, &s),
@@ -706,6 +708,751 @@ fn narrow(session: &mut DagSession, k: &PageKernels<'_>, s: &Scratch) -> Result<
             pipe.finish(&mut nodes);
             Ok(nodes)
         });
+    }
+    Ok(())
+}
+
+/// Comprehensive long-context MME & SRAM microbenchmark plus bit-identity verification:
+/// - Decode Q@K^T (`block128`/`block256` SRAM vs HBM), V^T@P^T (`Kn` split SRAM/HBM, `Nk` tall HBM,
+///   `Nk` standard SRAM), and P@V (SRAM vs HBM), for both 4096 full pages and 2560 SWA rings.
+/// - Prefill Q@K^T (`512/1024/2048` SRAM vs HBM), V^T@P^T (`Nk` tall/standard/bf16_long_nk/fp8),
+///   and dense FP8 projections at `M = 512` vs `M = 1024` with `A` in SRAM vs HBM.
+/// - Exact bit-identity check between T=1 (`M=16`) and T=16 (`M=256 block256`) Q@K^T, and between
+///   standard / tall / split-SRAM / Nk-tall V^T@P^T and P@V.
+fn longctx(session: &mut DagSession, s: &Scratch) -> Result<(), Error> {
+    let sub = |sp: Span, bytes: u64| sp.subspan(0, bytes).map_err(Error::from);
+    let hbm_slot = s.hbm_slots[0];
+    let sram0 = s.sram_slots.first().copied();
+    let sram1 = s.sram_slots.get(1).copied();
+    let sram_all = if let (Some(a), Some(b)) = (sram0, sram1) {
+        // Combine contiguous SRAM slots into one large span if needed (e.g. for 1024x19968 FP8).
+        let _ = (a, b);
+        s.sram_slots.len()
+    } else {
+        0
+    };
+    eprintln!("[pages-bench] longctx: sram_slots={sram_all} (each {} MiB)", SLOT >> 20);
+
+    // 1) Decode Q @ K^T (4096 and 2560 keys), standard vs with_row_block, HBM vs SRAM
+    for keys in [4096u32, 2560] {
+        for (place, out_buf) in [("hbm", Some(hbm_slot)), ("sram", sram0)] {
+            let Some(out_buf) = out_buf else { continue };
+            for q in [16u32, 128, 256] {
+                let out = sub(out_buf, matrix_bytes(q, keys, 2))?;
+                let qk = || -> Result<Gemm, Error> {
+                    Ok(Gemm::bf16_nk(
+                        q,
+                        DIM,
+                        keys,
+                        bf(sub(s.queries, matrix_bytes(q, DIM, 2))?, DIM),
+                        bf(sub(s.keys, matrix_bytes(keys, DIM, 2))?, DIM),
+                        bf(out, keys),
+                    )?)
+                };
+                time(session, &format!("lc QKt {q}x128x{keys} {place} std"), &[out], &|_, c| chain(qk().map(Operation::Gemm), c));
+                if matches!(q, 128 | 256) {
+                    time(session, &format!("lc QKt {q}x128x{keys} {place} blk{q}"), &[out], &|_, c| {
+                        chain(qk().and_then(|g| g.with_row_block(q).ok_or_else(|| "no row block".into())).map(Operation::Gemm), c)
+                    });
+                }
+            }
+        }
+    }
+
+    // 2) Decode V^T @ P^T (128 x keys x q): Kn vs Nk, standard vs tall vs split, B/C in HBM vs SRAM
+    for keys in [4096u32, 2560] {
+        for q in [128u32, 256] {
+            let part_hbm = sub(s.partials, matrix_bytes(DIM, q, 4))?;
+            let part_sram = sram1.and_then(|sp| sp.subspan(0, matrix_bytes(DIM, q, 4)).ok());
+            for (b_place, b_buf) in [("hbm", Some(hbm_slot)), ("sram", sram0)] {
+                let Some(b_buf) = b_buf else { continue };
+                let b_span = sub(b_buf, matrix_bytes(keys, q, 2))?;
+                for (bl_name, bl, b_stride) in [("Kn", BLayout::Kn, q), ("Nk", BLayout::Nk, keys)] {
+                    let mk = |dst: Span| -> Result<Fp32Gemm, Error> {
+                        Ok(Fp32Gemm::new(
+                            DIM,
+                            keys,
+                            q,
+                            bl,
+                            bf(sub(s.values_t, matrix_bytes(DIM, keys, 2))?, keys),
+                            bf(b_span, b_stride),
+                            Fp32Matrix::new(dst.address(), dst.bytes(), q),
+                        )?)
+                    };
+                    time(session, &format!("lc VtPt {bl_name} 128x{keys}x{q} B={b_place} C=hbm std"), &[part_hbm], &|_, c| {
+                        chain(mk(part_hbm).map(Operation::Fp32), c)
+                    });
+                    if q == 256 {
+                        time(session, &format!("lc VtPt {bl_name} 128x{keys}x{q} B={b_place} C=hbm tall"), &[part_hbm], &|_, c| {
+                            chain(mk(part_hbm).and_then(|g| g.with_tall_rows().ok_or_else(|| "no tall".into())).map(Operation::Fp32), c)
+                        });
+                        if bl == BLayout::Kn {
+                            time(session, &format!("lc VtPt {bl_name} 128x{keys}x{q} B={b_place} C=hbm split"), &[part_hbm], &|_, c| {
+                                chain(mk(part_hbm).and_then(|g| g.with_split_rows().ok_or_else(|| "no split".into())).map(Operation::Fp32), c)
+                            });
+                            if let Some(ps) = part_sram {
+                                time(session, &format!("lc VtPt {bl_name} 128x{keys}x{q} B={b_place} C=sram split"), &[ps], &|_, c| {
+                                    chain(mk(ps).and_then(|g| g.with_split_rows().ok_or_else(|| "no split".into())).map(Operation::Fp32), c)
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3) Decode P @ V (q x 4096 x 128) with A=P in SRAM vs HBM, C in HBM vs SRAM
+    for q in [16u32, 128, 256] {
+        let part_hbm = sub(s.partials, matrix_bytes(q, DIM, 4))?;
+        let part_sram = sram1.and_then(|sp| sp.subspan(0, matrix_bytes(q, DIM, 4)).ok());
+        for (a_place, a_buf) in [("hbm", Some(hbm_slot)), ("sram", sram0)] {
+            let Some(a_buf) = a_buf else { continue };
+            let a_span = sub(a_buf, matrix_bytes(q, 4096, 2))?;
+            for (c_place, dst) in [("hbm", Some(part_hbm)), ("sram", part_sram)] {
+                let Some(dst) = dst else { continue };
+                let pv = || -> Result<Operation, Error> {
+                    Ok(Operation::Fp32(Fp32Gemm::new(
+                        q,
+                        4096,
+                        DIM,
+                        BLayout::Kn,
+                        bf(a_span, 4096),
+                        bf(sub(s.values, matrix_bytes(4096, DIM, 2))?, DIM),
+                        Fp32Matrix::new(dst.address(), dst.bytes(), DIM),
+                    )?))
+                };
+                time(session, &format!("lc PV {q}x4096x128 A={a_place} C={c_place}"), &[dst], &|_, c| chain(pv(), c));
+            }
+        }
+    }
+
+    // 4) Prefill Q @ K^T (512, 1024, 2048 x 128 x 4096) SRAM vs HBM
+    let pf_hbm = session.alloc_hbm_aligned(96 << 20, 4096)?;
+    let mut ph = Pool { span: pf_hbm.span(), used: 0 };
+    let pf_q = ph.take(matrix_bytes(2048, DIM, 2))?;
+    let pf_s = ph.take(matrix_bytes(2048, 4096, 2))?;
+    let pf_p = ph.take(matrix_bytes(DIM, 2048, 4))?;
+    let pf_sram16 = if s.sram_slots.len() >= 2 {
+        // Check contiguous 16 MiB SRAM window for 2048x4096 if slots are contiguous.
+        let a = s.sram_slots[0];
+        let b = s.sram_slots[1];
+        if a.address() + a.bytes() == b.address() {
+            Some(a) // 8 MiB slot for 1024x4096
+        } else {
+            Some(a)
+        }
+    } else {
+        sram0
+    };
+    for m in [512u32, 1024, 2048] {
+        for (place, buf) in [("hbm", Some(pf_s)), ("sram", pf_sram16)] {
+            let Some(buf) = buf else { continue };
+            let Ok(out) = buf.subspan(0, matrix_bytes(m, 4096, 2)) else { continue };
+            let qk = || -> Result<Gemm, Error> {
+                Ok(Gemm::bf16_nk(
+                    m,
+                    DIM,
+                    4096,
+                    bf(sub(pf_q, matrix_bytes(m, DIM, 2))?, DIM),
+                    bf(sub(s.keys, matrix_bytes(4096, DIM, 2))?, DIM),
+                    bf(out, 4096),
+                )?)
+            };
+            time(session, &format!("lc pf QKt {m}x128x4096 {place} blk512"), &[out], &|_, c| {
+                chain(qk().and_then(|g| g.with_row_block(512).ok_or_else(|| "no blk512".into())).map(Operation::Gemm), c)
+            });
+            if m >= 1024 {
+                time(session, &format!("lc pf QKt {m}x128x4096 {place} loop"), &[out], &|_, c| {
+                    chain(qk().and_then(|g| g.with_row_loop().ok_or_else(|| "no loop".into())).map(Operation::Gemm), c)
+                });
+            }
+        }
+    }
+
+    // 5) Prefill V^T @ P^T (128 x 4096 x {512, 1024, 2048}): Fp32 Nk/Kn, tall(512), bf16_long_nk + with_tall_nk, fp8
+    for n in [512u32, 1024, 2048] {
+        let dst_f32 = sub(pf_p, matrix_bytes(DIM, n, 4))?;
+        let dst_bf = sub(pf_p, matrix_bytes(DIM, n, 2))?;
+        for (bl_name, bl, b_stride) in [("Kn", BLayout::Kn, n), ("Nk", BLayout::Nk, 4096)] {
+            let b_span = sub(pf_s, matrix_bytes(4096, n, 2))?;
+            let mk = || -> Result<Fp32Gemm, Error> {
+                Ok(Fp32Gemm::new(
+                    DIM,
+                    4096,
+                    n,
+                    bl,
+                    bf(sub(s.values_t, matrix_bytes(DIM, 4096, 2))?, 4096),
+                    bf(b_span, b_stride),
+                    Fp32Matrix::new(dst_f32.address(), dst_f32.bytes(), n),
+                )?)
+            };
+            time(session, &format!("lc pf VtPt f32 {bl_name} 128x4096x{n} hbm std"), &[dst_f32], &|_, c| {
+                chain(mk().map(Operation::Fp32), c)
+            });
+            if n == 512 {
+                time(session, &format!("lc pf VtPt f32 {bl_name} 128x4096x{n} hbm tall"), &[dst_f32], &|_, c| {
+                    chain(mk().and_then(|g| g.with_tall_rows().ok_or_else(|| "no tall".into())).map(Operation::Fp32), c)
+                });
+            }
+            if let Some(sb) = sram0 {
+                if let Ok(b_sram) = sb.subspan(0, matrix_bytes(4096, n, 2)) {
+                    let mks = || -> Result<Fp32Gemm, Error> {
+                        Ok(Fp32Gemm::new(
+                            DIM,
+                            4096,
+                            n,
+                            bl,
+                            bf(sub(s.values_t, matrix_bytes(DIM, 4096, 2))?, 4096),
+                            bf(b_sram, b_stride),
+                            Fp32Matrix::new(dst_f32.address(), dst_f32.bytes(), n),
+                        )?)
+                    };
+                    time(session, &format!("lc pf VtPt f32 {bl_name} 128x4096x{n} B=sram std"), &[dst_f32], &|_, c| {
+                        chain(mks().map(Operation::Fp32), c)
+                    });
+                }
+            }
+        }
+        // BF16-output single-pass 128-row with_tall_nk (BLayout::Nk -> P row-major!)
+        let b_span = sub(pf_s, matrix_bytes(4096, n, 2))?;
+        let mk_bf = || -> Result<Gemm, Error> {
+            let g = Gemm::bf16_long_nk(
+                DIM,
+                4096,
+                n,
+                bf(sub(s.values_t, matrix_bytes(DIM, 4096, 2))?, 4096),
+                bf(b_span, 4096),
+                bf(dst_bf, n),
+            )?;
+            g.with_tall_nk().ok_or_else(|| "no tall_nk".into())
+        };
+        time(session, &format!("lc pf VtPt bf16_long_nk 128x4096x{n} hbm tall"), &[dst_bf], &|_, c| {
+            chain(mk_bf().map(Operation::Gemm), c)
+        });
+    }
+
+    // 6) Prefill dense FP8 projections at M=512 vs M=1024, A in HBM vs SRAM
+    {
+        let shapes = [[6656u32, 4096u32], [6656, 512], [4096, 6656], [6656, 19968], [19968, 6656]];
+        let dhbm = session.alloc_hbm_aligned(256 << 20, 4096)?;
+        let mut dh = Pool { span: dhbm.span(), used: 0 };
+        let a_hbm = dh.take(matrix_bytes(1024, 19968, 1))?;
+        let b_hbm = dh.take(matrix_bytes(19968, 6656, 1))?;
+        let c_hbm = dh.take(matrix_bytes(1024, 19968, 2))?;
+        // Use remaining SRAM or sram0 for A when it fits in 8 MiB (up to 1024x6656 = 6.5 MiB!)
+        for &[k, n] in &shapes {
+            for m in [512u32, 1024] {
+                let a_bytes = matrix_bytes(m, k, 1);
+                let a_sram = sram0.and_then(|sp| sp.subspan(0, a_bytes).ok());
+                for (place, a_sp) in [("hbm", Some(a_hbm)), ("sram", a_sram)] {
+                    let Some(a_sp) = a_sp else { continue };
+                    let a_sub = sub(a_sp, a_bytes)?;
+                    let b_sub = sub(b_hbm, matrix_bytes(n, k, 1))?;
+                    let c_sub = sub(c_hbm, matrix_bytes(m, n, 2))?;
+                    let prod = || -> Result<Operation, Error> {
+                        let fp = |sp: Span| Fp8Matrix::new(sp.address(), sp.bytes(), k, 7);
+                        let panel = Gemm::fp8_143_panel_nk(m, k, n, fp(a_sub), fp(b_sub), bf(c_sub, n))?;
+                        let walk = panel.with_panel_walk(512, n.clamp(512, 32768), false).unwrap_or(panel);
+                        Ok(Operation::Gemm(walk))
+                    };
+                    let mac = f64::from(m) * f64::from(k) * f64::from(n);
+                    match slope(session, &[c_sub], &|_, cnt| chain(prod(), cnt)) {
+                        Ok((each, launch)) => eprintln!(
+                            "[pages-bench] lc dense fp8 {m}x{k}x{n} A={place}: each_us={each:.1} launch_us={launch:.0} tmac_per_s={:.1}",
+                            mac / each / 1e6
+                        ),
+                        Err(e) => eprintln!("[pages-bench] lc dense fp8 {m}x{k}x{n} A={place}: refused: {e}"),
+                    }
+                }
+            }
+        }
+    }
+
+    // 7) Bit-identity checks on real device data (T=1 vs T=16 QKt; VtPt std/tall/split-SRAM/Nk-tall vs PV)
+    {
+        let chk = session.alloc_hbm_aligned(32 << 20, 4096)?;
+        let mut ch = Pool { span: chk.span(), used: 0 };
+        let q_buf = ch.take(matrix_bytes(256, DIM, 2))?;
+        let k_buf = ch.take(matrix_bytes(4096, DIM, 2))?;
+        let vt_buf = ch.take(matrix_bytes(DIM, 4096, 2))?;
+        let v_buf = ch.take(matrix_bytes(4096, DIM, 2))?;
+        let p_kn = ch.take(matrix_bytes(4096, 256, 2))?; // [4096, 256] (P^T)
+        let p_nk = ch.take(matrix_bytes(256, 4096, 2))?; // [256, 4096] (P)
+        let s16 = ch.take(matrix_bytes(16, 4096, 2))?;
+        let s256 = ch.take(matrix_bytes(256, 4096, 2))?;
+        let o_std = ch.take(matrix_bytes(DIM, 256, 4))?;
+        let o_tall = ch.take(matrix_bytes(DIM, 256, 4))?;
+        let o_split = ch.take(matrix_bytes(DIM, 256, 4))?;
+        let o_nk = ch.take(matrix_bytes(DIM, 256, 4))?;
+        let o_pv16 = ch.take(matrix_bytes(16, DIM, 4))?;
+
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next_bf16 = || -> u16 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let f = (((seed >> 40) as i32) as f32 / (1 << 24) as f32 - 0.5) * 0.5;
+            (f.to_bits() >> 16) as u16
+        };
+        let fill = |n: usize, gen: &mut dyn FnMut() -> u16| -> Vec<u16> { (0..n).map(|_| gen()).collect() };
+        let to_bytes = |v: &[u16]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let qv = fill(256 * 128, &mut next_bf16);
+        let kv = fill(4096 * 128, &mut next_bf16);
+        let vv = fill(4096 * 128, &mut next_bf16);
+        let mut vtv = vec![0u16; 128 * 4096];
+        for r in 0..4096 { for d in 0..128 { vtv[d * 4096 + r] = vv[r * 128 + d]; } }
+        let p_nkv = fill(256 * 4096, &mut next_bf16);
+        let mut p_knv = vec![0u16; 4096 * 256];
+        for r in 0..256 { for k in 0..4096 { p_knv[k * 256 + r] = p_nkv[r * 4096 + k]; } }
+
+        let base = chk.address();
+        let up = |sess: &mut DagSession, sp: Span, b: &[u8]| -> Result<(), Error> {
+            sess.upload_range(chk, sp.address() - base, b)?;
+            Ok(())
+        };
+        up(session, q_buf, &to_bytes(&qv))?;
+        up(session, k_buf, &to_bytes(&kv))?;
+        up(session, v_buf, &to_bytes(&vv))?;
+        up(session, vt_buf, &to_bytes(&vtv))?;
+        up(session, p_nk, &to_bytes(&p_nkv))?;
+        up(session, p_kn, &to_bytes(&p_knv))?;
+
+        let run1 = |sess: &mut DagSession, op: Operation| -> Result<(), Error> {
+            let dag = sess.prepare_tiled_windows_reusing(&[], |_| Ok(vec![Node { op, after: vec![] }]))?;
+            let r = sess.run_streamed(&dag);
+            sess.release(dag)?;
+            r?;
+            Ok(())
+        };
+        // QKt 16 vs QKt 256 block256
+        run1(session, Operation::Gemm(Gemm::bf16_nk(16, DIM, 4096, bf(sub(q_buf, matrix_bytes(16, DIM, 2))?, DIM), bf(k_buf, DIM), bf(s16, 4096))?))?;
+        run1(session, Operation::Gemm(Gemm::bf16_nk(256, DIM, 4096, bf(q_buf, DIM), bf(k_buf, DIM), bf(s256, 4096))?.with_row_block(256).unwrap()))?;
+        let d_s16 = session.download_range(chk, s16.address() - base, s16.bytes())?;
+        let d_s256 = session.download_range(chk, s256.address() - base, s16.bytes())?;
+        let qk_diff = d_s16.iter().zip(&d_s256).filter(|(a, b)| a != b).count();
+        eprintln!("[pages-bench] lc bit-check QKt 16 vs 256_blk256: diff_bytes={qk_diff}/{}", d_s16.len());
+
+        // VtPt Kn std vs Kn tall vs Kn split (HBM) vs Nk tall vs PV 16
+        run1(session, Operation::Fp32(Fp32Gemm::new(DIM, 4096, 256, BLayout::Kn, bf(vt_buf, 4096), bf(p_kn, 256), Fp32Matrix::new(o_std.address(), o_std.bytes(), 256))?))?;
+        run1(session, Operation::Fp32(Fp32Gemm::new(DIM, 4096, 256, BLayout::Kn, bf(vt_buf, 4096), bf(p_kn, 256), Fp32Matrix::new(o_tall.address(), o_tall.bytes(), 256))?.with_tall_rows().unwrap()))?;
+        run1(session, Operation::Fp32(Fp32Gemm::new(DIM, 4096, 256, BLayout::Kn, bf(vt_buf, 4096), bf(p_kn, 256), Fp32Matrix::new(o_split.address(), o_split.bytes(), 256))?.with_split_rows().unwrap()))?;
+        run1(session, Operation::Fp32(Fp32Gemm::new(DIM, 4096, 256, BLayout::Nk, bf(vt_buf, 4096), bf(p_nk, 4096), Fp32Matrix::new(o_nk.address(), o_nk.bytes(), 256))?.with_tall_rows().unwrap()))?;
+        run1(session, Operation::Fp32(Fp32Gemm::new(16, 4096, DIM, BLayout::Kn, bf(sub(p_nk, matrix_bytes(16, 4096, 2))?, 4096), bf(v_buf, DIM), Fp32Matrix::new(o_pv16.address(), o_pv16.bytes(), DIM))?))?;
+
+        let dl_f32 = |sess: &mut DagSession, sp: Span| -> Result<Vec<f32>, Error> {
+            let b = sess.download_range(chk, sp.address() - base, sp.bytes())?;
+            Ok(b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+        };
+        let f_std = dl_f32(session, o_std)?;
+        let f_tall = dl_f32(session, o_tall)?;
+        let f_split = dl_f32(session, o_split)?;
+        let f_nk = dl_f32(session, o_nk)?;
+        let f_pv16 = dl_f32(session, o_pv16)?;
+        let cmp = |name: &str, a: &[f32], b: &[f32]| {
+            let mut exact = 0usize;
+            let mut max_d = 0.0f32;
+            for (&x, &y) in a.iter().zip(b) {
+                if x.to_bits() != y.to_bits() { exact += 1; }
+                max_d = max_d.max((x - y).abs());
+            }
+            eprintln!("[pages-bench] lc bit-check {name}: diff_elems={exact}/{} max_abs={max_d:.3e}", a.len());
+        };
+        cmp("VtPt Kn std vs Kn tall", &f_std, &f_tall);
+        cmp("VtPt Kn std vs Kn split", &f_std, &f_split);
+        cmp("VtPt Kn std vs Nk tall", &f_std, &f_nk);
+        let mut f_std_16t = Vec::with_capacity(16 * 128);
+        for r in 0..16 { for d in 0..128 { f_std_16t.push(f_std[d * 256 + r]); } }
+        cmp("VtPt Kn std[0..16] vs PV 16", &f_std_16t, &f_pv16);
+    }
+    Ok(())
+}
+
+/// Phase-2 unified paged-attention benchmark (`GAUDIUM_PAGES_BENCH=lc2`):
+/// measures K=4096/8192 PV (Kn/Nk, N=128 vs N=256 split_rows/split_loop),
+/// TPC attn_softmax16i / attn_cols_exp / attn128_combinex in SRAM vs HBM,
+/// and real pipelined 4-page decode & prefill units.
+fn lc2(
+    session: &mut DagSession,
+    kernels: &PageKernels<'_>,
+    kernels_dir: &std::path::Path,
+    s: &Scratch,
+) -> Result<(), Error> {
+    use g2cf_exec::{
+        kernel::Kernel as Elf,
+        tpc::{Cache, Element::{Bf16, F32, I32}, KernelSpec, Operand::{Input, Output}, Tensor},
+    };
+    let sub = |sp: Span, bytes: u64| sp.subspan(0, bytes).map_err(Error::from);
+    let sram0 = s.sram_slots.first().copied();
+    let sram1 = s.sram_slots.get(1).copied();
+    let sram2 = s.sram_slots.get(2).copied();
+    let sram3 = s.sram_slots.get(3).copied();
+    let hbm_slot = s.hbm_slots[0];
+
+    let big = session.alloc_hbm_aligned(256 << 20, 4096)?;
+    let mut bh = Pool { span: big.span(), used: 0 };
+    let v_8k = bh.take(matrix_bytes(8192, DIM, 2))?;
+    let vt_8k = bh.take(matrix_bytes(DIM, 8192, 2))?;
+    let v_both = bh.take(matrix_bytes(4096, 256, 2))?;
+    let p_hbm = bh.take(matrix_bytes(2048, 4096, 2))?;
+    let p_hbm2 = bh.take(matrix_bytes(2048, 4096, 2))?;
+    let out_hbm = bh.take(matrix_bytes(2048, 256, 4))?;
+    let stats_hbm = bh.take(matrix_bytes(2048, 128, 4) * 32)?;
+    let parts_hbm = bh.take(matrix_bytes(256, DIM, 4) * 32 * 2)?;
+    let ao_hbm = bh.take(matrix_bytes(256, DIM, 4) * 2)?;
+
+    // 1) Decode T=1 PV: 16x4096x128 (Kn/Nk), 16x8192x128 (Kn/Nk), 16x4096x256 (Kn)
+    for k in [4096u32, 8192] {
+        for (bl_name, bl, b_span, b_ld) in [("Kn", BLayout::Kn, v_8k, DIM), ("Nk", BLayout::Nk, vt_8k, k)] {
+            for (a_place, a_buf) in [("sram", sram0), ("hbm", Some(hbm_slot))] {
+                let Some(a_buf) = a_buf else { continue };
+                let a = sub(a_buf, matrix_bytes(16, k, 2))?;
+                let c_dst = sram1.and_then(|sp| sp.subspan(0, matrix_bytes(16, DIM, 4)).ok()).unwrap_or(out_hbm);
+                let c_dst = sub(c_dst, matrix_bytes(16, DIM, 4))?;
+                let op = || -> Result<Operation, Error> {
+                    Ok(Operation::Fp32(Fp32Gemm::new(
+                        16,
+                        k,
+                        DIM,
+                        bl,
+                        bf(a, k),
+                        bf(sub(b_span, matrix_bytes(k, DIM, 2))?, b_ld),
+                        Fp32Matrix::new(c_dst.address(), c_dst.bytes(), DIM),
+                    )?))
+                };
+                time(session, &format!("lc2 PV 16x{k}x128 {bl_name} A={a_place}"), &[c_dst], &|_, cnt| chain(op(), cnt));
+            }
+        }
+    }
+
+    // 2) Idea 2A: V_both [4096, 256] (two KV heads side by side, N=256 unlocks with_split_rows & with_split_loop!)
+    for (m, k) in [(16u32, 4096u32), (256, 4096), (256, 2560), (512, 4096), (1024, 4096), (2048, 4096)] {
+        for (a_place, a_buf) in [("sram", sram0), ("hbm", Some(p_hbm))] {
+            let Some(a_buf) = a_buf else { continue };
+            let Ok(a) = a_buf.subspan(0, matrix_bytes(m, k, 2)) else { continue };
+            let b = sub(v_both, matrix_bytes(k, 256, 2))?;
+            let c_hbm = sub(out_hbm, matrix_bytes(m, 256, 4))?;
+            let c_sram = sram1.and_then(|sp| sp.subspan(0, matrix_bytes(m, 256, 4)).ok());
+            for (c_place, dst) in [("hbm", Some(c_hbm)), ("sram", c_sram)] {
+                if m > 256 && c_place == "sram" { continue; }
+                let Some(dst) = dst else { continue };
+                let mk = || -> Result<Fp32Gemm, Error> {
+                    Ok(Fp32Gemm::new(m, k, 256, BLayout::Kn, bf(a, k), bf(b, 256), Fp32Matrix::new(dst.address(), dst.bytes(), 256))?)
+                };
+                if m == 16 {
+                    time(session, &format!("lc2 PV256 {m}x{k}x256 A={a_place} C={c_place} std"), &[dst], &|_, cnt| {
+                        chain(mk().map(Operation::Fp32), cnt)
+                    });
+                } else {
+                    time(session, &format!("lc2 PV256 {m}x{k}x256 A={a_place} C={c_place} split"), &[dst], &|_, cnt| {
+                        chain(mk().and_then(|g| g.with_split_rows().ok_or_else(|| "no split".into())).map(Operation::Fp32), cnt)
+                    });
+                    if m >= 1024 {
+                        time(session, &format!("lc2 PV256 {m}x{k}x256 A={a_place} C={c_place} sploop"), &[dst], &|_, cnt| {
+                            chain(mk().and_then(|g| g.with_split_loop(false).ok_or_else(|| "no sploop".into())).map(Operation::Fp32), cnt)
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 3) Prefill PV N=128 BF16-output vs Fp32-output (512, 1024, 2048 x 4096 x 128)
+    for m in [512u32, 1024, 2048] {
+        let a = sub(p_hbm, matrix_bytes(m, 4096, 2))?;
+        let b = sub(v_8k, matrix_bytes(4096, DIM, 2))?;
+        let c_f32 = sub(out_hbm, matrix_bytes(m, DIM, 4))?;
+        let c_bf = sub(out_hbm, matrix_bytes(m, DIM, 2))?;
+        time(session, &format!("lc2 PV128 f32 {m}x4096x128 hbm"), &[c_f32], &|_, cnt| {
+            chain(Fp32Gemm::new(m, 4096, DIM, BLayout::Kn, bf(a, 4096), bf(b, DIM), Fp32Matrix::new(c_f32.address(), c_f32.bytes(), DIM)).map(Operation::Fp32).map_err(Error::from), cnt)
+        });
+        time(session, &format!("lc2 PV128 bf16 {m}x4096x128 hbm"), &[c_bf], &|_, cnt| {
+            chain(Gemm::bf16(m, 4096, DIM, bf(a, 4096), bf(b, DIM), bf(c_bf, DIM)).map(Operation::Gemm).map_err(Error::from), cnt)
+        });
+    }
+
+    // 4) TPC timings: attn_cols_exp (SRAM vs HBM), attn_softmax16i (SRAM vs HBM), attn128_combinex
+    for (place, slot) in [("sram", sram0), ("hbm", Some(hbm_slot))] {
+        let Some(slot) = slot else { continue };
+        for rows in [256u32, 1024] {
+            let Ok(sc) = slot.subspan(0, matrix_bytes(4096, rows, 2)) else { continue };
+            let sums = sub(s.sums, matrix_bytes(sum_rows(4096), rows, 4))?;
+            let mask = ExpArgs { block: if rows == 256 { 16 } else { 64 }, first_token: 0, key_offset: 0, window: 0, ring: 0, tile: if rows == 256 { 16 } else { 512 }, interleaved: true };
+            time(session, &format!("lc2 exp_inplace 4096x{rows} {place}"), &[sc, sums], &|b, cnt| {
+                let op = Operation::Tpc(kernels.launch(
+                    b,
+                    PageKernel::Exp,
+                    &[(s.cursor, &[64]), (s.origin, &[64]), (sc, &[rows, 4096]), (sums, &[rows, sum_rows(4096)])],
+                    &mask.words(exp_box(4096)),
+                    space([4096, 1], [exp_box(4096), 1]),
+                )?);
+                chain(Ok(op), cnt)
+            });
+        }
+    }
+
+    // Stage attn_softmax16i and attn128_combinex directly for bench
+    let s16i_bytes = std::fs::read(kernels_dir.join("attn_softmax16i_gaudi2.o"))
+        .map_err(|e| format!("read attn_softmax16i_gaudi2.o: {e}"))?;
+    let comb_bytes = std::fs::read(kernels_dir.join("attn128_combinex_gaudi2.o"))
+        .map_err(|e| format!("read attn128_combinex_gaudi2.o: {e}"))?;
+    let auth_s16i = KernelSpec {
+        text_sha384: crate::engine::direct_abi::pin(
+            "1c344e13f4e2924fe1fe7696501d83c1dea2d2f3a1d0b1fb7e596803de20cf7d75eb38f9c841bd1482a0d06d25f7dcfa",
+        ),
+        operands: &[Input(Bf16), Input(I32), Output(Bf16), Output(F32)],
+        scalar_words: 4,
+        validate: |_, _, _| Ok(()),
+    }
+    .authenticate(Elf::elf(&s16i_bytes, ".text")?)
+    .map_err(|e| format!("auth attn_softmax16i: {e}"))?;
+    let auth_comb = KernelSpec {
+        text_sha384: crate::engine::direct_abi::pin(
+            "2afab3b07e5db186860e532ca7ade7f8dd9de6c325036ca82985468af2aed80378cab4f1265753517f85570e8722c2f5",
+        ),
+        operands: &[Input(F32), Input(F32), Output(F32)],
+        scalar_words: 1,
+        validate: |_, _, _| Ok(()),
+    }
+    .authenticate(Elf::elf(&comb_bytes, ".text")?)
+    .map_err(|e| format!("auth attn128_combinex: {e}"))?;
+    let h_s16i = session.stage_kernel(&auth_s16i).map_err(|e| format!("stage s16i: {e}"))?;
+    let h_comb = session.stage_kernel(&auth_comb).map_err(|e| format!("stage comb: {e}"))?;
+
+    let mk_s16i = |b: &DagBinder<'_>, rows: u32, batch: u32, t: u32, sc_sp: Span, p_sp: Span, st_sp: Span| -> Result<Operation, Error> {
+        let bx = if batch >= 24 { [rows, batch.div_ceil(24)] } else { [rows.div_ceil((24 / batch).max(1)).next_multiple_of(2).max(2), 1] };
+        let tensors = [
+            Tensor::dense(sc_sp, &[4096, rows, batch])?,
+            Tensor::dense(s.cursor.subspan(0, 4)?, &[1])?,
+            Tensor::dense(p_sp, &[4096, rows, batch])?,
+            Tensor::dense(st_sp, &[64, 2, rows, batch])?,
+        ];
+        Ok(Operation::Tpc(b.tpc_launch(
+            h_s16i,
+            &auth_s16i,
+            &tensors,
+            &[t, 1, 0, 0],
+            space([rows, batch], bx),
+            Cache::Prefetch,
+        )?))
+    };
+
+    for (rows, t, batch) in [(16u32, 1u32, 1u32), (16, 1, 2), (256, 16, 1), (256, 16, 2), (1024, 64, 1)] {
+        let bytes = matrix_bytes(rows * batch, 4096, 2);
+        let st = sub(stats_hbm, 64 * 2 * u64::from(rows) * u64::from(batch) * 4)?;
+        for (mode, sc_opt, p_opt) in [
+            ("sram->sram", sram0, sram1),
+            ("sram->hbm", sram0, Some(p_hbm)),
+            ("hbm->hbm", Some(p_hbm), Some(p_hbm2)),
+        ] {
+            let (Some(sc_b), Some(p_b)) = (sc_opt, p_opt) else { continue };
+            let (Ok(sc_sp), Ok(p_sp)) = (sc_b.subspan(0, bytes), p_b.subspan(0, bytes)) else { continue };
+            time(session, &format!("lc2 softmax16i {rows}x4096x{batch} {mode}"), &[p_sp, st], &|b, cnt| {
+                chain(mk_s16i(b, rows, batch, t, sc_sp, p_sp, st), cnt)
+            });
+        }
+    }
+
+    // attn128_combinex at 16 and 256 rows x 32 pages (128K)
+    for (rows, nch) in [(16u32, 32u32), (256, 32), (16, 64), (256, 64)] {
+        let g = 2u32;
+        let parts = sub(parts_hbm, u64::from(DIM) * u64::from(rows) * u64::from(g * nch) * 4)?;
+        let st = sub(stats_hbm, 64 * 2 * u64::from(rows) * u64::from(g * nch) * 4)?;
+        let ao = sub(ao_hbm, u64::from(DIM) * u64::from(rows) * u64::from(g) * 4)?;
+        let bx = rows.div_ceil(12).max(1);
+        time(session, &format!("lc2 attn128_combinex R={rows} nch={nch}"), &[ao], &|b, cnt| {
+            let tensors = [
+                Tensor::dense(parts, &[DIM, rows, g * nch])?,
+                Tensor::dense(st, &[64, 2, rows, g * nch])?,
+                Tensor::dense(ao, &[DIM, rows, g])?,
+            ];
+            let op = Operation::Tpc(b.tpc_launch(
+                h_comb,
+                &auth_comb,
+                &tensors,
+                &[nch],
+                space([rows, g], [bx, 1]),
+                Cache::Prefetch,
+            )?);
+            chain(Ok(op), cnt)
+        });
+    }
+
+    // 5) Real pipelined decode unit timing (per 4K page-head, 2-slot SRAM ping-pong, QKt+PV overlapped with softmax16i!)
+    if let (Some(sl0), Some(sl1), Some(sl2), Some(sl3)) = (sram0, sram1, sram2, sram3) {
+        // 5a) T=1 pipelined: QKt(16x128x4096 -> sram_sc) -> softmax16i(sram_sc -> sram_p) -> PV(16x4096x128 -> hbm)
+        let q16 = sub(s.queries, matrix_bytes(16, DIM, 2))?;
+        let k4 = sub(s.keys, matrix_bytes(4096, DIM, 2))?;
+        let v4 = sub(v_8k, matrix_bytes(4096, DIM, 2))?;
+        let sc_s = [sub(sl0, matrix_bytes(16, 4096, 2))?, sub(sl1, matrix_bytes(16, 4096, 2))?];
+        let p_s = [sub(sl2, matrix_bytes(16, 4096, 2))?, sub(sl3, matrix_bytes(16, 4096, 2))?];
+        let reuse = [sc_s[0], sc_s[1], p_s[0], p_s[1]];
+        time(session, "lc2 pipe T=1 QKt+s16i+PV128 (sram)", &reuse, &|b, cnt| {
+            let mut nodes = Vec::with_capacity(cnt * 3);
+            let mut last_sm = [None::<usize>; 2];
+            let mut last_pv = [None::<usize>; 2];
+            let mut held: Option<(Operation, usize, usize)> = None;
+            for i in 0..cnt {
+                let slot = i % 2;
+                let qk = Gemm::bf16_nk(16, DIM, 4096, bf(q16, DIM), bf(k4, DIM), bf(sc_s[slot], 4096))?;
+                let qk_id = nodes.len();
+                nodes.push(Node { op: Operation::Gemm(qk), after: last_sm[slot].into_iter().collect() });
+                if let Some((pv_op, sm_id, pslot)) = held.take() {
+                    let pv_id = nodes.len();
+                    last_pv[pslot] = Some(pv_id);
+                    nodes.push(Node { op: pv_op, after: vec![sm_id] });
+                }
+                let st_i = stats_hbm.subspan(i as u64 * 64 * 2 * 16 * 4, 64 * 2 * 16 * 4)?;
+                let sm_id = nodes.len();
+                last_sm[slot] = Some(sm_id);
+                let mut sm_after = vec![qk_id];
+                if let Some(pv_prev) = last_pv[slot] { sm_after.push(pv_prev); }
+                nodes.push(Node { op: mk_s16i(b, 16, 1, 1, sc_s[slot], p_s[slot], st_i)?, after: sm_after });
+                let part_i = parts_hbm.subspan((i % 32) as u64 * matrix_bytes(16, DIM, 4), matrix_bytes(16, DIM, 4))?;
+                let pv = Fp32Gemm::new(16, 4096, DIM, BLayout::Kn, bf(p_s[slot], 4096), bf(v4, DIM), Fp32Matrix::new(part_i.address(), part_i.bytes(), DIM))?;
+                held = Some((Operation::Fp32(pv), sm_id, slot));
+            }
+            if let Some((pv_op, sm_id, _)) = held.take() {
+                nodes.push(Node { op: pv_op, after: vec![sm_id] });
+            }
+            Ok(nodes)
+        });
+
+        // 5b) T=16 Idea 2A pipelined: QKt(256x128x4096 blk256 -> sram_sc) -> softmax16i(sram_sc -> sram_p) -> PV256 split(256x4096x256 -> hbm)
+        let q256 = sub(s.queries, matrix_bytes(256, DIM, 2))?;
+        let sc256 = [sub(sl0, matrix_bytes(256, 4096, 2))?, sub(sl1, matrix_bytes(256, 4096, 2))?];
+        let p256 = [sub(sl2, matrix_bytes(256, 4096, 2))?, sub(sl3, matrix_bytes(256, 4096, 2))?];
+        let reuse256 = [sc256[0], sc256[1], p256[0], p256[1]];
+        time(session, "lc2 pipe T=16 Idea2A QKt+s16i+PV256split (sram)", &reuse256, &|b, cnt| {
+            let mut nodes = Vec::with_capacity(cnt * 3);
+            let mut last_sm = [None::<usize>; 2];
+            let mut last_pv = [None::<usize>; 2];
+            let mut held: Option<(Operation, usize, usize)> = None;
+            for i in 0..cnt {
+                let slot = i % 2;
+                let qk = Gemm::bf16_nk(256, DIM, 4096, bf(q256, DIM), bf(k4, DIM), bf(sc256[slot], 4096))?.with_row_block(256).unwrap();
+                let qk_id = nodes.len();
+                nodes.push(Node { op: Operation::Gemm(qk), after: last_sm[slot].into_iter().collect() });
+                if let Some((pv_op, sm_id, pslot)) = held.take() {
+                    let pv_id = nodes.len();
+                    last_pv[pslot] = Some(pv_id);
+                    nodes.push(Node { op: pv_op, after: vec![sm_id] });
+                }
+                let st_i = stats_hbm.subspan((i % 32) as u64 * 64 * 2 * 256 * 4, 64 * 2 * 256 * 4)?;
+                let sm_id = nodes.len();
+                last_sm[slot] = Some(sm_id);
+                let mut sm_after = vec![qk_id];
+                if let Some(pv_prev) = last_pv[slot] { sm_after.push(pv_prev); }
+                nodes.push(Node { op: mk_s16i(b, 256, 1, 16, sc256[slot], p256[slot], st_i)?, after: sm_after });
+                let part_i = out_hbm.subspan(0, matrix_bytes(256, 256, 4))?;
+                let pv = Fp32Gemm::new(256, 4096, 256, BLayout::Kn, bf(p256[slot], 4096), bf(v_both, 256), Fp32Matrix::new(part_i.address(), part_i.bytes(), 256))?.with_split_rows().unwrap();
+                held = Some((Operation::Fp32(pv), sm_id, slot));
+            }
+            if let Some((pv_op, sm_id, _)) = held.take() {
+                nodes.push(Node { op: pv_op, after: vec![sm_id] });
+            }
+            Ok(nodes)
+        });
+
+        // 5c) T=16 Idea 2B pipelined: QKt(256x128x4096 blk256 -> sram) -> softmax16i(sram -> hbm) -> VtPt Nk tall(128x4096x256 -> hbm)
+        let p_hbm_2 = [sub(p_hbm, matrix_bytes(256, 4096, 2))?, sub(p_hbm2, matrix_bytes(256, 4096, 2))?];
+        let reuse2b = [sc256[0], sc256[1], p_hbm_2[0], p_hbm_2[1]];
+        let vt4 = sub(vt_8k, matrix_bytes(DIM, 4096, 2))?;
+        time(session, "lc2 pipe T=16 Idea2B QKt(sram)+s16i(->hbm)+VtPtNk_tall", &reuse2b, &|b, cnt| {
+            let mut nodes = Vec::with_capacity(cnt * 3);
+            let mut last_sm = [None::<usize>; 2];
+            let mut last_pv = [None::<usize>; 2];
+            let mut held: Option<(Operation, usize, usize)> = None;
+            for i in 0..cnt {
+                let slot = i % 2;
+                let qk = Gemm::bf16_nk(256, DIM, 4096, bf(q256, DIM), bf(k4, DIM), bf(sc256[slot], 4096))?.with_row_block(256).unwrap();
+                let qk_id = nodes.len();
+                nodes.push(Node { op: Operation::Gemm(qk), after: last_sm[slot].into_iter().collect() });
+                if let Some((pv_op, sm_id, pslot)) = held.take() {
+                    let pv_id = nodes.len();
+                    last_pv[pslot] = Some(pv_id);
+                    nodes.push(Node { op: pv_op, after: vec![sm_id] });
+                }
+                let st_i = stats_hbm.subspan((i % 32) as u64 * 64 * 2 * 256 * 4, 64 * 2 * 256 * 4)?;
+                let sm_id = nodes.len();
+                last_sm[slot] = Some(sm_id);
+                let mut sm_after = vec![qk_id];
+                if let Some(pv_prev) = last_pv[slot] { sm_after.push(pv_prev); }
+                nodes.push(Node { op: mk_s16i(b, 256, 1, 16, sc256[slot], p_hbm_2[slot], st_i)?, after: sm_after });
+                let part_i = out_hbm.subspan(0, matrix_bytes(DIM, 256, 4))?;
+                let pv = Fp32Gemm::new(DIM, 4096, 256, BLayout::Nk, bf(vt4, 4096), bf(p_hbm_2[slot], 4096), Fp32Matrix::new(part_i.address(), part_i.bytes(), 256))?.with_tall_rows().unwrap();
+                held = Some((Operation::Fp32(pv), sm_id, slot));
+            }
+            if let Some((pv_op, sm_id, _)) = held.take() {
+                nodes.push(Node { op: pv_op, after: vec![sm_id] });
+            }
+            Ok(nodes)
+        });
+    }
+
+    // 6) Bit-checks: PV16 Kn vs PV16 Nk vs PV16x4096x256 vs PV256x4096x256 split
+    {
+        let chk = session.alloc_hbm_aligned(32 << 20, 4096)?;
+        let mut ch = Pool { span: chk.span(), used: 0 };
+        let p_buf = ch.take(matrix_bytes(256, 4096, 2))?;
+        let v_buf = ch.take(matrix_bytes(4096, DIM, 2))?;
+        let vt_buf = ch.take(matrix_bytes(DIM, 4096, 2))?;
+        let vb_buf = ch.take(matrix_bytes(4096, 256, 2))?;
+        let o_kn16 = ch.take(matrix_bytes(16, DIM, 4))?;
+        let o_nk16 = ch.take(matrix_bytes(16, DIM, 4))?;
+        let o_w16 = ch.take(matrix_bytes(16, 256, 4))?;
+        let o_w256 = ch.take(matrix_bytes(256, 256, 4))?;
+        let mut seed = 0x9876_5432_10fe_dcba_u64;
+        let mut next_bf16 = || -> u16 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let f = (((seed >> 40) as i32) as f32 / (1 << 24) as f32 - 0.5) * 0.5;
+            (f.to_bits() >> 16) as u16
+        };
+        let to_bytes = |v: &[u16]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let pv: Vec<u16> = (0..256 * 4096).map(|_| next_bf16()).collect();
+        let vv: Vec<u16> = (0..4096 * 128).map(|_| next_bf16()).collect();
+        let mut vtv = vec![0u16; 128 * 4096];
+        let mut vbv = vec![0u16; 4096 * 256];
+        for r in 0..4096 {
+            for d in 0..128 {
+                vtv[d * 4096 + r] = vv[r * 128 + d];
+                vbv[r * 256 + d] = vv[r * 128 + d];
+                vbv[r * 256 + 128 + d] = next_bf16();
+            }
+        }
+        let base = chk.address();
+        session.upload_range(chk, p_buf.address() - base, &to_bytes(&pv))?;
+        session.upload_range(chk, v_buf.address() - base, &to_bytes(&vv))?;
+        session.upload_range(chk, vt_buf.address() - base, &to_bytes(&vtv))?;
+        session.upload_range(chk, vb_buf.address() - base, &to_bytes(&vbv))?;
+        let run1 = |sess: &mut DagSession, op: Operation| -> Result<(), Error> {
+            let dag = sess.prepare_tiled_windows_reusing(&[], |_| Ok(vec![Node { op, after: vec![] }]))?;
+            let r = sess.run_streamed(&dag);
+            sess.release(dag)?;
+            r?;
+            Ok(())
+        };
+        let p16 = sub(p_buf, matrix_bytes(16, 4096, 2))?;
+        run1(session, Operation::Fp32(Fp32Gemm::new(16, 4096, DIM, BLayout::Kn, bf(p16, 4096), bf(v_buf, DIM), Fp32Matrix::new(o_kn16.address(), o_kn16.bytes(), DIM))?))?;
+        run1(session, Operation::Fp32(Fp32Gemm::new(16, 4096, DIM, BLayout::Nk, bf(p16, 4096), bf(vt_buf, 4096), Fp32Matrix::new(o_nk16.address(), o_nk16.bytes(), DIM))?))?;
+        run1(session, Operation::Fp32(Fp32Gemm::new(16, 4096, 256, BLayout::Kn, bf(p16, 4096), bf(vb_buf, 256), Fp32Matrix::new(o_w16.address(), o_w16.bytes(), 256))?))?;
+        run1(session, Operation::Fp32(Fp32Gemm::new(256, 4096, 256, BLayout::Kn, bf(p_buf, 4096), bf(vb_buf, 256), Fp32Matrix::new(o_w256.address(), o_w256.bytes(), 256))?.with_split_rows().unwrap()))?;
+        let dl_f32 = |sess: &mut DagSession, sp: Span| -> Result<Vec<f32>, Error> {
+            let b = sess.download_range(chk, sp.address() - base, sp.bytes())?;
+            Ok(b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+        };
+        let f_kn16 = dl_f32(session, o_kn16)?;
+        let f_nk16 = dl_f32(session, o_nk16)?;
+        let f_w16 = dl_f32(session, o_w16)?;
+        let f_w256 = dl_f32(session, o_w256)?;
+        let f_w16_h0: Vec<f32> = (0..16).flat_map(|r| f_w16[r * 256..r * 256 + 128].iter().copied()).collect();
+        let f_w256_h0: Vec<f32> = (0..16).flat_map(|r| f_w256[r * 256..r * 256 + 128].iter().copied()).collect();
+        let cmp = |name: &str, a: &[f32], b: &[f32]| {
+            let exact = a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+            let max_d = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+            eprintln!("[pages-bench] lc2 bit-check {name}: diff_elems={exact}/{} max_abs={max_d:.3e}", a.len());
+        };
+        cmp("PV16 Kn vs Nk", &f_kn16, &f_nk16);
+        cmp("PV16 Kn vs PV16_256[0..128]", &f_kn16, &f_w16_h0);
+        cmp("PV16 Kn vs PV256_256split[0..16,0..128]", &f_kn16, &f_w256_h0);
     }
     Ok(())
 }

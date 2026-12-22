@@ -125,6 +125,135 @@ impl HostLookup {
     }
 }
 
+/// Minimum suffix match length for Direct host prompt lookup (`GAUDIUM_DIRECT_PROMPT_LOOKUP`).
+/// Default `Some(5)`; `0` disables prompt lookup; `4..=32` sets an explicit minimum match length.
+pub fn prompt_lookup_min() -> Option<usize> {
+    parse_prompt_lookup_min(std::env::var("GAUDIUM_DIRECT_PROMPT_LOOKUP").ok().as_deref())
+}
+
+fn parse_prompt_lookup_min(value: Option<&str>) -> Option<usize> {
+    match value {
+        None => Some(5),
+        Some(v) => match v.trim().parse::<usize>().ok()? {
+            0 => None,
+            n => Some(n.clamp(SuffixLookup::GRAM, 32)),
+        },
+    }
+}
+
+/// Lossless longest-suffix prompt lookup for Direct-SCAL block verifiers.
+///
+/// Maintains an O(1)-per-token hash chain over 4-grams of the request history
+/// (prompt + emitted tokens, ignoring negative/image tokens) and returns a
+/// candidate continuation whenever a suffix of length `>= nmin` occurred earlier.
+/// Because every returned token is still verified by the target's exact block pass,
+/// output tokens remain bit-for-bit identical to K=0 at the same precision.
+#[derive(Debug, Clone, Default)]
+pub struct SuffixLookup {
+    seq: Vec<i32>,
+    /// Most recent end index of each 4-gram strictly before the current tail.
+    head: HashMap<[i32; SuffixLookup::GRAM], u32>,
+    /// Per-position link to the previous end index of the same 4-gram (`u32::MAX` = none).
+    prev: Vec<u32>,
+}
+
+impl SuffixLookup {
+    /// Indexed anchor n-gram width.
+    pub const GRAM: usize = 4;
+    /// Maximum earlier occurrences inspected per query (most recent first).
+    const MAX_CHAIN: usize = 16;
+    /// Maximum backward suffix comparison length.
+    const MAX_BACK: usize = 64;
+
+    pub fn new(history: &[i32]) -> Self {
+        let cap = history.len().saturating_add(256);
+        let mut s = Self {
+            seq: Vec::with_capacity(cap),
+            head: HashMap::with_capacity(history.len().min(1 << 18)),
+            prev: Vec::with_capacity(cap),
+        };
+        for &t in history {
+            s.push(t);
+        }
+        s
+    }
+
+    fn gram_at(&self, end: usize) -> Option<[i32; Self::GRAM]> {
+        let start = (end + 1).checked_sub(Self::GRAM)?;
+        let g: [i32; Self::GRAM] = self.seq.get(start..=end)?.try_into().ok()?;
+        g.iter().all(|&t| ds_lookup_extends(t < 0, true)).then_some(g)
+    }
+
+    /// Append one committed token (or `-1` for an image/video placeholder that must not match).
+    pub fn push(&mut self, tok: i32) {
+        if let Some(end) = self.seq.len().checked_sub(1) {
+            if let (Some(g), Ok(end32)) = (self.gram_at(end), u32::try_from(end)) {
+                let prior = self.head.insert(g, end32).unwrap_or(u32::MAX);
+                self.prev[end] = prior;
+            }
+        }
+        self.seq.push(tok);
+        self.prev.push(u32::MAX);
+    }
+
+    /// Propose `max_draft` continuation tokens after the current tail token if an earlier
+    /// occurrence matches at least `nmin` trailing tokens (clamped to `>= GRAM`) and every
+    /// proposed token lies in `0..vocab`. Prefers the longest suffix match, breaking ties
+    /// in favor of the most recent occurrence.
+    // TODO(rusty-bends-overhaul): every returned token is in 0..vocab and has length max_draft.
+    pub fn propose(&self, max_draft: usize, nmin: usize, vocab: i32) -> Option<Vec<i32>> {
+        if max_draft == 0 || vocab <= 0 {
+            return None;
+        }
+        let nmin = nmin.max(Self::GRAM);
+        let end = self.seq.len().checked_sub(1)?;
+        let g = self.gram_at(end)?;
+        let mut cur = *self.head.get(&g)?;
+        let mut best_len = 0usize;
+        let mut best_p = 0usize;
+        for _ in 0..Self::MAX_CHAIN {
+            if cur == u32::MAX {
+                break;
+            }
+            let p = cur as usize;
+            if p < end {
+                let mut ml = Self::GRAM;
+                while ml < Self::MAX_BACK && p >= ml && end >= ml {
+                    let a = self.seq[p - ml];
+                    let b = self.seq[end - ml];
+                    if a != b || !ds_lookup_extends(a < 0, true) {
+                        break;
+                    }
+                    ml += 1;
+                }
+                if ml > best_len {
+                    best_len = ml;
+                    best_p = p;
+                }
+            }
+            cur = self.prev[p];
+        }
+        if best_len < nmin {
+            return None;
+        }
+        let period = end - best_p;
+        let mut out = Vec::with_capacity(max_draft);
+        for j in 0..max_draft {
+            let src = best_p + 1 + j;
+            let tok = if src < self.seq.len() {
+                self.seq[src]
+            } else {
+                out[j - period]
+            };
+            if tok < 0 || tok >= vocab {
+                return None;
+            }
+            out.push(tok);
+        }
+        Some(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,5 +291,33 @@ mod tests {
         o.draft_lookup = None;
         o.draft_lookup_match = Some(8);
         assert!(LookupOpts::of(&o, 8).is_err());
+    }
+
+    #[test]
+    fn suffix_lookup_picks_longest_then_most_recent_and_skips_images() {
+        let history = [
+            8, 9, 10, 11, 12, 13, 99, 98, 97, 1, 2, 10, 11, 12, 13, 77, 76, 8, 9, 10, 11, 12, 13,
+        ];
+        let s = SuffixLookup::new(&history);
+        assert_eq!(s.propose(3, 5, 1000), Some(vec![99, 98, 97]));
+        assert_eq!(s.propose(3, 7, 1000), None);
+
+        let tied = [5, 10, 11, 12, 13, 20, 21, 5, 10, 11, 12, 13, 30, 31, 5, 10, 11, 12, 13];
+        let st = SuffixLookup::new(&tied);
+        assert_eq!(st.propose(2, 5, 1000), Some(vec![30, 31]));
+
+        let rep = [1, 2, 3, 4, 5, 1, 2, 3, 4, 5];
+        let sr = SuffixLookup::new(&rep);
+        assert_eq!(sr.propose(7, 5, 1000), Some(vec![1, 2, 3, 4, 5, 1, 2]));
+
+        let img = [1, 2, 3, 4, 5, -1, 7, 1, 2, 3, 4, 5];
+        assert_eq!(SuffixLookup::new(&img).propose(3, 5, 1000), None);
+        let img_tail = [1, -1, 3, 4, 5, 6, 7, 1, -1, 3, 4, 5];
+        assert_eq!(SuffixLookup::new(&img_tail).propose(2, 4, 1000), None);
+
+        assert_eq!(parse_prompt_lookup_min(None), Some(5));
+        assert_eq!(parse_prompt_lookup_min(Some("0")), None);
+        assert_eq!(parse_prompt_lookup_min(Some("6")), Some(6));
+        assert_eq!(parse_prompt_lookup_min(Some("2")), Some(4));
     }
 }

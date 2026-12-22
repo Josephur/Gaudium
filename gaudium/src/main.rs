@@ -1041,7 +1041,9 @@ fn print_usage() {
          \x20 GAUDIUM_MG_DRAFT_DEBUG Set (any value) = log per-cycle Muse Glimmer DFlash2\n\
          \x20                       draft/target token comparisons to stderr.\n\
          \x20 GAUDIUM_MG_PF_PROF   Tile starts, e.g. 7680,32256 = after a Muse Glimmer load, print the\n\
-         \x20                       host and device time split of single prefill tiles there\n\
+         \x20                       host and device time split of single and paired prefill tiles there.\n\
+         \x20 GAUDIUM_MG_PF_PAIR   0 = disable two-tile staggered MME/TPC paired prefill on Muse Glimmer\n\
+         \x20                       Direct and run single 512-row prompt tiles.\n\
          \x20 GAUDIUM_DIRECT_SKIP  mme or tpc = timing run: build the prompt programs of Muse\n\
          \x20                       Glimmer and every program of Qwen3.8 Direct without the\n\
          \x20                       matrix-engine operations or without the kernel launches. The\n\
@@ -1165,6 +1167,9 @@ fn print_usage() {
          \x20                       counters it signals, and all eight every N programs and\n\
          \x20                       before any result is read back. Default 64; 0 = read all\n\
          \x20                       eight after every program (token-identical).\n\
+         \x20 GAUDIUM_DIRECT_PROMPT_LOOKUP  0 = disable lossless host suffix prompt lookup\n\
+         \x20                       in Direct speculative decoding. Default 5 (minimum suffix\n\
+         \x20                       match length; 4..=32 = custom minimum; token-identical).\n\
          \x20 GAUDIUM_DIRECT_FP8_VALUES  0 = convert the V pages of every long-context attention\n\
          \x20                       program of a 512-row prompt tile to FP8 again. Default on: a\n\
          \x20                       4 GiB FP8 copy of the attention V caches is kept, and each tile\n\
