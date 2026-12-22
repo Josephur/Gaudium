@@ -242,6 +242,14 @@ impl<'a> Pair<'a> {
             widths: width,
         })
     }
+    /// Returns every program of the pair to the session (its route storage stays allocated).
+    fn release(self, s: &mut DagSession) -> Result<()> {
+        let [even, odd] = self.programs;
+        super::cleanup::release_all(
+            even.into_iter().chain(odd).map(|part| part.program).chain(self.lookup.into_iter().flatten()),
+            |p| s.release(p),
+        )
+    }
     fn verify(&self, s: &mut DagSession) -> Result<()> {
         for dag in self.lookup.iter().flatten() {
             s.verify_program(dag)?;
@@ -517,6 +525,7 @@ pub(in crate::engine::qwen4::direct) struct Setup {
     shortlist: Option<super::super::shortlist::Objects>,
     scratch: u64,
     prefill_commit: bool,
+    pins: std::path::PathBuf,
     pub(in crate::engine::qwen4::direct) config: DagConfig,
     pub(in crate::engine::qwen4::direct) report: MemReport,
 }
@@ -555,6 +564,7 @@ impl Setup {
             shortlist,
             scratch,
             prefill_commit,
+            pins: pins.to_path_buf(),
             config,
             report,
         })
@@ -576,24 +586,15 @@ impl Setup {
         if !s.has_compact_mme() || s.hbm_max_alloc() < cap {
             return Err("Direct verifier needs one contiguous model segment".into());
         }
-        if self.prefill_commit {
-            eprintln!(
-                "[gaudium] Qwen4 Direct T32/T64 prefill GDN commit enabled ({}; bypasses next-panel and first-decode GDN replay)",
-                replay::GDN_F32RC_FILE
-            );
-            eprintln!(
-                "[gaudium] Qwen4 Direct T64 padded-row route trim enabled ({}, {})",
-                group::GROUP_TRIM,
-                group::COMB_PAD
-            );
-        }
         let buf = Buffers {
             model: s.alloc_hbm(cap)?,
             scratch: s.alloc_hbm(self.scratch)?,
             ids: s.alloc_hbm(line_bytes(super::super::planner::RING))?,
         };
+        // The verify widths first: the prompt widths join after every program the load needs
+        // ([`Resident::add_prompt_widths`]).
         let mut pairs = vec![];
-        for (p, lib) in self.plans.iter().zip(&self.libraries) {
+        for (p, lib) in self.plans.iter().zip(&self.libraries).filter(|(p, _)| !prompt_only(p.rows)) {
             let auth = lib.authenticate(rows::Rows::new(p.rows.min(8).try_into()?)?)?;
             pairs.push(
                 Pair::with_vision(s, lease, buf, p, &auth, vision.is_some(), self.prefill_commit)
@@ -635,7 +636,8 @@ impl Setup {
             pairs,
             shortlist,
             counters: None,
-            prefill_commit: self.prefill_commit,
+            // Set once the prompt widths are in.
+            prefill_commit: false,
         };
         let draft = match &self.draft {
             Some(plans) => Proposer::Flash(Box::new(
@@ -821,6 +823,93 @@ pub(in crate::engine::qwen4::direct) struct Resident<'a, 'b> {
     vision: Option<image::Tower>,
     spec: &'a ModelSpec,
 }
+/// A width only prompt tiles use. The verify widths (1, 2, 4, 8) are part of every load.
+fn prompt_only(rows: u64) -> bool {
+    rows > 8
+}
+
+/// Whether a program failed only for want of shared command pages.
+fn short_of_pages(e: &str) -> bool {
+    e.contains("insufficient free shared HBM command pages")
+}
+
+impl<'a, 'b> Resident<'a, 'b> {
+    /// Adds the planned prompt widths after every other program of the load: widest first, each
+    /// kept only if both its parities find shared command pages, so a context whose programs
+    /// grow with it keeps the widest tiles that fit instead of failing. The GDN prefill commit
+    /// runs only with the 64-row width loaded. Returns the widths it loaded.
+    // TODO(rusty-bends-overhaul): a prompt width is loaded only if its whole pair prepared; a
+    // failed pair leaves no program behind, and prefill_commit implies the 64-row pair loaded.
+    pub(in crate::engine::qwen4::direct) fn add_prompt_widths(&mut self, setup: &'b Setup) -> Result<Vec<u64>> {
+        let vision = self.vision.is_some();
+        let s = &mut self.session;
+        let mut wide: Vec<(&'b RowsPlan, &'b Library)> =
+            setup.plans.iter().zip(&setup.libraries).filter(|(p, _)| prompt_only(p.rows)).collect();
+        wide.sort_by_key(|(p, _)| std::cmp::Reverse(p.rows));
+        let mut commit = setup.prefill_commit;
+        let mut loaded = Vec::new();
+        for (p, planned) in wide {
+            s.lease.verify()?;
+            let fresh;
+            let lib = if commit == setup.prefill_commit {
+                planned
+            } else {
+                fresh = proof(p, &setup.pins, commit)?;
+                &fresh
+            };
+            let auth = lib.authenticate(rows::Rows::new(p.rows.min(8).try_into()?)?)?;
+            // The target pair, then the drafter's programs for the same width: both or neither.
+            let added = match Pair::with_vision(s.s, s.lease, s.buf, p, &auth, vision, commit) {
+                Ok(pair) => {
+                    pair.verify(s.s)?;
+                    s.pairs.push(pair);
+                    let draft = match (&setup.draft, &mut self.draft) {
+                        (Some(plans), Proposer::Flash(device)) => plans.add_width(s, device, p.rows),
+                        _ => Ok(()),
+                    };
+                    match draft {
+                        Ok(()) => Ok(()),
+                        Err(e) => {
+                            let pair = s.pairs.pop().ok_or("missing prompt pair")?;
+                            super::cleanup::finish(Err(e), "release prompt pair", pair.release(s.s))
+                        }
+                    }
+                }
+                Err(e) => Err(e),
+            };
+            match added {
+                Ok(()) => loaded.push(p.rows),
+                Err(e) if short_of_pages(&e.to_string()) => eprintln!(
+                    "[gaudium] Qwen4 Direct T{} prompt tiles: no room in the command pages ({} free), left out",
+                    p.rows,
+                    s.s.free_command_pages()
+                ),
+                Err(e) => return Err(format!("Direct prompt width T{}: {e}", p.rows).into()),
+            }
+            if p.rows == 64 && !loaded.contains(&64) {
+                commit = false;
+            }
+        }
+        s.prefill_commit = commit && loaded.contains(&64);
+        eprintln!(
+            "[gaudium] Qwen4 Direct prompt widths {loaded:?} loaded, {} command pages free",
+            s.s.free_command_pages()
+        );
+        if s.prefill_commit {
+            eprintln!(
+                "[gaudium] Qwen4 Direct T32/T64 prefill GDN commit enabled ({}; bypasses next-panel and first-decode GDN replay)",
+                replay::GDN_F32RC_FILE
+            );
+            eprintln!(
+                "[gaudium] Qwen4 Direct T64 padded-row route trim enabled ({}, {})",
+                group::GROUP_TRIM,
+                group::COMB_PAD
+            );
+        }
+        Ok(loaded)
+    }
+}
+
 impl Resident<'_, '_> {
     pub(in crate::engine::qwen4::direct) fn finish_vision(&mut self) -> Result<Option<crate::vision::VisionReport>> {
         match self.vision.as_mut() {
@@ -841,6 +930,15 @@ impl Resident<'_, '_> {
 #[cfg(test)]
 mod setup_tests {
     use super::*;
+
+    #[test]
+    fn only_a_shortage_of_command_pages_leaves_a_prompt_width_out() {
+        let sdk = "insufficient free shared HBM command pages";
+        assert!(short_of_pages(&format!("prepare T64 odd=true part 3 (812 nodes, 40 pages available): {sdk}")));
+        assert!(short_of_pages(&format!("draft T32: {sdk}")));
+        assert!(!short_of_pages("route offset drift"));
+        assert!([1, 2, 4, 8].iter().all(|&t| !prompt_only(t)) && prompt_only(32) && prompt_only(64));
+    }
 
     /// A DFlash2 verifier reads prompts in 64-row tiles wherever they fit beside the verify
     /// widths, on the release objects (`GAUDIUM_KERNELS`) and the checkpoints
