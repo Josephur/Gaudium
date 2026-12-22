@@ -62,6 +62,19 @@ pub enum ImageProcessor {
     Glimmer,
 }
 
+impl ImageProcessor {
+    /// What the processor does with an image's transparency: the Inkling 2 processor lays a
+    /// transparent image on a grey checkerboard; the others take the stored colours.
+    pub fn alpha_rule(self) -> decode::AlphaRule {
+        match self {
+            ImageProcessor::Tiles => decode::AlphaRule::Checkerboard,
+            ImageProcessor::Resize | ImageProcessor::Gemma4 { .. } | ImageProcessor::Glimmer => {
+                decode::AlphaRule::Drop
+            }
+        }
+    }
+}
+
 /// Vision tower geometry, special token IDs and image-processor settings of one checkpoint.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VisionSpec {

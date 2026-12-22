@@ -22,6 +22,11 @@ pub struct Still {
     pub width: usize,
     pub height: usize,
     pub rgb: Vec<u8>,
+    /// One byte per pixel (0 transparent, 255 opaque), present exactly when the reference
+    /// image library reports transparency data for the file (an alpha channel, a PNG `tRNS`
+    /// chunk, a GIF transparent index). The RGB samples above are the stored colours, never
+    /// blended with it.
+    pub alpha: Option<Vec<u8>>,
     /// The file's EXIF block (TIFF structure, starting at the byte-order mark), if it has one.
     pub exif: Option<Vec<u8>>,
 }
