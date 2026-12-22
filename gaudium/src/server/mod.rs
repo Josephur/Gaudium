@@ -8,7 +8,8 @@
 //!   OpenAI text-completion shape, `/completion` in the native shape; see `completion.rs`)
 //! - The OpenAI Responses API (`POST /v1/responses`; stored responses at `GET` / `DELETE
 //!   /v1/responses/{id}`, `GET /v1/responses/{id}/input_items`, `POST /v1/responses/{id}/cancel`;
-//!   see `responses.rs`, `response_store.rs`)
+//!   input token counting at `POST /v1/responses/input_tokens`; see `responses.rs`,
+//!   `response_store.rs`)
 //! - The model list as server-sent events for a model picker (`/models/sse`)
 //! - Gaudium UI telemetry & card-lifecycle endpoints (`/gaudium/ui`, `/gaudium/engine`,
 //!   `/gaudium/live`, `/gaudium/events`, `/gaudium/count_tokens`, `/v1/chat/completions/control`)
@@ -4157,6 +4158,7 @@ fn handle_request(state: Arc<AppState>, mut stream: Conn, loopback: bool) {
         }
         ("POST", "/v1/messages/count_tokens") => handle_messages_count(&state, &req, &mut stream),
         ("POST", "/v1/responses") => handle_responses(&state, &req, &mut stream),
+        ("POST", "/v1/responses/input_tokens") => handle_responses_count(&state, &req, &mut stream),
         ("GET", p) if p.starts_with("/v1/responses/") => {
             handle_stored_response(&state, "GET", &p["/v1/responses/".len()..], &req, &mut stream);
         }
@@ -5888,6 +5890,57 @@ fn handle_responses(state: &Arc<AppState>, req: &HttpRequest, stream: &mut Conn)
         id: &id,
     };
     run_chat(state, &t.chat, stream, api, t.ignored, fusion_admission, None);
+}
+
+/// `POST /v1/responses/input_tokens`: the input tokens `POST /v1/responses` would run for the
+/// same body, counted as that request is prepared (the same translation, `input_file` and
+/// document expansion, model, prompt and tokenization, so instructions, tools, files, images and
+/// `previous_response_id` count). Nothing is generated and no response is stored.
+fn handle_responses_count(state: &AppState, req: &HttpRequest, stream: &mut Conn) {
+    let api = Api::Responses;
+    let body_str = String::from_utf8_lossy(&req.body);
+    let Ok(mut val) = json::parse_json(&body_str) else {
+        api.error(stream, 400, "invalid_request_error", "invalid JSON body");
+        return;
+    };
+    let expanded = files::resolve_responses(state, req, &mut val)
+        .and_then(|()| expand_documents(state, req, &mut val, DocShape::Responses));
+    if let Err(e) = expanded {
+        api.error(stream, 400, "invalid_request_error", &e);
+        return;
+    }
+    let store_on = state.responses.limits().entries > 0;
+    // the id only names the translated request; it is never stored
+    let t = match responses::translate(&val, "resp_count", &|pid| state.responses.get(pid), store_on) {
+        Ok(t) => t,
+        Err(r) => {
+            write_json(
+                stream,
+                r.status,
+                &responses::error_json(&r.message, "invalid_request_error", r.param.as_deref()),
+            );
+            return;
+        }
+    };
+    let m = &state.models[state.find_model(t.chat.get("model").and_then(|v| v.as_str()))];
+    if m.is_embedding {
+        let msg = format!("model '{}' is an embedding model; use /v1/embeddings", m.id);
+        api.error(stream, 400, "invalid_request_error", &msg);
+        return;
+    }
+    // image and video sizes come from the files' headers: no pixels are decoded for a count
+    let counted = prepare_prompt(state.cfg.a2ui, m, &t.chat).and_then(|p| {
+        tokenize_prompt_with_media(m, &p, false, Some(DecodePass::Routed(&state.media)))
+            .map(|(ids, _, _)| ids.len())
+    });
+    match counted {
+        Ok(n) => write_json(
+            stream,
+            200,
+            &format!("{{\"object\":\"response.input_tokens\",\"input_tokens\":{n}}}"),
+        ),
+        Err(e) => api.error(stream, 400, "invalid_request_error", &e),
+    }
 }
 
 /// A response's in-flight entry; dropping it ends the entry (`ResponseStore::end`), so its

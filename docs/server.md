@@ -51,7 +51,7 @@ models, drafters, media and active NIC services.
 | `POST /v1/chat/completions/control` | yes | `{"id": "<reply id>"}` stops that running reply (also one waiting for the card); `{"ok": true}` when it was running |
 | `POST /v1/messages` | yes | the Messages API (section 5) |
 | `POST /v1/messages/count_tokens` | yes | `{"input_tokens": n}` for a Messages body, rendered exactly as it would run |
-| `POST /v1/responses`; `GET`, `DELETE /v1/responses/{id}`; `POST /v1/responses/{id}/cancel`; `GET /v1/responses/{id}/input_items` | yes | the Responses API (section 6) |
+| `POST /v1/responses`; `GET`, `DELETE /v1/responses/{id}`; `POST /v1/responses/{id}/cancel`; `GET /v1/responses/{id}/input_items`; `POST /v1/responses/input_tokens` | yes | the Responses API (section 6) |
 | `POST /completion`, `/completions`, `/v1/completions` | yes | plain-text completion of a `prompt` (section 10); `GET` on these paths is a 405 |
 | `POST /tokenize` | yes | `{"content": "...", "model"?, "parse_special"?: true}` → `{"tokens": [...]}` |
 | `POST /detokenize` | yes | `{"tokens": [...], "model"?}` → `{"content": "..."}` |
@@ -197,6 +197,9 @@ The Anthropic Python SDK and Claude Code are clients of this endpoint.
 bounded in-memory store (`--response-store`, `--response-store-mb`) so `previous_response_id`,
 `GET /v1/responses/{id}`, `input_items`, `cancel` and `DELETE` work. Fields whose dropping would change the
 reply silently (`background`, `conversation`, built-in tools, log probabilities) are refused with a 400.
+`POST /v1/responses/input_tokens` answers `{"object":"response.input_tokens","input_tokens":N}` for the
+same body: the prompt is prepared exactly as `POST /v1/responses` prepares it (instructions, tools, files,
+images, `previous_response_id`), nothing is generated and no response is stored.
 
 ## 7. What a reply reports
 
