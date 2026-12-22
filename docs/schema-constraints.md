@@ -56,8 +56,12 @@ A valid reply is `{"at":"2024-02-29T12:34:56Z","result":[0.8,"clear"]}`.
   the Gregorian calendar. Times include seconds from 00 to 59, optional
   fractional seconds and a mandatory Z or signed hour and minute offset.
   `uuid` is the 8-4-4-4-12 hexadecimal form; `ipv4` is four decimal octets of
-  0 to 255 without leading zeros. Other formats, and the calendar formats
-  combined with length limits or `pattern`, return an error.
+  0 to 255 without leading zeros. A calendar format beside length limits or
+  `pattern` must meet them as well (a `date` with `"pattern": "^2026-"`, a
+  `time` with `"maxLength": 9`); a combination no value meets returns an
+  error, and so does a long `maxLength` on a `time` or `date-time` (its
+  fraction makes every length up to the bound a state of the automaton, past
+  the automaton limit below). Other formats return an error.
 - `pattern` follows ECMA-262 regular expressions, unanchored unless the
   pattern says `^` / `$`, compiled to one automaton with the string's length
   bounds and any other pattern or format on it. Supported: literals, `.`,

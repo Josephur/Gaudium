@@ -10,7 +10,43 @@ pub enum Calendar {
     DateTime,
 }
 
+/// Two-digit hours 00..23.
+macro_rules! hour {
+    () => {
+        "([01][0-9]|2[0-3])"
+    };
+}
+/// A date: four-digit year, month 01..12, day 01 to the month's last (February 29 only in a
+/// Gregorian leap year: a multiple of 4 that is not a century, or a multiple of 400).
+macro_rules! date {
+    () => {
+        concat!(
+            "([0-9]{4}-(0[13578]|1[02])-(0[1-9]|[12][0-9]|3[01])",
+            "|[0-9]{4}-(0[469]|11)-(0[1-9]|[12][0-9]|30)",
+            "|[0-9]{4}-02-(0[1-9]|1[0-9]|2[0-8])",
+            "|([0-9]{2}(0[48]|[2468][048]|[13579][26])|([02468][048]|[13579][26])00)-02-29)"
+        )
+    };
+}
+/// A time: seconds 00..59, an optional fraction and a mandatory zone.
+macro_rules! time {
+    () => {
+        concat!(hour!(), ":[0-5][0-9]:[0-5][0-9](\\.[0-9]+)?([Zz]|[+-]", hour!(), ":[0-5][0-9])")
+    };
+}
+
 impl Calendar {
+    /// The value this format admits as a `pattern` ([`super::regex`]): what [`Calendar::step`]
+    /// admits between the quotes. A calendar format beside length bounds or `pattern` is compiled
+    /// into the string's one automaton with them.
+    pub(super) fn pattern(self) -> &'static str {
+        match self {
+            Self::Date => concat!("^", date!(), "$"),
+            Self::Time => concat!("^", time!(), "$"),
+            Self::DateTime => concat!("^", date!(), "[Tt]", time!(), "$"),
+        }
+    }
+
     // Before the month, x holds the year. Then y holds the leap flag, and
     // finally the last day of this month. Reject impossible prefixes early.
     pub(super) fn step(self, mut f: Frame, b: u8) -> Option<Frame> {

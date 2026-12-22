@@ -942,19 +942,15 @@ impl Builder {
                 Some("time") => Some(Calendar::Time),
                 _ => None,
             };
-            if let Some(kind) = kind {
-                if min != 0 || max != u32::MAX || schema.get("pattern").is_some() {
-                    return Err(kw_err(
-                        path,
-                        "format",
-                        "date, time and date-time can not yet be combined with length bounds or 'pattern'",
-                    ));
+            match (kind, format.as_str().and_then(regex::format_pattern)) {
+                // alone: the calendar's own automaton
+                (Some(kind), _) if min == 0 && max == u32::MAX && schema.get("pattern").is_none() => {
+                    return Ok(self.push(Node::Calendar(kind)));
                 }
-                return Ok(self.push(Node::Calendar(kind)));
-            }
-            match format.as_str().and_then(regex::format_pattern) {
-                Some(p) => patterns.push(("format", p)),
-                None => return Err(kw_err(path, "format", "must be date, time, date-time, uuid or ipv4")),
+                // beside length bounds or `pattern`: the same shape as a pattern in their automaton
+                (Some(kind), _) => patterns.push(("format", kind.pattern())),
+                (None, Some(p)) => patterns.push(("format", p)),
+                (None, None) => return Err(kw_err(path, "format", "must be date, time, date-time, uuid or ipv4")),
             }
         }
         match schema.get("pattern") {
@@ -972,7 +968,8 @@ impl Builder {
         let avoid: Vec<&[u8]> = self.forbid.iter().map(|p| p.bytes.as_slice()).collect();
         // TODO(rusty-bends-overhaul): charge the pattern DFA's table before keeping it.
         let dfa = regex::compile(&texts, min, max, &avoid).map_err(|(i, why)| {
-            let kw = patterns.get(i).map_or("pattern", |(k, _)| *k);
+            // (an error of the combination names the first keyword: the format when there is one)
+            let kw = patterns.get(i).or(patterns.first()).map_or("pattern", |(k, _)| *k);
             kw_err(path, kw, &why)
         })?;
         if !self.charge(dfa.bytes()) {
