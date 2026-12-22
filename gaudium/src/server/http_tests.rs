@@ -6430,6 +6430,28 @@ fn a_json_schema_reply_is_held_to_its_schema() {
 }
 
 #[test]
+fn schema_bounds_reach_the_chat_sampler() {
+    let h = harness();
+    let format = r#","response_format":{"type":"json_schema","json_schema":{"name":"check","strict":true,
+        "schema":{"type":"object","properties":{"result":{"type":"array","prefixItems":[
+            {"type":"number","minimum":0.1,"maximum":0.9},
+            {"type":"string","minLength":2,"maxLength":3},
+            {"type":"string","format":"date-time"}
+        ],"items":false,"minItems":3}},"required":["result"],"additionalProperties":false}}}"#;
+    for (row, valid) in [
+        (r#"[0.1,"ok","2024-02-29T00:00:00Z"]"#, true),
+        (r#"[1,"ok","2024-02-29T00:00:00Z"]"#, false),
+        (r#"[0.5,"x","2024-02-29T00:00:00Z"]"#, false),
+        (r#"[0.9,"ok","2023-02-29T00:00:00Z"]"#, false),
+    ] {
+        let text = format!("</think>\n\n{{\"result\":{row}}}");
+        h.script(&text);
+        let (status, response) = h.chat(format);
+        assert_eq!(status == 200, valid, "{row}: {}", response.dump());
+    }
+}
+
+#[test]
 fn json_mode_and_unsupported_schemas() {
     let h = harness();
     h.script("</think>\n\n{\"any\": [1, {\"thing\": null}]}");

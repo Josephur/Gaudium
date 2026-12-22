@@ -3,7 +3,8 @@
 //! Supported schema keywords: `type` (a name or a list), `properties`, `required`,
 //! `additionalProperties` (`false`; `true` or absent beside `properties`, which then holds the
 //! reply to the listed properties; a schema for an object without `properties`), `items`,
-//! `minItems`, `maxItems`, `enum`, `const`, `anyOf`, `allOf` with one schema, `$ref` to `#`,
+//! `prefixItems`, `minItems`, `maxItems`, `minimum`, `maximum`, `minLength`, `maxLength`,
+//! `format` (date, time, date-time), `enum`, `const`, `anyOf`, `allOf` with one schema, `$ref` to `#`,
 //! `#/$defs/...` or `#/definitions/...` (recursion included), the boolean schema `true`, and
 //! annotations (`title`, `description`, `default`, `examples`, ...). Any other keyword is refused
 //! with its name and place. The reply follows the schema's property order; optional properties
@@ -16,6 +17,8 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+use super::calendar::Calendar;
+use super::range::Range;
 use super::{Grammar, Node, NodeId, ObjDef, Pat, PropDef, TrieNode, FINISH, MAX_ALIVE, NO_LEAF};
 use crate::json::{quote_json, JsonValue};
 use crate::verified;
@@ -199,7 +202,7 @@ fn node_bytes(n: &Node) -> u64 {
         Node::Lit(b) => b.len(),
         Node::Seq(c) | Node::Alt(c) => 4 * c.len(),
         Node::Raw { term, forbid } => 5 * (term.bytes.len() + forbid.iter().map(|p| p.bytes.len()).sum::<usize>()),
-        Node::Str { forbid } => 5 * forbid.iter().map(|p| p.bytes.len()).sum::<usize>(),
+        Node::Str { forbid, .. } => 5 * forbid.iter().map(|p| p.bytes.len()).sum::<usize>(),
         Node::Text { open, .. } => 5 * open.bytes.len(),
         _ => 0,
     };
@@ -464,6 +467,8 @@ impl Builder {
             return n;
         }
         let n = self.push(Node::Str {
+            min: 0,
+            max: u32::MAX,
             forbid: self.forbid.clone(),
         });
         self.strs.insert(key, n);
@@ -503,6 +508,7 @@ impl Builder {
         self.anys.insert(key, a);
         let map = self.map(a);
         let arr = self.push(Node::Array {
+            prefix: Vec::new(),
             items: a,
             min: 0,
             max: u32::MAX,
@@ -576,6 +582,12 @@ impl Builder {
                         | "items"
                         | "minItems"
                         | "maxItems"
+                        | "prefixItems"
+                        | "minimum"
+                        | "maximum"
+                        | "minLength"
+                        | "maxLength"
+                        | "format"
                         | "enum"
                         | "const"
                         | "anyOf"
@@ -583,7 +595,7 @@ impl Builder {
                         | "$ref"
                 );
             if !known {
-                return Err(kw_err(path, k, "is not supported (supported: type, properties, required, additionalProperties, items, minItems, maxItems, enum, const, anyOf, allOf with one schema, $ref, $defs)"));
+                return Err(kw_err(path, k, "is not supported (supported: type, properties, required, additionalProperties, items, prefixItems, minItems, maxItems, minimum, maximum, minLength, maxLength, format (date, time, date-time), enum, const, anyOf, allOf with one schema, $ref, $defs)"));
             }
         }
         let others = |allowed: &[&str]| {
@@ -682,31 +694,51 @@ impl Builder {
             }
             return Ok(self.literals(&kept));
         }
+        let ranged = has("minimum") || has("maximum");
+        let constrained_string = has("minLength") || has("maxLength") || has("format");
         let types = if types.is_empty() {
             // no type: what the other keywords describe, else any value
             if has("properties") || has("additionalProperties") || has("required") {
                 vec!["object".to_string()]
-            } else if has("items") || has("minItems") || has("maxItems") {
+            } else if has("items") || has("prefixItems") || has("minItems") || has("maxItems") {
                 vec!["array".to_string()]
+            } else if ranged {
+                vec!["number".to_string()]
+            } else if constrained_string {
+                vec!["string".to_string()]
             } else {
                 return Ok(self.any());
             }
         } else {
             types
         };
+        for (key, target) in [
+            ("prefixItems", "array"), ("minLength", "string"), ("maxLength", "string"),
+            ("format", "string"), ("minimum", "number"), ("maximum", "number"),
+        ] {
+            if has(key) && !types.iter().any(|t| t == target || (target == "number" && t == "integer")) {
+                return Err(kw_err(path, key, "does not apply to the declared type"));
+            }
+        }
         let mut alts = Vec::new();
         let mut numeric = false;
         for t in &types {
             let n = match t.as_str() {
                 "object" => self.object(schema, path, depth)?,
                 "array" => self.array(schema, path, depth)?,
+                "string" if constrained_string => self.string(schema, path)?,
                 "string" => self.str_node(),
                 // `number` admits every integer, so the pair is one number
                 "number" | "integer" if numeric => continue,
                 "number" | "integer" => {
                     numeric = true;
                     let integer = !types.iter().any(|t| t == "number");
-                    self.push(Node::Num { integer })
+                    if ranged {
+                        let range = Range::new(schema, integer).map_err(|(k, why)| kw_err(path, k, why))?;
+                        self.push(Node::Bounded(range))
+                    } else {
+                        self.push(Node::Num { integer })
+                    }
                 }
                 "boolean" => self.literals(&["true".into(), "false".into()]),
                 _ => self.lit("null"),
@@ -836,28 +868,69 @@ impl Builder {
         Ok(self.push(Node::Object((self.objs.len() - 1) as u32)))
     }
 
+    fn lengths(schema: &JsonValue, path: &str, lower: &str, upper: &str) -> Result<(u32, u32), String> {
+        let count = |k: &str, fallback| match schema.get(k) {
+            None => Ok(fallback),
+            Some(JsonValue::Int(n)) if (0..u32::MAX as i64).contains(n) => Ok(*n as u32),
+            Some(_) => Err(kw_err(path, k, "must be a non-negative integer below 4294967295")),
+        };
+        let min = count(lower, 0)?;
+        // no reply reaches an upper bound this large: it is no bound
+        let max = match schema.get(upper) {
+            Some(JsonValue::Int(n)) if *n >= u32::MAX as i64 => u32::MAX,
+            _ => count(upper, u32::MAX)?,
+        };
+        if min > max {
+            return Err(kw_err(path, lower, &format!("is larger than '{upper}'")));
+        }
+        Ok((min, max))
+    }
+
+    fn string(&mut self, schema: &JsonValue, path: &str) -> Result<NodeId, String> {
+        let (min, max) = Self::lengths(schema, path, "minLength", "maxLength")?;
+        if let Some(format) = schema.get("format") {
+            if min != 0 || max != u32::MAX {
+                return Err(kw_err(path, "format", "cannot yet be combined with length bounds"));
+            }
+            let kind = match format.as_str() {
+                Some("date-time") => Calendar::DateTime,
+                Some("date") => Calendar::Date,
+                Some("time") => Calendar::Time,
+                _ => return Err(kw_err(path, "format", "must be date, time or date-time")),
+            };
+            return Ok(self.push(Node::Calendar(kind)));
+        }
+        Ok(self.push(Node::Str { forbid: self.forbid.clone(), min, max }))
+    }
+
     fn array(&mut self, schema: &JsonValue, path: &str, depth: u64) -> Result<NodeId, String> {
         let depth = Self::nest(path, depth)?;
-        let count = |k: &str| -> Result<Option<u32>, String> {
-            match schema.get(k) {
-                None => Ok(None),
-                Some(v) => v
-                    .as_u64()
-                    .filter(|_| !matches!(v, JsonValue::Float(_)))
-                    .map(|n| Some(n.min(u32::MAX as u64 - 1) as u32))
-                    .ok_or_else(|| kw_err(path, k, "must be a non-negative integer")),
-            }
+        let (min, mut max) = Self::lengths(schema, path, "minItems", "maxItems")?;
+        let list = match schema.get("prefixItems") {
+            None => &[][..],
+            Some(JsonValue::Array(a)) if !a.is_empty() => a.as_slice(),
+            Some(_) => return Err(kw_err(path, "prefixItems", "must be a non-empty array of schemas")),
         };
-        let min = count("minItems")?.unwrap_or(0);
-        let max = count("maxItems")?.unwrap_or(u32::MAX);
-        if min > max {
-            return Err(kw_err(path, "minItems", "is larger than 'maxItems'"));
+        // TODO(rusty-bends-overhaul): charge every positional node ID before allocating the table.
+        if !self.charge((list.len() * std::mem::size_of::<NodeId>()) as u64) {
+            return Err(budget_err());
+        }
+        let mut prefix = Vec::with_capacity(list.len());
+        for (i, item) in list.iter().enumerate() {
+            prefix.push(self.value(item, &sub_path(path, &["/prefixItems/", &i.to_string()]), depth)?);
         }
         let items = match schema.get("items") {
             None => self.any(),
+            Some(JsonValue::Bool(false)) => {
+                max = max.min(prefix.len() as u32);
+                if min > max {
+                    return Err(kw_err(path, "minItems", "requires items beyond the closed prefix"));
+                }
+                self.any()
+            }
             Some(s) => self.value(s, &sub_path(path, &["/items"]), depth)?,
         };
-        Ok(self.push(Node::Array { items, min, max }))
+        Ok(self.push(Node::Array { prefix, items, min, max }))
     }
 
     fn reference(&mut self, r: &str, path: &str, depth: u64) -> Result<NodeId, String> {
@@ -1103,7 +1176,13 @@ impl Builder {
             }
             return Ok(self.literals(&texts));
         }
-        // the string schema itself admits every string: its keywords are checked above
+        // This wire form writes a bare value. The JSON string mask cannot
+        // guard it, so never promise a constraint on an unchecked raw string.
+        for k in ["format", "minLength", "maxLength"] {
+            if s.get(k).is_some() {
+                return Err(kw_err(path, k, "is not supported on a raw string tool parameter"));
+            }
+        }
         let raw = self.push(Node::Raw {
             term: Pat::new(PARAM_CLOSE.as_bytes()),
             forbid: vec![Pat::new(FUNCTION_CLOSE.as_bytes()), Pat::new(tags.close.as_bytes())],

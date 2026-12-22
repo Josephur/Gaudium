@@ -60,7 +60,8 @@ What the engine does today:
   prompt is prefilled once (the other lanes copy its rows on the card).
 - An OpenAI-compatible (and Anthropic-style) chat API with streaming, tool calls, PDF input
   (its text layer, read by the server's own PDF reader), an optional MCP proxy for the Web UI,
-  optional HTTPS on the same port, and A2UI interfaces.
+  optional HTTPS on the same port, and A2UI interfaces. See the [structured reply example](docs/schema-constraints.md)
+  for numeric ranges, string lengths, calendar formats and positional arrays.
 
 ## Supported models
 

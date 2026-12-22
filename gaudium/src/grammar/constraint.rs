@@ -209,7 +209,9 @@ impl Constraint {
     fn key(&self) -> Key {
         match self.phase {
             GramPhase::GpThink => Key::Think(self.kmp),
-            GramPhase::GpAnswer => Key::Answer(self.cursor.clone()),
+            GramPhase::GpAnswer => {
+                Key::Answer(self.plan.grammar.mask_key(&self.cursor, self.plan.vocab.longest()))
+            }
         }
     }
 

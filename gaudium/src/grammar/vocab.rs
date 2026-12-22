@@ -110,6 +110,8 @@ pub struct TokenTable {
     bytes: Vec<Vec<u8>>,
     kinds: Vec<Kind>,
     trie: Trie,
+    /// Bytes of the longest text token.
+    longest: u32,
     splits: Mutex<HashMap<[u64; 4], Arc<Split>>>,
 }
 
@@ -125,10 +127,18 @@ impl TokenTable {
             &bytes,
             (0..bytes.len() as u32).filter(|&i| kinds[i as usize] == Kind::Text),
         );
+        let longest = kinds
+            .iter()
+            .zip(&bytes)
+            .filter(|(k, _)| **k == Kind::Text)
+            .map(|(_, b)| b.len() as u32)
+            .max()
+            .unwrap_or(0);
         Self {
             bytes,
             kinds,
             trie,
+            longest,
             splits: Mutex::new(HashMap::new()),
         }
     }
@@ -172,6 +182,11 @@ impl TokenTable {
 
     pub fn bytes(&self, id: u32) -> &[u8] {
         self.bytes.get(id as usize).map_or(&[], Vec::as_slice)
+    }
+
+    /// Bytes of the longest text token: the most one token can feed the automaton.
+    pub fn longest(&self) -> u32 {
+        self.longest
     }
 
     pub fn trie(&self) -> &Trie {
