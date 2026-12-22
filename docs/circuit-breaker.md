@@ -63,7 +63,11 @@ tokens against 2048) and can nudge the sampler; a request the breaker ends is an
   step's own, given three more copies that the steps write in turn, so a core has time to read one before it is
   written again. The decode loop never waits for the core. An answer counts only when the core read the buffer
   as the step wrote it (`nc_fresh`, `cb_scan_event`); when the core falls behind, the steps in between are
-  skipped, and the end-of-request log line says how many.
+  skipped, and the end-of-request log line says how many. A core request names at most 32 rows, each fewer
+  than 64 rows from the address it is given, so the engine splits a lane's rows over as many requests as it
+  needs, each from that lane's own place in the step's buffer: every accepted row of every lane of a batched
+  step is scanned, however many lanes and drafts the step holds. (A row that would cross the end of the core's
+  256 MiB window cannot be read; the end-of-request log line counts such rows.)
 
   What this does not see: a fault inside the head alone (a finite hidden state giving a non-finite logit).
   Scanning the logits rows instead would see it, but a logits row of the served models holds 248,320 values
