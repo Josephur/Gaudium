@@ -86,3 +86,127 @@ The comparator verifies labels, row order, byte counts, finiteness, top-1 counts
 **Why function calling and other free generations matter.** Teacher forcing always supplies the correct history. Lower mean PPL can coexist with a changed top prediction at a critical step. In free generation that choice changes subsequent inputs. A lost leading zero, wrong tool, dropped field or incorrect calculation can invalidate the result despite better mean likelihood. Review individual cases and retrieval separately from aggregate scores.
 
 Exit status 0 means the selected checks passed, 1 means a failed quality or identity gate, and 2 means invalid evidence or arguments. Keep generated inputs, dumps and logs outside the repository.
+
+## Compare K=0 lane counts
+
+Use [lanes.py](lanes.py) on saved single-panel Qwen4 Direct batch runs
+with 2–64 lanes and a 4,096-position context. Use the same BF16 model,
+kernel bundle, generation options and input bytes in all runs. Each
+JSONL request needs a unique string `id`, an array of `prompt_ids` and
+a positive `max_new`. The [two-lane short suite](b2.md) provides a small
+input that exercises lane reuse. The CLI seeds request `i` (counted
+from zero in the prompt file) with `seed ^ (i << 16)`, so two runs of the
+same file give each request the same seed. An input at position 4,095
+can still produce one output.
+
+For each run, capture the following in one log.
+
+1. Save the output of `sha256sum "$prompts"` and verify that entry with
+   `sha256sum -c` against the file actually submitted to the engine.
+2. Log the shell-quoted, non-secret batch arguments on one line starting
+   with `--q4-direct-batch`. Include `--model`, `--kernels`, `--lanes`,
+   `--max-ctx 4096`, `--max-new`, `--seed`, `--temperature`, `--prompts`
+   and `--out`. Preserve any `--h6 <path>`, `--top-k`, `--top-p` or
+   `--no-eos` setting.
+   Keep credentials and device grants out of the log.
+3. Capture the layout, program, upload, lane and completion lines from
+   the engine (stderr, prefix `[q4-batch]`) and the exit status from GNU
+   time in verbose mode. The engine prints one `lane=` timing record per
+   completed request, in completion order. Save the actual
+   output JSONL in its original completion order.
+
+```bash
+python3 -B "$src/test_lanes.py"
+python3 -B "$src/test_main_format.py"
+python3 -B "$src/lanes.py" --prompts "$prompts" \
+    --run "$small_log" "$small_answers" --run "$large_log" "$large_answers"
+```
+
+The checker reconstructs admissions from real prompt and output lengths.
+It checks refill order, EOS location, caps, total steps, timing and every
+output ID. In greedy runs it also requires repeated prompts with the
+same limit to give the same output. Sampled duplicates use different
+seeds and are not compared. Wall rate
+includes all prompt and generation steps. The first-token percentiles
+start at lane admission and exclude time waiting for a lane. Per-lane
+decode divides outputs after the first by summed lane decode time.
+Capture executable and weight digests separately. Matching command
+paths alone cannot authenticate those files. The digest and sampler
+arguments check consistency within the supplied logs. They cannot
+prove what a binary read or how it used the seed. Keep the digest,
+verification, argument line, batch messages and exit in execution
+order. Use the uniform one-panel runner and retain every batch message.
+
+Add `--queue-clock` to bound the median and 95th percentile time to
+the first prediction since the whole batch started. This applies to
+the closed FIFO runner with one input per active lane per step.
+The batch clock begins after model loading and prompt parsing. A
+request waits for a vacant lane before its own TTFT clock starts.
+Neither clock includes delivery over HTTP.
+
+For each step, admissions in lane order precede one shared prediction
+timestamp. Completions in lane order precede the next admissions.
+The checker constrains this sequence using the printed admission-to-first
+and first-to-completion durations (±0.0005 ms each) and the batch
+duration (±0.05 ms). It propagates lower bounds forward from batch start
+and backward from batch end. The two endpoints for each percentile
+are timing bounds for that one run. The median averages the middle pair
+for an even count and p95 uses nearest rank. A contradiction fails the
+check. Use original logs with the printed precision intact.
+
+See [measured lane counts](../../../docs/measurements/qwen4-direct-token/batches.md) for the three workload comparisons.
+
+## Compare single-lane prefill
+
+[The prefill checker](prefill.py) compares two or more saved greedy
+`--q4-direct-batch --lanes 1` runs. Use the same log and prompt format as
+the lane comparison above. Keep the same model, prompt bytes, context,
+seed and stopping rules. Record a `--max-ctx` in whole 4,096-token chunks,
+up to 1,048,576. Supply `--temperature 0` and include the actual
+`--q4-prompt-128` or `--q4-prompt-256` switch if used. Save the program
+inventory, weight upload time, per-request timings and batch totals.
+
+```bash
+python3 -B "$src/test_prefill.py"
+python3 -B "$src/prefill.py" --prompts "$prompts" \
+    --run "$control_log" "$control_answers" --run "$wide_log" "$wide_answers"
+```
+
+Add `--allow-kernel-change` when the two programs require different kernel
+directories. The report includes both paths. Verify the checkpoint, build
+and kernel digests separately. Paths and logs alone cannot prove which
+bytes the device executed.
+
+The checker reconstructs the launch count by taking the widest complete
+prompt panel at each position. The last prompt position predicts the
+first output. Each later output takes a single-row step. It checks all
+output IDs, EOS decisions, repeated prompts, rates and the total step
+count. The reconstruction relies on the recorded program inventory and
+the greedy panel selection rule. It cannot prove individual dispatches.
+
+The [format test](test_main_format.py) renders every record from the
+format strings in the engine source and checks both tools against them,
+so a change to the printed records fails it. Both tools refuse the same
+log given twice and a device plan whose parts exceed its total.
+
+For the extended 256-row build, retain the reset program's free page
+count before the upload record. Up to 303,104 allocated positions, that
+build uses ten sections and handles remainders with eight-row and
+single-row steps. At 307,200 positions and above it uses twenty sections
+and only single-row steps for the remainder. The checker requires a
+separate reset record in that case. It accepts older short-context runs
+without this record and reports the corresponding count as null. The
+engine on main limits `--q4-prompt-256` to 49,152 positions and prints
+no reset record. That part of the checker applies to the older
+extended build only.
+
+For a mixture of retrieval prompts and shorter tasks, the report splits
+the longest inputs from all shorter requests. Within each group it uses
+the median first-token time, total input tokens divided by total prefill
+time, and post-first tokens divided by total decode time. The group
+output rate uses summed request times. The scheduler rate uses the whole
+batch interval, excluding loading, file parsing and teardown. For very
+long prompts the logged output rate can round to zero. The checker
+verifies the rounding and computes the rate from the output count and
+elapsed time. Grade retrieval and task accuracy separately. Matching
+outputs can include the same mistakes in every build.

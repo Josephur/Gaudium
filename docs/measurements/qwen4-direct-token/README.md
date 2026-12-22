@@ -73,3 +73,10 @@ The timing figures apply to the single-row text route. They do not
 measure speculative decoding, concurrent lanes, the optional readouts
 or other execution plans. The [Direct-SCAL command](../../g2cfirm.md#direct-scal)
 shows the model and schedule options.
+
+## Follow-up measurements
+
+[Precision and expert dispatch screens](precision.md) compare FP8
+experts, FP8 output projection and a BF16 TPC expert path against
+the Direct token schedule. They include changes in individual task
+answers and the reasons for keeping the BF16 control.
