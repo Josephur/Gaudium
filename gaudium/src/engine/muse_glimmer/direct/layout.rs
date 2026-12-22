@@ -631,6 +631,8 @@ pub(super) struct ModelLayout {
     pub(super) scratch_bytes: u64,
     /// Number of 16,384-key full-attention KV chunks allocated (`1..=MAX_CHUNKS`).
     pub(super) kv_chunks: u32,
+    /// The configured context, at most the allocated keys: what a request may use.
+    context: u32,
     pub(super) embed_tokens: Span,
     pub(super) lm_head: Span,
     pub(super) final_norm: Span,
@@ -695,6 +697,12 @@ impl ModelLayout {
 
     pub(super) fn max_kv_tokens(&self) -> u32 {
         self.kv_chunks * KV_CHUNK
+    }
+
+    /// Tokens a request may use: the configured context (`--max-ctx`), which the allocated
+    /// 16,384-key chunks may exceed.
+    pub(super) fn context_tokens(&self) -> u32 {
+        self.context
     }
 
     pub(super) fn required_hbm_bytes_for_ctx(
@@ -767,6 +775,9 @@ impl ModelLayout {
         let vpad = u64::from(VOCAB_PAD);
         let ctx = u64::from(MAX_CTX);
         let kv_chunks = max_ctx.min(MAX_CTX).div_ceil(KV_CHUNK).clamp(1, MAX_CHUNKS);
+        // TODO(rusty-bends-overhaul): context = min(max_ctx, MAX_CTX, kv_chunks * KV_CHUNK), so a
+        // request is admitted against the configured context, never the rounded-up allocation.
+        let context = max_ctx.min(MAX_CTX).min(kv_chunks * KV_CHUNK);
         let full_kv_len = u64::from(kv_chunks) * u64::from(KV_CHUNK);
         let dh = u64::from(HEAD_DIM);
         let nkv = u64::from(N_KV_HEADS);
@@ -1301,6 +1312,7 @@ impl ModelLayout {
             kv_bytes,
             scratch_bytes,
             kv_chunks,
+            context,
             embed_tokens,
             lm_head,
             final_norm,
@@ -1457,6 +1469,7 @@ mod tests {
         let l = ModelLayout::build_for_ctx(base, bytes, false, true, None, 262_144).unwrap();
         assert_eq!(l.kv_chunks, 16);
         assert_eq!(l.max_kv_tokens(), 262_144);
+        assert_eq!(l.context_tokens(), 262_144);
         assert!(
             l.kv_bytes > 3 * (1u64 << 30) && l.kv_bytes < 3_700_000_000,
             "got {} bytes",
