@@ -812,9 +812,9 @@ mod tests {
         let d = re("^[^0-9]*$");
         assert!(matches(&d, "héllo wörld"));
         assert!(!matches(&d, "a1"));
-        let d = re("^\\w+@\\w+\\.(com|org)$");
-        assert!(matches(&d, "me@site.org"));
-        assert!(!matches(&d, "me@site.net"));
+        let d = re("^\\w+@example\\.(com|org)$");
+        assert!(matches(&d, "me@example.com"));
+        assert!(!matches(&d, "me@example.net"));
         let d = re("^.{2}$");
         assert!(matches(&d, "é!") && matches(&d, "日本") && !matches(&d, "日本語"));
         let d = re("^[α-ω]+$");
@@ -834,7 +834,7 @@ mod tests {
         assert!(!matches(&uuid, "123e4567-e89b-12d3-a456-42661417400"));
         assert!(!matches(&uuid, "123e4567e89b12d3a456426614174000"));
         let ip = compile(&[format_pattern("ipv4").unwrap()], 0, u32::MAX, &[]).unwrap();
-        for (s, want) in [("192.168.0.1", true), ("255.255.255.255", true), ("0.0.0.0", true), ("256.1.1.1", false), ("01.2.3.4", false), ("1.2.3", false)] {
+        for (s, want) in [("10.20.30.40", true), ("255.255.255.255", true), ("0.0.0.0", true), ("256.1.1.1", false), ("01.2.3.4", false), ("1.2.3", false)] {
             assert_eq!(matches(&ip, s), want, "{s}");
         }
         assert!(format_pattern("email").is_none());
