@@ -40,9 +40,17 @@ use crate::verified;
 pub const MAX_STACK: u64 = 160;
 /// Alternatives the automaton may follow at once.
 pub const MAX_ALIVE: u64 = 256;
-/// Whitespace bytes allowed in one run between JSON tokens (a model asked for JSON that has not
-/// been told so can otherwise emit whitespace until its token limit).
-pub const WS_MAX: u32 = 96;
+/// Indentation bytes one whitespace run between two JSON tokens may hold after its newline, per
+/// container open around it plus one (for a wrapper written around the value, such as a tool
+/// call's object): 2- and 4-space and tab pretty printing fit. A run is empty, one space or tab,
+/// or one newline (`\n` or `\r\n`) and its indentation; a model asked for JSON could otherwise
+/// pad it with whitespace until its token limit.
+pub const WS_INDENT: u32 = 4;
+/// Most indentation bytes of one run, whatever the depth (a run's state is one byte).
+pub const WS_INDENT_MAX: u32 = 250;
+/// Newlines a run outside every JSON container may hold (before or after the document, around a
+/// tool call): one blank line, as chat templates write after a reasoning block.
+pub const WS_EDGE_LINES: u32 = 2;
 /// Digits allowed in a number's integer part, its fraction and its exponent (an integer of up to
 /// 18 digits fits an i64).
 pub const INT_DIGITS: u32 = 18;
@@ -191,7 +199,7 @@ pub enum Node {
     Alt(Vec<NodeId>),
     /// Zero or more of the child (which must not match the empty string).
     Rep(NodeId),
-    /// Up to [`WS_MAX`] JSON whitespace bytes.
+    /// One run of JSON whitespace ([`ws_next`]).
     Ws,
     /// A JSON string whose raw bytes hold none of `forbid` (at most 3 patterns, each shorter
     /// than 256 bytes and without a quote): the tags a reply parser splits the text at.
@@ -367,6 +375,28 @@ pub fn is_ws(b: u8) -> bool {
     matches!(b, b' ' | b'\n' | b'\r' | b'\t')
 }
 
+/// A whitespace run's state: nothing yet, one space or tab (the run is over), a `\r` (its `\n`
+/// must follow), or a newline and `WS_LINE + n` indentation bytes still allowed.
+pub const WS_NONE: u8 = 0;
+const WS_SPACE: u8 = 1;
+pub const WS_CR: u8 = 2;
+const WS_LINE: u8 = 3;
+
+/// The run's state after byte `b`, `indent` the indentation it may hold after a newline
+/// ([`WS_INDENT`] per container open around it, plus one), `new_line` whether a run already on
+/// a line may start another; `None`: `b` does not extend it.
+// TODO(rusty-bends-overhaul): a run holds one space or tab, or newlines (more than one only with new_line) each followed by at most min(indent, WS_INDENT_MAX) indentation bytes, and every state but WS_CR ends the run.
+pub fn ws_next(state: u8, b: u8, indent: u32, new_line: bool) -> Option<u8> {
+    let line = |s: u8| s == WS_NONE || (new_line && s >= WS_LINE);
+    match (state, b) {
+        (WS_NONE, b' ' | b'\t') => Some(WS_SPACE),
+        (s, b'\r') if line(s) => Some(WS_CR),
+        (s, b'\n') if s == WS_CR || line(s) => Some(WS_LINE + indent.min(WS_INDENT_MAX) as u8),
+        (s, b' ' | b'\t') if s > WS_LINE => Some(s - 1),
+        _ => None,
+    }
+}
+
 /// A compiled reply grammar.
 #[derive(Debug, Clone)]
 pub struct Grammar {
@@ -494,7 +524,7 @@ impl Grammar {
     fn can_finish(&self, f: Frame) -> bool {
         match &self.nodes[f.node as usize] {
             Node::Lit(b) => f.x as usize == b.len(),
-            Node::Ws => true,
+            Node::Ws => f.w != WS_CR,
             Node::Rep(_) => f.ph == REP_READY,
             Node::Bounded(range) => range.complete(f),
             Node::Num { .. } => matches!(f.ph, N_ZERO | N_INT | N_FRAC | N_EXP),
@@ -604,10 +634,28 @@ impl Grammar {
         out.push(st);
     }
 
-    /// Whitespace inside a JSON container: counted, up to [`WS_MAX`].
-    fn ws(st: Stack, mut f: Frame, out: &mut Vec<Stack>) {
-        if (f.w as u32) < WS_MAX {
-            f.w += 1;
+    /// Indentation bytes a whitespace run on top of `st` may hold: [`WS_INDENT`] per JSON
+    /// container open on the stack, plus one.
+    fn ws_indent(&self, st: &Stack) -> u32 {
+        let open = st
+            .iter()
+            .filter(|f| {
+                matches!(self.nodes[f.node as usize], Node::Object(_) | Node::Map { .. } | Node::Array { .. })
+            })
+            .count() as u32;
+        WS_INDENT.saturating_mul(open.saturating_add(1))
+    }
+
+    /// One byte of a whitespace run, its state in `f.w` ([`ws_next`]). A [`Node::Ws`] run (no
+    /// container's own) counts its newlines in `f.x`, up to [`WS_EDGE_LINES`].
+    fn ws(&self, st: Stack, mut f: Frame, b: u8, out: &mut Vec<Stack>) {
+        let edge = matches!(self.nodes[f.node as usize], Node::Ws);
+        let indent = if b == b'\n' { self.ws_indent(&st) } else { 0 };
+        if let Some(next) = ws_next(f.w, b, indent, edge && f.x < WS_EDGE_LINES) {
+            if b == b'\n' && edge {
+                f.x += 1;
+            }
+            f.w = next;
             Self::set_top(st, f, out);
         }
     }
@@ -635,12 +683,7 @@ impl Grammar {
                     Self::set_top(st, g, out);
                 }
             }
-            Node::Ws => {
-                if is_ws(b) && f.x < WS_MAX {
-                    g.x += 1;
-                    Self::set_top(st, g, out);
-                }
-            }
+            Node::Ws => self.ws(st, f, b, out),
             Node::Rep(child) => {
                 if f.ph == REP_READY {
                     g.ph = REP_CHILD;
@@ -855,8 +898,8 @@ impl Grammar {
                         g.ph = O_FIRST;
                         Self::set_top(st, g, out);
                     }
-                    O_FIRST | O_COLON | O_PRE | O_AFTER | O_COMMA if is_ws(b) => {
-                        Self::ws(st, f, out)
+                    O_FIRST | O_COLON | O_PRE | O_AFTER | O_COMMA if is_ws(b) || f.w == WS_CR => {
+                        self.ws(st, f, b, out)
                     }
                     O_FIRST if b == b'}' && o.close_ok[0] => {
                         g.ph = DONE;
@@ -920,7 +963,9 @@ impl Grammar {
                     g.ph = M_FIRST;
                     Self::set_top(st, g, out);
                 }
-                M_FIRST | M_COLON | M_PRE | M_AFTER | M_COMMA if is_ws(b) => Self::ws(st, f, out),
+                M_FIRST | M_COLON | M_PRE | M_AFTER | M_COMMA if is_ws(b) || f.w == WS_CR => {
+                    self.ws(st, f, b, out)
+                }
                 M_FIRST if b == b'}' => {
                     g.ph = DONE;
                     Self::set_top(st, g, out);
@@ -956,7 +1001,7 @@ impl Grammar {
                     g.ph = A_FIRST;
                     Self::set_top(st, g, out);
                 }
-                A_FIRST | A_AFTER | A_COMMA if is_ws(b) => Self::ws(st, f, out),
+                A_FIRST | A_AFTER | A_COMMA if is_ws(b) || f.w == WS_CR => self.ws(st, f, b, out),
                 A_FIRST if b == b']' && *min == 0 => {
                     g.ph = DONE;
                     Self::set_top(st, g, out);

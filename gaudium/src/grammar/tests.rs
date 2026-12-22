@@ -144,13 +144,232 @@ fn json_mode_accepts_objects_and_refuses_the_rest() {
     }
 }
 
+/// `value` printed with `step` as one level's indentation (empty: compact) and `nl` as newline.
+fn pretty(v: &JsonValue, step: &str, nl: &str, depth: usize) -> String {
+    let pad = |d: usize| if step.is_empty() { String::new() } else { format!("{nl}{}", step.repeat(d)) };
+    let sep = if step.is_empty() { ":" } else { ": " };
+    match v {
+        JsonValue::Object(m) if !m.is_empty() => {
+            let items: Vec<String> = m
+                .iter()
+                .map(|(k, x)| {
+                    let key = JsonValue::Str(k.clone()).dump();
+                    format!("{}{key}{sep}{}", pad(depth + 1), pretty(x, step, nl, depth + 1))
+                })
+                .collect();
+            format!("{{{}{}}}", items.join(","), pad(depth))
+        }
+        JsonValue::Array(a) if !a.is_empty() => {
+            let items: Vec<String> =
+                a.iter().map(|x| format!("{}{}", pad(depth + 1), pretty(x, step, nl, depth + 1))).collect();
+            format!("[{}{}]", items.join(","), pad(depth))
+        }
+        _ => v.dump(),
+    }
+}
+
+const WS_DOC: &str = r#"{"title":"Plan","items":[{"n":1,"tags":["a","b"],"sub":{"deep":[[1,2],{"x":null}]}},
+    {"n":2,"tags":[],"sub":{}},{"n":3,"tags":["c"],"sub":{"deep":[]}}],"done":true}"#;
+
+/// Compact, one-space and 2-space, 4-space, tab and CRLF pretty-printed documents pass in JSON
+/// mode, under a schema and as a strict tool's arguments in both call forms.
+#[test]
+fn pretty_printed_and_compact_documents_are_accepted() {
+    let v = parse_json(WS_DOC).unwrap();
+    let mut docs = vec![v.dump(), WS_DOC.replace("\n    ", "").replace(',', ", ").replace(":", ": ")];
+    for (step, nl) in [("  ", "\n"), ("    ", "\n"), ("\t", "\n"), ("  ", "\r\n"), ("    ", "\r\n")] {
+        docs.push(pretty(&v, step, nl, 0));
+    }
+    let s = schema(
+        r#"{"type":"object","properties":{"title":{"type":"string"},"items":{"type":"array","items":
+            {"type":"object","properties":{"n":{"type":"integer"},"tags":{"type":"array","items":{"type":"string"}},
+            "sub":{"type":"object"}},"required":["n","tags","sub"]}},"done":{"type":"boolean"}},
+            "required":["title","items","done"]}"#,
+    );
+    let sg = build::schema_doc(&s).unwrap();
+    let tool = |name: &str| ToolDef { name: name.into(), strict: Some(s.clone()) };
+    let pg = build::reply(None, &[tool("put")], &params_tags()).unwrap();
+    let jtags = CallTags { form: CallForm::Json, ..params_tags() };
+    let jg = build::reply(None, &[tool("put")], &jtags).unwrap();
+    for d in &docs {
+        assert!(accepts(&json_mode(), d), "{d}");
+        assert!(accepts(&json_mode(), &format!("\n{d}\n")), "{d}");
+        assert!(accepts(&sg, d), "{d}");
+        // `Params`: each top-level property is a parameter, its value the JSON text
+        let mut params = String::new();
+        if let JsonValue::Object(m) = &parse_json(d).unwrap() {
+            for (k, x) in m {
+                let text = match x {
+                    JsonValue::Str(t) => t.clone(),
+                    _ => pretty(x, "  ", "\n", 0),
+                };
+                params.push_str(&format!("<parameter={k}>\n{text}\n</parameter>\n"));
+            }
+        }
+        let call = format!("<tool_call>\n<function=put>\n{params}</function>\n</tool_call>");
+        assert!(accepts(&pg, &call), "{call}");
+        // `Json`: the call object around the arguments, printed at one level more
+        let args = pretty(&v, "    ", "\n", 1);
+        let call = format!("<tool_call>\n{{\n    \"name\": \"put\",\n    \"arguments\": {args}\n}}\n</tool_call>");
+        assert!(accepts(&jg, &call), "{call}");
+        let call = format!("<tool_call>\n{{\"name\": \"put\", \"arguments\": {d}}}\n</tool_call>");
+        assert!(accepts(&jg, &call), "{call}");
+    }
+}
+
+/// A whitespace run is empty, one space or tab, or one newline and at most `WS_INDENT` bytes of
+/// indentation per container open around it plus one; anything longer is refused, inside a
+/// string it stays free.
 #[test]
 fn whitespace_runs_are_bounded() {
     let g = json_mode();
-    let ok = format!("{{{}}}", " ".repeat(WS_MAX as usize));
-    assert!(accepts(&g, &ok));
-    let bad = format!("{{{}}}", " ".repeat(WS_MAX as usize + 1));
-    assert!(refuses(&g, &bad));
+    let cap = |open: u32| (WS_INDENT * (open + 1)) as usize;
+    // at the bound, at one level and three levels deep, and at the top
+    let at = |open: u32, extra: usize| {
+        match open {
+            1 => format!("{{\n{}\"a\": 1}}", " ".repeat(cap(1) + extra)),
+            3 => format!("{{\"a\": [[\n{}1]]}}", " ".repeat(cap(3) + extra)),
+            _ => unreachable!(),
+        }
+    };
+    for open in [1, 3] {
+        assert!(accepts(&g, &at(open, 0)), "{}", at(open, 0));
+        assert!(refuses(&g, &at(open, 1)), "{}", at(open, 1));
+    }
+    assert!(accepts(&g, &format!("\n{}{{}}", " ".repeat(cap(0)))));
+    assert!(refuses(&g, &format!("\n{}{{}}", " ".repeat(cap(0) + 1))));
+    for bad in [
+        "{  \"a\": 1}",     // two spaces
+        "{\n\n\"a\": 1}",   // two newlines
+        "{ \n\"a\": 1}",    // a space, then a newline
+        "{\"a\":\t 1}",     // a tab, then a space
+        "{\"a\": 1\r}",     // a carriage return without its newline
+        "{\"a\": 1\r\r\n}", // two carriage returns
+        "{\"a\": 1}\n\n\n", // three newlines after the document
+        "{\"a\": 1}  ",     // two spaces after it
+    ] {
+        assert!(refuses(&g, bad), "{bad:?}");
+    }
+    for ok in ["{\"a\" : 1 , \"b\" : [ 1 , 2 ] }", "{\"a\":\t1}", "{\"a\": 1}\r\n", " {}", "\n\n{}\n\n", "\r\n\r\n{}"] {
+        assert!(accepts(&g, ok), "{ok:?}");
+    }
+    // inside a string whitespace is the string's
+    assert!(accepts(&g, &format!("{{\"a\": \"{}\"}}", " ".repeat(500))));
+    // the deepest indentation stays within one byte of state
+    let deep = format!("{}\n{}1{}", "[".repeat(80), " ".repeat(WS_INDENT_MAX as usize), "]".repeat(80));
+    let arr = build::schema_doc(&schema("{}")).unwrap();
+    assert!(accepts(&arr, &deep));
+    let over = format!("{}\n{}1{}", "[".repeat(80), " ".repeat(WS_INDENT_MAX as usize + 1), "]".repeat(80));
+    assert!(refuses(&arr, &over));
+}
+
+/// The run rule byte by byte: a newline or a space ends nothing a structural byte must follow,
+/// and only a carriage return needs its newline.
+#[test]
+fn a_whitespace_run_steps_as_its_rule_says() {
+    assert_eq!(ws_next(WS_NONE, b'x', 8, false), None);
+    let sp = ws_next(WS_NONE, b' ', 8, false).unwrap();
+    assert_eq!(ws_next(sp, b' ', 8, false), None);
+    assert_eq!(ws_next(sp, b'\n', 8, false), None);
+    let cr = ws_next(WS_NONE, b'\r', 8, false).unwrap();
+    assert_eq!(cr, WS_CR);
+    assert_eq!(ws_next(cr, b' ', 8, false), None);
+    let mut s = ws_next(cr, b'\n', 3, false).unwrap();
+    assert_eq!(ws_next(s, b'\n', 3, false), None);
+    for _ in 0..3 {
+        s = ws_next(s, b'\t', 3, false).unwrap();
+    }
+    assert_eq!(ws_next(s, b' ', 3, false), None);
+    // the indentation is capped whatever the depth
+    let mut s = ws_next(WS_NONE, b'\n', u32::MAX, false).unwrap();
+    let mut n = 0;
+    while let Some(t) = ws_next(s, b' ', u32::MAX, false) {
+        s = t;
+        n += 1;
+    }
+    assert_eq!(n, WS_INDENT_MAX);
+    // a run that may start another line: a blank line, with or without indentation, but no
+    // space before the first newline
+    let s = ws_next(WS_NONE, b'\n', 4, true).unwrap();
+    let s = ws_next(s, b' ', 4, true).unwrap();
+    let s = ws_next(s, b'\r', 4, true).unwrap();
+    assert_eq!(ws_next(s, b' ', 4, true), None);
+    assert!(ws_next(s, b'\n', 4, true).is_some());
+    assert_eq!(ws_next(ws_next(WS_NONE, b' ', 4, true).unwrap(), b'\n', 4, true), None);
+}
+
+/// A model that would pad with whitespace forever: at every step it takes the longest admitted
+/// whitespace token, else the first admitted token. The mask is never empty, no whitespace run
+/// passes its bound, and the document ends well before the step limit.
+#[test]
+fn a_padding_model_is_held_to_the_bound_and_the_mask_never_empties() {
+    let mut bytes: Vec<Vec<u8>> = (0u8..128).map(|b| vec![b]).collect();
+    let words = ["  ", "    ", "        ", "\n\n", "\n  ", "\n    ", "\n        ", " \n", "\r\n", "\t\t"];
+    for w in words.into_iter().chain(["{\n", ",\n", "\"x\"", "1"]) {
+        bytes.push(w.as_bytes().to_vec());
+    }
+    let mut kinds = vec![Kind::Text; bytes.len()];
+    bytes.push(Vec::new());
+    kinds.push(Kind::End);
+    let end = bytes.len() as u32 - 1;
+    let v = Arc::new(TokenTable::new(bytes, kinds));
+    let s = schema(
+        r#"{"type":"object","properties":{"title":{"type":"string","maxLength":4},"items":{"type":"array",
+            "items":{"type":"integer","maximum":9},"minItems":6,"maxItems":6}},"required":["title","items"],
+            "additionalProperties":false}"#,
+    );
+    let g = build::schema_doc(&s).unwrap();
+    let start = g.start().unwrap();
+    let mut c = Constraint::begin(Arc::new(Plan::new(g, v.clone(), None, start, "t".into())));
+    let mut text = Vec::new();
+    for steps in 0.. {
+        assert!(steps < 400, "{}", String::from_utf8_lossy(&text));
+        let m = c.mask().unwrap();
+        assert!(m.count() > 0, "an empty mask after {:?}", String::from_utf8_lossy(&text));
+        let ids: Vec<u32> = (0..v.len() as u32).filter(|&i| m.has(i)).collect();
+        let is_pad = |i: &u32| !v.bytes(*i).is_empty() && v.bytes(*i).iter().all(|b| is_ws(*b));
+        let pick = (ids.iter().filter(|i| is_pad(i)).max_by_key(|&&i| (v.bytes(i).len(), std::cmp::Reverse(i))))
+            .or_else(|| ids.iter().find(|&&i| i != end))
+            .copied()
+            .unwrap_or(end);
+        c.commit(pick as i32).unwrap();
+        if pick == end {
+            break;
+        }
+        text.extend_from_slice(v.bytes(pick));
+    }
+    let text = String::from_utf8(text).unwrap();
+    assert!(parse_json(&text).is_ok(), "{text}");
+    // every run outside the strings (which hold no escape here), with the brackets open
+    // around it; a run outside the document may hold one blank line
+    assert!(!text.contains('\\'), "{text}");
+    let (mut open, mut run, mut in_str) = (0usize, String::new(), false);
+    for ch in text.chars().chain(std::iter::once('.')) {
+        if ch == '"' {
+            in_str = !in_str;
+        } else if in_str {
+            continue;
+        }
+        if is_ws(ch as u8) {
+            run.push(ch);
+            continue;
+        }
+        let nl = run.matches('\n').count();
+        let indent = run.rsplit('\n').next().unwrap().len();
+        let ok = match nl {
+            0 => run.len() <= 1,
+            1 => indent <= WS_INDENT as usize * (open + 1),
+            2 => open == 0 && indent <= WS_INDENT as usize,
+            _ => false,
+        };
+        assert!(ok, "{run:?} in {text}");
+        run.clear();
+        match ch {
+            '{' | '[' => open += 1,
+            '}' | ']' => open -= 1,
+            _ => {}
+        }
+    }
 }
 
 #[test]
@@ -258,7 +477,7 @@ fn differential_against_the_json_parser() {
         }
         if let Ok(JsonValue::Object(_)) = parsed {
             // the parser has no whitespace or digit limits: inside them both agree
-            if !text.contains("  ") && text.len() < 40 {
+            if !["  ", " \n", "\n\n"].iter().any(|r| text.contains(r)) && text.len() < 40 {
                 assert!(ok, "parses but refused: {text:?}");
             }
         }

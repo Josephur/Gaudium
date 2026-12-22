@@ -100,6 +100,14 @@ document, and its text says which image shows which page. Pages are not rendered
 drawings and text drawn as outlines are not seen, and JPEG 2000, CCITT fax and JBIG2 images are
 not decoded (the page's note names the filter). A page with text stays text.
 
+The reply grammar of `response_format` (`json_object`, `json_schema`) and of strict tools' arguments
+bounds the whitespace between two JSON tokens, so a model cannot pad the reply until its token limit.
+A run is empty, one space or tab, or one newline (`\n` or `\r\n`) followed by at most 4 bytes of
+indentation (spaces or tabs) per object or array open around it, plus 4. Compact JSON and 2-space,
+4-space and tab pretty printing fit. Outside the JSON value (before or after it, around a tool call)
+a run may also hold one blank line. Whitespace inside strings is not limited. Speculative requests
+are masked with the same grammar, so the bound holds for drafts too.
+
 On Qwen4-MoE, a request with penalties, `logit_bias`, structured output, strict tools
 or `logprobs` runs at K = 0. Other lanes can keep using their drafter. Each request
 has its own generated-token counts and grammar. A masked request scores the adjusted
