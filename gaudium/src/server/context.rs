@@ -7,12 +7,9 @@ use super::*;
 // later step has to clamp to the model's positions.
 pub(super) fn with(cfg: &ServerConfig, id: &str, ctx: u64) -> Result<(ServerConfig, u64), String> {
     let dir = &cfg.models.iter().find(|m| m.id == id).ok_or("Unknown model")?.dir;
-    let cap = model_cap(ModelText::open(dir)?.max_positions());
-    if ctx == 0 || cap.is_some_and(|cap| ctx > cap) {
-        return Err(match cap {
-            Some(cap) => format!("Choose a context between 1 and {cap} tokens. This model supports no more."),
-            None => "Enter a context length in tokens.".into(),
-        });
+    let cap = cap_of(cfg, id, ModelText::open(dir)?.max_positions());
+    if !(1..=cap).contains(&ctx) {
+        return Err(format!("Choose a context between 1 and {cap} tokens. This model supports no more."));
     }
     let ctx = ctx.checked_next_multiple_of(KV_CHUNK).ok_or("Enter a smaller context length.")?;
     let mut cfg = cfg.clone();
@@ -23,9 +20,15 @@ pub(super) fn with(cfg: &ServerConfig, id: &str, ctx: u64) -> Result<(ServerConf
     Ok((cfg, ctx))
 }
 
-/// A model's positions in whole KV chunks.
-fn model_cap(positions: Option<u64>) -> Option<u64> {
-    positions.map(|n| (n / KV_CHUNK).max(1) * KV_CHUNK)
+/// The model's own limit in whole KV chunks. A model that states none is held to the context the
+/// server was started with.
+fn cap_of(cfg: &ServerConfig, id: &str, positions: Option<u64>) -> u64 {
+    let own = cfg.per_model.iter().find(|(k, _)| k == id).and_then(|(_, o)| o.max_ctx);
+    model_cap(positions.unwrap_or(cfg.max_ctx.max(own.unwrap_or(0)).next_multiple_of(KV_CHUNK)))
+}
+
+fn model_cap(positions: u64) -> u64 {
+    (positions / KV_CHUNK).max(1) * KV_CHUNK
 }
 
 fn card_hbm() -> Option<u64> {
@@ -101,7 +104,7 @@ pub(super) fn describe(state: &AppState, base: &ServerConfig, id: &str) -> Resul
     let idx = state.model_named(id).ok_or("Unknown model")?;
     let m = &state.models[idx];
     let hbm = card_hbm();
-    let cap = model_cap(m.n_ctx_train).unwrap_or(state.cfg.max_ctx.max(m.max_ctx).next_multiple_of(KV_CHUNK));
+    let cap = cap_of(base, &m.id, m.n_ctx_train);
     let planned = std::cell::Cell::new(true);
     let l = limits(cap, |n| {
         let (cfg, _) = with(base, &m.id, n)?;
@@ -132,5 +135,5 @@ fn the_offered_contexts_are_the_admitted_ones() {
     assert_eq!((one.stops, one.exact), (vec![k], false));
     assert_eq!(limits(4 * k, |_| Err("no".into())).stops, [0u64; 0]);
     assert_eq!(limits(k, under(k)).stops, [k]);
-    assert_eq!([None, Some(100), Some(3 * k + 1)].map(model_cap), [None, Some(k), Some(3 * k)]);
+    assert_eq!([100, 3 * k + 1].map(model_cap), [k, 3 * k]);
 }

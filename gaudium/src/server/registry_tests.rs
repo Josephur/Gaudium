@@ -92,7 +92,8 @@ fn a_forwarded_request_is_recognized() {
 
 #[test]
 fn a_changed_context_returns_after_a_restart_and_is_checked_like_a_new_entry() {
-    let (base, model, cfg) = setup("registry-context");
+    let (base, model, mut cfg) = setup("registry-context");
+    cfg.max_ctx = 8192; // the test model states no limit of its own
     let ctx = |c: &ServerConfig, id: &str| c.per_model.iter().find(|(k, _)| k == id).and_then(|(_, o)| o.max_ctx);
     let good = entry("good", &model.0);
     // the size of an added model may be stored before the model itself
