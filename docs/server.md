@@ -394,7 +394,7 @@ separate, opt-in engine feature: it ends a request with an error, and can nudge 
   `before_id` page it). Each entry carries `id`, `object`, `type`, `created`, `created_at`,
   `display_name`, `owned_by`, `context_length`, `architecture.input_modalities` (the inputs it takes),
   and `meta` (`n_ctx_train`, `speculative`, `precision`, the greedy and sampled method labels, `family`,
-  `layers`, `hidden`, `drafter`, and for a generation model `context_budget`, see 8.2); with several
+  `layers`, `hidden`, `drafter`, and for a generation model `context_budget`, see 8.3); with several
   models served also `status.value` and `resident`.
 - `GET /props` adds what a client needs to build requests for one model: `default_generation_settings`
   (`n_ctx`, the sampling defaults), `chat_template` and `chat_template_caps` (system role, tools,
